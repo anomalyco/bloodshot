@@ -143,8 +143,8 @@ export default thorn.build({
     export BLOOD_STD_STORE="$PWD/.blood/std-store"
     export BLOOD_JOBS="$THORN_CORES" BLOOD_OBJ_CACHE=0
     ${linuxSetup}
-    sed 's/BLOODSHOT_VERSION: str = "0.0.0-local"/BLOODSHOT_VERSION: str = "${version}"/; s/BLOODSHOT_CHANNEL: str = "dev"/BLOODSHOT_CHANNEL: str = "stable"/' src/cli/bloodshot.blood > src/cli/bloodshot.blood.tmp
-    mv src/cli/bloodshot.blood.tmp src/cli/bloodshot.blood
+    sed 's/BLOODSHOT_VERSION: str = "0.0.0-local"/BLOODSHOT_VERSION: str = "${version}"/; s/BLOODSHOT_CHANNEL: str = "dev"/BLOODSHOT_CHANNEL: str = "stable"/' cli/bloodshot.blood > cli/bloodshot.blood.tmp
+    mv cli/bloodshot.blood.tmp cli/bloodshot.blood
     "$TC/bin/blood" load .
     "$TC/bin/blood" build bloodshot.cli.main -o "$out/bin/bloodshot" --frozen
     test -x "$out/bin/bloodshot"

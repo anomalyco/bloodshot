@@ -27,15 +27,15 @@ esac
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "package-cli.sh: invalid version '$VERSION'" >&2; exit 2; }
 [[ "$CHANNEL" =~ ^(check|dev|stable)$ ]] || { echo "package-cli.sh: invalid channel '$CHANNEL'" >&2; exit 2; }
 
-bash "$ROOT/scripts/install-toolchain.sh"
-BLOOD_SHA="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
-TC="$ROOT/.toolchain/blood-0.0.23-${BLOOD_SHA:0:9}"
-BLOOD="$TC/bin/blood"
-export BLOOD_STD_STORE="$TC/bin/std-store"
-
 CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-release-cache.XXXXXX")"
 chmod 700 "$CACHE_DIR"
 export BLOOD_CACHE_DIR="$CACHE_DIR"
+trap 'rm -rf "$CACHE_DIR"' EXIT
+
+bash "$ROOT/scripts/ci-install-blood.sh"
+TC="$ROOT/.toolchain/blood-0.0.23"
+BLOOD="$TC/bin/blood"
+export BLOOD_STD_STORE="$TC/bin/std-store"
 
 if [[ "$TARGET" == linux-* && -z "${BLOOD_CC:-}" ]]; then
   WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
@@ -56,7 +56,7 @@ EOF
   fi
 fi
 
-CLI_SRC="$ROOT/src/cli/bloodshot.blood"
+CLI_SRC="$ROOT/cli/bloodshot.blood"
 ORIG="$(mktemp)"
 cp -p "$CLI_SRC" "$ORIG"
 restore() {
@@ -105,8 +105,7 @@ mv -f "$STAMP_TMP" "$CLI_SRC"
 mkdir -p "$(dirname "$OUT")" "$ROOT/target"
 (
   cd "$ROOT"
-  "$BLOOD" load .
-  "$BLOOD" build bloodshot.cli.main -o "$OUT" --frozen
+  "$BLOOD" build bloodshot.cli.main -o "$OUT"
 )
 chmod +x "$OUT"
 
