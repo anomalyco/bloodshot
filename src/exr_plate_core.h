@@ -1,15 +1,15 @@
-// Shared POSIX C23 EXR / Baku plate source bank for both:
-//   1. `edit.json` `--engine metal` / `vulkan` (`exr_sequence` and `type: "baku"` over BLOODSHOT_BAKU_FD),
-//   2. `.blood` film programs (`ExrPlateSource` / `BakuPlate`, including direct pure-binary BKU1).
+// Shared POSIX C23 EXR / stream-plate source bank for both:
+//   1. `edit.json` `--engine metal` / `vulkan` (`exr_sequence` and `type: "stream_plate"` over BLOODSHOT_PLATE_FD),
+//   2. `.blood` film programs (`ExrPlateSource` / `StreamPlate`, including direct pure-binary BKU1).
 //
 // Opening a source is 100% lazy (no disk or socket I/O), so `bloodshot verify` runs purely on
-// CPU in milliseconds without touching Baku. Persistent EXR plates are never deleted.
+// CPU in milliseconds without touching the stream-plate daemon. Persistent EXR plates are never deleted.
 #ifndef BLOODSHOT_EXR_PLATE_CORE_H
 #define BLOODSHOT_EXR_PLATE_CORE_H
 
 #if !defined(_WIN32)
-#include "baku_bku1.h"
-#include "baku_ipc.h"
+#include "plate_wire.h"
+#include "plate_ipc.h"
 #include "mac/linear_exr.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -29,8 +29,8 @@ enum {
     BS_EP_STILL = 0,
     BS_EP_PATTERN = 1,
     BS_EP_LIST = 2,
-    BS_EP_BAKU_FD = 3,
-    BS_EP_BAKU_DIRECT = 4,
+    BS_EP_STREAM_FD = 3,
+    BS_EP_STREAM_DIRECT = 4,
     BS_EP_LAYER_CAP = 129,
 };
 
@@ -52,9 +52,9 @@ typedef struct {
     bool unsigned_conv;
     char **list_paths;
     size_t list_count;
-    // BAKU_FD
-    uint32_t baku_index;
-    // BAKU_DIRECT (pure-binary BKU1)
+    // STREAM_FD
+    uint32_t stream_index;
+    // STREAM_DIRECT (pure-binary BKU1)
     char *session;
     char *blend;
     char *scene;
@@ -68,7 +68,7 @@ typedef struct {
     uint32_t fence_pid;
     uint64_t fence_gen;
     char *cam_digest;
-    char **baku_paths; // indexed by picture [0..count)
+    char **stream_paths; // indexed by picture [0..count)
     uint64_t rendered_total;
     uint64_t cached_total;
     // Decoded single-frame cache (associated scene-linear RGBA16F)
@@ -79,7 +79,7 @@ typedef struct {
     BsEpStat dec_stat;
     uint32_t dec_w, dec_h;
     BsHalf *dec_px;
-    uint64_t version; // bumped whenever BAKU_DIRECT / BAKU_FD content changes
+    uint64_t version; // bumped whenever STREAM_DIRECT / STREAM_FD content changes
 } BsEpSlot;
 
 static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -136,11 +136,11 @@ static inline bool bs_ep_color_ok(const BsLinearExrInfo *info, char *err, size_t
     return true;
 }
 
-static inline void bs_ep_clear_baku_paths(BsEpSlot *s) {
-    if (!s->baku_paths) return;
+static inline void bs_ep_clear_stream_paths(BsEpSlot *s) {
+    if (!s->stream_paths) return;
     for (uint64_t i = 0; i < s->count; i++) {
-        free(s->baku_paths[i]);
-        s->baku_paths[i] = NULL;
+        free(s->stream_paths[i]);
+        s->stream_paths[i] = NULL;
     }
 }
 
@@ -158,8 +158,8 @@ static inline void bs_ep_free_slot(BsEpSlot *s) {
         free(s->passes[i]);
     free(s->passes);
     free(s->cam_digest);
-    bs_ep_clear_baku_paths(s);
-    free(s->baku_paths);
+    bs_ep_clear_stream_paths(s);
+    free(s->stream_paths);
     free(s->dec_px);
     *s = (BsEpSlot){0};
 }
@@ -251,7 +251,7 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
                                       const uint8_t *spec, uint64_t spec_n,
                                       const uint8_t *layer, uint64_t layer_n,
                                       char *err, size_t cap) {
-    if (kind > BS_EP_BAKU_FD || !spec || !spec_n || spec_n > 4u * 1024u * 1024u ||
+    if (kind > BS_EP_STREAM_FD || !spec || !spec_n || spec_n > 4u * 1024u * 1024u ||
         layer_n >= BS_EP_LAYER_CAP || (layer_n && (!layer || memchr(layer, 0, (size_t)layer_n)))) {
         bs_ep_fail(err, cap, "invalid EXR plate sequence arguments");
         return 0;
@@ -306,16 +306,16 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
         }
         if (ok && !s->list_count) ok = bs_ep_fail(err, cap, "empty EXR list");
         if (ok) s->count = s->list_count;
-    } else if (kind == BS_EP_BAKU_FD) {
+    } else if (kind == BS_EP_STREAM_FD) {
         uint32_t idx = 0;
         ok = count > 0 && spec_n <= 2;
         for (uint64_t i = 0; ok && i < spec_n; i++) {
             if (text[i] < '0' || text[i] > '9') ok = false;
             else idx = idx * 10u + (uint32_t)(text[i] - '0');
         }
-        if (!ok || idx > BS_BAKU_MAX_INDEX)
-            ok = bs_ep_fail(err, cap, "expected decimal baku sequence index 0..15");
-        else s->baku_index = idx;
+        if (!ok || idx > BS_PLATE_MAX_INDEX)
+            ok = bs_ep_fail(err, cap, "expected decimal stream sequence index 0..15");
+        else s->stream_index = idx;
     }
     if (!ok) { bs_ep_free_slot(s); h = 0; }
     pthread_mutex_unlock(&g_ep_mu);
@@ -323,24 +323,24 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
     return h;
 }
 
-static inline uint64_t bs_ep_open_baku(
+static inline uint64_t bs_ep_open_stream(
     const uint8_t *session, uint64_t session_n, const uint8_t *blend, uint64_t blend_n,
     const uint8_t *scene, uint64_t scene_n, const uint8_t *camera, uint64_t camera_n,
     const uint8_t *layer, uint64_t layer_n, const uint8_t *passes, uint64_t passes_n,
     int64_t origin, uint64_t count, const uint32_t *cfg, uint64_t cfg_n,
     char *err, size_t cap) {
-    if (!session || !session_n || session_n > 64 || !count || count > BS_BKU1_MAX_ARRAY_LEN ||
+    if (!session || !session_n || session_n > 64 || !count || count > BS_PW_MAX_ARRAY_LEN ||
         origin < -1048574 || origin + (int64_t)(count - 1) > 1048574 ||
         layer_n >= BS_EP_LAYER_CAP || !cfg || cfg_n < 7 ||
-        !bs_bku1_enums_ok((uint8_t)cfg[3], (uint8_t)cfg[4], (uint8_t)cfg[5]) || cfg[5] == 0) {
-        bs_ep_fail(err, cap, "invalid BakuPlateSpec arguments");
+        !bs_pw_enums_ok((uint8_t)cfg[3], (uint8_t)cfg[4], (uint8_t)cfg[5]) || cfg[5] == 0) {
+        bs_ep_fail(err, cap, "invalid StreamPlateSpec arguments");
         return 0;
     }
     for (uint64_t i = 0; i < session_n; i++) {
         uint8_t c = session[i];
         bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
         if (i == 0 ? !alnum : (!alnum && c != '.' && c != '_' && c != '-')) {
-            bs_ep_fail(err, cap, "invalid Baku session name");
+            bs_ep_fail(err, cap, "invalid stream-plate session name");
             return 0;
         }
     }
@@ -348,7 +348,7 @@ static inline uint64_t bs_ep_open_baku(
     BsEpSlot *s = NULL;
     uint64_t h = bs_ep_alloc_locked(&s, err, cap);
     if (!h) { pthread_mutex_unlock(&g_ep_mu); return 0; }
-    s->kind = BS_EP_BAKU_DIRECT;
+    s->kind = BS_EP_STREAM_DIRECT;
     s->origin = origin;
     s->count = count;
     s->session = bs_ep_dup_n(session, session_n);
@@ -389,7 +389,7 @@ static inline uint64_t bs_ep_open_baku(
     }
     if (!ok) {
         bs_ep_free_slot(s);
-        bs_ep_fail(err, cap, "cannot allocate BakuPlateSpec");
+        bs_ep_fail(err, cap, "cannot allocate StreamPlateSpec");
         h = 0;
     }
     pthread_mutex_unlock(&g_ep_mu);
@@ -403,7 +403,7 @@ static inline void bs_ep_close(uint64_t handle) {
     pthread_mutex_unlock(&g_ep_mu);
 }
 
-#include "exr_plate_baku.h"
+#include "exr_plate_stream.h"
 
 static inline bool bs_ep_prefetch(uint64_t handle, uint64_t first, uint64_t count,
                                   uint32_t hint_w, uint32_t hint_h, char *err, size_t cap) {
@@ -415,8 +415,8 @@ static inline bool bs_ep_prefetch(uint64_t handle, uint64_t first, uint64_t coun
     }
     BsEpSlot *s = bs_ep_get_locked(handle, err, cap);
     bool ok = s != NULL;
-    if (ok && s->kind == BS_EP_BAKU_DIRECT)
-        ok = bs_ep_baku_materialize_locked(s, first, count ? count : s->count - first, hint_w, hint_h, err, cap);
+    if (ok && s->kind == BS_EP_STREAM_DIRECT)
+        ok = bs_ep_stream_materialize_locked(s, first, count ? count : s->count - first, hint_w, hint_h, err, cap);
     pthread_mutex_unlock(&g_ep_mu);
     return ok;
 }
@@ -436,11 +436,11 @@ static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture
     char path[PATH_MAX] = {0};
     BsEpStat st = {0};
     uint64_t gen = s->version;
-    if (s->kind == BS_EP_BAKU_FD) {
+    if (s->kind == BS_EP_STREAM_FD) {
         uint64_t cached_gen = (s->has_decoded && s->dec_pic == picture) ? s->dec_gen : 0;
-        BsBakuAnswer ans = {0};
-        if (!bs_baku_fetch(s->baku_index, picture, cached_gen, &ans, err, cap)) return NULL;
-        if (ans.kind == BS_BAKU_HIT && s->has_decoded && s->dec_pic == picture) {
+        BsPlateAnswer ans = {0};
+        if (!bs_plate_fetch(s->stream_index, picture, cached_gen, &ans, err, cap)) return NULL;
+        if (ans.kind == BS_PLATE_HIT && s->has_decoded && s->dec_pic == picture) {
             *out_w = s->dec_w;
             *out_h = s->dec_h;
             if (out_serial) *out_serial = s->dec_serial;
@@ -448,14 +448,14 @@ static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture
         }
         gen = ans.generation;
         snprintf(path, sizeof path, "%s", ans.path);
-        if (!bs_ep_stat_of(path, &st)) { bs_ep_fail(err, cap, "missing Baku EXR plate %s", path); return NULL; }
-    } else if (s->kind == BS_EP_BAKU_DIRECT) {
+        if (!bs_ep_stat_of(path, &st)) { bs_ep_fail(err, cap, "missing stream EXR plate %s", path); return NULL; }
+    } else if (s->kind == BS_EP_STREAM_DIRECT) {
         uint64_t first = g_ep_batch_mode ? 0 : picture;
         uint64_t n = g_ep_batch_mode ? s->count : 1;
-        if (!bs_ep_baku_materialize_locked(s, first, n, hint_w, hint_h, err, cap)) return NULL;
+        if (!bs_ep_stream_materialize_locked(s, first, n, hint_w, hint_h, err, cap)) return NULL;
         gen = s->version;
-        snprintf(path, sizeof path, "%s", s->baku_paths[picture]);
-        if (!bs_ep_stat_of(path, &st)) { bs_ep_fail(err, cap, "missing Baku EXR plate %s", path); return NULL; }
+        snprintf(path, sizeof path, "%s", s->stream_paths[picture]);
+        if (!bs_ep_stat_of(path, &st)) { bs_ep_fail(err, cap, "missing stream EXR plate %s", path); return NULL; }
         if (s->has_decoded && s->dec_pic == picture && s->dec_gen == gen &&
             memcmp(&s->dec_stat, &st, sizeof st) == 0) {
             *out_w = s->dec_w;

@@ -498,7 +498,7 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
             char *eq = strchr(envv[i], '=');
             if (eq) { *eq = '\0'; (void)setenv(envv[i], eq + 1, 1); }
         }
-        bs_proj_export_fd(bk[1], "BLOODSHOT_BAKU_FD");
+        bs_proj_export_fd(bk[1], "BLOODSHOT_PLATE_FD");
         bs_proj_export_fd(tk[1], "BLOODSHOT_TAKE_FD");
         bs_proj_close_above(bk[1], tk[1]);
         execvp(argv[0], argv);

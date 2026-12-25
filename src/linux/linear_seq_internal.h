@@ -7,7 +7,7 @@ enum {
   SEQ_MAX_ENTRIES = 4096,
 };
 
-typedef enum { SEQ_UNBOUND = 0, SEQ_STILL, SEQ_PATTERN, SEQ_LIST, SEQ_BAKU } SeqKind;
+typedef enum { SEQ_UNBOUND = 0, SEQ_STILL, SEQ_PATTERN, SEQ_LIST, SEQ_STREAM } SeqKind;
 
 typedef struct {
   SeqKind kind;
@@ -16,7 +16,7 @@ typedef struct {
   char tail[BS_LINEAR_PATH_MAX];
   int64_t origin;
   uint64_t count;
-  uint32_t baku_index; // SEQ_BAKU: the project host's source index, not the slot
+  uint32_t stream_index; // SEQ_STREAM: the project host's source index, not the slot
   uint32_t hash_width;
   bool unsigned_conv;
   char **paths;
@@ -35,7 +35,7 @@ typedef struct {
 typedef struct {
   bool alive, in_use;
   uint32_t slot;
-  uint64_t picture, last_tick, bytes, generation; // generation: SEQ_BAKU plate on disk
+  uint64_t picture, last_tick, bytes, generation; // generation: SEQ_STREAM plate on disk
   SeqIdentity identity;
   BsHalf *pixels;
 } SeqEntry;

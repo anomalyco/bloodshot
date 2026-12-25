@@ -6,7 +6,7 @@
 // src/win/media_shared.h there; libav* and zlib are the same libraries.
 #define _GNU_SOURCE
 #if !defined(_WIN32)
-#include "../baku_ipc.h"
+#include "../plate_ipc.h"
 #endif
 #include "../mac/err_shared.h"
 #include "../mac/linear_exr.h"
@@ -33,7 +33,7 @@ static inline uint64_t bs_media_error(const char *msg) {
 #endif
 
 enum { CAMERAS = 2, LEGACY_PLATES = 4, SIM_MAX = 8 };
-enum { SEQ_STILL = 0, SEQ_PATTERN = 1, SEQ_LIST = 2, SEQ_BAKU = 3 };
+enum { SEQ_STILL = 0, SEQ_PATTERN = 1, SEQ_LIST = 2, SEQ_STREAM = 3 };
 enum { PROBE_META_CAP = 4, PROBE_LAYER_META_CAP = 6 };
 
 typedef struct {
@@ -91,8 +91,8 @@ static bool path_copy(char *name, const uint8_t *p, uint64_t n) {
 }
 
 #if !defined(_WIN32)
-// A Baku sequence is named by the index the project host gave it: decimal 0..15.
-static bool baku_index(const uint8_t *spec, uint64_t n, uint32_t *index) {
+// A stream-plate sequence is named by the index the project host gave it: decimal 0..15.
+static bool stream_index(const uint8_t *spec, uint64_t n, uint32_t *index) {
   if (!spec || !n || n > 2)
     return false;
   uint32_t value = 0;
@@ -101,7 +101,7 @@ static bool baku_index(const uint8_t *spec, uint64_t n, uint32_t *index) {
       return false;
     value = value * 10u + (uint32_t)(spec[i] - '0');
   }
-  if (value > BS_BAKU_MAX_INDEX)
+  if (value > BS_PLATE_MAX_INDEX)
     return false;
   *index = value;
   return true;
@@ -311,7 +311,7 @@ uint64_t bloodshot_linear_bind_seq(uint64_t id, uint32_t slot, uint32_t kind,
                                       const uint8_t *layer, uint64_t layer_n) {
   char name[BS_LINEAR_PATH_MAX], part[129], err[256] = {0};
   if (!id || id != sc.id || sc.count || (sc.end && sc.at == sc.end) ||
-      slot >= BS_LINUX_SEQ_SLOTS || kind > SEQ_BAKU ||
+      slot >= BS_LINUX_SEQ_SLOTS || kind > SEQ_STREAM ||
       !layer_copy(part, layer, layer_n) || !spec || !spec_n || spec_n > 4ull * 1024 * 1024 ||
       memchr(spec, 0, spec_n))
     return bs_media_error("invalid linear sequence binding");
@@ -319,14 +319,14 @@ uint64_t bloodshot_linear_bind_seq(uint64_t id, uint32_t slot, uint32_t kind,
   if (!cache)
     return bs_media_error("cannot allocate linear EXR cache");
   bool ok = false;
-  if (kind == SEQ_BAKU) {
+  if (kind == SEQ_STREAM) {
 #if defined(_WIN32)
-    return bs_media_error("live Baku clips require a Unix renderer");
+    return bs_media_error("live stream-plate clips require a Unix renderer");
 #else
     uint32_t index = 0;
-    if (!baku_index(spec, spec_n, &index))
-      return bs_media_error("expected a decimal baku sequence index 0..15");
-    ok = bs_linux_seq_bind_baku(cache, slot, index, frame_origin, count, part, err, sizeof err);
+    if (!stream_index(spec, spec_n, &index))
+      return bs_media_error("expected a decimal stream sequence index 0..15");
+    ok = bs_linux_seq_bind_stream(cache, slot, index, frame_origin, count, part, err, sizeof err);
 #endif
   } else if (kind == SEQ_LIST) {
     ok = bs_linux_seq_bind_list(cache, slot, (const char *)spec, (size_t)spec_n, part, err, sizeof err);

@@ -1,8 +1,8 @@
 // Portable C23 resident linear EXR sequence cache, canonical RGBA16Float SHA-256,
 // and Rec.709 OETF BGRA8 preview converter for the linear reference renderer, shared by the
 // Linux host and the Windows host (compiled directly with clang-cl).
-// A sequence may also be a Baku source whose plates the Baku bridge renders on demand over
-// BLOODSHOT_BAKU_FD (src/baku_ipc.h).
+// A sequence may also be a stream-plate source whose plates the plate bridge renders on demand over
+// BLOODSHOT_PLATE_FD (src/plate_ipc.h).
 #ifndef BLOODSHOT_LINUX_LINEAR_SEQ_H
 #define BLOODSHOT_LINUX_LINEAR_SEQ_H
 
@@ -58,18 +58,18 @@ bool bs_linux_seq_bind_list(BsLinuxSeqCache *cache, uint32_t slot, const char *p
                             size_t len, const char *layer, char *err, size_t cap);
 
 #if !defined(_WIN32)
-// A Baku sequence: `index` is the source as the project host numbered it (0..15), pictures
-// are zero based and the bridge adds `frame_origin` when it renders. Each fetch asks the Baku
-// owner over BLOODSHOT_BAKU_FD and decodes `layer` ("" for the default EXR layer, or a
+// A stream-plate sequence: `index` is the source as the project host numbered it (0..15), pictures
+// are zero based and the bridge adds `frame_origin` when it renders. Each fetch asks the plate
+// owner over BLOODSHOT_PLATE_FD and decodes `layer` ("" for the default EXR layer, or a
 // 1..128 byte layer name for OPEN_EXR_MULTILAYER); a resident matching generation is a hit.
-bool bs_linux_seq_bind_baku(BsLinuxSeqCache *cache, uint32_t slot, uint32_t index,
+bool bs_linux_seq_bind_stream(BsLinuxSeqCache *cache, uint32_t slot, uint32_t index,
                             int64_t frame_origin, uint64_t count, const char *layer,
                             char *err, size_t cap);
 #endif
 
 // Fetch decoded top-down associated RGBA16Float pixels for (slot, picture).
 // Checks the file identity (lstat on POSIX, volume serial + file index on Windows); reloads
-// ONLY when missing or dirty. A live Baku frame uses its generation. Marks entry in_use.
+// ONLY when missing or dirty. A live stream-plate frame uses its generation. Marks entry in_use.
 const BsHalf *bs_linux_seq_fetch(BsLinuxSeqCache *cache, uint32_t slot, uint64_t picture,
                                  char *err, size_t cap);
 

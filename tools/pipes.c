@@ -1,4 +1,4 @@
-// The renderer's side of its two pipes, src/take_ipc.h and src/baku_ipc.h, against a helper that
+// The renderer's side of its two pipes, src/take_ipc.h and src/plate_ipc.h, against a helper that
 // answers well, badly, late or not at all. Each case runs the renderer's side in a child process, so
 // a signal or a hang there is one failed case. tools/pipes.blood builds and runs this.
 #define _POSIX_C_SOURCE 200809L
@@ -34,10 +34,10 @@ static ssize_t wrap_recv(int fd, void *buf, size_t len, int flags) {
 }
 #define send wrap_send
 #define recv wrap_recv
-#define BS_BAKU_TIMEOUT_MS 150
+#define BS_PLATE_TIMEOUT_MS 150
 #define BS_TAKE_TIMEOUT_MS 150
-#include "../src/baku_ipc.h"
-#include "../src/baku_bku1.h"
+#include "../src/plate_ipc.h"
+#include "../src/plate_wire.h"
 #include "../src/take_ipc.h"
 #undef send
 #undef recv
@@ -98,7 +98,7 @@ static int serve_no_picture(int fd) {
 }
 static int serve_plate(int fd) {
     CHECK(heard(fd, "3 17 0\n", 7));
-    CHECK(say(fd, "P 42 /tmp/baku plate/shot 001.exr\r\n", 35));
+    CHECK(say(fd, "P 42 /tmp/stream plate/shot 001.exr\r\n", 37));
     return 0;
 }
 static int serve_hit(int fd) {
@@ -186,28 +186,28 @@ static int take_names(void) {
     return 0;
 }
 
-static BsBakuAnswer plate;
+static BsPlateAnswer plate;
 static char why[512];
 static bool fetch(unsigned index, uint64_t shot, uint64_t generation) {
-    return bs_baku_fetch(index, shot, generation, &plate, why, sizeof why);
+    return bs_plate_fetch(index, shot, generation, &plate, why, sizeof why);
 }
-static int baku_plate(void) {
+static int stream_plate(void) {
     CHECK(fetch(3, 17, 0));
-    CHECK(plate.kind == BS_BAKU_PLATE && plate.generation == 42 && !strcmp(plate.path, "/tmp/baku plate/shot 001.exr"));
+    CHECK(plate.kind == BS_PLATE_READY && plate.generation == 42 && !strcmp(plate.path, "/tmp/stream plate/shot 001.exr"));
     return 0;
 }
-static int baku_hit(void) {
+static int stream_hit(void) {
     CHECK(fetch(15, 99, 7));
-    CHECK(plate.kind == BS_BAKU_HIT && plate.generation == 7);
+    CHECK(plate.kind == BS_PLATE_HIT && plate.generation == 7);
     return 0;
 }
-static int baku_refused(void) {
+static int stream_refused(void) {
     CHECK(!fetch(0, 1, 0));
     CHECK(!fetch(0, 2, 0));
     return 0;
 }
-static int baku_blocked(void) {
-    CHECK(!fill("BLOODSHOT_BAKU_FD"));
+static int stream_blocked(void) {
+    CHECK(!fill("BLOODSHOT_PLATE_FD"));
     CHECK(!fetch(0, 0, 0) && strstr(why, "timed out"));
     CHECK(!fetch(0, 1, 0));
     return 0;
@@ -217,10 +217,10 @@ static int baku_blocked(void) {
 
 static int descriptors(void) {
     uint8_t dst[8] = {0};
-    CHECK(!bs_baku_fetch(0, 0, 0, NULL, why, sizeof why) && why[0]);
-    CHECK(!fetch(BS_BAKU_MAX_INDEX + 1, 0, 0) && strstr(why, "outside") && plate.kind == BS_BAKU_UNKNOWN);
+    CHECK(!bs_plate_fetch(0, 0, 0, NULL, why, sizeof why) && why[0]);
+    CHECK(!fetch(BS_PLATE_MAX_INDEX + 1, 0, 0) && strstr(why, "outside") && plate.kind == BS_PLATE_UNKNOWN);
     unsetenv("BLOODSHOT_TAKE_FD");
-    unsetenv("BLOODSHOT_BAKU_FD");
+    unsetenv("BLOODSHOT_PLATE_FD");
     CHECK(!bs_take_picture(0, 0, dst, 8, 8, 1));
     CHECK(!fetch(0, 0, 0) && strstr(why, "not set"));
 
@@ -235,7 +235,7 @@ static int descriptors(void) {
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
         setenv("BLOODSHOT_TAKE_FD", bad[i].fd, 1);
-        setenv("BLOODSHOT_BAKU_FD", bad[i].fd, 1);
+        setenv("BLOODSHOT_PLATE_FD", bad[i].fd, 1);
         CHECK(!bs_take_picture(0, 0, dst, 8, 8, 1));
         CHECK(!fetch(0, 0, 0) && strstr(why, bad[i].says));
     }
@@ -273,7 +273,7 @@ static void run_opts(const char *name, int (*renderer)(void), int (*helper)(int)
         char number[16];
         snprintf(number, sizeof number, "%d", pair[1]);
         setenv("BLOODSHOT_TAKE_FD", number, 1);
-        setenv("BLOODSHOT_BAKU_FD", number, 1);
+        setenv("BLOODSHOT_PLATE_FD", number, 1);
         signal(SIGPIPE, SIG_DFL);
         alarm(5);
         _exit(renderer());
@@ -302,7 +302,7 @@ static int serve_reply(int fd) {
     shutdown(fd, SHUT_WR);
     return 0;
 }
-static int baku_bad_reply(void) {
+static int stream_bad_reply(void) {
     CHECK(!fetch(0, 1, 0));
     if (strstr(why, reason)) return 0;
     fprintf(stderr, "expected \"%s\", got \"%s\"\n", reason, why);
@@ -343,7 +343,7 @@ static int serve_malformed_shutdown(int fd) {
     return 0;
 }
 
-static int baku_malformed_shutdown(void) {
+static int stream_malformed_shutdown(void) {
     CHECK(!fetch(0, 1, 0));
     bool ok = reason[0] == '^' ? (strncmp(why, reason + 1, strlen(reason + 1)) == 0 && strstr(why, " bytes") != NULL)
                                : (strcmp(why, reason) == 0);
@@ -369,19 +369,19 @@ static int serve_recoverable_errors(int fd) {
     return 0;
 }
 
-static int baku_recoverable_errors(void) {
+static int stream_recoverable_errors(void) {
     CHECK(!fetch(0, 1, 0) && !strcmp(why, "session busy; retry this seek") && !strcmp(plate.message, "session busy; retry this seek"));
-    CHECK(!fetch(0, 1, 0) && !strcmp(why, "the baku plate helper refused the picture") && !strcmp(plate.message, "the baku plate helper refused the picture"));
-    CHECK(!fetch(0, 1, 0) && !strcmp(why, "the baku plate helper refused the picture") && !strcmp(plate.message, "the baku plate helper refused the picture"));
-    CHECK(fetch(0, 1, 0) && plate.kind == BS_BAKU_PLATE && plate.generation == 7 && !strcmp(plate.path, "/tmp/recovered.exr"));
-    CHECK(fetch(0, 1, 7) && plate.kind == BS_BAKU_HIT && plate.generation == 7);
+    CHECK(!fetch(0, 1, 0) && !strcmp(why, "the stream plate helper refused the picture") && !strcmp(plate.message, "the stream plate helper refused the picture"));
+    CHECK(!fetch(0, 1, 0) && !strcmp(why, "the stream plate helper refused the picture") && !strcmp(plate.message, "the stream plate helper refused the picture"));
+    CHECK(fetch(0, 1, 0) && plate.kind == BS_PLATE_READY && plate.generation == 7 && !strcmp(plate.path, "/tmp/recovered.exr"));
+    CHECK(fetch(0, 1, 7) && plate.kind == BS_PLATE_HIT && plate.generation == 7);
     return 0;
 }
 
-// ── BKU1 binary RPC codec and direct-socket client (src/baku_bku1.h) ──────────────────────────
+// ── BKU1 binary RPC codec and direct-socket client (src/plate_wire.h) ──────────────────────────
 
-static int bku1_codec(void) {
-    // Golden wire bytes matching scripts/project/baku_wire.py (baku.bin-rpc/1).
+static int plate_wire_codec(void) {
+    // Golden wire bytes matching the plate.bin-rpc/1 wire codec.
     static const uint8_t want_si[] = {
         0x42, 0x4b, 0x55, 0x31, 0x0f, 0x01, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00,
         0x03, 0x00, 0x00, 0x00, 0x74, 0x6f, 0x6b, 0x05, 0x00, 0x00, 0x00, 0x73, 0x68, 0x6f, 0x74, 0x41,
@@ -404,46 +404,46 @@ static int bku1_codec(void) {
         0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x62, 0x65, 0x61, 0x75, 0x74, 0x79, 0x00, 0x01,
     };
     char err[256] = {0};
-    BsBku1Buf b = {0};
-    BsBku1SessionInfoReq si = {.session = "shotA", .want_digest = true, .camera = "CamA"};
-    CHECK(bs_bku1_encode_session_info(&b, 7, "tok", &si, err, sizeof err));
+    BsPwBuf b = {0};
+    BsPwSessionInfoReq si = {.session = "shotA", .want_digest = true, .camera = "CamA"};
+    CHECK(bs_pw_encode_session_info(&b, 7, "tok", &si, err, sizeof err));
     CHECK(b.len == sizeof want_si && !memcmp(b.data, want_si, sizeof want_si));
-    bs_bku1_buf_free(&b);
+    bs_pw_buf_free(&b);
 
     const char *passes[] = {"Combined", "Depth"};
-    BsBku1RenderFrameReq rf = {
+    BsPwRenderFrameReq rf = {
         .session = "shotA", .frame = -3, .width = 160, .height = 90,
-        .percentage = 100, .samples = 8, .engine = BS_BKU1_ENGINE_CYCLES,
-        .device = BS_BKU1_DEVICE_OPTIX, .file_format = BS_BKU1_FORMAT_OPEN_EXR_MULTILAYER,
+        .percentage = 100, .samples = 8, .engine = BS_PW_ENGINE_CYCLES,
+        .device = BS_PW_DEVICE_OPTIX, .file_format = BS_PW_FORMAT_OPEN_EXR_MULTILAYER,
         .film_transparent = true, .camera = "CamA", .scene = "Scene",
         .passes = passes, .pass_count = 2, .path = NULL, .use_cache = true,
     };
-    CHECK(bs_bku1_encode_render_frame(&b, 8, NULL, &rf, err, sizeof err));
+    CHECK(bs_pw_encode_render_frame(&b, 8, NULL, &rf, err, sizeof err));
     CHECK(b.len == sizeof want_rf && !memcmp(b.data, want_rf, sizeof want_rf));
-    bs_bku1_buf_free(&b);
+    bs_pw_buf_free(&b);
 
     const int32_t frames[] = {1, 5};
     const char *bpass[] = {"beauty"};
-    BsBku1RenderSeqReq rs = {
+    BsPwRenderSeqReq rs = {
         .session = "shotA", .has_start = false, .has_end = false, .has_step = false,
         .frames = frames, .frame_count = 2, .width = 256, .height = 144,
-        .percentage = 100, .samples = 4, .engine = BS_BKU1_ENGINE_EEVEE,
-        .device = BS_BKU1_DEVICE_METAL, .file_format = BS_BKU1_FORMAT_OPEN_EXR,
+        .percentage = 100, .samples = 4, .engine = BS_PW_ENGINE_EEVEE,
+        .device = BS_PW_DEVICE_METAL, .file_format = BS_PW_FORMAT_OPEN_EXR,
         .film_transparent = false, .camera = NULL, .scene = "Scene",
         .passes = bpass, .pass_count = 1, .output_dir = NULL, .use_cache = true,
     };
-    CHECK(bs_bku1_encode_render_seq(&b, 9, "tok", &rs, err, sizeof err));
+    CHECK(bs_pw_encode_render_seq(&b, 9, "tok", &rs, err, sizeof err));
     CHECK(b.len == sizeof want_rs && !memcmp(b.data, want_rs, sizeof want_rs));
-    bs_bku1_buf_free(&b);
+    bs_pw_buf_free(&b);
 
     // Reject out-of-range enum tag, non-zero reserved envelope bytes, and oversized body.
     rf.device = 99;
-    CHECK(!bs_bku1_encode_render_frame(&b, 10, NULL, &rf, err, sizeof err));
+    CHECK(!bs_pw_encode_render_frame(&b, 10, NULL, &rf, err, sizeof err));
     uint8_t bad_env[12] = {0x8f, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
-    BsBku1Envelope env = {0};
-    CHECK(!bs_bku1_decode_envelope(bad_env, &env, err, sizeof err));
+    BsPwEnvelope env = {0};
+    CHECK(!bs_pw_decode_envelope(bad_env, &env, err, sizeof err));
     uint8_t big_env[12] = {0x8f, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0x40, 0};
-    CHECK(!bs_bku1_decode_envelope(big_env, &env, err, sizeof err));
+    CHECK(!bs_pw_decode_envelope(big_env, &env, err, sizeof err));
     return 0;
 }
 
@@ -474,9 +474,9 @@ static void put_env(uint8_t *p, uint8_t op, uint32_t rid, uint32_t blen) {
     put_u32_le(p + 8, blen);
 }
 
-static int bku1_roundtrip_case(void) {
-    // bs_bku1_roundtrip requires an absolute path shorter than sockaddr_un.sun_path (104 B on macOS).
-    char dir[] = "/tmp/bku1-XXXXXX";
+static int plate_wire_roundtrip_case(void) {
+    // bs_pw_roundtrip requires an absolute path shorter than sockaddr_un.sun_path (104 B on macOS).
+    char dir[] = "/tmp/plate-wire-XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
     char sock_path[64];
     snprintf(sock_path, sizeof sock_path, "%s/s.sock", dir);
@@ -498,25 +498,25 @@ static int bku1_roundtrip_case(void) {
         close(srv);
         alarm(5);
         char err[256] = {0};
-        BsBku1SessionInfoReq si = {.session = "shotA", .want_digest = false, .camera = NULL};
+        BsPwSessionInfoReq si = {.session = "shotA", .want_digest = false, .camera = NULL};
         for (int i = 0; i < 2; ++i) {
-            BsBku1Buf req = {0};
-            if (!bs_bku1_encode_session_info(&req, 42, "secret", &si, err, sizeof err)) _exit(1);
+            BsPwBuf req = {0};
+            if (!bs_pw_encode_session_info(&req, 42, "secret", &si, err, sizeof err)) _exit(1);
             uint8_t *body = NULL;
             size_t len = 0;
-            bool ok = bs_bku1_roundtrip(sock_path, &req, 42, BS_BKU1_REP_SESSION_INFO, 2000,
+            bool ok = bs_pw_roundtrip(sock_path, &req, 42, BS_PW_REP_SESSION_INFO, 2000,
                                         &body, &len, err, sizeof err);
-            bs_bku1_buf_free(&req);
+            bs_pw_buf_free(&req);
             if (i == 0) {
                 if (!ok) { fprintf(stderr, "bku1 call 0: %s\n", err); _exit(2); }
-                BsBku1SessionInfoRep rep = {0};
-                if (!bs_bku1_decode_session_info(body, len, &rep, err, sizeof err)) { free(body); _exit(3); }
+                BsPwSessionInfoRep rep = {0};
+                if (!bs_pw_decode_session_info(body, len, &rep, err, sizeof err)) { free(body); _exit(3); }
                 free(body);
                 bool match = !strcmp(rep.session_id, "shotA") && rep.pid == 77 &&
                              rep.producer_generation == 555 && !strcmp(rep.scene, "Scene") &&
                              !strcmp(rep.filepath, "/tmp/a.blend") && !rep.dirty &&
                              rep.sequence_digest && !strcmp(rep.sequence_digest, "dig");
-                bs_bku1_session_info_free(&rep);
+                bs_pw_session_info_free(&rep);
                 if (!match) _exit(4);
             } else {
                 if (ok || !strstr(err, "AUTH_ERROR: nope")) {
@@ -589,8 +589,8 @@ int main(void) {
         choppy = i;
         run("a picture that arrives in pieces", take_picture, serve_picture);
         run("a picture with padded rows", take_rows, serve_rows);
-        run("a plate, its path with spaces", baku_plate, serve_plate);
-        run("a plate that is still current", baku_hit, serve_hit);
+        run("a plate, its path with spaces", stream_plate, serve_plate);
+        run("a plate that is still current", stream_hit, serve_hit);
     }
     choppy = false;
     run("names of takes", take_names, serve_nothing);
@@ -600,24 +600,24 @@ int main(void) {
     run("no picture in time", take_refused, serve_no_picture);
     run("no room to ask for a picture", take_blocked, serve_nothing);
     run("a picture helper that is gone", take_refused, NULL);
-    run("half a plate", baku_refused, serve_half_plate);
-    run("no plate in time", baku_refused, serve_no_plate);
-    run("no room to ask for a plate", baku_blocked, serve_nothing);
-    run("a plate helper that is gone", baku_refused, NULL);
+    run("half a plate", stream_refused, serve_half_plate);
+    run("no plate in time", stream_refused, serve_no_plate);
+    run("no room to ask for a plate", stream_blocked, serve_nothing);
+    run("a plate helper that is gone", stream_refused, NULL);
     static char huge[8201] = "P 1 /";
     memset(huge + 5, 'a', sizeof huge - 7);
     huge[sizeof huge - 2] = '\n';
 #define REPLY(text, says) {text, sizeof text - 1, says}
-    run("recoverable E refusals keep the socket open", baku_recoverable_errors, serve_recoverable_errors);
+    run("recoverable E refusals keep the socket open", stream_recoverable_errors, serve_recoverable_errors);
     reply = "truncated";
     reply_size = 9;
     reason = "closed";
-    run("unterminated plate reply", baku_bad_reply, serve_reply);
-    const char *bad_reply = "malformed baku plate reply";
-    const char *bad_gen = "malformed baku plate reply: expected \"P <generation> <path>\"";
-    const char *bad_path = "baku plate path is not an absolute printable path";
+    run("unterminated plate reply", stream_bad_reply, serve_reply);
+    const char *bad_reply = "malformed stream plate reply";
+    const char *bad_gen = "malformed stream plate reply: expected \"P <generation> <path>\"";
+    const char *bad_path = "stream plate path is not an absolute printable path";
     const struct { const char *text; size_t size; const char *says; } malformed[] = {
-        REPLY("H\n", "baku plate helper claimed a hit for an unresident picture"),
+        REPLY("H\n", "stream plate helper claimed a hit for an unresident picture"),
         REPLY("H extra\n", bad_reply),
         REPLY("\n", bad_reply),
         REPLY("X\n", bad_reply),
@@ -632,16 +632,16 @@ int main(void) {
         REPLY("P 1 relative.exr\n", bad_path),
         REPLY("P 1 /bad\apath.exr\n", bad_path),
         REPLY("P 1 /bad\x7fpath.exr\n", bad_path),
-        REPLY("P 1 /nul\0path.exr\n", "baku plate reply holds a NUL byte"),
-        {huge, sizeof huge - 1, "^baku plate reply line is longer than "},
+        REPLY("P 1 /nul\0path.exr\n", "stream plate reply holds a NUL byte"),
+        {huge, sizeof huge - 1, "^stream plate reply line is longer than "},
     };
     for (size_t i = 0; i < sizeof malformed / sizeof *malformed; ++i) {
         reply = malformed[i].text;
         reply_size = malformed[i].size;
         reason = malformed[i].says;
-        run_opts("malformed baku reply shuts down socket", baku_malformed_shutdown, serve_malformed_shutdown, true);
+        run_opts("malformed stream-plate reply shuts down socket", stream_malformed_shutdown, serve_malformed_shutdown, true);
     }
-    if (bku1_codec()) { fprintf(stderr, "FAILED: bku1 codec\n"); failures++; }
-    if (bku1_roundtrip_case()) { fprintf(stderr, "FAILED: bku1 roundtrip\n"); failures++; }
+    if (plate_wire_codec()) { fprintf(stderr, "FAILED: bku1 codec\n"); failures++; }
+    if (plate_wire_roundtrip_case()) { fprintf(stderr, "FAILED: bku1 roundtrip\n"); failures++; }
     return failures ? 1 : 0;
 }

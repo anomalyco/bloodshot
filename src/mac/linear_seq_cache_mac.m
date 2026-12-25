@@ -7,7 +7,7 @@
 #import "linear_plate.h"
 #import "metal_shared.h"
 
-#include "../baku_ipc.h"
+#include "../plate_ipc.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -29,13 +29,13 @@ struct BsLinearSeqCache {
 };
 
 typedef NS_ENUM(uint8_t, BsSeqKind) {
-    BsSeqKindUnbound = 0, BsSeqKindStill, BsSeqKindPattern, BsSeqKindList, BsSeqKindBaku
+    BsSeqKindUnbound = 0, BsSeqKindStill, BsSeqKindPattern, BsSeqKindList, BsSeqKindStream
 };
 
 // A still keeps its path in head. A pattern keeps the whole printf format in head when
 // hash_width is 0, and otherwise the text before the '#' run there and the text after it in
-// tail. A list keeps one NUL-terminated path per picture in paths. A Baku source keeps only
-// its source index; the picture's path is whatever the Baku bridge hands back for that request.
+// tail. A list keeps one NUL-terminated path per picture in paths. A stream-plate source keeps only
+// its source index; the picture's path is whatever the plate bridge hands back for that request.
 __attribute__((visibility("hidden")))
 @interface BsSeqSlot : NSObject {
 @public
@@ -45,7 +45,7 @@ __attribute__((visibility("hidden")))
     char tail[PATH_MAX]; // hash suffix
     int64_t origin;
     uint64_t count;
-    uint32_t bakuIndex; // BsSeqKindBaku: the project's source index, not the slot
+    uint32_t streamIndex; // BsSeqKindStream: the project's source index, not the slot
     uint32_t hash_width; // 0 for a printf pattern
     bool unsigned_conv;  // printf form: %u/%o/%x/%X rather than %d/%i
     NSArray *paths;
@@ -63,7 +63,7 @@ __attribute__((visibility("hidden")))
 @interface BsSeqEntry : NSObject {
 @public
     uint32_t slot;
-    uint64_t picture, lastTick, bytes, generation; // generation: the Baku plate on disk
+    uint64_t picture, lastTick, bytes, generation; // generation: the stream plate on disk
     BOOL inUse;
     BsSeqIdentity identity;
 }
@@ -502,20 +502,20 @@ bool bs_linear_seq_bind_still(BsLinearSeqCache *cache, uint32_t slot, const char
     seq_ok(err, cap);
     return true;
 }
-// A Baku source has no local paths: the Baku bridge owns the files and names each in its reply.
-bool bs_linear_seq_bind_baku(BsLinearSeqCache *cache, uint32_t slot, uint32_t index,
+// A stream-plate source has no local paths: the plate bridge owns the files and names each in its reply.
+bool bs_linear_seq_bind_stream(BsLinearSeqCache *cache, uint32_t slot, uint32_t index,
                              int64_t frame_origin, uint64_t count, const char *layer,
                              char *err, size_t cap) {
     BsSeqCacheImpl *c = seq_target(cache, slot, layer, err, cap);
     if (!c) return false;
-    if (index > (uint32_t)BS_BAKU_MAX_INDEX)
-        return seq_failf(err, cap, "baku sequence index %u is outside 0..%d", index, BS_BAKU_MAX_INDEX);
+    if (index > (uint32_t)BS_PLATE_MAX_INDEX)
+        return seq_failf(err, cap, "stream sequence index %u is outside 0..%d", index, BS_PLATE_MAX_INDEX);
     if (!seq_range_ok(frame_origin, count))
         return seq_failf(err, cap, "sequence frame range does not fit int64");
-    BsSeqSlot *bound = seq_new_slot(BsSeqKindBaku, layer);
+    BsSeqSlot *bound = seq_new_slot(BsSeqKindStream, layer);
     bound->origin = frame_origin;
     bound->count = count;
-    bound->bakuIndex = index;
+    bound->streamIndex = index;
     if (!seq_install(c, slot, bound, err, cap)) return false;
     seq_ok(err, cap);
     return true;
@@ -534,11 +534,11 @@ id<MTLTexture> bs_linear_seq_fetch(BsLinearSeqCache *cache, uint32_t slot, uint6
     BsSeqIdentity identity = {0};
     uint64_t generation = 0;
     bool hit;
-    if (bound->kind == BsSeqKindBaku) {
-        BsBakuAnswer answer = {0};
-        if (!bs_baku_fetch(bound->bakuIndex, picture, entry ? entry->generation : 0, &answer, err, cap))
+    if (bound->kind == BsSeqKindStream) {
+        BsPlateAnswer answer = {0};
+        if (!bs_plate_fetch(bound->streamIndex, picture, entry ? entry->generation : 0, &answer, err, cap))
             return nil;
-        hit = answer.kind == BS_BAKU_HIT;
+        hit = answer.kind == BS_PLATE_HIT;
         generation = answer.generation;
         if (!hit) memcpy(path, answer.path, strlen(answer.path) + 1);
     } else {
