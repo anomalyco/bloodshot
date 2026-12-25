@@ -139,16 +139,32 @@ source target/win/env.sh
   gray, which affects transparency and layer compositing.
   Keep the checkout path short on machines without system long-path support.
 
-## Standalone CLI (macOS arm64)
+## Standalone CLI (macOS arm64 and Linux x86_64)
 
-The signed, notarized viewer ships for `macos-arm64`. The [dev manifest](https://anoma.ly/release/bloodshot/cli/dev.json)
-lists the current download. The stable channel will use `stable.json` in the same directory.
-Linux and Windows use source builds.
+The signed, notarized macOS build and the ed25519-signed Linux build ship from
+[Anomaly Releases](https://anoma.ly/release/bloodshot/cli/stable.json). The
+[dev manifest](https://anoma.ly/release/bloodshot/cli/dev.json) lists the current dev build.
 
-To build it on Apple Silicon, run the packaging script. It installs the toolchain first.
+```sh
+# macOS arm64 or Linux x86_64, direct install with an install.json receipt
+curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh
+
+# Homebrew (macOS and Linux)
+brew install anomalyco/tap/bloodshot
+
+# Arch Linux
+yay -S bloodshot-bin
+
+# Windows uses source builds
+```
+
+`BLOODSHOT_INSTALL_CHANNEL=dev` selects the dev channel; `BLOODSHOT_INSTALL_DIR` overrides
+`~/.local/bin`. To build either binary locally, run the packaging script on that platform
+(it installs the toolchain first):
 
 ```sh
 bash scripts/package-cli.sh --target macos-arm64 --version 0.0.0-local --channel dev --out target/bloodshot
+# or --target linux-x64 on Linux
 ./target/bloodshot --version
 ./target/bloodshot
 ```
@@ -158,5 +174,6 @@ bash scripts/package-cli.sh --target macos-arm64 --version 0.0.0-local --channel
   `--playlist FILE`, `--size WxH`, `--headless`) launches the native desktop viewer from a
   trusted directory.
 * `bloodshot update --check` checks the release manifest over HTTPS. `bloodshot update`
-  verifies the archive SHA-256 and code signature in a private temporary directory, then
-  atomically replaces the executable. It refuses package-manager-managed prefixes.
+  verifies the archive SHA-256 and, on macOS, the code signature or, on Linux, the ed25519
+  release signature, in a private temporary directory, then atomically replaces the
+  executable. It refuses package-manager-managed prefixes.

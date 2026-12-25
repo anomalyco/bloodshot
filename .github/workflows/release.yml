@@ -1,21 +1,25 @@
 name: Release
 
-# Release pipeline for the Bloodshot CLI (anomalyco/bloodshot):
+# Builds, signs, notarizes and publishes Bloodshot for macOS arm64 and Linux
+# x86_64 from one exact commit of dev to Anomaly's release service
+# (anoma.ly/release), following Abattoir's Release and Infrastructure guides:
 #
-#   0. plan         — resolves version + channel and checks scripts/package-cli.sh.
-#                     No secrets, no id-token.
-#   1. build-macos  — builds the standalone unsigned macOS arm64 CLI binary via
-#                     scripts/package-cli.sh, verifies --version, and hashes it.
-#                     No release environment, no secrets, no id-token.
-#   2. sign-macos   — runs inside the `release` environment, sparse-checks out
-#                     only .github/release/, verifies input SHA-256, signs with
-#                     Anomaly Developer ID + hardened runtime, notarizes, and
-#                     verifies against .github/release/update-requirement.txt.
-#   3. verify-macos — unprivileged verification of the signed tarball, codesign
-#                     update requirement, TeamIdentifier, hardened runtime,
-#                     timestamp, notarization ticket, and binary smoke test.
-#   4. publish      — publishes to anoma.ly/release/bloodshot/cli/<channel>.json
-#                     via GitHub OIDC and verifies every served artifact byte for byte.
+# - build jobs (build-macos, build-linux, homebrew-stage, aur-stage) run
+#   repository code with no environment, no secrets and no id-token.
+# - sign and publish jobs run in the release environment, check out only
+#   .github/release/ and run only those scripts and SHA-pinned actions on
+#   artifacts they treat as data. Apple and Linux signing credentials come from
+#   AWS Secrets Manager through GitHub OIDC (role github/bloodshot-release).
+# - every artifact carries a SHA-256 output from the job that made it and every
+#   downstream job verifies that digest before signing or publishing.
+#
+# Channels (.github/release/plan.sh):
+# - dev: every push to dev publishes 0.0.0-dev-<run> on the dev channel.
+# - check: a dispatch from dev builds, signs and verifies, publishes nothing,
+#   and pushes and deletes a throwaway v0.0.0-test-<run> tag.
+# - stable: a dispatch from dev with bump patch|minor|major publishes the next
+#   vX.Y.Z on the stable channel, updates AUR and Homebrew, tags v<version> on
+#   the released commit and creates the GitHub release with changelog notes.
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +29,7 @@ on:
         options: [check, dev, stable]
         default: check
       bump:
-        description: Stable version bump after the first release
+        description: Stable version bump after the latest vX.Y.Z tag
         type: choice
         options: [patch, minor, major]
         default: patch
@@ -35,6 +39,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -46,13 +54,17 @@ env:
 
 jobs:
   plan:
-    name: plan
+    if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
-      ready: ${{ steps.meta.outputs.ready }}
+      service: ${{ steps.meta.outputs.service }}
+      tag: ${{ steps.meta.outputs.tag }}
+      notes-url: ${{ steps.meta.outputs.notes-url }}
+      release-channel: ${{ steps.meta.outputs.release-channel }}
+      release-version: ${{ steps.meta.outputs.release-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,21 +76,20 @@ jobs:
             /changelog/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-
       - id: meta
         name: Resolve version, channel and readiness
         env:
-          INPUT_CHANNEL: ${{ inputs.channel }}
-          INPUT_BUMP: ${{ inputs.bump }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+          BUMP: ${{ github.event_name == 'workflow_dispatch' && inputs.bump || 'patch' }}
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/release/plan.sh
 
   build-macos:
     name: build-macos (unsigned)
     needs: plan
-    if: needs.plan.outputs.ready == 'true'
-    concurrency:
-      group: release-build-${{ needs.plan.outputs.channel }}
-      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: macos-15
     timeout-minutes: 45
     outputs:
@@ -88,16 +99,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
       - name: Validate update requirement syntax
         run: |
           update_req="$(< .github/release/update-requirement.txt)"
           [[ -n "$update_req" ]] || { echo "::error::.github/release/update-requirement.txt is empty"; exit 1; }
           /usr/bin/csreq -r "=$update_req" -t >/dev/null
-
       - name: Build unsigned CLI binary
         env:
-          BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
           BLOODSHOT_CHANNEL: ${{ needs.plan.outputs.channel }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -107,11 +116,10 @@ jobs:
             --version "$BLOODSHOT_VERSION" \
             --channel "$BLOODSHOT_CHANNEL" \
             --out "$RUNNER_TEMP/unsigned/bloodshot-macos-arm64"
-
       - id: pack
         name: Check unsigned binary and record digest
         env:
-          BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
         run: |
           bin="$RUNNER_TEMP/unsigned/bloodshot-macos-arm64"
           [[ -x "$bin" ]] || { echo "::error::Missing executable $bin"; exit 1; }
@@ -122,11 +130,127 @@ jobs:
           }
           digest="$(shasum -a 256 "$bin" | awk '{ print $1 }')"
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: unsigned-macos-arm64
           path: ${{ runner.temp }}/unsigned/bloodshot-macos-arm64
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    name: build-linux (unsigned)
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build tools and Linux libraries
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y -qq --no-install-recommends \
+            clang clang-20 zlib1g-dev rsync unzip curl xz-utils pkg-config \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev \
+            libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev
+      - name: Download wgpu-native headers and FFmpeg 8.1
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q "$RUNNER_TEMP/wgpu.zip" 'include/webgpu/*' 'lib/libwgpu_native.a' -d "$RUNNER_TEMP/wgpu"
+          test -f "$RUNNER_TEMP/wgpu/include/webgpu/webgpu.h"
+          test -f "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a"
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" \
+            https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz
+          printf '%s  %s\n' e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222 "$RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1 \
+            --wildcards '*/include/*' '*/lib/*.so*'
+          test -f "$RUNNER_TEMP/ffmpeg/include/libavcodec/avcodec.h"
+          sudo cp -a "$RUNNER_TEMP/ffmpeg/include/." /usr/local/include/
+          sudo cp -a "$RUNNER_TEMP/ffmpeg"/lib/lib*.so* /usr/local/lib/
+          sudo cp -a "$RUNNER_TEMP/wgpu/include/." /usr/local/include/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
+          sudo ldconfig
+      - name: Build unsigned Linux CLI binary
+        env:
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+          BLOODSHOT_CHANNEL: ${{ needs.plan.outputs.channel }}
+          CC: clang-20
+          BLOOD_CC: clang-20
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          bin="$RUNNER_TEMP/unsigned/bloodshot-linux-x64"
+          bash scripts/package-cli.sh \
+            --target linux-x64 \
+            --version "$BLOODSHOT_VERSION" \
+            --channel "$BLOODSHOT_CHANNEL" \
+            --out "$bin"
+          [[ -x "$bin" ]] || { echo "::error::Missing executable $bin"; exit 1; }
+          got="$("$bin" --version)"
+          [[ "$got" == "bloodshot $BLOODSHOT_VERSION" ]] || {
+            echo "::error::bloodshot --version returned '$got', expected 'bloodshot $BLOODSHOT_VERSION'"
+            exit 1
+          }
+          stage="$(mktemp -d)"
+          cp "$bin" "$stage/bloodshot"
+          chmod 755 "$stage/bloodshot"
+          cp LICENSE THIRD-PARTY-NOTICES.md "$stage/"
+          tar -C "$stage" -czf "$RUNNER_TEMP/unsigned/bloodshot-$BLOODSHOT_VERSION-linux-x64.tar.gz" \
+            bloodshot LICENSE THIRD-PARTY-NOTICES.md
+      - id: pack
+        name: Record Linux tarball digest
+        env:
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+        run: |
+          tarball="$RUNNER_TEMP/unsigned/bloodshot-$BLOODSHOT_VERSION-linux-x64.tar.gz"
+          [[ -f "$tarball" ]] || { echo "::error::Missing $tarball"; exit 1; }
+          digest="$(sha256sum "$tarball" | awk '{ print $1 }')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-linux-x64
+          path: ${{ runner.temp }}/unsigned/bloodshot-${{ needs.plan.outputs.release-version }}-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  source:
+    name: source tarball
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: pack
+        name: Archive the released commit
+        env:
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source"
+          name="bloodshot-source-${BLOODSHOT_VERSION}.tar.gz"
+          git archive --format=tar.gz --prefix="bloodshot-${BLOODSHOT_VERSION}/" -o "$RUNNER_TEMP/source/$name" HEAD
+          (cd "$RUNNER_TEMP/source" && sha256sum "$name" > "$name.sha256")
+          digest="$(sha256sum "$RUNNER_TEMP/source/$name" | awk '{ print $1 }')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: source-tarball
+          path: ${{ runner.temp }}/source
           if-no-files-found: error
           retention-days: 1
 
@@ -153,13 +277,11 @@ jobs:
           sparse-checkout: /.github/release/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-
       - name: Download unsigned binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: unsigned-macos-arm64
           path: ${{ runner.temp }}/in
-
       - name: Verify unsigned artifact digest
         env:
           EXPECTED_SHA: ${{ needs.build-macos.outputs.sha256 }}
@@ -170,7 +292,6 @@ jobs:
             echo "::error::Unsigned binary digest mismatch (expected $EXPECTED_SHA, got $actual)."
             exit 1
           }
-
       - name: Require Apple notary identifiers
         env:
           KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
@@ -179,7 +300,6 @@ jobs:
           for name in KEY_ID ISSUER; do
             [[ -n "${!name}" ]] || { echo "::error::Missing required release environment var: $name"; exit 1; }
           done
-
       - id: aws
         name: Assume release signing role via OIDC
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
@@ -190,7 +310,6 @@ jobs:
           aws-region: us-east-1
           output-env-credentials: false
           output-credentials: true
-
       - name: Import signing certificate into ephemeral keychain
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
@@ -201,11 +320,10 @@ jobs:
             APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
             APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
             -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
-
       - id: sign
         name: Sign, notarize, and verify update requirement
         env:
-          BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
           BLOODSHOT_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           BLOODSHOT_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
         run: |
@@ -215,7 +333,6 @@ jobs:
           digest="$(awk '{ print $1 }' "$RUNNER_TEMP/out/bloodshot-${BLOODSHOT_VERSION}-macos-arm64.tar.gz.sha256")"
           [[ -n "$digest" ]] || { echo "::error::Missing signed tarball SHA-256 output."; exit 1; }
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-
       - name: Clean up signing credentials
         if: always()
         run: |
@@ -225,10 +342,80 @@ jobs:
             security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
             rm -rf "$RUNNER_TEMP/credentials"
           fi
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: signed-macos-arm64
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-linux:
+    name: sign-linux (ed25519 release key)
+    if: github.ref == 'refs/heads/dev'
+    needs: [plan, build-linux]
+    concurrency:
+      group: release-sign-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download unsigned Linux tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned-linux-x64
+          path: ${{ runner.temp }}/in
+      - name: Verify unsigned artifact digest
+        env:
+          EXPECTED_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+        run: |
+          tarball="$RUNNER_TEMP/in/bloodshot-${BLOODSHOT_VERSION}-linux-x64.tar.gz"
+          actual="$(sha256sum "$tarball" | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_SHA" ]] || {
+            echo "::error::Unsigned tarball digest mismatch (expected $EXPECTED_SHA, got $actual)."
+            exit 1
+          }
+      - id: aws
+        name: Assume release signing role via OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/bloodshot-release
+          role-session-name: bloodshot-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - id: sign
+        name: Sign the Linux tarball
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+        run: |
+          bash .github/release/with-secrets.sh BLOODSHOT_RELEASE_SIGNING_KEY=bloodshot/release/RELEASE_SIGNING_KEY \
+            -- bash .github/release/sign-linux.sh \
+              "$RUNNER_TEMP/in/bloodshot-${BLOODSHOT_VERSION}-linux-x64.tar.gz" \
+              "$RUNNER_TEMP/out"
+          digest="$(awk '{ print $1 }' "$RUNNER_TEMP/out/bloodshot-${BLOODSHOT_VERSION}-linux-x64.tar.gz.sha256")"
+          [[ -n "$digest" ]] || { echo "::error::Missing signed Linux tarball SHA-256 output."; exit 1; }
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-linux-x64
           path: ${{ runner.temp }}/out
           if-no-files-found: error
           retention-days: 7
@@ -245,7 +432,7 @@ jobs:
     permissions:
       contents: read
     env:
-      BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
       EXPECTED_SHA: ${{ needs.sign-macos.outputs.sha256 }}
     steps:
       - name: Check out release verification requirements only
@@ -255,13 +442,11 @@ jobs:
           sparse-checkout: /.github/release/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-
       - name: Download signed artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: signed-macos-arm64
           path: ${{ runner.temp }}/signed
-
       - name: Verify digest, codesign update requirement, notarization, and smoke test
         run: |
           dir="$RUNNER_TEMP/signed"
@@ -292,9 +477,44 @@ jobs:
             exit 1
           }
 
+  verify-linux:
+    name: verify-linux (unprivileged)
+    if: github.ref == 'refs/heads/dev'
+    needs: [plan, sign-linux]
+    concurrency:
+      group: release-verify-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+      EXPECTED_SHA: ${{ needs.sign-linux.outputs.sha256 }}
+    steps:
+      - name: Check out release verification requirements only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download signed Linux artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-linux-x64
+          path: ${{ runner.temp }}/signed
+      - name: Verify digest, signature and archive contents
+        run: |
+          dir="$RUNNER_TEMP/signed"
+          tarball="$dir/bloodshot-${BLOODSHOT_VERSION}-linux-x64.tar.gz"
+          actual="$(sha256sum "$tarball" | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_SHA" ]] || { echo "::error::Signed Linux tarball digest mismatch."; exit 1; }
+          bash .github/release/verify-linux.sh "$dir"
+
   publish:
     name: publish (anoma.ly/release)
-    needs: [plan, sign-macos, verify-macos]
+    needs: [plan, sign-macos, verify-macos, sign-linux, verify-linux]
     concurrency:
       group: release-publish-${{ needs.plan.outputs.channel }}
       cancel-in-progress: false
@@ -306,9 +526,11 @@ jobs:
       contents: read
       id-token: write
     env:
-      BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
-      BLOODSHOT_CHANNEL: ${{ needs.plan.outputs.channel }}
-      EXPECTED_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+      RELEASE: ${{ needs.plan.outputs.service }}
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+      BLOODSHOT_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+      EXPECTED_MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+      EXPECTED_LINUX_SHA: ${{ needs.sign-linux.outputs.sha256 }}
     steps:
       - name: Check out release scripts only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -317,19 +539,336 @@ jobs:
           sparse-checkout: /.github/release/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-
-      - name: Download signed artifact
+      - name: Download signed macOS artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: signed-macos-arm64
-          path: ${{ runner.temp }}/signed
-
-      - name: Verify signed artifact digest
+          path: ${{ runner.temp }}/in-macos
+      - name: Download signed Linux artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-linux-x64
+          path: ${{ runner.temp }}/in-linux
+      - name: Verify signed artifacts and assemble the release directory
         run: |
-          tarball="$RUNNER_TEMP/signed/bloodshot-${BLOODSHOT_VERSION}-macos-arm64.tar.gz"
-          [[ "$(sha256sum "$tarball" | awk '{ print $1 }')" == "$EXPECTED_SHA" ]] || exit 1
-
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          cp "$RUNNER_TEMP/in-macos/"* "$dist/"
+          cp "$RUNNER_TEMP/in-linux/"* "$dist/"
+          cp .github/release/install.sh "$dist/install.sh"
+          mac="$dist/bloodshot-$BLOODSHOT_VERSION-macos-arm64.tar.gz"
+          linux="$dist/bloodshot-$BLOODSHOT_VERSION-linux-x64.tar.gz"
+          actual_mac="$(sha256sum "$mac" | awk '{ print $1 }')"
+          actual_linux="$(sha256sum "$linux" | awk '{ print $1 }')"
+          [[ "$actual_mac" == "$EXPECTED_MACOS_SHA" ]] || { echo "::error::macOS artifact digest mismatch."; exit 1; }
+          [[ "$actual_linux" == "$EXPECTED_LINUX_SHA" ]] || { echo "::error::Linux artifact digest mismatch."; exit 1; }
+          bash .github/release/verify-linux.sh "$dist"
       - name: Publish to anoma.ly/release via OIDC and verify served bytes
         env:
-          MACOS_TARBALL: ${{ runner.temp }}/signed/bloodshot-${{ needs.plan.outputs.version }}-macos-arm64.tar.gz
-        run: bash .github/release/publish.sh
+          NOTES_URL: ${{ needs.plan.outputs.notes-url }}
+        run: bash .github/release/release-service.sh publish "$RUNNER_TEMP/dist" "$NOTES_URL"
+
+  github:
+    name: Tag and GitHub release
+    needs: [plan, publish, verify-macos, verify-linux, source]
+    if: >-
+      ${{ !cancelled() && (
+        (needs.plan.outputs.channel == 'stable' && needs.publish.result == 'success')
+        || (needs.plan.outputs.channel == 'check'
+            && needs.verify-macos.result == 'success'
+            && needs.verify-linux.result == 'success') ) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ github.sha }}
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+      BLOODSHOT_RELEASE_COMMIT: ${{ github.sha }}
+      BLOODSHOT_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      BLOODSHOT_RELEASE_SOURCE: ${{ github.workspace }}
+      EXPECTED_MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+      EXPECTED_LINUX_SHA: ${{ needs.sign-linux.outputs.sha256 }}
+      EXPECTED_SOURCE_SHA: ${{ needs.source.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /changelog/
+          sparse-checkout-cone-mode: false
+      - name: Tag
+        env:
+          BLOODSHOT_RELEASE_TAG_TEST: ${{ needs.plan.outputs.channel == 'check' && '1' || '' }}
+        run: bash .github/release/tag-release.sh
+      - name: Download signed macOS artifact
+        if: needs.plan.outputs.channel == 'stable'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-macos-arm64
+          path: ${{ runner.temp }}/in-macos
+      - name: Download signed Linux artifact
+        if: needs.plan.outputs.channel == 'stable'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-linux-x64
+          path: ${{ runner.temp }}/in-linux
+      - name: Download source tarball
+        if: needs.plan.outputs.channel == 'stable'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: source-tarball
+          path: ${{ runner.temp }}/in-source
+      - name: GitHub release
+        if: needs.plan.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          cp "$RUNNER_TEMP/in-macos/"* "$dist/"
+          cp "$RUNNER_TEMP/in-linux/"* "$dist/"
+          cp "$RUNNER_TEMP/in-source/"* "$dist/"
+          cp .github/release/install.sh "$dist/install.sh"
+          actual_mac="$(sha256sum "$dist/bloodshot-$BLOODSHOT_VERSION-macos-arm64.tar.gz" | awk '{ print $1 }')"
+          actual_linux="$(sha256sum "$dist/bloodshot-$BLOODSHOT_VERSION-linux-x64.tar.gz" | awk '{ print $1 }')"
+          actual_source="$(sha256sum "$dist/bloodshot-source-$BLOODSHOT_VERSION.tar.gz" | awk '{ print $1 }')"
+          [[ "$actual_mac" == "$EXPECTED_MACOS_SHA" ]] || { echo "::error::macOS artifact digest mismatch."; exit 1; }
+          [[ "$actual_linux" == "$EXPECTED_LINUX_SHA" ]] || { echo "::error::Linux artifact digest mismatch."; exit 1; }
+          [[ "$actual_source" == "$EXPECTED_SOURCE_SHA" ]] || { echo "::error::Source tarball digest mismatch."; exit 1; }
+          bash .github/release/publish-github-release.sh "$dist"
+
+  homebrew-stage:
+    name: Homebrew formula
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.channel == 'stable' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      VERSION: ${{ needs.plan.outputs.release-version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: stage
+        name: Render, check and install the formula
+        run: |
+          set -euo pipefail
+          bash .github/release/stage-homebrew.sh "$VERSION" "$RUNNER_TEMP/brew"
+          digest="$(shasum -a 256 "$RUNNER_TEMP/brew/bloodshot.rb" | awk '{ print $1 }')"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          brew tap anomalyco/tap
+          tap=$(brew --repo anomalyco/tap)
+          cp "$RUNNER_TEMP/brew/bloodshot.rb" "$tap/bloodshot.rb"
+          if brew trust --help > /dev/null 2>&1; then brew trust anomalyco/tap; fi
+          brew readall --os=all --arch=all --aliases anomalyco/tap
+          brew style "anomalyco/tap/bloodshot"
+          brew audit --formula --strict --online "anomalyco/tap/bloodshot"
+          brew install "anomalyco/tap/bloodshot"
+          brew test "anomalyco/tap/bloodshot"
+          { echo '### Homebrew formula'; echo '~~~ruby'; cat "$RUNNER_TEMP/brew/bloodshot.rb"; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-homebrew
+          path: ${{ runner.temp }}/brew
+          if-no-files-found: error
+          retention-days: 1
+
+  homebrew:
+    name: Homebrew
+    needs: [plan, homebrew-stage]
+    if: ${{ !cancelled() && needs.homebrew-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.release-version }}
+      EXPECTED_DIGEST: ${{ needs.homebrew-stage.outputs.digest }}
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: build-homebrew
+          path: ${{ runner.temp }}/in/build-homebrew
+      - name: Verify staged formula digest
+        run: |
+          actual="$(sha256sum "$RUNNER_TEMP/in/build-homebrew/bloodshot.rb" | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_DIGEST" ]] || { echo "::error::Staged formula digest mismatch."; exit 1; }
+      - id: aws
+        name: Assume release role via OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/bloodshot-release
+          role-session-name: bloodshot-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Push to anomalyco/homebrew-tap
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh HOMEBREW_TAP_DEPLOY_KEY=shared/HOMEBREW_TAP_DEPLOY_KEY \
+            -- bash .github/release/push-homebrew.sh "$RUNNER_TEMP/in/build-homebrew/bloodshot.rb" "$VERSION"
+
+  record-brew:
+    name: Record Homebrew distribution
+    needs: [plan, homebrew]
+    if: ${{ !cancelled() && needs.homebrew.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+      BLOODSHOT_RELEASE_CHANNEL: stable
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: bash .github/release/release-service.sh distribution brew "$BLOODSHOT_VERSION"
+
+  aur-stage:
+    name: AUR package
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: archlinux:base-devel
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      VERSION: ${{ needs.plan.outputs.release-version }}
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git curl jq ca-certificates
+          useradd --create-home builder
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: stage
+        name: Stage, build and test bloodshot-bin
+        run: |
+          set -euo pipefail
+          cp -R .github/release /home/builder/release
+          chown -R builder: /home/builder/release
+          runuser -u builder -- /home/builder/release/stage-aur.sh "$VERSION" /home/builder/aur
+          runuser -u builder -- bash -c "cd /home/builder/aur && makepkg -f --noconfirm"
+          pacman -U --noconfirm /home/builder/aur/bloodshot-bin-*.pkg.tar.zst
+          test "$(bloodshot --version)" = "bloodshot $VERSION"
+          mkdir -p "$RUNNER_TEMP/aur"
+          cp /home/builder/aur/PKGBUILD /home/builder/aur/.SRCINFO "$RUNNER_TEMP/aur/"
+          digest="$(cat "$RUNNER_TEMP/aur/PKGBUILD" "$RUNNER_TEMP/aur/.SRCINFO" | sha256sum | awk '{ print $1 }')"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          { echo '### AUR PKGBUILD'; echo '~~~'; cat /home/builder/aur/PKGBUILD; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-aur
+          path: ${{ runner.temp }}/aur
+          if-no-files-found: error
+          retention-days: 1
+
+  aur:
+    name: AUR
+    needs: [plan, aur-stage]
+    if: ${{ !cancelled() && needs.aur-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_DIGEST: ${{ needs.aur-stage.outputs.digest }}
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: build-aur
+          path: ${{ runner.temp }}/in/build-aur
+      - name: Verify staged AUR files digest
+        run: |
+          actual="$(cat "$RUNNER_TEMP/in/build-aur/PKGBUILD" "$RUNNER_TEMP/in/build-aur/.SRCINFO" | sha256sum | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_DIGEST" ]] || { echo "::error::Staged AUR files digest mismatch."; exit 1; }
+      - id: aws
+        name: Assume release role via OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/bloodshot-release
+          role-session-name: bloodshot-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Push to the AUR
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh AUR_SSH_KEY=shared/AUR_SSH_KEY \
+            -- bash .github/release/push-aur.sh "$RUNNER_TEMP/in/build-aur"
+
+  record-aur:
+    name: Record AUR distribution
+    needs: [plan, aur]
+    if: ${{ !cancelled() && needs.aur.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.release-version }}
+      BLOODSHOT_RELEASE_CHANNEL: stable
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: bash .github/release/release-service.sh distribution aur "$BLOODSHOT_VERSION"
