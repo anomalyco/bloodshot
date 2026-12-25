@@ -3,7 +3,7 @@
 [Inspect a movie](#inspect-an-encoded-movie) ·
 [Edit a take](#edit-a-take-without-rebuilding) ·
 [Cut a timeline](#cut-a-live-shot-into-a-timeline) ·
-[Live Baku clips](#live-baku-clips-macos-and-linux)
+[Live stream-plate clips](#live-stream-plate-clips-macos-and-linux)
 
 Run these commands from the repository root after [setup](setup.md).
 
@@ -120,10 +120,10 @@ The live input supplies opaque pictures. Put sound on its own track. Use
 to an animated GLB and a Blood joint track with `./scripts/bloodshot performance mocap`. For a box
 transfer, the separate score compiler directs mass, grip geometry, fatigue and timing.
 
-## Live Baku clips (macOS and Linux)
+## Live stream-plate clips (macOS and Linux)
 
-`--engine linear` can read a scene already open in a local Baku session over
-pure-binary `baku.bin-rpc/1` (`BKU1`, opcodes `0x0f` `SessionInfo`, `0x10`
+`--engine linear` can read a scene already open in a local external stream-plate daemon session over
+pure-binary `plate.bin-rpc/1` (`BKU1`, opcodes `0x0f` `SessionInfo`, `0x10`
 `RenderFrame`, `0x1a` `RenderSequence`; zero JSON on the wire and zero
 Psychoscript). Use one session for each live `.blend`. For example, after
 opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
@@ -133,9 +133,9 @@ opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
 {
   "version": 1, "size": [1920, 1080], "rate": "24",
   "media": {
-    "a": {"type":"baku", "blend":"shotA.blend", "session":"shotA", "scene":"Scene",
+    "a": {"type":"stream_plate", "blend":"shotA.blend", "session":"shotA", "scene":"Scene",
           "camera":"Cam_Hero", "passes":["beauty"], "frames":48, "frame_origin":1},
-    "b": {"type":"baku", "blend":"shotB.blend", "session":"shotB", "frames":48}
+    "b": {"type":"stream_plate", "blend":"shotB.blend", "session":"shotB", "frames":48}
   },
   "clips": [
     {"id":"first", "src":"a", "at":0, "in":0, "duration":48, "track":0},
@@ -160,25 +160,25 @@ opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
   `film_transparent` override the render. Scene and light edits stay in
   `ba run *.blood` (inline `lights` overrides were removed). HALF or FLOAT EXR
   channels decode into associated RGBA16F.
-* Multi-layer EXR (`OPEN_EXR_MULTILAYER`) is supported on `SEQ_BAKU` on both
+* Multi-layer EXR (`OPEN_EXR_MULTILAYER`) is supported on `SEQ_STREAM` on both
   macOS and Linux: set `layer` (e.g. `"ViewLayer.Depth"`) to select one named
   EXR layer, or `layers` to map pass roles (`shadow_mult`, `indirect_add`,
   `beauty`, `matte`) to EXR layer names. Slots sharing the same render settings
   share one cached multi-layer EXR per frame.
-* No daemon is spawned or stopped by Bloodshot. `BAKU_RUNTIME_DIR` defaults to
-  `~/.baku`. A missing session, wrong open file/scene, malformed reply or
+* No daemon is spawned or stopped by Bloodshot. `BLOODSHOT_PLATE_RUNTIME_DIR` defaults to
+  `~/.stream-plate`. A missing session, wrong open file/scene, malformed reply or
   timeout fails the request; failed renders are not replayed. Use
-  `bloodshot project freeze` to seal cached live Baku sources into portable
-  `baku.take/1` bundles before packaging.
+  `bloodshot project freeze` to seal cached live stream-plate sources into portable
+  `plate.take/1` bundles before packaging.
 
-Rendered EXRs live in Baku's persistent `ba-frames` store (`use_cache: true`)
+Rendered EXRs live in the stream-plate daemon's persistent `ba-frames` store (`use_cache: true`)
 and are never deleted by Bloodshot. Freshness uses two tiers: a fast O(1)
 `(pid, producer_generation)` fence (read-only commands never bump it) followed
 by a per-camera `sequence_digest` check when the fence moves, so editing one
 camera leaves sibling cameras in the same `.blend` cached and undoing an edit
 hits the persistent EXR cache with zero renders. On `project render`, Bloodshot
 preflights the exact needed frames and batches them through `RenderSequence`.
-Replies include `cache_stats`, `baku_renders`, `baku_cached` and `frame_hash`.
+Replies include `cache_stats`, `stream_renders`, `stream_cached` and `frame_hash`.
 
-The `BKU1` wire codec and IPC helpers live in `src/project/media/baku_wire*.blood` and
-`src/project/media/baku_ipc.blood`.
+The `BKU1` wire codec and IPC helpers live in `src/project/media/plate_wire*.blood` and
+`src/project/media/plate_ipc.blood`.

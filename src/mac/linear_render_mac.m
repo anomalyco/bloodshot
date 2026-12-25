@@ -13,7 +13,7 @@
 #import "media_shared.h"
 #import "metal_shared.h"
 
-#include "../baku_ipc.h"
+#include "../plate_ipc.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -26,7 +26,7 @@
 
 enum { CAMERAS = 2, PLATES = 4 };
 enum { MOVIE, EXR_STILL, EXR_SEQUENCE };
-enum { SEQ_STILL, SEQ_PATTERN, SEQ_LIST, SEQ_BAKU, META_PLATE = 4, META_LAYER = 6, META_CACHE = 6 };
+enum { SEQ_STILL, SEQ_PATTERN, SEQ_LIST, SEQ_STREAM, META_PLATE = 4, META_LAYER = 6, META_CACHE = 6 };
 enum { LAYER_CAP = 129, SHA_HEX = 64 };
 
 static uint64_t fail(const char *why) {
@@ -53,15 +53,15 @@ static const char *layer_name(const uint8_t *layer, uint64_t n, char name[LAYER_
     return name;
 }
 
-// A Baku sequence is named by the index the project gave it: decimal 0..15.
-static bool baku_index(const uint8_t *spec, uint64_t n, uint32_t *index) {
+// A stream-plate sequence is named by the index the project gave it: decimal 0..15.
+static bool stream_index(const uint8_t *spec, uint64_t n, uint32_t *index) {
     if (!spec || !n || n > 2) return false;
     uint32_t value = 0;
     for (uint64_t i = 0; i < n; i++) {
         if (spec[i] < '0' || spec[i] > '9') return false;
         value = value * 10u + (uint32_t)(spec[i] - '0');
     }
-    if (value > (uint32_t)BS_BAKU_MAX_INDEX) return false;
+    if (value > (uint32_t)BS_PLATE_MAX_INDEX) return false;
     *index = value;
     return true;
 }
@@ -278,13 +278,13 @@ BLOODSHOT_EXPORT uint64_t bloodshot_linear_bind_seq(uint64_t handle, uint32_t sl
             BsLinearRender *r = lookup(handle);
             char name[PATH_MAX], part[LAYER_CAP], err[BS_ERR_CAP] = {};
             if (!r || r->finished || r->count || (r->output && !r->preview) || slot >= BS_LINEAR_SEQ_SLOTS ||
-                kind > SEQ_BAKU ||
+                kind > SEQ_STREAM ||
                 !layer_name(layer, layer_n, part) || !spec || !spec_n || spec_n > 4ULL * 1024 * 1024 ||
                 memchr(spec, 0, spec_n))
                 return fail("invalid linear sequence binding");
             uint32_t index = 0;
-            if (kind == SEQ_BAKU) {
-                if (!baku_index(spec, spec_n, &index)) return fail("expected a decimal baku sequence index 0..15");
+            if (kind == SEQ_STREAM) {
+                if (!stream_index(spec, spec_n, &index)) return fail("expected a decimal stream sequence index 0..15");
             } else if (kind != SEQ_LIST) {
                 if (!filename(spec, spec_n, name)) return fail("expected an absolute frame pattern or path");
             }
@@ -292,8 +292,8 @@ BLOODSHOT_EXPORT uint64_t bloodshot_linear_bind_seq(uint64_t handle, uint32_t sl
             BsLinearSeqCache *cache = sequence(r);
             if (!cache) return fail("cannot allocate the linear sequence cache");
             bool ok;
-            if (kind == SEQ_BAKU) {
-                ok = bs_linear_seq_bind_baku(cache, slot, index, frame_origin, count, part, err, sizeof(err));
+            if (kind == SEQ_STREAM) {
+                ok = bs_linear_seq_bind_stream(cache, slot, index, frame_origin, count, part, err, sizeof(err));
             } else if (kind == SEQ_LIST) {
                 ok = bs_linear_seq_bind_list(cache, slot, (const char *)spec, (size_t)spec_n, part, err, sizeof(err));
             } else {

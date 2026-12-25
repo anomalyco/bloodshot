@@ -58,7 +58,7 @@ uint64_t bloodshot_canvas_arm_adjustment(
   return 0;
 }
 uint64_t bloodshot_exr_plate_open_seq(uint32_t, int64_t, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t) { return 0; }
-uint64_t bloodshot_exr_plate_open_baku(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+uint64_t bloodshot_exr_plate_open_stream(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
   const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, int64_t, uint64_t, const uint32_t *,
   uint64_t) { return 0; }
 void bloodshot_exr_plate_close(uint64_t) {}

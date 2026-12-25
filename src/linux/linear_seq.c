@@ -6,7 +6,7 @@
 #include "rows.h"
 
 #if !defined(_WIN32)
-#include "../baku_ipc.h"
+#include "../plate_ipc.h"
 #endif
 
 #include <errno.h>
@@ -155,13 +155,13 @@ bool bs_linux_seq_bind_list(BsLinuxSeqCache *c, uint32_t slot, const char *paths
 }
 
 #if !defined(_WIN32)
-// A Baku sequence has no local paths: the Baku bridge owns the files and names each one in its reply.
-bool bs_linux_seq_bind_baku(BsLinuxSeqCache *c, uint32_t slot, uint32_t index,
+// A stream-plate sequence has no local paths: the plate bridge owns the files and names each one in its reply.
+bool bs_linux_seq_bind_stream(BsLinuxSeqCache *c, uint32_t slot, uint32_t index,
                             int64_t frame_origin, uint64_t count, const char *layer,
                             char *err, size_t cap) {
-  if (!c || slot >= BS_LINUX_SEQ_SLOTS || index > BS_BAKU_MAX_INDEX || !seq_range_ok(frame_origin, count))
-    return seq_fail(err, cap, "invalid baku sequence slot, index or frame range");
-  SeqSlot next = {.kind = SEQ_BAKU, .origin = frame_origin, .count = count, .baku_index = index};
+  if (!c || slot >= BS_LINUX_SEQ_SLOTS || index > BS_PLATE_MAX_INDEX || !seq_range_ok(frame_origin, count))
+    return seq_fail(err, cap, "invalid stream sequence slot, index or frame range");
+  SeqSlot next = {.kind = SEQ_STREAM, .origin = frame_origin, .count = count, .stream_index = index};
   if (!seq_check_layer(layer, next.layer, err, cap)) return false;
   if (!seq_evict_slot(c, slot))
     return seq_fail(err, cap, "linear EXR slot %u has active frames in use", slot);
@@ -189,11 +189,11 @@ const BsHalf *bs_linux_seq_fetch(BsLinuxSeqCache *c, uint32_t slot, uint64_t pic
   uint64_t generation = 0;
   bool hit;
 #if !defined(_WIN32)
-  if (bound->kind == SEQ_BAKU) {
-    BsBakuAnswer answer = {0};
-    if (!bs_baku_fetch(bound->baku_index, picture, entry ? entry->generation : 0, &answer, err, cap))
+  if (bound->kind == SEQ_STREAM) {
+    BsPlateAnswer answer = {0};
+    if (!bs_plate_fetch(bound->stream_index, picture, entry ? entry->generation : 0, &answer, err, cap))
       return NULL;
-    hit = answer.kind == BS_BAKU_HIT;
+    hit = answer.kind == BS_PLATE_HIT;
     if (!hit && entry && entry->in_use) {
       seq_fail(err, cap, "live picture changed during composition");
       return NULL;

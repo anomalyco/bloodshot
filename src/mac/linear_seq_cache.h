@@ -1,16 +1,16 @@
 // Residency for linear EXR frames: up to sixteen bound slots, each a still, an indexed
-// sequence (printf or '#' pattern), an explicit path list or a Baku source whose plates
-// the Baku bridge renders on demand over BLOODSHOT_BAKU_FD, decoded into an RGBA16Float plate
+// sequence (printf or '#' pattern), an explicit path list or a stream-plate source whose plates
+// the plate bridge renders on demand over BLOODSHOT_PLATE_FD, decoded into an RGBA16Float plate
 // and kept on the GPU until the byte budget or a rebind takes it away.
 //
-// A Baku picture is asked for by the slot's source index and zero-based picture; the cached
+// A stream-plate picture is asked for by the slot's source index and zero-based picture; the cached
 // plate's generation rides along, so a still-current plate is a hit with no request payload
 // to decode, and a new generation replaces that picture's plate in place.
 //
 // A file-backed frame is identified by its path's lstat identity (device, inode, size,
 // mtime, ctime), so a frame overwritten in place is reloaded once and then hits again, and a
-// reload that fails leaves every cached frame exactly as it was. A Baku picture is identified
-// by the generation the Baku bridge reported instead, pointing at a persistent ba-frames EXR.
+// reload that fails leaves every cached frame exactly as it was. A stream-plate picture is identified
+// by the generation the plate bridge reported instead, pointing at a persistent ba-frames EXR.
 // Hits do no disk I/O and no decode.
 //
 // No locking: one cache belongs to one render thread.
@@ -55,10 +55,10 @@ bool bs_linear_seq_bind_list(BsLinearSeqCache *cache, uint32_t slot, const char 
 bool bs_linear_seq_bind_still(BsLinearSeqCache *cache, uint32_t slot, const char *path,
                               const char *layer, char *err, size_t cap);
 
-// A Baku source: `index` is the sequence as the project numbered it (0..15), pictures are
-// zero based and the Baku bridge adds `frame_origin` when it renders. The plate arrives over
-// BLOODSHOT_BAKU_FD and decodes `layer` ("" for default, or a 1..128 byte EXR layer name).
-bool bs_linear_seq_bind_baku(BsLinearSeqCache *cache, uint32_t slot, uint32_t index,
+// A stream-plate source: `index` is the sequence as the project numbered it (0..15), pictures are
+// zero based and the plate bridge adds `frame_origin` when it renders. The plate arrives over
+// BLOODSHOT_PLATE_FD and decodes `layer` ("" for default, or a 1..128 byte EXR layer name).
+bool bs_linear_seq_bind_stream(BsLinearSeqCache *cache, uint32_t slot, uint32_t index,
                              int64_t frame_origin, uint64_t count, const char *layer,
                              char *err, size_t cap);
 

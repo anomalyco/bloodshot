@@ -1,4 +1,4 @@
-// macOS Metal host for ExrPlateSource / BakuPlate:
+// macOS Metal host for ExrPlateSource / StreamPlate:
 //   - Feeds scene-linear RGBA16Float plates straight into `CanvasSpec.deep` (via
 //     `bs_exr_plate_bound_tex` and `blood_mac_set_external_texture` with UI_EXT_PREMULTIPLIED)
 //     for `edit.json --engine metal` — zero double-gamma, zero 8-bit clipping on full-canvas layers.
@@ -96,13 +96,13 @@ BLOODSHOT_EXPORT uint64_t bloodshot_exr_plate_open_seq(
     return h;
 }
 
-BLOODSHOT_EXPORT uint64_t bloodshot_exr_plate_open_baku(
+BLOODSHOT_EXPORT uint64_t bloodshot_exr_plate_open_stream(
     const uint8_t *session, uint64_t session_n, const uint8_t *blend, uint64_t blend_n,
     const uint8_t *scene, uint64_t scene_n, const uint8_t *camera, uint64_t camera_n,
     const uint8_t *layer, uint64_t layer_n, const uint8_t *passes, uint64_t passes_n,
     int64_t frame_origin, uint64_t count, const uint32_t *cfg, uint64_t cfg_n) {
     char err[BS_ERR_CAP] = {0};
-    uint64_t h = bs_ep_open_baku(session, session_n, blend, blend_n, scene, scene_n,
+    uint64_t h = bs_ep_open_stream(session, session_n, blend, blend_n, scene, scene_n,
                                  camera, camera_n, layer, layer_n, passes, passes_n,
                                  frame_origin, count, cfg, cfg_n, err, sizeof err);
     if (!h) bs_media_set_error(err);

@@ -1,5 +1,5 @@
 // Shared POSIX socketpair IPC helpers for inherited descriptor protocols
-// (src/take_ipc.h and src/baku_ipc.h). Every wait is monotonic-clock and
+// (src/take_ipc.h and src/plate_ipc.h). Every wait is monotonic-clock and
 // poll-bounded, rejects reserved stdio descriptors (fd < 3) and POLLNVAL,
 // suppresses SIGPIPE (SO_NOSIGPIPE on Apple, MSG_NOSIGNAL elsewhere), and
 // shuts down each socket half separately because XNU aborts SHUT_RDWR before

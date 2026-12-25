@@ -44,7 +44,7 @@ core  <  scene  <  verify  <  host  <  leaf
 | `verify` | `src/verify/`, `src/verify/measure/`, `src/verify/picture/`, `src/verify/audio/`, `src/verify/scene/` | Picture/temporal rules, reference comparison and AOV metrics, flash/flicker/seam QA, audio QA, and 3D clearance/fluid gates |
 | `host` | `src/host/ffi/`, `src/host/capture/`, `src/host/encode/`, `src/host/io/`, `src/host/viewer/` | `Host` FFI, capture/shutter loop, streaming encoders, asset/audio/EXR/PBR-cache I/O, and interactive preview/viewer |
 | | `src/host/commands/`, `src/host/measure/`, `src/host/character/`, `src/host/tracking/`, `src/host/tests/` | Film CLI/params, measure/QA/probe CLIs, performance and tracking hosts, and host/GPU/path-tracer tests |
-| | `src/project/doc/`, `src/project/schema/`, `src/project/ops/`, `src/project/render/`, `src/project/media/` | Project documents/JSON/manifests, schema contract, edit ops, render/pack/scopes, and media/Baku/EXR/loudness |
+| | `src/project/doc/`, `src/project/schema/`, `src/project/ops/`, `src/project/render/`, `src/project/media/` | Project documents/JSON/manifests, schema contract, edit ops, render/pack/scopes, and media/stream-plate/EXR/loudness |
 | | `src/project/text/`, `src/project/tracking/`, `src/project/cleanup/`, `src/project/host/`, `src/project/cli/` | Captions/typography/SVG, pin/stabilize/surface tracking, clone/occlude/qualify, Metal project host, and `project` CLI |
 | `leaf` | `src/examples/*/`, `src/cli/`, `src/bloodshot_tests.blood` | Films, standalone CLI entry points, and cross-cutting tests |
 
@@ -173,7 +173,7 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   A `motion.take/1` file stores only non-default absolute values and the control signature.
   Patches (`{"base":"<revision>","set":{"cue":"+350ms","camera.azimuth":null}}`) offset time on
   signed values and reset on `null`, rechecking revision under the project directory lock. At
-  playback, the overlay precedes transient `--set` flags. (`baku.take/1` is separate: it imports
+  playback, the overlay precedes transient `--set` flags. (`plate.take/1` is separate: it imports
   a recorded performance into a timeline.)
 - **`TakeSource` and `TakeFilm<Pose>`.** `src/host/io/take_source.blood` pairs `SceneReader` with a
   synchronous pipe for resident take previews. Each patch is revision-guarded; pixels

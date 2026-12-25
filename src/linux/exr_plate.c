@@ -1,4 +1,4 @@
-// Linux host for ExrPlateSource / BakuPlate:
+// Linux host for ExrPlateSource / StreamPlate:
 //   - Feeds scene-linear RGBA32F backdrops into `bs_expose` (`src/linux/negative.c`) for `.blood`
 //     films (AgX + bloom + halation + transparent Stage overlay composited in display-linear light).
 //   - Binds scene-linear associated RGBA16F plates as straight sRGB RGBA8 external images for
@@ -45,13 +45,13 @@ uint64_t bloodshot_exr_plate_open_seq(
     return h ? h : bs_linux_error(err);
 }
 
-uint64_t bloodshot_exr_plate_open_baku(
+uint64_t bloodshot_exr_plate_open_stream(
     const uint8_t *session, uint64_t session_n, const uint8_t *blend, uint64_t blend_n,
     const uint8_t *scene, uint64_t scene_n, const uint8_t *camera, uint64_t camera_n,
     const uint8_t *layer, uint64_t layer_n, const uint8_t *passes, uint64_t passes_n,
     int64_t frame_origin, uint64_t count, const uint32_t *cfg, uint64_t cfg_n) {
     char err[256] = {0};
-    uint64_t h = bs_ep_open_baku(session, session_n, blend, blend_n, scene, scene_n,
+    uint64_t h = bs_ep_open_stream(session, session_n, blend, blend_n, scene, scene_n,
                                  camera, camera_n, layer, layer_n, passes, passes_n,
                                  frame_origin, count, cfg, cfg_n, err, sizeof err);
     return h ? h : bs_linux_error(err);

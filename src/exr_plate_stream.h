@@ -1,6 +1,6 @@
 #pragma once
-// Internal Baku session-record and sequence-materialization helpers for exr_plate_core.h.
-// Extract one top-level string field from Baku's local on-disk SessionRecord file
+// Internal stream-plate session-record and sequence-materialization helpers for exr_plate_core.h.
+// Extract one top-level string field from the stream-plate daemon's local on-disk SessionRecord file
 // (<runtime>/sessions/<session>.json). Zero JSON is ever sent or received on the socket.
 static inline char *bs_ep_record_field(const char *raw, const char *key) {
     size_t klen = strlen(key);
@@ -38,27 +38,27 @@ static inline char *bs_ep_record_field(const char *raw, const char *key) {
 
 static inline bool bs_ep_read_record(const char *session, char **sock_out, char **tok_out,
                                      char *err, size_t cap) {
-    const char *rt = getenv("BAKU_RUNTIME_DIR");
+    const char *rt = getenv("BLOODSHOT_PLATE_RUNTIME_DIR");
     const char *home = getenv("HOME");
     char path[PATH_MAX];
     int n = (rt && *rt) ? snprintf(path, sizeof path, "%s/sessions/%s.json", rt, session)
-                        : snprintf(path, sizeof path, "%s/.baku/sessions/%s.json", home ? home : "/", session);
+                        : snprintf(path, sizeof path, "%s/.stream-plate/sessions/%s.json", home ? home : "/", session);
     if (n <= 0 || (size_t)n >= sizeof path)
-        return bs_ep_fail(err, cap, "Baku session record path too long");
+        return bs_ep_fail(err, cap, "stream-plate session record path too long");
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return bs_ep_fail(err, cap, "Baku session '%s' is not running (%s)", session, path);
+    if (fd < 0) return bs_ep_fail(err, cap, "stream-plate session '%s' is not running (%s)", session, path);
     char *buf = malloc(65537);
     if (!buf) { close(fd); return bs_ep_fail(err, cap, "out of memory"); }
     ssize_t got = read(fd, buf, 65536);
     close(fd);
-    if (got <= 0 || got >= 65536) { free(buf); return bs_ep_fail(err, cap, "invalid Baku session record %s", path); }
+    if (got <= 0 || got >= 65536) { free(buf); return bs_ep_fail(err, cap, "invalid stream-plate session record %s", path); }
     buf[got] = '\0';
     char *sock = bs_ep_record_field(buf, "socket_path");
     char *tok = bs_ep_record_field(buf, "token");
     free(buf);
     if (!sock || sock[0] != '/') {
         free(sock); free(tok);
-        return bs_ep_fail(err, cap, "Baku session record %s missing socket_path", path);
+        return bs_ep_fail(err, cap, "stream-plate session record %s missing socket_path", path);
     }
     if (tok && !*tok) { free(tok); tok = NULL; }
     *sock_out = sock;
@@ -72,44 +72,44 @@ static inline bool bs_ep_same_blend(const char *opened, const char *want) {
     return realpath(opened, ra) && realpath(want, rb) && strcmp(ra, rb) == 0;
 }
 
-static inline bool bs_ep_baku_info(const char *sock, const char *tok, const BsEpSlot *s,
-                                   bool want_digest, BsBku1SessionInfoRep *rep, char *err, size_t cap) {
+static inline bool bs_ep_stream_info(const char *sock, const char *tok, const BsEpSlot *s,
+                                   bool want_digest, BsPwSessionInfoRep *rep, char *err, size_t cap) {
     static uint32_t seq_id = 1;
     uint32_t id = __atomic_fetch_add(&seq_id, 1, __ATOMIC_RELAXED);
     if (!id) id = 1;
-    BsBku1SessionInfoReq req = {.session = s->session, .want_digest = want_digest, .camera = s->camera};
-    BsBku1Buf pkt = {0};
-    if (!bs_bku1_encode_session_info(&pkt, id, tok, &req, err, cap)) return false;
+    BsPwSessionInfoReq req = {.session = s->session, .want_digest = want_digest, .camera = s->camera};
+    BsPwBuf pkt = {0};
+    if (!bs_pw_encode_session_info(&pkt, id, tok, &req, err, cap)) return false;
     uint8_t *body = NULL; size_t len = 0;
-    bool ok = bs_bku1_roundtrip(sock, &pkt, id, BS_BKU1_REP_SESSION_INFO, want_digest ? 30000 : 5000,
+    bool ok = bs_pw_roundtrip(sock, &pkt, id, BS_PW_REP_SESSION_INFO, want_digest ? 30000 : 5000,
                                 &body, &len, err, cap);
-    bs_bku1_buf_free(&pkt);
+    bs_pw_buf_free(&pkt);
     if (!ok) return false;
-    ok = bs_bku1_decode_session_info(body, len, rep, err, cap);
+    ok = bs_pw_decode_session_info(body, len, rep, err, cap);
     free(body);
     if (!ok) return false;
     if (strcmp(rep->session_id, s->session) != 0 || !rep->pid ||
         strcmp(rep->scene, s->scene) != 0 || !bs_ep_same_blend(rep->filepath, s->blend)) {
-        bs_bku1_session_info_free(rep);
-        return bs_ep_fail(err, cap, "Baku session '%s' has wrong blend or scene", s->session);
+        bs_pw_session_info_free(rep);
+        return bs_ep_fail(err, cap, "stream-plate session '%s' has wrong blend or scene", s->session);
     }
     return true;
 }
 
-static inline bool bs_ep_baku_sync_locked(BsEpSlot *s, const char *sock, const char *tok,
+static inline bool bs_ep_stream_sync_locked(BsEpSlot *s, const char *sock, const char *tok,
                                           char *err, size_t cap) {
-    BsBku1SessionInfoRep info = {0};
-    if (!bs_ep_baku_info(sock, tok, s, false, &info, err, cap)) return false;
+    BsPwSessionInfoRep info = {0};
+    if (!bs_ep_stream_info(sock, tok, s, false, &info, err, cap)) return false;
     uint32_t pid = info.pid;
     uint64_t gen = info.producer_generation;
-    bs_bku1_session_info_free(&info);
+    bs_pw_session_info_free(&info);
     if (s->has_fence && s->fence_pid == pid && s->fence_gen == gen) return true;
-    BsBku1SessionInfoRep dinfo = {0};
-    if (!bs_ep_baku_info(sock, tok, s, true, &dinfo, err, cap)) return false;
+    BsPwSessionInfoRep dinfo = {0};
+    if (!bs_ep_stream_info(sock, tok, s, true, &dinfo, err, cap)) return false;
     bool same = s->has_fence && s->cam_digest && dinfo.sequence_digest &&
                 strcmp(s->cam_digest, dinfo.sequence_digest) == 0;
     if (!same && s->has_fence) {
-        bs_ep_clear_baku_paths(s);
+        bs_ep_clear_stream_paths(s);
         s->version++;
     }
     free(s->cam_digest);
@@ -117,25 +117,25 @@ static inline bool bs_ep_baku_sync_locked(BsEpSlot *s, const char *sock, const c
     s->fence_pid = dinfo.pid;
     s->fence_gen = dinfo.producer_generation;
     s->has_fence = true;
-    bs_bku1_session_info_free(&dinfo);
+    bs_pw_session_info_free(&dinfo);
     return true;
 }
 
-static inline bool bs_ep_baku_materialize_locked(BsEpSlot *s, uint64_t first, uint64_t n,
+static inline bool bs_ep_stream_materialize_locked(BsEpSlot *s, uint64_t first, uint64_t n,
                                                  uint32_t hint_w, uint32_t hint_h,
                                                  char *err, size_t cap) {
     if (first >= s->count || !n || n > s->count - first)
-        return bs_ep_fail(err, cap, "Baku plate prefetch range outside [0, %llu)", (unsigned long long)s->count);
+        return bs_ep_fail(err, cap, "stream plate prefetch range outside [0, %llu)", (unsigned long long)s->count);
     char *sock = NULL, *tok = NULL;
     if (!bs_ep_read_record(s->session, &sock, &tok, err, cap)) return false;
-    if (!bs_ep_baku_sync_locked(s, sock, tok, err, cap)) {
+    if (!bs_ep_stream_sync_locked(s, sock, tok, err, cap)) {
         free(sock);
         free(tok);
         return false;
     }
-    if (!s->baku_paths) {
-        s->baku_paths = calloc((size_t)s->count, sizeof(char *));
-        if (!s->baku_paths) {
+    if (!s->stream_paths) {
+        s->stream_paths = calloc((size_t)s->count, sizeof(char *));
+        if (!s->stream_paths) {
             free(sock);
             free(tok);
             return bs_ep_fail(err, cap, "out of memory");
@@ -151,7 +151,7 @@ static inline bool bs_ep_baku_materialize_locked(BsEpSlot *s, uint64_t first, ui
     for (uint64_t i = 0; i < n; i++) {
         uint64_t pic = first + i;
         BsEpStat st;
-        if (!s->baku_paths[pic] || !bs_ep_stat_of(s->baku_paths[pic], &st))
+        if (!s->stream_paths[pic] || !bs_ep_stat_of(s->stream_paths[pic], &st))
             frames[need++] = (int32_t)(s->origin + (int64_t)pic);
     }
     if (!need) {
@@ -166,7 +166,7 @@ static inline bool bs_ep_baku_materialize_locked(BsEpSlot *s, uint64_t first, ui
     uint32_t w = s->req_w ? s->req_w : hint_w;
     uint32_t h = s->req_h ? s->req_h : hint_h;
     const char *def_pass = "beauty";
-    BsBku1RenderSeqReq req = {
+    BsPwRenderSeqReq req = {
         .session = s->session, .frames = frames, .frame_count = need,
         .width = w, .height = h, .percentage = 100, .samples = s->samples,
         .engine = s->engine, .device = s->device, .file_format = s->file_format,
@@ -175,42 +175,42 @@ static inline bool bs_ep_baku_materialize_locked(BsEpSlot *s, uint64_t first, ui
         .pass_count = s->pass_count ? s->pass_count : 1,
         .output_dir = NULL, .use_cache = true,
     };
-    BsBku1Buf pkt = {0};
-    bool ok = bs_bku1_encode_render_seq(&pkt, id, tok, &req, err, cap);
+    BsPwBuf pkt = {0};
+    bool ok = bs_pw_encode_render_seq(&pkt, id, tok, &req, err, cap);
     free(frames);
     uint8_t *body = NULL; size_t blen = 0;
     uint64_t timeout_ms = 300000u + (uint64_t)need * 60000u;
-    if (ok) ok = bs_bku1_roundtrip(sock, &pkt, id, BS_BKU1_REP_RENDER_SEQUENCE, timeout_ms, &body, &blen, err, cap);
-    bs_bku1_buf_free(&pkt);
+    if (ok) ok = bs_pw_roundtrip(sock, &pkt, id, BS_PW_REP_RENDER_SEQUENCE, timeout_ms, &body, &blen, err, cap);
+    bs_pw_buf_free(&pkt);
     free(sock); free(tok);
     if (!ok) return false;
-    BsBku1RenderSeqRep rep = {0};
-    ok = bs_bku1_decode_render_seq(body, blen, &rep, err, cap);
+    BsPwRenderSeqRep rep = {0};
+    ok = bs_pw_decode_render_seq(body, blen, &rep, err, cap);
     free(body);
     if (!ok) return false;
     if (rep.producer_generation != s->fence_gen) {
-        bs_bku1_render_seq_free(&rep);
-        return bs_ep_fail(err, cap, "Baku session '%s' changed while rendering", s->session);
+        bs_pw_render_seq_free(&rep);
+        return bs_ep_fail(err, cap, "stream-plate session '%s' changed while rendering", s->session);
     }
     for (size_t i = 0; i < rep.frame_count; i++) {
         int64_t pic = (int64_t)rep.frames[i].frame - s->origin;
         if (pic >= 0 && (uint64_t)pic < s->count) {
-            free(s->baku_paths[pic]);
-            s->baku_paths[pic] = strdup(rep.frames[i].path);
+            free(s->stream_paths[pic]);
+            s->stream_paths[pic] = strdup(rep.frames[i].path);
         }
     }
     s->rendered_total += rep.rendered_count;
     s->cached_total += rep.cached_count;
-    if (getenv("BLOODSHOT_BAKU_TRACE")) {
-        fprintf(stderr, "baku-plate %s rendered=%u cached=%u digest=%s\n",
+    if (getenv("BLOODSHOT_PLATE_TRACE")) {
+        fprintf(stderr, "stream-plate %s rendered=%u cached=%u digest=%s\n",
                 s->session, rep.rendered_count, rep.cached_count,
                 rep.sequence_digest ? rep.sequence_digest : "");
         fflush(stderr);
     }
-    bs_bku1_render_seq_free(&rep);
+    bs_pw_render_seq_free(&rep);
     for (uint64_t i = 0; i < n; i++) {
-        if (!s->baku_paths[first + i])
-            return bs_ep_fail(err, cap, "Baku RenderSequence omitted frame %lld",
+        if (!s->stream_paths[first + i])
+            return bs_ep_fail(err, cap, "stream-plate RenderSequence omitted frame %lld",
                               (long long)(s->origin + (int64_t)(first + i)));
     }
     return true;
