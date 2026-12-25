@@ -155,6 +155,9 @@ brew install anomalyco/tap/bloodshot
 # Arch Linux
 yay -S bloodshot-bin
 
+# npm (macOS arm64 and Linux x86_64)
+npm install -g @anomaly/bloodshot@latest
+
 # Windows uses source builds
 ```
 

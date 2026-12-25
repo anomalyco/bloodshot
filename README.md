@@ -80,6 +80,17 @@ yay -S bloodshot-bin
 
 Or use any other AUR helper; the package is `bloodshot-bin`.
 
+### npm
+
+macOS arm64 and Linux x86_64:
+
+```sh
+npm install -g @anomaly/bloodshot@latest
+```
+
+Installs the platform binary through `@anomaly/bloodshot-linux-x64` or
+`@anomaly/bloodshot-darwin-arm64` with no install scripts.
+
 ### Build from source
 
 For development, custom builds, or Windows x64 (experimental):

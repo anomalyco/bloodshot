@@ -28,7 +28,8 @@ client_run() { RELEASE=$RELEASE bash "$client" "$@"; }
 
 distributions='[
   {"kind": "aur", "package": "bloodshot-bin", "command": "yay -Syu bloodshot-bin"},
-  {"kind": "brew", "formula": "anomalyco/tap/bloodshot", "command": "brew upgrade anomalyco/tap/bloodshot"}
+  {"kind": "brew", "formula": "anomalyco/tap/bloodshot", "command": "brew upgrade anomalyco/tap/bloodshot"},
+  {"kind": "npm", "package": "@anomaly/bloodshot", "command": "npm install -g @anomaly/bloodshot@latest"}
 ]'
 
 publish() {
