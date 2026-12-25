@@ -30,10 +30,11 @@ starts, concurrent GPU work and the model's resolution affect these times.
 
 For the square plate, warm inference alone had a 47.7 ms median at 518² and
 134 ms at 770² across eight pictures each. Measured with MPS, PyTorch 2.15.0,
-torchvision 0.29.2, diffusers 0.43.0 and transformers 5.27.1. See the
-[model revisions and commands](../docs/cloth.md#not-yet-ported-to-blood).
+torchvision 0.29.2, diffusers 0.43.0 and transformers 5.27.1.
 The ViT-S checkpoint SHA-256 is
 `715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378`.
+For the baked height and gain fields, see the
+[surface track format](../docs/cloth.md#surface-track-format-and-bank-packing).
 
 ## A/B protocol
 

@@ -26,7 +26,9 @@ The original pictures have a print we can follow directly. Use the
 Depth Anything V2 Small and AllTracker standard checkpoints described in
 [cloth depth](cloth-depth.md) and [correspondence](cloth-correspondence.md).
 Use MPS, 512² model input for tracking and the default 518 long edge for
-depth. See the [commands for overlapping folds](../docs/cloth.md#not-yet-ported-to-blood).
+depth. See the [fold bake settings](cloth-depth.md#racing-the-letter-crossing-the-fold)
+and the [surface track format](../docs/cloth.md#surface-track-format-and-bank-packing)
+for the `depths` field that lets sheets overlap.
 
 | Recording | Reference in clip | Query rectangle | Median detail agreement | p90 local acceleration |
 |---|---:|---|---:|---:|
