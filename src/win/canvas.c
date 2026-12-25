@@ -319,6 +319,7 @@ uint64_t bloodshot_canvas_arm_base(uint64_t host, uint32_t w, uint32_t h,
   const uint32_t prev_w = frame.w, prev_h = frame.h;
   frame.w = w;
   frame.h = h;
+  frame.params.stride = (w + 63) & ~63u;
   if (!arm()) {
     frame.w = prev_w;
     frame.h = prev_h;
@@ -336,7 +337,6 @@ uint64_t bloodshot_canvas_arm_base(uint64_t host, uint32_t w, uint32_t h,
   frame.params.flags |= final ? 16u : 0u;
   frame.host = host;
   frame.high = scale == 4.0f;
-  frame.params.stride = (w + 63) & ~63u;
   frame.params.seed = seed;
   memset(frame.params.grade, 0, sizeof frame.params.grade);
   memcpy(frame.cinema, cinema, sizeof frame.cinema);
