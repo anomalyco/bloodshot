@@ -16,7 +16,7 @@ We will acknowledge your report, work on a fix with you, and coordinate disclosu
 ## What is in scope
 
 - **Native rendering and media bindings** (`src/mac/`, `src/linux/`, `src/win/`, `tools/frames/`): memory-safety bugs when decoding untrusted images, videos, EXR frames, glTF/OBJ geometry, or project/IPC inputs.
-- **CLI and self-update** (`src/cli/`, `scripts/install-toolchain.sh`): flaws in download verification, code-signature checks, or archive extraction.
+- **CLI, installer and self-update** (`src/cli/`, `.github/release/install.sh`, `scripts/install-toolchain.sh`): flaws in download verification, code-signature or ed25519 signature checks, receipt handling, or archive extraction.
 - **Build and release tooling** (`.github/workflows/`, `.github/release/`, `thorn.js`): anything that exposes release credentials or alters a published artifact.
 
 ## Trust boundaries

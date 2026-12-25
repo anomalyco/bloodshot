@@ -212,6 +212,95 @@ priv fn apply_staged_mode(path: str, target_mode: u16) -> Option<str>
     .None
 }
 
+@derive(std.Json)
+priv struct InstallReceipt {
+    app: str
+    artifact: str
+    channel: str
+    method: str
+    root: str
+}
+
+priv fn direct_install_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.len() == 0 { return .None }
+    let data_home = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => if v.len() > 0 { v.clone() } else { std.path.join(home, ".local/share") }
+        .None => std.path.join(home, ".local/share")
+    }
+    let receipt_path = std.path.join(std.path.join(data_home, "bloodshot"), "install.json")
+    let raw = try { std.sys.Fs.read(receipt_path)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let receipt = try { std.json.decode_bytes<InstallReceipt>(raw.view_of())? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if receipt.app != "bloodshot" || receipt.artifact != "cli" || receipt.method != "direct" {
+        return .None
+    }
+    .Some(receipt.root.clone())
+}
+
+priv fn verify_sha256_file(dir: str, name: str, expected: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let sum_file = std.path.join(dir, "expected.sha256")
+    let sum_line = "$expected  $name\n"
+    try { std.sys.Fs.write_atomic(sum_file, sum_line)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if run_cmd_in("sha256sum", dir, ["-c", "expected.sha256"]).is_ok() { return true }
+    run_cmd_in("shasum", dir, ["-a", "256", "-c", "expected.sha256"]).is_ok()
+}
+
+priv fn verify_linux_signature(stage_dir: str, tarball_name: str, binary_sha: str, sig: ReleaseTarget) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } {
+    if !is_valid_sha256(sig.sha256) { return .Some("invalid SHA-256 digest for Linux signature in manifest") }
+    let .Some(sig_url) = resolve_download_url(sig.url) else {
+        return .Some("rejected untrusted Linux signature URL in manifest")
+    }
+    let sig_path = std.path.join(stage_dir, "bloodshot.sig")
+    if !run_cmd("curl", [
+        "-fsSL",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--proto-redir", "=https",
+        "--retry", "2",
+        "--max-time", "60",
+        "-A", user_agent(),
+        "-o", sig_path.clone(),
+        sig_url,
+    ]) {
+        return .Some("Linux signature download failed")
+    }
+    let st = try { std.sys.Fs.lstat(sig_path)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to inspect downloaded Linux signature")
+    }
+    if st.kind != std.sys.FileKind.File || st.len != 64u64 {
+        return .Some("Linux signature is not 64 bytes")
+    }
+    if sig.size > 0 && st.len != sig.size {
+        return .Some("Linux signature size mismatch")
+    }
+    if !verify_sha256_file(stage_dir, "bloodshot.sig", sig.sha256) {
+        return .Some("Linux signature SHA-256 verification failed")
+    }
+    let pem_path = std.path.join(stage_dir, "linux-signing.pub")
+    let pem = "-----BEGIN PUBLIC KEY-----\n$LINUX_SIGNING_KEY\n-----END PUBLIC KEY-----\n"
+    try { std.sys.Fs.write_atomic(pem_path, pem)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to write Linux signing key")
+    }
+    let msg_path = std.path.join(stage_dir, "linux-signed.txt")
+    let msg = "anomaly.bloodshot.linux-artifact.v1\n$binary_sha\n"
+    try { std.sys.Fs.write_atomic(msg_path, msg)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to write Linux signature message")
+    }
+    if !run_cmd("openssl", [
+        "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pem_path, "-in", msg_path, "-sigfile", sig_path,
+    ]) {
+        return .Some("Linux release signature does not verify")
+    }
+    .None
+}
+
 priv fn fetch_manifest(tmp_path: str) -> Option<ReleaseManifest> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let url = manifest_url()
     let res = run_cmd_in("curl", "", [
@@ -259,8 +348,10 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
         return 0u8
     }
 
-    let .Some(target) = m.release.targets.macos_arm64 else {
-        std.sys.Stdio.eprintln("bloodshot update: no macos-arm64 target in manifest for $latest")
+    let host = host_targets(m.release.targets)
+    let sig_opt = host.signature
+    let .Some(target) = host.target else {
+        std.sys.Stdio.eprintln("bloodshot update: no ${host_target_label()} target in manifest for $latest")
         return 1u8
     }
 
@@ -314,6 +405,14 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
             return 1u8
         }
     }
+    let .Some(receipt_root) = direct_install_root() else {
+        std.sys.Stdio.eprintln("bloodshot update: install at '$exe' has no direct install.json receipt; reinstall with the install script or use your package manager")
+        return 1u8
+    }
+    if receipt_root != exe_dir {
+        std.sys.Stdio.eprintln("bloodshot update: install at '$exe' is not owned by the Bloodshot installer receipt '$receipt_root'")
+        return 1u8
+    }
 
     let .Some(stage_dir) = make_temp_dir(exe_dir, ".bloodshot-update") else {
         std.sys.Stdio.eprintln("bloodshot update: failed to create staging directory in '$exe_dir'")
@@ -352,17 +451,20 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
         return 1u8
     }
 
-    let sum_file = std.path.join(stage_dir, "expected.sha256")
-    let sum_line = "${target.sha256}  bloodshot.tar.gz\n"
-    try { std.sys.Fs.write_atomic(sum_file, sum_line)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bloodshot update: failed to write checksum file")
-            return 1u8
-        }
-    }
-    if !run_cmd_in("shasum", stage_dir, ["-a", "256", "-c", "expected.sha256"]).is_ok() {
+    if !verify_sha256_file(stage_dir, "bloodshot.tar.gz", target.sha256) {
         std.sys.Stdio.eprintln("bloodshot update: SHA-256 verification failed")
         return 1u8
+    }
+
+    if std.os.target() is .Linux {
+        let .Some(sig) = sig_opt else {
+            std.sys.Stdio.eprintln("bloodshot update: no linux-x64-sig target in manifest for $latest")
+            return 1u8
+        }
+        if verify_linux_signature(stage_dir, "bloodshot.tar.gz", target.sha256, sig) is .Some(reason) {
+            std.sys.Stdio.eprintln("bloodshot update: $reason")
+            return 1u8
+        }
     }
 
     if !run_cmd("tar", [
@@ -389,10 +491,12 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
         return 1u8
     }
 
-    let req_arg = "-R=$UPDATE_REQUIREMENT"
-    if !run_cmd("codesign", ["--verify", "--strict", "--check-notarization", req_arg, staged.clone()]) {
-        std.sys.Stdio.eprintln("bloodshot update: codesign update requirement verification failed")
-        return 1u8
+    if std.os.target() is .MacOs {
+        let req_arg = "-R=$UPDATE_REQUIREMENT"
+        if !run_cmd("codesign", ["--verify", "--strict", "--check-notarization", req_arg, staged.clone()]) {
+            std.sys.Stdio.eprintln("bloodshot update: codesign update requirement verification failed")
+            return 1u8
+        }
     }
 
     if apply_staged_mode(staged, target_mode) is .Some(reason) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and stamp the standalone Bloodshot CLI binary for release.
-# Usage: bash scripts/package-cli.sh --target macos-arm64 --version <ver> --channel <ch> --out <path>
+# Usage: bash scripts/package-cli.sh --target macos-arm64|linux-x64 --version <ver> --channel <ch> --out <path>
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +19,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$TARGET" == "macos-arm64" ]] || { echo "package-cli.sh: unsupported target '$TARGET' (expected macos-arm64)" >&2; exit 2; }
+case "$TARGET" in
+  macos-arm64|linux-x64) ;;
+  *) echo "package-cli.sh: unsupported target '$TARGET' (expected macos-arm64 or linux-x64)" >&2; exit 2 ;;
+esac
 [[ -n "$VERSION" && -n "$OUT" ]] || { echo "package-cli.sh: --version and --out are required" >&2; exit 2; }
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "package-cli.sh: invalid version '$VERSION'" >&2; exit 2; }
 [[ "$CHANNEL" =~ ^(check|dev|stable)$ ]] || { echo "package-cli.sh: invalid channel '$CHANNEL'" >&2; exit 2; }
@@ -30,12 +33,36 @@ TC="$ROOT/.toolchain/blood-0.0.23-${BLOOD_SHA:0:9}"
 BLOOD="$TC/bin/blood"
 export BLOOD_STD_STORE="$TC/bin/std-store"
 
+CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-release-cache.XXXXXX")"
+chmod 700 "$CACHE_DIR"
+export BLOOD_CACHE_DIR="$CACHE_DIR"
+
+if [[ "$TARGET" == linux-* && -z "${BLOOD_CC:-}" ]]; then
+  WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
+  if [[ -f "$WGPU_HOME/lib/libwgpu_native.a" ]]; then
+    mkdir -p "$ROOT/target/wgpu-link"
+    ln -sfn "$WGPU_HOME/lib/libwgpu_native.a" "$ROOT/target/wgpu-link/libwgpu_native.a"
+    CC_DRIVER="${BLOODSHOT_CC:-clang}"
+    WRAP="$ROOT/target/package-cli-cc"
+    cat > "$WRAP" <<EOF
+#!/bin/sh
+case " \$* " in
+  *" -c "*) exec "$CC_DRIVER" -I"$WGPU_HOME/include" "\$@" ;;
+  *) exec "$CC_DRIVER" -I"$WGPU_HOME/include" "\$@" -L"$ROOT/target/wgpu-link" -L"$WGPU_HOME/lib" -Wl,-rpath,"$WGPU_HOME/lib" ;;
+esac
+EOF
+    chmod +x "$WRAP"
+    export BLOOD_CC="$WRAP"
+  fi
+fi
+
 CLI_SRC="$ROOT/src/cli/bloodshot.blood"
 ORIG="$(mktemp)"
 cp -p "$CLI_SRC" "$ORIG"
 restore() {
   cp -p "$ORIG" "$CLI_SRC" 2>/dev/null || true
   rm -f "$ORIG"
+  rm -rf "$CACHE_DIR"
 }
 trap restore EXIT
 

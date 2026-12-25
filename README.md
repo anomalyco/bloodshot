@@ -42,10 +42,23 @@ any frame across machines in any order and get the same pixels and audio.
   API with `catalog`, measure renders with `measure` and `qa`, and adjust typed parameters
   with `--set` without recompiling.
 
+## Install the CLI
+
+Bloodshot ships standalone CLI builds for **macOS arm64** and **Linux x86_64** from
+[Anomaly Releases](https://anoma.ly/release/bloodshot/cli/stable.json):
+
+```sh
+curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh
+```
+
+Homebrew (macOS and Linux): `brew install anomalyco/tap/bloodshot`.
+Arch Linux (AUR): `yay -S bloodshot-bin`.
+`bloodshot update` updates direct installs from the stable or dev channel.
+
 ## Get started
 
-On **macOS 15+ with Apple Silicon**, install the latest Xcode Command Line Tools,
-then run:
+On **macOS 15+ with Apple Silicon** or **Linux x86_64**, install the latest Xcode Command
+Line Tools (macOS) or the Linux packages in [Setup](docs/setup.md#linux-headless), then run:
 
 ```sh
 ./scripts/bloodshot setup
