@@ -6,7 +6,7 @@
 
 **A code-first film studio written in [Blood](https://github.com/anomalyco/blood).**
 
-[Get started](#get-started) · [Example films](docs/films.md) · [Make a film](skills/bloodshot/references/first-film.md) · [Docs](docs/)
+[Install](#install) · [Example films](docs/films.md) · [Make a film](skills/bloodshot/references/first-film.md) · [Docs](docs/)
 
 </div>
 
@@ -42,23 +42,53 @@ any frame across machines in any order and get the same pixels and audio.
   API with `catalog`, measure renders with `measure` and `qa`, and adjust typed parameters
   with `--set` without recompiling.
 
-## Install the CLI
+## Install
 
 Bloodshot ships standalone CLI builds for **macOS arm64** and **Linux x86_64** from
-[Anomaly Releases](https://anoma.ly/release/bloodshot/cli/stable.json):
+[Anomaly Releases](https://anoma.ly/release/bloodshot/cli/stable.json). Pick whichever
+install method fits your machine.
+
+### Install script
+
+Works on macOS arm64 and Linux x86_64:
 
 ```sh
 curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh
 ```
 
-Homebrew (macOS and Linux): `brew install anomalyco/tap/bloodshot`.
-Arch Linux (AUR): `yay -S bloodshot-bin`.
-`bloodshot update` updates direct installs from the stable or dev channel.
+The installer verifies the macOS code signature or the Linux ed25519 signature, installs
+`bloodshot` to `~/.local/bin`, and writes an `install.json` receipt. Use
+`BLOODSHOT_INSTALL_CHANNEL=dev` for the dev channel or `BLOODSHOT_INSTALL_DIR` to change
+the install directory. `bloodshot update` updates direct installs from the channel they
+were installed from.
 
-## Get started
+### Homebrew
 
-On **macOS 15+ with Apple Silicon** or **Linux x86_64**, install the latest Xcode Command
-Line Tools (macOS) or the Linux packages in [Setup](docs/setup.md#linux-headless), then run:
+macOS (Apple Silicon) and Linux x86_64:
+
+```sh
+brew install anomalyco/tap/bloodshot
+```
+
+Upgrade with `brew upgrade anomalyco/tap/bloodshot`.
+
+### Arch Linux (AUR)
+
+```sh
+yay -S bloodshot-bin
+```
+
+Or use any other AUR helper; the package is `bloodshot-bin`.
+
+### Build from source
+
+For development, custom builds, or Windows x64 (experimental):
+
+- **macOS 15+ with Apple Silicon:** install the latest Xcode Command Line Tools.
+- **Linux x86_64:** install the packages listed in [Setup](docs/setup.md#linux-headless).
+- **Windows x64:** see the experimental [Windows setup](docs/setup.md#windows-x64-headless).
+
+Then run:
 
 ```sh
 ./scripts/bloodshot setup
@@ -76,9 +106,8 @@ export — and renders a single 1080p frame to `target/cup.png`. Run
 
 [Setup](docs/setup.md) installs the pinned Blood toolchain ([scripts/BLOOD_SHA](scripts/BLOOD_SHA))
 locally via [install-toolchain.sh](scripts/install-toolchain.sh) for `macos-arm64`,
-`linux-x86_64`, and `linux-arm64`. MetalRT requires a compatible Apple Silicon Mac; see the
-headless guides for [Linux](docs/setup.md#linux-headless) and
-[experimental Windows](docs/setup.md#windows-x64-headless).
+`linux-x86_64`, and `linux-arm64`. To build the standalone CLI locally, see the
+[standalone CLI section](docs/setup.md#standalone-cli-macos-arm64-and-linux-x86_64).
 
 ## Model and light in 3D
 
