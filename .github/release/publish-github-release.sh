@@ -35,7 +35,7 @@ if [ "$tagged" != "$commit" ]; then
   exit 1
 fi
 if ! gh release view "$tag" -R "$repo" --json name >/dev/null 2>&1; then
-  gh release create "$tag" -R "$repo" --verify-tag --title "v$version" \
+  gh release create "$tag" -R "$repo" --verify-tag --title "$tag" \
     --notes-file "$notes" --latest=true
 fi
 gh release view "$tag" -R "$repo" --json assets > "$temporary/release.json"
