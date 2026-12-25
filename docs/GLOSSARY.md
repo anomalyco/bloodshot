@@ -168,7 +168,7 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
 | `PerfGodotGodotInfo` | `PerfGodotRun` (`character.GodotRun` in `0.2`) | ✅ Done (`0.1.0`); prefix drop `0.2` | `src/character/eval/godot_check_json.blood` |
 | `VideoInfo`, `ProjMediaInfo` | `VideoMetadata`, `ProjMediaMetadata` (`project.MediaMetadata` in `0.2`) | ✅ Done (`0.1.0`); prefix drop `0.2` | `src/host/io/video_source.blood`, `src/project/media/probe.blood` |
 | `FieldBank`, `ShaderBank` | `FieldTable`, `ShaderTable` (fold into `Assets` in `0.2`) | ✅ Done (`0.1.0`) | `src/shading/stamps/{field,shader_table}.blood` |
-| `SdfGridV2` (alongside dense `SdfGrid3D`) | `SdfGrid` (sparse-brick struct; retiring legacy `SdfGrid3D` in `0.2`) | ✅ Done (`0.1.0`) | `src/geometry/sdf/{sdf3d,sdf_grid}.blood` |
+| `SdfGridV2` (alongside dense `SdfGrid3D`) | `SdfGrid` (sparse-brick struct; retiring dense `SdfGrid3D` in `0.2`) | ✅ Done (`0.1.0`) | `src/geometry/sdf/{sdf3d,sdf_grid}.blood` |
 | `Wrap2D` + `Wrap3D` | `Wrap { Repeat, Clamp, Mirror }` (fix ordinal order) | Planned for `0.2` (not yet renamed) | `src/shading/texture/tex2d.blood`, `src/scene/scene3d.blood` |
 | `FractalType`, `NoiseType` | `FractalKind`, `NoiseKind` | ✅ Done (`0.1.0`) | `src/core/noise/fractal_noise.blood` |
 | `LayerXform`, `TokGeom`, `CamFit` | `LayerTransform`, `TokenBounds`, `CameraFit` | ✅ Done (`0.1.0`) | `src/stage/layer/transform.blood`, `src/stage/kit/`, `src/scene/assembly/` |

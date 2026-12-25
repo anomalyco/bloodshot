@@ -45,8 +45,8 @@ can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth log
   stores from a matching Blood checkout (`../blood` or `BLOOD_REPO`) at the revision in
   [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (`v0.0.23`).
 
-Bloodshot contains no Python: compiled films, project tools, performance tools, and
-`./scripts/bloodshot check` all run natively in Blood (plus minimal POSIX/bash glue).
+Compiled films, project tools, performance tools, and `./scripts/bloodshot check`
+all run natively in Blood (plus minimal POSIX/bash glue).
 Install rsync for `sync`. See the [command guides](README.md) for additional dependencies.
 
 ## Linux (headless)

@@ -6,7 +6,7 @@ For headless Godot 4 playback checks on exported GLBs, see [Godot 4 runtime fide
 
 ## Direct motion capture
 
-Use one continuous full-body shot with a fixed camera. Movie capture is not yet ported to Blood; with pre-recorded observations (or after capturing a BVH as shown below), run `mocap` and `verify`:
+Use one continuous full-body shot with a fixed camera. With pre-recorded observations (or after capturing a BVH as shown below), run `mocap` and `verify`:
 
 ```sh
 ./scripts/bloodshot performance mocap target/dance.json -o target/dance
@@ -86,7 +86,7 @@ To regenerate a candidate, use `source`, `start_picture / fps` and `(frames - 1)
 
 ## Run it
 
-Run from the Bloodshot root. BVH capture, segmentation, compilation, mocap solving, benchmarking, studio, Godot checks, and sampling all run natively in Blood (no Python required). Movie `capture`, `live`, FBX rest-pose extraction (`--mannequin`), and ONNX depth lift (`--motionbert` / `--motionagformer`) were removed with the legacy Python helpers and are not yet ported to Blood. Node and npm are for the viewer and independent GLB checks.
+Run from the Bloodshot root. BVH capture, segmentation, compilation, mocap solving, benchmarking, studio, Godot checks, and sampling all run natively in Blood. `capture` accepts `.bvh` files (pass pre-recorded observation JSON for movie shots); FBX rest-pose extraction (`--mannequin`) and ONNX depth lift (`--motionbert` / `--motionagformer`) are not bundled in `0.1.0`. Node and npm are for the viewer and independent GLB checks.
 
 ```sh
 npm ci --prefix scripts/performance
@@ -102,7 +102,7 @@ curl -fL https://raw.githubusercontent.com/konyshevgmbh/cmu-mocap/master/data/06
 Open the printed loopback URL. Click a take to compare it at the same action phase. Drag to orbit; **Ghost** overlays the first take's skeleton at that phase. **Rig** shows the current rig; **Balance** projects the estimated center of mass onto the floor. Pick a diagnostic and press **Peak** or scrub the graph. The three strips are left foot, right foot, and grip. On a paused timeline the arrow keys step one output picture. Changing direction and pressing **Compile variation** solves a new take in memory. **Export GLB** saves that animation; **Save direction** saves the controls to replay with `--direction`. To reopen offline, use `index.html` in the output folder. It embeds the assets, playback and analysis. Live compilation needs the local server.
 
 ```sh
-# Option B: segment pre-recorded movie observations (movie capture itself is not yet ported to Blood).
+# Option B: segment pre-recorded movie observations.
 ./scripts/bloodshot performance segment target/lift.json -o target/lift.score.json
 
 # If there is a false bend or a pause, specify the six marks yourself.
@@ -121,7 +121,7 @@ The output directory must be new. `--all` compiles light (1 kg), heavy (20 kg), 
 
 ## What the score preserves
 
-- Observation capture samples the closest timestamped picture and stores 33 image and hip-relative landmarks with visibility (movie capture is not yet ported to Blood). A failed detection is `null`. `src/character/mesh/bvh.blood` evaluates the source hierarchy, normalizes leg length, and projects it into the same observation format. CMU adds a metric root track.
+- Observation JSON stores 33 image and hip-relative landmarks with visibility per timestamped picture, with `null` for a failed detection. `src/character/mesh/bvh.blood` evaluates a BVH source hierarchy, normalizes leg length, and projects it into the same observation format. CMU adds a metric root track.
 - `src/character/motion/behavior.blood` reduces one action. The beat order is **start, grasp, stand, lower, release, finish**. The channels measure wrist height, hip height, torso bend, shoulder roll, head displacement, stride asymmetry and travel progression. Score values span the inclusive start–finish window. `source_frames` in the compiled JSON maps back to the original capture grid.
 - `src/character/rig/style.blood` retimes within each action. Mass relative to body mass changes stance, cadence, squat and double support. Fatigue increases recovery time and redistributes bend. `tempo`, `anticipation` and `exaggeration` are independent controls. `distance` is in metres. `box_size` is full width, height, depth in metres, independent of `scale`. `style.specification` checks ranges and the grasp envelope.
 - `src/character/solve/task_solve.blood` authors a straight +Z carry, plants both feet for the two reaches, plans alternating steps and solves legs, clavicles and arms. It places the rigid box first and closes both palms on its near edges. Travel, grip geometry and steps are directed constraints. This is task-space retargeting, not recovered camera calibration, measured object depth or verbatim playback of every captured joint.
