@@ -43,7 +43,7 @@ typedef struct {
   struct {
     float weight;
     uint32_t flags, stride, seed;
-    float grade[BS_CINEMA_BASE_SLOTS], layer[16], lens[16], stock[4], paper[4];
+    float grade[16], layer[16], lens[16], stock[4], paper[4];
     uint32_t roi[4];
     float clear[4];
   } params;

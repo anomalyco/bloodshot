@@ -1,9 +1,9 @@
 // Single C/Obj-C (and MSL-compatible) layout contract for `CinemaGrade`'s
-// 42-float parameter block (`CinemaGrade.gpu_params` in src/gpu/cinema.blood)
+// 42-float parameter block (`CinemaGrade.gpu_params` in src/shading/grade/cinema.blood)
 // and Metal's 12-float4 (192-byte) `BsCinemaGpu` uniform buffer.
 //
 // Shared by src/mac/ (Metal), src/linux/ (CPU/WGSL), and src/win/ (WGSL),
-// mirroring `src/gpu/cinema.blood` and `src/mac/shaders/cinema.metal.inc`
+// mirroring `src/shading/grade/cinema.blood` and `src/mac/shaders/cinema.metal.inc`
 // (checked by `tools/layouts/constants.blood`).
 #pragma once
 
@@ -12,12 +12,8 @@
 #include <stdint.h>
 #endif
 
-// Prefix block widths accepted for backward compatibility with older callers.
+// Exact parameter block width produced by `CinemaGrade.gpu_params`.
 enum {
-    BS_CINEMA_BASE_SLOTS = 16,
-    BS_CINEMA_STOCK_SLOTS = 20,
-    BS_CINEMA_LOOK_SLOTS = 24,
-    BS_CINEMA_FILM_SLOTS = 36,
     BS_CINEMA_SLOTS = 42,
 };
 
@@ -71,7 +67,7 @@ enum BsCinemaSlot {
     BS_CINEMA_OPTICAL_SENSOR_CURVE = 41,
 };
 
-// Shared clamp limits and inherit sentinels mirrored in src/gpu/cinema.blood.
+// Shared clamp limits and inherit sentinels mirrored in src/shading/grade/cinema.blood.
 #define BS_CINEMA_THRESHOLD_MAX 65504.0f
 #define BS_CINEMA_BLOOM_MAX 4.0f
 #define BS_CINEMA_HALATION_MAX 4.0f

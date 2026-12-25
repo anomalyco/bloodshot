@@ -31,7 +31,7 @@ static _Thread_local struct {
   struct {
     float weight;
     uint32_t flags, stride, seed;
-    float grade[BS_CINEMA_BASE_SLOTS], layer[16], lens[16];
+    float grade[16], layer[16], lens[16];
   } params;
   bool drawn, ready, high, grade, read_layer;
   float cinema[BS_CINEMA_SLOTS];

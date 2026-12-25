@@ -19,7 +19,7 @@
 //                               monochrome grain and white-noise TPDF dither.
 //
 // Slot layout, clamp limits, and `BsCinemaGpu` live in `src/gpu/cinema_abi.h` (42 floats,
-// matching `CinemaGrade.gpu_params` in `src/gpu/cinema.blood`).
+// matching `CinemaGrade.gpu_params` in `src/shading/grade/cinema.blood`).
 //
 // A block with every strength at zero returns without touching the frame. The device, queue and
 // pipeline compiler are the shared runtime's (metal_shared.h); the library is compiled once and
@@ -208,9 +208,9 @@ static void cn_encode_blur(
     [ce memoryBarrierWithScope:MTLBarrierScopeTextures];
 }
 
+// `params_ptr` must point to a full `BS_CINEMA_SLOTS` (42-float) block.
 static bool cn_prepare_gpu(
     const float *params_ptr,
-    size_t params_len,
     uint32_t width,
     uint32_t height,
     uint32_t grain_seed,
@@ -218,14 +218,11 @@ static bool cn_prepare_gpu(
     bool *out_glow,
     bool linear
 ) {
-    const bool optical = linear && params_len > BS_CINEMA_OPTICAL_ENABLED &&
-        params_ptr[BS_CINEMA_OPTICAL_ENABLED] > 0.5f;
-    const float opt_veil = (optical && params_len > BS_CINEMA_OPTICAL_VEILING)
-        ? cn_clamp(params_ptr[BS_CINEMA_OPTICAL_VEILING], 0.0f, 1.0f) : 0.0f;
-    const float opt_ev = (optical && params_len > BS_CINEMA_OPTICAL_EXPOSURE_EV)
+    const bool optical = linear && params_ptr[BS_CINEMA_OPTICAL_ENABLED] > 0.5f;
+    const float opt_veil = optical ? cn_clamp(params_ptr[BS_CINEMA_OPTICAL_VEILING], 0.0f, 1.0f) : 0.0f;
+    const float opt_ev = optical
         ? cn_clamp_s(params_ptr[BS_CINEMA_OPTICAL_EXPOSURE_EV], -BS_CINEMA_OPTICAL_EV_MAX, BS_CINEMA_OPTICAL_EV_MAX) : 0.0f;
-    const float opt_curve = (optical && params_len > BS_CINEMA_OPTICAL_SENSOR_CURVE)
-        ? cn_clamp(params_ptr[BS_CINEMA_OPTICAL_SENSOR_CURVE], 0.0f, 1.0f) : 0.0f;
+    const float opt_curve = optical ? cn_clamp(params_ptr[BS_CINEMA_OPTICAL_SENSOR_CURVE], 0.0f, 1.0f) : 0.0f;
     const float bloom = optical ? 0.0f : cn_clamp(params_ptr[BS_CINEMA_BLOOM], 0.0f, BS_CINEMA_BLOOM_MAX);
     const float halation = optical ? 0.0f : cn_clamp(params_ptr[BS_CINEMA_HALATION], 0.0f, BS_CINEMA_HALATION_MAX);
     const float ca = cn_clamp(params_ptr[BS_CINEMA_CA], 0.0f, BS_CINEMA_CA_DEVICE_MAX);
@@ -237,11 +234,9 @@ static bool cn_prepare_gpu(
     const float ab = cn_clamp(params_ptr[BS_CINEMA_AMB_B], 0.0f, BS_CINEMA_AMB_MAX) * amb;
     float tooth = cn_clamp(params_ptr[BS_CINEMA_TOOTH], 0.0f, BS_CINEMA_TOOTH_MAX);
     if (tooth <= BS_CINEMA_TOOTH_MIN) tooth = 0.0f;
-    const float veil = (linear && !optical && params_len > BS_CINEMA_VEIL)
-        ? cn_clamp(params_ptr[BS_CINEMA_VEIL], 0.0f, 1.0f) : 0.0f;
-    const float coating = (linear && !optical && params_len > BS_CINEMA_COATING)
-        ? cn_clamp(params_ptr[BS_CINEMA_COATING], 0.0f, 1.0f) : 0.0f;
-    const float raw_star = (params_len > BS_CINEMA_STAR && isfinite(params_ptr[BS_CINEMA_STAR]))
+    const float veil = (linear && !optical) ? cn_clamp(params_ptr[BS_CINEMA_VEIL], 0.0f, 1.0f) : 0.0f;
+    const float coating = (linear && !optical) ? cn_clamp(params_ptr[BS_CINEMA_COATING], 0.0f, 1.0f) : 0.0f;
+    const float raw_star = isfinite(params_ptr[BS_CINEMA_STAR])
         ? params_ptr[BS_CINEMA_STAR] : BS_CINEMA_STAR_INHERIT;
     const float star = (linear && !optical)
         ? (raw_star >= 0.0f ? cn_clamp(raw_star, 0.0f, BS_CINEMA_STAR_MAX) : bloom) : 0.0f;
@@ -257,15 +252,14 @@ static bool cn_prepare_gpu(
     const float th = hdr_cut ? threshold : bs_srgb_to_lin(cn_clamp(threshold, 0.0f, 1.0f));
     const float knee = fmaxf(th * (hdr_cut ? 0.08f : 0.5f), 1.0e-4f);
     float hal_th = 0.0f, hal_knee = 0.0f;
-    if (params_len > BS_CINEMA_HAL_THRESHOLD && isfinite(params_ptr[BS_CINEMA_HAL_THRESHOLD]) &&
-        params_ptr[BS_CINEMA_HAL_THRESHOLD] > 0.0f) {
+    if (isfinite(params_ptr[BS_CINEMA_HAL_THRESHOLD]) && params_ptr[BS_CINEMA_HAL_THRESHOLD] > 0.0f) {
         cn_halation_knee(params_ptr[BS_CINEMA_HAL_THRESHOLD], linear, &hal_th, &hal_knee);
     }
     uint32_t hal_knee_bits = 0u;
     memcpy(&hal_knee_bits, &hal_knee, sizeof(hal_knee_bits));
-    const float contrast = (linear && params_len > BS_CINEMA_CONTRAST && params_ptr[BS_CINEMA_CONTRAST] > 0.0f)
+    const float contrast = (linear && params_ptr[BS_CINEMA_CONTRAST] > 0.0f)
         ? cn_clamp(params_ptr[BS_CINEMA_CONTRAST], BS_CINEMA_CONTRAST_MIN, BS_CINEMA_CONTRAST_MAX) : 1.0f;
-    const float agx_ocio = (linear && params_len > BS_CINEMA_AGX_OCIO && params_ptr[BS_CINEMA_AGX_OCIO] > 0.5f) ? 1.0f : 0.0f;
+    const float agx_ocio = (linear && params_ptr[BS_CINEMA_AGX_OCIO] > 0.5f) ? 1.0f : 0.0f;
     const float radius = cn_clamp(params_ptr[BS_CINEMA_AMB_RADIUS], BS_CINEMA_AMB_RADIUS_MIN, BS_CINEMA_AMB_RADIUS_MAX);
     *out_glow = glow;
     *out_g = (BsCinemaGpu){
@@ -278,32 +272,29 @@ static bool cn_prepare_gpu(
             (float)width / (float)height,
             glow ? cn_clamp(params_ptr[BS_CINEMA_PYRAMID], 0.0f, BS_CINEMA_PYRAMID_MAX) : 0.0f,
         },
-        .stock = { (linear && params_len > BS_CINEMA_STOCK) ? cn_clamp(params_ptr[BS_CINEMA_STOCK], 0.0f, 1.0f) : 0.0f,
+        .stock = { linear ? cn_clamp(params_ptr[BS_CINEMA_STOCK], 0.0f, 1.0f) : 0.0f,
                    veil, coating,
-                   (linear && params_len > BS_CINEMA_DIFFUSION) ? cn_clamp(params_ptr[BS_CINEMA_DIFFUSION], 0.0f, 1.0f) : 0.0f },
+                   linear ? cn_clamp(params_ptr[BS_CINEMA_DIFFUSION], 0.0f, 1.0f) : 0.0f },
         .look = { contrast, agx_ocio, hal_th, star },
         .d = { width, height, grain_seed, linear ? 1u : 0u },
         .q = { qw, qh, 0u, hal_knee_bits },
         .film0 = {
-            params_len > BS_CINEMA_GRAIN_SIZE ? cn_clamp(params_ptr[BS_CINEMA_GRAIN_SIZE], 0.0f, BS_CINEMA_GRAIN_SIZE_MAX) : 0.0f,
-            params_len > BS_CINEMA_GRAIN_CHROMA ? cn_clamp(params_ptr[BS_CINEMA_GRAIN_CHROMA], 0.0f, 1.0f) : 0.0f,
-            (linear && params_len > BS_CINEMA_MTF_SOFT) ? cn_clamp(params_ptr[BS_CINEMA_MTF_SOFT], 0.0f, BS_CINEMA_MTF_SOFT_MAX) : 0.0f,
-            (linear && params_len > BS_CINEMA_CORNER_SOFT)
-                ? cn_clamp(params_ptr[BS_CINEMA_CORNER_SOFT], 0.0f, BS_CINEMA_CORNER_SOFT_MAX) : 0.0f,
+            cn_clamp(params_ptr[BS_CINEMA_GRAIN_SIZE], 0.0f, BS_CINEMA_GRAIN_SIZE_MAX),
+            cn_clamp(params_ptr[BS_CINEMA_GRAIN_CHROMA], 0.0f, 1.0f),
+            linear ? cn_clamp(params_ptr[BS_CINEMA_MTF_SOFT], 0.0f, BS_CINEMA_MTF_SOFT_MAX) : 0.0f,
+            linear ? cn_clamp(params_ptr[BS_CINEMA_CORNER_SOFT], 0.0f, BS_CINEMA_CORNER_SOFT_MAX) : 0.0f,
         },
         .film1 = {
-            (linear && params_len > BS_CINEMA_DISTORT_K1)
-                ? cn_clamp_s(params_ptr[BS_CINEMA_DISTORT_K1], -BS_CINEMA_DISTORT_K1_MAX, BS_CINEMA_DISTORT_K1_MAX) : 0.0f,
-            (linear && params_len > BS_CINEMA_TOE_LIFT) ? cn_clamp(params_ptr[BS_CINEMA_TOE_LIFT], 0.0f, BS_CINEMA_TOE_LIFT_MAX) : 0.0f,
-            (linear && params_len > BS_CINEMA_TOE_WARMTH) ? cn_clamp_s(params_ptr[BS_CINEMA_TOE_WARMTH], -1.0f, 1.0f) : 0.0f,
-            (linear && params_len > BS_CINEMA_SUB_SAT) ? cn_clamp(params_ptr[BS_CINEMA_SUB_SAT], 0.0f, BS_CINEMA_SUB_SAT_MAX) : 0.0f,
+            linear ? cn_clamp_s(params_ptr[BS_CINEMA_DISTORT_K1], -BS_CINEMA_DISTORT_K1_MAX, BS_CINEMA_DISTORT_K1_MAX) : 0.0f,
+            linear ? cn_clamp(params_ptr[BS_CINEMA_TOE_LIFT], 0.0f, BS_CINEMA_TOE_LIFT_MAX) : 0.0f,
+            linear ? cn_clamp_s(params_ptr[BS_CINEMA_TOE_WARMTH], -1.0f, 1.0f) : 0.0f,
+            linear ? cn_clamp(params_ptr[BS_CINEMA_SUB_SAT], 0.0f, BS_CINEMA_SUB_SAT_MAX) : 0.0f,
         },
         .film2 = {
-            (linear && params_len > BS_CINEMA_PRINT_WARMTH) ? cn_clamp_s(params_ptr[BS_CINEMA_PRINT_WARMTH], -1.0f, 1.0f) : 0.0f,
-            params_len > BS_CINEMA_HAL_SPREAD ? cn_clamp(params_ptr[BS_CINEMA_HAL_SPREAD], 0.0f, 1.0f) : 0.0f,
-            (linear && params_len > BS_CINEMA_GATE_WEAVE)
-                ? cn_clamp(params_ptr[BS_CINEMA_GATE_WEAVE], 0.0f, BS_CINEMA_GATE_WEAVE_MAX) : 0.0f,
-            (linear && params_len > BS_CINEMA_FLICKER) ? cn_clamp(params_ptr[BS_CINEMA_FLICKER], 0.0f, BS_CINEMA_FLICKER_MAX) : 0.0f,
+            linear ? cn_clamp_s(params_ptr[BS_CINEMA_PRINT_WARMTH], -1.0f, 1.0f) : 0.0f,
+            cn_clamp(params_ptr[BS_CINEMA_HAL_SPREAD], 0.0f, 1.0f),
+            linear ? cn_clamp(params_ptr[BS_CINEMA_GATE_WEAVE], 0.0f, BS_CINEMA_GATE_WEAVE_MAX) : 0.0f,
+            linear ? cn_clamp(params_ptr[BS_CINEMA_FLICKER], 0.0f, BS_CINEMA_FLICKER_MAX) : 0.0f,
         },
         .camera = { optical ? 1.0f : 0.0f, opt_veil, opt_ev, opt_curve },
     };
@@ -462,7 +453,7 @@ bool bs_cinema_encode_tex(
     }
     BsCinemaGpu g;
     bool glow = false;
-    if (!cn_prepare_gpu(params, BS_CINEMA_SLOTS, width, height, grain_seed, &g, &glow, ink != nil)) {
+    if (!cn_prepare_gpu(params, width, height, grain_seed, &g, &glow, ink != nil)) {
         if (out_noop) *out_noop = true;
         return true;
     }
@@ -477,7 +468,7 @@ bool bs_cinema_encode_tex(
 }
 
 // Grades the finished frame `bgra` in place (tight premultiplied BGRA8, `width x height`) through
-// the base 16 floats of the block `params` with film grain seeded by `grain_seed`. Returns 1 on success, also
+// the 42-float block `params` with film grain seeded by `grain_seed`. Returns 1 on success, also
 // when every strength is zero (the frame is then left byte for byte as it was). Blood lowers each
 // `[T]` / `mut [T]` argument to `(T *ptr, uint64_t len)`.
 BLOODSHOT_EXPORT uint64_t bloodshot_cinema_post_slice(
@@ -498,12 +489,12 @@ BLOODSHOT_EXPORT uint64_t bloodshot_cinema_post_slice(
             bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade frame dimensions exceed 16384");
         } else if (!bgra_ptr || bgra_len < need) {
             bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade BGRA slice shorter than width * height * 4");
-        } else if (!params_ptr || params_len < (uint64_t)BS_CINEMA_BASE_SLOTS) {
-            bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade params slice shorter than 16 floats");
+        } else if (!params_ptr || params_len != (uint64_t)BS_CINEMA_SLOTS) {
+            bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade params slice must be 42 floats");
         } else {
             BsCinemaGpu g;
             bool glow = false;
-            if (!cn_prepare_gpu(params_ptr, (size_t)params_len, width, height, grain_seed, &g, &glow, false)) {
+            if (!cn_prepare_gpu(params_ptr, width, height, grain_seed, &g, &glow, false)) {
                 ok = 1uLL;
             } else if (cn_ensure_textures(width, height)) {
                 const MTLRegion reg = MTLRegionMake2D(0, 0, width, height);
