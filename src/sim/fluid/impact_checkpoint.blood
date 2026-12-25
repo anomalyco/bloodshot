@@ -1,0 +1,203 @@
+/// A cut in a coupled landing, after a complete tick. The next tick starts by
+/// clearing the grid, scattering in particle order and recomputing pressure.
+/// Only the ordered markers, CFL maximum, pending transfer and wave histories
+/// cross this boundary. Never restore a partial CFL step or a mesh as state.
+namespace bloodshot
+
+pub struct ImpactState3D {
+    pub bed: WetPlate3D
+    pub wake: Wake3D
+    pub fine: WavePatch3D
+    pub tank: ImpactGrid3D
+    pub links: Vec<FilmTransfer3D> = []
+    pub budget: f64 = 0.0
+}
+
+priv fn blank_bed(p: WetPlate3D) -> WetPlate3D fails { Error } {
+    let bed = WetPlate3D.new(p.side, p.pitch)?
+    bed.bulk_rise = p.bulk_rise
+    bed
+}
+
+/// A new solve at the same resolution and boundary conditions. The existing
+/// surface stays available until a replacement has passed all its checks.
+pub fn ImpactState3D.empty(s: ImpactState3D) -> ImpactState3D fails { Error } {
+    let bed = blank_bed(s.bed)?
+    let wake = bed.wake(s.wake.speed, s.wake.drag)?
+    let fine = blank_patch(s.fine)?
+    ImpactState3D { bed: move bed, wake: move wake, fine: move fine, tank: ImpactGrid3D.new(s.tank.box)? }
+}
+
+priv fn history_vec(mut dst: std.bytes.Bytes, p: V3) {
+    dst.push_u32_le(p.x.to_bits())
+    dst.push_u32_le(p.y.to_bits())
+    dst.push_u32_le(p.z.to_bits())
+}
+
+priv fn history_bed(mut dst: std.bytes.Bytes, p: WetPlate3D, wave: Wake3D) {
+    dst.push_u64_le(p.side)
+    for f in [p.pitch, p.bulk_rise, wave.speed, wave.drag] { dst.push_u32_le(f.to_bits()) }
+}
+
+/// Start the causal key here. Append the shot's ordered forcing through the
+/// end of the saved tick. A change to integration or coupling bumps this epoch.
+pub fn ImpactState3D.recipe(s: ImpactState3D) -> std.bytes.Bytes {
+    let dst = std.bytes.Bytes.new()
+    dst.push_str("impact-grid/1:xyz-f32:ordered-flip")
+    let b = s.tank.box
+    history_vec(mut dst, b.corner)
+    dst.push_u64_le(b.side)
+    dst.push_u64_le(b.levels)
+    dst.push_u64_le(b.iterations)
+    for f in [b.pitch, b.gravity, b.tension, b.flip] { dst.push_u32_le(f.to_bits()) }
+    history_bed(mut dst, s.bed, s.wake)
+    history_bed(mut dst, s.fine.bed, s.fine.wave)
+    history_vec(mut dst, s.fine.box.corner)
+    dst.push_u64_le(s.fine.box.side)
+    dst.push_u32_le(s.fine.box.pitch.to_bits())
+    dst.push_u64_le(s.fine.parent)
+    dst.push_u32_le(s.fine.pitch.to_bits())
+    dst
+}
+
+priv fn history_fields(mut dst: std.bytes.Bytes, bed: WetPlate3D, wave: Wake3D) {
+    for f in bed.depth { dst.push_u32_le(f.to_bits()) }
+    for f in wave.height { dst.push_u32_le(f.to_bits()) }
+    for f in wave.previous { dst.push_u32_le(f.to_bits()) }
+}
+
+// Little endian. Header: magic, tick, dependency SHA, particle and bed seed
+// counts, budget, CFL maximum, two wave intervals. Payload: 6 fields, pending
+// film columns, then the ordered markers. The last 32 bytes seal both.
+priv const CUT_HEADER: u64 = 84
+priv const CUT_SEAL: u64 = 32
+priv const CUT_LIMIT: u64 = 128 * 1024 * 1024
+
+priv fn cut_size(s: ImpactState3D, count: u64) -> u64 {
+    CUT_HEADER + 20 * s.bed.depth.len() + 12 * s.fine.bed.depth.len() + count * 28 + CUT_SEAL
+}
+
+pub fn ImpactState3D.freeze(s: ImpactState3D, tick: u64, key: [u8;32]) -> std.bytes.Bytes fails { Error } {
+    let count = s.tank.particles.len()
+    let size = cut_size(s, count)
+    if size > CUT_LIMIT || s.links.len() != 1 || s.links[0].column.len() != s.bed.depth.len() {
+        fail err(ErrorKind.Verify, "impact cut: expected one pending transfer within 128 MiB")
+    }
+    matching_tank(s.links[0], s.tank, s.bed, s.wake)?
+    let dst = std.bytes.Bytes.with_capacity(size)
+    dst.push_bytes(b"IMPACT01")
+    dst.push_u64_le(tick)
+    dst.push_bytes(key)
+    dst.push_u64_le(count)
+    dst.push_u64_le(s.links[0].seeds)
+    dst.push_u64_le(s.budget.to_bits())
+    dst.push_u32_le(s.tank.fastest.to_bits())
+    dst.push_u32_le(s.wake.interval.to_bits())
+    dst.push_u32_le(s.fine.wave.interval.to_bits())
+    history_fields(mut dst, s.bed, s.wake)
+    history_fields(mut dst, s.fine.bed, s.fine.wave)
+    for a in s.links[0].column {
+        dst.push_u32_le(a.height.to_bits())
+        dst.push_u32_le(a.rate.to_bits())
+    }
+    for a in s.tank.particles {
+        history_vec(mut dst, a.p)
+        history_vec(mut dst, a.v)
+        dst.push_u32_le(a.mass.to_bits())
+    }
+    if dst.len() + CUT_SEAL != size { fail err(ErrorKind.Verify, "impact cut: inconsistent field sizes") }
+    let seal = std.crypto.sha256(dst.view_of())
+    dst.push_bytes(seal)
+    dst
+}
+
+priv fn cut_float(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+priv fn cut_vec(data: [u8], at: u64) -> V3 {
+    v3(cut_float(data, at), cut_float(data, at + 4), cut_float(data, at + 8))
+}
+
+priv fn restore_field(mut v: Vec<f32>, data: [u8], at: u64) -> bool {
+    for i in 0..v.len() {
+        let f = cut_float(data, at + 4*i)
+        if !std.f32.is_finite(f) { return false }
+        v[i] = f
+    }
+    true
+}
+
+priv fn restore_fields(mut bed: WetPlate3D, mut wave: Wake3D, data: [u8], at: u64) -> bool {
+    let span = 4 * bed.depth.len()
+    restore_field(mut bed.depth, data, at) &&
+    restore_field(mut wave.height, data, at + span) &&
+    restore_field(mut wave.previous, data, at + 2*span)
+}
+
+/// A miss cannot change the live solve. Check the key, lengths and digest
+/// before allocating the replacement. The layout comes from the shot.
+pub fn ImpactState3D.thaw(spec: ImpactState3D, tick: u64, key: [u8;32], data: [u8])
+        -> Option<ImpactState3D> fails { Error } {
+    if data.len < CUT_HEADER + CUT_SEAL || data.len > CUT_LIMIT ||
+       !std.bytes.eq(data[0..8], b"IMPACT01") || std.bytes.load_u64_le(data,8) != tick ||
+       !std.bytes.eq(data[16..48], key) { return .None }
+    let count = std.bytes.load_u64_le(data,48)
+    let seeds = std.bytes.load_u64_le(data,56)
+    let end = data.len - CUT_SEAL
+    if count > data.len/28 || seeds > count || data.len != cut_size(spec,count) ||
+       !std.bytes.eq(data[end..data.len], std.crypto.sha256(data[0..end])) { return .None }
+    let budget = std.f64.from_bits(std.bytes.load_u64_le(data,64))
+    let peak = cut_float(data,72)
+    let dt = cut_float(data,76)
+    let fine_dt = cut_float(data,80)
+    if !std.f64.is_finite(budget) || budget < 0.0 || !std.f32.is_finite(peak + dt + fine_dt) ||
+       peak < 0.0 || dt < 0.0 || fine_dt < 0.0 { return .None }
+    let s = spec.empty()?
+    let n = s.bed.depth.len()
+    let m = s.fine.bed.depth.len()
+    if !restore_fields(mut s.bed, mut s.wake, data, CUT_HEADER) ||
+       !restore_patch(mut s.fine, data, CUT_HEADER + 12*n, fine_dt) { return .None }
+    s.wake.interval = dt
+    s.budget = budget
+    let offset = CUT_HEADER + 12*(n + m)
+    let .Some(link) = restore_transfer(s.tank.box, s.bed, seeds, data, offset) else { return .None }
+    if !restore_markers(mut s.tank, data, offset + 8*n, count, peak) { return .None }
+    s.links.push(move link)
+    .Some(move s)
+}
+
+test "impact cut: restore a live transfer, reject a stale or damaged reel, continue exactly" {
+    let bed = WetPlate3D.new(38,0.05)?
+    for i in 0..bed.depth.len() { bed.depth[i] = 0.074 }
+    let wake = bed.wake(0.067,0.15)?
+    let fine = WavePatch3D.new(bed,v3(0.0,0.0,0.0),12,2,0.06,0.126)?
+    let box = bed.impact_box(v3(0.03,0.0,-0.04),14,2,19,0.034)?
+    let s = ImpactState3D { bed:move bed,wake:move wake,fine:move fine,tank:ImpactGrid3D.new(box)? }
+    s.wake.advance(s.bed,0.25)?
+    s.fine.advance(s.bed,0.25)?
+    let link = FilmTransfer3D.begin(mut s.tank,s.bed,s.wake)?
+    s.links.push(move link)
+    s.tank.drop(v3(0.0,0.253,0.0),v3(0.078,-0.309,0.014),0.082)?
+    s.tank.advance(0.27)?
+    s.budget = s.tank.volume()
+    s.links[0].couple(s.tank,s.bed,mut s.wake)?
+    let recipe = s.recipe()
+    let key = std.crypto.sha256(recipe.view_of())
+    let bytes = s.freeze(3,key)?
+    let .Some(c) = s.thaw(3,key,bytes.view_of())? else { fail err(ErrorKind.Verify,"impact cut: good cut missed") }
+    assert s.thaw(4,key,bytes.view_of())? is .None
+    assert s.thaw(3,std.crypto.sha256(b"different force"),bytes.view_of())? is .None
+    assert s.thaw(3,key,b"IMPACT01")? is .None
+    bytes.put_u32_le(92,0x7fc00000u32)
+    assert s.thaw(3,key,bytes.view_of())? is .None
+    s.tank.advance(0.5)?
+    c.tank.advance(0.5)?
+    s.links[0].couple(s.tank,s.bed,mut s.wake)?
+    c.links[0].couple(c.tank,c.bed,mut c.wake)?
+    s.fine.advance(s.bed,0.25)?
+    c.fine.advance(c.bed,0.25)?
+    let a = s.freeze(4,key)?
+    let b = c.freeze(4,key)?
+    assert std.bytes.eq(a.view_of(),b.view_of()) && s.tank.volume()==c.tank.volume()
+}

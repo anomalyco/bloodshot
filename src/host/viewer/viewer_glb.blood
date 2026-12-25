@@ -1,0 +1,375 @@
+/// Standalone `.glb` / `.gltf` turntable studio renderer for `bloodshot.viewer`.
+/// Loads geometry via `Geometry3D.glb_scene`, auto-frames the world-space AABB camera, seats the
+/// model on a matte dark-charcoal `Mesh3D.cyclorama_arclen` sweep with 3-point softbox lighting,
+/// and renders offscreen reusing `CaptureShell`, `viewer_orbit`, and `viewer_pick`.
+namespace bloodshot
+
+priv struct GlbRig {
+    instances: Vec<GlbInstance3D> = []
+    hidden: Vec<bool> = []
+    panel: MeshId = MeshId { index: 0u32 }
+    cyclorama: MeshId = MeshId { index: 0u32 }
+    center: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    min_y: f32 = 0.0
+    radius: f32 = 1.0
+    spp: u32 = 16u32
+}
+
+impl Painter for GlbRig {
+    fn draw(rig: GlbRig, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("glb_viewer_root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let r = if rig.radius > 0.05 { rig.radius } else { 0.05 }
+        let c = rig.center
+        // Frame bounding sphere with 15% breathing room at 36 deg vertical FOV.
+        let dist = r * 3.75
+        let dir = v3(0.36, 0.26, 0.90).unit()
+        let eye = c.add(dir.mul(dist))
+        let cam = Camera3D { eye, target: c, fov_y_deg: 36.0, focus_distance: dist }
+        stage.scene3d.begin(cam, Trace3D {
+            sample_key: .Some(1u64)
+            spp: rig.spp
+            bounces: 6u32
+            denoise_passes: 2u32
+            exposure: 1.0
+            environment: v3(0.030, 0.032, 0.040)
+            zenith: v3(0.060, 0.068, 0.088)
+            dome_power: 1.4
+            ..Trace3D {}
+        })
+        // Matte dark-charcoal studio cyclorama sweep seated under the model's lowest point.
+        let floor_y = rig.min_y - r * 0.002
+        stage.scene3d.instance(
+            rig.cyclorama,
+            Transform3D.at(v3(c.x, floor_y, c.z)),
+            Material3D { albedo: v3(0.040, 0.042, 0.048), roughness: 0.92, base_ior: 1.35 },
+        )
+        // 3-point softbox lighting with inverse-square-invariant r^2 flux scaling.
+        let r2 = r * r
+        let up = v3(0.0, 1.0, 0.0)
+        stage.scene3d.area_light(
+            rig.panel,
+            c.add(v3(2.8 * r, 2.6 * r, 2.6 * r)),
+            c, up, 2.6 * r, 2.2 * r,
+            v3(1.0, 0.96, 0.90).mul(160.0 * r2),
+        )
+        stage.scene3d.area_light(
+            rig.panel,
+            c.add(v3(-3.2 * r, 1.5 * r, 2.0 * r)),
+            c, up, 3.4 * r, 2.6 * r,
+            v3(0.80, 0.88, 1.0).mul(72.0 * r2),
+        )
+        stage.scene3d.area_light(
+            rig.panel,
+            c.add(v3(-1.5 * r, 3.1 * r, -2.8 * r)),
+            c, up, 2.4 * r, 1.2 * r,
+            v3(0.94, 0.97, 1.0).mul(110.0 * r2),
+        )
+        for i in 0..rig.instances.len() {
+            if i < rig.hidden.len() && rig.hidden[i] { continue }
+            let inst = rig.instances[i]
+            stage.scene3d.instance(inst.part.mesh, inst.world, inst.part.material)
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.studio_neutral())
+    }
+}
+
+priv struct GlbViewer {
+    loaded: bool = false
+    path: str = ""
+    scene: Option<Scene<GlbRig>> = .None
+    shell: Option<CaptureShell> = .None
+    harness: Option<EvalHarness> = .None
+    post: PostScratch = PostScratch.new()
+    bgra: buf<u8> = std.buf.filled<u8>(1, 0u8)
+    pick_idx: PickIndex = PickIndex {}
+    last_cam: Option<PickCamera> = .None
+    boom_radius: f32 = 1.0
+    camera: OrbitCamera = OrbitCamera {}
+    part_count: u64 = 0
+    width: u32 = 0u32
+    height: u32 = 0u32
+    mesh_count: u64 = 0
+    tri_count: u64 = 0
+}
+
+priv fn glb_viewer_new() -> GlbViewer { GlbViewer {} }
+
+priv fn glb_close_shell(mut gv: GlbViewer) needs { ui.WindowHost, Host } {
+    let old = move gv.shell
+    gv.shell = .None
+    gv.harness = .None
+    gv.width = 0u32
+    gv.height = 0u32
+    if old is .Some(sh) { let _ = viewer_accum(3u32, 0u32); sh.close() }
+}
+
+priv fn glb_viewer_clear(mut gv: GlbViewer) needs { ui.WindowHost, Host } {
+    gv.loaded = false
+    gv.path = ""
+    gv.scene = .None
+    gv.last_cam = .None
+    gv.pick_idx = pick_index_new()
+    gv.boom_radius = 1.0
+    gv.mesh_count = 0
+    gv.tri_count = 0
+    glb_close_shell(mut gv)
+}
+
+@derive(Copy)
+priv struct GlbNodeBox {
+    idx: u64
+    diag: f32
+    mn: V3
+    mx: V3
+}
+
+priv fn glb_sift_min(mut a: Vec<GlbNodeBox>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let left = root * 2 + 1
+        if left >= end { break }
+        let small = root
+        if a[left].diag < a[small].diag || (a[left].diag == a[small].diag && a[left].idx > a[small].idx) {
+            small = left
+        }
+        let right = left + 1
+        if right < end && (a[right].diag < a[small].diag || (a[right].diag == a[small].diag && a[right].idx > a[small].idx)) {
+            small = right
+        }
+        if small == root { break }
+        let tmp = a[root]
+        a[root] = a[small]
+        a[small] = tmp
+        root = small
+    }
+}
+
+/// Frames subject AABBs after dropping giant backdrop outliers (`diag > 4x` next largest),
+/// and returns indices of backdrop shells (`diag > 8x` kept union) to omit from turntable placement.
+priv fn glb_frame_boxes(mut boxes: Vec<GlbNodeBox>) -> (V3, f32, f32, Vec<u64>) {
+    let n = boxes.len()
+    if n == 0 {
+        return (v3(0.0, 0.5, 0.0), 0.0, 1.0, [])
+    }
+    if n > 1 {
+        let s = n / 2
+        while s > 0 {
+            s -= 1
+            glb_sift_min(mut boxes, s, n)
+        }
+        let end = n - 1
+        while end > 0 {
+            let tmp = boxes[0]
+            boxes[0] = boxes[end]
+            boxes[end] = tmp
+            glb_sift_min(mut boxes, 0, end)
+            end -= 1
+        }
+    }
+    let first_kept: u64 = 0
+    while first_kept + 1 < n && boxes[first_kept].diag > 4.0f32 * boxes[first_kept + 1].diag && boxes[first_kept + 1].diag > 1.0e-4f32 {
+        first_kept += 1
+    }
+    let world_bb = vp_aabb_empty()
+    for i in first_kept..n {
+        world_bb = vp_aabb_grow(world_bb, boxes[i].mn)
+        world_bb = vp_aabb_grow(world_bb, boxes[i].mx)
+    }
+    let subject_diag = world_bb.max.sub(world_bb.min).length()
+    let hidden: Vec<u64> = []
+    for i in 0..first_kept {
+        if subject_diag > 1.0e-4f32 && boxes[i].diag > 8.0f32 * subject_diag {
+            hidden.push(boxes[i].idx)
+        }
+    }
+    let center = world_bb.min.add(world_bb.max).mul(0.5)
+    let half = world_bb.max.sub(world_bb.min).mul(0.5)
+    let rad = std.num.max<f32>(half.length(), 0.05)
+    (center, world_bb.min.y, rad, move hidden)
+}
+
+priv fn glb_compute_bounds(g: Geometry3D, instances: [GlbInstance3D]) -> (V3, f32, f32, Vec<bool>) {
+    let idx = pick_index_new()
+    pick_index_ensure(mut idx, g)
+    let boxes: Vec<GlbNodeBox> = []
+    for i in 0..instances.len {
+        let mid = instances[i].part.mesh.index.to_u64()
+        if mid >= idx.boxes.len() || !idx.boxes[mid].valid { continue }
+        let wb = vp_world_aabb(idx.boxes[mid], instances[i].world)
+        let diag = wb.max.sub(wb.min).length()
+        if !std.f32.is_finite(diag) { continue }
+        boxes.push(GlbNodeBox { idx: i, diag, mn: wb.min, mx: wb.max })
+    }
+    let (center, min_y, rad, dropped) = glb_frame_boxes(mut boxes)
+    let hidden: Vec<bool> = []
+    if dropped.len() > 0 {
+        hidden = Vec.filled(instances.len, false)
+        for i in 0..dropped.len() { hidden[dropped[i]] = true }
+    }
+    (center, min_y, rad, move hidden)
+}
+
+priv fn glb_load_gltf_external(mut g: Geometry3D, path: str, data: [u8]) -> Vec<GlbInstance3D> needs { std.sys.Fs } fails { Error } {
+    let root = try { std.json.decode_bytes<std.json.Value>(data)? } catch {
+        std.json.Bad { at, expected, .. } => fail err(ErrorKind.Io, "glTF: invalid JSON at byte $at (expected $expected)")
+    }
+    let uri = match vj_get(root, "buffers") {
+        .Some(std.json.Value.List { items }) => if items.len() > 0 { vj_str(items.get(0), "uri") ?? "" } else { "" }
+        _ => ""
+    }
+    if uri.len == 0 { fail err(ErrorKind.Io, "glTF: missing external buffer URI") }
+    if uri.contains("..") || uri.starts_with("/") || uri.starts_with("data:") {
+        fail err(ErrorKind.Io, "glTF: only relative sibling .bin buffers are supported")
+    }
+    let bin_path = vc_join(vj_parent_dir(path), uri)
+    let bin = try { std.sys.Fs.read(bin_path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "glTF: failed to read buffer '$bin_path'")
+    }
+    g.gltf_scene(data, uri, bin.view_of())?
+}
+
+/// Loads a `.glb` or `.gltf` file into an offscreen studio turntable scene.
+priv fn glb_viewer_load(mut gv: GlbViewer, path: str) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read GLB '$path'")
+    }
+    let g = Geometry3D {}
+    let instances = if vj_ends_ci(path, ".gltf") {
+        glb_load_gltf_external(mut g, path, data.view_of())?
+    } else {
+        g.glb_scene(data.view_of())?
+    }
+    let mesh_count = g.spans.len() / 4
+    let tri_count = g.indices.len() / 3
+    let (center, min_y, radius, hidden) = glb_compute_bounds(g, instances.view_of())
+    let panel = g.add(Mesh3D.panel())
+    let cyc = g.add(Mesh3D.cyclorama_arclen(radius * 20.0, radius * 14.0, -radius * 5.5, radius * 2.6, radius * 12.0))
+    let spec = CanvasSpec {
+        width_px: EvenPx(640u32)
+        height_px: EvenPx(400u32)
+        scale: BackingScale.OneX
+        ..CanvasSpec.hd1080p60()
+    }
+    let rig = GlbRig { instances: move instances, hidden: move hidden, panel, cyclorama: cyc, center, min_y, radius, spp: 16u32 }
+    let scene = Scene<GlbRig> {
+        title: vj_basename(path)
+        spec
+        duration_ns: frame_step_ns(spec.fps)
+        rig: move rig
+        geometry: move g
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: frame_step_ns(spec.fps) }
+        audio: []
+    }
+    gv.scene = .Some(move scene)
+    gv.path = path.clone()
+    gv.loaded = true
+    gv.pick_idx = pick_index_new()
+    gv.last_cam = .None
+    gv.boom_radius = radius * 3.75
+    gv.mesh_count = mesh_count
+    gv.tri_count = tri_count
+}
+
+priv fn glb_even_dim(v: u32) -> u32 {
+    let c = if v < 64u32 { 64u32 } else if v > 2560u32 { 2560u32 } else { v }
+    c & 0xFFFF_FFFEu32
+}
+
+/// Renders the loaded GLB turntable into tight straight-alpha RGBA8 `dst_rgba` of size `w * h * 4`.
+priv fn glb_viewer_render(
+    mut gv: GlbViewer, req_w: u32, req_h: u32, orbit: OrbitState, mut dst_rgba: Vec<u8>,
+) -> (u32, u32) needs { ui.WindowHost, Host } fails { Error } {
+    if !gv.loaded { fail err(ErrorKind.Host, "no GLB loaded") }
+    let w = glb_even_dim(req_w)
+    let h = glb_even_dim(req_h)
+    let spec = CanvasSpec {
+        width_px: EvenPx(w)
+        height_px: EvenPx(h)
+        scale: BackingScale.OneX
+        ..CanvasSpec.hd1080p60()
+    }
+    if gv.shell.is_none() || gv.width != w || gv.height != h {
+        glb_close_shell(mut gv)
+        let empty_fonts: [FontSpec; 0] = []
+        let empty_imgs: [ImageSpec; 0] = []
+        let sh = open_headless_for(spec, "glb-viewer", empty_fonts, empty_imgs)?
+        if sh.host_handle() == 0 { fail err(ErrorKind.Host, "failed to open headless shell for GLB viewer") }
+        let tl = CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: frame_step_ns(spec.fps) }
+        gv.harness = .Some(EvalHarness.for_spec(tl, spec))
+        gv.shell = .Some(move sh)
+        gv.width = w
+        gv.height = h
+    }
+    let total_bytes = spec.frame_bytes()
+    if std.buf.len<u8>(gv.bgra) < total_bytes { gv.bgra = std.buf.filled<u8>(total_bytes, 0u8) }
+    if dst_rgba.len() != total_bytes { dst_rgba = Vec.filled(total_bytes, 255u8) }
+
+    let sc_opt = move gv.scene; gv.scene = .None
+    let .Some(scene) = move sc_opt else { fail err(ErrorKind.Host, "no GLB scene") }
+    let sh_opt = move gv.shell; gv.shell = .None
+    let .Some(sh) = move sh_opt else { gv.scene = .Some(move scene); fail err(ErrorKind.Host, "no GLB shell") }
+    let hr_opt = move gv.harness; gv.harness = .None
+    let .Some(har) = move hr_opt else {
+        gv.scene = .Some(move scene); gv.shell = .Some(move sh)
+        fail err(ErrorKind.Host, "no GLB harness")
+    }
+    let res: Option<Error> = try {
+        har.stage.scene3d.capture_view = orbit_view(orbit)
+        eval_scene_frame_host_into(scene, 0, 0u64, sh.window, mut har.stage, mut har.slab, mut har.scratch, mut har.fb)
+        gv.part_count = viewer_part_count(har.stage.scene3d)
+        gv.boom_radius = scene3d_boom_radius(har.stage.scene3d)
+        orbit_apply_scene3d(orbit, mut har.stage.scene3d)
+        gv.camera = orbit_camera(har.stage.scene3d)
+        gv.last_cam = pick_cam_from_params(har.stage.scene3d.params.view_of())
+        let out_sl: [u8] = std.buf.slice_mut<u8>(mut gv.bgra, 0, total_bytes)
+        let _ = viewer_accum(if orbit_is_draft(orbit) { 4u32 } else { 0u32 }, 0u32)
+        capture_scene_bgra(scene, spec, 0u64, mut sh, mut har.stage, mut har.slab, mut har.scratch, mut har.fb, mut gv.post, mut out_sl)?
+        bgra_to_rgba_into(std.buf.slice<u8>(gv.bgra, 0, total_bytes), mut dst_rgba)
+        .None
+    } catch { e => .Some(e) }
+    gv.scene = .Some(move scene)
+    gv.shell = .Some(move sh)
+    gv.harness = .Some(move har)
+    if res is .Some(e) { fail e }
+    (w, h)
+}
+
+/// Picks the closest visible GLB/studio triangle at normalized viewport `(u, v)`.
+priv fn glb_viewer_pick(mut gv: GlbViewer, u: f32, v: f32, vw: f32, vh: f32) -> Option<PickHit> {
+    if !gv.loaded { return .None }
+    let sc_opt = move gv.scene; gv.scene = .None
+    let .Some(scene) = move sc_opt else { return .None }
+    let hr_opt = move gv.harness; gv.harness = .None
+    let .Some(har) = move hr_opt else { gv.scene = .Some(move scene); return .None }
+    let hit = pick_scene3d(mut gv.pick_idx, scene.geometry, har.stage.scene3d, u, v, vw, vh)
+    gv.scene = .Some(move scene)
+    gv.harness = .Some(move har)
+    hit
+}
+
+priv fn glb_test_box(idx: u64, diag: f32) -> GlbNodeBox {
+    GlbNodeBox { idx, diag, mn: v3(0.0, 0.0, 0.0), mx: v3(diag, 0.0, 0.0) }
+}
+
+test "bloodshot.viewer_glb: outlier backdrop drop and framing bounds" {
+    let a: Vec<GlbNodeBox> = [glb_test_box(0, 42.26f32), glb_test_box(1, 3.46f32), glb_test_box(2, 2.85f32), glb_test_box(3, 1.0f32)]
+    let (ca, _, ra, ha) = glb_frame_boxes(mut a)
+    assert std.f32.abs(ra - 1.73f32) < 1.0e-3f32 && std.f32.abs(ca.x - 1.73f32) < 1.0e-3f32
+    assert ha.len() == 1 && ha[0] == 0
+
+    let b: Vec<GlbNodeBox> = [glb_test_box(0, 2.5f32), glb_test_box(1, 4.0f32), glb_test_box(2, 1.5f32)]
+    let (_, _, rb, hb) = glb_frame_boxes(mut b)
+    assert std.f32.abs(rb - 2.0f32) < 1.0e-3f32 && hb.len() == 0
+
+    let c: Vec<GlbNodeBox> = [glb_test_box(0, 10.0f32)]
+    let (_, _, rc, hc) = glb_frame_boxes(mut c)
+    assert std.f32.abs(rc - 5.0f32) < 1.0e-3f32 && hc.len() == 0
+
+    let d: Vec<GlbNodeBox> = [glb_test_box(0, 50.0f32), glb_test_box(1, 1.0f32)]
+    let (_, _, rd, hd) = glb_frame_boxes(mut d)
+    assert std.f32.abs(rd - 0.5f32) < 1.0e-3f32 && hd.len() == 1 && hd[0] == 0
+
+    let e: Vec<GlbNodeBox> = [glb_test_box(0, 5.0f32), glb_test_box(1, 1.0f32)]
+    let (_, _, re, he) = glb_frame_boxes(mut e)
+    assert std.f32.abs(re - 0.5f32) < 1.0e-3f32 && he.len() == 0
+}

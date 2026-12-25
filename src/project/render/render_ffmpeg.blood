@@ -1,0 +1,477 @@
+/// Project FFmpeg rendering: frame-grid analysis, filter graph assembly, and output encoding.
+///
+/// Handles chroma selection, quantized FFV1 checks, video filter graph assembly, and render execution.
+namespace bloodshot
+
+priv fn proj_rf_rat_mul_o(a: Rational, b: Rational) -> Option<Rational> {
+    try { .Some(rat_mul(a, b)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_div_o(a: Rational, b: Rational) -> Option<Rational> {
+    try { .Some(rat_div(a, b)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_new_o(n: i64, d: i64) -> Option<Rational> {
+    try { .Some(rat_new(n, d)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_parse(s: str) -> Option<Rational> {
+    try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_limit_o(a: Rational, max_den: i64) -> Option<Rational> {
+    try { .Some(rat_limit_denominator(a, max_den)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_size(doc: PJson) -> (i64, i64) fails { ProjError } {
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(items) = size_v else {
+        fail proj_problem("invalid", "size", "expected [width,height]")
+    }
+    if items.len() != 2 { fail proj_problem("invalid", "size", "expected [width,height]") }
+    (proj_scene_rect_comp(items[0], 0), proj_scene_rect_comp(items[1], 0))
+}
+
+priv fn proj_rf_num_str(v: PJson) -> str fails { ProjError } {
+    match v {
+        .Int(n) => "${n}",
+        .Float(x) => proj_py_float(x)?,
+        .BigInt(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn proj_rf_sub_int_str(x: i64, v: PJson) -> str fails { ProjError } {
+    match v {
+        .Int(n) => "${x - n}",
+        .Float(f) => {
+            let r = x.to_f64() - f
+            proj_py_float(r)?
+        }
+        _ => "",
+    }
+}
+
+priv fn proj_rf_align_fields(aligned: Option<PJson>) -> (bool, PJson, PJson, PJson, PJson) {
+    if aligned is .Some(v) {
+        if v is .Arr(items) && items.len() == 4 {
+            return (true, pjson_clone(items[0]), pjson_clone(items[1]),
+                    pjson_clone(items[2]), pjson_clone(items[3]))
+        }
+    }
+    (false, PJson.Null, PJson.Null, PJson.Null, PJson.Null)
+}
+
+priv fn proj_rf_rect_is_full(clip: PJson, width: i64, height: i64) -> bool {
+    if pjson_get(clip, "rect") is .Some(rv) {
+        if rv is .Arr(items) && items.len() == 4 {
+            return pjson_eq_py(items[0], PJson.Int(0)) && pjson_eq_py(items[1], PJson.Int(0))
+                && pjson_eq_py(items[2], PJson.Int(width)) && pjson_eq_py(items[3], PJson.Int(height))
+        }
+        return false
+    }
+    true
+}
+
+/// Exact `render._chroma`: decide full versus 4:2:0 chroma once per project.
+priv fn proj_rf_chroma(project: PJson, media: [ProjMediaMetadata]) -> str fails { ProjError } {
+    let (width, height) = proj_rf_size(project)?
+    let clips = proj_rf_clips(project)
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        let mi = proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0
+        let item = media[mi]
+        if !item.video || !pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+            || !pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1)) { continue }
+        let rc = proj_scene_rect_i64(clip, width, height)
+        let x = rc[0]
+        let y = rc[1]
+        let w = rc[2]
+        let h = rc[3]
+        let odd = ((x | y | w | h) & 1) != 0
+        let aspect = item.width * h != item.height * w
+        let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
+        if odd || aspect || aligned is .Some(_) { return "444" }
+    }
+    "420"
+}
+
+priv fn proj_rf_ffv1_ms(step: Rational, i: i64) -> i64 {
+    let num = 2 * i * step.num + step.den
+    let den = 2 * step.den
+    num.div_floor(den)
+}
+
+priv fn proj_rf_strip_underscores(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '_' { start += 1 }
+    while end > start && s.byte(end - 1) == '_' { end -= 1 }
+    s[start..end].clone()
+}
+
+/// Exact `render._quantized_ffv1`: prove a complete zero-origin picture grid.
+priv fn proj_rf_quantized_ffv1(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    if item.audio || !proj_ascii_lower(item.path).ends_with(".mkv") { return false }
+    let declared = match proj_rf_rat_parse(item.rate) {
+        .Some(r) => r,
+        .None => return false
+    }
+    if rat_le(declared, rat_zero()) { return false }
+    let nominal = match proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? "") {
+        .Some(r) => r,
+        .None => return false
+    }
+    if !rat_eq(declared, nominal) { return false }
+    let period0 = match proj_rf_rat_div_o(rat_one(), declared) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let round_rate = rat_round(rate)
+    let ntsc = match proj_rf_rat_new_o(1001, 1000 * round_rate) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let limited = match proj_rf_rat_limit_o(ntsc, 30_000) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let period = period0
+    if rat_eq(period, limited) { period = ntsc }
+    if !rat_eq(rate, declared) {
+        let product = match proj_rf_rat_mul_o(rate, period) {
+            .Some(r) => r,
+            .None => return false
+        }
+        if !rat_eq(product, rat_one()) { return false }
+    }
+    let step = match proj_rf_rat_mul_o(period, rat_from_i64(1000)) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let duration = match proj_rf_rat_parse(item.seconds) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let count_r = match proj_rf_rat_mul_o(duration, rate) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let count = rat_floor(count_r)
+    if step.den == 1 || !(step.den <= count && count <= 16_384) { return false }
+    let ms_count = proj_rf_ffv1_ms(step, count)
+    let dur_ms = match proj_rf_rat_mul_o(duration, rat_from_i64(1000)) {
+        .Some(r) => r,
+        .None => return false
+    }
+    if !rat_eq(rat_from_i64(ms_count), dur_ms) { return false }
+    let st = try { std.sys.Fs.stat(item.path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.len > 268_435_456u64 { return false }
+    let cmd = std.sys.command("ffprobe")
+    let fargs: Vec<str> = []
+    proj_rf_push_strs(mut fargs, [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-read_intervals", "%+#${count + 1}", "-show_entries",
+        "packet=pts,duration,flags:stream=codec_name,time_base,avg_frame_rate,r_frame_rate:format=format_name",
+        "-of", "json", item.path.clone(),
+    ])
+    cmd.args = fargs
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let ok = ran.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok || ran.stderr.len() > 0 { return false }
+    let data = try { proj_parse_json(ran.stdout)? } catch {
+        ProjError { .. } => return false
+    }
+    let format_v = pjson_get(data, "format") ?? PJson.Null
+    if (pjson_get_str(format_v, "format_name") ?? "") != "matroska,webm" { return false }
+    let streams_v = pjson_get(data, "streams") ?? PJson.Null
+    let .Arr(streams) = streams_v else { return false }
+    if streams.len() != 1u64 { return false }
+    let stream = streams[0]
+    if (pjson_get_str(stream, "codec_name") ?? "") != "ffv1" { return false }
+    if (pjson_get_str(stream, "time_base") ?? "") != "1/1000" { return false }
+    let packets_v = pjson_get(data, "packets") ?? PJson.Null
+    let .Arr(packets) = packets_v else { return false }
+    if packets.len().to_i64() != count { return false }
+    let avg = match proj_pm_json_fraction(pjson_get(stream, "avg_frame_rate") ?? PJson.Null) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let rfr = match proj_pm_json_fraction(pjson_get(stream, "r_frame_rate") ?? PJson.Null) {
+        .Some(r) => r,
+        .None => return false
+    }
+    if !rat_eq(avg, declared) || !rat_eq(rfr, declared) { return false }
+    let step_int = rat_trunc(step)
+    for i in 0..packets.len() {
+        let p = packets[i]
+        if !pjson_eq_py(pjson_get(p, "pts") ?? PJson.Null, PJson.Int(proj_rf_ffv1_ms(step, i.to_i64()))) {
+            return false
+        }
+        if !pjson_eq_py(pjson_get(p, "duration") ?? PJson.Null, PJson.Int(step_int)) {
+            return false
+        }
+        let flags_v = pjson_get(p, "flags") ?? PJson.Null
+        let .Some(flags) = pjson_as_str(flags_v) else { return false }
+        let stripped = proj_rf_strip_underscores(flags)
+        if stripped != "" && stripped != "K" { return false }
+    }
+    true
+}
+
+priv struct ProjRfVideoSpec {
+    rate: Rational
+    speed: Rational
+    source: Rational
+    offset: i64
+    length: i64
+    size_w: i64
+    size_h: i64
+    direct: bool
+}
+
+/// Exact `render._video`: per-picture filter chain and optional overlay, or a direct base.
+priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
+    aligned: Option<PJson>, rounding: str) -> (str, Option<str>) fails { ProjError } {
+    let .Some(speed_rate) = proj_rf_rat_div_o(spec.speed, spec.rate) else {
+        fail proj_failed("rational overflow")
+    }
+    let g = gcd_u64(spec.rate.num.unsigned_abs(), speed_rate.den.unsigned_abs())
+    let lcm = ((spec.rate.num.unsigned_abs() / g) * speed_rate.den.unsigned_abs()).to_i64()
+    let per = 1_000_000_000 / lcm
+    let ticks0 = lcm * (if per < 1 { 1 } else { per })
+    let ticks = if ticks0 > 2_147_483_647 { 1_000_000_000 } else { ticks0 }
+    let .Some(source_ticks) = proj_rf_rat_mul_o(spec.source, rat_from_i64(ticks)) else {
+        fail proj_failed("rational overflow")
+    }
+    let rounded = rat_round(source_ticks)
+    let filters: Vec<str> = []
+    filters.push("settb=1/${ticks}")
+    filters.push("setpts=round((PTS-${rounded})*${spec.speed.den}/${spec.speed.num})")
+    filters.push("fps=${rat_to_str(spec.rate)}:round=${rounding}")
+    filters.push("trim=start_pts=0:end_pts=${spec.length}")
+    filters.push("setpts=PTS+${spec.offset}")
+    let rc = proj_scene_rect_i64(clip, spec.size_w, spec.size_h)
+    let x_i = rc[0]
+    let y_i = rc[1]
+    let w_i = rc[2]
+    let h_i = rc[3]
+    let fit = pjson_get_str(clip, "fit") ?? "contain"
+    let (has_aligned, left_v, top_v, dw_v, dh_v) = proj_rf_align_fields(aligned)
+    let left_s = if has_aligned { proj_rf_num_str(pjson_clone(left_v))? } else { "${x_i}" }
+    let top_s = if has_aligned { proj_rf_num_str(pjson_clone(top_v))? } else { "${y_i}" }
+    let dw_s = if has_aligned { proj_rf_num_str(pjson_clone(dw_v))? } else { "${w_i}" }
+    let dh_s = if has_aligned { proj_rf_num_str(pjson_clone(dh_v))? } else { "${h_i}" }
+    let ox_s = if has_aligned && fit != "cover" { left_s.clone() } else { "${x_i}" }
+    let oy_s = if has_aligned && fit != "cover" { top_s.clone() } else { "${y_i}" }
+    let ow_s = if has_aligned && fit != "cover" { dw_s.clone() } else { "${w_i}" }
+    let oh_s = if has_aligned && fit != "cover" { dh_s.clone() } else { "${h_i}" }
+    let scale = "scale=${dw_s}:${dh_s}:reset_sar=1"
+    let scale_out = scale.clone()
+    if !has_aligned && fit != "stretch" {
+        let aspect = if fit == "cover" { "increase" } else { "decrease" }
+        scale_out = "${scale}:force_original_aspect_ratio=${aspect}"
+    }
+    filters.push(scale_out)
+    if fit == "cover" {
+        let origin = ""
+        if has_aligned {
+            let dx = proj_rf_sub_int_str(x_i, pjson_clone(left_v))?
+            let dy = proj_rf_sub_int_str(y_i, pjson_clone(top_v))?
+            origin = ":${dx}:${dy}"
+        }
+        filters.push("crop=${w_i}:${h_i}${origin}:exact=1")
+    }
+    if spec.direct {
+        if fit == "contain" {
+            filters.push("crop@full_canvas=${ow_s}:${oh_s}:exact=1")
+        }
+        proj_rf_push_strs(mut filters, [
+            "format=yuv420p",
+            "setparams=field_mode=prog:color_primaries=unknown:color_trc=unknown:chroma_location=unknown",
+            "tpad=start=1:stop=-1", "setpts='max(PTS-1,0)'",
+            "fps=${rat_to_str(spec.rate)}", "trim=end_frame=${spec.length}",
+        ])
+        return (proj_rf_join(filters.view_of(), ","), .None)
+    }
+    filters.push("format=yuva${chroma}p")
+    let opacity = pjson_py_num(pjson_get(clip, "opacity") ?? PJson.Int(1)) ?? 1.0
+    if opacity != 1.0 {
+        let opacity_s = proj_py_float(opacity)?
+        filters.push("lut=a=val*${opacity_s}")
+    }
+    let overlay = "overlay=x=${ox_s}+floor((${ow_s}-w)/2):y=${oy_s}+floor((${oh_s}-h)/2):eval=init:format=yuv${chroma}:eof_action=pass"
+    (proj_rf_join(filters.view_of(), ","), .Some(overlay))
+}
+
+/// Exact `render._graph`: assemble one FFmpeg input and filter_complex command tail.
+priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, end: i64,
+    audio: bool, direct_base: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let rate = proj_rate_of(project)?
+    let (width, height) = proj_rf_size(project)?
+    let chroma = proj_rf_chroma(project, media)?
+    let inputs: Vec<str> = []
+    let canvas = "color=black:s=${width}x${height}:r=${rat_to_str(rate)},trim=end_frame=${end - start}[base]"
+    let graph: Vec<str> = []
+    let video = "[base]"
+    let sounds: Vec<str> = []
+    let quantized = Map.new<str, bool>()
+    let fade_mix = audio && proj_rf_has_audio_fades(project, media)
+    let index: i64 = 0
+    let zero: Option<str> = .None
+    let planned = proj_rf_plan_clips(project, media, audio)
+    for ci in 0..planned.len() {
+        let clip = planned[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clip_end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        let begin = if start > at { start } else { at }
+        let finish = if end < clip_end { end } else { clip_end }
+        if begin >= finish { continue }
+        let mi = proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0
+        let item = media[mi]
+        let picture = item.video && pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+            && pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1))
+        let sound = audio && item.audio && pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+        if !picture && !sound { continue }
+
+        let speed = proj_rf_speed(clip)?
+        let source = try {
+            let delta = begin - at
+            let prod = rat_mul(rat_from_i64(delta), speed)?
+            let sum = rat_add(rat_from_i64(pjson_get_i64(clip, "in") ?? 0), prod)?
+            rat_div(sum, rate)?
+        } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+        let seek = proj_rf_seek(source)?
+        let audio_seek = if sound {
+            proj_rf_audio_seek(clip, item, rate, speed, begin, fade_mix)?
+        } else { seek }
+        let args = proj_rf_input(item, if picture { seek } else { audio_seek })
+        let sync_picture = picture && !proj_slice_has(args.view_of(), "-nofind_stream_info")
+        if sync_picture {
+            if zero is .None {
+                zero = .Some("${index}")
+                proj_rf_push_strs(mut inputs, ["-f", "lavfi", "-i", "nullsrc=s=16x16:r=1:d=1"])
+                index += 1
+            }
+            if zero is .Some(z) {
+                proj_rf_push_strs(mut inputs, ["-seek_timestamp", "1", "-isync", z.clone()])
+            }
+        }
+        proj_rf_push_strs(mut inputs, args.view_of())
+        if picture {
+            let rounding = "up"
+            if rat_eq(speed, rat_one()) && (pjson_get_str(item.json, "video_codec") ?? "") == "ffv1" {
+                let vpath = item.path.clone()
+                if !quantized.contains(vpath.clone()) {
+                    quantized.insert(vpath.clone(), proj_rf_quantized_ffv1(item, rate))
+                }
+                if quantized.lookup(vpath.clone()) ?? false { rounding = "near" }
+            }
+            let direct = direct_base && video == "[base]" && begin == start && finish == end
+                && (pjson_get_str(item.json, "video_codec") ?? "") == "h264"
+                && !pjson_truthy(pjson_get(item.json, "rotation") ?? PJson.Null)
+                && chroma == "420"
+                && pjson_eq_py(pjson_get(clip, "opacity") ?? PJson.Int(1), PJson.Int(1))
+                && proj_rf_rect_is_full(clip, width, height)
+            let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
+            let vspec = ProjRfVideoSpec {
+                rate: rate, speed: speed, source: source, offset: begin - start,
+                length: finish - begin, size_w: width, size_h: height, direct: direct,
+            }
+            let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, aligned, rounding)?
+            if direct {
+                canvas = "[${index}:v:0]${filters}[v${index}]"
+            } else {
+                graph.push("[${index}:v:0]${filters}[layer${index}]")
+                let overlay = overlay_opt ?? ""
+                graph.push("${video}[layer${index}]${overlay}[v${index}]")
+            }
+            video = "[v${index}]"
+        }
+        if sound {
+            if picture && (audio_seek != seek || sync_picture) {
+                index += 1
+                let extra = proj_rf_input(item, audio_seek)
+                proj_rf_push_strs(mut inputs, extra.view_of())
+            }
+            let afilters = proj_rf_audio(clip, rate, speed, start, begin, finish, audio_seek)?
+            graph.push("[${index}:a:0]${afilters}[a${index}]")
+            sounds.push("[a${index}]")
+        }
+        index += 1
+    }
+    let maps: Vec<str> = []
+    proj_rf_push_strs(mut maps, ["-map", video.clone()])
+    if audio {
+        let samples = proj_rf_sample(rate, end)? - proj_rf_sample(rate, start)?
+        graph.push("anullsrc=r=${PROJ_RF_HZ}:cl=stereo,atrim=end_sample=${samples}[silence]")
+        let mix = "[silence]"
+        if sounds.len() > 0 {
+            let joined = proj_rf_join(sounds.view_of(), "")
+            let amix_inputs = 1u64 + sounds.len()
+            graph.push("${mix}${joined}amix=inputs=${amix_inputs}:duration=first:normalize=0[mix]")
+            mix = "[mix]"
+        }
+        proj_rf_push_strs(mut maps, ["-map", mix.clone()])
+    }
+    let out: Vec<str> = []
+    proj_rf_push_strs(mut out, inputs.view_of())
+    out.push("-filter_complex")
+    let parts: Vec<str> = [canvas.clone()]
+    for i in 0..graph.len() { parts.push(graph[i].clone()) }
+    out.push(proj_rf_join(parts.view_of(), ";"))
+    proj_rf_push_strs(mut out, maps.view_of())
+    out
+}
+
+priv fn proj_rf_render_args(project: PJson, media: [ProjMediaMetadata], out: str, start: i64,
+    end: i64, codec: str, audio: bool, quality: i64, keyframes: i64, direct_base: bool)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, [
+        "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-xerror",
+        "-nostats", "-progress", "pipe:1", "-copyts", "-start_at_zero",
+    ])
+    let graph_args = proj_rf_graph(project, media, start, end, audio, direct_base)?
+    proj_rf_push_strs(mut args, graph_args.view_of())
+    proj_rf_push_strs(mut args, [
+        "-map_metadata", "-1", "-map_chapters", "-1", "-fps_mode", "passthrough",
+    ])
+    let enc_args = proj_rf_encoding(codec, audio, quality, keyframes)?
+    proj_rf_push_strs(mut args, enc_args.view_of())
+    args.push(out.clone())
+    args
+}
+
+/// Exact `render.render`: write [start, end) through FFmpeg, retrying non-direct after a crop miss.
+priv fn proj_rf_render(project: PJson, media: [ProjMediaMetadata], out: str, start: i64,
+    end_arg: i64, codec: str, audio_arg: bool, quality: i64, progress: bool, keyframes: i64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let end = end_arg
+    let audio = audio_arg
+    if codec == "png" {
+        end = start + 1
+        audio = false
+    }
+    let total = end - start
+    let args = proj_rf_render_args(project, media, out, start, end, codec,
+        audio, quality, keyframes, true)?
+    let first = proj_rf_run_outcome(args, total)
+    if !first.spawn_failed && first.status != 0 && first.needs_canvas && first.frames == 0 {
+        let args2 = proj_rf_render_args(project, media, out, start, end, codec,
+            audio, quality, keyframes, false)?
+        let second = proj_rf_run_outcome(args2, total)
+        proj_rf_finish_run(second, total, progress)?
+    } else {
+        proj_rf_finish_run(first, total, progress)?
+    }
+}

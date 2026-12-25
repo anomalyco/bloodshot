@@ -1,0 +1,579 @@
+/// Indexed triangle builders. Store the eight vertex floats interleaved once on
+/// insertion, never when evaluating a frame. Indices stay local to each BLAS.
+namespace bloodshot
+
+// High tag bits on `Geometry3D.spans[mesh * 4 + 1]` (local vertex count).
+// Mirrors BM_SPAN_* in src/gpu/pathtrace_draw_abi.h (checked by tools/layouts/constants.blood).
+priv const SPAN_MOVING: u32 = 0x8000_0000u32
+priv const SPAN_PAINT: u32 = 0x4000_0000u32
+priv const SPAN_GROOM: u32 = 0x2000_0000u32
+priv const SPAN_COUNT_MASK: u32 = 0x1fff_ffffu32
+
+// `Geometry3D.maps` bank caps, width-word format flags, and packed `Map3D.binding()` layout.
+// Mirrors BM_MAP_* in src/gpu/pathtrace_map_abi.h (checked by tools/layouts/constants.blood).
+priv const MAP_MAX_COUNT: u32 = 2048u32
+priv const MAP_MAX_DIM: u32 = 16384u32
+priv const MAP_MAX_TEXELS: u64 = 67_108_864
+priv const MAP_MAX_WIDE_TEXELS: u64 = 33_554_432
+priv const MAP_SLOPE_BIT: u32 = 65536u32
+priv const MAP_NORM16_BIT: u32 = 131072u32
+priv const MAP_HDR16_BIT: u32 = 262144u32
+priv const MAP_R16_BIT: u32 = 524288u32
+priv const MAP_VOL3D_BIT: u32 = 1048576u32
+priv const MAP_FLAGS_MASK: u32 = MAP_SLOPE_BIT | MAP_NORM16_BIT | MAP_HDR16_BIT | MAP_R16_BIT | MAP_VOL3D_BIT
+priv const MAP_BIND_SHIFT: u32 = 12u32
+priv const MAP_BIND_MASK: u32 = 4095u32
+priv const MAP_BIND_MAX: f32 = 36864.0f32
+
+@derive(Copy)
+pub struct UV3D { pub u: f32, pub v: f32 }
+pub struct Mesh3D {
+    pub positions: Vec<V3> = []
+    pub normals: Vec<V3> = []
+    pub uvs: Vec<UV3D> = []
+    pub indices: Vec<u32> = []
+}
+pub struct Geometry3D {
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    pub spans: Vec<u32> = []
+    pub maps: Vec<u32> = []
+    pub map_count: u32 = 0u32
+    /// Incremented whenever `Geometry3D.rewind` shrinks at least one stream.
+    pub generation: u64 = 0u64
+}
+
+// A dense ID remains exactly representable in an f32 packet even after
+// several 4K images. Zero width denotes encoded bytes in a GLB bufferView.
+priv fn begin_map_record(mut g: Geometry3D, width: u32, height: u32) -> Map3D fails { Error } {
+    if g.map_count >= MAP_MAX_COUNT { fail err(ErrorKind.Io,"Scene3D supports at most $MAP_MAX_COUNT image sources") }
+    g.map_count += 1u32
+    g.maps.push(width)
+    g.maps.push(height)
+    Map3D { index: g.map_count }
+}
+
+/// Top-left origin, straight RGBA8 rows. UVs use the OBJ bottom-left convention.
+/// Use decode_image_rgba(...).rgba for file assets. Albedo is sRGB; normal,
+/// roughness and projector masks are linear data. Maps repeat with 16x anisotropic mip filtering.
+pub fn Geometry3D.image(mut g: Geometry3D, width: u32, height: u32, rgba: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_TEXELS || rgba.len != n*4 {
+        fail err(ErrorKind.Io,"invalid Scene3D RGBA8 image dimensions")
+    }
+    append_map_u32_le(mut g, width, height, rgba, n)?
+}
+
+/// Tangent-space slopes in RG16Unorm, little-endian X then Y. A sample
+/// represents (2*R-1, 2*G-1, 1) in the normal-map frame. The GPU generates
+/// the mip chain at full component precision, never filtering byte planes.
+pub fn Geometry3D.slope_image16(mut g: Geometry3D, width: u32, height: u32, xy: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_TEXELS || xy.len != n*4 {
+        fail err(ErrorKind.Io,"invalid Scene3D RG16 slope dimensions")
+    }
+    // Width bit 16 is free in a 16K image record. A texel is still one word.
+    append_map_u32_le(mut g, width | MAP_SLOPE_BIT, height, xy, n)?
+}
+
+/// Unit tangent-space normals in RGBA16Unorm, little-endian R, G, B, A
+/// (8 bytes/texel). Keeps `Z` in the mip chain so Toksvig specular AA runs
+/// at full 16-bit precision without 8-bit staircase stepping on gentle slopes.
+pub fn Geometry3D.normal_image16(mut g: Geometry3D, width: u32, height: u32, rgba16: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_WIDE_TEXELS || rgba16.len != n*8 {
+        fail err(ErrorKind.Io,"invalid Scene3D RGBA16 normal dimensions")
+    }
+    // Width bit 17 is free in a 16K image record (bit 16 is RG16 slope). A texel is two words.
+    append_map_u32_le(mut g, width | MAP_NORM16_BIT, height, rgba16, n * 2)?
+}
+
+/// Linear, finite, non-negative IEEE-754 binary16 RGBA (little-endian R, G, B, A,
+/// 8 bytes/texel; top-left origin, OBJ bottom-left UV). Sampled strictly as linear
+/// HDR (`RGBA16Float`) with 16x anisotropic mip filtering; values > 1.0 are preserved.
+pub fn Geometry3D.hdr_image16(mut g: Geometry3D, width: u32, height: u32, rgba16f: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_WIDE_TEXELS || rgba16f.len != n*8 {
+        fail err(ErrorKind.Io,"invalid Scene3D RGBA16F image dimensions")
+    }
+    for k in 0..(n*4) {
+        let h = rgba16f[2*k].to_u32() | (rgba16f[2*k+1].to_u32() << 8)
+        if (h & 0x7c00u32) == 0x7c00u32 { fail err(ErrorKind.Io,"invalid Scene3D RGBA16F non-finite texel") }
+        if (h & 0x8000u32) != 0u32 && (h & 0x7fffu32) != 0u32 { fail err(ErrorKind.Io,"invalid Scene3D RGBA16F negative texel") }
+    }
+    // Width bit 18 is free in a 16K image record (bit 16: RG16 slope, bit 17: RGBA16 normal). Two words/texel.
+    append_map_u32_le(mut g, width | MAP_HDR16_BIT, height, rgba16f, n * 2)?
+}
+
+priv const MESH_INVALID_ID: u32 = 0xFFFF_FFFFu32
+priv const MESH_BANK_MAX: u64 = 0xFFFF_FFFF
+
+priv fn mesh3d_bounds_ok(nv: u64, ni: u64, g_verts: u64, g_indices: u64, g_spans: u64) -> bool {
+    nv > 0 && ni > 0 && ni % 3 == 0 && g_spans % 4 == 0 && g_verts % 8 == 0 &&
+        nv <= SPAN_COUNT_MASK.to_u64() && g_verts <= MESH_BANK_MAX - nv * 8 &&
+        ni <= MESH_BANK_MAX && g_indices <= MESH_BANK_MAX - ni && g_spans <= MESH_BANK_MAX - 4
+}
+
+priv fn mesh3d_valid(g: Geometry3D, mesh: Mesh3D) -> bool {
+    let n = mesh.positions.len(); let ni = mesh.indices.len()
+    if mesh.normals.len() != n || mesh.uvs.len() != n ||
+       !mesh3d_bounds_ok(n, ni, g.vertices.len(), g.indices.len(), g.spans.len()) { return false }
+    for j in 0..ni { if mesh.indices[j].to_u64() >= n { return false } }
+    for i in 0..n {
+        let p = mesh.positions[i]; let nm = mesh.normals[i]; let uv = mesh.uvs[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) ||
+           !std.f32.is_finite(nm.x) || !std.f32.is_finite(nm.y) || !std.f32.is_finite(nm.z) ||
+           !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) { return false }
+    }
+    true
+}
+
+/// Append an indexed triangle mesh. Invalid meshes (empty, non-triangle indices, mismatched
+/// attribute lengths, out-of-bounds indices, non-finite attributes, or bank overflow/misalignment)
+/// leave `g` untouched and return sentinel `MeshId { index: 0xFFFF_FFFF }`.
+pub fn Geometry3D.add(mut g: Geometry3D, move mesh: Mesh3D) -> MeshId {
+    if !mesh3d_valid(g, mesh) { return MeshId { index: MESH_INVALID_ID } }
+    let index = (g.spans.len() / 4).to_u32()
+    g.spans.reserve(4)
+    g.spans.push((g.vertices.len() / 8).to_u32())
+    g.spans.push(mesh.positions.len().to_u32())
+    g.spans.push(g.indices.len().to_u32())
+    g.spans.push(mesh.indices.len().to_u32())
+    g.vertices.reserve(mesh.positions.len() * 8)
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]; let n = mesh.normals[i]
+        g.vertices.push(p.x); g.vertices.push(p.y); g.vertices.push(p.z)
+        g.vertices.push(n.x); g.vertices.push(n.y); g.vertices.push(n.z)
+        g.vertices.push(mesh.uvs[i].u); g.vertices.push(mesh.uvs[i].v)
+    }
+    g.indices.append_move(move mesh.indices)
+    MeshId { index }
+}
+
+/// Two local vertex poses for one shutter. Supply the topology and UVs
+/// once, on `open`. The surface may split or merge between exposures:
+/// the endpoint correspondence is local to this one. Unlike a posed
+/// patch, this is immutable bank geometry and supports several meshes.
+/// The spatial integrator samples the same time for intersections,
+/// shading, lights and the camera. An empty normals slice keeps the
+/// original shading normals, useful for translating individual droplets.
+pub fn Geometry3D.shutter_mesh(mut g: Geometry3D, move open: Mesh3D, positions: [V3], normals: [V3]) -> MeshId fails { Error } {
+    let n = open.positions.len()
+    if !mesh3d_valid(g, open) || positions.len != n || (normals.len != 0 && normals.len != n) ||
+       n > 268435455 || g.vertices.len() > MESH_BANK_MAX - n * 16 {
+        fail err(ErrorKind.Verify,"Scene3D: two poses must share one complete triangle mesh")
+    }
+    for i in 0..n {
+        let ep = positions[i]
+        let ok_p = std.f32.is_finite(ep.x) && std.f32.is_finite(ep.y) && std.f32.is_finite(ep.z)
+        let ok_n = normals.len == 0 || (
+            std.f32.is_finite(normals[i].x) && std.f32.is_finite(normals[i].y) && std.f32.is_finite(normals[i].z)
+        )
+        if !ok_p || !ok_n { fail err(ErrorKind.Verify,"Scene3D: shutter endpoint poses must be finite") }
+    }
+    // Bit 31 of the local count is free: a bank has at most 2^32
+    // floats and every vertex occupies eight. Indices address one pose.
+    let offset = g.vertices.len()
+    g.vertices.reserve(n*16)
+    let id = g.add(move open)
+    g.spans[id.index.to_u64()*4+1] = n.to_u32() | SPAN_MOVING
+    for i in 0..n {
+        let from = offset+i*8
+        let p = positions[i]
+        let normal = if normals.len==0 {
+            v3(g.vertices[from+3],g.vertices[from+4],g.vertices[from+5])
+        } else { normals[i] }
+        let u = g.vertices[from+6]
+        let v = g.vertices[from+7]
+        g.vertices.push(p.x)
+        g.vertices.push(p.y)
+        g.vertices.push(p.z)
+        g.vertices.push(normal.x)
+        g.vertices.push(normal.y)
+        g.vertices.push(normal.z)
+        g.vertices.push(u)
+        g.vertices.push(v)
+    }
+    id
+}
+
+pub fn Mesh3D.vertex(mut m: Mesh3D, p: V3, n: V3, u: f32, v: f32) {
+    m.positions.push(p)
+    m.normals.push(n)
+    m.uvs.push(UV3D { u, v })
+}
+pub fn Mesh3D.triangle(mut m: Mesh3D, a: u64, b: u64, c: u64) {
+    m.indices.push(a.to_u32())
+    m.indices.push(b.to_u32())
+    m.indices.push(c.to_u32())
+}
+priv fn Mesh3D.grid_cell(mut m: Mesh3D, a: u64, row: u64) {
+    m.triangle(a, a + 1, a + row)
+    m.triangle(a + row, a + 1, a + row + 1)
+}
+
+pub fn Mesh3D.panel() -> Mesh3D {
+    let m = Mesh3D {}
+    for i in 0..4 {
+        let u = (i % 2).to_f32()
+        let v = (i / 2).to_f32()
+        m.vertex(v3(u - 0.5, v - 0.5, 0.0), v3(0.0, 0.0, 1.0), u, v)
+    }
+    m.grid_cell(0, 2)
+    m
+}
+
+/// Continuous studio sweep centered on X: flat floor at `y = 0` from `z = front` back to
+/// `z = back + radius`, quarter-circle cove of `radius`, and `+Z`-facing vertical wall at
+/// `z = back` rising to `y = height`. Set `radius` generously to avoid a hard horizon seam.
+/// `u` runs `0..1` across `width`; `v` advances by ring index (`i / 50.0`), not arc length,
+/// preserved for calibrated callers. Use `Mesh3D.cyclorama_arclen`
+/// for uniform arc-length `v`.
+pub fn Mesh3D.cyclorama(width: f32, front: f32, back: f32, radius: f32, height: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    for i in 0..51 {
+        let a = ui.clamp01((i.to_f32() - 1.0) / 48.0) * (std.f32.PI * 0.5)
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        let y = if i == 50 { height } else { radius * (1.0 - c) }
+        let z = if i == 0 { front } else { back + radius * (1.0 - s) }
+        for j in 0..2 {
+            m.vertex(v3((j.to_f32() - 0.5) * width, y, z), v3(0.0, c, s), j.to_f32(), i.to_f32()/50.0)
+        }
+        if i > 0 { m.grid_cell((i-1)*2, 2) }
+    }
+    m
+}
+
+/// Same geometry, normals, indices, and linear `u` (`0..1` across `width`) as
+/// `Mesh3D.cyclorama`, with `v` parameterized by normalized cumulative Euclidean arc length
+/// (`s_i / s_total`) in `[0, 1]` along the floor-cove-wall profile: `v = 0` at the front
+/// floor edge rising to `v = 1` at the top of the back wall (matching `Mesh3D.cyclorama`'s
+/// direction). Degenerate zero-length or non-finite profiles emit `v = 0`. Kept separate from
+/// `Mesh3D.cyclorama` so callers can map baked dye and
+/// `emissive_map` directly against the legacy ring-index `v = i / 50.0`.
+pub fn Mesh3D.cyclorama_arclen(width: f32, front: f32, back: f32, radius: f32, height: f32) -> Mesh3D {
+    let m = Mesh3D.cyclorama(width, front, back, radius, height)
+    let rings = m.positions.len() / 2
+    let arc = Vec.with_capacity<f64>(rings)
+    let total = 0.0f64
+    for i in 0..rings {
+        if i > 0 {
+            let prev = m.positions[(i - 1) * 2]
+            let cur = m.positions[i * 2]
+            let dy = cur.y.to_f64() - prev.y.to_f64()
+            let dz = cur.z.to_f64() - prev.z.to_f64()
+            total += std.f64.sqrt(dy * dy + dz * dz)
+        }
+        arc.push(total)
+    }
+    let valid = std.f64.is_finite(total) && total > 0.0
+    for i in 0..rings {
+        let v = if valid { (arc[i] / total).to_f32() } else { 0.0f32 }
+        m.uvs[i * 2].v = v
+        m.uvs[i * 2 + 1].v = v
+    }
+    m
+}
+
+/// Walk up the outside and down the inside to give a lathe real wall thickness.
+/// (radius, height); duplicate the first point at the end to close an annulus.
+@derive(Copy)
+pub struct Profile3D { pub radius: f32, pub height: f32 }
+pub fn profile3d(r: f32, y: f32) -> Profile3D { Profile3D { radius: r, height: y } }
+
+/// Revolve `path` around Y with `segments` sides. `u` runs `0..1` around the ring; `v` advances
+/// uniformly by profile-point index (`i / last`), NOT arc length. Walk outward from the bottom
+/// axis (`radius = 0`) up the outside so outward normals and cap normals face the right way.
+pub fn Mesh3D.lathe(path: [Profile3D], segments: u64) -> Mesh3D {
+    let m = Mesh3D {}
+    if path.len < 2 || segments < 3 { return m }
+    let last = path.len - 1; let stride = segments + 1
+    let looped = path[0].radius == path[last].radius && path[0].height == path[last].height
+    m.positions.reserve(path.len * stride)
+    m.normals.reserve(path.len * stride)
+    m.uvs.reserve(path.len * stride)
+    m.indices.reserve(last * segments * 6)
+    let cs = Vec.with_capacity<f32>(stride)
+    let sn = Vec.with_capacity<f32>(stride)
+    let us = Vec.with_capacity<f32>(stride)
+    for j in 0..stride {
+        let a = (j % segments).to_f32() * std.f32.TAU / segments.to_f32()
+        cs.push(std.f32.cos(a))
+        sn.push(-std.f32.sin(a))
+        us.push(j.to_f32() / segments.to_f32())
+    }
+    for i in 0..path.len {
+        let p = path[i]; let v = i.to_f32() / last.to_f32()
+        let lo = if i > 0 { i - 1 } else if looped { last - 1 } else { i }
+        let hi = if i < last { i + 1 } else if looped { 1u64 } else { i }
+        let a = v3(p.height - path[lo].height, path[lo].radius - p.radius, 0.0).unit()
+        let b = v3(path[hi].height - p.height, p.radius - path[hi].radius, 0.0).unit()
+        let n = if p.radius == 0.0 { v3(0.0, if a.y + b.y > 0.0 { 1.0 } else { -1.0 }, 0.0) } else { a.add(b).unit() }
+        for j in 0..stride {
+            let c = cs[j]; let s = sn[j]
+            m.vertex(v3(c*p.radius, p.height, s*p.radius), v3(c*n.x, n.y, s*n.x), us[j], v)
+            if i > 0 && j < segments {
+                let k = (i-1)*(segments+1) + j
+                if path[i-1].radius > 0.0 { m.triangle(k, k+1, k+segments+1) }
+                if p.radius > 0.0 { m.triangle(k+segments+1, k+1, k+segments+2) }
+            }
+        }
+    }
+    m
+}
+
+/// Options for `Mesh3D.lathe_profile`.
+@derive(Copy)
+pub struct LatheOptions {
+    /// Number of radial sides around Y (values `< 3` return an empty mesh).
+    pub segments: u32 = 32u32
+    /// Angle threshold in degrees above which adjacent profile segments split
+    /// into separate vertex rings with sharp normals (`>= 180.0` keeps all smooth).
+    pub crease_deg: f32 = 35.0
+    /// When `true`, assign `v` by normalized cumulative profile arc length in
+    /// `[0, 1]` instead of profile-point index.
+    pub arclen_uv: bool = true
+}
+
+/// Default lathe options: 32 segments, 35-degree crease split, arc-length `v`.
+pub fn LatheOptions.default() -> LatheOptions { LatheOptions {} }
+
+priv fn lathe_profile_vs(path: [Profile3D], arclen_uv: bool) -> Vec<f32> {
+    let n = path.len
+    let last = n - 1
+    let out = Vec.with_capacity<f32>(n)
+    if !arclen_uv {
+        for i in 0..n { out.push(i.to_f32() / last.to_f32()) }
+        return out
+    }
+    let arc = Vec.with_capacity<f64>(n)
+    let total = 0.0f64
+    for i in 0..n {
+        if i > 0 {
+            let dr = path[i].radius.to_f64() - path[i - 1].radius.to_f64()
+            let dy = path[i].height.to_f64() - path[i - 1].height.to_f64()
+            total += std.f64.sqrt(dr * dr + dy * dy)
+        }
+        arc.push(total)
+    }
+    let valid = std.f64.is_finite(total) && total > 0.0
+    for i in 0..n {
+        out.push(if valid { (arc[i] / total).to_f32() } else { 0.0f32 })
+    }
+    out
+}
+
+priv fn lathe_endpoint_normal(radius: f32, own: V3, neighbor: V3, smooth: bool) -> V3 {
+    if radius <= 0.0 {
+        return v3(0.0, if own.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+    }
+    if smooth {
+        let sum = own.add(neighbor)
+        if sum.length() > 1.0e-6 { return sum.unit() }
+    }
+    own
+}
+
+priv fn Mesh3D.push_lathe_ring(mut m: Mesh3D, p: Profile3D, n: V3, v: f32, cs: [f32], sn: [f32], us: [f32]) -> u64 {
+    let base = m.positions.len()
+    for j in 0..cs.len {
+        let c = cs[j]
+        let s = sn[j]
+        m.vertex(v3(c * p.radius, p.height, s * p.radius), v3(c * n.x, n.y, s * n.x), us[j], v)
+    }
+    base
+}
+
+/// Revolve `path` around Y like `Mesh3D.lathe`, splitting profile normals into
+/// separate rings wherever the angle between adjacent segments exceeds
+/// `options.crease_deg` without emitting degenerate zero-area bridge triangles.
+/// Duplicate consecutive points and on-axis zero-radius segments are skipped.
+/// When `options.arclen_uv` is `true`, `v` follows normalized cumulative arc
+/// length in `[0, 1]` (or `0.0` for zero-length / non-finite profiles).
+pub fn Mesh3D.lathe_profile(path: [Profile3D], options: LatheOptions) -> Mesh3D {
+    let m = Mesh3D {}
+    let segments = options.segments.to_u64()
+    if path.len < 2 || segments < 3 { return m }
+    let last = path.len - 1
+    let stride = segments + 1
+    let looped = path[0].radius == path[last].radius && path[0].height == path[last].height
+    let deg = if std.f32.is_finite(options.crease_deg) { std.num.clamp<f32>(options.crease_deg, 0.0, 180.0) } else { 0.0 }
+    let cos_crease = std.f32.cos(deg * std.f32.PI / 180.0) - 1.0e-6
+
+    let seg_n = Vec.with_capacity<V3>(last)
+    let seg_ok = Vec.with_capacity<bool>(last)
+    for s in 0..last {
+        let p0 = path[s]
+        let p1 = path[s + 1]
+        let dr = p1.radius.to_f64() - p0.radius.to_f64()
+        let dy = p1.height.to_f64() - p0.height.to_f64()
+        let len = std.f64.sqrt(dr * dr + dy * dy)
+        let ok = std.f64.is_finite(len) && len > 1.0e-12 && (p0.radius > 0.0 || p1.radius > 0.0)
+        seg_ok.push(ok)
+        seg_n.push(if ok { v3((dy / len).to_f32(), (-dr / len).to_f32(), 0.0) } else { v3(0.0, 1.0, 0.0) })
+    }
+
+    let vs = lathe_profile_vs(path, options.arclen_uv)
+    let cs = Vec.with_capacity<f32>(stride)
+    let sn = Vec.with_capacity<f32>(stride)
+    let us = Vec.with_capacity<f32>(stride)
+    for j in 0..stride {
+        let a = (j % segments).to_f32() * std.f32.TAU / segments.to_f32()
+        cs.push(std.f32.cos(a))
+        sn.push(-std.f32.sin(a))
+        us.push(j.to_f32() / segments.to_f32())
+    }
+    m.positions.reserve(path.len * stride)
+    m.normals.reserve(path.len * stride)
+    m.uvs.reserve(path.len * stride)
+    m.indices.reserve(last * segments * 6)
+
+    let prev_ring: u64 = 0
+    let prev_seg: Option<u64> = .None
+    for s in 0..last {
+        if !seg_ok[s] { continue }
+        let p0 = path[s]
+        let p1 = path[s + 1]
+        let has_prev = (s > 0 && seg_ok[s - 1]) || (s == 0 && looped && last > 1 && seg_ok[last - 1])
+        let prev_i = if s > 0 { s - 1 } else { last - 1 }
+        let has_next = (s + 1 < last && seg_ok[s + 1]) || (s + 1 == last && looped && last > 1 && seg_ok[0])
+        let next_i = if s + 1 < last { s + 1 } else { 0u64 }
+        let smooth_start = has_prev && seg_n[prev_i].dot(seg_n[s]) >= cos_crease
+        let smooth_end = has_next && seg_n[s].dot(seg_n[next_i]) >= cos_crease
+        let reuse = s > 0 && smooth_start && p0.radius > 0.0 && (prev_seg is .Some(ps) && ps == s - 1)
+        let r0 = if reuse {
+            prev_ring
+        } else {
+            let n0 = lathe_endpoint_normal(p0.radius, seg_n[s], seg_n[prev_i], smooth_start)
+            m.push_lathe_ring(p0, n0, vs[s], cs.view_of(), sn.view_of(), us.view_of())
+        }
+        let n1 = lathe_endpoint_normal(p1.radius, seg_n[s], seg_n[next_i], smooth_end)
+        let r1 = m.push_lathe_ring(p1, n1, vs[s + 1], cs.view_of(), sn.view_of(), us.view_of())
+        for j in 0..segments {
+            if p0.radius > 0.0 { m.triangle(r0 + j, r0 + j + 1, r1 + j) }
+            if p1.radius > 0.0 { m.triangle(r1 + j, r0 + j + 1, r1 + j + 1) }
+        }
+        prev_ring = r1
+        prev_seg = .Some(s)
+    }
+    m
+}
+
+pub fn Mesh3D.sphere(radius: f32, subdivisions: u64) -> Mesh3D {
+    let p: Vec<Profile3D> = []
+    let n = 8u64 << (if subdivisions < 6 { subdivisions } else { 6u64 })
+    for i in 0..(n+1) {
+        let a = i.to_f32() * std.f32.PI / n.to_f32()
+        p.push(profile3d(if i == 0 || i == n { 0.0 } else { radius * std.f32.sin(a) }, -radius * std.f32.cos(a)))
+    }
+    Mesh3D.lathe(p, n*2)
+}
+
+/// A machined annulus about Y, with fillets rather than a torus section.
+pub fn Mesh3D.ring(inner: f32, outer: f32, height: f32, bevel: f32, segments: u64) -> Mesh3D {
+    let p: Vec<Profile3D> = []
+    for i in 0..4 {
+        let r = if i < 2 { outer - bevel } else { inner + bevel }
+        let y = if i == 0 || i == 3 { bevel - height*0.5 } else { height*0.5 - bevel }
+        for j in 0..9 {
+            let a = (i.to_f32()-1.0 + j.to_f32()/8.0) * std.f32.PI * 0.5
+            p.push(profile3d(r + bevel*std.f32.cos(a), y + bevel*std.f32.sin(a)))
+        }
+    }
+    let first = p[0]
+    p.push(first)
+    Mesh3D.lathe(p, segments)
+}
+
+priv fn box_axis(i: u64, extent: f32, radius: f32) -> f32 {
+    if i <= 8 { -extent + radius * i.to_f32()/8.0 }
+    else { extent - radius * (17-i).to_f32()/8.0 }
+}
+priv fn box_min(x: f32, y: f32) -> f32 { if x < y { x } else { y } }
+priv fn box_inner(x: f32, d: f32) -> f32 { if x < -d { -d } else { box_min(d,x) } }
+
+/// Project six grids onto the Minkowski sum of the inner box and a sphere.
+/// Shared boundaries are coincident and have the same analytic normal. `radius > 0` emits
+/// `6 × 18 × 18 = 1,944` vertices (`3,468` triangles); `radius == 0` emits `24` vertices (`12` tris).
+/// When `radius > 0`, `u` and `v` advance by grid index (`i / 17.0`, `j / 17.0`), not arc length
+/// (compressing each flat face into `[8/17, 9/17]`), preserved for existing callers. Use
+/// `Mesh3D.slab_arclen` for uniform per-face arc-length UVs.
+pub fn Mesh3D.slab(size: V3, radius: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let axes = [v3(1.0,0.0,0.0), v3(0.0,1.0,0.0), v3(0.0,0.0,1.0)]
+    let d = [size.x*0.5, size.y*0.5, size.z*0.5]
+    let r = box_min(radius, box_min(d[0], box_min(d[1], d[2])))
+    for face in 0..6 {
+        let k = face % 3
+        let a = (k+1)%3
+        let b = (k+2)%3
+        let sign: f32 = if face < 3 { 1.0 } else { -1.0 }
+        let base = m.positions.len()
+        let count: u64 = if r > 0.0 { 18 } else { 2 }
+        for j in 0..count {
+            for i in 0..count {
+                let u = i.to_f32() / (count-1).to_f32()
+                let v = j.to_f32() / (count-1).to_f32()
+                let x = if r > 0.0 { box_axis(i, d[a], r) } else { (2.0*u-1.0)*d[a] }
+                let y = if r > 0.0 { box_axis(j, d[b], r) } else { (2.0*v-1.0)*d[b] }
+                let p = axes[k].mul(sign*d[k]).add(axes[a].mul(x*sign)).add(axes[b].mul(y))
+                let q = v3(box_inner(p.x,d[0]-r), box_inner(p.y,d[1]-r), box_inner(p.z,d[2]-r))
+                let n = if r > 0.0 { p.sub(q).unit() } else { axes[k].mul(sign) }
+                m.vertex(q.add(n.mul(r)), n, u, v)
+                if i+1 < count && j+1 < count { m.grid_cell(base + j*count + i, count) }
+            }
+        }
+    }
+    m
+}
+
+priv fn slab_axis_arclen(positions: [V3], start: u64, stride: u64, count: u64) -> Vec<f32> {
+    let arc = Vec.with_capacity<f64>(count)
+    let total = 0.0f64
+    for i in 0..count {
+        if i > 0 {
+            let prev = positions[start + (i - 1) * stride]
+            let cur = positions[start + i * stride]
+            let dx = cur.x.to_f64() - prev.x.to_f64()
+            let dy = cur.y.to_f64() - prev.y.to_f64()
+            let dz = cur.z.to_f64() - prev.z.to_f64()
+            total += std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        }
+        arc.push(total)
+    }
+    let valid = std.f64.is_finite(total) && total > 0.0
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        out.push(if valid { (arc[i] / total).to_f32() } else { 0.0f32 })
+    }
+    out
+}
+
+/// Same geometry, normals, and indices as `Mesh3D.slab`, with per-face UVs parameterized by
+/// normalized cumulative Euclidean arc length (`s_i / s_total`) in `[0, 1]` along each face's
+/// own centerline (row `j = 8` for `u`, column `i = 8` for `v`, matching `Mesh3D.slab`'s
+/// orientation). When the clamped radius is `<= 0` (or `NaN`), `Mesh3D.slab` emits `24`
+/// vertices (`2 × 2` per face) whose UVs are already `[0, 1] × [0, 1]` and are returned
+/// bit-identical. When clamped `r > 0` (`6 × 18 × 18 = 1,944` vertices), chords are accumulated
+/// in `f64` so finite `f32` extents never overflow; degenerate zero-length or non-finite axes
+/// emit `0.0`. Kept separate from `Mesh3D.slab` so existing callers remain byte-exact.
+pub fn Mesh3D.slab_arclen(size: V3, radius: f32) -> Mesh3D {
+    let m = Mesh3D.slab(size, radius)
+    let count: u64 = 18
+    let face_verts = count * count
+    if m.positions.len() != 6 * face_verts { return m }
+    let mid: u64 = 8
+    for face in 0..6 {
+        let base = face * face_verts
+        let us = slab_axis_arclen(m.positions, base + mid * count, 1, count)
+        let vs = slab_axis_arclen(m.positions, base + mid, count, count)
+        for j in 0..count {
+            let v = vs[j]
+            for i in 0..count {
+                m.uvs[base + j * count + i] = UV3D { u: us[i], v }
+            }
+        }
+    }
+    m
+}

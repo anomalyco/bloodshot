@@ -1,0 +1,138 @@
+// Single C/Obj-C layout contract for Scene3D's deduplicated `MatExt`
+// per-parameter texture-mask side-table and packed 32-bit `MaskRef` entries.
+//
+// Keeps `BsObject` / MSL `Object` strictly at 496 bytes (`BS_DRAW_WORDS = 104`).
+// Mirrors `src/gpu/material_masks.blood` and `MatExt` in
+// `src/mac/shaders/pathtrace_texture_maps.metal.inc`.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include "pathtrace_map_abi.h"
+
+// Packed 32-bit `MaskRef` bit layout (0 = unbound):
+//   bits  0..11: 1-based map index (1..BS_MAP_MAX_COUNT; 0 = unbound)
+//   bits 12..15: wrap mode (0..BS_MAP_BIND_MODES - 1; matches Map3D.binding())
+//   bits 16..17: channel (R=0, G=1, B=2, A=3)
+//   bit  18:     invert (1 - x)
+//   bit  19:     replace (0 = multiply scalar, 1 = direct/replace)
+//   bit  20:     srgb (sample sRGB-decoded view for RGB color masks)
+//   bit  21:     triplanar (object-space projection, no UV unwrap required)
+//   bits 22..31: reserved (must be 0)
+enum {
+    BS_MASK_INDEX_MASK    = BS_MAP_BIND_MASK,
+    BS_MASK_WRAP_SHIFT    = BS_MAP_BIND_SHIFT,
+    BS_MASK_WRAP_MASK     = (0xfu << BS_MASK_WRAP_SHIFT),
+    BS_MASK_BIND_MASK     = (BS_MASK_INDEX_MASK | BS_MASK_WRAP_MASK),
+    BS_MASK_CHAN_SHIFT    = 16u,
+    BS_MASK_CHAN_MASK     = (3u << BS_MASK_CHAN_SHIFT),
+    BS_MASK_INVERT_BIT    = (1u << 18),
+    BS_MASK_REPLACE_BIT   = (1u << 19),
+    BS_MASK_SRGB_BIT      = (1u << 20),
+    BS_MASK_TRIPLANAR_BIT = (1u << 21),
+    BS_MASK_VALID_MASK    = (BS_MASK_BIND_MASK | BS_MASK_CHAN_MASK |
+                             BS_MASK_INVERT_BIT | BS_MASK_REPLACE_BIT |
+                             BS_MASK_SRGB_BIT | BS_MASK_TRIPLANAR_BIT),
+};
+
+// Slot indices in `BsMatExt.slots[]` (and bit positions in `present_bits`).
+enum BsMatExtSlot {
+    BS_MAT_EXT_CLEARCOAT              = 0,
+    BS_MAT_EXT_COAT_IOR               = 1,
+    BS_MAT_EXT_COAT_NORMAL_STRENGTH   = 2,
+    BS_MAT_EXT_COAT_COLOR             = 3,
+    BS_MAT_EXT_SPECULAR_WEIGHT        = 4,
+    BS_MAT_EXT_SPECULAR_TINT          = 5,
+    BS_MAT_EXT_BASE_IOR               = 6,
+    BS_MAT_EXT_NORMAL_STRENGTH        = 7,
+    BS_MAT_EXT_DIFFUSE_ROUGHNESS      = 8,
+    BS_MAT_EXT_FUZZ_WEIGHT            = 9,
+    BS_MAT_EXT_FUZZ_ROUGHNESS         = 10,
+    BS_MAT_EXT_FUZZ_COLOR             = 11,
+    BS_MAT_EXT_ANISOTROPY             = 12,
+    BS_MAT_EXT_FILM_THICKNESS_NM      = 13,
+    BS_MAT_EXT_SUBSURFACE             = 14,
+    BS_MAT_EXT_DIFFUSE_TRANSMISSION   = 15,
+    BS_MAT_EXT_TRANSMISSION           = 16,
+    BS_MAT_EXT_TRANSMISSION_ROUGHNESS = 17,
+    BS_MAT_EXT_IOR                    = 18,
+    BS_MAT_EXT_WEAR                   = 19,
+    BS_MAT_EXT_WEATHERING             = 20,
+    BS_MAT_EXT_AO_STRENGTH            = 21,
+    BS_MAT_EXT_HEIGHT_SCALE           = 22,
+    BS_MAT_EXT_SLOTS                  = 23,
+};
+
+enum {
+    BS_MAT_EXT_PRESENT_MASK = ((1u << BS_MAT_EXT_SLOTS) - 1u),
+    BS_MAT_EXT_WORDS        = 28u, // present_bits + 23 slots + medium_id + matte_group + 2 reserved
+    BS_MAT_EXT_HEADER_WORDS = 4u,  // drawCount, extCount, extOffsetWords, reserved
+    BS_MAT_EXT_MAX_COUNT    = 65536u,
+    BS_MATTE_GROUP_MAX      = 3u,  // 0 = none, 1 = R, 2 = G, 3 = B
+    BS_MEDIUM_WORDS         = 24u, // 6 x 16-byte rows (96 bytes)
+    BS_MEDIUM_HEADER_WORDS  = 4u,  // count, 0, 0, 0
+    BS_MEDIUM_MAX_COUNT     = 1024u,
+    BS_MEDIUM_MAX_STEPS     = 4096u,
+    BS_MEDIUM_MAX_SCATTERS  = 256u,
+};
+
+// Bit flags matching `BsMatExt.present_bits`.
+enum {
+    BS_MAT_EXT_BIT_CLEARCOAT         = (1u << BS_MAT_EXT_CLEARCOAT),
+    BS_MAT_EXT_BIT_FUZZ_WEIGHT       = (1u << BS_MAT_EXT_FUZZ_WEIGHT),
+    BS_MAT_EXT_BIT_FILM_THICKNESS_NM = (1u << BS_MAT_EXT_FILM_THICKNESS_NM),
+    BS_MAT_EXT_BIT_SUBSURFACE        = (1u << BS_MAT_EXT_SUBSURFACE),
+    BS_MAT_EXT_BIT_WEAR              = (1u << BS_MAT_EXT_WEAR),
+    BS_MAT_EXT_BIT_WEATHERING        = (1u << BS_MAT_EXT_WEATHERING),
+    BS_MAT_EXT_BIT_HEIGHT_SCALE      = (1u << BS_MAT_EXT_HEIGHT_SCALE),
+};
+
+typedef struct {
+    uint32_t present_bits;
+    uint32_t slots[BS_MAT_EXT_SLOTS];
+    uint32_t medium_id;   // 1-based index into Medium3D side-table (0 = none)
+    uint32_t matte_group; // 0 = none, 1 = R, 2 = G, 3 = B (BLOODSHOT_AOV=matte)
+    uint32_t reserved[2];
+} BsMatExt;
+
+// Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
+// and `HeteroMedium` in `src/mac/shaders/pathtrace_texture_maps.metal.inc`).
+// On the wire, `vol_slot` is a 1-based `Geometry3D.maps` index pointing to a
+// `BS_MAP_VOL3D_BIT` record; the host resolves it to a 0-based `MapBank.volumes`
+// slot before uploading to the GPU.
+typedef struct {
+    float center[3];
+    float majorant;
+    float half_extent[3];
+    float sigma_s_scale;
+    float sigma_a_base[3];
+    float phase_g;
+    float sigma_a_scale[3];
+    float skin_frost;
+    float emit_color[3];
+    float emit_scale;
+    uint32_t vol_slot;
+    uint32_t max_steps;
+    uint32_t max_scatters;
+    uint32_t flags; // reserved (must be 0)
+} BsMedium3D;
+
+static inline bool bs_mask_ref_valid(uint32_t ref) {
+    if (ref == 0u) return true;
+    if ((ref & ~(uint32_t)BS_MASK_VALID_MASK) != 0u) return false;
+    const uint32_t idx = ref & BS_MASK_INDEX_MASK;
+    const uint32_t wrap = (ref & BS_MASK_WRAP_MASK) >> BS_MASK_WRAP_SHIFT;
+    return idx >= 1u && idx <= BS_MAP_MAX_COUNT && wrap < BS_MAP_BIND_MODES;
+}
+
+_Static_assert(BS_MASK_VALID_MASK == 0x003fffffu, "BS_MASK_VALID_MASK must cover bits 0..21");
+_Static_assert(BS_MAT_EXT_SLOTS == 23, "BS_MAT_EXT_SLOTS must be 23");
+_Static_assert(BS_MAT_EXT_WORDS == 28u, "BS_MAT_EXT_WORDS must be 28");
+_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 112 bytes");
+_Static_assert(sizeof(BsMatExt) % 16u == 0u, "BsMatExt must be 16-byte aligned");
+_Static_assert(offsetof(BsMatExt, slots) == 4u, "BsMatExt.slots offset");
+_Static_assert(offsetof(BsMatExt, medium_id) == 96u, "BsMatExt.medium_id offset");
+_Static_assert(offsetof(BsMatExt, matte_group) == 100u, "BsMatExt.matte_group offset");
+_Static_assert(sizeof(BsMedium3D) == BS_MEDIUM_WORDS * sizeof(uint32_t), "BsMedium3D must be 96 bytes");
+_Static_assert(sizeof(BsMedium3D) % 16u == 0u, "BsMedium3D must be 16-byte aligned");
+_Static_assert(offsetof(BsMedium3D, vol_slot) == 80u, "BsMedium3D.vol_slot offset");

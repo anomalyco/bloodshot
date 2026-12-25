@@ -1,0 +1,552 @@
+/// Named-joint benchmark scoring at fixed source pictures. The reference holds sparse labels and
+/// the two historical
+/// predictions on the same uncropped pictures; a candidate fit lives on the capture clock and is
+/// never scored over a left/right permutation. JSON output and support scoring live in
+/// `benchmark_report.blood`.
+namespace bloodshot
+
+/// Rig joint indices covered by `direct.LANDMARKS` and their MediaPipe landmark columns.
+priv const PERF_BENCH_LANDMARK_JOINTS: [u64; 14] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+priv const PERF_BENCH_LANDMARK_INDEX: [u64; 14] = [11, 13, 15, 12, 14, 16, 23, 25, 27, 31, 24, 26, 28, 32]
+priv const PERF_BENCH_COLUMNS: u64 = 67
+priv const PERF_BENCH_NAMES: [str; 14] = [
+    "LeftArm", "LeftForeArm", "LeftHand", "RightArm", "RightForeArm", "RightHand",
+    "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase", "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase",
+]
+/// A finite 2D picture point in pixels.
+@derive(Copy, Eq, Show) pub struct PerfBenchPair { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+/// Rounded error statistics for one stream.
+@derive(Eq, Show)
+pub struct PerfBenchStats {
+    pub count: u64
+    pub median_px: Option<f64>
+    pub p90_px: Option<f64>
+    pub median_torso: Option<f64>
+    pub p90_torso: Option<f64>
+}
+/// Per-stream summary dictionary in fixed field order (detector, baseline, raw?, candidate?).
+@derive(Eq, Show)
+pub struct PerfBenchSummary {
+    pub detector: PerfBenchStats
+    pub baseline: PerfBenchStats
+    pub raw: Option<PerfBenchStats>
+    pub candidate: Option<PerfBenchStats>
+}
+/// One excluded mark with its reason.
+pub struct PerfBenchExcluded { pub frame: u64, pub joint: str, pub reason: str }
+/// One possible left/right swap for a scored frame and stream.
+pub struct PerfBenchSwap { pub frame: u64, pub pair: str, pub stream: str }
+/// One joint's per-stream statistics plus the stream key insertion order.
+pub struct PerfBenchJointSummary {
+    pub joint: str
+    pub order: Vec<u64>
+    pub detector: PerfBenchStats
+    pub baseline: PerfBenchStats
+    pub raw: Option<PerfBenchStats>
+    pub candidate: Option<PerfBenchStats>
+}
+/// One scored mark with rounded pixel errors per present stream.
+pub struct PerfBenchPoint {
+    pub frame: u64,
+    pub joint: str,
+    pub detector: f64,
+    pub baseline: f64,
+    pub raw: Option<f64>,
+    pub candidate: Option<f64>,
+}
+/// Complete benchmark report matching `benchmark.benchmark`.
+pub struct PerfBenchResult {
+    pub take: str, pub torso_px: f64, pub torso_json: str, pub pictures: u64, pub scored: u64,
+    pub excluded: Vec<PerfBenchExcluded>, pub possible_swaps: Vec<PerfBenchSwap>, pub summary: PerfBenchSummary,
+    pub joints: Vec<PerfBenchJointSummary>, pub worst: Vec<PerfBenchPoint>, pub points: Vec<PerfBenchPoint>,
+}
+/// Support-interval metrics matching `benchmark.support_metrics`.
+@derive(Eq, Show) pub struct PerfBenchSupport {
+    pub labelled_foot_frames: u64, pub predicted_on_label: u64, pub air_frames: u64, pub false_locks_in_air: u64,
+    pub steps_scored: u64, pub mean_horizontal_speed_m_s: Option<f64>, pub p90_horizontal_speed_m_s: Option<f64>,
+}
+/// One mark's truth and per-stream estimates during picture scoring.
+pub struct PerfBenchMark {
+    pub joint: str
+    pub truth_x: f64
+    pub truth_y: f64
+    pub det: PerfBenchPair
+    pub base: PerfBenchPair
+    pub raw: Option<PerfBenchPair>
+    pub cand: Option<PerfBenchPair>
+}
+/// Accumulated distances for one joint in stream dynamic insertion order.
+pub struct PerfBenchJointAccum {
+    pub joint: str,
+    pub order: Vec<u64>,
+    pub detector: Vec<f64>,
+    pub baseline: Vec<f64>,
+    pub raw: Vec<f64>,
+    pub candidate: Vec<f64>,
+}
+
+priv fn perf_bench_landmark(name: str) -> Option<u64> {
+    for i in 0..14u64 {
+        match perf_joint_name(PERF_BENCH_LANDMARK_JOINTS[i]) {
+            .Some(n) => if n == name { return .Some(PERF_BENCH_LANDMARK_INDEX[i]) },
+            .None => (),
+        }
+    }
+    .None
+}
+priv fn perf_bench_stream_name(sid: u64) -> str {
+    if sid == 0 { "detector" } else if sid == 1 { "baseline" } else if sid == 2 { "raw" } else { "candidate" }
+}
+priv fn perf_bench_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { return .Some(values.get(i).clone()) }
+        }
+    }
+    .None
+}
+priv fn perf_bench_req(v: std.json.Value, key: str, what: str) -> std.json.Value fails { PerfError } {
+    match perf_bench_opt(v, key) {
+        .Some(x) => x
+        .None => fail PerfError { detail: "$what missing field $key" }
+    }
+}
+priv fn perf_bench_coord(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+            match parsed { .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None }, .None => .None }
+        }
+        _ => .None
+    }
+}
+priv fn perf_bench_int(v: std.json.Value) -> Option<i64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let text = value.text
+            for i in 0..text.len() {
+                let c = text.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { return .None }
+            }
+            let out: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            out
+        }
+        _ => .None
+    }
+}
+priv fn perf_bench_num_text(v: std.json.Value) -> Option<str> {
+    match v { std.json.Value.Number { value } => .Some(value.text.clone()), _ => .None }
+}
+priv fn perf_bench_num_eq_f64(v: std.json.Value, target: f64) -> bool {
+    match perf_bench_coord(v) { .Some(x) => x == target, .None => false }
+}
+priv fn perf_bench_size_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        std.json.Value.List { items: ai } => match b {
+            std.json.Value.List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    match (perf_bench_coord(ai.get(i)), perf_bench_coord(bi.get(i))) {
+                        (.Some(xv), .Some(yv)) => if xv != yv { return false },
+                        _ => return false,
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+priv fn perf_bench_xy_exact(v: std.json.Value) -> PerfBenchPair fails { PerfError } {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() != 2 { fail PerfError { detail: "expected a finite [x, y] pair" } }
+            match (perf_bench_coord(items.get(0)), perf_bench_coord(items.get(1))) {
+                (.Some(x), .Some(y)) => PerfBenchPair { x, y }
+                _ => fail PerfError { detail: "expected a finite [x, y] pair" }
+            }
+        }
+        _ => fail PerfError { detail: "expected a finite [x, y] pair" }
+    }
+}
+priv fn perf_bench_xy_slice(v: std.json.Value) -> PerfBenchPair fails { PerfError } {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() < 2 { fail PerfError { detail: "expected a finite [x, y] pair" } }
+            match (perf_bench_coord(items.get(0)), perf_bench_coord(items.get(1))) {
+                (.Some(x), .Some(y)) => PerfBenchPair { x, y }
+                _ => fail PerfError { detail: "expected a finite [x, y] pair" }
+            }
+        }
+        _ => fail PerfError { detail: "expected a finite [x, y] pair" }
+    }
+}
+priv fn perf_bench_dist(a: PerfBenchPair, b: PerfBenchPair) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+priv fn perf_bench_round(x: f64, digits: u64) -> f64 {
+    let scale: f64 = 1.0; for _ in 0..digits { scale *= 10.0 }
+    let r = std.f64.round_ties_even(x * scale) / scale
+    if r == 0.0 { 0.0 } else { r }
+}
+/// Shortest round-trip JSON float text with zero-padded two-digit exponents (`1e-05`, `1e-07`).
+priv fn perf_bench_json_f64(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "null" }
+    let s = std.json.encode(x)
+    let epos = s.len()
+    for i in 0..s.len() { let c = s.byte(i); if c == 'e' || c == 'E' { epos = i; break } }
+    if epos < s.len() {
+        let out = s[0..epos].clone(); out.push("e")
+        let exp = s[epos + 1..s.len()].clone()
+        if exp.byte(0) == '-' || exp.byte(0) == '+' {
+            out.push(if exp.byte(0) == '-' { "-" } else { "+" })
+            let digits = exp[1..exp.len()].clone()
+            if digits.len() == 1 { out.push("0") }
+            out.push(digits)
+        } else {
+            out.push("+"); if exp.len() == 1 { out.push("0") }; out.push(exp)
+        }
+        return out
+    }
+    let neg = s.len() > 0 && s.byte(0) == '-'; let st = if neg { 1u64 } else { 0u64 }
+    if s.len() >= st + 2 && s.byte(st) == '0' && s.byte(st + 1) == '.' {
+        let p = st + 2; let z: u64 = 0
+        while p + z < s.len() && s.byte(p + z) == '0' { z += 1 }
+        if z >= 4 && p + z < s.len() {
+            let digits = s[p + z..s.len()].clone(); let out = ""
+            if neg { out.push("-") }
+            out.push(digits[0..1].clone())
+            if digits.len() > 1 { out.push("."); out.push(digits[1..digits.len()].clone()) }
+            out.push("e-"); let exponent = z + 1
+            if exponent < 10 { out.push("0") }
+            out.push_u64(exponent)
+            return out
+        }
+    }
+    s
+}
+priv fn perf_bench_stats(values: [f64], torso: f64) -> PerfBenchStats {
+    if values.len() == 0 {
+        return PerfBenchStats { count: 0, median_px: .None, p90_px: .None, median_torso: .None, p90_torso: .None }
+    }
+    let median = perf_median(values); let p90 = perf_percentile(values, 90.0)
+    PerfBenchStats {
+        count: values.len(), median_px: .Some(perf_bench_round(median, 2)), p90_px: .Some(perf_bench_round(p90, 2)),
+        median_torso: .Some(perf_bench_round(median / torso, 4)), p90_torso: .Some(perf_bench_round(p90 / torso, 4)),
+    }
+}
+priv fn perf_bench_exclude_reason(row: std.json.Value) -> Option<str> {
+    match perf_bench_opt(row, "exclude") {
+        .Some(std.json.Value.Str { value }) => if value.len() > 0 { .Some(value.clone()) } else { .None }
+        .Some(std.json.Value.Bool { value }) => if value { .Some("true") } else { .None }
+        _ => .None
+    }
+}
+priv fn perf_bench_raw_for(
+    obs: std.json.Value, local: u64, landmark: u64, origin: PerfBenchPair,
+) -> Option<PerfBenchPair> fails { PerfError } {
+    let frames_v = perf_bench_req(obs, "frames", "observations")?
+    let std.json.Value.List { items: frames } = frames_v else {
+        fail PerfError { detail: "observation timestamps, size or length do not match reference" }
+    }
+    if local >= frames.len() { fail PerfError { detail: "observation timestamps, size or length do not match reference" } }
+    match frames.get(local) {
+        std.json.Value.Null => .None
+        std.json.Value.List { items: rows } => {
+            if landmark >= rows.len() { fail PerfError { detail: "expected a finite [x, y] pair" } }
+            let p = perf_bench_xy_slice(rows.get(landmark))?
+            let out: Option<PerfBenchPair> = .Some(PerfBenchPair { x: p.x + origin.x, y: p.y + origin.y })
+            out
+        }
+        _ => fail PerfError { detail: "observation timestamps, size or length do not match reference" }
+    }
+}
+priv fn perf_bench_fit_column(fit: std.json.Value, joint: str) -> u64 fails { PerfError } {
+    let joints_v = perf_bench_req(fit, "joints", "fit")?
+    let std.json.Value.List { items } = joints_v else { fail PerfError { detail: "incomplete or ambiguous fit joint map" } }
+    for i in 0..items.len() { if items.get(i) is std.json.Value.Str { value } && value == joint { return i } }
+    fail PerfError { detail: "incomplete or ambiguous fit joint map" }
+}
+priv fn perf_bench_fit_point(fit: std.json.Value, local: u64, column: u64, origin: PerfBenchPair) -> PerfBenchPair fails { PerfError } {
+    let projected_v = perf_bench_req(fit, "projected_px", "fit")?
+    let std.json.Value.List { items: frames } = projected_v else {
+        fail PerfError { detail: "fit clock, size or length does not match reference" }
+    }
+    if local >= frames.len() { fail PerfError { detail: "fit clock, size or length does not match reference" } }
+    let std.json.Value.List { items: columns } = frames.get(local) else { fail PerfError { detail: "expected a finite [x, y] pair" } }
+    if column >= columns.len() { fail PerfError { detail: "expected a finite [x, y] pair" } }
+    let p = perf_bench_xy_exact(columns.get(column))?
+    PerfBenchPair { x: p.x + origin.x, y: p.y + origin.y }
+}
+priv fn perf_bench_fit_check_joints(fit: std.json.Value) -> bool fails { PerfError } {
+    let joints_v = perf_bench_req(fit, "joints", "fit")?
+    let std.json.Value.List { items } = joints_v else { fail PerfError { detail: "incomplete or ambiguous fit joint map" } }
+    let seen: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let std.json.Value.Str { value } = items.get(i) else { fail PerfError { detail: "incomplete or ambiguous fit joint map" } }
+        for j in 0..seen.len() { if seen[j] == value { return false } }
+        seen.push(value.clone())
+    }
+    for k in 0..14u64 {
+        let found = false
+        for j in 0..seen.len() { if seen[j] == PERF_BENCH_NAMES[k] { found = true } }
+        if !found { return false }
+    }
+    true
+}
+priv fn perf_bench_mark_est(m: PerfBenchMark, sid: u64) -> Option<PerfBenchPair> {
+    if sid == 0 { return .Some(m.det) }; if sid == 1 { return .Some(m.base) }; if sid == 2 { return m.raw }
+    m.cand
+}
+priv fn perf_bench_entry_index(entries: [PerfBenchMark], joint: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].joint == joint { return .Some(i) } }
+    .None
+}
+priv fn perf_bench_review(entries: [PerfBenchMark], sid: u64, torso: f64, frame: u64, mut swaps: Vec<PerfBenchSwap>) {
+    for li in 0..entries.len() {
+        let left = entries[li].joint
+        if !left.starts_with("Left") { continue }
+        let .Some(lp) = perf_bench_mark_est(entries[li], sid) else { continue }
+        let suffix = left[4..left.len()].clone(); let right_name = "Right$suffix"
+        let .Some(ri) = perf_bench_entry_index(entries, right_name) else { continue }
+        let .Some(rp) = perf_bench_mark_est(entries[ri], sid) else { continue }
+        let lt = PerfBenchPair { x: entries[li].truth_x, y: entries[li].truth_y }
+        let rt = PerfBenchPair { x: entries[ri].truth_x, y: entries[ri].truth_y }
+        let own = perf_bench_dist(lp, lt) + perf_bench_dist(rp, rt)
+        let other = perf_bench_dist(lp, rt) + perf_bench_dist(rp, lt)
+        if own - other > 0.35 * torso && other < 0.6 * own {
+            swaps.push(PerfBenchSwap { frame, pair: suffix, stream: perf_bench_stream_name(sid).clone() })
+        }
+    }
+}
+priv fn perf_bench_record(mut accs: Vec<PerfBenchJointAccum>, joint: str, sid: u64, distance: f64) {
+    let idx = accs.len()
+    for i in 0..accs.len() { if accs[i].joint == joint { idx = i; break } }
+    if idx == accs.len() {
+        accs.push(PerfBenchJointAccum { joint: joint.clone(), order: [], detector: [], baseline: [], raw: [], candidate: [] })
+    }
+    if sid == 0 { if accs[idx].detector.len() == 0 { accs[idx].order.push(0u64) }; accs[idx].detector.push(distance) }
+    else if sid == 1 { if accs[idx].baseline.len() == 0 { accs[idx].order.push(1u64) }; accs[idx].baseline.push(distance) }
+    else if sid == 2 { if accs[idx].raw.len() == 0 { accs[idx].order.push(2u64) }; accs[idx].raw.push(distance) }
+    else { if accs[idx].candidate.len() == 0 { accs[idx].order.push(3u64) }; accs[idx].candidate.push(distance) }
+}
+priv fn perf_bench_focus_error(p: PerfBenchPoint, candidate: bool) -> f64 {
+    if candidate { p.candidate ?? 0.0 } else { p.baseline }
+}
+priv fn perf_bench_clone_point(p: PerfBenchPoint) -> PerfBenchPoint {
+    PerfBenchPoint {
+        frame: p.frame, joint: p.joint.clone(), detector: p.detector,
+        baseline: p.baseline, raw: p.raw, candidate: p.candidate,
+    }
+}
+priv fn perf_bench_has(v: Option<std.json.Value>) -> bool {
+    match v { .Some(_) => true, .None => false }
+}
+priv fn perf_bench_check_observations(
+    reference: std.json.Value, observations: Option<std.json.Value>, start: u64, n: u64, fps: f64,
+) fails { PerfError } {
+    match observations {
+        .None => ()
+        .Some(ov) => {
+            let metadata = perf_bench_req(ov, "metadata", "observations")?
+            let times_v = perf_bench_req(metadata, "pts", "observations metadata")?
+            let std.json.Value.List { items: times } = times_v else {
+                fail PerfError { detail: "observation timestamps, size or length do not match reference" }
+            }
+            let frames_v = perf_bench_req(ov, "frames", "observations")?
+            let std.json.Value.List { items: obs_frames } = frames_v else {
+                fail PerfError { detail: "observation timestamps, size or length do not match reference" }
+            }
+            let size_ok = perf_bench_size_eq(perf_bench_req(ov, "size", "observations")?, perf_bench_req(reference, "size", "reference")?)
+            let fps_ok = perf_bench_num_eq_f64(perf_bench_req(ov, "fps", "observations")?, fps)
+            if !size_ok || !fps_ok || obs_frames.len() != n || times.len() != n {
+                fail PerfError { detail: "observation timestamps, size or length do not match reference" }
+            }
+            for i in 0..n {
+                let t = times.get(i)
+                if t is std.json.Value.Null { continue }
+                let tv = perf_bench_coord(t)
+                if tv is .None || ((tv ?? 0.0) * fps - start.to_f64() - i.to_f64()).abs() > 0.01 {
+                    fail PerfError { detail: "observation timestamps, size or length do not match reference" }
+                }
+            }
+        }
+    }
+}
+priv fn perf_bench_check_fit(reference: std.json.Value, fit: Option<std.json.Value>, start: u64, n: u64, fps: f64) fails { PerfError } {
+    match fit {
+        .None => ()
+        .Some(fv) => {
+            let clock_ok = perf_bench_num_eq_f64(perf_bench_req(fv, "fps", "fit")?, fps)
+                && perf_bench_size_eq(perf_bench_req(fv, "size", "fit")?, perf_bench_req(reference, "size", "reference")?)
+                && perf_bench_num_eq_f64(perf_bench_req(fv, "frames", "fit")?, n.to_f64())
+            let projected_v = perf_bench_req(fv, "projected_px", "fit")?
+            let projected_len = match projected_v { std.json.Value.List { items } => items.len(), _ => 0u64 }
+            if !clock_ok || projected_len != n { fail PerfError { detail: "fit clock, size or length do not match reference" } }
+            match perf_bench_opt(fv, "source_start_s") {
+                .Some(std.json.Value.Null) => ()
+                .None => ()
+                .Some(tv) => {
+                    let t = perf_bench_coord(tv) ?? fail PerfError { detail: "fit source_start_s must be a number" }
+                    if (t * fps - start.to_f64()).abs() > 0.01 { fail PerfError { detail: "fit starts on a different source picture" } }
+                }
+            }
+            if !perf_bench_fit_check_joints(fv)? { fail PerfError { detail: "incomplete or ambiguous fit joint map" } }
+        }
+    }
+}
+priv fn perf_bench_raw_opt(
+    observations: Option<std.json.Value>, local: u64, landmark: u64, origin: PerfBenchPair,
+) -> Option<PerfBenchPair> fails { PerfError } {
+    match observations {
+        .Some(ov) => perf_bench_raw_for(ov, local, landmark, origin)?,
+        .None => .None,
+    }
+}
+priv fn perf_bench_cand_opt(
+    fit: Option<std.json.Value>, local: u64, joint: str, origin: PerfBenchPair,
+) -> Option<PerfBenchPair> fails { PerfError } {
+    match fit {
+        .Some(fv) => {
+            let column = perf_bench_fit_column(fv, joint)?
+            let out: Option<PerfBenchPair> = .Some(perf_bench_fit_point(fv, local, column, origin)?)
+            out
+        }
+        .None => .None,
+    }
+}
+/// Score a frozen reference or a candidate fit, matching `benchmark.benchmark`.
+priv fn perf_bench_score(
+    reference: std.json.Value, fit: Option<std.json.Value>, observations: Option<std.json.Value>,
+) -> PerfBenchResult fails { PerfError } {
+    let version = perf_bench_req(reference, "version", "reference")?
+    let version_ok = match perf_bench_coord(version) { .Some(x) => x == 1.0, .None => false }
+    if !version_ok { fail PerfError { detail: "unknown benchmark version" } }
+    let start_i = perf_bench_int(perf_bench_req(reference, "start_picture", "reference")?) ?? -1i64
+    let n_i = perf_bench_int(perf_bench_req(reference, "frames", "reference")?) ?? 0i64
+    let fps_i = perf_bench_int(perf_bench_req(reference, "fps", "reference")?) ?? 0i64
+    if start_i < 0 || n_i <= 0 || fps_i <= 0 { fail PerfError { detail: "invalid benchmark clock" } }
+    let start = start_i.to_u64(); let n = n_i.to_u64(); let fps = fps_i.to_f64()
+    let torso_v = perf_bench_req(reference, "torso_px", "reference")?
+    let torso_opt = perf_bench_coord(torso_v)
+    if torso_opt is .None { fail PerfError { detail: "invalid reference torso scale" } }
+    let torso = torso_opt ?? 0.0
+    if torso <= 0.0 { fail PerfError { detail: "invalid reference torso scale" } }
+    let torso_text = perf_bench_num_text(torso_v) ?? ""
+    let torso_is_int = !torso_text.contains(".") && !torso_text.contains("e") && !torso_text.contains("E")
+    let torso_json = if torso_is_int { torso_text } else { perf_bench_json_f64(torso) }
+    let origin = perf_bench_xy_exact(perf_bench_req(reference, "crop_origin", "reference")?)?
+    let has_obs = perf_bench_has(observations); let has_fit = perf_bench_has(fit)
+    perf_bench_check_observations(reference, observations, start, n, fps)?
+    perf_bench_check_fit(reference, fit, start, n, fps)?
+    let pictures_v = perf_bench_req(reference, "pictures", "reference")?
+    let std.json.Value.List { items: pictures } = pictures_v else { fail PerfError { detail: "expected benchmark pictures" } }
+    let totals: Vec<Vec<f64>> = Vec.with_capacity(4)
+    for _ in 0..4u64 { let col: Vec<f64> = []; totals.push(move col) }
+    let accs: Vec<PerfBenchJointAccum> = []; let excluded: Vec<PerfBenchExcluded> = []
+    let swaps: Vec<PerfBenchSwap> = []; let points: Vec<PerfBenchPoint> = []; let seen: Vec<u64> = []
+    for pi in 0..pictures.len() {
+        let picture = pictures.get(pi)
+        let frame_v = perf_bench_req(picture, "frame", "picture")?
+        let .Some(frame_i) = perf_bench_int(frame_v) else { fail PerfError { detail: "invalid or duplicate source frame" } }
+        if frame_i < start_i || frame_i - start_i >= n_i { fail PerfError { detail: "invalid or duplicate source frame $frame_i" } }
+        let frame = frame_i.to_u64()
+        for s in 0..seen.len() { if seen[s] == frame { fail PerfError { detail: "invalid or duplicate source frame $frame" } } }
+        seen.push(frame); let local = (frame_i - start_i).to_u64()
+        let marks_v = perf_bench_req(picture, "marks", "picture")?
+        let std.json.Value.Object { keys: mkeys, values: mvalues } = marks_v else { fail PerfError { detail: "expected benchmark marks" } }
+        let entries: Vec<PerfBenchMark> = []
+        for mi in 0..mkeys.len() {
+            let joint = mkeys.get(mi); let row = mvalues.get(mi)
+            let lm_opt = perf_bench_landmark(joint)
+            if lm_opt is .None { fail PerfError { detail: "unknown joint $joint" } }
+            let lm = lm_opt ?? 0
+            let labels_v = perf_bench_req(row, "labels", "mark")?
+            let std.json.Value.List { items: label_items } = labels_v else { fail PerfError { detail: "expected a labelled point" } }
+            let marks: Vec<PerfBenchPair> = Vec.with_capacity(label_items.len())
+            for k in 0..label_items.len() { marks.push(perf_bench_xy_exact(label_items.get(k))?) }
+            if marks.len() == 0 { fail PerfError { detail: "expected a labelled point" } }
+            let reason_opt = perf_bench_exclude_reason(row)
+            let reason: Option<str> = if marks.len() == 2 && perf_bench_dist(marks[0], marks[1]) > 0.15 * torso {
+                Option.Some("reviewer_disagreement")
+            } else { reason_opt }
+            if reason is .Some(why) {
+                excluded.push(PerfBenchExcluded { frame, joint: joint.clone(), reason: why.clone() }); continue
+            }
+            let sx: f64 = 0.0; let sy: f64 = 0.0
+            for k in 0..marks.len() { sx += marks[k].x; sy += marks[k].y }
+            let tx = sx / marks.len().to_f64(); let ty = sy / marks.len().to_f64()
+            let det = perf_bench_xy_exact(perf_bench_req(row, "detector", "mark")?)?
+            let base = perf_bench_xy_exact(perf_bench_req(row, "baseline", "mark")?)?
+            let raw_opt = perf_bench_raw_opt(observations, local, lm, origin)?
+            let cand_opt = perf_bench_cand_opt(fit, local, joint, origin)?
+            entries.push(PerfBenchMark { joint: joint.clone(), truth_x: tx, truth_y: ty, det, base, raw: raw_opt, cand: cand_opt })
+        }
+        for sid in 0..4u64 {
+            let present = if sid < 2 { true } else if sid == 2 { has_obs } else { has_fit }
+            if present { perf_bench_review(entries.view_of(), sid, torso, frame, mut swaps) }
+        }
+        for ei in 0..entries.len() {
+            let joint = entries[ei].joint
+            let truth = PerfBenchPair { x: entries[ei].truth_x, y: entries[ei].truth_y }
+            let det_d = perf_bench_dist(entries[ei].det, truth); totals[0].push(det_d); perf_bench_record(mut accs, joint, 0u64, det_d)
+            let base_d = perf_bench_dist(entries[ei].base, truth); totals[1].push(base_d); perf_bench_record(mut accs, joint, 1u64, base_d)
+            let raw_err: Option<f64> = .None
+            if entries[ei].raw is .Some(rp) {
+                let d = perf_bench_dist(rp, truth)
+                totals[2].push(d)
+                perf_bench_record(mut accs, joint, 2u64, d)
+                raw_err = .Some(perf_bench_round(d, 3))
+            }
+            let cand_err: Option<f64> = .None
+            if entries[ei].cand is .Some(cp) {
+                let d = perf_bench_dist(cp, truth)
+                totals[3].push(d)
+                perf_bench_record(mut accs, joint, 3u64, d)
+                cand_err = .Some(perf_bench_round(d, 3))
+            }
+            points.push(PerfBenchPoint {
+                frame, joint: joint.clone(), detector: perf_bench_round(det_d, 3), baseline: perf_bench_round(base_d, 3),
+                raw: raw_err, candidate: cand_err,
+            })
+        }
+    }
+    if points.len() == 0 { fail PerfError { detail: "no scoreable marks" } }
+    let joints: Vec<PerfBenchJointSummary> = Vec.with_capacity(accs.len())
+    for i in 0..accs.len() {
+        let order = accs[i].order.clone()
+        let raw_stats: Option<PerfBenchStats> = if accs[i].raw.len() > 0 {
+            .Some(perf_bench_stats(accs[i].raw.view_of(), torso))
+        } else { .None }
+        let cand_stats: Option<PerfBenchStats> = if accs[i].candidate.len() > 0 {
+            .Some(perf_bench_stats(accs[i].candidate.view_of(), torso))
+        } else { .None }
+        joints.push(PerfBenchJointSummary {
+            joint: accs[i].joint.clone(), order: move order, detector: perf_bench_stats(accs[i].detector.view_of(), torso),
+            baseline: perf_bench_stats(accs[i].baseline.view_of(), torso), raw: raw_stats, candidate: cand_stats,
+        })
+    }
+    let raw_summary: Option<PerfBenchStats> = if has_obs { .Some(perf_bench_stats(totals[2].view_of(), torso)) } else { .None }
+    let cand_summary: Option<PerfBenchStats> = if has_fit { .Some(perf_bench_stats(totals[3].view_of(), torso)) } else { .None }
+    let summary = PerfBenchSummary {
+        detector: perf_bench_stats(totals[0].view_of(), torso), baseline: perf_bench_stats(totals[1].view_of(), torso),
+        raw: raw_summary, candidate: cand_summary,
+    }
+    let order: Vec<u64> = Vec.with_capacity(points.len()); for i in 0..points.len() { order.push(i) }
+    for i in 0..order.len() {
+        let best = i
+        for j in i + 1..order.len() {
+            if perf_bench_focus_error(points[order[j]], has_fit) > perf_bench_focus_error(points[order[best]], has_fit) { best = j }
+        }
+        if best != i { let tmp = order[i]; order[i] = order[best]; order[best] = tmp }
+    }
+    let wcount = if order.len() < 3 { order.len() } else { 3 }
+    let worst: Vec<PerfBenchPoint> = Vec.with_capacity(wcount)
+    for k in 0..wcount { worst.push(perf_bench_clone_point(points[order[k]])) }
+    let name_v = perf_bench_req(reference, "name", "reference")?
+    let take = match name_v { std.json.Value.Str { value } => value.clone(), _ => fail PerfError { detail: "expected benchmark name" } }
+    let picture_count = seen.len(); let scored = points.len()
+    PerfBenchResult {
+        take: move take, torso_px: torso, torso_json: move torso_json, pictures: picture_count, scored,
+        excluded: move excluded, possible_swaps: move swaps, summary, joints: move joints, worst: move worst, points: move points,
+    }
+}

@@ -1,0 +1,415 @@
+#include "fire.h"
+#include "air.h"
+#include "probes.h"
+
+// Smooth object-space value noise. Derivative is analytic: bump, wetness and
+// pigment can share the same field without six shifted evaluations per hit.
+static inline float relief_val(V p) {
+  V a=__builtin_elementwise_floor(p),u=p-a;
+  u=u*u*(3-2*u);
+  int x=(int)bound(a.x,-2.e9f,2.e9f), y=(int)bound(a.y,-2.e9f,2.e9f), z=(int)bound(a.z,-2.e9f,2.e9f);
+  unsigned k=x+379u*y+104729u*z;
+  V4 l={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
+  k+=104729u;
+  V4 h={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
+  V4 q=l+u.z*(h-l);
+  V2 rows=q.xz+u.x*(q.yw-q.xz);
+  return lerp(rows.x,rows.y,u.y)-.5f;
+}
+static V4 relief(V p) {
+  V a=__builtin_elementwise_floor(p),u=p-a;
+  V du=6*u*(1-u);
+  u=u*u*(3-2*u);
+  int x=(int)bound(a.x,-2.e9f,2.e9f), y=(int)bound(a.y,-2.e9f,2.e9f), z=(int)bound(a.z,-2.e9f,2.e9f);
+  unsigned k=x+379u*y+104729u*z;
+  V4 l={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
+  k+=104729u;
+  V4 h={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
+  V4 d=h-l,q=l+u.z*d;
+  V2 rows=q.xz+u.x*(q.yw-q.xz);
+  return (V4){du.x*lerp(q.y-q.x,q.w-q.z,u.y),du.y*(rows.y-rows.x),
+              du.z*lerp(lerp(d.x,d.y,u.x),lerp(d.z,d.w,u.x),u.y),lerp(rows.x,rows.y,u.y)-.5f};
+}
+float pt_noise(V p) { return relief_val(p)+.5f; }
+
+#include "surface_detail.h"
+// Cache flat, rigid facet frames in world space. Keep both tangent
+// orientations (including the handedness test) and the exact same vertex
+// arithmetic on the generic path. Never pre-bake a UV/procedural material.
+typedef struct {
+  V a,ab,ac,edge,other,g,tx,ty;
+  V2 st,u,v;
+} Triangle;
+struct Facet {
+  V a,ab,ac,g;
+  Axes front,back;
+};
+static Triangle triangle(const float *a,const float *b,const float *c,unsigned count,float time,Axes axes) {
+  Triangle t;
+  t.a=vertex(a,count,time);
+  t.ab=vertex(b,count,time)-t.a; t.ac=vertex(c,count,time)-t.a;
+  t.edge=mul(axes,t.ab); t.other=mul(axes,t.ac);
+  t.g=unit(cross(t.edge,t.other));
+  t.st=(V2){a[6],a[7]};
+  t.u=(V2){b[6]-a[6],b[7]-a[7]}; t.v=(V2){c[6]-a[6],c[7]-a[7]};
+  float det=t.u.x*t.v.y-t.u.y*t.v.x;
+  t.tx=(t.edge*t.v.y-t.other*t.u.y)*copysignf(1,det);
+  t.ty=(t.other*t.u.x-t.edge*t.v.x)*det;
+  return t;
+}
+static bool constant(V a,V b,V c) {
+  return a.x==b.x && a.y==b.y && a.z==b.z && a.x==c.x && a.y==c.y && a.z==c.z;
+}
+static V shading(Axes inv,V n,V g) {
+  V q=unit(mul(inv,n));
+  return dot(q,q)<.5f ? g : q;
+}
+static bool eligible(const World *w,const Object *o) {
+  const Material *m=&o->m;
+  return !o->moves && !o->canopy && !(w->fire && m->close_x.w>=2) && w->bank->meshes[o->mesh].flat &&
+      !(w->bank->meshes[o->mesh].span.count&PaintBit) && m->finish.w==0 && m->cone.w!=6 &&
+      !m->maps.x && !m->maps.y && !m->maps.z && !m->pbr.x && !m->pbr.y && !m->pbr.z && !m->scatter.w &&
+      !m->aux_maps.x && !m->aux_maps.y && !m->aux_maps.z &&
+      !m->finish.y && !m->detail.w && !m->z.w && !m->x.w;
+}
+void pt_specialize(World *w) {
+  pt_packs(w);
+  w->softboxes=w->light_count && !w->panes && !w->dome && !w->fire && !haze(w->c);
+  for (unsigned i=0;i<w->light_count;i++)
+    if (w->objects[w->lights[i]].m.finish.w>2) w->softboxes=false;
+  const Bank *bank=w->bank;
+  size_t budget=(32<<20)/sizeof(Facet),n=0;
+  for (unsigned i=0;i<w->count && n<budget;i++) {
+    Object *o=w->objects+i;
+    if (eligible(w,o)) n+=bank->meshes[o->mesh].span.length/3;
+  }
+  if (n>budget) n=budget;
+  if (!n || !(w->cache=malloc(n*sizeof(Facet)))) return;
+  Facet *next=w->cache;
+  for (unsigned i=0;i<w->count && n;i++) {
+    Object *o=w->objects+i;
+    if (!eligible(w,o)) continue;
+    Span s=bank->meshes[o->mesh].span;
+    if (s.length/3>n) continue;
+    const float *v=bank->vertices+8*s.start;
+    unsigned j=0;
+    for (;j<s.length;j+=3) {
+      const uint32_t *ix=bank->indices+s.index+j;
+      const float *a=v+8*ix[0],*b=v+8*ix[1],*c=v+8*ix[2];
+      V normal=load3(a+3);
+      Triangle t=triangle(a,b,c,s.count,0,o->open.b);
+      V z=shading(o->dual,normal,t.g);
+      next[j/3]=(Facet){t.a,t.ab,t.ac,t.g,tangent(z,t.tx,t.ty),tangent(-z,t.tx,t.ty)};
+    }
+    o->facets=next;
+    next+=j/3;
+    n-=j/3;
+  }
+}
+typedef struct {
+  Triangle t;
+  V normal;
+  Pose pose;
+  Span span;
+  const float *a,*b,*c;
+  float radial;
+} Face;
+static Face face(const World *w,Hit h,float time) {
+  const Object *o=w->objects+h.id;
+  const Mesh *mesh=o->canopy ? o->canopy : w->bank->meshes+o->mesh;
+  const Span span=mesh->span;
+  const uint32_t *index=w->bank->indices+span.index+3*h.tri;
+  const float *v=mesh->posed ? mesh->posed : w->bank->vertices+8*span.start;
+  const float *a=v+8*index[0],*b=v+8*index[1],*c=v+8*index[2];
+  Pose pose=at_time(o,time);
+  Triangle t=triangle(a,b,c,span.count,time,pose.b);
+  V na=vertex(a+3,span.count,time),nb=vertex(b+3,span.count,time),nc=vertex(c+3,span.count,time);
+  // Exactly preserve a constant normal instead of interpolating roundoff.
+  V normal=constant(na,nb,nc) ? na : (1-h.u-h.v)*na+h.u*nb+h.v*nc;
+  V n=shading(o->moves ? dual(pose.b) : o->dual,normal,t.g);
+  return (Face){t,n,pose,span,a,b,c,norm(normal)};
+}
+// A tube resolves the chord intercepted by the ray. A ribbon represents
+// a bed of parallel fibres. Both have the same root-to-tip (+V) axis.
+static void strand(Surface *s,Face f,V view,float time) {
+  const float *a=f.a,*b=f.b,*c=f.c,*x=a,*y=b;
+  if (b[7]==c[7]) x=c;
+  else if (a[7]==c[7]) y=c;
+  unsigned count=f.span.count;
+  V edge=mul(f.pose.b,vertex(x,count,time)-vertex(y,count,time));
+  float turn=norm(vertex(x+3,count,time)-vertex(y+3,count,time));
+  float radius=norm(edge)/hi(.125f,turn),h=0;
+  bool entry=dot(f.t.g,view)>=0;
+  V axis=s->frame.y;
+  if (a[7]==b[7] && b[7]==c[7]) {
+    axis=s->geometric*(entry==(a[7]>.5f) ? 1 : -1);
+  } else if (turn>0 && x[7]==y[7] && (a[6]==b[6] || b[6]==c[6] || a[6]==c[6])) {
+    V radial=f.normal*(entry ? f.radial : -f.radial);
+    h=pt_fiber_impact(axis,view,radial,edge,turn);
+  } else {
+    radius=RibbonRadius;
+    V v=f.t.other*f.t.u.x-f.t.edge*f.t.v.x;
+    v-=s->frame.z*dot(v,s->frame.z);
+    if (dot(v,v)>1.e-24f) {
+      axis=unit(v)*copysignf(1,dot(axis,v));
+      V t=cross(axis,s->frame.z);
+      s->frame.x=t*copysignf(1,dot(t,s->frame.x));
+    }
+  }
+  s->front=entry; s->frame.y=axis;
+  s->strand=(V2){bound(h,-1,1),entry ? radius : -radius};
+  s->base=clip(s->base);
+  s->rough=sat(s->rough);
+  s->metal=0;
+}
+// The BSDF has already paid for both walls. Never skip another fibre's
+// entry, even in the same mesh. The bias must be small next to a whisker.
+float pt_fiber_exit(const World *w,const Surface *s,const Material *m,Ray r,float time,
+                    float end,unsigned mask) {
+  float radius=s->strand.y;
+  if (!radius || fabsf(radius)==RibbonRadius || dot(r.d,s->geometric)>=0) return 0;
+  float reach=3*fabsf(radius)/hi(.01f,norm(cross(r.d,s->frame.y)));
+  Hit h=pt_hit(w,r,time,mask==Shadow ? NearestShadow : mask,0,lo(reach,end));
+  if (!found(h) || &w->objects[h.id].m!=m) return 0;
+  if ((dot(face(w,h,time).t.g,r.d)<0)==(radius>0)) return 0;
+  return lo(end,h.t+hi(0x1p-19f,h.t*0x1p-18f));
+}
+Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,bool raster,bool allow_pom) {
+  const Object *o=w->objects+h.id;
+  const Material *m=&o->m;
+  if (o->facets) {
+    const Facet *t=o->facets+h.tri;
+    bool front=dot(t->front.z,r.d)<=0;
+    V g=dot(t->g,r.d)>0 ? -t->g : t->g;
+    Axes ff=front ? t->front : t->back;
+    return (Surface){ff,ff,r.o+r.d*h.t,t->a+h.u*t->ab+h.v*t->ac,
+      g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,m->emit.w,0,1.f,width,front,
+      front ? t->front.z : t->back.z,{1,0},{0,0}};
+  }
+  Face hit=face(w,h,time);
+  const float *a=hit.a,*b=hit.b,*c=hit.c;
+  Span span=hit.span;
+  Pose pose=hit.pose;
+  Triangle t=hit.t;
+  V g=t.g,n=hit.normal;
+  bool front=dot(n,r.d)<=0;
+  if (!front) n=-n;
+  if (dot(g,r.d)>0) g=-g;
+  if (o->canopy) t.st.y=.5f;
+  V2 st=t.st+h.u*t.u+h.v*t.v;
+  Axes f=tangent(n,t.tx,t.ty);
+  Surface s={f,f,r.o+r.d*h.t,t.a+h.u*t.ab+h.v*t.ac,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,m->emit.w,0,1.f,width,front,n,
+      {1,0},{0,0}};
+  Domain d={};
+  if (span.count&PaintBit) {
+    size_t offset=8*pose_vertices(span.count);
+    V tint=load3(a+offset);
+    s.base*=tint+h.u*(load3(b+offset)-tint)+h.v*(load3(c+offset)-tint);
+    d.p=load3(a+offset+3);
+    d.ab=load3(b+offset+3)-d.p; d.ac=load3(c+offset+3)-d.p;
+    d.p+=h.u*d.ab+h.v*d.ac;
+  }
+  if (m->finish.w==-1 && !m->maps.x) s.base*=st.x;
+  // The projected stratum belongs only to the measured image: leave
+  // guide lookups, procedural grain and secondary ray cones alone.
+  float map_width=width;
+  if (raster && w->map_pitch) map_width*=lo(1,w->map_pitch*hi(0,dot(r.d,frame.z)));
+  UV uv=footprint(st,t.u,t.v,t.edge,t.other,r.d,m->maps.w,map_width,frame);
+  UV coat_uv=uv;
+  bool inst=m->finish.w==0;
+  if (allow_pom && inst && m->aux_maps.z>0 && m->aux_maps.w>0 && m->cone.w!=6 &&
+      (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z || m->y.w ||
+       m->scatter.w || m->aux_maps.x || m->aux_maps.y)) {
+    uv=pom_uv(w,m->aux_maps.z,m->aux_maps.w,uv,t.edge,t.other,t.u,t.v,m->maps.w,f,-r.d);
+    // Thin glaze (clearcoat <= 0.3) follows substrate POM; thick lacquer stays flush.
+    if (m->finish.x<=.3f) coat_uv=uv;
+  }
+  if (m->maps.x) s.base*=read_map(w,m->maps.x,true,uv);
+  if (m->maps.z) {
+    V finish=read_map(w,m->maps.z,false,uv);
+    s.rough*=finish.x;
+    s.tissue=finish.yz;
+  }
+  if (m->pbr.x) {
+    V mr=read_map(w,m->pbr.x,false,uv);
+    s.rough*=mr.y; s.metal*=mr.z;
+  }
+  if (m->pbr.y) s.emission*=read_map(w,m->pbr.y,true,uv);
+  if (m->pbr.z) s.metal*=read_map(w,m->pbr.z,false,uv).x;
+  if (inst && m->aux_maps.x) s.coat_rough=sat(s.coat_rough*read_map(w,m->aux_maps.x,false,coat_uv).x);
+  if (inst && m->aux_maps.y) s.ao=lerp(1.f,sat(read_map(w,m->aux_maps.y,false,uv).x),sat(m->spec_tint.w));
+  if (m->finish.w==0 && m->cone.w==6) {
+    strand(&s,hit,-r.d,time);
+    return s;
+  }
+  V bump=rgb(0);
+  if (m->maps.y) {
+    V q=2*read_map(w,m->maps.y,false,uv)-1;
+    // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
+    // RG16 slope maps store Z=1 (length >= 1), so they stay untouched.
+    float nlen=norm(q);
+    if (nlen>.05f && nlen<.999f) {
+      float s2=(1.f-nlen)/nlen;
+      float k=lo(m->detail.y,1.5f);
+      float var=s2*k*k;
+      s.rough=sqrtf(sat(s.rough*s.rough+var));
+      if (!(m->scatter.w>0)) s.coat_rough=sqrtf(sat(s.coat_rough*s.coat_rough+var));
+    }
+    bump=(f.x*q.x+f.y*(q.y*copysignf(1.f,m->pbr.w)))*(m->detail.y/hi(.1f,q.z));
+  }
+  V coat_bump=rgb(0);
+  if (m->scatter.w) {
+    float coat_str=inst ? m->surface.w : 1.f;
+    V q=2*read_map(w,m->scatter.w,false,coat_uv)-1;
+    float cnlen=norm(q);
+    if (cnlen>.05f && cnlen<.999f) {
+      float cs2=(1.f-cnlen)/cnlen;
+      float ck=lo(coat_str,1.5f);
+      s.coat_rough=sqrtf(sat(s.coat_rough*s.coat_rough+cs2*ck*ck));
+    }
+    coat_bump=(f.x*q.x+f.y*(q.y*copysignf(1.f,m->pbr.w)))*(coat_str/hi(.1f,q.z));
+  }
+  if (m->finish.w==-2 && m->lamp.y) {
+    V2 size=m->lamp.xw;
+    UV q={(uv.xy-m->cone.zw)/size,uv.dx/size,uv.dy/size};
+    float blend=smooth(0,.03f,lo(lo(q.xy.x,1-q.xy.x),lo(q.xy.y,1-q.xy.y)));
+    if (blend>0) {
+      V slope=2*read_map(w,m->lamp.y,false,q)-1;
+      bump=mix(bump,f.x*slope.x+f.y*slope.y,blend);
+    }
+  }
+  if (w->fire && m->close_x.w>=2) {
+    float spent=o->canopy ? lerp(a[7],a[7+8*(span.count&CountMask)],time) : 0;
+    pt_char(w,o,&s,spent);
+  }
+  if (m->finish.y>0 || m->detail.w>0) {
+    bool source=span.count&PaintBit;
+    float pitch=source ? domain_width(&d,t.edge,t.other,r.d,width,frame) : width;
+    V p=(source ? d.p : s.local)*m->detail.x;
+    if (m->close_origin.w==2 && (m->cone.w==3 || m->cone.w==7)) p=roll_grain(m,p,pose.b,time);
+    if (!m->finish.w && m->cone.w==7) agate(&s,p,pitch*m->detail.x,m->finish.y);
+    else if (!m->finish.w && m->cone.w==8) {
+      if (m->detail.x>0) {
+        UV loops=footprint(st,t.u,t.v,t.edge,t.other,r.d,m->detail.x,width,frame);
+        bump+=knit(&s,p,st*m->detail.x,loops,m->finish.y);
+      }
+    } else if (!m->finish.w && m->cone.w>=9 && m->cone.w<=12) {
+      if (m->detail.x>0) {
+        UV wm=footprint(st,t.u,t.v,t.edge,t.other,r.d,m->detail.x,width,frame);
+        bump+=weave(&s,(int)(m->cone.w+.5f),st,m->detail.x,wm,m->finish.y);
+      }
+    } else bump+=grain(&s,m,p,pitch,source ? &d : NULL);
+  }
+  if (m->z.w>0 || m->x.w>0) {
+    V4 q=relief(s.p*2.6f)+.31f*relief(s.p*11.7f);
+    float stain=sat(.45f+q.w)*m->z.w;
+    s.base*=mix(rgb(1),v3(.79f,.66f,.41f),stain);
+    s.rough=lerp(s.rough,.87f,stain);
+    bump+=stain*(q.x*f.x+q.y*f.y)*.24f;
+    s.water=m->x.w*(m->y.w ? read_map(w,m->y.w,false,uv).x : 1-smooth(-.15f,.28f,q.w));
+    s.base*=1-.35f*s.water;
+  }
+  if (dot(bump,bump)>0) {
+    V tilted=unit(n+bump);
+    if (dot(tilted,r.d)<-1.e-5f) s.frame=tangent(tilted,f.x,f.y);
+  }
+  if (m->scatter.w) {
+    V view=-r.d;
+    float cs=dot(coat_bump,view);
+    if (cs<0) coat_bump*=lo(1.f,-.8f*dot(n,view)/cs);
+    s.coat_frame=tangent(unit(n+coat_bump),f.x,f.y);
+  } else s.coat_frame=s.frame;
+  s.base=clip(s.base);
+  return s;
+}
+
+// World-space Burley diffusion. Project the radial proposal onto the first
+// visible patch; searching for the first *matching* patch would go through
+// blockers. The two surface points share pigment, but not light or relief.
+typedef struct { V p,n,g; } SkinPoint;
+static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float time,
+                     float width,float side,SkinPoint *out) {
+  Ray ray={start,-axis};
+  Hit h=pt_hit(w,ray,time,NearestShadow,0,reach);
+  if (h.id!=id) return false;
+  const Object *o=w->objects+id;
+  const Material *m=&o->m;
+  Face f=face(w,h,time);
+  Triangle t=f.t;
+  V n=f.normal;
+  if (dot(n,axis)*side<.66f || fabsf(dot(t.g,axis))<.66f) return false;
+  V g=dot(n,t.g)>0 ? t.g : -t.g;
+  if (m->maps.y || m->maps.z) {
+    V2 st=t.st+h.u*t.u+h.v*t.v;
+    UV uv=footprint(st,t.u,t.v,t.edge,t.other,-axis,m->maps.w,width,basis(-axis));
+    if (m->maps.z && read_map(w,m->maps.z,false,uv).y<.5f) return false;
+    if (m->maps.y) {
+      Axes b=tangent(n,t.tx,t.ty);
+      V q=2*read_map(w,m->maps.y,false,uv)-1;
+      V slope=(b.x*q.x+b.y*(q.y*copysignf(1.f,m->pbr.w)))*(m->detail.y/hi(.1f,q.z));
+      float z=dot(slope,g);
+      if (z<0) slope*=lo(1,-.8f*dot(n,g)/z);
+      n=unit(n+slope);
+    }
+  }
+  *out=(SkinPoint){start-axis*h.t,n,g};
+  return true;
+}
+V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned key,
+             Surface *s,Lobes *l) {
+  unsigned salt=n.seed+key+0x9e3779b9u*n.sample;
+  if (uniform(salt^0xdd9d2471u)>=s->tissue.x) return rgb(1);
+  float spec=(peak(l->f0)>0 || l->coat>0) ? bound(l->ps+l->pc,.25f,.6f) : 0;
+  if (uniform(salt^0x77ee963fu)<spec) {
+    l->kd=rgb(0);
+    float gsum=l->ps+l->pc;
+    if (gsum>0) {
+      l->ps/=gsum;
+      l->pc/=gsum;
+    } else {
+      l->ps=1;
+      l->pc=0;
+    }
+    return rgb(1/spec);
+  }
+  // Parameterize the three mean free paths by the same stratified
+  // radius. The second projection below measures the tissue thickness.
+  // Random-Walk SSS tags (lamp.z < 0) fall back to Christensen-Burley on Linux CPU.
+  float mm=l->m->close_z.w;
+  V d=peak(l->m->media.xyz)>0 ? vmax((mm>0 ? mm : 1.f)*l->m->media.xyz,rgb(1.e-5f))
+                              : vmax(mm*v3(2.353f,.879f,.666f)/(3.5f+100*pow3(vabs(s->base-.33f),4)),rgb(1.e-20f));
+  float u=draw(n,key+10),a=3*peak(d),k=.82f;
+  float tail=(1-u)*(1+k*u),r=-a*logf(tail);
+  float dr=a*(1-k+2*k*u)/tail;
+  V2 xy=r*disk(uniform(salt^0xa14159e3u),1);
+  V p=s->p,axis=s->geometric;
+  SkinPoint at={p,l->m->maps.y ? s->frame.z : s->level,axis};
+  float reach=.44f*r,dist=r,jac=1;
+  V start=p+mul(basis(axis),v3(xy.x,xy.y,reach));
+  if (reach>norm(offset(p,axis)-p) && receiver(w,id,start,axis,2*reach,time,width,1,&at)) {
+    dist=hi(r,norm(at.p-p));
+    jac=r/(dist*fabsf(dot(axis,at.g)));
+  }
+  V e=exp3(-dist/(3*d));
+  V gain=.25f*(e+e*e*e)/d*(jac*dr);
+  if (s->tissue.y>.15f) {
+    SkinPoint back;
+    V inside=offset(at.p,-at.g);
+    if (receiver(w,id,inside,at.g,12*hi(mm,peak(d)),time,width,-1,&back)) {
+      V share=.5f*s->tissue.y*exp3(-norm(at.p-back.p)/(3*d));
+      float chance=peak(share);
+      if (uniform(salt^0x4da7bdbbu)<chance) {
+        gain*=share/chance;
+        at=back;
+      } else gain*=(1-share)/(1-chance);
+    }
+  }
+  s->p=at.p; s->geometric=at.g;
+  l->coat_frame=s->coat_frame=l->frame=s->frame=basis(at.n);
+  if (l->coat>0) { l->kd=pt_probe_albedo(l); l->substrate=rgb(1); }
+  l->coat_view=l->view=v3(0,0,1);
+  l->ps=0;
+  l->pc=0;
+  l->coat=0;
+  return gain/(1-spec);
+}

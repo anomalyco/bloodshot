@@ -1,0 +1,443 @@
+/// Per-brick isosurface extractors for `sdf_grid`: watertight 256-case Marching
+/// Cubes and dual Surface Nets.
+///
+/// Interior brick vertices are deduplicated through a flat, L1-resident `u32`
+/// table (3 owned edges per lattice corner for Marching Cubes; 1 dual vertex per
+/// cell for Surface Nets) with zero `Map` lookups. Only vertices lying on a
+/// brick boundary record a canonical 64-bit key for deterministic welding in
+/// `sdf_merge_bricks`.
+namespace bloodshot
+
+priv const SDF_BRICK: u64 = 8
+priv const SDF_BRICK_S: u64 = 9
+priv const SDF_BRICK_SAMPLES: u64 = 729
+priv const SDF_BRICK_EDGES: u64 = 2187
+priv const SDF_SN_S: u64 = 10
+priv const SDF_SN_SAMPLES: u64 = 1000
+priv const SDF_SN_CELLS: u64 = 729
+priv const SDF_NO_VERT: u32 = 0xFFFF_FFFFu32
+priv const SDF_NO_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Isosurface extraction algorithm used by `SdfGrid`.
+@derive(Copy, Eq)
+pub enum SdfMesher {
+    MarchingCubes
+    SurfaceNets
+}
+
+/// Output of meshing a contiguous slice of active bricks in `sdf_mesh_brick_range`.
+/// `keys[i]` is `SDF_NO_KEY` for strictly brick-interior vertices, or a canonical
+/// global edge/cell key for vertices shared across brick boundaries.
+pub struct SdfBrickChunk {
+    pub positions: Vec<V3> = []
+    pub normals: Vec<V3> = []
+    pub uvs: Vec<UV3D> = []
+    pub keys: Vec<u64> = []
+    pub indices: Vec<u32> = []
+}
+
+/// Canonical 38-bit key for global grid edge `(gx, gy, gz, axis)` (`axis` in `0..2`)
+/// or Surface Nets dual cell (`axis = 3`). Collision-free up to `4095^3`.
+@inline @budget(max_heap_allocs: 0)
+priv fn sdf_canon_key(gx: u64, gy: u64, gz: u64, axis: u64) -> u64 {
+    (axis << 36) | (gz << 24) | (gy << 12) | gx
+}
+
+priv struct SdfMcBrickSpec {
+    grid: SdfGrid, step: V3, inv_span: V3
+    x0: u64, y0: u64, z0: u64
+    bnx: u64, bny: u64, bnz: u64
+}
+
+@derive(Copy)
+priv struct SdfMcEdgeSpec { lx: u64, ly: u64, lz: u64, axis: u64 }
+
+priv struct SdfSnBrickSpec {
+    grid: SdfGrid, step: V3, inv_span: V3
+    ox: u64, oy: u64, oz: u64
+    x0: u64, y0: u64, z0: u64
+    bnx: u64, bny: u64, bnz: u64
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sdf_mc_grad(
+    vals: [f32; 729], dims: [u64; 3],
+    step: V3, at: [u64; 3],
+) -> V3 {
+    let x = at[0]
+    let y = at[1]
+    let z = at[2]
+    let xm = if x > 0 { x - 1 } else { 0 }
+    let xp = if x + 1 < dims[0] { x + 1 } else { dims[0] - 1 }
+    let ym = if y > 0 { y - 1 } else { 0 }
+    let yp = if y + 1 < dims[1] { y + 1 } else { dims[1] - 1 }
+    let zm = if z > 0 { z - 1 } else { 0 }
+    let zp = if z + 1 < dims[2] { z + 1 } else { dims[2] - 1 }
+    let row = (z * SDF_BRICK_S + y) * SDF_BRICK_S
+    let gx = (vals[row + xp] - vals[row + xm]) / ((xp - xm).to_f32() * step.x)
+    let gy = (vals[(z * SDF_BRICK_S + yp) * SDF_BRICK_S + x] - vals[(z * SDF_BRICK_S + ym) * SDF_BRICK_S + x]) /
+        ((yp - ym).to_f32() * step.y)
+    let gz = (vals[(zp * SDF_BRICK_S + y) * SDF_BRICK_S + x] - vals[(zm * SDF_BRICK_S + y) * SDF_BRICK_S + x]) /
+        ((zp - zm).to_f32() * step.z)
+    v3(gx, gy, gz)
+}
+
+@inline
+priv fn sdf_mc_edge_vert(
+    mut out: SdfBrickChunk,
+    mut edge_ids: [u32; 2187],
+    vals: [f32; 729],
+    brick: SdfMcBrickSpec,
+    edge: SdfMcEdgeSpec,
+) -> u32 {
+    let grid = brick.grid
+    let step = brick.step
+    let inv_span = brick.inv_span
+    let x0 = brick.x0; let y0 = brick.y0; let z0 = brick.z0
+    let bnx = brick.bnx; let bny = brick.bny; let bnz = brick.bnz
+    let lx = edge.lx; let ly = edge.ly; let lz = edge.lz
+    let axis = edge.axis
+    let slot = ((lz * SDF_BRICK_S + ly) * SDF_BRICK_S + lx) * 3 + axis
+    let hit = edge_ids[slot]
+    if hit != SDF_NO_VERT { return hit }
+    let hx = if axis == 0 { lx + 1 } else { lx }
+    let hy = if axis == 1 { ly + 1 } else { ly }
+    let hz = if axis == 2 { lz + 1 } else { lz }
+    let d0 = vals[(lz * SDF_BRICK_S + ly) * SDF_BRICK_S + lx]
+    let d1 = vals[(hz * SDF_BRICK_S + hy) * SDF_BRICK_S + hx]
+    let denom = d1 - d0
+    let t = if std.f32.abs(denom) > SDF_EPS_AXIS {
+        std.num.clamp<f32>((grid.iso - d0) / denom, SDF_T_MIN, SDF_T_MAX)
+    } else { 0.5 }
+    let gx = x0 + lx
+    let gy = y0 + ly
+    let gz = z0 + lz
+    let p0 = v3(grid.min.x + gx.to_f32() * step.x, grid.min.y + gy.to_f32() * step.y, grid.min.z + gz.to_f32() * step.z)
+    let p = if axis == 0 {
+        v3(p0.x + t * step.x, p0.y, p0.z)
+    } else if axis == 1 {
+        v3(p0.x, p0.y + t * step.y, p0.z)
+    } else {
+        v3(p0.x, p0.y, p0.z + t * step.z)
+    }
+    let dims: [u64; 3] = [bnx + 1, bny + 1, bnz + 1]
+    let g0 = sdf_mc_grad(vals, dims, step, [lx, ly, lz])
+    let g1 = sdf_mc_grad(vals, dims, step, [hx, hy, hz])
+    let n = sdf_unit(g0.mul(1.0 - t).add(g1.mul(t)))
+    let uv = sdf_uv(p, n, grid.min, inv_span)
+    let on_border = if axis == 0 {
+        ly == 0 || ly == bny || lz == 0 || lz == bnz
+    } else if axis == 1 {
+        lx == 0 || lx == bnx || lz == 0 || lz == bnz
+    } else {
+        lx == 0 || lx == bnx || ly == 0 || ly == bny
+    }
+    let key = if on_border { sdf_canon_key(gx, gy, gz, axis) } else { SDF_NO_KEY }
+    let id = out.positions.len().to_u32()
+    out.positions.push(p)
+    out.normals.push(n)
+    out.uvs.push(uv)
+    out.keys.push(key)
+    edge_ids[slot] = id
+    id
+}
+
+/// Extracts Marching Cubes triangles for one `<= 8^3` brick into `out`.
+priv fn sdf_extract_brick_mc<F: SdfField>(
+    field: F,
+    grid: SdfGrid,
+    step: V3,
+    inv_span: V3,
+    brick: SdfBrick,
+    mut out: SdfBrickChunk,
+) fails { Error } {
+    let nx = grid.nx.to_u64()
+    let ny = grid.ny.to_u64()
+    let nz = grid.nz.to_u64()
+    let x0 = brick.bx.to_u64() * SDF_BRICK
+    let y0 = brick.by.to_u64() * SDF_BRICK
+    let z0 = brick.bz.to_u64() * SDF_BRICK
+    let bnx = if x0 + SDF_BRICK <= nx { SDF_BRICK } else { nx - x0 }
+    let bny = if y0 + SDF_BRICK <= ny { SDF_BRICK } else { ny - y0 }
+    let bnz = if z0 + SDF_BRICK <= nz { SDF_BRICK } else { nz - z0 }
+    let sx = bnx + 1
+    let sy = bny + 1
+    let sz = bnz + 1
+    let iso = grid.iso
+
+    let vals: [f32; 729] = [0.0; 729]
+    let any_in = false
+    let any_out = false
+    for lz in 0..sz {
+        let pz = grid.min.z + (z0 + lz).to_f32() * step.z
+        for ly in 0..sy {
+            let py = grid.min.y + (y0 + ly).to_f32() * step.y
+            let row = (lz * SDF_BRICK_S + ly) * SDF_BRICK_S
+            for lx in 0..sx {
+                let px = grid.min.x + (x0 + lx).to_f32() * step.x
+                let d = field.dist(v3(px, py, pz))
+                if !std.f32.is_finite(d) { fail err(ErrorKind.Verify, "sdf_v2: non-finite field sample") }
+                vals[row + lx] = d
+                if d <= iso { any_in = true } else { any_out = true }
+            }
+        }
+    }
+    if !any_in || !any_out { return () }
+
+    let edge_ids: [u32; 2187] = [SDF_NO_VERT; 2187]
+    let max_tris = grid.max_tris.to_u64()
+    for lz in 0..bnz {
+        let z_off0 = lz * SDF_BRICK_S * SDF_BRICK_S
+        let z_off1 = z_off0 + SDF_BRICK_S * SDF_BRICK_S
+        for ly in 0..bny {
+            let y_off0 = ly * SDF_BRICK_S
+            let y_off1 = y_off0 + SDF_BRICK_S
+            for lx in 0..bnx {
+                let r00 = z_off0 + y_off0 + lx
+                let r01 = z_off0 + y_off1 + lx
+                let r10 = z_off1 + y_off0 + lx
+                let r11 = z_off1 + y_off1 + lx
+                let mask: u64 =
+                    (if vals[r00] <= iso { 1 } else { 0 })
+                    | (if vals[r00 + 1] <= iso { 2 } else { 0 })
+                    | (if vals[r01] <= iso { 4 } else { 0 })
+                    | (if vals[r01 + 1] <= iso { 8 } else { 0 })
+                    | (if vals[r10] <= iso { 16 } else { 0 })
+                    | (if vals[r10 + 1] <= iso { 32 } else { 0 })
+                    | (if vals[r11] <= iso { 64 } else { 0 })
+                    | (if vals[r11 + 1] <= iso { 128 } else { 0 })
+                if mask == 0 || mask == 255 { continue }
+                let packed = SDF_MC_TRIS[mask]
+                let ntri = packed >> 60
+                if out.indices.len() / 3 + ntri > max_tris {
+                    fail err(ErrorKind.Verify, "sdf_v2: mesh exceeds max_tris")
+                }
+                let bspec = SdfMcBrickSpec { grid, step, inv_span, x0, y0, z0, bnx, bny, bnz }
+                for t in 0..ntri {
+                    let sh = t * 12
+                    let e0 = (packed >> sh) & 15
+                    let e1 = (packed >> (sh + 4)) & 15
+                    let e2 = (packed >> (sh + 8)) & 15
+                    let c0 = SDF_MC_EDGE_C0[e0].to_u64()
+                    let c1 = SDF_MC_EDGE_C0[e1].to_u64()
+                    let c2 = SDF_MC_EDGE_C0[e2].to_u64()
+                    let v0 = sdf_mc_edge_vert(mut out, mut edge_ids, vals, bspec,
+                        SdfMcEdgeSpec { lx: lx + (c0 & 1), ly: ly + ((c0 >> 1) & 1), lz: lz + ((c0 >> 2) & 1), axis: e0 >> 2 })
+                    let v1 = sdf_mc_edge_vert(mut out, mut edge_ids, vals, bspec,
+                        SdfMcEdgeSpec { lx: lx + (c1 & 1), ly: ly + ((c1 >> 1) & 1), lz: lz + ((c1 >> 2) & 1), axis: e1 >> 2 })
+                    let v2 = sdf_mc_edge_vert(mut out, mut edge_ids, vals, bspec,
+                        SdfMcEdgeSpec { lx: lx + (c2 & 1), ly: ly + ((c2 >> 1) & 1), lz: lz + ((c2 >> 2) & 1), axis: e2 >> 2 })
+                    out.indices.push(v0)
+                    out.indices.push(v1)
+                    out.indices.push(v2)
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn sdf_sn_cell_vert(
+    mut out: SdfBrickChunk,
+    mut cell_ids: [u32; 729],
+    vals: [f32; 1000],
+    brick: SdfSnBrickSpec,
+    cell: [u64; 3],
+) -> u32 {
+    let grid = brick.grid
+    let step = brick.step
+    let inv_span = brick.inv_span
+    let ox = brick.ox; let oy = brick.oy; let oz = brick.oz
+    let x0 = brick.x0; let y0 = brick.y0; let z0 = brick.z0
+    let bnx = brick.bnx; let bny = brick.bny; let bnz = brick.bnz
+    let cx = cell[0]; let cy = cell[1]; let cz = cell[2]
+    let slot = (cz * SDF_BRICK_S + cy) * SDF_BRICK_S + cx
+    let hit = cell_ids[slot]
+    if hit != SDF_NO_VERT { return hit }
+    let iso = grid.iso
+    let cv: [f32; 8] = [
+        vals[(cz * SDF_SN_S + cy) * SDF_SN_S + cx],
+        vals[(cz * SDF_SN_S + cy) * SDF_SN_S + cx + 1],
+        vals[(cz * SDF_SN_S + cy + 1) * SDF_SN_S + cx],
+        vals[(cz * SDF_SN_S + cy + 1) * SDF_SN_S + cx + 1],
+        vals[((cz + 1) * SDF_SN_S + cy) * SDF_SN_S + cx],
+        vals[((cz + 1) * SDF_SN_S + cy) * SDF_SN_S + cx + 1],
+        vals[((cz + 1) * SDF_SN_S + cy + 1) * SDF_SN_S + cx],
+        vals[((cz + 1) * SDF_SN_S + cy + 1) * SDF_SN_S + cx + 1],
+    ]
+    let sum_x: f32 = 0.0
+    let sum_y: f32 = 0.0
+    let sum_z: f32 = 0.0
+    let cnt: u32 = 0u32
+    for e in 0..12 {
+        let a = SDF_MC_EDGE_C0[e].to_u64()
+        let b = SDF_MC_EDGE_C1[e].to_u64()
+        let da = cv[a]
+        let db = cv[b]
+        if (da <= iso) == (db <= iso) { continue }
+        let denom = db - da
+        let t = if std.f32.abs(denom) > SDF_EPS_AXIS {
+            std.num.clamp<f32>((iso - da) / denom, SDF_T_MIN, SDF_T_MAX)
+        } else { 0.5 }
+        let ax = (a & 1).to_f32()
+        let ay = ((a >> 1) & 1).to_f32()
+        let az = ((a >> 2) & 1).to_f32()
+        let bx = (b & 1).to_f32()
+        let by = ((b >> 1) & 1).to_f32()
+        let bz = ((b >> 2) & 1).to_f32()
+        sum_x += ax + (bx - ax) * t
+        sum_y += ay + (by - ay) * t
+        sum_z += az + (bz - az) * t
+        cnt += 1u32
+    }
+    let inv = if cnt > 0u32 { 1.0 / cnt.to_f32() } else { 0.0 }
+    let fx = if cnt > 0u32 { sum_x * inv } else { 0.5 }
+    let fy = if cnt > 0u32 { sum_y * inv } else { 0.5 }
+    let fz = if cnt > 0u32 { sum_z * inv } else { 0.5 }
+    let gx = ox + cx
+    let gy = oy + cy
+    let gz = oz + cz
+    let p = v3(
+        grid.min.x + (gx.to_f32() + fx) * step.x,
+        grid.min.y + (gy.to_f32() + fy) * step.y,
+        grid.min.z + (gz.to_f32() + fz) * step.z,
+    )
+    // Trilinear gradient of the cell's 8 corners at (fx, fy, fz).
+    let ix = 1.0 - fx; let iy = 1.0 - fy; let iz = 1.0 - fz
+    let ddx = (iy * iz * (cv[1] - cv[0]) + fy * iz * (cv[3] - cv[2]) + iy * fz * (cv[5] - cv[4]) + fy * fz * (cv[7] - cv[6])) / step.x
+    let ddy = (ix * iz * (cv[2] - cv[0]) + fx * iz * (cv[3] - cv[1]) + ix * fz * (cv[6] - cv[4]) + fx * fz * (cv[7] - cv[5])) / step.y
+    let ddz = (ix * iy * (cv[4] - cv[0]) + fx * iy * (cv[5] - cv[1]) + ix * fy * (cv[6] - cv[2]) + fx * fy * (cv[7] - cv[3])) / step.z
+    let n = sdf_unit(v3(ddx, ddy, ddz))
+    let uv = sdf_uv(p, n, grid.min, inv_span)
+    let on_border = gx < x0 || gx + 1 >= x0 + bnx || gy < y0 || gy + 1 >= y0 + bny || gz < z0 || gz + 1 >= z0 + bnz
+    let key = if on_border { sdf_canon_key(gx, gy, gz, 3) } else { SDF_NO_KEY }
+    let id = out.positions.len().to_u32()
+    out.positions.push(p)
+    out.normals.push(n)
+    out.uvs.push(uv)
+    out.keys.push(key)
+    cell_ids[slot] = id
+    id
+}
+
+@inline
+priv fn sdf_sn_emit_quad(mut out: SdfBrickChunk, verts: [u32; 4], flip: bool, max_tris: u64) fails { Error } {
+    if out.indices.len() / 3 + 2 > max_tris {
+        fail err(ErrorKind.Verify, "sdf_v2: mesh exceeds max_tris")
+    }
+    let a = verts[0]; let b = verts[1]
+    let c = verts[2]; let d = verts[3]
+    let p0 = out.positions[a.to_u64()]
+    let p1 = out.positions[b.to_u64()]
+    let p2 = out.positions[c.to_u64()]
+    let p3 = out.positions[d.to_u64()]
+    let diag02 = p0.sub(p2).length() <= p1.sub(p3).length()
+    if !flip {
+        if diag02 {
+            out.indices.push(a); out.indices.push(b); out.indices.push(c)
+            out.indices.push(a); out.indices.push(c); out.indices.push(d)
+        } else {
+            out.indices.push(a); out.indices.push(b); out.indices.push(d)
+            out.indices.push(b); out.indices.push(c); out.indices.push(d)
+        }
+    } else if diag02 {
+        out.indices.push(a); out.indices.push(c); out.indices.push(b)
+        out.indices.push(a); out.indices.push(d); out.indices.push(c)
+    } else {
+        out.indices.push(a); out.indices.push(d); out.indices.push(b)
+        out.indices.push(b); out.indices.push(d); out.indices.push(c)
+    }
+}
+
+/// Extracts dual Surface Nets quads (split along the shorter diagonal) for one
+/// `<= 8^3` brick into `out`, using a 1-cell negative halo so every active grid
+/// edge is owned by exactly one brick.
+priv fn sdf_extract_brick_sn<F: SdfField>(
+    field: F,
+    grid: SdfGrid,
+    step: V3,
+    inv_span: V3,
+    brick: SdfBrick,
+    mut out: SdfBrickChunk,
+) fails { Error } {
+    let nx = grid.nx.to_u64()
+    let ny = grid.ny.to_u64()
+    let nz = grid.nz.to_u64()
+    let x0 = brick.bx.to_u64() * SDF_BRICK
+    let y0 = brick.by.to_u64() * SDF_BRICK
+    let z0 = brick.bz.to_u64() * SDF_BRICK
+    let bnx = if x0 + SDF_BRICK <= nx { SDF_BRICK } else { nx - x0 }
+    let bny = if y0 + SDF_BRICK <= ny { SDF_BRICK } else { ny - y0 }
+    let bnz = if z0 + SDF_BRICK <= nz { SDF_BRICK } else { nz - z0 }
+    let ox = if x0 > 0 { x0 - 1 } else { 0 }
+    let oy = if y0 > 0 { y0 - 1 } else { 0 }
+    let oz = if z0 > 0 { z0 - 1 } else { 0 }
+    let sx = (x0 + bnx + 1) - ox
+    let sy = (y0 + bny + 1) - oy
+    let sz = (z0 + bnz + 1) - oz
+    let iso = grid.iso
+
+    let vals: [f32; 1000] = [0.0; 1000]
+    let any_in = false
+    let any_out = false
+    for lz in 0..sz {
+        let pz = grid.min.z + (oz + lz).to_f32() * step.z
+        for ly in 0..sy {
+            let py = grid.min.y + (oy + ly).to_f32() * step.y
+            let row = (lz * SDF_SN_S + ly) * SDF_SN_S
+            for lx in 0..sx {
+                let px = grid.min.x + (ox + lx).to_f32() * step.x
+                let d = field.dist(v3(px, py, pz))
+                if !std.f32.is_finite(d) { fail err(ErrorKind.Verify, "sdf_v2: non-finite field sample") }
+                vals[row + lx] = d
+                if d <= iso { any_in = true } else { any_out = true }
+            }
+        }
+    }
+    if !any_in || !any_out { return () }
+
+    let cell_ids: [u32; 729] = [SDF_NO_VERT; 729]
+    let max_tris = grid.max_tris.to_u64()
+    let hx = x0 - ox
+    let hy = y0 - oy
+    let hz = z0 - oz
+    for lz in 0..bnz {
+        let cz = hz + lz
+        let gz = z0 + lz
+        let bspec = SdfSnBrickSpec { grid, step, inv_span, ox, oy, oz, x0, y0, z0, bnx, bny, bnz }
+        for ly in 0..bny {
+            let cy = hy + ly
+            let gy = y0 + ly
+            for lx in 0..bnx {
+                let cx = hx + lx
+                let gx = x0 + lx
+                let d0 = vals[(cz * SDF_SN_S + cy) * SDF_SN_S + cx]
+                let in0 = d0 <= iso
+                // X-edge: (gx, gy, gz) -> (gx+1, gy, gz)
+                if gy > 0 && gz > 0 && (vals[(cz * SDF_SN_S + cy) * SDF_SN_S + cx + 1] <= iso) != in0 {
+                    let v0 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy - 1, cz - 1])
+                    let v1 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy, cz - 1])
+                    let v2 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy, cz])
+                    let v3 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy - 1, cz])
+                    sdf_sn_emit_quad(mut out, [v0, v1, v2, v3], !in0, max_tris)?
+                }
+                // Y-edge: (gx, gy, gz) -> (gx, gy+1, gz)
+                if gx > 0 && gz > 0 && (vals[(cz * SDF_SN_S + cy + 1) * SDF_SN_S + cx] <= iso) != in0 {
+                    let v0 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx - 1, cy, cz - 1])
+                    let v1 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx - 1, cy, cz])
+                    let v2 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy, cz])
+                    let v3 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy, cz - 1])
+                    sdf_sn_emit_quad(mut out, [v0, v1, v2, v3], !in0, max_tris)?
+                }
+                // Z-edge: (gx, gy, gz) -> (gx, gy, gz+1)
+                if gx > 0 && gy > 0 && (vals[((cz + 1) * SDF_SN_S + cy) * SDF_SN_S + cx] <= iso) != in0 {
+                    let v0 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx - 1, cy - 1, cz])
+                    let v1 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy - 1, cz])
+                    let v2 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx, cy, cz])
+                    let v3 = sdf_sn_cell_vert(mut out, mut cell_ids, vals, bspec, [cx - 1, cy, cz])
+                    sdf_sn_emit_quad(mut out, [v0, v1, v2, v3], !in0, max_tris)?
+                }
+            }
+        }
+    }
+}

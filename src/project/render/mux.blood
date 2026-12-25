@@ -1,0 +1,174 @@
+/// Audio mix graph and FFmpeg stream-copy mux.
+///
+/// Exposes `proj_mux_mix` (exact `_mix` inputs and mix label), `proj_mux_mix_stems`
+/// (the same plus varispeed temp directories for cleanup), and `proj_mux_run`
+/// (exact `mux` argument sequence, `_clock`, and `_setts_has_prescale`).
+namespace bloodshot
+
+priv fn proj_mux_lcm(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return 0 }
+    let g = gcd_i64(a, b).to_i64()
+    (a / g) * b
+}
+
+priv fn proj_mux_setts_has_prescale() -> bool needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-hide_banner", "-h", "bsf=setts"]
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffmpeg", "cannot run ffmpeg"))
+        }
+    }
+    ran.stdout.contains("prescale") || ran.stderr.contains("prescale")
+}
+
+/// Exact `mux._clock`: container and bitstream timestamps on the rational clock.
+priv fn proj_mux_clock(rate: Rational) -> Vec<str>
+    needs { std.sys.Process } fails { ProjError } {
+    let scale0 = proj_mux_lcm(rate.num, PROJ_RF_HZ)
+    let scale = if scale0 > 2_147_483_647 {
+        let num = if rate.num > 0 { rate.num } else { 1 }
+        rate.num * ((2 * PROJ_RF_HZ + num - 1) / num)
+    } else { scale0 }
+    let ticks = (scale / rate.num) * rate.den
+    let nominal = rat_round(rate)
+    let dts = "N-round((STARTPTS-STARTDTS)*TB*${nominal})"
+    let pts = "${dts}+round((PTS-DTS)*TB*${nominal})"
+    let prescale = if proj_mux_setts_has_prescale()? { "prescale=1:" } else { "" }
+    let timestamps = "setts=time_base=1/${scale}:${prescale}pts=(${pts})*${ticks}:dts=(${dts})*${ticks}:duration=${ticks}"
+    let out: Vec<str> = []
+    proj_rf_push_strs(mut out, ["-bsf:v", timestamps, "-video_track_timescale",
+        "${rate.num}", "-movie_timescale", "${scale}"])
+    out
+}
+
+priv fn proj_mux_mix_build(project: PJson, media: [ProjMediaMetadata], rate: Rational, start: i64,
+    end: i64, stems: Map<str, str>) -> (Vec<str>, str) fails { ProjError } {
+    let inputs: Vec<str> = []
+    let graph: Vec<str> = []
+    let sounds: Vec<str> = []
+    let fade_mix = proj_rf_has_audio_fades(project, media)
+    let planned = proj_rf_plan_clips(project, media, true)
+    for ci in 0..planned.len() {
+        let clip = planned[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clip_end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        let begin = if start > at { start } else { at }
+        let finish = if end < clip_end { end } else { clip_end }
+        let mi = proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0
+        let item = media[mi]
+        if begin >= finish || !item.audio
+            || !pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true)) {
+            continue
+        }
+        let filters = if pjson_has(clip, "ramp") {
+            let cid = pjson_get_str(clip, "id") ?? ""
+            let .Some(stem_path) = stems.lookup(cid.clone()) else {
+                fail proj_failed("'${cid}'")
+            }
+            proj_rf_push_strs(mut inputs, ["-f", "f32le", "-ar", "${PROJ_RF_HZ}", "-ac", "2",
+                "-protocol_whitelist", "file", "-i", stem_path])
+            proj_rf_audio_controls(["aformat=sample_fmts=fltp:channel_layouts=stereo"],
+                clip, rate, start, begin)?
+        } else {
+            let speed = proj_rf_speed(clip)?
+            let seek = proj_rf_audio_seek(clip, item, rate, speed, begin, fade_mix)?
+            let clip_inputs = proj_rf_input(item, seek)
+            proj_rf_push_strs(mut inputs, clip_inputs.view_of())
+            proj_rf_audio(clip, rate, speed, start, begin, finish, seek)?
+        }
+        let index = sounds.len() + 1
+        graph.push("[${index}:a:0]${filters}[a${index}]")
+        sounds.push("[a${index}]")
+    }
+    let samples = proj_rf_sample(rate, end)? - proj_rf_sample(rate, start)?
+    graph.push("anullsrc=r=${PROJ_RF_HZ}:cl=stereo,atrim=end_sample=${samples}[silence]")
+    let mix = "[silence]"
+    if sounds.len() > 0 {
+        let joined = proj_rf_join(sounds.view_of(), "")
+        graph.push("${mix}${joined}amix=inputs=${1 + sounds.len()}:duration=first:normalize=0[mix]")
+        mix = "[mix]"
+    }
+    let out: Vec<str> = []
+    proj_rf_push_strs(mut out, inputs.view_of())
+    out.push("-filter_complex")
+    out.push(proj_rf_join(graph.view_of(), ";"))
+    (out, mix)
+}
+
+/// Exact `mux._mix` with varispeed stems and their temporary directories returned.
+priv fn proj_mux_mix_stems(project: PJson, media: [ProjMediaMetadata], rate: Rational, start: i64,
+    end: i64) -> (Vec<str>, str, Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let prepared = proj_vs_prepare(project, media, rate, start, end)?
+    let stems = prepared.0
+    let dirs = prepared.1
+    let built = try {
+        proj_mux_mix_build(project, media, rate, start, end, stems)?
+    } catch {
+        ProjError { code, field, message, extra } => {
+            for i in 0..dirs.len() { std.sys.Fs.remove_tree(dirs[i].clone()) ?? () }
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    (built.0, built.1, dirs)
+}
+
+/// Exact `mux._mix`: input options, filter graph, and the final mix label.
+priv fn proj_mux_mix(project: PJson, media: [ProjMediaMetadata], rate: Rational, start: i64,
+    end: i64) -> (Vec<str>, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let mixed = proj_mux_mix_stems(project, media, rate, start, end)?
+    (mixed.0, mixed.1)
+}
+
+priv fn proj_mux_run_clean(args: [str], dirs: Vec<str>, total: i64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    defer {
+        for i in 0..dirs.len() { std.sys.Fs.remove_tree(dirs[i].clone()) ?? () }
+    }
+    proj_rf_run(args, total, false)?
+}
+
+/// Exact `mux.mux`: stream-copy the native pictures for [start, end) into output.
+priv fn proj_mux_run(project: PJson, media: [ProjMediaMetadata], video: str, output: str,
+    start: i64, end: i64, codec: str, audio: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } fails { ProjError } {
+    if !proj_slice_has(["h264", "hevc", "h264_vaapi", "hevc_vaapi", "h264_nvenc", "hevc_nvenc",
+        "h264_mf", "hevc_mf", "h264_videotoolbox", "hevc_videotoolbox", "prores"], codec) {
+        fail proj_failed("unsupported mux codec: ${codec}")
+    }
+    let rate = proj_rate_of(project)?
+    let video_abs = proj_sv_abs(video)
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel",
+        "error", "-xerror", "-nostats", "-progress", "pipe:1", "-copyts", "-start_at_zero",
+        "-protocol_whitelist", "file", "-i", video_abs])
+    let dirs: Vec<str> = []
+    let mix = "[silence]"
+    if audio {
+        let (mix_inputs, mix_label, mix_dirs) = proj_mux_mix_stems(project, media, rate, start, end)?
+        proj_rf_push_strs(mut args, mix_inputs.view_of())
+        mix = move mix_label
+        dirs = move mix_dirs
+    }
+    proj_rf_push_strs(mut args, ["-map", "0:v:0", "-c:v", "copy"])
+    let clock = proj_mux_clock(rate)?
+    proj_rf_push_strs(mut args, clock.view_of())
+    if codec.starts_with("hevc") {
+        proj_rf_push_strs(mut args, ["-tag:v", "hvc1"])
+    }
+    if audio {
+        proj_rf_push_strs(mut args, ["-map", mix.clone()])
+        if codec == "prores" {
+            proj_rf_push_strs(mut args, ["-c:a", "pcm_s24le"])
+        } else {
+            proj_rf_push_strs(mut args, ["-c:a", "aac", "-b:a", "256k"])
+        }
+    }
+    let output_abs = proj_sv_abs(output)
+    proj_rf_push_strs(mut args, ["-map_metadata", "-1", "-map_chapters", "-1",
+        "-movflags", "+faststart", output_abs])
+    proj_mux_run_clean(args.view_of(), dirs, end - start)?
+}

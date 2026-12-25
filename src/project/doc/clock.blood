@@ -1,0 +1,648 @@
+/// Core project document primitives, rational clock, timecode, markers, and placement.
+///
+/// Reuses `Rational` from
+/// `src/core/rational.blood` for exact fraction arithmetic and ties-to-even rounding.
+namespace bloodshot
+
+priv const PROJ_MAX_FRAME: i64 = 9_007_199_254_740_991
+priv const PROJ_AUDIO_OFFSET_MIN: i64 = -480_000
+priv const PROJ_AUDIO_OFFSET_MAX: i64 = 480_000
+priv const PROJ_BLENDS_CSV: str = "normal, multiply, screen, overlay, add, difference, soft_light, darken, lighten, matte"
+
+priv fn proj_is_blend(s: str) -> bool {
+    s == "normal" || s == "multiply" || s == "screen" || s == "overlay" || s == "add"
+        || s == "difference" || s == "soft_light" || s == "darken" || s == "lighten" || s == "matte"
+}
+
+priv fn proj_slice_has(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn proj_fields(obj: PJson, path: str, required: [str], optional: [str]) fails { ProjError } {
+    let .Obj(entries) = obj else {
+        fail proj_problem("invalid", path, "expected an object")
+    }
+    for i in 0..required.len() {
+        let key = required[i]
+        if pjson_find(entries.view_of(), key).is_none() {
+            fail proj_problem("invalid", "$path.$key", "missing required field")
+        }
+    }
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        if !proj_slice_has(required, key) && !proj_slice_has(optional, key) {
+            fail proj_problem("invalid", "$path.$key", "unknown field; see project schema")
+        }
+    }
+}
+
+priv fn proj_is_ident_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '.' || b == '-'
+}
+
+priv fn proj_identifier(value: PJson, field: str) -> str fails { ProjError } {
+    let .Str(s) = value else {
+        fail proj_problem("invalid", field, "use a stable ID of 1..128 letters, digits, dots, dashes or underscores")
+    }
+    proj_identifier_str(s, field)?
+    s.clone()
+}
+
+priv fn proj_identifier_str(s: str, field: str) fails { ProjError } {
+    let n = s.len()
+    let ok = n >= 1 && n <= 128
+    if ok {
+        for i in 0..n {
+            if !proj_is_ident_byte(s.byte(i)) {
+                ok = false
+                break
+            }
+        }
+    }
+    proj_require(ok, field, "use a stable ID of 1..128 letters, digits, dots, dashes or underscores")?
+}
+
+priv fn proj_integer(value: PJson, field: str, lo: i64, hi: i64) -> i64 fails { ProjError } {
+    if value is .Int(n) {
+        if n >= lo && n <= hi { return n }
+    }
+    fail proj_problem("invalid", field, "expected an integer in $lo..$hi")
+}
+
+/// Format a numeric bound label as an integer or canonical float literal for error messages.
+priv fn proj_bound_str(x: f64, is_int: bool) -> str {
+    if is_int { "${x.to_i64()}" } else { proj_py_float(x) ?? std.text.show(x) }
+}
+
+priv struct ProjRangeSpec { lo: f64, hi: f64, lo_s: str, hi_s: str }
+priv fn proj_range(lo: f64, hi: f64, lo_s: str, hi_s: str) -> ProjRangeSpec {
+    ProjRangeSpec { lo: lo, hi: hi, lo_s: lo_s.clone(), hi_s: hi_s.clone() }
+}
+priv fn proj_number_in(value: PJson, field: str, range: ProjRangeSpec) -> f64 fails { ProjError } {
+    let ok = false
+    let out: f64 = 0.0
+    match value {
+        .Int(n) => {
+            let x = n.to_f64()
+            if x >= range.lo && x <= range.hi { ok = true; out = x }
+        }
+        .Float(x) => {
+            if std.f64.is_finite(x) && x >= range.lo && x <= range.hi { ok = true; out = x }
+        }
+        _ => ()
+    }
+    proj_require(ok, field, "expected a finite number in ${range.lo_s}..${range.hi_s}")?
+    out
+}
+priv fn proj_number_i(value: PJson, field: str, lo: i64, hi: i64) -> f64 fails { ProjError } {
+    proj_number_in(value, field, proj_range(lo.to_f64(), hi.to_f64(), "$lo", "$hi"))?
+}
+
+priv fn proj_is_lower_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn proj_hex_color(value: PJson, field: str) -> (u32, f64) fails { ProjError } {
+    let .Str(s) = value else {
+        fail proj_problem("invalid", field, "expected #RRGGBB or #RRGGBBAA")
+    }
+    let n = s.len()
+    if (n != 7 && n != 9) || s.byte(0) != '#' {
+        fail proj_problem("invalid", field, "expected #RRGGBB or #RRGGBBAA")
+    }
+    let rgb: u32 = 0u32
+    for i in 1..7 {
+        let .Some(d) = pj_hex_val(s.byte(i)) else {
+            fail proj_problem("invalid", field, "expected #RRGGBB or #RRGGBBAA")
+        }
+        rgb = (rgb << 4) | d
+    }
+    if n == 7 { return (rgb, 1.0) }
+    let .Some(a0) = pj_hex_val(s.byte(7)) else {
+        fail proj_problem("invalid", field, "expected #RRGGBB or #RRGGBBAA")
+    }
+    let .Some(a1) = pj_hex_val(s.byte(8)) else {
+        fail proj_problem("invalid", field, "expected #RRGGBB or #RRGGBBAA")
+    }
+    let a = (a0 << 4) | a1
+    (rgb, a.to_f64() / 255.0)
+}
+
+priv fn proj_all_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for i in start..end {
+        if !pj_is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn proj_ratio_str(s: str, field: str, low: Rational, high: Rational) -> Rational fails { ProjError } {
+    let n = s.len()
+    let slash: Option<u64> = .None
+    for i in 0..n {
+        if s.byte(i) == '/' {
+            if slash.is_some() {
+                fail proj_problem("invalid", field, "expected a positive integer or fraction string")
+            }
+            slash = .Some(i)
+        }
+    }
+    let num_i: i64 = 0
+    let den_i: i64 = 1
+    match slash {
+        .None => {
+            proj_require(n >= 1 && n <= 9 && proj_all_digits(s, 0, n), field,
+                         "expected a positive integer or fraction string")?
+            num_i = std.num.parse_i64(s) ?? 0
+            proj_require(num_i > 0, field, "expected a positive integer or fraction string")?
+        }
+        .Some(k) => {
+            let l_ok = k >= 1 && k <= 9 && proj_all_digits(s, 0, k)
+            let r_len = n - (k + 1)
+            let r_ok = r_len >= 1 && r_len <= 9 && proj_all_digits(s, k + 1, n)
+            proj_require(l_ok && r_ok, field, "expected a positive integer or fraction string")?
+            num_i = std.num.parse_i64(s[0..k]) ?? 0
+            den_i = std.num.parse_i64(s[k + 1..n]) ?? 0
+            proj_require(den_i > 0, field, "expected a positive integer or fraction string")?
+        }
+    }
+    let r = try { rat_new(num_i, den_i)? } catch {
+        RationalError { .. } => fail proj_problem("invalid", field, "expected a positive integer or fraction string")
+    }
+    let lo_s = rat_to_str(low)
+    let hi_s = rat_to_str(high)
+    proj_require(rat_ge(r, low) && rat_le(r, high) && r.den <= 1_000_000, field,
+                 "must be $lo_s..$hi_s, denominator <= 1000000")?
+    r
+}
+
+priv fn proj_ratio(value: PJson, field: str, low: Rational, high: Rational) -> Rational fails { ProjError } {
+    let .Str(s) = value else {
+        fail proj_problem("invalid", field, "expected a positive integer or fraction string")
+    }
+    proj_ratio_str(s, field, low, high)?
+}
+
+priv fn proj_scalar_speed(value: PJson, field: str) -> Rational fails { ProjError } {
+    let .Str(s) = value else {
+        fail proj_problem("invalid", field, "expected a positive integer or fraction string")
+    }
+    if s == "0" { return rat_zero() }
+    let rev = s.len() > 0 && s.byte(0) == '-'
+    let body = if rev { s[1..s.len()].clone() } else { s.clone() }
+    let lo = Rational { num: 1, den: 16 }
+    let hi = rat_from_i64(16)
+    let mag = proj_ratio_str(body, field, lo, hi)?
+    if rev { Rational { num: -mag.num, den: mag.den } } else { mag }
+}
+
+priv fn proj_rate_of(doc: PJson) -> Rational fails { ProjError } {
+    let .Some(v) = pjson_get(doc, "rate") else {
+        fail proj_problem("invalid", "rate", "expected a positive integer or fraction string")
+    }
+    proj_ratio(v, "rate", rat_from_i64(1), rat_from_i64(240))?
+}
+
+priv fn proj_extent(doc: PJson) -> i64 {
+    let best: i64 = 0
+    if pjson_get(doc, "clips") is .Some(clips_v) {
+        if clips_v is .Arr(clips) {
+            for i in 0..clips.len() {
+                let at = pjson_get_i64(clips[i], "at") ?? 0
+                let dur = pjson_get_i64(clips[i], "duration") ?? 0
+                if at + dur > best { best = at + dur }
+            }
+        }
+    }
+    best
+}
+
+priv fn proj_uses_shutter(doc: PJson) -> bool {
+    let deg = pjson_get_i64(doc, "shutter_deg") ?? 0
+    let samples = pjson_get_i64(doc, "shutter_samples") ?? 1
+    deg > 0 && samples > 1
+}
+
+priv fn proj_keyed_fit(clip: PJson) -> bool {
+    if pjson_get(clip, "fit_align") is .Some(align) {
+        if align is .Arr(items) {
+            for i in 0..items.len() {
+                if items[i] is .Arr(_) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn proj_needs_metal(clip: PJson) -> bool fails { ProjError } {
+    let clock_pic = (pjson_get_str(clip, "clock") ?? "time") == "pictures"
+    let video = pjson_get_bool(clip, "video", true)
+    if clock_pic && video { return true }
+    if proj_keyed_fit(clip) { return true }
+    if pjson_has(clip, "ramp") { return true }
+    if pjson_get(clip, "speed") is .Some(sp) {
+        let s = proj_scalar_speed(sp, "speed")?
+        if rat_le(s, rat_zero()) { return true }
+    }
+    if pjson_get(clip, "matte") is .Some(m) {
+        if !pjson_is_null(m) { return true }
+    }
+    if pjson_get(clip, "pin") is .Some(p) {
+        if pjson_truthy(p) { return true }
+    }
+    if pjson_get(clip, "effects") is .Some(e) {
+        if pjson_truthy(e) { return true }
+    }
+    if pjson_get(clip, "transform") is .Some(t) {
+        if pjson_truthy(t) { return true }
+    }
+    if pjson_get(clip, "parent") is .Some(par) {
+        if pjson_truthy(par) { return true }
+    }
+    let blend = pjson_get_str(clip, "blend") ?? "normal"
+    blend != "normal"
+}
+
+priv fn proj_glow_control(name: str, v: PJson, limit: f64, limit_s: str) -> PJson fails { ProjError } {
+    let ok = false
+    match v {
+        .Int(n) => {
+            let x = n.to_f64()
+            ok = x >= 0.0 && x <= limit
+        }
+        .Float(x) => {
+            ok = std.f64.is_finite(x) && x >= 0.0 && x <= limit
+        }
+        _ => ()
+    }
+    proj_require(ok, "optical_glow.$name", "expected 0..$limit_s")?
+    pjson_clone(v)
+}
+
+priv fn proj_optical_glow(value: PJson) -> PJson fails { ProjError } {
+    proj_fields(value, "optical_glow", ["strength"], ["radius", "threshold", "knee", "tint"])?
+    let thr_in = pjson_get(value, "threshold") ?? PJson.Float(1.25)
+    let thr = proj_glow_control("threshold", thr_in, 65504.0, "65504")?
+    let thr_f = pjson_as_f64(thr) ?? 1.25
+    let thr_s = match thr {
+        .Int(n) => "$n"
+        .Float(x) => proj_py_float(x)?
+        _ => "1.25"
+    }
+    let tint_in = pjson_get(value, "tint") ?? PJson.Arr([PJson.Int(1), PJson.Int(1), PJson.Int(1)])
+    let .Arr(tint_items) = tint_in else {
+        fail proj_problem("invalid", "optical_glow.tint", "expected [red,green,blue]")
+    }
+    proj_require(tint_items.len() == 3, "optical_glow.tint", "expected [red,green,blue]")?
+    let strength_in = pjson_get(value, "strength") ?? PJson.Null
+    let strength = proj_glow_control("strength", strength_in, 1.0, "1")?
+    let radius_in = pjson_get(value, "radius") ?? PJson.Int(64)
+    let radius = proj_glow_control("radius", radius_in, 256.0, "256")?
+    let knee_default = if thr_f < 0.25 { pjson_clone(thr) } else { PJson.Float(0.25) }
+    let knee_in = pjson_get(value, "knee") ?? knee_default
+    let knee = proj_glow_control("knee", knee_in, thr_f, thr_s)?
+    let tint_out: Vec<PJson> = []
+    for i in 0..3 {
+        tint_out.push(proj_glow_control("tint[$i]", tint_items[i], 1.0, "1")?)
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "strength", move strength)
+    pjson_obj_push(mut out, "radius", move radius)
+    pjson_obj_push(mut out, "threshold", move thr)
+    pjson_obj_push(mut out, "knee", move knee)
+    pjson_obj_push(mut out, "tint", PJson.Arr(move tint_out))
+    PJson.Obj(move out)
+}
+
+priv fn proj_curve_handles(clip: PJson, field: str) -> (i64, i64) fails { ProjError } {
+    let .Some(value) = pjson_get(clip, "curve_handles") else {
+        return (0, 0)
+    }
+    let path = "$field.curve_handles"
+    let .Arr(items) = value else {
+        fail proj_problem("invalid", path, "expected [head,tail]")
+    }
+    proj_require(items.len() == 2, path, "expected [head,tail]")?
+    let h0 = proj_integer(items[0], "$path[0]", 0, PROJ_MAX_FRAME)?
+    let h1 = proj_integer(items[1], "$path[1]", 0, PROJ_MAX_FRAME)?
+    let dur = pjson_get_i64(clip, "duration") ?? 0
+    // All three are in 0..2^53-1, so their sum is <= 3*2^53 < i64::MAX.
+    let total = dur + h0 + h1
+    proj_require(total >= 1 && total <= PROJ_MAX_FRAME, path, "expected an integer in 1..$PROJ_MAX_FRAME")?
+    (h0, h1)
+}
+
+/// Compact packed keyframe summary for `_check_curve_times` and curve validation.
+@derive(Copy)
+pub struct ProjCurveKey {
+    pub at: i64
+    pub value: f64
+}
+
+pub struct ProjPackedCurve {
+    pub name: str
+    pub keys: Vec<ProjCurveKey>
+}
+
+priv fn proj_check_curve_times(clip: PJson, curves: [ProjPackedCurve], field: str) fails { ProjError } {
+    let .Some(ch) = pjson_get(clip, "curve_handles") else { return }
+    let .Arr(items) = ch else { return }
+    if items.len() < 1 { return }
+    let head = pjson_as_i64(items[0]) ?? 0
+    for i in 0..curves.len() {
+        let klen = curves[i].keys.len()
+        if klen > 1 {
+            let last_at = curves[i].keys[klen - 1].at
+            let cname = curves[i].name
+            let idx = klen - 1
+            proj_require(last_at + head <= PROJ_MAX_FRAME, "$field.$cname[$idx].at",
+                         "key plus curve head exceeds the safe frame range")?
+        }
+    }
+}
+
+priv fn proj_region(box_v: PJson, width: i64, height: i64, field: str) -> (i64, i64, i64, i64) fails { ProjError } {
+    let .Arr(items) = box_v else {
+        fail proj_problem("invalid", field, "expected [x,y,width,height]")
+    }
+    proj_require(items.len() == 4, field, "expected [x,y,width,height]")?
+    let x = proj_integer(items[0], "$field[0]", 0, width - 1)?
+    let y = proj_integer(items[1], "$field[1]", 0, height - 1)?
+    let w = proj_integer(items[2], "$field[2]", 1, width - x)?
+    let h = proj_integer(items[3], "$field[3]", 1, height - y)?
+    (x, y, w, h)
+}
+
+/// Resolve `doc.markers` into insertion-ordered `(name, frame)` pairs matching `document.marker_frames`.
+priv fn proj_marker_frames(doc: PJson) -> Vec<PJsonEntry> fails { ProjError } {
+    let .Some(mv) = pjson_get(doc, "markers") else { return [] }
+    let .Obj(entries) = mv else {
+        fail proj_problem("invalid", "markers", "expected a map of names to frames or clip anchors")
+    }
+    if entries.len() == 0 { return [] }
+    let clip_at = Map.new<str, i64>()
+    let clip_dur = Map.new<str, i64>()
+    if pjson_get(doc, "clips") is .Some(cv) {
+        if cv is .Arr(clips) {
+            for i in 0..clips.len() {
+                if pjson_get_str(clips[i], "id") is .Some(cid) {
+                    clip_at.insert(cid.clone(), pjson_get_i64(clips[i], "at") ?? 0)
+                    clip_dur.insert(cid, pjson_get_i64(clips[i], "duration") ?? 0)
+                }
+            }
+        }
+    }
+    let resolved: Vec<PJsonEntry> = []
+    for i in 0..entries.len() {
+        let name = entries[i].key
+        proj_identifier_str(name, "markers")?
+        let field = "markers.$name"
+        let val = entries[i].value
+        let frame: i64 = 0
+        if val is .Obj(_) {
+            proj_fields(val, field, ["clip"], ["edge", "offset"])?
+            let cid_v = pjson_get(val, "clip") ?? PJson.Null
+            let cid = proj_identifier(cid_v, "$field.clip")?
+            proj_require(clip_at.contains(cid), "$field.clip",
+                         "unknown clip $cid; rebind or remove marker $name")?
+            let edge_v = pjson_get(val, "edge") ?? PJson.Str("start")
+            let is_start = pjson_str_eq(edge_v, "start")
+            let is_end = pjson_str_eq(edge_v, "end")
+            proj_require(is_start || is_end, "$field.edge", "expected start or end")?
+            let off_v = pjson_get(val, "offset") ?? PJson.Int(0)
+            let offset = proj_integer(off_v, "$field.offset", -PROJ_MAX_FRAME, PROJ_MAX_FRAME)?
+            let at = clip_at.lookup(cid) ?? 0
+            let dur = if is_end { clip_dur.lookup(cid) ?? 0 } else { 0 }
+            let sum = at + dur + offset
+            proj_require(sum >= 0 && sum <= PROJ_MAX_FRAME, field, "expected an integer in 0..$PROJ_MAX_FRAME")?
+            frame = sum
+        } else {
+            frame = proj_integer(val, field, 0, PROJ_MAX_FRAME)?
+        }
+        pjson_obj_push(mut resolved, name, PJson.Int(frame))
+    }
+    resolved
+}
+
+priv fn proj_parse_decimal_seconds(s: str) -> Option<Rational> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let dot: Option<u64> = .None
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '.' {
+            if dot.is_some() { return .None }
+            dot = .Some(i)
+        } else if !pj_is_digit(b) {
+            return .None
+        }
+    }
+    if dot is .Some(d) {
+        if d == 0 || d + 1 == n { return .None }
+    }
+    try { .Some(rat_from_str(s)?) } catch {
+        RationalError { .. } => .None
+    }
+}
+
+/// Parse CLI position (`@marker`, `90`, `f90`, `1.5s`, `250ms`, `HH:MM:SS:FF`, `HH:MM:SS;FF`).
+priv fn proj_frame_at(text: str, doc: PJson) -> i64 fails { ProjError } {
+    let n = text.len()
+    if n > 0 && text.byte(0) == '@' {
+        let key = text[1..n].clone()
+        let markers = proj_marker_frames(doc)?
+        if pjson_find(markers.view_of(), key) is .Some(i) {
+            return pjson_as_i64(markers[i].value) ?? 0
+        }
+        fail proj_problem("invalid", "time", "unknown marker $text")
+    }
+    let f_start: u64 = if n > 0 && text.byte(0) == 'f' { 1 } else { 0 }
+    if proj_all_digits(text, f_start, n) {
+        return try { std.num.parse_i64(text[f_start..n])? } catch {
+            std.Overflow { .. } => fail proj_failed("frame index overflow")
+            std.Malformed { .. } => fail proj_problem("invalid", "time", "expected frame index, f90, 1.5s, 250ms, @marker or HH:MM:SS:FF")
+        }
+    }
+    let rate = proj_rate_of(doc)?
+    if n >= 2 && text.byte(n - 1) == 's' {
+        let is_ms = n >= 3 && text.byte(n - 2) == 'm'
+        let end = if is_ms { n - 2 } else { n - 1 }
+        if proj_parse_decimal_seconds(text[0..end]) is .Some(raw) {
+            let scaled = try {
+                let secs = if is_ms { rat_div(raw, rat_from_i64(1000))? } else { raw }
+                let prod = rat_mul(secs, rate)?
+                rat_add(prod, Rational { num: 1, den: 2 })?
+            } catch {
+                RationalError { .. } => fail proj_failed("time value overflow")
+            }
+            return rat_floor(scaled)
+        }
+    }
+    // Timecode: (\d+):([0-5]\d):([0-5]\d)([:;])(\d{2,3})
+    let msg = "expected frame index, f90, 1.5s, 250ms, @marker or HH:MM:SS:FF"
+    let c1: u64 = 0
+    while c1 < n && pj_is_digit(text.byte(c1)) { c1 += 1 }
+    let ok_shape = c1 >= 1 && c1 + 9 <= n && c1 + 10 >= n
+        && text.byte(c1) == ':'
+        && text.byte(c1 + 1) >= '0' && text.byte(c1 + 1) <= '5' && pj_is_digit(text.byte(c1 + 2))
+        && text.byte(c1 + 3) == ':'
+        && text.byte(c1 + 4) >= '0' && text.byte(c1 + 4) <= '5' && pj_is_digit(text.byte(c1 + 5))
+        && (text.byte(c1 + 6) == ':' || text.byte(c1 + 6) == ';')
+        && proj_all_digits(text, c1 + 7, n)
+    proj_require(ok_shape, "time", msg)?
+    let hours = try { std.num.parse_i64(text[0..c1])? } catch {
+        std.Overflow { .. } => fail proj_failed("timecode overflow")
+        std.Malformed { .. } => fail proj_problem("invalid", "time", msg)
+    }
+    let minutes = std.num.parse_i64(text[c1 + 1..c1 + 3]) ?? 0
+    let seconds = std.num.parse_i64(text[c1 + 4..c1 + 6]) ?? 0
+    let sep = text.byte(c1 + 6)
+    let frames = std.num.parse_i64(text[c1 + 7..n]) ?? 0
+    let nominal = rat_round(rate)
+    let minute = hours * 60 + minutes
+    proj_require(frames < nominal, "time", "timecode frame exceeds nominal frame rate")?
+    let position = (minute * 60 + seconds) * nominal + frames
+    if sep == ';' {
+        let is_df = (rate.den == 1001) && (rate.num == 30000 || rate.num == 60000 || rate.num == 120000)
+        proj_require(is_df, "time", "drop-frame requires 30000/1001, 60000/1001 or 120000/1001")?
+        let drop = nominal / 15
+        proj_require(!(minute % 10 != 0 && seconds == 0 && frames < drop), "time", "skipped drop-frame label")?
+        position -= drop * (minute - minute / 10)
+    }
+    position
+}
+
+/// Round `f64` to the nearest integer, ties to even.
+priv fn proj_round_even_f64(x: f64) -> f64 {
+    let fl = if x >= 0.0 {
+        let t = x.to_i64().to_f64()
+        t
+    } else {
+        let t = x.to_i64().to_f64()
+        if t > x { t - 1.0 } else { t }
+    }
+    let frac = x - fl
+    if frac < 0.5 { return fl }
+    if frac > 0.5 { return fl + 1.0 }
+    let q = fl.to_i64()
+    if (q.unsigned_abs() & 1) == 0 { fl } else { fl + 1.0 }
+}
+priv fn proj_f32(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+priv fn proj_display_size(width: i64, height: i64, rotation: i64) -> (i64, i64) {
+    if rotation % 180 != 0 { (height, width) } else { (width, height) }
+}
+priv fn proj_clip_rect(clip: PJson, size_w: i64, size_h: i64) -> [f64; 4] {
+    if pjson_get(clip, "rect") is .Some(rv) {
+        if rv is .Arr(items) {
+            if items.len() == 4 {
+                return [
+                    pjson_as_f64(items[0]) ?? 0.0,
+                    pjson_as_f64(items[1]) ?? 0.0,
+                    pjson_as_f64(items[2]) ?? size_w.to_f64(),
+                    pjson_as_f64(items[3]) ?? size_h.to_f64(),
+                ]
+            }
+        }
+    }
+    [0.0, 0.0, size_w.to_f64(), size_h.to_f64()]
+}
+
+@derive(Copy)
+priv struct ProjVisibleRectSpec { is_gen: bool, src_w: i64, src_h: i64, src_rot: i64, size_w: i64, size_h: i64 }
+/// Compute the visible pre-transform rectangle `document.placement(clip, source, size)[2]`.
+priv fn proj_visible_rect(clip: PJson, spec: ProjVisibleRectSpec) -> [f64; 4] {
+    let rect = proj_clip_rect(clip, spec.size_w, spec.size_h)
+    let fit = pjson_get_str(clip, "fit") ?? "contain"
+    if spec.is_gen || fit == "stretch" || fit == "cover" {
+        return rect
+    }
+    let (sw, sh) = proj_display_size(spec.src_w, spec.src_h, spec.src_rot)
+    let x = rect[0]
+    let y = rect[1]
+    let w = rect[2]
+    let h = rect[3]
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let ax = 0.5
+    let ay = 0.5
+    if pjson_get(clip, "fit_align") is .Some(av) {
+        if av is .Arr(items) {
+            if items.len() == 2 {
+                ax = if items[0] is .Arr(ks) && ks.len() > 0 { pjson_as_f64(pjson_get(ks[0], "value") ?? PJson.Float(0.5)) ?? 0.5 } else {
+                    pjson_as_f64(items[0]) ?? 0.5
+                }
+                ay = if items[1] is .Arr(ks) && ks.len() > 0 { pjson_as_f64(pjson_get(ks[0], "value") ?? PJson.Float(0.5)) ?? 0.5 } else {
+                    pjson_as_f64(items[1]) ?? 0.5
+                }
+            }
+        }
+    }
+    if !(ax == 0.5 && ay == 0.5) && sw * hi != sh * wi {
+        let horizontal = !(sw * hi > sh * wi)
+        let a = if horizontal { ax } else { ay }
+        if a != 0.5 {
+            if horizontal {
+                let dw_i = std.num.max<i64>(1, (sw * hi + sh / 2) / sh)
+                let dw = dw_i.to_f64()
+                return [x + proj_round_even_f64((w - dw) * ax), y, dw, h]
+            } else {
+                let dh_i = std.num.max<i64>(1, (sh * wi + sw / 2) / sw)
+                let dh = dh_i.to_f64()
+                return [x, y + proj_round_even_f64((h - dh) * ay), w, dh]
+            }
+        }
+    }
+    let sx = w / sw.to_f64()
+    let sy = h / sh.to_f64()
+    let scale = if sx < sy { sx } else { sy }
+    let dw = sw.to_f64() * scale
+    let dh = sh.to_f64() * scale
+    [x + (w - dw) / 2.0, y + (h - dh) / 2.0, dw, dh]
+}
+
+priv fn proj_is_adjustment(media_obj: PJson, clip: PJson) -> bool {
+    let .Some(src) = pjson_get_str(clip, "src") else { return false }
+    let .Some(entry) = pjson_get(media_obj, src) else { return false }
+    (pjson_get_str(entry, "type") ?? "") == "adjustment"
+}
+
+priv fn proj_check_adjustment(clip: PJson, field: str, size_w: i64, size_h: i64, speed: Rational) fails { ProjError } {
+    proj_require(size_w * size_h <= 3840 * 2160, "size", "adjustments support at most 3840 x 2160 pixels")?
+    proj_require((pjson_get_i64(clip, "in") ?? 0) == 0, "$field.in", "adjustments have no source; use in:0")?
+    proj_require(rat_eq(speed, rat_one()), "$field.speed", "adjustments cannot be retimed")?
+    proj_require(pjson_get_bool(clip, "video", true), "$field.video", "adjustments require video")?
+    proj_require(!pjson_get_bool(clip, "audio", false), "$field.audio", "adjustments have no audio")?
+    proj_require((pjson_get_str(clip, "blend") ?? "normal") == "normal", "$field.blend", "adjustments require normal blend")?
+    for name in ["parent", "pin"] {
+        if pjson_get(clip, name) is .Some(v) {
+            proj_require(pjson_is_null(v), "$field.$name", "adjustments cannot have a $name")?
+        }
+    }
+    for name in ["rect", "fit", "fit_align", "gain_db", "fade_in", "fade_out", "matte_visible"] {
+        proj_require(!pjson_has(clip, name), "$field.$name", "adjustments do not support $name")?
+    }
+    if pjson_get(clip, "transform") is .Some(tv) {
+        if tv is .Obj(entries) {
+            for i in 0..entries.len() {
+                let k = entries[i].key
+                proj_require(k == "opacity", "$field.transform.$k", "adjustments only support transform.opacity")?
+            }
+        }
+    }
+    let has_fx = match pjson_get(clip, "effects") {
+        .Some(v) => pjson_truthy(v)
+        .None => false
+    }
+    proj_require(has_fx, "$field.effects", "adjustments require a nonempty effect stack")?
+}

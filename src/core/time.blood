@@ -1,0 +1,612 @@
+/// Exact nanosecond timebase, refined render specifications (`CanvasSpec`, shutter sampling),
+/// choreographic `Span` / `Stagger` combinators, and `Sample` / `Error` types for `bloodshot`.
+/// Pure envelopes live in `time_envelopes.blood`, linear-light color mixes in `luma.blood`, and
+/// motion looseness envelopes in `glide_clock.blood`.
+namespace bloodshot
+
+pub const NS_PER_MS: u64 = 1_000_000
+pub const NS_PER_S: u64 = 1_000_000_000
+
+/// `a + b`, saturating at `u64.MAX` instead of trapping on overflow.
+@inline @budget(max_heap_allocs: 0)
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// `a * b`, saturating at `u64.MAX` instead of trapping on overflow.
+@inline @budget(max_heap_allocs: 0)
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a != 0 && b > std.u64.MAX / a { std.u64.MAX } else { a * b }
+}
+
+/// Converts `n` milliseconds to exact nanoseconds (saturating at `u64.MAX`).
+@inline @budget(max_heap_allocs: 0)
+pub fn ms(n: u64) -> u64 { sat_mul_u64(n, NS_PER_MS) }
+
+/// Converts `s` seconds to exact nanoseconds (clamping non-positive / NaN to 0, saturating at `u64.MAX`).
+@inline @budget(max_heap_allocs: 0)
+pub fn sec(s: f64) -> u64 {
+    if !(s > 0.0) {
+        0
+    } else {
+        let ns_f = s * 1_000_000_000.0 + 0.5
+        if ns_f >= std.u64.MAX.to_f64() { std.u64.MAX } else { ns_f.to_u64() }
+    }
+}
+
+/// Output frame rate (1..=240 fps).
+pub type Fps = u32 where self >= 1 && self <= 240
+
+/// Even physical pixel extent required by YUV 4:2:0 H.264/HEVC/VP9 encoders (16..=7680).
+pub type EvenPx = u32 where self >= 16 && self <= 7680 && self % 2 == 0
+
+/// Sub-frame shutter accumulation count (1 = crisp single sample; 2..=16 = linear-light motion blur).
+pub type SubSamples = u8 where self >= 1 && self <= 16
+
+/// Shutter angle in degrees (0..=360; 180 = standard half-frame cinema shutter).
+pub type ShutterDeg = u16 where self <= 360
+
+/// Temporal shutter exposure kernel used to weight sub-frame samples inside a frame window.
+@derive(Copy, Eq, Show)
+pub enum ShutterKernel {
+    /// Uniform box window (`w(u) = 1.0`).
+    Box
+    /// Rotary-blade trapezoid window with feathered entry/exit ramps (`r = max(0.20, 1/n)`).
+    Trapezoid
+    /// Raised-cosine Hann window (`w(u) = sin^2(pi * u)`, -31.5 dB first sidelobe).
+    Hann
+}
+
+/// Logical-to-physical coordinate density for headless and preview canvases.
+@derive(Copy, Eq, Show)
+pub enum BackingScale {
+    /// 1 logical pt == 1 physical px (e.g. 1920x1080 pt -> 1920x1080 px).
+    OneX
+    /// 1 logical pt == 2 physical px (e.g. 960x540 pt -> 1920x1080 px Retina UI).
+    Retina2x
+    /// 1 logical pt == 4 physical px (e.g. 960x540 pt -> 3840x2160 px).
+    FourX
+}
+
+/// Physical pixels per logical point for `scale`.
+@budget(max_heap_allocs: 0)
+pub fn BackingScale.factor(s: BackingScale) -> u32 {
+    match s {
+        BackingScale.OneX => 1
+        BackingScale.Retina2x => 2
+        BackingScale.FourX => 4
+    }
+}
+
+/// Complete deterministic output specification for a motion scene.
+@derive(Copy)
+pub struct CanvasSpec {
+    pub width_px: EvenPx
+    pub height_px: EvenPx
+    pub fps: Fps
+    pub scale: BackingScale = BackingScale.Retina2x
+    pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark
+    pub shutter_samples: SubSamples
+    pub shutter_deg: ShutterDeg
+    /// Composite in 16-bit floats and round once, into what the encoder stores. Metal project frames.
+    pub deep: bool = false
+}
+
+/// Default 1920x1080 @ 60 fps dark-mode Retina 2x (`960x540` pt) canvas specification.
+@budget(max_heap_allocs: 0)
+pub fn CanvasSpec.hd1080p60() -> CanvasSpec {
+    CanvasSpec {
+        width_px: EvenPx(1920u32)
+        height_px: EvenPx(1080u32)
+        fps: Fps(60u32)
+        scale: BackingScale.Retina2x
+        theme: ui.tokens.Theme.Dark
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(180u16)
+    }
+}
+
+/// A double-resolution Retina export keeps the film's point grid. Other sizes keep the
+/// requested density; an explicit CLI backing scale takes precedence after resizing.
+@budget(max_heap_allocs: 0)
+pub fn CanvasSpec.with_size_px(c: CanvasSpec, width_px: EvenPx, height_px: EvenPx) -> CanvasSpec {
+    let double_retina = c.scale is BackingScale.Retina2x
+        && width_px.to_u64() == c.width_px.to_u64() * 2
+        && height_px.to_u64() == c.height_px.to_u64() * 2
+    let scale = if double_retina { BackingScale.FourX } else { c.scale }
+    CanvasSpec { width_px, height_px, scale, ..c }
+}
+
+/// Logical width in points (`width_px / scale.factor()`).
+@budget(max_heap_allocs: 0)
+pub fn CanvasSpec.logical_w(c: CanvasSpec) -> f32 {
+    c.width_px.to_f32() / c.scale.factor().to_f32()
+}
+
+/// Logical height in points (`height_px / scale.factor()`).
+@budget(max_heap_allocs: 0)
+pub fn CanvasSpec.logical_h(c: CanvasSpec) -> f32 {
+    c.height_px.to_f32() / c.scale.factor().to_f32()
+}
+
+/// Raw BGRA8 frame buffer size in bytes (`width_px * height_px * 4`).
+@budget(max_heap_allocs: 0)
+pub fn CanvasSpec.frame_bytes(c: CanvasSpec) -> u64 {
+    c.width_px.to_u64() * c.height_px.to_u64() * 4
+}
+
+/// Typed arena handles — never bare u32 indices.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct TrackId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct BeatId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct ClipId { pub raw: u32 }
+
+/// Structured error returned by timeline validation, verification, audio, or encoding.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Timeline
+    Verify
+    Audio
+    Encode
+    Host
+    Io
+    Cli
+}
+
+pub fn err(kind: ErrorKind, detail: str) -> Error {
+    Error { kind, detail: detail.clone() }
+}
+
+@derive(Copy)
+priv struct DivWide { q: u64, r: u64 }
+
+/// Exact unsigned division of `(hi * 2^64 + lo)` by `d` (requires `hi < d`).
+@budget(max_heap_allocs: 0)
+priv fn div_wide(hi: u64, lo: u64, d: u64) -> DivWide {
+    if hi == 0 {
+        DivWide { q: lo / d, r: lo % d }
+    } else {
+        let rem: u64 = hi % d
+        let q: u64 = 0
+        for i in 0..64 {
+            let top = rem >> 63
+            let bit = (lo >> (63 - i)) & 1
+            let shifted = (rem << 1) | bit
+            if top != 0 || shifted >= d {
+                rem = shifted.wrapping_sub(d)
+                q = (q << 1) | 1
+            } else {
+                rem = shifted
+                q = q << 1
+            }
+        }
+        DivWide { q, r: rem }
+    }
+}
+
+/// Exact drift-free timestamp for `frame` at `fps`: `floor(frame * 1_000_000_000 / fps)` using
+/// 128-bit wide multiplication so multi-hour timelines never overflow or drift by 1 ns.
+@budget(max_heap_allocs: 0)
+pub fn frame_to_ns(frame: u64, fps: Fps) -> u64 {
+    let rate = fps.to_u64()
+    let w = frame.mul_wide(NS_PER_S)
+    // A quotient reaching 2^64 no longer fits u64; saturate instead of wrapping in div_wide.
+    if w.hi >= rate { std.u64.MAX } else { div_wide(w.hi, w.lo, rate).q }
+}
+
+/// Exact frame duration in nanoseconds (`floor(1_000_000_000 / fps)`).
+@budget(max_heap_allocs: 0)
+pub fn frame_step_ns(fps: Fps) -> u64 {
+    NS_PER_S / fps.to_u64()
+}
+
+/// Total frame count covering `duration_ns` at `fps` (at least 1 frame for positive durations).
+@budget(max_heap_allocs: 0)
+pub fn total_frames_for(duration_ns: u64, fps: Fps) -> u64 {
+    if duration_ns == 0 {
+        1
+    } else {
+        let w = duration_ns.mul_wide(fps.to_u64())
+        let qr = div_wide(w.hi, w.lo, NS_PER_S)
+        let n = if qr.r > 0 { qr.q + 1 } else { qr.q }
+        if n == 0 { 1 } else { n }
+    }
+}
+
+/// Last frame whose integer nanosecond boundary is <= t. `frame_to_ns` floors its
+/// boundary, so the inverse is floor(((t + 1) * fps - 1) / 10^9). Split at seconds
+/// to keep the intermediate products in range, even at u64.MAX.
+@budget(max_heap_allocs: 0)
+pub fn ns_to_frame(t_ns: u64, fps: Fps) -> u64 {
+    let rate = fps.to_u64()
+    (t_ns / NS_PER_S) * rate + ((t_ns % NS_PER_S + 1) * rate - 1) / NS_PER_S
+}
+
+/// Shutter sub-sample timestamp for `sub_ix` in `0..samples` placed at centered midpoints
+/// `u_k = (k + 0.5) / n` inside `[base - open/2, base + open/2]` (clamped to `[0, u64.MAX]`).
+@budget(max_heap_allocs: 0)
+priv fn subsample_at_ns(base: u64, fps: Fps, sub_ix: u8, samples: SubSamples, shutter_deg: ShutterDeg) -> u64 {
+    let n = samples.to_u64()
+    if n <= 1 || shutter_deg == 0 {
+        base
+    } else {
+        let step = frame_step_ns(fps)
+        let open_ns = step * shutter_deg.to_u64() / 360
+        let raw_k = sub_ix.to_u64()
+        let k = if raw_k >= n { n - 1 } else { raw_k }
+        let two_k_plus_1 = k * 2 + 1
+        let denom = n * 2
+        if two_k_plus_1 == n {
+            base
+        } else if two_k_plus_1 < n {
+            let num = n - two_k_plus_1
+            let mag = (open_ns * num + n) / denom
+            if base > mag { base - mag } else { 0 }
+        } else {
+            let num = two_k_plus_1 - n
+            let mag = (open_ns * num + n) / denom
+            sat_add_u64(base, mag)
+        }
+    }
+}
+
+/// Shutter sub-sample timestamp for `sub_ix` in `0..samples` placed at centered midpoints
+/// `u_k = (k + 0.5) / n` inside `[base - open/2, base + open/2]` for `shutter_deg` of frame
+/// `frame` at `fps` (clamped at `0` when `base < open/2` without `u64` underflow).
+@budget(max_heap_allocs: 0)
+pub fn subsample_ns(frame: u64, fps: Fps, sub_ix: u8, samples: SubSamples, shutter_deg: ShutterDeg) -> u64 {
+    subsample_at_ns(frame_to_ns(frame, fps), fps, sub_ix, samples, shutter_deg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shutter_raw_weight(kernel: ShutterKernel, k: u64, n: u64) -> f64 {
+    let mirror = n - 1 - k
+    let sk = if k < mirror { k } else { mirror }
+    let u = (sk.to_f64() + 0.5) / n.to_f64()
+    match kernel {
+        ShutterKernel.Box => 1.0
+        ShutterKernel.Trapezoid => {
+            let inv_n = 1.0 / n.to_f64()
+            let r = if inv_n > 0.20 { inv_n } else { 0.20 }
+            let ramp = u / r
+            if ramp < 1.0 { ramp } else { 1.0 }
+        }
+        ShutterKernel.Hann => {
+            let s = std.f64.sin(std.f64.PI * u)
+            s * s
+        }
+    }
+}
+
+/// Normalized shutter sample weight for tap `k` in `0..n` (`0.0` when `k >= n`).
+/// Guaranteed bit-for-bit symmetric (`w(k) == w(n - 1 - k)`) and normalized so
+/// `sum_{k=0..n-1} w(k) == 1.0` (exact in `f64`, within 1 ULP in `f32`).
+@budget(max_heap_allocs: 0)
+pub fn shutter_weight(kernel: ShutterKernel, k: u8, n: SubSamples) -> f32 {
+    let nu = n.to_u64()
+    let ku = k.to_u64()
+    if ku >= nu {
+        return 0.0
+    }
+    if nu <= 1 {
+        return 1.0
+    }
+    let total: f64 = 0.0
+    for j in 0..nu {
+        total += shutter_raw_weight(kernel, j, nu)
+    }
+    if !(total > 0.0) {
+        (1.0 / nu.to_f64()).to_f32()
+    } else {
+        (shutter_raw_weight(kernel, ku, nu) / total).to_f32()
+    }
+}
+
+/// Choreographic beat interval: `end_ns` is when the next sequential beat may begin,
+/// independent of how long background springs continue settling (`end_ns == start_ns` for impulses).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.new(start_ns: u64, end_ns: u64) -> Span {
+    Span { start_ns, end_ns: if end_ns < start_ns { start_ns } else { end_ns } }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.impulse(at_ns: u64) -> Span {
+    Span { start_ns: at_ns, end_ns: at_ns }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.duration_ns(s: Span) -> u64 {
+    if s.end_ns > s.start_ns { s.end_ns - s.start_ns } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.after(s: Span, gap_ns: u64) -> u64 {
+    sat_add_u64(s.end_ns, gap_ns)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.early(s: Span, lead_ns: u64) -> u64 {
+    if s.start_ns > lead_ns { s.start_ns - lead_ns } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.not_before(at_ns: u64, floor: Span) -> u64 {
+    if at_ns >= floor.end_ns { at_ns } else { floor.end_ns }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Span.join(a: Span, b: Span) -> Span {
+    Span {
+        start_ns: if a.start_ns < b.start_ns { a.start_ns } else { b.start_ns }
+        end_ns: if a.end_ns > b.end_ns { a.end_ns } else { b.end_ns }
+    }
+}
+
+/// Ripple timing helper: `stagger.at(i)` spaces `count` items by `gap_ns`.
+@derive(Copy, Eq, Show)
+pub struct Stagger {
+    pub start_ns: u64
+    pub gap_ns: u64
+    pub count: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stagger.new(start_ns: u64, gap_ns: u64, count: u32) -> Stagger {
+    Stagger { start_ns, gap_ns, count }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stagger.at(s: Stagger, ix: u64) -> u64 {
+    sat_add_u64(s.start_ns, sat_mul_u64(ix, s.gap_ns))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stagger.span(s: Stagger, item_dur_ns: u64) -> Span {
+    if s.count == 0 {
+        Span.impulse(s.start_ns)
+    } else {
+        let last = s.at(s.count.to_u64() - 1)
+        Span { start_ns: s.start_ns, end_ns: sat_add_u64(last, item_dur_ns) }
+    }
+}
+
+/// Read-only per-frame sample context passed to `Scene.draw`.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub frame: u64
+    pub t_ns: u64
+    pub vw_pt: f32
+    pub vh_pt: f32
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────────────────────
+
+test "canvas: a double-size Retina export preserves framing, a wider canvas extends it" {
+    let hd = CanvasSpec { fps: Fps(120u32), ..CanvasSpec.hd1080p60() }
+    let uhd = hd.with_size_px(EvenPx(3840u32), EvenPx(2160u32))
+    assert uhd.logical_w() == hd.logical_w() && uhd.logical_h() == hd.logical_h()
+    assert uhd.frame_bytes() == hd.frame_bytes() * 4 && uhd.fps == hd.fps
+    let wide = hd.with_size_px(EvenPx(3840u32), EvenPx(1080u32))
+    assert wide.logical_w() == hd.logical_w() * 2.0 && wide.logical_h() == hd.logical_h()
+    let one = CanvasSpec { scale: BackingScale.OneX, ..hd }
+    assert one.with_size_px(uhd.width_px, uhd.height_px).scale == BackingScale.OneX
+    let large = CanvasSpec { scale: BackingScale.Retina2x, ..uhd }
+    let doubled = large.with_size_px(EvenPx(7680u32), EvenPx(4320u32))
+    assert doubled.logical_w() == large.logical_w() && doubled.logical_h() == large.logical_h()
+}
+
+test "bloodshot.time-encode-blur: centered midpoint subsample_ns symmetry and frame-0 clamp" {
+    let fps = Fps(60u32)
+    let deg = ShutterDeg(180u16)
+    let base = frame_to_ns(10, fps)
+    let open_ns = frame_step_ns(fps) * 180 / 360
+
+    // Single sample and 0-degree shutter always return exact frame center.
+    assert subsample_ns(10, fps, 0u8, SubSamples(1u8), deg) == base
+    assert subsample_ns(10, fps, 2u8, SubSamples(4u8), ShutterDeg(0u16)) == base
+
+    // Even N=4: symmetric strictly inside (base - open/2, base + open/2), zero endpoint anchors.
+    let s4 = SubSamples(4u8)
+    let t0 = subsample_ns(10, fps, 0u8, s4, deg)
+    let t1 = subsample_ns(10, fps, 1u8, s4, deg)
+    let t2 = subsample_ns(10, fps, 2u8, s4, deg)
+    let t3 = subsample_ns(10, fps, 3u8, s4, deg)
+    assert t0 < t1 && t1 < base && base < t2 && t2 < t3
+    assert t0 + t3 == base * 2
+    assert t1 + t2 == base * 2
+    assert base - t0 < open_ns / 2
+    assert t3 - base < open_ns / 2
+
+    // Odd N=3: middle tap lands exactly on base, outer taps symmetric.
+    let s3 = SubSamples(3u8)
+    let o0 = subsample_ns(10, fps, 0u8, s3, deg)
+    let o1 = subsample_ns(10, fps, 1u8, s3, deg)
+    let o2 = subsample_ns(10, fps, 2u8, s3, deg)
+    assert o1 == base
+    assert o0 + o2 == base * 2
+
+    // Exact symmetry for every N in 1..=16 away from t=0.
+    for n in 1u8..17u8 {
+        let sn = SubSamples(n)
+        for k in 0u8..n {
+            let mirror = n - 1u8 - k
+            let a = subsample_ns(20, fps, k, sn, deg)
+            let b = subsample_ns(20, fps, mirror, sn, deg)
+            assert a + b == frame_to_ns(20, fps) * 2
+        }
+    }
+
+    // Frame 0 clamps negative centered offsets cleanly to 0 without u64 underflow.
+    let f0_0 = subsample_ns(0, fps, 0u8, s4, deg)
+    let f0_1 = subsample_ns(0, fps, 1u8, s4, deg)
+    let f0_2 = subsample_ns(0, fps, 2u8, s4, deg)
+    let f0_3 = subsample_ns(0, fps, 3u8, s4, deg)
+    assert f0_0 == 0 && f0_1 == 0
+    assert f0_2 > 0 && f0_3 > f0_2 && f0_3 < open_ns / 2
+
+    // 360-degree shutter on frame 0 also clamps safely without underflow.
+    assert subsample_ns(0, fps, 0u8, SubSamples(16u8), ShutterDeg(360u16)) == 0
+}
+
+test "bloodshot.time-encode-blur: shutter_weight normalization and symmetry" {
+    let kernels: [ShutterKernel; 3] = [ShutterKernel.Box, ShutterKernel.Trapezoid, ShutterKernel.Hann]
+    for ki in 0..3 {
+        let kernel = kernels[ki]
+        for n in 1u8..17u8 {
+            let sn = SubSamples(n)
+            let sum32: f32 = 0.0
+            let sum64: f64 = 0.0
+            for k in 0u8..n {
+                let w = shutter_weight(kernel, k, sn)
+                let wm = shutter_weight(kernel, n - 1u8 - k, sn)
+                assert w > 0.0 && w <= 1.0
+                assert w == wm
+                sum32 += w
+                sum64 += w.to_f64()
+            }
+            assert (sum32 - 1.0).abs() <= 2.0e-7
+            assert (sum64 - 1.0).abs() <= 2.0e-7
+            // Out-of-range tap returns 0.0.
+            assert shutter_weight(kernel, n, sn) == 0.0
+        }
+    }
+
+    // Verify Hann N=4 matches synthesis reference weights [0.0732, 0.4268, 0.4268, 0.0732].
+    let s4 = SubSamples(4u8)
+    let h0 = shutter_weight(ShutterKernel.Hann, 0u8, s4)
+    let h1 = shutter_weight(ShutterKernel.Hann, 1u8, s4)
+    assert (h0 - 0.0732233).abs() < 0.0001
+    assert (h1 - 0.4267767).abs() < 0.0001
+    assert h0 + h1 + shutter_weight(ShutterKernel.Hann, 2u8, s4) + shutter_weight(ShutterKernel.Hann, 3u8, s4) == 1.0
+
+    // Verify Trapezoid N=4 feathers endpoints vs plateau [1/6, 1/3, 1/3, 1/6].
+    let tr0 = shutter_weight(ShutterKernel.Trapezoid, 0u8, s4)
+    let tr1 = shutter_weight(ShutterKernel.Trapezoid, 1u8, s4)
+    assert tr0 < tr1
+    assert (tr0 * 2.0 - tr1).abs() < 1.0e-6
+}
+
+test "time: rational frame_to_ns and Span/Stagger algebra" {
+    assert ms(1) == 1_000_000
+    assert sec(1.5) == 1_500_000_000
+    assert frame_to_ns(0, Fps(60u32)) == 0
+    assert frame_to_ns(60, Fps(60u32)) == 1_000_000_000
+    // 10 hours at 60 fps = 2,160,000 frames: exact 36,000,000,000,000 ns (no overflow or drift).
+    assert frame_to_ns(2_160_000, Fps(60u32)) == 36_000_000_000_000
+    assert total_frames_for(ms(4500), Fps(60u32)) == 270
+    assert ns_to_frame(ms(1000), Fps(60u32)) == 60
+    // A four-frame nudge from f30 to f34 used to land on f33 in range renders.
+    assert ns_to_frame(566_666_666, Fps(60u32)) == 34
+    let rates: [u32; 6] = [24, 25, 30, 60, 120, 240]
+    for i in 0..rates.len {
+        let fps = Fps(rates[i])
+        for frame in 1..481 {
+            let boundary = frame_to_ns(frame, fps)
+            assert ns_to_frame(boundary - 1, fps) == frame - 1
+            assert ns_to_frame(boundary, fps) == frame
+        }
+    }
+    for fps in [Fps(24u32), Fps(60u32), Fps(239u32)] {
+        for f in [1u64, 14u64, 479u64, 2_160_001u64] {
+            let t = frame_to_ns(f, fps)
+            assert ns_to_frame(t-1, fps) == f-1
+            assert ns_to_frame(t, fps) == f
+            assert ns_to_frame(t+1, fps) == f
+        }
+    }
+
+    let a = Span.new(ms(100), ms(400))
+    let b = Span.new(ms(250), ms(600))
+    assert a.duration_ns() == ms(300)
+    assert a.after(ms(50)) == ms(450)
+    assert a.early(ms(40)) == ms(60)
+    assert a.early(ms(200)) == 0
+    assert Span.not_before(ms(200), a) == ms(400)
+    assert Span.not_before(ms(500), a) == ms(500)
+    let j = Span.join(a, b)
+    assert j.start_ns == ms(100) && j.end_ns == ms(600)
+
+    let st = Stagger.new(ms(100), ms(50), 4u32)
+    assert st.at(0) == ms(100) && st.at(3) == ms(250)
+    let ss = st.span(ms(200))
+    assert ss.start_ns == ms(100) && ss.end_ns == ms(450)
+}
+
+test "time: ms, Stagger.at and ramp avoid overflow and underflow near u64.MAX" {
+    let max_ms = std.u64.MAX / NS_PER_MS
+    assert ms(0) == 0 && ms(max_ms) == max_ms * NS_PER_MS
+    assert ms(max_ms + 1) == std.u64.MAX && ms(std.u64.MAX) == std.u64.MAX
+
+    let st_zero = Stagger.new(std.u64.MAX, 0, 4u32)
+    assert st_zero.at(std.u64.MAX) == std.u64.MAX
+    let st_max = Stagger.new(std.u64.MAX - 20, 10, 4u32)
+    assert st_max.at(0) == std.u64.MAX - 20 && st_max.at(2) == std.u64.MAX && st_max.at(3) == std.u64.MAX
+    assert Stagger.new(1, std.u64.MAX, 4u32).at(0) == 1
+    assert Stagger.new(1, std.u64.MAX, 4u32).at(2) == std.u64.MAX
+
+    assert ramp(0, 0, 0) == 0.0 && ramp(1, 0, 0) == 1.0
+    assert ramp(std.u64.MAX, std.u64.MAX, std.u64.MAX) == 0.0
+    assert ramp(std.u64.MAX - 5, std.u64.MAX, 10) == 0.0
+    assert ramp(std.u64.MAX, std.u64.MAX - 10, 10) == 1.0
+    assert (ramp(std.u64.MAX, std.u64.MAX - 10, 100) - 0.1).abs() < 1.0e-6
+    let tiny = ramp(std.u64.MAX, std.u64.MAX - 10, std.u64.MAX)
+    assert std.f32.is_finite(tiny) && tiny >= 0.0 && tiny < 0.001
+}
+
+test "time: subsample_at_ns matches frame grid, centers sub-frame, and clamps at bounds" {
+    let deg = ShutterDeg(180u16)
+    for rate in [24u32, 30, 60, 120] {
+        let fps = Fps(rate)
+        for f in [0u64, 1, 7, 89] {
+            let base = frame_to_ns(f, fps)
+            for n in [1u8, 2, 3, 4, 8, 16] {
+                let sn = SubSamples(n)
+                for k in 0u8..n {
+                    assert subsample_at_ns(base, fps, k, sn, deg) == subsample_ns(f, fps, k, sn, deg)
+                }
+            }
+        }
+    }
+    let fps = Fps(60u32)
+    let sub = ms(106)
+    let s4 = SubSamples(4u8)
+    assert subsample_at_ns(sub, fps, 0u8, s4, deg) + subsample_at_ns(sub, fps, 3u8, s4, deg) == sub * 2
+    assert subsample_at_ns(sub, fps, 1u8, SubSamples(3u8), deg) == sub
+    assert subsample_at_ns(ms(1), fps, 0u8, s4, deg) == 0
+    assert subsample_at_ns(ms(1), fps, 3u8, s4, deg) > ms(1)
+    assert subsample_at_ns(std.u64.MAX, fps, 3u8, s4, deg) == std.u64.MAX
+    assert subsample_at_ns(std.u64.MAX, fps, 0u8, s4, deg) < std.u64.MAX
+}
+
+test "time: Span.after, Stagger.span, frame_to_ns and sec saturate near u64.MAX" {
+    let max = std.u64.MAX
+    assert Span.new(10, max - 5).after(0) == max - 5
+    assert Span.new(10, max - 5).after(5) == max
+    assert Span.new(10, max - 5).after(6) == max
+    assert Span.impulse(max).after(max) == max
+    assert Stagger.new(max - 20, 10, 0u32).span(100) == Span.impulse(max - 20)
+    assert Stagger.new(max - 20, 10, 4u32).span(0) == Span { start_ns: max - 20, end_ns: max }
+    assert Stagger.new(max - 20, 5, 3u32).span(15) == Span { start_ns: max - 20, end_ns: max }
+    assert Stagger.new(1, max, 3u32).span(1) == Span { start_ns: 1, end_ns: max }
+    let fps = Fps(60u32)
+    let top_f = ns_to_frame(max, fps)
+    assert frame_to_ns(top_f, fps) <= max
+    assert frame_to_ns(top_f + 1, fps) == max && frame_to_ns(max, fps) == max
+    assert sec(-1.0) == 0 && sec(std.f64.NAN) == 0 && sec(std.f64.INFINITY) == max && sec(1.0e20) == max
+}

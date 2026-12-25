@@ -1,0 +1,322 @@
+/// Loader for scanned CC0 PBR texture packs (Polyhaven / AmbientCG layout)
+/// stored under gitignored `assets/materials/<slug>/`.
+///
+/// Reads optional `pack.toml` (`tile_m`, `tile_x_m`, `tile_y_m`, `height_scale_m`,
+/// `normal_convention = "gl"|"dx"`) and conventional map files, preferring
+/// lossless `.bm16` tiles for `normal` and `height` over embedded PNG/JPEG.
+/// Physical dimensions stay in metres on `PbrSwatch3D`; pass `unit_scale_m`
+/// again to `PbrSwatch3D.apply` and `PbrSwatch3D.project_m` when binding.
+namespace bloodshot
+
+@derive(Copy)
+priv struct PackMeta {
+    width_m: f32 = 1.0
+    height_m: f32 = 1.0
+    height_scale_m: f32 = 0.0
+    flip_normal_y: bool = false
+    normal_conv_set: bool = false
+}
+
+priv fn valid_pack_slug(slug: str) -> bool {
+    if slug.len() == 0 || slug.len() > 128 || slug.byte(0) == '.' || slug.contains("..") {
+        return false
+    }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn strip_toml_comment(raw: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '"' && !in_sq { in_dq = !in_dq }
+        else if b == '\'' && !in_dq { in_sq = !in_sq }
+        else if b == '#' && !in_sq && !in_dq { return raw[0..i].trim().clone() }
+    }
+    raw.trim().clone()
+}
+
+priv fn unquote_toml(raw: str) -> str fails { Error } {
+    let s = raw.trim().clone()
+    if s.len() >= 2 && ((s.byte(0) == '"' && s.byte(s.len() - 1) == '"') ||
+                        (s.byte(0) == '\'' && s.byte(s.len() - 1) == '\'')) {
+        return s[1..(s.len() - 1)].clone()
+    }
+    fail err(ErrorKind.Verify, "pack.toml: expected quoted string, got '$raw'")
+}
+
+priv fn parse_pack_f32(raw: str, key: str, allow_zero: bool) -> f32 fails { Error } {
+    let s = raw.trim().clone()
+    let v = try { std.num.parse_f64(s)? } catch {
+        _ => fail err(ErrorKind.Verify, "pack.toml: invalid float for '$key': '$raw'")
+    }
+    let f = v.to_f32()
+    if !std.f64.is_finite(v) || !std.f32.is_finite(f) || v < 0.0 || (!allow_zero && f <= 0.0f32) {
+        fail err(ErrorKind.Verify, "pack.toml: out-of-range float for '$key': '$raw'")
+    }
+    f
+}
+
+priv fn parse_pack_toml(text: str) -> PackMeta fails { Error } {
+    let meta = PackMeta {}
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = strip_toml_comment(lines[i])
+        if line.len() == 0 || line.byte(0) == '[' { continue }
+        let eq = try { line.find("=")? } catch {
+            std.NotFound { .. } => fail err(ErrorKind.Verify, "pack.toml: expected key = value on line ${i + 1}")
+        }
+        let key = line[0..eq].trim().clone()
+        let val = line[(eq + 1)..line.len()].trim().clone()
+        if key == "tile_m" {
+            let t = parse_pack_f32(val, key, false)?
+            meta.width_m = t
+            meta.height_m = t
+        } else if key == "tile_x_m" {
+            meta.width_m = parse_pack_f32(val, key, false)?
+        } else if key == "tile_y_m" {
+            meta.height_m = parse_pack_f32(val, key, false)?
+        } else if key == "height_scale_m" {
+            meta.height_scale_m = parse_pack_f32(val, key, true)?
+        } else if key == "normal_convention" {
+            let conv = unquote_toml(val)?
+            if conv == "gl" || conv == "GL" {
+                meta.flip_normal_y = false
+                meta.normal_conv_set = true
+            } else if conv == "dx" || conv == "DX" {
+                meta.flip_normal_y = true
+                meta.normal_conv_set = true
+            } else {
+                fail err(ErrorKind.Verify, "pack.toml: normal_convention must be \"gl\" or \"dx\", got \"$conv\"")
+            }
+        }
+    }
+    meta
+}
+
+priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .None }
+            fail err(ErrorKind.Io, "material pack: cannot read '$path'")
+        }
+    }
+}
+
+priv fn load_first_encoded(mut g: Geometry3D, dir: str, names: [str]) -> Map3D needs { std.sys.Fs } fails { Error } {
+    for i in 0..names.len() {
+        let p = std.path.join(dir, names[i])
+        if read_optional_bytes(p)? is .Some(bytes) {
+            return g.encoded_image(bytes.view_of())?
+        }
+    }
+    Map3D {}
+}
+
+priv fn pack_hint_name(dir: str) -> str {
+    let end = dir.len()
+    while end > 0 && (dir.byte(end - 1) == '/' || dir.byte(end - 1) == '\\') { end -= 1 }
+    if end == 0 { return "<slug>" }
+    let start = end
+    while start > 0 && dir.byte(start - 1) != '/' && dir.byte(start - 1) != '\\' { start -= 1 }
+    dir[start..end].clone()
+}
+
+priv fn load_pack_inner(
+    mut g: Geometry3D, dir: str, hint: str, unit_scale_m: f32,
+) -> PbrSwatch3D needs { std.sys.Fs } fails { Error } {
+    if unit_scale_m <= 0.0 || !std.f32.is_finite(unit_scale_m) {
+        fail err(ErrorKind.Verify, "material pack: unit_scale_m must be finite and positive")
+    }
+    let _ = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail err(ErrorKind.Io, "material pack '$hint' not found at '$dir'; run: blood run tools.fetch_materials.main -- $hint")
+            }
+            fail err(ErrorKind.Io, "material pack: cannot open '$dir'")
+        }
+    }
+    let toml_path = std.path.join(dir, "pack.toml")
+    let meta = if std.sys.Fs.exists(toml_path) ?? false {
+        let text = try { std.sys.Fs.read_text(toml_path)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "material pack: cannot read '$toml_path'")
+            std.Malformed { .. } => fail err(ErrorKind.Verify, "material pack: '$toml_path' is not valid UTF-8")
+        }
+        parse_pack_toml(text)?
+    } else {
+        PackMeta {}
+    }
+    let saved_len = g.maps.len()
+    let saved_cnt = g.map_count
+    try {
+        let sw = PbrSwatch3D {
+            width_m: meta.width_m
+            height_m: meta.height_m
+            height_scale_m: meta.height_scale_m
+            flip_normal_y: meta.flip_normal_y
+        }
+        sw.albedo = load_first_encoded(mut g, dir, ["albedo.png", "albedo.jpg", "albedo.jpeg"])?
+        if read_optional_bytes(std.path.join(dir, "normal.bm16"))? is .Some(n16) {
+            sw.normal = add_bm16_normal(mut g, n16.view_of(), meta.flip_normal_y)?
+            sw.flip_normal_y = false
+        } else {
+            let n_gl = load_first_encoded(
+                mut g, dir, ["normal.png", "normal.jpg", "normal.jpeg", "nor_gl.png", "nor_gl.jpg", "nor_gl.jpeg"],
+            )?
+            if n_gl.index != 0u32 {
+                sw.normal = n_gl
+            } else {
+                let n_dx = load_first_encoded(mut g, dir, ["nor_dx.png", "nor_dx.jpg", "nor_dx.jpeg"])?
+                if n_dx.index != 0u32 {
+                    sw.normal = n_dx
+                    if !meta.normal_conv_set { sw.flip_normal_y = true }
+                }
+            }
+        }
+        sw.roughness = load_first_encoded(mut g, dir, ["roughness.png", "roughness.jpg", "roughness.jpeg"])?
+        sw.metallic = load_first_encoded(mut g, dir, ["metallic.png", "metallic.jpg", "metallic.jpeg"])?
+        sw.ao = load_first_encoded(mut g, dir, ["ao.png", "ao.jpg", "ao.jpeg"])?
+        if read_optional_bytes(std.path.join(dir, "height.bm16"))? is .Some(h16) {
+            sw.height = add_bm16_height(mut g, h16.view_of())?
+        } else {
+            sw.height = load_first_encoded(mut g, dir, ["height.png", "height.jpg", "height.jpeg"])?
+        }
+        sw.coat_roughness = load_first_encoded(mut g, dir, ["coat_roughness.png", "coat_roughness.jpg", "coat_roughness.jpeg"])?
+        if sw.albedo.index == 0u32 && sw.normal.index == 0u32 && sw.roughness.index == 0u32 &&
+           sw.metallic.index == 0u32 && sw.ao.index == 0u32 && sw.height.index == 0u32 &&
+           sw.coat_roughness.index == 0u32 {
+            fail err(
+                ErrorKind.Io,
+                "material pack '$hint' at '$dir' has no PBR texture maps; run: blood run tools.fetch_materials.main -- $hint",
+            )
+        }
+        sw
+    } catch {
+        e => {
+            g.maps.truncate(saved_len)
+            g.map_count = saved_cnt
+            fail e
+        }
+    }
+}
+
+/// Loads a downloaded CC0 PBR material pack from `assets/materials/<slug>/`.
+/// Rejects path traversal in `slug` and reports `tools.fetch_materials.main`
+/// when the pack is absent.
+pub fn load_pbr_pack(mut g: Geometry3D, slug: str, unit_scale_m: f32) -> PbrSwatch3D needs { std.sys.Fs } fails { Error } {
+    if !valid_pack_slug(slug) {
+        fail err(ErrorKind.Verify, "material pack: invalid slug '$slug'")
+    }
+    load_pack_inner(mut g, "assets/materials/$slug", slug, unit_scale_m)?
+}
+
+/// Loads a PBR material pack from an arbitrary directory `dir` (useful for
+/// hermetic tests under `target/`).
+pub fn load_pbr_pack_from_dir(mut g: Geometry3D, dir: str, unit_scale_m: f32) -> PbrSwatch3D needs { std.sys.Fs } fails { Error } {
+    load_pack_inner(mut g, dir, pack_hint_name(dir), unit_scale_m)?
+}
+
+test "bloodshot.material_pack: loads synthetic pack, handles bm16 DX flip, rejects traversal and missing" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/test-mat-pack"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Fs.make_dir_all(dir)?
+
+        let png = std.bytes.Bytes.new()
+        let row: [u8; 5] = [0u8, 200u8, 120u8, 80u8, 255u8]
+        glbe_append_png_filtered(mut png, 1u32, 1u32, row)
+        std.sys.Fs.write(
+            "$dir/pack.toml",
+            b"# scanned oak\ntile_m = 0.5\nheight_scale_m = 0.012 # metres\nnormal_convention = \"dx\"\nunknown_key = 42\n",
+        )?
+        std.sys.Fs.write_atomic("$dir/albedo.png", png.view_of())?
+        std.sys.Fs.write_atomic("$dir/normal.png", png.view_of())?
+        std.sys.Fs.write_atomic("$dir/roughness.png", png.view_of())?
+        std.sys.Fs.write_atomic("$dir/ao.png", png.view_of())?
+        std.sys.Fs.write_atomic("$dir/coat_roughness.png", png.view_of())?
+        let hbuf = std.bytes.Bytes.new()
+        hbuf.push_bytes(b"BM16")
+        for _ in 0..4 { hbuf.push_u32_le(1u32) }
+        hbuf.push_u16_le(32_768u16)
+        std.sys.Fs.write_atomic("$dir/height.bm16", hbuf.view_of())?
+
+        let g = Geometry3D {}
+        let sw = load_pbr_pack_from_dir(mut g, dir, 0.01f32)?
+        assert g.map_count == 6u32
+        assert sw.albedo.index > 0u32 && sw.normal.index > 0u32 && sw.roughness.index > 0u32
+        assert sw.ao.index > 0u32 && sw.height.index > 0u32 && sw.coat_roughness.index > 0u32
+        assert sw.metallic.index == 0u32
+        assert std.f32.abs(sw.width_m - 0.5f32) < 1.0e-6 && std.f32.abs(sw.height_m - 0.5f32) < 1.0e-6
+        assert std.f32.abs(sw.height_scale_m - 0.012f32) < 1.0e-6 && sw.flip_normal_y
+
+        // Adding normal.bm16 takes precedence and flips 16-bit G on load.
+        let nbuf = std.bytes.Bytes.new()
+        nbuf.push_bytes(b"BM16")
+        for _ in 0..3 { nbuf.push_u32_le(1u32) }
+        nbuf.push_u32_le(4u32)
+        nbuf.push_u16_le(32_768u16)
+        nbuf.push_u16_le(1000u16)
+        nbuf.push_u16_le(65_535u16)
+        nbuf.push_u16_le(65_535u16)
+        std.sys.Fs.write_atomic("$dir/normal.bm16", nbuf.view_of())?
+        let g2 = Geometry3D {}
+        let sw2 = load_pbr_pack_from_dir(mut g2, dir, 1.0f32)?
+        assert !sw2.flip_normal_y
+        let recs = glbe_scan_maps(g2.maps.view_of())?
+        let nrec = recs[sw2.normal.index.to_u64() - 1]
+        assert nrec.kind == GLBE_MAP_NORM16 && (g2.maps[nrec.word_off] >> 16u32) == (65_535u32 - 1000u32)
+
+        // Invalid map rolls back Geometry3D.
+        std.sys.Fs.write("$dir/metallic.png", b"not-a-png-file")?
+        let before_len = g2.maps.len()
+        let before_cnt = g2.map_count
+        let bad_io = try { let _ = load_pbr_pack_from_dir(mut g2, dir, 1.0f32)?; false } catch {
+            Error { kind: ErrorKind.Io, .. } => true
+            Error { .. } => false
+        }
+        assert bad_io
+        assert g2.maps.len() == before_len && g2.map_count == before_cnt
+
+        // Traversal slugs rejected.
+        for bad_slug in ["", ".", "..", "../etc", "a/b", "a\\b", ".hidden", "foo..bar"] {
+            let bad_verify = try { let _ = load_pbr_pack(mut g2, bad_slug, 1.0f32)?; false } catch {
+                Error { kind: ErrorKind.Verify, .. } => true
+                Error { .. } => false
+            }
+            assert bad_verify
+        }
+        // Missing pack points to tools.fetch_materials.main.
+        let msg = try { let _ = load_pbr_pack(mut g2, "nonexistent_pack_xyz_123", 1.0f32)?; "" } catch {
+            Error { detail, .. } => detail.clone()
+        }
+        assert msg.contains("tools.fetch_materials.main") && msg.contains("nonexistent_pack_xyz_123")
+    }
+}
+
+test "bloodshot.material_pack: parse_pack_f32 rejects f32 overflow and underflow-to-zero" {
+    for bad in ["1e40", "3.5e38", "1e-46", "1e-300", "0.0", "-1e-50", "-0.5", "nan", "inf"] {
+        let refused = try { let _ = parse_pack_f32(bad, "tile_m", false)?; false } catch {
+            Error { kind: ErrorKind.Verify, .. } => true
+            Error { .. } => false
+        }
+        assert refused
+    }
+    for bad_z in ["1e40", "-1e-50", "-0.1", "nan", "inf"] {
+        let refused = try { let _ = parse_pack_f32(bad_z, "height_scale_m", true)?; false } catch {
+            Error { kind: ErrorKind.Verify, .. } => true
+            Error { .. } => false
+        }
+        assert refused
+    }
+    assert parse_pack_f32("1e-46", "height_scale_m", true)? == 0.0f32
+    assert parse_pack_f32("0.0", "height_scale_m", true)? == 0.0f32
+    assert parse_pack_f32("1e-45", "tile_m", false)? > 0.0f32
+    assert parse_pack_f32("3.4e38", "tile_m", false)? > 0.0f32
+}

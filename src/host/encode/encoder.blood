@@ -1,0 +1,495 @@
+/// Linear streaming video encoders (`Ffmpeg` via native linear `std.sys.PipeChild` + macOS
+/// hardware VideoToolbox `AVAssetWriter`) with compile-time resource linearity (`EncoderGuard`),
+/// headless non-Aqua fallback to `Ffmpeg`, and atomic `.tmp` rename.
+namespace bloodshot
+
+/// Private linear token preventing an `Encoder` from ever being dropped without `close` or `abort`.
+priv linear struct EncoderGuard {}
+
+priv fn EncoderGuard.open() -> EncoderGuard { EncoderGuard {} }
+
+priv fn EncoderGuard.close(move g: EncoderGuard) { let EncoderGuard {} = g }
+
+/// Flag OR-ed into `codec_id` for `Backend.Auto`: requires an active macOS Aqua console GUI session.
+priv const AV_CODEC_AUTO_GUI: u64 = 64u64
+/// Require a hardware encoder with a writable speed preference (BM_AV_CODEC_DRAFT).
+priv const AV_CODEC_DRAFT: u64 = 128u64
+/// Take the float canvas's own rounding, 10-bit for HEVC (BM_AV_CODEC_DEEP).
+priv const AV_CODEC_DEEP: u64 = 256u64
+/// Write a piece (BM_AV_CODEC_PIECE).
+priv const AV_CODEC_PIECE: u64 = 512u64
+priv const AV_CAPTURE_RGB48: u64 = 3u64
+priv const AV_CAPTURE_YUV420P: u64 = 4u64
+
+/// Supported video output formats.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    /// H.264 yuv420p +faststart (default, universal playback).
+    Mp4H264
+    /// H.265 / HEVC hvc1: 10-bit from a Metal project frame through `AvFoundation`, else yuv420p.
+    Mp4Hevc
+    /// 10-bit HEVC (libx265 yuv420p10le, hvc1) for banding-free gradients.
+    Mp4Hevc10
+    /// 10-bit AV1 (libsvtav1 yuv420p10le) with optional film grain synthesis.
+    Mp4Av1
+    /// 10-bit Apple ProRes 4444 MOV (supports alpha channel).
+    MovProRes4444
+    /// Lossless opaque RGB and PCM for delivering several formats from one pass.
+    MovLosslessRgb
+    /// VP9 WebM (yuva420p when transparent).
+    WebmVp9
+    /// Single-pass palettegen/paletteuse dithered GIF.
+    Gif
+    /// Full-range 16-bit Rec.709 RGB, lossless PNG samples and PCM in MOV (Metal).
+    MovLosslessRgb16
+}
+
+/// Output encoder backend selection.
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    /// AvFoundation on macOS Aqua sessions for MP4/MOV (0-dep hardware Media Engine), else Ffmpeg.
+    Auto
+    /// Raw BGRA or RGB48LE on the `ffmpeg` stdin pipe via `std.sys.PipeChild`.
+    Ffmpeg
+    /// macOS native VideoToolbox `AVAssetWriter`.
+    AvFoundation
+    /// Linux hardware encoding via the ffmpeg pipe.
+    Vaapi
+    /// Windows hardware encoding via FFmpeg, selected explicitly.
+    Nvenc
+    MediaFoundation
+}
+
+/// Render and encoding options.
+@derive(Copy)
+pub struct RenderOptions {
+    pub format: Format = Format.Mp4H264
+    pub backend: Backend = Backend.Auto
+    pub crf: u8 = 17u8
+    /// Matched high-quality H.264 rolls for a stream-copy conform.
+    /// Preserves the scene's aperture, frame rate and shutter.
+    pub print_roll: bool = false
+    /// Native H.264/HEVC average video rate in decimal kbps. Zero keeps quality mode.
+    pub video_bitrate_kbps: u32 = 0u32
+    /// The most frames from one keyframe to the next, H.264, HEVC or AV1. Zero leaves it to the encoder.
+    pub keyframe_interval: u32 = 0u32
+    pub transparent: bool = false
+    /// True when the capture caller has unassociated RGB for the FFmpeg pipe.
+    pub straight_input: bool = false
+    pub verify_before_render: bool = true
+    pub check_lufs: bool = true
+    pub audio_skip_ns: u64 = 0
+    /// Exact video duration in ns: bounds both audio muxers (0 = unknown at open).
+    pub video_dur_ns: u64 = 0
+    /// AAC/Opus audio bitrate in kbps (default 256k for clean broadcast/X delivery).
+    pub audio_bitrate_kbps: u32 = 256u32
+    /// Emit periodic frame progress (`frame/total`, fps, elapsed) on stderr during render.
+    pub log_progress: bool = false
+    /// Emit a SHA-256 receipt of each encoder input frame. Opt-in CPU readback.
+    pub frame_hashes: bool = false
+    /// Prioritize encoding speed over quality. Requires native hardware H.264 or HEVC;
+    /// even Backend.Auto must fail rather than fall back to a different encoder.
+    pub draft: bool = false
+    /// A short silent run of H.264 or HEVC as fragmented MP4 that starts on a keyframe, so a web page
+    /// can append it to a playing video. Native hardware only.
+    pub piece: bool = false
+    /// SVT-AV1 film grain synthesis level (0 = off, 1..=50); Mp4Av1 only.
+    pub film_grain: u8 = 0u8
+}
+
+pub fn RenderOptions.validate_video_bitrate(options: RenderOptions) fails { Error } {
+    let rate = options.video_bitrate_kbps
+    if rate == 0u32 { return }
+    if rate < 100u32 || rate > 500_000u32 {
+        fail err(ErrorKind.Encode, "video_bitrate_kbps must be 0 or 100..500000")
+    }
+    if options.draft || options.transparent || options.backend is Backend.Ffmpeg || !(options.format is Format.Mp4H264 | Format.Mp4Hevc) {
+        fail err(ErrorKind.Encode, "video_bitrate_kbps requires opaque hardware H.264 or HEVC without draft")
+    }
+}
+
+/// Infers `Format` from an output file path extension (defaulting to `Mp4H264`).
+pub fn format_from_path(path: str) -> Format {
+    if path.ends_with(".rgb16.mov") {
+        Format.MovLosslessRgb16
+    } else if path.ends_with(".rgb.mov") {
+        Format.MovLosslessRgb
+    } else if path.ends_with(".mov") || path.ends_with(".MOV") {
+        Format.MovProRes4444
+    } else if path.ends_with(".webm") || path.ends_with(".WEBM") {
+        Format.WebmVp9
+    } else if path.ends_with(".gif") || path.ends_with(".GIF") {
+        Format.Gif
+    } else if path.ends_with(".10bit.mp4") || path.ends_with(".hevc10.mp4") {
+        Format.Mp4Hevc10
+    } else if path.ends_with(".av1.mp4") {
+        Format.Mp4Av1
+    } else if path.ends_with(".hevc.mp4") || path.ends_with(".h265.mp4") {
+        Format.Mp4Hevc
+    } else {
+        Format.Mp4H264
+    }
+}
+
+priv fn is_wav_path(path: str) -> bool {
+    path.ends_with(".wav") || path.ends_with(".WAV")
+}
+
+priv enum EncoderSink {
+    AvWriter { handle: u64 }
+    FfmpegPipe { child: std.sys.PipeChild }
+}
+
+priv fn wide_capture(fmt: Format) -> bool {
+    std.os.target_os() == 1u8 && (fmt is Format.Mp4Hevc10 | Format.Mp4Av1 | Format.MovLosslessRgb16)
+}
+
+/// True when the FFmpeg pipe can take Metal-converted BT.709 limited-range planar YUV420P directly.
+/// Odd dimensions, alpha, 10-bit/RGB formats, float canvases, `frame_hashes`, and non-macOS or
+/// hardware-pipe backends keep the existing BGRA/RGB48 path.
+priv fn yuv420_capture(spec: CanvasSpec, opts: RenderOptions) -> bool {
+    std.os.target_os() == 1u8
+        && !spec.deep
+        && !opts.transparent
+        && !opts.frame_hashes
+        && (spec.width_px.to_u64() & 1u64) == 0u64
+        && (spec.height_px.to_u64() & 1u64) == 0u64
+        && (opts.format is Format.Mp4H264 | Format.Mp4Hevc)
+        && !(opts.backend is Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation)
+}
+
+/// Structurally linear streaming video encoder.
+/// Dropping an `Encoder` without calling `close(move enc)` or `abort(move enc)` is a compile error!
+pub struct Encoder {
+    priv guard: EncoderGuard
+    priv sink: EncoderSink
+    priv av_handle: u64
+    priv raw_buf: Vec<u8> = []
+    priv raw_yuv: bool = false
+    /// The pixel layout `frame_hashes` cover.
+    priv pixels: str = "bgra8"
+    priv temp_audio_path: str
+    pub output_path: str
+    pub temp_path: str
+    pub frame_bytes: u64
+    pub frames_written: u64
+}
+
+priv fn temp_path_for(path: str, fmt: Format) -> str {
+    let ext = match fmt {
+        Format.Mp4H264 | Format.Mp4Hevc | Format.Mp4Hevc10 | Format.Mp4Av1 => ".mp4"
+        Format.MovProRes4444 | Format.MovLosslessRgb | Format.MovLosslessRgb16 => ".mov"
+        Format.WebmVp9 => ".webm"
+        Format.Gif => ".gif"
+    }
+    "$path.bloodshot-tmp$ext"
+}
+
+/// Pre-mixes multiple (or offset/gain-adjusted) WAV `AudioClip`s into a single stereo 16-bit WAV
+/// for `AVAssetWriter`. Returns `false` if any clip cannot be decoded as WAV.
+priv fn mix_wav_clips_for_av(audio: [AudioClip], temp_wav: str) -> bool needs { std.sys.Fs } {
+    try {
+        let mixed = mix_delivery(audio, .None)?
+        write_wav_i16(temp_wav, mixed)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+}
+
+priv fn pick_use_av(opts: RenderOptions) -> bool {
+    let av_ok = opts.format is Format.Mp4H264 | Format.Mp4Hevc | Format.MovProRes4444
+    match opts.backend {
+        Backend.AvFoundation => av_ok
+        Backend.Ffmpeg => false
+        Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation => false
+        Backend.Auto => std.os.target_os() == 1u8 && av_ok && (!opts.transparent || (opts.format is Format.MovProRes4444))
+    }
+}
+
+/// Opens a linear streaming encoder writing to a temporary sibling file and atomically renaming
+/// to `path` on `Encoder.close`. Under `Backend.Auto`, headless non-Aqua sessions and non-WAV
+/// audio fall back to `Backend.Ffmpeg` unless draft or a target bitrate requires hardware.
+pub fn Encoder.open(
+    path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    options: RenderOptions,
+) -> Encoder needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    if path.len == 0 {
+        fail err(ErrorKind.Encode, "empty output path")
+    }
+    if options.format is Format.MovLosslessRgb16 && !wide_capture(options.format) {
+        fail err(ErrorKind.Encode, "RGB16 capture requires Metal")
+    }
+
+    if (options.backend is Backend.Nvenc | Backend.MediaFoundation) &&
+        (std.os.target_os() != 2u8 || options.transparent || !(options.format is Format.Mp4H264 | Format.Mp4Hevc)) {
+        fail err(ErrorKind.Encode, "nvenc and mf require opaque H.264 or HEVC on Windows")
+    }
+    if options.backend is Backend.Vaapi &&
+        (std.os.target_os() != 0u8 || options.transparent || !(options.format is Format.Mp4H264 | Format.Mp4Hevc)) {
+        fail err(ErrorKind.Encode, "vaapi requires opaque H.264 or HEVC on Linux")
+    }
+    options.validate_video_bitrate()?
+    if options.print_roll && (options.draft || options.transparent || options.video_bitrate_kbps>0u32 ||
+        !(options.format is Format.Mp4H264) || !(options.backend is Backend.Auto | Backend.Ffmpeg)) {
+        fail err(ErrorKind.Encode, "print requires opaque H.264 through FFmpeg")
+    }
+    if options.draft && (options.transparent || !(options.format is Format.Mp4H264 | Format.Mp4Hevc)) {
+        fail err(ErrorKind.Encode, "draft requires opaque hardware H.264 or HEVC")
+    }
+    if options.piece && (audio.len > 0 || !(options.backend is Backend.AvFoundation) || !(options.format is Format.Mp4H264 | Format.Mp4Hevc)) {
+        fail err(ErrorKind.Encode, "a piece requires silent H.264 or HEVC through AvFoundation")
+    }
+    let tmp = temp_path_for(path, options.format)
+    let use_av = !options.print_roll && pick_use_av(options)
+    let temp_audio_path = ""
+    let av_audio_path = ""
+
+    if use_av && audio.len > 0 {
+        let needs_mix = audio.len > 1 || audio[0].start_ns > 0 || audio[0].gain_db.abs() > 0.005
+        if needs_mix {
+            let mix_path = "$tmp.mix.wav"
+            if mix_wav_clips_for_av(audio, mix_path) {
+                temp_audio_path = mix_path.clone()
+                av_audio_path = mix_path
+            } else if options.backend is Backend.Auto {
+                // Non-WAV multi-clip audio: transparently route to ffmpeg `amix`.
+                use_av = false
+            } else {
+                fail err(ErrorKind.Encode, "AVAssetWriter multi-clip/offset audio requires WAV inputs (use Backend.Ffmpeg or Backend.Auto)")
+            }
+        } else if (options.backend is Backend.Auto) && !is_wav_path(audio[0].path) {
+            // Avoid single-clip AVAssetReader XPC under Auto for non-WAV containers.
+            use_av = false
+        } else {
+            av_audio_path = audio[0].path.clone()
+        }
+    }
+
+    let require_av = options.draft || options.video_bitrate_kbps != 0u32
+    if require_av && !use_av && !(options.backend is Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation) {
+        let reason = if options.draft { "draft" } else { "video_bitrate_kbps" }
+        fail err(ErrorKind.Encode, "$reason requires VideoToolbox; FFmpeg and automatic fallback are unsupported")
+    }
+    if use_av {
+        let base_codec: u64 = match options.format {
+            Format.Mp4H264 => 0
+            Format.Mp4Hevc => 1
+            Format.MovProRes4444 => 2
+            _ => 0
+        }
+        let codec_id = base_codec | (if options.backend is Backend.Auto { AV_CODEC_AUTO_GUI } else { 0u64 })
+            | (if options.draft { AV_CODEC_DRAFT } else { 0u64 }) | (if spec.deep { AV_CODEC_DEEP } else { 0u64 })
+            | (if options.piece { AV_CODEC_PIECE } else { 0u64 })
+        let pb = ui.engine.shell_bytes(tmp)
+        let ab = if av_audio_path.len > 0 { ui.engine.shell_bytes(av_audio_path) } else { std.bytes.Bytes.with_capacity(0) }
+        let h = Host.av_open_with_bitrate(
+            pb.view_of(),
+            spec.width_px.to_u64(),
+            spec.height_px.to_u64(),
+            spec.fps.to_u64(),
+            codec_id,
+            if options.transparent { 1 } else { 0 },
+            options.crf.to_u64(),
+            options.video_bitrate_kbps,
+            options.keyframe_interval,
+            options.audio_skip_ns,
+            ab.view_of(),
+        )
+        if h != 0 {
+            if av_audio_path.len > 0 && options.video_dur_ns > 0 {
+                Host.av_set_audio_duration(h, options.video_dur_ns)
+            }
+            return Encoder {
+                guard: EncoderGuard.open()
+                sink: EncoderSink.AvWriter { handle: h }
+                av_handle: h
+                pixels: if !spec.deep { "bgra8" } else if base_codec == 0 { "nv12" } else if base_codec == 1 { "p010" } else { "ayuv64" }
+                temp_audio_path
+                output_path: path.clone()
+                temp_path: tmp
+                frame_bytes: spec.frame_bytes()
+                frames_written: 0
+            }
+        }
+        std.sys.Fs.remove(tmp) ?? ()
+        if temp_audio_path.len > 0 {
+            std.sys.Fs.remove(temp_audio_path) ?? ()
+            temp_audio_path = ""
+        }
+        if require_av || !(options.backend is Backend.Auto) {
+            fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed to open '$tmp'"))
+        }
+    }
+
+    let h = 0u64
+    let raw_yuv = false
+    if wide_capture(options.format) {
+        // FFmpeg owns the file and muxes audio. Metal supplies the graded samples.
+        h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_RGB48,0,0,0,[])
+        if h == 0 { fail err(ErrorKind.Encode, "failed to allocate RGB48 capture target") }
+    } else if yuv420_capture(spec, options) {
+        // Optional GPU BT.709 limited-range YUV420P capture; falls back to BGRA when unavailable.
+        h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_YUV420P,0,0,0,[])
+        raw_yuv = h != 0
+    }
+    let cmd = build_ffmpeg_cmd_for(tmp, spec, audio, options, raw_yuv)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            if h != 0 { let _ = Host.av_abort(h) }
+            fail err(ErrorKind.Encode, "failed to spawn ffmpeg PipeChild for '$tmp'")
+        }
+    }
+    let raw_len = if raw_yuv { spec.frame_bytes() / 4 * 3 / 2 } else if h != 0 { 64 + spec.frame_bytes() / 4 * 6 } else { 0 }
+    Encoder {
+        guard: EncoderGuard.open()
+        sink: EncoderSink.FfmpegPipe { child }
+        av_handle: h
+        raw_buf: Vec.filled(raw_len, 0u8)
+        raw_yuv
+        temp_audio_path: ""
+        output_path: path.clone()
+        temp_path: tmp
+        frame_bytes: spec.frame_bytes()
+        frames_written: 0
+    }
+}
+
+/// The canvas target: AVAssetWriter or a GPU-side FFmpeg capture (RGB48 / YUV420P). Zero selects BGRA readback.
+@budget(max_heap_allocs: 0)
+pub fn Encoder.native_av_handle(enc: Encoder) -> u64 { enc.av_handle }
+
+/// True when frames are piped to FFmpeg (including GPU-side RGB48 / YUV420P capture targets).
+@budget(max_heap_allocs: 0)
+priv fn encoder_is_ffmpeg(enc: Encoder) -> bool { enc.sink is EncoderSink.FfmpegPipe }
+
+/// Appends the just-completed canvas capture.
+pub fn Encoder.commit_captured(mut enc: Encoder) needs { std.sys.Process, Host } fails { Error } {
+    let h = enc.av_handle
+    if h == 0 { fail err(ErrorKind.Encode,"missing canvas capture target") }
+    if enc.raw_buf.len() > 0 { enc.write_input([],false)?; return }
+    if Host.av_commit_captured(h) == 0 {
+        fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed committing captured frame"))
+    }
+    enc.frames_written += 1
+}
+
+/// Repeat the exact samples retained by the last successful append.
+pub fn Encoder.repeat_last(mut enc: Encoder) needs { std.sys.Process, Host } fails { Error } {
+    let h = enc.av_handle
+    if h == 0 { fail err(ErrorKind.Encode,"missing canvas capture target") }
+    if enc.raw_buf.len() > 0 {
+        if enc.frames_written == 0 { fail err(ErrorKind.Encode,"no captured frame to repeat") }
+        enc.write_input([],true)?
+        return
+    }
+    if Host.av_repeat_last(h) == 0 {
+        fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed repeating previous frame"))
+    }
+    enc.frames_written += 1
+}
+
+/// Streams one tightly-packed `BGRA8` frame into the open encoder.
+pub fn Encoder.write_frame(mut enc: Encoder, bgra: [u8]) needs { std.sys.Process, Host } fails { Error } {
+    if bgra.len < enc.frame_bytes {
+        fail err(ErrorKind.Encode, "BGRA frame buffer too small")
+    }
+    enc.write_input(bgra,false)?
+}
+
+priv fn Encoder.write_input(mut enc: Encoder, bgra: [u8], reuse: bool) needs { std.sys.Process, Host } fails { Error } {
+    if enc.raw_yuv && !reuse {
+        if Host.av_read_captured(enc.av_handle, bgra, mut enc.raw_buf) == 0 {
+            fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "YUV420P capture failed"))
+        }
+    } else if enc.raw_buf.len() > 0 && !reuse {
+        // Request the complete receipt: SHA-256 followed by the exact RGB48 samples.
+        if Host.encoder_sha256(enc.av_handle,bgra,mut enc.raw_buf) == 0 {
+            fail err(ErrorKind.Encode,host_err_text(HostErrorChannel.Av,"RGB48 capture failed"))
+        }
+    }
+    let sink = move enc.sink
+    let write_err: Option<Error> = match sink {
+        EncoderSink.AvWriter { handle } => {
+            let err_opt: Option<Error> = if Host.av_write_frame(handle, bgra) == 0 {
+                .Some(err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed writing frame")))
+            } else {
+                .None
+            }
+            enc.sink = EncoderSink.AvWriter { handle }
+            err_opt
+        }
+        EncoderSink.FfmpegPipe { child } => {
+            let ch = move child
+            let err_opt: Option<Error> = try {
+                if enc.raw_yuv {
+                    ch.write_all(enc.raw_buf.view_of())?
+                } else if enc.raw_buf.len() > 0 {
+                    ch.write_all(enc.raw_buf.view_of()[64..enc.raw_buf.len()])?
+                } else {
+                    ch.write_all(bgra)?
+                }
+                .None
+            } catch {
+                std.sys.IoError { .. } => .Some(err(ErrorKind.Encode, "ffmpeg PipeChild write_all failed"))
+            }
+            enc.sink = EncoderSink.FfmpegPipe { child: move ch }
+            err_opt
+        }
+    }
+    if write_err is .Some(e) { fail e }
+    enc.frames_written += 1
+}
+
+/// Consumes `enc`, finalizes encoding, verifies clean exit, and atomically renames `temp_path -> output_path`.
+pub fn Encoder.close(move enc: Encoder) needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    if enc.raw_buf.len() > 0 { let _ = Host.av_finish(enc.av_handle) }
+    let Encoder { guard, sink, pixels: _, temp_audio_path, output_path, temp_path, frame_bytes: _, frames_written: _ } = move enc
+    EncoderGuard.close(move guard)
+    match move sink {
+        EncoderSink.AvWriter { handle } => {
+            if Host.av_finish(handle) == 0 {
+                std.sys.Fs.remove(temp_path) ?? ()
+                if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+                fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter finalization failed for '$output_path'"))
+            }
+        }
+        EncoderSink.FfmpegPipe { child } => {
+            let out = try { child.close()? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Fs.remove(temp_path) ?? ()
+                    if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+                    fail err(ErrorKind.Encode, "ffmpeg PipeChild close failed for '$output_path'")
+                }
+            }
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                std.sys.Fs.remove(temp_path) ?? ()
+                if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+                fail err(ErrorKind.Encode, "ffmpeg exited non-zero for '$output_path': ${out.stderr.trim()}")
+            }
+        }
+    }
+    if temp_audio_path.len > 0 {
+        std.sys.Fs.remove(temp_audio_path) ?? ()
+    }
+    try { std.sys.Fs.rename(temp_path, output_path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to rename '$temp_path' -> '$output_path'")
+    }
+}
+
+/// Consumes `enc`, cancels/kills the underlying encoder (`kill_tree`), and unlinks any partial output.
+pub fn Encoder.abort(move enc: Encoder) needs { std.sys.Fs, std.sys.Process, Host } {
+    if enc.raw_buf.len() > 0 { let _ = Host.av_abort(enc.av_handle) }
+    let Encoder { guard, sink, pixels: _, temp_audio_path, output_path: _, temp_path, frame_bytes: _, frames_written: _ } = move enc
+    EncoderGuard.close(move guard)
+    match move sink {
+        EncoderSink.AvWriter { handle } => { let _ = Host.av_abort(handle) }
+        EncoderSink.FfmpegPipe { child } => child.abort()
+    }
+    std.sys.Fs.remove(temp_path) ?? ()
+    if temp_audio_path.len > 0 {
+        std.sys.Fs.remove(temp_audio_path) ?? ()
+    }
+}

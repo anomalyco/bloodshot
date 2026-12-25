@@ -1,0 +1,209 @@
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct Vertex {
+    packed_float3 p, n;
+    float2 uv;
+};
+struct Object {
+    float4 x, y, z, origin, base, emit, medium, finish;
+    float4 optic, detail, maps, pbr, coat, film, closeX, closeY, closeZ, closeOrigin, cone, lamp, media, scatter;
+    float4 fuzz, surface, aux_maps, spec_tint;
+    float4 nx, ny, nz;
+    uint4 span, label;
+};
+static_assert(sizeof(Object) == 496, "Object ABI");
+struct Camera {
+    float4 eye, target, sky, quality, limits, tuning, dome, air, dust, env, reuse, closeEye, closeTarget, shutter, lattice, grid, temporal,
+    bank, aerosol, extent;
+};
+static_assert(sizeof(Camera) == 320, "Camera ABI");
+static_assert(__builtin_offsetof(Camera, target) == 16 && __builtin_offsetof(Camera, sky) == 32 &&
+              __builtin_offsetof(Camera, quality) == 48 && __builtin_offsetof(Camera, limits) == 64 &&
+              __builtin_offsetof(Camera, tuning) == 80 && __builtin_offsetof(Camera, dome) == 96 &&
+              __builtin_offsetof(Camera, air) == 112 && __builtin_offsetof(Camera, dust) == 128 &&
+              __builtin_offsetof(Camera, env) == 144 && __builtin_offsetof(Camera, reuse) == 160 &&
+              __builtin_offsetof(Camera, closeEye) == 176 && __builtin_offsetof(Camera, closeTarget) == 192 &&
+              __builtin_offsetof(Camera, shutter) == 208 && __builtin_offsetof(Camera, lattice) == 224 &&
+              __builtin_offsetof(Camera, grid) == 240 && __builtin_offsetof(Camera, temporal) == 256 &&
+              __builtin_offsetof(Camera, bank) == 272 && __builtin_offsetof(Camera, aerosol) == 288 &&
+              __builtin_offsetof(Camera, extent) == 304, "Camera ABI offsets");
+struct Net { uint4 a,b,c; };
+// Active as well as inactive branches are constant in the trace PSO.
+// The control pipeline and non-trace entry points inspect the packet.
+bool temporal_filter(constant Camera &c) { return runtime_features ? c.temporal.y>0 : has_temporal; }
+bool spatial_filter(constant Camera &c) { return runtime_features ? c.quality.z>0 : has_filter; }
+bool split_glass(constant Camera &c) { return runtime_features ? c.shutter.z>0 : has_split; }
+bool probe_grid(constant Camera &c) { return runtime_features ? c.grid.w>0 : has_probes; }
+bool key_light(constant Camera &c) { return runtime_features ? c.tuning.w>0 : has_sun; }
+bool winsorize(constant Camera &c) { return runtime_features ? c.limits.x>0 : has_knee; }
+constant float pi = M_PI_F;
+
+float peak(float3 c) { return max(c.r,max(c.g,c.b)); }
+float lum(float3 c) { return dot(c,float3(.2126f,.7152f,.0722f)); }
+float sq(float x) { return x*x; }
+float pow5(float x) { return sq(sq(x))*x; }
+float mis(float p, float q) {
+    // Bit-level checks stay intact under MTLMathModeFast (unlike isfinite/NaN compares).
+    uint bp = as_type<uint>(p), bq = as_type<uint>(q);
+    if ((bp & 0x7fffffffu) > 0x7f800000u || (bq & 0x7fffffffu) > 0x7f800000u) return 0.f;
+    if (bp == 0x7f800000u) return bq == 0x7f800000u ? .5f : 1.f;
+    if (bq == 0x7f800000u || bp == 0u || bp >= 0x80000000u) return 0.f;
+    if (bq == 0u || bq >= 0x80000000u) return 1.f;
+    if (bp == bq) return .5f;
+    // Scale both operands by an exact power of two away from subnormals and FLT_MAX
+    // so MTLMathModeFast reciprocal divides cannot flush or overflow.
+    uint bm = max(bp, bq);
+    if (bm < 0x0c000000u) {
+        p = bp < 0x00800000u ? float(bp) * 0x1p-85f : p * 0x1p+64f;
+        q = bq < 0x00800000u ? float(bq) * 0x1p-85f : q * 0x1p+64f;
+    } else if (bm > 0x7d000000u) {
+        p *= 0x1p-64f;
+        q *= 0x1p-64f;
+    }
+    float r = bp > bq ? q / p : p / q;
+    float r2 = r * r;
+    return (bp > bq ? 1.f : r2) / (1.f + r2);
+}
+
+uint hash32(uint a) {
+    a ^= a>>16;
+    a *= 0x7feb352du;
+    a ^= a>>15;
+    a *= 0x846ca68bu;
+    return a^(a>>16);
+}
+float3 basis_x(float3 n) {
+    return normalize(cross(abs(n.y) < .999f ? float3(0,1,0) : float3(0,0,1),n));
+}
+// A surface tangent can switch poles. A crane shot must keep north up.
+float3 lens_right(float3 n) { float3 r=float3(n.z,0.f,-n.x);
+    return dot(r,r)>1e-12f ? normalize(r) : float3(1,0,0); }
+float2 polar(float angle) { return float2(cos(2*pi*angle),sin(2*pi*angle)); }
+
+float4 plasma_hash(uint4 k) {
+    k ^= k>>16;
+    k *= 0x7feb352du;
+    k ^= k>>15;
+    k *= 0x846ca68bu;
+    return float4(k>>8)*0x1p-24f;
+}
+float plasma_noise(float3 p) {
+    int3 i = int3(floor(p));
+    float3 f = fract(p);
+    f = f*f*(3-2*f);
+    uint4 k = uint4(0,1,379,380)+uint(i.x)+379u*uint(i.y)+104729u*uint(i.z);
+    float4 v = mix(plasma_hash(k),plasma_hash(k+104729u),f.z);
+    float2 u = mix(v.xz,v.yw,f.x);
+    return mix(u.x,u.y,f.y);
+}
+
+#if MOVING == 2
+#define WORLD_TAGS instancing,instance_motion,primitive_motion
+#elif MOVING
+#define WORLD_TAGS instancing,instance_motion
+#else
+#define WORLD_TAGS instancing
+#endif
+using Tree=acceleration_structure<WORLD_TAGS>;
+using Query=intersector<triangle_data,WORLD_TAGS>;
+auto intersect_ray(intersector<triangle_data,instancing> q,ray r,instance_acceleration_structure tree,uint mask,float) {
+    return q.intersect(r,tree,mask);
+}
+#if MOVING
+auto intersect_ray(Query q,ray r,Tree tree,uint mask,float time) {
+    return q.intersect(r,tree,mask,time);
+}
+#endif
+
+float2 pupil(float2 u, float blades, float turn) {
+    if (blades<3) return polar(u.x)*sqrt(u.y);
+    // Choose a fan triangle uniformly, then draw uniformly in its area.
+    float t=u.x*blades;
+    float a=floor(t)/blades+turn/360.f;
+    return mix(polar(a),polar(a+1/blades),fract(t))*sqrt(u.y);
+}
+struct Lens {
+    float3 eye, fwd, right, up;
+    float slope, focus, radius;
+};
+Lens lens_at(constant Camera &c, float time) {
+    float t=has_motion && c.closeEye.w>0 ? time : 0;
+    float4 e=mix(c.eye,c.closeEye,t), target=mix(c.target,c.closeTarget,t);
+    float3 diff=target.xyz-e.xyz;
+    if (dot(diff,diff)<=1e-20f) diff=c.target.xyz-c.eye.xyz;
+    float3 f=dot(diff,diff)>1e-20f ? normalize(diff) : float3(0,0,1), right=lens_right(-f);
+    float spin=c.bank.y-c.bank.x;
+    float a=(c.bank.x+t*(spin-360.f*rint(spin/360.f)))*.01745329252f;
+    right=cos(a)*right-sin(a)*cross(right,f);
+    if (t>0) {
+        float3 open_diff=c.target.xyz-c.eye.xyz;
+        float3 open_f=dot(open_diff,open_diff)>1e-20f ? normalize(open_diff) : float3(0,0,1);
+        if (max(abs(f.y),abs(open_f.y))>.997f) {
+            // Interpolate endpoint frames rather than crossing the zenith
+            // reference-axis change in the middle of a single shutter.
+            float3 close_diff=c.closeTarget.xyz-c.closeEye.xyz;
+            float3 first=-open_f, last=-(dot(close_diff,close_diff)>1e-20f ? normalize(close_diff) : open_f);
+            float3 r0=lens_right(first),r1=lens_right(last);
+            float2 a=c.bank.xy*.01745329252f;
+            float3 b=mix(cos(a.x)*r0+sin(a.x)*cross(r0,first),cos(a.y)*r1+sin(a.y)*cross(r1,last),t);
+            if (dot(b,b)>1e-9f) {
+                float3 proj=b-f*dot(b,f);
+                if (dot(proj,proj)>1e-12f) right=normalize(proj);
+            }
+        }
+    }
+    return Lens{e.xyz,f,right,cross(right,f),e.w,target.w,mix(c.sky.w,c.shutter.x,t)};
+}
+float3 film_axis(Lens l,float2 p,float2 size) {
+    float2 uv=(p-.5f*size)*float2(2,-2)*l.slope/size.y;
+    return l.fwd+l.right*uv.x+l.up*uv.y;
+}
+float uniform01(uint key) { return (float(hash32(key)>>9)+.5f)*0x1p-23f; }
+
+// Piecewise-constant sensor bands. Sample one wavelength within each band,
+// sharing the lens and path decisions across a triplet for primary glass.
+// Collapse RGB only at the first dispersive interface; later shells keep λ.
+float wavelength(uint band, float u) {
+    return band==0 ? .600f+.070f*u : band==1 ? .510f+.090f*u : .425f+.085f*u;
+}
+float hero_wavelength(uint band, uint seed) {
+    return wavelength(band,uniform01(seed));
+}
+float cauchy(float nd, float b, float lambda) {
+    return nd+b*(1/sq(lambda)-1/sq(.5876f));
+}
+struct MediumStack {
+    int id[4];
+    int n;
+};
+static inline int medium_top(thread const MediumStack &st) { return st.n>0 ? st.id[st.n-1] : -1; }
+static inline bool medium_has(thread const MediumStack &st, int obj) {
+    for (int i=st.n-1;i>=0;--i)
+        if (st.id[i]==obj) return true;
+    return false;
+}
+static inline void medium_push(thread MediumStack &st, int obj) {
+    if (medium_has(st,obj)) return;
+    if (st.n<4) st.id[st.n++]=obj;
+    else st.id[3]=obj;
+}
+static inline int medium_remove(thread MediumStack &st, int obj) {
+    for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj) {
+        for (int j=i;j+1<st.n;++j)
+            st.id[j]=st.id[j+1];
+        --st.n;
+        return medium_top(st);
+    }
+    return medium_top(st);
+}
+static inline int medium_after_remove(thread const MediumStack &st, int obj) {
+    for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj)
+        return i==st.n-1 ? (st.n>=2 ? st.id[st.n-2] : -1) : st.id[st.n-1];
+    return medium_top(st);
+}
+static inline float obj_ior(device const Object &o, bool disp, float lambda) {
+    return disp && o.optic.z>0 && lambda>0 ? cauchy(o.medium.w,o.optic.z,lambda) : o.medium.w;
+}

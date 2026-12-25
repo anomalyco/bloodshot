@@ -1,0 +1,604 @@
+/// Optional vector text beside a project's normal single-run generator. Shape once; signed
+/// project curves follow the generator's frame clock so trims and splits preserve the motion.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectGlyphSpec {
+    pub shape: str = "square"
+    pub basis: str = "characters"
+    pub start: f32 = 0.0
+    pub end: f32 = 1.0
+    pub curves: Vec<ProjectCurve>
+    pub rail: Option<ProjectPathSpec> = .None
+    pub progress: Option<Vec<ProjectTransformKey>> = .None
+    pub ink_clusters: Vec<u64> = []
+    pub join_prev: bool = false
+    pub join_next: bool = false
+}
+
+/// Measurement only: the full authored tracking range, including zero for animator-only titles.
+@derive(std.Json, Copy)
+pub struct ProjectGlyphRange {
+    pub min_em: f32
+    pub max_em: f32
+    @std.Json(omit_empty: true) pub cluster_ink: Option<bool> = .None
+}
+
+priv struct ProjectGlyphTrack {
+    arg: u64
+    keys: Vec<ProjectKnot>
+}
+
+pub struct ProjectGlyph {
+    priv layout: TextAnimatorLayout
+    priv probe: u64 = 0
+    priv selector: RangeSelector
+    priv rect: ui.Rect
+    priv align: f32
+    priv baseline: f32
+    priv rail: Option<TextRail> = .None
+    priv progress: Vec<ProjectKnot> = []
+    priv join_prev: bool = false
+    priv join_next: bool = false
+    priv args: [f32; 10]
+    priv tracks: Vec<ProjectGlyphTrack>
+}
+
+priv fn glyph_selector(spec: ProjectGlyphSpec) -> RangeSelector fails { Error } {
+    if !(spec.start >= 0.0 && spec.start < spec.end && spec.end <= 1.0) {
+        fail err(ErrorKind.Cli, "glyph.selector: expected 0 <= start < end <= 1")
+    }
+    let shape: RangeShape = match spec.shape {
+        "square" => .Square
+        "ramp_up" => .RampUp
+        "ramp_down" => .RampDown
+        "triangle" => .Triangle
+        "round" => .Round
+        "smooth" => .Smooth
+        _ => fail err(ErrorKind.Cli, "glyph.selector: unknown shape '${spec.shape}'")
+    }
+    let basis: RangeBasis = match spec.basis {
+        "characters" => .Characters
+        "characters_excluding_spaces" => .CharactersExcludingSpaces
+        "words" => .Words
+        _ => fail err(ErrorKind.Cli, "glyph.selector: unknown basis '${spec.basis}'")
+    }
+    RangeSelector { start: spec.start * 100.0, end: spec.end * 100.0, shape, basis }
+}
+
+priv fn glyph_control(name: str) -> (u64, f64, f64) fails { Error } {
+    match name {
+        "tracking_em" => (0, -1.0, 1.0)
+        "tx" => (1, -1_000_000.0, 1_000_000.0)
+        "ty" => (2, -1_000_000.0, 1_000_000.0)
+        "scale_x" => (3, -128.0, 128.0)
+        "scale_y" => (4, -128.0, 128.0)
+        "rotation" => (5, -360_000.0, 360_000.0)
+        "opacity" => (6, 0.0, 1.0)
+        "offset" => (7, -1.0, 1.0)
+        "amount" => (8, 0.0, 1.0)
+        "path_offset" => (9, -65536.0, 65536.0)
+        _ => fail err(ErrorKind.Timeline, "glyph: unknown curve '$name'")
+    }
+}
+
+/// Match the signed gap accumulation in animator_pose. Both caret edges matter for
+/// right-to-left runs; counting bytes or adding a gap after the last glyph drifts.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn glyph_span(layout: TextAnimatorLayout, em: f32) -> (f32, f32) {
+    let gap = em * layout.style.size_pt
+    let shift: f32 = 0.0
+    let left = layout.clusters[0].x
+    let right = left
+    for c in layout.clusters {
+        let x = c.x + shift
+        left = std.f32.min(left, x)
+        right = std.f32.max(right, x + c.advance)
+        shift += if c.rtl { 0.0 - gap } else { gap }
+    }
+    (left, right - left)
+}
+
+priv fn project_glyph_layout(g: ProjectGenerator) -> TextAnimatorLayout needs { TextHost } fails { Error } {
+    if g.kind != "text" || g.text.len == 0 || g.text.len > 2048 || !(g.size >= 6.0 && g.size <= 1024.0)
+        || !(g.alpha >= 0.0 && g.alpha <= 1.0) {
+        fail err(ErrorKind.Cli, "glyph: expected a text generator, 1..2048 UTF-8 bytes, size 6..1024 and alpha 0..1")
+    }
+    let .Some(face) = project_font_face(g) else { fail err(ErrorKind.Cli, "glyph: unknown face '${g.face}'") }
+    let style = TypeStyle.new(g.size, face, ui.Color.from_rgb(g.rgb, g.alpha))
+    let metrics = SfText { ascent: 0.0 }
+    let layout = metrics.animator_layout(g.text, style) catch {
+        reason => fail err(ErrorKind.Cli, "glyph: cannot shape text ($reason)")
+    }
+    // Keep the ordinary shaping scratch small. Only projects have the larger layer upload.
+    if layout.draw_error == .Some(TextAnimatorError.TriangleBudget) {
+        layout = metrics.animator_layout_bounded(g.text, style, TEXT_MESH_MAX_TRIS) catch {
+            reason => fail err(ErrorKind.Cli, "glyph: cannot shape text ($reason)")
+        }
+    }
+    if layout.draw_error is .Some(reason) {
+        if reason == TextAnimatorError.TriangleBudget {
+            fail err(ErrorKind.Cli, "glyph: title exceeds $TEXT_MESH_MAX_TRIS triangles (TriangleBudget)")
+        }
+        fail err(ErrorKind.Cli, "glyph: text requires vector outlines ($reason)")
+    }
+    if layout.lines != 1 || layout.clusters.len() == 0 || layout.triangles.len() == 0 {
+        fail err(ErrorKind.Cli, "glyph: expected one line with drawable outlines")
+    }
+    layout
+}
+
+priv fn glyph_alignment(align: str) -> f32 fails { Error } {
+    match align {
+        "left" => 0.0
+        "center" => 0.5
+        "right" => 1.0
+        _ => fail err(ErrorKind.Cli, "glyph: unknown align '$align'")
+    }
+}
+
+/// Widest caret span and the two pen origins inside it. Either extreme can be wider:
+/// a negative gap can reverse the line. Eased samples stay between the authored extrema.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn glyph_envelope(layout: TextAnimatorLayout, tight: f32, loose: f32, align: f32) -> (f32, f32, f32) {
+    let a = glyph_span(layout, tight)
+    let b = if tight == loose { a } else { glyph_span(layout, loose) }
+    let width = std.f32.max(a.1, b.1)
+    (width, (width - a.1) * align - a.0, (width - b.1) * align - b.0)
+}
+
+/// Triangles are in logical cluster order, relative to each cluster's left edge.
+/// Include spaces in the signed gap walk but not in the visible bounds.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn glyph_ink_x(layout: TextAnimatorLayout, em: f32, origin: f32) -> (f32, f32) {
+    let gap = em * layout.style.size_pt
+    let shift: f32 = 0.0
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    let i: u64 = 0
+    for k in 0..layout.triangles.len() {
+        let t = layout.triangles[k]
+        while i < t.cluster.to_u64() {
+            shift += if layout.clusters[i].rtl { 0.0 - gap } else { gap }
+            i += 1
+        }
+        let x = layout.clusters[i].x + shift
+        let l = x + std.f32.min(t.ax, std.f32.min(t.bx, t.cx))
+        let r = x + std.f32.max(t.ax, std.f32.max(t.bx, t.cx))
+        if k == 0 || l < left { left = l }
+        if k == 0 || r > right { right = r }
+    }
+    (origin + left, origin + right)
+}
+
+/// A measurement binds guide geometry to a fitted clip size, not a source-wide rect.
+@derive(std.Json)
+pub struct ProjectArcRequest {
+    pub guide: ProjectPathSpec
+    pub w: f32
+    pub h: f32
+    pub lo: f32
+    pub hi: f32
+}
+
+@derive(std.Json, Copy)
+pub struct ProjectClusterInk {
+    pub at: u64
+    pub len: u64
+    pub space: bool
+    pub rtl: bool
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+}
+
+// The probe uses the complete line, including gaps and RTL carets. Do not invent
+// an owner for an empty non-space, e.g. the second component of a ligature.
+priv fn cluster_ink(layout: TextAnimatorLayout) -> Vec<ProjectClusterInk> fails { Error } {
+    if layout.clusters.len() > 64 { fail err(ErrorKind.Cli, "letter protection supports at most 64 clusters") }
+    let out: Vec<ProjectClusterInk> = []
+    let k: u64 = 0
+    for i in 0..layout.clusters.len() {
+        let c = layout.clusters[i]
+        let item = ProjectClusterInk { at: c.at, len: c.len, space: c.space, rtl: c.rtl }
+        let first = k
+        while k < layout.triangles.len() && layout.triangles[k].cluster.to_u64() == i {
+            let t = layout.triangles[k]
+            let l = c.x + std.f32.min(t.ax, std.f32.min(t.bx, t.cx))
+            let r = c.x + std.f32.max(t.ax, std.f32.max(t.bx, t.cx))
+            if k == first || l < item.left { item.left = l }
+            if k == first || r > item.right { item.right = r }
+            k += 1
+        }
+        if c.space != (k == first) {
+            fail err(ErrorKind.Cli, "no independent ink for cluster at UTF-8 byte ${c.at} (space or shared glyph)")
+        }
+        out.push(item)
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct ProjectArcBounds {
+    @std.Json(omit_empty: true) pub ink: Vec<ProjectClusterInk> = []
+    @std.Json(omit_empty: true) pub lower_bound: Option<bool> = .None
+    pub length: f32
+    pub start: f32
+    pub end: f32
+    pub overflow: f32
+    pub clusters: u64
+    pub triangles: u64
+}
+
+priv struct TextRail {
+    fixed: ShapePath
+    keys: Vec<PathPose>
+    floor: f32
+}
+
+// X projection is a lower bound on length throughout a linear morph, not just at keys.
+// The cone is convex: each interpolated derivative points forward and stays within 45°.
+priv fn rail_edge(a: ui.canvas.Pt, b: ui.canvas.Pt) fails { Error } {
+    let dx = b.x - a.x
+    if !(dx >= 0.0625 && (b.y - a.y).abs() <= dx) {
+        fail err(ErrorKind.Cli, "text_path: live guide needs forward controls within 45 degrees")
+    }
+}
+
+// A chord vector at a fixed parameter interval is affine in morph time. Its
+// entire locus is a segment, so the distance from zero to this segment is
+// a lower bound for this chord throughout a key pair. Sum the independent
+// minima. Subdividing the curve is spatial; there is no time-sampling gap.
+priv fn rail_xy(b: SkCubic, t: f64) -> (f64, f64) {
+    let v = 1.0 - t
+    let p = v * v * v
+    let q = 3.0 * v * v * t
+    let r = 3.0 * v * t * t
+    let s = t * t * t
+    (p * b.p0.x.to_f64() + q * b.c1.x.to_f64() + r * b.c2.x.to_f64() + s * b.p1.x.to_f64(),
+     p * b.p0.y.to_f64() + q * b.c1.y.to_f64() + r * b.c2.y.to_f64() + s * b.p1.y.to_f64())
+}
+
+priv fn chord_floor(a: SkCubic, b: SkCubic) -> f64 {
+    let total: f64 = 0.0
+    let (ax, ay) = rail_xy(a, 0.0)
+    let (bx, by) = rail_xy(b, 0.0)
+    for i in 1..33u64 {
+        let t = i.to_f64() / 32.0
+        let (x, y) = rail_xy(a, t)
+        let (u, v) = rail_xy(b, t)
+        let rx = x - ax
+        let ry = y - ay
+        let dx = u - bx - rx
+        let dy = v - by - ry
+        let norm = dx * dx + dy * dy
+        let w = if norm == 0.0 { 0.0 } else { std.num.clamp<f64>(-(rx * dx + ry * dy) / norm, 0.0, 1.0) }
+        let sx = rx + w * dx
+        let sy = ry + w * dy
+        total += std.f64.sqrt(sx * sx + sy * sy)
+        ax = x
+        ay = y
+        bx = u
+        by = v
+    }
+    // Reserve more than 6 maximum control-point roundoff radii at ±65536.
+    total - 0.03125
+}
+
+priv fn live_rail(path: ProjectPathSpec, raw: [ProjectPathPose], scale: f32, dx: f32, dy: f32)
+    -> TextRail fails { Error } {
+    let (keys, _) = try { path_poses(path, raw, scale, dx, dy)? } catch {
+        Error { kind, detail } => fail err(kind, "text_path: $detail")
+    }
+    let floor: f32 = 131072.0
+    for k in keys {
+        let p = k.geometry
+        if p.contours.len() != 1 || p.contours[0].closed {
+            fail err(ErrorKind.Cli, "text_path: expected one open live contour")
+        }
+        for i in 0..p.segments.len() {
+            let b = p.segments[i].curve
+            if raw[0].commands[i + 1][0] == 1.0 {
+                rail_edge(b.p0, b.p1)?
+            } else {
+                rail_edge(b.p0, b.c1)?
+                rail_edge(b.c1, b.c2)?
+                rail_edge(b.c2, b.p1)?
+            }
+        }
+        floor = std.f32.min(floor, p.tip().x - p.contours[0].start.x)
+    }
+    let shortest: f64 = 262144.0
+    for j in 1..keys.len() {
+        let a = keys[j - 1].geometry
+        let b = keys[j].geometry
+        let sum: f64 = 0.0
+        for i in 0..a.segments.len() {
+            sum += chord_floor(a.segments[i].curve, b.segments[i].curve)
+        }
+        shortest = std.f64.min(shortest, sum)
+    }
+    // Both bounds hold over the whole animation. Leave room for endpoint and
+    // length rounding when converting the tighter one to the layout's f32.
+    let safe = std.f32.max(floor, shortest.to_f32()) - 0.03125
+    TextRail { fixed: ShapePath.new(), keys: move keys, floor: safe }
+}
+
+@inline
+priv fn rail_mix(a: ui.canvas.Pt, b: ui.canvas.Pt, u: f64) -> ui.canvas.Pt {
+    ui.canvas.Pt.new((a.x.to_f64() + (b.x.to_f64() - a.x.to_f64()) * u).to_f32(),
+        (a.y.to_f64() + (b.y.to_f64() - a.y.to_f64()) * u).to_f32())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rail_sample(keys: [PathPose], time: f64, mut out: ShapePath) {
+    let n = keys.partition_point(|k: PathPose| -> bool { k.frame <= time })
+    let j = std.num.clamp<u64>(n, 1, keys.len - 1)
+    let a = keys[j - 1]
+    let b = keys[j]
+    let u = std.num.clamp<f64>((time - a.frame) / (b.frame - a.frame), 0.0, 1.0)
+    out.clear()
+    out.move_to(rail_mix(a.geometry.contours[0].start, b.geometry.contours[0].start, u))
+    for i in 0..a.geometry.segments.len() {
+        let x = a.geometry.segments[i].curve
+        let y = b.geometry.segments[i].curve
+        out.cubic_to(rail_mix(x.c1, y.c1, u), rail_mix(x.c2, y.c2, u), rail_mix(x.p1, y.p1, u))
+    }
+}
+
+/// Fit the path just as a path layer does, without compiling its paint or trim tracks.
+priv fn text_rail(path: ProjectPathSpec, w: f32, h: f32) -> TextRail fails { Error } {
+    let box = path.viewbox.view_of()
+    if !(w > 0.0 && w <= 15360.0 && h > 0.0 && h <= 15360.0)
+        || box.len != 2 || !(box[0] >= 1.0 && box[0] <= 65536.0 && box[1] >= 1.0 && box[1] <= 65536.0) {
+        fail err(ErrorKind.Cli, "text_path: invalid clip size or viewbox")
+    }
+    let scale = std.f32.min(w / box[0], h / box[1])
+    if path.poses is .Some(raw) {
+        return live_rail(path, raw, scale, (w - box[0] * scale) * 0.5, (h - box[1] * scale) * 0.5)?
+    }
+    let (rail, _) = try {
+        path_geometry(path, path.commands, scale, (w - box[0] * scale) * 0.5, (h - box[1] * scale) * 0.5)?
+    } catch {
+        Error { kind, detail } => fail err(kind, "text_path: $detail")
+    }
+    if rail.contours.len() != 1 || rail.contours[0].closed {
+        fail err(ErrorKind.Cli, "text_path: expected one open contour")
+    }
+    let last: f64 = 0.0
+    for s in rail.segments {
+        if !(s.end > last) { fail err(ErrorKind.Cli, "text_path: zero-length segment") }
+        last = s.end
+    }
+    let floor = rail.length().to_f32()
+    TextRail { fixed: move rail, keys: [], floor }
+}
+
+/// Conservative over both authored ranges, including keys outside the trim.
+/// The widest tracked line leaves the least room at both ends for every alignment.
+priv fn arc_bounds(layout: TextAnimatorLayout, width: f32, length: f32, align: f32, lo: f32, hi: f32)
+    -> ProjectArcBounds fails { Error } {
+    if !(width > 0.0 && lo >= -65536.0 && lo <= hi && hi <= 65536.0) {
+        fail err(ErrorKind.Cli, "text_path: expected a positive advance and valid offsets")
+    }
+    // Compare both offsets against the space on their own side. Adding a
+    // small positive right offset to a long arc can otherwise round it away.
+    let spare = length.to_f64() - width.to_f64()
+    let start = spare * align.to_f64() + lo.to_f64()
+    let remaining = spare * (1.0 - align.to_f64()) - hi.to_f64()
+    let overflow = std.f64.max(0.0, std.f64.max(-start, -remaining))
+    ProjectArcBounds { length, start: start.to_f32(), end: (length.to_f64() - remaining).to_f32(),
+        overflow: overflow.to_f32(), clusters: layout.clusters.len(), triangles: layout.triangles.len() }
+}
+
+/// One shape for both tracking extremes. The vertical gate uses CoreText path bounds;
+/// selector-driven transforms and opacity are not part of the rest line.
+priv fn measure_project_glyph(g: ProjectGenerator, range: ProjectGlyphRange) -> (f32, InkBounds, Option<ProjectArcBounds>)
+    needs { TextHost } fails { Error } {
+    let layout = project_glyph_layout(g)?
+    let align = glyph_alignment(g.align)?
+    let (width, x0, x1) = glyph_envelope(layout, range.min_em, range.max_em, align)
+    let a = glyph_ink_x(layout, range.min_em, x0)
+    let b = if range.min_em == range.max_em { a } else { glyph_ink_x(layout, range.max_em, x1) }
+    let left = std.f32.min(a.0, b.0)
+    let ink = exact_ink(g.text, g.size, layout.style.face)
+    let bounds: Option<ProjectArcBounds> = .None
+    if range.cluster_ink is .Some(true) {
+        // Diagnostic straight baseline [0, advance], never a fitted text_path.
+        if g.arc_request.is_some() { fail err(ErrorKind.Cli, "letter probe requires a straight baseline") }
+        let info = arc_bounds(layout, width, width, align, 0.0, 0.0)?
+        info.ink = cluster_ink(layout)?
+        bounds = .Some(move info)
+    } else if g.arc_request is .Some(req) {
+        let rail = text_rail(req.guide, req.w, req.h)?
+        let info = arc_bounds(layout, width, rail.floor, align, req.lo, req.hi)?
+        if !rail.keys.is_empty() { info.lower_bound = .Some(true) }
+        bounds = .Some(move info)
+    }
+    (width, InkBounds { x: left, w: std.f32.max(a.1, b.1) - left, ..ink }, bounds)
+}
+
+/// Compile before entering Painter.draw. A tracked line cannot use CTLine truncation:
+/// check its rest advances at both tracking extremes. Span is the max of affine edge
+/// differences, and eased values stay between keys. Authored motion may leave the box.
+pub fn compile_project_glyph(spec: ProjectGlyphSpec, generator: ProjectGenerator, rect: ui.Rect) -> ProjectGlyph
+    needs { TextHost } fails { Error } {
+    if !(rect.x.abs() <= 15360.0 && rect.y.abs() <= 15360.0 && rect.w > 0.0 && rect.w <= 15360.0
+        && rect.h > 0.0 && rect.h <= 15360.0) {
+        fail err(ErrorKind.Cli, "glyph: expected a finite project rect with positive extents")
+    }
+    if spec.progress.is_some() && spec.rail.is_none() { fail err(ErrorKind.Cli, "path_progress requires text_path") }
+    let selector = glyph_selector(spec)?
+    let args: [f32; 10] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+    let min_offset: f32 = 0.0
+    let max_offset: f32 = 0.0
+    let tracks: Vec<ProjectGlyphTrack> = []
+    let tight: f32 = 0.0
+    let loose: f32 = 0.0
+    if spec.curves.len() == 0 || spec.curves.len() > args.len {
+        fail err(ErrorKind.Timeline, "glyph: expected 1..${args.len} curves")
+    }
+    for i in 0..spec.curves.len() {
+        let curve = spec.curves[i]
+        let (arg, low, high) = glyph_control(curve.name)?
+        let path = "glyph.${curve.name}"
+        if arg == 9 && spec.rail.is_none() { fail err(ErrorKind.Cli, "path_offset requires text_path") }
+        for j in 0..i {
+            if spec.curves[j].name == curve.name { fail err(ErrorKind.Timeline, "$path: duplicate curve") }
+        }
+        let count = curve.keys.len()
+        if count == 0 || count > 65_536 { fail err(ErrorKind.Timeline, "$path: expected 1..65536 keys") }
+        let keys: Vec<ProjectKnot> = Vec.with_capacity(if count > 1 { count } else { 0u64 })
+        for j in 0..count {
+            let key = curve.keys[j]
+            if key.at < -9_007_199_254_740_991 || key.at > 9_007_199_254_740_991 {
+                fail err(ErrorKind.Timeline, "$path[$j].at: expected a safe signed frame")
+            }
+            if j > 0 && key.at <= curve.keys[j - 1].at {
+                fail err(ErrorKind.Timeline, "$path[$j].at: frames must increase")
+            }
+            if !(low <= key.value && key.value <= high) {
+                fail err(ErrorKind.Timeline, "$path[$j].value: outside $low..$high")
+            }
+            let outgoing = try { project_outgoing(key, curve.name, j)? } catch {
+                Error { kind, detail } => fail err(kind, std.text.replace(detail, "transform.", "glyph."))
+            }
+            let value = key.value.to_f32()
+            if arg == 9 {
+                min_offset = if j == 0 { value } else { std.f32.min(min_offset, value) }
+                max_offset = if j == 0 { value } else { std.f32.max(max_offset, value) }
+            }
+            if arg == 0 {
+                tight = if j == 0 { value } else { std.f32.min(tight, value) }
+                loose = if j == 0 { value } else { std.f32.max(loose, value) }
+            }
+            if count == 1 { args[arg] = value }
+            else { keys.push(ProjectKnot { frame: key.at.to_f64(), value: key.value, outgoing }) }
+        }
+        if count > 1 { tracks.push(ProjectGlyphTrack { arg, keys }) }
+    }
+    let layout = project_glyph_layout(generator)?
+    let probe = 0u64
+    if !spec.ink_clusters.is_empty() {
+        if spec.ink_clusters.len() > 64 || layout.clusters.len() > 64 || spec.rail.is_some()
+            || spec.curves.len() != 1 || spec.curves[0].name != "tracking_em" {
+            fail err(ErrorKind.Cli, "letter probe needs a straight line of at most 64 clusters with tracking only")
+        }
+        for i in spec.ink_clusters {
+            if i >= layout.clusters.len() { fail err(ErrorKind.Cli, "letter probe cluster out of range") }
+            probe = probe | (1u64 << i)
+        }
+    }
+    let align = glyph_alignment(generator.align)?
+    let width = glyph_envelope(layout, tight, loose, align).0
+    if spec.rail is .Some(path) {
+        let rail = text_rail(path, rect.w, rect.h)?
+        let arc = arc_bounds(layout, width, rail.floor, align, min_offset, max_offset)?
+        if arc.overflow > 0.0 {
+            fail err(
+                ErrorKind.Cli,
+                "text_path: rest span $width px, arc ${arc.length} px, offset $min_offset..$max_offset px: overflow ${arc.overflow} px"
+            )
+        }
+        let progress: Vec<ProjectKnot> = if spec.progress is .Some(raw) {
+            if rail.keys.is_empty() { fail err(ErrorKind.Cli, "path_progress needs an animated guide") }
+            path_keys(raw, "path_progress")?
+        } else { [] }
+        let live = !rail.keys.is_empty()
+        return ProjectGlyph { layout, selector, rect, align, baseline: 0.0, args, tracks, rail: .Some(move rail), progress,
+            join_prev: live && spec.join_prev, join_next: live && spec.join_next }
+    }
+    if !(width > 0.0 && width <= rect.w + 1.0) {
+        fail err(ErrorKind.Cli, "glyph: tracked line width $width px overflows ${rect.w} px rect")
+    }
+    let h = std.f32.min(rect.h, line_height(generator.size))
+    let y = rect.y + match generator.valign {
+        "top" => 0.0
+        "bottom" => rect.h - h
+        "center" => (rect.h - h) * 0.5
+        _ => fail err(ErrorKind.Cli, "glyph: unknown valign '${generator.valign}'")
+    }
+    let baseline = centered_baseline_y(y, h, generator.size, layout.style.face)
+    let ink = exact_ink(generator.text, generator.size, layout.style.face)
+    let bottom = baseline - ink.y_from_base
+    if !(ink.h > 0.0 && bottom - ink.h >= rect.y - 1.0 && bottom <= rect.bottom() + 1.0) {
+        fail err(ErrorKind.Cli, "glyph: text ink overflows ${rect.h} px rect height")
+    }
+    ProjectGlyph { layout, selector, rect, align, baseline, args, tracks, probe }
+}
+
+/// Worst case, including fully transparent samples. Sum over each active layer set.
+@budget(max_heap_allocs: 0)
+pub fn ProjectGlyph.triangle_count(g: ProjectGlyph) -> u64 { g.layout.triangles.len() }
+
+// Use the original shutter fraction on both sides of a split. Subtracting
+// whole from (whole + phase) can move a fast retime just below a held key.
+@budget(max_heap_allocs: 0)
+priv fn glyph_live_tap(g: ProjectGlyph, whole: u64, duration: u64, phase: f64) -> bool {
+    let .Some(rail) = g.rail else { return false }
+    if rail.keys.is_empty() { return false }
+    if phase < 0.0 { whole > 0 || g.join_prev } else { whole + 1 < duration || g.join_next }
+}
+
+// A private analysis pass. Keep the exact shaped poses and tracking walk even
+// for excluded neighbours. Four levels per sRGB channel survive preview rounding.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn draw_cluster_ink(g: ProjectGlyph, x: f32, line: [TextAnimator], mut stage: Stage) -> Option<TextAnimatorError> {
+    if stage.tris.len() + g.layout.triangles.len() > stage.tri_limit() {
+        return reject_title(mut stage, TextAnimatorError.TriangleBudget)
+    }
+    let k: u64 = 0
+    let tracking: f32 = 0.0
+    for i in 0..g.layout.clusters.len() {
+        let pose = animator_pose(g.layout, i, line, [], mut tracking)
+        let n = (i * 29 + 7) % 64
+        pose.ink = ui.Color.srgb(((n % 4) * 85).to_u8(), (((n / 4) % 4) * 85).to_u8(), ((n / 16) * 85).to_u8(), pose.ink.a)
+        while k < g.layout.triangles.len() && g.layout.triangles[k].cluster.to_u64() == i {
+            if (g.probe & (1u64 << i)) != 0 { emit_ink(mut stage, g.layout.triangles[k], pose, x, g.baseline) }
+            k += 1
+        }
+    }
+    .None
+}
+
+/// Inside the existing layer, before its effects. Opacity is the picture remainder,
+/// not the layer fade. Only the motion is masked; tracking and opacity apply to all.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn ProjectGlyph.draw(g: ProjectGlyph, local_frame: f64, opacity: f32, mut stage: Stage) -> Option<TextAnimatorError> {
+    if !std.f64.is_finite(local_frame) || !(opacity >= 0.0 && opacity <= 1.0) {
+        stage.record_dropped(1)
+        return .Some(TextAnimatorError.InvalidProperty)
+    }
+    if opacity == 0.0 || g.layout.style.ink.a == 0.0 { return .None }
+    let a = g.args
+    for track in g.tracks { a[track.arg] = sample_project_keys(track.keys.view_of(), local_frame) }
+    let (left, width) = glyph_span(g.layout, a[0])
+    let line = TextAnimator { selector_count: 0, tracking_em: a[0], opacity }
+    let motion = TextAnimator { tx: a[1], ty: a[2], sx: a[3], sy: a[4], rotate_deg: a[5], opacity: a[6] }
+    let range = RangeSelector { offset: a[7] * 100.0, amount: a[8] * 100.0, ..g.selector }
+    if g.rail is .Some(guide) {
+        if !guide.keys.is_empty() {
+            let keys = guide.keys.view_of()
+            let time = if g.progress.is_empty() { local_frame } else {
+                let u = sample_project_keys_f64(g.progress, local_frame) / 100.0
+                let last = keys[keys.len - 1].frame
+                if u == 1.0 { last } else { keys[0].frame + (last - keys[0].frame) * u }
+            }
+            rail_sample(keys, time, mut stage.path_scratch)
+            let length = stage.path_scratch.length().to_f32()
+            let start = (length - width) * g.align + a[9]
+            if !(length > 0.0 && start >= -0.01 && start + width <= length + 0.01) {
+                stage.record_dropped(1)
+                return .Some(TextAnimatorError.InvalidProperty)
+            }
+            return stage.animated_text_along(g.layout, g.rect.x, g.rect.y, [line, motion], [range], 0,
+                stage.path_scratch.segments.view_of(), start - left)
+        }
+        let path = guide.fixed
+        let origin = (path.length().to_f32() - width) * g.align - left + a[9]
+        return stage.animated_text_along(g.layout, g.rect.x, g.rect.y, [line, motion], [range], 0,
+            path.segments.view_of(), origin)
+    }
+    let x = g.rect.x + (g.rect.w - width) * g.align - left
+    if g.probe != 0 { return draw_cluster_ink(g, x, [line], mut stage) }
+    stage.animated_text(g.layout, x, g.baseline, [line, motion], [range], 0)
+}

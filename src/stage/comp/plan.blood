@@ -1,0 +1,372 @@
+/// One immutable plan for a composition DAG, one reusable `CompWalk` per reader. Compilation
+/// resolves spatial parents and counts every subtree once, without expanding shared comps.
+/// `seek` starts a fresh sample; `next` streams visible leaves in either painter direction.
+/// Walk scratch is O(depth + animated layers), independent of expanded fan-out.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub enum CompLimit { Comps, Layers, Depth, Instances, Leaves }
+
+/// Definition limits cover the whole input. Each comp must also fit the depth (root = 1),
+/// expanded layer and content-leaf limits, counting even hidden and inactive occurrences.
+/// Counts are accumulated in u64 and checked against u32 limits at every edge.
+@derive(Copy)
+pub struct CompBudget {
+    pub max_comps: u32 = 65_536
+    pub max_layers: u32 = 1_000_000
+    pub max_depth: u32 = 16_384
+    pub max_instances: u32 = 1_000_000
+    pub max_leaves: u32 = 262_144
+}
+
+@derive(Copy)
+priv struct PlanRange {
+    first: u64
+    depth: u64 = 1
+    instances: u64 = 0
+    leaves: u64 = 0
+    first_op: u64 = 0
+    end_op: u64 = 0
+}
+
+@derive(Copy)
+pub struct PlanTrackSlot { pub raw: u32 }
+@derive(Copy)
+pub struct PlanPoseSlot { pub raw: u32 }
+
+@derive(Copy)
+pub struct PlanBinding {
+    pub track: Option<PlanTrackSlot> = .None
+    pub spatial: bool = false
+}
+
+@derive(Copy)
+pub enum PlanPose { Fixed(LayerWorld), Sampled(PlanPoseSlot) }
+
+@derive(Copy)
+pub struct PlanOp {
+    pub layer: LayerId
+    pub parent: PlanPose
+    pub track: Option<PlanTrackSlot>
+}
+
+@derive(Copy)
+priv struct PlanLayer {
+    pose: PlanPose
+    visible: bool
+    /// Relative preorder ordinal before filtering. A pre-comp reserves its entire subtree.
+    offset: u32 = 0
+}
+
+pub struct CompPlan {
+    pub root: CompId
+    pub comps: Vec<Comp>
+    pub ranges: Vec<PlanRange>
+    pub entries: Vec<PlanLayer>
+    pub tracks: Vec<LayerTracks>
+    pub ops: Vec<PlanOp>
+}
+
+@derive(Copy)
+priv enum CompVisit { Unseen, Pending, Done }
+@derive(Copy)
+priv struct CompileLevel { comp: u64, next: u64 = 0 }
+
+/// Validate every edge, including disconnected components and layers that never draw.
+/// A pending child is on the current DFS path; a done child contributes its cached counts.
+priv fn index_comps(comps: [Comp], budget: CompBudget, mut ranges: Vec<PlanRange>, mut entries: Vec<PlanLayer>) fails { CompError } {
+    let marks = Vec.filled(comps.len, CompVisit.Unseen)
+    let stack = Vec.filled(std.num.min<u64>(comps.len, budget.max_depth.to_u64()), CompileLevel { comp: 0 })
+    for start in 0..comps.len {
+        if marks[start] is CompVisit.Done { continue }
+        let depth: u64 = 1
+        marks[start] = CompVisit.Pending
+        stack[0] = CompileLevel { comp: start }
+        while depth > 0 {
+            let top = depth - 1
+            let i = stack[top].comp
+            let k = stack[top].next
+            if k == comps[i].layers.len() {
+                marks[i] = CompVisit.Done
+                depth -= 1
+                continue
+            }
+            let kind = comps[i].layers[k].kind
+            let span = ranges[i]
+            let offset = span.instances
+            if kind is LayerKind.Precomp(id) {
+                let child = id.raw.to_u64()
+                if child >= comps.len { fail CompError.MissingComp { id } }
+                if marks[child] is CompVisit.Pending { fail CompError.CompCycle { id } }
+                if marks[child] is CompVisit.Unseen {
+                    if depth >= budget.max_depth.to_u64() { fail CompError.BudgetExceeded { limit: CompLimit.Depth } }
+                    marks[child] = CompVisit.Pending
+                    stack[depth] = CompileLevel { comp: child }
+                    depth += 1
+                    continue
+                }
+                let sub = ranges[child]
+                if sub.depth >= span.depth { span.depth = sub.depth + 1 }
+                span.instances += sub.instances
+                span.leaves += sub.leaves
+            } else if kind is LayerKind.Content {
+                span.leaves += 1
+            }
+            span.instances += 1
+            if span.depth > budget.max_depth.to_u64() { fail CompError.BudgetExceeded { limit: CompLimit.Depth } }
+            if span.instances > budget.max_instances.to_u64() { fail CompError.BudgetExceeded { limit: CompLimit.Instances } }
+            if span.leaves > budget.max_leaves.to_u64() { fail CompError.BudgetExceeded { limit: CompLimit.Leaves } }
+            entries[span.first + k].offset = offset.to_u32()
+            ranges[i] = span
+            stack[top].next += 1
+        }
+    }
+}
+
+/// Compile the static plan without a track index or any per-layer walk scratch.
+pub fn CompPlan.compile(move comps: Vec<Comp>, root: CompId, budget: CompBudget) -> CompPlan fails { CompError } {
+    CompPlan.compile_animated(move comps, root, budget, [])?
+}
+
+/// Freeze definitions and optional transform bindings. Recompile after edits. Build only
+/// the operations whose own transform or parent space varies, in parent-first order.
+pub fn CompPlan.compile_animated(
+    move comps: Vec<Comp>, root: CompId, budget: CompBudget, move tracks: Vec<LayerTracks>,
+) -> CompPlan fails { CompError } {
+    let n = comps.len()
+    if root.raw.to_u64() >= n { fail CompError.MissingComp { id: root } }
+    if n > budget.max_comps.to_u64() { fail CompError.BudgetExceeded { limit: CompLimit.Comps } }
+    if budget.max_depth == 0 { fail CompError.BudgetExceeded { limit: CompLimit.Depth } }
+    let total: u64 = 0
+    let ranges: Vec<PlanRange> = Vec.with_capacity(n)
+    for i in 0..n {
+        validate_comp_spec(comps[i])?
+        let count = comps[i].layers.len()
+        if count > budget.max_layers.to_u64() - total { fail CompError.BudgetExceeded { limit: CompLimit.Layers } }
+        ranges.push(PlanRange { first: total })
+        total += count
+    }
+    let index = Vec.filled(if tracks.len() == 0 { 0u64 } else { total }, PlanBinding {})
+    for j in 0..tracks.len() {
+        let comp = tracks[j].comp
+        let layer = tracks[j].layer
+        let i = comp.raw.to_u64()
+        let k = layer.raw.to_u64()
+        if i >= n { fail CompError.MissingComp { id: comp } }
+        if k >= comps[i].layers.len() { fail CompError.MissingLayer { comp, layer } }
+        let slot = ranges[i].first + k
+        if index[slot].track.is_some() { fail CompError.DuplicateBinding { comp, layer } }
+        let spatial = tracks[j].position.is_some() || tracks[j].scale.is_some() || tracks[j].rotation.is_some()
+        if !spatial && tracks[j].opacity.is_none() { fail CompError.EmptyBinding { comp, layer } }
+        index[slot] = PlanBinding { track: .Some(PlanTrackSlot { raw: j.to_u32() }), spatial }
+    }
+    let entries: Vec<PlanLayer> = Vec.with_capacity(total)
+    let ops: Vec<PlanOp> = Vec.with_capacity(tracks.len())
+    let w = LayerWorlds { poses: [], visits: [], path: [], complete: false }
+    for i in 0..n {
+        reset_layer_worlds(mut w, comps[i].layers.len())
+        comps[i].resolve_into(mut w)?
+        let first = ranges[i].first
+        for k in 0..comps[i].layers.len() {
+            let l = comps[i].layers[k]
+            validate_layer_stretch(l.stretch)?
+            let pose = w.poses[k]
+            let visible = !l.hidden && !(l.kind is LayerKind.Null) && pose.opacity > 0.0 && pose.with_area().is_some()
+            entries.push(PlanLayer { pose: PlanPose.Fixed(pose), visible })
+        }
+        if tracks.len() == 0 { continue }
+        ranges[i].first_op = ops.len()
+        for raw in w.path {
+            let k = raw.to_u64()
+            let l = comps[i].layers[k]
+            let track = index[first + k].track
+            let parent = PlanPose.Fixed(LayerWorld {})
+            if l.parent is .Some(id) {
+                let j = id.raw.to_u64()
+                // An opacity-only parent doesn't animate its children's space.
+                if index[first + j].spatial {
+                    parent = entries[first + j].pose
+                    index[first + k].spatial = true
+                } else {
+                    parent = PlanPose.Fixed(w.poses[j])
+                }
+            }
+            if track.is_none() && !index[first + k].spatial { continue }
+            entries[first + k].pose = PlanPose.Sampled(PlanPoseSlot { raw: ops.len().to_u32() })
+            entries[first + k].visible = !l.hidden && !(l.kind is LayerKind.Null)
+            ops.push(PlanOp { layer: LayerId { raw }, parent, track })
+        }
+        ranges[i].end_op = ops.len()
+    }
+    index_comps(comps, budget, mut ranges, mut entries)?
+    CompPlan { root, comps: move comps, ranges, entries, tracks: move tracks, ops }
+}
+
+// Widen the determinant so two valid f32 products cannot overflow or underflow.
+@inline @budget(max_heap_allocs: 0)
+pub fn LayerWorld.with_area(pose: LayerWorld) -> Option<LayerWorld> {
+    if pose.xx.to_f64() * pose.yy.to_f64() == pose.xy.to_f64() * pose.yx.to_f64() { return .None }
+    .Some(pose)
+}
+
+/// Declaration order paints back to front (slot zero at the back); reversing visits each
+/// group and its children front to back, e.g. for inspecting just the topmost leaf.
+@derive(Copy, Eq, Show)
+pub enum CompOrder { BackToFront, FrontToBack }
+
+/// Unique within a fixed root and topology. Unaffected by clock, visibility or walk order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LayerInstanceId { pub raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct LayerInstance {
+    pub id: LayerInstanceId
+    pub comp: CompId
+    pub layer: LayerId
+}
+
+/// `sample` is the clock of the containing comp. `source_ns` is the leaf's own signed
+/// clock; content has no intrinsic duration here. `world` maps its pixels to the root.
+pub struct CompLeaf {
+    pub instance: LayerInstance
+    pub sample: Sample
+    pub source_ns: i64
+    pub world: LayerWorld
+    pub depth: u64
+}
+
+priv struct WalkLevel {
+    comp: CompId
+    sample: Sample
+    via: Option<LayerInstance> = .None
+    outer: LayerWorld = LayerWorld {}
+    next: u64 = 0
+}
+
+pub struct CompWalk {
+    pub stack: Vec<WalkLevel>
+    /// A collapsed parent stays collapsed through child rotations, regardless of roundoff.
+    pub poses: Vec<Option<LayerWorld>>
+    pub depth: u64
+    pub order: CompOrder
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_level(p: CompPlan, t_ns: u64, frame: u64) -> WalkLevel {
+    let i = p.root.raw.to_u64()
+    WalkLevel { comp: p.root, sample: Sample {
+        frame, t_ns, vw_pt: p.comps[i].width_px.to_f32(), vh_pt: p.comps[i].height_px.to_f32()
+    } }
+}
+
+pub fn CompWalk.new(p: CompPlan) -> CompWalk {
+    let depth = p.ranges[p.root.raw.to_u64()].depth
+    CompWalk {
+        stack: Vec.filled(depth, root_level(p, 0, 0)), poses: Vec.filled(p.ops.len(), .None)
+        depth: 0, order: CompOrder.BackToFront
+    }
+}
+
+/// The current leaf's pre-comp path, outermost first, while the walk is paused on it.
+@budget(max_heap_allocs: 0)
+priv fn comp_walk_ancestor(w: CompWalk, index: u64) -> Option<LayerInstance> {
+    if w.depth == 0 || index >= w.depth - 1 { return .None }
+    w.stack[index + 1].via
+}
+
+/// One scratch slot per operation, not per instance. Acyclicity keeps a comp off its own
+/// active path, so sibling occurrences can overwrite these slots on entry, even in reverse.
+@budget(max_heap_allocs: 0)
+priv fn CompPlan.sample_poses(p: CompPlan, i: u64, t_ns: u64, mut w: CompWalk) fails { CompError } {
+    let span = p.ranges[i]
+    for j in span.first_op..span.end_op {
+        let op = p.ops[j]
+        let layer = p.comps[i].layers[op.layer.raw.to_u64()]
+        let parent = match op.parent {
+            PlanPose.Fixed(pose) => pose.with_area()
+            PlanPose.Sampled(slot) => w.poses[slot.raw.to_u64()]
+        }
+        let .Some(space) = parent else {
+            w.poses[j] = .None
+            continue
+        }
+        let x = if op.track is .Some(track) {
+            p.tracks[track.raw.to_u64()].at(layer, t_ns)
+        } else { layer.xform }
+        w.poses[j] = space.child(x, op.layer)?.with_area()
+    }
+}
+
+/// Reset even a partially consumed walk. Keep using the same plan until the next seek.
+/// The root clock is continuous: preserve_fps applies only when entering a nested comp.
+@budget(max_heap_allocs: 0)
+pub fn CompPlan.seek(p: CompPlan, t_ns: u64, order: CompOrder, mut w: CompWalk) fails { CompError } {
+    w.depth = 0
+    let i = p.root.raw.to_u64()
+    if w.stack.len() < p.ranges[i].depth || w.poses.len() < p.ops.len() { fail CompError.WalkSizeMismatch }
+    if t_ns >= p.comps[i].duration_ns { return }
+    let frame = p.comps[i].rate.frame_at(t_ns)?
+    if p.ops.len() > 0 { p.sample_poses(i, t_ns, mut w)? }
+    w.stack[0] = root_level(p, t_ns, frame)
+    w.order = order
+    w.depth = 1
+}
+
+/// One leaf at a time. The remapper samples the occurrence at its *containing comp* time;
+/// `.None` leaves start/stretch in control. Supply the same pure remapper for the entire walk.
+@budget(max_heap_allocs: 0)
+pub fn CompPlan.next_remapped(
+    p: CompPlan, mut w: CompWalk, remap: (LayerInstance, u64) -> Option<i64>,
+) -> Option<CompLeaf> fails { CompError, std.Overflow } {
+    while w.depth > 0 {
+        let top = w.depth - 1
+        let level = w.stack[top]
+        let i = level.comp.raw.to_u64()
+        if i >= p.comps.len() { fail CompError.MissingComp { id: level.comp } }
+        let n = p.comps[i].layers.len()
+        if level.next >= n {
+            w.depth -= 1
+            continue
+        }
+        let k = if w.order is CompOrder.BackToFront { level.next } else { n - 1 - level.next }
+        w.stack[top].next += 1
+        let entry = p.entries[p.ranges[i].first + k]
+        if !entry.visible { continue }
+        let l = p.comps[i].layers[k]
+        let t = level.sample.t_ns
+        if !l.active_at(t) { continue }
+        let pose = match entry.pose {
+            PlanPose.Fixed(rest) => rest
+            PlanPose.Sampled(slot) => {
+                let .Some(current) = w.poses[slot.raw.to_u64()] else { continue }
+                if current.opacity <= 0.0 { continue }
+                current
+            }
+        }
+        let base = if level.via is .Some(parent) { parent.id.raw.to_u64() + 1 } else { 0u64 }
+        let instance = LayerInstance {
+            id: LayerInstanceId { raw: (base + entry.offset.to_u64()).to_u32() }
+            comp: level.comp
+            layer: LayerId { raw: k.to_u32() }
+        }
+        let world = if top == 0 { pose } else { level.outer.nested(pose, instance.layer)? }
+        if world.opacity <= 0.0 { continue }
+        let override_ns = remap(instance, t)
+        if l.kind is LayerKind.Precomp(child) {
+            let .Some(sample) = l.precomp_at(p.comps, t, override_ns)? else { continue }
+            if w.depth >= w.stack.len() { fail CompError.WalkSizeMismatch }
+            if p.ops.len() > 0 { p.sample_poses(child.raw.to_u64(), sample.t_ns, mut w)? }
+            w.stack[w.depth] = WalkLevel { comp: child, sample, via: .Some(instance), outer: world }
+            w.depth += 1
+        } else {
+            let source_ns = l.source_ns(t, override_ns)?
+            return .Some(CompLeaf { instance, sample: level.sample, source_ns, world, depth: top })
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CompPlan.next(p: CompPlan, mut w: CompWalk) -> Option<CompLeaf> fails { CompError, std.Overflow } {
+    p.next_remapped(mut w, |_instance: LayerInstance, _t: u64| -> Option<i64> { .None })?
+}

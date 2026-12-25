@@ -1,0 +1,262 @@
+/// Reconstruct one surface over the three-dimensional liquid and the
+/// surrounding film. Close the cavity on the plate, never with another
+/// dielectric surface crossing the impact.
+namespace bloodshot
+
+pub fn WetPlate3D.impact_box(p:WetPlate3D,at:V3,across:u64,refine:u64,levels:u64,g:f32) -> ImpactBox3D fails { Error } {
+    let r=p.window(at,across,refine)?
+    ImpactBox3D { corner:r.corner,pitch:r.pitch,side:r.side,levels,gravity:g }
+}
+
+@derive(Copy)
+priv struct WaterSample {
+    weight:f32=0.0
+    flux:V3=V3 { x:0.0,y:0.0,z:0.0 }
+}
+
+priv fn impact_weights(x:f32) -> [f32;3] {
+    let f=x+0.5-(x+0.5).to_u64().to_f32()-0.5
+    [0.5*(0.5-f)*(0.5-f),0.75-f*f,0.5*(0.5+f)*(0.5+f)]
+}
+
+// Scatter volume and momentum with the same quadratic B-spline. The
+// contourer takes (x,-z,y) coordinates and rotates back after relaxing.
+priv fn impact_sample(t:ImpactGrid3D,n:u64,mut volume:Vec<WaterSample>) {
+    let z0=(t.box.side+3).to_f32()
+    for p in t.particles {
+        let x=p.p.x+1.0
+        let y=z0-p.p.z
+        let z=p.p.y+2.0
+        let base=(x-0.5).to_u64()+n*((y-0.5).to_u64()+n*(z-0.5).to_u64())
+        let a=impact_weights(x)
+        let b=impact_weights(y)
+        let c=impact_weights(z)
+        for k in 0..3 {
+            for j in 0..3 {
+                let row=base+n*(j+n*k)
+                let m=p.mass*b[j]*c[k]
+                for i in 0..3 {
+                    let w=m*a[i]
+                    let q=volume[row+i]
+                    volume[row+i]=WaterSample { weight:q.weight+w,flux:q.flux.add(p.v.mul(w)) }
+                }
+            }
+        }
+    }
+}
+
+// Fade out the 3-D residual and its slope *before* reaching the side
+// walls. The nominal surface follows the parent wave, not a flat lid.
+priv fn impact_interior(x:f32,y:f32,n:u64) -> f32 {
+    let half=0.5*n.to_f32()
+    let dx=x-2.0-half
+    let dy=y-2.0-half
+    let edge=half-std.f32.sqrt(dx*dx+dy*dy)
+    let t=ui.clamp01((edge-0.049*half)/std.num.max<f32>(3.0,0.217*half))
+    t*t*t*(10.0+t*(6.0*t-15.0))
+}
+
+// Contour (x,-z,y). Close only below the floor. At the joining annulus
+// each column has the same zero crossing as the shallow film. Thin walls
+// above the bulk retain more of the sparse marker distribution.
+priv fn impact_field(t:ImpactGrid3D,samples:[WaterSample],n:u64,
+                     sheet:Mesh3D,lookup:[u32],span:u64) -> Vec<f32> {
+    let field=Vec.filled<f32>(samples.len,-0.5)
+    let b=t.box
+    let inv=span.to_f32()/b.side.to_f32()
+    let last=(b.side+2).to_f32()
+    for j in 1..n-1 {
+        let z=std.num.min<f32>(span.to_f32(),std.num.max<f32>(0.0,(last-j.to_f32())*inv))
+        for i in 1..n-1 {
+            let x=std.num.min<f32>(span.to_f32(),std.num.max<f32>(0.0,(i.to_f32()-2.0)*inv))
+            let h=plate_lattice(sheet,lookup,x,z,span).p.y
+            let center=std.num.max<f32>(2.05,3.0+(h-b.corner.y)/b.pitch)
+            let lid=impact_interior(i.to_f32(),j.to_f32(),b.side)
+            let col=i+n*j
+            field[col+2*n*n]=0.5
+            for k in 3..b.levels+5 {
+                let slot=col+k*n*n
+                let y=k.to_f32()-center
+                let edge=std.num.min<f32>(0.5,std.num.max<f32>(-0.5,-y))
+                let iso=0.462-0.248*ui.clamp01((y-0.219)/2.4)
+                let v=std.num.min<f32>(0.51,samples[slot].weight-iso)
+                field[slot]=edge+lid*(v-edge)
+            }
+        }
+    }
+    field
+}
+
+priv fn impact_flux(samples:[WaterSample],p:V3,n:u64) -> V3 {
+    let i=p.x.to_u64()
+    let j=p.y.to_u64()
+    let k=p.z.to_u64()
+    let u=p.x-i.to_f32()
+    let v=p.y-j.to_f32()
+    let w=p.z-k.to_f32()
+    let sum=0.0f32
+    let vel=v3(0.0,0.0,0.0)
+    for z in 0..2 {
+        for y in 0..2 {
+            let k0=i+n*(j+y+n*(k+z))
+            let q=(if z==0 { 1.0-w } else { w })*(if y==0 { 1.0-v } else { v })
+            let a=samples[k0]
+            let b=samples[k0+1]
+            sum+=q*((1.0-u)*a.weight+u*b.weight)
+            vel=vel.add(a.flux.mul(q*(1.0-u))).add(b.flux.mul(q*u))
+        }
+    }
+    vel.mul(1.0/std.num.max<f32>(0.001,sum))
+}
+
+// One gentle 1-ring normal pass after liquid_polish softens marching-cubes
+// crinkle on glossy crown sheets without shifting vertex positions or flipping faces.
+priv fn smooth_skin_normals(mut m:Mesh3D) {
+    let n=m.normals.len()
+    if n==0 { return }
+    let acc=Vec.filled<V3>(n,v3(0.0,0.0,0.0))
+    for i in 0..m.indices.len()/3 {
+        let a=m.indices[i*3].to_u64()
+        let b=m.indices[i*3+1].to_u64()
+        let c=m.indices[i*3+2].to_u64()
+        let na=m.normals[a]
+        let nb=m.normals[b]
+        let nc=m.normals[c]
+        acc[a]=acc[a].add(nb).add(nc)
+        acc[b]=acc[b].add(nc).add(na)
+        acc[c]=acc[c].add(na).add(nb)
+    }
+    for i in 0..n {
+        let avg=acc[i]
+        let len=avg.length()
+        if len>0.0001 {
+            let orig=m.normals[i]
+            let blended=orig.mul(0.70).add(avg.mul(0.30/len)).unit()
+            if blended.dot(orig)>0.75 { m.normals[i]=blended }
+        }
+    }
+}
+
+// An isolated marker has no isosurface at the mesh resolution. If no
+// corner of its cell reaches the iso value, return its own volume as a
+// bead. The grid still carries it, including any subsequent collision.
+priv fn impact_beads(t:ImpactGrid3D,field:[f32],n:u64,mut m:Mesh3D,mut v:Vec<V3>) {
+    let shape=liquid_sphere()
+    let b=t.box
+    let end=(b.side+3).to_f32()
+    let plane=n*n
+    for a in t.particles {
+        if a.p.y<2.0 { continue }
+        let x=a.p.x+1.0
+        let y=end-a.p.z
+        let z=a.p.y+2.0
+        let i=x.to_u64()+n*(y.to_u64()+n*z.to_u64())
+        let j=i+plane
+        if field[i]>=0.0 || field[i+1]>=0.0 || field[i+n]>=0.0 || field[i+n+1]>=0.0 ||
+           field[j]>=0.0 || field[j+1]>=0.0 || field[j+n]>=0.0 || field[j+n+1]>=0.0 { continue }
+        let w=impact_interior(x,y,b.side)
+        // Drop sub-voxel fringe flecks so crown sprays stay clean glossy droplets.
+        if w<=0.16 || a.mass<=0.015 { continue }
+        let p=fluid_world(b,a.p)
+        let r=w*b.pitch*std.f32.pow(a.mass*0.75/std.f32.PI,1.0/3.0)
+        let l=m.positions.len()
+        liquid_drop(mut m,shape,LiquidMarker {
+            point:v3(p.x,-p.z,p.y),radius:r/1.066,velocity:v3(a.v.x,-a.v.z,a.v.y),landed:-1.0
+        })
+        for k in l..m.positions.len() {
+            m.uvs[k]=UV3D { u:0.115,v:0.5 }
+            v.push(a.v)
+        }
+    }
+}
+
+pub fn ImpactGrid3D.surface(t:ImpactGrid3D,move sheet:Mesh3D,pitch:f32) -> LiquidMotion fails { Error } {
+    let b=t.box
+    if !std.f32.is_finite(pitch) || pitch<b.pitch || pitch>6.001*b.pitch {
+        fail err(ErrorKind.Verify,"impact grid: wrong plate pitch")
+    }
+    let step=(pitch/b.pitch+0.5).to_u64()
+    let span=b.side/step
+    if b.side%step!=0 || span<6 || std.f32.abs(pitch/b.pitch-step.to_f32())>0.0001 {
+        fail err(ErrorKind.Verify,"impact grid: non-integral plate subdivision")
+    }
+    let n=b.side+5
+    let samples=Vec.filled<WaterSample>(n*n*(b.levels+6),WaterSample {})
+    impact_sample(t,n,mut samples)
+    let skin=Mesh3D {}
+    let lookup=film_open(mut sheet,b.corner,pitch,span)
+    let field=impact_field(t,samples.view_of(),n,sheet,lookup.view_of(),span)
+    let zero=v3(0.0,0.0,0.0)
+    liquid_contour(mut skin,field.view_of(),n,n,b.levels+6,zero,1.0)
+    let grid=skin.positions.clone()
+    liquid_polish(mut skin)
+    smooth_skin_normals(mut skin)
+    let velocity=Vec.filled<V3>(sheet.positions.len(),zero)
+    let last=(b.side+2).to_f32()
+    let missing=std.u32.MAX
+    let index=Vec.filled<u32>(grid.len(),missing)
+    let inv=1.0/step.to_f32()
+    for i in 0..grid.len() {
+        let p=grid[i]
+        if p.x<2.0 || p.x>last || p.y<2.0 || p.y>last || p.z<2.0 { continue }
+        if p.x==2.0 || p.x==last || p.y==2.0 || p.y==last {
+            let u=((p.x-2.0)*inv+0.5).to_u64()
+            let v=((last-p.y)*inv+0.5).to_u64()
+            index[i]=lookup[u+(span+1)*v]
+            continue
+        }
+        let blend=impact_interior(p.x,p.y,b.side)
+        let col=plate_lattice(sheet,lookup.view_of(),(p.x-2.0)*inv,(last-p.y)*inv,span)
+        let q=skin.positions[i]
+        let pos=b.corner.add(v3(q.x-2.0,q.y-3.0,last+q.z).mul(b.pitch))
+        let w=blend*ui.clamp01(0.45*(p.z-2.0))
+        let normal=col.n.mul(1.0-blend).add(skin.normals[i].mul(blend)).unit()
+        let v=impact_flux(samples.view_of(),p,n).mul(w)
+        let pt=col.p.add(pos.sub(col.p).mul(blend))
+        let u=col.u/(1.0+5.0*std.num.max<f32>(0.0,pt.y-col.p.y))
+        index[i]=sheet.positions.len().to_u32()
+        sheet.vertex(pt,normal,u,0.5)
+        velocity.push(v)
+    }
+    for i in 0..skin.indices.len()/3 {
+        let a=index[skin.indices[i*3].to_u64()]
+        let d=index[skin.indices[i*3+1].to_u64()]
+        let c=index[skin.indices[i*3+2].to_u64()]
+        if a==missing || d==missing || c==missing || a==d || d==c || c==a { continue }
+        patch_face(mut sheet,a,d,c)
+    }
+    impact_beads(t,field.view_of(),n,mut sheet,mut velocity)
+    LiquidMotion { mesh:move sheet,velocity:move velocity }
+}
+test "bloodshot.impact: the fine surface shares every interior edge, including the joint and a flying bead" {
+    let plate=WetPlate3D.new(24,0.06)?
+    for k in 0..plate.depth.len() { plate.depth[k]=0.085 }
+    let wave=plate.wake(0.061,0.10)?
+    let box=plate.impact_box(v3(0.0,0.0,0.0),10,3,24,0.025)?
+    let tank=ImpactGrid3D.new(box)?
+    let _=FilmTransfer3D.begin(mut tank,plate,wave)?
+    tank.drop(v3(0.05,0.32,0.0),v3(0.02,-0.291,-0.03),0.079)?
+    let poured=tank.surface(wave.surface(plate)?,plate.pitch)?
+    let m=move poured.mesh
+    let n=m.positions.len()
+    let edges=Vec.filled<u8>(n*n,0u8)
+    let flying=0u64
+    for i in 0..m.indices.len() {
+        let a=m.indices[i].to_u64()
+        let b=m.indices[3*(i/3)+(i+1)%3].to_u64()
+        assert a!=b && edges[n*a+b]==0u8
+        edges[n*a+b]=1u8
+        assert std.f32.abs(m.normals[a].length()-1.0)<0.0001
+        if m.positions[a].y>0.26 {
+            flying+=1
+            assert poured.velocity[a].y< -0.25
+        }
+    }
+    assert flying>36
+    for i in 0..m.indices.len() {
+        let a=m.indices[i].to_u64()
+        let b=m.indices[3*(i/3)+(i+1)%3].to_u64()
+        let p=m.positions[a]
+        if std.f32.abs(p.x)<0.6 && std.f32.abs(p.z)<0.6 { assert edges[n*b+a]==1u8 }
+    }
+}

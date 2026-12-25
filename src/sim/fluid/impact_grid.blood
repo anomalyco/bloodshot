@@ -1,0 +1,428 @@
+/// A local, Y-up liquid volume. Drop and bed particles share one staggered
+/// velocity grid. The pressure step sees their union, not a list of splash
+/// centres. Carry mass on particles through merger, overturning and breakup.
+/// Bake the trajectory once, then sample Geometry3D at the exposure times.
+///
+/// Units are arbitrary but consistent: pitch is length, gravity is L/T²,
+/// tension is surface tension / density in L³/T². Time need not be seconds.
+namespace bloodshot
+
+@derive(Copy)
+pub struct ImpactBox3D {
+    pub corner:V3
+    pub pitch:f32
+    pub side:u64
+    pub levels:u64
+    pub gravity:f32
+    pub tension:f32=0.0
+    pub flip:f32=0.96
+    pub iterations:u64=16
+}
+
+@derive(Copy)
+priv struct ImpactMarker {
+    p:V3
+    v:V3
+    mass:f32
+}
+@derive(Copy)
+priv struct FluidFaceWB {
+    weight:f32=0.0
+    before:f32=0.0
+}
+@derive(Copy)
+priv struct FluidStencil {
+    base:u64
+    n:u64
+    area:u64
+    a:f32
+    b:f32
+    c:f32
+}
+priv struct FluidStencils {
+    cell: u64
+    y0: u64
+    x: FluidStencil
+    y: FluidStencil
+    z: FluidStencil
+}
+
+pub struct ImpactGrid3D {
+    pub box:ImpactBox3D
+    priv particles:Vec<ImpactMarker>
+    priv wb_x:Vec<FluidFaceWB>
+    priv wb_y:Vec<FluidFaceWB>
+    priv wb_z:Vec<FluidFaceWB>
+    priv sp_x:Vec<f32>
+    priv sp_y:Vec<f32>
+    priv sp_z:Vec<f32>
+    priv water:Vec<f32>
+    priv pressure:Vec<f32>
+    priv source:Vec<f32>
+    priv diagonal:Vec<f32>
+    priv active:Vec<u64>
+    priv max_y:u64
+    priv fastest:f32=0.0
+}
+
+pub fn ImpactGrid3D.new(b:ImpactBox3D) -> ImpactGrid3D fails { Error } {
+    if b.side<8 || b.levels<6 || b.side>288 || b.levels>144 || b.side*b.side*b.levels>4000000 ||
+       b.iterations<1 || b.iterations>160 || b.flip<0.0 || b.flip>1.0 ||
+       b.pitch<=0.0 || b.gravity<=0.0 || b.tension<0.0 ||
+       !std.f32.is_finite(b.corner.x+b.corner.y+b.corner.z+b.pitch+b.gravity+b.tension+b.flip) {
+        fail err(ErrorKind.Verify,"impact grid: invalid tank, fluid or pressure settings")
+    }
+    // One ghost layer on all six sides. The low faces of a cell have
+    // its index. x is contiguous, then z, then height.
+    let row=b.side+2
+    let size=row*row*(b.levels+2)
+    let diagonal=Vec.filled<f32>(size,0.0)
+    for y in 1..b.levels+1 {
+        for z in 1..b.side+1 {
+            for x in 1..b.side+1 {
+                let edges=6.0f32
+                if x==1 || x==b.side { edges-=1.0 }
+                if z==1 || z==b.side { edges-=1.0 }
+                if y==1 || y==b.levels { edges-=1.0 }
+                diagonal[x+row*(z+row*y)]=1.0/edges
+            }
+        }
+    }
+    ImpactGrid3D {
+        box:b,particles:[]
+        wb_x:Vec.filled<FluidFaceWB>(size,FluidFaceWB {})
+        wb_y:Vec.filled<FluidFaceWB>(size,FluidFaceWB {})
+        wb_z:Vec.filled<FluidFaceWB>(size,FluidFaceWB {})
+        sp_x:Vec.filled<f32>(size,0.0),sp_y:Vec.filled<f32>(size,0.0),sp_z:Vec.filled<f32>(size,0.0)
+        water:Vec.filled<f32>(size,0.0),pressure:Vec.filled<f32>(size,0.0)
+        source:Vec.filled<f32>(size,0.0),diagonal:move diagonal,active:[],max_y:b.levels+1
+    }
+}
+
+pub fn ImpactGrid3D.volume(tank:ImpactGrid3D) -> f64 {
+    let mass=0.0f64
+    for a in tank.particles { mass+=a.mass.to_f64() }
+    let h=tank.box.pitch.to_f64()
+    mass*h*h*h
+}
+
+priv fn fluid_local(b:ImpactBox3D,p:V3) -> V3 {
+    p.sub(b.corner).mul(1.0/b.pitch).add(v3(1.0,1.0,1.0))
+}
+
+priv fn fluid_world(b:ImpactBox3D,p:V3) -> V3 {
+    b.corner.add(p.sub(v3(1.0,1.0,1.0)).mul(b.pitch))
+}
+
+// Stratify a column. A partial last layer changes the marker weights,
+// never the location of the bottom or the volume of the bed.
+priv fn fluid_column(mut points:Vec<ImpactMarker>,x:f32,z:f32,depth:f32) {
+    if depth<=0.0 { return }
+    let count=std.num.max<u64>(1,(2.0*depth+0.5).to_u64())
+    let dy=depth/count.to_f32()
+    for i in 0..count {
+        let y=1.0+dy*(i.to_f32()+0.5)
+        for u in [0.25f32,0.75] {
+            for v in [0.25f32,0.75] {
+                points.push(ImpactMarker { p:v3(x+u,y,z+v),v:v3(0.0,0.0,0.0),mass:0.25*dy })
+            }
+        }
+    }
+}
+
+
+/// Introduce an airborne sphere, before first contact. The full
+/// displaced volume and the incident velocity go into the same solve.
+pub fn ImpactGrid3D.drop(mut tank:ImpactGrid3D,center:V3,velocity:V3,radius:f32) fails { Error } {
+    tank.ligament(center,velocity,radius,1.0)?
+}
+
+/// Hand an elongated falling bead over without changing its mass or
+/// making its silhouette snap round. The stretch is along the velocity.
+/// The transverse contraction makes the determinant exactly one.
+pub fn ImpactGrid3D.ligament(mut tank:ImpactGrid3D,center:V3,velocity:V3,radius:f32,stretch:f32) fails { Error } {
+    let b=tank.box
+    let r=radius/b.pitch
+    let p=fluid_local(b,center)
+    let edge=(b.side+1).to_f32()
+    let reach=r*stretch
+    if r<=0.0 || stretch<1.0 || p.x-reach<1.0 || p.z-reach<1.0 || p.y-reach<1.0 ||
+       p.x+reach>edge || p.z+reach>edge || p.y+reach>(b.levels+1).to_f32() ||
+       !std.f32.is_finite(p.x+p.z+p.y+reach+velocity.length()) {
+        fail err(ErrorKind.Verify,"impact grid: drop must fit in the tank")
+    }
+    let axis=if velocity.length()>0.000001 { velocity.unit() } else { v3(0.0,1.0,0.0) }
+    let width=1.0/std.f32.sqrt(stretch)
+    let first=tank.particles.len()
+    let count=std.num.max<u64>(1,(4.0*r+0.5).to_u64())
+    let pitch=2.0*r/count.to_f32()
+    let half=0.5*(count-1).to_f32()
+    for j in 0..count {
+        for k in 0..count {
+            for i in 0..count {
+                let d=v3(i.to_f32()-half,j.to_f32()-half,k.to_f32()-half).mul(pitch)
+                if d.dot(d)>r*r { continue }
+                let stretched=d.mul(width).add(axis.mul((stretch-width)*axis.dot(d)))
+                tank.particles.push(ImpactMarker { p:p.add(stretched),v:velocity,mass:0.0 })
+            }
+        }
+    }
+    let mass=4.0*std.f32.PI*r*r*r/(3.0*(tank.particles.len()-first).to_f32())
+    for i in first..tank.particles.len() { tank.particles[i].mass=mass }
+    tank.fastest=std.num.max<f32>(tank.fastest,velocity.length())
+}
+
+// Trilinear push/pull into power-of-two aligned SoA face planes. Preserves exact
+// per-particle accumulation order and bit-for-bit floating-point arithmetic.
+priv fn fluid_push_wb(mut wb:Vec<FluidFaceWB>,s:FluidStencil,mass:f32,speed:f32) {
+    let j=s.base
+    let n=s.n
+    let a=s.a
+    let b=s.b
+    let c=s.c
+    let lo=mass*(1.0-b)
+    let hi=mass*b
+    let aa=lo*(1.0-a)
+    let ab=lo*a
+    let ba=hi*(1.0-a)
+    let bb=hi*a
+    let d=1.0-c
+    let k=j+s.area
+    let w0=aa*d
+    let q0=wb[j]
+    wb[j]=FluidFaceWB { weight:q0.weight+w0,before:q0.before+speed*w0 }
+    let w1=ab*d
+    let q1=wb[j+1]
+    wb[j+1]=FluidFaceWB { weight:q1.weight+w1,before:q1.before+speed*w1 }
+    let w2=ba*d
+    let q2=wb[j+n]
+    wb[j+n]=FluidFaceWB { weight:q2.weight+w2,before:q2.before+speed*w2 }
+    let w3=bb*d
+    let q3=wb[j+n+1]
+    wb[j+n+1]=FluidFaceWB { weight:q3.weight+w3,before:q3.before+speed*w3 }
+    let w4=aa*c
+    let q4=wb[k]
+    wb[k]=FluidFaceWB { weight:q4.weight+w4,before:q4.before+speed*w4 }
+    let w5=ab*c
+    let q5=wb[k+1]
+    wb[k+1]=FluidFaceWB { weight:q5.weight+w5,before:q5.before+speed*w5 }
+    let w6=ba*c
+    let q6=wb[k+n]
+    wb[k+n]=FluidFaceWB { weight:q6.weight+w6,before:q6.before+speed*w6 }
+    let w7=bb*c
+    let q7=wb[k+n+1]
+    wb[k+n+1]=FluidFaceWB { weight:q7.weight+w7,before:q7.before+speed*w7 }
+}
+
+priv fn fluid_pull_sp(sp:[f32],s:FluidStencil) -> f32 {
+    let i=s.base
+    let n=s.n
+    let a=s.a
+    let b=s.b
+    let lo=1.0-b
+    let aa=lo*(1.0-a)
+    let ab=lo*a
+    let ba=b*(1.0-a)
+    let bb=b*a
+    let j=i+s.area
+    let u=sp[i]*aa+sp[i+1]*ab+sp[i+n]*ba+sp[i+n+1]*bb
+    let v=sp[j]*aa+sp[j+1]*ab+sp[j+n]*ba+sp[j+n+1]*bb
+    u+(v-u)*s.c
+}
+
+@inline
+priv fn fluid_stencils(p: V3, n: u64, area: u64) -> FluidStencils {
+    let x0 = p.x.to_u64()
+    let y0 = p.y.to_u64()
+    let z0 = p.z.to_u64()
+    let fx0 = p.x - x0.to_f32()
+    let fy0 = p.y - y0.to_f32()
+    let fz0 = p.z - z0.to_f32()
+    let x1 = if fx0 < 0.5 { x0 - 1 } else { x0 }
+    let fx1 = if fx0 < 0.5 { fx0 + 0.5 } else { fx0 - 0.5 }
+    let y1 = if fy0 < 0.5 { y0 - 1 } else { y0 }
+    let fy1 = if fy0 < 0.5 { fy0 + 0.5 } else { fy0 - 0.5 }
+    let z1 = if fz0 < 0.5 { z0 - 1 } else { z0 }
+    let fz1 = if fz0 < 0.5 { fz0 + 0.5 } else { fz0 - 0.5 }
+    FluidStencils {
+        cell: x0 + n * (z0 + n * y0)
+        y0
+        x: FluidStencil { base: x0 + n * (z1 + n * y1), n, area, a: fx0, b: fz1, c: fy1 }
+        y: FluidStencil { base: x1 + n * (z1 + n * y0), n, area, a: fx1, b: fz1, c: fy0 }
+        z: FluidStencil { base: x1 + n * (z0 + n * y1), n, area, a: fx1, b: fz0, c: fy1 }
+    }
+}
+
+priv fn fluid_scatter(mut t:ImpactGrid3D) {
+    let n=t.box.side+2
+    let area=n*n
+    let size=t.water.len()
+    let clear_end=std.num.min<u64>(size,(t.max_y+2)*area)
+    for i in 0..clear_end {
+        t.wb_x[i]=FluidFaceWB {}
+        t.wb_y[i]=FluidFaceWB {}
+        t.wb_z[i]=FluidFaceWB {}
+        t.sp_x[i]=0.0
+        t.sp_y[i]=0.0
+        t.sp_z[i]=0.0
+    }
+    for k in t.active { t.water[k]=0.0 }
+    t.active.clear()
+    let top=0u64
+    let pts=t.particles.view_of()
+    for idx in 0..pts.len {
+        let a=pts[idx]
+        let st = fluid_stencils(a.p, n, area)
+        if st.y0 > top { top = st.y0 }
+        if t.water[st.cell] == 0.0 { t.active.push(st.cell) }
+        t.water[st.cell] += a.mass
+        fluid_push_wb(mut t.wb_x, st.x, a.mass, a.v.x)
+        fluid_push_wb(mut t.wb_y, st.y, a.mass, a.v.y)
+        fluid_push_wb(mut t.wb_z, st.z, a.mass, a.v.z)
+    }
+    t.max_y=top
+}
+
+// Check the domain before any index can reach a staggered stencil.
+priv fn restore_markers(mut tank: ImpactGrid3D, data: [u8], offset: u64, count: u64, peak: f32) -> bool {
+    tank.fastest = peak
+    let b = tank.box
+    let hi = (b.side+1).to_f32()
+    let top = (b.levels+1).to_f32()
+    tank.particles.reserve(count)
+    for i in 0..count {
+        let k = offset + 28*i
+        let p = cut_vec(data,k)
+        let v = cut_vec(data,k+12)
+        let w = cut_float(data,k+24)
+        if !std.f32.is_finite(p.x+p.y+p.z+v.x+v.y+v.z+w) || w <= 0.0 ||
+           p.x < 1.0 || p.x >= hi || p.z < 1.0 || p.z >= hi || p.y < 1.0 || p.y >= top { return false }
+        tank.particles.push(ImpactMarker { p, v, mass:w })
+    }
+    true
+}
+
+priv fn fluid_bound(x:f32,hi:f32) -> f32 {
+    std.num.min<f32>(hi-0.055,std.num.max<f32>(1.055,x))
+}
+
+priv fn fluid_move(mut t:ImpactGrid3D,dt:f32) fails { Error } {
+    let n=t.box.side+2
+    let area=n*n
+    let h=(t.box.levels+1).to_f32()
+    let end=(t.box.side+1).to_f32()
+    let step=dt/t.box.pitch
+    let flip=t.box.flip
+    let fastest=0.0f32
+    let sx=t.sp_x.view_of()
+    let sy=t.sp_y.view_of()
+    let sz=t.sp_z.view_of()
+    for i in 0..t.particles.len() {
+        let a=t.particles[i]
+        let st = fluid_stencils(a.p, n, area)
+        let u = fluid_pull_sp(sx, st.x)
+        let v = fluid_pull_sp(sy, st.y)
+        let w = fluid_pull_sp(sz, st.z)
+        let speed=a.v.mul(flip).add(v3(u,v,w))
+        let q=a.p.add(speed.mul(step))
+        let next=v3(fluid_bound(q.x,end),fluid_bound(q.y,h),fluid_bound(q.z,end))
+        if next.x!=q.x { speed.x=0.0 }
+        if next.y!=q.y { speed.y=0.0 }
+        if next.z!=q.z { speed.z=0.0 }
+        if !std.f32.is_finite(q.x+q.y+q.z) { fail err(ErrorKind.Verify,"impact grid: non-finite transport") }
+        fastest=std.num.max<f32>(fastest,speed.dot(speed))
+        t.particles[i]=ImpactMarker { p:next,v:speed,..a }
+    }
+    t.fastest=std.f32.sqrt(fastest)
+}
+
+/// Advance an interval, subdividing on the advective and capillary
+/// Courant bounds. No dependency on playback rate or camera.
+pub fn ImpactGrid3D.advance(mut t:ImpactGrid3D,span:f32) fails { Error } {
+    if !(span>0.0 && std.f32.is_finite(span)) { fail err(ErrorKind.Verify,"impact grid: invalid interval") }
+    let b=t.box
+    let waves=std.f32.sqrt(b.gravity*b.pitch+3.14*b.tension/b.pitch)
+    let remaining=span
+    let count=0u64
+    while remaining>0.0 {
+        let dt=std.num.min<f32>(remaining,0.6*b.pitch/(t.fastest+waves))
+        if count>=2048 || dt<=0.0 { fail err(ErrorKind.Verify,"impact grid: reduce speed or step duration") }
+        fluid_scatter(mut t)
+        fluid_project(mut t,dt)
+        fluid_move(mut t,dt)?
+        remaining-=dt
+        count+=1
+    }
+}
+// Run the control experiments in the same domain at the same elapsed
+// time. A pair of independent splashes cannot lift the centre above the
+// taller of the two isolated rims.
+priv fn ridge_probe(left:bool,right:bool) -> f32 fails { Error } {
+    let b=ImpactBox3D {
+        corner:v3(-0.506,0.0,-0.506),side:44,levels:21,pitch:0.023
+        gravity:0.0247,tension:0.000044,flip:0.958
+    }
+    let tank=ImpactGrid3D.new(b)?
+    for j in 1..b.side+1 {
+        for i in 1..b.side+1 {
+            fluid_column(mut tank.particles,i.to_f32(),j.to_f32(),0.066/b.pitch)
+        }
+    }
+    let bed=tank.particles.len()
+    if left { tank.drop(v3(-0.228,0.165,0.0),v3(0.011,-0.421,0.0),0.091)? }
+    if right { tank.drop(v3(0.228,0.157,0.018),v3(-0.023,-0.382,-0.012),0.083)? }
+    let total=tank.volume()
+    for i in 0..24 { tank.advance(0.125)? }
+    assert tank.volume()==total
+    let lifted=0.0f32
+    for i in 0..bed {
+        let p=fluid_world(b,tank.particles[i].p)
+        if std.f32.abs(p.x)<0.065 && std.f32.abs(p.z)<0.139 {
+            lifted=std.num.max<f32>(lifted,p.y)
+        }
+    }
+    lifted
+}
+
+test "bloodshot.impact: two converging rims lift the original bed into a shared ridge" {
+    let left=ridge_probe(true,false)?
+    let right=ridge_probe(false,true)?
+    let pair=ridge_probe(true,true)?
+    assert left>0.085 && right>0.085
+    assert pair>1.24*std.num.max<f32>(left,right)
+}
+
+test "bloodshot.impact: free fall, dry floor contact and replay preserve one drop" {
+    let b=ImpactBox3D {
+        corner:v3(-0.32,0.0,-0.32),side:16,levels:14,pitch:0.04
+        gravity:0.06,tension:0.0
+    }
+    let a=ImpactGrid3D.new(b)?
+    let c=ImpactGrid3D.new(b)?
+    let rest=v3(0.0,0.39,0.0)
+    let speed=v3(0.011,-0.12,0.0)
+    a.drop(rest,speed,0.08)?
+    c.drop(rest,speed,0.08)?
+    let volume=4.0*std.f64.PI*0.08*0.08*0.08/3.0
+    assert std.f64.abs(a.volume()/volume-1.0)<0.00001
+    for i in 0..5 {
+        a.advance(0.5)?
+        c.advance(0.5)?
+        if i==0 {
+            let mean=0.0f32
+            for p in a.particles { mean+=p.v.y }
+            assert std.f32.abs(mean/a.particles.len().to_f32()+0.15)<0.005
+        }
+    }
+    let min_y=1.0f32
+    let max_x=0.0f32
+    for i in 0..a.particles.len() {
+        let p=fluid_world(b,a.particles[i].p)
+        assert a.particles[i].p.sub(c.particles[i].p).length()==0.0
+        assert a.particles[i].v.sub(c.particles[i].v).length()==0.0
+        min_y=std.num.min<f32>(p.y,min_y)
+        max_x=std.num.max<f32>(std.f32.abs(p.x),max_x)
+    }
+    assert min_y>=0.0 && min_y<0.02 && max_x>0.10
+    assert std.f64.abs(a.volume()/volume-1.0)<0.00001
+}

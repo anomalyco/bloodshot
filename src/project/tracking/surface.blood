@@ -1,0 +1,498 @@
+/// Validation for triangular surface tracks and their optional cloth fields.
+///
+/// Covers topology, fold and self-overlap
+/// sweeps, cloth warp bounds, resolution budgeting, and strict dense decoding.
+namespace bloodshot
+
+priv const PROJ_SRF_MAX_WORDS: i64 = 4_194_304
+priv const PROJ_SRF_DENSE_WORDS: i64 = 16_777_216
+priv const PROJ_SRF_PX: i64 = 65_536
+priv const PROJ_SRF_UV_SCALE: i64 = 32_768
+priv const PROJ_SRF_LIGHT_SCALE: i64 = 4_096
+priv const PROJ_SRF_MAX_F64: f64 = 1.7976931348623157e308
+
+/// Count UTF-8 code points for dense base64 framing.
+priv fn proj_srf_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 { count += 1 }
+    }
+    count
+}
+
+priv fn proj_srf_expected_msg(expected: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..expected.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(expected[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn proj_srf_fields(value: PJson, expected: [str], field: str) fails { ProjError } {
+    let msg = "$field: expected exactly ${proj_srf_expected_msg(expected)}"
+    let .Obj(entries) = value else { fail proj_failed(msg) }
+    let ok = entries.len() == expected.len()
+    if ok {
+        for i in 0..entries.len() {
+            if !proj_slice_has(expected, entries[i].key) { ok = false; break }
+        }
+    }
+    if ok {
+        for i in 0..expected.len() {
+            if pjson_find(entries.view_of(), expected[i]).is_none() { ok = false; break }
+        }
+    }
+    if !ok { fail proj_failed(msg) }
+}
+
+priv fn proj_srf_integer(value: PJson, low: i64, high: i64, field: str) -> i64 fails { ProjError } {
+    if value is .Int(n) {
+        if n >= low && n <= high { return n }
+    }
+    fail proj_failed("$field: expected an integer in $low..$high")
+}
+
+priv fn proj_srf_is_number(value: PJson, low: f64, high: f64) -> bool {
+    match value {
+        .Int(_) | .Float(_) | .BigInt(_) => match pjson_as_f64(value) {
+            .Some(x) => x >= low && x <= high,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn proj_srf_num_f64(value: PJson) -> Option<f64> {
+    pjson_as_f64(value)
+}
+
+@derive(Copy)
+pub struct ProjSrfPt { pub x: f64, pub y: f64 }
+@derive(Copy)
+pub struct ProjSrfTri { pub i: u64, pub j: u64, pub k: u64, pub area: f64 }
+@derive(Copy)
+pub struct ProjSrfEdge { pub i: u64, pub j: u64 }
+@derive(Copy)
+pub struct ProjSrfMotion { pub x: f64, pub y: f64, pub dx: f64, pub dy: f64 }
+@derive(Copy)
+pub struct ProjSrfBox { pub left: f64, pub right: f64, pub low: f64, pub high: f64, pub i: u64, pub j: u64 }
+pub struct ProjSrfTopo { pub triangles: Vec<ProjSrfTri>, pub border: Vec<ProjSrfEdge> }
+
+priv fn proj_srf_points(value: PJson, count: i64, field: str) -> Vec<ProjSrfPt> fails { ProjError } {
+    let .Arr(items) = value else { fail proj_failed("$field: expected $count points") }
+    if items.len().to_i64() != count { fail proj_failed("$field: expected $count points") }
+    let out = Vec.with_capacity<ProjSrfPt>(items.len())
+    for i in 0..items.len() {
+        let .Arr(p) = items[i] else {
+            fail proj_failed("$field[$i]: expected [x,y] in ±$PROJ_SRF_PX pixels")
+        }
+        let ok = p.len() == 2
+            && proj_srf_is_number(p[0], -PROJ_SRF_PX.to_f64(), PROJ_SRF_PX.to_f64())
+            && proj_srf_is_number(p[1], -PROJ_SRF_PX.to_f64(), PROJ_SRF_PX.to_f64())
+        if !ok {
+            fail proj_failed("$field[$i]: expected [x,y] in ±$PROJ_SRF_PX pixels")
+        }
+        out.push(ProjSrfPt { x: proj_srf_num_f64(p[0]) ?? 0.0, y: proj_srf_num_f64(p[1]) ?? 0.0 })
+    }
+    out
+}
+
+priv fn proj_srf_topology(grid: PJson, width: i64, height: i64) -> ProjSrfTopo fails { ProjError } {
+    let ok = pjson_str_eq(pjson_get(grid, "coordinates") ?? PJson.Null, "pixel_centers_0_based")
+        && pjson_str_eq(pjson_get(grid, "order") ?? PJson.Null, "row_major_top_down")
+        && pjson_str_eq(pjson_get(grid, "diagonal") ?? PJson.Null, "tl_br")
+    if !ok { fail proj_failed("grid: expected row-major pixel centers with TL-BR diagonals") }
+    let cols = pjson_get_i64(grid, "cols") ?? 0
+    let rows = pjson_get_i64(grid, "rows") ?? 0
+    let ref = proj_srf_points(pjson_get(grid, "reference") ?? PJson.Null, cols * rows, "grid.reference")?
+    let x0 = ref[0].x; let y0 = ref[0].y
+    let last = ref[ref.len() - 1]
+    let x1 = last.x; let y1 = last.y
+    if !(0.0 <= x0 && x0 < x1 && x1 <= (width - 1).to_f64()
+        && 0.0 <= y0 && y0 < y1 && y1 <= (height - 1).to_f64()) {
+        fail proj_failed("grid.reference: expected a positive rectangle inside the image")
+    }
+    let dx = (x1 - x0) / (cols - 1).to_f64()
+    let dy = (y1 - y0) / (rows - 1).to_f64()
+    let cu = cols.to_u64(); let n = ref.len()
+    let triangles: Vec<ProjSrfTri> = []
+    for i in 0..n {
+        let x = ref[i].x; let y = ref[i].y
+        let r = i / cu; let c = i % cu
+        let bad = x != ref[c].x || y != ref[r * cu].y
+            || std.f64.abs(x - (x0 + c.to_f64() * dx)) > 1e-6
+            || std.f64.abs(y - (y0 + r.to_f64() * dy)) > 1e-6
+        if bad { fail proj_failed("grid.reference[$i]: expected a regular row-major rectangle") }
+        if c > 0 && r > 0 {
+            let tl = i - cu - 1; let tr = i - cu; let bl = i - 1
+            let w = x - ref[bl].x; let h = y - ref[tr].y
+            if w <= 0.0 || h <= 0.0 || w * h == 0.0 {
+                fail proj_failed("grid.reference: degenerate cell")
+            }
+            let area = w * h
+            triangles.push(ProjSrfTri { i: tl, j: tr, k: i, area: area })
+            triangles.push(ProjSrfTri { i: tl, j: i, k: bl, area: area })
+        }
+    }
+    let border_idx: Vec<u64> = []
+    for j in 0..(cu - 1) { border_idx.push(j) }
+    let j1: u64 = cu - 1
+    while j1 + cu < n { border_idx.push(j1); j1 += cu }
+    let j2: u64 = n - 1
+    while j2 + cu > n { border_idx.push(j2); j2 -= 1 }
+    let j3: u64 = n - cu
+    while j3 > 0 { border_idx.push(j3); j3 -= cu }
+    let border: Vec<ProjSrfEdge> = []
+    for k in 0..border_idx.len() {
+        let a = border_idx[k]
+        let b = if k + 1 < border_idx.len() { border_idx[k + 1] } else { border_idx[0] }
+        border.push(ProjSrfEdge { i: a, j: b })
+    }
+    ProjSrfTopo { triangles: move triangles, border: move border }
+}
+
+priv fn proj_srf_area(a: ProjSrfMotion, b: ProjSrfMotion, c: ProjSrfMotion) -> (f64, f64, f64) {
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let dux = b.dx - a.dx
+    let duy = b.dy - a.dy
+    let vx = c.x - a.x
+    let vy = c.y - a.y
+    let dvx = c.dx - a.dx
+    let dvy = c.dy - a.dy
+    (ux * vy - uy * vx, ux * dvy - uy * dvx + dux * vy - duy * vx, dux * dvy - duy * dvx)
+}
+
+priv fn proj_srf_sweep_min(value: f64, slope: f64, quadratic: f64) -> f64 {
+    if -2.0 * quadratic < slope && slope < 0.0 {
+        return value - slope * slope / (4.0 * quadratic)
+    }
+    value
+}
+
+priv fn proj_srf_touch(a: ProjSrfMotion, b: ProjSrfMotion, p: ProjSrfMotion) -> bool {
+    let (value, slope, quadratic) = proj_srf_area(a, b, p)
+    let roots: Vec<f64> = []
+    if quadratic != 0.0 {
+        let disc = slope * slope - 4.0 * quadratic * value
+        if disc < 0.0 { return false }
+        let q = -0.5 * (slope + std.f64.copysign(std.f64.sqrt(disc), slope))
+        if q != 0.0 {
+            roots.push(q / quadratic)
+            roots.push(value / q)
+        } else {
+            roots.push(0.0)
+        }
+    } else if slope != 0.0 {
+        roots.push(-value / slope)
+    } else if value != 0.0 {
+        return false
+    }
+    let ax = a.x - p.x
+    let ay = a.y - p.y
+    let dax = a.dx - p.dx
+    let day = a.dy - p.dy
+    let bx = b.x - p.x
+    let by = b.y - p.y
+    let dbx = b.dx - p.dx
+    let dby = b.dy - p.dy
+    if roots.len() == 0 {
+        return proj_srf_sweep_min(ax * bx + ay * by, ax * dbx + ay * dby + dax * bx + day * by,
+            dax * dbx + day * dby) <= 0.0
+    }
+    for r in 0..roots.len() {
+        let t = roots[r]
+        if 0.0 <= t && t <= 1.0 {
+            if (ax + t * dax) * (bx + t * dbx) + (ay + t * day) * (by + t * dby) <= 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn proj_srf_box_cmp(a: ProjSrfBox, b: ProjSrfBox) -> Ordering {
+    if a.left < b.left { return Ordering.Less }
+    if a.left > b.left { return Ordering.Greater }
+    if a.right < b.right { return Ordering.Less }
+    if a.right > b.right { return Ordering.Greater }
+    if a.low < b.low { return Ordering.Less }
+    if a.low > b.low { return Ordering.Greater }
+    if a.high < b.high { return Ordering.Less }
+    if a.high > b.high { return Ordering.Greater }
+    if a.i < b.i { return Ordering.Less }
+    if a.i > b.i { return Ordering.Greater }
+    if a.j < b.j { return Ordering.Less }
+    if a.j > b.j { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn proj_srf_geometry(points: [ProjSrfPt], prior: [ProjSrfPt], has_prev: bool,
+    triangles: [ProjSrfTri], border: [ProjSrfEdge], field: str, projected: bool) fails { ProjError } {
+    let motion = Vec.with_capacity<ProjSrfMotion>(points.len())
+    for i in 0..points.len() {
+        let x = points[i].x; let y = points[i].y
+        let px = prior[i].x; let py = prior[i].y
+        motion.push(ProjSrfMotion { x: x, y: y, dx: px - x, dy: py - y })
+    }
+    for ti in 0..triangles.len() {
+        let t = triangles[ti]
+        let (v, s, q) = proj_srf_area(motion[t.i], motion[t.j], motion[t.k])
+        let area = proj_srf_sweep_min(v, s, q)
+        if projected {
+            if area <= 0.0 {
+                fail proj_failed("$field: overlapping or reversed sheet needs varying depth")
+            }
+        } else if 100.0 * area < 14.0 * t.area {
+            fail proj_failed("$field: triangle ${t.i},${t.j},${t.k} folds or falls below 0.14 of reference area")
+        }
+    }
+    let boxes: Vec<ProjSrfBox> = []
+    for ei in 0..border.len() {
+        let e = border[ei]; let i = e.i; let j = e.j
+        let x = points[i].x; let y = points[i].y
+        let u = points[j].x; let v = points[j].y
+        let px = prior[i].x; let py = prior[i].y
+        let pu = prior[j].x; let pv = prior[j].y
+        let left = std.f64.min(std.f64.min(x, u), std.f64.min(px, pu))
+        let right = std.f64.max(std.f64.max(x, u), std.f64.max(px, pu))
+        let low = std.f64.min(std.f64.min(y, v), std.f64.min(py, pv))
+        let high = std.f64.max(std.f64.max(y, v), std.f64.max(py, pv))
+        boxes.push(ProjSrfBox { left: left, right: right, low: low, high: high, i: i, j: j })
+    }
+    boxes.sort_by(|a: ProjSrfBox, b: ProjSrfBox| -> Ordering { proj_srf_box_cmp(a, b) })
+    for index in 0..boxes.len() {
+        let outer = boxes[index]
+        let a = motion[outer.i]; let b = motion[outer.j]
+        for inner_i in index + 1..boxes.len() {
+            let inner = boxes[inner_i]
+            if inner.left > outer.right { break }
+            if inner.low > outer.high || inner.high < outer.low || outer.i == inner.j || outer.j == inner.i {
+                continue
+            }
+            let c = motion[inner.i]; let d = motion[inner.j]
+            let overlap = if !has_prev {
+                proj_srf_area(a, b, c).0 * proj_srf_area(a, b, d).0 <= 0.0
+                    && proj_srf_area(c, d, a).0 * proj_srf_area(c, d, b).0 <= 0.0
+            } else {
+                proj_srf_touch(a, b, c) || proj_srf_touch(a, b, d)
+                    || proj_srf_touch(c, d, a) || proj_srf_touch(c, d, b)
+            }
+            if overlap {
+                fail proj_failed("$field: self-overlap at edges ${outer.i},${outer.j} and ${inner.i},${inner.j}")
+            }
+        }
+    }
+}
+
+priv fn proj_srf_reason_ok(reason: PJson) -> bool {
+    let .Some(s) = pjson_as_str(reason) else { return false }
+    s == "weak_support" || s == "planar_degenerate" || s == "planar_fold"
+        || s == "texture" || s == "singular" || s == "fold"
+}
+
+priv fn proj_srf_any_truthy(conf: PJson) -> bool {
+    if conf is .Arr(items) {
+        for i in 0..items.len() {
+            if (proj_srf_num_f64(items[i]) ?? 0.0) != 0.0 { return true }
+        }
+    }
+    false
+}
+
+priv fn proj_srf_conf_ok(conf: PJson, n: i64) -> bool {
+    if conf is .Arr(items) {
+        if items.len().to_i64() != n { return false }
+        for i in 0..items.len() {
+            if !proj_srf_is_number(items[i], 0.0, 1.0) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn proj_srf_conf_all_one(conf: PJson) -> bool {
+    if conf is .Arr(items) {
+        for i in 0..items.len() {
+            if (proj_srf_num_f64(items[i]) ?? 0.0) != 1.0 { return false }
+        }
+    }
+    true
+}
+
+priv fn proj_srf_points_equal(a: PJson, b: PJson) -> bool {
+    let .Arr(ai) = a else { return false }
+    let .Arr(bi) = b else { return false }
+    if ai.len() != bi.len() { return false }
+    for i in 0..ai.len() {
+        let .Arr(ap) = ai[i] else { return false }
+        let .Arr(bp) = bi[i] else { return false }
+        if ap.len() != bp.len() { return false }
+        for k in 0..ap.len() {
+            if (proj_srf_num_f64(ap[k]) ?? -1.0) != (proj_srf_num_f64(bp[k]) ?? -2.0) { return false }
+        }
+    }
+    true
+}
+
+priv fn proj_srf_depths_ok(depths: PJson, n: i64) -> bool {
+    if depths is .Arr(items) {
+        if items.len().to_i64() != n { return false }
+        for i in 0..items.len() {
+            if !proj_srf_is_number(items[i], 0.0, 1.0) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn proj_srf_validate(track: PJson) -> PJson fails { ProjError } {
+    let folded = pjson_has(track, "depths")
+    let cloth_key = pjson_has(track, "cloth")
+    if folded && cloth_key {
+        proj_srf_fields(
+            track,
+            ["cloth", "depths", "from", "frames", "grid", "height", "model", "reference_frame", "to", "version", "width"],
+            "track"
+        )?
+    } else if folded {
+        proj_srf_fields(
+            track,
+            ["depths", "from", "frames", "grid", "height", "model", "reference_frame", "to", "version", "width"],
+            "track"
+        )?
+    } else if cloth_key {
+        proj_srf_fields(
+            track,
+            ["cloth", "from", "frames", "grid", "height", "model", "reference_frame", "to", "version", "width"],
+            "track"
+        )?
+    } else {
+        proj_srf_fields(track, ["from", "frames", "grid", "height", "model", "reference_frame", "to", "version", "width"], "track")?
+    }
+    let version_v = pjson_get(track, "version") ?? PJson.Null
+    let version_ok = match version_v { .Int(v) => v == 1, _ => false }
+    if !version_ok { fail proj_failed("version: expected integer 1") }
+    if !pjson_str_eq(pjson_get(track, "model") ?? PJson.Null, "surface") {
+        fail proj_failed("model: expected surface")
+    }
+    let width = proj_srf_integer(pjson_get(track, "width") ?? PJson.Null, 129, 8192, "width")?
+    let height = proj_srf_integer(pjson_get(track, "height") ?? PJson.Null, 129, 8192, "height")?
+    let first = proj_srf_integer(pjson_get(track, "from") ?? PJson.Null, 0, 2_147_483_645, "from")?
+    let end_hi = if first + 10_000 < 2_147_483_647 { first + 10_000 } else { 2_147_483_647 }
+    let end = proj_srf_integer(pjson_get(track, "to") ?? PJson.Null, first + 2, end_hi, "to")?
+    let reference = proj_srf_integer(pjson_get(track, "reference_frame") ?? PJson.Null, first, end - 1, "reference_frame")?
+    let frames_v = pjson_get(track, "frames") ?? PJson.Null
+    let frames_len_ok = if frames_v is .Arr(fi) { fi.len().to_i64() == end - first } else { false }
+    if !frames_len_ok { fail proj_failed("frames: expected one observation per frame in [from,to)") }
+    let frames_items = pjson_arr_items(frames_v)
+    let depths_items: Vec<PJson> = []
+    if folded {
+        let dv = pjson_get(track, "depths") ?? PJson.Null
+        let depths_ok = if dv is .Arr(di) { di.len() == frames_items.len() } else { false }
+        if !depths_ok { fail proj_failed("depths: expected one depth row per observation") }
+        depths_items = pjson_arr_items(dv)
+    }
+    let grid = pjson_get(track, "grid") ?? PJson.Null
+    proj_srf_fields(grid, ["cols", "coordinates", "diagonal", "order", "reference", "rows"], "grid")?
+    let cols = proj_srf_integer(pjson_get(grid, "cols") ?? PJson.Null, 2, 17, "grid.cols")?
+    let rows = proj_srf_integer(pjson_get(grid, "rows") ?? PJson.Null, 2, 17, "grid.rows")?
+    let n = cols * rows
+    let per_frame = if folded { 3 + 3 * n } else { 2 + 2 * n }
+    if per_frame * frames_items.len().to_i64() > PROJ_SRF_MAX_WORDS {
+        fail proj_failed("surface exceeds $PROJ_SRF_MAX_WORDS words")
+    }
+    let topo = proj_srf_topology(grid, width, height)?
+    let previous: Vec<ProjSrfPt> = []
+    let has_prev = false
+    for frame_idx in 0..frames_items.len() {
+        let frame = first + frame_idx.to_i64()
+        let field = "frame $frame"
+        let item = frames_items[frame_idx]
+        proj_srf_fields(
+            item,
+            ["confidence", "frame", "inliers", "matches", "min_area_ratio", "reason", "status", "support", "vertices"],
+            field
+        )?
+        let _ = proj_srf_integer(pjson_get(item, "frame") ?? PJson.Null, frame, frame, field)?
+        let matches = proj_srf_integer(pjson_get(item, "matches") ?? PJson.Null, 0, 384, "$field.matches")?
+        let _ = proj_srf_integer(pjson_get(item, "inliers") ?? PJson.Null, 0, matches, "$field.inliers")?
+        let support_v = pjson_get(item, "support") ?? PJson.Null
+        if !proj_srf_is_number(support_v, 0.0, 1.0) {
+            fail proj_failed("$field.support: expected 0..1")
+        }
+        let conf_v = pjson_get(item, "confidence") ?? PJson.Null
+        if !proj_srf_conf_ok(conf_v, n) {
+            fail proj_failed("$field.confidence: expected $n numbers in 0..1")
+        }
+        let status_v = pjson_get(item, "status") ?? PJson.Null
+        let reason_v = pjson_get(item, "reason") ?? PJson.Null
+        let points_v = pjson_get(item, "vertices") ?? PJson.Null
+        let ratio_v = pjson_get(item, "min_area_ratio") ?? PJson.Null
+        let depth_v = if folded { pjson_clone(depths_items[frame_idx]) } else { PJson.Null }
+        if frame != reference && pjson_str_eq(status_v, "lost") {
+            let bad = !proj_srf_reason_ok(reason_v) || !(points_v is .Null) || !(ratio_v is .Null)
+                || proj_srf_any_truthy(conf_v) || (folded && !(depth_v is .Null))
+            if bad { fail proj_failed("$field: inconsistent loss record") }
+            previous = []
+            has_prev = false
+            continue
+        }
+        let expected_status = if frame == reference { "reference" } else { "tracked" }
+        if !pjson_str_eq(status_v, expected_status) || !(reason_v is .Null) {
+            fail proj_failed("$field: invalid status or reason")
+        }
+        if folded {
+            if !proj_srf_depths_ok(depth_v, n) {
+                fail proj_failed("$field: expected $n vertex depths in 0..1")
+            }
+            if !(ratio_v is .Null) {
+                fail proj_failed("$field: projected area bound must be null for a depth mesh")
+            }
+        } else if !proj_srf_is_number(ratio_v, 0.14, PROJ_SRF_MAX_F64) {
+            fail proj_failed("$field.min_area_ratio: expected a finite number >= 0.14")
+        }
+        let points = proj_srf_points(points_v, n, "$field.vertices")?
+        if frame == reference {
+            let ref_ok = if !folded {
+                proj_srf_points_equal(points_v, pjson_get(grid, "reference") ?? PJson.Null)
+            } else { true }
+            if !ref_ok || !proj_srf_conf_all_one(conf_v) {
+                fail proj_failed("$field: expected the fixed reference grid with unit confidence")
+            }
+        }
+        if !folded {
+            let prior = if has_prev { previous.clone() } else { points.clone() }
+            proj_srf_geometry(points.view_of(), prior.view_of(), has_prev,
+                topo.triangles.view_of(), topo.border.view_of(), field, false)?
+        } else {
+            let dmax: f64 = if depth_v is .Arr(di) {
+                let m: f64 = -1.0
+                for k in 0..di.len() {
+                    let x = proj_srf_num_f64(di[k]) ?? 0.0
+                    if k == 0 || x > m { m = x }
+                }
+                m
+            } else { 0.0 }
+            let dmin: f64 = if depth_v is .Arr(di) {
+                let m: f64 = 2.0
+                for k in 0..di.len() {
+                    let x = proj_srf_num_f64(di[k]) ?? 0.0
+                    if k == 0 || x < m { m = x }
+                }
+                m
+            } else { 0.0 }
+            if dmax == dmin {
+                proj_srf_geometry(points.view_of(), points.view_of(), false,
+                    topo.triangles.view_of(), topo.border.view_of(), field, true)?
+            }
+        }
+        previous = points
+        has_prev = true
+    }
+    if cloth_key {
+        proj_srf_validate_cloth(track)?
+    }
+    PJson.Null
+}

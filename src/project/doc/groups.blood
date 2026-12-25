@@ -1,0 +1,370 @@
+/// Validation of spatial parent groups, isolated layer ordering, and source-picture events.
+namespace bloodshot
+
+priv const PROJ_MAX_GROUPS: u64 = 4096
+priv const PROJ_MAX_GROUP_DEPTH: u64 = 64
+priv const PROJ_MAX_ISOLATION_PIXELS: i64 = 3840 * 2160
+
+priv const PROJ_MAX_EVENTS: u64 = 10_000
+priv const PROJ_MAX_EVENT_TAGS: u64 = 32
+priv const PROJ_MAX_EVENT_TAG_CHARS: u64 = 64
+priv const PROJ_MAX_EVENT_KIND_CHARS: u64 = 64
+priv const PROJ_MAX_EVENT_META: u64 = 16
+priv const PROJ_EVENT_PPM: i64 = 1_000_000
+priv const PROJ_EVENT_SUB_FRAME_MAX: i64 = 999_999
+priv const PROJ_EVENT_WORLD_MM: i64 = 1_000_000_000_000
+
+@derive(Copy)
+pub struct ProjPaintSpan {
+    pub start: i64
+    pub end: i64
+    pub track: i64
+    pub unit: u64
+    pub seq: u64
+}
+
+@derive(Copy)
+pub struct ProjActiveSpan {
+    pub end: i64
+    pub track: i64
+    pub unit: u64
+}
+
+priv fn proj_group_chain(entries: [PJsonEntry], start_name: str, start_field: str, resolved: Map<str, u64>)
+    -> Vec<str> fails { ProjError } {
+    let path: Vec<str> = []
+    let seen = Set.new<str>()
+    let name = start_name.clone()
+    let field = start_field.clone()
+    while true {
+        proj_identifier_str(name, field)?
+        let .Some(gi) = pjson_find(entries, name) else {
+            fail proj_problem("invalid", field, "unknown group ID: $name")
+        }
+        if resolved.contains(name) { break }
+        proj_require(!seen.contains(name), field, "group parent cycle through $name")?
+        let _ = seen.insert(name.clone())
+        path.push(name.clone())
+        let group = entries[gi].value
+        let gfield = "groups.$name"
+        proj_fields(group, gfield, [], ["parent", "transform", "isolate", "blend", "shutter"])?
+        let .Some(pv) = pjson_get(group, "parent") else { break }
+        field = "$gfield.parent"
+        name = proj_identifier(pv, field)?
+    }
+    // Reverse to root-first order.
+    let out = Vec.with_capacity<str>(path.len())
+    let k = path.len()
+    while k > 0 {
+        k -= 1
+        out.push(path[k].clone())
+    }
+    out
+}
+
+priv fn proj_validate_groups_and_layers(doc: PJson, clips: [PJson], size_w: i64, size_h: i64, media_video: Map<str, bool>)
+    fails { ProjError } {
+    let gv = pjson_get(doc, "groups") ?? PJson.Obj([])
+    let .Obj(entries) = gv else {
+        fail proj_problem("invalid", "groups", "expected a map of group IDs to groups")
+    }
+    proj_require(entries.len() <= PROJ_MAX_GROUPS, "groups", "expected at most $PROJ_MAX_GROUPS groups")?
+    for i in 0..entries.len() {
+        proj_identifier_str(entries[i].key, "groups")?
+    }
+    let sorted_idx = pj_sorted_indices(entries.view_of())
+    let row_names: Vec<str> = []
+    let indices = Map.new<str, u64>()
+    let depths = Map.new<str, u64>()
+    for si in 0..sorted_idx.len() {
+        let start = entries[sorted_idx[si]].key
+        if indices.contains(start) { continue }
+        let chain = proj_group_chain(entries.view_of(), start, "groups", indices)?
+        for ci in 0..chain.len() {
+            let name = chain[ci]
+            let gi = pjson_find(entries.view_of(), name) ?? 0
+            let parent_opt = pjson_get_str(entries[gi].value, "parent")
+            let pdepth = match parent_opt {
+                .Some(p) => depths.lookup(p) ?? 0
+                .None => 0
+            }
+            let depth = pdepth + 1
+            proj_require(depth <= PROJ_MAX_GROUP_DEPTH, "groups.$name.parent",
+                         "expected at most $PROJ_MAX_GROUP_DEPTH groups in a parent chain")?
+            depths.insert(name.clone(), depth)
+            indices.insert(name.clone(), row_names.len())
+            row_names.push(name.clone())
+        }
+    }
+    for i in 0..clips.len() {
+        if pjson_get(clips[i], "parent") is .Some(pv) {
+            if !pjson_is_null(pv) {
+                let pname = proj_identifier(pv, "clips[$i].parent")?
+                proj_require(indices.contains(pname), "clips[$i].parent", "unknown group ID: $pname")?
+            }
+        }
+    }
+    if row_names.len() == 0 { return }
+    let canvas: [f64; 4] = [0.0, 0.0, size_w.to_f64(), size_h.to_f64()]
+    let owners = Map.new<str, str>()
+    for ri in 0..row_names.len() {
+        let name = row_names[ri]
+        let gi = pjson_find(entries.view_of(), name) ?? 0
+        let group = entries[gi].value
+        let field = "groups.$name"
+        if pjson_get(group, "shutter") is .Some(sv) {
+            proj_require(pjson_is_bool(sv), "$field.shutter", "expected a boolean")?
+        }
+        let iso_v = pjson_get(group, "isolate") ?? PJson.Bool(false)
+        proj_require(pjson_is_bool(iso_v), "$field.isolate", "expected a boolean")?
+        let isolated = pjson_as_bool(iso_v) ?? false
+        let parent_opt = pjson_get_str(group, "parent")
+        if isolated {
+            if parent_opt is .Some(p) {
+                proj_require(!owners.contains(p), "$field.isolate", "nested isolation is not supported")?
+            }
+            let bv = pjson_get(group, "blend") ?? PJson.Str("normal")
+            let bs = pjson_as_str(bv) ?? ""
+            proj_require(pjson_is_str(bv) && proj_is_blend(bs), "$field.blend", "use one of: $PROJ_BLENDS_CSV")?
+            owners.insert(name.clone(), name.clone())
+        } else {
+            proj_require(!pjson_has(group, "blend"), "$field.blend", "requires isolate:true")?
+            if parent_opt is .Some(p) {
+                if owners.lookup(p) is .Some(own) {
+                    owners.insert(name.clone(), own)
+                }
+            }
+        }
+        let props = pjson_get(group, "transform") ?? PJson.Obj([])
+        let _ = proj_pack_transform(props, "$field.transform", canvas, PROJ_MAX_FRAME)?
+        proj_require(isolated || !pjson_has(props, "opacity"), "$field.transform.opacity", "requires isolate:true")?
+    }
+    if owners.len() == 0 { return }
+    proj_require(size_w * size_h <= PROJ_MAX_ISOLATION_PIXELS, "size",
+                 "isolated canvas exceeds the 4K pixel limit (3840 x 2160)")?
+
+    // Isolation boundary check for mattes.
+    let scope = Map.new<str, str>() // "" means unisolated host canvas
+    for i in 0..clips.len() {
+        let cid = pjson_get_str(clips[i], "id") ?? ""
+        let own = match pjson_get_str(clips[i], "parent") {
+            .Some(p) => owners.lookup(p) ?? ""
+            .None => ""
+        }
+        scope.insert(cid, own)
+    }
+    let producers = Set.new<str>()
+    for i in 0..clips.len() {
+        let .Some(m) = pjson_get(clips[i], "matte") else { continue }
+        if pjson_is_null(m) { continue }
+        let field = "clips[$i].matte.clip"
+        let src_v = if pjson_is_obj(m) { pjson_get(m, "clip") ?? PJson.Null } else { PJson.Null }
+        let src = proj_identifier(src_v, field)?
+        let .Some(src_scope) = scope.lookup(src) else {
+            fail proj_problem("invalid", field, "unknown matte clip '$src'")
+        }
+        let cid = pjson_get_str(clips[i], "id") ?? ""
+        let dst_scope = scope.lookup(cid) ?? ""
+        proj_require(src_scope == dst_scope, field, "matte crosses an isolation boundary")?
+        let _ = producers.insert(src)
+    }
+
+    // Check contiguous painter order across tracks (stable sort by track, then clip index).
+    let order_idx = Vec.with_capacity<u64>(clips.len())
+    for i in 0..clips.len() { order_idx.push(i) }
+    order_idx.sort_by(|a: u64, b: u64| -> Ordering {
+        let ta = pjson_get_i64(clips[a], "track") ?? 0
+        let tb = pjson_get_i64(clips[b], "track") ?? 0
+        if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater }
+        else if a < b { Ordering.Less } else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+
+    let unit_ids = Map.new<str, u64>()
+    let num_units: u64 = 0
+    let has_prev = false
+    let prev_unit: u64 = 0
+    let interleaved = false
+    let spans: Vec<ProjPaintSpan> = []
+    for k in 0..order_idx.len() {
+        let i = order_idx[k]
+        let c = clips[i]
+        let cid = pjson_get_str(c, "id") ?? ""
+        if !pjson_get_bool(c, "video", true) { continue }
+        let op = pjson_as_f64(pjson_get(c, "opacity") ?? PJson.Int(1)) ?? 1.0
+        if op == 0.0 { continue }
+        if producers.contains(cid) && !pjson_get_bool(c, "matte_visible", false) { continue }
+        let src = pjson_get_str(c, "src") ?? ""
+        if !(media_video.lookup(src) ?? false) { continue }
+        let own = scope.lookup(cid) ?? ""
+        let ukey = if own.len() > 0 { "g:$own" } else { "c:$i" }
+        let existed = unit_ids.contains(ukey)
+        let uid = if existed {
+            unit_ids.lookup(ukey) ?? 0
+        } else {
+            let id = num_units
+            num_units += 1
+            unit_ids.insert(ukey, id)
+            id
+        }
+        if existed && has_prev && uid != prev_unit {
+            interleaved = true
+        }
+        has_prev = true
+        prev_unit = uid
+        let at = pjson_get_i64(c, "at") ?? 0
+        let dur = pjson_get_i64(c, "duration") ?? 0
+        let tr = pjson_get_i64(c, "track") ?? 0
+        spans.push(ProjPaintSpan { start: at, end: at + dur, track: tr, unit: uid, seq: k })
+    }
+    if !interleaved { return }
+
+    spans.sort_by(|a: ProjPaintSpan, b: ProjPaintSpan| -> Ordering {
+        if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater }
+        else if a.seq < b.seq { Ordering.Less } else if a.seq > b.seq { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let adj = Vec.with_capacity<Vec<u64>>(num_units)
+    let indeg = Vec.filled<u64>(num_units, 0)
+    for _ in 0..num_units { adj.push([]) }
+    let active: Vec<ProjActiveSpan> = []
+    for si in 0..spans.len() {
+        let sp = spans[si]
+        let kept: Vec<ProjActiveSpan> = []
+        for ai in 0..active.len() {
+            if active[ai].end > sp.start { kept.push(active[ai]) }
+        }
+        active = move kept
+        proj_require(active.len() < 64, "clips",
+                     "Metal allows 64 simultaneous video layers; exceeded at f${sp.start}")?
+        for ai in 0..active.len() {
+            let other = active[ai]
+            if sp.unit != other.unit {
+                let lower = if sp.track < other.track { sp.unit } else { other.unit }
+                let upper = if sp.track < other.track { other.unit } else { sp.unit }
+                if !adj[lower].contains(upper) {
+                    adj[lower].push(upper)
+                    indeg[upper] += 1
+                }
+            }
+        }
+        active.push(ProjActiveSpan { end: sp.end, track: sp.track, unit: sp.unit })
+    }
+    // Kahn's topological sort to detect cycles.
+    let queue: Vec<u64> = []
+    for u in 0..num_units {
+        if indeg[u] == 0 { queue.push(u) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        for ei in 0..adj[u].len() {
+            let v = adj[u][ei]
+            indeg[v] -= 1
+            if indeg[v] == 0 { queue.push(v) }
+        }
+    }
+    proj_require(queue.len() == num_units, "clips",
+                 "interleaved isolated groups: use contiguous tracks in painter order")?
+}
+
+// ---------------------------------------------------------------------------
+// Source-picture events
+// ---------------------------------------------------------------------------
+
+priv fn proj_is_printable_str(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let (cp, step) = proj_decode_utf8_at(s, i)
+        if cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32) || cp == 0xadu32
+            || cp == 0x2028u32 || cp == 0x2029u32 || (cp >= 0x200bu32 && cp <= 0x200fu32)
+            || (cp >= 0x202au32 && cp <= 0x202eu32) || cp == 0xfeffu32
+            || (cp != 0x20u32 && proj_is_py_space(cp)) {
+            return false
+        }
+        i += step
+    }
+    true
+}
+
+priv fn proj_validate_event(ev: PJson, field: str, frame_count: Option<i64>) -> str fails { ProjError } {
+    proj_fields(ev, field, ["id", "kind", "picture"],
+                ["sub_frame_ppm", "sample_offset", "tags", "world_pos_mm", "uv_ppm", "intensity_ppm", "meta"])?
+    let id = proj_identifier(pjson_get(ev, "id") ?? PJson.Null, "$field.id")?
+    let kind_v = pjson_get(ev, "kind") ?? PJson.Null
+    let kind_s = pjson_as_str(kind_v) ?? ""
+    let klen = proj_str_char_count(kind_s)
+    proj_require(pjson_is_str(kind_v) && klen >= 1 && klen <= PROJ_MAX_EVENT_KIND_CHARS && proj_is_printable_str(kind_s),
+                 "$field.kind", "expected 1..$PROJ_MAX_EVENT_KIND_CHARS printable characters")?
+    let pic = proj_integer(pjson_get(ev, "picture") ?? PJson.Null, "$field.picture", 0, PROJ_MAX_FRAME)?
+    if frame_count is .Some(fc) {
+        proj_require(fc >= 0 && fc <= PROJ_MAX_FRAME, "frame_count", "expected an integer in 0..$PROJ_MAX_FRAME")?
+        let hi = fc - 1
+        proj_require(pic < fc, "$field.picture", "expected a picture in 0..$hi")?
+    }
+    let _ = proj_integer(pjson_get(ev, "sub_frame_ppm") ?? PJson.Int(0), "$field.sub_frame_ppm", 0, PROJ_EVENT_SUB_FRAME_MAX)?
+    let _ = proj_integer(
+        pjson_get(ev, "sample_offset") ?? PJson.Int(0),
+        "$field.sample_offset",
+        PROJ_AUDIO_OFFSET_MIN,
+        PROJ_AUDIO_OFFSET_MAX
+    )?
+    let tags_v = pjson_get(ev, "tags") ?? PJson.Arr([])
+    let .Arr(tags) = tags_v else {
+        fail proj_problem("invalid", "$field.tags", "expected an array of strings")
+    }
+    proj_require(tags.len() <= PROJ_MAX_EVENT_TAGS, "$field.tags", "expected at most $PROJ_MAX_EVENT_TAGS tags")?
+    let seen = Set.new<str>()
+    for i in 0..tags.len() {
+        let path = "$field.tags[$i]"
+        let ts = pjson_as_str(tags[i]) ?? ""
+        let tlen = proj_str_char_count(ts)
+        proj_require(pjson_is_str(tags[i]) && tlen >= 1 && tlen <= PROJ_MAX_EVENT_TAG_CHARS, path,
+                     "expected a string of 1..$PROJ_MAX_EVENT_TAG_CHARS characters")?
+        proj_require(!seen.contains(ts), path, "duplicate tag: $ts")?
+        let _ = seen.insert(ts)
+    }
+    if pjson_get(ev, "world_pos_mm") is .Some(wv) {
+        let path = "$field.world_pos_mm"
+        let .Arr(items) = wv else { fail proj_problem("invalid", path, "expected [x,y,z] in millimetres") }
+        proj_require(items.len() == 3, path, "expected [x,y,z] in millimetres")?
+        for i in 0..3 { let _ = proj_integer(items[i], "$path[$i]", -PROJ_EVENT_WORLD_MM, PROJ_EVENT_WORLD_MM)? }
+    }
+    if pjson_get(ev, "uv_ppm") is .Some(uv) {
+        let path = "$field.uv_ppm"
+        let .Arr(items) = uv else { fail proj_problem("invalid", path, "expected [u,v] in parts per million") }
+        proj_require(items.len() == 2, path, "expected [u,v] in parts per million")?
+        for i in 0..2 { let _ = proj_integer(items[i], "$path[$i]", 0, PROJ_EVENT_PPM)? }
+    }
+    if pjson_get(ev, "intensity_ppm") is .Some(iv) {
+        let _ = proj_integer(iv, "$field.intensity_ppm", 0, PROJ_EVENT_PPM)?
+    }
+    if pjson_get(ev, "meta") is .Some(mv) {
+        let path = "$field.meta"
+        let .Obj(entries) = mv else { fail proj_problem("invalid", path, "expected a flat object") }
+        proj_require(entries.len() <= PROJ_MAX_EVENT_META, path, "expected at most $PROJ_MAX_EVENT_META entries")?
+        for i in 0..entries.len() {
+            let k = entries[i].key
+            proj_require(k.len() > 0, path, "expected nonempty string keys")?
+            let item = entries[i].value
+            proj_require(pjson_is_str(item) || pjson_is_int(item) || pjson_is_bool(item), "$path.$k",
+                         "expected a string, integer or boolean; floats and NaN are not allowed")?
+        }
+    }
+    id
+}
+
+priv fn proj_validate_events(items_v: PJson, field: str, frame_count: Option<i64>) fails { ProjError } {
+    let .Arr(items) = items_v else {
+        fail proj_problem("invalid", field, "expected an array of events")
+    }
+    proj_require(items.len() <= PROJ_MAX_EVENTS, field, "expected at most $PROJ_MAX_EVENTS events")?
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let path = "$field[$i]"
+        let id = proj_validate_event(items[i], path, frame_count)?
+        proj_require(!seen.contains(id), "$path.id", "duplicate event ID: $id")?
+        let _ = seen.insert(id)
+    }
+}

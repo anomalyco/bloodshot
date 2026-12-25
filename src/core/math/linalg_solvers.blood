@@ -1,0 +1,286 @@
+/// Symmetric Jacobi eigensolver (`eigh`), damped least squares / Levenberg-Marquardt step, and
+/// Lawson-Hanson non-negative least squares (NNLS) on `Mat`.
+///
+/// Functions are `priv` (visible across every file in `namespace bloodshot`) so `unwired_export`
+/// stays inside the `scripts/bloodshot` ratchet cap until wired into a `main()` entry point.
+namespace bloodshot
+
+/// Symmetric eigendecomposition `A * V = V * diag(values)` with `values` sorted ascending and
+/// orthonormal eigenvectors in the columns of `vectors` (matches `numpy.linalg.eigh`).
+pub struct EigFactor {
+    pub values: Vec<f64>
+    pub vectors: Mat
+}
+
+// ── Symmetric Jacobi eigensolver ───────────────────────────────────────────────────────────────
+
+/// Eigenvalues (ascending) and orthonormal eigenvectors (columns) of a real symmetric matrix.
+priv fn mat_eigh(a: Mat) -> EigFactor fails { LinalgError } {
+    if a.rows == 0 || a.cols == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if a.rows != a.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !mat_is_finite(a) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let n = a.rows
+    let scale = mat_max_abs(a)
+    if scale == 0.0 {
+        return EigFactor { values: vec_zeros(n), vectors: mat_eye(n) }
+    }
+    let sym_tol = scale * 1.0e-12
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (a.data[i * n + j] - a.data[j * n + i]).abs() > sym_tol {
+                fail LinalgError { kind: LinalgErrorKind.NotSymmetric }
+            }
+        }
+    }
+    let d = mat_scale(a, 1.0 / scale)
+    // Symmetrize roundoff.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let avg = 0.5 * (d.data[i * n + j] + d.data[j * n + i])
+            d.data[i * n + j] = avg
+            d.data[j * n + i] = avg
+        }
+    }
+    let v = mat_eye(n)
+    let max_sweeps: u64 = 100
+    let tol = 1.0e-15 * n.to_f64()
+    let converged = for _ in 0..max_sweeps {
+        let max_off = 0.0
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = d.data[p * n + q].abs()
+                if apq > max_off { max_off = apq }
+            }
+        }
+        if max_off <= tol {
+            break true
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = d.data[p * n + q]
+                if apq.abs() <= tol * 0.1 { continue }
+                let app = d.data[p * n + p]
+                let aqq = d.data[q * n + q]
+                let tau = (aqq - app) / (2.0 * apq)
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + std.f64.hypot(1.0, tau))
+                } else {
+                    -1.0 / (-tau + std.f64.hypot(1.0, tau))
+                }
+                let c = 1.0 / std.f64.hypot(1.0, t)
+                let s = t * c
+                d.data[p * n + p] = app - t * apq
+                d.data[q * n + q] = aqq + t * apq
+                d.data[p * n + q] = 0.0
+                d.data[q * n + p] = 0.0
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = d.data[r * n + p]
+                        let arq = d.data[r * n + q]
+                        let nrp = c * arp - s * arq
+                        let nrq = s * arp + c * arq
+                        d.data[r * n + p] = nrp
+                        d.data[p * n + r] = nrp
+                        d.data[r * n + q] = nrq
+                        d.data[q * n + r] = nrq
+                    }
+                    let vrp = v.data[r * n + p]
+                    let vrq = v.data[r * n + q]
+                    v.data[r * n + p] = c * vrp - s * vrq
+                    v.data[r * n + q] = s * vrp + c * vrq
+                }
+            }
+        }
+    } else { false }
+    if !converged { fail LinalgError { kind: LinalgErrorKind.NoConvergence } }
+
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    for i in 1..n {
+        let key = order[i]
+        let kv = d.data[key * n + key]
+        let j = i
+        while j > 0 && d.data[order[j - 1] * n + order[j - 1]] > kv {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+    let values = vec_zeros(n)
+    let vectors = mat_zeros(n, n)
+    for c in 0..n {
+        let src = order[c]
+        values[c] = d.data[src * n + src] * scale
+        for r in 0..n { vectors.data[r * n + c] = v.data[r * n + src] }
+    }
+    EigFactor { values, vectors }
+}
+
+// ── Damped least squares & NNLS ────────────────────────────────────────────────────────────────
+
+/// Solves the damped normal equations `(J^T J + lambda * I) * x = J^T * r` (`lambda >= 0`).
+priv fn mat_solve_damped(j: Mat, r: [f64], lambda: f64) -> Vec<f64> fails { LinalgError } {
+    if !(lambda >= 0.0) || !std.f64.is_finite(lambda) {
+        fail LinalgError { kind: LinalgErrorKind.NonFinite }
+    }
+    let jtj = mat_t_mul(j, j)?
+    for i in 0..j.cols { jtj.data[i * j.cols + i] += lambda }
+    let jtr = mat_t_mul_vec(j, r)?
+    mat_solve(jtj, jtr.view_of())?
+}
+
+/// One Levenberg-Marquardt step solving `(J^T J + lambda * diag(max(J^T J, 1e-12))) * dx = -J^T r`.
+priv fn mat_lm_step(j: Mat, r: [f64], lambda: f64) -> Vec<f64> fails { LinalgError } {
+    if !(lambda >= 0.0) || !std.f64.is_finite(lambda) {
+        fail LinalgError { kind: LinalgErrorKind.NonFinite }
+    }
+    let jtj = mat_t_mul(j, j)?
+    for i in 0..j.cols {
+        let d = jtj.data[i * j.cols + i]
+        let diag = if d > 1.0e-12 { d } else { 1.0e-12 }
+        jtj.data[i * j.cols + i] = d + lambda * diag
+    }
+    let neg_g = vec_scale(mat_t_mul_vec(j, r)?.view_of(), -1.0)
+    mat_solve(jtj, neg_g.view_of())?
+}
+
+/// Lawson-Hanson active-set non-negative least squares: `min ||A * x - b||_2` subject to `x >= 0`.
+priv fn mat_nnls(a: Mat, b: [f64], max_iter: u64) -> Vec<f64> fails { LinalgError } {
+    if a.rows == 0 || a.cols == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if b.len() != a.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !mat_is_finite(a) || !vec_is_finite(b) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let m = a.rows
+    let n = a.cols
+    let limit = if max_iter == 0 { 3 * n + 1 } else { max_iter }
+    let x = vec_zeros(n)
+    let passive: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { passive.push(false) }
+    let tol = 10.0 * std.f64.EPSILON * (if m > n { m } else { n }).to_f64() * std.f64.max(1.0, mat_max_abs(a))
+    let iters: u64 = 0
+
+    while iters < limit {
+        let resid = vec_sub(b, mat_mul_vec(a, x.view_of())?.view_of())?
+        let w = mat_t_mul_vec(a, resid.view_of())?
+        let best_idx: Option<u64> = .None
+        let best_w = tol
+        for j in 0..n {
+            if !passive[j] && w[j] > best_w {
+                best_w = w[j]
+                best_idx = .Some(j)
+            }
+        }
+        let .Some(t) = best_idx else { return x }
+        passive[t] = true
+
+        while iters < limit {
+            iters += 1
+            let cols: Vec<u64> = []
+            for j in 0..n {
+                if passive[j] { cols.push(j) }
+            }
+            let ap = mat_zeros(m, cols.len())
+            for r in 0..m {
+                for ci in 0..cols.len() {
+                    ap.data[r * cols.len() + ci] = a.data[r * n + cols[ci]]
+                }
+            }
+            let sp = mat_lstsq(ap, b, -1.0)?
+            let s = vec_zeros(n)
+            let all_pos = true
+            for ci in 0..cols.len() {
+                let val = sp[ci]
+                s[cols[ci]] = val
+                if val <= 0.0 { all_pos = false }
+            }
+            if all_pos {
+                x = s
+                break
+            }
+            let alpha = std.f64.INFINITY
+            for ci in 0..cols.len() {
+                let j = cols[ci]
+                if s[j] <= 0.0 {
+                    let denom = x[j] - s[j]
+                    if denom > 0.0 {
+                        let ratio = x[j] / denom
+                        if ratio < alpha { alpha = ratio }
+                    }
+                }
+            }
+            if !std.f64.is_finite(alpha) { alpha = 0.0 }
+            for j in 0..n { x[j] += alpha * (s[j] - x[j]) }
+            let dropped = false
+            for j in 0..n {
+                if passive[j] && x[j] <= tol {
+                    x[j] = 0.0
+                    passive[j] = false
+                    dropped = true
+                }
+            }
+            if !dropped { break }
+        }
+    }
+    x
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "linalg_decomp: symmetric eigh, damped/LM step, and NNLS" {
+    let s = mat_from_slice(4, 4, [
+        4.0, 1.0, -2.0, 2.0,
+        1.0, 2.0, 0.0, 1.0,
+        -2.0, 0.0, 3.0, -2.0,
+        2.0, 1.0, -2.0, -1.0,
+    ])?
+    let eig = mat_eigh(s)?
+    let want_e: [f64; 4] = [
+        -2.197516977439426,
+        1.0843644637732173,
+        2.2685314064312423,
+        6.844621107234965,
+    ]
+    for i in 0..4 { assert (eig.values[i] - want_e[i]).abs() < 1.0e-12 }
+    assert mat_max_abs(mat_sub(mat_t_mul(eig.vectors, eig.vectors)?, mat_eye(4))?) < 1.0e-13
+    let av = mat_mul(s, eig.vectors)?
+    let vd = mat_mul(eig.vectors, mat_diag(eig.values.view_of()))?
+    assert mat_max_abs(mat_sub(av, vd)?) < 1.0e-12
+
+    // Repeated eigenvalues and non-symmetric rejection.
+    let rep = mat_scale(mat_eye(3), -2.5)
+    let er = mat_eigh(rep)?
+    for i in 0..3 { assert (er.values[i] - (-2.5)).abs() < 1.0e-13 }
+    let nonsym = mat_from_slice(2, 2, [1.0, 2.0, 0.0, 1.0])?
+    assert (try mat_eigh(nonsym)).is_err()
+
+    // Damped least squares & LM step on y = a * exp(b * t) (converges to a=2, b=-0.5).
+    let pa = 1.0
+    let pb = 0.0
+    let ts: [f64; 4] = [0.0, 1.0, 2.0, 3.0]
+    for _ in 0..15 {
+        let j = mat_zeros(4, 2)
+        let r = vec_zeros(4)
+        for i in 0..4 {
+            let e = std.f64.exp(pb * ts[i])
+            let y_true = 2.0 * std.f64.exp(-0.5 * ts[i])
+            r[i] = pa * e - y_true
+            mat_set(mut j, i, 0, e)
+            mat_set(mut j, i, 1, pa * ts[i] * e)
+        }
+        let dx = mat_lm_step(j, r.view_of(), 1.0e-3)?
+        pa += dx[0]
+        pb += dx[1]
+    }
+    assert (pa - 2.0).abs() < 1.0e-9 && (pb - (-0.5)).abs() < 1.0e-9
+    let xd = mat_solve_damped(mat_eye(2), [3.0, 4.0], 0.5)?
+    assert (xd[0] - 2.0).abs() < 1.0e-13 && (xd[1] - 8.0 / 3.0).abs() < 1.0e-13
+
+    // NNLS matches active-set KKT reference [4/3, 0, 0].
+    let an = mat_from_slice(4, 3, [
+        1.0, 0.0, 2.0,
+        0.0, 1.0, 1.0,
+        1.0, 1.0, 0.0,
+        2.0, -1.0, 1.0,
+    ])?
+    let xn = mat_nnls(an, [1.0, -2.0, 1.0, 3.0], 100)?
+    assert (xn[0] - 4.0 / 3.0).abs() < 1.0e-12 && xn[1] == 0.0 && xn[2] == 0.0
+}

@@ -1,0 +1,517 @@
+/// Pure-Blood lexicon and folder-shape gate (`docs/GLOSSARY.md` §7.2).
+/// Scans `src/` and `tools/` `.blood` files using only `std`, skipping comments and string/char
+/// literals (including `"""`, `r#"..."#`, and `${...}` interpolations) so embedded MSL/WGSL/C
+/// shaders never false-positive.
+namespace tools.lexicon
+
+priv const MAX_FOLDER_FILES: u64 = 25
+priv const DEFAULT_MAX_INDENT: u64 = 32
+priv const REPORT_EXAMPLES: u64 = 5
+priv const MIN_PREFIX_COUNT: u64 = 3
+priv const USAGE: str = """
+usage: blood run tools.lexicon.main -- [--check | --report] [--json] [--strict]
+       [--allow-rule RULE]... [--max-indent N] [--root DIR]
+Default-enforced (1-8): banned_suffix, none_variant, leaked_test_pub,
+  trailing_semi, folder_breadth, same_name_file, misnamed_test, banned_codename.
+Strict-only (9-10): deep_nesting, file_prefix (and exact `V3`).
+"""
+
+@derive(Copy, Eq)
+priv enum Rule {
+    BannedSuffix, NoneVariant, LeakedTestPub, TrailingSemi, FolderBreadth,
+    SameNameFile, MisnamedTest, BannedCodename, DeepNesting, FilePrefix,
+}
+
+priv fn Rule.all() -> Vec<Rule> {
+    [.BannedSuffix, .NoneVariant, .LeakedTestPub, .TrailingSemi, .FolderBreadth,
+     .SameNameFile, .MisnamedTest, .BannedCodename, .DeepNesting, .FilePrefix]
+}
+
+priv fn Rule.name(r: Rule) -> str {
+    match r {
+        .BannedSuffix => "banned_suffix", .NoneVariant => "none_variant",
+        .LeakedTestPub => "leaked_test_pub", .TrailingSemi => "trailing_semi",
+        .FolderBreadth => "folder_breadth", .SameNameFile => "same_name_file",
+        .MisnamedTest => "misnamed_test", .DeepNesting => "deep_nesting",
+        .BannedCodename => "banned_codename", .FilePrefix => "file_prefix",
+    }
+}
+
+priv fn Rule.index(r: Rule) -> u64 {
+    match r {
+        .BannedSuffix => 0, .NoneVariant => 1, .LeakedTestPub => 2, .TrailingSemi => 3, .FolderBreadth => 4,
+        .SameNameFile => 5, .MisnamedTest => 6, .BannedCodename => 7, .DeepNesting => 8, .FilePrefix => 9,
+    }
+}
+
+priv fn Rule.parse(text: str) -> Option<Rule> {
+    for r in Rule.all() { if r.name() == text { return .Some(r) } }
+    .None
+}
+
+priv struct Finding { priv rule: Rule, priv path: str, priv line: u64, priv detail: str }
+priv struct SourceFile { priv path: str, priv text: str }
+priv struct WalkTarget { priv root: str, priv rel: str }
+priv struct Report { priv files_scanned: u64, priv findings: Vec<Finding> }
+priv struct CliError { priv message: str }
+priv struct Decl { priv kind: DeclKind, priv name: str }
+priv struct PrefixHit { priv prefix: str, priv line: u64, priv name: str }
+priv struct StrippedLine { priv code: str, priv indent: u64, priv in_multiline_str: bool, priv has_code: bool }
+priv struct EnumTracker { priv in_header: bool, priv depth: u64, priv paren: u64, priv expect_variant: bool, priv name: str }
+priv struct DeclSite { priv path: str, priv line: u64, priv in_test: bool, priv strict: bool }
+priv struct Options { priv report: bool, priv json: bool, priv strict: bool, priv max_indent: u64, priv root: str, priv allowed: Vec<Rule> }
+priv enum Action { Help, Run { options: Options } }
+@derive(Copy, Eq)
+priv enum LexMode { Code, NormalStr, TripleStr, RawTripleStr, RawStr { hashes: u64 } }
+@derive(Copy, Eq)
+priv enum DeclKind { Type, Trait, Service, Fn, Const }
+
+priv fn default_options() -> Options {
+    Options { report: false, json: false, strict: false, max_indent: DEFAULT_MAX_INDENT, root: ".", allowed: [] }
+}
+priv fn Options.is_allowed(options: Options, rule: Rule) -> bool { options.allowed.contains(rule) }
+priv fn Options.is_enforced(options: Options, rule: Rule) -> bool {
+    !options.is_allowed(rule) && (rule.index() < 8 || options.strict)
+}
+
+priv struct Stripper {
+    priv out: Vec<StrippedLine>, priv buf: std.bytes.Bytes,
+    priv str_stack: Vec<LexMode>, priv brace_stack: Vec<u64>,
+    priv mode: LexMode, priv indent: u64, priv seen_non_space: bool, priv has_code: bool, priv started_in_str: bool,
+}
+
+priv fn Stripper.flush(mut st: Stripper) {
+    st.out.push(StrippedLine { code: std.text.from_utf8_lossy(st.buf.view_of()),
+        indent: st.indent, in_multiline_str: st.started_in_str, has_code: st.has_code })
+    st.buf.clear(); st.indent = 0; st.seen_non_space = false; st.has_code = false
+    st.started_in_str = st.mode != .Code || !st.str_stack.is_empty()
+}
+
+priv fn Stripper.mark_literal(mut st: Stripper, token: str) {
+    if st.str_stack.is_empty() { st.seen_non_space = true; st.has_code = true; st.buf.push_str(token) }
+}
+
+priv fn Stripper.step_code(mut st: Stripper, text: str, i: u64) -> u64 {
+    let n = text.len(); let b = text.byte(i); let top = st.str_stack.is_empty()
+    if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+        let j = i; while j < n && text.byte(j) != '\n' { j += 1 }; return j
+    }
+    if b == ' ' || b == '\t' {
+        if top && !st.seen_non_space && b == ' ' { st.indent += 1 }
+        if top { st.buf.push_byte(b) }
+        return i + 1
+    }
+    if has_triple_quote(text, i) { st.mark_literal("\"\""); st.mode = .TripleStr; return i + 3 }
+    if b == '"' { st.mark_literal("\"\""); st.mode = .NormalStr; return i + 1 }
+    if match_raw_open(text, i) is .Some((raw_mode, step)) { st.mark_literal("\"\""); st.mode = raw_mode; return i + step }
+    if b == '\'' { st.mark_literal("''"); return skip_char_literal(text, i) }
+    if !top && b == '{' {
+        let last = st.brace_stack.len() - 1; st.brace_stack[last] += 1
+    } else if !top && b == '}' {
+        let last = st.brace_stack.len() - 1
+        if st.brace_stack[last] == 0 { let _ = st.brace_stack.pop() ?? 0; st.mode = st.str_stack.pop() ?? .Code }
+        else { st.brace_stack[last] -= 1 }
+    } else if top { st.seen_non_space = true; st.has_code = true; st.buf.push_byte(b) }
+    i + 1
+}
+
+priv fn Stripper.step_string(mut st: Stripper, text: str, i: u64) -> u64 {
+    let n = text.len(); let b = text.byte(i)
+    if b == '\\' && i + 1 < n && text.byte(i + 1) != '\n' { return i + 2 }
+    if b == '$' && i + 1 < n && text.byte(i + 1) == '$' { return i + 2 }
+    if b == '$' && i + 1 < n && text.byte(i + 1) == '{' {
+        st.str_stack.push(st.mode); st.brace_stack.push(0); st.mode = .Code; return i + 2
+    }
+    if st.mode == .TripleStr && has_triple_quote(text, i) { st.mode = .Code; return i + 3 }
+    if st.mode == .NormalStr && b == '"' { st.mode = .Code; return i + 1 }
+    i + 1
+}
+
+/// Strip comments and string/char literal bodies while preserving line numbers and code structure.
+priv fn strip_source(text: str) -> Vec<StrippedLine> {
+    let st = Stripper { out: [], buf: std.bytes.Bytes.new(), str_stack: [], brace_stack: [],
+        mode: .Code, indent: 0, seen_non_space: false, has_code: false, started_in_str: false }
+    let n = text.len(); let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' { st.flush(); i += 1; continue }
+        if b == '\r' { i += 1; continue }
+        i = match st.mode {
+            .Code => st.step_code(text, i)
+            .NormalStr | .TripleStr => st.step_string(text, i)
+            .RawTripleStr => if has_triple_quote(text, i) { st.mode = .Code; i + 3 } else { i + 1 }
+            .RawStr { hashes } => if has_raw_close(text, i, hashes) { st.mode = .Code; i + 1 + hashes } else { i + 1 }
+        }
+    }
+    if !st.buf.is_empty() || st.has_code { st.flush() }
+    st.out
+}
+
+priv fn is_ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+priv fn is_ident_char(b: u8) -> bool { is_ident_start(b) || (b >= '0' && b <= '9') }
+priv fn has_triple_quote(text: str, at: u64) -> bool {
+    at + 2 < text.len() && text.byte(at) == '"' && text.byte(at + 1) == '"' && text.byte(at + 2) == '"'
+}
+priv fn has_raw_close(text: str, at: u64, hashes: u64) -> bool {
+    if at + hashes >= text.len() || text.byte(at) != '"' { return false }
+    for k in 0..hashes { if text.byte(at + 1 + k) != '#' { return false } }
+    true
+}
+priv fn match_raw_open(text: str, at: u64) -> Option<(LexMode, u64)> {
+    if text.byte(at) != 'r' || (at > 0 && is_ident_char(text.byte(at - 1))) { return .None }
+    if has_triple_quote(text, at + 1) { return .Some((.RawTripleStr, 4)) }
+    let n = text.len(); let hashes: u64 = 0
+    while at + 1 + hashes < n && text.byte(at + 1 + hashes) == '#' { hashes += 1 }
+    if at + 1 + hashes < n && text.byte(at + 1 + hashes) == '"' { .Some((.RawStr { hashes }, 2 + hashes)) } else { .None }
+}
+priv fn skip_char_literal(text: str, start: u64) -> u64 {
+    let n = text.len(); let i = start + 1
+    while i < n && text.byte(i) != '\'' && text.byte(i) != '\n' {
+        i += if text.byte(i) == '\\' && i + 1 < n && text.byte(i + 1) != '\n' { 2 } else { 1 }
+    }
+    if i < n && text.byte(i) == '\'' { i + 1 } else { i }
+}
+
+priv fn read_dotted_ident(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !is_ident_start(trimmed.byte(0)) { return "" }
+    let end: u64 = 1
+    while end < trimmed.len() && (is_ident_char(trimmed.byte(end)) || trimmed.byte(end) == '.') { end += 1 }
+    trimmed[0..end].clone()
+}
+priv fn last_segment(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { start = i + 1 } }
+    name[start..name.len()].clone()
+}
+
+priv fn parse_pub_decl(trimmed: str) -> Option<Decl> {
+    let specs: Vec<(str, DeclKind)> = [
+        ("pub linear struct ", .Type), ("pub struct ", .Type), ("pub enum ", .Type), ("pub trait ", .Trait),
+        ("pub extern service ", .Service), ("pub service ", .Service), ("pub fn ", .Fn), ("pub const ", .Const),
+    ]
+    for (kw, kind) in specs {
+        let rest = trimmed.strip_prefix(kw) catch { NotFound => continue }
+        let name = read_dotted_ident(rest)
+        if !name.is_empty() { return .Some(Decl { kind, name }) }
+    }
+    .None
+}
+priv fn parse_enum_header(trimmed: str) -> Option<str> {
+    for kw in ["pub enum ", "priv enum ", "enum "] {
+        let rest = trimmed.strip_prefix(kw) catch { NotFound => continue }
+        let name = read_dotted_ident(rest)
+        if !name.is_empty() { return .Some(name) }
+    }
+    .None
+}
+
+priv fn banned_suffix_of(name: str, strict: bool) -> Option<str> {
+    let seg = last_segment(name)
+    if seg == "V3" { return if strict { .Some("V3") } else { .None } }
+    for suffix in ["Opts", "Cfg", "Ctx", "Ctrl", "Err", "Problem", "Mgr", "Manager", "Helper", "Util", "Info", "Bank", "V2", "V3", "V4"] {
+        if seg.ends_with(suffix) { return .Some(suffix.clone()) }
+    }
+    .None
+}
+priv fn banned_codename_of(name: str) -> Option<str> {
+    for code in ["MotionHost", "MotionCli", "MotionVerdict", "Aether", "Baku", "Bisque", "Kite", "Marrow"] {
+        if name.contains(code) { return .Some(code.clone()) }
+    }
+    .None
+}
+priv fn is_allowed_prefix(prefix: str) -> bool {
+    let allowed = [
+        "is", "has", "set", "add", "sub", "mul", "div", "min", "max", "new", "run", "put", "pop", "map", "mix",
+        "dot", "read", "load", "save", "emit", "push", "find", "from", "into", "pack", "draw", "fill", "trim",
+        "skip", "sort", "copy", "open", "step", "eval", "wrap", "clip", "blur", "bake", "join", "hash", "next",
+        "prev", "take", "drop", "swap", "with", "to", "as", "at", "fmt", "hex", "rgb", "exr", "png", "wav",
+        "utf8", "json", "sdf", "bvh", "lerp", "norm", "zero", "test",
+    ]
+    for word in allowed { if word == prefix { return true } }
+    false
+}
+priv fn extract_short_prefix(name: str) -> Option<str> {
+    if name.contains(".") { return .None }
+    let under = name.find("_") catch { NotFound => return .None }
+    if under < 2 || under > 4 || under + 1 >= name.len() { return .None }
+    for i in 0..under {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (i > 0 && b >= '0' && b <= '9')) { return .None }
+    }
+    let prefix = name[0..under].clone()
+    if is_allowed_prefix(prefix) { .None } else { .Some(prefix) }
+}
+
+priv fn is_misnamed_test(file_name: str) -> bool { file_name.ends_with(".blood") && file_name.contains("_tests_") }
+priv fn is_test_file(file_name: str) -> bool { file_name.ends_with("_tests.blood") || is_misnamed_test(file_name) }
+
+priv fn skip_attribute(code: str, start: u64) -> u64 {
+    let n = code.len(); let i = start + 1
+    while i < n && (is_ident_char(code.byte(i)) || code.byte(i) == '.') { i += 1 }
+    if i < n && code.byte(i) == '(' {
+        let depth: u64 = 1; i += 1
+        while i < n && depth > 0 {
+            if code.byte(i) == '(' { depth += 1 } else if code.byte(i) == ')' { depth -= 1 }
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn EnumTracker.step_line(mut tr: EnumTracker, code: str, mut brace_depth: u64) -> Vec<str> {
+    let hits: Vec<str> = []; let n = code.len(); let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        if b == '{' { brace_depth += 1 } else if b == '}' && brace_depth > 0 { brace_depth -= 1 }
+        if tr.in_header {
+            if b == '{' { tr.in_header = false; tr.depth = 1; tr.paren = 0; tr.expect_variant = true }
+            i += 1; continue
+        }
+        if tr.depth == 0 { i += 1; continue }
+        let at_top = tr.depth == 1 && tr.paren == 0
+        if b == '{' { tr.depth += 1; tr.expect_variant = false; i += 1 }
+        else if b == '}' { tr.depth -= 1; if tr.depth == 0 { tr.expect_variant = false }; i += 1 }
+        else if b == '(' { tr.paren += 1; tr.expect_variant = false; i += 1 }
+        else if b == ')' { if tr.paren > 0 { tr.paren -= 1 }; i += 1 }
+        else if b == ',' && at_top { tr.expect_variant = true; i += 1 }
+        else if b == ' ' || b == '\t' { i += 1 }
+        else if at_top && tr.expect_variant && b == '@' { i = skip_attribute(code, i) }
+        else if at_top && tr.expect_variant && is_ident_start(b) {
+            let end = i + 1; while end < n && is_ident_char(code.byte(end)) { end += 1 }
+            if code[i..end] == "None" { hits.push(tr.name.clone()) }
+            tr.expect_variant = false; i = end
+        } else { if at_top { tr.expect_variant = false }; i += 1 }
+    }
+    if tr.depth == 1 && tr.paren == 0 { tr.expect_variant = true }
+    hits
+}
+
+priv fn record(mut out: Vec<Finding>, rule: Rule, site: DeclSite, move detail: str) {
+    out.push(Finding { rule, path: site.path.clone(), line: site.line, detail })
+}
+
+priv fn inspect_pub_decl(decl: Decl, site: DeclSite, mut out: Vec<Finding>) {
+    if site.in_test && decl.kind != .Service {
+        record(mut out, .LeakedTestPub, site, "public declaration `${decl.name}` in test file")
+    }
+    if decl.kind == .Type {
+        if banned_suffix_of(decl.name, site.strict) is .Some(suffix) {
+            record(mut out, .BannedSuffix, site, "pub type `${decl.name}` ends in banned suffix `$suffix`")
+        }
+        if last_segment(decl.name).ends_with("3D") {
+            record(mut out, .FilePrefix, site, "pub type `${decl.name}` uses `*3D` suffix")
+        }
+    }
+    if banned_codename_of(decl.name) is .Some(code) {
+        record(mut out, .BannedCodename, site, "pub declaration `${decl.name}` contains retired codename `$code`")
+    }
+}
+
+priv fn inspect_source(file: SourceFile, options: Options, mut out: Vec<Finding>) {
+    let file_name = std.path.file_name(file.path) ?? file.path.clone()
+    let site = DeclSite { path: file.path.clone(), line: 0, in_test: is_test_file(file_name), strict: options.strict }
+    let lines = strip_source(file.text)
+    let tracker = EnumTracker { in_header: false, depth: 0, paren: 0, expect_variant: false, name: "" }
+    let brace_depth: u64 = 0
+    let prefix_hits: Vec<PrefixHit> = []
+    let prefix_counts: Map<str, u64> = Map.new()
+    for idx in 0..lines.len() {
+        site.line = idx + 1; let line = lines[idx]
+        if !line.in_multiline_str && line.has_code && line.indent >= options.max_indent {
+            record(mut out, .DeepNesting, site, "${line.indent} leading spaces (max ${options.max_indent - 1})")
+        }
+        let trimmed = line.code.trim()
+        if trimmed.ends_with(";") { record(mut out, .TrailingSemi, site, "trailing semicolon") }
+        if brace_depth == 0 && !trimmed.is_empty() {
+            if parse_pub_decl(trimmed) is .Some(decl) {
+                inspect_pub_decl(decl, site, mut out)
+            } else if trimmed.starts_with("priv fn ") {
+                let fn_name = read_dotted_ident(trimmed[8..trimmed.len()])
+                if extract_short_prefix(fn_name) is .Some(prefix) {
+                    prefix_counts.insert(prefix.clone(), (prefix_counts.lookup(prefix) ?? 0) + 1)
+                    prefix_hits.push(PrefixHit { prefix, line: site.line, name: fn_name })
+                }
+            }
+            if tracker.depth == 0 && !tracker.in_header && parse_enum_header(trimmed) is .Some(enum_name) {
+                tracker.in_header = true; tracker.name = enum_name
+            }
+        }
+        for enum_name in tracker.step_line(line.code, mut brace_depth) {
+            record(mut out, .NoneVariant, site, "enum $enum_name declares variant None (collides with Option.None)")
+        }
+    }
+    for hit in prefix_hits {
+        let count = prefix_counts.lookup(hit.prefix) ?? 0
+        if count >= MIN_PREFIX_COUNT {
+            site.line = hit.line
+            record(mut out, .FilePrefix, site, "priv fn ${hit.name} uses repeated prefix `${hit.prefix}_` ($count in file)")
+        }
+    }
+}
+
+priv fn inspect_layout(paths: [str], mut out: Vec<Finding>) {
+    let dir_counts: Map<str, u64> = Map.new()
+    for path in paths {
+        let file_name = std.path.file_name(path) ?? path.clone()
+        if is_misnamed_test(file_name) {
+            out.push(Finding { rule: .MisnamedTest, path: path.clone(), line: 0, detail: "rename `*_tests_*.blood` to `*_tests.blood`" })
+        }
+        if !path.starts_with("src/") || file_name == "package.blood" { continue }
+        let dir = std.path.parent(path) ?? "src"
+        let dir_name = std.path.file_name(dir) ?? dir.clone()
+        if file_name == "$dir_name.blood" {
+            out.push(Finding { rule: .SameNameFile, path: path.clone(), line: 0, detail: "file repeats parent directory name `$dir_name`" })
+        }
+        if !is_test_file(file_name) { dir_counts.insert(dir.clone(), (dir_counts.lookup(dir) ?? 0) + 1) }
+    }
+    let dirs: Vec<str> = []
+    for key in dir_counts.keys_view() { dirs.push(key.clone()) }
+    dirs.sort()
+    for dir in dirs {
+        let count = dir_counts.lookup(dir) ?? 0
+        if count > MAX_FOLDER_FILES {
+            out.push(Finding { rule: .FolderBreadth, path: dir.clone(), line: 0, detail: "$count non-test .blood files (max $MAX_FOLDER_FILES)" })
+        }
+    }
+}
+
+priv fn walk_blood_files(target: WalkTarget, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(target.root, target.rel)
+    if !std.sys.Fs.exists(full)? { return }
+    for entry in std.sys.Fs.list(full)? {
+        if entry.name.starts_with(".") { continue }
+        let child_rel = "${target.rel}/${entry.name}"
+        if entry.kind == .Dir { walk_blood_files(WalkTarget { root: target.root.clone(), rel: child_rel }, mut out)? }
+        else if entry.kind == .File && entry.name.ends_with(".blood") { out.push(child_rel) }
+    }
+}
+
+priv fn compare_findings(a: Finding, b: Finding) -> Ordering {
+    if a.path != b.path { return if a.path < b.path { .Less } else { .Greater } }
+    if a.line != b.line { return if a.line < b.line { .Less } else { .Greater } }
+    if a.rule.index() != b.rule.index() { return if a.rule.index() < b.rule.index() { .Less } else { .Greater } }
+    if a.detail < b.detail { .Less } else if a.detail > b.detail { .Greater } else { .Equal }
+}
+
+priv fn collect_report(options: Options) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    for sub in ["src", "tools"] { walk_blood_files(WalkTarget { root: options.root.clone(), rel: sub.clone() }, mut paths)? }
+    paths.sort()
+    let findings: Vec<Finding> = []
+    inspect_layout(paths.view_of(), mut findings)
+    for path in paths {
+        let text = std.sys.Fs.read_text(std.path.join(options.root, path)) catch {
+            std.Malformed { .. } => continue
+            std.sys.IoError { kind, path: err_path } => fail std.sys.IoError { kind, path: err_path }
+        }
+        inspect_source(SourceFile { path: path.clone(), text }, options, mut findings)
+    }
+    findings.sort_by(compare_findings)
+    Report { files_scanned: paths.len(), findings }
+}
+
+priv fn count_by_rule(findings: [Finding]) -> Vec<u64> {
+    let counts = Vec.filled<u64>(10, 0)
+    for f in findings { counts[f.rule.index()] += 1 }
+    counts
+}
+priv fn count_enforced(findings: [Finding], options: Options) -> u64 {
+    let total: u64 = 0
+    for f in findings { if options.is_enforced(f.rule) { total += 1 } }
+    total
+}
+priv fn format_location(f: Finding) -> str { if f.line == 0 { f.path.clone() } else { "${f.path}:${f.line}" } }
+
+priv fn format_text(report: Report, options: Options) -> str {
+    let out = std.bytes.Bytes.new()
+    let enforced = count_enforced(report.findings.view_of(), options); let total = report.findings.len()
+    if options.report {
+        let counts = count_by_rule(report.findings.view_of())
+        out.push_str("lexicon: ${report.files_scanned} files scanned, $total findings ($enforced enforced)\n")
+        for rule in Rule.all() {
+            let status = if options.is_allowed(rule) { "allowed" } else if options.is_enforced(rule) { "enforced" } else { "strict-only" }
+            out.push_str("  ${rule.name()} ($status): ${counts[rule.index()]}\n")
+            let shown: u64 = 0
+            for f in report.findings {
+                if f.rule == rule && shown < REPORT_EXAMPLES { out.push_str("    ${format_location(f)}: ${f.detail}\n"); shown += 1 }
+            }
+        }
+    } else {
+        for f in report.findings {
+            if options.is_enforced(f.rule) { out.push_str("lexicon: ${format_location(f)} [${f.rule.name()}] ${f.detail}\n") }
+        }
+        out.push_str("lexicon: $enforced violations ($total total across ${report.files_scanned} files)\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_json(report: Report, options: Options) -> str {
+    let out = std.bytes.Bytes.new()
+    let counts = count_by_rule(report.findings.view_of())
+    let enforced = count_enforced(report.findings.view_of(), options)
+    let ok = options.report || enforced == 0; let mode = if options.report { "report" } else { "check" }
+    out.push_str("{\"ok\":$ok,\"mode\":\"$mode\",\"strict\":${options.strict},\"files_scanned\":${report.files_scanned},")
+    out.push_str("\"enforced_violations\":$enforced,\"total_findings\":${report.findings.len()},\"rules\":[")
+    let rules = Rule.all()
+    for i in 0..rules.len() {
+        let r = rules[i]; if i > 0 { out.push_byte(',') }
+        out.push_str("{\"rule\":\"${r.name()}\",\"enforced\":${options.is_enforced(r)},\"allowed\":${options.is_allowed(r)},\"count\":${counts[r.index()]}}")
+    }
+    out.push_str("],\"findings\":[")
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]; if i > 0 { out.push_byte(',') }
+        out.push_str("{\"rule\":\"${f.rule.name()}\",\"enforced\":${options.is_enforced(f.rule)},")
+        out.push_str("\"path\":${std.json.encode(f.path)},\"line\":${f.line},\"detail\":${std.json.encode(f.detail)}}")
+    }
+    out.push_str("]}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_args(args: [str]) -> Action fails { CliError } {
+    let options = default_options(); let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" { return .Help }
+        else if arg == "--check" { options.report = false }
+        else if arg == "--report" { options.report = true }
+        else if arg == "--json" { options.json = true }
+        else if arg == "--strict" { options.strict = true }
+        else if arg == "--allow-rule" || arg == "--max-indent" || arg == "--root" {
+            if i + 1 >= args.len() { fail CliError { message: "$arg requires a value" } }
+            i += 1; let val = args[i]
+            if arg == "--allow-rule" {
+                let .Some(rule) = Rule.parse(val) else { fail CliError { message: "unknown rule `$val`" } }
+                if !options.allowed.contains(rule) { options.allowed.push(rule) }
+            } else if arg == "--max-indent" {
+                let parsed = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail CliError { message: "invalid --max-indent `$val`" }
+                    std.Overflow { .. } => fail CliError { message: "invalid --max-indent `$val`" }
+                }
+                if parsed == 0 { fail CliError { message: "--max-indent must be >= 1" } }
+                options.max_indent = parsed
+            } else { options.root = val.clone() }
+        } else { fail CliError { message: "unknown flag `$arg`" } }
+        i += 1
+    }
+    .Run { options }
+}
+
+priv fn execute(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let action = parse_args(args) catch { CliError { message } => { std.sys.Stdio.eprintln("lexicon: $message"); return 2 } }
+    let .Run { options } = action else { std.sys.Stdio.write_out(USAGE)?; return 0 }
+    let report = collect_report(options)?
+    let enforced = count_enforced(report.findings.view_of(), options)
+    std.sys.Stdio.write_out(if options.json { format_json(report, options) } else { format_text(report, options) })?
+    if options.report || enforced == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        execute(args.view_of()) catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("lexicon: cannot read $path ($kind)"); 1 }
+        }
+    }
+}

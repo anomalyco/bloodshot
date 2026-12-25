@@ -1,0 +1,404 @@
+/// Pure-Blood "land here" 3D camera solvers (`measure_fit`).
+///
+/// Matches the path tracer's pinhole camera convention (`Camera3D`, Y-up right-handed, continuous
+/// top-left pixel coordinates `[0, frame_w] x [0, frame_h]` with principal point `(w/2, h/2)` and
+/// `f_px = frame_h / (2 * tan(fov_y_deg * pi / 360))`):
+/// - `land_camera_on_box`: exact closed-form pose placing a sphere/box center and radius at an
+///   exact target pixel `(pixel_x, pixel_y)` and `pixel_radius` along a chosen `view_dir`.
+/// - `fit_camera_points`: Levenberg-Marquardt solver (reusing `mat_lm_step` from
+///   `src/core/linalg_decomp.blood`) fitting `(eye, target, fov_y_deg)` to 3D-to-2D point
+///   correspondences, parameterized as `(eye.xyz, yaw, pitch[, fov_y_deg])` to eliminate the
+///   along-ray `target` gauge redundancy.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap` until wired into the CLI.
+namespace bloodshot
+
+priv const MF_DEG_TO_RAD: f64 = 0.017453292519943295
+priv const MF_PITCH_MAX: f64 = 1.55
+priv const MF_FOV_MIN: f64 = 1.0
+priv const MF_FOV_MAX: f64 = 160.0
+priv const MF_NEAR_Z: f64 = 1.0e-4
+
+/// Solved camera pose and RMS reprojection error in pixels.
+@derive(Copy)
+pub struct CameraFit {
+    pub eye: V3
+    pub target: V3
+    pub fov_y_deg: f32
+    pub reproj_err_px: f32
+}
+
+@derive(Copy)
+priv struct MfV3 { x: f64, y: f64, z: f64 }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_from_v3(p: V3) -> MfV3 { MfV3 { x: p.x.to_f64(), y: p.y.to_f64(), z: p.z.to_f64() } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_to_v3(p: MfV3) -> V3 { v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_dot(a: MfV3, b: MfV3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_cross(a: MfV3, b: MfV3) -> MfV3 {
+    MfV3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_unit(a: MfV3, fallback: MfV3) -> MfV3 {
+    let l2 = mf_dot(a, a)
+    if l2 > 1.0e-24 && std.f64.is_finite(l2) {
+        let inv = 1.0 / std.f64.sqrt(l2)
+        MfV3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    } else {
+        fallback
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Builds orthonormal `(fwd, right, cam_up)` matching `pt_lens` (`right = unit(fwd x up)`).
+@budget(max_heap_allocs: 0)
+priv fn mf_basis(fwd_in: MfV3, up_in: MfV3) -> (MfV3, MfV3, MfV3) {
+    let fwd = mf_unit(fwd_in, MfV3 { x: 0.0, y: 0.0, z: -1.0 })
+    let r_raw = mf_cross(fwd, up_in)
+    let right = if mf_dot(r_raw, r_raw) > 1.0e-12 {
+        mf_unit(r_raw, MfV3 { x: 1.0, y: 0.0, z: 0.0 })
+    } else {
+        let alt = if fwd.x.abs() < 0.9 { MfV3 { x: 1.0, y: 0.0, z: 0.0 } } else { MfV3 { x: 0.0, y: 0.0, z: 1.0 } }
+        mf_unit(mf_cross(fwd, alt), MfV3 { x: 1.0, y: 0.0, z: 0.0 })
+    }
+    let cam_up = mf_cross(right, fwd)
+    (fwd, right, cam_up)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mf_project(
+    eye: MfV3, fwd: MfV3, right: MfV3, cam_up: MfV3,
+    fov_y_deg: f64, fw: f64, fh: f64, p: MfV3,
+) -> (f64, f64, f64) {
+    let q = MfV3 { x: p.x - eye.x, y: p.y - eye.y, z: p.z - eye.z }
+    let z = mf_dot(fwd, q)
+    let slope = std.f64.tan(fov_y_deg * 0.5 * MF_DEG_TO_RAD)
+    let f_px = fh / (2.0 * slope)
+    let zs = if z > MF_NEAR_Z { z } else { MF_NEAR_Z }
+    let px = 0.5 * fw + (mf_dot(right, q) / zs) * f_px
+    let py = 0.5 * fh - (mf_dot(cam_up, q) / zs) * f_px
+    (px, py, z)
+}
+
+/// Exact closed-form camera placement putting `target_center` at `(pixel_x, pixel_y)` and a
+/// bounding sphere of `target_radius` at `pixel_radius` pixels, looking along `view_dir`
+/// (from `eye` toward the scene).
+priv fn land_camera_on_box(
+    target_center: V3,
+    target_radius: f32,
+    view_dir: V3,
+    up: V3,
+    fov_y_deg: f32,
+    frame_w: f32,
+    frame_h: f32,
+    pixel_x: f32,
+    pixel_y: f32,
+    pixel_radius: f32,
+) -> CameraFit {
+    let fov = mf_clamp(if std.f32.is_finite(fov_y_deg) { fov_y_deg.to_f64() } else { 40.0 }, MF_FOV_MIN, MF_FOV_MAX)
+    let fw = frame_w.to_f64()
+    let fh = frame_h.to_f64()
+    let tr = target_radius.to_f64()
+    let pr = pixel_radius.to_f64()
+    if !(fw > 0.0 && fh > 0.0 && tr > 0.0 && pr > 0.0) ||
+       !std.f64.is_finite(fw) || !std.f64.is_finite(fh) ||
+       !std.f64.is_finite(tr) || !std.f64.is_finite(pr) {
+        return CameraFit {
+            eye: target_center,
+            target: target_center,
+            fov_y_deg: fov.to_f32(),
+            reproj_err_px: std.f32.INFINITY,
+        }
+    }
+
+    let c = mf_from_v3(target_center)
+    let (fwd, right, cam_up) = mf_basis(mf_from_v3(view_dir), mf_from_v3(up))
+    let slope = std.f64.tan(fov * 0.5 * MF_DEG_TO_RAD)
+    let f_px = fh / (2.0 * slope)
+    let z = tr * f_px / pr
+    let rx = (pixel_x.to_f64() - 0.5 * fw) * z / f_px
+    let uy = (0.5 * fh - pixel_y.to_f64()) * z / f_px
+
+    let eye_d = MfV3 {
+        x: c.x - (z * fwd.x + rx * right.x + uy * cam_up.x),
+        y: c.y - (z * fwd.y + rx * right.y + uy * cam_up.y),
+        z: c.z - (z * fwd.z + rx * right.z + uy * cam_up.z),
+    }
+    let tgt_d = MfV3 {
+        x: eye_d.x + z * fwd.x,
+        y: eye_d.y + z * fwd.y,
+        z: eye_d.z + z * fwd.z,
+    }
+    let eye = mf_to_v3(eye_d)
+    let target = mf_to_v3(tgt_d)
+    let fov_f = fov.to_f32()
+
+    // Measure actual reprojection error after f32 rounding of (eye, target, fov_y_deg).
+    let ef = mf_from_v3(eye)
+    let tf = mf_from_v3(target)
+    let (ff, rf, uf) = mf_basis(MfV3 { x: tf.x - ef.x, y: tf.y - ef.y, z: tf.z - ef.z }, mf_from_v3(up))
+    let (px, py, _) = mf_project(ef, ff, rf, uf, fov_f.to_f64(), fw, fh, c)
+    let ex = px - pixel_x.to_f64()
+    let ey = py - pixel_y.to_f64()
+    CameraFit {
+        eye,
+        target,
+        fov_y_deg: fov_f,
+        reproj_err_px: std.f64.sqrt(ex * ex + ey * ey).to_f32(),
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mf_fwd_from_angles(yaw: f64, pitch: f64) -> MfV3 {
+    let cp = std.f64.cos(pitch)
+    MfV3 { x: cp * std.f64.sin(yaw), y: std.f64.sin(pitch), z: cp * std.f64.cos(yaw) }
+}
+
+/// Evaluates `2 * n` pixel residuals `(px - u, py - v)` and returns `(sum_sq, all_in_front)`.
+priv fn mf_eval_residuals(
+    params: [f64], fixed_fov: f64, lock_fov: bool,
+    world_pts: [V3], pixel_pts: [ui.canvas.Pt], n: u64, fw: f64, fh: f64,
+    mut res: Vec<f64>,
+) -> (f64, bool) {
+    let eye = MfV3 { x: params[0], y: params[1], z: params[2] }
+    let yaw = params[3]
+    let pitch = mf_clamp(params[4], -MF_PITCH_MAX, MF_PITCH_MAX)
+    let fov = if lock_fov { fixed_fov } else { mf_clamp(params[5], MF_FOV_MIN, MF_FOV_MAX) }
+    let up = MfV3 { x: 0.0, y: 1.0, z: 0.0 }
+    let (fwd, right, cam_up) = mf_basis(mf_fwd_from_angles(yaw, pitch), up)
+
+    let sum_sq: f64 = 0.0
+    let all_front = true
+    let pen_scale = std.f64.max(fw, fh)
+    for i in 0..n {
+        let (px, py, z) = mf_project(eye, fwd, right, cam_up, fov, fw, fh, mf_from_v3(world_pts[i]))
+        let rx = px - pixel_pts[i].x.to_f64()
+        let ry = py - pixel_pts[i].y.to_f64()
+        if z <= MF_NEAR_Z {
+            all_front = false
+            let pen = (MF_NEAR_Z - z + 1.0) * pen_scale
+            rx = if rx >= 0.0 { rx + pen } else { rx - pen }
+            ry = if ry >= 0.0 { ry + pen } else { ry - pen }
+        }
+        res[i * 2] = rx
+        res[i * 2 + 1] = ry
+        sum_sq += rx * rx + ry * ry
+    }
+    (sum_sq, all_front)
+}
+
+/// Fits a level (`roll_deg = 0`, Y-up) pinhole camera `(eye, target, fov_y_deg)` to 3D-to-2D
+/// correspondences by minimizing RMS pixel reprojection error with Levenberg-Marquardt.
+/// Preserves the initial `|init_target - init_eye|` distance along the solved viewing ray.
+priv fn fit_camera_points(
+    world_pts: [V3],
+    pixel_pts: [ui.canvas.Pt],
+    frame_w: f32,
+    frame_h: f32,
+    init_eye: V3,
+    init_target: V3,
+    init_fov_y_deg: f32,
+    lock_fov: bool,
+) -> CameraFit {
+    let n = std.num.min<u64>(world_pts.len(), pixel_pts.len())
+    let fw = frame_w.to_f64()
+    let fh = frame_h.to_f64()
+    let fov0 = mf_clamp(if std.f32.is_finite(init_fov_y_deg) { init_fov_y_deg.to_f64() } else { 40.0 }, MF_FOV_MIN, MF_FOV_MAX)
+    if n == 0 || !(fw > 0.0 && fh > 0.0) || !std.f64.is_finite(fw) || !std.f64.is_finite(fh) {
+        return CameraFit { eye: init_eye, target: init_target, fov_y_deg: fov0.to_f32(), reproj_err_px: 0.0 }
+    }
+
+    let e0 = mf_from_v3(init_eye)
+    let t0 = mf_from_v3(init_target)
+    let d0 = MfV3 { x: t0.x - e0.x, y: t0.y - e0.y, z: t0.z - e0.z }
+    let dist_raw = std.f64.sqrt(mf_dot(d0, d0))
+    let init_dist = if dist_raw > 1.0e-3 && std.f64.is_finite(dist_raw) { dist_raw } else { 1.0 }
+    let f0 = mf_unit(d0, MfV3 { x: 0.0, y: 0.0, z: -1.0 })
+    let yaw0 = std.f64.atan2(f0.x, f0.z)
+    let pitch0 = mf_clamp(std.f64.asin(mf_clamp(f0.y, -0.9999, 0.9999)), -MF_PITCH_MAX, MF_PITCH_MAX)
+
+    let p_dim: u64 = if lock_fov { 5 } else { 6 }
+    let x: Vec<f64> = Vec.with_capacity(p_dim)
+    x.push(e0.x)
+    x.push(e0.y)
+    x.push(e0.z)
+    x.push(yaw0)
+    x.push(pitch0)
+    if !lock_fov { x.push(fov0) }
+
+    let m = n * 2
+    let r: Vec<f64> = Vec.filled(m, 0.0)
+    let rp: Vec<f64> = Vec.filled(m, 0.0)
+    let rm: Vec<f64> = Vec.filled(m, 0.0)
+    let rt: Vec<f64> = Vec.filled(m, 0.0)
+    let xt: Vec<f64> = Vec.filled(p_dim, 0.0)
+    let (cost, in_front) = mf_eval_residuals(x.view_of(), fov0, lock_fov, world_pts, pixel_pts, n, fw, fh, mut r)
+
+    let lambda: f64 = 1.0e-3
+    for _ in 0..120u64 {
+        let rms = std.f64.sqrt(cost / n.to_f64())
+        if rms < 1.0e-6 { break }
+
+        // Central finite-difference Jacobian (m x p_dim).
+        let jac = mat_zeros(m, p_dim)
+        for k in 0..p_dim {
+            let h = 1.0e-6 * std.f64.max(1.0, x[k].abs())
+            for j in 0..p_dim { xt[j] = x[j] }
+            xt[k] = x[k] + h
+            let _ = mf_eval_residuals(xt.view_of(), fov0, lock_fov, world_pts, pixel_pts, n, fw, fh, mut rp)
+            xt[k] = x[k] - h
+            let _ = mf_eval_residuals(xt.view_of(), fov0, lock_fov, world_pts, pixel_pts, n, fw, fh, mut rm)
+            let inv_2h = 0.5 / h
+            for i in 0..m {
+                mat_set(mut jac, i, k, (rp[i] - rm[i]) * inv_2h)
+            }
+        }
+
+        let accepted = false
+        for _ in 0..12u64 {
+            let step = try { mat_lm_step(jac, r.view_of(), lambda)? } catch {
+                LinalgError { .. } => {
+                    lambda *= 10.0
+                    if lambda > 1.0e12 { break }
+                    continue
+                }
+            }
+            let step_norm: f64 = 0.0
+            for k in 0..p_dim {
+                xt[k] = x[k] + step[k]
+                step_norm += step[k] * step[k]
+            }
+            xt[4] = mf_clamp(xt[4], -MF_PITCH_MAX, MF_PITCH_MAX)
+            if !lock_fov { xt[5] = mf_clamp(xt[5], MF_FOV_MIN, MF_FOV_MAX) }
+
+            let (new_cost, new_front) = mf_eval_residuals(
+                xt.view_of(), fov0, lock_fov, world_pts, pixel_pts, n, fw, fh, mut rt,
+            )
+            let front_ok = new_front || !in_front
+            if std.f64.is_finite(new_cost) && front_ok && new_cost < cost {
+                let rel = (cost - new_cost) / std.f64.max(cost, 1.0)
+                for k in 0..p_dim { x[k] = xt[k] }
+                for i in 0..m { r[i] = rt[i] }
+                cost = new_cost
+                in_front = new_front
+                lambda = std.f64.max(lambda * 0.3, 1.0e-12)
+                accepted = true
+                if rel < 1.0e-12 && std.f64.sqrt(step_norm) < 1.0e-10 {
+                    lambda = 1.0e13 // signal outer loop exit
+                }
+                break
+            }
+            lambda *= 10.0
+            if lambda > 1.0e12 { break }
+        }
+        if !accepted || lambda > 1.0e12 { break }
+    }
+
+    let eye_d = MfV3 { x: x[0], y: x[1], z: x[2] }
+    let fwd_d = mf_fwd_from_angles(x[3], mf_clamp(x[4], -MF_PITCH_MAX, MF_PITCH_MAX))
+    let tgt_d = MfV3 {
+        x: eye_d.x + fwd_d.x * init_dist,
+        y: eye_d.y + fwd_d.y * init_dist,
+        z: eye_d.z + fwd_d.z * init_dist,
+    }
+    let eye = mf_to_v3(eye_d)
+    let target = mf_to_v3(tgt_d)
+    let fov_out = (if lock_fov { fov0 } else { mf_clamp(x[5], MF_FOV_MIN, MF_FOV_MAX) }).to_f32()
+
+    // Final RMS reprojection error evaluated on the returned f32 camera.
+    let ef = mf_from_v3(eye)
+    let tf = mf_from_v3(target)
+    let (ff, rf, uf) = mf_basis(
+        MfV3 { x: tf.x - ef.x, y: tf.y - ef.y, z: tf.z - ef.z },
+        MfV3 { x: 0.0, y: 1.0, z: 0.0 },
+    )
+    let err_sq: f64 = 0.0
+    for i in 0..n {
+        let (px, py, _) = mf_project(ef, ff, rf, uf, fov_out.to_f64(), fw, fh, mf_from_v3(world_pts[i]))
+        let ex = px - pixel_pts[i].x.to_f64()
+        let ey = py - pixel_pts[i].y.to_f64()
+        err_sq += ex * ex + ey * ey
+    }
+    CameraFit {
+        eye,
+        target,
+        fov_y_deg: fov_out,
+        reproj_err_px: std.f64.sqrt(err_sq / n.to_f64()).to_f32(),
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "measure_fit: land_camera_on_box places center and radius within 0.05 px" {
+    let center = v3(1.5, -0.4, 2.2)
+    let radius: f32 = 0.75
+    let view_dir = v3(-0.35, -0.25, -0.9)
+    let up = v3(0.0, 1.0, 0.0)
+    let fit = land_camera_on_box(center, radius, view_dir, up, 38.0, 1920.0, 1080.0, 1280.0, 360.0, 180.0)
+    assert fit.reproj_err_px < 0.05
+
+    // Verify projected offset of `center + right * radius` is 180 px away horizontally.
+    let ef = mf_from_v3(fit.eye)
+    let tf = mf_from_v3(fit.target)
+    let (ff, rf, uf) = mf_basis(MfV3 { x: tf.x - ef.x, y: tf.y - ef.y, z: tf.z - ef.z }, mf_from_v3(up))
+    let c = mf_from_v3(center)
+    let rim = MfV3 { x: c.x + rf.x * radius.to_f64(), y: c.y + rf.y * radius.to_f64(), z: c.z + rf.z * radius.to_f64() }
+    let (cx, cy, _) = mf_project(ef, ff, rf, uf, fit.fov_y_deg.to_f64(), 1920.0, 1080.0, c)
+    let (rx, ry, _) = mf_project(ef, ff, rf, uf, fit.fov_y_deg.to_f64(), 1920.0, 1080.0, rim)
+    assert (cx - 1280.0).abs() < 0.05 && (cy - 360.0).abs() < 0.05
+    assert ((rx - cx) - 180.0).abs() < 0.05 && (ry - cy).abs() < 0.05
+}
+
+test "measure_fit: fit_camera_points recovers known camera on 8 cube corners (<0.5 px)" {
+    let corners: Vec<V3> = []
+    for iz in 0..2u64 {
+        for iy in 0..2u64 {
+            for ix in 0..2u64 {
+                let sx: f32 = if ix == 0 { -1.0 } else { 1.0 }
+                let sy: f32 = if iy == 0 { -1.0 } else { 1.0 }
+                let sz: f32 = if iz == 0 { -1.0 } else { 1.0 }
+                corners.push(v3(sx, sy, sz))
+            }
+        }
+    }
+    let true_eye = MfV3 { x: 3.2, y: 2.1, z: 5.4 }
+    let true_tgt = MfV3 { x: 0.15, y: -0.1, z: 0.05 }
+    let true_fov: f64 = 42.0
+    let (ff, rf, uf) = mf_basis(
+        MfV3 { x: true_tgt.x - true_eye.x, y: true_tgt.y - true_eye.y, z: true_tgt.z - true_eye.z },
+        MfV3 { x: 0.0, y: 1.0, z: 0.0 },
+    )
+    let px_pts: Vec<ui.canvas.Pt> = []
+    for i in 0..corners.len() {
+        let (px, py, z) = mf_project(true_eye, ff, rf, uf, true_fov, 1920.0, 1080.0, mf_from_v3(corners[i]))
+        assert z > 1.0
+        px_pts.push(ui.canvas.Pt.new(px.to_f32(), py.to_f32()))
+    }
+
+    // Perturbed initial guess, locked FOV.
+    let fit_locked = fit_camera_points(
+        corners.view_of(), px_pts.view_of(), 1920.0, 1080.0,
+        v3(2.0, 1.2, 6.8), v3(0.0, 0.0, 0.0), 42.0, true,
+    )
+    assert fit_locked.reproj_err_px < 0.5
+    assert fit_locked.eye.sub(mf_to_v3(true_eye)).length() < 0.01
+
+    // Perturbed initial guess, unlocked FOV.
+    let fit_free = fit_camera_points(
+        corners.view_of(), px_pts.view_of(), 1920.0, 1080.0,
+        v3(2.5, 1.6, 6.2), v3(0.0, 0.0, 0.0), 50.0, false,
+    )
+    assert fit_free.reproj_err_px < 0.5
+    assert std.f32.abs(fit_free.fov_y_deg - 42.0) < 0.2
+}

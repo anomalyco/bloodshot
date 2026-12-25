@@ -1,0 +1,156 @@
+/// One synchronous source for the take editor. Commands are complete evaluations
+/// against the authored defaults. Only the film knows which evaluations can
+/// share a solver and timeline. Reopen the SceneReader when either changes.
+///
+/// The picture is a tightly packed display BGRA8 plate, replaced atomically
+/// before its acknowledgement. The client reads it before sending another line.
+namespace bloodshot
+
+@derive(std.Json)
+priv struct TakeMessage {
+    frame: u64
+    sets: Vec<str>
+}
+
+pub struct TakeSource {
+    priv width: EvenPx
+    priv height: EvenPx
+    priv out: str
+    priv pixels: std.bytes.Bytes
+    priv reader: LineReader
+    priv line: std.bytes.Bytes
+    priv frame: u64 = 0
+    priv controls: str = ""
+}
+
+pub fn TakeSource.requested(args: Vec<str>) -> bool {
+    args.len() > 0 && args[0] == "--take-source"
+}
+
+pub fn TakeSource.open(args: Vec<str>) -> TakeSource fails { Error } {
+    if args.len() != 3 || !TakeSource.requested(args) {
+        fail err(ErrorKind.Cli, "expected --take-source WxH OUTPUT")
+    }
+    let (width, height) = parse_size_px(args[1])?
+    TakeSource {
+        width, height, out: args[2].clone(), reader: line_reader_new()
+        line: std.bytes.Bytes.new()
+        pixels: std.bytes.Bytes.zeroed(width.to_u64() * height.to_u64() * 4)
+    }
+}
+
+priv fn TakeSource.spec(src: TakeSource, original: CanvasSpec) -> CanvasSpec {
+    CanvasSpec { scale: BackingScale.OneX, ..original.with_size_px(src.width, src.height) }
+}
+
+priv fn take_reply(text: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out("$text\n")? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot acknowledge source frame")
+    }
+}
+
+priv fn TakeSource.reject(detail: str) needs { std.sys.Stdio } fails { Error } {
+    take_reply("{\"error\":${std.json.encode(detail)}}")?
+}
+
+priv fn TakeSource.next(mut src: TakeSource) -> Option<FilmParams>
+    needs { std.sys.Stdio } fails { Error } {
+    match read_line(mut src.reader, mut src.line, 65536, "cannot read take request")? {
+        .Eof => return .None
+        .Unterminated => fail err(ErrorKind.Cli, "unterminated take request")
+        .TooLong => fail err(ErrorKind.Cli, "take request too long")
+        .Line => ()
+    }
+    let request = try { std.json.decode_bytes<TakeMessage>(src.line.view_of())? } catch {
+        std.json.Bad { at, expected, .. } => fail err(ErrorKind.Cli, "take request at byte $at: expected $expected")
+    }
+    src.frame = request.frame
+    let argv: Vec<str> = []
+    for edit in request.sets {
+        argv.push("--set")
+        argv.push(edit.clone())
+    }
+    let p = try { FilmParams.parse(argv)? } catch {
+        cli.Usage { message, .. } => fail err(ErrorKind.Cli, message)
+    }
+    p.take_frame = .Some(src.frame)
+    .Some(move p)
+}
+
+/// Pure pose binder for `TakeSource.request`. Traits cannot carry `needs`, so
+/// each film drives the outer record/reuse loop directly with its own capabilities.
+pub trait TakeFilm<Pose> {
+    fn bind_pose(film: Self, mut p: FilmParams) -> Pose from {} fails { Error }
+}
+
+pub fn TakeSource.request<Pose, F: TakeFilm<Pose>>(mut src: TakeSource, film: F) -> Option<Pose>
+    needs { std.sys.Stdio } fails { Error } {
+    while src.next()? is .Some(fields) {
+        let p = move fields
+        try {
+            let pose = film.bind_pose(mut p)?
+            let frames = p.take_frames()?
+            if src.frame >= frames { fail err(ErrorKind.Cli, "source frame ${src.frame} outside [0,$frames)") }
+            src.controls = p.resolved_json()?
+            return .Some(move pose)
+        } catch { Error { detail, .. } => TakeSource.reject(detail)? }
+    }
+    .None
+}
+
+pub fn TakeSource.open_reader<Rig: Painter>(src: TakeSource, scene: Scene<Rig>) -> SceneReader
+    needs { ui.WindowHost, Host } fails { Error } {
+    SceneReader.open(scene, src.spec(scene.spec))?
+}
+
+pub fn TakeSource.publish<Rig: Painter>(
+    mut src: TakeSource, mut reader: SceneReader, scene: Scene<Rig>, rebuilt: bool,
+) needs { ui.WindowHost, Host, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let spec = scene.spec
+    let blur = BlurConfig { mode: .Fixed { samples: spec.shutter_samples }, kernel: .Hann, dither: true }
+    let dst = src.pixels.slice_mut(0, src.pixels.len())
+    reader.read_bgra(scene, src.frame, blur, mut dst)?
+    try { std.sys.Fs.write_atomic(src.out, dst)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot publish source frame")
+    }
+    let total = total_frames_for(scene.duration_ns, spec.fps)
+    let fps = spec.fps.to_u64()
+    let taps = spec.shutter_samples.to_u64()
+    let clock = "\"frames\":$total,\"fps\":$fps,\"samples\":$taps,\"degrees\":${spec.shutter_deg.to_u64()}"
+    take_reply("{\"frame\":${src.frame},$clock,\"rebuilt\":${std.json.encode(rebuilt)},\"params\":${src.controls}}")?
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv layer TakeStdioEof: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "bloodshot.take_source: next reuses its line buffer across frames" {
+    provide { TakeStdioEof } {
+        let src = TakeSource.open(["--take-source", "16x16", "target/take-source-unused.bgra"])?
+        assert src.line.cap() == 0
+        let first = "{\"frame\":3,\"sets\":[\""
+        for _ in 0..512 { first.push("x") }
+        first.push("=1\"]}\n")
+        let second = "{\"frame\":4,\"sets\":[]}"
+        src.reader.chunk.push_str(first)
+        src.reader.chunk.push_str("$second\n")
+
+        let .Some(p0) = src.next()? else { assert false; return }
+        assert p0.take_frame is .Some(3) && src.frame == 3
+        let cap0 = src.line.cap()
+        assert cap0 >= 512 && src.line.len() > 512
+
+        let .Some(p1) = src.next()? else { assert false; return }
+        assert p1.take_frame is .Some(4) && src.frame == 4
+        assert src.line.len() == second.len && src.line.cap() == cap0
+
+        assert src.next()? is .None
+        assert src.line.len() == 0 && src.line.cap() == cap0
+    }
+}

@@ -1,0 +1,368 @@
+/// Exact timeline frames (den / num seconds) and half-open source windows in 1/speed.den frame ticks.
+/// Track and clip ids index this sequence and that track respectively, not a later revision.
+namespace bloodshot.edit
+
+@derive(Copy, Eq, Show)
+pub enum Issue {
+    Timebase
+    Speed
+    SpeedKey { index: u64 }
+    Ambiguous
+    OffGrid
+    InHandle { missing: i64, scale: u32 }
+    OutHandle { missing: i64, scale: u32 }
+    Overflow
+    BeforeStart
+    Empty
+    Source
+    Track
+    Clip
+    Overlap
+    Link
+    NoCut
+    NoGap
+    Buffer
+    Revision
+}
+
+@derive(Copy, Eq, Show)
+pub struct Error { pub kind: Issue }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Timebase { pub num: u32, pub den: u32 = 1 }
+
+pub fn Timebase.integer(fps: bloodshot.Fps) -> Timebase { Timebase { num: fps } }
+
+/// floor(frame * den * 1e9 / num). Divide before both products; each remainder is < 2^32.
+@budget(max_heap_allocs: 0)
+pub fn Timebase.ns(b: Timebase, frame: i64) -> u64 fails { Error } {
+    if b.num == 0 || b.den == 0 { fail Error { kind: Issue.Timebase } }
+    if frame < 0 { fail Error { kind: Issue.BeforeStart } }
+    let n = b.num.to_u64()
+    let d = b.den.to_u64()
+    let f = frame.to_u64()
+    let rest = (f % n) * d
+    try {
+        let seconds = (f / n).checked_mul(d)?.checked_add(rest / n)?
+        let fraction = (rest % n) * bloodshot.NS_PER_S / n
+        seconds.checked_mul(bloodshot.NS_PER_S)?.checked_add(fraction)?
+    } catch {
+        std.Overflow {} => fail Error { kind: Issue.Overflow }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Speed { pub num: i32 = 1, pub den: u32 = 1 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SourceId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TrackKind { Video, Audio }
+
+/// A link names the opposite track at the very same cut. Its two halves may have distinct
+/// sources and enable flags, but must share time, source window and rate.
+@derive(Copy, Eq, Hash, Show)
+pub struct Clip {
+    pub source: SourceId
+    pub at: i64
+    pub source_in: i64
+    pub source_out: i64
+    pub speed: Speed = Speed {}
+    pub enabled: bool = true
+    pub link: Option<bloodshot.TrackId> = .None
+}
+
+@derive(Eq, Hash)
+pub struct Track {
+    pub kind: TrackKind
+    pub clips: Vec<Clip>
+}
+
+/// Validated on import and before publishing each edit. SourceId indexes `lengths` in frames.
+@derive(Eq, Hash)
+pub struct Sequence {
+    priv base: Timebase
+    priv lengths: Vec<i64>
+    priv lanes: Vec<Track>
+}
+
+pub fn Sequence.new(base: Timebase, move lengths: Vec<i64>, move tracks: Vec<Track>) -> Sequence fails { Error } {
+    let s = Sequence { base, lengths, lanes: tracks }
+    s.validate()?
+    s
+}
+
+pub fn Sequence.timebase(s: Sequence) -> Timebase { s.base }
+pub fn Sequence.tracks(s: Sequence) -> [Track] { s.lanes.view_of() }
+
+/// Construct from whole source frames. A sub-frame cut can also be authored directly in ticks.
+pub fn Clip.new(source: SourceId, at: i64, first: i64, last: i64, speed: Speed) -> Clip fails { Error } {
+    let scale = speed.den.to_i64()
+    let c = Clip {
+        source, at, speed
+        source_in: product(first, scale)?
+        source_out: product(last, scale)?
+    }
+    let _ = c.duration()?
+    c
+}
+
+pub fn product(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_mul(b) catch { std.Overflow {} => fail Error { kind: Issue.Overflow } }
+}
+
+pub fn plus(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow {} => fail Error { kind: Issue.Overflow } }
+}
+
+/// Number of whole sequence frames. A speed with a fractional final frame is not silently rounded.
+@budget(max_heap_allocs: 0)
+pub fn Clip.duration(c: Clip) -> i64 fails { Error } {
+    if c.speed.num == 0 || c.speed.den == 0 { fail Error { kind: Issue.Speed } }
+    if c.at < 0 { fail Error { kind: Issue.BeforeStart } }
+    if c.source_in < 0 { fail Error { kind: Issue.Source } }
+    if c.source_out <= c.source_in { fail Error { kind: Issue.Empty } }
+    let span = c.source_out - c.source_in
+    let step = c.speed.num.to_i64().abs()
+    if span % step != 0 { fail Error { kind: Issue.OffGrid } }
+    let frames = span / step
+    let _ = plus(c.at, frames)?
+    frames
+}
+
+/// Only on a validated track. Reverse reads the same frame samples in the opposite order.
+@inline @budget(max_heap_allocs: 0)
+priv fn clip_end(c: Clip) -> i64 {
+    c.at + (c.source_out - c.source_in) / c.speed.num.to_i64().abs()
+}
+
+/// Index of the first start strictly after `t`; its predecessor is the only possible hit.
+@budget(max_heap_allocs: 0)
+priv fn track_upper(track: Track, t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = track.clips.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if track.clips[mid].at <= t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn track_link_upper(track: Track, at: i64, hint: u64) -> u64 {
+    if hint < track.clips.len() && track.clips[hint].at == at { hint + 1 } else { track_upper(track, at) }
+}
+
+priv fn track_index(s: Sequence, id: bloodshot.TrackId) -> u64 fails { Error } {
+    let ti = id.raw.to_u64()
+    if ti >= s.lanes.len() { fail Error { kind: Issue.Track } }
+    ti
+}
+
+priv fn clip_index(s: Sequence, ti: u64, id: bloodshot.ClipId) -> u64 fails { Error } {
+    let ci = id.raw.to_u64()
+    if ci >= s.lanes[ti].clips.len() { fail Error { kind: Issue.Clip } }
+    ci
+}
+
+/// Validate the sorted ranges first, then look up partners only in known-good indexes.
+pub fn Sequence.validate(s: Sequence) fails { Error } {
+    if s.base.num == 0 || s.base.den == 0 { fail Error { kind: Issue.Timebase } }
+    if s.lanes.len() > std.u32.MAX.to_u64() || s.lengths.len() > std.u32.MAX.to_u64() {
+        fail Error { kind: Issue.Overflow }
+    }
+    for length in s.lengths {
+        if length < 0 { fail Error { kind: Issue.Source } }
+    }
+    let linked = false
+    for track in s.lanes {
+        if track.clips.len() > std.u32.MAX.to_u64() { fail Error { kind: Issue.Overflow } }
+        let end: i64 = 0
+        for c in track.clips {
+            let duration = c.duration()?
+            if c.at < end { fail Error { kind: Issue.Overlap } }
+            let source = c.source.raw.to_u64()
+            if source >= s.lengths.len() || (c.source_out - 1) / c.speed.den.to_i64() >= s.lengths[source] {
+                fail Error { kind: Issue.Source }
+            }
+            end = c.at + duration
+            if c.link is .Some(_) { linked = true }
+        }
+    }
+    if !linked { return }
+    for ti in 0..s.lanes.len() {
+        for ci in 0..s.lanes[ti].clips.len() {
+            let c = s.lanes[ti].clips[ci]
+            if c.link is .Some(other) {
+                let oi = other.raw.to_u64()
+                if oi >= s.lanes.len() || s.lanes[ti].kind == s.lanes[oi].kind {
+                    fail Error { kind: Issue.Link }
+                }
+                let after = track_link_upper(s.lanes[oi], c.at, ci)
+                if after == 0 { fail Error { kind: Issue.Link } }
+                let mate = s.lanes[oi].clips[after - 1]
+                if mate.at != c.at || mate.link != .Some(bloodshot.TrackId { raw: ti.to_u32() })
+                    || mate.source_in != c.source_in || mate.source_out != c.source_out || mate.speed != c.speed {
+                    fail Error { kind: Issue.Link }
+                }
+            }
+        }
+    }
+}
+
+/// Source time = ticks / scale sequence frames. A gap or disabled clip resolves to None.
+@derive(Copy, Eq, Show)
+pub struct Resolved {
+    pub clip: bloodshot.ClipId
+    pub source: SourceId
+    pub ticks: i64
+    pub scale: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Sequence.resolve_on(s: Sequence, track: bloodshot.TrackId, t: i64) -> Option<Resolved> {
+    let ti = track.raw.to_u64()
+    if ti >= s.lanes.len() { return .None }
+    let after = track_upper(s.lanes[ti], t)
+    if after == 0 { return .None }
+    let c = s.lanes[ti].clips[after - 1]
+    if !c.enabled || t >= clip_end(c) { return .None }
+    let step = c.speed.num.to_i64()
+    let ticks = if step > 0 {
+        c.source_in + (t - c.at) * step
+    } else {
+        c.source_out + (t - c.at + 1) * step
+    }
+    .Some(Resolved { clip: bloodshot.ClipId { raw: (after - 1).to_u32() }, source: c.source, ticks, scale: c.speed.den })
+}
+
+/// O(log clips) per track, writing one result per track into caller-owned storage.
+@budget(max_heap_allocs: 0)
+pub fn Sequence.resolve(s: Sequence, t: i64, mut hits: [Option<Resolved>]) fails { Error } {
+    if hits.len != s.lanes.len() { fail Error { kind: Issue.Buffer } }
+    for ti in 0..hits.len {
+        hits[ti] = s.resolve_on(bloodshot.TrackId { raw: ti.to_u32() }, t)
+    }
+}
+
+// One half-open range replacement for all cuts. Ripple affects the target track(s) and the
+// linked halves of their clips, not independent tracks. An insertion with `link` places both
+// streams of one source; a one-sided edit still cuts/shifts the other halves in lockstep.
+// A collision with unrelated material on a partner track rejects the entire edit.
+
+
+test "edit: integer and NTSC frame boundaries, no accumulated rounding in ten hours" {
+    for n in [24000u32, 30000u32, 60000u32, 120000u32] {
+        let rate = Timebase { num: n, den: 1001 }
+        let frame = n.to_i64() * 36
+        assert rate.ns(frame)? == 36_036_000_000_000
+        assert rate.ns(frame + 1)? == 36_036_000_000_000 + 1_001_000_000_000u64 / n.to_u64()
+        assert rate.ns(0)? == 0
+    }
+    let fps = bloodshot.Fps(120u32)
+    assert Timebase.integer(fps).ns(4_000_001)? == bloodshot.frame_to_ns(4_000_001, fps)
+    let huge = try { let _ = Timebase.integer(fps).ns(std.i64.MAX)?; false } catch {
+        Error { kind } => kind == Issue.Overflow
+    }
+    assert huge
+}
+
+test "edit: resolve exact fractional reverse samples, gap, disabled track and exclusive end" {
+    let source = SourceId { raw: 0 }
+    let c = Clip.new(source, 1, 10, 16, Speed { num: -3, den: 2 })?
+    let s = Sequence.new(Timebase { num: 30000, den: 1001 }, [16], [
+        Track { kind: TrackKind.Video, clips: [c] },
+        Track { kind: TrackKind.Audio, clips: [Clip { enabled: false, ..c }] }
+    ])?
+    let hits: [Option<Resolved>; 2] = [.None; 2]
+    let a = std.perf.heap_allocs()
+    s.resolve(0, mut hits)?
+    assert hits[0].is_none() && hits[1].is_none()
+    for frame in 1i64..5i64 {
+        s.resolve(frame, mut hits)?
+        if hits[0] is .Some(hit) {
+            assert hit.ticks == 32 - frame * 3 && hit.scale == 2 && hit.source == source
+        } else { assert false }
+        assert hits[1].is_none()
+    }
+    s.resolve(5, mut hits)?
+    assert hits[0].is_none()
+    assert std.perf.heap_allocs() == a
+}
+
+// Hand-worked edits and their boundary cases.
+
+test "edit: ripple insert splits a clip, moves the tail and preserves the input" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 10, source_out: 20 }
+    let b = Clip { source: SourceId { raw: 1 }, at: 3, source_in: 0, source_out: 2 }
+    let tail = Clip { at: 12, ..a }
+    let s = Sequence.new(Timebase { num: 24 }, [20, 2], [
+        Track { kind: TrackKind.Video, clips: [a, tail] },
+        Track { kind: TrackKind.Audio, clips: [a] }
+    ])?
+    let result = s.insert(v, b)?
+    let expected: Vec<Clip> = [
+        Clip { source_out: 13, ..a }, b, Clip { at: 5, source_in: 13, ..a }, Clip { at: 14, ..tail }
+    ]
+    assert result.lanes[0].clips == expected
+    assert result.lanes[1] == s.lanes[1]
+    assert s.lanes[0].clips.len() == 2 && s.lanes[0].clips[0] == a
+}
+
+test "edit: overwrite and lift across two sources, ripple deletion includes empty space" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 20, source_out: 25 }
+    let b = Clip { source: SourceId { raw: 1 }, at: 7, source_in: 10, source_out: 17 }
+    let s = Sequence.new(Timebase { num: 25 }, [25, 17], [Track { kind: TrackKind.Video, clips: [a, b] }])?
+    let replacement = Clip { at: 3, source_in: 0, source_out: 6, ..a }
+    let left = Clip { source_out: 23, ..a }
+    let right = Clip { at: 9, source_in: 12, ..b }
+    let written = s.overwrite(v, replacement)?
+    assert written.lanes[0].clips == [left, replacement, right]
+    let hole = s.lift(v, 3, 9)?
+    assert hole.lanes[0].clips == [left, right]
+    let closed = hole.close_gap(v, 3)?
+    assert closed.lanes[0].clips == [left, Clip { at: 3, ..right }]
+    assert s.ripple_delete(v, 3, 9)? == closed
+    assert s.lift(v, 0, 14)?.lanes[0].clips.len() == 0
+}
+
+test "edit: reverse fractional razor preserves every sample and splits both halves" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = bloodshot.TrackId { raw: 1 }
+    let c = Clip.new(SourceId { raw: 0 }, 0, 2, 8, Speed { num: -3, den: 2 })?
+    let empty = Sequence.new(Timebase { num: 60000, den: 1001 }, [8], [
+        Track { kind: TrackKind.Video, clips: [] }, Track { kind: TrackKind.Audio, clips: [] }
+    ])?
+    let s = empty.insert(v, Clip { link: .Some(a), ..c })?
+    let cut = s.split(a, 1)?
+    assert cut.lanes[0].clips.len() == 2 && cut.lanes[1].clips.len() == 2
+    assert cut.lanes[0].clips[0].source_in == 13 && cut.lanes[1].clips[1].source_out == 13
+    for t in 0i64..4i64 {
+        let .Some(hit) = cut.resolve_on(v, t) else { assert false; return }
+        assert hit.ticks == 16 - (t + 1) * 3 && hit.scale == 2
+    }
+    let gone = cut.ripple_delete(v, 0, 4)?
+    assert gone == empty
+}
+
+test "edit: empty, one frame at zero and end, leading gap, invalid cuts and gaps" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 0, source_out: 1 }
+    let none = Sequence.new(Timebase { num: 24 }, [], [])?
+    assert none.resolve_on(v, 0).is_none()
+    let bad = try { let _ = none.insert(v, c)?; false } catch { Error { kind } => kind == Issue.Track }
+    assert bad
+    let empty = Sequence.new(none.timebase(), [1], [Track { kind: TrackKind.Video, clips: [] }])?
+    let first = empty.insert(v, c)?
+    let both = first.insert(v, Clip { at: 1, ..c })?
+    assert both.lanes[0].clips.len() == 2 && both.lanes[0].clips[1].at == 1
+    assert both.ripple_delete(v, 0, 1)? == first
+    assert empty.overwrite(v, Clip { at: 9, ..c })?.close_gap(v, 0)? == first
+    for at in [0i64, 1i64] {
+        let boundary = try { let _ = first.split(v, at)?; false } catch { Error { kind } => kind == Issue.NoCut }
+        let no_gap = try { let _ = first.close_gap(v, at)?; false } catch { Error { kind } => kind == Issue.NoGap }
+        assert boundary && no_gap
+    }
+}

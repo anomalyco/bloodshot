@@ -1,0 +1,440 @@
+/// Stateless particles. `ParticleSystem.window(t_ns)` finds the only indices that could still
+/// be alive, in O(1), even on a long seek. `eval_into` writes them in index order, compacting
+/// away early deaths. `eval_range` on disjoint pieces of the window gives exactly the same
+/// instances; `at` samples just one. There is no frame clock, integrator or shared RNG.
+///
+/// All lengths are logical points, time on the public clock is in ns, speeds and accelerations
+/// are per second. Non-finite spatial inputs become zero; spatial magnitudes are limited to
+/// 10^12 per component so even a u64 lifetime squared stays in range in the instance buffer.
+namespace bloodshot
+
+@derive(Copy)
+pub struct ParticleVec3 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+/// Uniform distributions relative to the moving emitter. A line runs from the origin to `to`;
+/// a box is centred at the origin and `half` gives the three half-extents.
+@derive(Copy)
+pub enum ParticleShape {
+    Point
+    Box { half: ParticleVec3 }
+    SphereVolume { radius: f32 }
+    SphereSurface { radius: f32 }
+    Line { to: ParticleVec3 }
+}
+
+/// Piecewise linear over normalized age, with a moveable interior key (invalid times use 0.5).
+@derive(Copy)
+pub struct ParticleCurve {
+    pub start: f32
+    pub mid: f32
+    pub end: f32
+    pub mid_at: f32 = 0.5
+}
+
+pub fn ParticleCurve.flat(value: f32) -> ParticleCurve {
+    ParticleCurve { start: value, mid: value, end: value }
+}
+
+/// The same three stops in straight, linear P3. Alpha multiplies the opacity curve.
+@derive(Copy)
+pub struct ParticleGradient {
+    pub start: ui.Color
+    pub mid: ui.Color
+    pub end: ui.Color
+    pub mid_at: f32 = 0.5
+}
+
+pub fn ParticleGradient.flat(c: ui.Color) -> ParticleGradient {
+    ParticleGradient { start: c, mid: c, end: c }
+}
+
+pub struct ParticleSystem {
+    pub seed: u64 = 0
+    pub start_ns: u64 = 0
+    /// Burst indices come first at start_ns; the stream starts one period later.
+    pub burst: u32 = 0
+    /// Whole births per second, clamped to 100 million (10 ns minimum period).
+    pub rate: u32 = 0
+    pub shape: ParticleShape = ParticleShape.Point
+    pub origin: ParticleVec3 = ParticleVec3 {}
+    /// Moves the source from `origin` starting at start_ns. Particles do not inherit this velocity.
+    pub emitter_velocity: ParticleVec3 = ParticleVec3 {}
+    pub direction: ParticleVec3 = ParticleVec3 { y: -1.0 }
+    /// Uniform solid angle about `direction`, half-angle 0..180 degrees. A zero axis points up.
+    pub spread_deg: f32 = 0.0
+    pub speed: f32 = 0.0
+    /// Fractional variation either side of speed, clamped to 0..1.
+    pub speed_random: f32 = 0.0
+    pub gravity: ParticleVec3 = ParticleVec3 {}
+    /// Linear drag coefficient (1/s); negative values give ballistic motion.
+    pub drag: f32 = 0.0
+    /// Maximum lifetime; live on [birth, birth + life). Zero disables the system.
+    pub life_ns: u64 = NS_PER_S
+    /// Uniformly shorten life by up to this fraction (0..1); a positive life stays >= 1 ns.
+    pub life_random: f32 = 0.0
+    pub size: ParticleCurve = ParticleCurve.flat(1.0)
+    pub opacity: ParticleCurve = ParticleCurve.flat(1.0)
+    pub color: ParticleGradient = ParticleGradient.flat(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    pub rotation_deg: ParticleCurve = ParticleCurve.flat(0.0)
+}
+
+/// One 64-byte, 16-aligned Metal instance. Position.xyz + size, velocity.xyz + clockwise degrees,
+/// linear premultiplied P3 RGBA, stable birth index and the particle's own clock in seconds.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct ParticleInst {
+    pub position_size: simd<f32, 4>
+    pub velocity_rotation: simd<f32, 4>
+    pub rgba: simd<f32, 4>
+    pub index: u64
+    pub age_s: f32
+    pub life_s: f32
+}
+
+pub fn ParticleInst.zero() -> ParticleInst {
+    let zero = std.simd.f32x4.splat(0.0)
+    ParticleInst { position_size: zero, velocity_rotation: zero, rgba: zero, index: 0, age_s: 0.0, life_s: 0.0 }
+}
+
+/// Half-open global birth indices. Splitting at any index preserves seeds, times and order.
+@derive(Copy)
+pub struct ParticleRange { pub first: u64, pub end: u64 }
+
+/// Reserve one slot per candidate, including possible early deaths. No writes on failure.
+@derive(Copy)
+pub struct ParticleCapacity { pub required: u64, pub available: u64 }
+
+@inline
+priv fn particle_rate(s: ParticleSystem) -> u64 { std.num.min<u64>(s.rate.to_u64(), 100_000_000) }
+
+/// The nth stream birth is floor(n * NS_PER_S / rate), n >= 1. Invert the floor *inclusively*
+/// so e.g. 120/s emits on frame_to_ns(1, 120), not a nanosecond later. Splitting at seconds
+/// keeps both products and the addition of a u32 burst exact even at u64.MAX.
+@inline
+priv fn particle_born(t: u64, rate: u64, burst: u64) -> u64 {
+    if rate == 0 { return burst }
+    burst + (t / NS_PER_S) * rate + ((t % NS_PER_S + 1) * rate - 1) / NS_PER_S
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ParticleSystem.window(s: ParticleSystem, t_ns: u64) -> ParticleRange {
+    if t_ns < s.start_ns || s.life_ns == 0 { return ParticleRange { first: 0, end: 0 } }
+    let t = t_ns - s.start_ns
+    let rate = particle_rate(s)
+    let burst = s.burst.to_u64()
+    let first = if t < s.life_ns { 0u64 } else { particle_born(t - s.life_ns, rate, burst) }
+    ParticleRange { first, end: particle_born(t, rate, burst) }
+}
+
+// ── Prepare once per range ──────────────────────────────────────────────────────────────────
+
+priv const PARTICLE_LIMIT: f32 = 1_000_000_000_000.0
+
+@inline
+priv fn particle_bound(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn particle_vec(v: ParticleVec3) -> ParticleVec3 {
+    ParticleVec3 {
+        x: particle_bound(v.x, -PARTICLE_LIMIT, PARTICLE_LIMIT)
+        y: particle_bound(v.y, -PARTICLE_LIMIT, PARTICLE_LIMIT)
+        z: particle_bound(v.z, -PARTICLE_LIMIT, PARTICLE_LIMIT)
+    }
+}
+
+@inline
+priv fn particle_scale(v: ParticleVec3, k: f32) -> ParticleVec3 {
+    ParticleVec3 { x: v.x * k, y: v.y * k, z: v.z * k }
+}
+
+@inline
+priv fn particle_add(p: ParticleVec3, v: ParticleVec3, k: f32) -> ParticleVec3 {
+    ParticleVec3 { x: p.x + v.x * k, y: p.y + v.y * k, z: p.z + v.z * k }
+}
+
+priv fn particle_unit(v: ParticleVec3) -> ParticleVec3 {
+    let n = std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if n > 0.0 { particle_scale(v, 1.0 / n) } else { ParticleVec3 { y: -1.0 } }
+}
+
+priv fn particle_shape(shape: ParticleShape) -> ParticleShape {
+    match shape {
+        ParticleShape.Point => ParticleShape.Point
+        ParticleShape.Line { to } => ParticleShape.Line { to: particle_vec(to) }
+        ParticleShape.Box { half } => ParticleShape.Box { half: particle_vec(half) }
+        ParticleShape.SphereVolume { radius } => ParticleShape.SphereVolume { radius: particle_bound(radius, 0.0, PARTICLE_LIMIT) }
+        ParticleShape.SphereSurface { radius } => ParticleShape.SphereSurface { radius: particle_bound(radius, 0.0, PARTICLE_LIMIT) }
+    }
+}
+
+priv fn particle_knot(t: f32) -> f32 { if t > 0.0 && t < 1.0 { t } else { 0.5 } }
+
+priv fn particle_curve(c: ParticleCurve, lo: f32, hi: f32) -> ParticleCurve {
+    ParticleCurve {
+        start: particle_bound(c.start, lo, hi)
+        mid: particle_bound(c.mid, lo, hi)
+        end: particle_bound(c.end, lo, hi)
+        mid_at: particle_knot(c.mid_at)
+    }
+}
+
+priv fn particle_color(c: ui.Color) -> ui.Color {
+    ui.Color {
+        r: particle_bound(c.r, 0.0, 65504.0)
+        g: particle_bound(c.g, 0.0, 65504.0)
+        b: particle_bound(c.b, 0.0, 65504.0)
+        a: ui.clamp01(c.a)
+    }
+}
+
+priv struct ParticlePlan {
+    sys: ParticleSystem
+    rate: u64
+    shorten_ns: u64
+    tangent: ParticleVec3
+    bitangent: ParticleVec3
+    cap_height: f32
+}
+
+priv fn particle_plan(s: ParticleSystem) -> ParticlePlan {
+    let w = particle_unit(particle_vec(s.direction))
+    let u = if w.z.abs() < 0.9 {
+        particle_unit(ParticleVec3 { x: -w.y, y: w.x })
+    } else {
+        particle_unit(ParticleVec3 { y: -w.z, z: w.y })
+    }
+    let v = ParticleVec3 { x: w.y * u.z - w.z * u.y, y: w.z * u.x - w.x * u.z, z: w.x * u.y - w.y * u.x }
+    let h = std.f32.sin(particle_bound(s.spread_deg, 0.0, 180.0) * (std.f32.PI / 360.0))
+    let shorten = (s.life_ns.to_f64() * ui.clamp01(s.life_random).to_f64()).to_u64()
+    let sys = ParticleSystem {
+        shape: particle_shape(s.shape)
+        origin: particle_vec(s.origin)
+        emitter_velocity: particle_vec(s.emitter_velocity)
+        direction: w
+        speed: particle_bound(s.speed, 0.0, PARTICLE_LIMIT)
+        speed_random: ui.clamp01(s.speed_random)
+        gravity: particle_vec(s.gravity)
+        drag: particle_bound(s.drag, 0.0, PARTICLE_LIMIT)
+        size: particle_curve(s.size, 0.0, PARTICLE_LIMIT)
+        opacity: particle_curve(s.opacity, 0.0, 1.0)
+        rotation_deg: particle_curve(s.rotation_deg, -PARTICLE_LIMIT, PARTICLE_LIMIT)
+        color: ParticleGradient {
+            start: particle_color(s.color.start), mid: particle_color(s.color.mid)
+            end: particle_color(s.color.end), mid_at: particle_knot(s.color.mid_at)
+        }
+        ..s
+    }
+    ParticlePlan {
+        sys, rate: particle_rate(s), shorten_ns: std.num.min<u64>(shorten, s.life_ns)
+        tangent: u, bitangent: v, cap_height: 2.0 * h * h
+    }
+}
+
+// ── Each attribute has a fixed counter: changing shape cannot perturb life or launch. ────────
+
+@inline
+priv fn particle_u(word: u64) -> f32 { (word >> 40).to_f32() * (1.0 / 16777216.0) }
+
+@inline
+priv fn particle_v(word: u64) -> f32 { (word & 0xffffff).to_f32() * (1.0 / 16777216.0) }
+
+/// Sample a spherical cap by height, not polar angle. Height 2 covers the entire unit sphere.
+@inline
+priv fn particle_cap(word: u64, height: f32) -> ParticleVec3 {
+    let d = height * particle_u(word)
+    let r = std.f32.sqrt(d * (2.0 - d))
+    let a = std.f32.TAU * particle_v(word)
+    ParticleVec3 { x: r * std.f32.cos(a), y: r * std.f32.sin(a), z: 1.0 - d }
+}
+
+@inline
+priv fn particle_offset(shape: ParticleShape, key: u64) -> ParticleVec3 {
+    match shape {
+        ParticleShape.Point => ParticleVec3 {}
+        ParticleShape.Line { to } => particle_scale(to, particle_u(std.rand.splitmix_word(key, 0)))
+        ParticleShape.Box { half } => {
+            let xy = std.rand.splitmix_word(key, 0)
+            let z = std.rand.splitmix_word(key, 1)
+            ParticleVec3 {
+                x: half.x * (2.0 * particle_u(xy) - 1.0)
+                y: half.y * (2.0 * particle_v(xy) - 1.0)
+                z: half.z * (2.0 * particle_u(z) - 1.0)
+            }
+        }
+        ParticleShape.SphereSurface { radius } => particle_scale(particle_cap(std.rand.splitmix_word(key, 0), 2.0), radius)
+        ParticleShape.SphereVolume { radius } => {
+            let r = radius * std.f32.cbrt(particle_u(std.rand.splitmix_word(key, 1)))
+            particle_scale(particle_cap(std.rand.splitmix_word(key, 0), 2.0), r)
+        }
+    }
+}
+
+@inline
+priv fn particle_launch(p: ParticlePlan, key: u64) -> ParticleVec3 {
+    let speed = p.sys.speed
+    if p.sys.speed_random > 0.0 {
+        speed *= 1.0 + p.sys.speed_random * (2.0 * particle_u(std.rand.splitmix_word(key, 2)) - 1.0)
+    }
+    if p.cap_height == 0.0 { return particle_scale(p.sys.direction, speed) }
+    let d = particle_cap(std.rand.splitmix_word(key, 3), p.cap_height)
+    let axis = particle_scale(p.sys.direction, d.z)
+    particle_scale(particle_add(particle_add(axis, p.tangent, d.x), p.bitangent, d.y), speed)
+}
+
+/// Solve dv/dt = g - k*v. Position adds A*v0 + B*g; velocity is decay*v0 + A*g.
+/// Near k*t=0 the two differences lose precision. Expand B there, then recover A and decay
+/// without division, including the exact ballistic limit (A=t, B=t²/2).
+@inline
+priv fn particle_integrals(t: f64, k: f64) -> (f64, f64, f64) {
+    let z = k * t
+    if z < 0.001 {
+        let b = t * t * (0.5 - z * (1.0 / 6.0 - z / 24.0))
+        let a = t - k * b
+        (a, b, 1.0 - k * a)
+    } else {
+        let decay = std.f64.exp(-z)
+        let a = (1.0 - decay) / k
+        (a, (t - a) / k, decay)
+    }
+}
+
+@inline
+priv fn particle_motion(t: f64, k: f64) -> (f32, f32, f32) {
+    let (a,b,decay) = particle_integrals(t,k)
+    (a.to_f32(), b.to_f32(), decay.to_f32())
+}
+
+@inline
+priv fn particle_value(c: ParticleCurve, u: f32) -> f32 {
+    if u < c.mid_at {
+        c.start + (c.mid - c.start) * (u / c.mid_at)
+    } else {
+        c.mid + (c.end - c.mid) * ((u - c.mid_at) / (1.0 - c.mid_at))
+    }
+}
+
+@inline
+priv fn particle_rgba(c: ParticleGradient, u: f32, opacity: f32) -> simd<f32, 4> {
+    let ink = if u < c.mid_at {
+        mix_color(c.start, c.mid, u / c.mid_at)
+    } else {
+        mix_color(c.mid, c.end, (u - c.mid_at) / (1.0 - c.mid_at))
+    }
+    let a = ink.a * opacity
+    std.simd.f32x4.from_array([ink.r * a, ink.g * a, ink.b * a, a])
+}
+
+/// `index` is inside the window, so a stream birth always has rate > 0 and fits in t.
+@inline
+priv fn particle_sample(p: ParticlePlan, index: u64, t: u64, style: ParticleStyle) -> Option<ParticleInst> {
+    let burst = p.sys.burst.to_u64()
+    let birth = if index < burst {
+        0u64
+    } else {
+        let n = index - burst + 1
+        (n / p.rate) * NS_PER_S + ((n % p.rate) * NS_PER_S) / p.rate
+    }
+    let age = t - birth
+    let key = std.rand.splitmix_word(p.sys.seed, index)
+    let life = p.sys.life_ns - key.mul_hi(p.shorten_ns)
+    if age >= life { return .None }
+
+    let u = (age.to_f64() / life.to_f64()).to_f32()
+    let age_s = age.to_f64() * 1.0e-9
+    let center = particle_add(p.sys.origin, p.sys.emitter_velocity, (birth.to_f64() * 1.0e-9).to_f32())
+    let origin = particle_add(center, particle_offset(p.sys.shape, key), 1.0)
+    let v0 = particle_launch(p, key)
+    let (a, b, decay) = particle_motion(age_s, p.sys.drag.to_f64())
+    let x = particle_add(particle_add(origin, v0, a), p.sys.gravity, b)
+    let v = particle_add(particle_scale(v0, decay), p.sys.gravity, a)
+    let size = particle_value(p.sys.size,u)
+    if style.forces.count > 0 {
+        let fspec = ForceFlightSpec {
+            stamp: p.sys.start_ns + t, age, key, origin, v0, size, streak: style.streak_s,
+        }
+        force_flight(style.forces, fspec, mut x, mut v)
+    }
+    .Some(ParticleInst {
+        position_size: std.simd.f32x4.from_array([x.x, x.y, x.z, size])
+        velocity_rotation: std.simd.f32x4.from_array([v.x, v.y, v.z, particle_value(p.sys.rotation_deg, u)])
+        rgba: particle_rgba(p.sys.color, u, particle_value(p.sys.opacity, u))
+        index, age_s: age_s.to_f32(), life_s: (life.to_f64() * 1.0e-9).to_f32()
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ParticleSystem.at(s: ParticleSystem, index: u64, t_ns: u64) -> Option<ParticleInst> {
+    let w = s.window(t_ns)
+    if index < w.first || index >= w.end { return .None }
+    particle_sample(particle_plan(s), index, t_ns - s.start_ns, ParticleStyle {})
+}
+
+/// Intersect with the lifetime window before checking capacity. The returned count is the
+/// initialized prefix of dst; empty or reversed ranges write nothing.
+@budget(max_heap_allocs: 0)
+pub fn ParticleSystem.eval_range(
+    s: ParticleSystem, t_ns: u64, range: ParticleRange, mut dst: [ParticleInst],
+) -> u64 fails { ParticleCapacity } {
+    eval_particles(s,t_ns,range,ParticleStyle {},mut dst)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_particles(s: ParticleSystem, t_ns: u64, range: ParticleRange, style: ParticleStyle,
+                       mut dst: [ParticleInst]) -> u64 fails { ParticleCapacity } {
+    let w = s.window(t_ns)
+    let first = std.num.max<u64>(range.first, w.first)
+    let end = std.num.min<u64>(range.end, w.end)
+    if first >= end { return 0 }
+    if end - first > dst.len { fail ParticleCapacity { required: end - first, available: dst.len } }
+    let p = particle_plan(s)
+    let t = t_ns - s.start_ns
+    let written: u64 = 0
+    for i in first..end {
+        if particle_sample(p, i, t, style) is .Some(inst) {
+            dst[written] = inst
+            written += 1
+        }
+    }
+    written
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ParticleSystem.eval_into(s: ParticleSystem, t_ns: u64, mut dst: [ParticleInst]) -> u64 fails { ParticleCapacity } {
+    s.eval_range(t_ns, ParticleRange { first: 0, end: std.u64.MAX }, mut dst)?
+}
+
+priv fn particle_bench(mut b: std.perf.Bencher, rate: u32) -> u64 {
+    let n = rate.to_u64()
+    let storage = std.buf.filled<ParticleInst>(n, ParticleInst.zero())
+    let dst = std.buf.slice_mut<ParticleInst>(mut storage, 0, n)
+    let s = ParticleSystem {
+        seed: 614, rate, life_ns: NS_PER_S
+        shape: ParticleShape.Box { half: ParticleVec3 { x: 160.0, y: 10.0, z: 80.0 } }
+        emitter_velocity: ParticleVec3 { x: 420.0, z: -100.0 }
+        direction: ParticleVec3 { x: 1.0, y: -2.0, z: 0.25 }
+        speed: 200.0, speed_random: 0.5, spread_deg: 45.0
+        gravity: ParticleVec3 { y: 98.0 }, drag: 0.75
+        size: ParticleCurve { start: 1.0, mid: 9.0, end: 0.0 }
+        opacity: ParticleCurve { start: 0.1, mid: 0.9, end: 0.0 }
+        rotation_deg: ParticleCurve { start: 0.0, mid: 90.0, end: 180.0 }
+    }
+    let frame: u64 = 240
+    let sum: u64 = 0
+    while b.step() {
+        let count = try { s.eval_into(frame_to_ns(frame, Fps(120u32)), mut dst)? } catch {
+            ParticleCapacity { .. } => { assert false; return 0 }
+        }
+        assert count == n
+        let x = std.simd.f32x4.to_array(dst[frame % n].position_size)[0]
+        sum = sum ^ x.to_bits().to_u64().black_box()
+        frame += 1
+    }
+    sum
+}
+
+pub fn bench_particles_100k(mut b: std.perf.Bencher) -> u64 { particle_bench(mut b, 100_000) }
+pub fn bench_particles_1m(mut b: std.perf.Bencher) -> u64 { particle_bench(mut b, 1_000_000) }

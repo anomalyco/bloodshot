@@ -1,0 +1,595 @@
+/// Landmark/bone tables and linear-FK L-BFGS-B pose solver for direct monocular capture
+/// reconstruction.
+///
+/// Functions and constants are `priv` (visible across `namespace bloodshot`).
+namespace bloodshot
+
+/// Number of fitted body joints (`Hips` through `RightToeBase`).
+priv const PERF_DIRECT_JOINTS: u64 = 18
+
+/// Number of unit segment directions in the linear-FK pose solver.
+priv const PERF_DIRECT_N_BONES: u64 = 14
+
+/// Correspondence `(rig_joint, detector_landmark)` between rig origins and 33-point detections.
+priv const PERF_DIRECT_LANDMARKS: [(u64, u64); 14] = [
+    (4, 11), (5, 13), (6, 15),
+    (7, 12), (8, 14), (9, 16),
+    (10, 23), (11, 25), (12, 27), (13, 31),
+    (14, 24), (15, 26), (16, 28), (17, 32),
+]
+
+/// Directed bone pairs `(from_joint, to_joint)` fitted as unit directions.
+priv const PERF_DIRECT_BONES: [(u64, u64); 14] = [
+    (0, 2), (2, 3), (14, 10), (7, 4),
+    (4, 5), (5, 6), (7, 8), (8, 9),
+    (10, 11), (11, 12), (12, 13),
+    (14, 15), (15, 16), (16, 17),
+]
+
+/// Smooth whole-clip pose-fit objective for `lbfgsb_minimize` (matches `direct._fit.objective`).
+/// `paths` is row-major `18 x 14` (`paths[:, 1:]`, optionally scaled by `shape`).
+pub struct PerfDirectFitObj {
+    pub n: u64
+    pub fps: f64
+    pub paths: Vec<f64>
+    pub target: Vec<PerfVec3>
+    pub model: Vec<PerfVec3>
+    pub weight: Vec<PerfVec3>
+    pub seed_dirs: Vec<PerfVec3>
+    pub has_camera: bool
+    pub rays: Vec<f64>
+    pub contacts: Vec<bool>
+    pub both: Vec<bool>
+    pub forward: PerfVec3
+    pub middle: Vec<f64>
+    pub floor_hits: Vec<PerfVec3>
+    pub has_depth_guide: bool
+    pub depth_guide: Vec<f64>
+    pub w_vel: f64
+    pub w_acc: f64
+    pub steady: bool
+    pub travel: bool
+    pub body: bool
+    pub has_transfer: bool
+    pub transfer: Vec<PerfVec3>
+}
+
+/// Evaluates `PerfDirectFitObj` cost and analytic gradient into `grad`.
+priv fn perf_direct_fit_eval(obj: PerfDirectFitObj, flat: [f64], mut grad: Vec<f64>) -> f64 {
+    let n = obj.n
+    let nj = PERF_DIRECT_JOINTS
+    let nb = PERF_DIRECT_N_BONES
+    let stride: u64 = (nb + 1) * 3
+    let u: Vec<PerfVec3> = Vec.with_capacity(n * nb)
+    let norms = vec_zeros(n * nb)
+    let pose: Vec<PerfVec3> = Vec.with_capacity(n * nj)
+    let dp: Vec<PerfVec3> = Vec.with_capacity(n * nj)
+
+    let inv_s: f64 = 1.0 / 0.09
+    let s2: f64 = 0.09 * 0.09
+    let cost: f64 = 0.0
+
+    for f in 0..n {
+        let fb = f * stride
+        let root = pv3(flat[fb] * 0.16, flat[fb + 1] * 0.16, flat[fb + 2] * 0.16)
+        let ub = f * nb
+        for k in 0..nb {
+            let kb = fb + (k + 1) * 3
+            let raw = pv3(flat[kb], flat[kb + 1], flat[kb + 2])
+            let nk = pv3_norm(raw)
+            norms[ub + k] = nk
+            let inv = 1.0 / std.f64.max(nk, 1.0e-10)
+            u.push(pv3_scale(raw, inv))
+        }
+        let pb = f * nj
+        for j in 0..nj {
+            let acc = root
+            let row = j * nb
+            for k in 0..nb {
+                let c = obj.paths[row + k]
+                if c != 0.0 { acc = pv3_add(acc, pv3_scale(u[ub + k], c)) }
+            }
+            pose.push(acc)
+        }
+        let p0z = pose[pb].z
+        let sum_dpz: f64 = 0.0
+        for j in 0..nj {
+            let idx = pb + j
+            let pj = pose[idx]
+            let diff = if obj.has_camera {
+                let rx = obj.rays[idx * 2]
+                let ry = obj.rays[idx * 2 + 1]
+                pv3(pj.x + rx * pj.z, pj.y + ry * pj.z, pj.z - (p0z + obj.model[idx].z))
+            } else {
+                pv3_sub(pj, obj.target[idx])
+            }
+            let w = obj.weight[idx]
+            let qx = diff.x * inv_s
+            let qy = diff.y * inv_s
+            let qz = diff.z * inv_s
+            let lx = std.f64.sqrt(1.0 + qx * qx)
+            let ly = std.f64.sqrt(1.0 + qy * qy)
+            let lz = std.f64.sqrt(1.0 + qz * qz)
+            cost += s2 * (w.x * (lx - 1.0) + w.y * (ly - 1.0) + w.z * (lz - 1.0))
+            let gz = w.z * diff.z / lz
+            sum_dpz += gz
+            dp.push(pv3(w.x * diff.x / lx, w.y * diff.y / ly, gz))
+        }
+        if obj.has_camera {
+            let d0 = dp[pb]
+            dp[pb] = pv3(d0.x, d0.y, d0.z - sum_dpz)
+            for j in 0..nj {
+                let idx = pb + j
+                let dj = dp[idx]
+                let rx = obj.rays[idx * 2]
+                let ry = obj.rays[idx * 2 + 1]
+                dp[idx] = pv3(dj.x, dj.y, dj.z + dj.x * rx + dj.y * ry)
+            }
+            if obj.both[f] {
+                let off = pv3_dot(pose[pb], obj.forward) - obj.middle[f]
+                cost += 0.30 * off * off
+                dp[pb] = pv3_add(dp[pb], pv3_scale(obj.forward, 0.60 * off))
+            }
+            if obj.has_depth_guide {
+                let pull = pv3_dot(pose[pb], obj.forward) - obj.depth_guide[f]
+                cost += 0.18 * pull * pull
+                dp[pb] = pv3_add(dp[pb], pv3_scale(obj.forward, 0.36 * pull))
+            }
+            for s in 0..2u64 {
+                let ci = f * 2 + s
+                if obj.contacts[ci] {
+                    let ai = pb + PERF_GROUND_FEET[s].ankle
+                    let res = pv3_sub(pose[ai], obj.floor_hits[ci])
+                    cost += 2.0 * pv3_dot(res, res)
+                    dp[ai] = pv3_add(dp[ai], pv3_scale(res, 4.0))
+                }
+            }
+        }
+    }
+
+    if obj.has_camera && n >= 2 {
+        for f in 0u64..(n - 1) {
+            for s in 0..2u64 {
+                if obj.contacts[f * 2 + s] && obj.contacts[(f + 1) * 2 + s] {
+                    let aj = PERF_GROUND_FEET[s].ankle
+                    let i0 = f * nj + aj
+                    let i1 = (f + 1) * nj + aj
+                    let slide = pv3_sub(pose[i1], pose[i0])
+                    cost += 1.5 * pv3_dot(slide, slide)
+                    let step = pv3_scale(slide, 3.0)
+                    dp[i1] = pv3_add(dp[i1], step)
+                    dp[i0] = pv3_sub(dp[i0], step)
+                }
+            }
+        }
+    }
+
+    if n >= 2 {
+        let wv = obj.w_vel
+        for f in 0u64..(n - 1) {
+            let b0 = f * nj
+            let b1 = b0 + nj
+            for j in 0..nj {
+                let d = pv3_sub(pose[b1 + j], pose[b0 + j])
+                cost += 0.5 * wv * pv3_dot(d, d)
+                let wd = pv3_scale(d, wv)
+                dp[b0 + j] = pv3_sub(dp[b0 + j], wd)
+                dp[b1 + j] = pv3_add(dp[b1 + j], wd)
+            }
+        }
+    }
+    if n >= 3 {
+        let wa = obj.w_acc
+        for f in 0u64..(n - 2) {
+            let b0 = f * nj
+            let b1 = b0 + nj
+            let b2 = b1 + nj
+            for j in 0..nj {
+                let d = pv3_add(pv3_sub(pose[b0 + j], pv3_scale(pose[b1 + j], 2.0)), pose[b2 + j])
+                cost += 0.5 * wa * pv3_dot(d, d)
+                let wd = pv3_scale(d, wa)
+                dp[b0 + j] = pv3_add(dp[b0 + j], wd)
+                dp[b1 + j] = pv3_sub(dp[b1 + j], pv3_scale(wd, 2.0))
+                dp[b2 + j] = pv3_add(dp[b2 + j], wd)
+            }
+        }
+    }
+
+    // Narrow ribcage ellipsoid preventing a crossing wrist or elbow from cutting through the torso.
+    let arm_joints: [u64; 4] = [5, 6, 8, 9]
+    let rx: f64 = 0.224
+    let ry: f64 = 0.32
+    let rz: f64 = 0.203
+    for f in 0..n {
+        let pb = f * nj
+        let centre = pv3_add(pv3_scale(pose[pb], 0.33), pv3_scale(pose[pb + 2], 0.67))
+        for ai in 0..4u64 {
+            let j = arm_joints[ai]
+            let pj = pose[pb + j]
+            let vec = pv3((pj.x - centre.x) / rx, (pj.y - centre.y) / ry, (pj.z - centre.z) / rz)
+            let gap = std.f64.min(0.0, pv3_norm(vec) - 1.0)
+            if gap < 0.0 {
+                cost += 0.015 * gap * gap
+                let uv = pv3_unit(vec)
+                let k = 0.03 * gap
+                let push = pv3(k * uv.x / rx, k * uv.y / ry, k * uv.z / rz)
+                dp[pb + j] = pv3_add(dp[pb + j], push)
+                dp[pb] = pv3_sub(dp[pb], pv3_scale(push, 0.33))
+                dp[pb + 2] = pv3_sub(dp[pb + 2], pv3_scale(push, 0.67))
+            }
+        }
+    }
+
+    if obj.body {
+        cost += perf_mech_inertia(pose.view_of(), mut dp, n, obj.fps)
+    }
+
+    let fold_bones: [u64; 4] = [4, 6, 8, 11]
+    for f in 0..n {
+        let pb = f * nj
+        let ub = f * nb
+        let fb = f * stride
+        let du: [PerfVec3; 14] = [pv3_zero(); 14]
+        let sum_dp = pv3_zero()
+        for j in 0..nj {
+            let dj = dp[pb + j]
+            sum_dp = pv3_add(sum_dp, dj)
+            let row = j * nb
+            for k in 0..nb {
+                let c = obj.paths[row + k]
+                if c != 0.0 { du[k] = pv3_add(du[k], pv3_scale(dj, c)) }
+            }
+        }
+        for fi in 0..4u64 {
+            let k = fold_bones[fi]
+            let a = u[ub + k]
+            let b = u[ub + k + 1]
+            let stop = std.f64.min(0.0, pv3_dot(a, b) + 0.69)
+            if stop < 0.0 {
+                cost += 0.04 * stop * stop
+                let s = 0.08 * stop
+                du[k] = pv3_add(du[k], pv3_scale(b, s))
+                du[k + 1] = pv3_add(du[k + 1], pv3_scale(a, s))
+            }
+        }
+        for k in 0..nb {
+            let pr = pv3_sub(u[ub + k], obj.seed_dirs[ub + k])
+            cost += 0.001 * pv3_dot(pr, pr)
+            du[k] = pv3_add(du[k], pv3_scale(pr, 0.002))
+        }
+        if obj.steady {
+            let diff = pv3_sub(u[ub + 2], u[ub + 3])
+            cost += 0.5 * 0.018 * pv3_dot(diff, diff)
+            let cd = pv3_scale(diff, 0.018)
+            du[2] = pv3_add(du[2], cd)
+            du[3] = pv3_sub(du[3], cd)
+            for k in 2..4u64 {
+                let pr = pv3_sub(u[ub + k], obj.seed_dirs[ub + k])
+                cost += 0.5 * 0.016 * pv3_dot(pr, pr)
+                du[k] = pv3_add(du[k], pv3_scale(pr, 0.016))
+            }
+        }
+        if obj.travel {
+            for k in 4..8u64 {
+                let arm = pv3_sub(u[ub + k], obj.seed_dirs[ub + k])
+                cost += 0.011 * pv3_dot(arm, arm)
+                du[k] = pv3_add(du[k], pv3_scale(arm, 0.022))
+            }
+        }
+        if obj.has_transfer {
+            for k in 0..nb {
+                let delta = pv3_sub(u[ub + k], obj.transfer[ub + k])
+                cost += 0.0025 * pv3_dot(delta, delta)
+                du[k] = pv3_add(du[k], pv3_scale(delta, 0.005))
+            }
+        }
+        grad[fb] = sum_dp.x * 0.16
+        grad[fb + 1] = sum_dp.y * 0.16
+        grad[fb + 2] = if obj.has_camera { sum_dp.z * 0.16 } else { 0.0 }
+        for k in 0..nb {
+            let uk = u[ub + k]
+            let duk = du[k]
+            let nk = norms[ub + k]
+            let inv = 1.0 / std.f64.max(nk, 1.0e-10)
+            let proj = pv3_scale(pv3_sub(duk, pv3_scale(uk, pv3_dot(uk, duk))), inv)
+            let radius = nk - 1.0
+            cost += 0.025 * radius * radius
+            let gk = pv3_add(proj, pv3_scale(uk, 0.05 * radius))
+            let kb = fb + (k + 1) * 3
+            grad[kb] = gk.x
+            grad[kb + 1] = gk.y
+            grad[kb + 2] = gk.z
+        }
+    }
+    cost
+}
+
+impl LbfgsbObjective for PerfDirectFitObj {
+    fn eval(obj: PerfDirectFitObj, x: [f64], mut grad: Vec<f64>) -> f64 {
+        perf_direct_fit_eval(obj, x, mut grad)
+    }
+}
+
+/// Solver configuration, optional camera, and optional shape/direction priors for `perf_direct_fit`.
+priv struct PerfDirectFitSpec {
+    fps: f64
+    camera: Option<PerfCam> = .None
+    steady: bool = false
+    body: bool = false
+    observed: bool = false
+    has_inference: bool = false
+    shape: Option<Vec<f64>> = .None
+    transfer: Option<Vec<PerfVec3>> = .None
+}
+
+/// Jointly fits pelvis translation and 14 unit segment directions with L-BFGS-B (`direct._fit`).
+/// Pass an empty `contacts` slice when absent.
+priv fn perf_direct_fit(
+    target: [PerfVec3],
+    confidence: Mat,
+    model: [PerfVec3],
+    contacts: [bool],
+    inference: Mat,
+    spec: PerfDirectFitSpec,
+) -> Vec<PerfVec3> fails { PerfError, LinalgError } {
+    let fps = spec.fps
+    let camera = spec.camera
+    let steady = spec.steady
+    let body = spec.body
+    let observed = spec.observed
+    let has_inference = spec.has_inference
+    let n = confidence.rows
+    let nj = PERF_DIRECT_JOINTS
+    let nb = PERF_DIRECT_N_BONES
+    let full_paths = perf_direct_paths()
+    let has_shape = if spec.shape is .Some(sh) { sh.len() > 0 } else { false }
+    let p_sub = vec_zeros(nj * nb)
+    for j in 0..nj {
+        for k in 0..nb {
+            let v = full_paths[j * (nb + 1) + 1 + k]
+            p_sub[j * nb + k] = if spec.shape is .Some(sh) {
+                if sh.len() > 0 { v * sh[k] } else { v }
+            } else {
+                v
+            }
+        }
+    }
+
+    let stride: u64 = (nb + 1) * 3
+    let seed_raw = mat_zeros(n, stride)
+    for f in 0..n {
+        let pb = f * nj
+        let t0 = target[pb]
+        let fb = f * stride
+        seed_raw.data[fb] = t0.x
+        seed_raw.data[fb + 1] = t0.y
+        seed_raw.data[fb + 2] = t0.z
+        for k in 0..nb {
+            let (i, j) = PERF_DIRECT_BONES[k]
+            let pi = pv3(t0.x + model[pb + i].x, t0.y + model[pb + i].y, target[pb + i].z)
+            let pj = pv3(t0.x + model[pb + j].x, t0.y + model[pb + j].y, target[pb + j].z)
+            let ax = pv3_unit(pv3_sub(pj, pi))
+            let kb = fb + (k + 1) * 3
+            seed_raw.data[kb] = ax.x
+            seed_raw.data[kb + 1] = ax.y
+            seed_raw.data[kb + 2] = ax.z
+        }
+    }
+    let seed = perf_gaussian_cols(seed_raw, 0.045 * fps, PerfPadMode.Nearest)
+
+    let has_camera = false
+    let rays_vec: Vec<f64> = []
+    let valid_rays: Vec<bool> = []
+    let contacts_vec: Vec<bool> = []
+    let both: Vec<bool> = []
+    let forward = pv3_zero()
+    let middle: Vec<f64> = []
+    let floor_hits: Vec<PerfVec3> = []
+    let travel = false
+    let has_depth_guide = false
+    let depth_guide: Vec<f64> = []
+
+    if camera is .Some(cam) {
+        has_camera = true
+        let uv_mat = mat_zeros(n * nj, 2)
+        for i in 0u64..(n * nj) {
+            uv_mat.data[i * 2] = target[i].x
+            uv_mat.data[i * 2 + 1] = target[i].y
+        }
+        let (rays_flat, vr) = perf_cam_rays_masked(cam, uv_mat)?
+        for f in 0..n {
+            if !vr[f * nj] {
+                fail PerfError { detail: "camera distortion invalid at pelvis or support" }
+            }
+            for s in 0..2u64 {
+                if contacts[f * 2 + s] && !vr[f * nj + PERF_GROUND_FEET[s].ankle] {
+                    fail PerfError { detail: "camera distortion invalid at pelvis or support" }
+                }
+            }
+        }
+        let rays_mat = mat_zeros(n, nj * 2)
+        for i in 0..rays_flat.data.len() { rays_mat.data[i] = rays_flat.data[i] }
+        let model_mat = perf_direct_vec3_to_mat(model, n, nj)
+        let ankles: [u64; 2] = [PERF_GROUND_FEET[0].ankle, PERF_GROUND_FEET[1].ankle]
+        let (seed_root, hits_mat) = perf_cam_initialize(
+            cam, rays_mat, model_mat, contacts, ankles, PERF_SOLE_M,
+        )?
+        forward = pm3_row(cam.level, 2)
+        both = Vec.with_capacity(n)
+        middle = vec_zeros(n)
+        floor_hits = Vec.with_capacity(n * 2)
+        contacts_vec = Vec.with_capacity(n * 2)
+        let hmin = std.f64.INFINITY
+        let hmax = -std.f64.INFINITY
+        for f in 0..n {
+            let fb = f * stride
+            seed.data[fb] = seed_root.data[f * 3]
+            seed.data[fb + 1] = seed_root.data[f * 3 + 1]
+            seed.data[fb + 2] = seed_root.data[f * 3 + 2]
+            let c0 = contacts[f * 2]
+            let c1 = contacts[f * 2 + 1]
+            contacts_vec.push(c0)
+            contacts_vec.push(c1)
+            both.push(c0 && c1)
+            let hb = f * 6
+            let h0 = pv3(hits_mat.data[hb], hits_mat.data[hb + 1], hits_mat.data[hb + 2])
+            let h1 = pv3(hits_mat.data[hb + 3], hits_mat.data[hb + 4], hits_mat.data[hb + 5])
+            floor_hits.push(h0)
+            floor_hits.push(h1)
+            middle[f] = pv3_dot(pv3_scale(pv3_add(h0, h1), 0.5), forward)
+            if c0 {
+                let d0 = pv3_dot(h0, forward)
+                if d0 < hmin { hmin = d0 }
+                if d0 > hmax { hmax = d0 }
+            }
+            if c1 {
+                let d1 = pv3_dot(h1, forward)
+                if d1 < hmin { hmin = d1 }
+                if d1 > hmax { hmax = d1 }
+            }
+        }
+        travel = (body || has_shape) && (hmax - hmin > 1.2)
+        if observed && !travel {
+            depth_guide = perf_meas_support_depth(hits_mat, contacts, forward, fps)?
+            has_depth_guide = true
+        }
+        rays_vec = rays_flat.data.clone()
+        valid_rays = move vr
+    }
+
+    let weight: Vec<PerfVec3> = Vec.with_capacity(n * nj)
+    for f in 0..n {
+        for j in 0..nj {
+            let idx = f * nj + j
+            let c = confidence.data[idx]
+            let wx = c * c
+            let wy = wx
+            if has_inference {
+                let inf = inference.data[idx]
+                let i2 = inf * inf
+                if i2 > wx { wx = i2 }
+                if i2 > wy { wy = i2 }
+            }
+            let wz: f64 = 0.13
+            if j == 1 || j == 2 {
+                wx *= 0.35
+                wy *= 0.35
+                wz *= 0.35
+            }
+            if j == 6 || j == 9 {
+                wx *= 1.7
+                wy *= 1.7
+            }
+            if j == 0 { wz = 0.0 }
+            if has_camera && !valid_rays[idx] {
+                wx = 0.0
+                wy = 0.0
+            }
+            weight.push(pv3(wx, wy, wz))
+        }
+    }
+
+    let seed_dirs: Vec<PerfVec3> = Vec.with_capacity(n * nb)
+    for f in 0..n {
+        let fb = f * stride
+        for k in 0..nb {
+            let kb = fb + (k + 1) * 3
+            seed_dirs.push(pv3(seed.data[kb], seed.data[kb + 1], seed.data[kb + 2]))
+        }
+        if !has_camera { seed.data[fb + 2] = 0.0 }
+        seed.data[fb] /= 0.16
+        seed.data[fb + 1] /= 0.16
+        seed.data[fb + 2] /= 0.16
+    }
+
+    let target_vec: Vec<PerfVec3> = Vec.with_capacity(target.len())
+    for i in 0..target.len() { target_vec.push(target[i]) }
+    let model_vec: Vec<PerfVec3> = Vec.with_capacity(model.len())
+    for i in 0..model.len() { model_vec.push(model[i]) }
+    let transfer_vec: Vec<PerfVec3> = if spec.transfer is .Some(tr) { tr.clone() } else { [] }
+    let has_transfer = transfer_vec.len() > 0
+
+    let rate = fps / 25.0
+    let rate2 = rate * rate
+    let paths_for_obj = p_sub.clone()
+    let obj = PerfDirectFitObj {
+        n,
+        fps,
+        paths: move paths_for_obj,
+        target: move target_vec,
+        model: move model_vec,
+        weight: move weight,
+        seed_dirs: move seed_dirs,
+        has_camera,
+        rays: move rays_vec,
+        contacts: move contacts_vec,
+        both: move both,
+        forward,
+        middle: move middle,
+        floor_hits: move floor_hits,
+        has_depth_guide,
+        depth_guide: move depth_guide,
+        w_vel: 0.019 * rate2,
+        w_acc: 0.45 * rate2 * rate2,
+        steady,
+        travel,
+        body,
+        has_transfer,
+        transfer: move transfer_vec,
+    }
+
+    let budget: u64 = 1600
+    if has_camera {
+        let r2 = std.f64.round_ties_even(rate2).to_u64()
+        let nc = std.f64.ceil(n.to_f64() / 300.0).to_u64()
+        let mult: u64 = 1
+        if r2 > mult { mult = r2 }
+        if nc > mult { mult = nc }
+        budget *= mult
+    }
+    let maxfun = if budget * 20 > 15000 { budget * 20 } else { 15000u64 }
+    let opts = LbfgsbOptions { maxiter: budget, ftol: 1.0e-7, gtol: 1.0e-5, maxfun }
+    let empty_bounds: [f64; 0] = []
+    let result = lbfgsb_minimize(obj, seed.data.view_of(), empty_bounds, empty_bounds, opts)?
+    if !result.success {
+        let msg: str = "capture fit did not converge: "
+        msg.push(result.message)
+        fail PerfError { detail: move msg }
+    }
+
+    let u: Vec<PerfVec3> = Vec.with_capacity(n * nb)
+    let root: Vec<PerfVec3> = Vec.with_capacity(n)
+    for f in 0..n {
+        let fb = f * stride
+        root.push(pv3(result.x[fb] * 0.16, result.x[fb + 1] * 0.16, result.x[fb + 2] * 0.16))
+        for k in 0..nb {
+            let kb = fb + (k + 1) * 3
+            u.push(pv3_unit(pv3(result.x[kb], result.x[kb + 1], result.x[kb + 2])))
+        }
+    }
+    if has_inference {
+        let (su, sr) = perf_rapid_settle(u.view_of(), n, nb, root.view_of(), fps)?
+        u = move su
+        root = move sr
+    } else if steady {
+        let (su, sr) = perf_temporal_settle(u.view_of(), n, nb, root.view_of(), fps)?
+        u = move su
+        root = move sr
+    }
+
+    let out: Vec<PerfVec3> = Vec.with_capacity(n * nj)
+    for f in 0..n {
+        let ub = f * nb
+        let rf = root[f]
+        for j in 0..nj {
+            let acc = rf
+            let row = j * nb
+            for k in 0..nb {
+                let c = p_sub[row + k]
+                if c != 0.0 { acc = pv3_add(acc, pv3_scale(u[ub + k], c)) }
+            }
+            out.push(acc)
+        }
+    }
+    out
+}

@@ -1,0 +1,432 @@
+/// 2D puppet mesh. Bind a triangle list once, then supply absolute targets and/or
+/// BonePose slices to deform. Output uses the input vertex order and triangle indices.
+/// The sparse similarity moving-least-squares fit reproduces rigid motion, including
+/// rotations about arbitrary pivots. All geometry and coefficients are f64.
+namespace bloodshot
+
+@derive(Copy)
+pub struct PuppetTriangle { pub a: u64, pub b: u64, pub c: u64 }
+
+/// Target slots are a permutation of 0..number of targets. A bone drives the
+/// pinned vertex in its bind frame, including rotation and uniform stretch.
+@derive(Copy)
+pub enum PuppetDriver {
+    Fixed
+    Target { slot: u64 }
+    Bone { index: u64 }
+}
+
+@derive(Copy)
+pub struct PuppetPin { pub vertex: u64, pub driver: PuppetDriver }
+
+@derive(Copy, Eq, Show)
+pub enum PuppetErrorKind { Empty, Topology, Degenerate, Unbound, PinMap, BoneMap, Geometry, Output, Budget, Layer }
+
+/// `at` identifies the invalid face, vertex or handle, or the supplied slice size.
+@derive(Copy)
+pub struct PuppetError { pub kind: PuppetErrorKind, pub at: u64 = 0 }
+
+priv struct PuppetBound {
+    pin: PuppetPin
+    rest: RigPoint
+    head: RigPoint = RigPoint {}
+    tip: RigPoint = RigPoint {}
+    local: RigPoint = RigPoint {}
+}
+
+@derive(Copy)
+priv struct PuppetWeight { pin: u64, position: RigPoint, axis: RigPoint }
+
+@derive(Copy)
+priv struct PuppetRow { vertex: u64, rest: RigPoint, first: u64, end: u64 }
+
+/// Immutable bind data. No frame scratch, pose history or graph traversal at sample time.
+pub struct PuppetMesh {
+    priv targets: u64
+    priv bones: u64
+    priv pins: Vec<PuppetBound>
+    priv free: Vec<PuppetRow>
+    priv weights: Vec<PuppetWeight>
+}
+
+@inline
+priv fn puppet_sub(a: RigPoint, b: RigPoint) -> RigPoint { RigPoint { x: a.x - b.x, y: a.y - b.y } }
+
+@inline
+priv fn puppet_norm2(p: RigPoint) -> f64 { p.x * p.x + p.y * p.y }
+
+/// Complex product a * conjugate(b) * scale.
+@inline
+priv fn puppet_ratio(a: RigPoint, b: RigPoint, scale: f64) -> RigPoint {
+    RigPoint { x: (a.x * b.x + a.y * b.y) * scale, y: (a.y * b.x - a.x * b.y) * scale }
+}
+
+@inline
+priv fn puppet_apply(p: RigPoint, weight: RigPoint, delta: RigPoint) -> RigPoint {
+    RigPoint {
+        x: p.x + (weight.x * delta.x - weight.y * delta.y)
+        y: p.y + (weight.x * delta.y + weight.y * delta.x)
+    }
+}
+
+priv fn puppet_valid_bone(pose: BonePose) -> bool {
+    rig_valid_point(pose.head) && rig_valid_point(pose.tip) && rig_distance(pose.head, pose.tip) >= 1.0e-12
+        && std.f64.is_finite(pose.local_rad) && std.f64.is_finite(pose.world_rad)
+}
+
+@inline
+priv fn puppet_axis_delta(h: PuppetBound, pose: BonePose) -> RigPoint {
+    puppet_sub(puppet_sub(pose.tip, h.tip), puppet_sub(pose.head, h.head))
+}
+
+priv fn puppet_handles(points: [RigPoint], pins: [PuppetPin], bind: [BonePose], targets: u64) -> Vec<PuppetBound> fails { PuppetError } {
+    let used: Vec<bool> = Vec.filled(points.len, false)
+    let mapped: Vec<bool> = Vec.filled(targets, false)
+    let handles: Vec<PuppetBound> = Vec.with_capacity(pins.len)
+    for i in 0..pins.len {
+        let pin = pins[i]
+        if pin.vertex >= points.len || used[pin.vertex] { fail PuppetError { kind: PuppetErrorKind.PinMap, at: i } }
+        used[pin.vertex] = true
+        let h = PuppetBound { pin, rest: points[pin.vertex] }
+        match pin.driver {
+            .Fixed => ()
+            .Target { slot } => {
+                if slot >= targets || mapped[slot] { fail PuppetError { kind: PuppetErrorKind.PinMap, at: i } }
+                mapped[slot] = true
+            }
+            .Bone { index } => {
+                if index >= bind.len || !puppet_valid_bone(bind[index]) {
+                    fail PuppetError { kind: PuppetErrorKind.BoneMap, at: i }
+                }
+                h.head = bind[index].head
+                h.tip = bind[index].tip
+                let edge = puppet_sub(h.tip, h.head)
+                h.local = puppet_ratio(puppet_sub(h.rest, h.head), edge, 1.0 / puppet_norm2(edge))
+            }
+        }
+        handles.push(h)
+    }
+    handles
+}
+
+/// Fit z -> a*z + b to the nearby pins in complex coordinates. Each bone also
+/// constrains the local similarity a: equivalent to two equally weighted virtual
+/// samples at +-half its rest axis. One bone therefore suffices for a rigid limb.
+/// With normalized inverse-square weights w, rest centroid c and variance V,
+/// displacement at x is sum w * (1 + (x-c)*conj(p-c)/V) * pin displacement,
+/// plus w * (x-c)*conj(edge)/(4V) * axis change for each oriented handle.
+priv fn puppet_weights(
+    v: u64, point: RigPoint, near: PuppetNear, pins: [PuppetBound], mut weights: Vec<PuppetWeight>,
+) fails { PuppetError } {
+    let origin = pins[near.items[0].pin].rest
+    let w: [f64; 8] = [0.0; 8]
+    let total: f64 = 0.0
+    let center = RigPoint {}
+    for i in 0..near.count {
+        let n = near.items[i]
+        let ratio = near.items[0].distance / n.distance
+        w[i] = ratio * ratio
+        total += w[i]
+        let p = puppet_sub(pins[n.pin].rest, origin)
+        center.x += w[i] * p.x
+        center.y += w[i] * p.y
+    }
+    center.x = center.x / total
+    center.y = center.y / total
+    let variance: f64 = 0.0
+    for i in 0..near.count {
+        let h = pins[near.items[i].pin]
+        let p = puppet_sub(puppet_sub(h.rest, origin), center)
+        w[i] = w[i] / total
+        variance += w[i] * (puppet_norm2(p) + 0.25 * puppet_norm2(puppet_sub(h.tip, h.head)))
+    }
+    if variance == 0.0 && near.count > 1 { fail PuppetError { kind: PuppetErrorKind.Degenerate, at: v } }
+    let x = puppet_sub(puppet_sub(point, origin), center)
+    for i in 0..near.count {
+        let pin = near.items[i].pin
+        let h = pins[pin]
+        if h.pin.driver is .Fixed { continue }
+        // A lone point has no orientation information: translate its component.
+        let scale = if variance > 0.0 { w[i] / variance } else { 0.0 }
+        let position = puppet_ratio(x, puppet_sub(puppet_sub(h.rest, origin), center), scale)
+        position.x += w[i]
+        let axis = puppet_ratio(x, puppet_sub(h.tip, h.head), scale * 0.25)
+        if !rig_valid_point(position) || !rig_valid_point(axis) {
+            fail PuppetError { kind: PuppetErrorKind.Degenerate, at: v }
+        }
+        weights.push(PuppetWeight { pin, position, axis })
+    }
+}
+
+/// Every vertex must belong to a triangle and every connected component must
+/// contain a pin. Supply an empty bind pose for point-only meshes.
+pub fn PuppetMesh.bind(
+    points: [RigPoint], faces: [PuppetTriangle], pins: [PuppetPin], bind: [BonePose],
+) -> PuppetMesh fails { PuppetError } {
+    if points.len == 0 || faces.len == 0 || pins.len == 0 { fail PuppetError { kind: PuppetErrorKind.Empty } }
+    for i in 0..points.len {
+        if !rig_valid_point(points[i]) { fail PuppetError { kind: PuppetErrorKind.Geometry, at: i } }
+    }
+    let targets: u64 = 0
+    for pin in pins { if pin.driver is .Target { slot: _ } { targets += 1 } }
+    let handles = puppet_handles(points, pins, bind, targets)?
+    let graph = puppet_graph(points, faces)?
+    let table = puppet_nearest(graph, pins)?
+    let free: Vec<PuppetRow> = Vec.with_capacity(points.len - pins.len)
+    let weights: Vec<PuppetWeight> = Vec.with_capacity((points.len - pins.len) * std.num.min<u64>(8, pins.len))
+    for i in 0..points.len {
+        if table[i].items[0].distance == 0.0 { continue }
+        let first = weights.len()
+        puppet_weights(i, points[i], table[i], handles.view_of(), mut weights)?
+        free.push(PuppetRow { vertex: i, rest: points[i], first, end: weights.len() })
+    }
+    PuppetMesh { targets, bones: bind.len, pins: move handles, free: move free, weights: move weights }
+}
+
+/// Solve pinned vertices directly, then use those positions for all free rows.
+/// Differences from bind make rest an exact identity even at large stage offsets.
+/// `out` is caller-owned; only the first vertex-count elements are written.
+@budget(max_heap_allocs: 0)
+pub fn PuppetMesh.deform(mesh: PuppetMesh, targets: [RigPoint], poses: [BonePose], mut out: [RigPoint]) fails { PuppetError } {
+    if targets.len != mesh.targets { fail PuppetError { kind: PuppetErrorKind.PinMap, at: targets.len } }
+    if poses.len != mesh.bones { fail PuppetError { kind: PuppetErrorKind.BoneMap, at: poses.len } }
+    if out.len < mesh.pins.len() + mesh.free.len() { fail PuppetError { kind: PuppetErrorKind.Output, at: out.len } }
+    for i in 0..mesh.pins.len() {
+        let h = mesh.pins[i]
+        let point = h.rest
+        match h.pin.driver {
+            .Fixed => ()
+            .Target { slot } => point = targets[slot]
+            .Bone { index } => {
+                let pose = poses[index]
+                if !puppet_valid_bone(pose) { fail PuppetError { kind: PuppetErrorKind.BoneMap, at: i } }
+                if h.rest == h.head {
+                    point = pose.head
+                } else if h.rest == h.tip {
+                    point = pose.tip
+                } else {
+                    let shift = puppet_sub(pose.head, h.head)
+                    let moved = RigPoint { x: h.rest.x + shift.x, y: h.rest.y + shift.y }
+                    point = puppet_apply(moved, h.local, puppet_axis_delta(h, pose))
+                }
+            }
+        }
+        if !rig_valid_point(point) { fail PuppetError { kind: PuppetErrorKind.Geometry, at: h.pin.vertex } }
+        out[h.pin.vertex] = point
+    }
+    for row in mesh.free {
+        let point = row.rest
+        for j in row.first..row.end {
+            let w = mesh.weights[j]
+            let h = mesh.pins[w.pin]
+            point = puppet_apply(point, w.position, puppet_sub(out[h.pin.vertex], h.rest))
+            if h.pin.driver is .Bone { index } {
+                let pose = poses[index]
+                point = puppet_apply(point, w.axis, puppet_axis_delta(h, pose))
+            }
+        }
+        if !rig_valid_point(point) { fail PuppetError { kind: PuppetErrorKind.Geometry, at: row.vertex } }
+        out[row.vertex] = point
+    }
+}
+
+test "rig puppet: fixed handle and absolute pin exactly rotate and scale one triangle" {
+    let points: [RigPoint; 3] = [RigPoint {}, RigPoint { x: 2.0 }, RigPoint { x: 1.0, y: 1.0 }]
+    let face = PuppetTriangle { a: 0, b: 1, c: 2 }
+    let pins: [PuppetPin; 2] = [
+        PuppetPin { vertex: 0, driver: .Fixed },
+        PuppetPin { vertex: 1, driver: .Target { slot: 0 } }
+    ]
+    let mesh = PuppetMesh.bind(points, [face], pins, [])?
+    let out: [RigPoint; 3] = [RigPoint {}; 3]
+    let goal = RigPoint { y: 4.0 }
+    mesh.deform([goal], [], mut out)?
+    assert out[0] == points[0] && out[1] == goal
+    assert rig_distance(out[2], RigPoint { x: -2.0, y: 2.0 }) < 1.0e-12
+}
+
+test "rig puppet: exact pins, nonrigid centroid, rest replay and equivariance at 8K" {
+    let p: [RigPoint; 5] = [
+        RigPoint {}, RigPoint { x: 2.0 }, RigPoint { x: 2.0, y: 2.0 },
+        RigPoint { y: 2.0 }, RigPoint { x: 1.0, y: 1.0 }
+    ]
+    let faces: [PuppetTriangle; 4] = [
+        PuppetTriangle { a: 0, b: 1, c: 4 }, PuppetTriangle { a: 1, b: 2, c: 4 },
+        PuppetTriangle { a: 2, b: 3, c: 4 }, PuppetTriangle { a: 3, b: 0, c: 4 }
+    ]
+    let pins: [PuppetPin; 4] = [
+        PuppetPin { vertex: 2, driver: .Target { slot: 2 } },
+        PuppetPin { vertex: 0, driver: .Target { slot: 0 } },
+        PuppetPin { vertex: 3, driver: .Target { slot: 3 } },
+        PuppetPin { vertex: 1, driver: .Target { slot: 1 } }
+    ]
+    let mesh = PuppetMesh.bind(p, faces, pins, [])?
+    let targets: [RigPoint; 4] = [p[0], p[1], RigPoint { x: 4.0, y: 5.0 }, p[3]]
+    let transformed: [RigPoint; 4] = [RigPoint {}; 4]
+    let first: [RigPoint; 5] = [RigPoint {}; 5]
+    let out: [RigPoint; 5] = [RigPoint {}; 5]
+    let offset = RigPoint { x: 7456.5, y: 4096.0 }
+    let rotation = RigPoint { x: 0.6, y: 0.8 }
+    let before = std.perf.heap_allocs()
+    mesh.deform(targets, [], mut first)?
+    for i in 0..4 {
+        assert first[i] == targets[i]
+        transformed[i] = puppet_apply(offset, rotation, targets[i])
+    }
+    // Equal graph distances; the vertex at the centroid follows the mean displacement.
+    assert first[4] == RigPoint { x: 1.5, y: 1.75 }
+    mesh.deform(transformed, [], mut out)?
+    for i in 0..5 { assert rig_distance(out[i], puppet_apply(offset, rotation, first[i])) < 1.0e-10 }
+    mesh.deform([p[0], p[1], p[2], p[3]], [], mut out)?
+    for i in 0..5 { assert out[i] == p[i] }
+    mesh.deform(targets, [], mut out)?
+    for i in 0..5 { assert out[i] == first[i] }
+    assert std.perf.heap_allocs() == before
+}
+
+test "rig puppet: FK bind to IK elbow, wrist and off-axis sleeve geometry" {
+    let root = RigPoint {}
+    let bones: [Bone; 2] = [Bone { length: 2.0 }; 2]
+    let bind: [BonePose; 2] = [BonePose {}; 2]
+    rig_fk(root, bones, mut bind)?
+    let rest: [RigPoint; 5] = [
+        root, bind[0].tip, bind[1].tip, RigPoint { x: 3.0, y: 1.0 }, RigPoint { x: 1.0, y: 1.0 }
+    ]
+    let faces: [PuppetTriangle; 3] = [
+        PuppetTriangle { a: 0, b: 1, c: 4 }, PuppetTriangle { a: 1, b: 3, c: 4 },
+        PuppetTriangle { a: 1, b: 2, c: 3 }
+    ]
+    let pins: [PuppetPin; 4] = [
+        PuppetPin { vertex: 0, driver: .Fixed },
+        PuppetPin { vertex: 1, driver: .Bone { index: 0 } },
+        PuppetPin { vertex: 2, driver: .Bone { index: 1 } },
+        PuppetPin { vertex: 3, driver: .Bone { index: 1 } }
+    ]
+    let mesh = PuppetMesh.bind(rest, faces, pins, bind)?
+    let out: [RigPoint; 5] = [RigPoint {}; 5]
+    mesh.deform([], bind, mut out)?
+    for i in 0..5 { assert out[i] == rest[i] }
+
+    let before = std.perf.heap_allocs()
+    let (upper, forearm) = ik_two_bone(root, RigPoint { x: 2.0, y: 2.0 }, 2.0, 2.0, TwoBoneOptions {})?
+    mesh.deform([], [upper, forearm], mut out)?
+    assert std.perf.heap_allocs() == before
+    assert out[0] == root && out[1] == upper.tip && out[2] == forearm.tip
+    assert rig_distance(out[2], RigPoint { x: 2.0, y: 2.0 }) < 1.0e-12
+    assert rig_distance(out[3], RigPoint { x: 1.0, y: 1.0 }) < 1.0e-12
+    // Independent fit to the six virtual samples and the fixed shoulder.
+    assert rig_distance(out[4], RigPoint { x: 0.4780240615461061, y: 0.5784022051500859 }) < 1.0e-12
+}
+
+test "rig puppet: a single FK pin carries rotation and nearby disconnected cloth stays independent" {
+    let points: [RigPoint; 6] = [
+        RigPoint { x: 2.0, y: 1.0 }, RigPoint { x: 4.0, y: 1.0 }, RigPoint { x: 3.0, y: 3.0 },
+        RigPoint { x: 2.0, y: 0.99 }, RigPoint { x: 4.0, y: 0.99 }, RigPoint { x: 3.0, y: -1.0 }
+    ]
+    let faces: [PuppetTriangle; 2] = [PuppetTriangle { a: 0, b: 1, c: 2 }, PuppetTriangle { a: 3, b: 4, c: 5 }]
+    let pins: [PuppetPin; 2] = [
+        PuppetPin { vertex: 0, driver: .Bone { index: 0 } },
+        PuppetPin { vertex: 3, driver: .Target { slot: 0 } }
+    ]
+    let pose: [BonePose; 1] = [BonePose {}]
+    rig_fk(RigPoint {}, [Bone { length: 5.0 }], mut pose)?
+    let mesh = PuppetMesh.bind(points, faces, pins, pose)?
+    let out: [RigPoint; 6] = [RigPoint {}; 6]
+    rig_fk(RigPoint { x: 10.0, y: 20.0 }, [Bone { length: 5.0, rest_rad: std.f64.PI * 0.5 }], mut pose)?
+    mesh.deform([RigPoint { x: -1.0, y: 0.99 }], pose, mut out)?
+    for i in 0..3 {
+        assert rig_distance(out[i], RigPoint { x: 10.0 - points[i].y, y: 20.0 + points[i].x }) < 1.0e-12
+    }
+    for i in 3..6 { assert out[i] == RigPoint { x: points[i].x - 3.0, y: points[i].y } }
+}
+
+test "rig puppet: invalid bind maps, collapsed triangles and unanchored islands are typed failures" {
+    let p: [RigPoint; 3] = [RigPoint {}, RigPoint { x: 2.0 }, RigPoint { y: 2.0 }]
+    let face = PuppetTriangle { a: 0, b: 1, c: 2 }
+    let pin = PuppetPin { vertex: 0, driver: .Target { slot: 0 } }
+    let bad_index = try {
+        let _ = PuppetMesh.bind(p, [PuppetTriangle { c: 3, ..face }], [pin], [])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Topology }
+    assert bad_index
+    let flat = try {
+        let _ = PuppetMesh.bind([p[0], p[1], RigPoint { x: 3.0 }], [face], [pin], [])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Degenerate }
+    assert flat
+    let island = try {
+        let _ = PuppetMesh.bind([p[0], p[1], p[2], p[0], p[1], p[2]], [face, PuppetTriangle { a: 3, b: 4, c: 5 }], [pin], [])?
+        false
+    } catch { PuppetError { kind, at } => kind == PuppetErrorKind.Unbound && at == 3 }
+    assert island
+    let bad_pins: [PuppetPin; 4] = [
+        PuppetPin { vertex: 0, driver: .Fixed }, PuppetPin { vertex: 3, driver: .Fixed },
+        PuppetPin { vertex: 1, driver: .Target { slot: 0 } }, PuppetPin { vertex: 1, driver: .Target { slot: 2 } }
+    ]
+    for bad in bad_pins {
+        let rejected = try {
+            let _ = PuppetMesh.bind(p, [face], [pin, bad], [])?
+            false
+        } catch { PuppetError { kind, at } => kind == PuppetErrorKind.PinMap && at == 1 }
+        assert rejected
+    }
+    let driver = PuppetPin { vertex: 1, driver: .Bone { index: 0 } }
+    let missing = try {
+        let _ = PuppetMesh.bind(p, [face], [driver], [])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.BoneMap }
+    assert missing
+    let bad_bone = try {
+        let _ = PuppetMesh.bind(p, [face], [driver], [BonePose {}])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.BoneMap }
+    assert bad_bone
+}
+
+test "rig puppet: refuse bad frame maps, nonfinite points and short output without allocating" {
+    let points: [RigPoint; 3] = [RigPoint {}, RigPoint { x: 1.0 }, RigPoint { y: 1.0 }]
+    let pin = PuppetPin { vertex: 2, driver: .Target { slot: 0 } }
+    let mesh = PuppetMesh.bind(points, [PuppetTriangle { a: 0, b: 1, c: 2 }], [pin], [])?
+    let out: [RigPoint; 3] = [RigPoint {}; 3]
+    let short: [RigPoint; 2] = [RigPoint {}; 2]
+    let before = std.perf.heap_allocs()
+    let size = try { mesh.deform([points[2]], [], mut short)?; false } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Output }
+    let slots = try { mesh.deform([], [], mut out)?; false } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.PinMap }
+    let bones = try { mesh.deform([points[2]], [BonePose {}], mut out)?; false } catch {
+        PuppetError { kind, .. } => kind == PuppetErrorKind.BoneMap
+    }
+    let invalid = try {
+        mesh.deform([RigPoint { x: std.f64.INFINITY }], [], mut out)?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Geometry }
+    assert size && slots && bones && invalid
+    assert std.perf.heap_allocs() == before
+}
+
+test "rig puppet: a nearby vertex across a slit is beyond the eight closest handles by mesh distance" {
+    // Two rows of a U-shaped strip. Vertex 9 is close to 0 across the gap but the
+    // path to it winds around the entire strip. All eight intervening pins are fixed.
+    let points: [RigPoint; 10] = [
+        RigPoint {}, RigPoint { y: -1.0 }, RigPoint { x: 4.0 }, RigPoint { x: 5.0, y: -1.0 },
+        RigPoint { x: 4.0, y: 1.0 }, RigPoint { x: 5.0, y: 1.0 },
+        RigPoint { x: 4.0, y: 2.0 }, RigPoint { x: 5.0, y: 3.0 },
+        RigPoint { x: 1.0, y: 3.0 }, RigPoint { y: 2.0 }
+    ]
+    let faces: Vec<PuppetTriangle> = []
+    for i in 0..3 {
+        let v = 2 * i
+        faces.push(PuppetTriangle { a: v, b: v + 1, c: v + 2 })
+        faces.push(PuppetTriangle { a: v + 1, b: v + 2, c: v + 3 })
+    }
+    faces.push(PuppetTriangle { a: 6, b: 7, c: 8 })
+    faces.push(PuppetTriangle { a: 6, b: 8, c: 9 })
+    let pins: Vec<PuppetPin> = []
+    for i in 1..9 { pins.push(PuppetPin { vertex: i, driver: .Fixed }) }
+    pins.push(PuppetPin { vertex: 9, driver: .Target { slot: 0 } })
+    let mesh = PuppetMesh.bind(points, faces.view_of(), pins.view_of(), [])?
+    let out: [RigPoint; 10] = [RigPoint {}; 10]
+    let goal = RigPoint { x: 1.0, y: 1.75 }
+    mesh.deform([goal], [], mut out)?
+    assert out[9] == goal
+    for i in 0..9 { assert out[i] == points[i] }
+}

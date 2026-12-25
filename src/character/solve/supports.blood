@@ -1,0 +1,286 @@
+/// Additional floor support detection in image space.
+/// Holds support mask/patch types, track helpers, pivot growth, and stationary palm, knee, toe
+/// and heel detection. Anchoring and pose adjustments live in `supports_anchor.blood`.
+namespace bloodshot
+
+priv const PERF_SUP_CANDIDATES: [u64; 8] = [15, 16, 25, 26, 29, 30, 31, 32]
+priv const PERF_SUP_PART_INDEX: [u64; 4] = [15, 25, 31, 29]
+priv const PERF_SUP_PART_PAD: [f64; 4] = [0.135, 0.14, 0.055, 0.055]
+priv const PERF_SUP_UPPER: [u64; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 19, 20]
+/// Support masks in eight canonical slots: side * 4 + part (0 palm, 1 knee, 2 toe, 3 heel).
+pub struct PerfSupMasks {
+    pub frames: u64
+    pub present: [bool; 8]
+    pub data: Vec<bool>
+}
+/// Constrained knee-pole tracks returned by `perf_sup_kneel` (absent sides are `.None`).
+pub struct PerfSupPoles {
+    pub left: Option<Vec<PerfVec3>>
+    pub right: Option<Vec<PerfVec3>>
+}
+/// Coverage and anchor error for one supported patch.
+pub struct PerfSupPatch {
+    pub slot: u64
+    pub intervals: Vec<PerfRun>
+    pub p90_error_m: f64
+}
+priv fn perf_sup_slot_name(slot: u64) -> str {
+    if slot == 0 { "left_palm" } else if slot == 1 { "left_knee" }
+    else if slot == 2 { "left_toe" } else if slot == 3 { "left_heel" }
+    else if slot == 4 { "right_palm" } else if slot == 5 { "right_knee" }
+    else if slot == 6 { "right_toe" } else if slot == 7 { "right_heel" } else { "" }
+}
+priv fn perf_sup_masks_new(frames: u64) -> PerfSupMasks {
+    let data: Vec<bool> = Vec.with_capacity(8 * frames)
+    for _ in 0..(8 * frames) { data.push(false) }
+    PerfSupMasks { frames, present: [false; 8], data }
+}
+priv fn perf_sup_mask_any(mask: [bool]) -> bool {
+    for i in 0..mask.len() { if mask[i] { return true } }
+    false
+}
+priv fn perf_sup_mask_has(m: PerfSupMasks, slot: u64) -> bool {
+    if !m.present[slot] { return false }
+    for i in 0..m.frames { if m.data[slot * m.frames + i] { return true } }
+    false
+}
+priv fn perf_sup_mask_get(m: PerfSupMasks, slot: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(m.frames)
+    for i in 0..m.frames { out.push(m.data[slot * m.frames + i]) }
+    out
+}
+priv fn perf_sup_mask_set(mut m: PerfSupMasks, slot: u64, mask: [bool]) {
+    m.present[slot] = true
+    for i in 0..m.frames { m.data[slot * m.frames + i] = mask[i] }
+}
+priv fn perf_sup_row(m: Mat, r: u64) -> PerfVec3 {
+    let b = r * m.cols
+    pv3(m.data[b], m.data[b + 1], m.data[b + 2])
+}
+priv fn perf_sup_set_row(mut m: Mat, r: u64, v: PerfVec3) {
+    let b = r * m.cols
+    m.data[b] = v.x
+    m.data[b + 1] = v.y
+    m.data[b + 2] = v.z
+}
+priv fn perf_sup_get_track(p: [PerfVec3], joint: u64) -> Mat {
+    let n = p.len() / PERF_RIG_JOINTS
+    let out = mat_zeros(n, 3)
+    for f in 0..n { perf_sup_set_row(mut out, f, p[f * PERF_RIG_JOINTS + joint]) }
+    out
+}
+priv fn perf_sup_feet_track(feet: [PerfVec3], side: u64) -> Mat {
+    let n = feet.len() / 2
+    let out = mat_zeros(n, 3)
+    for f in 0..n { perf_sup_set_row(mut out, f, feet[f * 2 + side]) }
+    out
+}
+priv fn perf_sup_points(m: Mat) -> Vec<PerfVec3> {
+    let out: Vec<PerfVec3> = Vec.with_capacity(m.rows)
+    for r in 0..m.rows { out.push(perf_sup_row(m, r)) }
+    out
+}
+priv fn perf_sup_median_col(m: Mat, lo: u64, hi: u64, c: u64) -> f64 {
+    let xs: Vec<f64> = Vec.with_capacity(hi - lo)
+    for r in lo..hi { xs.push(m.data[r * m.cols + c]) }
+    perf_median(xs.view_of())
+}
+priv fn perf_sup_median_joint_col(g: [PerfMat3], joint: u64, lo: u64, hi: u64, col: u64) -> PerfVec3 {
+    let c0: Vec<f64> = []
+    let c1: Vec<f64> = []
+    let c2: Vec<f64> = []
+    for f in lo..hi {
+        let m = g[f * PERF_RIG_JOINTS + joint]
+        c0.push(m.m[col])
+        c1.push(m.m[3 + col])
+        c2.push(m.m[6 + col])
+    }
+    pv3(perf_median(c0.view_of()), perf_median(c1.view_of()), perf_median(c2.view_of()))
+}
+priv fn perf_sup_interp_valid(vals: [f64], valid: [bool]) -> Vec<f64> {
+    let n = vals.len()
+    let xp: Vec<f64> = []
+    let fp: Vec<f64> = []
+    let t: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        t.push(i.to_f64())
+        if valid[i] {
+            xp.push(i.to_f64())
+            fp.push(vals[i])
+        }
+    }
+    perf_interp(t.view_of(), xp.view_of(), fp.view_of())
+}
+@derive(Copy)
+priv struct PerfSupPivotSpec {
+    other: u64
+    refu: f64
+    refv: f64
+    baseline: f64
+    scale: f64
+    start: i64
+    step: i64
+    radius: i64
+}
+priv fn perf_sup_grow_pivot(
+    mut mask: Vec<bool>, valid: [bool], xy: Mat, a: PerfLandmarks, spec: PerfSupPivotSpec,
+) {
+    let n = mask.len().to_i64()
+    let k: i64 = 0
+    while k < spec.radius {
+        let fr = spec.start + spec.step * k
+        if fr < 0 || fr >= n { break }
+        let f = fr.to_u64()
+        if !valid[f] { break }
+        let du = xy.data[f * 2] - spec.refu
+        let dv = xy.data[f * 2 + 1] - spec.refv
+        if std.f64.hypot(du, dv) > 0.095 * spec.scale { break }
+        if xy.data[f * 2 + 1] - perf_lm_get(a, f, spec.other, 1) < spec.baseline + 0.02 * spec.scale { break }
+        mask[f] = true
+        k += 1
+    }
+}
+/// Find stationary support patches in image space, not a pose template (matches `supports.detect`).
+priv fn perf_sup_detect(
+    a: PerfLandmarks, scale: f64, inside: [bool], fps: f64,
+) -> PerfSupMasks {
+    let n = a.frames
+    let masks = perf_sup_masks_new(n)
+    let visible: Vec<bool> = Vec.with_capacity(n * a.count)
+    for f in 0..n {
+        for j in 0..a.count {
+            let idx = f * a.count + j
+            visible.push(inside[idx] && perf_lm_get(a, f, j, 5) > 0.50)
+        }
+    }
+    let bottom = vec_zeros(n)
+    let any_ok: bool = false
+    for f in 0..n {
+        let b = std.f64.NEG_INFINITY
+        for k in 0..8 {
+            let j = PERF_SUP_CANDIDATES[k]
+            if visible[f * a.count + j] {
+                let v = perf_lm_get(a, f, j, 1)
+                if v > b { b = v }
+            }
+        }
+        bottom[f] = b
+        if std.f64.is_finite(b) { any_ok = true }
+    }
+    if !any_ok { return masks }
+    let ok: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n { ok.push(std.f64.is_finite(bottom[f])) }
+    let filled = perf_sup_interp_valid(bottom.view_of(), ok.view_of())
+    let radius = std.f64.trunc(0.7 * fps).to_u64()
+    let envelope = perf_percentile_filter_1d(filled.view_of(), 85.0, 2 * radius + 1)
+    for side in 0..2 {
+        for part in 0..4 {
+            let slot = side * 4 + part
+            let j = PERF_SUP_PART_INDEX[part] + side
+            let valid: Vec<bool> = Vec.with_capacity(n)
+            for f in 0..n { valid.push(visible[f * a.count + j]) }
+            if !perf_sup_mask_any(valid.view_of()) { continue }
+            let u: Vec<f64> = Vec.with_capacity(n)
+            let v: Vec<f64> = Vec.with_capacity(n)
+            for f in 0..n {
+                u.push(perf_lm_get(a, f, j, 0))
+                v.push(perf_lm_get(a, f, j, 1))
+            }
+            let uf = perf_sup_interp_valid(u.view_of(), valid.view_of())
+            let vf = perf_sup_interp_valid(v.view_of(), valid.view_of())
+            let xy = mat_zeros(n, 2)
+            for f in 0..n {
+                xy.data[f * 2] = uf[f]
+                xy.data[f * 2 + 1] = vf[f]
+            }
+            let filtered = perf_gaussian_cols(xy, 0.06 * fps, PerfPadMode.Reflect)
+            let col0: Vec<f64> = Vec.with_capacity(n)
+            let col1: Vec<f64> = Vec.with_capacity(n)
+            for f in 0..n {
+                col0.push(filtered.data[f * 2])
+                col1.push(filtered.data[f * 2 + 1])
+            }
+            let gx = perf_gradient_1d(col0.view_of(), 1.0)
+            let gy = perf_gradient_1d(col1.view_of(), 1.0)
+            let pad = PERF_SUP_PART_PAD[part]
+            let mask: Vec<bool> = Vec.with_capacity(n)
+            for f in 0..n {
+                let speed = std.f64.hypot(gx[f], gy[f]) * fps / scale
+                let near = (filtered.data[f * 2 + 1] - envelope[f]).abs() < scale * pad
+                mask.push(valid[f] && near && speed < 0.32)
+            }
+            let baseline: f64 = 0.0
+            if part >= 2 {
+                let other = (if part == 2 { 29u64 } else { 31u64 }) + side
+                let both: Vec<bool> = Vec.with_capacity(n)
+                for f in 0..n {
+                    let vm = visible[f * a.count + other]
+                    let dv = xy.data[f * 2 + 1] - perf_lm_get(a, f, other, 1)
+                    let rel = perf_lm_get(a, f, j, 3) - perf_lm_get(a, f, other, 3)
+                    if !(vm && dv > 0.04 * scale && rel < -0.04) { mask[f] = false }
+                    both.push(visible[f * a.count + j] && vm)
+                }
+                if perf_sup_mask_any(both.view_of()) {
+                    let vals: Vec<f64> = Vec.with_capacity(n)
+                    for f in 0..n {
+                        if both[f] {
+                            vals.push(xy.data[f * 2 + 1] - perf_lm_get(a, f, other, 1))
+                        }
+                    }
+                    baseline = std.f64.max(0.0, perf_percentile(vals.view_of(), 20.0))
+                    for f in 0..n {
+                        let dv = xy.data[f * 2 + 1] - perf_lm_get(a, f, other, 1)
+                        if dv <= baseline + 0.035 * scale { mask[f] = false }
+                    }
+                }
+            }
+            let min_len = std.f64.max(3.0, std.f64.round_ties_even(0.10 * fps)).to_u64()
+            let short_runs = perf_runs(mask.view_of())
+            for k in 0..short_runs.len() {
+                let r = short_runs[k]
+                if r.stop - r.start < min_len {
+                    for f in r.start..r.stop { mask[f] = false }
+                }
+            }
+            if !perf_sup_mask_any(mask.view_of()) { continue }
+            if part >= 2 {
+                let other = (if part == 2 { 29u64 } else { 31u64 }) + side
+                let radius65 = std.f64.round_ties_even(0.65 * fps).to_i64()
+                let runs = perf_runs(mask.view_of())
+                for k in 0..runs.len() {
+                    let r = runs[k]
+                    let refu = perf_sup_median_col(xy, r.start, r.stop, 0)
+                    let refv = perf_sup_median_col(xy, r.start, r.stop, 1)
+                    perf_sup_grow_pivot(mut mask, valid.view_of(), xy, a, PerfSupPivotSpec {
+                        other, refu, refv, baseline, scale, start: r.start.to_i64() - 1, step: -1, radius: radius65,
+                    })
+                    perf_sup_grow_pivot(mut mask, valid.view_of(), xy, a, PerfSupPivotSpec {
+                        other, refu, refv, baseline, scale, start: r.stop.to_i64(), step: 1, radius: radius65,
+                    })
+                }
+                let inv: Vec<bool> = Vec.with_capacity(n)
+                for f in 0..n { inv.push(!mask[f]) }
+                let max_gap = std.f64.round_ties_even(0.22 * fps).to_u64()
+                let gaps = perf_runs(inv.view_of())
+                for k in 0..gaps.len() {
+                    let r = gaps[k]
+                    if r.start == 0 || r.stop == n || r.stop - r.start > max_gap { continue }
+                    let all_valid: bool = true
+                    for f in r.start..r.stop { if !valid[f] { all_valid = false } }
+                    if !all_valid { continue }
+                    let base_u = xy.data[(r.start - 1) * 2]
+                    let base_v = xy.data[(r.start - 1) * 2 + 1]
+                    let far: bool = false
+                    for f in r.start..r.stop {
+                        let du = xy.data[f * 2] - base_u
+                        let dv = xy.data[f * 2 + 1] - base_v
+                        if std.f64.hypot(du, dv) >= 0.075 * scale { far = true }
+                    }
+                    if !far { for f in r.start..r.stop { mask[f] = true } }
+                }
+            }
+            perf_sup_mask_set(mut masks, slot, mask.view_of())
+        }
+    }
+    masks
+}

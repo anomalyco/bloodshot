@@ -1,0 +1,308 @@
+// Display-linear illustration on a real surface. Recover the radiance at
+// the base look, then let the lens sample it at the same depth as the
+// lit image. The imprint affects camera rays only; it never lights the set.
+float3 print_radiance(float3 rgb) {
+    float3 code=pow(saturate(rgb),float3(1/2.2f));
+    float3 aim=code.r*float3(.84247906f,.04232824f,.04237565f)
+              +code.g*float3(.07843360f,.87846864f,.07843360f)
+              +code.b*float3(.07922375f,.07916613f,.87914297f);
+    float3 lo=0,hi=1;
+    for (int i=0;i<12;i++) {
+        float3 x=(lo+hi)*.5f;
+        float3 v=x*x,w=v*v;
+        float3 y=15.5f*w*v-40.14f*w*x+31.96f*w-6.868f*v*x+.4298f*v+.1191f*x-.00232f;
+        lo=select(lo,x,y<aim);
+        hi=select(x,hi,y<aim);
+    }
+    float3 c=exp2(min(float3(3.86f),8.25f*(lo+hi)-12.47393f));
+    return max(0.f,c.r*float3(1.196879f,-.05289685f,-.05297164f)
+                 +c.g*float3(-.09802088f,1.151903f,-.09804345f)
+                 +c.b*float3(-.09902974f,-.09896118f,1.151074f));
+}
+struct Surface {
+    Frame frame, coatFrame;
+    float3 base;
+    float rough, coatRough;
+    bool entering;
+    float water, ao;
+    float3 level;
+    float metallic;
+    float3 emission;
+    float footprint;
+    float3 geometric;
+    float2 tissue, strand;
+    MaskCoord mask;
+    float coat;
+};
+inline float surface_coat(Surface s, device const Object &o) { return has_mat_ext ? s.coat : o.finish.x; }
+// Keep the projection probe on exactly the same shutter geometry as the path.
+struct Facet {
+    Vertex a,b,c;
+    float3 n, geometric;
+    float consumed, radialLength;
+};
+Facet surface_facet(device const Object &o, device const Vertex *mesh, device const uint *ix,
+                    float2 bc, float time) {
+    Vertex a=mesh[ix[0]], b=mesh[ix[1]], c=mesh[ix[2]];
+    float consumed=0;
+#if MOVING == 2
+    // The BLAS and the material must see the same surface. The end pose
+    // follows the first; UVs are material coordinates, shared by both.
+    if (o.span.y & kBsTwoPoses) {
+        device const Vertex *end=mesh+(o.span.y & kBsCountMask);
+        Vertex d=end[ix[0]], e=end[ix[1]], g=end[ix[2]];
+        if (has_thermal && o.closeX.w==4) {
+            consumed=mix(a.uv.y,d.uv.y,time);
+            a.uv.y=b.uv.y=c.uv.y=.5f;
+        }
+        a.p=mix(float3(a.p),float3(d.p),time); a.n=mix(float3(a.n),float3(d.n),time);
+        b.p=mix(float3(b.p),float3(e.p),time); b.n=mix(float3(b.n),float3(e.n),time);
+        c.p=mix(float3(c.p),float3(g.p),time); c.n=mix(float3(c.n),float3(g.n),time);
+    }
+#endif
+    float3 l = float3(a.n)+(float3(b.n)-float3(a.n))*bc.x+(float3(c.n)-float3(a.n))*bc.y;
+    float3 n = normalize(o.nx.xyz*l.x+o.ny.xyz*l.y+o.nz.xyz*l.z);
+    float3x3 basis=object_basis(o,time);
+#if MOVING
+    if (o.closeOrigin.w>0) {
+        float3x3 cof=float3x3(cross(basis[1],basis[2]),cross(basis[2],basis[0]),cross(basis[0],basis[1]));
+        n=normalize(cof*l)*copysign(1.f,dot(basis[0],cof[0]));
+    }
+#endif
+    float3 faceNormal=cross(basis*(float3(b.p)-float3(a.p)),basis*(float3(c.p)-float3(a.p)));
+    float3 geometric=dot(faceNormal,faceNormal)>0 ? normalize(faceNormal) : n;
+    return Facet{a,b,c,n,geometric,consumed,length(l)};
+}
+// Reconstruct a triangle hit from its barycentrics in the exact intersected
+// shutter pose. At telephoto distances (cam_dist >> |pos|), r.origin + t*r.dir
+// rounds to ulp(cam_dist) and overwhelms ray_origin()'s 256-ulp offset.
+inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh,
+                               device const uint *ix, float2 bc, float time) {
+    float3 p0=float3(mesh[ix[0]].p), p1=float3(mesh[ix[1]].p), p2=float3(mesh[ix[2]].p);
+#if MOVING == 2
+    if (o.span.y & kBsTwoPoses) {
+        device const Vertex *end=mesh+(o.span.y & kBsCountMask);
+        p0=mix(p0,float3(end[ix[0]].p),time);
+        p1=mix(p1,float3(end[ix[1]].p),time);
+        p2=mix(p2,float3(end[ix[2]].p),time);
+    }
+#endif
+    float3 lp=(1.f-bc.x-bc.y)*p0+bc.x*p1+bc.y*p2;
+    float3 org=o.origin.xyz;
+#if MOVING
+    if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
+#endif
+    return object_basis(o,time)*lp+org;
+}
+Surface filtered_surface(device const Object &o, device const Vertex *mesh, device const uint *ix,
+                         device const MapBank &bank, float2 bc, float3 view, float time, float pitch, Footprint foot,
+                         bool allowPom) {
+    Facet hit=surface_facet(o,mesh,ix,bc,time);
+    Vertex a=hit.a, b=hit.b, c=hit.c;
+    float consumed=hit.consumed;
+    float3 n=hit.n, geometric=hit.geometric;
+    float3x3 basis=object_basis(o,time);
+    if (dot(geometric,view)<0) geometric=-geometric;
+    bool front = dot(n,view)>=0;
+    if (!front) n = -n;
+    // A smooth vertex normal can turn away from a real sliver of the
+    // skyline. Fade to the intersected facet and attenuate residual tilt.
+    float smoothNormal=1;
+    bool survey=has_regolith && o.finish.w==-2 && o.cone.y>0;
+    if (survey) {
+        smoothNormal=smoothstep(.027f,.14f,dot(geometric,view));
+        n=normalize(mix(geometric,n,smoothNormal));
+    }
+    float2 uv = a.uv+(b.uv-a.uv)*bc.x+(c.uv-a.uv)*bc.y;
+    float3 base = o.base.rgb;
+    // The immutable source follows both vertex poses, indexed by the
+    // same local corners. p carries linear RGB, n is a texture point,
+    // never a normal or a position for visibility or reprojection.
+    bool inst=o.finish.w==0;
+    device const MatExt *ext = (has_mat_ext && inst) ? mat_ext_lookup(bank, o.label.x) : nullptr;
+    uint extBits = (has_mat_ext && ext) ? ext->present_bits : 0u;
+    bool painted=has_maps && (o.span.y&kBsPaint)!=0;
+    float3 source=0;
+    float grainPitch=pitch;
+    if (painted) {
+        uint offset=(o.span.y&kBsCountMask)*((o.span.y&kBsTwoPoses)!=0u ? 2u : 1u);
+        device const Vertex *paint=mesh+offset;
+        Vertex u=paint[ix[0]], v=paint[ix[1]], w=paint[ix[2]];
+        base*=float3(u.p)+(float3(v.p)-float3(u.p))*bc.x+(float3(w.p)-float3(u.p))*bc.y;
+        if (has_procedural && (o.finish.y>0 || o.detail.w>0 || (has_mat_ext && (extBits & kExtWear)))) {
+            float3 du=float3(v.n)-float3(u.n), dv=float3(w.n)-float3(u.n);
+            source=float3(u.n)+du*bc.x+dv*bc.y;
+            float3 ab=basis*(float3(b.p)-float3(a.p)), ac=basis*(float3(c.p)-float3(a.p));
+            float3 x=cross(ac,view), y=cross(view,ab);
+            float determinant=dot(ab,x);
+            if (abs(determinant)>1e-24f) {
+                float3 dx=du*dot(x,foot.dx)+dv*dot(y,foot.dx);
+                float3 dy=du*dot(x,foot.dy)+dv*dot(y,foot.dy);
+                grainPitch=sqrt(max(dot(dx,dx),dot(dy,dy)))/abs(determinant);
+            }
+        }
+    }
+    float rough = o.base.w;
+    float coatRough = o.optic.y;
+    float2 tissue=float2(1,0);
+    if (o.finish.w == -1 && !o.maps.x) base *= uv.x;
+    float metallic=o.emit.w;
+    float3 emission=o.emit.rgb;
+    float ao=1.f;
+    float effCoat=o.finish.x;
+    float effNormStr=o.detail.y;
+    float effCoatNormStr=inst ? o.surface.w : 1.f;
+    float effWear=o.detail.w;
+    float effWeather=o.z.w;
+    MapUV tex={}, coatTex={};
+    MaskCoord mc={};
+    bool inset=survey && o.lamp.y>0;
+    bool hasAux=inst && (o.aux_maps.x>0 || o.aux_maps.y>0);
+    bool hasExt=has_mat_ext && extBits!=0u;
+    if (has_maps && (any(o.maps.xyz>0) || o.y.w>0 || any(o.pbr.xyz>0) || o.scatter.w>0 || inset || hasAux || hasExt)) {
+        tex=map_uv(a,b,c,basis,uv,o.maps.w,-view,foot);
+        coatTex=tex;
+        if (hasExt) {
+            float3 lp=float3(a.p)+(float3(b.p)-float3(a.p))*bc.x+(float3(c.p)-float3(a.p))*bc.y;
+            float3 ln=float3(a.n)+(float3(b.n)-float3(a.n))*bc.x+(float3(c.n)-float3(a.n))*bc.y;
+            float ln2=dot(ln,ln);
+            ln=ln2>1e-20f ? ln*rsqrt(ln2) : float3(0.f,0.f,1.f);
+            float invScale=1.f/max(max(length(basis[0]),length(basis[1])),max(length(basis[2]),1e-6f));
+            mc=MaskCoord{tex,lp,ln,pitch*invScale,o.maps.w};
+            if (extBits & kExtClearcoat) effCoat=saturate(mask_apply1(bank,ext->clearcoat,effCoat,mc));
+        }
+        float effHeight=o.aux_maps.w;
+        if (hasExt && (extBits & kExtHeightScale)) effHeight=max(0.f,mask_apply1(bank,ext->height_scale,effHeight,mc));
+        if (has_pom && allowPom && inst && o.aux_maps.z>0 && effHeight>0 && !(has_fiber && o.cone.w==6)) {
+            Frame pf=tangent_frame(basis,n,a,b,c);
+            tex=pom_uv(bank,o.aux_maps.z,effHeight,tex,basis*(float3(b.p)-float3(a.p)),
+                       basis*(float3(c.p)-float3(a.p)),b.uv-a.uv,c.uv-a.uv,o.maps.w,pf.t,pf.b,pf.n,view);
+            // Thin glaze (clearcoat <= 0.3) follows substrate POM; thick lacquer stays flush.
+            if (effCoat<=.3f) coatTex=tex;
+            if (hasExt) mc.tex=tex;
+        }
+        if (o.maps.x>0) base*=image_map(bank,o.maps.x,tex,true);
+        if (o.maps.z>0) {
+            float3 finishMap=image_map(bank,o.maps.z,tex,false);
+            rough*=finishMap.r;
+            tissue=finishMap.gb;
+        }
+        if (hasExt && (extBits & kExtSubsurface)) {
+            // Explicit subsurface mask overrides the legacy roughness_map.g/.b piggyback.
+            tissue=float2(saturate(mask_sample1(bank,ext->subsurface,mc)),0.f);
+        }
+        if (o.pbr.x>0) {
+            float2 orm=image_map(bank,o.pbr.x,tex,false).gb;
+            rough*=orm.x;
+            metallic*=orm.y;
+        }
+        if (o.pbr.y>0) emission*=image_map(bank,o.pbr.y,tex,true);
+        if (o.pbr.z>0) metallic*=image_map(bank,o.pbr.z,tex,false).r;
+        if (inst && o.aux_maps.x>0) coatRough*=image_map(bank,o.aux_maps.x,coatTex,false).r;
+        if (inst && o.aux_maps.y>0) {
+            float aoStr=saturate(o.spec_tint.w);
+            if (hasExt && (extBits & kExtAoStrength)) aoStr=saturate(mask_apply1(bank,ext->ao_strength,aoStr,mc));
+            ao=mix(1.f,saturate(image_map(bank,o.aux_maps.y,tex,false).r),aoStr);
+        }
+        if (hasExt) {
+            if (extBits & kExtNormStr) effNormStr=max(0.f,mask_apply1(bank,ext->normal_strength,effNormStr,mc));
+            if (extBits & kExtCoatNormStr) {
+                MaskCoord cmc=mc; cmc.tex=coatTex;
+                effCoatNormStr=max(0.f,mask_apply1(bank,ext->coat_normal_strength,effCoatNormStr,cmc));
+            }
+            if (extBits & kExtWear) effWear=saturate(mask_apply1(bank,ext->wear,effWear,mc));
+            if (extBits & kExtWeathering) effWeather=saturate(mask_apply1(bank,ext->weathering,effWeather,mc));
+        }
+    }
+    if (has_thermal && o.closeX.w==4 && (o.span.y&kBsTwoPoses)) {
+        float dry=smoothstep(.014f,.326f,consumed);
+        float charred=smoothstep(.221f,.57f,consumed);
+        base*=mix(float3(1),float3(1.49f,.532f,.169f),dry);
+        base=mix(base,float3(.012f,.007f,.004f),charred);
+        rough=mix(rough,.945f,dry);
+        // Just the thin bright edge of a crumbling leaf.
+        emission+=float3(1.79f,.217f,.012f)*smoothstep(.47f,.62f,consumed)
+                     *(1-smoothstep(.63f,.967f,consumed));
+    }
+    Frame f = tangent_frame(basis,n,a,b,c);
+    if (has_fiber && o.finish.w==0 && o.cone.w==6) {
+        bool entry=dot(hit.geometric,view)>=0;
+        Vertex x=a,y=b;
+        if (b.uv.y==c.uv.y) x=c;
+        else if (a.uv.y==c.uv.y) y=c;
+        float turn=length(float3(x.n)-float3(y.n));
+        float3 edge=basis*(float3(x.p)-float3(y.p));
+        float radius=length(edge)/max(.125f,turn),h=0;
+        if (a.uv.y==b.uv.y && b.uv.y==c.uv.y) {
+            // Degenerate UVs on sweep end caps. Use the outward tip axis.
+            f.b=geometric*((entry==(a.uv.y>.5f)) ? 1.f : -1.f);
+        } else if (turn>0 && x.uv.y==y.uv.y &&
+                   (a.uv.x==b.uv.x || b.uv.x==c.uv.x || a.uv.x==c.uv.x)) {
+            // Sweep and comb have a longitudinal edge at fixed U and a
+            // radial arc at fixed V. U itself can be a narrow dye swatch.
+            // Use the interpolated radius, not the unit shading normal.
+            float3 radial=hit.n*(entry ? hit.radialLength : -hit.radialLength);
+            h=fiber_impact(f.b,view,radial,edge,turn);
+        } else {
+            // A flat or sheared ribbon chart has no radial coordinate.
+            // Follow +V at fixed U. The orthogonal to the transverse
+            // chord does not give this direction on a skew chart.
+            radius=ribbon_radius;
+            float3 v=basis*((float3(c.p)-float3(a.p))*(b.uv.x-a.uv.x)
+                          -(float3(b.p)-float3(a.p))*(c.uv.x-a.uv.x));
+            v-=n*dot(v,n);
+            if (dot(v,v)>1e-24f) {
+                f.b=normalize(v)*copysign(1.f,dot(v,f.b));
+                float3 t=cross(f.b,n);
+                f.t=t*copysign(1.f,dot(t,f.t));
+            }
+        }
+        return Surface{f,f,saturate(base),saturate(rough),saturate(coatRough),entry,0,1.f,n,0,emission,pitch,geometric,float2(0),
+                       float2(clamp(h,-1.f,1.f),entry ? radius : -radius),{},0.f};
+    }
+    float3 delta = 0;
+    if (has_maps && o.maps.y > 0) {
+        float3 normal = image_map(bank,o.maps.y,tex,false)*2-1;
+        // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
+        // RG16 slope maps swizzle Z=1 (length >= 1), so they stay untouched.
+        float nlen = length(normal);
+        if (nlen > .05f && nlen < .999f) {
+            float s2 = (1.f - nlen) / nlen;
+            float k = min(effNormStr, 1.5f);
+            float var = s2*k*k;
+            rough = sqrt(saturate(rough*rough + var));
+            if (!(o.scatter.w > 0)) coatRough = sqrt(saturate(coatRough*coatRough + var));
+        }
+        normal.y*=copysign(1.f,o.pbr.w);
+        delta = (f.t*normal.x+f.b*normal.y)*(smoothNormal*effNormStr)/max(.1f,normal.z);
+    }
+    Frame coatFrame = f;
+    if (has_maps && o.scatter.w > 0) {
+        float coatStr = effCoatNormStr;
+        float3 cn = image_map(bank,o.scatter.w,coatTex,false)*2-1;
+        float cnlen = length(cn);
+        if (cnlen > .05f && cnlen < .999f) {
+            float cs2 = (1.f - cnlen) / cnlen;
+            float ck = min(coatStr, 1.5f);
+            coatRough = sqrt(saturate(coatRough*coatRough + cs2*ck*ck));
+        }
+        cn.y*=copysign(1.f,o.pbr.w);
+        float3 cd = (f.t*cn.x+f.b*cn.y)*(smoothNormal*coatStr)/max(.1f,cn.z);
+        float cs = dot(cd,view);
+        if (cs < 0) cd *= min(1.f,.8f*dot(n,view)/(-cs));
+        coatFrame = reframe(f, normalize(n+cd));
+    }
+    if (has_maps && inset) {
+        // Both the texel and its two ray differentials change scale.
+        // Crossfade through the apron: this is a residual against the
+        // finer mesh, not a second layer of the parent normal.
+        float2 size=o.lamp.xw;
+        float2 uv=(tex.uv-o.cone.zw)/size;
+        float2 border=min(uv,1-uv);
+        float blend=smoothstep(0.f,.03f,min(border.x,border.y));
+        if (blend>0) {
+            MapUV fine={uv,tex.dx/size,tex.dy/size};
+            float2 slope=2*image_map(bank,o.lamp.y,fine,false).xy-1;
+            delta=mix(delta,smoothNormal*(f.t*slope.x+f.b*slope.y),blend);
+        }
+    }

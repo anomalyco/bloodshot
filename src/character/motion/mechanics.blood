@@ -1,0 +1,668 @@
+/// Clip-wide actor proportions and bounded two-link motion on the export rig. Functions are
+/// `priv` (visible across `namespace bloodshot`)
+/// to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Minimum landmark visibility for a bone sample in proportions.
+priv const PERF_MECH_CONFIDENCE_GOOD: f64 = 0.65
+
+/// Blend weights between image span and metric landmark prior.
+priv const PERF_MECH_SPAN_WEIGHT: f64 = 0.7
+priv const PERF_MECH_PRIOR_WEIGHT: f64 = 0.3
+
+/// Minimum samples before a symmetric proportion ratio is accepted.
+priv const PERF_MECH_MIN_SAMPLES: u64 = 8
+
+/// Clip range for measured proportion ratios and shrink toward 1.
+priv const PERF_MECH_RATIO_MIN: f64 = 0.72
+priv const PERF_MECH_RATIO_MAX: f64 = 1.22
+priv const PERF_MECH_RATIO_BLEND: f64 = 0.8
+
+/// Joints whose elbow/knee flexion is limited.
+priv const PERF_MECH_FLEXION_JOINTS: [u64; 4] = [4, 7, 10, 14]
+priv const PERF_MECH_ELBOW_LIMIT_DEG: f64 = 148.0
+priv const PERF_MECH_KNEE_LIMIT_DEG: f64 = 153.0
+priv const PERF_MECH_FLEXION_SMOOTH_S: f64 = 0.065
+priv const PERF_MECH_FLEXION_GUARD: f64 = 0.20
+
+/// Scapulohumeral rhythm and clavicle forward travel limits.
+priv const PERF_MECH_SCAPULA_START_DEG: f64 = 55.0
+priv const PERF_MECH_SCAPULA_GAIN: f64 = 0.22
+priv const PERF_MECH_SCAPULA_MAX_DEG: f64 = 24.0
+priv const PERF_MECH_CLAVICLE_FORWARD_GAIN: f64 = 0.20
+priv const PERF_MECH_CLAVICLE_FORWARD_MIN: f64 = -0.10
+priv const PERF_MECH_CLAVICLE_FORWARD_MAX: f64 = 0.20
+priv const PERF_MECH_SHOULDER_SMOOTH_S: f64 = 0.115
+
+/// Arm shoulder joints and unloaded segment mass properties per kg body mass.
+priv const PERF_MECH_SIDES: [u64; 2] = [4, 7]
+@derive(Copy)
+priv struct PerfMechEffortSeg { start: u64, end: u64 }
+priv const PERF_MECH_EFFORT_SEGS: [PerfMechEffortSeg; 3] = [
+    PerfMechEffortSeg { start: 0, end: 1 },
+    PerfMechEffortSeg { start: 1, end: 2 },
+    PerfMechEffortSeg { start: 2, end: 2 },
+]
+priv const PERF_MECH_ARM_FRACTIONS: [f64; 3] = [0.436, 0.43, 0.0]
+priv const PERF_MECH_SEGMENT_MASSES: [f64; 3] = [0.028, 0.016, 0.006]
+priv const PERF_MECH_GRAVITY: f64 = 9.81
+
+/// Inertial regularization: segment COM coefficient rows, frequencies and masses.
+priv const PERF_MECH_INERTIA_COEFF: [f64; 9] = [
+    -0.436, 0.436, 0.0,
+    -1.0, 0.57, 0.43,
+    -1.0, 0.0, 1.0,
+]
+priv const PERF_MECH_INERTIA_WEIGHT: f64 = 0.085
+
+/// Spine basis threshold and arm follow confidence/reach gains.
+priv const PERF_MECH_SPINE_GOOD: f64 = 0.99
+priv const PERF_MECH_FOLLOW_CONF_OFFSET: f64 = 0.35
+priv const PERF_MECH_FOLLOW_CONF_SPAN: f64 = 0.50
+priv const PERF_MECH_FOLLOW_SMOOTH_S: f64 = 0.055
+priv const PERF_MECH_FOLLOW_REACH_MIN: f64 = 0.10
+priv const PERF_MECH_FOLLOW_REACH_SPAN: f64 = 0.15
+
+@derive(Copy)
+priv struct PerfMechShapeBone { slot: u64, i: u64, j: u64, denom: f64 }
+
+priv struct PerfMechShapeGroupSpec { bones: [PerfMechShapeBone; 2], count: u64 }
+
+priv fn perf_mech_shape_bone(bones: [(u64, u64)], bind: [PerfVec3], slot: u64) -> PerfMechShapeBone {
+    let (i, j) = bones[slot]
+    PerfMechShapeBone { slot, i, j, denom: pv3_norm(pv3_sub(bind[j], bind[i])) }
+}
+
+/// Accumulates one symmetric bone group's samples into `ratios`.
+priv fn perf_mech_shape_group(
+    target: [PerfVec3], model: [PerfVec3], confidence: Mat,
+    spec: PerfMechShapeGroupSpec, mut ratios: Vec<f64>,
+) {
+    let samples: Vec<f64> = []
+    let n_frames = confidence.rows
+    let n_joints = confidence.cols
+    for k_idx in 0..spec.count {
+        let bone = spec.bones[k_idx]
+        let i = bone.i
+        let j = bone.j
+        let denom = bone.denom
+        for f in 0..n_frames {
+            let row = f * n_joints
+            let ci = confidence.data[row + i]
+            let cj = confidence.data[row + j]
+            if std.f64.min(ci, cj) > PERF_MECH_CONFIDENCE_GOOD {
+                let span = pv3_norm(pv3_sub(target[row + j], target[row + i]))
+                let prior = pv3_norm(pv3_sub(model[row + j], model[row + i]))
+                let sample = (PERF_MECH_SPAN_WEIGHT * span + PERF_MECH_PRIOR_WEIGHT * prior) / denom
+                samples.push(sample)
+            }
+        }
+    }
+    if samples.len() >= PERF_MECH_MIN_SAMPLES {
+        let ratio = std.f64.clamp(
+            perf_median(samples.view_of()),
+            PERF_MECH_RATIO_MIN,
+            PERF_MECH_RATIO_MAX,
+        )
+        let blended = 1.0 + PERF_MECH_RATIO_BLEND * (ratio - 1.0)
+        for k_idx in 0..spec.count { ratios[spec.bones[k_idx].slot] = blended }
+    }
+}
+
+/// One symmetric shape per take, in the monocular solver's relative scale.
+priv fn perf_mech_proportions(
+    bones: [(u64, u64)],
+    target: [PerfVec3],
+    model: [PerfVec3],
+    confidence: Mat,
+) -> Vec<f64> {
+    let ratios = vec_zeros(bones.len())
+    for i in 0..bones.len() { ratios[i] = 1.0 }
+    let bind = perf_bind_all()
+    let singles: [u64; 4] = [0, 1, 2, 3]
+    for s in 0..singles.len() {
+        let b0 = perf_mech_shape_bone(bones, bind.view_of(), singles[s])
+        let spec = PerfMechShapeGroupSpec { bones: [b0, b0], count: 1 }
+        perf_mech_shape_group(target, model, confidence, spec, mut ratios)
+    }
+    let pairs: [(u64, u64); 4] = [(4, 6), (5, 7), (8, 11), (9, 12)]
+    for p in 0..pairs.len() {
+        let (k0, k1) = pairs[p]
+        let spec = PerfMechShapeGroupSpec {
+            bones: [
+                perf_mech_shape_bone(bones, bind.view_of(), k0),
+                perf_mech_shape_bone(bones, bind.view_of(), k1),
+            ],
+            count: 2,
+        }
+        perf_mech_shape_group(target, model, confidence, spec, mut ratios)
+    }
+    ratios
+}
+
+/// Limits elbow and knee flexion and restores segment length after smoothing bend.
+priv fn perf_mech_joints(mut q: Vec<PerfVec3>, n_frames: u64, fps: f64) fails { LinalgError } {
+    if n_frames == 0 { return }
+    let n_joints: u64 = q.len() / n_frames
+    let deg = std.f64.PI / 180.0
+    for k in 0..PERF_MECH_FLEXION_JOINTS.len() {
+        let j = PERF_MECH_FLEXION_JOINTS[k]
+        let angles = mat_zeros(n_frames, 1)
+        for f in 0..n_frames {
+            let base = f * n_joints
+            let first = pv3_sub(q[base + j + 1], q[base + j])
+            let second = pv3_sub(q[base + j + 2], q[base + j + 1])
+            let dot = std.f64.clamp(pv3_dot(pv3_unit(first), pv3_unit(second)), -1.0, 1.0)
+            angles.data[f] = std.f64.acos(dot)
+        }
+        let smoothed = perf_temporal_smooth(angles, fps, PERF_MECH_FLEXION_SMOOTH_S)?
+        let limit = PERF_MECH_ELBOW_LIMIT_DEG * deg
+        let knee_limit = PERF_MECH_KNEE_LIMIT_DEG * deg
+        let max_bend = if j < 10 { limit } else { knee_limit }
+        for f in 0..n_frames {
+            let base = f * n_joints
+            let first = pv3_sub(q[base + j + 1], q[base + j])
+            let second = pv3_sub(q[base + j + 2], q[base + j + 1])
+            let a = pv3_unit(first)
+            let b = pv3_unit(second)
+            let angle = angles.data[f]
+            let bend = std.f64.min(smoothed.data[f], max_bend)
+            let guard = std.f64.min(1.0, angle / PERF_MECH_FLEXION_GUARD)
+            let correction = (std.f64.max(bend, 0.0) - angle) * guard
+            let axis = pv3_unit(pv3_cross(a, b))
+            let rot = pm3_from_rotvec(pv3_scale(axis, correction))
+            let delta = pv3_sub(pm3_mul_vec(rot, second), second)
+            q[base + j + 2] = pv3_add(q[base + j + 2], delta)
+            if j >= 10 { q[base + j + 3] = pv3_add(q[base + j + 3], delta) }
+        }
+    }
+}
+
+/// Scapulohumeral rhythm prior: shares overhead elevation with the shoulder girdle.
+priv fn perf_mech_shoulder(
+    chest: [PerfMat3],
+    arm: [PerfVec3],
+    side: f64,
+    fps: f64,
+) -> Vec<PerfMat3> fails { LinalgError, PerfError } {
+    let n = chest.len()
+    let angles = mat_zeros(n, 2)
+    let deg = std.f64.PI / 180.0
+    let start = PERF_MECH_SCAPULA_START_DEG * deg
+    let max_raise = PERF_MECH_SCAPULA_MAX_DEG * deg
+    for f in 0..n {
+        let local = pm3_t_mul_vec(chest[f], pv3_unit(arm[f]))
+        let elevation = std.f64.acos(std.f64.clamp(-local.y, -1.0, 1.0))
+        let raise_by = std.f64.clamp((elevation - start) * PERF_MECH_SCAPULA_GAIN, 0.0, max_raise)
+        let forward = std.f64.clamp(
+            local.z * PERF_MECH_CLAVICLE_FORWARD_GAIN,
+            PERF_MECH_CLAVICLE_FORWARD_MIN,
+            PERF_MECH_CLAVICLE_FORWARD_MAX,
+        )
+        angles.data[f * 2] = raise_by
+        angles.data[f * 2 + 1] = forward
+    }
+    let sm = perf_temporal_smooth(angles, fps, PERF_MECH_SHOULDER_SMOOTH_S)?
+    let out: Vec<PerfMat3> = Vec.with_capacity(n)
+    for f in 0..n {
+        let z = sm.data[f * 2] * side
+        let y = sm.data[f * 2 + 1] * (-side)
+        let e: [f64; 2] = [z, y]
+        let r = pm3_from_euler("ZY", e, false)?
+        out.push(pm3_mul(chest[f], r))
+    }
+    out
+}
+
+/// Frame-space first derivative matching `numpy.gradient(pts, axis=0)`.
+priv fn perf_mech_grad_frames(pts: [PerfVec3]) -> Vec<PerfVec3> {
+    let n = pts.len()
+    let out: Vec<PerfVec3> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(pv3_zero()) }
+    if n < 2 { return out }
+    out[0] = pv3_sub(pts[1], pts[0])
+    out[n - 1] = pv3_sub(pts[n - 1], pts[n - 2])
+    for i in 1..(n - 1) { out[i] = pv3_scale(pv3_sub(pts[i + 1], pts[i - 1]), 0.5) }
+    out
+}
+
+/// Gravitational and inertial shoulder moment norm for one arm, per kg body mass.
+priv fn perf_mech_effort_side(
+    p: [PerfVec3],
+    n_frames: u64,
+    n_joints: u64,
+    j: u64,
+    fps: f64,
+) -> Vec<f64> {
+    let moment: Vec<PerfVec3> = Vec.with_capacity(n_frames)
+    for _ in 0..n_frames { moment.push(pv3_zero()) }
+    let fps2 = fps * fps
+    for seg in 0..3 {
+        let start = j + PERF_MECH_EFFORT_SEGS[seg].start
+        let end = j + PERF_MECH_EFFORT_SEGS[seg].end
+        let frac = PERF_MECH_ARM_FRACTIONS[seg]
+        let mass = PERF_MECH_SEGMENT_MASSES[seg]
+        let center: Vec<PerfVec3> = Vec.with_capacity(n_frames)
+        for f in 0..n_frames {
+            let base = f * n_joints
+            let p0 = p[base + start]
+            let p1 = p[base + end]
+            center.push(pv3_add(p0, pv3_scale(pv3_sub(p1, p0), frac)))
+        }
+        let velocity = perf_mech_grad_frames(center.view_of())
+        let accel = perf_mech_grad_frames(velocity.view_of())
+        for f in 0..n_frames {
+            let base = f * n_joints
+            let acc = pv3_scale(accel[f], fps2)
+            let gravity = pv3(0.0, PERF_MECH_GRAVITY, 0.0)
+            let lever = pv3_sub(center[f], p[base + j])
+            let term = pv3_scale(pv3_cross(lever, pv3_add(acc, gravity)), mass)
+            moment[f] = pv3_add(moment[f], term)
+        }
+    }
+    let out = vec_zeros(n_frames)
+    for f in 0..n_frames {
+        let mag = pv3_norm(moment[f])
+        out[f] = std.f64.round_ties_even(mag * 1.0e5) / 1.0e5
+    }
+    out
+}
+
+/// Gravity and inertial shoulder moments (Nm/kg) for left and right unloaded arms.
+priv fn perf_mech_effort(p: [PerfVec3], n_frames: u64, fps: f64) -> (Vec<f64>, Vec<f64>) {
+    let n_joints: u64 = if n_frames > 0 { p.len() / n_frames } else { 0u64 }
+    let left = perf_mech_effort_side(p, n_frames, n_joints, PERF_MECH_SIDES[0], fps)
+    let right = perf_mech_effort_side(p, n_frames, n_joints, PERF_MECH_SIDES[1], fps)
+    (left, right)
+}
+
+/// Segment centre of mass relative to the shoulder socket for one frame.
+priv fn perf_mech_inertia_com(
+    pose: [PerfVec3],
+    f: u64,
+    n_joints: u64,
+    shoulder: u64,
+    seg: u64,
+) -> PerfVec3 {
+    let acc = pv3_zero()
+    let base = f * n_joints + shoulder
+    for col in 0..3 {
+        let coeff = PERF_MECH_INERTIA_COEFF[seg * 3 + col]
+        acc = pv3_add(acc, pv3_scale(pose[base + col], coeff))
+    }
+    acc
+}
+
+/// Half-squared inertial loss and its exact position gradient for arm segment COMs.
+priv fn perf_mech_inertia(
+    pose: [PerfVec3],
+    mut gradient: Vec<PerfVec3>,
+    n_frames: u64,
+    fps: f64,
+) -> f64 {
+    if n_frames < 3 { return 0.0 }
+    let n_joints: u64 = pose.len() / n_frames
+    let t = fps * PERF_MECH_INERTIA_WEIGHT
+    let scale = t * t * t * t
+    let cost: f64 = 0.0
+    for side in 0..PERF_MECH_SIDES.len() {
+        let shoulder = PERF_MECH_SIDES[side]
+        for f in 0..(n_frames - 2) {
+            let force: [PerfVec3; 3] = [pv3_zero(); 3]
+            for seg in 0..3 {
+                let com0 = perf_mech_inertia_com(pose, f, n_joints, shoulder, seg)
+                let com1 = perf_mech_inertia_com(pose, f + 1, n_joints, shoulder, seg)
+                let com2 = perf_mech_inertia_com(pose, f + 2, n_joints, shoulder, seg)
+                let a = pv3_add(pv3_sub(com2, pv3_scale(com1, 2.0)), com0)
+                let k = scale * PERF_MECH_SEGMENT_MASSES[seg]
+                let fs = pv3_scale(a, k)
+                force[seg] = fs
+                cost = cost + 0.5 * pv3_dot(a, fs)
+            }
+            for slot in 0..3 {
+                let push = pv3_zero()
+                for seg in 0..3 {
+                    let coeff = PERF_MECH_INERTIA_COEFF[seg * 3 + slot]
+                    push = pv3_add(push, pv3_scale(force[seg], coeff))
+                }
+                let i0 = f * n_joints + shoulder + slot
+                let i1 = (f + 1) * n_joints + shoulder + slot
+                let i2 = (f + 2) * n_joints + shoulder + slot
+                gradient[i0] = pv3_add(gradient[i0], push)
+                gradient[i1] = pv3_sub(gradient[i1], pv3_scale(push, 2.0))
+                gradient[i2] = pv3_add(gradient[i2], push)
+            }
+        }
+    }
+    cost
+}
+
+/// Aims the upper spine back at the measured shoulder centre after pelvic tilt.
+priv fn perf_mech_spine(
+    mut p: Vec<PerfVec3>,
+    mut g: Vec<PerfMat3>,
+    n_frames: u64,
+    chest: [PerfVec3],
+    shoulders: [PerfVec3],
+    offsets: [PerfVec3],
+) {
+    if n_frames == 0 { return }
+    let n_joints: u64 = p.len() / n_frames
+    for f in 0..n_frames {
+        let base = f * n_joints
+        let up = pv3_unit(pv3_sub(chest[f], p[base + 1]))
+        let right = pv3_unit(pv3_add(pm3_col(g[base], 0), shoulders[f]))
+        let front = pv3_unit(pv3_cross(right, up))
+        if pv3_norm(front) > PERF_MECH_SPINE_GOOD {
+            let x = pv3_cross(up, front)
+            g[base + 1] = pm3_from_cols(x, up, front)
+        }
+        p[base + 2] = pv3_add(p[base + 1], pm3_mul_vec(g[base + 1], offsets[2]))
+    }
+}
+
+/// After clavicle travel, aims the arm at the observed wrist without changing flexion.
+priv fn perf_mech_follow(
+    mut p: Vec<PerfVec3>,
+    mut g: Vec<PerfMat3>,
+    n_frames: u64,
+    arm: u64,
+    target: [PerfVec3],
+    confidence: [f64],
+    fps: f64,
+) fails { LinalgError } {
+    if n_frames == 0 { return }
+    let n_joints: u64 = p.len() / n_frames
+    let reach: Vec<PerfVec3> = Vec.with_capacity(n_frames)
+    let corr = mat_zeros(n_frames, 3)
+    for f in 0..n_frames {
+        let base = f * n_joints
+        let socket = p[base + arm]
+        let wrist = p[base + arm + 2]
+        let r = pv3_sub(wrist, socket)
+        reach.push(r)
+        let weight = std.f64.clamp(
+            (confidence[f] - PERF_MECH_FOLLOW_CONF_OFFSET) / PERF_MECH_FOLLOW_CONF_SPAN,
+            0.0,
+            1.0,
+        )
+        let c = pv3_scale(pv3_sub(target[f], wrist), weight)
+        corr.data[f * 3] = c.x
+        corr.data[f * 3 + 1] = c.y
+        corr.data[f * 3 + 2] = c.z
+    }
+    let sm = perf_temporal_smooth(corr, fps, PERF_MECH_FOLLOW_SMOOTH_S)?
+    let turns: Vec<PerfMat3> = Vec.with_capacity(n_frames)
+    for f in 0..n_frames {
+        let r = reach[f]
+        let direction = pv3(
+            sm.data[f * 3],
+            sm.data[f * 3 + 1],
+            sm.data[f * 3 + 2],
+        )
+        let trust = std.f64.clamp(
+            (pv3_norm(r) - PERF_MECH_FOLLOW_REACH_MIN) / PERF_MECH_FOLLOW_REACH_SPAN,
+            0.0,
+            1.0,
+        )
+        let goal = pv3_add(r, pv3_scale(direction, trust))
+        turns.push(perf_swing(pv3_unit(r), pv3_unit(goal)))
+    }
+    for f in 0..n_frames {
+        let base = f * n_joints
+        let socket = p[base + arm]
+        let turn = turns[f]
+        for slot in 1..3 {
+            let idx = base + arm + slot
+            let rel = pv3_sub(p[idx], socket)
+            p[idx] = pv3_add(socket, pm3_mul_vec(turn, rel))
+        }
+        for slot in 0..3 {
+            let idx = base + arm + slot
+            g[idx] = pm3_mul(turn, g[idx])
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "perf mech: proportions scale and confidence threshold" {
+    let bones: [(u64, u64); 14] = [
+        (0, 2), (2, 3), (14, 10), (7, 4), (4, 5), (5, 6), (7, 8),
+        (8, 9), (10, 11), (11, 12), (12, 13), (14, 15), (15, 16), (16, 17),
+    ]
+    let n_frames: u64 = 12
+    let n_joints: u64 = 22
+    let bind = perf_bind_all()
+    let target: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    let model: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..n_frames {
+        for j in 0..n_joints {
+            let v = pv3_scale(bind[j], 0.75)
+            target.push(v)
+            model.push(v)
+        }
+    }
+    let confidence = mat_zeros(n_frames, n_joints)
+    for i in 0..(n_frames * n_joints) { confidence.data[i] = 0.9 }
+    let ratios = perf_mech_proportions(bones, target.view_of(), model.view_of(), confidence)
+    assert ratios.len() == 14
+    for i in 0..14 {
+        let expected = if i == 10 || i == 13 { 1.0 } else { 0.8 }
+        assert (ratios[i] - expected).abs() < 1.0e-9
+    }
+    let low = mat_zeros(n_frames, n_joints)
+    let fallback = perf_mech_proportions(bones, target.view_of(), model.view_of(), low)
+    for i in 0..14 { assert (fallback[i] - 1.0).abs() < 1.0e-12 }
+}
+
+test "perf mech: joints cap elbow and knee flexion and preserve lengths" {
+    let n_frames: u64 = 10
+    let n_joints: u64 = 18
+    let deg = std.f64.PI / 180.0
+    let elbow = 170.0 * deg
+    let knee = 175.0 * deg
+    let q: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..n_frames {
+        for _ in 0..n_joints { q.push(pv3_zero()) }
+    }
+    for f in 0..n_frames {
+        let b = f * n_joints
+        q[b + 4] = pv3(0.0, 0.0, 0.0)
+        q[b + 5] = pv3(1.0, 0.0, 0.0)
+        q[b + 6] = pv3(1.0 + std.f64.cos(elbow), std.f64.sin(elbow), 0.0)
+        q[b + 7] = pv3(0.0, 0.0, 0.0)
+        q[b + 8] = pv3(1.0, 0.0, 0.0)
+        q[b + 9] = pv3(2.0, 0.0, 0.0)
+        q[b + 10] = pv3(0.0, 0.0, 0.0)
+        q[b + 11] = pv3(1.0, 0.0, 0.0)
+        q[b + 12] = pv3(1.0 + std.f64.cos(knee), std.f64.sin(knee), 0.0)
+        q[b + 13] = pv3(1.0 + std.f64.cos(knee), std.f64.sin(knee), 1.0)
+        q[b + 14] = pv3(0.0, 0.0, 0.0)
+        q[b + 15] = pv3(1.0, 0.0, 0.0)
+        q[b + 16] = pv3(2.0, 0.0, 0.0)
+        q[b + 17] = pv3(3.0, 0.0, 0.0)
+    }
+    perf_mech_joints(mut q, n_frames, 25.0)?
+    for f in 0..n_frames {
+        let b = f * n_joints
+        let e = pv3_angle_deg(pv3_sub(q[b + 5], q[b + 4]), pv3_sub(q[b + 6], q[b + 5]))
+        let k = pv3_angle_deg(pv3_sub(q[b + 11], q[b + 10]), pv3_sub(q[b + 12], q[b + 11]))
+        assert (e - 148.0).abs() < 1.0e-6
+        assert (k - 153.0).abs() < 1.0e-6
+        assert (pv3_norm(pv3_sub(q[b + 6], q[b + 5])) - 1.0).abs() < 1.0e-12
+        assert (pv3_norm(pv3_sub(q[b + 12], q[b + 11])) - 1.0).abs() < 1.0e-12
+        let foot = pv3_sub(q[b + 13], q[b + 12])
+        assert pv3_norm(pv3_sub(foot, pv3(0.0, 0.0, 1.0))) < 1.0e-12
+        let straight = pv3_angle_deg(pv3_sub(q[b + 8], q[b + 7]), pv3_sub(q[b + 9], q[b + 8]))
+        assert straight.abs() < 1.0e-12
+    }
+}
+
+test "perf mech: shoulder rhythm raises under overhead arms and tracks forward reach" {
+    let n: u64 = 4
+    let chest: [PerfMat3; 4] = [pm3_eye(), pm3_eye(), pm3_eye(), pm3_eye()]
+    let down: [PerfVec3; 4] = [pv3(0.0, -1.0, 0.0); 4]
+    let eye = pm3_eye()
+    let idle = perf_mech_shoulder(chest, down, 1.0, 25.0)?
+    for i in 0..9 { assert (idle[0].m[i] - eye.m[i]).abs() < 1.0e-12 }
+
+    let up: [PerfVec3; 4] = [pv3(0.0, 1.0, 0.0); 4]
+    let raised = perf_mech_shoulder(chest, up, 1.0, 25.0)?
+    let deg = std.f64.PI / 180.0
+    let e: [f64; 2] = [24.0 * deg, 0.0]
+    let expected = pm3_from_euler("ZY", e, false)?
+    for i in 0..9 { assert (raised[n - 1].m[i] - expected.m[i]).abs() < 1.0e-9 }
+    let raised_neg = perf_mech_shoulder(chest, up, -1.0, 25.0)?
+    let e_neg: [f64; 2] = [-24.0 * deg, 0.0]
+    let expected_neg = pm3_from_euler("ZY", e_neg, false)?
+    for i in 0..9 { assert (raised_neg[n - 1].m[i] - expected_neg.m[i]).abs() < 1.0e-9 }
+
+    let forward: [PerfVec3; 4] = [pv3(0.0, 0.0, 1.0); 4]
+    let reached = perf_mech_shoulder(chest, forward, 1.0, 25.0)?
+    let raise_angle = (std.f64.HALF_PI - 55.0 * deg) * 0.22
+    let ef: [f64; 2] = [raise_angle, -0.20]
+    let expected_f = pm3_from_euler("ZY", ef, false)?
+    for i in 0..9 { assert (reached[n - 1].m[i] - expected_f.m[i]).abs() < 1.0e-9 }
+}
+
+test "perf mech: effort equals static gravity moments and mixes cleanly" {
+    let n_frames: u64 = 5
+    let n_joints: u64 = 18
+    let p: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..n_frames {
+        for _ in 0..n_joints { p.push(pv3_zero()) }
+    }
+    for f in 0..n_frames {
+        let b = f * n_joints
+        p[b + 4] = pv3(0.0, 0.0, 0.0)
+        p[b + 5] = pv3(0.3, 0.0, 0.0)
+        p[b + 6] = pv3(0.6, 0.0, 0.0)
+        p[b + 7] = pv3(0.0, 0.0, 0.0)
+        p[b + 8] = pv3(-0.3, 0.0, 0.0)
+        p[b + 9] = pv3(-0.6, 0.0, 0.0)
+    }
+    let (left, right) = perf_mech_effort(p.view_of(), n_frames, 25.0)
+    assert left.len() == n_frames && right.len() == n_frames
+    for f in 0..n_frames {
+        assert (left[f] - 0.13858).abs() < 1.0e-9
+        assert (right[f] - 0.13858).abs() < 1.0e-9
+    }
+}
+
+test "perf mech: inertia gradient matches finite differences and ignores translation" {
+    let n_frames: u64 = 12
+    let n_joints: u64 = 18
+    let pose: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    let step: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for f in 0..n_frames {
+        let ff = f.to_f64()
+        for j in 0..n_joints {
+            let jj = j.to_f64()
+            pose.push(pv3(
+                std.f64.sin(0.31 * ff + 0.7 * jj),
+                std.f64.cos(0.17 * ff - 0.5 * jj),
+                std.f64.sin(0.23 * ff + 0.9 * jj),
+            ))
+            step.push(pv3(
+                std.f64.cos(0.27 * ff + 0.4 * jj),
+                std.f64.sin(0.19 * ff + 0.8 * jj),
+                std.f64.cos(0.13 * ff - 0.6 * jj),
+            ))
+        }
+    }
+    let grad: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) { grad.push(pv3_zero()) }
+    let cost = perf_mech_inertia(pose.view_of(), mut grad, n_frames, 25.0)
+
+    let translated: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for f in 0..n_frames {
+        let ff = f.to_f64()
+        let shift = pv3(0.1 * (ff + 1.0), -0.2 * ff, 0.3 * ff)
+        for j in 0..n_joints { translated.push(pv3_add(pose[f * n_joints + j], shift)) }
+    }
+    let zero_t: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) { zero_t.push(pv3_zero()) }
+    let translated_cost = perf_mech_inertia(translated.view_of(), mut zero_t, n_frames, 25.0)
+    assert (translated_cost - cost).abs() < 1.0e-12
+
+    let delta = 1.0e-5
+    let plus: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    let minus: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for i in 0..(n_frames * n_joints) {
+        plus.push(pv3_add(pose[i], pv3_scale(step[i], delta)))
+        minus.push(pv3_sub(pose[i], pv3_scale(step[i], delta)))
+    }
+    let zero_p: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    let zero_m: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) {
+        zero_p.push(pv3_zero())
+        zero_m.push(pv3_zero())
+    }
+    let cost_plus = perf_mech_inertia(plus.view_of(), mut zero_p, n_frames, 25.0)
+    let cost_minus = perf_mech_inertia(minus.view_of(), mut zero_m, n_frames, 25.0)
+    let fd = (cost_plus - cost_minus) / (2.0 * delta)
+    let directional: f64 = 0.0
+    for i in 0..(n_frames * n_joints) { directional = directional + pv3_dot(grad[i], step[i]) }
+    assert ((fd - directional).abs() / (directional.abs() + 1.0e-9)) < 1.0e-5
+}
+
+test "perf mech: spine rebuilds basis on good frames and always re-places chest" {
+    let n_frames: u64 = 2
+    let n_joints: u64 = 22
+    let p: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) { p.push(pv3_zero()) }
+    let g: Vec<PerfMat3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) { g.push(pm3_eye()) }
+    let rot_z = pm3_from_rotvec(pv3(0.0, 0.0, std.f64.HALF_PI))
+    g[n_joints] = rot_z
+    let old_y = pm3_from_rotvec(pv3(0.0, 0.0, 0.3))
+    g[n_joints + 1] = old_y.clone()
+    let chest: [PerfVec3; 2] = [pv3(0.0, 1.0, 0.0); 2]
+    let shoulders: [PerfVec3; 2] = [pv3(1.0, 0.0, 0.0), pv3(0.0, 0.0, 0.0)]
+    let offsets = perf_offsets_all()
+    let eye = pm3_eye()
+    perf_mech_spine(mut p, mut g, n_frames, chest, shoulders, offsets.view_of())
+    for i in 0..9 { assert (g[1].m[i] - eye.m[i]).abs() < 1.0e-12 }
+    let top = perf_offset(2)
+    assert pv3_norm(pv3_sub(p[2], top)) < 1.0e-12
+    let expected_bad = pv3_add(p[n_joints + 1], pm3_mul_vec(old_y, top))
+    assert pv3_norm(pv3_sub(p[n_joints + 2], expected_bad)) < 1.0e-12
+    for i in 0..9 { assert (g[n_joints + 1].m[i] - old_y.m[i]).abs() < 1.0e-12 }
+}
+
+test "perf mech: follow aims arm at wrist preserving reach length and rotates frame" {
+    let n_frames: u64 = 5
+    let n_joints: u64 = 22
+    let p: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) { p.push(pv3_zero()) }
+    let g: Vec<PerfMat3> = Vec.with_capacity(n_frames * n_joints)
+    for _ in 0..(n_frames * n_joints) { g.push(pm3_eye()) }
+    for f in 0..n_frames {
+        let b = f * n_joints
+        p[b + 4] = pv3(0.0, 0.0, 0.0)
+        p[b + 5] = pv3(0.3, 0.0, 0.0)
+        p[b + 6] = pv3(0.3, 0.2, 0.0)
+    }
+    let target: Vec<PerfVec3> = Vec.with_capacity(n_frames)
+    let confidence: Vec<f64> = Vec.with_capacity(n_frames)
+    for _ in 0..n_frames {
+        target.push(pv3(0.3, 0.1, 0.1))
+        confidence.push(1.0)
+    }
+    perf_mech_follow(mut p, mut g, n_frames, 4, target.view_of(), confidence.view_of(), 25.0)?
+    let reach = pv3_sub(pv3(0.3, 0.2, 0.0), pv3(0.0, 0.0, 0.0))
+    let expected_turn = perf_swing(pv3_unit(reach), pv3_unit(pv3(0.3, 0.1, 0.1)))
+    let expected_wrist = pv3_scale(pv3_unit(pv3(0.3, 0.1, 0.1)), pv3_norm(reach))
+    for f in 0..n_frames {
+        let b = f * n_joints
+        assert pv3_norm(p[b + 4]) < 1.0e-12
+        assert pv3_norm(pv3_sub(p[b + 6], expected_wrist)) < 1.0e-9
+        assert (pv3_norm(pv3_sub(p[b + 6], p[b + 4])) - pv3_norm(reach)).abs() < 1.0e-9
+        for slot in 0..3 {
+            for i in 0..9 {
+                assert (g[b + 4 + slot].m[i] - expected_turn.m[i]).abs() < 1.0e-9
+            }
+        }
+    }
+}

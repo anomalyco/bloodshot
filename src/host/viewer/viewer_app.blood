@@ -1,0 +1,612 @@
+/// Main loop, media lifecycle and render scheduling for Bloodshot (`bloodshot.viewer`). Input
+/// routing lives in `viewer_app_input.blood`; `run_viewer_cli` and `run_viewer_cli_args`
+/// are exported to `src/cli/viewer.blood` and `src/cli/bloodshot.blood`.
+namespace bloodshot
+
+priv const VA_POLL_IDLE_MS: u64 = 16u64
+/// Events read per `poll`, and the most drained before one render (a 1 kHz mouse burst).
+priv const VA_EV_BATCH: u64 = 64
+priv const VA_DRAIN_MAX: u64 = 512
+
+priv struct ViewerRuntime {
+    ctrl_dir: str = "target/viewer", root_dir: str = "."
+    /// Parsed `BLOOD_VIEW_SPP` override (`0` when unset or invalid, else clamped to `1..=1024`).
+    env_spp: u32 = 0u32
+    outlined: u32 = VIEWER_NO_PART
+    img_a: ui.ImageId = ui.ImageId.none(), img_b: ui.ImageId = ui.ImageId.none()
+    rgba_a: Vec<u8> = [], rgba_b: Vec<u8> = []
+    loaded_a: str = "", loaded_b: str = ""
+    glb: GlbViewer = glb_viewer_new(), worker: WorkerChild = worker_new(), build: BuildJob = build_job_new()
+    content_dirty: bool = false, ui_dirty: bool = true, state_dirty: bool = true, force_reload: bool = false
+    pending_shot_id: Option<str> = .None, pending_shot_path: Option<str> = .None
+    pending_rev_png: Option<str> = .None, pending_rev_toast: Option<str> = .None
+}
+
+priv fn viewer_mark_dirty(mut rt: ViewerRuntime, content: bool) {
+    if content { rt.content_dirty = true }
+    rt.ui_dirty = true
+    rt.state_dirty = true
+}
+
+priv fn viewer_reset_timeline(mut s: ViewerState) {
+    s.total_frames = 1
+    s.fps = 60u32
+    s.duration_ns = 0u64
+    s.beats.clear()
+}
+
+priv fn viewer_reset_worker_meta(mut s: ViewerState) {
+    s.worker_title = ""
+    s.worker_fallback = false
+    s.film_spp = 0u32
+    s.perf = ViewerPerf {}
+}
+
+priv fn va_parse_env_spp(raw: str) -> u32 {
+    let t = raw.trim().clone()
+    if t.len == 0 { return 0u32 }
+    let v = try { std.num.parse_u64(t)? } catch { std.Malformed { .. } | std.Overflow { .. } => return 0u32 }
+    if v < ORBIT_ENV_SPP_MIN.to_u64() { return 0u32 }
+    std.num.min<u64>(v, ORBIT_ENV_SPP_MAX.to_u64()).to_u32()
+}
+
+priv fn viewer_is_progressive(s: ViewerState, rt: ViewerRuntime) -> bool {
+    s.active_kind != "glb" && s.active_kind != "image" && s.active_kind != "compare"
+        && s.has_3d && rt.worker.active && !rt.worker.use_fallback && rt.worker.progressive
+}
+
+priv fn viewer_abort_progressive(mut s: ViewerState, rt: ViewerRuntime, now_ns: u64) {
+    if viewer_is_progressive(s, rt) || (s.orbit.quality is .Refining) {
+        orbit_poke_draft(mut s.orbit, now_ns)
+    }
+}
+
+priv fn viewer_tick_orbit(mut s: ViewerState, rt: ViewerRuntime, now_ns: u64, holding: bool) -> bool {
+    if orbit_tick_focus(mut s.orbit, now_ns) { return true }
+    if viewer_is_progressive(s, rt) {
+        orbit_tick_progressive(mut s.orbit, now_ns, holding, orbit_target_spp(s.film_spp, rt.env_spp))
+    } else {
+        orbit_tick_settle(mut s.orbit, now_ns, holding)
+    }
+}
+
+/// Poll timeout in ms: `0` when dirty, actively dragging, or progressively refining (no post-render
+/// sleep), `8` while playing, exact capped remainder while waiting on a Preview countdown,
+/// `16` when idle.
+priv fn va_poll_wait_ms(s: ViewerState, rt: ViewerRuntime, ptr: ViewerPointer, now_ns: u64) -> u64 {
+    let busy = rt.content_dirty || rt.ui_dirty || rt.pending_shot_id.is_some() || rt.pending_rev_png.is_some()
+    if busy || !(ptr.drag is .Idle) || (s.has_3d && (s.orbit.quality is .Refining)) { return 0u64 }
+    if s.playing { return 8u64 }
+    if s.has_3d && orbit_is_draft(s.orbit) { return 0u64 }
+    if s.has_3d && orbit_is_refining(s.orbit) {
+        let rem_ns = orbit_settle_wait_ns(s.orbit, now_ns, viewer_is_progressive(s, rt))
+        if rem_ns == 0u64 { return 0u64 }
+        return std.num.min<u64>((rem_ns + 999_999u64) / 1_000_000u64, VA_POLL_IDLE_MS)
+    }
+    VA_POLL_IDLE_MS
+}
+
+priv fn viewer_film_bin(root: str, target: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !is_film_ident(target) || !is_repo_checkout(root) {
+        fail err(ErrorKind.Io, "film not found: '$target'")
+    }
+    vc_bin_path(root, target)
+}
+
+priv fn viewer_select_item(mut s: ViewerState, mut rt: ViewerRuntime, idx: u64, preserve: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if idx >= s.playlist.len() { return }
+    let it = s.playlist[idx]
+    let root = if it.workdir.len > 0 { it.workdir } else { rt.root_dir }
+    let kind = if it.kind.len > 0 { it.kind.clone() }
+        else if it.target_b.len > 0 { "compare" }
+        else { ipc_detect_kind_in(it.target, root) }
+    s.active_index = idx.to_i64()
+    if idx < s.playlist_scroll { s.playlist_scroll = idx }
+    else if idx >= s.playlist_scroll + VU_PL_MAX_VIS { s.playlist_scroll = idx + 1 - VU_PL_MAX_VIS }
+    s.active_kind = kind.clone()
+    s.playing = false
+    if !preserve {
+        s.frame = it.frame
+        viewer_reset_timeline(mut s)
+        s.orbit = orbit_new()
+        if it.has_orbit {
+            s.orbit.yaw = vo_wrap_deg(it.yaw)
+            s.orbit.elevation = vo_clamp(it.elevation, -ORBIT_ELEV_MAX_DEG, ORBIT_ELEV_MAX_DEG)
+            s.orbit.distance = vo_clamp(if it.distance > 0.0 { it.distance } else { 1.0 }, ORBIT_DIST_MIN, ORBIT_DIST_MAX)
+            s.orbit.lift = it.lift
+        }
+        s.caption = it.caption.clone(); s.subtitle = it.subtitle.clone()
+        s.mode = match parse_mode(it.mode) {
+            .Some(m) => m
+            .None => if kind == "compare" { .Split } else { .Single }
+        }
+        s.split_pos = if it.has_split { it.split_pos } else { 0.5 }
+        s.ann.selected = .None
+    } else {
+        orbit_clear_refine(mut s.orbit)
+        s.orbit.quality = .Settled
+        s.orbit.draft_ema_ms = 0.0
+        s.orbit.draft_fast_streak = 0u32; s.orbit.draft_slow_streak = 0u32
+        s.orbit.camera = OrbitCamera {}
+    }
+    s.part_count = 0; rt.outlined = VIEWER_NO_PART; s.help_open = false
+    s.has_3d = kind == "glb"
+    viewer_reset_worker_meta(mut s)
+    s.build_status = "idle"; s.build_detail = ""
+    worker_stop(mut rt.worker); build_job_cancel(mut rt.build)
+    if kind != "glb" { glb_viewer_clear(mut rt.glb) }
+    rt.loaded_a = ""; rt.loaded_b = ""
+    rt.force_reload = true
+    viewer_mark_dirty(mut rt, true)
+}
+
+priv fn viewer_stage_px(s: ViewerState) -> (u32, u32) {
+    let lay = vu_compute_layout(s)
+    (
+        glb_even_dim(std.num.max<u32>(256u32, lay.stage.w.to_u32())),
+        glb_even_dim(std.num.max<u32>(200u32, lay.stage.h.to_u32())),
+    )
+}
+
+/// What to render this pass: the stage itself for 2D media, or the current orbit stage's capped
+/// size (dynamic Draft 640..=1280 starting at 960, Preview 1440, Refining/Settled up to 1920) for 3D.
+priv fn viewer_render_px(s: ViewerState) -> (u32, u32) {
+    let (sw, sh) = viewer_stage_px(s)
+    if s.has_3d { orbit_render_px(s.orbit, sw, sh) } else { (sw, sh) }
+}
+
+/// The ground guard for the next drag: the worker's exact `min_elev_deg`; free when a current
+/// worker (one that reports its default spp) found no ground; a fixed guard for older builds.
+priv fn viewer_floor_elev(meta: WorkerFrameMeta, film_spp: u32) -> f32 {
+    if !meta.has_3d { -ORBIT_ELEV_MAX_DEG }
+    else if meta.has_min_elev { meta.min_elev }
+    else if film_spp > 0u32 { -ORBIT_ELEV_MAX_DEG } else { ORBIT_FLOOR_FALLBACK_DEG }
+}
+
+priv fn viewer_load_active(mut s: ViewerState, mut rt: ViewerRuntime, mut sh: ui.Window)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    rt.content_dirty = false
+    if s.active_index < 0 || s.active_index.to_u64() >= s.playlist.len() {
+        s.has_img_a = false; s.has_img_b = false; return
+    }
+    let it = s.playlist[s.active_index.to_u64()]
+    let kind = s.active_kind.clone()
+    let (rw0, rh0) = viewer_render_px(s)
+    let rw = rw0; let rh = rh0
+    let err_opt: Option<Error> = try {
+        if kind == "image" || kind == "compare" {
+            s.has_3d = false; s.total_frames = 1
+            if rt.force_reload || rt.loaded_a != it.target {
+                let da = decode_image_rgba(it.target)?
+                rt.img_a = sh.replace_image(rt.img_a, da.rgba.view_of(), da.width.to_u64(), da.height.to_u64())
+                rt.rgba_a = move da.rgba
+                s.img_a_w = da.width
+                s.img_a_h = da.height
+                s.has_img_a = !rt.img_a.is_none()
+                rt.loaded_a = it.target.clone()
+            }
+            if kind == "compare" && it.target_b.len > 0 {
+                if rt.force_reload || rt.loaded_b != it.target_b {
+                    let db = decode_image_rgba(it.target_b)?
+                    rt.img_b = sh.replace_image(rt.img_b, db.rgba.view_of(), db.width.to_u64(), db.height.to_u64())
+                    rt.rgba_b = move db.rgba
+                    s.img_b_w = db.width
+                    s.img_b_h = db.height
+                    s.has_img_b = !rt.img_b.is_none()
+                    rt.loaded_b = it.target_b.clone()
+                }
+            } else { s.has_img_b = false; rt.loaded_b = "" }
+        } else if kind == "glb" {
+            s.has_img_b = false; s.total_frames = 1; s.has_3d = true
+            if rt.force_reload || !rt.glb.loaded || rt.glb.path != it.target {
+                glb_viewer_load(mut rt.glb, it.target)?
+            }
+            let t0 = std.sys.Clock.now()
+            let (gw, gh) = glb_viewer_render(mut rt.glb, rw, rh, s.orbit, mut rt.rgba_a)?
+            let t1 = std.sys.Clock.now()
+            rt.img_a = sh.replace_image(rt.img_a, rt.rgba_a.view_of(), gw.to_u64(), gh.to_u64())
+            let t2 = std.sys.Clock.now()
+            s.img_a_w = gw; s.img_a_h = gh; s.has_img_a = !rt.img_a.is_none()
+            s.boom_radius = rt.glb.boom_radius
+            s.orbit.camera = rt.glb.camera; s.part_count = rt.glb.part_count; rt.outlined = VIEWER_NO_PART
+            orbit_mark_rendered(mut s.orbit, t2)
+            s.perf = ViewerPerf {
+                quality: s.orbit.quality, w: gw, h: gh, render_ms: wc_us_since(t0, t1) / 1000u64, upload_us: wc_us_since(t1, t2)
+            }
+        } else if kind != "film" && kind != "binary" {
+            let msg = if std.sys.Fs.exists(it.target.clone()) ?? false { "unsupported file: '${it.target}'" } else {
+                "file not found: '${it.target}'"
+            }
+            fail err(ErrorKind.Io, msg)
+        } else {
+            s.has_img_b = false
+            let bin = if kind == "film" {
+                viewer_film_bin(if it.workdir.len > 0 { it.workdir } else { rt.root_dir }, it.target)?
+            } else { it.target.clone() }
+            if !(std.sys.Fs.exists(bin) ?? false) {
+                if kind == "film" {
+                    build_job_start(mut rt.build, it.target, it.workdir, rt.ctrl_dir)?
+                    s.build_status = "building"; s.build_detail = it.target.clone()
+                    rt.force_reload = false; rt.state_dirty = true
+                    return
+                }
+                fail err(ErrorKind.Io, "binary not found: '$bin'")
+            }
+            if rt.force_reload || (!rt.worker.active && !rt.worker.use_fallback) || rt.worker.bin_path != bin {
+                let info = worker_open(mut rt.worker, bin, it.workdir, rt.ctrl_dir, rw, rh)?
+                s.worker_title = move info.title; s.fps = info.fps; s.total_frames = info.total_frames
+                s.duration_ns = info.duration_ns; s.has_3d = info.has_3d; s.beats = move info.beats
+                s.worker_fallback = rt.worker.use_fallback; s.film_spp = info.default_spp
+                if s.frame >= s.total_frames && s.total_frames > 0 { s.frame = s.total_frames - 1 }
+                if viewer_is_progressive(s, rt) { orbit_poke_draft(mut s.orbit, std.sys.Clock.now()) }
+                else { orbit_clear_refine(mut s.orbit) }
+                let (nrw, nrh) = viewer_render_px(s)
+                rw = nrw; rh = nrh
+                rt.state_dirty = true
+            }
+            let is_prog = viewer_is_progressive(s, rt)
+            if is_prog && (s.orbit.quality is .Settled || s.orbit.quality is .Preview) {
+                orbit_poke_draft(mut s.orbit, std.sys.Clock.now())
+                let (nrw, nrh) = viewer_render_px(s)
+                rw = nrw; rh = nrh
+            }
+            let was_draft = orbit_is_draft(s.orbit)
+            let is_slice = is_prog && (s.orbit.quality is .Refining)
+            let slice = if is_slice {
+                let .Some(sl) = orbit_next_slice(s.orbit) else {
+                    s.orbit.quality = .Settled
+                    rt.force_reload = false
+                    rt.state_dirty = true
+                    return
+                }
+                sl
+            } else if s.has_3d {
+                let spp = if is_prog && was_draft { ORBIT_DRAFT_SPP } else { orbit_render_spp(s.orbit.quality, s.film_spp) }
+                RenderSlice { spp, accum: .Off }
+            } else {
+                RenderSlice { spp: 0u32, accum: .Off }
+            }
+            slice.controls = rt.worker.controls
+            slice.selected_part = viewer_selected_id(s)
+            let t_rt = std.sys.Clock.now()
+            let meta = worker_render(mut rt.worker, s.frame, s.orbit, slice, rw, rh, mut rt.rgba_a)?
+            if meta.cancelled {
+                // No partial frame was published. The next poll drains the
+                // pending gesture; even if it was a no-op, restart cleanly.
+                orbit_begin_refine(mut s.orbit, s.orbit.target_spp, std.sys.Clock.now())
+                rt.content_dirty = true
+                return
+            }
+            let t_up = std.sys.Clock.now()
+            rt.img_a = sh.replace_image(rt.img_a, rt.rgba_a.view_of(), meta.w.to_u64(), meta.h.to_u64())
+            let t_done = std.sys.Clock.now()
+            let upload_us = wc_us_since(t_up, t_done)
+            let rt_ms = wc_us_since(t_rt, t_done).to_f32() / 1000.0
+            s.img_a_w = meta.w; s.img_a_h = meta.h; s.has_img_a = !rt.img_a.is_none()
+            s.has_3d = meta.has_3d; s.boom_radius = meta.boom_radius
+            rt.outlined = slice.selected_part
+            s.part_count = meta.part_count; s.orbit.camera = meta.camera
+            s.orbit.min_elev = viewer_floor_elev(meta, s.film_spp)
+            if !meta.has_3d {
+                orbit_abort_error(mut s.orbit)
+            } else if is_slice {
+                let long_px = std.num.max<u32>(meta.w, meta.h)
+                if orbit_record_slice(mut s.orbit, slice.accum is .Reset, slice.spp, meta.accum_spp, rt_ms, long_px, t_done) {
+                    rt.content_dirty = true
+                }
+            } else {
+                orbit_mark_rendered(mut s.orbit, t_done)
+            }
+            s.perf = ViewerPerf {
+                quality: s.orbit.quality, w: meta.w, h: meta.h, spp: slice.spp, render_ms: meta.render_ms
+                rpc_us: meta.rpc_us, read_us: meta.read_us, swizzle_us: meta.swizzle_us, upload_us
+            }
+            rt.state_dirty = true
+        }
+        .None
+    } catch { e => .Some(e) }
+    rt.force_reload = false
+    if err_opt is .Some(Error { detail, .. }) {
+        viewer_clear_images(mut s, mut rt)
+        orbit_abort_error(mut s.orbit)
+        rt.content_dirty = false
+        s.build_status = "error"; s.build_detail = detail.clone()
+        viewer_mark_dirty(mut rt, false)
+    } else if s.build_status == "error" || s.build_status == "idle" {
+        s.build_status = "ready"; s.build_detail = ""; rt.state_dirty = true
+    }
+    rt.ui_dirty = true
+}
+
+priv fn viewer_pick_at(mut s: ViewerState, mut rt: ViewerRuntime, lay: ViewerLayout, u: f32, v: f32)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if !s.has_3d { return }
+    let nu = ui.clamp01(u); let nv = ui.clamp01(v)
+    s.ann.selected = if s.active_kind == "glb" {
+        let (pw, ph) = vu_pick_dims(s, lay)
+        glb_viewer_pick(mut rt.glb, nu, nv, pw, ph)
+    } else {
+        try {
+            worker_pick(mut rt.worker, nu, nv, s.img_a_w, s.img_a_h)?
+        } catch {
+            Error { detail, .. } => { s.build_status = "error"; s.build_detail = "Pick failed: $detail"; .None }
+        }
+    }
+    viewer_mark_dirty(mut rt, false)
+}
+
+priv fn viewer_step_item_or_beat(mut s: ViewerState, mut rt: ViewerRuntime, dir: i32)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if s.total_frames > 1 && s.beats.len() > 0 {
+        let fps = Fps(if s.fps > 0u32 { s.fps } else { 60u32 })
+        let cur_t = frame_to_ns(s.frame, fps)
+        let found = false; let best: u64 = 0
+        for i in 0..s.beats.len() { player_beat_pick(s.beats[i].at_ns, cur_t, dir, mut found, mut best) }
+        let target = player_clamp_frame(player_finish_beat(found, best, dir, fps, s.frame), s.total_frames)
+        if target != s.frame {
+            s.frame = target
+            viewer_abort_progressive(mut s, rt, std.sys.Clock.now())
+            viewer_mark_dirty(mut rt, true)
+        }
+        return
+    }
+    if s.playlist.len() == 0 { return }
+    let n = s.playlist.len().to_i64()
+    let cur = if s.active_index < 0 { 0i64 } else { s.active_index }
+    let next = if dir < 0 { if cur > 0 { cur - 1 } else { n - 1 } } else { if cur + 1 < n { cur + 1 } else { 0 } }
+    viewer_select_item(mut s, mut rt, next.to_u64(), false)
+}
+
+priv fn viewer_trigger_reload(mut s: ViewerState, mut rt: ViewerRuntime)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if s.active_index < 0 || s.active_index.to_u64() >= s.playlist.len() { return }
+    let it = s.playlist[s.active_index.to_u64()]
+    if s.active_kind == "film" {
+        let root = if it.workdir.len > 0 { it.workdir } else { rt.root_dir }
+        let res: Option<Error> = try {
+            let _ = viewer_film_bin(root, it.target)?
+            build_job_start(mut rt.build, it.target, it.workdir, rt.ctrl_dir)?
+            .None
+        } catch { e => .Some(e) }
+        if res is .Some(Error { detail, .. }) {
+            s.build_status = "error"; s.build_detail = detail.clone()
+        } else {
+            s.build_status = "building"; s.build_detail = it.target.clone()
+        }
+        viewer_mark_dirty(mut rt, false)
+    } else {
+        viewer_select_item(mut s, mut rt, s.active_index.to_u64(), true)
+    }
+}
+
+priv fn viewer_export_review(mut s: ViewerState, mut rt: ViewerRuntime, now_ns: u64) needs { std.sys.Fs } {
+    let (_, _, title) = vu_active_item_label(s)
+    let fps = Fps(if s.fps > 0u32 { s.fps } else { 60u32 })
+    let t_ns = frame_to_ns(s.frame, fps)
+    let dir = "${vj_trim_slash(rt.ctrl_dir)}/annotations"
+    try {
+        let exp = export_review_files(dir.clone(), if title.len > 0 { title } else { "viewer" }, s.frame, t_ns, s.orbit, mut s.ann)?
+        let js = read_text_file(exp.json_path)?
+        let txt = read_text_file(exp.txt_path)?
+        ipc_write_atomic_text("$dir/latest.txt", txt)?
+        ipc_write_atomic_text("$dir/latest.json", js)?
+        s.ann.toast = ""
+        rt.pending_rev_toast = .Some("Saved ${exp.stem}")
+        rt.pending_rev_png = .Some(move exp.png_path)
+    } catch { Error { detail, .. } => ann_set_toast(mut s.ann, "Export failed: $detail", now_ns) }
+    viewer_mark_dirty(mut rt, false)
+}
+
+priv fn viewer_clear_active(mut s: ViewerState, mut rt: ViewerRuntime)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    s.active_index = -1; s.active_kind = ""; s.playing = false
+    s.frame = 0; viewer_reset_timeline(mut s)
+    s.has_3d = false
+    s.orbit = orbit_new()
+    s.mode = .Single
+    s.split_pos = 0.5
+    s.caption = ""; s.subtitle = ""; s.ann.selected = .None
+    s.has_img_a = false; s.has_img_b = false
+    s.img_a_w = 0u32
+    s.img_a_h = 0u32
+    s.img_b_w = 0u32
+    s.img_b_h = 0u32
+    viewer_reset_worker_meta(mut s)
+    s.build_status = "idle"; s.build_detail = ""
+    worker_stop(mut rt.worker); build_job_cancel(mut rt.build); glb_viewer_clear(mut rt.glb)
+    rt.loaded_a = ""; rt.loaded_b = ""
+    rt.content_dirty = false
+    rt.force_reload = false
+    viewer_mark_dirty(mut rt, false)
+}
+
+priv fn va_poll(mut sh: ui.Window, wait: u64, mut ev_buf: buf<ui.engine.HostEvent>) -> u64 needs { ui.WindowHost, Host } {
+    let ev_sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, VA_EV_BATCH)
+    let n = sh.poll(wait, mut ev_sl)
+    let words: [i32; 4] = [0, 0, 0, 0]
+    while n < VA_EV_BATCH && Host.viewer_mouse(2u32, mut words) != 0u32 {
+        ev_sl[n] = ui.engine.HostEvent { kind: words[0].to_u32(), mods: words[1].to_u32(), a: words[2], b: words[3], t_ns: 0u64 }
+        n += 1
+    }
+    n
+}
+
+/// Entrypoint invoked by `src/cli/viewer.blood`.
+pub fn run_viewer_cli() -> u8
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.ProcSys, ui.WindowHost,
+        Host, TextHost
+    } {
+    run_viewer_cli_args(std.os.args())
+}
+
+/// Entrypoint invoked by `src/cli/bloodshot.blood` with pre-sliced viewer arguments.
+pub fn run_viewer_cli_args(args: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.ProcSys, ui.WindowHost,
+        Host, TextHost
+    } {
+    let env_dir = std.sys.Env.var("BLOODSHOT_VIEWER_DIR") ?? ""
+    let opts = try { parse_viewer_args(args, env_dir)? } catch {
+        Error { detail, .. } => { std.sys.Stdio.eprintln("bloodshot_view: $detail"); return 2u8 }
+    }
+    if opts.show_help { viewer_print_help(); return 0u8 }
+    try { ipc_ensure_dirs(opts.control_dir)? } catch {
+        Error { detail, .. } => { std.sys.Stdio.eprintln("bloodshot_view: $detail"); return 1u8 }
+    }
+    let mode = if opts.headless { ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x } }
+        else { ui.SurfaceMode.Standard { min_w_pt: 480.0, min_h_pt: 320.0 } }
+    let sh = ui.Window.open(opts.width.to_f32(), opts.height.to_f32(), "Bloodshot", ui.tokens.Theme.Dark, mode)
+    if sh.host_handle() == 0 { std.sys.Stdio.eprintln("bloodshot_view: failed to open WindowShell"); return 1u8 }
+    defer sh.close()
+    let empty: [i32; 0] = []
+    if !opts.headless { let _ = Host.viewer_mouse(1u32, mut empty) }
+    defer { if !opts.headless { let _ = Host.viewer_mouse(0u32, mut empty) } }
+
+    let pid = std.sys.Process.pid()
+    let s = ViewerState { win_w: opts.width.to_f32(), win_h: opts.height.to_f32(), catalog: catalog_scan(".") }
+    viewer_apply_search(mut s)
+    let env_spp = va_parse_env_spp(std.sys.Env.var("BLOOD_VIEW_SPP") ?? "")
+    let rt = ViewerRuntime { ctrl_dir: wc_abs_path(opts.control_dir), env_spp }
+    defer { worker_stop(mut rt.worker); build_job_cancel(mut rt.build); glb_viewer_clear(mut rt.glb) }
+
+    if opts.playlist_path.len > 0 {
+        let pl_res: Option<Error> = try {
+            let pl = ipc_load_playlist(opts.playlist_path)?
+            s.playlist_title = move pl.title; s.playlist = move pl.items
+            for item in mut s.playlist { viewer_normalize_item(mut item) }
+            if s.playlist.len() > 0 { viewer_select_item(mut s, mut rt, 0, false) }
+            .None
+        } catch { e => .Some(e) }
+        if pl_res is .Some(Error { detail, .. }) { std.sys.Stdio.eprintln("bloodshot_view: $detail"); return 1u8 }
+    } else if opts.compare_a.len > 0 && opts.compare_b.len > 0 {
+        let it = ViewerItem { kind: "compare", target: opts.compare_a.clone(), target_b: opts.compare_b.clone() }
+        viewer_normalize_item(mut it); s.playlist.push(move it)
+        viewer_select_item(mut s, mut rt, 0, false)
+    } else if opts.open_path.len > 0 {
+        let it = ViewerItem { target: opts.open_path.clone() }
+        viewer_normalize_item(mut it); s.playlist.push(move it)
+        viewer_select_item(mut s, mut rt, 0, false)
+    }
+
+    let slab = ui.engine.Frame.new<ViewerMsg>(128, s.win_w, s.win_h)
+    let scratch = EvalScratch.new()
+    let ov_fb = ui.engine.FrameBuffers.new()
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        VA_EV_BATCH, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let open = true; let ptr = ViewerPointer {}
+    let last_tick = std.sys.Clock.now(); let accum: u64 = 0u64
+
+    while open {
+        let wait = va_poll_wait_ms(s, rt, ptr, std.sys.Clock.now())
+        let n = va_poll(mut sh, wait, mut ev_buf)
+        let now_ev = std.sys.Clock.now()
+
+        let cmds = ipc_poll_cmds(rt.ctrl_dir)
+        for ci in 0..cmds.len() {
+            let raw = cmds[ci]
+            if raw.read_err.len > 0 { let _ = ipc_write_reply(rt.ctrl_dir, raw.id, ipc_reply_err(raw.read_err)); continue }
+            let parsed: Result<ViewerCmd, Error> = try { .Ok(ipc_parse_cmd(raw.id, raw.text)?) } catch { e => .Err(e) }
+            match parsed {
+                .Ok(c) => viewer_handle_cmd(mut s, mut rt, move c, pid, now_ev, mut open)
+                .Err(Error { detail, .. }) => { let _ = ipc_write_reply(rt.ctrl_dir, raw.id, ipc_reply_err(detail)) }
+            }
+        }
+        if !open { break }
+
+        // Drain every queued event before rendering so drags and wheel bursts coalesce into the
+        // newest camera pose instead of replaying a backlog one frame at a time.
+        let drained: u64 = 0
+        while n > 0 && open {
+            for i in 0..n {
+                let e = ev_buf.get(i)
+                if viewer_handle_event(e, now_ev, mut s, mut rt, mut ptr, mut open, mut last_tick) {
+                    let p = std.path.join(vj_trim_slash(rt.ctrl_dir), "still_f${s.frame}.png")
+                    let saved = sh.screenshot(p)
+                    if !saved { std.sys.Stdio.eprintln("bloodshot_view: failed to save screenshot '$p'") }
+                    viewer_set_toast(mut s, pv_still_toast(p, saved), now_ev)
+                    viewer_mark_dirty(mut rt, false)
+                }
+            }
+            drained += n
+            if drained >= VA_DRAIN_MAX { break }
+            n = va_poll(mut sh, 0u64, mut ev_buf)
+        }
+        if !open { break }
+
+        match build_job_poll(mut rt.build) {
+            .Ok { film } => {
+                catalog_refresh_binaries(mut s.catalog, rt.root_dir)
+                s.build_status = "ready"; s.build_detail = ""
+                viewer_set_toast(mut s, "Built $film", std.sys.Clock.now())
+                if s.active_index >= 0 { viewer_select_item(mut s, mut rt, s.active_index.to_u64(), true) }
+            }
+            .Err { detail, .. } => { s.build_status = "error"; s.build_detail = move detail; viewer_mark_dirty(mut rt, false) }
+            .Pending => ()
+        }
+
+        let now = std.sys.Clock.now()
+        if s.playing && s.total_frames > 1 {
+            let step_ns = frame_step_ns(Fps(if s.fps > 0u32 { s.fps } else { 60u32 }))
+            accum += now - last_tick
+            while accum >= step_ns {
+                accum -= step_ns
+                s.frame = if s.frame + 1 < s.total_frames { s.frame + 1 } else { 0 }
+                viewer_abort_progressive(mut s, rt, now)
+                rt.content_dirty = true; rt.state_dirty = true
+            }
+        } else { accum = 0 }
+        last_tick = now
+        if s.has_3d && !s.playing && viewer_tick_orbit(mut s, rt, now, viewer_holding_orbit(ptr)) { viewer_mark_dirty(mut rt, true) }
+        if ann_tick_toast(mut s.ann, now) { rt.ui_dirty = true }
+        if s.toast.len > 0 && now >= s.toast_until_ns { s.toast = ""; viewer_mark_dirty(mut rt, false) }
+
+        // Exclude shader compilation and shell resizes from steady drag timings.
+        let previous_w = if s.perf.quality is .Draft { s.perf.w } else { 0u32 }
+        let rendered = rt.content_dirty
+        if rendered { viewer_load_active(mut s, mut rt, mut sh) }
+        if rt.ui_dirty {
+            viewer_refresh_selection(s, mut rt, mut sh) catch {
+                Error { detail, .. } => viewer_set_toast(mut s, "Selection: $detail", now)
+            }
+        }
+        if rt.ui_dirty || rt.pending_shot_id.is_some() || rt.pending_rev_png.is_some() {
+            let media = ViewerMedia { img_a: rt.img_a, img_b: rt.img_b }
+            let cam: Option<PickCamera> = if s.active_kind == "glb" { rt.glb.last_cam } else { .None }
+            viewer_encode_frame(s, media, cam, mut sh, mut slab, mut scratch, mut ov_fb)
+            let fk = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+            if opts.headless { let _ = sh.flush_offscreen(slab.v.decl.bytes.view_of(), fk, false) }
+            else { let _ = sh.flush(slab.v.decl.bytes.view_of(), fk, s.playing) }
+            // Include the UI composite and presentation in feedback. A fast
+            // worker can still miss a frame on a large or busy display.
+            if rendered && previous_w == s.perf.w && s.has_3d && orbit_is_draft(s.orbit) {
+                let ms = wc_us_since(now_ev, std.sys.Clock.now()).to_f32() / 1000.0
+                let _ = orbit_record_draft_ms(mut s.orbit, ms)
+            }
+            rt.ui_dirty = false
+            let sid_opt = move rt.pending_shot_id; rt.pending_shot_id = .None
+            let sp_opt = move rt.pending_shot_path; rt.pending_shot_path = .None
+            if sid_opt is .Some(sid) {
+                let sp = match sp_opt { .Some(v) => v, .None => "" }
+                let saved = sh.screenshot(sp)
+                let _ = ipc_write_reply(
+                    rt.ctrl_dir, sid,
+                    if saved { ipc_reply_ok("\"path\":${std.json.encode(sp)}") } else { ipc_reply_err("failed to save screenshot '$sp'") },
+                )
+            }
+            let rp_opt = move rt.pending_rev_png; rt.pending_rev_png = .None
+            let rm_opt = move rt.pending_rev_toast; rt.pending_rev_toast = .None
+            if rp_opt is .Some(rp) {
+                let saved = sh.screenshot(rp)
+                let msg = match rm_opt { .Some(v) => v, .None => "Saved review" }
+                ann_set_toast(mut s.ann, if saved { move msg } else { "$msg (png failed)" }, std.sys.Clock.now())
+                rt.ui_dirty = true
+            }
+        }
+        if rt.state_dirty { let _ = ipc_write_state(rt.ctrl_dir, viewer_state_json(s, pid)); rt.state_dirty = false }
+    }
+    let _ = ipc_write_state(rt.ctrl_dir, viewer_state_json(s, pid))
+    0u8
+}

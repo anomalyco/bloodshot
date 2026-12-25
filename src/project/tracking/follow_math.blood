@@ -1,0 +1,626 @@
+/// Geometry, sampling maths, keyframe reduction, and CLI parsing for `follow`.
+namespace bloodshot
+
+priv const PROJ_FLW_TOL: f64 = 0.12
+
+/// One 2D point used by the follow planner.
+@derive(Copy)
+pub struct ProjFlwPt { pub x: f64, pub y: f64 }
+/// One keyed camera offset at an absolute or local frame.
+@derive(Copy)
+pub struct ProjFlwKey { pub at: i64, pub x: f64, pub y: f64 }
+/// One sampled material point plus its holding evidence.
+@derive(Copy)
+pub struct ProjFlwTracked { pub x: f64, pub y: f64, pub held: bool }
+/// Packed transform curves for one ancestor or clip layer.
+pub struct ProjFlwCurveLayer { pub curves: PJson, pub start: i64 }
+/// One `sample_points` result: point (if any), tracking clock text and observation.
+pub struct ProjFlwSample { pub point: Option<(f64, f64)>, pub clock: str, pub obs: PJson }
+/// Parsed `follow` CLI arguments.
+pub struct ProjFlwArgs {
+    pub clips: Vec<str>
+    pub plates: Vec<str>
+    pub track: Option<str>
+    pub cover: bool
+    pub inside: Option<str>
+    pub zoom: Option<f64>
+    pub uv: [f64; 2]
+    pub point: Option<[f64; 2]>
+    pub target: [f64; 2]
+    pub auto_target: bool
+    pub smooth: i64
+    pub group: str
+    pub replace: bool
+    pub emit_ops: bool
+}
+
+/// Min/max keeping the first argument when equal (including signed zero).
+priv fn proj_flw_py_min(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+priv fn proj_flw_py_max(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+priv fn proj_flw_round_nd(x: f64, nd: u8) -> f64 { proj_lm_round_nd(x, nd) }
+priv fn proj_flw_round4(x: f64) -> f64 { proj_flw_round_nd(x, 4u8) }
+priv fn proj_flw_round6(x: f64) -> f64 { proj_flw_round_nd(x, 6u8) }
+
+/// Unit in the last place (ULP) for finite doubles (positive margins call it).
+priv fn proj_flw_ulp(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if std.f64.is_infinite(x) { return std.f64.INFINITY }
+    let bits = x.to_bits()
+    let mag = bits & 0x7fff_ffff_ffff_ffffu64
+    if mag == 0u64 { return std.f64.from_bits(1u64) }
+    let exp_raw = ((mag >> 52u64) & 0x7ffu64).to_i64()
+    if exp_raw == 0i64 { return std.f64.from_bits(1u64) }
+    if exp_raw == 0x7ffi64 { return std.f64.INFINITY }
+    if exp_raw < 53i64 { return std.f64.from_bits(1u64 << (exp_raw - 1i64).to_u64()) }
+    std.f64.from_bits(((exp_raw - 52i64).to_u64()) << 52u64)
+}
+
+/// Grow linear segments while every omitted sample stays within 0.12.
+priv fn proj_flw_keyframes1(values: [f64]) -> Vec<u64> {
+    let keep: Vec<u64> = [0u64]
+    let n = values.len().to_i64()
+    while keep[keep.len() - 1u64].to_i64() < n - 1i64 {
+        let i = keep[keep.len() - 1u64].to_i64()
+        let end = i + 1i64
+        let lim = i + 33i64
+        let top = if lim < n { lim } else { n }
+        let j = i + 2i64
+        while j < top {
+            let step = (values[j.to_u64()] - values[i.to_u64()]) / (j - i).to_f64()
+            let ok = true
+            let k = i + 1i64
+            while k < j {
+                let miss = values[k.to_u64()] - values[i.to_u64()] - step * (k - i).to_f64()
+                if std.f64.abs(miss) > PROJ_FLW_TOL {
+                    ok = false
+                    break
+                }
+                k += 1i64
+            }
+            if !ok { break }
+            end = j
+            j += 1i64
+        }
+        keep.push(end.to_u64())
+    }
+    keep
+}
+
+/// Complex variant of `_keyframes` for camera offsets.
+priv fn proj_flw_keyframes_pts(values: [ProjFlwPt]) -> Vec<u64> {
+    let keep: Vec<u64> = [0u64]
+    let n = values.len().to_i64()
+    while keep[keep.len() - 1u64].to_i64() < n - 1i64 {
+        let i = keep[keep.len() - 1u64].to_i64()
+        let end = i + 1i64
+        let lim = i + 33i64
+        let top = if lim < n { lim } else { n }
+        let j = i + 2i64
+        while j < top {
+            let den = (j - i).to_f64()
+            let step_x = (values[j.to_u64()].x - values[i.to_u64()].x) / den
+            let step_y = (values[j.to_u64()].y - values[i.to_u64()].y) / den
+            let ok = true
+            let k = i + 1i64
+            while k < j {
+                let f = (k - i).to_f64()
+                let rx = values[k.to_u64()].x - values[i.to_u64()].x - step_x * f
+                let ry = values[k.to_u64()].y - values[i.to_u64()].y - step_y * f
+                if std.f64.hypot(rx, ry) > PROJ_FLW_TOL {
+                    ok = false
+                    break
+                }
+                k += 1i64
+            }
+            if !ok { break }
+            end = j
+            j += 1i64
+        }
+        keep.push(end.to_u64())
+    }
+    keep
+}
+
+priv fn proj_flw_rmul(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_mul(a, b)? } catch { RationalError { .. } => fail proj_failed("track clock overflow") }
+}
+priv fn proj_flw_rdiv(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_div(a, b)? } catch { RationalError { .. } => fail proj_failed("track clock overflow") }
+}
+priv fn proj_flw_radd(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_add(a, b)? } catch { RationalError { .. } => fail proj_failed("track clock overflow") }
+}
+priv fn proj_flw_rnew(n: i64, d: i64) -> Rational fails { ProjError } {
+    try { rat_new(n, d)? } catch { RationalError { .. } => fail proj_failed("track clock overflow") }
+}
+priv fn proj_flw_rsplit(binding: PJson, num_key: str, den_key: str) -> Rational fails { ProjError } {
+    let num = pjson_get_i64(binding, num_key) ?? 0i64
+    let den = pjson_get_i64(binding, den_key) ?? 1i64
+    proj_flw_rnew(num, den)?
+}
+
+priv fn proj_flw_doc_size(doc: PJson) -> [i64; 2] {
+    let sv = pjson_get(doc, "size") ?? PJson.Null
+    if sv is .Arr(items) && items.len() >= 2u64 {
+        return [pjson_as_i64(items[0]) ?? 0i64, pjson_as_i64(items[1]) ?? 0i64]
+    }
+    [0i64, 0i64]
+}
+
+priv fn proj_flw_xy(v: PJson) -> (f64, f64) {
+    if v is .Arr(items) && items.len() >= 2u64 {
+        return (pjson_as_f64(items[0]) ?? 0.0f64, pjson_as_f64(items[1]) ?? 0.0f64)
+    }
+    (0.0f64, 0.0f64)
+}
+
+/// Invert the perspective divide in the TL-to-BR triangles for one material point.
+priv fn proj_flw_point(vertices: PJson, cols: i64, rows: i64, uv: PJson, mesh: bool)
+    -> (f64, f64) fails { ProjError } {
+    let .Arr(items) = vertices else { fail proj_problem("invalid", "clip", "degenerate outer corners") }
+    let n = items.len().to_i64()
+    if cols < 2i64 || rows < 2i64 { fail proj_problem("invalid", "clip", "degenerate outer corners") }
+    let tl_idx = 0i64
+    let tr_idx = cols - 1i64
+    let br_idx = n - 1i64
+    let bl_idx = n - cols
+    let tl = proj_flw_xy(items[tl_idx.to_u64()])
+    let tr = proj_flw_xy(items[tr_idx.to_u64()])
+    let br = proj_flw_xy(items[br_idx.to_u64()])
+    let bl = proj_flw_xy(items[bl_idx.to_u64()])
+    let dx_x = tr.0 - br.0
+    let dx_y = tr.1 - br.1
+    let dy_x = bl.0 - br.0
+    let dy_y = bl.1 - br.1
+    let r_x = tl.0 - tr.0 - bl.0 + br.0
+    let r_y = tl.1 - tr.1 - bl.1 + br.1
+    let det = dx_x * dy_y - dx_y * dy_x
+    proj_require(det != 0.0, "clip", "degenerate outer corners")?
+    let a = (r_x * dy_y - r_y * dy_x) / det
+    let b = (dx_x * r_y - dx_y * r_x) / det
+    let uvxy = proj_flw_xy(uv)
+    let x = uvxy.0 * (cols - 1i64).to_f64()
+    let y = uvxy.1 * (rows - 1i64).to_f64()
+    let i0 = std.f64.trunc(x).to_i64()
+    let j0 = std.f64.trunc(y).to_i64()
+    let i_max = cols - 2i64
+    let j_max = rows - 2i64
+    let ii = if i0 < i_max { i0 } else { i_max }
+    let jj = if j0 < j_max { j0 } else { j_max }
+    let u0 = x - ii.to_f64()
+    let v0 = y - jj.to_f64()
+    let w_max = 1.0f64 - std.f64.max(u0, v0)
+    let w_min = std.f64.min(u0, v0)
+    let w_abs = std.f64.abs(u0 - v0)
+    let cola: [i64; 3] = [ii, ii + 1i64, ii + (if u0 > v0 { 1i64 } else { 0i64 })]
+    let rowa: [i64; 3] = [jj, jj + 1i64, jj + (if u0 <= v0 { 1i64 } else { 0i64 })]
+    let wa: [f64; 3] = [w_max, w_min, w_abs]
+    let value_x = 0.0f64
+    let value_y = 0.0f64
+    let total = 0.0f64
+    for k in 0..3u64 {
+        let col = cola[k]
+        let row = rowa[k]
+        let w = wa[k]
+        let weight = w * (1.0f64 + a * col.to_f64() / (cols - 1i64).to_f64()
+            + b * row.to_f64() / (rows - 1i64).to_f64())
+        let xyv = proj_flw_xy(items[(row * cols + col).to_u64()])
+        let px = xyv.0
+        let py = xyv.1
+        if mesh {
+            let sx = std.f64.floor(px * 256.0f64 + 0.5f64) / 256.0f64 + 0.5f64
+            let sy = std.f64.floor(py * 256.0f64 + 0.5f64) / 256.0f64 + 0.5f64
+            value_x += weight * sx
+            value_y += weight * sy
+        } else {
+            value_x += weight * px
+            value_y += weight * py
+        }
+        total += weight
+    }
+    proj_require(total > 0.0, "clip", "material point crosses the projective horizon")?
+    (value_x / total, value_y / total)
+}
+
+/// Stable root-first group chain for a clip, matching `groups.ancestor_chain`.
+priv fn proj_flw_chain(doc: PJson, clip: PJson) -> Vec<str> fails { ProjError } {
+    let parent_v = pjson_get(clip, "parent") ?? PJson.Null
+    if pjson_is_null(parent_v) { return [] }
+    let groups_v = pjson_get(doc, "groups") ?? PJson.Obj([])
+    let .Obj(entries) = groups_v else {
+        fail proj_problem("invalid", "groups", "expected a map of group IDs to groups")
+    }
+    proj_require(entries.len() <= 4096u64, "groups", "expected at most 4096 groups")?
+    let start = proj_identifier(parent_v, "clip.parent")?
+    let chain = proj_group_chain(entries.view_of(), start, "clip.parent", Map.new<str, u64>())?
+    proj_require(chain.len() <= 64u64, "clip.parent", "expected at most 64 ancestors")?
+    chain
+}
+
+priv fn proj_flw_channels(curves: PJson, frame: f64) -> ProjPoseChannels {
+    let c = ProjPoseChannels { tx: 0.0, ty: 0.0, scale_x: 1.0, scale_y: 1.0,
+        rotation: 0.0, opacity: 1.0, anchor_x: 0.0, anchor_y: 0.0 }
+    if curves is .Arr(items) {
+        for i in 0..items.len() {
+            let cur = items[i]
+            let name = pjson_get_str(cur, "name") ?? ""
+            let keys = pjson_get(cur, "keys") ?? PJson.Null
+            let v = proj_pose_sample_f32(keys, frame)
+            if name == "tx" { c.tx = v }
+            else if name == "ty" { c.ty = v }
+            else if name == "scale_x" { c.scale_x = v }
+            else if name == "scale_y" { c.scale_y = v }
+            else if name == "rotation" { c.rotation = v }
+            else if name == "opacity" { c.opacity = v }
+            else if name == "anchor_x" { c.anchor_x = v }
+            else if name == "anchor_y" { c.anchor_y = v }
+        }
+    }
+    c
+}
+
+priv fn proj_flw_layer_affine(layers: [ProjFlwCurveLayer], frame: i64) -> [f64; 6] fails { ProjError } {
+    let affine = proj_pose_identity()
+    for i in 0..layers.len() {
+        let local = (frame - layers[i].start).to_f64()
+        let ch = proj_flw_channels(layers[i].curves, local)
+        affine = proj_pose_child(affine, ch)?
+    }
+    affine
+}
+
+/// Sample one pinned material point on any sequence of project frames.
+priv fn proj_flw_sample_points_opts(doc: PJson, clip: PJson, binding: PJson, uv: [f64; 2],
+    frames: [i64], skip_group: Option<str>) -> Vec<ProjFlwSample> needs { std.sys.Fs } fails { ProjError } {
+    let bind = pjson_clone(binding)
+    let mesh_v = pjson_get(bind, "mesh") ?? PJson.Null
+    let mesh = pjson_truthy(mesh_v)
+    let track = PJson.Null
+    let active_bind = pjson_clone(bind)
+    if !mesh {
+        let tpath = pjson_get_str(bind, "path") ?? ""
+        track = proj_pin_read_track(tpath)?
+        if !pjson_has(bind, "surface") && !pjson_has(bind, "clone_patch") {
+            let roi = pjson_get(track, "roi") ?? PJson.Null
+            let x = pjson_get_i64(roi, "x") ?? 0i64
+            let y = pjson_get_i64(roi, "y") ?? 0i64
+            let rw = pjson_get_i64(roi, "w") ?? 0i64
+            let rh = pjson_get_i64(roi, "h") ?? 0i64
+            let r = x + rw
+            let b = y + rh
+            let corners = PJson.Arr([PJson.Int(x), PJson.Int(y), PJson.Int(r), PJson.Int(y),
+                PJson.Int(r), PJson.Int(b), PJson.Int(x), PJson.Int(b)])
+            let surf: Vec<PJsonEntry> = []
+            pjson_obj_push(mut surf, "corners", move corners)
+            pjson_obj_push(mut surf, "offsets", PJson.Arr([]))
+            active_bind = pjson_with_field(pjson_clone(bind), "surface", PJson.Obj(move surf))
+        }
+    }
+    let size = proj_flw_doc_size(doc)
+    let canvas_rect: [f64; 4] = [0.0, 0.0, size[0].to_f64(), size[1].to_f64()]
+    let chain = proj_flw_chain(doc, clip)?
+    let groups = pjson_get(doc, "groups") ?? PJson.Obj([])
+    let layers: Vec<ProjFlwCurveLayer> = []
+    let skip_s: str = match skip_group { .Some(sg) => sg, .None => "" }
+    for ci in 0..chain.len() {
+        let gname = chain[ci]
+        if gname.len() > 0u64 && gname == skip_s { continue }
+        let group = pjson_get(groups, gname) ?? PJson.Obj([])
+        if pjson_get(group, "transform") is .Some(tv) {
+            if pjson_truthy(tv) {
+                let curves = proj_pack_transform_json(tv, "transform", canvas_rect,
+                    pjson_get_i64(clip, "duration") ?? 1i64)?
+                layers.push(ProjFlwCurveLayer { curves: move curves, start: 0i64 })
+            }
+        }
+    }
+    if pjson_get(clip, "transform") is .Some(ctv) {
+        if pjson_truthy(ctv) {
+            let rect = proj_clip_rect(clip, size[0], size[1])
+            let curves = proj_pack_transform_json(ctv, "transform", rect, pjson_get_i64(clip, "duration") ?? 1i64)?
+            layers.push(ProjFlwCurveLayer { curves: move curves, start: pjson_get_i64(clip, "at") ?? 0i64 })
+        }
+    }
+    let doc_rate = proj_rate_of(doc)?
+    let rate_r = proj_flw_rsplit(bind, "rate_num", "rate_den")?
+    let step = proj_flw_rdiv(rate_r, doc_rate)?
+    let first = proj_flw_rsplit(bind, "in_num", "in_den")?
+    let clip_at = pjson_get_i64(clip, "at") ?? 0i64
+    let min_conf = pjson_as_f64(pjson_get(bind, "min_confidence") ?? PJson.Int(0)) ?? 0.0f64
+    let loss_s = pjson_get_str(bind, "loss") ?? "hold"
+    let cloth_opt: Option<PJson> = if pjson_has(bind, "cloth") {
+        .Some(pjson_get(bind, "cloth") ?? PJson.Null)
+    } else { .None }
+    let uv_pj = PJson.Arr([PJson.Float(uv[0]), PJson.Float(uv[1])])
+    let out: Vec<ProjFlwSample> = []
+    for fi in 0..frames.len() {
+        let t = frames[fi]
+        let i = t - clip_at
+        let clock_f = 0.0f64
+        let clock_s = ""
+        if pjson_has(bind, "pictures") {
+            let pics = pjson_get(bind, "pictures") ?? PJson.Null
+            let val: Option<PJson> = if pics is .Arr(items) {
+                if i >= 0i64 && i.to_u64() < items.len() { .Some(pjson_clone(items[i.to_u64()])) } else { .None }
+            } else if pjson_is_obj(pics) {
+                pjson_get(pics, "$i")
+            } else { .None }
+            let .Some(pv) = val else { fail proj_failed("missing picture ordinal for frame $i") }
+            let n = pjson_as_i64(pv) ?? 0i64
+            clock_f = n.to_f64()
+            clock_s = "$n"
+        } else {
+            let clock_r = proj_flw_radd(first, proj_flw_rmul(step, rat_from_i64(i))?)?
+            clock_f = rat_to_f64(clock_r)
+            clock_s = rat_to_str(clock_r)
+        }
+        let obs = PJson.Null
+        let vertices = PJson.Null
+        let cols = 2i64
+        let rows = 2i64
+        if mesh {
+            let mesh_obs = proj_srf_sample(mesh_v, clock_f, loss_s, min_conf,
+                .Some(pjson_clone(uv_pj)), cloth_opt)?
+            obs = move mesh_obs
+            vertices = pjson_get(obs, "vertices") ?? PJson.Null
+            cols = pjson_get_i64(obs, "cols") ?? 2i64
+            rows = pjson_get_i64(obs, "rows") ?? 2i64
+        } else {
+            let pin_obs = proj_pin_sample_surface(active_bind, clock_f, .Some(pjson_clone(track)))?
+            obs = move pin_obs
+            let corners = pjson_get(obs, "corners") ?? PJson.Null
+            if pjson_truthy(corners) && corners is .Arr(citems) && citems.len() == 4u64 {
+                vertices = PJson.Arr([pjson_clone(citems[0]), pjson_clone(citems[1]),
+                    pjson_clone(citems[3]), pjson_clone(citems[2])])
+            }
+        }
+        if !pjson_truthy(vertices) {
+            out.push(ProjFlwSample { point: .None, clock: move clock_s, obs: move obs })
+            continue
+        }
+        let point_xy: Option<(f64, f64)> = .None
+        if pjson_has(obs, "depths") {
+            let mesh_uv_v = pjson_get(obs, "mesh_uv") ?? pjson_clone(uv_pj)
+            let depths = pjson_get(obs, "depths") ?? PJson.Null
+            let vis = proj_srf_sheet_visibility(vertices, depths, cols, rows, mesh_uv_v)
+            if vis is .Some(pair) {
+                point_xy = .Some(pair)
+            } else {
+                obs = pjson_with_field(obs, "reason", PJson.Str("occluded"))
+                out.push(ProjFlwSample { point: .None, clock: move clock_s, obs: move obs })
+                continue
+            }
+        } else {
+            let mesh_uv_v = pjson_get(obs, "mesh_uv") ?? pjson_clone(uv_pj)
+            point_xy = .Some(proj_flw_point(vertices, cols, rows, mesh_uv_v, mesh)?)
+        }
+        let pp = match point_xy {
+            .Some(pair) => pair,
+            .None => {
+                out.push(ProjFlwSample { point: .None, clock: move clock_s, obs: move obs })
+                continue
+            }
+        }
+        let affine = proj_flw_layer_affine(layers.view_of(), t)?
+        let sx = affine[0] * pp.0 + affine[1] * pp.1 + affine[2]
+        let sy = affine[3] * pp.0 + affine[4] * pp.1 + affine[5]
+        out.push(ProjFlwSample { point: .Some((sx, sy)), clock: move clock_s, obs: move obs })
+    }
+    out
+}
+
+/// Public `follow.sample_points`: no skipped group.
+priv fn proj_flw_sample_points(doc: PJson, clip: PJson, binding: PJson, uv: [f64; 2], frames: [i64])
+    -> Vec<ProjFlwSample> needs { std.sys.Fs } fails { ProjError } {
+    proj_flw_sample_points_opts(doc, clip, binding, uv, frames, .None)?
+}
+
+priv fn proj_flw_errors(errors: [f64], start: i64) -> PJson {
+    let n = errors.len()
+    let sum = 0.0f64
+    let peak = errors[0]
+    for i in 0..n {
+        sum += errors[i]
+        if errors[i] > peak { peak = errors[i] }
+    }
+    let worst_idx = 0u64
+    for i in 0..n {
+        if errors[i] == peak {
+            worst_idx = i
+            break
+        }
+    }
+    let sorted: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { sorted.push(errors[i]) }
+    sorted.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let ceil_idx = std.f64.ceil(0.95f64 * n.to_f64()).to_i64() - 1i64
+    let p95_idx = if ceil_idx < 0i64 { 0u64 } else if ceil_idx.to_u64() >= n { n - 1u64 } else { ceil_idx.to_u64() }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "mean", PJson.Float(proj_flw_round4(sum / n.to_f64())))
+    pjson_obj_push(mut out, "p95", PJson.Float(proj_flw_round4(sorted[p95_idx])))
+    pjson_obj_push(mut out, "max", PJson.Float(proj_flw_round4(peak)))
+    pjson_obj_push(mut out, "worst_frame", PJson.Int(start + worst_idx.to_i64()))
+    PJson.Obj(move out)
+}
+
+priv fn proj_flw_registration(props: PJson, size: [i64; 2], start: i64, points: [ProjFlwPt],
+    target_x: f64, target_y: f64) -> PJson fails { ProjError } {
+    let rect: [f64; 4] = [0.0f64, 0.0f64, size[0].to_f64(), size[1].to_f64()]
+    let curves = proj_pack_transform_json(props, "transform", rect, points.len().to_i64())?
+    let errors: Vec<f64> = []
+    for i in 0..points.len() {
+        let t = start + i.to_i64()
+        let ch = proj_flw_channels(curves, t.to_f64())
+        let affine = proj_pose_child(proj_pose_identity(), ch)?
+        let pt = points[i]
+        let sx = affine[0] * pt.x + affine[1] * pt.y + affine[2]
+        let sy = affine[3] * pt.x + affine[4] * pt.y + affine[5]
+        errors.push(std.f64.hypot(sx - target_x, sy - target_y))
+    }
+    proj_flw_errors(errors.view_of(), start)
+}
+
+priv fn proj_flw_subject(doc: PJson, clip: PJson, binding: PJson, uv: [f64; 2],
+    frames: [i64], skip: Option<str>) -> Vec<ProjFlwTracked> needs { std.sys.Fs } fails { ProjError } {
+    let samples = proj_flw_sample_points_opts(doc, clip, binding, uv, frames, skip)?
+    let cid = pjson_get_str(clip, "id") ?? ""
+    let out: Vec<ProjFlwTracked> = []
+    for i in 0..samples.len() {
+        let s = samples[i]
+        let t = frames[i]
+        if s.point is .Some(pair) {
+            let held = pjson_get_bool(s.obs, "held", false)
+            out.push(ProjFlwTracked { x: pair.0, y: pair.1, held: held })
+        } else {
+            let reason = pjson_get(s.obs, "reason") ?? PJson.Null
+            let p1 = proj_problem("no_pose", "clip", "$cid has no pose at f$t")
+            let p2 = proj_problem_with(move p1, "frame", PJson.Int(t))
+            let p3 = proj_problem_with(move p2, "track_frame", PJson.Str(s.clock.clone()))
+            fail proj_problem_with(move p3, "reason", move reason)
+        }
+    }
+    out
+}
+
+priv fn proj_flw_is_camera(group: PJson) -> bool {
+    let .Obj(entries) = group else { return false }
+    let shutter_v = pjson_get(group, "shutter") ?? PJson.Null
+    let shutter_ok = match shutter_v {
+        .Bool(b) => !b
+        _ => false
+    }
+    if !shutter_ok { return false }
+    if pjson_truthy(pjson_get(group, "parent") ?? PJson.Null) { return false }
+    for i in 0..entries.len() {
+        let k = entries[i].key
+        if k != "isolate" && k != "transform" && k != "shutter" { return false }
+    }
+    let transform_v = pjson_get(group, "transform") ?? PJson.Obj([])
+    let .Obj(tentries) = transform_v else { return false }
+    if tentries.len() != 4u64 { return false }
+    let has_tx = pjson_find(tentries.view_of(), "tx").is_some()
+    let has_ty = pjson_find(tentries.view_of(), "ty").is_some()
+    let has_sx = pjson_find(tentries.view_of(), "scale_x").is_some()
+    let has_sy = pjson_find(tentries.view_of(), "scale_y").is_some()
+    if !(has_tx && has_ty && has_sx && has_sy) { return false }
+    let sx = pjson_get(transform_v, "scale_x") ?? PJson.Null
+    let sy = pjson_get(transform_v, "scale_y") ?? PJson.Null
+    if !(pjson_is_num(sx) || sx is .Bool(_)) { return false }
+    if !pjson_eq_py(sx, sy) { return false }
+    let tx = pjson_get(transform_v, "tx") ?? PJson.Null
+    let ty = pjson_get(transform_v, "ty") ?? PJson.Null
+    pjson_is_arr(tx) && pjson_is_arr(ty)
+}
+
+
+priv fn proj_flw_take_val(args: [str], mut i: u64, flag: str) -> str fails { ProjError } {
+    let a = args[i]
+    let p = "$flag="
+    if a.starts_with(p) { return a[p.len()..a.len()].clone() }
+    if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") { fail proj_delegate("expected one argument for $flag") }
+    i += 1u64
+    args[i].clone()
+}
+
+priv fn proj_flw_take2(args: [str], i: u64, flag: str) -> [f64; 2] fails { ProjError } {
+    if i + 2u64 >= args.len() { fail proj_delegate("expected 2 values for $flag") }
+    let a = args[i + 1u64]
+    let b = args[i + 2u64]
+    if a.starts_with("--") || b.starts_with("--") { fail proj_delegate("expected 2 values for $flag") }
+    [proj_cam_parse_f64_arg(a, flag)?, proj_cam_parse_f64_arg(b, flag)?]
+}
+
+/// Parse `follow` arguments (an optional leading verb and positional path are ignored).
+priv fn proj_flw_parse_args(args: [str]) -> ProjFlwArgs fails { ProjError } {
+    let clips: Vec<str> = []
+    let plates: Vec<str> = []
+    let track: Option<str> = .None
+    let cover = false
+    let inside: Option<str> = .None
+    let zoom: Option<f64> = .None
+    let uv: [f64; 2] = [0.5f64, 0.5f64]
+    let saw_uv = false
+    let point: Option<[f64; 2]> = .None
+    let target: [f64; 2] = [0.5f64, 0.5f64]
+    let saw_target = false
+    let auto_target = false
+    let smooth = 0i64
+    let group = "camera"
+    let replace = false
+    let emit_ops = false
+    let i: u64 = if args.len() > 0u64 && args[0] == "follow" { 1u64 } else { 0u64 }
+    let seen_pos = false
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+            continue
+        } else if a == "--clip" || a.starts_with("--clip=") {
+            clips.push(proj_flw_take_val(args, mut i, "--clip")?)
+        } else if a == "--plate" || a.starts_with("--plate=") {
+            plates.push(proj_flw_take_val(args, mut i, "--plate")?)
+        } else if a == "--track" || a.starts_with("--track=") {
+            track = .Some(proj_flw_take_val(args, mut i, "--track")?)
+        } else if a == "--cover" {
+            cover = true
+        } else if a == "--inside" || a.starts_with("--inside=") {
+            inside = .Some(proj_flw_take_val(args, mut i, "--inside")?)
+        } else if a == "--zoom" || a.starts_with("--zoom=") {
+            let v = proj_flw_take_val(args, mut i, "--zoom")?
+            zoom = .Some(proj_cam_parse_f64_arg(v, "--zoom")?)
+        } else if a == "--uv" {
+            uv = proj_flw_take2(args, i, "--uv")?
+            saw_uv = true
+            i += 2u64
+        } else if a.starts_with("--uv=") {
+            fail proj_delegate("--uv expects 2 values")
+        } else if a == "--point" {
+            point = .Some(proj_flw_take2(args, i, "--point")?)
+            i += 2u64
+        } else if a.starts_with("--point=") {
+            fail proj_delegate("--point expects 2 values")
+        } else if a == "--target" {
+            target = proj_flw_take2(args, i, "--target")?
+            saw_target = true
+            i += 2u64
+        } else if a.starts_with("--target=") {
+            fail proj_delegate("--target expects 2 values")
+        } else if a == "--auto-target" {
+            auto_target = true
+        } else if a == "--smooth" || a.starts_with("--smooth=") {
+            let v = proj_flw_take_val(args, mut i, "--smooth")?
+            smooth = proj_parse_i64_arg(v, "--smooth")?
+        } else if a == "--group" || a.starts_with("--group=") {
+            group = proj_flw_take_val(args, mut i, "--group")?
+        } else if a == "--replace" {
+            replace = true
+        } else if a == "--emit-ops" {
+            emit_ops = true
+        } else if a.starts_with("-") {
+            fail proj_delegate("flag $a")
+        } else {
+            if seen_pos { fail proj_delegate("unexpected argument $a") }
+            seen_pos = true
+        }
+        i += 1u64
+    }
+    if clips.len() > 0u64 && plates.len() > 0u64 {
+        fail proj_delegate("argument --plate: not allowed with argument --clip")
+    }
+    if clips.len() == 0u64 && plates.len() == 0u64 {
+        fail proj_delegate("the following arguments are required: --clip/--plate")
+    }
+    if point.is_some() && saw_uv {
+        fail proj_delegate("argument --point: not allowed with argument --uv")
+    }
+    if auto_target && saw_target {
+        fail proj_delegate("argument --auto-target: not allowed with argument --target")
+    }
+    ProjFlwArgs { clips: move clips, plates: move plates, track: move track, cover: cover,
+        inside: move inside, zoom: zoom, uv: uv, point: point, target: target,
+        auto_target: auto_target, smooth: smooth, group: move group, replace: replace,
+        emit_ops: emit_ops }
+}

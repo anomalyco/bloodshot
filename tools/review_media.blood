@@ -1,0 +1,453 @@
+/// Split-screen `lab`, image/frame `diff`, and video/audio window decoding for `tools.review`.
+namespace tools.review
+
+// ── lab ────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn video_span(path: str) -> (Rat, Rat) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let .Some(v) = stream(path, "V:0")? else { fail err("missing video or unknown video duration: $path") }
+    let dur = j_i64(v, "duration_ts") ?? 0
+    if dur <= 0 { fail err("missing video or unknown video duration: $path") }
+    let tick = rat_parse(j_str(v, "time_base") ?? "0/1")?
+    (r_mul(r_int(j_i64(v, "start_pts") ?? 0), tick), r_mul(r_int(dur), tick))
+}
+
+priv struct LabSpec { a: str, b: str, dest: str, work: str, ll: str, rl: str }
+
+priv fn run_lab(s: LabSpec)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let (start, left) = video_span(s.a)?; let (_, right) = video_span(s.b)?
+    let span = if r_lt(left, right) { left } else { right }
+    let frames = std.num.max<i64>(1, r_to_i64(r_add(r_mul(span, r_int(60)), rat(bi(1), bi(2))?), -1)?)
+    let in_raw = std.path.join(s.work, "labels.raw")
+    let ll = if s.ll.len() > 0 { s.ll.clone() } else { "A" }
+    let rl = if s.rl.len() > 0 { s.rl.clone() } else { "B" }
+    write_bytes(in_raw, labels([ll, rl], 960, 64, 28, s.work))?
+    let panel = "setpts=PTS-STARTPTS,fps=60:eof_action=pass,${fit(960, 1016)},format=yuv420p"
+    let graph =
+        "[0:V:0]$panel[l];[1:V:0]$panel[r];[l][r]hstack=shortest=1,pad=1920:1080:0:64[base];[2:v]tile=2x1[labels];[base][labels]overlay=0:0[v]"
+    let args: Vec<str> = ["-abort_on", "empty_output_stream", "-copyts", "-i", s.a.clone(), "-i", s.b.clone()]
+    push_raw_in(mut args, 960, 64, "rgb24", in_raw)
+    push_all(mut args, ["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?",
+        "-af", "asetpts=PTS-(${r_str(start)})/TB,atrim=start=0", "-t", std.text.fmt_f64_fixed(frames.to_f64() / 60.0, 9),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", s.dest.clone()])
+    ffmpeg(args, s.work)?
+}
+
+// ── diff ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn supported_png_size(w: u64, h: u64) -> bool { w > 0 && w <= 16384 && h > 0 && h <= 16384 && w * h <= 4096 * 10240 }
+
+priv fn png_info(path: str) -> (u64, u64, u64) needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?; defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new(); let _ = std.sys.Fs.read_at(fd, 0, 25, mut buf)?
+    let h = buf.view_of()
+    if h.len() != 25 || !std.slice.eq(h[0..16], PNG_HDR) { fail err("expected PNG or movie@fN: $path") }
+    let w = std.bytes.load_u32_be(h, 16).to_u64(); let ht = std.bytes.load_u32_be(h, 20).to_u64(); let d = h[24].to_u64()
+    if !supported_png_size(w, ht) { fail err("unsupported PNG dimensions: ${w}x${ht}") }
+    (w, ht, d)
+}
+
+priv fn diff_png(path: str, frame: Option<u64>, dest: str, display8: bool) -> (str, (u64, u64, u64), InputInfo)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let size = if frame.is_none() { png_info(path)? } else { (0u64, 0u64, 0u64) }
+    let args: Vec<str> = ["-select_streams", "V:0", "-show_entries",
+        "stream=pix_fmt:pixel_format=name:pixel_format_flags=alpha:pixel_format_components", "-of", "json"]
+    if frame.is_none() { args.push("-f"); args.push("png_pipe") }
+    args.push(path.clone())
+    let probe = ffprobe_json(args)?
+    let pname = (try { j_str(probe.get("streams")?.at(0)?, "pix_fmt") } catch { NotFound => .None }) ?? ""
+    let found = false; let has_alpha = false; let depth: u64 = 0
+    if pname.len() > 0 && probe.get_view("pixel_formats") is .Some(pfs) {
+        for i in 0..pfs.len() {
+            let pf = pfs.at(i) catch { NotFound => continue }
+            if (j_str(pf, "name") ?? "") != pname { continue }
+            let .Some(comps) = pf.get_view("components") else { break }
+            if comps.len() == 0 { break }
+            for j in 0..comps.len() {
+                let bd = (j_i64(comps.at(j) catch { NotFound => continue }, "bit_depth") ?? 0).to_u64()
+                if bd > depth { depth = bd }
+            }
+            if pf.get_view("flags") is .Some(fl) { has_alpha = j_truthy(fl, "alpha") }
+            found = true; break
+        }
+    }
+    if !found { fail err("$path: missing video or unknown pixel format") }
+    let info = InputInfo { pix_fmt: pname, has_alpha, bit_depth: if frame.is_none() { size.2 } else { depth } }
+    let .Some(f) = frame else { return (path.clone(), size, info) }
+    let fa: Vec<str> = ["-i", path.clone(), "-map", "0:V:0", "-vf", "trim=start_frame=$f:end_frame=${f + 1}", "-fps_mode", "passthrough"]
+    if display8 { fa.push("-pix_fmt"); fa.push(if has_alpha { "rgba" } else { "rgb24" }) }
+    push_png_out(mut fa, dest); ffmpeg(fa, "")?
+    if !is_file(dest) {
+        let cnt_s = ffprobe(["-select_streams", "V:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+            path.clone()])?.trim()
+        let last = match parse_u64_strict(cnt_s, 18) { .Some(c) if c > 0 => " (last frame: f${c - 1})", _ => "" }
+        fail err("$path: f$f is out of range$last")
+    }
+    (dest.clone(), png_info(dest)?, info)
+}
+
+priv fn sample_at(data: [u8], idx: u64, step: u64) -> u64 {
+    if step == 1 { data[idx].to_u64() } else { std.bytes.load_u16_le(data, idx * 2).to_u64() }
+}
+
+priv fn changed_pixels(data: [u8], off: u64, step: u64, reg: Rect, thresh: u64) -> (Changed, u64) {
+    let ch: u64 = 0
+    let mx: u64 = 0
+    let x0 = reg.w
+    let y0 = reg.h
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for y in 0..reg.h {
+        let base = off + y * reg.w
+        for x in 0..reg.w {
+            let v = sample_at(data, base + x, step)
+            if v > mx { mx = v }
+            if v > thresh {
+                ch += 1
+                if x < x0 { x0 = x }; if x + 1 > x1 { x1 = x + 1 }
+                if y < y0 { y0 = y }; y1 = y + 1
+            }
+        }
+    }
+    let bbox: Option<[u64; 4]> = if ch > 0 { .Some([reg.x + x0, reg.y + y0, reg.x + x1, reg.y + y1]) } else { .None }
+    (Changed { count: ch, pct: ch.to_f64() * 100.0 / (reg.w * reg.h).to_f64(), bbox }, mx)
+}
+
+priv fn error_stats(data: [u8], off: u64, count: u64, step: u64) -> (Option<f64>, f64, u64, Vec<u64>) {
+    let fs: u64 = if step == 2 { 65535 } else { 255 }
+    let hist: Vec<u64> = Vec.filled(fs + 1, 0)
+    for i in 0..count { hist[sample_at(data, off + i, step)] += 1 }
+    let abs_s: u64 = 0; let sq_s: u64 = 0; let mx: u64 = 0
+    for d in 1..=fs {
+        let n = hist[d]
+        if n > 0 { abs_s += d * n; sq_s += d * d * n; mx = d }
+    }
+    let psnr: Option<f64> = if sq_s == 0 {
+        .None
+    } else {
+        .Some(10.0 * std.f64.log10(r_f64(Rat { n: biu(fs * fs).mul(biu(count)), d: biu(sq_s) })))
+    }
+    (psnr, abs_s.to_f64() / count.to_f64(), mx, hist)
+}
+
+priv fn percentile(hist: Vec<u64>, total: u64, bp: u64) -> u64 {
+    let rank = (bp * total + 9999) / 10000
+    for d in 0..hist.len() { let c = hist[d]; if c >= rank { return d }; rank -= c }
+    hist.len() - 1
+}
+
+priv fn delta_planes(alpha: bool) -> str {
+    let n: u64 = if alpha { 5 } else { 4 }
+    "[dr]split[red][r1];[dg]split[green][g1];[db]split[blue][b1];[r1][g1]blend=all_mode=lighten[rg];[rg][b1]blend=all_mode=lighten[peak];[red][green][blue][peak]${if alpha { "[da]" } else { "" }}vstack=inputs=${n}[raw];"
+}
+
+priv fn fmt_bbox(b: Option<[u64; 4]>) -> str {
+    let .Some(r) = b else { return "None" }; "[${r[0]}, ${r[1]}, ${r[2]}, ${r[3]}]"
+}
+
+priv struct DiffSpec {
+    ap: str, bp: str, af: Option<u64>, bf: Option<u64>, roi: Option<Rect>, depth: str, thresh: Option<i64>,
+    max_edge: Option<i64>, want_json: bool, dest: str, work: str
+}
+
+priv fn run_diff(s: DiffSpec) -> (str, std.json.Value)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    if s.max_edge is .Some(me) && me < 3 { fail err("--max-edge must be at least 3 pixels (one per panel)") }
+    let display8 = s.depth == "8"
+    let (a, (w0, h0, da), left) = diff_png(s.ap, s.af, std.path.join(s.work, "a.png"), display8)?
+    let (b, (wb, hb, db), right) = diff_png(s.bp, s.bf, std.path.join(s.work, "b.png"), display8)?
+    if w0 != wb || h0 != hb { fail err("PNG dimensions differ: ${w0}x${h0} vs ${wb}x${hb}") }
+    let reg = s.roi ?? Rect { x: 0, y: 0, w: w0, h: h0 }
+    if reg.w == 0 || reg.h == 0 || reg.x + reg.w > w0 || reg.y + reg.h > h0 {
+        fail err("--roi must be nonempty and inside ${w0}x${h0} pixels")
+    }
+    let step: u64 = if !display8 && std.num.max(da, db) == 16 { 2 } else { 1 }
+    let fs: u64 = if step == 2 { 65535 } else { 255 }
+    if s.thresh is .Some(t) && (t < 0 || t.to_u64() > fs) { fail err("--threshold must be between 0 and $fs for ${8 * step}-bit RGB") }
+    let alpha = left.has_alpha || right.has_alpha
+    let planar = if step == 2 { "gbrp16" } else { "gbrp" }
+    let packed = if step == 2 { "rgb48be" } else { "rgb24" }
+    let rgba = if step == 2 { "gbrap16" } else { "gbrap" }
+    let crop = if s.roi.is_some() { ",crop=${reg.w}:${reg.h}:${reg.x}:${reg.y}:exact=1" } else { "" }
+    let inputs: Vec<str> = []; let panels: Vec<str> = []; let srcs = [(a, da), (b, db)]
+    for i in 0u64..2 {
+        let (sp, sd) = srcs[i].clone()
+        if step == 2 && sd < 16 {
+            // swscale can round-trip 8 -> 16 through YUV; expand every code by 257.
+            let tmp = std.path.join(s.work, "exp_src.raw")
+            ffmpeg(["-f", "png_pipe", "-i", sp, "-frames:v", "1", "-pix_fmt", if alpha { "rgba" } else { "rgb24" }, "-f",
+                "rawvideo", tmp.clone()], s.work)?
+            let raw = std.sys.Fs.read(tmp)?
+            let exp: Vec<u8> = Vec.filled(raw.len() * 2, 0)
+            for k in 0..raw.len() { exp[2 * k] = raw[k]; exp[2 * k + 1] = raw[k] }
+            let exp_p = std.path.join(s.work, "exp.raw"); write_bytes(exp_p, exp)?
+            push_raw_in(mut inputs, w0, h0, if alpha { "rgba64be" } else { packed }, exp_p)
+        } else { push_all(mut inputs, ["-f", "png_pipe", "-i", sp]) }
+        let p = "[$i:v]"
+        if display8 && sd == 16 {
+            let lut = if alpha { "r='round(val/257)*256':g='round(val/257)*256':b='round(val/257)*256':a='round(val/257)*256'" }
+                else { "r='round(val/257)*256':g='round(val/257)*256':b='round(val/257)*256'" }
+            let col = if alpha { rgba } else { planar }
+            p.push("format=${col}16,lutrgb=${lut},format=${col},")
+        }
+        if alpha { p.push("split[color$i][mask$i];[mask$i]format=${rgba},alphaextract${crop}[alpha$i];[color$i]") }
+        p.push("format=${planar}${crop}"); panels.push(p)
+    }
+    let cells = "[a][b][hot]"
+    if s.max_edge is .Some(me) && std.num.max(3 * reg.w, reg.h) > me.to_u64() {
+        let meu = me.to_u64()
+        let fac = std.f64.min((meu / 3).to_f64() / reg.w.to_f64(), meu.to_f64() / reg.h.to_f64())
+        let sw = std.num.max<u64>(1, std.f64.round_ties_even(reg.w.to_f64() * fac).to_u64())
+        let sh = std.num.max<u64>(1, std.f64.round_ties_even(reg.h.to_f64() * fac).to_u64())
+        let rz = "scale=$sw:$sh:flags=lanczos,setsar=1"
+        cells = "[a]$rz[sa];[b]$rz[sb];[hot]$rz[sd];[sa][sb][sd]"
+    }
+    let ad = if alpha { "[alpha0][alpha1]blend=all_mode=difference[da];" } else { "" }
+    let graph =
+        "${panels[0]},split[a][l];${panels[1]},split[b][r];${ad}[l][r]blend=all_mode=difference,split=3[stats][d1][d2];[stats]extractplanes=r+g+b[dr][dg][db];${delta_planes(alpha)}[d1][d2]blend=all_mode=addition,split[x][y];[x][y]blend=all_mode=addition[hot];${cells}hstack=inputs=3,format=${packed}[sheet]"
+    let delta_p = std.path.join(s.work, "delta.raw")
+    let fa: Vec<str> = ["-abort_on", "empty_output_stream"]; push_all(mut fa, inputs)
+    push_all(mut fa,
+        ["-filter_complex", graph, "-map", "[raw]", "-frames:v", "1", "-pix_fmt", if step == 2 { "gray16le" } else { "gray" }, "-f",
+        "rawvideo", delta_p.clone(), "-map", "[sheet]"])
+    push_png_out(mut fa, s.dest); ffmpeg(fa, s.work)?
+    let delta = std.sys.Fs.read(delta_p)?; let pixels = reg.w * reg.h
+    if delta.len() != (if alpha { 5u64 } else { 4u64 }) * pixels * step { fail err("incomplete pixel difference") }
+    let (raw, max_d) = changed_pixels(delta, 3 * pixels, step, reg, 0)
+    let shown = match s.thresh { .Some(t) if t > 0 => changed_pixels(delta, 3 * pixels, step, reg, t.to_u64()).0, _ => raw }
+    let alpha_res: Option<(Changed, u64)> = if alpha { .Some(changed_pixels(delta, 4 * pixels, step, reg, 0)) } else { .None }
+    let bd = 8 * step; let eq8 = max_d.to_f64() / 257.0
+    if !s.want_json {
+        let txt = "${left.bit_depth}-bit ${left.pix_fmt} vs ${right.bit_depth}-bit ${right.pix_fmt} -> $bd-bit code values (0-$fs)\n"
+        if s.thresh is .Some(t) { txt.push("threshold=$t raw_changed_pct=${fmt_g(raw.pct, 9)}\n") }
+        let eq = if step == 2 { " (${fmt_g(eq8, 4)} on a 0-255 scale)" } else { "" }
+        txt.push("changed_pct=${fmt_g(shown.pct, 9)} max_delta=${max_d}${eq} bbox=${fmt_bbox(shown.bbox)}  (A | B | 4x absolute difference)\n")
+        if alpha_res is .Some((ac, am)) {
+            if ac.count == 0 { txt.push("alpha=identical\n") }
+            else { txt.push("alpha_changed_pct=${fmt_g(ac.pct, 9)} alpha_max_delta=$am alpha_bbox=${fmt_bbox(ac.bbox)}\n") }
+        }
+        if step == 2 { txt.push("Use --depth 8 to compare 8-bit display values.\n") }
+        return (txt, .Null)
+    }
+    let o = std.json.object()
+    o.push("width", ju(reg.w)); o.push("height", ju(reg.h))
+    let ins = std.json.object()
+    for (k, info) in [("a", left), ("b", right)] {
+        let io = std.json.object()
+        io.push("pixel_format", js(info.pix_fmt))
+        io.push("has_alpha", jb(info.has_alpha))
+        io.push("bit_depth", ju(info.bit_depth))
+        ins.push(k, io.finish())
+    }
+    o.push("inputs", ins.finish()); o.push("mode", js(if display8 { "display8" } else { "native" }))
+    o.push("bit_depth", ju(bd)); o.push("delta_units", js("code values")); o.push("full_scale", ju(fs))
+    jpush_changed(mut o, "", shown)?; o.push("max_delta", ju(max_d))
+    match alpha_res {
+        .None => o.push("alpha", .Null)
+        .Some((ac, am)) => {
+            let ao = std.json.object()
+            jpush_changed(mut ao, "", ac)?
+            ao.push("max_delta", ju(am))
+            ao.push("identical", jb(ac.count == 0))
+            o.push("alpha", ao.finish())
+        }
+    }
+    if s.thresh is .Some(t) { o.push("threshold", ju(t.to_u64())); jpush_changed(mut o, "raw_", raw)? }
+    let (psnr, mae, _, _) = error_stats(delta, 0, 3 * pixels, step)
+    let (_, _, _, phist) = error_stats(delta, 3 * pixels, pixels, step)
+    o.push("psnr_db", jof(psnr)?); o.push("mae", jf(mae)?)
+    for (pk, bps) in [("p50_delta", 5000u64), ("p95_delta", 9500), ("p99_delta", 9900), ("p99_9_delta", 9990), ("p99_99_delta", 9999)] {
+        o.push(pk, ju(percentile(phist, pixels, bps)))
+    }
+    if step == 2 { o.push("max_delta_8bit_equiv", jf(eq8)?); o.push("mae_8bit_equiv", jf(mae / 257.0)?) }
+    if s.roi is .Some(r) { o.push("roi", jarr([ju(r.x), ju(r.y), ju(r.w), ju(r.h)])) }
+    ("", o.finish())
+}
+
+// ── Video/audio windows ────────────────────────────────────────────────────────────────────────
+
+priv fn cfr_grid(path: str, stop: Option<u64>) -> Option<Cfr> needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let limit: u64 = 250000
+    let read_n = match stop { .None => limit + 1, .Some(s) => s + 17 }
+    let info = ffprobe_json(["-select_streams", "V:0", "-read_intervals", "%+#$read_n", "-show_entries",
+        "stream=time_base,start_pts,duration_ts,nb_frames,r_frame_rate,avg_frame_rate:packet=pts,duration,flags", "-of", "json",
+        path.clone()])?
+    let v = try { info.get("streams")?.at(0)? } catch { NotFound => return .None }
+    let count_i = j_i64(v, "nb_frames") ?? 0
+    let .Some(origin) = j_i64(v, "start_pts") else { return .None }
+    if stop.is_none() && count_i > limit.to_i64() { fail err("$path: too many frames to verify CFR for seconds; use --around fN") }
+    if count_i <= 0 || origin < 0 || j_str(v, "r_frame_rate") != j_str(v, "avg_frame_rate") { return .None }
+    let count = count_i.to_u64(); let dur = j_i64(v, "duration_ts") ?? 0
+    if dur <= 0 || dur % count_i != 0 { return .None }
+    let step = dur / count_i; let pts: Vec<i64> = []
+    if info.get_view("packets") is .Some(ps) {
+        for i in 0..ps.len() {
+            let p = ps.at(i) catch { NotFound => continue }
+            let .Some(pp) = j_i64(p, "pts") else { return .None }
+            if (j_i64(p, "duration") ?? -1) != step || (j_str(p, "flags") ?? "").contains("D") { return .None }
+            pts.push(pp)
+        }
+    }
+    pts.sort()
+    let needed = match stop { .None => count, .Some(s) => std.num.min(s + 1, count) }
+    if pts.len() < needed || (stop.is_none() && pts.len() != count) { return .None }
+    for i in 0..needed { if pts[i] != origin + i.to_i64() * step { return .None } }
+    .Some(Cfr { count, origin, step, tick: rat_parse(j_str(v, "time_base") ?? "0/1")? })
+}
+
+priv fn cfr_window(g: Cfr, first: u64, stop: u64) -> Option<(i64, Vec<Rat>)> {
+    if first >= g.count { return .None }
+    let last = std.num.min(stop, g.count); let ts: Vec<Rat> = Vec.with_capacity(last - first + 1)
+    for i in first..=last { ts.push(r_mul(r_int(g.origin + i.to_i64() * g.step), g.tick)) }
+    .Some((g.origin + first.to_i64() * g.step, ts))
+}
+
+priv fn range_count(start: u64, stop: u64, step: u64) -> u64 { if start >= stop { 0 } else { (stop - start - 1) / step + 1 } }
+
+@derive(Copy) priv struct ThumbSpec { first: u64, stop: u64, w: u64, h: u64, sel: Option<(u64, u64)> }
+
+priv fn decode_thumbs(path: str, work: str, spec: ThumbSpec, seek: Option<(i64, Rat)>) -> (Vec<u8>, Vec<Rat>)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let ftxt = std.path.join(work, "frames.txt"); let out_raw = std.path.join(work, "thumbs.raw")
+    if std.sys.Fs.exists(ftxt)? { std.sys.Fs.remove(ftxt)? }
+    if std.sys.Fs.exists(out_raw)? { std.sys.Fs.remove(out_raw)? }
+    let args: Vec<str> = ["-copyts"]
+    let trim = "trim=start_frame=${spec.first}:end_frame=${spec.stop + 1}"
+    if seek is .Some((pts, exp0)) {
+        let us = r_to_i64(r_mul(exp0, r_int(1000000)), -1)?
+        push_all(mut args, ["-ss", "${us}us", "-seek_timestamp", "1", "-noaccurate_seek"])
+        trim = "trim=start_pts=$pts,trim=end_frame=${spec.stop + 1 - spec.first}"
+    }
+    args.push("-i"); args.push(path.clone())
+    if spec.sel is .Some((off, step)) {
+        let vf =
+            "[0:V:0]$trim,split[clock][pictures];[pictures]trim=end_frame=${spec.stop - spec.first},select='not(mod(n-$off,$step))',${fit(spec.w, spec.h)},format=rgb24[out]"
+        push_all(mut args,
+            ["-filter_complex", vf, "-map", "[out]", "-fps_mode", "passthrough", "-enc_time_base", "filter", "-c:v", "rawvideo",
+                "-f", "rawvideo", "thumbs.raw",
+            "-map", "[clock]", "-fps_mode", "passthrough", "-enc_time_base", "filter", "-c:v", "wrapped_avframe", "-f", "framecrc",
+            "frames.txt"])
+    } else {
+        push_all(mut args,
+            ["-map", "0:V:0", "-vf", "$trim,${fit(spec.w, spec.h)},format=rgb24", "-fps_mode", "passthrough", "-enc_time_base", "filter",
+            "-c:v", "rawvideo", "-f", "tee", "[f=rawvideo]thumbs.raw|[f=framecrc]frames.txt"])
+    }
+    ffmpeg(args, work)?
+    let txt = std.sys.Fs.read_text(ftxt) catch {
+        std.sys.IoError { .. } => fail err("incomplete video or missing timestamps"),
+        std.Malformed { .. } => fail err("incomplete video or missing timestamps")
+    }
+    let rgb = std.sys.Fs.read(out_raw) catch { std.sys.IoError { .. } => fail err("incomplete video or missing timestamps") }
+    let pts_list: Vec<i64> = []; let tick: Option<Rat> = .None; let end_pts: i64 = 0
+    for line in std.text.lines(txt) {
+        if line.starts_with("#tb 0:") { tick = .Some(rat_parse(sub(line, 6, line.len()).trim())?) }
+        else if line.len() > 0 && !line.starts_with("#") {
+            let parts = std.text.split(line, ",")
+            if parts.len() >= 4 {
+                let p = std.text.parse_i64(parts[2].trim()) catch {
+                    std.Malformed { .. } => fail err("incomplete video or missing timestamps"),
+                    std.Overflow { .. } => fail err("incomplete video or missing timestamps")
+                }
+                let d = std.text.parse_i64(parts[3].trim()) catch {
+                    std.Malformed { .. } => fail err("incomplete video or missing timestamps"),
+                    std.Overflow { .. } => fail err("incomplete video or missing timestamps")
+                }
+                pts_list.push(p); end_pts = p + d
+            }
+        }
+    }
+    if pts_list.len() == 0 { fail err("no video frames at or after f${spec.first}") }
+    let expected = match spec.sel {
+        .Some((off, step)) => range_count(off, std.num.min(pts_list.len(), spec.stop - spec.first), step), .None => pts_list.len()
+    }
+    let .Some(tk) = tick else { fail err("incomplete video or missing timestamps") }
+    if rgb.len() != expected * spec.w * spec.h * 3 { fail err("incomplete video or missing timestamps") }
+    if pts_list.len() <= spec.stop - spec.first { pts_list.push(end_pts) }
+    for i in 1..pts_list.len() { if pts_list[i] <= pts_list[i - 1] { fail err("missing or non-increasing video timestamps") } }
+    let out_t: Vec<Rat> = Vec.with_capacity(pts_list.len())
+    for p in pts_list { out_t.push(r_mul(r_int(p), tk)) }
+    (rgb, out_t)
+}
+
+priv fn rats_eq(a: Vec<Rat>, b: Vec<Rat>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }; true
+}
+
+priv fn thumbnails(path: str, work: str, spec: ThumbSpec, grid: Option<Cfr>) -> (Vec<u8>, Vec<Rat>)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    if spec.first >= 120 {
+        let fast: Option<(Vec<u8>, Vec<Rat>)> = try {
+            let g: Option<Cfr> = match grid { .Some(x) => .Some(x.clone()), .None => cfr_grid(path, .Some(spec.stop))? }
+            if g is .Some(gv) && cfr_window(gv, spec.first, spec.stop) is .Some((spts, exp)) {
+                let (rgb, ts) = decode_thumbs(path, work, spec, .Some((spts, exp[0].clone())))?
+                if rats_eq(ts, exp) { .Some((rgb, ts)) } else { .None }
+            } else { .None }
+        } catch { Fail { .. } => .None, std.sys.IoError { .. } => .None }
+        if fast is .Some(res) { return res }
+    }
+    let (rgb, ts) = decode_thumbs(path, work, spec, .None)?
+    if grid is .Some(gv) && !(match cfr_window(gv, spec.first, spec.stop) { .Some((_, exp)) => rats_eq(ts, exp), .None => false }) {
+        fail err("$path: decoded timestamps disagree with CFR clock; use --around fN")
+    }
+    (rgb, ts)
+}
+
+priv fn check_peak_window(start: i64, end: i64, ch: i64) fails { Fail } {
+    if (end - start) * ch > 16000000 { fail err("audio window too large; use a smaller --span") }
+}
+
+priv fn audio_peaks(path: str, times: Vec<Rat>, is_proj: bool, work: str) -> Option<Vec<f64>>
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let .Some(aud) = stream(path, "a:0")? else { return .None }
+    let rate = j_i64(aud, "sample_rate") ?? 0; let ch = j_i64(aud, "channels") ?? 0
+    if rate <= 0 || ch <= 0 { fail err("invalid audio sample rate or channel count") }
+    let rr = r_int(rate); let bounds: Vec<i64> = Vec.with_capacity(times.len())
+    let origin = if is_proj { r_to_i64(r_mul(times[0], rr), 0)? } else { 0i64 }
+    for t in times { bounds.push(r_to_i64(r_mul(t, rr), if is_proj { 0i8 } else { 1i8 })? - origin) }
+    let start = bounds[0]; let end = bounds[bounds.len() - 1]
+    check_peak_window(start, end, ch)?
+    let af = "atrim=start_pts=$start:end_pts=$end,aresample=async=1:first_pts=$start:min_hard_comp=0.00001,atrim=end_sample=${end - start}"
+    let pcm_p = std.path.join(work, "audio.f32")
+    ffmpeg(["-copyts", "-i", path.clone(), "-map", "0:a:0", "-af", af, "-f", "f32le", pcm_p.clone()], work)?
+    let pcm = std.sys.Fs.read(pcm_p)?; let n_samp = pcm.len() / 4
+    let peaks: Vec<f64> = Vec.with_capacity(bounds.len() - 1)
+    for i in 0..bounds.len() - 1 {
+        let a = ((bounds[i] - start) * ch).to_u64(); let b = std.num.min(n_samp, ((bounds[i + 1] - start) * ch).to_u64())
+        let pk = 0.0
+        if a < b {
+            for k in a..b {
+                let v = std.f32.from_bits(std.bytes.load_u32_le(pcm, k * 4)).to_f64()
+                if !std.f64.is_finite(v) { fail err("non-finite audio peak") }
+                if v.abs() > pk { pk = v.abs() }
+            }
+        }
+        peaks.push(pk)
+    }
+    .Some(peaks)
+}
+
+priv fn frame_records(first: u64, times: Vec<Rat>, peaks: Option<Vec<f64>>) -> Vec<Option<FrameRec>> {
+    let out: Vec<Option<FrameRec>> = Vec.with_capacity(times.len() - 1)
+    for i in 0..times.len() - 1 {
+        let pk: Option<f64> = if peaks is .Some(ps) { .Some(ps[i]) } else { .None }
+        out.push(.Some(FrameRec { index: first + i, time_s: r_f64(times[i]), end_s: r_f64(times[i + 1]), peak: pk, tile: .None }))
+    }
+    out
+}
+
+priv fn change_samples(dirty0: Vec<(u64, u64)>) -> Vec<u64> {
+    let dirty: Vec<(u64, u64)> = if dirty0.len() > 9 {
+        let d: Vec<(u64, u64)> = []; for i in 0u64..9 { d.push(dirty0[i * (dirty0.len() - 1) / 8]) }; d
+    } else { dirty0.clone() }
+    let out: Vec<u64> = []; let order: [u64; 9] = [4, 0, 8, 2, 6, 1, 3, 5, 7]
+    for e in order {
+        for (s, t) in dirty {
+            let v = s + ((t - s - 1) * e + 4) / 8
+            if !out.contains(v) { out.push(v) }
+            if out.len() == 9 { out.sort(); return out }
+        }
+    }
+    out.sort(); out
+}

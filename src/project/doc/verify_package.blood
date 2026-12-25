@@ -1,0 +1,636 @@
+/// Read-only `verify-package`: inventory, manifest hashes, project links and stable entries.
+namespace bloodshot
+
+priv const PROJ_VPK_KIND_FILE: u8 = 0u8
+priv const PROJ_VPK_KIND_DIR: u8 = 1u8
+priv const PROJ_VPK_KIND_SYMLINK: u8 = 2u8
+priv const PROJ_VPK_KIND_OTHER: u8 = 3u8
+@derive(Copy)
+pub struct ProjVpkStamp {
+    pub kind_code: u8
+    pub dev: u64, pub inode: u64, pub inode_hi: u64
+    pub len: u64, pub mtime_ns: i64, pub ctime_ns: i64
+}
+priv fn proj_vpk_kind_code(k: std.sys.FileKind) -> u8 {
+    if k is std.sys.FileKind.File { return PROJ_VPK_KIND_FILE }
+    if k is std.sys.FileKind.Dir { return PROJ_VPK_KIND_DIR }
+    if k is std.sys.FileKind.Symlink { return PROJ_VPK_KIND_SYMLINK }
+    PROJ_VPK_KIND_OTHER
+}
+pub struct ProjVpkStampEntry { pub folder: str, pub name: str, pub path: str, pub stamp: ProjVpkStamp }
+
+pub struct ProjVpkCheck {
+    pub field: str
+    pub changed: Map<str, PJson>
+    pub missing: Map<str, bool>
+    pub extra: Map<str, bool>
+    pub stamps: Vec<ProjVpkStampEntry>
+    pub inodes: Map<str, bool>
+}
+
+priv fn proj_vpk_errno_message(code: i32) -> str {
+    (std.sys.IoKind.Other { code }).message()
+}
+priv fn proj_vpk_kind_errno(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.Denied => std.os.EACCES,
+        std.sys.IoKind.Exists => std.os.EEXIST,
+        std.sys.IoKind.NotDir => std.os.ENOTDIR,
+        std.sys.IoKind.IsDir => std.os.EISDIR,
+        std.sys.IoKind.NotEmpty => std.os.ENOTEMPTY,
+        std.sys.IoKind.Invalid => std.os.EINVAL,
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => std.os.EPIPE,
+        std.sys.IoKind.UnexpectedEof => std.os.EIO,
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN,
+        std.sys.IoKind.Other { code } => code,
+    }
+}
+priv fn proj_vpk_py_oserror(kind: std.sys.IoKind, name: str) -> str {
+    let code = proj_vpk_kind_errno(kind)
+    let msg = kind.message()
+    if name.len() > 0u64 {
+        "[Errno $code] $msg: '$name'"
+    } else {
+        "[Errno $code] $msg"
+    }
+}
+priv fn proj_vpk_lstat(path: str) -> (i32, ProjVpkStamp) needs { std.sys.Fs } {
+    try {
+        let m = std.sys.Fs.stat(path)?
+        (0, ProjVpkStamp {
+            kind_code: proj_vpk_kind_code(m.kind), dev: m.dev, inode: m.inode, inode_hi: m.inode_hi,
+            len: m.len, mtime_ns: m.modified.ns, ctime_ns: m.changed.ns,
+        })
+    } catch {
+        std.sys.IoError { kind, .. } => (proj_vpk_kind_errno(kind), ProjVpkStamp {
+            kind_code: PROJ_VPK_KIND_OTHER, dev: 0u64, inode: 0u64, inode_hi: 0u64,
+            len: 0u64, mtime_ns: 0i64, ctime_ns: 0i64,
+        })
+    }
+}
+priv fn proj_vpk_fstat(fd: std.os.Fd) -> Option<ProjVpkStamp> needs { std.sys.Fs } {
+    let st = try { Option.Some(std.sys.Fs.stat_fd(fd)?) } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None
+    }
+    let .Some(m) = st else { return .None }
+    .Some(ProjVpkStamp {
+        kind_code: proj_vpk_kind_code(m.kind), dev: m.dev, inode: m.inode, inode_hi: m.inode_hi,
+        len: m.len, mtime_ns: m.modified.ns, ctime_ns: m.changed.ns,
+    })
+}
+priv fn proj_vpk_same(a: ProjVpkStamp, b: ProjVpkStamp) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+        && a.len == b.len && a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns
+}
+priv fn proj_vpk_lstat_checked(path: str) -> ProjVpkStamp needs { std.sys.Fs } fails { ProjVpkAbort } {
+    let (code, st) = proj_vpk_lstat(path)
+    if code != 0 {
+        fail ProjVpkAbort {
+            message: proj_vpk_errno_message(code),
+            key_field: .None,
+            not_found: code == std.os.ENOENT,
+        }
+    }
+    st
+}
+priv fn proj_vpk_dir_check(path: str, display: str) needs { std.sys.Fs } fails { ProjError, ProjVpkAbort } {
+    let absolute = path.len() > 0u64 && path.byte(0u64) == '/'
+    let prefix = if absolute { "/" } else { "" }
+    let start: u64 = if absolute { 1u64 } else { 0u64 }
+    let i: u64 = start
+    while i <= path.len() {
+        if i < path.len() && path.byte(i) != '/' {
+            i += 1u64
+            continue
+        }
+        let seg_start = start
+        let seg_end = i
+        i += 1u64
+        start = i
+        if seg_end <= seg_start { continue }
+        let seg = path[seg_start..seg_end].clone()
+        if seg == "." || seg == "" { continue }
+        if prefix == "/" {
+            prefix = "/$seg"
+        } else if prefix == "" {
+            prefix = seg.clone()
+        } else {
+            prefix = "$prefix/$seg"
+        }
+        let (code, st) = proj_vpk_lstat(prefix)
+        if code != 0 {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail proj_problem("protected_output", "out", "expected a real directory without symlinks: $display")
+            }
+            fail ProjVpkAbort {
+                message: proj_vpk_errno_message(code), key_field: .None,
+                not_found: code == std.os.ENOENT,
+            }
+        }
+        if st.kind_code == PROJ_VPK_KIND_SYMLINK {
+            fail proj_problem("protected_output", "out", "expected a real directory without symlinks: $display")
+        }
+    }
+    let (fcode, fst) = proj_vpk_lstat(path)
+    if fcode != 0 {
+        if fcode == std.os.ELOOP || fcode == std.os.ENOTDIR {
+            fail proj_problem("protected_output", "out", "expected a real directory without symlinks: $display")
+        }
+        fail ProjVpkAbort {
+            message: proj_vpk_errno_message(fcode), key_field: .None,
+            not_found: fcode == std.os.ENOENT,
+        }
+    }
+    if fst.kind_code != PROJ_VPK_KIND_DIR {
+        fail proj_problem("protected_output", "out", "expected a real directory without symlinks: $display")
+    }
+}
+priv fn proj_vpk_put_changed(mut check: ProjVpkCheck, path: str, move value: PJson) {
+    let _ = check.changed.insert(path.clone(), move value)
+}
+priv fn proj_vpk_put_changed_reason(mut check: ProjVpkCheck, path: str, reason: str) {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "reason", PJson.Str(reason.clone()))
+    proj_vpk_put_changed(mut check, path, PJson.Obj(move e))
+}
+priv fn proj_vpk_ensure_changed_reason(mut check: ProjVpkCheck, path: str, reason: str) {
+    if check.changed.lookup(path.clone()) is .Some(existing) {
+        if pjson_is_obj(existing) && !pjson_has(existing, "reason") {
+            let entries = pjson_obj_entries(existing)
+            pjson_obj_push(mut entries, "reason", PJson.Str(reason.clone()))
+            let _ = check.changed.insert(path.clone(), PJson.Obj(move entries))
+        }
+    } else {
+        proj_vpk_put_changed_reason(mut check, path, reason)
+    }
+}
+priv fn proj_vpk_sort_strs(items: Vec<str>) -> Vec<str> {
+    let idx: Vec<u64> = []
+    for i in 0..items.len() { idx.push(i) }
+    idx.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(items[a], items[b]) })
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0..idx.len() { out.push(items[idx[i]].clone()) }
+    out
+}
+priv fn proj_vpk_has_changes(check: ProjVpkCheck) -> bool {
+    check.changed.len() > 0u64 || check.missing.len() > 0u64 || check.extra.len() > 0u64
+}
+priv fn proj_vpk_error(check: ProjVpkCheck, field: str, message: str) -> ProjError {
+    let changed_keys = proj_vpk_sort_strs(check.changed.keys())
+    let missing_keys = proj_vpk_sort_strs(check.missing.keys())
+    let extra_keys = proj_vpk_sort_strs(check.extra.keys())
+    let changed_rows: Vec<PJson> = []
+    let missing_rows: Vec<PJson> = []
+    let extra_rows: Vec<PJson> = []
+    let diff_entries: Vec<PJsonEntry> = []
+    let n_changed = if changed_keys.len() > PROJ_VPK_MAX_EVIDENCE {
+        PROJ_VPK_MAX_EVIDENCE
+    } else {
+        changed_keys.len()
+    }
+    for i in 0..n_changed {
+        let k = changed_keys[i].clone()
+        changed_rows.push(PJson.Str(k.clone()))
+        let v = check.changed.lookup(k.clone()) ?? PJson.Null
+        pjson_obj_push(mut diff_entries, k, move v)
+    }
+    let n_missing = if missing_keys.len() > PROJ_VPK_MAX_EVIDENCE {
+        PROJ_VPK_MAX_EVIDENCE
+    } else {
+        missing_keys.len()
+    }
+    for i in 0..n_missing {
+        missing_rows.push(PJson.Str(missing_keys[i].clone()))
+    }
+    let n_extra = if extra_keys.len() > PROJ_VPK_MAX_EVIDENCE {
+        PROJ_VPK_MAX_EVIDENCE
+    } else {
+        extra_keys.len()
+    }
+    for i in 0..n_extra {
+        extra_rows.push(PJson.Str(extra_keys[i].clone()))
+    }
+    let truncated = changed_keys.len() > PROJ_VPK_MAX_EVIDENCE
+        || missing_keys.len() > PROJ_VPK_MAX_EVIDENCE
+        || extra_keys.len() > PROJ_VPK_MAX_EVIDENCE
+    let extra: Vec<PJsonEntry> = []
+    pjson_obj_push(mut extra, "changed", PJson.Arr(move changed_rows))
+    pjson_obj_push(mut extra, "missing", PJson.Arr(move missing_rows))
+    pjson_obj_push(mut extra, "extra", PJson.Arr(move extra_rows))
+    pjson_obj_push(mut extra, "differences", PJson.Obj(move diff_entries))
+    pjson_obj_push(mut extra, "truncated", PJson.Bool(truncated))
+    ProjError {
+        code: "package_mismatch",
+        field: field.clone(),
+        message: message.clone(),
+        extra: move extra,
+    }
+}
+priv fn proj_vpk_check_read(mut check: ProjVpkCheck, folder_path: str, path: str,
+    limit: Option<u64>, expect_bytes: Option<i64>, expect_sha: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs, Host } {
+    if check.missing.lookup(path.clone()).is_some() { return .None }
+    let name = proj_vpk_basename(path)
+    let full = proj_vpk_path_join(folder_path, name)
+    let (code, st) = proj_vpk_lstat(full)
+    if code != 0 {
+        if code == std.os.ENOENT {
+            let _ = check.missing.insert(path.clone(), true)
+        } else {
+            let reason = "[Errno $code] ${proj_vpk_errno_message(code)}: '$name'"
+            proj_vpk_put_changed_reason(mut check, path, proj_vpk_trunc(reason, 256))
+        }
+        return .None
+    }
+    if st.kind_code == PROJ_VPK_KIND_SYMLINK {
+        let reason = "[Errno ${std.os.ELOOP}] expected a real file, not a link or a junction: '$name'"
+        proj_vpk_put_changed_reason(mut check, path, proj_vpk_trunc(reason, 256))
+        return .None
+    }
+    let inode_key = "${st.dev}:${st.inode}"
+    let nlink = proj_os_nlink(full)
+    if st.kind_code != PROJ_VPK_KIND_FILE || nlink != 1i64 || check.inodes.lookup(inode_key.clone()).is_some() {
+        proj_vpk_put_changed_reason(mut check, path, "expected a unique regular file, not a link or special file")
+        return .None
+    }
+    let _ = check.inodes.insert(inode_key, true)
+    check.stamps.push(ProjVpkStampEntry {
+        folder: folder_path.clone(),
+        name: name.clone(),
+        path: path.clone(),
+        stamp: st,
+    })
+    if expect_bytes is .Some(want) {
+        if st.len != want.to_u64() {
+            let e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e, "expected_bytes", PJson.Int(want))
+            pjson_obj_push(mut e, "actual_bytes", PJson.Int(st.len.to_i64()))
+            proj_vpk_put_changed(mut check, path, PJson.Obj(move e))
+            return .None
+        }
+    }
+    let has_limit = limit.is_some()
+    if has_limit {
+        let maxb = match limit { .Some(v) => v, .None => 0u64 }
+        if st.len > maxb {
+            let e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e, "max_bytes", PJson.Int(maxb.to_i64()))
+            pjson_obj_push(mut e, "actual_bytes", PJson.Int(st.len.to_i64()))
+            proj_vpk_put_changed(mut check, path, PJson.Obj(move e))
+            return .None
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(full, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                let _ = check.missing.insert(path.clone(), true)
+            } else {
+                let reason = proj_vpk_py_oserror(kind, name)
+                proj_vpk_put_changed_reason(mut check, path, proj_vpk_trunc(reason, 256))
+            }
+            return .None
+        }
+    }
+    let fst = proj_vpk_fstat(fd)
+    let fst_ok = match fst {
+        .Some(s2) => s2.kind_code == PROJ_VPK_KIND_FILE && proj_vpk_same(s2, st),
+        .None => false,
+    }
+    if !fst_ok {
+        std.sys.close_quiet(move fd)
+        let not_regular = match fst { .Some(s2) => s2.kind_code != PROJ_VPK_KIND_FILE, .None => false }
+        let msg = if not_regular { "expected a regular file" } else { "input changed while packaging: $name" }
+        proj_vpk_put_changed_reason(mut check, path, proj_vpk_trunc(msg, 256))
+        return .None
+    }
+    let h = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.new()
+    let remaining = st.len
+    let off: u64 = 0u64
+    let failed = false
+    let fail_reason = ""
+    while remaining > 0u64 && !failed {
+        let take = if remaining > 1_048_576u64 { 1_048_576u64 } else { remaining }
+        let chunk = std.bytes.Bytes.new()
+        let got_opt: Option<u64> = try {
+            Option.Some(std.sys.Fs.read_at(fd, off, take, mut chunk)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                failed = true
+                fail_reason = proj_vpk_trunc(proj_vpk_py_oserror(kind, ""), 256)
+                Option<u64>.None
+            }
+        }
+        if failed { break }
+        let got = match got_opt { .Some(v) => v, .None => 0u64 }
+        if got != take {
+            failed = true
+            fail_reason = proj_vpk_trunc("input changed while packaging: $name", 256)
+            break
+        }
+        let cv = chunk.view_of()
+        std.crypto.Sha256.update(mut h, cv)
+        if has_limit { buffer.push_bytes(cv) }
+        off += take
+        remaining -= take
+    }
+    if !failed {
+        let probe = std.bytes.Bytes.new()
+        let got_opt: Option<u64> = try {
+            Option.Some(std.sys.Fs.read_at(fd, off, 1u64, mut probe)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                failed = true
+                fail_reason = proj_vpk_trunc(proj_vpk_py_oserror(kind, ""), 256)
+                Option<u64>.None
+            }
+        }
+        if !failed {
+            let got = match got_opt { .Some(v) => v, .None => 0u64 }
+            if got != 0u64 {
+                failed = true
+                fail_reason = proj_vpk_trunc("input changed while packaging: $name", 256)
+            }
+        }
+    }
+    if !failed {
+        let fst3 = proj_vpk_fstat(fd)
+        let ok3 = match fst3 { .Some(s3) => s3.kind_code == PROJ_VPK_KIND_FILE && proj_vpk_same(s3, st), .None => false }
+        if !ok3 {
+            failed = true
+            let not_reg = match fst3 { .Some(s3) => s3.kind_code != PROJ_VPK_KIND_FILE, .None => false }
+            let msg = if not_reg { "expected a regular file" } else { "input changed while packaging: $name" }
+            fail_reason = proj_vpk_trunc(msg, 256)
+        }
+    }
+    std.sys.close_quiet(move fd)
+    if failed {
+        proj_vpk_put_changed_reason(mut check, path, fail_reason)
+        return .None
+    }
+    let sha = std.enc.hex_32(std.crypto.Sha256.finish(mut h))
+    if expect_sha is .Some(want_sha) {
+        if sha != want_sha {
+            let e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e, "expected_sha256", PJson.Str(want_sha.clone()))
+            pjson_obj_push(mut e, "actual_sha256", PJson.Str(sha.clone()))
+            proj_vpk_put_changed(mut check, path, PJson.Obj(move e))
+            return .None
+        }
+    }
+    if has_limit { return .Some(std.bytes.Bytes.into_vec(move buffer)) }
+    .None
+}
+priv fn proj_vpk_inventory(mut check: ProjVpkCheck, folder_path: str, prefix: str, expected: Map<str, bool>)
+    needs { std.sys.Fs } fails { std.sys.IoError, ProjError } {
+    let entries = std.sys.Fs.list(folder_path)?
+    let found = Map.new<str, bool>()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let path = "$prefix${entry.name}"
+        if entry.kind is std.sys.FileKind.Symlink {
+            proj_vpk_put_changed_reason(mut check, path, "expected a packaged file, not a link or junction")
+            continue
+        }
+        if expected.lookup(path.clone()).is_some() {
+            let _ = found.insert(path.clone(), true)
+        } else {
+            let _ = check.extra.insert(path.clone(), true)
+            proj_require(check.extra.len() <= PROJ_VPK_MAX_EVIDENCE, "entries", "too many unexpected entries")?
+        }
+    }
+    let keys = expected.keys()
+    for i in 0..keys.len() {
+        if found.lookup(keys[i].clone()).is_none() {
+            let _ = check.missing.insert(keys[i].clone(), true)
+        }
+    }
+}
+priv fn proj_vpk_stable(mut check: ProjVpkCheck) needs { std.sys.Fs } {
+    for i in 0..check.stamps.len() {
+        let folder = check.stamps[i].folder.clone()
+        let name = check.stamps[i].name.clone()
+        let path = check.stamps[i].path.clone()
+        let before = check.stamps[i].stamp
+        let full = proj_vpk_path_join(folder, name)
+        let (code, cur) = proj_vpk_lstat(full)
+        if code == 0 {
+            if cur.kind_code == PROJ_VPK_KIND_SYMLINK {
+                proj_vpk_put_changed_reason(mut check, path, "expected a real file, not a link or a junction")
+            } else if !proj_vpk_same(cur, before) {
+                proj_vpk_put_changed_reason(mut check, path, "entry changed during verification")
+            }
+        } else if code == std.os.ENOENT {
+            let _ = check.missing.insert(path, true)
+        } else {
+            proj_vpk_put_changed_reason(mut check, path, proj_vpk_errno_message(code))
+        }
+    }
+}
+
+priv fn proj_vpk_scan(directory: str, mut check: ProjVpkCheck) -> Vec<PJsonEntry>
+    needs { std.sys.Fs, Host } fails { ProjError, ProjVpkAbort, std.sys.IoError } {
+    let root_path = if directory.len() == 0u64 { "" } else { proj_vpk_path_join(directory, "") }
+    check.field = "directory"
+    proj_vpk_dir_check(root_path, directory)?
+    let original = proj_vpk_lstat_checked(root_path)?
+    let root_expected = Map.new<str, bool>()
+    let _ = root_expected.insert("manifest.json", true)
+    let _ = root_expected.insert("project.json", true)
+    let _ = root_expected.insert("assets", true)
+    proj_vpk_inventory(mut check, root_path, "", root_expected)?
+    check.field = "manifest.json"
+    let data_opt = proj_vpk_check_read(mut check, root_path, "manifest.json",
+        .Some(PROJ_VPK_MAX_MANIFEST_BYTES), .None, .None)
+    proj_require(data_opt.is_some(), "manifest.json",
+                 "supply the original manifest.json as a regular file")?
+    let data: Vec<u8> = match data_opt { .Some(v) => v, .None => [] }
+    let (receipt, files) = proj_vpk_manifest(data.view_of())?
+    let source_revision = pjson_get_str(receipt, "source_revision") ?? ""
+    let receipt_revision = pjson_get_str(receipt, "revision") ?? ""
+    let receipt_project_sha = pjson_get_str(receipt, "project_sha256") ?? ""
+    let file_set = Map.new<str, bool>()
+    for i in 0..files.len() {
+        let _ = file_set.insert(files[i].path.clone(), true)
+    }
+    check.field = "project.json"
+    let project_opt = proj_vpk_check_read(mut check, root_path, "project.json",
+        .Some(PROJ_VPK_MAX_PROJECT_BYTES), .None, .None)
+    let project_loaded = project_opt.is_some()
+    let project: Vec<u8> = match project_opt { .Some(v) => v, .None => [] }
+    let project_sha = ""
+    let actual = ""
+    let links: Vec<str> = []
+    let children = Map.new<str, bool>()
+    if project_loaded {
+        project_sha = proj_sha256_bytes(project.view_of())
+        if project_sha != receipt_project_sha {
+            let e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e, "expected_sha256", PJson.Str(receipt_project_sha.clone()))
+            pjson_obj_push(mut e, "actual_sha256", PJson.Str(project_sha.clone()))
+            proj_vpk_put_changed(mut check, "project.json", PJson.Obj(move e))
+        } else {
+            let doc = proj_vpk_decode(project.view_of())?
+            actual = proj_revision(doc)?
+            if actual != receipt_revision {
+                let e: Vec<PJsonEntry> = []
+                pjson_obj_push(mut e, "expected_revision", PJson.Str(receipt_revision.clone()))
+                pjson_obj_push(mut e, "actual_revision", PJson.Str(actual.clone()))
+                proj_vpk_put_changed(mut check, "project.json", PJson.Obj(move e))
+            }
+            links = proj_vpk_project_links(doc, files.view_of(), mut children, true)?
+        }
+    }
+    check.field = "assets"
+    if check.missing.lookup("assets").is_some() {
+        for i in 0..files.len() {
+            let _ = check.missing.insert(files[i].path.clone(), true)
+        }
+    } else {
+        let assets_path = proj_vpk_path_join(root_path, "assets")
+        proj_vpk_dir_check(assets_path, "assets")?
+        let astamp = proj_vpk_lstat_checked(assets_path)?
+        check.stamps.push(ProjVpkStampEntry {
+            folder: root_path.clone(),
+            name: "assets",
+            path: "assets",
+            stamp: astamp,
+        })
+        proj_vpk_inventory(mut check, assets_path, "assets/", file_set)?
+        let dummy_children = Map.new<str, bool>()
+        for i in 0..files.len() {
+            let fpath = files[i].path.clone()
+            let fbytes = files[i].bytes
+            let fsha = files[i].sha256.clone()
+            if children.lookup(fpath.clone()).is_some() {
+                check.field = fpath.clone()
+                let child_opt = proj_vpk_check_read(mut check, assets_path, fpath,
+                    .Some(PROJ_COMP_MAX_BYTES), .Some(fbytes), .Some(fsha.clone()))
+                if child_opt is .Some(child_data) {
+                    let child_doc = proj_vpk_decode(child_data.view_of())?
+                    let child_links = proj_vpk_project_links(child_doc, files.view_of(), mut dummy_children, false)?
+                    for k in 0..child_links.len() { links.push(child_links[k].clone()) }
+                }
+            } else {
+                let _ = proj_vpk_check_read(mut check, assets_path, fpath, .None, .Some(fbytes), .Some(fsha))
+            }
+        }
+    }
+    let clean = check.changed.len() == 0u64 && check.missing.len() == 0u64
+    if project_loaded && clean {
+        let link_set = Map.new<str, bool>()
+        for i in 0..links.len() { let _ = link_set.insert(links[i].clone(), true) }
+        for i in 0..files.len() {
+            let p = files[i].path.clone()
+            if link_set.lookup(p.clone()).is_none() && check.missing.lookup(p.clone()).is_none() {
+                let _ = check.extra.insert(p, true)
+            }
+        }
+    }
+    check.field = "directory"
+    proj_vpk_stable(mut check)
+    proj_vpk_dir_check(root_path, directory)?
+    let current = proj_vpk_lstat_checked(root_path)?
+    proj_require(proj_vpk_same(current, original), "directory",
+                 "directory changed during verification")?
+    let asset_bytes: i64 = 0
+    for i in 0..files.len() { asset_bytes += files[i].bytes }
+    let metadata_bytes = data.len().to_i64() + project.len().to_i64()
+    let entries: Vec<PJsonEntry> = []
+    let project_out = proj_vpk_path_join(directory, "project.json")
+    pjson_obj_push(mut entries, "verified", PJson.Bool(true))
+    pjson_obj_push(mut entries, "project", PJson.Str(project_out))
+    pjson_obj_push(mut entries, "source_revision", PJson.Str(source_revision.clone()))
+    pjson_obj_push(mut entries, "revision", PJson.Str(actual.clone()))
+    pjson_obj_push(mut entries, "manifest_sha256", PJson.Str(proj_sha256_bytes(data.view_of())))
+    pjson_obj_push(mut entries, "project_sha256", PJson.Str(project_sha.clone()))
+    pjson_obj_push(mut entries, "references", PJson.Int(links.len().to_i64()))
+    pjson_obj_push(mut entries, "unique_assets", PJson.Int(files.len().to_i64()))
+    pjson_obj_push(mut entries, "asset_bytes", PJson.Int(asset_bytes))
+    pjson_obj_push(mut entries, "metadata_bytes", PJson.Int(metadata_bytes))
+    pjson_obj_push(mut entries, "bytes", PJson.Int(asset_bytes + metadata_bytes))
+    entries
+}
+
+priv fn proj_vpk_verify(directory: str) -> Vec<PJsonEntry> needs { std.sys.Fs, Host } fails { ProjError } {
+    let check = ProjVpkCheck {
+        field: "directory",
+        changed: Map.new<str, PJson>(),
+        missing: Map.new<str, bool>(),
+        extra: Map.new<str, bool>(),
+        stamps: [],
+        inodes: Map.new<str, bool>(),
+    }
+    let outcome: Option<Vec<PJsonEntry>> = .None
+    let failure: Option<ProjVpkAbort> = .None
+    try {
+        outcome = .Some(proj_vpk_scan(directory, mut check)?)
+    } catch {
+        ProjError { code, field, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            failure = .Some(ProjVpkAbort {
+                message: message.clone(),
+                key_field: .Some(field.clone()),
+                not_found: false,
+            })
+        }
+        ProjVpkAbort { message, key_field, not_found } => {
+            failure = .Some(ProjVpkAbort { message: message.clone(), key_field: key_field.clone(), not_found })
+        }
+        std.sys.IoError { kind, .. } => {
+            failure = .Some(ProjVpkAbort {
+                message: kind.message(),
+                key_field: .None,
+                not_found: kind is std.sys.IoKind.NotFound,
+            })
+        }
+    }
+    if failure is .Some(f) {
+        let field = check.field.clone()
+        let reason = proj_vpk_trunc(f.message, 256)
+        if f.not_found {
+            let _ = check.missing.insert(field.clone(), true)
+        } else if check.missing.lookup(field.clone()).is_none() {
+            proj_vpk_ensure_changed_reason(mut check, field, reason)
+        }
+        let key = match f.key_field { .Some(k) => k.clone(), .None => field.clone() }
+        let location = if key == "$" || key == field || key == "out" {
+            field.clone()
+        } else {
+            "$field.${proj_vpk_trunc(key, 192)}"
+        }
+        fail proj_vpk_error(check, location, "$location: $reason; request a fresh package")
+    }
+    let entries: Vec<PJsonEntry> = match outcome { .Some(v) => v, .None => [] }
+    let dirty = proj_vpk_has_changes(check)
+    if dirty {
+        fail proj_vpk_error(check, "directory",
+            "restore changed or missing files and remove extra entries, or request a fresh package")
+    }
+    entries
+}
+
+/// Parse `verify-package DIRECTORY [--json]` and return one JSON reply line.
+priv fn proj_dispatch_verify_package(args: [str]) -> str needs { std.sys.Fs, Host } fails { ProjError } {
+    let directory: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+            continue
+        } else if a.starts_with("-") {
+            fail proj_delegate("verify-package flag $a")
+        } else {
+            if directory.is_some() { fail proj_delegate("extra args for verify-package") }
+            directory = .Some(a.clone())
+        }
+        i += 1u64
+    }
+    let .Some(dir) = directory else { fail proj_delegate("verify-package missing directory") }
+    let entries = proj_vpk_verify(dir)?
+    proj_json_encode(proj_wrap_ok(entries))?
+}

@@ -1,0 +1,239 @@
+/// Shi–Tomasi corners: the smaller eigenvalue of the 3x3 sum of gradient outer
+/// products. Three rows each of tensors and scores suffice for a streaming scan.
+/// Non-maximum suppression breaks equal scores in reading order. A max heap then
+/// visits peaks strongest first, masking a Euclidean disk around each accepted point.
+namespace bloodshot
+
+@derive(Copy)
+pub struct CornerOptions {
+    /// Minimum distance between returned points, in pixels.
+    pub spacing: u64 = 8
+    /// Cutoff as a fraction of the best score, in [0, 1]. Zero still excludes flat regions.
+    pub quality: f32 = 0.01
+    /// At least 3 for the filters; 7 also leaves room for KLT's bilinear gradient halo.
+    pub border: u64 = 7
+}
+
+@derive(Copy)
+priv struct TrackTensor { xx: f32, xy: f32, yy: f32 }
+@derive(Copy)
+priv struct TrackPeak { index: u32, score: f32 }
+
+pub struct CornerDetector {
+    priv width: u64
+    priv height: u64
+    priv tensors: Vec<TrackTensor>
+    priv scores: Vec<f32>
+    priv peaks: Vec<TrackPeak>
+    priv blocked: Vec<u8>
+}
+
+/// Allocate once for images of this size. At most one 3x3 maximum per 2x2 tile.
+pub fn CornerDetector.new(image: GrayImage) -> CornerDetector fails { TrackError } {
+    if !image.valid() { fail TrackError.InvalidImage }
+    let w = image.width
+    let h = image.height
+    CornerDetector {
+        width: w, height: h
+        tensors: Vec.filled(w * 3, TrackTensor { xx: 0.0, xy: 0.0, yy: 0.0 })
+        // Pad the last four-site NMS load; lanes beyond the right border are discarded.
+        scores: Vec.filled(w * 3 + 3, 0.0)
+        peaks: Vec.with_capacity(((w + 1) / 2) * ((h + 1) / 2))
+        blocked: Vec.filled(w * h, 0u8)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn track_gradient(src: [u8], w: u64, i: u64) -> TrackTensor {
+    let x = src[i + 1].to_f32() - src[i - 1].to_f32()
+    let y = src[i + w].to_f32() - src[i - w].to_f32()
+    TrackTensor { xx: x * x, xy: x * y, yy: y * y }
+}
+
+@inline
+priv fn track_tensor_sum(a: TrackTensor, b: TrackTensor, c: TrackTensor) -> TrackTensor {
+    TrackTensor { xx: a.xx + b.xx + c.xx, xy: a.xy + b.xy + c.xy, yy: a.yy + b.yy + c.yy }
+}
+
+@derive(Copy)
+priv struct CornerRowSpec {
+    y: u64
+    ox: u64
+    oy: u64
+}
+
+// Offsets lie in the validated frame or the three-row ring.
+@overflow(wrap)
+priv fn track_score_row(mut d: CornerDetector, src: [u8], support: TrackSupport, spec: CornerRowSpec) {
+    let y = spec.y
+    let ox = spec.ox
+    let oy = spec.oy
+    let w = d.width
+    let row = y * w
+    let target = (y % 3) * w
+    let above = ((y - 1) % 3) * w
+    let other = ((y + 1) % 3) * w
+    let left = track_gradient(src, w, row + 1)
+    let mid = track_gradient(src, w, row + 2)
+    for x in 2..(w - 2) {
+        let right = track_gradient(src, w, row + x + 1)
+        let line = track_tensor_sum(left, mid, right)
+        d.tensors[target + x] = line
+        left = mid
+        mid = right
+        // The tensor is centred one row back. Require seed template support
+        // before NMS, the relative quality cutoff and the point budget.
+        if !support.covers(ox + x, oy + y - 1, 1, 6) {
+            d.scores[above + x] = 0.0
+            continue
+        }
+        let t = track_tensor_sum(d.tensors[other + x], d.tensors[above + x], line)
+        let diff = t.xx - t.yy
+        d.scores[above + x] = 0.5 * (t.xx + t.yy - std.f32.sqrt(diff * diff + 4.0 * t.xy * t.xy))
+    }
+}
+
+/// Earlier neighbours win equal scores. Check four sites together so rejected
+/// pixels don't each incur a chain of unpredictable branches.
+@inline @overflow(wrap)
+priv fn track_peak_mask(s: [f32], top: u64, mid: u64, bottom: u64) -> u32 {
+    let v = std.simd.f32x4.load_slice(s, mid)
+    let earlier = (v > std.simd.f32x4.load_slice(s, top - 1))
+        & (v > std.simd.f32x4.load_slice(s, top))
+        & (v > std.simd.f32x4.load_slice(s, top + 1))
+        & (v > std.simd.f32x4.load_slice(s, mid - 1))
+    let later = (v >= std.simd.f32x4.load_slice(s, bottom - 1))
+        & (v >= std.simd.f32x4.load_slice(s, bottom))
+        & (v >= std.simd.f32x4.load_slice(s, bottom + 1))
+        & (v >= std.simd.f32x4.load_slice(s, mid + 1))
+    ((v > std.simd.f32x4.splat(0.0)) & earlier & later).bitmask()
+}
+
+@overflow(wrap)
+priv fn track_peak_row(mut d: CornerDetector, y: u64, border: u64) {
+    let w = d.width
+    let above = ((y - 1) % 3) * w
+    let here = (y % 3) * w
+    let below = ((y + 1) % 3) * w
+    let x = border
+    while x < w - border {
+        let mask = track_peak_mask(d.scores.view_of(), above + x, here + x, below + x)
+        if mask != 0 {
+            for lane in 0..4 {
+                let i = x + lane
+                if i < w - border && (mask & (1u32 << lane.to_u32())) != 0 {
+                    d.peaks.push(TrackPeak { index: (y * w + i).to_u32(), score: d.scores[here + i] })
+                }
+            }
+        }
+        x += 4
+    }
+}
+
+@inline
+priv fn track_stronger(a: TrackPeak, b: TrackPeak) -> bool {
+    a.score > b.score || (a.score == b.score && a.index < b.index)
+}
+
+priv fn track_sift(mut peaks: Vec<TrackPeak>, start: u64, n: u64) {
+    let i = start
+    let value = peaks[i]
+    while 2 * i + 1 < n {
+        let child = 2 * i + 1
+        if child + 1 < n && track_stronger(peaks[child + 1], peaks[child]) { child += 1 }
+        if !track_stronger(peaks[child], value) { break }
+        peaks[i] = peaks[child]
+        i = child
+    }
+    peaks[i] = value
+}
+
+priv fn track_mark(mut d: CornerDetector, x: u64, y: u64, radius: u64) {
+    let r = std.num.min<u64>(radius, d.width + d.height)
+    if r <= 1 { return }
+    let x0 = if x > r { x - r } else { 0u64 }
+    let y0 = if y > r { y - r } else { 0u64 }
+    let x1 = std.num.min<u64>(x + r, d.width)
+    let y1 = std.num.min<u64>(y + r, d.height)
+    for j in y0..y1 {
+        let dy = if j > y { j - y } else { y - j }
+        let remaining = r * r - dy * dy
+        for i in x0..x1 {
+            let dx = if i > x { i - x } else { x - i }
+            if dx * dx < remaining { d.blocked[j * d.width + i] = 1 }
+        }
+    }
+}
+
+/// Writes only the first `count` entries of `out`. The slice length sets the point budget.
+@budget(max_heap_allocs: 0)
+pub fn CornerDetector.detect(mut d: CornerDetector, image: GrayImage, options: CornerOptions,
+    mut out: [TrackPoint]) -> u64 fails { TrackError } {
+    d.detect_support(image, options, mut out, TrackSupport.all(), 0, 0)?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CornerDetector.detect_support(mut d: CornerDetector, image: GrayImage, options: CornerOptions, mut out: [TrackPoint],
+    support: TrackSupport, ox: u64, oy: u64) -> u64 fails { TrackError } {
+    if !image.valid() || image.width != d.width || image.height != d.height { fail TrackError.InvalidImage }
+    if !(options.quality >= 0.0 && options.quality <= 1.0) { fail TrackError.InvalidOptions }
+    let border = std.num.max<u64>(3, options.border)
+    if out.len == 0 || border > (d.width - 1) / 2 || border > (d.height - 1) / 2 { return 0 }
+    d.peaks.clear()
+    for y in 1..(d.height - 1) {
+        track_score_row(mut d, image.pixels.view_of(), support, CornerRowSpec { y, ox, oy })
+        if y >= border + 2 && y - 2 < d.height - border { track_peak_row(mut d, y - 2, border) }
+    }
+    let n = d.peaks.len()
+    if n == 0 { return 0 }
+    for j in 0..(n / 2) { track_sift(mut d.peaks, n / 2 - 1 - j, n) }
+    let cutoff = d.peaks[0].score * options.quality
+    if options.spacing > 1 {
+        for b in mut d.blocked { b = 0 }
+    }
+    let count: u64 = 0
+    while n > 0 && count < out.len {
+        let peak = d.peaks[0]
+        if peak.score < cutoff { break }
+        n -= 1
+        if n > 0 {
+            d.peaks[0] = d.peaks[n]
+            track_sift(mut d.peaks, 0, n)
+        }
+        let i = peak.index.to_u64()
+        if options.spacing <= 1 || d.blocked[i] == 0 {
+            let x = i % d.width
+            let y = i / d.width
+            out[count] = TrackPoint { x: x.to_f64(), y: y.to_f64() }
+            count += 1
+            track_mark(mut d, x, y, options.spacing)
+        }
+    }
+    count
+}
+
+test "track: Shi–Tomasi suppresses adjacent ties and enforces spacing even at equal scores" {
+    let g = GrayImage { width: 48, height: 48, pixels: Vec.filled(2304, 0u8) }
+    let detector = CornerDetector.new(g)?
+    let points: [TrackPoint; 16] = [TrackPoint { x: 0.0, y: 0.0 }; 16]
+    for y in 15..32 {
+        for x in 15..32 { g.pixels[48 * y + x] = 255 }
+    }
+    assert detector.detect(g, CornerOptions { spacing: 0 }, mut points)? == 4
+    assert points[0].x == 15.0 && points[0].y == 15.0
+    assert points[3].x == 31.0 && points[3].y == 31.0
+    assert detector.detect(g, CornerOptions { spacing: 16 }, mut points)? == 4
+    assert detector.detect(g, CornerOptions { spacing: 17 }, mut points)? == 2
+    assert points[1].x == 31.0 && points[1].y == 31.0
+    assert detector.detect(g, CornerOptions { spacing: 18446744073709551615 }, mut points)? == 1
+    assert (try detector.detect(g, CornerOptions { quality: std.f32.NAN }, mut points)).is_err()
+}
+
+test "track: neither a flat field nor a straight edge is a corner" {
+    let g = GrayImage { width: 40, height: 40, pixels: Vec.filled(1600, 92u8) }
+    let detector = CornerDetector.new(g)?
+    let points: [TrackPoint; 1] = [TrackPoint { x: 0.0, y: 0.0 }]
+    assert detector.detect(g, CornerOptions {}, mut points)? == 0
+    for i in 0..800 { g.pixels[i] = 0 }
+    assert detector.detect(g, CornerOptions {}, mut points)? == 0
+}

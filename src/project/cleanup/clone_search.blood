@@ -1,0 +1,433 @@
+/// Rank live clone offsets from exterior plate pixels, on the solved plane.
+///
+/// Performs mask stencil sampling,
+/// directional contrast statistics, bounded coarse-to-fine search, projective
+/// donor coverage and preview-plate probing through `proj_pv_*`.
+namespace bloodshot
+
+@derive(Copy)
+priv struct ProjCsPix { r: f64, g: f64, b: f64, d1: f64, d2: f64 }
+@derive(Copy)
+priv struct ProjCsPt { x: f64, y: f64 }
+@derive(Copy)
+priv struct ProjCsOff { x: i64, y: i64 }
+@derive(Copy)
+priv struct ProjCsAxis { ar: f64, ai: f64, span: f64 }
+@derive(Copy)
+priv struct ProjCsRow { score: f64, dx: i64, dy: i64, terms: [f64; 5] }
+priv struct ProjCsFrame {
+    raw: Vec<u8>, motion: [f64; 9], ring: Vec<Option<ProjCsPix>>, ring_count: i64,
+    base: [f64; 5], low: f64, high: f64, grain: f64,
+}
+priv fn proj_cs_io_message(kind: std.sys.IoKind, path: str) -> str {
+    proj_io_errno_message(kind, path, "cannot read file: $path")
+}
+priv fn proj_cs_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ProjError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail proj_failed(proj_cs_io_message(kind, path))
+    }
+}
+
+priv fn proj_cs_covered_inner(track: PJson, poses: [i64], corners: [f64; 8],
+    off: ProjCsOff, smooth: f64, min_conf: f64) -> bool fails { ProjError } {
+    let frames_v = pjson_get(track, "frames") ?? PJson.Null
+    let .Arr(track_frames) = frames_v else { return false }
+    let tw = (pjson_get_i64(track, "width") ?? 0i64).to_f64()
+    let th = (pjson_get_i64(track, "height") ?? 0i64).to_f64()
+    let dxf = off.x.to_f64()
+    let dyf = off.y.to_f64()
+    let shifted: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..8u64 {
+        let delta = if (i % 2u64) == 0u64 { dxf } else { dyf }
+        shifted[i] = corners[i] - delta
+    }
+    let patch_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut patch_e, "dx", PJson.Float(dxf))
+    pjson_obj_push(mut patch_e, "dy", PJson.Float(dyf))
+    pjson_obj_push(mut patch_e, "smooth", PJson.Float(smooth))
+    let patch = PJson.Obj(move patch_e)
+    for pi in 0..poses.len() {
+        let index = poses[pi]
+        let key = track_frames[index.to_u64()]
+        let motion_opt = proj_pin_motion_matrix(pjson_get(key, "motion") ?? PJson.Null)
+        let .Some(motion) = motion_opt else { return false }
+        let src = proj_pin_project(shifted, motion)?
+        let mn = src[0]
+        let max_x = src[0]
+        let max_y = src[1]
+        for k in 0..8u64 {
+            let v = src[k]
+            if v < mn { mn = v }
+            if (k % 2u64) == 0u64 {
+                if v > max_x { max_x = v }
+            } else {
+                if v > max_y { max_y = v }
+            }
+        }
+        if mn < 1.0 || max_x > tw - 1.0 || max_y > th - 1.0 { return false }
+        if smooth != 0.0 {
+            let dst = proj_pin_project(corners, motion)?
+            let image = proj_pin_clone_points(track, index, patch, min_conf)?
+            let sign = proj_pin_winding(image)
+            for e in 0..4u64 {
+                let ai = e * 2u64
+                let bi = ((e + 1u64) % 4u64) * 2u64
+                let a_re = image[ai]
+                let a_im = image[ai + 1u64]
+                let b_re = image[bi]
+                let b_im = image[bi + 1u64]
+                let edx = b_re - a_re
+                let edy = b_im - a_im
+                for k in 0..4u64 {
+                    let px = dst[k * 2u64] - a_re
+                    let py = dst[k * 2u64 + 1u64] - a_im
+                    let val = sign.to_f64() * (edx * py - edy * px)
+                    if val <= 0.0 { return false }
+                }
+            }
+        }
+    }
+    true
+}
+priv fn proj_cs_covered(track: PJson, poses: [i64], corners: [f64; 8], off: ProjCsOff,
+    smooth: f64, min_conf: f64) -> bool fails { ProjError } {
+    let ok = true
+    try {
+        let inner = proj_cs_covered_inner(track, poses, corners, off, smooth, min_conf)?
+        if !inner { ok = false }
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Rank up to three live planar donors for `project clone --suggest`.
+priv fn proj_cs_suggest(doc: PJson, media: [ProjMediaMetadata], plate: PJson, track: PJson,
+    start: i64, pictures: [i64], quad: [f64; 8], rect: [i64; 4], mask: PJson,
+    center: [f64; 2], smooth: f64, min_confidence: f64, loss: str) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(size_items) = size_v else {
+        fail proj_problem("invalid", "size", "expected [width,height]")
+    }
+    let w = pjson_as_i64(size_items[0]) ?? 0i64
+    let h = pjson_as_i64(size_items[1]) ?? 0i64
+    proj_require(w * h <= 4096i64 * 2160i64, "size",
+                 "suggest supports up to 4096 x 2160 total pixels")?
+    proj_require(smooth >= 0.0 && smooth <= 12.0
+                 && min_confidence >= 0.0 && min_confidence <= 1.0,
+                 "suggest", "invalid smoothing or confidence")?
+    let times = Map.new<i64, i64>()
+    for k in 0..pictures.len() {
+        times.insert(pictures[k], start + k.to_i64())
+    }
+    let tkeys = times.keys()
+    proj_require(tkeys.len() <= 16384u64, "range",
+                 "select at most 16384 distinct pictures for suggestions")?
+    let track_frames_v = pjson_get(track, "frames") ?? PJson.Null
+    let .Arr(track_frames) = track_frames_v else {
+        fail proj_problem("invalid", "track", "frame count does not match [from, to)")
+    }
+    let poses_set = Set.new<i64>()
+    let poses_vec: Vec<i64> = []
+    let observed: Vec<i64> = []
+    let last: Option<i64> = .None
+    for i in 0..track_frames.len() {
+        let key = track_frames[i]
+        let status_t = pjson_str_eq(pjson_get(key, "status") ?? PJson.Null, "tracked")
+        let conf_f = pjson_as_f64(pjson_get(key, "confidence") ?? PJson.Null) ?? 0.0
+        if status_t && conf_f >= min_confidence { last = .Some(i.to_i64()) }
+        let frame_num = pjson_get_i64(key, "frame") ?? 0i64
+        if times.lookup(frame_num) is .None { continue }
+        let last_i = match last { .Some(v) => v, .None => -1i64 }
+        if i.to_i64() == last_i && last.is_some() {
+            observed.push(frame_num)
+            if !poses_set.contains(i.to_i64()) {
+                let _ = poses_set.insert(i.to_i64())
+                poses_vec.push(i.to_i64())
+            }
+        } else if loss == "hold" && last.is_some() {
+            if !poses_set.contains(last_i) {
+                let _ = poses_set.insert(last_i)
+                poses_vec.push(last_i)
+            }
+        } else if loss == "error" {
+            fail proj_problem("invalid", "track", "no usable pose at picture ${frame_num}")
+        }
+    }
+    proj_require(observed.len() > 0u64, "track",
+                 "need a tracked picture in the selected range")?
+    let reference = pjson_get_i64(track, "reference") ?? (pjson_get_i64(track, "from") ?? 0i64)
+    let probes: Vec<i64> = []
+    for k in 0..5u64 {
+        let idx_f = proj_round_even_f64(((observed.len() - 1u64) * k).to_f64() / 4.0)
+        let val = observed[idx_f.to_i64().to_u64()]
+        let exists = false
+        for p in 0..probes.len() {
+            if probes[p] == val { exists = true }
+        }
+        if !exists { probes.push(val) }
+    }
+    let ref_seen = for i in 0..observed.len() {
+        if observed[i] == reference { break true }
+    } else { false }
+    let ref_in_probes = for i in 0..probes.len() {
+        if probes[i] == reference { break true }
+    } else { false }
+    if ref_seen && !ref_in_probes {
+        let best_i = 0u64
+        let diff0 = probes[0] - reference
+        let best_d = if diff0 < 0i64 { -diff0 } else { diff0 }
+        let best_n = probes[0]
+        for i in 1..probes.len() {
+            let diff = probes[i] - reference
+            let dd = if diff < 0i64 { -diff } else { diff }
+            let nn = probes[i]
+            if dd < best_d || (dd == best_d && nn < best_n) {
+                best_i = i
+                best_d = dd
+                best_n = nn
+            }
+        }
+        let next: Vec<i64> = Vec.with_capacity<i64>(probes.len() - 1u64)
+        for i in 0..probes.len() {
+            if i != best_i { next.push(probes[i]) }
+        }
+        probes = move next
+        probes.push(reference)
+    }
+    probes.sort_by(|a: i64, b: i64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+
+    let clip_e: Vec<PJsonEntry> = []
+    let plate_e = pjson_obj_entries(plate)
+    for i in 0..plate_e.len() {
+        if plate_e[i].key != "parent" {
+            pjson_obj_push(mut clip_e, plate_e[i].key.clone(), pjson_clone(plate_e[i].value))
+        }
+    }
+    let src_id = pjson_get_str(plate, "src") ?? ""
+    let doc_media = pjson_get(doc, "media") ?? PJson.Null
+    let media_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut media_e, src_id.clone(),
+                   pjson_get(doc_media, src_id) ?? PJson.Null)
+    let scene_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut scene_e, "version", pjson_get(doc, "version") ?? PJson.Null)
+    pjson_obj_push(mut scene_e, "size", pjson_get(doc, "size") ?? PJson.Null)
+    pjson_obj_push(mut scene_e, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    pjson_obj_push(mut scene_e, "clips", PJson.Arr([PJson.Obj(move clip_e)]))
+    pjson_obj_push(mut scene_e, "media", PJson.Obj(move media_e))
+    let scene = PJson.Obj(move scene_e)
+    let rev = proj_revision(scene)?
+    let tfrom = pjson_get_i64(track, "from") ?? 0i64
+
+    let max_edge = if w > h { w } else { h }
+    let player = proj_pv_open(w, h, max_edge, true, .None, "metal")?
+    let built = try {
+        let out: Vec<ProjCsFrame> = Vec.with_capacity<ProjCsFrame>(probes.len())
+        let no_children: [ProjChildComp] = []
+        let empty_pins = Map.new<str, PJson>()
+        let pi = 0u64
+        while pi < probes.len() {
+            let f = probes[pi]
+            let iframe = times.lookup(f) ?? 0i64
+            let raw_path = proj_pv_scaled_raw(mut player, scene, media, no_children, empty_pins,
+                rev, iframe, w, h, .None)?
+            let raw = proj_cs_read_bytes(raw_path)?
+            let opaque = raw.len() == (w * h * 4i64).to_u64()
+            if opaque {
+                let idx = 3u64
+                while idx < raw.len() {
+                    if raw[idx] != 255u8 { opaque = false; break }
+                    idx += 4u64
+                }
+            }
+            proj_require(opaque, "plate", "expected an opaque movie at every sample")?
+            let key = track_frames[(f - tfrom).to_u64()]
+            let motion_opt = proj_pin_motion_matrix(pjson_get(key, "motion") ?? PJson.Null)
+            let .Some(motion) = motion_opt else {
+                fail proj_problem("invalid", "track", "frame ${f}: expected a finite 3x3 motion matrix")
+            }
+            let (ring, ring_count, base, low, high, grain) =
+                proj_cs_ring(raw.view_of(), [w, h], quad, motion)?
+            out.push(ProjCsFrame {
+                raw: move raw,
+                motion: motion,
+                ring: move ring,
+                ring_count: ring_count,
+                base: base,
+                low: low,
+                high: high,
+                grain: grain,
+            })
+            pi += 1u64
+        }
+        out
+    } catch {
+        ProjError { code, field, message, extra } => {
+            proj_pv_close(mut player)
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    proj_pv_close(mut player)
+    let frames = move built
+
+    let axes: Vec<ProjCsAxis> = []
+    let max_len = 0.0
+    for e in 0..4u64 {
+        let ai = e * 2u64
+        let bi = ((e + 1u64) % 4u64) * 2u64
+        let ax = quad[ai]
+        let ay = quad[ai + 1u64]
+        let bx = quad[bi]
+        let by = quad[bi + 1u64]
+        let edx = bx - ax
+        let edy = by - ay
+        let elen = std.f64.hypot(edx, edy)
+        if elen > max_len { max_len = elen }
+        let ar = edx / elen
+        let ai_c = -edy / elen
+        let min_s = 0.0
+        let max_s = 0.0
+        for k in 0..4u64 {
+            let px = quad[k * 2u64]
+            let py = quad[k * 2u64 + 1u64]
+            let sp = ar * py + ai_c * px
+            if k == 0u64 {
+                min_s = sp
+                max_s = sp
+            } else {
+                if sp < min_s { min_s = sp }
+                if sp > max_s { max_s = sp }
+            }
+        }
+        axes.push(ProjCsAxis { ar: ar, ai: ai_c, span: max_s - min_s + 5.0 })
+    }
+    let vx = quad[4] - quad[0]
+    let vy = quad[5] - quad[1]
+    let wx = quad[6] - quad[2]
+    let wy = quad[7] - quad[3]
+    let area = std.f64.abs(vx * wy - vy * wx) / 2.0
+    let scale = std.f64.max(1.0, std.f64.sqrt(area))
+    let radius = std.f64.max(96.0, 2.5 * max_len)
+    let step = std.f64.ceil(radius / 18.0).to_i64()
+    let (seam, core) = proj_cs_stencil(quad, rect, mask)?
+
+    let grid_offsets: Vec<ProjCsOff> = []
+    let gstep = 18i64 * step
+    let gx = -gstep
+    while gx <= gstep {
+        let gy = -gstep
+        while gy <= gstep {
+            grid_offsets.push(ProjCsOff { x: gx, y: gy })
+            gy += step
+        }
+        gx += step
+    }
+    let coarse: Vec<ProjCsPt> = []
+    let ci = 0u64
+    while ci < core.len() {
+        coarse.push(core[ci])
+        ci += 16u64
+    }
+    let ranked_coarse = proj_cs_rank(frames.view_of(), [w, h], quad, axes.view_of(),
+        scale, seam.view_of(), coarse.view_of(), grid_offsets.view_of())
+    let seeds: Vec<ProjCsOff> = []
+    let min_sep = std.f64.max(step.to_f64(), scale / 3.0)
+    for ri in 0..ranked_coarse.len() {
+        let row = ranked_coarse[ri]
+        let far = for si in 0..seeds.len() {
+            let odx = (row.dx - seeds[si].x).to_f64()
+            let ody = (row.dy - seeds[si].y).to_f64()
+            if std.f64.hypot(odx, ody) < min_sep { break false }
+        } else { true }
+        if far {
+            seeds.push(ProjCsOff { x: row.dx, y: row.dy })
+            if seeds.len() == 12u64 { break }
+        }
+    }
+    let delta: Vec<i64> = []
+    let di = -2i64
+    while di <= 2i64 {
+        let val = proj_round_even_f64(di.to_f64() * step.to_f64() / 3.0).to_i64()
+        delta.push(val)
+        di += 1i64
+    }
+    let fine: Vec<ProjCsOff> = []
+    for si in 0..seeds.len() {
+        for ai in 0..delta.len() {
+            for bi in 0..delta.len() {
+                let ox = seeds[si].x + delta[ai]
+                let oy = seeds[si].y + delta[bi]
+                let dup = for fi in 0..fine.len() {
+                    if fine[fi].x == ox && fine[fi].y == oy { break true }
+                } else { false }
+                if !dup { fine.push(ProjCsOff { x: ox, y: oy }) }
+            }
+        }
+    }
+    let ranked = proj_cs_rank(frames.view_of(), [w, h], quad, axes.view_of(),
+        scale, seam.view_of(), core.view_of(), fine.view_of())
+    let results_off: Vec<ProjCsOff> = []
+    let suggestions: Vec<PJson> = []
+    let limit = if ranked.len() < 48u64 { ranked.len() } else { 48u64 }
+    let ri = 0u64
+    while ri < limit && suggestions.len() < 3u64 {
+        let row = ranked[ri]
+        let close = for rj in 0..results_off.len() {
+            let odx = (row.dx - results_off[rj].x).to_f64()
+            let ody = (row.dy - results_off[rj].y).to_f64()
+            if std.f64.hypot(odx, ody) < scale / 2.0 { break true }
+        } else { false }
+        ri += 1u64
+        if close { continue }
+        let off = ProjCsOff { x: row.dx, y: row.dy }
+        if !proj_cs_covered(track, poses_vec.view_of(), quad, off, smooth, min_confidence)? {
+            continue
+        }
+        let entry: Vec<PJsonEntry> = []
+        let sample_pair: Vec<PJson> = Vec.with_capacity<PJson>(2u64)
+        sample_pair.push(PJson.Float(center[0] - row.dx.to_f64()))
+        sample_pair.push(PJson.Float(center[1] - row.dy.to_f64()))
+        pjson_obj_push(mut entry, "sample", PJson.Arr(move sample_pair))
+        let offset_pair: Vec<PJson> = Vec.with_capacity<PJson>(2u64)
+        offset_pair.push(PJson.Float(row.dx.to_f64()))
+        offset_pair.push(PJson.Float(row.dy.to_f64()))
+        pjson_obj_push(mut entry, "offset", PJson.Arr(move offset_pair))
+        pjson_obj_push(mut entry, "score", PJson.Float(proj_flw_round_nd(row.score, 3u8)))
+        let keys = ["seam_rgb_rms", "chroma_penalty", "texture_delta", "outlier_penalty", "near_penalty"]
+        for ti in 0..5u64 {
+            pjson_obj_push(mut entry, keys[ti],
+                           PJson.Float(proj_flw_round_nd(row.terms[ti], 3u8)))
+        }
+        suggestions.push(PJson.Obj(move entry))
+        results_off.push(off)
+    }
+    proj_require(suggestions.len() > 0u64, "suggest",
+                 "no separate in-frame donor found; try a smaller target or shorter range")?
+
+    let search_e: Vec<PJsonEntry> = []
+    let pictures_out: Vec<PJson> = Vec.with_capacity<PJson>(probes.len())
+    for i in 0..probes.len() { pictures_out.push(PJson.Int(probes[i])) }
+    pjson_obj_push(mut search_e, "pictures", PJson.Arr(move pictures_out))
+    let frames_out: Vec<PJson> = Vec.with_capacity<PJson>(probes.len())
+    for i in 0..probes.len() {
+        frames_out.push(PJson.Int(times.lookup(probes[i]) ?? 0i64))
+    }
+    pjson_obj_push(mut search_e, "frames", PJson.Arr(move frames_out))
+    pjson_obj_push(mut search_e, "poses_checked", PJson.Int(poses_vec.len().to_i64()))
+    pjson_obj_push(mut search_e, "advisory",
+        PJson.Str("Lower is better. Check for repeated detail or passing objects. The guarded ops use the first offset; reuse any other with --offset."))
+    let out_e: Vec<PJsonEntry> = Vec.with_capacity<PJsonEntry>(2u64)
+    pjson_obj_push(mut out_e, "suggestions", PJson.Arr(move suggestions))
+    pjson_obj_push(mut out_e, "search", PJson.Obj(move search_e))
+    PJson.Obj(move out_e)
+}

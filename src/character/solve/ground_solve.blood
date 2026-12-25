@@ -1,0 +1,555 @@
+/// Sole footprint queries, relative depth solve, bounded 3N height optimizer, and swing-foot
+/// angle fitting for direct-take grounding (companion to `ground.blood`).
+///
+/// Functions and constants are `priv` (visible across `namespace bloodshot`) to stay within
+/// `unwired_cap`.
+namespace bloodshot
+
+/// Side of a grounded foot (matches `ground.SIDES` ordering).
+@derive(Copy)
+priv enum PerfGroundSide {
+    Left
+    Right
+}
+
+/// One ankle joint index and its side in the 22-joint rig (matches `ground.ANKLES` / `SIDES`).
+@derive(Copy)
+priv struct PerfGroundFoot {
+    ankle: u64
+    side: PerfGroundSide
+}
+
+/// Left and right ankle entries in the 22-joint rig.
+priv const PERF_GROUND_FEET: [PerfGroundFoot; 2] = [
+    PerfGroundFoot { ankle: 12, side: PerfGroundSide.Left },
+    PerfGroundFoot { ankle: 16, side: PerfGroundSide.Right },
+]
+
+/// Optional measured knee flexion `(measured, weight)` matrices (`frames x 2`) from
+/// `perf_loco_leg_bends`.
+pub struct PerfGroundFlexion {
+    pub measured: Mat
+    pub weight: Mat
+}
+
+/// Objective for the bounded `3N` pelvis/ankle height solve (matches `ground._heights.objective`).
+/// Variables are flattened frame-major `[n * 3]` as `(delta_pelvis, delta_left, delta_right)`.
+pub struct PerfGroundHeightObj {
+    pub n: u64
+    pub a: f64
+    pub b: f64
+    pub horizontal_sq: Vec<f64>
+    pub vertical: Vec<f64>
+    pub heights: Vec<f64>
+    pub target: Vec<f64>
+    pub reference: Vec<f64>
+    pub fidelity: Vec<f64>
+    pub w_linear: f64
+    pub w_angular: f64
+    pub w_jerk: f64
+    pub steady: bool
+}
+
+/// Rounds `x` to `scale` (`10^dec`) using ties-to-even, normalizing `-0.0` to `0.0`.
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_ground_round(x: f64, scale: f64) -> f64 {
+    std.f64.round_ties_even(x * scale) / scale + 0.0
+}
+
+/// Normalizes a 2D vector, dividing by `max(norm, 1e-10)` (matches `body.unit` on 2D rows).
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_ground_unit2(x: f64, y: f64) -> (f64, f64) {
+    let n = std.f64.max(std.f64.sqrt(x * x + y * y), 1.0e-10)
+    (x / n, y / n)
+}
+
+/// Returns true when at least one canonical support patch slot is present (matches `bool(patches)`).
+@budget(max_heap_allocs: 0)
+priv fn perf_ground_has_patches(patches: PerfSupMasks) -> bool {
+    for s in 0..8u64 {
+        if patches.present[s] { return true }
+    }
+    false
+}
+
+/// Extracts one side's boolean column from a frame-major `[n * 2]` mask.
+priv fn perf_ground_side_mask(mask: [bool], n: u64, side: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n { out.push(mask[f * 2 + side]) }
+    out
+}
+
+/// Packs a slice of 3D vectors into an `n x 3` `Mat`.
+priv fn perf_ground_vec3_mat(vs: [PerfVec3]) -> Mat {
+    let n = vs.len()
+    let m = mat_zeros(n, 3)
+    for f in 0..n { perf_sup_set_row(mut m, f, vs[f]) }
+    m
+}
+
+/// Lowest edge of a conservative footprint around the boot's sole (matches `ground.floor_height`),
+/// flattened frame-major `[n * 2]` for the left and right ankle.
+priv fn perf_ground_floor_height(p: [PerfVec3], g: [PerfMat3]) -> Vec<f64> {
+    let n = p.len() / PERF_RIG_JOINTS
+    let out = vec_zeros(n * 2)
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        for side in 0..2u64 {
+            let ankle = PERF_GROUND_FEET[side].ankle
+            let row = pm3_row(g[base + ankle], 1)
+            let best = std.f64.INFINITY
+            for xi in 0..2u64 {
+                let x = if xi == 0 { -0.082 } else { 0.082 }
+                for zi in 0..2u64 {
+                    let z = if zi == 0 { -0.083 } else { 0.185 }
+                    let v = row.x * x + row.y * (-PERF_SOLE_M) + row.z * z
+                    if v < best { best = v }
+                }
+            }
+            out[f * 2 + side] = p[base + ankle].y + best
+        }
+    }
+    out
+}
+
+/// Rear sole ends at the ball; the toe has its own pitch through release
+/// (matches `ground._articulated_floor`), flattened frame-major `[n * 2]`.
+priv fn perf_ground_articulated_floor(p: [PerfVec3], g: [PerfMat3]) -> Vec<f64> {
+    let n = p.len() / PERF_RIG_JOINTS
+    let out = vec_zeros(n * 2)
+    let off13 = perf_offset(13)
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        for side in 0..2u64 {
+            let ankle = PERF_GROUND_FEET[side].ankle
+            let toe = ankle + 1
+            let a_row = pm3_row(g[base + ankle], 1)
+            let t_row = pm3_row(g[base + toe], 1)
+            let rear = std.f64.INFINITY
+            for xi in 0..2u64 {
+                let x = if xi == 0 { -0.082 } else { 0.082 }
+                for zi in 0..2u64 {
+                    let z = if zi == 0 { -0.083 } else { 0.075 }
+                    let v = a_row.x * x + a_row.y * (-PERF_SOLE_M) + a_row.z * z
+                    if v < rear { rear = v }
+                }
+            }
+            let pad_min = std.f64.INFINITY
+            for xi in 0..2u64 {
+                let x = if xi == 0 { -0.065 } else { 0.065 }
+                for zi in 0..2u64 {
+                    let z = if zi == 0 { 0.0 } else { 0.053 }
+                    let v = t_row.x * x + t_row.y * (-PERF_FORE_PAD) + t_row.z * z
+                    if v < pad_min { pad_min = v }
+                }
+            }
+            let front = pv3_dot(a_row, off13) + pad_min
+            out[f * 2 + side] = p[base + ankle].y + std.f64.min(rear, front)
+        }
+    }
+    out
+}
+
+/// Solves smooth relative root depth increments from support velocities (matches `ground._depth`).
+/// Without support there is no measurement of absolute range; bridges short gaps and settles
+/// velocity toward zero.
+priv fn perf_ground_depth(
+    p: [PerfVec3], contact: [bool], fps: f64,
+) -> Vec<f64> fails { LinalgError } {
+    if p.len() % PERF_RIG_JOINTS != 0 {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let frames = p.len() / PERF_RIG_JOINTS
+    if contact.len() != frames * 2 {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    if frames == 0 { return [] }
+    if frames == 1 { return vec_zeros(1) }
+    let n = frames - 1
+    let system = band_spd_new(n, 1)
+    let rhs = vec_zeros(n)
+    for f in 0..n {
+        let cnt: f64 = 0.0
+        let sum_dz: f64 = 0.0
+        for s in 0..2u64 {
+            if contact[(f + 1) * 2 + s] && contact[f * 2 + s] {
+                cnt += 1.0
+                let j = PERF_GROUND_FEET[s].ankle
+                let z0 = p[f * PERF_RIG_JOINTS + j].z
+                let z1 = p[(f + 1) * PERF_RIG_JOINTS + j].z
+                sum_dz += z1 - z0
+            }
+        }
+        band_spd_add_lower(mut system, f, f, cnt + 0.035)?
+        rhs[f] = -sum_dz
+    }
+    let scale = fps * 0.12
+    let d1: [f64; 2] = [-1.0, 1.0]
+    perf_add_diff_gram(mut system, n, d1, scale * scale)?
+    let velocity = band_spd_solve(system, rhs.view_of())?
+    let out = vec_zeros(frames)
+    let acc: f64 = 0.0
+    for f in 0..n {
+        acc += velocity[f]
+        out[f + 1] = acc
+    }
+    out
+}
+
+/// Evaluates `PerfGroundHeightObj` cost and analytic gradient (`2 * grad`).
+/// Accumulates `w * ||D2 v||^2` and `w * D2^T (D2 v)` directly (and `D3` for `steady` pelvis jerk)
+/// to avoid catastrophic cancellation while matching `v^T (w D^T D) v` identically.
+priv fn perf_ground_height_eval(obj: PerfGroundHeightObj, x: [f64], mut grad: Vec<f64>) -> f64 {
+    let n = obj.n
+    let ab = obj.a * obj.b
+    let inv_2ab = 0.5 / ab
+    let a2b2 = obj.a * obj.a + obj.b * obj.b
+
+    let y = vec_zeros(n * 3)
+    let smooth = vec_zeros(n * 3)
+    let angle = vec_zeros(n * 2)
+    let accel = vec_zeros(n * 2)
+    let gap_buf = vec_zeros(n * 2)
+    let sine_buf = vec_zeros(n * 2)
+
+    let cost = 0.0
+    for f in 0..n {
+        let b3 = f * 3
+        let d0 = x[b3]
+        for k in 0..3u64 {
+            let dk = x[b3 + k]
+            y[b3 + k] = obj.heights[b3 + k] + dk
+            let r = dk - obj.target[b3 + k]
+            cost += r * r
+        }
+        let b2 = f * 2
+        for s in 0..2u64 {
+            let idx = b2 + s
+            let gap = obj.vertical[idx] + d0 - x[b3 + 1 + s]
+            let cosine = (obj.horizontal_sq[idx] + gap * gap - a2b2) * inv_2ab
+            // Continue acos along its tangent near the singularity. Trial steps can exceed full
+            // reach; the final IK uses exact lengths.
+            let c = std.f64.clamp(cosine, -0.999, 0.99)
+            let sine = std.f64.sqrt(1.0 - c * c)
+            let ang = std.f64.acos(c) - (cosine - c) / sine
+            let bend = ang - obj.reference[idx]
+            cost += obj.fidelity[idx] * bend * bend
+            angle[idx] = ang
+            gap_buf[idx] = gap
+            sine_buf[idx] = sine
+        }
+    }
+
+    if n >= 3 {
+        let wl = obj.w_linear
+        let wa = obj.w_angular
+        for r in 0u64..(n - 2) {
+            let r0 = r * 3
+            let r1 = r0 + 3
+            let r2 = r0 + 6
+            for k in 0..3u64 {
+                let d2 = y[r0 + k] - 2.0 * y[r1 + k] + y[r2 + k]
+                let wd = wl * d2
+                cost += wd * d2
+                smooth[r0 + k] += wd
+                smooth[r1 + k] -= 2.0 * wd
+                smooth[r2 + k] += wd
+            }
+            let a0 = r * 2
+            let a1 = a0 + 2
+            let a2 = a0 + 4
+            for s in 0..2u64 {
+                let d2 = angle[a0 + s] - 2.0 * angle[a1 + s] + angle[a2 + s]
+                let wd = wa * d2
+                cost += wd * d2
+                accel[a0 + s] += wd
+                accel[a1 + s] -= 2.0 * wd
+                accel[a2 + s] += wd
+            }
+        }
+    }
+
+    if obj.steady && n >= 4 {
+        let wj = obj.w_jerk
+        for r in 0u64..(n - 3) {
+            let r0 = r * 3
+            let r1 = r0 + 3
+            let r2 = r0 + 6
+            let r3 = r0 + 9
+            let d3 = -y[r0] + 3.0 * y[r1] - 3.0 * y[r2] + y[r3]
+            let wd = wj * d3
+            cost += wd * d3
+            smooth[r0] -= wd
+            smooth[r1] += 3.0 * wd
+            smooth[r2] -= 3.0 * wd
+            smooth[r3] += wd
+        }
+    }
+
+    for f in 0..n {
+        let b3 = f * 3
+        let b2 = f * 2
+        let g0 = (x[b3] - obj.target[b3]) + smooth[b3]
+        let g1 = (x[b3 + 1] - obj.target[b3 + 1]) + smooth[b3 + 1]
+        let g2 = (x[b3 + 2] - obj.target[b3 + 2]) + smooth[b3 + 2]
+        let bend0 = angle[b2] - obj.reference[b2]
+        let bend1 = angle[b2 + 1] - obj.reference[b2 + 1]
+        let f0 = -gap_buf[b2] / (ab * sine_buf[b2]) * (accel[b2] + obj.fidelity[b2] * bend0)
+        let f1 = -gap_buf[b2 + 1] / (ab * sine_buf[b2 + 1])
+            * (accel[b2 + 1] + obj.fidelity[b2 + 1] * bend1)
+        grad[b3] = 2.0 * (g0 + f0 + f1)
+        grad[b3 + 1] = 2.0 * (g1 - f0)
+        grad[b3 + 2] = 2.0 * (g2 - f1)
+    }
+    cost
+}
+
+impl LbfgsbObjective for PerfGroundHeightObj {
+    fn eval(obj: PerfGroundHeightObj, x: [f64], mut grad: Vec<f64>) -> f64 {
+        perf_ground_height_eval(obj, x, mut grad)
+    }
+}
+
+/// Segment lengths and smoothing settings for `perf_ground_heights`.
+@derive(Copy)
+priv struct PerfGroundHeightsSpec {
+    a: f64
+    b: f64
+    fps: f64
+    steady: bool
+}
+
+/// Fits pelvis and ankle heights together before solving fixed-length knees
+/// (matches `ground._heights`). Updates free ankle heights in `p` in place and returns the
+/// per-frame pelvis vertical shift `dy`.
+priv fn perf_ground_heights(
+    mut p: Vec<PerfVec3>,
+    original: [PerfVec3],
+    contact: [bool],
+    floor: [f64],
+    spec: PerfGroundHeightsSpec,
+    flexion: Option<PerfGroundFlexion>,
+) -> Vec<f64> fails { PerfError, LinalgError } {
+    let a = spec.a
+    let b = spec.b
+    let fps = spec.fps
+    let steady = spec.steady
+    let n = p.len() / PERF_RIG_JOINTS
+    if n == 0 { return [] }
+    let max_reach = a + b - 0.001
+    let max_reach_sq = max_reach * max_reach
+    let a2b2 = a * a + b * b
+    let inv_2ab = 0.5 / (a * b)
+
+    let horizontal_sq = vec_zeros(n * 2)
+    let reach = vec_zeros(n * 2)
+    let vertical = vec_zeros(n * 2)
+    let heights = vec_zeros(n * 3)
+    let target = vec_zeros(n * 3)
+    let lower = vec_zeros(n * 3)
+    let upper = vec_zeros(n * 3)
+    let reference = vec_zeros(n * 2)
+    let fidelity = vec_zeros(n * 2)
+    let base_fid: f64 = 0.035 * 0.035
+
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        let b3 = f * 3
+        let b2 = f * 2
+        heights[b3] = p[base].y
+        lower[b3] = -std.f64.INFINITY
+        let up0 = std.f64.INFINITY
+        let tgt0: f64 = 0.0
+        for s in 0..2u64 {
+            let ankle = PERF_GROUND_FEET[s].ankle
+            let hip = ankle - 2
+            let leg = pv3_sub(p[base + hip], p[base + ankle])
+            let hsq = leg.x * leg.x + leg.z * leg.z
+            let room = max_reach_sq - hsq
+            if room <= 0.0 {
+                fail PerfError { detail: "foot anchor outside leg reach" }
+            }
+            let rch = std.f64.sqrt(room)
+            let idx = b2 + s
+            horizontal_sq[idx] = hsq
+            reach[idx] = rch
+            vertical[idx] = leg.y
+            let hy = p[base + ankle].y
+            heights[b3 + 1 + s] = hy
+            let lift = floor[idx] - hy
+            let ts = std.f64.max(0.0, lift)
+            target[b3 + 1 + s] = ts
+            let cand0 = rch - leg.y + ts
+            if cand0 < tgt0 { tgt0 = cand0 }
+            if contact[idx] {
+                lower[b3 + 1 + s] = 0.0
+                upper[b3 + 1 + s] = 0.0
+                let cap = rch - leg.y
+                if cap < up0 { up0 = cap }
+            } else {
+                lower[b3 + 1 + s] = lift
+                upper[b3 + 1 + s] = std.f64.INFINITY
+            }
+            let raw = pv3_sub(original[base + hip], original[base + ankle])
+            let rc = std.f64.clamp((pv3_dot(raw, raw) - a2b2) * inv_2ab, -1.0, 1.0)
+            reference[idx] = std.f64.acos(rc)
+            fidelity[idx] = base_fid
+        }
+        target[b3] = tgt0
+        upper[b3] = up0
+    }
+
+    if flexion is .Some(fl) {
+        if fl.measured.rows != n || fl.measured.cols != 2
+            || fl.weight.rows != n || fl.weight.cols != 2 {
+            fail PerfError { detail: "flexion matrices must be frames x 2" }
+        }
+        let w_scale: f64 = 0.17 * 0.17
+        for idx in 0u64..(n * 2) {
+            let w = fl.weight.data[idx]
+            reference[idx] += w * (fl.measured.data[idx] - reference[idx])
+            fidelity[idx] += w_scale * w
+        }
+    }
+
+    let tl = 0.065 * fps
+    let w_linear = tl * tl * tl * tl
+    let ta = 0.105 * fps
+    let w_angular = ta * ta * ta * ta * (0.10 * 0.10)
+    let w_jerk = if steady {
+        // Bound the extra derivative relative to acceleration at high sample rates; unbounded
+        // fps^6 makes the contact solve ill-conditioned.
+        let tj = 0.087 * fps
+        let tm = std.f64.min(tj, 2.2)
+        tj * tj * tj * tj * tm * tm
+    } else {
+        0.0
+    }
+
+    let x0 = target.clone()
+    let vert_copy = vertical.clone()
+    let obj = PerfGroundHeightObj {
+        n,
+        a,
+        b,
+        horizontal_sq: move horizontal_sq,
+        vertical: move vert_copy,
+        heights: move heights,
+        target: move target,
+        reference: move reference,
+        fidelity: move fidelity,
+        w_linear,
+        w_angular,
+        w_jerk,
+        steady,
+    }
+    let opts = LbfgsbOptions { maxiter: 8000, ftol: 1.0e-7, gtol: 1.0e-5, maxfun: 15000 }
+    let result = lbfgsb_minimize(obj, x0.view_of(), lower.view_of(), upper.view_of(), opts)?
+    if !result.success {
+        let msg: str = "ground height solve failed: "
+        msg.push(result.message)
+        fail PerfError { detail: move msg }
+    }
+
+    let dy = vec_zeros(n)
+    for f in 0..n {
+        let b3 = f * 3
+        let d0 = result.x[b3]
+        dy[f] = d0
+        let base = f * PERF_RIG_JOINTS
+        for s in 0..2u64 {
+            let idx = f * 2 + s
+            if !contact[idx] {
+                // A free ankle can rise to meet the reach constraint. For a locked ankle the
+                // pelvis bound above already guarantees reach.
+                let da = std.f64.max(result.x[b3 + 1 + s], vertical[idx] + d0 - reach[idx])
+                let j = PERF_GROUND_FEET[s].ankle
+                let cur = p[base + j]
+                p[base + j] = pv3(cur.x, cur.y + da, cur.z)
+            }
+        }
+    }
+    dy
+}
+
+/// Follows the observed sole in swing, returning to a level foot in stance
+/// (matches `ground._foot_angles`). Returns an `n x 3` matrix of intrinsic `YXZ` Euler angles
+/// `(yaw, pitch, roll)` in radians.
+priv fn perf_ground_foot_angles(
+    raw: [PerfMat3],
+    shin: [PerfMat3],
+    directions: [PerfVec3],
+    lift: [f64],
+    contact: [bool],
+    fps: f64,
+) -> Mat {
+    let n = raw.len()
+    let dir_mat = perf_ground_vec3_mat(directions)
+    let filt = perf_gaussian_cols(dir_mat, 0.09 * fps, PerfPadMode.Reflect)
+    let confidence = vec_zeros(n)
+    let axis_y = vec_zeros(n)
+    let raw_yaw = vec_zeros(n)
+    let tilt_in = mat_zeros(n, 2)
+
+    for f in 0..n {
+        let av = perf_sup_row(filt, f)
+        let conf = std.f64.clamp(pv3_norm(av) / 0.40, 0.0, 1.0)
+        confidence[f] = conf
+        let ax = pv3_unit(av)
+        axis_y[f] = ax.y
+        // Near vertical, the toe's horizontal projection has no reliable heading. Use the shin's
+        // lateral axis rather than following a noisy depth sign.
+        let (gx, gz) = perf_ground_unit2(-shin[f].m[6], shin[f].m[0])
+        let ay2 = ax.y * ax.y
+        let ay4 = ay2 * ay2
+        let hx = ax.x + gx * ay4
+        let hz = ax.z + gz * ay4
+        let (fx, fz) = perf_ground_unit2(raw[f].m[2], raw[f].m[8])
+        let head_x = hx * conf + fx * (1.0 - conf)
+        let head_z = hz * conf + fz * (1.0 - conf)
+        raw_yaw[f] = std.f64.atan2(head_x, head_z)
+
+        // Limit the ankle-to-toe fallback near the floor. A sudden toe-down rotation there would
+        // lift the whole ankle through the sole constraint.
+        let t0 = -std.f64.asin(std.f64.clamp(raw[f].m[5], -1.0, 1.0))
+        let t1 = std.f64.asin(std.f64.clamp(raw[f].m[3], -1.0, 1.0))
+        tilt_in.data[f * 2] = std.f64.clamp(t0, -0.45, 0.45)
+        tilt_in.data[f * 2 + 1] = std.f64.clamp(t1, -0.45, 0.45)
+    }
+
+    let unwrapped = perf_unwrap(raw_yaw.view_of(), std.f64.TAU)
+    let yaw = perf_gaussian_1d(unwrapped.view_of(), 0.14 * fps, PerfPadMode.Reflect)
+    let tilt = perf_gaussian_cols(tilt_in, 0.045 * fps, PerfPadMode.Reflect)
+
+    if perf_sup_mask_any(contact) {
+        let free: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n { free.push(!contact[f]) }
+        let dist = perf_edt_1d(free.view_of())
+        let denom = 0.40 * fps
+        for f in 0..n {
+            let ph = std.f64.min(1.0, dist[f] / denom)
+            let s = ph * ph * (3.0 - 2.0 * ph)
+            tilt.data[f * 2] *= s
+            tilt.data[f * 2 + 1] *= s
+        }
+    }
+
+    // An elevated foot can point down, flex up or level out. Height gates the evidence; the
+    // signed angle itself comes from heel and toe.
+    let amt_in = vec_zeros(n)
+    for f in 0..n {
+        let sp = std.f64.clamp((lift[f] - 0.05) / 0.075, 0.0, 1.0)
+        amt_in[f] = sp * sp * (3.0 - 2.0 * sp) * confidence[f]
+    }
+    let amount = perf_gaussian_1d(amt_in.view_of(), 0.085 * fps, PerfPadMode.Reflect)
+
+    let out = mat_zeros(n, 3)
+    for f in 0..n {
+        let pitch = std.f64.asin(std.f64.clamp(-axis_y[f], -1.0, 1.0))
+        let t0 = tilt.data[f * 2]
+        out.data[f * 3] = yaw[f]
+        out.data[f * 3 + 1] = t0 + amount[f] * (pitch - t0)
+        out.data[f * 3 + 2] = tilt.data[f * 2 + 1]
+    }
+    out
+}

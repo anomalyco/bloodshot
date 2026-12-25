@@ -1,0 +1,424 @@
+/// Pack a project-relative motion track into the native player's ProjectPinSpec.
+namespace bloodshot
+
+priv fn proj_pin_offset(value: PJson, field: str) -> Rational fails { ProjError } {
+    if value is .Int(_) || value is .BigInt(_) {
+        let n = proj_integer(value, field, -PROJ_PIN_MAX_NUM, PROJ_PIN_MAX_NUM)?
+        return Rational { num: n, den: 1 }
+    }
+    let .Str(s) = value else {
+        fail proj_problem("invalid", field,
+            "expected a signed integer or fraction string, e.g. 390 or '-1/2'")
+    }
+    let n = s.len()
+    let i: u64 = 0
+    if n > 0 && (s.byte(0) == '+' || s.byte(0) == '-') { i = 1 }
+    let num_start = i
+    while i < n && pj_is_digit(s.byte(i)) { i += 1 }
+    let num_digits = i - num_start
+    let slash = false
+    let den_pos: u64 = 0
+    if i < n && s.byte(i) == '/' {
+        slash = true
+        i += 1
+        den_pos = i
+        while i < n && pj_is_digit(s.byte(i)) { i += 1 }
+    }
+    let den_digits = if slash { i - den_pos } else { 0 }
+    let valid = n > 0 && num_digits >= 1 && num_digits <= 16 && i == n
+        && (!slash || (den_digits >= 1 && den_digits <= 9))
+    let den_ok = true
+    if slash && valid {
+        let den = std.num.parse_i64(s[den_pos..n]) ?? 0
+        den_ok = den > 0
+    }
+    proj_require(valid && den_ok, field,
+        "expected a signed integer or fraction string, e.g. 390 or '-1/2'")?
+    let result = try {
+        rat_from_str(s)?
+    } catch {
+        RationalError { .. } => fail proj_problem("invalid", field,
+            "expected a signed integer or fraction string, e.g. 390 or '-1/2'")
+    }
+    let abs_num = if result.num < 0 { -result.num } else { result.num }
+    proj_require(abs_num <= PROJ_PIN_MAX_NUM && result.den <= 1_000_000, field,
+        "expected |numerator| <= $PROJ_PIN_MAX_NUM, denominator <= 1000000")?
+    result
+}
+
+/// Validate a clip pin binding and return its tracking clock, or None for a movie plate.
+priv fn proj_pin_clock(pin: PJson, field: str)
+    -> Option<(Rational, Rational)> fails { ProjError } {
+    proj_fields(pin, field, ["path"],
+        ["in", "rate", "plate", "picture_blur", "loss", "min_confidence",
+         "after_effects", "surface", "clone", "cloth", "material"])?
+    if pjson_has(pin, "clone") {
+        let patch = pjson_get(pin, "clone") ?? PJson.Null
+        proj_require(pjson_has(pin, "plate") && !pjson_has(pin, "surface"), "$field.clone",
+                     "bind to a movie plate and omit surface")?
+        proj_fields(patch, "$field.clone", ["offset"], ["smooth"])?
+        let offset_v = pjson_get(patch, "offset") ?? PJson.Null
+        proj_fx_vec(offset_v, "$field.clone.offset", 2, proj_range(-8192.0, 8192.0, "-8192", "8192"), "")?
+        let sigma_v = pjson_get(patch, "smooth") ?? PJson.Int(0)
+        let sigma_ok = match pjson_as_f64(sigma_v) {
+            .Some(x) => x >= 0.0 && x <= 12.0,
+            .None => false,
+        }
+        proj_require(sigma_ok, "$field.clone.smooth",
+                     "expected Gaussian sigma in 0..12 pictures")?
+    }
+    if pjson_has(pin, "picture_blur") {
+        let blur_v = pjson_get(pin, "picture_blur") ?? PJson.Null
+        let blur_ok = match pjson_as_f64(blur_v) {
+            .Some(x) => x >= 0.0 && x <= 1.0,
+            .None => false,
+        }
+        proj_require(pjson_has(pin, "plate") && blur_ok, "$field.picture_blur",
+                     "expected a number in 0..1 with a plate binding")?
+    }
+    if pjson_has(pin, "plate") {
+        proj_require(!pjson_has(pin, "rate") && !pjson_has(pin, "in"), field,
+                     "use plate or a rate with optional in, not both")?
+        let plate_v = pjson_get(pin, "plate") ?? PJson.Null
+        if plate_v is .Obj(_) {
+            proj_fields(plate_v, "$field.plate", ["track", "src"], [])?
+            let _ = proj_integer(pjson_get(plate_v, "track") ?? PJson.Null,
+                "$field.plate.track", 0, 65535)?
+            let _ = proj_identifier(pjson_get(plate_v, "src") ?? PJson.Null,
+                "$field.plate.src")?
+        } else {
+            let _ = proj_identifier(plate_v, "$field.plate")?
+        }
+        return .None
+    }
+    proj_require(pjson_has(pin, "rate"), "$field.rate",
+                 "give a tracking rate or bind a movie with plate")?
+    let rate = proj_ratio(pjson_get(pin, "rate") ?? PJson.Null, "$field.rate",
+        rat_from_i64(1), rat_from_i64(240))?
+    let in_v = pjson_get(pin, "in") ?? PJson.Int(0)
+    let start = proj_pin_offset(in_v, "$field.in")?
+    .Some((rate, start))
+}
+
+priv fn proj_pin_pack_surface(surface: PJson, field: str) -> PJson fails { ProjError } {
+    proj_fields(surface, field, ["corners"], ["offsets"])?
+    let corners_v = pjson_get(surface, "corners") ?? PJson.Null
+    let .Arr(corners) = corners_v else {
+        fail proj_problem("invalid", "${field}.corners",
+            "expected four [x,y] corners in TL, TR, BR, BL order")
+    }
+    proj_require(corners.len() == 4, "${field}.corners",
+                 "expected four [x,y] corners in TL, TR, BR, BL order")?
+    let flat: Vec<PJson> = []
+    let px: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let py: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let cpath = "${field}.corners[$i]"
+        proj_fx_vec(corners[i], cpath, 2, proj_range(-65536.0, 65536.0, "-65536", "65536"), "")?
+        if corners[i] is .Arr(pt) {
+            flat.push(pjson_clone(pt[0]))
+            flat.push(pjson_clone(pt[1]))
+            px[i] = proj_f32(pjson_as_f64(pt[0]) ?? 0.0)
+            py[i] = proj_f32(pjson_as_f64(pt[1]) ?? 0.0)
+        }
+    }
+    let winding: f64 = 0.0
+    for i in 0..4 {
+        let prev = if i == 0 { 3 } else { i - 1 }
+        let next = (i + 1) % 4
+        let ux = px[prev] - px[i]
+        let uy = py[prev] - py[i]
+        let vx = px[next] - px[i]
+        let vy = py[next] - py[i]
+        let turn = ux * vy - uy * vx
+        let ok = turn * turn > 1e-24 * (ux * ux + uy * uy) * (vx * vx + vy * vy)
+            && (winding == 0.0 || winding * turn > 0.0)
+        proj_require(ok, "${field}.corners[$i]",
+                     "expected a strictly convex quad without crossing or collapsed edges")?
+        winding = turn
+    }
+    let curves: Vec<PJson> = []
+    if pjson_has(surface, "offsets") {
+        let offsets_v = pjson_get(surface, "offsets") ?? PJson.Null
+        let .Arr(pairs) = offsets_v else {
+            fail proj_problem("invalid", "${field}.offsets",
+                "expected four [dx,dy] pairs in TL, TR, BR, BL order")
+        }
+        proj_require(pairs.len() == 4, "${field}.offsets",
+                     "expected four [dx,dy] pairs in TL, TR, BR, BL order")?
+        for i in 0..4 {
+            let pair_path = "${field}.offsets[$i]"
+            let .Arr(pair) = pairs[i] else {
+                fail proj_problem("invalid", pair_path, "expected [dx,dy]")
+            }
+            proj_require(pair.len() == 2, pair_path, "expected [dx,dy]")?
+            for j in 0..2 {
+                let axis = "$pair_path[$j]"
+                let value = pair[j]
+                let len_ok = match value {
+                    .Arr(items) => items.len() <= PROJ_PIN_MAX_KEYS,
+                    _ => true,
+                }
+                proj_require(len_ok, axis, "expected 1..$PROJ_PIN_MAX_KEYS keys")?
+                let keys = proj_pack_keys_json(value, axis, proj_range(-65536.0, 65536.0, "-65536", "65536"))?
+                if keys is .Arr(kitems) {
+                    for k in 0..kitems.len() {
+                        let _ = proj_integer(pjson_get(kitems[k], "at") ?? PJson.Null, "$axis[$k].at", 0, PROJ_PIN_MAX_FRAME)?
+                    }
+                }
+                curves.push(move keys)
+            }
+        }
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "corners", PJson.Arr(move flat))
+    pjson_obj_push(mut out, "offsets", PJson.Arr(move curves))
+    PJson.Obj(move out)
+}
+
+/// Inspect the same solved surface the player uses, before layer transforms.
+priv fn proj_pin_sample_surface(pin: PJson, frame: f64, source: Option<PJson>) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    let source_v = match source {
+        .Some(s) => s,
+        .None => proj_pin_read_track(pjson_get_str(pin, "path") ?? "")?,
+    }
+    let keys_v = pjson_get(source_v, "frames") ?? PJson.Null
+    let spec_v = pjson_get(pin, "surface") ?? PJson.Null
+    let .Arr(keys) = keys_v else { fail proj_failed("track frames") }
+    let from = pjson_get_i64(source_v, "from") ?? 0
+    let index = std.f64.floor(frame).to_i64() - from
+    let n_keys = keys.len().to_i64()
+    if index < 0 || index >= n_keys {
+        let out0: Vec<PJsonEntry> = []
+        pjson_obj_push(mut out0, "corners", PJson.Null)
+        pjson_obj_push(mut out0, "held", PJson.Bool(false))
+        pjson_obj_push(mut out0, "reason", PJson.Str("outside_track"))
+        return PJson.Obj(move out0)
+    }
+    let min_conf = pjson_as_f64(pjson_get(pin, "min_confidence") ?? PJson.Int(0)) ?? 0.0
+    let loss_hold = pjson_str_eq(pjson_get(pin, "loss") ?? PJson.Str("hold"), "hold")
+    let current = keys[index.to_u64()]
+    let confidence_v = pjson_get(current, "confidence") ?? PJson.Null
+    let confidence_f = pjson_as_f64(confidence_v) ?? 0.0
+    let held = !proj_pin_usable(current, min_conf)
+    let phase = 0.0
+    if held {
+        let reason_s = if pjson_str_eq(pjson_get(current, "status") ?? PJson.Null, "lost") {
+            pjson_get_str(current, "reason") ?? ""
+        } else {
+            "low_confidence"
+        }
+        if loss_hold {
+            while index >= 0 && !proj_pin_usable(keys[index.to_u64()], min_conf) {
+                index -= 1
+            }
+        }
+        if !loss_hold || index < 0 {
+            let out_err: Vec<PJsonEntry> = []
+            pjson_obj_push(mut out_err, "corners", PJson.Null)
+            pjson_obj_push(mut out_err, "held", PJson.Bool(false))
+            pjson_obj_push(mut out_err, "reason", PJson.Str(reason_s))
+            pjson_obj_push(mut out_err, "confidence", pjson_clone(confidence_v))
+            return PJson.Obj(move out_err)
+        }
+    } else if index + 1 < n_keys && proj_pin_usable(keys[(index + 1).to_u64()], min_conf) {
+        phase = frame - (pjson_get_i64(current, "frame") ?? 0).to_f64()
+    }
+    let points: [f64; 8] = proj_pin_projected(source_v, keys.view_of(), index, pin, spec_v, min_conf)?
+    let confidence_is_float = false
+    let confidence_final = confidence_f
+    if phase != 0.0 {
+        let following = keys[(index + 1).to_u64()]
+        let other = proj_pin_projected(source_v, keys.view_of(), index + 1, pin, spec_v, min_conf)?
+        for j in 0..8 {
+            points[j] = proj_f32(points[j] + proj_f32(proj_f32(other[j] - points[j]) * proj_f32(phase)))
+        }
+        let follow_conf = pjson_as_f64(pjson_get(following, "confidence") ?? PJson.Null) ?? 0.0
+        confidence_final = confidence_f + (follow_conf - confidence_f) * phase
+        confidence_is_float = true
+    }
+    let clock_is_frame = phase != 0.0
+    let clock_key = pjson_get_i64(keys[index.to_u64()], "frame") ?? 0
+    let clock_f = if clock_is_frame { frame } else { clock_key.to_f64() }
+    let offsets: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if pjson_is_obj(spec_v) && pjson_obj_len(spec_v) > 0 {
+        let offs_v = pjson_get(spec_v, "offsets") ?? PJson.Null
+        if offs_v is .Arr(off_axes) && off_axes.len() > 0 {
+            let lim = if off_axes.len() < 8 { off_axes.len() } else { 8 }
+            for j in 0..lim {
+                offsets[j] = proj_pose_sample_f32(off_axes[j], clock_f)
+            }
+        }
+    }
+    let result: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for j in 0..8 { result[j] = proj_f32(points[j] + offsets[j]) }
+    if !(proj_pin_winding(points) * proj_pin_winding(result) > 0) {
+        let clock_s = "$clock_key"
+        if clock_is_frame { clock_s = proj_py_float(frame)?; }
+        fail proj_problem("invalid", "pin.surface", "invalid corrected quad at track frame $clock_s")
+    }
+    let corners_out: Vec<PJson> = []
+    let offsets_out: Vec<PJson> = []
+    for i in 0..4 {
+        corners_out.push(PJson.Arr([
+            PJson.Float(result[i * 2]),
+            PJson.Float(result[i * 2 + 1])
+        ]))
+        offsets_out.push(PJson.Arr([
+            PJson.Float(offsets[i * 2]),
+            PJson.Float(offsets[i * 2 + 1])
+        ]))
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "corners", PJson.Arr(move corners_out))
+    pjson_obj_push(mut out, "offsets", PJson.Arr(move offsets_out))
+    pjson_obj_push(mut out, "held", PJson.Bool(held))
+    if confidence_is_float {
+        pjson_obj_push(mut out, "confidence", PJson.Float(confidence_final))
+    } else {
+        pjson_obj_push(mut out, "confidence", pjson_clone(confidence_v))
+    }
+    PJson.Obj(move out)
+}
+
+/// Resolve the file for this render only; keep the authored project portable.
+priv fn proj_pin_pack(pin: PJson, field: str, folder: str, mut checked: Map<str, PJson>,
+                      canvas: Option<(i64, i64)>) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    if pjson_is_null(pin) { return PJson.Null }
+    let clock_opt = proj_pin_clock(pin, field)?
+    let rate = Rational { num: 1, den: 1 }
+    let start = Rational { num: 0, den: 1 }
+    if clock_opt is .Some(pair) {
+        rate = pair.0
+        start = pair.1
+    }
+    let loss_v = pjson_get(pin, "loss") ?? PJson.Str("hold")
+    let loss_ok = pjson_str_eq(loss_v, "hold") || pjson_str_eq(loss_v, "hide")
+        || pjson_str_eq(loss_v, "error")
+    proj_require(loss_ok, "$field.loss", "expected hold, hide or error")?
+    let loss_s = pjson_as_str(loss_v) ?? ""
+    let conf_v = pjson_get(pin, "min_confidence") ?? PJson.Int(0)
+    let conf_ok = match pjson_as_f64(conf_v) {
+        .Some(x) => x >= 0.0 && x <= 1.0,
+        .None => false,
+    }
+    proj_require(conf_ok, "$field.min_confidence", "expected a number in 0..1")?
+    let confidence = pjson_as_f64(conf_v) ?? 0.0
+    let info = proj_pin_track_path(pjson_get(pin, "path") ?? PJson.Null, "$field.path",
+        folder, mut checked)?
+    let mesh_is_none = pjson_is_null(info.mesh)
+    let material_out = PJson.Null
+    let cloth_out = PJson.Null
+    if pjson_has(pin, "material") {
+        let where = "$field.material"
+        proj_require(!mesh_is_none && pjson_has(info.mesh, "cloth"), where,
+                     "expected a baked cloth track")?
+        let mat_v = pjson_get(pin, "material") ?? PJson.Null
+        proj_fields(mat_v, where, ["finish"], ["strength", "light", "scale"])?
+        let names = ["strength", "light", "scale"]
+        let defs: [i64; 3] = [1, -135, 1]
+        let lows: [f64; 3] = [0.0, -180.0, 0.5]
+        let highs: [f64; 3] = [1.0, 180.0, 3.0]
+        let msgs = ["expected 0..1", "expected -180..180", "expected 0.5..3"]
+        let finish_v = pjson_get(mat_v, "finish") ?? PJson.Null
+        let finish_ok = pjson_str_eq(finish_v, "ink")
+            || pjson_str_eq(finish_v, "embroidery")
+            || pjson_str_eq(finish_v, "vinyl")
+            || pjson_str_eq(finish_v, "foil")
+        proj_require(finish_ok, "${where}.finish",
+                     "expected ink, embroidery, vinyl, foil")?
+        for i in 0..3 {
+            let nm = names[i]
+            let mv = pjson_get(mat_v, nm) ?? PJson.Int(defs[i])
+            let ok = match pjson_as_f64(mv) {
+                .Some(x) => x >= lows[i] && x <= highs[i],
+                .None => false,
+            }
+            proj_require(ok, "${where}.$nm", msgs[i])?
+        }
+        let mat_entries: Vec<PJsonEntry> = []
+        for i in 0..3 {
+            let nm = names[i]
+            let mv = pjson_get(mat_v, nm) ?? PJson.Int(defs[i])
+            pjson_obj_push(mut mat_entries, nm, pjson_clone(mv))
+        }
+        pjson_obj_push(mut mat_entries, "finish", pjson_clone(finish_v))
+        material_out = PJson.Obj(move mat_entries)
+    }
+    if pjson_has(pin, "cloth") {
+        proj_require(!mesh_is_none && pjson_has(info.mesh, "cloth"), "$field.cloth",
+                     "expected a baked cloth track")?
+        let cloth_v = pjson_get(pin, "cloth") ?? PJson.Null
+        proj_fields(cloth_v, "$field.cloth", [], ["deformation", "shading", "sheen", "occlusion", "relief"])?
+        if cloth_v is .Obj(centries) {
+            for i in 0..centries.len() {
+                let nm = centries[i].key
+                let cv = centries[i].value
+                let ok = match pjson_as_f64(cv) {
+                    .Some(x) => x >= 0.0 && x <= 1.0,
+                    .None => false,
+                }
+                proj_require(ok, "$field.cloth.$nm", "expected 0..1")?
+            }
+        }
+        cloth_out = pjson_clone(cloth_v)
+    }
+    proj_require(mesh_is_none || !pjson_has(pin, "surface"), "$field.surface",
+                 "a mesh track already defines the surface; edit its vertices instead")?
+    let clone_out = PJson.Null
+    if pjson_has(pin, "clone") {
+        let clone_obj = pjson_get(pin, "clone") ?? PJson.Null
+        let offset_v = pjson_get(clone_obj, "offset") ?? PJson.Null
+        let .Arr(offset_items) = offset_v else {
+            fail proj_problem("invalid", "$field.clone.offset", "expected 2 numbers")
+        }
+        let dx = pjson_as_f64(offset_items[0]) ?? 0.0
+        let dy = pjson_as_f64(offset_items[1]) ?? 0.0
+        let size_match = false
+        if canvas is .Some(pair) {
+            size_match = info.width == pair.0 && info.height == pair.1
+        }
+        proj_require(mesh_is_none && size_match, "$field.clone",
+                     "use a planar track at the project canvas size")?
+        proj_require(std.f64.abs(dx) < info.width.to_f64()
+                     && std.f64.abs(dy) < info.height.to_f64(),
+                     "$field.clone.offset", "translated image must overlap the canvas")?
+        let smooth_v = pjson_get(clone_obj, "smooth") ?? PJson.Int(0)
+        let patch_entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut patch_entries, "dx", pjson_clone(offset_items[0]))
+        pjson_obj_push(mut patch_entries, "dy", pjson_clone(offset_items[1]))
+        pjson_obj_push(mut patch_entries, "smooth", move smooth_v)
+        clone_out = PJson.Obj(move patch_entries)
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "path", PJson.Str(info.path.clone()))
+    if pjson_has(pin, "clone") {
+        pjson_obj_push(mut out, "clone_patch", move clone_out)
+    }
+    if pjson_has(pin, "material") {
+        pjson_obj_push(mut out, "material", move material_out)
+    }
+    if pjson_has(pin, "cloth") {
+        pjson_obj_push(mut out, "cloth", move cloth_out)
+    }
+    if !mesh_is_none {
+        pjson_obj_push(mut out, "mesh", pjson_clone(info.mesh))
+    }
+    pjson_obj_push(mut out, "rate_num", PJson.Int(rate.num))
+    pjson_obj_push(mut out, "rate_den", PJson.Int(rate.den))
+    pjson_obj_push(mut out, "in_num", PJson.Int(start.num))
+    pjson_obj_push(mut out, "in_den", PJson.Int(start.den))
+    pjson_obj_push(mut out, "loss", PJson.Str(loss_s))
+    pjson_obj_push(mut out, "min_confidence", PJson.Float(confidence))
+    pjson_obj_push(mut out, "after_effects", pjson_get(pin, "after_effects") ?? PJson.Null)
+    if pjson_has(pin, "picture_blur") {
+        pjson_obj_push(mut out, "picture_blur", pjson_get(pin, "picture_blur") ?? PJson.Null)
+    }
+    if pjson_has(pin, "surface") {
+        let surface_v = pjson_get(pin, "surface") ?? PJson.Null
+        pjson_obj_push(mut out, "surface", proj_pin_pack_surface(surface_v, "$field.surface")?)
+    }
+    PJson.Obj(move out)
+}

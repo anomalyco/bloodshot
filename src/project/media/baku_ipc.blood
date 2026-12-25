@@ -1,0 +1,638 @@
+/// Live Baku media backed by pure-binary BKU1 RPC and persistent ba-frames EXRs.
+/// Handles resolve, bindings, layers, needed_frames,
+/// the single-threaded live plate provider, and its one-request serve loop.
+namespace bloodshot
+
+priv const PROJ_BI_MAX_PASSES: u64 = 16u64
+priv const PROJ_BI_FRAMES_CEIL: i64 = 1048575
+
+/// Filesystem stat identity (device, inode, size, mtime, ctime) for change detection.
+@derive(Copy)
+priv struct ProjBiStamp { is_file: bool, dev: u64, inode: u64, inode_hi: u64, len: u64, mtime_ns: i64, ctime_ns: i64 }
+priv struct ProjBiPlate { path: str, stamp: ProjBiStamp }
+priv struct ProjBiLayer { index: u64, clip: PJson, source: PJson }
+priv struct ProjBiBucket { name: str, frames: Vec<i64> }
+priv struct ProjBiGroup { rkey: str, src: PJson, indices: Vec<i64>, names: Vec<str>, frames: Vec<i64> }
+priv struct ProjBiProvider {
+    sources: Vec<PJson>, exporting: bool, fences: Map<str, str>, checked_fence: Map<i64, str>,
+    cam_digests: Map<str, PJson>, digests: Map<i64, PJson>, digest_gen: Map<str, u64>,
+    versions: Map<i64, u64>, plates: Map<str, ProjBiPlate>, renders: Map<str, i64>,
+    cached: Map<str, i64>, source_stats: Map<str, PJson>, stats_order: Vec<str>, serial: u64
+}
+
+priv fn proj_bi_has_crlf_nul(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b == 0u8 || b == 10u8 || b == 13u8 { return true } }
+    false
+}
+priv fn proj_bi_has_ctrl(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b < 0x20u8 || b == 0x7fu8 { return true } }
+    false
+}
+priv fn proj_bi_has_nul(s: str) -> bool { s.find_byte_in(0u64, s.len(), 0u8) < s.len() }
+priv fn proj_bi_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+priv fn proj_bi_session_ok(s: str) -> bool {
+    let n = s.len()
+    if n < 1u64 || n > 64u64 || !proj_bi_alnum(s.byte(0u64)) { return false }
+    for i in 1..n {
+        let b = s.byte(i)
+        if !(proj_bi_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8) { return false }
+    }
+    true
+}
+priv fn proj_bi_check_layer_name(value: PJson, field: str) fails { ProjError } {
+    let ok = match value { .Str(s) => s.len() >= 1u64 && s.len() <= 128u64 && !proj_bi_has_crlf_nul(s), _ => false }
+    proj_require(ok, field, "expected a 1..128 byte EXR layer name")?
+}
+priv fn proj_bi_validate_passes(v: PJson, field: str) -> Vec<str> fails { ProjError } {
+    let out: Vec<str> = []
+    let ok = match v {
+        .Arr(items) => {
+            if items.len() == 0u64 {
+                false
+            } else {
+                let seen = Set.new<str>()
+                let good = for i in 0..items.len() {
+                    if !pjson_is_str(items[i]) { break false }
+                    let s = pjson_as_str(items[i]) ?? ""
+                    if s.len() == 0u64 || proj_bi_has_crlf_nul(s) || seen.contains(s.clone()) { break false }
+                    let _ = seen.insert(s.clone()); out.push(s)
+                } else { true }
+                good
+            }
+        }
+        _ => false,
+    }
+    proj_require(ok, field, "expected distinct non-empty Baku pass names")?
+    out
+}
+priv fn proj_bi_passes_has(passes_v: PJson, role: str) -> bool {
+    if passes_v is .Arr(items) {
+        for i in 0..items.len() { if pjson_str_eq(items[i], role) { return true } }
+    }
+    false
+}
+priv fn proj_bi_role_mode(role: str) -> str {
+    if role == "shadow_mult" { return "multiply" }
+    if role == "indirect_add" { return "add" }
+    if role == "beauty" { return "normal" }
+    if role == "matte" { return "matte" }
+    ""
+}
+priv fn proj_bi_role_ok(role: str) -> bool {
+    role == "shadow_mult" || role == "indirect_add" || role == "beauty" || role == "matte"
+}
+priv fn proj_bi_layer_map_get(layer_map: PJson, role: str) -> Option<PJson> {
+    if layer_map is .Obj(entries) {
+        for i in 0..entries.len() {
+            if entries[i].key == role { return .Some(pjson_clone(entries[i].value)) }
+        }
+    }
+    .None
+}
+priv fn proj_bi_make_binding(meta: PJson, layer_val: PJson, name: str, role: str,
+    origin: i64, count: i64) -> PJson {
+    let entries = pjson_obj_entries(pjson_clone(meta))
+    pjson_obj_push(mut entries, "name", PJson.Str(name.clone()))
+    pjson_obj_push(mut entries, "role", PJson.Str(role.clone()))
+    pjson_obj_set(mut entries, "layer", layer_val.clone())
+    pjson_obj_push(mut entries, "origin", PJson.Int(origin))
+    pjson_obj_push(mut entries, "count", PJson.Int(count))
+    PJson.Obj(move entries)
+}
+
+/// Resolve one live `type:"baku"` media spec into a `ProjMediaMetadata`.
+priv fn proj_bi_resolve(id: str, spec: PJson, base: str, field: str, size_w: i64, size_h: i64,
+    rate: Rational) -> ProjMediaMetadata needs { std.sys.Fs } fails { ProjError } {
+    if pjson_is_obj(spec) && pjson_has(spec, "lights") {
+        fail proj_problem("invalid", "$field.lights", "inline lights overrides were removed; edit lights with ba run *.blood")
+    }
+    proj_fields(spec, field, ["type", "blend", "session"],
+        ["scene", "camera", "frames", "frame_origin", "passes", "layer", "layers",
+         "file_format", "engine", "device", "samples", "percentage", "film_transparent"])?
+    let check_keys = ["blend", "session", "scene", "camera"]
+    for ki in 0..4u64 {
+        let key = check_keys[ki]
+        if pjson_has(spec, key) {
+            let tv = pjson_get(spec, key) ?? PJson.Null
+            let text = pjson_as_str(tv) ?? ""
+            let ok = pjson_is_str(tv) && text.len() > 0u64 && !proj_bi_has_crlf_nul(text)
+            proj_require(ok, "$field.$key", "expected a non-empty name")?
+        }
+    }
+    let session = pjson_as_str(pjson_get(spec, "session") ?? PJson.Null) ?? ""
+    proj_require(proj_bi_session_ok(session), "$field.session", "invalid Baku session name")?
+    let blend_s = pjson_as_str(pjson_get(spec, "blend") ?? PJson.Null) ?? ""
+    let path = proj_join_and_resolve(base, blend_s)
+    let blend_ok = proj_ascii_lower(proj_sv_suffix(path)) == ".blend" && proj_sv_is_file(path)
+    proj_require(blend_ok, "$field.blend", "expected a .blend file")?
+    let origin = if pjson_has(spec, "frame_origin") {
+        proj_integer(pjson_get(spec, "frame_origin") ?? PJson.Null, "$field.frame_origin", -1048574, 1048574)?
+    } else { 1i64 }
+    let frames_hi = PROJ_BI_FRAMES_CEIL - origin
+    let count = proj_integer(pjson_get(spec, "frames") ?? PJson.Int(frames_hi), "$field.frames", 1, frames_hi)?
+
+    let layer = pjson_get(spec, "layer") ?? PJson.Str("")
+    let layers_v = pjson_get(spec, "layers") ?? PJson.Null
+    let has_lm = pjson_has(spec, "layers") && !pjson_is_null(layers_v)
+    proj_require(!(pjson_truthy(pjson_clone(layer)) && has_lm), "$field.layer",
+        "use either layer (single slot) or layers (per-role map), not both")?
+    if pjson_has(spec, "layer") && !pjson_str_eq(layer, "") { proj_bi_check_layer_name(layer, "$field.layer")? }
+    if has_lm {
+        proj_require(pjson_is_obj(layers_v) && pjson_obj_len(layers_v) > 0u64, "$field.layers",
+            "expected a non-empty map of pass role to EXR layer name")?
+        if layers_v is .Obj(entries) {
+            for li in 0..entries.len() {
+                let role = entries[li].key.clone()
+                proj_require(proj_bi_role_ok(role), "$field.layers",
+                    "unknown pass role ${proj_bw_repr_str(role)}")?
+                proj_bi_check_layer_name(entries[li].value.clone(), "$field.layers.$role")?
+            }
+        }
+    }
+    let passes_v = pjson_get(spec, "passes") ?? PJson.Arr([PJson.Str("beauty")])
+    let passes = proj_bi_validate_passes(passes_v, "$field.passes")?
+    if !pjson_truthy(pjson_clone(layer)) {
+        for pi in 0..passes.len() {
+            proj_require(proj_bi_role_ok(passes[pi].clone()), "$field.passes",
+                "expected distinct named Baku passes (or set layer to select a custom EXR pass)")?
+        }
+    }
+    if has_lm {
+        if layers_v is .Obj(entries) {
+            for li in 0..entries.len() {
+                proj_require(proj_bi_passes_has(passes_v, entries[li].key.clone()), "$field.layers",
+                    "layers keys must be listed in passes")?
+            }
+        }
+    }
+    if pjson_has(spec, "engine") {
+        let es = pjson_as_str(pjson_get(spec, "engine") ?? PJson.Null) ?? ""
+        proj_require(es == "CYCLES" || es == "EEVEE" || es == "BLENDER_EEVEE", "$field.engine",
+            "expected CYCLES or EEVEE")?
+    }
+    if pjson_has(spec, "device") {
+        let ds = pjson_as_str(pjson_get(spec, "device") ?? PJson.Null) ?? ""
+        let dok = ds == "AUTO" || ds == "CPU" || ds == "GPU" || ds == "OPTIX" || ds == "METAL"
+        proj_require(dok, "$field.device", "expected AUTO, CPU, GPU, OPTIX or METAL")?
+    }
+    if pjson_has(spec, "samples") {
+        let _ = proj_integer(pjson_get(spec, "samples") ?? PJson.Null, "$field.samples", 1, 16777216)?
+    }
+    let percentage_v = pjson_get(spec, "percentage") ?? PJson.Int(100)
+    let _ = proj_integer(percentage_v, "$field.percentage", 1, 100)?
+    let ft_v = pjson_get(spec, "film_transparent") ?? PJson.Bool(false)
+    proj_require(pjson_is_bool(ft_v), "$field.film_transparent", "expected boolean")?
+    let beauty_only = passes.len() == 1u64 && passes[0] == "beauty"
+    let default_fmt = if pjson_truthy(pjson_clone(layer)) || has_lm || passes.len() > 1u64 || !beauty_only {
+        "OPEN_EXR_MULTILAYER"
+    } else { "OPEN_EXR" }
+    let ff_v = pjson_get(spec, "file_format") ?? PJson.Str(default_fmt)
+    let ff_s = pjson_as_str(ff_v) ?? ""
+    proj_require(ff_s == "OPEN_EXR" || ff_s == "OPEN_EXR_MULTILAYER", "$field.file_format",
+        "expected OPEN_EXR or OPEN_EXR_MULTILAYER")?
+    let scene_s = pjson_get_str(spec, "scene") ?? "Scene"
+    let camera_pj = match pjson_get_str(spec, "camera") {
+        .Some(cam) => PJson.Str(cam),
+        .None => PJson.Null,
+    }
+    let render_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut render_e, "width", PJson.Int(size_w)); pjson_obj_push(mut render_e, "height", PJson.Int(size_h))
+    pjson_obj_push(mut render_e, "percentage", percentage_v)
+    pjson_obj_push(mut render_e, "samples", pjson_get(spec, "samples") ?? PJson.Int(0))
+    pjson_obj_push(mut render_e, "engine", pjson_get(spec, "engine") ?? PJson.Str("CYCLES"))
+    pjson_obj_push(mut render_e, "device", pjson_get(spec, "device") ?? PJson.Str("AUTO"))
+    pjson_obj_push(mut render_e, "file_format", ff_v)
+    pjson_obj_push(mut render_e, "film_transparent", ft_v)
+    pjson_obj_push(mut render_e, "camera", camera_pj)
+    pjson_obj_push(mut render_e, "scene", PJson.Str(scene_s.clone()))
+    let passes_a: Vec<PJson> = []
+    for pi in 0..passes.len() { passes_a.push(PJson.Str(passes[pi].clone())) }
+    pjson_obj_push(mut render_e, "passes", PJson.Arr(move passes_a))
+    let baku_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut baku_e, "session", PJson.Str(session.clone()))
+    pjson_obj_push(mut baku_e, "blend", PJson.Str(path.clone()))
+    pjson_obj_push(mut baku_e, "scene", PJson.Str(scene_s.clone()))
+    pjson_obj_push(mut baku_e, "render", PJson.Obj(move render_e))
+    let passes_b: Vec<PJson> = []
+    for pi in 0..passes.len() { passes_b.push(PJson.Str(passes[pi].clone())) }
+    pjson_obj_push(mut baku_e, "passes", PJson.Arr(move passes_b))
+    pjson_obj_push(mut baku_e, "layer", layer)
+    pjson_obj_push(mut baku_e, "layers", if has_lm { layers_v } else { PJson.Obj([]) })
+    let rate_s = rat_to_str(rate)
+    let secs_r = try { rat_div(rat_from_i64(count), rate)? } catch {
+        RationalError { .. } => fail proj_failed("baku duration overflow")
+    }
+    let secs_s = rat_to_str(secs_r)
+    let top: Vec<PJsonEntry> = []
+    pjson_obj_push(mut top, "type", PJson.Str("baku"))
+    pjson_obj_push(mut top, "path", PJson.Str(path.clone()))
+    pjson_obj_push(mut top, "video", PJson.Bool(true)); pjson_obj_push(mut top, "audio", PJson.Bool(false))
+    pjson_obj_push(mut top, "still", PJson.Bool(false)); pjson_obj_push(mut top, "exr_sequence", PJson.Bool(true))
+    pjson_obj_push(mut top, "video_codec", PJson.Str("exr"))
+    pjson_obj_push(mut top, "pixel_format", PJson.Str("rgba16f"))
+    pjson_obj_push(mut top, "alpha_capable", PJson.Bool(true))
+    pjson_obj_push(mut top, "rotation", PJson.Int(0)); pjson_obj_push(mut top, "orientation", PJson.Int(1))
+    pjson_obj_push(mut top, "width", PJson.Int(size_w)); pjson_obj_push(mut top, "height", PJson.Int(size_h))
+    pjson_obj_push(mut top, "rate", PJson.Str(rate_s.clone()))
+    pjson_obj_push(mut top, "nominal_rate", PJson.Str(rate_s.clone()))
+    pjson_obj_push(mut top, "seconds", PJson.Str(secs_s.clone()))
+    pjson_obj_push(mut top, "frames", PJson.Int(count)); pjson_obj_push(mut top, "frame_origin", PJson.Int(origin))
+    pjson_obj_push(mut top, "layer", pjson_clone(pjson_get(spec, "layer") ?? PJson.Str("")))
+    pjson_obj_push(mut top, "baku", PJson.Obj(move baku_e))
+    ProjMediaMetadata {
+        id: id.clone(), video: true, audio: false, still: false,
+        is_generator: false, is_comp: false, is_lut: false, width: size_w, height: size_h, rotation: 0,
+        frames: .Some(count), rate: rate_s, seconds: secs_s, path: path, sha256: "",
+        font_sha256: "", needs_layout: false, json: PJson.Obj(move top),
+    }
+}
+
+/// Stable binding indices independent of excerpt or track order.
+priv fn proj_bi_bindings(media: [ProjMediaMetadata]) -> Vec<PJson> fails { ProjError } {
+    let order: Vec<u64> = []
+    for i in 0..media.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(media[a].id.clone(), media[b].id.clone()) })
+    let out: Vec<PJson> = []
+    let roles = ["shadow_mult", "indirect_add", "beauty", "matte"]
+    for oi in 0..order.len() {
+        let info = media[order[oi]]
+        let source = pjson_clone(info.json)
+        if !pjson_has(source, "baku") { continue }
+        let meta = pjson_get(source, "baku") ?? PJson.Null
+        let origin = pjson_get_i64(source, "frame_origin") ?? 0
+        let count = pjson_get_i64(source, "frames") ?? 0
+        let layer_v = pjson_get(meta, "layer") ?? PJson.Null
+        if pjson_truthy(pjson_clone(layer_v)) {
+            out.push(proj_bi_make_binding(meta, layer_v, info.id, "beauty", origin, count))
+            continue
+        }
+        let passes_v = pjson_get(meta, "passes") ?? PJson.Null
+        let layer_map = pjson_get(meta, "layers") ?? PJson.Null
+        let passes_len = if passes_v is .Arr(items) { items.len().to_i64() } else { 0i64 }
+        for ri in 0..4u64 {
+            let role = roles[ri]
+            if !proj_bi_passes_has(passes_v, role) { continue }
+            if role == "matte" && passes_len != 1i64 { continue }
+            let lv = proj_bi_layer_map_get(pjson_clone(layer_map), role) ?? PJson.Str("")
+            out.push(proj_bi_make_binding(pjson_clone(meta), lv, info.id, role, origin, count))
+        }
+    }
+    proj_require(out.len() <= PROJ_BI_MAX_PASSES, "media", "at most 16 live passes")?
+    out
+}
+
+priv fn proj_bi_media_json(media: [ProjMediaMetadata], name: str) -> Option<PJson> {
+    for i in 0..media.len() {
+        if media[i].id == name { return .Some(pjson_clone(media[i].json)) }
+    }
+    .None
+}
+
+/// Clip rows with live Baku sources expanded by pass role and bound index.
+priv fn proj_bi_layers(clips: PJson, media: [ProjMediaMetadata]) -> Vec<ProjBiLayer> fails { ProjError } {
+    let bound = proj_bi_bindings(media)?
+    let rows: Vec<ProjBiLayer> = []
+    let .Arr(items) = clips else { return rows }
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let ta = pjson_get_i64(items[a], "track") ?? 0; let tb = pjson_get_i64(items[b], "track") ?? 0
+        if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater }
+        else if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    for oi in 0..order.len() {
+        let ci = order[oi]; let clip = items[ci]
+        let name = pjson_get_str(clip, "src") ?? ""
+        let .Some(source) = proj_bi_media_json(media, name) else { fail proj_failed("'$name'") }
+        if !pjson_has(source, "baku") {
+            rows.push(ProjBiLayer { index: ci, clip: pjson_clone(clip), source: source })
+            continue
+        }
+        for bi in 0..bound.len() {
+            let b = bound[bi]
+            if (pjson_get_str(b, "name") ?? "") != name { continue }
+            let role = pjson_get_str(b, "role") ?? ""
+            let mode_pj = if role == "beauty" { pjson_get(clip, "blend") ?? PJson.Str("normal") }
+                else { PJson.Str(proj_bi_role_mode(role)) }
+            let new_clip = pjson_with_field(pjson_clone(clip), "blend", mode_pj)
+            let ms = pjson_with_field(pjson_clone(source), "live_index", PJson.Int(bi.to_i64()))
+            let layer_pj = pjson_get(b, "layer") ?? PJson.Str("")
+            rows.push(ProjBiLayer {
+                index: ci, clip: new_clip, source: pjson_with_field(ms, "layer", layer_pj),
+            })
+        }
+    }
+    rows
+}
+
+priv fn proj_bi_fraction_value(v: PJson) -> Option<Rational> {
+    match v {
+        .Str(s) => try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None },
+        .Int(n) => .Some(rat_from_i64(n)),
+        .BigInt(s) => try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None },
+        _ => .None,
+    }
+}
+
+/// Exact sorted source frame numbers needed per live media name in [start, end).
+priv fn proj_bi_needed_frames(doc: PJson, media: [ProjMediaMetadata], start: i64, end: i64) -> PJson fails { ProjError } {
+    let rate_v = pjson_get(doc, "rate") ?? PJson.Null
+    let .Some(rate) = proj_bi_fraction_value(rate_v) else { fail proj_failed("invalid Fraction") }
+    let buckets: Vec<ProjBiBucket> = []
+    let clips_v = pjson_get(doc, "clips") ?? PJson.Null
+    let .Arr(clips) = clips_v else { return PJson.Obj([]) }
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        let name = pjson_get_str(clip, "src") ?? ""
+        let .Some(source) = proj_bi_media_json(media, name) else { fail proj_failed("'$name'") }
+        if !pjson_has(source, "baku") { continue }
+        if !pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true)) { continue }
+        if !pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1)) { continue }
+        let first = pjson_get_i64(clip, "at") ?? 0
+        let last = first + (pjson_get_i64(clip, "duration") ?? 0)
+        let lo = if first > start { first } else { start }
+        let hi = if last < end { last } else { end }
+        if lo >= hi { continue }
+        let origin = pjson_get_i64(source, "frame_origin") ?? 0
+        let count = pjson_get_i64(source, "frames") ?? 0
+        let bi: Option<u64> = .None
+        for k in 0..buckets.len() { if buckets[k].name == name { bi = .Some(k); break } }
+        let bucket_idx = match bi {
+            .Some(k) => k,
+            .None => { buckets.push(ProjBiBucket { name: name.clone(), frames: [] }); buckets.len() - 1u64 }
+        }
+        if pjson_str_eq(pjson_get(clip, "clock") ?? PJson.Null, "pictures") {
+            let src_in = pjson_get_i64(clip, "in") ?? 0
+            let frame = lo
+            while frame < hi {
+                let pic = src_in + (frame - first)
+                if pic >= 0 && pic < count { buckets[bucket_idx].frames.push(origin + pic) }
+                frame += 1
+            }
+        } else if pjson_has(clip, "ramp") {
+            let rmap = proj_ramp_map(clip, pjson_get_i64(clip, "duration") ?? 0, rate, "clips[$i]")?
+            let frame = lo
+            while frame < hi {
+                let pic = rat_floor(proj_ramp_at(rmap, frame - first)?)
+                if pic >= 0 && pic < count { buckets[bucket_idx].frames.push(origin + pic) }
+                frame += 1
+            }
+        } else {
+            let .Some(speed) = proj_bi_fraction_value(pjson_get(clip, "speed") ?? PJson.Str("1")) else {
+                fail proj_failed("invalid Fraction")
+            }
+            let src_in = pjson_get_i64(clip, "in") ?? 0
+            let frame = lo
+            while frame < hi {
+                let pos = try {
+                    rat_add(rat_from_i64(src_in), rat_mul(rat_from_i64(frame - first), speed)?)?
+                } catch { RationalError { .. } => fail proj_failed("speed overflow") }
+                let pic = rat_floor(pos)
+                if pic >= 0 && pic < count { buckets[bucket_idx].frames.push(origin + pic) }
+                frame += 1
+            }
+        }
+    }
+    let out: Vec<PJsonEntry> = []
+    for bucket in mut buckets {
+        bucket.frames.sort_by(|a: i64, b: i64| -> Ordering {
+            if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+        })
+        let arr: Vec<PJson> = []; let prev: i64 = 0; let has_prev = false
+        for fi in 0..bucket.frames.len() {
+            let f = bucket.frames[fi]
+            if has_prev && f == prev { continue }
+            arr.push(PJson.Int(f)); prev = f; has_prev = true
+        }
+        if arr.len() > 0u64 { pjson_obj_push(mut out, bucket.name.clone(), PJson.Arr(move arr)) }
+    }
+    PJson.Obj(move out)
+}
+
+
+priv fn proj_bi_provider_new() -> ProjBiProvider { proj_bi_provider_new_exporting(false) }
+priv fn proj_bi_provider_new_exporting(exporting: bool) -> ProjBiProvider {
+    ProjBiProvider {
+        sources: [], exporting: exporting, fences: Map.new<str, str>(), checked_fence: Map.new<i64, str>(),
+        cam_digests: Map.new<str, PJson>(), digests: Map.new<i64, PJson>(), digest_gen: Map.new<str, u64>(),
+        versions: Map.new<i64, u64>(), plates: Map.new<str, ProjBiPlate>(),
+        renders: Map.new<str, i64>(), cached: Map.new<str, i64>(),
+        source_stats: Map.new<str, PJson>(), stats_order: [], serial: 0u64,
+    }
+}
+priv fn proj_bi_provider_has_sources(p: ProjBiProvider) -> bool { p.sources.len() > 0u64 }
+priv fn proj_bi_provider_stats(p: ProjBiProvider) -> PJson {
+    let r_entries: Vec<PJsonEntry> = []; let c_entries: Vec<PJsonEntry> = []
+    for i in 0..p.stats_order.len() {
+        let s = p.stats_order[i].clone()
+        pjson_obj_push(mut r_entries, s.clone(), PJson.Int(p.renders.lookup(s.clone()) ?? 0i64))
+        pjson_obj_push(mut c_entries, s.clone(), PJson.Int(p.cached.lookup(s) ?? 0i64))
+    }
+    let skeys = p.source_stats.keys()
+    let sidx: Vec<u64> = []
+    for i in 0..skeys.len() { sidx.push(i) }
+    sidx.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(skeys[a].clone(), skeys[b].clone()) })
+    let s_entries: Vec<PJsonEntry> = []
+    for i in 0..sidx.len() {
+        let k = skeys[sidx[i]].clone()
+        pjson_obj_push(mut s_entries, k.clone(), pjson_clone(p.source_stats.lookup(k) ?? PJson.Null))
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "baku_renders", PJson.Obj(move r_entries))
+    pjson_obj_push(mut out, "baku_cached", PJson.Obj(move c_entries))
+    pjson_obj_push(mut out, "baku_sources", PJson.Obj(move s_entries))
+    PJson.Obj(move out)
+}
+priv fn proj_bi_provider_update(mut p: ProjBiProvider, media: [ProjMediaMetadata]) fails { ProjError } {
+    let new_sources = proj_bi_bindings(media)?
+    let old_len = p.sources.len(); let new_len = new_sources.len()
+    let changed = Set.new<i64>()
+    for i in 0..new_len {
+        let same = if i < old_len { pjson_eq_py(pjson_clone(p.sources[i]), pjson_clone(new_sources[i])) } else { false }
+        if !same { let _ = changed.insert(i.to_i64()) }
+    }
+    let vkeys = p.versions.keys(); let v2 = Map.new<i64, u64>()
+    for ki in 0..vkeys.len() {
+        let k = vkeys[ki]
+        if !changed.contains(k) { let _ = v2.insert(k, p.versions.lookup(k) ?? 0u64) }
+    }
+    p.versions = move v2
+    let dkeys = p.digests.keys(); let d2 = Map.new<i64, PJson>()
+    for ki in 0..dkeys.len() {
+        let k = dkeys[ki]
+        if !changed.contains(k) { let _ = d2.insert(k, pjson_clone(p.digests.lookup(k) ?? PJson.Null)) }
+    }
+    p.digests = move d2
+    let ckeys = p.checked_fence.keys(); let c2 = Map.new<i64, str>()
+    for ki in 0..ckeys.len() {
+        let k = ckeys[ki]
+        if !changed.contains(k) { let _ = c2.insert(k, p.checked_fence.lookup(k) ?? "") }
+    }
+    p.checked_fence = move c2
+    let names = Set.new<str>()
+    for i in 0..new_len { let _ = names.insert(pjson_get_str(new_sources[i], "session") ?? "") }
+    let fkeys = p.fences.keys(); let f2 = Map.new<str, str>()
+    for ki in 0..fkeys.len() {
+        let k = fkeys[ki].clone()
+        if names.contains(k.clone()) { let _ = f2.insert(k.clone(), p.fences.lookup(k) ?? "") }
+    }
+    p.fences = move f2
+    p.sources = move new_sources
+}
+priv fn proj_bi_text_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len()); b.push_str(s); std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn proj_bi_provider_fetch(mut p: ProjBiProvider, index: i64, picture: i64, cached: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } fails { ProjError } {
+    proj_require(index >= 0 && index.to_u64() < p.sources.len(), "baku", "invalid pass index")?
+    let src = pjson_clone(p.sources[index.to_u64()])
+    let count = pjson_get_i64(src, "count") ?? 0
+    proj_require(picture >= 0 && picture < count, "baku", "picture outside live source")?
+    let session = pjson_get_str(src, "session") ?? ""
+    let info = proj_bi_wire_session_info(session, false, .None, 5.0)?
+    let (pid, gen) = proj_bi_check_info(info, src, session)?
+    let fence = "$pid,$gen"
+    let (generation, digest) = proj_bi_sync_index(mut p, index, src, session, fence)?
+    if cached == generation { return proj_bi_text_bytes("H\n") }
+    let rkey = proj_bi_render_key(src)
+    let frame_num = picture + (pjson_get_i64(src, "origin") ?? 0)
+    let pkey = proj_bi_plate_key(rkey, generation, frame_num)
+    if p.plates.lookup(pkey.clone()) is .Some(known_raw) {
+        let known = proj_bi_plate_clone(known_raw)
+        if proj_bi_lstat_opt(known.path) is .Some(kst) {
+            if kst.is_file && proj_bi_stamp_same(kst, known.stamp) {
+                return proj_bi_text_bytes("P $generation ${known.path}\n")
+            }
+        }
+    }
+    let r = pjson_get(src, "render") ?? PJson.Null
+    let body = proj_bi_make_frame_body(r, frame_num)
+    let result = proj_bi_wire_render_frame(session, move body, 90.0)?
+    let receipt_ok = (pjson_get_i64(result, "frame") ?? -999999999i64) == frame_num
+        && (pjson_get_i64(result, "width") ?? -1i64) == (pjson_get_i64(r, "width") ?? 0)
+        && (pjson_get_i64(result, "height") ?? -1i64) == (pjson_get_i64(r, "height") ?? 0)
+        && (pjson_get_str(result, "file_format") ?? "") == (pjson_get_str(r, "file_format") ?? "")
+    proj_require(receipt_ok, "baku", "unexpected Baku render receipt")?
+    let want_gen = proj_bi_fence_gen(p.checked_fence.lookup(index) ?? "")
+    let got_gen = proj_bi_uint_text(pjson_get(result, "producer_generation") ?? PJson.Null) ?? ""
+    proj_require(want_gen.len() > 0u64 && got_gen == want_gen, "baku",
+        "session changed while rendering; retry the frame")?
+    let expected = proj_bi_json_uint(pjson_get(result, "bytes") ?? PJson.Null)
+    let path = proj_bi_check_plate(pjson_get(result, "path") ?? PJson.Null, expected)?
+    let stamp = proj_bi_stamp_required(path)?
+    let _ = p.plates.insert(pkey, ProjBiPlate { path: path.clone(), stamp: stamp })
+    let names: Vec<str> = []
+    let nm = pjson_get_str(src, "name") ?? ""
+    if nm.len() > 0u64 { names.push(nm) }
+    if pjson_get_bool(result, "cached", false) {
+        proj_bi_record_stats(mut p, session, names.view_of(), 0, 1, digest)
+    } else {
+        proj_bi_record_stats(mut p, session, names.view_of(), 1, 0, digest)
+    }
+    proj_bi_text_bytes("P $generation $path\n")
+}
+
+priv fn proj_bi_vec_has_str(items: [str], value: str) -> bool {
+    for i in 0..items.len() { if items[i] == value { return true } }
+    false
+}
+priv fn proj_bi_vec_has_i64(items: [i64], value: i64) -> bool {
+    for i in 0..items.len() { if items[i] == value { return true } }
+    false
+}
+priv fn proj_bi_wanted_frames(wanted: PJson, name: str) -> Option<Vec<i64>> {
+    let .Obj(entries) = wanted else { return .None }
+    for i in 0..entries.len() {
+        if entries[i].key != name { continue }
+        let out: Vec<i64> = []
+        if entries[i].value is .Arr(items) {
+            for j in 0..items.len() { out.push(pjson_as_i64(items[j]) ?? 0) }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+
+priv fn proj_bi_digits_u64(s: str) -> u64 {
+    let v: u64 = 0u64; let over = false
+    for i in 0..s.len() {
+        let d = (s.byte(i) - 48u8).to_u64()
+        if over { continue }
+        if v > (std.u64.MAX - d) / 10u64 { over = true } else { v = v * 10u64 + d }
+    }
+    if over { std.u64.MAX } else { v }
+}
+priv fn proj_bi_parse_req_line(line: str) -> Option<(i64, i64, u64)> {
+    let n = line.len()
+    if n == 0u64 || line.byte(n - 1u64) != 10u8 { return .None }
+    let body_len = n - 1u64
+    let s1 = line.find_byte_in(0u64, body_len, 32u8)
+    if s1 == body_len || s1 == 0u64 { return .None }
+    let s2 = line.find_byte_in(s1 + 1u64, body_len, 32u8)
+    if s2 == body_len || s2 == s1 + 1u64 { return .None }
+    let s3 = line.find_byte_in(s2 + 1u64, body_len, 32u8)
+    if s3 != body_len || s2 + 1u64 == body_len { return .None }
+    let parts = [line[0..s1].clone(), line[(s1 + 1u64)..s2].clone(), line[(s2 + 1u64)..body_len].clone()]
+    for pi in 0..3u64 {
+        for bi in 0..parts[pi].len() {
+            let b = parts[pi].byte(bi)
+            if b < 48u8 || b > 57u8 { return .None }
+        }
+    }
+    let iu = proj_bi_digits_u64(parts[0].clone())
+    let pu = proj_bi_digits_u64(parts[1].clone())
+    let cu = proj_bi_digits_u64(parts[2].clone())
+    let max_i = std.i64.MAX.to_u64()
+    let idx: i64 = if iu > max_i { std.i64.MAX } else { iu.to_i64() }
+    let pic: i64 = if pu > max_i { std.i64.MAX } else { pu.to_i64() }
+    .Some((idx, pic, cu))
+}
+priv fn proj_bi_ws_collapse(s: str) -> str {
+    let out = std.bytes.Bytes.new(); let pending = false; let wrote = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+            if wrote { pending = true }
+        } else {
+            if pending { out.push_byte(32u8); pending = false }
+            out.push_byte(b); wrote = true
+        }
+    }
+    out.to_str() ?? ""
+}
+priv fn proj_bi_take_chars(s: str, limit: u64) -> str {
+    let count: u64 = 0u64; let end: u64 = s.len()
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            if count == limit { end = i; break }
+            count += 1u64
+        }
+    }
+    s[0..end].clone()
+}
+priv fn proj_bi_error_reply(message: str) -> Vec<u8> {
+    proj_bi_text_bytes("E ${proj_bi_take_chars(proj_bi_ws_collapse(message), 180u64)}\n")
+}
+
+/// Read and answer one plate request from the renderer's inherited socket.
+priv fn proj_bi_serve_one(mut p: ProjBiProvider, fd: i32) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } {
+    let line = match proj_os_fd_readline(fd, -1, 128u64) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    if line.len() == 0u64 { return false }
+    let .Some(req) = proj_bi_parse_req_line(line) else { return false }
+    let (index, picture, cached) = req
+    let reply: Vec<u8> = try {
+        proj_bi_provider_fetch(mut p, index, picture, cached)?
+    } catch {
+        ProjError { message, .. } => proj_bi_error_reply(message)
+    }
+    let written = proj_os_fd_write(fd, -1, reply.view_of())
+    written == reply.len().to_i64()
+}

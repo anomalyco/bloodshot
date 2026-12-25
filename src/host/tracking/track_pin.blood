@@ -1,0 +1,266 @@
+/// Load `bloodshot track` v1 JSON once into the rig. Sample by absolute source frame,
+/// or by the same (possibly retimed) source nanoseconds passed to Stage.video.
+/// A missing pose skips the whole layer. Inside layer_begin/end, call
+/// `stage.layer_effect(pose.effect(src))` with the artwork crop in device pixels.
+namespace bloodshot
+
+/// On loss or weak support, hold the last usable pose, skip the layer or fail.
+/// Outside [first, end) Hold and Hide both skip; Error reports OutsideTrack.
+@derive(Copy, Eq, Show)
+pub enum TrackPinPolicy { Hold, Hide, Error }
+
+@derive(Copy, Eq, Show)
+pub enum TrackPinError {
+    InvalidTime
+    OutsideTrack
+    Lost { frame: u64, reason: AnchorLoss }
+    LowConfidence { frame: u64 }
+    Fold { frame: u64 }
+}
+
+pub struct TrackPinOptions {
+    pub min_confidence: f64 = 0.0
+    /// First-frame TL, TR, BR, BL in source pixel boundaries. Defaults to the search ROI.
+    pub corners: Option<[ui.canvas.Pt; 4]> = .None
+    pub clone_patch: Option<TrackClone> = .None
+}
+
+@derive(Copy)
+pub struct TrackPinPose {
+    pub corners: [ui.canvas.Pt; 4]
+    /// Confidence of the current observation, even when holding an older pose.
+    pub confidence: f64
+    pub held: bool
+    /// Clock of the geometry, frozen on the last usable key during a hold or gap.
+    pub observation: u64
+    pub fraction: f64 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TrackPinPose.effect(pose: TrackPinPose, src: ui.Rect) -> bloodshot.gpu.LayerEffect {
+    bloodshot.gpu.LayerEffect.corner_pin(src, pose.corners)
+}
+
+priv struct PinKey {
+    anchor: AnchorSample
+    corners: [ui.canvas.Pt; 4]
+    /// Last usable index at or before this key. Never depends on playback order.
+    good: Option<u64>
+}
+
+pub struct TrackPin {
+    pub first: u64
+    pub end: u64
+    pub width: u64
+    pub height: u64
+    pub model: TrackModel
+    pub roi: TrackRegion
+    priv keys: Vec<PinKey>
+}
+
+/// True only for a usable observation at this exact frame, never a held pose.
+@budget(max_heap_allocs: 0)
+pub fn TrackPin.measured(pin: TrackPin, frame: u64) -> bool {
+    if frame < pin.first || frame >= pin.end { return false }
+    let i = frame - pin.first
+    pin.keys[i].good == .Some(i)
+}
+
+/// Original observation, including the first-to-current matrix or tracker loss reason.
+@budget(max_heap_allocs: 0)
+pub fn TrackPin.anchor(pin: TrackPin, frame: u64) -> Option<AnchorSample> {
+    if frame < pin.first || frame - pin.first >= pin.keys.len() { return .None }
+    .Some(pin.keys[frame - pin.first].anchor.clone())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_lost(pin: TrackPin, key: PinKey, policy: TrackPinPolicy, cause: TrackPinError) -> Option<TrackPinPose> fails { TrackPinError } {
+    if policy == .Error { fail cause }
+    if policy == .Hold && key.good is .Some(j) {
+        return .Some(TrackPinPose {
+            corners: pin.keys[j].corners, confidence: key.anchor.confidence, held: true, observation: pin.first + j
+        })
+    }
+    .None
+}
+
+/// The track is half-open. Hold never looks ahead, borrows from outside the range
+/// or interpolates across a gap. Keep a good key until the next frame if that next
+/// observation is missing, including the tail of the last tracked frame.
+@budget(max_heap_allocs: 0)
+priv fn pin_sample(pin: TrackPin, frame: u64, fraction: f64, policy: TrackPinPolicy) -> Option<TrackPinPose> fails { TrackPinError } {
+    if frame < pin.first || frame - pin.first >= pin.keys.len() {
+        if policy == .Error { fail TrackPinError.OutsideTrack }
+        return .None
+    }
+    let i = frame - pin.first
+    let key = pin.keys[i]
+    if key.anchor.state is .Lost { reason } {
+        return pin_lost(pin, key, policy, .Lost { frame, reason })?
+    }
+    if key.good != .Some(i) { return pin_lost(pin, key, policy, .LowConfidence { frame })? }
+    let pose = TrackPinPose { corners: key.corners, confidence: key.anchor.confidence, held: false, observation: frame }
+    if fraction > 0.0 && i + 1 < pin.keys.len() && pin.keys[i + 1].good == .Some(i + 1) {
+        let next = pin.keys[i + 1]
+        // Interpolate AFTER perspective division. Blending homographies instead
+        // gives different velocities to points with different denominators.
+        let t = fraction.to_f32()
+        for j in 0..4 {
+            let a = key.corners[j]
+            let b = next.corners[j]
+            pose.corners[j] = ui.canvas.Pt.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        }
+        if !pin_convex(pose.corners) { return pin_lost(pin, key, policy, .Fold { frame })? }
+        pose.fraction = fraction
+        pose.confidence += (next.anchor.confidence - pose.confidence) * fraction
+    }
+    .Some(pose)
+}
+
+/// Absolute fractional picture number. Arbitrary reverse, hold and speed ramps
+/// can supply this directly, including VFR clocks with known picture boundaries.
+@budget(max_heap_allocs: 0)
+pub fn TrackPin.at(pin: TrackPin, source_frame: f64, policy: TrackPinPolicy) -> Option<TrackPinPose> fails { TrackPinError } {
+    if !std.f64.is_finite(source_frame) { fail TrackPinError.InvalidTime }
+    if source_frame < 0.0 || source_frame >= pin.end.to_f64() {
+        if policy == .Error { fail TrackPinError.OutsideTrack }
+        return .None
+    }
+    let whole = std.f64.floor(source_frame)
+    pin_sample(pin, whole.to_u64(), source_frame - whole, policy)?
+}
+
+/// Constant-rate source clock. Use the two floored nanosecond boundaries, not
+/// rounded frame counts or sample.frame: a shutter tap may lie on either side of a cut.
+@budget(max_heap_allocs: 0)
+pub fn TrackPin.at_ns(pin: TrackPin, source_ns: u64, rate: CompRate,
+    policy: TrackPinPolicy) -> Option<TrackPinPose> fails { TrackPinError } {
+    let frame = rate.frame_at(source_ns) catch { e => fail TrackPinError.InvalidTime }
+    if frame < pin.first || frame >= pin.end { return pin_sample(pin, frame, 0.0, policy)? }
+    let fraction = try {
+        let a = rate.frame_ns(frame)?
+        let b = rate.frame_ns(frame + 1)?
+        (source_ns - a).to_f64() / (b - a).to_f64()
+    } catch {
+        e => fail TrackPinError.InvalidTime
+    }
+    pin_sample(pin, frame, fraction, policy)?
+}
+
+/// Exercise the actual tracker writer, including the nullable loss record.
+priv fn pin_test_json() -> str {
+    let text = "{\"version\":1,\"from\":10,\"to\":15,\"width\":128,\"height\":96,\"model\":\"homography\",\"roi\":{\"x\":8,\"y\":8,\"w\":16,\"h\":16},\"frames\":["
+    let transforms: [TrackTransform; 4] = [
+        TrackTransform {}, TrackTransform { a: 2.0, tx: 8.0, ty: 8.0, p: 0.0625 },
+        TrackTransform { tx: 12.0 }, TrackTransform { tx: 24.0 },
+    ]
+    for i in 0..4 {
+        let t = transforms[i]
+        let .Some(center) = t.project(TrackPoint { x: 16.0, y: 16.0 }) else { return "" }
+        let support: u64 = if i == 2 { 6 } else { 10 }
+        track_append_json(mut text, 10 + i, AnchorSample {
+            state: .Tracked { transform: t, center, rms_px: 0.0 }
+            confidence: support.to_f64() / 10.0, matches: 10, inliers: support,
+        })
+        text.push(",")
+    }
+    track_append_json(mut text, 14, AnchorSample {
+        state: .Lost { reason: .TooFewPoints }, matches: 2, inliers: 0, confidence: 0.0,
+    })
+    text.push("]}")
+    text
+}
+
+test "track pin: shuffled reads hold only past good frames, hide or report each kind of loss" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/track-pin-roundtrip.json"
+        std.sys.Fs.write_atomic(path, pin_test_json())?
+        let pin = TrackPin.load(path, TrackPinOptions { min_confidence: 0.75 })?
+        std.sys.Fs.remove(path)?
+        assert pin.first == 10 && pin.end == 15 && pin.width == 128 && pin.height == 96 && pin.model == .Homography
+        let .Some(end) = pin.at(14.75, .Hold)? else { assert false; return }
+        assert end.held && end.corners[0].x == 32.0 && end.confidence == 0.0
+        assert pin.at(14.0, .Hide)?.is_none() && pin.at(12.25, .Hide)?.is_none()
+        assert (try pin.at(14.0, .Error)).err() is .Some(.Lost { frame: 14, reason: .TooFewPoints })
+        assert (try pin.at(12.0, .Error)).err() is .Some(.LowConfidence { frame: 12 })
+        let .Some(weak) = pin.at(12.5, .Hold)? else { assert false; return }
+        let .Some(last) = pin.at(11.0, .Error)? else { assert false; return }
+        assert weak.held && weak.confidence == 0.6 && weak.corners[2].x == last.corners[2].x
+        let .Some(before) = pin.at(11.75, .Hide)? else { assert false; return }
+        assert !before.held && before.corners[2].y == last.corners[2].y
+        assert pin.anchor(14) is .Some(a) && a.state is .Lost { reason: .TooFewPoints }
+        assert pin.anchor(11) is .Some(b) && b.state is .Tracked { transform, .. } && transform.p == 0.0625
+        assert pin.at(9.99, .Hold)?.is_none() && pin.at(15.0, .Hide)?.is_none()
+        assert (try pin.at(15.0, .Error)).err() is .Some(.OutsideTrack)
+        assert (try pin.at(std.f64.NAN, .Hold)).err() is .Some(.InvalidTime)
+    }
+}
+
+test "track pin: interpolate divided corners at fractional, reversed and NTSC shutter times" {
+    let pin = TrackPin.parse(pin_test_json(), TrackPinOptions { corners: .Some([
+        ui.canvas.Pt.new(16.5, 16.5), ui.canvas.Pt.new(32.5, 16.5),
+        ui.canvas.Pt.new(32.5, 32.5), ui.canvas.Pt.new(16.5, 32.5),
+    ]) })?
+    // The first corner is KLT (16,16), moving to (40/2,24/2). At 1/2 the
+    // projected point is (18,14), not the midpoint matrix's (28/1.5,20/1.5).
+    let .Some(half) = pin.at(10.5, .Error)? else { assert false; return }
+    assert half.corners[0].x == 18.5 && half.corners[0].y == 14.5
+    assert half.corners[1].x == 28.5 && half.corners[1].y == 12.5
+    let rate = CompRate.ntsc(Fps(30u32))
+    let a = rate.frame_ns(10)?
+    let b = rate.frame_ns(11)?
+    let .Some(on) = pin.at_ns(b, rate, .Error)? else { assert false; return }
+    let .Some(mid) = pin.at_ns((a + b) / 2, rate, .Error)? else { assert false; return }
+    assert on.corners[0].x == 20.5 && on.corners[0].y == 12.5
+    assert (mid.corners[0].x - 18.5).abs() < 0.00001
+    let reverse = Layer {
+        span: Span { start_ns: 0, end_ns: ms(1000) }
+        start_ns: 1_000_000_000, stretch: LayerStretch { num: -1 },
+    }
+    let t = reverse.source_ns(ms(825), .None)?
+    let .Some(back) = pin.at_ns(t.to_u64(), CompRate { num: 60 }, .Error)? else { assert false; return }
+    assert (back.corners[0].x - 18.5).abs() < 0.00001
+    assert (try pin.at_ns(0, CompRate { num: 0 }, .Hide)).err() is .Some(.InvalidTime)
+}
+
+test "track pin: Metal moves the crop off its original pixels and holds the last good pin" {
+    provide { Host } {
+        let pin = TrackPin.parse(pin_test_json(), TrackPinOptions {})?
+        let src = ui.Rect.new(0.0, 0.0, 16.0, 16.0)
+        let layer = std.buf.filled<u8>(64 * 48 * 4, 255u8)
+        let pixels = std.buf.slice<u8>(layer, 0, 64 * 48 * 4)
+        let frames: [f64; 4] = [14.0, 10.0, 12.5, 13.0]
+        let expected_left: [u64; 4] = [32, 8, 26, 32]
+        for i in 0..4 {
+            let .Some(pose) = pin.at(frames[i], .Hold)? else { assert false; return }
+            let effect = pose.effect(src)
+            let out = std.buf.filled<u8>(64 * 48 * 4, 0u8)
+            let dst = std.buf.slice_mut<u8>(mut out, 0, 64 * 48 * 4)
+            let p = bloodshot.gpu.LayerTransform.identity().gpu_params(1.0, 48.0)
+            assert Host.layer_composite_bgra(mut dst, pixels, 64u32, 48u32, p, effect.words) == 1
+            for x in 0..64 {
+                let alpha: u8 = if x >= expected_left[i] && x < expected_left[i] + 16 { 255u8 } else { 0u8 }
+                assert dst[(16 * 64 + x) * 4 + 3] == alpha
+            }
+        }
+    }
+}
+
+test "track pin: a fold between two valid frames follows the selected loss policy" {
+    let text = "{\"version\":1,\"from\":0,\"to\":2,\"width\":64,\"height\":64,\"model\":\"similarity\",\"roi\":{\"x\":8,\"y\":8,\"w\":16,\"h\":16},\"frames\":["
+    let turns = [TrackTransform {}, TrackTransform { a: -1.0, d: -1.0, tx: 32.0, ty: 32.0 }]
+    for i in 0..2 {
+        if i != 0 { text.push(",") }
+        track_append_json(mut text, i, AnchorSample {
+            state: .Tracked { transform: turns[i], center: TrackPoint { x: 16.0, y: 16.0 }, rms_px: 0.0 }
+            matches: 8, inliers: 8, confidence: 1.0,
+        })
+    }
+    text.push("]}")
+    let pin = TrackPin.parse(text, TrackPinOptions {})?
+    let .Some(held) = pin.at(0.5, .Hold)? else { assert false; return }
+    assert held.held && held.corners[0].x == 8.0
+    assert pin.at(0.5, .Hide)?.is_none() && pin.at(1.0, .Hide)?.is_some()
+    assert (try pin.at(0.5, .Error)).err() is .Some(.Fold { frame: 0 })
+}

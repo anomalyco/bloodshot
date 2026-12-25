@@ -1,0 +1,435 @@
+/// Temporal verification over the 4-frame sliding ring (snapshots, capture and $O(1)$ lookups:
+/// `temporal_track.blood`): the epoch-stamped `KeyIndex` and parent-chained `SiblingChain` builders,
+/// oriented `LayerTransform` bounds, pop-in/out, jump, teleport and snap (`lint_ring_frame`),
+/// velocity-reversal (`Jiggle`, `oscillation`, `text_subpixel_jiggle`), and `clip_close_race`.
+namespace bloodshot
+
+@budget(max_heap_allocs: 0)
+pub fn KeyIndex.build_nodes(mut idx: KeyIndex, nodes: Vec<TrackedNode>) {
+    let n = nodes.len()
+    if n * 2 >= RING_HASH_CAP { idx.indexed_len = 0u64; return }
+    idx.bump_epoch()
+    for i in 0..n { idx.insert_first(nodes[i].key, i.to_u32()) }
+    idx.indexed_len = n
+}
+
+@budget(max_heap_allocs: 0)
+pub fn KeyIndex.build_runs(mut idx: KeyIndex, runs: Vec<TrackedRun>) {
+    let n = runs.len()
+    if n * 2 >= RING_HASH_CAP { idx.indexed_len = 0u64; return }
+    idx.bump_epoch()
+    for i in 0..n { idx.insert_first(runs[i].key, i.to_u32()) }
+    idx.indexed_len = n
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SiblingChain.build(mut sc: SiblingChain, nodes: Vec<TrackedNode>) {
+    let n = nodes.len()
+    if n > sc.next_sib.len() { sc.indexed_len = 0u64; return }
+    if sc.cur_epoch >= 4_000_000_000u32 {
+        for i in 0..RING_PARENT_CAP { sc.parent_epoch[i] = 0u32 }
+        sc.cur_epoch = 1u32
+    } else {
+        sc.cur_epoch += 1u32
+    }
+    let ep = sc.cur_epoch
+    for step in 0..n {
+        let i = n - 1 - step
+        let m = nodes[i]
+        let p = m.parent.to_u64()
+        if m.is_leaf && m.parent != ui.NO_NODE && p < RING_PARENT_CAP {
+            sc.next_sib[i] = if sc.parent_epoch[p] == ep { sc.parent_head[p] } else { ui.NO_NODE }
+            sc.parent_epoch[p] = ep; sc.parent_head[p] = i.to_u32()
+        } else {
+            sc.next_sib[i] = ui.NO_NODE
+        }
+    }
+    sc.indexed_len = n
+}
+
+/// Lightweight per-node snapshot in the unbounded 4-frame sliding ring.
+pub struct TrackedNode {
+    pub key: u64
+    pub parent: u32
+    pub r: ui.Rect
+    pub local_r: ui.Rect = ui.Rect.zero()
+    pub vis_r: ui.Rect = ui.Rect.zero()
+    pub has_vis: bool = false
+    pub layer_ix: u8 = 0u8
+    pub layer_area_scale: f32 = 1.0
+    pub layer_min_scale: f32 = 1.0
+    pub alpha: f32
+    pub is_leaf: bool
+    pub is_text: bool
+    pub has_fill: bool
+    /// Declared bleed (`Stage.place_bleed`, a bleed scope): exempt from `outside` and `cut`.
+    pub bleed: bool = false
+}
+
+/// Emitted `ui.engine.TextRun` snapshot keyed by its slab node `ui.Id` for text-jitter, clip-close,
+/// and shutter-blur detection.
+@derive(Copy)
+pub struct TrackedRun {
+    pub key: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub has_clip: bool
+    pub clip_w: f32
+    pub clip_h: f32
+    pub vis_w: f32
+    pub vis_h: f32
+    pub size_milli: u16
+    pub loose: f32
+    pub alpha: f32
+    pub align: u8
+}
+
+/// Per-frame snapshot ring holding arbitrary node & text-run counts without heap churn after warm-up.
+pub struct FrameRing {
+    pub prev2: Vec<TrackedNode>, pub prev: Vec<TrackedNode>, pub cur: Vec<TrackedNode>, pub next: Vec<TrackedNode>,
+    pub runs_prev2: Vec<TrackedRun>, pub runs_prev: Vec<TrackedRun>, pub runs_cur: Vec<TrackedRun>, pub runs_next: Vec<TrackedRun>,
+    pub idx_prev2: KeyIndex, pub idx_prev: KeyIndex, pub idx_cur: KeyIndex, pub idx_next: KeyIndex,
+    pub ridx_prev2: KeyIndex, pub ridx_prev: KeyIndex, pub ridx_cur: KeyIndex, pub ridx_next: KeyIndex,
+    pub sib_cur: SiblingChain,
+    pub t_prev2: u64, pub t_prev: u64, pub t_cur: u64, pub t_next: u64
+}
+
+@derive(Copy)
+priv struct RingStepSpec {
+    f: u64
+    dt: f32
+    dt_next: f32
+    has_next: bool
+}
+
+priv fn lint_node_transition(
+    ring: FrameRing,
+    m: TrackedNode,
+    step_spec: RingStepSpec,
+    cfg: VerifyConfig,
+    mut v: Verdict,
+) {
+    let key = m.key
+    let f = step_spec.f
+    let .Some(wi) = lookup_node(ring.prev, ring.idx_prev, key) else {
+        if m.alpha >= 1.0 - 0.05 && m.r.w > 0.0 && m.r.h > 0.0 {
+            Verdict.hit(mut v, LintRule.PopIn, f, key)
+        }
+        return
+    }
+    let was = ring.prev[wi]
+    if was.alpha <= 0.004 && m.alpha >= 0.95 && m.r.w > 0.0 && m.r.h > 0.0 {
+        Verdict.hit(mut v, LintRule.PopIn, f, key)
+    }
+    if was.alpha > 0.5 && m.alpha <= 0.001 {
+        Verdict.hit(mut v, LintRule.FadeCut, f, key)
+    }
+    if !(m.alpha > 0.05 && was.alpha > 0.05) { return }
+    let step = step_pt(was.r, m.r)
+    if step > cfg.teleport_pt {
+        Verdict.hit(mut v, LintRule.Teleport, f, key)
+    } else if step > cfg.step_pt + cfg.speed_pt_s * step_spec.dt {
+        Verdict.hit(mut v, LintRule.Jump, f, key)
+    }
+    if !step_spec.has_next { return }
+    let .Some(nxi) = lookup_node(ring.next, ring.idx_next, key) else { return }
+    let nx = ring.next[nxi]
+    if !(nx.alpha > 0.05) { return }
+    let dvx = (nx.r.x - m.r.x) / step_spec.dt_next - (m.r.x - was.r.x) / step_spec.dt
+    let dvy = (nx.r.y - m.r.y) / step_spec.dt_next - (m.r.y - was.r.y) / step_spec.dt
+    if std.num.max<f32>(dvx.abs(), dvy.abs()) > cfg.snap_pt_s {
+        Verdict.hit(mut v, LintRule.Snap, f, key)
+    }
+}
+
+/// Checks one frame `f` inside the 4-frame sliding ring in $O(n)$ time with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn lint_ring_frame(
+    ring: FrameRing,
+    f: u64,
+    total_frames: u64,
+    page: ui.Rect,
+    config: VerifyConfig,
+    cut: CutWindow,
+    mut v: Verdict,
+) {
+    let nc = ring.cur.len()
+    let has_prev = f > 0 && !cut.here
+    let has_next = f + 1 < total_frames && !cut.ahead
+    let dt = if has_prev { span_s(ring.t_prev, ring.t_cur) } else { 0.0166667 }
+    let dt_next = if has_next { span_s(ring.t_cur, ring.t_next) } else { 0.0166667 }
+    let cur_indexed = ring.idx_cur.indexed_len == nc && nc > 0
+    let sib_indexed = ring.sib_cur.indexed_len == nc && nc > 0
+
+    for i in 0..nc {
+        let m = ring.cur[i]
+        let key = m.key
+
+        if !finite_rect(m.r) || !std.f32.is_finite(m.alpha) {
+            Verdict.hit(mut v, LintRule.NonFinite, f, key)
+            continue
+        }
+
+        if cur_indexed {
+            if ring.idx_cur.get(key) is .Some(first_ix) {
+                if first_ix != i { Verdict.hit(mut v, LintRule.Duplicate, f, key) }
+            }
+        } else {
+            for j in (i + 1)..nc {
+                if ring.cur[j].key == key { Verdict.hit(mut v, LintRule.Duplicate, f, key) }
+            }
+        }
+
+        if has_prev {
+            lint_node_transition(ring, m, RingStepSpec { f, dt, dt_next, has_next }, config, mut v)
+        }
+
+        if m.parent != ui.NO_NODE && m.alpha > 0.05 && m.r.w > 0.0 && m.r.h > 0.0 {
+            let sr = if m.has_vis { m.vis_r } else { m.r }
+            if !m.has_vis || (sr.w > 0.0 && sr.h > 0.0) {
+                let on = sr.x >= page.x - 0.5 && sr.y >= page.y - 0.5 && sr.right() <= page.right() + 0.5 &&
+                    sr.bottom() <= page.bottom() + 0.5
+                if !on {
+                    if !m.bleed { Verdict.pad_hit(mut v, PadRule.Outside, f, key, key) }
+                } else if m.is_leaf && !m.bleed {
+                    let left = sr.x - page.x
+                    let top = sr.y - page.y
+                    let right = page.right() - sr.right()
+                    let bottom = page.bottom() - sr.bottom()
+                    if left < config.pad_pt || top < config.pad_pt || right < config.pad_pt || bottom < config.pad_pt {
+                        Verdict.pad_hit(mut v, PadRule.Cut, f, key, key)
+                    }
+                }
+            }
+
+            if m.is_leaf {
+                if sib_indexed && m.parent.to_u64() < RING_PARENT_CAP {
+                    let j32 = ring.sib_cur.next_sib[i]
+                    while j32 != ui.NO_NODE {
+                        let j = j32.to_u64()
+                        check_sibling_pair(m, ring.cur[j], f, config, mut v)
+                        j32 = ring.sib_cur.next_sib[j]
+                    }
+                } else {
+                    for j in (i + 1)..nc {
+                        check_sibling_pair(m, ring.cur[j], f, config, mut v)
+                    }
+                }
+            }
+        }
+    }
+
+    if has_prev {
+        for wi in 0..ring.prev.len() {
+            let was = ring.prev[wi]
+            if was.alpha > 0.15 && was.r.w > 0.0 && was.r.h > 0.0 {
+                if lookup_node(ring.cur, ring.idx_cur, was.key) is .None {
+                    Verdict.hit(mut v, LintRule.PopOut, f, was.key)
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_osc_triplet(v0: f32, v1: f32, v2: f32, min_pt: f32, max_pt: f32) -> bool {
+    let a0 = if v0 < 0.0 { 0.0 - v0 } else { v0 }
+    let a1 = if v1 < 0.0 { 0.0 - v1 } else { v1 }
+    let a2 = if v2 < 0.0 { 0.0 - v2 } else { v2 }
+    if a0 < min_pt || a1 < min_pt || a2 < min_pt { return false }
+    if a0 > max_pt || a1 > max_pt || a2 > max_pt { return false }
+    (v0 * v1 < 0.0) && (v1 * v2 < 0.0)
+}
+
+/// The one 4-frame reversal pass ($O(n)$ via `KeyIndex`).
+pub fn lint_reversals_frame(
+    ring: FrameRing,
+    f: u64,
+    total_frames: u64,
+    scale: f32,
+    config: VerifyConfig,
+    cut: CutWindow,
+    mut v: Verdict,
+    mut tj: TextJitterCounts,
+    mut oscillations: u64,
+    mut first_defect: Option<DefectHit>,
+) {
+    if f < 2 || f + 1 >= total_frames || cut.any() { return }
+    let min_pt = 0.6 / (if scale > 0.0 { scale } else { 2.0 })
+    let max_pt: f32 = 8.0
+    for i in 0..ring.cur.len() {
+        let cur = ring.cur[i]
+        if cur.alpha <= 0.05 { continue }
+        let .Some(i0) = lookup_node(ring.prev2, ring.idx_prev2, cur.key) else { continue }
+        let .Some(i1) = lookup_node(ring.prev, ring.idx_prev, cur.key) else { continue }
+        let .Some(i3) = lookup_node(ring.next, ring.idx_next, cur.key) else { continue }
+        let p2 = ring.prev2[i0]; let p1 = ring.prev[i1]; let nx = ring.next[i3]
+        let faintest = std.num.min<f32>(std.num.min<f32>(p2.alpha, p1.alpha), std.num.min<f32>(cur.alpha, nx.alpha))
+        if faintest <= 0.05 { continue }
+        let x0 = p1.r.x - p2.r.x; let x1 = cur.r.x - p1.r.x; let x2 = nx.r.x - cur.r.x
+        let y0 = p1.r.y - p2.r.y; let y1 = cur.r.y - p1.r.y; let y2 = nx.r.y - cur.r.y
+        let ringing = config.check_oscillation && faintest > 0.15 && cur.r.w > 0.5 && cur.r.h > 0.5
+            && (is_osc_triplet(x0, x1, x2, min_pt, max_pt) || is_osc_triplet(y0, y1, y2, min_pt, max_pt))
+        if ringing {
+            oscillations += 1
+            if first_defect is .None {
+                note_defect_at(
+                    mut first_defect, f, cur.key, ExtraRule.Oscillation, cur.r,
+                    "node reversed velocity twice across 4 frames (jiggle/ringing)",
+                )
+            }
+            continue
+        }
+        let flips = (x0 * x1 < 0.0 && x1 * x2 < 0.0) || (y0 * y1 < 0.0 && y1 * y2 < 0.0)
+        let big = x1.abs() > config.eps_pt || x2.abs() > config.eps_pt || y1.abs() > config.eps_pt || y2.abs() > config.eps_pt
+        if flips && big { Verdict.hit(mut v, LintRule.Jiggle, f, cur.key) }
+    }
+    for i in 0..ring.runs_cur.len() {
+        let cur = ring.runs_cur[i]
+        if cur.alpha <= 0.05 { continue }
+        let .Some(i0) = lookup_run(ring.runs_prev2, ring.ridx_prev2, cur.key) else { continue }
+        let .Some(i1) = lookup_run(ring.runs_prev, ring.ridx_prev, cur.key) else { continue }
+        let .Some(i3) = lookup_run(ring.runs_next, ring.ridx_next, cur.key) else { continue }
+        let p2 = ring.runs_prev2[i0]; let p1 = ring.runs_prev[i1]; let nx = ring.runs_next[i3]
+        let faintest = std.num.min<f32>(std.num.min<f32>(p2.alpha, p1.alpha), std.num.min<f32>(cur.alpha, nx.alpha))
+        if faintest <= 0.05 { continue }
+        let x0 = p1.x - p2.x; let x1 = cur.x - p1.x; let x2 = nx.x - cur.x
+        let y0 = p1.y - p2.y; let y1 = cur.y - p1.y; let y2 = nx.y - cur.y
+        let ringing = config.check_oscillation && faintest > 0.15
+            && (is_osc_triplet(x0, x1, x2, min_pt, max_pt) || is_osc_triplet(y0, y1, y2, min_pt, max_pt))
+        if ringing {
+            oscillations += 1
+            if first_defect is .None {
+                note_defect_at(
+                    mut first_defect, f, cur.key, ExtraRule.Oscillation, ui.Rect.new(cur.x, cur.y, cur.w, cur.h),
+                    "TextRun reversed velocity twice across 4 frames (jiggle/ringing)",
+                )
+            }
+            continue
+        }
+        if !config.check_text_jitter { continue }
+        let fx = x0 * x1 < 0.0 && x1 * x2 < 0.0 && ((x1 * scale).abs() > 0.04 || (x2 * scale).abs() > 0.04)
+        let fy = y0 * y1 < 0.0 && y1 * y2 < 0.0 && ((y1 * scale).abs() > 0.04 || (y2 * scale).abs() > 0.04)
+        if fx || fy {
+            tj.subpixel_jiggle += 1
+            if first_defect is .None {
+                note_defect_at(
+                    mut first_defect, f, cur.key, ExtraRule.TextSubpixelJiggle, ui.Rect.new(cur.x, cur.y, cur.w, cur.h),
+                    {
+                        let d = "TextRun oscillated across 4 frames (dx_px=[${x0 * scale},${x1 * scale},${x2 * scale}]"
+                        d.push(" dy_px=[${y0 * scale},${y1 * scale},${y2 * scale}])")
+                        d
+                    },
+                )
+            }
+        }
+    }
+}
+
+pub fn lint_clip_close_race(
+    ring: FrameRing,
+    f: u64,
+    mut clip_close_races: u64,
+    mut first_defect: Option<DefectHit>,
+) {
+    if f < 2 { return }
+    for i in 0..ring.runs_cur.len() {
+        let cur = ring.runs_cur[i]
+        if !cur.has_clip || cur.h <= 0.5 || cur.alpha <= 0.15 { continue }
+        if cur.clip_w <= 0.5 || cur.vis_w <= 0.5 { continue }
+        if cur.clip_h >= cur.h * 0.6 { continue }
+        let .Some(pi) = lookup_run(ring.runs_prev, ring.ridx_prev, cur.key) else { continue }
+        let prev = ring.runs_prev[pi]
+        if !prev.has_clip || prev.clip_w <= 0.5 || prev.alpha < 0.9 { continue }
+        if !(cur.clip_h < prev.clip_h - 0.05) { continue }
+        let .Some(p2i) = lookup_run(ring.runs_prev2, ring.ridx_prev2, cur.key) else { continue }
+        let p2 = ring.runs_prev2[p2i]
+        if !p2.has_clip || p2.clip_w <= 0.5 { continue }
+        if !(prev.clip_h < p2.clip_h - 0.05) { continue }
+        clip_close_races += 1
+        if first_defect is .None {
+            let detail = "TextRun clip height shrank ${p2.clip_h} -> ${prev.clip_h} -> ${cur.clip_h} pt"
+            detail.push(" (< 60% of ${cur.h} pt) while alpha ${prev.alpha} -> ${cur.alpha}")
+            first_defect = .Some(DefectHit {
+                frame: f
+                key: cur.key
+                rule: ExtraRule.ClipCloseRace.slug()
+                detail
+                bbox: .Some(ui.Rect.new(cur.x, cur.y, cur.w, cur.h))
+            })
+        }
+    }
+}
+
+test "bloodshot.lint.wave4: oscillation triplet flags jiggle and ignores smooth monotone/single-overshoot springs" {
+    assert is_osc_triplet(1.5, -1.4, 1.3, 0.3, 8.0)
+    assert is_osc_triplet(-1.2, 1.1, -0.9, 0.3, 8.0)
+    assert !is_osc_triplet(2.0, 1.5, 0.8, 0.3, 8.0)
+    assert !is_osc_triplet(2.5, 1.2, -0.6, 0.3, 8.0)
+    assert !is_osc_triplet(0.1, -0.1, 0.1, 0.3, 8.0)
+}
+
+priv fn rev_node(x: f32) -> TrackedNode {
+    TrackedNode { key: 7, parent: 0u32, r: ui.Rect.new(x, 100.0, 80.0, 24.0), alpha: 1.0, is_leaf: true, is_text: false, has_fill: true }
+}
+
+priv fn rev_run(x: f32) -> TrackedRun {
+    TrackedRun {
+        key: 9, x, y: 100.0, w: 80.0, h: 24.0, has_clip: false, clip_w: 0.0, clip_h: 0.0, vis_w: 80.0, vis_h: 24.0,
+        size_milli: 256u16, loose: 1.0, alpha: 1.0, align: 0u8,
+    }
+}
+
+priv fn rev_ring(nx: [f32; 4], rx: [f32; 4]) -> FrameRing {
+    let ring = FrameRing.new(4)
+    ring.prev2.push(rev_node(nx[0]))
+    ring.prev.push(rev_node(nx[1]))
+    ring.cur.push(rev_node(nx[2]))
+    ring.next.push(rev_node(nx[3]))
+    ring.runs_prev2.push(rev_run(rx[0]))
+    ring.runs_prev.push(rev_run(rx[1]))
+    ring.runs_cur.push(rev_run(rx[2]))
+    ring.runs_next.push(rev_run(rx[3]))
+    ring.idx_prev2.build_nodes(ring.prev2)
+    ring.idx_prev.build_nodes(ring.prev)
+    ring.idx_cur.build_nodes(ring.cur)
+    ring.idx_next.build_nodes(ring.next)
+    ring.ridx_prev2.build_runs(ring.runs_prev2)
+    ring.ridx_prev.build_runs(ring.runs_prev)
+    ring.ridx_cur.build_runs(ring.runs_cur)
+    ring.ridx_next.build_runs(ring.runs_next)
+    ring
+}
+
+priv fn rev_lint(ring: FrameRing, cfg: VerifyConfig, cut: CutWindow) -> (u64, u64, u64, str) {
+    let v = Verdict.blank()
+    let tj = TextJitterCounts {}
+    let osc: u64 = 0
+    let first: Option<DefectHit> = .None
+    lint_reversals_frame(ring, 5, 20, 2.0, cfg, cut, mut v, mut tj, mut osc, mut first)
+    let rule = match first { Option.Some(d) => d.rule.clone(), Option.None => "" }
+    (Verdict.count(v, LintRule.Jiggle), osc, tj.subpixel_jiggle, rule)
+}
+
+test "bloodshot.lint: one reversal pass names each double velocity flip once: oscillation, Jiggle or text_subpixel_jiggle" {
+    let cfg = VerifyConfig.default()
+    let still: [f32; 4] = [50.0, 50.0, 50.0, 50.0]
+    let ring_node = rev_lint(rev_ring([50.0, 51.5, 50.0, 51.5], still), cfg, CutWindow {})
+    assert ring_node.0 == 0 && ring_node.1 == 1 && ring_node.2 == 0 && ring_node.3 == "oscillation"
+    let big = rev_lint(rev_ring([50.0, 70.0, 50.0, 70.0], still), cfg, CutWindow {})
+    assert big.0 == 1 && big.1 == 0 && big.2 == 0 && big.3 == ""
+    let off = rev_lint(rev_ring([50.0, 51.5, 50.0, 51.5], still), VerifyConfig { check_oscillation: false, ..cfg.clone() }, CutWindow {})
+    assert off.0 == 1 && off.1 == 0
+    let sub = rev_lint(rev_ring(still, [50.0, 50.05, 50.0, 50.05]), cfg, CutWindow {})
+    assert sub.0 == 0 && sub.1 == 0 && sub.2 == 1 && sub.3 == "text_subpixel_jiggle"
+    let sub_off = rev_lint(rev_ring(still, [50.0, 50.05, 50.0, 50.05]), VerifyConfig { check_text_jitter: false, ..cfg.clone() }, CutWindow {})
+    assert sub_off.2 == 0 && sub_off.3 == ""
+    let ring_run = rev_lint(rev_ring(still, [50.0, 51.0, 50.0, 51.0]), cfg, CutWindow {})
+    assert ring_run.1 == 1 && ring_run.2 == 0
+    let spring = rev_lint(rev_ring([50.0, 52.5, 53.7, 53.1], [50.0, 52.5, 53.7, 53.1]), cfg, CutWindow {})
+    assert spring.0 == 0 && spring.1 == 0 && spring.2 == 0
+    let across = rev_lint(rev_ring([50.0, 51.5, 50.0, 51.5], [50.0, 51.0, 50.0, 51.0]), cfg, CutWindow { here: true })
+    assert across.0 == 0 && across.1 == 0 && across.2 == 0
+}

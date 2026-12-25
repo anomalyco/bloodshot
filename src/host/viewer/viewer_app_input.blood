@@ -1,0 +1,557 @@
+/// Input for Bloodshot (`bloodshot.viewer`): IPC commands, chrome and sidebar messages, keys, and
+/// pointer events. One `HostEvent` at a time goes through `viewer_handle_event`; the main loop in
+/// `viewer_app.blood` drains every queued event before it renders, so a drag or a wheel burst
+/// always collapses to the newest camera pose.
+namespace bloodshot
+
+@derive(Eq, Copy)
+priv enum ViewerDrag { Idle, Scrub, Split, Orbit, Annotate }
+
+/// Pointer gesture state carried between events.
+@derive(Copy)
+priv struct ViewerPointer {
+    drag: ViewerDrag = .Idle
+    stroke_on: bool = false
+    ann_pane_b: bool = false
+    down_x: f32 = 0.0
+    down_y: f32 = 0.0
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    moved: f32 = 0.0
+    mods: u32 = 0u32
+    clickable: bool = false
+    click_ns: u64 = 0u64, click_x: f32 = 0.0, click_y: f32 = 0.0
+}
+
+priv fn viewer_holding_orbit(p: ViewerPointer) -> bool { (p.drag is .Orbit) && p.moved >= 4.0 }
+
+priv fn viewer_handle_cmd(mut s: ViewerState, mut rt: ViewerRuntime, move cmd: ViewerCmd, pid: u32, now_ns: u64, mut open: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    let op = cmd.op
+    let rep = ipc_reply_ok("")
+    if op == "ping" { rep = ipc_reply_ok("\"pong\":true,\"pid\":$pid") }
+    else if op == "state" { rep = ipc_reply_ok("\"state\":${viewer_state_json(s, pid)}") }
+    else if op == "quit" { open = false; rep = ipc_reply_ok("\"quitting\":true") }
+    else if op == "open" {
+        let it = move cmd.item
+        viewer_normalize_item(mut it)
+        s.playlist.push(move it)
+        let idx = s.playlist.len() - 1
+        viewer_select_item(mut s, mut rt, idx, false)
+        rep = ipc_reply_ok("\"index\":$idx")
+    } else if op == "playlist_set" {
+        s.playlist_title = move cmd.playlist_title
+        s.playlist = move cmd.items; s.playlist_scroll = 0
+        for item in mut s.playlist { viewer_normalize_item(mut item) }
+        if s.playlist.len() > 0 { viewer_select_item(mut s, mut rt, 0, false) }
+        else { viewer_clear_active(mut s, mut rt) }
+        rep = ipc_reply_ok("\"count\":${s.playlist.len()}")
+    } else if op == "playlist_add" {
+        let it = move cmd.item
+        viewer_normalize_item(mut it)
+        s.playlist.push(move it)
+        let idx = s.playlist.len() - 1
+        if s.active_index < 0 { viewer_select_item(mut s, mut rt, idx, false) }
+        viewer_mark_dirty(mut rt, false)
+        rep = ipc_reply_ok("\"index\":$idx,\"count\":${s.playlist.len()}")
+    } else if op == "playlist_select" {
+        if cmd.index is .Some(idx) {
+            if idx >= s.playlist.len() { rep = ipc_reply_err("playlist index $idx out of range") }
+            else { viewer_select_item(mut s, mut rt, idx, false); rep = ipc_reply_ok("\"index\":$idx") }
+        } else { rep = ipc_reply_err("playlist_select requires integer 'index'") }
+    } else if op == "playlist_clear" {
+        s.playlist.clear(); s.playlist_title = ""; s.playlist_scroll = 0
+        viewer_clear_active(mut s, mut rt)
+    } else if op == "camera" {
+        if cmd.reset { let _ = orbit_reset(mut s.orbit, now_ns) }
+        if cmd.yaw is .Some(yaw) { s.orbit.yaw = vo_wrap_deg(yaw) }
+        if cmd.elevation is .Some(elev) { s.orbit.elevation = vo_clamp(elev, -ORBIT_ELEV_MAX_DEG, ORBIT_ELEV_MAX_DEG) }
+        if cmd.distance is .Some(dist) { s.orbit.distance = vo_clamp(dist, ORBIT_DIST_MIN, ORBIT_DIST_MAX) }
+        if cmd.lift is .Some(lift) { s.orbit.lift = lift }
+        if cmd.pan_x is .Some(x) { s.orbit.pan_x = x }
+        if cmd.pan_y is .Some(y) { s.orbit.pan_y = y }
+        if cmd.pan_z is .Some(z) { s.orbit.pan_z = z }
+        if s.has_3d {
+            orbit_poke_draft(mut s.orbit, now_ns)
+            rt.content_dirty = true
+        } else { orbit_abort_error(mut s.orbit) }
+        viewer_mark_dirty(mut rt, false)
+    } else if op == "focus" { viewer_focus_part(mut s, mut rt, now_ns)
+    } else if op == "frame" {
+        let nf = if s.total_frames > 0 && cmd.frame >= s.total_frames { s.total_frames - 1 } else { cmd.frame }
+        let changed = nf != s.frame
+        s.frame = nf
+        if cmd.play is .Some(play) { s.playing = play && s.total_frames > 1 }
+        if changed || s.playing { viewer_abort_progressive(mut s, rt, now_ns) }
+        viewer_mark_dirty(mut rt, true)
+    } else if op == "play" {
+        s.playing = s.total_frames > 1
+        if s.playing && (s.orbit.quality is .Refining) { orbit_poke_draft(mut s.orbit, now_ns); rt.content_dirty = true }
+        viewer_mark_dirty(mut rt, false)
+    }
+    else if op == "pause" { s.playing = false; viewer_mark_dirty(mut rt, false) }
+    else if op == "mode" {
+        if cmd.mode.len > 0 {
+            match parse_mode(cmd.mode) {
+                .Some(m) => s.mode = m
+                .None => { let _ = ipc_write_reply(rt.ctrl_dir, cmd.id, ipc_reply_err("invalid mode '${cmd.mode}'")); return }
+            }
+        }
+        if cmd.split_pos is .Some(sp) { s.split_pos = sp }
+        viewer_mark_dirty(mut rt, false)
+    } else if op == "blind" { s.blind_mode = cmd.enabled; viewer_mark_dirty(mut rt, false) }
+    else if op == "inspect" {
+        s.inspect = cmd.enabled; if !cmd.enabled { s.ann.selected = .None }
+        viewer_mark_dirty(mut rt, false)
+    }
+    else if op == "caption" {
+        if cmd.caption is .Some(cap) { s.caption = cap.clone() }
+        if cmd.subtitle is .Some(sub) { s.subtitle = sub.clone() }
+        if cmd.toast is .Some(toast) { viewer_set_toast(mut s, toast.clone(), now_ns) }
+        viewer_mark_dirty(mut rt, false)
+    } else if op == "pin" {
+        let (u, v) = cmd.uv ?? (0.5, 0.5)
+        ann_add_pin(mut s.ann, u, v)
+        if cmd.note.len > 0 && s.ann.pins.len() > 0 {
+            s.ann.pins[s.ann.pins.len() - 1].label = cmd.note.clone()
+            s.ann.note = cmd.note.clone()
+        }
+        viewer_mark_dirty(mut rt, false)
+    } else if op == "highlight" {
+        if cmd.clear { s.ann.selected = .None; viewer_mark_dirty(mut rt, false) }
+        else if cmd.uv is .Some((u, v)) { s.inspect = true; viewer_pick_at(mut s, mut rt, vu_compute_layout(s), u, v) }
+        else if cmd.draw_index is .Some(draw_index) {
+            s.inspect = true
+            s.ann.selected = .Some(PickHit {
+                draw_index, mesh_id: 0u32, world_pos: v3(0.0, 0.0, 0.0), distance: 0.0, albedo: v3(0.5, 0.5, 0.5),
+                roughness: 0.5, metallic: 0.0, transmission: 0.0, ior: 1.5, world_min: v3(0.0, 0.0, 0.0),
+                world_max: v3(0.0, 0.0, 0.0), screen_u: 0.5, screen_v: 0.5
+            })
+            viewer_mark_dirty(mut rt, false)
+        }
+    } else if op == "clear_annotations" { ann_clear(mut s.ann); viewer_mark_dirty(mut rt, false) }
+    else if op == "annotations" {
+        rep = ipc_reply_ok("\"selected_part\":${ipc_selected_json(s.ann.selected)},\"annotations\":${ipc_annotations_json(s.ann)}")
+    } else if op == "sidebar" {
+        let (sw0, sh0) = viewer_stage_px(s)
+        s.sidebar_open = cmd.open; if !cmd.open { s.search_focused = false }
+        let (sw1, sh1) = viewer_stage_px(s)
+        if (sw1 != sw0 || sh1 != sh0) && (s.has_3d || s.active_kind == "film" || s.active_kind == "binary") {
+            if s.has_3d { orbit_poke_draft(mut s.orbit, now_ns) }
+            rt.content_dirty = true
+        }
+        viewer_mark_dirty(mut rt, false)
+    } else if op == "reload" {
+        viewer_trigger_reload(mut s, mut rt)
+        rep = ipc_reply_ok("\"build_status\":${std.json.encode(s.build_status)}")
+    } else if op == "screenshot" {
+        if rt.pending_shot_id is .Some(prev_id) {
+            let _ = ipc_write_reply(rt.ctrl_dir, prev_id, ipc_reply_err("superseded by newer screenshot"))
+        }
+        rt.pending_shot_id = .Some(cmd.id.clone())
+        rt.pending_shot_path = .Some(cmd.path.clone())
+        rt.ui_dirty = true
+        return
+    } else {
+        rep = ipc_reply_err("unknown command op '$op'")
+    }
+    let _ = ipc_write_reply(rt.ctrl_dir, cmd.id, rep)
+}
+
+priv fn viewer_focus_part(mut s: ViewerState, mut rt: ViewerRuntime, now_ns: u64) {
+    if s.ann.selected is .Some(h) && h.distance > 0.0 && orbit_begin_focus(mut s.orbit, h.world_pos, now_ns) {
+        s.playing = false
+        viewer_mark_dirty(mut rt, true)
+    }
+}
+
+priv fn viewer_escape(mut s: ViewerState) -> bool {
+    if s.ann.selected.is_some() { s.ann.selected = .None }
+    else if s.help_open { s.help_open = false }
+    else if s.ann.typing_note { s.ann.typing_note = false; s.ann.note_draft = "" }
+    else if s.ann.draw_mode { s.ann.draw_mode = false }
+    else if s.inspect { s.inspect = false }
+    else if s.search_focused { s.search_focused = false; s.search_query = ""; viewer_apply_search(mut s) }
+    else if s.sidebar_open { s.sidebar_open = false }
+    else { return false }
+    true
+}
+
+priv fn viewer_apply_msg(mut s: ViewerState, mut rt: ViewerRuntime, msg: ViewerMsg, now_ns: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    match msg {
+        .SelectPlaylist { index } => viewer_select_item(mut s, mut rt, index, false)
+        .SelectCatalog { index } => if index < s.catalog.len() {
+            let ce = s.catalog[index]
+            s.playlist.push(ViewerItem { kind: "film", target: ce.name.clone(), title: ce.name.clone(), subtitle: ce.doc.clone() })
+            s.search_focused = false
+            viewer_select_item(mut s, mut rt, s.playlist.len() - 1, false)
+        }
+        .FocusPart => viewer_focus_part(mut s, mut rt, now_ns)
+        .Consume => ()
+        .ResetView => if orbit_reset(mut s.orbit, now_ns) {
+            if s.has_3d { viewer_abort_progressive(mut s, rt, now_ns); rt.content_dirty = true }
+            viewer_mark_dirty(mut rt, false)
+        }
+        .Noop => ()
+        other => {
+            let (sw0, sh0) = viewer_stage_px(s)
+            let cmds = ui.Cmds.new<ViewerMsg>()
+            ui.App.on(mut s, other, mut cmds)
+            let (sw1, sh1) = viewer_stage_px(s)
+            if other is .ToggleSidebar && (sw1 != sw0 || sh1 != sh0)
+                && (s.has_3d || s.active_kind == "film" || s.active_kind == "binary") {
+                if s.has_3d { orbit_poke_draft(mut s.orbit, now_ns) }
+                rt.content_dirty = true
+            }
+            if other is .TogglePlay && s.playing && (s.orbit.quality is .Refining) {
+                orbit_poke_draft(mut s.orbit, now_ns); rt.content_dirty = true
+            }
+            viewer_mark_dirty(mut rt, false)
+        }
+    }
+}
+
+/// Routes one keyboard `HostEvent` (`EV_KEY` / `EV_TEXT`) via `player_common.blood`, returning
+/// `true` when requesting a still save. `R` reloads the active item here (`viewer_ipc.blood`);
+/// `I` toggles Inspect, `B`/Tab the Library, `L` blind mode, `1`/`2`/`3` compare modes.
+priv fn viewer_handle_key(
+    e: ui.engine.HostEvent, now_ev: u64, mut s: ViewerState, mut rt: ViewerRuntime, mut open: bool, mut last_tick: u64,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if e.kind == ui.engine.EV_KEY && e.a == ui.engine.HOST_KEY_ESCAPE {
+        if viewer_escape(mut s) { viewer_mark_dirty(mut rt, false) } else { open = false }
+        return false
+    }
+    if s.ann.typing_note {
+        match player_handle_note_key(e, mut s.ann) {
+            .Changed => rt.ui_dirty = true
+            .Committed => { viewer_mark_dirty(mut rt, false) }
+            .Unchanged => ()
+        }
+        return false
+    }
+    if s.search_focused {
+        match player_text_edit(e) {
+            .Cancel => {
+                s.search_focused = false
+                s.search_query = ""
+                viewer_apply_search(mut s)
+                rt.ui_dirty = true
+            }
+            .Commit => if s.filtered_catalog.len() > 0 { viewer_apply_msg(
+                mut s, mut rt, .SelectCatalog { index: s.filtered_catalog[0] }, now_ev,
+            ) }
+            .Backspace => if viewer_pop_search(mut s) { rt.ui_dirty = true }
+            .Insert { cp } => if viewer_push_search_cp(mut s, cp) { rt.ui_dirty = true }
+            .Unchanged => ()
+        }
+        return false
+    }
+    match player_key_action(e) {
+        .Quit => open = false
+        .TogglePlay => { viewer_apply_msg(mut s, mut rt, .TogglePlay, now_ev); last_tick = now_ev }
+        .StepFrame { step, forward } => if s.total_frames > 1 {
+            s.playing = false
+            let nf = player_step_frame(s.frame, step, forward, s.total_frames)
+            if nf != s.frame {
+                s.frame = nf
+                viewer_abort_progressive(mut s, rt, now_ev)
+                viewer_mark_dirty(mut rt, true)
+            }
+        }
+        .PrevBeat => viewer_step_item_or_beat(mut s, mut rt, -1)
+        .NextBeat => viewer_step_item_or_beat(mut s, mut rt, 1)
+        .KeyR => viewer_trigger_reload(mut s, mut rt)
+        .SaveStill => return true
+        .ExportReview => viewer_export_review(mut s, mut rt, now_ev)
+        .OrbitReset => if s.has_3d && orbit_reset(mut s.orbit, now_ev) {
+            viewer_abort_progressive(mut s, rt, now_ev)
+            viewer_mark_dirty(mut rt, true)
+        }
+        .OrbitZoom { zoom_in } => if s.has_3d && orbit_zoom_step(mut s.orbit, zoom_in, now_ev) {
+            s.playing = false; viewer_mark_dirty(mut rt, true)
+        }
+        .ToggleDraw => { s.ann.draw_mode = !s.ann.draw_mode; rt.ui_dirty = true }
+        .StartNote => { s.playing = false; ann_start_note(mut s.ann); rt.ui_dirty = true }
+        .ClearAnnotations => { ann_clear(mut s.ann); viewer_mark_dirty(mut rt, false) }
+        .UndoAnnotation => if ann_undo(mut s.ann) { viewer_mark_dirty(mut rt, false) }
+        .OtherKey { code } => {
+            if code == ui.engine.HOST_KEY_TAB { viewer_apply_msg(mut s, mut rt, .ToggleSidebar, now_ev) }
+            else if code == ui.engine.HOST_KEY_UP { viewer_step_item_or_beat(mut s, mut rt, -1) }
+            else if code == ui.engine.HOST_KEY_DOWN { viewer_step_item_or_beat(mut s, mut rt, 1) }
+        }
+        .OtherText { ch } => {
+            if ch == 63 { viewer_apply_msg(mut s, mut rt, .ToggleHelp, now_ev) }
+            else if ch == 70 || ch == 102 { viewer_focus_part(mut s, mut rt, now_ev) }
+            else if ch == 98 || ch == 66 { viewer_apply_msg(mut s, mut rt, .ToggleSidebar, now_ev) }
+            else if ch == 47 { viewer_apply_msg(mut s, mut rt, .FocusSearch, now_ev) }
+            else if ch == 108 || ch == 76 { viewer_apply_msg(mut s, mut rt, .ToggleBlind, now_ev) }
+            else if (ch == 105 || ch == 73) && s.has_3d { viewer_apply_msg(mut s, mut rt, .ToggleInspect, now_ev) }
+            else if ch == 49 { viewer_apply_msg(mut s, mut rt, .SetMode { mode: .Single }, now_ev) }
+            else if ch == 50 { viewer_apply_msg(mut s, mut rt, .SetMode { mode: .Split }, now_ev) }
+            else if ch == 51 { viewer_apply_msg(mut s, mut rt, .SetMode { mode: .SideBySide }, now_ev) }
+        }
+        .Idle => ()
+    }
+    false
+}
+
+priv fn viewer_step_scroll(cur: u64, len: u64, vis: u64, dy: f32, mut dirty: bool) -> u64 {
+    let max_s = if len > vis { len - vis } else { 0 }
+    let next = if cur > max_s { max_s } else { cur }
+    if dy < 0.0 && next < max_s { next += 1 }
+    else if dy > 0.0 && next > 0 { next -= 1 }
+    if next != cur { dirty = true }
+    next
+}
+
+/// Applies sidebar wheel scroll (`dy > 0` scrolls up) at cursor `(px, py)` and returns `true`
+/// whenever the sidebar owns the pointer (preventing scroll-through onto the 3D viewport).
+priv fn viewer_scroll_sidebar(mut s: ViewerState, lay: ViewerLayout, px: f32, py: f32, dy: f32, mut dirty: bool) -> bool {
+    if !(lay.sidebar_w > 0.0) || px < 0.0 || px > lay.sidebar_w { return false }
+    if py >= VU_PL_HDR_Y && py < lay.cat_hdr_y {
+        s.playlist_scroll = viewer_step_scroll(s.playlist_scroll, s.playlist.len(), lay.pl_vis, dy, mut dirty)
+    } else if py >= lay.cat_hdr_y {
+        s.catalog_scroll = viewer_step_scroll(s.catalog_scroll, s.filtered_catalog.len(), lay.cat_vis, dy, mut dirty)
+    }
+    true
+}
+
+/// Tracks hover for chrome highlights and the bottom-edge transport reveal, repainting only when
+/// the hovered element actually changes.
+priv fn viewer_track_hover(mut s: ViewerState, mut rt: ViewerRuntime, px: f32, py: f32) {
+    let lay0 = vu_compute_layout(s)
+    let k0 = vu_hover_key(s, lay0, s.hover_x, s.hover_y)
+    s.hover_x = px; s.hover_y = py
+    let hb = py >= s.win_h - VU_TRANSPORT_HOVER_PT && px >= lay0.stage.x
+    if hb != s.hover_bottom { s.hover_bottom = hb; rt.ui_dirty = true }
+    if vu_hover_key(s, vu_compute_layout(s), px, py) != k0 { rt.ui_dirty = true }
+}
+
+priv fn viewer_apply_move(
+    e: ui.engine.HostEvent, now_ev: u64, lay: ViewerLayout, mut p: ViewerPointer, mut s: ViewerState, mut rt: ViewerRuntime,
+) {
+    let px = e.a.to_f32() / 16.0; let py = e.b.to_f32() / 16.0
+    // Include sub-threshold motion once the gesture becomes a drag.
+    let starting = (p.drag is .Orbit) && p.moved < 4.0
+    let dx = px - (if starting { p.down_x } else { p.last_x })
+    let dy = py - (if starting { p.down_y } else { p.last_y })
+    p.last_x = px; p.last_y = py
+    if p.drag is .Idle { viewer_track_hover(mut s, mut rt, px, py); return }
+    let d = std.f32.sqrt((px - p.down_x) * (px - p.down_x) + (py - p.down_y) * (py - p.down_y))
+    if d > p.moved { p.moved = d }
+    match p.drag {
+        .Scrub => {
+            let sg = vu_scrubber_geom(lay.scrubber)
+            let nf = pv_scrub_frame_in(px, sg.track_x, sg.track_w, s.total_frames)
+            if nf != s.frame {
+                s.frame = nf
+                viewer_abort_progressive(mut s, rt, now_ev)
+                viewer_mark_dirty(mut rt, true)
+            }
+        }
+        .Split => if lay.fit_a.w > 4.0 { s.split_pos = ui.clamp01((px - lay.fit_a.x) / lay.fit_a.w); viewer_mark_dirty(mut rt, false) }
+        .Orbit => if s.has_3d && p.moved >= 4.0 {
+            s.playing = false
+            // The shell sends modifiers on down and flags-changed, but not
+            // on left-drag. Keep the button until release.
+            let mods = p.mods | e.mods
+            let middle = (mods & 32u32) != 0u32
+            let free = (mods & 4u32) != 0u32
+            let chg = if (mods & 16u32) != 0u32 || (mods & 2u32) != 0u32 {
+                if s.active_kind == "glb" || rt.worker.controls {
+                    orbit_pan(mut s.orbit, dx, dy, lay.fit_a.h, now_ev, free)
+                } else { orbit_pan_lift(mut s.orbit, dy, s.boom_radius, now_ev) }
+            } else if (middle && (mods & 8u32) != 0u32) || (!middle && (mods & 1u32) != 0u32) {
+                orbit_zoom_scroll(mut s.orbit, -dy, now_ev)
+            } else { orbit_drag(mut s.orbit, dx, dy, now_ev, free) }
+            if chg { viewer_mark_dirty(mut rt, true) }
+        }
+        .Annotate => if p.moved >= 4.0 {
+            let mr = vu_active_ann_rect(s, lay, p.ann_pane_b)
+            if vu_screen_to_media_uv_clamped(mr, px, py) is .Some(pt) {
+                if !p.stroke_on {
+                    if vu_screen_to_media_uv_clamped(mr, p.down_x, p.down_y) is .Some(dp) {
+                        ann_begin_stroke(mut s.ann, dp.u, dp.v)
+                        p.stroke_on = true
+                    }
+                }
+                if p.stroke_on { ann_extend_stroke(mut s.ann, pt.u, pt.v); rt.ui_dirty = true }
+            }
+        }
+        .Idle => ()
+    }
+}
+
+priv fn viewer_pointer_down(
+    px: f32, py: f32, now_ev: u64, lay: ViewerLayout, mut p: ViewerPointer, mut s: ViewerState, mut rt: ViewerRuntime,
+)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    p.drag = .Idle
+    p.down_x = px
+    p.down_y = py
+    p.last_x = px
+    p.last_y = py
+    p.moved = 0.0
+    p.stroke_on = false
+    s.search_focused = false
+    let tb_msg = vu_hit_toolbar(s, lay, px, py)
+    if !(tb_msg is .Noop) { viewer_apply_msg(mut s, mut rt, tb_msg, now_ev); return }
+    let sb_msg = vu_hit_sidebar(s, lay, px, py)
+    if !(sb_msg is .Noop) { viewer_apply_msg(mut s, mut rt, sb_msg, now_ev); return }
+    if lay.sidebar_w > 0.0 && px <= lay.sidebar_w { return }
+    if lay.show_scrubber && vu_contains(lay.scrubber, px, py) {
+        let sg = vu_scrubber_geom(lay.scrubber)
+        if px >= sg.track_x - 8.0 && px <= sg.track_x + sg.track_w + 8.0 {
+            p.drag = .Scrub; s.playing = false; s.scrubbing = true
+            let nf = pv_scrub_frame_in(px, sg.track_x, sg.track_w, s.total_frames)
+            if nf != s.frame {
+                s.frame = nf
+                viewer_abort_progressive(mut s, rt, now_ev)
+                rt.content_dirty = true
+            }
+            viewer_mark_dirty(mut rt, false)
+        }
+    } else if s.has_img_b && (s.mode is .Split) && vu_contains(lay.stage, px, py) && std.f32.abs(px - lay.split_x) <= 16.0 {
+        p.drag = .Split; rt.ui_dirty = true
+    } else if s.ann.draw_mode && vu_contains(lay.stage, px, py) {
+        let (mr, is_b) = vu_media_rect_at(s, lay, px, py)
+        if vu_contains(mr, px, py) {
+            p.ann_pane_b = is_b
+            p.drag = .Annotate
+            s.playing = false
+            rt.ui_dirty = true
+        }
+    } else if vu_contains(lay.stage, px, py) {
+        p.drag = .Orbit
+    }
+}
+
+priv fn viewer_pointer_up(now_ev: u64, lay: ViewerLayout, mut p: ViewerPointer, mut s: ViewerState, mut rt: ViewerRuntime)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    match p.drag {
+        .Orbit => if s.has_3d && p.clickable && p.moved < 4.0 {
+            if vu_screen_to_media_uv(lay.fit_a, p.down_x, p.down_y) is .Some(dp) {
+                let dx = p.down_x - p.click_x; let dy = p.down_y - p.click_y
+                let twice = p.click_ns > 0 && now_ev >= p.click_ns && now_ev - p.click_ns <= 450_000_000u64 && dx*dx + dy*dy < 16.0
+                viewer_pick_at(mut s, mut rt, lay, dp.u, dp.v)
+                if twice { viewer_focus_part(mut s, mut rt, now_ev) }
+                p.click_ns = if twice || s.ann.selected.is_none() { 0u64 } else { now_ev }
+                p.click_x = p.down_x; p.click_y = p.down_y
+            } else {
+                p.click_ns = 0u64; s.ann.selected = .None
+                viewer_mark_dirty(mut rt, false)
+            }
+        } else { p.click_ns = 0u64 }
+        .Annotate => {
+            if p.stroke_on { ann_finish_stroke(mut s.ann); viewer_mark_dirty(mut rt, false) }
+            else if vu_screen_to_media_uv(vu_active_ann_rect(s, lay, p.ann_pane_b), p.down_x, p.down_y) is .Some(dp) {
+                ann_add_pin(mut s.ann, dp.u, dp.v); viewer_mark_dirty(mut rt, false)
+            }
+        }
+        .Scrub => { s.scrubbing = false; rt.ui_dirty = true }
+        _ => ()
+    }
+    p.drag = .Idle; p.stroke_on = false; p.ann_pane_b = false
+    orbit_keep_alive(mut s.orbit, now_ev)
+}
+
+/// Applies one `HostEvent`; returns `true` when the user asked to save a still (`S`).
+priv fn viewer_handle_event(
+    e: ui.engine.HostEvent, now_ev: u64, mut s: ViewerState, mut rt: ViewerRuntime,
+    mut p: ViewerPointer, mut open: bool, mut last_tick: u64,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if e.kind == ui.engine.EV_QUIT { open = false; return false }
+    if e.kind == ui.engine.EV_RESIZE {
+        let nw = std.num.max<f32>(320.0, e.a.to_f32() / 16.0); let nh = std.num.max<f32>(200.0, e.b.to_f32() / 16.0)
+        if nw != s.win_w || nh != s.win_h {
+            s.win_w = nw; s.win_h = nh; viewer_mark_dirty(mut rt, false)
+            // Live resizing renders small Draft frames and refines once the window holds still.
+            if s.has_3d { orbit_poke_draft(mut s.orbit, now_ev) }
+            if s.has_3d || s.active_kind == "film" || s.active_kind == "binary" { rt.content_dirty = true }
+        }
+        return false
+    }
+    if e.kind == ui.engine.EV_FOCUS { rt.ui_dirty = true; return false }
+    let lay = vu_compute_layout(s)
+    if e.kind == ui.engine.EV_MODS {
+        p.mods = (p.mods & 48u32) | e.mods
+        if e.mods != 0u32 { p.clickable = false }
+        return false
+    }
+    if e.kind == ui.engine.EV_DOWN {
+        p.mods = e.mods; p.clickable = (e.mods & 63u32) == 0u32
+        viewer_pointer_down(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0, now_ev, lay, mut p, mut s, mut rt)
+        return false
+    }
+    if e.kind == ui.engine.EV_MOVE { viewer_apply_move(e, now_ev, lay, mut p, mut s, mut rt); return false }
+    if e.kind == ui.engine.EV_UP {
+        if (p.drag is .Orbit) && (e.a.to_f32() != p.last_x * 16.0 || e.b.to_f32() != p.last_y * 16.0) {
+            viewer_apply_move(e, now_ev, lay, mut p, mut s, mut rt)
+        }
+        viewer_pointer_up(now_ev, lay, mut p, mut s, mut rt)
+        return false
+    }
+    if e.kind == ui.engine.EV_SCROLL {
+        let dy = e.b.to_f32() / 16.0
+        if !viewer_scroll_sidebar(mut s, lay, p.last_x, p.last_y, dy, mut rt.ui_dirty)
+            && s.has_3d && orbit_zoom_scroll(mut s.orbit, dy, now_ev) {
+            s.playing = false; viewer_mark_dirty(mut rt, true)
+        }
+        return false
+    }
+    if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT {
+        return viewer_handle_key(e, now_ev, mut s, mut rt, mut open, mut last_tick)
+    }
+    false
+}
+
+priv fn vai_ev(k: u32, x: f32, y: f32, m: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: k, mods: m, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0u64 }
+}
+
+test "bloodshot.viewer_app_input: hover, direct picking, Option ground bypass, and resize drafts" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, ui.WindowHost, Host } {
+        let s = ViewerState {
+            win_w: 1440.0, win_h: 900.0, has_3d: true, active_kind: "binary", has_img_a: true, img_a_w: 1440u32, img_a_h: 900u32,
+            total_frames: 60
+        }
+        s.orbit.min_elev = -16.0
+        let rt = ViewerRuntime {}
+        let p = ViewerPointer {}
+        let open = true
+        let lt: u64 = 0u64
+        // Hovering the bottom edge reveals the transport of a one-beat still.
+        assert !vu_compute_layout(s).show_scrubber
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_MOVE, 720.0, 880.0, 0u32), 1u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert s.hover_bottom && rt.ui_dirty && vu_compute_layout(s).show_scrubber
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_MOVE, 720.0, 400.0, 0u32), 2u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert !s.hover_bottom
+        // A plain click asks the worker even with Inspect off (no worker in this fixture).
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_DOWN, 700.0, 400.0, 0u32), 3u64, mut s, mut rt, mut p, mut open, mut lt)
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_UP, 700.0, 400.0, 0u32), 4u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert !s.inspect && s.ann.selected.is_none() && s.build_detail.contains("Pick failed")
+        s.build_status = "ready"
+        // With Inspect on the same click asks the worker (none is running here, so it reports).
+        let ik = vai_ev(ui.engine.EV_TEXT, 0.0, 0.0, 0u32); ik.b = 105
+        let _ = viewer_handle_event(ik, 5u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert s.inspect
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_DOWN, 700.0, 400.0, 0u32), 6u64, mut s, mut rt, mut p, mut open, mut lt)
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_UP, 700.0, 400.0, 0u32), 7u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert s.build_status == "error" && s.build_detail.contains("Pick failed")
+        // Dragging down stops at the ground guard; Option-drag passes it.
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_DOWN, 700.0, 400.0, 0u32), 8u64, mut s, mut rt, mut p, mut open, mut lt)
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_MOVE, 700.0, 100.0, 0u32), 9u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert s.orbit.elevation == -16.0 && orbit_is_draft(s.orbit)
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_MOVE, 700.0, 50.0, 4u32), 10u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert s.orbit.elevation < -16.0
+        let _ = viewer_handle_event(vai_ev(ui.engine.EV_UP, 700.0, 50.0, 0u32), 11u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert s.ann.selected.is_none()
+        // Resizing a 3D item drops to Draft and re-renders.
+        s.orbit.quality = .Settled; rt.content_dirty = false
+        let rz = vai_ev(ui.engine.EV_RESIZE, 1200.0, 800.0, 0u32)
+        let _ = viewer_handle_event(rz, 12u64, mut s, mut rt, mut p, mut open, mut lt)
+        assert orbit_is_draft(s.orbit) && rt.content_dirty && s.win_w == 1200.0
+        assert open
+    }
+}

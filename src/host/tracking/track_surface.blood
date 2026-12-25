@@ -1,0 +1,151 @@
+/// Surface v1 uses absolute source frames and pixel centers. The native tracker
+/// sees one frame at a time, numbering its reference zero even for a trimmed run.
+namespace bloodshot
+
+priv fn surface_loss_code(reason: u64) -> str fails { Error } {
+    match reason {
+        1 => "weak_support"
+        2 => "planar_degenerate"
+        3 => "planar_fold"
+        4 => "texture"
+        5 => "singular"
+        6 => "fold"
+        _ => fail err(ErrorKind.Io, "invalid_surface_result")
+    }
+}
+
+priv fn surface_points(mut out: str, xy: [f64], count: u64) fails { Error } {
+    out.push("[")
+    for i in 0..count {
+        let x = xy[2 * i]
+        let y = xy[2 * i + 1]
+        if !(x.abs() <= 65536.0 && y.abs() <= 65536.0) { fail err(ErrorKind.Io, "invalid_surface_result") }
+        if i > 0 { out.push(",") }
+        out.push("[")
+        out.push_f64(x, 6)
+        out.push(",")
+        out.push_f64(y, 6)
+        out.push("]")
+    }
+    out.push("]")
+}
+
+priv fn surface_close(handle: std.ffi.MutPtr<u8>, cylinder: bool) needs { Host } {
+    if cylinder { Host.cylinder_free(handle) } else { Host.surface_free(handle) }
+}
+
+priv fn surface_open(image: GrayImage, roi: TrackRegion, axis: u64, wall: Option<[f64; 9]>)
+    -> std.ffi.MutPtr<u8> needs { Host } fails { Error } {
+    let w = image.width
+    let h = image.height
+    let created = match wall {
+        .Some(params) => Host.cylinder_create(w, h, roi.x, roi.y, roi.w, roi.h, axis, params)
+        .None => Host.surface_create(w, h, roi.x, roi.y, roi.w, roi.h, axis)
+    }
+    let .Some(handle) = created else {
+        if wall.is_some() { fail err(ErrorKind.Cli, "invalid_cylinder_wall_or_artwork_roi") }
+        fail err(ErrorKind.Io, "surface_create_failed")
+    }
+    handle
+}
+
+priv struct SurfaceSample {
+    status: u64
+    meta: [u64; 4]
+    stats: [f64; 2]
+    xy: [f64; 162]
+    confidence: [f64; 81]
+}
+
+priv fn surface_step(handle: std.ffi.MutPtr<u8>, cylinder: bool, step: u64, gray: [u8])
+    -> SurfaceSample needs { Host } fails { Error } {
+    // Fixed, disjoint output slices sized for the larger of the two grids.
+    let meta: [u64; 4] = [0; 4]
+    let stats: [f64; 2] = [0.0; 2]
+    let xy: [f64; 162] = [0.0; 162]
+    let confidence: [f64; 81] = [0.0; 81]
+    let status = if cylinder {
+        Host.cylinder_step(handle, gray, mut meta, mut stats, mut xy, mut confidence)
+    } else {
+        Host.surface_step(handle, gray, mut meta, mut stats, mut xy, mut confidence)
+    }
+    if step == 0 && status == 3 { fail err(ErrorKind.Cli, "insufficient_reference_texture") }
+    if status == 0 || meta[0] != step || (status == 1) != (step == 0) {
+        fail err(ErrorKind.Io, "invalid_surface_result")
+    }
+    SurfaceSample { status, meta, stats, xy, confidence }
+}
+
+/// Walk away from the same seed with independent prediction and loss state.
+/// Free the reverse handle and all buffered pixels before streaming forward.
+priv fn surface_prefix(mut reader: TrackReader, mut image: GrayImage, count: u64, roi: TrackRegion, axis: u64, wall: Option<[f64; 9]>)
+    -> Vec<SurfaceSample> needs { std.os.Libc, Host } fails { Error } {
+    let prefix = reader.read_hero(mut image, count)?
+    let before: Vec<SurfaceSample> = Vec.with_capacity(count)
+    if count == 0 { return move before }
+    let reverse = surface_open(image, roi, axis, wall)?
+    defer surface_close(reverse, wall.is_some())
+    let _ = surface_step(reverse, wall.is_some(), 0, image.pixels.view_of())?
+    for step in 0..count {
+        before.push(surface_step(reverse, wall.is_some(), step + 1, prefix[count - 1 - step].view_of())?)
+    }
+    before
+}
+
+pub fn track_surface(
+    mut reader: TrackReader, start: u64, end: u64, hero: u64, roi: TrackRegion, axis: u64, wall: Option<[f64; 9]>,
+    move image: GrayImage
+)
+    -> str needs { std.os.Libc, Host } fails { Error } {
+    let w = image.width
+    let h = image.height
+    let before = surface_prefix(mut reader, mut image, hero - start, roi, axis, wall)?
+    let handle = surface_open(image, roi, axis, wall)?
+    defer surface_close(handle, wall.is_some())
+    let seed = surface_step(handle, wall.is_some(), 0, image.pixels.view_of())?
+    let count = axis * axis
+    let out = "{\"version\":1,\"model\":\"surface\",\"width\":$w,\"height\":$h,\"from\":$start,\"to\":$end,\"reference_frame\":$hero,"
+    out.push("\"grid\":{\"rows\":$axis,\"cols\":$axis,\"coordinates\":\"pixel_centers_0_based\",")
+    out.push("\"order\":\"row_major_top_down\",\"diagonal\":\"tl_br\",\"reference\":")
+    surface_points(mut out, seed.xy, count)?
+    out.push("},\"frames\":[")
+    for frame in start..end {
+        let sample = if frame < hero {
+            before[hero - 1 - frame]
+        } else if frame == hero {
+            seed
+        } else {
+            reader.next_frame(w, h, mut image.pixels)?
+            surface_step(handle, wall.is_some(), frame - hero, image.pixels.view_of())?
+        }
+        let SurfaceSample { status, meta, stats, xy, confidence } = sample
+        if frame != start { out.push(",") }
+        let state = if status == 1 { "reference" } else if status == 2 { "tracked" } else { "lost" }
+        out.push("{\"frame\":$frame,\"status\":\"$state\",\"reason\":")
+        if status == 3 {
+            out.push("\"${surface_loss_code(meta[1])?}\"")
+        } else {
+            out.push("null")
+        }
+        out.push(",\"matches\":${meta[2]},\"inliers\":${meta[3]},\"support\":")
+        out.push_f64(stats[0], 6)
+        out.push(",\"min_area_ratio\":")
+        if status == 3 {
+            out.push("null,\"vertices\":null")
+        } else {
+            out.push_f64(stats[1], 6)
+            out.push(",\"vertices\":")
+            surface_points(mut out, xy, count)?
+        }
+        out.push(",\"confidence\":[")
+        for i in 0..count {
+            if i > 0 { out.push(",") }
+            out.push_f64(confidence[i], 6)
+        }
+        out.push("]}")
+        // Include the final array/object delimiters and newline in the limit.
+        if out.len > 64 * 1024 * 1024 - 3 { fail err(ErrorKind.Io, "surface_too_large") }
+    }
+    out.push("]}\n")
+    out
+}

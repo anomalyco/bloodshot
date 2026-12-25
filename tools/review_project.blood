@@ -1,0 +1,362 @@
+/// Project JSON loading, dependency checks, preview IPC and audio windows for `tools.review`.
+namespace tools.review
+
+// ── Project integration (via `scripts/bloodshot project`) ─────────────────────────────────────────
+
+priv fn project_cli(cmd: str, path: str, extra: Vec<str>) -> std.json.Value
+    needs { std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let c = std.sys.command(bloodshot_bin())
+    c.args = ["project", cmd.clone(), path.clone()]; push_all(mut c.args, extra)
+    c.stdout = .Capture; c.stderr = .Capture
+    let r = std.sys.Process.run_status(c)?
+    if r.stdout.trim().len() == 0 {
+        let s = r.stderr.trim(); fail err("$path: ${if s.len() > 0 { s } else { "project command failed" }}")
+    }
+    let info = std.json.Value.parse(r.stdout) catch { std.json.Bad { .. } => fail err("$path: invalid JSON from project $cmd") }
+    if r.status != (std.sys.Exit.Code { code: 0 }) || !(j_bool(info, "ok") ?? false) {
+        fail err("$path: ${j_str(info, "field") ?? cmd}: ${j_str(info, "message") ?? "project command failed"}")
+    }
+    info
+}
+
+priv fn collect_deps_into(sources: std.json.Value, tracks: Option<std.json.Value>, mut seen: std.Set<str>, mut comps: std.Set<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    if sources is .Object { values, .. } {
+        for i in 0..values.len() {
+            let m = values.get(i)
+            for k in ["path", "comp", "camera", "manifest"] { if j_str(m, k) is .Some(p) { let _ = seen.insert(move p) } }
+            if m.get_view("font") is .Some(f) && j_str(f, "path") is .Some(p) { let _ = seen.insert(move p) }
+            if m.get_view("frame_paths") is .Some(fps) {
+                for j in 0..j_arr_len(fps) { if fps.at_view(j) is .Some(v) && v.as_str() is .Some(p) { let _ = seen.insert(move p) } }
+            }
+            if m.get_view("take") is .Some(tv) && !tv.is_null() && j_str(m, "film") is .Some(film) {
+                let _ = seen.insert(std.path.join(root_dir(), "target/${film}${if std.os.target() is .Windows { ".exe" } else { "" }}"))
+            }
+            if j_str(m, "comp") is .Some(cp) && comps.insert(cp.clone()) {
+                let cinfo = project_cli("inspect", cp, [])?
+                let cs = cinfo.get("sources") catch { NotFound => fail err("$cp: missing sources") }
+                let ct: Option<std.json.Value> = try { .Some(cinfo.get("tracks")?) } catch { NotFound => .None }
+                collect_deps_into(cs, ct, mut seen, mut comps)?
+            }
+        }
+    }
+    if tracks is .Some(.Object { values, .. }) {
+        for i in 0..values.len() { if values.get(i).as_str() is .Some(p) { let _ = seen.insert(move p) } }
+    }
+}
+
+priv fn collect_deps(sources: std.json.Value, tracks: Option<std.json.Value>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let seen: std.Set<str> = std.Set.new(); let comps: std.Set<str> = std.Set.new()
+    collect_deps_into(sources, tracks, mut seen, mut comps)?
+    let out = seen.items(); out.sort(); out
+}
+
+priv fn load_projects(paths: Vec<str>) -> (Vec<Project>, Vec<Stamp>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let stamps: Vec<Stamp> = []
+    let seen: Vec<str> = []
+    let stamped: std.Set<str> = std.Set.new()
+    let projs: Vec<Project> = []
+    for p in paths { if stamped.insert(p.clone()) { seen.push(p.clone()); stamps.push(Stamp { path: p.clone(), sig: file_sig(p) }) } }
+    for p in seen {
+        if suffix_lower(p) != ".json" { continue }
+        let info = project_cli("inspect", p, [])?
+        let sz = info.get("size") catch { NotFound => fail err("$p: missing size") }
+        let sources = info.get("sources") catch { NotFound => fail err("$p: missing sources") }
+        let tracks: Option<std.json.Value> = try { .Some(info.get("tracks")?) } catch { NotFound => .None }
+        let deps = collect_deps(sources, tracks)?
+        for d in deps {
+            if stamped.insert(d.clone()) { stamps.push(Stamp { path: d.clone(), sig: file_sig(d) }) }
+        }
+        projs.push(Project {
+            path: p.clone(), rev: j_str(info, "revision") ?? "", frames: (j_i64(info, "frames") ?? 0).to_u64(),
+            rate: j_str(info, "rate") ?? "60", w: j_at_i64(sz, 0).to_u64(), h: j_at_i64(sz, 1).to_u64(),
+            markers: info.get("markers") catch { NotFound => std.json.object().finish() },
+            doc: info.get("project") catch { NotFound => std.json.object().finish() }, sources, deps,
+        })
+    }
+    (projs, stamps)
+}
+
+priv fn find_proj(projs: Vec<Project>, path: str) -> Option<Project> {
+    for p in projs { if p.path == path { return .Some(p.clone()) } }; .None
+}
+
+priv fn verify_projects(projs: Vec<Project>, stamps: Vec<Stamp>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    for p in projs {
+        let info = project_cli("inspect", p.path, [])?
+        if (j_str(info, "revision") ?? "") != p.rev {
+            fail err("${p.path}: project changed during review; retry with the current revisions")
+        }
+        let sources = info.get("sources") catch { NotFound => fail err("${p.path}: missing sources") }
+        let tracks: Option<std.json.Value> = try { .Some(info.get("tracks")?) } catch { NotFound => .None }
+        if collect_deps(sources, tracks)? != p.deps { fail err("${p.path}: project references changed during review") }
+    }
+    for st in stamps {
+        if file_sig(st.path) != st.sig { fail err("project inputs changed during review; retry with the current revisions") }
+    }
+}
+
+priv fn uses_metal(p: Project) -> bool {
+    let deg = if p.doc.get_view("shutter_deg") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+    if deg > 0.0 && (j_i64(p.doc, "shutter_samples") ?? 1) > 1 { return true }
+    let .Some(clips) = p.doc.get_view("clips") else { return false }
+    for i in 0..j_arr_len(clips) {
+        let c = clips.at(i) catch { NotFound => continue }
+        let vid = j_bool(c, "video") ?? true
+        let src = p.sources.get(j_str(c, "src") ?? "") catch { NotFound => .Null }
+        let keyed_fit = try {
+            let fa = c.get("fit_align")?; let k = false
+            for j in 0..j_arr_len(fa) { if (fa.at(j) catch { NotFound => .Null }).is_array() { k = true } }; k
+        } catch { NotFound => false }
+        let rev_spd = match j_str(c, "speed") { .Some(s) => s == "0" || s.starts_with("-"), .None => false }
+        if ((j_str(c, "clock") ?? "") == "pictures" && vid) || keyed_fit || c.get_view("ramp").is_some()
+            || rev_spd || (c.get_view("matte") is .Some(m) && !m.is_null()) || j_truthy(c, "pin")
+            || j_truthy(c, "effects") || j_truthy(c, "transform") || j_truthy(c, "parent")
+            || (j_str(c, "blend") ?? "normal") != "normal" || src.get_view("generator").is_some()
+            || j_truthy(src, "still") || (j_truthy(src, "alpha_capable") && vid) { return true }
+    }
+    false
+}
+
+priv fn preview_open(p: Project, max_edge: u64, transparent: bool) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let edge = if max_edge < 16 { 16u64 } else if max_edge > 7680 { 7680u64 } else { max_edge }
+    let cmd = std.sys.command(bloodshot_bin())
+    cmd.args = ["project", "preview", p.path.clone(), "--base", p.rev.clone(), "--max-edge", "$edge"]
+    if transparent { cmd.args.push("--transparent") }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn preview_abort(move child: std.sys.IoChild, f: Fail) -> Fail needs { std.sys.Process } {
+    child.close_stdin()
+    let ebuf = std.bytes.Bytes.new()
+    for iter in 0u64..64 {
+        let wait_ns = if iter == 0 { 500000000u64 } else { 50000000u64 }
+        let n = child.read_stderr_within(mut ebuf, wait_ns) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { break }
+        if ebuf.len() > 4096 { ebuf.consume(ebuf.len() - 4096) }
+    }
+    child.abort()
+    let v = ebuf.view_of()
+    let start = if v.len() > 1600 { v.len() - 1600 } else { 0u64 }
+    let detail = std.text.from_utf8_lossy(v[start..v.len()]).trim()
+    if detail.len() > 0 { Fail { code: f.code, raw: f.raw, msg: "${f.msg}: $detail" } } else { f }
+}
+
+@derive(Copy) priv struct SeekSpec { idx: u64, crop: Option<Rect>, want: u64 }
+
+priv fn preview_seek(mut child: std.sys.IoChild, mut rbuf: std.bytes.Bytes, path: str, out_p: str, spec: SeekSpec)
+    needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let o = std.json.object(); o.push("at", ju(spec.idx)); o.push("out", js(out_p))
+    if spec.crop is .Some(c) { o.push("crop", jarr([ju(c.x), ju(c.y), ju(c.w), ju(c.h)])) }
+    child.write_all("${o.finish().encode()}\n")?
+    let line = loop () {
+        let v = rbuf.view_of(); let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl < v.len() { let s = std.text.from_utf8_lossy(v[0..nl]); rbuf.consume(nl + 1); break s }
+        if child.read_stdout_within(mut rbuf, 240000000000)? == 0 { fail err("$path: preview closed unexpectedly") }
+    }
+    let rep = std.json.Value.parse(line) catch { std.json.Bad { .. } => fail err("$path: invalid preview reply") }
+    if !(j_bool(rep, "ok") ?? false) { fail err("$path: ${j_str(rep, "message") ?? "preview failed"}") }
+    let .Some(st) = stat_follow(out_p) else { fail err("$path: incomplete BGRA frame") }
+    if st.len != spec.want { fail err("$path: incomplete BGRA frame") }
+}
+
+@derive(Copy) priv struct PreviewBgraSpec { max_edge: u64, transparent: bool, crop: Option<Rect> }
+
+priv fn preview_bgra(p: Project, indices: Vec<u64>, dir: str, spec: PreviewBgraSpec)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let child = preview_open(p, spec.max_edge, spec.transparent)?
+    let (ew, eh) = match spec.crop { .Some(c) => (c.w, c.h), .None => (p.w, p.h) }
+    let want = ew * eh * 4; let rbuf = std.bytes.Bytes.new()
+    let fail_opt: Option<Fail> = try {
+        for n in 0..indices.len() { preview_seek(mut child, mut rbuf, p.path, std.path.join(dir, "$n.bgra"), SeekSpec { idx: indices[n], crop: spec.crop, want })? }
+        .None
+    } catch {
+        Fail { code, raw, msg } => .Some(Fail { code, raw, msg })
+        std.sys.IoError { kind, path } => .Some(err("$path: $kind"))
+    }
+    if fail_opt is .Some(f) { fail preview_abort(move child, f) }
+    child.close_stdin(); let _ = child.close_exit()?
+}
+
+@derive(Copy) priv struct SparseSpec { w: u64, h: u64, crop: Option<Rect> }
+
+priv fn sparse_pictures(p: Project, indices: Vec<u64>, spec: SparseSpec, parent: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    if indices.len() == 0 { return [] }
+    // project preview only scales JPEG (--max-edge); BGRA is always full canvas (or crop), so keep
+    // lossless BGRA and let fit() scale. Keep one preview child open across all 9-frame batches.
+    let child = preview_open(p, std.num.max(spec.w, spec.h), false)?
+    let (sw, sh) = match spec.crop { .Some(c) => (c.w, c.h), .None => (p.w, p.h) }
+    let want = sw * sh * 4; let rbuf = std.bytes.Bytes.new()
+    let panel = if spec.crop.is_some() { "pad=${spec.w}:${spec.h}:(ow-iw)/2:0" } else { fit_raw(spec.w, spec.h) }
+    let acc: Vec<u8> = Vec.with_capacity(indices.len() * spec.w * spec.h * 3)
+    let fail_opt: Option<Fail> = try {
+        let i: u64 = 0
+        while i < indices.len() {
+            let end = std.num.min(indices.len(), i + 9)
+            let dir = make_temp_dir(parent, "prev")?; defer { std.sys.Fs.remove_tree(dir) ?? () }
+            for k in i..end { preview_seek(mut child, mut rbuf, p.path, std.path.join(dir, "${k - i}.bgra"), SeekSpec { idx: indices[k], crop: spec.crop, want })? }
+            ffmpeg(["-f", "image2", "-c:v", "rawvideo", "-pixel_format", "bgra", "-video_size", "${sw}x${sh}",
+                "-i", "%d.bgra", "-vf", panel.clone(), "-pix_fmt", "rgb24", "-f", "rawvideo", "out.rgb"], dir)?
+            let rgb = std.sys.Fs.read(std.path.join(dir, "out.rgb"))?
+            if rgb.len() != (end - i) * spec.w * spec.h * 3 { fail err("${p.path}: incomplete preview") }
+            acc.push_bytes(rgb); i = end
+        }
+        .None
+    } catch {
+        Fail { code, raw, msg } => .Some(Fail { code, raw, msg })
+        std.sys.IoError { kind, path } => .Some(err("$path: $kind"))
+    }
+    if fail_opt is .Some(f) { fail preview_abort(move child, f) }
+    child.close_stdin(); let _ = child.close_exit()?
+    acc
+}
+
+priv fn clip_partial_tail(c: std.json.Value, src: std.json.Value, rate: Rat) -> bool {
+    if !j_truthy(src, "video") || j_truthy(src, "still") || c.get_view("ramp").is_some() { return false }
+    if j_str(src, "path").is_none() && src.get_view("take").is_none() { return false }
+    let spd = match j_str(c, "speed") { .Some(s) => rat_parse(s) catch { Fail { .. } => return true }, .None => r_int(1) }
+    if spd != r_int(1) { return false }
+    let .Some(secs_s) = j_str(src, "seconds") else { return false }
+    let secs = rat_parse(secs_s) catch { Fail { .. } => return true }
+    let full = r_to_i64(r_mul(secs, rate), -1) catch { Fail { .. } => return true }
+    (j_i64(c, "in") ?? 0) + (j_i64(c, "duration") ?? 0) > full
+}
+
+priv fn build_audio_doc(p: Project, rate: Rat, start: u64, stop: u64) -> Option<(std.json.Value, u64, u64, bool)> {
+    let .Some(clips) = p.doc.get_view("clips") else { return .None }
+    let has_audio = false
+    let rs = stop
+    let re = start
+    let metal_audio = false
+    let aclips: Vec<std.json.Value> = []; let used: std.Set<str> = std.Set.new()
+    let media_obj = std.json.object()
+    for i in 0..j_arr_len(clips) {
+        let c = clips.at(i) catch { NotFound => continue }
+        let sid = j_str(c, "src") ?? ""
+        let src = p.sources.get(sid) catch { NotFound => .Null }
+        if !(j_bool(c, "audio") ?? true) || !j_truthy(src, "audio") { continue }
+        has_audio = true
+        let at = (j_i64(c, "at") ?? 0).to_u64(); let dur = (j_i64(c, "duration") ?? 0).to_u64()
+        let b = std.num.max(start, at); let e = std.num.min(stop, at + dur)
+        let has_ramp = c.get_view("ramp").is_some(); let is_pt = clip_partial_tail(c, src, rate)
+        if b < e {
+            if b < rs { rs = b }; if e > re { re = e }
+            if has_ramp || is_pt { metal_audio = true }
+        } else if has_ramp || is_pt { continue }
+        let co = std.json.object()
+        for k in ["id", "src", "at", "in", "duration", "track", "clock", "speed", "audio_offset_samples", "gain_db", "fade_in",
+            "fade_out", "ramp"] {
+            let v = c.get(k) catch { NotFound => continue }; co.push(k, v)
+        }
+        // Ramped varispeed clips require video:true during validation; all others become sound-only.
+        co.push("video", jb(has_ramp)); co.push("audio", jb(true))
+        aclips.push(co.finish())
+        // Use the resolved absolute path from inspect so relative media still works from work/.
+        if used.insert(sid.clone()) && j_str(src, "path") is .Some(sp) { media_obj.push(sid, js(sp)) }
+    }
+    if !has_audio { return .None }
+    let doc = std.json.object()
+    doc.push("version", ju(1)); doc.push("rate", js(p.rate)); doc.push("size", jarr([ju(16), ju(16)]))
+    doc.push("media", media_obj.finish()); doc.push("clips", jarr(aclips))
+    .Some((doc.finish(), rs, re, metal_audio))
+}
+
+priv fn project_frames(p: Project, start: u64, stop: u64, work: str) -> Vec<Option<FrameRec>>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let rate = rat_parse(p.rate)?; let times: Vec<Rat> = Vec.with_capacity(stop - start + 1)
+    for i in start..=stop { times.push(r_div(r_u64(i), rate)?) }
+    let .Some((adoc, rs, re, metal_audio)) = build_audio_doc(p, rate, start, stop) else {
+        return frame_records(start, times, .None)
+    }
+    check_peak_window(r_to_i64(r_mul(times[0], r_int(48000)), 0)?, r_to_i64(r_mul(times[times.len() - 1], r_int(48000)), 0)?, 2)?
+    if rs >= re { return frame_records(start, times, .Some(Vec.filled(stop - start, 0.0))) }
+    if metal_audio && re - rs > 121 { fail err("too many frames for window rendering; reduce --span or increase --step") }
+    let tmp_doc = std.path.join(work, "audio.json"); write_bytes(tmp_doc, adoc.encode())?
+    let mov = std.path.join(work, "mix.mov")
+    let args: Vec<str> = ["--codec", "prores", "--from", "$rs", "--to", "$re", "-o", mov.clone()]
+    if !metal_audio { args.push("--engine"); args.push("ffmpeg") }
+    let _ = project_cli("render", tmp_doc, args)?
+    let sub_t: Vec<Rat> = Vec.with_capacity(re - rs + 1)
+    for i in rs - start..=re - start { sub_t.push(times[i].clone()) }
+    let .Some(sub_pk) = audio_peaks(mov, sub_t, true, work)? else { fail err("missing project mix") }
+    let peaks: Vec<f64> = Vec.filled(stop - start, 0.0)
+    for i in 0..sub_pk.len() { peaks[rs - start + i] = sub_pk[i] }
+    frame_records(start, times, .Some(peaks))
+}
+
+@derive(Copy) priv struct WindowSpec { first: u64, stop: u64, w: u64, h: u64, audio: bool }
+
+priv fn project_window(p: Project, work: str, spec: WindowSpec) -> Window
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let mov = std.path.join(work, "window.mov")
+    let args: Vec<str> = ["--base", p.rev.clone(), "--codec", "prores", "--from", "${spec.first}", "--to", "${spec.stop}"]
+    if !spec.audio { args.push("--no-audio") }; args.push("-o"); args.push(mov.clone())
+    let _ = project_cli("render", p.path, args)?
+    let (rgb, ts0) = thumbnails(mov, work, ThumbSpec { first: 0, stop: spec.stop - spec.first, w: spec.w, h: spec.h, sel: .None }, .None)?
+    if rgb.len() != (spec.stop - spec.first) * spec.w * spec.h * 3 { fail err("${p.path}: incomplete project window [${spec.first},${spec.stop})") }
+    if !spec.audio { return Window { rgb, frames: [] } }
+    let off = r_div(r_u64(spec.first), rat_parse(p.rate)?)?; let ts: Vec<Rat> = []
+    for t in ts0 { ts.push(r_add(off, t)) }
+    Window { rgb, frames: frame_records(spec.first, ts, audio_peaks(mov, ts, true, work)?) }
+}
+
+@derive(Copy) priv struct SampleSpec { metal: bool, w: u64, h: u64, win: Option<(u64, u64)> }
+
+priv fn project_samples(p: Project, samples: Vec<u64>, folder: str, spec: SampleSpec) -> Window
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let indices: Vec<u64> = []; for s in samples { if s < p.frames { indices.push(s) } }
+    let pics: Vec<u8> = []; let frames: Vec<Option<FrameRec>> = []
+    if spec.metal && indices.len() > 0 {
+        let got: Option<Vec<u8>> = try { .Some(sparse_pictures(p, indices, SparseSpec { w: spec.w, h: spec.h, crop: .None }, folder)?) } catch {
+            Fail { msg, .. } => { std.sys.Stdio.eprintln("bloodshot: ${p.path}: preview unavailable ($msg); rendering windows"); .None }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bloodshot: ${p.path}: preview unavailable ($path: $kind); rendering windows"); .None
+            }
+        }
+        if got is .Some(v) { pics = v }
+    }
+    let groups: Vec<Vec<u64>> = []
+    for idx in indices {
+        if groups.len() == 0 { groups.push([idx]) } else {
+            let last = groups[groups.len() - 1]
+            if idx - last[0] >= 60 || idx - last[last.len() - 1] > 24 { groups.push([idx]) } else { groups[groups.len() - 1].push(idx) }
+        }
+    }
+    let resident = pics.len() > 0
+    if spec.win is .Some((ws, we)) {
+        if !resident {
+            let tot: u64 = 0; for g in groups { tot += g[g.len() - 1] - g[0] + 1 }
+            if tot > 121 { fail err("too many frames for window rendering; reduce --span or increase --step") }
+        }
+        let d = make_temp_dir(folder, "pf")?; defer { std.sys.Fs.remove_tree(d) ?? () }
+        let info = project_frames(p, ws, we, d)?
+        for idx in indices { frames.push(info[idx - ws].clone()) }
+        if resident { return Window { rgb: pics, frames } }
+    }
+    let sz = spec.w * spec.h * 3
+    for g in groups {
+        let gs = g[0]; let ge = g[g.len() - 1] + 1
+        let d = make_temp_dir(folder, "pg")?; defer { std.sys.Fs.remove_tree(d) ?? () }
+        if resident {
+            let info = project_frames(p, gs, ge, d)?
+            for idx in g { if spec.win.is_none() { frames.push(info[idx - gs].clone()) } }
+        } else {
+            let pw = project_window(p, d, WindowSpec { first: gs, stop: ge, w: spec.w, h: spec.h, audio: spec.win.is_none() })?
+            for idx in g {
+                let k = idx - gs; pics.push_bytes(pw.rgb[k * sz..(k + 1) * sz])
+                if spec.win.is_none() { frames.push(pw.frames[k].clone()) }
+            }
+        }
+    }
+    let missing = samples.len() - frames.len()
+    if missing > 0 {
+        let tile = labels(["End of cut"], spec.w, spec.h, 22, folder)
+        for _ in 0..missing { pics.push_bytes(tile); frames.push(.None) }
+    }
+    Window { rgb: pics, frames }
+}

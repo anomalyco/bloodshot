@@ -1,0 +1,315 @@
+/// Plan a single editable HSL secondary from the displayed project frame.
+///
+/// Samples a patch of the rendered frame,
+/// fits guarded hue, saturation and exposure bounds, and confirms the key and correction.
+namespace bloodshot
+priv const PROJ_QL_MAX: u64 = 16384u64
+// CPython 3.11+ Random(0).sample(range(n), 16384): setsize = 21 + 4**8.
+priv const PROJ_QL_SETSIZE: u64 = 65557u64
+@derive(Copy)
+pub struct ProjQlRgb { pub r: i64, pub g: i64, pub b: i64 }
+@derive(Copy)
+pub struct ProjQlColor { pub hue: f64, pub sat: f64, pub ev: f64, pub luma: f64 }
+@derive(Copy)
+pub struct ProjQlStats {
+    pub chromatic_fraction: f64, pub saturation: f64, pub has_hue: bool,
+    pub hue: f64, pub hue_mad: f64, pub hue_p90: f64,
+}
+priv struct ProjQlFit {
+    bounds: PJson, hue_shift: f64, shift_float: bool, saturation: f64, sat_is_int: bool,
+}
+priv struct ProjQlArgs {
+    project: str, clip: str, at: str, sample: [i64; 4],
+    exclude: Option<[i64; 4]>, target: Option<str>, emit_ops: bool,
+}
+priv struct ProjQlMt { mt: Vec<u32>, idx: u64 }
+priv fn proj_ql_round6(x: f64) -> f64 { proj_ld_round_nd(x, 6u32) }
+priv fn proj_ql_mod(x: f64, m: f64) -> f64 { let r = std.f64.rem_euclid(x, m); if r == 0.0 { 0.0 } else { r } }
+priv fn proj_ql_turn(angle: f64) -> f64 { proj_ql_mod(angle + 180.0, 360.0) - 180.0 }
+// Neumaier compensated summation for floats.
+priv fn proj_ql_sum(vals: [f64]) -> f64 {
+    let s = 0.0; let c = 0.0
+    for i in 0..vals.len() {
+        let x = vals[i]; let t = s + x
+        if std.f64.abs(s) >= std.f64.abs(x) { c += (s - t) + x } else { c += (x - t) + s }
+        s = t
+    }
+    if c != 0.0 && std.f64.is_finite(c) { s = s + c }
+    s
+}
+priv fn proj_ql_sum3(x0: f64, x1: f64, x2: f64) -> f64 {
+    let s = 0.0; let c = 0.0
+    let t0 = s + x0
+    if std.f64.abs(s) >= std.f64.abs(x0) { c += (s - t0) + x0 } else { c += (x0 - t0) + s }
+    let t1 = t0 + x1
+    if std.f64.abs(t0) >= std.f64.abs(x1) { c += (t0 - t1) + x1 } else { c += (x1 - t1) + t0 }
+    let t2 = t1 + x2
+    if std.f64.abs(t1) >= std.f64.abs(x2) { c += (t1 - t2) + x2 } else { c += (x2 - t2) + t1 }
+    if c != 0.0 && std.f64.is_finite(c) { t2 + c } else { t2 }
+}
+priv fn proj_ql_linear(c: i64) -> f64 {
+    if c <= 10 { c.to_f64() / 255.0 / 12.92 }
+    else { std.f64.pow((c.to_f64() / 255.0 + 0.055) / 1.055, 2.4) }
+}
+priv fn proj_ql_rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let maxc = std.f64.max(std.f64.max(r, g), b)
+    let minc = std.f64.min(std.f64.min(r, g), b)
+    let rangec = maxc - minc
+    if minc == maxc { return (0.0, 0.0, maxc) }
+    let s = rangec / maxc
+    let rc = (maxc - r) / rangec; let gc = (maxc - g) / rangec; let bc = (maxc - b) / rangec
+    let h: f64 = 0.0
+    if r == maxc { h = bc - gc } else if g == maxc { h = 2.0 + rc - bc } else { h = 4.0 + gc - rc }
+    (proj_ql_mod(h / 6.0, 1.0), s, maxc)
+}
+priv fn proj_ql_hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    if s == 0.0 { return (v, v, v) }
+    let h6 = h * 6.0
+    let i0 = h6.to_i64()
+    let f = h6 - i0.to_f64()
+    let p = v * (1.0 - s); let q = v * (1.0 - s * f); let t = v * (1.0 - s * (1.0 - f))
+    let i = i0 % 6
+    if i == 0 { return (v, t, p) } else if i == 1 { return (q, v, p) }
+    else if i == 2 { return (p, v, t) } else if i == 3 { return (p, q, v) }
+    else if i == 4 { return (t, p, v) }
+    (v, p, q)
+}
+priv fn proj_ql_color(p: ProjQlRgb) -> ProjQlColor {
+    let r = proj_ql_linear(p.r); let g = proj_ql_linear(p.g); let b = proj_ql_linear(p.b)
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let vr = std.f64.sqrt(r); let vg = std.f64.sqrt(g); let vb = std.f64.sqrt(b)
+    let hi = if vr > vg { if vr > vb { vr } else { vb } } else { if vg > vb { vg } else { vb } }
+    let lo = if vr < vg { if vr < vb { vr } else { vb } } else { if vg < vb { vg } else { vb } }
+    let s = if hi != 0.0 { (hi - lo) / (hi + lo) } else { 0.0 }
+    let h = proj_ql_rgb_to_hsv(vr, vg, vb).0
+    ProjQlColor { hue: 360.0 * h, sat: s, ev: std.f64.log2(std.f64.max(y / 0.18, 1e-20)), luma: y }
+}
+priv fn proj_ql_hex_byte(v: i64) -> str {
+    let d = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(d.byte((v / 16).to_u64())); out.push_byte(d.byte((v % 16).to_u64()))
+    out.to_str() ?? ""
+}
+priv fn proj_ql_hex_nibble(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { (b - '0').to_i64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i64() + 10 }
+    else { (b - 'A').to_i64() + 10 }
+}
+priv fn proj_ql_hex_ok(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1..7 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+priv fn proj_ql_parse_hex_rgb(s: str) -> ProjQlRgb {
+    ProjQlRgb {
+        r: proj_ql_hex_nibble(s.byte(1)) * 16 + proj_ql_hex_nibble(s.byte(2)),
+        g: proj_ql_hex_nibble(s.byte(3)) * 16 + proj_ql_hex_nibble(s.byte(4)),
+        b: proj_ql_hex_nibble(s.byte(5)) * 16 + proj_ql_hex_nibble(s.byte(6)),
+    }
+}
+priv fn proj_ql_bit_len(n: u64) -> u32 {
+    let x = n; let k: u32 = 0u32
+    while x > 0u64 { k += 1u32; x = x >> 1 }
+    k
+}
+@overflow(wrap)
+priv fn proj_ql_mt_init() -> ProjQlMt {
+    let mt: Vec<u32> = Vec.with_capacity(624u64)
+    for i in 0..624u64 { mt.push(0u32) }
+    mt[0] = 19650218u32
+    for mti in 1..624u64 {
+        let prev = mt[mti - 1u64]
+        mt[mti] = 1812433253u32 * (prev ^ (prev >> 30u32)) + mti.to_u32()
+    }
+    let i: u64 = 1u64
+    for _ in 0..624u64 {
+        let m = mt[i]; let pm = mt[i - 1u64]
+        mt[i] = (m ^ ((pm ^ (pm >> 30u32)) * 1664525u32)) + 0u32
+        i += 1u64
+        if i >= 624u64 { mt[0] = mt[623u64]; i = 1u64 }
+    }
+    for _ in 0..623u64 {
+        let m = mt[i]; let pm = mt[i - 1u64]
+        mt[i] = (m ^ ((pm ^ (pm >> 30u32)) * 1566083941u32)) - i.to_u32()
+        i += 1u64
+        if i >= 624u64 { mt[0] = mt[623u64]; i = 1u64 }
+    }
+    mt[0] = 0x80000000u32
+    ProjQlMt { mt: move mt, idx: 624u64 }
+}
+@overflow(wrap)
+priv fn proj_ql_mt_next(mut g: ProjQlMt) -> u32 {
+    if g.idx >= 624u64 {
+        for kk in 0..227u64 {
+            let y = (g.mt[kk] & 0x80000000u32) | (g.mt[kk + 1u64] & 0x7fffffffu32)
+            let mag = if (y & 1u32) == 0u32 { 0u32 } else { 0x9908b0dfu32 }
+            g.mt[kk] = g.mt[kk + 397u64] ^ (y >> 1u32) ^ mag
+        }
+        for kk in 227..623u64 {
+            let y = (g.mt[kk] & 0x80000000u32) | (g.mt[kk + 1u64] & 0x7fffffffu32)
+            let mag = if (y & 1u32) == 0u32 { 0u32 } else { 0x9908b0dfu32 }
+            g.mt[kk] = g.mt[kk - 227u64] ^ (y >> 1u32) ^ mag
+        }
+        let y = (g.mt[623u64] & 0x80000000u32) | (g.mt[0u64] & 0x7fffffffu32)
+        let mag = if (y & 1u32) == 0u32 { 0u32 } else { 0x9908b0dfu32 }
+        g.mt[623u64] = g.mt[396u64] ^ (y >> 1u32) ^ mag
+        g.idx = 0u64
+    }
+    let y0 = g.mt[g.idx]; g.idx += 1u64
+    let y1 = y0 ^ (y0 >> 11u32)
+    let y2 = y1 ^ ((y1 << 7u32) & 0x9d2c5680u32)
+    let y3 = y2 ^ ((y2 << 15u32) & 0xefc60000u32)
+    y3 ^ (y3 >> 18u32)
+}
+priv fn proj_ql_mt_bits(mut g: ProjQlMt, k: u32) -> u32 {
+    proj_ql_mt_next(mut g) >> (32u32 - k)
+}
+priv fn proj_ql_randbelow(mut g: ProjQlMt, n: u64) -> u64 {
+    let bits = proj_ql_bit_len(n)
+    let out = proj_ql_mt_bits(mut g, bits).to_u64()
+    while out >= n { out = proj_ql_mt_bits(mut g, bits).to_u64() }
+    out
+}
+priv fn proj_ql_sample_points(n: u64) -> Vec<u64> {
+    let gen = proj_ql_mt_init()
+    let result: Vec<u64> = Vec.with_capacity(PROJ_QL_MAX)
+    if n <= PROJ_QL_SETSIZE {
+        let pool: Vec<u64> = Vec.with_capacity(n)
+        for j in 0..n { pool.push(j) }
+        let i: u64 = 0u64
+        while i < PROJ_QL_MAX {
+            let j = proj_ql_randbelow(mut gen, n - i)
+            result.push(pool[j]); pool[j] = pool[n - i - 1u64]; i += 1u64
+        }
+    } else {
+        let selected = Set.new<u64>()
+        let i: u64 = 0u64
+        while i < PROJ_QL_MAX {
+            let j = proj_ql_randbelow(mut gen, n)
+            while selected.contains(j) { j = proj_ql_randbelow(mut gen, n) }
+            let _ = selected.insert(j)
+            result.push(j); i += 1u64
+        }
+    }
+    result
+}
+priv fn proj_ql_pixels(raw: [u8], stride: i64, box: [i64; 4]) -> Vec<ProjQlRgb> {
+    let x = box[0]
+    let y = box[1]
+    let w = box[2]
+    let h = box[3]
+    let count = (w * h).to_u64()
+    let pts: Vec<u64> = []
+    if count <= PROJ_QL_MAX { for p in 0..count { pts.push(p) } }
+    else { pts = proj_ql_sample_points(count) }
+    let cap: u64 = if count <= PROJ_QL_MAX { count } else { PROJ_QL_MAX }
+    let out: Vec<ProjQlRgb> = Vec.with_capacity(cap)
+    let wu = w.to_u64()
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let off = 4i64 * ((y + (p / wu).to_i64()) * stride + x + (p % wu).to_i64())
+        let idx = off.to_u64()
+        out.push(ProjQlRgb { r: raw[idx + 2u64].to_i64(), g: raw[idx + 1u64].to_i64(), b: raw[idx].to_i64() })
+    }
+    out
+}
+priv fn proj_ql_median_i64(values: [i64]) -> f64 {
+    let ordered: Vec<i64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { ordered.push(values[i]) }
+    ordered.sort_by(|a: i64, b: i64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let n = ordered.len()
+    if n % 2u64 == 1u64 { return ordered[n / 2u64].to_f64() }
+    (ordered[n / 2u64 - 1u64] + ordered[n / 2u64]).to_f64() / 2.0
+}
+priv fn proj_ql_median_f64(values: [f64]) -> f64 {
+    if values.len() == 0u64 { return 0.0 }
+    let ordered: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { ordered.push(values[i]) }
+    ordered.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let n = ordered.len()
+    if n % 2u64 == 1u64 { return ordered[n / 2u64] }
+    (ordered[n / 2u64 - 1u64] + ordered[n / 2u64]) / 2.0
+}
+priv fn proj_ql_quantile(values: [f64], fraction: f64) -> f64 {
+    if values.len() == 0u64 { return 0.0 }
+    let ordered: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { ordered.push(values[i]) }
+    ordered.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let idx = proj_round_even_f64(fraction * (ordered.len() - 1u64).to_f64()).to_i64().to_u64()
+    ordered[idx]
+}
+priv fn proj_ql_measure(pixels: [ProjQlRgb]) -> (PJson, Vec<ProjQlColor>, ProjQlStats) {
+    let colors: Vec<ProjQlColor> = Vec.with_capacity(pixels.len())
+    let hues: Vec<f64> = []
+    let rs: Vec<i64> = Vec.with_capacity(pixels.len())
+    let gs: Vec<i64> = Vec.with_capacity(pixels.len())
+    let bs: Vec<i64> = Vec.with_capacity(pixels.len())
+    for i in 0..pixels.len() {
+        let p = pixels[i]; let c = proj_ql_color(p)
+        colors.push(c)
+        rs.push(p.r)
+        gs.push(p.g)
+        bs.push(p.b)
+        let mx = if p.r > p.g { if p.r > p.b { p.r } else { p.b } } else { if p.g > p.b { p.g } else { p.b } }
+        let mn = if p.r < p.g { if p.r < p.b { p.r } else { p.b } } else { if p.g < p.b { p.g } else { p.b } }
+        if c.sat >= 0.08 && mx - mn >= 8 { hues.push(c.hue) }
+    }
+    let n = colors.len().to_f64()
+    let chroma = hues.len().to_f64() / n
+    let rm = proj_round_even_f64(proj_ql_median_i64(rs.view_of())).to_i64()
+    let gm = proj_round_even_f64(proj_ql_median_i64(gs.view_of())).to_i64()
+    let bm = proj_round_even_f64(proj_ql_median_i64(bs.view_of())).to_i64()
+    let rgb_hex = "#${proj_ql_hex_byte(rm)}${proj_ql_hex_byte(gm)}${proj_ql_hex_byte(bm)}"
+    let sats: Vec<f64> = Vec.with_capacity(colors.len())
+    let evs: Vec<f64> = Vec.with_capacity(colors.len())
+    let lumas: Vec<f64> = Vec.with_capacity(colors.len())
+    for i in 0..colors.len() {
+        sats.push(colors[i].sat); evs.push(colors[i].ev); lumas.push(colors[i].luma)
+    }
+    let sat_med = proj_ql_median_f64(sats.view_of())
+    let ev_med = proj_ql_median_f64(evs.view_of())
+    let luma = proj_ql_sum(lumas.view_of()) / n
+    let has_hue = hues.len() > 0u64
+    let center: f64 = 0.0
+    let mad: f64 = 0.0
+    let p90: f64 = 0.0
+    if has_hue {
+        let sin_vals: Vec<f64> = Vec.with_capacity(hues.len()); let cos_vals: Vec<f64> = Vec.with_capacity(hues.len())
+        for i in 0..hues.len() {
+            let ang = hues[i] * (std.f64.PI / 180.0); sin_vals.push(std.f64.sin(ang)); cos_vals.push(std.f64.cos(ang))
+        }
+        let sin_sum = proj_ql_sum(sin_vals.view_of()); let cos_sum = proj_ql_sum(cos_vals.view_of())
+        let origin = std.f64.atan2(sin_sum, cos_sum) * (180.0 / std.f64.PI)
+        let turns: Vec<f64> = Vec.with_capacity(hues.len())
+        for i in 0..hues.len() { turns.push(proj_ql_turn(hues[i] - origin)) }
+        let med_turn = proj_ql_median_f64(turns.view_of())
+        center = proj_ql_mod(proj_ql_round6(origin + med_turn), 360.0)
+        let dists: Vec<f64> = Vec.with_capacity(hues.len())
+        for i in 0..hues.len() { dists.push(std.f64.abs(proj_ql_turn(hues[i] - center))) }
+        mad = proj_ql_median_f64(dists.view_of())
+        p90 = proj_ql_quantile(dists.view_of(), 0.90)
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "samples", PJson.Int(colors.len().to_i64()))
+    pjson_obj_push(mut out, "chromatic_fraction", PJson.Float(chroma))
+    pjson_obj_push(mut out, "rgb", PJson.Str(rgb_hex))
+    pjson_obj_push(mut out, "saturation", PJson.Float(sat_med))
+    pjson_obj_push(mut out, "ev", PJson.Float(ev_med))
+    pjson_obj_push(mut out, "luma", PJson.Float(luma))
+    if has_hue { pjson_obj_push(mut out, "hue", PJson.Float(center)) } else { pjson_obj_push(mut out, "hue", PJson.Null) }
+    if has_hue { pjson_obj_push(mut out, "hue_mad", PJson.Float(mad)); pjson_obj_push(mut out, "hue_p90", PJson.Float(p90)) }
+    let stats = ProjQlStats {
+        chromatic_fraction: chroma, saturation: sat_med, has_hue: has_hue,
+        hue: center, hue_mad: mad, hue_p90: p90,
+    }
+    (PJson.Obj(move out), move colors, stats)
+}

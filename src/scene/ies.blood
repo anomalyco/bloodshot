@@ -1,0 +1,426 @@
+/// Pure-Blood IESNA LM-63-1995 / LM-63-2002 / ANSI/IES LM-63-2019 photometric `.ies` parser.
+///
+/// Parses luminaire candela distributions in horizontal-major layout (`candela[h * nv + v]`,
+/// already scaled by `candela_multiplier * ballast_factor * ballast_lamp_factor`), evaluates
+/// them with bilinear interpolation across all four LM-63 horizontal symmetry cases, and
+/// bakes a normalized linear RGBA16F equirectangular lookup table via `Geometry3D.hdr_image16`.
+///
+/// Angular convention (Type C): `theta_rad` is polar angle from nadir (`0` = straight down,
+/// `π` = straight up); `phi_rad` is azimuth in radians (`0..2π`).
+namespace bloodshot
+
+priv const IES_MAX_ANGLES: u64 = 4096
+priv const IES_MAX_MAP_DIM: u32 = 4096u32
+priv const IES_ANGLE_EPS: f32 = 1.0e-3f32
+priv const IES_RAD_TO_DEG: f32 = 180.0f32 / std.f32.PI
+
+/// Parsed LM-63 photometric distribution. `candela` is stored in horizontal-major order
+/// (`candela[h * vertical_angles.len() + v]`) in scaled candela (cd).
+pub struct IesProfile {
+    pub vertical_angles: Vec<f32> = []
+    pub horizontal_angles: Vec<f32> = []
+    pub candela: Vec<f32> = []
+    pub max_candela: f32 = 0.0f32
+}
+
+priv fn ies_parse_f64(tok: str, what: str) -> f64 fails { Error } {
+    let v = std.num.parse_f64(tok) ?? fail err(ErrorKind.Io, "IES: invalid $what '$tok'")
+    if !std.f64.is_finite(v) { fail err(ErrorKind.Io, "IES: non-finite $what '$tok'") }
+    v
+}
+
+priv fn ies_parse_f32(tok: str, what: str) -> f32 fails { Error } {
+    let v = ies_parse_f64(tok, what)?.to_f32()
+    if !std.f32.is_finite(v) { fail err(ErrorKind.Io, "IES: $what overflows f32 '$tok'") }
+    v
+}
+
+priv fn ies_parse_i64(tok: str, what: str) -> i64 fails { Error } {
+    std.num.parse_i64(tok) ?? fail err(ErrorKind.Io, "IES: invalid integer $what '$tok'")
+}
+
+priv fn ies_is_sep(b: u8) -> bool { b <= 32u8 || b == 44u8 }
+
+priv fn ies_need(text: str, raw: [u8], mut pos: u64, what: str) -> str fails { Error } {
+    let n = raw.len
+    while pos < n && ies_is_sep(raw[pos]) { pos += 1 }
+    if pos >= n { fail err(ErrorKind.Io, "IES: unexpected end of data reading $what") }
+    let start = pos
+    while pos < n && !ies_is_sep(raw[pos]) { pos += 1 }
+    text[start..pos]
+}
+
+/// Parse an LM-63-1995, LM-63-2002, or ANSI/IES LM-63-2019 `.ies` text document.
+/// Supports `TILT=NONE` and inline `TILT=INCLUDE`; rejects external `TILT=<file>`,
+/// missing headers, truncated numeric blocks, non-finite/negative values, and unsorted angles.
+pub fn IesProfile.parse(text: str) -> IesProfile fails { Error } {
+    let raw_vec = std.bytes.of_str(text)
+    let raw = raw_vec.view_of()
+    let n = raw.len
+    let found_tilt = false
+    let tilt_include = false
+    let pos = 0u64
+    while pos < n {
+        let ls = pos
+        while pos < n && raw[pos] != 10u8 { pos += 1 }
+        let le = pos
+        if pos < n { pos += 1 }
+        let a = ls
+        while a < le && raw[a] <= 32u8 { a += 1 }
+        let b = le
+        while b > a && raw[b - 1] <= 32u8 { b -= 1 }
+        if b - a >= 5 && raw[a] == 84u8 && raw[a + 1] == 73u8 && raw[a + 2] == 76u8 && raw[a + 3] == 84u8 && raw[a + 4] == 61u8 {
+            found_tilt = true
+            let mode = text[(a + 5)..b].trim()
+            if mode == "NONE" {
+                tilt_include = false
+            } else if mode == "INCLUDE" {
+                tilt_include = true
+            } else {
+                fail err(ErrorKind.Io, "IES: unsupported TILT='$mode' (only NONE and INCLUDE are supported)")
+            }
+            break
+        }
+    }
+    if !found_tilt { fail err(ErrorKind.Io, "IES: missing TILT= directive") }
+    if tilt_include {
+        let _geom = ies_parse_i64(ies_need(text, raw, mut pos, "tilt geometry")?, "tilt geometry")?
+        let n_tilt_i = ies_parse_i64(ies_need(text, raw, mut pos, "tilt angle count")?, "tilt angle count")?
+        if n_tilt_i < 0 || n_tilt_i.to_u64() > IES_MAX_ANGLES {
+            fail err(ErrorKind.Io, "IES: invalid tilt angle count $n_tilt_i")
+        }
+        let skip = n_tilt_i.to_u64() * 2u64
+        for _ in 0..skip {
+            let _ = ies_parse_f64(ies_need(text, raw, mut pos, "tilt table value")?, "tilt table value")?
+        }
+    }
+
+    let _num_lamps = ies_parse_f64(ies_need(text, raw, mut pos, "number of lamps")?, "number of lamps")?
+    let _lumens = ies_parse_f64(ies_need(text, raw, mut pos, "lumens per lamp")?, "lumens per lamp")?
+    let cd_mult = ies_parse_f64(ies_need(text, raw, mut pos, "candela multiplier")?, "candela multiplier")?
+    if cd_mult < 0.0 { fail err(ErrorKind.Io, "IES: negative candela multiplier") }
+    let nv_i = ies_parse_i64(ies_need(text, raw, mut pos, "vertical angle count")?, "vertical angle count")?
+    let nh_i = ies_parse_i64(ies_need(text, raw, mut pos, "horizontal angle count")?, "horizontal angle count")?
+    if nv_i <= 0 || nv_i.to_u64() > IES_MAX_ANGLES {
+        fail err(ErrorKind.Io, "IES: invalid vertical angle count $nv_i")
+    }
+    if nh_i <= 0 || nh_i.to_u64() > IES_MAX_ANGLES {
+        fail err(ErrorKind.Io, "IES: invalid horizontal angle count $nh_i")
+    }
+    let photo_type = ies_parse_i64(ies_need(text, raw, mut pos, "photometric type")?, "photometric type")?
+    if photo_type < 1 || photo_type > 3 { fail err(ErrorKind.Io, "IES: invalid photometric type $photo_type") }
+    let units_type = ies_parse_i64(ies_need(text, raw, mut pos, "units type")?, "units type")?
+    if units_type != 1 && units_type != 2 { fail err(ErrorKind.Io, "IES: invalid units type $units_type") }
+    let _w = ies_parse_f64(ies_need(text, raw, mut pos, "width")?, "width")?
+    let _l = ies_parse_f64(ies_need(text, raw, mut pos, "length")?, "length")?
+    let _h = ies_parse_f64(ies_need(text, raw, mut pos, "height")?, "height")?
+    let ballast = ies_parse_f64(ies_need(text, raw, mut pos, "ballast factor")?, "ballast factor")?
+    let blpf = ies_parse_f64(ies_need(text, raw, mut pos, "ballast-lamp factor")?, "ballast-lamp factor")?
+    let watts = ies_parse_f64(ies_need(text, raw, mut pos, "input watts")?, "input watts")?
+    if ballast < 0.0 || blpf < 0.0 || watts < 0.0 {
+        fail err(ErrorKind.Io, "IES: negative ballast factor or input watts")
+    }
+    let scale = cd_mult * ballast * blpf
+    if !std.f64.is_finite(scale) { fail err(ErrorKind.Io, "IES: candela scale overflow") }
+
+    let nv = nv_i.to_u64()
+    let nh = nh_i.to_u64()
+    let vertical = Vec.with_capacity<f32>(nv)
+    for i in 0..nv {
+        let a = ies_parse_f32(ies_need(text, raw, mut pos, "vertical angle")?, "vertical angle")?
+        if a < 0.0f32 || a > 180.0f32 { fail err(ErrorKind.Io, "IES: vertical angle $a outside 0..180") }
+        if i > 0 && a < vertical[i - 1] { fail err(ErrorKind.Io, "IES: vertical angles must be non-decreasing") }
+        vertical.push(a)
+    }
+    let horizontal = Vec.with_capacity<f32>(nh)
+    for i in 0..nh {
+        let a = ies_parse_f32(ies_need(text, raw, mut pos, "horizontal angle")?, "horizontal angle")?
+        if a < 0.0f32 || a > 360.0f32 { fail err(ErrorKind.Io, "IES: horizontal angle $a outside 0..360") }
+        if i > 0 && a < horizontal[i - 1] { fail err(ErrorKind.Io, "IES: horizontal angles must be non-decreasing") }
+        horizontal.push(a)
+    }
+
+    let total = nh * nv
+    let candela = Vec.with_capacity<f32>(total)
+    let max_cd = 0.0f32
+    for _ in 0..total {
+        let raw = ies_parse_f64(ies_need(text, raw, mut pos, "candela value")?, "candela value")?
+        if raw < 0.0 { fail err(ErrorKind.Io, "IES: negative candela value") }
+        let scaled = (raw * scale).to_f32()
+        if !std.f32.is_finite(scaled) { fail err(ErrorKind.Io, "IES: scaled candela overflow") }
+        if scaled > max_cd { max_cd = scaled }
+        candela.push(scaled)
+    }
+    IesProfile {
+        vertical_angles: move vertical
+        horizontal_angles: move horizontal
+        candela: move candela
+        max_candela: max_cd
+    }
+}
+
+priv fn ies_bracket(angles: [f32], x: f32) -> (u64, u64, f32) {
+    let n = angles.len()
+    if n <= 1 || x <= angles[0] { return (0u64, 0u64, 0.0f32) }
+    if x >= angles[n - 1] { return (n - 1, n - 1, 0.0f32) }
+    let lo = 0u64
+    let hi = n - 1
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if angles[mid] <= x { lo = mid } else { hi = mid }
+    }
+    let span = angles[hi] - angles[lo]
+    let t = if span > 1.0e-6f32 { (x - angles[lo]) / span } else { 0.0f32 }
+    (lo, hi, t)
+}
+
+/// Evaluate scaled candela (cd) at polar angle `theta_rad` (from nadir `0..π`) and azimuth
+/// `phi_rad` via bilinear interpolation across all four LM-63 horizontal symmetry cases:
+/// 1. single-plane axial (`nh == 1`),
+/// 2. quadrant (`0..90°`),
+/// 3. bilateral (`0..180°`),
+/// 4. full asymmetric (`0..360°`, wrapping across the `last..first+360°` seam when open).
+/// Returns `0.0` outside the tabulated vertical range (e.g. above `90°` for a downlight) or on non-finite input.
+pub fn IesProfile.sample(p: IesProfile, theta_rad: f32, phi_rad: f32) -> f32 {
+    let nv = p.vertical_angles.len()
+    let nh = p.horizontal_angles.len()
+    if nv == 0 || nh == 0 || p.candela.len() < nv * nh { return 0.0f32 }
+    if !std.f32.is_finite(theta_rad) || !std.f32.is_finite(phi_rad) { return 0.0f32 }
+    let theta = theta_rad * IES_RAD_TO_DEG
+    let v_first = p.vertical_angles[0]
+    let v_last = p.vertical_angles[nv - 1]
+    if theta < v_first - IES_ANGLE_EPS || theta > v_last + IES_ANGLE_EPS { return 0.0f32 }
+    let tc = std.num.clamp<f32>(theta, v_first, v_last)
+    let vb = ies_bracket(p.vertical_angles.view_of(), tc)
+
+    let phi_deg = phi_rad * IES_RAD_TO_DEG
+    let phi = phi_deg - std.f32.floor(phi_deg / 360.0f32) * 360.0f32
+    if phi < 0.0f32 || phi >= 360.0f32 { phi = 0.0f32 }
+
+    let h0 = 0u64
+    let h1 = 0u64
+    let th = 0.0f32
+    if nh > 1 {
+        let h_first = p.horizontal_angles[0]
+        let h_last = p.horizontal_angles[nh - 1]
+        if h_first <= IES_ANGLE_EPS && h_last <= 90.0f32 + IES_ANGLE_EPS {
+            let pf = if phi > 180.0f32 { 360.0f32 - phi } else { phi }
+            let pq = if pf > 90.0f32 { 180.0f32 - pf } else { pf }
+            let hb = ies_bracket(p.horizontal_angles.view_of(), pq)
+            h0 = hb.0; h1 = hb.1; th = hb.2
+        } else if h_first <= IES_ANGLE_EPS && h_last <= 180.0f32 + IES_ANGLE_EPS {
+            let pf = if phi > 180.0f32 { 360.0f32 - phi } else { phi }
+            let hb = ies_bracket(p.horizontal_angles.view_of(), pf)
+            h0 = hb.0; h1 = hb.1; th = hb.2
+        } else if phi < h_first || phi > h_last {
+            let wrap_span = (h_first + 360.0f32) - h_last
+            let d = if phi > h_last { phi - h_last } else { phi + 360.0f32 - h_last }
+            h0 = nh - 1
+            h1 = 0u64
+            th = if wrap_span > 1.0e-6f32 { ui.clamp01(d / wrap_span) } else { 0.0f32 }
+        } else {
+            let hb = ies_bracket(p.horizontal_angles.view_of(), phi)
+            h0 = hb.0; h1 = hb.1; th = hb.2
+        }
+    }
+
+    let c00 = p.candela[h0 * nv + vb.0]
+    let c01 = p.candela[h0 * nv + vb.1]
+    let c10 = p.candela[h1 * nv + vb.0]
+    let c11 = p.candela[h1 * nv + vb.1]
+    let c0 = c00 + (c01 - c00) * vb.2
+    let c1 = c10 + (c11 - c10) * vb.2
+    c0 + (c1 - c0) * th
+}
+
+/// Bake the profile into a normalized linear RGBA16F equirectangular `Map3D` (`R=G=B=cd/max_cd`,
+/// `A=1.0`, `wrap_u: .Repeat`, `wrap_v: .Clamp`). Row `y = 0` maps to nadir (`theta = 0`),
+/// row `y = height - 1` to zenith (`theta = π`), and `x` spans azimuth `phi ∈ [0, 2π)`.
+pub fn IesProfile.to_map(p: IesProfile, mut g: Geometry3D, width: u32, height: u32) -> Map3D fails { Error } {
+    if width == 0u32 || height == 0u32 || width > IES_MAX_MAP_DIM || height > IES_MAX_MAP_DIM {
+        fail err(ErrorKind.Io, "IES: invalid baked map dimensions ${width}x${height}")
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let out = Vec.with_capacity<u8>(wu * hu * 8u64)
+    let inv_w = (2.0f32 * std.f32.PI) / width.to_f32()
+    let inv_h = std.f32.PI / height.to_f32()
+    let inv_max = if p.max_candela > 0.0f32 { 1.0f32 / p.max_candela } else { 0.0f32 }
+    let nv = p.vertical_angles.len()
+    let nh = p.horizontal_angles.len()
+    let valid = nv > 0 && nh > 0 && p.candela.len() >= nv * nh
+    let col_h0 = Vec.with_capacity<u64>(if valid { wu } else { 0u64 })
+    let col_h1 = Vec.with_capacity<u64>(if valid { wu } else { 0u64 })
+    let col_th = Vec.with_capacity<f32>(if valid { wu } else { 0u64 })
+    if valid {
+        let h_angles = p.horizontal_angles.view_of()
+        let h_first = h_angles[0]
+        let h_last = h_angles[nh - 1]
+        let quad = nh > 1 && h_first <= IES_ANGLE_EPS && h_last <= 90.0f32 + IES_ANGLE_EPS
+        let bi = nh > 1 && !quad && h_first <= IES_ANGLE_EPS && h_last <= 180.0f32 + IES_ANGLE_EPS
+        let wrap_span = (h_first + 360.0f32) - h_last
+        for x in 0..wu {
+            let phi_deg = ((x.to_f32() + 0.5f32) * inv_w) * IES_RAD_TO_DEG
+            let phi = phi_deg - std.f32.floor(phi_deg / 360.0f32) * 360.0f32
+            if phi < 0.0f32 || phi >= 360.0f32 { phi = 0.0f32 }
+            let h0 = 0u64; let h1 = 0u64; let th = 0.0f32
+            if quad {
+                let pf = if phi > 180.0f32 { 360.0f32 - phi } else { phi }
+                let pq = if pf > 90.0f32 { 180.0f32 - pf } else { pf }
+                let hb = ies_bracket(h_angles, pq)
+                h0 = hb.0 * nv; h1 = hb.1 * nv; th = hb.2
+            } else if bi {
+                let pf = if phi > 180.0f32 { 360.0f32 - phi } else { phi }
+                let hb = ies_bracket(h_angles, pf)
+                h0 = hb.0 * nv; h1 = hb.1 * nv; th = hb.2
+            } else if nh > 1 && (phi < h_first || phi > h_last) {
+                let d = if phi > h_last { phi - h_last } else { phi + 360.0f32 - h_last }
+                h0 = (nh - 1) * nv; h1 = 0u64
+                th = if wrap_span > 1.0e-6f32 { ui.clamp01(d / wrap_span) } else { 0.0f32 }
+            } else if nh > 1 {
+                let hb = ies_bracket(h_angles, phi)
+                h0 = hb.0 * nv; h1 = hb.1 * nv; th = hb.2
+            }
+            col_h0.push(h0); col_h1.push(h1); col_th.push(th)
+        }
+    }
+    let v_angles = p.vertical_angles.view_of()
+    let candela = p.candela.view_of()
+    let v_first = if valid { v_angles[0] } else { 0.0f32 }
+    let v_last = if valid { v_angles[nv - 1] } else { -1.0f32 }
+    for y in 0..hu {
+        let theta = ((y.to_f32() + 0.5f32) * inv_h) * IES_RAD_TO_DEG
+        if !valid || !std.f32.is_finite(theta) || theta < v_first - IES_ANGLE_EPS || theta > v_last + IES_ANGLE_EPS {
+            for _ in 0..wu {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0x00u8)
+                out.push(0x3Cu8)
+            }
+            continue
+        }
+        let vb = ies_bracket(v_angles, std.num.clamp<f32>(theta, v_first, v_last))
+        let v0 = vb.0; let v1 = vb.1; let vt = vb.2
+        if nh == 1 {
+            let c = candela[v0] + (candela[v1] - candela[v0]) * vt
+            let hv = tex2d_f32_to_f16_nonneg(ui.clamp01(c * inv_max))
+            let lo = (hv & 255u32).to_u8(); let hi = ((hv >> 8u32) & 255u32).to_u8()
+            for _ in 0..wu {
+                out.push(lo)
+                out.push(hi)
+                out.push(lo)
+                out.push(hi)
+                out.push(lo)
+                out.push(hi)
+                out.push(0x00u8)
+                out.push(0x3Cu8)
+            }
+            continue
+        }
+        for x in 0..wu {
+            let b0 = col_h0[x]; let b1 = col_h1[x]
+            let c00 = candela[b0 + v0]; let c01 = candela[b0 + v1]
+            let c10 = candela[b1 + v0]; let c11 = candela[b1 + v1]
+            let c0 = c00 + (c01 - c00) * vt
+            let c1 = c10 + (c11 - c10) * vt
+            let hv = tex2d_f32_to_f16_nonneg(ui.clamp01((c0 + (c1 - c0) * col_th[x]) * inv_max))
+            let lo = (hv & 255u32).to_u8(); let hi = ((hv >> 8u32) & 255u32).to_u8()
+            out.push(lo)
+            out.push(hi)
+            out.push(lo)
+            out.push(hi)
+            out.push(lo)
+            out.push(hi)
+            out.push(0x00u8)
+            out.push(0x3Cu8)
+        }
+    }
+    let map = g.hdr_image16(width, height, out.view_of())?
+    Map3D { wrap_u: .Repeat, wrap_v: .Clamp, ..map }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn ies_deg(d: f32) -> f32 { d * (std.f32.PI / 180.0f32) }
+
+priv fn ies_near(a: f32, b: f32, eps: f32) -> bool { std.f32.abs(a - b) <= eps }
+
+priv fn ies_expect_err(text: str) -> bool {
+    try { let _ = IesProfile.parse(text)?; false } catch { Error { kind, .. } => kind is .Io }
+}
+
+test "bloodshot.ies: parses LM-63 axial downlight, TILT=INCLUDE, multipliers and rejects above-horizon" {
+    let axial = "IESNA:LM-63-2002\n[MANUFAC] TestCo\nTILT=NONE\n1 1000 2.0 3 1 1 2 0.1 0.1 0.0\n0.5 1.0 10.0\n0 45 90\n0\n100 60 0\n"
+    let p = IesProfile.parse(axial)?
+    assert p.vertical_angles.len() == 3 && p.horizontal_angles.len() == 1 && p.candela.len() == 3
+    // Scale = 2.0 * 0.5 * 1.0 = 1.0
+    assert ies_near(p.max_candela, 100.0, 0.001)
+    assert ies_near(p.sample(ies_deg(0.0), ies_deg(0.0)), 100.0, 0.001)
+    assert ies_near(p.sample(ies_deg(22.5), ies_deg(137.0)), 80.0, 0.01)
+    assert ies_near(p.sample(ies_deg(45.0), ies_deg(-45.0)), 60.0, 0.001)
+    assert ies_near(p.sample(ies_deg(90.0), ies_deg(270.0)), 0.0, 0.001)
+    // Above the tabulated 90-degree horizon emits strictly zero.
+    assert p.sample(ies_deg(120.0), ies_deg(0.0)) == 0.0
+    assert p.sample(std.f32.NAN, 0.0) == 0.0
+
+    let with_tilt = "ANSI/IES LM-63-19\nTILT=INCLUDE\n1\n2\n0 90\n1.0 0.9\n1 -1 1.5 2 1 1 1 0 0 0\n1.0 1.0 12\n0 90\n0\n200, 100\n"
+    let pt = IesProfile.parse(with_tilt)?
+    assert ies_near(pt.max_candela, 300.0, 0.001)
+    assert ies_near(pt.sample(ies_deg(45.0), 0.0), 225.0, 0.01)
+}
+
+test "bloodshot.ies: bilinear symmetry across quadrant, bilateral, and full asymmetric profiles" {
+    // Quadrant symmetric (0..90): mirrors across 90, 180, 270.
+    let quad = "IESNA:LM-63-1995\nTILT=NONE\n1 1000 1 2 2 1 2 0 0 0 1 1 10\n0 90\n0 90\n100 100\n100 20\n"
+    let pq = IesProfile.parse(quad)?
+    assert ies_near(pq.sample(ies_deg(90.0), ies_deg(30.0)), pq.sample(ies_deg(90.0), ies_deg(150.0)), 0.01)
+    assert ies_near(pq.sample(ies_deg(90.0), ies_deg(30.0)), pq.sample(ies_deg(90.0), ies_deg(210.0)), 0.01)
+    assert ies_near(pq.sample(ies_deg(90.0), ies_deg(30.0)), pq.sample(ies_deg(90.0), ies_deg(330.0)), 0.01)
+    assert ies_near(pq.sample(ies_deg(45.0), ies_deg(45.0)), 80.0, 0.01)
+
+    // Bilateral symmetric (0..180): mirrors phi -> 360 - phi.
+    let bi = "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 2 3 1 2 0 0 0 1 1 10\n0 90\n0 90 180\n100 100\n100 50\n100 10\n"
+    let pb = IesProfile.parse(bi)?
+    assert ies_near(pb.sample(ies_deg(90.0), ies_deg(135.0)), 30.0, 0.01)
+    assert ies_near(pb.sample(ies_deg(90.0), ies_deg(225.0)), 30.0, 0.01)
+    assert ies_near(pb.sample(ies_deg(90.0), ies_deg(45.0)), 75.0, 0.01)
+    assert ies_near(pb.sample(ies_deg(90.0), ies_deg(315.0)), 75.0, 0.01)
+
+    // Full asymmetric (0, 90, 180, 270 — open seam wraps 270..360 back to 0).
+    let full = "ANSI/IES LM-63-19\nTILT=NONE\n1 1000 1 2 4 1 2 0 0 0 1 1 10\n0 90\n0 90 180 270\n100 80\n100 40\n100 20\n100 0\n"
+    let pf = IesProfile.parse(full)?
+    assert ies_near(pf.sample(ies_deg(90.0), ies_deg(0.0)), 80.0, 0.01)
+    assert ies_near(pf.sample(ies_deg(90.0), ies_deg(180.0)), 20.0, 0.01)
+    assert ies_near(pf.sample(ies_deg(90.0), ies_deg(270.0)), 0.0, 0.01)
+    assert ies_near(pf.sample(ies_deg(90.0), ies_deg(315.0)), 40.0, 0.01)
+    assert ies_near(pf.sample(ies_deg(90.0), ies_deg(360.0)), 80.0, 0.01)
+}
+
+test "bloodshot.ies: to_map bakes normalized RGBA16F LUT and rejects malformed inputs" {
+    let ies = "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 3 1 1 2 0 0 0 1 1 10\n0 90 180\n0\n200 100 0\n"
+    let p = IesProfile.parse(ies)?
+    let g = Geometry3D {}
+    let m = p.to_map(mut g, 8u32, 4u32)?
+    assert m.index == 1u32 && (m.wrap_u is .Repeat) && (m.wrap_v is .Clamp)
+    // Header is 2 words (width | MAP_HDR16_BIT, height), followed by 8*4*2 = 64 packed f16 words.
+    assert g.maps.len() == 66u64 && (g.maps[0] & MAP_HDR16_BIT) == MAP_HDR16_BIT && g.maps[1] == 4u32
+    // Nadir row (y=0) must be strictly brighter than zenith row (y=3).
+    let nadir_h = g.maps[2] & 0xFFFFu32
+    let zenith_h = g.maps[2 + 3 * 8 * 2] & 0xFFFFu32
+    assert nadir_h > zenith_h && nadir_h <= 0x3C00u32
+    let bad_dim = try { let _ = p.to_map(mut g, 0u32, 4u32)?; false } catch { Error { kind, .. } => kind is .Io }
+    assert bad_dim
+
+    assert ies_expect_err("")
+    assert ies_expect_err("IESNA:LM-63-2002\n[TEST] no tilt\n")
+    assert ies_expect_err("IESNA:LM-63-2002\nTILT=external.tlt\n")
+    assert ies_expect_err("IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 0 1 1 2 0 0 0 1 1 10\n")
+    assert ies_expect_err("IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 2 1 1 2 0 0 0 1 1 10\n45 0\n0\n10 10\n")
+    assert ies_expect_err("IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 2 1 1 2 0 0 0 1 1 10\n0 90\n0\n10 -5\n")
+    assert ies_expect_err("IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 2 1 1 2 0 0 0 1 1 10\n0 90\n0\n10 NaN\n")
+    assert ies_expect_err("IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 2 1 1 2 0 0 0 1 1 10\n0 90\n0\n10\n")
+}

@@ -1,0 +1,358 @@
+/// Argument parsing, delivery-rate calculation, and preflight checks for project render.
+namespace bloodshot
+
+pub struct ProjCrArgs {
+    pub path: str
+    pub out: str
+    pub at: Option<str>
+    pub base: Option<str>
+    pub engine: str
+    pub progress: bool
+    pub quality: Option<i64>
+    pub transparent: bool
+    pub proof_bg: Option<i64>
+    pub hash: bool
+    pub replace: bool
+    pub start: str
+    pub end_arg: Option<str>
+    pub no_audio: bool
+    pub draft: bool
+    pub frame_hashes: bool
+    pub keyframes: Option<i64>
+    pub video_mbps: Option<str>
+    pub max_bytes: Option<i64>
+    pub audio_kbps: Option<i64>
+    pub codec: Option<str>
+}
+
+priv fn proj_cr_engine_ok(s: str) -> bool {
+    s == "auto" || s == "metal" || s == "vulkan" || s == "ffmpeg" || s == "linear"
+}
+
+priv fn proj_cr_codec_ok(s: str) -> bool {
+    proj_slice_has(["h264", "hevc", "prores", "exr", "h264_vaapi", "hevc_vaapi",
+        "h264_nvenc", "hevc_nvenc", "h264_mf", "hevc_mf", "h264_videotoolbox", "hevc_videotoolbox"], s)
+}
+
+priv fn proj_cr_windows_codec(s: str) -> bool {
+    s == "h264_nvenc" || s == "hevc_nvenc" || s == "h264_mf" || s == "hevc_mf"
+}
+
+/// Exact `proof_color`: `#RRGGBB` to an integer.
+priv fn proj_cr_parse_proof_color(text: str) -> Option<i64> {
+    if text.len() != 7 || text.byte(0) != '#' { return .None }
+    let v: i64 = 0
+    for i in 1..7u64 {
+        let b = text.byte(i)
+        let d: i64 = 0
+        if b >= '0' && b <= '9' { d = (b - '0').to_i64() }
+        else if b >= 'a' && b <= 'f' { d = (b - 'a').to_i64() + 10 }
+        else if b >= 'A' && b <= 'F' { d = (b - 'A').to_i64() + 10 }
+        else { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+priv fn proj_cr_hex6(v: i64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    let u = v.to_u32()
+    let shifts: [u32; 6] = [20u32, 16u32, 12u32, 8u32, 4u32, 0u32]
+    for i in 0..6u64 { out.push_byte(digits.byte(((u >> shifts[i]) & 0xFu32).to_u64())) }
+    out.to_str() ?? "#000000"
+}
+
+/// `preview.signatures`: stat identity plus size and nanosecond mtimes.
+priv fn proj_cr_signatures(paths: [str]) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Option<std.sys.Stat>)> = []
+    for i in 0..paths.len() {
+        out.push((paths[i].clone(), proj_sv_stat_follow(paths[i].clone())))
+    }
+    out
+}
+
+priv fn proj_cr_sig_eq(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi && a.len == b.len
+        && a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns
+}
+
+priv fn proj_cr_signatures_same(paths: [str], before: [(str, Option<std.sys.Stat>)]) -> bool
+    needs { std.sys.Fs } {
+    let after = proj_cr_signatures(paths)
+    if after.len() != before.len() { return false }
+    for i in 0..after.len() {
+        if after[i].0 != before[i].0 { return false }
+        if before[i].1 is .Some(xa) {
+            if after[i].1 is .Some(xb) {
+                if !proj_cr_sig_eq(xa, xb) { return false }
+            } else { return false }
+        } else if after[i].1 is .Some(_) { return false }
+    }
+    true
+}
+
+/// `cli.destination` pre-check: refuse symlinks, protected inputs, and existing outputs.
+priv fn proj_cr_destination_check(out: str, replace: bool, protected: [str])
+    needs { std.sys.Fs } fails { ProjError } {
+    let resolved_out = std.sys.Fs.resolve(out) ?? out.clone()
+    let hit = proj_sv_is_symlink(out)
+    if !hit {
+        for i in 0..protected.len() {
+            if resolved_out == protected[i] { hit = true; break }
+        }
+    }
+    if !hit && proj_sv_stat_follow(out).is_some() {
+        for i in 0..protected.len() {
+            if proj_sv_samefile(out, protected[i]) { hit = true; break }
+        }
+    }
+    if hit {
+        fail proj_problem("protected_output", "out", "refusing to replace an input or symlink: $out")
+    }
+    if !replace && proj_sv_stat_follow(out).is_some() {
+        fail proj_problem("exists", "out", "use another output or pass --replace explicitly")
+    }
+}
+
+/// `cli._check_artwork`: apply the plan, validate, check text layout, and preflight Metal.
+priv fn proj_cr_check_artwork(doc: PJson, path: str, plan: PJson, staged: Option<(str, str)>) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host, TextHost } fails { ProjError } {
+    let ops_v = pjson_get(plan, "ops") ?? PJson.Null
+    let edited = try {
+        proj_ops_apply(pjson_clone(doc), ops_v, false)?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message.clone()) }
+            fail proj_problem("edit_failed", "ops", message.clone())
+        }
+    }
+    if staged is .Some(pair) {
+        let media = pjson_get(edited, "media") ?? PJson.Null
+        let entries = pjson_obj_entries(media)
+        let existing = pjson_get(media, pair.0) ?? PJson.Null
+        let new_val = if pjson_is_obj(existing) {
+            pjson_with_field(existing, "path", PJson.Str(pair.1.clone()))
+        } else {
+            PJson.Str(pair.1.clone())
+        }
+        pjson_obj_set(mut entries, pair.0, move new_val)
+        edited = pjson_with_field(edited, "media", PJson.Obj(move entries))
+    }
+    let base = proj_sv_parent(path)
+    let val = proj_validate_doc(pjson_clone(edited), base, false)?
+    proj_typo_validate_layout(pjson_clone(edited), val.media.view_of(), val.children.view_of())?
+    let preflight = proj_metal_preflight_pins(pjson_clone(edited), val.media.view_of(),
+        val.children.view_of(), val.pins, false)?
+    pjson_with_field(plan, "preflight", move preflight)
+}
+
+/// Exact `cli.delivery_rate` for `--video-mbps` or `--max-bytes`.
+priv fn proj_cr_mbps_ok(text: str) -> bool {
+    let n = text.len()
+    if n == 0 { return false }
+    let dot: Option<u64> = .None
+    for i in 0..n {
+        let b = text.byte(i)
+        if b == '.' {
+            if dot.is_some() { return false }
+            dot = .Some(i)
+        } else if b < '0' || b > '9' { return false }
+    }
+    if dot is .Some(d) {
+        if d < 1 || d > 3 { return false }
+        let frac = n - d - 1
+        return frac >= 1 && frac <= 3
+    }
+    return n >= 1 && n <= 3
+}
+
+priv fn proj_cr_mbps_kbps(text: str) -> i64 {
+    let dot = text.find_byte_in(0, text.len(), '.')
+    let has_dot = dot < text.len()
+    let int_part = if has_dot { text[0..dot].clone() } else { text.clone() }
+    let whole: i64 = 0
+    for i in 0..int_part.len() {
+        whole = whole * 10 + (int_part.byte(i) - '0').to_i64()
+    }
+    let frac: i64 = 0
+    if has_dot {
+        let f = text[dot + 1..text.len()]
+        let raw: i64 = 0
+        for i in 0..f.len() { raw = raw * 10 + (f.byte(i) - '0').to_i64() }
+        let scale: i64 = if f.len() == 1 { 100 } else if f.len() == 2 { 10 } else { 1 }
+        frac = raw * scale
+    }
+    whole * 1000 + frac
+}
+
+priv fn proj_cr_delivery_rate(video_mbps: Option<str>, max_bytes: Option<i64>,
+    duration: Rational, audio: bool) -> i64 fails { ProjError } {
+    if video_mbps is .Some(text) {
+        proj_require(proj_cr_mbps_ok(text), "video-mbps",
+            "use decimal Mbps with at most three fractional digits, e.g. 36 or 8.25")?
+        let kbps = proj_cr_mbps_kbps(text)
+        proj_require(kbps >= 100 && kbps <= 500000, "video-mbps", "expected 0.1..500 Mbps")?
+        return kbps
+    }
+    let .Some(mb) = max_bytes else { fail proj_failed("delivery budget is missing") }
+    let budget = (proj_dlv_floor_div(mb * 95, 100) - 65536) * 8
+    let dur_ms = try { rat_mul(duration, rat_from_i64(1000))? } catch {
+        RationalError { .. } => fail proj_failed("delivery duration overflow")
+    }
+    let quot = try { rat_div(rat_from_i64(budget), dur_ms)? } catch {
+        RationalError { .. } => fail proj_failed("delivery duration overflow")
+    }
+    let kbps = rat_floor(quot) - (if audio { 256 } else { 0 })
+    proj_require(kbps >= 100, "max-bytes",
+        "too small for the requested range; shorten the range or raise the cap")?
+    if kbps > 500000 { return 500000 }
+    kbps
+}
+
+/// `do_render.composite`: one clip requires the native or linear compositor.
+priv fn proj_cr_clip_composites(clip: PJson, media: [ProjMediaMetadata], rate: Rational)
+    -> bool fails { ProjError } {
+    if proj_needs_metal(pjson_clone(clip))? { return true }
+    let src_id = pjson_get_str(clip, "src") ?? ""
+    let .Some(mi) = proj_media_index(media, src_id) else { return false }
+    let item = proj_media_clone(media[mi])
+    if item.is_generator || pjson_has(item.json, "generator") || item.is_comp
+        || pjson_has(item.json, "comp") || pjson_has(item.json, "take") || item.still
+        || pjson_truthy(pjson_get(item.json, "still") ?? PJson.Null) {
+        return true
+    }
+    let alpha = pjson_truthy(pjson_get(item.json, "alpha_capable") ?? PJson.Null)
+    if alpha && pjson_get_bool(clip, "video", true) { return true }
+    proj_pic_partial_tail(pjson_clone(clip), proj_media_clone(media[mi]), rate)?
+}
+
+priv fn proj_cr_has_baku(media: [ProjMediaMetadata]) -> bool {
+    for i in 0..media.len() {
+        if pjson_has(media[i].json, "baku") { return true }
+    }
+    false
+}
+
+priv fn proj_cr_proof_pj(bg: Option<i64>) -> Option<PJson> {
+    if bg is .Some(v) { return .Some(PJson.Int(v)) }
+    .None
+}
+
+priv fn proj_cr_parse_args(args: [str]) -> ProjCrArgs fails { ProjError } {
+    let verb = args[0]
+    let pos: Vec<str> = []
+    let out_s: Option<str> = .None
+    let at: Option<str> = .None
+    let base: Option<str> = .None
+    let engine = "auto"
+    let progress = false
+    let quality: Option<i64> = .None
+    let transparent = false
+    let proof_bg: Option<i64> = .None
+    let hash = false
+    let replace = false
+    let start = "0"
+    let end_arg: Option<str> = .None
+    let no_audio = false
+    let draft = false
+    let frame_hashes = false
+    let keyframes: Option<i64> = .None
+    let video_mbps: Option<str> = .None
+    let max_bytes: Option<i64> = .None
+    let audio_kbps: Option<i64> = .None
+    let codec: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { i += 1; continue }
+        else if a == "--" {
+            i += 1
+            while i < args.len() { pos.push(args[i].clone()); i += 1 }
+            break
+        }
+        else if a == "--transparent" { transparent = true }
+        else if a == "--proof-bg" || a.starts_with("--proof-bg=") {
+            let raw = proj_take_flag_val(args, mut i, "--proof-bg")?
+            let .Some(v) = proj_cr_parse_proof_color(raw) else {
+                fail proj_problem("usage", "command", "argument --proof-bg: expected #RRGGBB; see bloodshot project --help")
+            }
+            proof_bg = .Some(v)
+        }
+        else if a == "--base" || a.starts_with("--base=") { base = .Some(proj_take_flag_val(args, mut i, "--base")?) }
+        else if a == "--hash" { hash = true }
+        else if a == "--replace" { replace = true }
+        else if a == "--progress" { progress = true }
+        else if a == "-o" { out_s = .Some(proj_take_flag_val(args, mut i, "-o")?) }
+        else if a == "--out" || a.starts_with("--out=") { out_s = .Some(proj_take_flag_val(args, mut i, "--out")?) }
+        else if a == "--engine" || a.starts_with("--engine=") {
+            let raw = proj_take_flag_val(args, mut i, "--engine")?
+            if !proj_cr_engine_ok(raw) { fail proj_delegate("invalid --engine $raw") }
+            engine = raw
+        }
+        else if a == "--quality" || a.starts_with("--quality=") {
+            let raw = proj_take_flag_val(args, mut i, "--quality")?
+            let q = proj_parse_i64_arg(raw, "--quality")?
+            if q < 0 || q > 51 { fail proj_delegate("invalid --quality $raw") }
+            quality = .Some(q)
+        }
+        else if a == "--at" || a.starts_with("--at=") {
+            if verb != "still" { fail proj_delegate("flag $a") }
+            at = .Some(proj_take_flag_val(args, mut i, "--at")?)
+        }
+        else if a == "--from" || a.starts_with("--from=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            start = proj_take_flag_val(args, mut i, "--from")?
+        }
+        else if a == "--to" || a.starts_with("--to=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            end_arg = .Some(proj_take_flag_val(args, mut i, "--to")?)
+        }
+        else if a == "--no-audio" { if verb != "render" { fail proj_delegate("flag $a") }; no_audio = true }
+        else if a == "--draft" { if verb != "render" { fail proj_delegate("flag $a") }; draft = true }
+        else if a == "--frame-hashes" { if verb != "render" { fail proj_delegate("flag $a") }; frame_hashes = true }
+        else if a == "--keyframes" || a.starts_with("--keyframes=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            let raw = proj_take_flag_val(args, mut i, "--keyframes")?
+            keyframes = .Some(proj_parse_i64_arg(raw, "--keyframes")?)
+        }
+        else if a == "--video-mbps" || a.starts_with("--video-mbps=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            video_mbps = .Some(proj_take_flag_val(args, mut i, "--video-mbps")?)
+        }
+        else if a == "--max-bytes" || a.starts_with("--max-bytes=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            let raw = proj_take_flag_val(args, mut i, "--max-bytes")?
+            max_bytes = .Some(proj_parse_i64_arg(raw, "--max-bytes")?)
+        }
+        else if a == "--audio-kbps" || a.starts_with("--audio-kbps=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            let raw = proj_take_flag_val(args, mut i, "--audio-kbps")?
+            let kb = proj_parse_i64_arg(raw, "--audio-kbps")?
+            if kb != 96 && kb != 128 && kb != 256 { fail proj_delegate("invalid --audio-kbps $raw") }
+            audio_kbps = .Some(kb)
+        }
+        else if a == "--codec" || a.starts_with("--codec=") {
+            if verb != "render" { fail proj_delegate("flag $a") }
+            let raw = proj_take_flag_val(args, mut i, "--codec")?
+            if !proj_cr_codec_ok(raw) { fail proj_delegate("invalid --codec $raw") }
+            codec = .Some(raw)
+        }
+        else if a.starts_with("-") { fail proj_delegate("flag $a") }
+        else { pos.push(a.clone()) }
+        i += 1
+    }
+    if pos.len() != 1 { fail proj_delegate("$verb project") }
+    let .Some(out) = out_s else { fail proj_delegate("$verb missing --out") }
+    if proof_bg.is_some() && transparent { fail proj_delegate("--proof-bg cannot be used with --transparent") }
+    if video_mbps.is_some() && max_bytes.is_some() { fail proj_delegate("--video-mbps cannot be used with --max-bytes") }
+    ProjCrArgs {
+        path: pos[0].clone(), out: out.clone(), at: at, base: base,
+        engine: engine.clone(), progress: progress, quality: quality, transparent: transparent,
+        proof_bg: proof_bg, hash: hash, replace: replace, start: start.clone(),
+        end_arg: end_arg, no_audio: no_audio, draft: draft, frame_hashes: frame_hashes,
+        keyframes: keyframes, video_mbps: video_mbps, max_bytes: max_bytes,
+        audio_kbps: audio_kbps, codec: codec,
+    }
+}

@@ -1,0 +1,173 @@
+/// bloodshot frames: select presentation frames from an encoded movie, inspect
+/// their actual AAC samples and publish one PNG. No film project or GPU required.
+namespace frames
+
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(positional: true, help: "Local constant-rate SDR H.264 MP4/MOV")
+    pub input: str
+    @cli.Command(conflicts: "around", help: "Zero-based frame (f180) for a full-size still, or comma list (0,180,359) for a sheet")
+    pub at: Option<str>
+    @cli.Command(help: "Center a labeled sheet on this frame (f180)")
+    pub around: Option<str>
+    @cli.Command(require: "around", help: "Radius in frames (default 4, max 3600)")
+    pub span: Option<u64>
+    @cli.Command(require: "around", help: "Sample outwards from the center every N frames (default 1)")
+    pub step: Option<u64>
+    @cli.Command(help: "Skip AAC decoding and omit peaks")
+    pub no_audio: bool
+    @cli.Command(help: "Destination PNG")
+    pub out: str
+    @cli.Command(help: "Report frame indices, source times and linear sample peaks as JSON")
+    pub json: bool
+}
+
+pub struct Error { pub message: str }
+
+pub struct Selection {
+    pub indices: Vec<u64>
+    pub center: Option<u64> = .None
+    pub span: u64 = 0
+    pub step: Option<u64> = .None
+}
+
+pub fn frame_number(text: str) -> u64 fails { Error } {
+    let prefix = if text.starts_with("f") || text.starts_with("F") { 1u64 } else { 0u64 }
+    if text.len() <= prefix || text.len() - prefix > 9 || !std.text.is_ascii_digit(text.byte(prefix)) {
+        fail Error { message: "expected a zero-based frame number such as f180 or 180" }
+    }
+    let n = std.text.parse_u64(text[prefix..text.len()]) ?? std.u64.MAX
+    if n == std.u64.MAX { fail Error { message: "invalid frame number: $text" } }
+    n
+}
+
+pub fn select_frames(opts: Options, count: u64) -> Selection fails { Error } {
+    let indices: Vec<u64> = []
+    if opts.at is .Some(list) {
+        let items = list.split(",")
+        if items.len() > 121 { fail Error { message: "at most 121 frames per sheet" } }
+        for item in items {
+            let n = frame_number(item)?
+            if n >= count { fail Error { message: "f$n is outside the movie ($count frames)" } }
+            indices.push(n)
+        }
+        return Selection { indices: move indices }
+    }
+    let .Some(raw) = opts.around else { fail Error { message: "choose --at or --around" } }
+    let center = frame_number(raw)?
+    if center >= count { fail Error { message: "f$center is outside the movie ($count frames)" } }
+    let span = opts.span.unwrap_or(4)
+    let step = opts.step.unwrap_or(1)
+    if step == 0 || step > 3600 || span > 3600 || span / step > 60 {
+        fail Error { message: "use --span 0..3600, --step 1..3600 and at most 60 samples per side" }
+    }
+    // Clip the two sides independently, keeping the center on the sample grid.
+    let lead = if center < span { center } else { span }
+    let n = center - (lead / step) * step
+    while n < count && n <= center + span {
+        indices.push(n)
+        n += step
+    }
+    Selection { indices: move indices, center: .Some(center), span, step: opts.step }
+}
+
+pub fn report(opts: Options, source: Source, plan: Selection, tiles: Grid, frames: Vec<Frame>) -> str {
+    if !opts.json {
+        let text = ""
+        for f in frames {
+            text.push("f${f.index}  ${std.text.fmt_f64_fixed(f.time_s, 6)}s")
+            if source.rate != 0 { text.push("  peak=${std.text.fmt_f64_fixed(f.peak, 6)}") }
+            text.push("\n")
+        }
+        text.push("frames: wrote ${opts.out}\n")
+        return text
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("out", opts.out)
+    if plan.center is .Some(center) {
+        w.field_u64("around", center)
+        w.field_u64("span", plan.span)
+    }
+    w.key("frames")
+    w.begin_array()
+    for i in 0..frames.len() {
+        let f = frames[i]
+        w.begin_object()
+        w.field_u64("index", f.index)
+        w.field_f64("time_s", f.time_s)
+        w.field_f64("end_s", f.end_s)
+        if source.rate != 0 { w.field_f64("peak", f.peak) }
+        if plan.center is .None {
+            w.key("tile")
+            w.begin_array()
+            w.u64(tiles.x(i))
+            w.u64(tiles.y(i))
+            w.u64(tiles.w)
+            w.u64(tiles.h)
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if plan.step is .Some(step) { w.field_u64("step", step) }
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+pub fn movie_path(opts: Options) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(opts.input)?
+    let input = std.sys.Fs.stat(path)?
+    if !(input.kind is .File) { fail Error { message: "expected a local movie file" } }
+    let ext = std.path.extension(opts.out) ?? ""
+    if opts.out.ends_with("/") || !std.text.eq_ignore_ascii_case(ext, "png") {
+        fail Error { message: "expected a .png output path" }
+    }
+    if std.sys.Fs.exists(opts.out)? {
+        let output = std.sys.Fs.lstat(opts.out)?
+        if !(output.kind is .File) { fail Error { message: "expected a regular PNG output, not a symlink or directory" } }
+        if input.file_id() == output.file_id() { fail Error { message: "output must differ from input" } }
+    }
+    path
+}
+
+pub fn extract(opts: Options) -> str needs { Movie, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    let path = movie_path(opts)?
+    let meta: [u64; 8] = [0; 8]
+    let id = Movie.open(path, if opts.no_audio { 0 } else { 1 }, mut meta)
+    if id == 0 { fail native_problem() }
+    defer Movie.close(id)
+    let source = Source {
+        width: meta[0], height: meta[1], count: meta[2], origin: meta[3],
+        step: meta[4], clock: meta[5], rate: meta[6], channels: meta[7],
+    }
+    let plan = select_frames(opts, source.count)?
+    let tiles = grid(source, plan)?
+    let frames = inspect(id, source, plan)?
+    let font = std.sys.Env.var("BLOODSHOT_FRAMES_FONT").unwrap_or("assets/fonts/ibm-plex-mono-400.ttf")
+    let png = compose(id, source, plan, tiles, frames, font)?
+    let parent = std.path.parent(opts.out) ?? ""
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(opts.out, png.view_of())?
+    report(opts, source, plan, tiles, frames)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Movie } {
+        let opts = try { cli.try_parse_env_as<Options>("bloodshot frames", "")? } catch {
+            usage => return cli.report(usage),
+        }
+        let text = try { extract(opts)? } catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("bloodshot frames: $message")
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bloodshot frames: $path: $kind")
+                return 1u8
+            },
+        }
+        try { std.sys.Stdio.write_out(text)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    }
+}

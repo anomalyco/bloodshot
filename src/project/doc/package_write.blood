@@ -1,0 +1,456 @@
+/// Write half of `package`: collect an editable cut and its dependencies into a new folder,
+/// covering planning, sealing, and atomic rename.
+namespace bloodshot
+
+priv const PROJ_PKG_DEFAULT_BYTES: i64 = 1 << 30
+priv const PROJ_PKG_FORMATS: str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mp3,wav,aiff,flac,aac,ogg,caf"
+
+pub struct ProjPkgLink { pub owner: str, pub role: str, pub key: str, pub path: str }
+pub struct ProjPkgLocal { pub owner: str, pub role: str, pub key: str, pub path: str }
+pub struct ProjPkgStamp { pub path: str, pub stat: ProjOsStat }
+pub struct ProjPkgAsset {
+    pub sha: str,
+    pub path: str,
+    pub bytes: i64,
+    pub postscript: Option<str>,
+    pub is_bytes: bool,
+    pub src_path: str,
+    pub data: Vec<u8>,
+}
+pub struct ProjPkgFile { pub name: str, pub sha: str, pub is_bytes: bool, pub src_path: str, pub data: Vec<u8> }
+pub struct ProjPkgMeta { pub name: str, pub data: Vec<u8> }
+pub struct ProjPkgSealed { pub rel: str, pub stat: ProjOsStat }
+
+priv fn proj_pkg_sort_strs(items: [str]) -> Vec<str> {
+    let idx: Vec<u64> = []
+    for i in 0..items.len() { idx.push(i) }
+    idx.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(items[a], items[b]) })
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0..idx.len() { out.push(items[idx[i]].clone()) }
+    out
+}
+priv fn proj_pkg_unique_sorted(items: [str]) -> Vec<str> {
+    let sorted = proj_pkg_sort_strs(items); let out: Vec<str> = []
+    for i in 0..sorted.len() { if i == 0u64 || sorted[i] != sorted[i - 1u64] { out.push(sorted[i].clone()) } }
+    out
+}
+
+priv fn proj_pkg_asset_index(assets: [ProjPkgAsset], sha: str) -> i64 {
+    for i in 0..assets.len() { if assets[i].sha == sha { return i.to_i64() } }
+    -1i64
+}
+
+priv fn proj_pkg_stamp_get(stamps: [ProjPkgStamp], path: str) -> ProjOsStat fails { ProjError } {
+    for i in 0..stamps.len() { if stamps[i].path == path { return stamps[i].stat } }
+    fail proj_failed("missing input stamp: $path")
+}
+
+priv fn proj_pkg_stats(stamps: [ProjPkgStamp]) -> Vec<ProjOsStat> {
+    let out = Vec.with_capacity<ProjOsStat>(stamps.len())
+    for i in 0..stamps.len() { out.push(stamps[i].stat) }
+    out
+}
+priv fn proj_pkg_local_get(local: [ProjPkgLocal], owner: str, role: str, key: str) -> str {
+    for i in 0..local.len() {
+        if local[i].owner == owner && local[i].role == role && local[i].key == key { return local[i].path.clone() }
+    }
+    ""
+}
+
+priv fn proj_pkg_local_set(mut local: Vec<ProjPkgLocal>, move item: ProjPkgLocal) {
+    for i in 0..local.len() {
+        if local[i].owner == item.owner && local[i].role == item.role && local[i].key == item.key {
+            local[i].path = item.path.clone(); return
+        }
+    }
+    local.push(move item)
+}
+
+priv fn proj_pkg_json_bytes(v: PJson) -> Vec<u8> fails { ProjError } {
+    let text = proj_json_pretty(v)?
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte('\n')
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn proj_pkg_child_pins(child_path: str, child_doc: PJson) -> Map<str, PJson> needs { std.sys.Fs } {
+    let out = Map.new<str, PJson>()
+    let base = proj_sv_parent(child_path)
+    if pjson_get(child_doc, "clips") is .Some(cv) {
+        if cv is .Arr(clips) {
+            for i in 0..clips.len() {
+                if pjson_get(clips[i], "pin") is .Some(pin) {
+                    if pjson_truthy(pjson_clone(pin)) {
+                        let cid = pjson_get_str(clips[i], "id") ?? ""
+                        let raw = pjson_get_str(pin, "path") ?? ""
+                        let joined = if std.path.is_abs_in(std.path.host_flavor(), raw) { raw.clone() } else {
+                            proj_fld_join(base, raw)
+                        }
+                        let resolved = std.sys.Fs.resolve(joined) ?? joined.clone()
+                        let e: Vec<PJsonEntry> = []
+                        pjson_obj_push(mut e, "path", PJson.Str(resolved.clone()))
+                        let _ = out.insert(cid.clone(), PJson.Obj(move e))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn proj_pkg_refs_level(media: [ProjMediaMetadata], pins: Map<str, PJson>, children: [ProjChildComp],
+                            owner: str, mut links: Vec<ProjPkgLink>) -> (Vec<str>, Set<str>)
+    needs { std.sys.Fs } fails { ProjError } {
+    let link_start = links.len()
+    let manifests: Vec<str> = []
+    let deps = Set.new<str>()
+    let pkeys = pins.keys()
+    for i in 0..pkeys.len() {
+        let pv = pins.lookup(pkeys[i].clone()) ?? PJson.Null
+        if pjson_get_str(pv, "path") is .Some(p) {
+            let _ = deps.insert(p.clone())
+            links.push(ProjPkgLink { owner: owner.clone(), role: "pin", key: pkeys[i].clone(), path: p })
+        }
+    }
+    for mi in 0..media.len() {
+        let key = media[mi].id.clone()
+        let j = pjson_clone(media[mi].json)
+        proj_require(!pjson_has(j, "take"), "media.$key", "render the procedural take to footage before packaging")?
+        proj_require(!pjson_has(j, "baku"), "media.$key", "bake live Baku sources before packaging")?
+        if pjson_get_str(j, "path") is .Some(mp) { let _ = deps.insert(mp.clone()) }
+        if pjson_get(j, "font") is .Some(fv) {
+            if pjson_get_str(fv, "path") is .Some(fp) { let _ = deps.insert(fp.clone()) }
+        }
+        if pjson_has(j, "comp") {
+            let cpath = pjson_get_str(j, "comp") ?? ""
+            links.push(ProjPkgLink { owner: owner.clone(), role: "comp", key: key.clone(), path: cpath.clone() })
+            let _ = deps.insert(cpath.clone())
+            if proj_find_child_comp(children, cpath) is .Some(ci) {
+                let cpins = proj_pkg_child_pins(children[ci].path.clone(), pjson_clone(children[ci].doc))
+                let (_, cdeps) = proj_pkg_refs_level(children[ci].media.view_of(), cpins, children, key, mut links)?
+                let citems = cdeps.items()
+                for di in 0..citems.len() { let _ = deps.insert(citems[di].clone()) }
+            }
+        } else if proj_is_exr_sequence(j) {
+            let paths = proj_exr_all_paths(j)
+            for pi in 0..paths.len() {
+                let fkey = "$key[$pi]"
+                links.push(ProjPkgLink { owner: owner.clone(), role: "frame", key: fkey, path: paths[pi].clone() })
+                let _ = deps.insert(paths[pi].clone())
+            }
+            if pjson_get_str(j, "camera") is .Some(cam) {
+                if cam.len() > 0u64 {
+                    links.push(ProjPkgLink { owner: owner.clone(), role: "seq_camera", key: key.clone(), path: cam.clone() })
+                    let _ = deps.insert(cam)
+                }
+            }
+            if pjson_get_str(j, "manifest") is .Some(man) {
+                if man.len() > 0u64 {
+                    manifests.push(man.clone())
+                    let _ = deps.insert(man)
+                }
+            }
+        } else if pjson_has(j, "path") {
+            let p = pjson_get_str(j, "path") ?? ""
+            links.push(ProjPkgLink { owner: owner.clone(), role: "media", key: key.clone(), path: p })
+        } else if pjson_has(j, "font") {
+            let fv = pjson_get(j, "font") ?? PJson.Null
+            proj_require(!pjson_truthy(pjson_get(fv, "collection") ?? PJson.Null), "media.$key.font",
+                         "an installed collection member cannot be packaged; choose a standalone .ttf or .otf face")?
+            let fp = pjson_get_str(fv, "path") ?? ""
+            links.push(ProjPkgLink { owner: owner.clone(), role: "font", key: key.clone(), path: fp })
+        }
+    }
+    let have = Set.new<str>()
+    for i in link_start..links.len() { let _ = have.insert(links[i].path.clone()) }
+    for i in 0..manifests.len() { let _ = have.insert(manifests[i].clone()) }
+    let ok = have.len() == deps.len()
+    if ok {
+        let hkeys = have.items()
+        for i in 0..hkeys.len() { if !deps.contains(hkeys[i].clone()) { ok = false; break } }
+    }
+    proj_require(ok, "package", "unhandled project dependency")?
+    (manifests, deps)
+}
+
+priv fn proj_pkg_references(media: [ProjMediaMetadata], pins: Map<str, PJson>, children: [ProjChildComp])
+    -> (Vec<ProjPkgLink>, Vec<str>) needs { std.sys.Fs } fails { ProjError } {
+    let links: Vec<ProjPkgLink> = []
+    let (manifests, _) = proj_pkg_refs_level(media, pins, children, "", mut links)?
+    (links, manifests)
+}
+
+priv fn proj_pkg_media_entry(owner: str, key: str, media: [ProjMediaMetadata], children: [ProjChildComp])
+    -> Option<ProjMediaMetadata> {
+    if owner.len() == 0u64 {
+        if proj_media_index(media, key) is .Some(mi) { return .Some(proj_media_clone(media[mi])) }
+        return .None
+    }
+    if proj_media_index(media, owner) is .Some(oi) {
+        let cpath = pjson_get_str(media[oi].json, "comp") ?? ""
+        if proj_find_child_comp(children, cpath) is .Some(ci) {
+            if proj_media_index(children[ci].media.view_of(), key) is .Some(mi) {
+                return .Some(proj_media_clone(children[ci].media[mi]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn proj_pkg_suffix(link: ProjPkgLink, media: [ProjMediaMetadata],
+                        children: [ProjChildComp]) -> str needs { std.sys.Process } fails { ProjError } {
+    let role = link.role.clone()
+    let key = link.key.clone()
+    let path = link.path.clone()
+    if role == "pin" || role == "seq_camera" { return ".json" }
+    if role == "frame" { return ".exr" }
+    if role == "font" { return proj_ascii_lower(proj_sv_suffix(path)) }
+    if proj_pkg_media_entry(link.owner, key, media, children) is .Some(entry) {
+        let j = entry.json
+        if pjson_truthy(pjson_get(j, "lut_edge") ?? PJson.Null) { return ".cube" }
+        if pjson_truthy(pjson_get(j, "still") ?? PJson.Null) {
+            let codec = pjson_get_str(j, "video_codec") ?? ""
+            if codec == "png" { return ".png" }
+            if codec == "exr" { return ".exr" }
+            return ".jpg"
+        }
+    }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", PROJ_PKG_FORMATS,
+                "-show_entries", "format=format_name", "-of", "default=nw=1:nk=1", path.clone()]
+    cmd.timeout_ns = 25_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffprobe", "cannot run ffprobe"))
+        }
+    }
+    let ok = ran.status is std.sys.Exit.Code { code: 0u8 }
+    let stdout = ran.stdout.trim()
+    proj_require(ok && stdout.len() > 0u64, "media.$key", "expected a self-contained media file")?
+    let names = stdout.split(",")
+    let ext = proj_ascii_lower(proj_sv_suffix(path))
+    if ext == ".m4v" || ext == ".aif" || ext == ".mkv" || ext == ".ts" || ext == ".mpg" { return ext }
+    let bare = if ext.len() > 0u64 { ext[1..ext.len()].clone() } else { "" }
+    for i in 0..names.len() { if names[i] == bare { return ext } }
+    let first = if names.len() > 0u64 { names[0].clone() } else { "" }
+    if first == "matroska" { return ".mkv" }
+    if first == "mpegts" { return ".ts" }
+    ".$first"
+}
+
+priv fn proj_pkg_link_path(local: [ProjPkgLocal], owner: str, role: str, key: str) -> str fails { ProjError } {
+    let p = proj_pkg_local_get(local, owner, role, key)
+    if p.len() == 0u64 { fail proj_problem("invalid", "package", "unhandled project dependency") }
+    if owner.len() > 0u64 { proj_fld_basename(p) } else { p }
+}
+
+priv fn proj_pkg_sequence_spec(spec: PJson, item_json: PJson, key: str, owner: str, local: [ProjPkgLocal])
+    -> PJson fails { ProjError } {
+    let frames = pjson_get_i64(item_json, "frames") ?? 0i64
+    let files: Vec<PJson> = []
+    for i in 0..frames.to_u64() {
+        let fkey = "$key[$i]"
+        files.push(PJson.Str(proj_pkg_link_path(local, owner, "frame", fkey)?))
+    }
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "type", PJson.Str("exr_sequence"))
+    pjson_obj_push(mut e, "files", PJson.Arr(move files))
+    pjson_obj_push(mut e, "frame_origin", pjson_get(item_json, "frame_origin") ?? PJson.Int(0))
+    for nm in ["layer", "rate", "events"] {
+        if pjson_has(spec, nm) { pjson_obj_push(mut e, nm.clone(), pjson_clone(pjson_get(spec, nm) ?? PJson.Null)) }
+    }
+    if pjson_truthy(pjson_get(item_json, "camera") ?? PJson.Null) {
+        let cp = proj_pkg_link_path(local, owner, "seq_camera", key)?
+        pjson_obj_push(mut e, "camera", PJson.Str(cp))
+    }
+    PJson.Obj(move e)
+}
+
+priv fn proj_pkg_rewrite(doc: PJson, media: [ProjMediaMetadata], local: [ProjPkgLocal], owner: str)
+    -> PJson fails { ProjError } {
+    let authored_media = pjson_get(doc, "media") ?? PJson.Null
+    let media_entries = pjson_obj_entries(authored_media)
+    for mi in 0..media.len() {
+        let key = media[mi].id.clone()
+        let j = pjson_clone(media[mi].json)
+        if pjson_has(j, "comp") {
+            let path = proj_pkg_link_path(local, owner, "comp", key)?
+            let e0: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e0, "type", PJson.Str("comp"))
+            pjson_obj_push(mut e0, "path", PJson.Str(path))
+            pjson_obj_set(mut media_entries, key, PJson.Obj(move e0))
+        } else if proj_is_exr_sequence(j) {
+            let spec = pjson_clone(pjson_get(authored_media, key) ?? PJson.Null)
+            let packed = proj_pkg_sequence_spec(spec, j, key, owner, local)?
+            pjson_obj_set(mut media_entries, key, packed)
+        } else if pjson_has(j, "path") {
+            let path = proj_pkg_link_path(local, owner, "media", key)?
+            pjson_obj_set(mut media_entries, key, PJson.Str(path))
+        } else if pjson_has(j, "font") {
+            let authored = pjson_get(authored_media, key) ?? PJson.Null
+            let entries = pjson_obj_entries(authored)
+            let path = proj_pkg_link_path(local, owner, "font", key)?
+            let fv = pjson_get(j, "font") ?? PJson.Null
+            let fsha = pjson_get_str(fv, "sha256") ?? ""
+            pjson_obj_set(mut entries, "font", PJson.Str(path))
+            pjson_obj_set(mut entries, "font_sha256", PJson.Str(fsha))
+            pjson_obj_set(mut media_entries, key, PJson.Obj(move entries))
+        }
+    }
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    let new_clips: Vec<PJson> = []
+    for ci in 0..clips.len() {
+        let pin_opt = pjson_get(clips[ci], "pin")
+        if pin_opt is .Some(pin_v) {
+            if pjson_truthy(pjson_clone(pin_v)) {
+                let cid = pjson_get_str(clips[ci], "id") ?? ""
+                let ppath = proj_pkg_link_path(local, owner, "pin", cid)?
+                let newpin = pjson_with_field(pjson_clone(pin_v), "path", PJson.Str(ppath))
+                new_clips.push(pjson_with_field(pjson_clone(clips[ci]), "pin", move newpin))
+                continue
+            }
+        }
+        new_clips.push(pjson_clone(clips[ci]))
+    }
+    let entries = pjson_obj_entries(doc)
+    pjson_obj_set(mut entries, "media", PJson.Obj(move media_entries))
+    pjson_obj_set(mut entries, "clips", PJson.Arr(move new_clips))
+    PJson.Obj(move entries)
+}
+
+priv fn proj_pkg_link_order(links: [ProjPkgLink]) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..links.len() { idx.push(i) }
+    idx.sort_by(|a: u64, b: u64| -> Ordering {
+        let c = proj_str_cmp(links[a].owner, links[b].owner)
+        if !(c is Ordering.Equal) { c } else {
+            let c2 = proj_str_cmp(links[a].role, links[b].role)
+            if !(c2 is Ordering.Equal) { c2 } else { proj_str_cmp(links[a].key, links[b].key) }
+        }
+    })
+    idx
+}
+
+priv fn proj_pkg_plan(doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp],
+                      links: [ProjPkgLink], stamps: [ProjPkgStamp], base: str)
+    -> (Vec<PJsonEntry>, Vec<ProjPkgFile>, Vec<ProjPkgMeta>, Vec<ProjPkgLocal>)
+    needs { std.sys.Process, Host } fails { ProjError } {
+    let all_paths: Vec<str> = []
+    for i in 0..links.len() { all_paths.push(links[i].path.clone()) }
+    let uniq = proj_pkg_unique_sorted(all_paths.view_of())
+    let hashes = Map.new<str, str>()
+    for i in 0..uniq.len() {
+        let p = uniq[i].clone()
+        let st = proj_pkg_stamp_get(stamps, p)?
+        let sha = proj_fld_stream(p, st, -1i32, -1i32)?
+        let _ = hashes.insert(p, sha)
+    }
+    let assets: Vec<ProjPkgAsset> = []
+    let local: Vec<ProjPkgLocal> = []
+    let order = proj_pkg_link_order(links)
+    for oi in 0..order.len() {
+        let li = order[oi]
+        let owner = links[li].owner.clone()
+        let role = links[li].role.clone()
+        let key = links[li].key.clone()
+        let path = links[li].path.clone()
+        if role == "comp" { continue }
+        let sha = hashes.lookup(path.clone()) ?? ""
+        let aidx = proj_pkg_asset_index(assets.view_of(), sha)
+        if aidx < 0i64 {
+            let suffix = proj_pkg_suffix(links[li], media, children)?
+            let st = proj_pkg_stamp_get(stamps, path)?
+            assets.push(ProjPkgAsset { sha: sha.clone(), path: "assets/$sha$suffix", bytes: st.size,
+                postscript: .None, is_bytes: false, src_path: path.clone(), data: [] })
+            aidx = assets.len().to_i64() - 1i64
+        }
+        let au = aidx.to_u64()
+        if role == "font" {
+            let entry_opt = proj_pkg_media_entry(owner, key, media, children)
+            let .Some(entry) = entry_opt else { fail proj_problem("invalid", "package", "unhandled project dependency") }
+            let face = pjson_get(entry.json, "font") ?? PJson.Null
+            let fsha = pjson_get_str(face, "sha256") ?? ""
+            if sha != fsha { fail proj_problem("source_changed", "project", "input changed while packaging: $path") }
+            let ps = pjson_get_str(face, "postscript") ?? ""
+            assets[au].postscript = .Some(ps.clone())
+        }
+        proj_pkg_local_set(mut local, ProjPkgLocal { owner, role, key, path: assets[au].path.clone() })
+    }
+    for mi in 0..media.len() {
+        let j = pjson_clone(media[mi].json)
+        if !pjson_has(j, "comp") { continue }
+        let key = media[mi].id.clone()
+        let cpath = pjson_get_str(j, "comp") ?? ""
+        let hsha = hashes.lookup(cpath.clone()) ?? ""
+        let declared = pjson_get_str(j, "sha256") ?? ""
+        if hsha != declared { fail proj_problem("source_changed", "project", "input changed while packaging: $cpath") }
+        let child_opt = proj_find_child_comp(children, cpath)
+        let .Some(ci) = child_opt else { fail proj_problem("invalid", "package", "unhandled project dependency") }
+        let rewritten = proj_pkg_rewrite(pjson_clone(children[ci].doc), children[ci].media.view_of(), local.view_of(), key)?
+        let bytes = proj_pkg_json_bytes(rewritten)?
+        proj_require(bytes.len() <= PROJ_COMP_MAX_BYTES, "package", "packed child exceeds 16 MiB")?
+        let sha = proj_sha256_bytes(bytes.view_of())
+        let apath = "assets/$sha.json"
+        let aidx = proj_pkg_asset_index(assets.view_of(), sha)
+        let asset = ProjPkgAsset { sha: sha.clone(), path: apath.clone(), bytes: bytes.len().to_i64(),
+            postscript: .None, is_bytes: true, src_path: "", data: bytes }
+        if aidx >= 0i64 { assets[aidx.to_u64()] = move asset } else { assets.push(move asset) }
+        proj_pkg_local_set(mut local, ProjPkgLocal { owner: "", role: "comp", key, path: apath })
+    }
+    let packed = proj_pkg_rewrite(pjson_clone(doc), media, local.view_of(), "")?
+    let rev = proj_revision(pjson_clone(packed))?
+    let data = proj_pkg_json_bytes(packed)?
+    let project_sha = proj_sha256_bytes(data.view_of())
+    let shas: Vec<str> = []
+    for i in 0..assets.len() { shas.push(assets[i].sha.clone()) }
+    let sorted_shas = proj_pkg_sort_strs(shas.view_of())
+    let asset_rows: Vec<PJson> = []
+    for i in 0..sorted_shas.len() {
+        let ai = proj_pkg_asset_index(assets.view_of(), sorted_shas[i].clone())
+        if ai < 0i64 { continue }
+        let au = ai.to_u64()
+        let e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut e, "path", PJson.Str(assets[au].path.clone()))
+        pjson_obj_push(mut e, "bytes", PJson.Int(assets[au].bytes))
+        pjson_obj_push(mut e, "sha256", PJson.Str(assets[au].sha.clone()))
+        if assets[au].postscript.clone() is .Some(ps) { pjson_obj_push(mut e, "postscript", PJson.Str(ps.clone())) }
+        asset_rows.push(PJson.Obj(move e))
+    }
+    let manifest_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut manifest_e, "version", PJson.Int(1))
+    pjson_obj_push(mut manifest_e, "source_revision", PJson.Str(base.clone()))
+    pjson_obj_push(mut manifest_e, "revision", PJson.Str(rev.clone()))
+    pjson_obj_push(mut manifest_e, "project", PJson.Str("project.json"))
+    pjson_obj_push(mut manifest_e, "project_sha256", PJson.Str(project_sha.clone()))
+    pjson_obj_push(mut manifest_e, "assets", PJson.Arr(move asset_rows))
+    let manifest_bytes = proj_pkg_json_bytes(PJson.Obj(move manifest_e))?
+    let copied: i64 = 0
+    for i in 0..assets.len() { copied += assets[i].bytes }
+    let overhead = data.len().to_i64() + manifest_bytes.len().to_i64()
+    let referenced: i64 = 0
+    for i in 0..links.len() {
+        let st = proj_pkg_stamp_get(stamps, links[i].path.clone())?
+        referenced += st.size
+    }
+    let result: Vec<PJsonEntry> = []
+    pjson_obj_push(mut result, "source_revision", PJson.Str(base.clone()))
+    pjson_obj_push(mut result, "revision", PJson.Str(rev))
+    pjson_obj_push(mut result, "project_sha256", PJson.Str(project_sha))
+    pjson_obj_push(mut result, "references", PJson.Int(links.len().to_i64()))
+    pjson_obj_push(mut result, "sources", PJson.Int(uniq.len().to_i64()))
+    pjson_obj_push(mut result, "unique_assets", PJson.Int(assets.len().to_i64()))
+    pjson_obj_push(mut result, "referenced_bytes", PJson.Int(referenced))
+    pjson_obj_push(mut result, "asset_bytes", PJson.Int(copied))
+    pjson_obj_push(mut result, "metadata_bytes", PJson.Int(overhead))
+    pjson_obj_push(mut result, "bytes", PJson.Int(copied + overhead))
+    let metadata: Vec<ProjPkgMeta> = []
+    metadata.push(ProjPkgMeta { name: "project.json", data: data })
+    metadata.push(ProjPkgMeta { name: "manifest.json", data: manifest_bytes })
+    let files: Vec<ProjPkgFile> = []
+    for i in 0..assets.len() {
+        files.push(ProjPkgFile { name: assets[i].path.clone(), sha: assets[i].sha.clone(),
+            is_bytes: assets[i].is_bytes, src_path: assets[i].src_path.clone(), data: assets[i].data.clone() })
+    }
+    (result, files, metadata, local)
+}

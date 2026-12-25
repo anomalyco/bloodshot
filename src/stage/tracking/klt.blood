@@ -1,0 +1,168 @@
+/// Pyramidal inverse-compositional Lucas–Kanade. Each level linearises one 11x11
+/// template, then translates the other patch by bilinear resampling. A track must
+/// pass independently in both directions, including a final photometric check.
+namespace bloodshot
+
+@derive(Copy)
+priv struct KltSample { gray: f32, gx: f32, gy: f32 }
+
+/// All sites of a translated patch have the same fractional offset.
+@derive(Copy)
+priv struct KltWeights { a: f32, b: f32, c: f32, d: f32 }
+
+@inline
+priv fn klt_weights(p: TrackPoint) -> KltWeights {
+    let x = (p.x - p.x.to_u64().to_f64()).to_f32()
+    let y = (p.y - p.y.to_u64().to_f64()).to_f32()
+    KltWeights { a: (1.0 - x) * (1.0 - y), b: x * (1.0 - y), c: (1.0 - x) * y, d: x * y }
+}
+
+@inline
+priv fn klt_sample(src: [u8], w: u64, i: u64, f: KltWeights) -> f32 {
+    src[i].to_f32() * f.a + src[i + 1].to_f32() * f.b
+        + src[i + w].to_f32() * f.c + src[i + w + 1].to_f32() * f.d
+}
+
+@inline
+priv fn klt_inside(p: TrackPoint, w: u64, h: u64, radius: f64) -> bool {
+    p.x >= radius && p.y >= radius && p.x < w.to_f64() - radius - 1.0 && p.y < h.to_f64() - radius - 1.0
+}
+
+@derive(Copy)
+priv struct KltLevelSpec {
+    w: u64
+    h: u64
+    p: TrackPoint
+    guess: TrackPoint
+    step_px: u64
+}
+
+priv fn klt_level(
+    src: [u8], dst: [u8], spec: KltLevelSpec, before: TrackSupport, after: TrackSupport,
+) -> Option<TrackPoint> {
+    let w = spec.w
+    let h = spec.h
+    let p = spec.p
+    let guess = spec.guess
+    let step_px = spec.step_px
+    if !klt_inside(p, w, h, 6.0) || !before.covers(p.x.to_u64(), p.y.to_u64(), step_px, 6) { return .None }
+    let tile: [f32; 169] = [0.0; 169]
+    let base = (p.y.to_u64() - 6) * w + p.x.to_u64() - 6
+    let f = klt_weights(p)
+    for y in 0..13 {
+        for x in 0..13 { tile[y * 13 + x] = klt_sample(src, w, base + y * w + x, f) }
+    }
+
+    let patch: [KltSample; 121] = [KltSample { gray: 0.0, gx: 0.0, gy: 0.0 }; 121]
+    let xx: f32 = 0.0
+    let xy: f32 = 0.0
+    let yy: f32 = 0.0
+    let sum: f32 = 0.0
+    let sum_sq: f32 = 0.0
+    for y in 0..11 {
+        for x in 0..11 {
+            let i = (y + 1) * 13 + x + 1
+            let gx = (tile[i + 1] - tile[i - 1]) * 0.5
+            let gy = (tile[i + 13] - tile[i - 13]) * 0.5
+            patch[y * 11 + x] = KltSample { gray: tile[i], gx, gy }
+            xx += gx * gx
+            xy += gx * gy
+            yy += gy * gy
+            sum += tile[i]
+            sum_sq += tile[i] * tile[i]
+        }
+    }
+    let det = xx * yy - xy * xy
+    let trace = xx + yy
+    // det / trace is a lower bound on the smaller eigenvalue. Reject flat or
+    // aperture-ambiguous patches before solving for the displacement.
+    if det <= 60.0 * trace || det <= 0.0001 * trace * trace { return .None }
+    let q = guess
+    for step in 0..20 {
+        if !klt_inside(q, w, h, 5.0) || !after.covers(q.x.to_u64(), q.y.to_u64(), step_px, 5) { return .None }
+        let origin = (q.y.to_u64() - 5) * w + q.x.to_u64() - 5
+        let weights = klt_weights(q)
+        let bx: f32 = 0.0
+        let by: f32 = 0.0
+        let error: f32 = 0.0
+        for y in 0..11 {
+            for x in 0..11 {
+                let t = patch[y * 11 + x]
+                let r = t.gray - klt_sample(dst, w, origin + y * w + x, weights)
+                bx += r * t.gx
+                by += r * t.gy
+                error += r * r
+            }
+        }
+        let dx = (yy * bx - xy * by) / det
+        let dy = (xx * by - xy * bx) / det
+        q.x += dx.to_f64()
+        q.y += dy.to_f64()
+        let delta = dx * dx + dy * dy
+        if delta < 0.000004 || step == 19 {
+            // A good round trip alone can still match an occluder. Bound RMS
+            // relative to patch contrast with a four-code-value noise floor.
+            if delta > 0.04 || error > 0.6 * (sum_sq - sum * sum / 121.0) + 121.0 * 16.0
+                || !klt_inside(q, w, h, 5.0) || !after.covers(q.x.to_u64(), q.y.to_u64(), step_px, 5) { return .None }
+            return .Some(q)
+        }
+    }
+    .None
+}
+
+/// Coarse levels may lack support near an edge, or lose all contrast to the blur.
+/// Carry the best full-resolution prediction through them; level zero is mandatory.
+priv fn klt_follow(a: GaussianPyramid, b: GaussianPyramid, p: TrackPoint, before: TrackSupport, after: TrackSupport) -> Option<TrackPoint> {
+    let n = std.num.min<u64>(a.levels.len(), b.levels.len())
+    let q = p
+    for j in 0..n {
+        let level = n - 1 - j
+        let step = 1u64 << level
+        let scale = step.to_f64()
+        let at = TrackPoint { x: p.x / scale, y: p.y / scale }
+        let guess = TrackPoint { x: q.x / scale, y: q.y / scale }
+        let w = a.levels[level].width
+        let h = a.levels[level].height
+        let spec = KltLevelSpec { w, h, p: at, guess, step_px: step }
+        if klt_level(a.levels[level].pixels.view_of(), b.levels[level].pixels.view_of(), spec, before, after) is .Some(found) {
+            q = TrackPoint { x: found.x * scale, y: found.y * scale }
+        } else if level == 0 {
+            return .None
+        }
+    }
+    .Some(q)
+}
+
+/// Match one point in equal-sized frames. None means unsupported, ambiguous, lost
+/// or inconsistent (round-trip distance greater than `max_fb_px` in original pixels).
+@budget(max_heap_allocs: 0)
+pub fn track_point(a: GaussianPyramid, b: GaussianPyramid, p: TrackPoint, max_fb_px: f64) -> Option<TrackMatch> {
+    let all = TrackSupport.all()
+    track_point_masked(a, b, p, max_fb_px, all, all)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn track_point_masked(a: GaussianPyramid, b: GaussianPyramid, p: TrackPoint, max_fb_px: f64,
+    before: TrackSupport, after: TrackSupport) -> Option<TrackMatch> {
+    if !a.valid() || !b.valid() || a.levels[0].width != b.levels[0].width || a.levels[0].height != b.levels[0].height
+        || !(max_fb_px >= 0.0) || !std.f64.is_finite(max_fb_px) { return .None }
+    if klt_follow(a, b, p, before, after) is .Some(q) {
+        if klt_follow(b, a, q, after, before) is .Some(back) {
+            let dx = p.x - back.x
+            let dy = p.y - back.y
+            if dx * dx + dy * dy <= max_fb_px * max_fb_px { return .Some(TrackMatch { src: p, dst: q }) }
+        }
+    }
+    .None
+}
+
+test "track: KLT rejects flat, unsupported, mismatched and non-finite inputs" {
+    let a = GaussianPyramid.new(GrayImage { width: 64, height: 64, pixels: Vec.filled(4096, 32u8) }, 3)?
+    let b = GaussianPyramid.new(GrayImage { width: 1, height: 1, pixels: [0] }, 1)?
+    let centre = TrackPoint { x: 31.0, y: 31.0 }
+    assert track_point(a, a, centre, 0.75) is .None
+    assert track_point(a, b, centre, 0.75) is .None
+    assert track_point(a, a, TrackPoint { x: std.f64.NAN, y: 31.0 }, 0.75) is .None
+    assert track_point(a, a, TrackPoint { x: 3.0, y: 31.0 }, 0.75) is .None
+    assert track_point(a, a, centre, std.f64.INFINITY) is .None
+}

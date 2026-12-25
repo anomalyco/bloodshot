@@ -1,0 +1,217 @@
+/// The tracker's v1 wire format. Decode only at setup; the sampler keeps validated
+/// observations and projected keys, never JSON, decoder handles or a playback cursor.
+namespace bloodshot
+
+@derive(std.Json, Copy)
+priv struct PinRoi { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(std.Json, Copy)
+priv struct PinCenter { x: f64, y: f64 }
+
+@derive(std.Json)
+priv struct PinRecord {
+    frame: u64
+    matches: u64
+    inliers: u64
+    confidence: f64
+    status: str
+    reason: Option<str>
+    rms_px: Option<f64>
+    motion: Option<Vec<Vec<f64>>>
+    center: Option<PinCenter>
+}
+
+@derive(std.Json)
+priv struct PinDocument {
+    version: u64
+    @std.Json(rename: "from") first: u64
+    @std.Json(rename: "to") end: u64
+    reference: Option<u64> = .None
+    width: u64
+    height: u64
+    model: str
+    roi: PinRoi
+    frames: Vec<PinRecord>
+}
+
+priv fn pin_loss(code: str) -> AnchorLoss fails { Error } {
+    let reasons: [AnchorLoss; 5] = [.NoFeatures, .TooFewPoints, .Degenerate, .WeakConsensus, .OutsideFrame]
+    for r in reasons {
+        if track_loss_code(r) == code { return r }
+    }
+    fail err(ErrorKind.Io, "unknown track loss: $code")
+}
+
+priv fn pin_matrix(rows: Vec<Vec<f64>>, model: TrackModel, frame: u64) -> TrackTransform fails { Error } {
+    if rows.len() != 3 { fail err(ErrorKind.Io, "track frame $frame: expected three motion rows") }
+    for i in 0..3 {
+        if rows[i].len() != 3 { fail err(ErrorKind.Io, "track frame $frame: expected three columns") }
+        for j in 0..3 {
+            if !std.f64.is_finite(rows[i][j]) { fail err(ErrorKind.Io, "track frame $frame: non-finite motion") }
+        }
+    }
+    let t = TrackTransform {
+        a: rows[0][0], b: rows[0][1], tx: rows[0][2]
+        c: rows[1][0], d: rows[1][1], ty: rows[1][2]
+        p: rows[2][0], q: rows[2][1]
+    }
+    let det = t.a * (t.d - t.ty * t.q) - t.b * (t.c - t.ty * t.p) + t.tx * (t.c * t.q - t.d * t.p)
+    if rows[2][2] != 1.0 || !std.f64.is_finite(det) || det == 0.0
+        || (model != .Homography && (t.p != 0.0 || t.q != 0.0))
+        || (model == .Similarity && (t.a != t.d || t.b != -t.c))
+        || (model == .Translation && (t.a != 1.0 || t.d != 1.0 || t.b != 0.0 || t.c != 0.0)) {
+        fail err(ErrorKind.Io, "track frame $frame: singular or inconsistent motion")
+    }
+    t
+}
+
+priv fn pin_observation(rec: PinRecord, frame: u64, model: TrackModel, origin: TrackPoint, w: u64, h: u64) -> AnchorSample fails { Error } {
+    if rec.frame != frame || rec.inliers > rec.matches || !(rec.confidence >= 0.0 && rec.confidence <= 1.0) {
+        fail err(ErrorKind.Io, "track frame $frame: invalid index, support or confidence")
+    }
+    if rec.status == "lost" {
+        let .Some(code) = rec.reason else { fail err(ErrorKind.Io, "track frame $frame: missing loss reason") }
+        if rec.confidence != 0.0 || rec.motion.is_some() || rec.rms_px.is_some() || rec.center.is_some() {
+            fail err(ErrorKind.Io, "track frame $frame: inconsistent loss")
+        }
+        return AnchorSample {
+            state: .Lost { reason: pin_loss(code)? }, confidence: 0.0, matches: rec.matches, inliers: rec.inliers,
+        }
+    }
+    if rec.status != "tracked" || rec.reason.is_some() || rec.inliers == 0 || rec.confidence == 0.0 {
+        fail err(ErrorKind.Io, "track frame $frame: invalid status or support")
+    }
+    let .Some(rows) = rec.motion else { fail err(ErrorKind.Io, "track frame $frame: missing motion") }
+    let .Some(c) = rec.center else { fail err(ErrorKind.Io, "track frame $frame: missing center") }
+    let .Some(rms) = rec.rms_px else { fail err(ErrorKind.Io, "track frame $frame: missing RMS") }
+    let t = pin_matrix(rows, model, frame)?
+    let .Some(center) = t.project(origin) else { fail err(ErrorKind.Io, "track frame $frame: invalid projection") }
+    if !(rms >= 0.0 && std.f64.is_finite(rms) && center.x >= 0.0 && center.x < w.to_f64()
+        && center.y >= 0.0 && center.y < h.to_f64() && (c.x - center.x).abs() < 1.0e-5 && (c.y - center.y).abs() < 1.0e-5) {
+        fail err(ErrorKind.Io, "track frame $frame: invalid RMS or inconsistent center")
+    }
+    AnchorSample {
+        state: .Tracked { transform: t, center, rms_px: rms }
+        matches: rec.matches, inliers: rec.inliers, confidence: rec.confidence
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_convex(quad: [ui.canvas.Pt; 4]) -> bool {
+    bloodshot.space3d.Homography.quad_to_rect(quad, ui.Rect.new(0.0, 0.0, 1.0, 1.0)).is_some()
+}
+
+priv fn pin_reference(roi: TrackRegion) -> [ui.canvas.Pt; 4] {
+    let l = roi.x.to_f32()
+    let r = (roi.x + roi.w).to_f32()
+    let t = roi.y.to_f32()
+    let b = (roi.y + roi.h).to_f32()
+    [ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, t), ui.canvas.Pt.new(r, b), ui.canvas.Pt.new(l, b)]
+}
+
+/// KLT counts pixel centres from zero. Metal addresses those same centres at +0.5.
+/// The whole reference quad must lie on one side of the projective horizon.
+priv fn pin_project(t: TrackTransform, quad: [ui.canvas.Pt; 4], frame: u64) -> [ui.canvas.Pt; 4] fails { Error } {
+    let out = quad
+    let positive = false
+    for j in 0..4 {
+        let a = TrackPoint { x: quad[j].x.to_f64() - 0.5, y: quad[j].y.to_f64() - 0.5 }
+        let sign = t.p * a.x + t.q * a.y + 1.0 > 0.0
+        let .Some(b) = t.project(a) else { fail err(ErrorKind.Io, "track frame $frame: undefined corner") }
+        if (j != 0 && positive != sign) || b.x.abs() > ui.MAX_LAYOUT_F32.to_f64() || b.y.abs() > ui.MAX_LAYOUT_F32.to_f64() {
+            fail err(ErrorKind.Io, "track frame $frame: unbounded pin")
+        }
+        positive = sign
+        out[j] = ui.canvas.Pt.new((b.x + 0.5).to_f32(), (b.y + 0.5).to_f32())
+    }
+    if !pin_convex(out) { fail err(ErrorKind.Io, "track frame $frame: collapsed pin") }
+    out
+}
+
+pub fn TrackPin.parse(text: str, options: TrackPinOptions) -> TrackPin fails { Error } {
+    let doc = try { std.json.decode<PinDocument>(text)? } catch {
+        std.json.Bad { at, field, .. } => { let f = field ?? ""; fail err(ErrorKind.Io, "invalid track JSON at byte $at ($f)") }
+    }
+    if doc.version != 1 || doc.first >= doc.end || doc.end > 2_147_483_647 || doc.end - doc.first > 100_000
+        || doc.frames.len() != doc.end - doc.first || doc.width > 8192 || doc.height > 8192 {
+        fail err(ErrorKind.Io, "invalid track version, frame range or dimensions")
+    }
+    let reference = doc.reference ?? doc.first
+    if reference < doc.first || reference >= doc.end { fail err(ErrorKind.Io, "track reference outside frame range") }
+    let missing_seed = doc.reference.is_some() && doc.frames[reference - doc.first].status == "lost"
+    let model = track_model(doc.model)?
+    let roi = TrackRegion { x: doc.roi.x, y: doc.roi.y, w: doc.roi.w, h: doc.roi.h }
+    if !roi.fits(doc.width, doc.height) { fail err(ErrorKind.Io, "track ROI outside source") }
+    let quad = options.corners ?? pin_reference(roi)
+    if !(options.min_confidence >= 0.0 && options.min_confidence <= 1.0) || !pin_convex(quad) {
+        fail err(ErrorKind.Cli, "invalid track pin confidence threshold or reference corners")
+    }
+    let origin = TrackPoint { x: roi.x.to_f64() + 0.5 * roi.w.to_f64(), y: roi.y.to_f64() + 0.5 * roi.h.to_f64() }
+    let keys: Vec<PinKey> = Vec.with_capacity(doc.frames.len())
+    let good: Option<u64> = .None
+    for i in 0..doc.frames.len() {
+        let frame = doc.first + i
+        let anchor = pin_observation(doc.frames[i], frame, model, origin, doc.width, doc.height)?
+        let corners = quad
+        if anchor.state is .Tracked { transform, .. } {
+            // The v1 matrices are relative to the seed, never frame-to-frame deltas.
+            if missing_seed { fail err(ErrorKind.Io, "track has motion but reference is lost") }
+            if frame == reference && (transform.a != 1.0 || transform.d != 1.0 || transform.b != 0.0 || transform.c != 0.0
+                || transform.tx != 0.0 || transform.ty != 0.0 || transform.p != 0.0 || transform.q != 0.0) {
+                let seed = if doc.reference.is_some() { "reference" } else { "first" }
+                fail err(ErrorKind.Io, "track frame $frame: $seed motion must be identity")
+            }
+            if options.clone_patch.is_none() { corners = pin_project(transform, quad, frame)? }
+            if anchor.confidence >= options.min_confidence { good = .Some(i) }
+        }
+        keys.push(PinKey { anchor, corners, good })
+    }
+    if options.clone_patch is .Some(patch) {
+        if options.corners.is_some() { fail err(ErrorKind.Timeline, "pin.clone: omit pin.surface") }
+        pin_clone_keys(patch, mut keys, doc.first, reference, doc.width, doc.height)?
+    }
+    TrackPin { first: doc.first, end: doc.end, width: doc.width, height: doc.height, model, roi, keys: move keys }
+}
+
+pub fn TrackPin.load(path: str, options: TrackPinOptions) -> TrackPin needs { std.sys.Fs } fails { Error } {
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot stat track file $path")
+    }
+    if !(stat.kind is .File) || stat.len > 67_108_864 { fail err(ErrorKind.Io, "expected a local track file up to 64 MiB") }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read track file $path")
+        std.Malformed { .. } => fail err(ErrorKind.Io, "invalid UTF-8 in track file $path")
+    }
+    TrackPin.parse(text, options)?
+}
+
+test "track pin: loss on the first frame has no hold and never supplies identity" {
+    let text = "{\"version\":1,\"from\":0,\"to\":1,\"width\":50,\"height\":50,\"model\":\"translation\",\"roi\":{\"x\":0,\"y\":0,\"w\":24,\"h\":24},\"frames\":["
+    track_append_json(mut text, 0, AnchorSample {
+        state: .Lost { reason: .NoFeatures }, matches: 0, inliers: 0, confidence: 0.0,
+    })
+    text.push("]}")
+    let pin = TrackPin.parse(text, TrackPinOptions {})?
+    assert pin.at(0.0, .Hold)?.is_none() && pin.at(0.5, .Hide)?.is_none()
+    assert (try pin.at(0.0, .Error)).err() is .Some(.Lost { frame: 0, reason: .NoFeatures })
+    assert (try TrackPin.parse(text, TrackPinOptions { min_confidence: std.f64.NAN })).is_err()
+}
+
+test "track pin: malformed documents, gaps, nonfinite or singular matrices and false loss fail at import" {
+    let prefix =
+        "{\"version\":1,\"from\":1,\"to\":2,\"width\":64,\"height\":64,\"model\":\"homography\",\"roi\":{\"x\":0,\"y\":0,\"w\":16,\"h\":16},\"frames\":["
+    let rec = "{\"frame\":1,\"matches\":8,\"inliers\":8,\"status\":\"tracked\",\"reason\":null,\"rms_px\":0,\"center\":{\"x\":8,\"y\":8},\"confidence\":"
+    let bad = [
+        "{\"error\":\"range_out_of_bounds\"}", "$prefix]}", "$prefix$rec",
+        "$prefix$rec-0.1,\"motion\":[[1,0,0],[0,1,0],[0,0,1]]}]}",
+        "$prefix${rec}1,\"motion\":[[1,0],[0,1,0],[0,0,1]]}]}",
+        "$prefix${rec}1,\"motion\":[[1e999,0,0],[0,1,0],[0,0,1]]}]}",
+        "$prefix${rec}1,\"motion\":[[1,0,0],[1,0,0],[0,0,1]]}]}",
+        "$prefix${rec}1,\"motion\":[[1,0,0],[0,1,0],[0,0,0]]}]}",
+        "$prefix${rec}1,\"motion\":[[1,0,3],[0,1,0],[0,0,1]]}]}",
+        "$prefix${rec}1,\"motion\":[[2,0,-8],[0,2,-8],[0,0,1]]}]}",
+        "$prefix{\"frame\":2,\"matches\":0,\"inliers\":0,\"confidence\":0,\"status\":\"lost\",\"reason\":\"no_features\"}]}",
+        "$prefix{\"frame\":1,\"matches\":0,\"inliers\":0,\"confidence\":1,\"status\":\"lost\",\"reason\":\"no_features\"}]}",
+    ]
+    for text in bad { assert (try TrackPin.parse(text, TrackPinOptions {})).is_err() }
+}

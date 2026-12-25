@@ -1,0 +1,226 @@
+/// GPU verification for 16-bit RGBA16Unorm tangent-space normal maps
+/// (`Geometry3D.normal_image16` / `Geometry3D.bake_swatch16`): sub-byte slope
+/// smoothness vs 8-bit `bake_swatch`, Toksvig specular AA vs `slope_image16`,
+/// map-bank scanner stride, invalid-binding rejection, and GLB round-trip.
+namespace bloodshot
+
+priv fn make_ramp_tile(nx: u64, ny: u64, rough: f32) -> Vec<Finish3D> {
+    let tile = Vec.with_capacity<Finish3D>(nx * ny)
+    for _j in 0..ny {
+        for i in 0..nx {
+            let u = (i.to_f32() + 0.5f32) / nx.to_f32()
+            let h = 0.002f32 * std.f32.sin(std.f32.TAU * u)
+            tile.push(Finish3D { color: v3(1.0, 1.0, 1.0), height: h, roughness: rough })
+        }
+    }
+    tile
+}
+
+priv fn ramp_row_stats(use16: bool) -> (f32, f32, u64) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let tile = make_ramp_tile(256, 4, 0.14f32)
+    let sw = if use16 { g.bake_swatch16(tile, 256u32, 4u32, 1.0, 1.0)? } else { g.bake_swatch(tile, 256u32, 4u32, 1.0, 1.0)? }
+    let s = Scene3D {}
+    // z = 2, fov_y = 1.8 deg, aspect 16 -> 1x1 panel spans ~255 px (~1 texel/px).
+    // Terrain (view-independent Lambertian) isolates n·l quantization from perspective v(x).
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 1.8 },
+        Trace3D { spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, sample_key: .Some(11u64) })
+    s.terrain(panel, Transform3D {}, Material3D {
+        albedo: v3(1.0, 1.0, 1.0), albedo_map: sw.albedo, normal_map: sw.relief, roughness: 0.0
+    })
+    let pi = std.f32.PI
+    // Grazing beam yields L ≈ 0.10 + 0.995 * n.x (fp16 ULP ≈ 6.1e-5, 8-bit step ≈ 7.8e-3).
+    s.directional(panel, v3(-0.995f32, 0.0, -0.09987f32), 0.0, v3(pi, pi, pi))
+    let w: u32 = 256u32
+    let h: u32 = 16u32
+    let frame = trace_size(g, s, w, h)?
+    let prev = 0.0f32
+    let max_jump = 0.0f32
+    let sum_abs = 0.0f32
+    let flat_count: u64 = 0
+    for x in 8u64..248u64 {
+        let acc = 0.0f32
+        for y in 2u64..14u64 { acc += frame[(y * w.to_u64() + x) * 4] }
+        let lum = acc / 12.0f32
+        if x > 8u64 {
+            let d = std.f32.abs(lum - prev)
+            if d > max_jump { max_jump = d }
+            sum_abs += d
+            if d < 1.0e-5f32 { flat_count += 1 }
+        }
+        prev = lum
+    }
+    (max_jump, sum_abs / 239.0f32, flat_count)
+}
+
+test "bloodshot.gpu: bake_swatch16 eliminates 8-bit staircase stepping on a gentle ramp" {
+    provide { Host, std.sys.SystemStdio } {
+        let (jump8, mean8, flat8) = ramp_row_stats(false)?
+        let (jump16, mean16, flat16) = ramp_row_stats(true)?
+        std.sys.Stdio.eprintln(
+            "swatch16 ramp: max_jump 8b=${jump8} 16b=${jump16} mean_step 8b=${mean8} 16b=${mean16} flat 8b=${flat8} 16b=${flat16}",
+        )
+        assert jump8 > 0.0f32 && jump16 > 0.0f32 && mean16 > 0.0f32
+        assert jump16 < jump8 * 0.25f32
+    }
+}
+
+// Period-4 separable square-wave height gives constant |dh/dx| = |dh/dy| = 0.7
+// at every texel, cancelling to (0, 0, nz ≈ 0.7107) at mip >= 2.
+priv fn micro_facet_mean(mode: u32, off_axis: bool) -> f32 needs { Host } fails { Error } {
+    let n: u64 = 128
+    let amp = 0.7f32 / n.to_f32()
+    let tile = Vec.with_capacity<Finish3D>(n * n)
+    let slope_xy = Vec.with_capacity<u8>(n * n * 4)
+    for j in 0..n {
+        let hy = if (j / 2) % 2 == 0 { -amp } else { amp }
+        for i in 0..n {
+            let hx = if (i / 2) % 2 == 0 { -amp } else { amp }
+            tile.push(Finish3D { color: v3(1.0, 1.0, 1.0), height: hx + hy, roughness: 0.05f32 })
+        }
+    }
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let base_mat = if mode == 0u32 {
+        let sw = g.bake_swatch(tile, 128u32, 128u32, 1.0, 1.0)?
+        sw.apply(Material3D { albedo: v3(1.0, 1.0, 1.0), metallic: 1.0, roughness: 1.0, uv_scale: 2.0 })
+    } else if mode == 1u32 {
+        let sw = g.bake_swatch16(tile, 128u32, 128u32, 1.0, 1.0)?
+        sw.apply(Material3D { albedo: v3(1.0, 1.0, 1.0), metallic: 1.0, roughness: 1.0, uv_scale: 2.0 })
+    } else {
+        for j in 0..n {
+            for i in 0..n {
+                let sx = (tile[j * n + (i + 1) % n].height - tile[j * n + (i + n - 1) % n].height) * n.to_f32() * 0.5f32
+                let sy = (tile[((j + 1) % n) * n + i].height - tile[((j + n - 1) % n) * n + i].height) * n.to_f32() * 0.5f32
+                let qx = (ui.clamp01(-sx * 0.5f32 + 0.5f32) * 65535.0f32 + 0.5f32).to_u32()
+                let qy = (ui.clamp01(sy * 0.5f32 + 0.5f32) * 65535.0f32 + 0.5f32).to_u32()
+                slope_xy.push((qx & 255u32).to_u8()); slope_xy.push((qx >> 8).to_u8())
+                slope_xy.push((qy & 255u32).to_u8()); slope_xy.push((qy >> 8).to_u8())
+            }
+        }
+        let sm = g.slope_image16(128u32, 128u32, slope_xy)?
+        Material3D {
+            albedo: v3(1.0, 1.0, 1.0), metallic: 1.0, roughness: 13.0f32 / 255.0f32
+            normal_map: sm, uv_scale: 2.0
+        }
+    }
+    let s = Scene3D {}
+    // At z = 4.0, fov_y = 12 deg -> visible span 0.84; 16 px with uv_scale 2 -> ~13.4 texels/px (mip >= 3).
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 12.0 },
+        Trace3D { spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, sample_key: .Some(7u64) },
+    )
+    s.instance(panel, Transform3D {}, base_mat)
+    let dir = if off_axis { v3(-0.342f32, 0.0, -0.940f32) } else { v3(0.0, 0.0, -1.0) }
+    s.directional(panel, dir, 0.0, v3(1.0, 1.0, 1.0))
+    let frame = trace_size(g, s, 16u32, 16u32)?
+    let sum = 0.0f32
+    for y in 4u64..12u64 {
+        for x in 4u64..12u64 { sum += frame[(y * 16 + x) * 4] }
+    }
+    sum / 64.0f32
+}
+
+test "bloodshot.gpu: bake_swatch16 activates Toksvig specular AA at minification distance" {
+    provide { Host, std.sys.SystemStdio } {
+        let peak8 = micro_facet_mean(0u32, false)?
+        let peak16 = micro_facet_mean(1u32, false)?
+        let peak_sl = micro_facet_mean(2u32, false)?
+        let lobe8 = micro_facet_mean(0u32, true)?
+        let lobe16 = micro_facet_mean(1u32, true)?
+        let lobe_sl = micro_facet_mean(2u32, true)?
+        std.sys.Stdio.eprintln(
+            "swatch16 toksvig: peak 8b=${peak8} 16b=${peak16} slope16=${peak_sl} | off20 8b=${lobe8} 16b=${lobe16} slope16=${lobe_sl}",
+        )
+        assert peak_sl > peak16 * 100.0f32
+        assert lobe16 > 0.05f32 && lobe16 > lobe_sl * 100.0f32
+        assert std.f32.abs(peak16 - peak8) < peak8 * 0.1f32
+        assert std.f32.abs(lobe16 - lobe8) < lobe8 * 0.1f32
+    }
+}
+
+priv fn flat_n16_bytes(count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(count * 8)
+    for _i in 0..count {
+        out.push(0x00u8)
+        out.push(0x80u8)
+        out.push(0x00u8)
+        out.push(0x80u8)
+        out.push(0xFFu8)
+        out.push(0xFFu8)
+        out.push(0xFFu8)
+        out.push(0xFFu8)
+    }
+    out
+}
+
+priv fn pathtrace_err(g: Geometry3D, s: Scene3D) -> Option<str> needs { Host } {
+    try { let _ = trace_size(g, s, 4u32, 4u32)?; .None } catch {
+        Error { detail, .. } => .Some(detail)
+    }
+}
+
+test "bloodshot.gpu: normal_image16 stride keeps following RGBA8 maps aligned and rejects bad usage" {
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let n16 = g.normal_image16(4u32, 4u32, flat_n16_bytes(16))?
+        // sRGB (64, 220, 32) -> linear (0.05127, 0.71569, 0.01444).
+        let albedo = g.image(1u32, 1u32, [64u8, 220u8, 32u8, 255u8])?
+        let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 20.0 }
+        let pi = std.f32.PI
+        let s = Scene3D {}
+        s.begin(cam, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        s.terrain(panel, Transform3D {}, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), albedo_map: albedo, normal_map: n16, roughness: 0.0
+        })
+        s.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(pi, pi, pi))
+        let frame = trace_size(g, s, 8u32, 8u32)?
+        let o = (4 * 8 + 4) * 4
+        std.sys.Stdio.eprintln("swatch16 stride rgb=(${frame[o]}, ${frame[o + 1]}, ${frame[o + 2]})")
+        assert std.f32.abs(frame[o] - 0.05127f32) < 0.01f32 && std.f32.abs(frame[o + 1] - 0.71569f32) < 0.01f32
+        assert std.f32.abs(frame[o + 2] - 0.01444f32) < 0.01f32
+
+        // Binding normal_image16 as sRGB colour must be rejected.
+        let s_col = Scene3D {}
+        s_col.begin(cam, Trace3D { spp: 1u32, bounces: 1u32 })
+        s_col.instance(panel, Transform3D {}, Material3D { albedo_map: n16 })
+        assert match pathtrace_err(g, s_col) { .Some(m) => m.contains("normal16"), .None => false }
+
+        // Combined Slope16 | Norm16 flags must be rejected by bm_maps_prepare.
+        let g_both = Geometry3D {}
+        let p_both = g_both.add(Mesh3D.panel())
+        let m_both = g_both.normal_image16(1u32, 1u32, flat_n16_bytes(1))?
+        g_both.maps[0] = g_both.maps[0] | 65536u32
+        let s_both = Scene3D {}
+        s_both.begin(cam, Trace3D { spp: 1u32, bounces: 1u32 })
+        s_both.instance(p_both, Transform3D {}, Material3D { normal_map: m_both })
+        assert pathtrace_err(g_both, s_both) is .Some(_)
+        g_both.maps[0] = 1u32 | 131072u32
+        let _ = g_both.maps.pop()?
+        assert pathtrace_err(g_both, s_both) is .Some(_)
+
+        // GLB round-trip embeds a valid RGBA8 PNG carrying (u16 >> 8).
+        let g_glb = Geometry3D {}
+        let p_glb = g_glb.add(Mesh3D.panel())
+        let k16 = g_glb.normal_image16(1u32, 1u32, [0x34u8, 0x40u8, 0xABu8, 0xDCu8, 0x01u8, 0x20u8, 0x99u8, 0xFFu8])?
+        let s_glb = Scene3D {}
+        s_glb.begin(cam, Trace3D {})
+        s_glb.instance(p_glb, Transform3D {}, Material3D { normal_map: k16 })
+        let glb = export_scene_glb(g_glb, s_glb)?
+        let g2 = Geometry3D {}
+        let placed = g2.glb_scene(glb.view_of())?
+        let s2 = Scene3D {}
+        s2.begin(cam, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        s2.terrain(placed[0].part.mesh, Transform3D {}, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), albedo_map: placed[0].part.material.normal_map, roughness: 0.0
+        })
+        s2.directional(placed[0].part.mesh, v3(0.0, 0.0, -1.0), 0.0, v3(pi, pi, pi))
+        let f2 = trace_size(g2, s2, 4u32, 4u32)?
+        let q = (2 * 4 + 2) * 4
+        std.sys.Stdio.eprintln("swatch16 glb rgb=(${f2[q]}, ${f2[q + 1]}, ${f2[q + 2]})")
+        assert std.f32.abs(f2[q] - frame[o]) < 0.005f32 && std.f32.abs(f2[q + 1] - frame[o + 1]) < 0.005f32
+        assert std.f32.abs(f2[q + 2] - frame[o + 2]) < 0.005f32
+    }
+}

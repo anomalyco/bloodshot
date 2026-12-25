@@ -1,0 +1,231 @@
+/// The hash and Metal read the same per-layer indexed triangles, including camera projection.
+namespace bloodshot
+
+priv fn check_puppets(q: PuppetQueue) fails { Error } {
+    if q.failure is .Some(e) {
+        fail err(ErrorKind.Host, "Invalid puppet warp: ${e.kind} at ${e.at}")
+    }
+}
+
+priv fn hash_puppets(h0: FrameHash, q: PuppetQueue) -> FrameHash fails { Error } {
+    check_puppets(q)?
+    if q.jobs.len() == 0 { return h0 }
+    let h = wy_step(h0, q.jobs.len(), WY_S1)
+    for job in q.jobs {
+        h = wy_step(h, job.layer, job.v1 - job.v0)
+        h = wy_step(h, job.i1 - job.i0, WY_S2)
+    }
+    for v in q.vertices { h = wy_f32x4(h, v.xyuv) }
+    for i in 0..q.indices.len() / 3 {
+        h = wy_step(h, pack_u32_pair(q.indices[3 * i], q.indices[3 * i + 1]), q.indices[3 * i + 2].to_u64())
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn puppet_layer(q: PuppetQueue, layer: u64) -> Option<PuppetDraw> {
+    for job in q.jobs { if job.layer == layer { return .Some(job) } }
+    .None
+}
+
+priv fn arm_puppet(q: PuppetQueue, job: PuppetDraw) needs { Host } fails { Error } {
+    let vertices = q.vertices.view_of()[job.v0..job.v1]
+    let indices = q.indices.view_of()[job.i0..job.i1]
+    if Host.canvas_puppet(vertices, indices) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas puppet upload failed"))
+    }
+}
+
+priv struct PuppetTextureRig { warp: PuppetWarp }
+
+impl Painter for PuppetTextureRig {
+    fn draw(rig: PuppetTextureRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("puppet", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+            stage.image(1u32, ui.Rect.new(0.0, 0.0, sample.vw_pt, sample.vh_pt), 1.0)
+            if sample.t_ns != 0 {
+                let w = sample.vw_pt.to_f64()
+                let h = sample.vh_pt.to_f64()
+                let goals: [RigPoint; 5] = [
+                    RigPoint {}, RigPoint { x: w }, RigPoint { y: h },
+                    RigPoint { x: w, y: h }, RigPoint { x: w * 0.5, y: h * 0.5 }
+                ]
+                if sample.t_ns == ms(20) {
+                    for i in 0..5 { goals[i].x += 4.0; goals[i].y += 2.0 }
+                } else if sample.t_ns == ms(25) {
+                    for i in 0..5 { goals[i].x += 0.25 }
+                } else if sample.t_ns >= ms(30) {
+                    goals[4].x += 12.0
+                    goals[4].y -= 6.0
+                }
+                stage.layer_puppet(rig.warp, goals, [])
+            }
+            stage.layer_end(v)
+        }
+    }
+}
+
+priv fn puppet_grid(spec: CanvasSpec, cells: u64) -> Scene<PuppetTextureRig> fails { PuppetError } {
+    let stride = cells + 1
+    let points: Vec<RigPoint> = Vec.with_capacity(stride * stride)
+    let faces: Vec<PuppetTriangle> = Vec.with_capacity(2 * cells * cells)
+    for y in 0..stride {
+        for x in 0..stride {
+            let v = y * stride + x
+            points.push(RigPoint {
+                x: spec.logical_w().to_f64() * x.to_f64() / cells.to_f64()
+                y: spec.logical_h().to_f64() * y.to_f64() / cells.to_f64()
+            })
+            if x < cells && y < cells {
+                faces.push(PuppetTriangle { a: v, b: v + 1, c: v + stride })
+                faces.push(PuppetTriangle { a: v + 1, b: v + stride + 1, c: v + stride })
+            }
+        }
+    }
+    let ids: [u64; 5] = [0, cells, stride * cells, points.len() - 1, points.len() / 2]
+    let pins: Vec<PuppetPin> = []
+    for i in 0..5 { pins.push(PuppetPin { vertex: ids[i], driver: .Target { slot: i } }) }
+    let warp = PuppetWarp.bind(points.view_of(), faces.view_of(), pins.view_of(), [])?
+    Scene<PuppetTextureRig> {
+        title: "Textured grid", spec, rig: PuppetTextureRig { warp: move warp },
+        duration_ns: NS_PER_S, tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+}
+
+test "puppet warp: Metal moves a Retina texture through 8192 triangles without shared-edge seams or seek history" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(256u32), height_px: EvenPx(256u32), ..CanvasSpec.hd1080p60() }
+        let scene = puppet_grid(spec, 64)?
+        let sh = open_headless_for(spec, scene.title, [], [])?
+        defer sh.close()
+        // Distinct U/V ramps, checkerboard, central white marker and a translucent band.
+        let rgba: Vec<u8> = Vec.with_capacity(spec.frame_bytes())
+        for y in 0..256 {
+            for x in 0..256 {
+                let mark = x >= 123 && x < 133 && y >= 123 && y < 133
+                rgba.push(if mark { 255u8 } else { x.to_u8() })
+                rgba.push(if mark { 255u8 } else { y.to_u8() })
+                rgba.push(if mark || (x / 8 + y / 8) % 2 == 0 { 255u8 } else { 0u8 })
+                rgba.push(if y < 16 { 128u8 } else { 255u8 })
+            }
+        }
+        assert !sh.window.replace_image(ui.ImageId { raw: 1u32 }, rgba.view_of(), 256, 256).is_none()
+        let h = EvalHarness.new(scene)
+        let lx = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        let rest: Vec<u8> = []
+        let bent: Vec<u8> = []
+        let times: [u64; 7] = [0, ms(30), ms(20), ms(10), ms(30), ms(25), 0]
+        for k in 0..times.len {
+            let t = times[k]
+            h.frame(scene, t)
+            capture_scene_bgra(scene, spec, t, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+            if k == 0 {
+                rest.push_bytes(out)
+                assert out[(128 * 256 + 128) * 4 + 2] >= 254u8
+                assert out[(8 * 256 + 100) * 4 + 3] == 128u8
+            } else if k == 1 {
+                bent.push_bytes(out)
+                // The central pin moves (+24, -12) physical pixels, corners stay put.
+                let marker: u64 = (116 * 256 + 152) * 4
+                assert out[marker + 2] >= 254u8 && out[marker + 1] >= 254u8
+                assert out[(128 * 256 + 128) * 4 + 2] < 160u8
+                assert out[(252 * 256 + 252) * 4 + 2] > 245u8
+                for y in 32..224 {
+                    for x in 32..224 { assert out[(y * 256 + x) * 4 + 3] == 255u8 }
+                }
+            } else if k == 2 {
+                // Every cell diagonal passes through pixel centres. Compare every channel
+                // against an independent integer shift of the unwarped GPU capture.
+                for y in 0..256 {
+                    for x in 0..256 {
+                        let dst = (y * 256 + x) * 4
+                        if x < 8 || y < 4 { assert out[dst + 3] == 0u8; continue }
+                        let src = ((y - 4) * 256 + x - 8) * 4
+                        for c in 0..4 {
+                            assert (out[dst + c].to_f32() - rest[src + c].to_f32()).abs() <= 1.0
+                        }
+                    }
+                }
+            } else if k == 4 {
+                for i in 0..out.len { assert out[i] == bent[i] }
+            } else if k == 5 {
+                // Half a device pixel over a black/white checker edge: sRGB(0.5 linear).
+                let blue = out[(32 * 256 + 64) * 4]
+                assert blue >= 186u8 && blue <= 189u8
+            } else {
+                for i in 0..out.len { assert out[i] == rest[i] }
+            }
+        }
+    }
+}
+
+priv struct PuppetPoseRig { warp: PuppetWarp, rest: BonePose, posed: BonePose }
+
+impl Painter for PuppetPoseRig {
+    fn draw(rig: PuppetPoseRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("puppet", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let red = ui.Color.from_rgb(0xff0000u32, 1.0)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().moved(4.0, 2.0))
+            let _ = draw_panel(mut v, "ink", ui.Rect.new(14.0, 16.0, 12.0, 8.0), 0.0, red, red, 0.0, 0.0)
+            stage.layer_effect(bloodshot.gpu.LayerEffect.invert())
+            let pose = if sample.frame == 0 { rig.rest } else if sample.frame == 3 { BonePose {} } else { rig.posed }
+            if sample.frame == 4 {
+                pose.head.y += 24.0
+                pose.tip.y += 24.0
+            }
+            stage.layer_puppet(rig.warp, [], [pose])
+            stage.layer_end(v)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+            let _ = draw_panel(mut v, "plain", ui.Rect.new(96.0, 8.0, 12.0, 8.0), 0.0, red, red, 0.0, 0.0)
+            stage.layer_end(v)
+        }
+    }
+}
+
+test "puppet warp: FK moves prefiltered ink before LayerComp, holds dedup, invalid poses fail capture" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(128u32), height_px: EvenPx(80u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+        let rest = BonePose { tip: RigPoint { x: 16.0 } }
+        let pose: [BonePose; 1] = [BonePose {}]
+        rig_fk(RigPoint { x: 92.0, y: 8.0 }, [Bone { length: 16.0, rest_rad: std.f64.PI * 0.5 }], mut pose)?
+        let pin = PuppetPin { vertex: 0, driver: .Bone { index: 0 } }
+        let warp = PuppetWarp.bind([RigPoint {}, RigPoint { x: 64.0 }, RigPoint { y: 64.0 }],
+            [PuppetTriangle { a: 0, b: 1, c: 2 }], [pin], [rest])?
+        let scene = Scene<PuppetPoseRig> {
+            title: "Warped panel", spec, rig: PuppetPoseRig { warp: move warp, rest, posed: pose[0] }
+            tl: CompiledTimeline.empty(NS_PER_S), duration_ns: NS_PER_S, audio: []
+        }
+        let sh = open_headless_for(spec, scene.title, [], [])?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        let lx = PostScratch.new()
+        let one = SubSamples(1u8)
+        let blur = BlurConfig { mode: .Fixed { samples: one }, kernel: .Box, dither: false }
+        let prev: Option<FrameHash> = .None
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        let frames: [u64; 6] = [0, 2, 1, 4, 1, 0]
+        for i in 0..frames.len {
+            let req = FrameRenderSpec { output: spec, frame: frames[i], n_sub: one, blur }
+            let hit = render_frame_gpu(scene, req, mut sh, mut h, mut lx, mut prev)?
+            assert hit == (i == 2)
+            canvas_read_into(spec, mut out)?
+            let old: u64 = (22 * 128 + 24) * 4
+            let y: u64 = if frames[i] == 4 { 54 } else { 30 }
+            let moved = (y * 128 + 76) * 4
+            let ink = if frames[i] == 0 { old } else { moved }
+            let empty = if frames[i] == 0 { moved } else { old }
+            assert out[ink] >= 253u8 && out[ink + 1] >= 253u8 && out[ink + 2] < 10u8
+            assert out[empty + 3] == 0u8
+            assert out[(12 * 128 + 102) * 4 + 2] >= 254u8
+        }
+        let refused = try {
+            let req = FrameRenderSpec { output: spec, frame: 3, n_sub: one, blur }
+            let _ = render_frame_gpu(scene, req, mut sh, mut h, mut lx, mut prev)?
+            false
+        } catch { Error { kind, detail } => kind == ErrorKind.Host && detail.contains("BoneMap") }
+        assert refused
+    }
+}

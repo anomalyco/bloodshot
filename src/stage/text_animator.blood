@@ -1,0 +1,309 @@
+/// Animated titles as world-space Stage triangles. Shape once outside `Painter.draw`:
+///
+///     let range = RangeSelector { shape: RangeShape.Smooth, offset_track: .Some(sweep) }
+///     let _ = stage.animated_text(layout, 48.0, 90.0, [lift], [range], sample.t_ns)
+///
+/// `x, y` locate the paragraph's top left. The same mesh is used at rest, during motion and
+/// under the camera. No per-cluster TextRun, font resizing, re-shaping or per-glyph layer.
+namespace bloodshot
+
+/// Metal interpolates each triangle's bounding quad separately. A long shared diagonal
+/// passing through a pixel center can lose that pixel on both sides. Snap to 1/32 pt,
+/// with the rows half a step out of phase to avoid center ties. This moves a vertex by
+/// at most 1/16 px per axis at 4x, without rounding the shaped advances or pivots.
+@inline @budget(max_heap_allocs: 0)
+priv fn ink_vertex(g: GlyphTransform, x: f32, y: f32, u: f32, v: f32) -> (f32, f32) {
+    let p = g.map_point(u, v)
+    (std.f32.floor((x + p.0) * 32.0 + 0.5) / 32.0,
+        (std.f32.floor((y + p.1) * 32.0) + 0.5) / 32.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_ink(mut st: Stage, t: TextInkTri, g: GlyphTransform, x: f32, y: f32) {
+    let a = ink_vertex(g, x, y, t.ax, t.ay)
+    let b = ink_vertex(g, x, y, t.bx, t.by)
+    let c = ink_vertex(g, x, y, t.cx, t.cy)
+    st.tri(ui.engine.tri_solid(a.0, a.1, b.0, b.1, c.0, c.1, g.ink, 1.0, ui.engine.NO_CLIP, t.flags))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reject_title(mut st: Stage, reason: TextAnimatorError) -> Option<TextAnimatorError> {
+    st.record_dropped(1)
+    .Some(reason)
+}
+
+/// Compose selector motion in the local tangent/normal frame. The pivot is the
+/// tracked baseline midpoint before selection; tx and ty must not move that pivot.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rail_pose(segments: [ShapeSegment], distance: f64, centre: f32, g: GlyphTransform) -> GlyphTransform {
+    let (p, u) = shape_at_distance(segments, distance)
+    let dx = g.tx - centre
+    GlyphTransform {
+        xx: u.x * g.xx - u.y * g.yx, xy: u.x * g.xy - u.y * g.yy
+        yx: u.y * g.xx + u.x * g.yx, yy: u.y * g.xy + u.x * g.yy
+        tx: p.x + u.x * dx - u.y * g.ty, ty: p.y + u.y * dx + u.x * g.ty
+        ink: g.ink
+    }
+}
+
+/// Draw a pre-shaped animator stack. Resolve up to 64 selector offsets and amounts from the
+/// compiled timeline once per sample, in selector units and signed percent respectively.
+/// On failure record a dropped draw and return the reason; never emit a truncated title.
+@budget(max_heap_allocs: 0)
+pub fn Stage.animated_text(
+    mut st: Stage, layout: TextAnimatorLayout, x: f32, y: f32,
+    stack: [TextAnimator], selectors: [RangeSelector], t_ns: u64,
+) -> Option<TextAnimatorError> {
+    st.animated_text_along(layout, x, y, stack, selectors, t_ns, [], 0.0)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Stage.animated_text_along(
+    mut st: Stage, layout: TextAnimatorLayout, x: f32, y: f32,
+    stack: [TextAnimator], selectors: [RangeSelector], t_ns: u64,
+    segments: [ShapeSegment], origin: f32,
+) -> Option<TextAnimatorError> {
+    if layout.draw_error is .Some(reason) { return reject_title(mut st, reason) }
+    if !(x.abs() <= 1.0e12 && y.abs() <= 1.0e12) { return reject_title(mut st, TextAnimatorError.InvalidProperty) }
+    if animator_stack_error(stack, selectors.len) is .Some(reason) { return reject_title(mut st, reason) }
+    if st.tris.len() + layout.triangles.len() > st.tri_limit() {
+        return reject_title(mut st, TextAnimatorError.TriangleBudget)
+    }
+    let sampled: [RangeSelector; 64] = [RangeSelector {}; 64]
+    if selectors.len > sampled.len { return reject_title(mut st, TextAnimatorError.SelectorCount) }
+    for k in 0..selectors.len {
+        let s = selectors[k]
+        if s.offset_track is .Some(id) {
+            if id.raw.to_u64() >= st.tl.tracks.len() { return reject_title(mut st, TextAnimatorError.InvalidProperty) }
+            s.offset = st.tl.at(id, t_ns)
+        }
+        if s.amount_track is .Some(id) {
+            if id.raw.to_u64() >= st.tl.tracks.len() { return reject_title(mut st, TextAnimatorError.InvalidProperty) }
+            s.amount = st.tl.at(id, t_ns)
+        }
+        sampled[k] = s
+    }
+    let next: u64 = 0
+    let tracking: f32 = 0.0
+    for i in 0..layout.clusters.len() {
+        let shift = tracking
+        let g = animator_pose(layout, i, stack, sampled[..selectors.len], mut tracking)
+        if segments.len > 0 && g.ink.a > 0.0 {
+            let c = layout.clusters[i]
+            let centre = c.x + shift + c.advance * 0.5
+            g = rail_pose(segments, (origin + centre).to_f64(), centre, g)
+        }
+        while next < layout.triangles.len() && layout.triangles[next].cluster.to_u64() == i {
+            if g.ink.a > 0.0 { emit_ink(mut st, layout.triangles[next], g, x, y) }
+            next += 1
+        }
+    }
+    .None
+}
+
+test "bloodshot.textanim: a Stage draws the exact resting mesh and premultiplies only once" {
+    provide { TextHost } {
+        let m = SfText {}
+        let ink = ui.Color { r: 0.5, g: 0.25, b: 1.0, a: 0.5 }
+        let l = m.animator_layout("AV e\u{301}", TypeStyle { size_pt: 52.0, ink, tracking_em: 0.05 })?
+        let st = Stage.new(CompiledTimeline.empty(0))
+        assert st.animated_text(l, 20.0, 47.0, [], [], 0) == .None
+        assert st.tris.len() > 0 && st.tris.len() == l.triangles.len()
+        let rest = st.tris.clone()
+        st.begin()
+        assert st.animated_text(l, 20.0, 47.0, [TextAnimator {}], [RangeSelector {}], ms(600)) == .None
+        assert st.dropped == 0 && st.tris.len() == rest.len()
+        for i in 0..rest.len() {
+            let t = st.tris[i]
+            let u = rest[i]
+            let src = l.triangles[i]
+            let c = l.clusters[src.cluster.to_u64()]
+            assert !c.space
+            let p = std.simd.f32x2.to_array(t.a)
+            assert (p[0] - (20.0 + c.x + src.ax)).abs() <= 1.0 / 64.0
+            assert (p[1] - (47.0 + c.y + src.ay)).abs() <= 1.0 / 64.0
+            for j in 0..2 {
+                assert p[j] == std.simd.f32x2.to_array(u.a)[j]
+                assert std.simd.f32x2.to_array(t.b)[j] == std.simd.f32x2.to_array(u.b)[j]
+                assert std.simd.f32x2.to_array(t.c)[j] == std.simd.f32x2.to_array(u.c)[j]
+            }
+            let rgba = std.simd.f16x4.to_array(t.ink_a)
+            for j in 0..4 { assert rgba[j].to_f32() == std.simd.f16x4.to_array(u.ink_a)[j].to_f32() }
+            assert rgba[0].to_f32() == 0.25 && rgba[2].to_f32() == 0.5 && rgba[3].to_f32() == 0.5
+        }
+    }
+}
+
+test "bloodshot.textanim: a timeline selects and transforms one glyph at a time with no warm allocations" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("II", TypeStyle { size_pt: 80.0, tracking_em: 0.25 })?
+        let tl = Timeline.new()
+        let offset = tl.track("sweep", 0.0)
+        let amount = tl.track("weight", 0.0)
+        let _ = tl.ease(offset, 0, ms(500), 1.0, Ease.Linear)
+        let _ = tl.ease(amount, 0, ms(500), 100.0, Ease.Linear)
+        let st = Stage.new(tl.compile()?)
+        let s = RangeSelector { units: RangeUnits.Index, end: 1.0, offset_track: .Some(offset), amount_track: .Some(amount) }
+        let red = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+        let stack: [TextAnimator; 2] = [
+            TextAnimator { tx: 20.0, ty: -5.0, sx: 1.5, sy: 0.5, rotate_deg: 90.0 },
+            TextAnimator { fill: .Some(red), opacity: 0.25 },
+        ]
+        let ranges: [RangeSelector; 2] = [s, s]
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        for t in [ms(500), 0u64, ms(500)] {
+            st.begin()
+            assert st.animated_text(l, 5.0, 8.0, stack, ranges, t) == .None
+            assert st.tris.len() == l.triangles.len() && st.tris.len() >= 4
+            for i in 0..st.tris.len() {
+                let tri = l.triangles[i]
+                let c = l.clusters[tri.cluster.to_u64()]
+                let p = std.simd.f32x2.to_array(st.tris[i].a)
+                let ink = std.simd.f16x4.to_array(st.tris[i].ink_a)
+                if t == ms(500) && tri.cluster == 1u32 {
+                    let mid = c.advance * 0.5
+                    assert (p[0] - (5.0 + c.x + mid + 20.0 - 0.5 * tri.ay)).abs() <= 1.0 / 64.0
+                    assert (p[1] - (8.0 + c.y - 5.0 + 1.5 * (tri.ax - mid))).abs() <= 1.0 / 64.0
+                    assert ink[0].to_f32() == 0.25 && ink[1].to_f32() == 0.0 && ink[3].to_f32() == 0.25
+                } else {
+                    assert (p[0] - (5.0 + c.x + tri.ax)).abs() <= 1.0 / 64.0
+                    assert (p[1] - (8.0 + c.y + tri.ay)).abs() <= 1.0 / 64.0
+                    assert ink[1].to_f32() == 1.0 && ink[3].to_f32() == 1.0
+                }
+            }
+        }
+        assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+    }
+}
+
+test "bloodshot.textanim: drawn outlines preserve kerning and face metrics at the renderer's size bucket" {
+    provide { TextHost } {
+        let m = SfText {}
+        let text = "AV 12"
+        for face in 0..11 {
+            let style = TypeStyle { size_pt: 37.15, face: face.to_u8() }
+            let l = m.animator_layout(text, style)?
+            let offsets = exact_char_offsets(text, style.size_pt, style.face)
+            assert l.draw_error == .None && l.triangles.len() > 0
+            for i in 0..l.clusters.len() {
+                assert l.clusters[i].x == offsets[i]
+                assert l.clusters[i].advance == offsets[i + 1] - offsets[i]
+            }
+        }
+    }
+}
+
+test "bloodshot.textanim: a bitmap-only glyph reports the missing outline without losing the layout" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("V🐞", TypeStyle { size_pt: 32.0 })?
+        assert l.clusters.len() == 2 && l.clusters[1].advance > 0.0
+        let st = Stage.new(CompiledTimeline.empty(0))
+        assert st.animated_text(l, 0.0, 0.0, [], [], 0) == .Some(TextAnimatorError.MissingOutline)
+        assert st.dropped == 1 && st.tris.len() == 0
+    }
+}
+
+test "bloodshot.textanim: a grapheme and all its ink fade as a unit in multiline RTL text" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("a\u{301}\nאבג", TypeStyle { size_pt: 42.0 })?
+        let st = Stage.new(CompiledTimeline.empty(0))
+        assert l.clusters.len() == 4 && l.clusters[1].rtl && l.clusters[1].x > l.clusters[3].x
+        let hide = TextAnimator { opacity: 0.0 }
+        let first = RangeSelector { units: RangeUnits.Index, end: 2.0 }
+        assert st.animated_text(l, 0.0, 0.0, [hide], [first], 0) == .None
+        let n: u64 = 0
+        for t in l.triangles {
+            if t.cluster < 2u32 { continue }
+            let c = l.clusters[t.cluster.to_u64()]
+            let p = std.simd.f32x2.to_array(st.tris[n].a)
+            assert (p[0] - (c.x + t.ax)).abs() <= 1.0 / 64.0 && (p[1] - (c.y + t.ay)).abs() <= 1.0 / 64.0
+            n += 1
+        }
+        assert n > 0 && n == st.tris.len() && n < l.triangles.len()
+    }
+}
+
+test "bloodshot.textanim: empty ink is free; over-budget and invalid draws never leave partial ink" {
+    provide { TextHost } {
+        let m = SfText {}
+        let style = TypeStyle { size_pt: 120.0 }
+        let empty = m.animator_layout("  \n ", style)?
+        let small = m.animator_layout("A", style)?
+        let repeated: str = ""
+        for _ in 0..100 { repeated.push("O") }
+        let large = m.animator_layout(repeated, style)?
+        let st = Stage.new(CompiledTimeline.empty(0))
+        assert st.animated_text(empty, 0.0, 0.0, [], [], 0) == .None && st.tris.len() == 0
+        assert st.animated_text(large, 0.0, 0.0, [], [], 0) == .Some(TextAnimatorError.TriangleBudget)
+        let bad = RangeSelector { offset_track: .Some(TrackId { raw: 9u32 }) }
+        assert st.animated_text(small, 0.0, 0.0, [TextAnimator {}], [bad], 0) == .Some(TextAnimatorError.InvalidProperty)
+        assert st.animated_text(small, 0.0, 0.0, [TextAnimator {}], [], 0) == .Some(TextAnimatorError.SelectorCount)
+        assert st.dropped == 3 && st.tris.len() == 0
+        for _ in 1..bloodshot.gpu.GPU_MAX_TRIS { st.tri(ui.engine.tri_zero()) }
+        assert st.animated_text(small, 0.0, 0.0, [], [], 0) == .Some(TextAnimatorError.TriangleBudget)
+        assert st.tris.len() == bloodshot.gpu.GPU_MAX_TRIS - 1 && st.dropped == 4
+    }
+}
+
+test "bloodshot.textanim: a direction boundary keeps each glyph's own pivot" {
+    provide { TextHost } {
+        let m = SfText {}
+        let style = TypeStyle { size_pt: 40.0 }
+        let run = m.animator_layout("אבג", style)?
+        let mixed = m.animator_layout("AB אבג CD", style)?
+        let left = mixed.clusters[2].x + mixed.clusters[2].advance
+        for i in 0..3 {
+            let c = mixed.clusters[i + 3]
+            assert c.rtl && (c.x - left - run.clusters[i].x).abs() < 0.001
+            assert (c.advance - run.clusters[i].advance).abs() < 0.001
+        }
+        assert !mixed.clusters[6].rtl
+        assert (mixed.clusters[6].x - left - exact_advance("אבג", 40.0, style.face)).abs() < 0.001
+    }
+}
+
+test "bloodshot.textanim: 41 mixed-case letters fit one animated Stage draw without warm allocations" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("Every movement begins\nwith a change of direction",
+            TypeStyle { size_pt: 66.0, face: ui.FACE_SEMIBOLD })?
+        let st = Stage.new(CompiledTimeline.empty(0))
+        let lift: [TextAnimator; 1] = [TextAnimator { ty: -14.0, sx: 0.86, sy: 1.12, rotate_deg: 9.0, opacity: 0.75 }]
+        let sweep = RangeSelector { shape: RangeShape.Smooth, basis: RangeBasis.CharactersExcludingSpaces }
+        assert l.lines == 2 && l.non_spaces == 41
+        assert l.draw_error == .None && l.triangles.len() < bloodshot.gpu.GPU_MAX_TRIS
+        let caps = m.animator_layout("EVERY LITTLE THING WE DO\nWILL MAKE THE DIFFERENCE",
+            TypeStyle { size_pt: 52.0, face: ui.FACE_SEMIBOLD })?
+        assert caps.non_spaces == 41 && caps.draw_error == .None
+        assert st.animated_text(caps, 91.0, 185.0, lift, [sweep], 0) == .None
+        assert st.tris.len() > 0 && st.tris.len() <= 1024
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        let offsets: [f32; 3] = [-30.0, 20.0, -30.0]
+        let first_y: f32 = 0.0
+        for i in 0..3 {
+            let offset = offsets[i]
+            st.begin()
+            let range = RangeSelector { offset, ..sweep }
+            assert st.animated_text(l, 90.0, 190.0, lift, [range], 0) == .None
+            assert st.tris.len() == l.triangles.len() && st.dropped == 0
+            let y = std.simd.f32x2.to_array(st.tris[0].a)[1]
+            if i == 0 { first_y = y }
+            assert (y == first_y) == (i != 1)
+        }
+        assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+        let seen: u64 = 0
+        let next: u64 = 0
+        for i in 0..l.clusters.len() {
+            let start = next
+            while next < l.triangles.len() && l.triangles[next].cluster.to_u64() == i { next += 1 }
+            if next > start { seen += 1 }
+            assert (next == start) == l.clusters[i].space
+        }
+        assert seen == 41
+    }
+}

@@ -1,0 +1,296 @@
+/// Zero-phase banded-SPD filtering of solved directions, roots, arm twist, and head axes,
+/// backed by `BandSpd` Cholesky in `src/core/linalg.blood`.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Adds `weight * D^T D` for a 1D finite-difference stencil into a `BandSpd` of size `n`.
+priv fn perf_add_diff_gram(mut h: BandSpd, n: u64, stencil: [f64], weight: f64) fails { LinalgError } {
+    let k = stencil.len()
+    if n < k || weight == 0.0 { return }
+    for r in 0..(n - k + 1) {
+        for p in 0..k {
+            for q in 0..k {
+                band_spd_add_lower(mut h, r + p, r + q, weight * stencil[p] * stencil[q])?
+            }
+        }
+    }
+}
+
+/// Multiplies a symmetric banded matrix `h` by a dense matrix `x` (`n x c`).
+priv fn perf_band_mul_mat(h: BandSpd, x: Mat) -> Mat {
+    let n = h.n
+    let k = h.half_bw
+    let out = mat_zeros(n, x.cols)
+    for i in 0..n {
+        let j0 = if i > k { i - k } else { 0u64 }
+        let j1 = if i + k + 1 < n { i + k + 1 } else { n }
+        for j in j0..j1 {
+            let hij = band_spd_get(h, i, j)
+            if hij == 0.0 { continue }
+            for c in 0..x.cols {
+                out.data[i * x.cols + c] += hij * x.data[j * x.cols + c]
+            }
+        }
+    }
+    out
+}
+
+/// Fits a smooth correction to exact anchor values (`mask[i] == true`), eliminating fixed rows
+/// rather than using a penalty weight (matches `temporal.constrain`).
+priv fn perf_temporal_constrain(raw: Mat, fixed: Mat, mask: [bool], fps: f64) -> Mat fails { LinalgError } {
+    let n = raw.rows
+    if fixed.rows != n || fixed.cols != raw.cols || mask.len() != n {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let out = mat_clone(raw)
+    let any_fixed = false
+    let free: Vec<u64> = []
+    for i in 0..n {
+        if mask[i] {
+            any_fixed = true
+            for c in 0..raw.cols { out.data[i * raw.cols + c] = fixed.data[i * raw.cols + c] }
+        } else {
+            free.push(i)
+        }
+    }
+    if !any_fixed || free.len() == 0 { return out }
+
+    let w1 = 0.095 * fps
+    let w2 = 0.078 * fps
+    let h = band_spd_new(n, 2)
+    for i in 0..n { band_spd_add_lower(mut h, i, i, 1.0)? }
+    perf_add_diff_gram(mut h, n, [-1.0, 1.0], w1 * w1)?
+    perf_add_diff_gram(mut h, n, [1.0, -2.0, 1.0], w2 * w2 * w2 * w2)?
+
+    let residual = mat_sub(out, raw)?
+    let hr = perf_band_mul_mat(h, residual)
+
+    // Restricting a band-2 matrix to a strictly increasing index list preserves half-bandwidth <= 2.
+    let nf = free.len()
+    let hf = band_spd_new(nf, 2)
+    let rhs = mat_zeros(nf, raw.cols)
+    for a in 0..nf {
+        let ia = free[a]
+        let b0 = if a > 2 { a - 2 } else { 0u64 }
+        for b in b0..=a {
+            let ib = free[b]
+            if ia - ib <= 2 {
+                band_spd_add_lower(mut hf, a, b, band_spd_get(h, ia, ib))?
+            }
+        }
+        for c in 0..raw.cols { rhs.data[a * raw.cols + c] = -hr.data[ia * raw.cols + c] }
+    }
+    let delta = band_spd_solve_mat(hf, rhs)?
+    for a in 0..nf {
+        let ia = free[a]
+        for c in 0..raw.cols { out.data[ia * raw.cols + c] += delta.data[a * raw.cols + c] }
+    }
+    out
+}
+
+/// Whole-take zero-phase smoother keeping constant velocity and penalizing acceleration and jerk
+/// (matches `temporal.smooth`).
+priv fn perf_temporal_smooth(values: Mat, fps: f64, seconds: f64) -> Mat fails { LinalgError } {
+    let n = values.rows
+    if n == 0 { return mat_clone(values) }
+    let t = fps * seconds
+    let t2 = 0.65 * t
+    let w2 = t2 * t2 * t2 * t2
+    let t3 = t * t * t
+    let w3 = t3 * t3
+    let h = band_spd_new(n, 3)
+    for i in 0..n { band_spd_add_lower(mut h, i, i, 1.0)? }
+    perf_add_diff_gram(mut h, n, [1.0, -2.0, 1.0], w2)?
+    perf_add_diff_gram(mut h, n, [-1.0, 3.0, -3.0, 1.0], w3)?
+    band_spd_solve_mat(h, values)?
+}
+
+/// Smooths trunk directions (first 4) more strongly than limb directions, plus root trajectory
+/// (matches `temporal.settle`). `u` is frame-major `[n_frames * n_dirs]`.
+priv fn perf_temporal_settle(
+    u: [PerfVec3],
+    n_frames: u64,
+    n_dirs: u64,
+    root: [PerfVec3],
+    fps: f64,
+) -> (Vec<PerfVec3>, Vec<PerfVec3>) fails { LinalgError } {
+    if u.len() != n_frames * n_dirs || root.len() != n_frames {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let n_trunk = if n_dirs < 4 { n_dirs } else { 4u64 }
+    let n_limb = n_dirs - n_trunk
+    let tm = mat_zeros(n_frames, n_trunk * 3)
+    let lm = mat_zeros(n_frames, n_limb * 3)
+    let rm = mat_zeros(n_frames, 3)
+    for f in 0..n_frames {
+        for d in 0..n_trunk {
+            let v = u[f * n_dirs + d]
+            tm.data[f * n_trunk * 3 + d * 3] = v.x
+            tm.data[f * n_trunk * 3 + d * 3 + 1] = v.y
+            tm.data[f * n_trunk * 3 + d * 3 + 2] = v.z
+        }
+        for d in 0..n_limb {
+            let v = u[f * n_dirs + n_trunk + d]
+            lm.data[f * n_limb * 3 + d * 3] = v.x
+            lm.data[f * n_limb * 3 + d * 3 + 1] = v.y
+            lm.data[f * n_limb * 3 + d * 3 + 2] = v.z
+        }
+        rm.data[f * 3] = root[f].x
+        rm.data[f * 3 + 1] = root[f].y
+        rm.data[f * 3 + 2] = root[f].z
+    }
+    let ts = perf_temporal_smooth(tm, fps, 0.135)?
+    let ls = if n_limb > 0 { perf_temporal_smooth(lm, fps, 0.090)? } else { lm }
+    let rs = perf_temporal_smooth(rm, fps, 0.09)?
+    let out_u: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_dirs)
+    let out_r: Vec<PerfVec3> = Vec.with_capacity(n_frames)
+    for f in 0..n_frames {
+        for d in 0..n_trunk {
+            let b = f * n_trunk * 3 + d * 3
+            out_u.push(pv3_unit(pv3(ts.data[b], ts.data[b + 1], ts.data[b + 2])))
+        }
+        for d in 0..n_limb {
+            let b = f * n_limb * 3 + d * 3
+            out_u.push(pv3_unit(pv3(ls.data[b], ls.data[b + 1], ls.data[b + 2])))
+        }
+        out_r.push(pv3(rs.data[f * 3], rs.data[f * 3 + 1], rs.data[f * 3 + 2]))
+    }
+    (out_u, out_r)
+}
+
+/// Fits arm roll on a circle in a rotation-minimizing frame, comparing continuous unwrap against
+/// a low-winding constant start across 6 turn-reassignment solves (matches `temporal.twist`).
+priv fn perf_temporal_twist(uv: [(f64, f64)], fps: f64) -> Vec<f64> fails { LinalgError } {
+    let n = uv.len()
+    if n == 0 { return [] }
+    let weight = vec_zeros(n)
+    let phase = vec_zeros(n)
+    let best_i: u64 = 0
+    for i in 0..n {
+        let w = uv[i].0 * uv[i].0 + uv[i].1 * uv[i].1
+        weight[i] = w
+        phase[i] = std.f64.atan2(uv[i].1, uv[i].0)
+        if w > weight[best_i] { best_i = i }
+    }
+    let w1 = 0.23 * fps
+    let w2 = 0.16 * fps
+    let penalty = band_spd_new(n, 2)
+    perf_add_diff_gram(mut penalty, n, [-1.0, 1.0], w1 * w1)?
+    perf_add_diff_gram(mut penalty, n, [1.0, -2.0, 1.0], w2 * w2 * w2 * w2)?
+
+    let system = BandSpd { n, half_bw: penalty.half_bw, data: penalty.data.clone() }
+    for i in 0..n { band_spd_add_lower(mut system, i, i, weight[i] + 1.0e-9)? }
+    let factor = band_spd_factor(system)?
+
+    let unwrapped = perf_unwrap(phase.view_of(), std.f64.TAU)
+    let start_val = phase[best_i]
+    let theta = mat_zeros(n, 2)
+    for i in 0..n {
+        theta.data[i * 2] = unwrapped[i]
+        theta.data[i * 2 + 1] = start_val
+    }
+    let target = mat_zeros(n, 2)
+    let rhs = vec_zeros(n)
+    for _ in 0..6 {
+        for c in 0..2 {
+            for i in 0..n {
+                let turns = std.f64.round_ties_even((theta.data[i * 2 + c] - phase[i]) / std.f64.TAU)
+                let tgt = phase[i] + std.f64.TAU * turns
+                target.data[i * 2 + c] = tgt
+                rhs[i] = weight[i] * tgt
+            }
+            let sol = band_spd_solve_factored(factor, rhs.view_of())?
+            for i in 0..n { theta.data[i * 2 + c] = sol[i] }
+        }
+    }
+    let pt = perf_band_mul_mat(penalty, theta)
+    let cost0 = 0.0
+    let cost1 = 0.0
+    for i in 0..n {
+        let d0 = theta.data[i * 2] - target.data[i * 2]
+        let d1 = theta.data[i * 2 + 1] - target.data[i * 2 + 1]
+        cost0 += weight[i] * d0 * d0 + theta.data[i * 2] * pt.data[i * 2]
+        cost1 += weight[i] * d1 * d1 + theta.data[i * 2 + 1] * pt.data[i * 2 + 1]
+    }
+    let pick: u64 = if cost0 <= cost1 { 0 } else { 1 }
+    let out = vec_zeros(n)
+    for i in 0..n { out[i] = theta.data[i * 2 + pick] }
+    out
+}
+
+/// Aims head rotation using ear line and nose when visible, blended with `fallback` (matches `temporal.head`).
+priv fn perf_temporal_head(landmarks: PerfLandmarks, fallback: [PerfMat3], fps: f64) -> Vec<PerfMat3> fails { LinalgError } {
+    let n = landmarks.frames
+    if fallback.len() != n || landmarks.count < 9 {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let pair = mat_zeros(n, 6)
+    for f in 0..n {
+        let e0 = perf_lm_world(landmarks, f, 7)
+        let e1 = perf_lm_world(landmarks, f, 8)
+        let nose = perf_lm_world(landmarks, f, 0)
+        let right = pv3_sub(e0, e1)
+        let mid = pv3_scale(pv3_add(e0, e1), 0.5)
+        let front = pv3_sub(nose, mid)
+        let up = pv3_cross(front, right)
+        let ear_trust = std.f64.min(perf_lm_get(landmarks, f, 7, 5), perf_lm_get(landmarks, f, 8, 5))
+        let trust = std.f64.min(perf_lm_get(landmarks, f, 0, 5), ear_trust)
+        if !(pv3_norm(up) > 0.002) { trust = 0.0 }
+        let ax = pv3_unit(right)
+        let ay = pv3_unit(up)
+        let fx = pm3_col(fallback[f], 0)
+        let fy = pm3_col(fallback[f], 1)
+        let gx = pv3_add(fx, pv3_scale(pv3_sub(ax, fx), trust))
+        let gy = pv3_add(fy, pv3_scale(pv3_sub(ay, fy), trust))
+        let b = f * 6
+        pair.data[b] = gx.x
+        pair.data[b + 1] = gx.y
+        pair.data[b + 2] = gx.z
+        pair.data[b + 3] = gy.x
+        pair.data[b + 4] = gy.y
+        pair.data[b + 5] = gy.z
+    }
+    let sm = perf_temporal_smooth(pair, fps, 0.130)?
+    let out: Vec<PerfMat3> = Vec.with_capacity(n)
+    for f in 0..n {
+        let b = f * 6
+        let x = pv3_unit(pv3(sm.data[b], sm.data[b + 1], sm.data[b + 2]))
+        let y_raw = pv3(sm.data[b + 3], sm.data[b + 4], sm.data[b + 5])
+        let z = pv3_unit(pv3_cross(x, y_raw))
+        out.push(pm3_from_cols(x, pv3_cross(z, x), z))
+    }
+    out
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "perf temporal: smooth preserves linear ramp, constrain pins anchors, twist avoids false turn" {
+    let n: u64 = 20
+    let ramp = mat_zeros(n, 1)
+    for i in 0..n { ramp.data[i] = 0.5 + 0.1 * i.to_f64() }
+    let sm = perf_temporal_smooth(ramp, 30.0, 0.1)?
+    for i in 0..n { assert (sm.data[i] - ramp.data[i]).abs() < 1.0e-9 }
+
+    let raw = mat_zeros(10, 1)
+    let fixed = mat_zeros(10, 1)
+    fixed.data[0] = 1.0
+    fixed.data[9] = 1.0
+    let mask: [bool; 10] = [true, false, false, false, false, false, false, false, false, true]
+    let c = perf_temporal_constrain(raw, fixed, mask, 30.0)?
+    assert c.data[0] == 1.0 && c.data[9] == 1.0
+    assert c.data[4] > 0.0 && c.data[4] < 1.0
+
+    // Twist through a near-zero full-extension dip stays near 0 instead of winding by 2*pi.
+    let uv: Vec<(f64, f64)> = Vec.with_capacity(30)
+    for i in 0..30 {
+        if i >= 12 && i < 18 {
+            let a = (i - 12).to_f64() * 1.1
+            uv.push((1.0e-4 * std.f64.cos(a), 1.0e-4 * std.f64.sin(a)))
+        } else {
+            uv.push((1.0, 0.0))
+        }
+    }
+    let th = perf_temporal_twist(uv.view_of(), 30.0)?
+    for i in 0..30 { assert th[i].abs() < 0.05 }
+}

@@ -1,0 +1,619 @@
+/// Infers wrist attitude and finger flexion from wrist-matched hand observations.
+///
+/// Each observed hand gives 21 landmarks `(u, v, X, Y, Z)`. The palm frame fixes the wrist
+/// attitude relative to the forearm, while finger joint angles and spread are measured against
+/// the palm and smoothed through missing observations. Functions are `priv` (visible across
+/// `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Finger names in rig order.
+priv const PERF_FINGER_DIGITS: [str; 5] = ["Thumb", "Index", "Middle", "Ring", "Pinky"]
+
+/// The 30 finger joints in wire order: left hand then right hand, digit then link.
+priv const PERF_FINGER_NAMES: [str; 30] = [
+    "LeftHandThumb1", "LeftHandThumb2", "LeftHandThumb3",
+    "LeftHandIndex1", "LeftHandIndex2", "LeftHandIndex3",
+    "LeftHandMiddle1", "LeftHandMiddle2", "LeftHandMiddle3",
+    "LeftHandRing1", "LeftHandRing2", "LeftHandRing3",
+    "LeftHandPinky1", "LeftHandPinky2", "LeftHandPinky3",
+    "RightHandThumb1", "RightHandThumb2", "RightHandThumb3",
+    "RightHandIndex1", "RightHandIndex2", "RightHandIndex3",
+    "RightHandMiddle1", "RightHandMiddle2", "RightHandMiddle3",
+    "RightHandRing1", "RightHandRing2", "RightHandRing3",
+    "RightHandPinky1", "RightHandPinky2", "RightHandPinky3",
+]
+
+/// Carry-rig wrist joints for the left and right sides.
+priv const PERF_FINGER_WRIST_JOINTS: [u64; 2] = [6, 9]
+
+/// Maximum flexion in degrees for the proximal, middle, and distal finger links.
+priv const PERF_FINGER_FLEX_LIMIT_DEG: [f64; 3] = [85.0, 108.0, 80.0]
+
+priv const PERF_FINGER_RAD_PER_DEG: f64 = 0.017453292519943295
+priv const PERF_FINGER_SMOOTH_SECONDS: f64 = 0.081
+priv const PERF_FINGER_TRUST_FLOOR: f64 = 0.45
+priv const PERF_FINGER_WRIST_LIMIT: f64 = 1.20
+priv const PERF_FINGER_SPREAD_LIMIT: f64 = 0.35
+priv const PERF_FINGER_THUMB_FLEX: f64 = 0.8
+priv const PERF_FINGER_THUMB_CURL: f64 = 0.45
+priv const PERF_FINGER_GOOD_DOT: f64 = 0.99
+priv const PERF_FINGER_LANDMARKS: u64 = 21
+priv const PERF_FINGER_COORDS: u64 = 5
+priv const PERF_FINGER_HAND_VALUES: u64 = 105
+
+/// One hand observation: 21 landmarks of `(x, y, X, Y, Z)` in metres.
+pub struct PerfFingerHand {
+    pub data: [f64; 105]
+}
+
+/// Left/right hand pair for one picture; either hand may be absent.
+pub struct PerfFingerRow {
+    pub left: Option<PerfFingerHand>
+    pub right: Option<PerfFingerHand>
+}
+
+/// One applied swap interval from the recovery pass.
+pub struct PerfFingerSwap {
+    pub group: str
+    pub start: u64
+    pub stop: u64
+}
+
+/// Flattened observations `[frames, 2, 21, 5]` plus per-frame side validity `[frames, 2]`.
+pub struct PerfFingerObservations {
+    pub frames: u64
+    pub points: Vec<f64>
+    pub valid: Vec<bool>
+}
+
+/// Optional floor-level camera rotation (rows are right, up, back).
+pub struct PerfFingerCamera {
+    pub level: PerfMat3
+}
+
+/// Optional per-frame stabilized background similarity transforms.
+pub struct PerfFingerBackground {
+    pub m: Vec<PerfMat3>
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_finger_obs_point(obs: PerfFingerObservations, f: u64, side: u64, lm: u64, c: u64) -> f64 {
+    obs.points[(f * 2 + side) * PERF_FINGER_HAND_VALUES + lm * PERF_FINGER_COORDS + c]
+}
+
+priv fn perf_finger_store(mut obs: PerfFingerObservations, f: u64, side: u64, hand: PerfFingerHand) fails { PerfError } {
+    for k in 0..PERF_FINGER_HAND_VALUES {
+        if !std.f64.is_finite(hand.data[k]) {
+            fail PerfError { detail: "expected 21 finite x,y,X,Y,Z hand landmarks" }
+        }
+        obs.points[(f * 2 + side) * PERF_FINGER_HAND_VALUES + k] = hand.data[k]
+    }
+    obs.valid[f * 2 + side] = true
+}
+
+/// Validates hand rows, packs them, and applies recovery swaps matching `fingers._observations`.
+priv fn perf_finger_observations(
+    rows: [PerfFingerRow],
+    count: u64,
+    swaps: [PerfFingerSwap],
+) -> PerfFingerObservations fails { PerfError } {
+    if rows.len() != count {
+        fail PerfError { detail: "expected one left/right hand pair per picture" }
+    }
+    let valid: Vec<bool> = Vec.with_capacity(count * 2)
+    for _ in 0..(count * 2) { valid.push(false) }
+    let obs = PerfFingerObservations {
+        frames: count,
+        points: vec_zeros(count * 2 * PERF_FINGER_HAND_VALUES),
+        valid,
+    }
+    for f in 0..count {
+        let row = rows[f]
+        if row.left is .Some(h) { perf_finger_store(mut obs, f, 0, h)? }
+        if row.right is .Some(h) { perf_finger_store(mut obs, f, 1, h)? }
+    }
+    for s in 0..swaps.len() {
+        if swaps[s].group == "arms" || swaps[s].group == "wrists" {
+            let start = swaps[s].start
+            let stop = if swaps[s].stop < obs.frames { swaps[s].stop } else { obs.frames }
+            if start < stop {
+                for f in start..stop {
+                    let a = (f * 2) * PERF_FINGER_HAND_VALUES
+                    let b = a + PERF_FINGER_HAND_VALUES
+                    for k in 0..PERF_FINGER_HAND_VALUES {
+                        let t = obs.points[a + k]
+                        obs.points[a + k] = obs.points[b + k]
+                        obs.points[b + k] = t
+                    }
+                    let va = obs.valid[f * 2]
+                    obs.valid[f * 2] = obs.valid[f * 2 + 1]
+                    obs.valid[f * 2 + 1] = va
+                }
+            }
+        }
+    }
+    obs
+}
+
+/// Applies trust-weighted Gaussian smoothing across per-frame finger samples.
+priv fn perf_finger_filter_samples(
+    values: Mat,
+    good: [bool],
+    sigma: f64,
+    trust: [f64],
+) -> Mat {
+    let masked = mat_zeros(values.rows, values.cols)
+    for r in 0..values.rows {
+        if good[r] {
+            for c in 0..values.cols {
+                masked.data[r * values.cols + c] = values.data[r * values.cols + c]
+            }
+        }
+    }
+    let smoothed = perf_gaussian_cols(masked, sigma, PerfPadMode.Reflect)
+    let out = mat_zeros(values.rows, values.cols)
+    for r in 0..values.rows {
+        let denom = std.f64.max(PERF_FINGER_TRUST_FLOOR, trust[r])
+        for c in 0..values.cols {
+            out.data[r * values.cols + c] = smoothed.data[r * values.cols + c] / denom
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn perf_finger_angle_between(a: PerfVec3, b: PerfVec3) -> f64 {
+    std.f64.acos(std.f64.clamp(pv3_dot(a, b), -1.0, 1.0))
+}
+
+/// Solves wrist attitude and finger flexion/spread, updating `g` in place at the wrist joints.
+/// Matches `fingers.solve`; returns per-frame `30` finger rotation vectors and side validity.
+priv fn perf_finger_solve(
+    rows: [PerfFingerRow],
+    mut g: Vec<PerfMat3>,
+    fps: f64,
+    swaps: [PerfFingerSwap],
+    camera: Option<PerfFingerCamera>,
+    background: Option<PerfFingerBackground>,
+) -> (Vec<PerfVec3>, Vec<bool>) fails { PerfError } {
+    if g.len() % PERF_RIG_JOINTS != 0 {
+        fail PerfError { detail: "expected one rotation per carry-rig joint and picture" }
+    }
+    let frames = g.len() / PERF_RIG_JOINTS
+    let obs = perf_finger_observations(rows, frames, swaps)?
+    let valid = obs.valid.clone()
+
+    let xyz: Vec<PerfVec3> = Vec.with_capacity(frames * 2 * PERF_FINGER_LANDMARKS)
+    for f in 0..frames {
+        for side in 0..2u64 {
+            for lm in 0..PERF_FINGER_LANDMARKS {
+                let base = (f * 2 + side) * PERF_FINGER_HAND_VALUES + lm * PERF_FINGER_COORDS
+                xyz.push(pv3(obs.points[base + 2], obs.points[base + 3], obs.points[base + 4]))
+            }
+        }
+    }
+    if camera is .Some(cam) {
+        for v in mut xyz { v = pm3_mul_vec(cam.level, v) }
+    }
+    if background is .Some(bg) {
+        if bg.m.len() != frames {
+            fail PerfError { detail: "expected one background similarity per picture" }
+        }
+        for f in 0..frames {
+            let m = bg.m[f].m
+            let rn = std.f64.sqrt(m[0] * m[0] + m[1] * m[1])
+            let r00 = m[0] / rn
+            let r01 = m[1] / rn
+            let r10 = m[3] / rn
+            let r11 = m[4] / rn
+            for side in 0..2u64 {
+                for lm in 0..PERF_FINGER_LANDMARKS {
+                    let idx = (f * 2 + side) * PERF_FINGER_LANDMARKS + lm
+                    let v = xyz[idx]
+                    xyz[idx] = pv3(r00 * v.x + r01 * v.y, r10 * v.x + r11 * v.y, v.z)
+                }
+            }
+        }
+    }
+
+    let bends: Vec<PerfVec3> = Vec.with_capacity(frames * 30)
+    for _ in 0..(frames * 30) { bends.push(pv3_zero()) }
+    let sigma = fps * PERF_FINGER_SMOOTH_SECONDS
+    let caps: [f64; 3] = [
+        PERF_FINGER_FLEX_LIMIT_DEG[0] * PERF_FINGER_RAD_PER_DEG,
+        PERF_FINGER_FLEX_LIMIT_DEG[1] * PERF_FINGER_RAD_PER_DEG,
+        PERF_FINGER_FLEX_LIMIT_DEG[2] * PERF_FINGER_RAD_PER_DEG,
+    ]
+
+    for side in 0..2u64 {
+        let j = PERF_FINGER_WRIST_JOINTS[side]
+        let sign = if side == 0 { 1.0 } else { -1.0 }
+        let palm: Vec<PerfMat3> = Vec.with_capacity(frames)
+        let good: Vec<bool> = Vec.with_capacity(frames)
+        let good_f: Vec<f64> = Vec.with_capacity(frames)
+        for f in 0..frames {
+            let base = (f * 2 + side) * PERF_FINGER_LANDMARKS
+            let v0 = xyz[base]
+            let v5 = xyz[base + 5]
+            let v9 = xyz[base + 9]
+            let v13 = xyz[base + 13]
+            let v17 = xyz[base + 17]
+            let mean = pv3_scale(pv3_add(pv3_add(v5, v9), pv3_add(v13, v17)), 0.25)
+            let x = pv3_scale(pv3_unit(pv3_sub(mean, v0)), sign)
+            let y = pv3_unit(pv3_cross(pv3_sub(v5, v17), x))
+            let is_good = valid[f * 2 + side] && pv3_norm(y) > PERF_FINGER_GOOD_DOT
+            valid[f * 2 + side] = is_good
+            good.push(is_good)
+            good_f.push(if is_good { 1.0 } else { 0.0 })
+            if is_good {
+                palm.push(pm3_from_cols(x, y, pv3_cross(x, y)))
+            } else {
+                palm.push(g[f * PERF_RIG_JOINTS + j].clone())
+            }
+        }
+        let trust = perf_gaussian_1d(good_f.view_of(), sigma, PerfPadMode.Reflect)
+
+        let local = mat_zeros(frames, 3)
+        for f in 0..frames {
+            let rv = pm3_to_rotvec(pm3_mul(pm3_transpose(g[f * PERF_RIG_JOINTS + j]), palm[f]))
+            let norm = pv3_norm(rv)
+            let scale = std.f64.min(1.0, PERF_FINGER_WRIST_LIMIT / std.f64.max(1.0e-8, norm))
+            let clamped = pv3_scale(rv, scale)
+            local.data[f * 3] = clamped.x
+            local.data[f * 3 + 1] = clamped.y
+            local.data[f * 3 + 2] = clamped.z
+        }
+        let filtered_local = perf_finger_filter_samples(local, good.view_of(), sigma, trust.view_of())
+        for f in 0..frames {
+            let rv = pv3(
+                filtered_local.data[f * 3],
+                filtered_local.data[f * 3 + 1],
+                filtered_local.data[f * 3 + 2],
+            )
+            let correction = pm3_from_rotvec(rv)
+            g[f * PERF_RIG_JOINTS + j] = pm3_mul(g[f * PERF_RIG_JOINTS + j], correction)
+        }
+
+        let raw_angle = mat_zeros(frames, 15)
+        let raw_spread = mat_zeros(frames, 5)
+        for f in 0..frames {
+            let base = (f * 2 + side) * PERF_FINGER_LANDMARKS
+            let wrist = xyz[base]
+            let pz = pm3_col(palm[f], 2)
+            for d in 0..5u64 {
+                let c0 = xyz[base + 1 + d * 4]
+                let c1 = xyz[base + 2 + d * 4]
+                let c2 = xyz[base + 3 + d * 4]
+                let c3 = xyz[base + 4 + d * 4]
+                let s0 = pv3_unit(pv3_sub(c1, c0))
+                let s1 = pv3_unit(pv3_sub(c2, c1))
+                let s2 = pv3_unit(pv3_sub(c3, c2))
+                let incoming = pv3_unit(pv3_sub(c0, wrist))
+                let a0 = std.f64.min(perf_finger_angle_between(incoming, s0), caps[0])
+                let a1 = std.f64.min(perf_finger_angle_between(s0, s1), caps[1])
+                let a2 = std.f64.min(perf_finger_angle_between(s1, s2), caps[2])
+                raw_angle.data[f * 15 + d * 3] = a0
+                raw_angle.data[f * 15 + d * 3 + 1] = a1
+                raw_angle.data[f * 15 + d * 3 + 2] = a2
+                let sp = std.f64.asin(std.f64.clamp(pv3_dot(s0, pz), -1.0, 1.0))
+                raw_spread.data[f * 5 + d] = std.f64.clamp(
+                    sp, -PERF_FINGER_SPREAD_LIMIT, PERF_FINGER_SPREAD_LIMIT
+                )
+            }
+        }
+        let angle = perf_finger_filter_samples(raw_angle, good.view_of(), sigma, trust.view_of())
+        let spread = perf_finger_filter_samples(raw_spread, good.view_of(), sigma, trust.view_of())
+        for f in 0..frames {
+            for d in 0..5u64 {
+                let sp = spread.data[f * 5 + d]
+                for k in 0..3u64 {
+                    let ang = angle.data[f * 15 + d * 3 + k]
+                    let y = if d == 0 {
+                        sign * ang * PERF_FINGER_THUMB_FLEX
+                    } else if k == 0 {
+                        -sign * sp
+                    } else {
+                        0.0
+                    }
+                    let z = if d == 0 {
+                        -sign * ang * PERF_FINGER_THUMB_CURL
+                    } else {
+                        -sign * ang
+                    }
+                    bends[f * 30 + side * 15 + d * 3 + k] = pv3(0.0, y, z)
+                }
+            }
+        }
+    }
+    (bends, valid)
+}
+
+/// Expands finger rotation vectors into rotation matrices (matches `fingers.rotations`).
+priv fn perf_finger_rotations(rotvec: [PerfVec3]) -> Vec<PerfMat3> {
+    let out: Vec<PerfMat3> = Vec.with_capacity(rotvec.len())
+    for i in 0..rotvec.len() { out.push(pm3_from_rotvec(rotvec[i])) }
+    out
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn perf_finger_hand_open() -> PerfFingerHand {
+    let data: [f64; 105] = [0.0; 105]
+    let xs: [f64; 4] = [0.1, 0.13, 0.16, 0.19]
+    for i in 0..5u64 {
+        let z = 0.04 - 0.02 * i.to_f64()
+        for k in 0..4u64 {
+            let b = (1 + i * 4 + k) * 5
+            data[b + 2] = xs[k]
+            data[b + 3] = 0.0
+            data[b + 4] = z
+        }
+    }
+    PerfFingerHand { data }
+}
+
+priv fn perf_finger_hand_closed() -> PerfFingerHand {
+    let h = perf_finger_hand_open()
+    h.data[7 * 5 + 2] = 0.13
+    h.data[7 * 5 + 3] = -0.03
+    h.data[8 * 5 + 2] = 0.13
+    h.data[8 * 5 + 3] = -0.06
+    h
+}
+
+priv fn perf_finger_hand_point(h: PerfFingerHand, lm: u64) -> PerfVec3 {
+    let b = lm * 5
+    pv3(h.data[b + 2], h.data[b + 3], h.data[b + 4])
+}
+
+priv fn perf_finger_hand_put(mut h: PerfFingerHand, lm: u64, v: PerfVec3) {
+    let b = lm * 5
+    h.data[b + 2] = v.x
+    h.data[b + 3] = v.y
+    h.data[b + 4] = v.z
+}
+
+/// Open hand with extreme thumb, index, and middle bends and opposing spreads.
+priv fn perf_finger_hand_curled() -> PerfFingerHand {
+    let h = perf_finger_hand_open()
+    let d0 = pv3_unit(pv3(-0.5, 0.0, 1.0))
+    let neg = pv3_scale(d0, -1.0)
+    let step = 0.03
+    let t0 = perf_finger_hand_point(h, 1)
+    let t1 = pv3_add(t0, pv3_scale(d0, step))
+    let t2 = pv3_add(t1, pv3_scale(neg, step))
+    let t3 = pv3_add(t2, pv3_scale(d0, step))
+    perf_finger_hand_put(mut h, 2, t1)
+    perf_finger_hand_put(mut h, 3, t2)
+    perf_finger_hand_put(mut h, 4, t3)
+    let i0 = perf_finger_hand_point(h, 5)
+    let i1 = pv3_add(i0, pv3_scale(d0, step))
+    let i2 = pv3_add(i1, pv3_scale(neg, step))
+    let i3 = pv3_add(i2, pv3_scale(d0, step))
+    perf_finger_hand_put(mut h, 6, i1)
+    perf_finger_hand_put(mut h, 7, i2)
+    perf_finger_hand_put(mut h, 8, i3)
+    let m0 = perf_finger_hand_point(h, 9)
+    let m1 = pv3_add(m0, pv3_scale(neg, step))
+    let m2 = pv3_add(m1, pv3_scale(d0, step))
+    let m3 = pv3_add(m2, pv3_scale(neg, step))
+    perf_finger_hand_put(mut h, 10, m1)
+    perf_finger_hand_put(mut h, 11, m2)
+    perf_finger_hand_put(mut h, 12, m3)
+    h
+}
+
+priv fn perf_finger_identity_rig(count: u64) -> Vec<PerfMat3> {
+    let g: Vec<PerfMat3> = Vec.with_capacity(count * PERF_RIG_JOINTS)
+    for _ in 0..(count * PERF_RIG_JOINTS) { g.push(pm3_eye()) }
+    g
+}
+
+priv fn perf_finger_name_index(name: str) -> u64 {
+    for i in 0..30u64 {
+        if PERF_FINGER_NAMES[i] == name { return i }
+    }
+    99u64
+}
+
+priv fn perf_finger_rows_const(count: u64, hand: PerfFingerHand) -> Vec<PerfFingerRow> {
+    let rows: Vec<PerfFingerRow> = Vec.with_capacity(count)
+    for _ in 0..count { rows.push(PerfFingerRow { left: .Some(hand.clone()), right: .None }) }
+    rows
+}
+
+test "perf fingers: constants, observations, validation, and swaps" {
+    assert PERF_FINGER_DIGITS[0] == "Thumb" && PERF_FINGER_DIGITS[4] == "Pinky"
+    assert PERF_FINGER_NAMES[0] == "LeftHandThumb1" && PERF_FINGER_NAMES[29] == "RightHandPinky3"
+    assert perf_finger_name_index("RightHandIndex2") == 19u64
+    let h = perf_finger_hand_open()
+    h.data[0] = 1.0
+    h.data[3] = -2.0
+    let h2 = perf_finger_hand_open()
+    h2.data[0] = 7.0
+    let rows: Vec<PerfFingerRow> = [
+        PerfFingerRow { left: .Some(h.clone()), right: .Some(h2) },
+        PerfFingerRow { left: .Some(h), right: .None },
+    ]
+    let swaps: Vec<PerfFingerSwap> = [
+        PerfFingerSwap { group: "wrists", start: 0, stop: 1 },
+        PerfFingerSwap { group: "legs", start: 1, stop: 2 },
+    ]
+    let obs = perf_finger_observations(rows.view_of(), 2, swaps.view_of())?
+    assert obs.frames == 2 && perf_finger_obs_point(obs, 0, 0, 0, 0) == 7.0
+    assert perf_finger_obs_point(obs, 0, 1, 0, 3) == -2.0
+    assert perf_finger_obs_point(obs, 1, 0, 0, 0) == 1.0
+    assert obs.valid[0] && obs.valid[1] && obs.valid[2] && !obs.valid[3]
+    assert (try perf_finger_observations(rows.view_of(), 3, swaps.view_of())).is_err()
+    let bad = perf_finger_hand_open()
+    bad.data[0] = std.f64.NAN
+    let bad_rows: Vec<PerfFingerRow> = [PerfFingerRow { left: .Some(bad), right: .None }]
+    assert (try perf_finger_observations(bad_rows.view_of(), 1, swaps.view_of())).is_err()
+}
+
+test "perf fingers: palm attitude and camera set the wrist rotation" {
+    let count: u64 = 20
+    let rows = perf_finger_rows_const(count, perf_finger_hand_open())
+    let g = perf_finger_identity_rig(count)
+    let start = pm3_from_rotvec(pv3(0.0, 0.4, 0.0))
+    for f in 0..count {
+        g[f * PERF_RIG_JOINTS + 6] = start.clone()
+        g[f * PERF_RIG_JOINTS + 9] = start.clone()
+    }
+    let swaps: Vec<PerfFingerSwap> = []
+    let (bends, valid) = perf_finger_solve(
+        rows.view_of(), mut g, 25.0, swaps.view_of(), .None, .None
+    )?
+    let x = pv3_unit(pv3(0.1, 0.0, -0.01))
+    let y = pv3(0.0, 1.0, 0.0)
+    let expected = pm3_from_cols(x, y, pv3_cross(x, y))
+    for f in 0..count {
+        let r = g[f * PERF_RIG_JOINTS + 6]
+        for i in 0..9 { assert (r.m[i] - expected.m[i]).abs() < 1.0e-9 }
+        assert (pm3_det(r) - 1.0).abs() < 1.0e-9
+        let rr = g[f * PERF_RIG_JOINTS + 9]
+        for i in 0..9 { assert (rr.m[i] - start.m[i]).abs() < 1.0e-12 }
+        assert valid[f * 2] && !valid[f * 2 + 1]
+    }
+    let mats = perf_finger_rotations(bends.view_of())
+    assert mats.len() == count * 30
+    for f in 0..count { assert pv3_norm(bends[f * 30 + 15]) == 0.0 }
+    let g2 = perf_finger_identity_rig(count)
+    let level = pm3_from_rotvec(pv3(0.1, -0.2, 0.3))
+    perf_finger_solve(
+        rows.view_of(), mut g2, 25.0, swaps.view_of(),
+        .Some(PerfFingerCamera { level: level.clone() }), .None
+    )?
+    let rotated = pm3_mul(level, expected)
+    for f in 0..count {
+        let r = g2[f * PERF_RIG_JOINTS + 6]
+        for i in 0..9 { assert (r.m[i] - rotated.m[i]).abs() < 1.0e-9 }
+    }
+    let g3 = perf_finger_identity_rig(count)
+    let turn = pm3_from_rotvec(pv3(0.0, 0.0, 0.5))
+    let frames: Vec<PerfMat3> = Vec.with_capacity(count)
+    for _ in 0..count { frames.push(turn.clone()) }
+    perf_finger_solve(
+        rows.view_of(), mut g3, 25.0, swaps.view_of(),
+        .None, .Some(PerfFingerBackground { m: frames })
+    )?
+    let turned = pm3_mul(turn, expected)
+    for f in 0..count {
+        let r = g3[f * PERF_RIG_JOINTS + 6]
+        for i in 0..9 { assert (r.m[i] - turned.m[i]).abs() < 1.0e-9 }
+    }
+}
+
+test "perf fingers: flexion, spread, and thumb limits clamp" {
+    let count: u64 = 24
+    let rows = perf_finger_rows_const(count, perf_finger_hand_curled())
+    let g = perf_finger_identity_rig(count)
+    let swaps: Vec<PerfFingerSwap> = []
+    let (rv, valid) = perf_finger_solve(
+        rows.view_of(), mut g, 25.0, swaps.view_of(), .None, .None
+    )?
+    let r85 = 85.0 * PERF_FINGER_RAD_PER_DEG
+    let r108 = 108.0 * PERF_FINGER_RAD_PER_DEG
+    let r80 = 80.0 * PERF_FINGER_RAD_PER_DEG
+    let f: u64 = 12
+    let t1 = perf_finger_name_index("LeftHandThumb1")
+    let t2 = perf_finger_name_index("LeftHandThumb2")
+    let t3 = perf_finger_name_index("LeftHandThumb3")
+    let i1 = perf_finger_name_index("LeftHandIndex1")
+    let i2 = perf_finger_name_index("LeftHandIndex2")
+    let i3 = perf_finger_name_index("LeftHandIndex3")
+    let m1 = perf_finger_name_index("LeftHandMiddle1")
+    let m2 = perf_finger_name_index("LeftHandMiddle2")
+    let m3 = perf_finger_name_index("LeftHandMiddle3")
+    let base = f * 30
+    assert (rv[base + i1].y + 0.35).abs() < 1.0e-6
+    assert (rv[base + i1].z + r85).abs() < 1.0e-6
+    assert (rv[base + i2].z + r108).abs() < 1.0e-6
+    assert (rv[base + i3].z + r80).abs() < 1.0e-6
+    assert (rv[base + m1].y - 0.35).abs() < 1.0e-6
+    assert rv[base + m1].z < -1.0 && rv[base + m1].z > -r85
+    assert (rv[base + m2].z + r108).abs() < 1.0e-6
+    assert (rv[base + m3].z + r80).abs() < 1.0e-6
+    assert (rv[base + t1].y - 0.8 * r85).abs() < 1.0e-6
+    assert (rv[base + t1].z + 0.45 * r85).abs() < 1.0e-6
+    assert (rv[base + t2].y - 0.8 * r108).abs() < 1.0e-6
+    assert (rv[base + t3].z + 0.45 * r80).abs() < 1.0e-6
+    for k in 0..30u64 {
+        assert rv[base + k].x == 0.0
+        if k >= 15 { assert rv[base + k] == pv3_zero() }
+    }
+    assert valid[f * 2] && !valid[f * 2 + 1]
+}
+
+test "perf fingers: observed curl moves one hand and releases after loss" {
+    let n: u64 = 100
+    let open = perf_finger_hand_open()
+    let closed = perf_finger_hand_closed()
+    let rows: Vec<PerfFingerRow> = Vec.with_capacity(n)
+    for i in 0..n {
+        let hand: Option<PerfFingerHand> = if i < 25 {
+            .Some(open.clone())
+        } else if i < 70 {
+            .Some(closed.clone())
+        } else {
+            .None
+        }
+        rows.push(PerfFingerRow { left: hand, right: .None })
+    }
+    let g = perf_finger_identity_rig(n)
+    let swaps: Vec<PerfFingerSwap> = []
+    let (rv, valid) = perf_finger_solve(
+        rows.view_of(), mut g, 25.0, swaps.view_of(), .None, .None
+    )?
+    let index = perf_finger_name_index("LeftHandIndex2")
+    assert rv[10 * 30 + index].z.abs() < 0.01
+    assert rv[45 * 30 + index].z < -1.3
+    assert rv[99 * 30 + index].z.abs() < 0.01
+    for f in 0..n {
+        assert !valid[f * 2 + 1]
+        for k in 15..30u64 { assert rv[f * 30 + k] == pv3_zero() }
+        for j in 0..PERF_RIG_JOINTS {
+            assert (pm3_det(g[f * PERF_RIG_JOINTS + j]) - 1.0).abs() < 1.0e-7
+        }
+    }
+}
+
+test "perf fingers: missing frames bridge short gaps and fade on loss" {
+    let closed = perf_finger_hand_closed()
+    let index = perf_finger_name_index("LeftHandIndex2")
+    let swaps: Vec<PerfFingerSwap> = []
+    let n: u64 = 40
+    let rows: Vec<PerfFingerRow> = Vec.with_capacity(n)
+    for i in 0..n {
+        let hand: Option<PerfFingerHand> = if i == 20 || i == 21 {
+            .None
+        } else {
+            .Some(closed.clone())
+        }
+        rows.push(PerfFingerRow { left: hand, right: .None })
+    }
+    let g = perf_finger_identity_rig(n)
+    let (rv, valid) = perf_finger_solve(
+        rows.view_of(), mut g, 25.0, swaps.view_of(), .None, .None
+    )?
+    let held = rv[19 * 30 + index].z
+    assert held < -1.3
+    assert (rv[20 * 30 + index].z - held).abs() < 1.0e-9
+    assert (rv[21 * 30 + index].z - held).abs() < 1.0e-9
+    assert !valid[20 * 2] && !valid[21 * 2] && valid[19 * 2] && valid[22 * 2]
+    let long_rows: Vec<PerfFingerRow> = Vec.with_capacity(n)
+    for i in 0..n {
+        let hand: Option<PerfFingerHand> = if i >= 10 && i < 30 {
+            .None
+        } else {
+            .Some(closed.clone())
+        }
+        long_rows.push(PerfFingerRow { left: hand, right: .None })
+    }
+    let g2 = perf_finger_identity_rig(n)
+    let (rv2, _) = perf_finger_solve(
+        long_rows.view_of(), mut g2, 25.0, swaps.view_of(), .None, .None
+    )?
+    assert rv2[10 * 30 + index].z < -1.0
+    assert rv2[20 * 30 + index].z.abs() < 1.0e-12
+}

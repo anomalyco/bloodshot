@@ -1,0 +1,582 @@
+/// Control CLI for the native Bloodshot desktop viewer (`bloodshot.viewer`), called by `scripts/view`.
+/// Talks to a running viewer through atomic JSON files under `<control-dir>/{cmd,reply}`, or
+/// posts an exported annotation review to an OpenCode session (`steer`).
+namespace tools.viewer
+
+priv const DEFAULT_SERVER: str = "http://127.0.0.1:4096"
+priv const DEFAULT_CONTROL_DIR: str = "target/viewer"
+priv const DEFAULT_TIMEOUT: f64 = 15.0
+
+priv const COMMANDS: [str; 26] = [
+    "ping", "state", "quit", "open", "compare",
+    "playlist-set", "playlist-load", "playlist-add", "playlist-select", "playlist-clear",
+    "camera", "frame", "play", "pause", "mode", "blind", "inspect", "caption",
+    "pin", "highlight", "annotations", "clear-annotations", "reload", "sidebar",
+    "screenshot", "steer",
+]
+priv const KINDS: [str; 5] = ["image", "compare", "glb", "film", "binary"]
+priv const MODES: [str; 3] = ["single", "split", "side_by_side"]
+/// Item fields in Python's `item_from_args` order.
+priv const ITEM_FIELDS: [str; 16] = [
+    "kind", "target", "target_b", "title", "subtitle", "label_a", "label_b", "caption",
+    "workdir", "frame", "yaw", "elevation", "distance", "lift", "mode", "split_pos",
+]
+
+/// Bad CLI invocation (exit 2, message on stderr).
+priv struct Usage { detail: str }
+/// Runtime or malformed-input failure outside JSON replies (exit 1, message on stderr).
+priv struct Refused { detail: str }
+
+priv fn usage_err(detail: str) -> Usage { Usage { detail: detail.clone() } }
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+/// How an option parses: `Flag` takes no value; the rest take one argument.
+@derive(Copy, Eq)
+priv enum OptKind { Flag, Str, Int, Float, Kind, Mode }
+
+priv struct Parsed {
+    cmd: str = ""
+    help: bool = false
+    /// Keyed by validated option/field name with underscores (e.g. `target_b`, `control_dir`).
+    opts: Map<str, std.json.Value> = Map.new()
+    pos: Vec<str> = []
+}
+
+priv enum Action {
+    Send { op: str, payload: str }
+    Done { code: u8 }
+}
+
+// ── JSON formatting ────────────────────────────────────────────────────────────────────────────
+
+/// Expands compact RFC 8259 JSON to Python's default `", "` and `": "` separators for stdout.
+priv fn spaced_json(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + 16)
+    let in_str = false
+    let esc = false
+    for b in bytes {
+        out.push(b)
+        if in_str {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
+        } else if b == '"' { in_str = true } else if b == ',' || b == ':' { out.push(' ') }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn emit_json(compact: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${spaced_json(compact)}\n")?
+}
+
+priv fn error_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn emit_err(msg: str, code: u8) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit_json(error_json(msg))?
+    code
+}
+
+priv fn opt_str(opts: Map<str, std.json.Value>, key: str) -> Option<str> {
+    if opts.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn opt_flag(opts: Map<str, std.json.Value>, key: str) -> bool {
+    opts.get_view(key).is_some()
+}
+
+priv fn put_opt(mut w: std.json.Writer, opts: Map<str, std.json.Value>, key: str) {
+    if opts.get_view(key) is .Some(v) { w.field(key, v) }
+}
+
+priv fn set_str(mut opts: Map<str, std.json.Value>, key: str, value: str) {
+    let k = key.clone()
+    let v = std.json.Value.Str { value: value.clone() }
+    opts.insert(move k, move v)
+}
+
+// ── Paths and files ────────────────────────────────────────────────────────────────────────────
+
+/// Follows symlinks so behaviour matches Python's `Path.is_file()`.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == std.sys.FileKind.File
+}
+
+priv fn trim_end_slashes(s: str, keep_root: bool) -> str {
+    let bytes: [u8] = s
+    let end = bytes.len()
+    let min_len: u64 = if keep_root && end > 0 && bytes[0] == '/' { 1 } else { 0 }
+    while end > min_len && bytes[end - 1] == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// Joins like `pathlib.Path(base) / child`, stripping trailing slashes and leading `.`.
+priv fn join_path(base: str, child: str) -> str {
+    if base.len() == 0 || base == "." { child.clone() } else { std.path.join(trim_end_slashes(base, true), child) }
+}
+
+/// Replaces the final suffix of the basename with `.txt`, matching `Path.with_suffix(".txt")`.
+priv fn with_txt_suffix(path: str) -> str {
+    let bytes: [u8] = path
+    let n = bytes.len()
+    let start: u64 = 0
+    for i in 0..n { if bytes[i] == '/' { start = i + 1 } }
+    let j = n
+    while j > start + 1 {
+        j -= 1
+        if bytes[j] == '.' { return "${path[0..j]}.txt" }
+    }
+    "$path.txt"
+}
+
+/// Matches `os.path.abspath`: lexical normalization against cwd so missing parents still work.
+priv fn abs_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".")?, path) })
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn read_utf8(path: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+        std.Malformed { .. } => fail refused("$path: invalid UTF-8")
+    }
+}
+
+priv fn load_json_arg(raw: str) -> std.json.Value needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let text = if is_file(raw) { read_utf8(raw)? } else { raw.clone() }
+    std.json.Value.parse(text) catch {
+        std.json.Bad { at, expected, .. } => fail refused("invalid JSON at byte $at (expected $expected)")
+    }
+}
+
+// ── Scalar parsing ─────────────────────────────────────────────────────────────────────────────
+
+priv fn has_str(items: [str], needle: str) -> bool {
+    for item in items { if item == needle { return true } }
+    false
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Negative numeric literals (`-1`, `-.5`, `-45.5`) count as values, not flags, like `argparse`.
+priv fn is_neg_number(s: str) -> bool {
+    let b: [u8] = s
+    b.len() >= 2 && b[0] == '-' && (is_digit(b[1]) || (b[1] == '.' && b.len() >= 3 && is_digit(b[2])))
+}
+
+priv fn parse_bool_val(raw: str) -> Option<bool> {
+    let v = std.text.lower(raw.trim())
+    if v == "1" || v == "true" || v == "yes" || v == "on" || v == "open" { .Some(true) }
+    else if v == "0" || v == "false" || v == "no" || v == "off" || v == "close" || v == "closed" { .Some(false) }
+    else { .None }
+}
+
+priv fn require_i64(flag: str, raw: str) -> i64 fails { Usage } {
+    let s = raw.trim()
+    let b: [u8] = s
+    let body = if b.len() >= 2 && b[0] == '+' && is_digit(b[1]) { s[1..].clone() } else { s }
+    std.num.parse_i64(body) catch {
+        std.Malformed { .. } => fail usage_err("argument $flag: invalid int value: '$raw'")
+        std.Overflow { .. } => fail usage_err("argument $flag: invalid int value: '$raw'")
+    }
+}
+
+/// Normalizes Python float spellings (`.5`, `-.5`, `+1`, `1.`) before `std.num.parse_f64`.
+priv fn parse_f64_arg(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    let neg = b[0] == '-'
+    let start: u64 = if neg || b[0] == '+' { 1 } else { 0 }
+    if start >= b.len() { return .None }
+    let rest = s[start..]
+    let rb: [u8] = rest
+    let norm = if neg { "-" } else { "" }
+    if rb[0] == '.' {
+        if rb.len() < 2 || !is_digit(rb[1]) { return .None }
+        norm.push("0")
+    }
+    norm.push(rest)
+    if rb[rb.len() - 1] == '.' { norm.push("0") }
+    let x = std.num.parse_f64(norm) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+priv fn require_f64(flag: str, raw: str) -> f64 fails { Usage } {
+    let .Some(x) = parse_f64_arg(raw) else { fail usage_err("argument $flag: invalid float value: '$raw'") }
+    x
+}
+
+priv fn require_choice(flag: str, raw: str, choices: [str]) -> str fails { Usage } {
+    if has_str(choices, raw) { return raw.clone() }
+    let list: Vec<str> = []
+    for c in choices { list.push("'$c'") }
+    fail usage_err("argument $flag: invalid choice: '$raw' (choose from ${std.text.join(list, ", ")})")
+}
+
+// ── CLI parser ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn opt_kind(cmd: str, key: str) -> Option<OptKind> {
+    if key == "control_dir" { return .Some(.Str) }
+    if key == "timeout" { return .Some(.Float) }
+    if (cmd == "state" && key == "cached") || (cmd == "camera" && key == "reset")
+        || (cmd == "frame" && (key == "play" || key == "pause")) || (cmd == "highlight" && key == "clear") {
+        return .Some(.Flag)
+    }
+    let item = cmd == "open" || cmd == "compare" || cmd == "playlist-add"
+    if (item || cmd == "camera") && (key == "yaw" || key == "elevation" || key == "distance" || key == "lift") {
+        return .Some(.Float)
+    }
+    if (item || cmd == "mode") && key == "split_pos" { return .Some(.Float) }
+    if item {
+        if key == "kind" { return .Some(.Kind) }
+        if key == "mode" { return .Some(.Mode) }
+        if key == "frame" { return .Some(.Int) }
+        if has_str(["target_b", "title", "subtitle", "label_a", "label_b", "caption", "workdir"], key) { return .Some(.Str) }
+    }
+    if cmd == "playlist-set" && key == "title" { return .Some(.Str) }
+    if cmd == "playlist-add" && key == "json" { return .Some(.Str) }
+    if cmd == "caption" && (key == "caption" || key == "subtitle" || key == "toast") { return .Some(.Str) }
+    if cmd == "pin" && key == "note" { return .Some(.Str) }
+    if cmd == "highlight" && key == "draw_index" { return .Some(.Int) }
+    if cmd == "highlight" && (key == "u" || key == "v") { return .Some(.Float) }
+    if cmd == "steer" && has_str(["session", "file", "server", "message"], key) { return .Some(.Str) }
+    .None
+}
+
+priv fn parse_args(args: [str]) -> Parsed fails { Usage } {
+    let p = Parsed {}
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !end_opts && arg == "--" { end_opts = true; continue }
+        if !end_opts && arg.starts_with("-") && arg != "-" && !is_neg_number(arg) {
+            if arg == "-h" || arg == "--help" { p.help = true; return p }
+            let at = std.text.find(arg, "=") ?? arg.len()
+            let name = arg[0..at]
+            let eq_val: Option<str> = if at < arg.len() { .Some(arg[at + 1..].clone()) } else { .None }
+            let key = if name.starts_with("--") && !name.contains("_") { name[2..].clone().replace("-", "_") } else { "" }
+            let .Some(kind) = opt_kind(p.cmd, key) else { fail usage_err("unrecognized arguments: $arg") }
+            if kind == .Flag {
+                if eq_val.is_some() { fail usage_err("argument $name: ignored explicit argument") }
+                if (key == "play" && opt_flag(p.opts, "pause")) || (key == "pause" && opt_flag(p.opts, "play")) {
+                    let other = if key == "play" { "--pause" } else { "--play" }
+                    fail usage_err("argument $name: not allowed with argument $other")
+                }
+                let bv = std.json.Value.Bool { value: true }
+                p.opts.insert(move key, move bv)
+            } else {
+                let raw = match eq_val {
+                    .Some(v) => v
+                    .None => {
+                        if i >= args.len() { fail usage_err("argument $name: expected one argument") }
+                        let next = args[i]
+                        if next.starts_with("-") && next != "-" && !is_neg_number(next) {
+                            fail usage_err("argument $name: expected one argument")
+                        }
+                        i += 1
+                        next.clone()
+                    }
+                }
+                let val = match kind {
+                    .Str => std.json.Value.Str { value: move raw }
+                    .Int => std.json.Value.from_i64(require_i64(name, raw)?)
+                    .Float => std.json.Value.from_f64(require_f64(name, raw)?)
+                    .Kind => std.json.Value.Str { value: require_choice(name, raw, KINDS)? }
+                    .Mode => std.json.Value.Str { value: require_choice(name, raw, MODES)? }
+                    .Flag => std.json.Value.Bool { value: true }
+                }
+                p.opts.insert(move key, move val)
+            }
+        } else if p.cmd.len() == 0 {
+            let _ = require_choice("cmd", arg, COMMANDS)?
+            p.cmd = arg.clone()
+        } else {
+            // Match argparse's left-to-right assignment when `compare` mixes positional `target_b` and `--target-b`.
+            if p.cmd == "compare" && p.pos.len() == 1 { set_str(mut p.opts, "target_b", arg) }
+            p.pos.push(arg.clone())
+        }
+    }
+    if p.cmd.len() == 0 { fail usage_err("the following arguments are required: cmd") }
+    p
+}
+
+priv fn check_pos(cmd: str, pos: Vec<str>, min: u64, max: u64, names: str) fails { Usage } {
+    if pos.len() < min { fail usage_err("$cmd: the following arguments are required: $names") }
+    if pos.len() > max { fail usage_err("unrecognized arguments: ${pos[max]}") }
+}
+
+priv fn help_text(cmd: str) -> str {
+    let base =
+        "  -h, --help                show this help message and exit\n  --control-dir DIR         Viewer control directory (default: $$BLOODSHOT_VIEWER_DIR or target/viewer)\n  --timeout SECONDS         Reply timeout in seconds\n"
+    if cmd.len() > 0 { return "usage: viewer_ctl $cmd [-h] [--control-dir DIR] [--timeout SECONDS] [args...]\n\noptions:\n$base" }
+    "usage: viewer_ctl [-h] [--control-dir DIR] [--timeout SECONDS] <command> ...\n\ncommands:\n  ${std.text.join(COMMANDS.to_vec(), ", ")}\n\noptions:\n$base"
+}
+
+// ── Viewer IPC and steer ───────────────────────────────────────────────────────────────────────
+
+/// Reads and unlinks a viewer reply file; non-object JSON becomes `malformed reply`.
+priv fn parse_reply_file(reply_path: str) -> (str, bool) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    defer { remove_quiet(reply_path) }
+    let raw = read_utf8(reply_path)?
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { at, expected, .. } => fail refused("invalid JSON in reply at byte $at (expected $expected)")
+    }
+    if !val.is_object() { return (error_json("malformed reply"), false) }
+    let ok = val.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+    (val.encode(), ok)
+}
+
+priv fn send_cmd(ctrl_dir: str, op: str, payload: str, timeout: f64) -> (str, bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    let cmd_dir = join_path(ctrl_dir, "cmd")
+    let reply_dir = join_path(ctrl_dir, "reply")
+    std.sys.Fs.make_dir_all(cmd_dir)?
+    std.sys.Fs.make_dir_all(reply_dir)?
+    let wall_ns = std.sys.Clock.wall().ns
+    let wall_us: u64 = if wall_ns > 0 { (wall_ns / 1000).to_u64() } else { 0 }
+    let (pid, nonce) = std.sys.Fs.temp_seed("viewer-cmd")
+    let cmd_id = "${wall_us}_${pid}_${std.text.fmt_hex_u64(nonce & 0xffff_ffff, 8)}"
+    let cmd_path = join_path(cmd_dir, "$cmd_id.json")
+    let reply_path = join_path(reply_dir, "$cmd_id.json")
+    std.sys.Fs.write_atomic(cmd_path, payload)?
+    if timeout > 0.0 {
+        let limit_ns = (if timeout > 1.0e9 { 1.0e9 } else { timeout } * 1.0e9).to_u64()
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < limit_ns {
+            if std.sys.Fs.exists(reply_path)? { return parse_reply_file(reply_path)? }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    remove_quiet(cmd_path)
+    (error_json("timed out after ${std.text.fmt_f64_fixed(timeout, 1)}s waiting for viewer reply (op=$op)"), false)
+}
+
+/// Builds the JSON POST body for `steer`, appending the optional sibling `.txt` summary.
+priv fn build_steer_body(ann_path: str, review_raw: str, message: Option<str>, txt: Option<str>) -> str {
+    let pretty = std.json.format_pretty(review_raw) catch { std.json.Bad { .. } => review_raw.clone() }
+    let parts: Vec<str> = ["From bloodshot viewer annotation review:"]
+    if message is .Some(m) && m.len() > 0 { parts.push(m.trim()) }
+    if txt is .Some(t) { parts.push(t.trim()) }
+    parts.push("Annotation JSON ($ann_path):\n```json\n$pretty\n```")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", std.text.join(parts, "\n\n"))
+    w.field_str("delivery", "steer")
+    w.end_object()
+    spaced_json(w.finish())
+}
+
+priv fn do_steer(ctrl_dir: str, opts: Map<str, std.json.Value>, timeout: f64) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let session = match opt_str(opts, "session") {
+        .Some(s) if s.len() > 0 => s
+        _ => return emit_err("steer requires --session <id>", 2)?
+    }
+    let ann_path = match opt_str(opts, "file") {
+        .Some(f) if f.len() > 0 => f
+        _ => join_path(join_path(ctrl_dir, "annotations"), "latest.json")
+    }
+    if !is_file(ann_path) { return emit_err("annotation file not found: $ann_path", 1)? }
+    let raw = read_utf8(ann_path)?
+    let review = std.json.Value.parse(raw) catch {
+        std.json.Bad { at, expected, .. } => return emit_err("invalid JSON in $ann_path: at byte $at (expected $expected)", 1)?
+    }
+    let txt_path = with_txt_suffix(ann_path)
+    let txt: Option<str> = if is_file(txt_path) { .Some(read_utf8(txt_path)?) } else { .None }
+    let body = build_steer_body(ann_path, review.encode(), opt_str(opts, "message"), txt)
+    if timeout <= 0.0 { return emit_err("timed out", 1)? }
+    let server = opt_str(opts, "server") ?? DEFAULT_SERVER
+    let max_time = std.text.fmt_f64_fixed(if timeout < 0.001 { 0.001 } else { timeout }, 3)
+    // `tools` stays std-only without `.Net`, so `curl` handles HTTP/TLS and timeouts. It doesn't
+    // follow redirects: a redirected POST arrives without its body.
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "-q", "-g", "-sS", "-H", "Content-Type: application/json",
+        "--data-binary", "@-", "--max-time", max_time, "-w", "\n%{http_code}",
+        "--", "${trim_end_slashes(server, false)}/api/session/$session/prompt",
+    ]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // Keep going on write error so `close()` still captures `curl`'s stderr when it exits early.
+    child.write_all(body) ?? ()
+    let out = child.close()?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let detail = out.stderr.trim()
+        return emit_err(if detail.len() > 0 { detail } else { "curl failed" }, 1)?
+    }
+    let split = std.text.rfind(out.stdout, "\n") ?? 0
+    let resp_body = out.stdout[0..split].clone()
+    let code_str = if split < out.stdout.len() { out.stdout[split + 1..].trim() } else { "" }
+    let code = std.num.parse_u64(code_str) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if code >= 200 && code < 300 {
+        w.field_bool("ok", true)
+        w.field_u64("status", code)
+        w.field_str("session", session)
+        w.field_str("response", resp_body)
+        w.end_object(); emit_json(w.finish())?; return 0
+    }
+    w.field_bool("ok", false); w.field_u64("status", code)
+    w.field_str("error", if resp_body.len() > 0 { resp_body } else { "HTTP Error $code" })
+    w.end_object(); emit_json(w.finish())?; 1
+}
+
+// ── Command dispatch ───────────────────────────────────────────────────────────────────────────
+
+priv fn put_item(mut w: std.json.Writer, opts: Map<str, std.json.Value>, kind_last: bool) {
+    for f in ITEM_FIELDS {
+        if !(kind_last && f == "kind") { put_opt(mut w, opts, f) }
+    }
+    if kind_last { put_opt(mut w, opts, "kind") }
+}
+
+priv fn build_action(ctrl_dir: str, mut p: Parsed, timeout: f64) -> Action
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Usage, Refused, std.sys.IoError } {
+    let cmd = p.cmd.clone()
+    if cmd == "steer" {
+        check_pos(cmd, p.pos, 0, 0, "")?
+        return .Done { code: do_steer(ctrl_dir, p.opts, timeout)? }
+    }
+    if cmd == "state" && opt_flag(p.opts, "cached") {
+        check_pos(cmd, p.pos, 0, 0, "")?
+        let sp = join_path(ctrl_dir, "state.json")
+        if !is_file(sp) { return .Done { code: emit_err("state file not found: $sp", 1)? } }
+        std.sys.Stdio.write_out("${read_utf8(sp)?.trim()}\n")?
+        return .Done { code: 0 }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let op = cmd.replace("-", "_")
+    if cmd == "compare" { op = "open" } else if cmd == "playlist-load" { op = "playlist_set" }
+    w.field_str("op", op)
+    if has_str(["ping", "state", "quit", "play", "pause", "annotations", "reload", "clear-annotations", "playlist-clear"], cmd) {
+        check_pos(cmd, p.pos, 0, 0, "")?
+    } else if cmd == "open" {
+        check_pos(cmd, p.pos, 1, 1, "target")?
+        set_str(mut p.opts, "target", p.pos[0])
+        put_item(mut w, p.opts, false)
+    } else if cmd == "compare" {
+        check_pos(cmd, p.pos, 2, 2, "target, target_b")?
+        let had_kind = opt_flag(p.opts, "kind")
+        set_str(mut p.opts, "target", p.pos[0])
+        set_str(mut p.opts, "kind", "compare")
+        put_item(mut w, p.opts, !had_kind)
+    } else if cmd == "playlist-set" || cmd == "playlist-load" {
+        check_pos(cmd, p.pos, 1, 1, if cmd == "playlist-load" { "file" } else { "source" })?
+        let loaded = load_json_arg(p.pos[0])?
+        if loaded.is_array() {
+            w.field("items", loaded)
+            put_opt(mut w, p.opts, "title")
+        } else if loaded.is_object() {
+            if opt_flag(p.opts, "title") { put_opt(mut w, p.opts, "title") }
+            else if loaded.get_view("title") is .Some(tv) { w.field("title", tv) }
+            else { w.field_str("title", "") }
+            if loaded.get_view("items") is .Some(iv) { w.field("items", iv) }
+            else { w.key("items"); w.begin_array(); w.end_array() }
+        } else {
+            return .Done { code: emit_err("playlist JSON must be an object or array", 2)? }
+        }
+    } else if cmd == "playlist-add" {
+        check_pos(cmd, p.pos, 0, 1, "target")?
+        let target = if p.pos.len() == 1 { p.pos[0].clone() } else { "" }
+        if opt_str(p.opts, "json") is .Some(raw) && raw.len() > 0 {
+            w.field("item", load_json_arg(raw)?)
+        } else if target.len() > 0 {
+            set_str(mut p.opts, "target", target)
+            w.key("item")
+            w.begin_object()
+            put_item(mut w, p.opts, false)
+            w.end_object()
+        } else {
+            return .Done { code: emit_err("playlist-add requires target or --json", 2)? }
+        }
+    } else if cmd == "playlist-select" {
+        check_pos(cmd, p.pos, 1, 1, "index")?
+        w.field_i64("index", require_i64("index", p.pos[0])?)
+    } else if cmd == "camera" {
+        check_pos(cmd, p.pos, 0, 0, "")?
+        for f in ["yaw", "elevation", "distance", "lift", "reset"] { put_opt(mut w, p.opts, f) }
+    } else if cmd == "frame" {
+        check_pos(cmd, p.pos, 1, 1, "frame")?
+        w.field_i64("frame", require_i64("frame", p.pos[0])?)
+        if opt_flag(p.opts, "play") { w.field_bool("play", true) } else if opt_flag(p.opts, "pause") { w.field_bool("play", false) }
+    } else if cmd == "mode" {
+        check_pos(cmd, p.pos, 1, 1, "mode")?
+        w.field_str("mode", require_choice("mode", p.pos[0], MODES)?)
+        put_opt(mut w, p.opts, "split_pos")
+    } else if cmd == "blind" || cmd == "inspect" || cmd == "sidebar" {
+        let field = if cmd == "sidebar" { "open" } else { "enabled" }
+        check_pos(cmd, p.pos, 1, 1, field)?
+        let .Some(b) = parse_bool_val(p.pos[0]) else {
+            fail usage_err("argument $field: expected boolean/on/off value, got '${p.pos[0]}'")
+        }
+        w.field_bool(field, b)
+    } else if cmd == "caption" {
+        check_pos(cmd, p.pos, 0, 1, "positional")?
+        if opt_flag(p.opts, "caption") { put_opt(mut w, p.opts, "caption") }
+        else if p.pos.len() == 1 { w.field_str("caption", p.pos[0]) }
+        put_opt(mut w, p.opts, "subtitle")
+        put_opt(mut w, p.opts, "toast")
+    } else if cmd == "pin" {
+        check_pos(cmd, p.pos, 2, 2, "u, v")?
+        w.field_f64("u", require_f64("u", p.pos[0])?)
+        w.field_f64("v", require_f64("v", p.pos[1])?)
+        if opt_str(p.opts, "note") is .Some(n) && n.len() > 0 { w.field_str("note", n) }
+    } else if cmd == "highlight" {
+        check_pos(cmd, p.pos, 0, 0, "")?
+        put_opt(mut w, p.opts, "clear")
+        put_opt(mut w, p.opts, "draw_index")
+        if opt_flag(p.opts, "u") && opt_flag(p.opts, "v") {
+            put_opt(mut w, p.opts, "u"); put_opt(mut w, p.opts, "v")
+        }
+    } else if cmd == "screenshot" {
+        check_pos(cmd, p.pos, 1, 1, "path")?
+        w.field_str("path", abs_path(p.pos[0])?)
+    }
+    w.end_object()
+    .Send { op, payload: w.finish() }
+}
+
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { Usage, Refused, std.sys.IoError } {
+    let p = parse_args(args)?
+    if p.help { std.sys.Stdio.write_out(help_text(p.cmd))?; return 0 }
+    let ctrl_dir = opt_str(p.opts, "control_dir") ?? (std.sys.Env.var("BLOODSHOT_VIEWER_DIR") ?? DEFAULT_CONTROL_DIR)
+    let timeout = if p.opts.get_view("timeout") is .Some(v) { v.as_f64() ?? DEFAULT_TIMEOUT } else { DEFAULT_TIMEOUT }
+    match build_action(ctrl_dir, mut p, timeout)? {
+        .Done { code } => code
+        .Send { op, payload } => {
+            let (reply, ok) = send_cmd(ctrl_dir, op, payload, timeout)?
+            emit_json(reply)?
+            if ok { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            Usage { detail } => { std.sys.Stdio.eprintln("viewer_ctl: error: $detail"); 2 }
+            Refused { detail } => { std.sys.Stdio.eprintln("viewer_ctl: $detail"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("viewer_ctl: $path: $kind"); 1 }
+        }
+    }
+}

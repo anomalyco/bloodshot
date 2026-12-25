@@ -1,0 +1,504 @@
+/// Sample the search ROI or a separate four-corner surface on the saved track's
+/// clock. Apply screen-space corrections after projection, before the single warp.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectPinSpec {
+    pub path: str
+    pub rate_num: u64
+    pub rate_den: u64
+    pub in_num: i64
+    pub in_den: u64
+    pub loss: str
+    pub min_confidence: f64
+    pub after_effects: Option<u64> = .None
+    pub surface: Option<ProjectPinSurface> = .None
+    pub clone_patch: Option<TrackClone> = .None
+    pub mesh: Option<ProjectMeshSpec> = .None
+    /// Absolute zero-based source ordinals, one per local project frame.
+    pub pictures: Option<Vec<u32>> = .None
+    /// Width of a full shutter in source picture intervals around that ordinal.
+    pub picture_blur: f64 = 0.0
+}
+
+pub struct ProjectPin {
+    priv track: TrackPin
+    priv offsets: Vec<PinOffset>
+    priv clock: ProjectPinClock
+}
+
+pub struct ProjectPinClock {
+    pub pictures: Vec<u32>
+    pub picture_blur: f64
+    pub policy: TrackPinPolicy
+    pub duration: u64
+    pub first: i64
+    pub tick: u64
+    pub phase: f64
+    pub step: u64
+    pub scale: u64
+}
+
+@derive(std.Json)
+pub struct ProjectPinSurface {
+    /// Boundary pairs in the reference image, flattened TL, TR, BR, BL.
+    pub corners: Vec<f64>
+    /// Eight independent output-pixel curves in the same order, or none.
+    pub offsets: Vec<Vec<ProjectTransformKey>> = []
+}
+
+pub struct PinOffset {
+    pub axis: u64
+    pub keys: Vec<ProjectKnot>
+}
+
+pub fn ProjectPinSurface.compile(surface: ProjectPinSurface, mut offsets: Vec<PinOffset>) -> [ui.canvas.Pt; 4] fails { Error } {
+    if surface.corners.len() != 8 || (surface.offsets.len() != 0 && surface.offsets.len() != 8) {
+        fail err(ErrorKind.Timeline, "pin.surface: expected four [x,y] pairs")
+    }
+    let quad = [ui.canvas.Pt.new(0.0, 0.0); 4]
+    for i in 0..4 {
+        let x = surface.corners[2 * i]
+        let y = surface.corners[2 * i + 1]
+        if !(x.abs() <= 65536.0 && y.abs() <= 65536.0) {
+            fail err(ErrorKind.Timeline, "pin.surface.corners[$i]: expected coordinates in -65536..65536")
+        }
+        quad[i] = ui.canvas.Pt.new(x.to_f32(), y.to_f32())
+    }
+    if !pin_convex(quad) { fail err(ErrorKind.Timeline, "pin.surface.corners: expected a strictly convex quad") }
+    for axis in 0..surface.offsets.len() {
+        let raw = surface.offsets[axis].view_of()
+        let name = "pin.surface.offsets[${axis / 2}][${axis % 2}]"
+        if raw.len() == 0 || raw.len() > 4096 { fail err(ErrorKind.Timeline, "$name: expected 1..4096 keys") }
+        let keys: Vec<ProjectKnot> = Vec.with_capacity(raw.len())
+        for i in 0..raw.len() {
+            let k = raw[i]
+            if k.at < 0 || k.at > 2_147_483_646 || (i > 0 && k.at <= raw[i - 1].at) {
+                fail err(ErrorKind.Timeline, "$name[$i]: expected increasing absolute tracking frames")
+            }
+            if !(k.value.abs() <= 65536.0) { fail err(ErrorKind.Timeline, "$name[$i]: expected -65536..65536 px") }
+            let outgoing = project_outgoing(k, name, i) catch {
+                Error { kind, detail } => fail err(kind, std.text.replace(detail, "transform.", ""))
+            }
+            keys.push(ProjectKnot { frame: k.at.to_f64(), value: k.value, outgoing })
+        }
+        offsets.push(PinOffset { axis, keys: move keys })
+    }
+    quad
+}
+
+/// Search by whole frame, even at the left limit of the next key. A hold has no
+/// ramp on its last shutter interval. The second result marks a nonlinear span.
+@budget(max_heap_allocs: 0)
+pub fn PinOffset.sample(offset: PinOffset, pose: TrackPinPose) -> (f32, bool) {
+    let (value, eased) = sample_project_knots(offset.keys.view_of(), pose.observation.to_f64(), pose.fraction)
+    (value.to_f32(), eased)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ProjectPin.correct(pin: ProjectPin, pose: TrackPinPose) -> TrackPinPose {
+    let out = pose
+    for curve in pin.offsets {
+        let (delta, _) = curve.sample(pose)
+        let j = curve.axis / 2
+        if curve.axis % 2 == 0 { out.corners[j].x += delta }
+        else { out.corners[j].y += delta }
+    }
+    out
+}
+
+/// Divide the integral elapsed time once, without rounding the two rates to fps.
+/// With at most 2^53-1 local frames and a ratio <= 240, the quotient fits i64.
+/// Keep the fractional tap separate from the (possibly large, signed) frame index.
+@budget(max_heap_allocs: 0)
+pub fn ProjectPinClock.position(pin: ProjectPinClock, local_frame: f64) -> (i64, f64) {
+    let whole = local_frame.to_u64()
+    let ticks = whole.mul_wide(pin.step)
+    let elapsed = div_wide(ticks.hi, ticks.lo, pin.scale)
+    let tap = local_frame - whole.to_f64()
+    // Combine the two integer tick counts before converting to a fraction.
+    // Rounding each separately can put a rebased tap just before a hold key.
+    let tick = pin.tick + elapsed.r
+    let frame = pin.first + elapsed.q.to_i64()
+    if tick >= pin.scale { tick -= pin.scale; frame += 1 }
+    let sub = (tick.to_f64() + pin.phase + tap * pin.step.to_f64()) / pin.scale.to_f64()
+    // A transition such as local 156.2 at 5/2 fps ratio with in = -1/2
+    // lands exactly on key 390. Snap only if that boundary maps back to the
+    // same representable local time, never a fixed epsilon before the key.
+    if tap > 0.0 {
+        let key = std.f64.round(sub)
+        if local_frame + (key - sub) * pin.scale.to_f64() / pin.step.to_f64() == local_frame { sub = key }
+    }
+    let carry = std.f64.floor(sub)
+    (frame + carry.to_i64(), sub - carry)
+}
+
+priv fn project_pin_edges(pose: TrackPinPose) -> [bloodshot.space3d.Vec3; 4] {
+    let edges = [bloodshot.space3d.Vec3 {}; 4]
+    for i in 0..4 {
+        let a = pose.corners[i]
+        let b = pose.corners[(i + 1) % 4]
+        edges[i] = bloodshot.space3d.Vec3.new(b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64(), 0.0)
+    }
+    edges
+}
+
+/// Two convex poses can collapse between keys. Each signed turn between linearly
+/// moving edges is a quadratic a(1-t)^2 + b*t*(1-t) + c*t^2. With endpoints of
+/// like sign, it reaches zero iff the mixed term opposes them and b² >= 4ac.
+priv fn project_pin_folds(start: TrackPinPose, end: TrackPinPose, radius: f64) -> bool {
+    let x = project_pin_edges(start)
+    let y = project_pin_edges(end)
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        let sign = if x[i].cross(x[j]).z < 0.0 { -1.0 } else { 1.0 }
+        // An axis can depart from its chord by radius. Each edge can depart
+        // by 2r, so |cross(e+de,f+df)-cross(e,f)| <= 2r(|e|₁+|f|₁+4r).
+        let e = std.f64.max(x[i].x.abs() + x[i].y.abs(), y[i].x.abs() + y[i].y.abs())
+        let f = std.f64.max(x[j].x.abs() + x[j].y.abs(), y[j].x.abs() + y[j].y.abs())
+        let margin = 2.0 * radius * (e + f + 4.0 * radius)
+        let a = sign * x[i].cross(x[j]).z - margin
+        let b = sign * (x[i].cross(y[j]).z + y[i].cross(x[j]).z) - 2.0 * margin
+        let c = sign * y[i].cross(y[j]).z - margin
+        if a <= 0.0 || c <= 0.0 || (b < 0.0 && b * b >= 4.0 * a * c) { return true }
+    }
+    false
+}
+
+priv fn project_pin_pose(track: TrackPin, frame: u64, fraction: f64) -> TrackPinPose fails { Error } {
+    let pose = pin_sample(track, frame, fraction, .Error) catch {
+        TrackPinError.Lost { reason, .. } => fail err(ErrorKind.Timeline, "pin: track frame $frame lost (${track_loss_code(reason)})")
+        TrackPinError.LowConfidence { .. } => fail err(ErrorKind.Timeline, "pin: track frame $frame below min_confidence")
+        TrackPinError.Fold { .. } => fail err(ErrorKind.Timeline, "pin: folded corners at track frame $frame")
+        e => fail err(ErrorKind.Timeline, "pin: invalid time at track frame $frame")
+    }
+    let .Some(p) = pose else { fail err(ErrorKind.Timeline, "pin: missing track frame $frame") }
+    p
+}
+
+/// Linear and held axes trace the chord between the two samples exactly. For
+/// independently eased axes bound the deviation from that chord by the range
+/// of the monotone segment. Subdivide only if this conservative bound overlaps
+/// zero. A narrow, unprovable interval fails closed rather than trusting taps.
+pub fn ProjectPin.check_surface(pin: ProjectPin, a: TrackPinPose, b: TrackPinPose, depth: u64) fails { Error } {
+    let x = pin.correct(a)
+    let y = pin.correct(b)
+    let frame = a.observation
+    let raw = project_pin_edges(a)
+    let start = project_pin_edges(x)
+    if !pin_convex(x.corners) || !pin_convex(y.corners) || raw[0].cross(raw[1]).z * start[0].cross(start[1]).z <= 0.0 {
+        fail err(ErrorKind.Timeline, "pin.surface: invalid corrected quad at track frame $frame")
+    }
+    let radius: f64 = 0.0
+    for curve in pin.offsets {
+        let (lo, eased) = curve.sample(a)
+        if eased {
+            let (hi, _) = curve.sample(b)
+            radius = std.f64.max(radius, (hi.to_f64() - lo.to_f64()).abs())
+        }
+    }
+    if !project_pin_folds(x, y, radius) { return }
+    if radius == 0.0 || depth == 0 {
+        fail err(ErrorKind.Timeline, "pin.surface: corners may fold between track frames $frame and ${frame + 1}")
+    }
+    let middle = project_pin_pose(pin.track, frame, (a.fraction + b.fraction) * 0.5)?
+    pin.check_surface(a, middle, depth - 1)?
+    pin.check_surface(middle, b, depth - 1)?
+}
+
+priv fn ProjectPin.check_interval(pin: ProjectPin, frame: u64, lo: f64, hi: f64) fails { Error } {
+    let a = project_pin_pose(pin.track, frame, lo)?
+    // Left limit in this same key: a missing next observation keeps the
+    // current pose to the cut, it does not poison the prior clip.
+    let b = project_pin_pose(pin.track, frame, hi)?
+    if project_pin_folds(a, b, 0.0) {
+        fail err(ErrorKind.Timeline, "pin: corners fold between track frames $frame and ${frame + 1}")
+    }
+    if pin.offsets.len() > 0 { pin.check_surface(a, b, 8)? }
+}
+
+/// Check the visible interval, or the exposure around each selected picture.
+priv fn ProjectPin.preflight(pin: ProjectPin) fails { Error } {
+    if !pin.clock.pictures.is_empty() {
+        let radius = pin.clock.picture_blur * 0.5
+        for picture in pin.clock.pictures {
+            let frame = picture.to_u64()
+            let pose = if pin.clock.policy == .Error {
+                project_pin_pose(pin.track, frame, 0.0)?
+            } else {
+                let .Some(p) = pin_sample(pin.track, frame, 0.0, pin.clock.policy) ?? .None else { continue }
+                p
+            }
+            if radius == 0.0 || pose.held {
+                if pin.offsets.len() > 0 { pin.check_surface(pose, pose, 0)? }
+                continue
+            }
+            if frame > pin.track.first && pin.track.measured(frame - 1) {
+                pin.check_interval(frame - 1, 1.0 - radius, 1.0)?
+            }
+            pin.check_interval(frame, 0.0, radius)?
+        }
+        return
+    }
+    let (first, left) = pin.clock.position(0.0)
+    let (end, right) = pin.clock.position(pin.clock.duration.to_f64())
+    let stop = if right > 0.0 { end + 1 } else { end }
+    if pin.clock.policy == .Error && (first < pin.track.first.to_i64() || stop > pin.track.end.to_i64()) {
+        fail err(
+            ErrorKind.Timeline,
+            "pin: visible clip needs track frames [$first, $stop), available [${pin.track.first}, ${pin.track.end})"
+        )
+    }
+    let begin = if first > pin.track.first.to_i64() { first } else { pin.track.first.to_i64() }
+    let limit = if stop < pin.track.end.to_i64() { stop } else { pin.track.end.to_i64() }
+    if limit <= begin { return }
+    for frame in begin.to_u64()..limit.to_u64() {
+        let lo = if frame.to_i64() == first { left } else { 0.0 }
+        let hi = if frame.to_i64() == end { right } else { 1.0 }
+        // Hidden gaps have no geometry. A hold that starts before this trim
+        // still needs its last good surface checked, at that key's clock.
+        if pin.clock.policy != .Error {
+            let .Some(pose) = pin_sample(pin.track, frame, 0.0, pin.clock.policy) ?? .None else { continue }
+            if pose.held {
+                if pin.offsets.len() > 0 { pin.check_surface(pose, pose, 0)? }
+                continue
+            }
+        }
+        pin.check_interval(frame, lo, hi)?
+    }
+}
+
+priv fn project_pin_rate(num: u64, den: u64) -> bool {
+    den > 0 && den <= 1_000_000 && num >= den && num <= 240 * den
+}
+
+pub fn project_pin_clock(spec: ProjectPinSpec, rate_num: u64, rate_den: u64, duration: u64) -> ProjectPinClock fails { Error } {
+    if !project_pin_rate(spec.rate_num, spec.rate_den) || !project_pin_rate(rate_num, rate_den) {
+        fail err(ErrorKind.Timeline, "pin: expected tracking and project rates in 1..240 fps, denominators 1..1000000")
+    }
+    if duration == 0 || duration > 9_007_199_254_740_991 {
+        fail err(ErrorKind.Timeline, "pin: expected a positive duration up to 2^53-1 frames")
+    }
+    if spec.in_den == 0 || spec.in_den > 1_000_000 || spec.in_num < -9_007_199_254_740_991 || spec.in_num > 9_007_199_254_740_991 {
+        fail err(ErrorKind.Timeline, "pin.in: expected |numerator| <= 2^53-1, denominator 1..1000000")
+    }
+    if !(spec.min_confidence >= 0.0 && spec.min_confidence <= 1.0) {
+        fail err(ErrorKind.Timeline, "pin.min_confidence: expected 0..1")
+    }
+    let policy: TrackPinPolicy = match spec.loss {
+        "hold" => .Hold
+        "hide" => .Hide
+        "error" => .Error
+        _ => fail err(ErrorKind.Timeline, "pin.loss: expected hold, hide or error")
+    }
+    let pictures: Vec<u32> = []
+    if spec.pictures is .Some(ordinals) {
+        if ordinals.len() != duration || duration > 100_000 {
+            fail err(ErrorKind.Timeline, "pin.pictures: expected one ordinal per clip frame, at most 100000")
+        }
+        for frame in ordinals {
+            if frame >= 2_147_483_647u32 { fail err(ErrorKind.Timeline, "pin.pictures: ordinal outside 0..2147483646") }
+        }
+        pictures = ordinals.clone()
+    }
+    if !(spec.picture_blur >= 0.0 && spec.picture_blur <= 1.0) || (spec.picture_blur > 0.0 && pictures.is_empty()) {
+        fail err(ErrorKind.Timeline, "pin.picture_blur: expected 0..1 with a picture clock")
+    }
+    // The in-point can span more than 64 bits when expressed in rate ticks.
+    // A trim adds whole ticks, so retain the sub-tick remainder separately.
+    let scale = spec.rate_den * rate_num
+    let den = spec.in_den.to_i64()
+    let rem = spec.in_num % den
+    if rem < 0 { rem += den }
+    let ticks = rem.to_u64().mul_wide(scale)
+    let origin = div_wide(ticks.hi, ticks.lo, spec.in_den)
+    ProjectPinClock {
+        pictures: move pictures, picture_blur: spec.picture_blur, policy, duration
+        first: (spec.in_num - rem) / den
+        tick: origin.q, phase: origin.r.to_f64() / spec.in_den.to_f64()
+        step: spec.rate_num * rate_den, scale
+    }
+}
+
+pub fn compile_project_pin(spec: ProjectPinSpec, rate_num: u64, rate_den: u64, duration: u64) -> ProjectPin
+    needs { std.sys.Fs } fails { Error } {
+    if spec.mesh.is_some() { fail err(ErrorKind.Timeline, "pin: mesh tracking requires a project surface bank") }
+    let clock = project_pin_clock(spec, rate_num, rate_den, duration)?
+    let offsets: Vec<PinOffset> = []
+    let options = TrackPinOptions { min_confidence: spec.min_confidence, clone_patch: spec.clone_patch }
+    if spec.clone_patch.is_some() && clock.pictures.is_empty() {
+        fail err(ErrorKind.Timeline, "pin.clone: bind to displayed movie pictures")
+    }
+    if spec.surface is .Some(surface) { options.corners = .Some(surface.compile(mut offsets)?) }
+    let track = TrackPin.load(spec.path, options) catch {
+        Error { kind, detail } => fail err(kind, "pin.path '${spec.path}': $detail")
+    }
+    let pin = ProjectPin { track: move track, offsets: move offsets, clock: move clock }
+    if pin.clock.policy == .Error || spec.surface.is_some() || spec.clone_patch.is_some() { pin.preflight()? }
+    pin
+}
+
+/// A local time selects its containing frame in picture mode. Check the
+/// half-open interval before converting a fractional time to an array index.
+@budget(max_heap_allocs: 0)
+pub fn ProjectPin.sample(pin: ProjectPin, local_frame: f64, src: ui.Rect) -> Option<bloodshot.gpu.LayerEffect> {
+    if !(local_frame >= 0.0 && local_frame < pin.clock.duration.to_f64()) { return .None }
+    if !pin.clock.pictures.is_empty() { return pin.sample_tap(local_frame.to_u64(), 0.0, src) }
+    let (frame, fraction) = pin.clock.position(local_frame)
+    if frame < 0 { return .None }
+    pin.warp(frame.to_u64(), fraction, src)
+}
+
+/// Membership belongs to the output frame, not to each shutter tap. Resolve
+/// the exact centre first (whole <= 2^53-1), then shift only its remainder.
+@budget(max_heap_allocs: 0)
+pub fn ProjectPinClock.tap(pin: ProjectPinClock, whole: u64, phase: f64, start: u64, stop: u64) -> Option<(u64, f64)> {
+    if whole >= pin.duration { return .None }
+    // Never interpolate across project cuts. The exposure belongs to the
+    // displayed source picture, even when that picture is repeated or skipped.
+    if !pin.pictures.is_empty() {
+        if whole >= pin.pictures.len() { return .None }
+        let frame = pin.pictures[whole].to_u64()
+        if frame < start || frame >= stop { return .None }
+        if pin.picture_blur > 0.0 {
+            let shift = std.f64.max(-0.5, std.f64.min(0.5, phase)) * pin.picture_blur
+            if shift < 0.0 && frame > start { return .Some((frame - 1, 1.0 + shift)) }
+            if shift > 0.0 && frame + 1 < stop { return .Some((frame, shift)) }
+        }
+        return .Some((frame, 0.0))
+    }
+    let (center, part) = pin.position(whole.to_f64())
+    let first = start.to_i64()
+    let end = stop.to_i64()
+    if center < first || center >= end { return .None }
+
+    let sub = part + phase * pin.step.to_f64() / pin.scale.to_f64()
+    let carry = std.f64.floor(sub)
+    let frame = center + carry.to_i64()
+    // Extend only the physical track endpoints. A lost or low-confidence
+    // observation inside the track still goes through the selected policy.
+    if frame < first { return .Some((start, 0.0)) }
+    if frame >= end { return .Some((stop - 1, 0.0)) }
+    .Some((frame.to_u64(), sub - carry))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ProjectPin.sample_tap(pin: ProjectPin, whole: u64, phase: f64, src: ui.Rect) -> Option<bloodshot.gpu.LayerEffect> {
+    let .Some((frame, part)) = pin.clock.tap(whole, phase, pin.track.first, pin.track.end) else { return .None }
+    // Positive taps already hold before a gap. For negative taps, never
+    // replace the center's hold/hide decision with the previous key's.
+    if pin.clock.picture_blur > 0.0 && phase < 0.0 && part > 0.0 && frame + 1 < pin.track.end {
+        if !pin.track.measured(frame) || !pin.track.measured(frame + 1) {
+            return pin.warp(frame + 1, 0.0, src)
+        }
+    }
+    pin.warp(frame, part, src)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ProjectPin.warp(pin: ProjectPin, frame: u64, fraction: f64, src: ui.Rect) -> Option<bloodshot.gpu.LayerEffect> {
+    let pose = pin_sample(pin.track, frame, fraction, pin.clock.policy) ?? .None
+    let .Some(p) = pose else { return .None }
+    .Some(pin.correct(p).effect(src))
+}
+
+test "project pin: a negative blur tap on the final track frame stays in range" {
+    let text = "{\"version\":1,\"from\":0,\"to\":2,\"width\":64,\"height\":64,\"model\":\"similarity\",\"roi\":{\"x\":8,\"y\":8,\"w\":16,\"h\":16},\"frames\":["
+    for i in 0..2 {
+        if i != 0 { text.push(",") }
+        track_append_json(mut text, i, AnchorSample {
+            state: .Tracked { transform: TrackTransform {}, center: TrackPoint { x: 16.0, y: 16.0 }, rms_px: 0.0 }
+            matches: 8, inliers: 8, confidence: 1.0,
+        })
+    }
+    text.push("]}")
+    let track = TrackPin.parse(text, TrackPinOptions {})?
+    let pictures: Vec<u32> = []
+    let offsets: Vec<PinOffset> = []
+    let pin = ProjectPin {
+        track: move track, offsets: move offsets
+        clock: ProjectPinClock {
+            pictures: move pictures, picture_blur: 1.0, policy: .Hold, duration: 2u64,
+            first: 0, tick: 0u64, phase: 0.9, step: 1u64, scale: 1u64,
+        }
+    }
+    let src = ui.Rect.new(0.0, 0.0, 16.0, 16.0)
+    let .Some(expected) = pin.warp(1u64, 0.7, src) else { assert false; return }
+    let .Some(fx) = pin.sample_tap(1u64, -0.2, src) else { assert false; return }
+    for j in 0..16 { assert fx.words[j] == expected.words[j] }
+}
+
+test "project pin: signed in, fractional seeks and strict half-open trims on the same track" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/project-pin.json"
+        std.sys.Fs.write_atomic(path, pin_test_json())?
+        let spec = std.json.decode<ProjectPinSpec>("{\"path\":\"target/project-pin.json\",\"rate_num\":60000,\"rate_den\":1001,\"in_num\":-1,\"in_den\":2,\"loss\":\"hide\",\"min_confidence\":0.75}")?
+        let pin = compile_project_pin(spec, 24_000, 1001, 7)?
+        let rect = ui.Rect.new(12.0, 10.0, 32.0, 20.0)
+        let .Some(half) = pin.track.at(10.5, .Error)? else { assert false; return }
+        let expected = half.effect(rect)
+        let before = std.perf.heap_allocs()
+        // source = -1/2 + local * 5/2; the first frame is 10, 12 is weak and 14 lost.
+        for local in [4.4f64, 5.4, 4.2, 4.4] {
+            let .Some(fx) = pin.sample(local, rect) else { assert false; return }
+            if local == 4.4 { for j in 0..16 { assert fx.words[j] == expected.words[j] } }
+        }
+        assert pin.sample(4.19999, rect).is_none() && pin.sample(5.0, rect).is_none()
+        assert pin.sample(6.0, rect).is_none() && pin.sample(std.f64.NAN, rect).is_none()
+        assert std.perf.heap_allocs() == before
+
+        let strict = ProjectPinSpec {
+            path: path.clone(), rate_num: 30, rate_den: 1, in_num: 21, in_den: 2, loss: "error", min_confidence: 0.75
+        }
+        let cut = compile_project_pin(strict, 60, 1, 3)?
+        assert cut.sample(2.999, rect).is_some() && cut.sample(3.0, rect).is_none()
+        assert (try compile_project_pin(strict, 60, 1, 4)).is_err()
+        assert (try compile_project_pin(strict, 60, 1, 9_007_199_254_740_991)).is_err()
+        strict.in_num = 26
+        let tail = compile_project_pin(strict, 60, 1, 2)?
+        assert tail.sample(1.5, rect).is_some()
+        assert (try compile_project_pin(strict, 60, 1, 3)).is_err()
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "project pin: PinOffset.sample keeps whole-frame partition, hold left limits and nonlinear flag" {
+    let corners = [ui.canvas.Pt.new(0.0, 0.0); 4]
+    let pose = TrackPinPose { corners, confidence: 1.0, held: false, observation: 0, fraction: 0.0 }
+    let empty_keys: Vec<ProjectKnot> = []
+    let empty = PinOffset { axis: 0, keys: move empty_keys }
+    let (ev, ee) = empty.sample(pose)
+    assert ev == 0.0 && !ee
+
+    let one_keys: Vec<ProjectKnot> = [
+        ProjectKnot { frame: 5.0, value: 3.5, outgoing: .Some(Ease.Smoothstep) }
+    ]
+    let one = PinOffset { axis: 1, keys: move one_keys }
+    for obs in [0u64, 5, 9] {
+        pose.observation = obs
+        pose.fraction = 0.5
+        let (v, e) = one.sample(pose)
+        assert v == 3.5 && !e
+    }
+
+    let keys: Vec<ProjectKnot> = [
+        ProjectKnot { frame: 2.0, value: 10.0, outgoing: .None }
+        ProjectKnot { frame: 4.0, value: 20.0, outgoing: .Some(Ease.Linear) }
+        ProjectKnot { frame: 8.0, value: 100.0, outgoing: .Some(Ease.Smoothstep) }
+        ProjectKnot { frame: 12.0, value: 180.0, outgoing: .Some(Ease.Linear) }
+    ]
+    let offset = PinOffset { axis: 2, keys: move keys }
+    let before = std.perf.heap_allocs()
+    let expected_obs: [u64; 10] = [1, 2, 3, 4, 5, 7, 8, 9, 11, 12]
+    let expected_frac: [f64; 10] = [0.99, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0, 0.5]
+    let expected_val: [f32; 10] = [10.0, 10.0, 10.0, 20.0, 50.0, 100.0, 100.0, 112.5, 180.0, 180.0]
+    let expected_eased: [bool; 10] = [false, false, false, false, false, false, true, true, true, false]
+    for i in 0..10 {
+        pose.observation = expected_obs[i]
+        pose.fraction = expected_frac[i]
+        let (v, e) = offset.sample(pose)
+        assert v == expected_val[i] && e == expected_eased[i]
+    }
+    assert std.perf.heap_allocs() == before
+}

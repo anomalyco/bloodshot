@@ -1,0 +1,369 @@
+/// Anchoring and pose adjustments for detected floor support patches: sole roll, kneel,
+/// palm reach, wrist brace, knee clearance, and patch reporting (companion to `supports.blood`).
+namespace bloodshot
+
+/// Hold the median horizontal location over each stationary span (matches `supports.anchors`).
+priv fn perf_sup_anchors(track: Mat, mask: [bool], height: f64) -> Mat {
+    let target = mat_clone(track)
+    let runs = perf_runs(mask)
+    for k in 0..runs.len() {
+        let r = runs[k]
+        for c in 0..track.cols {
+            let med = perf_sup_median_col(track, r.start, r.stop, c)
+            for f in r.start..r.stop { target.data[f * track.cols + c] = med }
+        }
+        for f in r.start..r.stop { target.data[f * track.cols + 1] = height }
+    }
+    target
+}
+priv fn perf_sup_roll_pass(
+    mut target: Mat, foot: Mat, rot: [PerfMat3], mask: [bool], flat: [bool], z: f64,
+) {
+    if !perf_sup_mask_any(mask) { return }
+    let n = foot.rows
+    let offs: Vec<PerfVec3> = Vec.with_capacity(n)
+    for f in 0..n { offs.push(pm3_mul_vec(rot[f], pv3(0.0, -PERF_SOLE_M, z))) }
+    let shifted = mat_zeros(n, 3)
+    for f in 0..n { perf_sup_set_row(mut shifted, f, pv3_add(perf_sup_row(foot, f), offs[f])) }
+    let anchor = perf_sup_anchors(shifted, mask, 0.0)
+    let runs = perf_runs(mask)
+    for k in 0..runs.len() {
+        let lo = runs[k].start
+        let hi = runs[k].stop
+        let neighbor = if lo > 0 && flat[lo - 1] { lo - 1 } else { hi }
+        if neighbor < flat.len() && flat[neighbor] {
+            let av = pv3_add(perf_sup_row(foot, neighbor), offs[neighbor])
+            for f in lo..hi { perf_sup_set_row(mut anchor, f, av) }
+        }
+    }
+    for f in 0..n {
+        if mask[f] {
+            perf_sup_set_row(mut target, f, pv3_sub(perf_sup_row(anchor, f), offs[f]))
+        }
+    }
+}
+/// Keep the chosen end of the sole fixed while allowing rotation about it (matches `supports.roll`).
+priv fn perf_sup_roll(
+    foot: Mat, rot: [PerfMat3], heel: [bool], toe: [bool], flat: [bool], fps: f64,
+) -> Mat fails { LinalgError } {
+    let n = foot.rows
+    let target = mat_clone(foot)
+    perf_sup_roll_pass(mut target, foot, rot, heel, flat, -0.083)
+    perf_sup_roll_pass(mut target, foot, rot, toe, flat, 0.185)
+    let combined: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n { combined.push(flat[f] || heel[f] || toe[f]) }
+    perf_temporal_constrain(foot, target, combined.view_of(), fps)?
+}
+/// Move the pelvis toward the support sphere of a planted knee (matches `supports.kneel`).
+priv fn perf_sup_kneel(
+    mut p: Vec<PerfVec3>, feet: [PerfVec3], masks: PerfSupMasks, fps: f64, offsets: [PerfVec3],
+) -> PerfSupPoles fails { LinalgError } {
+    let n = p.len() / PERF_RIG_JOINTS
+    let thigh = pv3_norm(offsets[11])
+    let shin = pv3_norm(offsets[12])
+    let shifts = mat_zeros(n, 3)
+    let count = vec_zeros(n)
+    let left_pole: Option<Vec<PerfVec3>> = .None
+    let right_pole: Option<Vec<PerfVec3>> = .None
+    for side in 0..2 {
+        let slot = side * 4 + 1
+        if !masks.present[slot] { continue }
+        let j = if side == 0 { 11u64 } else { 15u64 }
+        let mask = perf_sup_mask_get(masks, slot)
+        let pj = perf_sup_get_track(p.view_of(), j)
+        let target = perf_sup_anchors(pj, mask.view_of(), 0.070)
+        let feet_i = perf_sup_feet_track(feet, side)
+        let along = mat_zeros(n, 3)
+        let active: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n {
+            let dx = target.data[f * 3] - feet_i.data[f * 3]
+            let dy = target.data[f * 3 + 1] - feet_i.data[f * 3 + 1]
+            let dz = target.data[f * 3 + 2] - feet_i.data[f * 3 + 2]
+            let norm = std.f64.hypot(dx, dz)
+            let factor = std.f64.sqrt(std.f64.max(0.0, shin * shin - dy * dy))
+            let s = factor / std.f64.max(norm, 1.0e-10)
+            along.data[f * 3] = dx * s
+            along.data[f * 3 + 1] = dy
+            along.data[f * 3 + 2] = dz * s
+            active.push(mask[f] && dy.abs() < shin - 0.01)
+        }
+        let goal = mat_zeros(n, 3)
+        let hip = perf_sup_get_track(p.view_of(), j - 1)
+        for f in 0..n {
+            let gv = pv3(feet_i.data[f * 3] + along.data[f * 3],
+                feet_i.data[f * 3 + 1] + along.data[f * 3 + 1],
+                feet_i.data[f * 3 + 2] + along.data[f * 3 + 2])
+            perf_sup_set_row(mut goal, f, gv)
+            let hv = perf_sup_row(hip, f)
+            let sh = pv3_sub(pv3_add(gv, pv3_scale(pv3_unit(pv3_sub(hv, gv)), thigh)), hv)
+            let ok = active[f] && pv3_norm(sh) < 0.25
+            active[f] = ok
+            if ok {
+                shifts.data[f * 3] += sh.x
+                shifts.data[f * 3 + 1] += sh.y
+                shifts.data[f * 3 + 2] += sh.z
+                count[f] += 1.0
+            }
+        }
+        let pole = perf_temporal_constrain(pj, goal, active.view_of(), fps)?
+        if side == 0 { left_pole = .Some(perf_sup_points(pole)) }
+        else { right_pole = .Some(perf_sup_points(pole)) }
+    }
+    if left_pole.is_none() && right_pole.is_none() {
+        return PerfSupPoles { left: .None, right: .None }
+    }
+    let fixed = mat_zeros(n, 3)
+    let count_mask: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n {
+        let denom = std.f64.max(count[f], 1.0)
+        for c in 0..3 { fixed.data[f * 3 + c] = shifts.data[f * 3 + c] / denom }
+        count_mask.push(count[f] > 0.0)
+    }
+    let delta = perf_temporal_constrain(mat_zeros(n, 3), fixed, count_mask.view_of(), fps)?
+    for c in 0..3 {
+        let col: Vec<f64> = Vec.with_capacity(n)
+        for f in 0..n { col.push(delta.data[f * 3 + c]) }
+        let smooth = perf_gaussian_1d(col.view_of(), 0.065 * fps, PerfPadMode.Reflect)
+        for f in 0..n { delta.data[f * 3 + c] = smooth[f] }
+    }
+    for k in 0..PERF_SUP_UPPER.len() {
+        let j = PERF_SUP_UPPER[k]
+        for f in 0..n {
+            let d = pv3(delta.data[f * 3], delta.data[f * 3 + 1], delta.data[f * 3 + 2])
+            p[f * PERF_RIG_JOINTS + j] = pv3_add(p[f * PERF_RIG_JOINTS + j], d)
+        }
+    }
+    PerfSupPoles { left: move left_pole, right: move right_pole }
+}
+/// Reach for stationary palm patches with a two-link arm solve (matches `supports.palms`).
+priv fn perf_sup_palms(
+    mut p: Vec<PerfVec3>, mut g: Vec<PerfMat3>, masks: PerfSupMasks, fps: f64, offsets: [PerfVec3],
+) fails { LinalgError } {
+    let n = p.len() / PERF_RIG_JOINTS
+    for side in 0..2 {
+        let slot = side * 4
+        let j = if side == 0 { 4u64 } else { 7u64 }
+        if !masks.present[slot] { continue }
+        let mask = perf_sup_mask_get(masks, slot)
+        let shoulder = perf_sup_get_track(p.view_of(), j)
+        let elbow = perf_sup_get_track(p.view_of(), j + 1)
+        let wrist = perf_sup_get_track(p.view_of(), j + 2)
+        let target = perf_temporal_constrain(
+            wrist, perf_sup_anchors(wrist, mask.view_of(), 0.055), mask.view_of(), fps)?
+        let a = pv3_norm(offsets[j + 1])
+        let b = pv3_norm(offsets[j + 2])
+        let middle = mat_zeros(n, 3)
+        let end = mat_zeros(n, 3)
+        let moving: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n {
+            let ty = std.f64.max(target.data[f * 3 + 1], 0.055)
+            target.data[f * 3 + 1] = ty
+            let tv = pv3(target.data[f * 3], ty, target.data[f * 3 + 2])
+            let sv = perf_sup_row(shoulder, f)
+            let ev = perf_sup_row(elbow, f)
+            let wv = perf_sup_row(wrist, f)
+            let line = pv3_sub(tv, sv)
+            let ray = pv3_unit(line)
+            let raw_len = pv3_norm(line)
+            let length = std.f64.clamp(raw_len, (a - b).abs() + 0.0001, a + b - 0.0001)
+            let pole = pv3_sub(ev, sv)
+            let bend = pv3_unit(pv3_sub(pole, pv3_scale(ray, pv3_dot(pole, ray))))
+            let along = (length * length + a * a - b * b) / (2.0 * length)
+            let rad = std.f64.sqrt(std.f64.max(0.0, a * a - along * along))
+            let mid = pv3_add(pv3_add(sv, pv3_scale(ray, along)), pv3_scale(bend, rad))
+            let finish = pv3_add(sv, pv3_scale(ray, length))
+            perf_sup_set_row(mut middle, f, mid)
+            perf_sup_set_row(mut end, f, finish)
+            moving.push(pv3_norm(pv3_sub(tv, wv)) > 1.0e-6 && pv3_norm(bend) > 0.99)
+        }
+        for f in 0..n {
+            if !moving[f] { continue }
+            let src = pv3_sub(perf_sup_row(elbow, f), perf_sup_row(shoulder, f))
+            let dst = pv3_sub(perf_sup_row(middle, f), perf_sup_row(shoulder, f))
+            let r = perf_swing(pv3_unit(src), pv3_unit(dst))
+            g[f * PERF_RIG_JOINTS + j] = pm3_mul(r, g[f * PERF_RIG_JOINTS + j])
+        }
+        for f in 0..n {
+            if !moving[f] { continue }
+            let src = pv3_sub(perf_sup_row(wrist, f), perf_sup_row(elbow, f))
+            let dst = pv3_sub(perf_sup_row(end, f), perf_sup_row(middle, f))
+            let r = perf_swing(pv3_unit(src), pv3_unit(dst))
+            g[f * PERF_RIG_JOINTS + j + 1] = pm3_mul(r, g[f * PERF_RIG_JOINTS + j + 1])
+        }
+        for f in 0..n {
+            if !moving[f] { continue }
+            p[f * PERF_RIG_JOINTS + j + 1] = perf_sup_row(middle, f)
+            p[f * PERF_RIG_JOINTS + j + 2] = perf_sup_row(end, f)
+            g[f * PERF_RIG_JOINTS + j + 2] = g[f * PERF_RIG_JOINTS + j + 1]
+        }
+    }
+}
+/// Anchored support coverage and p90 error for every present patch (matches `supports.report`).
+priv fn perf_sup_report(p: [PerfVec3], g: [PerfMat3], masks: PerfSupMasks) -> Vec<PerfSupPatch> {
+    let out: Vec<PerfSupPatch> = []
+    let n = masks.frames
+    for slot in 0..8 {
+        if !perf_sup_mask_has(masks, slot) { continue }
+        let side = slot / 4
+        let part = slot % 4
+        let j = if side == 0 { 12u64 } else { 16u64 }
+        let mask = perf_sup_mask_get(masks, slot)
+        let point = mat_zeros(n, 3)
+        for f in 0..n {
+            let v = if part == 0 {
+                let wj = if side == 0 { 6u64 } else { 9u64 }
+                let q = p[f * PERF_RIG_JOINTS + wj]
+                pv3(q.x, q.y - 0.055, q.z)
+            } else if part == 1 {
+                let q = p[f * PERF_RIG_JOINTS + j - 1]
+                pv3(q.x, q.y - 0.07, q.z)
+            } else {
+                let z = if part == 2 { 0.185 } else { -0.083 }
+                let off = pm3_mul_vec(g[f * PERF_RIG_JOINTS + j], pv3(0.0, -PERF_SOLE_M, z))
+                pv3_add(p[f * PERF_RIG_JOINTS + j], off)
+            }
+            perf_sup_set_row(mut point, f, v)
+        }
+        let anchor = perf_sup_anchors(point, mask.view_of(), 0.0)
+        let errs: Vec<f64> = Vec.with_capacity(n)
+        for f in 0..n {
+            if mask[f] {
+                errs.push(pv3_norm(pv3_sub(perf_sup_row(point, f), perf_sup_row(anchor, f))))
+            }
+        }
+        out.push(PerfSupPatch {
+            slot,
+            intervals: perf_runs(mask.view_of()),
+            p90_error_m: perf_percentile(errs.view_of(), 90.0),
+        })
+    }
+    out
+}
+/// On palm support, turn the wrist so the palm rests parallel to the floor (matches `supports.brace`).
+priv fn perf_sup_brace(
+    p: [PerfVec3], mut g: Vec<PerfMat3>, masks: PerfSupMasks, mut bends: Vec<PerfVec3>,
+    bends_present: bool,
+) fails { LinalgError } {
+    let n = masks.frames
+    for side in 0..2 {
+        let slot = side * 4
+        let j = if side == 0 { 6u64 } else { 9u64 }
+        let sign: f64 = if side == 0 { 1.0 } else { -1.0 }
+        if !perf_sup_mask_has(masks, slot) { continue }
+        let mask = perf_sup_mask_get(masks, slot)
+        let low = vec_zeros(n)
+        let flat = vec_zeros(n)
+        for f in 0..n {
+            let raw = std.f64.clamp((0.245 - p[f * PERF_RIG_JOINTS + j].y) / 0.12, 0.0, 1.0)
+            let lv = if mask[f] { 1.0 } else { raw }
+            low[f] = lv
+            flat[f] = lv * lv * (3.0 - 2.0 * lv)
+        }
+        if bends_present {
+            let start = if side == 0 { 0u64 } else { 15u64 }
+            for f in 0..n {
+                let scale = 1.0 - flat[f]
+                for k in 0..15 {
+                    let idx = f * 30 + start + k
+                    bends[idx] = pv3_scale(bends[idx], scale)
+                }
+            }
+        }
+        let target: Vec<PerfMat3> = Vec.with_capacity(n)
+        for f in 0..n { target.push(g[f * PERF_RIG_JOINTS + j].clone()) }
+        let active: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n { active.push(low[f] > 0.0) }
+        let runs = perf_runs(active.view_of())
+        for k in 0..runs.len() {
+            let lo = runs[k].start
+            let hi = runs[k].stop
+            let fwd_raw = perf_sup_median_joint_col(g.view_of(), j, lo, hi, 0)
+            let fwd0 = pv3(fwd_raw.x, 0.0, fwd_raw.z)
+            let chosen = if pv3_norm(fwd0) < 0.15 {
+                let fw = perf_sup_median_joint_col(g.view_of(), 2, lo, hi, 2)
+                pv3(fw.x * sign, 0.0, fw.z * sign)
+            } else { fwd0 }
+            if pv3_norm(chosen) < 1.0e-5 { continue }
+            let x = pv3_unit(chosen)
+            let y = pv3(0.0, 1.0, 0.0)
+            let tm = pm3_from_cols(x, y, pv3_cross(x, y))
+            for f in lo..hi { target[f] = tm.clone() }
+        }
+        for f in 0..n {
+            let w = g[f * PERF_RIG_JOINTS + j]
+            let t = target[f]
+            let s = flat[f]
+            let fitted = PerfMat3 { m: [
+                w.m[0] + s * (t.m[0] - w.m[0]), w.m[1] + s * (t.m[1] - w.m[1]),
+                w.m[2] + s * (t.m[2] - w.m[2]), w.m[3] + s * (t.m[3] - w.m[3]),
+                w.m[4] + s * (t.m[4] - w.m[4]), w.m[5] + s * (t.m[5] - w.m[5]),
+                w.m[6] + s * (t.m[6] - w.m[6]), w.m[7] + s * (t.m[7] - w.m[7]),
+                w.m[8] + s * (t.m[8] - w.m[8]),
+            ] }
+            g[f * PERF_RIG_JOINTS + j] = pm3_project_so3(fitted)?
+        }
+    }
+}
+/// Keep the knee pad above the floor on the hip-to-ankle IK circle (matches `supports.clear_knee`).
+priv fn perf_sup_clear_knee(
+    center: Mat, radius: [f64], ray: Mat, bend: Mat, fps: f64,
+) -> Mat fails { LinalgError } {
+    let n = center.rows
+    let up: Vec<PerfVec3> = Vec.with_capacity(n)
+    let tangent: Vec<PerfVec3> = Vec.with_capacity(n)
+    let limit = vec_zeros(n)
+    let phase_arg = vec_zeros(n)
+    for f in 0..n {
+        let rv = perf_sup_row(ray, f)
+        let uv = pv3_unit(pv3(-rv.x * rv.y, 1.0 - rv.y * rv.y, -rv.z * rv.y))
+        let tv = pv3_cross(rv, uv)
+        up.push(uv)
+        tangent.push(tv)
+        limit[f] = (0.065 - center.data[f * 3 + 1]) / std.f64.max(radius[f] * uv.y, 1.0e-8)
+        let bv = perf_sup_row(bend, f)
+        phase_arg[f] = std.f64.atan2(pv3_dot(tv, bv), pv3_dot(uv, bv))
+    }
+    let phase = perf_unwrap(phase_arg.view_of(), std.f64.TAU)
+    let span = vec_zeros(n)
+    let outside: Vec<bool> = Vec.with_capacity(n)
+    let any_out: bool = false
+    for f in 0..n {
+        span[f] = std.f64.acos(std.f64.clamp(limit[f], -1.0, 1.0))
+        let out = std.f64.cos(phase[f]) < limit[f] && up[f].y > 0.01
+        outside.push(out)
+        if out { any_out = true }
+    }
+    if !any_out { return mat_clone(bend) }
+    let target = vec_from_slice(phase.view_of())
+    let runs = perf_runs(outside.view_of())
+    for k in 0..runs.len() {
+        let lo = runs[k].start
+        let hi = runs[k].stop
+        let sum_phase: f64 = 0.0
+        for f in lo..hi { sum_phase += phase[f] }
+        let mean = sum_phase / (hi - lo).to_f64()
+        let turn = std.f64.TAU * std.f64.round_ties_even(mean / std.f64.TAU)
+        for f in lo..hi {
+            target[f] = turn + std.f64.clamp(phase[f] - turn, -span[f], span[f])
+        }
+    }
+    let raw_m = mat_zeros(n, 1)
+    let fixed_m = mat_zeros(n, 1)
+    for f in 0..n {
+        raw_m.data[f] = phase[f]
+        fixed_m.data[f] = target[f]
+    }
+    let fit = perf_temporal_constrain(raw_m, fixed_m, outside.view_of(), fps)?
+    let out = mat_zeros(n, 3)
+    for f in 0..n {
+        if up[f].y > 0.01 {
+            let th = fit.data[f]
+            let v = pv3_add(pv3_scale(up[f], std.f64.cos(th)),
+                pv3_scale(tangent[f], std.f64.sin(th)))
+            perf_sup_set_row(mut out, f, v)
+        } else {
+            perf_sup_set_row(mut out, f, perf_sup_row(bend, f))
+        }
+    }
+    out
+}

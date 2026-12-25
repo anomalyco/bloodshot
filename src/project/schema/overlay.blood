@@ -1,0 +1,287 @@
+/// Reversible overrides for a native film's parameter contract.
+///
+/// Producer and take helpers:
+/// `describe`, `parameters`, `assignment`, `overrides`, `open_take`,
+/// `resolve_take`, `evaluate`, `patch_args` and `resolved`.
+namespace bloodshot
+
+priv fn proj_ov_arg_name(arg: str) -> str {
+    let eq = arg.find_byte_in(0, arg.len(), '=')
+    if eq < arg.len() { arg[0..eq].clone() } else { arg.clone() }
+}
+
+/// Run the film's `--params --json` contract, mapping name -> parameter object.
+priv fn proj_ov_describe(exe: str, edits: [str]) -> (PJson, Option<PJson>)
+    needs { std.sys.Process } fails { ProjError } {
+    let argv: Vec<str> = []
+    argv.push("--params")
+    argv.push("--json")
+    for i in 0..edits.len() {
+        argv.push("--set")
+        argv.push(edits[i].clone())
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = move argv
+    let parent = proj_sv_parent(exe)
+    cmd.cwd = proj_sv_parent(parent)
+    cmd.timeout_ns = 0u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, exe, "cannot run $exe"))
+        }
+    }
+    if proj_runner_exit_code(ran.status) != 0i64 {
+        let detail = ran.stderr.trim()
+        let msg = if detail.len() > 0 { detail.clone() } else { "film rejected the overrides" }
+        fail proj_problem("rejected", "set", msg)
+    }
+    let result = proj_parse_json(ran.stdout)?
+    let params = match pjson_get(result, "params") {
+        .Some(v) => v,
+        .None => { fail proj_failed("'params'") },
+    }
+    proj_require(pjson_truthy(pjson_clone(params)), "film", "this film exposes no controls")?
+    let controls_entries: Vec<PJsonEntry> = []
+    if params is .Arr(items) {
+        for i in 0..items.len() {
+            let p = items[i]
+            let name = pjson_get_str(p, "name") ?? ""
+            pjson_obj_set(mut controls_entries, name, pjson_clone(p))
+        }
+    } else {
+        fail proj_failed("expected params list")
+    }
+    let source: Option<PJson> = match pjson_get(result, "source") {
+        .Some(sv) => if pjson_is_null(sv) { .None } else { .Some(sv) },
+        .None => .None,
+    }
+    (PJson.Obj(move controls_entries), source)
+}
+
+priv fn proj_ov_parameters(exe: str, edits: [str]) -> PJson
+    needs { std.sys.Process } fails { ProjError } {
+    let (controls, _) = proj_ov_describe(exe, edits)?
+    controls
+}
+
+/// One `NAME=VALUE` assignment, appending `ms` to absolute integer time values.
+priv fn proj_ov_assignment(controls: PJson, name: str, value: PJson) -> str fails { ProjError } {
+    proj_require(pjson_has(controls, name), name, "unknown parameter")?
+    let is_int = false
+    let is_big = false
+    let big_neg = false
+    let int_value: i64 = 0
+    let text = ""
+    match value {
+        .Str(s) => { text = s.clone() }
+        .Int(n) => { is_int = true; int_value = n; text = proj_json_encode(PJson.Int(n))? }
+        .BigInt(s) => {
+            is_big = true
+            big_neg = s.len() > 0 && s.byte(0) == '-'
+            text = s.clone()
+        }
+        .Float(x) => { text = proj_json_encode(PJson.Float(x))? }
+        .Bool(b) => { text = proj_json_encode(PJson.Bool(b))? }
+        _ => { fail proj_problem("invalid", name, "expected a scalar") }
+    }
+    let control = pjson_get(controls, name) ?? PJson.Null
+    let kind = pjson_get_str(control, "type") ?? ""
+    if kind == "time" && is_int {
+        proj_require(int_value >= 0, name,
+                     "a time in ms is absolute; use a signed string for offsets")?
+        text = "${text}ms"
+    }
+    if kind == "time" && is_big {
+        proj_require(!big_neg, name,
+                     "a time in ms is absolute; use a signed string for offsets")?
+        text = "${text}ms"
+    }
+    "${name}=${text}"
+}
+
+/// Named controls whose current value differs from their default.
+priv fn proj_ov_overrides(params: PJson) -> PJson {
+    let entries = pjson_obj_entries(params)
+    let out: Vec<PJsonEntry> = []
+    for i in 0..entries.len() {
+        let p = pjson_clone(entries[i].value)
+        let value = pjson_get(p, "value") ?? PJson.Null
+        let default_v = pjson_get(p, "default") ?? PJson.Null
+        if !pjson_eq_py(pjson_clone(value), pjson_clone(default_v)) {
+            pjson_obj_push(mut out, entries[i].key.clone(), value)
+        }
+    }
+    PJson.Obj(move out)
+}
+
+priv fn proj_ov_open_take(exe: str, path: str, create: bool)
+    -> (PJson, PJson, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    if create {
+        return proj_ov_resolve_take(exe, .None, true, .None)?
+    }
+    let doc = proj_read_json_file(path)?
+    proj_ov_resolve_take(exe, .Some(doc), false, .None)?
+}
+
+/// Validate a take against the film's current contract and resolve its absolute assignments.
+priv fn proj_ov_resolve_take(exe: str, doc: Option<PJson>, create: bool, defaults: Option<PJson>)
+    -> (PJson, PJson, Vec<str>) needs { std.sys.Process } fails { ProjError } {
+    let controls = match defaults {
+        .Some(d) => if pjson_truthy(pjson_clone(d)) {
+            pjson_clone(d)
+        } else {
+            proj_ov_parameters(exe, [])?
+        },
+        .None => proj_ov_parameters(exe, [])?,
+    }
+    let c_entries = pjson_obj_entries(pjson_clone(controls))
+    let contract_entries: Vec<PJsonEntry> = []
+    for i in 0..c_entries.len() {
+        let p = pjson_clone(c_entries[i].value)
+        let pe = pjson_obj_entries(p)
+        let kept: Vec<PJsonEntry> = []
+        for j in 0..pe.len() {
+            let key = pe[j].key
+            if key != "name" && key != "value" && key != "help" {
+                pjson_obj_push(mut kept, key, pjson_clone(pe[j].value))
+            }
+        }
+        pjson_obj_push(mut contract_entries, c_entries[i].key.clone(), PJson.Obj(move kept))
+    }
+    let contract = PJson.Obj(move contract_entries)
+    let contract_rev = proj_revision(contract)?
+    let base_name = std.path.file_name(exe) ?? exe.clone()
+    let suffix = proj_sv_suffix(exe)
+    let film = if suffix.len() > 0 && proj_ascii_lower(suffix) == ".exe" {
+        base_name[0..base_name.len() - suffix.len()].clone()
+    } else {
+        base_name.clone()
+    }
+    let blank_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut blank_e, "schema", PJson.Str("motion.take/1"))
+    pjson_obj_push(mut blank_e, "film", PJson.Str(film.clone()))
+    pjson_obj_push(mut blank_e, "contract", PJson.Str(contract_rev.clone()))
+    pjson_obj_push(mut blank_e, "values", PJson.Obj([]))
+    let blank = PJson.Obj(move blank_e)
+    if create {
+        let no_sets: Vec<str> = []
+        return (blank, controls, no_sets)
+    }
+    let take_doc = match doc {
+        .Some(d) => pjson_clone(d),
+        .None => { fail proj_problem("invalid", "take", "expected an object") },
+    }
+    proj_fields(take_doc, "take", ["schema", "film", "contract", "values"], [])?
+    let schema_ok = pjson_eq_py(pjson_get(take_doc, "schema") ?? PJson.Null,
+        PJson.Str("motion.take/1"))
+    let film_ok = pjson_eq_py(pjson_get(take_doc, "film") ?? PJson.Null,
+        PJson.Str(film.clone()))
+    proj_require(schema_ok && film_ok, "film", "wrong take or film")?
+    let contract_ok = pjson_eq_py(pjson_get(take_doc, "contract") ?? PJson.Null,
+        PJson.Str(contract_rev))
+    proj_require(contract_ok, "contract", "film controls changed; inspect the new defaults")?
+    let values_v = pjson_get(take_doc, "values") ?? PJson.Null
+    proj_require(pjson_is_obj(values_v), "values", "expected named controls")?
+    let values_entries = pjson_obj_entries(values_v)
+    let sets: Vec<str> = []
+    for i in 0..values_entries.len() {
+        let s = proj_ov_assignment(pjson_clone(controls), values_entries[i].key.clone(),
+            pjson_clone(values_entries[i].value))?
+        sets.push(move s)
+    }
+    let current = if sets.len() > 0 {
+        proj_ov_parameters(exe, sets.view_of())?
+    } else {
+        pjson_clone(controls)
+    }
+    let over_rev = proj_revision(proj_ov_overrides(pjson_clone(current)))?
+    let values_rev = proj_revision(pjson_clone(values_v))?
+    proj_require(over_rev == values_rev, "values",
+                 "expected resolved non-default values; use bloodshot take to apply relative changes")?
+    (take_doc, current, sets)
+}
+
+priv fn proj_ov_evaluate(exe: str, controls: PJson, sets: [str], resets: [str], edits: [str]) -> PJson
+    needs { std.sys.Process } fails { ProjError } {
+    for i in 0..resets.len() {
+        proj_require(pjson_has(controls, resets[i].clone()), resets[i].clone(),
+                     "unknown parameter")?
+    }
+    let flags: Vec<str> = []
+    for i in 0..sets.len() {
+        let arg = sets[i]
+        let arg_name = proj_ov_arg_name(arg)
+        let cleared = for j in 0..resets.len() {
+            if resets[j] == arg_name { break true }
+        } else { false }
+        if !cleared { flags.push(arg.clone()) }
+    }
+    let all: Vec<str> = []
+    for i in 0..flags.len() { all.push(flags[i].clone()) }
+    for i in 0..edits.len() { all.push(edits[i].clone()) }
+    proj_ov_parameters(exe, all.view_of())?
+}
+
+priv fn proj_ov_patch_args(controls: PJson, patch: PJson) -> (Vec<str>, Vec<str>) fails { ProjError } {
+    proj_require(pjson_is_obj(patch), "set", "expected named controls")?
+    let entries = pjson_obj_entries(patch)
+    let resets: Vec<str> = []
+    let edits: Vec<str> = []
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        proj_require(pjson_has(controls, k), k, "unknown parameter")?
+        if pjson_is_null(entries[i].value.clone()) {
+            resets.push(k)
+        } else {
+            let s = proj_ov_assignment(pjson_clone(controls), k, pjson_clone(entries[i].value))?
+            edits.push(move s)
+        }
+    }
+    (resets, edits)
+}
+
+/// The updated take document plus its revision, change map, affected domains and inverse patch.
+priv fn proj_ov_resolved(doc: PJson, controls: PJson, after: PJson) -> (PJson, PJson) fails { ProjError } {
+    let base_rev = proj_revision(pjson_clone(doc))?
+    let doc_values = pjson_get(pjson_clone(doc), "values") ?? PJson.Null
+    let out = pjson_with_field(doc, "values", proj_ov_overrides(pjson_clone(after)))
+    let out_rev = proj_revision(pjson_clone(out))?
+    let control_entries = pjson_obj_entries(controls)
+    let keys: Vec<str> = []
+    for i in 0..control_entries.len() {
+        let k = control_entries[i].key.clone()
+        let cval = pjson_get(control_entries[i].value.clone(), "value") ?? PJson.Null
+        let aparam = pjson_get(pjson_clone(after), k) ?? PJson.Null
+        let aval = pjson_get(aparam, "value") ?? PJson.Null
+        if !pjson_eq_py(cval, aval) { keys.push(k) }
+    }
+    let changes: Vec<PJsonEntry> = []
+    let inverse_set: Vec<PJsonEntry> = []
+    let domains: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let aparam = pjson_get(pjson_clone(after), k) ?? PJson.Null
+        let aval = pjson_get(aparam, "value") ?? PJson.Null
+        pjson_obj_push(mut changes, k, aval)
+        let old = pjson_get(doc_values, k) ?? PJson.Null
+        pjson_obj_push(mut inverse_set, k, old)
+        let cparam = pjson_get(pjson_clone(controls), k) ?? PJson.Null
+        let domain = pjson_get_str(cparam, "domain") ?? ""
+        if !proj_slice_has(domains.view_of(), domain) { domains.push(domain) }
+    }
+    let order: Vec<u64> = []
+    for i in 0..domains.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(domains[a], domains[b]) })
+    let sorted_domains: Vec<PJson> = []
+    for i in 0..order.len() { sorted_domains.push(PJson.Str(domains[order[i]].clone())) }
+    let inverse_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut inverse_e, "base", PJson.Str(out_rev.clone()))
+    pjson_obj_push(mut inverse_e, "set", PJson.Obj(move inverse_set))
+    let report_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut report_e, "base", PJson.Str(base_rev))
+    pjson_obj_push(mut report_e, "revision", PJson.Str(out_rev))
+    pjson_obj_push(mut report_e, "changes", PJson.Obj(move changes))
+    pjson_obj_push(mut report_e, "affected_domains", PJson.Arr(move sorted_domains))
+    pjson_obj_push(mut report_e, "inverse", PJson.Obj(move inverse_e))
+    (out, PJson.Obj(move report_e))
+}

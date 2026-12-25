@@ -1,0 +1,333 @@
+/// Pure-Blood region luminance dynamic-range, speckle, bright/dark clip, row-by-row silhouette,
+/// and outer-strip backdrop-band audits for `bloodshot.measure`.
+namespace bloodshot.measure
+
+/// Configuration for `audit_images`.
+@derive(Copy)
+pub struct AuditOptions {
+    /// Bright-clip luminance threshold in `0..255` (default 200).
+    pub clip_hi: u8 = 200u8
+    /// Dark-clip luminance threshold in `0..255` (default 8).
+    pub clip_lo: u8 = 8u8
+    /// Maximum allowed `p99 - p50` luminance spread before flagging `warn_speckle` (default 65).
+    pub speckle_max: f64 = 65.0
+    /// Per-channel Manhattan distance from each row's outer corner marking foreground (default 22).
+    pub bg_tol: u32 = 22u32
+    /// Number of evenly spaced horizontal rows sampled on left/right outer strips (0 disables).
+    pub bands: u32 = 5u32
+    /// Silhouette vertical span (`sil_end > sil_start` enables row-by-row left/right edge scan).
+    pub sil_start: f64 = 0.0
+    pub sil_end: f64 = 0.0
+    /// Row stride in pixels (or normalized when `sil_px == false`; clamped to >= 1 px).
+    pub sil_step: f64 = 20.0
+    pub sil_px: bool = true
+    /// Absolute edge delta in pixels above which a silhouette row counts as an outlier.
+    pub sil_tol: u32 = 10u32
+}
+
+/// Luminance quantiles and clip counters inside one named rectangle of an image.
+@derive(Copy)
+pub struct LumaDistribution {
+    pub pixels: u64
+    pub p10: f64
+    pub p50: f64
+    pub p90: f64
+    pub p99: f64
+    pub spread99_50: f64
+    pub clip_hi_px: u64
+    pub clip_lo_px: u64
+}
+
+/// Reference vs render luminance distribution inside one named region.
+pub struct RegionAudit {
+    pub name: str
+    pub rect: RectI
+    pub ref_dist: LumaDistribution
+    pub ren_dist: LumaDistribution
+    pub warn_clip_hi: bool
+    pub warn_speckle: bool
+}
+
+/// Foreground left/right X extent at one scanline `y` (`-1` when no foreground pixel is found).
+@derive(Copy)
+pub struct SilhouetteRowAudit {
+    pub y: u32
+    pub ref_lx: i32
+    pub ref_rx: i32
+    pub ren_lx: i32
+    pub ren_rx: i32
+    pub dx_left: i32
+    pub dx_right: i32
+    pub outlier: bool
+}
+
+/// Mean luminance of left and right outer edge strips at one scanline `y`.
+@derive(Copy)
+pub struct BandAudit {
+    pub y: u32
+    pub ref_left: f64
+    pub ren_left: f64
+    pub ref_right: f64
+    pub ren_right: f64
+}
+
+/// Combined output of `audit_images`.
+pub struct AuditReport {
+    pub width: u32
+    pub height: u32
+    pub resized: bool
+    pub regions: Vec<RegionAudit>
+    pub silhouette: Vec<SilhouetteRowAudit>
+    pub sil_outliers: u64
+    pub bands: Vec<BandAudit>
+    pub warn_count: u64
+}
+
+priv fn au_luma_u8(r: u8, g: u8, b: u8) -> u64 {
+    clamp_u8_f64(luma_u8(r, g, b)).to_u64()
+}
+
+priv fn au_abs_i32(x: i32) -> u32 {
+    if x < 0i32 { (0i64 - x.to_i64()).to_u32() } else { x.to_u32() }
+}
+
+priv fn au_dist_rect(img: RgbImage, rect: RectI, clip_hi: u8, clip_lo: u8) -> LumaDistribution {
+    let hist: [u64; 256] = [0u64; 256]
+    let total: u64 = 0
+    let hi_px: u64 = 0
+    let lo_px: u64 = 0
+    let w = img.width.to_u64()
+    let hi_u = clip_hi.to_u64()
+    let lo_u = clip_lo.to_u64()
+    for y in rect.y0.to_u64()..rect.y1.to_u64() {
+        let row = y.wrapping_mul(w)
+        for x in rect.x0.to_u64()..rect.x1.to_u64() {
+            let o = row.wrapping_add(x).wrapping_mul(3)
+            let lv = au_luma_u8(img.rgb[o], img.rgb[o + 1], img.rgb[o + 2])
+            hist[lv] = hist[lv].wrapping_add(1)
+            total = total.wrapping_add(1)
+            if lv >= hi_u { hi_px = hi_px.wrapping_add(1) }
+            if lv <= lo_u { lo_px = lo_px.wrapping_add(1) }
+        }
+    }
+    if total == 0 {
+        return LumaDistribution { pixels: 0, p10: 0.0, p50: 0.0, p90: 0.0, p99: 0.0, spread99_50: 0.0, clip_hi_px: 0, clip_lo_px: 0 }
+    }
+    let p10 = hist_pct(hist, total, 10u64, 100u64)
+    let p50 = hist_pct(hist, total, 50u64, 100u64)
+    let p90 = hist_pct(hist, total, 90u64, 100u64)
+    let p99 = hist_pct(hist, total, 99u64, 100u64)
+    LumaDistribution { pixels: total, p10, p50, p90, p99, spread99_50: p99 - p50, clip_hi_px: hi_px, clip_lo_px: lo_px }
+}
+
+priv fn au_strip_mean(img: RgbImage, y: u32, x0: u32, x1: u32) -> f64 {
+    if x1 <= x0 { return 0.0 }
+    let w = img.width.to_u64()
+    let row = y.to_u64().wrapping_mul(w)
+    let sum: f64 = 0.0
+    let cnt: u64 = 0
+    for x in x0.to_u64()..x1.to_u64() {
+        let o = row.wrapping_add(x).wrapping_mul(3)
+        sum += luma_u8(img.rgb[o], img.rgb[o + 1], img.rgb[o + 2])
+        cnt = cnt.wrapping_add(1)
+    }
+    if cnt == 0 { 0.0 } else { sum / cnt.to_f64() }
+}
+
+priv fn au_row_edges(img: RgbImage, y: u32, bg_tol: u32) -> (i32, i32) {
+    let w = img.width.to_u64()
+    if w < 8 { return (-1i32, -1i32) }
+    let pad = w / 20
+    let row = y.to_u64().wrapping_mul(w)
+    let lo = row.wrapping_add(pad).wrapping_mul(3)
+    let ro = row.wrapping_add(w - 1 - pad).wrapping_mul(3)
+    let blr = img.rgb[lo]; let blg = img.rgb[lo + 1]; let blb = img.rgb[lo + 2]
+    let brr = img.rgb[ro]; let brg = img.rgb[ro + 1]; let brb = img.rgb[ro + 2]
+    let mid = w / 2
+    let lx: i32 = -1i32
+    let x = pad
+    while x < mid {
+        let o = row.wrapping_add(x).wrapping_mul(3)
+        if is_fg(img.rgb[o], img.rgb[o + 1], img.rgb[o + 2], blr, blg, blb, bg_tol) {
+            lx = x.to_i32()
+            break
+        }
+        x += 1
+    }
+    let rx: i32 = -1i32
+    let xr = w - 1 - pad
+    while xr > mid {
+        let o = row.wrapping_add(xr).wrapping_mul(3)
+        if is_fg(img.rgb[o], img.rgb[o + 1], img.rgb[o + 2], brr, brg, brb, bg_tol) {
+            rx = xr.to_i32()
+            break
+        }
+        xr -= 1
+    }
+    (lx, rx)
+}
+
+/// Compare region luminance distributions, row-by-row silhouette edges, and outer-strip
+/// background luminance bands between `ref_img` and `ren_in` (resizing `ren_in` to match if needed).
+pub fn audit_images(ref_img: RgbImage, ren_in: RgbImage, specs: [PatchSpec], options: AuditOptions) -> AuditReport {
+    let w = ref_img.width
+    let h = ref_img.height
+    let resized = ren_in.width != w || ren_in.height != h
+    let ren_img = if resized { resize_rgb(ren_in, w, h) } else { ren_in }
+    let regions: Vec<RegionAudit> = []
+    let warns: u64 = 0
+    for i in 0..specs.len {
+        let rect = resolve_patch_rect(specs[i], w, h)
+        let rd = au_dist_rect(ref_img, rect, options.clip_hi, options.clip_lo)
+        let nd = au_dist_rect(ren_img, rect, options.clip_hi, options.clip_lo)
+        let hi_lim = rd.clip_hi_px.wrapping_mul(4)
+        let min_hi: u64 = if hi_lim > 10 { hi_lim } else { 10u64 }
+        let w_clip = nd.pixels > 0 && nd.clip_hi_px > min_hi
+        let w_spec = nd.pixels > 0 && options.speckle_max > 0.0 && nd.spread99_50 > options.speckle_max
+            && nd.spread99_50 > rd.spread99_50 + 15.0
+        if w_clip { warns = warns.wrapping_add(1) }
+        if w_spec { warns = warns.wrapping_add(1) }
+        regions.push(RegionAudit {
+            name: specs[i].name.clone(), rect, ref_dist: rd, ren_dist: nd,
+            warn_clip_hi: w_clip, warn_speckle: w_spec,
+        })
+    }
+    let silhouette: Vec<SilhouetteRowAudit> = []
+    let sil_outliers: u64 = 0
+    if options.sil_end > options.sil_start && h > 0 {
+        let scale = if options.sil_px { 1.0 } else { h.to_f64() }
+        let y0 = clamp_u32_i64((options.sil_start * scale + 0.5).to_i64(), 0i64, h.to_i64() - 1i64)
+        let y1 = clamp_u32_i64((options.sil_end * scale + 0.5).to_i64(), y0.to_i64(), h.to_i64() - 1i64)
+        let raw_step = (options.sil_step * scale + 0.5).to_i64()
+        let step: u32 = if raw_step < 1i64 { 1u32 } else { raw_step.to_u32() }
+        let y = y0
+        while y <= y1 {
+            let (rlx, rrx) = au_row_edges(ref_img, y, options.bg_tol)
+            let (nlx, nrx) = au_row_edges(ren_img, y, options.bg_tol)
+            let dl = if rlx >= 0i32 && nlx >= 0i32 { nlx - rlx } else { 0i32 }
+            let dr = if rrx >= 0i32 && nrx >= 0i32 { nrx - rrx } else { 0i32 }
+            let miss = (rlx < 0i32) != (nlx < 0i32) || (rrx < 0i32) != (nrx < 0i32)
+            let out = miss || au_abs_i32(dl) > options.sil_tol || au_abs_i32(dr) > options.sil_tol
+            if out { sil_outliers = sil_outliers.wrapping_add(1) }
+            silhouette.push(SilhouetteRowAudit { y, ref_lx: rlx, ref_rx: rrx, ren_lx: nlx, ren_rx: nrx, dx_left: dl, dx_right: dr, outlier: out })
+            if y1 - y < step { break }
+            y += step
+        }
+    }
+    let bands: Vec<BandAudit> = []
+    if options.bands > 0u32 && h > 0u32 && w >= 16u32 {
+        let margin = w / 16u32
+        let sw = w / 16u32
+        let lx0 = margin; let lx1 = margin + sw
+        let rx0 = w - margin - sw; let rx1 = w - margin
+        let n = options.bands.to_u64()
+        for bi in 0..n {
+            let t = if n == 1 { 0.5 } else { 0.08 + 0.84 * (bi.to_f64() / (n - 1).to_f64()) }
+            let y = clamp_u32_i64((t * (h.to_f64() - 1.0) + 0.5).to_i64(), 0i64, h.to_i64() - 1i64)
+            bands.push(BandAudit {
+                y,
+                ref_left: au_strip_mean(ref_img, y, lx0, lx1),
+                ren_left: au_strip_mean(ren_img, y, lx0, lx1),
+                ref_right: au_strip_mean(ref_img, y, rx0, rx1),
+                ren_right: au_strip_mean(ren_img, y, rx0, rx1),
+            })
+        }
+    }
+    AuditReport {
+        width: w, height: h, resized, regions: move regions, silhouette: move silhouette, sil_outliers, bands: move bands,
+        warn_count: warns,
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "measure_audit: detects bright core leak, speckle spread, silhouette offset, and bg bands" {
+    let ref_img = RgbImage.filled(100u32, 100u32, 20u8, 20u8, 20u8)
+    let ren_img = RgbImage.filled(100u32, 100u32, 20u8, 20u8, 20u8)
+    // Subject band spanning x=30..70 in ref, x=45..70 in render (+15 px left outlier).
+    let w: u64 = 100
+    for y in 60u64..80u64 {
+        for x in 30u64..70u64 {
+            let o = y.wrapping_mul(w).wrapping_add(x).wrapping_mul(3)
+            ref_img.rgb[o] = 90u8; ref_img.rgb[o + 1] = 90u8; ref_img.rgb[o + 2] = 90u8
+        }
+        for x in 45u64..70u64 {
+            let o = y.wrapping_mul(w).wrapping_add(x).wrapping_mul(3)
+            ren_img.rgb[o] = 90u8; ren_img.rgb[o + 1] = 90u8; ren_img.rgb[o + 2] = 90u8
+        }
+    }
+    // Bright white-core leak patch in render (5x5 = 25 pixels > 200).
+    for y in 65u64..70u64 {
+        for x in 50u64..55u64 {
+            let o = y.wrapping_mul(w).wrapping_add(x).wrapping_mul(3)
+            ren_img.rgb[o] = 240u8; ren_img.rgb[o + 1] = 240u8; ren_img.rgb[o + 2] = 240u8
+        }
+    }
+    // Sparse speckle dots (10 of 400 px = 2.5%) in a dark glass box (x=20..40, y=20..40).
+    for k in 0u64..10u64 {
+        let o = (22u64 + k).wrapping_mul(w).wrapping_add(25u64).wrapping_mul(3)
+        ren_img.rgb[o] = 200u8; ren_img.rgb[o + 1] = 200u8; ren_img.rgb[o + 2] = 200u8
+    }
+    let specs: Vec<PatchSpec> = [
+        PatchSpec { name: "rock", a: 30.0, b: 60.0, c: 70.0, d: 80.0, px: true },
+        PatchSpec { name: "glass", a: 20.0, b: 20.0, c: 40.0, d: 40.0, px: true },
+    ]
+    let opts = AuditOptions { sil_start: 62.0, sil_end: 78.0, sil_step: 8.0, sil_px: true, sil_tol: 10u32, bands: 3u32 }
+    let rep = audit_images(ref_img, ren_img, specs.view_of(), opts)
+    assert rep.regions.len() == 2
+    assert rep.regions[0].warn_clip_hi && rep.regions[0].ren_dist.clip_hi_px == 25
+    assert rep.regions[1].warn_speckle && rep.regions[1].ren_dist.spread99_50 > 150.0
+    assert rep.sil_outliers == 3 && rep.silhouette[0].dx_left == 15i32 && rep.silhouette[0].dx_right == 0i32
+    assert rep.bands.len() == 3 && (rep.bands[0].ref_left - 20.0).abs() < 0.5
+}
+
+test "measure_audit: au_luma_u8 does not double-round and pins exact quantiles and clip boundaries" {
+    // Every neutral gray rounds back to itself (no +0.5 double-round +1 shift).
+    for g in 0u64..256u64 {
+        let u = g.to_u8()
+        assert au_luma_u8(u, u, u) == g
+    }
+    // Single-channel Rec.709 rounding: 0.2126 -> 0, 0.7152 -> 1, 0.0722 -> 0.
+    assert au_luma_u8(1u8, 0u8, 0u8) == 0
+    assert au_luma_u8(0u8, 1u8, 0u8) == 1
+    assert au_luma_u8(0u8, 0u8, 1u8) == 0
+
+    // Exact 100-pixel distribution: 10@10, 40@50, 40@120, 9@190, 1@250.
+    let img = RgbImage.filled(100u32, 1u32, 0u8, 0u8, 0u8)
+    for x in 0u64..100u64 {
+        let v: u8 = if x < 10 { 10u8 } else if x < 50 { 50u8 } else if x < 90 { 120u8 } else if x < 99 { 190u8 } else { 250u8 }
+        img.rgb[x * 3] = v; img.rgb[x * 3 + 1] = v; img.rgb[x * 3 + 2] = v
+    }
+    let full = [PatchSpec { name: "q", a: 0.0, b: 0.0, c: 100.0, d: 1.0, px: true }]
+    let qrep = audit_images(img, img, full, AuditOptions { bands: 0u32 })
+    let d = qrep.regions[0].ren_dist
+    assert d.pixels == 100
+    assert d.p10 == 10.0 && d.p50 == 50.0 && d.p90 == 120.0 && d.p99 == 190.0
+    assert d.spread99_50 == 140.0
+    assert d.clip_lo_px == 0 && d.clip_hi_px == 1
+
+    // Exact default clip boundaries (clip_lo = 8, clip_hi = 200): 0, 8, 9, 199, 200.
+    let vals: [u8; 5] = [0u8, 8u8, 9u8, 199u8, 200u8]
+    let bimg = RgbImage.filled(5u32, 1u32, 0u8, 0u8, 0u8)
+    for i in 0u64..5u64 {
+        let v = vals[i]
+        bimg.rgb[i * 3] = v; bimg.rgb[i * 3 + 1] = v; bimg.rgb[i * 3 + 2] = v
+    }
+    let bspecs: Vec<PatchSpec> = [
+        PatchSpec { name: "v0", a: 0.0, b: 0.0, c: 1.0, d: 1.0, px: true },
+        PatchSpec { name: "v8", a: 1.0, b: 0.0, c: 2.0, d: 1.0, px: true },
+        PatchSpec { name: "v9", a: 2.0, b: 0.0, c: 3.0, d: 1.0, px: true },
+        PatchSpec { name: "v199", a: 3.0, b: 0.0, c: 4.0, d: 1.0, px: true },
+        PatchSpec { name: "v200", a: 4.0, b: 0.0, c: 5.0, d: 1.0, px: true },
+        PatchSpec { name: "all", a: 0.0, b: 0.0, c: 5.0, d: 1.0, px: true },
+    ]
+    let brep = audit_images(bimg, bimg, bspecs.view_of(), AuditOptions { bands: 0u32 })
+    assert brep.regions[0].ren_dist.p50 == 0.0 && brep.regions[0].ren_dist.clip_lo_px == 1 && brep.regions[0].ren_dist.clip_hi_px == 0
+    assert brep.regions[1].ren_dist.p50 == 8.0 && brep.regions[1].ren_dist.clip_lo_px == 1 && brep.regions[1].ren_dist.clip_hi_px == 0
+    assert brep.regions[2].ren_dist.p50 == 9.0 && brep.regions[2].ren_dist.clip_lo_px == 0 && brep.regions[2].ren_dist.clip_hi_px == 0
+    assert brep.regions[3].ren_dist.p50 == 199.0 && brep.regions[3].ren_dist.clip_lo_px == 0 && brep.regions[3].ren_dist.clip_hi_px == 0
+    assert brep.regions[4].ren_dist.p50 == 200.0 && brep.regions[4].ren_dist.clip_lo_px == 0 && brep.regions[4].ren_dist.clip_hi_px == 1
+    assert brep.regions[5].ren_dist.clip_lo_px == 2 && brep.regions[5].ren_dist.clip_hi_px == 1
+    assert brep.regions[5].ren_dist.p10 == 0.0 && brep.regions[5].ren_dist.p50 == 9.0 &&
+        brep.regions[5].ren_dist.p90 == 199.0 && brep.regions[5].ren_dist.p99 == 199.0
+}

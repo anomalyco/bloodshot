@@ -1,0 +1,247 @@
+/// Resident precompositions. A parent samples the child's project clock once
+/// per output frame. The child runs its own exposure before the parent starts;
+/// parent shutter taps then share the same GPU texture, as they do for movies.
+namespace bloodshot
+
+@derive(Copy)
+priv struct CompSpan {
+    at: u64
+    end: u64
+    clock: ProjectClock
+}
+
+priv struct CompPlayer {
+    scene: Scene<ProjectPlayer>
+    shell: CaptureShell
+    harness: EvalHarness
+    post: PostScratch
+    count: u64
+    num: u64
+    den_ns: u64
+    last: u64 = std.u64.MAX
+    spans: Vec<CompSpan> = []
+}
+
+priv struct ProjectComps {
+    items: Vec<CompPlayer> = []
+}
+
+priv fn select_child(slot: u32) needs { Host } fails { Error } {
+    if Host.canvas_select(slot) == 0 { fail err(ErrorKind.Host, "precomp: cannot switch an active canvas") }
+}
+
+priv fn restore_parent() needs { Host } {
+    let _ = Host.canvas_select(0u32)
+}
+
+priv fn close_comps(mut inputs: ProjectComps) needs { Host, ui.WindowHost } {
+    if inputs.items.len() == 0 { return }
+    for item in mut inputs.items { item.shell.close() }
+    inputs.items.clear()
+    Host.canvas_release_children()
+}
+
+priv fn child_manifest(text: str, slot: u64) -> ProjectManifest fails { Error } {
+    let p = try { std.json.decode<ProjectManifest>(text)? } catch {
+        std.json.Bad { at, field, .. } => {
+            let f = field ?? ""
+            fail err(ErrorKind.Cli, "comps[$slot]: invalid manifest at byte $at ($f)")
+        }
+    }
+    if p.comps.len() != 0 || p.high_depth || !p.transparent || p.proof_rgb.is_some() || p.start != 0 || p.end == 0 {
+        fail err(ErrorKind.Cli, "comps[$slot]: expected one full, transparent Metal scene without subcomps")
+    }
+    p
+}
+
+priv fn add_comp(mut inputs: ProjectComps, p: ProjectManifest, mut sources: Vec<VideoSource>, mut exr_sources: Vec<ExrPlateSource>)
+    needs { std.sys.Fs, Host, TextHost, ui.WindowHost } fails { Error } {
+    let spec = project_spec(p)?
+    let slots = Vec.filled<u64>(p.files.len(), std.u64.MAX)
+    let scene = project_scene(p, spec, mut slots, mut sources, mut exr_sources)?
+    let gcd = project_gcd(p.rate_num, p.rate_den)
+    let den = p.rate_den / gcd
+    let num = p.rate_num / gcd
+    if den > std.u64.MAX / NS_PER_S || p.end.mul_wide(den * NS_PER_S).hi >= num {
+        fail err(ErrorKind.Cli, "precomp: child clock overflow")
+    }
+    let shell = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if shell.host_handle() == 0 { fail err(ErrorKind.Host, "precomp: could not open Metal canvas") }
+    let harness = EvalHarness.new(scene)
+    inputs.items.push(CompPlayer { scene: move scene, shell: move shell, harness, post: PostScratch.new(),
+        count: p.end, num, den_ns: den * NS_PER_S })
+    select_child(inputs.items.len().to_u32())?
+    defer restore_parent()
+    prepare_project_luts(p.luts, true)?
+    upload_project_surfaces(p.surfaces)?
+}
+
+// Invert floor(frame * den_ns / num) exactly. This preserves a fractional
+// boundary even when a 60000/1001 child is used by a 120 fps parent.
+priv fn child_picture(child: CompPlayer, ns: u64) -> u64 fails { Error } {
+    let end = child.count.mul_wide(child.den_ns)
+    if ns >= div_wide(end.hi, end.lo, child.num).q {
+        fail err(ErrorKind.Cli, "precomp: requested frame is beyond the child timeline")
+    }
+    let product = (ns + 1).mul_wide(child.num)
+    let d = div_wide(product.hi, product.lo, child.den_ns)
+    if d.r == 0 { d.q - 1 } else { d.q }
+}
+
+priv fn schedule_comps(mut inputs: ProjectComps, parent: ProjectPlayer) fails { Error } {
+    if inputs.items.len() == 0 { return }
+    for item in mut inputs.items { item.spans.clear() }
+    for layer in parent.layers {
+        if layer.comp == 0u32 { continue }
+        let index = layer.comp.to_u64() - 1
+        let latest = if layer.clock.reverse { 0u64 } else { layer.end - layer.at - 1 }
+        let _ = child_picture(inputs.items[index], project_source_ns(layer.clock, latest))?
+        inputs.items[index].spans.push(CompSpan { at: layer.at, end: layer.end, clock: layer.clock })
+    }
+    for i in 0..inputs.items.len() {
+        inputs.items[i].spans.sort_by_key(|span: CompSpan| -> u64 { span.at })
+        for j in 1..inputs.items[i].spans.len() {
+            if inputs.items[i].spans[j].at < inputs.items[i].spans[j - 1].end {
+                fail err(ErrorKind.Cli, "precomp: overlapping exposures need separate child slots")
+            }
+        }
+    }
+}
+
+priv fn open_comps(
+    mut inputs: ProjectComps, p: ProjectManifest, parent: ProjectPlayer, mut sources: Vec<VideoSource>,
+    mut exr_sources: Vec<ExrPlateSource>, out: str
+)
+    needs { std.sys.Fs, ui.WindowHost, Host, TextHost } fails { Error } {
+    let pixels = 0u64
+    if p.comps.len() > 4 { fail err(ErrorKind.Cli, "precomp: at most four child canvases") }
+    for i in 0..p.comps.len() {
+        let child = child_manifest(p.comps[i], i)?
+        if out.len > 0 { check_project_output(child, out)? }
+        let _ = project_spec(child)?
+        pixels += child.width.to_u64() * child.height.to_u64()
+        if pixels > 3840 * 2160 { fail err(ErrorKind.Cli, "precomp: child canvases together exceed 4K") }
+        add_comp(mut inputs, child, mut sources, mut exr_sources)?
+    }
+    // The text service shares one slot namespace across the shells. A reload
+    // must reuse it, but all initial child fonts have to bind before sealing.
+    TextHost.project_fonts_seal()
+    schedule_comps(mut inputs, parent)?
+}
+
+priv fn draw_precomp(mut child: CompPlayer, slot: u32, frame: u64)
+    needs { Host, ui.WindowHost } fails { Error } {
+    let cursor = child.spans.view_of().partition_point(|span: CompSpan| -> bool { span.at <= frame })
+    if cursor == 0 { return }
+    let cue = child.spans[cursor - 1]
+    if frame >= cue.end { return }
+    let picture = child_picture(child, project_source_ns(cue.clock, frame - cue.at))?
+    if picture == child.last { return }
+    let spec = child.scene.spec
+    let blur = BlurConfig { mode: ShutterMode.Fixed { samples: spec.shutter_samples }, kernel: ShutterKernel.Box, dither: false }
+    let prev_hash: Option<FrameHash> = .None
+    let req = FrameRenderSpec { output: spec, frame: picture, n_sub: spec.shutter_samples, blur }
+    select_child(slot)?
+    defer restore_parent()
+    let _ = render_frame_gpu(child.scene, req, mut child.shell, mut child.harness, mut child.post, mut prev_hash)?
+    child.last = picture
+}
+
+priv fn prepare_comps(mut inputs: ProjectComps, frame: u64)
+    needs { Host, ui.WindowHost } fails { Error } {
+    for i in 0..inputs.items.len() { draw_precomp(mut inputs.items[i], (i + 1).to_u32(), frame)? }
+}
+
+test "project comp: child_picture inverts integer and NTSC frame clocks and rejects out-of-range timestamps" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(16u32), height_px: EvenPx(16u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        let rig = ProjectPlayer {
+            fps: spec.fps, clear: ui.Color.clear(), groups: compile_project_groups([])?,
+            layers: [], styles: [], runs: [], ids: [], peak_tris: 0, plates: [], starts: [],
+        }
+        let scene = Scene<ProjectPlayer> {
+            title: "CompTest", spec, duration_ns: NS_PER_S, rig,
+            tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+        }
+        let shell = open_headless_for(spec, scene.title, [], [])?
+        let harness = EvalHarness.new(scene)
+        let child = CompPlayer {
+            scene: move scene, shell: move shell, harness, post: PostScratch.new(),
+            count: 5, num: 25, den_ns: NS_PER_S,
+        }
+        defer child.shell.close()
+
+        // Exact 25 fps (40ms/frame): exercises both remainder == 0 and remainder != 0 paths.
+        assert child_picture(child, 0)? == 0
+        assert child_picture(child, 39_999_999)? == 0
+        assert child_picture(child, 40_000_000)? == 1
+        assert child_picture(child, 199_999_999)? == 4
+        for oob in [200_000_000u64, std.u64.MAX] {
+            assert try { let _ = child_picture(child, oob)?; false } catch {
+                Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("beyond the child timeline")
+            }
+        }
+
+        // Exact inversion of floor(k * den_ns / num) for 24 fps, 60000/1001 and 24000/1001.
+        let counts: [u64; 3] = [10, 120, 12]
+        let nums: [u64; 3] = [24, 60_000, 24_000]
+        let dens: [u64; 3] = [NS_PER_S, 1001 * NS_PER_S, 1001 * NS_PER_S]
+        for r in 0..3 {
+            child.count = counts[r]
+            child.num = nums[r]
+            child.den_ns = dens[r]
+            for k in 0..counts[r] {
+                let s = k.mul_wide(child.den_ns)
+                let start = div_wide(s.hi, s.lo, child.num).q
+                let n = (k + 1).mul_wide(child.den_ns)
+                let next = div_wide(n.hi, n.lo, child.num).q
+                assert child_picture(child, start)? == k
+                assert child_picture(child, next - 1)? == k
+            }
+            let e = counts[r].mul_wide(child.den_ns)
+            let end = div_wide(e.hi, e.lo, child.num).q
+            assert try { let _ = child_picture(child, end)?; false } catch {
+                Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("beyond the child timeline")
+            }
+        }
+
+        // Single-frame, empty (count == 0), and wide 128-bit timeline boundaries.
+        child.count = 1; child.num = 30; child.den_ns = NS_PER_S
+        assert child_picture(child, 0)? == 0 && child_picture(child, 33_333_332)? == 0
+        assert (try child_picture(child, 33_333_333)).is_err()
+
+        child.count = 0
+        assert (try child_picture(child, 0)).is_err()
+
+        child.count = 1_000_000_000; child.num = 60_000; child.den_ns = 1001 * NS_PER_S
+        let big = child.count.mul_wide(child.den_ns)
+        let big_end = div_wide(big.hi, big.lo, child.num).q
+        assert child_picture(child, big_end - 1)? == 999_999_999
+        assert (try child_picture(child, big_end)).is_err()
+    }
+}
+
+test "project comp: close_comps clears items and is idempotent" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(16u32), height_px: EvenPx(16u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        let rig = ProjectPlayer {
+            fps: spec.fps, clear: ui.Color.clear(), groups: compile_project_groups([])?,
+            layers: [], styles: [], runs: [], ids: [], peak_tris: 0, plates: [], starts: [],
+        }
+        let scene = Scene<ProjectPlayer> {
+            title: "CloseTest", spec, duration_ns: NS_PER_S, rig,
+            tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+        }
+        let shell = open_headless_for(spec, scene.title, [], [])?
+        let harness = EvalHarness.new(scene)
+        let comps = ProjectComps {}
+        comps.items.push(CompPlayer {
+            scene: move scene, shell: move shell, harness, post: PostScratch.new(),
+            count: 1, num: 60, den_ns: NS_PER_S,
+        })
+        close_comps(mut comps)
+        assert comps.items.len() == 0
+        close_comps(mut comps)
+        assert comps.items.len() == 0
+    }
+}

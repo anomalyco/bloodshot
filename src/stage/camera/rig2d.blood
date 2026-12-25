@@ -1,0 +1,459 @@
+/// 2.5D virtual camera (`CameraRig` / `CameraPose`) with spring-driven pan, zoom, trauma shake,
+/// vignette, and zero-allocation post-`commit` transformation over `ui.engine.Shown` and `ui.engine.FrameBuffers`.
+namespace bloodshot
+
+/// Track bundle for a 2.5D camera over a logical stage `(vw_pt, vh_pt)`.
+@derive(Copy, Eq, Show)
+pub struct CameraRig {
+    pub x: TrackId
+    pub y: TrackId
+    pub zoom: TrackId
+    pub vignette: TrackId
+    pub shake_trauma: TrackId
+    pub vw_pt: f32
+    pub vh_pt: f32
+}
+
+/// Instantaneous sampled camera pose at a single timestamp.
+@derive(Copy, Eq, Show)
+pub struct CameraPose {
+    pub x: f32
+    pub y: f32
+    pub zoom: f32
+    pub vignette: f32
+    pub shake_dx: f32
+    pub shake_dy: f32
+    pub moving: bool
+    /// How far text under this pose lets go of the pixel grid (`TextRun.loose`): 1 on every frame
+    /// the camera carries text, ramping to 0 over the frames before and after (sampled from the
+    /// clock, see `loose_of_moves`), so text never pops between exact and pixel-snapped placement.
+    pub loose: f32
+    pub vw_pt: f32
+    pub vh_pt: f32
+}
+
+/// Creates a `CameraRig` centered at `(vw_pt / 2, vh_pt / 2)` with `zoom = 1.0`.
+pub fn CameraRig.build(mut tl: Timeline, vw_pt: f32, vh_pt: f32) -> CameraRig {
+    CameraRig {
+        x: tl.track("cam.x", vw_pt * 0.5)
+        y: tl.track("cam.y", vh_pt * 0.5)
+        zoom: tl.track("cam.zoom", 1.0)
+        vignette: tl.track("cam.vignette", 0.0)
+        shake_trauma: tl.track("cam.shake", 0.0)
+        vw_pt
+        vh_pt
+    }
+}
+
+/// Smoothly pans the camera focal point to `(cx, cy)` using `ui.motion.CAMERA.enter`.
+pub fn CameraRig.pan(cam: CameraRig, mut tl: Timeline, at_ns: u64, cx: f32, cy: f32, beat_ns: u64) -> Span {
+    let sp = ui.motion.CAMERA.enter
+    let sx = tl.spring(cam.x, at_ns, cx, sp, beat_ns)
+    let sy = tl.spring(cam.y, at_ns, cy, sp, beat_ns)
+    Span.join(sx, sy)
+}
+
+/// Smoothly pushes in or pulls out to `zoom` around `(cx, cy)`.
+pub fn CameraRig.push_in(cam: CameraRig, mut tl: Timeline, at_ns: u64, cx: f32, cy: f32, zoom: f32, beat_ns: u64) -> Span {
+    let sp = ui.motion.CAMERA.enter
+    let sx = tl.spring(cam.x, at_ns, cx, sp, beat_ns)
+    let sy = tl.spring(cam.y, at_ns, cy, sp, beat_ns)
+    let sz = tl.spring(cam.zoom, at_ns, zoom, sp, beat_ns)
+    Span.join(Span.join(sx, sy), sz)
+}
+
+/// Returns the camera cleanly to neutral full-frame framing (`zoom = 1.0`, stage center).
+pub fn CameraRig.reset(cam: CameraRig, mut tl: Timeline, at_ns: u64, beat_ns: u64) -> Span {
+    cam.push_in(mut tl, at_ns, cam.vw_pt * 0.5, cam.vh_pt * 0.5, 1.0, beat_ns)
+}
+
+/// Neutral identity camera pose (no pan, zoom 1.0, no shake).
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.identity(vw_pt: f32, vh_pt: f32) -> CameraPose {
+    CameraPose {
+        x: vw_pt * 0.5
+        y: vh_pt * 0.5
+        zoom: 1.0
+        vignette: 0.0
+        shake_dx: 0.0
+        shake_dy: 0.0
+        moving: false
+        loose: 0.0
+        vw_pt
+        vh_pt
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.sample_on(cam: CameraRig, tl: CompiledTimeline, t_ns: u64, clock: GlideClock) -> CameraPose {
+    let px = tl.pose(cam.x, t_ns)
+    let py = tl.pose(cam.y, t_ns)
+    let pz = tl.pose(cam.zoom, t_ns)
+    let vig = ui.clamp01(tl.at(cam.vignette, t_ns))
+    let trauma = ui.nonneg_f32(tl.at(cam.shake_trauma, t_ns))
+    let t_s: f32 = (t_ns.to_f64() / 1_000_000_000.0).to_f32()
+    // Analytic deterministic dual-frequency harmonic shake scaled by trauma^2.
+    let shake_amp: f32 = trauma * trauma * 0.35
+    let shake_dx: f32 = if shake_amp > 0.001 { shake_amp * std.f32.sin(t_s * 53.0) } else { 0.0 }
+    let shake_dy: f32 = if shake_amp > 0.001 { shake_amp * std.f32.cos(t_s * 67.0 + 1.1) } else { 0.0 }
+    let z: f32 = if pz.x > 0.05 { pz.x } else { 0.05 }
+    let moving = px.v.abs() > 0.25 || py.v.abs() > 0.25 || pz.v.abs() > 0.002 || shake_amp > 0.001
+    let shake_k: f32 = if shake_amp > 0.001 { 1.0 } else { 0.0 }
+    CameraPose {
+        x: px.x
+        y: py.x
+        zoom: z
+        vignette: vig
+        shake_dx
+        shake_dy
+        moving
+        loose: std.num.max<f32>(cam.glide_in(tl,clock.times(t_ns)), shake_k)
+        vw_pt: cam.vw_pt
+        vh_pt: cam.vh_pt
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn CameraRig.glide_in(cam: CameraRig, tl: CompiledTimeline, times: [u64; 10]) -> f32 {
+    let reach = std.num.max<f32>(cam.vw_pt, cam.vh_pt) * 0.5
+    let moved: [bool; 9] = [false; 9]
+    let t0 = times[0]
+    let px = tl.at(cam.x, t0)
+    let py = tl.at(cam.y, t0)
+    let pz = tl.at(cam.zoom, t0)
+    for k in 0..9 {
+        let tk = times[k+1]
+        let x = tl.at(cam.x, tk)
+        let y = tl.at(cam.y, tk)
+        let z = tl.at(cam.zoom, tk)
+        let d = std.num.max<f32>((x - px).abs(), (y - py).abs()) + (z - pz).abs() * reach
+        moved[k] = d > 0.002
+        px = x
+        py = y
+        pz = z
+    }
+    loose_of_moves(moved)
+}
+
+/// Whether `pose` is settled at exact 1:1 identity framing (zero transform needed).
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.is_identity(p: CameraPose) -> bool {
+    (p.zoom - 1.0).abs() < 0.0001
+        && (p.x - p.vw_pt * 0.5).abs() < 0.001
+        && (p.y - p.vh_pt * 0.5).abs() < 0.001
+        && p.shake_dx.abs() < 0.001
+        && p.shake_dy.abs() < 0.001
+}
+
+/// Maps world point `(wx, wy)` through camera `p` into viewport coordinates.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.point(p: CameraPose, wx: f32, wy: f32) -> ui.canvas.Pt {
+    let cx = p.vw_pt * 0.5 + p.shake_dx
+    let cy = p.vh_pt * 0.5 + p.shake_dy
+    ui.canvas.Pt {
+        x: (wx - p.x) * p.zoom + cx
+        y: (wy - p.y) * p.zoom + cy
+    }
+}
+
+/// Maps world rectangle `r` through camera `p` into viewport coordinates.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.rect(p: CameraPose, r: ui.Rect) -> ui.Rect {
+    let tl = p.point(r.x, r.y)
+    ui.Rect { x: tl.x, y: tl.y, w: r.w * p.zoom, h: r.h * p.zoom }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xform_rect4(p: CameraPose, v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    let r = p.rect(ui.Rect.new(a[0], a[1], a[2], a[3]))
+    std.simd.f32x4.from_array([r.x, r.y, r.w, r.h])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_to_vp(r: ui.Rect, vw: f32, vh: f32) -> ui.Rect {
+    let x0 = std.num.max<f32>(r.x, 0.0)
+    let y0 = std.num.max<f32>(r.y, 0.0)
+    let x1 = std.num.min<f32>(r.right(), vw)
+    let y1 = std.num.min<f32>(r.bottom(), vh)
+    if x1 > x0 && y1 > y0 {
+        ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
+    } else {
+        ui.engine.empty_clip()
+    }
+}
+
+/// A clip rect through camera `p`: cut to the viewport when `cut`, and merely projected when
+/// not (a pre-comp layer pass, whose `LayerTransform` may still carry the content back on screen; the
+/// compositor cuts it to the frame afterwards).
+@budget(max_heap_allocs: 0)
+priv fn xform_clip_rect(p: CameraPose, r: ui.Rect, cut: bool) -> ui.Rect {
+    if cut { clamp_to_vp(p.rect(r), p.vw_pt, p.vh_pt) } else { p.rect(r) }
+}
+
+/// A clip (an instance's own, or one entry of the frame's clip table, `FrameBuffers.clips`)
+/// through camera `p`. The all-zero "no clip" value and an already empty clip pass through
+/// untouched, bit for bit, so "no clip" is still "no clip" after any number of cameras; with
+/// `cut`, a clip the camera carries wholly off the frame becomes `ui.engine.empty_clip()`, so what
+/// it clipped stays hidden.
+@budget(max_heap_allocs: 0)
+priv fn xform_clip4(p: CameraPose, v: simd<f32, 4>, cut: bool) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    if (a[0] == 0.0 && a[1] == 0.0 && a[2] == 0.0 && a[3] == 0.0) || a[2] <= 0.0 || a[3] <= 0.0 {
+        return v
+    }
+    let r = xform_clip_rect(p, ui.Rect.new(a[0], a[1], a[2], a[3]), cut)
+    std.simd.f32x4.from_array([r.x, r.y, r.w, r.h])
+}
+
+/// True when `r` covers the whole frame of `p`: a backdrop, which stays put under the camera.
+@budget(max_heap_allocs: 0)
+priv fn covers_frame(p: CameraPose, r: ui.Rect) -> bool {
+    r.x <= 0.5 && r.y <= 0.5 && r.right() >= p.vw_pt - 0.5 && r.bottom() >= p.vh_pt - 0.5
+}
+
+/// `x`, a pre-comp layer's transform authored in world points, as the compositor must apply it
+/// to a layer already filmed through camera `p`. The compositor transforms the layer's pixels
+/// after the camera projected them, so the pivot is the anchor's place on screen (`p.point`) and
+/// the move is in screen points (`tx * zoom`): for every world point `w`,
+/// `p.layer_transform(x).map_point(p.point(w)) == p.point(x.map_point(w))`. Scale, turn, opacity,
+/// blur and ink are unchanged (blur and ink are stated in output pixels). The identity pose
+/// returns `x` bit for bit.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.layer_transform(p: CameraPose, x: bloodshot.gpu.LayerTransform) -> bloodshot.gpu.LayerTransform {
+    if p.is_identity() { return x }
+    let a = p.point(x.anchor_x, x.anchor_y)
+    bloodshot.gpu.LayerTransform { tx: x.tx * p.zoom, ty: x.ty * p.zoom, anchor_x: a.x, anchor_y: a.y, ..x }
+}
+
+/// Carries a frame's pre-comp layer transforms (`Stage.layers`) through camera `p` in place
+/// (`CameraPose.layer_transform`), so a layer scales and turns about the point its anchor is filmed
+/// at. Once per frame, like `apply_shaders`.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.apply_layers(p: CameraPose, mut layers: Vec<bloodshot.gpu.LayerInst>) {
+    if p.is_identity() { return }
+    for l in mut layers {
+        l = bloodshot.gpu.LayerInst { xform: p.layer_transform(l.xform), ..l }
+    }
+}
+
+/// Carries a frame's shader stamps (`Stage.shaders`) through camera `p` in place, with zero heap
+/// allocations: each rect is projected like a quad's and the lengths the stamp carries in points
+/// scale with the zoom (`ShaderKind.scaled`), so a `CausticBar`, `CausticDrop`, `Surface`,
+/// `OpticalBeam` or `HatchSpan` rides a `CameraRig` with the layout it was stamped on. A stamp
+/// covering the whole frame is a backdrop and stays put, like a full-frame quad.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.apply_shaders(p: CameraPose, mut shaders: Vec<bloodshot.gpu.ShaderInst>) {
+    if p.is_identity() { return }
+    for i in 0..shaders.len() {
+        let s = shaders[i]
+        if !covers_frame(p, s.rect) { shaders[i] = s.placed(p.rect(s.rect), p.zoom) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_shown_cut(p: CameraPose, mut shown: ui.engine.Shown, cut: bool) {
+    if p.is_identity() { return }
+    let styled = shown.style.len()
+    for i in 0..shown.presented.len() {
+        // An overlay row is drawn in screen space: `apply_buffers` leaves its quads alone too.
+        if i < styled && shown.style[i].overlay { continue }
+        let r = shown.presented[i]
+        shown.presented[i] = if covers_frame(p, r) { ui.Rect.new(0.0, 0.0, p.vw_pt, p.vh_pt) } else { p.rect(r) }
+        let c = shown.clip[i]
+        if !ui.engine.is_no_clip(c) && c.w > 0.0 && c.h > 0.0 {
+            shown.clip[i] = xform_clip_rect(p, c, cut)
+        }
+    }
+}
+
+/// Transforms `shown.presented` and `shown.clip` in place with zero heap allocations, by the
+/// rules `apply_buffers` applies to the quads those rows encode to: a row covering the whole
+/// frame is a backdrop and is pinned to it, an overlay row (`Style.overlay`) stays in screen
+/// space, and a clip is cut to the viewport ("no clip" and an empty clip pass through untouched).
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.apply_shown(p: CameraPose, mut shown: ui.engine.Shown) {
+    apply_shown_cut(p, mut shown, true)
+}
+
+/// `apply_shown` for one pre-comp layer pass: clips are projected but not cut to the viewport
+/// (see `apply_layer_buffers`).
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.apply_layer_shown(p: CameraPose, mut shown: ui.engine.Shown) {
+    apply_shown_cut(p, mut shown, false)
+}
+
+/// Transforms encoded `FrameBuffers` in place under camera `p` with zero heap allocations.
+/// Text keeps its exact transformed rect and lets go of the pixel grid by the larger of its own
+/// `loose` and the camera's, so it glides while carried and settles without a pop. A zoom other
+/// than 1 re-quantizes CoreText font sizes to exact sixteenths of a point
+/// (`floor(size_pt * 16 + 0.5)`), which can step glyph advances: never zoom a camera over
+/// text; pan at `zoom == 1` and choreograph the layout instead.
+/// The clip table (`fb.clips`) that strokes, triangles and glyphs index rides along, cut to the
+/// viewport (`xform_clip4`); the frame's shader stamps follow through `apply_shaders` and its
+/// pre-comp layer transforms through `apply_layers`. Whatever is drawn on the overlay layer
+/// (`QUAD_OVERLAY`, `ICON_OVERLAY`, `STROKE_OVERLAY`, an overlay text run) stays in screen space.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.apply_buffers(p: CameraPose, mut fb: ui.engine.FrameBuffers) {
+    apply_buffers_cut(p, mut fb, true)
+}
+
+/// `apply_buffers` for the buffers of one pre-comp layer pass (`LayerPass.Layer`): everything is
+/// projected the same way, but clips are not cut to the viewport. The layer's `LayerTransform` is
+/// applied after the camera, so content the camera carries past an edge may be moved, scaled or
+/// turned back on screen; cutting its clip here would crop it at the wrong place. The compositor
+/// cuts the transformed layer to the frame.
+@budget(max_heap_allocs: 0)
+pub fn CameraPose.apply_layer_buffers(p: CameraPose, mut fb: ui.engine.FrameBuffers) {
+    apply_buffers_cut(p, mut fb, false)
+}
+
+priv fn quantize_size_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) {
+        0u16
+    } else if size_pt >= 4095.9375 {
+        65535u16
+    } else {
+        let q = std.f32.floor(size_pt * 16.0 + 0.5)
+        if q < 1.0 { 1u16 } else if q >= 65535.0 { 65535u16 } else { q.to_u16() }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_buffers_cut(p: CameraPose, mut fb: ui.engine.FrameBuffers, cut: bool) {
+    if p.is_identity() { return }
+    let z = p.zoom
+
+    for i in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        if (q.flags & ui.engine.QUAD_OVERLAY) == 0u32 {
+            let rad = std.simd.f16x4.to_array(q.radii)
+            let scaled_rad = std.simd.f16x4.from_array([
+                (rad[0].to_f32() * z).to_f16(),
+                (rad[1].to_f32() * z).to_f16(),
+                (rad[2].to_f32() * z).to_f16(),
+                (rad[3].to_f32() * z).to_f16(),
+            ])
+            let qa = std.simd.f32x4.to_array(q.rect)
+            let next_rect = if covers_frame(p, ui.Rect.new(qa[0], qa[1], qa[2], qa[3])) {
+                std.simd.f32x4.from_array([0.0, 0.0, p.vw_pt, p.vh_pt])
+            } else {
+                xform_rect4(p, q.rect)
+            }
+            fb.quads[i] = ui.engine.QuadInst {
+                rect: next_rect
+                clip: xform_clip4(p, q.clip, cut)
+                radii: scaled_rad
+                ..q
+            }
+        }
+    }
+
+    for i in 0..fb.runs.len() {
+        let tr = fb.runs[i]
+        if (tr.align & 128u8) == 0u8 {
+            let a = std.simd.f32x4.to_array(tr.rect)
+            let sh = std.simd.f32x2.to_array(tr.shift)
+            let moved_r = p.rect(ui.Rect.new(a[0] + sh[0], a[1] + sh[1], a[2], a[3]))
+            let new_size_pt: f32 = (tr.size_milli.to_f32() / 16.0) * z
+            let new_milli: u16 = quantize_size_milli(new_size_pt)
+            let loose = std.num.max<f32>(p.loose, tr.loose)
+            let updated = ui.engine.TextRun {
+                rect: std.simd.f32x4.from_array([moved_r.x, moved_r.y, moved_r.w, moved_r.h])
+                clip: xform_clip4(p, tr.clip, cut)
+                size_milli: new_milli
+                ..tr
+            }
+            fb.runs[i] = updated.shifted(0.0, 0.0, loose)
+        }
+    }
+
+    for i in 0..fb.strokes.len() {
+        let st = fb.strokes[i]
+        if ui.canvas.stroke_is_overlay(st) { continue }
+        let kind: u32 = std.simd.u32x4.to_array(st.meta)[3]
+        let c = std.simd.f32x4.to_array(st.ctrl)
+        let e = std.simd.f32x4.to_array(st.end_w)
+        let a = std.simd.f16x4.to_array(st.arc)
+        let period = a[3].to_f32()
+        // Only arc.w (dash_period, in points) scales with zoom; s0/s1 are [0,1], feather is pixels.
+        let next_arc = if period > 0.0 && std.f32.is_finite(period) && std.f32.is_finite(z) && z >= 0.0 {
+            let sp = period * z
+            let clamped = if sp > 65504.0 { 65504.0 } else { sp }
+            std.simd.f16x4.from_array([a[0], a[1], a[2], clamped.to_f16()])
+        } else {
+            st.arc
+        }
+        if kind == ui.engine.STROKE_ARC {
+            let ctr = p.point(c[0], c[1])
+            fb.strokes[i] = ui.engine.StrokeInst {
+                ctrl: std.simd.f32x4.from_array([ctr.x, ctr.y, c[2], c[3]])
+                end_w: std.simd.f32x4.from_array([e[0] * z, e[1], e[2] * z, e[3] * z])
+                arc: next_arc
+                ..st
+            }
+        } else {
+            let p0 = p.point(c[0], c[1])
+            let pc = p.point(c[2], c[3])
+            let p1 = p.point(e[0], e[1])
+            fb.strokes[i] = ui.engine.StrokeInst {
+                ctrl: std.simd.f32x4.from_array([p0.x, p0.y, pc.x, pc.y])
+                end_w: std.simd.f32x4.from_array([p1.x, p1.y, e[2] * z, e[3] * z])
+                arc: next_arc
+                ..st
+            }
+        }
+    }
+
+    for i in 0..fb.icons.len() {
+        let ic = fb.icons[i]
+        if (ic.kind & ui.engine.ICON_OVERLAY) == 0u8 {
+            let new_pt: f32 = (ic.size_milli.to_f32() / 16.0) * z
+            let new_milli: u16 = quantize_size_milli(new_pt)
+            fb.icons[i] = ui.engine.IconRun {
+                rect: xform_rect4(p, ic.rect)
+                clip: xform_clip4(p, ic.clip, cut)
+                size_milli: new_milli
+                ..ic
+            }
+        }
+    }
+
+    for i in 0..fb.images.len() {
+        let im = fb.images[i]
+        if (im.flags & ui.engine.QUAD_OVERLAY) == 0u32 {
+            fb.images[i] = ui.engine.ImageInst {
+                rect: xform_rect4(p, im.rect)
+                clip: xform_clip4(p, im.clip, cut)
+                ..im
+            }
+        }
+    }
+
+    for cl in mut fb.clips {
+        let cr = std.simd.f32x4.to_array(cl.radii)
+        cl = ui.engine.ClipRect {
+            rect: xform_clip4(p, cl.rect, cut)
+            radii: std.simd.f32x4.from_array([cr[0] * z, cr[1] * z, cr[2] * z, cr[3] * z])
+        }
+    }
+
+    for i in 0..fb.tris.len() {
+        let tr = fb.tris[i]
+        let flags = std.simd.u32x4.to_array(tr.meta)[1]
+        if (flags & ui.engine.QUAD_OVERLAY) == 0u32 {
+            let a = std.simd.f32x2.to_array(tr.a)
+            let b = std.simd.f32x2.to_array(tr.b)
+            let c = std.simd.f32x2.to_array(tr.c)
+            let pa = p.point(a[0], a[1])
+            let pb = p.point(b[0], b[1])
+            let pc = p.point(c[0], c[1])
+            fb.tris[i] = ui.engine.TriInst {
+                a: std.simd.f32x2.from_array([pa.x, pa.y])
+                b: std.simd.f32x2.from_array([pb.x, pb.y])
+                c: std.simd.f32x2.from_array([pc.x, pc.y])
+                ..tr
+            }
+        }
+    }
+}

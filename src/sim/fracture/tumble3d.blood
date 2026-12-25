@@ -1,0 +1,532 @@
+/// A short, deterministic flight inside a box. Bounds are collision planes;
+/// `half` is each piece's unrotated, local bounding box around its pivot.
+/// Integrate once in build(). The two shutter samples can then be read at
+/// arbitrary times without replaying or mutating the contacts. Small round
+/// cores separate fragments. Add a Support3D for silhouettes and contact torque.
+namespace bloodshot
+
+@derive(Copy)
+pub struct Tumble3D {
+    pub center: V3, pub half: V3
+    pub velocity: V3, pub spin: V3
+    pub release_s: f32 = 0.0
+    /// Initial orientation as an axis scaled by its angle, in radians.
+    pub turn: V3 = V3 { x:0.0,y:0.0,z:0.0 }
+}
+
+@derive(Copy)
+pub struct Bin3D {
+    pub low: V3, pub high: V3
+    pub gravity: f32 = 19.0
+    pub restitution: f32 = 0.43
+    pub friction: f32 = 0.245
+}
+
+/// Only closing impacts, never departure, solver corrections or weight at
+/// rest. `speed` is relative normal speed at the contact, in scene units/s.
+@derive(Copy)
+pub enum Hit3D { Floor, Wall, Ceiling, Piece }
+@derive(Copy)
+pub struct Impact3D {
+    pub time_s:f32, pub piece:u64, pub surface:Hit3D, pub point:V3, pub speed:f32
+}
+
+pub struct Flight3D {
+    pub pieces: u64, pub frames: u64
+    pub step: f32
+    pub poses: Vec<FractureKey3D>
+    pub releases: Vec<f32>
+    pub impacts: Vec<Impact3D>
+}
+
+priv struct ShardMotion {
+    pose: FractureKey3D
+    velocity: V3, spin: V3
+    half: V3, radius: f32, mass: f32, release: f32
+    inertia_inv:f32
+    quiet:u64=0
+    supported:bool=false
+}
+
+// Axis points into body a. The other end is either another moving
+// core or a plane fixed in the room. Arms are relative to each pivot.
+priv struct Constraint3D {
+    a:u64, b:u64, axis:V3, arm:V3, other:V3
+    limit:f32, share:f32, bounce:f32, width:f32
+}
+
+priv fn flight_turn(q:FractureKey3D,axis:V3,dt:f32) -> FractureKey3D {
+    let speed=axis.length()
+    if speed<=0.0000001 { return q }
+    let angle=0.5*dt*speed
+    let v=axis.mul(std.f32.sin(angle)/speed)
+    let w=std.f32.cos(angle)
+    let x=q.v.mul(w).add(v.mul(q.w)).add(v.cross(q.v))
+    let y=q.w*w-v.dot(q.v)
+    let s=1.0/std.f32.sqrt(x.dot(x)+y*y)
+    FractureKey3D { center:q.center,v:x.mul(s),w:y*s }
+}
+
+priv fn shard_span(h:V3,a:V3,b:V3,c:V3) -> V3 {
+    v3(h.x*std.f32.abs(a.x)+h.y*std.f32.abs(b.x)+h.z*std.f32.abs(c.x),
+       h.x*std.f32.abs(a.y)+h.y*std.f32.abs(b.y)+h.z*std.f32.abs(c.y),
+       h.x*std.f32.abs(a.z)+h.y*std.f32.abs(b.z)+h.z*std.f32.abs(c.z))
+}
+
+/// Small directional hull built from the rendered pieces, in pivot space.
+/// The six planes see the painted silhouette, even on an asymmetric chip.
+/// Add all material groups of one rigid part before launching it.
+pub struct Support3D {
+    pub points:Vec<V3> = []
+}
+
+pub fn Support3D.add(mut h:Support3D,g:Geometry3D,id:MeshId,pivot:V3) {
+    if id.index == MESH_INVALID_ID { return }
+    let o=4*id.index.to_u64()
+    if o+4 > g.spans.len() { return }
+    let first=g.spans[o].to_u64()
+    if g.spans[o+1] & SPAN_GROOM != 0u32 { return }
+    let count=(g.spans[o+1] & SPAN_COUNT_MASK).to_u64()
+    if count==0 || first+count > g.vertices.len()/8 { return }
+    if !std.f32.is_finite(pivot.x) || !std.f32.is_finite(pivot.y) || !std.f32.is_finite(pivot.z) { return }
+    for k in 0..27 {
+        if k==13 { continue }
+        let d=v3((k%3).to_f32()-1.0,(k/3%3).to_f32()-1.0,(k/9).to_f32()-1.0)
+        let j=if k<13 { k } else { k-1 }
+        let best=if j<h.points.len() { h.points[j] } else { d.mul(-1000000000000.0) }
+        let high=best.dot(d)
+        for i in 0..count {
+            let index=8*(i+first)
+            let p=v3(g.vertices[index],g.vertices[index+1],g.vertices[index+2]).sub(pivot)
+            let x=d.dot(p)
+            if x>high { best=p; high=x }
+        }
+        if j<h.points.len() { h.points[j]=best } else { h.points.push(best) }
+    }
+}
+
+// Build a contact manifold once per substep. Solve it several times, in
+// stable order, so a support impulse can travel up through a pile. Only
+// genuine approach speeds go to the microphone, once per incident contact.
+priv struct TumbleBodySpec { i: u64, m: ShardMotion }
+
+@derive(Copy)
+priv struct TumblePlaneSpec { axis: V3, level: f32, arm: V3, t: f32 }
+
+@derive(Copy)
+priv struct TumbleStepSpec { box: Bin3D, time: f32, dt: f32 = 0.0 }
+
+@derive(Copy)
+priv struct TumbleImpulseSpec { ia: f32, ib: f32, f: V3 }
+
+priv fn impact(mut log: Vec<Impact3D>, hit: Impact3D, box: Bin3D) -> f32 {
+    if hit.speed <= std.num.max<f32>(0.917, box.gravity / 150.0) { return 0.0 }
+    log.push(hit)
+    hit.speed * box.restitution
+}
+
+priv fn plane_contact(mut list: Vec<Constraint3D>, mut log: Vec<Impact3D>, body: TumbleBodySpec,
+                      plane: TumblePlaneSpec, box: Bin3D) {
+    let m = body.m
+    let axis = plane.axis
+    let arm = plane.arm
+    let limit = plane.level - axis.dot(arm)
+    if axis.dot(m.pose.center) > limit + 0.00001 { return }
+    let kind = if axis.y > 0.5 { Hit3D.Floor } else if axis.y < -0.5 { Hit3D.Ceiling } else { Hit3D.Wall }
+    let approach = -axis.dot(m.velocity.add(m.spin.cross(arm)))
+    let hit = Impact3D { piece: body.i, time_s: plane.t, point: m.pose.center.add(arm), speed: approach, surface: kind }
+    let bounce = impact(mut log, hit, box)
+    list.push(Constraint3D {
+        a: body.i, b: body.i, axis, arm, other: v3(0.0, 0.0, 0.0), limit, share: 1.0, bounce, width: m.radius
+    })
+}
+
+priv fn planes(mut list: Vec<Constraint3D>, mut log: Vec<Impact3D>, body: TumbleBodySpec,
+               hulls: [Support3D], step: TumbleStepSpec) {
+    let i = body.i
+    let m = body.m
+    let box = step.box
+    let t = step.time
+    let pose=m.pose.transform()
+    let low=box.low
+    let high=box.high
+    let r=m.half.length()
+    let normals=[v3(0.0,1.0,0.0),v3(0.0,-1.0,0.0),v3(1.0,0.0,0.0),v3(-1.0,0.0,0.0),v3(0.0,0.0,1.0),v3(0.0,0.0,-1.0)]
+    let offsets=[low.y,-high.y,low.x,-high.x,low.z,-high.z]
+    for k in 0..6 {
+        let n=normals[k]
+        let gap=n.dot(pose.origin)-offsets[k]
+        if gap>r+0.00001 { continue }
+        if hulls.len==0 || hulls[i].points.len()==0 {
+            let h=shard_span(m.half,pose.x,pose.y,pose.z)
+            let b=std.f32.abs(n.dot(h))
+            plane_contact(mut list, mut log, body, TumblePlaneSpec { axis: n, level: offsets[k], arm: n.mul(-b), t }, box)
+            continue
+        }
+        let d=v3(n.dot(pose.x),n.dot(pose.y),n.dot(pose.z))
+        let depth=r
+        for p in hulls[i].points { depth=std.num.min<f32>(depth,d.dot(p)) }
+        if gap+depth>0.00001 { continue }
+        // A broad face needs more than its lowest vertex. Other support
+        // points carry the static moment instead of rocking on one corner.
+        let first=list.len()
+        for p in hulls[i].points {
+            if d.dot(p)>depth+0.0016 { continue }
+            let arm=pose.x.mul(p.x).add(pose.y.mul(p.y)).add(pose.z.mul(p.z))
+            let unique = for j in first..list.len() {
+                if arm.sub(list[j].arm).length() < 0.006 { break false }
+            } else { true }
+            if unique { plane_contact(mut list, mut log, body, TumblePlaneSpec { axis: n, level: offsets[k], arm, t }, box) }
+        }
+    }
+}
+
+priv fn pairs(mut list:Vec<Constraint3D>,mut log:Vec<Impact3D>,bodies:[ShardMotion],box:Bin3D,time:f32) {
+    for i in 1..bodies.len {
+        let a=bodies[i]
+        if a.release>=time { continue }
+        for j in 0..i {
+            let b=bodies[j]
+            if b.release>=time { continue }
+            let d=a.pose.center.sub(b.pose.center)
+            let r=a.radius+b.radius
+            let q=d.dot(d)
+            if q>(r+0.0001)*(r+0.0001) || q<0.000000001 { continue }
+            let dist=std.f32.sqrt(q)
+            let n=d.mul(1.0/dist)
+            let closing=b.velocity.sub(a.velocity).dot(n)
+            // Adjacent cuts can share overlapping proxy cores even when
+            // the glaze is continuous. Do not spring-load the intact pot.
+            if closing<0.0 && time-std.num.max<f32>(a.release,b.release)<0.034 { continue }
+            let la=n.mul(-a.radius)
+            let lb=n.mul(b.radius)
+            let piece = if a.mass > b.mass { i } else { j }
+            let hit = Impact3D { piece, time_s: time, point: a.pose.center.add(la), speed: closing, surface: .Piece }
+            let bounce = impact(mut log, hit, box)
+            list.push(Constraint3D {
+                a:i,b:j,axis:n,arm:la,other:lb,limit:std.num.min<f32>(r,dist+0.012)
+                share:b.mass/(a.mass+b.mass),bounce:bounce*0.58,width:std.num.min<f32>(a.radius,b.radius)
+            })
+        }
+    }
+}
+
+priv fn slip_at(a:ShardMotion,b:ShardMotion,c:Constraint3D) -> V3 {
+    a.velocity.add(a.spin.cross(c.arm)).sub(b.velocity.add(b.spin.cross(c.other)))
+}
+
+priv fn lever_cost(c:Constraint3D,n:V3,ia:f32,ib:f32) -> f32 {
+    let a=c.arm.cross(n)
+    let b=c.other.cross(n)
+    1.0+a.dot(a)*ia+b.dot(b)*ib
+}
+
+priv fn contact_impulse(mut a: ShardMotion, mut b: ShardMotion, c: Constraint3D, imp: TumbleImpulseSpec) {
+    a.velocity = a.velocity.add(imp.f.mul(c.share))
+    b.velocity = b.velocity.sub(imp.f.mul(1.0 - c.share))
+    a.spin = a.spin.add(c.arm.cross(imp.f).mul(imp.ia))
+    b.spin = b.spin.sub(c.other.cross(imp.f).mul(imp.ib))
+}
+
+priv fn solve_contact(mut bodies:Vec<ShardMotion>,c:Constraint3D,box:Bin3D,first:bool) {
+    let a=bodies[c.a]
+    let b=bodies[c.b]
+    let n=c.axis
+    let wall=c.a==c.b
+    let zero=v3(0.0,0.0,0.0)
+    if wall {
+        b.pose.center=zero
+        b.velocity=zero
+        b.spin=zero
+    }
+    if n.y>0.15 { a.supported=true }
+    if n.y< -0.15 { b.supported=true }
+    let depth=c.limit-n.dot(a.pose.center.sub(b.pose.center))
+    let speed=slip_at(a,b,c).dot(n)
+    let quiet=a.quiet>=18 && (wall || b.quiet>=18)
+    if (wall || !quiet) && depth>0.0 {
+        let correction=n.mul(if wall { depth } else { 0.69*depth })
+        a.pose.center=a.pose.center.add(correction.mul(c.share))
+        b.pose.center=b.pose.center.sub(correction.mul(1.0-c.share))
+    }
+    let target=if first { c.bounce } else { 0.0f32 }
+    if speed<target {
+        let ia=a.inertia_inv*c.share
+        let ib=b.inertia_inv*(1.0-c.share)
+        let load=(target-speed)/lever_cost(c,n,ia,ib)
+        contact_impulse(mut a, mut b, c, TumbleImpulseSpec { ia, ib, f: n.mul(load) })
+
+        // Friction acts on the two contact velocities, including spin.
+        // Tangential impulse alone cannot resist twisting about the normal:
+        // a finite patch can also exert a bounded rolling/torsional moment.
+        let rel=slip_at(a,b,c)
+        let tangent=rel.sub(n.mul(n.dot(rel)))
+        let dir=tangent.unit()
+        let shear=std.num.min<f32>(box.friction*load,tangent.length()/lever_cost(c,dir,ia,ib))
+        contact_impulse(mut a, mut b, c, TumbleImpulseSpec { ia, ib, f: dir.mul(-shear) })
+        let spin=a.spin.sub(b.spin)
+        let torque=std.num.min<f32>(1.0/(ia+ib),0.57*box.friction*load*c.width/std.num.max<f32>(0.000001,spin.length()))
+        a.spin=a.spin.sub(spin.mul(torque*ia))
+        b.spin=b.spin.add(spin.mul(torque*ib))
+    }
+    bodies[c.a]=a
+    if !wall { bodies[c.b]=b }
+}
+
+// A pair separated late in the sweep can push its neighbour into a
+// plane which had no contact list entry yet. Keep every recorded key,
+// sleeping pieces included, inside the six actual boundaries.
+priv fn project_walls(mut m:ShardMotion,hulls:[Support3D],id:u64,box:Bin3D) {
+    let f=m.pose.transform()
+    let h=shard_span(m.half,f.x,f.y,f.z)
+    let p=f.origin
+    let l=box.low.add(h)
+    let u=box.high.sub(h)
+    if p.x>=l.x && p.x<=u.x && p.y>=l.y && p.y<=u.y && p.z>=l.z && p.z<=u.z { return }
+    if hulls.len>0 && hulls[id].points.len()>0 {
+        l=box.low.sub(h)
+        u=box.high.add(h)
+        for q in hulls[id].points {
+            let w=f.x.mul(q.x).add(f.y.mul(q.y)).add(f.z.mul(q.z))
+            l=shard_max(l,box.low.sub(w))
+            u=shard_min(u,box.high.sub(w))
+        }
+    }
+    m.pose.center=shard_min(u,shard_max(l,p))
+}
+
+priv fn flight_step(mut bodies: Vec<ShardMotion>, hulls: [Support3D], step: TumbleStepSpec,
+                    mut contacts: Vec<Constraint3D>, mut log: Vec<Impact3D>) {
+    let box = step.box
+    let time = step.time
+    let dt = step.dt
+    contacts.clear()
+    for i in 0..bodies.len() {
+        let m=bodies[i]
+        if m.release>=time { continue }
+        m.supported=false
+        if m.quiet<18 {
+            let h=std.num.min<f32>(dt,time-m.release)
+            m.velocity=m.velocity.mul(1.0-0.24*h).sub(v3(0.0,box.gravity*h,0.0))
+            m.pose.center=m.pose.center.add(m.velocity.mul(h))
+            m.pose=flight_turn(m.pose,m.spin,h)
+            m.spin=m.spin.mul(1.0-0.169*h)
+        }
+        bodies[i]=m
+    }
+    pairs(mut contacts,mut log,bodies.view_of(),box,time)
+    for i in 0..bodies.len() {
+        let m=bodies[i]
+        if time > m.release { planes(mut contacts, mut log, TumbleBodySpec { i, m }, hulls, step) }
+    }
+    for j in 0..8 {
+        for c in contacts { solve_contact(mut bodies,c,box,j==0) }
+    }
+    for i in 0..bodies.len() {
+        let m=bodies[i]
+        if time<=m.release { continue }
+        // Sleep only on support after a sustained quiet interval. A new
+        // impulse still reaches sleeping bodies, and removing support wakes
+        // them. A slow airborne turn can never be mistaken for rest.
+        project_walls(mut m,hulls,i,box)
+        let rim=m.spin.length()*m.radius
+        if m.supported && box.gravity>0.0 && m.velocity.length()+rim<0.206 {
+            m.quiet+=1
+            if m.quiet>=18 {
+                m.velocity=v3(0.0,0.0,0.0)
+                m.spin=m.velocity
+            }
+        } else { m.quiet=0 }
+        bodies[i]=m
+    }
+}
+
+pub fn Bin3D.launch(box:Bin3D,start:[Tumble3D],duration:f32) -> Flight3D fails { Error } {
+    box.toss(start,[],duration)?
+}
+
+pub fn Bin3D.toss(box:Bin3D,start:[Tumble3D],hulls:[Support3D],duration:f32) -> Flight3D fails { Error } {
+    if hulls.len!=0 && hulls.len!=start.len {
+        fail err(ErrorKind.Verify,"flight: one directional hull per body")
+    }
+    let size=box.high.sub(box.low)
+    if start.len==0 || start.len>512 || !std.f32.is_finite(duration+size.x+size.y+size.z+box.gravity+box.friction+box.restitution) ||
+        duration<=0.0 || duration>30.0 ||
+       size.x<=0.0 || size.y<=0.0 || size.z<=0.0 || box.restitution<0.0 || box.restitution>1.0 ||
+       box.friction<0.0 || box.friction>1.0 || box.gravity<0.0 {
+        fail err(ErrorKind.Verify,"flight: invalid box, material, duration or body count")
+    }
+    let bodies=Vec.with_capacity<ShardMotion>(start.len)
+    let releases=Vec.with_capacity<f32>(start.len)
+    for s in start {
+        releases.push(s.release_s)
+        let h=s.half
+        if !std.f32.is_finite(h.length()+s.release_s+s.center.length()+s.spin.length()+s.turn.length()+s.velocity.length()) ||
+           s.release_s<0.0 || h.x<=0.0 || h.y<=0.0 || h.z<=0.0 ||
+           2.0*h.length()>=std.num.min<f32>(size.x,std.num.min<f32>(size.y,size.z)) {
+            fail err(ErrorKind.Verify,"flight: chip must have positive volume and room to turn")
+        }
+        let q=FractureKey3D { center:s.center,v:v3(0.0,0.0,0.0),w:1.0 }
+        let core=0.473*h.length()
+        bodies.push(ShardMotion {
+            pose:flight_turn(q,s.turn,1.0),velocity:s.velocity,spin:s.spin,half:h
+            inertia_inv:2.91/std.num.max<f32>(0.001,h.dot(h))
+            release:s.release_s,radius:core,mass:std.num.max<f32>(0.00002,h.x*h.y*h.z)
+        })
+    }
+    let step=1.0f32/180.0
+    let frames=(duration/step).to_u64()+2
+    let poses=Vec.with_capacity<FractureKey3D>(frames*start.len)
+    let impacts:Vec<Impact3D>=[]
+    let contacts:Vec<Constraint3D>=[]
+    for frame in 0..frames {
+        for m in bodies { poses.push(m.pose) }
+        if frame+1==frames { break }
+        for sub in 1..3 {
+            let time=(2*frame+sub).to_f32()*(0.5*step)
+            flight_step(mut bodies, hulls, TumbleStepSpec { box, time, dt: 0.5 * step }, mut contacts, mut impacts)
+        }
+    }
+    Flight3D { pieces:start.len,frames,step,poses:move poses,releases:move releases,impacts:move impacts }
+}
+
+pub fn Flight3D.at(track:Flight3D,piece:u64,t:f32) -> Transform3D {
+    let release=track.releases[piece]
+    if t<=release { return track.poses[piece].transform() }
+    let phase=std.num.min<f32>(std.num.max<f32>(0.0,t/track.step),(track.frames-1).to_f32())
+    let first=std.num.min<u64>(phase.to_u64(),track.frames-2)
+    let i=first*track.pieces+piece
+    // The first key may lie inside a sample interval. Start the
+    // interpolation there so the plate stays assembled until release.
+    let a=std.num.max<f32>(first.to_f32(),release/track.step)
+    let u=ui.clamp01((phase-a)/std.num.max<f32>(0.000001,first.to_f32()+1.0-a))
+    track.poses[i].between(track.poses[i+track.pieces],u)
+}
+
+test "bloodshot.flight: a spinning shard rebounds, stays inside all six planes and seeks to the release pose" {
+    let box=Bin3D { low:v3(-1.0,0.0,-1.0),high:v3(1.0,3.0,1.0) }
+    let shard=Tumble3D {
+        center:v3(0.0,1.82,-0.12),half:v3(0.231,0.093,0.152)
+        velocity:v3(5.61,2.89,-5.87),spin:v3(-9.61,4.1,3.16)
+    }
+    let flight=box.launch([shard],2.51)?
+    let last=flight.at(0,8.0)
+    assert last.origin.y<0.34
+    let opening=flight.at(0,-1.0)
+    assert opening.origin.sub(shard.center).length()==0.0
+    let forward=0.0f32
+    for i in 0..flight.frames {
+        let p=flight.at(0,i.to_f32()*flight.step)
+        let h=shard_span(shard.half,p.x,p.y,p.z)
+        let a=p.origin.sub(h).sub(box.low)
+        let b=box.high.sub(p.origin.add(h))
+        assert a.x>= -0.0001 && a.y>= -0.0001 && a.z>= -0.0001
+        assert b.x>= -0.0001 && b.y>= -0.0001 && b.z>= -0.0001
+        forward=std.num.max<f32>(forward,p.origin.x)
+    }
+    assert forward>0.69 && last.origin.x<0.4
+}
+
+// An off-axis stud touches the right wall before the main body. Treating
+// this shape as a sphere or responding at its centre misses the pivot.
+test "bloodshot.flight: a delayed, off-centre impact turns the part and stays in the case" {
+    let g=Geometry3D {}
+    let plate=g.add(Mesh3D.slab(v3(0.24,0.25,0.095),0.014))
+    let tab=g.add(Mesh3D.slab(v3(0.042,0.042,0.06),0.005))
+    let shell=Support3D {}
+    shell.add(g,plate,v3(0.0,0.0,0.0))
+    shell.add(g,tab,v3(-0.189,-0.101,0.0))
+    let bin=Bin3D {
+        low:v3(-1.0,0.0,-1.0),high:v3(1.0,2.1,1.0)
+        gravity:0.0,friction:0.08,restitution:0.48
+    }
+    let item=Tumble3D {
+        center:v3(0.0,1.0,0.0),half:v3(0.211,0.125,0.048)
+        velocity:v3(3.1,0.0,0.0),spin:v3(0.0,0.0,0.0),release_s:0.13271
+    }
+    let hulls=[move shell]
+    let track=bin.toss([item],hulls,0.86)?
+    let turned=track.at(0,0.457)
+    assert std.f32.abs(turned.x.y)>0.15
+    let rest=track.at(0,item.release_s)
+    assert rest.origin.sub(item.center).length()<0.00001
+    let gone=track.at(0,item.release_s+0.001)
+    assert gone.origin.x>0.0029 && gone.origin.x<0.0032
+    for i in 0..track.frames {
+        let pose=track.at(0,i.to_f32()*track.step)
+        for p in hulls[0].points {
+            let at=pose.origin.add(pose.x.mul(p.x)).add(pose.y.mul(p.y)).add(pose.z.mul(p.z))
+            assert at.x>= -1.0001 && at.x<=1.0001
+        }
+    }
+    assert track.at(0,0.457).origin.sub(turned.origin).length()==0.0
+}
+
+// A piece resting on another never touches a wall. Normal impulses at
+// round cores alone cannot stop this exact axial spin. Air drag alone
+// still leaves it almost three turns a second at the end of the test.
+test "bloodshot.flight: a chip spinning on top of another comes to rest; the same spin in air survives" {
+    let h=v3(0.18,0.126,0.167)
+    let plane=Bin3D { low:v3(-2.0,0.0,-2.0),high:v3(2.0,6.0,2.0),gravity:41.0,friction:0.48,restitution:0.308 }
+    let still=v3(0.0,0.0,0.0)
+    let base=Tumble3D { center:v3(0.0,h.y,0.0),half:h,velocity:still,spin:still }
+    let chip=Tumble3D { center:v3(0.0,0.887,0.0),spin:v3(0.0,21.8,0.0),..base }
+    let pile=plane.launch([base,chip],2.0)?
+    let last=pile.at(1,1.98)
+    let old=pile.at(1,1.57)
+    assert last.origin.y>h.y+0.23 && last.origin.y<h.y+0.34
+    assert last.x.sub(old.x).length()<0.00001 && last.origin.sub(old.origin).length()<0.00001
+    let free=Bin3D { gravity:0.0,..plane }
+    let spinning=free.launch([chip],2.0)?
+    assert spinning.at(0,1.97).x.sub(spinning.at(0,1.919).x).length()>0.65
+    assert spinning.impacts.len()==0
+    let audible=false
+    for hit in pile.impacts {
+        if hit.surface is .Piece && hit.time_s>0.094 && hit.time_s<0.21 { audible=true }
+        assert hit.time_s<0.83
+    }
+    assert audible
+}
+
+test "bloodshot.flight: a later collision wakes a settled support and release itself makes no impact" {
+    let bin=Bin3D { low:v3(-3.0,0.0,-2.0),high:v3(3.0,3.0,2.0),gravity:20.0,restitution:0.39,friction:0.31 }
+    let rest=Tumble3D {
+        center:v3(0.0,0.5,0.0),half:v3(0.25,0.18,0.22),velocity:v3(0.0,0.0,0.0),spin:v3(0.0,0.0,0.0)
+    }
+    let incoming=Tumble3D {
+        center:v3(-1.6,0.36,0.0),velocity:v3(8.7,0.0,0.0),release_s:1.205,..rest
+    }
+    let path=bin.launch([rest,incoming],2.6)?
+    assert path.at(0,1.108).origin.sub(path.at(0,0.99).origin).length()<0.00001
+    assert path.at(1,1.205).origin.sub(incoming.center).length()<0.00001
+    assert path.at(0,1.666).origin.x>0.14
+    let heard=false
+    for contact in path.impacts {
+        if contact.surface is .Piece {
+            assert contact.time_s>1.319
+            heard=true
+        }
+    }
+    assert heard
+}
+
+test "bloodshot.flight: Support3D.add ignores MESH_INVALID_ID, out-of-bounds spans and non-finite pivots" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let h = Support3D {}
+    h.add(g, MeshId { index: MESH_INVALID_ID }, v3(0.0, 0.0, 0.0))
+    h.add(g, MeshId { index: 99u32 }, v3(0.0, 0.0, 0.0))
+    h.add(g, panel, v3(std.f32.NAN, 0.0, 0.0))
+    assert h.points.len() == 0
+    // Corrupted span whose vertex range exceeds g.vertices must be ignored without panicking.
+    let bad = Geometry3D {}
+    bad.spans = [0u32, 100u32, 0u32, 3u32]
+    h.add(bad, MeshId { index: 0u32 }, v3(0.0, 0.0, 0.0))
+    assert h.points.len() == 0
+    // Valid add still populates 26 directions, and a later invalid add leaves them unchanged.
+    h.add(g, panel, v3(0.0, 0.0, 0.0))
+    assert h.points.len() == 26
+    let snap = h.points[0]
+    h.add(g, MeshId { index: MESH_INVALID_ID }, v3(0.0, 0.0, 0.0))
+    assert h.points.len() == 26 && h.points[0].sub(snap).length() == 0.0
+}

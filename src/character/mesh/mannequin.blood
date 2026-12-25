@@ -1,0 +1,559 @@
+/// Rebinds a Mixamo T-pose skin to the carry rig's bind pose. A 2D thin-plate-spline warp fuses
+/// the solved torso,
+/// rigid head/hand blends keep silhouettes intact, and each shoe is rescaled onto the floor.
+namespace bloodshot
+
+/// Source-to-target bone remaps collapsed onto the 21-joint carry hierarchy (pairs).
+priv const PERF_MANN_ALIASES: [str; 12] = [
+    "Spine", "Hips",
+    "Spine1", "Spine",
+    "Spine2", "Chest",
+    "Neck", "Chest",
+    "LeftShoulder", "LeftClavicle",
+    "RightShoulder", "RightClavicle",
+]
+
+/// Child bones unaffected by the torso warp; their skin stays rigid about the bind pivot.
+priv const PERF_MANN_PIVOTS: [str; 13] = [
+    "Head", "LeftArm", "LeftForeArm", "LeftHand", "RightArm", "RightForeArm", "RightHand",
+    "LeftUpLeg", "LeftLeg", "LeftFoot", "RightUpLeg", "RightLeg", "RightFoot",
+]
+
+/// Raw rest mesh extracted from a T-pose FBX. `joint` and `weight` are `[vertices, 4]`;
+/// `triangle` is flat `[faces * 3]`; `parents` indexes `bones` (`-1` at the root).
+pub struct PerfMannInput {
+    pub position: Vec<PerfVec3>
+    pub joint: Vec<u64>
+    pub weight: Vec<f64>
+    pub triangle: Vec<u64>
+    pub accent: Vec<bool>
+    pub colour: Option<Vec<PerfVec3>>
+    pub bones: Vec<str>
+    pub heads: Vec<PerfVec3>
+    pub parents: Vec<i64>
+}
+
+/// Bound rest mesh ready for GLB export. `finger_bind`/`finger_parents` are empty when no
+/// articulated fingers were fitted.
+pub struct PerfMannPart {
+    pub position: Vec<PerfVec3>
+    pub normal: Vec<PerfVec3>
+    pub triangle: Vec<u64>
+    pub colour: Vec<PerfVec3>
+    pub joint: Vec<u64>
+    pub weight: Vec<f64>
+    pub finger_bind: Vec<PerfVec3>
+    pub finger_parents: Vec<i64>
+}
+
+/// 2D thin-plate-spline displacement field with a degree-1 polynomial, matching
+/// `scipy.interpolate.RBFInterpolator(source, target, kernel="thin_plate_spline")`.
+pub struct PerfMannTps {
+    pub count: u64
+    pub shift_x: f64
+    pub shift_y: f64
+    pub scale_x: f64
+    pub scale_y: f64
+    pub source: Vec<f64>
+    pub coeffs: Vec<f64>
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_mann_clip01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_mann_tps_kernel(r: f64) -> f64 {
+    if r > 0.0 { r * r * std.f64.ln(r) } else { 0.0 }
+}
+
+priv fn perf_mann_alias(name: str) -> str {
+    for i in 0..6u64 {
+        if PERF_MANN_ALIASES[i * 2] == name { return PERF_MANN_ALIASES[i * 2 + 1].clone() }
+    }
+    name.clone()
+}
+
+priv fn perf_mann_name_index(names: [str], name: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn perf_mann_head(data: PerfMannInput, name: str) -> Option<PerfVec3> {
+    for i in 0..data.bones.len() {
+        if data.bones[i] == name { return .Some(data.heads[i]) }
+    }
+    .None
+}
+
+priv fn perf_mann_has_head(data: PerfMannInput, name: str) -> bool {
+    for i in 0..data.bones.len() {
+        if data.bones[i] == name { return true }
+    }
+    false
+}
+
+priv fn perf_mann_require_head(data: PerfMannInput, name: str) -> PerfVec3 fails { PerfError } {
+    let .Some(h) = perf_mann_head(data, name) else {
+        fail PerfError { detail: "missing Mixamo bone: $name" }
+    }
+    h
+}
+
+
+/// Fits the thin-plate-spline displacement field `source[2*n] -> target[3*n]`.
+priv fn perf_mann_tps_fit(
+    source: [f64], target: [f64],
+) -> PerfMannTps fails { PerfError, LinalgError } {
+    if source.len() % 2u64 != 0u64 {
+        fail PerfError { detail: "TPS source must be 2D points" }
+    }
+    let n = source.len() / 2u64
+    if n < 3u64 { fail PerfError { detail: "TPS needs at least three points" } }
+    if target.len() != n * 3u64 {
+        fail PerfError { detail: "TPS expects a 3D displacement per source point" }
+    }
+    for i in 0..source.len() {
+        if !std.f64.is_finite(source[i]) {
+            fail PerfError { detail: "TPS source must be finite" }
+        }
+    }
+    for i in 0..target.len() {
+        if !std.f64.is_finite(target[i]) {
+            fail PerfError { detail: "TPS target must be finite" }
+        }
+    }
+    let min_x = source[0]
+    let max_x = source[0]
+    let min_y = source[1]
+    let max_y = source[1]
+    for i in 0..n {
+        let x = source[i * 2]
+        let y = source[i * 2 + 1]
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    let shift_x = 0.5 * (min_x + max_x)
+    let shift_y = 0.5 * (min_y + max_y)
+    let raw_sx = 0.5 * (max_x - min_x)
+    let raw_sy = 0.5 * (max_y - min_y)
+    let scale_x = if raw_sx == 0.0 { 1.0 } else { raw_sx }
+    let scale_y = if raw_sy == 0.0 { 1.0 } else { raw_sy }
+    let m = n + 3u64
+    let a = mat_zeros(m, m)
+    for i in 0..n {
+        let xi = source[i * 2]
+        let yi = source[i * 2 + 1]
+        for j in 0..n {
+            let dx = xi - source[j * 2]
+            let dy = yi - source[j * 2 + 1]
+            let r = std.f64.sqrt(dx * dx + dy * dy)
+            mat_set(mut a, i, j, perf_mann_tps_kernel(r))
+        }
+        let u = (xi - shift_x) / scale_x
+        let v = (yi - shift_y) / scale_y
+        mat_set(mut a, i, n, 1.0)
+        mat_set(mut a, i, n + 1u64, u)
+        mat_set(mut a, i, n + 2u64, v)
+        mat_set(mut a, n, i, 1.0)
+        mat_set(mut a, n + 1u64, i, u)
+        mat_set(mut a, n + 2u64, i, v)
+    }
+    let b = mat_zeros(m, 3)
+    for i in 0..n {
+        for c in 0..3u64 { mat_set(mut b, i, c, target[i * 3 + c]) }
+    }
+    let solved = mat_solve_mat(a, b)?
+    let coeffs: Vec<f64> = Vec.with_capacity(m * 3)
+    for i in 0..(m * 3) { coeffs.push(solved.data[i]) }
+    let src: Vec<f64> = Vec.with_capacity(source.len())
+    for i in 0..source.len() { src.push(source[i]) }
+    PerfMannTps {
+        count: n,
+        shift_x,
+        shift_y,
+        scale_x,
+        scale_y,
+        source: src,
+        coeffs,
+    }
+}
+
+priv fn perf_mann_tps_eval(tps: PerfMannTps, x: f64, y: f64) -> PerfVec3 {
+    let dx = 0.0
+    let dy = 0.0
+    let dz = 0.0
+    for i in 0..tps.count {
+        let rx = x - tps.source[i * 2]
+        let ry = y - tps.source[i * 2 + 1]
+        let r = std.f64.sqrt(rx * rx + ry * ry)
+        let k = perf_mann_tps_kernel(r)
+        let c = i * 3
+        dx += tps.coeffs[c] * k
+        dy += tps.coeffs[c + 1] * k
+        dz += tps.coeffs[c + 2] * k
+    }
+    let u = (x - tps.shift_x) / tps.scale_x
+    let v = (y - tps.shift_y) / tps.scale_y
+    let b0 = tps.count * 3
+    let b1 = (tps.count + 1u64) * 3
+    let b2 = (tps.count + 2u64) * 3
+    dx += tps.coeffs[b0] + tps.coeffs[b1] * u + tps.coeffs[b2] * v
+    dy += tps.coeffs[b0 + 1] + tps.coeffs[b1 + 1] * u + tps.coeffs[b2 + 1] * v
+    dz += tps.coeffs[b0 + 2] + tps.coeffs[b1 + 2] * u + tps.coeffs[b2 + 2] * v
+    pv3(dx, dy, dz)
+}
+
+/// Coalesces bone influences onto `names`, drops zero influences, sorts by weight descending,
+/// and normalizes each vertex to sum one (matches `mannequin._weights`).
+priv fn perf_mann_weights(
+    data: PerfMannInput, names: [str],
+) -> (Vec<u64>, Vec<f64>) fails { PerfError } {
+    let nb = data.bones.len()
+    let mapping: Vec<i64> = Vec.with_capacity(nb)
+    for i0 in 0..nb {
+        let j = i0.to_i64()
+        let target = ""
+        while j >= 0 {
+            target = perf_mann_alias(data.bones[j.to_u64()])
+            if target != "Root" && perf_mann_name_index(names, target) >= 0 { break }
+            j = data.parents[j.to_u64()]
+        }
+        mapping.push(if j >= 0 { perf_mann_name_index(names, target) } else { -1 })
+    }
+    let count = data.position.len()
+    if data.joint.len() != count * 4 || data.weight.len() != count * 4 {
+        fail PerfError { detail: "expected four bone influences per vertex" }
+    }
+    let joint: Vec<i64> = Vec.with_capacity(count * 4)
+    let weight: Vec<f64> = Vec.with_capacity(count * 4)
+    for v in 0..count {
+        for k in 0..4u64 {
+            let bone = data.joint[v * 4 + k]
+            if bone >= nb {
+                fail PerfError { detail: "skin joint index outside bone table" }
+            }
+            let mapped = mapping[bone]
+            let w = data.weight[v * 4 + k]
+            if mapped < 0 && w > 0.0 {
+                fail PerfError { detail: "skin has weights outside the humanoid hierarchy" }
+            }
+            joint.push(mapped)
+            weight.push(w)
+        }
+    }
+    for v in 0..count {
+        let base = v * 4
+        for i in 0..3u64 {
+            for j in (i + 1u64)..4u64 {
+                if joint[base + i] == joint[base + j] {
+                    weight[base + i] += weight[base + j]
+                    weight[base + j] = 0.0
+                }
+            }
+        }
+    }
+    let out_joint: Vec<u64> = Vec.with_capacity(count * 4)
+    let out_weight: Vec<f64> = Vec.with_capacity(count * 4)
+    for v in 0..count {
+        let base = v * 4
+        let order: [u64; 4] = [0, 1, 2, 3]
+        for a in 1..4u64 {
+            let key = order[a]
+            let k = a
+            while k > 0 && weight[base + order[k - 1]] < weight[base + key] {
+                order[k] = order[k - 1]
+                k -= 1
+            }
+            order[k] = key
+        }
+        let sum = weight[base] + weight[base + 1] + weight[base + 2] + weight[base + 3]
+        for k in 0..4u64 {
+            let idx = order[k]
+            let w = weight[base + idx]
+            let jv = joint[base + idx]
+            out_joint.push(if w > 0.0 { jv.to_u64() } else { 0u64 })
+            out_weight.push(if sum > 0.0 { w / sum } else { 0.0 })
+        }
+    }
+    (out_joint, out_weight)
+}
+
+/// Rebinds `data` onto the bind skeleton; matches `mannequin.bind(data, articulated)`.
+priv fn perf_mann_bind(
+    data: PerfMannInput, articulated: bool,
+) -> PerfMannPart fails { PerfError, LinalgError } {
+    let nb = data.bones.len()
+    if nb != data.heads.len() || data.parents.len() != nb {
+        fail PerfError { detail: "duplicate bone name after stripping FBX namespaces" }
+    }
+    for i in 0..nb {
+        for j in (i + 1u64)..nb {
+            if data.bones[i] == data.bones[j] {
+                fail PerfError { detail: "duplicate bone name after stripping FBX namespaces" }
+            }
+        }
+    }
+    let count = data.position.len()
+    if data.joint.len() != count * 4 || data.weight.len() != count * 4 {
+        fail PerfError { detail: "expected four bone influences per vertex" }
+    }
+    if data.triangle.len() % 3u64 != 0u64 {
+        fail PerfError { detail: "triangle indices must be triples" }
+    }
+    let bind = perf_bind_all()
+    let _ = perf_mann_require_head(data, "Hips")?
+    for p in 0..13u64 {
+        let _ = perf_mann_require_head(data, PERF_MANN_PIVOTS[p])?
+    }
+    let sides: [str; 2] = ["Left", "Right"]
+    let signs: [f64; 2] = [1.0, -1.0]
+    for s in 0..2u64 {
+        let side = sides[s]
+        let sign = signs[s]
+        let arm = perf_mann_require_head(data, "${side}Arm")?
+        let hand = perf_mann_require_head(data, "${side}Hand")?
+        let up_leg = perf_mann_require_head(data, "${side}UpLeg")?
+        let foot = perf_mann_require_head(data, "${side}Foot")?
+        let leg = pv3_sub(up_leg, foot)
+        let hand_arm = pv3_sub(hand, arm)
+        let lateral = std.f64.sqrt(hand_arm.y * hand_arm.y + hand_arm.z * hand_arm.z)
+        if !(leg.y > 0.45 && leg.y < 1.4
+            && sign * hand_arm.x > 0.4 * leg.y
+            && lateral < 0.15 * leg.y) {
+            fail PerfError { detail: "use an upright, forward-facing Mixamo T-pose in metres" }
+        }
+    }
+
+    let names: Vec<str> = Vec.with_capacity(51)
+    for i in 0..21u64 { names.push(PERF_RIG_NAMES[i].clone()) }
+    let any_finger = false
+    for i in 0..30u64 {
+        if perf_mann_has_head(data, PERF_FINGER_NAMES[i]) { any_finger = true }
+    }
+    let finger_bind: Vec<PerfVec3> = []
+    let finger_parents: Vec<i64> = []
+    if articulated && any_finger {
+        for i in 0..30u64 {
+            if !perf_mann_has_head(data, PERF_FINGER_NAMES[i]) {
+                fail PerfError { detail: "missing finger bone: ${PERF_FINGER_NAMES[i]}" }
+            }
+            names.push(PERF_FINGER_NAMES[i].clone())
+        }
+        for i in 0..30u64 {
+            let name = PERF_FINGER_NAMES[i]
+            let wrist_name = if i < 15u64 { "LeftHand" } else { "RightHand" }
+            let wrist_j = perf_joint_index(wrist_name) ?? 0u64
+            let head = perf_mann_require_head(data, name)?
+            let wrist_head = perf_mann_require_head(data, wrist_name)?
+            finger_parents.push(
+                if i % 3u64 == 0u64 { wrist_j.to_i64() } else { (21u64 + i - 1u64).to_i64() }
+            )
+            finger_bind.push(pv3_add(pv3_sub(head, wrist_head), bind[wrist_j]))
+        }
+    }
+    let (joint, weight) = perf_mann_weights(data, names.view_of())?
+    let source: Vec<f64> = Vec.with_capacity(26)
+    let target: Vec<f64> = Vec.with_capacity(39)
+    for p in 0..13u64 {
+        let name = PERF_MANN_PIVOTS[p]
+        let head = perf_mann_require_head(data, name)?
+        let j = perf_joint_index(name) ?? 0u64
+        source.push(head.x)
+        source.push(head.y)
+        let d = pv3_sub(bind[j], head)
+        target.push(d.x)
+        target.push(d.y)
+        target.push(d.z)
+    }
+    let warp = perf_mann_tps_fit(source.view_of(), target.view_of())?
+    let position: Vec<PerfVec3> = Vec.with_capacity(count)
+    for v in 0..count {
+        let raw = data.position[v]
+        let d = perf_mann_tps_eval(warp, raw.x, raw.y)
+        position.push(pv3(raw.x + d.x, raw.y + d.y, raw.z + d.z))
+    }
+    // Keep head and hands rigid away from neck and wrists.
+    let rigid: [str; 3] = ["Head", "LeftHand", "RightHand"]
+    for r in 0..3u64 {
+        let name = rigid[r]
+        let anchor = perf_mann_require_head(data, name)?
+        let j = perf_joint_index(name) ?? 0u64
+        let target_bind = bind[j]
+        let sign = if name == "RightHand" { -1.0 } else { 1.0 }
+        for v in 0..count {
+            let raw = data.position[v]
+            let coord = if name == "Head" { raw.y } else { raw.x }
+            let anchor_coord = if name == "Head" { anchor.y } else { anchor.x }
+            let distance = (coord - anchor_coord) * sign
+            let blend = perf_mann_clip01((distance + 0.06) / 0.075)
+            let translated = pv3(
+                raw.x + target_bind.x - anchor.x,
+                raw.y + target_bind.y - anchor.y,
+                raw.z + target_bind.z - anchor.z,
+            )
+            let cur = position[v]
+            position[v] = pv3_add(cur, pv3_scale(pv3_sub(translated, cur), blend))
+        }
+    }
+    // Rescale each shoe onto the floor and match the grounding solver footprint.
+    let foot_sides: [str; 2] = ["Left", "Right"]
+    for s in 0..2u64 {
+        let side = foot_sides[s]
+        let foot_name = "${side}Foot"
+        let foot = perf_joint_index(foot_name) ?? 0u64
+        let any_region = false
+        for v in 0..count {
+            let j0 = joint[v * 4]
+            if j0 == foot || j0 == foot + 1u64 { any_region = true }
+        }
+        if !any_region { fail PerfError { detail: "missing $side foot geometry" } }
+        let ankle = perf_mann_require_head(data, foot_name)?
+        let bottom = std.f64.INFINITY
+        let extent_x = std.f64.NEG_INFINITY
+        let extent_z = std.f64.NEG_INFINITY
+        let min_x = std.f64.INFINITY
+        let min_z = std.f64.INFINITY
+        for v in 0..count {
+            let j0 = joint[v * 4]
+            if j0 == foot || j0 == foot + 1u64 {
+                let raw = data.position[v]
+                let lx = raw.x - ankle.x
+                let ly = raw.y - ankle.y
+                let lz = raw.z - ankle.z
+                if ly < bottom { bottom = ly }
+                if lx > extent_x { extent_x = lx }
+                if lz > extent_z { extent_z = lz }
+                if lx < min_x { min_x = lx }
+                if lz < min_z { min_z = lz }
+            }
+        }
+        if bottom >= -0.01 { fail PerfError { detail: "missing $side sole below ankle" } }
+        let ex = std.f64.max(extent_x, 1.0e-6)
+        let ez = std.f64.max(extent_z, 1.0e-6)
+        let bx = std.f64.max(-min_x, 1.0e-6)
+        let bz = std.f64.max(-min_z, 1.0e-6)
+        let scale = std.f64.min(
+            0.08 / std.f64.max(ex, bx),
+            std.f64.min(0.082 / bz, 0.184 / ez),
+        )
+        let foot_bind = bind[foot]
+        let y_scale = -foot_bind.y / bottom
+        for v in 0..count {
+            let raw = data.position[v]
+            let lx = raw.x - ankle.x
+            let ly = raw.y - ankle.y
+            let lz = raw.z - ankle.z
+            let shoe = pv3(
+                foot_bind.x + lx * scale,
+                foot_bind.y + ly * y_scale,
+                foot_bind.z + lz * scale,
+            )
+            let on_side = raw.x * foot_bind.x > 0.0
+            let blend = if on_side { perf_mann_clip01(1.0 - ly / 0.14) } else { 0.0 }
+            let cur = position[v]
+            position[v] = pv3_add(cur, pv3_scale(pv3_sub(shoe, cur), blend))
+        }
+    }
+    let normals: Vec<PerfVec3> = Vec.with_capacity(count)
+    for _ in 0..count { normals.push(pv3_zero()) }
+    for t in 0..(data.triangle.len() / 3u64) {
+        let ia = data.triangle[t * 3]
+        let ib = data.triangle[t * 3 + 1]
+        let ic = data.triangle[t * 3 + 2]
+        if ia >= count || ib >= count || ic >= count {
+            fail PerfError { detail: "triangle index outside vertex table" }
+        }
+        let a = position[ia]
+        let b = position[ib]
+        let c = position[ic]
+        let face = pv3_cross(pv3_sub(b, a), pv3_sub(c, a))
+        normals[ia] = pv3_add(normals[ia], face)
+        normals[ib] = pv3_add(normals[ib], face)
+        normals[ic] = pv3_add(normals[ic], face)
+    }
+    for v in 0..count {
+        let n = pv3_unit(normals[v])
+        normals[v] = if pv3_norm(n) < 0.99 { pv3(0.0, 1.0, 0.0) } else { n }
+    }
+    let colour: Vec<PerfVec3> = Vec.with_capacity(count)
+    if data.colour is .Some(given) {
+        if given.len() != count {
+            fail PerfError { detail: "expected linear RGB in [0,1] per vertex" }
+        }
+        for v in 0..count {
+            let c = given[v]
+            if !(c.x >= 0.0 && c.x <= 1.0
+                && c.y >= 0.0 && c.y <= 1.0
+                && c.z >= 0.0 && c.z <= 1.0) {
+                fail PerfError { detail: "expected linear RGB in [0,1] per vertex" }
+            }
+            colour.push(c)
+        }
+    } else {
+        if data.accent.len() != count {
+            fail PerfError { detail: "expected one accent flag per vertex" }
+        }
+        for v in 0..count {
+            if data.accent[v] {
+                colour.push(pv3(0.072, 0.083, 0.095))
+            } else {
+                colour.push(pv3(0.74, 0.71, 0.64))
+            }
+        }
+    }
+    PerfMannPart {
+        position,
+        normal: normals,
+        triangle: data.triangle.clone(),
+        colour,
+        joint,
+        weight,
+        finger_bind,
+        finger_parents,
+    }
+}
+
+/// Gives a rigid game shoe a bending forefoot on takes with toe supports; matches
+/// `mannequin.bind_pads`.
+priv fn perf_mann_bind_pads(mut part: PerfMannPart, left_pad: bool, right_pad: bool) {
+    let bind = perf_bind_all()
+    let feet: [u64; 2] = [12, 16]
+    let pads: [bool; 2] = [left_pad, right_pad]
+    let count = part.position.len()
+    for s in 0..2u64 {
+        if !pads[s] { continue }
+        let foot = feet[s]
+        let has_toe = false
+        for idx in 0..part.joint.len() {
+            if part.joint[idx] == foot + 1u64 && part.weight[idx] > 0.0 { has_toe = true }
+        }
+        if has_toe { continue }
+        let toe_z = bind[foot + 1u64].z
+        for v in 0..count {
+            let base = v * 4
+            if part.joint[base] == foot && part.weight[base] == 1.0 {
+                let z = part.position[v].z - toe_z
+                if z > -0.025 {
+                    let pad = perf_mann_clip01((z + 0.025) / 0.035)
+                    let dominant = pad > 0.5
+                    part.joint[base] = if dominant { foot + 1u64 } else { foot }
+                    part.joint[base + 1] = if pad == 1.0 {
+                        0u64
+                    } else if dominant {
+                        foot
+                    } else {
+                        foot + 1u64
+                    }
+                    part.weight[base] = std.f64.max(1.0 - pad, pad)
+                    part.weight[base + 1] = std.f64.min(1.0 - pad, pad)
+                }
+            }
+        }
+    }
+}

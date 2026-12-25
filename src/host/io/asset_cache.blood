@@ -1,0 +1,562 @@
+/// Content-addressed disk cache for baked assets stored as SHA-256-sealed
+/// `BMAS` v1 files under `<root>/<sha256>.bmas`.
+///
+/// Default root precedence (`AssetCache.from_env`):
+///   1. `$BLOODSHOT_ASSET_CACHE`
+///   2. `$XDG_CACHE_HOME/bloodshot/assets`
+///   3. `$HOME/.cache/bloodshot/assets`
+///   4. `target/asset-cache`
+///
+/// `.bmas` v1 layout (64-byte header, little-endian, payload 16-byte aligned at offset 64):
+///   0..4    magic `"BMAS"`
+///   4..6    version `u16` (`1`)
+///   6..8    kind `u16` (`1=Mesh, 2=ShutterMesh, 3=Tex2D, 4=Vol3D, 5=Blob`)
+///   8..12   dim0 `u32` (Mesh: vertex count; Tex2D/Vol3D: width; Blob: 0)
+///   12..16  dim1 `u32` (Mesh: index count; Tex2D/Vol3D: height; Blob: 0)
+///   16..20  dim2 `u32` (Vol3D: depth; ShutterMesh: sample count; else 0)
+///   20..24  format `u32` (Tex2D/Vol3D: caller format tag; else 0)
+///   24..32  payload_len `u64` (exact byte count following the 64-byte header)
+///   32..64  sha256 `[u8; 32]` (SHA-256 digest of `payload[0..payload_len]`)
+///   64..    raw payload
+///
+/// Writes reuse `save_cached_bytes` (`std.sys.Fs.write_atomic` with lazy parent
+/// directory creation). Any magic, version, kind, size, layout, or digest
+/// mismatch on read returns `.None` so callers transparently rebake.
+namespace bloodshot
+
+priv const ASSET_CACHE_FALLBACK_DIR: str = "target/asset-cache"
+priv const BMAS_VERSION: u16 = 1u16
+priv const BMAS_HEADER_BYTES: u64 = 64
+priv const BMAS_MAX_BYTES: u64 = 1_073_741_824
+priv const BMAS_VERTEX_BYTES: u64 = 32
+
+/// Payload kind recorded in a `.bmas` v1 header.
+@derive(Copy, Eq)
+pub enum AssetKind { Mesh, ShutterMesh, Tex2D, Vol3D, Blob }
+
+priv fn bmas_kind_tag(kind: AssetKind) -> u16 {
+    match kind {
+        .Mesh => 1u16
+        .ShutterMesh => 2u16
+        .Tex2D => 3u16
+        .Vol3D => 4u16
+        .Blob => 5u16
+    }
+}
+
+/// Decoded 2D texture payload returned by `AssetCache.texture`.
+pub struct CachedTex2D {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub data: Vec<u8>
+}
+
+/// Deterministic SHA-256 cache-key builder with domain-separated,
+/// length-prefixed fields. Includes the `.bmas` format version so container
+/// changes invalidate stale entries automatically.
+pub struct CacheKey {
+    priv buf: std.bytes.Bytes
+}
+
+/// Starts a new cache key scoped to a generator `name` and schema `version`.
+pub fn CacheKey.new(name: str, version: u32) -> CacheKey {
+    let buf = std.bytes.Bytes.with_capacity(name.len() + 32)
+    buf.push_bytes(b"bmas-k")
+    buf.push_u16_le(BMAS_VERSION)
+    buf.push_u32_le(version)
+    buf.push_u64_le(name.len())
+    buf.push_str(name)
+    CacheKey { buf: move buf }
+}
+
+/// Mixes a length-prefixed string tag into the key.
+pub fn CacheKey.tag(move k: CacheKey, value: str) -> CacheKey {
+    k.buf.push_byte(1u8)
+    k.buf.push_u64_le(value.len())
+    k.buf.push_str(value)
+    k
+}
+
+/// Mixes an unsigned 64-bit integer into the key.
+pub fn CacheKey.u64(move k: CacheKey, value: u64) -> CacheKey {
+    k.buf.push_byte(2u8)
+    k.buf.push_u64_le(value)
+    k
+}
+
+/// Mixes a 64-bit float into the key, canonicalizing `-0.0` to `+0.0` and all
+/// NaN payloads to one quiet NaN so equivalent values share a cache entry.
+pub fn CacheKey.f64(move k: CacheKey, value: f64) -> CacheKey {
+    let bits = if value == 0.0 {
+        0u64
+    } else if value != value {
+        0x7ff8_0000_0000_0000u64
+    } else {
+        std.f64.to_bits(value)
+    }
+    k.buf.push_byte(3u8)
+    k.buf.push_u64_le(bits)
+    k
+}
+
+/// Mixes a length-prefixed raw byte slice into the key.
+pub fn CacheKey.bytes(move k: CacheKey, data: [u8]) -> CacheKey {
+    k.buf.push_byte(4u8)
+    k.buf.push_u64_le(data.len())
+    k.buf.push_bytes(data)
+    k
+}
+
+/// Hashes the contents of `path` (length + SHA-256) into the key without
+/// retaining the file bytes in the builder. Fails if `path` cannot be read.
+pub fn CacheKey.source_file(move k: CacheKey, path: str) -> CacheKey needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "asset cache: cannot read source file '$path'")
+    }
+    let digest = std.crypto.sha256(raw.view_of())
+    k.buf.push_byte(5u8)
+    k.buf.push_u64_le(raw.len())
+    k.buf.push_bytes(digest)
+    k
+}
+
+/// Finalizes the key as a 64-character lowercase hex SHA-256 digest.
+pub fn CacheKey.hex(k: CacheKey) -> str {
+    std.enc.hex_32(std.crypto.sha256(k.buf.view_of()))
+}
+
+priv fn resolve_asset_cache_root(override_dir: Option<str>, xdg: Option<str>, home: Option<str>) -> str {
+    if override_dir is .Some(d) && d.len() > 0 { return d.clone() }
+    if xdg is .Some(d) && d.len() > 0 { return std.path.join(d, "bloodshot/assets") }
+    if home is .Some(d) && d.len() > 0 { return std.path.join(d, ".cache/bloodshot/assets") }
+    ASSET_CACHE_FALLBACK_DIR
+}
+
+/// Handle to a `.bmas` v1 content-addressed asset cache directory.
+pub struct AssetCache {
+    pub root: str
+}
+
+/// Opens a cache rooted at `root` (falling back to `target/asset-cache` when empty).
+pub fn AssetCache.new(root: str) -> AssetCache {
+    let dir = if root.len() == 0 { ASSET_CACHE_FALLBACK_DIR } else { root.clone() }
+    AssetCache { root: move dir }
+}
+
+/// Opens a cache using `$BLOODSHOT_ASSET_CACHE`, `$XDG_CACHE_HOME/bloodshot/assets`,
+/// `$HOME/.cache/bloodshot/assets`, or `target/asset-cache`.
+pub fn AssetCache.from_env() -> AssetCache needs { std.sys.Env } {
+    AssetCache {
+        root: resolve_asset_cache_root(
+            std.sys.Env.var("BLOODSHOT_ASSET_CACHE"),
+            std.sys.Env.var("XDG_CACHE_HOME"),
+            std.sys.Env.var("HOME"),
+        )
+    }
+}
+
+/// Returns the `.bmas` file path for `key_hex` inside this cache.
+pub fn AssetCache.path(c: AssetCache, key_hex: str) -> str {
+    std.path.join(c.root, "$key_hex.bmas")
+}
+
+@derive(Copy)
+priv struct BmasHeader {
+    dim0: u32
+    dim1: u32
+    dim2: u32
+    format: u32
+    payload_len: u64
+}
+
+@inline
+priv fn bmas_load_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8u16)
+}
+
+@inline
+priv fn bmas_load_u64_le(data: [u8], off: u64) -> u64 {
+    std.bytes.load_u32_le(data, off).to_u64() | (std.bytes.load_u32_le(data, off + 4).to_u64() << 32u64)
+}
+
+priv fn bmas_encode(
+    kind: AssetKind, dim0: u32, dim1: u32, dim2: u32, format: u32, payload: [u8],
+) -> std.bytes.Bytes fails { Error } {
+    if payload.len() > BMAS_MAX_BYTES - BMAS_HEADER_BYTES {
+        fail err(ErrorKind.Io, "asset cache: payload exceeds 1 GiB limit")
+    }
+    let digest = std.crypto.sha256(payload)
+    let out = std.bytes.Bytes.with_capacity(BMAS_HEADER_BYTES + payload.len())
+    out.push_bytes(b"BMAS")
+    out.push_u16_le(BMAS_VERSION)
+    out.push_u16_le(bmas_kind_tag(kind))
+    out.push_u32_le(dim0)
+    out.push_u32_le(dim1)
+    out.push_u32_le(dim2)
+    out.push_u32_le(format)
+    out.push_u64_le(payload.len())
+    out.push_bytes(digest)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn bmas_verify(data: [u8], want_kind: AssetKind) -> Option<BmasHeader> {
+    if data.len() < BMAS_HEADER_BYTES || data.len() > BMAS_MAX_BYTES { return .None }
+    if !std.bytes.eq(data[0..4], b"BMAS") { return .None }
+    if bmas_load_u16_le(data, 4) != BMAS_VERSION { return .None }
+    if bmas_load_u16_le(data, 6) != bmas_kind_tag(want_kind) { return .None }
+    let dim0 = std.bytes.load_u32_le(data, 8)
+    let dim1 = std.bytes.load_u32_le(data, 12)
+    let dim2 = std.bytes.load_u32_le(data, 16)
+    let format = std.bytes.load_u32_le(data, 20)
+    let payload_len = bmas_load_u64_le(data, 24)
+    if payload_len != data.len() - BMAS_HEADER_BYTES { return .None }
+    let digest = std.crypto.sha256(data[BMAS_HEADER_BYTES..data.len()])
+    if !std.bytes.eq(data[32..64], digest) { return .None }
+    .Some(BmasHeader { dim0, dim1, dim2, format, payload_len })
+}
+
+priv fn bmas_copy_payload(data: [u8]) -> Vec<u8> {
+    let n = data.len() - BMAS_HEADER_BYTES
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(data[BMAS_HEADER_BYTES..data.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Atomically stores an opaque `Blob` payload under `key_hex`.
+pub fn AssetCache.put_bytes(c: AssetCache, key_hex: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let encoded = bmas_encode(.Blob, 0u32, 0u32, 0u32, 0u32, data)?
+    save_cached_bytes(c.path(key_hex), encoded.view_of())?
+}
+
+/// Loads a cached `Blob` payload, returning `.None` on miss or corruption.
+pub fn AssetCache.bytes(c: AssetCache, key_hex: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = load_cached_bytes(c.path(key_hex))? else { return .None }
+    let view = raw.view_of()
+    let .Some(hdr) = bmas_verify(view, .Blob) else { return .None }
+    if hdr.dim0 != 0u32 || hdr.dim1 != 0u32 || hdr.dim2 != 0u32 || hdr.format != 0u32 { return .None }
+    .Some(bmas_copy_payload(view))
+}
+
+/// Atomically stores a `Mesh3D` as interleaved 8-float vertices
+/// (`px, py, pz, nx, ny, nz, u, v`, 32 bytes/vertex) followed by `u32` indices.
+pub fn AssetCache.put_mesh(c: AssetCache, key_hex: str, mesh: Mesh3D) needs { std.sys.Fs } fails { Error } {
+    let nv = mesh.positions.len()
+    let ni = mesh.indices.len()
+    if mesh.normals.len() != nv || mesh.uvs.len() != nv || ni % 3 != 0
+        || nv > SPAN_COUNT_MASK.to_u64() || ni > 0xFFFF_FFFFu64 {
+        fail err(ErrorKind.Verify, "asset cache: invalid Mesh3D attribute lengths or index count")
+    }
+    let max_payload = BMAS_MAX_BYTES - BMAS_HEADER_BYTES
+    if nv > max_payload / BMAS_VERTEX_BYTES {
+        fail err(ErrorKind.Io, "asset cache: Mesh3D exceeds 1 GiB limit")
+    }
+    let v_bytes = nv * BMAS_VERTEX_BYTES
+    if ni > (max_payload - v_bytes) / 4 {
+        fail err(ErrorKind.Io, "asset cache: Mesh3D exceeds 1 GiB limit")
+    }
+    for j in 0..ni {
+        if mesh.indices[j].to_u64() >= nv {
+            fail err(ErrorKind.Verify, "asset cache: Mesh3D index out of bounds")
+        }
+    }
+    let payload = std.bytes.Bytes.with_capacity(v_bytes + ni * 4)
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let nm = mesh.normals[i]
+        let uv = mesh.uvs[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z)
+            || !std.f32.is_finite(nm.x) || !std.f32.is_finite(nm.y) || !std.f32.is_finite(nm.z)
+            || !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) {
+            fail err(ErrorKind.Verify, "asset cache: Mesh3D contains non-finite vertex attribute")
+        }
+        payload.push_u32_le(p.x.to_bits())
+        payload.push_u32_le(p.y.to_bits())
+        payload.push_u32_le(p.z.to_bits())
+        payload.push_u32_le(nm.x.to_bits())
+        payload.push_u32_le(nm.y.to_bits())
+        payload.push_u32_le(nm.z.to_bits())
+        payload.push_u32_le(uv.u.to_bits())
+        payload.push_u32_le(uv.v.to_bits())
+    }
+    for j in 0..ni {
+        payload.push_u32_le(mesh.indices[j])
+    }
+    let encoded = bmas_encode(.Mesh, nv.to_u32(), ni.to_u32(), 0u32, 0u32, payload.view_of())?
+    save_cached_bytes(c.path(key_hex), encoded.view_of())?
+}
+
+/// Loads a cached `Mesh3D`, returning `.None` on miss, corruption, or invalid geometry.
+pub fn AssetCache.mesh(c: AssetCache, key_hex: str) -> Option<Mesh3D> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = load_cached_bytes(c.path(key_hex))? else { return .None }
+    let view = raw.view_of()
+    let .Some(hdr) = bmas_verify(view, .Mesh) else { return .None }
+    if hdr.dim2 != 0u32 || hdr.format != 0u32 { return .None }
+    let nv = hdr.dim0.to_u64()
+    let ni = hdr.dim1.to_u64()
+    if nv > SPAN_COUNT_MASK.to_u64() || ni % 3 != 0 { return .None }
+    if nv > hdr.payload_len / BMAS_VERTEX_BYTES { return .None }
+    let v_bytes = nv * BMAS_VERTEX_BYTES
+    if hdr.payload_len - v_bytes != ni * 4 { return .None }
+
+    let positions = Vec.with_capacity<V3>(nv)
+    let normals = Vec.with_capacity<V3>(nv)
+    let uvs = Vec.with_capacity<UV3D>(nv)
+    for i in 0..nv {
+        let off = BMAS_HEADER_BYTES + i * BMAS_VERTEX_BYTES
+        let px = std.f32.from_bits(std.bytes.load_u32_le(view, off))
+        let py = std.f32.from_bits(std.bytes.load_u32_le(view, off + 4))
+        let pz = std.f32.from_bits(std.bytes.load_u32_le(view, off + 8))
+        let nx = std.f32.from_bits(std.bytes.load_u32_le(view, off + 12))
+        let ny = std.f32.from_bits(std.bytes.load_u32_le(view, off + 16))
+        let nz = std.f32.from_bits(std.bytes.load_u32_le(view, off + 20))
+        let u = std.f32.from_bits(std.bytes.load_u32_le(view, off + 24))
+        let v = std.f32.from_bits(std.bytes.load_u32_le(view, off + 28))
+        if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz)
+            || !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz)
+            || !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+            return .None
+        }
+        positions.push(v3(px, py, pz))
+        normals.push(v3(nx, ny, nz))
+        uvs.push(UV3D { u, v })
+    }
+    let indices = Vec.with_capacity<u32>(ni)
+    let i_base = BMAS_HEADER_BYTES + v_bytes
+    for j in 0..ni {
+        let idx = std.bytes.load_u32_le(view, i_base + j * 4)
+        if idx.to_u64() >= nv { return .None }
+        indices.push(idx)
+    }
+    .Some(Mesh3D { positions: move positions, normals: move normals, uvs: move uvs, indices: move indices })
+}
+
+/// Atomically stores a raw 2D texture payload with its dimensions and format tag.
+pub fn AssetCache.put_tex(
+    c: AssetCache, key_hex: str, width: u32, height: u32, format: u32, data: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    if width == 0u32 || height == 0u32 {
+        fail err(ErrorKind.Verify, "asset cache: texture dimensions must be non-zero")
+    }
+    let encoded = bmas_encode(.Tex2D, width, height, 0u32, format, data)?
+    save_cached_bytes(c.path(key_hex), encoded.view_of())?
+}
+
+/// Loads a cached 2D texture, returning `.None` on miss or corruption.
+pub fn AssetCache.texture(c: AssetCache, key_hex: str) -> Option<CachedTex2D> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = load_cached_bytes(c.path(key_hex))? else { return .None }
+    let view = raw.view_of()
+    let .Some(hdr) = bmas_verify(view, .Tex2D) else { return .None }
+    if hdr.dim0 == 0u32 || hdr.dim1 == 0u32 || hdr.dim2 != 0u32 { return .None }
+    .Some(CachedTex2D {
+        width: hdr.dim0
+        height: hdr.dim1
+        format: hdr.format
+        data: bmas_copy_payload(view)
+    })
+}
+
+priv struct BmasPruneItem {
+    name: str
+    path: str
+    len: u64
+    mtime_ns: i64
+}
+
+/// Evicts the oldest `.bmas` entries by modification time (tie-broken by filename)
+/// until total `.bmas` bytes in `c.root` are at most `max_bytes`. Returns the
+/// number of removed entries. Missing cache directories are a no-op returning `0`.
+pub fn AssetCache.prune_lru(c: AssetCache, max_bytes: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(c.root)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return 0 }
+            fail err(ErrorKind.Io, "asset cache: cannot list '${c.root}'")
+        }
+    }
+    let items: Vec<BmasPruneItem> = []
+    let total: u64 = 0
+    for entry in entries {
+        if !entry.name.ends_with(".bmas") { continue }
+        let p = std.path.join(c.root, entry.name)
+        let st = try { std.sys.Fs.stat(p)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound { continue }
+                fail err(ErrorKind.Io, "asset cache: cannot stat '$p'")
+            }
+        }
+        if st.kind != std.sys.FileKind.File { continue }
+        total += st.len
+        items.push(BmasPruneItem { name: entry.name.clone(), path: move p, len: st.len, mtime_ns: st.modified.ns })
+    }
+    if total <= max_bytes { return 0 }
+    // Selection-evict the oldest remaining entry until within budget.
+    let removed: u64 = 0
+    let used: Vec<bool> = []
+    for _ in 0..items.len() { used.push(false) }
+    while total > max_bytes {
+        let best = items.len()
+        for i in 0..items.len() {
+            if used[i] { continue }
+            if best == items.len()
+                || items[i].mtime_ns < items[best].mtime_ns
+                || (items[i].mtime_ns == items[best].mtime_ns && items[i].name < items[best].name) {
+                best = i
+            }
+        }
+        if best == items.len() { break }
+        used[best] = true
+        let gone = try { std.sys.Fs.remove(items[best].path)?; true } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound { true }
+                else { fail err(ErrorKind.Io, "asset cache: cannot remove '${items[best].path}'") }
+            }
+        }
+        if gone {
+            total -= items[best].len
+            removed += 1
+        }
+    }
+    removed
+}
+
+test "bloodshot.asset_cache: root precedence and CacheKey separation" {
+    assert resolve_asset_cache_root(.Some("/custom"), .Some("/xdg"), .Some("/home")) == "/custom"
+    assert resolve_asset_cache_root(.Some(""), .Some("/xdg"), .Some("/home")) == "/xdg/bloodshot/assets"
+    assert resolve_asset_cache_root(.None, .None, .Some("/home")) == "/home/.cache/bloodshot/assets"
+    assert resolve_asset_cache_root(.None, .None, .None) == "target/asset-cache"
+    assert AssetCache.new("").root == "target/asset-cache"
+
+    let base = CacheKey.new("salt", 1u32).tag("coarse").u64(7).f64(0.5).bytes(b"xy").hex()
+    assert base.len() == 64
+    assert base == CacheKey.new("salt", 1u32).tag("coarse").u64(7).f64(0.5).bytes(b"xy").hex()
+    assert base != CacheKey.new("salt", 2u32).tag("coarse").u64(7).f64(0.5).bytes(b"xy").hex()
+    assert base != CacheKey.new("salt", 1u32).tag("fine").u64(7).f64(0.5).bytes(b"xy").hex()
+    assert base != CacheKey.new("salt", 1u32).tag("coarse").u64(8).f64(0.5).bytes(b"xy").hex()
+    assert base != CacheKey.new("salt", 1u32).tag("coarse").u64(7).f64(0.25).bytes(b"xy").hex()
+    assert base != CacheKey.new("salt", 1u32).tag("coarse").u64(7).f64(0.5).bytes(b"xz").hex()
+    // Domain separation and -0.0 canonicalization.
+    assert CacheKey.new("k", 1u32).tag("ab").tag("c").hex() != CacheKey.new("k", 1u32).tag("a").tag("bc").hex()
+    assert CacheKey.new("k", 1u32).tag("ab").hex() != CacheKey.new("k", 1u32).bytes(b"ab").hex()
+    assert CacheKey.new("k", 1u32).f64(0.0).hex() == CacheKey.new("k", 1u32).f64(-0.0).hex()
+}
+
+test "bloodshot.asset_cache: blob hit, miss, corruption, truncation, and source_file" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/test-asset-cache-blob"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let cache = AssetCache.new(dir)
+        let src = "$dir/recipe.txt"
+        save_cached_bytes(src, b"grain=12")?
+        let k1 = CacheKey.new("grain", 1u32).source_file(src)?.hex()
+        save_cached_bytes(src, b"grain=13")?
+        let k2 = CacheKey.new("grain", 1u32).source_file(src)?.hex()
+        assert k1 != k2
+
+        // Miss -> put -> hit.
+        assert cache.bytes(k1)? is .None
+        cache.put_bytes(k1, b"hello-bmas-v1")?
+        let .Some(hit) = cache.bytes(k1)? else { assert false; return }
+        assert std.bytes.eq(hit.view_of(), b"hello-bmas-v1")
+        assert cache.bytes(k2)? is .None
+        // Wrong kind is a miss.
+        assert cache.texture(k1)? is .None
+        assert cache.mesh(k1)? is .None
+
+        let p = cache.path(k1)
+        let orig = std.sys.Fs.read(p)?
+        assert orig.len() == BMAS_HEADER_BYTES + 13
+        assert (BMAS_HEADER_BYTES % 16) == 0
+
+        // Corrupted payload byte -> auto-miss.
+        let bad_payload = orig.clone()
+        bad_payload[BMAS_HEADER_BYTES + 2] = bad_payload[BMAS_HEADER_BYTES + 2] ^ 1u8
+        std.sys.Fs.write_atomic(p, bad_payload.view_of())?
+        assert cache.bytes(k1)? is .None
+
+        // Corrupted magic -> auto-miss.
+        let bad_magic = orig.clone()
+        bad_magic[0] = 'X'
+        std.sys.Fs.write_atomic(p, bad_magic.view_of())?
+        assert cache.bytes(k1)? is .None
+
+        // Unsupported version -> auto-miss.
+        let bad_ver = orig.clone()
+        bad_ver[4] = 99u8
+        std.sys.Fs.write_atomic(p, bad_ver.view_of())?
+        assert cache.bytes(k1)? is .None
+
+        // Truncated header -> auto-miss.
+        std.sys.Fs.write_atomic(p, orig.view_of()[0..20])?
+        assert cache.bytes(k1)? is .None
+
+        // Trailing extra byte (size mismatch) -> auto-miss.
+        let extra = orig.clone()
+        extra.push(0u8)
+        std.sys.Fs.write_atomic(p, extra.view_of())?
+        assert cache.bytes(k1)? is .None
+
+        // Missing source_file fails cleanly with Io.
+        let missing_err = try {
+            let _ = CacheKey.new("grain", 1u32).source_file("$dir/nope.txt")?
+            false
+        } catch { Error { kind, .. } => kind is ErrorKind.Io }
+        assert missing_err
+    }
+}
+
+test "bloodshot.asset_cache: Mesh3D and Tex2D round-trip plus prune_lru" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/test-asset-cache-mesh"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let cache = AssetCache.new(dir)
+        let mesh = Mesh3D {
+            positions: [v3(0.0, 0.0, 0.0), v3(1.5, -0.25, 0.0), v3(0.0, 1.0, 2.25)]
+            normals: [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0)]
+            uvs: [UV3D { u: 0.0, v: 0.0 }, UV3D { u: 1.0, v: 0.0 }, UV3D { u: 0.5, v: 0.75 }]
+            indices: [0u32, 1u32, 2u32]
+        }
+        let mk = CacheKey.new("tri", 1u32).hex()
+        cache.put_mesh(mk, mesh)?
+        let .Some(got) = cache.mesh(mk)? else { assert false; return }
+        assert got.positions.len() == 3 && got.normals.len() == 3 && got.uvs.len() == 3 && got.indices.len() == 3
+        for i in 0..3 {
+            assert got.positions[i].x.to_bits() == mesh.positions[i].x.to_bits()
+            assert got.positions[i].y.to_bits() == mesh.positions[i].y.to_bits()
+            assert got.positions[i].z.to_bits() == mesh.positions[i].z.to_bits()
+            assert got.normals[i].x.to_bits() == mesh.normals[i].x.to_bits()
+            assert got.normals[i].y.to_bits() == mesh.normals[i].y.to_bits()
+            assert got.normals[i].z.to_bits() == mesh.normals[i].z.to_bits()
+            assert got.uvs[i].u.to_bits() == mesh.uvs[i].u.to_bits()
+            assert got.uvs[i].v.to_bits() == mesh.uvs[i].v.to_bits()
+            assert got.indices[i] == mesh.indices[i]
+        }
+
+        // Corrupted vertex count in header -> auto-miss.
+        let mp = cache.path(mk)
+        let mraw = std.sys.Fs.read(mp)?
+        let mbad = mraw.clone()
+        mbad[8] = 4u8
+        std.sys.Fs.write_atomic(mp, mbad.view_of())?
+        assert cache.mesh(mk)? is .None
+        std.sys.Fs.write_atomic(mp, mraw.view_of())?
+
+        // Tex2D round-trip.
+        let tk = CacheKey.new("tex", 1u32).hex()
+        let pixels = [255u8, 0u8, 128u8, 255u8, 10u8, 20u8, 30u8, 40u8]
+        cache.put_tex(tk, 2u32, 1u32, 7u32, pixels)?
+        let .Some(tex) = cache.texture(tk)? else { assert false; return }
+        assert tex.width == 2u32 && tex.height == 1u32 && tex.format == 7u32
+        assert std.bytes.eq(tex.data.view_of(), pixels)
+
+        // prune_lru keeps entries when under budget and evicts down to max_bytes.
+        assert cache.prune_lru(1_000_000)? == 0
+        let evicted = cache.prune_lru(0)?
+        assert evicted == 2
+        assert cache.mesh(mk)? is .None && cache.texture(tk)? is .None
+    }
+}

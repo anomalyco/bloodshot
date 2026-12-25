@@ -1,0 +1,281 @@
+/// CLI subcommand `aov-sheet`, EXR-aware image loader (`--exr-mode`), and JSON/text formatting
+/// for diagnostic AOV contact sheets and albedo shading-leak audits.
+namespace bloodshot
+
+priv fn aov_sheet_usage() -> str {
+    let s: str = "Usage: measure aov-sheet <aov_dir> <tick> <out.png> [options]\n\n"
+    s.push("Build a 4x2 labeled AOV contact sheet from BLOODSHOT_AOV_DIR linear EXRs and run\n")
+    s.push("the foreground albedo shading-leak audit.\n\n")
+    s.push("Arguments:\n")
+    s.push("  <aov_dir>           Directory containing f<tick>_*.exr passes\n")
+    s.push("  <tick>              Frame tick (e.g. 0, f0, f17, or auto when one tick exists)\n")
+    s.push("  <out.png>           Output RGB8 PNG path\n\n")
+    s.push("Options:\n")
+    s.push("  --panel-size N      Max panel side in pixels (default 448)\n")
+    s.push("  --keep-bg-id        Keep a uniform four-corner backdrop instance in the albedo audit\n")
+    s.push("  --json              Emit a single JSON object with channels, depth, and albedo_audit\n")
+    s.push("  -h, --help          Show this help text\n")
+    s
+}
+
+/// Parses `--exr-mode agx|srgb|linear`.
+pub fn parse_exr_mode(raw: str) -> bloodshot.measure.ExrMode fails { Error } {
+    let low = std.text.ascii_lower_str(raw.trim().clone())
+    if low == "agx" { return bloodshot.measure.ExrMode.Agx }
+    if low == "srgb" { return bloodshot.measure.ExrMode.Srgb }
+    if low == "linear" { return bloodshot.measure.ExrMode.Linear }
+    fail err(ErrorKind.Cli, "unknown --exr-mode '$raw' (expected agx, srgb, or linear)")
+}
+
+/// Loads PNG/JPEG/etc. via ImageIO or decodes `.exr` via `decode_exr_rgba` + `exr_to_rgb`.
+pub fn load_rgb_image_exr(path: str, mode: bloodshot.measure.ExrMode) -> bloodshot.measure.RgbImage
+    needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".exr") {
+        let dec = decode_exr_rgba(path)?
+        let exr = bloodshot.measure.ExrImage { width: dec.width, height: dec.height, rgba: move dec.rgba }
+        return bloodshot.measure.exr_to_rgb(exr, mode)
+    }
+    load_rgb_image(path)?
+}
+
+priv fn is_aov_channel(ch: str) -> bool {
+    ch == "albedo" || ch == "normal" || ch == "roughness" || ch == "depth" ||
+        ch == "id" || ch == "diffuse" || ch == "specular"
+}
+
+priv fn detect_single_tick(dir: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot list AOV directory '$dir'")
+    }
+    let found = false
+    let tick: u32 = 0u32
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !(name.starts_with("f") && name.ends_with(".exr")) { continue }
+        let us = try { name.find("_")? } catch { std.NotFound { .. } => continue }
+        if us <= 1 || us + 5 > name.len() { continue }
+        if !is_aov_channel(name[(us + 1)..(name.len() - 4)].clone()) { continue }
+        let v = try { parse_u32(name[1..us].clone(), "tick")? } catch { Error { .. } => continue }
+        if !found { found = true; tick = v }
+        else if v != tick { fail err(ErrorKind.Cli, "multiple ticks in '$dir' (f$tick, f$v); pass an explicit tick") }
+    }
+    if !found { fail err(ErrorKind.Io, "no f<tick>_*.exr files found in '$dir'") }
+    tick
+}
+
+priv fn parse_tick_arg(dir: str, raw: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let t = raw.trim().clone()
+    if std.text.ascii_lower_str(t) == "auto" { return detect_single_tick(dir)? }
+    let body = if t.starts_with("f") || t.starts_with("F") { t[1..t.len()].clone() } else { t }
+    if body.len() == 0 { fail err(ErrorKind.Cli, "invalid tick '$raw' (expected 0, f0, or auto)") }
+    parse_u32(body, "tick")?
+}
+
+priv fn load_opt_aov(
+    dir: str,
+    tick: u32,
+    name: str,
+    mut ref_w: u32,
+    mut ref_h: u32,
+    mut present: Vec<str>
+) -> Option<bloodshot.measure.ExrImage> needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    let path = join_path(dir, "f${tick}_${name}.exr")
+    let has = std.sys.Fs.exists(path) ?? false
+    if !has { return .None }
+    let dec = decode_exr_rgba(path)?
+    if ref_w == 0u32 && ref_h == 0u32 {
+        ref_w = dec.width
+        ref_h = dec.height
+    } else if dec.width != ref_w || dec.height != ref_h {
+        fail err(ErrorKind.Io, "AOV '$path' is ${dec.width}x${dec.height}, expected ${ref_w}x${ref_h}")
+    }
+    present.push(name.clone())
+    .Some(bloodshot.measure.ExrImage { width: dec.width, height: dec.height, rgba: move dec.rgba })
+}
+
+priv fn format_aov_json(
+    dir: str,
+    tick: u32,
+    out_path: str,
+    w: u32,
+    h: u32,
+    present: Vec<str>,
+    mask_src: str,
+    d: bloodshot.measure.DepthStats,
+    a: bloodshot.measure.AlbedoAudit
+) -> str {
+    let o: str = "{"
+    o.push("\"dir\":${std.json.encode(dir)},\"tick\":$tick,\"out\":${std.json.encode(out_path)},")
+    o.push("\"width\":$w,\"height\":$h,\"passes\":${present.len()},\"present\":[")
+    for i in 0..present.len() {
+        if i > 0 { o.push(",") }
+        o.push(std.json.encode(present[i]))
+    }
+    o.push("],\"mask_source\":${std.json.encode(mask_src)},")
+    o.push("\"depth\":{\"present\":${bstr(d.present)},\"valid_pixels\":${d.valid_pixels},")
+    o.push("\"min\":${ff(d.min, 4u32)},\"p2\":${ff(d.p2, 4u32)},\"p98\":${ff(d.p98, 4u32)},\"max\":${ff(d.max, 4u32)}},")
+    o.push("\"albedo_audit\":{\"present\":${bstr(a.present)},\"fg_pixels\":${a.fg_pixels},\"glass_excluded_px\":${a.glass_excluded_px},")
+    o.push("\"mean_rgb\":[${ff(a.mean_rgb[0], 5u32)},${ff(a.mean_rgb[1], 5u32)},${ff(a.mean_rgb[2], 5u32)}],")
+    o.push("\"std_rgb\":[${ff(a.std_rgb[0], 5u32)},${ff(a.std_rgb[1], 5u32)},${ff(a.std_rgb[2], 5u32)}],")
+    o.push("\"mean_srgb_255\":[${ff(a.mean_srgb_255[0], 2u32)},${ff(a.mean_srgb_255[1], 2u32)},${ff(a.mean_srgb_255[2], 2u32)}],")
+    o.push("\"p10_luma\":${ff(a.p10_luma, 5u32)},\"p50_luma\":${ff(a.p50_luma, 5u32)},\"p90_luma\":${ff(a.p90_luma, 5u32)},")
+    o.push("\"luma_span_90_10\":${ff(a.luma_span_90_10, 5u32)},")
+    o.push("\"left_luma\":${ff(a.left_luma, 5u32)},\"right_luma\":${ff(a.right_luma, 5u32)},\"lr_skew\":${ff(a.lr_skew, 5u32)},")
+    o.push("\"top_luma\":${ff(a.top_luma, 5u32)},\"bottom_luma\":${ff(a.bottom_luma, 5u32)},\"tb_skew\":${ff(a.tb_skew, 5u32)},")
+    o.push("\"max_dir_skew\":${ff(a.max_dir_skew, 5u32)},\"shading_leak_warn\":${bstr(a.shading_leak_warn)}}}\n")
+    o
+}
+
+priv fn format_aov_text(
+    tick: u32,
+    w: u32,
+    h: u32,
+    present: Vec<str>,
+    mask_src: str,
+    d: bloodshot.measure.DepthStats,
+    a: bloodshot.measure.AlbedoAudit,
+    out_path: str
+) -> str {
+    let o: str = "aov-sheet f$tick  ${w}x${h}  passes=${present.len()}/7  out=$out_path\n"
+    if d.present && d.valid_pixels > 0 {
+        o.push("depth   valid=${d.valid_pixels}  min=${ff(d.min, 3u32)}  p2=${ff(d.p2, 3u32)}  ")
+        o.push("p98=${ff(d.p98, 3u32)}  max=${ff(d.max, 3u32)}\n")
+    }
+    if a.present {
+        let tag = if a.shading_leak_warn { "CHECK_LEAK" } else { "UNIFORM_OK" }
+        o.push("albedo  [$tag] mask=$mask_src fg=${a.fg_pixels} glass_excl=${a.glass_excluded_px}  ")
+        o.push("mean=(${ff(a.mean_rgb[0], 3u32)},${ff(a.mean_rgb[1], 3u32)},${ff(a.mean_rgb[2], 3u32)})  ")
+        o.push("srgb=(${ff(a.mean_srgb_255[0], 0u32)},${ff(a.mean_srgb_255[1], 0u32)},")
+        o.push("${ff(a.mean_srgb_255[2], 0u32)})  lr=${fs(a.lr_skew, 4u32)}  tb=${fs(a.tb_skew, 4u32)}  ")
+        o.push("span=${ff(a.luma_span_90_10, 4u32)}\n")
+    }
+    o
+}
+
+priv fn format_mask_source(base: str, glass_excluded_px: u64) -> str {
+    if glass_excluded_px == 0 { return base.clone() }
+    if base.ends_with(")") && base.len() >= 2 {
+        let s = base[0..(base.len() - 1)].clone()
+        s.push(",-glass)")
+        return s
+    }
+    "$base(-glass)"
+}
+
+/// Executes `measure aov-sheet <aov_dir> <tick> <out.png> [--panel-size 448] [--json]`.
+pub fn cmd_aov_sheet(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    let pos: Vec<str> = []
+    let panel_size: u32 = 448u32
+    let exclude_bg_id = true
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            measure_stdout(aov_sheet_usage())?
+            return
+        }
+        else if a == "--panel-size" { panel_size = parse_u32(need_arg(args, mut i, a)?, a)? }
+        else if a == "--keep-bg-id" { exclude_bg_id = false }
+        else if a == "--json" { as_json = true }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "unknown option '$a'") }
+        else { pos.push(a.clone()) }
+        i += 1
+    }
+    if pos.len() != 3 { fail err(ErrorKind.Cli, "aov-sheet expects <aov_dir> <tick> <out.png>") }
+    let aov_dir = pos[0]
+    let tick = parse_tick_arg(aov_dir, pos[1])?
+    let out_path = pos[2]
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let present: Vec<str> = []
+    let alb_exr = load_opt_aov(aov_dir, tick, "albedo", mut w, mut h, mut present)?
+    let nrm_exr = load_opt_aov(aov_dir, tick, "normal", mut w, mut h, mut present)?
+    let rgh_exr = load_opt_aov(aov_dir, tick, "roughness", mut w, mut h, mut present)?
+    let dep_exr = load_opt_aov(aov_dir, tick, "depth", mut w, mut h, mut present)?
+    let id_exr = load_opt_aov(aov_dir, tick, "id", mut w, mut h, mut present)?
+    let dif_exr = load_opt_aov(aov_dir, tick, "diffuse", mut w, mut h, mut present)?
+    let spc_exr = load_opt_aov(aov_dir, tick, "specular", mut w, mut h, mut present)?
+    if present.len() == 0 {
+        fail err(ErrorKind.Io, "no f${tick}_*.exr files found in '$aov_dir'")
+    }
+    let (mask, base_mask_src) = bloodshot.measure.build_fg_mask(w, h, id_exr, dep_exr, rgh_exr, exclude_bg_id)
+    let audit = if alb_exr is .Some(a) {
+        bloodshot.measure.audit_albedo(a, mask.view_of(), rgh_exr)
+    } else {
+        bloodshot.measure.empty_albedo_audit()
+    }
+    let mask_src = format_mask_source(base_mask_src, audit.glass_excluded_px)
+    let d_stats = bloodshot.measure.empty_depth_stats()
+    let dep_rgb: Option<bloodshot.measure.RgbImage> = if dep_exr is .Some(d) {
+        let pair = bloodshot.measure.tonemap_depth(d)
+        d_stats = pair.1
+        .Some(pair.0)
+    } else {
+        .None
+    }
+    let panels = bloodshot.measure.AovPanels {
+        width: w, height: h, tick, mask_source: mask_src.clone(),
+        albedo: if alb_exr is .Some(x) { .Some(bloodshot.measure.tonemap_aov(bloodshot.measure.AovKind.Albedo, x)) } else { .None },
+        normal: if nrm_exr is .Some(x) { .Some(bloodshot.measure.tonemap_aov(bloodshot.measure.AovKind.Normal, x)) } else { .None },
+        roughness: if rgh_exr is .Some(x) { .Some(bloodshot.measure.tonemap_aov(bloodshot.measure.AovKind.Roughness, x)) } else { .None },
+        depth: move dep_rgb,
+        depth_stats: d_stats,
+        id: if id_exr is .Some(x) { .Some(bloodshot.measure.tonemap_aov(bloodshot.measure.AovKind.Id, x)) } else { .None },
+        diffuse: if dif_exr is .Some(x) { .Some(bloodshot.measure.tonemap_aov(bloodshot.measure.AovKind.Diffuse, x)) } else { .None },
+        specular: if spc_exr is .Some(x) { .Some(bloodshot.measure.tonemap_aov(bloodshot.measure.AovKind.Specular, x)) } else { .None },
+        audit,
+    }
+    let sheet = bloodshot.measure.render_aov_sheet(panels, panel_size)
+    let parent = std.path.parent(out_path) ?? ""
+    if parent.len() > 0 { create_dir(parent)? }
+    save_rgb_png(out_path, sheet)?
+    if as_json {
+        measure_stdout(format_aov_json(aov_dir, tick, out_path, w, h, present, mask_src, d_stats, panels.audit))?
+    } else {
+        measure_stdout(format_aov_text(tick, w, h, present, mask_src, d_stats, panels.audit, out_path))?
+    }
+}
+
+priv fn has_substr(haystack: str, needle: str) -> bool {
+    try {
+        let _ = haystack.find(needle)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+test "measure.aov_cli: format_mask_source and formatters emit glass exclusion" {
+    assert format_mask_source("id(-bg)", 0) == "id(-bg)"
+    assert format_mask_source("id(-bg)", 15) == "id(-bg,-glass)"
+    assert format_mask_source("id", 0) == "id"
+    assert format_mask_source("id", 15) == "id(-glass)"
+    assert format_mask_source("depth", 3) == "depth(-glass)"
+    let a = bloodshot.measure.empty_albedo_audit()
+    a.present = true
+    a.fg_pixels = 100
+    a.glass_excluded_px = 15
+    let present: Vec<str> = ["albedo", "roughness"]
+    let js = format_aov_json("d", 0u32, "o.png", 16u32, 16u32, present, "id(-bg,-glass)", bloodshot.measure.empty_depth_stats(), a)
+    assert has_substr(js, "\"mask_source\":\"id(-bg,-glass)\"")
+    assert has_substr(js, "\"glass_excluded_px\":15")
+    let txt = format_aov_text(0u32, 16u32, 16u32, present, "id(-bg,-glass)", bloodshot.measure.empty_depth_stats(), a, "o.png")
+    assert has_substr(txt, "mask=id(-bg,-glass)")
+    assert has_substr(txt, "glass_excl=15")
+}
+
+test "measure.aov_cli: format_aov_json escapes quotes, backslashes, control chars, and UTF-8" {
+    let tricky = std.json.decode<str>("\"dir/\\\"x\\\"\\\\\\t\\n\\r\\u0000\\u001f光\"")?
+    let present: Vec<str> = [tricky.clone()]
+    let js = format_aov_json(
+        tricky, 3u32, tricky, 4u32, 4u32, present, tricky,
+        bloodshot.measure.empty_depth_stats(), bloodshot.measure.empty_albedo_audit()
+    )
+    let parsed = std.json.decode<std.json.Value>(js)?
+    assert parsed.get("dir")? == std.json.Value.Str { value: tricky.clone() }
+    assert parsed.get("out")? == std.json.Value.Str { value: tricky.clone() }
+    assert parsed.get("present")?.at(0)? == std.json.Value.Str { value: tricky.clone() }
+    assert parsed.get("mask_source")? == std.json.Value.Str { value: tricky }
+}

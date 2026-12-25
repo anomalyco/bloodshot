@@ -1,0 +1,458 @@
+/// Pure-Blood rendered-pixel temporal flicker and patch-pop detector (`flicker_qa`).
+///
+/// - `check_pops_rgba8`: partitions `(prev, curr, next)` into a `grid_x x grid_y` grid (default
+///   `32 x 18`) and flags patches where `curr` jumps sharply away from the `0.5 * (prev + next)`
+///   midpoint relative to the neighbor drift `|next - prev|`.
+/// - `check_flicker_pair`: measures luma-difference standard deviation between two RGBA8 frames,
+///   both raw and motion-compensated (plus `3x3` and `9x9` box-blurred residuals). Uses caller-
+///   supplied forward motion vectors `(dx, dy)` where `b(x, y) ~ a(x - dx, y - dy)` when provided,
+///   or a deterministic 3-level coarse-to-fine `8x8` SAD block-matching flow (reach `+-22 px`).
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap` until wired into the CLI.
+namespace bloodshot
+
+priv const FQ_DEFAULT_GX: u32 = 32u32
+priv const FQ_DEFAULT_GY: u32 = 18u32
+priv const FQ_POP_FLOOR: f64 = 0.01
+priv const FQ_POP_RATIO_MIN: f32 = 3.0f32
+priv const FQ_POP_DELTA_MIN: f32 = 0.04f32
+priv const FQ_BLOCK: u64 = 8
+
+/// One flagged single-frame pop patch in `PopReport`.
+@derive(Copy, Eq, Show)
+pub struct PopPatch {
+    pub gx: u32
+    pub gy: u32
+    pub bbox: QaBounds
+    pub luma_delta: f32
+    pub rgb_delta: f32
+    pub ratio: f32
+}
+
+/// Summary of `check_pops_rgba8` (deltas normalized to `0..1`).
+pub struct PopReport {
+    pub grid_x: u32
+    pub grid_y: u32
+    pub max_ratio: f32
+    pub max_luma_delta: f32
+    pub max_rgb_delta: f32
+    pub worst_gx: u32
+    pub worst_gy: u32
+    pub pop_count: u64
+    pub pops: Vec<PopPatch>
+}
+
+/// Luma-residual standard deviations (normalized `0..1`) from `check_flicker_pair`.
+@derive(Copy)
+pub struct FlickerReport {
+    pub raw_std: f32
+    pub comp_std: f32
+    pub blur3_std: f32
+    pub blur8_std: f32
+}
+
+/// Detects sudden single-frame pops, flashes, or firefly bursts in `curr` relative to `prev` and
+/// `next` over a `grid_x x grid_y` patch grid (`0` selects default `32 x 18`).
+priv fn check_pops_rgba8(
+    prev: [u8], curr: [u8], next: [u8], w: u32, h: u32, grid_x: u32, grid_y: u32,
+) -> PopReport {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let need = wu * hu * 4
+    if wu == 0 || hu == 0 || prev.len() != need || curr.len() != need || next.len() != need {
+        return PopReport {
+            grid_x: 0u32, grid_y: 0u32, max_ratio: 0.0, max_luma_delta: 0.0, max_rgb_delta: 0.0,
+            worst_gx: 0u32, worst_gy: 0u32, pop_count: 0, pops: [],
+        }
+    }
+    let gx_req = if grid_x == 0u32 { FQ_DEFAULT_GX.to_u64() } else { grid_x.to_u64() }
+    let gy_req = if grid_y == 0u32 { FQ_DEFAULT_GY.to_u64() } else { grid_y.to_u64() }
+    let gw = if gx_req > wu { wu } else { gx_req }
+    let gh = if gy_req > hu { hu } else { gy_req }
+
+    let max_ratio: f32 = 0.0
+    let max_ld: f32 = 0.0
+    let max_rd: f32 = 0.0
+    let worst_gx: u32 = 0u32
+    let worst_gy: u32 = 0u32
+    let pops: Vec<PopPatch> = []
+
+    for gy in 0..gh {
+        let y0 = (gy * hu) / gh
+        let y1_raw = ((gy + 1) * hu) / gh
+        let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1 }
+        for gx in 0..gw {
+            let x0 = (gx * wu) / gw
+            let x1_raw = ((gx + 1) * wu) / gw
+            let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1 }
+
+            let pr: f64 = 0.0; let pg: f64 = 0.0; let pb: f64 = 0.0
+            let cr: f64 = 0.0; let cg: f64 = 0.0; let cb: f64 = 0.0
+            let nr: f64 = 0.0; let ng: f64 = 0.0; let nb: f64 = 0.0
+            for py in y0..y1 {
+                let row = py * wu
+                for px in x0..x1 {
+                    let off = (row + px) * 4
+                    pr += prev[off].to_f64(); pg += prev[off + 1].to_f64(); pb += prev[off + 2].to_f64()
+                    cr += curr[off].to_f64(); cg += curr[off + 1].to_f64(); cb += curr[off + 2].to_f64()
+                    nr += next[off].to_f64(); ng += next[off + 1].to_f64(); nb += next[off + 2].to_f64()
+                }
+            }
+            let inv = 1.0 / (((x1 - x0) * (y1 - y0)).to_f64() * 255.0)
+            pr *= inv; pg *= inv; pb *= inv
+            cr *= inv; cg *= inv; cb *= inv
+            nr *= inv; ng *= inv; nb *= inv
+
+            let py_l = 0.2126 * pr + 0.7152 * pg + 0.0722 * pb
+            let cy_l = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+            let ny_l = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb
+
+            let ld = (cy_l - 0.5 * (py_l + ny_l)).abs()
+            let rd = ((cr - 0.5 * (pr + nr)).abs() +
+                      (cg - 0.5 * (pg + ng)).abs() +
+                      (cb - 0.5 * (pb + nb)).abs()) / 3.0
+            let span_l = (ny_l - py_l).abs()
+            let span_r = ((nr - pr).abs() + (ng - pg).abs() + (nb - pb).abs()) / 3.0
+            let span = if span_l > span_r { span_l } else { span_r }
+            let delta = if ld > rd { ld } else { rd }
+            let ratio = (delta / (0.5 * span + FQ_POP_FLOOR)).to_f32()
+            let ld_f = ld.to_f32()
+            let rd_f = rd.to_f32()
+
+            if ld_f > max_ld { max_ld = ld_f }
+            if rd_f > max_rd { max_rd = rd_f }
+            if ratio > max_ratio {
+                max_ratio = ratio
+                worst_gx = gx.to_u32()
+                worst_gy = gy.to_u32()
+            }
+            if ratio >= FQ_POP_RATIO_MIN && delta.to_f32() >= FQ_POP_DELTA_MIN {
+                pops.push(PopPatch {
+                    gx: gx.to_u32(),
+                    gy: gy.to_u32(),
+                    bbox: QaBounds {
+                        x: x0.to_u32(), y: y0.to_u32(),
+                        w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(),
+                    },
+                    luma_delta: ld_f,
+                    rgb_delta: rd_f,
+                    ratio,
+                })
+            }
+        }
+    }
+
+    let pop_count = pops.len()
+    PopReport {
+        grid_x: gw.to_u32(),
+        grid_y: gh.to_u32(),
+        max_ratio,
+        max_luma_delta: max_ld,
+        max_rgb_delta: max_rd,
+        worst_gx,
+        worst_gy,
+        pop_count,
+        pops,
+    }
+}
+
+priv fn fq_rgba_to_luma(rgba: [u8], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let inv = 1.0 / 255.0
+    for i in 0..n {
+        let off = i * 4
+        let y = (0.2126 * rgba[off].to_f64() +
+                 0.7152 * rgba[off + 1].to_f64() +
+                 0.0722 * rgba[off + 2].to_f64()) * inv
+        out.push(y.to_f32())
+    }
+    out
+}
+
+priv fn fq_downsample2(src: [f32], w: u64, h: u64) -> (Vec<f32>, u64, u64) {
+    let nw = if w > 1 { w / 2 } else { 1 }
+    let nh = if h > 1 { h / 2 } else { 1 }
+    let out: Vec<f32> = Vec.with_capacity(nw * nh)
+    for y in 0..nh {
+        let y0 = y * 2
+        let y1 = if y0 + 1 < h { y0 + 1 } else { y0 }
+        for x in 0..nw {
+            let x0 = x * 2
+            let x1 = if x0 + 1 < w { x0 + 1 } else { x0 }
+            let s = src[y0 * w + x0] + src[y0 * w + x1] + src[y1 * w + x0] + src[y1 * w + x1]
+            out.push(s * 0.25)
+        }
+    }
+    (out, nw, nh)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fq_clamp_idx(v: i64, limit: u64) -> u64 {
+    if v <= 0 { 0 } else if v.to_u64() >= limit { limit - 1 } else { v.to_u64() }
+}
+
+/// Block-matching refinement on one pyramid level: finds forward integer `(dx, dy)` per `8x8` block
+/// minimizing `SAD(b(x, y), a(x - dx, y - dy))` around `2 * prior` within `[-radius, +radius]`.
+@derive(Copy)
+priv struct FqLevel { w: u64, h: u64, radius: i64, prior_bw: u64, prior_bh: u64 }
+
+priv fn fq_match_level(a: [f32], b: [f32], lvl: FqLevel, prior_xy: [i32]) -> (Vec<i32>, u64, u64) {
+    let w = lvl.w
+    let h = lvl.h
+    let radius = lvl.radius
+    let prior_bw = lvl.prior_bw
+    let prior_bh = lvl.prior_bh
+    let bw = (w + FQ_BLOCK - 1) / FQ_BLOCK
+    let bh = (h + FQ_BLOCK - 1) / FQ_BLOCK
+    let flow: Vec<i32> = Vec.filled(bw * bh * 2, 0i32)
+    let has_prior = prior_bw > 0 && prior_bh > 0 && prior_xy.len() == prior_bw * prior_bh * 2
+
+    for by in 0..bh {
+        let y0 = by * FQ_BLOCK
+        let y1 = if y0 + FQ_BLOCK < h { y0 + FQ_BLOCK } else { h }
+        for bx in 0..bw {
+            let x0 = bx * FQ_BLOCK
+            let x1 = if x0 + FQ_BLOCK < w { x0 + FQ_BLOCK } else { w }
+            let px0: i64 = 0
+            let py0: i64 = 0
+            if has_prior {
+                let pbx = if bx / 2 < prior_bw { bx / 2 } else { prior_bw - 1 }
+                let pby = if by / 2 < prior_bh { by / 2 } else { prior_bh - 1 }
+                let po = (pby * prior_bw + pbx) * 2
+                px0 = prior_xy[po].to_i64() * 2
+                py0 = prior_xy[po + 1].to_i64() * 2
+            }
+            let best_cost = std.f64.INFINITY
+            let best_dx = px0
+            let best_dy = py0
+            let span = (2 * radius + 1).to_u64()
+            for oy in 0..span {
+                let ddy = oy.to_i64() - radius
+                let dy = py0 + ddy
+                for ox in 0..span {
+                    let ddx = ox.to_i64() - radius
+                    let dx = px0 + ddx
+                    let sad: f64 = 0.0
+                    for y in y0..y1 {
+                        let ay = fq_clamp_idx(y.to_i64() - dy, h)
+                        let br = y * w
+                        let ar = ay * w
+                        for x in x0..x1 {
+                            let ax = fq_clamp_idx(x.to_i64() - dx, w)
+                            sad += (b[br + x] - a[ar + ax]).to_f64().abs()
+                        }
+                    }
+                    // Tiny deterministic preference for smaller motion in flat/ambiguous blocks.
+                    let pen = 1.0e-5 * (dx.to_f64().abs() + dy.to_f64().abs())
+                    let cost = sad + pen
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_dx = dx
+                        best_dy = dy
+                    }
+                }
+            }
+            let fo = (by * bw + bx) * 2
+            flow[fo] = best_dx.to_i32()
+            flow[fo + 1] = best_dy.to_i32()
+        }
+    }
+    (flow, bw, bh)
+}
+
+/// Deterministic 3-level coarse-to-fine block-matching flow returning per-pixel `(dx, dy)` floats.
+priv fn fq_estimate_flow(a0: [f32], b0: [f32], w0: u64, h0: u64) -> Vec<f32> {
+    let (a1, w1, h1) = fq_downsample2(a0, w0, h0)
+    let (b1, _, _) = fq_downsample2(b0, w0, h0)
+    let (a2, w2, h2) = fq_downsample2(a1.view_of(), w1, h1)
+    let (b2, _, _) = fq_downsample2(b1.view_of(), w1, h1)
+
+    let empty: [i32; 0] = []
+    let (f2, bw2, bh2) = fq_match_level(a2.view_of(), b2.view_of(), FqLevel { w: w2, h: h2, radius: 4, prior_bw: 0, prior_bh: 0 }, empty)
+    let l1 = FqLevel { w: w1, h: h1, radius: 2, prior_bw: bw2, prior_bh: bh2 }
+    let (f1, bw1, bh1) = fq_match_level(a1.view_of(), b1.view_of(), l1, f2.view_of())
+    let l0 = FqLevel { w: w0, h: h0, radius: 2, prior_bw: bw1, prior_bh: bh1 }
+    let (f0, bw0, _) = fq_match_level(a0, b0, l0, f1.view_of())
+
+    let out: Vec<f32> = Vec.with_capacity(w0 * h0 * 2)
+    for y in 0..h0 {
+        let by = y / FQ_BLOCK
+        for x in 0..w0 {
+            let bx = x / FQ_BLOCK
+            let fo = (by * bw0 + bx) * 2
+            out.push(f0[fo].to_f32())
+            out.push(f0[fo + 1].to_f32())
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fq_sample_bilinear(img: [f32], w: u64, h: u64, x: f64, y: f64) -> f32 {
+    let max_x = (w - 1).to_f64()
+    let max_y = (h - 1).to_f64()
+    let cx = if x <= 0.0 { 0.0 } else if x >= max_x { max_x } else { x }
+    let cy = if y <= 0.0 { 0.0 } else if y >= max_y { max_y } else { y }
+    let x0 = std.f64.floor(cx).to_u64()
+    let y0 = std.f64.floor(cy).to_u64()
+    let x1 = if x0 + 1 < w { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < h { y0 + 1 } else { y0 }
+    let fx = cx - x0.to_f64()
+    let fy = cy - y0.to_f64()
+    let v00 = img[y0 * w + x0].to_f64()
+    let v10 = img[y0 * w + x1].to_f64()
+    let v01 = img[y1 * w + x0].to_f64()
+    let v11 = img[y1 * w + x1].to_f64()
+    let top = v00 + (v10 - v00) * fx
+    let bot = v01 + (v11 - v01) * fx
+    (top + (bot - top) * fy).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fq_stddev(xs: [f32]) -> f32 {
+    let n = xs.len()
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n { sum += xs[i].to_f64() }
+    let mean = sum / n.to_f64()
+    let var_sum: f64 = 0.0
+    for i in 0..n {
+        let d = xs[i].to_f64() - mean
+        var_sum += d * d
+    }
+    std.f64.sqrt(var_sum / n.to_f64()).to_f32()
+}
+
+/// Measures raw and motion-compensated temporal luma flicker between two RGBA8 frames `a` and `b`.
+/// When `motion_xy_opt` is `.Some(mv)` with `mv.len() == w * h * 2`, `mv` supplies forward flow
+/// `(dx, dy)` per pixel (`b(x, y) ~ a(x - dx, y - dy)`); otherwise a 3-level coarse-to-fine
+/// block-matching flow is computed.
+priv fn check_flicker_pair(
+    a: [u8], b: [u8], w: u32, h: u32, motion_xy_opt: Option<[f32]>,
+) -> FlickerReport {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0 || a.len() != n * 4 || b.len() != n * 4 {
+        return FlickerReport { raw_std: 0.0, comp_std: 0.0, blur3_std: 0.0, blur8_std: 0.0 }
+    }
+    let ay = fq_rgba_to_luma(a, n)
+    let by = fq_rgba_to_luma(b, n)
+    let raw: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { raw.push(by[i] - ay[i]) }
+    let raw_std = fq_stddev(raw.view_of())
+
+    let comp: Vec<f32> = Vec.with_capacity(n)
+    let used_ext = false
+    if motion_xy_opt is .Some(mv) {
+        if mv.len() == n * 2 {
+            used_ext = true
+            for y in 0..hu {
+                for x in 0..wu {
+                    let i = y * wu + x
+                    let dx = mv[i * 2].to_f64()
+                    let dy = mv[i * 2 + 1].to_f64()
+                    let pred = fq_sample_bilinear(ay.view_of(), wu, hu, x.to_f64() - dx, y.to_f64() - dy)
+                    comp.push(by[i] - pred)
+                }
+            }
+        }
+    }
+    if !used_ext {
+        let est = fq_estimate_flow(ay.view_of(), by.view_of(), wu, hu)
+        for y in 0..hu {
+            for x in 0..wu {
+                let i = y * wu + x
+                let dx = est[i * 2].to_f64()
+                let dy = est[i * 2 + 1].to_f64()
+                let pred = fq_sample_bilinear(ay.view_of(), wu, hu, x.to_f64() - dx, y.to_f64() - dy)
+                comp.push(by[i] - pred)
+            }
+        }
+    }
+
+    let comp_std = fq_stddev(comp.view_of())
+    let b3 = qa_box_blur_f32(comp.view_of(), wu, hu, 1)
+    let b8 = qa_box_blur_f32(comp.view_of(), wu, hu, 4)
+    FlickerReport {
+        raw_std,
+        comp_std,
+        blur3_std: fq_stddev(b3.view_of()),
+        blur8_std: fq_stddev(b8.view_of()),
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn fq_pattern_rgba(w: u32, h: u32, shift_x: i64, shift_y: i64) -> Vec<u8> {
+    let wu = w.to_u64(); let hu = h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(wu * hu * 4)
+    for y in 0..hu {
+        for x in 0..wu {
+            let sx = x.to_i64() - shift_x
+            let sy = y.to_i64() - shift_y
+            // Textured interior square on a uniform background so borders do not introduce occlusion.
+            let v: u8 = if sx >= 16 && sx < 48 && sy >= 16 && sy < 48 {
+                let gx = ((sx - 16) * 5) & 31
+                let gy = ((sy - 16) * 7) & 31
+                (80 + ((gx ^ gy) * 5)).to_u64().to_u8()
+            } else {
+                40u8
+            }
+            out.push(v)
+            out.push(v)
+            out.push(v)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+test "flicker_qa: static frames yield zero flicker and zero pops" {
+    let a = fq_pattern_rgba(64u32, 64u32, 0, 0)
+    let none_mv: Option<[f32]> = .None
+    let fr = check_flicker_pair(a.view_of(), a.view_of(), 64u32, 64u32, none_mv)
+    assert fr.raw_std == 0.0 && fr.comp_std == 0.0 && fr.blur3_std == 0.0 && fr.blur8_std == 0.0
+
+    let pr = check_pops_rgba8(a.view_of(), a.view_of(), a.view_of(), 64u32, 64u32, 0u32, 0u32)
+    assert pr.grid_x == 32u32 && pr.grid_y == 18u32
+    assert pr.pop_count == 0 && pr.max_ratio == 0.0
+}
+
+test "flicker_qa: pure translation is compensated by both block-matching and supplied flow" {
+    let a = fq_pattern_rgba(64u32, 64u32, 0, 0)
+    let b = fq_pattern_rgba(64u32, 64u32, 6, -4)
+    let none_mv: Option<[f32]> = .None
+    let est = check_flicker_pair(a.view_of(), b.view_of(), 64u32, 64u32, none_mv)
+    assert est.raw_std > 0.1
+    assert est.comp_std < est.raw_std * 0.25
+
+    let mv: Vec<f32> = Vec.with_capacity(64 * 64 * 2)
+    for _ in 0..(64u64 * 64u64) { mv.push(6.0); mv.push(-4.0) }
+    let exact = check_flicker_pair(a.view_of(), b.view_of(), 64u32, 64u32, .Some(mv.view_of()))
+    assert exact.comp_std < 1.0e-5
+}
+
+test "flicker_qa: single-patch pop is caught at exact grid cell while linear fade is ignored" {
+    let w: u32 = 64u32; let h: u32 = 36u32
+    let prev = sq_solid_rgba(w, h, 50u8)
+    let curr = sq_solid_rgba(w, h, 50u8)
+    let next = sq_solid_rgba(w, h, 50u8)
+    // Flash patch (gx=5, gy=3) on an 8x6 grid (each cell is 8x6 px).
+    for y in 18..24u64 {
+        for x in 40..48u64 {
+            let off = (y * 64 + x) * 4
+            curr[off] = 220u8; curr[off + 1] = 220u8; curr[off + 2] = 220u8
+        }
+    }
+    let rep = check_pops_rgba8(prev.view_of(), curr.view_of(), next.view_of(), w, h, 8u32, 6u32)
+    assert rep.pop_count == 1
+    assert rep.worst_gx == 5u32 && rep.worst_gy == 3u32
+    assert rep.max_ratio > 20.0
+
+    // Linear fade 50 -> 100 -> 150 should produce zero pops.
+    let mid = sq_solid_rgba(w, h, 100u8)
+    let hi = sq_solid_rgba(w, h, 150u8)
+    let fade = check_pops_rgba8(prev.view_of(), mid.view_of(), hi.view_of(), w, h, 8u32, 6u32)
+    assert fade.pop_count == 0 && fade.max_ratio < 1.0e-4
+}

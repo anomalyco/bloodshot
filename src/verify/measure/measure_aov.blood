@@ -1,0 +1,565 @@
+/// Pure-Blood diagnostic AOV tone-mapping, automated albedo shading-leak audit, and 4x2 labeled
+/// contact sheet renderer (`albedo`, `normal`, `roughness`, `depth`, `id`, `diffuse`, `specular`).
+/// Zero host I/O; reuses `bloodshot.gpu.agx_forward` / `cn_to_srgb` and `measure_viz` font helpers.
+namespace bloodshot.measure
+
+/// Row-major top-down RGBA floating-point image (4 `f32`s per pixel).
+pub struct ExrImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<f32>
+}
+
+/// Diagnostic AOV channel identifier matching `BLOODSHOT_AOV_DIR` file suffixes.
+@derive(Copy)
+pub enum AovKind {
+    Albedo
+    Normal
+    Roughness
+    Depth
+    Id
+    Diffuse
+    Specular
+}
+
+/// Display transform used when converting a general linear EXR to RGB8 (`compare`, `probe`).
+@derive(Copy)
+pub enum ExrMode {
+    Agx
+    Srgb
+    Linear
+}
+
+/// Robust distance summary over valid depth hits (`0 < d < 50000`, finite).
+@derive(Copy)
+pub struct DepthStats {
+    pub present: bool
+    pub valid_pixels: u64
+    pub min: f64
+    pub p2: f64
+    pub p98: f64
+    pub max: f64
+}
+
+/// Foreground albedo uniformity and directional shading-leak audit.
+pub struct AlbedoAudit {
+    pub present: bool
+    pub fg_pixels: u64
+    pub glass_excluded_px: u64
+    pub mean_rgb: [f64; 3]
+    pub std_rgb: [f64; 3]
+    pub mean_srgb_255: [f64; 3]
+    pub p10_luma: f64
+    pub p50_luma: f64
+    pub p90_luma: f64
+    pub luma_span_90_10: f64
+    pub left_luma: f64
+    pub right_luma: f64
+    pub lr_skew: f64
+    pub top_luma: f64
+    pub bottom_luma: f64
+    pub tb_skew: f64
+    pub max_dir_skew: f64
+    pub shading_leak_warn: bool
+}
+
+/// Tone-mapped panel slots and summary metrics passed to `render_aov_sheet`.
+pub struct AovPanels {
+    pub width: u32
+    pub height: u32
+    pub tick: u32
+    pub mask_source: str
+    pub albedo: Option<RgbImage>
+    pub normal: Option<RgbImage>
+    pub roughness: Option<RgbImage>
+    pub depth: Option<RgbImage>
+    pub depth_stats: DepthStats
+    pub id: Option<RgbImage>
+    pub diffuse: Option<RgbImage>
+    pub specular: Option<RgbImage>
+    pub audit: AlbedoAudit
+}
+
+/// Empty depth statistics placeholder when the depth pass is absent or has no hits.
+pub fn empty_depth_stats() -> DepthStats {
+    DepthStats { present: false, valid_pixels: 0, min: 0.0, p2: 0.0, p98: 0.0, max: 0.0 }
+}
+
+/// Empty albedo audit placeholder when the albedo pass is absent or foreground is empty.
+pub fn empty_albedo_audit() -> AlbedoAudit {
+    AlbedoAudit {
+        present: false, fg_pixels: 0, glass_excluded_px: 0,
+        mean_rgb: [0.0, 0.0, 0.0], std_rgb: [0.0, 0.0, 0.0], mean_srgb_255: [0.0, 0.0, 0.0],
+        p10_luma: 0.0, p50_luma: 0.0, p90_luma: 0.0, luma_span_90_10: 0.0,
+        left_luma: 0.0, right_luma: 0.0, lr_skew: 0.0,
+        top_luma: 0.0, bottom_luma: 0.0, tb_skew: 0.0,
+        max_dir_skew: 0.0, shading_leak_warn: false,
+    }
+}
+
+@inline priv fn safe_nonneg(v: f32) -> f64 { if !std.f32.is_finite(v) || v <= 0.0f32 { 0.0 } else { v.to_f64() } }
+
+@inline priv fn clamp01(v: f64) -> f64 { if !(v > 0.0) { 0.0 } else if v >= 1.0 { 1.0 } else { v } }
+
+@inline priv fn pos_f32_bits(v: f32) -> u32 { if !std.f32.is_finite(v) || v <= 0.0f32 { 0u32 } else { std.f32.to_bits(v) } }
+
+priv fn pct_sorted(sorted: [u32], num: u64, den: u64) -> f64 {
+    let n = sorted.len
+    if n == 0 { return 0.0 }
+    let idx = (n - 1).wrapping_mul(num).wrapping_add(den / 2) / den
+    let clamped = if idx < n { idx } else { n - 1 }
+    std.f32.from_bits(sorted[clamped]).to_f64()
+}
+
+/// Converts a linear EXR image to RGB8 using `agx`, `srgb`, or clamped `linear` display mapping.
+pub fn exr_to_rgb(exr: ExrImage, mode: ExrMode) -> RgbImage {
+    let n = exr.width.to_u64().wrapping_mul(exr.height.to_u64())
+    let rgb: Vec<u8> = Vec.filled(n.wrapping_mul(3), 0u8)
+    for i in 0..n {
+        let so = i.wrapping_mul(4)
+        let doff = i.wrapping_mul(3)
+        let lin = bloodshot.gpu.RgbF {
+            r: safe_nonneg(exr.rgba[so]),
+            g: safe_nonneg(exr.rgba[so + 1]),
+            b: safe_nonneg(exr.rgba[so + 2]),
+        }
+        let disp = match mode {
+            .Agx => bloodshot.gpu.cn_to_srgb(bloodshot.gpu.agx_forward(lin, 1.0))
+            .Srgb => bloodshot.gpu.cn_to_srgb(lin)
+            .Linear => bloodshot.gpu.RgbF { r: clamp01(lin.r), g: clamp01(lin.g), b: clamp01(lin.b) }
+        }
+        rgb[doff] = clamp_u8_f64(disp.r * 255.0)
+        rgb[doff + 1] = clamp_u8_f64(disp.g * 255.0)
+        rgb[doff + 2] = clamp_u8_f64(disp.b * 255.0)
+    }
+    RgbImage { width: exr.width, height: exr.height, rgb }
+}
+
+/// Tone-maps a depth EXR using inverted `log2(1 + d)` stretched across `[p2, p98]` of valid hits.
+pub fn tonemap_depth(exr: ExrImage) -> (RgbImage, DepthStats) {
+    let n = exr.width.to_u64().wrapping_mul(exr.height.to_u64())
+    let valid: Vec<u32> = []
+    for i in 0..n {
+        let d = exr.rgba[i.wrapping_mul(4)]
+        if std.f32.is_finite(d) && d > 0.0f32 && d < 50000.0f32 {
+            valid.push(pos_f32_bits(d))
+        }
+    }
+    let rgb: Vec<u8> = Vec.filled(n.wrapping_mul(3), 0u8)
+    if valid.len() == 0 {
+        return (RgbImage { width: exr.width, height: exr.height, rgb },
+                DepthStats { present: true, valid_pixels: 0, min: 0.0, p2: 0.0, p98: 0.0, max: 0.0 })
+    }
+    valid.sort()
+    let view = valid.view_of()
+    let d_min = std.f32.from_bits(view[0]).to_f64()
+    let d_max = std.f32.from_bits(view[view.len - 1]).to_f64()
+    let d_p2 = pct_sorted(view, 2, 100)
+    let d_p98 = pct_sorted(view, 98, 100)
+    let lo = std.f64.log2(1.0 + d_p2)
+    let hi = std.f64.log2(1.0 + d_p98)
+    let span = hi - lo
+    for i in 0..n {
+        let d = exr.rgba[i.wrapping_mul(4)]
+        if std.f32.is_finite(d) && d > 0.0f32 && d < 50000.0f32 {
+            let ld = std.f64.log2(1.0 + d.to_f64())
+            let t = if span > 1.0e-9 { 1.0 - clamp01((ld - lo) / span) } else { 0.8 }
+            let doff = i.wrapping_mul(3)
+            // Deep slate (far) -> bright warm-white (near); miss stays pure black (0, 0, 0).
+            rgb[doff] = clamp_u8_f64(22.0 + 230.0 * t)
+            rgb[doff + 1] = clamp_u8_f64(28.0 + 219.0 * t)
+            rgb[doff + 2] = clamp_u8_f64(42.0 + 190.0 * t)
+        }
+    }
+    let stats = DepthStats {
+        present: true, valid_pixels: valid.len(),
+        min: d_min, p2: d_p2, p98: d_p98, max: d_max,
+    }
+    (RgbImage { width: exr.width, height: exr.height, rgb }, stats)
+}
+
+/// Tone-maps any single diagnostic AOV channel to a displayable RGB8 image.
+pub fn tonemap_aov(kind: AovKind, exr: ExrImage) -> RgbImage {
+    match kind {
+        .Albedo => return exr_to_rgb(exr, ExrMode.Srgb)
+        .Diffuse | .Specular => return exr_to_rgb(exr, ExrMode.Agx)
+        .Depth => return tonemap_depth(exr).0
+        _ => ()
+    }
+    let n = exr.width.to_u64().wrapping_mul(exr.height.to_u64())
+    let rgb: Vec<u8> = Vec.filled(n.wrapping_mul(3), 0u8)
+    for i in 0..n {
+        let so = i.wrapping_mul(4)
+        let doff = i.wrapping_mul(3)
+        match kind {
+            .Normal => {
+                let nx = exr.rgba[so]
+                let ny = exr.rgba[so + 1]
+                let nz = exr.rgba[so + 2]
+                if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+                    rgb[doff] = 10u8; rgb[doff + 1] = 11u8; rgb[doff + 2] = 15u8
+                } else {
+                    let fx = nx.to_f64()
+                    let fy = ny.to_f64()
+                    let fz = nz.to_f64()
+                    if fx * fx + fy * fy + fz * fz < 1.0e-4 {
+                        rgb[doff] = 10u8; rgb[doff + 1] = 11u8; rgb[doff + 2] = 15u8
+                    } else {
+                        rgb[doff] = clamp_u8_f64(clamp01(0.5 * (fx + 1.0)) * 255.0)
+                        rgb[doff + 1] = clamp_u8_f64(clamp01(0.5 * (fy + 1.0)) * 255.0)
+                        rgb[doff + 2] = clamp_u8_f64(clamp01(0.5 * (fz + 1.0)) * 255.0)
+                    }
+                }
+            }
+            .Roughness => {
+                let r = exr.rgba[so]
+                if !std.f32.is_finite(r) || r < -0.75f32 {
+                    rgb[doff] = 12u8; rgb[doff + 1] = 13u8; rgb[doff + 2] = 18u8
+                } else if r < -0.1f32 {
+                    rgb[doff] = 40u8; rgb[doff + 1] = 205u8; rgb[doff + 2] = 225u8
+                } else {
+                    let v = clamp_u8_f64(clamp01(r.to_f64()) * 255.0)
+                    rgb[doff] = v; rgb[doff + 1] = v; rgb[doff + 2] = v
+                }
+            }
+            .Id => {
+                let a = exr.rgba[so + 3]
+                if std.f32.is_finite(a) && a > 0.5f32 {
+                    rgb[doff] = clamp_u8_f64(clamp01(safe_nonneg(exr.rgba[so])) * 255.0)
+                    rgb[doff + 1] = clamp_u8_f64(clamp01(safe_nonneg(exr.rgba[so + 1])) * 255.0)
+                    rgb[doff + 2] = clamp_u8_f64(clamp01(safe_nonneg(exr.rgba[so + 2])) * 255.0)
+                }
+            }
+            _ => ()
+        }
+    }
+    RgbImage { width: exr.width, height: exr.height, rgb }
+}
+
+/// Builds a foreground mask from `id` (`a > 0.5`), else `depth`, else `roughness`, else all pixels.
+priv const ID_MISS: u32 = 0x0100_0000u32
+
+@inline
+priv fn quant_id_rgb(img: ExrImage, idx: u64) -> u32 {
+    let o = idx.wrapping_mul(4)
+    let a = img.rgba[o + 3]
+    if !(std.f32.is_finite(a) && a > 0.5f32) { return ID_MISS }
+    let r = clamp_u8_f64(clamp01(safe_nonneg(img.rgba[o])) * 255.0).to_u32()
+    let g = clamp_u8_f64(clamp01(safe_nonneg(img.rgba[o + 1])) * 255.0).to_u32()
+    let b = clamp_u8_f64(clamp01(safe_nonneg(img.rgba[o + 2])) * 255.0).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+pub fn build_fg_mask(
+    w: u32,
+    h: u32,
+    id: Option<ExrImage>,
+    depth: Option<ExrImage>,
+    roughness: Option<ExrImage>,
+    exclude_bg_id: bool
+) -> (Vec<bool>, str) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu.wrapping_mul(hu)
+    let mask: Vec<bool> = Vec.filled(n, false)
+    if id is .Some(img) && img.width == w && img.height == h {
+        if exclude_bg_id && wu >= 2 && hu >= 2 {
+            let c0 = quant_id_rgb(img, 0)
+            let c1 = quant_id_rgb(img, wu - 1)
+            let c2 = quant_id_rgb(img, (hu - 1).wrapping_mul(wu))
+            let c3 = quant_id_rgb(img, n - 1)
+            if c0 != ID_MISS && c0 == c1 && c0 == c2 && c0 == c3 {
+                let kept: u64 = 0
+                for i in 0..n {
+                    let q = quant_id_rgb(img, i)
+                    let is_fg = q != ID_MISS && q != c0
+                    mask[i] = is_fg
+                    if is_fg { kept += 1 }
+                }
+                if kept > 0 { return (mask, "id(-bg)") }
+            }
+        }
+        for i in 0..n {
+            mask[i] = quant_id_rgb(img, i) != ID_MISS
+        }
+        return (mask, "id")
+    }
+    if depth is .Some(img) && img.width == w && img.height == h {
+        for i in 0..n {
+            let d = img.rgba[i.wrapping_mul(4)]
+            mask[i] = std.f32.is_finite(d) && d > 0.0f32 && d < 50000.0f32
+        }
+        return (mask, "depth")
+    }
+    if roughness is .Some(img) && img.width == w && img.height == h {
+        for i in 0..n {
+            let r = img.rgba[i.wrapping_mul(4)]
+            mask[i] = std.f32.is_finite(r) && r >= -0.75f32
+        }
+        return (mask, "roughness")
+    }
+    for i in 0..n { mask[i] = true }
+    (mask, "all")
+}
+
+/// Negative roughness (`albedo.w < 0` in `pathtrace_resolve.metal.inc`, exported into
+/// `roughness.exr` RGB while `albedo.exr` writes `A = 1`) marks non-opaque guide pixels whose
+/// albedo is placeholder white `(1, 1, 1)`: `-0.5` for clear transmissive glass / mirror-sky /
+/// optical rim, `-1.0` for sky miss / non-finite, and `(-1.0, 0.0)` on AA-mixed borders.
+/// Opaque materials are validated to `[0.0, 1.0]`.
+@inline priv fn is_glass_at(roughness: Option<ExrImage>, idx: u64) -> bool {
+    if roughness is .Some(img) {
+        let r = img.rgba[idx.wrapping_mul(4)]
+        std.f32.is_finite(r) && r < 0.0f32
+    } else {
+        false
+    }
+}
+
+/// Audits foreground linear albedo uniformity and directional (L/R, T/B) shading-leak skew.
+/// When `roughness` matches `albedo` dimensions, excludes foreground pixels with `roughness < 0`
+/// (clear transmissive glass and AA-mixed glass edges) so their `(1, 1, 1)` placeholder albedo
+/// does not trigger false-positive shading-leak warnings, recording the count in `glass_excluded_px`.
+pub fn audit_albedo(albedo: ExrImage, mask_is_fg: [bool], roughness: Option<ExrImage>) -> AlbedoAudit {
+    let w = albedo.width.to_u64()
+    let h = albedo.height.to_u64()
+    let n = w.wrapping_mul(h)
+    let out = empty_albedo_audit()
+    out.present = true
+    if n == 0 || mask_is_fg.len < n { return out }
+    let has_rgh = if roughness is .Some(img) {
+        img.width == albedo.width && img.height == albedo.height && img.rgba.len() >= n.wrapping_mul(4)
+    } else {
+        false
+    }
+    let sr = 0.0; let sg = 0.0; let sb = 0.0
+    let fg: u64 = 0
+    let glass_excluded: u64 = 0
+    let min_x = w; let max_x: u64 = 0
+    let min_y = h; let max_y: u64 = 0
+    let lumas: Vec<u32> = []
+    for y in 0..h {
+        let row = y.wrapping_mul(w)
+        for x in 0..w {
+            let idx = row.wrapping_add(x)
+            if !mask_is_fg[idx] { continue }
+            if has_rgh && is_glass_at(roughness, idx) {
+                glass_excluded += 1
+                continue
+            }
+            let so = idx.wrapping_mul(4)
+            let r = safe_nonneg(albedo.rgba[so])
+            let g = safe_nonneg(albedo.rgba[so + 1])
+            let b = safe_nonneg(albedo.rgba[so + 2])
+            sr += r; sg += g; sb += b
+            let lum = bloodshot.luma709_f64(r, g, b)
+            lumas.push(pos_f32_bits(lum.to_f32()))
+            if x < min_x { min_x = x }; if x > max_x { max_x = x }
+            if y < min_y { min_y = y }; if y > max_y { max_y = y }
+            fg += 1
+        }
+    }
+    out.glass_excluded_px = glass_excluded
+    if fg == 0 { return out }
+    let nf = fg.to_f64()
+    let mr = sr / nf; let mg = sg / nf; let mb = sb / nf
+    let mlum = bloodshot.luma709_f64(mr, mg, mb)
+    let cx = 0.5 * (min_x + max_x).to_f64()
+    let cy = 0.5 * (min_y + max_y).to_f64()
+    let vr = 0.0; let vg = 0.0; let vb = 0.0
+    let ls = 0.0
+    let rs = 0.0
+    let lc: u64 = 0
+    let rc: u64 = 0
+    let ts = 0.0
+    let bs = 0.0
+    let tc: u64 = 0
+    let bc: u64 = 0
+    for y in 0..h {
+        let row = y.wrapping_mul(w)
+        let yf = y.to_f64()
+        for x in 0..w {
+            let idx = row.wrapping_add(x)
+            if !mask_is_fg[idx] { continue }
+            if has_rgh && is_glass_at(roughness, idx) { continue }
+            let so = idx.wrapping_mul(4)
+            let dr = safe_nonneg(albedo.rgba[so]) - mr
+            let dg = safe_nonneg(albedo.rgba[so + 1]) - mg
+            let db = safe_nonneg(albedo.rgba[so + 2]) - mb
+            vr += dr * dr; vg += dg * dg; vb += db * db
+            let lum = bloodshot.luma709_f64(
+                safe_nonneg(albedo.rgba[so]), safe_nonneg(albedo.rgba[so + 1]), safe_nonneg(albedo.rgba[so + 2]),
+            )
+            let xf = x.to_f64()
+            if xf < cx { ls += lum; lc += 1 }
+            else if xf > cx { rs += lum; rc += 1 }
+            if yf < cy { ts += lum; tc += 1 }
+            else if yf > cy { bs += lum; bc += 1 }
+        }
+    }
+    lumas.sort()
+    let lv = lumas.view_of()
+    let p10 = pct_sorted(lv, 10, 100)
+    let p50 = pct_sorted(lv, 50, 100)
+    let p90 = pct_sorted(lv, 90, 100)
+    let span = p90 - p10
+    let left_l = if lc > 0 { ls / lc.to_f64() } else { mlum }
+    let right_l = if rc > 0 { rs / rc.to_f64() } else { mlum }
+    let top_l = if tc > 0 { ts / tc.to_f64() } else { mlum }
+    let bot_l = if bc > 0 { bs / bc.to_f64() } else { mlum }
+    let lr = right_l - left_l
+    let tb = top_l - bot_l
+    let max_skew = if lr.abs() > tb.abs() { lr.abs() } else { tb.abs() }
+    let srgb = bloodshot.gpu.cn_to_srgb(bloodshot.gpu.RgbF { r: mr, g: mg, b: mb })
+    AlbedoAudit {
+        present: true, fg_pixels: fg, glass_excluded_px: glass_excluded,
+        mean_rgb: [mr, mg, mb],
+        std_rgb: [std.f64.sqrt(vr / nf), std.f64.sqrt(vg / nf), std.f64.sqrt(vb / nf)],
+        mean_srgb_255: [srgb.r * 255.0, srgb.g * 255.0, srgb.b * 255.0],
+        p10_luma: p10, p50_luma: p50, p90_luma: p90, luma_span_90_10: span,
+        left_luma: left_l, right_luma: right_l, lr_skew: lr,
+        top_luma: top_l, bottom_luma: bot_l, tb_skew: tb,
+        max_dir_skew: max_skew,
+        shading_leak_warn: max_skew > 0.08 || span > 0.30,
+    }
+}
+
+@derive(Copy)
+priv struct AovPanel { x: u32, y: u32, w: u32, h: u32 }
+
+priv fn draw_centered_note(mut out: RgbImage, p: AovPanel, text: str) {
+    let x0 = p.x.to_i64()
+    let y0 = p.y.to_i64()
+    let w = p.w.to_i64()
+    let h = p.h.to_i64()
+    fill_rect(mut out, x0, y0, w, h, 14u8, 15u8, 22u8)
+    draw_box(mut out, x0, y0, x0 + w, y0 + h, 38u8, 42u8, 58u8, 1)
+    let sc: i64 = if p.w >= 220u32 && text.len().to_i64() * 12 < w - 16 { 2 } else { 1 }
+    let tw = text.len().to_i64() * 6 * sc
+    let th = 7 * sc
+    let tx = x0 + (w - tw) / 2
+    let ty = y0 + (h - th) / 2
+    draw_text(mut out, if tx > x0 + 2 { tx } else { x0 + 2 }, if ty > y0 + 2 { ty } else { y0 + 2 }, sc, text, 126u8, 132u8, 152u8)
+}
+
+priv fn draw_slot(mut out: RgbImage, p: AovPanel, panel: Option<RgbImage>) {
+    if panel is .Some(img) {
+        let fitted = resize_rgb(img, p.w, p.h)
+        blit(mut out, fitted, p.x, p.y)
+    } else {
+        draw_centered_note(mut out, p, "NOT EMITTED")
+    }
+}
+
+priv fn draw_audit_card(mut out: RgbImage, p: AovPanel, a: AlbedoAudit, mask_src: str) {
+    if !a.present {
+        draw_centered_note(mut out, p, "NO ALBEDO PASS")
+        return
+    }
+    let x0 = p.x.to_i64()
+    let y0 = p.y.to_i64()
+    let w = p.w.to_i64()
+    let h = p.h.to_i64()
+    fill_rect(mut out, x0, y0, w, h, 14u8, 15u8, 22u8)
+    draw_box(mut out, x0, y0, x0 + w, y0 + h, 44u8, 48u8, 68u8, 1)
+    let sc: i64 = if p.w >= 340u32 && p.h >= 320u32 { 2 } else { 1 }
+    let pad: i64 = if sc == 2 { 18 } else { 8 }
+    let bh: i64 = if sc == 2 { 40 } else { 20 }
+    let bw = if w - pad * 2 > 8 { w - pad * 2 } else { w }
+    let banner = if a.shading_leak_warn { "CHECK LEAK" } else { "UNIFORM OK" }
+    if a.shading_leak_warn {
+        fill_rect(mut out, x0 + pad, y0 + pad, bw, bh, 118u8, 72u8, 14u8)
+        draw_box(mut out, x0 + pad, y0 + pad, x0 + pad + bw, y0 + pad + bh, 235u8, 168u8, 48u8, 1)
+        draw_text(mut out, x0 + pad + 12, y0 + pad + (bh - 7 * sc) / 2, sc, banner, 255u8, 214u8, 112u8)
+    } else {
+        fill_rect(mut out, x0 + pad, y0 + pad, bw, bh, 22u8, 88u8, 52u8)
+        draw_box(mut out, x0 + pad, y0 + pad, x0 + pad + bw, y0 + pad + bh, 56u8, 180u8, 106u8, 1)
+        draw_text(mut out, x0 + pad + 12, y0 + pad + (bh - 7 * sc) / 2, sc, banner, 150u8, 248u8, 184u8)
+    }
+    let avail = h - (pad * 2 + bh + 18)
+    let step_raw = avail / 9
+    let step = if step_raw > 7 * sc + 3 { step_raw } else { 7 * sc + 3 }
+    let ry = y0 + pad + bh + (if sc == 2 { 22 } else { 10 })
+    let lx = x0 + pad
+    let rows: [str; 9] = [
+        "FG PX      ${a.fg_pixels}",
+        "GLASS EXCL ${a.glass_excluded_px}",
+        "MEAN LIN   ${fmt_f(a.mean_rgb[0], 3u32)} ${fmt_f(a.mean_rgb[1], 3u32)} ${fmt_f(a.mean_rgb[2], 3u32)}",
+        "MEAN SRGB  ${fmt_f(a.mean_srgb_255[0], 0u32)} ${fmt_f(a.mean_srgb_255[1], 0u32)} ${fmt_f(a.mean_srgb_255[2], 0u32)}",
+        "STD        ${fmt_f(a.std_rgb[0], 3u32)} ${fmt_f(a.std_rgb[1], 3u32)} ${fmt_f(a.std_rgb[2], 3u32)}",
+        "L/R SKEW   ${fmt_signed(a.lr_skew, 3u32)}",
+        "T/B SKEW   ${fmt_signed(a.tb_skew, 3u32)}",
+        "P10..P90   ${fmt_f(a.p10_luma, 3u32)} ${fmt_f(a.p50_luma, 3u32)} ${fmt_f(a.p90_luma, 3u32)}",
+        "SPAN 90-10 ${fmt_f(a.luma_span_90_10, 3u32)}",
+    ]
+    for i in 0..9u64 {
+        let y = ry + i.to_i64() * step
+        if y + 7 * sc >= y0 + h - 4 { break }
+        let warn_row = (i == 5 && a.lr_skew.abs() > 0.08) ||
+                       (i == 6 && a.tb_skew.abs() > 0.08) ||
+                       (i == 8 && a.luma_span_90_10 > 0.30)
+        if warn_row {
+            draw_text(mut out, lx, y, sc, rows[i], 255u8, 200u8, 86u8)
+        } else {
+            draw_text(mut out, lx, y, sc, rows[i], 218u8, 224u8, 238u8)
+        }
+    }
+    let fy = y0 + h - 14
+    if fy > ry + 8 * step + 7 * sc {
+        draw_text(mut out, lx, fy, 1, "MASK:$mask_src  THRESH: SKEW>0.08 SPAN>0.30", 122u8, 130u8, 150u8)
+    }
+}
+
+priv fn count_passes(p: AovPanels) -> u32 {
+    let k: u32 = 0u32
+    if p.albedo is .Some(_) { k += 1u32 }; if p.normal is .Some(_) { k += 1u32 }
+    if p.roughness is .Some(_) { k += 1u32 }; if p.depth is .Some(_) { k += 1u32 }
+    if p.id is .Some(_) { k += 1u32 }; if p.diffuse is .Some(_) { k += 1u32 }; if p.specular is .Some(_) { k += 1u32 }
+    k
+}
+
+/// Renders the dark-mode 4x2 labeled AOV diagnostic contact sheet with header and albedo audit card.
+pub fn render_aov_sheet(panels: AovPanels, panel_size: u32) -> RgbImage {
+    let dims = fit_panel_dims(panels.width, panels.height, panel_size)
+    let pw = dims.0
+    let ph = dims.1
+    let gap: u32 = 2u32
+    let hdr_h: u32 = if pw >= 260u32 { 30u32 } else { 18u32 }
+    let sub_h: u32 = 16u32
+    let total_w = pw * 4u32 + gap * 3u32
+    let total_h = hdr_h + (sub_h + ph) * 2u32 + gap
+    let out = RgbImage.filled(total_w, total_h, 28u8, 30u8, 42u8)
+    fill_rect(mut out, 0, 0, total_w.to_i64(), hdr_h.to_i64(), 12u8, 12u8, 18u8)
+    let r1_sub = hdr_h
+    let r1_img = r1_sub + sub_h
+    let r2_sub = r1_img + ph + gap
+    let r2_img = r2_sub + sub_h
+    fill_rect(mut out, 0, r1_sub.to_i64(), total_w.to_i64(), sub_h.to_i64(), 20u8, 22u8, 32u8)
+    fill_rect(mut out, 0, r2_sub.to_i64(), total_w.to_i64(), sub_h.to_i64(), 20u8, 22u8, 32u8)
+    let sc: i64 = if pw >= 260u32 { 2 } else { 1 }
+    let ty: i64 = if sc == 2 { 8 } else { 5 }
+    let k = count_passes(panels)
+    let hdr = "AOV SHEET  TICK F${panels.tick}  ${panels.width} X ${panels.height}  PASSES $k/7"
+    draw_text(mut out, 10, ty, sc, hdr, 236u8, 238u8, 244u8)
+    let depth_lbl = if panels.depth_stats.present && panels.depth_stats.valid_pixels > 0 {
+        "DEPTH [${fmt_f(panels.depth_stats.p2, 2u32)}..${fmt_f(panels.depth_stats.p98, 2u32)}]"
+    } else {
+        "DEPTH"
+    }
+    let xs: [u32; 4] = [0u32, pw + gap, (pw + gap) * 2u32, (pw + gap) * 3u32]
+    let l1: [str; 4] = ["ALBEDO", "NORMAL", "ROUGHNESS (CYAN=CLEAR)", depth_lbl]
+    let l2: [str; 4] = ["ID (INSTANCE)", "DIFFUSE (AGX)", "SPECULAR (AGX)", "ALBEDO AUDIT"]
+    for i in 0..4u64 {
+        draw_text(mut out, xs[i].to_i64() + 6, r1_sub.to_i64() + 4, 1, l1[i], 168u8, 174u8, 192u8)
+        draw_text(mut out, xs[i].to_i64() + 6, r2_sub.to_i64() + 4, 1, l2[i], 168u8, 174u8, 192u8)
+    }
+    draw_slot(mut out, AovPanel { x: xs[0], y: r1_img, w: pw, h: ph }, panels.albedo)
+    draw_slot(mut out, AovPanel { x: xs[1], y: r1_img, w: pw, h: ph }, panels.normal)
+    draw_slot(mut out, AovPanel { x: xs[2], y: r1_img, w: pw, h: ph }, panels.roughness)
+    draw_slot(mut out, AovPanel { x: xs[3], y: r1_img, w: pw, h: ph }, panels.depth)
+    draw_slot(mut out, AovPanel { x: xs[0], y: r2_img, w: pw, h: ph }, panels.id)
+    draw_slot(mut out, AovPanel { x: xs[1], y: r2_img, w: pw, h: ph }, panels.diffuse)
+    draw_slot(mut out, AovPanel { x: xs[2], y: r2_img, w: pw, h: ph }, panels.specular)
+    draw_audit_card(mut out, AovPanel { x: xs[3], y: r2_img, w: pw, h: ph }, panels.audit, panels.mask_source)
+    out
+}

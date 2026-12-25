@@ -1,0 +1,416 @@
+/// Spatial keyframes. `PointTrack` times distance, not the cubic parameter or two independent
+/// coordinates. Relative spatial handles shape the path; temporal ease controls speed along it.
+/// The compiled track owns one flat arc-length table. Sampling touches only the selected span.
+namespace bloodshot
+
+@derive(Copy)
+pub enum SpatialTangents {
+    Linear
+    /// Both handles are offsets FROM the key to their respective control points.
+    Bezier { incoming: ui.canvas.Pt, outgoing: ui.canvas.Pt }
+    AutoBezier
+}
+
+@derive(Copy)
+pub struct PointKey {
+    pub at_ns: u64
+    pub value: ui.canvas.Pt
+    pub ease: KeyEase = KeyEase.Linear
+    pub spatial: SpatialTangents = SpatialTangents.Linear
+}
+
+@derive(Copy)
+pub struct PointPose {
+    pub position: ui.canvas.Pt
+    pub velocity: ui.canvas.Pt = ui.canvas.Pt.new(0.0, 0.0)
+}
+
+pub struct PointTrack {
+    priv clock: KeyClock
+    priv points: Vec<ui.canvas.Pt>
+    priv spans: Vec<PathSpan>
+    priv arcs: Vec<ArcKnot>
+}
+
+priv fn finite_point(p: ui.canvas.Pt) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(key_finite(p.x), key_finite(p.y))
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn path_norm(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+
+priv fn point_distance(a: ui.canvas.Pt, b: ui.canvas.Pt) -> f64 {
+    path_norm(b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+}
+
+priv fn aligned_tangents(dx: f64, dy: f64, back: f64, ahead: f64) -> SpatialTangents {
+    let d = path_norm(dx, dy)
+    if d == 0.0 { return SpatialTangents.Linear }
+    let x = dx / d
+    let y = dy / d
+    SpatialTangents.Bezier {
+        incoming: ui.canvas.Pt.new(key_f32(-x * back), key_f32(-y * back))
+        outgoing: ui.canvas.Pt.new(key_f32(x * ahead), key_f32(y * ahead))
+    }
+}
+
+/// Opposing, collinear handles. Lengths are in points; negative lengths collapse to zero.
+pub fn SpatialTangents.continuous_bezier(direction: ui.canvas.Pt, in_length: f32, out_length: f32) -> SpatialTangents {
+    let d = finite_point(direction)
+    aligned_tangents(d.x.to_f64(), d.y.to_f64(), std.num.max<f32>(0.0, key_finite(in_length)).to_f64(),
+                     std.num.max<f32>(0.0, key_finite(out_length)).to_f64())
+}
+
+/// Auto handles follow the chord through the neighbours; each takes one third of its
+/// own chord length. Repeated positions therefore don't sprout unintended loops.
+priv fn spatial_handles(keys: [PointKey], i: u64) -> (ui.canvas.Pt, ui.canvas.Pt) {
+    let tangents = keys[i].spatial
+    if tangents is SpatialTangents.AutoBezier {
+        let p = keys[i].value
+        let a = if i > 0 { keys[i - 1].value } else { p }
+        let b = if i + 1 < keys.len { keys[i + 1].value } else { p }
+        tangents = aligned_tangents(b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64(),
+                                    point_distance(a, p) / 3.0, point_distance(p, b) / 3.0)
+    }
+    if tangents is SpatialTangents.Bezier { incoming, outgoing } {
+        return (finite_point(incoming), finite_point(outgoing))
+    }
+    (ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(0.0, 0.0))
+}
+
+// B(t) - B(0) = t (c + t (b + t a)). Differences, products and norms stay in f64
+// even when a one-ns move between two finite f32 values would overflow f32.
+@derive(Copy)
+priv struct PathAxis { a: f64, b: f64, c: f64 }
+
+priv fn path_axis(start: f32, end: f32, outgoing: f32, incoming: f32, line: bool) -> PathAxis {
+    let delta = end.to_f64() - start.to_f64()
+    if line { return PathAxis { a: 0.0, b: 0.0, c: delta } }
+    let c = outgoing.to_f64()
+    let d = incoming.to_f64()
+    PathAxis { a: 3.0 * (c - d) - 2.0 * delta, b: 3.0 * (delta + d - 2.0 * c), c: 3.0 * c }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn PathAxis.offset(p: PathAxis, t: f64) -> f64 { t * (p.c + t * (p.b + t * p.a)) }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn PathAxis.rate(p: PathAxis, t: f64) -> f64 { p.c + t * (2.0 * p.b + t * 3.0 * p.a) }
+
+@derive(Copy)
+priv struct ArcKnot { t: f64, distance: f64 }
+
+priv struct PathSpan {
+    x: PathAxis
+    y: PathAxis
+    length: f64
+    first: u64
+    end: u64
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn PathSpan.rate(p: PathSpan, t: f64) -> f64 {
+    path_norm(PathAxis.rate(p.x, t), PathAxis.rate(p.y, t))
+}
+
+/// Three-point Gauss-Legendre integral of |B'| for coarse iterations of `parameter`.
+@inline @budget(max_heap_allocs: 0)
+priv fn PathSpan.integral3(p: PathSpan, lo: f64, hi: f64) -> f64 {
+    let h = (hi - lo) * 0.5
+    let m = lo + h
+    let a = 0.7745966692414834 * h
+    let t = std.simd.f64x2.from_array([m - a, m + a])
+    let rx0 = std.simd.f64x2.fma(t, std.simd.f64x2.splat(3.0 * p.x.a), std.simd.f64x2.splat(2.0 * p.x.b))
+    let ry0 = std.simd.f64x2.fma(t, std.simd.f64x2.splat(3.0 * p.y.a), std.simd.f64x2.splat(2.0 * p.y.b))
+    let rx = std.simd.f64x2.fma(t, rx0, std.simd.f64x2.splat(p.x.c))
+    let ry = std.simd.f64x2.fma(t, ry0, std.simd.f64x2.splat(p.y.c))
+    let r2 = std.simd.f64x2.fma(rx, rx, ry * ry).to_array()
+    h * (0.8888888888888889 * PathSpan.rate(p, m) + 0.5555555555555556 * (std.f64.sqrt(r2[0]) + std.f64.sqrt(r2[1])))
+}
+
+/// Five-point Gauss-Legendre integral of |B'| on a panel, also used for the partial
+/// panel in the inverse. No faceting or piecewise-constant direction from a polyline.
+@inline @budget(max_heap_allocs: 0)
+priv fn PathSpan.integral(p: PathSpan, lo: f64, hi: f64) -> f64 {
+    let h = (hi - lo) * 0.5
+    let m = lo + h
+    let a = 0.5384693101056831 * h
+    let b = 0.9061798459386640 * h
+    let t = std.simd.f64x4.from_array([m - a, m + a, m - b, m + b])
+    let rx0 = std.simd.f64x4.fma(t, std.simd.f64x4.splat(3.0 * p.x.a), std.simd.f64x4.splat(2.0 * p.x.b))
+    let ry0 = std.simd.f64x4.fma(t, std.simd.f64x4.splat(3.0 * p.y.a), std.simd.f64x4.splat(2.0 * p.y.b))
+    let rx = std.simd.f64x4.fma(t, rx0, std.simd.f64x4.splat(p.x.c))
+    let ry = std.simd.f64x4.fma(t, ry0, std.simd.f64x4.splat(p.y.c))
+    let r2 = std.simd.f64x4.fma(rx, rx, ry * ry).to_array()
+    h * (0.5688888888888889 * PathSpan.rate(p, m)
+        + 0.4786286704993665 * (std.f64.sqrt(r2[0]) + std.f64.sqrt(r2[1]))
+        + 0.2369268850561891 * (std.f64.sqrt(r2[2]) + std.f64.sqrt(r2[3])))
+}
+
+/// Refine where a full and two half panels disagree, and around direction reversals
+/// (a cusp very close to the edge could otherwise fall between the quadrature nodes).
+priv fn PathSpan.measure(mut p: PathSpan, mut table: Vec<ArcKnot>) {
+    let tolerance = PathSpan.integral(p, 0.0, 1.0) * 1.0e-11
+    let t: f64 = 0.0
+    let step: f64 = 0.125
+    let rx_t = PathAxis.rate(p.x, 0.0)
+    let ry_t = PathAxis.rate(p.y, 0.0)
+    table.push(ArcKnot { t, distance: 0.0 })
+    while t < 1.0 {
+        let hi = std.num.min<f64>(1.0, t + step)
+        let rx_h = PathAxis.rate(p.x, hi)
+        let ry_h = PathAxis.rate(p.y, hi)
+        let mid = 0.5 * (t + hi)
+        let split = PathSpan.integral(p, t, mid) + PathSpan.integral(p, mid, hi)
+        if step > 0.000001 && (rx_t * rx_h + ry_t * ry_h < 0.0 || (PathSpan.integral(p, t, hi) - split).abs() > tolerance) {
+            step *= 0.5
+            continue
+        }
+        p.length += split
+        t = hi; rx_t = rx_h; ry_t = ry_h
+        table.push(ArcKnot { t, distance: p.length })
+        step = std.num.min<f64>(0.125, step * 2.0)
+    }
+    p.end = table.len()
+}
+
+priv fn make_path_span(
+    a: ui.canvas.Pt, b: ui.canvas.Pt, out_handle: ui.canvas.Pt, in_handle: ui.canvas.Pt, mut table: Vec<ArcKnot>,
+) -> PathSpan {
+    let line = out_handle.x == 0.0 && out_handle.y == 0.0 && in_handle.x == 0.0 && in_handle.y == 0.0
+    let span = PathSpan {
+        x: path_axis(a.x, b.x, out_handle.x, in_handle.x, line)
+        y: path_axis(a.y, b.y, out_handle.y, in_handle.y, line)
+        length: 0.0, first: table.len(), end: table.len()
+    }
+    if line { span.length = point_distance(a, b) } else { PathSpan.measure(mut span, mut table) }
+    span
+}
+
+priv fn measure_points(keys: [PointKey], path_order: bool) -> MeasuredPoints {
+    let sorted: Vec<PointKey> = []
+    for i in 0..keys.len {
+        let key = keys[i]
+        sorted.push(PointKey { value: finite_point(key.value), ..key })
+    }
+    if !path_order {
+        sorted.reverse()
+        sorted.sort_by_key(|k: PointKey| -> u64 { k.at_ns })
+        sorted.dedup_by(|a: PointKey, b: PointKey| -> bool { a.at_ns == b.at_ns })
+    }
+    let points: Vec<ui.canvas.Pt> = []
+    let knots: Vec<KeyKnot> = []
+    let spans: Vec<PathSpan> = []
+    let arcs: Vec<ArcKnot> = []
+    let prev_out = ui.canvas.Pt.new(0.0, 0.0)
+    for i in 0..sorted.len() {
+        let k = sorted[i]
+        let handles = spatial_handles(sorted, i)
+        let delta: f64 = 0.0
+        if i > 0 {
+            let p = make_path_span(points[i - 1], k.value, prev_out, handles.0, mut arcs)
+            delta = p.length
+            spans.push(p)
+        }
+        knots.push(KeyKnot { at_ns: k.at_ns, ease: k.ease, delta })
+        points.push(k.value)
+        prev_out = handles.1
+    }
+    MeasuredPoints { points, knots, spans, arcs }
+}
+
+// Geometry is measured once, before the clock is compiled. The distance into each
+// knot is the same length that pose() will invert, including manual loops and auto handles.
+priv struct MeasuredPoints {
+    points: Vec<ui.canvas.Pt>
+    knots: Vec<KeyKnot>
+    spans: Vec<PathSpan>
+    arcs: Vec<ArcKnot>
+}
+
+priv fn finish_points(move path: MeasuredPoints) -> PointTrack {
+    let clock = KeyClock.compile(path.knots, true)
+    PointTrack { clock, points: path.points, spans: path.spans, arcs: path.arcs }
+}
+
+pub fn PointTrack.compile(keys: [PointKey]) -> PointTrack {
+    let path = measure_points(keys, false)
+    finish_points(move path)
+}
+
+/// Solve interior keys by distance in path order. `true` ignores that key's authored
+/// time; `false` pins it. With no rovers, normal sort/last-edit-wins rules apply.
+/// Within a roving run timing is linear in distance, overriding temporal handles only
+/// on those spans. Holds require two pins; the last pin may hold into its next span.
+pub fn PointTrack.compile_roving(keys: [PointKey], roving: [bool]) -> PointTrack fails { Error } {
+    if roving.len != keys.len {
+        fail err(ErrorKind.Timeline, "expected one roving flag per point key")
+    }
+    let any = for flag in roving { if flag { break true } } else { false }
+    if !any { return PointTrack.compile(keys) }
+    if roving[0] || roving[keys.len - 1] {
+        fail err(ErrorKind.Timeline, "the first and last spatial keys must be pinned")
+    }
+
+    let path = measure_points(keys, true)
+    let first: u64 = 0
+    for last in 1..keys.len {
+        if roving[last] { continue }
+        if keys[last].at_ns <= keys[first].at_ns {
+            fail err(ErrorKind.Timeline, "pin $last must be later than pin $first in path order")
+        }
+        if last > first + 1 { solve_roving_run(mut path.knots, first, last)? }
+        first = last
+    }
+    finish_points(move path)
+}
+
+/// Round cumulative distances, not individual durations, so rounding never drifts.
+/// Flat spans reserve one ns. Constrain each solution to leave room for every remaining
+/// key. Only offsets are converted to f64, never the absolute pin times.
+priv fn solve_roving_run(mut knots: Vec<KeyKnot>, first: u64, last: u64) fails { Error } {
+    let start = knots[first].at_ns
+    let duration = knots[last].at_ns - start
+    if duration < last - first {
+        fail err(ErrorKind.Timeline, "pins $first and $last leave less than one nanosecond per span")
+    }
+    let total: f64 = 0.0
+    let flat: u64 = 0
+    for i in first..last {
+        if knots[i].ease is KeyEase.Hold {
+            fail err(ErrorKind.Timeline, "cannot rove through a hold at key $i")
+        }
+        let length = knots[i + 1].delta
+        total += length
+        if length == 0.0 { flat += 1 }
+    }
+    if !(total > 0.0) {
+        fail err(ErrorKind.Timeline, "no path length between roving pins $first and $last")
+    }
+    let moving_ns = duration - flat
+    let elapsed: u64 = 0
+    let reserved: u64 = 0
+    let distance: f64 = 0.0
+    for i in (first + 1)..last {
+        distance += knots[i].delta
+        if knots[i].delta == 0.0 { reserved += 1 }
+        let ideal = std.f64.round(moving_ns.to_f64() * (distance / total))
+        // u64.MAX itself rounds up to 2^64 as f64; cap before the cast.
+        let ticks = if ideal >= moving_ns.to_f64() { moving_ns } else { ideal.to_u64() }
+        elapsed = std.num.clamp<u64>(ticks + reserved, elapsed + 1, duration - (last - i))
+        knots[i].at_ns = start + elapsed
+        knots[i].roving = true
+    }
+}
+
+/// Read-only, chronological timestamps including solved rovers. Indices are zero-based.
+@inline @budget(max_heap_allocs: 0)
+pub fn PointTrack.key_times_ns(tr: PointTrack) -> [u64] { tr.clock.times.view_of() }
+
+/// Safeguarded Newton step skipping `sqrt` and division when the tangent step would leave `(lo, hi)`.
+@inline @budget(max_heap_allocs: 0)
+priv fn path_newton_step(p: PathSpan, t: f64, miss: f64, lo: f64, hi: f64) -> f64 {
+    let dx = PathAxis.rate(p.x, t)
+    let dy = PathAxis.rate(p.y, t)
+    let r2 = dx * dx + dy * dy
+    let span = if miss < 0.0 { hi - t } else { t - lo }
+    if r2 > 0.0 && (r2 <= 1.0e-300 || miss * miss < span * span * r2) {
+        let candidate = t - miss / std.f64.sqrt(r2)
+        if candidate > lo && candidate < hi { return candidate }
+    }
+    (lo + hi) * 0.5
+}
+
+/// Bracket by cached cumulative distance, then solve only inside that panel. Bisection
+/// safeguards Newton near stationary tangents. A straight span needs neither search.
+@budget(max_heap_allocs: 0)
+priv fn PathSpan.parameter(p: PathSpan, table: [ArcKnot], distance: f64) -> f64 {
+    if distance <= 0.0 { return 0.0 }
+    if distance >= p.length { return 1.0 }
+    if p.first == p.end { return distance / p.length }
+    let arc = table[p.first..p.end]
+    let i = arc.partition_point(|k: ArcKnot| -> bool { k.distance <= distance })
+    let a = arc[i - 1]
+    let b = arc[i]
+    let lo = a.t
+    let hi = b.t
+    let clo = lo
+    let chi = hi
+    let target = distance - a.distance
+    let tol = p.length * 1.0e-12
+    let coarse_tol = p.length * 1.0e-4
+    let t = lo + (hi - lo) * target / (b.distance - a.distance)
+    // Coarse GL3 phase while far from the root (only tightens clo/chi; GL5 owns [lo, hi]).
+    for _ in 0..12 {
+        let miss = PathSpan.integral3(p, a.t, t) - target
+        if miss.abs() <= coarse_tol { break }
+        if miss < 0.0 { clo = t } else { chi = t }
+        let next = path_newton_step(p, t, miss, clo, chi)
+        if next == t { break }
+        t = next
+    }
+    // Fine GL5 certification phase inside the exact [lo, hi] bracket.
+    for _ in 0..32 {
+        let miss = PathSpan.integral(p, a.t, t) - target
+        if miss.abs() <= tol { return t }
+        if miss < 0.0 { lo = t } else { hi = t }
+        let next = path_newton_step(p, t, miss, lo, hi)
+        if next == t { return t }
+        t = next
+    }
+    t
+}
+
+/// Chain rule after arc-length reparametrisation: B' / |B'| times temporal speed.
+/// At a collapsed handle or cusp take the limiting tangent on the sampled side.
+@budget(max_heap_allocs: 0)
+priv fn PathSpan.velocity(p: PathSpan, t: f64, speed: f64, incoming: bool) -> ui.canvas.Pt {
+    if speed == 0.0 { return ui.canvas.Pt.new(0.0, 0.0) }
+    let dx = PathAxis.rate(p.x, t)
+    let dy = PathAxis.rate(p.y, t)
+    let d = path_norm(dx, dy)
+    if d == 0.0 {
+        let sign: f64 = if t == 1.0 || (incoming && t > 0.0) { -1.0 } else { 1.0 }
+        dx = sign * (p.x.b + 3.0 * p.x.a * t)
+        dy = sign * (p.y.b + 3.0 * p.y.a * t)
+        d = path_norm(dx, dy)
+        if d == 0.0 {
+            dx = p.x.a
+            dy = p.y.a
+            d = path_norm(dx, dy)
+        }
+    }
+    if d == 0.0 { return ui.canvas.Pt.new(0.0, 0.0) }
+    ui.canvas.Pt.new(key_f32(dx / d * speed), key_f32(dy / d * speed))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PointTrack.pose(tr: PointTrack, t_ns: u64) -> PointPose {
+    tr.pose_side(t_ns, false)
+}
+
+/// Sample the analytic arrival tangent when a reversed clock hits an exact key.
+@budget(max_heap_allocs: 0)
+pub fn PointTrack.pose_side(tr: PointTrack, t_ns: u64, incoming: bool) -> PointPose {
+    if tr.points.len() == 0 { return PointPose { position: ui.canvas.Pt.new(0.0, 0.0) } }
+    let i = tr.clock.upper_bound(t_ns)
+    if i == 0 { return PointPose { position: tr.points[0] } }
+    let start = tr.points[i - 1]
+    if incoming && i > 1 && tr.clock.times[i - 1] == t_ns {
+        let prior = tr.spans[i - 2]
+        let speed = tr.clock.sample(i - 1, t_ns, 0.0, prior.length).1
+        return PointPose { position: start, velocity: PathSpan.velocity(prior, 1.0, speed, true) }
+    }
+    if i == tr.points.len() { return PointPose { position: start } }
+    let span = tr.spans[i - 1]
+    let travel = tr.clock.sample(i, t_ns, 0.0, span.length)
+    let t = PathSpan.parameter(span, tr.arcs, travel.0)
+    let position = ui.canvas.Pt.new(
+        key_f32(start.x.to_f64() + PathAxis.offset(span.x, t)),
+        key_f32(start.y.to_f64() + PathAxis.offset(span.y, t)),
+    )
+    PointPose { position, velocity: PathSpan.velocity(span, t, travel.1, incoming) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn PointTrack.at(tr: PointTrack, t_ns: u64) -> ui.canvas.Pt { tr.pose(t_ns).position }

@@ -1,0 +1,287 @@
+/// Conservative foot-contact inference and heel-to-toe sole direction estimation for direct takes
+/// (companion to `ground.blood`).
+///
+/// Functions and constants are `priv` (visible across `namespace bloodshot`) to stay within
+/// `unwired_cap`.
+namespace bloodshot
+
+/// Minimum MediaPipe pose landmark count expected by foot-contact detection.
+priv const PERF_GROUND_MIN_LANDMARKS: u64 = 33
+/// MediaPipe foot landmark indices (left/right pairs are adjacent).
+priv const PERF_GROUND_LM_LEFT_ANKLE: u64 = 27
+priv const PERF_GROUND_LM_RIGHT_ANKLE: u64 = 28
+priv const PERF_GROUND_LM_LEFT_HEEL: u64 = 29
+priv const PERF_GROUND_LM_LEFT_TOE: u64 = 31
+/// Number of tracked landmarks per foot (ankle, heel, toe).
+priv const PERF_GROUND_FOOT_POINTS: u64 = 3
+
+/// Minimum mean visibility across ankle, heel, and toe for a valid foot observation.
+priv const PERF_GROUND_VIS_MIN: f64 = 0.52
+/// Half-width (seconds) and percentile of the rolling floor-envelope filter.
+priv const PERF_GROUND_ENV_HALF_S: f64 = 0.92
+priv const PERF_GROUND_FLOOR_PCT: f64 = 86.0
+/// Gaussian smoothing windows (seconds) for foot midpoint and lowest-pixel tracks.
+priv const PERF_GROUND_POS_SMOOTH_S: f64 = 0.055
+priv const PERF_GROUND_BOTTOM_SMOOTH_S: f64 = 0.036
+/// Clearance deadband (m) and Gaussian score scales for speed (m/s) and clearance (m).
+priv const PERF_GROUND_LIFT_DEADBAND_M: f64 = 0.018
+priv const PERF_GROUND_SPEED_SCALE_MPS: f64 = 0.31
+priv const PERF_GROUND_CLEAR_SCALE_M: f64 = 0.034
+/// Relative ankle height (m) above which a raised foot is rejected in calibrated views.
+priv const PERF_GROUND_HIGH_FOOT_M: f64 = 0.16
+/// Minimum planted-interval duration in seconds and frames.
+priv const PERF_GROUND_MIN_RUN_S: f64 = 0.12
+priv const PERF_GROUND_MIN_RUN_FRAMES: u64 = 3
+/// Smoothing window (seconds) and ceiling (m) for the shared airborne-clearance curve.
+priv const PERF_GROUND_AIR_SMOOTH_S: f64 = 0.045
+priv const PERF_GROUND_AIR_MAX_M: f64 = 0.30
+/// Blend weights and visibility ramp for heel-to-toe sole directions and ankle elevation.
+priv const PERF_GROUND_SOLE_OBS_WEIGHT: f64 = 0.7
+priv const PERF_GROUND_SOLE_PRIOR_WEIGHT: f64 = 0.3
+priv const PERF_GROUND_SOLE_CONF_OFFSET: f64 = 0.12
+priv const PERF_GROUND_SOLE_CONF_SPAN: f64 = 0.25
+priv const PERF_GROUND_ELEV_VIS_MIN: f64 = 0.35
+
+/// Infers conservative foot contacts from observed ankle, heel and toe positions
+/// (matches `ground.detect`). `valid_pixels` is frame-major `[a.frames * a.count]`.
+priv fn perf_ground_detect(
+    a: PerfLandmarks,
+    scale: f64,
+    valid_pixels: [bool],
+    fps: f64,
+    camera: Option<PerfCam>,
+    anatomical: bool,
+    rapid: bool,
+) -> PerfGroundDetect fails { PerfError } {
+    let n = a.frames
+    if a.count < PERF_GROUND_MIN_LANDMARKS || valid_pixels.len() != n * a.count {
+        fail PerfError { detail: "expected at least 33 landmarks and matching valid_pixels mask" }
+    }
+    let valid = perf_id_bool_zeros(n * 2)
+    let y = vec_zeros(n * 2)
+    let mid_x = vec_zeros(n * 2)
+    let mid_y = vec_zeros(n * 2)
+    let both = vec_zeros(n)
+    let valid_any = perf_id_bool_zeros(n)
+    let any_valid = false
+    let n_pts_f = PERF_GROUND_FOOT_POINTS.to_f64()
+
+    for f in 0..n {
+        let best_both = -std.f64.INFINITY
+        for s in 0..2u64 {
+            let all_px = true
+            let vis_sum = 0.0
+            let ymax = -std.f64.INFINITY
+            let sx = 0.0
+            let sy = 0.0
+            for pt in 0..PERF_GROUND_FOOT_POINTS {
+                let lm = PERF_GROUND_LM_LEFT_ANKLE + pt * 2 + s
+                if !valid_pixels[f * a.count + lm] { all_px = false }
+                let u = perf_lm_get(a, f, lm, 0)
+                let v = perf_lm_get(a, f, lm, 1)
+                vis_sum += perf_lm_get(a, f, lm, 5)
+                if v > ymax { ymax = v }
+                sx += u
+                sy += v
+            }
+            let idx = f * 2 + s
+            let ok = all_px && (vis_sum / n_pts_f > PERF_GROUND_VIS_MIN)
+            valid[idx] = ok
+            y[idx] = ymax
+            mid_x[idx] = sx / n_pts_f
+            mid_y[idx] = sy / n_pts_f
+            if ok {
+                any_valid = true
+                valid_any[f] = true
+                if ymax > best_both { best_both = ymax }
+            }
+        }
+        both[f] = best_both
+    }
+    if !any_valid {
+        fail PerfError { detail: "no visible feet; use an ungrounded capture" }
+    }
+
+    let has_cam = !camera.is_none()
+    let win_half = std.f64.floor(std.f64.max(0.0, PERF_GROUND_ENV_HALF_S * fps)).to_u64()
+    let win_size = 2 * win_half + 1
+    let score = vec_zeros(n * 2)
+    let lift = vec_zeros(n * 2)
+
+    // Use each foot's own envelope for tilted views. On level shots a shared envelope prevents a
+    // stationary raised leg being mistaken for the floor.
+    for i in 0..2u64 {
+        let keep = perf_ground_side_mask(valid.view_of(), n, i)
+        if !perf_sup_mask_any(keep.view_of()) { continue }
+        let yi = vec_zeros(n)
+        let mxi = vec_zeros(n)
+        let myi = vec_zeros(n)
+        for f in 0..n {
+            let idx = f * 2 + i
+            yi[f] = y[idx]
+            mxi[f] = mid_x[idx]
+            myi[f] = mid_y[idx]
+        }
+        let floor_raw = if has_cam {
+            perf_sup_interp_valid(yi.view_of(), keep.view_of())
+        } else {
+            perf_sup_interp_valid(both.view_of(), valid_any.view_of())
+        }
+        let floor = perf_percentile_filter_1d(floor_raw.view_of(), PERF_GROUND_FLOOR_PCT, win_size)
+        let px_in = perf_sup_interp_valid(mxi.view_of(), keep.view_of())
+        let py_in = perf_sup_interp_valid(myi.view_of(), keep.view_of())
+        let px = perf_gaussian_1d(px_in.view_of(), PERF_GROUND_POS_SMOOTH_S * fps, PerfPadMode.Reflect)
+        let py = perf_gaussian_1d(py_in.view_of(), PERF_GROUND_POS_SMOOTH_S * fps, PerfPadMode.Reflect)
+        let gx = perf_gradient_1d(px.view_of(), 1.0)
+        let gy = perf_gradient_1d(py.view_of(), 1.0)
+        let bot_in = perf_sup_interp_valid(yi.view_of(), keep.view_of())
+        let bottom = perf_gaussian_1d(bot_in.view_of(), PERF_GROUND_BOTTOM_SMOOTH_S * fps, PerfPadMode.Reflect)
+        for f in 0..n {
+            let idx = f * 2 + i
+            if !keep[f] { continue }
+            let speed = std.f64.sqrt(gx[f] * gx[f] + gy[f] * gy[f]) * fps / scale
+            let clearance = std.f64.max(0.0, floor[f] - bottom[f]) / scale
+            lift[idx] = std.f64.max(0.0, clearance - PERF_GROUND_LIFT_DEADBAND_M)
+            let sv = speed / PERF_GROUND_SPEED_SCALE_MPS
+            let cv = clearance / PERF_GROUND_CLEAR_SCALE_M
+            score[idx] = std.f64.exp(-(sv * sv) - (cv * cv))
+        }
+    }
+
+    if camera is .Some(cam) {
+        // A sustained one-leg balance can put both feet at local extrema for seconds. Reject the
+        // high foot before making a ray-floor constraint.
+        for f in 0..n {
+            if valid[f * 2] && valid[f * 2 + 1] {
+                let e0 = pv3_dot(perf_lm_world(a, f, PERF_GROUND_LM_LEFT_ANKLE), cam.up)
+                let e1 = pv3_dot(perf_lm_world(a, f, PERF_GROUND_LM_RIGHT_ANKLE), cam.up)
+                let emin = std.f64.min(e0, e1)
+                if e0 - emin > PERF_GROUND_HIGH_FOOT_M { score[f * 2] = 0.0 }
+                if e1 - emin > PERF_GROUND_HIGH_FOOT_M { score[f * 2 + 1] = 0.0 }
+            }
+        }
+    }
+
+    let thresh = std.f64.exp(-1.0)
+    let contact = perf_id_bool_zeros(n * 2)
+    for k in 0u64..(n * 2) { contact[k] = score[k] > thresh }
+    let min_run_f = std.f64.max(0.0, std.f64.round_ties_even(PERF_GROUND_MIN_RUN_S * fps))
+    let min_run = std.num.max(PERF_GROUND_MIN_RUN_FRAMES, min_run_f.to_u64())
+    for i in 0..2u64 {
+        let side = perf_ground_side_mask(contact.view_of(), n, i)
+        let runs = perf_runs(side.view_of())
+        for r in 0..runs.len() {
+            let lo = runs[r].start
+            let hi = runs[r].stop
+            if hi - lo < min_run {
+                for f in lo..hi { contact[f * 2 + i] = false }
+            }
+        }
+    }
+
+    if rapid && !has_cam {
+        let extra = perf_rapid_short_plants(a, scale, valid.view_of(), valid_pixels, fps)
+        for k in 0u64..(n * 2) {
+            if extra[k] { contact[k] = true }
+        }
+    }
+    if !perf_sup_mask_any(contact.view_of()) {
+        fail PerfError { detail: "no reliable planted interval; use an ungrounded capture" }
+    }
+
+    // Both feet must independently rise for a jump. One passing toe or one missing shoe cannot
+    // trigger a lift. Filter the evidence, not the timing.
+    let lift_min = vec_zeros(n)
+    for f in 0..n { lift_min[f] = std.f64.min(lift[f * 2], lift[f * 2 + 1]) }
+    let air = perf_gaussian_1d(lift_min.view_of(), PERF_GROUND_AIR_SMOOTH_S * fps, PerfPadMode.Reflect)
+
+    if anatomical {
+        if camera is .Some(cam) {
+            let feet_xy = mat_zeros(n, 12)
+            for f in 0..n {
+                for pt in 0..PERF_GROUND_FOOT_POINTS {
+                    for s in 0..2u64 {
+                        let lm = PERF_GROUND_LM_LEFT_ANKLE + pt * 2 + s
+                        let base = f * 12 + pt * 4 + s * 2
+                        feet_xy.data[base] = perf_lm_get(a, f, lm, 0)
+                        feet_xy.data[base + 1] = perf_lm_get(a, f, lm, 1)
+                    }
+                }
+            }
+            let moving_opt = perf_loco_travel(
+                feet_xy, valid.view_of(), mut contact,
+                PerfLocoTravelSpec { cam, fps, sole: PERF_SOLE_M },
+            )?
+            if moving_opt is .Some(moving) {
+                air = perf_gaussian_1d(moving.view_of(), PERF_GROUND_AIR_SMOOTH_S * fps, PerfPadMode.Reflect)
+            }
+        }
+    }
+
+    for f in 0..n {
+        if contact[f * 2] || contact[f * 2 + 1] {
+            air[f] = 0.0
+        } else {
+            air[f] = std.f64.min(air[f], PERF_GROUND_AIR_MAX_M)
+        }
+    }
+    PerfGroundDetect { contact: move contact, score: move score, air: move air }
+}
+
+/// Confidence-weighted heel-to-toe axes and relative ankle elevations
+/// (matches `ground.sole_directions`). `valid_pixels` is frame-major `[a.frames * a.count]`.
+priv fn perf_ground_sole_directions(
+    a: PerfLandmarks,
+    scale: f64,
+    valid_pixels: [bool],
+    camera: Option<PerfCam>,
+) -> PerfGroundDirections {
+    let n = a.frames
+    let axes: Vec<PerfVec3> = Vec.with_capacity(n * 2)
+    let elevation = vec_zeros(n * 2)
+    let up = match camera {
+        .Some(cam) => cam.up,
+        .None => pv3(0.0, 1.0, 0.0),
+    }
+    for f in 0..n {
+        let row = f * a.count
+        for s in 0..2u64 {
+            let hj = PERF_GROUND_LM_LEFT_HEEL + s
+            let tj = PERF_GROUND_LM_LEFT_TOE + s
+            let axis = pv3_sub(perf_lm_world(a, f, tj), perf_lm_world(a, f, hj))
+            let dir = match camera {
+                .Some(cam) => pm3_mul_vec(cam.level, axis),
+                .None => {
+                    // Use the measured image direction with the detector's depth prior. Its metric
+                    // foot is usually shorter than the projected shoe.
+                    let dx = (perf_lm_get(a, f, tj, 0) - perf_lm_get(a, f, hj, 0)) / scale
+                    let dy = -(perf_lm_get(a, f, tj, 1) - perf_lm_get(a, f, hj, 1)) / scale
+                    let obs = pv3(dx, dy, axis.z)
+                    pv3_add(
+                        pv3_scale(pv3_unit(obs), PERF_GROUND_SOLE_OBS_WEIGHT),
+                        pv3_scale(pv3_unit(axis), PERF_GROUND_SOLE_PRIOR_WEIGHT),
+                    )
+                }
+            }
+            let ok = valid_pixels[row + hj] && valid_pixels[row + tj]
+            let conf = std.f64.min(perf_lm_get(a, f, hj, 5), perf_lm_get(a, f, tj, 5))
+            let w = if ok {
+                std.f64.clamp((conf - PERF_GROUND_SOLE_CONF_OFFSET) / PERF_GROUND_SOLE_CONF_SPAN, 0.0, 1.0)
+            } else {
+                0.0
+            }
+            axes.push(pv3_scale(pv3_unit(dir), w))
+        }
+        let vis0 = valid_pixels[row + PERF_GROUND_LM_LEFT_ANKLE]
+            && perf_lm_get(a, f, PERF_GROUND_LM_LEFT_ANKLE, 5) > PERF_GROUND_ELEV_VIS_MIN
+        let vis1 = valid_pixels[row + PERF_GROUND_LM_RIGHT_ANKLE]
+            && perf_lm_get(a, f, PERF_GROUND_LM_RIGHT_ANKLE, 5) > PERF_GROUND_ELEV_VIS_MIN
+        if vis0 && vis1 {
+            let y0 = pv3_dot(perf_lm_world(a, f, PERF_GROUND_LM_LEFT_ANKLE), up)
+            let y1 = pv3_dot(perf_lm_world(a, f, PERF_GROUND_LM_RIGHT_ANKLE), up)
+            elevation[f * 2] = y0 - y1
+            elevation[f * 2 + 1] = y1 - y0
+        }
+    }
+    PerfGroundDirections { axes: move axes, elevation: move elevation }
+}

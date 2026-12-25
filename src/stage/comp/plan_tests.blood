@@ -1,0 +1,369 @@
+/// Unit tests for `CompPlan` compilation, preflight budgets, streaming walks, and animated tracks.
+namespace bloodshot
+
+test "comp plan: an empty graph has no root; an empty comp has no leaves" {
+    let empty: Vec<Comp> = []
+    let root = CompId { raw: 0 }
+    assert try { let _ = CompPlan.compile(move empty, root, CompBudget {})?; false } catch {
+        CompError.MissingComp { id } => id.raw == 0
+        _ => ?
+    }
+    let comps: Vec<Comp> = []
+    comps.push(Comp.new(3840, 2160, CompRate.ntsc(Fps(60u32)), ms(500))?)
+    let p = CompPlan.compile(move comps, root, CompBudget { max_instances: 0, max_leaves: 0 })?
+    let w = CompWalk.new(p)
+    p.seek(0, CompOrder.FrontToBack, mut w)?
+    assert p.next(mut w)? is .None
+}
+
+test "comp plan: repeated 120 -> 23.976 -> 59.94 instances retain paths, clocks, parent space and group opacity" {
+    let comps: Vec<Comp> = []
+    let span = Span.new(0, ms(2000))
+    let root = Comp.new(7680, 4320, CompRate.from_fps(Fps(120u32)), span.end_ns)?
+    root.layers.push(Layer { span: Span.new(0, ms(1100)) })
+    // An invisible transform parent must still drive its child, but contributes no fade.
+    root.layers.push(Layer {
+        span: Span.impulse(0), hidden: true, kind: LayerKind.Null
+        xform: bloodshot.gpu.LayerTransform { sx: 2.0, sy: 3.0, rotate_deg: 90.0, opacity: 0.0 }
+    }.positioned(100.0, 200.0))
+    let group = Layer {
+        span, kind: LayerKind.Precomp(CompId { raw: 1 }), start_ns: 1_000_000_000
+        parent: .Some(LayerId { raw: 1 })
+        xform: bloodshot.gpu.LayerTransform { opacity: 0.5 }
+    }.positioned(10.0, 20.0)
+    let group_kind = group.kind
+    root.layers.push(group.clone())
+    root.layers.push(Layer { hidden: true, ..group })
+    root.layers.push(Layer {
+        span, kind: group_kind, start_ns: 1_200_000_000, stretch: LayerStretch { num: -1 }
+        xform: bloodshot.gpu.LayerTransform { opacity: 0.25 }
+    }.positioned(-6.0, 7.0))
+    root.layers.push(Layer { span, xform: bloodshot.gpu.LayerTransform { opacity: 0.0 } })
+    root.layers.push(Layer { span })
+    root.layers.push(Layer { span, xform: bloodshot.gpu.LayerTransform { sx: 0.0 } })
+    let t = root.rate.frame_ns(128)?
+    comps.push(move root)
+    let middle = Comp.new(1920, 1080, CompRate.ntsc(Fps(24u32)), span.end_ns)?
+    middle.preserve_fps = true
+    middle.layers.push(Layer {
+        span, kind: LayerKind.Precomp(CompId { raw: 2 }), stretch: LayerStretch { den: 2 }
+        xform: bloodshot.gpu.LayerTransform { opacity: 0.5 }
+    }.positioned(3.0, 4.0))
+    comps.push(move middle)
+    let inner = Comp.new(640, 360, CompRate.ntsc(Fps(60u32)), span.end_ns)?
+    inner.layers.push(Layer {
+        span, start_ns: 300_000_000, stretch: LayerStretch { num: -1 }
+        xform: bloodshot.gpu.LayerTransform { opacity: 0.5, rotate_deg: 45.0 }
+    }.positioned(4.0, 5.0))
+    inner.layers.push(Layer { span })
+    comps.push(move inner)
+
+    let limits = CompBudget { max_comps: 3, max_layers: 11, max_depth: 3, max_instances: 17, max_leaves: 10 }
+    let p = CompPlan.compile(move comps, CompId { raw: 0 }, limits)?
+    let w = CompWalk.new(p)
+    let ids: [u32; 6] = [0, 4, 5, 12, 13, 15]
+    let before = std.perf.heap_allocs()
+    for pass in 0..2 {
+        let order = if pass == 0 { CompOrder.BackToFront } else { CompOrder.FrontToBack }
+        p.seek(t, order, mut w)?
+        let seen: u64 = 0
+        while p.next(mut w)? is .Some(leaf) {
+            assert seen < 6
+            let slot = if pass == 0 { seen } else { 5 - seen }
+            let id = leaf.instance.id.raw
+            assert id == ids[slot]
+            if id == 4 || id == 12 {
+                assert leaf.instance.comp.raw == 2 && leaf.instance.layer.raw == 0 && leaf.depth == 2
+                let .Some(a) = comp_walk_ancestor(w, 0) else { assert false; return }
+                let .Some(b) = comp_walk_ancestor(w, 1) else { assert false; return }
+                assert a.comp.raw == 0 && b.comp.raw == 1 && b.layer.raw == 0
+                assert a.id.raw + 2 == id && b.id.raw + 1 == id && comp_walk_ancestor(w, 2) is .None
+                let (x, y) = leaf.world.map_point(0.0, 0.0)?
+                if id == 4 {
+                    assert a.layer.raw == 2 && leaf.sample.frame == 5 && leaf.sample.t_ns == 83_416_666
+                    assert leaf.source_ns == 216_583_334 && leaf.world.opacity == 0.125
+                    assert (x - 13.0).abs() < 0.0001 && (y - 234.0).abs() < 0.0001
+                    assert (leaf.world.xx * leaf.world.xy + leaf.world.yx * leaf.world.yy).abs() > 1.0
+                } else {
+                    assert a.layer.raw == 4 && leaf.sample.frame == 15 && leaf.sample.t_ns == 250_250_000
+                    assert leaf.source_ns == 49_750_000 && leaf.world.opacity == 0.0625
+                    assert (x - 1.0).abs() < 0.0001 && (y - 16.0).abs() < 0.0001
+                }
+            } else if id == 0 || id == 15 {
+                assert leaf.depth == 0 && leaf.sample.frame == 128 && comp_walk_ancestor(w, 0) is .None
+            }
+            seen += 1
+        }
+        assert seen == 6 && comp_walk_ancestor(w, std.u64.MAX) is .None
+    }
+    // The earlier sibling has trimmed out. A seek mid-group discards every old cursor.
+    p.seek(ms(1100), CompOrder.BackToFront, mut w)?
+    let .Some(first) = p.next(mut w)? else { assert false; return }
+    assert first.instance.id.raw == 4
+    p.seek(ms(1200) + 1, CompOrder.FrontToBack, mut w)?
+    let .Some(front) = p.next(mut w)? else { assert false; return }
+    assert front.instance.id.raw == 15
+    let .Some(behind) = p.next(mut w)? else { assert false; return }
+    assert behind.instance.id.raw == 5
+    p.seek(span.end_ns, CompOrder.BackToFront, mut w)?
+    assert p.next(mut w)? is .None
+
+    // Remap just the first occurrence, then sample its leaf curve on the new local clock.
+    let freeze: i64 = 125_125_000
+    p.seek(t, CompOrder.BackToFront, mut w)?
+    let count: u64 = 0
+    while p.next_remapped(mut w, |at: LayerInstance, ns: u64| -> Option<i64> {
+        if at.id.raw == 2 { .Some(freeze) }
+        else if at.id.raw == 4 { .Some(ns.to_i64() - 23) }
+        else { .None }
+    })? is .Some(item) {
+        if item.instance.id.raw == 4 {
+            assert item.sample.frame == 15 && item.source_ns == 250_249_977
+        }
+        if item.instance.id.raw == 12 { assert item.source_ns == 49_750_000 }
+        count += 1
+    }
+    assert count == 6 && std.perf.heap_allocs() == before
+}
+
+test "comp plan: preflight rejects hidden, disconnected and self cycles, dangling ids and malformed layers" {
+    let rate = CompRate.from_fps(Fps(60u32))
+    let root = CompId { raw: 0 }
+    let span = Span.impulse(0)
+    for i in 0..5 {
+        let comps: Vec<Comp> = []
+        comps.push(Comp.new(16, 16, rate, 0)?)
+        let a = Comp.new(16, 16, rate, 0)?
+        let b = Comp.new(16, 16, rate, 0)?
+        let next: u32 = if i == 1 { 1 } else if i == 2 { std.u32.MAX } else { 2 }
+        a.layers.push(Layer { span, hidden: true, kind: LayerKind.Precomp(CompId { raw: next }) })
+        if i == 0 {
+            b.layers.push(Layer { span, kind: LayerKind.Precomp(CompId { raw: 1 }) })
+        } else if i == 3 {
+            b.layers.push(Layer { span, parent: .Some(LayerId { raw: 5 }) })
+        } else if i == 4 {
+            b.layers.push(Layer { span, stretch: LayerStretch { den: 0 } })
+        }
+        comps.push(move a)
+        comps.push(move b)
+        let rejected = try { let _ = CompPlan.compile(move comps, root, CompBudget {})?; false } catch {
+            CompError.CompCycle { id } => i < 2 && id.raw == 1
+            CompError.MissingComp { id } => i == 2 && id.raw == std.u32.MAX
+            CompError.MissingParent { child, parent } => i == 3 && child.raw == 0 && parent.raw == 5
+            CompError.InvalidStretch => i == 4
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "comp plan: enforce definition, depth and fan-out budgets even for empty or hidden subtrees" {
+    let span = Span.new(0, NS_PER_S)
+    let rate = CompRate.from_fps(Fps(120u32))
+    let limits: [CompLimit; 5] = [CompLimit.Comps, CompLimit.Layers, CompLimit.Depth, CompLimit.Instances, CompLimit.Leaves]
+    for test_ix in 0..5 {
+        let comps: Vec<Comp> = []
+        // Child first exercises the cached-depth path. The empty binary DAG would still
+        // require more than 2^64 visits if the instance bound counted only content.
+        let n: u64 = if test_ix == 3 { 70 } else { 3 }
+        for i in 0..n {
+            let c = Comp.new(16, 16, rate, NS_PER_S)?
+            if i > 0 {
+                let k = LayerKind.Precomp(CompId { raw: (i - 1).to_u32() })
+                c.layers.push(Layer { span, kind: k })
+                c.layers.push(Layer { span, hidden: true, kind: k })
+            } else if test_ix != 3 {
+                c.layers.push(Layer { span })
+            }
+            comps.push(move c)
+        }
+        let b = CompBudget {}
+        if test_ix == 0 { b.max_comps = 2 }
+        if test_ix == 1 { b.max_layers = 4 }
+        if test_ix == 2 { b.max_depth = 2 }
+        if test_ix == 3 { b.max_instances = std.u32.MAX }
+        if test_ix == 4 { b.max_leaves = 3 }
+        let root = CompId { raw: (n - 1).to_u32() }
+        assert try { let _ = CompPlan.compile(move comps, root, b)?; false } catch {
+            CompError.BudgetExceeded { limit } => limit == limits[test_ix]
+            _ => ?
+        }
+    }
+}
+
+test "comp plan: 8192 nested comps sample both directions without recursion or frame allocations" {
+    let comps: Vec<Comp> = []
+    let day = sec(86400.0)
+    let span = Span.new(0, day)
+    let n: u64 = 8192
+    for i in 0..n {
+        let c = Comp.new(3840, 2160, CompRate.ntsc(Fps(120u32)), day)?
+        let kind = if i + 1 == n { LayerKind.Content } else { LayerKind.Precomp(CompId { raw: (i + 1).to_u32() }) }
+        c.layers.push(Layer { span, kind }.positioned(1.0, 0.0))
+        comps.push(move c)
+    }
+    let p = CompPlan.compile(move comps, CompId { raw: 0 }, CompBudget { max_depth: 8192, max_instances: 8192, max_leaves: 1 })?
+    let w = CompWalk.new(p)
+    let before = std.perf.heap_allocs()
+    for pass in 0..2 {
+        let order = if pass == 0 { CompOrder.BackToFront } else { CompOrder.FrontToBack }
+        p.seek(day - 1, order, mut w)?
+        let .Some(leaf) = p.next(mut w)? else { assert false; return }
+        assert leaf.depth == n - 1 && leaf.instance.id.raw == 8191
+        assert leaf.sample.frame == 10_357_642 && leaf.source_ns == (day - 1).to_i64()
+        assert leaf.world.tx == 8192.0 && leaf.world.ty == 0.0
+        assert p.next(mut w)? is .None
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "comp plan: seek either end of a billion shared leaves without expanding the middle" {
+    let comps: Vec<Comp> = []
+    let span = Span.new(0, NS_PER_S)
+    for i in 0..31 {
+        let c = Comp.new(1920, 1080, CompRate.ntsc(Fps(30u32)), NS_PER_S)?
+        if i == 0 {
+            c.layers.push(Layer { span })
+        } else {
+            let kind = LayerKind.Precomp(CompId { raw: (i - 1).to_u32() })
+            c.layers.push(Layer { span, kind })
+            c.layers.push(Layer { span, kind }.positioned(1.0, 0.0))
+        }
+        comps.push(move c)
+    }
+    // 2^30 leaves; each doubling adds two pre-comp layers in the expanded tree.
+    let b = CompBudget { max_layers: 61, max_depth: 31, max_instances: 3_221_225_470, max_leaves: 1_073_741_824 }
+    let p = CompPlan.compile(move comps, CompId { raw: 30 }, b)?
+    let w = CompWalk.new(p)
+    let before = std.perf.heap_allocs()
+    p.seek(0, CompOrder.FrontToBack, mut w)?
+    let .Some(front) = p.next(mut w)? else { assert false; return }
+    assert front.instance.id.raw == 3_221_225_469 && front.world.tx == 30.0
+    p.seek(0, CompOrder.BackToFront, mut w)?
+    let .Some(back) = p.next(mut w)? else { assert false; return }
+    assert back.instance.id.raw == 30 && back.world.tx == 0.0
+    assert front.instance.comp == back.instance.comp && front.instance.layer == back.instance.layer
+    assert std.perf.heap_allocs() == before
+}
+
+test "comp tracks: repeated 120 -> held 23.976 -> continuous 59.94 instances evaluate at distinct local times" {
+    let root = CompId { raw: 0 }
+    let middle = CompId { raw: 1 }
+    let inner = CompId { raw: 2 }
+    let span = Span.new(0, NS_PER_S)
+    let comps: Vec<Comp> = []
+    let a = Comp.new(3840, 2160, CompRate.from_fps(Fps(120u32)), NS_PER_S)?
+    a.layers.push(Layer { span, kind: LayerKind.Precomp(middle), start_ns: 450_000_000 })
+    a.layers.push(Layer {
+        span, kind: LayerKind.Precomp(middle), start_ns: 650_000_000, stretch: LayerStretch { num: -1 }
+        xform: bloodshot.gpu.LayerTransform { tx: 100.0, opacity: 0.25 }
+    })
+    comps.push(move a)
+    let b = Comp.new(1920, 1080, CompRate.ntsc(Fps(24u32)), NS_PER_S)?
+    b.preserve_fps = true
+    b.layers.push(Layer {
+        span, kind: LayerKind.Precomp(inner), start_ns: -7, stretch: LayerStretch { den: 2 }
+        parent: .Some(LayerId { raw: 1 })
+    }.positioned(2.0, 3.0))
+    b.layers.push(Layer { span: Span.impulse(0), kind: LayerKind.Null, hidden: true })
+    comps.push(move b)
+    let c = Comp.new(640, 360, CompRate.ntsc(Fps(60u32)), NS_PER_S)?
+    c.layers.push(Layer {
+        span, start_ns: 500_000_000, stretch: LayerStretch { num: -1 }
+        xform: bloodshot.gpu.LayerTransform { anchor_x: 2.0, anchor_y: 4.0, opacity: 0.5 }
+    })
+    comps.push(move c)
+
+    let zero = LayerId { raw: 0 }
+    let tracks: Vec<LayerTracks> = []
+    tracks.push(LayerTracks {
+        comp: root, layer: zero
+        position: .Some(PointTrack.compile([
+            PointKey { at_ns: 0, value: ui.canvas.Pt.new(0.0, 0.0) }
+            PointKey { at_ns: NS_PER_S, value: ui.canvas.Pt.new(100.0, 0.0) }
+        ]))
+        opacity: .Some(ScalarTrack.compile([
+            ScalarKey { at_ns: 0, value: 0.0 }, ScalarKey { at_ns: NS_PER_S, value: 1.0 }
+        ]))
+    })
+    tracks.push(LayerTracks {
+        comp: middle, layer: LayerId { raw: 1 }
+        position: .Some(PointTrack.compile([
+            PointKey { at_ns: 41_708_333, value: ui.canvas.Pt.new(10.0, 1.0) }
+            PointKey { at_ns: 125_125_000, value: ui.canvas.Pt.new(30.0, 1.0) }
+        ]))
+    })
+    tracks.push(LayerTracks {
+        comp: middle, layer: zero
+        opacity: .Some(ScalarTrack.compile([
+            ScalarKey { at_ns: 41_708_333, value: 0.25 }, ScalarKey { at_ns: 125_125_000, value: 0.75 }
+        ]))
+    })
+    tracks.push(LayerTracks {
+        comp: inner, layer: zero
+        position: .Some(PointTrack.compile([
+            PointKey { at_ns: 83_416_680, value: ui.canvas.Pt.new(5.0, 6.0) }
+            PointKey { at_ns: 250_250_014, value: ui.canvas.Pt.new(9.0, 12.0) }
+        ]))
+    })
+    let p = CompPlan.compile_animated(move comps, root, CompBudget {}, move tracks)?
+    let w = CompWalk.new(p)
+    let before = std.perf.heap_allocs()
+    for pass in 0..3 {
+        let order = if pass == 1 { CompOrder.FrontToBack } else { CompOrder.BackToFront }
+        p.seek(ms(500), order, mut w)?
+        let count: u64 = 0
+        while p.next_remapped(mut w, |instance: LayerInstance, _t: u64| -> Option<i64> {
+            if pass == 2 && instance.id.raw == 0 { .Some(150_000_000) } else { .None }
+        })? is .Some(leaf) {
+            let first = if pass == 1 { count == 1 } else { count == 0 }
+            assert leaf.instance.id.raw == (if first { 2u32 } else { 6u32 })
+            let early = first && pass != 2
+            assert leaf.sample.t_ns == (if early { 83_416_680u64 } else { 250_250_014u64 })
+            assert leaf.sample.frame == (if early { 5u64 } else { 15u64 })
+            assert leaf.source_ns == 500_000_000 - leaf.sample.t_ns.to_i64()
+            let (x, y) = leaf.world.map_point(2.0, 4.0)?
+            if early {
+                assert x == 67.0 && y == 10.0 && leaf.world.opacity == 0.0625
+            } else if first {
+                assert x == 91.0 && y == 16.0 && leaf.world.opacity == 0.1875
+            } else {
+                assert x == 141.0 && y == 16.0 && leaf.world.opacity == 0.09375
+            }
+            count += 1
+        }
+        assert count == 2
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "comp tracks: preflight rejects missing targets, duplicate and empty bindings" {
+    let root = CompId { raw: 0 }
+    for i in 0..4 {
+        let comps: Vec<Comp> = []
+        let c = Comp.new(16, 16, CompRate.from_fps(Fps(30u32)), 0)?
+        c.layers.push(Layer { span: Span.impulse(0), hidden: true })
+        comps.push(move c)
+        let comp = if i == 0 { CompId { raw: std.u32.MAX } } else { root }
+        let layer = LayerId { raw: if i == 1 { 1u32 } else { 0u32 } }
+        let tracks: Vec<LayerTracks> = []
+        if i != 3 {
+            tracks.push(LayerTracks {
+                comp, layer, opacity: .Some(ScalarTrack.compile([ScalarKey { at_ns: 0, value: 0.5 }]))
+            })
+        }
+        if i == 2 {
+            tracks.push(LayerTracks {
+                comp, layer, rotation: .Some(ScalarTrack.compile([ScalarKey { at_ns: 0, value: 45.0 }]))
+            })
+        }
+        if i == 3 { tracks.push(LayerTracks { comp, layer }) }
+        assert try { let _ = CompPlan.compile_animated(move comps, root, CompBudget {}, move tracks)?; false } catch {
+            CompError.MissingComp { id } => i == 0 && id == comp
+            CompError.MissingLayer { comp: a, layer: b } => i == 1 && a == comp && b == layer
+            CompError.DuplicateBinding { comp: a, layer: b } => i == 2 && a == comp && b == layer
+            CompError.EmptyBinding { comp: a, layer: b } => i == 3 && a == comp && b == layer
+            _ => ?
+        }
+    }
+}

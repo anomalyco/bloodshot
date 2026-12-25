@@ -1,0 +1,624 @@
+/// Sparse audio landmarks on the project's absolute, half-open frame clock.
+///
+/// Performs FFmpeg-decoded PCM analysis, attack selection, silence spans,
+/// tempo/confidence estimation, and canonical JSON ordering and rounding.
+namespace bloodshot
+priv const PROJ_LM_MAX_SECONDS: i64 = 300
+priv const PROJ_LM_BLOCKS: i64 = 200
+@derive(Copy)
+pub struct ProjLmCand { pub sample: i64, pub strength: f64 }
+@derive(Copy)
+pub struct ProjLmAttack { pub t: i64, pub strength: f64 }
+@derive(Copy)
+pub struct ProjLmQuiet { pub a: i64, pub b: i64 }
+pub struct ProjLmMeasure {
+    pub candidates: Vec<ProjLmCand>
+    pub peak: i64
+    pub peak_at: i64
+    pub rms: f64
+    pub quiet: Vec<ProjLmQuiet>
+}
+priv fn proj_lm_rmul(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_mul(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+priv fn proj_lm_rdiv(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_div(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+priv fn proj_lm_radd(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_add(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+priv fn proj_lm_rnew(n: i64, d: i64) -> Rational fails { ProjError } {
+    try { rat_new(n, d)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+priv fn proj_lm_is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 }
+priv fn proj_lm_py_strip(s: str) -> str {
+    let a = 0u64; let b = s.len()
+    while a < b && proj_lm_is_ws(s.byte(a)) { a += 1u64 }
+    while b > a && proj_lm_is_ws(s.byte(b - 1u64)) { b -= 1u64 }
+    s[a..b].clone()
+}
+// FFmpeg PCM decode and RIFF/WAVE parse.
+priv fn proj_lm_decode(path: str, begin: i64, finish: i64) -> (Vec<u16>, i64, i64)
+    needs { std.sys.Process } fails { ProjError } {
+    let filters =
+        "atrim=start=${begin}:end=${finish},asetpts=PTS-${begin}/TB,aresample=async=1:first_pts=0,aformat=sample_rates=48000|44100|32000|24000|22050|16000|12000|11025|8000:channel_layouts=mono|stereo,atrim=duration=${finish - begin}"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin", "-v", "error", "-xerror", "-copyts", "-start_at_zero",
+        "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:a:0",
+        "-af", filters, "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"]
+    cmd.timeout_ns = 60_000_000_000u64
+    let ran = try { std.sys.run_bytes(cmd, 134_217_728u64)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { fail proj_failed("[Errno 2] No such file or directory: 'ffmpeg'") }
+            fail proj_failed("cannot run ffmpeg")
+        }
+    }
+    if ran.timed_out { fail proj_failed("ffmpeg audio decode failed: timed out") }
+    let ok = ran.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok {
+        let raw = std.text.from_utf8_lossy(ran.stderr.view_of())
+        let trimmed = proj_lm_py_strip(raw)
+        let detail = if trimmed.len() > 1000u64 { trimmed[trimmed.len() - 1000u64..trimmed.len()].clone() } else { trimmed }
+        fail proj_failed("ffmpeg audio decode failed: $detail")
+    }
+    let d = ran.stdout.view_of(); let n = d.len()
+    if n < 12u64 || !proj_tag_eq(d, 0u64, "RIFF") || !proj_tag_eq(d, 8u64, "WAVE") {
+        fail proj_failed("ffmpeg returned invalid PCM audio")
+    }
+    let fmt_ok = false; let has_data = false
+    let channels = 0i64; let hz = 0i64
+    let data_off = 0u64; let data_size = 0u64; let pos = 12u64
+    while pos + 8u64 <= n {
+        let size = proj_le_u32(d, pos + 4u64).to_u64(); let payload = pos + 8u64
+        if proj_tag_eq(d, pos, "fmt ") {
+            if size < 16u64 || payload + 16u64 > n { fail proj_failed("ffmpeg returned invalid PCM audio") }
+            let format = proj_le_u16(d, payload)
+            channels = proj_le_u16(d, payload + 2u64).to_i64()
+            hz = proj_le_u32(d, payload + 4u64).to_u64().to_i64()
+            let bits = proj_le_u16(d, payload + 14u64).to_i64()
+            if format != 1u16 || channels < 1 || hz < 1 || bits != 16 {
+                fail proj_failed("ffmpeg returned invalid PCM audio")
+            }
+            fmt_ok = true
+        } else if proj_tag_eq(d, pos, "data") {
+            data_off = payload
+            data_size = size
+            has_data = true
+            break
+        }
+        let next = payload + size + (size & 1u64)
+        if next <= pos || next > n { break }
+        pos = next
+    }
+    if !fmt_ok || !has_data { fail proj_failed("ffmpeg returned invalid PCM audio") }
+    let avail = if data_off <= n { n - data_off } else { 0u64 }
+    let data_len = if data_size < avail { data_size } else { avail }
+    let req_frames = finish - begin
+    let req_bytes = if req_frames <= 0i64 { 0u64 } else { req_frames.to_u64() * hz.to_u64() * channels.to_u64() * 2u64 }
+    let take = if data_len < req_bytes { data_len } else { req_bytes }
+    let nsamples = take / 2u64
+    let pcm = Vec.with_capacity<u16>(nsamples)
+    let j = 0u64
+    while j < nsamples { pcm.push(proj_le_u16(d, data_off + j * 2u64)); j += 1u64 }
+    (pcm, hz, channels)
+}
+priv fn proj_lm_samp(pcm: [u16], idx: u64) -> i64 {
+    let u = pcm[idx].to_i64()
+    if u >= 32768i64 { u - 65536i64 } else { u }
+}
+// Exact decimal rounding to `nd` places (ties to even on the exact binary value).
+priv fn proj_lm_pow5(nd: u8) -> u64 {
+    let p = 1u64; let i = 0u8
+    while i < nd { p *= 5u64; i += 1u8 }
+    p
+}
+priv fn proj_lm_pow10(nd: u8) -> f64 {
+    let p = 1.0f64; let i = 0u8
+    while i < nd { p *= 10.0f64; i += 1u8 }
+    p
+}
+priv fn proj_lm_wide_bit(w: std.u64.Wide, pos: u64) -> bool {
+    if pos < 64u64 { return ((w.lo >> pos) & 1u64) != 0u64 }
+    if pos < 128u64 { return ((w.hi >> (pos - 64u64)) & 1u64) != 0u64 }
+    false
+}
+priv fn proj_lm_wide_shl(w: std.u64.Wide, s: u64) -> std.u64.Wide {
+    if s == 0u64 { return w }
+    if s < 64u64 { return std.u64.Wide { hi: (w.hi << s) | (w.lo >> (64u64 - s)), lo: w.lo << s } }
+    if s < 128u64 { return std.u64.Wide { hi: w.lo << (s - 64u64), lo: 0u64 } }
+    std.u64.Wide { hi: 0u64, lo: 0u64 }
+}
+priv fn proj_lm_wide_shr(w: std.u64.Wide, d: u64) -> std.u64.Wide {
+    if d == 0u64 { return w }
+    if d < 64u64 { return std.u64.Wide { hi: w.hi >> d, lo: (w.lo >> d) | (w.hi << (64u64 - d)) } }
+    if d < 128u64 { return std.u64.Wide { hi: 0u64, lo: w.hi >> (d - 64u64) } }
+    std.u64.Wide { hi: 0u64, lo: 0u64 }
+}
+priv fn proj_lm_wide_any_below(w: std.u64.Wide, limit: u64) -> bool {
+    if limit == 0u64 { return false }
+    if limit <= 64u64 {
+        if limit == 64u64 { return w.lo != 0u64 }
+        return (w.lo & ((1u64 << limit) - 1u64)) != 0u64
+    }
+    if limit < 128u64 {
+        if w.lo != 0u64 { return true }
+        return (w.hi & ((1u64 << (limit - 64u64)) - 1u64)) != 0u64
+    }
+    w.lo != 0u64 || w.hi != 0u64
+}
+priv fn proj_lm_round_nd(x: f64, nd: u8) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let bits = std.f64.to_bits(x)
+    let neg = (bits >> 63u64) != 0u64
+    let mag = bits & 0x7fff_ffff_ffff_ffffu64
+    if mag == 0u64 { return x }
+    let exp_raw = ((mag >> 52u64) & 0x7ffu64).to_i64()
+    let frac = mag & 0x000f_ffff_ffff_ffffu64
+    let m = if exp_raw == 0i64 { frac } else { frac | 0x0010_0000_0000_0000u64 }
+    let e = if exp_raw == 0i64 { -1074i64 } else { exp_raw - 1075i64 }
+    let prod = std.u64.mul_wide(m, proj_lm_pow5(nd))
+    let s = e + nd.to_i64()
+    let q = 0u64
+    if s >= 0i64 {
+        q = proj_lm_wide_shl(prod, s.to_u64()).lo
+    } else {
+        let d = (-s).to_u64()
+        let qw = proj_lm_wide_shr(prod, d)
+        let half = proj_lm_wide_bit(prod, d - 1u64)
+        let lower = proj_lm_wide_any_below(prod, d - 1u64)
+        let odd = (qw.lo & 1u64) != 0u64
+        q = qw.lo
+        if half && (lower || odd) { q += 1u64 }
+    }
+    let val = q.to_f64() / proj_lm_pow10(nd)
+    if neg { -val } else { val }
+}
+// Short-time block measurement.
+@derive(Copy)
+priv struct ProjLmMeasureSpec { hz: i64, channels: i64, begin: i64, first: i64, last: i64, gate: f64 }
+
+priv fn proj_lm_measure(pcm: [u16], spec: ProjLmMeasureSpec) -> ProjLmMeasure {
+    let hz = spec.hz; let channels = spec.channels
+    let begin = spec.begin; let first = spec.first
+    let last = spec.last; let gate = spec.gate
+    let levels: Vec<f64> = []; let candidates: Vec<ProjLmCand> = []; let quiet: Vec<ProjLmQuiet> = []
+    let power = 0i64
+    let peak = 0i64
+    let peak_at = 0i64
+    let quiet_at = first
+    let total = pcm.len().to_i64()
+    let denom_blocks = hz * channels
+    let blocks = if total <= 0i64 { 0i64 } else { (total * PROJ_LM_BLOCKS + denom_blocks - 1i64) / denom_blocks }
+    let i = 0i64
+    while i < blocks {
+        let a = i * hz / PROJ_LM_BLOCKS
+        let b = (i + 1i64) * hz / PROJ_LM_BLOCKS
+        let block_start = a * channels
+        let block_end = b * channels
+        let start_idx = if block_start > total { total } else { block_start }
+        let end_idx = if block_end > total { total } else { block_end }
+        let len_block = end_idx - start_idx
+        let pos = begin * hz + a
+        let top = 0i64; let energy = 0i64; let k = 0i64
+        while k < len_block {
+            let v = proj_lm_samp(pcm, (start_idx + k).to_u64())
+            let av = if v < 0i64 { -v } else { v }
+            if av > top { top = av }
+            energy += v * v
+            k += 1i64
+        }
+        let level = std.f64.sqrt(energy.to_f64() / len_block.to_f64()) + 0.25f64 * top.to_f64()
+        if top.to_f64() > gate && (begin == 0i64 || i >= 16i64) {
+            let recent = 0.0f64
+            if levels.len() > 0u64 {
+                let r0 = if levels.len() > 3u64 { levels.len() - 3u64 } else { 0u64 }
+                recent = levels[r0]; let rj = r0 + 1u64
+                while rj < levels.len() {
+                    if levels[rj] > recent { recent = levels[rj] }
+                    rj += 1u64
+                }
+            }
+            let sum16 = 0.0f64
+            let b0 = if levels.len() > 16u64 { levels.len() - 16u64 } else { 0u64 }
+            let bj = b0
+            while bj < levels.len() { sum16 += levels[bj]; bj += 1u64 }
+            let background = sum16 / 16.0f64
+            let r13 = 1.3f64 * recent; let b2 = 2.0f64 * background
+            let base = if r13 > b2 { r13 } else { b2 }
+            let strength = level - base
+            let l03 = 0.3f64 * level
+            let threshold = if gate > l03 { gate } else { l03 }
+            if strength > threshold {
+                let edge = 0i64; let ek = 0i64
+                while ek < len_block {
+                    let v = proj_lm_samp(pcm, (start_idx + ek).to_u64())
+                    let av = if v < 0i64 { -v } else { v }
+                    if 2i64 * av >= top { edge = ek; break }
+                    ek += 1i64
+                }
+                candidates.push(ProjLmCand { sample: pos + edge / channels, strength: strength })
+            }
+        }
+        levels.push(level)
+        let block_frames = len_block / channels
+        let left = if first > pos { first } else { pos }
+        let right_pos = pos + block_frames
+        let right = if last < right_pos { last } else { right_pos }
+        if left < right {
+            let use_start = start_idx; let use_end = end_idx
+            let use_top = top; let use_energy = energy; let use_len = len_block
+            if left != pos || right != right_pos {
+                use_start = start_idx + (left - pos) * channels
+                use_end = start_idx + (right - pos) * channels
+                use_len = use_end - use_start
+                use_top = 0i64; use_energy = 0i64
+                let uk = 0i64
+                while uk < use_len {
+                    let v = proj_lm_samp(pcm, (use_start + uk).to_u64())
+                    let av = if v < 0i64 { -v } else { v }
+                    if av > use_top { use_top = av }
+                    use_energy += v * v
+                    uk += 1i64
+                }
+            }
+            power += use_energy
+            if use_top > peak {
+                peak = use_top
+                let fk = 0i64
+                while fk < use_len {
+                    let v = proj_lm_samp(pcm, (use_start + fk).to_u64())
+                    let av = if v < 0i64 { -v } else { v }
+                    if av == use_top { break }
+                    fk += 1i64
+                }
+                peak_at = left + fk / channels
+            }
+            if use_top.to_f64() > gate {
+                let lo = 0i64
+                while lo + 1i64 < use_len {
+                    let v = proj_lm_samp(pcm, (use_start + lo).to_u64())
+                    let av = if v < 0i64 { -v } else { v }
+                    if av.to_f64() <= gate { lo += 1i64 } else { break }
+                }
+                let hi = use_len - 1i64
+                while hi > 0i64 {
+                    let v = proj_lm_samp(pcm, (use_start + hi).to_u64())
+                    let av = if v < 0i64 { -v } else { v }
+                    if av.to_f64() <= gate { hi -= 1i64 } else { break }
+                }
+                let left_edge = left + lo / channels
+                if left_edge > quiet_at { quiet.push(ProjLmQuiet { a: quiet_at, b: left_edge }) }
+                quiet_at = left + hi / channels + 1i64
+            }
+        }
+        i += 1i64
+    }
+    if quiet_at < last { quiet.push(ProjLmQuiet { a: quiet_at, b: last }) }
+    let rms = std.f64.sqrt(power.to_f64() / ((last - first) * channels).to_f64())
+    ProjLmMeasure { candidates: candidates, peak: peak, peak_at: peak_at, rms: rms, quiet: quiet }
+}
+// Collapse attack flurries onto their strongest hit.
+priv fn proj_lm_attacks(mut cands: Vec<ProjLmCand>, first: i64, last: i64, gap: i64) -> Vec<ProjLmAttack> {
+    cands.sort_by(|a: ProjLmCand, b: ProjLmCand| -> Ordering {
+        if a.strength > b.strength { Ordering.Less } else if a.strength < b.strength { Ordering.Greater } else { Ordering.Equal }
+    })
+    let selected: Vec<ProjLmAttack> = []
+    let index = Map.new<i64, u64>()
+    for ci in 0..cands.len() {
+        let c = cands[ci]
+        let k = c.sample / gap
+        let blocked = false
+        let dj = 0i64
+        while dj < 3i64 {
+            let j = k - 1i64 + dj
+            if index.lookup(j) is .Some(pos) {
+                let d = c.sample - selected[pos].t
+                let ad = if d < 0i64 { -d } else { d }
+                if ad < gap { blocked = true }
+            }
+            dj += 1i64
+        }
+        if !blocked {
+            index.insert(k, selected.len())
+            selected.push(ProjLmAttack { t: c.sample, strength: c.strength })
+        }
+    }
+    selected.sort_by(|a: ProjLmAttack, b: ProjLmAttack| -> Ordering {
+        if a.t < b.t { Ordering.Less } else if a.t > b.t { Ordering.Greater } else { Ordering.Equal }
+    })
+    let out: Vec<ProjLmAttack> = []
+    for i in 0..selected.len() {
+        let at = selected[i]
+        if first <= at.t && at.t < last { out.push(at) }
+    }
+    out
+}
+priv fn proj_lm_py_mod_pos(x: f64, y: f64) -> f64 {
+    let q = std.f64.trunc(x / y); let r = x - q * y
+    if r < 0.0f64 { r + y } else if r >= y { r - y } else { r }
+}
+priv fn proj_lm_py_remainder(x: f64, y: f64) -> f64 {
+    let q = std.f64.round_ties_even(x / y); x - q * y
+}
+priv fn proj_lm_unknown_tempo() -> PJson {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "bpm", PJson.Null)
+    pjson_obj_push(mut e, "confidence", PJson.Float(0.0))
+    PJson.Obj(move e)
+}
+priv fn proj_lm_vote_get(votes: [i64], counts: [i64], key: i64) -> i64 {
+    for i in 0..votes.len() { if votes[i] == key { return counts[i] } }
+    0i64
+}
+priv fn proj_lm_tempo(attacks: [ProjLmAttack], hz: i64) -> (PJson, Vec<i64>) {
+    let times: Vec<i64> = []
+    for i in 0..attacks.len() { times.push(attacks[i].t) }
+    if times.len() < 2u64 { return (proj_lm_unknown_tempo(), []) }
+    let hz_f = hz.to_f64()
+    let lo = 60.0f64 * hz_f / 200.0f64
+    let hi = 60.0f64 * hz_f / 60.0f64
+    let gaps: Vec<i64> = []
+    for i in 0..(times.len() - 1u64) {
+        let g = times[i + 1u64] - times[i]; let gf = g.to_f64()
+        if lo <= gf && gf <= hi { gaps.push(g) }
+    }
+    if gaps.len() < 3u64 { return (proj_lm_unknown_tempo(), []) }
+    let votes: Vec<i64> = []; let counts: Vec<i64> = []
+    for gi in 0..gaps.len() {
+        let key = proj_round_even_f64((gaps[gi] * 200i64).to_f64() / hz_f).to_i64()
+        let found = false; let vi = 0u64
+        while vi < votes.len() {
+            if votes[vi] == key { counts[vi] += 1i64; found = true; break }
+            vi += 1u64
+        }
+        if !found { votes.push(key); counts.push(1i64) }
+    }
+    let best = votes[0]; let best_score = -1i64
+    for vi in 0..votes.len() {
+        let k = votes[vi]
+        let score = proj_lm_vote_get(votes.view_of(), counts.view_of(), k - 3i64)
+            + proj_lm_vote_get(votes.view_of(), counts.view_of(), k - 2i64)
+            + proj_lm_vote_get(votes.view_of(), counts.view_of(), k - 1i64)
+            + proj_lm_vote_get(votes.view_of(), counts.view_of(), k)
+            + proj_lm_vote_get(votes.view_of(), counts.view_of(), k + 1i64)
+            + proj_lm_vote_get(votes.view_of(), counts.view_of(), k + 2i64)
+            + proj_lm_vote_get(votes.view_of(), counts.view_of(), k + 3i64)
+        if score > best_score { best_score = score; best = k }
+    }
+    let group: Vec<i64> = []; let best_f = best.to_f64()
+    for gi in 0..gaps.len() {
+        let scaled = (gaps[gi] * 200i64).to_f64() / hz_f
+        if std.f64.abs(scaled - best_f) <= 3.5f64 { group.push(gaps[gi]) }
+    }
+    if group.len() < 3u64 { return (proj_lm_unknown_tempo(), []) }
+    group.sort()
+    let glen = group.len()
+    let period = if glen % 2u64 == 1u64 {
+        group[glen / 2u64].to_f64()
+    } else {
+        (group[glen / 2u64 - 1u64] + group[glen / 2u64]).to_f64() / 2.0f64
+    }
+    let t0 = times[0]; let sum_sin = 0.0f64; let sum_cos = 0.0f64
+    for ti in 0..times.len() {
+        let diff = (times[ti] - t0).to_f64()
+        let rem = proj_lm_py_mod_pos(diff, period)
+        let angle = std.f64.TAU * rem / period
+        sum_sin += std.f64.sin(angle)
+        sum_cos += std.f64.cos(angle)
+    }
+    let phase = std.f64.atan2(sum_sin, sum_cos)
+    let anchor = t0.to_f64() + (period * phase) / std.f64.TAU
+    let aligned: Vec<i64> = []; let align_limit = 0.05f64 * period
+    for ti in 0..times.len() {
+        let r = proj_lm_py_remainder(times[ti].to_f64() - anchor, period)
+        if std.f64.abs(r) <= align_limit { aligned.push(times[ti]) }
+    }
+    let steps = proj_round_even_f64((times[times.len() - 1u64] - t0).to_f64() / period).to_i64() + 1i64
+    let gden = if times.len() > 5u64 { (times.len() - 1u64).to_f64() } else { 4.0f64 }
+    let c1 = group.len().to_f64() / gden
+    let step_f = steps.to_f64(); let time_f = times.len().to_f64()
+    let sden = if step_f > time_f { step_f } else { time_f }
+    let c2 = aligned.len().to_f64() / sden
+    let confidence = if c1 < c2 { c1 } else { c2 }
+    let bpm = proj_lm_round_nd(60.0f64 * hz_f / period, 3u8)
+    let conf_r = proj_lm_round_nd(confidence, 3u8)
+    let te: Vec<PJsonEntry> = []
+    pjson_obj_push(mut te, "bpm", PJson.Float(bpm))
+    pjson_obj_push(mut te, "confidence", PJson.Float(conf_r))
+    let tempo = PJson.Obj(move te)
+    if confidence < 0.8f64 || aligned.len() < 5u64 { return (tempo, []) }
+    (tempo, aligned)
+}
+priv fn proj_lm_point_push(mut entries: Vec<PJsonEntry>, sample: i64, rate: Rational, hz: i64, end: i64) fails { ProjError } {
+    let scaled = proj_lm_rdiv(proj_lm_rmul(rat_from_i64(sample), rate)?, rat_from_i64(hz))?
+    let frame_raw = rat_floor(proj_lm_radd(scaled, Rational { num: 1, den: 2 })?)
+    let cap = end - 1i64
+    let frame = if frame_raw > cap { cap } else { frame_raw }
+    pjson_obj_push(mut entries, "frame", PJson.Int(frame))
+    pjson_obj_push(mut entries, "seconds", PJson.Float(rat_to_f64(proj_lm_rdiv(rat_from_i64(frame), rate)?)))
+}
+priv fn proj_lm_point(sample: i64, rate: Rational, hz: i64, end: i64) -> PJson fails { ProjError } {
+    let e: Vec<PJsonEntry> = []; proj_lm_point_push(mut e, sample, rate, hz, end)?; PJson.Obj(move e)
+}
+priv fn proj_lm_db(value: f64, truthy: bool) -> PJson {
+    if !truthy { return PJson.Null }
+    PJson.Float(proj_lm_round_nd(20.0f64 * std.f64.log10(value / 32768.0f64), 2u8))
+}
+priv fn proj_lm_clock(rate_s: str) -> PJson {
+    let e: Vec<PJsonEntry> = []; pjson_obj_push(mut e, "rate", PJson.Str(rate_s.clone())); PJson.Obj(move e)
+}
+priv fn proj_lm_analyze(
+    path: str, rate: Rational, start: i64, end: i64, silence_dbfs: f64, min_silence_ms: i64, min_gap_ms: i64,
+    limit: i64
+) -> Vec<PJsonEntry>
+    needs { std.sys.Process } fails { ProjError } {
+    let gap_r = proj_lm_rnew(min_gap_ms, 1000i64)?
+    let two_r = proj_lm_rdiv(rat_from_i64(2), rate)?
+    let spacing = if rat_gt(gap_r, two_r) || rat_eq(gap_r, two_r) { gap_r } else { two_r }
+    let context = rat_ceil(proj_lm_radd(spacing, proj_lm_rnew(80i64, 1000i64)?)?)
+    let begin_raw = rat_floor(proj_lm_rdiv(rat_from_i64(start), rate)?) - context
+    let begin = if begin_raw > 0i64 { begin_raw } else { 0i64 }
+    let finish = rat_ceil(proj_lm_rdiv(rat_from_i64(end), rate)?) + context
+    let (pcm, hz, channels) = proj_lm_decode(path, begin, finish)?
+    let first = rat_round(proj_lm_rdiv(proj_lm_rmul(rat_from_i64(start), rat_from_i64(hz))?, rate)?)
+    let last = rat_round(proj_lm_rdiv(proj_lm_rmul(rat_from_i64(end), rat_from_i64(hz))?, rate)?)
+    let gate = 32768.0f64 * std.f64.pow(10.0f64, silence_dbfs / 20.0f64)
+    let mspec = ProjLmMeasureSpec { hz: hz, channels: channels, begin: begin, first: first, last: last, gate: gate }
+    let meas = proj_lm_measure(pcm.view_of(), mspec)
+    let peak = meas.peak; let peak_at = meas.peak_at; let rms = meas.rms
+    let quiet = move meas.quiet; let candidates = move meas.candidates
+    let gap_samples = rat_ceil(proj_lm_rmul(spacing, rat_from_i64(hz))?)
+    let attacks = proj_lm_attacks(mut candidates, first, last, gap_samples)
+    let (tempo, beats) = proj_lm_tempo(attacks.view_of(), hz)
+    let strongest_order: Vec<u64> = []
+    for i in 0..attacks.len() { strongest_order.push(i) }
+    strongest_order.sort_by(|a: u64, b: u64| -> Ordering {
+        let sa = attacks[a].strength; let sb = attacks[b].strength
+        if sa > sb { Ordering.Less } else if sa < sb { Ordering.Greater } else { Ordering.Equal }
+    })
+    let limit_u = limit.to_u64()
+    let take = if attacks.len() < limit_u { attacks.len() } else { limit_u }
+    let best_strength = if take > 0u64 { attacks[strongest_order[0]].strength } else { 1.0f64 }
+    let chosen: Vec<u64> = []
+    for ci in 0..take { chosen.push(strongest_order[ci]) }
+    chosen.sort_by(|a: u64, b: u64| -> Ordering {
+        let ta = attacks[a].t; let tb = attacks[b].t
+        if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else { Ordering.Equal }
+    })
+    let beat_set = Set.new<i64>()
+    for i in 0..beats.len() { let _ = beat_set.insert(beats[i]) }
+    let cuts: Vec<PJson> = []
+    for ci in 0..chosen.len() {
+        let at = attacks[chosen[ci]]; let ce: Vec<PJsonEntry> = []
+        proj_lm_point_push(mut ce, at.t, rate, hz, end)?
+        if beat_set.contains(at.t) {
+            pjson_obj_push(mut ce, "kind", PJson.Str("beat"))
+        } else {
+            pjson_obj_push(mut ce, "kind", PJson.Str("onset"))
+        }
+        pjson_obj_push(mut ce, "strength", PJson.Float(proj_lm_round_nd(at.strength / best_strength, 3u8)))
+        cuts.push(PJson.Obj(move ce))
+    }
+    let silences: Vec<PJson> = []; let sil_total = 0i64
+    for qi in 0..quiet.len() {
+        let q = quiet[qi]
+        if (q.b - q.a) * 1000i64 < min_silence_ms * hz { continue }
+        let left = if q.a == first { start } else {
+            rat_ceil(proj_lm_rdiv(proj_lm_rmul(rat_from_i64(q.a), rate)?, rat_from_i64(hz))?)
+        }
+        let right = if q.b == last { end } else {
+            rat_floor(proj_lm_rdiv(proj_lm_rmul(rat_from_i64(q.b), rate)?, rat_from_i64(hz))?)
+        }
+        if left < right {
+            sil_total += 1i64
+            if sil_total <= limit {
+                let se: Vec<PJsonEntry> = []
+                pjson_obj_push(mut se, "start", PJson.Int(left))
+                pjson_obj_push(mut se, "end", PJson.Int(right))
+                pjson_obj_push(mut se, "start_seconds", PJson.Float(rat_to_f64(proj_lm_rdiv(rat_from_i64(left), rate)?)))
+                pjson_obj_push(mut se, "end_seconds", PJson.Float(rat_to_f64(proj_lm_rdiv(rat_from_i64(right), rate)?)))
+                silences.push(PJson.Obj(move se))
+            }
+        }
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "input", PJson.Str(path.clone()))
+    pjson_obj_push(mut out, "rate", PJson.Str(rat_to_str(rate)))
+    pjson_obj_push(mut out, "start", PJson.Int(start))
+    pjson_obj_push(mut out, "end", PJson.Int(end))
+    pjson_obj_push(mut out, "sample_rate", PJson.Int(hz))
+    pjson_obj_push(mut out, "peak", PJson.Float(proj_lm_round_nd(peak.to_f64() / 32768.0f64, 8u8)))
+    pjson_obj_push(mut out, "rms", PJson.Float(proj_lm_round_nd(rms / 32768.0f64, 8u8)))
+    pjson_obj_push(mut out, "peak_dbfs", proj_lm_db(peak.to_f64(), peak != 0i64))
+    pjson_obj_push(mut out, "rms_dbfs", proj_lm_db(rms, rms != 0.0f64))
+    if peak != 0i64 {
+        pjson_obj_push(mut out, "peak_at", proj_lm_point(peak_at, rate, hz, end)?)
+    } else {
+        pjson_obj_push(mut out, "peak_at", PJson.Null)
+    }
+    pjson_obj_push(mut out, "cuts", PJson.Arr(move cuts))
+    pjson_obj_push(mut out, "silences", PJson.Arr(move silences))
+    pjson_obj_push(mut out, "tempo", move tempo)
+    if beats.len() > 0u64 {
+        let bg: Vec<PJson> = []
+        let bi = 0u64
+        while bi < beats.len() {
+            if bi < limit_u { bg.push(proj_lm_point(beats[bi], rate, hz, end)?) }
+            bi += 1u64
+        }
+        pjson_obj_push(mut out, "beat_grid", PJson.Arr(move bg))
+    }
+    if attacks.len() > limit_u || sil_total > limit {
+        let tr: Vec<PJsonEntry> = []
+        pjson_obj_push(mut tr, "cuts", PJson.Int(attacks.len().to_i64() - take.to_i64()))
+        let sil_extra = sil_total - limit
+        pjson_obj_push(mut tr, "silences", PJson.Int(if sil_extra > 0i64 { sil_extra } else { 0i64 }))
+        let beat_extra = beats.len().to_i64() - limit
+        pjson_obj_push(mut tr, "beats", PJson.Int(if beat_extra > 0i64 { beat_extra } else { 0i64 }))
+        pjson_obj_push(mut out, "truncated", PJson.Obj(move tr))
+    }
+    out
+}
+priv fn proj_dispatch_landmarks(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let pos: Vec<str> = []
+    let rate_s = "60"; let start_s = "0"; let end_s: Option<str> = .None
+    let silence_dbfs = -48.0f64
+    let min_silence_ms = 250i64
+    let min_gap_ms = 200i64
+    let limit = 128i64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64; continue
+        } else if a == "--rate" || a.starts_with("--rate=") {
+            rate_s = proj_take_flag_val(args, mut i, "--rate")?
+        } else if a == "--from" || a.starts_with("--from=") {
+            start_s = proj_take_flag_val(args, mut i, "--from")?
+        } else if a == "--to" || a.starts_with("--to=") {
+            end_s = .Some(proj_take_flag_val(args, mut i, "--to")?)
+        } else if a == "--silence-dbfs" || a.starts_with("--silence-dbfs=") {
+            let v = proj_take_flag_val(args, mut i, "--silence-dbfs")?
+            silence_dbfs = proj_ak_parse_f64_arg(v, "--silence-dbfs")?
+        } else if a == "--min-silence-ms" || a.starts_with("--min-silence-ms=") {
+            let v = proj_take_flag_val(args, mut i, "--min-silence-ms")?
+            min_silence_ms = proj_parse_i64_arg(v, "--min-silence-ms")?
+        } else if a == "--min-gap-ms" || a.starts_with("--min-gap-ms=") {
+            let v = proj_take_flag_val(args, mut i, "--min-gap-ms")?
+            min_gap_ms = proj_parse_i64_arg(v, "--min-gap-ms")?
+        } else if a == "--limit" || a.starts_with("--limit=") {
+            let v = proj_take_flag_val(args, mut i, "--limit")?
+            limit = proj_parse_i64_arg(v, "--limit")?
+        } else if a.starts_with("-") {
+            fail proj_delegate("flag $a")
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1u64
+    }
+    if pos.len() != 1u64 { fail proj_delegate("landmarks input") }
+    let resolved = std.sys.Fs.resolve(pos[0]) ?? std.path.normalize(pos[0])
+    let src = proj_probe_file_media(resolved, resolved)?
+    let src_path = src.path.clone()
+    let has_audio = src.audio
+    proj_require(has_audio, "input", "choose a source with audio")?
+    let rate = proj_rate_of(proj_lm_clock(rate_s))?
+    let total = proj_full_frames(src, rate)?
+    let start = proj_frame_at(start_s, proj_lm_clock(rate_s))?
+    let end = total
+    if end_s is .Some(es) {
+        if es.len() > 0u64 { end = proj_frame_at(es, proj_lm_clock(rate_s))? }
+    }
+    proj_require(start >= 0i64 && start < end && end <= total, "range",
+                 "expected a nonempty range within [0,${total})")?
+    let max_len = proj_lm_rmul(rate, rat_from_i64(PROJ_LM_MAX_SECONDS))?
+    proj_require(rat_le(rat_from_i64(end - start), max_len), "range",
+                 "use --from and --to to analyze at most $PROJ_LM_MAX_SECONDS seconds at a time")?
+    proj_require(silence_dbfs >= -90.0f64 && silence_dbfs <= -12.0f64, "silence_dbfs", "expected -90..-12")?
+    proj_require(min_silence_ms >= 50i64 && min_silence_ms <= 10000i64, "min_silence_ms", "expected 50..10000")?
+    proj_require(min_gap_ms >= 80i64 && min_gap_ms <= 5000i64, "min_gap_ms", "expected 80..5000")?
+    proj_require(limit >= 1i64 && limit <= 512i64, "limit", "expected 1..512")?
+    let entries = proj_lm_analyze(src_path, rate, start, end, silence_dbfs, min_silence_ms, min_gap_ms, limit)?
+    proj_json_encode(proj_wrap_ok(entries))?
+}

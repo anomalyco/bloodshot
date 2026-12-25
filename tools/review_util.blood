@@ -1,0 +1,442 @@
+/// Shared types, paths, exact rationals, JSON formatting, processes and labels for `tools.review`.
+namespace tools.review
+
+priv const SHEET_GAP: u64 = 4
+priv const SHEET_BAR: u64 = 40
+priv const PNG_HDR: [u8; 16] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+
+priv struct Fail { code: u8, raw: bool, msg: str }
+priv fn err(m: str) -> Fail { Fail { code: 1, raw: false, msg: m.clone() } }
+priv fn err_raw(m: str) -> Fail { Fail { code: 1, raw: true, msg: m.clone() } }
+priv fn err_cli(m: str) -> Fail { Fail { code: 2, raw: true, msg: m.clone() } }
+
+@derive(Copy, Eq)
+priv struct Rect { x: u64, y: u64, w: u64, h: u64 }
+@derive(Copy, Eq)
+priv struct Sig { dev: u64, ino: u64, ino_hi: u64, len: u64, mtime: i64, ctime: i64 }
+@derive(Copy)
+priv struct Changed { count: u64, pct: f64, bbox: Option<[u64; 4]> }
+@derive(Eq)
+priv struct Rat { n: std.bigint.BigInt, d: std.bigint.BigInt }
+priv struct FrameRec { index: u64, time_s: f64, end_s: f64, peak: Option<f64>, tile: Option<Rect> }
+priv struct Window { rgb: Vec<u8>, frames: Vec<Option<FrameRec>> }
+priv struct InputInfo { pix_fmt: str, has_alpha: bool, bit_depth: u64 }
+priv struct Project {
+    path: str, rev: str, frames: u64, rate: str, w: u64, h: u64, markers: std.json.Value, doc: std.json.Value,
+    sources: std.json.Value, deps: Vec<str>
+}
+priv struct Cfr { count: u64, origin: i64, step: i64, tick: Rat }
+priv struct Stamp { path: str, sig: Option<Sig> }
+priv enum Pos { Frame { n: u64 }, Marker { name: str }, Time { raw: str } }
+
+// ── Paths, files and parsing ───────────────────────────────────────────────────────────────────
+
+priv fn sub(s: str, a: u64, b: u64) -> str { std.text.from_utf8_slice(s[a..b]) ?? "" }
+priv fn find_opt(s: str, n: str) -> Option<u64> { try { .Some(std.text.find(s, n)?) } catch { NotFound => .None } }
+priv fn rfind_opt(s: str, n: str) -> Option<u64> { try { .Some(std.text.rfind(s, n)?) } catch { NotFound => .None } }
+priv fn push_all(mut dst: Vec<str>, src: [str]) { for x in src { dst.push(x.clone()) } }
+
+priv fn parse_u64_strict(s: str, max_len: u64) -> Option<u64> {
+    if s.len() == 0 || s.len() > max_len { return .None }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return .None } }
+    try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Normalizes a path like Python's `str(Path(raw))`: collapses `/` and `.`, preserves `..` and symlinks.
+priv fn py_norm(raw: str) -> str {
+    if raw.len() == 0 { return "." }
+    let abs = raw.starts_with("/")
+    let out: Vec<str> = []
+    for part in std.text.split(raw, "/") { if part.len() > 0 && part != "." { out.push(part.clone()) } }
+    if out.len() == 0 { return if abs { "/" } else { "." } }
+    let joined = std.text.join(out, "/")
+    if abs { "/$joined" } else { joined }
+}
+
+priv fn abs_path(p: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.is_abs(p) { py_norm(p) } else { py_norm(std.path.join(std.sys.Fs.resolve(".")?, p)) }
+}
+
+priv fn stat_follow(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_file(p: str) -> bool needs { std.sys.Fs } { stat_follow(p) is .Some(s) && s.kind is .File }
+priv fn is_symlink(p: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => return false }).kind is .Symlink
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    stat_follow(a) is .Some(sa) && stat_follow(b) is .Some(sb)
+        && sa.file_id() is .Some(fa) && sb.file_id() is .Some(fb) && fa == fb
+}
+
+priv fn file_sig(p: str) -> Option<Sig> needs { std.sys.Fs } {
+    let .Some(s) = stat_follow(p) else { return .None }
+    .Some(Sig { dev: s.dev, ino: s.inode, ino_hi: s.inode_hi, len: s.len, mtime: s.modified.ns, ctime: s.changed.ns })
+}
+
+priv fn suffix_lower(p: str) -> str {
+    let name = std.path.file_name(p) ?? p
+    let dot = std.text.rfind(name, ".") catch { NotFound => return "" }
+    if dot == 0 { "" } else { std.text.ascii_lower_str(sub(name, dot, name.len())) }
+}
+
+priv fn parent_dir(p: str) -> str {
+    let par = std.path.parent(p) catch { NotFound => return "/" }
+    if par.len() == 0 { "/" } else { par }
+}
+
+priv fn make_temp_dir(parent: str, tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop (attempt: u64 = 0) {
+        let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+        let dir = std.path.join(parent, ".${tag}-${pid}-${nonce}-${attempt}")
+        let ok = try { std.sys.Fs.create_dir_mode(dir, 448)?; true } catch {
+            std.sys.IoError { kind, path } => if kind is .Exists && attempt < 64 { false } else { fail std.sys.io(kind, path) }
+        }
+        if ok { break dir }
+        continue(attempt + 1)
+    }
+}
+
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn root_dir() -> str needs { std.sys.Env } { std.sys.Env.var("BLOODSHOT_ROOT") ?? "." }
+priv fn bloodshot_bin() -> str needs { std.sys.Env } { std.path.join(root_dir(), "scripts/bloodshot") }
+
+priv fn which(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(env_path) = std.sys.Env.var("PATH") else { return .None }
+    for dir in std.text.split(env_path, ":") {
+        if dir.len() == 0 { continue }
+        let cand = std.path.join(dir, name)
+        if stat_follow(cand) is .Some(s) && s.kind is .File && (s.mode == 0 || (s.mode & 73) != 0) { return .Some(cand) }
+    }
+    .None
+}
+
+// ── Exact rationals ────────────────────────────────────────────────────────────────────────────
+
+priv fn bi(x: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(x) }
+priv fn biu(x: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(x) }
+priv fn r_int(x: i64) -> Rat { Rat { n: bi(x), d: std.bigint.BigInt.one() } }
+priv fn r_u64(x: u64) -> Rat { Rat { n: biu(x), d: std.bigint.BigInt.one() } }
+
+priv fn rat(n0: std.bigint.BigInt, d0: std.bigint.BigInt) -> Rat fails { Fail } {
+    if d0.is_zero() { fail err("division by zero") }
+    let n = if d0.is_neg() { n0.neg() } else { n0 }
+    let d = if d0.is_neg() { d0.neg() } else { d0 }
+    if n.is_zero() { return r_int(0) }
+    let a = n.abs(); let b = d.clone()
+    while !b.is_zero() { let r = a.rem(b) catch { std.DivByZero => bi(0) }; a = b; b = r }
+    Rat { n: n.div(a) catch { std.DivByZero => bi(0) }, d: d.div(a) catch { std.DivByZero => bi(1) } }
+}
+
+priv fn rat_parse(s: str) -> Rat fails { Fail } {
+    if find_opt(s, "/") is .Some(sl) {
+        let n = std.bigint.BigInt.parse(sub(s, 0, sl)) catch { std.Malformed { .. } => fail err("invalid ratio: $s") }
+        let d = std.bigint.BigInt.parse(sub(s, sl + 1, s.len())) catch { std.Malformed { .. } => fail err("invalid ratio: $s") }
+        return rat(n, d)?
+    }
+    Rat { n: std.bigint.BigInt.parse(s) catch { std.Malformed { .. } => fail err("invalid ratio: $s") }, d: bi(1) }
+}
+
+priv fn rat_parse_time(s: str) -> Rat fails { Fail } {
+    let ms = s.ends_with("ms")
+    let body = sub(s, 0, s.len() - (if ms { 2 } else { 1 }))
+    let (digits, frac): (str, u64) = match find_opt(body, ".") {
+        .Some(dot) => (sub(body, 0, dot).concat(sub(body, dot + 1, body.len())), body.len() - dot - 1)
+        .None => (body, 0)
+    }
+    let n = std.bigint.BigInt.parse(digits) catch { std.Malformed { .. } => fail err("invalid time: $s") }
+    rat(n, biu(10).pow((frac + (if ms { 3 } else { 0 })).to_u32()))?
+}
+
+priv fn r_add(a: Rat, b: Rat) -> Rat { rat(a.n.mul(b.d).add(b.n.mul(a.d)), a.d.mul(b.d)) catch { Fail { .. } => r_int(0) } }
+priv fn r_mul(a: Rat, b: Rat) -> Rat { rat(a.n.mul(b.n), a.d.mul(b.d)) catch { Fail { .. } => r_int(0) } }
+priv fn r_div(a: Rat, b: Rat) -> Rat fails { Fail } { rat(a.n.mul(b.d), a.d.mul(b.n))? }
+priv fn r_lt(a: Rat, b: Rat) -> bool { a.n.mul(b.d) < b.n.mul(a.d) }
+priv fn r_str(r: Rat) -> str { if r.d == bi(1) { r.n.to_str() } else { "${r.n.to_str()}/${r.d.to_str()}" } }
+
+/// `mode`: -1 floor, 0 round-half-to-even, 1 ceil.
+priv fn r_to_i64(r: Rat, mode: i8) -> i64 fails { Fail } {
+    let q = if mode == 0 {
+        let (q0, rem) = r.n.abs().div_rem(r.d) catch { std.DivByZero => fail err("division by zero") }
+        let two_r = rem.shl(1)
+        let odd = !(q0.rem(biu(2)) catch { std.DivByZero => bi(0) }).is_zero()
+        let q1 = if two_r > r.d || (two_r == r.d && odd) { q0.add(bi(1)) } else { q0 }
+        if r.n.is_neg() { q1.neg() } else { q1 }
+    } else {
+        let (q0, rem) = r.n.div_rem(r.d) catch { std.DivByZero => fail err("division by zero") }
+        if !rem.is_zero() && mode < 0 && r.n.is_neg() { q0.sub(bi(1)) }
+        else if !rem.is_zero() && mode > 0 && r.n.is_pos() { q0.add(bi(1)) } else { q0 }
+    }
+    q.to_i64_checked() catch { std.Overflow => fail err("timestamp overflow") }
+}
+
+priv fn r_f64(r: Rat) -> f64 {
+    if r.n.is_zero() { return 0.0 }
+    let an = r.n.abs()
+    if an.bit_len() <= 53 && r.d.bit_len() <= 53 { return r.n.to_f64() / r.d.to_f64() }
+    let shift = 60i64 + r.d.bit_len().to_i64() - an.bit_len().to_i64()
+    let (num, den) = if shift >= 0 { (an.shl(shift.to_u64()), r.d.clone()) } else { (an, r.d.shl((-shift).to_u64())) }
+    let (q, _) = num.div_rem(den) catch { std.DivByZero => (bi(0), bi(0)) }
+    let v = q.to_f64() * std.f64.exp2((-shift).to_f64())
+    if r.n.is_neg() { -v } else { v }
+}
+
+// ── Float and JSON formatting ──────────────────────────────────────────────────────────────────
+
+priv fn fmt_py_float(x: f64) -> str fails { Fail } {
+    if !std.f64.is_finite(x) { fail err("Out of range float values are not JSON compliant") }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    let e = std.text.find(s, "e") catch { NotFound => return s }
+    let rest = sub(s, e + 1, s.len())
+    let (sign, digits) = if rest.starts_with("-") { ("-", sub(rest, 1, rest.len())) }
+        else if rest.starts_with("+") { ("+", sub(rest, 1, rest.len())) } else { ("+", rest) }
+    "${sub(s, 0, e)}e${sign}${if digits.len() == 1 { "0" } else { "" }}$digits"
+}
+
+/// Formats a non-negative caption value to 4 decimals with ties rounded to even (matching
+/// `tools/frames/sheet.blood` and Python's `:.4f`). At 4 decimals the only binary ties are odd
+/// multiples of 1/32; all other values go straight to the exact formatter to avoid double rounding.
+priv fn fmt_caption_4(x: f64) -> str {
+    if x < 0.0 { return std.text.fmt_f64_fixed(x, 4) }
+    let part = std.f64.fract(x)
+    if std.f64.fract(part * 16.0) != 0.5 { return std.text.fmt_f64_fixed(x, 4) }
+    let digits = std.f64.round_ties_even(part * 10000.0)
+    let tail = std.text.fmt_f64_fixed(digits / 10000.0, 4)
+    "${x.to_u64()}${tail[1..tail.len()]}"
+}
+
+/// Formats `x0` like Python's `{x:.{sig}g}`.
+priv fn fmt_g(x0: f64, sig: u64) -> str {
+    if x0 == 0.0 { return "0" }
+    let neg = x0 < 0.0; let x = if neg { -x0 } else { x0 }
+    let exp = std.f64.floor(std.f64.log10(x)).to_i64()
+    let rounded = std.f64.round_ties_even(x * std.f64.pow(10.0, (sig.to_i64() - 1 - exp).to_f64()))
+    let lim = std.f64.pow(10.0, sig.to_f64())
+    if rounded >= lim { rounded = lim / 10.0; exp += 1 }
+    let digs = std.text.fmt_f64_fixed(rounded, 0)
+    while digs.len() < sig { digs = "0".concat(digs) }
+    let end = digs.len()
+    while end > 1 && digs.byte(end - 1) == '0' { end -= 1 }
+    let trim = sub(digs, 0, end)
+    let body = if exp >= -4 && exp < sig.to_i64() {
+        if exp < 0 { "0.".concat("0".repeat((-exp - 1).to_u64())).concat(trim) }
+        else {
+            let sp = (exp + 1).to_u64()
+            if sp >= trim.len() { trim.concat("0".repeat(sp - trim.len())) } else { "${sub(trim, 0, sp)}.${sub(trim, sp, trim.len())}" }
+        }
+    } else {
+        let m = if trim.len() == 1 { trim } else { "${sub(trim, 0, 1)}.${sub(trim, 1, trim.len())}" }
+        let ea = exp.abs().to_u64()
+        "${m}e${if exp < 0 { "-" } else { "+" }}${if ea < 10 { "0" } else { "" }}$ea"
+    }
+    if neg { "-$body" } else { body }
+}
+
+priv fn jf(x: f64) -> std.json.Value fails { Fail } { .Number { value: std.json.Number { text: fmt_py_float(x)? } } }
+priv fn jof(x: Option<f64>) -> std.json.Value fails { Fail } { match x { .Some(v) => jf(v)?, .None => .Null } }
+priv fn ju(x: u64) -> std.json.Value { std.json.Value.from_u64(x) }
+priv fn js(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn jb(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn jarr(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new(); for it in items { b.push(it.clone()) }; .List { items: b }
+}
+priv fn jbbox(b: Option<[u64; 4]>) -> std.json.Value {
+    let .Some(r) = b else { return .Null }; jarr([ju(r[0]), ju(r[1]), ju(r[2]), ju(r[3])])
+}
+priv fn jmerge(mut o: std.json.ObjectBuilder, v: std.json.Value) {
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.push(keys.get(i), values.get(i)) } }
+}
+priv fn jpush_changed(mut o: std.json.ObjectBuilder, pfx: str, c: Changed) fails { Fail } {
+    o.push("${pfx}changed_pixels", ju(c.count)); o.push("${pfx}changed_pct", jf(c.pct)?); o.push("${pfx}bbox", jbbox(c.bbox))
+}
+priv fn jframe(f: FrameRec) -> std.json.Value fails { Fail } {
+    let o = std.json.object()
+    o.push("index", ju(f.index)); o.push("time_s", jf(f.time_s)?); o.push("end_s", jf(f.end_s)?)
+    if f.peak is .Some(p) { o.push("peak", jf(p)?) }
+    if f.tile is .Some(t) { o.push("tile", jarr([ju(t.x), ju(t.y), ju(t.w), ju(t.h)])) }
+    o.finish()
+}
+priv fn jframes(fs: Vec<Option<FrameRec>>) -> std.json.Value fails { Fail } {
+    let xs: Vec<std.json.Value> = []; for f in fs { xs.push(match f { .Some(r) => jframe(r)?, .None => .Null }) }; jarr(xs)
+}
+
+priv fn push_py_json(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => std.json.push_str(mut out, value)
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() { if i > 0 { out.push_str(", ") }; push_py_json(mut out, items.get(i)) }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(", ") }
+                std.json.push_str(mut out, keys.get(i)); out.push_str(": "); push_py_json(mut out, values.get(i))
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn j_str(v: std.json.Value, k: str) -> Option<str> { if v.get_view(k) is .Some(x) { x.as_str() } else { .None } }
+priv fn j_bool(v: std.json.Value, k: str) -> Option<bool> { if v.get_view(k) is .Some(x) { x.as_bool() } else { .None } }
+priv fn j_at_i64(v: std.json.Value, i: u64) -> i64 { if v.at_view(i) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+priv fn j_arr_len(v: std.json.Value) -> u64 { if v.is_array() { v.len() } else { 0 } }
+priv fn j_i64(v: std.json.Value, k: str) -> Option<i64> {
+    let .Some(x) = v.get_view(k) else { return .None }
+    if x.as_i64() is .Some(n) { return .Some(n) }
+    if x.as_str() is .Some(s) {
+        return try { .Some(std.text.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    }
+    .None
+}
+priv fn j_truthy(v: std.json.Value, k: str) -> bool {
+    let .Some(x) = v.get_view(k) else { return false }
+    if x.as_bool() is .Some(b) { b } else if x.as_i64() is .Some(n) { n != 0 }
+    else if x.as_str() is .Some(s) { s.len() > 0 } else if x.is_array() || x.is_object() { x.len() > 0 } else { false }
+}
+
+// ── Child processes and labels ─────────────────────────────────────────────────────────────────
+
+priv fn run_cmd(prog: str, args: Vec<str>, cwd: str, cap_out: bool) -> str needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone(); cmd.cwd = cwd.clone(); cmd.stderr = .Capture
+    cmd.stdout = if cap_out { .Capture } else { .Null }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status == (std.sys.Exit.Code { code: 0 }) { return out.stdout }
+    let msg = out.stderr.trim()
+    fail err_raw("$prog: ${if msg.len() > 0 { msg } else { "failed" }}")
+}
+
+priv fn ffmpeg(extra: Vec<str>, cwd: str) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-xerror"]; push_all(mut args, extra)
+    let _ = run_cmd("ffmpeg", args, cwd, false)?
+}
+
+priv fn ffprobe(extra: Vec<str>) -> str needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let args: Vec<str> = ["-v", "error"]; push_all(mut args, extra)
+    run_cmd("ffprobe", args, "", true)?
+}
+
+priv fn ffprobe_json(extra: Vec<str>) -> std.json.Value needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let raw = ffprobe(extra)?; std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail err_raw("ffprobe: invalid JSON") }
+}
+
+priv fn stream(path: str, sel: str) -> Option<std.json.Value> needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let doc = ffprobe_json(["-select_streams", sel.clone(), "-show_entries",
+        "stream=time_base,start_pts,duration_ts,sample_rate,channels,width,height,display_aspect_ratio:stream_side_data=rotation",
+        "-of", "json", path.clone()])?
+    let .Some(ss) = doc.get_view("streams") else { return .None }
+    if ss.len() == 0 { .None } else { try { .Some(ss.at(0)?) } catch { NotFound => .None } }
+}
+
+priv fn fit(w: u64, h: u64) -> str { fit_with(w, h, ":reset_sar=1") }
+
+/// Raw frames always have square pixels, and FFmpeg 6 has no `reset_sar`.
+priv fn fit_raw(w: u64, h: u64) -> str { fit_with(w, h, "") }
+
+priv fn fit_with(w: u64, h: u64, more: str) -> str {
+    "scale=$w:$h:force_original_aspect_ratio=decrease:force_divisible_by=2$more,pad=$w:$h:(ow-iw)/2:(oh-ih)/2"
+}
+
+priv fn push_raw_in(mut a: Vec<str>, w: u64, h: u64, fmt: str, src: str) {
+    push_all(mut a, ["-f", "rawvideo", "-pixel_format", fmt.clone(), "-video_size", "${w}x${h}", "-framerate", "60", "-i", src.clone()])
+}
+
+priv fn push_png_out(mut a: Vec<str>, dest: str) {
+    push_all(mut a, ["-frames:v", "1", "-compression_level", "3", "-f", "image2", "-update", "1", dest.clone()])
+}
+
+// Five 3-bit rows packed into hex nibbles; fallback when ImageMagick is unavailable.
+priv fn glyph(ch: u8) -> u32 {
+    match std.text.ascii_upper(ch) {
+        65 => 0x25755, 66 => 0x65656, 67 => 0x34443, 68 => 0x65556, 69 => 0x74647, 70 => 0x74644,
+        71 => 0x34553, 72 => 0x55755, 73 => 0x72227, 74 => 0x11152, 75 => 0x55655, 76 => 0x44447,
+        77 => 0x57755, 78 => 0x57775, 79 => 0x25552, 80 => 0x65644, 81 => 0x25573, 82 => 0x65655,
+        83 => 0x34216, 84 => 0x72222, 85 => 0x55557, 86 => 0x55552, 87 => 0x55775, 88 => 0x55255,
+        89 => 0x55222, 90 => 0x71247, 48 => 0x75557, 49 => 0x26227, 50 => 0x71247, 51 => 0x71317,
+        52 => 0x55711, 53 => 0x74617, 54 => 0x64757, 55 => 0x71122, 56 => 0x75757, 57 => 0x75713,
+        32 => 0x00000, 46 => 0x00002, 58 => 0x02020, 45 => 0x00700, 43 => 0x02720, 47 => 0x11244,
+        95 => 0x00007, 63 => 0x71202, 62 => 0x42124, 60 => 0x12421, 37 => 0x51245, 61 => 0x07070,
+        _ => 0x71202,
+    }
+}
+
+priv fn bitmap(text: str, w: u64, h: u64) -> Vec<u8> {
+    let cps: Vec<u8> = []; let at: u64 = 0
+    while at < text.len() { let b = text.byte(at); cps.push(if b < 128 { b } else { '?' }); at += std.text.scalar_len(b) }
+    let n = cps.len(); let pixels: Vec<u8> = Vec.filled(w * h * 3, 0)
+    if n == 0 { return pixels }
+    let sz = std.num.min(h / 8, w / (4 * n))
+    if sz == 0 { return pixels }
+    let x = (w - (n * 4 - 1) * sz) / 2
+    for cp in cps {
+        let g = glyph(cp)
+        for row in 0u64..5 {
+            let bits = (g >> ((4 - row) * 4).to_u32()) & 7
+            let y = (h - 5 * sz) / 2 + row * sz
+            for col in 0u64..3 {
+                if (bits & (4 >> col.to_u32())) != 0 {
+                    for dy in 0..sz {
+                        let pos = ((y + dy) * w + x + col * sz) * 3
+                        for k in 0..3 * sz { pixels[pos + k] = 255 }
+                    }
+                }
+            }
+        }
+        x += sz * 4
+    }
+    pixels
+}
+
+priv fn labels(lines: Vec<str>, w: u64, h: u64, pts: u64, work: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let magick = which("magick"); let want = w * h * 3
+    let out: Vec<u8> = Vec.with_capacity(lines.len() * want)
+    let lim = ((w - 32).to_f64() / (0.61 * pts.to_f64())).to_u64()
+    let band_path = std.path.join(work, "band.rgb")
+    let font = std.path.join(root_dir(), "assets/fonts/ibm-plex-mono-400.ttf")
+    for line in lines {
+        let collapsed = std.text.join(std.text.split_whitespace(line), " ")
+        let text = if collapsed.len() > 0 { collapsed } else { "?" }
+        if std.text.char_count(text) > lim && lim >= 3 {
+            let at: u64 = 0; let n: u64 = 0
+            while at < text.len() && n < lim - 3 { at += std.text.scalar_len(text.byte(at)); n += 1 }
+            text = sub(text, 0, at).concat("...")
+        }
+        if magick is .Some(mg) {
+            // @- reads literal text; no user label enters an expression, filename or filter.
+            let ok = try {
+                let cmd = std.sys.command(mg)
+                cmd.cwd = work.clone()
+                cmd.stdout = .Null
+                cmd.stderr = .Null
+                cmd.args = ["-size", "${w}x${h}", "xc:#191a1c", "-gravity", "center", "-font", font.clone(),
+                    "-pointsize", "$pts", "-fill", "white", "-annotate", "+0+0", "@-", "-depth", "8", "rgb:band.rgb"]
+                let child = std.sys.spawn_stdin(cmd)?
+                let wrote = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
+                if !wrote { child.abort(); false } else if child.close_exit()? == (std.sys.Exit.Code { code: 0 }) {
+                    let bytes = std.sys.Fs.read(band_path)?
+                    if bytes.len() == want { out.push_bytes(bytes); true } else { false }
+                } else { false }
+            } catch { std.sys.IoError { .. } => false }
+            if ok { continue }
+            magick = .None
+        }
+        out.push_bytes(bitmap(text, w, h))
+    }
+    if magick.is_none() { std.sys.Stdio.eprintln("bloodshot: using bitmap labels (ImageMagick unavailable)") }
+    out
+}

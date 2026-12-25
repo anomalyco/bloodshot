@@ -1,0 +1,176 @@
+/// Audio measurement and the WAV codec: `AudioClip`, 16/24-bit PCM WAV read and write,
+/// ITU-R BS.1770-4 K-weighted gated integrated LUFS, the 4x oversampled polyphase FIR true-peak
+/// (`dBTP`) analyzer, and the audio verification gate.
+///
+/// Every buffer is `audio.AudioBuffer` directly; these wrappers adapt `audio.SoundError` to
+/// `bloodshot.Error` and expose `AudioReport` / `AudioGateConfig` without duplicating the DSP.
+namespace bloodshot
+
+/// One audio clip placed on the timeline (path to a WAV file, start time, and gain in dB).
+@derive(Eq, Show)
+pub struct AudioClip {
+    pub id: ClipId
+    pub path: str
+    pub start_ns: u64
+    pub gain_db: f32 = 0.0
+}
+
+/// Convenience constructor for a single mastered audio clip starting at 0 ns, 0 dB gain.
+pub fn AudioClip.single(path: str) -> AudioClip {
+    AudioClip { id: ClipId { raw: 0u32 }, path: path.clone(), start_ns: 0, gain_db: 0.0 }
+}
+
+/// ITU-R BS.1770-4 loudness & peak analysis report.
+@derive(Copy, Eq, Show)
+pub struct AudioReport {
+    pub sample_rate: u32
+    pub frames: u64
+    pub integrated_lufs: f32
+    pub true_peak_dbtp: f32
+    pub clipped_samples: u64
+    pub passed: bool
+}
+
+/// Target broadcast/web loudness gate parameters.
+@derive(Copy)
+pub struct AudioGateConfig {
+    pub min_lufs: f32 = -24.0
+    pub max_lufs: f32 = -12.0
+    pub max_true_peak_dbtp: f32 = -1.0
+    pub max_clipped: u64 = 0
+}
+
+pub fn AudioGateConfig.default() -> AudioGateConfig { AudioGateConfig {} }
+
+/// Converts decibels to linear amplitude multiplier (`10^(db / 20)`).
+@budget(max_heap_allocs: 0)
+pub fn db_to_linear(db: f32) -> f32 {
+    audio.db_to_lin(db)
+}
+
+/// Converts positive linear amplitude to dBFS (`20 * log10(amp)`), returning `-120.0` for silence.
+@budget(max_heap_allocs: 0)
+pub fn linear_to_db(amp: f64) -> f32 {
+    audio.lin_to_db(amp)
+}
+
+/// Generates a deterministic stereo full-scale sine wave at `freq_hz` for BS.1770-4 calibration tests.
+pub fn synthesize_sine_stereo(sample_rate: u32, duration_s: f64, freq_hz: f64, amplitude: f32) -> audio.Buffer {
+    let sr = audio_rate_or_default(sample_rate)
+    let frames: u64 = if !(duration_s > 0.0) { 0 } else { (sr.to_f64() * duration_s + 0.5).to_u64() }
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    let w: f64 = std.f64.TAU * freq_hz / sr.to_f64()
+    let amp: f64 = amplitude.to_f64()
+    for i in 0..frames {
+        let s: f32 = (amp * std.f64.sin(w * i.to_f64())).to_f32()
+        samples.push(s)
+        samples.push(s)
+    }
+    audio.Buffer { sample_rate: sr, samples }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_i16_le(b: [u8], off: u64) -> i32 {
+    let raw: u32 = read_u16_le(b, off).to_u32()
+    if (raw & 0x8000u32) != 0u32 { (raw | 0xFFFF0000u32).to_i32() } else { raw.to_i32() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_rms_f64(samples: [f32], start_f: u64, end_f: u64) -> f64 {
+    let total = samples.len / 2
+    let lo = std.num.min<u64>(start_f, total)
+    let hi = std.num.min<u64>(end_f, total)
+    if hi <= lo { return 0.0 }
+    let sum: f64 = 0.0
+    for fi in lo..hi {
+        let l = samples[fi * 2].to_f64()
+        let r = samples[fi * 2 + 1].to_f64()
+        sum = sum + l * l + r * r
+    }
+    std.f64.sqrt(sum / ((hi - lo) * 2).to_f64())
+}
+
+/// Decodes a RIFF/WAVE byte slice (PCM 16-bit, PCM 24-bit, or IEEE float 32-bit, mono or stereo)
+/// into normalized stereo `f32` samples in `[-1.0, 1.0]` (through `audio.decode_wav`).
+pub fn decode_wav(data: [u8]) -> audio.Buffer fails { Error } {
+    let decoded = try { audio.decode_wav(data)? } catch {
+        audio.Error { detail } => fail err(ErrorKind.Audio, "invalid WAV: $detail")
+    }
+    if decoded.sample_rate == 0u32 {
+        audio.Buffer { sample_rate: audio.SR, samples: move decoded.samples }
+    } else {
+        decoded
+    }
+}
+
+/// Encodes an interleaved stereo `audio.AudioBuffer` as a 16-bit signed PCM RIFF/WAVE file
+/// (deterministic TPDF dither, through `audio.encode_wav_i16`).
+pub fn encode_wav_i16(buf: audio.Buffer) -> Vec<u8> fails { Error } {
+    try {
+        audio.encode_wav_i16(buf)?
+    } catch {
+        audio.Error { detail } => fail err(ErrorKind.Audio, "failed to encode WAV: $detail")
+    }
+}
+
+/// Encodes an interleaved stereo `audio.AudioBuffer` as a 24-bit signed PCM RIFF/WAVE file
+/// (deterministic TPDF dither, through `audio.encode_wav_i24`).
+priv fn encode_wav_i24(buf: audio.Buffer) -> Vec<u8> fails { Error } {
+    try {
+        audio.encode_wav_i24(buf)?
+    } catch {
+        audio.Error { detail } => fail err(ErrorKind.Audio, "failed to encode WAV: $detail")
+    }
+}
+
+/// Analyzes `buf` according to ITU-R BS.1770-4: K-weighted gated integrated LUFS, 4x oversampled
+/// polyphase FIR true peak, and clipped-sample count (`audio.measure_lufs`).
+pub fn analyze_audio(buf: audio.Buffer, gate: AudioGateConfig) -> AudioReport {
+    let sr = audio_rate_or_default(buf.sample_rate)
+    let frames = buf.samples.len() / 2
+    if frames == 0 {
+        return AudioReport {
+            sample_rate: sr
+            frames: 0
+            integrated_lufs: -120.0
+            true_peak_dbtp: -120.0
+            clipped_samples: 0
+            passed: false
+        }
+    }
+    let st = audio.measure_lufs(buf.samples.view_of(), sr)
+    let ok = st.integrated_lufs >= gate.min_lufs
+        && st.integrated_lufs <= gate.max_lufs
+        && st.true_peak_dbtp <= gate.max_true_peak_dbtp
+        && st.clipped_samples <= gate.max_clipped
+    AudioReport {
+        sample_rate: sr
+        frames
+        integrated_lufs: st.integrated_lufs
+        true_peak_dbtp: st.true_peak_dbtp
+        clipped_samples: st.clipped_samples
+        passed: ok
+    }
+}
+
+test "audio: ITU-R BS.1770-4 calibration on 48kHz 997Hz stereo full-scale sine" {
+    let sine = synthesize_sine_stereo(48000u32, 2.0, 997.0, 1.0)
+    let rep = analyze_audio(sine, AudioGateConfig.default())
+    // ITU-R BS.1770-4 stereo 997 Hz full-scale sine is ~0.00 LUFS and ~0.00 dBTP.
+    assert rep.integrated_lufs > -0.25 && rep.integrated_lufs < 0.25
+    assert rep.true_peak_dbtp > -0.15 && rep.true_peak_dbtp < 0.15
+    assert !rep.passed
+
+    // Attenuated -16 dB sine must pass default broadcast/web gate (-24..-12 LUFS, <= -1 dBTP, 0 clips).
+    let quiet = synthesize_sine_stereo(48000u32, 2.0, 997.0, db_to_linear(-16.0))
+    let rep_ok = analyze_audio(quiet, AudioGateConfig.default())
+    assert rep_ok.integrated_lufs > -16.3 && rep_ok.integrated_lufs < -15.7
+    assert rep_ok.true_peak_dbtp <= -15.5
+    assert rep_ok.clipped_samples == 0
+    assert rep_ok.passed
+}

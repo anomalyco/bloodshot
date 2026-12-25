@@ -1,0 +1,494 @@
+/// Multi-channel physically-based surface tile baking, physical-metre UV
+/// projection, `Material3D` binding (including OpenPBR `coat_roughness_map`,
+/// `ao_map`, `height_map`, and `height_scale`), and SHA-256-sealed `BMSW`
+/// binary cache encoding/decoding.
+///
+/// Reuses `tex2d.blood`'s sRGB/byte/u16 encoding helpers, `swatch3d.blood`'s
+/// normal baker, and `Geometry3D.normal_image16` (RGBA16Unorm) so gentle slopes stay smooth with
+/// Toksvig specular anti-aliasing intact. Optional channels that match their
+/// constant physical default are omitted to avoid consuming `MAP_MAX_COUNT` slots.
+namespace bloodshot
+
+priv const BMSW_VERSION: u32 = 1u32
+priv const BMSW_HEADER_BYTES: u64 = 32
+priv const BMSW_SEAL_BYTES: u64 = 32
+priv const BMSW_MAX_BYTES: u64 = 536_870_912
+
+@derive(Copy)
+priv struct BmswChannelDesc {
+    bit: u32
+    kind: u8
+    stride: u64
+    norm16: bool
+}
+
+// Channel bitmask bits 0..7 in canonical `BMSW` v1 wire order:
+//   0 albedo, 1 normal, 2 roughness, 3 metallic, 4 ao, 5 height, 6 coat_roughness, 7 coat_normal.
+// Bit 8 records `flip_normal_y` for DirectX-encoded PNG/JPEG normal maps.
+priv const BMSW_CHANNELS: [BmswChannelDesc; 8] = [
+    BmswChannelDesc { bit: 1u32,   kind: GLBE_MAP_RGBA8,  stride: 4u64, norm16: false },
+    BmswChannelDesc { bit: 2u32,   kind: GLBE_MAP_NORM16, stride: 8u64, norm16: true },
+    BmswChannelDesc { bit: 4u32,   kind: GLBE_MAP_RGBA8,  stride: 4u64, norm16: false },
+    BmswChannelDesc { bit: 8u32,   kind: GLBE_MAP_RGBA8,  stride: 4u64, norm16: false },
+    BmswChannelDesc { bit: 16u32,  kind: GLBE_MAP_RGBA8,  stride: 4u64, norm16: false },
+    BmswChannelDesc { bit: 32u32,  kind: GLBE_MAP_RGBA8,  stride: 4u64, norm16: false },
+    BmswChannelDesc { bit: 64u32,  kind: GLBE_MAP_RGBA8,  stride: 4u64, norm16: false },
+    BmswChannelDesc { bit: 128u32, kind: GLBE_MAP_NORM16, stride: 8u64, norm16: true },
+]
+priv const BMSW_CHANNEL_MASK: u32 = 0xFFu32
+priv const BMSW_BIT_FLIP_Y: u32 = 256u32
+
+/// Single texel ingredient for `Geometry3D.bake_pbr16`.
+/// `color` is linear RGB; `height_m` and `coat_height_m` are in metres.
+@derive(Copy)
+pub struct PbrSample3D {
+    pub color: V3 = V3 { x: 0.5, y: 0.5, z: 0.5 }
+    pub height_m: f32 = 0.0
+    pub roughness: f32 = 0.55
+    pub metallic: f32 = 0.0
+    pub ao: f32 = 1.0
+    pub coat_roughness: f32 = 1.0
+    pub coat_height_m: f32 = 0.0
+    /// Reserved: validated for finiteness by `bake_pbr16`, but not yet baked into a map.
+    pub fuzz: f32 = 0.0
+}
+
+/// Set of texture map handles sharing one physical repeat (`width_m` x `height_m`
+/// metres). Omitted channels stay `Map3D {}` (`index == 0`).
+pub struct PbrSwatch3D {
+    pub albedo: Map3D = Map3D {}
+    pub normal: Map3D = Map3D {}
+    pub roughness: Map3D = Map3D {}
+    pub metallic: Map3D = Map3D {}
+    pub ao: Map3D = Map3D {}
+    pub height: Map3D = Map3D {}
+    pub coat_roughness: Map3D = Map3D {}
+    pub coat_normal: Map3D = Map3D {}
+    pub width_m: f32 = 1.0
+    pub height_m: f32 = 1.0
+    pub height_scale_m: f32 = 0.0
+    /// True when an embedded PNG/JPEG normal map uses DirectX `+Y down` convention.
+    pub flip_normal_y: bool = false
+}
+
+priv fn pbr_dims_ok(nx: u32, ny: u32, width_m: f32, height_m: f32) -> bool {
+    let w = nx.to_u64()
+    let h = ny.to_u64()
+    w >= 2 && h >= 2 && nx <= MAP_MAX_DIM && ny <= MAP_MAX_DIM &&
+        w * h <= MAP_MAX_WIDE_TEXELS && width_m > 0.0 && height_m > 0.0 &&
+        std.f32.is_finite(width_m + height_m) &&
+        std.f32.is_finite(swatch_slope_scale(w, width_m)) &&
+        std.f32.is_finite(swatch_slope_scale(h, height_m))
+}
+
+/// Bakes `samples` (`nx * ny`, top-down) into `g` with 16-bit RGBA16Unorm normals.
+/// Always emits `albedo` and `roughness`. Emits optional maps only when they vary
+/// from constant physical defaults: `normal` and normalized `height` when `height_m`
+/// varies, `metallic` when any sample `> 1e-4`, `ao` when any sample `< 0.999`,
+/// `coat_roughness` when it varies or `< 0.999`, and `coat_normal` when
+/// `coat_height_m` varies. Leaves `g` untouched on failure.
+pub fn Geometry3D.bake_pbr16(
+    mut g: Geometry3D, samples: [PbrSample3D], nx: u32, ny: u32, width_m: f32, height_m: f32,
+) -> PbrSwatch3D fails { Error } {
+    let n = nx.to_u64() * ny.to_u64()
+    if !pbr_dims_ok(nx, ny, width_m, height_m) || samples.len() != n {
+        fail err(ErrorKind.Verify, "pbr_swatch: expected a finite physical tile >= 2x2 matching nx*ny")
+    }
+    let min_h = samples[0].height_m
+    let max_h = min_h
+    let min_ch = samples[0].coat_height_m
+    let max_ch = min_ch
+    let max_met = samples[0].metallic
+    let min_ao = samples[0].ao
+    let min_cr = samples[0].coat_roughness
+    let max_cr = min_cr
+    for i in 0..n {
+        let p = samples[i]
+        let sum = p.color.x + p.color.y + p.color.z + p.height_m + p.roughness +
+            p.metallic + p.ao + p.coat_roughness + p.coat_height_m + p.fuzz
+        if !std.f32.is_finite(sum) {
+            fail err(ErrorKind.Verify, "pbr_swatch: non-finite sample")
+        }
+        if p.height_m < min_h { min_h = p.height_m }
+        if p.height_m > max_h { max_h = p.height_m }
+        if p.coat_height_m < min_ch { min_ch = p.coat_height_m }
+        if p.coat_height_m > max_ch { max_ch = p.coat_height_m }
+        if p.metallic > max_met { max_met = p.metallic }
+        if p.ao < min_ao { min_ao = p.ao }
+        if p.coat_roughness < min_cr { min_cr = p.coat_roughness }
+        if p.coat_roughness > max_cr { max_cr = p.coat_roughness }
+    }
+    let span_h = max_h - min_h
+    let span_ch = max_ch - min_ch
+    let has_height = std.f32.is_finite(span_h) && span_h > 1.0e-7f32
+    let has_normal = has_height
+    let has_metallic = max_met > 1.0e-4f32
+    let has_ao = min_ao < 0.999f32
+    let has_coat_rough = (max_cr - min_cr) > 1.0e-4f32 || min_cr < 0.999f32
+    let has_coat_normal = std.f32.is_finite(span_ch) && span_ch > 1.0e-7f32
+    let needed = 2u32 +
+        (if has_normal { 1u32 } else { 0u32 }) +
+        (if has_metallic { 1u32 } else { 0u32 }) +
+        (if has_ao { 1u32 } else { 0u32 }) +
+        (if has_height { 1u32 } else { 0u32 }) +
+        (if has_coat_rough { 1u32 } else { 0u32 }) +
+        (if has_coat_normal { 1u32 } else { 0u32 })
+    if g.map_count > MAP_MAX_COUNT - needed {
+        fail err(ErrorKind.Verify, "pbr_swatch: not enough room in Geometry3D map bank (need $needed)")
+    }
+    let wide_count = (if has_normal { 1u64 } else { 0u64 }) + (if has_coat_normal { 1u64 } else { 0u64 })
+    let total_words = (needed.to_u64() - wide_count) * swatch_map_words(n, false) +
+        wide_count * swatch_map_words(n, true)
+    let cur = swatch_map_begin(mut g, nx, ny, needed, total_words)
+    let dst = g.maps.view_of_mut()
+    let (off_albedo, albedo_map) = swatch_map_write(mut cur, mut dst, false)
+    let (off_normal, normal_map) = swatch_map_write_if(mut cur, mut dst, has_normal, true)
+    let (off_rough, rough_map) = swatch_map_write(mut cur, mut dst, false)
+    let (off_met, met_map) = swatch_map_write_if(mut cur, mut dst, has_metallic, false)
+    let (off_ao, ao_map) = swatch_map_write_if(mut cur, mut dst, has_ao, false)
+    let (off_height, height_map) = swatch_map_write_if(mut cur, mut dst, has_height, false)
+    let (off_cr, coat_rough_map) = swatch_map_write_if(mut cur, mut dst, has_coat_rough, false)
+    let (off_cn, coat_normal_map) = swatch_map_write_if(mut cur, mut dst, has_coat_normal, true)
+    let inv_h = if has_height { 1.0f32 / span_h } else { 0.0f32 }
+    for i in 0u64..n {
+        let p = samples[i]
+        dst[off_albedo + i] = pack_rgba_u32(baked_srgb(p.color.x), baked_srgb(p.color.y), baked_srgb(p.color.z), 255u8)
+        dst[off_rough + i] = pack_gray_u32(baked_byte(p.roughness))
+        if has_metallic { dst[off_met + i] = pack_gray_u32(baked_byte(p.metallic)) }
+        if has_ao { dst[off_ao + i] = pack_gray_u32(baked_byte(p.ao)) }
+        if has_height { dst[off_height + i] = pack_gray_u32(baked_byte((p.height_m - min_h) * inv_h)) }
+        if has_coat_rough { dst[off_cr + i] = pack_gray_u32(baked_byte(p.coat_roughness)) }
+    }
+    let w = nx.to_u64()
+    let h = ny.to_u64()
+    let nspec = NormalBakeSpec {
+        w
+        h
+        sx: swatch_slope_scale(w, width_m)
+        sy: swatch_slope_scale(h, height_m)
+        format: .Rgba16
+        overflow: .FallbackF64
+    }
+    if has_normal {
+        let _ = swatch_bake_normals(mut dst, off_normal, samples, nspec) { s => s.height_m }
+    }
+    if has_coat_normal {
+        let _ = swatch_bake_normals(mut dst, off_cn, samples, nspec) { s => s.coat_height_m }
+    }
+    PbrSwatch3D {
+        albedo: albedo_map
+        normal: normal_map
+        roughness: rough_map
+        metallic: met_map
+        ao: ao_map
+        height: height_map
+        coat_roughness: coat_rough_map
+        coat_normal: coat_normal_map
+        width_m
+        height_m
+        height_scale_m: if has_height { span_h } else { 0.0f32 }
+        flip_normal_y: false
+    }
+}
+
+/// Binds every present (non-zero) map of `sw` onto `base`. When `height` is
+/// present and `unit_scale_m > 0`, converts `height_scale_m` into scene units
+/// (`height_scale_m / unit_scale_m`, where `unit_scale_m` is metres per scene unit).
+/// `Material3D` stores one `flip_normal_y` sign shared by `normal_map` and
+/// `coat_normal_map`: when `sw.normal` is present, `sw.flip_normal_y` takes precedence
+/// over `base.flip_normal_y` (so any retained `coat_normal_map` must use the same Y
+/// convention); when `sw.normal` is absent, `base.flip_normal_y` is preserved.
+pub fn PbrSwatch3D.apply(sw: PbrSwatch3D, base: Material3D, unit_scale_m: f32) -> Material3D {
+    let hs = if sw.height.index != 0u32 && unit_scale_m > 0.0 && std.f32.is_finite(unit_scale_m) &&
+                std.f32.is_finite(sw.height_scale_m) && sw.height_scale_m >= 0.0 {
+        sw.height_scale_m / unit_scale_m
+    } else {
+        base.height_scale
+    }
+    Material3D {
+        albedo_map: if sw.albedo.index != 0u32 { sw.albedo } else { base.albedo_map }
+        normal_map: if sw.normal.index != 0u32 { sw.normal } else { base.normal_map }
+        roughness_map: if sw.roughness.index != 0u32 { sw.roughness } else { base.roughness_map }
+        metallic_map: if sw.metallic.index != 0u32 { sw.metallic } else { base.metallic_map }
+        ao_map: if sw.ao.index != 0u32 { sw.ao } else { base.ao_map }
+        height_map: if sw.height.index != 0u32 { sw.height } else { base.height_map }
+        coat_roughness_map: if sw.coat_roughness.index != 0u32 { sw.coat_roughness } else { base.coat_roughness_map }
+        coat_normal_map: if sw.coat_normal.index != 0u32 { sw.coat_normal } else { base.coat_normal_map }
+        height_scale: hs
+        flip_normal_y: if sw.normal.index != 0u32 { sw.flip_normal_y } else { base.flip_normal_y }
+        ..base.clone()
+    }
+}
+
+/// Projects planar UVs onto `mesh` in physical metres so `1.0` UV equals
+/// `sw.width_m` x `sw.height_m` regardless of `unit_scale_m` (metres per scene unit).
+/// The tile centre lands at `origin`.
+pub fn PbrSwatch3D.project_m(
+    sw: PbrSwatch3D, mut mesh: Mesh3D, origin: V3, u_axis: V3, v_axis: V3, unit_scale_m: f32,
+) {
+    if sw.width_m <= 0.0 || sw.height_m <= 0.0 || unit_scale_m <= 0.0 ||
+       !std.f32.is_finite(sw.width_m + sw.height_m + unit_scale_m) {
+        return
+    }
+    swatch_project_planar(mut mesh, origin, u_axis, v_axis, unit_scale_m / sw.width_m, unit_scale_m / sw.height_m)
+}
+
+priv fn pbr_swatch_maps(sw: PbrSwatch3D) -> [Map3D; 8] {
+    [sw.albedo, sw.normal, sw.roughness, sw.metallic, sw.ao, sw.height, sw.coat_roughness, sw.coat_normal]
+}
+
+/// Serializes a baked `PbrSwatch3D` into the little-endian `BMSW` v1 format with
+/// a trailing 32-byte SHA-256 digest. All present channels must share one `(nx, ny)`
+/// size (`RGBA16Unorm` for `normal`/`coat_normal`, `RGBA8` for all other channels).
+pub fn encode_pbr_cache(g: Geometry3D, sw: PbrSwatch3D) -> std.bytes.Bytes fails { Error } {
+    if sw.width_m <= 0.0 || sw.height_m <= 0.0 || sw.height_scale_m < 0.0 ||
+       !std.f32.is_finite(sw.width_m + sw.height_m + sw.height_scale_m) {
+        fail err(ErrorKind.Verify, "bmsw: invalid swatch physical dimensions")
+    }
+    let recs = glbe_scan_maps(g.maps.view_of())?
+    let channels = pbr_swatch_maps(sw)
+    let nx = 0u32
+    let ny = 0u32
+    let mask = if sw.flip_normal_y { BMSW_BIT_FLIP_Y } else { 0u32 }
+    let payload_bytes = 0u64
+    for slot in 0u64..8u64 {
+        let m = channels[slot]
+        if m.index == 0u32 { continue }
+        let idx = m.index.to_u64() - 1
+        if idx >= recs.len() {
+            fail err(ErrorKind.Io, "bmsw: map index ${m.index} out of range")
+        }
+        let rec = recs[idx]
+        let ch = BMSW_CHANNELS[slot]
+        if rec.kind != ch.kind {
+            fail err(ErrorKind.Verify, "bmsw: unexpected map format in slot $slot")
+        }
+        if nx == 0u32 {
+            nx = rec.width
+            ny = rec.height
+        } else if rec.width != nx || rec.height != ny {
+            fail err(ErrorKind.Verify, "bmsw: mismatched channel dimensions in slot $slot")
+        }
+        mask = mask | ch.bit
+        payload_bytes += rec.word_len * 4
+    }
+    if (mask & BMSW_CHANNEL_MASK) == 0u32 || !pbr_dims_ok(nx, ny, sw.width_m, sw.height_m) {
+        fail err(ErrorKind.Verify, "bmsw: swatch must contain at least one baked >= 2x2 map")
+    }
+    let total = BMSW_HEADER_BYTES + payload_bytes + BMSW_SEAL_BYTES
+    if total > BMSW_MAX_BYTES {
+        fail err(ErrorKind.Verify, "bmsw: cache record exceeds 512 MiB")
+    }
+    let raw = Vec.filled<u8>(total, 0u8)
+    std.bytes.store_u32_le(mut raw.items, 0, 0x5753_4D42u32) // "BMSW"
+    std.bytes.store_u32_le(mut raw.items, 4, BMSW_VERSION)
+    std.bytes.store_u32_le(mut raw.items, 8, nx)
+    std.bytes.store_u32_le(mut raw.items, 12, ny)
+    std.bytes.store_u32_le(mut raw.items, 16, sw.width_m.to_bits())
+    std.bytes.store_u32_le(mut raw.items, 20, sw.height_m.to_bits())
+    std.bytes.store_u32_le(mut raw.items, 24, sw.height_scale_m.to_bits())
+    std.bytes.store_u32_le(mut raw.items, 28, mask)
+    let maps_view = g.maps.view_of()
+    let cursor = BMSW_HEADER_BYTES
+    for slot in 0u64..8u64 {
+        let m = channels[slot]
+        if m.index == 0u32 { continue }
+        let rec = recs[m.index.to_u64() - 1]
+        write_u32_slice_le(mut raw.view_of_mut(), cursor, maps_view, rec.word_off, rec.word_len)
+        cursor += rec.word_len * 4
+    }
+    let seal = std.crypto.sha256(raw.view_of()[0..cursor])
+    std.buf.copy_from_slice<u8>(mut raw.items, cursor, seal, 0, BMSW_SEAL_BYTES)
+    std.bytes.Bytes.from_vec(move raw)
+}
+
+/// Validates and decodes a `BMSW` v1 cache blob into `g`. Returns `.None` on
+/// corrupt, truncated, incompatible, or checksum-mismatched input without
+/// touching `g`. Fails only if `g`'s map bank lacks room.
+pub fn decode_pbr_cache(mut g: Geometry3D, data: [u8]) -> Option<PbrSwatch3D> fails { Error } {
+    if data.len() < BMSW_HEADER_BYTES + BMSW_SEAL_BYTES || data.len() > BMSW_MAX_BYTES {
+        return .None
+    }
+    if !std.bytes.eq(data[0..4], b"BMSW") || std.bytes.load_u32_le(data, 4) != BMSW_VERSION {
+        return .None
+    }
+    let nx = std.bytes.load_u32_le(data, 8)
+    let ny = std.bytes.load_u32_le(data, 12)
+    let width_m = std.f32.from_bits(std.bytes.load_u32_le(data, 16))
+    let height_m = std.f32.from_bits(std.bytes.load_u32_le(data, 20))
+    let height_scale_m = std.f32.from_bits(std.bytes.load_u32_le(data, 24))
+    let mask = std.bytes.load_u32_le(data, 28)
+    if (mask & 0xFFFF_FE00u32) != 0u32 || (mask & BMSW_CHANNEL_MASK) == 0u32 { return .None }
+    if !pbr_dims_ok(nx, ny, width_m, height_m) || !std.f32.is_finite(height_scale_m) || height_scale_m < 0.0 {
+        return .None
+    }
+    let texels = nx.to_u64() * ny.to_u64()
+    let expected = BMSW_HEADER_BYTES
+    let needed = 0u32
+    for slot in 0u64..8u64 {
+        let ch = BMSW_CHANNELS[slot]
+        if (mask & ch.bit) != 0u32 {
+            needed += 1u32
+            let add = texels * ch.stride
+            if add > BMSW_MAX_BYTES - expected { return .None }
+            expected += add
+        }
+    }
+    let end = expected
+    if end + BMSW_SEAL_BYTES != data.len() { return .None }
+    let digest = std.crypto.sha256(data[0..end])
+    if !std.bytes.eq(data[end..data.len()], digest) { return .None }
+    if g.map_count > MAP_MAX_COUNT - needed {
+        fail err(ErrorKind.Io, "bmsw: not enough room in Geometry3D map bank (need $needed)")
+    }
+    let total_words = (end - BMSW_HEADER_BYTES) / 4 + needed.to_u64() * 2
+    let mark = g.mark()
+    g.maps.reserve(total_words)
+    let sw = try {
+        let slots: [Map3D; 8] = [Map3D {}, Map3D {}, Map3D {}, Map3D {}, Map3D {}, Map3D {}, Map3D {}, Map3D {}]
+        let cursor = BMSW_HEADER_BYTES
+        for slot in 0u64..8u64 {
+            let ch = BMSW_CHANNELS[slot]
+            if (mask & ch.bit) == 0u32 { continue }
+            let byte_len = texels * ch.stride
+            let slice = data[cursor..(cursor + byte_len)]
+            slots[slot] = if ch.norm16 { g.normal_image16(nx, ny, slice)? } else { g.image(nx, ny, slice)? }
+            cursor += byte_len
+        }
+        PbrSwatch3D {
+            albedo: slots[0], normal: slots[1], roughness: slots[2], metallic: slots[3]
+            ao: slots[4], height: slots[5], coat_roughness: slots[6], coat_normal: slots[7]
+            width_m, height_m, height_scale_m
+            flip_normal_y: (mask & BMSW_BIT_FLIP_Y) != 0u32
+        }
+    } catch {
+        e => {
+            let _ = g.rewind(mark)
+            fail e
+        }
+    }
+    .Some(sw)
+}
+
+test "bloodshot.pbr_swatch3d: omits constant optional channels and allocates only varying maps" {
+    let flat = PbrSample3D { color: v3(0.3, 0.4, 0.5), height_m: 0.25, roughness: 0.6 }
+    let tile_flat: [PbrSample3D; 4] = [flat, flat, flat, flat]
+    let g = Geometry3D {}
+    let sw = g.bake_pbr16(tile_flat, 2u32, 2u32, 0.5, 0.5)?
+    assert g.map_count == 2u32
+    assert sw.albedo.index == 1u32 && sw.roughness.index == 2u32
+    assert sw.normal.index == 0u32 && sw.metallic.index == 0u32 && sw.ao.index == 0u32
+    assert sw.height.index == 0u32 && sw.coat_roughness.index == 0u32 && sw.coat_normal.index == 0u32
+    assert sw.height_scale_m == 0.0f32
+
+    let tile_full: [PbrSample3D; 4] = [
+        PbrSample3D {
+            color: v3(0.2, 0.3, 0.4), height_m: 0.01, roughness: 0.4, metallic: 0.0, ao: 1.0, coat_roughness: 0.2,
+            coat_height_m: 0.0
+        },
+        PbrSample3D {
+            color: v3(0.8, 0.3, 0.4), height_m: 0.03, roughness: 0.5, metallic: 0.8, ao: 0.5, coat_roughness: 0.2,
+            coat_height_m: 0.004
+        },
+        flat,
+        flat,
+    ]
+    let g2 = Geometry3D {}
+    let sw2 = g2.bake_pbr16(tile_full, 2u32, 2u32, 0.5, 0.25)?
+    assert g2.map_count == 8u32
+    assert sw2.albedo.index > 0u32 && sw2.normal.index > 0u32 && sw2.roughness.index > 0u32
+    assert sw2.metallic.index > 0u32 && sw2.ao.index > 0u32 && sw2.height.index > 0u32
+    assert sw2.coat_roughness.index > 0u32 && sw2.coat_normal.index > 0u32
+    assert std.f32.abs(sw2.height_scale_m - 0.24f32) < 1.0e-6
+}
+
+test "bloodshot.pbr_swatch3d: height normalization, normal16, apply, project_m, and BMSW round-trip" {
+    let base_s = PbrSample3D { color: v3(0.5, 0.25, 0.1), height_m: 0.10, roughness: 0.35 }
+    let tile: [PbrSample3D; 4] = [
+        base_s,
+        PbrSample3D { height_m: 0.12, ..base_s },
+        PbrSample3D { height_m: 0.11, ..base_s },
+        base_s,
+    ]
+    let g = Geometry3D {}
+    let sw = g.bake_pbr16(tile, 2u32, 2u32, 0.5, 1.0)?
+    assert g.map_count == 4u32
+    assert std.f32.abs(sw.height_scale_m - 0.02f32) < 1.0e-6
+    let recs = glbe_scan_maps(g.maps.view_of())?
+    assert recs[sw.normal.index.to_u64() - 1].kind == GLBE_MAP_NORM16
+    let hoff = recs[sw.height.index.to_u64() - 1].word_off
+    assert (g.maps[hoff] & 255u32) == 0u32 && (g.maps[hoff + 1] & 255u32) == 255u32
+
+    let keep = Map3D { index: 77u32 }
+    let m_m = sw.apply(Material3D { ao_map: keep }, 1.0f32)
+    let m_cm = sw.apply(Material3D { ao_map: keep }, 0.01f32)
+    assert m_m.ao_map.index == 77u32 && m_m.height_map.index == sw.height.index
+    assert std.f32.abs(m_m.height_scale - 0.02f32) < 1.0e-6
+    assert std.f32.abs(m_cm.height_scale - 2.0f32) < 1.0e-5
+
+    let mesh_m = Mesh3D.panel()
+    sw.project_m(mut mesh_m, v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 1.0f32)
+    let mesh_cm = Mesh3D.panel()
+    for i in 0..mesh_cm.positions.len() { mesh_cm.positions[i] = mesh_cm.positions[i].mul(100.0f32) }
+    sw.project_m(mut mesh_cm, v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.01f32)
+    for i in 0..mesh_m.uvs.len() {
+        assert std.f32.abs(mesh_m.uvs[i].u - mesh_cm.uvs[i].u) < 1.0e-5
+        assert std.f32.abs(mesh_m.uvs[i].v - mesh_cm.uvs[i].v) < 1.0e-5
+    }
+    assert std.f32.abs((mesh_m.uvs[1].u - mesh_m.uvs[0].u) - 2.0f32) < 1.0e-5
+    assert std.f32.abs((mesh_m.uvs[2].v - mesh_m.uvs[0].v) - 1.0f32) < 1.0e-5
+
+    let blob = encode_pbr_cache(g, sw)?
+    let g_dec = Geometry3D {}
+    let .Some(sw_dec) = decode_pbr_cache(mut g_dec, blob.view_of())? else { assert false; return }
+    assert g_dec.map_count == g.map_count && g_dec.maps.len() == g.maps.len()
+    for k in 0..g.maps.len() { assert g_dec.maps[k] == g.maps[k] }
+    assert std.f32.abs(sw_dec.height_scale_m - sw.height_scale_m) < 1.0e-7
+
+    let bad = std.bytes.Bytes.into_vec(move blob)
+    bad[40] = bad[40] ^ 1u8
+    let g_bad = Geometry3D {}
+    assert decode_pbr_cache(mut g_bad, bad.view_of())? is .None
+    assert g_bad.maps.len() == 0 && g_bad.map_count == 0u32
+    assert decode_pbr_cache(mut g_bad, bad.view_of()[0..16])? is .None
+
+    let nan_tile: [PbrSample3D; 4] = [PbrSample3D { metallic: std.f32.NAN }, base_s, base_s, base_s]
+    assert try {
+        let _ = g_bad.bake_pbr16(nan_tile, 2u32, 2u32, 1.0, 1.0)?
+        false
+    } catch { Error { kind: ErrorKind.Verify, .. } => true, Error { .. } => false }
+    assert g_bad.maps.len() == 0 && g_bad.map_count == 0u32
+}
+
+test "bloodshot.pbr_swatch3d: apply updates flip_normal_y with normal map and rejects overflowing slope scales" {
+    let gl_sw = PbrSwatch3D { normal: Map3D { index: 9u32 }, flip_normal_y: false }
+    let dx_sw = PbrSwatch3D { normal: Map3D { index: 10u32 }, flip_normal_y: true }
+    let no_norm = PbrSwatch3D { albedo: Map3D { index: 11u32 }, flip_normal_y: false }
+    assert !gl_sw.apply(Material3D { normal_map: Map3D { index: 5u32 }, flip_normal_y: true }, 1.0f32).flip_normal_y
+    assert dx_sw.apply(Material3D {}, 1.0f32).flip_normal_y
+    assert no_norm.apply(Material3D { normal_map: Map3D { index: 5u32 }, flip_normal_y: true }, 1.0f32).flip_normal_y
+
+    assert !pbr_dims_ok(2u32, 2u32, 1.0e-40f32, 1.0f32)
+    assert !pbr_dims_ok(2u32, 2u32, 1.0f32, 1.0e-40f32)
+    let s0 = PbrSample3D { height_m: 0.0 }
+    let tile: [PbrSample3D; 4] = [s0, PbrSample3D { height_m: 0.01, ..s0 }, s0, s0]
+    let g = Geometry3D {}
+    let rejected = try { let _ = g.bake_pbr16(tile, 2u32, 2u32, 1.0e-40f32, 1.0f32)?; false } catch {
+        Error { kind: ErrorKind.Verify, .. } => true
+        other => fail other
+    }
+    assert rejected && g.maps.len() == 0 && g.map_count == 0u32
+
+    assert pbr_dims_ok(8u32, 2u32, 2.0e38f32, 1.0f32)
+    assert std.f32.abs(swatch_slope_scale(8, 2.0e38f32) - 2.0e-38f32) < 1.0e-42f32
+    let wide = Vec.filled<PbrSample3D>(16, s0)
+    wide[2] = PbrSample3D { height_m: 1.0e38f32, ..s0 }
+    let gw = Geometry3D {}
+    let sww = gw.bake_pbr16(wide.view_of(), 8u32, 2u32, 2.0e38f32, 1.0f32)?
+    let recs = glbe_scan_maps(gw.maps.view_of())?
+    let noff = recs[sww.normal.index.to_u64() - 1].word_off
+    let rx = gw.maps[noff + 2] & 0xFFFFu32
+    let bz = gw.maps[noff + 3] & 0xFFFFu32
+    // dx = 2, dy = 0 -> n = (-2/sqrt(5), 0, 1/sqrt(5)) -> rx ~= 3459, bz ~= 47422.
+    assert rx > 3400u32 && rx < 3520u32 && bz > 47350u32 && bz < 47500u32
+}

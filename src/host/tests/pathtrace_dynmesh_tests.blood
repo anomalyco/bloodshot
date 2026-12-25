@@ -1,0 +1,501 @@
+/// Hermetic CPU and MetalRT tests for DynamicMesh3D (lifted 2M-vert / 4M-tri
+/// deforming-mesh cap, 1-pose and 2-pose shutter blur, multi-mesh interleaving,
+/// rest-pose revert, random-access purity under BLAS refit) and bounded
+/// motion-BLAS SLRU eviction.
+namespace bloodshot
+
+priv extern service DynMeshStatsHost {
+    @target(os: "macos")
+    fn stats(mut out: [u64]) -> u64 = "bloodshot_trace_blas_stats"
+}
+
+priv fn dm_grid_mesh(nx: u64, ny: u64, width: f32, height: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let nv = nx * ny
+    let nt = (nx - 1) * (ny - 1) * 2
+    m.positions.reserve(nv)
+    m.normals.reserve(nv)
+    m.uvs.reserve(nv)
+    m.indices.reserve(nt * 3)
+    let dx = if nx > 1 { 1.0 / (nx - 1).to_f32() } else { 1.0 }
+    let dy = if ny > 1 { 1.0 / (ny - 1).to_f32() } else { 1.0 }
+    for iy in 0..ny {
+        let v = iy.to_f32() * dy
+        let y = (v - 0.5) * height
+        for ix in 0..nx {
+            let u = ix.to_f32() * dx
+            let x = (u - 0.5) * width
+            m.vertex(v3(x, y, 0.0), v3(0.0, 0.0, 1.0), u, v)
+        }
+    }
+    for iy in 0..(ny - 1) {
+        let row = iy * nx
+        for ix in 0..(nx - 1) {
+            let a = row + ix
+            let b = a + 1
+            let c = a + nx
+            let d = c + 1
+            m.triangle(a, b, d)
+            m.triangle(a, d, c)
+        }
+    }
+    move m
+}
+
+@derive(Copy)
+priv struct WaveGridSource {
+    nx: u64
+    ny: u64
+    width: f32
+    height: f32
+    shift_x: f32 = 0.45
+    amp_z: f32 = 0.12
+    bad: bool = false
+}
+
+impl PatchSource for WaveGridSource {
+    fn sample_vertex(src: WaveGridSource, i: u64, t_ns: u64) -> PatchVertex {
+        let ix = i % src.nx
+        let iy = i / src.nx
+        let u = ix.to_f32() / (src.nx - 1).to_f32()
+        let v = iy.to_f32() / (src.ny - 1).to_f32()
+        let t = t_ns.to_f64().to_f32() / NS_PER_S.to_f64().to_f32()
+        let phase = u * 6.2831853 + t * 3.1415926
+        let x = (u - 0.5) * src.width + (t - 0.5) * src.shift_x
+        let y = (v - 0.5) * src.height + 0.08 * std.f32.sin(phase)
+        let z = src.amp_z * std.f32.cos(phase)
+        let dz_dx = -src.amp_z * 6.2831853 * std.f32.sin(phase) / src.width
+        let n = if src.bad { v3(0.0, 0.0, 0.0) } else { v3(-dz_dx, 0.0, 1.0) }
+        PatchVertex { point: v3(x, y, z), normal: n }
+    }
+}
+
+priv fn dm_spec(w: u32, h: u32) -> CanvasSpec {
+    CanvasSpec {
+        width_px: EvenPx(w)
+        height_px: EvenPx(h)
+        scale: BackingScale.OneX
+        shutter_deg: ShutterDeg(180u16)
+        shutter_samples: SubSamples(1u8)
+        ..CanvasSpec.hd1080p60()
+    }
+}
+
+priv fn dm_cam() -> Camera3D {
+    Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 36.0 }
+}
+
+priv fn dm_render_one<Rig: Painter>(
+    sc: Scene<Rig>, frame: u64, mut sh: CaptureShell, mut h: EvalHarness, mut lx: PostScratch,
+) -> Vec<u8> needs { Host, ui.WindowHost } fails { Error } {
+    let spec = sc.spec
+    let n = SubSamples(1u8)
+    let blur = BlurConfig { mode: .Fixed { samples: n }, kernel: .Hann, dither: false }
+    let prev: Option<FrameHash> = .None
+    let req = FrameRenderSpec { output: spec, frame, n_sub: n, blur }
+    let _ = render_frame_gpu(sc, req, mut sh, mut h, mut lx, mut prev)?
+    let size = spec.frame_bytes()
+    let out = std.buf.filled<u8>(size, 0u8)
+    let dst = std.buf.slice_mut<u8>(mut out, 0, size)
+    canvas_read_into(spec, mut dst)?
+    dst.to_vec()
+}
+
+priv fn dm_diff_bytes(a: Vec<u8>, b: Vec<u8>, len: u64) -> u64 {
+    let diff = 0u64
+    for i in 0..len {
+        if a[i] != b[i] { diff += 1 }
+    }
+    diff
+}
+
+priv fn dm_evict_resident_bank() needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let p = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(dm_cam(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+    s.instance(p, Transform3D {}, Material3D { emission: v3(0.1, 0.1, 0.1) })
+    let _ = trace_size(g, s, 4u32, 4u32)?
+}
+
+@derive(Copy)
+priv struct DmPick {
+    w: u32
+    h: u32
+    px: u32
+    py: u32
+    want_mesh: u32
+}
+
+priv fn dm_check_pick_finite(g: Geometry3D, s: Scene3D, p: DmPick)
+    needs { Host } fails { Error } {
+    let buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS, 0.0)
+    let out = std.buf.slice_mut<f32>(mut buf, 0, PICK_TOTAL_FLOATS)
+    let ok = Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, s.params,
+        s.patch.mesh, s.patch.data.view_of(), s.mat_exts.data, s.mat_exts.ext_of_draw,
+        p.w, p.h, p.px, p.py, mut out)
+    if ok == 0 { fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "dynmesh pick failed")) }
+    let view = std.buf.slice<f32>(buf, 0, PICK_TOTAL_FLOATS)
+    assert view[0] > 0.5
+    // Slots 11..13 and 32..35 are bit-cast u32 IDs/flags (see pick_decode_report).
+    for i in 0..11 { assert std.f32.is_finite(view[i]) }
+    for i in 14..32 { assert std.f32.is_finite(view[i]) }
+    assert std.f32.to_bits(view[12]) == p.want_mesh
+}
+
+priv struct SingleDynRig {
+    wall: MeshId
+    dyn: DynamicMesh3D
+    src: WaveGridSource
+    spp: u32
+    shutter_span_ns: u64
+    use_explicit_t: bool = false
+    t_open_ns: u64 = 0
+    t_close_ns: u64 = 0
+}
+
+impl Painter for SingleDynRig {
+    fn draw(r: SingleDynRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let q = Trace3D { sample_key: .Some(7u64), spp: r.spp, bounces: 1u32, denoise_passes: 0u32 }
+        stage.scene3d.begin(dm_cam(), q)
+        stage.scene3d.instance(r.wall, Transform3D.at(v3(0.0, 0.0, -0.6)).scaled(4.0, 4.0, 1.0),
+            Material3D { emission: v3(0.02, 0.02, 0.85) })
+        let mat = Material3D { emission: v3(1.0, 0.05, 0.02) }
+        let t0 = if r.use_explicit_t { r.t_open_ns } else { sample.t_ns }
+        let t1 = if r.use_explicit_t { r.t_close_ns } else { sample.t_ns + r.shutter_span_ns }
+        if r.dyn.two_pose {
+            stage.scene3d.dynamic_shutter_instance(r.dyn, r.src, t0, t1, Transform3D {}, Transform3D {}, mat)
+        } else {
+            stage.scene3d.dynamic_instance(r.dyn, r.src, t0, Transform3D {}, mat)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DmSingleCfg {
+    nx: u64
+    ny: u64
+    two_pose: bool
+    w: u32
+    h: u32
+    spp: u32
+    span_ns: u64
+}
+
+priv fn dm_single_scene(c: DmSingleCfg) -> Scene<SingleDynRig> fails { Error } {
+    let bank = Geometry3D {}
+    let wall = bank.add(Mesh3D.panel())
+    let dyn = bank.add_dynamic_mesh(dm_grid_mesh(c.nx, c.ny, 0.9, 0.7), c.two_pose)?
+    let _ = bank.add(Mesh3D.panel()) // ensure non-final slot works
+    let src = WaveGridSource { nx: c.nx, ny: c.ny, width: 0.9, height: 0.7 }
+    Scene<SingleDynRig> {
+        title: "DynMesh"
+        spec: dm_spec(c.w, c.h)
+        duration_ns: NS_PER_S * 4
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S * 4 }
+        geometry: move bank
+        rig: SingleDynRig { wall, dyn, src, spp: c.spp, shutter_span_ns: c.span_ns }
+        audio: []
+    }
+}
+
+priv struct MultiDynRig {
+    wall: MeshId
+    a: DynamicMesh3D
+    b: DynamicMesh3D
+    c: DynamicMesh3D
+    d: DynamicMesh3D
+    src: WaveGridSource
+    pose_a: bool = true
+    t_ns: u64 = 0
+}
+
+impl Painter for MultiDynRig {
+    fn draw(r: MultiDynRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let q = Trace3D { sample_key: .Some(13u64), spp: 8u32, bounces: 1u32, denoise_passes: 0u32 }
+        stage.scene3d.begin(dm_cam(), q)
+        stage.scene3d.instance(r.wall, Transform3D.at(v3(0.0, 0.0, -0.6)).scaled(5.0, 5.0, 1.0),
+            Material3D { emission: v3(0.02, 0.02, 0.5) })
+        let ta = Transform3D.at(v3(-0.65, 0.42, 0.0))
+        let tb = Transform3D.at(v3(0.65, 0.42, 0.0))
+        let tc = Transform3D.at(v3(-0.65, -0.42, 0.0))
+        let td = Transform3D.at(v3(0.65, -0.42, 0.0))
+        if r.pose_a {
+            stage.scene3d.dynamic_instance(r.a, r.src, r.t_ns, ta, Material3D { emission: v3(1.0, 0.05, 0.05) })
+        } else {
+            stage.scene3d.instance(r.a.mesh, ta, Material3D { emission: v3(1.0, 0.05, 0.05) })
+        }
+        stage.scene3d.dynamic_shutter_instance(r.b, r.src, r.t_ns, r.t_ns + NS_PER_S / 4, tb, tb,
+            Material3D { emission: v3(0.05, 1.0, 0.05) })
+        stage.scene3d.dynamic_instance(r.c, r.src, r.t_ns, tc, Material3D { emission: v3(1.0, 0.9, 0.05) })
+        stage.scene3d.dynamic_shutter_instance(r.d, r.src, r.t_ns, r.t_ns + NS_PER_S / 4, td, td,
+            Material3D { emission: v3(0.05, 0.9, 1.0) })
+    }
+}
+
+priv fn dm_quad_diff(a: Vec<u8>, b: Vec<u8>, w: u64, roi: TestRoi) -> u64 {
+    let diff = 0u64
+    for y in roi.y0..roi.y1 {
+        for x in roi.x0..roi.x1 {
+            let k = (y * w + x) * 4
+            if a[k] != b[k] || a[k + 1] != b[k + 1] || a[k + 2] != b[k + 2] {
+                diff += 1
+            }
+        }
+    }
+    diff
+}
+
+test "bloodshot.3d: DynamicMesh3D validates layout, duplicates, pose count, temporal and allows non-final shutter slots" {
+    assert DYN_MESH_MAX_VERTS == 2_097_152
+    assert DYN_MESH_MAX_TRIS == 4_194_304
+    let g = Geometry3D {}
+    let wall = g.add(Mesh3D.panel())
+    let d1 = g.add_dynamic_mesh(dm_grid_mesh(20, 20, 1.0, 1.0), false)?
+    let d2 = g.add_dynamic_mesh(dm_grid_mesh(4, 4, 1.0, 1.0), true)?
+    let tail_patch = g.add_patch(dm_grid_mesh(20, 20, 1.0, 1.0))?
+    assert d1.count == 400 && !d1.two_pose && d2.count == 16 && d2.two_pose && tail_patch.count == 400
+    assert (g.spans[d2.mesh.index.to_u64() * 4 + 1] & SPAN_MOVING) != 0u32
+
+    let src1 = WaveGridSource { nx: 20, ny: 20, width: 1.0, height: 1.0 }
+    let src2 = WaveGridSource { nx: 4, ny: 4, width: 1.0, height: 1.0 }
+    let c = dm_cam()
+    let s = Scene3D {}
+    for case in 0..7 {
+        let q = Trace3D {}
+        if case == 4 { q.temporal = .Some(Temporal3D { frame: 10 }) }
+        s.begin_shutter(c, c, q)
+        if case == 0 {
+            s.dynamic_instance(d1, WaveGridSource { bad: true, ..src1 }, 0, Transform3D {}, Material3D {})
+        } else if case == 1 {
+            s.dynamic_instance(d1, src1, 0, Transform3D {}, Material3D {})
+            s.dynamic_instance(d1, src1, NS_PER_S, Transform3D {}, Material3D {})
+        } else if case == 2 {
+            s.dynamic_shutter_instance(d1, src1, 0, NS_PER_S, Transform3D {}, Transform3D {}, Material3D {})
+        } else if case == 3 {
+            s.dynamic_instance(d2, src2, 0, Transform3D {}, Material3D {})
+        } else if case == 4 {
+            s.dynamic_instance(d1, src1, 0, Transform3D {}, Material3D {})
+        } else if case == 5 {
+            s.sampled_instance(tail_patch, src1, 0, Transform3D {}, Material3D {})
+            s.dynamic_instance(d1, src1, 0, Transform3D {}, Material3D {})
+        } else {
+            s.moving_instance(wall, Transform3D {}, Transform3D {}, Material3D {})
+            s.dynamic_instance(d1, src1, 0, Transform3D {}, Material3D {})
+            s.dynamic_shutter_instance(d2, src2, 0, NS_PER_S, Transform3D {}, Transform3D {}, Material3D {})
+        }
+        s.seal_patch(g)
+        let rejected = try { s.patch.check()?; false } catch {
+            Error { kind: .Verify, .. } => true
+            e => fail e
+        }
+        assert rejected == (case != 6)
+    }
+    // Verify UVs were copied into both poses of d2 (last vertex has u=1, v=1).
+    let p2_off = s.patch.entries[3]
+    assert s.patch.data[p2_off + 15 * 8 + 6] == 1.0 && s.patch.data[p2_off + 15 * 8 + 7] == 1.0
+    assert s.patch.data[p2_off + 31 * 8 + 6] == 1.0 && s.patch.data[p2_off + 31 * 8 + 7] == 1.0
+}
+
+test "bloodshot.gpu: 40k-vertex deforming mesh renders 1-pose and 2-pose shutter blur cleanly with zero NaNs" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost, std.sys.SystemStdio } {
+        // 200 x 200 = 40,000 vertices, 79,202 triangles (156x the old 256-vert cap).
+        let sc1 = dm_single_scene(DmSingleCfg {
+            nx: 200, ny: 200, two_pose: false, w: 64u32, h: 48u32, spp: 8u32, span_ns: 0
+        })?
+        assert sc1.rig.dyn.count == 40_000
+        let sh = open_headless_for(sc1.spec, sc1.title, sc1.fonts, sc1.images)?
+        defer sh.close()
+        let h = EvalHarness.new(sc1)
+        let lx = PostScratch.new()
+        let size = sc1.spec.frame_bytes()
+
+        sc1.rig.use_explicit_t = true
+        sc1.rig.t_open_ns = 0
+        let f1_t0 = dm_render_one(sc1, 0, mut sh, mut h, mut lx)?
+        sc1.rig.t_open_ns = NS_PER_S
+        let f1_t1 = dm_render_one(sc1, 0, mut sh, mut h, mut lx)?
+        let moved_1p = dm_diff_bytes(f1_t0, f1_t1, size)
+        assert moved_1p > 150
+
+        // Linear-radiance pick check on 40k-vert 1-pose DynamicMesh3D (zero NaNs/Infs).
+        let ps = Scene3D {}
+        ps.begin(dm_cam(), Trace3D { sample_key: .Some(7u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32 })
+        ps.instance(sc1.rig.wall, Transform3D.at(v3(0.0, 0.0, -0.6)).scaled(4.0, 4.0, 1.0),
+            Material3D { emission: v3(0.02, 0.02, 0.85) })
+        ps.dynamic_instance(sc1.rig.dyn, sc1.rig.src, NS_PER_S / 2, Transform3D {},
+            Material3D { emission: v3(1.0, 0.05, 0.02) })
+        ps.seal_patch(sc1.geometry)
+        ps.patch.check()?
+        dm_check_pick_finite(sc1.geometry, ps, DmPick {
+            w: 64u32, h: 48u32, px: 32u32, py: 24u32, want_mesh: sc1.rig.dyn.mesh.index
+        })?
+
+        // 40k-vert 2-pose shutter-open/shutter-close deformation motion blur.
+        let sc2 = dm_single_scene(DmSingleCfg {
+            nx: 200, ny: 200, two_pose: true, w: 64u32, h: 48u32, spp: 16u32, span_ns: 0
+        })?
+        assert sc2.rig.dyn.count == 40_000
+        let h2 = EvalHarness.new(sc2)
+        sc2.rig.use_explicit_t = true
+        sc2.rig.t_open_ns = 0; sc2.rig.t_close_ns = 0
+        let f2_t0 = dm_render_one(sc2, 0, mut sh, mut h2, mut lx)?
+        sc2.rig.t_open_ns = 0; sc2.rig.t_close_ns = NS_PER_S
+        let f2_blur = dm_render_one(sc2, 0, mut sh, mut h2, mut lx)?
+        sc2.rig.t_open_ns = NS_PER_S; sc2.rig.t_close_ns = NS_PER_S
+        let f2_t1 = dm_render_one(sc2, 0, mut sh, mut h2, mut lx)?
+        let moved_2p = dm_diff_bytes(f2_t0, f2_t1, size)
+        let blurred_2p = dm_diff_bytes(f2_t0, f2_blur, size)
+        let blurred_vs_t1 = dm_diff_bytes(f2_t1, f2_blur, size)
+        std.sys.Stdio.eprintln("dynmesh 40k: moved_1p=$moved_1p moved_2p=$moved_2p blurred_t0=$blurred_2p blurred_t1=$blurred_vs_t1")
+        assert moved_2p > 150 && blurred_2p > 100 && blurred_vs_t1 > 100
+    }
+}
+
+test "bloodshot.gpu: multiple dynamic meshes in one frame interleave with static meshes and revert cleanly" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost } {
+        let bank = Geometry3D {}
+        let wall = bank.add(Mesh3D.panel())
+        let a = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), false)?
+        let _ = bank.add(Mesh3D.panel())
+        let b = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), true)?
+        let c = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), false)?
+        let d = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), true)?
+        let _ = bank.add(Mesh3D.panel())
+        let src = WaveGridSource { nx: 12, ny: 12, width: 0.5, height: 0.4, shift_x: 0.32, amp_z: 0.08 }
+        let sc = Scene<MultiDynRig> {
+            title: "MultiDyn"
+            spec: dm_spec(96u32, 64u32)
+            duration_ns: NS_PER_S * 2
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S * 2 }
+            geometry: move bank
+            rig: MultiDynRig { wall, a, b, c, d, src }
+            audio: []
+        }
+        let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
+        defer sh.close()
+        let h = EvalHarness.new(sc)
+        let lx = PostScratch.new()
+        let size = sc.spec.frame_bytes()
+
+        sc.rig.t_ns = 0; sc.rig.pose_a = true
+        let f0 = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+        sc.rig.t_ns = NS_PER_S; sc.rig.pose_a = true
+        let f1 = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+        // All four quadrants (two 1-pose + two 2-pose dynamic meshes) must visibly move.
+        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 0, y0: 0, x1: 48, y1: 32 }) > 20
+        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 48, y0: 0, x1: 96, y1: 32 }) > 20
+        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 0, y0: 32, x1: 48, y1: 64 }) > 20
+        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 48, y0: 32, x1: 96, y1: 64 }) > 20
+
+        // Revert mesh `a` to rest pose while b/c/d remain posed; must match a cold render bit-for-bit.
+        sc.rig.pose_a = false
+        let reverted_warm = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+        dm_evict_resident_bank()?
+        let reverted_cold = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+        assert dm_diff_bytes(reverted_warm, reverted_cold, size) == 0
+        assert dm_diff_bytes(f1, reverted_warm, size) > 20
+    }
+}
+
+test "bloodshot.gpu: DynamicMesh3D random-access purity matches frame 5 cold vs after frames 0..4" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost, DynMeshStatsHost, std.sys.SystemStdio } {
+        for mode in 0..2 {
+            let two_pose = mode == 1
+            let sc = dm_single_scene(DmSingleCfg {
+                nx: 24, ny: 24, two_pose, w: 64u32, h: 48u32, spp: 8u32, span_ns: NS_PER_S / 12
+            })?
+            let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
+            defer sh.close()
+            let h = EvalHarness.new(sc)
+            let lx = PostScratch.new()
+            let size = sc.spec.frame_bytes()
+
+            let st0: [u64; 12] = [0u64; 12]
+            assert DynMeshStatsHost.stats(mut st0) == 1u64
+            dm_evict_resident_bank()?
+            let cold5 = dm_render_one(sc, 5, mut sh, mut h, mut lx)?
+
+            dm_evict_resident_bank()?
+            for f in 0..5 {
+                let _ = dm_render_one(sc, f, mut sh, mut h, mut lx)?
+            }
+            let seq5 = dm_render_one(sc, 5, mut sh, mut h, mut lx)?
+            let st1: [u64; 12] = [0u64; 12]
+            assert DynMeshStatsHost.stats(mut st1) == 1u64
+            let refits = st1[9] - st0[9]
+            let diff = dm_diff_bytes(cold5, seq5, size)
+            std.sys.Stdio.eprintln("dynmesh purity two_pose=$two_pose: refits=$refits diff_bytes=$diff")
+            assert refits >= 6
+            assert diff == 0
+        }
+    }
+}
+
+test "bloodshot.gpu: 30-frame 20k-vertex 2-pose streaming keeps dynamic slots and motion-BLAS SLRU bounded" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost, DynMeshStatsHost, std.sys.SystemStdio } {
+        // (d1) 30 frames of DynamicMesh3D 2-pose (200 x 100 = 20,000 verts, 39,402 tris).
+        let sc = dm_single_scene(DmSingleCfg {
+            nx: 200, ny: 100, two_pose: true, w: 32u32, h: 24u32, spp: 2u32, span_ns: NS_PER_S / 30
+        })?
+        assert sc.rig.dyn.count == 20_000
+        let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
+        defer sh.close()
+        let h = EvalHarness.new(sc)
+        let lx = PostScratch.new()
+        dm_evict_resident_bank()?
+        let s_before: [u64; 12] = [0u64; 12]
+        let s_f1: [u64; 12] = [0u64; 12]
+        let s_f10: [u64; 12] = [0u64; 12]
+        let s_f29: [u64; 12] = [0u64; 12]
+        assert DynMeshStatsHost.stats(mut s_before) == 1u64
+        for f in 0..30 {
+            let _ = dm_render_one(sc, f, mut sh, mut h, mut lx)?
+            if f == 1 { assert DynMeshStatsHost.stats(mut s_f1) == 1u64 }
+            if f == 10 { assert DynMeshStatsHost.stats(mut s_f10) == 1u64 }
+            if f == 29 { assert DynMeshStatsHost.stats(mut s_f29) == 1u64 }
+        }
+        std.sys.Stdio.eprintln("dynmesh stream d1 (DynamicMesh3D 20k 2-pose x30): f1 slots=${s_f1[7]} dyn_bytes=${s_f1[8]} mtl=${s_f1[11]} | f10 slots=${s_f10[7]} dyn_bytes=${s_f10[8]} mtl=${s_f10[11]} | f29 slots=${s_f29[7]} dyn_bytes=${s_f29[8]} mtl=${s_f29[11]} refits=${s_f29[9] - s_before[9]} motion_slru=${s_f29[2]}")
+        assert s_f29[7] == 1 && s_f29[8] == s_f1[8] && s_f29[9] - s_before[9] == 30
+        assert s_f29[2] == s_before[2]
+
+        // (d2) 30 frames of fresh Geometry3D.shutter_mesh 2-pose (20,000 verts, 39,402 tris)
+        // alongside a static subdivided sphere to verify SLRU motion-BLAS eviction & zero NaNs.
+        let m_before: [u64; 12] = [0u64; 12]
+        let m_f16: [u64; 12] = [0u64; 12]
+        let m_f29: [u64; 12] = [0u64; 12]
+        assert DynMeshStatsHost.stats(mut m_before) == 1u64
+        for f in 0..30 {
+            let g = Geometry3D {}
+            let ball = g.add(Mesh3D.sphere(0.2, 3))
+            let open = dm_grid_mesh(200, 100, 0.9, 0.7)
+            let shift = 0.01 * (f + 1).to_f32()
+            let close: Vec<V3> = []
+            close.reserve(open.positions.len())
+            for p in open.positions.view_of() {
+                close.push(v3(p.x + shift, p.y + 0.02 * std.f32.sin(p.x * 4.0 + shift * 5.0), p.z))
+            }
+            let fixed: [V3; 0] = []
+            let ribbon = g.shutter_mesh(move open, close.view_of(), fixed)?
+            let s = Scene3D {}
+            s.begin(dm_cam(), Trace3D { sample_key: .Some(23u64), spp: 2u32, bounces: 1u32, denoise_passes: 0u32 })
+            s.instance(ball, Transform3D.at(v3(0.0, 0.0, -0.8)), Material3D { emission: v3(0.1, 0.2, 0.8) })
+            s.instance(ribbon, Transform3D {}, Material3D { emission: v3(0.9, 0.2, 0.1) })
+            let px = trace_size(g, s, 16u32, 12u32)?
+            for j in 0..px.len() { assert std.f32.is_finite(px[j]) }
+            if f == 16 { assert DynMeshStatsHost.stats(mut m_f16) == 1u64 }
+            if f == 29 { assert DynMeshStatsHost.stats(mut m_f29) == 1u64 }
+        }
+        let evicted = m_f29[4] - m_before[4]
+        std.sys.Stdio.eprintln("dynmesh stream d2 (shutter_mesh 20k 2-pose x30): f16 motion=${m_f16[2]}/${m_f16[3]}B mtl=${m_f16[11]} | f29 motion=${m_f29[2]}/${m_f29[3]}B total_slru=${m_f29[0]}/${m_f29[1]}B evicted=$evicted scratch=${m_f29[5]}B heap=${m_f29[6]}B dyn_slots=${m_f29[7]} mtl=${m_f29[11]}")
+        assert m_f29[2] <= 16
+        assert m_f29[3] <= 32 * 1024 * 1024
+        assert m_f29[1] <= 192 * 1024 * 1024
+        assert evicted >= 14
+        assert m_f29[7] == 0
+    }
+}

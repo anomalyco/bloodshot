@@ -1,0 +1,472 @@
+/// Render independent, resumable camera rolls, develop lossless RGB negatives, join one continuous
+/// WAV score, and inspect prints against a matched workprint.
+///
+///   blood run tools.rolls.main -- shoot plan.json parts [--at 0 60]
+///   blood run tools.rolls.main -- finish plan.json parts mix.wav movie.mp4
+///   blood run tools.rolls.main -- inspect movie.mp4 approved.mp4
+///   blood run tools.rolls.main -- picture shot.rgb.mov out [--native]
+///   blood run tools.rolls.main -- join [--host-bt709] film.mp4 mix.wav out/1080p.mp4
+namespace tools.rolls
+
+// ── Rolls ──────────────────────────────────────────────────────────────────────────────────────
+
+priv struct Cut { first: u64, end: u64, film: Option<str>, samples: Option<u64>, env: Vec<(str, str)> }
+priv struct Plan {
+    film: str, assets: Vec<str>, first: u64, frames: u64, width: u64, height: u64, fps: u64, samples: u64, degrees: str,
+    has_scale: bool, scale: u64, print_crf: Option<u64>, cuts: Vec<Cut>
+}
+priv struct Scene {
+    film: str, sources: Vec<(str, str)>, developer: str, width: u64, height: u64, fps: u64, samples: u64, degrees: str,
+    has_scale: bool, scale: u64, print_crf: Option<u64>
+}
+
+priv fn walk_entries(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let child_rel = if rel.len() == 0 { entry.name.clone() } else { "$rel/${entry.name}" }
+        out.push(child_rel.clone())
+        if entry.kind == .Dir { walk_entries(std.path.join(dir, entry.name), child_rel, mut out)? }
+    }
+}
+
+priv fn build_scene(folder: str, plan: Plan, film: str) -> Scene needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let sources: Vec<(str, str)> = []; let roots: Vec<str> = [film.clone()]; push_all(mut roots, plan.assets)
+    for name in roots {
+        let norm = std.path.normalize(name); let entry = std.path.join(folder, norm); let rels: Vec<str> = []
+        if is_dir_follow(entry) {
+            walk_entries(entry, norm, mut rels)?; if rels.len() == 0 { fail refused("empty source $entry") }; rels.sort()
+        }
+        else { rels.push(norm) }
+        for r in rels {
+            let p = std.path.join(folder, r); let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+            if st.kind == .Dir || (std.path.file_name_view(p) is .Some(bn) && bn == ".DS_Store") { continue }
+            set_kv(mut sources, move r.clone(), move hash_file(p)?)
+        }
+    }
+    Scene {
+        film: film.clone(), sources, developer: developer_digest(plan.width, plan.height), width: plan.width, height: plan.height,
+        fps: plan.fps, samples: plan.samples, degrees: plan.degrees.clone(), has_scale: plan.has_scale, scale: plan.scale,
+        print_crf: plan.print_crf
+    }
+}
+
+priv fn opt_range(obj: view std.json.Value, key: str, lo: i64, hi: i64, msg: str) -> Option<u64> fails { Refused } {
+    if obj.get_view(key).is_none() { return .None }
+    let v = get_i(obj, key) ?? (lo - 1)
+    if v < lo || v > hi { fail refused(msg) }
+    .Some(v.to_u64())
+}
+
+priv fn parse_plan(doc: std.json.Value) -> Plan fails { Refused } {
+    let frames = get_i(doc, "frames") ?? -1; let width = get_i(doc, "width") ?? -1; let height = get_i(doc, "height") ?? -1
+    let fps = get_i(doc, "fps") ?? -1; let samples = get_i(doc, "samples") ?? -1
+    if frames <= 0 || width <= 0 || height <= 0 || fps <= 0 || samples <= 0 { fail refused("invalid raster or clock") }
+    let first = if doc.get_view("first") is .Some(v) { strict_i64(v) ?? -1 } else { 0i64 }
+    let (deg_ok, deg_text): (bool, str) = if doc.get_view("degrees") is .Some(.Number { value }) {
+        let d = std.num.parse_f64(value.text) catch { std.Malformed { .. } => -1.0 }
+        (d >= 0.0 && d <= 360.0, if is_int_text(value.text) { value.text.clone() } else { fmt_f64(d) })
+    } else { (false, "") }
+    if first < 0 || fps > 60 || (width % 2) != 0 || (height % 2) != 0 || samples > 16 || !deg_ok {
+        fail refused("unsupported clock or shutter")
+    }
+    let scale_opt = opt_range(doc, "scale", 1, 2, "scale must be 1 or 2")?
+    let print_crf = opt_range(doc, "print_crf", 1, 51, "expected a print CRF in 1..51")?
+    let .Some(film) = get_s(doc, "film") else { fail refused("missing film") }
+    let .Some(assets_v) = doc.get_view("assets") else { fail refused("missing assets") }
+    if !assets_v.is_array() { fail refused("assets must be a list") }
+    let assets: Vec<str> = []
+    for i in 0..assets_v.len() {
+        let .Some(item) = assets_v.at_view(i) else { continue }
+        let .Some(s) = item.as_str() else { fail refused("assets must be strings") }; assets.push(s)
+    }
+    let .Some(cuts_v) = doc.get_view("cuts") else { fail refused("missing cuts") }
+    let start = first; let cuts: Vec<Cut> = []
+    for i in 0..cuts_v.len() {
+        let .Some(part) = cuts_v.at_view(i) else { continue }
+        let end_opt = get_i(part, "end"); let end_i = end_opt ?? -1
+        if end_opt.is_none() || end_i <= start { fail refused("bad interval [$start,$end_i)") }
+        if part is .Object { keys, .. } {
+            for ki in 0..keys.len() {
+                let k = keys[ki]; if k != "end" && k != "env" && k != "film" && k != "samples" { fail refused("unexpected cut argument") }
+            }
+        } else { fail refused("unexpected cut argument") }
+        let cut_samples = opt_range(part, "samples", 1, 16, "cut shutter must be in 1..16")?
+        let env: Vec<(str, str)> = []
+        if part.get_view("env") is .Some(ev) {
+            if ev is .Object { keys, values } {
+                for ki in 0..keys.len() {
+                    let .Some(sv) = values[ki].as_str() else { fail refused("cut environment values must be strings") }
+                    set_kv(mut env, move keys[ki].clone(), move sv)
+                }
+            } else { fail refused("cut environment values must be strings") }
+        }
+        let cut_film: Option<str> = if part.get_view("film").is_some() {
+            let s = get_s(part, "film") ?? ""; if s.len() == 0 { fail refused("invalid pickup executable") }; .Some(s)
+        } else { .None }
+        cuts.push(Cut { first: start.to_u64(), end: end_i.to_u64(), film: cut_film, samples: cut_samples, env })
+        start = end_i
+    }
+    if start != first + frames { fail refused("plan does not cover delivery") }
+    Plan {
+        film, assets, first: first.to_u64(), frames: frames.to_u64(), width: width.to_u64(), height: height.to_u64(),
+        fps: fps.to_u64(), samples: samples.to_u64(), degrees: deg_text, has_scale: scale_opt.is_some(), scale: scale_opt ?? 1,
+        print_crf, cuts
+    }
+}
+
+priv fn push_kv_obj(mut out: std.bytes.Bytes, pairs: [(str, str)]) {
+    out.push_str("{")
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, pairs[i].0)
+        out.push_str(":")
+        std.json.push_str(mut out, pairs[i].1)
+    }
+    out.push_str("}")
+}
+
+priv fn push_shot_json(mut out: std.bytes.Bytes, shot: Cut, sorted: bool) {
+    out.push_str("{\"end\":${shot.end},\"env\":")
+    if sorted { push_kv_obj(mut out, sort_kvs(shot.env)) } else { push_kv_obj(mut out, shot.env) }
+    if shot.film is .Some(f) { out.push_str(",\"film\":"); std.json.push_str(mut out, f) }
+    out.push_str(",\"first\":${shot.first}")
+    if shot.samples is .Some(s) { out.push_str(",\"samples\":$s") }
+    out.push_str("}")
+}
+
+/// SHA-256 of `json.dumps([scene, shot], sort_keys=True, separators=(",", ":"))`.
+priv fn identity(scene: Scene, shot: Cut) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[{\"degrees\":${scene.degrees},\"developer\":")
+    std.json.push_str(mut out, scene.developer)
+    out.push_str(",\"fps\":${scene.fps}")
+    if scene.print_crf is .Some(c) { out.push_str(",\"print_crf\":$c") }
+    out.push_str(",\"raster\":[${scene.width},${scene.height}],\"samples\":${scene.samples}")
+    if scene.has_scale { out.push_str(",\"scale\":${scene.scale}") }
+    out.push_str(",\"sources\":"); push_kv_obj(mut out, sort_kvs(scene.sources)); out.push_str("},")
+    push_shot_json(mut out, shot, true); out.push_str("]")
+    std.enc.hex_32(std.crypto.sha256(out.view_of()))
+}
+
+priv fn timing(file: str, width: u64, height: u64, fps: Frac, n: u64) needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let v = check_picture(file, false)?
+    if (get_i(v, "width") ?? 0).to_u64() != width || (get_i(v, "height") ?? 0).to_u64() != height || nb_frames(v, file)? != n ||
+        stream_fps(v, file)? != fps {
+        fail refused("$file: wrong delivery size or duration")
+    }
+    let raw = run_cmd("ffprobe",
+        move ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,duration,flags", "-of", "json", file.clone()], true)?
+    let bad = refused("$file: broken handoff or timestamp")
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail bad }
+    let .Some(packets) = doc.get_view("packets") else { fail bad }
+    let tb = parse_frac(get_s(v, "time_base") ?? "0/1")?; let step = frac(fps.den * tb.den, fps.num * tb.num)?
+    if packets.len() != n || (n > 0 && step.den != 1) { fail bad }
+    if n == 0 { return }
+    if !(if packets.at_view(0) is .Some(p) { get_s(p, "flags") ?? "" } else { "" }).contains("K") { fail bad }
+    let pts: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Some(p) = packets.at_view(i) else { fail bad }
+        let .Some(pv) = get_i(p, "pts") else { fail bad }
+        if get_i(p, "duration") != .Some(step.num) { fail bad }
+        pts.push(pv)
+    }
+    pts.sort()
+    for i in 0..n { if pts[i] != i.to_i64() * step.num { fail bad } }
+}
+
+priv fn frame_hashes(negative: str, n: u64) -> Vec<str> needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let data = run_cmd("ffmpeg",
+        move ["-nostdin", "-v", "error", "-y", "-xerror", "-i", negative.clone(), "-map", "0:v:0", "-pix_fmt", "rgb24", "-fps_mode",
+        "passthrough", "-f", "framehash", "-"], true)?
+    let frames: Vec<str> = []
+    for raw_line in std.text.split(data, "\n") {
+        let line = raw_line.trim_end(); if line.len() == 0 || line.starts_with("#") { continue }
+        let p = std.text.split(line, ","); let idx = frames.len().to_i64()
+        if p.len() != 6 || parse_i(p[0].trim()) != .Some(0) || parse_i(p[1].trim()) != .Some(idx) ||
+            parse_i(p[2].trim()) != .Some(idx) || parse_i(p[3].trim()) != .Some(1) {
+            fail refused("wrong exposure clock")
+        }
+        frames.push(p[5].trim())
+    }
+    if frames.len() != n { fail refused("incomplete camera negative") }
+    frames
+}
+
+priv fn is_digest(v: str) -> bool {
+    if v.len() != 64 { return false }
+    for i in 0..64 { let b = v.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+priv fn camera_hashes(log: str, first: u64, end: u64) -> Vec<str> fails { Refused } {
+    let frames: Vec<str> = []
+    for raw_line in std.text.split(log, "\n") {
+        let line = raw_line.trim_end(); if !line.starts_with("frame-sha256 ") { continue }
+        let w = std.text.split_whitespace(line); if w.len() != 3 { fail refused("invalid BGRA hash") }
+        if parse_u(w[1]) != .Some(first + frames.len()) { fail refused("skipped or repeated frame number") }
+        let d = if w[2] == "repeat" {
+            if frames.len() == 0 { fail refused("cannot repeat before first exposure") }
+            frames[frames.len() - 1].clone()
+        } else { w[2].clone() }
+        if !is_digest(d) { fail refused("invalid BGRA hash") }
+        frames.push(d)
+    }
+    if frames.len() != end - first { fail refused("incomplete camera exposure log") }
+    frames
+}
+
+priv fn roll_names(parts: str, shot: Cut) -> (str, str) {
+    let s = std.path.join(parts, "f${pad6(shot.first)}-${pad6(shot.end)}"); ("$s.mp4", "$s.json")
+}
+priv fn scene_idx(scenes: [Scene], film: str) -> u64 { for i in 0..scenes.len() { if scenes[i].film == film { return i } }; 0 }
+priv fn shot_scene_idx(scenes: [Scene], shot: Cut, fallback: str) -> u64 {
+    if shot.film is .Some(f) { scene_idx(scenes, f) } else { scene_idx(scenes, fallback) }
+}
+
+priv fn shot_matches_json(val: view std.json.Value, shot: Cut) -> bool {
+    let want_n: u64 = 3 + (if shot.film.is_some() { 1 } else { 0 }) + (if shot.samples.is_some() { 1 } else { 0 })
+    if val is .Object { keys, .. } {
+        let uniq: Vec<str> = []; for i in 0..keys.len() { if !uniq.contains(keys[i]) { uniq.push(keys[i].clone()) } }
+        if uniq.len() != want_n { return false }
+    } else { return false }
+    let s_opt: Option<i64> = if shot.samples is .Some(s) { .Some(s.to_i64()) } else { .None }
+    if get_i(val, "first") != .Some(shot.first.to_i64()) || get_i(val, "end") != .Some(shot.end.to_i64()) ||
+        get_s(val, "film") != shot.film || get_i(val, "samples") != s_opt { return false }
+    let got_env: Vec<(str, str)> = []
+    if val.get_view("env") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let .Some(sv) = values[i].as_str() else { return false }; set_kv(mut got_env, move keys[i].clone(), move sv)
+        }
+    } else { return false }
+    sort_kvs(got_env) == sort_kvs(shot.env)
+}
+
+priv fn verified(parts: str, scene: Scene, shot: Cut) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let (video, manifest) = roll_names(parts, shot); let receipt = parse_json_file(manifest)?
+    let shot_ok = if receipt.get_view("shot") is .Some(sv) { shot_matches_json(sv, shot) } else { false }
+    if get_s(receipt, "recipe") != .Some(identity(scene, shot)) || !shot_ok { fail refused("$video: different scene or settings") }
+    if get_s(receipt, "sha256") != .Some(hash_file(video)?) { fail refused("$video: bytes changed during transfer") }
+    let n = shot.end - shot.first; let fmt = if scene.print_crf.is_some() { "bgra" } else { "rgb24" }
+    let ok = (get_s(receipt, "pixel_format") ?? "rgb24") == fmt
+    if ok && receipt.get_view("exposures") is .Some(hv) && hv.is_array() && hv.len() == n {
+        for i in 0..n {
+            if !(if hv.at_view(i) is .Some(it) && it.as_str() is .Some(d) { is_digest(d) } else { false }) { ok = false; break }
+        }
+    } else { ok = false }
+    if !ok { fail refused("$video: incomplete $fmt exposure record") }
+    timing(video, scene.width, scene.height, Frac { num: scene.fps.to_i64(), den: 1 }, n)?
+    receipt
+}
+
+priv fn host_arch() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("uname"); cmd.args = ["-m"]; cmd.stderr = .Null
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status == (std.sys.Exit.Code { code: 0 }) { ran.stdout.trim() } else { "unknown" }
+}
+
+priv fn shoot(folder: str, scene: Scene, shot: Cut, parts: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let (dest, report) = roll_names(parts, shot)
+    if std.sys.Fs.exists(report)? && std.sys.Fs.exists(dest)? {
+        let _ = verified(parts, scene, shot)?; std.sys.Stdio.write_out("verified cached roll $dest\n")?; return
+    }
+    let start = std.sys.Clock.now(); std.sys.Stdio.write_out("exposing [${shot.first},${shot.end})\n")?
+    let tmp = mktemp_dir(parts, "shoot")?; defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let env_pairs: Vec<(str, str)> = []
+    for k in ["PATH", "HOME", "TMPDIR", "LANG"] { if std.sys.Env.var(k) is .Some(v) { set_kv(mut env_pairs, move k.clone(), move v) } }
+    for p in shot.env { set_kv(mut env_pairs, move p.0.clone(), move p.1.clone()) }
+    let env_vec: Vec<str> = []; for p in env_pairs { env_vec.push("${p.0}=${p.1}") }
+    let cmd = std.sys.command(std.path.join(folder, scene.film))
+    cmd.cwd = folder.clone(); cmd.env = .Some(env_vec); cmd.stdout = .Inherit
+    cmd.args = ["--no-audio", "--size", "${scene.width}x${scene.height}", "--scale", "${scene.scale}", "--fps", "${scene.fps}",
+        "--shutter-samples", "${shot.samples ?? scene.samples}", "--shutter-deg", scene.degrees.clone(), "--from", "f${shot.first}",
+        "--to", "f${shot.end}"]
+    let n = shot.end - shot.first
+    let part = ""
+    let hashes: Vec<str> = []
+    let rendered: u64 = 0
+    if scene.print_crf is .Some(crf) {
+        part = std.path.join(tmp, "roll.mp4"); cmd.stderr = .Capture
+        push_all(mut cmd.args, ["--frame-hashes", "--preset", "print", "--crf", "$crf", "--render", part.clone()])
+        let ran = std.sys.Process.run_status(cmd)?
+        if ran.status != (std.sys.Exit.Code { code: 0 }) {
+            fail refused("failed to print [${shot.first},${shot.end}): ${tail_utf8(ran.stderr, 2400)}")
+        }
+        rendered = std.sys.Clock.now(); hashes = camera_hashes(ran.stderr, shot.first, shot.end)?
+    } else {
+        let neg = std.path.join(tmp, "roll.rgb.mov"); cmd.stderr = .Inherit
+        push_all(mut cmd.args, ["--backend", "ffmpeg", "--render", neg.clone()])
+        if std.sys.Process.run_status(cmd)?.status != (std.sys.Exit.Code { code: 0 }) {
+            fail refused("Command '${cmd.program}' returned non-zero exit status")
+        }
+        rendered = std.sys.Clock.now(); hashes = frame_hashes(neg, n)?; picture(neg, tmp, true)?
+        part = std.path.join(tmp, "${scene.height}p.mp4")
+    }
+    timing(part, scene.width, scene.height, Frac { num: scene.fps.to_i64(), den: 1 }, n)?
+    let render_s = std.f64.round_ties_even((rendered - start).to_f64() / 1e6) / 1000.0
+    let total_s = std.f64.round_ties_even((std.sys.Clock.now() - start).to_f64() / 1e6) / 1000.0
+    let sys_name = match std.os.target() { .MacOs => "Darwin", .Linux => "Linux", .Windows => "Windows", .Wasm => "Wasm" }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("{\"recipe\":\"${identity(scene, shot)}\",\"shot\":"); push_shot_json(mut raw, shot, false)
+    raw.push_str(",\"sha256\":\"${hash_file(part)?}\",\"exposures\":[")
+    for i in 0..hashes.len() { if i > 0 { raw.push_str(",") }; std.json.push_str(mut raw, hashes[i]) }
+    raw.push_str("],\"pixel_format\":\"${if scene.print_crf.is_some() { "bgra" } else { "rgb24" }}\",\"system\":\"$sys_name\",\"arch\":")
+    std.json.push_str(mut raw, host_arch()?)
+    raw.push_str(",\"render_seconds\":${fmt_f64(render_s)},\"total_seconds\":${fmt_f64(total_s)}}")
+    let note = std.path.join(tmp, "receipt.json")
+    std.sys.write_text(note, "${pretty_json(std.bytes.Bytes.into_str_lossy(move raw))?}\n")?
+    std.sys.Fs.rename(part, dest)?; std.sys.Fs.rename(note, report)?
+    std.sys.Stdio.write_out("accepted $dest ${fmt_f64(render_s)} seconds\n")?
+}
+
+priv struct FinishSpec { default_film: str, parts: str, score: str, movie: str }
+priv fn finish(scenes: [Scene], cuts: [Cut], spec: FinishSpec)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let receipts: Vec<std.json.Value> = []; let files: Vec<str> = []; let total: u64 = 0
+    for shot in cuts {
+        let sc = scenes[shot_scene_idx(scenes, shot, spec.default_film)]
+        receipts.push(verified(spec.parts, sc, shot)?)
+        let (video, _) = roll_names(spec.parts, shot); files.push(video); total += shot.end - shot.first
+    }
+    let first_sc = scenes[shot_scene_idx(scenes, cuts[0], spec.default_film)]
+    let parent = parent_or_dot(spec.movie); std.sys.Fs.make_dir_all(parent)?
+    let tmp = mktemp_dir(parent, "finish")?; defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let dest = std.path.join(tmp, "master.mp4")
+    join_clips(dest, spec.score, files, false)?
+    timing(dest, first_sc.width, first_sc.height, Frac { num: first_sc.fps.to_i64(), den: 1 }, total)?
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("{\"sha256\":\"${hash_file(dest)?}\",\"frames\":$total,\"fps\":${first_sc.fps},\"score\":\"${hash_file(spec.score)?}\",\"rolls\":[")
+    for ri in 0..receipts.len() {
+        if ri > 0 { raw.push_str(",") }
+        if receipts[ri] is .Object { keys, values } {
+            raw.push_str("{"); let first_k = true
+            for ki in 0..keys.len() {
+                if keys[ki] == "exposures" { continue }
+                if !first_k { raw.push_str(",") }; first_k = false
+                std.json.push_str(mut raw, keys[ki]); raw.push_str(":"); raw.push_str(values[ki].encode())
+            }
+            raw.push_str("}")
+        } else { raw.push_str(receipts[ri].encode()) }
+    }
+    raw.push_str("]}")
+    let manifest = std.path.join(tmp, "master.json")
+    std.sys.write_text(manifest, "${pretty_json(std.bytes.Bytes.into_str_lossy(move raw))?}\n")?
+    std.sys.Fs.rename(dest, spec.movie)?; std.sys.Fs.rename(manifest, with_suffix(spec.movie, ".json"))?
+    std.sys.Stdio.write_out("conformed $total pictures, ${cuts.len()} rolls and one score: ${std.path.normalize(spec.movie)}\n")?
+}
+
+// ── CLI ────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn help_text(mode: str) -> str {
+    if mode == "shoot" { "usage: rolls shoot [-h] [--at AT [AT ...]] plan parts\n" }
+    else if mode == "finish" { "usage: rolls finish [-h] plan parts score movie\n" }
+    else if mode == "inspect" { "usage: rolls inspect [-h] movie reference\n" }
+    else if mode == "picture" { "usage: rolls picture [-h] [--native] source folder\n" }
+    else if mode == "join" { "usage: rolls join [-h] [--host-bt709] dest score pictures [pictures ...]\n" }
+    else { "usage: rolls [-h] {inspect,shoot,finish,picture,join} ...\n" }
+}
+
+priv fn add_scene(folder: str, plan: Plan, film: str, mut seen: Vec<str>, mut scenes: Vec<Scene>)
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if !seen.contains(film) { seen.push(film.clone()); scenes.push(build_scene(folder, plan, film)?) }
+}
+
+priv enum ModeArgs { Help, Parsed { flag: bool, pos: Vec<str>, at: Option<Vec<u64>> } }
+
+priv fn is_neg_num(s: str) -> bool { s.len() >= 2 && s.byte(0) == '-' && ((s.byte(1) >= '0' && s.byte(1) <= '9') || s.byte(1) == '.') }
+
+priv fn parse_at_val(raw: str) -> u64 fails { Usage } {
+    let .Some(v) = parse_i(raw) else { fail usage("argument --at: invalid int value: '$raw'") }
+    if v < 0 { fail usage("argument --at: expected a non-negative int value: '$raw'") }
+    v.to_u64()
+}
+
+priv fn parse_mode(mode: str, args: [str]) -> ModeArgs fails { Usage } {
+    if mode != "inspect" && mode != "picture" && mode != "join" && mode != "finish" && mode != "shoot" {
+        fail usage("invalid choice: '$mode'")
+    }
+    for a in args { if a == "--" { break }; if a == "-h" || a == "--help" { return .Help } }
+    let flag_name = if mode == "picture" { "--native" } else if mode == "join" { "--host-bt709" } else { "" }
+    let flag = false
+    let opts = true
+    let pos: Vec<str> = []
+    let at_keys: Vec<u64> = []
+    let saw_at = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if opts && a == "--" { opts = false; i += 1 }
+        else if opts && flag_name.len() > 0 && a == flag_name { flag = true; i += 1 }
+        else if opts && mode == "shoot" && a == "--at" {
+            saw_at = true; at_keys.clear(); i += 1
+            while i < args.len() && (!args[i].starts_with("-") || is_neg_num(args[i])) {
+                at_keys.push(parse_at_val(args[i])?); i += 1
+            }
+            if at_keys.len() == 0 { fail usage("argument --at: expected at least one argument") }
+        } else if opts && mode == "shoot" && a.starts_with("--at=") {
+            saw_at = true
+            at_keys.clear()
+            at_keys.push(parse_at_val(str_slice(a, 5, a.len()))?)
+            i += 1
+        } else if opts && a.starts_with("-") { fail usage("unrecognized argument: $a") }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if mode == "inspect" && pos.len() != 2 { fail usage("expected movie and reference") }
+    if mode == "picture" && pos.len() != 2 { fail usage("expected source and folder") }
+    if mode == "join" && pos.len() < 3 { fail usage("expected dest, score and at least one picture") }
+    if mode == "finish" && pos.len() != 4 { fail usage("expected plan, parts, score and movie") }
+    if mode == "shoot" && pos.len() != 2 { fail usage("expected plan and parts") }
+    .Parsed { flag, pos, at: if saw_at { .Some(at_keys) } else { .None } }
+}
+
+priv fn run_mode(mode: str, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Usage, Refused, std.sys.IoError } {
+    let .Parsed { flag, pos, at } = parse_mode(mode, args)? else { std.sys.Stdio.write_out(help_text(mode))?; return 0 }
+    if mode == "inspect" { return inspect_print(pos[0], pos[1])? }
+    if mode == "picture" { picture(pos[0], pos[1], flag)?; return 0 }
+    if mode == "join" {
+        let pics: Vec<str> = []; for i in 2..pos.len() { pics.push(pos[i].clone()) }
+        join_clips(pos[0], pos[1], pics, flag)?; return 0
+    }
+    let plan_path = std.sys.Fs.resolve(pos[0])?; let folder = parent_or_dot(plan_path)
+    let plan = parse_plan(parse_json_file(plan_path)?)?
+    let seen: Vec<str> = []; let scenes: Vec<Scene> = []
+    for cut in plan.cuts {
+        if cut.film is .Some(f) { add_scene(folder, plan, f, mut seen, mut scenes)? }
+        else { add_scene(folder, plan, plan.film, mut seen, mut scenes)? }
+    }
+    let parts = std.sys.Fs.resolve(pos[1])?
+    if mode == "finish" { finish(scenes, plan.cuts, FinishSpec { default_film: plan.film.clone(), parts: parts.clone(), score: pos[2].clone(), movie: pos[3].clone() })?; return 0 }
+    let chosen: Vec<u64> = []
+    if at is .Some(at_keys) {
+        for k in at_keys {
+            let found = for c in plan.cuts {
+                if c.first == k { break true }
+            } else { false }
+            if !found || chosen.contains(k) { fail refused("select unique roll starts") }; chosen.push(k)
+        }
+    } else { for c in plan.cuts { chosen.push(c.first) } }
+    std.sys.Fs.make_dir_all(parts)?
+    for k in chosen {
+        for shot in plan.cuts {
+            if shot.first == k { let sc = scenes[shot_scene_idx(scenes, shot, plan.film)]; shoot(folder, sc, shot, parts)?; break }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args: Vec<str> = []; while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        if args.len() == 0 { std.sys.Stdio.eprintln(help_text("").trim_end()); return 2 }
+        let mode = args[0]
+        if mode == "-h" || mode == "--help" { std.sys.Stdio.write_out(help_text("")) ?? (); return 0 }
+        let rest: Vec<str> = []; for i in 1..args.len() { rest.push(args[i].clone()) }
+        let err_code: u8 = if mode == "picture" || mode == "join" { 2 } else { 1 }
+        run_mode(mode, rest) catch {
+            Usage { detail } => { std.sys.Stdio.eprintln(help_text(mode).trim_end()); std.sys.Stdio.eprintln("rolls: error: $detail"); 2 }
+            Refused { detail } => { std.sys.Stdio.eprintln("rolls: $detail"); err_code }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("rolls: $path: $kind"); err_code }
+        }
+    }
+}

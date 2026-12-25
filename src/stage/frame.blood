@@ -1,0 +1,643 @@
+/// The frame a scene draws into: `Stage` (one frame's layered surfaces, lights, lens and shot),
+/// the per-frame `Sample`, the `Scene<Rig>` contract, `Painter` and the scrubber's `PreviewMsg`.
+/// Light layers: `under` (screen-space atmosphere beneath every surface) and `light` (local
+/// light above surfaces, beneath strokes and text).
+namespace bloodshot
+
+
+/// Maximum queued `Stage.under` atmosphere quads per frame; overflow increments `Stage.dropped`.
+pub const STAGE_MAX_UNDER: u64 = 96
+/// Maximum queued `Stage.lights` quads per frame (room for a 43×9 dot lattice plus scene lights).
+pub const STAGE_MAX_LIGHTS: u64 = 1024
+/// Maximum queued `Stage.images` draws per frame; overflow increments `Stage.dropped`.
+pub const STAGE_MAX_IMAGES: u64 = 64
+/// Maximum queued `Stage.glides` sub-pixel text entries per frame; overflow increments `Stage.dropped`.
+pub const STAGE_MAX_GLIDES: u64 = 96
+/// Maximum queued `Stage.mask_last` text-to-box clip entries per frame; overflow increments `Stage.dropped`.
+pub const STAGE_MAX_MASKS: u64 = 64
+
+/// Mutable per-frame overlay collector lent to `Scene.draw` (reused across frames for 0 warm allocs).
+pub struct Stage {
+    pub tl: CompiledTimeline
+    /// Resolved output gate, with the effective tap count during capture.
+    pub output: CanvasSpec
+    pub sample_shot: ShotWindow = ShotWindow {}
+    /// Extent in output points, including --size and --scale overrides.
+    pub canvas: ui.Rect
+    /// Open time per exposure for in-path shutters, including CLI rate overrides.
+    /// A multi-sample outer shutter already integrates the full time interval.
+    pub shutter_s: f32
+    /// Time between delivered frames. Independent of the shutter angle.
+    pub frame_s: f64
+    pub scouting: bool = false
+    pub subjects: Vec<Subject> = []
+    pub callouts: Vec<CalloutDraw>
+    /// What the Scene3D plate shows behind the overlays, for the contrast audit (`plate_ground`).
+    pub grounds: Vec<PlateGround> = []
+    /// Screen-space atmosphere quads spliced beneath every surface (backdrops, glows, hairlines).
+    pub under: Vec<ui.engine.QuadInst>
+    /// World-space light quads drawn above every surface but beneath strokes, icons and text.
+    pub lights: Vec<ui.engine.QuadInst>
+    /// World-space Gouraud-shaded linear-P3 triangles (filled vectors, radial glows, tilted planes).
+    pub tris: Vec<ui.engine.TriInst>
+    /// Preflight peak when capture submits the layers separately. Otherwise one Metal upload.
+    pub layered_tri_limit: Option<u64> = .None
+    /// A static opaque first layer. Capture still checks both encoded passes at each shutter tap.
+    pub shutter_background: bool = false
+    /// World-space uploaded RGBA8 images (logos, icons, screenshots; ride with `CameraRig`).
+    pub images: Vec<ui.engine.ImageInst>
+    /// Source and presentation time for each external image slot, in draw order.
+    pub videos: Vec<VideoSample>
+    /// `ui.Id` bits of text nodes drawn at (partly) exact fractional positions, and how much of
+    /// their pixel-grid rounding each lets go of (`TextRun.loose`, parallel to `glides`).
+    pub glides: Vec<u64>
+    pub glide_loose: Vec<f32>
+    /// Text nodes clipped to another laid-out box this frame (`Stage.mask_last`): a line-height
+    /// mask the text can rise out of, drop out of or roll through, in either direction.
+    pub mask_text: Vec<u64>
+    pub mask_box: Vec<u64>
+    /// One reusable measured path, shared by all animated stroke layers and shutter taps.
+    pub path_scratch: ShapePath
+    pub probe_slots: Vec<AutoGlideSlot>
+    pub probe_clock: u64
+    /// Total layout probe evaluations executed on this `Stage` (diagnostic / cache-reuse counter).
+    pub probe_evals: u64
+    /// Optional integer-frame anchor timestamp set by `Stage.freeze_auto_glide_at` during
+    /// multi-sample shutter accumulation so sub-frames reuse the cached 10-slot window.
+    pub auto_glide_anchor_ns: Option<u64>
+    /// Count of shapes/dots/strokes/probes dropped due to capacity overflow on the current frame.
+    pub dropped: u64
+    /// All unlayered stamps share one base upload, even across layer breaks.
+    pub shader_rects: u64
+    /// Layers never nest. Only the currently open layer needs a running count.
+    pub layer_shader_rects: u64 = 0
+    /// This frame's MacroLens pose (`src/camera/lens.blood`); `LensPose.identity()` until `set_lens`.
+    pub lens: LensPose
+    /// Native Metal shader rects stamped into the base layer before MacroLens (`src/shading/stamps/shader.blood`).
+    pub shaders: Vec<bloodshot.gpu.ShaderInst>
+    pub scene3d: Scene3D = Scene3D {}
+    pub exr_plate: ExrPlateSample = ExrPlateSample {}
+    pub cards: LensCards = LensCards {}
+    /// Pre-comp layers declared this frame, in compositing order (`src/stage/layer/transform.blood`).
+    pub layers: Vec<bloodshot.gpu.LayerInst>
+    /// True between `layer_begin` and `layer_end`.
+    pub layer_open: bool
+    /// This frame's film look, applied to the finished frame after every other post-pass
+    /// (`src/shading/grade/cinema.blood`); `CinemaGrade.none()` until `set_cinema_grade`.
+    pub cinema: bloodshot.gpu.CinemaGrade
+    /// Signed placements and declared bleed this frame (`src/stage/bleed.blood`).
+    pub bleeds: Vec<Bleed>
+    /// True between `bleed_begin` and `bleed_end`.
+    pub bleed_open: bool
+    pub particle_queue: ParticleQueue
+    pub puppets: PuppetQueue
+}
+
+pub fn Stage.new(move tl: CompiledTimeline) -> Stage {
+    Stage.for_spec(move tl, CanvasSpec.hd1080p60())
+}
+
+pub fn Stage.for_spec(move tl: CompiledTimeline, spec: CanvasSpec) -> Stage {
+    let probe_slots: Vec<AutoGlideSlot> = []
+    for _s in 0..AUTO_GLIDE_SLOTS {
+        probe_slots.push(AutoGlideSlot {
+            valid: false
+            t_ns: 0u64
+            used: 0u64
+            runs: Vec.with_capacity(128)
+        })
+    }
+    Stage {
+        tl
+        output: spec
+        canvas: ui.Rect.new(0.0,0.0,spec.logical_w(),spec.logical_h())
+        shutter_s: spec.in_path_s()
+        frame_s: 1.0/spec.fps.to_u64().to_f64()
+        callouts: []
+        under: Vec.with_capacity(STAGE_MAX_UNDER)
+        // Room for a 43×9 dot-lattice instrument alongside a scene's own lights.
+        lights: Vec.with_capacity(STAGE_MAX_LIGHTS)
+        // A full Metal frame of tris (`bloodshot.gpu.GPU_MAX_TRIS`), so warm frames never grow it.
+        tris: Vec.with_capacity(bloodshot.gpu.GPU_MAX_TRIS)
+        images: Vec.with_capacity(STAGE_MAX_IMAGES)
+        videos: Vec.with_capacity(ui.MAX_EXTERNAL.to_u64())
+        glides: Vec.with_capacity(STAGE_MAX_GLIDES)
+        glide_loose: Vec.with_capacity(STAGE_MAX_GLIDES)
+        mask_text: Vec.with_capacity(STAGE_MAX_MASKS)
+        mask_box: Vec.with_capacity(STAGE_MAX_MASKS)
+        path_scratch: ShapePath { contours: Vec.with_capacity(64), segments: Vec.with_capacity(256) }
+        probe_slots
+        probe_clock: 0u64
+        probe_evals: 0u64
+        auto_glide_anchor_ns: .None
+        dropped: 0u64
+        shader_rects: 0u64
+        lens: LensPose.identity()
+        shaders: Vec.with_capacity(bloodshot.gpu.SHADER_FRAME_CAP)
+        layers: Vec.with_capacity(bloodshot.gpu.LAYER_MAX)
+        layer_open: false
+        cinema: bloodshot.gpu.CinemaGrade.none()
+        bleeds: Vec.with_capacity(BLEED_MAX)
+        bleed_open: false
+        particle_queue: ParticleQueue.new()
+        puppets: PuppetQueue { solved: std.buf.new<RigPoint>() }
+    }
+}
+
+/// Slab nodes a frame may declare before `ui.engine.commit` would have to grow (twice that many
+/// laid-out rows are reserved): every evaluator's `FrameSlab` is built to it. A sheet of
+/// per-digit number wheels in mid-roll declares about 800.
+pub const FRAME_SLAB_CAP: u64 = 512
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.begin(mut st: Stage) {
+    st.subjects.clear()
+    st.callouts.clear()
+    st.under.clear()
+    st.grounds.clear()
+    st.lights.clear()
+    st.tris.clear()
+    st.layered_tri_limit = .None
+    st.shutter_background = false
+    st.images.clear()
+    st.videos.clear()
+    st.glides.clear()
+    st.glide_loose.clear()
+    st.mask_text.clear()
+    st.mask_box.clear()
+    st.sample_shot = ShotWindow {}
+    st.dropped = 0u64
+    st.shader_rects = 0u64
+    st.layer_shader_rects = 0
+    st.lens = LensPose.identity()
+    st.shaders.clear()
+    st.scene3d.params.clear()
+    st.exr_plate = ExrPlateSample {}
+    st.cards.params.clear()
+    st.scene3d.patch.reset()
+    st.scene3d.temporal = .None
+    st.scene3d.pass_reveal = PassReveal3D {}
+    st.scene3d.spheres.clear()
+    st.layers.clear()
+    st.layer_open = false
+    st.cinema = bloodshot.gpu.CinemaGrade.none()
+    st.bleeds.clear()
+    st.bleed_open = false
+    st.particle_queue.clear()
+    st.puppets.clear()
+}
+
+/// A subject's projected film gate, only collected by the CPU scout.
+/// Supply the extremities that must stay together. A point behind the
+/// entrance pupil has no valid image, even on a wider lens.
+pub struct Subject {
+    pub name: str
+    pub bounds: FrameBounds
+}
+
+pub fn Stage.subject(mut s: Stage, name: str, camera: Viewfinder, points: [V3]) {
+    if !s.scouting || points.len==0 { return }
+    let bounds = FrameBounds {}
+    let aspect = s.canvas.w/s.canvas.h
+    for p in points { bounds.include(camera.project(p,aspect)) }
+    s.subjects.push(Subject { name: name.clone(), bounds })
+}
+
+/// Opens a pre-comp layer (`src/stage/layer/transform.blood`): everything drawn until `layer_end` (slab nodes
+/// with their text, strokes, icons and images, and this stage's lights, triangles, images and
+/// shader stamps) is rendered alone and laid back over the frame through `xform` as one object:
+/// scaled and turned about its anchor, moved, faded with one group opacity and defocused, all on
+/// the Metal GPU. Draw the content at its rest pose and animate only `xform`: the layout never
+/// moves, so no text is re-shaped or re-bucketed while the layer does.
+///
+/// Layers composite in the order they were opened, above everything that is in no layer. They do
+/// not nest: opening one closes the last. Past `bloodshot.gpu.LAYER_MAX` per frame the layer is
+/// recorded as dropped and its content stays in the base frame.
+@budget(max_heap_allocs: 0)
+pub fn Stage.layer_begin(mut st: Stage, v: ui.View<PreviewMsg>, xform: bloodshot.gpu.LayerTransform) {
+    st.layer_seal(v.decl.len())
+    if st.layers.len() >= bloodshot.gpu.LAYER_MAX {
+        st.dropped += 1
+        return
+    }
+    let at = v.decl.len()
+    st.layers.push(bloodshot.gpu.LayerInst {
+        xform
+        node_lo: at, node_hi: at
+        light_lo: st.lights.len(), light_hi: st.lights.len()
+        tri_lo: st.tris.len(), tri_hi: st.tris.len()
+        image_lo: st.images.len(), image_hi: st.images.len()
+        shader_lo: st.shaders.len(), shader_hi: st.shaders.len()
+    })
+    st.layer_shader_rects = 0
+    st.layer_open = true
+}
+
+/// Closes the layer `layer_begin` opened (a no-op when none is open).
+@budget(max_heap_allocs: 0)
+pub fn Stage.layer_end(mut st: Stage, v: ui.View<PreviewMsg>) {
+    st.layer_seal(v.decl.len())
+}
+
+/// Closes the open layer at slab node count `nodes`. The runner calls it after `Painter.draw`,
+/// so a layer left open simply runs to the end of the frame.
+@budget(max_heap_allocs: 0)
+pub fn Stage.layer_seal(mut st: Stage, nodes: u64) {
+    if !st.layer_open { return }
+    st.layer_open = false
+    if st.layers.len() == 0 { return }
+    let k = st.layers.len() - 1
+    let l = st.layers[k]
+    st.layers[k] = bloodshot.gpu.LayerInst {
+        node_hi: nodes
+        light_hi: st.lights.len()
+        tri_hi: st.tris.len()
+        image_hi: st.images.len()
+        shader_hi: st.shaders.len()
+        ..l
+    }
+}
+
+/// Stamps a native Metal procedural shader into `rect` (logical points, world space: it rides the
+/// scene's `CameraRig` with the layout, `CameraPose.apply_shaders`): blood-lang.org's caustic-void
+/// bar or caustic drop, dithered on a 2 px device grid (`src/shading/stamps/shader.blood`, `src/mac/shader_mac.m`). The
+/// runner shades it after the base layer is drawn and before the lens, so it tilts and defocuses
+/// with the sheet. Each pass has a separate 256-rect upload. Count packed
+/// rectangles, not instances: an `InkWater` costs three. Reject an
+/// overflowing stamp as a whole and report it to preflight.
+@budget(max_heap_allocs: 0)
+pub fn Stage.shader(mut st: Stage, rect: ui.Rect, kind: bloodshot.gpu.ShaderKind, time_s: f32, alpha: f32) {
+    if alpha < 0.004 || rect.w <= 0.0 || rect.h <= 0.0 { return }
+    let cost = kind.rect_count()
+    let used = if st.layer_open { st.layer_shader_rects } else { st.shader_rects }
+    if used + cost > bloodshot.gpu.SHADER_MAX_RECTS {
+        st.dropped += 1
+        return
+    }
+    if st.layer_open { st.layer_shader_rects += cost } else { st.shader_rects += cost }
+    st.shaders.push(bloodshot.gpu.ShaderInst { rect, kind: kind.clone(), time_s, alpha })
+}
+
+/// A full-frame shader uses the capture canvas, not the design resolution.
+pub fn Stage.full_frame(mut st: Stage, kind: bloodshot.gpu.ShaderKind, time_s: f32) {
+    let rect = st.canvas
+    st.shader(rect,kind,time_s,1.0)
+}
+
+/// Stamps the surface material `surface` over `rect` (logical points) at `alpha`: a lit,
+/// soft-shadowed rounded rect to put behind any layout, type or symbol (`src/shading/stamps/surface.blood`).
+/// Inside a pre-comp layer it is laid beneath that layer's content, so a card and what is on it
+/// move, fade and focus-pull as one object; outside a layer it is stamped over the base frame.
+@budget(max_heap_allocs: 0)
+pub fn Stage.surface(mut st: Stage, rect: ui.Rect, surface: bloodshot.gpu.Surface, alpha: f32) {
+    st.shader(rect, bloodshot.gpu.ShaderKind.Surface { surface }, 0.0, alpha)
+}
+
+/// Lays blood-lang.org's hero ink water (`src/shading/stamps/ink_water.blood`) over `rect` at film time
+/// `time_s`: a backdrop under the type, bars and layers of its pass. It paints the `#0A0A0A`
+/// ground itself, so leave the root unfilled. A full-frame rect stays put under a `CameraRig`.
+@budget(max_heap_allocs: 0)
+pub fn Stage.ink_water(mut st: Stage, rect: ui.Rect, water: bloodshot.gpu.InkWater, time_s: f32) {
+    st.shader(rect, bloodshot.gpu.ShaderKind.InkWater { water: water.clone() }, time_s, 1.0)
+}
+
+/// True when this frame needs a CPU readback for a Metal post-pass (a shader stamp, a pre-comp
+/// layer, MacroLens or a film grade).
+@budget(max_heap_allocs: 0)
+pub fn Stage.needs_gpu_post(st: Stage) -> bool {
+    if st.particle_queue.active() { return true }
+    if st.puppets.failure is .Some(_) { return true }
+    st.exr_plate.handle != 0 || !(st.scene3d.patch.state is .Idle) || st.scene3d.params.len() > 0 || st.cards.params.len() > 4 ||
+        st.lens.is_active() || st.shaders.len() > 0 || st.layers.len() > 0 || st.cinema.enabled()
+}
+
+/// Add a photograph to the HDR plate, before the upright title pass.
+pub fn Stage.card(mut st: Stage, card: LensCard) {
+    if card.alpha <= 0.0 { return }
+    if st.cards.params.len() < 4 || (st.cards.params.len()-4)%CARD_STRIDE != 0 ||
+        st.cards.params.len() >= 4 + CARD_LIMIT * CARD_STRIDE {
+        st.record_dropped(1)
+        return
+    }
+    st.cards.pack(card)
+}
+
+/// Films this frame through MacroLens at `pose`: the runner tilts, refocuses and defocuses the
+/// base layer on the Metal GPU and floats overlay items upright on top (`src/camera/lens.blood`).
+@budget(max_heap_allocs: 0)
+pub fn Stage.set_lens(mut st: Stage, pose: LensPose) {
+    st.lens = pose
+}
+
+/// Films this frame through `shot`: a MacroLens pose that covers the frame by construction
+/// (`bloodshot.lens.Shot`), so a tilted display never shows the canvas's own edge.
+@budget(max_heap_allocs: 0)
+pub fn Stage.set_shot(mut st: Stage, shot: bloodshot.lens.Shot) {
+    st.lens = shot.raw()
+}
+
+/// Grades this frame through `grade` (`src/shading/grade/cinema.blood`): bloom and warm halation off
+/// bright ink, chromatic dispersion toward the corners, cosine-fourth vignette, film grain and an
+/// ambient key light, applied on the Metal GPU to the finished frame, after the shader stamps,
+/// the pre-comp layers, MacroLens and the shutter. Call it every frame the look should hold;
+/// `CinemaGrade.none()` (the default) costs nothing.
+@budget(max_heap_allocs: 0)
+pub fn Stage.set_cinema_grade(mut st: Stage, grade: bloodshot.gpu.CinemaGrade) {
+    st.cinema = grade.clone()
+}
+
+/// Records `count` dropped shapes, dots, strokes, or probes on the current frame so
+/// `bloodshot.verify` fails instead of allowing silent capacity overflow.
+@budget(max_heap_allocs: 0)
+pub fn Stage.record_dropped(mut st: Stage, count: u64) {
+    st.dropped += count
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.at(st: Stage, id: TrackId, s: Sample) -> f32 {
+    st.tl.at(id, s.t_ns)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.pose(st: Stage, id: TrackId, s: Sample) -> ui.motion.Pose {
+    st.tl.pose(id, s.t_ns)
+}
+
+/// Queues a screen-space atmosphere quad (backdrop, glow, hairline) beneath every surface.
+@budget(max_heap_allocs: 0)
+pub fn Stage.under(mut st: Stage, q: ui.engine.QuadInst) {
+    if st.under.len() >= STAGE_MAX_UNDER {
+        st.dropped += 1
+        return
+    }
+    st.under.push(q)
+}
+
+/// Queues a world-space light quad above every surface, beneath strokes, icons and text: a scan
+/// beam passing behind words, or a pool of light where a signal landed.
+@budget(max_heap_allocs: 0)
+pub fn Stage.light(mut st: Stage, q: ui.engine.QuadInst) {
+    if st.lights.len() >= STAGE_MAX_LIGHTS {
+        st.dropped += 1
+        return
+    }
+    st.lights.push(q)
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Stage.tri_limit(st: Stage) -> u64 {
+    if st.layered_tri_limit is .Some(limit) { return limit }
+    bloodshot.gpu.GPU_MAX_TRIS
+}
+
+/// Queues one world-space triangle, recording overflow instead of growing the reserved buffer.
+@budget(max_heap_allocs: 0)
+pub fn Stage.tri(mut st: Stage, t: ui.engine.TriInst) {
+    if st.tris.len() >= st.tri_limit() {
+        st.dropped += 1
+        return
+    }
+    st.tris.push(t)
+}
+
+/// Draws a pre-uploaded `Scene.images` asset from 1-based texture `slot` across `rect` at `alpha`.
+/// Rides with `CameraRig` and 8x Hann motion blur at zero per-frame heap cost.
+@budget(max_heap_allocs: 0)
+pub fn Stage.image(mut st: Stage, slot: u32, rect: ui.Rect, alpha: f32) {
+    let a = ui.clamp01(alpha)
+    if a <= 0.001 || slot == 0u32 || !(rect.w > 0.0) || !(rect.h > 0.0) { return }
+    if st.images.len() >= STAGE_MAX_IMAGES {
+        st.dropped += 1
+        return
+    }
+    st.images.push(ui.engine.image_inst(rect, ui.Rect.zero(), ui.ImageId { raw: slot }, 0u32, a))
+}
+
+/// Like `Stage.image`, with explicit clip rectangle and optional overlay layer flag.
+@budget(max_heap_allocs: 0)
+pub fn Stage.image_clipped(mut st: Stage, slot: u32, rect: ui.Rect, clip: ui.Rect, alpha: f32, overlay: bool) {
+    let a = ui.clamp01(alpha)
+    if a <= 0.001 || slot == 0u32 || !(rect.w > 0.0) || !(rect.h > 0.0) { return }
+    if st.images.len() >= STAGE_MAX_IMAGES {
+        st.dropped += 1
+        return
+    }
+    let flags: u32 = if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 }
+    st.images.push(ui.engine.image_inst(rect, clip, ui.ImageId { raw: slot }, flags, a))
+}
+
+/// Fills an arbitrary 4-corner convex/rotated/3D-projected quad with per-vertex linear-P3 colors
+/// using two seam-free `ui.engine.TriInst` triangles (`TRI_SHARP_CA` / `TRI_SHARP_AB`).
+@budget(max_heap_allocs: 0)
+pub fn Stage.fill_quad_gradient(
+    mut st: Stage,
+    p0: ui.canvas.Pt,
+    p1: ui.canvas.Pt,
+    p2: ui.canvas.Pt,
+    p3: ui.canvas.Pt,
+    c0: ui.Color,
+    c1: ui.Color,
+    c2: ui.Color,
+    c3: ui.Color,
+    alpha: f32,
+) {
+    let a = ui.clamp01(alpha)
+    if a <= 0.001 { return }
+    st.tri(ui.engine.tri_inst(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, c0, c1, c2, a, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+    st.tri(ui.engine.tri_inst(p0.x, p0.y, p2.x, p2.y, p3.x, p3.y, c0, c2, c3, a, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB))
+}
+
+/// Fills a convex polygon (`pts.len >= 3`) with a solid linear-P3 color via a seam-free triangle fan.
+@budget(max_heap_allocs: 0)
+pub fn Stage.fill_polygon(mut st: Stage, pts: [ui.canvas.Pt], ink: ui.Color, alpha: f32) {
+    let a = ui.clamp01(alpha)
+    if pts.len < 3 || a <= 0.001 { return }
+    let p0 = pts[0]
+    let last = pts.len - 2
+    for i in 1..pts.len - 1 {
+        let p1 = pts[i]
+        let p2 = pts[i + 1]
+        let flags: u32 = 0u32
+        if i > 1 { flags = flags | ui.engine.TRI_SHARP_AB }
+        if i < last { flags = flags | ui.engine.TRI_SHARP_CA }
+        st.tri(ui.engine.tri_solid(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, ink, a, ui.engine.NO_CLIP, flags))
+    }
+}
+
+/// `ui.Id` bits of the node declared last in `v` (0 if none yet).
+pub fn last_node_bits(v: ui.View<PreviewMsg>) -> u64 {
+    let n = v.decl.id.len()
+    if n > 0 { v.decl.id[n - 1].bits } else { 0 }
+}
+
+/// Clips the text node declared last in `v` to the laid-out box of node `box_bits` (see
+/// `last_node_bits`): the box is a mask the text can rise out of or roll through.
+pub fn Stage.mask_last(mut st: Stage, v: ui.View<PreviewMsg>, box_bits: u64) {
+    let n = v.decl.id.len()
+    if n > 0 && box_bits != 0 {
+        if st.mask_text.len() >= STAGE_MAX_MASKS {
+            st.dropped += 1
+            return
+        }
+        st.mask_text.push(v.decl.id[n - 1].bits)
+        st.mask_box.push(box_bits)
+    }
+}
+
+/// Appends the queued world-space `lights`, triangles and images that `pass` draws above every
+/// encoded surface of `fb` (before the camera, so they ride with the objects that cast them).
+/// Caps `fb.quads` at `bloodshot.gpu.GPU_MAX_QUADS` and records overflow in `Stage.dropped`, matching
+/// `Stage.compose_under` so a full quad buffer cannot reallocate or grow past the GPU limit.
+@budget(max_heap_allocs: 0)
+pub fn Stage.compose_lights(mut st: Stage, pass: bloodshot.gpu.LayerPass, mut fb: ui.engine.FrameBuffers) {
+    let quad_cap = bloodshot.gpu.GPU_MAX_QUADS
+    for i in 0..st.lights.len() {
+        if pass.draws_item(st.layers, i, 0) {
+            if fb.quads.len() < quad_cap { fb.quads.push(st.lights[i]) } else { st.dropped += 1 }
+        }
+    }
+    for i in 0..st.tris.len() { if pass.draws_item(st.layers, i, 1) { fb.tris.push(st.tris[i]) } }
+    for i in 0..st.images.len() { if pass.draws_item(st.layers, i, 2) { fb.images.push(st.images[i]) } }
+}
+
+/// Splices the queued `under` atmosphere beneath every quad of `fb` in place, capping the result
+/// at `bloodshot.gpu.GPU_MAX_QUADS` and recording overflow in `Stage.dropped`. Runs after the camera:
+/// the atmosphere stays put in screen space, so a push-in reads with depth against it.
+@budget(max_heap_allocs: 0)
+pub fn Stage.compose_under(mut st: Stage, mut fb: ui.engine.FrameBuffers) {
+    let u = st.under.len()
+    if u == 0 { return }
+    let fg = fb.quads.len()
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    let keep_u = std.num.min<u64>(u, cap)
+    let keep_fg = std.num.min<u64>(fg, cap - keep_u)
+    let dropped = (u - keep_u) + (fg - keep_fg)
+    if dropped > 0 { st.dropped += dropped }
+    let total = keep_u + keep_fg
+    if total > fg {
+        let pad = st.under[0]
+        for _ in 0..(total - fg) { fb.quads.push(pad) }
+    }
+    let i = keep_fg
+    while i > 0 {
+        i -= 1
+        fb.quads[keep_u + i] = fb.quads[i]
+    }
+    for j in 0..keep_u { fb.quads[j] = st.under[j] }
+    if fb.quads.len() > total { fb.quads.truncate(total) }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn stage_test_quad(tag: f32) -> ui.engine.QuadInst {
+    let clear = ui.Color.clear()
+    ui.engine.quad(ui.Rect.new(tag, 0.0, 1.0, 1.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
+}
+
+priv fn stage_quad_tag(q: ui.engine.QuadInst) -> f32 {
+    std.simd.f32x4.to_array(q.rect)[0]
+}
+
+priv fn stage_test_blank() -> Stage {
+    Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+}
+
+test "bloodshot.stage: reserved queues count overflow in dropped with zero heap growth" {
+    let st = stage_test_blank()
+    let v = ui.View.new<PreviewMsg>(16, 960.0, 540.0)
+    v.begin()
+    let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    let bits = last_node_bits(v)
+    let q = stage_test_quad(1.0)
+    let r = ui.Rect.new(0.0, 0.0, 10.0, 10.0)
+    let clip = ui.Rect.new(0.0, 0.0, 5.0, 5.0)
+    let a0 = std.perf.heap_allocs()
+    for _ in 0..(STAGE_MAX_UNDER + 5) { st.under(q) }
+    assert st.under.len() == STAGE_MAX_UNDER && st.dropped == 5
+    for _ in 0..(STAGE_MAX_LIGHTS + 4) { st.light(q) }
+    assert st.lights.len() == STAGE_MAX_LIGHTS && st.dropped == 9
+    for _ in 0..(STAGE_MAX_IMAGES - 1) { st.image(1u32, r, 1.0) }
+    st.image_clipped(1u32, r, clip, 1.0, false)
+    assert st.images.len() == STAGE_MAX_IMAGES && st.dropped == 9
+    // Invisible or invalid draws do not count as dropped even at capacity.
+    st.image(1u32, r, 0.0)
+    st.image(0u32, r, 1.0)
+    st.image_clipped(1u32, ui.Rect.zero(), clip, 1.0, true)
+    assert st.dropped == 9
+    st.image(1u32, r, 1.0)
+    st.image_clipped(1u32, r, clip, 1.0, true)
+    assert st.images.len() == STAGE_MAX_IMAGES && st.dropped == 11
+    for _ in 0..(STAGE_MAX_MASKS + 3) { st.mask_last(v, bits) }
+    st.mask_last(v, 0u64)
+    assert st.mask_text.len() == STAGE_MAX_MASKS && st.mask_box.len() == STAGE_MAX_MASKS && st.dropped == 14
+    st.begin()
+    assert st.under.len() == 0 && st.lights.len() == 0 && st.images.len() == 0 && st.mask_text.len() == 0 && st.dropped == 0
+    assert std.perf.heap_allocs() == a0
+    v.end(move root)
+}
+
+test "bloodshot.stage: compose_under prepends in place up to GPU_MAX_QUADS with zero heap growth" {
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    let st = stage_test_blank()
+    let fb = bloodshot.gpu.frame_buffers()
+
+    // Zero-under fast path leaves fb untouched.
+    for i in 0..4 { fb.quads.push(stage_test_quad((100 + i).to_f32())) }
+    let a0 = std.perf.heap_allocs()
+    st.compose_under(mut fb)
+    assert std.perf.heap_allocs() == a0 && fb.quads.len() == 4 && st.dropped == 0
+    for i in 0..4 { assert stage_quad_tag(fb.quads[i]) == (100 + i).to_f32() }
+
+    // Empty fg, overlapping (u < fg), more-under-than-fg (u > fg), exact 4096 (past old 1024 scratch cap),
+    // partial overflow, and full fg overflow.
+    let cases: [(u64, u64, u64); 6] = [
+        (5, 0, 0),
+        (3, 8, 0),
+        (8, 3, 0),
+        (STAGE_MAX_UNDER, cap - STAGE_MAX_UNDER, 0),
+        (20, cap - 10, 10),
+        (10, cap, 10),
+    ]
+    for ci in 0..6 {
+        let u = cases[ci].0
+        let fg = cases[ci].1
+        let want_drop = cases[ci].2
+        let want_fg = fg - want_drop
+        st.begin()
+        fb.quads.clear()
+        for i in 0..u { st.under(stage_test_quad(i.to_f32())) }
+        for i in 0..fg { fb.quads.push(stage_test_quad((10000 + i).to_f32())) }
+        let before = std.perf.heap_allocs()
+        st.compose_under(mut fb)
+        assert std.perf.heap_allocs() == before
+        assert st.dropped == want_drop && fb.quads.len() == u + want_fg
+        for i in 0..u { assert stage_quad_tag(fb.quads[i]) == i.to_f32() }
+        for i in 0..want_fg { assert stage_quad_tag(fb.quads[u + i]) == (10000 + i).to_f32() }
+    }
+
+    // Pre-over-cap fb.quads truncates back to GPU_MAX_QUADS and counts all evicted quads.
+    st.begin()
+    fb.quads.clear()
+    for i in 0..4 { st.under(stage_test_quad(i.to_f32())) }
+    for i in 0..(cap + 4) { fb.quads.push(stage_test_quad((20000 + i).to_f32())) }
+    let a1 = std.perf.heap_allocs()
+    st.compose_under(mut fb)
+    assert std.perf.heap_allocs() == a1 && fb.quads.len() == cap && st.dropped == 8
+    for i in 0..4 { assert stage_quad_tag(fb.quads[i]) == i.to_f32() }
+    for i in 0..(cap - 4) { assert stage_quad_tag(fb.quads[4 + i]) == (20000 + i).to_f32() }
+}
+
+test "bloodshot.stage: compose_lights caps quads at GPU_MAX_QUADS and records Stage.dropped" {
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 })
+    let fb = bloodshot.gpu.frame_buffers()
+    st.begin()
+    fb.quads.clear()
+    for i in 0..(cap - 2) { fb.quads.push(stage_test_quad(i.to_f32())) }
+    for i in 0..5 { st.light(stage_test_quad((5000 + i).to_f32())) }
+    let a0 = std.perf.heap_allocs()
+    st.compose_lights(bloodshot.gpu.LayerPass.All, mut fb)
+    assert std.perf.heap_allocs() == a0
+    assert fb.quads.len() == cap && st.dropped == 3
+    assert stage_quad_tag(fb.quads[cap - 2]) == 5000.0 && stage_quad_tag(fb.quads[cap - 1]) == 5001.0
+}

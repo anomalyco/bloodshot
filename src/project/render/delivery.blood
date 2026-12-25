@@ -1,0 +1,398 @@
+/// Size-capped software HEVC from one clocked Metal master.
+///
+/// Performs two-pass x265 delivery with AAC verification,
+/// disk-space preflight, byte-budget enforcement, and atomic output publication.
+namespace bloodshot
+
+priv const PROJ_DLV_MAX_KBPS: i64 = 500_000
+priv const PROJ_DLV_HZ: i64 = 48000
+
+priv fn proj_dlv_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && a < 0 { q - 1 } else { q }
+}
+
+priv fn proj_dlv_size(project: PJson) -> (i64, i64) fails { ProjError } {
+    let size_v = pjson_get(project, "size") ?? PJson.Null
+    let .Arr(items) = size_v else {
+        fail proj_problem("invalid", "size", "expected [width,height]")
+    }
+    if items.len() != 2 { fail proj_problem("invalid", "size", "expected [width,height]") }
+    (proj_scene_rect_comp(items[0], 0), proj_scene_rect_comp(items[1], 0))
+}
+
+priv fn proj_dlv_disk_free(folder: str) -> i64 needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("df")
+    cmd.args = ["-Pk", folder.clone()]
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot check free disk space")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail proj_failed("cannot check free disk space")
+    }
+    let lines = ran.stdout.lines()
+    let seen_header = false
+    let avail: Option<i64> = .None
+    for li in 0..lines.len() {
+        let raw_line = lines[li]
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+        if !seen_header { seen_header = true; continue }
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 4 { fail proj_failed("cannot check free disk space") }
+        let kib = try { std.num.parse_i64(cols[3])? } catch {
+            std.Malformed { .. } => fail proj_failed("cannot check free disk space")
+            std.Overflow { .. } => fail proj_failed("cannot check free disk space")
+        }
+        if kib < 0 || kib > 9_007_199_254_740_991 { fail proj_failed("cannot check free disk space") }
+        avail = .Some(kib)
+        break
+    }
+    let .Some(k) = avail else { fail proj_failed("cannot check free disk space") }
+    k * 1024
+}
+
+@derive(Copy)
+priv struct ProjDlvPreflightSpec { w: i64, h: i64, frames: i64, rate: Rational, max_bytes: i64 }
+
+priv fn proj_dlv_preflight(folder: str, spec: ProjDlvPreflightSpec)
+    needs { std.sys.Process } fails { ProjError } {
+    let w = spec.w; let h = spec.h
+    let frames = spec.frames; let rate = spec.rate
+    let max_bytes = spec.max_bytes
+    proj_require(w * h <= 3840 * 2160, "size", "two-pass delivery accepts up to 3840×2160 pixels")?
+    let range_ok = false
+    if frames > 0 && frames <= 14400 {
+        let bound = try { rat_mul(rat_from_i64(120), rate)? } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+        range_ok = rat_le(rat_from_i64(frames), bound)
+    }
+    proj_require(range_ok, "range", "two-pass delivery accepts up to 120 seconds and 14400 frames")?
+    let pixels = ((w + 15) / 16) * ((h + 15) / 16) * 256 * frames
+    proj_require(pixels <= 8 * 1024 * 1024 * 1024, "range",
+                 "two-pass intermediate too large; shorten the range")?
+    let scaled = PROJ_DLV_MAX_KBPS * 125 * frames
+    let ceil_val = (scaled * rate.den + rate.num - 1) / rate.num
+    let capped = if max_bytes < ceil_val { max_bytes } else { ceil_val }
+    let needed = 8 * pixels + (256 * 1024 * 1024) + capped
+    if proj_dlv_disk_free(folder)? < needed {
+        let p = proj_problem("insufficient_space", "out",
+                             "not enough free space for the ProRes intermediate")
+        fail proj_problem_with(move p, "required_bytes", PJson.Int(needed))
+    }
+}
+
+priv fn proj_dlv_temp_dir(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { ProjError } {
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0..1000u64 {
+        let dir = std.path.join(parent, "${prefix}${pid}-${nonce}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists { false } else {
+                    fail proj_failed("cannot create temporary directory in $parent")
+                }
+            }
+        }
+        if made { return dir }
+    }
+    fail proj_failed("cannot create temporary directory in $parent")
+}
+
+priv fn proj_dlv_log_head(path: str) -> str needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    let n = data.len()
+    let take = if n > 1600u64 { 1600u64 } else { n }
+    let b = std.bytes.Bytes.with_capacity(take)
+    for i in 0..take { b.push_byte(data[i]) }
+    let text = std.bytes.Bytes.into_str_lossy(move b)
+    text.trim()
+}
+
+priv fn proj_dlv_ffmpeg(folder: str, args: [str])
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let log_path = std.path.join(folder, "ffmpeg.log")
+    let all: Vec<str> = []
+    proj_rf_push_strs(mut all, [
+        "-hide_banner", "-v", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        "-abort_on", "empty_output+empty_output_stream", "-filter_threads", "4",
+        "-protocol_whitelist", "file", "-threads:v", "4", "-i", "master.mov",
+    ])
+    for i in 0..args.len() { all.push(args[i].clone()) }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = all
+    cmd.cwd = folder.clone()
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.File { path: log_path.clone(), append: false }
+    cmd.timeout_ns = 900_000_000_000u64
+    let ok = false
+    let rc: i64 = 0
+    try {
+        let ran = std.sys.Process.run_status(cmd)?
+        ok = ran.status is std.sys.Exit.Code { code: 0u8 }
+        rc = proj_rf_exit_code(ran.status)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffmpeg", "cannot run ffmpeg"))
+        }
+    }
+    if ok { return }
+    let detail = proj_dlv_log_head(log_path)
+    if detail.contains("x265 [error]: requested bitrate is too low") {
+        fail proj_problem("size_limit", "max-bytes", "remaining video budget is below x265's minimum bitrate")
+    }
+    if detail.len() > 0 { fail proj_problem("delivery_failed", "out", detail) }
+    fail proj_problem("delivery_failed", "out", "FFmpeg exited ${rc}")
+}
+
+priv fn proj_dlv_payload(path: str, stream: str)
+    -> (i64, i64) needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-select_streams", stream.clone(),
+        "-show_entries", "packet=size", "-of", "default=nw=1:nk=1", path.clone()]
+    cmd.timeout_ns = 25_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffprobe", "cannot run ffprobe"))
+        }
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        let err = ran.stderr.trim()
+        let msg = if err.len() > 0 { err.clone() } else { "ffprobe exited ${proj_rf_exit_code(ran.status)}" }
+        fail proj_problem("delivery_failed", "out", msg)
+    }
+    let sizes = std.text.split_whitespace(ran.stdout)
+    let total: i64 = 0
+    let count: i64 = 0
+    for i in 0..sizes.len() {
+        let tok = sizes[i]
+        let n = try { std.num.parse_i64(tok)? } catch {
+            std.Malformed { .. } => fail proj_failed("invalid literal for int() with base 10: '${tok}'")
+            std.Overflow { .. } => fail proj_failed("invalid literal for int() with base 10: '${tok}'")
+        }
+        total += n
+        count += 1
+    }
+    if total == 0 { fail proj_problem("delivery_failed", "out", "missing ${stream} packets") }
+    (total, count)
+}
+
+priv fn proj_dlv_pass(folder: str, movie_name: str, rate: Rational, frames: i64, kbps: i64,
+    step: i64, audio: bool, keyframes: i64)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let args: Vec<str> = []
+    if audio && step == 2 {
+        proj_rf_push_strs(mut args, ["-protocol_whitelist", "file", "-i", "audio.m4a"])
+    }
+    proj_rf_push_strs(mut args, [
+        "-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base:v", "${rate.den}/${rate.num}",
+        "-c:v", "libx265", "-preset", "medium", "-b:v", "${kbps}k", "-pix_fmt", "yuv420p10le",
+        "-x265-params", "pass=${step}:stats=video.stats:log-level=error:pools=16:frame-threads=4",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+    ])
+    if keyframes != 0 {
+        args.push("-g")
+        args.push("${keyframes}")
+    }
+    if frames < 3 {
+        args.push("-bf")
+        args.push("0")
+    }
+    if step == 1 {
+        proj_rf_push_strs(mut args, ["-an", "-f", "null", "-"])
+    } else {
+        if audio {
+            proj_rf_push_strs(mut args, ["-map", "1:a:0", "-c:a", "copy"])
+        }
+        proj_rf_push_strs(mut args, ["-tag:v", "hvc1", "-video_track_timescale", "${rate.num}",
+            "-movie_timescale", "${PROJ_DLV_HZ}", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-movflags", "+faststart", movie_name.clone()])
+    }
+    proj_dlv_ffmpeg(folder, args.view_of())?
+}
+
+priv fn proj_dlv_audio(folder: str, samples: i64, kbps: i64)
+    -> (f64, Option<f64>, Option<f64>) needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let path = std.path.join(folder, "audio.m4a")
+    let trim = "atrim=end_sample=${samples}"
+    let gain: f64 = 0.0
+    for attempt in 0..2u64 {
+        let af = trim.clone()
+        if gain != 0.0 {
+            let gs = proj_py_float(gain)?
+            af = "${trim},volume=${gs}dB"
+        }
+        let args: Vec<str> = []
+        proj_rf_push_strs(mut args, ["-map", "0:a:0", "-af", af.clone(), "-c:a", "aac",
+            "-b:a", "${kbps}k", "-movie_timescale", "${PROJ_DLV_HZ}", "audio.m4a"])
+        proj_dlv_ffmpeg(folder, args.view_of())?
+        let inputs: Vec<str> = []
+        proj_rf_push_strs(mut inputs, ["-protocol_whitelist", "file", "-i", path.clone(),
+            "-filter_complex", "[1:a:0]${trim}[cut]"])
+        let (lufs, peak) = proj_ld_meter(inputs.view_of(), "[cut]", samples)?
+        if peak is .None {
+            return (gain, lufs, .None)
+        }
+        let pv = peak ?? 0.0
+        if pv <= -1.0 {
+            return (gain, lufs, .Some(pv))
+        }
+        if attempt == 1u64 {
+            let p1 = proj_problem("audio_peak", "audio", "decoded AAC exceeds -1 dBTP after correction")
+            let p2 = proj_problem_with(move p1, "audio_peak_dbtp", PJson.Float(pv))
+            let p3 = proj_problem_with(move p2, "audio_gain_db", PJson.Float(gain))
+            fail p3
+        }
+        let c = std.f64.ceil((pv + 1.5) * 100.0)
+        gain = (-c) / 100.0
+    }
+    (gain, .None, .None)
+}
+
+priv fn proj_dlv_file_size(path: str) -> i64 needs { std.sys.Fs } fails { ProjError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot stat $path")
+    }
+    if st.len > 9_007_199_254_740_991u64 { fail proj_failed("file too large: $path") }
+    st.len.to_i64()
+}
+
+priv fn proj_dlv_render(project: PJson, media: [ProjMediaMetadata], children: [ProjChildComp],
+    pins: Map<str, PJson>, out: str,
+    start: i64, end: i64, codec: str, audio: bool, quality: i64, progress: bool,
+    proof_rgb: Option<PJson>, max_bytes: i64, audio_kbps: i64, frame_hashes: bool, keyframes: i64)
+    -> PJson needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } fails { ProjError } {
+    proj_require(codec == "hevc", "codec", "two-pass delivery requires hevc")?
+    let kbps_ok = audio_kbps == 96 || audio_kbps == 128 || audio_kbps == 256
+    proj_require(kbps_ok, "audio-kbps", "expected 96, 128 or 256")?
+    proj_require(max_bytes > 0, "max-bytes", "expected a positive byte budget")?
+    let output = proj_output_path(out)
+    let suffix = proj_ascii_lower(proj_sv_suffix(output))
+    proj_require(suffix == ".mp4" || suffix == ".mov", "out", "expected an MP4 or MOV output")?
+    let rate = proj_rate_of(project)?
+    let frames = end - start
+    let reserve = 4096 + 32 * frames
+    if max_bytes <= reserve {
+        let p = proj_problem("size_limit", "max-bytes", "insufficient space for the container")
+        fail proj_problem_with(move p, "max_bytes", PJson.Int(max_bytes))
+    }
+    let (w, h) = proj_dlv_size(project)?
+    let parent = std.path.parent(output) ?? "."
+    let pre = ProjDlvPreflightSpec { w: w, h: h, frames: frames, rate: rate, max_bytes: max_bytes }
+    proj_dlv_preflight(parent, pre)?
+
+    let tmp = proj_dlv_temp_dir(parent, ".delivery-")?
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let folder = tmp.clone()
+    let movie_name = "delivery${suffix}"
+    let movie = std.path.join(folder, movie_name)
+    let master = std.path.join(folder, "master.mov")
+    let proof_val: Option<PJson> = match proof_rgb {
+        .Some(pr) => .Some(pjson_clone(pr)),
+        .None => .None,
+    }
+    let opts = ProjMetalRenderOptions {
+        start: start, end: end, codec: "prores", audio: audio, quality: quality,
+        progress: progress, draft: false, transparent: false, video_bitrate_kbps: 0,
+        proof_rgb: move proof_val, linear: false, frame_hashes: frame_hashes, keyframes: 0,
+    }
+    let receipt = proj_metal_render_pins(project, media, children, pins, master, opts)?
+
+    let audio_bytes: i64 = 0
+    let packets: i64 = 0
+    let gain: Option<f64> = .None
+    let lufs: Option<f64> = .None
+    let audio_peak: Option<f64> = .None
+    if audio {
+        let samples = proj_rf_sample(rate, end)? - proj_rf_sample(rate, start)?
+        let (ag, al, ap) = proj_dlv_audio(folder, samples, audio_kbps)?
+        gain = .Some(ag)
+        lufs = al
+        audio_peak = ap
+        let (ab, pk) = proj_dlv_payload(std.path.join(folder, "audio.m4a"), "a:0")?
+        audio_bytes = ab
+        packets = pk
+    }
+
+    let available = max_bytes - audio_bytes - reserve - 8 * packets
+    let kbps: i64 = 0
+    if available > 0 {
+        let d = rate.den * 1000 * frames
+        let dnum = 8 * rate.num
+        let threshold = (PROJ_DLV_MAX_KBPS * d + dnum - 1) / dnum
+        if available >= threshold {
+            kbps = PROJ_DLV_MAX_KBPS
+        } else {
+            kbps = (available * dnum) / d
+        }
+    }
+    if kbps < 1 {
+        let p = proj_problem("size_limit", "max-bytes",
+                             "insufficient space for video after audio and container")
+        let p2 = proj_problem_with(move p, "max_bytes", PJson.Int(max_bytes))
+        fail proj_problem_with(move p2, "audio_bytes", PJson.Int(audio_bytes))
+    }
+    proj_dlv_pass(folder, movie_name, rate, frames, kbps, 1, audio, keyframes)?
+    let stats_path = std.path.join(folder, "video.stats")
+    let stats_ok = false
+    if proj_sv_is_file(stats_path) {
+        let st = try { std.sys.Fs.stat(stats_path)? } catch {
+            std.sys.IoError { .. } => fail proj_failed("cannot stat x265 statistics")
+        }
+        stats_ok = st.len > 0u64
+    }
+    if !stats_ok { fail proj_problem("delivery_failed", "codec", "x265 did not produce first-pass statistics") }
+
+    let passes: i64 = 2
+    while passes <= 3 {
+        proj_dlv_pass(folder, movie_name, rate, frames, kbps, 2, audio, keyframes)?
+        let size = proj_dlv_file_size(movie)?
+        if size <= max_bytes { break }
+        if passes == 2 {
+            let (video, _) = proj_dlv_payload(movie, "v:0")?
+            let num = kbps * (max_bytes - size + video) * 97
+            let retry = proj_dlv_floor_div(num, video * 100)
+            if retry >= 1 {
+                kbps = retry
+                passes += 1
+                continue
+            }
+        }
+        let p = proj_problem("size_limit", "max-bytes",
+                             "encoded movie exceeds the byte cap; output not replaced")
+        let p2 = proj_problem_with(move p, "bytes", PJson.Int(size))
+        let p3 = proj_problem_with(move p2, "max_bytes", PJson.Int(max_bytes))
+        fail proj_problem_with(move p3, "video_bitrate_kbps", PJson.Int(kbps))
+    }
+
+    try { std.sys.Fs.rename(movie, output)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot replace output: $output")
+    }
+
+    let entries: Vec<PJsonEntry> = []
+    if receipt is .Some(rv) {
+        let items = pjson_obj_entries(pjson_clone(rv))
+        for i in 0..items.len() {
+            pjson_obj_push(mut entries, items[i].key.clone(), pjson_clone(items[i].value))
+        }
+    }
+    pjson_obj_push(mut entries, "video_bitrate_kbps", PJson.Int(kbps))
+    pjson_obj_push(mut entries, "video_passes", PJson.Int(passes))
+    if audio {
+        pjson_obj_push(mut entries, "audio_bitrate_kbps", PJson.Int(audio_kbps))
+    } else {
+        pjson_obj_push(mut entries, "audio_bitrate_kbps", PJson.Null)
+    }
+    pjson_obj_push(mut entries, "audio_bytes", PJson.Int(audio_bytes))
+    let gain_pj = match gain { .Some(g) => PJson.Float(g), .None => PJson.Null }
+    pjson_obj_push(mut entries, "audio_gain_db", move gain_pj)
+    let lufs_pj = match lufs { .Some(v) => PJson.Float(v), .None => PJson.Null }
+    pjson_obj_push(mut entries, "audio_lufs", move lufs_pj)
+    let peak_pj = match audio_peak { .Some(v) => PJson.Float(v), .None => PJson.Null }
+    pjson_obj_push(mut entries, "audio_peak_dbtp", move peak_pj)
+    PJson.Obj(move entries)
+}

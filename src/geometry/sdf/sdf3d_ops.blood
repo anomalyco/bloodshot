@@ -1,0 +1,465 @@
+/// Reusable, pure-CPU signed distance primitives, smooth booleans, crack carving,
+/// Voronoi tilted-plane cleavage flakes, ray bisection projection, and embedded
+/// crack-wall ribbon extrusion.
+///
+/// Convention matches `sdf3d.blood`: negative distances are inside, positive are
+/// outside. All scalar ops are deterministic and heap-free. Note: `sdf_smin` is
+/// already reserved as a `priv` helper in `src/gpu/sdf3d.blood`, so this module
+/// exports `sdf_smin_quad`, `sdf_smax_quad`, `sdf_smin_cubic`, and `sdf_smax_cubic`.
+namespace bloodshot
+
+/// One vertex of a 2D crack polyline in surface `(u, v)` coordinates, carrying
+/// the local crack half-width at that vertex.
+@derive(Copy, Eq)
+pub struct CrackPoint {
+    pub u: f32
+    pub v: f32
+    pub width: f32
+}
+
+/// Parameters for `sdf_carve_crack`. `jitter_u`, `jitter_v`, and `jag` are
+/// scale-free per-sample offsets (typically evaluated from `Noise` by the caller).
+@derive(Copy)
+pub struct CrackSpec {
+    pub jitter_u: f32 = 0.0
+    pub jitter_v: f32 = 0.0
+    pub lean_u: f32 = 0.0
+    pub lean_v: f32 = 0.0
+    pub depth_mul: f32 = 1.0
+    pub max_depth: f32 = 1.0
+    pub jag: f32 = 0.0
+}
+
+/// Signed distance to an origin-centered sphere of radius `r`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_sphere(p: V3, r: f32) -> f32 {
+    p.length() - r
+}
+
+/// Signed distance to an origin-centered rounded box with outer half-extent
+/// `half` and inward corner radius `r` (`q = |p| - half + r`).
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_round_box(p: V3, half: V3, r: f32) -> f32 {
+    let qx = std.f32.abs(p.x) - half.x + r
+    let qy = std.f32.abs(p.y) - half.y + r
+    let qz = std.f32.abs(p.z) - half.z + r
+    let ox = sdf_max(qx, 0.0)
+    let oy = sdf_max(qy, 0.0)
+    let oz = sdf_max(qz, 0.0)
+    std.f32.sqrt(ox * ox + oy * oy + oz * oz) + sdf_min(sdf_max(qx, sdf_max(qy, qz)), 0.0) - r
+}
+
+/// Signed distance to a capsule between endpoints `a` and `b` with radius `r`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_capsule(p: V3, a: V3, b: V3, r: f32) -> f32 {
+    let pa = p.sub(a)
+    let ba = b.sub(a)
+    let denom = ba.dot(ba)
+    let h = if denom > SDF_EPS_AXIS { std.num.clamp<f32>(pa.dot(ba) / denom, 0.0, 1.0) } else { 0.0 }
+    pa.sub(ba.mul(h)).length() - r
+}
+
+/// Signed distance to an origin-centered torus in the XZ plane (axis +Y) with
+/// `major` ring radius and `minor` tube radius.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_torus(p: V3, major: f32, minor: f32) -> f32 {
+    let qx = std.f32.sqrt(p.x * p.x + p.z * p.z) - major
+    std.f32.sqrt(qx * qx + p.y * p.y) - minor
+}
+
+/// Signed distance to a capped cylinder between endpoints `a` and `b` with radius `r`.
+/// Degenerates to a sphere at `a` when `a` and `b` coincide.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_cylinder(p: V3, a: V3, b: V3, r: f32) -> f32 {
+    let ba = b.sub(a)
+    let len = ba.length()
+    if len <= 1.0e-10 { return p.sub(a).length() - r }
+    let u = ba.mul(1.0 / len)
+    let half_h = len * 0.5
+    let q = p.sub(a.add(u.mul(half_h)))
+    let y = q.dot(u)
+    let dx = q.sub(u.mul(y)).length() - r
+    let dy = std.f32.abs(y) - half_h
+    let ox = sdf_max(dx, 0.0)
+    let oy = sdf_max(dy, 0.0)
+    std.f32.sqrt(ox * ox + oy * oy) + sdf_min(sdf_max(dx, dy), 0.0)
+}
+
+/// C1-continuous quadratic polynomial smooth minimum (union). Returns `min(a, b)` when `k <= 0`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_smin_quad(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.0 { return sdf_min(a, b) }
+    let h = sdf_max(k - std.f32.abs(a - b), 0.0) / k
+    sdf_min(a, b) - h * h * k * 0.25
+}
+
+/// C1-continuous quadratic polynomial smooth maximum (intersection). Returns `max(a, b)` when `k <= 0`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_smax_quad(a: f32, b: f32, k: f32) -> f32 {
+    -sdf_smin_quad(-a, -b, k)
+}
+
+/// C2-continuous cubic polynomial smooth minimum (union). Returns `min(a, b)` when `k <= 0`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_smin_cubic(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.0 { return sdf_min(a, b) }
+    sdf_smin(a, b, k)
+}
+
+/// C2-continuous cubic polynomial smooth maximum (intersection). Returns `max(a, b)` when `k <= 0`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_smax_cubic(a: f32, b: f32, k: f32) -> f32 {
+    -sdf_smin_cubic(-a, -b, k)
+}
+
+/// Turns a solid distance `d` into a hollow shell of half-thickness `thickness`: `|d| - thickness`.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_onion(d: f32, thickness: f32) -> f32 {
+    std.f32.abs(d) - thickness
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sdf_repeat_axis(x: f32, s: f32) -> f32 {
+    if s <= 0.0 { x } else { x - s * std.f32.floor(x / s + 0.5) }
+}
+
+/// Infinite domain repetition centered on `[-period/2, period/2)` per axis.
+/// Axes with `period <= 0` are left unrepeated.
+@inline @budget(max_heap_allocs: 0)
+pub fn sdf_repeat(p: V3, period: V3) -> V3 {
+    v3(sdf_repeat_axis(p.x, period.x), sdf_repeat_axis(p.y, period.y), sdf_repeat_axis(p.z, period.z))
+}
+
+/// Unsigned 2D distance from `(u, v)` to polyline `pts` together with the
+/// linearly interpolated `width` at the closest point. Returns `(1e30, 0.0)`
+/// when `pts` is empty.
+@budget(max_heap_allocs: 0)
+pub fn sdf_polyline2(pts: [CrackPoint], u: f32, v: f32) -> (f32, f32) {
+    let n = pts.len
+    if n == 0 { return (1.0e30f32, 0.0f32) }
+    if n == 1 {
+        let du = u - pts[0].u
+        let dv = v - pts[0].v
+        return (std.f32.sqrt(du * du + dv * dv), pts[0].width)
+    }
+    let best_d2: f32 = 1.0e30
+    let best_w: f32 = pts[0].width
+    for i in 0..(n - 1) {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let su = b.u - a.u
+        let sv = b.v - a.v
+        let pu = u - a.u
+        let pv = v - a.v
+        let denom = su * su + sv * sv
+        let t = if denom > SDF_EPS_AXIS { std.num.clamp<f32>((pu * su + pv * sv) / denom, 0.0, 1.0) } else { 0.0 }
+        let du = pu - su * t
+        let dv = pv - sv * t
+        let d2 = du * du + dv * dv
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_w = a.width + (b.width - a.width) * t
+        }
+    }
+    (std.f32.sqrt(best_d2), best_w)
+}
+
+/// Carves a tapered V-groove crack along `pts` out of signed distance `d`.
+/// `dep` is the sample's inward depth beneath the uncarved surface (`>= 0` inside).
+@budget(max_heap_allocs: 0)
+pub fn sdf_carve_crack(d: f32, pts: [CrackPoint], u: f32, v: f32, dep: f32, spec: CrackSpec) -> f32 {
+    if pts.len == 0 || spec.max_depth <= 0.0 || spec.depth_mul <= 0.0 { return d }
+    let cu = u + spec.jitter_u + dep * spec.lean_u
+    let cv = v + spec.jitter_v + dep * spec.lean_v
+    let (dist2, w) = sdf_polyline2(pts, cu, cv)
+    if w <= 0.0 { return d }
+    let cd = sdf_min(w * spec.depth_mul, spec.max_depth)
+    if cd <= 0.0 { return d }
+    let frac = std.num.clamp<f32>(dep / cd, 0.0, 1.0)
+    let hw = w * (1.0 - frac)
+    let groove = sdf_max(dist2 - hw + spec.jag, dep - cd)
+    sdf_max(d, -groove)
+}
+
+@derive(Copy)
+priv struct SdfFlakeHit {
+    d1: f32 = 16.0
+    d2: f32 = 16.0
+    c1x: i32 = 0i32
+    c1y: i32 = 0i32
+    c1z: i32 = 0i32
+    c2x: i32 = 0i32
+    c2y: i32 = 0i32
+    c2z: i32 = 0i32
+    r1: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    r2: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sdf_flake_jitter(h: u32) -> f32 {
+    ((h & 65535u32).to_f32() + 0.5) * (1.0 / 65536.0)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sdf_flake_normal(n: Noise, cx: i32, cy: i32, cz: i32) -> V3 {
+    let nx = n.signed(cx, cy, cz, 1i32)
+    let ny = n.signed(cx, cy, cz, 2i32)
+    let nz = n.signed(cx, cy, cz, 3i32)
+    sdf_unit(v3(nx, ny, nz))
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sdf_flake_plane(n: Noise, cell: [i32; 3], rel: V3, tilt: f32) -> f32 {
+    let h0 = 0.5 * n.signed(cell[0], cell[1], cell[2], 4i32)
+    if tilt == 0.0 { return h0 }
+    let nm = sdf_flake_normal(n, cell[0], cell[1], cell[2])
+    h0 + tilt * rel.dot(nm)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdf_flake_query(p: V3, seed: u32) -> SdfFlakeHit {
+    let n = Noise { seed }
+    let nz_hash = Noise { seed: seed ^ 0xb5297a4du32 }
+    let x = noise_coord(p.x)
+    let y = noise_coord(p.y)
+    let z = noise_coord(p.z)
+    let fx0 = std.f32.floor(x)
+    let fy0 = std.f32.floor(y)
+    let fz0 = std.f32.floor(z)
+    let ix = fx0.to_i32()
+    let iy = fy0.to_i32()
+    let iz = fz0.to_i32()
+    let fx = x - fx0
+    let fy = y - fy0
+    let fz = z - fz0
+    let hit = SdfFlakeHit {}
+    for dz in 0..3 {
+        let oz = dz.to_i32() - 1i32
+        let cz = iz + oz
+        let ozf = oz.to_f32()
+        for dy in 0..3 {
+            let oy = dy.to_i32() - 1i32
+            let cy = iy + oy
+            let oyf = oy.to_f32()
+            for dx in 0..3 {
+                let ox = dx.to_i32() - 1i32
+                let cx = ix + ox
+                let hxy = n.hash(cx, cy, cz, 0i32)
+                let hz = nz_hash.hash(cx, cy, cz, 0i32)
+                let rx = fx - (ox.to_f32() + sdf_flake_jitter(hxy))
+                let ry = fy - (oyf + sdf_flake_jitter(hxy >> 16))
+                let rz = fz - (ozf + sdf_flake_jitter(hz))
+                let r2 = rx * rx + ry * ry + rz * rz
+                if r2 < hit.d1 {
+                    hit.d2 = hit.d1
+                    hit.c2x = hit.c1x
+                    hit.c2y = hit.c1y
+                    hit.c2z = hit.c1z
+                    hit.r2 = hit.r1
+                    hit.d1 = r2
+                    hit.c1x = cx
+                    hit.c1y = cy
+                    hit.c1z = cz
+                    hit.r1 = v3(rx, ry, rz)
+                } else if r2 < hit.d2 {
+                    hit.d2 = r2
+                    hit.c2x = cx
+                    hit.c2y = cy
+                    hit.c2z = cz
+                    hit.r2 = v3(rx, ry, rz)
+                }
+            }
+        }
+    }
+    hit
+}
+
+/// Voronoi tilted-plane cleavage lattice for crystals, salt, and fractured stone.
+/// Each 3D cell holds a flat plane with random offset in `[-0.5, 0.5]` and slope
+/// `tilt`. `soft > 0` blends smoothly across Voronoi bisectors (in cell units);
+/// `soft <= 0` yields crisp cleavage steps.
+@budget(max_heap_allocs: 0)
+pub fn sdf_flakes(p: V3, seed: u32, tilt: f32, soft: f32) -> f32 {
+    let n = Noise { seed }
+    let hit = sdf_flake_query(p, seed)
+    let v1 = sdf_flake_plane(n, [hit.c1x, hit.c1y, hit.c1z], hit.r1, tilt)
+    if soft <= 0.0 { return v1 }
+    let gap = std.f32.sqrt(hit.d2) - std.f32.sqrt(hit.d1)
+    if gap >= soft { return v1 }
+    let v2 = sdf_flake_plane(n, [hit.c2x, hit.c2y, hit.c2z], hit.r2, tilt)
+    let t = std.num.clamp<f32>(gap / soft, 0.0, 1.0)
+    let w = t * t * (3.0 - 2.0 * t)
+    v1 + 0.5 * (v2 - v1) * (1.0 - w)
+}
+
+/// Unit cleavage-plane tilt vector of the nearest Voronoi cell at `p`, matching
+/// the cell lattice and orientation of `sdf_flakes(p, seed, ..)`.
+@budget(max_heap_allocs: 0)
+pub fn sdf_flake_lean(p: V3, seed: u32) -> V3 {
+    let hit = sdf_flake_query(p, seed)
+    sdf_flake_normal(Noise { seed }, hit.c1x, hit.c1y, hit.c1z)
+}
+
+/// Bisects `field.dist(origin + dir * t) == 0` on `[lo, hi]` for `iters` steps.
+/// Works for both inside-to-outside and outside-to-inside brackets.
+pub fn sdf_project<F: SdfField>(field: F, origin: V3, dir: V3, lo: f32, hi: f32, iters: u32) -> f32 {
+    let a = lo
+    let b = hi
+    let fa = field.dist(origin.add(dir.mul(a)))
+    let a_neg = fa <= 0.0
+    for _ in 0..iters.to_u64() {
+        let mid = 0.5 * (a + b)
+        let fm = field.dist(origin.add(dir.mul(mid)))
+        if (fm <= 0.0) == a_neg { a = mid } else { b = mid }
+    }
+    0.5 * (a + b)
+}
+
+priv fn sdf_wall_quad(mut m: Mesh3D, pts: [V3; 4], u0: f32, u1: f32) {
+    let n = sdf_unit(pts[1].sub(pts[0]).cross(pts[2].sub(pts[0])))
+    let base = m.positions.len()
+    m.vertex(pts[0], n, u0, 0.0)
+    m.vertex(pts[1], n, u1, 0.0)
+    m.vertex(pts[2], n, u1, 1.0)
+    m.vertex(pts[3], n, u0, 1.0)
+    m.triangle(base, base + 1, base + 2)
+    m.triangle(base, base + 2, base + 3)
+}
+
+/// Extrudes a thin, closed ribbon wall embedded beneath a 2D crack polyline `pts`
+/// in the frame `(origin, axis_u, axis_v, normal)` (where `normal` points outward
+/// from the host surface). The wall spans inward from `top_offset` to
+/// `top_offset + depth` with total width `thickness` (single-sheet when `<= 0`).
+pub fn sdf_extrude_wall(
+    pts: [CrackPoint], origin: V3, axis_u: V3, axis_v: V3, normal: V3,
+    top_offset: f32, depth: f32, thickness: f32,
+) -> Mesh3D {
+    let m = Mesh3D {}
+    let n = pts.len
+    if n < 2 || depth <= 0.0 { return m }
+    let half_t = if thickness > 0.0 { 0.5 * thickness } else { 0.0 }
+    let nrm = sdf_unit(normal)
+    let left_top = Vec.with_capacity<V3>(n)
+    let right_top = Vec.with_capacity<V3>(n)
+    let left_bot = Vec.with_capacity<V3>(n)
+    let right_bot = Vec.with_capacity<V3>(n)
+    let arc = Vec.with_capacity<f32>(n)
+    let dist_acc: f32 = 0.0
+    for i in 0..n {
+        if i > 0 {
+            let du = pts[i].u - pts[i - 1].u
+            let dv = pts[i].v - pts[i - 1].v
+            dist_acc += std.f32.sqrt(du * du + dv * dv)
+        }
+        arc.push(dist_acc)
+        let tu: f32 = if i == 0 {
+            pts[1].u - pts[0].u
+        } else if i + 1 == n {
+            pts[n - 1].u - pts[n - 2].u
+        } else {
+            pts[i + 1].u - pts[i - 1].u
+        }
+        let tv: f32 = if i == 0 {
+            pts[1].v - pts[0].v
+        } else if i + 1 == n {
+            pts[n - 1].v - pts[n - 2].v
+        } else {
+            pts[i + 1].v - pts[i - 1].v
+        }
+        let tl = std.f32.sqrt(tu * tu + tv * tv)
+        let nu = if tl > 1.0e-10 { -tv / tl } else { 0.0 }
+        let nv = if tl > 1.0e-10 { tu / tl } else { 1.0 }
+        let base_p = origin.add(axis_u.mul(pts[i].u)).add(axis_v.mul(pts[i].v))
+        let side = axis_u.mul(nu * half_t).add(axis_v.mul(nv * half_t))
+        let top_c = base_p.sub(nrm.mul(top_offset))
+        let bot_c = base_p.sub(nrm.mul(top_offset + depth))
+        left_top.push(top_c.add(side))
+        right_top.push(top_c.sub(side))
+        left_bot.push(bot_c.add(side))
+        right_bot.push(bot_c.sub(side))
+    }
+    for i in 0..(n - 1) {
+        let u0 = arc[i]
+        let u1 = arc[i + 1]
+        if half_t <= 0.0 {
+            sdf_wall_quad(mut m, [left_bot[i], left_bot[i + 1], left_top[i + 1], left_top[i]], u0, u1)
+        } else {
+            sdf_wall_quad(mut m, [left_bot[i], left_top[i], left_top[i + 1], left_bot[i + 1]], u0, u1)
+            sdf_wall_quad(mut m, [right_bot[i], right_bot[i + 1], right_top[i + 1], right_top[i]], u0, u1)
+            sdf_wall_quad(mut m, [right_top[i], right_top[i + 1], left_top[i + 1], left_top[i]], u0, u1)
+            sdf_wall_quad(mut m, [left_bot[i], left_bot[i + 1], right_bot[i + 1], right_bot[i]], u0, u1)
+        }
+    }
+    if half_t > 0.0 {
+        sdf_wall_quad(mut m, [left_bot[0], right_bot[0], right_top[0], left_top[0]], 0.0, thickness)
+        let last = n - 1
+        sdf_wall_quad(mut m, [right_bot[last], left_bot[last], left_top[last], right_top[last]], 0.0, thickness)
+    }
+    m
+}
+
+@derive(Copy)
+priv struct SdfOpsTestSphere { r: f32 }
+impl SdfField for SdfOpsTestSphere {
+    fn dist(f: SdfOpsTestSphere, p: V3) -> f32 { sdf_sphere(p, f.r) }
+}
+
+test "bloodshot.sdf3d_ops: primitives, smooth booleans, onion, and repeat" {
+    assert std.f32.abs(sdf_sphere(v3(1.0, 0.0, 0.0), 1.0)) < 1.0e-6
+    assert std.f32.abs(sdf_round_box(v3(0.5, 0.0, 0.0), v3(0.5, 0.5, 0.5), 0.1)) < 1.0e-6
+    assert std.f32.abs(sdf_round_box(v3(0.0, 0.0, 0.0), v3(0.5, 0.5, 0.5), 0.1) + 0.5) < 1.0e-6
+    assert std.f32.abs(sdf_capsule(v3(0.25, 0.0, 0.0), v3(0.0, -1.0, 0.0), v3(0.0, 1.0, 0.0), 0.25)) < 1.0e-6
+    assert std.f32.abs(sdf_torus(v3(1.2, 0.0, 0.0), 1.0, 0.2)) < 1.0e-6
+    assert std.f32.abs(sdf_torus(v3(1.0, 0.0, 0.0), 1.0, 0.2) + 0.2) < 1.0e-6
+    assert std.f32.abs(sdf_cylinder(v3(0.5, 0.0, 0.0), v3(0.0, -1.0, 0.0), v3(0.0, 1.0, 0.0), 0.5)) < 1.0e-6
+    assert std.f32.abs(sdf_smin_quad(0.0, 0.0, 0.4) + 0.1) < 1.0e-6
+    assert std.f32.abs(sdf_smax_quad(0.0, 0.0, 0.4) - 0.1) < 1.0e-6
+    assert std.f32.abs(sdf_smin_cubic(0.0, 0.0, 0.6) + 0.1) < 1.0e-6
+    assert std.f32.abs(sdf_smax_cubic(0.0, 0.0, 0.6) - 0.1) < 1.0e-6
+    assert sdf_smin_quad(0.2, 0.5, 0.0) == 0.2
+    assert sdf_smin_cubic(0.2, 0.5, 0.0) == 0.2
+    assert std.f32.abs(sdf_onion(0.0, 0.1) + 0.1) < 1.0e-6
+    let rp = sdf_repeat(v3(2.25, -1.75, 5.0), v3(2.0, 2.0, 0.0))
+    assert std.f32.abs(rp.x - 0.25) < 1.0e-6 && std.f32.abs(rp.y - 0.25) < 1.0e-6 && rp.z == 5.0
+}
+
+test "bloodshot.sdf3d_ops: crack carving, flakes, project bisection, and wall extrusion" {
+    let pts: [CrackPoint; 3] = [
+        CrackPoint { u: -0.5, v: 0.0, width: 0.04 },
+        CrackPoint { u: 0.0, v: 0.0, width: 0.08 },
+        CrackPoint { u: 0.5, v: 0.0, width: 0.04 },
+    ]
+    let (d0, w0) = sdf_polyline2(pts, -0.25, 0.1)
+    assert std.f32.abs(d0 - 0.1) < 1.0e-5 && std.f32.abs(w0 - 0.06) < 1.0e-5
+
+    let spec = CrackSpec { depth_mul: 3.0, max_depth: 0.2 }
+    // Right on the crack mouth: carved strictly positive (outside).
+    assert sdf_carve_crack(-0.01, pts, 0.0, 0.0, 0.01, spec) > 0.05
+    // Below max_depth: stays strictly inside (negative).
+    assert sdf_carve_crack(-0.3, pts, 0.0, 0.0, 0.3, spec) < 0.0
+    // Far from the crack: untouched.
+    assert std.f32.abs(sdf_carve_crack(-0.05, pts, 0.0, 0.8, 0.05, spec) + 0.05) < 1.0e-6
+
+    // Flakes are deterministic, finite, and lean vectors are unit length.
+    let f_a = sdf_flakes(v3(1.2, -0.7, 3.4), 42u32, 0.35, 0.08)
+    let f_b = sdf_flakes(v3(1.2, -0.7, 3.4), 42u32, 0.35, 0.08)
+    assert std.f32.is_finite(f_a) && f_a.to_bits() == f_b.to_bits()
+    let f_sharp = sdf_flakes(v3(1.2, -0.7, 3.4), 42u32, 0.35, 0.0)
+    assert std.f32.is_finite(f_sharp)
+    let lean = sdf_flake_lean(v3(1.2, -0.7, 3.4), 42u32)
+    assert std.f32.abs(lean.length() - 1.0) < 1.0e-5
+
+    // Bisection projection hits iso=0 within < 1e-5 in both bracket directions.
+    let sph = SdfOpsTestSphere { r: 1.25 }
+    let dir = sdf_unit(v3(1.0, 2.0, -1.0))
+    let t_out = sdf_project(sph, v3(0.0, 0.0, 0.0), dir, 0.0, 3.0, 28u32)
+    let t_in = sdf_project(sph, v3(0.0, 0.0, 0.0), dir, 3.0, 0.0, 28u32)
+    assert std.f32.abs(t_out - 1.25) < 1.0e-5
+    assert std.f32.abs(t_in - 1.25) < 1.0e-5
+
+    // Extruded wall emits 4 quads per segment + 2 end caps = 10 quads = 20 tris.
+    let wall = sdf_extrude_wall(pts, v3(0.0, 0.5, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), 0.02, 0.15, 0.01)
+    assert wall.indices.len() == 20 * 3 && wall.positions.len() == 10 * 4
+    let sheet = sdf_extrude_wall(pts, v3(0.0, 0.5, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), 0.02, 0.15, 0.0)
+    assert sheet.indices.len() == 4 * 3
+}

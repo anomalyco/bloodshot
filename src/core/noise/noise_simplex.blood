@@ -1,0 +1,337 @@
+/// 2D, 3D and 4D simplex noise with exact analytic gradients, plus shared-geometry multi-seed
+/// samplers for `Noise.warp2/3/4` and `Noise.curl3`. Shares lattice hashing and gradient tables
+/// with `noise.blood`.
+namespace bloodshot
+
+/// Skew in double, then unskew only the fractional part, so a large integer
+/// cell origin never cancels the small displacement within it.
+@inline @budget(max_heap_allocs: 0)
+priv fn noise_skew_axis(x: f64) -> (i32, f32) {
+    let i = std.f64.floor(x)
+    (i.to_i32(), (x - i).to_f32())
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn noise_pcg1(seed: u32, base: u32) -> u32 {
+    let s = (seed ^ base) * 747796405u32 + 2891336453u32
+    let m = ((s >> ((s >> 28u32) + 4u32)) ^ s) * 277803737u32
+    (m >> 22u32) ^ m
+}
+
+/// Radial kernel weight `t^4` and derivative factor `-8 * t^3` for one simplex corner.
+@derive(Copy)
+priv struct SimplexFalloff { t4: f32, m8t3: f32 }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex_falloff(t: f32) -> SimplexFalloff {
+    let t3 = t * t * t
+    SimplexFalloff { t4: t3 * t, m8t3: -8.0 * t3 }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex_acc2(mut s: NoiseSample, h: u32, r: NoisePoint, f: SimplexFalloff) {
+    let g = noise_grad2(h)
+    let dot = g.0 * r.x + g.1 * r.y
+    let c = f.m8t3 * dot
+    s.value += f.t4 * dot
+    s.gradient.x += f.t4 * g.0 + c * r.x
+    s.gradient.y += f.t4 * g.1 + c * r.y
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex_acc3(mut s: NoiseSample, h: u32, r: NoisePoint, f: SimplexFalloff) {
+    let g = noise_grad3(h)
+    let dot = g.0 * r.x + g.1 * r.y + g.2 * r.z
+    let c = f.m8t3 * dot
+    s.value += f.t4 * dot
+    s.gradient.x += f.t4 * g.0 + c * r.x
+    s.gradient.y += f.t4 * g.1 + c * r.y
+    s.gradient.z += f.t4 * g.2 + c * r.z
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex_acc4(mut s: NoiseSample, h: u32, r: NoisePoint, f: SimplexFalloff) {
+    let g = noise_grad4(h)
+    let dot = g.0 * r.x + g.1 * r.y + g.2 * r.z + g.3 * r.w
+    let c = f.m8t3 * dot
+    s.value += f.t4 * dot
+    s.gradient.x += f.t4 * g.0 + c * r.x
+    s.gradient.y += f.t4 * g.1 + c * r.y
+    s.gradient.z += f.t4 * g.2 + c * r.z
+    s.gradient.w += f.t4 * g.3 + c * r.w
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn noise_simplex_base(ix: i32, iy: i32, iz: i32, iw: i32) -> u32 {
+    ix.to_u32() * NOISE_CX + iy.to_u32() * NOISE_CY + iz.to_u32() * NOISE_CZ + iw.to_u32() * NOISE_CW
+}
+
+priv const SIMPLEX2_F: f64 = 0.3660254037844386
+priv const SIMPLEX2_G: f32 = 0.2113248654
+priv const SIMPLEX3_F: f64 = 0.3333333333333333
+priv const SIMPLEX3_G: f32 = 0.1666666667
+priv const SIMPLEX4_F: f64 = 0.30901699437494745
+priv const SIMPLEX4_G: f32 = 0.1381966011
+priv const SIMPLEX_SCALE: f32 = 96.0
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex_finish(s: NoiseSample) -> NoiseSample {
+    NoiseSample { value: s.value * SIMPLEX_SCALE, gradient: s.gradient.scaled(SIMPLEX_SCALE) }
+}
+
+/// Active simplex corner (with `t > 0`) shared by scalar and multi-seed SIMD samplers.
+@derive(Copy)
+priv struct SimplexCorner {
+    base: u32
+    r: NoisePoint
+    f: SimplexFalloff
+}
+
+@derive(Copy)
+priv struct Simplex2Cell {
+    ax: i32
+    ay: i32
+    fx: f32
+    fy: f32
+    orig: f32
+    rx: u32
+    ry: u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex2_cell(px: f32, py: f32) -> Simplex2Cell {
+    let x = noise_coord(px).to_f64(); let y = noise_coord(py).to_f64()
+    let skew = (x + y) * SIMPLEX2_F
+    let a = noise_skew_axis(x + skew); let b = noise_skew_axis(y + skew)
+    let orig = (a.1 + b.1) * SIMPLEX2_G
+    let rx: u32 = if a.1 >= b.1 { 0u32 } else { 1u32 }
+    Simplex2Cell { ax: a.0, ay: b.0, fx: a.1, fy: b.1, orig, rx, ry: 1u32 - rx }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex2_corner(cell: Simplex2Cell, k: u32) -> Option<SimplexCorner> {
+    let ix: i32 = if k > cell.rx { 1i32 } else { 0i32 }
+    let iy: i32 = if k > cell.ry { 1i32 } else { 0i32 }
+    let sh = k.to_f32() * SIMPLEX2_G - cell.orig
+    let dx = cell.fx - ix.to_f32() + sh; let dy = cell.fy - iy.to_f32() + sh
+    let t = 0.5 - (dx * dx + dy * dy)
+    if t > 0.0 {
+        .Some(SimplexCorner {
+            base: noise_simplex_base(cell.ax + ix, cell.ay + iy, 0i32, 0i32)
+            r: NoisePoint { x: dx, y: dy }
+            f: simplex_falloff(t)
+        })
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+priv struct Simplex3Cell {
+    ax: i32
+    ay: i32
+    az: i32
+    fx: f32
+    fy: f32
+    fz: f32
+    orig: f32
+    rx: u32
+    ry: u32
+    rz: u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex3_cell(px: f32, py: f32, pz: f32) -> Simplex3Cell {
+    let x = noise_coord(px).to_f64(); let y = noise_coord(py).to_f64(); let z = noise_coord(pz).to_f64()
+    let skew = (x + y + z) * SIMPLEX3_F
+    let a = noise_skew_axis(x + skew); let b = noise_skew_axis(y + skew); let c = noise_skew_axis(z + skew)
+    let orig = (a.1 + b.1 + c.1) * SIMPLEX3_G
+    let rx: u32 = 0; let ry: u32 = 0; let rz: u32 = 0
+    if a.1 >= b.1 { ry += 1 } else { rx += 1 }
+    if a.1 >= c.1 { rz += 1 } else { rx += 1 }
+    if b.1 >= c.1 { rz += 1 } else { ry += 1 }
+    Simplex3Cell { ax: a.0, ay: b.0, az: c.0, fx: a.1, fy: b.1, fz: c.1, orig, rx, ry, rz }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex3_corner(cell: Simplex3Cell, k: u32) -> Option<SimplexCorner> {
+    let ix: i32 = if k > cell.rx { 1i32 } else { 0i32 }
+    let iy: i32 = if k > cell.ry { 1i32 } else { 0i32 }
+    let iz: i32 = if k > cell.rz { 1i32 } else { 0i32 }
+    let sh = k.to_f32() * SIMPLEX3_G - cell.orig
+    let dx = cell.fx - ix.to_f32() + sh; let dy = cell.fy - iy.to_f32() + sh; let dz = cell.fz - iz.to_f32() + sh
+    let t = 0.5 - (dx * dx + dy * dy + dz * dz)
+    if t > 0.0 {
+        .Some(SimplexCorner {
+            base: noise_simplex_base(cell.ax + ix, cell.ay + iy, cell.az + iz, 0i32)
+            r: NoisePoint { x: dx, y: dy, z: dz }
+            f: simplex_falloff(t)
+        })
+    } else {
+        .None
+    }
+}
+
+/// Precomputed skewed 4D simplex cell shared across its five corner evaluations.
+@derive(Copy)
+priv struct Simplex4Cell {
+    base: u32
+    frac: NoisePoint
+    orig: f32
+    rx: u32
+    ry: u32
+    rz: u32
+    rw: u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn simplex4_cell(px: f32, py: f32, pz: f32, pw: f32) -> Simplex4Cell {
+    let x = noise_coord(px).to_f64(); let y = noise_coord(py).to_f64()
+    let z = noise_coord(pz).to_f64(); let w = noise_coord(pw).to_f64()
+    let skew = (x + y + z + w) * SIMPLEX4_F
+    let a = noise_skew_axis(x + skew); let b = noise_skew_axis(y + skew)
+    let c = noise_skew_axis(z + skew); let d = noise_skew_axis(w + skew)
+    let orig = (a.1 + b.1 + c.1 + d.1) * SIMPLEX4_G
+    let rx: u32 = 0; let ry: u32 = 0; let rz: u32 = 0; let rw: u32 = 0
+    if a.1 >= b.1 { ry += 1 } else { rx += 1 }
+    if a.1 >= c.1 { rz += 1 } else { rx += 1 }
+    if b.1 >= c.1 { rz += 1 } else { ry += 1 }
+    if a.1 >= d.1 { rw += 1 } else { rx += 1 }
+    if b.1 >= d.1 { rw += 1 } else { ry += 1 }
+    if c.1 >= d.1 { rw += 1 } else { rz += 1 }
+    Simplex4Cell {
+        base: noise_simplex_base(a.0, b.0, c.0, d.0)
+        frac: NoisePoint { x: a.1, y: b.1, z: c.1, w: d.1 }
+        orig, rx, ry, rz, rw
+    }
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn simplex4_corner(cell: Simplex4Cell, k: u32) -> Option<SimplexCorner> {
+    let ix = k > cell.rx
+    let iy = k > cell.ry
+    let iz = k > cell.rz
+    let iw = k > cell.rw
+    let sh = k.to_f32() * SIMPLEX4_G - cell.orig
+    let dx = cell.frac.x - (if ix { 1.0f32 } else { 0.0f32 }) + sh
+    let dy = cell.frac.y - (if iy { 1.0f32 } else { 0.0f32 }) + sh
+    let dz = cell.frac.z - (if iz { 1.0f32 } else { 0.0f32 }) + sh
+    let dw = cell.frac.w - (if iw { 1.0f32 } else { 0.0f32 }) + sh
+    let t = 0.5f32 - (dx * dx + dy * dy + dz * dz + dw * dw)
+    if t > 0.0f32 {
+        let off_xy = (if ix { NOISE_CX } else { 0u32 }) + (if iy { NOISE_CY } else { 0u32 })
+        let off_zw = (if iz { NOISE_CZ } else { 0u32 }) + (if iw { NOISE_CW } else { 0u32 })
+        .Some(SimplexCorner {
+            base: cell.base + off_xy + off_zw
+            r: NoisePoint { x: dx, y: dy, z: dz, w: dw }
+            f: simplex_falloff(t)
+        })
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Noise.simplex2(n: Noise, px: f32, py: f32) -> NoiseSample {
+    let cell = simplex2_cell(px, py)
+    let sum = NoiseSample {}
+    for k in 0u32..3u32 {
+        match simplex2_corner(cell, k) {
+            .Some(c) => simplex_acc2(mut sum, noise_pcg1(n.seed, c.base), c.r, c.f)
+            .None => {}
+        }
+    }
+    simplex_finish(sum)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Noise.simplex3(n: Noise, px: f32, py: f32, pz: f32) -> NoiseSample {
+    let cell = simplex3_cell(px, py, pz)
+    let sum = NoiseSample {}
+    for k in 0u32..4u32 {
+        match simplex3_corner(cell, k) {
+            .Some(c) => simplex_acc3(mut sum, noise_pcg1(n.seed, c.base), c.r, c.f)
+            .None => {}
+        }
+    }
+    simplex_finish(sum)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn noise_simplex4_step(seed: u32, mut sum: NoiseSample, cell: Simplex4Cell, k: u32) {
+    let .Some(c) = simplex4_corner(cell, k) else { return }
+    simplex_acc4(mut sum, noise_pcg1(seed, c.base), c.r, c.f)
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn Noise.simplex4(n: Noise, px: f32, py: f32, pz: f32, pw: f32) -> NoiseSample {
+    let cell = simplex4_cell(px, py, pz, pw)
+    let sum = NoiseSample {}
+    noise_simplex4_step(n.seed, mut sum, cell, 0u32)
+    noise_simplex4_step(n.seed, mut sum, cell, 1u32)
+    noise_simplex4_step(n.seed, mut sum, cell, 2u32)
+    noise_simplex4_step(n.seed, mut sum, cell, 3u32)
+    noise_simplex4_step(n.seed, mut sum, cell, 4u32)
+    simplex_finish(sum)
+}
+
+/// Shared-geometry multi-seed simplex samplers for `warp2/3/4` and `curl3`.
+@budget(max_heap_allocs: 0)
+priv fn noise_simplex2_pair(s0: u32, s1: u32, px: f32, py: f32) -> (NoiseSample, NoiseSample) {
+    let cell = simplex2_cell(px, py)
+    let out0 = NoiseSample {}; let out1 = NoiseSample {}
+    let seeds = std.simd.u32x4.from_array([s0, s1, 0u32, 0u32])
+    for k in 0u32..3u32 {
+        match simplex2_corner(cell, k) {
+            .Some(c) => {
+                let h = noise_pcg4(std.simd.u32x4.splat(c.base) ^ seeds).to_array()
+                simplex_acc2(mut out0, h[0], c.r, c.f)
+                simplex_acc2(mut out1, h[1], c.r, c.f)
+            }
+            .None => {}
+        }
+    }
+    (simplex_finish(out0), simplex_finish(out1))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn noise_simplex3_triple(seed3: [u32; 3], p: NoisePoint) -> (NoiseSample, NoiseSample, NoiseSample) {
+    let cell = simplex3_cell(p.x, p.y, p.z)
+    let out0 = NoiseSample {}; let out1 = NoiseSample {}; let out2 = NoiseSample {}
+    let seeds = std.simd.u32x4.from_array([seed3[0], seed3[1], seed3[2], 0u32])
+    for k in 0u32..4u32 {
+        match simplex3_corner(cell, k) {
+            .Some(c) => {
+                let h = noise_pcg4(std.simd.u32x4.splat(c.base) ^ seeds).to_array()
+                simplex_acc3(mut out0, h[0], c.r, c.f)
+                simplex_acc3(mut out1, h[1], c.r, c.f)
+                simplex_acc3(mut out2, h[2], c.r, c.f)
+            }
+            .None => {}
+        }
+    }
+    (simplex_finish(out0), simplex_finish(out1), simplex_finish(out2))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn noise_simplex4_quad(
+    seed4: [u32; 4],
+    p: NoisePoint,
+) -> (NoiseSample, NoiseSample, NoiseSample, NoiseSample) {
+    let cell = simplex4_cell(p.x, p.y, p.z, p.w)
+    let out0 = NoiseSample {}; let out1 = NoiseSample {}; let out2 = NoiseSample {}; let out3 = NoiseSample {}
+    let seeds = std.simd.u32x4.from_array(seed4)
+    for k in 0u32..5u32 {
+        match simplex4_corner(cell, k) {
+            .Some(c) => {
+                let h = noise_pcg4(std.simd.u32x4.splat(c.base) ^ seeds).to_array()
+                simplex_acc4(mut out0, h[0], c.r, c.f)
+                simplex_acc4(mut out1, h[1], c.r, c.f)
+                simplex_acc4(mut out2, h[2], c.r, c.f)
+                simplex_acc4(mut out3, h[3], c.r, c.f)
+            }
+            .None => {}
+        }
+    }
+    (simplex_finish(out0), simplex_finish(out1), simplex_finish(out2), simplex_finish(out3))
+}

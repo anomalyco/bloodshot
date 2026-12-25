@@ -1,0 +1,133 @@
+/// `stage.layer_effect(bloodshot.gpu.LayerEffect.grade(bloodshot.gpu.LayerGrade { stops: 0.5 }))`.
+/// One ordered linear Rec.709 pass: exposure and Bradford balance, RGB lift/gamma/gain,
+/// contrast about a linear pivot, then Oklab saturation. The shader works on straight colour
+/// between unpremultiply and premultiply. No display clamp: signed HDR survives the stack.
+/// Neutral controls skip the dispatch entirely, regardless of the contrast pivot.
+namespace bloodshot.gpu
+
+/// Stops ±16, white balance 1667..25000 K and tint ±1. RGB lift ±2, gamma 0.5..4,
+/// gain 0..8. Contrast, pivot and saturation 0..4. Non-finite values and non-positive
+/// gamma reset just that control to neutral.
+@derive(Copy)
+pub struct LayerGrade {
+    pub stops: f32 = 0.0
+    pub kelvin: f32 = 6500.0
+    pub tint: f32 = 0.0
+    pub wheels: bloodshot.color.LiftGammaGain = bloodshot.color.LiftGammaGain {}
+    pub contrast: f32 = 1.0
+    pub pivot: f32 = 0.18
+    pub saturation: f32 = 1.0
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn grade_bound(x: f32, lo: f32, hi: f32, neutral: f32) -> f32 {
+    if !std.f32.is_finite(x) { neutral } else { std.num.clamp<f32>(x, lo, hi) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn grade_rgb(c: bloodshot.color.Rgb, lo: f32, hi: f32, neutral: f32) -> bloodshot.color.Rgb {
+    bloodshot.color.Rgb.new(grade_bound(c.r, lo, hi, neutral), grade_bound(c.g, lo, hi, neutral), grade_bound(c.b, lo, hi, neutral))
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn grade_gamma(x: f32) -> f32 {
+    if x > 0.0 { grade_bound(x, 0.5, 4.0, 1.0) } else { 1.0 }
+}
+
+// Nonfinite parameters and nonpositive gammas fall back independently. At most a square for the
+// signed power keeps even the hottest half-float input at +16 stops well inside float range.
+@budget(max_heap_allocs: 0)
+priv fn LayerGrade.bounded(g: LayerGrade) -> LayerGrade {
+    let gamma = g.wheels.gamma
+    LayerGrade {
+        stops: grade_bound(g.stops, -16.0, 16.0, 0.0)
+        kelvin: grade_bound(g.kelvin, 1667.0, 25000.0, 6500.0)
+        tint: grade_bound(g.tint, -1.0, 1.0, 0.0)
+        wheels: bloodshot.color.LiftGammaGain {
+            lift: grade_rgb(g.wheels.lift, -2.0, 2.0, 0.0)
+            gamma: bloodshot.color.Rgb.new(grade_gamma(gamma.r), grade_gamma(gamma.g), grade_gamma(gamma.b))
+            gain: grade_rgb(g.wheels.gain, 0.0, 8.0, 1.0)
+        }
+        contrast: grade_bound(g.contrast, 0.0, 4.0, 1.0)
+        pivot: grade_bound(g.pivot, 0.0, 4.0, 0.18)
+        saturation: grade_bound(g.saturation, 0.0, 4.0, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grade_balance(g: LayerGrade, c: bloodshot.color.Rgb) -> bloodshot.color.Rgb {
+    bloodshot.color.white_balance(g.kelvin, g.tint).apply(bloodshot.color.exposure(c, g.stops))
+}
+
+/// Straight RGB CPU oracle. Active grades bound input and output to the finite half range
+/// used by the downstream layer blur. Identity preserves all finite values exactly.
+@budget(max_heap_allocs: 0)
+pub fn LayerGrade.apply(grade: LayerGrade, c: bloodshot.color.Rgb) -> bloodshot.color.Rgb {
+    let g = grade.bounded()
+    let neutral = bloodshot.color.LiftGammaGain {}
+    if g.stops == 0.0 && g.kelvin == 6500.0 && g.tint == 0.0 && g.contrast == 1.0 && g.saturation == 1.0
+        && g.wheels.lift == neutral.lift && g.wheels.gamma == neutral.gamma && g.wheels.gain == neutral.gain {
+        return c.clean()
+    }
+    let v = g.wheels.apply(grade_balance(g, grade_rgb(c, -65504.0, 65504.0, 0.0)))
+    let bias = (1.0 - g.contrast) * g.pivot
+    let rgb = bloodshot.color.Rgb.new(v.r * g.contrast + bias, v.g * g.contrast + bias, v.b * g.contrast + bias)
+    let result = bloodshot.color.Perceptual { saturation: g.saturation }.apply(rgb)
+    grade_rgb(result, -65504.0, 65504.0, 0.0)
+}
+
+/// A Bradford transform with exposure is diagonal in cone space: its response to white
+/// encodes all three scales. This leaves all nine wheel controls at full precision.
+/// Words: tag, adjusted white RGB, lift RGB, gamma RGB, gain RGB, contrast, pivot, saturation.
+@budget(max_heap_allocs: 0)
+pub fn LayerEffect.grade(grade: LayerGrade) -> LayerEffect {
+    let g = grade.bounded()
+    let white = grade_balance(g, bloodshot.color.Rgb.new(1.0, 1.0, 1.0))
+    let w = g.wheels
+    let fx = LayerEffect {}
+    fx.words = [
+        5.0, white.r, white.g, white.b,
+        w.lift.r, w.lift.g, w.lift.b, w.gamma.r, w.gamma.g, w.gamma.b,
+        w.gain.r, w.gain.g, w.gain.b, g.contrast, g.pivot, g.saturation,
+    ]
+    fx
+}
+
+test "bloodshot.gpu: grade preserves signed HDR, has a fixed pivot and packs the exposed white" {
+    let c = bloodshot.color.Rgb.new(-0.25, 0.18, 3.0)
+    assert LayerGrade { pivot: 3.5 }.apply(c) == c
+    assert LayerGrade { stops: 2.0 }.apply(c) == bloodshot.color.Rgb.new(-1.0, 0.72, 12.0)
+    let high = LayerGrade { contrast: 2.0, pivot: 0.18 }.apply(c)
+    assert (high.r + 0.68).abs() < 1.0e-6 && high.g == c.g && (high.b - 5.82).abs() < 1.0e-6
+    let warm = LayerGrade { stops: 1.0, kelvin: 8200.0, tint: 0.1 }
+    let white = bloodshot.color.white_balance(8200.0, 0.1).apply(bloodshot.color.Rgb.new(2.0, 2.0, 2.0))
+    let p = LayerEffect.grade(warm).words
+    assert p[0] == 5.0 && p[1] == white.r && p[2] == white.g && p[3] == white.b
+    assert p[1] > p[3] && p[13] == 1.0 && p[14] == 0.18 && p[15] == 1.0
+}
+
+test "bloodshot.gpu: grade bounds each wheel and neutralises nonfinite controls without losing other settings" {
+    let bad = bloodshot.color.Rgb.new(std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    let invalid = LayerGrade {
+        stops: bad.r, kelvin: bad.g, tint: bad.b, contrast: bad.g, pivot: bad.r, saturation: bad.b
+        wheels: bloodshot.color.LiftGammaGain { lift: bad, gamma: bad, gain: bad }
+    }
+    let a = LayerEffect.grade(invalid)
+    let b = LayerEffect.grade(LayerGrade {})
+    for i in 0..16 { assert a.words[i] == b.words[i] }
+    let hard = LayerGrade {
+        stops: 1.0e30, kelvin: -1.0, tint: 4.0, contrast: 10.0, pivot: -1.0, saturation: 12.0
+        wheels: bloodshot.color.LiftGammaGain {
+            lift: bloodshot.color.Rgb.new(-5.0, 0.1, 10.0)
+            gamma: bloodshot.color.Rgb.new(0.0, 0.01, 10.0)
+            gain: bloodshot.color.Rgb.new(-1.0, 0.9, 12.0)
+        }
+    }
+    let p = LayerEffect.grade(hard).words
+    for i in 0..16 { assert std.f32.is_finite(p[i]) }
+    assert p[4] == -2.0 && p[5] == 0.1 && p[6] == 2.0
+    assert p[7] == 1.0 && p[8] == 0.5 && p[9] == 4.0
+    assert p[10] == 0.0 && p[11] == 0.9 && p[12] == 8.0 && p[13] == 4.0 && p[14] == 0.0 && p[15] == 4.0
+    let extreme = hard.apply(bloodshot.color.Rgb.new(1.0e30, -1.0e20, std.f32.NAN))
+    assert extreme.r.abs() <= 65504.0 && extreme.g.abs() <= 65504.0 && extreme.b.abs() <= 65504.0
+}

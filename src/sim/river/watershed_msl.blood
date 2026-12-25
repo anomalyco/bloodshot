@@ -1,0 +1,513 @@
+/// Embedded Metal shaders for `Watershed`: relief carving, recorded current
+/// sampling, and survey/diagnostic view kernels.
+namespace bloodshot.flow
+
+priv const ROCK_MSL: str = "
+float sq(float x) { return x*x; }
+float g(float x) { return exp(-x*x); }
+float2 rot(float2 p) { return float2(.8f*p.x+.6f*p.y,-.6f*p.x+.8f*p.y); }
+uint4 hash4(uint4 x) {
+    x ^= x>>16; x *= 0x7feb352du;
+    x ^= x>>15; x *= 0x846ca68bu;
+    return x^(x>>16);
+}
+float4 lattice(int2 i) {
+    uint n=uint(i.x)+uint(i.y)*0x9e3779b9u;
+    return float4(hash4(n+uint4(0,1,0x9e3779b9u,0x9e3779bau))>>8) * 0x1p-23f - 1;
+}
+float noise(float2 p) {
+    float4 h=lattice(int2(floor(p)));
+    float2 f=fract(p);
+    f=f*f*(3-2*f);
+    float2 q=mix(h.xz,h.yw,f.x);
+    return mix(q.x,q.y,f.y);
+}
+float2 pair_noise(float2 p) { return float2(noise(p),noise(rot(p)+71.2f)); }
+
+// The same anisotropic grain wears down each stratum and deflects the channels.
+float2 weather(float2 p) {
+    float2 q=rot(p);
+    return 6.7f*pair_noise(q*.032f) + 2.86f*pair_noise(p*.083f)
+          +1.42f*pair_noise(q*.204f)+.54f*pair_noise(p*.547f)+.24f*pair_noise(q*1.36f);
+}
+// Chips have a bedding plane and four or five fracture planes. The
+// distance to the nearest fracture gives the bevel. Translate, rotate
+// and thin them independently. Changing the amount of rubble selects
+// new stones, not taller versions of the same ones.
+float chip(float2 p,float pitch,float cover) {
+    float2 q=p/pitch;
+    float4 h=lattice(int2(floor(q)));
+    float4 z=lattice(int2(floor(q))+int2(1783,-812));
+    float masked=smoothstep(.96f-1.91f*cover,1.06f-1.91f*cover,z.x);
+    float2 u=fract(q)-.5f-.136f*h.xy;
+    float cs=cos(3.14f*z.y), sn=sin(3.14f*z.y);
+    float2 a=float2(cs*u.x+sn*u.y,cs*u.y-sn*u.x);
+    float2 k=float2(a.x+.25f*z.z*a.y,a.y*(1.44f+.327f*h.y));
+    float r=.205f+.085f*h.w;
+    float edge=max(max(abs(k.x),abs(k.y)),max(dot(k,float2(-.83f,.94f)),dot(k,float2(.6f,-.96f))));
+    edge=max(edge,dot(k,float2(1.04f,.61f)));
+    float plane=r*(.538f+.256f*h.z)+.218f*a.x+.194f*z.w*a.y;
+    plane=min(plane,r*.79f-.569f*a.x+.36f*a.y);
+    return pitch*masked*max(0.f,min(plane,(r-edge)*(2.28f+.63f*z.w)));
+}
+
+// A fracture crosses several beds. Large pieces accumulate below
+// those scars; only the fine embedded gravel goes into this surface.
+float fracture(float2 p) {
+    float s=noise(rot(p)*.022f)+.41f*noise(p*.054f)+.19f*noise(rot(p)*.155f);
+    return smoothstep(.23f,.82f,s);
+}
+
+// A buried rim raises the whole lower pool to the height of the next
+// rim. Evaluate each table from either side with the same coordinates.
+// Thus a riser can end half way round a hill without leaving a seam.
+float terrace(float level,float2 q) {
+    float z=level-.162f*sin(level*1.53f);
+    if (level<1 || level>7) return z;
+    float2 a=q+level*float2(279,-419);
+    float flood=noise(a*.0073f)+.31f*noise(rot(a)*.018f)+.14f*noise(a*.046f);
+    float infill=smoothstep(.269f,.751f,flood);
+    float upper=level+1-.162f*sin((level+1)*1.53f);
+    return mix(z,upper,infill);
+}
+
+float2 deposition(float2 p) {
+    float2 q=rot(p)+21.f*pair_noise(p*.007f);
+    return p+30.f*pair_noise(q*.0091f)+10.7f*pair_noise(p*.0168f)
+            +4.7f*pair_noise(rot(q)*.036f);
+}
+
+// The nearest of several growing pools gives a rounded lobe with a
+// cusp where two rims meet. The lamination moves slowly across the
+// pool field; consecutive lips share a family shape, not a stencil.
+float cup(float2 p) {
+    int2 index=int2(floor(p));
+    float2 f=fract(p)-.5f;
+    float edge=2.f;
+    for (int j=-1;j<=1;j++) {
+        for (int i=-1;i<=1;i++) {
+            int2 cell=int2(i,j);
+            float2 r=f-float2(cell)-.38f*lattice(index+cell).xy;
+            edge=min(edge,dot(r,r));
+        }
+    }
+    return .34f-sqrt(.017f+edge);
+}
+
+// Deposits grow on a warped basement, independently of where water
+// will cut them. Incision extends only as far as the local bank.
+// A narrow swale scallops the terraces upstream of each capillary.
+float chalk(float2 p, Channels c, float2 warped,thread float &pond) {
+    float2 s=rot(p);
+    float d=c.bed;
+    float strike=noise(p*.0087f)+.39f*noise(s*.023f);
+    float2 q=deposition(p);
+    float wind=.64f*noise(q*.0096f)+.46f*noise(s*.0192f);
+    float dome=c.uplift+8.2f*wind+5.041f*noise(q*.0147f)+1.67f*noise(p*.041f);
+    float cap=max(0.f,max(.083f*c.valley+6.4f*strike,dome));
+    float coast=max(.796f*c.valley+.204f*d,0.f);
+    float fan=.54f*noise(rot(q)*.013f)+.42f*noise(s*.031f)+.19f*noise(p*.073f);
+    float span=clamp(37.f+.524f*cap+14.f*strike+15.f*fan,26.f,94.f);
+    float cut=saturate(coast/span);
+    float grade=mix(cut,smoothstep(0.f,1.f,cut),.48f);
+    float h=cap*grade-c.swale*smoothstep(1.f,17.f,d);
+    float2 drift=p+float2(h*.35f,-h*.18f)+.23f*(q-p);
+    float lobe=cup(rot(drift)/53.f+.12f*pair_noise(p*.027f));
+    float flutes=cup(p/19.4f+pair_noise(s*.04f)*.093f);
+    float inlet=1-smoothstep(-4.f,14.f,c.inlay);
+    float retreat=6.46f*inlet*(.53f+.47f*smoothstep(12.f,41.f,h));
+    h+=smoothstep(0.f,23.f,coast)*(11.84f*lobe+3.061f*flutes-retreat+3.9f*fan);
+    float flake=.77f*noise(s*.084f)+.49f*noise(p*.178f)+.24f*noise(s*.317f);
+    float level=clamp((h+flake)/8.17f,0.f,10.33f);
+    // The levels are not equally thick. Invert the same vertical
+    // displacement on the tables so the whole deposit keeps its grade.
+    level+=.162f*sin(level*1.53f);
+    float u=fract(level), step=floor(level);
+    float2 key=p+step*float2(731,273);
+    float ledge=noise(key*.045f);
+    float crag=noise(rot(key)*.32f);
+    float grit=noise(key*.784f);
+    float age=.38f*ledge+.42f*noise(key*.137f)+.29f*crag;
+    float apron=(1-smoothstep(.231f,.406f,c.grade))*smoothstep(5.f,27.f,c.uplift);
+    // Beds fail in groups. Expose the broken face a little further
+    // back and pile the coarse, freshly detached rock at its foot.
+    float parting=.79f*noise(rot(key)*.023f)+.41f*ledge+.28f*noise(key*.087f);
+    float fault=fracture(p);
+    float scar=smoothstep(.269f,.731f,parting+.21f*crag+.36f*fault);
+    float wear=.148f*age+.067f*crag+.039f*grit;
+    // An intermittent fracture through the outer corner. A crack keeps
+    // its width as it climbs a face; the retreat of a failed rim is much
+    // larger and can span several of these joints.
+    float joint=noise(key*.103f)+.34f*noise(rot(key)*.231f)+.12f*grit;
+    float seam=exp2(-sq(joint*(9.4f-3.43f*scar)));
+    float spall=smoothstep(.083f,.631f,.53f*ledge+.42f*crag+.28f*grit);
+    float split=scar*spall;
+    float face=u+(wear-.18f*scar-.167f*split-.069f*seam*scar)*(4*u*(1-u));
+    float start=mix(.647f,.45f,apron)+.109f*ledge-.045f*fault;
+    float shoulder=.944f-.054f*parting;
+    float ramp=smoothstep(start,shoulder,face);
+    float talus=smoothstep(start-.157f,.91f,face);
+    float fall=4*ramp*(1-ramp);
+    float table=terrace(step,s);
+    float next=terrace(step+1,s);
+    float solid=smoothstep(.04f,.63f,next-table);
+    float collapse=smoothstep(.451f,.849f,parting+.39f*fault);
+    float form=mix(ramp,talus,.149f+.28f*fault+.387f*collapse);
+    // Newly exposed porous bedding, above finer pressure-rounded marl.
+    float bite=(.37f+.62f*scar)*seam*fall+1.18f*split*fall;
+    float shelf=6.117f*mix(table,next,form)-solid*bite;
+    float foot=g((face-start+.088f)*6.25f)*solid;
+    float rim=5.54f*smoothstep(-1.43f,4.84f+1.37f*strike,d)+1.27f*smoothstep(1.9f,13.37f,d);
+    float bank_edge=g((d-2.f)*.186f);
+    float cluster=smoothstep(-.24f,.59f,.77f*noise(s*.042f)+.58f*noise(p*.097f));
+    float toe=scar*solid*g((face-start+.174f)*4.89f);
+    float apron_fall=foot*(.33f+.51f*cluster)+.38f*bank_edge+toe*.85f;
+    float old=.094f+.216f*cluster;
+    float crumbs=chip(s*.86f+p*.37f,3.35f,old+.65f*apron_fall);
+    float dust=chip(p*.381f-s,1.42f,.31f+.22f*cluster+.29f*apron_fall);
+    float pieces=(1.17f+.58f*apron_fall)*crumbs+1.52f*dust;
+    pieces*=1-.71f*fall;
+    fall*=solid;
+    float rind=.108f*noise(p*.303f)+.134f*noise(s*.118f)+.096f*noise(warped*.81f)+.051f*noise(s*1.61f);
+    float crust=.61f*noise(s*.75f)+.33f*noise(p*1.57f);
+    float dry=rim+shelf*smoothstep(-.4f,5.f,d)+rind;
+    dry+=crust*(1.04f*fall+.79f*bank_edge)+.41f*fall*grit;
+    // A washed-out bed has gravel, submerged bars and occasional chalk
+    // knuckles. A flood runs around the high grains before it covers them.
+    float submerged=smoothstep(1.5f,8.6f,-d);
+    float bedrock=.53f*noise(s*.046f)+.45f*noise(p*.087f)+.17f*noise(s*.208f);
+    float shoal=noise(p*.027f)+.31f*noise(s*.047f)+.17f*noise(p*.115f);
+    float bar=2.97f*smoothstep(.56f,.99f,shoal);
+    float debris=.81f*chip(s,9.7f,.48f)+.81f*chip(p,5.3f,.65f)+.59f*chip(rot(p),2.28f,.75f);
+    dry+=submerged*(bedrock+bar+debris);
+    // Constricted slots incise a steeper section. A sinuous narrow
+    // reach can carry more discharge than an equally wide sandbar.
+    float slot=smoothstep(16.f,29.f,c.radius);
+    dry-=(7.9f-1.1f*slot)*(1-exp2(-mix(.294f,.148f,slot)*max(-d,0.f)));
+    // A mineral dam is proud of the floor behind it. The rounded lip
+    // straddles a level boundary. The shallow pool left behind a dam
+    // has its own constant free surface, unaffected by the flood.
+    float lip=g(min(u,1.f-u)/.118f);
+    float alcove=smoothstep(.065f,.141f,u)*(1-smoothstep(.41f,.585f,u));
+    float intact=smoothstep(6.4f,17.f,min(d,c.inlay*1.85f));
+    float sinter=lip*(.35f+.18f*noise(s*.29f))*(.49f+.51f*solid);
+    float spring=smoothstep(-.075f,.41f,noise(s*.014f)+.42f*noise(p*.043f)-.21f*scar);
+    float basin=intact*alcove*spring;
+    float pond_z=6.81f+6.117f*table-.147f;
+    if (u<.59f && intact>0 && step>0 && spring>0 && abs(table-step+.162f*sin(step*1.53f))<.01f)
+        pond=pond_z;
+    dry+=sinter*smoothstep(9.f,22.f,d)-.85f*basin;
+    pieces*=1-.88f*basin;
+    float gravel=smoothstep(.39f,3.76f,c.shoal)*smoothstep(.09f,.74f,cluster+.3f*bedrock);
+    float sand=chip(rot(p)*.79f,3.1f,.67f)+chip(s+p*.71f,2.17f,.813f);
+    float draw=c.shoal*(.959f+.203f*bedrock+.147f*crust)+1.51f*gravel*sand;
+    dry+=min(max(0.f,-.46f-dry),draw)*submerged;
+    dry+=.64f*debris*gravel;
+    float fissure=1-smoothstep(-.65f,.71f,c.inlay);
+    float notch=(1-smoothstep(-.46f,1.78f,c.inlay))*(.491f+1.91f*fall+.38f*scar);
+    float etched=(fissure*1.061f+notch)*smoothstep(.1f,3.f,d);
+    return dry + pieces*smoothstep(-1.3f,1.8f,min(d,c.inlay)) - etched;
+}
+
+kernel void field_seed(texture2d<half, access::write> bed [[texture(0)]],
+                       device const float *a [[buffer(3)]],
+                       uint2 p [[thread_position_in_grid]]) {
+    float2 x=chart_position(a,(float2(p)+.5f)/float2(bed.get_width(),bed.get_height()));
+    float2 q=x+weather(x);
+    Channels c=channels(a,x,q,deposition(x));
+    float pond=0;
+    float floor_z=chalk(x,c,q,pond);
+    // Route is used in the bed and inlay only. The high, intact
+    // tables reserve its negative half for the level of a perched pool.
+    float s=c.bed<=1.f ? c.distance : (c.inlay<4.f ? c.wick.z : -pond);
+    bed.write(half4(floor_z,c.bed,c.inlay,s),p);
+}
+"
+
+priv const CURRENT_MSL: str = "
+// Bed water comes from the two enclosing samples of a fixed solve. The
+// fine incisions above the floodplain have their own capillary clock.
+float4 water(Flood history,device const float *a,float2 at,float slot) {
+    float2 uv=cell_uv(a,at);
+    if (any(uv<0.f) || any(uv>=1.f)) return float4(0);
+    return observation(history,uv,slot);
+}
+struct Wet {
+    float z, ink;
+    float2 current;
+    float3 wave;
+};
+// The capillary delay is measured from the particular river cell
+// that feeds the fissure. If the water takes a detour around a bar,
+// every descendant runs late by exactly the same amount.
+float wick(Flood history,device const float *a,texture2d<half> map,float2 uv,float transit,float slot) {
+    float when=slot-transit;
+    if (when<0) return 0;
+    float2 source=float2(map.sample(filt,uv,level(0)).zw);
+    return smoothstep(.06f,.88f,water(history,a,source,when).x);
+}
+Wet top(float4 m,Flood history,Flood waves,texture2d<half> map,float2 uv,float slot,
+        device const float *a,Atmosphere atm,constant BmCustomUni &u) {
+    Wet w={m.x,0,float2(0),float3(0)};
+    if (m.y>3.9f && m.z>.52f) {
+        if (m.w<0 && m.y>7 && m.z>3.7f) w.z=max(w.z,-m.w);
+        return w;
+    }
+    if (m.y<=3.9f) {
+        float4 q=water(history,a,uv,slot);
+        float h=max(0.f,min(q.x,q.y-m.x));
+        w.ink=smoothstep(.019f,.278f,h);
+        w.current=q.zw;
+        float meniscus=.045f*exp(-max(.0f,-m.y-.18f)*2.4f);
+        if (h>.038f) w.wave=swell(waves,a,uv,slot);
+        float wake=w.wave.x*smoothstep(.038f,.36f,h);
+        w.z=mix(m.x,max(m.x,q.y+meniscus+wake),w.ink);
+    }
+    if (m.z<.52f && m.y>-.5f) {
+        float arrival=m.y>1.65f?wick(history,a,map,uv,m.w*atm.ticks,slot):
+            smoothstep(.03f,.54f,water(history,a,uv,slot).x);
+        float spirit=1-smoothstep(7.4f,23.7f,m.x);
+        float ink=arrival*(1-smoothstep(-.48f,.31f,m.z))*(.45f+.55f*spirit);
+        float spread=smoothstep(-.5f,1.93f,m.y);
+        // The liquid follows the recessed toe of the incision.
+        w.z=max(w.z,m.x+.95f*ink*spread);
+        w.ink=max(w.ink,ink);
+    }
+    return w;
+}
+"
+
+priv const SURVEY_MSL: str = "
+float4 surface(texture2d<half> b,device const float *a,float2 x) {
+    return float4(b.sample(filt,chart_uv(a,x),level(0)));
+}
+float3 trace_estuary(texture2d<half> bed,texture2d<half> lightmap,texture2d<half> bounce,texture2d<half> cover,
+                     Flood history,Flood foam,Flood waves,float slot,
+                     device const float *a,Atmosphere atm,constant BmCustomUni &u,
+                     float2 target,float2 xy,float2 slope,float3 view,float eye_z,float jitter) {
+    float ceiling=min(118.f,eye_z);
+    float z=ceiling;
+    float prev=z;
+    float lateral=length(slope);
+    bool detail=BM_LENS_SAMPLES>1;
+    float stride=detail?min(5.1f,11.f/(lateral+.15f)):9.3f;
+    float step=detail?min(.31f, .71f/(lateral+.19f)):.37f;
+    for (int i=0;i<224;++i) {
+        float2 q=xy+z*slope;
+        float4 m=surface(bed,a,q);
+        float height=m.x;
+        if (m.w<0 || m.y<4.f || m.z<.55f) {
+            height=(z>14.f && m.y<4.f)?max(m.x,5.f):top(m,history,waves,lightmap,chart_uv(a,q),slot,a,atm,u).z;
+        }
+        float dz=z-height;
+        if (dz<0) break;
+        prev=z;
+        z-=max(detail?.055f:.116f,min(stride,dz*step));
+    }
+    float lo=z, hi=prev;
+    for (int i=0;i<6;++i) {
+        float mid=.5f*(hi+lo);
+        float2 q=xy+mid*slope;
+        if (mid<top(surface(bed,a,q),history,waves,lightmap,chart_uv(a,q),slot,a,atm,u).z) lo=mid;
+        else hi=mid;
+    }
+    z=.5f*(hi+lo);
+    float2 p=xy+slope*z;
+    Hit hit=talus(float3(p,z),slope,min(103.f,ceiling),bed,cover,a);
+    if (hit.z>z) {
+        p=xy+slope*hit.z;
+        float3 stone=stone_color(hit,p,view,bed,cover,lightmap,bounce,history,slot,a,atm,u);
+        float path=dot(float3(target-p,-hit.z),view);
+        stone=spindrift(stone,float3(p,hit.z),view,history,foam,waves,slot,cover,a,atm,u);
+        return river_air(stone,float3(p,hit.z),view,path,bed,history,slot,a,atm,u,jitter);
+    }
+    float2 uv=chart_uv(a,p);
+    float px=a[2]/bed.get_width();
+    float footprint=u.params[2]/u.w;
+    float lod=max(0.f,log2(footprint/px)-.42f);
+    float4 m=surface(bed,a,p);
+    float4 ir=float4(lightmap.sample(filt,uv,level(lod)));
+    float4 scatter=float4(bounce.sample(filt,uv,level(max(0.f,lod-2.f))));
+    sun_patch(ir,scatter,p,z,atm,u);
+    Wet w=top(m,history,waves,lightmap,uv,slot,a,atm,u);
+    float3 c=0;
+    if (w.ink<1) {
+        float2 moisture=contact(bed,lightmap,history,a,uv,m,slot,atm,u);
+        float4 rock=float4(m.xy,min(m.y,m.z),m.w);
+        c=mineral(p,rock,ir,view,bed,uv,px,lod,moisture,scatter,u);
+        float radius=max(lod,log2(1.23f/px));
+        float lip=height(cover,uv,radius)-height(bed,uv,radius);
+        c*=1.f-.54f*smoothstep(.02f,.58f,lip);
+    }
+    if (w.ink>0) c=mix(c,liquid(p,m,ir,uv,z,view,bed,lightmap,bounce,cover,a,atm,u,history,foam,waves,slot,w),w.ink);
+    // A sliver of rainwater on the upper terraces. Trace the reflected
+    // colour through the same limestone horizon, without red absorption.
+    if (m.w<0 && m.y>7 && m.z>3.7f && m.x < -m.w) {
+        float depth=-m.w-m.x;
+        float2 glint=.006f*pair_noise(p*.28f+u.time_s*.13f);
+        float3 n=normalize(float3(glint,1));
+        float3 ref=reflect(-view,n);
+        float blaze=sky_break(ref,sun,.051f,.036f,.0006f);
+        float3 sky=dome_light(u)*(2.43f+ref.z)+key_light(u)*10.4f*blaze;
+        float3 return_light=reflected(cover,lightmap,uv,z,ref,a[2],sky,.036f,a,atm,u);
+        float3 bottom=c*float3(.462f,.54f,.487f);
+        float3 pool=mix(bottom,return_light,fresnel_water(dot(view,n)));
+        c=mix(c,pool,smoothstep(.008f,.138f,depth));
+    }
+    float range=dot(float3(target-p,-z),view);
+    if (m.y<24.f) c=spindrift(c,float3(p,z),view,history,foam,waves,slot,cover,a,atm,u);
+    return river_air(c,float3(p,z),view,range,bed,history,slot,a,atm,u,jitter);
+}
+float survey_slot(constant BmCustomUni &u,device const float *a,Flood history,Atmosphere atm) {
+    return clamp((u.params[8]-a[uint(a[7])])*atm.ticks,0.f,float(history.get_array_size()-1));
+}
+
+// A plan view of the saved solve, no lens, colour transform or lighting.
+// One pixel per cell at the native recording size. Byte units:
+// red = 1/16 depth, green = 2 speed, blue = 1/255 entrained air.
+kernel void flow_gauge(device uchar4 *out [[buffer(0)]],
+                       constant BmCustomUni &u [[buffer(1)]],
+                       device const float *a [[buffer(3)]],
+                       device const float *exposure [[buffer(7)]],
+                       Flood history [[texture(3)]],Flood foam [[texture(8)]],
+                       uint2 tid [[thread_position_in_grid]]) {
+    Atmosphere atm=atmosphere(exposure);
+    uint2 p=tid+uint2(u.x0,u.y0);
+    float2 uv=(float2(p)+.5f)/float2(u.w,u.h);
+    float slot=survey_slot(u,a,history,atm);
+    float4 q=observation(history,uv,slot);
+    float3 measures=float3(255.f*entrained(foam,uv,slot),.5f*length(q.zw),16.f*q.x);
+    out[p.y*u.stride+p.x]=uchar4(uchar3(clamp(round(measures),0.f,255.f)),255);
+}
+
+// R = residual elevation in hundredths above 128; G = foam x 255;
+// B = depth x 16 (zero if dry). Same footprint as the primary gauges.
+kernel void flow_rapids(device uchar4 *out [[buffer(0)]],
+                        constant BmCustomUni &u [[buffer(1)]],
+                        device const float *a [[buffer(3)]],
+                        device const float *exposure [[buffer(7)]],
+                        Flood history [[texture(3)]],Flood waves [[texture(9)]],
+                        uint2 tid [[thread_position_in_grid]]) {
+    Atmosphere atm=atmosphere(exposure);
+    uint2 p=tid+uint2(u.x0,u.y0);
+    float2 uv=(float2(p)+.5f)/float2(u.w,u.h);
+    float slot=survey_slot(u,a,history,atm);
+    float4 q=observation(history,uv,slot);
+    float3 w=swell(waves,a,bed_uv(a,uv),slot);
+    float3 values=float3(16.f*q.x,255.f*w.y,128.f+100.f*w.x);
+    out[p.y*u.stride+p.x]=uchar4(uchar3(clamp(round(values),0.f,255.f)),255);
+}
+// Resolve every gauge from the recorded solve in one pass. A flood can
+// drain or change direction: binary search on depth would lose the first
+// crossing. Preserve sub-tick time by intersecting the depth segment.
+// Code 0 means never reached; 1 means already there at the initial state.
+kernel void flow_arrival(device uchar4 *out [[buffer(0)]],
+                         constant BmCustomUni &u [[buffer(1)]],
+                         device const float *a [[buffer(3)]],
+                         Flood history [[texture(3)]],
+                         uint2 tid [[thread_position_in_grid]]) {
+    uint2 p=tid+uint2(u.x0,u.y0);
+    float2 uv=(float2(p)+.5f)/float2(u.w,u.h);
+    uint2 cell=uint2(uv*float2(history.get_width(),history.get_height()));
+    float depth=u.params[0], fps=a[uint(a[7])+5];
+    float last=0;
+    uint code=0;
+    for (uint k=0;k<history.get_array_size();++k) {
+        float h=float(history.read(cell,k).x);
+        if (h>=depth) {
+            float t=k==0?0.f:float(k-1)+(depth-last)/(h-last);
+            code=1+uint(round(t*1000.f/fps));
+            break;
+        }
+        last=h;
+    }
+    out[p.y*u.stride+p.x]=uchar4(code&255,(code>>8)&255,code>>16,255);
+}
+
+// In the elevations plate each channel is a height in world units.
+// R = basement in half units above -16, G = relief above it in eighths,
+// B = wetted stage in eighths above -16, zero on a dry cell.
+kernel void flow_heights(device uchar4 *out [[buffer(0)]],
+                         constant BmCustomUni &u [[buffer(1)]],
+                         device const float *a [[buffer(3)]],
+                         device const float *exposure [[buffer(7)]],
+                         texture2d<half> bottom [[texture(0)]],
+                         texture2d<half> cover [[texture(7)]],
+                         Flood history [[texture(3)]],
+                         uint2 tid [[thread_position_in_grid]]) {
+    Atmosphere atm=atmosphere(exposure);
+    uint2 p=tid+uint2(u.x0,u.y0);
+    float2 uv=(float2(p)+.5f)/float2(u.w,u.h);
+    float4 q=observation(history,uv,survey_slot(u,a,history,atm));
+    uv=bed_uv(a,uv);
+    float z=height(bottom,uv);
+    float3 v=float3(q.x>.01f?8*(q.y+16):0,8*(height(cover,uv)-z),2*(z+16));
+    out[p.y*u.stride+p.x]=uchar4(uchar3(clamp(round(v),0.f,255.f)),255);
+}
+
+kernel void estuary(device half4 *out [[buffer(0)]],
+                    constant BmCustomUni &u [[buffer(1)]],
+                    device const float *a [[buffer(3)]],
+                    device const float *exposure [[buffer(7)]],
+                    texture2d<half> bed [[texture(0)]],
+                    texture2d<half> lightmap [[texture(2)]],
+                    texture2d<half> bounce [[texture(6)]],
+                    texture2d<half> cover [[texture(7)]],
+                    Flood history [[texture(3)]],
+                    Flood foam [[texture(8)]],
+#ifdef BM_RAPIDS
+                    Flood waves [[texture(9)]],
+#endif
+                    uint2 tid [[thread_position_in_grid]]) {
+    Atmosphere atm=atmosphere(exposure);
+    uint2 p=tid+uint2(u.x0,u.y0);
+#ifndef BM_RAPIDS
+    // With no patch, swell() is identically zero and needs no binding.
+    Flood waves=history;
+#endif
+    float2 size=float2(u.w,u.h);
+    float2 aim=float2(u.params[0],u.params[1]);
+    float span=u.params[2];
+    float slot=survey_slot(u,a,history,atm);
+    float az=u.params[3]*.01745329252f, alt=u.params[4]*.01745329252f;
+    float2 right=float2(cos(az),sin(az)), forward=float2(sin(az),-cos(az));
+    float3 along=float3(forward*cos(alt),-sin(alt));
+    float3 down=float3(-forward*sin(alt),-cos(alt));
+    float3 eye=float3(aim,0)-along*(span*u.params[5]);
+    float bank=u.params[12]*.01745329252f;
+    float2 turn_x=float2(cos(bank),sin(bank));
+    float2 turn_y=float2(-turn_x.y,turn_x.x);
+    int count=BM_LENS_SAMPLES;
+    // A stratified lens and subpixel box. In the proof pass each shutter
+    // sample has its own low-discrepancy rotation; the seed is pixel-local.
+    float4 turn=0;
+    if (count>=4) {
+        turn=.5f*lattice(int2(p))+.5f;
+        turn=fract(turn+fract(u.time_s*60.f)*float4(1,3,5,7));
+    }
+    float3 color=0;
+    for (int i=0;i<count;++i) {
+        float f=(i+.5f)/count;
+        float phase=6.2831853f*fract((i+.5f)*.38196601f+turn.z);
+        float2 aperture=sqrt(fract(f+turn.w))*u.params[6]*float2(cos(phase),sin(phase));
+        float2 jitter=fract(float2((i+.5f)*.754877666f,(i+.5f)*.56984029f)+turn.xy)-.5f;
+        if (count<=2) {
+            float side=count==1?0.f:2*i-1;
+            jitter=float2(.25f,.125f)*side;
+            aperture=float2(.51f,-.49f)*side*u.params[6];
+        }
+        float2 xy=(float2(p)+.5f+jitter-.5f*size)*(span/size.x);
+        xy=turn_x*xy.x+turn_y*xy.y;
+        aperture=turn_x*aperture.x+turn_y*aperture.y;
+        float3 origin=eye+float3(right*aperture.x,0)+down*aperture.y;
+        float3 ray=float3(aim+right*xy.x,0)+down*xy.y-eye;
+        float3 focal=eye+ray*(1+u.params[7]/(span*u.params[5]));
+        ray=focal-origin;
+        float2 slope=ray.xy/ray.z;
+        float2 ground=origin.xy-slope*origin.z;
+        float strat=fract(f+.5f*lattice(int2(p)).z+.5f+fract(u.time_s*60.f)*.58f);
+        color+=trace_estuary(bed,lightmap,bounce,cover,history,foam,waves,slot,a,atm,u,aim,ground,slope,-normalize(ray),origin.z,strat);
+    }
+    out[p.y*u.stride+p.x]=half4(half3(color/count),1.h);
+}
+"

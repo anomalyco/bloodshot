@@ -1,0 +1,205 @@
+/// Coarse-to-fine integer translation alignment for `bloodshot.measure`.
+namespace bloodshot.measure
+
+/// Best integer translation aligning `render` onto `ref`: positive `(dx, dy)` shifts `render`
+/// right/down (`ref(x + dx, y + dy)` compared against `render(x, y)`).
+@derive(Copy)
+pub struct AlignResult {
+    pub enabled: bool
+    pub best_dx: i32
+    pub best_dy: i32
+    pub aligned_mae: f64
+    pub mae_drop: f64
+}
+
+@inline @overflow(wrap)
+priv fn row_sad_u8(a: [u8], b: [u8]) -> u64 {
+    let n = a.len()
+    let ones = std.simd.i16x16.splat(1i16)
+    let acc = std.simd.i32x8.splat(0i32)
+    let p: u64 = 0
+    while p + 16 <= n {
+        let va = std.simd.u8x16.load(a, p)
+        let vb = std.simd.u8x16.load(b, p)
+        let diff = std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(va, vb), std.simd.u8x16.min(va, vb))
+        acc = acc + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(diff), ones)
+        p += 16
+    }
+    let lanes = std.simd.i32x8.to_array(acc)
+    let sum: u64 = 0
+    for k in 0..8 { sum += lanes[k].to_u64() }
+    while p < n {
+        let x = a[p]
+        let y = b[p]
+        sum += (if x >= y { x - y } else { y - x }).to_u64()
+        p += 1
+    }
+    sum
+}
+
+/// Exact shift MAE with row-level early exit when the partial sum already strictly exceeds `bound`.
+priv fn shift_mae_bounded(ref_img: RgbImage, ren_img: RgbImage, dx: i32, dy: i32, bound: f64) -> f64 {
+    let w = ref_img.width.to_i64()
+    let h = ref_img.height.to_i64()
+    let dxi = dx.to_i64()
+    let dyi = dy.to_i64()
+    let x0 = if -dxi > 0i64 { -dxi } else { 0i64 }
+    let x1 = if w - dxi < w { w - dxi } else { w }
+    let y0 = if -dyi > 0i64 { -dyi } else { 0i64 }
+    let y1 = if h - dyi < h { h - dyi } else { h }
+    if x1 <= x0 || y1 <= y0 { return 255.0 }
+    let rows = (y1 - y0).to_u64()
+    let row_stride = ref_img.width.to_u64().wrapping_mul(3)
+    let row_bytes = (x1 - x0).to_u64().wrapping_mul(3)
+    let cnt_f = rows.wrapping_mul(row_bytes).to_f64()
+    let has_bound = bound < 255.0
+    let limit: u64 = if !has_bound {
+        std.u64.MAX
+    } else {
+        let raw = bound * cnt_f
+        if raw <= 0.0 { 0u64 } else { std.f64.ceil(raw).to_u64() }
+    }
+    let ref_s = ref_img.rgb.view_of()
+    let ren_s = ren_img.rgb.view_of()
+    let ro = (y0 + dyi).to_u64().wrapping_mul(row_stride).wrapping_add((x0 + dxi).to_u64().wrapping_mul(3))
+    let no = y0.to_u64().wrapping_mul(row_stride).wrapping_add(x0.to_u64().wrapping_mul(3))
+    let sum: u64 = 0
+    for _ in 0..rows {
+        sum = sum.wrapping_add(row_sad_u8(ref_s[ro..(ro + row_bytes)], ren_s[no..(no + row_bytes)]))
+        if has_bound && sum >= limit && sum.to_f64() / cnt_f > bound { return 255.0 }
+        ro = ro.wrapping_add(row_stride)
+        no = no.wrapping_add(row_stride)
+    }
+    sum.to_f64() / cnt_f
+}
+
+@derive(Copy)
+priv struct ShiftBest { mae: f64, dx: i32, dy: i32, is_origin: bool }
+
+@derive(Copy)
+priv struct ShiftBox { x_lo: i32, x_hi: i32, y_lo: i32, y_hi: i32, cx: i32, cy: i32 }
+
+@inline
+priv fn probe_shift(ref_img: RgbImage, ren_img: RgbImage, dx: i32, dy: i32, best: ShiftBest) -> ShiftBest {
+    if dx == 0i32 && dy == 0i32 { return best }
+    let m = shift_mae_bounded(ref_img, ren_img, dx, dy, best.mae)
+    let tie = m == best.mae && !best.is_origin && (dy < best.dy || (dy == best.dy && dx < best.dx))
+    if m < best.mae || tie { ShiftBest { mae: m, dx, dy, is_origin: false } } else { best }
+}
+
+/// Searches `[x_lo, x_hi] x [y_lo, y_hi]` in Chebyshev rings outward from `(cx, cy)` so good
+/// incumbents prune losing shifts immediately, while keeping exact row-major tie-breaking
+/// (with the pre-evaluated `(0, 0)` incumbent winning ties against later candidates).
+priv fn search_shift_box(ref_img: RgbImage, ren_img: RgbImage, b: ShiftBox, init_mae: f64) -> ShiftBest {
+    let best = ShiftBest { mae: init_mae, dx: 0i32, dy: 0i32, is_origin: true }
+    let scx = if b.cx < b.x_lo { b.x_lo } else if b.cx > b.x_hi { b.x_hi } else { b.cx }
+    let scy = if b.cy < b.y_lo { b.y_lo } else if b.cy > b.y_hi { b.y_hi } else { b.cy }
+    let rx = std.num.max<i32>(scx - b.x_lo, b.x_hi - scx)
+    let ry = std.num.max<i32>(scy - b.y_lo, b.y_hi - scy)
+    let max_rad = std.num.max<i32>(rx, ry)
+    let rad: i32 = 0i32
+    while rad <= max_rad {
+        if best.mae == 0.0 && best.is_origin { break }
+        if rad == 0i32 {
+            best = probe_shift(ref_img, ren_img, scx, scy, best)
+        } else {
+            let tx0 = std.num.max<i32>(b.x_lo, scx - rad)
+            let tx1 = std.num.min<i32>(b.x_hi, scx + rad)
+            let top = scy - rad
+            if top >= b.y_lo {
+                let dx = tx0
+                while dx <= tx1 {
+                    best = probe_shift(ref_img, ren_img, dx, top, best)
+                    dx += 1
+                }
+            }
+            let bot = scy + rad
+            if bot <= b.y_hi {
+                let dx = tx0
+                while dx <= tx1 {
+                    best = probe_shift(ref_img, ren_img, dx, bot, best)
+                    dx += 1
+                }
+            }
+            let ty0 = std.num.max<i32>(b.y_lo, scy - rad + 1)
+            let ty1 = std.num.min<i32>(b.y_hi, scy + rad - 1)
+            let left = scx - rad
+            if left >= b.x_lo {
+                let dy = ty0
+                while dy <= ty1 {
+                    best = probe_shift(ref_img, ren_img, left, dy, best)
+                    dy += 1
+                }
+            }
+            let right = scx + rad
+            if right <= b.x_hi {
+                let dy = ty0
+                while dy <= ty1 {
+                    best = probe_shift(ref_img, ren_img, right, dy, best)
+                    dy += 1
+                }
+            }
+        }
+        rad += 1
+    }
+    best
+}
+
+/// Coarse-to-fine integer translation search over `[-max_shift, +max_shift]^2`.
+pub fn align_translation(ref_img: RgbImage, ren_img: RgbImage, max_shift: u32, base_mae: f64) -> AlignResult {
+    if max_shift == 0u32 || ref_img.width == 0u32 || ref_img.height == 0u32 {
+        return AlignResult { enabled: false, best_dx: 0i32, best_dy: 0i32, aligned_mae: base_mae, mae_drop: 0.0 }
+    }
+    let r = max_shift.to_i32()
+    let big = if ref_img.width > ref_img.height { ref_img.width } else { ref_img.height }
+    let coarse_dx: i32 = 0i32
+    let coarse_dy: i32 = 0i32
+    let scale: f64 = 1.0
+    if big > 256u32 {
+        scale = big.to_f64() / 256.0
+        let cw = std.num.max<u32>(1u32, (ref_img.width.to_f64() / scale + 0.5).to_u32())
+        let ch = std.num.max<u32>(1u32, (ref_img.height.to_f64() / scale + 0.5).to_u32())
+        let cr = resize_rgb(ref_img, cw, ch)
+        let cn = resize_rgb(ren_img, cw, ch)
+        let sr = std.f64.ceil(max_shift.to_f64() / scale).to_i32()
+        let best0 = shift_mae_bounded(cr, cn, 0i32, 0i32, 255.0)
+        let cb = search_shift_box(cr, cn, ShiftBox { x_lo: -sr, x_hi: sr, y_lo: -sr, y_hi: sr, cx: 0i32, cy: 0i32 }, best0)
+        coarse_dx = cb.dx
+        coarse_dy = cb.dy
+    }
+    let cx = std.f64.round(coarse_dx.to_f64() * scale).to_i32()
+    let cy = std.f64.round(coarse_dy.to_f64() * scale).to_i32()
+    let pad = if big > 256u32 { 2i32 + std.f64.ceil(scale * 0.5).to_i32() } else { r }
+    let x_lo = if cx - pad > -r { cx - pad } else { -r }
+    let x_hi = if cx + pad < r { cx + pad } else { r }
+    let y_lo = if cy - pad > -r { cy - pad } else { -r }
+    let y_hi = if cy + pad < r { cy + pad } else { r }
+    let best = search_shift_box(ref_img, ren_img, ShiftBox { x_lo, x_hi, y_lo, y_hi, cx, cy }, base_mae)
+    AlignResult { enabled: true, best_dx: best.dx, best_dy: best.dy, aligned_mae: best.mae, mae_drop: base_mae - best.mae }
+}
+
+test "measure_align: row_sad_u8 and search_shift_box match exact scalar MAE and row-major tie-break" {
+    let lens: [u64; 6] = [0, 1, 15, 16, 17, 63]
+    for li in 0..6 {
+        let n = lens[li]
+        let a: Vec<u8> = Vec.with_capacity(n)
+        let b: Vec<u8> = Vec.with_capacity(n)
+        let expect: u64 = 0
+        for i in 0..n {
+            let av = ((i * 53 + 17) & 255u64).to_u8()
+            let bv = ((i * 97 + 201) & 255u64).to_u8()
+            a.push(av)
+            b.push(bv)
+            expect += (if av >= bv { av - bv } else { bv - av }).to_u64()
+        }
+        assert row_sad_u8(a.view_of(), b.view_of()) == expect
+    }
+    // Uniform images tie at mae == 0 for every shift; (0, 0) incumbent must win.
+    let flat_a = RgbImage { width: 20u32, height: 12u32, rgb: Vec.filled(20 * 12 * 3, 42u8) }
+    let flat_b = RgbImage { width: 20u32, height: 12u32, rgb: Vec.filled(20 * 12 * 3, 42u8) }
+    let r0 = align_translation(flat_a, flat_b, 4u32, 0.0)
+    assert r0.best_dx == 0i32 && r0.best_dy == 0i32 && r0.aligned_mae == 0.0
+    // If origin is given a worse base_mae, earliest row-major (-2, -2) wins the tie.
+    let r1 = align_translation(flat_a, flat_b, 2u32, 10.0)
+    assert r1.best_dx == -2i32 && r1.best_dy == -2i32 && r1.aligned_mae == 0.0
+}

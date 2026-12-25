@@ -1,0 +1,208 @@
+# shellcheck shell=bash
+# Platform environment, toolchain resolution, compiler lock, and film discovery.
+# Sourced by scripts/bloodshot after ROOT and EXAMPLE_GROUPS are set.
+
+# Git for Windows (MSYS) and Cygwin are the Windows host. Everything runs out of this
+# checkout: no /usr/local, no flock or lockf, and every executable ends in .exe.
+case "${OSTYPE:-$(uname -s 2>/dev/null || echo unknown)}" in
+  msys*|cygwin*|win32|MINGW*|MSYS*|CYGWIN*) WINDOWS=1 ;;
+  *) WINDOWS=0 ;;
+esac
+BIN_SUFFIX=""
+[[ $WINDOWS == 1 ]] && BIN_SUFFIX=".exe"
+
+# Native Windows tools read Windows paths. MSYS converts an argument that looks like a
+# POSIX path, but never an environment variable, so spell the shared store for them.
+if [[ $WINDOWS == 1 ]]; then
+  BLOODSHOT_NATIVE_ROOT="${BLOODSHOT_NATIVE_ROOT:-$(cygpath -w "$ROOT" 2>/dev/null || printf '%s' "$ROOT")}"
+  export BLOODSHOT_NATIVE_ROOT
+fi
+
+# The Windows toolchain lives under target/win: windows-setup.ps1 writes include/, lib/,
+# bin/ (ffmpeg, ffprobe, wgpu, the compiler) and env.sh there. env.sh wins for BLOOD_BIN,
+# CC and WGPU_HOME; the bin directory is on PATH even before env.sh exists.
+if [[ $WINDOWS == 1 ]]; then
+  if [[ -f "$ROOT/target/win/env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$ROOT/target/win/env.sh"
+  fi
+  if [[ -d "$ROOT/target/win/bin" ]]; then
+    case ":$PATH:" in
+      *":$ROOT/target/win/bin:"*) ;;
+      *) PATH="$ROOT/target/win/bin:$PATH" ;;
+    esac
+  fi
+fi
+
+# wgpu-native v29 can live outside /usr/local on Linux.
+if [[ $OSTYPE == linux* ]]; then
+  export FONTCONFIG_FILE="${FONTCONFIG_FILE:-$ROOT/scripts/fonts-linux.conf}"
+  WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
+  if [[ -f "$WGPU_HOME/lib/libwgpu_native.so" ]]; then
+    export CPATH="$WGPU_HOME/include${CPATH:+:$CPATH}"
+    # Blood's test runner clears LD_LIBRARY_PATH. Prefer the archive so test
+    # binaries and exported films run without the wrapper or a global install.
+    lib="$WGPU_HOME/lib"
+    if [[ -f "$lib/libwgpu_native.a" ]]; then
+      mkdir -p "$ROOT/target/wgpu-link"
+      ln -sfn "$lib/libwgpu_native.a" "$ROOT/target/wgpu-link/libwgpu_native.a"
+      lib="$ROOT/target/wgpu-link"
+    fi
+    export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="$WGPU_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+fi
+
+# A tool's path: its environment override, else the one on PATH, else ~/.local/bin/<name>.
+# On Windows the checkout's own target/win/bin comes before a global install.
+resolve_tool() {
+  if [[ -n "$1" ]]; then
+    printf '%s\n' "$1"
+    return 0
+  fi
+  local name="$2" found=""
+  found="$(command -v "$name" 2>/dev/null || true)"
+  if [[ -z "$found" && $WINDOWS == 1 ]]; then
+    found="$(command -v "$ROOT/target/win/bin/$name$BIN_SUFFIX" 2>/dev/null || true)"
+    [[ -n "$found" ]] || found="$(command -v "$name$BIN_SUFFIX" 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${found:-$HOME/.local/bin/$name}"
+}
+
+# shellcheck source=scripts/resolve-blood.sh
+source "$ROOT/scripts/resolve-blood.sh"
+export BLOOD_STD_STORE="${BLOOD_STD_STORE:-${BLOODSHOT_NATIVE_ROOT:-$ROOT}/.blood/std-store}"
+
+# Blood's load writes one shared store for all targets in this checkout.
+# Hold the advisory lock only in the compiler subshell, never while rendering.
+# Git for Windows has neither flock nor lockf; a lock directory is atomic there.
+COMPILER_LOCK="$ROOT/target/.compiler.lock.d"
+LOCK_HELD=""
+release_compiler_lock() {
+  [[ -n "$LOCK_HELD" ]] || return 0
+  rmdir "$COMPILER_LOCK" 2>/dev/null || true
+  LOCK_HELD=""
+}
+lock_compiler() {
+  mkdir -p "$ROOT/target"
+  if [[ $WINDOWS == 1 ]]; then
+    local waited=0
+    while ! mkdir "$COMPILER_LOCK" 2>/dev/null; do
+      sleep 0.2
+      waited=$((waited + 1))
+      if (( waited > 3000 )); then
+        echo "bloodshot: the compiler lock has been held for 10 minutes: $COMPILER_LOCK" >&2
+        exit 1
+      fi
+    done
+    LOCK_HELD=1
+    trap release_compiler_lock EXIT
+  else
+    exec 9>>"$ROOT/target/.compiler.lock"
+    if [[ $OSTYPE == linux* ]]; then
+      flock 9
+    else
+      lockf 9
+    fi
+  fi
+}
+
+ensure_loaded() {
+  # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f36/
+  # and syncs it incrementally inside lint, test, map, check, and build.
+  # (Do not run `load --stage-only` here: it refuses to replace an existing head
+  # with unchecked edits.)
+  :
+}
+
+# Keep film assets relative to the repository, but resolve explicit outputs before changing cwd.
+caller_path() {
+  if [[ $WINDOWS == 1 ]]; then
+    cygpath -am -- "$1"
+    return
+  fi
+  if [[ "$1" == /* ]]; then
+    printf '%s\n' "$1"
+  else
+    printf '%s/%s\n' "$PWD" "$1"
+  fi
+}
+
+group_blurb() {
+  case "$1" in
+    flagship) echo "shipped hero films" ;;
+    bgrep) echo "bgrep motion studies and variants" ;;
+    hex) echo "earlier Hex studies and experiments" ;;
+    studies) echo "engine showcases, demos and prototypes" ;;
+  esac
+}
+
+group_names() {
+  local f
+  for f in "$ROOT"/src/examples/"$1"/*.blood; do
+    [[ -f "$f" ]] || continue
+    f="${f##*/}"
+    echo "${f%.blood}"
+  done
+}
+
+# The first sentence of a film's leading `///` block, cut at a word boundary.
+film_blurb() {
+  local locale="${LC_ALL:-${LANG:-C}}"
+  if [[ $WINDOWS == 1 ]]; then locale=C.UTF-8; fi
+  LC_ALL="$locale" awk -v w=72 '
+    /^\/\/\// {
+      line = $0
+      sub(/^\/\/\/ ?/, "", line)
+      if (line == "") exit
+      s = (s == "" ? line : s " " line)
+      next
+    }
+    { exit }
+    END {
+      if (match(s, /\. /)) s = substr(s, 1, RSTART)
+      if (length(s) > w) { s = substr(s, 1, w); sub(/ [^ ]*$/, "", s); s = s " ..." }
+      print s
+    }' "$1"
+}
+
+list_examples() {
+  local only="" names=0 g n total=0 shown=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --names) names=1 ;;
+      -*) echo "bloodshot list: unknown flag '$1' (usage: $0 list [folder] [--names])" >&2; exit 2 ;;
+      *) only="$1" ;;
+    esac
+    shift
+  done
+  if [[ -n "$only" ]]; then
+    local known=0
+    for g in "${EXAMPLE_GROUPS[@]}"; do [[ "$g" == "$only" ]] && known=1; done
+    if [[ $known -eq 0 ]]; then
+      echo "bloodshot list: no folder src/examples/$only (folders: ${EXAMPLE_GROUPS[*]})" >&2
+      exit 1
+    fi
+  fi
+  for g in "${EXAMPLE_GROUPS[@]}"; do
+    [[ -z "$only" || "$only" == "$g" ]] || continue
+    if [[ $names -eq 1 ]]; then
+      group_names "$g"
+      continue
+    fi
+    local entries
+    entries="$(group_names "$g")"
+    if [[ -z "$entries" && -z "$only" ]]; then continue; fi
+    [[ $shown -eq 0 ]] || echo
+    shown=1
+    printf '%s/  %s\n' "$g" "$(group_blurb "$g")"
+    while IFS= read -r n; do
+      [[ -n "$n" ]] || continue
+      printf '  %-24s%s\n' "$n" "$(film_blurb "$ROOT/src/examples/$g/$n.blood")"
+      total=$((total + 1))
+    done <<< "$entries"
+  done
+  if [[ $names -eq 0 ]]; then
+    printf '\n%d films under src/examples/. Name one by its short name: %s render <name>\n' "$total" "$0"
+  fi
+}

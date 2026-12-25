@@ -1,0 +1,518 @@
+/// Transition lowering and source validation.
+///
+/// Lowers one A/B cut (dissolve or push) to two ordinary set operations on the project clock,
+/// and checks probed sources for geometry, opacity, fit and matching audio.
+namespace bloodshot
+
+priv const PROJ_TR_MAX_FRAMES: i64 = 200
+priv const PROJ_TR_HZ: i64 = 48000
+
+/// POSIX lexical path normalization (collapsing `.`, `..`, and repeated slashes) for shot comparison.
+priv fn proj_tr_normpath(text: str) -> str {
+    if text.len() == 0 { return "." }
+    let initial_slashes: i64 = 0
+    if text.byte(0) == '/' {
+        initial_slashes = 1
+        if text.len() >= 2 && text.byte(1) == '/' && !(text.len() >= 3 && text.byte(2) == '/') {
+            initial_slashes = 2
+        }
+    }
+    let comps: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    while start <= n {
+        let end = text.find_byte_in(start, n, '/')
+        let comp = text[start..end]
+        if comp.len() > 0 && comp != "." {
+            if comp != ".."
+                || (initial_slashes == 0 && comps.len() == 0)
+                || (comps.len() > 0 && comps[comps.len() - 1] == "..") {
+                comps.push(comp.clone())
+            } else if comps.len() > 0 {
+                let m = comps.len(); comps.truncate(m - 1)
+            }
+        }
+        if end >= n { break }
+        start = end + 1
+    }
+    let out = std.bytes.Bytes.new()
+    if initial_slashes == 2 { out.push_str("//") }
+    else if initial_slashes == 1 { out.push_byte('/') }
+    for i in 0..comps.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(comps[i])
+    }
+    let res = out.to_str() ?? ""
+    if res.len() == 0 { return "." }
+    res
+}
+priv fn proj_tr_end(clip: PJson) -> i64 {
+    (pjson_get_i64(clip, "at") ?? 0) + (pjson_get_i64(clip, "duration") ?? 0)
+}
+
+/// Shallow-merges `over` onto `base`, preserving key insertion order.
+priv fn proj_tr_merge(base: PJson, over: PJson) -> PJson {
+    let entries = pjson_obj_entries(base)
+    let oe = pjson_obj_entries(over)
+    for i in 0..oe.len() { pjson_obj_set(mut entries, oe[i].key.clone(), pjson_clone(oe[i].value)) }
+    PJson.Obj(move entries)
+}
+
+priv fn proj_tr_key_iv(at: i64, value: i64) -> PJson {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "at", PJson.Int(at))
+    pjson_obj_push(mut e, "value", PJson.Int(value))
+    PJson.Obj(move e)
+}
+
+priv fn proj_tr_key_fv(at: i64, value: f64) -> PJson {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "at", PJson.Int(at))
+    pjson_obj_push(mut e, "value", PJson.Float(value))
+    PJson.Obj(move e)
+}
+
+priv fn proj_tr_samples(samples: Rational, frame: i64) -> i64 fails { ProjError } {
+    let prod = try { rat_mul(rat_from_i64(frame), samples)? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    rat_round(prod)
+}
+
+/// Exact port of `render._continuous_audio` against a fixed audio-capable media map.
+priv fn proj_tr_continuous_audio(left: PJson, right: PJson, media_audio: Map<str, bool>) -> bool fails { ProjError } {
+    if pjson_has(left, "ramp") || pjson_has(right, "ramp") { return false }
+    if !pjson_eq_py(pjson_get(left, "track") ?? PJson.Int(0), pjson_get(right, "track") ?? PJson.Int(0)) { return false }
+    let lsrc_v = pjson_get(left, "src") ?? PJson.Null
+    if !pjson_eq_py(lsrc_v, pjson_get(right, "src") ?? PJson.Null) { return false }
+    if (pjson_get_i64(left, "at") ?? 0) + (pjson_get_i64(left, "duration") ?? 0) != (pjson_get_i64(right, "at") ?? 0) {
+        return false
+    }
+    if !(media_audio.lookup(pjson_as_str(lsrc_v) ?? "") ?? false) { return false }
+    if !pjson_truthy(pjson_get(left, "audio") ?? PJson.Bool(true)) { return false }
+    if !pjson_truthy(pjson_get(right, "audio") ?? PJson.Bool(true)) { return false }
+    if !pjson_eq_py(pjson_get(left, "audio_offset_samples") ?? PJson.Int(0),
+                    pjson_get(right, "audio_offset_samples") ?? PJson.Int(0)) { return false }
+    if !pjson_eq_py(pjson_get(left, "gain_db") ?? PJson.Int(0), pjson_get(right, "gain_db") ?? PJson.Int(0)) {
+        return false
+    }
+    if pjson_truthy(pjson_get(left, "fade_out") ?? PJson.Null) { return false }
+    if pjson_truthy(pjson_get(right, "fade_in") ?? PJson.Null) { return false }
+    let lspeed = proj_scalar_speed(pjson_get(left, "speed") ?? PJson.Str("1"), "speed")?
+    let rspeed = proj_scalar_speed(pjson_get(right, "speed") ?? PJson.Str("1"), "speed")?
+    if !rat_eq(lspeed, rspeed) { return false }
+    let ldur = pjson_get_i64(left, "duration") ?? 0
+    let prod = try { rat_mul(lspeed, rat_from_i64(ldur))? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    let lpos = try { rat_add(rat_from_i64(pjson_get_i64(left, "in") ?? 0), prod)? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    rat_eq(lpos, rat_from_i64(pjson_get_i64(right, "in") ?? 0))
+}
+
+priv fn proj_tr_clear(others: [PJson], clip: PJson, media_audio: Map<str, bool>) -> bool fails { ProjError } {
+    let track = pjson_get_i64(clip, "track") ?? 0
+    if track < 0 || track > 65535 { return false }
+    for i in 0..others.len() {
+        let other = others[i]
+        if (pjson_get_i64(other, "track") ?? 0) != track { continue }
+        if (pjson_get_i64(other, "at") ?? 0) < proj_tr_end(clip)
+            && proj_tr_end(other) > (pjson_get_i64(clip, "at") ?? 0) { return false }
+        if proj_tr_continuous_audio(other, clip, media_audio)?
+            || proj_tr_continuous_audio(clip, other, media_audio)? { return false }
+    }
+    true
+}
+
+/// Reserve the full placements without crossing another picture or splicing an audio take.
+priv fn proj_tr_place(project: PJson, left: PJson, right: PJson) -> (Option<i64>, Option<i64>) fails { ProjError } {
+    let lane = pjson_get_i64(left, "track") ?? 0
+    let right_track = pjson_get_i64(right, "track") ?? 0
+    let start = pjson_get_i64(right, "at") ?? 0
+    let stop = proj_tr_end(left)
+    let left_id = pjson_get_str(left, "id") ?? ""
+    let right_id = pjson_get_str(right, "id") ?? ""
+    let left_at = pjson_get_i64(left, "at") ?? 0
+    let right_end = proj_tr_end(right)
+    let clips = pjson_arr_items(pjson_get(project, "clips") ?? PJson.Arr([]))
+    let others: Vec<PJson> = []
+    for i in 0..clips.len() {
+        if pjson_eq_py(pjson_get(clips[i], "id") ?? PJson.Null, PJson.Str(left_id.clone()))
+            || pjson_eq_py(pjson_get(clips[i], "id") ?? PJson.Null, PJson.Str(right_id.clone())) { continue }
+        others.push(pjson_clone(clips[i]))
+    }
+    let media_obj = pjson_get(project, "media") ?? PJson.Null
+    for i in 0..others.len() {
+        let c = others[i]
+        let binding = pjson_get(c, "matte") ?? PJson.Null
+        if pjson_is_obj(binding) {
+            let bclip = pjson_get(binding, "clip") ?? PJson.Null
+            let is_shot = pjson_str_eq(bclip, left_id) || pjson_str_eq(bclip, right_id)
+            proj_require(!is_shot, "transition", "a transition shot cannot be a matte source")?
+        }
+        let c_at = pjson_get_i64(c, "at") ?? 0
+        let c_end = proj_tr_end(c)
+        if c_at >= right_end || c_end <= left_at { continue }
+        let c_audio = pjson_truthy(pjson_get(c, "audio") ?? PJson.Bool(true))
+        let l_audio = pjson_truthy(pjson_get(left, "audio") ?? PJson.Bool(true))
+        let c_src = pjson_get_str(c, "src") ?? ""
+        let media_val = pjson_get(media_obj, c_src) ?? PJson.Null
+        let cid = pjson_get_str(c, "id") ?? ""
+        proj_require(!(l_audio && c_audio && pjson_is_str(media_val)), "transition",
+                     "other audio across the pair: $cid")?
+        let c_video = pjson_truthy(pjson_get(c, "video") ?? PJson.Bool(true))
+        proj_require(!(c_at < stop && c_end > start && c_video), "transition",
+                     "another picture overlaps the transition: $cid")?
+    }
+    let media_audio = Map.new<str, bool>()
+    media_audio.insert(pjson_get_str(left, "src") ?? "", true)
+    media_audio.insert(pjson_get_str(right, "src") ?? "", true)
+    let lclear = proj_tr_clear(others.view_of(), left, media_audio)?
+    let rclear = if lclear { proj_tr_clear(others.view_of(), right, media_audio)? } else { false }
+    proj_require(lclear && rclear, "transition",
+                 "cut must be isolated from overlaps and continuous audio joins")?
+    if lane != right_track { return (.None, .None) }
+    let bumped_right = pjson_with_field(pjson_clone(right), "track", PJson.Int(lane + 1))
+    if proj_tr_clear(others.view_of(), bumped_right, media_audio)? { return (.None, .Some(lane + 1)) }
+    let bumped_left = pjson_with_field(pjson_clone(left), "track", PJson.Int(lane - 1))
+    if proj_tr_clear(others.view_of(), bumped_left, media_audio)? { return (.Some(lane - 1), .None) }
+    fail proj_ops_err("transition needs a free adjacent track for the extended right or left clip")
+}
+
+/// One clip's source validation for `transition._shot`.
+priv fn proj_tr_shot(project: PJson, cid_v: PJson) -> (PJson, str) fails { ProjError } {
+    let cid = proj_identifier(cid_v, "transition.clip")?
+    let clips = pjson_arr_items(pjson_get(project, "clips") ?? PJson.Arr([]))
+    let matches: Vec<PJson> = []
+    for i in 0..clips.len() {
+        if pjson_str_eq(pjson_get(clips[i], "id") ?? PJson.Null, cid) { matches.push(pjson_clone(clips[i])) }
+    }
+    proj_require(matches.len() == 1, "transition",
+                 "expected one clip with id ${proj_ops_py_repr(cid)}")?
+    let clip = pjson_clone(matches[0])
+    let source = pjson_get(pjson_get(project, "media") ?? PJson.Null, pjson_get_str(clip, "src") ?? "") ?? PJson.Null
+    let child = pjson_is_obj(source) && pjson_str_eq(pjson_get(source, "type") ?? PJson.Null, "comp")
+    let path_v = if child { pjson_get(source, "path") ?? PJson.Null } else { pjson_clone(source) }
+    let path_s = pjson_as_str(path_v) ?? ""
+    let video_ok = pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+    proj_require(pjson_is_str(path_v) && path_s.len() > 0 && video_ok, cid,
+                 "use an enabled movie or comp")?
+    let audio_off = !pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+    proj_require(!child || audio_off, cid, "set audio:false on a comp")?
+    let _ = proj_ratio(pjson_get(clip, "speed") ?? PJson.Str("1"), "$cid.speed",
+                       rat_from_i64(1), rat_from_i64(1))?
+    let size_items = pjson_arr_items(pjson_get(project, "size") ?? PJson.Null)
+    let sw = if size_items.len() > 0 { pjson_as_i64(size_items[0]) ?? 0 } else { 0 }
+    let sh = if size_items.len() > 1 { pjson_as_i64(size_items[1]) ?? 0 } else { 0 }
+    let canvas = PJson.Arr([PJson.Int(0), PJson.Int(0), PJson.Int(sw), PJson.Int(sh)])
+    let rect_ok = pjson_eq_py(pjson_get(clip, "rect") ?? pjson_clone(canvas), canvas)
+    let opacity_ok = pjson_eq_py(pjson_get(clip, "opacity") ?? PJson.Int(1), PJson.Int(1))
+    proj_require(rect_ok && opacity_ok, cid, "use an opaque full-canvas clip")?
+    if pjson_has(clip, "transform") {
+        let rect: [f64; 4] = [0.0, 0.0, sw.to_f64(), sh.to_f64()]
+        let _ = proj_pack_transform(pjson_get(clip, "transform") ?? PJson.Obj([]),
+            "$cid.transform", rect, pjson_get_i64(clip, "duration") ?? 0)?
+    }
+    let bare = pjson_with_field(pjson_clone(clip), "transform", PJson.Obj([]))
+    proj_require(!proj_needs_metal(bare)?, cid,
+                 "remove keyed fit, effects, parent, pin, matte or blend first")?
+    let dur = pjson_get_i64(clip, "duration") ?? 0
+    let fade_keys = ["fade_in", "fade_out"]
+    for fi in 0..2 {
+        let fkey = fade_keys[fi]
+        let _ = proj_integer(pjson_get(clip, fkey) ?? PJson.Int(0), "$cid.$fkey", 0, dur)?
+    }
+    (clip, proj_tr_normpath(path_s))
+}
+/// Check an existing lowered overlap and return its authored camera curves.
+priv fn proj_tr_check_overlap(size: PJson, a: PJson, b: PJson, cut: i64) -> (PJson, PJson) fails { ProjError } {
+    let start = pjson_get_i64(b, "at") ?? 0
+    let stop = proj_tr_end(a)
+    let a_at = pjson_get_i64(a, "at") ?? 0
+    let b_end = proj_tr_end(b)
+    let a_track = pjson_get_i64(a, "track") ?? 0
+    let b_track = pjson_get_i64(b, "track") ?? 0
+    let ok = b_track == a_track + 1 && a_at <= start && start <= cut && cut <= stop && stop <= b_end
+        && a_at < cut && cut < b_end && 2 <= stop - start && stop - start <= PROJ_TR_MAX_FRAMES
+    proj_require(ok, "transition.replace_at",
+                 "expected the original cut within a lowered overlap on adjacent tracks")?
+    let old0 = pjson_get(a, "transform") ?? PJson.Obj([])
+    let old1 = pjson_get(b, "transform") ?? PJson.Obj([])
+    let span = ProjTrSpanSpec { first: start - a_at, count: stop - start, tail: stop < b_end }
+    let old_opacity = pjson_get(old1, "opacity") ?? PJson.Null
+    let eases = ["linear", "smooth"]
+    let dissolve = false
+    for ei in 0..2 {
+        let (_, right_curve) = proj_tr_curves(pjson_clone(size), span, .None, eases[ei])
+        if pjson_eq_py(old_opacity, pjson_get(right_curve, "opacity") ?? PJson.Null) { dissolve = true }
+    }
+    if dissolve {
+        return (old0, pjson_without_field(pjson_clone(old1), "opacity"))
+    }
+    let dirs = ["left", "right", "up", "down"]
+    let matched = false
+    for di in 0..4 {
+        for ei in 0..2 {
+            let (left_curve, right_curve) = proj_tr_curves(
+                pjson_clone(size), span, .Some(dirs[di].clone()), eases[ei])
+            if pjson_eq_py(old0, left_curve) && pjson_eq_py(old1, right_curve) { matched = true }
+        }
+    }
+    proj_require(matched, "transition.replace_at",
+                 "existing keys do not match a generated dissolve or push")?
+    (PJson.Obj([]), PJson.Obj([]))
+}
+/// Return two ordinary set operations; the caller applies and validates the batch.
+priv fn proj_tr_lower(project: PJson, op: PJson) -> Vec<PJson> fails { ProjError } {
+    proj_fields(op, "transition", ["op", "left", "right", "before", "after"],
+                ["kind", "direction", "ease", "replace_at", "motion"])?
+    proj_require(pjson_str_eq(pjson_get(op, "op") ?? PJson.Null, "transition"), "op",
+                 "expected transition")?
+    let kind_v = pjson_get(op, "kind") ?? PJson.Str("dissolve")
+    let ease_v = pjson_get(op, "ease") ?? PJson.Str("linear")
+    let is_push = pjson_str_eq(kind_v, "push")
+    proj_require(pjson_str_eq(kind_v, "dissolve") || is_push, "transition.kind", "use dissolve or push")?
+    proj_require(pjson_str_eq(ease_v, "linear") || pjson_str_eq(ease_v, "smooth"),
+                 "transition.ease", "use linear or smooth")?
+    let motion_v = pjson_get(op, "motion") ?? PJson.Null
+    let motion_def = pjson_get(op, "motion") ?? PJson.Str("hold")
+    proj_require(pjson_str_eq(motion_def, "hold") || pjson_str_eq(motion_def, "continue"),
+                 "transition.motion", "use hold or continue")?
+    if is_push {
+        let dir_v = pjson_get(op, "direction") ?? PJson.Null
+        let dir_ok = pjson_str_eq(dir_v, "left") || pjson_str_eq(dir_v, "right")
+            || pjson_str_eq(dir_v, "up") || pjson_str_eq(dir_v, "down")
+        proj_require(dir_ok, "transition.direction", "use left, right, up or down")?
+        proj_require(!pjson_has(op, "motion"), "transition.motion", "motion requires a dissolve")?
+    } else {
+        proj_require(!pjson_has(op, "direction"), "transition.direction", "direction requires push")?
+    }
+    let before = proj_integer(pjson_get(op, "before") ?? PJson.Null, "transition.before", 0, PROJ_MAX_FRAME)?
+    let after = proj_integer(pjson_get(op, "after") ?? PJson.Null, "transition.after", 0, PROJ_MAX_FRAME)?
+    let count = before + after
+    let _ = proj_integer(PJson.Int(count), "transition.before + after", 2, PROJ_TR_MAX_FRAMES)?
+    let replacing = pjson_has(op, "replace_at")
+    let (a, path_a) = proj_tr_shot(pjson_clone(project), pjson_get(op, "left") ?? PJson.Null)?
+    let (b, path_b) = proj_tr_shot(pjson_clone(project), pjson_get(op, "right") ?? PJson.Null)?
+    let a_id = pjson_get_str(a, "id") ?? ""
+    let b_id = pjson_get_str(b, "id") ?? ""
+    let a_at = pjson_get_i64(a, "at") ?? 0
+    let b_at = pjson_get_i64(b, "at") ?? 0
+    let b_in = pjson_get_i64(b, "in") ?? 0
+    let a_end = proj_tr_end(a)
+    let b_end = proj_tr_end(b)
+    let size_v = pjson_get(project, "size") ?? PJson.Null
+    let cut = if replacing {
+        proj_integer(pjson_get(op, "replace_at") ?? PJson.Null, "transition.replace_at", 0, PROJ_MAX_FRAME)?
+    } else { b_at }
+    let a_transform_v = pjson_get(a, "transform") ?? PJson.Null
+    let outgoing = PJson.Obj([]); let incoming = PJson.Obj([])
+    if replacing {
+        let (out_t, in_t) = proj_tr_check_overlap(pjson_clone(size_v), pjson_clone(a), pjson_clone(b), cut)?
+        outgoing = out_t; incoming = in_t
+    } else {
+        let a_track = pjson_get_i64(a, "track") ?? 0
+        let b_track = pjson_get_i64(b, "track") ?? 0
+        proj_require(a_id != b_id && a_track == b_track && a_end == b_at, "transition",
+                     "left and right must be adjacent in that order on the same track")?
+        outgoing = pjson_get(a, "transform") ?? PJson.Obj([])
+        incoming = pjson_get(b, "transform") ?? PJson.Obj([])
+    }
+    proj_require(path_a != path_b, "transition", "use two distinct source files")?
+    proj_require(!pjson_has(outgoing, "opacity") && !pjson_has(incoming, "opacity"), "transition",
+                 "remove authored opacity before adding a dissolve")?
+    let media_obj = pjson_get(project, "media") ?? PJson.Null
+    if is_push {
+        let a_media = pjson_get(media_obj, pjson_get_str(a, "src") ?? "") ?? PJson.Null
+        let b_media = pjson_get(media_obj, pjson_get_str(b, "src") ?? "") ?? PJson.Null
+        proj_require(!pjson_truthy(outgoing) && !pjson_truthy(incoming)
+                     && pjson_is_str(a_media) && pjson_is_str(b_media), "transition",
+                     "push requires untransformed movies; use a dissolve for animated shots or comps")?
+    }
+    let old_before = cut - b_at
+    let old_after = a_end - cut
+    let source_cut = b_in + old_before
+    let start = cut - before
+    let stop = cut + after
+    proj_require(start >= a_at && stop <= b_end, "transition", "overlap exceeds the two clips")?
+    proj_require(before <= source_cut, "transition.before", "right clip has only $source_cut head frames")?
+    let marker_entries = pjson_obj_entries(pjson_get(project, "markers") ?? PJson.Obj([]))
+    for mi in 0..marker_entries.len() {
+        let marker = marker_entries[mi].value
+        if pjson_is_obj(marker) {
+            let edge_v = pjson_get(marker, "edge") ?? PJson.Str("start")
+            let clip_v = pjson_get(marker, "clip") ?? PJson.Null
+            let moving = (after != old_after && pjson_str_eq(clip_v, a_id)
+                && pjson_str_eq(edge_v, "end"))
+                || (before != old_before && pjson_str_eq(clip_v, b_id)
+                    && pjson_str_eq(edge_v, "start"))
+            let mname = marker_entries[mi].key.clone()
+            proj_require(!moving, "markers.$mname", "rebind marker before moving this edge")?
+        }
+    }
+    let left_dur = stop - a_at
+    let right_in = source_cut - before
+    let right_dur = b_end - start
+    let left_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut left_e, "duration", PJson.Int(left_dur))
+    let left = PJson.Obj(move left_e)
+    let right_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut right_e, "at", PJson.Int(start))
+    pjson_obj_push(mut right_e, "in", PJson.Int(right_in))
+    pjson_obj_push(mut right_e, "duration", PJson.Int(right_dur))
+    let right = PJson.Obj(move right_e)
+    let a_audio_v = pjson_get(a, "audio") ?? PJson.Bool(true)
+    let b_audio_v = pjson_get(b, "audio") ?? PJson.Bool(true)
+    proj_require(pjson_eq_py(a_audio_v, b_audio_v), "transition", "enable audio on both or mute both")?
+    let b_has_audio = pjson_truthy(b_audio_v)
+    let old_fade = if b_has_audio { old_before + old_after } else { 0 }
+    let a_fade_out = pjson_get(a, "fade_out") ?? PJson.Int(0)
+    let b_fade_in = pjson_get(b, "fade_in") ?? PJson.Int(0)
+    proj_require(pjson_eq_py(a_fade_out, b_fade_in)
+                 && pjson_eq_py(a_fade_out, PJson.Int(old_fade)), "transition",
+                 "cut-side fades must match the existing overlap exactly")?
+    let a_fade_in_i = pjson_get_i64(a, "fade_in") ?? 0
+    let b_fade_out_i = pjson_get_i64(b, "fade_out") ?? 0
+    let intro_ok = a_at + a_fade_in_i <= start && a_at + a_fade_in_i <= b_at
+    let outro_ok = b_end - b_fade_out_i >= stop && b_end - b_fade_out_i >= a_end
+    proj_require(intro_ok && outro_ok, "transition",
+                 "transition would overlap the intro or outro fade")?
+    if b_has_audio {
+        let rate = proj_rate_of(pjson_clone(project))?
+        let samples = try { rat_div(rat_from_i64(PROJ_TR_HZ), rate)? } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+        let old_align = proj_tr_samples(samples, b_in)? - proj_tr_samples(samples, b_at)?
+        let new_align = proj_tr_samples(samples, right_in)? - proj_tr_samples(samples, start)?
+        let expected = proj_tr_samples(samples, source_cut)? - proj_tr_samples(samples, cut)?
+        proj_require(old_align == expected, "transition.replace_at",
+                     "the original cut does not match the existing audio sample alignment")?
+        proj_require(old_align == new_align, "transition.before",
+                     "would shift audio by a sample; choose another head length")?
+        left = pjson_with_field(left, "fade_out", PJson.Int(count))
+        right = pjson_with_field(right, "fade_in", PJson.Int(count))
+    }
+    let merged_left = proj_tr_merge(pjson_clone(a), pjson_clone(left))
+    let merged_right = proj_tr_merge(pjson_clone(b), pjson_clone(right))
+    let (left_track, right_track) = proj_tr_place(pjson_clone(project), merged_left, merged_right)?
+    if left_track is .Some(tl) { left = pjson_with_field(left, "track", PJson.Int(tl)) }
+    if right_track is .Some(tr) { right = pjson_with_field(right, "track", PJson.Int(tr)) }
+    let ease_s = if pjson_str_eq(ease_v, "smooth") { "smooth" } else { "linear" }
+    let direction_opt: Option<str> = if is_push {
+        pjson_as_str(pjson_get(op, "direction") ?? PJson.Null)
+    } else { .None }
+    let span = ProjTrSpanSpec { first: start - a_at, count: count, tail: stop < b_end }
+    let (out_move, in_move) = proj_tr_curves(pjson_clone(size_v), span, direction_opt, ease_s)
+    let extend = pjson_str_eq(motion_v, "continue")
+    if pjson_truthy(out_move) || pjson_truthy(a_transform_v) {
+        let cam = proj_tr_camera(pjson_clone(outgoing), false, after - old_after, left_dur, extend)?
+        left = pjson_with_field(left, "transform", proj_tr_merge(cam, out_move))
+    }
+    let cam_in = proj_tr_camera(pjson_clone(incoming), true, before - old_before, right_dur, extend)?
+    right = pjson_with_field(right, "transform", proj_tr_merge(cam_in, in_move))
+    let a_handle_delta = after - old_after
+    if pjson_has(a, "curve_handles") && a_handle_delta != 0 {
+        let (h0, h1) = proj_curve_handles(pjson_clone(a), a_id)?
+        let adj = h1 - a_handle_delta
+        let fixed = if adj > 0 { adj } else { 0 }
+        left = pjson_with_field(left, "curve_handles", PJson.Arr([PJson.Int(h0), PJson.Int(fixed)]))
+    }
+    let b_handle_delta = before - old_before
+    if pjson_has(b, "curve_handles") && b_handle_delta != 0 {
+        let (h0, h1) = proj_curve_handles(pjson_clone(b), b_id)?
+        let adj = h0 - b_handle_delta
+        let fixed = if adj > 0 { adj } else { 0 }
+        right = pjson_with_field(right, "curve_handles", PJson.Arr([PJson.Int(fixed), PJson.Int(h1)]))
+    }
+    let left_op_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut left_op_e, "op", PJson.Str("set"))
+    pjson_obj_push(mut left_op_e, "id", PJson.Str(a_id))
+    pjson_obj_push(mut left_op_e, "fields", move left)
+    let right_op_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut right_op_e, "op", PJson.Str("set"))
+    pjson_obj_push(mut right_op_e, "id", PJson.Str(b_id))
+    pjson_obj_push(mut right_op_e, "fields", move right)
+    [PJson.Obj(move left_op_e), PJson.Obj(move right_op_e)]
+}
+
+priv fn proj_tr_find_clip(clips: [PJson], cid: str) -> Option<PJson> {
+    let found: Option<PJson> = .None
+    for i in 0..clips.len() {
+        if pjson_str_eq(pjson_get(clips[i], "id") ?? PJson.Null, cid) { found = .Some(pjson_clone(clips[i])) }
+    }
+    found
+}
+/// Validate geometry and sound against the probed sources of the final edit.
+priv fn proj_tr_check_sources(project: PJson, media: [ProjMediaMetadata], operations: [PJson]) fails { ProjError } {
+    let pairs: Vec<PJson> = []
+    for i in 0..operations.len() {
+        let op = operations[i]
+        if pjson_is_obj(op) && pjson_str_eq(pjson_get(op, "op") ?? PJson.Null, "transition") {
+            pairs.push(pjson_clone(op))
+        }
+    }
+    if pairs.len() == 0 { return }
+    let clips = pjson_arr_items(pjson_get(project, "clips") ?? PJson.Arr([]))
+    let size_items = pjson_arr_items(pjson_get(project, "size") ?? PJson.Null)
+    let w = if size_items.len() > 0 { pjson_as_i64(size_items[0]) ?? 0 } else { 0 }
+    let h = if size_items.len() > 1 { pjson_as_i64(size_items[1]) ?? 0 } else { 0 }
+    for pi in 0..pairs.len() {
+        let op = pairs[pi]
+        let sides = ["left", "right"]
+        let paths: Vec<str> = []
+        let seen_true = false
+        let seen_false = false
+        for si in 0..2 {
+            let cid_v = pjson_get(op, sides[si]) ?? PJson.Null
+            let cid = pjson_as_str(cid_v) ?? ""
+            let cid_opt = pjson_as_str(cid_v)
+            let found: Option<PJson> = if cid_opt is .Some(cid_s) {
+                proj_tr_find_clip(clips.view_of(), cid_s)
+            } else { .None }
+            let .Some(clip) = found else {
+                fail proj_problem("invalid", "transition",
+                    "missing shot ${proj_ops_py_repr_val(cid_v)} after edit")
+            }
+            let src_id = pjson_get_str(clip, "src") ?? ""
+            let .Some(mi) = proj_media_index(media, src_id) else {
+                fail proj_problem("invalid", "transition",
+                    "missing media ${proj_ops_py_repr(src_id)} after edit")
+            }
+            let mj = pjson_clone(media[mi].json)
+            let path_s = ""
+            if pjson_has(mj, "comp") {
+                let kind_v = pjson_get(op, "kind") ?? PJson.Str("dissolve")
+                let clip_audio = pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+                proj_require(pjson_str_eq(kind_v, "dissolve") && !clip_audio, cid,
+                    "use a dissolve and audio:false for a comp")?
+                path_s = pjson_as_str(pjson_get(mj, "comp") ?? PJson.Null) ?? ""
+            } else {
+                let video_ok = pjson_truthy(pjson_get(mj, "video") ?? PJson.Null)
+                let still_ok = !pjson_truthy(pjson_get(mj, "still") ?? PJson.Null)
+                let alpha_ok = !pjson_truthy(pjson_get(mj, "alpha_capable") ?? PJson.Null)
+                proj_require(video_ok && pjson_has(mj, "path") && still_ok && alpha_ok, cid,
+                    "use an opaque movie for transitions")?
+                path_s = pjson_as_str(pjson_get(mj, "path") ?? PJson.Null) ?? ""
+            }
+            paths.push(path_s.clone())
+            let src_audio = pjson_truthy(pjson_get(mj, "audio") ?? PJson.Null)
+            let clip_audio = pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+            if src_audio && clip_audio { seen_true = true } else { seen_false = true }
+            let fit_v = pjson_get(clip, "fit") ?? PJson.Str("contain")
+            if pjson_str_eq(fit_v, "contain") {
+                let sw = pjson_get_i64(mj, "width") ?? 0
+                let sh = pjson_get_i64(mj, "height") ?? 0
+                let rot = pjson_get_i64(mj, "rotation") ?? 0
+                let use_w = if rot % 180 != 0 { sh } else { sw }
+                let use_h = if rot % 180 != 0 { sw } else { sh }
+                proj_require(use_w * h == use_h * w, "$cid.fit",
+                    "use cover or stretch to fill the transition")?
+            }
+        }
+        proj_require(paths.len() == 2 && paths[0] != paths[1], "transition",
+                     "use two distinct source files")?
+        proj_require(!(seen_true && seen_false), "transition",
+                     "use shots with matching audio or mute both clips")?
+    }
+}

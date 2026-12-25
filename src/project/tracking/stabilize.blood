@@ -1,0 +1,371 @@
+/// Stabilization plan, rendered verification, and CLI dispatch.
+///
+/// Implements the `bloodshot project stabilize` verb.
+namespace bloodshot
+
+priv struct ProjStbArgs {
+    clip: str
+    roi: str
+    holdout: str
+    sigma_ms: i64
+    max_zoom: f64
+    verify: Option<str>
+    verify_mode: Option<str>
+    emit_ops: bool
+}
+
+priv struct ProjStbExportData { movie: ProjStbMovie, stamp: std.sys.Stat }
+
+priv fn proj_stb_num_eq(v: PJson, target: f64) -> bool {
+    match v {
+        .Int(n) => n.to_f64() == target
+        .BigInt(s) => (std.num.parse_f64(s) ?? std.f64.NAN) == target
+        .Float(x) => x == target
+        .Bool(b) => (if b { 1.0f64 } else { 0.0f64 }) == target
+        _ => false
+    }
+}
+priv fn proj_stb_num_eq_int(v: PJson, target: i64) -> bool { proj_stb_num_eq(v, target.to_f64()) }
+priv fn proj_stb_eq_zero(v: PJson) -> bool { proj_stb_num_eq(v, 0.0) }
+
+priv fn proj_stb_prog_err(kind: std.sys.IoKind, prog: str) -> str {
+    proj_io_errno_message(kind, prog, "cannot run ${prog}")
+}
+
+priv fn proj_stb_frac_error(s: str) -> str {
+    let t = s.trim(); let slash: Option<u64> = .None; let doubled = false
+    for i in 0..t.len() { if t.byte(i) == '/' { if slash.is_some() { doubled = true } else { slash = .Some(i) } } }
+    if !doubled && slash is .Some(pos) {
+        let a_s = t[0..pos].trim(); let b_s = t[(pos + 1)..t.len()].trim()
+        let a_opt: Option<i64> = try { .Some(std.num.parse_i64(a_s)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        let b_opt: Option<i64> = try { .Some(std.num.parse_i64(b_s)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if a_opt is .Some(a) && b_opt is .Some(b) && b == 0 { return "Fraction(${a}, ${b})" }
+    }
+    "Invalid literal for Fraction: '${s}'"
+}
+
+priv fn proj_stb_pjson_fraction(v: PJson) -> (bool, Rational, str) {
+    if v is .Str(s) {
+        let parsed: Option<Rational> = try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None }
+        if parsed is .Some(r) { return (true, r, "") }
+        return (false, rat_zero(), proj_stb_frac_error(s))
+    }
+    if v is .Int(n) { return (true, rat_from_i64(n), "") }
+    if v is .BigInt(s) {
+        let parsed: Option<Rational> = try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None }
+        if parsed is .Some(r) { return (true, r, "") }
+        return (false, rat_zero(), "Invalid literal for Fraction: '${s}'")
+    }
+    (false, rat_zero(), "Invalid literal for Fraction: None")
+}
+
+priv fn proj_stb_stat(path: str) -> (Option<std.sys.Stat>, str) needs { std.sys.Fs } {
+    let res: (Option<std.sys.Stat>, str) = try {
+        (Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?), "")
+    } catch { std.sys.IoError { kind, .. } => (Option.None, proj_pic_io_text(kind, path)) }
+    res
+}
+priv fn proj_stb_hash(path: str) -> (Option<str>, str) needs { std.sys.Fs } {
+    let res: (Option<Vec<u8>>, str) = try { (Option.Some(std.sys.Fs.read(path)?), "") } catch {
+        std.sys.IoError { kind, .. } => (Option.None, proj_pic_io_text(kind, path))
+    }
+    let (data_opt, err_msg) = res
+    let .Some(data) = data_opt else { return (.None, err_msg) }
+    (.Some(proj_sha256_bytes(data.view_of())), "")
+}
+priv fn proj_stb_render_put(result: PJson, key: str, move value: PJson) -> PJson {
+    let render = pjson_get(result, "render") ?? PJson.Obj([])
+    pjson_with_field(result, "render", pjson_with_field(render, key, move value))
+}
+priv fn proj_stb_tracks_set(result: PJson, label: str, move value: PJson) -> PJson {
+    let render = pjson_get(result, "render") ?? PJson.Obj([])
+    let tracks = pjson_get(render, "tracks") ?? PJson.Obj([])
+    let next = pjson_with_field(render, "tracks", pjson_with_field(tracks, label, move value))
+    pjson_with_field(result, "render", move next)
+}
+priv fn proj_stb_track_put(result: PJson, label: str, key: str, move value: PJson) -> PJson {
+    let render = pjson_get(result, "render") ?? PJson.Obj([])
+    let tracks = pjson_get(render, "tracks") ?? PJson.Obj([])
+    let tr = pjson_get(tracks, label) ?? PJson.Obj([])
+    let nt = pjson_with_field(tracks, label, pjson_with_field(tr, key, move value))
+    pjson_with_field(result, "render", pjson_with_field(render, "tracks", move nt))
+}
+priv fn proj_stb_abstain(result: PJson, reason: str) -> PJson {
+    let res = pjson_clone(result)
+    res = pjson_with_field(res, "status", PJson.Str("abstain"))
+    res = pjson_with_field(res, "confidence", PJson.Str("none"))
+    res = pjson_with_field(res, "reasons", PJson.Arr([PJson.Str(reason.clone())]))
+    pjson_with_field(res, "ops", PJson.Arr([]))
+}
+priv fn proj_stb_join_reasons(v: PJson) -> str {
+    let items: Vec<str> = []
+    let arr = pjson_arr_items(v)
+    for i in 0..arr.len() { if pjson_as_str(arr[i]) is .Some(s) { items.push(s) } }
+    proj_rf_join(items.view_of(), "; ")
+}
+priv fn proj_stb_region(text: str, width: i64, height: i64, field: str) -> [i64; 4] fails { ProjError } {
+    let parts = text.split(","); let ok = parts.len() == 4u64
+    if ok {
+        for i in 0..4u64 {
+            let seg = parts[i]
+            if seg.len() < 1 || seg.len() > 4 { ok = false; break }
+            for j in 0..seg.len() { let b = seg.byte(j); if b < '0' || b > '9' { ok = false; break } }
+            if !ok { break }
+        }
+    }
+    proj_require(ok, field, "expected X,Y,W,H")?
+    let nums: [i64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 {
+        let seg = parts[i]; let acc = 0i64
+        for j in 0..seg.len() { acc = acc * 10i64 + (seg.byte(j) - '0').to_i64() }
+        nums[i] = acc
+    }
+    let (x, y, w, h) = proj_region(PJson.Arr([PJson.Int(nums[0]), PJson.Int(nums[1]),
+        PJson.Int(nums[2]), PJson.Int(nums[3])]),
+        width, height, field)?
+    [x, y, w, h]
+}
+
+
+priv fn proj_stb_shot(doc: PJson, clip: PJson, src: ProjMediaMetadata, rate: Rational) -> Option<str> {
+    let ok = true
+    if pjson_has(clip, "video") { if !pjson_truthy(pjson_get(clip, "video") ?? PJson.Null) { ok = false } }
+    if !src.video || !pjson_has(src.json, "path") { ok = false }
+    if pjson_truthy(pjson_get(src.json, "still") ?? PJson.Null) { ok = false }
+    if pjson_truthy(pjson_get(src.json, "rotation") ?? PJson.Null) { ok = false }
+    if pjson_truthy(pjson_get(src.json, "alpha_capable") ?? PJson.Null) { ok = false }
+    if !proj_stb_num_eq(pjson_get(clip, "opacity") ?? PJson.Int(1), 1.0) { ok = false }
+    if !pjson_str_eq(pjson_get(clip, "blend") ?? PJson.Str("normal"), "normal") { ok = false }
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Arr([]))
+    let producers = proj_matte_producers(clips.view_of())
+    if producers.contains(pjson_get_str(clip, "id") ?? "") { ok = false }
+    let forb = ["transform", "effects", "pin", "rect", "fit_align", "parent", "matte"]
+    for i in 0..forb.len() { if pjson_has(clip, forb[i]) { ok = false } }
+    let dsi = pjson_arr_items(pjson_get(doc, "size") ?? PJson.Arr([]))
+    let dw = pjson_as_i64(dsi[0]) ?? 0; let dh = pjson_as_i64(dsi[1]) ?? 0
+    if dw * src.height != dh * src.width { ok = false }
+    if !ok { return .Some("use an opaque, unrotated full-canvas video without existing geometry, effects or mattes") }
+    let sr_opt: Option<Rational> = try { .Some(rat_from_str(src.rate)?) } catch { RationalError { .. } => .None }
+    let nom_s = pjson_get_str(src.json, "nominal_rate") ?? ""
+    let nr_opt: Option<Rational> = try { .Some(rat_from_str(nom_s)?) } catch { RationalError { .. } => .None }
+    if sr_opt.is_none() || nr_opt.is_none() { return .Some("unknown source frame rate") }
+    let sr = sr_opt ?? rat_zero(); let nr = nr_opt ?? rat_zero()
+    let bad = !(rat_eq(sr, nr) && rat_eq(nr, rate)) || rat_lt(rate, rat_from_i64(12))
+    if !bad && pjson_has(clip, "ramp") { bad = true }
+    if !bad {
+        let sp_s = pjson_as_str(pjson_get(clip, "speed") ?? PJson.Str("1")) ?? ""
+        let sp_opt: Option<Rational> = try { .Some(rat_from_str(sp_s)?) } catch { RationalError { .. } => .None }
+        if sp_opt.is_none() || !rat_eq(sp_opt ?? rat_zero(), rat_one()) { bad = true }
+    }
+    if bad { return .Some("requires 1x video at a constant project frame rate of at least 12 fps") }
+    let dur = pjson_get_i64(clip, "duration") ?? 0; let in_f = pjson_get_i64(clip, "in") ?? 0
+    let half_opt: Option<Rational> = try { .Some(rat_div(rate, rat_from_i64(2))?) } catch { RationalError { .. } => .None }
+    let low = if half_opt is .Some(hf) && rat_gt(hf, rat_from_i64(30)) { half_opt ?? rat_from_i64(30) } else { rat_from_i64(30) }
+    if !(rat_le(low, rat_from_i64(dur)) && dur <= 3600) || in_f + dur > 24000 {
+        return .Some("clip or source prefix outside stabilization limits; trim the source first")
+    }
+    .None
+}
+
+priv struct ProjStbMeasureSpec {
+    track: ProjStbTrackSpec
+    out_width: i64
+    sigma: f64
+}
+
+priv fn proj_stb_measure(path: str, spec: ProjStbMeasureSpec, label: str, result: PJson)
+    -> (PJson, bool, str, Vec<ProjStbPt>, Vec<ProjStbPt>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let res = pjson_clone(result)
+    let (frames, evidence, has_ev, reason_opt) =
+        proj_stb_track(path, spec.track, label, "source")?
+    if has_ev { res = pjson_with_field(res, label, move evidence) }
+    if reason_opt is .Some(reason) { return (res, false, reason, [], []) }
+    let points: Vec<ProjStbPt> = []; let wf = spec.out_width.to_f64(); let sf = spec.track.width.to_f64()
+    for i in 0..frames.len() {
+        let c = pjson_get(frames[i], "center") ?? PJson.Null
+        let x = pjson_as_f64(pjson_get(c, "x") ?? PJson.Null) ?? 0.0
+        let y = pjson_as_f64(pjson_get(c, "y") ?? PJson.Null) ?? 0.0
+        points.push(ProjStbPt { re: (x * wf) / sf, im: (y * wf) / sf })
+    }
+    let shifts = proj_stb_correction(points.view_of(), frames.view_of(), spec.sigma)
+    (res, true, "", points, shifts)
+}
+
+priv fn proj_stb_plan_fail(result: PJson, reason: str)
+    -> (PJson, bool, str, Vec<ProjStbPt>, Vec<ProjStbPt>, f64) {
+    (pjson_clone(result), false, reason.clone(), [], [], 0.0)
+}
+
+priv fn proj_stb_plan(doc: PJson, src_path: str, src_w: i64, src_h: i64, clip: PJson,
+                      roi_arg: str, holdout_arg: str, sigma_ms: i64, rate: Rational,
+                      result: PJson, mode: Option<str>)
+    -> (PJson, bool, str, Vec<ProjStbPt>, Vec<ProjStbPt>, f64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let res = pjson_clone(result)
+    let fit = proj_stb_region(roi_arg, src_w, src_h, "roi")?
+    let hold = proj_stb_region(holdout_arg, src_w, src_h, "holdout")?
+    let ox = fit[0] < hold[0] + hold[2] && hold[0] < fit[0] + fit[2]
+    let oy = fit[1] < hold[1] + hold[3] && hold[1] < fit[1] + fit[3]
+    if ox && oy { return proj_stb_plan_fail(res, "overlapping regions are not independent") }
+    let sri = pjson_arr_items(pjson_get(res, "source_range") ?? PJson.Arr([]))
+    let start = pjson_as_i64(sri[0]) ?? 0; let end = pjson_as_i64(sri[1]) ?? 0
+    let (orig_opt, st_err) = proj_stb_stat(src_path)
+    let .Some(original) = orig_opt else { return proj_stb_plan_fail(res, st_err) }
+    let (c_res, c_ok, c_reason, c_tb) = proj_stb_clock(src_path, src_w, src_h, end, rate, res, false)?
+    res = c_res
+    if !c_ok { return proj_stb_plan_fail(res, c_reason) }
+    res = pjson_with_field(res, "time_base", PJson.Str(c_tb))
+    let (h_opt, h_err) = proj_stb_hash(src_path)
+    let .Some(digest) = h_opt else { return proj_stb_plan_fail(res, h_err) }
+    res = pjson_with_field(res, "source_sha256", PJson.Str(digest))
+    let dsi = pjson_arr_items(pjson_get(doc, "size") ?? PJson.Arr([]))
+    let w = pjson_as_i64(dsi[0]) ?? 0; let h = pjson_as_i64(dsi[1]) ?? 0
+    let center_re = w.to_f64() / 2.0; let center_im = h.to_f64() / 2.0
+    let sigma = sigma_ms.to_f64() * rat_to_f64(rate) / 1000.0
+    let r10 = try { rat_div(rate, rat_from_i64(10))? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+    let rr = rat_round(r10); let radius = if rr < 1 { 1i64 } else { rr }
+    res = pjson_with_field(res, "jitter_radius_frames", PJson.Int(radius))
+    let fit_spec = ProjStbMeasureSpec {
+        track: ProjStbTrackSpec { width: src_w, height: src_h, roi_box: fit, start: start, end: end },
+        out_width: w, sigma: sigma,
+    }
+    let (f_res, f_ok, f_reason, f_points, f_shifts) =
+        proj_stb_measure(src_path, fit_spec, "fit", res)?
+    res = f_res
+    if !f_ok { return proj_stb_plan_fail(res, f_reason) }
+    let (cres, cok, creason, props, offsets, zoom) = proj_stb_curves(w, h, f_shifts.view_of(), res)?
+    res = cres
+    if !cok { return proj_stb_plan_fail(res, creason) }
+    let hold_spec = ProjStbMeasureSpec {
+        track: ProjStbTrackSpec { width: src_w, height: src_h, roi_box: hold, start: start, end: end },
+        out_width: w, sigma: sigma,
+    }
+    let (hres, hok, hreason, witness, check) =
+        proj_stb_measure(src_path, hold_spec, "holdout", res)?
+    res = hres
+    if !hok { return proj_stb_plan_fail(res, hreason) }
+    let (cur_opt, cur_err) = proj_stb_stat(src_path)
+    let .Some(current) = cur_opt else { return proj_stb_plan_fail(res, cur_err) }
+    let same_stat = original.dev == current.dev && original.inode == current.inode && original.inode_hi == current.inode_hi
+    if !same_stat || original.changed.ns != current.changed.ns || original.modified.ns != current.modified.ns
+        || original.len != current.len {
+        return proj_stb_plan_fail(res, "source changed during analysis")
+    }
+    let has_mode = mode.is_some()
+    let want_stab = match mode.clone() { .Some(s) => s == "stabilized", .None => false }
+    let fit_path: Vec<ProjStbPt> = []; let hold_path: Vec<ProjStbPt> = []
+    let fit_before_j = 0.0
+    let fit_pred_j = 0.0
+    let hold_before_j = 0.0
+    let hold_pred_j = 0.0
+    for idx in 0..2u64 {
+        let label = if idx == 0u64 { "fit" } else { "holdout" }
+        let before: [ProjStbPt] = if idx == 0u64 { f_points.view_of() } else { witness.view_of() }
+        let after: Vec<ProjStbPt> = []
+        let zn = if before.len() < offsets.len() { before.len() } else { offsets.len() }
+        for i in 0..zn {
+            let p = before[i]; let o = offsets[i]
+            after.push(ProjStbPt { re: center_re + zoom * (p.re - center_re) + o.re,
+                im: center_im + zoom * (p.im - center_im) + o.im })
+        }
+        let chosen: Vec<ProjStbPt> = if want_stab { after.clone() } else {
+            let kept: Vec<ProjStbPt> = []
+            for i in 0..before.len() { kept.push(before[i]) }
+            kept
+        }
+        if idx == 0u64 { fit_path = chosen } else { hold_path = chosen }
+        let sub = pjson_get(res, label) ?? PJson.Obj([])
+        let bj = proj_stb_jitter(before, radius); let pj = proj_stb_jitter(after.view_of(), radius)
+        let bl = before[before.len() - 1u64]; let b0 = before[0]
+        let al = after[after.len() - 1u64]; let a0 = after[0]
+        let bt = proj_stb_hypot(ProjStbPt { re: bl.re - b0.re, im: bl.im - b0.im })
+        let pt = proj_stb_hypot(ProjStbPt { re: al.re - a0.re, im: al.im - a0.im })
+        let sub2 = pjson_with_field(sub, "before_jitter_px", PJson.Float(bj))
+        let sub3 = pjson_with_field(sub2, "predicted_jitter_px", PJson.Float(pj))
+        let sub4 = pjson_with_field(sub3, "before_travel_px", PJson.Float(bt))
+        let sub5 = pjson_with_field(sub4, "predicted_travel_px", PJson.Float(pt))
+        res = pjson_with_field(res, label, move sub5)
+        if idx == 0u64 { fit_before_j = bj; fit_pred_j = pj } else { hold_before_j = bj; hold_pred_j = pj }
+        let leave = for i in 0..after.len() {
+            let p = after[i]
+            if !(p.re >= 0.0 && p.re < w.to_f64() && p.im >= 0.0 && p.im < h.to_f64()) { break true }
+        } else { false }
+        if leave { return proj_stb_plan_fail(res, "${label} landmark would leave the stabilized frame") }
+    }
+    let bn = if f_points.len() < witness.len() { f_points.len() } else { witness.len() }
+    let baseline: Vec<ProjStbPt> = []
+    for i in 0..bn {
+        let a = f_points[i]; let b = witness[i]
+        baseline.push(ProjStbPt { re: b.re - a.re, im: b.im - a.im })
+    }
+    let sep = proj_stb_hypot(baseline[0])
+    for i in 1..baseline.len() { let hv = proj_stb_hypot(baseline[i]); if hv < sep { sep = hv } }
+    let max_wh = if w > h { w } else { h }
+    if sep < 0.1 * max_wh.to_f64() {
+        return proj_stb_plan_fail(res, "landmarks too close for an independent holdout")
+    }
+    let bz = baseline[0]; let b0abs = proj_stb_hypot(bz); let maxd = 0.0
+    for i in 0..baseline.len() {
+        let d = proj_stb_hypot(ProjStbPt { re: baseline[i].re - bz.re, im: baseline[i].im - bz.im })
+        if d > maxd { maxd = d }
+    }
+    let drift = maxd / b0abs
+    let zn = if f_shifts.len() < check.len() { f_shifts.len() } else { check.len() }
+    let resids: Vec<ProjStbPt> = []
+    for i in 0..zn {
+        let a = f_shifts[i]; let b = check[i]
+        resids.push(ProjStbPt { re: a.re - b.re, im: a.im - b.im })
+    }
+    let mismatch = proj_stb_rms(resids.view_of())
+    res = pjson_with_field(res, "min_separation_px", PJson.Float(sep))
+    res = pjson_with_field(res, "relative_drift", PJson.Float(drift))
+    res = pjson_with_field(res, "correction_mismatch_px", PJson.Float(mismatch))
+    let mn = if hold_before_j < fit_before_j { hold_before_j } else { fit_before_j }
+    if mn < 0.2 { return proj_stb_plan_fail(res, "weak motion: jitter below 0.2 px on one or both landmarks") }
+    if drift > 0.15 { return proj_stb_plan_fail(res, "parallax or independent motion: landmarks disagree") }
+    let rs = proj_stb_rms(f_shifts.view_of()); let rc = proj_stb_rms(check.view_of())
+    let mr = if rc < rs { rc } else { rs }
+    if mismatch > 0.5 * mr { return proj_stb_plan_fail(res, "parallax or independent motion: landmarks disagree") }
+    if fit_before_j - fit_pred_j < 0.05 || fit_pred_j > 0.8 * fit_before_j {
+        return proj_stb_plan_fail(res, "fit: insufficient jitter reduction")
+    }
+    if hold_before_j - hold_pred_j < 0.05 || hold_pred_j > 0.8 * hold_before_j {
+        return proj_stb_plan_fail(res, "holdout: insufficient jitter reduction")
+    }
+    if has_mode { return (res, true, "", fit_path, hold_path, if want_stab { zoom } else { 1.0 }) }
+    proj_stb_finish_plan(doc, res, clip, props)?
+}
+
+priv fn proj_stb_finish_plan(doc: PJson, res: PJson, clip: PJson, props: PJson)
+    -> (PJson, bool, str, Vec<ProjStbPt>, Vec<ProjStbPt>, f64) fails { ProjError } {
+    let guard_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut guard_e, "op", PJson.Str("guard"))
+    pjson_obj_push(mut guard_e, "revision", PJson.Str(pjson_get_str(res, "base") ?? ""))
+    let mapped: Vec<PJsonEntry> = []
+    let pe = pjson_obj_entries(props)
+    for i in 0..pe.len() { pjson_obj_push(mut mapped, "transform.${pe[i].key}", pjson_clone(pe[i].value)) }
+    let patch_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut patch_e, "op", PJson.Str("patch"))
+    pjson_obj_push(mut patch_e, "id", PJson.Str(pjson_get_str(clip, "id") ?? ""))
+    pjson_obj_push(mut patch_e, "props", PJson.Obj(move mapped))
+    let batch = PJson.Arr([PJson.Obj(move guard_e), PJson.Obj(move patch_e)])
+    let edited = proj_ops_apply(pjson_clone(doc), pjson_clone(batch), false)?
+    let rev = proj_revision(pjson_clone(edited))?
+    let diff = proj_ops_diff(pjson_clone(doc), pjson_clone(edited))?
+    let dirty = pjson_get(diff, "dirty") ?? PJson.Null
+    let out = pjson_clone(res)
+    out = pjson_with_field(out, "status", PJson.Str("planned"))
+    out = pjson_with_field(out, "confidence", PJson.Str("medium"))
+    out = pjson_with_field(out, "reasons", PJson.Arr([]))
+    out = pjson_with_field(out, "ops", move batch)
+    out = pjson_with_field(out, "revision", PJson.Str(rev))
+    out = pjson_with_field(out, "dirty", move dirty)
+    (out, true, "", [], [], 0.0)
+}

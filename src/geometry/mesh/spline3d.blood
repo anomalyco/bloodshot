@@ -1,0 +1,608 @@
+/// Pure-Blood 3D cubic splines, arc-length resampling, 1D Gaussian curve
+/// smoothing, and rounded-box wrap paths.
+///
+/// `Spline3D.centripetal` solves a `C^2` natural cubic spline in `f64` with the
+/// Thomas tridiagonal algorithm over centripetal knots (`dt = sqrt(|dp|)`).
+/// `Spline3D.closed` solves a `C^2` periodic cubic spline via Sherman-Morrison.
+/// Parameters `u` are normalized to `[0, 1]`; `knots` stores the parameter of
+/// each retained (non-duplicate) control point.
+namespace bloodshot
+
+/// One point sampled along a `Spline3D`.
+@derive(Copy)
+pub struct CurveSample {
+    /// World/local position on the curve.
+    pub p: V3
+    /// Unit forward tangent (falls back to `(0, 0, 1)` when degenerate).
+    pub tangent: V3
+    /// Cumulative arc length from `u = 0` in scene units.
+    pub s: f32
+    /// Normalized spline parameter in `[0, 1]`.
+    pub t: f32
+}
+
+/// Piecewise `C^2` cubic spline in 3D with a precomputed arc-length table.
+pub struct Spline3D {
+    /// Normalized parameter in `[0, 1]` for each retained control point
+    /// (for closed splines, length is `m + 1` with `knots[m] = 1.0`).
+    pub knots: Vec<f32> = []
+    /// Segment start parameters in `f64` (length `n_seg + 1`).
+    pub knots64: Vec<f64> = []
+    /// Packed `f64` cubic coefficients: 12 values per segment
+    /// `(ax, bx, cx, dx, ay, by, cy, dy, az, bz, cz, dz)` in `h = u - u_i`.
+    pub coeffs: Vec<f64> = []
+    /// Arc-length lookup table parameters in `[0, 1]`.
+    pub lut_u: Vec<f64> = []
+    /// Cumulative arc length at each `lut_u` entry.
+    pub lut_s: Vec<f64> = []
+    /// Total arc length in scene units.
+    pub total_len: f64 = 0.0
+    /// Whether `eval` and `tangent` wrap `u` modulo `1.0`.
+    pub is_closed: bool = false
+    /// Fallback point when built from a single distinct point.
+    pub single: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// True when the spline holds at least one valid point.
+    pub non_empty: bool = false
+}
+
+priv const SPLINE_DUP_EPS: f64 = 1.0e-12
+priv const SPLINE_MAX_ARCH_STEPS: u64 = 65536
+
+priv fn sp_finite_v3(p: V3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+priv fn sp_dist64(a: V3, b: V3) -> f64 {
+    let dx = b.x.to_f64() - a.x.to_f64()
+    let dy = b.y.to_f64() - a.y.to_f64()
+    let dz = b.z.to_f64() - a.z.to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn sp_dedup(pts: [V3], closed: bool) -> Vec<V3> {
+    let out = Vec.with_capacity<V3>(pts.len)
+    for i in 0..pts.len {
+        let p = pts[i]
+        if !sp_finite_v3(p) { continue }
+        if out.len() == 0 || sp_dist64(out[out.len() - 1], p) > SPLINE_DUP_EPS {
+            out.push(p)
+        }
+    }
+    if closed {
+        while out.len() > 1 && sp_dist64(out[out.len() - 1], out[0]) <= SPLINE_DUP_EPS {
+            let _ = out.pop() ?? v3(0.0, 0.0, 0.0)
+        }
+    }
+    out
+}
+
+/// Solve a strictly diagonally dominant tridiagonal system `A x = rhs` of size `n`.
+/// `sub[0]` and `sup[n - 1]` are unused.
+priv fn sp_thomas(sub: [f64], diag: [f64], sup: [f64], rhs: [f64]) -> Vec<f64> {
+    let n = diag.len
+    let x = Vec.with_capacity<f64>(n)
+    if n == 0 { return x }
+    let cp = Vec.with_capacity<f64>(n)
+    let dp = Vec.with_capacity<f64>(n)
+    for _ in 0..n { cp.push(0.0); dp.push(0.0); x.push(0.0) }
+    cp[0] = if n > 1 { sup[0] / diag[0] } else { 0.0 }
+    dp[0] = rhs[0] / diag[0]
+    for i in 1..n {
+        let denom = diag[i] - sub[i] * cp[i - 1]
+        cp[i] = if i + 1 < n { sup[i] / denom } else { 0.0 }
+        dp[i] = (rhs[i] - sub[i] * dp[i - 1]) / denom
+    }
+    x[n - 1] = dp[n - 1]
+    let k = n - 1
+    while k > 0 {
+        k -= 1
+        x[k] = dp[k] - cp[k] * x[k + 1]
+    }
+    x
+}
+
+/// Solve natural cubic spline second derivatives `M[0..n]` (`M[0] = M[n-1] = 0`).
+priv fn sp_natural_m(y: [f64], h: [f64]) -> Vec<f64> {
+    let n = y.len
+    let m = Vec.with_capacity<f64>(n)
+    for _ in 0..n { m.push(0.0) }
+    if n < 3 { return m }
+    let inner = n - 2
+    let sub = Vec.with_capacity<f64>(inner)
+    let diag = Vec.with_capacity<f64>(inner)
+    let sup = Vec.with_capacity<f64>(inner)
+    let rhs = Vec.with_capacity<f64>(inner)
+    for k in 0..inner {
+        let i = k + 1
+        let h0 = h[i - 1]
+        let h1 = h[i]
+        sub.push(if k == 0 { 0.0 } else { h0 })
+        diag.push(2.0 * (h0 + h1))
+        sup.push(if k + 1 == inner { 0.0 } else { h1 })
+        rhs.push(6.0 * ((y[i + 1] - y[i]) / h1 - (y[i] - y[i - 1]) / h0))
+    }
+    let sol = sp_thomas(sub, diag, sup, rhs)
+    for k in 0..inner { m[k + 1] = sol[k] }
+    m
+}
+
+/// Solve periodic cubic spline second derivatives `M[0..n]` (`n >= 3`) via Sherman-Morrison.
+priv fn sp_periodic_m(y: [f64], h: [f64]) -> Vec<f64> {
+    let n = y.len
+    let sub = Vec.with_capacity<f64>(n)
+    let diag = Vec.with_capacity<f64>(n)
+    let sup = Vec.with_capacity<f64>(n)
+    let rhs = Vec.with_capacity<f64>(n)
+    let u_vec = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let prev = if i == 0 { n - 1 } else { i - 1 }
+        let next = if i + 1 == n { 0u64 } else { i + 1 }
+        let h0 = h[prev]
+        let h1 = h[i]
+        sub.push(if i == 0 { 0.0 } else { h0 })
+        diag.push(2.0 * (h0 + h1))
+        sup.push(if i + 1 == n { 0.0 } else { h1 })
+        rhs.push(6.0 * ((y[next] - y[i]) / h1 - (y[i] - y[prev]) / h0))
+        u_vec.push(0.0)
+    }
+    let alpha = h[n - 1]
+    let beta = h[n - 1]
+    let gamma = -diag[0]
+    diag[0] = diag[0] - gamma
+    diag[n - 1] = diag[n - 1] - alpha * beta / gamma
+    u_vec[0] = gamma
+    u_vec[n - 1] = alpha
+    let yy = sp_thomas(sub, diag, sup, rhs)
+    let zz = sp_thomas(sub, diag, sup, u_vec)
+    let bg = beta / gamma
+    let factor = (yy[0] + bg * yy[n - 1]) / (1.0 + zz[0] + bg * zz[n - 1])
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(yy[i] - factor * zz[i]) }
+    out
+}
+
+@derive(Copy)
+priv struct SplineSegSpec { y0: f64, y1: f64, m0: f64, m1: f64, hi: f64 }
+
+priv fn sp_push_seg_axis(mut coeffs: Vec<f64>, s: SplineSegSpec) {
+    let a = s.y0
+    let b = (s.y1 - s.y0) / s.hi - s.hi * (2.0 * s.m0 + s.m1) / 6.0
+    let c = 0.5 * s.m0
+    let d = (s.m1 - s.m0) / (6.0 * s.hi)
+    coeffs.push(a)
+    coeffs.push(b)
+    coeffs.push(c)
+    coeffs.push(d)
+}
+
+priv fn sp_speed_at(coeffs: [f64], seg: u64, h: f64) -> f64 {
+    let base = seg * 12
+    let dx = coeffs[base + 1] + (2.0 * coeffs[base + 2] + 3.0 * coeffs[base + 3] * h) * h
+    let dy = coeffs[base + 5] + (2.0 * coeffs[base + 6] + 3.0 * coeffs[base + 7] * h) * h
+    let dz = coeffs[base + 9] + (2.0 * coeffs[base + 10] + 3.0 * coeffs[base + 11] * h) * h
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// 3-point Gauss-Legendre arc length on `[h0, h1]` of segment `seg`.
+priv fn sp_seg_arc_gl3(coeffs: [f64], seg: u64, h0: f64, h1: f64) -> f64 {
+    let mid = 0.5 * (h0 + h1)
+    let half = 0.5 * (h1 - h0)
+    let off = 0.7745966692414834 * half
+    let s0 = sp_speed_at(coeffs, seg, mid - off)
+    let s1 = sp_speed_at(coeffs, seg, mid)
+    let s2 = sp_speed_at(coeffs, seg, mid + off)
+    half * ((5.0 / 9.0) * (s0 + s2) + (8.0 / 9.0) * s1)
+}
+
+priv fn sp_build_lut(mut sp: Spline3D) {
+    let n_seg = sp.coeffs.len() / 12
+    if n_seg == 0 { return }
+    let sub: u64 = if n_seg <= 128 { 64 } else if n_seg <= 512 { 16 } else { 8 }
+    let total_steps = n_seg * sub
+    sp.lut_u.reserve(total_steps + 1)
+    sp.lut_s.reserve(total_steps + 1)
+    sp.lut_u.push(0.0)
+    sp.lut_s.push(0.0)
+    let acc = 0.0f64
+    for seg in 0..n_seg {
+        let u0 = sp.knots64[seg]
+        let dt = sp.knots64[seg + 1] - u0
+        for k in 0..sub {
+            let h0 = dt * k.to_f64() / sub.to_f64()
+            let h1 = dt * (k + 1).to_f64() / sub.to_f64()
+            acc += sp_seg_arc_gl3(sp.coeffs, seg, h0, h1)
+            let u_val = if seg + 1 == n_seg && k + 1 == sub { 1.0 } else { u0 + h1 }
+            sp.lut_u.push(u_val)
+            sp.lut_s.push(acc)
+        }
+    }
+    sp.total_len = acc
+}
+
+priv fn sp_norm_u(sp: Spline3D, u_in: f64) -> f64 {
+    if !std.f64.is_finite(u_in) { return 0.0 }
+    if sp.is_closed {
+        let w = u_in - std.f64.floor(u_in)
+        if w >= 1.0 || w < 0.0 { 0.0 } else { w }
+    } else if u_in <= 0.0 {
+        0.0
+    } else if u_in >= 1.0 {
+        1.0
+    } else {
+        u_in
+    }
+}
+
+priv fn sp_find_seg(knots64: [f64], u: f64) -> u64 {
+    let n_seg = knots64.len - 1
+    if u <= knots64[0] { return 0 }
+    if u >= knots64[n_seg] { return n_seg - 1 }
+    let lo = 0u64
+    let hi = n_seg - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if knots64[mid] <= u { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+priv fn sp_eval64(sp: Spline3D, u_in: f64) -> V3 {
+    if !sp.non_empty { return v3(0.0, 0.0, 0.0) }
+    if sp.coeffs.len() == 0 { return sp.single }
+    let u = sp_norm_u(sp, u_in)
+    let seg = sp_find_seg(sp.knots64, u)
+    let h = u - sp.knots64[seg]
+    let b = seg * 12
+    let x = sp.coeffs[b] + (sp.coeffs[b + 1] + (sp.coeffs[b + 2] + sp.coeffs[b + 3] * h) * h) * h
+    let y = sp.coeffs[b + 4] + (sp.coeffs[b + 5] + (sp.coeffs[b + 6] + sp.coeffs[b + 7] * h) * h) * h
+    let z = sp.coeffs[b + 8] + (sp.coeffs[b + 9] + (sp.coeffs[b + 10] + sp.coeffs[b + 11] * h) * h) * h
+    v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn sp_tangent64(sp: Spline3D, u_in: f64) -> V3 {
+    if !sp.non_empty || sp.coeffs.len() == 0 { return v3(0.0, 0.0, 1.0) }
+    let u = sp_norm_u(sp, u_in)
+    let seg = sp_find_seg(sp.knots64, u)
+    let h = u - sp.knots64[seg]
+    let b = seg * 12
+    let dx = sp.coeffs[b + 1] + (2.0 * sp.coeffs[b + 2] + 3.0 * sp.coeffs[b + 3] * h) * h
+    let dy = sp.coeffs[b + 5] + (2.0 * sp.coeffs[b + 6] + 3.0 * sp.coeffs[b + 7] * h) * h
+    let dz = sp.coeffs[b + 9] + (2.0 * sp.coeffs[b + 10] + 3.0 * sp.coeffs[b + 11] * h) * h
+    let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if len > 1.0e-15 && std.f64.is_finite(len) {
+        v3((dx / len).to_f32(), (dy / len).to_f32(), (dz / len).to_f32())
+    } else {
+        v3(0.0, 0.0, 1.0)
+    }
+}
+
+priv fn sp_u_for_s(sp: Spline3D, s_target: f64) -> f64 {
+    let n = sp.lut_s.len()
+    if n < 2 || sp.total_len <= 0.0 { return 0.0 }
+    if s_target <= 0.0 { return 0.0 }
+    if s_target >= sp.total_len { return 1.0 }
+    let lo = 0u64
+    let hi = n - 2
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if sp.lut_s[mid] <= s_target { lo = mid } else { hi = mid - 1 }
+    }
+    let s0 = sp.lut_s[lo]
+    let s1 = sp.lut_s[lo + 1]
+    let u0 = sp.lut_u[lo]
+    let u1 = sp.lut_u[lo + 1]
+    let ds = s1 - s0
+    if ds <= 1.0e-18 { return u0 }
+    let frac = (s_target - s0) / ds
+    let u = u0 + frac * (u1 - u0)
+    // Two safeguarded Newton steps on the enclosing segment for tight arc-length accuracy.
+    let seg = sp_find_seg(sp.knots64, u0)
+    let seg_u0 = sp.knots64[seg]
+    let h0 = u0 - seg_u0
+    for _ in 0..2 {
+        let s_cur = s0 + sp_seg_arc_gl3(sp.coeffs, seg, h0, u - seg_u0)
+        let spd = sp_speed_at(sp.coeffs, seg, u - seg_u0)
+        if spd > 1.0e-12 {
+            let cand = u - (s_cur - s_target) / spd
+            if cand >= u0 && cand <= u1 { u = cand }
+        }
+    }
+    u
+}
+
+/// Build an open `C^2` natural cubic spline with centripetal knot spacing.
+/// Non-finite and consecutive duplicate points are skipped.
+pub fn Spline3D.centripetal(pts: [V3]) -> Spline3D {
+    let clean = sp_dedup(pts, false)
+    let n = clean.len()
+    if n == 0 { return Spline3D {} }
+    if n == 1 {
+        return Spline3D { knots: [0.0f32], knots64: [0.0f64], single: clean[0], non_empty: true }
+    }
+    let n_seg = n - 1
+    let h = Vec.with_capacity<f64>(n_seg)
+    let sum = 0.0f64
+    for i in 0..n_seg {
+        let dt = std.f64.sqrt(sp_dist64(clean[i], clean[i + 1]))
+        h.push(dt)
+        sum += dt
+    }
+    let knots64 = Vec.with_capacity<f64>(n)
+    let knots = Vec.with_capacity<f32>(n)
+    let acc = 0.0f64
+    knots64.push(0.0); knots.push(0.0f32)
+    for i in 0..n_seg {
+        h[i] = h[i] / sum
+        acc = if i + 1 == n_seg { 1.0 } else { acc + h[i] }
+        knots64.push(acc)
+        knots.push(acc.to_f32())
+    }
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let zs = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xs.push(clean[i].x.to_f64()); ys.push(clean[i].y.to_f64()); zs.push(clean[i].z.to_f64())
+    }
+    let mx = sp_natural_m(xs, h)
+    let my = sp_natural_m(ys, h)
+    let mz = sp_natural_m(zs, h)
+    let coeffs = Vec.with_capacity<f64>(n_seg * 12)
+    for i in 0..n_seg {
+        let hi = knots64[i + 1] - knots64[i]
+        sp_push_seg_axis(mut coeffs, SplineSegSpec { y0: xs[i], y1: xs[i + 1], m0: mx[i], m1: mx[i + 1], hi })
+        sp_push_seg_axis(mut coeffs, SplineSegSpec { y0: ys[i], y1: ys[i + 1], m0: my[i], m1: my[i + 1], hi })
+        sp_push_seg_axis(mut coeffs, SplineSegSpec { y0: zs[i], y1: zs[i + 1], m0: mz[i], m1: mz[i + 1], hi })
+    }
+    let sp = Spline3D {
+        knots: move knots, knots64: move knots64, coeffs: move coeffs
+        is_closed: false, single: clean[0], non_empty: true
+    }
+    sp_build_lut(mut sp)
+    sp
+}
+
+/// Build a closed `C^2` periodic cubic spline with centripetal knot spacing.
+/// Do not duplicate the first point at the end (a trailing duplicate is stripped).
+pub fn Spline3D.closed(pts: [V3]) -> Spline3D {
+    let clean = sp_dedup(pts, true)
+    let n = clean.len()
+    if n == 0 { return Spline3D { is_closed: true } }
+    if n == 1 {
+        return Spline3D {
+            knots: [0.0f32], knots64: [0.0f64], is_closed: true
+            single: clean[0], non_empty: true
+        }
+    }
+    let h = Vec.with_capacity<f64>(n)
+    let sum = 0.0f64
+    for i in 0..n {
+        let next = if i + 1 == n { 0u64 } else { i + 1 }
+        let dt = std.f64.sqrt(sp_dist64(clean[i], clean[next]))
+        h.push(dt)
+        sum += dt
+    }
+    let knots64 = Vec.with_capacity<f64>(n + 1)
+    let knots = Vec.with_capacity<f32>(n + 1)
+    let acc = 0.0f64
+    knots64.push(0.0); knots.push(0.0f32)
+    for i in 0..n {
+        h[i] = h[i] / sum
+        acc = if i + 1 == n { 1.0 } else { acc + h[i] }
+        knots64.push(acc)
+        knots.push(acc.to_f32())
+    }
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let zs = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xs.push(clean[i].x.to_f64()); ys.push(clean[i].y.to_f64()); zs.push(clean[i].z.to_f64())
+    }
+    let mx = if n >= 3 { sp_periodic_m(xs, h) } else { sp_natural_m(xs, h) }
+    let my = if n >= 3 { sp_periodic_m(ys, h) } else { sp_natural_m(ys, h) }
+    let mz = if n >= 3 { sp_periodic_m(zs, h) } else { sp_natural_m(zs, h) }
+    let coeffs = Vec.with_capacity<f64>(n * 12)
+    for i in 0..n {
+        let next = if i + 1 == n { 0u64 } else { i + 1 }
+        let hi = knots64[i + 1] - knots64[i]
+        sp_push_seg_axis(mut coeffs, SplineSegSpec { y0: xs[i], y1: xs[next], m0: mx[i], m1: mx[next], hi })
+        sp_push_seg_axis(mut coeffs, SplineSegSpec { y0: ys[i], y1: ys[next], m0: my[i], m1: my[next], hi })
+        sp_push_seg_axis(mut coeffs, SplineSegSpec { y0: zs[i], y1: zs[next], m0: mz[i], m1: mz[next], hi })
+    }
+    let sp = Spline3D {
+        knots: move knots, knots64: move knots64, coeffs: move coeffs
+        is_closed: true, single: clean[0], non_empty: true
+    }
+    sp_build_lut(mut sp)
+    sp
+}
+
+/// Evaluate position at normalized parameter `u` (clamped for open, wrapped for closed).
+pub fn Spline3D.eval(sp: Spline3D, u: f32) -> V3 { sp_eval64(sp, u.to_f64()) }
+
+/// Evaluate unit forward tangent at normalized parameter `u`.
+pub fn Spline3D.tangent(sp: Spline3D, u: f32) -> V3 { sp_tangent64(sp, u.to_f64()) }
+
+/// Total arc length of the spline in scene units.
+pub fn Spline3D.length(sp: Spline3D) -> f32 { sp.total_len.to_f32() }
+
+/// Resample `n` points uniformly spaced by arc length.
+/// Open splines span `[0, length]` inclusive (`n - 1` equal intervals).
+/// Closed splines emit `n` distinct points at `s = length * i / n` (no duplicate seam).
+pub fn Spline3D.sample_arclen(sp: Spline3D, n: u64) -> Vec<CurveSample> {
+    let out = Vec.with_capacity<CurveSample>(n)
+    if n == 0 || !sp.non_empty { return out }
+    if n == 1 || sp.coeffs.len() == 0 {
+        for _ in 0..n {
+            out.push(CurveSample { p: sp_eval64(sp, 0.0), tangent: sp_tangent64(sp, 0.0), s: 0.0, t: 0.0 })
+        }
+        return out
+    }
+    let denom = if sp.is_closed { n.to_f64() } else { (n - 1).to_f64() }
+    for i in 0..n {
+        let s = if !sp.is_closed && i + 1 == n { sp.total_len } else { sp.total_len * i.to_f64() / denom }
+        let u = if i == 0 { 0.0 } else if !sp.is_closed && i + 1 == n { 1.0 } else { sp_u_for_s(sp, s) }
+        out.push(CurveSample {
+            p: sp_eval64(sp, u)
+            tangent: sp_tangent64(sp, u)
+            s: s.to_f32()
+            t: u.to_f32()
+        })
+    }
+    out
+}
+
+/// 1D Gaussian smoothing over a polyline (replaces `scipy.ndimage.gaussian_filter1d`).
+/// `sigma` is in sample units (truncated at `4 * sigma`). Uses periodic wrap when
+/// `closed` is true and nearest-endpoint clamping when false.
+pub fn smooth_curve_gaussian(pts: [V3], sigma: f32, closed: bool) -> Vec<V3> {
+    let n = pts.len
+    let out = Vec.with_capacity<V3>(n)
+    if n == 0 { return out }
+    if n == 1 || !(sigma > 0.0f32 && std.f32.is_finite(sigma)) {
+        for i in 0..n { out.push(pts[i]) }
+        return out
+    }
+    let sig = sigma.to_f64()
+    let raw_r = std.f64.ceil(4.0 * sig)
+    let max_r = std.num.max<u64>(1, std.num.min<u64>(n * 4, 4096))
+    let radius = if raw_r >= max_r.to_f64() { max_r } else { std.num.max<u64>(1, raw_r.to_u64()) }
+    let inv_2s2 = 0.5 / (sig * sig)
+    let weights = Vec.with_capacity<f64>(radius + 1)
+    let w_sum = 1.0f64
+    weights.push(1.0)
+    for k in 1..(radius + 1) {
+        let kf = k.to_f64()
+        let w = std.f64.exp(-kf * kf * inv_2s2)
+        weights.push(w)
+        w_sum += 2.0 * w
+    }
+    let inv_sum = 1.0 / w_sum
+    for i in 0..n {
+        let p0 = pts[i]
+        let ax = p0.x.to_f64()
+        let ay = p0.y.to_f64()
+        let az = p0.z.to_f64()
+        for k in 1..(radius + 1) {
+            let w = weights[k]
+            let il = if closed {
+                let km = k % n
+                if i >= km { i - km } else { n - (km - i) }
+            } else if i >= k { i - k } else { 0u64 }
+            let ir = if closed { (i + k) % n } else { std.num.min<u64>(n - 1, i + k) }
+            let pl = pts[il]
+            let pr = pts[ir]
+            ax += w * (pl.x.to_f64() + pr.x.to_f64())
+            ay += w * (pl.y.to_f64() + pr.y.to_f64())
+            az += w * (pl.z.to_f64() + pr.z.to_f64())
+        }
+        out.push(v3((ax * inv_sum).to_f32(), (ay * inv_sum).to_f32(), (az * inv_sum).to_f32()))
+    }
+    out
+}
+
+priv fn sp_rrect_point(hx: f64, hy: f64, r: f64, s_in: f64) -> V3 {
+    let sx = 2.0 * (hx - r)
+    let sy = 2.0 * (hy - r)
+    let arc = 0.5 * std.f64.PI * r
+    let s = s_in
+    // Bottom edge: (-hx+r, -hy) -> (hx-r, -hy)
+    if s <= sx { return v3((-hx + r + s).to_f32(), (-hy).to_f32(), 0.0) }
+    s -= sx
+    // Bottom-right arc: -PI/2 -> 0
+    if s <= arc && r > 0.0 {
+        let a = -0.5 * std.f64.PI + s / r
+        return v3((hx - r + r * std.f64.cos(a)).to_f32(), (-hy + r + r * std.f64.sin(a)).to_f32(), 0.0)
+    }
+    s -= arc
+    // Right edge: (hx, -hy+r) -> (hx, hy-r)
+    if s <= sy { return v3(hx.to_f32(), (-hy + r + s).to_f32(), 0.0) }
+    s -= sy
+    // Top-right arc: 0 -> PI/2
+    if s <= arc && r > 0.0 {
+        let a = s / r
+        return v3((hx - r + r * std.f64.cos(a)).to_f32(), (hy - r + r * std.f64.sin(a)).to_f32(), 0.0)
+    }
+    s -= arc
+    // Top edge: (hx-r, hy) -> (-hx+r, hy)
+    if s <= sx { return v3((hx - r - s).to_f32(), hy.to_f32(), 0.0) }
+    s -= sx
+    // Top-left arc: PI/2 -> PI
+    if s <= arc && r > 0.0 {
+        let a = 0.5 * std.f64.PI + s / r
+        return v3((-hx + r + r * std.f64.cos(a)).to_f32(), (hy - r + r * std.f64.sin(a)).to_f32(), 0.0)
+    }
+    s -= arc
+    // Left edge: (-hx, hy-r) -> (-hx, -hy+r)
+    if s <= sy { return v3((-hx).to_f32(), (hy - r - s).to_f32(), 0.0) }
+    s -= sy
+    // Bottom-left arc: PI -> 3*PI/2
+    if r > 0.0 {
+        let a = std.f64.PI + std.num.min<f64>(s, arc) / r
+        return v3((-hx + r + r * std.f64.cos(a)).to_f32(), (-hy + r + r * std.f64.sin(a)).to_f32(), 0.0)
+    }
+    v3((-hx + r).to_f32(), (-hy).to_f32(), 0.0)
+}
+
+/// Uniformly arc-length-sampled CCW rounded-rectangle loop in the XY plane (`z = 0`),
+/// centered at the origin, with `n` distinct points (no duplicate closing point).
+pub fn path_rounded_rect_loop(half_x: f32, half_y: f32, corner_r: f32, n: u64) -> Vec<V3> {
+    let out = Vec.with_capacity<V3>(n)
+    if n == 0 || !std.f32.is_finite(half_x) || !std.f32.is_finite(half_y) { return out }
+    let hx = std.num.max<f64>(0.0, half_x.to_f64())
+    let hy = std.num.max<f64>(0.0, half_y.to_f64())
+    let cr = if std.f32.is_finite(corner_r) { std.num.max<f64>(0.0, corner_r.to_f64()) } else { 0.0 }
+    let r = std.num.min<f64>(cr, std.num.min<f64>(hx, hy))
+    let perim = 4.0 * (hx - r) + 4.0 * (hy - r) + 2.0 * std.f64.PI * r
+    for i in 0..n {
+        let s = perim * i.to_f64() / n.to_f64()
+        out.push(sp_rrect_point(hx, hy, r, s))
+    }
+    out
+}
+
+priv fn sp_arch_point(hw: f64, hh: f64, r: f64, s_in: f64) -> V3 {
+    let side = 2.0 * hh - r
+    let top = 2.0 * (hw - r)
+    let arc = 0.5 * std.f64.PI * r
+    let s = s_in
+    if s <= side { return v3((-hw).to_f32(), (-hh + s).to_f32(), 0.0) }
+    s -= side
+    if s <= arc && r > 0.0 {
+        let a = std.f64.PI - s / r
+        return v3((-hw + r + r * std.f64.cos(a)).to_f32(), (hh - r + r * std.f64.sin(a)).to_f32(), 0.0)
+    }
+    s -= arc
+    if s <= top { return v3((-hw + r + s).to_f32(), hh.to_f32(), 0.0) }
+    s -= top
+    if s <= arc && r > 0.0 {
+        let a = 0.5 * std.f64.PI - s / r
+        return v3((hw - r + r * std.f64.cos(a)).to_f32(), (hh - r + r * std.f64.sin(a)).to_f32(), 0.0)
+    }
+    s -= arc
+    let y = hh - r - std.num.min<f64>(s, side)
+    v3(hw.to_f32(), y.to_f32(), 0.0)
+}
+
+/// Open arch path in the XY plane (`z = 0`) wrapping from `(-half_w, -half_h)` up
+/// the left side, over two rounded top corners of radius `corner_r` at `y = +half_h`,
+/// and down to `(+half_w, -half_h)`, uniformly sampled with step `<= ds`.
+pub fn path_wrap_arch(half_w: f32, half_h: f32, corner_r: f32, ds: f32) -> Vec<V3> {
+    let out: Vec<V3> = []
+    if !std.f32.is_finite(half_w) || !std.f32.is_finite(half_h) ||
+       !(ds > 0.0f32 && std.f32.is_finite(ds)) { return out }
+    let hw = std.num.max<f64>(0.0, half_w.to_f64())
+    let hh = std.num.max<f64>(0.0, half_h.to_f64())
+    let cr = if std.f32.is_finite(corner_r) { std.num.max<f64>(0.0, corner_r.to_f64()) } else { 0.0 }
+    let r = std.num.min<f64>(cr, std.num.min<f64>(hw, 2.0 * hh))
+    let total = 2.0 * (2.0 * hh - r) + 2.0 * (hw - r) + std.f64.PI * r
+    let raw = std.f64.ceil(total / ds.to_f64())
+    let steps = if raw <= 1.0 { 1u64 }
+        else if raw >= SPLINE_MAX_ARCH_STEPS.to_f64() { SPLINE_MAX_ARCH_STEPS }
+        else { raw.to_u64() }
+    out.reserve(steps + 1)
+    for i in 0..(steps + 1) {
+        let s = if i == steps { total } else { total * i.to_f64() / steps.to_f64() }
+        out.push(sp_arch_point(hw, hh, r, s))
+    }
+    out
+}

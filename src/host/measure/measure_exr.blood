@@ -1,0 +1,292 @@
+/// Pure-Blood OpenEXR scanline RGBA decoder backed by `Host.linear_probe` and the linear
+/// preview compositor for ZIP/ZIPS-compressed plates. Supports uncompressed HALF and FLOAT
+/// scanlines directly without invoking Metal, and isolates temporary scratch files in an
+/// exclusive per-call directory removed via `defer`.
+namespace bloodshot
+
+/// Decoded row-major top-down RGBA floating-point image (4 `f32`s per pixel).
+pub struct DecodedExr {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<f32>
+}
+
+priv fn mexr_u16(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+priv fn mexr_u32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) |
+    (b[at + 3].to_u32() << 24) }
+
+priv fn mexr_i32(b: [u8], at: u64) -> i64 { let u = mexr_u32(b, at).to_i64(); if u >= 0x8000_0000i64 { u - 0x1_0000_0000i64 } else { u } }
+
+priv fn mexr_u64(b: [u8], at: u64) -> u64 { mexr_u32(b, at).to_u64() | (mexr_u32(b, at + 4).to_u64() << 32) }
+
+/// Exact IEEE-754 binary16 -> binary32 conversion (signed zeros, subnormals, Inf, NaN).
+priv fn half_to_f32(bits: u16) -> f32 {
+    let word = bits.to_u32()
+    let sign = (word & 0x8000u32) << 16
+    let exp = (word >> 10) & 0x1fu32
+    let man = word & 0x3ffu32
+    if exp == 0u32 {
+        if man == 0u32 { return std.f32.from_bits(sign) }
+        // 2^-24 is exact in binary32 (biased exponent 127 - 24 = 103 = 0x67).
+        let mag = man.to_f32() * std.f32.from_bits(0x3380_0000u32)
+        return std.f32.from_bits(sign | std.f32.to_bits(mag))
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits(sign | 0x7f80_0000u32 | (man << 13))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23) | (man << 13))
+}
+
+priv fn exr_temp_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if std.sys.Env.var(key) is .Some(val) && val.len() > 0 {
+            return std.sys.Fs.resolve(val) ?? val
+        }
+    }
+    std.sys.Fs.resolve("/tmp") ?? "/tmp"
+}
+
+priv fn make_unique_exr_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let base = exr_temp_root()
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodshot-exr")
+    for attempt in 0..64u64 {
+        let dir = std.path.join(base, "bloodshot-exr-${pid}-${nonce}-${attempt}")
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists { false }
+                else { fail err(ErrorKind.Io, "cannot create temp dir for EXR decode in '$base'") }
+            }
+        }
+        if created { return dir }
+    }
+    fail err(ErrorKind.Io, "exhausted unique temp dir attempts for EXR decode in '$base'")
+}
+
+/// Parses an uncompressed single-part scanline OpenEXR (HALF and/or FLOAT R/G/B[/A] channels).
+priv fn parse_exr_rgba(bytes: [u8], label: str) -> DecodedExr fails { Error } {
+    if bytes.len < 64 || mexr_u32(bytes, 0) != 20000630u32 {
+        fail err(ErrorKind.Io, "invalid EXR header in '$label'")
+    }
+    let ver = mexr_u32(bytes, 4)
+    if (ver & 0xffu32) != 2u32 || (ver & 0x1a00u32) != 0u32 {
+        fail err(ErrorKind.Io, "unsupported EXR layout flags in '$label'")
+    }
+    let at: u64 = 8
+    let has_dw = false
+    let x_min: i64 = 0
+    let y_min: i64 = 0
+    let x_max: i64 = -1
+    let y_max: i64 = -1
+    let ch_at: u64 = 0
+    let ch_len: u64 = 0
+    let has_comp = false
+    let comp: u8 = 0u8
+    loop {
+        let name_at = at
+        while at < bytes.len && bytes[at] != 0u8 { at += 1 }
+        if at >= bytes.len { fail err(ErrorKind.Io, "truncated EXR header in '$label'") }
+        if at == name_at { at += 1; break }
+        let name_len = at - name_at
+        at += 1
+        let type_at = at
+        while at < bytes.len && bytes[at] != 0u8 { at += 1 }
+        if at >= bytes.len || at == type_at {
+            fail err(ErrorKind.Io, "truncated EXR attribute in '$label'")
+        }
+        at += 1
+        if bytes.len - at < 4 {
+            fail err(ErrorKind.Io, "truncated EXR attribute in '$label'")
+        }
+        let size = mexr_u32(bytes, at).to_u64()
+        at += 4
+        if size > bytes.len - at { fail err(ErrorKind.Io, "truncated EXR attribute value in '$label'") }
+        if name_len == 8 && std.bytes.eq(bytes[name_at..name_at + name_len], b"channels") {
+            ch_at = at
+            ch_len = size
+        } else if name_len == 10 && std.bytes.eq(bytes[name_at..name_at + name_len], b"dataWindow") {
+            if size != 16 { fail err(ErrorKind.Io, "invalid EXR dataWindow in '$label'") }
+            x_min = mexr_i32(bytes, at)
+            y_min = mexr_i32(bytes, at + 4)
+            x_max = mexr_i32(bytes, at + 8)
+            y_max = mexr_i32(bytes, at + 12)
+            has_dw = true
+        } else if name_len == 11 && std.bytes.eq(bytes[name_at..name_at + name_len], b"compression") {
+            if size != 1 { fail err(ErrorKind.Io, "invalid EXR compression in '$label'") }
+            comp = bytes[at]
+            has_comp = true
+        }
+        at += size
+    }
+    if !has_dw || ch_len == 0 || x_max < x_min || y_max < y_min {
+        fail err(ErrorKind.Io, "missing EXR dataWindow or channels in '$label'")
+    }
+    if has_comp && comp != 0u8 {
+        fail err(ErrorKind.Io, "expected uncompressed EXR scanlines in '$label'")
+    }
+    let width_i = x_max - x_min + 1
+    let height_i = y_max - y_min + 1
+    if width_i <= 0 || height_i <= 0 || width_i > 16384 || height_i > 16384 {
+        fail err(ErrorKind.Io, "EXR dimensions out of range in '$label'")
+    }
+    let width = width_i.to_u64()
+    let height = height_i.to_u64()
+    if height * 8 > bytes.len - at {
+        fail err(ErrorKind.Io, "truncated EXR offset table in '$label'")
+    }
+    let p = ch_at
+    let end = ch_at + ch_len
+    let plane: u64 = 0
+    let offsets: [u64; 4] = [0, 0, 0, 0]
+    let kinds: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let found: [bool; 4] = [false, false, false, false]
+    while p < end && bytes[p] != 0u8 {
+        let name_at = p
+        while p < end && bytes[p] != 0u8 { p += 1 }
+        if end - p < 17 { fail err(ErrorKind.Io, "truncated EXR channel list in '$label'") }
+        let name_len = p - name_at
+        p += 1
+        let kind = mexr_u32(bytes, p)
+        let x_samp = mexr_u32(bytes, p + 8)
+        let y_samp = mexr_u32(bytes, p + 12)
+        p += 16
+        if x_samp != 1u32 || y_samp != 1u32 {
+            fail err(ErrorKind.Io, "subsampled EXR channels unsupported in '$label'")
+        }
+        let sample = if kind == 1u32 { 2u64 } else if kind == 0u32 || kind == 2u32 { 4u64 } else {
+            fail err(ErrorKind.Io, "unknown EXR channel pixel type in '$label'")
+        }
+        if name_len == 1 && (kind == 1u32 || kind == 2u32) {
+            let ch = bytes[name_at]
+            let slot = if ch == 82u8 { 0i32 } else if ch == 71u8 { 1i32 } else if ch == 66u8 { 2i32 } else if ch == 65u8 {
+                3i32 } else { -1i32 }
+            if slot >= 0 {
+                let s = slot.to_u64()
+                offsets[s] = plane
+                kinds[s] = kind
+                found[s] = true
+            }
+        }
+        let ch_bytes = sample * width
+        if ch_bytes > bytes.len - plane {
+            fail err(ErrorKind.Io, "truncated EXR scanline in '$label'")
+        }
+        plane += ch_bytes
+    }
+    if !(found[0] && found[1] && found[2]) {
+        fail err(ErrorKind.Io, "EXR '$label' missing HALF/FLOAT R, G, or B channel")
+    }
+    let data_start = at + height * 8
+    let spans: Vec<(u64, u64)> = []
+    for i in 0..height {
+        let record = mexr_u64(bytes, at + i * 8)
+        if record < data_start {
+            fail err(ErrorKind.Io, "EXR scanline offset aliases header in '$label'")
+        }
+        if record > bytes.len || bytes.len - record < 8 || bytes.len - record - 8 < plane {
+            fail err(ErrorKind.Io, "truncated EXR scanline in '$label'")
+        }
+        let y = mexr_i32(bytes, record)
+        let data_size = mexr_u32(bytes, record + 4).to_u64()
+        if y < y_min || y > y_max || data_size < plane || data_size > bytes.len - (record + 8) {
+            fail err(ErrorKind.Io, "invalid EXR scanline header in '$label'")
+        }
+        spans.push((record, record + 8 + data_size))
+    }
+    spans.sort_by_key(|s: (u64, u64)| -> u64 { s.0 })
+    for i in 1..spans.len() {
+        if spans[i].0 == spans[i - 1].0 {
+            fail err(ErrorKind.Io, "duplicate EXR scanline offset in '$label'")
+        }
+        if spans[i].0 < spans[i - 1].1 {
+            fail err(ErrorKind.Io, "overlapping EXR scanline offset in '$label'")
+        }
+    }
+    let seen_y: Vec<bool> = Vec.filled(height, false)
+    for i in 0..spans.len() {
+        let y = mexr_i32(bytes, spans[i].0)
+        let row_idx = (y - y_min).to_u64()
+        if seen_y[row_idx] {
+            fail err(ErrorKind.Io, "duplicate EXR scanline row $y in '$label'")
+        }
+        seen_y[row_idx] = true
+    }
+    let rgba: Vec<f32> = Vec.filled(width.wrapping_mul(height).wrapping_mul(4), 0.0f32)
+    for i in 0..height {
+        let record = mexr_u64(bytes, at + i * 8)
+        let y = mexr_i32(bytes, record)
+        let dst_row = (y - y_min).to_u64().wrapping_mul(width)
+        let row = record + 8
+        for c in 0..4u64 {
+            if !found[c] {
+                for x in 0..width { rgba[dst_row.wrapping_add(x).wrapping_mul(4).wrapping_add(c)] = 1.0f32 }
+            } else if kinds[c] == 1u32 {
+                let base = row + offsets[c]
+                for x in 0..width {
+                    rgba[dst_row.wrapping_add(x).wrapping_mul(4).wrapping_add(c)] = half_to_f32(mexr_u16(bytes, base + x * 2))
+                }
+            } else {
+                let base = row + offsets[c]
+                for x in 0..width {
+                    rgba[dst_row.wrapping_add(x).wrapping_mul(4).wrapping_add(c)] = std.f32.from_bits(mexr_u32(bytes, base + x * 4))
+                }
+            }
+        }
+    }
+    DecodedExr { width: width.to_u32(), height: height.to_u32(), rgba }
+}
+
+/// Decodes a linear OpenEXR file at `path` into row-major top-down RGBA `f32` pixels.
+pub fn decode_exr_rgba(path: str) -> DecodedExr needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    let abs_src = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot resolve EXR '$path'")
+    }
+    let words = std.buf.filled<u64>(4, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 4)
+    if Host.linear_probe(abs_src, mut meta) != 1 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot probe EXR '$path'"))
+    }
+    let w = words[0].to_u32()
+    let h = words[1].to_u32()
+    let comp = words[2]
+    if w == 0u32 || h == 0u32 {
+        fail err(ErrorKind.Io, "EXR '$path' has empty dimensions")
+    }
+    if comp == 0 {
+        let raw = try { std.sys.Fs.read(abs_src)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read EXR '$path'")
+        }
+        return parse_exr_rgba(raw.view_of(), path)?
+    }
+    let tmp_dir = make_unique_exr_dir()?
+    defer { std.sys.Fs.remove_tree(tmp_dir) ?? () }
+    let scratch = std.path.join(tmp_dir, "frame.exr")
+    let handle = Host.linear_open(w, h, 24u32, 1u32, 0u32)
+    if handle == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot open linear decoder for '$path'"))
+    }
+    defer Host.linear_close(handle)
+    if Host.linear_bind_seq(handle, 0u32, 0u32, 0i64, 1u64, abs_src, "") != 1 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot bind EXR '$path'"))
+    }
+    if Host.linear_preview_open(handle) != 1 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot open linear preview for '$path'"))
+    }
+    if Host.linear_draw_mode(handle, 2u32, 0u64, 1.0, 0.0, 0u32) != 1 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot stage EXR '$path'"))
+    }
+    let empty_bgra_buf = std.buf.new<u8>()
+    let empty_bgra = std.buf.slice_mut<u8>(mut empty_bgra_buf, 0, 0)
+    let empty_sha_buf = std.buf.new<u8>()
+    let empty_sha = std.buf.slice_mut<u8>(mut empty_sha_buf, 0, 0)
+    if Host.linear_preview_emit(handle, 1u32, 0u32, 0u32, w, h, w, h, mut empty_bgra, scratch, mut empty_sha) != 1 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot decode EXR '$path'"))
+    }
+    let raw = try { std.sys.Fs.read(scratch)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read decoded EXR scratch for '$path'")
+    }
+    parse_exr_rgba(raw.view_of(), path)?
+}

@@ -1,0 +1,612 @@
+/// `TokenStream` model for speech-cleanup reels: `TagKind`, look and inks, token and bracket
+/// specs, the two-pass scan beam, and `TokenStream.build` (spoken entrances, semantic frames,
+/// strikes, span brackets, rewrites and a reflow into pure prose).
+namespace bloodshot
+
+// =============================================================================
+// TokenStream — speech -> tokens -> prose
+// =============================================================================
+
+/// Semantic classification assigned to a spoken token by Hex's cleanup tagger.
+@derive(Copy, Eq, Show)
+pub enum TagKind {
+    Keep
+    /// Hesitation filler (`S_FILLER` / `B_FILLER`): amber frame, strike-through, dissolves.
+    Filler
+    /// Reparandum of a self-repair (`B_REPARANDUM` / `I_REPARANDUM`): the words being taken back.
+    RepairCut
+    /// Self-repair cue (`B_CUE` / `I_CUE`): the edit term and restart that replace the reparandum.
+    Cue
+    /// Surface rewrite (`CAP_FIRST`, `SET_PERIOD`, lexical polish): a vertical cross-slide.
+    Rewrite
+}
+
+/// Whether tokens of `k` are removed from the polished output.
+@budget(max_heap_allocs: 0)
+pub fn TagKind.rejected(k: TagKind) -> bool {
+    k is TagKind.Filler | TagKind.RepairCut | TagKind.Cue
+}
+
+/// Typography and geometry of a `TokenStream`, in points.
+pub struct TokenLook {
+    pub font_pt: f32 = 26.0
+    pub face: u8 = 1u8
+    /// Widest raw (tokenized) line before wrapping; also the box width.
+    pub max_w: f32 = 720.0
+    /// Chip padding on either side of each token's glyphs.
+    pub pad_x: f32 = 10.0
+    /// Narrowest chip, so short words like `it` keep balanced breathing room.
+    pub min_w: f32 = 0.0
+    /// Gap between chips in the open (tokenized) layout.
+    pub gap: f32 = 6.0
+    /// Natural word space between glyph boxes in prose (spoken and polished).
+    pub prose_gap: f32 = 7.0
+    /// Line pitch of spoken prose, in ems; rows open out to the full chip pitch with the chips.
+    pub prose_lead: f32 = 1.5
+    pub frame_h: f32 = 40.0
+    pub badge_h: f32 = 18.0
+    pub under_h: f32 = 16.0
+    pub row_gap: f32 = 8.0
+    /// Height each spoken word settles up from (with `mask`, it rises out of its own line box).
+    pub lift_pt: f32 = 8.0
+    /// Duration (s) of the spring each spoken word rises on (0: `SETTLE.enter`).
+    pub rise_s: f32 = 0.0
+    /// Organic bounce on word entrances (`0.0` critically damped, `0.08..0.14` crisp pop).
+    pub rise_bounce: f32 = 0.0
+    /// Spring duration and bounce when prose opens into chip layout.
+    pub open_s: f32 = 0.56
+    pub open_bounce: f32 = 0.0
+    /// Subtle bounce on the Act 3 magnetic reflow spring.
+    pub glide_bounce: f32 = 0.0
+    /// Clip each word to its own box while it rises in, drops out or rolls (a line-height mask).
+    pub mask: bool = false
+    /// Height a word hops up as the forward scan crosses it (0: no hop).
+    pub kick_pt: f32 = 0.0
+    /// Distance a rejected word falls as it dissolves.
+    pub drop_pt: f32 = 5.0
+    /// Distance a rewrite rolls the old word up and out and the new one up and in.
+    pub roll_pt: f32 = 13.0
+    pub radius: f32 = 9.0
+    pub badge_pt: f32 = 8.5
+    pub badge_face: u8 = 2u8
+    /// Extra vertical offset of the settled prose line(s), e.g. to center them in a card.
+    pub prose_dy: f32 = 0.0
+    /// Empty band above the first row: room for text to roll up and out of its mask.
+    pub head_pt: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenLook.pitch(l: TokenLook) -> f32 {
+    l.badge_h + l.frame_h + l.under_h + l.row_gap
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenLook.line_h(l: TokenLook) -> f32 {
+    l.font_pt * 1.2307693
+}
+
+/// Inks a `TokenStream` paints with (linear colors).
+pub struct TokenInks {
+    pub text: ui.Color
+    /// Ink of a word that just arrived from the microphone, cooling to `text`.
+    pub fresh: ui.Color
+    /// Ink of settled, polished prose.
+    pub prose: ui.Color
+    /// Neutral token frame rim and fill tint.
+    pub frame: ui.Color
+    pub filler: ui.Color
+    pub repair: ui.Color
+    pub cue: ui.Color
+    pub rewrite: ui.Color
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenInks.for_tag(i: TokenInks, kind: TagKind) -> ui.Color {
+    match kind {
+        TagKind.Keep => i.text
+        TagKind.Filler => i.filler
+        TagKind.RepairCut => i.repair
+        TagKind.Cue => i.cue
+        TagKind.Rewrite => i.rewrite
+    }
+}
+
+/// Authored specification for one token in a `TokenStream`.
+pub struct TokenSpec {
+    pub key: str
+    pub raw: str
+    pub clean: Option<str> = .None
+    pub badge: str = ""
+    pub tag: TagKind = TagKind.Keep
+    /// When the word is spoken (its entrance).
+    pub appear_ns: u64
+    /// When its frame lights; derived from the `ScanPass` forward beam when one is given.
+    pub frame_ns: Option<u64> = .None
+    /// When its tag commits; derived from the `ScanPass` backward beam when one is given.
+    pub tag_ns: Option<u64> = .None
+    /// When a rejected token dissolves or a rewrite flips.
+    pub collapse_ns: Option<u64> = .None
+    /// Start a new raw line before this token.
+    pub line_break: bool = false
+    /// Span group for `BracketSpec` (0 = none).
+    pub span: u8 = 0
+}
+
+/// A bracket drawn beneath every token of span group `span` (one segment per raw line).
+@derive(Copy)
+pub struct BracketSpec {
+    pub span: u8
+    pub kind: TagKind
+    pub draw_ns: u64
+    pub dur_ns: u64 = 340_000_000
+}
+
+/// When the stream opens into tokens and when it reflows into prose.
+pub struct StreamCues {
+    /// Spoken prose breathes apart into chip geometry from here (`.None`: tokens are born in
+    /// chip geometry). Every word rides one spring, so the blend between two ordered, overlap-free
+    /// layouts can never collide.
+    pub open_ns: Option<u64> = .None
+    /// Kept tokens begin closing their gaps toward the prose line(s).
+    pub reflow_ns: u64
+    /// Delay between successive kept tokens' glides, left to right.
+    pub stagger_ns: u64 = 26_000_000
+    /// The raw rows merge vertically this long after the gaps start closing, so survivors never
+    /// cross a neighbour at two heights.
+    pub settle_delay_ns: u64 = 210_000_000
+    /// Frames and badges shed into pure prose over this long, from `reflow_ns` less
+    /// `shed_lead_ns` (a lead lets frames clear before the survivors move).
+    pub shed_dur_ns: u64 = 420_000_000
+    pub shed_lead_ns: u64 = 0
+    /// Strike-through draw-on delay after a tag commits.
+    pub strike_delay_ns: u64 = 90_000_000
+    /// Springs (s) survivors close their gaps on, then merge rows on.
+    pub glide_s: f32 = 0.44
+    pub settle_s: f32 = 0.6
+}
+
+/// A two-pass scan beam over the stream (stream-local x): the forward pass lights every token's
+/// frame as it crosses; the backward (Viterbi backtrace) pass commits every tag as it crosses.
+/// With `fit`, `x0` and `x1` are margins outside the chip block, resolved by `TokenStream.build`
+/// (read the fitted pass back from `TokenStream.scan`).
+@derive(Copy)
+pub struct ScanPass {
+    pub fwd_ns: u64
+    pub fwd_dur_ns: u64
+    pub back_ns: u64
+    pub back_dur_ns: u64
+    pub x0: f32
+    pub x1: f32
+    pub fit: bool = false
+}
+
+/// The beam at one instant: stream-local `x`, its `energy` (0..1) and its direction.
+@derive(Copy)
+pub struct Beam {
+    pub x: f32
+    pub energy: f32
+    pub forward: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn beam_energy(u: f32) -> f32 {
+    smoother(ui.clamp01(std.num.min<f32>(u, 1.0 - u) * 5.0))
+}
+
+/// The live beam at `t_ns`, if a pass is running.
+@budget(max_heap_allocs: 0)
+pub fn ScanPass.beam(s: ScanPass, t_ns: u64) -> Option<Beam> {
+    if t_ns >= s.fwd_ns && t_ns <= s.fwd_ns + s.fwd_dur_ns {
+        let u = ramp(t_ns, s.fwd_ns, s.fwd_dur_ns)
+        .Some(Beam { x: s.x0 + (s.x1 - s.x0) * smoother(u), energy: beam_energy(u), forward: true })
+    } else if t_ns >= s.back_ns && t_ns <= s.back_ns + s.back_dur_ns {
+        let u = ramp(t_ns, s.back_ns, s.back_dur_ns)
+        .Some(Beam { x: s.x1 - (s.x1 - s.x0) * smoother(u), energy: beam_energy(u), forward: false })
+    } else {
+        .None
+    }
+}
+
+/// Time at which `smoother` progress through `[start, start + dur]` reaches `frac` (bisection).
+@budget(max_heap_allocs: 0)
+priv fn cross_ns(start_ns: u64, dur_ns: u64, frac: f32) -> u64 {
+    let f = ui.clamp01(frac)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _step in 0..24 {
+        let mid = (lo + hi) * 0.5
+        if smoother(mid) < f { lo = mid } else { hi = mid }
+    }
+    start_ns + (dur_ns.to_f64() * ((lo + hi) * 0.5).to_f64()).to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ScanPass.fwd_cross(s: ScanPass, x: f32) -> u64 {
+    let span = if (s.x1 - s.x0).abs() > 0.001 { s.x1 - s.x0 } else { 1.0 }
+    cross_ns(s.fwd_ns, s.fwd_dur_ns, (x - s.x0) / span)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ScanPass.back_cross(s: ScanPass, x: f32) -> u64 {
+    let span = if (s.x1 - s.x0).abs() > 0.001 { s.x1 - s.x0 } else { 1.0 }
+    cross_ns(s.back_ns, s.back_dur_ns, (s.x1 - x) / span)
+}
+
+/// Compiled per-token tracks and layout inside `TokenStream`.
+pub struct TokenEntry {
+    pub key: str
+    pub raw_key: str
+    pub clean_key: str
+    pub badge_key: str
+    pub raw: str
+    pub clean: Option<str>
+    pub badge: str
+    pub tag: TagKind
+    pub span: u8
+    pub appear_ns: u64
+    pub frame_at: Option<u64>
+    pub tag_at: Option<u64>
+    pub enter: TrackId
+    pub open: TrackId
+    pub frame: TrackId
+    pub tag_pop: TrackId
+    pub strike: TrackId
+    pub gone: TrackId
+    pub rewrite: TrackId
+    pub glide: TrackId
+    pub settle: TrackId
+    /// Chip layout: frame left and row top (stream-local), row index and side padding.
+    pub raw_x: f32
+    pub raw_y: f32
+    pub row: u64
+    pub chip_pad: f32
+    /// Spoken-prose layout: glyph-box left and row top, at natural word and line spacing.
+    pub prose_gx: f32
+    pub prose_y: f32
+    pub raw_gw: f32
+    pub clean_gw: f32
+    /// Text box widths (glyph width plus the verifier's safety margin).
+    pub raw_bw: f32
+    pub clean_bw: f32
+    /// Polished-prose layout: glyph-box left and line top.
+    pub fin_gx: f32
+    pub fin_y: f32
+}
+
+@derive(Copy)
+pub struct BracketEntry {
+    pub span: u8
+    pub kind: TagKind
+    pub draw: TrackId
+}
+
+/// Deterministic, zero-warm-alloc animated token stream for speech-cleanup explainers: words
+/// settle in as natural prose while they are spoken, breathe apart into chips, a scan frames and
+/// tags them, rejected spans strike and dissolve, rewrites cross-slide, and the survivors close
+/// their gaps and merge into one balanced line of prose while their frames shed away.
+pub struct TokenStream {
+    pub scope_name: str
+    pub look: TokenLook
+    pub cues: StreamCues
+    pub scan: Option<ScanPass>
+    pub tokens: Vec<TokenEntry>
+    pub brackets: Vec<BracketEntry>
+    pub shed: TrackId
+    pub rows: u64
+}
+
+/// Pre-allocates every track and solves all three layouts so `draw` allocates nothing.
+pub fn TokenStream.build(
+    mut tl: Timeline,
+    scope_name: str,
+    look: TokenLook,
+    cues: StreamCues,
+    scan: Option<ScanPass>,
+    specs: [TokenSpec],
+    brackets: [BracketSpec],
+) -> TokenStream {
+    let n = specs.len
+    // Layout uses true (unmargined) advances so word spacing is exact; text boxes keep the
+    // verifier's safety margin and are centered on the glyph box.
+    let raw_gw: Vec<f32> = []
+    let clean_gw: Vec<f32> = []
+    let chip_pad: Vec<f32> = []
+    for i in 0..n {
+        let sp = specs[i]
+        let rw = sf_advance(sp.raw, 0, sp.raw.len, look.font_pt, look.face)
+        raw_gw.push(rw)
+        clean_gw.push(match sp.clean {
+            Option.Some(c) => sf_advance(c, 0, c.len, look.font_pt, look.face)
+            Option.None => rw
+        })
+        chip_pad.push(std.num.max<f32>(look.pad_x, (look.min_w - rw) * 0.5))
+    }
+
+    // Raw rows: greedy over chip widths (honoring `line_break`). Spoken prose sits on the very
+    // same rows, so opening into chips only ever moves a word sideways. Both layouts are flush
+    // left inside a block centered on their widest row.
+    let chip_x: Vec<f32> = []
+    let prose_x: Vec<f32> = []
+    let row_of: Vec<u64> = []
+    let cur_row: u64 = 0
+    let x: f32 = 0.0
+    let px: f32 = 0.0
+    let widest_chip: f32 = 0.0
+    let widest_prose: f32 = 0.0
+    for i in 0..n {
+        let fw = raw_gw[i] + chip_pad[i] * 2.0
+        if x > 0.0 && (specs[i].line_break || x + fw > look.max_w) {
+            widest_chip = std.num.max<f32>(widest_chip, x - look.gap)
+            widest_prose = std.num.max<f32>(widest_prose, px - look.prose_gap)
+            cur_row += 1
+            x = 0.0
+            px = 0.0
+        }
+        chip_x.push(x)
+        prose_x.push(px)
+        row_of.push(cur_row)
+        x = x + fw + look.gap
+        px = px + raw_gw[i] + look.prose_gap
+    }
+    if x > 0.0 {
+        widest_chip = std.num.max<f32>(widest_chip, x - look.gap)
+        widest_prose = std.num.max<f32>(widest_prose, px - look.prose_gap)
+    }
+    let rows = cur_row + 1
+    let chip_left_x = ui.nonneg_f32(look.max_w - widest_chip) * 0.5
+    let fitted: Option<ScanPass> = match scan {
+        Option.Some(s) =>
+            if s.fit { .Some(ScanPass { x0: chip_left_x - s.x0, x1: chip_left_x + widest_chip + s.x1, fit: false, ..s }) } else { .Some(s) }
+        Option.None => .None
+    }
+    let pitch = look.pitch()
+    let prose_pitch = look.font_pt * look.prose_lead
+    let prose_top = (rows - 1).to_f32() * (pitch - prose_pitch) * 0.5
+    let chip_left = ui.nonneg_f32(look.max_w - widest_chip) * 0.5
+    let prose_left = ui.nonneg_f32(look.max_w - widest_prose) * 0.5
+
+    // Polished prose: kept tokens at their clean widths, word-spaced, wrapped and centered.
+    let fin_x: Vec<f32> = []
+    let fin_line: Vec<u64> = []
+    let line_w: Vec<f32> = []
+    let cur_line: u64 = 0
+    let fx: f32 = 0.0
+    for i in 0..n {
+        if specs[i].tag.rejected() {
+            fin_x.push(0.0)
+            fin_line.push(0)
+        } else {
+            let gw = clean_gw[i]
+            if fx > 0.0 && fx + gw > look.max_w {
+                line_w.push(fx - look.prose_gap)
+                cur_line += 1
+                fx = 0.0
+            }
+            fin_x.push(fx)
+            fin_line.push(cur_line)
+            fx = fx + gw + look.prose_gap
+        }
+    }
+    line_w.push(if fx > 0.0 { fx - look.prose_gap } else { 0.0 })
+    let lines = cur_line + 1
+    let fin_top = (rows.to_f32() - lines.to_f32()) * pitch * 0.5
+
+    let shed = tl.track("$scope_name.shed", 0.0)
+    let shed_at = if cues.reflow_ns > cues.shed_lead_ns { cues.reflow_ns - cues.shed_lead_ns } else { 0 }
+    let _ = tl.ease(shed, shed_at, cues.shed_dur_ns, 1.0, Ease.Smoothstep)
+    let open_sp = ui.motion.Spring { duration: look.open_s, bounce: look.open_bounce }
+    let glide_sp = ui.motion.Spring { duration: cues.glide_s, bounce: look.glide_bounce }
+    let settle_sp = ui.motion.Spring { duration: cues.settle_s, bounce: 0.0 }
+    let open_init: f32 = match cues.open_ns {
+        Option.Some(_) => 0.0
+        Option.None => 1.0
+    }
+
+    let entries: Vec<TokenEntry> = []
+    let kept_ix: u64 = 0
+    for i in 0..n {
+        let sp = specs[i]
+        let prefix = "$scope_name.${sp.key}"
+        let enter = tl.track("$prefix.enter", 0.0)
+        let open = tl.track("$prefix.open", open_init)
+        let frame = tl.track("$prefix.frame", 0.0)
+        let tag_pop = tl.track("$prefix.tag", 0.0)
+        let strike = tl.track("$prefix.strike", 0.0)
+        let gone = tl.track("$prefix.gone", 0.0)
+        let rewrite = tl.track("$prefix.rewrite", 0.0)
+        let glide = tl.track("$prefix.glide", 0.0)
+        let settle = tl.track("$prefix.settle", 0.0)
+
+        let r = row_of[i]
+        let rx = chip_left + chip_x[i]
+        let center_x = rx + chip_pad[i] + raw_gw[i] * 0.5
+
+        let rise_sp = if look.rise_s > 0.0 {
+            ui.motion.Spring { duration: look.rise_s, bounce: look.rise_bounce }
+        } else {
+            ui.motion.SETTLE.enter
+        }
+        let _ = tl.spring(enter, sp.appear_ns, 1.0, rise_sp, ms(300))
+
+        if cues.open_ns is .Some(to) {
+            let _ = tl.spring(open, to, 1.0, open_sp, ms(560))
+        }
+
+        let frame_at: Option<u64> = match fitted {
+            Option.Some(s) => .Some(s.fwd_cross(center_x))
+            Option.None => sp.frame_ns
+        }
+        if frame_at is .Some(tf) {
+            let _ = tl.ease(frame, tf, ms(260), 1.0, Ease.CubicOut)
+        }
+
+        let tagged = !(sp.tag is TagKind.Keep)
+        let tag_at: Option<u64> = if !tagged {
+            .None
+        } else {
+            match fitted {
+                Option.Some(s) => .Some(s.back_cross(center_x))
+                Option.None => sp.tag_ns
+            }
+        }
+        if tag_at is .Some(tt) {
+            let _ = tl.spring(tag_pop, tt, 1.0, ui.motion.SNAP.enter, ms(250))
+            if sp.tag.rejected() {
+                let _ = tl.ease(strike, tt + cues.strike_delay_ns, ms(300), 1.0, Ease.CubicInOut)
+            }
+        }
+
+        if sp.collapse_ns is .Some(tc) {
+            if sp.tag.rejected() {
+                let _ = tl.ease(gone, tc, ms(300), 1.0, Ease.Smoothstep)
+            } else if sp.tag is TagKind.Rewrite {
+                let _ = tl.ease(rewrite, tc, ms(420), 1.0, Ease.Linear)
+            }
+        }
+
+        if !sp.tag.rejected() {
+            let at = cues.reflow_ns + cues.stagger_ns * kept_ix
+            let _ = tl.spring(glide, at, 1.0, glide_sp, ms(700))
+            let _ = tl.spring(settle, at + cues.settle_delay_ns, 1.0, settle_sp, ms(700))
+            kept_ix += 1
+        }
+
+        let ln = fin_line[i]
+        let fin_gx = fin_x[i] + (look.max_w - line_w[ln]) * 0.5
+        entries.push(TokenEntry {
+            key: sp.key.clone()
+            raw_key: "${sp.key}_raw"
+            clean_key: "${sp.key}_clean"
+            badge_key: "${sp.key}_badge"
+            raw: sp.raw.clone()
+            clean: match sp.clean { Option.Some(c) => .Some(c.clone()), Option.None => .None }
+            badge: sp.badge.clone()
+            tag: sp.tag
+            span: sp.span
+            appear_ns: sp.appear_ns
+            frame_at
+            tag_at
+            enter
+            open
+            frame
+            tag_pop
+            strike
+            gone
+            rewrite
+            glide
+            settle
+            raw_x: rx
+            raw_y: look.head_pt + r.to_f32() * pitch
+            row: r
+            chip_pad: chip_pad[i]
+            prose_gx: prose_left + prose_x[i]
+            prose_y: look.head_pt + prose_top + r.to_f32() * prose_pitch
+            raw_gw: raw_gw[i]
+            clean_gw: clean_gw[i]
+            raw_bw: text_w(sp.raw, look.font_pt, look.face) + 2.0
+            clean_bw: match sp.clean { Option.Some(c) => text_w(c, look.font_pt, look.face) + 2.0, Option.None => text_w(
+                sp.raw, look.font_pt, look.face,
+            ) + 2.0 }
+            fin_gx
+            fin_y: look.head_pt + fin_top + ln.to_f32() * pitch + look.prose_dy
+        })
+    }
+
+    let br: Vec<BracketEntry> = []
+    for bi in 0..brackets.len {
+        let b = brackets[bi]
+        let draw = tl.track("$scope_name.bracket$bi", 0.0)
+        let _ = tl.ease(draw, b.draw_ns, b.dur_ns, 1.0, Ease.CubicInOut)
+        br.push(BracketEntry { span: b.span, kind: b.kind, draw })
+    }
+
+    TokenStream {
+        scope_name: scope_name.clone(), look: look.clone(), cues: cues.clone(), scan: fitted, tokens: entries, brackets: br,
+        shed, rows,
+    }
+}
+
+test "bloodshot.kit: TokenStream.build handles empty specs, wrapping, min_w, scan fit, and tags" {
+    assert !TagKind.Keep.rejected() && !TagKind.Rewrite.rejected()
+    assert TagKind.Filler.rejected() && TagKind.RepairCut.rejected() && TagKind.Cue.rejected()
+
+    let look = TokenLook {
+        font_pt: 20.0, face: ui.FACE_REGULAR, max_w: 220.0, pad_x: 8.0, min_w: 44.0, gap: 6.0, prose_gap: 6.0, rise_s: 0.25,
+    }
+    assert (look.pitch() - (18.0 + 40.0 + 16.0 + 8.0)).abs() < 0.001
+    assert (look.line_h() - 20.0 * 1.2307693).abs() < 0.001
+    let c0 = ui.Color.srgb(10u8, 20u8, 30u8, 1.0)
+    let c1 = ui.Color.srgb(40u8, 50u8, 60u8, 1.0)
+    let c2 = ui.Color.srgb(70u8, 80u8, 90u8, 1.0)
+    let c3 = ui.Color.srgb(100u8, 110u8, 120u8, 1.0)
+    let c4 = ui.Color.srgb(130u8, 140u8, 150u8, 1.0)
+    let inks = TokenInks { text: c0, fresh: c0, prose: c0, frame: c0, filler: c1, repair: c2, cue: c3, rewrite: c4 }
+    assert inks.for_tag(TagKind.Keep).r == c0.r && inks.for_tag(TagKind.Filler).r == c1.r
+    assert inks.for_tag(TagKind.RepairCut).r == c2.r && inks.for_tag(TagKind.Cue).r == c3.r && inks.for_tag(TagKind.Rewrite).r == c4.r
+
+    // Empty stream stays on 1 row, clamps shed_lead_ns > reflow_ns to 0, and fits scan to center.
+    let tl0 = Timeline.new()
+    let fit_scan = ScanPass { fwd_ns: ms(200), fwd_dur_ns: ms(400), back_ns: ms(800), back_dur_ns: ms(400), x0: 12.0, x1: 18.0, fit: true }
+    let empty = TokenStream.build(
+        mut tl0, "empty", look,
+        StreamCues { reflow_ns: ms(100), shed_lead_ns: ms(500) },
+        .Some(fit_scan), [], [],
+    )
+    assert empty.rows == 1 && empty.tokens.len() == 0 && empty.brackets.len() == 0
+    if empty.scan is .Some(fs) {
+        assert !fs.fit && (fs.x0 - (110.0 - 12.0)).abs() < 0.01 && (fs.x1 - (110.0 + 18.0)).abs() < 0.01
+    } else { assert false }
+    let ctl0 = try { tl0.compile()? } catch { _ => { assert false; return } }
+    assert ctl0.at(empty.shed, ms(210)) > 0.1
+
+    // Full stream: leading line_break ignored, explicit line_break honored, min_w widens short chip.
+    let tl = Timeline.new()
+    let specs: [TokenSpec; 5] = [
+        TokenSpec { key: "k0", raw: "hi", appear_ns: ms(100), line_break: true }
+        TokenSpec { key: "k1", raw: "um", tag: TagKind.Filler, appear_ns: ms(200), collapse_ns: .Some(ms(1400)), span: 1u8 }
+        TokenSpec { key: "k2", raw: "wait", tag: TagKind.RepairCut, appear_ns: ms(300), collapse_ns: .Some(ms(1450)), span: 1u8 }
+        TokenSpec { key: "k3", raw: "actually", tag: TagKind.Cue, appear_ns: ms(400), collapse_ns: .Some(ms(1500)), line_break: true }
+        TokenSpec { key: "k4", raw: "there", clean: .Some("world"), tag: TagKind.Rewrite, appear_ns: ms(500), collapse_ns: .Some(ms(1550)) }
+    ]
+    let brackets: [BracketSpec; 1] = [BracketSpec { span: 1u8, kind: TagKind.RepairCut, draw_ns: ms(1000), dur_ns: ms(300) }]
+    let ts = TokenStream.build(
+        mut tl, "main", look,
+        StreamCues { open_ns: .Some(ms(600)), reflow_ns: ms(1800) },
+        .Some(fit_scan), specs, brackets,
+    )
+    assert ts.tokens.len() == 5 && ts.brackets.len() == 1 && ts.rows >= 2
+    assert ts.tokens[0].row == 0 && ts.tokens[3].row > ts.tokens[2].row
+    assert ts.tokens[0].raw_gw + ts.tokens[0].chip_pad * 2.0 >= look.min_w - 0.01
+    assert ts.tokens[3].chip_pad == look.pad_x
+    assert ts.tokens[0].frame_at is .Some(_) && ts.tokens[0].tag_at is .None
+    assert ts.tokens[1].frame_at is .Some(f1) && ts.tokens[2].frame_at is .Some(f2) && f2 > f1
+    assert ts.tokens[1].tag_at is .Some(t1) && ts.tokens[2].tag_at is .Some(t2) && t2 < t1
+
+    let ctl = try { tl.compile()? } catch { _ => { assert false; return } }
+    assert ctl.at(ts.tokens[0].open, 0) == 0.0 && ctl.at(ts.tokens[0].open, ms(2500)) > 0.99
+    assert ctl.at(ts.tokens[1].gone, ms(2000)) > 0.99 && ctl.at(ts.tokens[1].strike, ms(2000)) > 0.99
+    assert ctl.at(ts.tokens[4].rewrite, ms(2500)) > 0.99 && ctl.at(ts.tokens[0].gone, ms(2500)) == 0.0
+    assert ctl.at(ts.tokens[0].glide, ms(1810)) > 0.0 && ctl.at(ts.tokens[4].glide, ms(1810)) == 0.0
+    assert ctl.at(ts.brackets[0].draw, ms(900)) == 0.0 && ctl.at(ts.brackets[0].draw, ms(1400)) > 0.99
+    assert ts.tokens[4].fin_gx > ts.tokens[0].fin_gx
+    assert (ts.tokens[4].fin_gx - (ts.tokens[0].fin_gx + ts.tokens[0].clean_gw) - look.prose_gap).abs() < 0.01
+
+    // Explicit timings (scan = .None), open_ns = .None starts open at 1.0, and degenerate ScanPass.
+    let tl2 = Timeline.new()
+    let explicit: [TokenSpec; 1] = [
+        TokenSpec { key: "e0", raw: "solo", tag: TagKind.Rewrite, appear_ns: 0, frame_ns: .Some(ms(120)), tag_ns: .Some(ms(340)) }
+    ]
+    let ts2 = TokenStream.build(mut tl2, "exp", TokenLook {}, StreamCues { reflow_ns: ms(800) }, .None, explicit, [])
+    assert ts2.tokens[0].frame_at is .Some(ef) && ef == ms(120)
+    assert ts2.tokens[0].tag_at is .Some(et) && et == ms(340)
+    let ctl2 = try { tl2.compile()? } catch { _ => { assert false; return } }
+    assert ctl2.at(ts2.tokens[0].open, 0) == 1.0
+
+    let sp = ScanPass { fwd_ns: ms(100), fwd_dur_ns: ms(200), back_ns: ms(500), back_dur_ns: ms(200), x0: 10.0, x1: 110.0 }
+    assert sp.beam(ms(50)) is .None && sp.beam(ms(400)) is .None && sp.beam(ms(800)) is .None
+    assert sp.beam(ms(200)) is .Some(bf) && bf.forward && (bf.x - 60.0).abs() < 0.5
+    assert sp.beam(ms(600)) is .Some(bb) && !bb.forward && (bb.x - 60.0).abs() < 0.5
+    let deg = ScanPass { fwd_ns: ms(100), fwd_dur_ns: ms(100), back_ns: ms(300), back_dur_ns: ms(100), x0: 50.0, x1: 50.0 }
+    assert deg.fwd_cross(50.0) >= ms(100) && deg.fwd_cross(50.0) <= ms(100) + 10
+    assert deg.back_cross(50.0) >= ms(300) && deg.back_cross(50.0) <= ms(300) + 10
+}

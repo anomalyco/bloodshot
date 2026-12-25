@@ -1,0 +1,591 @@
+/// Foreground holdout planning: sample guide colors from an opaque movie plate,
+/// fit an editable LUT plus luma key, and stage/preflight the new .cube.
+///
+/// Implements the `holdout` CLI planner
+/// (including occlude's matte slot and edit batch).
+namespace bloodshot
+
+priv const PROJ_HO_MAX_REGIONS: u64 = 64
+priv const PROJ_HO_MAX_FRAMES: u64 = 24
+priv const PROJ_HO_MAX_PIXELS: i64 = 2048
+
+priv struct ProjHoPendingItem { at: i64, label: str, field: str, box: PJson }
+priv struct ProjHoItem { label: str, field: str, offsets: Vec<i64> }
+priv struct ProjHoGroup { at: i64, items: Vec<ProjHoItem> }
+
+priv fn proj_ho_with_diag(code: str, field: str, message: str, report: PJson) -> ProjError {
+    let p = proj_problem(code, field, message)
+    proj_problem_with(move p, "diagnostics", pjson_clone(report))
+}
+
+priv fn proj_ho_find_clip(clips: [PJson], id: str) -> Option<PJson> {
+    for i in 0..clips.len() {
+        if (pjson_get_str(clips[i], "id") ?? "") == id { return .Some(pjson_clone(clips[i])) }
+    }
+    .None
+}
+
+priv fn proj_ho_clips(doc: PJson, media: [ProjMediaMetadata], plate: str, target: str) -> (PJson, PJson) fails { ProjError } {
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    let sources = Set.new<str>()
+    for i in 0..clips.len() {
+        if pjson_get(clips[i], "matte") is .Some(mv) && pjson_truthy(mv) {
+            if pjson_get_str(mv, "clip") is .Some(cname) { let _ = sources.insert(cname) }
+        }
+    }
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    let names: [str; 2] = [plate.clone(), target.clone()]
+    let fields: [str; 2] = ["plate", "target"]
+    for side in 0..2u64 {
+        let name = names[side].clone()
+        let field = fields[side].clone()
+        proj_identifier_str(name, field)?
+        let c_opt = proj_ho_find_clip(clips.view_of(), name)
+        proj_require(c_opt.is_some(), field, "unknown clip ${proj_ops_py_repr(name)}")?
+        let c = c_opt ?? PJson.Null
+        let src_id = pjson_get_str(c, "src") ?? ""
+        let .Some(mi) = proj_media_index(media, src_id) else {
+            fail proj_failed("missing media")
+        }
+        let src_video = media[mi].video
+        let c_video = pjson_truthy(pjson_get(c, "video") ?? PJson.Bool(true))
+        let c_opacity = pjson_truthy(pjson_get(c, "opacity") ?? PJson.Int(1))
+        let adj = proj_is_adjustment(media_obj, c)
+        let matte_on = pjson_truthy(pjson_get(c, "matte") ?? PJson.Null)
+        proj_require(c_video && src_video && c_opacity && !adj, field, "expected visible video or artwork")?
+        proj_require(!matte_on && !sources.contains(name), field, "unlink existing matte routes first")?
+    }
+    let p = proj_ho_find_clip(clips.view_of(), plate) ?? PJson.Null
+    let t = proj_ho_find_clip(clips.view_of(), target) ?? PJson.Null
+    proj_require((pjson_get_i64(p, "track") ?? 0) < (pjson_get_i64(t, "track") ?? 0),
+                 "target", "place the artwork above the plate")?
+    let p_at = pjson_get_i64(p, "at") ?? 0
+    let p_dur = pjson_get_i64(p, "duration") ?? 0
+    let t_at = pjson_get_i64(t, "at") ?? 0
+    let t_dur = pjson_get_i64(t, "duration") ?? 0
+    proj_require(p_at <= t_at && t_at + t_dur <= p_at + p_dur,
+                 "plate", "plate must cover the artwork's entire interval")?
+    let size = proj_ho_doc_size(doc)
+    let w = size[0]
+    let h = size[1]
+    proj_require(w * h <= 4096i64 * 2160i64, "size", "expected at most 4096 x 2160 total pixels")?
+    proj_require(!proj_uses_shutter(doc) && !pjson_has(doc, "optical_glow"), "plate",
+                 "use a single-exposure Metal project")?
+    let p_src = pjson_get_str(p, "src") ?? ""
+    let .Some(pmi) = proj_media_index(media, p_src) else { fail proj_failed("missing media") }
+    let pinfo = proj_media_clone(media[pmi])
+    let pspeed = proj_scalar_speed(pjson_get(p, "speed") ?? PJson.Str("1"), "plate.speed")?
+    let codec = pjson_get_str(pinfo.json, "video_codec") ?? ""
+    let path_ok = pjson_has(pinfo.json, "path") && !pinfo.still
+        && !pjson_truthy(pjson_get(pinfo.json, "alpha_capable") ?? PJson.Null)
+        && codec != "exr" && !pjson_has(p, "ramp") && rat_eq(pspeed, rat_one())
+    proj_require(path_ok, "plate", "expected an opaque 1x movie")?
+    let disp = proj_display_size(pinfo.width, pinfo.height, pinfo.rotation)
+    let sw = disp.0
+    let sh = disp.1
+    let expect_rect = PJson.Arr([PJson.Int(0), PJson.Int(0), PJson.Int(w), PJson.Int(h)])
+    let rect_v = pjson_get(p, "rect") ?? pjson_clone(expect_rect)
+    let fit_s = pjson_get_str(p, "fit") ?? "contain"
+    let aspect_ok = sw * h == sh * w || fit_s == "cover" || fit_s == "stretch"
+    let no_xform = !pjson_truthy(pjson_get(p, "parent") ?? PJson.Null)
+        && !pjson_truthy(pjson_get(p, "pin") ?? PJson.Null)
+        && !pjson_truthy(pjson_get(p, "transform") ?? PJson.Null)
+        && !pjson_truthy(pjson_get(p, "matte_visible") ?? PJson.Null)
+    let opacity_ok = (pjson_as_f64(pjson_get(p, "opacity") ?? PJson.Int(1)) ?? -1.0) == 1.0
+    let blend_ok = pjson_str_eq(pjson_get(p, "blend") ?? PJson.Str("normal"), "normal")
+    proj_require(pinfo.rotation % 90 == 0 && pjson_eq_py(rect_v, expect_rect)
+                 && aspect_ok && !proj_keyed_fit(p) && no_xform && opacity_ok && blend_ok,
+                 "plate", "use an untransformed, opaque full-canvas plate")?
+    if pjson_get(p, "effects") is .Some(fx_v) {
+        if fx_v is .Arr(fxs) {
+            for j in 0..fxs.len() {
+                let ft = pjson_get_str(fxs[j], "type") ?? ""
+                let ok = ft == "grade" || ft == "hsl_secondary" || ft == "lut" || ft == "invert"
+                    || ft == "glow" || ft == "blur" || ft == "directional_blur" || ft == "film_grain"
+                    || ft == "frame"
+                proj_require(ok, "plate.effects", "unsupported plate effect: $ft")?
+            }
+        }
+    }
+    (p, t)
+}
+
+priv fn proj_ho_pixels(box: PJson, w: i64, h: i64, field: str,
+    mut claimed: Vec<Vec<(i64, i64)>>, foreground: bool) -> Vec<i64> fails { ProjError } {
+    let spans: Vec<(i64, i64, i64)> = []
+    if pjson_has(box, "rect") {
+        let (x, y, width, height) = proj_region(pjson_get(box, "rect") ?? PJson.Null, w, h, "$field.rect")?
+        let row = y
+        while row < y + height {
+            spans.push((row, x, x + width))
+            row += 1i64
+        }
+    } else {
+        let poly = proj_ho_polygon(pjson_get(box, "polygon") ?? PJson.Null, w, h, "$field.polygon")?
+        for i in 0..poly.len() { spans.push(poly[i]) }
+    }
+    let runs: Vec<(i64, i64)> = []
+    let area: i64 = 0i64
+    for si in 0..spans.len() {
+        let row = spans[si].0
+        let start = spans[si].1
+        let end = spans[si].2
+        let ri = row.to_u64()
+        if foreground {
+            claimed[ri].push((start, end))
+        } else {
+            for k in 0..claimed[ri].len() {
+                let cs = claimed[ri][k].0
+                let ce = claimed[ri][k].1
+                proj_require(!(start < ce && cs < end), field,
+                    "overlapping foreground and background labels")?
+            }
+        }
+        runs.push((area, row * w + start))
+        area += end - start
+    }
+    proj_require(area >= 16i64, field, "label at least 16 pixel centres")?
+    let count = std.num.min<i64>(area, PROJ_HO_MAX_PIXELS)
+    let pixels: Vec<i64> = Vec.with_capacity<i64>(count.to_u64())
+    let j = 0u64
+    let i = 0i64
+    while i < count {
+        let prod = i.to_f64() * 0.61803398875
+        let frac = prod - std.f64.floor(prod)
+        let val = ((i.to_f64() + frac) * area.to_f64()) / count.to_f64()
+        let rank = std.f64.floor(val).to_i64()
+        while j + 1u64 < runs.len() && runs[j + 1u64].0 <= rank { j += 1u64 }
+        let before = runs[j].0
+        let start = runs[j].1
+        pixels.push(4i64 * (start + rank - before))
+        i += 1i64
+    }
+    pixels
+}
+
+priv fn proj_ho_regions(samples: PJson, w: i64, h: i64, plate: PJson) -> Vec<ProjHoGroup> fails { ProjError } {
+    proj_fields(samples, "samples", ["foreground", "background"], ["effects"])?
+    let fg_v = pjson_get(samples, "foreground") ?? PJson.Null
+    let bg_v = pjson_get(samples, "background") ?? PJson.Null
+    proj_require(pjson_is_arr(fg_v) && pjson_arr_len(fg_v) > 0u64,
+                 "samples.foreground", "expected a nonempty array")?
+    proj_require(pjson_is_arr(bg_v) && pjson_arr_len(bg_v) > 0u64,
+                 "samples.background", "expected a nonempty array")?
+    proj_require(pjson_arr_len(fg_v) + pjson_arr_len(bg_v) <= PROJ_HO_MAX_REGIONS,
+                 "samples", "at most 64 regions")?
+    let plate_at = pjson_get_i64(plate, "at") ?? 0
+    let plate_end = plate_at + (pjson_get_i64(plate, "duration") ?? 0) - 1i64
+    let classes: [str; 2] = ["foreground", "background"]
+    let all: Vec<ProjHoPendingItem> = []
+    let distinct = Set.new<i64>()
+    for ci in 0..2u64 {
+        let label = classes[ci]
+        let items = pjson_arr_items(pjson_get(samples, label) ?? PJson.Null)
+        for ii in 0..items.len() {
+            let field = "samples.$label[$ii]"
+            let box = items[ii]
+            proj_fields(box, field, ["at"], ["rect", "polygon"])?
+            let has_rect = pjson_has(box, "rect")
+            let has_poly = pjson_has(box, "polygon")
+            proj_require(has_rect != has_poly, field, "provide exactly one rect or polygon")?
+            let at = proj_integer(pjson_get(box, "at") ?? PJson.Null, "$field.at",
+                plate_at, plate_end)?
+            let _ = distinct.insert(at)
+            all.push(ProjHoPendingItem {
+                at: at,
+                label: label.clone(),
+                field: field.clone(),
+                box: pjson_clone(box),
+            })
+        }
+    }
+    proj_require(distinct.len() <= PROJ_HO_MAX_FRAMES, "samples",
+                 "at most 24 distinct project frames")?
+    let order: Vec<u64> = Vec.with_capacity<u64>(all.len())
+    for i in 0..all.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let aa = all[a].at
+        let ab = all[b].at
+        if aa < ab { Ordering.Less } else if aa > ab { Ordering.Greater }
+        else if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let groups: Vec<ProjHoGroup> = []
+    let oi = 0u64
+    while oi < order.len() {
+        let at = all[order[oi]].at
+        let items_group: Vec<ProjHoItem> = []
+        let claimed: Vec<Vec<(i64, i64)>> = []
+        let rr = 0i64
+        while rr < h {
+            let row_list: Vec<(i64, i64)> = []
+            claimed.push(move row_list)
+            rr += 1i64
+        }
+        while oi < order.len() && all[order[oi]].at == at {
+            let idx = order[oi]
+            let label = all[idx].label.clone()
+            let field = all[idx].field.clone()
+            let box = pjson_clone(all[idx].box)
+            let offsets = proj_ho_pixels(box, w, h, field, mut claimed,
+                label == "foreground")?
+            items_group.push(ProjHoItem { label: move label, field: move field, offsets: move offsets })
+            oi += 1u64
+        }
+        groups.push(ProjHoGroup { at: at, items: move items_group })
+    }
+    groups
+}
+
+priv fn proj_ho_matte_slot(doc: PJson, t: PJson) -> (str, i64) fails { ProjError } {
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    let used = Set.new<str>()
+    let tracks = Set.new<i64>()
+    let max_track: i64 = -1i64
+    for i in 0..clips.len() {
+        let cid = pjson_get_str(clips[i], "id") ?? ""
+        let _ = used.insert(cid)
+        let tr = pjson_get_i64(clips[i], "track") ?? 0
+        let _ = tracks.insert(tr)
+        if tr > max_track { max_track = tr }
+    }
+    let tid = pjson_get_str(t, "id") ?? ""
+    let name = "${proj_ho_prefix(tid, 120u64)}_holdout"
+    proj_require(!used.contains(name.clone()), "target",
+                 "matte clip ID ${proj_ops_py_repr(name)} already exists")?
+    let track = max_track + 1i64
+    if track > 65535i64 {
+        let found = false
+        let picked = 0i64
+        let k = 0i64
+        while k < 65536i64 {
+            if !tracks.contains(k) { picked = k; found = true; break }
+            k += 1i64
+        }
+        proj_require(found, "clips", "need an unused track for the matte")?
+        return (name, picked)
+    }
+    (name, track)
+}
+
+priv fn proj_ho_edits(doc: PJson, p: PJson, t: PJson, path: str, controls: PJson)
+    -> (PJson, str, str) fails { ProjError } {
+    let ext = proj_ascii_lower(proj_ho_splitext_ext(path))
+    proj_require(!proj_str_has_nul(path) && ext == ".cube", "lut_path",
+                 "expected a .cube file path")?
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    let med_entries = pjson_obj_entries(media_obj)
+    let used_paths = Set.new<str>()
+    for i in 0..med_entries.len() {
+        if med_entries[i].value is .Str(vs) {
+            let _ = used_paths.insert(proj_tr_normpath(vs))
+        }
+    }
+    proj_require(!used_paths.contains(proj_tr_normpath(path)),
+                 "lut_path", "use a new LUT path")?
+    let (name, track) = proj_ho_matte_slot(pjson_clone(doc), t)?
+    let tid = pjson_get_str(t, "id") ?? ""
+    let lut = "${proj_ho_prefix(tid, 116u64)}_holdout_lut"
+    proj_require(!pjson_has(media_obj, lut), "media",
+                 "media ID ${proj_ops_py_repr(lut)} already exists")?
+    proj_require(pjson_is_arr(controls) && pjson_arr_len(controls) <= 14u64,
+                 "samples.effects", "expected at most 14 mask or matte_cleanup effects")?
+    let ctl_items = pjson_arr_items(controls)
+    for i in 0..ctl_items.len() {
+        let fx = ctl_items[i]
+        let ftype = pjson_get_str(fx, "type") ?? ""
+        proj_require(pjson_is_obj(fx) && (ftype == "mask" || ftype == "matte_cleanup"),
+                     "samples.effects[$i]", "expected mask or matte_cleanup")?
+    }
+    let _ = proj_validate_effects(pjson_clone(controls), "samples.effects", .None)?
+    let effects_list: Vec<PJson> = []
+    let lut_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut lut_e, "type", PJson.Str("lut"))
+    pjson_obj_push(mut lut_e, "src", PJson.Str(lut.clone()))
+    pjson_obj_push(mut lut_e, "space", PJson.Str("srgb"))
+    effects_list.push(PJson.Obj(move lut_e))
+    let lk_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut lk_e, "type", PJson.Str("luma_key"))
+    pjson_obj_push(mut lk_e, "level", PJson.Int(0))
+    pjson_obj_push(mut lk_e, "tolerance", PJson.Float(PROJ_HO_FLOOR))
+    pjson_obj_push(mut lk_e, "feather", PJson.Float(PROJ_HO_WIDTH))
+    effects_list.push(PJson.Obj(move lk_e))
+    for i in 0..ctl_items.len() { effects_list.push(pjson_clone(ctl_items[i])) }
+    let fields_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut fields_e, "effects", PJson.Arr(move effects_list))
+    pjson_obj_push(mut fields_e, "audio", PJson.Bool(false))
+    if !pjson_has(p, "ramp") {
+        let fade_keys = ["fade_in", "fade_out", "gain_db"]
+        for i in 0..fade_keys.len() {
+            let k = fade_keys[i]
+            if pjson_has(p, k) { pjson_obj_push(mut fields_e, k, PJson.Int(0)) }
+        }
+    }
+    let batch: Vec<PJson> = []
+    let guard_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut guard_e, "op", PJson.Str("guard"))
+    pjson_obj_push(mut guard_e, "revision", PJson.Str(proj_revision(pjson_clone(doc))?))
+    batch.push(PJson.Obj(move guard_e))
+    let media_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut media_e, "op", PJson.Str("media"))
+    pjson_obj_push(mut media_e, "id", PJson.Str(lut.clone()))
+    pjson_obj_push(mut media_e, "path", PJson.Str(path.clone()))
+    batch.push(PJson.Obj(move media_e))
+    let dup_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut dup_e, "op", PJson.Str("duplicate"))
+    pjson_obj_push(mut dup_e, "id", pjson_get(p, "id") ?? PJson.Null)
+    pjson_obj_push(mut dup_e, "new_id", PJson.Str(name.clone()))
+    pjson_obj_push(mut dup_e, "at", pjson_get(p, "at") ?? PJson.Null)
+    pjson_obj_push(mut dup_e, "track", PJson.Int(track))
+    batch.push(PJson.Obj(move dup_e))
+    let t_at = pjson_get_i64(t, "at") ?? 0
+    let t_dur = pjson_get_i64(t, "duration") ?? 0
+    let trim_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut trim_e, "op", PJson.Str("trim"))
+    pjson_obj_push(mut trim_e, "id", PJson.Str(name.clone()))
+    pjson_obj_push(mut trim_e, "start", PJson.Int(t_at))
+    pjson_obj_push(mut trim_e, "end", PJson.Int(t_at + t_dur))
+    batch.push(PJson.Obj(move trim_e))
+    let set1_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut set1_e, "op", PJson.Str("set"))
+    pjson_obj_push(mut set1_e, "id", PJson.Str(name.clone()))
+    pjson_obj_push(mut set1_e, "fields", PJson.Obj(move fields_e))
+    batch.push(PJson.Obj(move set1_e))
+    let matte_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut matte_e, "clip", PJson.Str(name.clone()))
+    pjson_obj_push(mut matte_e, "mode", PJson.Str("alpha"))
+    pjson_obj_push(mut matte_e, "invert", PJson.Bool(true))
+    let set2_fields: Vec<PJsonEntry> = []
+    pjson_obj_push(mut set2_fields, "matte", PJson.Obj(move matte_e))
+    let set2_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut set2_e, "op", PJson.Str("set"))
+    pjson_obj_push(mut set2_e, "id", pjson_get(t, "id") ?? PJson.Null)
+    pjson_obj_push(mut set2_e, "fields", PJson.Obj(move set2_fields))
+    batch.push(PJson.Obj(move set2_e))
+    let batch_v = PJson.Arr(move batch)
+    let _ = try {
+        proj_ops_apply(pjson_clone(doc), pjson_clone(batch_v), false)?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail proj_problem("invalid", "target", message)
+        }
+    }
+    (batch_v, name, lut)
+}
+
+priv fn proj_ho_read(doc: PJson, media: [ProjMediaMetadata], pins: Map<str, PJson>, plate: PJson,
+    groups: [ProjHoGroup], report: PJson) -> Vec<ProjHoPatch>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host } fails { ProjError } {
+    let size = proj_ho_doc_size(doc)
+    let w = size[0]
+    let h = size[1]
+    let max_edge = if w > h { w } else { h }
+    let src_id = pjson_get_str(plate, "src") ?? ""
+    let doc_media = pjson_get(doc, "media") ?? PJson.Null
+    let media_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut media_e, src_id.clone(), pjson_get(doc_media, src_id) ?? PJson.Null)
+    let clip1 = pjson_with_field(pjson_clone(plate), "effects", PJson.Arr([]))
+    let scene_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut scene_e, "version", pjson_get(doc, "version") ?? PJson.Null)
+    pjson_obj_push(mut scene_e, "size", pjson_get(doc, "size") ?? PJson.Null)
+    pjson_obj_push(mut scene_e, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    pjson_obj_push(mut scene_e, "clips", PJson.Arr([move clip1]))
+    pjson_obj_push(mut scene_e, "media", PJson.Obj(move media_e))
+    let scene = PJson.Obj(move scene_e)
+    let rev = proj_revision(pjson_clone(scene))?
+    let player = proj_pv_open(w, h, max_edge, true, .None, "metal")?
+    let no_children: [ProjChildComp] = []
+    let use_pins = proj_clone_pins(pins)
+    let built = try {
+        let patches: Vec<ProjHoPatch> = []
+        for gi in 0..groups.len() {
+            let at = groups[gi].at
+            let raw_path = proj_pv_scaled_raw(mut player, pjson_clone(scene), media, no_children,
+                use_pins, rev, at, w, h, .None)?
+            let raw = try {
+                std.sys.Fs.read(raw_path)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail proj_ho_with_diag("occlusion_failed", "plate",
+                    proj_ho_io_message(kind, raw_path), report)
+            }
+            if raw.len() != (w * h * 4i64).to_u64() {
+                fail proj_ho_with_diag("occlusion_abstained", "plate",
+                    "expected an opaque plate at every sample", report)
+            }
+            let npix = (w * h).to_u64()
+            let k = 0u64
+            while k < npix {
+                if raw[k * 4u64 + 3u64] != 255u8 {
+                    fail proj_ho_with_diag("occlusion_abstained", "plate",
+                        "expected an opaque plate at every sample", report)
+                }
+                k += 1u64
+            }
+            let count = groups[gi].items.len()
+            for ii in 0..count {
+                let off_count = groups[gi].items[ii].offsets.len()
+                let colors: Vec<ProjHoRgb> = Vec.with_capacity<ProjHoRgb>(off_count)
+                for oi in 0..off_count {
+                    let off = groups[gi].items[ii].offsets[oi].to_u64()
+                    colors.push(ProjHoRgb { r: raw[off + 2u64], g: raw[off + 1u64], b: raw[off] })
+                }
+                patches.push(ProjHoPatch {
+                    label: groups[gi].items[ii].label.clone(),
+                    field: groups[gi].items[ii].field.clone(),
+                    at: at,
+                    colors: move colors,
+                })
+            }
+        }
+        patches
+    } catch {
+        ProjError { code, field, message, extra } => {
+            proj_pv_close(mut player)
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    proj_pv_close(mut player)
+    built
+}
+
+priv fn proj_ho_plan(doc: PJson, media: [ProjMediaMetadata], pins: Map<str, PJson>,
+    plate: str, target: str, samples: PJson, lut_path: str) -> (PJson, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host } fails { ProjError } {
+    let (p, t) = proj_ho_clips(pjson_clone(doc), media, plate, target)?
+    let size = proj_ho_doc_size(doc)
+    let w = size[0]
+    let h = size[1]
+    let groups = proj_ho_regions(pjson_clone(samples), w, h, p)?
+    let controls = pjson_get(samples, "effects") ?? PJson.Arr([])
+    let (batch, name, lut) = proj_ho_edits(pjson_clone(doc), p, pjson_clone(t),
+        lut_path, controls)?
+    let report_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut report_e, "plate", PJson.Str(plate.clone()))
+    pjson_obj_push(mut report_e, "target", PJson.Str(target.clone()))
+    pjson_obj_push(mut report_e, "holdout", PJson.Str(name.clone()))
+    pjson_obj_push(mut report_e, "lut", PJson.Str(lut.clone()))
+    let frames_json: Vec<PJson> = Vec.with_capacity<PJson>(groups.len())
+    for i in 0..groups.len() { frames_json.push(PJson.Int(groups[i].at)) }
+    pjson_obj_push(mut report_e, "frames", PJson.Arr(move frames_json))
+    pjson_obj_push(mut report_e, "size", PJson.Arr([PJson.Int(w), PJson.Int(h)]))
+    pjson_obj_push(mut report_e, "lut_edge", PJson.Int(PROJ_HO_EDGE))
+    let report = PJson.Obj(move report_e)
+    let patches = proj_ho_read(pjson_clone(doc), media, pins, p, groups.view_of(),
+        pjson_clone(report))?
+    let (cube, updated) = proj_ho_fit(patches.view_of(), report)?
+    let plan_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut plan_e, "ops", move batch)
+    pjson_obj_push(mut plan_e, "diagnostics", move updated)
+    (PJson.Obj(move plan_e), cube)
+}
+
+/// `project holdout PROJECT --plate ID --target ID --samples JSON|FILE|- --lut PATH [--emit-ops] [--json]`
+priv fn proj_dispatch_holdout(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, Host, TextHost }
+    fails { ProjError } {
+    let project_arg: Option<str> = .None
+    let plate_arg: Option<str> = .None
+    let target_arg: Option<str> = .None
+    let samples_arg: Option<str> = .None
+    let lut_arg: Option<str> = .None
+    let emit_ops = false
+    let i = if args.len() > 0u64 && args[0] == "holdout" { 1u64 } else { 0u64 }
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { i += 1u64; continue }
+        else if a == "--emit-ops" { emit_ops = true }
+        else if a == "--plate" || a.starts_with("--plate=") {
+            plate_arg = .Some(proj_take_flag_val(args, mut i, "--plate")?)
+        } else if a == "--target" || a.starts_with("--target=") {
+            target_arg = .Some(proj_take_flag_val(args, mut i, "--target")?)
+        } else if a == "--samples" || a.starts_with("--samples=") {
+            samples_arg = .Some(proj_take_flag_val(args, mut i, "--samples")?)
+        } else if a == "--lut" || a.starts_with("--lut=") {
+            lut_arg = .Some(proj_take_flag_val(args, mut i, "--lut")?)
+        } else if a.starts_with("-") {
+            fail proj_delegate("holdout arg $a")
+        } else {
+            if project_arg.is_some() { fail proj_delegate("holdout unexpected $a") }
+            project_arg = .Some(a.clone())
+        }
+        i += 1u64
+    }
+    let .Some(project_s) = project_arg else { fail proj_delegate("holdout missing project") }
+    let .Some(plate) = plate_arg else { fail proj_delegate("holdout missing --plate") }
+    let .Some(target) = target_arg else { fail proj_delegate("holdout missing --target") }
+    let .Some(samples_arg_s) = samples_arg else { fail proj_delegate("holdout missing --samples") }
+    let .Some(lut_s) = lut_arg else { fail proj_delegate("holdout missing --lut") }
+    let path = std.sys.Fs.resolve(project_s) ?? project_s.clone()
+    let base = std.path.parent(path) ?? "."
+    let doc = proj_read_json_file(path)?
+    let val = proj_validate_doc(pjson_clone(doc), base, false)?
+    let pins = proj_clone_pins(val.pins)
+    let out = proj_output_path(lut_s)
+    proj_require(proj_ascii_lower(proj_sv_suffix(out)) == ".cube",
+                 "lut", "choose a new .cube file")?
+    let samples = PJson.Null
+    let sample_source: Option<str> = .None
+    if samples_arg_s == "-" {
+        let text = proj_read_stdin_text()?
+        samples = proj_parse_json(text)?
+    } else if proj_oa_lstrip(samples_arg_s).starts_with("{") {
+        samples = proj_parse_json(samples_arg_s)?
+    } else {
+        let source = std.sys.Fs.resolve(samples_arg_s) ?? proj_sv_abs(samples_arg_s)
+        sample_source = .Some(source.clone())
+        samples = proj_read_json_file(source)?
+    }
+    let inputs: Vec<str> = []
+    let seen = Set.new<str>()
+    let deps = proj_dependencies(val.media.view_of(), val.children.view_of())
+    for di in 0..deps.len() {
+        proj_sv_push_unique(mut inputs, mut seen, deps[di].clone())
+    }
+    let pkeys = pins.keys()
+    for pi in 0..pkeys.len() {
+        let pv = pins.lookup(pkeys[pi].clone()) ?? PJson.Null
+        if pjson_get_str(pv, "path") is .Some(pp) {
+            proj_sv_push_unique(mut inputs, mut seen, pp)
+        }
+    }
+    proj_sv_push_unique(mut inputs, mut seen, path)
+    if sample_source is .Some(sp) { proj_sv_push_unique(mut inputs, mut seen, sp) }
+    let stamps = proj_cr_signatures(inputs.view_of())
+    proj_cr_destination_check(out, false, inputs.view_of())?
+    let parent = proj_sv_parent(out)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot create output directory: $parent")
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("motion")
+    let dir = proj_sv_temp_dir(parent, pid, nonce)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let staged = std.path.join(dir, "output${proj_sv_suffix(out)}")
+    let rev0 = proj_revision(pjson_clone(doc))?
+    let out_resolved = std.sys.Fs.resolve(out) ?? out.clone()
+    let lut_path = proj_portable(out_resolved, path)
+    let (plan0, cube) = proj_ho_plan(pjson_clone(doc), val.media.view_of(), pins,
+        plate, target, samples, lut_path)?
+    let sha = proj_sha256_bytes(cube.view_of())
+    try { std.sys.Fs.write(staged, cube)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot write $staged")
+    }
+    let diag = pjson_get(plan0, "diagnostics") ?? PJson.Null
+    let lut_id = pjson_get_str(diag, "lut") ?? ""
+    let checked = proj_cr_check_artwork(pjson_clone(doc), path, pjson_clone(plan0),
+        .Some((lut_id, staged.clone())))?
+    proj_require(proj_cr_signatures_same(inputs.view_of(), stamps.view_of()),
+                 "plate", "input changed during holdout fitting")?
+    let lfd = proj_sv_lock(parent)?
+    defer std.sys.close_quiet(move lfd)
+    let fresh = proj_read_json_file(path)?
+    let _ = proj_check_base(fresh, rev0)?
+    proj_sv_publish(staged, out, false)?
+    if emit_ops {
+        return proj_json_encode(pjson_get(checked, "ops") ?? PJson.Arr([]))?
+    }
+    let entries = pjson_obj_entries(checked)
+    pjson_obj_push(mut entries, "lut", PJson.Str(out.clone()))
+    pjson_obj_push(mut entries, "sha256", PJson.Str(sha))
+    proj_json_encode(proj_wrap_ok(entries))?
+}

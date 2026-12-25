@@ -1,0 +1,319 @@
+/// Host runner for the Godot 4 runtime fidelity check (port of
+/// `scripts/performance/godot/check.py` lines 314-447). Delegates motion parsing, auditing,
+/// and report JSON formatting to `src/performance/godot_check.blood`.
+namespace bloodshot
+
+priv fn perf_godot_expand_user(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
+            return std.path.join(home, path[2..path.len()].clone())
+        }
+    }
+    path.clone()
+}
+
+/// Follows symlinks when classifying a path as file or directory.
+priv fn perf_godot_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != std.sys.FileKind.File && st.kind != std.sys.FileKind.Dir {
+        let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+        let rst = try { std.sys.Fs.lstat(real)? } catch { std.sys.IoError { .. } => return .None }
+        return .Some(rst.kind)
+    }
+    .Some(st.kind)
+}
+
+priv fn perf_godot_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match perf_godot_kind(path) { .Some(k) => k == std.sys.FileKind.File, .None => false }
+}
+
+priv fn perf_godot_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match perf_godot_kind(path) { .Some(k) => k == std.sys.FileKind.Dir, .None => false }
+}
+
+priv fn perf_godot_is_exec_file(path: str) -> bool needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let st = try { std.sys.Fs.lstat(real)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == std.sys.FileKind.File && (st.mode & 73u16) != 0u16
+}
+
+priv fn perf_godot_which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(env_path) = std.sys.Env.var("PATH") else { return .None }
+    let start: u64 = 0u64
+    let n = env_path.len()
+    while start <= n {
+        let end = start
+        while end < n && env_path.byte(end) != 58u8 { end += 1u64 }
+        if end > start {
+            let dir = env_path[start..end].clone()
+            let cand = std.path.join(dir, name)
+            if perf_godot_is_exec_file(cand) { return .Some(cand) }
+        }
+        if end == n { break }
+        start = end + 1u64
+    }
+    .None
+}
+
+priv fn perf_godot_find_bin(explicit: Option<str>, repo_root: str) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { PerfError } {
+    let local = std.path.join(repo_root, "target/fidelity/godot/toolchain/Godot.app/Contents/MacOS/Godot")
+    let cands: Vec<str> = []
+    if explicit is .Some(v) && v.len() > 0u64 { cands.push(v.clone()) }
+    if std.sys.Env.var("GODOT_BIN") is .Some(v) && v.len() > 0u64 { cands.push(v) }
+    if perf_godot_which("godot") is .Some(v) { cands.push(v) }
+    if perf_godot_which("godot4") is .Some(v) { cands.push(v) }
+    cands.push(local.clone())
+    for i in 0..cands.len() {
+        let path = perf_godot_expand_user(cands[i])
+        if perf_godot_is_dir(path) {
+            path = std.path.join(path, "Contents/MacOS/Godot")
+        }
+        if perf_godot_is_file(path) {
+            let resolved = try { std.sys.Fs.resolve(path)? } catch {
+                std.sys.IoError { .. } => path.clone()
+            }
+            return resolved
+        }
+    }
+    let local_parent = perf_comp_parent_dir(local)
+    fail PerfError {
+        detail: "Godot 4 not found: pass --godot, set GODOT_BIN, put godot on PATH, or unpack the official build at $local_parent",
+    }
+}
+
+priv fn perf_godot_walk_glbs(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { PerfError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot list directory: $dir" }
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+    names.sort()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let child = std.path.join(dir, name)
+        if name == "capture.glb" && perf_godot_is_file(child) {
+            out.push(child)
+        } else if perf_godot_is_dir(child) {
+            perf_godot_walk_glbs(child, mut out)?
+        }
+    }
+}
+
+priv fn perf_godot_collect_cases(paths: [str]) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { PerfError } {
+    let raw_found: Vec<str> = []
+    for i in 0..paths.len() {
+        let path = perf_godot_expand_user(paths[i])
+        if perf_godot_is_file(path) && perf_comp_basename(path) == "capture.glb" {
+            raw_found.push(perf_comp_parent_dir(path))
+        } else if perf_godot_is_file(std.path.join(path, "capture.glb")) {
+            raw_found.push(path)
+        } else if perf_godot_is_dir(path) {
+            let glbs: Vec<str> = []
+            perf_godot_walk_glbs(path, mut glbs)?
+            glbs.sort()
+            for k in 0..glbs.len() { raw_found.push(perf_comp_parent_dir(glbs[k])) }
+        } else {
+            fail PerfError { detail: "not a case: $path" }
+        }
+    }
+    if raw_found.len() == 0u64 {
+        fail PerfError { detail: "no capture.glb found" }
+    }
+    let dedup: Vec<str> = []
+    for i in 0..raw_found.len() {
+        let resolved = try { std.sys.Fs.resolve(raw_found[i].clone())? } catch {
+            std.sys.IoError { .. } => raw_found[i].clone()
+        }
+        let seen = for k in 0..dedup.len() {
+            if dedup[k] == resolved { break true }
+        } else { false }
+        if !seen { dedup.push(resolved) }
+    }
+    dedup
+}
+
+priv fn perf_godot_common_path(paths: [str]) -> str {
+    if paths.len() == 0u64 { return "" }
+    let prefix = paths[0].clone()
+    for i in 1..paths.len() {
+        let other = paths[i].clone()
+        let limit = if prefix.len() < other.len() { prefix.len() } else { other.len() }
+        let eq: u64 = 0u64
+        while eq < limit && prefix.byte(eq) == other.byte(eq) { eq += 1u64 }
+        let boundary = (eq == prefix.len() || prefix.byte(eq) == 47u8) &&
+            (eq == other.len() || other.byte(eq) == 47u8)
+        if !boundary {
+            while eq > 0u64 && prefix.byte(eq - 1u64) != 47u8 { eq -= 1u64 }
+            if eq > 1u64 { eq -= 1u64 }
+        }
+        prefix = prefix[0..eq].clone()
+    }
+    if prefix.len() == 0u64 { "/" } else { prefix }
+}
+
+priv fn perf_godot_rel_name(case_dir: str, base: str) -> str {
+    if case_dir == base { return "." }
+    let pfx = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if case_dir.starts_with(pfx) && case_dir.len() > pfx.len() {
+        return case_dir[pfx.len()..case_dir.len()].clone()
+    }
+    perf_comp_basename(case_dir)
+}
+
+priv fn perf_godot_runtime_joints_csv() -> str {
+    let out: str = ""
+    for i in 0..PERF_GODOT_RUNTIME {
+        if i > 0 { out.push(",") }
+        out.push(PERF_RIG_NAMES[i])
+    }
+    out
+}
+
+priv fn perf_godot_exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64().to_i64()
+        std.sys.Exit.Signal { number } => 0i64 - number.to_u64().to_i64()
+        _ => -1i64
+    }
+}
+
+priv fn perf_godot_tail_500(s: str) -> str {
+    let start: u64 = if s.len() > 500u64 { s.len() - 500u64 } else { 0u64 }
+    while start < s.len() && (s.byte(start) & 192u8) == 128u8 { start += 1u64 }
+    s[start..s.len()].trim().clone()
+}
+
+priv struct PerfGodotEnv { godot: str, script_dir: str, animation: str, raw_dir: str, timeout_s: u64 }
+
+priv fn perf_godot_run_case_inner(
+    c: PerfGodotCase, env: PerfGodotEnv, report_path: str,
+) -> PerfGodotReport needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let fit_text = perf_comp_read_text(c.fit)?
+    let fit = perf_godot_json_decode(fit_text)?
+    let mo_text = perf_comp_read_text(c.motion)?
+    let mo = perf_godot_motion_parse(mo_text)?
+    perf_comp_make_dir_all(env.raw_dir)?
+    let raw_base = try { std.sys.Fs.resolve(env.raw_dir)? } catch {
+        std.sys.IoError { .. } => env.raw_dir.clone()
+    }
+    let slug = std.text.replace(c.name, "/", "__")
+    let raw = std.path.join(raw_base, "$slug.json")
+    let _ = try { std.sys.Fs.remove(raw)?; true } catch { std.sys.IoError { .. } => false }
+    let joints_csv = perf_godot_runtime_joints_csv()
+    let cmd = std.sys.command(env.godot)
+    cmd.args = [
+        "--headless",
+        "--path", env.script_dir.clone(),
+        "--script", "res://sample.gd",
+        "--",
+        "--glb=${c.glb}",
+        "--out=$raw",
+        "--fps=${mo.fps}",
+        "--frames=${mo.frames}",
+        "--joints=$joints_csv",
+        "--animation=${env.animation}",
+    ]
+    if env.timeout_s > 0u64 { cmd.timeout_ns = env.timeout_s * 1_000_000_000u64 }
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "failed to run Godot (or timed out after ${env.timeout_s}s)" }
+    }
+    let code = perf_godot_exit_code(ran.status)
+    if code != 0i64 || !perf_godot_is_file(raw) {
+        let tail = perf_godot_tail_500(ran.stderr)
+        fail PerfError { detail: "Godot exited $code: $tail" }
+    }
+    let rt_text = perf_comp_read_text(raw)?
+    let rt = perf_godot_json_decode(rt_text)?
+    if perf_godot_runtime_error(rt) is .Some(msg) {
+        fail PerfError { detail: msg }
+    }
+    let version = perf_godot_runtime_engine(rt)
+    let audit = perf_godot_audit(fit, mo, rt)?
+    perf_godot_report_ok(c, version, code, audit, raw, .Some(report_path.clone()))
+}
+
+priv fn perf_godot_run_case(
+    case_dir: str, name: str, env: PerfGodotEnv, report_path: str,
+) -> PerfGodotReport needs { std.sys.Fs, std.sys.Process } {
+    let c = PerfGodotCase {
+        name: name.clone(),
+        glb: std.path.join(case_dir, "capture.glb"),
+        motion: std.path.join(case_dir, "capture.motion"),
+        fit: std.path.join(case_dir, "fit.json"),
+    }
+    let missing: Vec<str> = []
+    if !perf_godot_is_file(c.glb) { missing.push("glb") }
+    if !perf_godot_is_file(c.motion) { missing.push("motion") }
+    if !perf_godot_is_file(c.fit) { missing.push("fit") }
+    if missing.len() > 0u64 {
+        return perf_godot_report_missing(c, missing.view_of(), .Some(report_path.clone()))
+    }
+    try {
+        perf_godot_run_case_inner(c, env, report_path)?
+    } catch {
+        PerfError { detail } => {
+            perf_godot_report_failed(c, detail, .Some(report_path.clone()))
+        }
+    }
+}
+
+priv fn perf_godot_pad8(s: str) -> str {
+    let out = s.clone()
+    while out.len() < 8u64 { out.push(" ") }
+    out
+}
+
+priv fn perf_godot_print_check(label: str, ch: PerfGodotCheck) needs { std.sys.Stdio } {
+    let padded = perf_godot_pad8(label)
+    let mark = if ch.ok { "ok  " } else { "FAIL" }
+    let _ = bloodshot.write_stdout("  $padded $mark ${ch.detail}\n")
+}
+
+/// Runs Godot 4 runtime fidelity checks across `case_paths` (matches `godot/check.py:main`).
+priv fn perf_comp_godot_check(
+    case_paths: [str], godot_bin: Option<str>, animation: str,
+    out_dir: str, raw_dir: str, timeout_s: u64, repo_root: str,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { PerfError } {
+    let found = perf_godot_collect_cases(case_paths)?
+    let root_abs = try { std.sys.Fs.resolve(repo_root)? } catch {
+        std.sys.IoError { .. } => repo_root.clone()
+    }
+    let base = if found.len() == 1u64 { root_abs.clone() } else { perf_godot_common_path(found.view_of()) }
+    let godot = perf_godot_find_bin(godot_bin, root_abs)?
+    let script_dir = std.path.join(root_abs, "scripts/performance/godot")
+    let _ = bloodshot.write_stdout("Godot $godot\n")
+    let env = PerfGodotEnv { godot, script_dir, animation: animation.clone(), raw_dir: raw_dir.clone(), timeout_s }
+    let failed: u64 = 0u64
+    for i in 0..found.len() {
+        let case_dir = found[i].clone()
+        let name = perf_godot_rel_name(case_dir, base)
+        let slug = std.text.replace(name, "/", "__")
+        let report_path = std.path.join(out_dir, "$slug.json")
+        let report = perf_godot_run_case(case_dir, name, env, report_path)
+        perf_comp_make_dir_all(perf_comp_parent_dir(report_path))?
+        let body = perf_godot_report_json(report)
+        body.push("\n")
+        perf_comp_write_text(report_path, body)?
+        let status = if report.ok { "PASS" } else { "FAIL" }
+        let _ = bloodshot.write_stdout("$name  $status\n")
+        if report.audit is .Some(a) {
+            perf_godot_print_check("clock", a.checks.clock)
+            perf_godot_print_check("skeleton", a.checks.skeleton)
+            perf_godot_print_check("world", a.checks.world)
+            perf_godot_print_check("travel", a.checks.travel)
+            perf_godot_print_check("support", a.checks.support)
+        }
+        if report.error is .Some(msg) {
+            let _ = bloodshot.write_stdout("  error    $msg\n")
+        }
+        if !report.ok { failed += 1u64 }
+    }
+    let clean = found.len() - failed
+    let _ = bloodshot.write_stdout("$clean/${found.len()} cases clean\n")
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}

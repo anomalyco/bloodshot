@@ -1,0 +1,335 @@
+/// Fast CPU material checks for `Scene3D` draw records during `--lint`.
+namespace bloodshot
+
+// Packed slot offsets within one `INST_WORDS` (104-float) draw record.
+priv const MAT_ORIGIN_SLOT: u64 = 12
+priv const MAT_PHASE_SLOT: u64 = 38
+priv const MAT_SUBSURFACE_SLOT: u64 = INST_CLOSE + 11
+priv const MAT_DIFFUSE_TRANSMISSION_SLOT: u64 = INST_CTL + 6
+priv const MAT_AIR_BOX_ENABLED: u64 = 75
+
+// The same control rows as the GPU host's cryo validator. A bad socket or inverted
+// sheath should be visible during CPU-only frame verification.
+priv fn cryo_record_ok(p: [f32], base: u64) -> bool {
+    let ctl = base + INST_CTL
+    let flow = base + INST_SCATTER
+    let shape = p[flow+3]
+    for j in 0..INST_WORDS {
+        if !std.f32.is_finite(p[base+j]) { return false }
+    }
+    if shape != 1.0 && shape != 2.0 { return false }
+    let radius = p[ctl+3]
+    let width = p[ctl+7]
+    if radius<=0.0 || width<=0.0 || (shape==1.0 && width<radius) { return false }
+    if p[flow]<=0.0 || p[flow+1]<0.0 || p[flow+1]>1.0 || std.f32.abs(p[base+MAT_PHASE_SLOT])>0.95 { return false }
+    let length2 = 0.0f32
+    for j in 0..3 {
+        let d = p[ctl+j]-p[base+MAT_ORIGIN_SLOT+j]
+        length2 += d*d
+        let a = p[base+INST_ALBEDO+j]
+        if a<0.0 || a>1.0 || p[base+INST_SIGMA_A+j]<0.0 { return false }
+    }
+    length2>=1.0e-12 && std.f32.is_finite(length2)
+}
+
+priv fn exhaust_ok(p: [f32], base: u64) -> bool {
+    for j in 0..INST_WORDS {
+        if !std.f32.is_finite(p[base+j]) { return false }
+    }
+    let dot = 0.0f32
+    for k in 0..3 { dot += p[base+16+k]*p[base+80+k] }
+    if dot < -0.999 { return false }
+    for k in 0..2 {
+        let axis = base + 16 + k*64
+        let ctl = base + 72 + k*12
+        let n = p[axis]*p[axis] + p[axis+1]*p[axis+1] + p[axis+2]*p[axis+2]
+        if std.f32.abs(n-1.0) > 0.001 || p[ctl]<=0.0 || p[ctl+1]<=0.0 || p[ctl+2]<=0.0 || p[ctl+3]<0.0 { return false }
+        if p[base+37+k*40]<0.0 || p[base+19+k*4]<0.0 || p[base+19+k*4]>1.0 { return false }
+        for j in 0..4 {
+            if p[base+INST_FUZZ+k*4+j]<0.0 { return false }
+        }
+        for j in 0..3 {
+            if p[base+20+k*4+j]<0.0 { return false }
+        }
+    }
+    true
+}
+
+/// Checks packed burst and cryo fields, roughness or mapped alpha_cutoff outside `[0, 1]` and
+/// `subsurface` combined with `diffuse_transmission` (mirroring
+/// the GPU host's material validator) so `--lint` fails on the CPU
+/// before starting a GPU render.
+priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
+    let n = scene.params.len()
+    if n < CAM_WORDS || (n - CAM_WORDS) % INST_WORDS != 0 { return }
+    let count = (n - CAM_WORDS) / INST_WORDS
+    let streams = 0u64
+    let cold = 0u64
+    let exhausts = 0u64
+    let boxes = 0u64
+    let domains = 0u64
+    let mode = 0.0f32
+    let coupled = false
+    let impact = false
+    let bounded = scene.params[MAT_AIR_BOX_ENABLED] != 0.0
+    for k in 0..count {
+        let base = CAM_WORDS + k * INST_WORDS
+        let kind = scene.params[base + INST_KIND]
+        if kind == DRAW_KIND_PLUME {
+            let tag = scene.params[base+PLUME_RESOLUTION]
+            if tag == PLUME_EXHAUST {
+                exhausts += 1
+                if exhausts > 4 || !exhaust_ok(scene.params.view_of(), base) {
+                    fail err(ErrorKind.Verify, "frame $frame: invalid exhaust pose or more than four columns (object $k)")
+                }
+            } else if tag == PLUME_STEAM_BOX {
+                boxes += 1
+                for j in 0..INST_WORDS {
+                    if !std.f32.is_finite(scene.params[base+j]) {
+                        fail err(ErrorKind.Verify, "frame $frame: non-finite steam box (object $k)")
+                    }
+                }
+                if boxes > 8 || scene.params[base+72]<0.0 || scene.params[base+73]<0.0 {
+                    fail err(ErrorKind.Verify, "frame $frame: invalid steam box or more than eight boxes (object $k)")
+                }
+                for j in 0..3 {
+                    if scene.params[base+16+j]<=0.0 {
+                        fail err(ErrorKind.Verify, "frame $frame: steam box half sizes must be positive")
+                    }
+                }
+            } else {
+                domains += 1
+                mode = scene.params[base+INST_SCATTER+1]
+                coupled = coupled || scene.params[base+INST_SCATTER] >= 64.0
+                impact = scene.params[base+INST_SCATTER] >= 256.0
+                if impact {
+                    let age = scene.params[base+INST_CTL+1]
+                    let dt = scene.params[base+33]
+                    if !std.f32.is_finite(age) || age < 0.0 || !std.f32.is_finite(dt)
+                        || std.f32.abs(dt - 1.0/120.0) > 0.000001 {
+                        fail err(ErrorKind.Verify, "frame $frame: D3 needs a film time and a 1/120 s optical shutter")
+                    }
+                }
+                // A pitched trail can request a host-derived crop.
+                bounded = bounded || scene.params[base+29] > 0.0
+                if !std.f32.is_finite(tag) || tag < 24.0 || tag > 485.0 {
+                    fail err(ErrorKind.Verify, "frame $frame: invalid plume resolution $tag")
+                }
+            }
+        }
+        if kind == DRAW_KIND_BURST_JET {
+            streams += 1
+            if streams > 32 { fail err(ErrorKind.Verify, "frame $frame: Scene3D burst exceeds 32 trajectories") }
+        }
+        if kind == DRAW_KIND_CRYO {
+            if !cryo_record_ok(scene.params.view_of(), base) {
+                fail err(ErrorKind.Verify, "frame $frame: invalid cryo geometry or optics (object $k)")
+            }
+            let sigma = base + INST_SIGMA_A
+            if scene.params[sigma] > 0.0 || scene.params[sigma+1] > 0.0 { cold += 1 }
+            if cold > 32 { fail err(ErrorKind.Verify, "frame $frame: Scene3D exceeds 32 active cryo fields") }
+        }
+        let rough = scene.params[base + INST_ROUGHNESS]
+        if !std.f32.is_finite(rough) || rough < 0.0 || rough > 1.0 {
+            let field = if kind == DRAW_KIND_PLUME { "plume turbulence" }
+                else if kind == DRAW_KIND_CRYO { "cryo turbulence" }
+                else if kind == DRAW_KIND_BURST_JET { "burst_jet taper" }
+                else { "roughness" }
+            fail err(ErrorKind.Verify, "frame $frame: invalid Scene3D material (object $k: $field=$rough out of [0, 1])")
+        }
+        let tag = std.f32.abs(scene.params[base + INST_NORMAL_Y_SIGN]) - 1.0
+        if tag != 0.0 && tag != INST_HOLDOUT_BIT {
+            let cutoff = scene.params[base + INST_ALPHA_CUTOFF]
+            if !std.f32.is_finite(cutoff) || cutoff < 0.0 || cutoff > 1.0 {
+                fail err(ErrorKind.Verify, "frame $frame: invalid Scene3D material (object $k: alpha_cutoff=$cutoff out of [0, 1])")
+            }
+        }
+        if kind == DRAW_KIND_INSTANCE {
+            let sss = scene.params[base + MAT_SUBSURFACE_SLOT] > 0.0
+                || scene.params[base + INST_MEDIA] > 0.0
+                || scene.params[base + INST_MEDIA + 1] > 0.0
+                || scene.params[base + INST_MEDIA + 2] > 0.0
+            let dt = scene.params[base + MAT_DIFFUSE_TRANSMISSION_SLOT]
+            if sss && dt > 0.0 {
+                fail err(
+                    ErrorKind.Verify,
+                    "frame $frame: invalid Scene3D material (object $k: subsurface cannot combine with diffuse_transmission)",
+                )
+            }
+        }
+    }
+    if impact && boxes>0 {
+        fail err(ErrorKind.Verify, "frame $frame: D3 supplies both steam fields; remove analytic boxes")
+    }
+    let supported = mode==3.0 || mode==4.0 || mode==5.0 || (impact && mode==2.0)
+    if (coupled || boxes+exhausts > 0) && (domains!=1 || !bounded || !supported) {
+        fail err(ErrorKind.Verify, "frame $frame: coupled transport needs one bounded plume in modes 3–5 (D3 also accepts MipSH)")
+    }
+}
+
+priv struct MatLintRig { mesh: MeshId, mat: Material3D }
+impl Painter for MatLintRig {
+    fn draw(rig: MatLintRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let lens = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 32.0, focus_distance: 2.0 }
+        stage.scene3d.begin(lens, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        stage.scene3d.instance(rig.mesh, Transform3D {}, rig.mat)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+    }
+}
+
+priv fn mat_lint_err(mat: Material3D) -> Option<str> needs { TextHost } {
+    let g = Geometry3D {}
+    let mesh = g.add(Mesh3D.panel())
+    let tl = CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(20) }
+    let sc = Scene<MatLintRig> {
+        title: "MatLint", spec: CanvasSpec.hd1080p60(), duration_ns: ms(20)
+        rig: MatLintRig { mesh, mat: mat.clone() }, geometry: move g, tl, audio: []
+    }
+    try {
+        let _ = verify_picture(sc, ui.OutlineText {}, VerifyConfig.default())?
+        .None
+    } catch {
+        Error { kind: ErrorKind.Verify, detail } => .Some(detail.clone())
+        Error { detail, .. } => .Some("unexpected: $detail")
+    }
+}
+
+test "bloodshot.verify: Scene3D CPU lint rejects out-of-range roughness and subsurface + diffuse_transmission" {
+    provide { TextHost } {
+        assert mat_lint_err(Material3D { roughness: 0.55 }) is .None
+        assert mat_lint_err(Material3D { subsurface: 0.04 }) is .None
+        assert mat_lint_err(Material3D { diffuse_transmission: 0.4, base_ior: 1.0 }) is .None
+        let .Some(cut) = mat_lint_err(Material3D { alpha_map: Map3D { index: 1u32 }, alpha_cutoff: 1.1 }) else { assert false; return }
+        assert cut.contains("alpha_cutoff") && cut.contains("object 0")
+        let .Some(hi) = mat_lint_err(Material3D { roughness: 1.09 }) else { assert false; return }
+        assert hi.contains("roughness") && hi.contains("object 0")
+        let .Some(lo) = mat_lint_err(Material3D { roughness: -0.01 }) else { assert false; return }
+        assert lo.contains("roughness") && lo.contains("object 0")
+        let .Some(combo) = mat_lint_err(Material3D { subsurface: 0.04, diffuse_transmission: 0.3 }) else { assert false; return }
+        assert combo.contains("subsurface cannot combine with diffuse_transmission")
+        let .Some(rad_combo) = mat_lint_err(Material3D {
+            subsurface_radius: v3(0.1, 0.05, 0.02), diffuse_transmission: 0.2,
+        }) else { assert false; return }
+        assert rad_combo.contains("subsurface cannot combine with diffuse_transmission")
+    }
+}
+
+test "bloodshot.verify: OpenPBR rows 22-25 pack defaults, all 12 fields, and zero-fill non-instances" {
+    assert INST_WORDS == 104 && INST_FUZZ == 88 && INST_SURFACE == 92 && INST_AUX_MAPS == 96 && INST_SPEC_TINT == 100
+    assert INST_COAT_ROUGHNESS_MAP == 96 && INST_AO_MAP == 97 && INST_HEIGHT_MAP == 98
+    let panel = MeshId { index: 2u32 }
+
+    let def_s = Scene3D {}
+    def_s.instance(panel, Transform3D {}, Material3D {})
+    assert def_s.params.len() == INST_WORDS
+    assert def_s.params[INST_FUZZ] == 1.0 && def_s.params[INST_FUZZ + 1] == 1.0 && def_s.params[INST_FUZZ + 2] == 1.0 &&
+        def_s.params[INST_FUZZ + 3] == 0.0
+    assert def_s.params[INST_SURFACE] == 0.5 && def_s.params[INST_SURFACE + 1] == 0.0 &&
+        def_s.params[INST_SURFACE + 2] == 1.0 && def_s.params[INST_SURFACE + 3] == 1.0
+    assert def_s.params[INST_AUX_MAPS] == 0.0 && def_s.params[INST_AUX_MAPS + 1] == 0.0 &&
+        def_s.params[INST_AUX_MAPS + 2] == 0.0 && def_s.params[INST_AUX_MAPS + 3] == 0.0
+    assert def_s.params[INST_SPEC_TINT] == 1.0 && def_s.params[INST_SPEC_TINT + 1] == 1.0 &&
+        def_s.params[INST_SPEC_TINT + 2] == 1.0 && def_s.params[INST_SPEC_TINT + 3] == 1.0
+
+    let mcr = Map3D { index: 8u32, wrap_u: .Clamp }
+    let mao = Map3D { index: 9u32, wrap_v: .Mirror }
+    let mh = Map3D { index: 10u32, wrap_u: .Mirror, wrap_v: .Clamp }
+    let custom = Scene3D {}
+    custom.instance(panel, Transform3D {}, Material3D {
+        fuzz_color: v3(0.25, 0.5, 0.75), fuzz_weight: 0.375, fuzz_roughness: 0.625
+        diffuse_roughness: 0.4, specular_weight: 0.85, coat_normal_strength: 1.25
+        coat_roughness_map: mcr, ao_map: mao, height_map: mh, height_scale: 0.015
+        specular_tint: v3(0.9, 0.8, 0.7), ao_strength: 0.65
+    })
+    assert custom.params.len() == INST_WORDS
+    assert custom.params[INST_FUZZ] == 0.25 && custom.params[INST_FUZZ + 1] == 0.5 &&
+        custom.params[INST_FUZZ + 2] == 0.75 && custom.params[INST_FUZZ + 3] == 0.375
+    assert custom.params[INST_SURFACE] == 0.625 && custom.params[INST_SURFACE + 1] == 0.4 &&
+        custom.params[INST_SURFACE + 2] == 0.85 && custom.params[INST_SURFACE + 3] == 1.25
+    let ref_cr = Scene3D {}
+    ref_cr.instance(panel, Transform3D {}, Material3D { normal_map: mcr })
+    let ref_ao = Scene3D {}
+    ref_ao.instance(panel, Transform3D {}, Material3D { normal_map: mao })
+    let ref_h = Scene3D {}
+    ref_h.instance(panel, Transform3D {}, Material3D { normal_map: mh })
+    assert custom.params[INST_COAT_ROUGHNESS_MAP] == ref_cr.params[INST_NORMAL_MAP] && custom.params[INST_COAT_ROUGHNESS_MAP] == 4104.0
+    assert custom.params[INST_AO_MAP] == ref_ao.params[INST_NORMAL_MAP] && custom.params[INST_AO_MAP] == 24585.0
+    assert custom.params[INST_HEIGHT_MAP] == ref_h.params[INST_NORMAL_MAP] && custom.params[INST_HEIGHT_MAP] == 20490.0
+    assert custom.params[INST_AUX_MAPS + 3] == 0.015
+    assert custom.params[INST_SPEC_TINT] == 0.9 && custom.params[INST_SPEC_TINT + 1] == 0.8 &&
+        custom.params[INST_SPEC_TINT + 2] == 0.7 && custom.params[INST_SPEC_TINT + 3] == 0.65
+
+    let other = Scene3D {}
+    other.softbox(panel, v3(0.0, 2.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(4.0, 4.0, 4.0))
+    other.studio_light(panel, v3(0.0, 3.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(2.0, 2.0, 2.0))
+    other.bounce_card(panel, Transform3D {}, v3(0.5, 0.5, 0.5))
+    other.terrain(panel, Transform3D {}, Material3D { fuzz_weight: 0.9, diffuse_roughness: 0.8, ao_strength: 0.2 })
+    other.optical_shell(panel, Transform3D {}, Material3D { ior: 1.5, fuzz_weight: 0.7 }, 0.01)
+    let gas = Plume3D { base: v3(0.0, 0.0, 0.0), radius: 0.5, height: 1.5, age_s: 0.25 }
+    let jet = BurstJet3D { reach: v3(0.0, 1.0, 0.0), bow: v3(0.0, 0.0, 0.0), radius: 0.1, start_s: 0.0, stop_s: 0.5, gain: 1.0 }
+    other.burst(panel, gas, [jet])
+    other.cryo_jet(
+        panel,
+        CryoJet3D { origin: v3(0.0, 0.0, 0.0), end: v3(0.0, 1.0, 0.0), r_core: 0.05, r_sheath: 0.1, sigma_core: 1.0, sigma_sheath: 0.5 },
+    )
+    other.cryo_shell(panel, CryoShell3D { base: v3(0.0, 0.0, 0.0), top: v3(0.0, 1.0, 0.0), radius: 0.2, thickness: 0.05, sigma_t: 1.0 })
+    assert other.params.len() == 9 * INST_WORDS
+    for k in 0..9u64 {
+        let base = k * INST_WORDS
+        for i in INST_FUZZ..INST_WORDS {
+            assert other.params[base + i] == 0.0
+        }
+    }
+}
+
+priv fn transport_rejected(scene:Scene3D) -> bool {
+    try { check_scene3d_materials(scene,0)?; false } catch {
+        Error { kind, .. } => kind == ErrorKind.Verify
+    }
+}
+
+test "bloodshot.verify: coupled fields need a valid bounded plume, at most four jets and unit shutter axes" {
+    let panel = MeshId { index:0u32 }
+    let s = Scene3D {}
+    s.begin(Camera3D { eye:v3(0.0,0.0,2.0), target:v3(0.0,0.0,0.0), fov_y_deg:30.0, focus_distance:2.0 },
+        Trace3D { air:Air3D { bounds:.Some(AirBox3D { center:v3(0.0,0.0,0.0), half_size:v3(1.5,1.5,1.5) }) } })
+    let e = ExhaustEmitter3D {
+        origin:v3(0.0,0.0,0.0), axis:v3(0.0,-1.0,0.0), radius0:0.4, radius1:1.1, length:8.0
+        radiance:v3(3000.0,2000.0,1000.0)
+    }
+    s.exhaust(panel,e,e)
+    assert transport_rejected(s)
+    s.plume(panel,Plume3D {
+        base:e.origin, radius:1.0, height:4.0, age_s:1.0, resolution:485u32, render:.Hybrid
+    })
+    assert !transport_rejected(s)
+    s.params[MAT_AIR_BOX_ENABLED] = 0.0
+    assert transport_rejected(s)
+    s.params[MAT_AIR_BOX_ENABLED] = 1.0
+    let plume = CAM_WORDS + INST_WORDS
+    s.params[plume+PLUME_RESOLUTION] = 486.0
+    assert transport_rejected(s)
+    s.params[plume+PLUME_RESOLUTION] = 485.0
+    s.params[plume+INST_SCATTER+1] = 2.0
+    assert transport_rejected(s)
+    s.params[plume+INST_SCATTER] = 480.0
+    assert transport_rejected(s)
+    s.params[plume+33] = 1.0/120.0
+    assert !transport_rejected(s)
+    s.params[plume+INST_SCATTER] = 0.0
+    s.params[plume+INST_SCATTER+1] = 4.0
+    s.params[CAM_WORDS+81] = 0.0
+    assert transport_rejected(s)
+    s.params[CAM_WORDS+81] = 1.0
+    assert transport_rejected(s)
+    s.params[CAM_WORDS+81] = -1.0
+    for slot in INST_FUZZ..INST_AUX_MAPS {
+        s.params[CAM_WORDS+slot] = -0.1
+        assert transport_rejected(s)
+        s.params[CAM_WORDS+slot] = 0.0
+    }
+    for _ in 0..3 { s.exhaust(panel,e,e) }
+    assert !transport_rejected(s)
+    s.exhaust(panel,e,e)
+    assert transport_rejected(s)
+}

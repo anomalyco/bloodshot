@@ -1,0 +1,350 @@
+/// Pure-Blood TrueType/OpenType collection (`.ttc`/`.otc`) and standalone font (`.ttf`/`.otf`)
+/// face inspection, standalone extraction, and PostScript-name registration.
+///
+/// Once a face is registered into user slot `16..=255` via `register_font_face` (or
+/// `register_font_file("path#PostScriptName", slot)`), all existing metrics and outline APIs
+/// read that exact face: `exact_font_metrics` (`ascent`, `descent`, `leading` line gap,
+/// `cap_height`, `x_height`), `exact_advance`, `exact_ink`, `exact_char_offsets`,
+/// `FaceTable.measure`, and `SfText.animator_layout` (shaped glyph outline triangles).
+namespace bloodshot
+
+priv const TTC_MAX_FACES: u64 = 4096
+priv const TTC_MAX_EXTRACT_BYTES: u64 = 268435456 // 256 MiB
+priv const SFNT_CHECKSUM_MAGIC: u64 = 0xB1B0AFBA
+
+@derive(Copy)
+priv struct SfntTableRec {
+    tag: u32
+    offset: u64
+    length: u64
+}
+
+@inline
+priv fn sfnt_be_u16(data: [u8], at: u64) -> u16 {
+    ((data[at].to_u16() << 8) | data[at + 1].to_u16())
+}
+
+@inline
+priv fn sfnt_be_u32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24)
+        | (data[at + 1].to_u32() << 16)
+        | (data[at + 2].to_u32() << 8)
+        | data[at + 3].to_u32()
+}
+
+@inline
+priv fn sfnt_tag_eq(data: [u8], at: u64, tag: str) -> bool {
+    data[at] == tag.byte(0)
+        && data[at + 1] == tag.byte(1)
+        && data[at + 2] == tag.byte(2)
+        && data[at + 3] == tag.byte(3)
+}
+
+@inline
+priv fn sfnt_tag_u32(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+@inline
+priv fn sfnt_is_face_magic(data: [u8], at: u64) -> bool {
+    if at + 12 > data.len() { return false }
+    (data[at] == 0u8 && data[at + 1] == 1u8 && data[at + 2] == 0u8 && data[at + 3] == 0u8)
+        || sfnt_tag_eq(data, at, "true")
+        || sfnt_tag_eq(data, at, "OTTO")
+}
+
+/// True when `s` is a valid OpenType PostScript name (nameID 6): 1..=63 printable ASCII bytes
+/// excluding the OpenType delimiter characters `[ ] ( ) { } < > / %`.
+priv fn sfnt_valid_psname(s: str) -> bool {
+    let n = s.len()
+    if n < 1 || n > 63 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+        if b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}'
+            || b == '<' || b == '>' || b == '/' || b == '%' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the byte offset of each face's sfnt offset table inside `data` (one entry `[0]` for a
+/// standalone `.ttf`/`.otf`, or `numFonts` entries for a `ttcf` v1/v2 `.ttc`/`.otc`).
+priv fn sfnt_face_offsets(data: [u8]) -> Vec<u64> fails { Error } {
+    if data.len() < 12 {
+        fail err(ErrorKind.Io, "font data is shorter than a 12-byte sfnt header")
+    }
+    if sfnt_tag_eq(data, 0, "ttcf") {
+        let major = sfnt_be_u16(data, 4)
+        let minor = sfnt_be_u16(data, 6)
+        if (major != 1u16 && major != 2u16) || minor != 0u16 {
+            fail err(ErrorKind.Io, "unsupported ttcf collection version $major.$minor")
+        }
+        let count = sfnt_be_u32(data, 8).to_u64()
+        if count < 1 || count > TTC_MAX_FACES {
+            fail err(ErrorKind.Io, "invalid ttcf face count $count")
+        }
+        let dir_end = 12 + 4 * count
+        let header = dir_end + (if major == 2u16 { 12u64 } else { 0u64 })
+        if header > data.len() {
+            fail err(ErrorKind.Io, "truncated ttcf collection header")
+        }
+        let offs = Vec.with_capacity<u64>(count)
+        for i in 0..count {
+            let off = sfnt_be_u32(data, 12 + 4 * i).to_u64()
+            if off < header || off + 12 > data.len() {
+                fail err(ErrorKind.Io, "invalid ttcf face offset at index $i")
+            }
+            offs.push(off)
+        }
+        return offs
+    }
+    if !sfnt_is_face_magic(data, 0) {
+        fail err(ErrorKind.Io, "unrecognized font header (expected ttcf, 0x00010000, true, or OTTO)")
+    }
+    [0u64]
+}
+
+/// Parses and bounds-checks the sfnt table directory starting at `start`.
+priv fn sfnt_read_tables(data: [u8], start: u64) -> Vec<SfntTableRec> fails { Error } {
+    if !sfnt_is_face_magic(data, start) {
+        fail err(ErrorKind.Io, "invalid sfnt face header at offset $start")
+    }
+    let ntables = sfnt_be_u16(data, start + 4).to_u64()
+    if ntables == 0 {
+        fail err(ErrorKind.Io, "sfnt face at offset $start has zero tables")
+    }
+    let dir_end = start + 12 + 16 * ntables
+    if dir_end > data.len() {
+        fail err(ErrorKind.Io, "truncated sfnt table directory at offset $start")
+    }
+    let seen = Set.new<u32>()
+    let recs = Vec.with_capacity<SfntTableRec>(ntables)
+    for i in 0..ntables {
+        let at = start + 12 + 16 * i
+        let tag = sfnt_be_u32(data, at)
+        let off = sfnt_be_u32(data, at + 8).to_u64()
+        let len = sfnt_be_u32(data, at + 12).to_u64()
+        if off > data.len() || len > data.len() - off {
+            fail err(ErrorKind.Io, "sfnt table out of bounds at offset $start")
+        }
+        let overlaps = off < dir_end && (start == 0 || off + len > start)
+        if seen.contains(tag) || overlaps {
+            fail err(ErrorKind.Io, "invalid or duplicate sfnt table record at offset $start")
+        }
+        let _ = seen.insert(tag)
+        recs.push(SfntTableRec { tag, offset: off, length: len })
+    }
+    recs
+}
+
+/// Decodes one `nameID == 6` record as ASCII (UTF-16BE for Unicode/Windows, single-byte for Mac).
+priv fn sfnt_decode_psname(table: [u8], platform: u16, pos: u64, len: u64) -> Option<str> {
+    if platform != 0u16 && platform != 1u16 && platform != 3u16 { return .None }
+    let utf16 = platform == 0u16 || platform == 3u16
+    if utf16 && len % 2 != 0 { return .None }
+    let buf = std.bytes.Bytes.new()
+    if utf16 {
+        let j: u64 = 0
+        while j < len {
+            let u = sfnt_be_u16(table, pos + j)
+            if u >= 0x80u16 { return .None }
+            buf.push_byte(u.to_u8())
+            j += 2
+        }
+    } else {
+        for j in 0..len {
+            let b = table[pos + j]
+            if b >= 0x80u8 { return .None }
+            buf.push_byte(b)
+        }
+    }
+    let s = buf.to_str() ?? ""
+    if sfnt_valid_psname(s) { .Some(s) } else { .None }
+}
+
+/// Extracts the preferred PostScript name (`nameID == 6`) from an OpenType `name` table.
+/// Returns `""` when no valid `nameID == 6` record is present.
+priv fn sfnt_pick_psname(table: [u8]) -> str fails { Error } {
+    if table.len() < 6 {
+        fail err(ErrorKind.Io, "truncated font name table")
+    }
+    let count = sfnt_be_u16(table, 2).to_u64()
+    let strings = sfnt_be_u16(table, 4).to_u64()
+    let rec_end = 6 + 12 * count
+    if rec_end > strings || strings > table.len() {
+        fail err(ErrorKind.Io, "invalid font name table directory")
+    }
+    let best = ""
+    let best_rank: i32 = -1
+    for i in 0..count {
+        let at = 6 + 12 * i
+        if sfnt_be_u16(table, at + 6) != 6u16 { continue }
+        let platform = sfnt_be_u16(table, at)
+        let encoding = sfnt_be_u16(table, at + 2)
+        let lang = sfnt_be_u16(table, at + 4)
+        let len = sfnt_be_u16(table, at + 8).to_u64()
+        let off = sfnt_be_u16(table, at + 10).to_u64()
+        if off > table.len() - strings || len > table.len() - (strings + off) {
+            fail err(ErrorKind.Io, "truncated PostScript name record")
+        }
+        let rank: i32 = if platform == 3u16 && encoding == 1u16 && lang == 0x0409u16 { 3 }
+            else if platform == 3u16 || platform == 0u16 { 2 }
+            else if platform == 1u16 && encoding == 0u16 && lang == 0u16 { 1 }
+            else { 0 }
+        if rank <= best_rank { continue }
+        if sfnt_decode_psname(table, platform, strings + off, len) is .Some(name) {
+            best = name
+            best_rank = rank
+        }
+    }
+    best
+}
+
+priv fn sfnt_face_psname(data: [u8], recs: [SfntTableRec]) -> str fails { Error } {
+    let name_tag = sfnt_tag_u32('n', 'a', 'm', 'e')
+    for i in 0..recs.len() {
+        if recs[i].tag == name_tag && recs[i].length > 0 {
+            let r = recs[i]
+            return sfnt_pick_psname(data[r.offset..r.offset + r.length])?
+        }
+    }
+    ""
+}
+
+/// Wrapping big-endian `u32` sum over `bytes` (conceptually zero-padded to a 4-byte boundary).
+/// When `zero_head_adj` is true, bytes `8..12` (`head.checkSumAdjustment`) are treated as zero.
+priv fn sfnt_checksum(bytes: [u8], zero_head_adj: bool) -> u32 {
+    let sum: u64 = 0
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if zero_head_adj && i == 8 {
+            i += 4
+            continue
+        }
+        let b0 = bytes[i].to_u64()
+        let b1 = if i + 1 < n { bytes[i + 1].to_u64() } else { 0u64 }
+        let b2 = if i + 2 < n { bytes[i + 2].to_u64() } else { 0u64 }
+        let b3 = if i + 3 < n { bytes[i + 3].to_u64() } else { 0u64 }
+        let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        sum = (sum + word) & 0xFFFFFFFFu64
+        i += 4
+    }
+    sum.to_u32()
+}
+
+priv fn sfnt_put_be_u32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = ((v >> 24) & 0xFFu32).to_u8()
+    out[at + 1] = ((v >> 16) & 0xFFu32).to_u8()
+    out[at + 2] = ((v >> 8) & 0xFFu32).to_u8()
+    out[at + 3] = (v & 0xFFu32).to_u8()
+}
+
+/// Registers one face from a `.ttc`/`.otc` collection (or verifies and registers a standalone
+/// `.ttf`/`.otf`) by exact, case-sensitive PostScript name into user slot `16..=255`.
+///
+/// Supported natively on macOS (CoreText) and Linux (FreeType). On macOS, if the scene also draws
+/// rasterized `v.text_box` text in the same slot, pass `FontSpec { slot, spec: postscript_name }`
+/// because this call activates the collection in process scope. On Windows, extract a standalone
+/// font with `ttc_extract_face_by_psname` and pass its path to `register_font_file`.
+pub fn register_font_face(path: str, postscript_name: str, slot: u8) -> bool needs { TextHost } {
+    if path.len() == 0 || path.contains("#") || slot < ui.FACE_USER { return false }
+    if !sfnt_valid_psname(postscript_name) || postscript_name.contains("#") { return false }
+    register_font_file("$path#$postscript_name", slot)
+}
+
+/// Lists the PostScript name (`name` table `nameID == 6`) of every face in a `.ttc`/`.otc`
+/// (`ttcf` v1 or v2) or standalone `.ttf`/`.otf` buffer, in face-index order.
+/// A face with no valid `nameID == 6` record produces `""` so indices stay aligned with the file.
+pub fn ttc_list_faces(data: [u8]) -> Vec<str> fails { Error } {
+    let offs = sfnt_face_offsets(data)?
+    let names = Vec.with_capacity<str>(offs.len())
+    for i in 0..offs.len() {
+        let recs = sfnt_read_tables(data, offs[i])?
+        names.push(sfnt_face_psname(data, recs.view_of())?)
+    }
+    names
+}
+
+/// Extracts the single face matching `postscript_name` (exact, case-sensitive `nameID == 6`) from
+/// a `.ttc`/`.otc` collection into a standalone `.ttf`/`.otf` byte buffer with 4-byte-aligned
+/// tables and a recomputed `head.checkSumAdjustment`. For a standalone `.ttf`/`.otf`, returns a
+/// copy when its PostScript name matches. Fails if the name is invalid, missing, or ambiguous.
+pub fn ttc_extract_face_by_psname(data: [u8], postscript_name: str) -> Vec<u8> fails { Error } {
+    if !sfnt_valid_psname(postscript_name) {
+        fail err(ErrorKind.Io, "invalid PostScript name '$postscript_name'")
+    }
+    let offs = sfnt_face_offsets(data)?
+    let is_ttc = sfnt_tag_eq(data, 0, "ttcf")
+    let found_off: Option<u64> = .None
+    let found_recs: Vec<SfntTableRec> = []
+    for i in 0..offs.len() {
+        let recs = sfnt_read_tables(data, offs[i])?
+        let name = sfnt_face_psname(data, recs.view_of())?
+        if name == postscript_name {
+            if found_off is .Some(_) {
+                fail err(ErrorKind.Io, "ambiguous PostScript name '$postscript_name' in font collection")
+            }
+            found_off = .Some(offs[i])
+            found_recs = move recs
+        }
+    }
+    let .Some(face_off) = found_off else {
+        fail err(ErrorKind.Io, "PostScript name '$postscript_name' not found in font")
+    }
+    if !is_ttc {
+        let copy = Vec.with_capacity<u8>(data.len())
+        for i in 0..data.len() { copy.push(data[i]) }
+        return copy
+    }
+    let dir_size = 12 + 16 * found_recs.len()
+    let total = dir_size
+    for i in 0..found_recs.len() {
+        let padded = (found_recs[i].length + 3) & 0xFFFFFFFFFFFFFFFCu64
+        if padded > TTC_MAX_EXTRACT_BYTES || total > TTC_MAX_EXTRACT_BYTES - padded {
+            fail err(ErrorKind.Io, "extracted font face exceeds 256 MiB limit")
+        }
+        total += padded
+    }
+    let head_tag = sfnt_tag_u32('h', 'e', 'a', 'd')
+    let buf = std.bytes.Bytes.with_capacity(total)
+    // Preserve the face's 12-byte sfnt offset table (sfntVersion, numTables, searchRange, ...).
+    buf.push_bytes(data[face_off..face_off + 12])
+    let cursor = dir_size
+    let head_new_off: Option<u64> = .None
+    for i in 0..found_recs.len() {
+        let r = found_recs[i]
+        let is_head = r.tag == head_tag && r.length >= 12
+        let csum = sfnt_checksum(data[r.offset..r.offset + r.length], is_head)
+        buf.push_u32_be(r.tag)
+        buf.push_u32_be(csum)
+        buf.push_u32_be(cursor.to_u32())
+        buf.push_u32_be(r.length.to_u32())
+        if is_head { head_new_off = .Some(cursor) }
+        cursor += (r.length + 3) & 0xFFFFFFFFFFFFFFFCu64
+    }
+    for i in 0..found_recs.len() {
+        let r = found_recs[i]
+        let is_head = r.tag == head_tag && r.length >= 12
+        if is_head {
+            buf.push_bytes(data[r.offset..r.offset + 8])
+            buf.push_u32_be(0u32)
+            buf.push_bytes(data[r.offset + 12..r.offset + r.length])
+        } else {
+            buf.push_bytes(data[r.offset..r.offset + r.length])
+        }
+        let rem = r.length % 4
+        if rem != 0 {
+            for _ in 0..(4 - rem) { buf.push_byte(0u8) }
+        }
+    }
+    let out = std.bytes.Bytes.into_vec(move buf)
+    if head_new_off is .Some(hoff) {
+        let whole = sfnt_checksum(out.view_of(), false).to_u64()
+        let adj = ((SFNT_CHECKSUM_MAGIC + 0x100000000u64 - whole) & 0xFFFFFFFFu64).to_u32()
+        sfnt_put_be_u32(mut out, hoff + 8, adj)
+    }
+    out
+}

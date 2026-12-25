@@ -1,0 +1,63 @@
+# Set type and move the frame
+
+Design the resting picture. Draw a spine through the important left edges, a baseline through comparable figures and a box for the longest label. In `CanvasSpec.hd1080p60()` the corners are 960×540 **points** apart. A one-point rule is two output pixels.
+
+## A squeezed, outlined headline
+
+This helper fits beside [Copper Relay's painter](../examples/copper_relay.blood). Call `headline(mut v, mut stage)` inside the root stack on a spare title frame. The word is laid out once per draw at its full size. A layer squeezes the finished ink about the center.
+
+```blood
+priv fn headline(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let ink = ui.Color.srgb(248u8, 236u8, 205u8, 1.0)
+    let edge = ui.Color.srgb(170u8, 47u8, 16u8, 1.0)
+    let style = bloodshot.TypeStyle.new(108.0, ui.FACE_SEMIBOLD, ink).tracking(-0.035)
+    let x = 480.0 - style.width("RELAY") * 0.5
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, sx: 0.82 })
+    stage.type_line(mut v, "title", "RELAY", x, 196.0, style)
+    stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+        radius_px: 0.0, spread_px: 3.0, dx_px: 0.0, dy_px: 0.0, tint: edge
+    }))
+    stage.layer_end(v)
+}
+```
+
+[DropShadow](../../../src/stage/effects/drop_shadow.blood) expands alpha **behind** the fill. Spread is 0–12 physical pixels before the transform. At `sx: 0.82` a 3 px outline becomes 2.46 px horizontally. Check the hole in the R. For an open-face look on a solid ground, match the fill to that ground. For a whole paragraph choose a face with the right proportions.
+
+## Set the line by ink
+
+- **Measure what you draw.** `TypeStyle.width` pairs with `Stage.type_line`. Try −0.04 em for a poster, natural spacing for body copy, +0.08 em for an uppercase label. At 80 pt the first removes 3.2 pt per gap. Inspect pairs at 1:1.
+- **Measure once where accuracy matters.** In the constructor `exact_advance` places the next run, `exact_ink` locates visible edges and `TypeBox.measure` gets baseline and cap height. `draw_text_tracked_at` accepts `exact_char_offsets`. For a registered file use [FaceTable.measure](../../../src/stage/text/type_style.blood) and `covers`. Test every glyph, punctuation included. Platform fallback can change both ink and metrics.
+- **Load a face from a `.ttc`/`.otc` collection.** On macOS and Linux, pass `"path#PostScriptName"` to `register_font_file` or call [`register_font_face`](../../../src/stage/text/font_collection.blood) (slots `16..=255`, exact case-sensitive PostScript name). On macOS, also pass `FontSpec { slot, spec: postscript_name }` when drawing rasterized `v.text_box` in that slot. Inspect names with `ttc_list_faces`; on Windows, extract a standalone font with `ttc_extract_face_by_psname` first.
+- **Reserve the widest number.** Keep the decimal, unit and suffix still. Align by the decimal or use fixed cells. Verify the frame that gains a digit and the frame that loses one.
+- **Reveal one thought.** Pass a [TextReveal](../../../src/stage/text/reveal.blood) to `Stage.text`. Use `RollUp` in a clipped slot, `InkSweep` over a fixed line, `LetterRise` over a matching ground, `KerningSnap` for a title, `Odometer` for digits. Land the stressed word on the voice. Start the hold after `settled_ns`.
+- **For independent glyphs** build `SfText.animator_layout` once. [Stage.animated_text](../../../src/stage/text_animator.blood) takes a `TextAnimator` stack and [RangeSelector](../../../src/stage/text/text_animator_range.blood) slices. Animate by grapheme, non-space character, word or line. `animated_text_along` takes path segments. Handle the returned error, especially `MissingOutline`. These letters consume triangles.
+
+## Panels, glass and light
+
+Use `Stage.surface` with `bloodshot.gpu.Surface.sculpted(radius)`, `.brushed(radius)` or `.glass(radius)`. Put content above the surface. For flat rules, discs and labels (as in [Copper Relay](../examples/copper_relay.blood)), prefer `draw_panel_spec` with `PanelSpec` and `draw_text_spec` with `TextSpec` ([stage_specs](../../../src/stage/stage_specs.blood)). Set nested radii from the same center: `inner = max(0, outer − inset)`. Move an edge behind the glass so the refraction is visible. Check small type over the palest and darkest frames after the [grade](grade.md).
+
+A [LayerTransform](../../../src/stage/layer/transform.blood) transforms and fades a group once. Rotation is in degrees; blur is in pixels. Bracket flat, non-nested runs. Layers composite above unlayered art in declaration order. Up to 64 layers, [16 effects per layer](../../../src/stage/effects/contract.blood). Use `Stage.place_bleed` or `bleed_begin(v)` / `bleed_end(v)` for deliberate exits across an edge.
+
+**Ink in water.** Leave the root unfilled. Call `water(mut stage, bloodshot.secs(sample.t_ns))` inside the painter. [Stage.ink_water](../../../src/stage/frame.blood) keeps a full-frame field fixed under the vector camera. The wave starts at the receiver on contact and lasts 2.5 seconds.
+
+```blood
+priv fn water(mut stage: bloodshot.Stage, now: f32) {
+    let wave = bloodshot.gpu.InkPulse.fired(802.0, 270.0, 1.5, now, 0.8)
+    let field = bloodshot.gpu.InkWater.new().with_drop(802.0, 270.0).with_pulse(0, wave)
+    stage.ink_water(stage.canvas, field, now)
+}
+```
+
+[InkWater](../../../src/shading/stamps/ink_water.blood) holds six pulse slots and costs three shader rects. Its [Metal pass](../../../src/mac/shaders/shader_ink_local.metal.inc) defaults to a `#0A0A0A` ground in sRGB; chain `.with_ground(color)` for a custom backdrop, `.looped(period_s)` for a closed circular drift orbit (bit-identical at `t = 0` and `t = period_s`), or set `linear: true` to write and composite in linear light. When drawn in the same frame as `Scene3D`, `InkWater` composites on top of the 3D image and does not affect `BLOODSHOT_AOV=matte`. For light in the foreground, use `Stage.shader`. Pair `optical_beam_rect` with [ShaderKind.beam](../../../src/shading/stamps/shader.blood) for `OpticalBeam`, or `ShaderKind.hatch` for `HatchSpan`. Let the camera project the stamp. [Budget](../../../src/scene/budget.blood) each pass for 256 shader rects; each frame gets 4,096 quads, 4,096 strokes and 4,096 UI triangles.
+
+## Give each mark an owner
+
+| Subject | Start here | Test |
+|---|---|---|
+| Diagram | [Sketch.path](../../../src/stage/sketch_path.blood), [bezier_arc](../../../src/stage/sketch.blood), `quad_t_at_arc`, `arrow_head` | Share one distance between the packet and trail head. Sample an earlier distance for the tail. Meet the node at its edge. |
+| Animated shape | [ShapePath](../../../src/stage/shape/path.blood): `rectangle`, `ellipse`, `polystar`, `merge_paths`, `round_corners`, `offset_path`, `trim_paths`, `to_sketch` | Check closed contours and winding. Trim start/end are percentages. |
+| Chart | [draw_bar_chart, draw_sparkline](../../../src/stage/kit/charts.blood) | Keep a common zero for bar lengths. Preserve units, ties and mark identity through sorting. Inspect f−1, f, f+1 at rank changes. |
+| Interface | [Cursor](../../../src/stage/kit/cursor.blood), [menus](../../../src/stage/kit/menus.blood), [terminal](../../../src/stage/kit/terminal.blood), [tokens](../../../src/stage/kit/token_stream.blood), [annotations](../../../src/stage/kit/annotate.blood) | Land the hotspot, compress on press, show a response before moving on. Group typing in bursts. |
+| Symbol | `ImageSpec.sf_symbol` on supported systems or an asset in `Scene.images`, then `Stage.image` | Slots are 1–64. Check optical size and the target backend. |
+
+Watch once at the smallest delivery size. If the viewer has to pause, first give the eye more time in a stationary frame.

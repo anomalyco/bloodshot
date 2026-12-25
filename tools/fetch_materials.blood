@@ -1,0 +1,541 @@
+/// Fetch and verify pinned CC0 PBR material packs into `assets/materials/<slug>/`.
+///
+/// Uses `std` only (plus `curl` for HTTPS downloads). Reads `assets/materials/manifest.toml`
+/// (schema v1), refuses unpinned/pending entries or non-HTTPS URLs, verifies SHA-256 digests
+/// before atomically installing each pack, and optionally converts 16-bit PNG normal/height maps
+/// into lossless `.bm16` tiles so 16-bit normals never staircase through an 8-bit decoder.
+///
+/// `.bm16` layout (20-byte LE header + payload): `BM16` magic, version u32 (1), width u32,
+/// height u32, channels u32 (4 = RGBA16Unorm normal, 1 = R16Unorm height), then LE u16 pixels.
+namespace tools.fetch_materials
+
+priv const SCHEMA_VERSION: i64 = 1
+priv const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024
+priv const CHUNK_BYTES: u64 = 1024 * 1024
+priv const MAX_PNG_DIM: u64 = 65536
+priv const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+priv const ALLOWED_STEMS: [str; 10] = [
+    "albedo", "normal", "nor_gl", "nor_dx", "roughness",
+    "metallic", "ao", "height", "disp", "coat_roughness",
+]
+priv const ALLOWED_EXTS: [str; 3] = ["png", "jpg", "jpeg"]
+
+priv const HELP: str = """
+    usage: fetch_materials [-h] [--manifest MANIFEST] [--dest DEST] [--list]
+                           [--check] [--verify] [--prep-16bit]
+                           [slugs ...]
+
+    Fetch and verify pinned CC0 PBR material packs.
+
+    positional arguments:
+      slugs                Pack slug(s) to download from manifest.toml
+
+    options:
+      -h, --help           show this help message and exit
+      --manifest MANIFEST  Path to manifest.toml
+      --dest DEST          Destination directory for packs
+      --list               List registered packs and status
+      --check              Validate manifest schema and checksum formatting
+      --verify             Verify SHA-256 checksums of installed packs
+      --prep-16bit         Convert 16-bit PNG normal/height maps into lossless
+                           .bm16 tiles after download
+    """
+
+priv struct Refused { detail: str }
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+// ── Validation ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn is_valid_slug(slug: str) -> bool {
+    if slug.len() == 0 || slug.len() > 128 || slug.contains("..") { return false }
+    let b0 = slug.byte(0)
+    if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9')) { return false }
+    for i in 1..slug.len() { if !is_bare(slug.byte(i)) && slug.byte(i) != '.' { return false } }
+    true
+}
+priv fn is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 { let b = s.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+priv fn is_valid_filename(name: str) -> bool {
+    let dot = name.find(".") catch { NotFound { .. } => return false }
+    std.slice.any(ALLOWED_STEMS, |s| s == name[0..dot]) && std.slice.any(ALLOWED_EXTS, |e| e == name[dot + 1..])
+}
+priv fn is_https_url(url: str) -> bool {
+    let p = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    p.scheme == "https" && p.host.len() > 0
+}
+priv fn load_manifest(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let root = parse_toml(std.sys.Fs.read(path)?)?
+    let ok = if t_find(root, "schema_version") is .Some(i) { root[i].val is .Int { val } && val == SCHEMA_VERSION } else { false }
+    if !ok { fail refused("unsupported manifest schema_version: ${py_repr_at(root, "schema_version")}") }
+    let .Some(pi) = t_find(root, "packs") else { fail refused("manifest missing [packs] table") }
+    match move std.mem.replace(mut root[pi].val, .Bool { val: false }) {
+        .Table { entries, .. } => entries
+        _ => fail refused("manifest missing [packs] table")
+    }
+}
+priv fn check_metric(slug: str, entries: [Entry], key: str, allow_zero: bool, mut errs: Vec<str>) {
+    let .Some(i) = t_find(entries, key) else { return }
+    match entries[i].val {
+        .Int { val } => if (allow_zero && val < 0) || (!allow_zero && val <= 0) { errs.push("$slug: $key out of range ($val)") }
+        .Float { val } => if !std.f64.is_finite(val) { errs.push("$slug: $key must be a finite number") }
+            else if (allow_zero && val < 0.0) || (!allow_zero && val <= 0.0) { errs.push("$slug: $key out of range (${py_fmt_f64(val)})") }
+        _ => errs.push("$slug: $key must be a finite number")
+    }
+}
+priv fn validate_pack(slug: str, entry: TomlVal) -> Vec<str> {
+    let errs: Vec<str> = []
+    if !is_valid_slug(slug) { errs.push("${py_repr_str(slug)}: invalid slug") }
+    let .Table { entries, .. } = entry else { errs.push("$slug: entry must be a table"); return errs }
+    let status = get_str(entries, "status") ?? ""
+    if status != "verified" && status != "pending" {
+        errs.push("$slug: status must be 'verified' or 'pending', got ${py_repr_at(entries, "status")}")
+    }
+    check_metric(slug, entries, "tile_m", false, mut errs)
+    check_metric(slug, entries, "height_scale_m", true, mut errs)
+    if t_find(entries, "normal_convention").is_some() {
+        let conv = get_str(entries, "normal_convention") ?? ""
+        if conv != "gl" && conv != "dx" {
+            errs.push("$slug: normal_convention must be 'gl' or 'dx', got ${py_repr_at(entries, "normal_convention")}")
+        }
+    }
+    if status != "verified" { return errs }
+    let .Some(files) = get_table(entries, "files") else {
+        errs.push("$slug: verified pack must declare a non-empty [packs.$slug.files] table")
+        return errs
+    }
+    if files.len() == 0 { errs.push("$slug: verified pack must declare a non-empty [packs.$slug.files] table"); return errs }
+    for f in files {
+        if !is_valid_filename(f.key) { errs.push("$slug: invalid file name ${py_repr_str(f.key)}"); continue }
+        let .Table { entries: spec, .. } = f.val else { errs.push("$slug/${f.key}: file entry must be a table"); continue }
+        if !(if get_str(spec, "url") is .Some(u) { is_https_url(u) } else { false }) {
+            errs.push("$slug/${f.key}: url must be an https:// URL")
+        }
+        if !(if get_str(spec, "sha256") is .Some(h) { is_sha256(h) } else { false }) {
+            errs.push("$slug/${f.key}: sha256 must be 64 lowercase hex characters")
+        }
+    }
+    errs
+}
+
+// ── Files, SHA-256 & PNG-16 ────────────────────────────────────────────────────────────────────
+
+priv fn is_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }).kind == kind
+}
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    loop {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = (p - a.to_i32()).abs()
+    let pb = (p - b.to_i32()).abs()
+    let pc = (p - c.to_i32()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+/// Decodes a non-interlaced 16-bit PNG (gray/RGB/RGBA) to raw big-endian pixel bytes.
+priv fn decode_png16(data: [u8]) -> (u64, u64, u64, Vec<u8>) fails { Refused } {
+    if data.len() < 33 || !std.bytes.eq(data[0..8], PNG_SIG) { fail refused("not a PNG file") }
+    let pos: u64 = 8
+    let width: u64 = 0
+    let height: u64 = 0
+    let depth = 0u8
+    let ct = 0u8
+    let saw_ihdr = false
+    let idat: Vec<u8> = []
+    while pos + 8 <= data.len() {
+        let len = std.bytes.load_u32_be(data, pos).to_u64()
+        let ctype = data[pos + 4..pos + 8]
+        pos += 8
+        if pos + len + 4 > data.len() { fail refused("truncated PNG chunk") }
+        let chunk = data[pos..pos + len]
+        if std.hash.crc32_from(std.hash.crc32(ctype), chunk) != std.bytes.load_u32_be(data, pos + len) {
+            fail refused("PNG CRC mismatch in b${py_repr_str(std.bytes.to_str(ctype) ?? "????")}")
+        }
+        pos += len + 4
+        if std.bytes.eq(ctype, b"IHDR") {
+            if len != 13 || saw_ihdr { fail refused("invalid IHDR chunk") }
+            width = std.bytes.load_u32_be(chunk, 0).to_u64()
+            height = std.bytes.load_u32_be(chunk, 4).to_u64()
+            depth = chunk[8]
+            ct = chunk[9]
+            if chunk[10] != 0 || chunk[11] != 0 || chunk[12] != 0 { fail refused("interlaced or non-standard PNG is not supported") }
+            saw_ihdr = true
+        } else if std.bytes.eq(ctype, b"IDAT") { idat.push_bytes(chunk) }
+        else if std.bytes.eq(ctype, b"IEND") { break }
+    }
+    if !saw_ihdr || width == 0 || height == 0 { fail refused("missing PNG IHDR") }
+    if depth != 16 { fail refused("expected 16-bit PNG, got $depth-bit") }
+    let ch: u64 = match ct { 0 => 1, 2 => 3, 6 => 4, _ => fail refused("unsupported PNG color type $ct") }
+    if width > MAX_PNG_DIM || height > MAX_PNG_DIM { fail refused("PNG dimensions too large") }
+    let bpp = ch * 2
+    let stride = width * bpp
+    let expected = height * (1 + stride)
+    let raw = std.compress.deflate.inflate_zlib(idat, std.compress.deflate.Options { max_out: expected }) catch {
+        _ => fail refused("corrupt PNG zlib data")
+    }
+    if raw.len() != expected { fail refused("unexpected PNG decompressed byte length") }
+    let out: Vec<u8> = Vec.filled(height * stride, 0)
+    for y in 0..height {
+        let so = y * (1 + stride)
+        let doff = y * stride
+        let ft = raw[so]
+        for x in 0..stride {
+            let l = if x >= bpp { out[doff + x - bpp] } else { 0 }
+            let u = if y > 0 { out[doff - stride + x] } else { 0 }
+            let ul = if x >= bpp && y > 0 { out[doff - stride + x - bpp] } else { 0 }
+            let g = match ft {
+                0 => 0, 1 => l, 2 => u, 3 => ((l.to_u16() + u.to_u16()) >> 1).to_u8(), 4 => paeth(l, u, ul),
+                _ => fail refused("unsupported PNG filter type $ft")
+            }
+            out[doff + x] = raw[so + 1 + x].wrapping_add(g)
+        }
+    }
+    (width, height, ch, out)
+}
+/// Converts a 16-bit PNG into `.bm16`. Returns `false` if `src` is not a 16-bit PNG.
+priv fn convert_png16_to_bm16(src: str, dst: str, want_ch: u64, flip_y: bool) -> bool
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let data = std.sys.Fs.read(src)?
+    if data.len() < 29 || !std.bytes.eq(data[0..8], PNG_SIG) || !std.bytes.eq(data[12..16], b"IHDR") || data[24] != 16 { return false }
+    let (w, h, ch, px) = decode_png16(data)?
+    let name = std.path.file_name(src) ?? src
+    if want_ch == 4 && ch != 3 && ch != 4 { fail refused("$name: expected RGB/RGBA 16-bit PNG for normal map, got $ch channels") }
+    if want_ch == 1 && ch != 1 { fail refused("$name: expected grayscale 16-bit PNG for height map, got $ch channels") }
+    let out = std.bytes.Bytes.with_capacity(20 + w * h * want_ch * 2)
+    out.push_bytes(b"BM16")
+    out.push_u32_le(1u32)
+    out.push_u32_le(w.to_u32())
+    out.push_u32_le(h.to_u32())
+    out.push_u32_le(want_ch.to_u32())
+    for i in 0..w * h {
+        if want_ch == 4 {
+            let so = i * ch * 2
+            let g0 = std.bytes.load_u16_be(px, so + 2)
+            out.push_u16_le(std.bytes.load_u16_be(px, so))
+            out.push_u16_le(if flip_y { 65535u16 - g0 } else { g0 })
+            out.push_u16_le(std.bytes.load_u16_be(px, so + 4))
+            out.push_u16_le(if ch == 4 { std.bytes.load_u16_be(px, so + 6) } else { 65535u16 })
+        } else { out.push_u16_le(std.bytes.load_u16_be(px, i * 2)) }
+    }
+    std.sys.Fs.write_atomic(dst, out.view_of())?
+    true
+}
+priv fn prep_16bit_dir(pack_dir: str, normal_conv: str) -> Vec<str> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let out: Vec<str> = []
+    for name in ["normal.png", "nor_gl.png", "nor_dx.png"] {
+        let src = std.path.join(pack_dir, name)
+        if is_kind(src, .File) {
+            let flip = normal_conv == "dx" || name == "nor_dx.png"
+            if convert_png16_to_bm16(src, std.path.join(pack_dir, "normal.bm16"), 4, flip)? {
+                out.push("$name -> normal.bm16${if flip { " (Y-flipped)" } else { "" }}")
+            }
+            break
+        }
+    }
+    for name in ["height.png", "disp.png"] {
+        let src = std.path.join(pack_dir, name)
+        if is_kind(src, .File) {
+            if convert_png16_to_bm16(src, std.path.join(pack_dir, "height.bm16"), 1, false)? { out.push("$name -> height.bm16") }
+            break
+        }
+    }
+    out
+}
+priv fn render_pack_toml(slug: str, entries: [Entry], conv_override: Option<str>) -> str {
+    let lines: Vec<str> = ["# Generated by tools/fetch_materials.blood from assets/materials/manifest.toml", "slug = \"$slug\""]
+    for key in ["license", "source", "resolution"] {
+        if get_str(entries, key) is .Some(raw) { lines.push("$key = \"${raw.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    }
+    for key in ["tile_m", "height_scale_m"] {
+        if t_find(entries, key) is .Some(i) { lines.push("$key = ${py_str(entries[i].val)}") }
+    }
+    lines.push("normal_convention = \"${conv_override ?? (get_str(entries, "normal_convention") ?? "gl")}\"")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+// ── Download & Atomic Install ──────────────────────────────────────────────────────────────────
+
+priv fn download_verified(url: str, expected_sha256: str, dst: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    if !is_https_url(url) { fail refused("refusing non-HTTPS URL: $url") }
+    let fname = std.path.file_name(dst) ?? dst
+    let tmp = "$dst.part"
+    defer { std.sys.Fs.remove(tmp) ?? () }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-g", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "60",
+        "--speed-time", "60", "--speed-limit", "1", "--max-filesize", "$MAX_FILE_BYTES", "-A", "bloodshot-fetch-materials/1", "-o",
+        tmp.clone(), "--", url.clone()]
+    let ran = std.sys.Process.run_status(cmd)?
+    match ran.status {
+        .Code { code: 0 } => {}
+        .Code { code: 63 } => fail refused("$fname: exceeds $MAX_FILE_BYTES byte safety limit")
+        other => {
+            let said = ran.stderr.trim()
+            fail refused(if said.len() > 0 { "$fname: $said" } else { "$fname: download failed ($other)" })
+        }
+    }
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(tmp))?.len > MAX_FILE_BYTES {
+        fail refused("$fname: exceeds $MAX_FILE_BYTES byte safety limit")
+    }
+    let got = sha256_file(tmp)?
+    if !std.crypto.ct_eq(got, expected_sha256) { fail refused("$fname: SHA-256 mismatch (expected $expected_sha256, got $got)") }
+    std.sys.Fs.rename(tmp, dst)?
+}
+priv fn make_stage_dir(dest_root: str, slug: str) -> (str, i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(slug)
+    loop (n: u64 = nonce) {
+        let stage = std.path.join(dest_root, ".tmp-$slug-$pid-$n")
+        let made = try { std.sys.Fs.create_dir_mode(stage, 448u32)?; true } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if made { return (stage, pid) }
+        continue(n + 1)
+    }
+}
+priv fn ensure_under_dest(dest: str, path: str, label: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let is_link = try { std.sys.Fs.lstat(path)?.kind == .Symlink } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+    }
+    if is_link { fail refused("$label: refusing symlink inside destination") }
+    if !std.path.is_under_in(std.path.host_flavor(), std.sys.Fs.resolve(path)?, dest) {
+        fail refused("$label: path escapes destination '$dest'")
+    }
+}
+priv fn install_pack_atomic(slug: str, entry: TomlVal, dest_root: str, prep_16bit: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let errs = validate_pack(slug, entry)
+    if errs.len() > 0 { fail refused(std.text.join(errs, "; ")) }
+    let .Table { entries, .. } = entry else { fail refused("$slug: entry must be a table") }
+    if (get_str(entries, "status") ?? "") != "verified" {
+        fail refused("$slug: refusing to fetch unpinned entry with status=${py_repr_at(entries, "status")}; pin exact https:// URLs and SHA-256 checksums in assets/materials/manifest.toml first")
+    }
+    let dest = std.sys.Fs.resolve(dest_root)?
+    std.sys.Fs.make_dir_all(dest)?
+    dest = std.sys.Fs.resolve(dest)?
+    let target = std.path.join(dest, slug)
+    ensure_under_dest(dest, target, slug)?
+    let (stage, pid) = make_stage_dir(dest, slug)?
+    let backup = std.path.join(dest, ".bak-$slug-$pid")
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    ensure_under_dest(dest, stage, slug)?
+    ensure_under_dest(dest, backup, slug)?
+    if get_table(entries, "files") is .Some(files) {
+        for fname in sorted_keys(files) {
+            if get_table(files, fname) is .Some(spec) {
+                let dst = std.path.join(stage, fname)
+                ensure_under_dest(stage, dst, "$slug/$fname")?
+                download_verified(get_str(spec, "url") ?? "", get_str(spec, "sha256") ?? "", dst)?
+            }
+        }
+    }
+    let converted: Vec<str> = if prep_16bit { prep_16bit_dir(stage, get_str(entries, "normal_convention") ?? "gl")? } else { [] }
+    let flipped = std.slice.any(converted, |c| c.contains("normal.bm16") && c.contains("Y-flipped"))
+    std.sys.Fs.write_atomic(std.path.join(stage, "pack.toml"), render_pack_toml(slug, entries, if flipped { .Some("gl") } else { .None }))?
+    ensure_under_dest(dest, target, slug)?
+    ensure_under_dest(dest, backup, slug)?
+    if std.sys.Fs.exists(backup)? { std.sys.Fs.remove_tree(backup)? }
+    if std.sys.Fs.exists(target)? { std.sys.Fs.rename(target, backup)? }
+    try { std.sys.Fs.rename(stage, target)? } catch {
+        std.sys.IoError { kind, path } => {
+            if (std.sys.Fs.exists(backup) ?? false) && !(std.sys.Fs.exists(target) ?? true) { std.sys.Fs.rename(backup, target) ?? () }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if std.sys.Fs.exists(backup)? { std.sys.Fs.remove_tree(backup)? }
+    converted
+}
+
+// ── Commands & CLI ─────────────────────────────────────────────────────────────────────────────
+
+priv fn cmd_list(packs: [Entry], dest_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if packs.len() == 0 { std.sys.Stdio.write_out("(no packs registered in manifest)\n")?; return 0 }
+    for slug in sorted_keys(packs) {
+        let .Some(i) = t_find(packs, slug) else { continue }
+        let (status, nf, tile) = match packs[i].val {
+            .Table { entries, .. } => (
+                if t_find(entries, "status") is .Some(si) { py_str(entries[si].val) } else { "unknown" },
+                if get_table(entries, "files") is .Some(fs) { fs.len() } else { 0 },
+                if t_find(entries, "tile_m") is .Some(ti) { py_str(entries[ti].val) } else { "1.0" },
+            )
+            _ => ("invalid", 0u64, "?")
+        }
+        std.sys.Stdio.write_out("$slug\tstatus=$status\tfiles=$nf\ttile_m=$tile\t${if is_kind(std.path.join(dest_root, slug), .Dir) { "installed" } else { "absent" }}\n")?
+    }
+    0
+}
+priv fn cmd_check(packs: [Entry], manifest_path: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let errors: Vec<str> = []
+    let verified: u64 = 0
+    let pending: u64 = 0
+    for slug in sorted_keys(packs) {
+        let .Some(i) = t_find(packs, slug) else { continue }
+        for e in validate_pack(slug, packs[i].val) { errors.push(e.clone()) }
+        if packs[i].val is .Table { entries, .. } {
+            let st = get_str(entries, "status") ?? ""
+            if st == "verified" { verified += 1 } else if st == "pending" { pending += 1 }
+        }
+    }
+    if errors.len() > 0 { for e in errors { std.sys.Stdio.eprintln("error: $e") }; return 1 }
+    std.sys.Stdio.write_out("ok: $manifest_path (${packs.len()} packs: $verified verified, $pending pending)\n")?
+    0
+}
+priv fn cmd_verify(packs: [Entry], dest_root: str, slugs: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let targets: Vec<str> = []
+    if slugs.len() > 0 { for s in slugs { targets.push(s.clone()) } }
+    else { for s in sorted_keys(packs) { if is_kind(std.path.join(dest_root, s), .Dir) { targets.push(s.clone()) } } }
+    if targets.len() == 0 { std.sys.Stdio.write_out("ok: no downloaded packs to verify\n")?; return 0 }
+    let bad: u64 = 0
+    for slug in targets {
+        let .Some(i) = t_find(packs, slug) else {
+            std.sys.Stdio.eprintln("error: unknown pack ${py_repr_str(slug)}")
+            bad += 1
+            continue
+        }
+        let .Table { entries, .. } = packs[i].val else {
+            std.sys.Stdio.eprintln("error: $slug: pack is not verified/pinned in manifest")
+            bad += 1
+            continue
+        }
+        if (get_str(entries, "status") ?? "") != "verified" {
+            std.sys.Stdio.eprintln("error: $slug: pack is not verified/pinned in manifest")
+            bad += 1
+            continue
+        }
+        let pack_dir = std.path.join(dest_root, slug)
+        if !is_kind(pack_dir, .Dir) {
+            std.sys.Stdio.eprintln("error: $slug: not installed at $pack_dir")
+            bad += 1
+            continue
+        }
+        let .Some(files) = get_table(entries, "files") else {
+            std.sys.Stdio.eprintln("error: $slug: missing files table")
+            bad += 1
+            continue
+        }
+        for fname in sorted_keys(files) {
+            let .Some(spec) = get_table(files, fname) else {
+                std.sys.Stdio.eprintln("error: $slug/$fname: file entry must be a table")
+                bad += 1
+                continue
+            }
+            let .Some(want) = get_str(spec, "sha256") else {
+                std.sys.Stdio.eprintln("error: $slug/$fname: missing sha256")
+                bad += 1
+                continue
+            }
+            let fp = std.path.join(pack_dir, fname)
+            if !is_kind(fp, .File) {
+                std.sys.Stdio.eprintln("error: $slug: missing $fname")
+                bad += 1
+                continue
+            }
+            let got = sha256_file(fp)?
+            if !std.crypto.ct_eq(got, want) {
+                std.sys.Stdio.eprintln("error: $slug/$fname: SHA-256 mismatch (expected $want, got $got)")
+                bad += 1
+            }
+        }
+    }
+    if bad > 0 { return 1 }
+    std.sys.Stdio.write_out("ok: verified ${targets.len()} pack(s)\n")?
+    0
+}
+/// Walks up from `.` to find the repo root holding `assets/materials/manifest.toml`.
+priv fn default_root() -> str needs { std.sys.Fs } {
+    let cur = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return "." }
+    let start = cur.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(cur, "assets/materials/manifest.toml")) ?? false { return cur }
+        let parent = std.path.parent(cur) catch { NotFound { .. } => break }
+        if parent == cur { break }
+        cur = parent
+    }
+    start
+}
+priv fn usage_err(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${HELP[0..(HELP.find("\n\n") ?? HELP.len() - 1) + 1]}fetch_materials: error: $msg")
+    2
+}
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let manifest_arg: Option<str> = .None
+    let dest_arg: Option<str> = .None
+    let do_list = false
+    let do_check = false
+    let do_verify = false
+    let prep_16bit = false
+    let slugs: Vec<str> = []
+    let pos_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if pos_only {
+            slugs.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { pos_only = true }
+        else if a == "-h" || a == "--help" { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
+        else if a == "--list" { do_list = true } else if a == "--check" { do_check = true }
+        else if a == "--verify" { do_verify = true } else if a == "--prep-16bit" { prep_16bit = true }
+        else if a == "--manifest" {
+            if i + 1 >= args.len() { return usage_err("argument --manifest: expected one argument") }
+            manifest_arg = .Some(args[i + 1].clone())
+            i += 1
+        }
+        else if a.starts_with("--manifest=") { manifest_arg = .Some(a[11..].clone()) }
+        else if a == "--dest" {
+            if i + 1 >= args.len() { return usage_err("argument --dest: expected one argument") }
+            dest_arg = .Some(args[i + 1].clone())
+            i += 1
+        }
+        else if a.starts_with("--dest=") { dest_arg = .Some(a[7..].clone()) }
+        else if a.starts_with("-") && a != "-" { return usage_err("unrecognized arguments: $a") }
+        else { slugs.push(a.clone()) }
+        i += 1
+    }
+    let root = if manifest_arg.is_none() || dest_arg.is_none() { default_root() } else { "" }
+    let manifest_path = manifest_arg ?? std.path.join(root, "assets/materials/manifest.toml")
+    let packs = try { load_manifest(manifest_path)? } catch {
+        Refused { detail, .. } => { std.sys.Stdio.eprintln("error: $detail"); return 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); return 1 }
+    }
+    if do_check && !do_list { return cmd_check(packs, manifest_path)? }
+    let dest_root = try { std.sys.Fs.resolve(dest_arg ?? std.path.join(root, "assets/materials"))? } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); return 1 }
+    }
+    if do_list { return cmd_list(packs, dest_root)? }
+    if do_verify { return cmd_verify(packs, dest_root, slugs)? }
+    if slugs.len() == 0 { std.sys.Stdio.write_out("$HELP\n")?; return 2 }
+    for slug in slugs {
+        let idx: Option<u64> = if is_valid_slug(slug) { t_find(packs, slug) } else { .None }
+        let .Some(idx) = idx else { std.sys.Stdio.eprintln("error: unknown or invalid pack slug ${py_repr_str(slug)}"); return 1 }
+        let converted = try { install_pack_atomic(slug, packs[idx].val, dest_root, prep_16bit)? } catch {
+            Refused { detail, .. } => { std.sys.Stdio.eprintln("error: $detail"); return 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); return 1 }
+        }
+        let note = if converted.len() > 0 { " (${std.text.join(converted, ", ")})" } else { "" }
+        std.sys.Stdio.write_out("installed $slug -> ${std.path.join(dest_root, slug)}$note\n")?
+    }
+    0
+}
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); 1 } }
+    }
+}

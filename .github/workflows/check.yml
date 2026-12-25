@@ -1,0 +1,474 @@
+name: check
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.filter.outputs.mac }}
+      win: ${{ steps.filter.outputs.win }}
+      blood: ${{ steps.filter.outputs.blood }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - id: filter
+        name: Classify changed files
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]] || [[ -z "$BASE_SHA" ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            {
+              echo "mac=true"
+              echo "win=true"
+              echo "blood=true"
+            } >> "$GITHUB_OUTPUT"
+            echo "changes: mac=true win=true blood=true (event=$EVENT_NAME)"
+            exit 0
+          fi
+
+          mac=false
+          win=false
+          blood=false
+          mac_re='^(src/mac/|src/[^/]+\.h$|src/gpu/[^/]+\.h$|src/win/media_shared\.h$|src/package\.blood$|scripts/install-toolchain\.sh$|scripts/BLOOD|\.github/workflows/check\.yml$)'
+          win_re='^(src/win/|src/[^/]+\.h$|src/mac/err_shared\.h$|src/linux/[^/]+\.h$|src/linux/stamp/|src/gpu/[^/]+\.h$|src/package\.blood$|scripts/BLOOD|\.github/workflows/check\.yml$)'
+          docs_re='^((docs|skills)/|.*\.md$|LICENSE$|CODE_OF_CONDUCT\.md$|THIRD-PARTY-NOTICES\.md$)'
+
+          # Use diff-tree with --no-renames so a blobless checkout never fetches blobs,
+          # and capture outside process substitution so any error fails open to running all jobs.
+          if ! changed="$(git diff-tree --no-commit-id --name-only -r --no-renames "$BASE_SHA" HEAD)" || [[ -z "$changed" ]]; then
+            {
+              echo "mac=true"
+              echo "win=true"
+              echo "blood=true"
+            } >> "$GITHUB_OUTPUT"
+            echo "changes: mac=true win=true blood=true (fallback; base=$BASE_SHA)"
+            exit 0
+          fi
+
+          while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            if [[ "$f" =~ $mac_re ]]; then mac=true; fi
+            if [[ "$f" =~ $win_re ]]; then win=true; fi
+            if [[ ! "$f" =~ $docs_re ]]; then blood=true; fi
+          done <<< "$changed"
+
+          {
+            echo "mac=$mac"
+            echo "win=$win"
+            echo "blood=$blood"
+          } >> "$GITHUB_OUTPUT"
+          echo "changes: mac=$mac win=$win blood=$blood (base=$BASE_SHA)"
+
+  static:
+    name: Static checks (layout, budgets, hygiene, ABI, C23)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Static gates (layout, batch docs, file sizes, Obj-C/C & hygiene)
+        run: ./scripts/bloodshot static
+
+      - name: Install zlib headers if missing
+        run: |
+          if [ ! -f /usr/include/zlib.h ]; then
+            APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y -qq --no-install-recommends zlib1g-dev
+          fi
+
+      - name: Verify C23 headers and standalone Linux C sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          for h in src/gpu/pathtrace_camera_abi.h src/gpu/pathtrace_draw_abi.h src/gpu/pathtrace_map_abi.h src/gpu/cinema_abi.h src/gpu/color_transfer_abi.h src/posix_ipc.h src/baku_ipc.h src/take_ipc.h; do
+            printf '#include "%s"\n' "$h" | clang -std=c23 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only -I. -x c -
+          done
+          checked=0
+          while IFS= read -r f; do
+            case "$f" in
+              src/linux/canvas.c|src/linux/compute.c|src/linux/custom.c|src/linux/stamp/*|src/linux/trace/gpu/*|src/linux/unsupported.c) continue ;;
+            esac
+            if grep -qE '#include[[:space:]]*[<"].*(pkg/|webgpu/|libav|libswscale|png\.h|GL/|fontconfig/|ft2build\.h|hb-(ft|ot)\.h|fribidi/|cairo/|unicode/|libexif/)' "$f"; then
+              continue
+            fi
+            extra=""
+            grep -q '^#define _GNU_SOURCE' "$f" || extra="-D_GNU_SOURCE"
+            clang -std=c23 $extra -Wall -Wextra -Werror -Wno-deprecated-builtins -fsyntax-only -I. "$f"
+            checked=$((checked + 1))
+          done < <(find src/linux -type f -name '*.c' | LC_ALL=C sort)
+          clang -std=c23 -Wall -Wextra -Werror -Wno-deprecated-builtins -fsyntax-only -I. src/linux/unsupported.c
+          checked=$((checked + 1))
+          [[ $checked -gt 0 ]]
+          echo "C23: 8 headers and $checked standalone Linux sources passed"
+
+  blood-gate-linux:
+    name: Blood gate (load, check, dag, lint)
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install build tools and Linux C headers
+        timeout-minutes: 10
+        run: |
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y -qq --no-install-recommends \
+            clang clang-20 zlib1g-dev rsync unzip curl xz-utils \
+            libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev \
+            libmagickwand-6.q16-dev pkg-config
+
+      - name: Cache pinned Blood 0.0.23 toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchain/blood-0.0.23-f3fc22cb0
+          key: toolchain-0.0.23-f3fc22cb0-${{ runner.os }}
+
+      - name: Install pinned Blood 0.0.23 toolchain and pkg/
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/install-toolchain.sh
+          tc_dir="$GITHUB_WORKSPACE/.toolchain/blood-0.0.23-f3fc22cb0"
+          test -x "$tc_dir/bin/blood"
+          test -d "$GITHUB_WORKSPACE/pkg/ui/linux"
+          # Blood 0.0.23+ requires BLOOD_CACHE_DIR outside the checkout and mode go-w.
+          cache_dir="$RUNNER_TEMP/blood-cache"
+          rm -rf "$cache_dir"
+          mkdir -m 700 "$cache_dir"
+          echo "BLOOD_BIN=$tc_dir/bin/blood" >> "$GITHUB_ENV"
+          echo "BLOOD_STD_STORE=$tc_dir/bin/std-store" >> "$GITHUB_ENV"
+          echo "BLOOD_CACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+
+      - name: Run Blood gate
+        run: |
+          set -euo pipefail
+          mkdir -p assets target
+          "$BLOOD_BIN" load .
+          "$BLOOD_BIN" check .
+          ./scripts/bloodshot dag
+          ./scripts/bloodshot lint --check
+          # Standalone nested tool workspaces each keep their own store.
+          (
+            cd tools/frames
+            export BLOOD_DB="$RUNNER_TEMP/frames-store"
+            "$BLOOD_BIN" load .
+            "$BLOOD_BIN" lint . --frozen
+            "$BLOOD_BIN" test frames_tests.blood --engine vm --frozen
+          )
+          (
+            cd tools/shot
+            export BLOOD_DB="$RUNNER_TEMP/shot-store"
+            "$BLOOD_BIN" load .
+            "$BLOOD_BIN" lint . --frozen
+            "$BLOOD_BIN" test shot_tests.blood --engine vm --frozen
+          )
+          (
+            cd tools/linux_stamps_routes
+            export BLOOD_DB="$RUNNER_TEMP/lsr-store"
+            "$BLOOD_BIN" load .
+            "$BLOOD_BIN" lint . --frozen
+            "$BLOOD_BIN" test tests.blood --frozen
+          )
+          (
+            cd tools/transport
+            export BLOOD_DB="$RUNNER_TEMP/transport-store"
+            "$BLOOD_BIN" load .
+            "$BLOOD_BIN" lint . --frozen
+            "$BLOOD_BIN" test transport_tests.blood --engine vm --frozen
+          )
+          (
+            cd tools/farm
+            export BLOOD_DB="$RUNNER_TEMP/farm-store"
+            "$BLOOD_BIN" load .
+            "$BLOOD_BIN" check . --frozen
+            "$BLOOD_BIN" test farm_unit_tests.blood farm_e2e_tests.blood --frozen
+          )
+
+      - name: Download wgpu-native headers and FFmpeg 8.1
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q "$RUNNER_TEMP/wgpu.zip" 'include/webgpu/*' 'lib/*' -d "$RUNNER_TEMP/wgpu"
+          test -f "$RUNNER_TEMP/wgpu/include/webgpu/webgpu.h"
+          test -f "$RUNNER_TEMP/wgpu/include/webgpu/wgpu.h"
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          # The test fixtures use libx264 to exercise B-frames. Pin the monthly
+          # build because the movie tests run its executables and link its libraries.
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" \
+            https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz
+          printf '%s  %s\n' e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222 "$RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1 \
+            --wildcards '*/include/*' '*/lib/*.so*' '*/bin/ffmpeg' '*/bin/ffprobe'
+          test -f "$RUNNER_TEMP/ffmpeg/include/libavcodec/avcodec.h"
+          test -f "$RUNNER_TEMP/ffmpeg/include/libavformat/avformat.h"
+
+      - name: Run Blood tools tests (ABI, IPC, picture check, CLI tools)
+        run: |
+          set -euo pipefail
+          ff="$RUNNER_TEMP/ffmpeg"
+          PATH="$ff/bin:$PATH" LD_LIBRARY_PATH="$ff/lib" ./scripts/bloodshot test --only tools/
+
+      - name: Compare bloodshot frames with movie review
+        run: |
+          set -euo pipefail
+          ff="$RUNNER_TEMP/ffmpeg"
+          wgpu="$RUNNER_TEMP/wgpu"
+          # Blood resolves native inputs from declared and system directories.
+          sudo cp -a "$ff/include/." /usr/local/include/
+          sudo cp -a "$ff"/lib/lib*.so* /usr/local/lib/
+          sudo cp -a "$wgpu/include/." /usr/local/include/
+          sudo cp -a "$wgpu"/lib/libwgpu_native.* /usr/local/lib/
+          sudo ldconfig
+          PATH="$ff/bin:$PATH" LD_LIBRARY_PATH="$ff/lib" "$BLOOD_BIN" run tools.frames_parity.main
+
+      - name: Run Blood project, core math and performance tests
+        run: |
+          set -euo pipefail
+          ff="$RUNNER_TEMP/ffmpeg"
+          export PATH="$ff/bin:$PATH"
+          export CC=clang-20
+          export BLOOD_TEST_TIMEOUT_MS=120000
+          "$BLOOD_BIN" test src/project/doc/json_tests.blood src/project/doc/project_tests.blood
+          ./scripts/bloodshot test \
+            --only src/character/eval/ --only src/character/mesh/ \
+            --only src/character/motion/ --only src/character/solve/ \
+            --only src/character/rig/body.blood --only src/character/rig/fingers.blood \
+            --only src/character/rig/forefoot.blood --only src/character/rig/identity.blood \
+            --only src/character/rig/math3.blood --only src/character/rig/performance \
+            --only src/character/rig/pronation.blood --only src/character/rig/signal.blood \
+            --only src/character/rig/style_tests.blood --only src/character/rig/temporal.blood \
+            --only src/character/rig/viseme_tests.blood \
+            --only linalg --only rational --only lbfgsb
+
+      - name: Verify Linux C sources syntax (C23, warnings fatal)
+        shell: bash
+        env:
+          HAS_PKG: "true"
+        run: |
+          set -euo pipefail
+          clang-20 --version | head -n 1
+          wgpu_inc="$RUNNER_TEMP/wgpu/include"
+          ff_inc="$RUNNER_TEMP/ffmpeg/include"
+          read -r -a wand_flags <<<"$(pkg-config --cflags MagickWand)"
+          clang-20 -std=c17 -Wall -Wextra -Werror -fsyntax-only -isystem "$ff_inc" \
+            "${wand_flags[@]}" tools/frames/movie.c tools/frames/image.c
+          clang-20 -std=c23 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsyntax-only \
+            tools/transport/native.c
+          files=()
+          top_checked=0
+          skipped=0
+          while IFS= read -r f; do
+            if [[ "$HAS_PKG" != "true" ]] && grep -qE '#include[[:space:]]*[<"].*pkg/' "$f"; then
+              echo "::warning::Skipping $f (missing ../../pkg/ui/linux headers)"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            files+=("$f")
+            if [[ "$(dirname "$f")" == "src/linux" ]]; then
+              top_checked=$((top_checked + 1))
+            fi
+          done < <(find src/linux -type f -name '*.c' | LC_ALL=C sort)
+          checked=${#files[@]}
+          [[ $checked -gt 0 ]]
+          export FF_INC="$ff_inc" WGPU_INC="$wgpu_inc"
+          printf '%s\0' "${files[@]}" | xargs -0 -P "$(nproc)" -n 1 bash -c '
+            f="$1"
+            extra=()
+            grep -q "^#define _GNU_SOURCE" "$f" || extra=(-D_GNU_SOURCE)
+            if ! clang-20 -std=c23 "${extra[@]}" -Wall -Wextra -Werror -Wno-deprecated-builtins -fsyntax-only \
+              -I. -I/usr/include/fribidi -I/usr/include/freetype2 -I/usr/include/harfbuzz \
+              -isystem "$FF_INC" -isystem "$WGPU_INC" "$f"; then
+              echo "::error::Linux C23 syntax check failed for $f"
+              exit 1
+            fi
+          ' _
+          if [[ "$HAS_PKG" == "true" ]]; then
+            [[ $skipped -eq 0 && $top_checked -ge 26 ]]
+          else
+            [[ $top_checked -ge 25 ]]
+          fi
+          echo "Linux C23: $checked files passed ($top_checked top-level src/linux/*.c, $skipped skipped awaiting pkg/)"
+
+  macos-objc-syntax:
+    name: macOS Obj-C syntax
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned Blood 0.0.23 toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchain/blood-0.0.23-f3fc22cb0
+          key: toolchain-0.0.23-f3fc22cb0-${{ runner.os }}
+
+      - name: Install pinned Blood 0.0.23 toolchain and pkg/
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/install-toolchain.sh
+          test -d "$GITHUB_WORKSPACE/pkg/ui/mac"
+
+      - name: Verify Obj-C syntax (C23, ARC, warnings fatal)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # check_objc in the static job guarantees every src/mac/*.m is in src/package.blood.
+          # (.metal.inc files are included fragments assembled with runtime preambles by
+          # pathtrace_pipeline_mac.m, not standalone Metal translation units.)
+          files=()
+          while IFS= read -r f; do
+            files+=("$f")
+          done < <(find src/mac -maxdepth 1 -type f -name '*.m' | LC_ALL=C sort)
+          count=${#files[@]}
+          [[ $count -gt 0 ]]
+          printf '%s\0' "${files[@]}" | xargs -0 -P "$(sysctl -n hw.ncpu)" -n 1 \
+            clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -fsyntax-only -Isrc/mac
+          echo "Obj-C: $count src/mac/*.m files passed"
+
+  windows-c-syntax:
+    name: Windows C syntax
+    needs: changes
+    if: needs.changes.outputs.win == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - id: tc-cache
+        name: Cache pinned Blood 0.0.23 pkg/ui headers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bloodshot-pkg
+          key: blood-pkg-0.0.23-f3fc22cb0-${{ runner.os }}
+
+      - name: Download pinned pkg/ui headers from anomalyco/blood
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.tc-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          blood_sha="$(tr -d '[:space:]' < scripts/BLOOD_SHA)"
+          tar_posix="$(cygpath -u "$RUNNER_TEMP/blood-src.tar.gz")"
+          tc_posix="$(cygpath -u "$RUNNER_TEMP/bloodshot-pkg")"
+          ws_posix="$(cygpath -u "$GITHUB_WORKSPACE")"
+          if [[ "$CACHE_HIT" != "true" || ! -d "$tc_posix/pkg/ui/win" ]]; then
+            curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$tar_posix" \
+              "https://github.com/anomalyco/blood/archive/${blood_sha}.tar.gz"
+            rm -rf "$tc_posix"
+            mkdir -p "$tc_posix"
+            tar -xzf "$tar_posix" -C "$tc_posix" --strip-components=1 "blood-${blood_sha}/pkg/ui"
+            rm -f "$tar_posix"
+          fi
+          rm -rf "$ws_posix/pkg"
+          cp -r "$tc_posix/pkg" "$ws_posix/pkg"
+          test -d "$ws_posix/pkg/ui/win"
+
+      - id: wgpu-cache
+        name: Cache wgpu-native headers (v29.0.1.1)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/wgpu
+          key: wgpu-native-v29.0.1.1-${{ runner.os }}
+
+      - name: Download wgpu-native headers (v29.0.1.1)
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.wgpu-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          zip_posix="$(cygpath -u "$RUNNER_TEMP/wgpu.zip")"
+          dest_posix="$(cygpath -u "$RUNNER_TEMP/wgpu")"
+          if [[ "$CACHE_HIT" != "true" || ! -f "$dest_posix/include/webgpu/webgpu.h" || ! -f "$dest_posix/include/webgpu/wgpu.h" ]]; then
+            curl -fsSL --retry 3 -o "$zip_posix" \
+              https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-windows-x86_64-msvc-release.zip
+            mkdir -p "$dest_posix"
+            zip_win="$(cygpath -w "$zip_posix")"
+            dest_win="$(cygpath -w "$dest_posix")"
+            if command -v 7z >/dev/null 2>&1; then
+              7z x -y -bd "-o$dest_win" "$zip_win" 'include/webgpu/*' >/dev/null
+            else
+              "$(cygpath -u "$WINDIR")/System32/tar.exe" -xf "$zip_win" -C "$dest_win" 'include/webgpu/*'
+            fi
+          fi
+          test -f "$dest_posix/include/webgpu/webgpu.h"
+          test -f "$dest_posix/include/webgpu/wgpu.h"
+
+      - name: Verify Windows C syntax (C23, warnings fatal)
+        shell: bash
+        env:
+          HAS_PKG: "true"
+        run: |
+          set -euo pipefail
+          clang_bin="clang"
+          if [ -x "/c/Program Files/LLVM/bin/clang.exe" ]; then
+            clang_bin="/c/Program Files/LLVM/bin/clang.exe"
+          fi
+          "$clang_bin" --version | head -n 1
+          wgpu_inc="$(cygpath -m "$RUNNER_TEMP/wgpu/include")"
+          count=0
+          skipped=0
+          bad=0
+          while IFS= read -r f; do
+            if [[ "$HAS_PKG" != "true" ]] && grep -qE '#include[[:space:]]*[<"].*pkg/' "$f"; then
+              echo "::warning::Skipping $f (missing ../../pkg/ui/win headers)"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            if "$clang_bin" --target=x86_64-pc-windows-msvc -std=c23 -Wall -Wextra -Werror \
+              -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS \
+              -fsyntax-only -I. -isystem "$wgpu_inc" "$f"; then
+              count=$((count + 1))
+            else
+              echo "::error::Windows C23 syntax check failed for $f"
+              bad=1
+            fi
+          done < <(find src/win -maxdepth 1 -type f -name '*.c' | LC_ALL=C sort)
+          [[ $bad -eq 0 ]]
+          if [[ "$HAS_PKG" == "true" ]]; then
+            [[ $skipped -eq 0 && $count -ge 6 ]]
+          else
+            [[ $count -ge 3 ]]
+          fi
+          echo "Windows C23: $count src/win/*.c files passed ($skipped skipped awaiting pkg/)"

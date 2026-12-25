@@ -1,0 +1,311 @@
+/// Native macOS boundary and tracking tests for the three point/surface trackers:
+/// `bloodshot_surface_step`, `bloodshot_cylinder_step`, and `bloodshot_plane_step`.
+namespace bloodshot
+
+priv const TRK_SURF_INVALID: u64 = 0
+priv const TRK_SURF_REFERENCE: u64 = 1
+priv const TRK_SURF_TRACKED: u64 = 2
+priv const TRK_SURF_LOST: u64 = 3
+priv const TRK_REASON_NONE: u64 = 0
+priv const TRK_REASON_WEAK: u64 = 1
+priv const TRK_REASON_TEXTURE: u64 = 4
+
+priv const TRK_PLANE_OK: u64 = 0
+priv const TRK_PLANE_NO_TEXTURE: u64 = 1
+priv const TRK_PLANE_INVALID: u64 = 6
+
+priv extern service TrackRawHost {
+    fn surface_step_null(
+        handle: Option<std.ffi.MutPtr<u8>>, gray: [u8],
+        mut meta: [u64], mut stats: [f64], mut xy: [f64], mut conf: [f64],
+    ) -> u64 = "bloodshot_surface_step"
+    fn cylinder_step_null(
+        handle: Option<std.ffi.MutPtr<u8>>, gray: [u8],
+        mut meta: [u64], mut stats: [f64], mut xy: [f64], mut conf: [f64],
+    ) -> u64 = "bloodshot_cylinder_step"
+    fn plane_step_null(
+        handle: Option<std.ffi.MutPtr<u8>>, frame: u64, gray: [u8],
+        mut meta: [u64], mut values: [f64],
+    ) -> u64 = "bloodshot_plane_step"
+    // Shared-slice aliases used strictly to verify `overlaps()` returns INVALID before any write.
+    fn plane_step_alias_mv(
+        handle: std.ffi.MutPtr<u8>, frame: u64, gray: [u8],
+        meta: [u64], values: [u64],
+    ) -> u64 = "bloodshot_plane_step"
+    fn plane_step_alias_gm(
+        handle: std.ffi.MutPtr<u8>, frame: u64, gray: [u8],
+        meta: [u8], mut values: [f64],
+    ) -> u64 = "bloodshot_plane_step"
+    fn plane_step_alias_gv(
+        handle: std.ffi.MutPtr<u8>, frame: u64, gray: [u8],
+        mut meta: [u64], values: [u8],
+    ) -> u64 = "bloodshot_plane_step"
+}
+
+priv fn trk_hash(x: i64, y: i64) -> u32 {
+    let ux = (x + 4096).to_u64()
+    let uy = (y + 4096).to_u64()
+    let h = ux.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ uy.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    h = (h ^ (h >> 30)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    ((h ^ (h >> 27)) & 0xffff_ffffu64).to_u32()
+}
+
+/// Multi-scale synthetic grayscale texture with strong corners across pyramid levels,
+/// sampled with world-to-image translation `(dx, dy)` (so features shift by `(+dx, +dy)`).
+priv fn trk_textured_frame(w: u64, h: u64, dx: i64, dy: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let sy = y.to_i64() - dy
+        for x in 0..w {
+            let sx = x.to_i64() - dx
+            let a = trk_hash(sx, sy) & 0xffu32
+            let b = trk_hash(sx >> 1, sy >> 1) & 0xffu32
+            let c = trk_hash(sx >> 2, sy >> 2) & 0xffu32
+            let d = trk_hash(sx >> 3, sy >> 3) & 0xffu32
+            let v = (a + b * 2u32 + c * 3u32 + d * 2u32) >> 3u32
+            out.push(v.to_u8())
+        }
+    }
+    move out
+}
+
+priv fn trk_mean_delta(a: [f64], b: [f64], n: u64) -> (f64, f64) {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0..n {
+        sx += b[2 * i] - a[2 * i]
+        sy += b[2 * i + 1] - a[2 * i + 1]
+    }
+    (sx / n.to_f64(), sy / n.to_f64())
+}
+
+test "bloodshot.mac-track: surface_step tracks shift, rejects truncated slices, and fails closed on weak seeds/frames" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, TrackRawHost } {
+        let w: u64 = 192
+        let h: u64 = 192
+        let n: u64 = 25 // axis = 5
+        assert Host.surface_create(w, h, 16, 16, 64, 128, 5) is .None
+        assert Host.surface_create(w, h, 16, 16, 128, 128, 3) is .None
+
+        let f0 = trk_textured_frame(w, h, 0, 0)
+        let f1 = trk_textured_frame(w, h, 2, 1)
+        let flat: Vec<u8> = Vec.filled(w * h, 128u8)
+        let meta: [u64; 4] = [77, 77, 77, 77]
+        let stats: [f64; 2] = [9.0, 9.0]
+        let xy0: [f64; 50] = [5.0; 50]
+        let xy1: [f64; 50] = [5.0; 50]
+        let conf: [f64; 25] = [3.0; 25]
+
+        let .Some(handle) = Host.surface_create(w, h, 16, 16, 144, 144, 5) else { assert false; return }
+        defer Host.surface_free(handle)
+
+        // Null handle and truncated slices leave sentinels and stream state untouched.
+        assert TrackRawHost.surface_step_null(.None, f0.view_of(), mut meta, mut stats, mut xy0, mut conf) == TRK_SURF_INVALID
+        let g_short = f0.view_of()[0..(w * h - 1)]
+        assert Host.surface_step(handle, g_short, mut meta, mut stats, mut xy0, mut conf) == TRK_SURF_INVALID
+        let m_short: [u64; 3] = [77; 3]
+        assert Host.surface_step(handle, f0.view_of(), mut m_short, mut stats, mut xy0, mut conf) == TRK_SURF_INVALID
+        let s_short: [f64; 1] = [9.0]
+        assert Host.surface_step(handle, f0.view_of(), mut meta, mut s_short, mut xy0, mut conf) == TRK_SURF_INVALID
+        let xy_short: [f64; 49] = [5.0; 49]
+        assert Host.surface_step(handle, f0.view_of(), mut meta, mut stats, mut xy_short, mut conf) == TRK_SURF_INVALID
+        let c_short: [f64; 24] = [3.0; 24]
+        assert Host.surface_step(handle, f0.view_of(), mut meta, mut stats, mut xy0, mut c_short) == TRK_SURF_INVALID
+        assert meta[0] == 77 && stats[0] == 9.0 && xy0[0] == 5.0 && conf[0] == 3.0
+
+        // Valid reference + shifted follow-up frame.
+        assert Host.surface_step(handle, f0.view_of(), mut meta, mut stats, mut xy0, mut conf) == TRK_SURF_REFERENCE
+        assert meta[0] == 0 && meta[1] == TRK_REASON_NONE && stats[0] == 1.0 && stats[1] == 1.0
+        assert conf[0] == 1.0 && xy0[0] == 16.0 && xy0[1] == 16.0
+
+        assert Host.surface_step(handle, f1.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_TRACKED
+        assert meta[0] == 1 && meta[1] == TRK_REASON_NONE && meta[2] > 0 && meta[3] > 0 && stats[1] > 0.0
+        let (dx, dy) = trk_mean_delta(xy0, xy1, n)
+        assert (dx - 2.0).abs() < 0.75 && (dy - 1.0).abs() < 0.75
+
+        // Weak follow-up frame is LOST and zeros vertices/confidence/area.
+        assert Host.surface_step(handle, flat.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 2 && meta[1] != TRK_REASON_NONE && stats[1] == 0.0
+        assert xy1[0] == 0.0 && xy1[49] == 0.0 && conf[0] == 0.0 && conf[24] == 0.0
+
+        // Weak seed stays LOST/TEXTURE even when a later frame is textured.
+        let .Some(weak) = Host.surface_create(w, h, 16, 16, 144, 144, 5) else { assert false; return }
+        defer Host.surface_free(weak)
+        assert Host.surface_step(weak, flat.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 0 && meta[1] == TRK_REASON_TEXTURE && xy1[0] == 0.0 && conf[0] == 0.0
+        assert Host.surface_step(weak, f0.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 1 && meta[1] == TRK_REASON_TEXTURE
+    }
+}
+
+test "bloodshot.mac-track: cylinder_step tracks shift, rejects truncated slices, and stops after weak seed or max_gap" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, TrackRawHost } {
+        let w: u64 = 192
+        let h: u64 = 192
+        let n: u64 = 25
+        let wall: [f64; 9] = [96.0, 24.0, 70.0, 96.0, 168.0, 70.0, 0.0, 0.80, 1.0]
+        assert Host.cylinder_create(w, h, 76, 76, 40, 40, 5, wall[0..8]) is .None
+
+        let f0 = trk_textured_frame(w, h, 0, 0)
+        let f1 = trk_textured_frame(w, h, 2, 1)
+        let flat: Vec<u8> = Vec.filled(w * h, 128u8)
+        let meta: [u64; 4] = [88; 4]
+        let stats: [f64; 2] = [9.0; 2]
+        let xy0: [f64; 50] = [5.0; 50]
+        let xy1: [f64; 50] = [5.0; 50]
+        let conf: [f64; 25] = [3.0; 25]
+
+        let .Some(handle) = Host.cylinder_create(w, h, 76, 76, 40, 40, 5, wall) else { assert false; return }
+        defer Host.cylinder_free(handle)
+
+        assert TrackRawHost.cylinder_step_null(.None, f0.view_of(), mut meta, mut stats, mut xy0, mut conf) == TRK_SURF_INVALID
+        assert Host.cylinder_step(handle, f0.view_of()[0..(w * h - 1)], mut meta, mut stats, mut xy0, mut conf) == TRK_SURF_INVALID
+        let m_short: [u64; 3] = [88; 3]
+        assert Host.cylinder_step(handle, f0.view_of(), mut m_short, mut stats, mut xy0, mut conf) == TRK_SURF_INVALID
+        let s_short: [f64; 1] = [9.0]
+        assert Host.cylinder_step(handle, f0.view_of(), mut meta, mut s_short, mut xy0, mut conf) == TRK_SURF_INVALID
+        let xy_short: [f64; 49] = [5.0; 49]
+        assert Host.cylinder_step(handle, f0.view_of(), mut meta, mut stats, mut xy_short, mut conf) == TRK_SURF_INVALID
+        let c_short: [f64; 24] = [3.0; 24]
+        assert Host.cylinder_step(handle, f0.view_of(), mut meta, mut stats, mut xy0, mut c_short) == TRK_SURF_INVALID
+        assert meta[0] == 88 && stats[0] == 9.0 && xy0[0] == 5.0 && conf[0] == 3.0
+
+        assert Host.cylinder_step(handle, f0.view_of(), mut meta, mut stats, mut xy0, mut conf) == TRK_SURF_REFERENCE
+        assert meta[0] == 0 && meta[1] == TRK_REASON_NONE
+        assert Host.cylinder_step(handle, f1.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_TRACKED
+        assert meta[0] == 1 && meta[1] == TRK_REASON_NONE && meta[3] > 0 && stats[1] > 0.0
+        let (dx, dy) = trk_mean_delta(xy0, xy1, n)
+        assert (dx - 2.0).abs() < 1.0 && (dy - 1.0).abs() < 1.0
+
+        // Two consecutive flat frames exceed max_gap = 1; stream ends and ignores textured frame 4.
+        assert Host.cylinder_step(handle, flat.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 2 && stats[1] == 0.0 && xy1[0] == 0.0 && conf[0] == 0.0
+        assert Host.cylinder_step(handle, flat.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 3
+        assert Host.cylinder_step(handle, f0.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 4 && meta[1] == TRK_REASON_WEAK
+
+        // Weak seed fails with TEXTURE and later frames report LOST/WEAK_SUPPORT.
+        let .Some(weak) = Host.cylinder_create(w, h, 76, 76, 40, 40, 5, wall) else { assert false; return }
+        defer Host.cylinder_free(weak)
+        assert Host.cylinder_step(weak, flat.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 0 && meta[1] == TRK_REASON_TEXTURE
+        assert Host.cylinder_step(weak, f0.view_of(), mut meta, mut stats, mut xy1, mut conf) == TRK_SURF_LOST
+        assert meta[0] == 1 && meta[1] == TRK_REASON_WEAK
+    }
+}
+
+test "bloodshot.mac-track: plane_step tracks shift, rejects truncated and overlapping slices, and handles weak seeds/frames" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, TrackRawHost } {
+        let w: u64 = 192
+        let h: u64 = 192
+        let poly: [f64; 0] = []
+        assert Host.plane_create(64, 64, 0, 0, 64, 64, 0, poly) is .None
+
+        let f0 = trk_textured_frame(w, h, 0, 0)
+        let f1 = trk_textured_frame(w, h, 2, 1)
+        let flat: Vec<u8> = Vec.filled(w * h, 128u8)
+        let meta: [u64; 4] = [99; 4]
+        let vals: [f64; 10] = [4.0; 10]
+
+        let .Some(handle) = Host.plane_create(w, h, 32, 32, 128, 128, 10, poly) else { assert false; return }
+        defer Host.plane_free(handle)
+
+        // Null handle, truncated slices, and wrong seed index leave sentinels and stream untouched.
+        assert TrackRawHost.plane_step_null(.None, 10, f0.view_of(), mut meta, mut vals) == TRK_PLANE_INVALID
+        assert Host.plane_step(handle, 10, f0.view_of()[0..(w * h - 1)], mut meta, mut vals) == TRK_PLANE_INVALID
+        let m_short: [u64; 3] = [99; 3]
+        assert Host.plane_step(handle, 10, f0.view_of(), mut m_short, mut vals) == TRK_PLANE_INVALID
+        let v_short: [f64; 9] = [4.0; 9]
+        assert Host.plane_step(handle, 10, f0.view_of(), mut meta, mut v_short) == TRK_PLANE_INVALID
+        assert Host.plane_step(handle, 9, f0.view_of(), mut meta, mut vals) == TRK_PLANE_INVALID
+
+        // Overlapping output/input slices (exact and partial overlap) must return INVALID untouched.
+        let shared: Vec<u64> = Vec.filled(16, 0x55aa_55aa_55aa_55aau64)
+        let sv = shared.view_of()
+        assert TrackRawHost.plane_step_alias_mv(handle, 10, f0.view_of(), sv[0..4], sv[0..10]) == TRK_PLANE_INVALID
+        assert TrackRawHost.plane_step_alias_mv(handle, 10, f0.view_of(), sv[0..4], sv[2..12]) == TRK_PLANE_INVALID
+        assert TrackRawHost.plane_step_alias_mv(handle, 10, f0.view_of(), sv[8..12], sv[0..10]) == TRK_PLANE_INVALID
+        assert shared[0] == 0x55aa_55aa_55aa_55aau64 && shared[11] == 0x55aa_55aa_55aa_55aau64
+        let gv = f0.view_of()
+        let saved_b = f0[64]
+        assert TrackRawHost.plane_step_alias_gm(handle, 10, gv, gv[64..96], mut vals) == TRK_PLANE_INVALID
+        assert TrackRawHost.plane_step_alias_gv(handle, 10, gv, mut meta, gv[64..144]) == TRK_PLANE_INVALID
+        assert f0[64] == saved_b && meta[0] == 99 && vals[0] == 4.0
+
+        // Valid seed at reference 10, then reject non-consecutive frame 12 and track frame 11.
+        assert Host.plane_step(handle, 10, gv, mut meta, mut vals) == TRK_PLANE_OK
+        assert meta[0] >= 12 && meta[1] == meta[0] && meta[2] == 10
+        assert vals[0] == 1.0 && vals[2] == 1.0 && vals[6] == 1.0
+        assert Host.plane_step(handle, 12, f1.view_of(), mut meta, mut vals) == TRK_PLANE_INVALID
+        assert Host.plane_step(handle, 11, f1.view_of(), mut meta, mut vals) == TRK_PLANE_OK
+        assert meta[1] > 0 && (vals[4] - 2.0).abs() < 0.75 && (vals[7] - 1.0).abs() < 0.75
+        // Reversing direction is INVALID.
+        assert Host.plane_step(handle, 10, gv, mut meta, mut vals) == TRK_PLANE_INVALID
+
+        // Weak follow-up frame 12 is lost (non-OK, non-INVALID) and zeros values.
+        let lost = Host.plane_step(handle, 12, flat.view_of(), mut meta, mut vals)
+        assert lost != TRK_PLANE_OK && lost != TRK_PLANE_INVALID
+        assert vals[0] == 0.0 && vals[2] == 0.0 && vals[4] == 0.0 && vals[6] == 0.0
+
+        // Weak seed at reference 0 stays NO_TEXTURE on follow-up frames.
+        let .Some(weak) = Host.plane_create(w, h, 32, 32, 128, 128, 0, poly) else { assert false; return }
+        defer Host.plane_free(weak)
+        assert Host.plane_step(weak, 0, flat.view_of(), mut meta, mut vals) == TRK_PLANE_NO_TEXTURE
+        assert meta[0] == 0 && vals[0] == 0.0
+        assert Host.plane_step(weak, 1, gv, mut meta, mut vals) == TRK_PLANE_NO_TEXTURE
+    }
+}
+
+test "bloodshot.mac-track: plane_step stays in bounds on minimum, border-touching, and odd-dimension frames" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let empty_poly: [f64; 0] = []
+        let full_poly: [f64; 8] = [0.0, 0.0, 96.0, 0.0, 96.0, 96.0, 0.0, 96.0]
+        let meta: [u64; 4] = [0; 4]
+        let vals: [f64; 10] = [0.0; 10]
+        let shifts_x: [i64; 6] = [0, 1, 2, 4, -3, 16]
+        let shifts_y: [i64; 6] = [0, 1, -1, 4, 2, -16]
+
+        let cases: [[u64; 6]; 5] = [
+            [96, 96, 0, 0, 64, 64],
+            [96, 96, 32, 32, 64, 64],
+            [96, 96, 0, 0, 96, 96],
+            [97, 97, 33, 33, 64, 64],
+            [97, 97, 0, 0, 97, 97],
+        ]
+        for c in cases {
+            let .Some(handle) = Host.plane_create(c[0], c[1], c[2], c[3], c[4], c[5], 0, empty_poly) else {
+                assert false; return
+            }
+            defer Host.plane_free(handle)
+            for s in 0..6 {
+                let frame = trk_textured_frame(c[0], c[1], shifts_x[s], shifts_y[s])
+                let st = Host.plane_step(handle, s, frame.view_of(), mut meta, mut vals)
+                assert st != TRK_PLANE_INVALID
+                for v in vals { assert std.f64.is_finite(v) }
+            }
+        }
+
+        let .Some(poly_h) = Host.plane_create(96, 96, 0, 0, 96, 96, 0, full_poly) else { assert false; return }
+        defer Host.plane_free(poly_h)
+        let p0 = trk_textured_frame(96, 96, 0, 0)
+        let p1 = trk_textured_frame(96, 96, 2, 2)
+        assert Host.plane_step(poly_h, 0, p0.view_of(), mut meta, mut vals) != TRK_PLANE_INVALID
+        assert Host.plane_step(poly_h, 1, p1.view_of(), mut meta, mut vals) != TRK_PLANE_INVALID
+
+        // Odd-dimension frame tracks a known shift accurately across pyramid levels.
+        let .Some(odd_h) = Host.plane_create(193, 195, 32, 32, 128, 128, 0, empty_poly) else {
+            assert false; return
+        }
+        defer Host.plane_free(odd_h)
+        let o0 = trk_textured_frame(193, 195, 0, 0)
+        let o1 = trk_textured_frame(193, 195, 2, 1)
+        assert Host.plane_step(odd_h, 0, o0.view_of(), mut meta, mut vals) == TRK_PLANE_OK
+        assert Host.plane_step(odd_h, 1, o1.view_of(), mut meta, mut vals) == TRK_PLANE_OK
+        assert meta[1] > 0 && (vals[4] - 2.0).abs() < 0.75 && (vals[7] - 1.0).abs() < 0.75
+    }
+}

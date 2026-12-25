@@ -1,0 +1,234 @@
+/// A free surface riding on the recorded flood. The flood sets the depth,
+/// horizontal transport and forcing. This smaller rect resolves the waves
+/// that run across it and the whitewater they leave behind. It never feeds
+/// displacement back into the mass balance or the arrival clock.
+namespace bloodshot.flow
+
+/// Corner in chart units, grid size in cells, spacing in chart units per
+/// cell. The fine grid records the whole flood at its own rate. Choose
+/// a wavelength for the band of waves missing from the bulk solve.
+@derive(Copy)
+pub struct Rapids {
+    pub x: f32, pub y: f32
+    pub columns: u32, pub rows: u32
+    pub spacing: f32
+    pub wavelength: f32
+    pub fps: bloodshot.Fps
+}
+
+pub fn Rapids.record(r: Rapids, flood: Recording, gravity: f32,
+    mut data: Vec<f32>) -> bloodshot.gpu.FieldHistory fails { bloodshot.Error } {
+    if !std.f32.is_finite(r.x+r.y+r.spacing+r.wavelength)
+        || r.columns<8 || r.rows<8 || !(r.spacing>0.0) || r.wavelength<6.0*r.spacing {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"waves need a finite patch and at least six cells per wavelength")
+    }
+    // Phase speed at the chosen wavelength is bounded by its deep-water
+    // limit. Keep the wave Courant number below 0.42 (2D limit 1/sqrt(2)).
+    // Advection follows a characteristic, independent of this restriction.
+    let k = std.f32.TAU/r.wavelength
+    let speed = std.f32.sqrt(gravity/k)
+    let steps = std.f32.ceil(speed/(0.42*r.spacing*r.fps.to_f32()))
+    if !(steps>=1.0) || steps>4096.0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"wave step outside the recording budget")
+    }
+    // After the 14 reservoir words. Both passes use the same
+    // transform into the fine grid; leave the main chart unmodified.
+    data.push(r.x); data.push(r.y); data.push(r.spacing)
+    data.push(r.fps.to_f32()); data.push(k)
+    bloodshot.gpu.FieldHistory {
+        width: r.columns, height: r.rows, steps: steps.to_u32()
+        samples: 1u32+flood.seconds*r.fps.to_u64().to_u32()
+    }
+}
+
+/// State: surface elevation above mean stage, vertical motion per step,
+/// local squared wave Courant number, surface foam. A wet neighbour sees
+/// no normal flux across a solid cell. Only two channels are recorded.
+pub const RIPPLE_MSL: str = "
+constexpr sampler cells(coord::pixel, address::clamp_to_edge, filter::linear);
+
+// In the moving frame: D eta = w, D w = div(c^2 grad eta) + lift.
+// Kick, then drift. Evaluate both on the traced characteristic: an
+// upstream travelling wave can stand still while the air rushes over it.
+float4 ripple(texture2d<float> prev,float2 back,float courant2,float lift,
+              float dt,float absorb,float limit,float source,float2 roller=float2(0)) {
+    float2 s=back+.5f;
+    float4 q=prev.sample(cells,s);
+    float4 l=prev.sample(cells,s-float2(1,0)),r=prev.sample(cells,s+float2(1,0));
+    float4 t=prev.sample(cells,s-float2(0,1)),b=prev.sample(cells,s+float2(0,1));
+    float4 conduct=min(q.z,float4(l.z,r.z,t.z,b.z));
+    float4 change=float4(l.x,r.x,t.x,b.x)-q.x;
+    float kick=dot(conduct,change);
+    // Bilinear transport erases short waves even in uniform flow.
+    // Cancel its leading diffusion term, fading the correction at walls.
+    float2 f=fract(back);
+    float2 w=.47f*f*(1.f-f);
+    w*=saturate(float2(min(l.z,r.z),min(t.z,b.z))/max(.0001f,q.z));
+    float3 a=q.xyw-w.x*(l.xyw+r.xyw-2*q.xyw)-w.y*(t.xyw+b.xyw-2*q.xyw);
+    float heave=(a.y+kick+lift)*exp(-dt*(3.88f+absorb));
+    float h=(a.x+heave)*exp(-dt*(1.372f+absorb));
+    // An overturn cannot survive on a single-valued sheet. Lose vertical
+    // energy on a steep, convex crest and put a whitewater patch there.
+    float steep=length(float2(r.x-l.x,b.x-t.x));
+    float fold=smoothstep(.36f,.88f,steep)*smoothstep(.021f,.27f,h);
+    float breaking=saturate(fold+smoothstep(.41f,.93f,h/limit));
+    h=clamp(h,-limit,limit);
+    heave*=1-.47f*breaking;
+    if (dot(roller,roller)>.00001f) a.z=prev.sample(cells,s-roller).w;
+    float air=saturate(a.z)*exp(-dt*(1.51f+absorb));
+    air=mix(air,1.f,1-exp(-dt*(source+9.31f*breaking)));
+    return float4(h,heave,courant2,air);
+}
+"
+
+pub const RAPIDS_MSL: str = "
+#define BM_RAPIDS 1
+// A breaker is an intermittent pressure source, not a travelling
+// pattern. Each site gets its own times and strengths. Differencing
+// neighbouring impulses makes the average vertical forcing zero.
+float impulse(float2 x,float t) {
+    float2 u=rot(x)*.154f;
+    int2 cell=int2(floor(u));
+    float4 rate=lattice(cell+197),start=lattice(cell-711);
+    float4 clock=(7.16f+2.35f*rate)*t+start;
+    float4 f=fract(clock);
+    uint4 key=uint(cell.x)+uint(cell.y)*0x9e3779b9u+uint4(0,1,0x9e3779b9u,0x9e3779bau);
+    uint4 seed=key+uint4(int4(floor(clock)))*0xbaa31791u;
+    float4 l=float4(hash4(seed)>>8)*0x1p-23f;
+    float4 r=float4(hash4(seed+0xbaa31791u)>>8)*0x1p-23f;
+    float4 dv=(r-l)*6.f*f*(1-f);
+    float2 z=smoothstep(0.f,1.f,fract(u));
+    float2 pair=mix(dv.xz,dv.yw,z.x);
+    return mix(pair.x,pair.y,z.y);
+}
+
+// A standing roller belongs to the fast-to-slow transition, not to the
+// entire shallow channel. The submerged jet goes forward; only the skin
+// of bubbles close to its toe can circulate back. Slow foam in a pocket
+// can also survive long after the front has passed.
+struct Breaker {
+    float energy, air, impact;
+    float2 return_flow;
+};
+
+Breaker whitewater(Flood tape,float2 p,float slot,float4 q,float h,float span,
+                   texture2d<half> cover,float2 uv,float extent,float dx,float gravity) {
+    float2 step=float2(1.f/tape.get_width(),0);
+    float2 a=carrier(tape,p-step,slot),b=carrier(tape,p+step,slot);
+    float2 c=carrier(tape,p-step.yx,slot),d=carrier(tape,p+step.yx,slot);
+    float2 v=q.zw;
+    float speed=length(v);
+    float inv=rsqrt(gravity*max(.19f,q.x));
+    float div=(a.x-b.x+c.y-d.y)*inv;
+    float shear=abs(a.y-b.y+d.x-c.x)*inv;
+    float jet=smoothstep(.32f,1.18f,speed*inv);
+    float compression=smoothstep(.13f,.79f,div);
+    float eddy=smoothstep(.21f,1.08f,shear);
+
+    float2 axis=v/max(1.f,speed);
+    float2 look=axis*(2.31f*dx);
+    float4 up=observation(tape,p-look/span,slot);
+    float4 dn=observation(tape,p+look/span,slot);
+    float u1=dot(up.zw,axis),u2=dot(dn.zw,axis);
+    float c1=sqrt(gravity*max(.097f,up.x)),c2=sqrt(gravity*max(.097f,dn.x));
+    float bore=smoothstep(1.18f,1.88f,u1/c1)*(1-smoothstep(.89f,1.24f,u2/c2));
+    bore*=smoothstep(.085f,.47f,(dn.y-up.y)/max(.19f,up.x))*smoothstep(.17f,.61f,(u1-u2)/c1);
+    bore*=smoothstep(.061f,.39f,min(up.x,dn.x))*smoothstep(0.f,.48f,dn.x-up.x);
+
+    // A dry boulder can throw a bow wave, but can't spill a waterfall
+    // off its back. Check that there is really water flowing over it.
+    float before=height(cover,uv-look/extent,1.f),after=height(cover,uv+look/extent,1.f);
+    float over=smoothstep(.035f,.35f,min(up.x,up.y-before))*smoothstep(0.f,40.f,u1);
+    float drop=smoothstep(.34f,2.57f,before-q.y+h)*(1-smoothstep(.51f,2.43f,q.y-before))*over;
+    float pillow=smoothstep(.24f,2.41f,after-q.y+h)*(1-smoothstep(.29f,2.1f,q.y-after));
+    float front=(1-smoothstep(.032f,.395f,dn.x))*smoothstep(.06f,.67f,q.y-after);
+    float run=jet*smoothstep(.08f,.73f,h);
+    // Stagnation pressure at a partly exposed shoulder. The water can
+    // already be at rest here; take the incident velocity one probe
+    // upstream and project it onto the rising face. A parallel stream
+    // and a receding shore exert no normal load.
+    float2 side=float2(-look.y,look.x);
+    float left=height(cover,uv-side/extent,1.41f),right=height(cover,uv+side/extent,1.41f);
+    float2 ramp=axis*(after-before)+float2(-axis.y,axis.x)*(right-left);
+    float approach=max(0.f,dot(up.zw,ramp))*rsqrt(dot(ramp,ramp)+.64f);
+    float head=sq(approach)/gravity;
+    float impact=pillow*smoothstep(.082f,1.39f,head)*smoothstep(.12f,.66f,up.x);
+    float ledge=drop*jet;
+    float edge=max(.87f*pillow,drop);
+    float energy=run*(.63f*compression+.33f*eddy+.79f*edge+.45f*front)+.93f*bore+.89f*impact;
+    float foam=run*(.36f*compression+.082f*eddy+.391f*front)+bore+.81f*ledge+1.32f*impact;
+    float2 roller=-axis*((speed+.128f*u1)*bore);
+    return Breaker {saturate(energy),saturate(foam),impact,roller};
+}
+kernel void field_detail(texture2d<half> cover [[texture(7)]],
+                         Flood flood [[texture(3)]],
+                         texture2d<float> prev [[texture(4)]],
+                         texture2d<float,access::write> next [[texture(5)]],
+                         texture2d_array<half,access::write> waves [[texture(9)]],
+                         device const float *a [[buffer(3)]],
+                         constant uint4 &clock [[buffer(4)]],
+                         uint2 p [[thread_position_in_grid]]) {
+    device const float *src=a+uint(a[7]);
+    float dx=src[16],hz=src[17],k=src[18];
+    float gravity=src[3],dt=1.f/(hz*clock.y);
+    float elapsed=clock.x*dt;
+    float slot=min(elapsed*src[5],float(flood.get_array_size()-1));
+    float2 x=float2(src[14],src[15])+(float2(p)+.5f)*dx;
+    float2 uv=chart_uv(a,x),at=cell_uv(a,uv);
+    float4 q=observation(flood,at,slot),state=0;
+    if (q.x>.018f && all(at>=0.f) && all(at<1.f)) {
+        float h=min(q.x,q.y-height(cover,uv,.68f));
+        if (h>.029f) {
+            float wet=smoothstep(.029f,.41f,h);
+            // Linear finite-depth dispersion at the centre of the band.
+            float c2=gravity*tanh(k*h)/k;
+            float courant2=wet*c2*sq(dt/dx);
+            state.z=courant2;
+            if (clock.x) {
+                float span=wet_extent(a);
+                float2 v=carrier(flood,at-.5f*dt*q.zw/span,slot-.5f*dt*src[5]);
+                float2 back=float2(p)-v*(dt/dx);
+                Breaker jet=whitewater(flood,at,slot,q,h,span,cover,uv,a[2],dx,gravity);
+                // A positive head against the stone, an intermittent
+                // disturbance along the lip. Stagger both time scales.
+                float pulse=impulse(x,elapsed);
+                float surge=impulse(x*.54f+39.f,elapsed*.367f);
+                float pressure=.073f*jet.impact*(1.f+.226f*surge);
+                float force=gravity*(pressure+jet.energy*(.138f*pulse+.047f*surge));
+                float foam=22.4f*jet.air*max(0.f,.362f+.612f*pulse+.585f*surge);
+                uint2 edge=min(p,uint2(prev.get_width()-1,prev.get_height()-1)-p);
+                float boundary=1-smoothstep(0.f,14.f,float(min(edge.x,edge.y)));
+                float damp=92.f*boundary+29.f*(1-wet);
+                float limit=clamp(.312f*h,.01f,.93f);
+                state=ripple(prev,back,courant2,force*dt*dt,dt,damp,limit,foam,jet.return_flow*(dt/dx));
+                state.w*=wet;
+            }
+        }
+    }
+    next.write(state,p);
+    if (clock.w!=0xffffffffu) waves.write(half4(half2(state.xw),0,0),p,clock.w);
+}
+"
+
+pub const RAPIDS_VIEW_MSL: str = "
+// Cross the recorded surface at the exact time of this shutter sample.
+// Fade through the outer sponge cells; there is no clamp-to-edge wake
+// outside the fine solve. Return elevation, foam and the local weight.
+float3 swell(Flood waves,device const float *a,float2 uv,float slot) {
+#ifdef BM_RAPIDS
+    device const float *src=a+uint(a[7]);
+    float2 at=(chart_position(a,uv)-float2(src[14],src[15]))/src[16];
+    float2 size=float2(waves.get_width(),waves.get_height());
+    float2 edge=min(at,size-at);
+    float use=smoothstep(1.f,15.f,min(edge.x,edge.y));
+    if (use<=0) return float3(0);
+    float tick=min(slot*src[17]/src[5],float(waves.get_array_size()-1));
+    uint i=uint(tick),j=min(i+1,waves.get_array_size()-1);
+    float2 l=float2(waves.sample(filt,at/size,i,level(0)).xy);
+    float2 r=float2(waves.sample(filt,at/size,j,level(0)).xy);
+    return float3(mix(l,r,fract(tick)),1.f)*use;
+#else
+    return float3(0);
+#endif
+}
+"

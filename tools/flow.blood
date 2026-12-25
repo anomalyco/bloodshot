@@ -1,0 +1,298 @@
+/// Flow diagnostics behind `./scripts/bloodshot flow` (and `blood run tools.flow.main`):
+/// `gauge` reads ungraded survey PNG plates in world coordinates as one JSON line per plate;
+/// `strip` slices one or more lines across a movie (pixel or `--survey` world coordinates) into
+/// a space-time PNG (bottom = upstream, top = downstream, 4-px `#131313` gap between lines).
+namespace tools.flow
+
+priv const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+priv const USAGE: str =
+    "usage: flow <gauge|strip> [options]\n  gauge  Read ungraded flow diagnostic PNG plates in survey coordinates (JSONL).\n  strip  Sample one or more lines across a movie into a space-time PNG.\n"
+priv const GAUGE_USAGE: str =
+    "usage: flow gauge --domain X Y EXTENT --station NAME X Y [--station ...] [--radius R]\n                  [--heights | --arrival | --surface] PLATE [PLATE ...]\n"
+priv const STRIP_USAGE: str =
+    "usage: flow strip MOVIE --line X0 Y0 X1 Y1 [--line ...] --out OUT.png\n                  [--width N] [--scale N] [--survey LENS.tsv [--origin N] [--z Z]]\n"
+
+/// A refused invocation, input, or child-tool failure (always exits 2, matching argparse).
+priv struct Refused { detail: str }
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+// ── Gauge ──────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum GaugeKind { Default, Heights, Arrival, Surface }
+
+priv struct Station { name: str, x: f64, y: f64 }
+
+/// Exact decimal rounding of an IEEE-754 `f64` in `[0, 1]` to 3 places (ties to even), matching
+/// Python `round(x, 3)` where `round(1/80, 3) == 0.013` differs from `np.round(1/80, 3) == 0.012`.
+priv fn round_py_3(x: f64) -> f64 {
+    let p = x * 1000.0
+    let err = std.f64.fma(x, 1000.0, -p)
+    let lo = std.f64.floor(p)
+    if p - lo == 0.5 && err > 0.0 { return (lo + 1.0) / 1000.0 }
+    if p - lo == 0.5 && err < 0.0 { return lo / 1000.0 }
+    std.f64.round_ties_even(p) / 1000.0
+}
+
+priv fn round_np_3(x: f64) -> f64 { std.f64.round_ties_even(x * 1000.0) / 1000.0 }
+
+/// NumPy's linear-interpolated `[0.1, 0.5, 0.9]` quantiles (via `_lerp`), rounded to 3 places.
+priv fn quantiles(mut vals: Vec<f64>) -> Vec<f64> {
+    let m = vals.len()
+    if m == 0 { return [] }
+    std.slice.sort_f64(mut vals)
+    let out: Vec<f64> = Vec.with_capacity(3)
+    let last = (m - 1).to_f64()
+    for p in [0.1f64, 0.5, 0.9] {
+        let v = p * last
+        let lo = std.f64.floor(v).to_u64()
+        let hi = std.f64.ceil(v).to_u64()
+        let t = v - lo.to_f64()
+        let d = vals[hi] - vals[lo]
+        out.push(round_np_3(if t >= 0.5 { vals[hi] - d * (1.0 - t) } else { vals[lo] + d * t }))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct DomainSpec { x0: f64, y0: f64, span: f64, radius: f64 }
+
+priv fn sample_station(pic: Picture, dom: DomainSpec, site: Station) -> Vec<u8> fails { Refused } {
+    let n = pic.width
+    let nf = n.to_f64()
+    let k = nf / dom.span
+    let u = (site.x - dom.x0) * k
+    let v = (site.y - dom.y0) * k
+    if !(u >= 0.0 && u < nf && v >= 0.0 && v < nf) { fail refused("${site.name} outside survey domain") }
+    let rk = dom.radius * k
+    let rk2 = rk * rk
+    let reach = std.f64.max(1.0, rk)
+    let i0 = if u - reach <= 0.0 { 0 } else { std.f64.trunc(u - reach).to_u64() }
+    let j0 = if v - reach <= 0.0 { 0 } else { std.f64.trunc(v - reach).to_u64() }
+    let i1 = if u + reach >= nf { n } else { std.f64.ceil(u + reach).to_u64() }
+    let j1 = if v + reach >= nf { n } else { std.f64.ceil(v + reach).to_u64() }
+    let out: Vec<u8> = []
+    for row in j0..j1 {
+        let dy = (row.to_f64() + 0.5) - v
+        let dy2 = dy * dy
+        let row_off = row * n
+        for col in i0..i1 {
+            let dx = (col.to_f64() + 0.5) - u
+            if dx * dx + dy2 <= rk2 {
+                let off = (row_off + col) * 3
+                out.push_bytes(pic.rgb[off..off + 3])
+            }
+        }
+    }
+    if out.len() == 0 {
+        let off = (std.f64.trunc(v).to_u64() * n + std.f64.trunc(u).to_u64()) * 3
+        out.push_bytes(pic.rgb[off..off + 3])
+    }
+    out
+}
+
+priv fn push_measure(mut out: str, samples: [u8], kind: GaugeKind) {
+    let count = samples.len() / 3
+    let hits: u64 = 0
+    let c0: Vec<f64> = []
+    let c1: Vec<f64> = []
+    let c2: Vec<f64> = []
+    for i in 0..count {
+        let r = samples[i * 3].to_f64()
+        let g = samples[i * 3 + 1].to_f64()
+        let b = samples[i * 3 + 2].to_f64()
+        match kind {
+            .Arrival => {
+                let code = r * 65536.0 + g * 256.0 + b
+                if code > 0.0 {
+                    hits += 1
+                    c0.push((code - 1.0) / 1000.0)
+                }
+            }
+            .Surface => if b > 0.0 {
+                hits += 1
+                c0.push((r - 128.0) / 100.0)
+                c1.push(g / 255.0)
+                c2.push(b / 16.0)
+            }
+            .Heights => {
+                let bed = r * 0.5 - 16.0
+                c0.push(bed)
+                c1.push(bed + g / 8.0)
+                if b > 0.0 {
+                    hits += 1
+                    c2.push(b / 8.0 - 16.0)
+                }
+            }
+            .Default => if r > 0.0 {
+                hits += 1
+                c0.push(r / 16.0)
+                c1.push(g * 2.0)
+                c2.push(b / 255.0)
+            }
+        }
+    }
+    let head = if kind == .Arrival { "reached" } else { "wet" }
+    out.push("{\"$head\": ")
+    std.text.push_f64_shortest(mut out, round_py_3(hits.to_f64() / count.to_f64()))
+    match kind {
+        .Arrival => push_field(mut out, "arrival_s", quantiles(mut c0))
+        .Surface => {
+            push_field(mut out, "wave", quantiles(mut c0))
+            push_field(mut out, "foam", quantiles(mut c1))
+            push_field(mut out, "depth", quantiles(mut c2))
+        }
+        .Heights => {
+            push_field(mut out, "basement", quantiles(mut c0))
+            push_field(mut out, "top", quantiles(mut c1))
+            push_field(mut out, "stage", quantiles(mut c2))
+        }
+        .Default => {
+            push_field(mut out, "depth", quantiles(mut c0))
+            push_field(mut out, "speed", quantiles(mut c1))
+            push_field(mut out, "air", quantiles(mut c2))
+        }
+    }
+    out.push("}")
+}
+
+priv fn set_kind(mut cur: GaugeKind, want: GaugeKind) fails { Refused } {
+    if cur != .Default && cur != want { fail refused("--heights, --arrival and --surface are mutually exclusive") }
+    cur = want
+}
+
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+priv fn run_gauge(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let plates: Vec<str> = []
+    let stations: Vec<Station> = []
+    let has_domain = false
+    let x0 = 0.0
+    let y0 = 0.0
+    let span = 0.0
+    let radius = 0.0
+    let kind = GaugeKind.Default
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        i += 1
+        if positional || !raw.starts_with("-") || raw == "-" {
+            plates.push(raw.clone())
+            continue
+        }
+        if raw == "--" {
+            positional = true
+            continue
+        }
+        let (opt, inline) = split_opt(raw)
+        if opt == "-h" || opt == "--help" {
+            std.sys.Stdio.write_out(GAUGE_USAGE)?
+            return 0
+        }
+        if opt == "--heights" {
+            no_inline(opt, inline)?
+            set_kind(mut kind, .Heights)?
+        }
+        else if opt == "--arrival" {
+            no_inline(opt, inline)?
+            set_kind(mut kind, .Arrival)?
+        }
+        else if opt == "--surface" {
+            no_inline(opt, inline)?
+            set_kind(mut kind, .Surface)?
+        }
+        else if opt == "--radius" { radius = parse_f64(opt_val(args, mut i, opt, inline)?, "--radius")? }
+        else if opt == "--domain" {
+            no_inline(opt, inline)?
+            if i + 3 > args.len() { fail refused("--domain requires X Y EXTENT") }
+            x0 = parse_f64(args[i], "--domain")?
+            y0 = parse_f64(args[i + 1], "--domain")?
+            span = parse_f64(args[i + 2], "--domain")?
+            has_domain = true
+            i += 3
+        } else if opt == "--station" {
+            no_inline(opt, inline)?
+            if i + 3 > args.len() { fail refused("--station requires NAME X Y") }
+            stations.push(Station { name: args[i].clone(), x: parse_f64(args[i + 1], "--station")?,
+                y: parse_f64(args[i + 2], "--station")? })
+            i += 3
+        } else { fail refused("unknown option: $raw") }
+    }
+    if plates.len() == 0 { fail refused("at least one plate is required") }
+    if !has_domain { fail refused("--domain is required") }
+    if stations.len() == 0 { fail refused("--station is required") }
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(span) || !std.f64.is_finite(radius) || span <= 0.0 ||
+        radius < 0.0 {
+        fail refused("use finite coordinates, positive extent and nonnegative radius")
+    }
+    for s in 0..stations.len() {
+        for t in s + 1..stations.len() {
+            if stations[s].name == stations[t].name { fail refused("each station must have a distinct name") }
+        }
+    }
+    let line = ""
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for raw in plates {
+        let source = clean_path(raw)
+        paths.clear()
+        if is_dir_follow(source) {
+            names.clear()
+            for entry in std.sys.Fs.list(source)? { if entry.name.ends_with(".png") { names.push(entry.name.clone()) } }
+            names.sort()
+            for name in names { paths.push(join_clean(source, name)) }
+            if paths.len() == 0 { fail refused("no plates in $source") }
+        } else { paths.push(source) }
+        for path in paths {
+            let pic = decode_png(path, true)?
+            line.clear()
+            line.push("{\"plate\": ${std.json.encode(path)}, \"stations\": {")
+            for s in 0..stations.len() {
+                if s > 0 { line.push(", ") }
+                line.push("${std.json.encode(stations[s].name)}: ")
+                push_measure(mut line, sample_station(pic, DomainSpec { x0: x0, y0: y0, span: span, radius: radius }, stations[s])?, kind)
+            }
+            line.push("}}\n")
+            std.sys.Stdio.write_out(line)?
+        }
+    }
+    0
+}
+
+// ── Entry ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    if args.len() == 0 {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        std.sys.Stdio.write_out(USAGE)?
+        return 0
+    }
+    if cmd == "gauge" { return run_gauge(args[1..])? }
+    if cmd == "strip" { return run_strip(args[1..])? }
+    fail refused("unknown subcommand '$cmd' (expected gauge or strip)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            Refused { detail, .. } => {
+                std.sys.Stdio.eprintln("flow: error: $detail")
+                2
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("flow: error: $path: $kind")
+                2
+            }
+        }
+    }
+}

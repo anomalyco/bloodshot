@@ -1,0 +1,279 @@
+/// Cyclic audio loop-seam inspection (`check_audio_loop_seam`) and envelope cross-correlation
+/// A/V onset-sync offset (`find_onset_offset_ms`). Companion to `src/verify/audio_sections.blood`.
+namespace bloodshot
+
+@budget(max_heap_allocs: 0)
+priv fn sec_edge_rms_db(samples: [f32], lo: u64, hi: u64) -> f32 {
+    if hi <= lo { return -120.0 }
+    let sum: f64 = 0.0
+    for fi in lo..hi {
+        let l = samples[fi * 2]
+        let r = samples[fi * 2 + 1]
+        let lf = if std.f32.is_finite(l) { l.to_f64() } else { 0.0 }
+        let rf = if std.f32.is_finite(r) { r.to_f64() } else { 0.0 }
+        sum += 0.5 * (lf * lf + rf * rf)
+    }
+    linear_to_db(std.f64.sqrt(sum / (hi - lo).to_f64()))
+}
+
+/// Evaluates the maximum 1-sample step across an equal-power linear-overlap crossfade of `xf`
+/// frames blending the tail `[frames - xf .. frames)` into the head `[0 .. xf)`.
+@budget(max_heap_allocs: 0)
+priv fn sec_xfade_max_step(samples: [f32], frames: u64, xf: u64) -> f64 {
+    let tail0 = frames - xf
+    let prev_l = samples[(tail0 - 1) * 2].to_f64()
+    let prev_r = samples[(tail0 - 1) * 2 + 1].to_f64()
+    let max_s: f64 = 0.0
+    let inv = 1.0 / (xf + 1).to_f64()
+    for i in 0..xf {
+        let u = (i + 1).to_f64() * inv
+        let ang = u * (0.5 * std.f64.PI)
+        let g_out = std.f64.cos(ang)
+        let g_in = std.f64.sin(ang)
+        let bl = samples[(tail0 + i) * 2].to_f64() * g_out + samples[i * 2].to_f64() * g_in
+        let br = samples[(tail0 + i) * 2 + 1].to_f64() * g_out + samples[i * 2 + 1].to_f64() * g_in
+        max_s = std.num.max<f64>(max_s, std.num.max<f64>((bl - prev_l).abs(), (br - prev_r).abs()))
+        prev_l = bl; prev_r = br
+    }
+    let end_s = std.num.max<f64>((samples[xf * 2].to_f64() - prev_l).abs(), (samples[xf * 2 + 1].to_f64() - prev_r).abs())
+    if end_s > max_s { max_s = end_s }
+    max_s
+}
+
+/// Checks the cyclic wrap-around seam (`last -> first` frame) of an interleaved stereo buffer
+/// for amplitude steps, slope kinks, and head/tail RMS mismatch, suggesting an equal-power
+/// crossfade length in samples when the seam is not clean.
+pub fn check_audio_loop_seam(samples_stereo: [f32], sample_rate: u32) -> AudioLoopReport {
+    let sr = sec_rate(sample_rate)
+    let frames = samples_stereo.len / 2
+    if frames < 2 {
+        return AudioLoopReport {
+            wrap_delta_l: 0.0, wrap_delta_r: 0.0, wrap_slope_delta: 0.0,
+            rms_start_db: -120.0, rms_end_db: -120.0, best_xfade_samples: 0, ok: false,
+        }
+    }
+    let (l0, r0) = (samples_stereo[0].to_f64(), samples_stereo[1].to_f64())
+    let (l1, r1) = (samples_stereo[2].to_f64(), samples_stereo[3].to_f64())
+    let (ln1, rn1) = (samples_stereo[(frames - 1) * 2].to_f64(), samples_stereo[(frames - 1) * 2 + 1].to_f64())
+    let (ln2, rn2) = (samples_stereo[(frames - 2) * 2].to_f64(), samples_stereo[(frames - 2) * 2 + 1].to_f64())
+    if !std.f64.is_finite(l0) || !std.f64.is_finite(r0) || !std.f64.is_finite(ln1) || !std.f64.is_finite(rn1) {
+        let nan_v = std.f32.from_bits(0x7FC0_0000)
+        return AudioLoopReport {
+            wrap_delta_l: nan_v, wrap_delta_r: nan_v, wrap_slope_delta: nan_v,
+            rms_start_db: nan_v, rms_end_db: nan_v, best_xfade_samples: 0, ok: false,
+        }
+    }
+    let (wl, wr) = (l0 - ln1, r0 - rn1)
+    let (sl_start, sr_start) = (l1 - l0, r1 - r0)
+    let (sl_end, sr_end) = (ln1 - ln2, rn1 - rn2)
+    let slope_delta = std.num.max<f64>((wl - 0.5 * (sl_start + sl_end)).abs(), (wr - 0.5 * (sr_start + sr_end)).abs())
+    let nbr_max = std.num.max<f64>(std.num.max<f64>(sl_start.abs(), sl_end.abs()), std.num.max<f64>(sr_start.abs(), sr_end.abs()))
+
+    let edge_raw = (sr.to_u64() * 20) / 1000
+    let edge_f = std.num.max<u64>(1, std.num.min<u64>(edge_raw, frames / 2))
+    let rms_start = sec_edge_rms_db(samples_stereo, 0, edge_f)
+    let rms_end = sec_edge_rms_db(samples_stereo, frames - edge_f, frames)
+
+    let wrap_max = std.num.max<f64>(wl.abs(), wr.abs())
+    let step_limit = std.num.max<f64>(0.05, 1.25 * nbr_max)
+    let both_quiet = rms_start <= -90.0 && rms_end <= -90.0
+    let level_ok = both_quiet || (rms_start - rms_end).abs() <= 6.0
+    let ok = wrap_max <= step_limit && slope_delta <= 0.05 && level_ok
+
+    let best_xf: u64 = 0
+    if !ok && frames >= 64 {
+        let cap = frames / 4
+        let cands: [u64; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048]
+        let best_step: f64 = 1.0e9
+        for i in 0..8 {
+            let xf = cands[i]
+            if xf > cap || xf + 1 >= frames { break }
+            let st = sec_xfade_max_step(samples_stereo, frames, xf)
+            if st < best_step { best_step = st; best_xf = xf }
+            if st <= 0.02 { break }
+        }
+    }
+
+    AudioLoopReport {
+        wrap_delta_l: wl.abs().to_f32(), wrap_delta_r: wr.abs().to_f32(),
+        wrap_slope_delta: slope_delta.to_f32(), rms_start_db: rms_start,
+        rms_end_db: rms_end, best_xfade_samples: best_xf, ok,
+    }
+}
+
+/// Builds a smoothed half-wave-rectified onset-strength envelope at `hop`-sample spacing.
+priv fn sec_onset_env(mono: [f32], hop: u64, sr: u32) -> Vec<f64> {
+    let n = (mono.len + hop - 1) / hop
+    let raw: Vec<f64> = Vec.filled(n, 0.0)
+    let rel = std.f64.exp(-hop.to_f64() / (0.010 * sr.to_f64()))
+    let prev_env: f64 = 0.0
+    for i in 0..n {
+        let lo = i * hop
+        let hi = std.num.min<u64>(lo + hop, mono.len)
+        let sq: f64 = 0.0
+        for j in lo..hi {
+            let x = mono[j]
+            if std.f32.is_finite(x) { let xf = x.to_f64(); sq += xf * xf }
+        }
+        let rms = std.f64.sqrt(sq / (hi - lo).to_f64())
+        let env = if rms > prev_env { rms } else { rms + rel * (prev_env - rms) }
+        let d = env - prev_env
+        raw[i] = if d > 0.0 { d } else { 0.0 }
+        prev_env = env
+    }
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let a = if i > 0 { raw[i - 1] } else { 0.0 }
+        let b = raw[i]
+        let c = if i + 1 < n { raw[i + 1] } else { 0.0 }
+        out[i] = 0.25 * a + 0.5 * b + 0.25 * c
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sec_xcorr_at(r: [f64], g: [f64], lag: i64) -> f64 {
+    let rn = r.len.to_i64()
+    let gn = g.len.to_i64()
+    let i0 = if lag < 0 { -lag } else { 0i64 }
+    let i1 = std.num.min<i64>(rn, gn - lag)
+    if i1 <= i0 { return 0.0 }
+    let sum: f64 = 0.0
+    let i = i0
+    while i < i1 {
+        sum += r[i.to_u64()] * g[(i + lag).to_u64()]
+        i += 1
+    }
+    sum
+}
+
+priv fn sec_pool4(x: [f64]) -> Vec<f64> {
+    let n = (x.len + 3) / 4
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let lo = i * 4
+        let hi = std.num.min<u64>(lo + 4, x.len)
+        let s: f64 = 0.0
+        for j in lo..hi { s += x[j] }
+        out[i] = s
+    }
+    out
+}
+
+/// Estimates the onset-alignment offset in milliseconds between `ref_mono` and `got_mono` using
+/// onset-envelope cross-correlation within `[-max_lag_ms, +max_lag_ms]`. Positive means `got_mono`
+/// arrives later than `ref_mono` (`got[t + offset] ≈ ref[t]`). Returns `0.0` on silence or invalid args.
+pub fn find_onset_offset_ms(ref_mono: [f32], got_mono: [f32], sample_rate: u32, max_lag_ms: f64) -> f64 {
+    let sr = sec_rate(sample_rate)
+    if ref_mono.len == 0 || got_mono.len == 0 || !std.f64.is_finite(max_lag_ms) || !(max_lag_ms > 0.0) {
+        return 0.0
+    }
+    // ~0.5 ms hop (24 samples at 48 kHz) gives sub-millisecond accuracy after parabolic refinement.
+    let hop = std.num.max<u64>(1, sr.to_u64() / 2000)
+    let bin_ms = (hop.to_f64() * 1000.0) / sr.to_f64()
+    let max_lag = std.num.max<i64>(1, std.f64.floor(max_lag_ms / bin_ms + 0.5).to_i64())
+
+    let re = sec_onset_env(ref_mono, hop, sr)
+    let ge = sec_onset_env(got_mono, hop, sr)
+    let rv = re.view_of()
+    let gv = ge.view_of()
+
+    let er: f64 = 0.0
+    let eg: f64 = 0.0
+    for i in 0..rv.len { er += rv[i] * rv[i] }
+    for i in 0..gv.len { eg += gv[i] * gv[i] }
+    if !(er > 1.0e-18) || !(eg > 1.0e-18) { return 0.0 }
+
+    let search_lo = -max_lag
+    let search_hi = max_lag
+    if max_lag > 128 {
+        let rc = sec_pool4(rv)
+        let gc = sec_pool4(gv)
+        let rcv = rc.view_of()
+        let gcv = gc.view_of()
+        let c_max = (max_lag + 3) / 4
+        let best_c: i64 = 0
+        let best_cv: f64 = -1.0
+        let cl = -c_max
+        while cl <= c_max {
+            let v = sec_xcorr_at(rcv, gcv, cl)
+            if v > best_cv { best_cv = v; best_c = cl }
+            cl += 1
+        }
+        search_lo = std.num.max<i64>(-max_lag, best_c * 4 - 8)
+        search_hi = std.num.min<i64>(max_lag, best_c * 4 + 8)
+    }
+
+    let best_lag: i64 = 0
+    let best_v: f64 = -1.0
+    let lag = search_lo
+    while lag <= search_hi {
+        let v = sec_xcorr_at(rv, gv, lag)
+        if v > best_v { best_v = v; best_lag = lag }
+        lag += 1
+    }
+    if !(best_v > 0.0) { return 0.0 }
+
+    let delta: f64 = if best_lag > -max_lag && best_lag < max_lag {
+        let a = sec_xcorr_at(rv, gv, best_lag - 1)
+        let c = sec_xcorr_at(rv, gv, best_lag + 1)
+        let denom = a - 2.0 * best_v + c
+        if denom < -1.0e-18 { audio.clamp_f64(0.5 * (a - c) / denom, -0.5, 0.5) } else { 0.0 }
+    } else { 0.0 }
+    (best_lag.to_f64() + delta) * bin_ms
+}
+
+/// Formats `r` as a compact single-line RFC 8259 JSON object.
+pub fn AudioLoopReport.to_json(r: AudioLoopReport) -> str {
+    let s: str = "{\"ok\":${r.ok}"
+    s.push(",\"wrap_delta_l\":${sec_num(r.wrap_delta_l, 5u32)}")
+    s.push(",\"wrap_delta_r\":${sec_num(r.wrap_delta_r, 5u32)}")
+    s.push(",\"wrap_slope_delta\":${sec_num(r.wrap_slope_delta, 5u32)}")
+    s.push(",\"rms_start_db\":${sec_num(r.rms_start_db, 2u32)}")
+    s.push(",\"rms_end_db\":${sec_num(r.rms_end_db, 2u32)}")
+    s.push(",\"best_xfade_samples\":${r.best_xfade_samples}}")
+    s
+}
+
+test "audio.sections: loop seam passes exact sine cycle and catches step discontinuity" {
+    let sr = 48000u32
+    // 4800 frames = 0.1 s; 400 Hz completes exactly 40 integer cycles.
+    let clean = synthesize_sine_stereo(sr, 0.1, 400.0, 0.5)
+    let r_ok = check_audio_loop_seam(clean.samples.view_of(), sr)
+    assert r_ok.ok
+    assert r_ok.best_xfade_samples == 0
+    assert r_ok.wrap_slope_delta < 0.01
+
+    // Add a sharp step offset across the second half so wrap jumps from +0.5 back to 0.
+    let broken = clean.samples.clone()
+    let half = broken.len() / 2
+    for i in half..broken.len() { broken[i] = broken[i] * 0.2 + 0.5 }
+    let r_bad = check_audio_loop_seam(broken.view_of(), sr)
+    assert !r_bad.ok
+    assert r_bad.wrap_delta_l > 0.4
+    assert r_bad.best_xfade_samples > 0
+}
+
+test "audio.sections: find_onset_offset_ms recovers +25 ms and -12 ms shifts within 1 ms" {
+    let sr = 48000u32
+    let sr_f = sr.to_f64()
+    let frames: u64 = 24000
+    let ref_m: Vec<f32> = Vec.filled(frames, 0.0)
+    let got_pos: Vec<f32> = Vec.filled(frames, 0.0)
+    let got_neg: Vec<f32> = Vec.filled(frames, 0.0)
+    let shift_pos: u64 = (0.025 * sr_f).to_u64()
+    let shift_neg: u64 = (0.012 * sr_f).to_u64()
+    let onset: u64 = (0.100 * sr_f).to_u64()
+    for i in 0..4800 {
+        let t = i.to_f64() / sr_f
+        let v = (0.8 * std.f64.exp(-t / 0.02) * std.f64.sin(std.f64.TAU * 1200.0 * t)).to_f32()
+        ref_m[onset + i] = v
+        got_pos[onset + shift_pos + i] = v
+        got_neg[onset - shift_neg + i] = v
+    }
+
+    let d_pos = find_onset_offset_ms(ref_m.view_of(), got_pos.view_of(), sr, 100.0)
+    let d_neg = find_onset_offset_ms(ref_m.view_of(), got_neg.view_of(), sr, 100.0)
+    assert (d_pos - 25.0).abs() < 1.0
+    assert (d_neg - (-12.0)).abs() < 1.0
+}

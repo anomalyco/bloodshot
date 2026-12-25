@@ -1,0 +1,470 @@
+/// Programmatic typography audits over emitted text runs: clip-aware deduplicated
+/// `word_collisions`, stacked pill crowding, pill/text grazing, the smallest visible font size,
+/// card padding asymmetry, and the exact advance of a run set in a registered font (`FaceTable`).
+namespace bloodshot
+
+/// Measure the registered slots belonging to this scene at preflight. The
+/// frame loop sees only these immutable metrics. Built-ins, unbound slots
+/// and glyphs outside the measured alphabet use the supplied text system.
+pub struct FaceTables {
+    /// The user slots measured, in first-use order.
+    pub faces: Vec<u8>
+    /// `faces[i]`'s table, in the same order.
+    pub tables: Vec<FaceTable>
+}
+
+pub fn FaceTables.empty() -> FaceTables {
+    FaceTables { faces: [], tables: [] }
+}
+
+/// Measures every registered slot in `slots`, skipping built-in and unfilled ones, for a root
+/// that holds `TextHost`. Each distinct slot is measured once.
+pub fn FaceTables.measure(slots: [u8]) -> FaceTables needs { TextHost } {
+    let out = FaceTables.empty()
+    for i in 0..slots.len {
+        let face = slots[i]
+        if out.slot(face) is .Some(_) { continue }
+        let .Some(t) = FaceTable.measure(face) else { continue }
+        out.faces.push(face)
+        out.tables.push(t)
+    }
+    out
+}
+
+/// The index of `face`'s table, or `.None` when the set does not hold it.
+pub fn FaceTables.slot(t: FaceTables, face: u8) -> Option<u64> {
+    for i in 0..t.faces.len() {
+        if t.faces[i] == face { return .Some(i) }
+    }
+    .None
+}
+
+/// The advance in points of run `tr`'s text as the renderer draws it: a registered face's own
+/// advances and kerning (its `FaceTable`, no SF estimate, no safety margin) when the caller
+/// measured one, else `text`'s measurement. This is what keeps the verifier honest about a
+/// film's own font instead of inflating its lines by the user-face estimate.
+priv fn measured_run_w<T: ui.engine.TextSystem>(
+    text: T,
+    tr: ui.engine.TextRun,
+    text_bytes: Vec<u8>,
+    pt: f32,
+    tables: FaceTables,
+) -> f32 {
+    if tr.byte_len > 0u32 {
+        if tables.slot(tr.face) is .Some(si) {
+            let o = tr.byte_off.to_u64()
+            let end = o + tr.byte_len.to_u64()
+            if end <= text_bytes.len() {
+                let s = std.text.from_utf8_lossy(text_bytes.view_of()[o..end])
+                if tables.tables[si].covers(s) { return tables.tables[si].advance(s, pt) }
+            }
+        }
+    }
+    let font = ui.Font.sized(pt, tr.face)
+    ui.engine.TextSystem.line(text, font, text_bytes, tr.byte_off, tr.byte_len).w
+}
+
+@derive(Copy)
+priv struct RunBox {
+    idx: u64
+    seg_ov: u64
+    size: f32
+    ux: f32
+    uy: f32
+    uh: f32
+    vx: f32
+    vy: f32
+    vr: f32
+    vb: f32
+    vh: f32
+    vcx: f32
+    vcy: f32
+}
+
+priv fn collect_opaque_badges(fb: ui.engine.FrameBuffers, mut out: Vec<ui.Rect>) {
+    for qi in 0..fb.quads.len() {
+        let q = fb.quads[qi]
+        if q.kind == ui.engine.QUAD_VIBRANCY || q.kind == ui.engine.QUAD_GLOW { continue }
+        if std.simd.f16x4.to_array(q.fill)[3].to_f32() < 0.85 { continue }
+        let qr = std.simd.f32x4.to_array(q.rect)
+        if qr[2] <= 4.0 || qr[2] > 640.0 || qr[3] <= 4.0 || qr[3] > 260.0 { continue }
+        out.push(ui.Rect.new(qr[0], qr[1], qr[2], qr[3]))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn separated_by_opaque_badge(badges: [ui.Rect], acx: f32, acy: f32, bcx: f32, bcy: f32) -> bool {
+    for qi in 0..badges.len {
+        let r = badges[qi]
+        if r.contains(acx, acy) != r.contains(bcx, bcy) { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_run_bytes(text_bytes: [u8], a: ui.engine.TextRun, b: ui.engine.TextRun) -> bool {
+    if a.byte_len != b.byte_len { return false }
+    if a.byte_off == b.byte_off { return true }
+    let ao = a.byte_off.to_u64()
+    let bo = b.byte_off.to_u64()
+    let n = a.byte_len.to_u64()
+    if ao + n > text_bytes.len || bo + n > text_bytes.len { return false }
+    for k in 0..n {
+        if text_bytes[ao + k] != text_bytes[bo + k] { return false }
+    }
+    true
+}
+
+priv fn slice_run_str(text_bytes: [u8], tr: ui.engine.TextRun) -> str {
+    let o = tr.byte_off.to_u64()
+    let n = tr.byte_len.to_u64()
+    let lim = if o + n <= text_bytes.len { o + n } else { o }
+    let out = ""
+    for bi in o..lim {
+        let b = text_bytes[bi]
+        if b >= 32u8 && b < 127u8 { out.push_byte(b) }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash_run_sig(av: AuditView, text_bytes: [u8], ri: u64, tr: ui.engine.TextRun, y_pt: f32) -> u64 {
+    let k = av.key_of_run(ri)
+    if k != 0u64 { return k }
+    let h: u64 = 0xa076_1d64_78bd_642fu64
+    let o = tr.byte_off.to_u64()
+    let n = tr.byte_len.to_u64()
+    let lim = if o + n <= text_bytes.len { o + n } else { o }
+    for bi in o..lim {
+        let w = (h ^ text_bytes[bi].to_u64()).mul_wide(0xe703_7ed1_a0b4_28dbu64)
+        h = w.lo ^ w.hi
+    }
+    let row_q = std.num.max<f32>(y_pt * 0.25 + 512.0, 0.0).to_u64()
+    let wf = (h ^ row_q).mul_wide(0x8ebc_6af0_9c88_c6e3u64)
+    wf.lo ^ wf.hi
+}
+
+priv struct WordPair {
+    f: u64
+    key_a: u64
+    key_b: u64
+    ra: ui.engine.TextRun
+    rb: ui.engine.TextRun
+    box_a: ui.Rect
+    box_b: ui.Rect
+    gap: f32
+}
+
+priv fn record_word_collision(p: WordPair, text_bytes: [u8], mut hits: Vec<WordCollisionHit>) {
+    let f = p.f
+    let key_a = p.key_a
+    let key_b = p.key_b
+    let ra = p.ra
+    let rb = p.rb
+    let box_a = p.box_a
+    let box_b = p.box_b
+    let gap = p.gap
+    for hi in 0..hits.len() {
+        let h = hits[hi]
+        let same_ab = h.key_a == key_a && h.key_b == key_b
+        let same_ba = h.key_a == key_b && h.key_b == key_a
+        if same_ab || same_ba {
+            let next_span = if h.last_frame == f { h.span_frames } else { h.span_frames + 1 }
+            let next_min = if gap < h.min_gap_pt { gap } else { h.min_gap_pt }
+            hits[hi] = WordCollisionHit { last_frame: f, span_frames: next_span, min_gap_pt: next_min, ..h }
+            return
+        }
+    }
+    if hits.len() < 256 {
+        hits.push(WordCollisionHit {
+            first_frame: f
+            last_frame: f
+            span_frames: 1
+            key_a
+            key_b
+            text_a: slice_run_str(text_bytes, ra)
+            text_b: slice_run_str(text_bytes, rb)
+            min_gap_pt: gap
+            bbox_a: .Some(box_a)
+            bbox_b: .Some(box_b)
+        })
+    }
+}
+
+/// Programmatic audit: intersects each run's glyph-advance ink box with its active `tr.clip`,
+/// checks adjacent visible runs on the same baseline (`gap < 0.5 pt`), and deduplicates persistent
+/// pairs into structured `(first_frame, span_frames, key_a, key_b, text_a, text_b, min_gap_pt)` hits.
+/// Programmatic audit: intersects each run's glyph-advance ink box with its active `tr.clip`,
+/// checks adjacent visible runs on the same baseline (`gap < 0.5 pt`), and deduplicates persistent
+/// pairs into structured `(first_frame, span_frames, key_a, key_b, text_a, text_b, min_gap_pt)` hits.
+pub fn check_frame_word_collisions(
+    f: u64,
+    fb: ui.engine.FrameBuffers,
+    av: AuditView,
+    text_bytes: [u8],
+    run_advs: [f32],
+    mut hits: Vec<WordCollisionHit>,
+) -> u64 {
+    let n = fb.runs.len()
+    if n < 2 || run_advs.len < n { return hits.len() }
+    let active: Vec<RunBox> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = fb.runs[i]
+        if r.rgba[3] < 115u8 || r.byte_len <= 1u32 { continue }
+        let w = run_advs[i]
+        if !(w > 1.0) { continue }
+        let u = ink_run_rect(r, w)
+        let v = clip_box4(u, r.clip)
+        if !(v.w > 1.0 && v.h > 1.0) { continue }
+        let ov: u64 = if (r.align & 128u8) != 0u8 { 1u64 } else { 0u64 }
+        active.push(RunBox {
+            idx: i
+            seg_ov: (av.seg_of_run(i).to_u64() << 1) | ov
+            size: r.size_milli.to_f32()
+            ux: u.x, uy: u.y, uh: u.h
+            vx: v.x, vy: v.y, vr: v.right(), vb: v.bottom(), vh: v.h
+            vcx: v.x + v.w * 0.5, vcy: v.y + v.h * 0.5
+        })
+    }
+    let m = active.len()
+    if m < 2 { return hits.len() }
+    let badges: Vec<ui.Rect> = []
+    let badges_ready = false
+    for i in 0..m {
+        let a = active[i]
+        let size_tol = a.size * 0.18
+        for j in (i + 1)..m {
+            let b = active[j]
+            if b.seg_ov != a.seg_ov { continue }
+            if (a.vx - b.vx).abs() < 2.0 { continue }
+            let min_h = std.num.min<f32>(a.vh, b.vh)
+            let y_ov = std.num.min<f32>(a.vb, b.vb) - std.num.max<f32>(a.vy, b.vy)
+            if y_ov < min_h * 0.55 { continue }
+            if (a.size - b.size).abs() > size_tol { continue }
+            let left_first = a.vx <= b.vx
+            let gap = if left_first { b.vx - a.vr } else { a.vx - b.vr }
+            if !(gap < 0.5 && gap > 0.0 - min_h * 1.5) { continue }
+            let ra = fb.runs[a.idx]
+            let rb = fb.runs[b.idx]
+            let raw_min_h = std.num.min<f32>(a.uh, b.uh)
+            if (a.ux - b.ux).abs() < 2.0 && (a.uy - b.uy).abs() < raw_min_h * 0.75 && same_run_bytes(text_bytes, ra, rb) {
+                continue
+            }
+            if !badges_ready {
+                collect_opaque_badges(fb, mut badges)
+                badges_ready = true
+            }
+            if !separated_by_opaque_badge(badges.view_of(), a.vcx, a.vcy, b.vcx, b.vcy) {
+                let ka = hash_run_sig(av, text_bytes, a.idx, ra, a.vy)
+                let kb = hash_run_sig(av, text_bytes, b.idx, rb, b.vy)
+                let ba = ui.Rect.new(a.vx, a.vy, a.vr - a.vx, a.vh)
+                let bb = ui.Rect.new(b.vx, b.vy, b.vr - b.vx, b.vh)
+                if left_first {
+                    record_word_collision(WordPair { f, key_a: ka, key_b: kb, ra, rb, box_a: ba, box_b: bb, gap }, text_bytes, mut hits)
+                } else {
+                    let pair = WordPair { f, key_a: kb, key_b: ka, ra: rb, rb: ra, box_a: bb, box_b: ba, gap }
+                    record_word_collision(pair, text_bytes, mut hits)
+                }
+            }
+        }
+    }
+    hits.len()
+}
+
+@derive(Copy)
+priv struct PillBox { x0: f32, y0: f32, x1: f32, y1: f32, cy: f32 }
+@derive(Copy)
+priv struct RunSpan { x0: f32, x1: f32, w: f32, cy: f32 }
+
+/// Programmatic audit: counts stacked opaque pill quads (`16 <= h <= 72`, rounded corners) whose
+/// horizontal spans overlap by `> 12 pt` while their vertical gap drops below `4.0 pt`.
+pub fn check_frame_pill_crowding(fb: ui.engine.FrameBuffers) -> u64 {
+    let n = fb.quads.len()
+    if n < 2 { return 0 }
+    let pills: Vec<PillBox> = []
+    for i in 0..n {
+        let qa = fb.quads[i]
+        let fa = std.simd.f16x4.to_array(qa.fill)
+        if fa[3u64].to_f32() < 0.65 { continue }
+        let ra = std.simd.f32x4.to_array(qa.rect)
+        let h = ra[3u64]
+        if h < 16.0 || h > 72.0 || ra[2u64] < h { continue }
+        let rda = std.simd.f16x4.to_array(qa.radii)
+        if rda[0u64].to_f32() < h * 0.35 { continue }
+        pills.push(PillBox { x0: ra[0u64], y0: ra[1u64], x1: ra[0u64] + ra[2u64], y1: ra[1u64] + h, cy: ra[1u64] + h * 0.5 })
+    }
+    let m = pills.len()
+    if m < 2 { return 0 }
+    let hits: u64 = 0
+    for i in 0..m {
+        let a = pills[i]
+        for j in (i + 1)..m {
+            let b = pills[j]
+            if (a.cy - b.cy).abs() < 12.0 { continue }
+            if std.num.min<f32>(a.x1, b.x1) - std.num.max<f32>(a.x0, b.x0) <= 12.0 { continue }
+            let v_gap = if a.y0 < b.y0 { b.y0 - a.y1 } else { a.y0 - b.y1 }
+            if v_gap < 4.0 { hits += 1 }
+        }
+    }
+    hits
+}
+
+/// Programmatic audit: detects opaque rounded pills colliding with or grazing (< 3.0 pt)
+/// adjacent outside text runs on the same baseline (e.g. a pill overlapping a preceding comma).
+pub fn check_frame_pill_text_collisions(fb: ui.engine.FrameBuffers, run_advs: [f32]) -> u64 {
+    if run_advs.len < fb.runs.len() { return 0 }
+    let hits: u64 = 0
+    let runs: Vec<RunSpan> = []
+    let runs_ready = false
+    for qi in 0..fb.quads.len() {
+        let q = fb.quads[qi]
+        let fc = std.simd.f16x4.to_array(q.fill)
+        if fc[3u64].to_f32() < 0.70 { continue }
+        let qr = std.simd.f32x4.to_array(q.rect)
+        let qh = qr[3u64]
+        if qh < 16.0 || qh > 72.0 || qr[2u64] < qh { continue }
+        let rd = std.simd.f16x4.to_array(q.radii)
+        if rd[0u64].to_f32() < qh * 0.35 { continue }
+        if !runs_ready {
+            runs.reserve(fb.runs.len())
+            for ri in 0..fb.runs.len() {
+                let tr = fb.runs[ri]
+                if tr.rgba[3] < 160u8 || tr.byte_len == 0u32 { continue }
+                let rw = run_advs[ri]
+                if !(rw > 1.0) { continue }
+                let rr = std.simd.f32x4.to_array(tr.rect)
+                runs.push(RunSpan { x0: rr[0u64], x1: rr[0u64] + rw, w: rw, cy: rr[1u64] + rr[3u64] * 0.5 })
+            }
+            runs_ready = true
+        }
+        let qx0 = qr[0u64]
+        let qx1 = qr[0u64] + qr[2u64]
+        let qcy = qr[1u64] + qh * 0.5
+        let cy_lim = qh * 0.45
+        for ri in 0..runs.len() {
+            let rs = runs[ri]
+            if (rs.cy - qcy).abs() > cy_lim { continue }
+            if std.num.min<f32>(qx1, rs.x1) - std.num.max<f32>(qx0, rs.x0) > rs.w * 0.55 { continue }
+            let gap = if rs.x1 <= qx0 + rs.w * 0.45 { qx0 - rs.x1 } else { rs.x0 - qx1 }
+            if gap < 3.0 { hits += 1 }
+        }
+    }
+    hits
+}
+
+/// Programmatic audit: tracks minimum visible opaque font size (pt) on this frame.
+pub fn frame_min_font_pt(fb: ui.engine.FrameBuffers, cur_min: f32) -> f32 {
+    let best = cur_min
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        if r.rgba[3] < 128u8 || r.byte_len == 0u32 { continue }
+        let pt = r.size_milli.to_f32() / 16.0
+        if pt > 0.0 && (best <= 0.0 || pt < best) { best = pt }
+    }
+    best
+}
+
+/// Programmatic audit: measures the worst horizontal left-vs-right padding asymmetry (pt) of
+/// fully opaque text runs enclosed inside any large opaque card/sheet (`w >= 200, h >= 80`).
+pub fn frame_max_pad_asymmetry_pt(fb: ui.engine.FrameBuffers, run_advs: [f32], cur_max: f32) -> f32 {
+    let best = cur_max
+    if run_advs.len < fb.runs.len() { return best }
+    for qi in 0..fb.quads.len() {
+        let q = fb.quads[qi]
+        let fc = std.simd.f16x4.to_array(q.fill)
+        if fc[3u64].to_f32() < 0.92 { continue }
+        let qr = std.simd.f32x4.to_array(q.rect)
+        if qr[2u64] < 200.0 || qr[3u64] < 80.0 || qr[2u64] > 920.0 { continue }
+        let min_x: f32 = 1.0e9
+        let max_r: f32 = -1.0e9
+        let found: u64 = 0
+        for ri in 0..fb.runs.len() {
+            let tr = fb.runs[ri]
+            if tr.rgba[3] < 230u8 || tr.byte_len == 0u32 { continue }
+            let rr = std.simd.f32x4.to_array(tr.rect)
+            let w = run_advs[ri]
+            if !(w > 1.0) { continue }
+            if rr[0u64] >= qr[0u64] + 2.0 && rr[0u64] + w <= qr[0u64] + qr[2u64] - 2.0
+                && rr[1u64] >= qr[1u64] + 2.0 && rr[1u64] + rr[3u64] <= qr[1u64] + qr[3u64] - 2.0
+            {
+                if rr[0u64] < min_x { min_x = rr[0u64] }
+                if rr[0u64] + w > max_r { max_r = rr[0u64] + w }
+                found += 1
+            }
+        }
+        if found > 0 {
+            let pad_l = min_x - qr[0u64]
+            let pad_r = (qr[0u64] + qr[2u64]) - max_r
+            let asym = (pad_l - pad_r).abs()
+            if asym > best { best = asym }
+        }
+    }
+    best
+}
+
+test "bloodshot.verify: a measured FaceTables judges a registered face at CoreText's own advance, not the SF estimate" {
+    provide { TextHost } {
+        assert register_font_file("assets/fonts/anton.ttf", 206u8)
+        // Built-in and empty slots are skipped; the registered one is measured once.
+        let tables = FaceTables.measure([ui.FACE_REGULAR, 230u8, 206u8, 206u8])
+        assert tables.faces.len() == 1 && tables.faces[0] == 206u8
+        assert tables.slot(206u8) is .Some(0)
+        assert tables.slot(ui.FACE_REGULAR) is .None && tables.slot(230u8) is .None
+
+        let s = "ANTON"
+        let bytes: Vec<u8> = []
+        for i in 0..s.len { bytes.push(s.byte(i)) }
+        let pt: f32 = 120.0
+        let run = ui.engine.TextRun {
+            rect: std.simd.f32x4.from_array([0.0, 0.0, 700.0, 144.0])
+            clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+            byte_off: 0u32
+            byte_len: s.len.to_u32()
+            size_milli: (pt * 16.0).to_u16()
+            face: 206u8
+            align: 0u8
+            rgba: [245u8, 245u8, 247u8, 255u8]
+            shift: std.simd.f32x2.from_array([0.0, 0.0])
+            loose: 1.0
+            fade_y: 0.0
+        }
+        let exact = measured_run_w(SfText {}, run, bytes, pt, tables)
+        let estimate = measured_run_w(SfText {}, run, bytes, pt, FaceTables.empty())
+        let table_w = match tables.slot(206u8) {
+            Option.Some(i) => tables.tables[i].advance(s, pt)
+            Option.None => 0.0
+        }
+        assert exact > 0.0 && exact == table_w
+        // A user face no table covers keeps the estimate, inflation and all.
+        assert estimate > exact && estimate > exact * 1.05
+    }
+}
+
+test "bloodshot.verify: check_frame_word_collisions detects collisions and respects opaque badges" {
+    let fb = ui.engine.FrameBuffers.new()
+    let av = AuditView.new()
+    let none = ui.Rect.zero()
+    let bytes: Vec<u8> = std.bytes.of_str("ALPHA_BETA_GAMMA")
+    // Two overlapping runs on the same row.
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(10.0, 20.0, 40.0, 20.0), none, 0u32, 5u32, 16.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8,
+    ))
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(25.0, 20.0, 40.0, 20.0), none, 6u32, 4u32, 16.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8,
+    ))
+    // Two runs far apart on another row.
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(10.0, 80.0, 40.0, 20.0), none, 11u32, 5u32, 16.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8,
+    ))
+    let advs: [f32; 3] = [30.0, 30.0, 30.0]
+    let hits: Vec<WordCollisionHit> = []
+    assert check_frame_word_collisions(0u64, fb, av, bytes.view_of(), advs, mut hits) == 1
+    // An opaque badge covering only the first run's center separates the pair.
+    let badge_col = ui.Color.srgb(20u8, 20u8, 24u8, 0.95)
+    fb.quads.push(ui.engine.quad(
+        ui.Rect.new(10.0, 18.0, 20.0, 24.0), none, ui.engine.QUAD_RECT, 0u32, 4.0, 0.0, badge_col, ui.Color.clear(), 0.0,
+        0.0, 0.0, 1.0,
+    ))
+    let hits2: Vec<WordCollisionHit> = []
+    assert check_frame_word_collisions(0u64, fb, av, bytes.view_of(), advs, mut hits2) == 0
+}

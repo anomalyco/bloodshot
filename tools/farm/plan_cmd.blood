@@ -1,0 +1,271 @@
+/// SSH, binary, remote render/cleanup, and ffmpeg mux command builders for `farm`.
+namespace farm
+
+pub fn build_ssh_base_args(
+    worker: WorkerSpec,
+    default_ssh_key: Option<str>,
+    connect_timeout: u64,
+    strict_host_key: str,
+    home_dir: Option<str>,
+    control_dir: Option<str>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=$connect_timeout",
+        "-o", "StrictHostKeyChecking=$strict_host_key",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+        "-o", "LogLevel=ERROR",
+        "-p", "${worker.port}",
+    ]
+    if control_dir is .Some(cdir) {
+        if !cdir.is_empty() {
+            args.push("-o")
+            args.push("ControlMaster=auto")
+            args.push("-o")
+            args.push("ControlPersist=60s")
+            args.push("-o")
+            args.push("ControlPath=${ssh_control_path(cdir, worker)}")
+        }
+    }
+    if strict_host_key == "no" {
+        args.push("-o")
+        args.push("UserKnownHostsFile=/dev/null")
+    }
+    let key: Option<str> = match worker.ssh_key {
+        .Some(k) => .Some(k.clone()),
+        .None => default_ssh_key.clone(),
+    }
+    if key is .Some(k) {
+        if !k.is_empty() {
+            args.push("-i")
+            args.push(expand_user(k, home_dir))
+            args.push("-o")
+            args.push("IdentitiesOnly=yes")
+        }
+    }
+    args.push("--")
+    args.push(worker_ssh_destination(worker))
+    args
+}
+
+
+/// Prepend an optional `--exec-prefix` wrapper around a Phase B render command.
+pub fn apply_exec_prefix(exec_prefix: [str], program: str, args: [str]) -> (str, Vec<str>) {
+    if exec_prefix.len == 0 {
+        let out: Vec<str> = Vec.with_capacity(args.len)
+        for i in 0..args.len { out.push(args[i].clone()) }
+        return (program.clone(), out)
+    }
+    let out: Vec<str> = Vec.with_capacity(exec_prefix.len + args.len)
+    for i in 1..exec_prefix.len { out.push(exec_prefix[i].clone()) }
+    out.push(program.clone())
+    for i in 0..args.len { out.push(args[i].clone()) }
+    (exec_prefix[0].clone(), out)
+}
+
+pub fn build_binary_argv(
+    binary_path: str,
+    batch_out_dir: str,
+    frames: [u64],
+    extra_args: [str],
+    mode: RenderMode,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(5 + extra_args.len)
+    out.push(binary_path.clone())
+    match mode {
+        .Stills => {
+            let at_parts: Vec<str> = Vec.with_capacity(frames.len)
+            for i in 0..frames.len { at_parts.push("f${frames[i]}") }
+            out.push("--stills")
+            out.push(batch_out_dir.clone())
+            out.push("--at")
+            out.push(std.text.join(at_parts, ","))
+        },
+        .Still { at, out_name } => {
+            out.push("--still")
+            out.push("$batch_out_dir/$out_name")
+            out.push("--at")
+            out.push(at.clone())
+        },
+        .Crop { spec, out_name } => {
+            out.push("--crop")
+            out.push(spec.clone())
+            out.push("--out")
+            out.push("$batch_out_dir/$out_name")
+        },
+        .Pick { spec, .. } => {
+            out.push("--pick")
+            out.push(spec.clone())
+        },
+    }
+    for i in 0..extra_args.len { out.push(extra_args[i].clone()) }
+    out
+}
+
+
+pub fn build_remote_render_command(
+    remote_root: str,
+    safe_bin_name: str,
+    batch_id: u64,
+    frames: [u64],
+    extra_args: [str],
+    env: Map<str, str>,
+    attempt: u64,
+    mode: RenderMode,
+) -> str fails { Error } {
+    let root = validate_remote_root(remote_root)?
+    let remote_bin = "$root/bin/$safe_bin_name"
+    let remote_work = "$root/work"
+    let remote_batch_out = "$root/out/b$batch_id-a$attempt"
+    let argv = build_binary_argv(remote_bin, remote_batch_out, frames, extra_args, mode)
+    let quoted: Vec<str> = Vec.with_capacity(argv.len())
+    for i in 0..argv.len() { quoted.push(shlex_quote(argv[i])) }
+    let argv_str = std.text.join(quoted, " ")
+
+    let keys = env_sorted_keys(env)
+    let exec_str = if keys.is_empty() {
+        argv_str
+    } else {
+        let env_parts: Vec<str> = Vec.with_capacity(keys.len())
+        for i in 0..keys.len() {
+            let k = validate_env_key(keys[i])?
+            let v = env.lookup(k) ?? ""
+            env_parts.push("$k=${shlex_quote(v)}")
+        }
+        "env ${std.text.join(env_parts, " ")} $argv_str"
+    }
+    "mkdir -p ${shlex_quote(remote_batch_out)} && cd ${shlex_quote(remote_work)} && $exec_str"
+}
+
+
+pub fn build_remote_cleanup_command(remote_root: str) -> str fails { Error } {
+    let root = validate_remote_root(remote_root)?
+    let q_root = shlex_quote(root)
+    let guard = "if [ -L $q_root ]; then echo 'refusing symlink cleanup' >&2; exit 2"
+    "$guard; fi && rm -rf -- $q_root"
+}
+
+pub fn build_mux_command(
+    seq_pattern: str,
+    mux_path: str,
+    fps: str,
+    crf: u64,
+    audio_path: Option<str>,
+) -> Vec<str> {
+    let bt709_scale = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int+error_diffusion"
+    let bt709_tags = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    let args: Vec<str> = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-framerate", fps.clone(),
+        "-i", seq_pattern.clone(),
+    ]
+    if audio_path is .Some(wav) {
+        args.push("-i")
+        args.push(wav.clone())
+        args.push("-map")
+        args.push("0:v:0")
+        args.push("-map")
+        args.push("1:a:0")
+    }
+    let video_opts: [str; 22] = [
+        "-vf", "$bt709_scale,format=yuv420p,$bt709_tags",
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-preset", "medium",
+        "-crf", "$crf",
+        "-pix_fmt", "yuv420p",
+        "-color_range", "tv",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-colorspace", "bt709",
+        "-movflags", "+faststart+write_colr",
+    ]
+    for i in 0..video_opts.len { args.push(video_opts[i].clone()) }
+    if audio_path.is_some() {
+        args.push("-c:a")
+        args.push("aac")
+        args.push("-b:a")
+        args.push("256k")
+        args.push("-shortest")
+    } else {
+        args.push("-an")
+    }
+    args.push(mux_path.clone())
+    args
+}
+
+
+pub fn mux_frames(
+    frames: [u64],
+    out_dir: str,
+    mux_path: str,
+    fps: str,
+    crf: u64,
+    audio_path: Option<str>,
+    path_env: str,
+    temp_dir: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    if frames.len == 0 { fail err("cannot mux 0 frames") }
+    let .Some(ffmpeg_bin) = find_on_path("ffmpeg", path_env) else {
+        fail err("ffmpeg not found on PATH (required for --mux)")
+    }
+    if audio_path is .Some(wav) {
+        if !is_regular_file_follow(wav) {
+            fail err("audio file not found for --mux: $wav")
+        }
+    }
+    let parent = std.path.parent(mux_path) ?? "."
+    mkdir_all(parent)?
+    let seq_dir = mkdtemp_in(temp_dir, "bloodshot-farm-mux-")?
+    defer remove_tree_quiet(seq_dir)
+    for idx in 0..frames.len {
+        let f = frames[idx]
+        let src = resolve_path(std.path.join(out_dir, frame_output_name(f)))?
+        if !is_valid_png_file(src) {
+            fail err("missing or corrupt frame $src before muxing")
+        }
+        let link = std.path.join(seq_dir, "seq_${pad_zero_u64(idx, 6)}.png")
+        try { std.sys.Fs.symlink(src, link)? } catch { e => fail io_err(e) }
+    }
+    let full = build_mux_command(std.path.join(seq_dir, "seq_%06d.png"), mux_path, fps, crf, audio_path)
+    let cmd = std.sys.command(ffmpeg_bin)
+    let args: Vec<str> = Vec.with_capacity(full.len() - 1)
+    for i in 1..full.len() { args.push(full[i].clone()) }
+    cmd.args = args
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        fail err("ffmpeg mux failed (rc=$rc): ${tail_bytes(out.stderr.trim(), 1000)}")
+    }
+}
+
+pub fn effective_worker_env(
+    global_env: Map<str, str>,
+    worker: WorkerSpec,
+    global_oidn_lib: Option<str>,
+) -> Map<str, str> {
+    let env = env_clone(global_env)
+    let oidn_lib: Option<str> = match worker.oidn_lib {
+        .Some(s) => .Some(s.clone()),
+        .None => global_oidn_lib.clone(),
+    }
+    if oidn_lib is .Some(lib) {
+        if !lib.is_empty() {
+            env.insert("BLOODSHOT_DENOISE", "oidn")
+            env.insert("BLOODSHOT_OIDN_LIB", lib)
+        }
+    }
+    let wks = worker.env.keys_view()
+    for i in 0..wks.len {
+        let k = wks[i]
+        if worker.env.lookup(k) is .Some(v) {
+            env.insert(k.clone(), move v)
+        }
+    }
+    env
+}

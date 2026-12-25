@@ -1,0 +1,431 @@
+/// Resolve a comp's parent forest in O(layers), independent of declaration order and without
+/// recursion. Allocate `LayerWorlds.new(comp)` once per stack size, then `comp.resolve_into(mut
+/// worlds)` for each pose. Every pass recomputes the forest; no state from another frame is read.
+namespace bloodshot
+
+/// The world-space affine [xx xy tx; yx yy ty] and this layer's own opacity. Keep all six
+/// coefficients: a turn under non-uniform parent scale can shear the child.
+@derive(Copy)
+pub struct LayerWorld {
+    pub xx: f32 = 1.0
+    pub xy: f32 = 0.0
+    pub tx: f32 = 0.0
+    pub yx: f32 = 0.0
+    pub yy: f32 = 1.0
+    pub ty: f32 = 0.0
+    pub opacity: f32 = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LayerWorld.map_point(w: LayerWorld, x: f32, y: f32) -> (f32, f32) fails { std.Overflow } {
+    let px = w.xx * x + w.xy * y + w.tx
+    let py = w.yx * x + w.yy * y + w.ty
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) { fail std.Overflow {} }
+    (px, py)
+}
+
+/// Set AE Position (the anchor's destination in parent space), rather than a relative move.
+@budget(max_heap_allocs: 0)
+pub fn Layer.positioned(l: Layer, x: f32, y: f32) -> Layer {
+    let a = l.xform
+    Layer { xform: bloodshot.gpu.LayerTransform { tx: x - a.anchor_x, ty: y - a.anchor_y, ..a }, ..l }
+}
+
+/// One binding per (comp, layer) definition, shared by all its occurrences. Positions are
+/// absolute parent-space anchor destinations, scale is XY factors, rotation clockwise degrees,
+/// opacity 0..1. Omitted channels keep their authored values, even on a hidden/null parent.
+pub struct LayerTracks {
+    pub comp: CompId
+    pub layer: LayerId
+    pub position: Option<PointTrack> = .None
+    pub scale: Option<PointTrack> = .None
+    pub rotation: Option<ScalarTrack> = .None
+    pub opacity: Option<ScalarTrack> = .None
+}
+
+/// Transform keys live on the containing comp's clock, before this layer's source remap.
+@budget(max_heap_allocs: 0)
+pub fn LayerTracks.at(tr: LayerTracks, layer: Layer, t_ns: u64) -> bloodshot.gpu.LayerTransform {
+    let x = layer.xform
+    if tr.position is .Some(path) {
+        let pt = path.at(t_ns)
+        x = layer.positioned(pt.x, pt.y).xform
+    }
+    if tr.scale is .Some(scale) {
+        let factors = scale.at(t_ns)
+        x.sx = factors.x
+        x.sy = factors.y
+    }
+    if tr.rotation is .Some(turn) { x.rotate_deg = turn.at(t_ns) }
+    if tr.opacity is .Some(fade) { x.opacity = ui.clamp01(fade.at(t_ns)) }
+    x
+}
+
+/// P * T(position) * R(clockwise) * S * basis * T(-anchor). Opacity is never multiplied by P's.
+@inline @budget(max_heap_allocs: 0)
+pub fn LayerWorld.child(p: LayerWorld, x: bloodshot.gpu.LayerTransform, id: LayerId) -> LayerWorld fails { CompError } {
+    let m = if x.affine_basis() is .Some(b) {
+        bloodshot.gpu.LayerBasis { xx: p.xx, xy: p.xy, yx: p.yx, yy: p.yy }.times(b)
+    } else {
+        let radians = x.rotate_deg * 0.017453292
+        let c = std.f32.cos(radians)
+        let s = std.f32.sin(radians)
+        bloodshot.gpu.LayerBasis {
+            xx: (p.xx * c + p.xy * s) * x.sx, xy: (p.xy * c - p.xx * s) * x.sy
+            yx: (p.yx * c + p.yy * s) * x.sx, yy: (p.yy * c - p.yx * s) * x.sy
+        }
+    }
+    let px = x.anchor_x + x.tx
+    let py = x.anchor_y + x.ty
+    let tx = p.tx + (p.xx * px + p.xy * py - (m.xx * x.anchor_x + m.xy * x.anchor_y))
+    let ty = p.ty + (p.yx * px + p.yy * py - (m.yx * x.anchor_x + m.yy * x.anchor_y))
+    checked_world(LayerWorld { xx: m.xx, xy: m.xy, tx, yx: m.yx, yy: m.yy, ty, opacity: x.opacity }, id)?
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn checked_world(w: LayerWorld, id: LayerId) -> LayerWorld fails { CompError } {
+    if !std.f32.is_finite(w.xx) || !std.f32.is_finite(w.xy) || !std.f32.is_finite(w.tx)
+        || !std.f32.is_finite(w.yx) || !std.f32.is_finite(w.yy) || !std.f32.is_finite(w.ty)
+        || !std.f32.is_finite(w.opacity) {
+        fail CompError.NonFiniteTransform { id }
+    }
+    LayerWorld { opacity: ui.clamp01(w.opacity), ..w }
+}
+
+/// Place a resolved child comp pose in its containing pre-comp. Unlike a transform parent,
+/// this boundary contributes group opacity as well as the full (possibly sheared) affine.
+@budget(max_heap_allocs: 0)
+pub fn LayerWorld.nested(p: LayerWorld, w: LayerWorld, id: LayerId) -> LayerWorld fails { CompError } {
+    checked_world(LayerWorld {
+        xx: p.xx * w.xx + p.xy * w.yx
+        xy: p.xx * w.xy + p.xy * w.yy
+        tx: p.xx * w.tx + p.xy * w.ty + p.tx
+        yx: p.yx * w.xx + p.yy * w.yx
+        yy: p.yx * w.xy + p.yy * w.yy
+        ty: p.yx * w.tx + p.yy * w.ty + p.ty
+        opacity: p.opacity * w.opacity
+    }, id)?
+}
+
+@derive(Copy)
+priv enum WorldVisit { Unseen, Pending, Done }
+
+pub struct LayerWorlds {
+    pub poses: Vec<LayerWorld>
+    pub visits: Vec<WorldVisit>
+    /// Pending nodes grow down from the end; resolved ids grow up from zero in parent order.
+    pub path: Vec<u32>
+    pub complete: bool
+}
+
+pub fn LayerWorlds.new(c: Comp) -> LayerWorlds {
+    let n = c.layers.len()
+    LayerWorlds {
+        poses: Vec.filled(n, LayerWorld {})
+        visits: Vec.filled(n, WorldVisit.Unseen)
+        path: Vec.filled(n, 0u32)
+        complete: false
+    }
+}
+
+priv fn reset_layer_worlds(mut w: LayerWorlds, n: u64) {
+    w.complete = false
+    let cur = w.poses.len()
+    if n == cur { return }
+    if n < cur {
+        w.poses.clear()
+        w.visits.clear()
+        w.path.clear()
+    } else {
+        w.poses.reserve(n - cur)
+        w.visits.reserve(n - cur)
+        w.path.reserve(n - cur)
+    }
+    let start = w.poses.len()
+    for _ in start..n {
+        w.poses.push(LayerWorld {})
+        w.visits.push(WorldVisit.Unseen)
+        w.path.push(0u32)
+    }
+}
+
+/// O(1). No pose is available before a complete pass, after a failure, or for an unknown id.
+@budget(max_heap_allocs: 0)
+pub fn LayerWorlds.at(w: LayerWorlds, id: LayerId) -> Option<LayerWorld> {
+    let i = id.raw.to_u64()
+    if !w.complete || i >= w.poses.len() { return .None }
+    .Some(w.poses[i])
+}
+
+/// Follow each new path up to a root or an already solved parent, then unwind it in reverse.
+/// Only the current path can be Pending. Re-entering it is a cycle, including self-parenting.
+@budget(max_heap_allocs: 0)
+pub fn Comp.resolve_into(c: Comp, mut w: LayerWorlds) fails { CompError } {
+    w.complete = false
+    let n = c.layers.len()
+    if n > std.u32.MAX.to_u64() || n != w.poses.len() || n != w.visits.len() || n != w.path.len() {
+        fail CompError.WorldSizeMismatch
+    }
+    let solved: u64 = 0
+    for i in 0..n { w.visits[i] = WorldVisit.Unseen }
+    for i in 0..n {
+        if w.visits[i] is WorldVisit.Done { continue }
+        let k = i
+        let depth: u64 = 0
+        let parent_world = LayerWorld {}
+        while true {
+            if w.visits[k] is WorldVisit.Done {
+                parent_world = w.poses[k]
+                break
+            }
+            let id = LayerId { raw: k.to_u32() }
+            if w.visits[k] is WorldVisit.Pending { fail CompError.ParentCycle { id } }
+            w.visits[k] = WorldVisit.Pending
+            depth += 1
+            w.path[n - depth] = id.raw
+            let .Some(parent) = c.layers[k].parent else { break }
+            k = parent.raw.to_u64()
+            if k >= n { fail CompError.MissingParent { child: id, parent } }
+        }
+        while depth > 0 {
+            let id = LayerId { raw: w.path[n - depth] }
+            depth -= 1
+            let j = id.raw.to_u64()
+            parent_world = parent_world.child(c.layers[j].xform, id)?
+            w.path[solved] = id.raw
+            solved += 1
+            w.poses[j] = parent_world
+            w.visits[j] = WorldVisit.Done
+        }
+    }
+    w.complete = true
+}
+
+test "comp: a null drives anchored children in either order without inheriting opacity" {
+    let comp = Comp.new(7680, 4320, CompRate.ntsc(Fps(120u32)), sec(1.0))?
+    let span = Span.new(0, comp.duration_ns)
+    let parent = LayerId { raw: 1 }
+    let child = Layer {
+        span
+        parent: .Some(parent)
+        xform: bloodshot.gpu.LayerTransform { anchor_x: 4.0, anchor_y: 5.0, sx: -2.0, sy: 0.5, rotate_deg: 45.0, opacity: 0.75 }
+    }.positioned(3.0, 4.0)
+    let pivot = Layer {
+        kind: LayerKind.Null
+        span: Span.impulse(0)
+        xform: bloodshot.gpu.LayerTransform { anchor_x: 2.0, anchor_y: 3.0, sx: 2.0, sy: 3.0, rotate_deg: 90.0, opacity: 0.0 }
+    }.positioned(10.0, 20.0)
+    comp.layers.push(child)
+    comp.layers.push(pivot)
+    comp.layers.push(Layer { span, parent: .Some(parent) }.positioned(2.0, 3.0))
+    let w = LayerWorlds.new(comp)
+    assert w.at(parent) is .None
+    comp.resolve_into(mut w)?
+    let .Some(p) = w.at(parent) else { assert false; return }
+    let .Some(a) = w.at(LayerId { raw: 0 }) else { assert false; return }
+    let .Some(b) = w.at(LayerId { raw: 2 }) else { assert false; return }
+    assert p.opacity == 0.0 && a.opacity == 0.75 && b.opacity == 1.0
+    assert !comp.layers[1].active_at(0) && comp.layers[0].active_at(0)
+    let (x, y) = a.map_point(4.0, 5.0)?
+    assert (x - 7.0).abs() < 0.0001 && (y - 22.0).abs() < 0.0001
+    assert (b.tx - 10.0).abs() < 0.0001 && (b.ty - 20.0).abs() < 0.0001
+    let (cx, cy) = comp.layers[0].xform.map_point(12.0, -6.0)
+    let (ex, ey) = comp.layers[1].xform.map_point(cx, cy)
+    let (ax, ay) = a.map_point(12.0, -6.0)?
+    assert (ex - ax).abs() < 0.0001 && (ey - ay).abs() < 0.0001
+    assert (a.xx * a.xy + a.yx * a.yy).abs() > 1.0
+    assert w.at(LayerId { raw: 3 }) is .None
+}
+
+test "comp: parent validation, empty and single stacks, failed passes expose no stale results" {
+    let c = Comp.new(1920, 1080, CompRate.from_fps(Fps(30u32)), 0)?
+    let w = LayerWorlds.new(c)
+    c.resolve_into(mut w)?
+    let id = LayerId { raw: 0 }
+    assert w.at(id) is .None
+    c.layers.push(Layer { span: Span.impulse(0) })
+    assert try { c.resolve_into(mut w)?; false } catch { CompError.WorldSizeMismatch => true, _ => ? }
+    let one = LayerWorlds.new(c)
+    c.resolve_into(mut one)?
+    let .Some(identity) = one.at(id) else { assert false; return }
+    assert identity.xx == 1.0 && identity.yy == 1.0 && identity.tx == 0.0 && identity.ty == 0.0
+    c.layers[0].parent = .Some(id)
+    assert try { c.resolve_into(mut one)?; false } catch { CompError.ParentCycle { id: bad } => bad.raw == 0, _ => ? }
+    assert one.at(id) is .None
+    c.layers[0].parent = .Some(LayerId { raw: std.u32.MAX })
+    assert try { c.resolve_into(mut one)?; false } catch {
+        CompError.MissingParent { child, parent } => child.raw == 0 && parent.raw == std.u32.MAX
+        _ => ?
+    }
+    c.layers[0].parent = .None
+    c.layers[0].xform = bloodshot.gpu.LayerTransform { sx: 0.0, opacity: 2.0 }
+    c.resolve_into(mut one)?
+    let .Some(flat) = one.at(id) else { assert false; return }
+    assert flat.xx == 0.0 && flat.opacity == 1.0
+}
+
+test "comp: non-finite poses and overflowing parent scales are typed failures" {
+    let c = Comp.new(1920, 1080, CompRate.ntsc(Fps(30u32)), ms(500))?
+    let span = Span.new(0, ms(500))
+    c.layers.push(Layer { span })
+    c.layers.push(Layer { span, parent: .Some(LayerId { raw: 0 }) })
+    let w = LayerWorlds.new(c)
+    c.layers[0].xform.opacity = std.f32.NAN
+    assert try { c.resolve_into(mut w)?; false } catch { CompError.NonFiniteTransform { id } => id.raw == 0, _ => ? }
+    c.layers[0].xform = bloodshot.gpu.LayerTransform { rotate_deg: std.f32.INFINITY }
+    assert try { c.resolve_into(mut w)?; false } catch { CompError.NonFiniteTransform { id } => id.raw == 0, _ => ? }
+    c.layers[0].xform = bloodshot.gpu.LayerTransform { sx: 1.0e30 }
+    c.layers[1].xform.sx = 1.0e30
+    assert try { c.resolve_into(mut w)?; false } catch { CompError.NonFiniteTransform { id } => id.raw == 1, _ => ? }
+    assert w.at(LayerId { raw: 0 }) is .None
+}
+
+test "comp: 1000 deep child-first layers resolve without recursion or heap allocation" {
+    let c = Comp.new(3840, 2160, CompRate.from_fps(Fps(120u32)), sec(1.0))?
+    let span = Span.new(0, c.duration_ns)
+    for i in 0..1000 {
+        let parent: Option<LayerId> = if i == 999 { .None } else { .Some(LayerId { raw: (i + 1).to_u32() }) }
+        c.layers.push(Layer { span, parent }.positioned(1.0, -2.0))
+    }
+    let w = LayerWorlds.new(c)
+    let before = std.perf.heap_allocs()
+    c.resolve_into(mut w)?
+    let .Some(first) = w.at(LayerId { raw: 0 }) else { assert false; return }
+    assert first.tx == 1000.0 && first.ty == -2000.0
+    c.layers[999].xform.tx = 9.0
+    c.resolve_into(mut w)?
+    let .Some(next) = w.at(LayerId { raw: 0 }) else { assert false; return }
+    assert next.tx == 1008.0 && next.ty == -2000.0
+    assert std.perf.heap_allocs() == before
+    c.layers[999].parent = .Some(LayerId { raw: 123 })
+    assert try { c.resolve_into(mut w)?; false } catch { CompError.ParentCycle { id } => id.raw == 123, _ => ? }
+}
+
+test "comp tracks: exact non-monotonic seeks animate a hidden parent and preserve the child's anchor" {
+    // These adjacent nanoseconds cannot be distinguished by an absolute f64 clock.
+    let t: u64 = 9_007_199_254_740_993
+    let root = CompId { raw: 0 }
+    let c = Comp.new(7680, 4320, CompRate.from_fps(Fps(120u32)), t + 3)?
+    c.layers.push(Layer {
+        span: Span.new(0, t + 3), parent: .Some(LayerId { raw: 1 })
+        xform: bloodshot.gpu.LayerTransform { anchor_x: 2.0, anchor_y: 3.0, opacity: 0.0 }
+    }.positioned(4.0, 7.0))
+    c.layers.push(Layer {
+        span: Span.impulse(0), kind: LayerKind.Null, parent: .Some(LayerId { raw: 2 })
+    }.positioned(1.0, -2.0))
+    c.layers.push(Layer {
+        span: Span.impulse(0), kind: LayerKind.Null, hidden: true
+        xform: bloodshot.gpu.LayerTransform { anchor_x: 1.0, anchor_y: 2.0, sx: 0.0, opacity: 0.0 }
+    })
+    let tracks: Vec<LayerTracks> = []
+    tracks.push(LayerTracks {
+        comp: root, layer: LayerId { raw: 0 }
+        opacity: .Some(ScalarTrack.compile([
+            ScalarKey { at_ns: t - 1, value: 1.5 }, ScalarKey { at_ns: t, value: 0.375 }
+            ScalarKey { at_ns: t + 1, value: -0.25 }, ScalarKey { at_ns: t + 2, value: 0.5 }
+        ]))
+    })
+    tracks.push(LayerTracks {
+        comp: root, layer: LayerId { raw: 2 }
+        position: .Some(PointTrack.compile([
+            PointKey { at_ns: t - 1, value: ui.canvas.Pt.new(20.0, 30.0) }
+            PointKey { at_ns: t, value: ui.canvas.Pt.new(10.0, 20.0) }
+        ]))
+        scale: .Some(PointTrack.compile([
+            PointKey { at_ns: 0, value: ui.canvas.Pt.new(0.0, 1.0), ease: KeyEase.Hold }
+            PointKey { at_ns: t - 1, value: ui.canvas.Pt.new(2.0, 3.0) }
+            PointKey { at_ns: t, value: ui.canvas.Pt.new(-1.0, 2.0) }
+        ]))
+        rotation: .Some(ScalarTrack.compile([
+            ScalarKey { at_ns: t - 1, value: 0.0 }, ScalarKey { at_ns: t, value: 90.0 }
+        ]))
+    })
+    let comps: Vec<Comp> = []
+    comps.push(move c)
+    let plan = CompPlan.compile_animated(move comps, root, CompBudget {}, move tracks)?
+    let w = CompWalk.new(plan)
+    let other = CompWalk.new(plan)
+    let times: [u64; 8] = [t, 0, t + 2, t - 1, t + 1, t, t + 3, t - 1]
+    let before = std.perf.heap_allocs()
+    plan.seek(t, CompOrder.FrontToBack, mut other)?
+    for ns in times {
+        plan.seek(ns, CompOrder.BackToFront, mut w)?
+        if ns == 0 || ns == t + 1 || ns == t + 3 {
+            assert plan.next(mut w)? is .None
+            continue
+        }
+        let .Some(leaf) = plan.next(mut w)? else { assert false; return }
+        assert leaf.sample.t_ns == ns && leaf.instance.layer.raw == 0
+        let (x, y) = leaf.world.map_point(2.0, 3.0)?
+        if ns == t - 1 {
+            assert x == 28.0 && y == 39.0 && leaf.world.opacity == 1.0
+            assert leaf.world.xx == 2.0 && leaf.world.yy == 3.0
+        } else {
+            assert (x - 4.0).abs() < 0.0001 && (y - 16.0).abs() < 0.0001
+            assert (leaf.world.xy + 2.0).abs() < 0.0001 && (leaf.world.yx + 1.0).abs() < 0.0001
+            assert leaf.world.opacity == (if ns == t { 0.375 } else { 0.5 })
+        }
+    }
+    let .Some(held) = plan.next(mut other)? else { assert false; return }
+    assert held.sample.t_ns == t && held.world.opacity == 0.375
+    assert std.perf.heap_allocs() == before
+}
+
+test "comp tracks: a failed sample clears the walk and a reverse seek recovers" {
+    let root = CompId { raw: 0 }
+    let span = Span.new(0, NS_PER_S)
+    let c = Comp.new(3840, 2160, CompRate.ntsc(Fps(60u32)), NS_PER_S)?
+    c.layers.push(Layer {
+        span, parent: .Some(LayerId { raw: 1 }), xform: bloodshot.gpu.LayerTransform { sx: 1.0e30 }
+    })
+    c.layers.push(Layer { span, kind: LayerKind.Null })
+    let tracks: Vec<LayerTracks> = []
+    tracks.push(LayerTracks {
+        comp: root, layer: LayerId { raw: 1 }
+        scale: .Some(PointTrack.compile([
+            PointKey { at_ns: 0, value: ui.canvas.Pt.new(1.0, 1.0) }
+            PointKey { at_ns: 1, value: ui.canvas.Pt.new(1.0e30, 1.0) }
+        ]))
+    })
+    let comps: Vec<Comp> = []
+    comps.push(move c)
+    let p = CompPlan.compile_animated(move comps, root, CompBudget {}, move tracks)?
+    let w = CompWalk.new(p)
+    p.seek(0, CompOrder.FrontToBack, mut w)?
+    assert try { p.seek(1, CompOrder.BackToFront, mut w)?; false } catch {
+        CompError.NonFiniteTransform { id } => id.raw == 0
+        _ => ?
+    }
+    assert p.next(mut w)? is .None
+    p.seek(0, CompOrder.BackToFront, mut w)?
+    let .Some(leaf) = p.next(mut w)? else { assert false; return }
+    assert leaf.world.xx == 1.0e30
+}
+
+test "comp tracks: zero animated scale still hides a rotated descendant after matrix rounding" {
+    let root = CompId { raw: 0 }
+    let c = Comp.new(1920, 1080, CompRate.from_fps(Fps(60u32)), NS_PER_S)?
+    let span = Span.new(0, NS_PER_S)
+    c.layers.push(Layer {
+        span, parent: .Some(LayerId { raw: 1 }), xform: bloodshot.gpu.LayerTransform { rotate_deg: 60.0 }
+    })
+    c.layers.push(Layer { span, kind: LayerKind.Null, xform: bloodshot.gpu.LayerTransform { rotate_deg: 30.0 } })
+    let comps: Vec<Comp> = []
+    comps.push(move c)
+    let tracks: Vec<LayerTracks> = []
+    tracks.push(LayerTracks {
+        comp: root, layer: LayerId { raw: 1 }
+        scale: .Some(PointTrack.compile([
+            PointKey { at_ns: 0, value: ui.canvas.Pt.new(0.0, 1.0) }
+            PointKey { at_ns: 1, value: ui.canvas.Pt.new(1.0, 1.0) }
+        ]))
+    })
+    let p = CompPlan.compile_animated(move comps, root, CompBudget {}, move tracks)?
+    let w = CompWalk.new(p)
+    p.seek(1, CompOrder.BackToFront, mut w)?
+    assert p.next(mut w)? is .Some(_)
+    p.seek(0, CompOrder.BackToFront, mut w)?
+    assert p.next(mut w)? is .None
+    p.seek(1, CompOrder.FrontToBack, mut w)?
+    assert p.next(mut w)? is .Some(_)
+}

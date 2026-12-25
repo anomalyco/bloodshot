@@ -1,0 +1,348 @@
+/// Native project transform curves. Frames are signed and local to the clip, in project
+/// time, before source retiming. The packer supplies absolute pixel anchors from the rect.
+/// Compile once; only animated properties need a lookup at a shutter sample.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectTransformKey {
+    pub at: i64
+    pub value: f64
+    pub ease: str
+    @std.Json(omit_empty: true) pub bezier: Option<Vec<f64>> = .None
+}
+
+@derive(std.Json)
+pub struct ProjectCurve {
+    pub name: str
+    pub keys: Vec<ProjectTransformKey>
+}
+
+@derive(Copy)
+pub enum ProjectChannel { Tx, Ty, ScaleX, ScaleY, Rotation, Opacity, AnchorX, AnchorY }
+
+@derive(Copy)
+pub struct ProjectKnot {
+    pub frame: f64
+    pub value: f64
+    /// None holds this value until the next key.
+    pub outgoing: Option<Ease>
+}
+
+pub struct ProjectChannelTrack {
+    pub channel: ProjectChannel
+    pub keys: Vec<ProjectKnot>
+}
+
+pub struct ProjectTransform {
+    priv base: bloodshot.gpu.LayerTransform
+    priv tracks: Vec<ProjectChannelTrack>
+}
+
+pub fn project_channel(name: str) -> ProjectChannel fails { Error } {
+    if name == "tx" { return .Tx }
+    if name == "ty" { return .Ty }
+    if name == "scale_x" { return .ScaleX }
+    if name == "scale_y" { return .ScaleY }
+    if name == "rotation" { return .Rotation }
+    if name == "opacity" { return .Opacity }
+    if name == "anchor_x" { return .AnchorX }
+    if name == "anchor_y" { return .AnchorY }
+    fail err(ErrorKind.Timeline, "unknown transform channel '$name'")
+}
+
+pub fn ProjectChannel.bounds(channel: ProjectChannel) -> (f64, f64) {
+    match channel {
+        .Tx | .Ty | .AnchorX | .AnchorY => (-1_000_000.0, 1_000_000.0)
+        .ScaleX | .ScaleY => (-128.0, 128.0)
+        .Rotation => (-360_000.0, 360_000.0)
+        .Opacity => (0.0, 1.0)
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn ProjectChannel.write(channel: ProjectChannel, mut x: bloodshot.gpu.LayerTransform, value: f32) {
+    match channel {
+        .Tx => x.tx = value
+        .Ty => x.ty = value
+        .ScaleX => x.sx = value
+        .ScaleY => x.sy = value
+        .Rotation => x.rotate_deg = value
+        .Opacity => x.opacity = value
+        .AnchorX => x.anchor_x = value
+        .AnchorY => x.anchor_y = value
+    }
+}
+
+pub fn project_outgoing(key: ProjectTransformKey, name: str, i: u64) -> Option<Ease> fails { Error } {
+    if key.ease == "bezier" {
+        let .Some(p) = key.bezier else {
+            fail err(ErrorKind.Timeline, "transform.$name[$i].bezier: expected [x1,y1,x2,y2]")
+        }
+        if p.len() != 4 {
+            fail err(ErrorKind.Timeline, "transform.$name[$i].bezier: expected four controls")
+        }
+        for j in 0..4 {
+            if !(p[j] >= 0.0 && p[j] <= 1.0) {
+                fail err(ErrorKind.Timeline, "transform.$name[$i].bezier[$j]: expected 0..1")
+            }
+        }
+        return .Some(Ease.Bezier { x1: p[0].to_f32(), y1: p[1].to_f32(), x2: p[2].to_f32(), y2: p[3].to_f32() })
+    }
+    if key.bezier.is_some() {
+        fail err(ErrorKind.Timeline, "transform.$name[$i].bezier: requires bezier easing")
+    }
+    if key.ease == "linear" { return .Some(Ease.Linear) }
+    if key.ease == "hold" { return .None }
+    if key.ease == "smooth" { return .Some(Ease.Smoothstep) }
+    fail err(ErrorKind.Timeline, "transform.$name[$i].ease: unknown easing '${key.ease}'")
+}
+
+priv fn project_knot(curve: ProjectCurve, j: u64, low: f64, high: f64) -> ProjectKnot fails { Error } {
+    let at = curve.keys[j].at
+    let value = curve.keys[j].value
+    if at < -9_007_199_254_740_991 || at > 9_007_199_254_740_991 {
+        fail err(ErrorKind.Timeline, "transform.${curve.name}[$j].at: expected a safe signed frame")
+    }
+    if j > 0 && at <= curve.keys[j - 1].at {
+        fail err(ErrorKind.Timeline, "transform.${curve.name}[$j].at: frames must increase")
+    }
+    if !(low <= value && value <= high) {
+        fail err(ErrorKind.Timeline, "transform.${curve.name}[$j].value: outside $low..$high")
+    }
+    let outgoing = project_outgoing(curve.keys[j], curve.name, j)?
+    ProjectKnot { frame: at.to_f64(), value, outgoing }
+}
+
+/// Sparse native inputs start at identity; the project packer always emits all eight curves.
+/// A single key is constant regardless of its frame. No strings survive compilation.
+pub fn compile_project_transform(move curves: Vec<ProjectCurve>) -> ProjectTransform fails { Error } {
+    if curves.len() > 8 { fail err(ErrorKind.Timeline, "expected at most eight transform channels") }
+    let base = bloodshot.gpu.LayerTransform {}
+    let tracks: Vec<ProjectChannelTrack> = []
+    for i in 0..curves.len() {
+        let channel = project_channel(curves[i].name)?
+        for j in 0..i {
+            if curves[i].name == curves[j].name {
+                fail err(ErrorKind.Timeline, "duplicate transform channel '${curves[i].name}'")
+            }
+        }
+        let count = curves[i].keys.len()
+        if count == 0 || count > 65_536 {
+            fail err(ErrorKind.Timeline, "transform.${curves[i].name}: expected 1..65536 keys")
+        }
+        let (low, high) = channel.bounds()
+        let keys: Vec<ProjectKnot> = Vec.with_capacity(if count > 1 { count } else { 0u64 })
+        for j in 0..count {
+            let key = project_knot(curves[i], j, low, high)?
+            if count == 1 {
+                channel.write(mut base, key.value.to_f32())
+            } else {
+                keys.push(key)
+            }
+        }
+        if count > 1 { tracks.push(ProjectChannelTrack { channel, keys }) }
+    }
+    ProjectTransform { base, tracks }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ProjectChannelTrack.at(track: ProjectChannelTrack, frame: f64) -> f32 {
+    sample_project_keys(track.keys.view_of(), frame)
+}
+
+/// Sample sorted knots at `frame + fraction`, partitioning by `frame` alone so a split
+/// shutter tap (including the left limit `fraction == 1.0` of a key) stays in `[a, b)`.
+/// Returns `(0.0, false)` when `keys` is empty; the flag marks a nonlinear outgoing span.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sample_project_knots(keys: [ProjectKnot], frame: f64, fraction: f64) -> (f64, bool) {
+    if keys.is_empty() { return (0.0, false) }
+    let i = keys.partition_point(|k: ProjectKnot| -> bool { k.frame <= frame })
+    if i == 0 { return (keys[0].value, false) }
+    let a = keys[i - 1]
+    if i == keys.len() { return (a.value, false) }
+    let .Some(ease) = a.outgoing else { return (a.value, false) }
+    let linear = ease is Ease.Linear
+    if frame == a.frame && fraction == 0.0 { return (a.value, !linear) }
+    let b = keys[i]
+    let u = (frame - a.frame + fraction) / (b.frame - a.frame)
+    let t = if linear { u } else { ui.clamp01(ease_at(ease, u.to_f32())).to_f64() }
+    (a.value + t * (b.value - a.value), !linear)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sample_project_keys_f64(keys: [ProjectKnot], frame: f64) -> f64 {
+    sample_project_knots(keys, frame, 0.0).0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sample_project_keys(keys: [ProjectKnot], frame: f64) -> f32 {
+    sample_project_keys_f64(keys, frame).to_f32()
+}
+
+/// Hold endpoints outside the keyed range. Clip opacity is applied by the caller.
+@budget(max_heap_allocs: 0)
+pub fn ProjectTransform.sample(transform: ProjectTransform, local_frame: f64) -> bloodshot.gpu.LayerTransform {
+    let x = transform.base
+    for track in transform.tracks {
+        track.channel.write(mut x, track.at(local_frame))
+    }
+    x
+}
+
+test "project transform: packed curves seek independently across trims, holds and fractional frames" {
+    let wire = "["
+    wire.push("{\"name\":\"tx\",\"keys\":[{\"at\":-4,\"value\":-8.0,\"ease\":\"linear\"},{\"at\":4,\"value\":8.0,")
+    wire.push("\"ease\":\"hold\"},{\"at\":6,\"value\":16.0,\"ease\":\"linear\"}]},")
+    wire.push("{\"name\":\"ty\",\"keys\":[{\"at\":0,\"value\":10.0,\"ease\":\"smooth\"},{\"at\":8,\"value\":90.0,\"ease\":\"linear\"}]},")
+    wire.push("{\"name\":\"scale_x\",\"keys\":[{\"at\":0,\"value\":-1.0,\"ease\":\"linear\"}]},")
+    wire.push("{\"name\":\"scale_y\",\"keys\":[{\"at\":0,\"value\":2.0,\"ease\":\"linear\"}]},")
+    wire.push("{\"name\":\"rotation\",\"keys\":[{\"at\":0,\"value\":0.0,\"ease\":\"bezier\",\"bezier\":[0.5,0.0,0.5,")
+    wire.push("0.0]},{\"at\":4,\"value\":360.0,\"ease\":\"linear\"}]},")
+    wire.push(
+        "{\"name\":\"opacity\",\"keys\":[{\"at\":0,\"value\":0.25,\"ease\":\"linear\"},{\"at\":4,\"value\":0.75,\"ease\":\"linear\"}]},"
+    )
+    wire.push("{\"name\":\"anchor_x\",\"keys\":[{\"at\":0,\"value\":60.0,\"ease\":\"linear\"}]},")
+    wire.push(
+        "{\"name\":\"anchor_y\",\"keys\":[{\"at\":-2,\"value\":40.0,\"ease\":\"linear\"},{\"at\":6,\"value\":80.0,\"ease\":\"linear\"}]}]"
+    )
+    let curves = std.json.decode<Vec<ProjectCurve>>(wire)?
+    let tr = compile_project_transform(move curves)?
+    let before = std.perf.heap_allocs()
+    let end = tr.sample(60.0)
+    assert end.tx == 16.0 && end.ty == 90.0 && end.opacity == 0.75 && end.rotate_deg == 360.0
+    let half = tr.sample(2.0)
+    assert half.tx == 4.0 && half.ty == 22.5 && half.opacity == 0.5
+    assert half.sx == -1.0 && half.sy == 2.0 && half.rotate_deg == 45.0
+    assert half.anchor_x == 60.0 && half.anchor_y == 60.0
+    assert tr.sample(5.999).tx == 8.0 && tr.sample(6.0).tx == 16.0
+    assert tr.sample(-1.25).tx == -2.5 && tr.sample(-50.0).tx == -8.0
+    assert tr.sample(0.5).opacity == 0.3125 && tr.sample(2.0).rotate_deg == half.rotate_deg
+    assert std.perf.heap_allocs() == before
+}
+
+test "project transform: fractional seeks retain adjacent keys far from the clip origin" {
+    let identity = compile_project_transform([])?
+    assert identity.sample(0.0).is_identity()
+    let origin: i64 = -4_503_599_627_370_496
+    let keys: Vec<ProjectTransformKey> = []
+    for i in 0..4096 {
+        keys.push(ProjectTransformKey { at: origin + 2 * i.to_i64(), value: i.to_f64(), ease: "linear" })
+    }
+    let curves: Vec<ProjectCurve> = []
+    curves.push(ProjectCurve { name: "anchor_y", keys: move keys })
+    let tr = compile_project_transform(move curves)?
+    let before = std.perf.heap_allocs()
+    for j in 0..512 {
+        let i = (j * 3571) % 4095
+        let t = (origin + 2 * i.to_i64()).to_f64()
+        assert tr.sample(t + 0.5).anchor_y == i.to_f32() + 0.25
+        assert tr.sample(t).anchor_y == i.to_f32()
+    }
+    assert tr.sample(std.f64.NEG_INFINITY).anchor_y == 0.0
+    assert tr.sample(std.f64.INFINITY).anchor_y == 4095.0
+    assert std.perf.heap_allocs() == before
+}
+
+test "project transform: reject malformed native curves before sampling" {
+    for i in 0..10 {
+        let curves: Vec<ProjectCurve> = []
+        let keys: Vec<ProjectTransformKey> = []
+        if i != 0 {
+            keys.push(ProjectTransformKey { at: -1, value: 0.0, ease: "hold" })
+            let key = ProjectTransformKey { at: 1, value: 1.0, ease: "linear" }
+            if i == 1 { key.at = -1 }
+            if i == 2 { key.at = 9_007_199_254_740_992 }
+            if i == 3 { key.value = std.f64.NAN }
+            if i == 4 { key.value = 1.25 }
+            if i == 5 { key.ease = "bounce" }
+            if i == 6 { key.ease = "bezier" }
+            if i == 7 { key.ease = "bezier"; key.bezier = .Some([0.0, -0.1, 0.8, 1.0]) }
+            keys.push(move key)
+        }
+        let name = if i == 8 { "unknown" } else { "opacity" }
+        curves.push(ProjectCurve { name, keys: move keys })
+        if i == 9 { curves.push(ProjectCurve { name: "opacity", keys: [] }) }
+        assert try { let _ = compile_project_transform(move curves)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Timeline && (i == 0 || i >= 8 || detail.contains("opacity[1]"))
+        }
+    }
+}
+
+test "project transform: unified knot sampler covers empty, single, bounds, easing, holds and duplicate frames" {
+    let empty: Vec<ProjectKnot> = []
+    let (ev, ee) = sample_project_knots(empty.view_of(), 0.0, 0.0)
+    assert ev == 0.0 && !ee && sample_project_keys_f64(empty.view_of(), -5.0) == 0.0
+    assert sample_project_keys(empty.view_of(), 12.5) == 0.0f32
+
+    let single: Vec<ProjectKnot> = [
+        ProjectKnot { frame: 10.0, value: 42.5, outgoing: .Some(Ease.Smoothstep) }
+    ]
+    for probe in [std.f64.NEG_INFINITY, -1.0, 10.0, 20.0, std.f64.INFINITY, std.f64.NAN] {
+        let (v, eased) = sample_project_knots(single.view_of(), probe, 0.5)
+        assert v == 42.5 && !eased
+    }
+
+    let keys: Vec<ProjectKnot> = [
+        ProjectKnot { frame: 0.0, value: 10.0, outgoing: .Some(Ease.Linear) }
+        ProjectKnot { frame: 4.0, value: 30.0, outgoing: .Some(Ease.Smoothstep) }
+        ProjectKnot { frame: 8.0, value: 110.0, outgoing: .None }
+        ProjectKnot { frame: 10.0, value: 200.0, outgoing: .Some(Ease.Bezier { x1: 0.0, y1: 1.0, x2: 1.0, y2: 1.0 }) }
+        ProjectKnot { frame: 12.0, value: 300.0, outgoing: .Some(Ease.Linear) }
+    ]
+    // Duplicate timestamps resolve to the last knot at that timestamp without dividing by zero.
+    let dup: Vec<ProjectKnot> = [
+        ProjectKnot { frame: 0.0, value: 10.0, outgoing: .Some(Ease.Linear) }
+        ProjectKnot { frame: 0.0, value: 20.0, outgoing: .Some(Ease.Linear) }
+        ProjectKnot { frame: 4.0, value: 60.0, outgoing: .None }
+        ProjectKnot { frame: 4.0, value: 80.0, outgoing: .Some(Ease.Linear) }
+        ProjectKnot { frame: 4.0, value: 90.0, outgoing: .Some(Ease.Smoothstep) }
+    ]
+    let fine: Vec<ProjectKnot> = [
+        ProjectKnot { frame: 0.0, value: 100.0, outgoing: .Some(Ease.Linear) }
+        ProjectKnot { frame: 10.0, value: 100.000001, outgoing: .Some(Ease.Linear) }
+    ]
+    let kv = keys.view_of()
+    let dv = dup.view_of()
+    let fv = fine.view_of()
+    let before = std.perf.heap_allocs()
+    let (v0, e0) = sample_project_knots(kv, -0.001, 0.0)
+    assert v0 == 10.0 && !e0
+    let (v1, e1) = sample_project_knots(kv, 0.0, 0.0)
+    assert v1 == 10.0 && !e1
+    let (v2, e2) = sample_project_knots(kv, 2.0, 0.0)
+    assert v2 == 20.0 && !e2
+    // Exact knot with nonlinear outgoing preserves exact value and eased flag.
+    let (v3, e3) = sample_project_knots(kv, 4.0, 0.0)
+    assert v3 == 30.0 && e3
+    let (v4, e4) = sample_project_knots(kv, 5.0, 0.0)
+    assert v4 == 42.5 && e4
+    let (v5, e5) = sample_project_knots(kv, 6.0, 0.0)
+    assert v5 == 70.0 && e5
+    // Left limit of the next key via split fraction stays on the outgoing span.
+    let (v6, e6) = sample_project_knots(kv, 7.0, 1.0)
+    assert v6 == 110.0 && e6
+    let (v7, e7) = sample_project_knots(kv, 9.0, 1.0)
+    assert v7 == 110.0 && !e7
+    let (v8, e8) = sample_project_knots(kv, 10.0, 0.0)
+    assert v8 == 200.0 && e8
+    let (v9, e9) = sample_project_knots(kv, 11.0, 0.0)
+    assert v9 > 250.0 && v9 < 300.0 && e9
+    let (v10, e10) = sample_project_knots(kv, 12.0, 0.0)
+    assert v10 == 300.0 && !e10
+    let (v11, e11) = sample_project_knots(kv, 12.001, 0.0)
+    assert v11 == 300.0 && !e11
+
+    let (d0, de0) = sample_project_knots(dv, -1.0, 0.0)
+    let (d1, de1) = sample_project_knots(dv, 0.0, 0.0)
+    let (d2, de2) = sample_project_knots(dv, 0.0, 1.0)
+    let (d3, de3) = sample_project_knots(dv, 2.0, 0.0)
+    let (d4, de4) = sample_project_knots(dv, 4.0, 0.0)
+    assert d0 == 10.0 && !de0 && d1 == 20.0 && !de1 && d2 == 30.0 && !de2
+    assert d3 == 40.0 && !de3 && d4 == 90.0 && !de4
+
+    // f64 wrapper keeps sub-f32 precision; f32 wrapper rounds the same value.
+    let hi = sample_project_keys_f64(fv, 5.0)
+    assert (hi - 100.0000005).abs() < 1e-12 && hi != 100.0
+    assert sample_project_keys(fv, 5.0) == hi.to_f32()
+    assert std.perf.heap_allocs() == before
+}

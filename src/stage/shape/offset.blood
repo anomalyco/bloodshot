@@ -1,0 +1,324 @@
+/// Signed parallel paths. Positive expands a closed contour regardless of winding, or shifts
+/// an open one to the left of travel in canvas coordinates. Negative reverses that side.
+/// Miter limits are multiples of |amount|; excess miters bevel. Inner edges intersect instead
+/// of sprouting join caps. Each contour is independent: crossings retain their local winding,
+/// without a Boolean union. A zero-net-area contour uses the clockwise convention.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub enum OffsetJoin { Miter, Round, Bevel }
+
+@derive(Copy)
+pub struct OffsetPath {
+    pub amount: f32 = 0.0
+    pub join: OffsetJoin = OffsetJoin.Miter
+    pub miter_limit: f32 = 4.0
+}
+
+/// Where the incoming parallel finishes and the outgoing parallel begins. The parameters
+/// trim the two source cubics at an inside intersection; lines just use the exact meet.
+@derive(Copy)
+priv struct ShapeJoin {
+    a: ui.canvas.Pt
+    b: ui.canvas.Pt
+    ta: f32 = 1.0
+    tb: f32 = 0.0
+    kind: OffsetJoin = OffsetJoin.Bevel
+    apex: ui.canvas.Pt = ui.canvas.Pt.new(0.0, 0.0)
+}
+
+@inline
+priv fn shape_meet(pt: ui.canvas.Pt) -> ShapeJoin { ShapeJoin { a: pt, b: pt } }
+
+/// Newton intersection in the two source parameters. If the local extensions never meet
+/// on these spans (e.g. past a cusp), keep the finite bevel between their one-sided limits.
+priv fn shape_inner_join(a: ShapeEdge, b: ShapeEdge, d: f32, fallback: ShapeJoin) -> ShapeJoin {
+    let ta: f32 = 1.0
+    let tb: f32 = 0.0
+    for _ in 0..10 {
+        let (p, u) = shape_parallel_at(a, ta, d)
+        let (q, v) = shape_parallel_at(b, tb, d)
+        let gap = shape_sub(q, p)
+        if shape_dot(gap, gap) < 1.0e-6 {
+            let meet = ui.canvas.Pt.mid(p, q)
+            return ShapeJoin { a: meet, b: meet, ta, tb }
+        }
+        let det = shape_cross(u, v)
+        if det.abs() < 1.0e-10 { break }
+        ta = ta + shape_cross(gap, v) / det
+        tb = tb + shape_cross(gap, u) / det
+        if !(ta >= 0.0 && ta <= 1.0 && tb >= 0.0 && tb <= 1.0) { break }
+    }
+    fallback
+}
+
+priv fn shape_offset_join(a: ShapeEdge, b: ShapeEdge, d: f32, join: OffsetJoin, limit: f32) -> ShapeJoin {
+    let pt = a.b.p1
+    let u = a.v
+    let v = b.u
+    let sum = ui.canvas.Pt.new(u.x + v.x, u.y + v.y)
+    let den = 0.5 * shape_dot(sum, sum)
+    let turn = shape_cross(u, v)
+    let inner = turn * d < 0.0
+    let miter = join == OffsetJoin.Miter && limit * limit * den >= 2.0
+    let left = shape_add(pt, shape_normal(u), d)
+    let right = shape_add(pt, shape_normal(v), d)
+    if den > 1.0e-10 {
+        let tip = shape_add(pt, shape_normal(sum), d / den)
+        if turn.abs() < 1.0e-6 && den > 1.0 { return shape_meet(tip) }
+        if inner || miter {
+            if a.line && b.line { return shape_meet(tip) }
+            if inner { return shape_inner_join(a, b, d, ShapeJoin { a: left, b: right }) }
+            // A miter extends a curved span along its tangent, without moving its controls.
+            return ShapeJoin {
+                a: if a.line { tip } else { left }
+                b: if b.line { tip } else { right }
+                kind: OffsetJoin.Miter, apex: tip
+            }
+        }
+    }
+    let kind = if join == OffsetJoin.Round { OffsetJoin.Round } else { OffsetJoin.Bevel }
+    ShapeJoin { a: left, b: right, kind, apex: pt }
+}
+
+priv fn shape_emit_join(j: ShapeJoin, d: f32, mut out: ShapePath) {
+    if j.a == j.b { return }
+    match j.kind {
+        OffsetJoin.Bevel => out.line_to(j.b)
+        OffsetJoin.Miter => {
+            if j.a != j.apex { out.line_to(j.apex) }
+            if j.b != j.apex { out.line_to(j.b) }
+        }
+        OffsetJoin.Round => {
+            let a = shape_sub(j.a, j.apex)
+            let b = shape_sub(j.b, j.apex)
+            let start = std.f64.atan2(a.y.to_f64(), a.x.to_f64())
+            let sweep = std.f64.atan2(shape_cross(a, b).to_f64(), shape_dot(a, b).to_f64()).abs()
+            shape_arc_to(j.apex, d.abs(), start, if d < 0.0 { -sweep } else { sweep }, j.b, mut out)
+        }
+    }
+}
+
+/// An inset that cannot fit even in the control hull's box has vanished, not inverted.
+priv fn shape_consumed(p: ShapePath, c: ShapeContour, diameter: f32) -> bool {
+    let lo = c.start
+    let hi = lo
+    for i in c.first..(c.first + c.count) {
+        let b = p.segments[i].curve
+        let pts: [ui.canvas.Pt; 3] = [b.c1, b.c2, b.p1]
+        for pt in pts {
+            lo.x = std.num.min<f32>(lo.x, pt.x)
+            lo.y = std.num.min<f32>(lo.y, pt.y)
+            hi.x = std.num.max<f32>(hi.x, pt.x)
+            hi.y = std.num.max<f32>(hi.y, pt.y)
+        }
+        if hi.x - lo.x > diameter && hi.y - lo.y > diameter { return false }
+    }
+    true
+}
+
+priv fn shape_offset_span(e: ShapeEdge, d: f32, start: ShapeJoin, end: ShapeJoin, mut out: ShapePath) {
+    if e.line || start.tb >= end.ta {
+        if start.b != end.a { out.line_to(end.a) }
+        return
+    }
+    let b = e.b
+    if end.ta < 1.0 { b = sk_cubic_split(b, end.ta).0 }
+    if start.tb > 0.0 { b = sk_cubic_split(b, start.tb / end.ta).1 }
+    shape_parallel_curve(shape_edge(b), d, end.a, 9, mut out)
+}
+
+pub fn ShapePath.offset_path(p: ShapePath, spec: OffsetPath) -> ShapePath {
+    let out = ShapePath.new()
+    p.offset_path_into(spec, mut out)
+    out
+}
+
+pub fn ShapePath.offset_path_into(p: ShapePath, spec: OffsetPath, mut out: ShapePath) {
+    let amount = shape_scalar(spec.amount)
+    if amount == 0.0 {
+        shape_copy_into(p, mut out)
+        return
+    }
+    out.clear()
+    let limit = std.num.max<f32>(1.0, shape_scalar(spec.miter_limit))
+    for c in p.contours {
+        let stop = c.first + c.count
+        let i = shape_next_edge(p, c, c.first)
+        if i >= stop { continue }
+        let collapsed = c.closed && amount < 0.0 && c.area != 0.0
+        if collapsed && shape_consumed(p, c, -2.0 * amount) { continue }
+        let d = if c.closed && c.area < 0.0 { -amount } else { amount }
+        let e = shape_edge(p.segments[i].curve)
+        let seam = if c.closed {
+            let last = shape_edge(p.segments[shape_last_edge(p, c)].curve)
+            shape_offset_join(last, e, d, spec.join, limit)
+        } else { shape_meet(shape_add(e.b.p0, shape_normal(e.u), d)) }
+        let start = seam
+        let mark = out.segments.len()
+        out.move_to(start.b)
+        while i < stop {
+            let next = shape_next_edge(p, c, i + 1)
+            let other = if next < stop { shape_edge(p.segments[next].curve) } else { e }
+            let end = if next < stop {
+                shape_offset_join(e, other, d, spec.join, limit)
+            } else if c.closed { seam } else { shape_meet(shape_add(e.b.p1, shape_normal(e.v), d)) }
+            if collapsed && (!e.line || shape_dot(shape_sub(end.a, start.b), e.u) > 0.0) { collapsed = false }
+            shape_offset_span(e, d, start, end, mut out)
+            shape_emit_join(end, d, mut out)
+            start = end
+            e = other
+            i = next
+        }
+        // In a fully consumed polygon every offset edge has folded back on itself.
+        if collapsed {
+            let n = out.contours.len() - 1
+            out.contours.truncate(n)
+            out.segments.truncate(mark)
+        } else if c.closed { out.close() }
+    }
+}
+
+test "bloodshot.shape: offset expands either winding, contracts all joins and drops a consumed inset" {
+    let p = ShapePath.rectangle(ui.canvas.Pt.new(50.0, 30.0), ui.canvas.Pt.new(100.0, 60.0), 0.0)
+    let grow = p.offset_path(OffsetPath { amount: 5.0 })
+    assert grow.contours[0].closed && grow.segments.len() == 4
+    assert grow.signed_area() == 7700.0 && grow.length() == 360.0
+    assert grow.bounds().x == -5.0 && grow.bounds().y == -5.0
+    let joins: [OffsetJoin; 3] = [OffsetJoin.Miter, OffsetJoin.Round, OffsetJoin.Bevel]
+    for join in joins {
+        let shrink = p.offset_path(OffsetPath { amount: -5.0, join })
+        assert shrink.bounds().w == 90.0 && shrink.bounds().h == 50.0
+        assert shrink.signed_area() == 4500.0 && shrink.length() == 280.0
+    }
+    let gone = p.offset_path(OffsetPath { amount: -70.0 })
+    assert gone.contours.is_empty()
+    let reverse = ShapePath.new()
+    reverse.line_to(ui.canvas.Pt.new(0.0, 60.0))
+    reverse.line_to(ui.canvas.Pt.new(100.0, 60.0))
+    reverse.line_to(ui.canvas.Pt.new(100.0, 0.0))
+    reverse.close()
+    let rev = reverse.offset_path(OffsetPath { amount: 5.0 })
+    assert rev.signed_area() == -7700.0 && rev.bounds().w == 110.0
+}
+
+test "bloodshot.shape: bevel removes four triangles; miter limit selects bevel; round adds a disk" {
+    let p = ShapePath.rectangle(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(100.0, 60.0), 0.0)
+    let bevel = p.offset_path(OffsetPath { amount: 10.0, join: OffsetJoin.Bevel })
+    assert bevel.signed_area() == 9600.0 - 200.0
+    assert (bevel.length() - 320.0 - 40.0 * std.f64.sqrt(2.0)).abs() < 1.0e-6
+    let clipped = p.offset_path(OffsetPath { amount: 10.0, miter_limit: 1.4 })
+    assert clipped.signed_area() == bevel.signed_area() && clipped.length() == bevel.length()
+    let full = p.offset_path(OffsetPath { amount: 10.0, miter_limit: 1.42 })
+    assert full.signed_area() == 9600.0
+    let rounded = p.offset_path(OffsetPath { amount: 10.0, join: OffsetJoin.Round })
+    assert (rounded.length() - (320.0 + 10.0 * std.f64.TAU)).abs() < 0.001
+    assert (rounded.signed_area() - (9200.0 + 100.0 * std.f64.PI)).abs() < 0.01
+    assert rounded.bounds().w == 120.0 && rounded.bounds().h == 80.0
+}
+
+test "bloodshot.shape: signed open offsets keep endpoints, duplicated vertices and a reflex corner finite" {
+    let p = ShapePath.new()
+    let v = ui.canvas.Pt.new(10.0, 0.0)
+    p.line_to(v)
+    p.line_to(v)
+    p.line_to(ui.canvas.Pt.new(10.0, 10.0))
+    p.line_to(ui.canvas.Pt.new(20.0, 10.0))
+    let a = p.offset_path(OffsetPath { amount: 2.0 })
+    assert !a.contours[0].closed && a.segments.len() == 3
+    assert a.contours[0].start == ui.canvas.Pt.new(0.0, -2.0)
+    assert a.segments[0].curve.p1 == ui.canvas.Pt.new(12.0, -2.0)
+    assert a.segments[1].curve.p1 == ui.canvas.Pt.new(12.0, 8.0)
+    assert a.tip() == ui.canvas.Pt.new(20.0, 8.0) && a.length() == 30.0
+    let b = p.offset_path(OffsetPath { amount: -2.0, join: OffsetJoin.Round })
+    assert b.contours[0].start.y == 2.0 && b.tip().y == 12.0
+    assert (b.length() - (26.0 + std.f64.PI)).abs() < 0.001
+}
+
+test "bloodshot.shape: offset a circle and a general cubic with stationary endpoint" {
+    let p = ShapePath.ellipse(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(200.0, 200.0))
+    let outer = p.offset_path(OffsetPath { amount: 30.0 })
+    let inner = p.offset_path(OffsetPath { amount: -30.0, join: OffsetJoin.Bevel })
+    assert (outer.bounds().w - 260.0).abs() < 0.01 && (inner.bounds().h - 140.0).abs() < 0.01
+    assert (outer.length() - p.length() - std.f64.TAU * 30.0).abs() < 0.02
+    assert (inner.length() - p.length() + std.f64.TAU * 30.0).abs() < 0.02
+    assert (outer.signed_area() - p.signed_area() - 30.0 * p.length() - 900.0 * std.f64.PI).abs() < 1.0
+    let curve = ShapePath.new()
+    curve.cubic_to(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(50.0, 0.0), ui.canvas.Pt.new(50.0, 50.0))
+    let shifted = curve.offset_path(OffsetPath { amount: 4.0 })
+    assert shifted.contours[0].start == ui.canvas.Pt.new(0.0, -4.0)
+    assert shifted.tip() == ui.canvas.Pt.new(54.0, 50.0)
+    assert (shifted.length() - curve.length() - 2.0 * std.f64.PI).abs() < 0.02
+}
+
+test "bloodshot.shape: inside line and curved parallel intersect without a spur" {
+    let p = ShapePath.new()
+    p.line_to(ui.canvas.Pt.new(50.0, 0.0))
+    p.cubic_to(ui.canvas.Pt.new(50.0, 20.0), ui.canvas.Pt.new(40.0, 40.0), ui.canvas.Pt.new(20.0, 40.0))
+    let inset = p.offset_path(OffsetPath { amount: -5.0 })
+    let hit = inset.segments[0].curve.p1
+    assert (hit.y - 5.0).abs() < 0.001 && hit.x < 45.0 && hit.x > 44.0
+    assert inset.bounds().x == 0.0 && (inset.bounds().w - hit.x).abs() < 0.01
+    assert inset.tip() == ui.canvas.Pt.new(20.0, 35.0)
+}
+
+test "bloodshot.shape: empty, isolated and repeated vertices, invalid input, crossing, and reversal" {
+    let p = ShapePath.new()
+    assert p.offset_path(OffsetPath { amount: 1.0 }).contours.is_empty()
+    assert p.trim_paths(TrimPaths { end: 20.0 }).segments.is_empty()
+    assert p.round_corners(2.0).contours.is_empty()
+    p.move_to(ui.canvas.Pt.new(std.f32.NAN, std.f32.INFINITY))
+    assert p.tip() == ui.canvas.Pt.new(0.0, 0.0)
+    assert p.offset_path(OffsetPath { amount: 2.0 }).contours.is_empty()
+    assert p.round_corners(2.0).contours.len() == 1
+    p.line_to(ui.canvas.Pt.new(0.0, 0.0))
+    assert p.trim_paths(TrimPaths { end: 50.0 }).contours.is_empty()
+    p.line_to(ui.canvas.Pt.new(10.0, 10.0))
+    p.line_to(ui.canvas.Pt.new(0.0, 10.0))
+    p.line_to(ui.canvas.Pt.new(10.0, 0.0))
+    p.close()
+    assert p.signed_area() == 0.0
+    assert (p.length() - 20.0 - 20.0 * std.f64.sqrt(2.0)).abs() < 1.0e-7
+    let crossed = p.offset_path(OffsetPath { amount: 1.0, join: OffsetJoin.Round })
+    assert crossed.contours[0].closed && std.f64.is_finite(crossed.length())
+    assert (crossed.bounds().y - 1.0).abs() < 1.0e-5 && (crossed.bounds().h - 10.0).abs() < 1.0e-5
+    assert p.trim_paths(TrimPaths { end: std.f32.NAN }).contours.is_empty()
+    assert p.offset_path(OffsetPath { amount: std.f32.INFINITY }).length() == p.length()
+    assert p.round_corners(std.f32.NAN).length() == p.length()
+    let huge = ShapePath.polystar(PolyStar { points: std.f32.INFINITY })
+    assert huge.contours.is_empty()
+    p.clear()
+    p.line_to(ui.canvas.Pt.new(20.0, 0.0))
+    p.line_to(ui.canvas.Pt.new(0.0, 0.0))
+    let hairpin = p.offset_path(OffsetPath { amount: 2.0, join: OffsetJoin.Round })
+    assert (hairpin.length() - 40.0 - std.f64.TAU).abs() < 0.001
+}
+
+test "bloodshot.shape: warm 10k-segment trim and miter offset reuse their buffers" {
+    let p = ShapePath.new()
+    for i in 1..10_001 {
+        p.line_to(ui.canvas.Pt.new(i.to_f32() * 0.75, (i % 2).to_f32() * 0.5))
+    }
+    let t = TrimPaths { start: 13.0, end: 83.0, offset: 144.0 }
+    let o = OffsetPath { amount: 0.125 }
+    let trimmed = p.trim_paths(t)
+    let shifted = p.offset_path(o)
+    let allocs = std.perf.heap_allocs()
+    p.trim_paths_into(t, mut trimmed)
+    p.offset_path_into(o, mut shifted)
+    assert std.perf.heap_allocs() == allocs
+    assert (trimmed.length() - 7000.0 * std.f64.sqrt(0.8125)).abs() < 1.0e-6
+    assert trimmed.contours.len() == 2 && trimmed.segments.len() == 7000
+    assert shifted.segments.len() == 10_000
+    assert (shifted.bounds().w.to_f64() - (7500.0 - 0.125 / std.f64.sqrt(0.8125))).abs() < 0.001
+}
+
+test "bloodshot.shape: an inset past the inradius of a triangle does not reappear inverted" {
+    let p = ShapePath.new()
+    p.line_to(ui.canvas.Pt.new(60.0, 0.0))
+    p.line_to(ui.canvas.Pt.new(0.0, 80.0))
+    p.close()
+    let inset = p.offset_path(OffsetPath { amount: -10.0 })
+    assert (inset.signed_area() - 600.0).abs() < 0.01
+    assert p.offset_path(OffsetPath { amount: -22.0 }).contours.is_empty()
+}

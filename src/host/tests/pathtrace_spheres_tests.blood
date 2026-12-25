@@ -1,0 +1,309 @@
+/// Unit and MetalRT integration tests for opt-in hardware sphere clouds.
+namespace bloodshot
+
+priv const SP_W: u32 = 48u32
+priv const SP_H: u32 = 48u32
+
+priv fn sp_trace(g: Geometry3D, s: Scene3D) -> Vec<f32> needs { Host } fails { Error } {
+    let n = SP_W.to_u64() * SP_H.to_u64() * 4
+    let pixels = std.buf.filled<f32>(n, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
+    if Host.pathtrace_linear_spheres(
+        g.vertices, g.indices, g.spans, g.maps, s.params,
+        s.spheres.data, s.spheres.spans, s.spheres.materials,
+        SP_W, SP_H, mut rgba,
+    ) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D sphere probe failed"))
+    }
+    rgba.to_vec()
+}
+
+priv fn sp_base_scene(passes: u32, spp: u32, bounces: u32) -> (Geometry3D, Scene3D, MeshId) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(11u64), spp, bounces, denoise_passes: passes, firefly_limit: 0.0 },
+    )
+    // Bright neutral backdrop wall behind origin and a strong directional key light from front-upper-right.
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(12.0, 12.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 0.9,
+    })
+    s.directional(panel, v3(-0.35, -0.45, -0.82), 1.0, v3(4.0, 4.0, 4.0))
+    (move g, move s, panel)
+}
+
+priv fn sp_px(buf: [f32], x: u32, y: u32) -> [f32; 4] {
+    let o = (y.to_u64() * SP_W.to_u64() + x.to_u64()) * 4
+    [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+}
+
+priv fn sp_all_finite_nonneg(buf: [f32]) -> bool {
+    for i in 0..buf.len {
+        let bits = std.f32.to_bits(buf[i])
+        if (bits & 0x7f80_0000u32) == 0x7f80_0000u32 || buf[i] < 0.0 { return false }
+    }
+    true
+}
+
+priv fn sp_bits_equal(a: [f32], b: [f32]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+priv fn sp_pack_mat(m: Transform3D, mat: Material3D) -> Vec<f32> {
+    let tmp = Scene3D {}
+    tmp.instance(MeshId { index: 0u32 }, m, mat)
+    tmp.params
+}
+
+test "bloodshot.spheres: SphereCloud3D builder packs 16-byte tuples and skips invalid entries" {
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let inf = std.f32.from_bits(0x7f80_0000u32)
+    let c = SphereCloud3D {}
+    c.push(v3(1.0, 2.0, 3.0), 0.25)
+    c.push(v3(0.0, 0.0, 0.0), 0.0)
+    c.push(v3(0.0, 0.0, 0.0), -0.5)
+    c.push(v3(nan, 0.0, 0.0), 0.2)
+    c.push(v3(0.0, 0.0, 0.0), inf)
+    c.push(v3(-1.0, 0.5, 2.0), 0.75)
+    assert c.data.len() == 8
+    assert c.data[0] == 1.0 && c.data[3] == 0.25 && c.data[4] == -1.0 && c.data[7] == 0.75
+
+    // Trailing incomplete tuple (< 4 floats) and bad entries are skipped.
+    let raw: [f32; 14] = [
+        0.1, 0.2, 0.3, 0.4,
+        nan, 0.0, 0.0, 0.5,
+        1.0, 2.0, 3.0, -0.1,
+        9.0, 8.0,
+    ]
+    let p = SphereCloud3D.from_packed(raw)
+    assert p.data.len() == 4
+    assert p.data[0] == 0.1 && p.data[1] == 0.2 && p.data[2] == 0.3 && p.data[3] == 0.4
+}
+
+test "bloodshot.gpu: SphereCloud3D empty is bit-identical to baseline pathtrace_linear" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let (g, s, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let base = trace_size(g, s, SP_W, SP_H)?
+        let with_empty = sp_trace(g, s)?
+        assert sp_bits_equal(base.view_of(), with_empty.view_of())
+
+        // Adding an empty SphereCloud3D keeps output bit-identical.
+        let empty = SphereCloud3D {}
+        s.sphere_cloud(empty, Transform3D {}, Material3D { albedo: v3(0.8, 0.1, 0.1) })
+        let after = sp_trace(g, s)?
+        assert sp_bits_equal(base.view_of(), after.view_of())
+    }
+}
+
+test "bloodshot.gpu: SphereCloud3D FFI rejects malformed slices, NaN/Inf, radius <= 0, bad transforms" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let nan = std.f32.from_bits(0x7fc0_0000u32)
+        let inf = std.f32.from_bits(0x7f80_0000u32)
+        let ok_sp: [f32; 4] = [0.0, 0.0, 0.0, 0.5]
+        let ok_span: [u32; 2] = [0u32, 1u32]
+        let ok_mat = sp_pack_mat(Transform3D {}, Material3D { albedo: v3(0.5, 0.2, 0.2), roughness: 0.4 })
+
+        assert Host.canvas_spheres([], [], []) == 1
+        assert Host.canvas_spheres(ok_sp, ok_span, ok_mat) == 1
+
+        let bad_sp_len: [f32; 3] = [0.0, 0.0, 0.0]
+        assert Host.canvas_spheres(bad_sp_len, ok_span, ok_mat) == 0
+
+        let bad_span_len: [u32; 1] = [0u32]
+        assert Host.canvas_spheres(ok_sp, bad_span_len, ok_mat) == 0
+
+        let bad_mat_len: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        assert Host.canvas_spheres(ok_sp, ok_span, bad_mat_len) == 0
+
+        let oob_span: [u32; 2] = [0u32, 2u32]
+        assert Host.canvas_spheres(ok_sp, oob_span, ok_mat) == 0
+
+        let nan_sp: [f32; 4] = [nan, 0.0, 0.0, 0.5]
+        assert Host.canvas_spheres(nan_sp, ok_span, ok_mat) == 0
+
+        let inf_sp: [f32; 4] = [0.0, 0.0, 0.0, inf]
+        assert Host.canvas_spheres(inf_sp, ok_span, ok_mat) == 0
+
+        let zero_r: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        assert Host.canvas_spheres(zero_r, ok_span, ok_mat) == 0
+
+        let neg_r: [f32; 4] = [0.0, 0.0, 0.0, -0.25]
+        assert Host.canvas_spheres(neg_r, ok_span, ok_mat) == 0
+
+        let nonuniform = sp_pack_mat(Transform3D {}.scaled(1.0, 2.0, 1.0), Material3D {})
+        assert Host.canvas_spheres(ok_sp, ok_span, nonuniform) == 0
+
+        let singular = sp_pack_mat(Transform3D {}.scaled(0.0, 0.0, 0.0), Material3D {})
+        assert Host.canvas_spheres(ok_sp, ok_span, singular) == 0
+
+        let bad_rough = sp_pack_mat(Transform3D {}, Material3D { roughness: -0.5 })
+        assert Host.canvas_spheres(ok_sp, ok_span, bad_rough) == 0
+
+        assert Host.canvas_spheres([], [], []) == 1
+    }
+}
+
+test "bloodshot.gpu: SphereCloud3D matches smooth triangle sphere shading and casts shadows" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let (g_sp, s_sp, _) = sp_base_scene(0u32, 8u32, 2u32)
+        let mat = Material3D { albedo: v3(0.85, 0.08, 0.06), roughness: 0.35, clearcoat: 0.6, coat_roughness: 0.08 }
+        let cloud = SphereCloud3D {}
+        cloud.push(v3(0.0, 0.0, 0.0), 0.75)
+        s_sp.sphere_cloud(cloud, Transform3D {}, mat)
+        let img_sp = sp_trace(g_sp, s_sp)?
+        assert sp_all_finite_nonneg(img_sp.view_of())
+
+        // Compare against a high-subdivision triangle sphere with identical material and light.
+        let (g_tri, s_tri, _) = sp_base_scene(0u32, 8u32, 2u32)
+        let sph_mesh = g_tri.add(Mesh3D.sphere(0.75, 4))
+        s_tri.instance(sph_mesh, Transform3D {}, mat)
+        let img_tri = trace_size(g_tri, s_tri, SP_W, SP_H)?
+
+        // Center pixel hits sphere: crimson red >> green/blue and closely matches triangle sphere.
+        let cs = sp_px(img_sp.view_of(), 24u32, 24u32)
+        let ct = sp_px(img_tri.view_of(), 24u32, 24u32)
+        assert cs[0] > 0.3 && cs[0] > cs[1] * 3.0 && cs[0] > cs[2] * 3.0
+        assert (cs[0] - ct[0]).abs() < 0.08 && (cs[1] - ct[1]).abs() < 0.08
+
+        // Smooth directional shading: right-lit side (x=28, y=20) is brighter than shadow side (x=18, y=28).
+        let lit = sp_px(img_sp.view_of(), 28u32, 20u32)
+        let dark = sp_px(img_sp.view_of(), 18u32, 28u32)
+        assert lit[0] > dark[0] * 1.5
+
+        // Shadow cast onto the backdrop wall (z = -2.0). Light travels along (-0.35, -0.45, -0.82),
+        // so sphere center (0,0,0) projects to ~(-0.85, -1.10, -2.0) — bottom-left of image.
+        let (g_bg, s_bg, _) = sp_base_scene(0u32, 8u32, 2u32)
+        let img_bg = trace_size(g_bg, s_bg, SP_W, SP_H)?
+        let sh_px = sp_px(img_sp.view_of(), 14u32, 36u32)
+        let bg_px = sp_px(img_bg.view_of(), 14u32, 36u32)
+        assert sh_px[0] < bg_px[0] * 0.4
+    }
+}
+
+test "bloodshot.gpu: SphereCloud3D occlusion, multi-cloud, transform, camera_visible, dielectric, SSS, denoise" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        // 1. Two clouds (red left, blue right via uniform transform) + foreground occluder wall over center.
+        let (g, s, panel) = sp_base_scene(0u32, 4u32, 2u32)
+        let left = SphereCloud3D {}
+        left.push(v3(-0.9, 0.0, 0.0), 0.5)
+        let right = SphereCloud3D {}
+        right.push(v3(0.0, 0.0, 0.0), 0.25) // scaled 2x -> r=0.5, translated to (+0.9, 0, 0)
+        s.sphere_cloud(left, Transform3D {}, Material3D { albedo: v3(0.9, 0.05, 0.05), roughness: 0.7 })
+        s.sphere_cloud(
+            right, Transform3D.at(v3(0.9, 0.0, 0.0)).scaled(2.0, 2.0, 2.0),
+            Material3D { albedo: v3(0.05, 0.1, 0.9), roughness: 0.7 }
+        )
+        // Small green occluder sitting in front of a third sphere at center.
+        let mid = SphereCloud3D {}
+        mid.push(v3(0.0, 0.0, 0.0), 0.4)
+        s.sphere_cloud(mid, Transform3D {}, Material3D { albedo: v3(0.9, 0.9, 0.05), roughness: 0.5 })
+        s.instance(
+            panel, Transform3D.at(v3(0.0, 0.0, 1.2)).scaled(0.8, 0.8, 1.0),
+            Material3D { albedo: v3(0.05, 0.85, 0.05), roughness: 0.8 }
+        )
+        let img = sp_trace(g, s)?
+        assert sp_all_finite_nonneg(img.view_of())
+        let pl = sp_px(img.view_of(), 11u32, 24u32)
+        let pc = sp_px(img.view_of(), 24u32, 24u32)
+        let pr = sp_px(img.view_of(), 37u32, 24u32)
+        assert pl[0] > pl[2] * 3.0
+        assert pc[1] > pc[0] * 3.0
+        assert pr[2] > pr[0] * 3.0
+
+        // 2. camera_visible: false cloud is invisible to eye ray yet casts a shadow.
+        let (gh, sh, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let (gb, sb, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let hid = SphereCloud3D {}
+        hid.push(v3(0.0, 0.0, 0.0), 0.75)
+        sh.sphere_cloud(hid, Transform3D {}, Material3D { albedo: v3(0.9, 0.0, 0.0), roughness: 0.5, camera_visible: false })
+        let ih = sp_trace(gh, sh)?
+        let ib = trace_size(gb, sb, SP_W, SP_H)?
+        let hc = sp_px(ih.view_of(), 24u32, 24u32)
+        let bc = sp_px(ib.view_of(), 24u32, 24u32)
+        assert (hc[0] - bc[0]).abs() < 0.08
+        let hs = sp_px(ih.view_of(), 14u32, 36u32)
+        let bs = sp_px(ib.view_of(), 14u32, 36u32)
+        assert hs[0] < bs[0] * 0.4
+
+        // 3. Dielectric crimson droplet + random-walk SSS sphere + spatial denoise_passes=2.
+        let (gd, sd, _) = sp_base_scene(2u32, 4u32, 4u32)
+        let drop = SphereCloud3D {}
+        drop.push(v3(-0.7, 0.0, 0.0), 0.5)
+        sd.sphere_cloud(drop, Transform3D {}, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), roughness: 0.02, ior: 1.38, transmission: 0.9,
+            sigma_a: v3(0.4, 8.0, 10.0), clearcoat: 1.0, coat_roughness: 0.02,
+        })
+        let sss = SphereCloud3D {}
+        sss.push(v3(0.7, 0.0, 0.0), 0.5)
+        sd.sphere_cloud(sss, Transform3D {}, Material3D {
+            albedo: v3(0.85, 0.15, 0.12), roughness: 0.4,
+            subsurface: 1.0, subsurface_radius: v3(0.3, 0.08, 0.06), subsurface_random_walk: true,
+        })
+        let id_img = sp_trace(gd, sd)?
+        assert sp_all_finite_nonneg(id_img.view_of())
+    }
+}
+
+test "bloodshot.gpu: SphereCloud3D mixed masks, diffusion SSS, shutter camera, BLAS cache" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        // Mixed visibility masks (exercises hdr.flags & 1u path inside isect_sphere).
+        let (gm, sm, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let vis_c = SphereCloud3D {}
+        vis_c.push(v3(0.9, 0.0, 0.0), 0.5)
+        let hid_c = SphereCloud3D {}
+        hid_c.push(v3(-0.9, 0.0, 0.0), 0.5)
+        sm.sphere_cloud(vis_c, Transform3D {}, Material3D { albedo: v3(0.05, 0.1, 0.9), roughness: 0.6 })
+        sm.sphere_cloud(hid_c, Transform3D {}, Material3D { albedo: v3(0.9, 0.05, 0.05), roughness: 0.6, camera_visible: false })
+        let im = sp_trace(gm, sm)?
+        assert sp_all_finite_nonneg(im.view_of())
+        let pr = sp_px(im.view_of(), 37u32, 24u32)
+        let pl = sp_px(im.view_of(), 11u32, 24u32)
+        assert pr[2] > pr[0] * 3.0
+        assert pl[0] < pl[2] * 2.0
+
+        // BLAS cache hit produces bit-identical pixels; shifted sphere invalidates cache.
+        let im2 = sp_trace(gm, sm)?
+        assert sp_bits_equal(im.view_of(), im2.view_of())
+        let (gs, ss, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let moved = SphereCloud3D {}
+        moved.push(v3(0.0, 0.0, 0.0), 0.5)
+        ss.sphere_cloud(moved, Transform3D {}, Material3D { albedo: v3(0.05, 0.1, 0.9), roughness: 0.6 })
+        let im3 = sp_trace(gs, ss)?
+        assert !sp_bits_equal(im.view_of(), im3.view_of())
+
+        // Diffusion SSS + shutter camera (MOVING == 1) with moving mesh.
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let s = Scene3D {}
+        s.begin_shutter(
+            Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+            Camera3D { eye: v3(0.15, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+            Trace3D { sample_key: .Some(13u64), spp: 4u32, bounces: 2u32, denoise_passes: 0u32 },
+        )
+        s.moving_instance(
+            panel,
+            Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(10.0, 10.0, 1.0),
+            Transform3D.at(v3(0.1, 0.0, -2.0)).scaled(10.0, 10.0, 1.0),
+            Material3D { albedo: v3(0.4, 0.4, 0.4), roughness: 0.9 },
+        )
+        s.directional(panel, v3(-0.3, -0.4, -0.85), 1.0, v3(4.0, 4.0, 4.0))
+        let dsss = SphereCloud3D {}
+        dsss.push(v3(0.0, 0.0, 0.0), 0.6)
+        s.sphere_cloud(dsss, Transform3D {}, Material3D {
+            albedo: v3(0.85, 0.25, 0.2), roughness: 0.45, subsurface: 1.0, subsurface_radius: v3(0.2, 0.08, 0.06),
+        })
+        let ish = sp_trace(g, s)?
+        assert sp_all_finite_nonneg(ish.view_of())
+    }
+}

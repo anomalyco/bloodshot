@@ -1,0 +1,298 @@
+/// FFmpeg stdin-pipe command builder and audio/time formatting helpers for `src/host/encode.blood`.
+namespace bloodshot
+
+/// Formats exact nanoseconds as decimal seconds (`S.NNNNNNNNN`) without floating-point drift.
+priv fn format_ns_sec(ns: u64) -> str {
+    let secs = ns / NS_PER_S
+    let frac = ns % NS_PER_S
+    if frac == 0 {
+        "$secs"
+    } else {
+        let d = "$frac"
+        let pad = ""
+        let missing = if d.len < 9 { 9 - d.len } else { 0 }
+        for _ in 0..missing {
+            pad.push("0")
+        }
+        "$secs.$pad$d"
+    }
+}
+
+/// Formats a dB gain with 0.01 dB precision (never scientific notation) for ffmpeg `volume=`.
+priv fn format_db(db: f32) -> str {
+    let neg = db < 0.0
+    let mag = (db.abs().to_f64() * 100.0 + 0.5).to_u64()
+    let whole = mag / 100
+    let cents = mag % 100
+    let sign = if neg && mag > 0 { "-" } else { "" }
+    let pad = if cents < 10 { "0" } else { "" }
+    "$sign$whole.$pad${cents}dB"
+}
+
+priv fn audio_needs_filter(audio: [AudioClip], skip_ns: u64) -> bool {
+    if audio.len > 1 {
+        return true
+    }
+    if audio.len == 1 {
+        let c = audio[0]
+        if c.start_ns > skip_ns || c.gain_db.abs() > 0.005 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn delivery_sample(t_ns: u64) -> u64 { audio.ns_to_frame(t_ns,audio.SR) }
+
+priv fn build_ffmpeg_cmd(
+    out_path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    opts: RenderOptions,
+) -> std.sys.Command {
+    build_ffmpeg_cmd_for(out_path, spec, audio, opts, false)
+}
+
+priv fn build_ffmpeg_cmd_for(
+    out_path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    opts: RenderOptions,
+    yuv_input: bool,
+) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    let pix_in = if yuv_input { "yuv420p" } else if wide_capture(opts.format) { "rgb48le" } else { "bgra" }
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-f", "rawvideo",
+        "-pixel_format", pix_in,
+        "-video_size", "${spec.width_px.to_u64()}x${spec.height_px.to_u64()}",
+        "-framerate", "${spec.fps.to_u64()}",
+    ]
+    if yuv_input {
+        args.push("-color_range"); args.push("tv")
+        args.push("-color_primaries"); args.push("bt709")
+        args.push("-color_trc"); args.push("bt709")
+        args.push("-colorspace"); args.push("bt709")
+    }
+    args.push("-i"); args.push("-")
+
+    let vaapi = opts.backend is Backend.Vaapi
+    if vaapi {
+        args.push("-vaapi_device"); args.push("/dev/dri/renderD128")
+    }
+    let has_audio = audio.len > 0 && !(opts.format is Format.Gif)
+    let use_filter = has_audio && (audio_needs_filter(audio, opts.audio_skip_ns) || opts.video_dur_ns > 0)
+
+    if has_audio {
+        for i in 0..audio.len {
+            let clip = audio[i]
+            if opts.audio_skip_ns > clip.start_ns {
+                args.push("-ss")
+                args.push(format_ns_sec(opts.audio_skip_ns - clip.start_ns))
+            }
+            args.push("-i")
+            args.push(clip.path.clone())
+        }
+        if use_filter {
+            let graph = ""
+            for i in 0..audio.len {
+                let clip = audio[i]
+                graph.push("[${i + 1}:a]aformat=sample_rates=48000:channel_layouts=stereo")
+                if clip.start_ns > opts.audio_skip_ns {
+                    // Subtract absolute 48 kHz boundaries. Excerpts line up
+                    // with the same cue on the full master, down to one pair.
+                    let delay = delivery_sample(clip.start_ns) - delivery_sample(opts.audio_skip_ns)
+                    if delay > 0 {
+                        graph.push(",adelay=${delay}S:all=1")
+                    }
+                }
+                if clip.gain_db.abs() > 0.005 {
+                    graph.push(",volume=${format_db(clip.gain_db)}")
+                }
+                graph.push("[a$i]")
+                if i + 1 < audio.len || audio.len > 1 {
+                    graph.push(";")
+                }
+            }
+            let final_label = if audio.len > 1 { "[aout]" } else { "[a0]" }
+            if audio.len > 1 {
+                for i in 0..audio.len {
+                    graph.push("[a$i]")
+                }
+                graph.push("amix=inputs=${audio.len}:duration=longest:dropout_transition=0:normalize=0[amix]")
+                if opts.video_dur_ns > 0 {
+                    graph.push(";[amix]apad,atrim=end=${format_ns_sec(opts.video_dur_ns)}[aout]")
+                } else {
+                    graph.push(";[amix]anull[aout]")
+                }
+            } else if opts.video_dur_ns > 0 {
+                graph.push(";[a0]apad,atrim=end=${format_ns_sec(opts.video_dur_ns)}[atrim]")
+                final_label = "[atrim]"
+            }
+            args.push("-filter_complex")
+            args.push(graph)
+            args.push("-map"); args.push("0:v:0")
+            args.push("-map"); args.push(final_label)
+        }
+    }
+
+    // Unified BT.709 RGB->YUV matrix (eliminates swscale BT.601 hue drift) + unpremultiply for straight-alpha codecs.
+    let bt709_scale = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    let bt709_tags = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    // The Linux target stores associated linear RGB with the sRGB transfer.
+    // Undo that transfer before dividing by alpha for straight-alpha codecs.
+    let bt709_alpha = if std.os.target_os() == 0u8 {
+        "format=gbrap16le,zscale=transferin=iec61966-2-1:transfer=linear,unpremultiply=inplace=1,zscale=transferin=linear:transfer=iec61966-2-1,format=gbrap16le,scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    } else {
+        "unpremultiply=inplace=1,scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    }
+    match opts.format {
+        Format.Mp4H264 | Format.Mp4Hevc => {
+            let hevc = opts.format is Format.Mp4Hevc
+            if opts.backend is Backend.Nvenc | Backend.MediaFoundation {
+                args.push("-vf"); args.push("$bt709_scale,format=nv12")
+                args.push("-c:v")
+                if opts.backend is Backend.Nvenc {
+                    args.push(if hevc { "hevc_nvenc" } else { "h264_nvenc" })
+                    args.push("-preset"); args.push(if opts.draft { "p1" } else { "p5" })
+                    if opts.video_bitrate_kbps == 0u32 {
+                        args.push("-cq"); args.push("${opts.crf}")
+                        args.push("-b:v"); args.push("0")
+                    }
+                } else {
+                    args.push(if hevc { "hevc_mf" } else { "h264_mf" })
+                    args.push("-hw_encoding"); args.push("1")
+                }
+                if opts.video_bitrate_kbps > 0u32 {
+                    args.push("-b:v"); args.push("${opts.video_bitrate_kbps}k")
+                }
+            } else if vaapi {
+                args.push("-vf"); args.push("$bt709_scale,format=nv12,hwupload")
+                args.push("-c:v"); args.push(if hevc { "hevc_vaapi" } else { "h264_vaapi" })
+                if opts.video_bitrate_kbps > 0u32 {
+                    args.push("-b:v"); args.push("${opts.video_bitrate_kbps}k")
+                } else {
+                    args.push("-qp"); args.push("${opts.crf}")
+                }
+            } else {
+                // Newer x264 builds inherit tags from the filtered frame.
+                // When Metal already produced limited-range BT.709 yuv420p, skip CPU swscale.
+                args.push("-vf")
+                if yuv_input {
+                    args.push(bt709_tags)
+                } else {
+                    args.push("$bt709_scale+error_diffusion,format=yuv420p,$bt709_tags")
+                }
+                args.push("-c:v"); args.push(if hevc { "libx265" } else { "libx264" })
+                if !hevc {
+                    args.push("-profile:v"); args.push("high")
+                    args.push("-preset"); args.push(if opts.print_roll { "slow" } else { "medium" })
+                    if opts.print_roll {
+                        args.push("-x264-params"); args.push("aq-mode=3:chroma_qp_offset=-2:no-dct-decimate=1:deblock=-1,-1")
+                        args.push("-video_track_timescale"); args.push("${spec.fps.to_u64()*1000}")
+                    } else {
+                        // Bound x264 frame-thread and lookahead pools on high-core-count hosts
+                        // (default threads=1.5*ncpu + rc-lookahead=40 spikes 1080p60 RSS to ~1 GiB).
+                        args.push("-x264-params"); args.push("threads=12:rc-lookahead=20:sync-lookahead=4:lookahead-threads=3")
+                    }
+                }
+                args.push("-crf"); args.push("${opts.crf}")
+                args.push("-pix_fmt"); args.push("yuv420p")
+            }
+            if hevc { args.push("-tag:v"); args.push("hvc1") }
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+            args.push("-movflags"); args.push("+faststart+write_colr")
+        }
+        Format.Mp4Hevc10 | Format.Mp4Av1 => {
+            let av1 = opts.format is Format.Mp4Av1
+            let matrix = if wide_capture(opts.format) {
+                "format=gbrp16le,zscale=matrixin=gbr:matrix=bt709:transferin=bt709:transfer=bt709:primariesin=bt709:primaries=bt709:rangein=full:range=limited"
+            } else { bt709_scale }
+            args.push("-vf"); args.push("$matrix,format=yuv420p10le,$bt709_tags")
+            if av1 {
+                let fg = std.num.min<u8>(opts.film_grain, 50u8)
+                let grain = if fg > 0u8 { "film-grain=${fg}:film-grain-denoise=0:enable-overlays=1:" } else { "" }
+                args.push("-c:v"); args.push("libsvtav1")
+                args.push("-preset"); args.push("6")
+                args.push("-svtav1-params"); args.push("${grain}tune=0:aq-mode=2")
+            } else {
+                args.push("-c:v"); args.push("libx265")
+                args.push("-x265-params")
+                args.push("log-level=error:sao=0:strong-intra-smoothing=0:no-open-gop=1:aq-mode=3:cbqpoffs=-2:crqpoffs=-2:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709")
+                args.push("-tag:v"); args.push("hvc1")
+            }
+            args.push("-crf"); args.push("${opts.crf}")
+            args.push("-pix_fmt"); args.push("yuv420p10le")
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+            args.push("-movflags"); args.push("+faststart+write_colr")
+        }
+        Format.MovLosslessRgb16 => {
+            args.push("-vf"); args.push("format=rgb48be,setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=gbr")
+            args.push("-c:v"); args.push("png")
+            args.push("-pix_fmt"); args.push("rgb48be")
+            args.push("-color_range"); args.push("pc")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("rgb")
+            args.push("-movflags"); args.push("+write_colr")
+        }
+        Format.MovLosslessRgb => {
+            args.push("-c:v"); args.push("libx264rgb")
+            args.push("-qp"); args.push("0")
+            args.push("-preset"); args.push("ultrafast")
+            args.push("-pix_fmt"); args.push("bgr0")
+        }
+        Format.MovProRes4444 => {
+            args.push("-vf"); args.push(if opts.transparent && !opts.straight_input { bt709_alpha } else { bt709_scale })
+            args.push("-c:v"); args.push("prores_ks")
+            args.push("-profile:v"); args.push("4444")
+            args.push("-pix_fmt"); args.push(if opts.transparent { "yuva444p10le" } else { "yuv444p10le" })
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+        }
+        Format.WebmVp9 => {
+            args.push("-vf"); args.push(if opts.transparent && !opts.straight_input { bt709_alpha } else { bt709_scale })
+            args.push("-c:v"); args.push("libvpx-vp9")
+            args.push("-crf"); args.push("${opts.crf}")
+            args.push("-b:v"); args.push("0")
+            args.push("-pix_fmt"); args.push(if opts.transparent { "yuva420p" } else { "yuv420p" })
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+        }
+        Format.Gif => {
+            args.push("-vf")
+            args.push("split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a")
+        }
+    }
+
+    if opts.keyframe_interval > 0u32 && (opts.format is Format.Mp4H264 | Format.Mp4Hevc | Format.Mp4Hevc10 | Format.Mp4Av1) {
+        args.push("-g"); args.push("${opts.keyframe_interval}")
+    }
+    if has_audio {
+        args.push("-c:a")
+        if opts.format is Format.MovLosslessRgb | Format.MovLosslessRgb16 {
+            args.push("pcm_s24le")
+        } else {
+            args.push(if opts.format is Format.WebmVp9 { "libopus" } else { "aac" })
+            args.push("-b:a"); args.push("${opts.audio_bitrate_kbps}k")
+        }
+        args.push("-ar"); args.push("48000")
+    }
+
+    args.push(out_path.clone())
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    cmd
+}

@@ -1,0 +1,498 @@
+/// Estimate a fixed bind from single-view support rays and relative pose depth.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Ankle joint indices in the 18-joint solver layout (matches `ground.ANKLES`).
+priv const PERF_MEAS_ANKLES: [u64; 2] = [12, 16]
+
+/// Bone pairs matching `direct.BONES`.
+priv const PERF_MEAS_TEST_BONES: [(u64, u64); 14] = [
+    (0, 2), (2, 3), (14, 10), (7, 4), (4, 5), (5, 6), (7, 8),
+    (8, 9), (10, 11), (11, 12), (12, 13), (14, 15), (15, 16), (16, 17),
+]
+
+/// Accumulates one symmetric bone group's samples into `ratios`.
+priv fn perf_meas_group(
+    bones: [(u64, u64)],
+    group: [u64],
+    seen: [bool],
+    ray_valid: [bool],
+    confidence: Mat,
+    points: [PerfVec3],
+    bind: [PerfVec3],
+    mut ratios: Vec<f64>,
+) {
+    let samples: Vec<f64> = []
+    let joints = confidence.cols
+    for g in 0..group.len() {
+        let k = group[g]
+        let (i, j) = bones[k]
+        let denom = pv3_norm(pv3_sub(bind[j], bind[i]))
+        for f in 0..seen.len() {
+            let ci = confidence.data[f * joints + i]
+            let cj = confidence.data[f * joints + j]
+            let good = seen[f] && ray_valid[f * joints + i] && ray_valid[f * joints + j]
+                && std.f64.min(ci, cj) > 0.65
+            if good {
+                let length = pv3_norm(pv3_sub(points[f * joints + j], points[f * joints + i]))
+                samples.push(length / denom)
+            }
+        }
+    }
+    if samples.len() >= 5 {
+        let value = std.f64.clamp(perf_median(samples.view_of()), 0.72, 1.28)
+        for g in 0..group.len() { ratios[group[g]] = value }
+    }
+}
+
+/// Recovers lens-to-pelvis distance, not lens-to-shoe distance (matches `measured.estimate`).
+/// `uv` is `frames * joints x 2`, `confidence` is `frames x joints`, and `model` is
+/// `frames x joints * 3`; `contacts` is `frames x 2` flattened.
+priv fn perf_meas_estimate(
+    cam: PerfCam,
+    uv: Mat,
+    confidence: Mat,
+    model: Mat,
+    contacts: [bool],
+    fps: f64,
+    bones: [(u64, u64)],
+) -> Vec<f64> fails { PerfError } {
+    if contacts.len() % 2 != 0 || uv.cols != 2 {
+        fail PerfError { detail: "measured estimate expects two contact columns and uv pairs" }
+    }
+    let frames = contacts.len() / 2
+    let joints = confidence.cols
+    if frames == 0 || confidence.rows != frames || model.rows != frames
+        || model.cols != joints * 3 || uv.rows != frames * joints {
+        fail PerfError { detail: "measured estimate matrices do not match the frame count" }
+    }
+    if joints <= PERF_MEAS_ANKLES[1] {
+        fail PerfError { detail: "measured estimate needs both ankle joints" }
+    }
+    if bones.len() < 13 {
+        fail PerfError { detail: "measured estimate needs at least 13 bone pairs" }
+    }
+    for k in 0..bones.len() {
+        let (i, j) = bones[k]
+        if i >= joints || j >= joints {
+            fail PerfError { detail: "measured estimate bone joint out of range" }
+        }
+    }
+    let (rays, ray_valid) = perf_cam_rays_masked(cam, uv)?
+    let seen: Vec<bool> = Vec.with_capacity(frames)
+    let depth = vec_zeros(frames)
+    let seen_count: u64 = 0
+    for f in 0..frames {
+        let any = false
+        let count: u64 = 0
+        let sum = 0.0
+        for a in 0..2 {
+            let j = PERF_MEAS_ANKLES[a]
+            let idx = f * joints + j
+            let slope = rays.data[idx * 2] * cam.up.x
+                + rays.data[idx * 2 + 1] * cam.up.y - cam.up.z
+            let ok = ray_valid[idx] && contacts[f * 2 + a] && slope < -0.02
+            if ok {
+                any = true
+                let ground = (cam.height - PERF_SOLE_M) / std.f64.max(-slope, 0.02)
+                let mz = model.data[f * model.cols + j * 3 + 2]
+                sum += ground + mz
+                count += 1
+            }
+        }
+        if any {
+            seen_count += 1
+            depth[f] = sum / count.to_f64()
+        }
+        seen.push(any)
+    }
+    if seen_count < 5 {
+        fail PerfError { detail: "need at least five supported frames to measure proportions" }
+    }
+    let t: Vec<f64> = Vec.with_capacity(frames)
+    let t_seen: Vec<f64> = []
+    let depth_seen: Vec<f64> = []
+    for f in 0..frames {
+        t.push(f.to_f64())
+        if seen[f] {
+            t_seen.push(f.to_f64())
+            depth_seen.push(depth[f])
+        }
+    }
+    let interp = perf_interp(t.view_of(), t_seen.view_of(), depth_seen.view_of())
+    let distance = perf_gaussian_1d(interp.view_of(), 0.12 * fps, PerfPadMode.Reflect)
+    let points: Vec<PerfVec3> = Vec.with_capacity(frames * joints)
+    for f in 0..frames {
+        for j in 0..joints {
+            let idx = f * joints + j
+            let mz = model.data[f * model.cols + j * 3 + 2]
+            let span = distance[f] - mz
+            points.push(pv3(
+                rays.data[idx * 2] * span,
+                rays.data[idx * 2 + 1] * span,
+                mz,
+            ))
+        }
+    }
+    let bind = perf_bind_all()
+    let ratios = vec_zeros(bones.len())
+    for r in mut ratios { r = 1.0 }
+    perf_meas_group(bones, [0], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [1], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [2], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [3], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [4, 6], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [5, 7], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [8, 11], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    perf_meas_group(bones, [9, 12], seen.view_of(), ray_valid.view_of(), confidence,
+        points.view_of(), bind.view_of(), mut ratios)
+    ratios
+}
+
+/// Matches the solver paths, keeping the existing shoe and ankle datum (matches `measured.bind`).
+/// Returns `(rest, offset)`, both 22-joint vectors.
+priv fn perf_meas_bind(ratios: [f64]) -> (Vec<PerfVec3>, Vec<PerfVec3>) fails { PerfError } {
+    if ratios.len() < 13 {
+        fail PerfError { detail: "measured bind needs at least 13 bone ratios" }
+    }
+    let offset = perf_offsets_all()
+    offset[1] = pv3_scale(offset[1], ratios[0])
+    offset[2] = pv3_scale(offset[2], ratios[0])
+    offset[3] = pv3_scale(offset[3], ratios[1])
+    offset[10] = pv3_scale(offset[10], ratios[2])
+    offset[14] = pv3_scale(offset[14], ratios[2])
+    offset[4] = pv3_scale(offset[4], ratios[3])
+    offset[7] = pv3_scale(offset[7], ratios[3])
+    offset[19] = pv3_scale(offset[19], ratios[3])
+    offset[20] = pv3_scale(offset[20], ratios[3])
+    offset[5] = pv3_scale(offset[5], ratios[4])
+    offset[6] = pv3_scale(offset[6], ratios[5])
+    offset[8] = pv3_scale(offset[8], ratios[6])
+    offset[9] = pv3_scale(offset[9], ratios[7])
+    offset[11] = pv3_scale(offset[11], ratios[8])
+    offset[12] = pv3_scale(offset[12], ratios[9])
+    offset[15] = pv3_scale(offset[15], ratios[11])
+    offset[16] = pv3_scale(offset[16], ratios[12])
+    let base11 = perf_offset(11)
+    let base12 = perf_offset(12)
+    let shift = (base11.y - offset[11].y) + (base12.y - offset[12].y)
+    offset[0] = pv3(offset[0].x, offset[0].y + shift, offset[0].z)
+    let rest = offset.clone()
+    for k in 0..21 {
+        let j = PERF_TOPO_ORDER[k]
+        let parent = PERF_PARENTS[j].to_u64()
+        rest[j] = pv3_add(rest[j], rest[parent])
+    }
+    (rest, offset)
+}
+
+/// Estimates one pitch bias, never an upright pose per picture (matches `measured.level_prior`).
+/// `model` is `frames x joints * 3`; `contacts` is `frames x 2` flattened. Returns
+/// `(leveled_model, bias_degrees)`.
+priv fn perf_meas_level_prior(
+    model: Mat,
+    cam: PerfCam,
+    contacts: [bool],
+    fps: f64,
+) -> (Mat, f64) fails { PerfError } {
+    let frames = model.rows
+    if model.cols % 3 != 0 || contacts.len() != frames * 2 {
+        fail PerfError { detail: "level prior expects frames x 2 contacts and 3D model points" }
+    }
+    let joints = model.cols / 3
+    if joints <= PERF_MEAS_ANKLES[1] {
+        fail PerfError { detail: "level prior needs both ankles and the spine joint" }
+    }
+    let tilts: Vec<f64> = []
+    for f in 0..frames {
+        let base = f * model.cols
+        let spine = pv3_scale(
+            pv3(model.data[base + 6], model.data[base + 7], model.data[base + 8]), 0.4,
+        )
+        let a0 = 3 * PERF_MEAS_ANKLES[0]
+        let a1 = 3 * PERF_MEAS_ANKLES[1]
+        let mid = pv3(
+            0.5 * (model.data[base + a0] + model.data[base + a1]),
+            0.5 * (model.data[base + a0 + 1] + model.data[base + a1 + 1]),
+            0.5 * (model.data[base + a0 + 2] + model.data[base + a1 + 2]),
+        )
+        let line = pm3_mul_vec(cam.level, pv3_sub(spine, mid))
+        if contacts[f * 2] && contacts[f * 2 + 1] && line.y > 0.78 {
+            tilts.push(std.f64.atan2(line.z, line.y))
+        }
+    }
+    let min_frames = std.f64.floor(fps / 2.0).to_u64()
+    if tilts.len() == 0 || tilts.len() < min_frames {
+        return (mat_clone(model), 0.0)
+    }
+    let clipped = std.f64.clamp(perf_median(tilts.view_of()), -0.26, 0.26)
+    let factor = std.f64.min(cam.up.z.abs() / 0.45, 1.0)
+    let bias = clipped * factor
+    let angles: [f64; 1] = [-bias]
+    let rotation = pm3_from_euler("x", angles, false)?
+    let out = mat_zeros(frames, model.cols)
+    for f in 0..frames {
+        let base = f * model.cols
+        for j in 0..joints {
+            let b = base + j * 3
+            let p = pv3(model.data[b], model.data[b + 1], model.data[b + 2])
+            let local = pm3_mul_vec(cam.level, p)
+            let rotated = pm3_mul_vec(rotation, local)
+            let world = pm3_t_mul_vec(cam.level, rotated)
+            out.data[b] = world.x
+            out.data[b + 1] = world.y
+            out.data[b + 2] = world.z
+        }
+    }
+    (out, bias * (180.0 / std.f64.PI))
+}
+
+/// Soft short-range depth guide (matches `measured.support_depth`). `floor_hits` is
+/// `frames x 2 * 3` and `contacts` is `frames x 2` flattened.
+priv fn perf_meas_support_depth(
+    floor_hits: Mat,
+    contacts: [bool],
+    forward: PerfVec3,
+    fps: f64,
+) -> Vec<f64> fails { PerfError } {
+    if floor_hits.cols != 6 || contacts.len() != floor_hits.rows * 2 {
+        fail PerfError { detail: "support depth expects frames x 2 contacts and two floor hits" }
+    }
+    let frames = floor_hits.rows
+    let mid = vec_zeros(frames)
+    let t: Vec<f64> = Vec.with_capacity(frames)
+    let t_seen: Vec<f64> = []
+    let mid_seen: Vec<f64> = []
+    let any_seen = false
+    for f in 0..frames {
+        let total = 0.0
+        for a in 0..2 {
+            let b = f * 6 + a * 3
+            let hit = pv3(floor_hits.data[b], floor_hits.data[b + 1], floor_hits.data[b + 2])
+            total += pv3_dot(hit, forward)
+        }
+        let c0 = contacts[f * 2]
+        let c1 = contacts[f * 2 + 1]
+        let count: u64 = (if c0 { 1u64 } else { 0u64 }) + (if c1 { 1u64 } else { 0u64 })
+        mid[f] = total / std.f64.max(count.to_f64(), 1.0)
+        t.push(f.to_f64())
+        if c0 || c1 {
+            t_seen.push(f.to_f64())
+            mid_seen.push(mid[f])
+            any_seen = true
+        }
+    }
+    if !any_seen {
+        fail PerfError { detail: "support depth requires at least one contact" }
+    }
+    let interp = perf_interp(t.view_of(), t_seen.view_of(), mid_seen.view_of())
+    perf_gaussian_1d(interp.view_of(), 0.30 * fps, PerfPadMode.Reflect)
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn perf_meas_test_cam(tilt_deg: f64, height: f64) -> PerfCam fails { PerfError } {
+    let t = tilt_deg * std.f64.PI / 180.0
+    let (s, c) = std.f64.sin_cos(t)
+    let cfg = perf_cam_config(
+        [1000, 1000], [1000.0, 1000.0], [500.0, 500.0], height,
+        [0.0, -c, -s], [0.0, 0.0, 0.0, 0.0, 0.0],
+    )
+    perf_cam_new(cfg, cfg.size)?
+}
+
+priv fn perf_meas_test_uv(
+    cam: PerfCam, frames: u64, scale: f64, depth: f64,
+) -> Mat {
+    let bind = perf_bind_all()
+    let joints: u64 = 18
+    let uv = mat_zeros(frames * joints, 2)
+    let ray_y_ankle = -(cam.height - PERF_SOLE_M) / depth
+    let ty = ray_y_ankle * depth - bind[12].y * scale
+    for f in 0..frames {
+        for j in 0..joints {
+            let tx = bind[j].x * scale
+            let dist_y = bind[j].y * scale + ty
+            let rx = tx / depth
+            let ry = dist_y / depth
+            let idx = f * joints + j
+            uv.data[idx * 2] = cam.center[0] + cam.focal[0] * rx
+            uv.data[idx * 2 + 1] = cam.center[1] - cam.focal[1] * ry
+        }
+    }
+    uv
+}
+
+test "perf measured: bind preserves bind and scales offsets with root shift" {
+    let ones = vec_zeros(14)
+    for i in 0..14 { ones[i] = 1.0 }
+    let (rest1, off1) = perf_meas_bind(ones.view_of())?
+    let bind = perf_bind_all()
+    let offsets = perf_offsets_all()
+    for j in 0..22 {
+        assert (rest1[j].x - bind[j].x).abs() < 1.0e-12
+        assert (rest1[j].y - bind[j].y).abs() < 1.0e-12
+        assert (rest1[j].z - bind[j].z).abs() < 1.0e-12
+        assert (off1[j].x - offsets[j].x).abs() < 1.0e-12
+        assert (off1[j].y - offsets[j].y).abs() < 1.0e-12
+        assert (off1[j].z - offsets[j].z).abs() < 1.0e-12
+    }
+
+    let ratios = vec_zeros(14)
+    for i in 0..14 { ratios[i] = 1.0 }
+    ratios[0] = 1.5
+    ratios[1] = 0.8
+    ratios[2] = 1.25
+    ratios[3] = 0.9
+    ratios[4] = 1.05
+    ratios[5] = 1.1
+    ratios[6] = 0.95
+    ratios[7] = 0.85
+    ratios[8] = 1.2
+    ratios[9] = 0.75
+    ratios[11] = 1.15
+    ratios[12] = 0.9
+    let (rest2, off2) = perf_meas_bind(ratios.view_of())?
+    let scaled: [u64; 16] = [1, 2, 3, 10, 14, 4, 7, 19, 20, 5, 6, 8, 9, 11, 12, 15]
+    let ridx: [u64; 16] = [0, 0, 1, 2, 2, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 11]
+    for k in 0..16 {
+        let j = scaled[k]
+        let r = ratios[ridx[k]]
+        let base = offsets[j]
+        assert (off2[j].x - base.x * r).abs() < 1.0e-12
+        assert (off2[j].y - base.y * r).abs() < 1.0e-12
+        assert (off2[j].z - base.z * r).abs() < 1.0e-12
+    }
+    assert (off2[16].x - offsets[16].x * 0.9).abs() < 1.0e-12
+    let shift = (offsets[11].y - off2[11].y) + (offsets[12].y - off2[12].y)
+    assert (off2[0].y - (offsets[0].y + shift)).abs() < 1.0e-12
+    for k in 0..21 {
+        let j = PERF_TOPO_ORDER[k]
+        let parent = PERF_PARENTS[j].to_u64()
+        assert (rest2[j].x - (off2[j].x + rest2[parent].x)).abs() < 1.0e-12
+        assert (rest2[j].y - (off2[j].y + rest2[parent].y)).abs() < 1.0e-12
+        assert (rest2[j].z - (off2[j].z + rest2[parent].z)).abs() < 1.0e-12
+    }
+}
+
+test "perf measured: estimate recovers uniform scale and clips ratios" {
+    let cam = perf_meas_test_cam(0.0, 2.0)?
+    let frames: u64 = 6
+    let joints: u64 = 18
+    let model = mat_zeros(frames, joints * 3)
+    let confidence = mat_zeros(frames, joints)
+    for i in 0..(frames * joints) { confidence.data[i] = 0.9 }
+    let contacts: Vec<bool> = Vec.with_capacity(frames * 2)
+    for _ in 0..(frames * 2) { contacts.push(true) }
+
+    let uv = perf_meas_test_uv(cam, frames, 1.1, 3.0)
+    let ratios = perf_meas_estimate(
+        cam, uv, confidence, model, contacts.view_of(), 10.0, PERF_MEAS_TEST_BONES,
+    )?
+    assert ratios.len() == 14
+    for k in 0..14 {
+        if k == 10 || k == 13 {
+            assert (ratios[k] - 1.0).abs() < 1.0e-12
+        } else {
+            assert (ratios[k] - 1.1).abs() < 1.0e-9
+        }
+    }
+
+    let uv_big = perf_meas_test_uv(cam, frames, 1.4, 3.0)
+    let clipped = perf_meas_estimate(
+        cam, uv_big, confidence, model, contacts.view_of(), 10.0, PERF_MEAS_TEST_BONES,
+    )?
+    for k in 0..14 {
+        if k == 10 || k == 13 {
+            assert (clipped[k] - 1.0).abs() < 1.0e-12
+        } else {
+            assert (clipped[k] - 1.28).abs() < 1.0e-12
+        }
+    }
+
+    let low = mat_zeros(frames, joints)
+    for i in 0..(frames * joints) { low.data[i] = 0.5 }
+    let flat = perf_meas_estimate(
+        cam, uv, low, model, contacts.view_of(), 10.0, PERF_MEAS_TEST_BONES,
+    )?
+    for k in 0..14 { assert (flat[k] - 1.0).abs() < 1.0e-12 }
+
+    let short_frames: u64 = 4
+    let uv_short = perf_meas_test_uv(cam, short_frames, 1.1, 3.0)
+    let model_short = mat_zeros(short_frames, joints * 3)
+    let conf_short = mat_zeros(short_frames, joints)
+    let contacts_short: Vec<bool> = Vec.with_capacity(short_frames * 2)
+    for _ in 0..(short_frames * 2) { contacts_short.push(true) }
+    assert (try perf_meas_estimate(cam, uv_short, conf_short, model_short, contacts_short.view_of(), 10.0, PERF_MEAS_TEST_BONES)).is_err()
+}
+
+test "perf measured: level prior corrects one tilt bias and respects contact guard" {
+    let cam = perf_meas_test_cam(10.0, 2.0)?
+    let frames: u64 = 6
+    let model = mat_zeros(frames, 54)
+    for f in 0..frames {
+        let b = f * 54 + 2 * 3
+        model.data[b + 1] = 2.5
+    }
+    let contacts: Vec<bool> = Vec.with_capacity(frames * 2)
+    for _ in 0..(frames * 2) { contacts.push(true) }
+    let (leveled, bias_deg) = perf_meas_level_prior(model, cam, contacts.view_of(), 10.0)?
+    assert (bias_deg + 3.8588483925984516).abs() < 1.0e-9
+    for f in 0..frames {
+        let b = f * 54 + 2 * 3
+        assert leveled.data[b].abs() < 1.0e-12
+        assert (leveled.data[b + 1] - 2.494332180485).abs() < 1.0e-9
+        assert (leveled.data[b + 2] - 0.168246763412).abs() < 1.0e-9
+    }
+
+    let sparse: Vec<bool> = Vec.with_capacity(frames * 2)
+    for f in 0..frames {
+        let on = f < 4
+        sparse.push(on)
+        sparse.push(on)
+    }
+    let (kept, zero_bias) = perf_meas_level_prior(model, cam, sparse.view_of(), 10.0)?
+    assert zero_bias == 0.0
+    for f in 0..frames {
+        let b = f * 54 + 2 * 3
+        assert kept.data[b + 1] == 2.5
+    }
+}
+
+test "perf measured: support depth averages contacts, interpolates gaps, and fails empty" {
+    let frames: u64 = 5
+    let hits = mat_zeros(frames, 6)
+    for f in 0..frames {
+        for a in 0..2 {
+            hits.data[f * 6 + a * 3 + 2] = 1.0 + 2.0 * f.to_f64() + 2.0 * a.to_f64()
+        }
+    }
+    let contacts: Vec<bool> = Vec.with_capacity(frames * 2)
+    contacts.push(true)
+    contacts.push(true)
+    contacts.push(false)
+    contacts.push(true)
+    contacts.push(false)
+    contacts.push(false)
+    contacts.push(true)
+    contacts.push(false)
+    contacts.push(true)
+    contacts.push(true)
+    let depth = perf_meas_support_depth(hits, contacts.view_of(), pv3(0.0, 0.0, 1.0), 10.0)?
+    let expected: [f64; 5] = [
+        8.804759034045, 9.111161785857, 9.603250160918, 10.090834597768, 10.389994421411,
+    ]
+    for i in 0..5 { assert (depth[i] - expected[i]).abs() < 1.0e-9 }
+
+    let none: Vec<bool> = Vec.with_capacity(frames * 2)
+    for _ in 0..(frames * 2) { none.push(false) }
+    assert (try perf_meas_support_depth(hits, none.view_of(), pv3(0.0, 0.0, 1.0), 10.0)).is_err()
+}

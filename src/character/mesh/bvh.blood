@@ -1,0 +1,555 @@
+/// Imports a CMU/cgspeed BVH performance as pose observations for the take compiler,
+/// implemented as pure text functions with no filesystem access.
+/// BVH motion serialization lives in `bvh_export.blood`.
+namespace bloodshot
+
+/// Height of the bind skeleton's ankle above the ground.
+priv const PERF_BVH_ANKLE_M: f64 = 0.093
+/// Heel sits this far behind the ankle along ankle to toe.
+priv const PERF_BVH_HEEL_BACK_M: f64 = 0.060
+
+/// A BVH channel kind.
+@derive(Copy, Eq, Show)
+pub enum PerfBvhChannelKind { Position, Rotation }
+
+/// One channel: axis letter and whether it translates or rotates.
+@derive(Copy, Eq, Show)
+pub struct PerfBvhChannel {
+    pub axis: u8 = 'Z'
+    pub kind: PerfBvhChannelKind = PerfBvhChannelKind.Rotation
+}
+
+/// One parsed BVH joint, with offsets in parent space in file units.
+pub struct PerfBvhJoint {
+    pub name: str
+    pub parent: i64
+    pub offset: PerfVec3
+    pub channels: Vec<PerfBvhChannel>
+}
+
+/// A parsed BVH clip: joints, frame time, and frame-major channel table.
+pub struct PerfBvhRig {
+    pub joints: Vec<PerfBvhJoint>
+    pub frame_time: f64
+    pub frames: u64
+    pub channels: u64
+    pub data: Vec<f64>
+}
+
+/// World-space results of forward kinematics for a window of samples.
+pub struct PerfBvhWorld {
+    pub positions: Vec<PerfVec3>
+    pub hips: Vec<PerfVec3>
+    pub scale: f64
+    pub mirrored: bool
+}
+
+/// Captured pose observations plus capture metadata.
+pub struct PerfBvhCapture {
+    pub fps: f64
+    pub width: u64
+    pub height: u64
+    pub scale: f64
+    pub frame_time: f64
+    pub start: f64
+    pub duration: f64
+    pub pixels_per_m: f64
+    pub azimuth_deg: f64
+    pub elevation_deg: f64
+    pub follow_seconds: f64
+    pub mirrored: bool
+    pub landmarks: PerfLandmarks
+    pub root: Vec<PerfVec3>
+}
+
+/// Summary of a BVH clip.
+pub struct PerfBvhDescription {
+    pub joints: u64
+    pub frames: u64
+    pub fps: f64
+    pub duration: f64
+    pub leg_units: f64
+    pub scale: f64
+    pub hip_min: f64
+    pub hip_max: f64
+    pub shoulder_min: f64
+    pub shoulder_max: f64
+    pub travel_x: f64
+    pub travel_z: f64
+    pub mirrored: bool
+    pub names: Vec<str>
+}
+priv fn perf_bvh_parse_f64(raw: str) -> f64 fails { PerfError } {
+    let t: str = raw.trim().clone()
+    let v = try { std.num.parse_f64(t)? } catch {
+        _ => fail PerfError { detail: "invalid BVH number" }
+    }
+    v
+}
+priv fn perf_bvh_parse_u64(raw: str) -> u64 fails { PerfError } {
+    let t: str = raw.trim().clone()
+    let v = try { std.num.parse_u64(t)? } catch {
+        _ => fail PerfError { detail: "invalid BVH integer" }
+    }
+    v
+}
+priv fn perf_bvh_round(x: f64, dec: u64) -> f64 {
+    let scale: f64 = 1.0
+    for _ in 0..dec { scale *= 10.0 }
+    std.f64.round_ties_even(x * scale) / scale
+}
+priv fn perf_bvh_fmt_fixed(v: f64, dec: u64) -> str {
+    if !std.f64.is_finite(v) { return "0.0" }
+    let scale: u64 = 1
+    for _ in 0..dec { scale = scale.wrapping_mul(10) }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = std.f64.floor(av * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let out: str = if neg { "-$whole" } else { "$whole" }
+    if dec == 0 { return out }
+    out.push(".")
+    let div: u64 = scale / 10
+    for _ in 0..dec {
+        let d = (frac / div) % 10
+        out.push("$d")
+        div = if div > 1 { div / 10 } else { 1 }
+    }
+    out
+}
+priv fn perf_bvh_pad(depth: u64) -> str {
+    let s: str = ""
+    for _ in 0..depth { s.push("  ") }
+    s
+}
+priv fn perf_bvh_parse(text: str) -> PerfBvhRig fails { PerfError } {
+    let cut = try { text.find("MOTION")? } catch {
+        std.NotFound { .. } => fail PerfError { detail: "missing MOTION section" }
+    }
+    let hierarchy = text[0..cut].clone()
+    let motion = text[cut + 6..text.len()].clone()
+    let joints: Vec<PerfBvhJoint> = []
+    let stack: Vec<i64> = []
+    let offsets_ok: Vec<bool> = []
+    let hlines = hierarchy.lines()
+    for li in 0..hlines.len() {
+        let words = std.text.split_whitespace(hlines[li])
+        if words.len() == 0 { continue }
+        let head = words[0].clone()
+        if head == "ROOT" || head == "JOINT" {
+            if words.len() < 2 { fail PerfError { detail: "joint without a name" } }
+            let parent: i64 = if stack.len() == 0 { -1 } else { stack[stack.len() - 1] }
+            joints.push(PerfBvhJoint { name: words[1].clone(), parent, offset: pv3_zero(), channels: [] })
+            offsets_ok.push(false)
+            stack.push(joints.len().to_i64() - 1)
+        } else if head == "End" {
+            stack.push(-1)
+        } else if head == "OFFSET" && stack.len() > 0 && stack[stack.len() - 1] != -1
+            && joints.len() > 0 && !offsets_ok[joints.len() - 1] && words.len() >= 4 {
+            let ox = perf_bvh_parse_f64(words[1])?
+            let oy = perf_bvh_parse_f64(words[2])?
+            let oz = perf_bvh_parse_f64(words[3])?
+            let last = joints.len() - 1
+            joints[last].offset = pv3(ox, oy, oz)
+            offsets_ok[last] = true
+        } else if head == "CHANNELS" && joints.len() > 0 {
+            let last = joints.len() - 1
+            for k in 2..words.len() {
+                let w = words[k]
+                if w.len() == 0 { continue }
+                let kind = if w.contains("position") { PerfBvhChannelKind.Position } else { PerfBvhChannelKind.Rotation }
+                joints[last].channels.push(PerfBvhChannel { axis: w.byte(0), kind })
+            }
+        } else if head == "}" {
+            if stack.len() > 0 { let _ = stack.pop() ?? 0i64 }
+        }
+    }
+    let total_channels: u64 = 0
+    for i in 0..joints.len() { total_channels += joints[i].channels.len() }
+    let mlines = motion.lines()
+    let data: Vec<f64> = []
+    let seen: u64 = 0
+    let count: u64 = 0
+    let frame_time: f64 = 0.0
+    let row_count: u64 = 0
+    for li in 0..mlines.len() {
+        let words = std.text.split_whitespace(mlines[li])
+        if words.len() == 0 { continue }
+        if seen == 0 {
+            if words.len() < 2 { fail PerfError { detail: "bad Frames header" } }
+            count = perf_bvh_parse_u64(words[1])?
+        } else if seen == 1 {
+            if words.len() < 3 { fail PerfError { detail: "bad Frame Time header" } }
+            frame_time = perf_bvh_parse_f64(words[2])?
+        } else {
+            if words.len() != total_channels {
+                fail PerfError { detail: "channel count mismatch" }
+            }
+            for k in 0..words.len() { data.push(perf_bvh_parse_f64(words[k])?) }
+            row_count += 1
+        }
+        seen += 1
+    }
+    if seen < 2 { fail PerfError { detail: "incomplete MOTION header" } }
+    if row_count != count { fail PerfError { detail: "frame count mismatch" } }
+    PerfBvhRig { joints, frame_time, frames: count, channels: total_channels, data }
+}
+priv fn perf_bvh_index(rig: PerfBvhRig, name: str) -> Option<u64> {
+    for i in 0..rig.joints.len() {
+        if rig.joints[i].name == name { return .Some(i) }
+    }
+    .None
+}
+priv fn perf_bvh_forward(rig: PerfBvhRig, times: [f64]) -> Vec<PerfVec3> fails { PerfError } {
+    let nf = rig.frames
+    let nj = rig.joints.len()
+    if nf == 0 || nj == 0 { fail PerfError { detail: "empty BVH rig" } }
+    let nt = times.len()
+    let out: Vec<PerfVec3> = []
+    if nt == 0 { return out }
+    let last = (nf - 1).to_f64() * rig.frame_time
+    let tmax: f64 = times[0]
+    for i in 1..nt {
+        if times[i] > tmax { tmax = times[i] }
+    }
+    if tmax > last + 1.0e-6 { fail PerfError { detail: "sample time past the last frame" } }
+    let tc = vec_zeros(nt)
+    for i in 0..nt { tc[i] = std.f64.min(times[i], last) }
+    let native = vec_zeros(nf)
+    for f in 1..nf { native[f] = f.to_f64() * rig.frame_time }
+    let c = rig.channels
+    let kinds: Vec<PerfBvhChannelKind> = []
+    for i in 0..nj {
+        for k in 0..rig.joints[i].channels.len() { kinds.push(rig.joints[i].channels[k].kind) }
+    }
+    let data = vec_zeros(nt * c)
+    let col = vec_zeros(nf)
+    for ch in 0..c {
+        for f in 0..nf { col[f] = rig.data[f * c + ch] }
+        let vals = if kinds[ch] is PerfBvhChannelKind.Rotation {
+            perf_unwrap(col.view_of(), 360.0)
+        } else { col.clone() }
+        let interp = perf_interp(tc.view_of(), native.view_of(), vals.view_of())
+        for t in 0..nt { data[t * c + ch] = interp[t] }
+    }
+    let pos: Vec<PerfVec3> = []
+    let rot: Vec<PerfMat3> = []
+    for _ in 0..(nt * nj) {
+        pos.push(pv3_zero())
+        rot.push(pm3_eye())
+    }
+    for t in 0..nt {
+        let col0: u64 = 0
+        for i in 0..nj {
+            let translation: PerfVec3 = pv3_zero()
+            let axes: str = ""
+            let angles: Vec<f64> = []
+            let nchan = rig.joints[i].channels.len()
+            for k in 0..nchan {
+                let chan = rig.joints[i].channels[k]
+                let v = data[t * c + col0 + k]
+                if chan.kind is PerfBvhChannelKind.Position {
+                    if chan.axis == 'X' { translation.x = v }
+                    else if chan.axis == 'Y' { translation.y = v }
+                    else if chan.axis == 'Z' { translation.z = v }
+                } else {
+                    if chan.axis == 'X' { axes.push("X") } else if chan.axis == 'Y' { axes.push("Y") } else { axes.push("Z") }
+                    angles.push(v)
+                }
+            }
+            col0 += nchan
+            let local = if angles.len() > 0 { pm3_from_euler(axes, angles.view_of(), true)? } else { pm3_eye() }
+            let parent = rig.joints[i].parent
+            let off = rig.joints[i].offset
+            if parent < 0 {
+                pos[t * nj + i] = pv3_add(off, translation)
+                rot[t * nj + i] = local
+            } else {
+                let pu = parent.to_u64()
+                let pr = rot[t * nj + pu]
+                pos[t * nj + i] = pv3_add(pos[t * nj + pu], pm3_mul_vec(pr, off))
+                rot[t * nj + i] = pm3_mul(pr, local)
+            }
+        }
+    }
+    pos
+}
+priv fn perf_bvh_flat(v: PerfVec3) -> Option<PerfVec3> {
+    let f = pv3(v.x, 0.0, v.z)
+    let n = pv3_norm(f)
+    if n < 1.0e-9 { .None } else { .Some(pv3_scale(f, 1.0 / n)) }
+}
+priv fn perf_bvh_mean_delta(positions: [PerfVec3], nf: u64, nj: u64, a: u64, b: u64) -> PerfVec3 {
+    let acc: PerfVec3 = pv3_zero()
+    for t in 0..nf {
+        acc = pv3_add(acc, pv3_sub(positions[t * nj + a], positions[t * nj + b]))
+    }
+    pv3_scale(acc, 1.0 / nf.to_f64())
+}
+priv fn perf_bvh_leg_units(rig: PerfBvhRig) -> f64 fails { PerfError } {
+    let .Some(il) = perf_bvh_index(rig, "LeftLeg") else { fail PerfError { detail: "missing LeftLeg" } }
+    let .Some(ir) = perf_bvh_index(rig, "RightLeg") else { fail PerfError { detail: "missing RightLeg" } }
+    let .Some(fl) = perf_bvh_index(rig, "LeftFoot") else { fail PerfError { detail: "missing LeftFoot" } }
+    let .Some(fr) = perf_bvh_index(rig, "RightFoot") else { fail PerfError { detail: "missing RightFoot" } }
+    let total: f64 = pv3_norm(rig.joints[il].offset) + pv3_norm(rig.joints[fl].offset)
+    total += pv3_norm(rig.joints[ir].offset) + pv3_norm(rig.joints[fr].offset)
+    total * 0.5
+}
+priv fn perf_bvh_body_basis(rig: PerfBvhRig, positions: [PerfVec3], nf: u64) -> (PerfMat3, bool) fails { PerfError } {
+    let nj = rig.joints.len()
+    let .Some(a_lu) = perf_bvh_index(rig, "LeftUpLeg") else { fail PerfError { detail: "missing LeftUpLeg" } }
+    let .Some(a_ru) = perf_bvh_index(rig, "RightUpLeg") else { fail PerfError { detail: "missing RightUpLeg" } }
+    let .Some(a_lt) = perf_bvh_index(rig, "LeftToeBase") else { fail PerfError { detail: "missing LeftToeBase" } }
+    let .Some(a_lf) = perf_bvh_index(rig, "LeftFoot") else { fail PerfError { detail: "missing LeftFoot" } }
+    let .Some(a_rt) = perf_bvh_index(rig, "RightToeBase") else { fail PerfError { detail: "missing RightToeBase" } }
+    let .Some(a_rf) = perf_bvh_index(rig, "RightFoot") else { fail PerfError { detail: "missing RightFoot" } }
+    let up = pv3(0.0, 1.0, 0.0)
+    let left_mean = perf_bvh_mean_delta(positions, nf, nj, a_lu, a_ru)
+    let facing = match perf_bvh_flat(left_mean) {
+        .Some(l) => match perf_bvh_flat(pv3_cross(l, up)) {
+            .Some(f) => f
+            .None => fail PerfError { detail: "degenerate facing" }
+        }
+        .None => pv3(0.0, 0.0, 1.0)
+    }
+    let toe: PerfVec3 = pv3_zero()
+    let dl = perf_bvh_flat(perf_bvh_mean_delta(positions, nf, nj, a_lt, a_lf))
+    if dl is .Some(d) { toe = pv3_add(toe, d) }
+    let dr = perf_bvh_flat(perf_bvh_mean_delta(positions, nf, nj, a_rt, a_rf))
+    if dr is .Some(d) { toe = pv3_add(toe, d) }
+    let toe_zero = toe.x.abs() <= 1.0e-8 && toe.y.abs() <= 1.0e-8 && toe.z.abs() <= 1.0e-8
+    let mirrored = !toe_zero && pv3_dot(facing, toe) < 0.0
+    let f2 = if !toe_zero && mirrored { pv3_scale(facing, -1.0) } else { facing }
+    let ax = pv3_cross(up, f2)
+    let anx = pv3_norm(ax)
+    if anx < 1.0e-12 { fail PerfError { detail: "degenerate body basis" } }
+    (pm3_from_cols(pv3_scale(ax, 1.0 / anx), up, f2), mirrored)
+}
+priv fn perf_bvh_world(rig: PerfBvhRig, times: [f64]) -> PerfBvhWorld fails { PerfError } {
+    let raw = perf_bvh_forward(rig, times)?
+    let nt = times.len()
+    let nj = rig.joints.len()
+    let (basis, mirrored) = perf_bvh_body_basis(rig, raw.view_of(), nt)?
+    let leg_units = perf_bvh_leg_units(rig)?
+    let scale = PERF_BIND_LEG_M / leg_units
+    let positions: Vec<PerfVec3> = []
+    for t in 0..nt {
+        for i in 0..nj {
+            positions.push(pv3_scale(pm3_t_mul_vec(basis, raw[t * nj + i]), scale))
+        }
+    }
+    let .Some(lf) = perf_bvh_index(rig, "LeftFoot") else { fail PerfError { detail: "missing LeftFoot" } }
+    let .Some(rf) = perf_bvh_index(rig, "RightFoot") else { fail PerfError { detail: "missing RightFoot" } }
+    let ankles: f64 = 1.0e300
+    for t in 0..nt {
+        let m = std.f64.min(positions[t * nj + lf].y, positions[t * nj + rf].y)
+        if m < ankles { ankles = m }
+    }
+    let shift = PERF_BVH_ANKLE_M - ankles
+    for pos in mut positions {
+        pos = pv3(pos.x, pos.y + shift, pos.z)
+    }
+    let .Some(lu) = perf_bvh_index(rig, "LeftUpLeg") else { fail PerfError { detail: "missing LeftUpLeg" } }
+    let .Some(ru) = perf_bvh_index(rig, "RightUpLeg") else { fail PerfError { detail: "missing RightUpLeg" } }
+    let hips: Vec<PerfVec3> = []
+    for t in 0..nt {
+        hips.push(pv3_scale(pv3_add(positions[t * nj + lu], positions[t * nj + ru]), 0.5))
+    }
+    PerfBvhWorld { positions, hips, scale, mirrored }
+}
+priv fn perf_bvh_landmark_joint(lm: u64) -> Option<str> {
+    match lm {
+        11 => .Some("LeftArm")
+        12 => .Some("RightArm")
+        13 => .Some("LeftForeArm")
+        14 => .Some("RightForeArm")
+        15 => .Some("LeftHand")
+        16 => .Some("RightHand")
+        23 => .Some("LeftUpLeg")
+        24 => .Some("RightUpLeg")
+        25 => .Some("LeftLeg")
+        26 => .Some("RightLeg")
+        27 => .Some("LeftFoot")
+        28 => .Some("RightFoot")
+        31 => .Some("LeftToeBase")
+        32 => .Some("RightToeBase")
+        _ => .None
+    }
+}
+priv fn perf_bvh_visibility(lm: u64) -> f64 {
+    match lm {
+        11 | 12 | 23 | 24 | 25 | 26 | 27 | 28 => 1.0
+        13 | 14 | 15 | 16 => 0.97
+        29 | 30 => 0.6
+        31 | 32 => 0.85
+        _ => 0.0
+    }
+}
+/// Virtual-camera and window options for `perf_bvh_capture`.
+priv struct PerfBvhCaptureSpec {
+    start: f64 = 0.0
+    seconds: Option<f64> = .None
+    fps: f64 = 30.0
+    width: u64 = 1280
+    height: u64 = 720
+    frame_height_m: f64 = 2.0
+    azimuth_deg: f64 = 24.0
+    elevation_deg: f64 = 8.0
+    follow_seconds: f64 = 1.0
+}
+priv fn perf_bvh_capture(text: str, spec: PerfBvhCaptureSpec) -> PerfBvhCapture fails { PerfError } {
+    let start = spec.start
+    let seconds = spec.seconds
+    let fps = spec.fps
+    let width = spec.width
+    let height = spec.height
+    let frame_height_m = spec.frame_height_m
+    let azimuth_deg = spec.azimuth_deg
+    let elevation_deg = spec.elevation_deg
+    let follow_seconds = spec.follow_seconds
+    let rig = perf_bvh_parse(text)?
+    if rig.frames == 0 { fail PerfError { detail: "empty BVH clip" } }
+    let clip_end = (rig.frames - 1).to_f64() * rig.frame_time
+    let has_sec = seconds.is_some()
+    let sec: f64 = seconds ?? 0.0
+    if start < 0.0 || fps <= 0.0 || start > clip_end || (has_sec && sec <= 0.0) {
+        fail PerfError { detail: "invalid capture start, seconds or fps" }
+    }
+    let end = if has_sec { std.f64.min(clip_end, start + sec) } else { clip_end }
+    let raw_samples = std.f64.floor((end - start) * fps + 1.0e-4).to_i64() + 1
+    let samples = if raw_samples < 1 { 1u64 } else { raw_samples.to_u64() }
+    let times = vec_zeros(samples)
+    for i in 0..samples { times[i] = std.f64.min(start + i.to_f64() / fps, clip_end) }
+    let world = perf_bvh_world(rig, times.view_of())?
+    let az = azimuth_deg * std.f64.PI / 180.0
+    let el = elevation_deg * std.f64.PI / 180.0
+    let viewer = pv3_unit(pv3(std.f64.sin(az) * std.f64.cos(el), std.f64.sin(el), std.f64.cos(az) * std.f64.cos(el)))
+    let up = pv3(0.0, 1.0, 0.0)
+    let right = pv3_unit(pv3_cross(up, viewer))
+    let cam = pm3_from_cols(right, pv3_cross(viewer, right), viewer)
+    let px = vec_zeros(samples)
+    let pz = vec_zeros(samples)
+    for t in 0..samples {
+        px[t] = world.hips[t].x
+        pz[t] = world.hips[t].z
+    }
+    let fsize_raw = std.f64.round_ties_even(follow_seconds * fps)
+    let fsize = if fsize_raw < 1.0 { 1u64 } else { fsize_raw.to_u64() }
+    let panx = perf_uniform_1d(px.view_of(), fsize, PerfPadMode.Nearest)
+    let panz = perf_uniform_1d(pz.view_of(), fsize, PerfPadMode.Nearest)
+    let nj = rig.joints.len()
+    let points: Vec<PerfVec3> = []
+    for _ in 0..(samples * 33) { points.push(pv3_zero()) }
+    for lm in 0..33u64 {
+        match perf_bvh_landmark_joint(lm) {
+            .Some(name) => {
+                let .Some(ji) = perf_bvh_index(rig, name) else { fail PerfError { detail: "missing landmark joint" } }
+                for t in 0..samples { points[t * 33 + lm] = world.positions[t * nj + ji] }
+            }
+            .None => {}
+        }
+    }
+    for h in 0..2u64 {
+        let fname = if h == 0 { "LeftFoot" } else { "RightFoot" }
+        let tname = if h == 0 { "LeftToeBase" } else { "RightToeBase" }
+        let .Some(fi) = perf_bvh_index(rig, fname) else { fail PerfError { detail: "missing heel foot" } }
+        let .Some(ti) = perf_bvh_index(rig, tname) else { fail PerfError { detail: "missing heel toe" } }
+        for t in 0..samples {
+            let ankle = world.positions[t * nj + fi]
+            let back = pv3_sub(ankle, world.positions[t * nj + ti])
+            let denom = pv3_norm(back) + 1.0e-12
+            points[t * 33 + 29 + h] = pv3_add(ankle, pv3_scale(back, PERF_BVH_HEEL_BACK_M / denom))
+        }
+    }
+    let pixels_per_m = height.to_f64() / frame_height_m
+    let centre = frame_height_m * 0.5 - 0.10
+    let landmarks: PerfLandmarks = perf_landmarks_zeros(samples, 33)
+    for t in 0..samples {
+        let origin = pv3(panx[t], 0.0, panz[t])
+        let hip = world.hips[t]
+        for lm in 0..33u64 {
+            if lm <= 10 || (lm >= 17 && lm <= 22) { continue }
+            let p = points[t * 33 + lm]
+            let c = pm3_t_mul_vec(cam, pv3_sub(p, origin))
+            let u = width.to_f64() * 0.5 + pixels_per_m * c.x
+            let v = height.to_f64() * 0.5 - pixels_per_m * (c.y - centre)
+            let rel = pm3_t_mul_vec(cam, pv3_sub(p, hip))
+            perf_lm_set(mut landmarks, t, lm, 0, perf_bvh_round(u, 5))
+            perf_lm_set(mut landmarks, t, lm, 1, perf_bvh_round(v, 5))
+            perf_lm_set(mut landmarks, t, lm, 2, perf_bvh_round(rel.x, 5))
+            perf_lm_set(mut landmarks, t, lm, 3, perf_bvh_round(rel.y, 5))
+            perf_lm_set(mut landmarks, t, lm, 4, perf_bvh_round(rel.z, 5))
+            perf_lm_set(mut landmarks, t, lm, 5, perf_bvh_visibility(lm))
+        }
+    }
+    let root: Vec<PerfVec3> = []
+    for t in 0..samples {
+        let h = world.hips[t]
+        root.push(pv3(perf_bvh_round(h.x, 5), perf_bvh_round(h.y, 5), perf_bvh_round(h.z, 5)))
+    }
+    PerfBvhCapture {
+        fps, width, height,
+        scale: perf_bvh_round(world.scale, 6),
+        frame_time: rig.frame_time,
+        start: perf_bvh_round(start, 6),
+        duration: perf_bvh_round((samples - 1).to_f64() / fps, 6),
+        pixels_per_m: perf_bvh_round(pixels_per_m, 4),
+        azimuth_deg, elevation_deg, follow_seconds,
+        mirrored: world.mirrored,
+        landmarks, root,
+    }
+}
+priv fn perf_bvh_capture_default(text: str, start: f64, seconds: Option<f64>, fps: f64) -> PerfBvhCapture fails { PerfError } {
+    perf_bvh_capture(text, PerfBvhCaptureSpec { start, seconds, fps })?
+}
+priv fn perf_bvh_describe(rig: PerfBvhRig) -> PerfBvhDescription fails { PerfError } {
+    let nf = rig.frames
+    if nf == 0 || rig.joints.len() == 0 { fail PerfError { detail: "empty BVH rig" } }
+    let times = vec_zeros(nf)
+    for f in 0..nf { times[f] = f.to_f64() * rig.frame_time }
+    let w = perf_bvh_world(rig, times.view_of())?
+    let .Some(la) = perf_bvh_index(rig, "LeftArm") else { fail PerfError { detail: "missing LeftArm" } }
+    let .Some(ra) = perf_bvh_index(rig, "RightArm") else { fail PerfError { detail: "missing RightArm" } }
+    let nj = rig.joints.len()
+    let hip_min: f64 = 1.0e300
+    let hip_max: f64 = -1.0e300
+    let shoulder_min: f64 = 1.0e300
+    let shoulder_max: f64 = -1.0e300
+    let hx_min: f64 = 1.0e300
+    let hx_max: f64 = -1.0e300
+    let hz_min: f64 = 1.0e300
+    let hz_max: f64 = -1.0e300
+    for f in 0..nf {
+        let h = w.hips[f]
+        hip_min = std.f64.min(hip_min, h.y)
+        hip_max = std.f64.max(hip_max, h.y)
+        hx_min = std.f64.min(hx_min, h.x)
+        hx_max = std.f64.max(hx_max, h.x)
+        hz_min = std.f64.min(hz_min, h.z)
+        hz_max = std.f64.max(hz_max, h.z)
+        let sy = 0.5 * (w.positions[f * nj + la].y + w.positions[f * nj + ra].y)
+        shoulder_min = std.f64.min(shoulder_min, sy)
+        shoulder_max = std.f64.max(shoulder_max, sy)
+    }
+    let names: Vec<str> = []
+    for i in 0..nj { names.push(rig.joints[i].name.clone()) }
+    let leg_raw = perf_bvh_leg_units(rig)?
+    let leg_units = perf_bvh_round(leg_raw, 4)
+    PerfBvhDescription {
+        joints: nj,
+        frames: nf,
+        fps: perf_bvh_round(1.0 / rig.frame_time, 4),
+        duration: perf_bvh_round((nf - 1).to_f64() * rig.frame_time, 4),
+        leg_units,
+        scale: perf_bvh_round(w.scale, 6),
+        hip_min: perf_bvh_round(hip_min, 3),
+        hip_max: perf_bvh_round(hip_max, 3),
+        shoulder_min: perf_bvh_round(shoulder_min, 3),
+        shoulder_max: perf_bvh_round(shoulder_max, 3),
+        travel_x: perf_bvh_round(hx_max - hx_min, 3),
+        travel_z: perf_bvh_round(hz_max - hz_min, 3),
+        mirrored: w.mirrored,
+        names,
+    }
+}

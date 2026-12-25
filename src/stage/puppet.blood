@@ -1,0 +1,210 @@
+/// PuppetWarp keeps the rest UVs and connectivity alongside a PuppetMesh. Bind once in
+/// layer points, then call stage.layer_puppet(warp, targets, poses) between layer_begin
+/// and layer_end. The textured triangles follow the camera and render after the effect
+/// stack, before LayerTransform. Cover all the layer ink: in motion only the mesh is visible.
+namespace bloodshot
+
+/// Aggregate submitted geometry per frame, independent of the UI's triangle budget.
+pub const PUPPET_MAX_VERTICES: u64 = 65_536
+pub const PUPPET_MAX_TRIANGLES: u64 = 131_072
+
+pub struct PuppetWarp {
+    priv mesh: PuppetMesh
+    priv rest: Vec<RigPoint>
+    priv indices: Vec<u32>
+}
+
+// Bound both the texture and raster coordinates, and check the actual f32 triangle
+// seen by Metal. A fine mesh can collapse on conversion even when valid in f64.
+@inline
+priv fn warp_in_range(p: RigPoint) -> bool {
+    p.x.abs() <= 1_048_576.0 && p.y.abs() <= 1_048_576.0
+}
+
+@inline
+priv fn warp_area(a: RigPoint, b: RigPoint, c: RigPoint) -> f32 {
+    let x = a.x.to_f32()
+    let y = a.y.to_f32()
+    (b.x.to_f32() - x) * (c.y.to_f32() - y) - (b.y.to_f32() - y) * (c.x.to_f32() - x)
+}
+
+/// Rest vertices are the UVs in the flattened layer's coordinate system. Normalize
+/// winding once so collapsed or locally flipped faces fail before a draw is submitted.
+pub fn PuppetWarp.bind(
+    points: [RigPoint], faces: [PuppetTriangle], pins: [PuppetPin], bind: [BonePose],
+) -> PuppetWarp fails { PuppetError } {
+    if points.len > PUPPET_MAX_VERTICES { fail PuppetError { kind: .Budget, at: points.len } }
+    if faces.len > PUPPET_MAX_TRIANGLES { fail PuppetError { kind: .Budget, at: faces.len } }
+    for i in 0..points.len {
+        if !warp_in_range(points[i]) { fail PuppetError { kind: .Geometry, at: i } }
+    }
+    let mesh = PuppetMesh.bind(points, faces, pins, bind)?
+    let indices: Vec<u32> = Vec.with_capacity(faces.len * 3)
+    for i in 0..faces.len {
+        let f = faces[i]
+        let area = warp_area(points[f.a], points[f.b], points[f.c])
+        if area == 0.0 { fail PuppetError { kind: .Degenerate, at: i } }
+        indices.push(f.a.to_u32())
+        indices.push(if area > 0.0 { f.b.to_u32() } else { f.c.to_u32() })
+        indices.push(if area > 0.0 { f.c.to_u32() } else { f.b.to_u32() })
+    }
+    PuppetWarp { mesh: move mesh, rest: points.to_vec(), indices: move indices }
+}
+
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct PuppetVertex { pub xyuv: simd<f32, 4> }
+
+@derive(Copy)
+pub struct PuppetDraw { pub layer: u64, pub v0: u64, pub v1: u64, pub i0: u64, pub i1: u64 }
+
+/// No frame borrows a rig or retains a pointer to a previous pose. Storage is
+/// lazy, reused across frames, and grows only when a larger mesh is submitted.
+pub struct PuppetQueue {
+    pub jobs: Vec<PuppetDraw> = []
+    pub vertices: Vec<PuppetVertex> = []
+    pub indices: Vec<u32> = []
+    pub solved: buf<RigPoint>
+    pub last_layer: u64 = 0
+    pub failure: Option<PuppetError> = .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PuppetQueue.clear(mut q: PuppetQueue) {
+    q.jobs.clear()
+    q.vertices.clear()
+    q.indices.clear()
+    q.last_layer = 0
+    q.failure = .None
+}
+
+priv fn enqueue_puppet(mut q: PuppetQueue, layer: u64, warp: PuppetWarp, targets: [RigPoint], poses: [BonePose]) fails { PuppetError } {
+    if layer == 0 || layer == q.last_layer { fail PuppetError { kind: .Layer, at: layer } }
+    q.last_layer = layer
+    let n = warp.rest.len()
+    if std.buf.len<RigPoint>(q.solved) < n { q.solved = std.buf.filled<RigPoint>(n, RigPoint {}) }
+    let dst = std.buf.slice_mut<RigPoint>(mut q.solved, 0, n)
+    warp.mesh.deform(targets, poses, mut dst)?
+    let out = std.buf.slice<RigPoint>(q.solved, 0, n)
+    let moved = false
+    for i in 0..n {
+        if !warp_in_range(out[i]) { fail PuppetError { kind: .Geometry, at: i } }
+        if out[i] != warp.rest[i] { moved = true }
+    }
+    // Exactly the ordinary layer path at rest: no texture round-trip or different bounds.
+    if !moved { return }
+    let v0 = q.vertices.len()
+    let i0 = q.indices.len()
+    if n > PUPPET_MAX_VERTICES - v0 || warp.indices.len() > PUPPET_MAX_TRIANGLES * 3 - i0 {
+        fail PuppetError { kind: .Budget, at: layer }
+    }
+    for i in 0..warp.indices.len() / 3 {
+        let a = warp.indices[i * 3].to_u64()
+        let b = warp.indices[i * 3 + 1].to_u64()
+        let c = warp.indices[i * 3 + 2].to_u64()
+        if !(warp_area(out[a], out[b], out[c]) > 0.0) { fail PuppetError { kind: .Degenerate, at: i } }
+    }
+    q.vertices.reserve(n)
+    for i in 0..n {
+        let p = std.buf.get<RigPoint>(q.solved, i)
+        let uv = warp.rest[i]
+        q.vertices.push(PuppetVertex { xyuv: std.simd.f32x4.from_array([p.x.to_f32(), p.y.to_f32(), uv.x.to_f32(), uv.y.to_f32()]) })
+    }
+    q.indices.append_copy(warp.indices)
+    q.jobs.push(PuppetDraw { layer: layer - 1, v0, v1: v0 + n, i0, i1: q.indices.len() })
+}
+
+/// One warp per open layer. A bad pose or draw is reported to the verifier
+/// and fails capture, including when the previous frame would otherwise repeat.
+pub fn Stage.layer_puppet(mut st: Stage, warp: PuppetWarp, targets: [RigPoint], poses: [BonePose]) {
+    if st.puppets.failure is .Some(_) { return }
+    let layer = if st.layer_open { st.layers.len() } else { 0u64 }
+    try { enqueue_puppet(mut st.puppets, layer, warp, targets, poses)? } catch {
+        PuppetError { kind, at } => {
+            st.puppets.failure = .Some(PuppetError { kind, at })
+            st.record_dropped(1)
+        }
+    }
+}
+
+/// Project source and destination just once, with the layer ink. At a camera
+/// zoom of two a ten-point displacement must move the image twenty points.
+@budget(max_heap_allocs: 0)
+pub fn PuppetQueue.project(mut q: PuppetQueue, camera: CameraPose) {
+    if q.jobs.len() == 0 || camera.is_identity() { return }
+    for vert in mut q.vertices {
+        let v = std.simd.f32x4.to_array(vert.xyuv)
+        let dst = camera.point(v[0], v[1])
+        let src = camera.point(v[2], v[3])
+        vert = PuppetVertex { xyuv: std.simd.f32x4.from_array([dst.x, dst.y, src.x, src.y]) }
+    }
+}
+
+test "puppet warp: bad binds, capacity, invalid layer and folded poses fail before submission" {
+    let p: [RigPoint; 3] = [RigPoint {}, RigPoint { x: 4.0 }, RigPoint { y: 4.0 }]
+    let f = PuppetTriangle { a: 0, b: 2, c: 1 }
+    let pins: [PuppetPin; 3] = [
+        PuppetPin { vertex: 0, driver: .Fixed }, PuppetPin { vertex: 1, driver: .Fixed },
+        PuppetPin { vertex: 2, driver: .Target { slot: 0 } }
+    ]
+    let too_many: Vec<RigPoint> = Vec.filled(PUPPET_MAX_VERTICES + 1, p[0])
+    let refused = try {
+        let _ = PuppetWarp.bind(too_many.view_of(), [f], pins, [])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Budget }
+    assert refused
+    let too_many_faces: Vec<PuppetTriangle> = Vec.filled(PUPPET_MAX_TRIANGLES + 1, f)
+    let over = try {
+        let _ = PuppetWarp.bind(p, too_many_faces.view_of(), pins, [])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Budget }
+    assert over
+    let tiny = try {
+        let _ = PuppetWarp.bind([RigPoint { x: 3.999999999 }, p[1], p[2]], [f], pins, [])?
+        false
+    } catch { PuppetError { kind, .. } => kind == PuppetErrorKind.Degenerate }
+    assert tiny
+    let warp = PuppetWarp.bind(p, [f], pins, [])?
+    let st = Stage.new(CompiledTimeline.empty(NS_PER_S))
+    let slab = ui.engine.Frame.new<PreviewMsg>(8, 64.0, 64.0)
+    st.layer_puppet(warp, [p[2]], [])
+    assert st.dropped == 1 && st.puppets.failure is .Some(PuppetError { kind: .Layer, .. })
+    st.begin()
+    st.layer_begin(slab.v, bloodshot.gpu.LayerTransform.identity())
+    st.layer_puppet(warp, [p[2]], [])
+    assert st.puppets.jobs.len() == 0 && st.dropped == 0
+    st.layer_puppet(warp, [p[2]], [])
+    assert st.dropped == 1 && st.puppets.failure is .Some(PuppetError { kind: .Layer, .. })
+    let bad: [RigPoint; 4] = [RigPoint {}, RigPoint { y: -1.0 }, RigPoint { y: 1.0e7 }, RigPoint { y: std.f64.INFINITY }]
+    for i in 0..bad.len {
+        st.begin()
+        st.layer_begin(slab.v, bloodshot.gpu.LayerTransform.identity())
+        st.layer_puppet(warp, [bad[i]], [])
+        assert st.dropped == 1 && st.puppets.jobs.len() == 0
+        let .Some(e) = st.puppets.failure else { assert false; return }
+        if i < 2 { assert e.kind == PuppetErrorKind.Degenerate } else { assert e.kind == PuppetErrorKind.Geometry }
+    }
+}
+
+test "puppet warp: each layer owns its slice, camera projects UV and destination once, warm draws reuse storage" {
+    let points: [RigPoint; 3] = [RigPoint { x: 2.0, y: 1.0 }, RigPoint { x: 4.0 }, RigPoint { y: 4.0 }]
+    let warp = PuppetWarp.bind(points, [PuppetTriangle { a: 0, b: 1, c: 2 }], [PuppetPin { vertex: 0, driver: .Target { slot: 0 } }], [])?
+    let st = Stage.new(CompiledTimeline.empty(NS_PER_S))
+    let slab = ui.engine.Frame.new<PreviewMsg>(8, 64.0, 64.0)
+    let camera = CameraPose { x: 1.0, y: 3.0, zoom: 2.0, ..CameraPose.identity(64.0, 64.0) }
+    for i in 0..2 {
+        let before = std.perf.heap_allocs()
+        st.begin()
+        for j in 0..2 {
+            st.layer_begin(slab.v, bloodshot.gpu.LayerTransform.identity())
+            st.layer_puppet(warp, [RigPoint { x: 7.0 + j.to_f64(), y: 3.0 }], [])
+            st.layer_end(slab.v)
+        }
+        st.puppets.project(camera)
+        assert st.dropped == 0 && st.puppets.jobs.len() == 2
+        let second = st.puppets.jobs[1]
+        assert second.layer == 1 && second.v0 == 3 && second.i0 == 3 && st.puppets.indices[3] == 0u32
+        let v = std.simd.f32x4.to_array(st.puppets.vertices[second.v0].xyuv)
+        assert v[0] == 46.0 && v[1] == 32.0 && v[2] == 34.0 && v[3] == 28.0
+        if i == 1 { assert std.perf.heap_allocs() == before }
+    }
+}

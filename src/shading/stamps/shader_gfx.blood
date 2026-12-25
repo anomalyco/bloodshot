@@ -1,0 +1,221 @@
+/// Four optical stamps. RGB is linear (a ui.Color's r/g/b), angles are clockwise radians.
+/// Every kernel measures coverage in device pixels, including on a zoomed or clipped stamp.
+/// Slot 3 is the envelope: zero is byte-exact silence. All additive work happens between
+/// sRGB decode and encode; only the solid orb and its contact shadow occlude the ground.
+namespace bloodshot.gpu
+
+pub const CUSTOM_SHADER_ORB: u32 = 5u32
+pub const CUSTOM_SHADER_COMET_TRAIL: u32 = 6u32
+pub const CUSTOM_SHADER_SHOCKWAVE: u32 = 7u32
+pub const CUSTOM_SHADER_ANAMORPHIC_FLARE: u32 = 8u32
+
+/// Glow drives the whole orb (1 nominal). Squash -1..1 trades length along angle for
+/// width across it, conserving area. Metallic 0..1 goes from liquid to polished metal.
+@budget(max_heap_allocs: 0)
+pub fn orb_params(r: f32, g: f32, b: f32, glow: f32, squash: f32, angle: f32, metallic: f32, rim: f32) -> CustomParams {
+    CustomParams.zero().vec4(0, r, g, b, glow).vec4(4, squash, angle, metallic, rim)
+}
+
+/// A right-moving (dir_sign >= 0) or left-moving wake. Taper 0..4 is the narrowing
+/// exponent, dither 0..1 feathers the edge, glow 0..4 controls the plasma sheath.
+@budget(max_heap_allocs: 0)
+pub fn comet_trail_params(r: f32, g: f32, b: f32, energy: f32, taper: f32, dither: f32, dir_sign: f32, glow: f32) -> CustomParams {
+    CustomParams.zero().vec4(0, r, g, b, energy).vec4(4, taper, dither, dir_sign, glow)
+}
+
+/// Aim a wake along a unit velocity. The caller stamps the rotated rectangle's
+/// axis-aligned bounds; the kernel shades in the wake's own point coordinates.
+pub fn directed_comet(params: CustomParams, dx: f32, dy: f32, w: f32, h: f32) -> CustomParams {
+    params.vec4(8, dx, dy, w, h)
+}
+
+/// Progress 0..1 from ignition through extinction. Thickness and each red/blue offset
+/// are in points. Spark density 0..1 gates a deterministic radial burst.
+@budget(max_heap_allocs: 0)
+pub fn shockwave_params(
+    r: f32, g: f32, b: f32, progress: f32, thickness: f32, chroma_split: f32, spark_density: f32, seed: f32
+) -> CustomParams {
+    CustomParams.zero().vec4(0, r, g, b, progress).vec4(4, thickness, chroma_split, spark_density, seed)
+}
+
+/// Stretch 1 fills the width of the stamp. Core radius in points; 0..6 ghost streaks
+/// in addition to the central glint. Tilt rotates the optical axis about the centre.
+@budget(max_heap_allocs: 0)
+pub fn anamorphic_flare_params(
+    r: f32, g: f32, b: f32, intensity: f32, stretch: f32, core_radius: f32, streak_count: f32, tilt: f32
+) -> CustomParams {
+    CustomParams.zero().vec4(0, r, g, b, intensity).vec4(4, stretch, core_radius, streak_count, tilt)
+}
+
+// A common kernel prologue and one premultiplied linear compositor. Pure light carries
+// no coverage (it can add through a transparent layer); a material has coverage too.
+priv const GFX_MSL: str = "
+inline float2 gfx_axis(float2 p, float a) {
+    float2 v = float2(cos(a), sin(a));
+    return float2(dot(p, v), dot(p, float2(-v.y, v.x)));
+}
+inline float gfx_line(float d, float width) {
+    // Exact pixel overlap of a band, even if its two edges fall in the same pixel.
+    return saturate(d + 0.5f + 0.5f*width) - saturate(d + 0.5f - 0.5f*width);
+}
+inline float gfx_sq(float x) { return x*x; }
+inline void gfx_write(device uchar4 &dst, float3 light, float cover) {
+    if (cover <= 0.0f && max(light.r, max(light.g, light.b)) < 0.0001f) return;
+    float4 d = float4(dst.bgra) / 255.0f;
+    float3 c = bm_to_lin(d.rgb);
+    c = saturate(c*(1.0f-cover) + light);
+    float3 out = bm_to_srgb(c);
+    dst = uchar4(float4(out.bgr, mix(d.a, 1.0f, cover)) * 255.0f + 0.5f);
+}
+"
+
+priv const GFX_BEGIN: str =
+    "(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh || u.params[3] <= 0.0f || u.alpha <= 0.0f) return;
+    uint2 xy = uint2(u.x0, u.y0) + gid;
+    if (xy.x >= u.w || xy.y >= u.h) return;
+    float2 size = float2(u.rw_pt, u.rh_pt)*u.scale;
+    float2 p = float2(xy)+0.5f - float2(u.rx, u.ry)*u.scale - 0.5f*size;
+    if (any(abs(p) > 0.5f*size) || any(size <= 0.0f)) return;
+    float3 tint = clamp(float3(u.params[0], u.params[1], u.params[2]), 0.0f, 4.0f);
+    float gain = min(u.params[3], 8.0f)*saturate(u.alpha);
+    uint index = xy.y*u.stride + xy.x;
+"
+
+priv const ORB_MSL: str = "${GFX_MSL}kernel void orb_pass${GFX_BEGIN}
+    float radius = max(0.5f, min(size.x, size.y)*0.318f);
+    float stretch = exp2(clamp(u.params[4], -1.0f, 1.0f)*0.52f);
+    float2 axes = float2(stretch, 1.0f/stretch)*radius;
+    float2 q = gfx_axis(p, u.params[5])/axes;
+    float rho = length(q);
+    // Convert the implicit ellipse to signed device px by its local gradient.
+    float sd = (rho-1.0f)*max(rho, 0.001f)/max(length(q/axes), 1e-6f);
+    float body = saturate(0.5f-sd);
+    float2 foot = (p/radius - float2(0.10f, 0.96f))/float2(0.79f, 0.15f);
+    float shadow = 0.62f*exp(-dot(foot,foot));
+    float haze = 0.10f*exp(-max(sd, 0.0f)*8.0f/radius);
+    float edge = 1.0f-smoothstep(0.91f, 1.0f, max(abs(p.x)/size.x, abs(p.y)/size.y)*2.0f);
+    float3 light = tint*haze*(1.0f-body)*edge;
+    if (body > 0.0f) {
+        // Surface coordinates rotate with velocity; the studio stays in world space.
+        float3 n = float3(gfx_axis(q, -u.params[5]), sqrt(saturate(1.0f-dot(q,q))));
+        float metal = saturate(u.params[6]);
+        float lambert = saturate(dot(n, float3(-0.48f, -0.72f, 0.50f)));
+        float fresnel = pow(1.0f-n.z, 2.4f)*clamp(u.params[7], 0.0f, 4.0f);
+        float2 caustic = (n.xy - float2(0.24f, 0.57f))*float2(1.65f, 3.1f);
+        float pool = exp(-dot(caustic, caustic))*(1.0f-metal);
+        float3 base = tint*(0.042f + 0.64f*lambert + 0.28f*n.z*n.z + 1.45f*pool);
+        float2 key = gfx_axis(n.xy + float2(0.36f, 0.54f), -0.52f)*float2(3.4f, 7.9f);
+        float spec = exp(-dot(key,key));
+        float strip = exp(-gfx_sq((n.y+0.18f+0.24f*n.x)*13.0f)) * metal;
+        float bounce = exp(-gfx_sq((rho-0.86f)*19.0f))*saturate(n.y+0.24f*n.x);
+        float3 reflection = mix(float3(1.0f), tint, metal*0.77f);
+        base += reflection*(1.8f*spec + 0.42f*strip + 0.34f*bounce);
+        base += (tint + 0.48f)*fresnel*(0.56f + lambert) + tint*spec*0.72f;
+        light += body*base;
+    }
+    float cover = body + (1.0f-body)*shadow*edge;
+    gfx_write(img[index], light*gain, cover*saturate(gain));
+}
+"
+
+pub fn orb_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_ORB, name: "orb", entry: "orb_pass", msl: ORB_MSL }
+}
+
+priv const COMET_MSL: str = "${GFX_MSL}kernel void comet_trail_pass${GFX_BEGIN}
+    if (u.params[10] > 0.0f && u.params[11] > 0.0f) {
+        float2 dir = float2(u.params[8], u.params[9]);
+        p = float2(dot(p, dir), dot(p, float2(-dir.y, dir.x)));
+        size = float2(u.params[10], u.params[11])*u.scale;
+        if (any(abs(p) > 0.5f*size)) return;
+    }
+    float signX = u.params[6] < 0.0f ? -1.0f : 1.0f;
+    float x = 0.40f*size.x - signX*p.x;
+    float age = saturate(x/(0.90f*size.x));
+    float h = min(size.y, size.x*0.52f);
+    float radius = max(0.45f, h*0.087f);
+    float width = radius * pow(max(1.0f-age, 1e-5f), clamp(u.params[4], 0.0f, 4.0f));
+    float d = length(float2(min(x, 0.0f), p.y));
+    float hot = exp(-dot(float2(x,p.y), float2(x,p.y))/gfx_sq(radius));
+    float ign = bm_ign(float2(xy));
+    float fuzz = saturate(u.params[5])*(ign-0.5f);
+    float ribbon = gfx_line(d + fuzz*min(width, 1.0f), 2.0f*width);
+    float fall = exp(-3.5f*age)*(1.0f-smoothstep(0.78f, 1.0f, age));
+    float sheath = exp(-d/max(0.32f, 1.05f*width))*(1.0f+fuzz*0.35f);
+    float filament = exp(-gfx_sq(d/max(0.35f, width*0.36f)));
+    float3 light = tint*(ribbon*0.66f + sheath*0.54f*clamp(u.params[7], 0.0f, 4.0f));
+    light += mix(tint, float3(1.0f), 0.32f)*filament*0.68f + hot*0.84f;
+    float edge = 1.0f - smoothstep(0.80f, 1.0f, max(abs(p.x)/size.x, abs(p.y)/size.y)*2.0f);
+    gfx_write(img[index], gain*light*fall*edge, 0.0f);
+}
+"
+
+pub fn comet_trail_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_COMET_TRAIL, name: "comet_trail", entry: "comet_trail_pass", msl: COMET_MSL }
+}
+
+priv const SHOCK_MSL: str = "${GFX_MSL}
+kernel void shockwave_pass${GFX_BEGIN}
+    float t = saturate(u.params[3]);
+    if (t >= 1.0f || u.params[4] <= 0.0f) return;
+    float scale = u.scale*u.zoom;
+    float extent = 0.5f*min(size.x, size.y);
+    float radius = extent*(0.07f + 0.80f*t);
+    float r = length(p);
+    float d = r-radius;
+    float w = u.params[4]*scale;
+    float shift = u.params[5]*scale;
+    float3 ring = float3(gfx_line(d-shift,w), gfx_line(d,w), gfx_line(d+shift,w));
+    float3 light = ring*(tint+0.24f)*1.32f;
+    light += tint*(0.21f*exp(-abs(d)/max(w*3.2f, 1.0f)) + 0.27f*exp(-7.0f*t-3.0f*r/extent));
+    if (u.params[6] > 0.0f && r > 1.0f) {
+        // Each angular cell has one persistent particle. Motion depends only on progress.
+        float lane = (atan2(p.y,p.x)*0.159154943f + 0.5f)*192.0f;
+        uint id = uint(floor(lane))%192u + as_type<uint>(u.params[7]);
+        float chance = bm_u01(bm_hash32(id));
+        float v = bm_u01(bm_hash32(id ^ 0x949a6535u));
+        float pos = mix(0.18f, 0.82f, bm_u01(bm_hash32(id ^ 0x3165b21du)));
+        float across = (fract(lane)-pos)*0.032724924f*r;
+        float head = radius + (v-0.31f)*extent*(0.08f+0.48f*t);
+        float age = (head-r)/max(1.0f, extent*(0.015f+0.092f*v));
+        float spark = gfx_line(across, (0.38f+v)*scale)*saturate(head-r+0.5f)*gfx_sq(saturate(1.0f-age));
+        light += (tint+0.51f)*spark*saturate((saturate(u.params[6])-chance)*24.0f);
+    }
+    float flash = smoothstep(0.0f, 0.025f, t)*gfx_sq(1.0f-t)*(1.0f+2.5f*t);
+    float edge = 1.0f-smoothstep(0.90f, 1.0f, r/extent);
+    gfx_write(img[index], light*flash*edge*saturate(u.alpha), 0.0f);
+}
+"
+
+pub fn shockwave_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_SHOCKWAVE, name: "shockwave", entry: "shockwave_pass", msl: SHOCK_MSL }
+}
+
+priv const FLARE_MSL: str = "${GFX_MSL}kernel void anamorphic_flare_pass${GFX_BEGIN}
+    float2 q = abs(gfx_axis(p, u.params[7]));
+    float radius = max(0.5f, u.params[5]*u.scale*u.zoom);
+    float x = q.x / (0.5f*size.x*clamp(u.params[4], 0.01f, 4.0f));
+    float y = q.y / radius;
+    float taper = exp(-3.7f*x)*(1.0f-smoothstep(0.72f, 1.0f, x));
+    float line = gfx_line(q.y, 0.31f*radius) + 0.45f*exp(-1.38f*y);
+    float count = clamp(u.params[6], 0.0f, 6.0f);
+    for (int i = 0; i < int(ceil(count)); ++i) {
+        float k = float(i);
+        float offset = (0.73f+0.63f*k)*radius;
+        float v = gfx_line(q.y-offset, 0.14f*radius);
+        line += saturate(count-k)*v*(0.31f/(1.0f+k))*exp(-x*k);
+    }
+    float dist = length(q)/radius;
+    float3 light = tint*(line*taper + 0.38f*exp(-0.51f*dist));
+    float2 star = abs(gfx_axis(p, u.params[7]+0.68f));
+    float glint = gfx_line(min(star.x,star.y), 0.27f*radius)*exp(-0.33f*dist);
+    light += mix(tint, float3(1.0f), 0.85f)*(1.8f*exp(-dist*dist) + glint);
+    float edge = 1.0f-smoothstep(0.81f, 1.0f, max(abs(p.x)/size.x,abs(p.y)/size.y)*2.0f);
+    gfx_write(img[index], gain*light*edge, 0.0f);
+}
+"
+
+pub fn anamorphic_flare_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_ANAMORPHIC_FLARE, name: "anamorphic_flare", entry: "anamorphic_flare_pass", msl: FLARE_MSL }
+}

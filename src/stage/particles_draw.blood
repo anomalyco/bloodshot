@@ -1,0 +1,277 @@
+/// `stage.particles(system, sample.t_ns, ParticleStyle {})` queues a world-space emitter on
+/// the current layer. The host evaluates once per captured sample, not on layout probes or in
+/// the verifier. At each flush the particles draw over the UI, before that pass's ShaderStamps.
+/// Size is diameter in points; the 2.5D camera projects XY, with no depth sort.
+namespace bloodshot
+
+@derive(Copy)
+pub enum ParticleBlend { Normal, Additive }
+
+/// Cpu is the original bit-exact reference. Gpu evaluates the same seeded system in the
+/// vertex shader, using float rather than double for motion and normalized age.
+@derive(Copy)
+pub enum ParticleEvaluation { Cpu, Gpu }
+
+priv const PARTICLE_FORCE_MAX_STOPS: u64 = 16
+priv const PARTICLE_FORCE_STRIDE: u64 = 8
+
+@derive(Copy)
+priv struct ParticleForceField {
+    gravity_x: f32 = 0.0
+    gravity_y: f32 = 0.0
+    wind_x: f32 = 0.0
+    wind_y: f32 = 0.0
+    drag: f32 = 0.0
+    bounce_damping: f32 = 0.0
+    friction: f32 = 0.0
+    friction_random: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct ParticleForcePlane {
+    nx: f32 = 0.0
+    ny: f32 = 0.0
+    d: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct ParticleForceVariation {
+    gravity: f32 = 0.0
+    wind: f32 = 0.0
+    drag: f32 = 0.0
+    bounce: f32 = 0.0
+}
+
+/// A short program of constant fields indexed by *absolute* source ns. A plan with no
+/// intervals selects the original analytic GPU pipeline, including its original hash.
+@repr(C, nopad) @derive(abi.C)
+priv struct ParticleForces {
+    count: u64 = 0
+    sample_ns: u64 = 0
+    starts: [u64; 16] = [0u64; 16]
+    plane: [f32; 4] = [0.0; 4]
+    variation: [f32; 4] = [0.0; 4]
+    fields: [f32; 128] = [0.0; 128]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_set_field(mut f: ParticleForces, i: u64, field: ParticleForceField) {
+    let base = i * PARTICLE_FORCE_STRIDE
+    f.fields[base] = field.gravity_x
+    f.fields[base + 1] = field.gravity_y
+    f.fields[base + 2] = field.wind_x
+    f.fields[base + 3] = field.wind_y
+    f.fields[base + 4] = field.drag
+    f.fields[base + 5] = field.bounce_damping
+    f.fields[base + 6] = field.friction
+    f.fields[base + 7] = field.friction_random
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_set_stop(mut f: ParticleForces, i: u64, start_ns: u64, field: ParticleForceField) {
+    f.starts[i] = start_ns
+    particle_forces_set_field(mut f, i, field)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_field(f: ParticleForces, i: u64) -> ParticleForceField {
+    let base = i * PARTICLE_FORCE_STRIDE
+    ParticleForceField {
+        gravity_x: f.fields[base]
+        gravity_y: f.fields[base + 1]
+        wind_x: f.fields[base + 2]
+        wind_y: f.fields[base + 3]
+        drag: f.fields[base + 4]
+        bounce_damping: f.fields[base + 5]
+        friction: f.fields[base + 6]
+        friction_random: f.fields[base + 7]
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_set_plane(mut f: ParticleForces, p: ParticleForcePlane) {
+    f.plane = [p.nx, p.ny, p.d, 1.0]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_plane(f: ParticleForces) -> Option<ParticleForcePlane> {
+    if f.plane[3] == 0.0 { return .None }
+    .Some(ParticleForcePlane { nx: f.plane[0], ny: f.plane[1], d: f.plane[2] })
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_translate_plane(mut f: ParticleForces, dx: f32, dy: f32) {
+    if f.plane[3] != 0.0 {
+        f.plane[2] += dx * f.plane[0] + dy * f.plane[1]
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_set_variation(mut f: ParticleForces, v: ParticleForceVariation) {
+    f.variation = [v.gravity, v.wind, v.drag, v.bounce]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn particle_forces_variation(f: ParticleForces) -> ParticleForceVariation {
+    ParticleForceVariation {
+        gravity: f.variation[0]
+        wind: f.variation[1]
+        drag: f.variation[2]
+        bounce: f.variation[3]
+    }
+}
+
+priv fn particle_forces_validate(b: ParticleForces) fails { Error } {
+    if b.count > PARTICLE_FORCE_MAX_STOPS {
+        fail err(ErrorKind.Host, "invalid particle force interval count: ${b.count} exceeds $PARTICLE_FORCE_MAX_STOPS")
+    }
+    if b.count == 0 { return }
+    if b.starts[0] != 0 {
+        fail err(ErrorKind.Host, "invalid particle force first stop: expected 0, got ${b.starts[0]}")
+    }
+    for k in 1..b.count {
+        if b.starts[k] <= b.starts[k - 1] {
+            fail err(ErrorKind.Host, "invalid particle force stops: times must strictly increase")
+        }
+    }
+    for j in 0..4 {
+        if !std.f32.is_finite(b.plane[j]) {
+            fail err(ErrorKind.Host, "invalid particle force plane: expected finite coefficients")
+        }
+    }
+    if particle_forces_plane(b) is .Some(p) {
+        let len2 = p.nx * p.nx + p.ny * p.ny
+        if !std.f32.is_finite(len2) || len2 <= 0.0 {
+            fail err(ErrorKind.Host, "invalid particle force plane: degenerate normal")
+        }
+    }
+    for j in 0..4 {
+        let v = b.variation[j]
+        if !std.f32.is_finite(v) || v < 0.0 || v > 1.0 {
+            fail err(ErrorKind.Host, "invalid particle force variation: expected finite value in 0..1")
+        }
+    }
+    for k in 0..b.count {
+        let base = k * PARTICLE_FORCE_STRIDE
+        for j in 0..PARTICLE_FORCE_STRIDE {
+            if !std.f32.is_finite(b.fields[base + j]) {
+                fail err(ErrorKind.Host, "invalid particle force field: expected finite values")
+            }
+        }
+        let drag = particle_forces_field(b, k).drag
+        if drag < 0.0 || drag > 1000.0 {
+            fail err(ErrorKind.Host, "invalid particle force drag: expected value in 0..1000")
+        }
+    }
+}
+
+pub struct ParticleStyle {
+    pub forces: ParticleForces = ParticleForces {}
+    pub blend: ParticleBlend = ParticleBlend.Normal
+    pub evaluation: ParticleEvaluation = ParticleEvaluation.Cpu
+    /// A capsule trailing the current position by `velocity * streak_s` (0..60 seconds).
+    /// Zero duration or zero XY speed draws a round sprite.
+    pub streak_s: f32 = 0.0
+}
+
+/// The per-frame limits include all pre-comps. One candidate costs one 64-byte instance slot.
+pub const PARTICLE_MAX_INSTANCES: u64 = 1_048_576
+pub const PARTICLE_MAX_DRAWS: u64 = 64
+
+pub struct ParticleJob {
+    pub system: ParticleSystem
+    pub t_ns: u64
+    pub style: ParticleStyle
+    /// 0 is the base; pre-comps are 1-based in declaration order.
+    pub layer: u64
+    /// GPU candidate window, or CPU slice after the host compacts dead particles.
+    pub offset: u64 = 0
+    pub count: u64 = 0
+}
+
+pub struct ParticleQueue {
+    pub jobs: Vec<ParticleJob>
+    pub candidates: u64 = 0
+    pub cpu_candidates: u64 = 0
+    pub overflow: bool = false
+    /// World centre, screen centre including shake, zoom. The last three slots pad to float4.
+    pub camera: [f32; 8] = [0.0; 8]
+    /// Lazily allocated only on a rendering Stage; retained across frames and shutter taps.
+    pub instances: buf<ParticleInst>
+    /// Retained scratch for GPU-evaluated jobs on non-Metal canvases; empty on Metal.
+    pub gpu_scratch: buf<ParticleInst>
+}
+
+pub fn ParticleQueue.new() -> ParticleQueue {
+    ParticleQueue {
+        jobs: Vec.with_capacity<ParticleJob>(PARTICLE_MAX_DRAWS)
+        instances: std.buf.filled<ParticleInst>(0, ParticleInst.zero())
+        gpu_scratch: std.buf.filled<ParticleInst>(0, ParticleInst.zero())
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ParticleQueue.clear(mut q: ParticleQueue) {
+    q.jobs.clear()
+    q.candidates = 0
+    q.cpu_candidates = 0
+    q.overflow = false
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn ParticleQueue.active(q: ParticleQueue) -> bool { q.candidates != 0 || q.overflow }
+
+@budget(max_heap_allocs: 0)
+pub fn ParticleQueue.project(mut q: ParticleQueue, p: CameraPose) {
+    if q.candidates == 0 { return }
+    if p.is_identity() {
+        q.camera = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    } else {
+        let center = p.point(p.x, p.y)
+        q.camera = [p.x, p.y, center.x, center.y, p.zoom, 0.0, 0.0, 0.0]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.particles(mut st: Stage, system: ParticleSystem, t_ns: u64, style: ParticleStyle) {
+    let window = system.window(t_ns)
+    let n = window.end - window.first
+    if n == 0 { return }
+    if n > PARTICLE_MAX_INSTANCES - st.particle_queue.candidates || st.particle_queue.jobs.len() >= PARTICLE_MAX_DRAWS {
+        st.particle_queue.overflow = true
+        st.record_dropped(1)
+        return
+    }
+    let tail = if std.f32.is_finite(style.streak_s) && style.streak_s > 0.0 {
+        std.num.min<f32>(style.streak_s, 60.0)
+    } else { 0.0 }
+    let layer = if st.layer_open { st.layers.len() } else { 0u64 }
+    st.particle_queue.candidates += n
+    if style.evaluation is ParticleEvaluation.Cpu { st.particle_queue.cpu_candidates += n }
+    st.particle_queue.jobs.push(ParticleJob {
+        system: system.clone(), t_ns, layer, offset: window.first, count: n, style: ParticleStyle { streak_s: tail, ..style.clone() }
+    })
+}
+
+test "bloodshot.particles: empty draws stay off the canvas; overflow fails verification and begin clears it" {
+    let stage = Stage.new(CompiledTimeline.empty(NS_PER_S))
+    let empty = ParticleSystem {}
+    let one = ParticleSystem { burst: 1 }
+    let style = ParticleStyle {}
+    let before = std.perf.heap_allocs()
+    stage.particles(empty, 0, style)
+    stage.particles(one, NS_PER_S, style)
+    assert !stage.needs_gpu_post()
+    stage.particles(ParticleSystem { burst: PARTICLE_MAX_INSTANCES.to_u32() }, 0, style)
+    assert stage.needs_gpu_post() && stage.dropped == 0
+    stage.particles(one, 0, style)
+    assert stage.dropped == 1 && stage.particle_queue.overflow
+    stage.begin()
+    for i in 0..PARTICLE_MAX_DRAWS { stage.particles(one, i, style) }
+    assert stage.dropped == 0
+    stage.particles(one, 0, style)
+    assert stage.dropped == 1 && stage.particle_queue.overflow
+    stage.begin()
+    assert !stage.needs_gpu_post() && stage.dropped == 0
+    assert std.perf.heap_allocs() == before
+}

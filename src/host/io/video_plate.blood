@@ -1,0 +1,296 @@
+/// Resolve recorded video samples only on the render host. The same external image instances
+/// feed the camera, layer/effect passes, geometry verifier, shutter probe and Metal renderer.
+namespace bloodshot
+
+/// Copy this non-owning reference into a rig. Closing the source invalidates all its plates.
+@budget(max_heap_allocs: 0)
+pub fn VideoSource.plate(source: VideoSource) -> VideoPlate { borrowed_plate(source.handle, 0u32) }
+
+/// Present the whole track upright, including reflections. The raw plate and frame_bgra
+/// always use the encoded orientation, even on the same source in the same frame.
+pub fn VideoSource.oriented_plate(source: VideoSource) -> VideoPlate fails { Error } {
+    if source.orientation >= 8u32 {
+        fail err(
+            ErrorKind.Io,
+            "unsupported video preferredTransform: expected a multiple of 90 degrees with optional reflection and translation"
+        )
+    }
+    borrowed_plate(source.handle, source.orientation)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn borrowed_plate(handle: u64, orientation: u32) -> VideoPlate { VideoPlate { handle, orientation } }
+
+/// `hash_frame_buffers` already covers image slot, geometry, clip, tint and ordering. Fold in
+/// the generation-checked source and the actual picture occupying each slot before dedup.
+priv fn hash_video_samples(seed: FrameHash, videos: [VideoSample]) -> FrameHash needs { Host } fails { Error } {
+    let h = seed
+    for i in 0..videos.len {
+        let v = videos[i]
+        if v.plate.comp != 0u32 {
+            // A child scene is immutable for a render. A change to its source
+            // clock must invalidate the parent even when no decoder advanced.
+            h = wy_step(wy_step(h, 0, v.plate.comp.to_u64()), 0, v.t_ns)
+            continue
+        }
+        if v.plate.exr != 0u32 {
+            h = wy_step(wy_step(h, 1, v.plate.handle), 1, v.t_ns)
+            continue
+        }
+        let ordinal = Host.video_ordinal(v.plate.handle, v.t_ns)
+        if ordinal == 0 {
+            fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to locate video picture at ${v.t_ns} ns"))
+        }
+        // Presentation ordinals fit in 32 bits. Identity keeps the raw picture's hash.
+        h = wy_step(h, v.plate.handle, ordinal | (v.plate.orientation.to_u64() << 32))
+    }
+    h
+}
+
+// Only the drawing target gets a binding. At 4x the window is for measurement only.
+priv fn bind_video_samples(mut window: ui.Window, target_4x: u64, videos: [VideoSample]) needs { Host } fails { Error } {
+    let host = if target_4x == 0 { window.host_handle() } else { 0u64 }
+    for i in 0..videos.len {
+        let v = videos[i]
+        // The host binds the texture natively, so the UI frame planner must be told the slot is
+        // live. Without this a pass drawn through the UI fails its plan with StaleTexture.
+        // Binding an already live slot changes nothing.
+        if host != 0 {
+            if ui.ExternalSlot.new((i + 1).to_u32()) is .Some(slot) { let _ = window.core.gpu.bind_external(slot) }
+        }
+        if v.plate.comp != 0u32 {
+            if host == 0 || Host.canvas_bind_child(v.plate.comp, host, i + 1) == 0 {
+                fail err(ErrorKind.Host, "could not bind precomp ${v.plate.comp} to the parent canvas")
+            }
+            continue
+        }
+        if v.plate.exr != 0u32 {
+            if Host.exr_plate_bind(v.plate.handle, v.t_ns, host, target_4x, i + 1) == 0 {
+                fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to bind EXR plate picture ${v.t_ns}"))
+            }
+            continue
+        }
+        if Host.video_bind(v.plate.handle, v.t_ns, host, target_4x, i + 1, v.plate.orientation) == 0 {
+            fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to bind video picture at ${v.t_ns} ns"))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FootageRig { plate: VideoPlate, inset: bool }
+
+impl Painter for FootageRig {
+    fn draw(rig: FootageRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.video(rig.plate, sample.t_ns, ui.Rect.new(0.0, 0.0, 128.0, 64.0), 1.0)
+            if rig.inset {
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().moved(8.0, 0.0))
+                // An independent hold of picture 1's white bar from the very same decoder.
+                stage.video_clipped(rig.plate, ms(40), ui.Rect.new(0.0, 16.0, 128.0, 64.0), ui.Rect.new(0.0, 16.0, 8.0, 16.0), 1.0, false)
+                let red = ui.Color.from_rgb(0xff0000u32, 1.0)
+                let _ = draw_panel(mut v, "marker", ui.Rect.new(64.0, 32.0, 16.0, 16.0), 0.0, red, red, 0.0, 0.0)
+                stage.layer_end(v)
+            }
+        }
+    }
+}
+
+priv fn footage_scene(plate: VideoPlate, inset: bool) -> Scene<FootageRig> {
+    Scene<FootageRig> {
+        title: "Footage plate"
+        spec: CanvasSpec { width_px: EvenPx(128u32), height_px: EvenPx(64u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        duration_ns: ms(200)
+        rig: FootageRig { plate, inset }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(200) }
+        audio: []
+    }
+}
+
+test "video: the GPU samples two times independently, dedups holds, and sums actual shutter taps" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, ui.WindowHost, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_plate.mp4"
+        numbered_clip(path, Format.Mp4H264, Fps(30u32), 6)?
+        let one = SubSamples(1u8)
+        let two = SubSamples(2u8)
+        let source = VideoSource.open(path)?
+        defer source.close()
+        let scene = footage_scene(source.plate(), true)
+        let spec = scene.spec
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        let lx = PostScratch.new()
+        let prev: Option<FrameHash> = .None
+        let blur = BlurConfig { mode: ShutterMode.Fixed { samples: one }, kernel: ShutterKernel.Box, dither: false }
+        let buf = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut buf, 0, spec.frame_bytes())
+        let frames: [u64; 9] = [0, 1, 2, 11, 10, 4, 9, 2, 0]
+        for i in 0..9 {
+            let f = frames[i]
+            let req = FrameRenderSpec { output: spec, frame: f, n_sub: one, blur }
+            let hit = render_frame_gpu(scene, req, mut sh, mut h, mut lx, mut prev)?
+            assert hit == (i == 1 || i == 4)
+            canvas_read_into(spec, mut out)?
+            assert picture_number(out) == f / 2
+            assert out[(24 * 128 + 12) * 4] >= 245u8 && out[(24 * 128 + 18) * 4] < 40u8
+            let marker: u64 = (40 * 128 + 80) * 4
+            assert out[marker] < 10u8 && out[marker + 2] >= 250u8
+        }
+        // The two taps straddle the first PTS change. Half white in linear light is sRGB 188.
+        let req = FrameRenderSpec { output: spec, frame: 2, n_sub: two, blur }
+        let hit = render_frame_gpu(scene, req, mut sh, mut h, mut lx, mut prev)?
+        assert !hit
+        canvas_read_into(spec, mut out)?
+        let half = out[(8 * 128 + 8) * 4]
+        assert half > 180u8 && half < 195u8
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: double-size Retina stills sample the plate on the drawing target, flat and layered" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, ui.WindowHost, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_retina.mp4"
+        let png = "target/bloodshot_video_retina.png"
+        numbered_clip(path, Format.Mp4H264, Fps(30u32), 6)?
+        let authored = CanvasSpec { width_px: EvenPx(256u32), height_px: EvenPx(128u32), ..CanvasSpec.hd1080p60() }
+        let output = authored.with_size_px(EvenPx(512u32), EvenPx(256u32))
+        let source = VideoSource.open(path)?
+        defer source.close()
+        for i in 0..2 {
+            let scene = footage_scene(source.plate(), i == 1)
+            scene.spec = authored
+            render_still(scene, output, ms(40), png)?
+            let img = decode_image_rgba(png)?
+            std.sys.Fs.remove(png)?
+            assert img.width == 512u32 && img.height == 256u32
+            // Picture 1: a white bar followed by opaque black, above the inset.
+            let white = (32 * 512 + 32) * 4
+            let black = (32 * 512 + 96) * 4
+            assert img.rgba[white] > 245u8 && img.rgba[black] < 10u8 && img.rgba[black + 3] == 255u8
+        }
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: translated quarter-turn and raw plates switch at the same PTS without false dedup" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, ui.WindowHost, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_oriented.mov"
+        numbered_clip(path, Format.MovProRes4444, Fps(30u32), 6)?
+        let data = std.sys.Fs.read(path)?
+        let moov = std.bytes.find(data, 0, data.len(), "moov")
+        let tkhd = std.bytes.find(data, moov, data.len(), "tkhd")
+        // Version-0 QuickTime matrix: (x, y) -> (64 - y, x).
+        assert data[tkhd + 4] == 0u8
+        movie_u32(mut data, tkhd + 44, 0)
+        movie_u32(mut data, tkhd + 48, 65536)
+        movie_u32(mut data, tkhd + 56, 0xffff0000)
+        movie_u32(mut data, tkhd + 60, 0)
+        movie_u32(mut data, tkhd + 68, 64 * 65536)
+        std.sys.Fs.write(path, data)?
+        let one = SubSamples(1u8)
+        let source = VideoSource.open(path)?
+        defer source.close()
+        assert source.info.width == 128u32 && source.info.height == 64u32
+        assert source.info.display_width == 64u32 && source.info.display_height == 128u32
+        let upright = source.oriented_plate()?
+        let scene = footage_scene(source.plate(), false)
+        let spec = scene.spec
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        let lx = PostScratch.new()
+        let prev: Option<FrameHash> = .None
+        let blur = BlurConfig { mode: ShutterMode.Fixed { samples: one }, kernel: ShutterKernel.Box, dither: false }
+        let buf = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut buf, 0, spec.frame_bytes())
+        for i in 0..4 {
+            let turn = i == 1 || i == 2
+            scene.rig.plate = if turn { upright } else { source.plate() }
+            let req = FrameRenderSpec { output: spec, frame: 2, n_sub: one, blur }
+            let hit = render_frame_gpu(scene, req, mut sh, mut h, mut lx, mut prev)?
+            assert hit == (i == 2)
+            canvas_read_into(spec, mut out)?
+            // The first white bar moves from top left to top right. Alpha survives rotation.
+            assert (out[(4 * 128 + 112) * 4] > 245u8) == turn
+            if turn {
+                let a = out[(32 * 128 + 16) * 4 + 3]
+                assert a >= 190u8 && a <= 194u8
+            } else { assert picture_number(out) == 1 }
+        }
+        assert source.frame_bgra(ms(40), mut out)? == 1 && picture_number(out) == 1
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: a sheared track rejects only the oriented plate" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_shear.mov"
+        numbered_clip(path, Format.MovProRes4444, Fps(30u32), 3)?
+        let data = std.sys.Fs.read(path)?
+        let moov = std.bytes.find(data, 0, data.len(), "moov")
+        let tkhd = std.bytes.find(data, moov, data.len(), "tkhd")
+        movie_u32(mut data, tkhd + 56, 32768)
+        std.sys.Fs.write(path, data)?
+        let source = VideoSource.open(path)?
+        defer source.close()
+        assert source.info.display_width == 0u32 && source.info.display_height == 0u32
+        let rejected = try {
+            let _ = source.oriented_plate()?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("preferredTransform")
+        }
+        assert rejected
+        let bytes = source.info.frame_bytes()
+        let buf = std.buf.filled<u8>(bytes, 0u8)
+        let out = std.buf.slice_mut<u8>(mut buf, 0, bytes)
+        assert source.frame_bgra(ms(40), mut out)? == 1 && picture_number(out) == 1
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: VFR plate preserves ProRes alpha and a closed plate cannot sample a reused slot" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, ui.WindowHost, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_plate.mov"
+        numbered_clip(path, Format.MovProRes4444, Fps(60u32), 6)?
+        retime_numbered_mov(path, 6, true)?
+        let expired = VideoSource.open(path)?
+        let stale = footage_scene(expired.plate(), false)
+        expired.close()
+        let source = VideoSource.open(path)?
+        defer source.close()
+        let scene = footage_scene(source.plate(), false)
+        let spec = scene.spec
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        let lx = PostScratch.new()
+        let buf = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut buf, 0, spec.frame_bytes())
+        let boundary: u64 = 4 * 1001 * NS_PER_S / 60000
+        let times = [boundary, boundary - 1, source.info.duration_ns]
+        let expected: [u64; 3] = [3, 2, 5]
+        for i in 0..3 {
+            h.frame(scene, times[i])
+            capture_scene_bgra(scene, spec, times[i], mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+            assert picture_number(out) == expected[i]
+            let p = spec.frame_bytes() - 4
+            assert out[p + 3] >= 190u8 && out[p + 3] <= 194u8
+            assert out[p + 2] >= 155u8 && out[p + 2] <= 165u8
+        }
+        h.frame(stale, 0)
+        let rejected = try {
+            capture_scene_bgra(stale, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("closed video handle")
+        }
+        assert rejected
+        std.sys.Fs.remove(path)?
+    }
+}

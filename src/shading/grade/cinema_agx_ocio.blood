@@ -1,0 +1,139 @@
+/// Exact `f64` inverse of `agx_ocio_forward` (Blender 5.2.2 LTS OCIO `AgX Base Rec.1886`).
+/// Uses the closed-form inverse of the AgX sigmoid, exact 3x3 inset/outset inverses, and a
+/// bounded 1D bisection on the middle channel to undo the monotone hue-restoration blend.
+namespace bloodshot.gpu
+
+@inline
+priv fn ocio_inset_inv() -> Mat3 {
+    Mat3 {
+        c0: RgbF { r: 2.1144811711429803, g: -0.3704994881445313, b: -0.16593439867186965 }
+        c1: RgbF { r: -1.0274010399783795, g: 1.5529190617062902, b: -0.25474243824041853 }
+        c2: RgbF { r: -0.08708013007752073, g: -0.18241957237933917, b: 1.4206768364916116 }
+    }
+}
+
+@inline
+priv fn ocio_outset_inv() -> Mat3 {
+    Mat3 {
+        c0: RgbF { r: 0.5707726167897899, g: 0.1306172412286373, b: 0.08906842399645423 }
+        c1: RgbF { r: 0.37762449229025985, g: 0.8429652275261693, b: 0.18741790350232665 }
+        c2: RgbF { r: 0.05160289091995042, g: 0.0264175312451937, b: 0.7235136725012192 }
+    }
+}
+
+@inline
+priv fn invert_ocio_curve(y: f64) -> f64 {
+    let xp = 0.6060606060606061
+    let yp = 0.4894370895738783
+    let s = if y < yp { -0.5656756066543746 } else { 0.7151982862790444 }
+    let u = (y - yp) / s
+    if !(u > 0.0) { return xp }
+    let u32 = u * std.f64.sqrt(u)
+    if u32 >= 1.0 - 1.0e-15 {
+        return if y < yp { -AGX_OCIO_LOG2_CLAMP } else { AGX_OCIO_LOG2_CLAMP }
+    }
+    let t = u / std.f64.pow(1.0 - u32, 2.0 / 3.0)
+    xp + s * t / 2.4
+}
+
+priv fn invert_ocio_channel(y: f64, slope: f64) -> (f64, bool, bool) {
+    let pivot = AGX_LOG2_PIVOT_NUM / AGX_LOG2_RANGE
+    let s = if y > 0.0 { std.f64.pow(y, 1.0 / AGX_OCIO_GAMMA) } else { 0.0 }
+    let l = invert_ocio_curve(s)
+    let cl = !(y > 0.0)
+    let ch = false
+    if l <= -AGX_OCIO_LOG2_CLAMP {
+        l = -AGX_OCIO_LOG2_CLAMP
+        cl = true
+    } else if l >= AGX_OCIO_LOG2_CLAMP {
+        l = AGX_OCIO_LOG2_CLAMP
+        ch = true
+    }
+    let l0 = if slope != 1.0 { (l - pivot) / slope + pivot } else { l }
+    let raw_exp = l0 * AGX_LOG2_RANGE - AGX_OCIO_LOG2_OFFSET
+    let floor_exp = std.f64.log2(AGX_OCIO_LOG2_FLOOR)
+    if raw_exp <= floor_exp { cl = true }
+    if raw_exp >= 100.0 { ch = true }
+    (std.f64.exp2(cm_clamp(raw_exp, -100.0, 100.0)), cl, ch)
+}
+
+/// Inverts `agx_ocio_forward` for a display-linear Rec.709 `target` and `log_contrast` `slope`.
+/// Because `agx_ocio_ch` is strictly monotone, hue restoration preserves the channel ordering,
+/// minimum, and maximum of the post-curve inset triplet and varies only the middle channel
+/// strictly monotonically with its pre-curve value.
+priv fn agx_ocio_inverse(target: RgbF, slope: f64) -> AgxInv {
+    let y = rgb_clamp01(target)
+    if y.r <= 0.0 && y.g <= 0.0 && y.b <= 0.0 {
+        return AgxInv {
+            linear: RgbF { r: 0.0, g: 0.0, b: 0.0 }
+            in_gamut: true
+            clipped_high: false
+            clipped_low: true
+        }
+    }
+    let sl = if slope == slope { cm_clamp(slope, 0.25, 4.0) } else { 1.0 }
+    let w = mat3_mul(ocio_outset_inv(), y)
+    let yv: [f64; 3] = [w.r, w.g, w.b]
+    let i0: u64 = 0
+    let i1: u64 = 1
+    let i2: u64 = 2
+    if yv[i0] > yv[i1] {
+        let tmp = i0
+        i0 = i1
+        i1 = tmp
+    }
+    if yv[i1] > yv[i2] {
+        let tmp = i1
+        i1 = i2
+        i2 = tmp
+    }
+    if yv[i0] > yv[i1] {
+        let tmp = i0
+        i0 = i1
+        i1 = tmp
+    }
+    let y_mn = yv[i0]
+    let y_md = yv[i1]
+    let y_mx = yv[i2]
+    let lo_inv = invert_ocio_channel(y_mn, sl)
+    let hi_inv = invert_ocio_channel(y_mx, sl)
+    let c_mn = lo_inv.0
+    let c_mx = hi_inv.0
+    let d = y_mx - y_mn
+    let c_md = if d > 1.0e-12 && y_mx > 0.0 && c_mx > c_mn {
+        let target_frac = cm_clamp01((y_md - y_mn) / d)
+        let lo = c_mn
+        let hi = c_mx
+        let inv_cd = 1.0 / (c_mx - c_mn)
+        let inv_yd = 1.0 / d
+        let pre_w = 1.0 - AGX_OCIO_HUE_KEEP
+        for _ in 0..56 {
+            let mid = 0.5 * (lo + hi)
+            let pre_f = (mid - c_mn) * inv_cd
+            let post_f = (agx_ocio_ch(mid, sl) - y_mn) * inv_yd
+            if pre_w * pre_f + AGX_OCIO_HUE_KEEP * post_f < target_frac {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        0.5 * (lo + hi)
+    } else {
+        invert_ocio_channel(y_md, sl).0
+    }
+    let cv: [f64; 3] = [0.0, 0.0, 0.0]
+    cv[i0] = c_mn
+    cv[i1] = c_md
+    cv[i2] = c_mx
+    let raw = mat3_mul(ocio_inset_inv(), RgbF { r: cv[0], g: cv[1], b: cv[2] })
+    let tol = 1.0e-7 * (if c_mx > 1.0 { c_mx } else { 1.0 })
+    let in_gamut = raw.r >= -tol && raw.g >= -tol && raw.b >= -tol
+    let linear = RgbF {
+        r: if raw.r > 0.0 { raw.r } else { 0.0 }
+        g: if raw.g > 0.0 { raw.g } else { 0.0 }
+        b: if raw.b > 0.0 { raw.b } else { 0.0 }
+    }
+    let clipped_low = lo_inv.1 || hi_inv.1 || y.r <= 0.0 || y.g <= 0.0 || y.b <= 0.0
+    let clipped_high = lo_inv.2 || hi_inv.2 || y.r >= 1.0 || y.g >= 1.0 || y.b >= 1.0
+    AgxInv { linear, in_gamut, clipped_high, clipped_low }
+}

@@ -1,0 +1,511 @@
+/// Pure-Blood contour extraction and superellipse/squircle fitting (`measure contour`).
+///
+/// Given an RGB8 image and optional pixel ROI, segments a foreground region (or an enclosed
+/// recessed interior well with `interior: true`) using an explicit luminance threshold or
+/// auto-Otsu against the ROI border median, keeps the largest 4-connected component, fills
+/// interior holes so inner glyphs do not bias the rim, and fits:
+/// - a superellipse `|dx/rx|^n + |dy/ry|^n = 1` over `n in [1.5, 16.0]` via 1D golden-section
+///   search minimizing RMS radial error in pixels, and
+/// - an equivalent circular corner radius `corner_radius_px` via 1D golden-section search on
+///   the exact rounded-rectangle signed distance field.
+namespace bloodshot.measure
+
+priv const MC_EXP_MIN: f64 = 1.5
+priv const MC_EXP_MAX: f64 = 16.0
+priv const MC_INV_PHI: f64 = 0.6180339887498949
+priv const MC_GOLDEN_ITERS: u64 = 40
+priv const MC_CORNER_ITERS: u64 = 32
+priv const MC_MIN_ROI: u32 = 3u32
+
+/// Options controlling `fit_contour`.
+@derive(Copy)
+pub struct ContourOptions {
+    /// Optional pixel ROI `[x0, x1) x [y0, y1)` (defaults to the full image).
+    pub roi: Option<RectI> = .None
+    /// Explicit luminance threshold in `0..255` (defaults to auto-Otsu midpoint).
+    pub threshold: Option<f64> = .None
+    /// Extract an enclosed interior well (excludes regions touching the ROI border;
+    /// dark by default, bright when paired with `invert`).
+    pub interior: bool = false
+    /// Flip foreground/background luminance polarity.
+    pub invert: bool = false
+}
+
+/// Fitted bounding box, superellipse exponent, circular corner radius, and radial errors.
+pub struct ContourFit {
+    pub bbox: RectI
+    pub cx: f64
+    pub cy: f64
+    pub rx: f64
+    pub ry: f64
+    pub exponent: f64
+    pub corner_radius_px: f64
+    pub rms_err_px: f64
+    pub max_err_px: f64
+    pub threshold: f64
+    pub border_luma: f64
+    pub edge_points: u64
+    pub area_px: u64
+}
+
+/// Failure returned by `fit_contour` when the input image or ROI has no fittable contour.
+pub struct ContourError {
+    pub detail: str
+}
+
+@derive(Copy)
+priv struct EdgeSample {
+    adx: f64
+    ady: f64
+    r_obs: f64
+    m_norm: f64
+    q_ratio: f64
+}
+
+priv fn mc_err(detail: str) -> ContourError {
+    ContourError { detail: detail.clone() }
+}
+
+priv fn mc_resolve_roi(img: RgbImage, roi_opt: Option<RectI>) -> RectI fails { ContourError } {
+    let w = img.width
+    let h = img.height
+    let need = w.to_u64() * h.to_u64() * 3
+    if w == 0u32 || h == 0u32 || img.rgb.len() < need {
+        fail mc_err("empty or truncated image")
+    }
+    let r = if roi_opt is .Some(box) {
+        box
+    } else {
+        RectI { x0: 0u32, y0: 0u32, x1: w, y1: h }
+    }
+    if r.x1 <= r.x0 || r.y1 <= r.y0 || r.x1 > w || r.y1 > h {
+        fail mc_err("ROI [${r.x0},${r.y0},${r.x1},${r.y1}] is out of bounds for ${w}x${h} image")
+    }
+    if r.x1 - r.x0 < MC_MIN_ROI || r.y1 - r.y0 < MC_MIN_ROI {
+        fail mc_err("ROI must be at least ${MC_MIN_ROI}x${MC_MIN_ROI} pixels")
+    }
+    r
+}
+
+/// Extracts ROI luminance into a flat `rw * rh` buffer and returns `(luma, hist, min_l, max_l)`.
+priv fn mc_extract_luma(img: RgbImage, roi: RectI) -> (Vec<f64>, [u64; 256], f64, f64) {
+    let rw = (roi.x1 - roi.x0).to_u64()
+    let rh = (roi.y1 - roi.y0).to_u64()
+    let stride = img.width.to_u64()
+    let luma: Vec<f64> = Vec.with_capacity(rw * rh)
+    let hist: [u64; 256] = [0u64; 256]
+    let min_l: f64 = 255.0
+    let max_l: f64 = 0.0
+    for ly in 0..rh {
+        let row_off = (roi.y0.to_u64() + ly) * stride + roi.x0.to_u64()
+        for lx in 0..rw {
+            let p = (row_off + lx) * 3
+            let y = luma_u8(img.rgb[p], img.rgb[p + 1], img.rgb[p + 2])
+            if y < min_l { min_l = y }
+            if y > max_l { max_l = y }
+            let bin = clamp_u8_f64(y).to_u64()
+            hist[bin] += 1
+            luma.push(y)
+        }
+    }
+    (luma, hist, min_l, max_l)
+}
+
+/// Median luminance (0..255) of the 1-pixel perimeter of the ROI.
+priv fn mc_border_median(luma: [f64], rw: u64, rh: u64) -> f64 {
+    let hist: [u64; 256] = [0u64; 256]
+    let count: u64 = 0
+    for x in 0..rw {
+        hist[clamp_u8_f64(luma[x]).to_u64()] += 1
+        hist[clamp_u8_f64(luma[(rh - 1) * rw + x]).to_u64()] += 1
+        count += 2
+    }
+    for y in 1..(rh - 1) {
+        hist[clamp_u8_f64(luma[y * rw]).to_u64()] += 1
+        hist[clamp_u8_f64(luma[y * rw + (rw - 1)]).to_u64()] += 1
+        count += 2
+    }
+    hist_pct(hist, count, 1, 2)
+}
+
+/// Otsu threshold returning the midpoint of the optimal between-class-variance tie plateau.
+priv fn mc_otsu_threshold(hist: [u64; 256], total: u64) -> f64 {
+    let sum_all: f64 = 0.0
+    for i in 0..256u64 {
+        sum_all += i.to_f64() * hist[i].to_f64()
+    }
+    let w0: u64 = 0
+    let sum0: f64 = 0.0
+    let best_var: f64 = -1.0
+    let best_lo: u64 = 0
+    let best_hi: u64 = 0
+    for t in 0..255u64 {
+        w0 += hist[t]
+        if w0 == 0 { continue }
+        let w1 = total - w0
+        if w1 == 0 { break }
+        sum0 += t.to_f64() * hist[t].to_f64()
+        let m0 = sum0 / w0.to_f64()
+        let m1 = (sum_all - sum0) / w1.to_f64()
+        let diff = m0 - m1
+        let var_b = w0.to_f64() * w1.to_f64() * diff * diff
+        if var_b > best_var + 1.0e-9 * std.f64.max(1.0, best_var) {
+            best_var = var_b
+            best_lo = t
+            best_hi = t
+        } else if (var_b - best_var).abs() <= 1.0e-9 * std.f64.max(1.0, best_var) {
+            best_hi = t
+        }
+    }
+    0.5 * (best_lo.to_f64() + best_hi.to_f64()) + 0.5
+}
+
+/// 4-connected BFS from the ROI perimeter marking every pixel where `grid[p] == target_val`.
+priv fn mc_flood_border(grid: [u8], rw: u64, rh: u64, target_val: u8) -> Vec<u8> {
+    let n = rw * rh
+    let seen: Vec<u8> = Vec.filled(n, 0u8)
+    let queue: Vec<u32> = []
+    for x in 0..rw {
+        let top = x
+        let bot = (rh - 1) * rw + x
+        if grid[top] == target_val && seen[top] == 0u8 {
+            seen[top] = 1u8
+            queue.push(top.to_u32())
+        }
+        if grid[bot] == target_val && seen[bot] == 0u8 {
+            seen[bot] = 1u8
+            queue.push(bot.to_u32())
+        }
+    }
+    for y in 1..(rh - 1) {
+        let left = y * rw
+        let right = left + (rw - 1)
+        if grid[left] == target_val && seen[left] == 0u8 {
+            seen[left] = 1u8
+            queue.push(left.to_u32())
+        }
+        if grid[right] == target_val && seen[right] == 0u8 {
+            seen[right] = 1u8
+            queue.push(right.to_u32())
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let idx = queue[head].to_u64()
+        head += 1
+        let x = idx % rw
+        let y = idx / rw
+        if x > 0 && grid[idx - 1] == target_val && seen[idx - 1] == 0u8 {
+            seen[idx - 1] = 1u8
+            queue.push((idx - 1).to_u32())
+        }
+        if x + 1 < rw && grid[idx + 1] == target_val && seen[idx + 1] == 0u8 {
+            seen[idx + 1] = 1u8
+            queue.push((idx + 1).to_u32())
+        }
+        if y > 0 && grid[idx - rw] == target_val && seen[idx - rw] == 0u8 {
+            seen[idx - rw] = 1u8
+            queue.push((idx - rw).to_u32())
+        }
+        if y + 1 < rh && grid[idx + rw] == target_val && seen[idx + rw] == 0u8 {
+            seen[idx + rw] = 1u8
+            queue.push((idx + rw).to_u32())
+        }
+    }
+    seen
+}
+
+/// Retains only the largest 4-connected `1u8` component in `mask`.
+priv fn mc_keep_largest(mut mask: Vec<u8>, rw: u64, rh: u64) -> u64 {
+    let n = rw * rh
+    let label: Vec<u32> = Vec.filled(n, 0u32)
+    let queue: Vec<u32> = []
+    let next_id: u32 = 0u32
+    let best_id: u32 = 0u32
+    let best_len: u64 = 0
+    for start in 0..n {
+        if mask[start] == 0u8 || label[start] != 0u32 { continue }
+        next_id += 1u32
+        queue.clear()
+        label[start] = next_id
+        queue.push(start.to_u32())
+        let head: u64 = 0
+        while head < queue.len() {
+            let idx = queue[head].to_u64()
+            head += 1
+            let x = idx % rw
+            let y = idx / rw
+            if x > 0 && mask[idx - 1] == 1u8 && label[idx - 1] == 0u32 {
+                label[idx - 1] = next_id
+                queue.push((idx - 1).to_u32())
+            }
+            if x + 1 < rw && mask[idx + 1] == 1u8 && label[idx + 1] == 0u32 {
+                label[idx + 1] = next_id
+                queue.push((idx + 1).to_u32())
+            }
+            if y > 0 && mask[idx - rw] == 1u8 && label[idx - rw] == 0u32 {
+                label[idx - rw] = next_id
+                queue.push((idx - rw).to_u32())
+            }
+            if y + 1 < rh && mask[idx + rw] == 1u8 && label[idx + rw] == 0u32 {
+                label[idx + rw] = next_id
+                queue.push((idx + rw).to_u32())
+            }
+        }
+        if queue.len() > best_len {
+            best_len = queue.len()
+            best_id = next_id
+        }
+    }
+    if best_id == 0u32 { return 0 }
+    for i in 0..n {
+        mask[i] = if label[i] == best_id { 1u8 } else { 0u8 }
+    }
+    best_len
+}
+
+@derive(Copy)
+priv struct McSegmentSpec { rw: u64, rh: u64, thr: f64, border_luma: f64 }
+
+@derive(Copy)
+priv struct McEllipseSpec { cx: f64, cy: f64, rx: f64, ry: f64 }
+
+/// Builds the hole-filled exterior background mask (`1u8` = outside the chosen contour).
+priv fn mc_segment_exterior(
+    luma: [f64], seg: McSegmentSpec, opts: ContourOptions,
+) -> Vec<u8> fails { ContourError } {
+    let n = seg.rw * seg.rh
+    let fg_bright = if opts.interior {
+        opts.invert
+    } else {
+        let auto_bright = seg.border_luma <= seg.thr
+        if opts.invert { !auto_bright } else { auto_bright }
+    }
+    let mask: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let is_fg = if fg_bright { luma[i] > seg.thr } else { luma[i] < seg.thr }
+        mask.push(if is_fg { 1u8 } else { 0u8 })
+    }
+    if opts.interior {
+        let touching = mc_flood_border(mask.view_of(), seg.rw, seg.rh, 1u8)
+        for i in 0..n {
+            if touching[i] == 1u8 { mask[i] = 0u8 }
+        }
+    }
+    let kept = mc_keep_largest(mut mask, seg.rw, seg.rh)
+    if kept == 0 || kept == n {
+        fail mc_err("no contour found in ROI")
+    }
+    // Flood-fill background from the ROI border so any interior holes stay inside the contour.
+    mc_flood_border(mask.view_of(), seg.rw, seg.rh, 0u8)
+}
+
+@inline
+priv fn mc_push_edge(mut out: Vec<EdgeSample>, px: f64, py: f64, ell: McEllipseSpec) {
+    let adx = (px - ell.cx).abs()
+    let ady = (py - ell.cy).abs()
+    let r_obs = std.f64.sqrt(adx * adx + ady * ady)
+    if r_obs < 1.0e-9 { return }
+    let a = adx / ell.rx
+    let b = ady / ell.ry
+    let m_norm = if a >= b { a } else { b }
+    let q_ratio = if m_norm > 1.0e-12 { (if a >= b { b } else { a }) / m_norm } else { 0.0 }
+    out.push(EdgeSample { adx, ady, r_obs, m_norm, q_ratio })
+}
+
+/// Collects outer boundary edge midpoints (zero 0.5 px inward bias) in ROI-local coordinates.
+priv fn mc_collect_edges(outer_bg: [u8], rw: u64, rh: u64, ell: McEllipseSpec) -> Vec<EdgeSample> {
+    let out: Vec<EdgeSample> = []
+    for y in 0..rh {
+        let yf = y.to_f64()
+        let row = y * rw
+        for x in 0..rw {
+            let idx = row + x
+            if outer_bg[idx] != 0u8 { continue }
+            let xf = x.to_f64()
+            if x == 0 || outer_bg[idx - 1] != 0u8 {
+                mc_push_edge(mut out, xf, yf + 0.5, ell)
+            }
+            if x + 1 == rw || outer_bg[idx + 1] != 0u8 {
+                mc_push_edge(mut out, xf + 1.0, yf + 0.5, ell)
+            }
+            if y == 0 || outer_bg[idx - rw] != 0u8 {
+                mc_push_edge(mut out, xf + 0.5, yf, ell)
+            }
+            if y + 1 == rh || outer_bg[idx + rw] != 0u8 {
+                mc_push_edge(mut out, xf + 0.5, yf + 1.0, ell)
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates `(sum_sq, max_err)` of radial pixel error for superellipse exponent `exp_n`.
+priv fn mc_superellipse_err(edges: [EdgeSample], exp_n: f64) -> (f64, f64) {
+    let inv_n = 1.0 / exp_n
+    let sum_sq: f64 = 0.0
+    let max_err: f64 = 0.0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let norm_n = e.m_norm * std.f64.pow(1.0 + std.f64.pow(e.q_ratio, exp_n), inv_n)
+        let r_model = e.r_obs / norm_n
+        let d = (e.r_obs - r_model).abs()
+        sum_sq += d * d
+        if d > max_err { max_err = d }
+    }
+    (sum_sq, max_err)
+}
+
+/// 1D golden-section search for the best superellipse exponent `n in [1.5, 16.0]`.
+priv fn mc_fit_exponent(edges: [EdgeSample]) -> (f64, f64, f64) {
+    let a = MC_EXP_MIN
+    let b = MC_EXP_MAX
+    let c = b - MC_INV_PHI * (b - a)
+    let d = a + MC_INV_PHI * (b - a)
+    let fc = mc_superellipse_err(edges, c).0
+    let fd = mc_superellipse_err(edges, d).0
+    for _ in 0..MC_GOLDEN_ITERS {
+        if fc < fd {
+            b = d
+            d = c
+            fd = fc
+            c = b - MC_INV_PHI * (b - a)
+            fc = mc_superellipse_err(edges, c).0
+        } else {
+            a = c
+            c = d
+            fc = fd
+            d = a + MC_INV_PHI * (b - a)
+            fd = mc_superellipse_err(edges, d).0
+        }
+    }
+    let best_n = 0.5 * (a + b)
+    let (sum_sq, max_err) = mc_superellipse_err(edges, best_n)
+    let rms = std.f64.sqrt(sum_sq / edges.len().to_f64())
+    (best_n, rms, max_err)
+}
+
+priv fn mc_round_box_sse(edges: [EdgeSample], rx: f64, ry: f64, rad: f64) -> f64 {
+    let bx = rx - rad
+    let by = ry - rad
+    let sum_sq: f64 = 0.0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let qx = e.adx - bx
+        let qy = e.ady - by
+        let ox = if qx > 0.0 { qx } else { 0.0 }
+        let oy = if qy > 0.0 { qy } else { 0.0 }
+        let qm = if qx >= qy { qx } else { qy }
+        let inside = if qm < 0.0 { qm } else { 0.0 }
+        let sd = std.f64.sqrt(ox * ox + oy * oy) + inside - rad
+        sum_sq += sd * sd
+    }
+    sum_sq
+}
+
+/// 1D golden-section search for the best-fit circular corner radius `r in [0, min(rx, ry)]`.
+priv fn mc_fit_corner_radius(edges: [EdgeSample], rx: f64, ry: f64) -> f64 {
+    let a: f64 = 0.0
+    let b = if rx <= ry { rx } else { ry }
+    let c = b - MC_INV_PHI * (b - a)
+    let d = a + MC_INV_PHI * (b - a)
+    let fc = mc_round_box_sse(edges, rx, ry, c)
+    let fd = mc_round_box_sse(edges, rx, ry, d)
+    for _ in 0..MC_CORNER_ITERS {
+        if fc < fd {
+            b = d
+            d = c
+            fd = fc
+            c = b - MC_INV_PHI * (b - a)
+            fc = mc_round_box_sse(edges, rx, ry, c)
+        } else {
+            a = c
+            c = d
+            fc = fd
+            d = a + MC_INV_PHI * (b - a)
+            fd = mc_round_box_sse(edges, rx, ry, d)
+        }
+    }
+    0.5 * (a + b)
+}
+
+/// Extracts the primary contour inside `img` (or `options.roi`) and fits a superellipse/squircle.
+pub fn fit_contour(img: RgbImage, options: ContourOptions) -> ContourFit fails { ContourError } {
+    let roi = mc_resolve_roi(img, options.roi)?
+    let rw = (roi.x1 - roi.x0).to_u64()
+    let rh = (roi.y1 - roi.y0).to_u64()
+    let (luma, hist, min_l, max_l) = mc_extract_luma(img, roi)
+    let thr = if options.threshold is .Some(t) {
+        if !std.f64.is_finite(t) || t < 0.0 || t > 255.0 {
+            fail mc_err("threshold must be within 0..255")
+        }
+        t
+    } else {
+        if max_l - min_l < 1.0 {
+            fail mc_err("flat image or ROI (no luminance contrast)")
+        }
+        mc_otsu_threshold(hist, rw * rh)
+    }
+    let border_luma = mc_border_median(luma.view_of(), rw, rh)
+    let outer_bg = mc_segment_exterior(luma.view_of(), McSegmentSpec { rw, rh, thr, border_luma }, options)?
+
+    let min_x = rw
+    let min_y = rh
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let area: u64 = 0
+    for y in 0..rh {
+        let row = y * rw
+        for x in 0..rw {
+            if outer_bg[row + x] == 0u8 {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+                area += 1
+            }
+        }
+    }
+    if area == 0 || area == rw * rh {
+        fail mc_err("no contour found in ROI")
+    }
+    let lx0 = min_x.to_f64()
+    let ly0 = min_y.to_f64()
+    let lx1 = (max_x + 1).to_f64()
+    let ly1 = (max_y + 1).to_f64()
+    let lcx = 0.5 * (lx0 + lx1)
+    let lcy = 0.5 * (ly0 + ly1)
+    let rx = 0.5 * (lx1 - lx0)
+    let ry = 0.5 * (ly1 - ly0)
+    if rx < 1.0 || ry < 1.0 {
+        fail mc_err("degenerate contour (too small to fit)")
+    }
+
+    let edges = mc_collect_edges(outer_bg.view_of(), rw, rh, McEllipseSpec { cx: lcx, cy: lcy, rx, ry })
+    if edges.len() < 4 {
+        fail mc_err("degenerate contour (fewer than 4 edge samples)")
+    }
+    let (exponent, rms_err_px, max_err_px) = mc_fit_exponent(edges.view_of())
+    let corner_radius_px = mc_fit_corner_radius(edges.view_of(), rx, ry)
+    let bbox = RectI {
+        x0: roi.x0 + min_x.to_u32(),
+        y0: roi.y0 + min_y.to_u32(),
+        x1: roi.x0 + (max_x + 1).to_u32(),
+        y1: roi.y0 + (max_y + 1).to_u32(),
+    }
+    ContourFit {
+        bbox,
+        cx: roi.x0.to_f64() + lcx,
+        cy: roi.y0.to_f64() + lcy,
+        rx,
+        ry,
+        exponent,
+        corner_radius_px,
+        rms_err_px,
+        max_err_px,
+        threshold: thr,
+        border_luma,
+        edge_points: edges.len(),
+        area_px: area,
+    }
+}

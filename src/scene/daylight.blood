@@ -1,0 +1,207 @@
+/// Turn an outdoor panorama into a dome and one finite solar disk. Integrate
+/// RGBE *before* the half-float upload: even a small midday sun exceeds 65504.
+/// The returned dome has the beam removed. Use both parts of the same reading,
+/// or load an unmodified dome with `Geometry3D.hdr` for ordinary image lighting.
+namespace bloodshot
+
+@derive(Copy)
+pub struct SunDisk3D {
+    /// World direction from the receiver towards the centre of the disk.
+    pub toward: V3
+    pub radius_deg: f32
+    /// RGB irradiance on a surface perpendicular to the beam.
+    pub beam: V3
+}
+
+pub struct Daylight3D {
+    pub dome: Environment3D
+    /// Sky irradiance on a horizontal surface, excluding direct sunlight.
+    pub fill: V3
+    pub sun: Option<SunDisk3D>
+}
+
+pub fn Daylight3D.turned(d: Daylight3D, radians: f32) -> Daylight3D {
+    let result = d
+    result.dome.rotation += radians
+    match d.sun {
+        .Some(disk) => {
+            let v = disk.toward
+            let s = std.f32.sin(radians)
+            let c = std.f32.cos(radians)
+            result.sun = .Some(SunDisk3D { toward: v3(c*v.x+s*v.z,v.y,c*v.z-s*v.x), ..disk })
+        }
+        .None => ()
+    }
+    result
+}
+
+/// A single scale for the shot. A level 18% Lambertian card in open light
+/// gives 0.18 scene-linear luminance. A black sky has no reading.
+pub fn Daylight3D.exposure(d: Daylight3D) -> Option<f32> {
+    let total = match d.sun {
+        .None => d.fill
+        .Some(s) => d.fill.add(s.beam.mul(s.toward.y))
+    }
+    let lux = luma709_f32(total.x,total.y,total.z)*d.dome.strength
+    if lux>0.0 { .Some(std.f32.PI/lux) } else { .None }
+}
+
+/// Pair with `Trace3D { hdri: sky.dome }`. The disk is an emitter, so
+/// shadow rays, reflections and the environment all rotate together.
+pub fn Scene3D.sunlight(mut s: Scene3D, panel: MeshId, sky: Daylight3D) {
+    match sky.sun {
+        .Some(d) => s.directional(panel,d.toward.mul(-1.0),d.radius_deg,d.beam.mul(sky.dome.strength))
+        .None => ()
+    }
+}
+
+// Accumulate in double precision. Across a 16K scan, adding a single
+// dark sky texel to an f32 sum can be a no-op.
+@derive(Copy)
+priv struct Flux {
+    r: f64 = 0.0
+    g: f64 = 0.0
+    b: f64 = 0.0
+}
+
+// RGBE mantissas are bytes; exponent bias 128 plus eight fractional
+// bits. All 255 positive exponents are normal doubles.
+priv fn rgbe_scale(exp: u32) -> f64 {
+    std.f64.from_bits((exp.to_u64()+887u64)<<52u64)
+}
+
+priv fn integrate_rgbe(mut e: Flux, p: u32, weight: f64) {
+    let exp = p>>24u32
+    if exp==0u32 { return }
+    let scale = weight*rgbe_scale(exp)
+    e.r += scale*(p&255u32).to_f64()
+    e.g += scale*((p>>8u32)&255u32).to_f64()
+    e.b += scale*((p>>16u32)&255u32).to_f64()
+}
+
+priv fn measured_rgb(e: Flux) -> V3 { v3(e.r.to_f32(),e.g.to_f32(),e.b.to_f32()) }
+
+@budget(max_heap_allocs: 0)
+priv fn pixel_light(p: u32) -> f64 {
+    if (p>>24u32)==0u32 { return 0.0 }
+    let m = luma709_f64((p&255u32).to_f64(),((p>>8u32)&255u32).to_f64(),((p>>16u32)&255u32).to_f64())
+    m*rgbe_scale(p>>24u32)
+}
+
+priv fn sky_ray(x: u64, y: u64, w: u64, h: u64) -> V3 {
+    let yaw = ((x.to_f64()+0.5)/w.to_f64()-0.5)*std.f64.TAU
+    let theta = (y.to_f64()+0.5)*std.f64.PI/h.to_f64()
+    let side = std.f64.sin(theta)
+    v3((side*std.f64.sin(yaw)).to_f32(),std.f64.cos(theta).to_f32(),(side*std.f64.cos(yaw)).to_f32())
+}
+
+/// Estimate the solar disk of an unclipped daylight capture. Diffuse skies
+/// stay ordinary domes. Ignore the ground when metering. At the longitude
+/// seam (and the zenith) a dot product still finds the *whole* solar image.
+pub fn Geometry3D.daylight(mut g: Geometry3D, data: [u8]) -> Daylight3D fails { Error } {
+    let start = g.maps.len()
+    let id = g.hdr(data)?
+    let offset = start+2
+    let w = g.maps[start].to_u64()
+    let h = g.maps[start+1].to_u64()
+    let top = (h+1)/2
+    let angle = std.f64.PI/h.to_f64()
+    let strip = std.f64.TAU/w.to_f64()
+    let brightest = 0u64
+    let peak = 0.0f64
+    let total = Flux {}
+    for y in 0..top {
+        let hi = std.f64.cos(angle*y.to_f64())
+        let lo = std.num.max<f64>(0.0,std.f64.cos(angle*(y+1).to_f64()))
+        // Integral of cos(theta) * sin(theta) over the texel, including
+        // half a row when an odd-sized image straddles the horizon.
+        let projected = 0.5*strip*(hi*hi-lo*lo)
+        for x in 0..w {
+            let i = y*w+x
+            let p = g.maps[offset+i]
+            integrate_rgbe(mut total,p,projected)
+            let value = pixel_light(p)
+            if value>peak { brightest = i; peak = value }
+        }
+    }
+    let daylight = Daylight3D { dome: Environment3D { image: id }, fill: measured_rgb(total), sun: .None }
+    let mean = luma709_f32(daylight.fill.x,daylight.fill.y,daylight.fill.z).to_f64()/std.f64.PI
+    if peak<=96.0*mean || w<128 || h<64 { return daylight }
+    let centre = sky_ray(brightest%w,brightest/w,w,h)
+    if centre.y<=0.0 { return daylight }
+    let cone = 1.6*std.f64.PI/180.0
+    let cutoff = std.num.max<f64>(16.0*mean,peak/1024.0)
+    let cosine = std.f64.cos(cone).to_f32()
+    let direct = Flux {}
+    let moment = v3(0.0,0.0,0.0)
+    let y0 = brightest/w
+    let rows = (cone/angle).to_u64()+1
+    let from = if y0>rows { y0-rows } else { 0u64 }
+    for y in from..std.num.min<u64>(top,y0+rows+1) {
+        let hi = std.f64.cos(angle*y.to_f64())
+        let lo = std.num.max<f64>(0.0,std.f64.cos(angle*(y+1).to_f64()))
+        let solid = strip*(hi-lo)
+        for x in 0..w {
+            let at = offset+y*w+x
+            let p = g.maps[at]
+            let value = pixel_light(p)
+            if value<cutoff { continue }
+            let v = sky_ray(x,y,w,h)
+            if v.dot(centre)<cosine { continue }
+            moment = moment.add(v.mul((value*solid).to_f32()))
+            integrate_rgbe(mut direct,p,solid)
+            integrate_rgbe(mut total,p,-0.5*solid*(hi+lo))
+            // Partition a new map; no earlier image handle is modified.
+            g.maps[at] = 0u32
+        }
+    }
+    let beam = measured_rgb(direct)
+    let omega = luma709_f32(beam.x,beam.y,beam.z).to_f64()/peak
+    let radius = std.f64.asin(std.f64.sqrt(std.num.min<f64>(1.0,omega/std.f64.PI)))
+    let disk = SunDisk3D {
+        toward: moment.unit()
+        radius_deg: (radius*180.0/std.f64.PI).to_f32()
+        beam
+    }
+    Daylight3D { fill: measured_rgb(total), sun: .Some(disk), ..daylight }
+}
+
+test "bloodshot.3d: daylight conserves a split sun across the longitude seam before half-float upload" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 90 +X 180\n")
+    for y in 0..90 {
+        for x in 0..180 {
+            // 131072 units of radiance, two pixels at opposite ends of a row.
+            let e = if y==22 && (x==0 || x==179) { 146u8 } else { 129u8 }
+            bytes.push_bytes([128u8,128u8,128u8,e])
+        }
+    }
+    let g = Geometry3D {}
+    let original = g.hdr(bytes.view_of())?
+    let sky = g.daylight(bytes.view_of())?
+    assert original.index==1u32 && sky.dome.image.index==2u32
+    let i = 2+22*180
+    assert g.maps[i]!=0u32 && g.maps[16202+i]==0u32 && g.maps[16202+i+179]==0u32
+    let sun = sky.sun ?? fail err(ErrorKind.Io,"missing solar image")
+    let step = std.f64.PI/90.0
+    let omega = 2.0*step*(std.f64.cos(step*22.0)-std.f64.cos(step*23.0))
+    assert std.f32.abs(sun.beam.x-(131072.0*omega).to_f32())<0.0001
+    assert std.f32.abs(sun.toward.x)<0.0001 && sun.toward.z< -0.70
+    assert std.f32.abs(sky.fill.y-3.1404)<0.0001
+    let turn = sky.turned(std.f32.PI*0.5)
+    let side = turn.sun ?? fail err(ErrorKind.Io,"missing turned solar image")
+    assert side.toward.x< -0.70 && std.f32.abs(side.toward.z)<0.0001
+    let scale = sky.exposure() ?? 0.0f32
+    assert scale>0.018 && scale<0.020
+}
+
+test "bloodshot.3d: a diffuse white dome meters a level grey card without inventing a sun" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n")
+    b.push_bytes([128u8,128u8,128u8,129u8,128u8,128u8,128u8,129u8])
+    let bank = Geometry3D {}
+    let sky = bank.daylight(b.view_of())?
+    assert (sky.exposure() ?? 0.0f32)==1.0
+    let cloudy = match sky.sun { .None => true, .Some(_) => false }
+    assert cloudy
+}

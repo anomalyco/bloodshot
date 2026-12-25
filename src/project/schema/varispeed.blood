@@ -1,0 +1,552 @@
+namespace bloodshot
+/// Bounded stereo stems for the project's exact forward video clock.
+///
+/// Handles take joining, mixed-window budgeting,
+/// planning, FFmpeg decoding, decoded-PTS verification, and private stem materialization.
+priv const PROJ_VS_PAD: i64 = 48 * 16 + 2
+priv const PROJ_VS_MAX_STEMS: i64 = 16
+priv const PROJ_VS_MAX_SOURCES: i64 = 8
+priv const PROJ_VS_MAX_STEM_SECONDS: i64 = 120 * 48000
+priv const PROJ_VS_MAX_WORK_SECONDS: i64 = 300 * 48000
+priv const PROJ_VS_MAX_DECODE_SECONDS: i64 = 300 * 48000
+
+priv struct ProjVsWindow {
+    clip: str
+    begin: i64
+    end: i64
+    origin: i64
+    sup_low: i64
+    sup_high: i64
+    segments: Vec<ProjRampSeg>
+    low: i64
+    high: i64
+}
+
+priv struct ProjVsBatch {
+    path: str
+    windows: Vec<ProjVsWindow>
+    stream: ProjRampAudioStream
+    low: i64
+    high: i64
+    seek: i64
+    allowance: i64
+}
+
+priv struct ProjVsSource {
+    path: str
+    windows: Vec<ProjVsWindow>
+}
+
+priv fn proj_vs_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn proj_vs_strip(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end && proj_vs_space(s.byte(start)) { start += 1 }
+    while end > start && proj_vs_space(s.byte(end - 1)) { end -= 1 }
+    if start < end { s[start..end].clone() } else { "" }
+}
+
+priv fn proj_vs_io(kind: std.sys.IoKind, path: str) -> ProjError {
+    if kind is std.sys.IoKind.Exists {
+        return proj_failed("[Errno 17] File exists: '${path}'")
+    }
+    if kind is std.sys.IoKind.NotDir {
+        return proj_failed("[Errno 20] Not a directory: '${path}'")
+    }
+    proj_failed(proj_io_errno_message(kind, path, "${kind.message()}: '${path}'"))
+}
+
+priv fn proj_vs_rmul(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_mul(a, b)? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+}
+
+priv fn proj_vs_samples(rate: Rational) -> Rational fails { ProjError } {
+    try { rat_div(rat_from_i64(PROJ_RF_HZ), rate)? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+}
+
+priv fn proj_vs_keys_eq(a: [ProjRampKey], b: [ProjRampKey]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ka = a[i]
+        let kb = b[i]
+        if ka.at != kb.at || ka.hold != kb.hold || !rat_eq(ka.speed, kb.speed) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn proj_vs_peak(keys: [ProjRampKey]) -> Rational {
+    let peak = keys[0].speed
+    for i in 1..keys.len() {
+        if rat_gt(keys[i].speed, peak) { peak = keys[i].speed }
+    }
+    peak
+}
+
+priv fn proj_vs_windows_clone(windows: [ProjVsWindow]) -> Vec<ProjVsWindow> {
+    let out: Vec<ProjVsWindow> = []
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let segs: Vec<ProjRampSeg> = []
+        for j in 0..w.segments.len() { segs.push(w.segments[j]) }
+        out.push(ProjVsWindow {
+            clip: w.clip.clone(), begin: w.begin, end: w.end, origin: w.origin,
+            sup_low: w.sup_low, sup_high: w.sup_high, segments: segs,
+            low: w.low, high: w.high,
+        })
+    }
+    out
+}
+
+priv fn proj_vs_takes(project: PJson, rate: Rational) -> Vec<Vec<PJson>> fails { ProjError } {
+    let clips = proj_rf_clips(project)
+    let order: Vec<u64> = []
+    for i in 0..clips.len() {
+        let c = clips[i]
+        if pjson_has(c, "ramp") && pjson_truthy(pjson_get(c, "audio") ?? PJson.Null) {
+            order.push(i)
+        }
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let ca = clips[a]
+        let cb = clips[b]
+        let ta = pjson_get_i64(ca, "track") ?? 0
+        let tb = pjson_get_i64(cb, "track") ?? 0
+        if ta < tb { return Ordering.Less }
+        if ta > tb { return Ordering.Greater }
+        let aa = pjson_get_i64(ca, "at") ?? 0
+        let ab = pjson_get_i64(cb, "at") ?? 0
+        if aa < ab { return Ordering.Less }
+        if aa > ab { return Ordering.Greater }
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let takes: Vec<Vec<PJson>> = []
+    let current: Vec<PJson> = []
+    let has_prev = false
+    let prev_track: i64 = 0
+    let prev_src = ""
+    let prev_in: i64 = 0
+    let prev_at: i64 = 0
+    let prev_end: i64 = 0
+    let prev_keys: Vec<ProjRampKey> = []
+    for oi in 0..order.len() {
+        let clip = clips[order[oi]]
+        let duration = pjson_get_i64(clip, "duration") ?? 0
+        let clock = proj_ramp_map(clip, duration, rate, "clip")?
+        let track = pjson_get_i64(clip, "track") ?? 0
+        let src = pjson_get_str(clip, "src") ?? ""
+        let cin = pjson_get_i64(clip, "in") ?? 0
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let key_at = at - clock.offset
+        let same = has_prev && prev_track == track && prev_src == src && prev_in == cin
+            && prev_at == key_at && prev_end == at
+            && proj_vs_keys_eq(prev_keys.view_of(), clock.keys.view_of())
+        if has_prev && !same {
+            takes.push(move current)
+            let fresh: Vec<PJson> = []
+            current = fresh
+        }
+        current.push(pjson_clone(clip))
+        has_prev = true
+        prev_track = track
+        prev_src = src.clone()
+        prev_in = cin
+        prev_at = key_at
+        prev_end = at + duration
+        prev_keys.truncate(0)
+        for ki in 0..clock.keys.len() {
+            let k = clock.keys[ki]
+            prev_keys.push(ProjRampKey { at: k.at, speed: k.speed, hold: k.hold })
+        }
+    }
+    if current.len() > 0 { takes.push(move current) }
+    takes
+}
+
+priv fn proj_vs_plan(project: PJson, media: [ProjMediaMetadata], rate: Rational, start: i64, end: i64)
+    -> Vec<ProjVsBatch> needs { std.sys.Process } fails { ProjError } {
+    let samples = proj_vs_samples(rate)?
+    let sources: Vec<ProjVsSource> = []
+    let count: i64 = 0
+    let total: i64 = 0
+    let work: i64 = 0
+    let takes = proj_vs_takes(project, rate)?
+    for ti in 0..takes.len() {
+        let take = takes[ti]
+        if take.len() == 0 { continue }
+        let first_clip = take[0]
+        let last_clip = take[take.len() - 1]
+        let first = proj_ramp_map(first_clip, pjson_get_i64(first_clip, "duration") ?? 0,
+            rate, "clip")?
+        let last = proj_ramp_map(last_clip, pjson_get_i64(last_clip, "duration") ?? 0,
+            rate, "clip")?
+        let support0 = rat_round(proj_vs_rmul(proj_ramp_at(first, 0)?, samples)?)
+        let support1 = rat_round(proj_vs_rmul(proj_ramp_at(last, last.duration)?, samples)?)
+        for ci in 0..take.len() {
+            let clip = take[ci]
+            let duration = pjson_get_i64(clip, "duration") ?? 0
+            let clock = proj_ramp_map(clip, duration, rate, "clip")?
+            let at = pjson_get_i64(clip, "at") ?? 0
+            let clip_end = at + clock.duration
+            let begin = if start > at { start } else { at }
+            let finish = if end < clip_end { end } else { clip_end }
+            if begin >= finish { continue }
+            let left = rat_round(proj_vs_rmul(rat_from_i64(begin), samples)?)
+            let right = rat_round(proj_vs_rmul(rat_from_i64(finish), samples)?)
+            let lo_raw = rat_floor(proj_vs_rmul(proj_ramp_at(clock, begin - at)?, samples)?)
+                - PROJ_VS_PAD
+            let hi_raw = rat_ceil(proj_vs_rmul(proj_ramp_at(clock, finish - at)?, samples)?)
+                + PROJ_VS_PAD
+            let low = if support0 > lo_raw { support0 } else { lo_raw }
+            let high = if support1 < hi_raw { support1 } else { hi_raw }
+            let src_id = pjson_get_str(clip, "src") ?? ""
+            let mi = proj_media_index(media, src_id) ?? 0
+            let path = media[mi].path.clone()
+            let segs: Vec<ProjRampSeg> = []
+            for si in 0..clock.segments.len() { segs.push(clock.segments[si]) }
+            let window = ProjVsWindow {
+                clip: pjson_get_str(clip, "id") ?? "", begin: left, end: right,
+                origin: at - clock.offset, sup_low: support0, sup_high: support1,
+                segments: move segs, low: low, high: high,
+            }
+            let found: Option<u64> = .None
+            for sj in 0..sources.len() {
+                if sources[sj].path == path { found = .Some(sj); break }
+            }
+            let idx = match found {
+                .Some(sj) => sj,
+                .None => {
+                    sources.push(ProjVsSource { path: path.clone(), windows: [] })
+                    sources.len() - 1
+                }
+            }
+            sources[idx].windows.push(move window)
+            count += 1
+            total += right - left
+            let peak = proj_vs_peak(clock.keys.view_of())
+            let eff = if rat_gt(peak, rat_one()) { peak } else { rat_one() }
+            let added = rat_ceil(proj_vs_rmul(rat_from_i64(right - left), eff)?)
+            work += added
+            if count > PROJ_VS_MAX_STEMS || sources.len().to_i64() > PROJ_VS_MAX_SOURCES {
+                fail proj_failed("varispeed: at most 16 stems from 8 sources per mix window")
+            }
+            if total > PROJ_VS_MAX_STEM_SECONDS || work > PROJ_VS_MAX_WORK_SECONDS {
+                fail proj_failed("varispeed: mix exceeds 120 stem seconds or 300 speed-weighted seconds")
+            }
+        }
+    }
+    let batches: Vec<ProjVsBatch> = []
+    let decoded: i64 = 0
+    for si in 0..sources.len() {
+        let path = sources[si].path.clone()
+        let windows = proj_vs_windows_clone(sources[si].windows.view_of())
+        let stream = proj_ramp_audio_stream(path)?
+        let min_low = windows[0].low
+        let max_high = windows[0].high
+        for wi in 1..windows.len() {
+            if windows[wi].low < min_low { min_low = windows[wi].low }
+            if windows[wi].high > max_high { max_high = windows[wi].high }
+        }
+        let low = if stream.first > min_low { stream.first } else { min_low }
+        let high = if stream.end < max_high { stream.end } else { max_high }
+        let seek = if stream.aac { 0 } else {
+            let q = low.div_floor(PROJ_RF_HZ) - 1
+            if q < 0 { 0 } else { q }
+        }
+        let base = (seek - 4) * PROJ_RF_HZ
+        let floor_first = if stream.first > base { stream.first } else { base }
+        let allowance = high - floor_first + 16384
+        if low < high {
+            decoded += allowance + stream.padding
+            if decoded > PROJ_VS_MAX_DECODE_SECONDS {
+                fail proj_failed("varispeed: combined continuous decode exceeds 300 seconds")
+            }
+        }
+        batches.push(ProjVsBatch {
+            path: path.clone(), windows: move windows, stream: stream,
+            low: low, high: high, seek: seek, allowance: allowance,
+        })
+    }
+    batches
+}
+
+priv fn proj_vs_push_q(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.to_u64())
+}
+
+priv fn proj_vs_plan_bytes(batch: ProjVsBatch, samples: Rational) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    proj_vs_push_q(mut out, batch.low)
+    proj_vs_push_q(mut out, batch.high)
+    proj_vs_push_q(mut out, batch.stream.first)
+    proj_vs_push_q(mut out, batch.stream.end)
+    proj_vs_push_q(mut out, batch.windows.len().to_i64())
+    for i in 0..batch.windows.len() {
+        let w = batch.windows[i]
+        proj_vs_push_q(mut out, w.begin)
+        proj_vs_push_q(mut out, w.end)
+        proj_vs_push_q(mut out, w.origin)
+        proj_vs_push_q(mut out, w.sup_low)
+        proj_vs_push_q(mut out, w.sup_high)
+        proj_vs_push_q(mut out, samples.num)
+        proj_vs_push_q(mut out, samples.den)
+        proj_vs_push_q(mut out, w.segments.len().to_i64())
+        for j in 0..w.segments.len() {
+            let s = w.segments[j]
+            proj_vs_push_q(mut out, s.start)
+            proj_vs_push_q(mut out, s.a)
+            proj_vs_push_q(mut out, s.b)
+            proj_vs_push_q(mut out, s.c)
+            proj_vs_push_q(mut out, s.scale)
+        }
+    }
+    out
+}
+
+priv fn proj_vs_write_new(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { ProjError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, path)
+    }
+    defer std.sys.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, data.view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, path)
+    }
+}
+
+priv fn proj_vs_create_sparse(path: str, size: i64) needs { std.sys.Fs } fails { ProjError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, path)
+    }
+    defer std.sys.close_quiet(move fd)
+    try { std.sys.Fs.truncate(fd, size.to_u64())? } catch {
+        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, path)
+    }
+}
+
+priv fn proj_vs_write_plan(folder: str, batch: ProjVsBatch, samples: Rational)
+    needs { std.sys.Fs } fails { ProjError } {
+    let out = proj_vs_plan_bytes(batch, samples)
+    let path = std.path.join(folder, "plan")
+    proj_vs_write_new(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn proj_vs_word(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn proj_vs_parse_i64(s: str) -> Option<i64> {
+    try { Option.Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn proj_vs_find_sub(s: str, needle: str, from: u64) -> u64 {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 { return from }
+    if m > n { return n }
+    let i = from
+    while i + m <= n {
+        let ok = for j in 0..m {
+            if s.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn proj_vs_find_rate_after(s: str, from: u64) -> Option<i64> {
+    let lit = "rate:48000 nb_samples:"
+    let n = s.len()
+    let m = lit.len()
+    let pos = from
+    let last: Option<i64> = .None
+    while pos < n {
+        let at = proj_vs_find_sub(s, lit, pos)
+        if at >= n { break }
+        let d0 = at + m
+        let d1 = d0
+        while d1 < n && s.byte(d1) >= '0' && s.byte(d1) <= '9' { d1 += 1 }
+        if d1 > d0 && (d1 == n || !proj_vs_word(s.byte(d1))) {
+            if proj_vs_parse_i64(s[d0..d1].clone()) is .Some(v) { last = .Some(v) }
+        }
+        pos = at + 1
+    }
+    last
+}
+
+priv fn proj_vs_parse_info(s: str) -> Option<(i64, i64)> {
+    if !s.starts_with("[ashowinfo@ramp ") { return .None }
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 'p' && i + 4 <= n && s.byte(i + 1) == 't'
+            && s.byte(i + 2) == 's' && s.byte(i + 3) == ':' {
+            let boundary = i == 0 || !proj_vs_word(s.byte(i - 1))
+            if boundary {
+                let p0 = i + 4
+                let p1 = if p0 < n && s.byte(p0) == '-' { p0 + 1 } else { p0 }
+                let p2 = p1
+                while p2 < n && s.byte(p2) >= '0' && s.byte(p2) <= '9' { p2 += 1 }
+                if p2 > p1 && p2 < n && s.byte(p2) == ' ' {
+                    if proj_vs_parse_i64(s[i + 4..p2].clone()) is .Some(pts) {
+                        let c = proj_vs_find_sub(s, "channels:2 ", p2 + 1)
+                        if c < n {
+                            let r = proj_vs_find_rate_after(s, c + 11)
+                            if r is .Some(nn) { return .Some((pts, nn)) }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn proj_vs_check_pts(log_path: str, batch: ProjVsBatch)
+    needs { std.sys.Fs } fails { ProjError } {
+    let data = try { std.sys.Fs.read(log_path)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, log_path)
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let n = text.len()
+    let pos = 0u64
+    let expected: Option<i64> = .None
+    while pos < n {
+        let nl = text.find_byte_in(pos, n, 0x0au8)
+        let end = if nl < n { nl } else { n }
+        let row = text[pos..end]
+        if row.starts_with("[ashowinfo@ramp ") {
+            let parsed = proj_vs_parse_info(row)
+            let .Some(pair) = parsed else {
+                fail proj_failed("varispeed: cannot verify decoded 48 kHz stereo timestamps")
+            }
+            let pts = pair.0
+            let ns = pair.1
+            if expected.is_none() {
+                expected = .Some(if batch.seek != 0 { pts } else { batch.stream.first })
+                if !(batch.stream.first <= pts && pts <= batch.low) {
+                    fail proj_failed("varispeed: decoder missed the start of the source window")
+                }
+            }
+            let exp = expected ?? 0
+            if pts != exp || ns <= 0 {
+                fail proj_failed("varispeed: discontinuous audio at sample ${exp}, got ${pts}")
+            }
+            expected = .Some(exp + ns)
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    if expected.is_none() {
+        fail proj_failed("varispeed: incomplete audio or decoder preroll exceeded its budget")
+    }
+    if (expected ?? 0) < batch.high {
+        fail proj_failed("varispeed: incomplete audio or decoder preroll exceeded its budget")
+    }
+}
+
+priv fn proj_vs_tail(path: str) -> str needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let n = data.len()
+    let start = if n > 1000u64 { n - 1000u64 } else { 0u64 }
+    let shown = data.view_of()[start..n]
+    proj_vs_strip(std.text.from_utf8_lossy(shown))
+}
+
+priv fn proj_vs_decode(folder: str, batch: ProjVsBatch)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-xerror",
+        "-copyts", "-protocol_whitelist", "file", "-vn"])
+    if batch.seek != 0 {
+        proj_rf_push_strs(mut args, ["-ss", "${batch.seek}", "-noaccurate_seek"])
+    }
+    let filters =
+        "asettb=1/${PROJ_RF_HZ},atrim=end_sample=${batch.allowance},ashowinfo@ramp,atrim=start_pts=${batch.low}:end_pts=${batch.high}"
+    proj_rf_push_strs(mut args, ["-i", batch.path.clone(), "-map", "0:a:0", "-af", filters,
+        "-c:a", "pcm_f32le", "-f", "f32le", "-"])
+    let log_path = std.path.join(folder, "decode.log")
+    let errors_path = std.path.join(folder, "decode.err")
+    let worker_args = proj_os_runner_argv(["_project-varispeed"])
+    let (st, rc1, rc2) = proj_os_pipe_run(args.view_of(), worker_args.view_of(),
+        folder, log_path, errors_path, 120_000i32, 30_000i32)
+    if st != 0 {
+        let detail = proj_vs_tail(errors_path)
+        fail proj_failed("varispeed: audio processing failed: ${detail}")
+    }
+    if rc1 == 0 { proj_vs_check_pts(log_path, batch)? }
+    if rc1 != 0 || rc2 != 0 {
+        let detail = if rc2 != 0 { proj_vs_tail(errors_path) } else {
+            proj_vs_tail(log_path)
+        }
+        fail proj_failed("varispeed: audio processing failed: ${detail}")
+    }
+}
+
+priv fn proj_vs_materialize(directory: str, batches: [ProjVsBatch], rate: Rational)
+    -> Map<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let dir_resolved = proj_sv_resolve_abs(directory)?
+    let samples = proj_vs_samples(rate)?
+    let stems = Map.new<str, str>()
+    for i in 0..batches.len() {
+        let batch = batches[i]
+        let folder = std.path.join(dir_resolved, "${i}")
+        try { std.sys.Fs.create_dir_mode(folder, 448u32)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_vs_io(kind, folder)
+        }
+        if batch.low < batch.high {
+            proj_vs_write_plan(folder, batch, samples)?
+            proj_vs_decode(folder, batch)?
+        }
+        for slot in 0..batch.windows.len() {
+            let w = batch.windows[slot]
+            let path = std.path.join(folder, "${slot}.f32")
+            let size = (w.end - w.begin) * 8
+            if batch.low >= batch.high {
+                proj_vs_create_sparse(path, size)?
+            }
+            let st = try { std.sys.Fs.stat(path)? } catch {
+                std.sys.IoError { kind, .. } => fail proj_vs_io(kind, path)
+            }
+            if st.len != size.to_u64() {
+                fail proj_failed("varispeed: incomplete audio stem for ${proj_ops_py_repr(w.clip)}")
+            }
+            stems.insert(w.clip.clone(), path.clone())
+        }
+    }
+    stems
+}
+
+/// Exact `varispeed.prepare`: budget, decode, and verify one stem per ramp-audio clip.
+priv fn proj_vs_prepare(project: PJson, media: [ProjMediaMetadata], rate: Rational, start: i64,
+    end: i64) -> (Map<str, str>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let batches = proj_vs_plan(project, media, rate, start, end)?
+    let dirs: Vec<str> = []
+    if batches.len() == 0 { return (Map.new<str, str>(), dirs) }
+    let directory = proj_runner_temp_dir("bloodshot-varispeed-")?
+    let stems = try {
+        proj_vs_materialize(directory, batches.view_of(), rate)?
+    } catch {
+        ProjError { code, field, message, extra } => {
+            std.sys.Fs.remove_tree(directory) ?? ()
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    dirs.push(directory.clone())
+    (stems, dirs)
+}

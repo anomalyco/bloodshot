@@ -1,0 +1,522 @@
+/// Offline `image` CLI subcommands (`crop`, `grid`, `probe`, `exr2png`, `deflicker`) and shared PNG/EXR
+/// loading, exposure/transfer, and ROI helpers for `src/host/sheet_cli.blood`.
+namespace bloodshot
+
+/// Pixel-space rectangle `[x, x + w) x [y, y + h)`.
+@derive(Copy)
+priv struct ImgRect {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+}
+
+/// Output formatting mode for CLI commands (avoids boolean flag parameters).
+@derive(Copy)
+priv enum CliOutFmt {
+    Text
+    Json
+}
+
+priv fn img_usage_text() -> str {
+    let s: str = "Usage: image <command> [options]\n\n"
+    s.push("Commands:\n")
+    s.push("  crop <in> --rect x,y,w,h [--ev 0.0] [--transfer agx|srgb|linear] --out <out.png>\n")
+    s.push("  grid <in> [--step 100] [--major 500] [--ev 0.0] [--transfer agx|srgb|linear] --out <out.png>\n")
+    s.push("  probe <in> [--rect x,y,w,h] [--json]\n")
+    s.push("  exr2png <in.exr> [--ev 0.0] [--transfer agx|srgb|linear] --out <out.png>\n")
+    s.push("  deflicker --in DIR --out DIR [--rect x,y,w,h] [--feather PX] [--radius N] [--sigma PX]\n")
+    s.push("            [--strength F] [--blend F] [--max-gain F] [--cuts f1,f2,...] [--json]\n\n")
+    s.push("Notes:\n")
+    s.push("  - crop, grid, and probe accept PNG/JPEG and linear OpenEXR (.exr) inputs.\n")
+    s.push("  - --ev applies 2^ev linear exposure before --transfer (default agx for EXR).\n")
+    s.push("  - For PNG/JPEG with --ev 0.0, exact display RGB8 bytes are preserved.\n")
+    s
+}
+
+priv fn img_is_exr(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".exr")
+}
+
+priv fn img_is_image(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".png") || low.ends_with(".exr") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+}
+
+priv fn img_is_video(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v")
+        || low.ends_with(".mkv") || low.ends_with(".webm")
+}
+
+priv fn img_basename(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { last = i + 1 }
+    }
+    path[last..path.len()].clone()
+}
+
+priv fn img_parse_transfer(raw: str) -> bloodshot.measure.ExrMode fails { Error } {
+    let low = std.text.ascii_lower_str(raw.trim().clone())
+    if low == "agx" { return bloodshot.measure.ExrMode.Agx }
+    if low == "srgb" { return bloodshot.measure.ExrMode.Srgb }
+    if low == "linear" { return bloodshot.measure.ExrMode.Linear }
+    fail err(ErrorKind.Cli, "unknown --transfer '$raw' (expected agx, srgb, or linear)")
+}
+
+priv fn img_parse_rect(raw: str, flag: str) -> ImgRect fails { Error } {
+    let parts = split_byte(raw, ',')
+    if parts.len() != 4 {
+        fail err(ErrorKind.Cli, "$flag expects x,y,w,h, got '$raw'")
+    }
+    let x = parse_u32(parts[0], "$flag x")?
+    let y = parse_u32(parts[1], "$flag y")?
+    let w = parse_u32(parts[2], "$flag w")?
+    let h = parse_u32(parts[3], "$flag h")?
+    if w == 0u32 || h == 0u32 {
+        fail err(ErrorKind.Cli, "$flag width and height must be > 0, got '$raw'")
+    }
+    ImgRect { x, y, w, h }
+}
+
+priv fn img_check_rect(r: ImgRect, iw: u32, ih: u32, label: str) fails { Error } {
+    let x1 = r.x.to_u64() + r.w.to_u64()
+    let y1 = r.y.to_u64() + r.h.to_u64()
+    if x1 > iw.to_u64() || y1 > ih.to_u64() {
+        fail err(ErrorKind.Cli, "rect ${r.x},${r.y},${r.w},${r.h} exceeds ${iw}x${ih} in '$label'")
+    }
+}
+
+priv fn img_ensure_parent(path: str) needs { std.sys.Fs } fails { Error } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => return }
+    if parent.len() == 0 || parent == "." { return }
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot create output directory '$parent'")
+    }
+}
+
+@inline
+priv fn img_srgb_to_lin(c: u8) -> f64 {
+    let u = c.to_f64() / 255.0
+    if u <= 0.04045 { u / 12.92 } else { std.f64.pow((u + 0.055) / 1.055, 2.4) }
+}
+
+priv fn img_develop_exr(dec: DecodedExr, ev: f64, mode: bloodshot.measure.ExrMode) -> bloodshot.measure.RgbImage {
+    let gain = if ev == 0.0 { 1.0 } else { std.f64.pow(2.0, ev) }
+    let n = dec.width.to_u64().wrapping_mul(dec.height.to_u64())
+    let rgba: Vec<f32> = Vec.filled(n.wrapping_mul(4), 0.0f32)
+    for i in 0..n {
+        let o = i.wrapping_mul(4)
+        for c in 0..3u64 {
+            let v = dec.rgba[o + c]
+            rgba[o + c] = if std.f32.is_finite(v) && v > 0.0f32 { (v.to_f64() * gain).to_f32() } else { 0.0f32 }
+        }
+        rgba[o + 3] = dec.rgba[o + 3]
+    }
+    let exr = bloodshot.measure.ExrImage { width: dec.width, height: dec.height, rgba: move rgba }
+    bloodshot.measure.exr_to_rgb(exr, mode)
+}
+
+priv fn img_load_display(path: str, ev: f64, mode: bloodshot.measure.ExrMode) -> bloodshot.measure.RgbImage
+    needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    if img_is_exr(path) {
+        let dec = decode_exr_rgba(path)?
+        return img_develop_exr(dec, ev, mode)
+    }
+    let src = load_rgb_image(path)?
+    if ev == 0.0 { return src }
+    let gain = std.f64.pow(2.0, ev)
+    let n = src.width.to_u64().wrapping_mul(src.height.to_u64())
+    let rgba: Vec<f32> = Vec.filled(n.wrapping_mul(4), 1.0f32)
+    for i in 0..n {
+        let so = i.wrapping_mul(3)
+        let doff = i.wrapping_mul(4)
+        rgba[doff] = (img_srgb_to_lin(src.rgb[so]) * gain).to_f32()
+        rgba[doff + 1] = (img_srgb_to_lin(src.rgb[so + 1]) * gain).to_f32()
+        rgba[doff + 2] = (img_srgb_to_lin(src.rgb[so + 2]) * gain).to_f32()
+    }
+    let exr = bloodshot.measure.ExrImage { width: src.width, height: src.height, rgba: move rgba }
+    bloodshot.measure.exr_to_rgb(exr, mode)
+}
+
+priv fn img_crop_rgb(img: bloodshot.measure.RgbImage, r: ImgRect) -> bloodshot.measure.RgbImage {
+    let cw = r.w.to_u64()
+    let ch = r.h.to_u64()
+    let sw = img.width.to_u64()
+    let out: Vec<u8> = Vec.filled(cw.wrapping_mul(ch).wrapping_mul(3), 0u8)
+    for y in 0..ch {
+        let srow = (r.y.to_u64() + y).wrapping_mul(sw)
+        let drow = y.wrapping_mul(cw)
+        for x in 0..cw {
+            let so = srow.wrapping_add(r.x.to_u64() + x).wrapping_mul(3)
+            let doff = drow.wrapping_add(x).wrapping_mul(3)
+            out[doff] = img.rgb[so]
+            out[doff + 1] = img.rgb[so + 1]
+            out[doff + 2] = img.rgb[so + 2]
+        }
+    }
+    bloodshot.measure.RgbImage { width: r.w, height: r.h, rgb: move out }
+}
+
+/// 8-bit RGB color with integer alpha `0..=255` for `img_blend_px`.
+@derive(Copy)
+priv struct ImgRgba {
+    r: u8
+    g: u8
+    b: u8
+    a: u32
+}
+
+/// Anchor, integer scale, and RGB text color for `img_draw_tag`.
+@derive(Copy)
+priv struct ImgTagStyle {
+    x0: i64
+    y0: i64
+    sc: i64
+    r: u8
+    g: u8
+    b: u8
+}
+
+@inline
+priv fn img_blend_px(mut img: bloodshot.measure.RgbImage, x: u32, y: u32, c: ImgRgba) {
+    if x >= img.width || y >= img.height { return }
+    let o = y.to_u64().wrapping_mul(img.width.to_u64()).wrapping_add(x.to_u64()).wrapping_mul(3)
+    let ia = 255u32 - c.a
+    img.rgb[o] = ((img.rgb[o].to_u32() * ia + c.r.to_u32() * c.a + 127u32) / 255u32).to_u8()
+    img.rgb[o + 1] = ((img.rgb[o + 1].to_u32() * ia + c.g.to_u32() * c.a + 127u32) / 255u32).to_u8()
+    img.rgb[o + 2] = ((img.rgb[o + 2].to_u32() * ia + c.b.to_u32() * c.a + 127u32) / 255u32).to_u8()
+}
+
+priv fn img_draw_tag(mut img: bloodshot.measure.RgbImage, text: str, tag: ImgTagStyle) {
+    let tw = text.len().to_i64() * 6 * tag.sc
+    let th = 7 * tag.sc
+    let pad = 2 * tag.sc
+    let iw = img.width.to_i64()
+    let ih = img.height.to_i64()
+    let bx_raw = if tag.x0 + tw + pad * 2 > iw { iw - tw - pad * 2 } else { tag.x0 }
+    let by_raw = if tag.y0 + th + pad * 2 > ih { ih - th - pad * 2 } else { tag.y0 }
+    let bx = if bx_raw < 0 { 0 } else { bx_raw }
+    let by = if by_raw < 0 { 0 } else { by_raw }
+    bloodshot.measure.fill_rect(mut img, bx, by, tw + pad * 2, th + pad * 2, 12u8, 12u8, 18u8)
+    bloodshot.measure.draw_text(mut img, bx + pad, by + pad, tag.sc, text, tag.r, tag.g, tag.b)
+}
+
+/// Renders a 1:1 pixel-coordinate ruler grid (same dimensions as `src`) with minor ticks every
+/// `step` px and highlighted major ticks every `major` px.
+priv fn img_render_grid(src: bloodshot.measure.RgbImage, step: u32, major: u32) -> bloodshot.measure.RgbImage {
+    let out = bloodshot.measure.RgbImage { width: src.width, height: src.height, rgb: src.rgb.clone() }
+    if src.width == 0u32 || src.height == 0u32 { return out }
+    let w = src.width
+    let h = src.height
+    let sc: i64 = if w >= 900u32 || h >= 900u32 { 2 } else { 1 }
+    let label_minor = step.to_i64() >= 28 * sc
+
+    let minor_col = ImgRgba { r: 220u8, g: 235u8, b: 255u8, a: 64u32 }
+    let major_col = ImgRgba { r: 255u8, g: 220u8, b: 96u8, a: 145u32 }
+
+    // Minor lines first so major lines and badges sit cleanly on top.
+    let x = step
+    while x < w {
+        if major == 0u32 || (x % major) != 0u32 {
+            for y in 0..h { img_blend_px(mut out, x, y, minor_col) }
+        }
+        if x > w - step { break }
+        x += step
+    }
+    let y = step
+    while y < h {
+        if major == 0u32 || (y % major) != 0u32 {
+            for px in 0..w { img_blend_px(mut out, px, y, minor_col) }
+        }
+        if y > h - step { break }
+        y += step
+    }
+
+    // Major lines.
+    if major > 0u32 {
+        let mx = major
+        while mx < w {
+            for py in 0..h { img_blend_px(mut out, mx, py, major_col) }
+            if mx > w - major { break }
+            mx += major
+        }
+        let my = major
+        while my < h {
+            for px in 0..w { img_blend_px(mut out, px, my, major_col) }
+            if my > h - major { break }
+            my += major
+        }
+    }
+
+    // Tick labels along top and left edges.
+    if label_minor {
+        let lx = step
+        while lx < w {
+            if major == 0u32 || (lx % major) != 0u32 {
+                img_draw_tag(mut out, "$lx", ImgTagStyle { x0: lx.to_i64() + 2, y0: 2, sc, r: 205u8, g: 220u8, b: 240u8 })
+            }
+            if lx > w - step { break }
+            lx += step
+        }
+        let ly = step
+        while ly < h {
+            if major == 0u32 || (ly % major) != 0u32 {
+                img_draw_tag(mut out, "$ly", ImgTagStyle { x0: 2, y0: ly.to_i64() + 2, sc, r: 205u8, g: 220u8, b: 240u8 })
+            }
+            if ly > h - step { break }
+            ly += step
+        }
+    }
+    if major > 0u32 {
+        let lx = major
+        while lx < w {
+            img_draw_tag(mut out, "$lx", ImgTagStyle { x0: lx.to_i64() + 2, y0: 2, sc, r: 255u8, g: 230u8, b: 120u8 })
+            if lx > w - major { break }
+            lx += major
+        }
+        let ly = major
+        while ly < h {
+            img_draw_tag(mut out, "$ly", ImgTagStyle { x0: 2, y0: ly.to_i64() + 2, sc, r: 255u8, g: 230u8, b: 120u8 })
+            if ly > h - major { break }
+            ly += major
+        }
+    }
+    img_draw_tag(mut out, "0,0", ImgTagStyle { x0: 2, y0: 2, sc, r: 130u8, g: 240u8, b: 255u8 })
+    let dims = "${w}x${h}"
+    img_draw_tag(mut out, dims, ImgTagStyle { x0: w.to_i64(), y0: h.to_i64(), sc, r: 130u8, g: 240u8, b: 255u8 })
+    out
+}
+
+priv fn img_run_crop(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    let in_path: str = ""
+    let out_path: str = ""
+    let rect_opt: Option<ImgRect> = .None
+    let ev = 0.0
+    let mode = bloodshot.measure.ExrMode.Agx
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { measure_stdout(img_usage_text())?; return 0u8 }
+        else if a == "--rect" { rect_opt = .Some(img_parse_rect(need_arg(args, mut i, a)?, "--rect")?) }
+        else if a == "--out" { out_path = need_arg(args, mut i, a)? }
+        else if a == "--ev" { ev = parse_f(need_arg(args, mut i, a)?, "--ev")? }
+        else if a == "--transfer" { mode = img_parse_transfer(need_arg(args, mut i, a)?)? }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image crop: unknown option '$a'") }
+        else if in_path.len() == 0 { in_path = a.clone() }
+        else { fail err(ErrorKind.Cli, "image crop: unexpected argument '$a'") }
+        i += 1
+    }
+    if in_path.len() == 0 { fail err(ErrorKind.Cli, "image crop: missing <in> path") }
+    if out_path.len() == 0 { fail err(ErrorKind.Cli, "image crop: missing --out <out.png>") }
+    let .Some(rect) = rect_opt else { fail err(ErrorKind.Cli, "image crop: missing --rect x,y,w,h") }
+    let src = img_load_display(in_path, ev, mode)?
+    img_check_rect(rect, src.width, src.height, in_path)?
+    let cropped = img_crop_rgb(src, rect)
+    img_ensure_parent(out_path)?
+    save_rgb_png(out_path, cropped)?
+    0u8
+}
+
+priv fn img_run_grid(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    let in_path: str = ""
+    let out_path: str = ""
+    let step: u32 = 100u32
+    let major: u32 = 500u32
+    let ev = 0.0
+    let mode = bloodshot.measure.ExrMode.Agx
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { measure_stdout(img_usage_text())?; return 0u8 }
+        else if a == "--step" { step = parse_u32(need_arg(args, mut i, a)?, "--step")? }
+        else if a == "--major" { major = parse_u32(need_arg(args, mut i, a)?, "--major")? }
+        else if a == "--out" { out_path = need_arg(args, mut i, a)? }
+        else if a == "--ev" { ev = parse_f(need_arg(args, mut i, a)?, "--ev")? }
+        else if a == "--transfer" { mode = img_parse_transfer(need_arg(args, mut i, a)?)? }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image grid: unknown option '$a'") }
+        else if in_path.len() == 0 { in_path = a.clone() }
+        else { fail err(ErrorKind.Cli, "image grid: unexpected argument '$a'") }
+        i += 1
+    }
+    if in_path.len() == 0 { fail err(ErrorKind.Cli, "image grid: missing <in> path") }
+    if out_path.len() == 0 { fail err(ErrorKind.Cli, "image grid: missing --out <out.png>") }
+    if step == 0u32 { fail err(ErrorKind.Cli, "image grid: --step must be > 0") }
+    let src = img_load_display(in_path, ev, mode)?
+    let gridded = img_render_grid(src, step, major)
+    img_ensure_parent(out_path)?
+    save_rgb_png(out_path, gridded)?
+    0u8
+}
+
+priv fn img_run_probe(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    let in_path: str = ""
+    let rect_opt: Option<ImgRect> = .None
+    let fmt = CliOutFmt.Text
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { measure_stdout(img_usage_text())?; return 0u8 }
+        else if a == "--rect" { rect_opt = .Some(img_parse_rect(need_arg(args, mut i, a)?, "--rect")?) }
+        else if a == "--json" { fmt = .Json }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image probe: unknown option '$a'") }
+        else if in_path.len() == 0 { in_path = a.clone() }
+        else { fail err(ErrorKind.Cli, "image probe: unexpected argument '$a'") }
+        i += 1
+    }
+    if in_path.len() == 0 { fail err(ErrorKind.Cli, "image probe: missing <in> path") }
+    let rep = if img_is_exr(in_path) {
+        let dec = decode_exr_rgba(in_path)?
+        let rect = match rect_opt { .Some(r) => r, .None => ImgRect { x: 0u32, y: 0u32, w: dec.width, h: dec.height } }
+        img_check_rect(rect, dec.width, dec.height, in_path)?
+        img_probe_exr(in_path, dec, rect)
+    } else {
+        let src = load_rgb_image(in_path)?
+        let rect = match rect_opt { .Some(r) => r, .None => ImgRect { x: 0u32, y: 0u32, w: src.width, h: src.height } }
+        img_check_rect(rect, src.width, src.height, in_path)?
+        img_probe_rgb8(in_path, src, rect)
+    }
+    match fmt {
+        .Json => measure_stdout(img_probe_json(rep))?
+        .Text => measure_stdout(img_probe_text(rep))?
+    }
+    0u8
+}
+
+priv fn img_run_exr2png(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    let in_path: str = ""
+    let out_path: str = ""
+    let ev = 0.0
+    let mode = bloodshot.measure.ExrMode.Agx
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { measure_stdout(img_usage_text())?; return 0u8 }
+        else if a == "--out" { out_path = need_arg(args, mut i, a)? }
+        else if a == "--ev" { ev = parse_f(need_arg(args, mut i, a)?, "--ev")? }
+        else if a == "--transfer" { mode = img_parse_transfer(need_arg(args, mut i, a)?)? }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image exr2png: unknown option '$a'") }
+        else if in_path.len() == 0 { in_path = a.clone() }
+        else { fail err(ErrorKind.Cli, "image exr2png: unexpected argument '$a'") }
+        i += 1
+    }
+    if in_path.len() == 0 { fail err(ErrorKind.Cli, "image exr2png: missing <in.exr> path") }
+    if out_path.len() == 0 { fail err(ErrorKind.Cli, "image exr2png: missing --out <out.png>") }
+    let dec = decode_exr_rgba(in_path)?
+    let rgb = img_develop_exr(dec, ev, mode)
+    img_ensure_parent(out_path)?
+    save_rgb_png(out_path, rgb)?
+    0u8
+}
+
+priv fn run_image_subcommand(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    if start >= args.len() {
+        fail err(ErrorKind.Cli, "image: expected subcommand (crop, grid, probe, exr2png, deflicker)")
+    }
+    let sub = args[start]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        measure_stdout(img_usage_text())?
+        return 0u8
+    }
+    if sub == "crop" { return img_run_crop(args, start + 1)? }
+    if sub == "grid" { return img_run_grid(args, start + 1)? }
+    if sub == "probe" { return img_run_probe(args, start + 1)? }
+    if sub == "exr2png" { return img_run_exr2png(args, start + 1)? }
+    if sub == "deflicker" { return img_run_deflicker(args, start + 1)? }
+    fail err(ErrorKind.Cli, "image: unknown subcommand '$sub' (expected crop, grid, probe, exr2png, deflicker)")
+}
+
+test "image.cli: crop, grid, and probe exact percentiles on gradient PNG and EXR NaN/Inf" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("img-cli")
+        let root = "target/image-cli-test-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 101x2 grayscale gradient: x = 0..=100 -> exact p10=10, p50=50, p90=90, p99=99.
+        let grad_rgb: Vec<u8> = Vec.filled(101 * 2 * 3, 0u8)
+        for y in 0..2u64 {
+            for x in 0..101u64 {
+                let o = (y * 101 + x) * 3
+                let v = x.to_u8()
+                grad_rgb[o] = v; grad_rgb[o + 1] = v; grad_rgb[o + 2] = v
+            }
+        }
+        let grad_path = std.path.join(root, "grad.png")
+        save_rgb_png(grad_path, bloodshot.measure.RgbImage { width: 101u32, height: 2u32, rgb: move grad_rgb })?
+
+        // Probe full 101x2 row 0 (101 pixels: 0..=100).
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_p = run_image_subcommand(["probe", grad_path.clone(), "--rect", "0,0,101,1", "--json"], 0)?
+        assert rc_p == 0u8
+        let out_p = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let parsed = std.json.decode<std.json.Value>(out_p)?
+        assert parsed is std.json.Value.Object { .. }
+        let loaded_grad = load_rgb_image(grad_path)?
+        let rep = img_probe_rgb8(grad_path, loaded_grad, ImgRect { x: 0u32, y: 0u32, w: 101u32, h: 1u32 })
+        assert rep.r.min == 0.0 && rep.r.max == 100.0 && (rep.r.mean - 50.0).abs() < 1.0e-9
+        assert (rep.r.p10 - 10.0).abs() < 1.0e-9
+        assert (rep.r.p50 - 50.0).abs() < 1.0e-9
+        assert (rep.r.p90 - 90.0).abs() < 1.0e-9
+        assert (rep.r.p99 - 99.0).abs() < 1.0e-9
+        assert (rep.luma.p50 - 50.0).abs() < 1.0e-4
+        assert rep.hue.dominant == "neutral"
+
+        // Crop [10, 0, 20, 2] -> exact 20x2 with first pixel 10 and last pixel 29.
+        let crop_path = std.path.join(root, "crop.png")
+        let rc_c = run_image_subcommand(["crop", grad_path.clone(), "--rect", "10,0,20,2", "--out", crop_path.clone()], 0)?
+        assert rc_c == 0u8
+        let cropped = load_rgb_image(crop_path)?
+        assert cropped.width == 20u32 && cropped.height == 2u32
+        assert cropped.rgb[0] == 10u8 && cropped.rgb[19 * 3] == 29u8
+
+        // Grid preserves exact dimensions and draws visible minor/major lines on a flat dark plate.
+        let flat_path = std.path.join(root, "flat.png")
+        let grid_path = std.path.join(root, "grid.png")
+        save_rgb_png(flat_path, bloodshot.measure.RgbImage.filled(120u32, 80u32, 20u8, 20u8, 20u8))?
+        let rc_g = run_image_subcommand(["grid", flat_path, "--step", "30", "--major", "60", "--out", grid_path.clone()], 0)?
+        assert rc_g == 0u8
+        let gridded = load_rgb_image(grid_path)?
+        assert gridded.width == 120u32 && gridded.height == 80u32
+        let mid_minor = (45u64 * 120 + 30) * 3
+        let mid_major = (45u64 * 120 + 60) * 3
+        let mid_plain = (45u64 * 120 + 45) * 3
+        assert gridded.rgb[mid_plain] == 20u8
+        assert gridded.rgb[mid_minor] > 40u8
+        assert gridded.rgb[mid_major] > gridded.rgb[mid_minor]
+
+        // Dominant hue on pure red patch.
+        let red = bloodshot.measure.RgbImage.filled(4u32, 4u32, 220u8, 20u8, 20u8)
+        let red_rep = img_probe_rgb8("red.png", red, ImgRect { x: 0u32, y: 0u32, w: 4u32, h: 4u32 })
+        assert red_rep.hue.dominant == "red" && red_rep.hue.chromatic_pct == 100.0
+
+        // EXR probe counts NaN/Inf, negative, and clipped-high pixels accurately; develop_exr applies EV.
+        let nan_f = std.f32.from_bits(0x7fc0_0001u32)
+        let inf_f = std.f32.from_bits(0x7f80_0000u32)
+        let exr = DecodedExr {
+            width: 3u32, height: 1u32,
+            rgba: [
+                0.25f32, 0.25f32, 0.25f32, 1.0f32,
+                -0.5f32, 2.0f32, 0.5f32, 1.0f32,
+                nan_f, inf_f, 0.5f32, 1.0f32,
+            ],
+        }
+        let erep = img_probe_exr("mem.exr", exr, ImgRect { x: 0u32, y: 0u32, w: 3u32, h: 1u32 })
+        assert erep.nan_count == 1 && erep.inf_count == 1 && erep.finite_pixels == 2 && erep.nonfinite_pixels == 1
+        assert (erep.negative_pct - 50.0).abs() < 1.0e-6 && (erep.clipped_high_pct - 50.0).abs() < 1.0e-6
+        assert (erep.r.min - (-0.5)).abs() < 1.0e-6 && (erep.r.max - 0.25).abs() < 1.0e-6
+        let ej = std.json.decode<std.json.Value>(img_probe_json(erep))?
+        assert ej is std.json.Value.Object { .. }
+        let dev0 = img_develop_exr(exr, 0.0, .Linear)
+        let dev1 = img_develop_exr(exr, 1.0, .Linear)
+        assert dev0.rgb[0] == 64u8 && dev1.rgb[0] == 128u8
+    }
+}

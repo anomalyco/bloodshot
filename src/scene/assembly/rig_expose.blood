@@ -1,0 +1,265 @@
+/// Validation and per-frame additive lowering (`Rig.check`, `Rig.expose`) for `bloodshot.shot`.
+///
+/// Reuses `Scene3D.scratch` so warm frames allocate zero heap memory. Validates both shutter
+/// endpoints and the 90-degree per-shutter turn guard before appending any record to `s`.
+namespace bloodshot.shot
+
+priv const TRACE_EPS: f64 = 0.00001
+
+/// Closest proper `SO(3)` rotation via Frobenius-scaled Higham polar iteration; `.None` on
+/// non-finite, singular, reflecting, or unconverged bases.
+priv fn polar_rot(m: bloodshot.Transform3D) -> Option<(D3, D3, D3)> {
+    if !v3_finite(m.x) || !v3_finite(m.y) || !v3_finite(m.z) { return .None }
+    let (x0, y0, z0) = (d3(m.x), d3(m.y), d3(m.z))
+    let s2 = std.num.max<f64>(d3_dot(x0, x0), std.num.max<f64>(d3_dot(y0, y0), d3_dot(z0, z0)))
+    if !(s2 > 0.0) || !std.f64.is_finite(s2) { return .None }
+    let inv_s = 1.0 / std.f64.sqrt(s2)
+    let x = d3_scale(x0, inv_s)
+    let y = d3_scale(y0, inv_s)
+    let z = d3_scale(z0, inv_s)
+    for _ in 0u64..16u64 {
+        let (cx, cy, cz) = (d3_cross(y, z), d3_cross(z, x), d3_cross(x, y))
+        let det = d3_dot(x, cx)
+        if !(det > 0.0) || !std.f64.is_finite(det) { return .None }
+        let f2 = d3_dot(x, x) + d3_dot(y, y) + d3_dot(z, z)
+        let fi2 = (d3_dot(cx, cx) + d3_dot(cy, cy) + d3_dot(cz, cz)) / (det * det)
+        if !(f2 > 0.0) || !(fi2 > 0.0) || !std.f64.is_finite(fi2) { return .None }
+        if std.f64.abs(f2 - 3.0) < 1.0e-12 && std.f64.abs(fi2 - 3.0) < 1.0e-12 {
+            return .Some((x, y, z))
+        }
+        let g = std.f64.sqrt(std.f64.sqrt(fi2 / f2))
+        let (sa, sb) = (0.5 * g, 0.5 / (g * det))
+        x = d3_lin(x, sa, cx, sb)
+        y = d3_lin(y, sa, cy, sb)
+        z = d3_lin(z, sa, cz, sb)
+    }
+    .None
+}
+
+priv fn shutter_turn_ok(a: bloodshot.Transform3D, b: bloodshot.Transform3D) -> bool {
+    let .Some(ra) = polar_rot(a) else { return false }
+    let .Some(rb) = polar_rot(b) else { return false }
+    let trace = d3_dot(ra.0, rb.0) + d3_dot(ra.1, rb.1) + d3_dot(ra.2, rb.2)
+    std.f64.is_finite(trace) && trace >= 1.0 - TRACE_EPS
+}
+
+priv fn xform_same(a: bloodshot.Transform3D, b: bloodshot.Transform3D) -> bool {
+    a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.origin.z == b.origin.z
+        && a.x.x == b.x.x && a.x.y == b.x.y && a.x.z == b.x.z
+        && a.y.x == b.y.x && a.y.y == b.y.y && a.y.z == b.y.z
+        && a.z.x == b.z.x && a.z.y == b.z.y && a.z.z == b.z.z
+}
+
+priv fn rig_slot(r: Rig, id: PartId, used_by: str) -> u32 fails { Error } {
+    if id.slot.to_u64() >= r.nodes.len() || r.nodes[id.slot.to_u64()].key != id.key {
+        fail .ForeignPart { slot: id.slot, rig: r.name.clone(), used_by: used_by.clone() }
+    }
+    id.slot
+}
+
+/// Validates handles, target kinds, non-singular poses, and uniqueness without allocating on success.
+priv fn rig_validate(r: Rig, x: Exposure) fails { Error } {
+    for i in 0u64..x.poses.len() {
+        let p = x.poses[i]
+        let s = rig_slot(r, p.0, "poses")?
+        match xform_check(p.1) {
+            .Ok => {}
+            .NonFinite => fail .Invalid { part: r.nodes[s.to_u64()].name.clone(), why: "a non-finite pose" }
+            .Singular => fail .Invalid { part: r.nodes[s.to_u64()].name.clone(), why: "a singular or reflecting pose" }
+        }
+        for j in 0u64..i {
+            if x.poses[j].0 == p.0 {
+                fail .Invalid { part: r.nodes[s.to_u64()].name.clone(), why: "posed twice in one exposure" }
+            }
+        }
+    }
+    for i in 0u64..x.emits.len() {
+        let e = x.emits[i]
+        let s = rig_slot(r, e.0, "emits")?
+        let si = s.to_u64()
+        if r.nodes[si].mesh == NONE && r.nodes[si].light is .None {
+            fail .Invalid { part: r.nodes[si].name.clone(), why: "emits on a part with no surface or light" }
+        }
+        for j in 0u64..i {
+            if x.emits[j].0 == e.0 {
+                fail .Invalid { part: r.nodes[si].name.clone(), why: "emits twice in one exposure" }
+            }
+        }
+    }
+}
+
+/// Every pose and emit names one valid part of `r` at most once.
+pub fn Rig.check(r: Rig, x: Exposure) fails { Error } {
+    rig_validate(r, x)?
+}
+
+/// Append `(world, twin)` frames for every node in parent-first order onto `s.scratch`.
+priv fn rig_walk(r: Rig, x: Exposure, mut s: bloodshot.Scene3D) {
+    let at = s.scratch.len()
+    let n = r.nodes.len()
+    for i in 0u64..n {
+        let rest = r.nodes[i].rest
+        let local = rest
+        for p in 0u64..x.poses.len() {
+            let entry = x.poses[p]
+            if entry.0.slot.to_u64() == i {
+                local = rest.compose(entry.1)
+            }
+        }
+        let parent = r.nodes[i].parent
+        let up = if parent == NONE { bloodshot.Transform3D {} } else { s.scratch[at + 2u64 * parent.to_u64()] }
+        let twin = if !r.nodes[i].mirror {
+            bloodshot.Transform3D {}
+        } else if r.nodes[i].root {
+            up.compose(conj_z(local))
+        } else {
+            s.scratch[at + 2u64 * parent.to_u64() + 1u64].compose(conj_z(local))
+        }
+        s.scratch.push(up.compose(local))
+        s.scratch.push(twin)
+    }
+}
+
+priv fn rig_glow_at(x: Exposure, i: u64) -> Option<Emit> {
+    for k in 0u64..x.emits.len() {
+        let e = x.emits[k]
+        if e.0.slot.to_u64() == i { return .Some(e.1) }
+    }
+    .None
+}
+
+priv struct RigPutSpec {
+    mesh: u32
+    open: bloodshot.Transform3D
+    close: bloodshot.Transform3D
+}
+
+priv fn rig_put(r: Rig, mut s: bloodshot.Scene3D, spec: RigPutSpec, mat: bloodshot.Material3D) {
+    let id = bloodshot.MeshId { index: r.base + spec.mesh }
+    if xform_same(spec.open, spec.close) {
+        s.instance(id, spec.open, mat)
+    } else {
+        s.moving_instance(id, spec.open, spec.close, mat)
+    }
+}
+
+priv fn rig_emit_lamp(r: Rig, mut s: bloodshot.Scene3D, l: Light, w: bloodshot.Transform3D, g: Option<Emit>) {
+    let panel = bloodshot.MeshId { index: r.base + r.panel }
+    match l {
+        .Sun { direction, radius_deg, irradiance } =>
+            s.directional(panel, w.vector(direction), radius_deg, lit_rgb(irradiance, g))
+        .Softbox { card, radiance } =>
+            s.softbox(panel, w.point(card.center), w.vector(card.u), w.vector(card.v), lit_rgb(radiance, g))
+        .Studio { card, radiance } =>
+            s.studio_light(panel, w.point(card.center), w.vector(card.u), w.vector(card.v), lit_rgb(radiance, g))
+        .Diffuser { card, radiance } =>
+            s.diffuser(panel, w.point(card.center), w.vector(card.u), w.vector(card.v), lit_rgb(radiance, g))
+        .Silk { card, radiance } =>
+            s.silk(panel, w.point(card.center), w.vector(card.u), w.vector(card.v), lit_rgb(radiance, g))
+        .Scrim { card, peak, silk, set } => {
+            let mp = match silk {
+                .Some(t) => rig_tex_map(r, t, SPACE_SRGB)
+                .None => bloodshot.Map3D {}
+            }
+            s.scrim(panel, card_frame(w, card), mp, lit_rgb(peak, g), set)
+        }
+        .Bounce { card, albedo } =>
+            s.bounce_card(panel, card_frame(w, card), albedo)
+        .Spot(q) =>
+            s.spot(panel, bloodshot.Spot3D { center: w.point(q.center), aim: w.point(q.aim), radiance: lit_rgb(q.radiance, g), ..q })
+        .Point(q) =>
+            s.point_light(panel, bloodshot.PointLight3D {
+                position: w.point(q.position), direction: w.vector(q.direction), intensity: lit_rgb(q.intensity, g), ..q
+            })
+    }
+}
+
+/// Add this installed rig's records to `s` without clearing prior draws.
+/// Pass the same `Exposure` twice for a still. Validates both endpoints and refuses any part
+/// rotating more than 90 degrees within one shutter before appending a single record.
+pub fn Rig.expose(r: Rig, mut s: bloodshot.Scene3D, open: Exposure, close: Exposure) fails { Error } {
+    if r.base == NONE {
+        fail .Invalid { part: r.name.clone(), why: "exposed before Rig.install" }
+    }
+    rig_validate(r, open)?
+    rig_validate(r, close)?
+    let n = r.nodes.len()
+    s.scratch.clear()
+    rig_walk(r, open, mut s)
+    rig_walk(r, close, mut s)
+    for i in 0u64..n {
+        let a = s.scratch[2u64 * i]
+        let b = s.scratch[2u64 * (n + i)]
+        if !shutter_turn_ok(a, b) {
+            fail .Invalid { part: r.nodes[i].name.clone(), why: "turns more than 90 degrees inside one shutter" }
+        }
+    }
+    for i in 0u64..n {
+        let glow = rig_glow_at(open, i)
+        if r.nodes[i].light is .Some(l) {
+            rig_emit_lamp(r, mut s, l, s.scratch[2u64 * i], glow)
+            continue
+        }
+        let mesh = r.nodes[i].mesh
+        if mesh == NONE { continue }
+        let mat = r.mats[i].clone()
+        mat.emission = lit_rgb(mat.emission, glow)
+        let is_scatter = r.nodes[i].scatter
+        let is_mirror = r.nodes[i].mirror
+        let twin = r.nodes[i].twin
+        let w_open = s.scratch[2u64 * i]
+        let w_close = s.scratch[2u64 * (n + i)]
+        let t_open = s.scratch[2u64 * i + 1u64]
+        let t_close = s.scratch[2u64 * (n + i) + 1u64]
+        if is_scatter {
+            let count = r.nodes[i].copies.len()
+            for c in 0u64..count {
+                let copy = r.nodes[i].copies[c]
+                rig_put(r, mut s, RigPutSpec { mesh, open: w_open.compose(copy), close: w_close.compose(copy) }, mat)
+                if is_mirror {
+                    let cc = conj_z(copy)
+                    rig_put(r, mut s, RigPutSpec { mesh: twin, open: t_open.compose(cc), close: t_close.compose(cc) }, mat)
+                }
+            }
+        } else {
+            rig_put(r, mut s, RigPutSpec { mesh, open: w_open, close: w_close }, mat)
+            if is_mirror {
+                rig_put(r, mut s, RigPutSpec { mesh: twin, open: t_open, close: t_close }, mat)
+            }
+        }
+    }
+}
+
+test "bloodshot.shot: shutter trace guard handles diagonal, sheared, and 90 deg quarter-turn poses" {
+    let a = Assembly.new("diag")
+    let p = a.group("p", .Root, bloodshot.Transform3D {})
+    let rig = Assembly.seal(move a)?
+    let g = bloodshot.Geometry3D {}
+    install_pure(mut rig, mut g)?
+    let s = bloodshot.Scene3D {}
+    s.begin(make_cam(), bloodshot.Trace3D {})
+    let id = bloodshot.Transform3D {}
+    let diag = bloodshot.v3(1.0, 1.0, 1.0)
+    let wz = bloodshot.v3(0.0, 0.0, 1.0)
+    rig.expose(mut s, Exposure {}, Exposure { poses: [(p, id.rotated_about(diag, deg(80.0)))] })?
+    rig.expose(mut s, Exposure {}, Exposure { poses: [(p, id.rotated_about(diag, deg(90.0)))] })?
+    let qa = bloodshot.Transform3D { x: bloodshot.v3(1.0, 1.0, 0.0), y: bloodshot.v3(0.0, 0.0, 1.0), z: bloodshot.v3(1.0, -1.0, 0.0) }
+    let qb = bloodshot.Transform3D { x: qa.y, y: qa.x.mul(-1.0), z: qa.z }
+    rig.expose(mut s, Exposure { poses: [(p, qa)] }, Exposure { poses: [(p, qb)] })?
+    let sh80 = id.scaled(1.0, 1.0, 0.5).pitch(deg(45.0))
+    rig.expose(mut s, Exposure { poses: [(p, sh80)] }, Exposure { poses: [(p, sh80.rotated_about(wz, deg(80.0)))] })?
+    let sh100 = id.scaled(1.0, 1.0, 2.0).pitch(deg(45.0))
+    let bad_pairs = [
+        (id, id.rotated_about(diag, deg(100.0))),
+        (id, id.rotated_about(diag, deg(90.01))),
+        (sh100, sh100.rotated_about(wz, deg(100.0))),
+    ]
+    for pair in bad_pairs {
+        let why = try {
+            rig.expose(mut s, Exposure { poses: [(p, pair.0)] }, Exposure { poses: [(p, pair.1)] })?
+            ""
+        } catch { Error.Invalid { why, .. } => why, e => fail e }
+        assert why == "turns more than 90 degrees inside one shutter"
+    }
+    assert !shutter_turn_ok(id, bloodshot.Transform3D { x: bloodshot.v3(std.f32.NAN, 0.0, 0.0) })
+}

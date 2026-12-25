@@ -1,0 +1,642 @@
+/// Host I/O, deterministic JSON/table serialization, and `std.json` parsers for `--spec` and
+/// `--baseline` used by the `measure` CLI.
+namespace bloodshot
+
+/// Parsed `--spec` JSON payload.
+pub struct MeasureSpecFile {
+    pub patches: Vec<bloodshot.measure.PatchSpec>
+    pub crops: Vec<bloodshot.measure.PatchSpec>
+}
+
+/// One patch entry read from a previous `report.json`.
+pub struct BaselinePatch {
+    pub name: str
+    pub max_abs_delta: f64
+    pub mae: f64
+    pub pass: bool
+}
+
+/// Key metrics read from a previous `report.json` (`--baseline`).
+pub struct BaselineReport {
+    pub mae: f64
+    pub subject_mae: f64
+    pub iou: f64
+    pub hp_ratio: f64
+    pub patches: Vec<BaselinePatch>
+}
+
+/// One probe sample paired with its optional `solve-color` result.
+pub struct ProbeEntry {
+    pub sample: bloodshot.measure.ProbeResult
+    pub solve: Option<bloodshot.gpu.GradeSolve>
+}
+
+/// Direction and result for `solve-color` formatting.
+pub enum SolveOutcome {
+    Inverse { solve: bloodshot.gpu.GradeSolve }
+    Forward { srgb: bloodshot.gpu.RgbF }
+}
+
+/// Display options for `format_solve_color`.
+@derive(Copy)
+pub struct SolveView {
+    pub linear_plate: bool
+    pub as_json: bool
+}
+
+/// Input color, sample coordinates, and display options for `format_solve_color`.
+@derive(Copy)
+priv struct SolveColorSpec {
+    input_col: bloodshot.gpu.RgbF
+    exposure: f64
+    u: f64
+    v: f64
+    aspect: f64
+    view_opts: SolveView
+}
+
+/// Strips alpha from `pixels` tightly packed RGBA8 pixels into tightly packed RGB8.
+priv fn rgba8_to_rgb8(rgba: [u8], pixels: u64) -> Vec<u8> {
+    let rgb: Vec<u8> = Vec.filled(pixels.wrapping_mul(3), 0u8)
+    for i in 0..pixels {
+        let so = i.wrapping_mul(4)
+        let doff = i.wrapping_mul(3)
+        rgb[doff] = rgba[so]
+        rgb[doff + 1] = rgba[so + 1]
+        rgb[doff + 2] = rgba[so + 2]
+    }
+    rgb
+}
+
+/// Loads any ImageIO-supported image and strips alpha to tightly packed RGB8.
+pub fn load_rgb_image(path: str) -> bloodshot.measure.RgbImage needs { Host } fails { Error } {
+    let dec = decode_image_rgba(path)?
+    let n = dec.width.to_u64().wrapping_mul(dec.height.to_u64())
+    bloodshot.measure.RgbImage { width: dec.width, height: dec.height, rgb: rgba8_to_rgb8(dec.rgba.view_of(), n) }
+}
+
+/// Encodes `img` as a lossless RGB8 PNG and writes it to `path`.
+pub fn save_rgb_png(path: str, img: bloodshot.measure.RgbImage) needs { std.sys.Fs } fails { Error } {
+    let bytes = bloodshot.measure.encode_png_rgb(img.width, img.height, img.rgb.view_of())
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write PNG '$path'")
+    }
+}
+
+/// Encodes tightly packed RGBA8 pixels as a lossless PNG and writes it to `path`.
+pub fn save_rgba_png(path: str, w: u32, h: u32, rgba: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let bytes = bloodshot.measure.encode_png_rgba(w, h, rgba.view_of())
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write PNG '$path'")
+    }
+}
+
+/// Writes UTF-8 text to `path`.
+pub fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write file '$path'")
+    }
+}
+
+/// Reads UTF-8 text from `path`.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read file '$path'")
+        std.Malformed { .. } => fail err(ErrorKind.Io, "invalid UTF-8 in '$path'")
+    }
+}
+
+/// Writes `text` to stdout cleanly, ignoring EPIPE.
+pub fn measure_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    let bytes = ui.engine.shell_bytes(text)
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed writing stdout")
+    }
+}
+
+priv fn ff(v: f64, d: u32) -> str { bloodshot.measure.fmt_f(v, d) }
+
+priv fn fs(v: f64, d: u32) -> str { bloodshot.measure.fmt_signed(v, d) }
+
+priv fn bstr(v: bool) -> str { if v { "true" } else { "false" } }
+
+priv fn json_rect_i(r: bloodshot.measure.RectI) -> str { "[${r.x0},${r.y0},${r.x1},${r.y1}]" }
+
+priv fn json_rect_f(r: bloodshot.measure.RectF) -> str { "[${ff(r.u0, 4u32)},${ff(r.v0, 4u32)},${ff(r.u1, 4u32)},${ff(r.v1, 4u32)}]" }
+
+priv fn json_rgb_f(c: bloodshot.gpu.RgbF, d: u32) -> str { "[${ff(c.r, d)},${ff(c.g, d)},${ff(c.b, d)}]" }
+
+priv fn find_baseline_patch(base: BaselineReport, name: str) -> Option<BaselinePatch> {
+    for i in 0..base.patches.len() {
+        if base.patches[i].name == name {
+            return .Some(BaselinePatch {
+                name: base.patches[i].name.clone(),
+                max_abs_delta: base.patches[i].max_abs_delta,
+                mae: base.patches[i].mae,
+                pass: base.patches[i].pass,
+            })
+        }
+    }
+    .None
+}
+
+/// Formats `CompareReport` as deterministic compact JSON.
+pub fn compare_report_json(rep: bloodshot.measure.CompareReport, base: Option<BaselineReport>, pm: Option<PerceptualMetrics>) -> str {
+    let o: str = "{"
+    o.push("\"width\":${rep.width},\"height\":${rep.height},\"ren_orig_w\":${rep.ren_orig_w},\"ren_orig_h\":${rep.ren_orig_h},")
+    o.push("\"resized\":${bstr(rep.resized)},")
+    o.push("\"bg_rgb\":[${rep.bg_r},${rep.bg_g},${rep.bg_b}],")
+    o.push("\"mae\":${ff(rep.mae, 4u32)},\"mae_r\":${ff(rep.mae_r, 4u32)},\"mae_g\":${ff(rep.mae_g, 4u32)},\"mae_b\":")
+    o.push("${ff(rep.mae_b, 4u32)},")
+    o.push("\"rmse\":${ff(rep.rmse, 4u32)},\"psnr_db\":${ff(rep.psnr_db, 3u32)},\"max_err\":${rep.max_err},")
+    o.push("\"p50\":${ff(rep.p50, 1u32)},\"p90\":${ff(rep.p90, 1u32)},\"p95\":${ff(rep.p95, 1u32)},\"p99\":${ff(rep.p99, 1u32)},")
+    o.push("\"bias_rgb\":[${ff(rep.bias_r, 3u32)},${ff(rep.bias_g, 3u32)},${ff(rep.bias_b, 3u32)}],")
+    o.push("\"ref_hp_rms\":${ff(rep.ref_hp_rms, 4u32)},\"ren_hp_rms\":${ff(rep.ren_hp_rms, 4u32)},\"hp_ratio\":${ff(rep.hp_ratio, 4u32)},")
+    o.push("\"subj_ref_hp_rms\":${ff(rep.subj_ref_hp_rms, 4u32)},\"subj_ren_hp_rms\":${ff(rep.subj_ren_hp_rms, 4u32)},")
+    o.push("\"subj_hp_ratio\":${ff(rep.subj_hp_ratio, 4u32)},")
+    o.push("\"iou\":${ff(rep.iou, 5u32)},\"dice\":${ff(rep.dice, 5u32)},\"precision\":${ff(rep.precision, 5u32)},\"recall\":")
+    o.push("${ff(rep.recall, 5u32)},")
+    o.push("\"ref_area_px\":${rep.ref_area_px},\"ren_area_px\":${rep.ren_area_px},\"area_ratio\":${ff(rep.area_ratio, 5u32)},")
+    o.push("\"subject_mae\":${ff(rep.subject_mae, 4u32)},\"bg_mae\":${ff(rep.bg_mae, 4u32)},")
+    o.push("\"ref_bbox\":${json_rect_i(rep.ref_bbox)},\"ren_bbox\":${json_rect_i(rep.ren_bbox)},")
+    o.push("\"dx_px\":${ff(rep.dx_px, 2u32)},\"dy_px\":${ff(rep.dy_px, 2u32)},\"dx_norm\":${ff(rep.dx_norm, 5u32)},\"dy_norm\":")
+    o.push("${ff(rep.dy_norm, 5u32)},")
+    o.push("\"edges\":{\"left_dx\":${rep.left_dx},\"right_dx\":${rep.right_dx},\"top_dy\":${rep.top_dy},\"bottom_dy\":${rep.bottom_dy}},")
+    o.push("\"compass\":[")
+    for i in 0..rep.compass.len() {
+        if i > 0 { o.push(",") }
+        let c = rep.compass[i]
+        o.push("{\"dir\":${std.json.encode(c.dir)},\"ref_r\":${ff(c.ref_r, 1u32)},\"ren_r\":${ff(c.ren_r, 1u32)},\"delta_r\":")
+        o.push("${ff(c.delta_r, 1u32)}}")
+    }
+    o.push("],\"align\":{\"enabled\":${bstr(rep.align.enabled)},\"best_dx\":${rep.align.best_dx},\"best_dy\":${rep.align.best_dy},")
+    o.push("\"aligned_mae\":${ff(rep.align.aligned_mae, 4u32)},\"mae_drop\":${ff(rep.align.mae_drop, 4u32)}},")
+    o.push("\"ref_clips\":{\"white_255\":${rep.ref_clips.white_255},\"clip_252\":${rep.ref_clips.clip_252},\"black_0\":")
+    o.push("${rep.ref_clips.black_0},\"fireflies\":${rep.ref_clips.fireflies}},")
+    o.push("\"ren_clips\":{\"white_255\":${rep.ren_clips.white_255},\"clip_252\":${rep.ren_clips.clip_252},\"black_0\":")
+    o.push("${rep.ren_clips.black_0},\"fireflies\":${rep.ren_clips.fireflies}},")
+    o.push("\"tiles\":[")
+    for i in 0..rep.tiles.len() {
+        if i > 0 { o.push(",") }
+        let t = rep.tiles[i]
+        o.push("{\"tx\":${t.tx},\"ty\":${t.ty},\"rect\":${json_rect_i(t.rect)},\"norm\":${json_rect_f(t.norm)},\"mae\":")
+        o.push("${ff(t.mae, 3u32)},\"max_err\":${t.max_err},\"bias_rgb\":[${ff(t.bias_r, 2u32)},${ff(t.bias_g, 2u32)},")
+        o.push("${ff(t.bias_b, 2u32)}]}")
+    }
+    o.push("],\"patches_passed\":${rep.patches_passed},\"patch_tol\":${ff(rep.patch_tol, 2u32)},\"patches\":[")
+    for i in 0..rep.patches.len() {
+        if i > 0 { o.push(",") }
+        let p = rep.patches[i]
+        o.push("{\"name\":${std.json.encode(p.name)},\"rect\":${json_rect_i(p.rect)},\"norm\":${json_rect_f(p.norm)},")
+        o.push("\"ref_mean\":[${ff(p.ref_mean[0], 2u32)},${ff(p.ref_mean[1], 2u32)},${ff(p.ref_mean[2], 2u32)}],")
+        o.push("\"ren_mean\":[${ff(p.ren_mean[0], 2u32)},${ff(p.ren_mean[1], 2u32)},${ff(p.ren_mean[2], 2u32)}],")
+        o.push("\"delta\":[${ff(p.delta[0], 2u32)},${ff(p.delta[1], 2u32)},${ff(p.delta[2], 2u32)}],")
+        o.push("\"max_abs_delta\":${ff(p.max_abs_delta, 3u32)},\"mae\":${ff(p.mae, 3u32)},")
+        o.push("\"ref_std\":${ff(p.ref_std, 3u32)},\"ren_std\":${ff(p.ren_std, 3u32)},\"std_ratio\":${ff(p.std_ratio, 4u32)},")
+        o.push("\"ref_sat\":${ff(p.ref_sat, 4u32)},\"ren_sat\":${ff(p.ren_sat, 4u32)},")
+        o.push("\"ref_luma\":${ff(p.ref_luma, 2u32)},\"ren_luma\":${ff(p.ren_luma, 2u32)},")
+        o.push("\"ref_hp_rms\":${ff(p.ref_hp_rms, 4u32)},\"ren_hp_rms\":${ff(p.ren_hp_rms, 4u32)},\"hp_ratio\":")
+        o.push("${ff(p.hp_ratio, 4u32)},\"pass\":${bstr(p.pass)}}")
+    }
+    o.push("]")
+    if rep.profile.len() > 0 {
+        o.push(",\"profile\":[")
+        for i in 0..rep.profile.len() {
+            if i > 0 { o.push(",") }
+            let q = rep.profile[i]
+            o.push("{\"t\":${ff(q.t, 4u32)},\"x\":${ff(q.x, 2u32)},\"y\":${ff(q.y, 2u32)},\"ref\":[${ff(q.ref_r, 2u32)},")
+            o.push("${ff(q.ref_g, 2u32)},${ff(q.ref_b, 2u32)}],\"ren\":[${ff(q.ren_r, 2u32)},${ff(q.ren_g, 2u32)},")
+            o.push("${ff(q.ren_b, 2u32)}]}")
+        }
+        o.push("]")
+    }
+    if base is .Some(b) {
+        o.push(",\"baseline\":{\"delta_mae\":${ff(rep.mae - b.mae, 4u32)},\"delta_subject_mae\":")
+        o.push("${ff(rep.subject_mae - b.subject_mae, 4u32)},\"delta_iou\":${ff(rep.iou - b.iou, 5u32)},\"delta_hp_ratio\":")
+        o.push("${ff(rep.hp_ratio - b.hp_ratio, 4u32)},\"patch_deltas\":[")
+        let first = true
+        for i in 0..rep.patches.len() {
+            let p = rep.patches[i]
+            if find_baseline_patch(b, p.name) is .Some(bp) {
+                if !first { o.push(",") }
+                first = false
+                let reg = (bp.pass && !p.pass) || (p.max_abs_delta > bp.max_abs_delta + 0.5)
+                o.push("{\"name\":${std.json.encode(p.name)},\"delta_max_abs\":${ff(p.max_abs_delta - bp.max_abs_delta, 3u32)},")
+                o.push("\"delta_mae\":${ff(p.mae - bp.mae, 3u32)},\"regressed\":${bstr(reg)}}")
+            }
+        }
+        o.push("]}")
+    }
+    if pm is .Some(m) {
+        o.push(",\"ssim\":${ff(m.ssim, 6u32)},\"delta_e76_mean\":${ff(m.de.mean_de76, 4u32)},")
+        o.push("\"delta_e00_mean\":${ff(m.de.mean_de00, 4u32)},\"delta_e00_p95\":${ff(m.de.p95_de00, 4u32)},")
+        o.push("\"delta_e00_max\":${ff(m.de.max_de00, 4u32)}")
+    }
+    o.push("}\n")
+    o
+}
+
+/// Formats `CompareReport` as a compact human-readable terminal summary.
+pub fn compare_report_table(rep: bloodshot.measure.CompareReport, base: Option<BaselineReport>, pm: Option<PerceptualMetrics>) -> str {
+    let o: str = "size ${rep.width}x${rep.height}  bg=(${rep.bg_r},${rep.bg_g},${rep.bg_b})\n"
+    o.push("global  MAE=${ff(rep.mae, 2u32)} (R=${ff(rep.mae_r, 2u32)} G=${ff(rep.mae_g, 2u32)} B=${ff(rep.mae_b, 2u32)})  ")
+    o.push("RMSE=${ff(rep.rmse, 2u32)}  PSNR=${ff(rep.psnr_db, 2u32)}dB  max=${rep.max_err}\n")
+    if pm is .Some(m) {
+        o.push("percept SSIM=${ff(m.ssim, 5u32)}  dE76=${ff(m.de.mean_de76, 2u32)}  dE00=${ff(m.de.mean_de00, 2u32)} ")
+        o.push("(p95=${ff(m.de.p95_de00, 2u32)} max=${ff(m.de.max_de00, 2u32)})\n")
+    }
+    o.push("pct     p50=${ff(rep.p50, 0u32)} p90=${ff(rep.p90, 0u32)} p95=${ff(rep.p95, 0u32)} p99=${ff(rep.p99, 0u32)}  ")
+    o.push("bias=(${fs(rep.bias_r, 2u32)},${fs(rep.bias_g, 2u32)},${fs(rep.bias_b, 2u32)})\n")
+    o.push("hp_rms  ref=${ff(rep.ref_hp_rms, 3u32)} ren=${ff(rep.ren_hp_rms, 3u32)} ratio=${ff(rep.hp_ratio, 3u32)}  ")
+    o.push("subj_ratio=${ff(rep.subj_hp_ratio, 3u32)}\n")
+    o.push("mask    IoU=${ff(rep.iou, 4u32)} Dice=${ff(rep.dice, 4u32)} P=${ff(rep.precision, 4u32)} R=${ff(rep.recall, 4u32)} ")
+    o.push("area=${rep.ren_area_px}/${rep.ref_area_px} (${ff(rep.area_ratio, 3u32)})  subj_MAE=${ff(rep.subject_mae, 2u32)} ")
+    o.push("bg_MAE=${ff(rep.bg_mae, 2u32)}\n")
+    o.push("shift   dC=(${fs(rep.dx_px, 1u32)},${fs(rep.dy_px, 1u32)})px  edges L=${rep.left_dx} R=${rep.right_dx} ")
+    o.push("T=${rep.top_dy} B=${rep.bottom_dy}\n")
+    if rep.align.enabled {
+        o.push("align   best=(${rep.align.best_dx},${rep.align.best_dy})px  aligned_MAE=${ff(rep.align.aligned_mae, 2u32)}  ")
+        o.push("drop=${ff(rep.align.mae_drop, 2u32)}\n")
+    }
+    if base is .Some(b) {
+        o.push("delta   dMAE=${fs(rep.mae - b.mae, 2u32)}  dSubj=${fs(rep.subject_mae - b.subject_mae, 2u32)}  ")
+        o.push("dIoU=${fs(rep.iou - b.iou, 4u32)}  dHP=${fs(rep.hp_ratio - b.hp_ratio, 3u32)}\n")
+    }
+    o.push("clips   ref(w255=${rep.ref_clips.white_255} c252=${rep.ref_clips.clip_252} b0=${rep.ref_clips.black_0} ")
+    o.push("ff=${rep.ref_clips.fireflies})  ren(w255=${rep.ren_clips.white_255} c252=${rep.ren_clips.clip_252} ")
+    o.push("b0=${rep.ren_clips.black_0} ff=${rep.ren_clips.fireflies})\n")
+    if rep.tiles.len() > 0 {
+        o.push("worst tiles:\n")
+        for i in 0..rep.tiles.len() {
+            let t = rep.tiles[i]
+            o.push("  (${t.tx},${t.ty}) [${t.rect.x0},${t.rect.y0}..${t.rect.x1},${t.rect.y1}] MAE=${ff(t.mae, 2u32)} ")
+            o.push("max=${t.max_err} bias=(${fs(t.bias_r, 1u32)},${fs(t.bias_g, 1u32)},${fs(t.bias_b, 1u32)})\n")
+        }
+    }
+    if rep.patches.len() > 0 {
+        o.push("patches (${rep.patches_passed}/${rep.patches.len()}, tol=${ff(rep.patch_tol, 1u32)}):\n")
+        for i in 0..rep.patches.len() {
+            let p = rep.patches[i]
+            let tag = if p.pass { "PASS" } else { "FAIL" }
+            o.push("  ${p.name} [${tag}] ref=(${ff(p.ref_mean[0], 1u32)},${ff(p.ref_mean[1], 1u32)},${ff(p.ref_mean[2], 1u32)}) ")
+            o.push("ren=(${ff(p.ren_mean[0], 1u32)},${ff(p.ren_mean[1], 1u32)},${ff(p.ren_mean[2], 1u32)}) ")
+            o.push("d=(${fs(p.delta[0], 1u32)},${fs(p.delta[1], 1u32)},${fs(p.delta[2], 1u32)}) hp=${ff(p.hp_ratio, 2u32)}\n")
+        }
+    }
+    o
+}
+
+/// Formats `solve-color` output as JSON or terminal text.
+priv fn format_solve_color(grade_name: str, spec: SolveColorSpec, outcome: SolveOutcome, note: str) -> str {
+    let input_col = spec.input_col
+    let exposure = spec.exposure
+    let u = spec.u
+    let v = spec.v
+    let aspect = spec.aspect
+    let view_opts = spec.view_opts
+    if view_opts.as_json {
+        let o: str = "{"
+        match outcome {
+            .Forward { srgb } => {
+                let f255 = bloodshot.gpu.RgbF { r: srgb.r * 255.0, g: srgb.g * 255.0, b: srgb.b * 255.0 }
+                o.push("\"mode\":\"forward\",\"grade\":${std.json.encode(grade_name)},\"exposure\":${ff(exposure, 4u32)},\"uv\":")
+                o.push("[${ff(u, 4u32)},${ff(v, 4u32)}],\"aspect\":${ff(aspect, 4u32)},\"linear_plate\":")
+                o.push("${bstr(view_opts.linear_plate)},")
+                o.push("\"input_linear\":${json_rgb_f(input_col, 6u32)},\"srgb_01\":${json_rgb_f(srgb, 6u32)},\"srgb_255\":")
+                o.push("${json_rgb_f(f255, 2u32)}")
+            }
+            .Inverse { solve } => {
+                let fl255 = bloodshot.gpu.RgbF { r: solve.floor_srgb.r * 255.0, g: solve.floor_srgb.g * 255.0,
+                    b: solve.floor_srgb.b * 255.0 }
+                o.push("\"mode\":\"inverse\",\"grade\":${std.json.encode(grade_name)},\"exposure\":${ff(exposure, 4u32)},\"uv\":")
+                o.push("[${ff(u, 4u32)},${ff(v, 4u32)}],\"aspect\":${ff(aspect, 4u32)},\"linear_plate\":")
+                o.push("${bstr(view_opts.linear_plate)},")
+                o.push("\"target_srgb_255\":${json_rgb_f(input_col, 2u32)},\"scene_radiance\":")
+                o.push("${json_rgb_f(solve.scene_radiance, 6u32)},\"exposed_radiance\":")
+                o.push("${json_rgb_f(solve.exposed_radiance, 6u32)},")
+                o.push("\"floor_srgb_255\":${json_rgb_f(fl255, 2u32)},\"in_gamut\":${bstr(solve.in_gamut)},\"clipped_high\":")
+                o.push("${bstr(solve.clipped_high)},\"clipped_low\":${bstr(solve.clipped_low)},")
+                o.push("\"clamped_below_ambient\":${bstr(solve.clamped_below_ambient)},\"roundtrip_err_255\":")
+                o.push("${ff(solve.roundtrip_err_255, 6u32)}")
+                if solve.has_lambert { o.push(",\"lambert_albedo\":${json_rgb_f(solve.lambert_albedo, 6u32)}") }
+            }
+        }
+        if note.len() > 0 { o.push(",\"note\":${std.json.encode(note)}") }
+        o.push("}\n")
+        return o
+    }
+    let o: str = "grade=$grade_name  exposure=${ff(exposure, 4u32)}  uv=(${ff(u, 3u32)},${ff(v, 3u32)})  "
+    o.push("aspect=${ff(aspect, 3u32)}  linear=${bstr(view_opts.linear_plate)}\n")
+    match outcome {
+        .Forward { srgb } => {
+            let f255 = bloodshot.gpu.RgbF { r: srgb.r * 255.0, g: srgb.g * 255.0, b: srgb.b * 255.0 }
+            o.push("input_linear   (${ff(input_col.r, 6u32)}, ${ff(input_col.g, 6u32)}, ${ff(input_col.b, 6u32)})\n")
+            o.push("srgb_255       (${ff(f255.r, 2u32)}, ${ff(f255.g, 2u32)}, ${ff(f255.b, 2u32)})\n")
+        }
+        .Inverse { solve } => {
+            let fl255 = bloodshot.gpu.RgbF { r: solve.floor_srgb.r * 255.0, g: solve.floor_srgb.g * 255.0, b: solve.floor_srgb.b * 255.0 }
+            o.push("target_srgb    (${ff(input_col.r, 1u32)}, ${ff(input_col.g, 1u32)}, ${ff(input_col.b, 1u32)})\n")
+            o.push("scene_radiance (${ff(solve.scene_radiance.r, 6u32)}, ${ff(solve.scene_radiance.g, 6u32)}, ")
+            o.push("${ff(solve.scene_radiance.b, 6u32)})\n")
+            o.push("exposed        (${ff(solve.exposed_radiance.r, 6u32)}, ${ff(solve.exposed_radiance.g, 6u32)}, ")
+            o.push("${ff(solve.exposed_radiance.b, 6u32)})\n")
+            o.push("floor_srgb     (${ff(fl255.r, 2u32)}, ${ff(fl255.g, 2u32)}, ${ff(fl255.b, 2u32)})  ")
+            o.push("below_ambient=${bstr(solve.clamped_below_ambient)}  rt_err=${ff(solve.roundtrip_err_255, 5u32)}/255\n")
+            if solve.has_lambert {
+                o.push("lambert_albedo (${ff(solve.lambert_albedo.r, 6u32)}, ${ff(solve.lambert_albedo.g, 6u32)}, ")
+                o.push("${ff(solve.lambert_albedo.b, 6u32)})\n")
+            }
+        }
+    }
+    if note.len() > 0 { o.push("note: $note\n") }
+    o
+}
+
+/// Formats `probe` results as JSON or terminal text.
+pub fn format_probes(entries: Vec<ProbeEntry>, note: str, as_json: bool) -> str {
+    if as_json {
+        let o: str = "{\"probes\":["
+        for i in 0..entries.len() {
+            if i > 0 { o.push(",") }
+            let e = entries[i]
+            let s = e.sample
+            o.push("{\"u\":${ff(s.u, 4u32)},\"v\":${ff(s.v, 4u32)},\"px\":[${s.px_x},${s.px_y}],\"radius\":${s.radius_px},")
+            o.push("\"count\":${s.count},")
+            o.push("\"mean_rgb\":[${ff(s.mean_r, 2u32)},${ff(s.mean_g, 2u32)},${ff(s.mean_b, 2u32)}],")
+            o.push("\"std_rgb\":[${ff(s.std_r, 2u32)},${ff(s.std_g, 2u32)},${ff(s.std_b, 2u32)}],")
+            o.push("\"luma\":${ff(s.luma, 2u32)},\"sat\":${ff(s.sat, 4u32)}")
+            if e.solve is .Some(sv) {
+                o.push(",\"scene_radiance\":${json_rgb_f(sv.scene_radiance, 6u32)},\"clamped_below_ambient\":")
+                o.push("${bstr(sv.clamped_below_ambient)}")
+            }
+            o.push("}")
+        }
+        o.push("]")
+        if note.len() > 0 { o.push(",\"note\":${std.json.encode(note)}") }
+        o.push("}\n")
+        return o
+    }
+    let o: str = ""
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let s = e.sample
+        o.push("(${ff(s.u, 3u32)},${ff(s.v, 3u32)}) px=(${s.px_x},${s.px_y}) n=${s.count}  mean=(${ff(s.mean_r, 1u32)},")
+        o.push("${ff(s.mean_g, 1u32)},${ff(s.mean_b, 1u32)})  std=(${ff(s.std_r, 1u32)},${ff(s.std_g, 1u32)},")
+        o.push("${ff(s.std_b, 1u32)})  Y=${ff(s.luma, 1u32)} sat=${ff(s.sat, 3u32)}")
+        if e.solve is .Some(sv) {
+            o.push("  lin=(${ff(sv.scene_radiance.r, 5u32)},${ff(sv.scene_radiance.g, 5u32)},")
+            o.push("${ff(sv.scene_radiance.b, 5u32)})")
+        }
+        o.push("\n")
+    }
+    if note.len() > 0 { o.push("note: $note\n") }
+    o
+}
+
+/// Formats `RelightReport` as JSON or terminal text.
+pub fn format_relight(rep: bloodshot.measure.RelightReport, as_json: bool) -> str {
+    if as_json {
+        let o: str = "{\"width\":${rep.width},\"height\":${rep.height},\"resized\":${bstr(rep.resized)},"
+        o.push("\"bg_rgb\":[${rep.bg_r},${rep.bg_g},${rep.bg_b}],\"fg_px\":${rep.fg_px},")
+        o.push("\"fg_mae\":${ff(rep.fg_mae, 4u32)},\"fg_p90\":${ff(rep.fg_p90, 1u32)},")
+        o.push("\"frozen_frac\":${ff(rep.frozen_frac, 5u32)},\"hi_a\":[${ff(rep.hi_a_x, 2u32)},${ff(rep.hi_a_y, 2u32)}],")
+        o.push("\"hi_b\":[${ff(rep.hi_b_x, 2u32)},${ff(rep.hi_b_y, 2u32)}],\"highlight_shift_px\":${ff(rep.highlight_shift_px, 2u32)}}\n")
+        return move o
+    }
+    let o: str = "relight ${rep.width}x${rep.height}  fg_px=${rep.fg_px}  fg_MAE=${ff(rep.fg_mae, 2u32)}  "
+    o.push("fg_p90=${ff(rep.fg_p90, 0u32)}  frozen=${ff(rep.frozen_frac * 100.0, 1u32)}%  ")
+    o.push("hi_shift=${ff(rep.highlight_shift_px, 1u32)}px\n")
+    move o
+}
+
+// ── JSON parsers (--spec and --baseline) ───────────────────────────────────────────────────────
+
+priv fn mj_decode(text: str) -> std.json.Value fails { Error } {
+    try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { at, expected, .. } =>
+            fail err(ErrorKind.Cli, "invalid JSON at byte $at (expected $expected)")
+    }
+}
+
+priv fn mj_as_str(v: std.json.Value) -> str fails { Error } {
+    match v {
+        std.json.Value.Str { value } => value.clone()
+        _ => fail err(ErrorKind.Cli, "expected JSON string")
+    }
+}
+
+priv fn mj_as_num(v: std.json.Value) -> f64 fails { Error } {
+    match v {
+        std.json.Value.Number { value } => {
+            let x = try { std.num.parse_f64(value.text)? } catch {
+                std.Malformed { .. } => fail err(ErrorKind.Cli, "bad JSON number '${value.text}'")
+            }
+            if !std.f64.is_finite(x) { fail err(ErrorKind.Cli, "bad JSON number '${value.text}'") }
+            x
+        }
+        _ => fail err(ErrorKind.Cli, "expected JSON number")
+    }
+}
+
+priv fn mj_as_bool(v: std.json.Value) -> bool fails { Error } {
+    match v {
+        std.json.Value.Bool { value } => value
+        _ => fail err(ErrorKind.Cli, "expected JSON bool")
+    }
+}
+
+priv fn mj_read_rect(v: std.json.Value) -> [f64; 4] fails { Error } {
+    let std.json.Value.List { items } = v else { fail err(ErrorKind.Cli, "expected JSON array of 4 numbers for rect") }
+    if items.len() != 4 { fail err(ErrorKind.Cli, "expected JSON array of 4 numbers for rect") }
+    let rect: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+    for i in 0..4 { rect[i] = mj_as_num(items.get(i))? }
+    rect
+}
+
+priv fn mj_read_patch_list(v: std.json.Value) -> Vec<bloodshot.measure.PatchSpec> fails { Error } {
+    let std.json.Value.List { items } = v else { fail err(ErrorKind.Cli, "expected JSON array") }
+    let out: Vec<bloodshot.measure.PatchSpec> = []
+    for idx in 0..items.len() {
+        let std.json.Value.Object { keys, values } = items.get(idx) else { fail err(ErrorKind.Cli, "expected JSON object") }
+        let name: str = ""
+        let rect: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+        let has_rect = false
+        let px = false
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let val = values.get(i)
+            if k == "name" { name = mj_as_str(val)? }
+            else if k == "px" { px = mj_as_bool(val)? }
+            else if k == "rect" {
+                rect = mj_read_rect(val)?
+                has_rect = true
+            }
+        }
+        if name.len() == 0 || !has_rect { fail err(ErrorKind.Cli, "spec patch missing name or rect") }
+        out.push(bloodshot.measure.PatchSpec { name: move name, a: rect[0], b: rect[1], c: rect[2], d: rect[3], px })
+    }
+    out
+}
+
+/// Parses `{"patches": [...], "crops": [...]}` from `--spec`.
+pub fn parse_spec_json(text: str) -> MeasureSpecFile fails { Error } {
+    let root = mj_decode(text)?
+    let std.json.Value.Object { keys, values } = root else { fail err(ErrorKind.Cli, "expected JSON object") }
+    let patches: Vec<bloodshot.measure.PatchSpec> = []
+    let crops: Vec<bloodshot.measure.PatchSpec> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if k == "patches" { patches = mj_read_patch_list(val)? }
+        else if k == "crops" { crops = mj_read_patch_list(val)? }
+    }
+    MeasureSpecFile { patches, crops }
+}
+
+priv fn mj_read_base_patches(v: std.json.Value) -> Vec<BaselinePatch> fails { Error } {
+    let std.json.Value.List { items } = v else { fail err(ErrorKind.Cli, "expected JSON array") }
+    let out: Vec<BaselinePatch> = []
+    for idx in 0..items.len() {
+        let std.json.Value.Object { keys, values } = items.get(idx) else { fail err(ErrorKind.Cli, "expected JSON object") }
+        let name: str = ""
+        let mad: f64 = 0.0
+        let mae: f64 = 0.0
+        let pass = true
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let val = values.get(i)
+            if k == "name" { name = mj_as_str(val)? }
+            else if k == "max_abs_delta" { mad = mj_as_num(val)? }
+            else if k == "mae" { mae = mj_as_num(val)? }
+            else if k == "pass" { pass = mj_as_bool(val)? }
+        }
+        if name.len() > 0 { out.push(BaselinePatch { name: move name, max_abs_delta: mad, mae, pass }) }
+    }
+    out
+}
+
+/// Parses a previous `report.json` emitted by `compare` for `--baseline`.
+pub fn parse_baseline_json(text: str) -> BaselineReport fails { Error } {
+    let root = mj_decode(text)?
+    let std.json.Value.Object { keys, values } = root else { fail err(ErrorKind.Cli, "expected JSON object") }
+    let res = BaselineReport { mae: 0.0, subject_mae: 0.0, iou: 0.0, hp_ratio: 1.0, patches: [] }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if k == "mae" { res.mae = mj_as_num(val)? }
+        else if k == "subject_mae" { res.subject_mae = mj_as_num(val)? }
+        else if k == "iou" { res.iou = mj_as_num(val)? }
+        else if k == "hp_ratio" { res.hp_ratio = mj_as_num(val)? }
+        else if k == "patches" { res.patches = mj_read_base_patches(val)? }
+    }
+    res
+}
+
+test "measure.io: JSON formatters escape quotes, backslashes, control chars, and UTF-8 via std.json.encode" {
+    let tricky = std.json.decode<str>("\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u001fcafé 東京\"")?
+    let zero = bloodshot.gpu.RgbF { r: 0.0, g: 0.0, b: 0.0 }
+    let spec = SolveColorSpec {
+        input_col: zero, exposure: 1.0, u: 0.5, v: 0.5, aspect: 1.0,
+        view_opts: SolveView { linear_plate: true, as_json: true }
+    }
+    let solved = format_solve_color(tricky, spec, SolveOutcome.Forward { srgb: zero }, tricky)
+    let sv = std.json.decode<std.json.Value>(solved)?
+    assert sv.get("grade")? == std.json.Value.Str { value: tricky.clone() }
+    assert sv.get("note")? == std.json.Value.Str { value: tricky.clone() }
+
+    let empty_probes: Vec<ProbeEntry> = []
+    let pj = format_probes(empty_probes, tricky, true)
+    assert std.json.decode<std.json.Value>(pj)?.get("note")? == std.json.Value.Str { value: tricky.clone() }
+
+    let img = bloodshot.measure.RgbImage { width: 2u32, height: 2u32, rgb: Vec.filled(12, 64u8) }
+    let opts = bloodshot.measure.CompareOptions {}
+    opts.patches.push(bloodshot.measure.PatchSpec { name: tricky.clone(), a: 0.0, b: 0.0, c: 1.0, d: 1.0, px: false })
+    let rep = bloodshot.measure.compare_images(img, img, opts)
+    let base = BaselineReport {
+        mae: 0.0, subject_mae: 0.0, iou: 1.0, hp_ratio: 1.0,
+        patches: [BaselinePatch { name: tricky.clone(), max_abs_delta: 0.0, mae: 0.0, pass: true }],
+    }
+    let cj = std.json.decode<std.json.Value>(compare_report_json(rep, .Some(base), .None))?
+    assert cj.get("patches")?.at(0)?.get("name")? == std.json.Value.Str { value: tricky.clone() }
+    assert cj.get("baseline")?.get("patch_deltas")?.at(0)?.get("name")? == std.json.Value.Str { value: tricky }
+}
+
+priv fn spec_cli_err(text: str) -> Option<str> {
+    try { let _ = parse_spec_json(text)?; .None } catch {
+        Error { kind, detail } => if kind == ErrorKind.Cli { .Some(move detail) } else { .None }
+    }
+}
+
+priv fn base_cli_err(text: str) -> Option<str> {
+    try { let _ = parse_baseline_json(text)?; .None } catch {
+        Error { kind, detail } => if kind == ErrorKind.Cli { .Some(move detail) } else { .None }
+    }
+}
+
+test "measure.io: parse_spec_json decodes escapes, unicode, whitespace, unknown keys, and defaults" {
+    let empty = parse_spec_json("  \n\t { \r\n } \n")?
+    assert empty.patches.len() == 0 && empty.crops.len() == 0
+
+    let escaped = std.json.decode<str>("\"q\\\"b\\\\n\\nt\\t\\b\\f\\u0041café 東京\"")?
+    let raw: str = "\n{\n  \"ignored \\\"brace\\\" } ]\": [1, {\"k\": \"v\"}, null, true],\n  \"patches\": [\n    { \"name\": "
+    raw.push("\"first\", \"rect\": [0, 0, 1, 1] },\n    { \"rect\": [-0.5, 1.25e1, 3.0, 4.0], \"px\": true, \"extra\": false, ")
+    raw.push("\"name\": \"a\\\"b\\\\\\u0041\" }\n  ],\n  \"crops\": [\n    { \"name\": ${std.json.encode(escaped.clone())}, ")
+    raw.push("\"rect\": [1, 2, 3, 4], \"px\": false }\n  ],\n  \"pa\\u0074ches\": [\n    { \"name\": ")
+    raw.push("${std.json.encode(escaped.clone())}, \"rect\": [-0.5, 1.25e1, 3.0, 4.0], \"px\": true }\n  ]\n}\n")
+    let sf = parse_spec_json(raw)?
+    // Duplicate "patches" key: last value wins, matching the prior scanner.
+    assert sf.patches.len() == 1 && sf.crops.len() == 1
+    assert sf.patches[0].name == escaped && sf.patches[0].px
+    assert (sf.patches[0].a - (-0.5)).abs() < 1e-12 && (sf.patches[0].b - 12.5).abs() < 1e-12
+    assert (sf.patches[0].c - 3.0).abs() < 1e-12 && (sf.patches[0].d - 4.0).abs() < 1e-12
+    assert sf.crops[0].name == escaped && !sf.crops[0].px
+}
+
+test "measure.io: parse_spec_json rejects malformed JSON, wrong types, bad rect length, and missing fields" {
+    for bad in [
+        "", "{", "{} trailing", "{\"patches\": \"unterminated}", "{\"patches\": [],}", "[]", "\"x\"",
+        "{\"patches\": null}", "{\"patches\": {}}", "{\"crops\": 1}", "{\"patches\": [1]}",
+    ] { assert spec_cli_err(bad) is .Some(_) }
+    assert spec_cli_err("{\"patches\": [{\"name\": 1, \"rect\": [0,0,1,1]}]}") is .Some(_)
+    assert spec_cli_err("{\"patches\": [{\"name\": \"a\", \"px\": \"true\", \"rect\": [0,0,1,1]}]}") is .Some(_)
+    assert spec_cli_err("{\"patches\": [{\"name\": \"a\", \"rect\": [0,0,\"1\",1]}]}") is .Some(_)
+    assert spec_cli_err("{\"patches\": [{\"name\": \"a\", \"rect\": [0,0,1]}]}") is .Some(_)
+    assert spec_cli_err("{\"patches\": [{\"name\": \"a\", \"rect\": [0,0,1,1,2]}]}") is .Some(_)
+    assert spec_cli_err("{\"patches\": [{\"name\": \"a\", \"rect\": [1e999,0,1,1]}]}") is .Some(_)
+    assert spec_cli_err("{\"patches\": [{\"rect\": [0,0,1,1]}]}") == .Some("spec patch missing name or rect")
+    assert spec_cli_err("{\"patches\": [{\"name\": \"\", \"rect\": [0,0,1,1]}]}") == .Some("spec patch missing name or rect")
+    assert spec_cli_err("{\"patches\": [{\"name\": \"a\"}]}") == .Some("spec patch missing name or rect")
+}
+
+test "measure.io: parse_baseline_json round-trips reports and handles escapes, defaults, and errors" {
+    let empty = parse_baseline_json(" { } ")?
+    assert empty.mae == 0.0 && empty.subject_mae == 0.0
+    assert empty.iou == 0.0 && empty.hp_ratio == 1.0 && empty.patches.len() == 0
+
+    let tricky = std.json.decode<str>("\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u001fcafé 東京\"")?
+    let img = bloodshot.measure.RgbImage { width: 2u32, height: 2u32, rgb: Vec.filled(12, 64u8) }
+    let opts = bloodshot.measure.CompareOptions {}
+    opts.patches.push(bloodshot.measure.PatchSpec { name: tricky.clone(), a: 0.0, b: 0.0, c: 1.0, d: 1.0, px: false })
+    let rep = bloodshot.measure.compare_images(img, img, opts)
+    let parsed = parse_baseline_json(compare_report_json(rep, .None, .None))?
+    assert parsed.patches.len() == 1 && parsed.patches[0].name == tricky
+
+    let full: str = " { \"mae\": 1.5, \"subject_mae\": 2.25, \"iou\": 0.75, \"hp_ratio\": 0.5, \"extra\": {\"a\": \"]\"}, "
+    full.push("\"patches\": [ {}, { \"name\": \"\" }, { \"name\": \"p1\" }, { \"name\": \"p\\\"2\", \"max_abs_delta\": 3.5, ")
+    full.push("\"mae\": 0.25, \"pass\": false } ] } ")
+    let b = parse_baseline_json(full)?
+    assert (b.mae - 1.5).abs() < 1e-12 && (b.subject_mae - 2.25).abs() < 1e-12
+    assert (b.iou - 0.75).abs() < 1e-12 && (b.hp_ratio - 0.5).abs() < 1e-12
+    assert b.patches.len() == 2
+    assert b.patches[0].name == "p1" && b.patches[0].pass && b.patches[0].mae == 0.0 && b.patches[0].max_abs_delta == 0.0
+    assert b.patches[1].name == "p\"2" && !b.patches[1].pass
+    assert (b.patches[1].max_abs_delta - 3.5).abs() < 1e-12 && (b.patches[1].mae - 0.25).abs() < 1e-12
+
+    for bad in ["", "[]", "{\"mae\": \"1\"}", "{\"mae\": 1e999}", "{\"patches\": null}",
+        "{\"patches\": [{\"name\": \"x\", \"pass\": 1}]}"] { assert base_cli_err(bad) is .Some(_) }
+}

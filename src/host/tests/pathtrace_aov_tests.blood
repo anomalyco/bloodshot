@@ -1,0 +1,318 @@
+/// Hermetic MetalRT integration tests for BLOODSHOT_AOV_DIR diagnostic AOV export.
+/// Spawns isolated child invocations via `/usr/bin/env` (zero extra FFI symbols)
+/// to verify bit-identical beauty output (denoise_passes = 0 and 2), channel
+/// accuracy across albedo/normal/roughness/depth/id/diffuse/specular (including
+/// 3+ visible instances with valid associated alpha in `id.exr`), front media,
+/// transmitted sky, RGB transmittance at a holdout and on escape, subset
+/// selection via BLOODSHOT_AOV, overwrite on re-run, and rejection of unknown names.
+namespace bloodshot
+
+priv const AOV_W: u32 = 32u32
+priv const AOV_H: u32 = 32u32
+
+priv fn aov_rm_dir(path: str) -> bool needs { std.os.Libc } {
+    try {
+        std.os.remove_all(path)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn aov_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn aov_write_f32s(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for i in 0..vals.len {
+        let bits = std.f32.to_bits(vals[i])
+        for s in 0..4u32 { out.push(((bits >> (s * 8u32)) & 0xffu32).to_u8()) }
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn aov_probe_zip_half(path: str, w: u32, h: u32) -> bool needs { Host, std.sys.Fs } {
+    let abs = std.sys.Fs.resolve(path) ?? path
+    let words = std.buf.filled<u64>(6, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 6)
+    Host.linear_probe_layer(abs, "", mut meta) == 1 &&
+        meta[0] == w.to_u64() && meta[1] == h.to_u64() && meta[2] == 3 && meta[3] == 1 && meta[4] == 1 && meta[5] == 1
+}
+
+priv fn aov_px(img: DecodedExr, x: u32, y: u32) -> [f32; 4] {
+    let o = (y.to_u64().wrapping_mul(img.width.to_u64()).wrapping_add(x.to_u64())).wrapping_mul(4)
+    [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3]]
+}
+
+priv fn aov_scene(passes: u32, tick: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let sphere = g.add(Mesh3D.sphere(0.55, 3))
+    let small = g.add(Mesh3D.sphere(0.45, 3))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(tick), spp: 4u32, bounces: 2u32, denoise_passes: passes, firefly_limit: 0.0 },
+    )
+    s.instance(sphere, Transform3D.at(v3(-0.75, 0.0, 0.0)), Material3D { albedo: v3(0.8, 0.1, 0.1), roughness: 0.75 })
+    s.instance(sphere, Transform3D.at(v3(0.75, 0.0, 0.0)), Material3D { albedo: v3(0.1, 0.2, 0.8), roughness: 0.35 })
+    s.instance(small, Transform3D.at(v3(0.0, -0.95, 0.0)), Material3D { albedo: v3(0.1, 0.8, 0.2), roughness: 0.55 })
+    s.softbox(panel, v3(0.0, 3.0, 2.0), v3(1.5, 0.0, 0.0), v3(0.0, 0.0, 1.5), v3(20.0, 20.0, 20.0))
+    (move g, move s)
+}
+
+priv fn aov_rgb_diff(a: [f32; 4], b: [f32; 4]) -> f32 { (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() }
+
+priv fn aov_is_finite(v: f32) -> bool { (std.f32.to_bits(v) & 0x7f80_0000u32) != 0x7f80_0000u32 }
+
+priv struct AovRoleSpec { role: str, dir: str = "", filter: str = "" }
+
+priv fn aov_spawn_role(exe: str, spec: AovRoleSpec)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV", "BLOODSHOT_AOV_TEST_ROLE=${spec.role}"]
+    if spec.dir.len > 0 { cmd.args.push("BLOODSHOT_AOV_DIR=${spec.dir}") }
+    if spec.filter.len > 0 { cmd.args.push("BLOODSHOT_AOV=${spec.filter}") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let m = "role ${spec.role} failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln("AOV_FAIL: $m")
+        fail err(ErrorKind.Host, m)
+    }
+}
+
+priv fn aov_dump(path: str, passes: u32) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (g, s) = aov_scene(passes, 0u64)
+    let px = trace_size(g, s, AOV_W, AOV_H)?
+    aov_write_f32s(path, px.view_of())?
+}
+
+// The holdout on the left cuts a unit-radius mist ellipsoid in half.
+// Green full-column optical depth = 0.9375 * 16/15 = 1, blue = 2.
+// The second exposure adds a separate, purely absorbing Air3D pass.
+priv fn aov_media(passes: u32, file: str) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let air = if passes == 0u32 { Air3D {} } else { Air3D { sigma_a: 0.25, distance: 2.0 } }
+    s.begin(Camera3D { eye: v3(0.0,0.0,4.0), target: v3(0.0,0.0,0.0), focus_distance: 4.0, fov_y_deg: 0.3 },
+        Trace3D { spp: 16u32, sample_key: .Some(10u64 + passes.to_u64()), bounces: 1u32, denoise_passes: passes,
+                  exposure: 2.0, air, environment: v3(1.0,0.5,0.25) })
+    s.mist(panel, Transform3D {}, Mist3D { extinction: v3(0.0,0.9375,1.875), source: v3(0.0,1.0,0.5) })
+    s.instance(panel, Transform3D.at(v3(-0.5,0.0,0.0)), Material3D { holdout: true, emission: v3(12.0,0.0,0.0) })
+    let px = trace_size(g, s, AOV_W, AOV_H)?
+    if file.len > 0 { aov_write_f32s("target/aov_test_ref/${file}${passes}.bin", px.view_of())? }
+}
+
+priv fn aov_check_media(dir: str, passes: u32)
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let ref = std.sys.Fs.read("target/aov_test_ref/ref_eye${passes}.bin")?
+    let active = std.sys.Fs.read("target/aov_test_ref/eye${passes}.bin")?
+    assert std.bytes.eq(ref.view_of(), active.view_of())
+    let f = "${dir}/f${10u32 + passes}"
+    for name in ["volume","sky","transmittance","depth"] {
+        assert aov_probe_zip_half("${f}_${name}.exr", AOV_W, AOV_H)
+    }
+    let depth = decode_exr_rgba("${f}_depth.exr")?
+    assert (aov_px(depth,8u32,16u32)[0]-4.0).abs() < 0.01
+    assert aov_px(depth,24u32,16u32)[0] > 50000.0
+    let vol = decode_exr_rgba("${f}_volume.exr")?
+    let sky = decode_exr_rgba("${f}_sky.exr")?
+    let tr = decode_exr_rgba("${f}_transmittance.exr")?
+    let air = if passes == 0u32 { 1.0f32 } else { std.f32.exp(-0.5) }
+    // Mist absorbs no red. Every quartet must carry the full air term.
+    for i in 0..(AOV_W*AOV_H).to_u64() {
+        assert (tr.rgba[4*i]-air).abs()<0.005
+    }
+    for x in [8u32,24u32] {
+        let left = x == 8u32
+        let t = std.f32.exp(if left { -0.5 } else { -1.0 })
+        let v = aov_px(vol,x,16u32)
+        let k = aov_px(sky,x,16u32)
+        let a = aov_px(tr,x,16u32)
+        std.sys.Stdio.eprintln("AOV passes=$passes x=$x green: volume=${v[1]}, sky=${k[1]}, transmittance=${a[1]}")
+        assert aov_rgb_diff(a,[air,t*air,t*t*air,1.0]) < 0.005
+        assert aov_rgb_diff(v,[0.0,2.0*(1.0-t)*air,(1.0-t*t)*air,1.0]) < 0.006
+        let visible = if left { 0.0f32 } else { air }
+        assert aov_rgb_diff(k,[2.0*visible,t*visible,0.5*t*t*visible,1.0]) < 0.005
+        assert v[3] == 1.0 && k[3] == 1.0 && a[3] == 1.0
+    }
+}
+
+priv fn aov_run_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if role == "ref" || role == "media" {
+        let label = if role == "ref" { "ref_eye" } else { "eye" }
+        aov_media(0u32,label)?
+        aov_media(2u32,label)?
+        if role == "media" { return true }
+    }
+    if role == "trans" { aov_media(0u32,"")?; return true }
+    if role == "ref" {
+        aov_dump("target/aov_test_ref/b0.bin", 0u32)?
+        aov_dump("target/aov_test_ref/b2.bin", 2u32)?
+        return true
+    }
+    if role == "p0" {
+        aov_dump("target/aov_test_ref/p0a.bin", 0u32)?
+        // Second run into the same directory must overwrite cleanly without EEXIST.
+        aov_dump("target/aov_test_ref/p0b.bin", 0u32)?
+        return true
+    }
+    if role == "p2" { aov_dump("target/aov_test_ref/p2.bin", 2u32)?; return true }
+    if role == "sub" {
+        let (g0, s0) = aov_scene(0u32, 0u64)
+        let _ = trace_size(g0, s0, AOV_W, AOV_H)?
+        return true
+    }
+    if role == "bad" {
+        let (g0, s0) = aov_scene(0u32, 0u64)
+        return try { let _ = trace_size(g0, s0, AOV_W, AOV_H)?; false } catch { Error { .. } => true }
+    }
+    false
+}
+
+test "bloodshot.gpu: BLOODSHOT_AOV_DIR exports exact linear EXRs without altering beauty bytes" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_AOV_TEST_ROLE") ?? ""
+        if role.len > 0 {
+            if !aov_run_child(role)? {
+                let m = "child $role returned false"
+                std.sys.Stdio.eprintln("AOV_FAIL: $m")
+                fail err(ErrorKind.Host, m)
+            }
+            return
+        }
+        let dir_ref = "target/aov_test_ref"
+        let dir0 = "target/aov_test_p0"
+        let dir2 = "target/aov_test_p2"
+        let dir_sub = "target/aov_test_sub"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer {
+            let _ = aov_rm_dir(dir_ref)
+            let _ = aov_rm_dir(dir0)
+            let _ = aov_rm_dir(dir2)
+            let _ = aov_rm_dir(dir_sub)
+        }
+        let _ = aov_rm_dir(dir_ref)
+        let _ = aov_rm_dir(dir0)
+        let _ = aov_rm_dir(dir2)
+        let _ = aov_rm_dir(dir_sub)
+        std.sys.Fs.make_dir_all(dir_ref)?
+
+        let exe = std.sys.Process.self_path()?
+        aov_spawn_role(exe, AovRoleSpec { role: "ref" })?
+        aov_spawn_role(exe, AovRoleSpec { role: "p0", dir: dir0.clone() })?
+        aov_spawn_role(exe, AovRoleSpec { role: "p2", dir: dir2.clone() })?
+        aov_spawn_role(exe, AovRoleSpec { role: "sub", dir: dir_sub.clone(), filter: " albedo " })?
+        aov_spawn_role(exe, AovRoleSpec { role: "bad", dir: dir_sub.clone(), filter: "albedo,not_a_channel" })?
+
+        let ref0 = std.sys.Fs.read("target/aov_test_ref/b0.bin")?
+        let ref2 = std.sys.Fs.read("target/aov_test_ref/b2.bin")?
+        let p0a = std.sys.Fs.read("target/aov_test_ref/p0a.bin")?
+        let p0b = std.sys.Fs.read("target/aov_test_ref/p0b.bin")?
+        let p2 = std.sys.Fs.read("target/aov_test_ref/p2.bin")?
+        if !std.bytes.eq(ref0.view_of(), p0a.view_of()) { fail err(ErrorKind.Host, "p0a beauty mismatch") }
+        if !std.bytes.eq(ref0.view_of(), p0b.view_of()) { fail err(ErrorKind.Host, "p0b beauty mismatch") }
+        if !std.bytes.eq(ref2.view_of(), p2.view_of()) { fail err(ErrorKind.Host, "p2 beauty mismatch") }
+
+        // denoise_passes = 0: 5 AOVs emitted, diffuse/specular omitted.
+        for name in ["f0_albedo.exr", "f0_normal.exr", "f0_roughness.exr", "f0_depth.exr", "f0_id.exr"] {
+            if !aov_probe_zip_half(std.path.join(dir0, name), AOV_W, AOV_H) { fail err(ErrorKind.Host, "probe p0 $name") }
+        }
+        if aov_file_exists(std.path.join(dir0, "f0_diffuse.exr")) { fail err(ErrorKind.Host, "p0 unexpected diffuse") }
+        if aov_file_exists(std.path.join(dir0, "f0_specular.exr")) { fail err(ErrorKind.Host, "p0 unexpected specular") }
+
+        // Left sphere (8, 16), right sphere (23, 16), bottom 3rd sphere (16, 25), sky (16, 16).
+        let alb = decode_exr_rgba(std.path.join(dir0, "f0_albedo.exr"))?
+        let alb_l = aov_px(alb, 8u32, 16u32)
+        let alb_r = aov_px(alb, 23u32, 16u32)
+        let alb_b = aov_px(alb, 16u32, 25u32)
+        if !(alb_l[0] > 0.6 && alb_l[1] < 0.2 && alb_l[2] < 0.2) { fail err(ErrorKind.Host, "alb_l=${alb_l[0]},${alb_l[1]},${alb_l[2]}") }
+        if !(alb_r[2] > 0.6 && alb_r[0] < 0.2) { fail err(ErrorKind.Host, "alb_r=${alb_r[0]},${alb_r[1]},${alb_r[2]}") }
+        if !(alb_b[1] > 0.6 && alb_b[0] < 0.2) { fail err(ErrorKind.Host, "alb_b=${alb_b[0]},${alb_b[1]},${alb_b[2]}") }
+
+        let nrm = decode_exr_rgba(std.path.join(dir0, "f0_normal.exr"))?
+        let nrm_l = aov_px(nrm, 8u32, 16u32)
+        let nlen = (nrm_l[0] * nrm_l[0] + nrm_l[1] * nrm_l[1] + nrm_l[2] * nrm_l[2]).sqrt()
+        if !(aov_is_finite(nrm_l[0]) && aov_is_finite(nrm_l[1]) && aov_is_finite(nrm_l[2])) { fail err(ErrorKind.Host, "nrm non-finite") }
+        if !(nrm_l[2] > 0.7 && (nlen - 1.0).abs() < 0.1) { fail err(ErrorKind.Host, "nrm_l=${nrm_l[0]},${nrm_l[1]},${nrm_l[2]}") }
+
+        let rgh = decode_exr_rgba(std.path.join(dir0, "f0_roughness.exr"))?
+        let rgh_l = aov_px(rgh, 8u32, 16u32)
+        let rgh_r = aov_px(rgh, 23u32, 16u32)
+        let rgh_bg = aov_px(rgh, 16u32, 16u32)
+        if !((rgh_l[0] - 0.75).abs() < 0.05 && (rgh_r[0] - 0.35).abs() < 0.05 && rgh_bg[0] < -0.5) { fail err(
+            ErrorKind.Host, "rgh=${rgh_l[0]},${rgh_r[0]},${rgh_bg[0]}"
+        ) }
+
+        let dep = decode_exr_rgba(std.path.join(dir0, "f0_depth.exr"))?
+        let dep_l = aov_px(dep, 8u32, 16u32)
+        let dep_bg = aov_px(dep, 16u32, 16u32)
+        if !(aov_is_finite(dep_l[0]) && dep_l[0] > 2.5 && dep_l[0] < 4.0 && dep_l[0] < dep_bg[0]) { fail err(
+            ErrorKind.Host, "dep=${dep_l[0]},${dep_bg[0]}"
+        ) }
+
+        // 3 visible instances (ordinals 0, 1, 2) must decode through linear_preview_emit with A == 1.0 on hits and A == 0.0 on misses.
+        let id = decode_exr_rgba(std.path.join(dir0, "f0_id.exr"))?
+        let id_l = aov_px(id, 8u32, 16u32)
+        let id_r = aov_px(id, 23u32, 16u32)
+        let id_b = aov_px(id, 16u32, 25u32)
+        let id_bg = aov_px(id, 16u32, 16u32)
+        if !(aov_rgb_diff(id_l, id_r) > 0.15 && aov_rgb_diff(id_l, id_b) > 0.15 && aov_rgb_diff(id_r, id_b) > 0.15) {
+            fail err(
+                ErrorKind.Host,
+                "id_rgb collision l=${id_l[0]},${id_l[1]},${id_l[2]} r=${id_r[0]},${id_r[1]},${id_r[2]} b=${id_b[0]},${id_b[1]},${id_b[2]}"
+            )
+        }
+        if !(id_bg[0] == 0.0 && id_bg[1] == 0.0 && id_bg[2] == 0.0 && id_bg[3] == 0.0) {
+            fail err(ErrorKind.Host, "id_bg=${id_bg[0]},${id_bg[1]},${id_bg[2]},${id_bg[3]}")
+        }
+        if !((id_l[3] - 1.0).abs() < 0.001 && (id_r[3] - 1.0).abs() < 0.001 && (id_b[3] - 1.0).abs() < 0.001) {
+            fail err(ErrorKind.Host, "id_a=${id_l[3]},${id_r[3]},${id_b[3]}")
+        }
+
+        // denoise_passes = 2: all 7 AOVs emitted, including pre-atrous diffuse and specular.
+        for name in [
+            "f0_albedo.exr", "f0_normal.exr", "f0_roughness.exr", "f0_depth.exr", "f0_id.exr", "f0_diffuse.exr",
+            "f0_specular.exr"
+        ] {
+            if !aov_probe_zip_half(std.path.join(dir2, name), AOV_W, AOV_H) { fail err(ErrorKind.Host, "probe p2 $name") }
+        }
+        let dif = decode_exr_rgba(std.path.join(dir2, "f0_diffuse.exr"))?
+        let dif_l = aov_px(dif, 8u32, 16u32)
+        if !(aov_is_finite(dif_l[0]) && dif_l[0] > 0.0) { fail err(ErrorKind.Host, "diffuse=${dif_l[0]}") }
+        let spc = decode_exr_rgba(std.path.join(dir2, "f0_specular.exr"))?
+        let spc_r = aov_px(spc, 23u32, 16u32)
+        if !(aov_is_finite(spc_r[0]) && spc_r[0] >= 0.0) { fail err(ErrorKind.Host, "specular=${spc_r[0]}") }
+
+        for name in ["volume","sky","transmittance"] {
+            assert !aov_file_exists("${dir0}/f0_${name}.exr") && !aov_file_exists("${dir2}/f0_${name}.exr")
+        }
+        aov_spawn_role(exe, AovRoleSpec { role: "media", dir: dir_sub.clone(), filter: "depth, volume, sky, transmittance" })?
+        aov_check_media(dir_sub,0u32)?
+        aov_check_media(dir_sub,2u32)?
+        assert !aov_file_exists("${dir_sub}/f10_albedo.exr")
+        aov_spawn_role(exe, AovRoleSpec { role: "trans", dir: dir2.clone(), filter: "transmittance" })?
+        assert aov_probe_zip_half("${dir2}/f10_transmittance.exr", AOV_W, AOV_H)
+        let combined = std.sys.Fs.read("${dir_sub}/f10_transmittance.exr")?
+        let isolated = std.sys.Fs.read("${dir2}/f10_transmittance.exr")?
+        assert std.bytes.eq(combined.view_of(), isolated.view_of())
+        for name in ["volume","sky","albedo","id"] { assert !aov_file_exists("${dir2}/f10_${name}.exr") }
+
+        // BLOODSHOT_AOV subset writes only the requested channel.
+        if !aov_probe_zip_half(std.path.join(dir_sub, "f0_albedo.exr"), AOV_W, AOV_H) { fail err(ErrorKind.Host, "probe sub albedo") }
+        if aov_file_exists(std.path.join(dir_sub, "f0_normal.exr")) { fail err(ErrorKind.Host, "sub unexpected normal") }
+        if aov_file_exists(std.path.join(dir_sub, "f0_id.exr")) { fail err(ErrorKind.Host, "sub unexpected id") }
+    }
+}

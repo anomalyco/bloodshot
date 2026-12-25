@@ -1,0 +1,300 @@
+/// Hermetic regression tests for compacted multi-wave and scalar adaptive sampling:
+/// 1. adaptive_error == 0.0 is deterministic and bit-identical to BLOODSHOT_ADAPTIVE_ERROR=0,
+///    and repeated adaptive runs (denoise_passes == 0) are bit-identical.
+/// 2. A flat low-variance scene (constant dome sky + opaque matte floor) terminates near min_spp
+///    in the compacted 4-lane quartet path and stays accurate in the scalar fallback.
+/// 3. A high-variance glossy/area-light scene with silhouettes takes more samples than the flat
+///    scene and preserves high PSNR vs the fixed-budget reference (both raw and denoised,
+///    including non-multiple-of-16 dimensions, non-multiple-of-16 spp, and min_spp >= spp).
+/// 4. Invalid adaptive_error values (< 0, NaN, +Inf, -Inf) are rejected cleanly.
+namespace bloodshot
+
+priv fn adapt_finite(v: f32) -> bool {
+    (std.f32.to_bits(v) & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+priv fn adapt_rm_dir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.remove_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn adapt_write_f32s(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for i in 0..vals.len() {
+        let bits = std.f32.to_bits(vals[i])
+        for sh in 0..4u32 { out.push(((bits >> (sh * 8u32)) & 0xffu32).to_u8()) }
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn adapt_bits_eq(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+priv fn adapt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn adapt_tm_srgb(v: f32) -> f64 {
+    let c = if v > 0.0f32 { v.to_f64() } else { 0.0 }
+    let x = c / (1.0 + c)
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn adapt_rgb_psnr_tm(a: [f32], b: [f32]) -> f64 {
+    let n = a.len() / 4
+    let se: f64 = 0.0
+    for i in 0..n {
+        for c in 0..3 {
+            let d = adapt_tm_srgb(a[4 * i + c]) - adapt_tm_srgb(b[4 * i + c])
+            se += d * d
+        }
+    }
+    let mse = se / (3.0 * n.to_f64())
+    if mse <= 1.0e-15 { 99.0 } else { -10.0 * std.f64.log10(mse) }
+}
+
+priv fn adapt_max_abs_rgb(a: [f32], b: [f32]) -> f32 {
+    let n = a.len() / 4
+    let mx = 0.0f32
+    for i in 0..n {
+        for c in 0..3 {
+            let d = std.f32.abs(a[4 * i + c] - b[4 * i + c])
+            if d > mx { mx = d }
+        }
+    }
+    mx
+}
+
+priv fn adapt_assert_finite(px: [f32]) fails { Error } {
+    for i in 0..px.len() {
+        if !adapt_finite(px[i]) { fail err(ErrorKind.Host, "non-finite adaptive output at index $i") }
+    }
+}
+
+// Parse avg=<digits>[.<digits>] from trace: adaptive stderr output.
+priv fn adapt_parse_avg(text: str) -> f64 fails { Error } {
+    let n = text.len()
+    let i = 0u64
+    while i + 5 < n {
+        if text.byte(i) == 'a' && text.byte(i + 1) == 'v' && text.byte(i + 2) == 'g' && text.byte(i + 3) == '=' {
+            let j = i + 4
+            let whole: f64 = 0.0
+            let digits = 0u64
+            while j < n && text.byte(j) >= '0' && text.byte(j) <= '9' {
+                whole = whole * 10.0f64 + (text.byte(j) - '0').to_f64()
+                j += 1
+                digits += 1
+            }
+            if digits == 0 { break }
+            let frac: f64 = 0.0
+            let scale: f64 = 0.1
+            if j < n && text.byte(j) == '.' {
+                j += 1
+                while j < n && text.byte(j) >= '0' && text.byte(j) <= '9' {
+                    frac += (text.byte(j) - '0').to_f64() * scale
+                    scale *= 0.1f64
+                    j += 1
+                }
+            }
+            return whole + frac
+        }
+        i += 1
+    }
+    fail err(ErrorKind.Host, "missing avg= in BLOODSHOT_GPU_INFO output: $text")
+}
+
+// Constant bright environment + matte floor: sky misses (rough == -1) and flat diffuse pixels
+// both have low radiance variance and terminate near min_spp in the compacted quartet path.
+priv fn adapt_flat_scene(spp: u32, min_spp: u32, adaptive_error: f32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.8, 3.5), target: v3(0.0, 0.4, 0.0), fov_y_deg: 40.0, focus_distance: 3.5 }
+    s.begin(cam, Trace3D {
+        spp, min_spp, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, adaptive_error
+        environment: v3(0.75, 0.8, 0.85), sample_key: .Some(101u64)
+    })
+    let floor = Transform3D.at(v3(0.0, 0.0, 0.0)).pitch(-std.f32.PI * 0.5).scaled(20.0, 20.0, 1.0)
+    s.instance(panel, floor, Material3D { albedo: v3(0.6, 0.6, 0.6), roughness: 1.0 })
+    (move g, move s)
+}
+
+// Varied glossy + matte + competing small softboxes + partial shadow blocker for genuine MC variance.
+priv fn adapt_noisy_scene(spp: u32, min_spp: u32, adaptive_error: f32, passes: u32, split_glass: bool) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.42, 3))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.7, 3.2), target: v3(0.0, 0.15, 0.0), fov_y_deg: 36.0, focus_distance: 3.2 }
+    s.begin(cam, Trace3D {
+        spp, min_spp, bounces: 4u32, denoise_passes: passes, firefly_limit: 12.0, adaptive_error, split_glass
+        environment: v3(0.08, 0.09, 0.11), sample_key: .Some(202u64)
+    })
+    let floor = Transform3D.at(v3(0.0, -0.42, 0.0)).pitch(-std.f32.PI * 0.5).scaled(12.0, 12.0, 1.0)
+    s.instance(panel, floor, Material3D { albedo: v3(0.5, 0.45, 0.42), roughness: 0.25 })
+    let back = Transform3D.at(v3(0.0, 1.0, -1.8)).scaled(12.0, 6.0, 1.0)
+    s.instance(panel, back, Material3D { albedo: v3(0.45, 0.38, 0.35), roughness: 0.6 })
+    s.instance(ball, Transform3D.at(v3(-0.48, 0.0, 0.0)), Material3D { albedo: v3(0.85, 0.72, 0.4), metallic: 0.9, roughness: 0.18 })
+    s.instance(ball, Transform3D.at(v3(0.48, 0.0, 0.15)), Material3D { albedo: v3(0.75, 0.18, 0.16), roughness: 0.28 })
+    s.softbox(panel, v3(1.8, 2.2, 1.4), v3(0.25, 0.0, 0.0), v3(0.0, 0.0, 0.25), v3(60.0, 48.0, 32.0))
+    s.softbox(panel, v3(-2.1, 2.0, 1.1), v3(0.25, 0.0, 0.0), v3(0.0, 0.0, 0.25), v3(28.0, 42.0, 68.0))
+    s.softbox(panel, v3(0.0, 2.6, -0.4), v3(0.3, 0.0, 0.0), v3(0.0, 0.0, 0.3), v3(52.0, 52.0, 52.0))
+    s.softbox(panel, v3(2.4, 0.9, -0.8), v3(0.0, 0.25, 0.0), v3(0.0, 0.0, 0.25), v3(44.0, 24.0, 18.0))
+    s.softbox(panel, v3(-2.4, 0.8, -0.9), v3(0.0, 0.25, 0.0), v3(0.0, 0.0, 0.25), v3(18.0, 36.0, 54.0))
+    s.softbox(panel, v3(0.6, 1.5, 2.8), v3(0.25, 0.0, 0.0), v3(0.0, 0.25, 0.0), v3(35.0, 35.0, 30.0))
+    (move g, move s)
+}
+
+priv fn adapt_spawn(exe: str, role: str, aerr_env: str, no_quartet: bool, gpu_info: bool) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_SPP", "-u", "BLOODSHOT_BOUNCES", "-u", "BLOODSHOT_ADAPTIVE_ERROR",
+        "-u", "BLOODSHOT_DENOISE", "-u", "BLOODSHOT_NO_QUARTET", "-u", "BLOODSHOT_GPU_INFO",
+        "BLOODSHOT_ADAPT_TEST_ROLE=$role",
+    ]
+    if aerr_env.len() > 0 { cmd.args.push("BLOODSHOT_ADAPTIVE_ERROR=$aerr_env") }
+    if no_quartet { cmd.args.push("BLOODSHOT_NO_QUARTET=1") }
+    if gpu_info { cmd.args.push("BLOODSHOT_GPU_INFO=1") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Host, "adaptive child '$role' failed: ${out.stdout} ${out.stderr}")
+    }
+    out.stderr
+}
+
+priv fn adapt_run_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if role == "zero_unset" || role == "zero_env" {
+        let (g, s) = adapt_noisy_scene(32u32, 16u32, 0.0f32, 0u32, false)
+        let px = trace_size(g, s, 32u32, 32u32)?
+        adapt_assert_finite(px.view_of())?
+        adapt_write_f32s("target/adapt_test/$role.bin", px.view_of())?
+        return true
+    }
+    if role == "flat_info" {
+        let (g, s) = adapt_flat_scene(128u32, 16u32, 0.015f32)
+        let px = trace_size(g, s, 64u32, 64u32)?
+        adapt_assert_finite(px.view_of())?
+        return true
+    }
+    if role == "flat_scalar" {
+        let (g, s) = adapt_flat_scene(64u32, 16u32, 0.02f32)
+        let px = trace_size(g, s, 32u32, 32u32)?
+        adapt_assert_finite(px.view_of())?
+        return true
+    }
+    if role == "noisy_info" {
+        let (g, s) = adapt_noisy_scene(128u32, 16u32, 0.015f32, 0u32, false)
+        let px = trace_size(g, s, 64u32, 64u32)?
+        adapt_assert_finite(px.view_of())?
+        return true
+    }
+    if role == "noisy_tight" {
+        let (g, s) = adapt_noisy_scene(128u32, 16u32, 0.005f32, 0u32, false)
+        let px = trace_size(g, s, 64u32, 64u32)?
+        adapt_assert_finite(px.view_of())?
+        return true
+    }
+    false
+}
+
+test "bloodshot.gpu: adaptive sampling preserves zero parity, terminates on flat scenes, refines glossy scenes, and rejects invalid inputs" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_ADAPT_TEST_ROLE") ?? ""
+        if role.len() > 0 {
+            if !adapt_run_child(role)? { fail err(ErrorKind.Host, "unknown adaptive test role '$role'") }
+            return
+        }
+        let dir = "target/adapt_test"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer { let _ = adapt_rm_dir(dir) }
+        let _ = adapt_rm_dir(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let exe = std.sys.Process.self_path()?
+
+        // 1. adaptive_error == 0.0 is bit-identical across runs and with BLOODSHOT_ADAPTIVE_ERROR=0.
+        let (g0a, s0a) = adapt_noisy_scene(32u32, 16u32, 0.0f32, 0u32, false)
+        let (g0b, s0b) = adapt_noisy_scene(32u32, 16u32, 0.0f32, 0u32, false)
+        let p0a = trace_size(g0a, s0a, 32u32, 32u32)?
+        let p0b = trace_size(g0b, s0b, 32u32, 32u32)?
+        assert adapt_bits_eq(p0a.view_of(), p0b.view_of())
+        let _ = adapt_spawn(exe, "zero_unset", "", false, false)?
+        let _ = adapt_spawn(exe, "zero_env", "0", false, false)?
+        let b_unset = std.sys.Fs.read("target/adapt_test/zero_unset.bin")?
+        let b_env = std.sys.Fs.read("target/adapt_test/zero_env.bin")?
+        assert adapt_bytes_eq(b_unset.view_of(), b_env.view_of())
+
+        // Repeated raw adaptive runs are also deterministic (bit-identical).
+        let (ga1, sa1) = adapt_noisy_scene(64u32, 16u32, 0.02f32, 0u32, false)
+        let (ga2, sa2) = adapt_noisy_scene(64u32, 16u32, 0.02f32, 0u32, false)
+        let pa1 = trace_size(ga1, sa1, 37u32, 29u32)?
+        let pa2 = trace_size(ga2, sa2, 37u32, 29u32)?
+        adapt_assert_finite(pa1.view_of())?
+        assert adapt_bits_eq(pa1.view_of(), pa2.view_of())
+
+        // 2. Flat sky + matte floor terminates near min_spp (16) and matches reference.
+        let flat_err = adapt_spawn(exe, "flat_info", "", false, true)?
+        let flat_avg = adapt_parse_avg(flat_err)?
+        assert flat_avg >= 16.0 && flat_avg <= 18.0
+        let (gf_ref, sf_ref) = adapt_flat_scene(128u32, 16u32, 0.0f32)
+        let (gf_ad, sf_ad) = adapt_flat_scene(128u32, 16u32, 0.015f32)
+        let pf_ref = trace_size(gf_ref, sf_ref, 32u32, 32u32)?
+        let pf_ad = trace_size(gf_ad, sf_ad, 32u32, 32u32)?
+        adapt_assert_finite(pf_ad.view_of())?
+        assert adapt_max_abs_rgb(pf_ref.view_of(), pf_ad.view_of()) < 0.05f32
+        assert adapt_rgb_psnr_tm(pf_ref.view_of(), pf_ad.view_of()) >= 48.0
+        let _ = adapt_spawn(exe, "flat_scalar", "", true, false)?
+
+        // 3. High-variance glossy scene allocates more samples than flat and keeps high PSNR.
+        let noisy_err = adapt_spawn(exe, "noisy_info", "", false, true)?
+        let noisy_avg = adapt_parse_avg(noisy_err)?
+        assert noisy_avg > flat_avg + 2.0 && noisy_avg < 120.0
+        let tight_err = adapt_spawn(exe, "noisy_tight", "", false, true)?
+        let tight_avg = adapt_parse_avg(tight_err)?
+        assert tight_avg > noisy_avg + 10.0
+        let (gn_ref, sn_ref) = adapt_noisy_scene(128u32, 16u32, 0.0f32, 1u32, true)
+        let (gn_ad, sn_ad) = adapt_noisy_scene(128u32, 16u32, 0.02f32, 1u32, true)
+        let pn_ref = trace_size(gn_ref, sn_ref, 37u32, 29u32)?
+        let pn_ad = trace_size(gn_ad, sn_ad, 37u32, 29u32)?
+        adapt_assert_finite(pn_ad.view_of())?
+        assert adapt_rgb_psnr_tm(pn_ref.view_of(), pn_ad.view_of()) >= 36.0
+
+        // Edge shapes: min_spp >= spp and non-multiple-of-16 spp / min_spp = 8.
+        let (ge1, se1) = adapt_noisy_scene(16u32, 16u32, 0.02f32, 0u32, false)
+        let pe1 = trace_size(ge1, se1, 17u32, 13u32)?
+        adapt_assert_finite(pe1.view_of())?
+        let (ge2, se2) = adapt_noisy_scene(20u32, 8u32, 0.02f32, 1u32, false)
+        let pe2 = trace_size(ge2, se2, 19u32, 15u32)?
+        adapt_assert_finite(pe2.view_of())?
+
+        // 4. Invalid adaptive_error values are rejected cleanly.
+        let bads: [f32; 5] = [-0.001f32, -1.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+        for bad in bads {
+            let (gb, sb) = adapt_flat_scene(16u32, 8u32, bad)
+            let accepted = try {
+                let _ = trace_size(gb, sb, 8u32, 8u32)?
+                true
+            } catch {
+                Error { .. } => false
+            }
+            assert !accepted
+        }
+    }
+}

@@ -1,0 +1,471 @@
+/// Native Metal procedural shader rects: blood-lang.org's WebGL2 shaders, run at device resolution.
+///
+/// CPU-emitted dither (run-length merged triangles) prints 2 pt == 4x4 px cells and fights Metal's
+/// 4096-triangle cap. A `ShaderInst` instead describes one rect and its parameters; the runner packs
+/// the frame's rects into 16-float `ShaderRect`s and `src/mac/shader_mac.m` shades them in one
+/// compute pass (`shader_stamp_pass`) straight into the base layer's BGRA8 bytes, after readback and
+/// before MacroLens, on a `SHADER_CELL_PX` (2 px == 1 pt at Retina) interleaved-gradient-noise grid,
+/// exactly like the site's canvases at `devicePixelRatio = 2`.
+///
+/// - `ShaderKind.CausticBar`: `BenchCharts.tsx`'s caustic-void bar. `rect` is the full 100% track;
+///   the bar fills `[0, frac]` with FBM caustics (`energy` heats the tip toward coral and stirs the
+///   ribbons) and the rest is the 45° hatched saved-time void with its 1 px frame.
+/// - `ShaderKind.CausticDrop`: `CausticDrop.tsx`'s refracting ruby-glass Blood drop. `rect` is the
+///   drop's bounding box (`h * 0.752 / 0.98272` by `h`).
+///
+/// - `ShaderKind.Surface`: a lit surface material (`src/gpu/surface.blood`), the stuff a card or
+///   panel is made of.
+///
+/// - `ShaderKind.OpticalBeam`: a volumetric laser beam with a white-hot core, a sheath and glow of
+///   its tint, and an anamorphic impact flare at its head (a vertical plasma needle, a long faint
+///   streak, an ember halation). It is light added to the frame in linear light, so it glows
+///   over whatever is beneath it and never reads as a flat vector line. `optical_beam_rect` builds
+///   its rect; `BEAM_CRIMSON` and `BEAM_SILVER` are calibrated tints.
+/// - `ShaderKind.HatchSpan`: a translucent 45° hatched band with a top hairline, revealed left to
+///   right: the saved-time gap between two beams, with a knock-out for a label.
+/// - `ShaderKind.InkWater`: the site's hero ink water (`src/gpu/ink_water.blood`), a backdrop
+///   laid *under* what its pass holds; it packs as three rects and runs its own kernel
+///   (`src/mac/shader_ink_mac.m`) before the other stamps.
+///
+/// `alpha` thins the stipple like the site's row alpha (the bar's `lit * alpha`, the drop's ink),
+/// fades a surface and dims a beam's or a hatch's light.
+namespace bloodshot.gpu
+
+/// Device pixels per dither cell: 2 px == 1 pt at Retina 2x (the site's `round(dpr * 1.1)`).
+pub const SHADER_CELL_PX: f32 = 2.0
+/// Floats per packed `ShaderRect` (`src/mac/shader_mac.m`).
+pub const SHADER_STRIDE: u64 = 16
+/// Rects in a single GPU upload (`BM_SH_MAX_RECTS`).
+pub const SHADER_MAX_RECTS: u64 = 256
+/// Reserve one upload per layer plus one for the base, without growing in draw.
+pub const SHADER_FRAME_CAP: u64 = (1 + LAYER_MAX) * SHADER_MAX_RECTS
+
+pub const SHADER_KIND_BAR: f32 = 1.0
+pub const SHADER_KIND_DROP: f32 = 2.0
+/// A lit SDF surface material (`src/gpu/surface.blood`).
+pub const SHADER_KIND_SURFACE: f32 = 3.0
+pub const SHADER_KIND_BEAM: f32 = 4.0
+pub const SHADER_KIND_HATCH: f32 = 5.0
+/// An `InkWater` backdrop head rect (`src/gpu/ink_water.blood`; `INK_RECTS` rects in all).
+pub const SHADER_KIND_INK: f32 = 6.0
+/// Payload rects that follow an `InkWater` head (two per `SHADER_KIND_INK` rect; slot 8 is `0.0`,
+/// and standard stamp passes such as `src/linux/stamps.c` skip every `kind > 5.5`).
+///
+/// Wire-tag `7.0` disambiguation invariant (shared with `SHADER_KIND_CUSTOM`):
+/// - `src/mac/shader_ink_mac.m` only enters on `SHADER_KIND_INK` (`6.0`) and reads the next two rects.
+/// - `src/mac/shader_custom_mac.m` matches a `7.0` rect only when slot 6 (`alpha`) is finite and
+///   `>= 0.004` AND the immediately following rect is `SHADER_KIND_CUSTOM_PAYLOAD` (`8.0`). Because
+///   an `InkWater` pulse rect stores pulse data in slot 6 (not `0.0`), the trailing `8.0` payload
+///   rect is the true disambiguator: never emit an orphan `8.0` rect after `SHADER_KIND_INK_PULSES`,
+///   and never emit `SHADER_KIND_CUSTOM` without its trailing `8.0` payload.
+/// - Do not change either wire tag without updating Metal, Linux, and Windows shader readers together.
+pub const SHADER_KIND_INK_PULSES: f32 = 7.0
+/// A custom MSL kernel stamp (head rect; `CUSTOM_RECTS` rects in all).
+/// Intentionally shares wire tag `7.0` with `SHADER_KIND_INK_PULSES`; see its disambiguation
+/// invariant above (always immediately followed by `SHADER_KIND_CUSTOM_PAYLOAD` `8.0`).
+pub const SHADER_KIND_CUSTOM: f32 = 7.0
+/// The payload rect that follows a custom head: params 6..15 in slots 1..10, field change in 11..15.
+pub const SHADER_KIND_CUSTOM_PAYLOAD: f32 = 8.0
+/// The 16-float rects a `ShaderKind.Custom` packs: its head and its parameter payload.
+pub const CUSTOM_RECTS: u64 = 2
+
+/// An incandescent crimson beam: a pure red sheath (`#FF1016`) whose flare burns orange.
+pub const BEAM_CRIMSON: ui.Color = ui.Color { r: 1.0, g: 0.005, b: 0.008, a: 1.0 }
+/// A cool luminous silver-ice beam (`#D8E4F0`); give it a low `glow` (about 0.125) for a hairline
+/// with a soft glint where a full-glow beam has a hard flare.
+pub const BEAM_SILVER: ui.Color = ui.Color { r: 0.687, g: 0.775, b: 0.871, a: 1.0 }
+/// The flare's settled level and the level it erupts to on impact.
+pub const FLARE_SETTLED: f32 = 1.0
+pub const FLARE_ERUPT: f32 = 1.6
+
+/// What a shader rect draws.
+pub enum ShaderKind {
+    /// The caustic-void bar: Blood's bar fills `[0, frac]` of the track; `energy` (0..1, e.g. the
+    /// spring's speed) heats and stirs it; `seed` picks its caustic field (the site uses row + 5);
+    /// `hatch_alpha` shows the hatched void past the bar; `muted` blends the fill to flat 0.20 grey
+    /// (a baseline track); the hatch skips `[knock_x0, knock_x1]` (pt from the track's left) so a
+    /// label can sit in the void.
+    ///
+    /// `sheet` prints it in blood-lang.org's current sheet inks instead: crimson `#DC1F3A` on the
+    /// `#0A0A0A` ground, with a wet `#F46876` tip. A sheet bar that is shortening leaves a `wake`:
+    /// ink thinning out from the bar's end to `wake` (0..1 of the track, where its far end still
+    /// is), printed over whatever the void already holds (a `HatchSpan` stamped before it).
+    CausticBar {
+        frac: f32, energy: f32, seed: f32, hatch_alpha: f32, muted: f32, knock_x0: f32, knock_x1: f32,
+        sheet: bool = false, wake: f32 = 0.0
+    }
+    /// The caustic Blood drop, its caustics running at `time_scale` x the stamp's time. `sheet`
+    /// prints it in the sheet inks (`#DC1F3A` on `#0A0A0A`), like a sheet `CausticBar`.
+    /// `solid` prints the site's plain `BloodDrop` instead: the same outline filled with flat
+    /// `#DC1F3A`, anti-aliased on its SDF, with no caustics and no dither.
+    CausticDrop { time_scale: f32, sheet: bool = false, solid: bool = false }
+    /// A lit surface material filling `rect` (`src/gpu/surface.blood`): the stuff a card or panel
+    /// is made of. The stamp's time is unused.
+    Surface { surface: Surface }
+    /// A volumetric optical beam. Its rect is its optical field (`optical_beam_rect`): the beam
+    /// leaves the middle of the rect's left edge and runs right to its head at `head` (0..1 of
+    /// the rect's width); half the rect's height is how far the flare's vertical streak reaches.
+    ///
+    /// - `flare_energy`: the impact flare at the head. 0 is a bare beam, `FLARE_SETTLED` (1.0) a
+    ///   steady beacon, `FLARE_ERUPT` (1.6) the flash of an impact; ease it back to 1.0 and the
+    ///   needle shortens and the halation calms with it.
+    /// - `tint` (linear) x `glow`: the radiance of the sheath, the wide glow and the flare's
+    ///   halation. The core is always near white; the flare falls off steeply with the radiance,
+    ///   so a dim `glow` turns the hard white needle into a soft glint with no halation.
+    /// - `core_pt`: sigma of the Gaussian core in points (1.0 = about 2 px at 1080p); the sheath
+    ///   and glow scale with it.
+    /// - `needle_pt`: half-height of the flare's white-hot vertical needle at energy 1.
+    /// - `seed`: picks the shimmer. The stamp's `time_s` drives it, and every ripple runs a whole
+    ///   number of cycles in 5 s, so a loop of 5 s, 10 s, ... shimmers without a seam.
+    OpticalBeam { head: f32, flare_energy: f32, tint: ui.Color, glow: f32, core_pt: f32, needle_pt: f32, seed: f32 }
+    /// A translucent 45° hatched band over its rect, revealed over `[0, reveal]` of the rect's
+    /// width (the hatch stays anchored to the left edge, so it does not swim while it grows).
+    /// `ink` (linear) is the light the hairlines add; they are `line_pt` wide and `pitch_pt`
+    /// apart, under a hairline along the top edge and over a faint fill (`fill`, a share of the
+    /// ink). `lead_energy` lifts the hatch toward its leading edge (a beam head lighting it as it
+    /// passes). The lines skip `[knock_x0, knock_x1]` (pt from the rect's left, feathered) so a
+    /// label can sit in the band; pass `knock_x1 <= knock_x0` for none. The stamp's time is unused.
+    HatchSpan { reveal: f32, ink: ui.Color, pitch_pt: f32, line_pt: f32, fill: f32, lead_energy: f32, knock_x0: f32, knock_x1: f32 }
+    /// blood-lang.org's hero ink water filling `rect` (`src/gpu/ink_water.blood`): dark wine
+    /// plumes drifting on the stamp's time, warmed by up to six stacking beat pulses. A backdrop:
+    /// it goes under the type, bars and layers already in its pass.
+    InkWater { water: InkWater }
+    /// A custom MSL kernel (src/gpu/shader_registry.blood): shader_id names a registered
+    /// CustomShaderSpec and params is its typed 16-float uniform. The stamp packs as two rects
+    /// (a head and its payload) into the one `SHADER_MAX_RECTS` list every other stamp uses, so
+    /// the GPU canvas, `Budget` and the frame hash all see it; `pack_shader_pass` resolves
+    /// shader_id to the native pipeline handle, which the native host caches by source + entry.
+    /// `zoom` is the camera zoom the stamp was drawn under (the host hands each kernel `u.zoom`).
+    Custom { shader_id: u32, params: [f32; 16], zoom: f32 = 1.0 }
+    /// A stamp with immutable scene-local textures generated from a FieldSpec.
+    Field { field: FieldId, params: [f32; 16], change: [f32; 5], zoom: f32 = 1.0 }
+}
+
+/// One 16-float rect, two for a custom shader or field, three for `InkWater`.
+@budget(max_heap_allocs: 0)
+pub fn ShaderKind.rect_count(k: ShaderKind) -> u64 {
+    match k {
+        ShaderKind.InkWater { .. } => INK_RECTS
+        ShaderKind.Custom { .. } => CUSTOM_RECTS
+        ShaderKind.Field { .. } => CUSTOM_RECTS
+        _ => 1
+    }
+}
+
+/// A custom shader stamp (src/gpu/shader_registry.blood): shader_id names a registered spec and
+/// params is its typed CustomParams.
+@budget(max_heap_allocs: 0)
+pub fn ShaderKind.custom(shader_id: u32, params: [f32; 16]) -> ShaderKind {
+    ShaderKind.Custom { shader_id, params }
+}
+
+/// A plain caustic-void bar: unmuted, no knock-out.
+@budget(max_heap_allocs: 0)
+pub fn ShaderKind.bar(frac: f32, energy: f32, seed: f32, hatch_alpha: f32) -> ShaderKind {
+    ShaderKind.CausticBar { frac, energy, seed, hatch_alpha, muted: 0.0, knock_x0: -1.0, knock_x1: -1.0 }
+}
+
+/// A beam of `tint` with its head at `head` and its flare at `flare_energy`: full glow, a 1 pt
+/// core, a 36 pt needle.
+@budget(max_heap_allocs: 0)
+pub fn ShaderKind.beam(head: f32, flare_energy: f32, tint: ui.Color) -> ShaderKind {
+    ShaderKind.OpticalBeam { head, flare_energy, tint, glow: 1.0, core_pt: 1.0, needle_pt: 36.0, seed: 0.0 }
+}
+
+/// A hatched span of `ink` revealed to `reveal`: 0.75 pt lines 6 pt apart, a 7% fill, no knock-out.
+@budget(max_heap_allocs: 0)
+pub fn ShaderKind.hatch(reveal: f32, ink: ui.Color) -> ShaderKind {
+    ShaderKind.HatchSpan { reveal, ink, pitch_pt: 6.0, line_pt: 0.75, fill: 0.07, lead_energy: 0.0, knock_x0: 0.0, knock_x1: 0.0 }
+}
+
+/// The rect of an `OpticalBeam` that leaves (`x0`, `axis_y`), is `len` points long at `head` 1
+/// and whose flare streak reaches `reach` points above and below the axis.
+@budget(max_heap_allocs: 0)
+pub fn optical_beam_rect(x0: f32, axis_y: f32, len: f32, reach: f32) -> ui.Rect {
+    ui.Rect.new(x0, axis_y - reach, len, 2.0 * reach)
+}
+
+/// One shader stamp this frame: `kind` over `rect` (logical points) at film time `time_s`.
+pub struct ShaderInst {
+    pub rect: ui.Rect
+    pub kind: ShaderKind
+    pub time_s: f32
+    pub alpha: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ShaderInst.zero() -> ShaderInst {
+    ShaderInst { rect: ui.Rect.zero(), kind: ShaderKind.CausticDrop { time_scale: 1.0 }, time_s: 0.0, alpha: 0.0 }
+}
+
+/// `k` with every length it carries in points scaled by `z` (a `CameraPose` zoom): a bar's and a
+/// hatch's knock-out span, a hatch's pitch and line width, a beam's core and needle, a surface's
+/// corner radius and shadow depth. Fractions of the rect (`frac`, `head`, `reveal`, `wake`) and the
+/// device-pixel dither cell are left alone, so a stamp zooms as one object with its rect.
+@budget(max_heap_allocs: 0)
+pub fn ShaderKind.scaled(k: ShaderKind, z: f32) -> ShaderKind {
+    match k {
+        ShaderKind.CausticBar { frac, energy, seed, hatch_alpha, muted, knock_x0, knock_x1, sheet, wake } => {
+            ShaderKind.CausticBar { frac, energy, seed, hatch_alpha, muted, knock_x0: knock_x0 * z, knock_x1: knock_x1 * z, sheet, wake }
+        }
+        ShaderKind.CausticDrop { time_scale, sheet, solid } => ShaderKind.CausticDrop { time_scale, sheet, solid }
+        ShaderKind.Surface { surface } => ShaderKind.Surface { surface: surface.scaled(z) }
+        ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt, needle_pt, seed } => {
+            ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt: core_pt * z, needle_pt: needle_pt * z, seed }
+        }
+        ShaderKind.HatchSpan { reveal, ink, pitch_pt, line_pt, fill, lead_energy, knock_x0, knock_x1 } => {
+            ShaderKind.HatchSpan {
+                reveal, ink, pitch_pt: pitch_pt * z, line_pt: line_pt * z, fill, lead_energy, knock_x0: knock_x0 * z,
+                knock_x1: knock_x1 * z
+            }
+        }
+        ShaderKind.InkWater { water } => ShaderKind.InkWater { water: water.scaled(z) }
+        // A custom shader's parameters are its own; only its rect and the zoom it saw scale.
+        ShaderKind.Custom { shader_id, params, zoom } => ShaderKind.Custom { shader_id, params, zoom: zoom * z }
+        ShaderKind.Field { field, params, change, zoom } => ShaderKind.Field { field, params, change, zoom: zoom * z }
+    }
+}
+
+/// `s` moved to `rect` with its point lengths scaled by `z` (`ShaderKind.scaled`): how a camera
+/// carries a stamp (`CameraPose.apply_shaders`).
+@budget(max_heap_allocs: 0)
+pub fn ShaderInst.placed(s: ShaderInst, rect: ui.Rect, z: f32) -> ShaderInst {
+    ShaderInst { rect, kind: s.kind.scaled(z), time_s: s.time_s, alpha: s.alpha }
+}
+/// Appends `s` as its 16-float `ShaderRect`s (`ShaderKind.rect_count`; (layout documented in `src/mac/shader_mac.m`); it
+/// allocates nothing once `out` is reserved (`PostScratch.shader_params`). `under` says the
+/// target buffer is a pre-comp layer's own: a surface is then laid beneath its content.
+pub fn ShaderInst.pack_into(s: ShaderInst, under: bool, mut out: Vec<f32>) {
+    let r = s.rect
+    match s.kind {
+        ShaderKind.CausticBar { frac, energy, seed, hatch_alpha, muted, knock_x0, knock_x1, sheet, wake } => {
+            // flags: 0 = the classic inks; 1 + wake = the sheet inks and where the wake's far end is.
+            let flags = if sheet { 1.0 + ui.clamp01(wake) } else { 0.0 }
+            push_shader_rect(mut out, SHADER_KIND_BAR, r, [
+                s.time_s, SHADER_CELL_PX, frac, s.alpha, energy, seed, hatch_alpha, muted, knock_x0, knock_x1, flags
+            ])
+        }
+        ShaderKind.CausticDrop { time_scale, sheet, solid } => {
+            // flags: 0 = the classic inks; 1 = the sheet inks; 2 = the solid crimson drop.
+            let w = shader_rect_head(SHADER_KIND_DROP, r)
+            w[SH_SLOT_TIME] = s.time_s
+            w[SH_SLOT_CELL] = SHADER_CELL_PX
+            w[SH_SLOT_ALPHA] = s.alpha
+            w[SH_SLOT_DROP_TIME_SCALE] = time_scale
+            w[SH_SLOT_FLAGS] = if solid { 2.0 } else if sheet { 1.0 } else { 0.0 }
+            push_shader_words(mut out, w)
+        }
+        ShaderKind.Surface { surface } => surface.pack_into(r, s.alpha, under, mut out)
+        ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt, needle_pt, seed } => {
+            push_shader_rect(mut out, SHADER_KIND_BEAM, r, [
+                s.time_s, core_pt, head, s.alpha, flare_energy, seed,
+                tint.r * glow, tint.g * glow, tint.b * glow, needle_pt, 0.0
+            ])
+        }
+        ShaderKind.HatchSpan { reveal, ink, pitch_pt, line_pt, fill, lead_energy, knock_x0, knock_x1 } => {
+            push_shader_rect(mut out, SHADER_KIND_HATCH, r, [
+                pitch_pt, line_pt, reveal, s.alpha, lead_energy, fill, ink.r, ink.g, ink.b, knock_x0, knock_x1
+            ])
+        }
+        ShaderKind.InkWater { water } => water.pack_into(r, s.time_s, s.alpha, mut out)
+        ShaderKind.Custom { shader_id, params, zoom } => {
+            s.pack_custom(CustomPackSpec { under, key: shader_id.to_f32(), params, zoom, change: [0.0f32; 5] }, mut out)
+        }
+        ShaderKind.Field { field, params, change, zoom } => {
+            // Separate namespaces in the frame hash. Both become positive
+            // native pipeline handles before reaching the Metal canvas.
+            s.pack_custom(CustomPackSpec { under, key: -1.0 - field.index().to_f32(), params, zoom, change }, mut out)
+        }
+    }
+}
+
+// 16-float `ShaderRect` slot offsets shared with `src/mac/shader_mac.m` and `src/mac/shader_custom_mac.m`.
+priv const SH_SLOT_KIND: u64 = 0
+priv const SH_SLOT_X: u64 = 1
+priv const SH_SLOT_Y: u64 = 2
+priv const SH_SLOT_W: u64 = 3
+priv const SH_SLOT_H: u64 = 4
+priv const SH_SLOT_TIME: u64 = 5
+priv const SH_SLOT_CELL: u64 = 6
+priv const SH_SLOT_ALPHA: u64 = 8
+priv const SH_SLOT_DROP_TIME_SCALE: u64 = 11
+priv const SH_SLOT_FLAGS: u64 = 15
+priv const SH_CUSTOM_ALPHA: u64 = 6
+priv const SH_CUSTOM_KEY: u64 = 7
+priv const SH_CUSTOM_ZOOM: u64 = 8
+priv const SH_CUSTOM_UNDER: u64 = 9
+priv const SH_CUSTOM_HEAD_PARAMS: u64 = 10
+priv const SH_CUSTOM_HEAD_COUNT: u64 = 6
+priv const SH_CUSTOM_PAYLOAD_PARAMS: u64 = 1
+priv const SH_CUSTOM_PAYLOAD_CHANGE: u64 = 11
+
+priv struct CustomPackSpec {
+    under: bool
+    key: f32
+    params: [f32; 16]
+    zoom: f32
+    change: [f32; 5]
+}
+
+priv fn shader_rect_head(kind: f32, r: ui.Rect) -> [f32; 16] {
+    let w = [0.0f32; 16]
+    w[SH_SLOT_KIND] = kind
+    w[SH_SLOT_X] = r.x
+    w[SH_SLOT_Y] = r.y
+    w[SH_SLOT_W] = r.w
+    w[SH_SLOT_H] = r.h
+    w
+}
+
+priv fn push_shader_words(mut out: Vec<f32>, words: [f32; 16]) {
+    for i in 0..SHADER_STRIDE { out.push(words[i]) }
+}
+
+priv fn push_shader_rect(mut out: Vec<f32>, kind: f32, r: ui.Rect, tail: [f32; 11]) {
+    let w = shader_rect_head(kind, r)
+    for i in 0..11 { w[SH_SLOT_TIME + i] = tail[i] }
+    push_shader_words(mut out, w)
+}
+
+priv fn ShaderInst.pack_custom(s: ShaderInst, spec: CustomPackSpec, mut out: Vec<f32>) {
+    let head = shader_rect_head(SHADER_KIND_CUSTOM, s.rect)
+    head[SH_SLOT_TIME] = s.time_s
+    head[SH_CUSTOM_ALPHA] = s.alpha
+    head[SH_CUSTOM_KEY] = spec.key
+    head[SH_CUSTOM_ZOOM] = spec.zoom
+    head[SH_CUSTOM_UNDER] = if spec.under { 1.0 } else { 0.0 }
+    for j in 0..SH_CUSTOM_HEAD_COUNT { head[SH_CUSTOM_HEAD_PARAMS + j] = spec.params[j] }
+    push_shader_words(mut out, head)
+
+    let payload = [0.0f32; 16]
+    payload[SH_SLOT_KIND] = SHADER_KIND_CUSTOM_PAYLOAD
+    for j in SH_CUSTOM_HEAD_COUNT..SHADER_STRIDE {
+        payload[SH_CUSTOM_PAYLOAD_PARAMS + j - SH_CUSTOM_HEAD_COUNT] = spec.params[j]
+    }
+    for j in 0..5 { payload[SH_CUSTOM_PAYLOAD_CHANGE + j] = spec.change[j] }
+    push_shader_words(mut out, payload)
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.gpu: ShaderInst packs the 16-float ShaderRect layout shader_mac.m reads" {
+    let v: Vec<f32> = []
+    let b = ShaderInst {
+        rect: ui.Rect.new(10.0, 20.0, 300.0, 12.0),
+        kind: ShaderKind.CausticBar { frac: 0.229, energy: 0.5, seed: 7.0, hatch_alpha: 0.9, muted: 0.25, knock_x0: 40.0, knock_x1: 80.0 },
+        time_s: 1.5,
+        alpha: 0.8
+    }
+    b.pack_into(false, mut v)
+    assert v.len() == 16
+    assert v[0] == 1.0 && v[1] == 10.0 && v[2] == 20.0 && v[3] == 300.0 && v[4] == 12.0
+    assert v[5] == 1.5 && v[6] == 2.0 && v[7] == 0.229 && v[8] == 0.8 && v[9] == 0.5
+    assert v[10] == 7.0 && v[11] == 0.9 && v[12] == 0.25 && v[13] == 40.0 && v[14] == 80.0
+    let d = ShaderInst {
+        rect: ui.Rect.new(1.0, 2.0, 30.0, 40.0), kind: ShaderKind.CausticDrop { time_scale: 0.5 }, time_s: 2.0,
+        alpha: 1.0
+    }
+    d.pack_into(false, mut v)
+    assert v.len() == 32 && v[16] == 2.0 && v[20] == 40.0 && v[21] == 2.0 && v[22] == 2.0 && v[24] == 1.0 && v[27] == 0.5
+    let k = ShaderKind.bar(0.5, 0.0, 5.0, 1.0)
+    assert k is ShaderKind.CausticBar { .. }
+    // The classic inks pack flags 0; the sheet inks pack 1 + the wake's far end.
+    assert v[15] == 0.0
+    let w: Vec<f32> = []
+    ShaderInst {
+        rect: ui.Rect.new(0.0, 0.0, 300.0, 14.0),
+        kind: ShaderKind.CausticBar {
+            frac: 0.25, energy: 0.0, seed: 5.0, hatch_alpha: 0.0, muted: 0.0, knock_x0: -1.0, knock_x1: -1.0,
+            sheet: true, wake: 0.5
+        },
+        time_s: 0.0,
+        alpha: 1.0
+    }.pack_into(false, mut w)
+    assert w[0] == 1.0 && w[7] == 0.25 && w[11] == 0.0 && w[15] == 1.5
+}
+
+test "bloodshot.gpu: a CausticDrop is caustic by default and packs flags 0, 1 (sheet inks) or 2 (solid)" {
+    let rect = ui.Rect.new(1.0, 2.0, 30.0, 40.0)
+    let is_solid = match (ShaderKind.CausticDrop { time_scale: 1.0 }) {
+        ShaderKind.CausticDrop { solid, sheet, .. } => solid || sheet, _ => true
+    }
+    assert !is_solid
+    let v: Vec<f32> = []
+    ShaderInst { rect, kind: ShaderKind.CausticDrop { time_scale: 1.0 }, time_s: 0.0, alpha: 1.0 }.pack_into(false, mut v)
+    ShaderInst { rect, kind: ShaderKind.CausticDrop { time_scale: 1.0, sheet: true }, time_s: 0.0, alpha: 1.0 }.pack_into(false, mut v)
+    ShaderInst { rect, kind: ShaderKind.CausticDrop { time_scale: 1.0, solid: true }, time_s: 0.0, alpha: 0.5 }.pack_into(false, mut v)
+    ShaderInst {
+        rect,
+        kind: ShaderKind.CausticDrop { time_scale: 1.0, sheet: true, solid: true },
+        time_s: 0.0,
+        alpha: 1.0
+    }.pack_into(false, mut v)
+    assert v.len() == 64 && v[15] == 0.0 && v[31] == 1.0 && v[47] == 2.0 && v[63] == 2.0
+    assert v[32] == SHADER_KIND_DROP && v[35] == 30.0 && v[36] == 40.0 && v[40] == 0.5
+}
+
+test "bloodshot.gpu: OpticalBeam and HatchSpan pack their KIND 4 and KIND 5 ShaderRects and their builders default sanely" {
+    let v: Vec<f32> = []
+    let tint = ui.Color { r: 1.0, g: 0.02, b: 0.01, a: 1.0 }
+    // A beam from (74, 219) pt, 812.5 pt long, its flare streak reaching 120 pt each way.
+    let rect = optical_beam_rect(74.0, 219.0, 812.5, 120.0)
+    assert rect.x == 74.0 && rect.y == 99.0 && rect.w == 812.5 && rect.h == 240.0
+    let b = ShaderInst {
+        rect,
+        kind: ShaderKind.OpticalBeam { head: 0.348, flare_energy: 1.6, tint, glow: 0.5, core_pt: 1.25, needle_pt: 36.0, seed: 3.0 },
+        time_s: 2.5,
+        alpha: 0.9
+    }
+    b.pack_into(false, mut v)
+    assert v.len() == 16 && v[0] == 4.0 && v[1] == 74.0 && v[2] == 99.0 && v[3] == 812.5 && v[4] == 240.0
+    assert v[5] == 2.5 && v[6] == 1.25 && v[7] == 0.348 && v[8] == 0.9 && v[9] == 1.6 && v[10] == 3.0
+    // The sheath radiance is tint x glow.
+    assert v[11] == 0.5 && v[12] == 0.01 && v[13] == 0.005 && v[14] == 36.0 && v[15] == 0.0
+    let h = ShaderInst {
+        rect: ui.Rect.new(356.75, 273.0, 396.5, 46.0),
+        kind: ShaderKind.HatchSpan {
+            reveal: 0.75, ink: tint, pitch_pt: 6.0, line_pt: 0.75, fill: 0.07, lead_energy: 1.5, knock_x0: 150.0,
+            knock_x1: 250.0
+        },
+        time_s: 9.0,
+        alpha: 0.8
+    }
+    h.pack_into(true, mut v)
+    assert v.len() == 32 && v[16] == 5.0 && v[17] == 356.75 && v[18] == 273.0 && v[19] == 396.5 && v[20] == 46.0
+    assert v[21] == 6.0 && v[22] == 0.75 && v[23] == 0.75 && v[24] == 0.8 && v[25] == 1.5
+    assert v[26] == 0.07 && v[27] == 1.0 && v[28] == 0.02 && v[29] == 0.01 && v[30] == 150.0 && v[31] == 250.0
+    // The builders: a full-glow 1 pt beam with a 36 pt needle, a 6 pt hatch with no knock-out.
+    assert ShaderKind.beam(0.4, FLARE_SETTLED, BEAM_CRIMSON) is ShaderKind.OpticalBeam { .. }
+    assert ShaderKind.hatch(1.0, BEAM_SILVER) is ShaderKind.HatchSpan { .. }
+    assert FLARE_ERUPT > FLARE_SETTLED && BEAM_CRIMSON.r > BEAM_CRIMSON.g * 50.0 && BEAM_SILVER.b > BEAM_SILVER.r
+    let d: Vec<f32> = []
+    ShaderInst { rect, kind: ShaderKind.beam(0.4, FLARE_SETTLED, BEAM_SILVER), time_s: 0.0, alpha: 1.0 }.pack_into(false, mut d)
+    ShaderInst { rect, kind: ShaderKind.hatch(1.0, BEAM_SILVER), time_s: 0.0, alpha: 1.0 }.pack_into(false, mut d)
+    assert d[6] == 1.0 && d[7] == 0.4 && d[9] == 1.0 && d[11] == BEAM_SILVER.r && d[14] == 36.0
+    assert d[21] == 6.0 && d[22] == 0.75 && d[23] == 1.0 && d[26] == 0.07 && d[30] == 0.0 && d[31] == 0.0
+}
+
+test "bloodshot.gpu: a Custom stamp packs two rects (head + payload) and scales its zoom with the camera" {
+    let params = CustomParams.zero().set(0, 3.0).set(7, 2.0).set(15, 9.0).raw()
+    let k = ShaderKind.custom(CUSTOM_SHADER_INK_TRAIL, params)
+    assert k is ShaderKind.Custom { .. } && k.rect_count() == CUSTOM_RECTS
+    let v: Vec<f32> = []
+    ShaderInst { rect: ui.Rect.new(10.0, 20.0, 300.0, 120.0), kind: k.clone(), time_s: 0.5, alpha: 0.9 }.pack_into(false, mut v)
+    // The head: kind, rect, time, alpha, the shader id, the zoom, the under flag, params 0..5.
+    assert v.len() == 32
+    assert v[0] == SHADER_KIND_CUSTOM && v[1] == 10.0 && v[2] == 20.0 && v[3] == 300.0 && v[4] == 120.0
+    assert v[5] == 0.5 && v[6] == 0.9 && v[7] == 1.0 && v[8] == 1.0 && v[9] == 0.0
+    assert v[10] == 3.0 && v[11] == 0.0 && v[15] == 0.0
+    // The payload: KIND 8, then params 6..15.
+    assert v[16] == SHADER_KIND_CUSTOM_PAYLOAD && v[17] == 0.0 && v[18] == 2.0 && v[26] == 9.0 && v[27] == 0.0
+    // A camera zoom carries through the kind, and `under` lands in its slot.
+    let w: Vec<f32> = []
+    ShaderInst { rect: ui.Rect.new(10.0, 20.0, 300.0, 120.0), kind: k.scaled(2.0), time_s: 0.5, alpha: 0.9 }.pack_into(true, mut w)
+    assert w[8] == 2.0 && w[9] == 1.0
+    match k.scaled(2.0) {
+        ShaderKind.Custom { shader_id, params, zoom } => {
+            assert shader_id == CUSTOM_SHADER_INK_TRAIL && params[0] == 3.0 && params[7] == 2.0 && params[1] == 0.0 && zoom == 2.0
+        }
+        _ => assert false
+    }
+}

@@ -1,0 +1,341 @@
+/// Worker specification parsing, fleet JSON validation, and duplicate detection.
+namespace farm
+
+pub struct WorkerSpec {
+    pub name: str
+    pub host: str
+    pub user: Option<str> = .None
+    pub port: u64 = 22
+    pub weight: f64 = 1.0
+    pub is_local: bool = false
+    pub ssh_key: Option<str> = .None
+    pub oidn_lib: Option<str> = .None
+    pub remote_root: Option<str> = .None
+    pub env: Map<str, str> = Map.new()
+}
+
+pub fn worker_clone(w: WorkerSpec) -> WorkerSpec {
+    WorkerSpec {
+        name: w.name.clone(),
+        host: w.host.clone(),
+        user: w.user.clone(),
+        port: w.port,
+        weight: w.weight,
+        is_local: w.is_local,
+        ssh_key: w.ssh_key.clone(),
+        oidn_lib: w.oidn_lib.clone(),
+        remote_root: w.remote_root.clone(),
+        env: env_clone(w.env),
+    }
+}
+
+pub fn worker_target_key(w: WorkerSpec) -> str {
+    if w.is_local { return "local" }
+    let u = match w.user { .Some(s) => s.clone(), .None => "" }
+    "ssh\0$u\0${ascii_lower(w.host)}\0${w.port}"
+}
+
+pub fn worker_ssh_destination(w: WorkerSpec) -> str {
+    match w.user {
+        .Some(u) => "$u@${w.host}",
+        .None => w.host.clone(),
+    }
+}
+
+priv fn default_worker_name(user: Option<str>, host: str, port: u64, is_local: bool) -> str {
+    if is_local { return "local" }
+    let base = match user {
+        .Some(u) => "$u@$host",
+        .None => host.clone(),
+    }
+    if port != 22 { "$base:$port" } else { base }
+}
+
+/// Parse `host`, `user@host`, `user@host:weight`, `local`, or `local:weight`.
+pub fn parse_worker_spec(spec: str) -> WorkerSpec fails { Error } {
+    if spec.trim().is_empty() || spec != spec.trim() {
+        fail usage_err("invalid --worker spec: '$spec'")
+    }
+    if has_whitespace(spec) || has_nul(spec) {
+        fail usage_err("invalid --worker spec (whitespace/NUL): '$spec'")
+    }
+    let user: Option<str> = .None
+    let rest = spec.clone()
+    let at_count = count_byte(rest, '@')
+    if at_count > 1 {
+        fail usage_err("invalid --worker spec (multiple '@'): '$spec'")
+    }
+    if at_count == 1 {
+        let pos = find_byte_opt(rest, '@') ?? 0
+        let u_raw = slice_str(rest, 0, pos)
+        rest = slice_str(rest, pos + 1, rest.len())
+        user = .Some(validate_user(u_raw)?)
+    }
+
+    let weight = 1.0
+    let host = ""
+    if rest.starts_with("[") {
+        let .Some(end_b) = find_byte_opt(rest, ']') else {
+            fail usage_err("invalid bracketed IPv6 worker spec: '$spec'")
+        }
+        if end_b <= 1 {
+            fail usage_err("invalid bracketed IPv6 worker spec: '$spec'")
+        }
+        let host_raw = slice_str(rest, 1, end_b)
+        let tail = slice_str(rest, end_b + 1, rest.len())
+        if !tail.is_empty() {
+            if !tail.starts_with(":") {
+                fail usage_err("invalid --worker spec: '$spec'")
+            }
+            weight = validate_weight_str(slice_str(tail, 1, tail.len()), spec)?
+        }
+        host = validate_host(host_raw, true)?
+    } else if count_byte(rest, ':') > 0 {
+        if count_byte(rest, ':') != 1 {
+            fail usage_err("invalid --worker spec '$spec' (wrap IPv6 addresses in brackets, e.g. [::1]:2)")
+        }
+        let cpos = find_byte_opt(rest, ':') ?? 0
+        let host_raw = slice_str(rest, 0, cpos)
+        let weight_raw = slice_str(rest, cpos + 1, rest.len())
+        if weight_raw.is_empty() {
+            fail usage_err("missing weight after ':' in --worker spec: '$spec'")
+        }
+        weight = validate_weight_str(weight_raw, spec)?
+        host = validate_host(host_raw, false)?
+    } else {
+        host = validate_host(rest, false)?
+    }
+
+    let is_local = host == "local"
+    if is_local && user.is_some() {
+        fail usage_err("local worker must not specify a username: '$spec'")
+    }
+    let name = default_worker_name(user, host, 22, is_local)
+    WorkerSpec { name, host, user, port: 22, weight, is_local }
+}
+
+priv fn json_opt_str_field(obj: std.json.DocNode, key: str, label: str) -> Option<str> fails { Error } {
+    let .Some(node) = obj.get(key) else { return .None }
+    if node.is_null() { return .None }
+    let .Some(s) = node.as_str() else {
+        fail usage_err("$key for '$label' must be a string")
+    }
+    validate_optional_path_str(.Some(s), key, label)?
+}
+
+priv fn is_json_int_raw(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' { return false }
+    }
+    true
+}
+
+pub fn parse_fleet_json(text: str, source_label: str) -> Vec<WorkerSpec> fails { Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        e => fail usage_err("failed to load fleet $source_label: ${e.format()}"),
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        fail usage_err("fleet $source_label must contain a JSON array of worker objects")
+    }
+    let workers: Vec<WorkerSpec> = []
+    let n = root.len()
+    for idx in 0..n {
+        let label = "fleet[$idx]"
+        let .Some(item) = root.at(idx) else {
+            fail usage_err("$label must be a JSON object")
+        }
+        if !item.is_object() {
+            fail usage_err("$label must be a JSON object")
+        }
+        let unknown: Vec<str> = []
+        let fit = item.fields()
+        loop {
+            let .Some(f) = fit.next(item) else { break }
+            let k = f.key_str()
+            if !str_in(k, FLEET_ALLOWED_KEYS) { unknown.push(k) }
+        }
+        if !unknown.is_empty() {
+            unknown.sort()
+            fail usage_err("$label has unknown key(s): ${std.text.join(unknown, ", ")}")
+        }
+
+        let .Some(host_node) = item.get("host") else {
+            fail usage_err("$label.host must be a non-empty string")
+        }
+        let .Some(host_field) = host_node.as_str() else {
+            fail usage_err("$label.host must be a non-empty string")
+        }
+        if host_field.trim().is_empty() || host_field != host_field.trim() {
+            fail usage_err("$label.host must be a non-empty string")
+        }
+
+        let user_field: Option<str> = .None
+        if item.get("user") is .Some(un) {
+            if !un.is_null() {
+                let .Some(us) = un.as_str() else {
+                    fail usage_err("$label.user must be a string")
+                }
+                user_field = .Some(us)
+            }
+        }
+
+        let user: Option<str> = .None
+        let host_raw = host_field.clone()
+        let at_count = count_byte(host_raw, '@')
+        if at_count > 1 {
+            fail usage_err("$label.host has multiple '@': '$host_field'")
+        }
+        if at_count == 1 {
+            let pos = find_byte_opt(host_raw, '@') ?? 0
+            let u_part = slice_str(host_raw, 0, pos)
+            host_raw = slice_str(host_raw, pos + 1, host_raw.len())
+            if user_field is .Some(uf) {
+                if uf != u_part {
+                    fail usage_err("$label sets conflicting user in 'user' and 'host'")
+                }
+            }
+            user = .Some(validate_user(u_part)?)
+        } else if user_field is .Some(uf) {
+            user = .Some(validate_user(uf)?)
+        }
+
+        if host_raw.len() >= 2 && host_raw.starts_with("[") && host_raw.ends_with("]") {
+            host_raw = slice_str(host_raw, 1, host_raw.len() - 1)
+        }
+        let host = validate_host(host_raw, true)?
+        let is_local = host == "local"
+        if is_local && user.is_some() {
+            fail usage_err("$label: local worker must not specify a username")
+        }
+
+        let port = 22u64
+        if item.get("port") is .Some(pn) {
+            if !pn.is_number() || !is_json_int_raw(pn.raw_bytes()) {
+                fail usage_err("$label.port must be an integer in 1..65535")
+            }
+            let .Some(pi) = pn.as_i64() else {
+                fail usage_err("$label.port must be an integer in 1..65535")
+            }
+            if pi < 1 || pi > 65535 {
+                fail usage_err("$label.port must be an integer in 1..65535 (got $pi)")
+            }
+            port = pi.to_u64()
+        }
+        if is_local && port != 22 {
+            fail usage_err("$label: local worker must not set a custom port")
+        }
+
+        let weight = 1.0
+        if item.get("weight") is .Some(wn) {
+            if wn.is_number() {
+                let .Some(wf) = wn.as_f64() else {
+                    fail usage_err("invalid weight for '$label'")
+                }
+                weight = validate_weight_f64(wf, label)?
+            } else if wn.is_str() {
+                let .Some(ws) = wn.as_str() else {
+                    fail usage_err("invalid weight for '$label'")
+                }
+                weight = validate_weight_str(ws, label)?
+            } else {
+                fail usage_err("invalid weight for '$label'")
+            }
+        }
+
+        let name = ""
+        let has_name = false
+        if item.get("name") is .Some(nn) {
+            if !nn.is_null() {
+                let .Some(ns) = nn.as_str() else {
+                    fail usage_err("$label.name must be a non-empty string")
+                }
+                if ns.trim().is_empty() || has_nul(ns) {
+                    fail usage_err("$label.name must be a non-empty string")
+                }
+                name = ns.trim()
+                has_name = true
+            }
+        }
+        if !has_name {
+            name = default_worker_name(user, host, port, is_local)
+        }
+
+        let ssh_key_raw = json_opt_str_field(item, "ssh_key", label)?
+        let ssh_key: Option<str> = match ssh_key_raw {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+            .None => .None,
+        }
+        let oidn_lib = json_opt_str_field(item, "oidn_lib", label)?
+        let rr_raw = json_opt_str_field(item, "remote_root", label)?
+        let remote_root: Option<str> = match rr_raw {
+            .Some(s) => if s.is_empty() { .None } else { .Some(validate_remote_root(s)?) },
+            .None => .None,
+        }
+
+        let env: Map<str, str> = Map.new()
+        if item.get("env") is .Some(en) {
+            if !en.is_object() {
+                fail usage_err("$label.env must be a JSON object")
+            }
+            let eit = en.fields()
+            loop {
+                let .Some(ef) = eit.next(en) else { break }
+                let ek = ef.key_str()
+                let _ = validate_env_key(ek)?
+                let .Some(ev) = ef.value.as_str() else {
+                    fail usage_err("$label.env['$ek'] must be a string without NUL bytes")
+                }
+                if has_nul(ev) {
+                    fail usage_err("$label.env['$ek'] must be a string without NUL bytes")
+                }
+                env.insert(move ek, move ev)
+            }
+        }
+
+        workers.push(WorkerSpec {
+            name, host, user, port, weight, is_local, ssh_key, oidn_lib, remote_root, env,
+        })
+    }
+    workers
+}
+
+pub fn load_fleet_file(path: str) -> Vec<WorkerSpec> needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail usage_err("failed to load fleet file $p: $kind"),
+        std.Malformed { .. } => fail usage_err("failed to load fleet file $path: invalid UTF-8"),
+    }
+    parse_fleet_json(text, "file $path")?
+}
+
+pub fn combine_workers(specs: [str], fleet_paths: [str]) -> Vec<WorkerSpec> needs { std.sys.Fs } fails { Error } {
+    let workers: Vec<WorkerSpec> = []
+    for i in 0..specs.len {
+        workers.push(parse_worker_spec(specs[i])?)
+    }
+    for i in 0..fleet_paths.len {
+        let loaded = load_fleet_file(fleet_paths[i])?
+        for j in 0..loaded.len() {
+            workers.push(worker_clone(loaded[j]))
+        }
+    }
+    if workers.is_empty() {
+        fail usage_err("at least one worker is required (pass --worker and/or --fleet)")
+    }
+    let seen_targets: Set<str> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    for i in 0..workers.len() {
+        let w = workers[i]
+        let tk = worker_target_key(w)
+        if seen_targets.contains(tk) {
+            fail usage_err("duplicate worker target: '${w.name}'")
+        }
+        if seen_names.contains(w.name) {
+            fail usage_err("duplicate worker name: '${w.name}'")
+        }
+        let _ = seen_targets.insert(move tk)
+        let _ = seen_names.insert(w.name.clone())
+    }
+    workers
+}

@@ -1,0 +1,418 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Three independent state fields. Flow holds velocity and temperature;
+// gas holds travelling fuel, soot, heat release and oxygen deficit. The
+// final field stays on the solid: preheat, total burn, burn rate, age.
+struct FireLight { float4 center, axis, flux; };
+struct FireJet { float4 reach, bow, shape; };
+struct FireBox {
+    float4 lo, span, grid, tip, jet, chemistry, power, clock, sky; // span.w: source breakup
+    FireLight lights[8];
+    float4 streams; FireJet jets[32];
+    float4 trail;
+    float4 solver; // x = BS_PLUME_* bitmask, y = render mode, z/w reserved
+};
+using Grid=texture3d<half,access::sample>;
+using Output=texture3d<half,access::write>;
+using Skin=texture3d<float,access::read>;
+constexpr sampler linear_grid(coord::normalized,address::clamp_to_edge,filter::linear);
+float4 field(Grid t,float3 p) { return float4(t.sample(linear_grid,p,level(0.f))); }
+float4 voxel(Grid t,uint3 i) { return float4(t.read(i)); }
+float fire_rand(uint k) {
+    k^=k>>16;
+    k*=0x7feb352du;
+    k^=k>>15;
+    k*=0x846ca68bu;
+    k^=k>>16;
+    return float(k>>8)*0x1p-24f;
+}
+float local_noise(float3 p) {
+    int3 i=int3(floor(p));
+    float3 f=fract(p); f=f*f*(3-2*f);
+    uint k=uint(i.x)+631u*uint(i.y)+136117u*uint(i.z);
+    float2 q;
+    for (uint j=0;j<2;++j,k+=136117u) {
+        q[j]=mix(mix(fire_rand(k),fire_rand(k+1),f.x),
+                 mix(fire_rand(k+631),fire_rand(k+632),f.x),f.y);
+    }
+    return q.x+(q.y-q.x)*f.z;
+}
+uint3 bound(int3 i,int3 d) { return uint3(clamp(i,int3(0),d-1)); }
+struct Near { uint3 l,r,b,t,f,k; };
+Near nearby(uint3 id,float3 n) {
+    int3 i=int3(id), d=int3(n);
+    int3 x=int3(1,0,0),y=x.zxy,z=x.yzx;
+    return Near{bound(i-x,d),bound(i+x,d),bound(i-y,d),bound(i+y,d),bound(i-z,d),bound(i+z,d)};
+}
+float3 walls(float3 v,uint3 i,constant FireBox &box) {
+    return select(v,float3(0),(i==0)|(i+1==uint3(box.grid.xyz)));
+}
+kernel void empty_fire(Output wind [[texture(0)]],Output gas [[texture(1)]],Output body [[texture(2)]],
+                       Output a [[texture(3)]],Output b [[texture(4)]],Output ash [[texture(5)]],
+                       uint3 i [[thread_position_in_grid]]) {
+    wind.write(0,i);
+    gas.write(0,i);
+    body.write(0,i);
+    a.write(0,i);
+    b.write(0,i);
+    ash.write(0,i);
+}
+
+// Midpoint backtrace. Transport all passive quantities with the same
+// velocity; latent heat cannot drift off the smoke as a separate layer.
+kernel void predict_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]],Grid gas [[texture(1)]],
+                         Output u [[texture(2)]],Output q [[texture(3)]],Output spin [[texture(4)]],
+                         Grid fromA [[texture(5)]],Grid fromB [[texture(6)]],
+                         Output toA [[texture(7)]],Output toB [[texture(8)]],
+                         uint3 i [[thread_position_in_grid]]) {
+    float3 pos=(float3(i)+.5f)/s.grid.xyz;
+    float3 k=s.grid.w/s.span.xyz;
+    float3 mid=pos-.5f*k*voxel(wind,i).xyz;
+    float3 donor=pos-k*field(wind,mid).xyz;
+    // Two staggered rest maps track the same material paths as the gas.
+    // Store displacement from the cell centre, so fresh gas and an empty
+    // volume both start at zero. Hide each reset under the other map.
+    uint tick=uint(round(s.clock.x/s.grid.w))%24;
+    float3 trace=(donor-pos)*s.span.xyz;
+    float3 a=tick==0 ? float3(0) : trace+field(fromA,donor).xyz;
+    float3 b=tick==12 ? float3(0) : trace+field(fromB,donor).xyz;
+    toA.write(half4(float4(a,0)),i);
+    toB.write(half4(float4(b,0)),i);
+    u.write(half4(field(wind,donor)),i);
+    q.write(half4(field(gas,donor)),i);
+    Near n=nearby(i,s.grid.xyz);
+    float3 x=voxel(wind,n.r).xyz-voxel(wind,n.l).xyz;
+    float3 y=voxel(wind,n.t).xyz-voxel(wind,n.b).xyz;
+    float3 z=voxel(wind,n.k).xyz-voxel(wind,n.f).xyz;
+    float3 w=.5f*float3(y.z-z.y,z.x-x.z,x.y-y.x);
+    spin.write(half4(float4(w,length(w))),i);
+}
+
+// Clamp the MacCormack correction to the local donor extrema. Without
+// this limiter each hard contact would create new fuel on the next tick.
+float4 limited(Grid old,float4 val,float3 donor,float3 size) {
+    int3 start=int3(floor(donor*size-.5f));
+    float4 lo=INFINITY,hi=-INFINITY;
+    for (uint k=0;k<8;++k) {
+        int3 step=int3(k&1,(k>>1)&1,k>>2);
+        float4 q=voxel(old,bound(start+step,int3(size)));
+        lo=min(lo,q); hi=max(hi,q);
+    }
+    return clamp(val,lo,hi);
+}
+
+// Fixed angular source distribution for a short expansion, sampled only
+// at ignition. The transported field owns the silhouette thereafter.
+// A low mode splits the source, the next modes leave clefts between the
+// main streams. The same envelope drives deposition and divergence.
+float vent_fraction(float3 ray, float seed) {
+    float3 d=ray.yzx+float3(.63f,.47f,.16f)*seed;
+    float3 g=sin(4.37f*d+1.32f*sin(6.56f*ray.zxy+seed));
+    float e=dot(g,float3(.39f,.27f,.34f));
+    float q=local_noise(3.43f*ray+seed+g*.31f);
+    float r=local_noise(8.45f*ray+g*.357f+seed)-.5f;
+    float s=local_noise(13.17f*ray+g*.483f+seed*2.849f)-.5f;
+    float broad=smoothstep(-.42f,.53f,e+.858f*(q-.5f));
+    return saturate(broad+.398f*r+.173f*s);
+}
+float pulse_radius(float3 d,constant FireBox &s) {
+    return mix(1.f,.389f+1.064f*vent_fraction(d,float(uint(s.chemistry.w)%87u)),s.span.w);
+}
+// The hot collar runs round the head, not through a solid ball of
+// identical fuel. The swept segment also drives a toroidal velocity:
+// outward at the nose, entraining at the shoulder and back along the rim.
+float jet_sweep(constant FireBox &s,float3 p,thread float3 &wind,thread float &source) {
+    if (dot(p,p)>s.streams.z) return 0;
+    float salt=float(uint(s.chemistry.w)%83u);
+    float3 grain=3.91f*p+salt;
+    float coarse=local_noise(grain)-.5f;
+    float fine=local_noise(grain.zxy*2.718f+coarse*2.51f)-.5f;
+    float span=1+coarse*.827f+.497f*fine;
+    float load=0;
+    float3 impulse=0;
+    float flow=0;
+    for (int j=0;j<int(s.streams.y);++j) {
+        FireJet jet=s.jets[j];
+        float3 trail=jet.bow.xyz-jet.reach.xyz;
+        float u=saturate(dot(p-jet.reach.xyz,trail)/max(.000001f,dot(trail,trail)));
+        float3 r=p-mix(jet.reach.xyz,jet.bow.xyz,u);
+        float width=jet.reach.w*span;
+        float q2=dot(r,r)/max(width*width,1.e-9f);
+        if (q2>1.831f) continue;
+        float q=sqrt(q2);
+        float3 d=jet.shape.xyz;
+        float3 scaled=r/max(width,.0001f);
+        float along=dot(scaled,d);
+        float3 side=scaled-along*d;
+        float off=length(side);
+        float field=(1-smoothstep(.481f,1.191f,q))*jet.bow.w;
+        float skin=exp(-32.f*(q-.699f)*(q-.699f));
+        bool fullSteam=(uint(s.solver.x+.5f)&32u)!=0u;
+        float lip=field*(fullSteam ? (.82f+.27f*skin) : (.31f+1.48f*skin));
+        load=max(load,lip);
+        float core=1-smoothstep(.198f,.994f,off);
+        float3 ring=(side*(along+.343f)*1.42f-d*(off-.417f))*(fullSteam ? .41f : .82f);
+        float3 axis=d*(.22f+.78f*core)+ring+scaled*.512f;
+        float carry=min(1.41f,jet.shape.w/max(.1f,s.power.w));
+        impulse+=axis*(field*carry);
+        flow+=field;
+        source=max(source,field*(.271f+.73f*skin));
+    }
+    if (flow>0) {
+        float3 target=impulse*(s.power.w/max(1.f,flow));
+        wind=mix(wind,target,saturate(79.f*s.grid.w*flow));
+    }
+    return min(2.241f,load*(1.071f+coarse*.71f+fine*.455f));
+}
+kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]],Grid gas [[texture(1)]],
+                       Grid body [[texture(2)]],Grid u [[texture(3)]],Grid q [[texture(4)]],
+                       Grid spin [[texture(5)]],Skin skin [[texture(6)]],
+                       Output provisional [[texture(7)]],Output fuel [[texture(8)]],Output surface [[texture(9)]],
+                       Grid ashIn [[texture(10)]],Output ashOut [[texture(11)]],Output target [[texture(12)]],
+                       uint3 i [[thread_position_in_grid]]) {
+    float4 material=skin.read(i);
+    if (material.x>.99f) {
+        provisional.write(0,i);
+        fuel.write(0,i);
+        surface.write(0,i);
+        ashOut.write(0,i);
+        target.write(0,i);
+        return;
+    }
+    float dt=s.grid.w, age=s.clock.x;
+    float3 pos=(float3(i)+.5f)/s.grid.xyz;
+    float3 p=s.lo.xyz+s.span.xyz*pos;
+    float3 k=dt/s.span.xyz;
+    float4 adv=voxel(u,i);
+    float4 gas1=voxel(q,i);
+    float4 old=voxel(wind,i);
+    float3 donor=pos-k*field(wind,pos-.5f*k*old.xyz).xyz;
+    float3 home=pos+k*field(u,pos+.5f*k*adv.xyz).xyz;
+    uint aeFlags=uint(s.solver.x+.5f);
+    float4 fluid=(aeFlags&4u) ? adv : limited(wind,adv+.5f*(old-field(u,home)),donor,s.grid.xyz);
+    float4 mixgas=(aeFlags&4u) ? gas1 : limited(gas,gas1+.5f*(voxel(gas,i)-field(q,home)),donor,s.grid.xyz);
+    float3 v=fluid.xyz;
+    float temp=fluid.w, oxygen=1-saturate(mixgas.w);
+    float smoke=mixgas.y, vapor=mixgas.x;
+    uint tag=uint(s.chemistry.w)+i.x+631u*i.y+136117u*i.z;
+    float dry=fire_rand(tag);
+    float3 delta=p-s.tip.xyz;
+    bool cold=all(s.power.xyz==0);
+    float pilot=1-smoothstep(.12f,1.f,length(delta)/s.tip.w);
+    if (s.chemistry.z>0) pilot*=1-smoothstep(.68f,1.f,age/s.chemistry.z);
+
+    // Give the collapsing source one finite impulse. The angular envelope
+    // breaks spherical symmetry; it does not move with the camera or place
+    // any tongues. The pressure solve below has a matching expansion target.
+    float burst=s.power.w;
+    float front=0;
+    float pulse=0;
+    if (s.streams.x>0) {
+        if (s.streams.y>0) front=jet_sweep(s,delta,v,pulse);
+        pilot*=.46f;
+    } else if (burst>0 && age<.121f) {
+        float r=length(delta);
+        float3 outwards=delta*rsqrt(max(1e-6f,dot(delta,delta)));
+        // Only a fresh, high-rate burst has an entraining head. It
+        // clears the ignition point in the first three ticks; subsequent
+        // tongues evolve in the solver. Slow burners keep their pilot.
+        float kick=s.span.w;
+        float step=age*burst;
+        float radius=s.tip.w+step*(.53f+.49f*kick);
+        float drive=1-smoothstep(.021f,.12f,age);
+        float angle=local_noise(outwards*2.43f+float(uint(s.chemistry.w)%43u));
+        float edge=(1-smoothstep(.57f,1.32f,r/radius))*(.31f+1.32f*angle);
+        front=drive*edge;
+        float speed=burst*front*smoothstep(.018f,.47f,r/radius);
+        float3 up=outwards+float3(0,.224f,0);
+        if (s.span.w>0 && r<1.73f*radius) {
+            float extent=pulse_radius(outwards,s);
+            float relative=r/(radius*extent);
+            // The shear layer at an opening entrains fresh air from
+            // adjacent gaps. Peak deposition is just behind the lip.
+            float open=saturate(extent-.239f);
+            float zone=1-smoothstep(.71f,1.11f,relative);
+            float load=smoothstep(.08f,.63f,relative);
+            float stretch=(.13f+1.19f*open)*zone;
+            front=mix(front,drive*(.275f+.928f*load)*stretch,s.span.w);
+            float speed2=burst*drive*stretch*smoothstep(.03f,.46f,relative);
+            speed=mix(speed,speed2,s.span.w);
+            float3 roll=cross(outwards,float3(-.39f,.627f,.481f));
+            up+=s.span.w*(.357f-.756f*angle)*roll;
+        }
+        v+=up*(max(0.f,speed-dot(v,outwards))*.723f);
+    }
+    target.write(half4(pulse),i);
+    // Two ignition paths: arrival along connected fuel, or accumulated
+    // heat from the gas. The latter can light a detached cluster of leaves.
+    float4 solid=voxel(body,i);
+    float leaf=material.z, wood=material.y;
+    float extent=wood+leaf;
+    float ageOn=solid.w;
+    float pre=solid.x, spent=solid.y;
+    float supply=0;
+    if (extent>0 && !cold) {
+        float green=saturate(leaf/extent);
+        // Nearby patches of the same branch kindle and exhaust together.
+        // A dry cluster gives a short pulse. Heartwood lingers.
+        float patch=local_noise(4.73f*p+.13f*float(uint(s.chemistry.w)%79u));
+        float tau=mix(3.03f,.861f,green)*(.466f+.77f*patch+.426f*dry);
+        pre=saturate(pre*exp(-dt*.531f)+dt*(4.8f+7.8f*green)*max(0.f,temp-.306f));
+        if (ageOn>0 || age>=material.w || pre>.417f+.386f*dry) {
+            ageOn+=dt;
+            float rate=(.42f+.58f*oxygen)/tau;
+            spent=saturate(spent+dt*rate);
+            float front=smoothstep(0.f,.096f,ageOn)*(1-smoothstep(.428f,1.f,spent));
+            float load=smoothstep(.008f,.667f,extent);
+            float pulse=local_noise(7.2f*p+float3(0,age*3.67f,p.z));
+            float air=.337f+.663f*oxygen;
+            supply=front*(.138f+.862f*load)*(.382f+1.127f*pulse)*(.73f+.48f*dry)*air;
+        }
+    }
+    surface.write(half4(float4(pre,spent,supply,ageOn)),i);
+    // Carry one tracer from every consumed leaf voxel. A surface using
+    // that voxel can lift off with the hot gas. Advect along its displaced
+    // trajectory, not the original branch, with an RK2 step. Displacement
+    // and elapsed time belong to the checkpoint, never to the film frame.
+    float4 ash=0;
+    if (leaf>0 && spent>.562f) {
+        ash=voxel(ashIn,i);
+        if (ash.w<1.68f) {
+            float3 at=pos+ash.xyz/s.span.xyz;
+            float3 mid=at+field(wind,at).xyz*(.5f*k);
+            float3 smokeWind=field(wind,mid).xyz;
+            float3 drift=smokeWind*.712f+float3(0,.306f-.641f*ash.w,0);
+            float3 moved=clamp(at+k*drift,.011f,.989f);
+            ash.xyz=(moved-pos)*s.span.xyz;
+            ash.w+=dt;
+        }
+    }
+    ashOut.write(half4(ash),i);
+    pilot*=1.f-.731f*s.span.w;
+    float feed=max(pilot,supply)+front*min(s.streams.x>0 ? 1.319f : 1.73f,burst*.288f);
+    v=mix(v,s.jet.xyz*(.39f+.61f*dry),saturate(3.7f*pilot*dt));
+    float hot=0;
+    if (cold) {
+        smoke+=dt*8.4f*pilot;
+    } else {
+        // Heat release has a finite residence time. Hot fuel entrains
+        // fresh air at its skin; the rich centre can run short of oxygen.
+        vapor=min(1.72f,vapor+dt*12.68f*feed);
+        temp+=dt*7.87f*feed;
+        float ignited=smoothstep(.139f,.49f,temp+.442f*feed);
+        float rate=ignited*smoothstep(.088f,.846f,oxygen)*min(5.1f,12.35f*vapor);
+        float mass=min(vapor,rate*dt);
+        vapor=(vapor-mass)*exp(-.38f*dt);
+        float rich=saturate(.91f*vapor+.74f*(1-oxygen));
+        float life=clamp(s.chemistry.x/s.jet.y,.072f,5.f);
+        temp=min(1.46f,temp+1.22f*mass)*exp(-dt*(1.21f+.68f*temp)/life);
+        float remaining=mixgas.z*exp(-dt*(2.41f+2.45f*oxygen)/life);
+        hot=max(remaining,saturate(mass/(dt*4.16f)));
+        oxygen=saturate(oxygen-.941f*mass+dt*(1-oxygen)*.482f);
+        smoke+=mass*(.184f+.613f*rich);
+        smoke*=exp(-dt*.781f*temp*oxygen);
+        v.y+=dt*(8.82f*min(1.139f,temp)-.14f*smoke);
+    }
+    float4 next=float4(vapor,min(6.f,smoke*exp(-.044f*dt)),hot,1-oxygen);
+    fuel.write(half4(next),i);
+
+    // Curl confinement restores the small rolls lost to interpolation.
+    // Disturbance acts on active gas, never on the quiescent box.
+    Near n=nearby(i,s.grid.xyz);
+    float3 g=float3(voxel(spin,n.r).w-voxel(spin,n.l).w,
+                    voxel(spin,n.t).w-voxel(spin,n.b).w,
+                    voxel(spin,n.k).w-voxel(spin,n.f).w);
+    float3 axis=g*rsqrt(max(1e-7f,dot(g,g)));
+    float3 confinement=cross(axis,voxel(spin,i).xyz);
+    v+=dt*((17.46f+s.span.w*6.18f)*s.jet.w)*((aeFlags&16u) ? .82f : 1.f)*confinement;
+    if (hot+smoke>.009f && !(aeFlags&16u)) {
+        float3 world=p*9.28f+float3(.63f,-1.94f,.415f)*age+.437f*float(uint(s.chemistry.w)%97u);
+        float3 eddy=cos(world.yzx+.65f*sin(world.zxy))-sin(world.zxy-.544f*cos(world.yzx));
+        float3 fine=sin(2.57f*world.zxy+eddy)-cos(2.87f*world.yzx);
+        // Shred the reaction interface: a cooler rim overtakes the hot
+        // centre. Confinement turns that shear into folds and detached tips.
+        float rim=(.69f-hot)*saturate(4.f*hot);
+        v.y+=dt*12.31f*rim*s.jet.w;
+        if (s.span.w>0) {
+            // Break the shear layer at two physical scales. Restrict
+            // the impulse to the hot mixture; curl confinement and
+            // the pressure projection do the subsequent rolling.
+            float3 q=p/max(.01f,s.tip.w)+.312f*float(uint(s.chemistry.w)%47u);
+            float3 sw=sin(q.zxy*4.71f+1.18f*cos(q.yzx*2.92f));
+            float3 twist=cross(sw,delta*rsqrt(.1f+dot(delta,delta)));
+            v+=s.span.w*dt*twist*(36.87f*hot+7.52f*min(smoke,1.f));
+        }
+        if (s.streams.x>0) {
+            // Shred only at the temperature gradient. Keep the cool core
+            // slow, and don't push quiet air in the unoccupied domain.
+            float3 hotSlope=float3(voxel(u,n.r).w-voxel(u,n.l).w,voxel(u,n.t).w-voxel(u,n.b).w,
+                                   voxel(u,n.k).w-voxel(u,n.f).w);
+            float border=saturate(6.4f*length(hotSlope));
+            float3 dir=hotSlope*rsqrt(max(1e-6f,dot(hotSlope,hotSlope)));
+            float3 shear=cross(dir,eddy);
+            v+=dt*s.jet.w*border*(shear*10.72f+fine*6.71f);
+        }
+        v+=dt*s.jet.w*(3.15f*eddy+2.27f*fine)*saturate(1.41f*hot+.21f*smoke);
+    }
+    v*=exp(-dt*(.296f+5.73f*wood+1.06f*leaf));
+    v*=min(1.f,max(4.9f,1.12f*burst)*rsqrt(max(1e-8f,dot(v,v))));
+    float3 vOut=(aeFlags&1u) ? float3(v.x,i.y==0u ? max(v.y,0.f) : v.y,v.z) : walls(v,i,s);
+    provisional.write(half4(float4(vOut,temp)),i);
+}
+
+// Constant-density projection with a local expansion target from
+// combustion. Use reflected normal velocities at walls, Neumann pressure.
+// Pressure is in velocity × one-cell units; the box is nearly isotropic.
+float wall_sample(Grid u,Skin solid,uint3 j,uint axis,float own) {
+    return solid.read(j).x>.99f ? -own : voxel(u,j)[axis];
+}
+kernel void diverge_fire(constant FireBox &s [[buffer(0)]],Grid u [[texture(0)]],Grid gas [[texture(1)]],
+                         Skin shape [[texture(2)]],Output rhs [[texture(3)]],Output p [[texture(4)]],Grid pulse [[texture(5)]],
+                         uint3 i [[thread_position_in_grid]]) {
+    Near n=nearby(i,s.grid.xyz);
+    float3 v=voxel(u,i).xyz;
+    float div=wall_sample(u,shape,n.r,0,v.x)-wall_sample(u,shape,n.l,0,v.x)
+             +wall_sample(u,shape,n.t,1,v.y)-wall_sample(u,shape,n.b,1,v.y)
+             +wall_sample(u,shape,n.k,2,v.z)-wall_sample(u,shape,n.f,2,v.z);
+    float expansion=.023f*voxel(gas,i).z;
+    if (s.streams.x>0) {
+        expansion+=1.238f*s.power.w*voxel(pulse,i).x*(s.span.y/s.grid.y)/max(.051f,s.tip.w);
+    } else if (s.power.w>0 && s.clock.x<.121f) {
+        float3 pos=s.lo.xyz+s.span.xyz*((float3(i)+.5f)/s.grid.xyz);
+        float size=s.tip.w+(.53f+.49f*s.span.w)*s.power.w*s.clock.x;
+        float3 d=pos-s.tip.xyz;
+        float len=length(d);
+        float reach=1.f;
+        if (s.span.w>0 && len<size*1.47f) reach=pulse_radius(d/max(1.e-5f,len),s);
+        float fall=(1-smoothstep(.18f,1.f,len/(reach*size)))*reach;
+        float drive=1-smoothstep(.021f,.12f,s.clock.x);
+        expansion+=1.61f*s.power.w*drive*fall*(s.span.y/s.grid.y)/size;
+    }
+    rhs.write(half4(.5f*div-expansion),i);
+    p.write(0,i);
+}
+float pressure(Grid p,Skin shape,uint3 j,float own) {
+    return shape.read(j).x>.99f ? own : voxel(p,j).x;
+}
+kernel void poisson_fire(constant FireBox &s [[buffer(0)]],Grid p [[texture(0)]],Grid rhs [[texture(1)]],
+                         Skin shape [[texture(2)]],Output dst [[texture(3)]],uint3 i [[thread_position_in_grid]]) {
+    Near n=nearby(i,s.grid.xyz);
+    float d=voxel(p,i).x;
+    float sum=pressure(p,shape,n.l,d)+pressure(p,shape,n.r,d)+pressure(p,shape,n.b,d)
+             +pressure(p,shape,n.t,d)+pressure(p,shape,n.f,d)+pressure(p,shape,n.k,d);
+    float ans=shape.read(i).x>.99f ? 0.f : (sum-voxel(rhs,i).x)/6;
+    dst.write(half4(ans),i);
+}
+kernel void project_fire(constant FireBox &s [[buffer(0)]],Grid u [[texture(0)]],Grid p [[texture(1)]],
+                         Skin shape [[texture(2)]],Output dst [[texture(3)]],uint3 i [[thread_position_in_grid]]) {
+    Near n=nearby(i,s.grid.xyz);
+    float d=voxel(p,i).x;
+    float3 grad=float3(pressure(p,shape,n.r,d)-pressure(p,shape,n.l,d),
+                       pressure(p,shape,n.t,d)-pressure(p,shape,n.b,d),
+                       pressure(p,shape,n.k,d)-pressure(p,shape,n.f,d));
+    float4 wind=voxel(u,i);
+    wind.xyz=walls(wind.xyz-.5f*grad,i,s);
+    if (shape.read(i).x>.99f) wind=0;
+    dst.write(half4(wind),i);
+}

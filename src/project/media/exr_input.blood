@@ -1,0 +1,586 @@
+/// Signed EXR takes as one project source: a frame pattern, a frame list or a rendered manifest.
+///
+/// Probes EXR layers in process through
+/// `Host.linear_probe_layer`.
+namespace bloodshot
+
+priv const PROJ_EXR_MAX_FRAMES: i64 = 100_000
+priv const PROJ_EXR_FRAME_MIN: i64 = -1_000_000_000
+priv const PROJ_EXR_FRAME_MAX: i64 = 1_000_000_000
+priv const PROJ_EXR_MAX_DIGITS: i64 = 12
+priv const PROJ_EXR_MAX_MANIFEST_BYTES: u64 = 1 << 20
+priv const PROJ_EXR_MAX_CAMERA_BYTES: u64 = 16 << 20
+
+pub struct ProjExrSplit { pub prefix: str, pub suffix: str, pub width: i64 }
+pub struct ProjExrHeader { pub width: i64, pub height: i64, pub compression: str, pub tagged: bool, pub pixel_type: str }
+pub struct ProjExrManifest {
+    pub count: i64, pub origin: i64, pub paths: Vec<str>, pub pattern: str, pub manifest: str, pub size_w: i64, pub size_h: i64
+}
+priv fn proj_exr_find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = s.len(); let m = needle.len()
+    if m == 0 { return .Some(from) }
+    if from >= n || m > n { return .None }
+    let i = from
+    while i + m <= n {
+        if s[i..i + m] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+priv fn proj_exr_has_specifier(pattern: str) -> bool {
+    let pos: u64 = 0
+    while pos < pattern.len() {
+        let at_opt = proj_exr_find_sub(pattern, "%", pos)
+        if at_opt is .None { return false }
+        let at = at_opt ?? pattern.len()
+        let j = at + 1
+        while j < pattern.len() && pattern.byte(j) >= '0' && pattern.byte(j) <= '9' { j += 1 }
+        if j < pattern.len() && pattern.byte(j) == 'd' { return true }
+        pos = at + 1
+    }
+    false
+}
+priv fn proj_exr_unescape_percent(s: str) -> str {
+    let out = std.bytes.Bytes.new(); let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 1 < s.len() && s.byte(i + 1) == '%' { out.push_byte('%'); i += 2 }
+        else { out.push_byte(b); i += 1 }
+    }
+    out.to_str() ?? ""
+}
+priv fn proj_exr_escape_percent(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i); out.push_byte(b); if b == '%' { out.push_byte('%') }
+    }
+    out.to_str() ?? ""
+}
+priv fn proj_exr_split_str(pattern: str, field: str) -> ProjExrSplit fails { ProjError } {
+    proj_require(pattern.len() > 0 && !proj_str_has_nul(pattern), field, "expected a frame pattern")?
+    proj_require(!is_absolute_path(pattern), field, "expected a path relative to the project")?
+    if pattern.contains("#") {
+        let total_runs: u64 = 0
+        let run_start: u64 = 0
+        let run_len: u64 = 0
+        let i: u64 = 0
+        while i < pattern.len() {
+            if pattern.byte(i) == '#' {
+                let j = i
+                while j < pattern.len() && pattern.byte(j) == '#' { j += 1 }
+                if total_runs == 0 { run_start = i; run_len = j - i }
+                total_runs += 1; i = j
+            } else { i += 1 }
+        }
+        proj_require(total_runs == 1 && run_len <= PROJ_EXR_MAX_DIGITS.to_u64(), field,
+                     "expected one run of 1..$PROJ_EXR_MAX_DIGITS '#' marks")?
+        proj_require(!proj_exr_has_specifier(pattern), field, "use one frame pattern style")?
+        let run = pattern[run_start..run_start + run_len]
+        let last_slash: Option<u64> = .None
+        for k in 0..pattern.len() { if pattern.byte(k) == '/' { last_slash = .Some(k) } }
+        let fname = if last_slash is .Some(p) { pattern[p + 1..pattern.len()] } else { pattern[0..pattern.len()] }
+        proj_require(proj_exr_find_sub(fname, run, 0).is_some(), field, "place the '#' run in the file name")?
+        let prefix = pattern[0..run_start]; let suffix = pattern[run_start + run_len..pattern.len()]
+        return ProjExrSplit {
+            prefix: proj_exr_unescape_percent(prefix),
+            suffix: proj_exr_unescape_percent(suffix),
+            width: run_len.to_i64(),
+        }
+    }
+    let start_opt: Option<u64> = .None
+    let end: u64 = 0; let width: i64 = 0; let pos: u64 = 0
+    while pos < pattern.len() {
+        let at_opt = proj_exr_find_sub(pattern, "%", pos)
+        if at_opt is .None { break }
+        let at = at_opt ?? pattern.len()
+        if at + 1 < pattern.len() && pattern.byte(at + 1) == '%' { pos = at + 2; continue }
+        let j = at + 1
+        while j < pattern.len() && pattern.byte(j) >= '0' && pattern.byte(j) <= '9' { j += 1 }
+        let matched = j < pattern.len() && pattern.byte(j) == 'd'
+        let digits = pattern[at + 1..j]
+        let digits_ok = false; let w: i64 = 0
+        if digits.len() == 0 { digits_ok = true; w = 0 }
+        else if digits.len() == 2 || digits.len() == 3 {
+            let b0 = digits.byte(0); let b1 = digits.byte(1)
+            if b0 == '0' && b1 >= '1' && b1 <= '9' {
+                let v = (b1 - '0').to_i64()
+                let ok3 = if digits.len() == 3 {
+                    let b2 = digits.byte(2); b2 >= '0' && b2 <= '9'
+                } else { true }
+                if ok3 {
+                    w = if digits.len() == 3 { v * 10 + (digits.byte(2) - '0').to_i64() } else { v }
+                    if w <= PROJ_EXR_MAX_DIGITS { digits_ok = true }
+                }
+            }
+        }
+        proj_require(matched && start_opt.is_none() && digits_ok, field,
+                     "expected exactly one %d, %04d or %010d frame specifier of up to $PROJ_EXR_MAX_DIGITS digits")?
+        width = w
+        start_opt = .Some(at)
+        end = j + 1
+        pos = end
+    }
+    let start = start_opt ?? 0
+    proj_require(start_opt.is_some(), field, "expected a %d, %04d or %010d frame specifier")?
+    let prefix = pattern[0..start]; let suffix = pattern[end..pattern.len()]
+    ProjExrSplit {
+        prefix: proj_exr_unescape_percent(prefix),
+        suffix: proj_exr_unescape_percent(suffix),
+        width,
+    }
+}
+priv fn proj_exr_split_pjson(v: PJson, field: str) -> ProjExrSplit fails { ProjError } {
+    let .Str(pattern) = v else { fail proj_problem("invalid", field, "expected a frame pattern") }
+    proj_exr_split_str(pattern, field)?
+}
+priv fn proj_exr_format_frame(pattern: str, frame_number: i64) -> str fails { ProjError } {
+    let parts = proj_exr_split_str(pattern, "frame")?
+    let out = std.bytes.Bytes.new(); out.push_str(parts.prefix)
+    if frame_number < 0 { out.push_byte('-') }
+    let mag = if frame_number < 0 { -frame_number } else { frame_number }
+    let digits = "${mag}"
+    let width_u = parts.width.to_u64()
+    let pad = if width_u > digits.len() { width_u - digits.len() } else { 0u64 }
+    for _ in 0..pad { out.push_byte('0') }
+    out.push_str(digits); out.push_str(parts.suffix)
+    out.to_str() ?? ""
+}
+priv fn proj_exr_normalize_pattern_for_c(pattern: str) -> str fails { ProjError } {
+    let parts = proj_exr_split_str(pattern, "pattern")?
+    let out = std.bytes.Bytes.new(); out.push_str(proj_exr_escape_percent(parts.prefix))
+    if parts.width > 0 { out.push_str("%0${parts.width}d") } else { out.push_str("%d") }
+    out.push_str(proj_exr_escape_percent(parts.suffix))
+    out.to_str() ?? ""
+}
+priv fn proj_exr_relative(v: PJson, field: str) -> str fails { ProjError } {
+    let .Str(name) = v else { fail proj_problem("invalid", field, "expected a path") }
+    proj_require(name.len() > 0 && !proj_str_has_nul(name), field, "expected a path")?
+    proj_require(!is_absolute_path(name), field, "expected a path relative to the project")?
+    name.clone()
+}
+priv fn proj_exr_origin(spec: PJson, field: str, default_val: i64) -> i64 fails { ProjError } {
+    if !pjson_has(spec, "frame_origin") { return default_val }
+    let ov = pjson_get(spec, "frame_origin") ?? PJson.Null
+    proj_integer(ov, "$field.frame_origin", PROJ_EXR_FRAME_MIN, PROJ_EXR_FRAME_MAX)?
+}
+priv fn proj_exr_layer(spec: PJson, field: str) -> Option<str> fails { ProjError } {
+    if !pjson_has(spec, "layer") { return .None }
+    let lv = pjson_get(spec, "layer") ?? PJson.Null
+    let .Str(name) = lv else {
+        fail proj_problem("invalid", field, "expected 1..128 printable ASCII characters")
+    }
+    let ok = name.len() >= 1 && name.len() <= 128
+    if ok {
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if b < 0x20u8 || b > 0x7eu8 { ok = false; break }
+        }
+    }
+    proj_require(ok, field, "expected 1..128 printable ASCII characters")?
+    .Some(name.clone())
+}
+priv fn proj_exr_io_message(kind: std.sys.IoKind, path: str) -> str {
+    proj_io_errno_message(kind, path, "cannot read file: $path")
+}
+priv fn proj_exr_read_json(path: str, code: str, field: str) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_problem(code, field,
+            "cannot read $path: ${proj_exr_io_message(kind, path)}")
+        std.Malformed { .. } => fail proj_problem(code, field, "cannot read $path: invalid UTF-8")
+    }
+    try { proj_parse_json(text)? } catch {
+        ProjError { code: pc, message, .. } => {
+            if pc == "not_implemented" { fail proj_delegate(message) }
+            fail proj_problem(code, field, "cannot read $path: $message")
+        }
+    }
+}
+priv fn proj_exr_files(spec: PJson, base: str, field: str)
+    -> (i64, Vec<str>, i64) needs { std.sys.Fs } fails { ProjError } {
+    let fv = pjson_get(spec, "files") ?? PJson.Null
+    let .Arr(items) = fv else {
+        fail proj_problem("invalid", "$field.files", "expected 1..$PROJ_EXR_MAX_FRAMES frame paths")
+    }
+    proj_require(items.len() >= 1 && items.len().to_i64() <= PROJ_EXR_MAX_FRAMES, "$field.files",
+                 "expected 1..$PROJ_EXR_MAX_FRAMES frame paths")?
+    let paths: Vec<str> = []
+    for i in 0..items.len() {
+        let rel = proj_exr_relative(items[i], "$field.files[$i]")?
+        paths.push(proj_join_and_resolve(base, rel))
+    }
+    let origin = proj_exr_origin(spec, field, 0)?
+    (items.len().to_i64(), move paths, origin)
+}
+priv fn proj_exr_camera(spec: PJson, base: str, field: str) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    let cv = pjson_get(spec, "camera") ?? PJson.Null
+    let rel = proj_exr_relative(cv, field)?
+    let path = proj_join_and_resolve(base, rel)
+    let ok = false
+    if proj_sv_stat_follow(path) is .Some(st) {
+        ok = (st.kind is std.sys.FileKind.File) && st.len <= PROJ_EXR_MAX_CAMERA_BYTES
+    }
+    proj_require(ok, field, "expected a bm.camera/1 JSON file")?
+    let data = proj_exr_read_json(path, "invalid_camera", field)?
+    let valid = pjson_is_obj(data)
+        && pjson_eq_py(pjson_get(data, "version") ?? PJson.Null, PJson.Int(1))
+        && pjson_is_arr(pjson_get(data, "frames") ?? PJson.Null)
+    proj_require(valid, field, "expected a bm.camera/1 JSON with a frames list")?
+    path
+}
+priv fn proj_exr_manifest(spec: PJson, base: str, field: str,
+    spec_rate: Option<Rational>, has_rate: bool)
+    -> ProjExrManifest needs { std.sys.Fs } fails { ProjError } {
+    let key = "$field.manifest"
+    let mv = pjson_get(spec, "manifest") ?? PJson.Null
+    let rel = proj_exr_relative(mv, key)?
+    let path = proj_join_and_resolve(base, rel)
+    let ok = false
+    if proj_sv_stat_follow(path) is .Some(st) {
+        ok = (st.kind is std.sys.FileKind.File) && st.len <= PROJ_EXR_MAX_MANIFEST_BYTES
+    }
+    proj_require(ok, key, "expected a rendered sequence manifest up to 1 MiB")?
+    let data = proj_exr_read_json(path, "invalid_manifest", key)?
+    proj_require(pjson_is_obj(data)
+                 && pjson_eq_py(pjson_get(data, "version") ?? PJson.Null, PJson.Int(1)),
+                 key, "expected a version 1 sequence manifest")?
+    let pattern_v = pjson_get(data, "pattern") ?? PJson.Null
+    let span_v = pjson_get(data, "range") ?? PJson.Null
+    let frames_v = pjson_get(data, "frames") ?? PJson.Null
+    let size_v = pjson_get(data, "size") ?? PJson.Null
+    let rate_v = pjson_get(data, "rate") ?? PJson.Null
+    let _ = proj_exr_split_pjson(pattern_v, "$key.pattern")?
+    let .Arr(span) = span_v else { fail proj_problem("invalid", key, "expected a [first,last) frame range") }
+    proj_require(span.len() == 2, key, "expected a [first,last) frame range")?
+    let first = proj_integer(span[0], "$key.range[0]", PROJ_EXR_FRAME_MIN, PROJ_EXR_FRAME_MAX)?
+    let last = proj_integer(span[1], "$key.range[1]", PROJ_EXR_FRAME_MIN, PROJ_EXR_FRAME_MAX)?
+    let frames = proj_integer(frames_v, "$key.frames", 1, PROJ_EXR_MAX_FRAMES)?
+    proj_require(last > first && frames == last - first, key, "expected frames == range end - start")?
+    let .Arr(size) = size_v else { fail proj_problem("invalid", key, "expected [width,height]") }
+    proj_require(size.len() == 2, key, "expected [width,height]")?
+    let size_w = proj_integer(size[0], "$key.size", 1, 32768)?
+    let size_h = proj_integer(size[1], "$key.size", 1, 32768)?
+    let manifest_rate = proj_ratio(rate_v, "$key.rate", rat_from_i64(1), rat_from_i64(240))?
+    if has_rate {
+        if spec_rate is .Some(sr) {
+            proj_require(rat_eq(sr, manifest_rate), "$field.rate", "conflicts with the manifest rate")?
+        } else { fail proj_delegate("null EXR sequence rate") }
+    }
+    let origin = proj_exr_origin(spec, field, first)?
+    proj_require(origin == first, "$field.frame_origin", "conflicts with the manifest range")?
+    let pattern_s = pjson_as_str(pattern_v) ?? ""
+    let parent = std.path.parent(path) ?? "."
+    let paths: Vec<str> = []; let i: i64 = 0
+    while i < frames {
+        let name = proj_exr_format_frame(pattern_s, first + i)?
+        paths.push(proj_join_and_resolve(parent, name)); i += 1
+    }
+    let pattern_path = proj_join_and_resolve(parent, pattern_s)
+    ProjExrManifest {
+        count: frames, origin, paths: move paths, pattern: pattern_path,
+        manifest: path, size_w, size_h,
+    }
+}
+priv fn proj_exr_probe(path: str, layer: str) -> ProjExrHeader needs { Host } fails { ProjError } {
+    let words = std.buf.filled<u64>(6, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 6)
+    if Host.linear_probe_layer(path.clone(), layer.clone(), mut meta) == 0 {
+        let detail = host_err_text(HostErrorChannel.Media, "cannot probe linear plate")
+        fail proj_problem("probe_failed", path, "project_render: $detail")
+    }
+    let width = words.get(0); let height = words.get(1)
+    if width == 0 || height == 0 {
+        fail proj_problem("probe_failed", path, "invalid EXR probe result")
+    }
+    let code = words.get(2)
+    let compression = if code == 0u64 { "none" } else if code == 1u64 { "rle" } else if code == 2u64 { "zips" } else { "zip" }
+    let tagged = words.get(3) != 0u64
+    let pixel_type = if words.get(4) == 2u64 { "float" } else { "half" }
+    ProjExrHeader {
+        width: width.to_i64(), height: height.to_i64(),
+        compression: compression.clone(), tagged, pixel_type: pixel_type.clone(),
+    }
+}
+priv fn proj_exr_events(items_v: PJson, field: str, frame_count: i64)
+    -> Vec<PJson> fails { ProjError } {
+    proj_validate_events(items_v, field, .Some(frame_count))?
+    let .Arr(items) = items_v else { return [] }
+    let rows: Vec<PJson> = []
+    for i in 0..items.len() {
+        let ev = items[i]
+        let id = pjson_get_str(ev, "id") ?? ""
+        let kind = pjson_get_str(ev, "kind") ?? ""
+        let picture = pjson_get_i64(ev, "picture") ?? 0
+        let sub = pjson_get_i64(ev, "sub_frame_ppm") ?? 0
+        let off = pjson_get_i64(ev, "sample_offset") ?? 0
+        let e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut e, "id", PJson.Str(id))
+        pjson_obj_push(mut e, "kind", PJson.Str(kind))
+        pjson_obj_push(mut e, "picture", PJson.Int(picture))
+        pjson_obj_push(mut e, "sub_frame_ppm", PJson.Int(sub))
+        pjson_obj_push(mut e, "sample_offset", PJson.Int(off))
+        let tags: Vec<PJson> = []
+        if pjson_get(ev, "tags") is .Some(tv) {
+            if tv is .Arr(titems) {
+                for j in 0..titems.len() {
+                    let tag = pjson_as_str(titems[j]) ?? ""
+                    tags.push(PJson.Str(tag))
+                }
+            }
+        }
+        pjson_obj_push(mut e, "tags", PJson.Arr(move tags))
+        if pjson_has(ev, "world_pos_mm") {
+            pjson_obj_push(mut e, "world_pos_mm", pjson_clone(pjson_get(ev, "world_pos_mm") ?? PJson.Null))
+        }
+        if pjson_has(ev, "uv_ppm") {
+            pjson_obj_push(mut e, "uv_ppm", pjson_clone(pjson_get(ev, "uv_ppm") ?? PJson.Null))
+        }
+        if pjson_has(ev, "intensity_ppm") {
+            pjson_obj_push(mut e, "intensity_ppm", pjson_clone(pjson_get(ev, "intensity_ppm") ?? PJson.Null))
+        }
+        if pjson_has(ev, "meta") {
+            pjson_obj_push(mut e, "meta", pjson_clone(pjson_get(ev, "meta") ?? PJson.Null))
+        }
+        rows.push(PJson.Obj(move e))
+    }
+    let order: Vec<u64> = []
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let pa = pjson_get_i64(rows[a], "picture") ?? 0
+        let pb = pjson_get_i64(rows[b], "picture") ?? 0
+        if pa < pb { Ordering.Less } else if pa > pb { Ordering.Greater } else {
+            let sa = pjson_get_i64(rows[a], "sub_frame_ppm") ?? 0
+            let sb = pjson_get_i64(rows[b], "sub_frame_ppm") ?? 0
+            if sa < sb { Ordering.Less } else if sa > sb { Ordering.Greater } else {
+                let oa = pjson_get_i64(rows[a], "sample_offset") ?? 0
+                let ob = pjson_get_i64(rows[b], "sample_offset") ?? 0
+                if oa < ob { Ordering.Less } else if oa > ob { Ordering.Greater } else {
+                    let ia = pjson_get_str(rows[a], "id") ?? ""
+                    let ib = pjson_get_str(rows[b], "id") ?? ""
+                    proj_str_cmp(ia, ib)
+                }
+            }
+        }
+    })
+    let out: Vec<PJson> = []
+    for i in 0..order.len() { out.push(pjson_clone(rows[order[i]])) }
+    out
+}
+priv fn proj_exr_resolve(id: str, spec: PJson, base: str, field: str) -> ProjMediaMetadata
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    proj_require(proj_is_exr_sequence(spec), field, "expected an exr_sequence source")?
+    proj_fields(spec, field, ["type"],
+                ["pattern", "count", "frame_origin", "files", "manifest", "layer", "rate", "camera", "events"])?
+    let has_files = pjson_has(spec, "files"); let has_manifest = pjson_has(spec, "manifest")
+    let has_pattern = pjson_has(spec, "pattern")
+    let forms: u64 = 0
+    if has_files { forms += 1 }
+    if has_manifest { forms += 1 }
+    if has_pattern { forms += 1 }
+    proj_require(forms > 0, field, "expected a pattern with count, files or a manifest")?
+    proj_require(forms == 1, field, "use one of a pattern with count, files or a manifest")?
+    let form = if has_files { "files" } else if has_manifest { "manifest" } else { "pattern" }
+    proj_require(form == "pattern" || !pjson_has(spec, "count"), "$field.count",
+                 "count belongs to a frame pattern")?
+    let layer = proj_exr_layer(spec, "$field.layer")?
+    let rate_opt: Option<Rational> = .None
+    let has_rate = pjson_has(spec, "rate"); let rate_text = "0/1"
+    if pjson_get(spec, "rate") is .Some(rv) {
+        if !pjson_is_null(rv) {
+            rate_opt = .Some(proj_ratio(rv, "$field.rate", rat_from_i64(1), rat_from_i64(240))?)
+            rate_text = pjson_as_str(rv) ?? "0/1"
+        }
+    }
+    let count: i64 = 0; let origin: i64 = 0; let paths: Vec<str> = []
+    let pattern_out: Option<str> = .None; let manifest_out: Option<str> = .None
+    let size_opt: Option<(i64, i64)> = .None
+    if form == "pattern" {
+        let pv = pjson_get(spec, "pattern") ?? PJson.Null
+        let _ = proj_exr_split_pjson(pv, "$field.pattern")?
+        proj_require(pjson_has(spec, "count"), "$field.count", "a frame pattern needs count")?
+        count = proj_integer(pjson_get(spec, "count") ?? PJson.Null, "$field.count", 1, PROJ_EXR_MAX_FRAMES)?
+        origin = proj_exr_origin(spec, field, 0)?
+        let pattern_s = pjson_as_str(pv) ?? ""; let i: i64 = 0
+        while i < count {
+            let name = proj_exr_format_frame(pattern_s, origin + i)?
+            paths.push(proj_join_and_resolve(base, name)); i += 1
+        }
+        pattern_out = .Some(proj_join_and_resolve(base, pattern_s))
+    } else if form == "files" {
+        let (c, ps, o) = proj_exr_files(spec, base, field)?
+        count = c; paths = move ps; origin = o
+    } else {
+        let m = proj_exr_manifest(spec, base, field, rate_opt, has_rate)?
+        count = m.count; origin = m.origin
+        pattern_out = .Some(m.pattern.clone()); manifest_out = .Some(m.manifest.clone())
+        size_opt = .Some((m.size_w, m.size_h)); paths = move m.paths
+    }
+    let camera_opt: Option<str> = .None
+    if pjson_has(spec, "camera") { camera_opt = .Some(proj_exr_camera(spec, base, "$field.camera")?) }
+    let events_opt: Option<Vec<PJson>> = .None
+    if pjson_has(spec, "events") {
+        let ev = pjson_get(spec, "events") ?? PJson.Null
+        events_opt = .Some(proj_exr_events(ev, "$field.events", count)?)
+    }
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        let st = try { std.sys.Fs.stat(p)? } catch {
+            std.sys.IoError { .. } => fail proj_problem("source_missing", p,
+                "expected every EXR frame to exist")
+        }
+        proj_require(st.kind is std.sys.FileKind.File, p, "expected a regular file")?
+    }
+    let layer_s = layer ?? ""
+    let info = proj_exr_probe(paths[0].clone(), layer_s)?
+    if size_opt is .Some(sz) {
+        proj_require(info.width == sz.0 && info.height == sz.1, field,
+                     "frame 0 does not match the manifest size")?
+    }
+    let secs_r = rat_zero()
+    if rate_opt is .Some(r) {
+        secs_r = try { rat_div(rat_from_i64(count), r)? } catch {
+            RationalError { .. } => fail proj_failed("EXR sequence duration overflow")
+        }
+    }
+    let secs_s = rat_to_str(secs_r)
+    let dur_s = std.text.fmt_f64_fixed(rat_to_f64(secs_r), 12)
+    let first_path = paths[0].clone()
+    let files_pj = if form == "files" {
+        let arr: Vec<PJson> = []
+        for i in 0..paths.len() { arr.push(PJson.Str(paths[i].clone())) }
+        PJson.Arr(move arr)
+    } else { PJson.Null }
+    let pattern_pj = if pattern_out is .Some(p) { PJson.Str(p) } else { PJson.Null }
+    let manifest_pj = if manifest_out is .Some(p) { PJson.Str(p) } else { PJson.Null }
+    let camera_pj = if camera_opt is .Some(p) { PJson.Str(p) } else { PJson.Null }
+    let events_pj = if events_opt is .Some(evs) { PJson.Arr(move evs) } else { PJson.Null }
+    let frame_paths_pj: Vec<PJson> = []
+    for i in 0..paths.len() { frame_paths_pj.push(PJson.Str(paths[i].clone())) }
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "type", PJson.Str("exr_sequence"))
+    pjson_obj_push(mut e, "exr_sequence", PJson.Bool(true))
+    pjson_obj_push(mut e, "still", PJson.Bool(false))
+    pjson_obj_push(mut e, "video", PJson.Bool(true))
+    pjson_obj_push(mut e, "audio", PJson.Bool(false))
+    pjson_obj_push(mut e, "video_codec", PJson.Str("exr"))
+    pjson_obj_push(mut e, "pixel_format", PJson.Str("rgba16f"))
+    pjson_obj_push(mut e, "alpha_capable", PJson.Bool(true))
+    pjson_obj_push(mut e, "rotation", PJson.Int(0))
+    pjson_obj_push(mut e, "orientation", PJson.Int(1))
+    pjson_obj_push(mut e, "width", PJson.Int(info.width))
+    pjson_obj_push(mut e, "height", PJson.Int(info.height))
+    pjson_obj_push(mut e, "frames", PJson.Int(count))
+    pjson_obj_push(mut e, "frame_origin", PJson.Int(origin))
+    pjson_obj_push(mut e, "layer", PJson.Str(layer_s.clone()))
+    pjson_obj_push(mut e, "pattern", move pattern_pj)
+    pjson_obj_push(mut e, "files", move files_pj)
+    pjson_obj_push(mut e, "manifest", move manifest_pj)
+    pjson_obj_push(mut e, "camera", move camera_pj)
+    pjson_obj_push(mut e, "events", move events_pj)
+    pjson_obj_push(mut e, "rate", PJson.Str(rate_text.clone()))
+    pjson_obj_push(mut e, "nominal_rate", PJson.Str(rate_text.clone()))
+    pjson_obj_push(mut e, "seconds", PJson.Str(secs_s.clone()))
+    pjson_obj_push(mut e, "duration", PJson.Str(dur_s))
+    pjson_obj_push(mut e, "path", PJson.Str(first_path.clone()))
+    pjson_obj_push(mut e, "frame_paths", PJson.Arr(move frame_paths_pj))
+    pjson_obj_push(mut e, "exr_compression", PJson.Str(info.compression.clone()))
+    pjson_obj_push(mut e, "exr_tagged", PJson.Bool(info.tagged))
+    pjson_obj_push(mut e, "exr_pixel_type", PJson.Str(info.pixel_type.clone()))
+    ProjMediaMetadata {
+        id: id.clone(), video: true, audio: false, still: false,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: info.width, height: info.height, rotation: 0, frames: .Some(count),
+        rate: rate_text, seconds: secs_s, path: first_path,
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj(move e),
+    }
+}
+priv fn proj_exr_frame_path(source: PJson, picture: i64) -> str fails { ProjError } {
+    let paths = proj_exr_all_paths(source)
+    let hi = paths.len().to_i64() - 1
+    let idx = proj_integer(PJson.Int(picture), "picture", 0, hi)?
+    paths[idx.to_u64()].clone()
+}
+priv fn proj_exr_all_paths(source: PJson) -> Vec<str> {
+    let paths: Vec<str> = []
+    if pjson_get(source, "frame_paths") is .Some(pv) {
+        if pv is .Arr(items) {
+            for i in 0..items.len() {
+                let s = pjson_as_str(items[i]) ?? ""
+                paths.push(proj_sv_path_norm(s))
+            }
+        }
+    }
+    paths
+}
+priv fn proj_exr_relocate_spec(spec: PJson, base: str, out: Option<str>) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    let entries = pjson_obj_entries(spec)
+    if pjson_get(spec, "files") is .Some(fv) {
+        if fv is .Arr(items) {
+            let relocated: Vec<PJson> = []
+            for i in 0..items.len() {
+                let name = pjson_as_str(items[i]) ?? ""
+                let np = proj_sv_reloc_resolve(base, name, out)?
+                relocated.push(PJson.Str(np))
+            }
+            pjson_obj_set(mut entries, "files", PJson.Arr(move relocated))
+        }
+    }
+    for key in ["pattern", "manifest", "camera"] {
+        if pjson_get(spec, key) is .Some(v) {
+            let name = pjson_as_str(v) ?? ""
+            let np = proj_sv_reloc_resolve(base, name, out)?
+            pjson_obj_set(mut entries, key, PJson.Str(np))
+        }
+    }
+    PJson.Obj(move entries)
+}
+priv fn proj_exr_authored_frames(spec: PJson) -> Option<Vec<str>> fails { ProjError } {
+    let .Some(pat) = pjson_get_str(spec, "pattern") else { return .None }
+    let .Some(count_v) = pjson_get(spec, "count") else { return .None }
+    let .Int(count) = count_v else { return .None }
+    let origin_v = pjson_get(spec, "frame_origin") ?? PJson.Int(0)
+    let .Int(origin) = origin_v else { return .None }
+    proj_require(count > 0 && count <= PROJ_EXR_MAX_FRAMES, "count",
+                 "expected 1..$PROJ_EXR_MAX_FRAMES frames")?
+    let names: Vec<str> = []; let i: i64 = 0
+    while i < count {
+        names.push(proj_exr_format_frame(pat, origin + i)?); i += 1
+    }
+    .Some(move names)
+}
+priv fn proj_exr_authored_paths(spec: PJson, base: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []; let seen = Set.new<str>()
+    if !pjson_is_obj(spec) { return paths }
+    if pjson_get(spec, "files") is .Some(fv) {
+        if fv is .Arr(items) {
+            for i in 0..items.len() {
+                let name = pjson_as_str(items[i]) ?? ""
+                if name.len() > 0 {
+                    let resolved = proj_join_and_resolve(base, name)
+                    if seen.insert(resolved.clone()) { paths.push(resolved) }
+                }
+            }
+        }
+    }
+    for key in ["manifest", "camera"] {
+        if pjson_get(spec, key) is .Some(v) {
+            let name = pjson_as_str(v) ?? ""
+            if name.len() > 0 {
+                let resolved = proj_join_and_resolve(base, name)
+                if seen.insert(resolved.clone()) { paths.push(resolved) }
+            }
+        }
+    }
+    let names_opt: Option<Vec<str>> = try { proj_exr_authored_frames(spec)? } catch {
+        ProjError { .. } => Option.None
+    }
+    if names_opt is .Some(names) {
+        for i in 0..names.len() {
+            let resolved = proj_join_and_resolve(base, names[i].clone())
+            if seen.insert(resolved.clone()) { paths.push(resolved) }
+        }
+    }
+    paths
+}

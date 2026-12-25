@@ -1,0 +1,590 @@
+/// Three-bus `MixGraph` studio bounces (`voice`, `music`, `foley` + optional aux reverb send)
+/// and non-destructive NLE region mixing. Sidechain ducking and active-RMS leveling live in
+/// `mix_duck.blood`; FDN and convolution reverb processors live in `mix_reverb.blood`.
+namespace bloodshot
+
+/// Stem balance & loudness summary emitted by `MixGraph.bounce_report`.
+@derive(Copy)
+pub struct MixReport {
+    pub audio: AudioReport
+    pub voice_rms_dbfs: f32
+    pub foley_rms_dbfs: f32
+    pub clipped_samples: u64
+    pub music_rms_dbfs: f32 = -120.0
+}
+
+/// Declarative three-bus studio audio mixer: dry RMS-matched `voice` bus + lookahead-ducked
+/// `music` and `foley` buses + optional post-duck aux reverb send (`HouseholderFdnReverb` or
+/// `StereoConvolver`) -> single transparent 4x lookahead true-peak master (`master_clean`).
+pub struct MixGraph {
+    pub sample_rate: u32
+    pub duration_ns: u64
+    pub voice: audio.Buffer
+    pub music: audio.sfx.Track
+    pub foley: audio.sfx.Track
+    pub duck: DuckConfig
+    pub music_duck: DuckConfig
+    pub voice_reverb_send: f32
+    pub music_reverb_send: f32
+    pub foley_reverb_send: f32
+    pub reverb: AuxReverbConfig
+    pub reverb_ir: Option<audio.Buffer>
+    pub target_lufs: f32
+    pub max_dbtp: f32
+    pub room_tone_dbfs: f32
+    pub early_reflections_mix: f32
+}
+
+pub fn MixGraph.new(duration_ns: u64, sample_rate: u32) -> MixGraph {
+    let sr = audio_rate_or_default(sample_rate)
+    let foley = audio.sfx.Track.new(duration_ns, sr)
+    let music = audio.sfx.Track.new(duration_ns, sr)
+    let voice = audio.Buffer { sample_rate: sr, samples: Vec.filled(foley.samples.len(), 0.0) }
+    MixGraph {
+        sample_rate: sr
+        duration_ns
+        voice
+        music
+        foley
+        duck: DuckConfig {}
+        music_duck: DuckConfig {}
+        voice_reverb_send: 0.0
+        music_reverb_send: 0.0
+        foley_reverb_send: 0.0
+        reverb: AuxReverbConfig {}
+        reverb_ir: .None
+        target_lufs: -16.5
+        max_dbtp: -1.6
+        room_tone_dbfs: -120.0
+        early_reflections_mix: 0.12
+    }
+}
+
+/// Resolved source frame range `[first, end)` and effective source sample rate for a trimmed clip.
+@derive(Copy)
+priv struct RegionSpan {
+    src_sr: u32
+    first: u64
+    end: u64
+}
+
+priv fn region_frames(dst_sr: u32, src: audio.Buffer, src_in_ns: u64, src_out_ns: u64) -> RegionSpan {
+    if src_out_ns <= src_in_ns { return RegionSpan { src_sr: dst_sr, first: 0, end: 0 } }
+    let src_sr = audio_rate_or(src.sample_rate, dst_sr)
+    let first = audio.ns_to_frame(src_in_ns, src_sr)
+    let end = std.num.min<u64>(src.frames(), audio.ns_to_frame(src_out_ns, src_sr))
+    RegionSpan { src_sr, first, end }
+}
+
+/// Trims `[src_in_ns, src_out_ns)` from a voice clip, levels its active speech to `-18 dBFS`, and mixes it into the dry voice bus.
+pub fn MixGraph.add_voice(mut g: MixGraph, clip: audio.Buffer, at_ns: u64, src_in_ns: u64, src_out_ns: u64, trim_db: f32) {
+    let dst_sr = audio_rate_or_default(g.voice.sample_rate)
+    let span = region_frames(dst_sr, clip, src_in_ns, src_out_ns)
+    if span.end <= span.first { return }
+    let slice = clip.samples.view_of()[span.first * 2 .. span.end * 2].to_vec()
+    let leveled = audio.Buffer { sample_rate: span.src_sr, samples: move slice }
+    level_active_rms(mut leveled, -18.0)
+    audio.mix_resampled(mut g.voice.samples, dst_sr, leveled, at_ns, 0, span.end - span.first, trim_db, 12.0, 50.0)
+}
+
+/// Non-destructively mixes `[src_in_ns, src_out_ns)` from `clip` into the `music` bus at `at_ns`
+/// (preserving original score dynamics) with `gain_db` and raised-cosine `10 ms` edge fades.
+pub fn MixGraph.add_music(mut g: MixGraph, clip: audio.Buffer, at_ns: u64, src_in_ns: u64, src_out_ns: u64, gain_db: f32) {
+    let dst_sr = audio_rate_or(g.music.sample_rate, audio_rate_or_default(g.sample_rate))
+    let span = region_frames(dst_sr, clip, src_in_ns, src_out_ns)
+    if span.end <= span.first { return }
+    audio.mix_resampled(mut g.music.samples, dst_sr, clip, at_ns, span.first, span.end, gain_db, 10.0, 10.0)
+}
+
+/// Sets post-duck aux reverb send levels (`[0.0, 1.0]`) for `voice`, `music`, and `foley`.
+pub fn MixGraph.set_reverb_sends(mut g: MixGraph, voice: f32, music: f32, foley: f32) {
+    g.voice_reverb_send = clamp_send(voice)
+    g.music_reverb_send = clamp_send(music)
+    g.foley_reverb_send = clamp_send(foley)
+}
+
+/// Attaches a stereo impulse response to the aux reverb bus (switches it to `StereoConvolver`).
+pub fn MixGraph.set_reverb_ir(mut g: MixGraph, move ir: audio.Buffer) {
+    if ir.frames() == 0 {
+        g.reverb_ir = .None
+    } else {
+        g.reverb_ir = .Some(move ir)
+    }
+}
+
+/// Output of `MixGraph.bounce_report`.
+pub struct MixBounce {
+    pub buffer: audio.Buffer
+    pub report: MixReport
+}
+
+priv fn has_nonzero_sample(samples: [f32]) -> bool {
+    for i in 0..samples.len() {
+        if samples[i] != 0.0 { return true }
+    }
+    false
+}
+
+priv fn add_bus_scaled(mut dst: Vec<f32>, dst_sr: u32, src: audio.Buffer, gain: f32) {
+    let frames = src.frames()
+    if frames == 0 || !(gain > 1.0e-6) { return }
+    let src_sr = audio_rate_or(src.sample_rate, dst_sr)
+    if src_sr == dst_sr {
+        let count = std.num.min<u64>(dst.len(), frames * 2)
+        for i in 0..count {
+            dst[i] = dst[i] + src.samples[i] * gain
+        }
+    } else {
+        let gain_db = linear_to_db(gain.to_f64())
+        audio.mix_resampled(mut dst, dst_sr, src, 0, 0, frames, gain_db, 0.0, 0.0)
+    }
+}
+
+@derive(Copy)
+priv struct BounceMaster {
+    target_lufs: f32
+    max_dbtp: f32
+    room_tone_dbfs: f32
+    early_reflections_mix: f32
+}
+
+@derive(Copy)
+priv struct BounceCore {
+    foley_sr: u32
+    duck: DuckConfig
+    master: BounceMaster
+}
+
+priv struct AuxSendSpec {
+    sr: u32
+    duration_ns: u64
+    music_active: bool
+    music_duck: DuckConfig
+    v_send: f32
+    m_send: f32
+    f_send: f32
+    sends_active: bool
+    reverb: AuxReverbConfig
+}
+
+priv struct AuxBounce {
+    spec: AuxSendSpec
+    music: audio.Buffer
+}
+
+priv fn maybe_duck(mut stem: audio.Buffer, voice: audio.Buffer, duck: DuckConfig, voice_rms: f32) {
+    if voice_rms > -90.0 && duck.depth_db.abs() > 0.01 {
+        duck_by_config(mut stem, voice, duck)
+    }
+}
+
+priv fn mix_aux_reverb(
+    mut bus_samples: Vec<f32>,
+    send_samples: [f32],
+    sr: u32,
+    reverb: AuxReverbConfig,
+    reverb_ir: Option<audio.Buffer>,
+) {
+    if !has_nonzero_sample(send_samples) { return }
+    let wet = if reverb_ir is .Some(ir) {
+        convolve_stereo_interleaved(send_samples, ir, sr, reverb.flush_tail)
+    } else {
+        run_fdn_interleaved(send_samples, sr, reverb, reverb.flush_tail)
+    }
+    let wet_len = wet.samples.len()
+    if wet_len > bus_samples.len() {
+        bus_samples.reserve(wet_len - bus_samples.len())
+        for _ in bus_samples.len()..wet_len { bus_samples.push(0.0) }
+    }
+    let ret_gain = db_to_linear(reverb.return_db)
+    for i in 0..wet_len {
+        bus_samples[i] = bus_samples[i] + wet.samples[i] * ret_gain
+    }
+}
+
+/// Shared studio bounce pipeline: early reflections -> stem RMS -> lookahead ducking ->
+/// bus sum (two-bus direct or three-bus + aux reverb) -> room tone -> `master_clean` -> `analyze_audio`.
+priv fn bounce_pipeline(
+    voice: audio.Buffer,
+    mut foley: audio.sfx.Track,
+    core: BounceCore,
+    move aux: Option<AuxBounce>,
+    reverb_ir: Option<audio.Buffer>,
+) -> MixBounce {
+    if core.master.early_reflections_mix > 0.001 {
+        foley.add_early_reflections(core.master.early_reflections_mix)
+    }
+    let foley_rng = foley.rng
+    let foley_sr = core.foley_sr
+    let foley_buf = audio.Buffer { sample_rate: foley_sr, samples: move foley.samples }
+    foley.samples = []
+    let voice_rms = active_rms_dbfs(voice)
+    let foley_rms = active_rms_dbfs(foley_buf)
+    maybe_duck(mut foley_buf, voice, core.duck, voice_rms)
+
+    let music_rms: f32 = -120.0
+    let bus = match move aux {
+        .None => {
+            let b = audio.sfx.Track { sample_rate: foley_sr, samples: move foley_buf.samples, rng: foley_rng }
+            audio.mix_resampled(mut b.samples, b.sample_rate, voice, 0, 0, voice.frames(), 0.0, 0.0, 0.0)
+            b
+        }
+        .Some(a) => {
+            let sp = a.spec
+            let sr = sp.sr
+            let music_buf = move a.music
+            let music_sr = music_buf.sample_rate
+            if sp.music_active {
+                music_rms = active_rms_dbfs(music_buf)
+                maybe_duck(mut music_buf, voice, sp.music_duck, voice_rms)
+            }
+            let voice_sr = audio_rate_or(voice.sample_rate, sr)
+            let foley_n = audio.resampled_frames(foley_buf.frames(), foley_sr, sr)
+            let music_n = if sp.music_active { audio.resampled_frames(music_buf.frames(), music_sr, sr) } else { 0u64 }
+            let voice_n = if has_nonzero_sample(voice.samples.view_of()) {
+                audio.resampled_frames(voice.frames(), voice_sr, sr)
+            } else {
+                0u64
+            }
+            let base_frames = std.num.max<u64>(
+                audio.ns_to_frame(sp.duration_ns, sr),
+                std.num.max<u64>(foley_n, std.num.max<u64>(music_n, voice_n)),
+            )
+            let bus_samples: Vec<f32> = Vec.filled(base_frames * 2, 0.0)
+            add_bus_scaled(mut bus_samples, sr, foley_buf, 1.0)
+            if sp.music_active {
+                add_bus_scaled(mut bus_samples, sr, music_buf, 1.0)
+            }
+            add_bus_scaled(mut bus_samples, sr, voice, 1.0)
+            if sp.sends_active && base_frames > 0 {
+                let send_samples: Vec<f32> = Vec.filled(base_frames * 2, 0.0)
+                if sp.v_send > 1.0e-6 { add_bus_scaled(mut send_samples, sr, voice, sp.v_send) }
+                if sp.music_active && sp.m_send > 1.0e-6 { add_bus_scaled(mut send_samples, sr, music_buf, sp.m_send) }
+                if sp.f_send > 1.0e-6 { add_bus_scaled(mut send_samples, sr, foley_buf, sp.f_send) }
+                mix_aux_reverb(mut bus_samples, send_samples.view_of(), sr, sp.reverb, reverb_ir)
+            }
+            audio.sfx.Track { sample_rate: sr, samples: move bus_samples, rng: foley_rng }
+        }
+    }
+    if core.master.room_tone_dbfs > -90.0 {
+        bus.add_room_tone(core.master.room_tone_dbfs)
+    }
+    let mastered = bus.master_clean(core.master.target_lufs, core.master.max_dbtp)
+    let rep = analyze_audio(mastered, AudioGateConfig.default())
+    let clipped = rep.clipped_samples
+    MixBounce {
+        buffer: move mastered
+        report: MixReport {
+            audio: rep
+            voice_rms_dbfs: voice_rms
+            foley_rms_dbfs: foley_rms
+            clipped_samples: clipped
+            music_rms_dbfs: music_rms
+        }
+    }
+}
+
+/// Bounces `voice` + lookahead-ducked `foley` into one mastered 48 kHz buffer + stem diagnostics.
+pub fn bounce_studio_mix(
+    voice: audio.Buffer,
+    mut foley: audio.sfx.Track,
+    duck: DuckConfig,
+    target_lufs: f32,
+    max_dbtp: f32,
+    room_tone_dbfs: f32,
+    early_reflections_mix: f32,
+) -> MixBounce {
+    let core = BounceCore {
+        foley_sr: foley.sample_rate
+        duck
+        master: BounceMaster { target_lufs, max_dbtp, room_tone_dbfs, early_reflections_mix }
+    }
+    bounce_pipeline(voice, mut foley, core, .None, .None)
+}
+
+priv fn clamp_send(v: f32) -> f32 {
+    if std.f32.is_finite(v) { audio.clamp_f32(v, 0.0, 1.0) } else { 0.0 }
+}
+
+pub fn MixGraph.bounce_report(mut g: MixGraph) -> MixBounce {
+    let music_active = g.music.frames() > 0 && has_nonzero_sample(g.music.samples.view_of())
+    let v_send = clamp_send(g.voice_reverb_send)
+    let m_send = clamp_send(g.music_reverb_send)
+    let f_send = clamp_send(g.foley_reverb_send)
+    let sends_active = v_send > 1.0e-6 || m_send > 1.0e-6 || f_send > 1.0e-6
+    let master = BounceMaster {
+        target_lufs: g.target_lufs
+        max_dbtp: g.max_dbtp
+        room_tone_dbfs: g.room_tone_dbfs
+        early_reflections_mix: g.early_reflections_mix
+    }
+    if !music_active && !sends_active {
+        let core = BounceCore { foley_sr: g.foley.sample_rate, duck: g.duck, master }
+        return bounce_pipeline(g.voice, mut g.foley, core, .None, .None)
+    }
+    let sr = audio_rate_or_default(g.sample_rate)
+    let foley_sr = audio_rate_or(g.foley.sample_rate, sr)
+    let music_sr = audio_rate_or(g.music.sample_rate, sr)
+    let music_buf = audio.Buffer { sample_rate: music_sr, samples: move g.music.samples }
+    g.music.samples = []
+    let core = BounceCore { foley_sr, duck: g.duck, master }
+    let aux = AuxBounce {
+        spec: AuxSendSpec {
+            sr, duration_ns: g.duration_ns, music_active, music_duck: g.music_duck,
+            v_send, m_send, f_send, sends_active, reverb: g.reverb,
+        }
+        music: move music_buf
+    }
+    bounce_pipeline(g.voice, mut g.foley, core, .Some(move aux), g.reverb_ir)
+}
+
+/// Non-destructively trims `[src_in_ns, src_out_ns)` from `src` and additively mixes it into `dst`
+/// starting at `dst_start_ns`, scaled by `gain_db` with raised-cosine `fade_in_ms` / `fade_out_ms`.
+pub fn mix_region(
+    mut dst: audio.Buffer,
+    src: audio.Buffer,
+    dst_start_ns: u64,
+    src_in_ns: u64,
+    src_out_ns: u64,
+    gain_db: f32,
+    fade_in_ms: f32,
+    fade_out_ms: f32,
+) {
+    let dst_sr = audio_rate_or_default(dst.sample_rate)
+    let span = region_frames(dst_sr, src, src_in_ns, src_out_ns)
+    if span.end <= span.first { return }
+    audio.mix_resampled(mut dst.samples, dst_sr, src, dst_start_ns, span.first, span.end, gain_db, fade_in_ms, fade_out_ms)
+}
+
+test "bloodshot.modal-audio-dsp: audio.AudioBuffer.duck_by attenuates during sidechain burst and recovers" {
+    let bed = synthesize_sine_stereo(48000u32, 1.5, 220.0, db_to_linear(-14.0))
+    let sc = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(72000 * 2, 0.0) }
+    let burst = synthesize_sine_stereo(48000u32, 0.4, 440.0, db_to_linear(-6.0))
+    mix_region(mut sc, burst, ms(400), ms(0), ms(400), 0.0, 5.0, 5.0)
+
+    duck_by(mut bed, sc, -12.0, 12.0, 80.0, -24.0)
+
+    let rms_before = measure_rms_f64(bed.samples.view_of(), 4800, 14400)
+    let rms_during = measure_rms_f64(bed.samples.view_of(), 24000, 33600)
+    let rms_after = measure_rms_f64(bed.samples.view_of(), 57600, 67200)
+    let drop_db = linear_to_db(rms_during) - linear_to_db(rms_before)
+    let rec_diff_db = (linear_to_db(rms_after) - linear_to_db(rms_before)).abs()
+    assert drop_db < -10.5 && drop_db > -13.0
+    assert rec_diff_db < 0.5
+}
+
+test "bloodshot.modal-audio-dsp: audio.AudioBuffer.mix_region trims non-destructively with cosine fades" {
+    let src = synthesize_sine_stereo(48000u32, 1.0, 1000.0, 0.8)
+    let dst = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(48000 * 2, 0.0) }
+    mix_region(mut dst, src, ms(100), ms(200), ms(500), -6.0, 20.0, 20.0)
+
+    assert measure_rms_f64(dst.samples.view_of(), 0, 4800) == 0.0
+    assert measure_rms_f64(dst.samples.view_of(), 19200, 48000) == 0.0
+    assert dst.samples[4800 * 2].abs() < 1.0e-6
+    assert dst.samples[19199 * 2].abs() < 1.0e-6
+
+    let mid_rms = measure_rms_f64(dst.samples.view_of(), 7200, 16800)
+    let expected = 0.8 * db_to_linear(-6.0).to_f64() * 0.70710678
+    assert (mid_rms - expected).abs() < 0.01
+
+    let src_rms = measure_rms_f64(src.samples.view_of(), 0, 48000)
+    assert (src_rms - 0.8 * 0.70710678).abs() < 0.01
+}
+
+test "bloodshot.modal-audio-dsp: master_clean(-16.5, -1.6) hits +-0.3 LUFS and <= -1.6 dBTP with TPDF WAV16" {
+    let tr = audio.sfx.Track.new(sec(2.4), 48000u32)
+    tr.add_room_tone(-44.0)
+    tr.key_tick(ms(80), -0.25, 0.65)
+    tr.key_tick(ms(160), -0.1, 0.60)
+    tr.mouse_click(ms(280), 0.2, 0.70)
+    tr.wipe_zip(ms(460), 160.0, 0.0, 0.72)
+    tr.stamp_thunk(ms(700), 0.0, 0.95)
+    tr.clack(ms(920), 6u32, 220.0, 0.1, 0.75)
+    tr.cha_ching(ms(1560), 0.85)
+    tr.highlighter_swipe(ms(1980), 220.0, -0.4, 0.4, 0.65)
+    tr.add_early_reflections(0.18)
+
+    let mastered = tr.master_clean(-16.5, -1.6)
+    let rep = analyze_audio(mastered, AudioGateConfig.default())
+    assert rep.passed
+    assert (rep.integrated_lufs - (-16.5)).abs() <= 0.3
+    assert rep.true_peak_dbtp <= -1.6
+    assert rep.clipped_samples == 0
+
+    let wav_a = encode_wav_i16(mastered)?
+    let wav_b = encode_wav_i16(mastered)?
+    assert wav_a.len() == wav_b.len()
+    for i in 0..wav_a.len() { assert wav_a[i] == wav_b[i] }
+    let decoded = try { decode_wav(wav_a.view_of())? } catch { _ => { assert false; return } }
+    let rep_wav = analyze_audio(decoded, AudioGateConfig.default())
+    assert rep_wav.passed
+    assert (rep_wav.integrated_lufs - (-16.5)).abs() <= 0.35
+    assert rep_wav.true_peak_dbtp <= -1.55
+    assert rep_wav.clipped_samples == 0
+    for i in 0..mastered.samples.len() {
+        let q_got = read_i16_le(wav_a.view_of(), 44 + i * 2)
+        let clamped = audio.clamp_f64(mastered.samples[i].to_f64(), -0.9999, 0.9999)
+        let q_ref = std.f64.floor(clamped * 32767.0 + 0.5).to_i32()
+        let lsb_err = q_got - q_ref
+        assert lsb_err >= -1 && lsb_err <= 1
+        let diff = (decoded.samples[i] - mastered.samples[i]).abs()
+        assert diff < 8.0e-5
+    }
+}
+
+test "bloodshot.audio.wave2: lookahead sidechain ducking pre-attenuates before voice onset and MixGraph hits target LUFS" {
+    let sr = 48000u32
+    let dur_ns = ms(2000)
+    let mg = MixGraph.new(dur_ns, sr)
+    let tone = synthesize_sine_stereo(sr, 2.0, 440.0, 0.25)
+    audio.mix_resampled(mut mg.foley.samples, mg.foley.sample_rate, tone, 0, 0, tone.frames(), 0.0, 0.0, 0.0)
+    let v_clip = synthesize_sine_stereo(sr, 0.6, 280.0, 0.20)
+    mg.add_voice(v_clip, ms(1000), 0, ms(600), 0.0)
+    let foley_check = audio.Buffer { sample_rate: sr, samples: mg.foley.samples.clone() }
+    let pre_rms = measure_rms_f64(foley_check.samples.view_of(), 18720, 19680)
+    duck_by_lookahead(mut foley_check, mg.voice, -10.0, 10.0, 4.0, 80.0, -34.0)
+    let at_996 = measure_rms_f64(foley_check.samples.view_of(), 47712, 47904)
+    let during_v = measure_rms_f64(foley_check.samples.view_of(), 59040, 60960)
+    assert at_996 < pre_rms * 0.85
+    assert during_v < pre_rms * 0.45
+    let bounced = mg.bounce_report()
+    assert bounced.buffer.samples.len() > 0
+    assert bounced.report.clipped_samples == 0
+    assert (bounced.report.audio.integrated_lufs - (-16.5)).abs() <= 0.35
+    assert bounced.report.audio.true_peak_dbtp <= -1.55
+    assert bounced.report.voice_rms_dbfs > -30.0 && bounced.report.foley_rms_dbfs > -30.0
+}
+
+test "bloodshot.audio.mix3: 2-bus callers stay bit-exact and 3-bus sums cleanly with zero sends" {
+    let sr = 48000u32
+    let dur_ns = ms(800)
+    let tone = synthesize_sine_stereo(sr, 0.8, 330.0, 0.22)
+    let v_clip = synthesize_sine_stereo(sr, 0.3, 240.0, 0.18)
+
+    let mg = MixGraph.new(dur_ns, sr)
+    audio.mix_resampled(mut mg.foley.samples, sr, tone, 0, 0, tone.frames(), 0.0, 0.0, 0.0)
+    mg.add_voice(v_clip, ms(200), 0, ms(300), 0.0)
+    let voice_copy = audio.Buffer { sample_rate: sr, samples: mg.voice.samples.clone() }
+    let foley_ref = audio.sfx.Track { sample_rate: sr, samples: mg.foley.samples.clone(), rng: mg.foley.rng }
+    let ref_b = bounce_studio_mix(
+        voice_copy, mut foley_ref, mg.duck, mg.target_lufs, mg.max_dbtp,
+        mg.room_tone_dbfs, mg.early_reflections_mix,
+    )
+    let got_b = mg.bounce_report()
+    assert got_b.buffer.samples.len() == ref_b.buffer.samples.len()
+    for i in 0..got_b.buffer.samples.len() { assert got_b.buffer.samples[i] == ref_b.buffer.samples[i] }
+
+    // 3-bus summing with aux sends = 0 preserves voice + music + foley and reports music RMS.
+    let m3 = MixGraph.new(ms(1000), sr)
+    m3.early_reflections_mix = 0.0
+    m3.room_tone_dbfs = -120.0
+    m3.duck = DuckConfig { depth_db: 0.0 }
+    m3.music_duck = DuckConfig { depth_db: 0.0 }
+    let pad = synthesize_sine_stereo(sr, 1.0, 220.0, 0.15)
+    m3.add_music(pad, 0, 0, ms(1000), 0.0)
+    m3.foley.mix_buffer(synthesize_sine_stereo(sr, 1.0, 550.0, 0.15), 0, 0.0)
+    m3.add_voice(v_clip, ms(300), 0, ms(300), 0.0)
+    let b3 = m3.bounce_report()
+    assert b3.buffer.frames() == 48000u64
+    assert b3.report.music_rms_dbfs > -25.0 && b3.report.foley_rms_dbfs > -25.0
+    assert b3.report.clipped_samples == 0
+    assert (b3.report.audio.integrated_lufs - (-16.5)).abs() <= 0.35
+    assert b3.buffer.all_finite()
+}
+
+test "bloodshot.audio.mix3: aux FDN and convolution sends add stereo wet tail while keeping voice dry" {
+    let sr = 48000u32
+    let dry_v = MixGraph.new(ms(600), sr)
+    dry_v.room_tone_dbfs = -120.0
+    dry_v.early_reflections_mix = 0.0
+    dry_v.add_voice(synthesize_sine_stereo(sr, 0.25, 300.0, 0.2), ms(100), 0, ms(250), 0.0)
+    let send_v = MixGraph.new(ms(600), sr)
+    send_v.room_tone_dbfs = -120.0
+    send_v.early_reflections_mix = 0.0
+    send_v.set_reverb_sends(0.0, 0.8, 0.8)
+    send_v.add_voice(synthesize_sine_stereo(sr, 0.25, 300.0, 0.2), ms(100), 0, ms(250), 0.0)
+    let bv_dry = dry_v.bounce_report()
+    let bv_send = send_v.bounce_report()
+    assert bv_dry.buffer.samples.len() == bv_send.buffer.samples.len()
+    for i in 0..bv_dry.buffer.samples.len() { assert bv_dry.buffer.samples[i] == bv_send.buffer.samples[i] }
+
+    // Music burst near clip end flushes FDN reverb tail cleanly past duration_ns.
+    let mf = MixGraph.new(ms(600), sr)
+    mf.room_tone_dbfs = -120.0
+    mf.early_reflections_mix = 0.0
+    mf.set_reverb_sends(0.0, 0.65, 0.0)
+    mf.reverb = AuxReverbConfig { decay_s: 0.6, early_level: 0.3, input_hpf_hz: 65.0, lf_ratio: 1.15, flush_tail: true }
+    let burst = synthesize_sine_stereo(sr, 0.25, 440.0, 0.3)
+    mf.add_music(burst, ms(300), 0, ms(250), 0.0)
+    let bf = mf.bounce_report()
+    assert bf.buffer.frames() > 28800u64 + 20000u64
+    let tail_rms = measure_rms_f64(bf.buffer.samples.view_of(), 30000, 42000)
+    assert tail_rms > 0.001
+    let stereo_diff = 0.0f64
+    for i in 30000..38000 {
+        stereo_diff += (bf.buffer.samples[i * 2] - bf.buffer.samples[i * 2 + 1]).abs().to_f64()
+    }
+    assert stereo_diff > 0.1
+    assert bf.buffer.all_finite()
+    assert bf.report.clipped_samples == 0
+    assert bf.report.audio.true_peak_dbtp <= -1.55
+
+    // Attached stereo IR routes aux send through StereoConvolver and flushes ir_len - 1 tail.
+    let ir = audio.Buffer.silent(sr, 12000u64)
+    ir.samples[1000 * 2] = 0.5
+    ir.samples[1600 * 2 + 1] = 0.5
+    let mc = MixGraph.new(ms(500), sr)
+    mc.room_tone_dbfs = -120.0
+    mc.early_reflections_mix = 0.0
+    mc.set_reverb_sends(0.0, 0.0, 0.8)
+    mc.set_reverb_ir(move ir)
+    mc.foley.mix_buffer(synthesize_sine_stereo(sr, 0.15, 500.0, 0.25), ms(320), 0.0)
+    let bc = mc.bounce_report()
+    assert bc.buffer.frames() == 24000u64 + 11999u64
+    assert bc.buffer.all_finite()
+    assert bc.report.clipped_samples == 0
+}
+
+test "bloodshot.audio: MixGraph.new defaults to silent room tone with no injected noise" {
+    let mg = MixGraph.new(ms(250), 48000u32)
+    assert mg.room_tone_dbfs <= -90.0
+    let bounced = mg.bounce_report()
+    assert bounced.buffer.samples.len() > 0
+    for x in bounced.buffer.samples { assert x == 0.0 }
+}
+
+test "bloodshot.audio: MixGraph.add_voice levels only the trimmed region" {
+    let sr = 48000u32
+    let quiet = synthesize_sine_stereo(sr, 0.5, 300.0, 0.05)
+    let loud = synthesize_sine_stereo(sr, 0.5, 300.0, 0.9)
+    let joined: Vec<f32> = Vec.with_capacity(loud.samples.len() * 2 + quiet.samples.len())
+    for x in loud.samples { joined.push(x) }
+    for x in quiet.samples { joined.push(x) }
+    for x in loud.samples { joined.push(x) }
+    let combined = audio.Buffer { sample_rate: sr, samples: move joined }
+    let from_mid = MixGraph.new(ms(1000), sr)
+    from_mid.add_voice(combined, ms(100), ms(500), ms(1000), 0.0)
+    let from_tail = MixGraph.new(ms(1000), sr)
+    from_tail.add_voice(combined, ms(100), ms(1000), ms(1500), 0.0)
+    let from_clamped = MixGraph.new(ms(1000), sr)
+    from_clamped.add_voice(combined, ms(100), ms(1000), ms(2000), 0.0)
+    let from_quiet = MixGraph.new(ms(1000), sr)
+    from_quiet.add_voice(quiet, ms(100), 0, ms(500), 0.0)
+    let from_loud = MixGraph.new(ms(1000), sr)
+    from_loud.add_voice(loud, ms(100), 0, ms(500), 0.0)
+    let interior_db = linear_to_db(measure_rms_f64(from_quiet.voice.samples.view_of(), 9600, 24000))
+    assert (interior_db - (-18.0)).abs() < 0.5
+    assert from_mid.voice.samples.len() == from_quiet.voice.samples.len()
+    assert from_tail.voice.samples.len() == from_loud.voice.samples.len()
+    assert from_clamped.voice.samples.len() == from_loud.voice.samples.len()
+    for i in 0..from_quiet.voice.samples.len() { assert from_mid.voice.samples[i] == from_quiet.voice.samples[i] }
+    for i in 0..from_loud.voice.samples.len() {
+        assert from_tail.voice.samples[i] == from_loud.voice.samples[i]
+        assert from_clamped.voice.samples[i] == from_loud.voice.samples[i]
+    }
+    let empty = MixGraph.new(ms(500), sr)
+    empty.add_voice(loud, 0, ms(200), ms(200), 0.0)
+    empty.add_voice(loud, 0, ms(300), ms(100), 0.0)
+    empty.add_voice(loud, 0, ms(800), ms(900), 0.0)
+    for x in empty.voice.samples { assert x == 0.0 }
+}

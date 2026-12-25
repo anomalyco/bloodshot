@@ -1,0 +1,513 @@
+/// 1D signal filters, interpolation, statistics, peak finding, and 2D convex hull for
+/// `src/performance/`, matching `numpy` and `scipy.{ndimage,signal,interpolate,spatial}`.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Boundary padding mode matching `scipy.ndimage` (`Reflect` is `d c b a | a b c d | d c b a`).
+@derive(Copy, Eq, Show)
+pub enum PerfPadMode {
+    Nearest
+    Reflect
+}
+
+@budget(max_heap_allocs: 0)
+priv fn perf_pad_index(idx: i64, n: u64, mode: PerfPadMode) -> u64 {
+    let ni = n.to_i64()
+    if ni <= 1 { return 0 }
+    match mode {
+        PerfPadMode.Nearest => {
+            if idx < 0 { 0 } else if idx >= ni { n - 1 } else { idx.to_u64() }
+        }
+        PerfPadMode.Reflect => {
+            let period = 2 * ni
+            let m = idx.rem_floor(period)
+            if m < ni { m.to_u64() } else { (period - 1 - m).to_u64() }
+        }
+    }
+}
+
+/// 1D Gaussian filter matching `scipy.ndimage.gaussian_filter1d(xs, sigma, mode=mode, truncate=4.0)`.
+priv fn perf_gaussian_1d(xs: [f64], sigma: f64, mode: PerfPadMode) -> Vec<f64> {
+    let n = xs.len()
+    if n == 0 { return [] }
+    if !(sigma > 0.0) || n == 1 { return vec_from_slice(xs) }
+    let radius = (4.0 * sigma + 0.5).to_u64()
+    if radius == 0 { return vec_from_slice(xs) }
+    let klen = 2 * radius + 1
+    let kernel = vec_zeros(klen)
+    let inv2s2 = -0.5 / (sigma * sigma)
+    let sum = 0.0
+    for i in 0..klen {
+        let d = i.to_i64() - radius.to_i64()
+        let w = std.f64.exp((d * d).to_f64() * inv2s2)
+        kernel[i] = w
+        sum += w
+    }
+    for i in 0..klen { kernel[i] /= sum }
+    let out = vec_zeros(n)
+    for i in 0..n {
+        let ii = i.to_i64()
+        let acc = xs[i] * kernel[radius]
+        for k in 1..=radius {
+            let ki = k.to_i64()
+            let sl = perf_pad_index(ii - ki, n, mode)
+            let sr = perf_pad_index(ii + ki, n, mode)
+            acc += (xs[sl] + xs[sr]) * kernel[radius + k]
+        }
+        out[i] = acc
+    }
+    out
+}
+
+/// Applies `perf_gaussian_1d` independently to every column of `m`.
+priv fn perf_gaussian_cols(m: Mat, sigma: f64, mode: PerfPadMode) -> Mat {
+    let out = mat_zeros(m.rows, m.cols)
+    for c in 0..m.cols {
+        let col = vec_zeros(m.rows)
+        for r in 0..m.rows { col[r] = m.data[r * m.cols + c] }
+        let f = perf_gaussian_1d(col.view_of(), sigma, mode)
+        for r in 0..m.rows { out.data[r * m.cols + c] = f[r] }
+    }
+    out
+}
+
+/// 1D uniform box filter matching `scipy.ndimage.uniform_filter1d(xs, size, mode=mode)`.
+priv fn perf_uniform_1d(xs: [f64], size: u64, mode: PerfPadMode) -> Vec<f64> {
+    let n = xs.len()
+    if n == 0 || size <= 1 { return vec_from_slice(xs) }
+    let half = (size / 2).to_i64()
+    let inv = 1.0 / size.to_f64()
+    let out = vec_zeros(n)
+    for i in 0..n {
+        let acc = 0.0
+        for k in 0..size {
+            acc += xs[perf_pad_index(i.to_i64() + k.to_i64() - half, n, mode)]
+        }
+        out[i] = acc * inv
+    }
+    out
+}
+
+priv fn perf_sort_f64(mut xs: Vec<f64>) {
+    // Shell sort: O(n log^2 n), zero extra allocation, deterministic, no closure needed.
+    let n = xs.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2
+    }
+}
+
+/// Linear-interpolated percentile `q` in `[0, 100]` matching `numpy.percentile`.
+priv fn perf_percentile(xs: [f64], q: f64) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let sorted = vec_from_slice(xs)
+    perf_sort_f64(mut sorted)
+    if sorted.len() == 1 { return sorted[0] }
+    let qc = std.f64.clamp(q, 0.0, 100.0)
+    let pos = (qc / 100.0) * (sorted.len() - 1).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = if lo + 1 < sorted.len() { lo + 1 } else { lo }
+    let frac = pos - lo.to_f64()
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+priv fn perf_median(xs: [f64]) -> f64 { perf_percentile(xs, 50.0) }
+
+/// 1D rank/percentile filter matching `scipy.ndimage.percentile_filter(xs, pct, size, mode='nearest')`.
+priv fn perf_percentile_filter_1d(xs: [f64], pct: f64, size: u64) -> Vec<f64> {
+    let n = xs.len()
+    if n == 0 || size <= 1 { return vec_from_slice(xs) }
+    let half = (size / 2).to_i64()
+    let p = if pct < 0.0 { pct + 100.0 } else { pct }
+    let rank_f = std.f64.floor(p * (size - 1).to_f64() / 100.0 + 0.5)
+    let rank = std.f64.clamp(rank_f, 0.0, (size - 1).to_f64()).to_u64()
+    let out = vec_zeros(n)
+    let win = vec_zeros(size)
+    for i in 0..n {
+        for k in 0..size {
+            win[k] = xs[perf_pad_index(i.to_i64() + k.to_i64() - half, n, PerfPadMode.Nearest)]
+        }
+        perf_sort_f64(mut win)
+        out[i] = win[rank]
+    }
+    out
+}
+
+/// 1D exact Euclidean distance transform: distance to nearest `false` entry (0 where `false`).
+priv fn perf_edt_1d(mask: [bool]) -> Vec<f64> {
+    let n = mask.len()
+    let out = vec_zeros(n)
+    let inf = (n + 1).to_f64()
+    let d = inf
+    for i in 0..n {
+        if !mask[i] { d = 0.0 } else { d += 1.0 }
+        out[i] = d
+    }
+    d = inf
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        if !mask[idx] { d = 0.0 } else { d += 1.0 }
+        if d < out[idx] { out[idx] = d }
+    }
+    out
+}
+
+/// Unwraps phase angles matching `numpy.unwrap(xs, period=period)` (pass `std.f64.TAU` for radians).
+priv fn perf_unwrap(xs: [f64], period: f64) -> Vec<f64> {
+    let n = xs.len()
+    if n == 0 { return [] }
+    let out = vec_zeros(n)
+    out[0] = xs[0]
+    let half = 0.5 * period
+    let offset = 0.0
+    for i in 1..n {
+        let dd = xs[i] - xs[i - 1]
+        let ddmod = std.f64.rem_euclid(dd + half, period) - half
+        if ddmod == -half && dd > 0.0 { ddmod = half }
+        if dd.abs() >= half { offset += ddmod - dd }
+        out[i] = xs[i] + offset
+    }
+    out
+}
+
+/// Piecewise-linear 1D interpolation matching `numpy.interp(x, xp, fp)` (clamped at ends).
+priv fn perf_interp(x: [f64], xp: [f64], fp: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let m = xp.len()
+    let out = vec_zeros(n)
+    if m == 0 || fp.len() == 0 { return out }
+    for i in 0..n {
+        let xi = x[i]
+        if xi <= xp[0] || m == 1 {
+            out[i] = fp[0]
+        } else if xi >= xp[m - 1] {
+            out[i] = fp[m - 1]
+        } else {
+            let lo: u64 = 0
+            let hi: u64 = m - 1
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if xp[mid] <= xi { lo = mid } else { hi = mid }
+            }
+            let span = xp[hi] - xp[lo]
+            let t = if span == 0.0 { 0.0 } else { (xi - xp[lo]) / span }
+            out[i] = fp[lo] + t * (fp[hi] - fp[lo])
+        }
+    }
+    out
+}
+
+/// 1D gradient matching `numpy.gradient(xs, dt)` (central differences inside, one-sided at ends).
+priv fn perf_gradient_1d(xs: [f64], dt: f64) -> Vec<f64> {
+    let n = xs.len()
+    let out = vec_zeros(n)
+    if n < 2 { return out }
+    out[0] = (xs[1] - xs[0]) / dt
+    out[n - 1] = (xs[n - 1] - xs[n - 2]) / dt
+    let inv2 = 0.5 / dt
+    for i in 1..(n - 1) { out[i] = (xs[i + 1] - xs[i - 1]) * inv2 }
+    out
+}
+
+/// Evaluates `deriv`-th derivative of a polynomial `sum_k c[k] * t^k` at `t`, divided by `delta^deriv`.
+@budget(max_heap_allocs: 0)
+priv fn perf_poly_deriv_eval(c: [f64], t: f64, deriv: u64, delta: f64) -> f64 {
+    let acc = 0.0
+    let tp = 1.0
+    for k in deriv..c.len() {
+        let fact = 1.0
+        for j in 0..deriv { fact *= (k - j).to_f64() }
+        acc += c[k] * fact * tp
+        tp *= t
+    }
+    let scale = 1.0
+    for _ in 0..deriv { scale *= delta }
+    acc / scale
+}
+
+/// Savitzky-Golay filter matching `scipy.signal.savgol_filter(xs, window, polyorder, deriv, delta, mode='interp')`.
+priv fn perf_savgol_1d(xs: [f64], window: u64, polyorder: u64, deriv: u64, delta: f64) -> Vec<f64> fails { LinalgError } {
+    let n = xs.len()
+    if n == 0 { return [] }
+    let w = if window > n { if (n & 1) == 1 { n } else { n - 1 } } else { window }
+    if w <= polyorder || (w & 1) == 0 {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let p = polyorder + 1
+    let half = w / 2
+    // Vandermonde on [-half, ..., +half].
+    let v = mat_zeros(w, p)
+    for i in 0..w {
+        let t = (i.to_i64() - half.to_i64()).to_f64()
+        let tp = 1.0
+        for k in 0..p {
+            mat_set(mut v, i, k, tp)
+            tp *= t
+        }
+    }
+    let pinv = mat_pinv(v, -1.0)?
+    let out = vec_zeros(n)
+    // Interior: row `deriv` of pinv gives c[deriv]; multiply by deriv! / delta^deriv.
+    let fact = 1.0
+    let dscale = 1.0
+    for j in 1..=deriv {
+        fact *= j.to_f64()
+        dscale *= delta
+    }
+    let coeff_scale = fact / dscale
+    for i in half..(n - half) {
+        let acc = 0.0
+        if deriv < p {
+            for k in 0..w { acc += mat_get(pinv, deriv, k) * xs[i + k - half] }
+        }
+        out[i] = acc * coeff_scale
+    }
+    // Left and right edges via polynomial fit on first/last `w` samples (`mode='interp'`).
+    let left_y = vec_zeros(w)
+    let right_y = vec_zeros(w)
+    for k in 0..w {
+        left_y[k] = xs[k]
+        right_y[k] = xs[n - w + k]
+    }
+    let cl = mat_mul_vec(pinv, left_y.view_of())?
+    let cr = mat_mul_vec(pinv, right_y.view_of())?
+    for i in 0..half {
+        out[i] = perf_poly_deriv_eval(cl.view_of(), (i.to_i64() - half.to_i64()).to_f64(), deriv, delta)
+        let ri = n - half + i
+        out[ri] = perf_poly_deriv_eval(cr.view_of(), (i + 1).to_f64(), deriv, delta)
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn perf_pchip_edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
+    let d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+    if d * m0 <= 0.0 {
+        0.0
+    } else if m0 * m1 <= 0.0 && d.abs() > 3.0 * m0.abs() {
+        3.0 * m0
+    } else {
+        d
+    }
+}
+
+/// Monotone cubic Hermite interpolation matching `scipy.interpolate.PchipInterpolator(xp, yp)(x)`.
+priv fn perf_pchip_eval(xp: [f64], yp: [f64], x: [f64]) -> Vec<f64> {
+    let m = xp.len()
+    if m < 2 { return perf_interp(x, xp, yp) }
+    let hk = vec_zeros(m - 1)
+    let mk = vec_zeros(m - 1)
+    for k in 0..(m - 1) {
+        hk[k] = xp[k + 1] - xp[k]
+        mk[k] = (yp[k + 1] - yp[k]) / hk[k]
+    }
+    let d = vec_zeros(m)
+    if m == 2 {
+        d[0] = mk[0]
+        d[1] = mk[0]
+    } else {
+        for k in 1..(m - 1) {
+            if mk[k - 1] * mk[k] > 0.0 {
+                let w1 = 2.0 * hk[k] + hk[k - 1]
+                let w2 = hk[k] + 2.0 * hk[k - 1]
+                d[k] = (w1 + w2) / (w1 / mk[k - 1] + w2 / mk[k])
+            }
+        }
+        d[0] = perf_pchip_edge_slope(hk[0], hk[1], mk[0], mk[1])
+        d[m - 1] = perf_pchip_edge_slope(hk[m - 2], hk[m - 3], mk[m - 2], mk[m - 3])
+    }
+    let out = vec_zeros(x.len())
+    for i in 0..x.len() {
+        let xi = x[i]
+        let k: u64 = 0
+        if xi >= xp[m - 1] {
+            k = m - 2
+        } else if xi > xp[0] {
+            let lo: u64 = 0
+            let hi: u64 = m - 1
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if xp[mid] <= xi { lo = mid } else { hi = mid }
+            }
+            k = lo
+        }
+        let h = hk[k]
+        let t = (xi - xp[k]) / h
+        let t2 = t * t
+        let t3 = t2 * t
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        let h10 = t3 - 2.0 * t2 + t
+        let h01 = -2.0 * t3 + 3.0 * t2
+        let h11 = t3 - t2
+        out[i] = h00 * yp[k] + h10 * h * d[k] + h01 * yp[k + 1] + h11 * h * d[k + 1]
+    }
+    out
+}
+
+/// Local maxima with minimum prominence and minimum sample distance (matches `scipy.signal.find_peaks`).
+priv fn perf_find_peaks(xs: [f64], min_prominence: f64, min_distance: f64) -> Vec<u64> {
+    let n = xs.len()
+    if n < 3 { return [] }
+    let cands: Vec<u64> = []
+    let i: u64 = 1
+    while i + 1 < n {
+        if xs[i - 1] < xs[i] {
+            let ahead = i + 1
+            while ahead < n && xs[ahead] == xs[i] { ahead += 1 }
+            if ahead < n && xs[ahead] < xs[i] {
+                let peak = (i + ahead - 1) / 2
+                // Prominence: walk left/right until strictly higher sample or boundary.
+                let lmin = xs[peak]
+                let l = peak
+                while l > 0 {
+                    l -= 1
+                    if xs[l] > xs[peak] { break }
+                    if xs[l] < lmin { lmin = xs[l] }
+                }
+                let rmin = xs[peak]
+                let r = peak
+                while r + 1 < n {
+                    r += 1
+                    if xs[r] > xs[peak] { break }
+                    if xs[r] < rmin { rmin = xs[r] }
+                }
+                let prom = xs[peak] - std.f64.max(lmin, rmin)
+                if prom >= min_prominence { cands.push(peak) }
+                i = ahead
+                continue
+            }
+        }
+        i += 1
+    }
+    let dist = std.f64.ceil(min_distance)
+    if dist <= 1.0 || cands.len() <= 1 { return cands }
+    let d_u = dist.to_u64()
+    // Keep highest peaks first, suppressing neighbors within `d_u`.
+    let m = cands.len()
+    let order: Vec<u64> = Vec.with_capacity(m)
+    let keep: Vec<bool> = Vec.with_capacity(m)
+    for k in 0..m {
+        order.push(k)
+        keep.push(true)
+    }
+    for a in 1..m {
+        let key = order[a]
+        let kv = xs[cands[key]]
+        let b = a
+        while b > 0 && xs[cands[order[b - 1]]] < kv {
+            order[b] = order[b - 1]
+            b -= 1
+        }
+        order[b] = key
+    }
+    for a in 0..m {
+        let idx = order[a]
+        if !keep[idx] { continue }
+        let p = cands[idx]
+        for b in 0..m {
+            if b != idx && keep[b] {
+                let q = cands[b]
+                let diff = if p > q { p - q } else { q - p }
+                if diff < d_u { keep[b] = false }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for k in 0..m {
+        if keep[k] { out.push(cands[k]) }
+    }
+    out
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_cross_2d(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+/// 2D convex hull in counter-clockwise order (Andrew's monotone chain). Returns fewer than 3
+/// points if the input is degenerate/collinear.
+priv fn perf_convex_hull_2d(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = pts.len()
+    let sorted: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n { sorted.push(pts[i]) }
+    for i in 1..n {
+        let key = sorted[i]
+        let j = i
+        while j > 0 && (sorted[j - 1].0 > key.0 || (sorted[j - 1].0 == key.0 && sorted[j - 1].1 > key.1)) {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    if n <= 1 { return sorted }
+    let lower: Vec<(f64, f64)> = []
+    for i in 0..n {
+        while lower.len() >= 2 && perf_cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], sorted[i]) <= 0.0 {
+            let _ = lower.pop() ?? (0.0, 0.0)
+        }
+        lower.push(sorted[i])
+    }
+    let upper: Vec<(f64, f64)> = []
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        while upper.len() >= 2 && perf_cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], sorted[idx]) <= 0.0 {
+            let _ = upper.pop() ?? (0.0, 0.0)
+        }
+        upper.push(sorted[idx])
+    }
+    let _ = lower.pop() ?? (0.0, 0.0)
+    let _ = upper.pop() ?? (0.0, 0.0)
+    for i in 0..upper.len() { lower.push(upper[i]) }
+    lower
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "perf signal: gaussian, savgol, pchip, unwrap, peaks, edt, and 2D convex hull" {
+    let flat: [f64; 5] = [3.0, 3.0, 3.0, 3.0, 3.0]
+    let gf = perf_gaussian_1d(flat, 1.5, PerfPadMode.Reflect)
+    for i in 0..5 { assert (gf[i] - 3.0).abs() < 1.0e-12 }
+
+    // Quadratic y = t^2 + 2t + 1 is reproduced exactly by polyorder=2 savgol, deriv=2 -> 2.0.
+    let q = vec_zeros(9)
+    for i in 0..9 {
+        let t = i.to_f64() * 0.5
+        q[i] = t * t + 2.0 * t + 1.0
+    }
+    let d0 = perf_savgol_1d(q.view_of(), 5, 2, 0, 0.5)?
+    let d2 = perf_savgol_1d(q.view_of(), 5, 2, 2, 0.5)?
+    for i in 0..9 {
+        assert (d0[i] - q[i]).abs() < 1.0e-11
+        assert (d2[i] - 2.0).abs() < 1.0e-10
+    }
+
+    // PCHIP preserves monotonicity on step-like data.
+    let pc = perf_pchip_eval([0.0, 1.0, 2.0, 3.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.5, 1.5, 2.5, 3.0])
+    for i in 1..5 { assert pc[i] >= pc[i - 1] - 1.0e-15 }
+    assert (pc[2] - 0.5).abs() < 1.0e-12
+
+    let uw = perf_unwrap([3.0, -3.0, -2.8], std.f64.TAU)
+    assert (uw[1] - (std.f64.TAU - 3.0)).abs() < 1.0e-12
+
+    let peaks = perf_find_peaks([0.0, 1.0, 0.0, 0.4, 0.0, 1.2, 0.0], 0.5, 2.0)
+    assert peaks.len() == 2 && peaks[0] == 1 && peaks[1] == 5
+
+    let edt = perf_edt_1d([false, true, true, true, false])
+    assert edt[0] == 0.0 && edt[1] == 1.0 && edt[2] == 2.0 && edt[3] == 1.0 && edt[4] == 0.0
+
+    let hull = perf_convex_hull_2d([(0.0, 0.0), (1.0, 0.0), (0.5, 0.2), (1.0, 1.0), (0.0, 1.0)])
+    assert hull.len() == 4
+    assert (perf_median([10.0, 2.0, 6.0, 4.0]) - 5.0).abs() < 1.0e-12
+}

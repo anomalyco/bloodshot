@@ -1,0 +1,191 @@
+/// Hermetic macOS 10-bit HEVC test for `bm_linear_camera_open`, `bm_linear_camera_matches_rate`,
+/// `preferredTransform` rotation, and preroll/GOP seeking in `bm_linear_camera_read` (driven via
+/// `bloodshot_linear_open` / `linear_bind` / `linear_draw_mode` / `linear_preview_emit`).
+namespace bloodshot
+
+priv fn lcam_run_ffmpeg(args: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "linear_camera test: failed to launch ffmpeg")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Io, "linear_camera test: ffmpeg exited non-zero")
+    }
+}
+
+priv fn lcam_read_bgra(handle: u64, frame: u64, w: u32, h: u32) -> buf<u8> needs { Host } fails { Error } {
+    if Host.linear_draw_mode(handle, 0u32, frame, 1.0, 0.0, 0u32) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "linear_draw_mode failed"))
+    }
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let pixels = std.buf.filled<u8>(total, 0u8)
+    let dst = std.buf.slice_mut<u8>(mut pixels, 0, total)
+    let sha_buf = std.buf.filled<u8>(64, 0u8)
+    let sha = std.buf.slice_mut<u8>(mut sha_buf, 0, 64)
+    if Host.linear_preview_emit(handle, 0u32, 0u32, 0u32, w, h, w, h, mut dst, b"", mut sha) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "linear_preview_emit failed"))
+    }
+    pixels
+}
+
+priv fn lcam_px(b: buf<u8>, w: u32, x: u32, y: u32) -> [u8; 3] {
+    let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    [std.buf.get<u8>(b, o + 2), std.buf.get<u8>(b, o + 1), std.buf.get<u8>(b, o)] // R, G, B
+}
+
+priv fn lcam_is_red(rgb: [u8; 3]) -> bool { rgb[0] > 160u8 && rgb[1] < 80u8 && rgb[2] < 80u8 }
+
+test "bloodshot.linear-camera: 10-bit HEVC open, rate match, preferredTransform rotation, and GOP preroll seek" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let .Some(dir) = open_test_dir("hevc10") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let w: u32 = 128
+        let h: u32 = 96
+        let frames: u64 = 12
+        let raw = std.path.join(dir, "in.rgb")
+        let clip = std.path.join(dir, "clip.mov")
+        let rot90 = std.path.join(dir, "rot90.mov")
+        let junk = std.path.join(dir, "junk.mov")
+
+        // Write 12 distinct 128x96 RGB24 frames: vivid quadrant colors + frame-indexed BR gray ramp.
+        let bytes: Vec<u8> = Vec.with_capacity(frames * w.to_u64() * h.to_u64() * 3u64)
+        for f in 0..frames {
+            let ramp = (30 + f * 18).to_u8()
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    if x < 64 && y < 48 {
+                        bytes.push(230u8); bytes.push(20u8); bytes.push(20u8) // TL: red
+                    } else if x >= 64 && y < 48 {
+                        bytes.push(20u8); bytes.push(220u8); bytes.push(20u8) // TR: green
+                    } else if x < 64 && y >= 48 {
+                        bytes.push(20u8); bytes.push(20u8); bytes.push(220u8) // BL: blue
+                    } else {
+                        bytes.push(ramp); bytes.push(ramp); bytes.push(ramp)   // BR: monotonic gray
+                    }
+                }
+            }
+        }
+        try { std.sys.Fs.write(raw, bytes)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        try { std.sys.Fs.write(junk, [0u8, 1u8, 2u8, 3u8])? } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let x265_params: str = "log-level=error:keyint=4:min-keyint=4:scenecut=0:bframes=0:no-open-gop=1:"
+        x265_params.push("colorprim=bt709:transfer=bt709:colormatrix=bt709:chromaloc=0:range=limited")
+        lcam_run_ffmpeg([
+            "-nostdin", "-v", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "128x96", "-r", "24", "-i", raw.clone(),
+            "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-tag:v", "hvc1",
+            "-x265-params", move x265_params,
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-color_range", "tv", "-chroma_sample_location", "left", "-field_order", "progressive",
+            "-video_track_timescale", "24", "-movflags", "+write_colr",
+            clip.clone(),
+        ])?
+        std.sys.Fs.remove(raw) ?? ()
+        lcam_run_ffmpeg([
+            "-nostdin", "-v", "error", "-y",
+            "-display_rotation:v:0", "90", "-i", clip.clone(),
+            "-c", "copy", "-video_track_timescale", "24",
+            rot90.clone(),
+        ])?
+
+        // 1. Open validation: missing, non-HEVC, wrong size.
+        {
+            let bad = Host.linear_open(w, h, 24u32, 1u32, 0u32)
+            assert bad != 0
+            defer Host.linear_close(bad)
+            assert Host.linear_bind(bad, 0u32, std.path.join(dir, "missing.mov")) == 0
+            assert Host.linear_bind(bad, 0u32, junk) == 0
+        }
+        {
+            let swapped = Host.linear_open(h, w, 24u32, 1u32, 0u32)
+            assert swapped != 0
+            defer Host.linear_close(swapped)
+            assert Host.linear_bind(swapped, 0u32, clip) == 0
+            assert c_last_error_str(HostErrorChannel.Media).contains("camera size differs")
+        }
+
+        // 2. Rate matching: equivalent rational 48/2 succeeds; 30/1 and 24000/1001 fail.
+        {
+            let r_eq = Host.linear_open(w, h, 48u32, 2u32, 0u32)
+            assert r_eq != 0
+            defer Host.linear_close(r_eq)
+            assert Host.linear_bind(r_eq, 0u32, clip) == frames
+        }
+        {
+            let r_30 = Host.linear_open(w, h, 30u32, 1u32, 0u32)
+            assert r_30 != 0
+            defer Host.linear_close(r_30)
+            assert Host.linear_bind(r_30, 0u32, clip) == 0
+            assert c_last_error_str(HostErrorChannel.Media).contains("frame rate")
+        }
+        {
+            let r_ntsc = Host.linear_open(w, h, 24000u32, 1001u32, 0u32)
+            assert r_ntsc != 0
+            defer Host.linear_close(r_ntsc)
+            assert Host.linear_bind(r_ntsc, 0u32, clip) == 0
+            assert c_last_error_str(HostErrorChannel.Media).contains("frame rate")
+        }
+
+        // 3. preferredTransform rotation: 128x96 fails, 96x128 succeeds and rotates TL red quadrant.
+        {
+            let rot_bad = Host.linear_open(w, h, 24u32, 1u32, 0u32)
+            assert rot_bad != 0
+            defer Host.linear_close(rot_bad)
+            assert Host.linear_bind(rot_bad, 0u32, rot90) == 0
+            assert c_last_error_str(HostErrorChannel.Media).contains("camera size differs")
+        }
+        {
+            let rot = Host.linear_open(h, w, 24u32, 1u32, 0u32)
+            assert rot != 0
+            defer Host.linear_close(rot)
+            assert Host.linear_bind(rot, 0u32, rot90) == frames
+            assert Host.linear_preview_open(rot) == 1
+            let img = lcam_read_bgra(rot, 0u64, h, w)?
+            let tl = lcam_px(img, h, 24u32, 32u32)
+            let tr = lcam_px(img, h, 72u32, 32u32)
+            let bl = lcam_px(img, h, 24u32, 96u32)
+            let br = lcam_px(img, h, 72u32, 96u32)
+            assert !lcam_is_red(tl) && !lcam_is_red(br) && (lcam_is_red(tr) || lcam_is_red(bl))
+        }
+
+        // 4. Preroll / GOP seeking across keyframes (0, 4, 8): non-sequential decode matches sequential.
+        let seek_order: [u64; 7] = [7u64, 11u64, 2u64, 3u64, 6u64, 0u64, 9u64]
+        let seek_luma: [u8; 12] = [0u8; 12]
+        {
+            let r = Host.linear_open(w, h, 24u32, 1u32, 0u32)
+            assert r != 0
+            defer Host.linear_close(r)
+            assert Host.linear_bind(r, 0u32, clip) == frames
+            assert Host.linear_preview_open(r) == 1
+            for f in seek_order {
+                let img = lcam_read_bgra(r, f, w, h)?
+                assert lcam_is_red(lcam_px(img, w, 32u32, 24u32))
+                seek_luma[f] = lcam_px(img, w, 96u32, 72u32)[1]
+            }
+            // Out-of-range frame fails cleanly.
+            assert Host.linear_draw_mode(r, 0u32, frames, 1.0, 0.0, 0u32) == 0
+        }
+        // Strictly monotonic ramp brightness confirms distinct frames were decoded across GOP seeks.
+        assert seek_luma[0] < seek_luma[2] && seek_luma[2] < seek_luma[3] &&
+               seek_luma[3] < seek_luma[6] && seek_luma[6] < seek_luma[7] &&
+               seek_luma[7] < seek_luma[9] && seek_luma[9] < seek_luma[11]
+        // Compare against a fresh sequential decode (frames 0..8 fit in BM_SIM_MAX cache).
+        {
+            let seq = Host.linear_open(w, h, 24u32, 1u32, 0u32)
+            assert seq != 0
+            defer Host.linear_close(seq)
+            assert Host.linear_bind(seq, 0u32, clip) == frames
+            assert Host.linear_preview_open(seq) == 1
+            for f in 0u64..8u64 {
+                let img = lcam_read_bgra(seq, f, w, h)?
+                let g = lcam_px(img, w, 96u32, 72u32)[1]
+                if f == 0u64 || f == 2u64 || f == 3u64 || f == 6u64 || f == 7u64 {
+                    assert g == seek_luma[f]
+                }
+            }
+        }
+    }
+}

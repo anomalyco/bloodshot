@@ -1,0 +1,446 @@
+/// Low-bandwidth H.264/MPEG codec corruption, P-frame datamosh displacement, horizontal sync-loss
+/// slice tearing, 4:1:0 coarse chroma bleed, broadcast RGB/YCrCb channel drift, VLC bitstream
+/// starvation, binary band inversion, and CRT power-off collapse (`CUSTOM_SHADER_CODEC_CRUNCH = 13u32`).
+///
+/// Reads a race-free pre-pass snapshot of the frame via `device const uchar4 *src [[buffer(2)]]`
+/// (`src/mac/shader_custom_mac.m` auto-snapshots `img_buf` before dispatch whenever a kernel
+/// declares `buffer(2)`). When every intensity parameter (`crunch`, `mosh`, `tear`, `chroma`,
+/// `starve`, `invert`, `crt`) is `<= 0.001`, the kernel exits immediately without writing a byte.
+namespace bloodshot.gpu
+
+/// `codec_crunch`: low-bandwidth MPEG/H.264 macroblock crush, P-frame datamosh, horizontal slice
+/// tearing, 4:1:0 chroma bleed, RGB channel drift, bitstream starvation, inversion & CRT collapse.
+pub const CUSTOM_SHADER_CODEC_CRUNCH: u32 = 13u32
+
+/// Parameters of `codec_crunch` (`codec_crunch_spec`):
+///
+/// - slot 0: `crunch` (`0.0 .. 1.0+`, macroblock luma quantization, DCT ringing & 4:1:0 chroma bleed)
+/// - slot 1: `mosh` (`0.0 .. 1.0+`, P-frame macroblock motion-vector displacement & row/col smears)
+/// - slot 2: `tear` (`0.0 .. 1.0+`, variable-height 4..60 px horizontal sync-loss slice tearing)
+/// - slot 3: `chroma` (`0.0 .. 1.0+`, independent Y / R / G / B horizontal broadcast drift)
+/// - slot 4: `starve` (`0.0 .. 1.0+`, harsh posterization, interlace comb & 1-bit error macroblocks)
+/// - slot 5: `invert` (`0.0 .. 1.0`, crisp binary horizontal band & shockwave inversion)
+/// - slot 6: `crt` (`0.0 .. 1.0`, CRT vertical scanline collapse -> central phosphor dot -> black)
+/// - slot 7: `block_px` (`8.0 .. 64.0`, base macroblock size in device pixels; `16.0` when `<= 0`)
+/// - slot 8: `seed` (deterministic glitch / beat / frame bucket seed)
+@budget(max_heap_allocs: 0)
+pub fn codec_crunch_params(
+    crunch: f32,
+    mosh: f32,
+    tear: f32,
+    chroma: f32,
+    starve: f32,
+    invert: f32,
+    crt: f32,
+    block_px: f32,
+    seed: f32,
+) -> CustomParams {
+    CustomParams.zero()
+        .vec4(0, crunch, mosh, tear, chroma)
+        .vec4(4, starve, invert, crt, block_px)
+        .set(8, seed)
+}
+
+priv const CODEC_CRUNCH_MSL: str = "
+inline uint cc_hash2(uint x, uint y, uint s) {
+    return bm_hash32((x * 0x1f123bb5u) ^ bm_hash32((y * 0x05491333u) ^ s));
+}
+inline uchar4 cc_read(device const uchar4 *src, constant BmCustomUni &u, int x, int y) {
+    uint cx = uint(clamp(x, 0, int(u.w) - 1));
+    uint cy = uint(clamp(y, 0, int(u.h) - 1));
+    return src[cy * u.stride + cx];
+}
+inline float3 cc_rgb(uchar4 px) {
+    return float3(float(px.z), float(px.y), float(px.x)) * (1.0f / 255.0f);
+}
+inline float cc_luma(float3 c) {
+    return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+inline uchar4 cc_pack(float3 rgb, uchar a) {
+    float3 c = clamp(rgb, 0.0f, 1.0f) * 255.0f + 0.5f;
+    return uchar4(uchar(c.z), uchar(c.y), uchar(c.x), a);
+}
+
+kernel void codec_crunch_pass(
+    device uchar4 *img [[buffer(0)]],
+    constant BmCustomUni &u [[buffer(1)]],
+    device const uchar4 *src [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    const uint gx = u.x0 + gid.x;
+    const uint gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+
+    const float crunch = clamp(u.params[0], 0.0f, 1.5f);
+    const float mosh   = clamp(u.params[1], 0.0f, 1.5f);
+    const float tear   = clamp(u.params[2], 0.0f, 1.5f);
+    const float chroma = clamp(u.params[3], 0.0f, 1.5f);
+    const float starve = clamp(u.params[4], 0.0f, 1.5f);
+    const float invert = clamp(u.params[5], 0.0f, 1.0f);
+    const float crt    = clamp(u.params[6], 0.0f, 1.0f);
+    const float alpha  = clamp(u.alpha, 0.0f, 1.0f);
+
+    if (alpha <= 0.001f || (crunch <= 0.001f && mosh <= 0.001f && tear <= 0.001f
+        && chroma <= 0.001f && starve <= 0.001f && invert <= 0.001f && crt <= 0.001f)) {
+        return;
+    }
+
+    const uint dst_idx = gy * u.stride + gx;
+    const uchar4 orig_px = src[dst_idx];
+    const float3 orig_rgb = cc_rgb(orig_px);
+    const float fw = float(u.w);
+    const float fh = float(u.h);
+    const float res_s = max(fh / 1080.0f, 0.25f);
+    const float bpx = clamp(u.params[7] > 1.0f ? u.params[7] : 16.0f, 6.0f, 96.0f);
+    const uint seed_u = bm_hash32(uint(int(floor(u.params[8] * 131.0f)) + 0x27d4eb2du));
+
+    // Stage 7: CRT vertical -> horizontal power-off collapse.
+    float qx_f = float(gx) + 0.5f;
+    float qy_f = float(gy) + 0.5f;
+    float crt_boost = 1.0f;
+    float crt_white = 0.0f;
+    float crt_die = 1.0f;
+    float crt_dv = 0.0f;
+    if (crt > 0.001f) {
+        const float un = qx_f / fw - 0.5f;
+        const float vn = qy_f / fh - 0.5f;
+        const float cv = saturate(crt / 0.42f);
+        const float one_cv = 1.0f - cv;
+        const float v_scale = mix(1.0f, 0.007f, 1.0f - one_cv * one_cv * one_cv);
+        const float ch = saturate((crt - 0.38f) / 0.48f);
+        const float h_scale = mix(1.0f, 0.0045f, ch * ch * (3.0f - 2.0f * ch));
+        crt_die = 1.0f - smoothstep(0.84f, 0.995f, crt);
+        const float du = un / h_scale;
+        const float dv = vn / v_scale;
+        crt_dv = dv;
+        if (abs(dv) > 0.5f || abs(du) > 0.5f) {
+            const float dy_px = max(abs(vn) - 0.5f * v_scale, 0.0f) * fh;
+            const float dx_px = max(abs(un) - 0.5f * h_scale, 0.0f) * fw;
+            const float d_px = sqrt(dx_px * dx_px + dy_px * dy_px * 1.15f) / max(res_s, 0.5f);
+            const float core_g = exp(-d_px * 0.42f) * saturate(crt * 3.5f) * crt_die;
+            const float red_g  = exp(-d_px * 0.11f) * saturate(crt * 2.6f) * crt_die;
+            const float3 bg = float3(8.0f, 8.0f, 10.0f) * (1.0f / 255.0f);
+            float3 glow_rgb = bg
+                + float3(0.86f, 0.12f, 0.23f) * (0.66f * red_g)
+                + float3(1.0f, 0.98f, 0.95f) * (1.55f * core_g);
+            img[dst_idx] = cc_pack(mix(orig_rgb, glow_rgb, alpha), max(orig_px.w, uchar(255)));
+            return;
+        }
+        qx_f = clamp((du + 0.5f) * fw, 0.5f, fw - 0.5f);
+        qy_f = clamp((dv + 0.5f) * fh, 0.5f, fh - 0.5f);
+        crt_boost = (1.0f + 3.4f * saturate(crt * 2.8f)) * crt_die;
+        crt_white = smoothstep(0.10f, 0.34f, crt) * crt_die;
+    }
+
+    // Stage 2: Slice-aligned horizontal sync-loss tearing (macroblock-row & variable 6..56 px bands
+    // so H.264 macroblocks shift intact horizontally without being shredded into 1px confetti!).
+    const float y_ref = qy_f / res_s;
+    const float slice_h = max(bpx / res_s, 12.0f);
+    const float warp_c = y_ref + 18.0f * sin(y_ref * 0.017f + float(seed_u & 1023u) * 0.031f);
+    const uint band_c = uint(max(floor(warp_c / (slice_h * 1.8f)), 0.0f));
+    const uint hc = cc_hash2(band_c, 11u, seed_u);
+
+    const uint band_m = uint(max(floor(qy_f / bpx), 0.0f));
+    const uint hm = cc_hash2(band_m, 29u, seed_u);
+
+    const uint band_f = uint(max(floor(y_ref / 6.0f), 0.0f));
+    const uint hf = cc_hash2(band_f, 47u, seed_u);
+
+    float dx_tear = 0.0f;
+    float tear_hit = 0.0f;
+    if (tear > 0.001f) {
+        if (bm_u01(hc) < saturate(tear * 0.38f)) {
+            const float dir_c = (hc & 1u) != 0u ? 1.0f : -1.0f;
+            const float mag_c = (32.0f + 190.0f * pow(bm_u01(bm_hash32(hc)), 1.3f)) * (0.35f + 0.65f * saturate(tear));
+            dx_tear += floor((dir_c * mag_c * res_s) / 4.0f) * 4.0f;
+            tear_hit = 0.85f;
+        }
+        if (bm_u01(hm) < saturate(tear * 0.30f)) {
+            const float dir_m = (hm & 1u) != 0u ? 1.0f : -1.0f;
+            const float mag_m = (20.0f + 130.0f * bm_u01(bm_hash32(hm))) * saturate(tear);
+            dx_tear += floor((dir_m * mag_m * res_s) / 4.0f) * 4.0f;
+            tear_hit = max(tear_hit, 0.95f);
+        }
+        // Sparse razor 6px sync-loss rips only when crunch is low or right on tear seams.
+        if (crunch < 0.45f && bm_u01(hf) < saturate(tear * 0.18f)) {
+            const float dir_f = (hf & 1u) != 0u ? 1.0f : -1.0f;
+            dx_tear += dir_f * (18.0f + 82.0f * bm_u01(bm_hash32(hf))) * saturate(tear) * res_s;
+            tear_hit = 1.0f;
+        }
+    }
+
+    // Screen-aligned H.264 macroblock grid (after macroblock-row slice shift, BEFORE P-frame mosh!).
+    float sx = qx_f + dx_tear;
+    float sy = qy_f;
+
+    // Stage 4: Screen-macroblock P-frame datamosh displacement + classic vertical pixel-smear blocks!
+    bool is_moshed = false;
+    bool is_smeared = false;
+    const int fbx = int(floor(sx / bpx));
+    const int fby = int(floor(sy / bpx));
+    const uint hfb = cc_hash2(uint(fbx + 4096), uint(fby + 4096), seed_u ^ 0x33cc33ccu);
+    if (mosh > 0.001f) {
+        const int pbx = int(floor(sx / (bpx * 2.0f)));
+        const int pby = int(floor(sy / bpx));
+        const uint hp = cc_hash2(uint(pbx + 4096), uint(pby + 4096), seed_u ^ 0x55aa55aau);
+        if (bm_u01(hp) < saturate(mosh * 0.46f)) {
+            const float ang_m = bm_u01(bm_hash32(hp)) * 6.2831853f;
+            const float dist_m = (28.0f + 168.0f * pow(bm_u01(bm_hash32(hp ^ 99u)), 0.9f)) * (0.40f + 0.60f * saturate(mosh)) * res_s;
+            // Snap motion vector to 2px half-pel grid so entire macroblock shifts as a rigid H.264 chunk!
+            sx += floor(cos(ang_m) * dist_m * 1.35f);
+            sy += floor(sin(ang_m) * dist_m * 0.70f);
+            is_moshed = true;
+            if (bm_u01(bm_hash32(hp ^ 0x7711u)) < 0.30f) {
+                sy = floor(sy / bpx) * bpx + 0.5f;
+                is_smeared = true;
+            }
+        } else if (bm_u01(hfb) < saturate(mosh * 0.36f)) {
+            sx += floor((bm_u01(bm_hash32(hfb)) * 2.0f - 1.0f) * (24.0f + 118.0f * saturate(mosh)) * res_s);
+            sy += floor((bm_u01(bm_hash32(hfb ^ 17u)) * 2.0f - 1.0f) * (16.0f + 68.0f * saturate(mosh)) * res_s);
+            is_moshed = true;
+            if (bm_u01(bm_hash32(hfb ^ 0x9922u)) < 0.24f) {
+                sy = floor(sy / bpx) * bpx + 0.5f;
+                is_smeared = true;
+            }
+        }
+    }
+
+    // Subtle interlaced comb ONLY on un-crunched torn slices (keeps crunched macroblocks square & chunky!).
+    const uint odd_line = uint(qy_f) & 1u;
+    if ((tear_hit > 0.5f || starve > 0.35f) && crunch < 0.55f) {
+        const float comb_px = (odd_line != 0u ? 1.0f : -1.0f) * (4.0f + 12.0f * saturate(starve)) * tear_hit * res_s;
+        sx += comb_px;
+    }
+
+    const uchar4 sharp_px = cc_read(src, u, int(sx), int(sy));
+    float3 rgb = cc_rgb(sharp_px);
+    uchar out_a = max(orig_px.w, sharp_px.w);
+    float block_activity = cc_luma(rgb);
+
+    // Stage 3: Authentic Quadtree H.264/MPEG Macroblock Quantization, 8x8 Sub-Blocks & 4:1:0 Crimson Bleed!
+    if (crunch > 0.001f) {
+        // Quadtree CTU block sizing: giant 2B x 2B flat blocks, B x B blocks, and B/2 x B/2 edge sub-blocks!
+        const int sbx = int(floor(sx / (bpx * 2.0f)));
+        const int sby = int(floor(sy / (bpx * 2.0f)));
+        const uint hsb = cc_hash2(uint(sbx + 4096), uint(sby + 4096), seed_u ^ 0x12345678u);
+        const float q_sel = bm_u01(hsb);
+        const float luma_b = (q_sel < 0.38f * saturate(crunch))
+            ? (bpx * 2.0f)
+            : ((q_sel > 0.78f) ? max(floor(bpx * 0.5f), 6.0f) : bpx);
+
+        const float bx0 = floor(sx / luma_b) * luma_b;
+        const float by0 = floor(sy / luma_b) * luma_b;
+        const uchar4 p_mid = cc_read(src, u, int(bx0 + luma_b * 0.50f), int(by0 + luma_b * 0.50f));
+        const uchar4 p_tl  = cc_read(src, u, int(bx0 + luma_b * 0.20f), int(by0 + luma_b * 0.20f));
+        const uchar4 p_tr  = cc_read(src, u, int(bx0 + luma_b * 0.80f), int(by0 + luma_b * 0.20f));
+        const uchar4 p_bl  = cc_read(src, u, int(bx0 + luma_b * 0.20f), int(by0 + luma_b * 0.80f));
+        const uchar4 p_br  = cc_read(src, u, int(bx0 + luma_b * 0.80f), int(by0 + luma_b * 0.80f));
+        out_a = max(out_a, max(p_mid.w, max(max(p_tl.w, p_tr.w), max(p_bl.w, p_br.w))));
+
+        const float y_mid = cc_luma(cc_rgb(p_mid));
+        const float y_tl  = cc_luma(cc_rgb(p_tl));
+        const float y_tr  = cc_luma(cc_rgb(p_tr));
+        const float y_bl  = cc_luma(cc_rgb(p_bl));
+        const float y_br  = cc_luma(cc_rgb(p_br));
+        const float y_max = max(y_mid, max(max(y_tl, y_tr), max(y_bl, y_br)));
+        const float y_min = min(y_mid, min(min(y_tl, y_tr), min(y_bl, y_br)));
+        const float y_avg = 0.28f * y_mid + 0.18f * (y_tl + y_tr + y_bl + y_br);
+        block_activity = max(block_activity, y_max);
+
+        // Chunky sub-macroblock tile (4x4 tiles per macroblock, e.g. 6x6..12x12 px solid pixelation!)
+        // so geometry visibly crunches into unmistakable blocky MPEG stair-steps while keeping form!
+        const float tile_px = max(floor(luma_b * mix(0.25f, 0.50f, saturate(crunch))), 4.0f);
+        const float tx0 = floor(sx / tile_px) * tile_px;
+        const float ty0 = floor(sy / tile_px) * tile_px;
+        const float3 t_c0 = cc_rgb(cc_read(src, u, int(tx0 + tile_px * 0.5f), int(ty0 + tile_px * 0.5f)));
+        const float3 t_c1 = cc_rgb(cc_read(src, u, int(tx0 + tile_px * 0.25f), int(ty0 + tile_px * 0.25f)));
+        const float3 t_c2 = cc_rgb(cc_read(src, u, int(tx0 + tile_px * 0.75f), int(ty0 + tile_px * 0.75f)));
+        const float y_tile = max(cc_luma(t_c0), max(cc_luma(t_c1), cc_luma(t_c2)) * 0.88f);
+
+        // Low-bitrate H.264 dark-block crush: faint ambient haze (< 0.13) crushes down to P_SKIP obsidian
+        // instead of quantizing up into pink wallpaper, so geometry & lightning pop with nuclear contrast!
+        const bool flat_dc_block = bm_u01(bm_hash32(hsb ^ 0x9911u)) < (0.38f * saturate(crunch));
+        const float y_dc = (y_max < 0.15f) ? y_avg : mix(y_avg, y_max, 0.56f);
+        const float y_raw = flat_dc_block ? y_dc : mix(y_tile, y_dc, 0.30f * saturate(crunch));
+        const float y_base = (y_max < 0.135f) ? (y_raw * 0.42f + 0.018f) : y_raw;
+
+        // 8x8 DCT mosquito ringing strictly around sharp high-contrast white/crimson geometry edges.
+        const float edge_e = saturate((y_max - y_min - 0.10f) * 2.2f);
+        const float mosq_cell = max(floor(4.0f * res_s), 2.0f);
+        const float mosq_chk = (((int(floor(sx / mosq_cell)) ^ int(floor(sy / mosq_cell))) & 1) != 0) ? 1.0f : -1.0f;
+        const float dct_ring = mosq_chk * edge_e * 0.13f * saturate(crunch);
+
+        float y_q = y_base;
+        if (y_max >= 0.135f) {
+            const float y_steps = mix(16.0f, 4.0f, saturate(crunch * 0.85f + starve * 0.30f));
+            y_q = floor(clamp(y_base + dct_ring, 0.0f, 1.0f) * y_steps + 0.5f) / y_steps;
+            const bool on_seam = (sx - bx0) < 1.2f || (sy - by0) < 1.2f;
+            if (on_seam) {
+                y_q = clamp(y_q + (y_q > 0.35f ? -0.15f : 0.11f) * saturate(crunch), 0.031f, 1.0f);
+            }
+        }
+
+        // 4:1:0 low-bitrate coarse chroma super-blocks (3B x 2B) -> huge rectangular crimson chroma bleed!
+        const float cw = bpx * 3.0f;
+        const float ch_h = bpx * 2.0f;
+        const float cx0 = floor(sx / cw) * cw;
+        const float cy0 = floor(sy / ch_h) * ch_h;
+        float cr_pk = 0.0f;
+        float cb_pk = 0.0f;
+        float best_red = 0.0f;
+        for (int ky_i = 0; ky_i < 3; ky_i++) {
+            for (int kx_i = 0; kx_i < 3; kx_i++) {
+                const float3 kc = cc_rgb(cc_read(src, u,
+                    int(cx0 + cw * (0.18f + 0.32f * float(kx_i))),
+                    int(cy0 + ch_h * (0.20f + 0.30f * float(ky_i)))));
+                const float ky = cc_luma(kc);
+                const float kr = kc.x - ky;
+                const float kb = kc.z - ky;
+                if (kr > best_red) {
+                    best_red = kr;
+                    cr_pk = kr;
+                    cb_pk = kb;
+                }
+            }
+        }
+        // Also check the tile's own crimson energy so no crimson ball ever loses its red core!
+        const float own_y = cc_luma(t_c0);
+        const float own_cr = t_c0.x - own_y;
+        const float own_cb = t_c0.z - own_y;
+        float cr = (own_cr > cr_pk) ? own_cr : (cr_pk * 0.92f);
+        float cb = (own_cr > cr_pk) ? own_cb : (cb_pk * 0.92f);
+        block_activity = max(block_activity, best_red * 1.5f);
+
+        const float c_steps = mix(12.0f, 3.0f, saturate(crunch));
+        cr = floor(cr * c_steps + 0.5f) / c_steps;
+        cb = floor(cb * c_steps + 0.5f) / c_steps;
+
+        // Stain 4:1:0 crimson chroma super-blocks around real crimson geometry (without washing out empty sky)!
+        const float chroma_gate = smoothstep(0.08f, 0.24f, y_max + best_red * 0.85f);
+        cr *= chroma_gate;
+        cb *= chroma_gate;
+        const float red_block_floor = max(cr - 0.08f, 0.0f) * 0.30f * saturate(crunch) * chroma_gate;
+        const float y_eff = max(y_q, red_block_floor);
+        const float3 block_rgb = clamp(float3(
+            y_eff + cr * 1.22f,
+            y_eff - 0.509f * cr - 0.194f * cb,
+            y_eff + cb
+        ), 0.0f, 1.0f);
+
+        rgb = mix(rgb, block_rgb, saturate(crunch * 1.15f));
+    }
+
+    // Stage 5: Additive-preserving RGB / YCrCb broadcast chroma split (ZERO ugly lime-green drop!).
+    // Keeps white lines crisp white at their core while casting authentic red & cool-blue fringes!
+    if (chroma > 0.001f) {
+        const float drift_px = (3.0f + 16.0f * saturate(chroma))
+            * (1.0f + 1.15f * tear_hit + (is_moshed ? 0.45f : 0.0f)) * res_s;
+        const float b_dir = ((band_m + (seed_u & 7u)) & 1u) != 0u ? 1.0f : -1.0f;
+        const float snap_g = (crunch > 0.30f) ? max(floor(bpx * 0.25f), 3.0f) : 1.0f;
+        const float rx_s = floor((sx + drift_px * b_dir) / snap_g) * snap_g + 0.5f;
+        const float bx_s = floor((sx - drift_px * 0.90f * b_dir) / snap_g) * snap_g + 0.5f;
+        const uchar4 pr = cc_read(src, u, int(rx_s), int(sy));
+        const uchar4 pb = cc_read(src, u, int(bx_s), int(sy));
+        out_a = max(out_a, max(pr.w, pb.w));
+        const float3 cr_px = cc_rgb(pr);
+        const float3 cb_px = cc_rgb(pb);
+        const float k_ch = saturate(chroma * 0.85f);
+        // Add displaced red & blue signal ghosts while slightly cooling/warming opposite edges — never greening white!
+        const float r_fringe = max(rgb.x, cr_px.x * 0.88f);
+        const float b_fringe = max(rgb.z, cb_px.z * 0.86f);
+        const float g_anchor = max(rgb.y, 0.22f * max(cr_px.y, cb_px.y));
+        rgb = float3(
+            mix(rgb.x, r_fringe, k_ch),
+            mix(rgb.y, g_anchor, k_ch * 0.5f),
+            mix(rgb.z, b_fringe, k_ch)
+        );
+    }
+
+    // Stage 6: Bitrate starvation posterization, scanline comb dropout & src-derived VLC block corruption!
+    if (starve > 0.001f) {
+        if (odd_line != 0u && (tear_hit > 0.4f || is_smeared)) {
+            rgb *= (1.0f - 0.48f * saturate(starve));
+        }
+        if (block_activity > 0.10f && bm_u01(bm_hash32(hfb ^ 0x13579bdfu)) < saturate(starve * 0.85f)) {
+            const float lv = mix(7.0f, 2.5f, saturate(starve));
+            rgb = floor(clamp(rgb, 0.0f, 1.0f) * lv + 0.5f) / lv;
+        }
+        // Genuine VLC macroblock corruption ONLY on blocks carrying real signal energy (zero fake confetti in empty black void!):
+        // clamps row to top of macroblock (vertical pixel-repeat smear) & crushes to harsh 1-bit crimson/white!
+        if (starve > 0.30f && block_activity > 0.15f) {
+            const float err_p = saturate((starve - 0.30f) * 0.22f);
+            const uint herr = bm_hash32(hfb ^ 0xdeadbeefu);
+            if (bm_u01(herr) < err_p) {
+                const float smear_y = floor(sy / bpx) * bpx + 0.5f;
+                const float3 sm = cc_rgb(cc_read(src, u, int(sx), int(smear_y)));
+                const float sm_y = cc_luma(sm);
+                if (sm.x > sm.y + 0.16f || (herr & 1u) != 0u) {
+                    rgb = (sm_y > 0.12f || block_activity > 0.30f)
+                        ? float3(0.863f, 0.122f, 0.227f)
+                        : float3(0.18f, 0.03f, 0.06f);
+                } else {
+                    rgb = (sm_y > 0.18f)
+                        ? float3(0.960f, 0.952f, 0.935f)
+                        : float3(0.031f, 0.031f, 0.039f);
+                }
+            }
+        }
+    }
+
+    // Binary surgical band & full-frame shockwave inversion (1..3 razor strobe bands, or full-frame at >= 0.88).
+    if (invert > 0.001f) {
+        const bool full_inv = invert >= 0.88f;
+        const float band_prob = clamp(invert * 0.20f + tear_hit * invert * 0.10f, 0.0f, 0.22f);
+        const bool band_inv = bm_u01(cc_hash2(band_c, 83u, seed_u)) < band_prob;
+        if (full_inv || band_inv) {
+            const float red_excess = saturate((rgb.x - max(rgb.y, rgb.z)) * 1.75f);
+            rgb = clamp(mix(float3(0.965f, 0.958f, 0.942f) - rgb, float3(0.863f, 0.075f, 0.195f), red_excess), 0.0f, 1.0f);
+        }
+    }
+
+    if (crt > 0.001f) {
+        float3 col_sum = (
+            cc_rgb(cc_read(src, u, int(qx_f), int(fh * 0.20f))) +
+            cc_rgb(cc_read(src, u, int(qx_f), int(fh * 0.35f))) +
+            cc_rgb(cc_read(src, u, int(qx_f), int(fh * 0.50f))) +
+            cc_rgb(cc_read(src, u, int(qx_f), int(fh * 0.65f))) +
+            cc_rgb(cc_read(src, u, int(qx_f), int(fh * 0.80f)))
+        ) * 0.45f;
+        const float core_line = exp(-crt_dv * crt_dv * 6.5f);
+        rgb = (rgb + col_sum * smoothstep(0.06f, 0.30f, crt)) * crt_boost;
+        rgb += float3(0.92f, 0.16f, 0.26f) * (crt_white * 0.45f * (1.0f - core_line));
+        rgb = mix(rgb, float3(1.0f, 0.98f, 0.96f), saturate(crt_white * (0.72f + 0.36f * core_line)));
+        const float3 bg = float3(8.0f, 8.0f, 10.0f) * (1.0f / 255.0f);
+        rgb = mix(bg, clamp(rgb, 0.0f, 1.0f), crt_die);
+    }
+
+    img[dst_idx] = cc_pack(mix(orig_rgb, rgb, alpha), out_a);
+}
+"
+
+/// The `codec_crunch` spec: low-bandwidth H.264/MPEG macroblock corruption, P-frame datamosh,
+/// horizontal sync-loss tearing, 4:1:0 chroma bleed, broadcast drift, inversion & CRT collapse.
+pub fn codec_crunch_spec() -> CustomShaderSpec {
+    CustomShaderSpec {
+        id: CUSTOM_SHADER_CODEC_CRUNCH
+        name: "codec_crunch"
+        entry: "codec_crunch_pass"
+        msl: CODEC_CRUNCH_MSL
+    }
+}
+
+// ── Pure unit tests ────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.gpu: codec_crunch_params packs all 9 slots and codec_crunch_spec declares buffer(2)" {
+    let p = codec_crunch_params(0.65, 0.55, 0.80, 0.70, 0.45, 0.30, 0.15, 24.0, 42.0).raw()
+    assert p[0] == 0.65 && p[1] == 0.55 && p[2] == 0.80 && p[3] == 0.70
+    assert p[4] == 0.45 && p[5] == 0.30 && p[6] == 0.15 && p[7] == 24.0 && p[8] == 42.0
+    assert p[9] == 0.0 && p[15] == 0.0
+    let spec = codec_crunch_spec()
+    assert spec.id == CUSTOM_SHADER_CODEC_CRUNCH && CUSTOM_SHADER_CODEC_CRUNCH == 13u32
+    assert spec.name == "codec_crunch" && spec.entry == "codec_crunch_pass"
+    let src = spec.source()
+    assert src.contains("struct BmCustomUni") && src.contains("buffer(2)") && src.contains("codec_crunch_pass")
+    assert custom_shader(CUSTOM_SHADER_CODEC_CRUNCH) is .Some(_)
+}

@@ -1,0 +1,334 @@
+/// Exact constant-rate edits. `Range` keeps both chronological source boundaries and
+/// derives the duration. `In` or `Out` keeps that boundary and takes a new timeline length,
+/// drawing on the opposite source handle. Reverse changes sample order, never the bounds.
+/// `End` pins the exclusive end, so a ripple there displaces the tail by zero.
+namespace bloodshot.edit
+
+@derive(Copy, Eq, Show)
+pub enum Anchor { Start, End }
+
+@derive(Copy, Eq, Show)
+pub enum Pin {
+    Range
+    In { frames: i64 }
+    Out { frames: i64 }
+}
+
+/// Follow each affected clip's mate, or explicitly break the pair and leave its mate in place.
+@derive(Copy, Eq, Show)
+pub enum Links { Follow, Detach }
+
+@derive(Copy)
+pub struct Retime {
+    pub speed: Speed
+    pub pin: Pin = Pin.Range
+    pub anchor: Anchor = Anchor.Start
+    pub ripple: bool = true
+    pub links: Links = Links.Follow
+}
+
+priv fn gcd(a: i64, b: i64) -> i64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rem = x % y
+        x = y
+        y = rem
+    }
+    x
+}
+
+/// Find the smallest tick grid containing the retained point(s) and the new step.
+/// A razor can leave half-frame endpoints even when the requested speed is now 1x.
+/// Reduce before multiplying: neither a large common denominator nor a large source
+/// timestamp should require an overflowing cross product.
+priv fn tick_grid(request: Speed, scale: i64) -> Speed fails { Error } {
+    if request.num == 0 || request.den == 0 { fail Error { kind: Issue.Speed } }
+    let numerator = request.num.to_i64()
+    let denominator = request.den.to_i64()
+    let common = gcd(numerator.abs(), denominator)
+    let den = denominator / common
+    let factor = scale / gcd(scale, den)
+    if den > std.u32.MAX.to_i64() / factor { fail Error { kind: Issue.Overflow } }
+    let num = (numerator / common) * factor
+    if num < std.i32.MIN.to_i64() || num > std.i32.MAX.to_i64() { fail Error { kind: Issue.Overflow } }
+    Speed { num: num.to_i32(), den: (den * factor).to_u32() }
+}
+
+/// Fit a clip to the available source length in frames. The handle errors report the exact
+/// deficit as `missing / scale` source frames. Check the duration at zero before anchoring:
+/// extending left at i64.MAX need not overflow the right edge.
+@budget(max_heap_allocs: 0)
+pub fn Clip.retimed(c: Clip, change: Retime, available: i64) -> Clip fails { Error } {
+    let old_end = c.at + c.duration()?
+    if available < 0 { fail Error { kind: Issue.Source } }
+    let first = if change.pin is Pin.Out { frames: _ } { 0i64 } else { c.source_in }
+    let last = if change.pin is Pin.In { frames: _ } { 0i64 } else { c.source_out }
+    let den = c.speed.den.to_i64()
+    let divisor = gcd(gcd(den, first), last)
+    let scale = den / divisor
+    let speed = tick_grid(change.speed, scale)?
+    let factor = speed.den.to_i64() / scale
+    let step = speed.num.to_i64().abs()
+    try {
+        let low = (first / divisor).checked_mul(factor)?
+        let high = (last / divisor).checked_mul(factor)?
+        match change.pin {
+            Pin.Range => ()
+            Pin.In { frames } => {
+                if frames <= 0 { fail Error { kind: Issue.Empty } }
+                high = low.checked_add(frames.checked_mul(step)?)?
+            }
+            Pin.Out { frames } => {
+                if frames <= 0 { fail Error { kind: Issue.Empty } }
+                low = high - frames.checked_mul(step)?
+            }
+        }
+        if low < 0 {
+            fail Error { kind: Issue.InHandle { missing: 0 - low, scale: speed.den } }
+        }
+        if (high - 1) / speed.den.to_i64() >= available {
+            let missing = high - available * speed.den.to_i64()
+            fail Error { kind: Issue.OutHandle { missing, scale: speed.den } }
+        }
+        let fitted = Clip { at: 0, source_in: low, source_out: high, speed, ..c }
+        let frames = fitted.duration()?
+        let at = if change.anchor == Anchor.Start { c.at } else { old_end - frames }
+        if at < 0 { fail Error { kind: Issue.BeforeStart } }
+        let _ = at.checked_add(frames)?
+        Clip { at, ..fitted }
+    } catch {
+        std.Overflow {} => fail Error { kind: Issue.Overflow }
+        Error { kind } => fail Error { kind }
+    }
+}
+
+test "edit: range retime pins either edge, preserves gaps, direction and both source points" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let id = bloodshot.ClipId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 20, source_in: 4, source_out: 16 }
+    let tail = Clip { at: 35, ..c }
+    let s = Sequence.new(Timebase { num: 30000, den: 1001 }, [32], [
+        Track { kind: TrackKind.Video, clips: [c, tail] }
+    ])?
+    let reverse = s.retime(v, id, Retime { speed: Speed { num: -3, den: 2 } })?
+    let updated = reverse.lanes[0].clips[0]
+    assert updated.at == 20 && updated.duration()? == 8 && updated.source_in == 8 && updated.source_out == 32
+    assert reverse.lanes[0].clips[1] == Clip { at: 31, ..tail }
+    for i in 0i64..8i64 {
+        let .Some(hit) = reverse.resolve_on(v, 20 + i) else { assert false; return }
+        assert hit.scale == 2 && hit.ticks == 29 - 3 * i
+    }
+    assert reverse.resolve_on(v, 28).is_none()
+    let slower = reverse.retime(v, id, Retime { speed: Speed { den: 2 }, anchor: Anchor.End })?
+    let grown = slower.lanes[0].clips[0]
+    assert grown.at == 4 && grown.duration()? == 24 && grown.at + grown.duration()? == 28
+    assert slower.lanes[0].clips[1] == reverse.lanes[0].clips[1]
+    assert slower.undo(Inverse.between(reverse, slower)?)? == reverse
+    assert reverse.undo(Inverse.between(s, reverse)?)? == s
+}
+
+test "edit: pin chronological in or out on reverse; report the missing half-frame on either side" {
+    let c = Clip { source: SourceId { raw: 0 }, at: 12, source_in: 2, source_out: 10 }
+    let speed = Speed { num: -3, den: 2 }
+    let a = c.retimed(Retime { speed, pin: Pin.In { frames: 6 } }, 12)?
+    let b = c.retimed(Retime { speed, pin: Pin.Out { frames: 5 }, anchor: Anchor.End }, 12)?
+    assert a.at == 12 && a.source_in == 4 && a.source_out == 22 && a.duration()? == 6
+    assert b.at == 15 && b.source_in == 5 && b.source_out == 20 && b.duration()? == 5
+    let short_in = try {
+        let _ = c.retimed(Retime { speed, pin: Pin.Out { frames: 7 } }, 12)?
+        false
+    } catch { Error { kind } => kind == Issue.InHandle { missing: 1, scale: 2 } }
+    let short_out = try {
+        let _ = c.retimed(Retime { speed, pin: Pin.In { frames: 7 } }, 12)?
+        false
+    } catch { Error { kind } => kind == Issue.OutHandle { missing: 1, scale: 2 } }
+    let grid = try { let _ = c.retimed(Retime { speed }, 12)?; false } catch {
+        Error { kind } => kind == Issue.OffGrid
+    }
+    assert short_in && short_out && grid
+}
+
+test "edit: fractional source endpoints survive a new denominator and exact speed round trip" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let id = bloodshot.ClipId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 4, source_in: 1, source_out: 9, speed: Speed { den: 2 } }
+    let s = Sequence.new(Timebase { num: 24000, den: 1001 }, [8], [Track { kind: TrackKind.Video, clips: [c] }])?
+    let revised = s.retime(v, id, Retime { speed: Speed { num: -1 } })?
+    assert revised.lanes[0].clips[0] == Clip { speed: Speed { num: -2, den: 2 }, ..c }
+    for i in 0i64..4i64 {
+        let .Some(hit) = revised.resolve_on(v, 4 + i) else { assert false; return }
+        assert hit.ticks == 7 - i * 2 && hit.scale == 2
+    }
+    assert revised.retime(v, id, Retime { speed: c.speed })? == s
+    let thirds = s.retime(v, id, Retime { speed: Speed { num: 2, den: 3 } })?
+    assert thirds.lanes[0].clips[0] == Clip {
+        source_in: 3, source_out: 27, speed: Speed { num: 4, den: 6 }, ..c
+    }
+}
+
+test "edit: linked retime respects the shorter handle, detach is local, collisions are atomic" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = bloodshot.TrackId { raw: 1 }
+    let id = bloodshot.ClipId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 2, source_out: 10, link: .Some(a) }
+    let mate = Clip { source: SourceId { raw: 1 }, enabled: false, link: .Some(v), ..c }
+    let s = Sequence.new(Timebase { num: 24 }, [50, 12], [
+        Track { kind: TrackKind.Video, clips: [c, Clip { at: 8, ..c }] },
+        Track { kind: TrackKind.Audio, clips: [mate, Clip { at: 8, ..mate }] }
+    ])?
+    let request = Retime { speed: Speed { num: 2 }, pin: Pin.In { frames: 6 } }
+    let short = try { let _ = s.retime(v, id, request)?; false } catch {
+        Error { kind } => kind == Issue.OutHandle { missing: 2, scale: 1 }
+    }
+    let detached = s.retime(v, id, Retime { links: Links.Detach, ..request })?
+    assert detached.lanes[0].clips[0] == Clip { source_out: 14, speed: request.speed, link: .None, ..c }
+    assert detached.lanes[1].clips[0] == Clip { link: .None, ..mate }
+    assert detached.lanes[0].clips[1].at == 6 && detached.lanes[1].clips[1].at == 8
+    assert detached.lanes[0].clips[1].link.is_none() && detached.lanes[1].clips[1].link.is_none()
+    assert detached.undo(Inverse.between(s, detached)?)? == s
+    let slow = Retime { speed: Speed { num: -1, den: 2 } }
+    let together = s.retime(a, id, slow)?
+    assert together.lanes[0].clips[0].speed == slow.speed && together.lanes[0].clips[1].at == 16
+    assert together.lanes[1].clips[0] == Clip { speed: slow.speed, source_in: 4, source_out: 20, ..mate }
+    assert together.lanes[1].clips[1].at == 16
+    let blocked = try { let _ = s.retime(v, id, Retime { ripple: false, ..slow })?; false } catch {
+        Error { kind } => kind == Issue.Overlap
+    }
+    let before = try { let _ = s.retime(v, id, Retime { anchor: Anchor.End, ..slow })?; false } catch {
+        Error { kind } => kind == Issue.BeforeStart
+    }
+    let fixed = s.retime(v, id, Retime { speed: Speed { num: 2 }, ripple: false })?
+    assert fixed.lanes[0].clips[1].at == 8 && fixed.lanes[1].clips[1].link == .Some(v)
+    assert short && blocked && before && s.lanes[0].clips[0] == c && s.lanes[1].clips[0] == mate
+}
+
+test "edit: retime rejects zero rates, empty spans and unrepresentable grids without wraparound" {
+    let c = Clip { source: SourceId { raw: 0 }, at: std.i64.MAX - 1, source_in: 0, source_out: 1 }
+    for speed in [Speed { num: 0 }, Speed { den: 0 }] {
+        let invalid = try { let _ = c.retimed(Retime { speed }, 1)?; false } catch {
+            Error { kind } => kind == Issue.Speed
+        }
+        assert invalid
+    }
+    let empty = try { let _ = c.retimed(Retime { speed: Speed {}, pin: Pin.In { frames: 0 } }, 1)?; false } catch {
+        Error { kind } => kind == Issue.Empty
+    }
+    let slow = Retime { speed: Speed { den: 2 } }
+    let overflow = try { let _ = c.retimed(slow, 1)?; false } catch { Error { kind } => kind == Issue.Overflow }
+    assert c.retimed(Retime { anchor: Anchor.End, ..slow }, 1)?.at == std.i64.MAX - 2
+    let tiny = Clip { at: 0, source_in: 1, source_out: 2, speed: Speed { den: std.u32.MAX }, ..c }
+    let grid = try { let _ = tiny.retimed(slow, 2)?; false } catch { Error { kind } => kind == Issue.Overflow }
+    let huge = Clip { at: 0, source_in: std.i64.MAX - 3, source_out: std.i64.MAX - 1, speed: Speed { den: 2 }, ..c }
+    let exact = huge.retimed(Retime { speed: Speed { num: -2, den: 2 } }, std.i64.MAX)?
+    assert exact.duration()? == 1 && exact.source_out == (std.i64.MAX - 1) / 2
+    assert empty && overflow && grid
+}
+
+test "edit: split, trim, roll, slip, slide and gap edits use the new reverse tick step" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let id = bloodshot.ClipId { raw: 1 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 10, source_in: 20, source_out: 32 }
+    let base = Sequence.new(Timebase { num: 60 }, [80], [Track { kind: TrackKind.Video, clips: [
+        Clip { at: 0, source_in: 0, source_out: 10, ..c }, c, Clip { at: 22, source_in: 50, source_out: 60, ..c }
+    ] }])?
+    let s = base.retime(v, id, Retime { speed: Speed { num: -3, den: 2 } })?
+    assert s.lanes[0].clips[2].at == 18
+    let split = s.split(v, 11)?
+    assert split.lanes[0].clips[1].source_in == 61 && split.lanes[0].clips[2].source_out == 61
+    let head = s.trim_in(v, id, 1, Trim.Ripple)?
+    assert head.lanes[0].clips[1].source_out == 61 && head.lanes[0].clips[2].at == 17
+    let tail = head.trim_out(v, id, 2, Trim.Roll)?
+    assert tail.lanes[0].clips[1].source_in == 34 && tail.lanes[0].clips[2].source_in == 52
+    let slip = tail.slip(v, id, -2)?
+    assert slip.lanes[0].clips[1].source_in == 30 && slip.lanes[0].clips[1].source_out == 57
+    let slide = slip.slide(v, id, 1)?
+    assert slide.lanes[0].clips[1].at == 11 && slide.lanes[0].clips[2].at == 20
+    let gap = slide.lift(v, 12, 14)?
+    assert gap.lanes[0].clips[1].source_in == 54 && gap.lanes[0].clips[2].source_out == 48
+    assert gap.close_gap(v, 13)? == slide.ripple_delete(v, 12, 14)?
+    assert gap.undo(Inverse.between(base, gap)?)? == base
+}
+
+test "edit: a linked retime finds both mates past an unrelated leading audio cut" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = bloodshot.TrackId { raw: 1 }
+    let id = bloodshot.ClipId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 8, source_in: 4, source_out: 12, link: .Some(a) }
+    let mate = Clip { link: .Some(v), source: SourceId { raw: 1 }, ..c }
+    let intro = Clip { link: .None, at: 0, ..mate }
+    let s = Sequence.new(Timebase { num: 24 }, [24, 24], [
+        Track { kind: TrackKind.Video, clips: [c, Clip { at: 16, ..c }] },
+        Track { kind: TrackKind.Audio, clips: [intro, mate, Clip { at: 16, ..mate }] }
+    ])?
+    let change = Retime { speed: Speed { num: -2 } }
+    let result = s.retime(v, id, change)?
+    assert result.lanes[1].clips == [intro, Clip { speed: change.speed, ..mate }, Clip { at: 12, ..mate }]
+    let only = s.retime(v, id, Retime { links: Links.Detach, ripple: false, ..change })?
+    assert only.lanes[1].clips == [intro, Clip { link: .None, ..mate }, Clip { at: 16, ..mate }]
+    assert only.undo(Inverse.between(s, only)?)? == s
+}
+
+/// Cross-check random edits in the original and requested grids, without assuming a
+/// particular representation for the result. Leave a large gap on each side so only
+/// fractional durations can fail, independently of anchoring or ripple policy.
+test "edit: 4096 seeded retimes preserve rational endpoints, samples, tail placement and undo" {
+    let rng = std.rand.seeded(0x5EED_471E)
+    let v = bloodshot.TrackId { raw: 0 }
+    let id = bloodshot.ClipId { raw: 0 }
+    let accepted: u64 = 0
+    let rejected: u64 = 0
+    for i in 0..4096 {
+        let d = rng.below(8).to_i64() + 1
+        let start = 256 * d + rng.below(d.to_u64()).to_i64()
+        let frames = 1 + rng.below(24).to_i64()
+        let span = frames * (1 + rng.below(5).to_i64())
+        let old_step = (span / frames) * (if rng.below(2) == 0 { 1i64 } else { -1i64 })
+        let c = Clip {
+            source: SourceId { raw: 0 }, at: 1024, source_in: start, source_out: start + span
+            speed: Speed { num: old_step.to_i32(), den: d.to_u32() }
+        }
+        let tail = Clip { at: 2048, ..c }
+        let s = Sequence.new(Timebase { num: 120000, den: 1001 }, [512], [
+            Track { kind: TrackKind.Video, clips: [c, tail] }
+        ])?
+        let n = 1 + rng.below(5).to_i64()
+        let den = 1 + rng.below(8).to_i64()
+        let reverse = rng.below(2) == 0
+        let speed = Speed { num: (if reverse { 0 - n } else { n }).to_i32(), den: den.to_u32() }
+        let len = 1 + rng.below(24).to_i64()
+        let pin = match rng.below(4) {
+            0 => Pin.In { frames: len }
+            1 => Pin.Out { frames: len }
+            _ => Pin.Range
+        }
+        let anchor = if rng.below(2) == 0 { Anchor.Start } else { Anchor.End }
+        let ripple = rng.below(2) == 0
+        let off_grid = pin == Pin.Range && (span * den) % (d * n) != 0
+        let next = s.retime(v, id, Retime { speed, pin, anchor, ripple }) catch {
+            Error { kind } => {
+                assert off_grid && kind == Issue.OffGrid
+                rejected += 1
+                continue
+            }
+        }
+        assert !off_grid
+        let updated = next.lanes[0].clips[0]
+        let scale = updated.speed.den.to_i64()
+        let count = if pin == Pin.Range { span * den / (d * n) } else { len }
+        let at = if anchor == Anchor.Start { c.at } else { c.at + frames - count }
+        assert updated.at == at && updated.duration()? == count
+        assert updated.speed.num.to_i64() * den == speed.num.to_i64() * scale
+        if !(pin is Pin.Out { frames: _ }) { assert updated.source_in * d == c.source_in * scale }
+        if !(pin is Pin.In { frames: _ }) { assert updated.source_out * d == c.source_out * scale }
+        let offset = rng.below(count.to_u64()).to_i64()
+        let .Some(hit) = next.resolve_on(v, at + offset) else { assert false; return }
+        let sample = if reverse { count - 1 - offset } else { offset }
+        assert (hit.ticks - updated.source_in) * den == sample * n * scale && hit.scale == updated.speed.den
+        let shift = if ripple { at + count - (c.at + frames) } else { 0i64 }
+        assert next.lanes[0].clips[1] == Clip { at: tail.at + shift, ..tail }
+        assert next.undo(Inverse.between(s, next)?)? == s
+        accepted += 1
+    }
+    assert accepted > 2000 && rejected > 1000 && accepted + rejected == 4096
+}

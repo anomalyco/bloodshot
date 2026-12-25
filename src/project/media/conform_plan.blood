@@ -1,0 +1,315 @@
+/// Clock and audio plan derivation for conform.
+///
+/// Turns probed video/audio metadata into exact picture tables, project clock
+/// ticks, and sample-aligned audio filters.
+namespace bloodshot
+
+priv fn proj_cf_video_table(path: str, v: PJson) -> (Vec<i64>, i64, Vec<PJson>)
+    needs { std.sys.Process } fails { ProjError } {
+    let codec = proj_cf_str(v, "codec_name")?
+    let tb = proj_cf_str(v, "time_base")?
+    proj_cf_need(
+        codec == "ffv1" && tb == "1/1000",
+        "unsupported_source", "input", "Expected millisecond FFV1 Matroska")?
+    let w = proj_cf_int(v, "width")?
+    let h = proj_cf_int(v, "height")?
+    let pix = proj_cf_str(v, "pix_fmt")?
+    let geo_ok = w % 2 == 0 && h % 2 == 0 && w >= 16 && w <= 4096 && h >= 16 && h <= 4096 &&
+        proj_cf_str_in(v, "sample_aspect_ratio", "1:1", ["1:1", "N/A"]) &&
+        proj_cf_str_in(v, "field_order", "progressive", ["progressive", "unknown"])
+    proj_cf_need(geo_ok, "unsupported_geometry", "input", "Expected even, square-pixel progressive video")?
+    let fmt_ok = proj_slice_has(
+        ["gray", "yuv420p", "yuv422p", "yuv420p10le", "yuv422p10le"],
+        pix,
+    ) &&
+        proj_cf_str_in(v, "color_transfer", "unknown", ["unknown", "bt709", "smpte170m"]) &&
+        (pix == "gray" || proj_cf_str_in(v, "color_range", "tv", ["tv"]))
+    proj_cf_need(
+        fmt_ok, "unsupported_format", "input",
+        "Expected SDR gray or limited-range 4:2:0/4:2:2 without alpha")?
+    let extra: Vec<str> = []
+    proj_rf_push_strs(mut extra, ["-select_streams", "v:0", "-read_intervals", "%+#16385", "-show_entries",
+        "packet=pts,duration,flags:frame=pts,width,height,pix_fmt,interlaced_frame"])
+    let doc = proj_cf_probe(path, extra.view_of(), false)?
+    let rv = proj_cf_key(doc, "packets_and_frames")?
+    let .Arr(rows) = rv else { fail proj_cf_bad("'packets_and_frames'") }
+    let packets: Vec<PJson> = []
+    let frames: Vec<PJson> = []
+    for i in 0..rows.len() {
+        let ty = proj_cf_str(rows[i].clone(), "type")?
+        if ty == "packet" {
+            packets.push(pjson_clone(rows[i]))
+        } else if ty == "frame" {
+            frames.push(pjson_clone(rows[i]))
+        }
+    }
+    proj_cf_need(
+        frames.len() > 0u64 && frames.len().to_i64() <= PROJ_CF_MAX && frames.len() == packets.len(),
+        "picture_count", "input", "Expected one decoded picture per packet, at most 16384")?
+    let pts: Vec<i64> = Vec.with_capacity(packets.len())
+    let durs: Vec<PJson> = Vec.with_capacity(packets.len())
+    for i in 0..packets.len() {
+        pts.push(proj_cf_int(packets[i].clone(), "pts")?)
+        durs.push(pjson_get(packets[i].clone(), "duration") ?? PJson.Null)
+    }
+    let origin_ok = pts[0] == 0
+    if origin_ok {
+        let sp = proj_cf_int(v, "start_pts")?
+        origin_ok = sp == 0
+    }
+    if !origin_ok {
+        let p = proj_problem(
+            "nonzero_origin", "input",
+            "Metal erases a leading empty edit; refusing to silently rebase",
+        )
+        fail proj_problem_with(move p, "first_ms", PJson.Int(pts[0]))
+    }
+    let timeline_ok = for i in 1..pts.len() {
+        if !(pts[i] > pts[i - 1]) { break false }
+    } else { true }
+    if timeline_ok {
+        for i in 0..frames.len() {
+            let f = frames[i].clone()
+            let pkt = packets[i].clone()
+            let f_pts = proj_cf_int(f, "pts")?
+            let f_w = proj_cf_int(f, "width")?
+            let f_h = proj_cf_int(f, "height")?
+            let f_pix = proj_cf_str(f, "pix_fmt")?
+            let f_inter = proj_cf_int(f, "interlaced_frame")?
+            let flags = proj_cf_strip_us(proj_cf_str(pkt, "flags")?)
+            if !(f_pts == pts[i] && f_w == w && f_h == h && f_pix == pix && f_inter == 0 &&
+                (flags == "" || flags == "K")) {
+                timeline_ok = false
+                break
+            }
+        }
+    }
+    proj_cf_need(
+        timeline_ok, "invalid_timeline", "input",
+        "Missing, reordered, discarded or incompatible picture")?
+    let tag: str = ""
+    if pjson_get(v, "tags") is .Some(tv) {
+        if pjson_get(tv, "DURATION") is .Some(dv) {
+            match dv {
+                .Str(s) => tag = s,
+                .Null => (),
+                _ => fail proj_cf_bad("'DURATION'"),
+            }
+        }
+    }
+    let parts = tag.split(":")
+    let shape_ok = parts.len() == 3u64 && parts[0].len() >= 1u64 &&
+        proj_all_digits(parts[0].clone(), 0, parts[0].len()) &&
+        parts[1].len() == 2u64 && proj_all_digits(parts[1].clone(), 0, 2u64) &&
+        proj_cf_sec_tag_ok(parts[2].clone())
+    if !shape_ok {
+        fail proj_problem(
+            "unknown_video_end", "input",
+            "Need an explicit video end, not the overall audio/container duration",
+        )
+    }
+    let h_opt = proj_pm_py_int_str(parts[0].clone())
+    if h_opt.is_none() {
+        fail proj_problem(
+            "unknown_video_end", "input",
+            "Invalid or nonintegral video end, or longer than 300 seconds",
+        )
+    }
+    let h = h_opt ?? 0
+    if h != 0 {
+        fail proj_problem(
+            "unknown_video_end", "input",
+            "Invalid or nonintegral video end, or longer than 300 seconds",
+        )
+    }
+    let m = proj_pm_py_int_str(parts[1].clone()) ?? 0
+    let sec_r = match proj_cf_frac_try(parts[2].clone()) {
+        .Some(r) => r,
+        .None => fail proj_problem(
+            "unknown_video_end", "input",
+            "Invalid or nonintegral video end, or longer than 300 seconds",
+        ),
+    }
+    let end_r = proj_cf_rmul(proj_cf_radd(rat_from_i64(h * 3600 + m * 60), sec_r)?, rat_from_i64(1000))?
+    let last = pts[pts.len() - 1u64]
+    if !(end_r.den == 1 && last < end_r.num && end_r.num <= 300000) {
+        fail proj_problem(
+            "unknown_video_end", "input",
+            "Invalid or nonintegral video end, or longer than 300 seconds",
+        )
+    }
+    (pts, end_r.num, durs)
+}
+
+priv fn proj_cf_target(grid: Option<Rational>, v: PJson, pts: [i64], source_end: i64, durs: [PJson])
+    -> (i64, Vec<i64>, i64, str) fails { ProjError } {
+    match grid {
+        .None => {
+            let n = pts.len().to_i64()
+            let tail = source_end - pts[pts.len() - 1u64]
+            let bsf = "setts=duration=if(eq(N\\,${n - 1}\\,${tail}\\,DURATION)"
+            let times: Vec<i64> = []
+            for i in 0..pts.len() { times.push(pts[i]) }
+            (1000i64, times, source_end, bsf)
+        }
+        .Some(g) => {
+            let dv = match pjson_get(v, "avg_frame_rate") {
+                .Some(x) => x,
+                .None => fail proj_problem(
+                    "unproven_grid", "grid", "Missing video rate; use --preserve-pts"),
+            }
+            let declared = match proj_cf_frac_json(dv)? {
+                .Some(r) => r,
+                .None => fail proj_problem(
+                    "unproven_grid", "grid", "Missing video rate; use --preserve-pts"),
+            }
+            let nv = match pjson_get(v, "r_frame_rate") {
+                .Some(x) => x,
+                .None => fail proj_problem(
+                    "unproven_grid", "grid", "Missing video rate; use --preserve-pts"),
+            }
+            let nominal = match proj_cf_frac_json(nv)? {
+                .Some(r) => r,
+                .None => fail proj_problem(
+                    "unproven_grid", "grid", "Missing video rate; use --preserve-pts"),
+            }
+            proj_cf_need(rat_gt(declared, rat_zero()) && rat_eq(declared, nominal),
+                "unproven_grid", "input", "No consistent rate; use --preserve-pts")?
+            let period0 = proj_cf_rrecip(declared)?
+            let ntsc = proj_cf_rnew(1001, 1000 * rat_round(g))?
+            let lim = proj_cf_rlimit(ntsc, 30000)?
+            let period = if rat_eq(period0, lim) { ntsc } else { period0 }
+            let clock_ok = rat_eq(g, declared)
+            if !clock_ok { clock_ok = rat_eq(proj_cf_rmul(g, period)?, rat_one()) }
+            if !clock_ok {
+                let p = proj_problem("grid_mismatch", "grid", "Requested clock differs from source")
+                fail proj_problem_with(move p, "declared", PJson.Str(rat_to_str(declared)))
+            }
+            let ms = proj_cf_rmul(period, rat_from_i64(1000))?
+            proj_cf_need(
+                pts.len().to_i64() >= ms.den, "unproven_grid", "input",
+                "Less than one rounding cycle; use --preserve-pts")?
+            let npts = pts.len()
+            let want_dur = rat_trunc(ms)
+            for i in 0..npts + 1u64 {
+                let value = if i < npts { pts[i] } else { source_end }
+                let expected = rat_floor(proj_cf_radd(
+                    proj_cf_rmul(ms, rat_from_i64(i.to_i64()))?, Rational { num: 1, den: 2 })?)
+                let term = proj_cf_rdiv(rat_from_i64(i.to_i64() * 1000), g)?
+                let close = rat_lt(proj_cf_rabs(proj_cf_rsub(rat_from_i64(value), term)?)?, rat_one())
+                if !(value == expected && close) {
+                    let fld = if i == npts { "end" } else { "pts" }
+                    let p = proj_problem(
+                        "unproven_grid", fld,
+                        "Timestamp does not fit the grid; use --preserve-pts",
+                    )
+                    let p1 = proj_problem_with(move p, "ordinal", PJson.Int(i.to_i64()))
+                    let p2 = proj_problem_with(move p1, "actual_ms", PJson.Int(value))
+                    let p3 = proj_problem_with(move p2, "expected_ms", PJson.Int(expected))
+                    fail p3
+                }
+                if i < npts && !pjson_eq_py(durs[i], PJson.Int(want_dur)) {
+                    let p = proj_problem(
+                        "unproven_grid", "duration",
+                        "Packet duration does not fit the grid; use --preserve-pts",
+                    )
+                    let p1 = proj_problem_with(move p, "ordinal", PJson.Int(i.to_i64()))
+                    let p2 = proj_problem_with(move p1, "actual_ms", pjson_clone(durs[i]))
+                    let p3 = proj_problem_with(move p2, "expected_ms", PJson.Int(want_dur))
+                    fail p3
+                }
+            }
+            let tick = g.den
+            let times: Vec<i64> = Vec.with_capacity(npts)
+            for i in 0..npts { times.push(i.to_i64() * tick) }
+            let end_ticks = npts.to_i64() * tick
+            (g.num, times, end_ticks, "setts=pts=N*${tick}:dts=N*${tick}:duration=${tick}")
+        }
+    }
+}
+
+priv fn proj_cf_audio_plan(path: str, a: Option<PJson>) -> (ProjCfAudio, Vec<str>)
+    needs { std.sys.Process } fails { ProjError } {
+    let sound: Vec<str> = []
+    let .Some(aj) = a else {
+        sound.push("-an")
+        return (
+            ProjCfAudio {
+                has: false,
+                rate: 0,
+                channels: 0,
+                first_ms: 0,
+                lo: 0,
+                hi: 0,
+                delay: 0,
+                decoded: 0,
+            },
+            sound,
+        )
+    }
+    let sr = proj_cf_int(aj, "sample_rate")?
+    let channels = proj_cf_int(aj, "channels")?
+    let codec = proj_cf_str(aj, "codec_name")?
+    let head_ok = proj_slice_has(["pcm_s16le", "pcm_s24le", "aac"], codec) &&
+        (sr == 44100 || sr == 48000) && (channels == 1 || channels == 2)
+    if !head_ok {
+        fail proj_problem(
+            "unsupported_audio", "input",
+            "Expected 44.1/48 kHz mono or stereo PCM16, PCM24 or AAC",
+        )
+    }
+    let tb = proj_cf_str(aj, "time_base")?
+    proj_cf_need(
+        tb == "1/1000", "unsupported_audio", "input",
+        "Expected 44.1/48 kHz mono or stereo PCM16, PCM24 or AAC")?
+    let extra: Vec<str> = []
+    proj_rf_push_strs(mut extra, [
+        "-select_streams", "a:0", "-read_intervals", "%+#32769",
+        "-show_entries", "frame=pts,nb_samples,channels"])
+    let doc = proj_cf_probe(path, extra.view_of(), false)?
+    let fv = proj_cf_key(doc, "frames")?
+    let .Arr(frames) = fv else { fail proj_cf_bad("'frames'") }
+    proj_cf_need(
+        frames.len() > 0u64 && frames.len() <= 32768u64,
+        "unsupported_audio", "input", "Audio outside bounded analysis")?
+    let first = proj_cf_int(frames[0].clone(), "pts")?
+    proj_cf_need(
+        first >= 0 && first <= 300000,
+        "audio_origin", "input", "Cannot safely place leading audio")?
+    let lo: i64 = 0
+    let hi: i64 = 300 * sr
+    let n: i64 = 0
+    for fi in 0..frames.len() {
+        let fp = proj_cf_int(frames[fi].clone(), "pts")?
+        let center = fp * sr - 1000 * n
+        let lo_c = proj_cf_floor_div(center - sr / 2 + 999, 1000)
+        let hi_c = proj_cf_floor_div(center + sr / 2 - 1, 1000)
+        if lo_c > lo { lo = lo_c }
+        if hi_c < hi { hi = hi_c }
+        if lo > hi { proj_cf_audio_disc(n)? }
+        let fc = proj_cf_int(frames[fi].clone(), "channels")?
+        let fnb = proj_cf_int(frames[fi].clone(), "nb_samples")?
+        if fc != channels || fnb <= 0 { proj_cf_audio_disc(n)? }
+        n += fnb
+    }
+    let cand = proj_cf_floor_div(first * sr + 500, 1000)
+    let delay = if cand < lo { lo } else if cand > hi { hi } else { cand }
+    proj_cf_need(n + delay <= 300 * sr, "unsupported_audio", "input", "Audio exceeds 300 seconds")?
+    let filt = if delay != 0 {
+        "asettb=1/sr,asetpts=N,adelay=${delay}S:all=1"
+    } else {
+        "asettb=1/sr,asetpts=N"
+    }
+    proj_rf_push_strs(mut sound, ["-map", "0:a:0", "-af", filt, "-c:a", "pcm_s24le"])
+    let aud = ProjCfAudio {
+        has: true,
+        rate: sr,
+        channels: channels,
+        first_ms: first,
+        lo: lo,
+        hi: hi,
+        delay: delay,
+        decoded: n,
+    }
+    (aud, sound)
+}

@@ -1,0 +1,320 @@
+/// Open a video once, pull whole BGRA8 frames into reusable storage at exact film times, then
+/// close it. `video_reader_mac.m` uses the same presentation index for playback and scrubbing.
+namespace bloodshot
+
+/// First video track, at its encoded dimensions and orientation. `pixel_format` is the decoded
+/// CoreVideo FourCC ('BGRA'); `codec` is the compressed FourCC. Alpha follows the file's mode.
+/// The rate is the reduced exact cadence, or frame count / duration for variable-rate video.
+/// `duration_ns` and all picture starts round down, as `frame_to_ns` does.
+@derive(Copy)
+pub struct VideoMetadata {
+    pub width: u32
+    pub height: u32
+    pub fps_num: u64
+    pub fps_den: u64
+    pub duration_ns: u64
+    pub frame_count: u64
+    pub pixel_format: u32
+    pub has_alpha: bool
+    pub codec: u32
+    pub variable_rate: bool
+    // Size after preferredTransform, or 0 x 0 when oriented_plate would reject it.
+    pub display_width: u32
+    pub display_height: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn VideoMetadata.frame_bytes(info: VideoMetadata) -> u64 {
+    info.width.to_u64() * info.height.to_u64() * 4
+}
+
+pub fn probe_project_pictures(path: str) needs { Host, std.sys.Stdio } fails { Error } {
+    let words: u64 = 1 + 1_048_576 // duration, then one start per visible picture
+    let timeline = std.buf.filled<u64>(words, 0)
+    let fields = std.buf.slice_mut<u64>(mut timeline, 0, words)
+    let count = Host.video_probe(path, mut fields)
+    if count == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot probe video pictures"))
+    }
+    let json: str = "{\"starts_ns\":["
+    for i in 0..count {
+        if i > 0 { json.push(",") }
+        json.push_u64(timeline.get(i + 1))
+    }
+    json.push("],\"duration_ns\":")
+    json.push_u64(timeline.get(0))
+    json.push("}\n")
+    if !bloodshot.write_stdout(json) { fail err(ErrorKind.Io, "cannot report video pictures") }
+}
+
+/// Linear like `Encoder`: the handle must end in `close`, even on an error path.
+pub linear struct VideoSource {
+    priv handle: u64
+    priv orientation: u32
+    pub info: VideoMetadata
+}
+
+pub fn VideoSource.open(path: str) -> VideoSource needs { Host } fails { Error } {
+    let meta: buf<u64> = std.buf.filled<u64>(13, 0)
+    let fields = std.buf.slice_mut<u64>(mut meta, 0, 13)
+    let handle = Host.video_open(path, mut fields)
+    if handle == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to open video '$path'"))
+    }
+    VideoSource {
+        handle
+        orientation: meta.get(12).to_u32()
+        info: VideoMetadata {
+            width: meta.get(0).to_u32()
+            height: meta.get(1).to_u32()
+            fps_num: meta.get(2)
+            fps_den: meta.get(3)
+            duration_ns: meta.get(4)
+            frame_count: meta.get(5)
+            pixel_format: meta.get(6).to_u32()
+            has_alpha: meta.get(7) != 0
+            codec: meta.get(8).to_u32()
+            variable_rate: meta.get(9) != 0
+            display_width: meta.get(10).to_u32()
+            display_height: meta.get(11).to_u32()
+        }
+    }
+}
+
+/// Fill `info.frame_bytes()` tightly packed bytes and return the zero-based picture number.
+/// Time is local to the visible video. Each frame holds until the next presentation timestamp
+/// (also for VFR); the final frame holds at and beyond the end.
+pub fn VideoSource.frame_bgra(mut source: VideoSource, t_ns: u64, mut out: [u8]) -> u64 needs { Host } fails { Error } {
+    let ordinal = Host.video_frame_bgra(source.handle, t_ns, mut out)
+    if ordinal == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to decode video at $t_ns ns"))
+    }
+    ordinal - 1
+}
+
+pub fn VideoSource.close(move source: VideoSource) needs { Host } {
+    let VideoSource { handle, .. } = move source
+    Host.video_close(handle)
+}
+
+// File decoder round trips. The source of truth is the number painted into each picture,
+// independent of what the demuxer, the rate metadata or the decoder says it returned.
+priv fn numbered_clip(path: str, format: Format, fps: Fps, count: u64)
+    needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    let spec = CanvasSpec {
+        width_px: EvenPx(128u32)
+        height_px: EvenPx(64u32)
+        fps
+        ..CanvasSpec.hd1080p60()
+    }
+    let alpha = format == Format.MovProRes4444
+    let enc = Encoder.open(
+        path,
+        spec,
+        [],
+        RenderOptions { format, backend: if std.os.target_os() != 1u8 { Backend.Ffmpeg } else { Backend.AvFoundation }, transparent: alpha }
+    )?
+    let pixels: buf<u8> = std.buf.filled<u8>(spec.frame_bytes(), 255u8)
+    for f in 0..count {
+        for y in 0..64 {
+            for x in 0..128 {
+                let p = (y * 128 + x) * 4
+                if y < 16 {
+                    // Eight broad bars survive 4:2:0 and lossy encoding.
+                    let value = if ((f >> (x / 16)) & 1) == 1 { 255u8 } else { 0u8 }
+                    for c in 0..3 { std.buf.set(mut pixels, p + c, value) }
+                } else {
+                    std.buf.set(mut pixels, p, 12u8)
+                    std.buf.set(mut pixels, p + 1, ((x + y + f) % 96).to_u8())
+                    std.buf.set(mut pixels, p + 2, 160u8)
+                    if alpha { std.buf.set(mut pixels, p + 3, 192u8) }
+                }
+            }
+        }
+        try { enc.write_frame(std.buf.slice<u8>(pixels, 0, spec.frame_bytes()))? } catch {
+            Error { kind, detail } => {
+                enc.abort()
+                fail Error { kind, detail }
+            }
+        }
+    }
+    enc.close()?
+}
+
+priv fn picture_number(bgra: [u8]) -> u64 {
+    let number: u64 = 0
+    for bit in 0..8 {
+        if bgra[(8 * 128 + bit * 16 + 8) * 4] > 128u8 { number += 1 << bit }
+    }
+    number
+}
+
+// The engine writer takes integer Fps. Retime its single-track, all-intra MOV by changing
+// the version-0 QuickTime clocks and the time-to-sample table only. No external tools, no
+// second encode. The VFR case holds every picture after the first two twice as long.
+priv fn movie_u32(mut bytes: Vec<u8>, at: u64, value: u64) {
+    for j in 0..4 { bytes[at + j] = ((value >> ((3 - j) * 8)) & 255).to_u8() }
+}
+
+priv fn retime_numbered_mov(path: str, count: u64, variable: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let data = std.sys.Fs.read(path)?
+    let n = data.len()
+    let moov = std.bytes.find(data, 0, n, "moov")
+    let stts = std.bytes.find(data, moov, n, "stts")
+    let ticks = (if variable { count * 2 - 2 } else { count }) * 1001
+    let headers: [str; 2] = ["mvhd", "mdhd"]
+    for tag in headers {
+        let header = std.bytes.find(data, moov, n, tag)
+        movie_u32(mut data, header + 16, 60000)
+        movie_u32(mut data, header + 20, ticks)
+    }
+    let tkhd = std.bytes.find(data, moov, n, "tkhd")
+    let elst = std.bytes.find(data, moov, n, "elst")
+    movie_u32(mut data, tkhd + 24, ticks)
+    movie_u32(mut data, elst + 12, ticks)
+    movie_u32(mut data, stts + 16, 1001)
+    if variable {
+        // The MOV's media data precedes moov, so adding a run changes only box sizes.
+        let boxes: [str; 6] = ["moov", "trak", "mdia", "minf", "stbl", "stts"]
+        for tag in boxes {
+            let at = std.bytes.find(data, moov, n, tag) - 4
+            let size: u64 = 0
+            for j in 0..4 { size = size * 256 + data[at + j].to_u64() }
+            movie_u32(mut data, at, size + 8)
+        }
+        for _ in 0..8 { data.insert(stts + 20, 0u8)? }
+        movie_u32(mut data, stts + 8, 2)
+        movie_u32(mut data, stts + 12, 2)
+        movie_u32(mut data, stts + 20, count - 2)
+        movie_u32(mut data, stts + 24, 2002)
+    }
+    std.sys.Fs.write(path, data)?
+}
+
+test "video: numbered H264 and HEVC across GOPs and 60000/1001 ProRes 4444, in order and scrambled" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let paths: [str; 3] = ["target/bloodshot_video_h264.mp4", "target/bloodshot_video_hevc.mp4", "target/bloodshot_video_5994.mov"]
+        let formats: [Format; 3] = [Format.Mp4H264, Format.Mp4Hevc, Format.MovProRes4444]
+        let frames: u64 = 127
+        for k in 0..3 {
+            let fps = if k == 1 { Fps(120u32) } else { Fps(60u32) }
+            numbered_clip(paths[k], formats[k], fps, frames)?
+            if k == 2 { retime_numbered_mov(paths[k], frames, false)? }
+            let num: u64 = if k == 2 { 60000 } else { fps.to_u64() }
+            let den: u64 = if k == 2 { 1001 } else { 1 }
+            let video = VideoSource.open(paths[k])?
+            defer video.close()
+            let info = video.info
+            assert info.width == 128u32 && info.height == 64u32
+            assert info.frame_count == frames && info.duration_ns == frames * den * NS_PER_S / num
+            assert info.fps_num == num && info.fps_den == den && !info.variable_rate
+            assert info.has_alpha == (k == 2) && info.pixel_format == 0x42475241u32
+            let buffer: buf<u8> = std.buf.filled<u8>(info.frame_bytes(), 0u8)
+            let pixels = std.buf.slice_mut<u8>(mut buffer, 0, info.frame_bytes())
+            for pass in 0..2 {
+                for i in 0..frames {
+                    let f = if pass == 0 { i } else { (i * 53 + 31) % frames }
+                    let start = f * den * NS_PER_S / num
+                    let last = (f + 1) * den * NS_PER_S / num - 1
+                    assert video.frame_bgra(start, mut pixels)? == f
+                    assert picture_number(pixels) == f
+                    assert video.frame_bgra(last, mut pixels)? == f
+                    assert picture_number(pixels) == f
+                }
+            }
+            // BGRA order and a nontrivial alpha plane, at the opposite edge of the frame.
+            let p = info.frame_bytes() - 4
+            assert pixels[p] < 40u8 && pixels[p + 2] > 120u8
+            if k == 2 {
+                assert pixels[p + 3] >= 190u8 && pixels[p + 3] <= 194u8
+            } else {
+                assert pixels[p + 3] == 255u8
+            }
+            assert video.frame_bgra(info.duration_ns, mut pixels)? == frames - 1
+            assert picture_number(pixels) == frames - 1
+            std.sys.Fs.remove(paths[k])?
+        }
+    }
+}
+
+test "video: VFR holds a picture up to the next actual PTS, not the average frame rate" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_vfr.mov"
+        numbered_clip(path, Format.MovProRes4444, Fps(60u32), 6)?
+        retime_numbered_mov(path, 6, true)?
+        let video = VideoSource.open(path)?
+        defer video.close()
+        assert video.info.variable_rate && video.info.frame_count == 6
+        assert video.info.fps_num == 36000 && video.info.fps_den == 1001
+        let buf_len = video.info.frame_bytes()
+        let buffer: buf<u8> = std.buf.filled<u8>(buf_len, 0u8)
+        let pixels = std.buf.slice_mut<u8>(mut buffer, 0, buf_len)
+        let starts: [u64; 7] = [0, 1, 2, 4, 6, 8, 10]
+        for f in 0..6 {
+            let t = starts[f] * 1001 * NS_PER_S / 60000
+            let last = starts[f + 1] * 1001 * NS_PER_S / 60000 - 1
+            assert video.frame_bgra(last, mut pixels)? == f
+            assert picture_number(pixels) == f
+            assert video.frame_bgra(t, mut pixels)? == f
+            assert picture_number(pixels) == f
+        }
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: one picture holds indefinitely and a short destination is a recoverable failure" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_single.mp4"
+        numbered_clip(path, Format.Mp4H264, Fps(60u32), 1)?
+        let video = VideoSource.open(path)?
+        defer video.close()
+        assert video.info.frame_count == 1 && video.info.duration_ns > 0
+        let small: [u8; 1] = [77u8]
+        let short = try {
+            let _ = video.frame_bgra(0, mut small)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("short video BGRA buffer")
+        }
+        assert short && small[0] == 77u8
+        let n = video.info.frame_bytes()
+        let storage: buf<u8> = std.buf.filled<u8>(n, 0u8)
+        let pixels = std.buf.slice_mut<u8>(mut storage, 0, n)
+        assert video.frame_bgra(18446744073709551615u64, mut pixels)? == 0
+        assert picture_number(pixels) == 0 && pixels[n - 2] > 120u8
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: truncated media, unsupported data, empty and missing files report the host error" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_bad.mp4"
+        numbered_clip(path, Format.Mp4H264, Fps(60u32), 6)?
+        let data = std.sys.Fs.read(path)?
+        data.truncate(data.len() - 32)
+        std.sys.Fs.write(path, data)?
+        for i in 0..4 {
+            if i == 1 {
+                let bad: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+                std.sys.Fs.write(path, bad)?
+            }
+            if i == 2 {
+                let empty: Vec<u8> = []
+                std.sys.Fs.write(path, empty)?
+            }
+            if i == 3 { std.sys.Fs.remove(path)? }
+            let rejected = try {
+                let unexpected = VideoSource.open(path)?
+                unexpected.close()
+                false
+            } catch {
+                Error { kind, detail } => kind == ErrorKind.Io && detail.contains("$path': ")
+            }
+            assert rejected
+        }
+    }
+}

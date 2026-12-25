@@ -1,0 +1,324 @@
+/// Host-side lazy filesystem loader for `audio.SfzBank`: expands `#include` directives (ignoring
+/// `//` comments, rejecting path traversal, cycles, and nesting deeper than 8), parses the SFZ
+/// document via `audio.parse_sfz`, and decodes each deduplicated WAV once (mono duplicated to
+/// stereo, native sample rate preserved).
+namespace bloodshot
+
+pub const SFZ_INCLUDE_MAX_DEPTH: u64 = 8u64
+
+/// Loaded SFZ bank plus any paths rejected for traversal or missing on disk (in lenient mode).
+pub struct LoadedSfz {
+    pub bank: audio.SfzBank
+    pub rejected_paths: Vec<str>
+    pub missing_paths: Vec<str>
+}
+
+priv fn sfz_is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn sfz_split_parent_and_name(path: str) -> (str, str) {
+    let n = path.len()
+    let last_sep: Option<u64> = .None
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { last_sep = .Some(i) }
+    }
+    if last_sep is .Some(pos) {
+        let dir = if pos == 0u64 { "/" } else { path[0u64..pos] }
+        let name = if pos + 1u64 < n { path[(pos + 1u64)..n] } else { "" }
+        (dir.clone(), name.clone())
+    } else {
+        (".", path.clone())
+    }
+}
+
+priv fn sfz_rel_dir(rel_path: str) -> str {
+    let n = rel_path.len()
+    let last_sep: Option<u64> = .None
+    for i in 0..n {
+        if rel_path.byte(i) == '/' { last_sep = .Some(i) }
+    }
+    if last_sep is .Some(pos) { rel_path[0u64..pos].clone() } else { "" }
+}
+
+priv fn sfz_join_root(root_dir: str, rel: str) -> str {
+    if root_dir == "." || root_dir.len() == 0u64 {
+        rel.clone()
+    } else {
+        std.path.join(root_dir, rel)
+    }
+}
+
+/// Returns `.Some(target)` when trimmed `line` is an `#include` directive (case-insensitive),
+/// stripping optional surrounding `"..."` or `'...'` quotes.
+priv fn sfz_parse_include_directive(line: str) -> Option<str> {
+    if line.len() < 9u64 { return .None }
+    if !std.text.eq_ignore_ascii_case(line[0u64..8u64], "#include") { return .None }
+    let after = line.byte(8u64)
+    if !sfz_is_space(after) && after != '"' && after != '\'' { return .None }
+    let i: u64 = 8u64
+    while i < line.len() && sfz_is_space(line.byte(i)) { i += 1u64 }
+    if i >= line.len() { return .Some("") }
+    let q = line.byte(i)
+    if q == '"' || q == '\'' {
+        let start = i + 1u64
+        let end = start
+        while end < line.len() && line.byte(end) != q { end += 1u64 }
+        if end >= line.len() { return .Some("") }
+        return .Some(line[start..end].clone())
+    }
+    let end = line.len()
+    while end > i && sfz_is_space(line.byte(end - 1u64)) { end -= 1u64 }
+    .Some(line[i..end].clone())
+}
+
+priv fn sfz_stack_contains(stack: Vec<str>, key: str) -> bool {
+    for i in 0..stack.len() {
+        if stack[i] == key { return true }
+    }
+    false
+}
+
+priv fn sfz_read_text_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Audio, "failed to read SFZ file '$path'")
+        std.Malformed { .. } => fail err(ErrorKind.Audio, "invalid UTF-8 in SFZ file '$path'")
+    }
+}
+
+priv fn sfz_expand_includes(
+    root_dir: str,
+    rel_dir: str,
+    file_path: str,
+    depth: u64,
+    strict: bool,
+    mut stack: Vec<str>,
+    mut rejected: Vec<str>,
+    mut missing: Vec<str>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    let text = sfz_read_text_file(file_path)?
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line_start = i
+        while i < n && text.byte(i) != '\n' { i += 1u64 }
+        let line_end = i
+        if i < n && text.byte(i) == '\n' { i += 1u64 }
+        if line_end > line_start && text.byte(line_end - 1u64) == '\r' { line_end -= 1u64 }
+
+        // Find `//` comment start so `#include` inside a comment is never expanded.
+        let code_end = line_end
+        let k = line_start
+        while k + 1u64 < line_end {
+            if text.byte(k) == '/' && text.byte(k + 1u64) == '/' {
+                code_end = k
+                break
+            }
+            k += 1u64
+        }
+        let s = line_start
+        while s < code_end && sfz_is_space(text.byte(s)) { s += 1u64 }
+
+        if s < code_end && text.byte(s) == '#' {
+            if sfz_parse_include_directive(text[s..code_end]) is .Some(raw_target) {
+                if audio.normalize_sfz_path(rel_dir, raw_target) is .Some(norm_rel) {
+                    if sfz_stack_contains(stack, norm_rel) {
+                        fail err(ErrorKind.Audio, "SFZ #include cycle detected at '$norm_rel'")
+                    }
+                    if depth >= SFZ_INCLUDE_MAX_DEPTH {
+                        fail err(ErrorKind.Audio, "SFZ #include nesting exceeds limit ($SFZ_INCLUDE_MAX_DEPTH) at '$norm_rel'")
+                    }
+                    let inc_path = sfz_join_root(root_dir, norm_rel)
+                    let inc_dir = sfz_rel_dir(norm_rel)
+                    let do_expand = strict || (std.sys.Fs.exists(inc_path) ?? false)
+                    if do_expand {
+                        stack.push(norm_rel.clone())
+                        sfz_expand_includes(
+                            root_dir, inc_dir, inc_path, depth + 1u64, strict, mut stack, mut rejected, mut missing,
+                            mut out
+                        )?
+                        let _ = try { stack.pop()? } catch { std.NotFound {} => fail err(ErrorKind.Audio, "SFZ #include stack underflow") }
+                    } else {
+                        missing.push(norm_rel.clone())
+                    }
+                } else {
+                    if strict {
+                        fail err(ErrorKind.Audio, "rejected unsafe SFZ #include path '$raw_target'")
+                    }
+                    rejected.push(raw_target.clone())
+                }
+                continue
+            }
+        }
+        out.push_str_range(text, line_start, line_end - line_start)
+        out.push_byte('\n')
+    }
+}
+
+priv fn load_sfz_bank_impl(path: str, strict: bool) -> LoadedSfz needs { std.sys.Fs } fails { Error } {
+    let (root_dir, root_name) = sfz_split_parent_and_name(path)
+    let stack: Vec<str> = []
+    if root_name.len() > 0u64 {
+        stack.push(move root_name)
+    }
+    let rejected: Vec<str> = []
+    let missing: Vec<str> = []
+    let expanded_bytes = std.bytes.Bytes.new()
+    sfz_expand_includes(root_dir, "", path, 0u64, strict, mut stack, mut rejected, mut missing, mut expanded_bytes)?
+    let expanded = std.text.from_utf8_lossy(expanded_bytes.view_of())
+    let def = audio.parse_sfz(expanded)
+    if def.rejected_paths > 0u64 {
+        if strict {
+            fail err(ErrorKind.Audio, "SFZ file '$path' contains ${def.rejected_paths} rejected sample path(s)")
+        }
+        for _ in 0..def.rejected_paths {
+            rejected.push("<rejected sample path>")
+        }
+    }
+    let samples: Vec<audio.Buffer> = Vec.with_capacity(def.sample_paths.len())
+    for i in 0..def.sample_paths.len() {
+        let rel = def.sample_paths[i]
+        let wav_path = sfz_join_root(root_dir, rel)
+        let decoded: Option<audio.Buffer> = try { .Some(read_wav(wav_path)?) } catch {
+            Error { .. } => {
+                if strict {
+                    fail err(ErrorKind.Audio, "failed to load SFZ sample '$rel' for '$path'")
+                }
+                .None
+            }
+        }
+        if decoded is .Some(buf) {
+            samples.push(move buf)
+        } else {
+            missing.push(rel.clone())
+            samples.push(audio.Buffer.silent(48000u32, 0u64))
+        }
+    }
+    LoadedSfz {
+        bank: audio.SfzBank.new(move def, move samples)
+        rejected_paths: move rejected
+        missing_paths: move missing
+    }
+}
+
+/// Loads an SFZ bank strictly: fails on missing/unreadable files, `#include` cycles, nesting
+/// deeper than 8, or any path-traversal `#include` / `sample=` target.
+pub fn load_sfz_bank(path: str) -> LoadedSfz needs { std.sys.Fs } fails { Error } {
+    load_sfz_bank_impl(path, true)?
+}
+
+/// Loads an SFZ bank leniently: still rejects `#include` cycles and nesting deeper than 8, while
+/// recording unsafe `#include` / `sample=` paths in `rejected_paths` and missing/unreadable WAVs
+/// in `missing_paths` (inserting empty silent buffers so `region.sample_id` indices stay aligned).
+pub fn load_sfz_bank_lenient(path: str) -> LoadedSfz needs { std.sys.Fs } fails { Error } {
+    load_sfz_bank_impl(path, false)?
+}
+
+priv fn sfz_loader_test_fails(path: str, strict: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = load_sfz_bank_impl(path, strict)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn sfz_utf8(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "sfz_loader: expands #include, skips commented #include, loads WAV, and renders audio" {
+    provide { std.sys.SystemFs } {
+        let root = "target/test-sfz-loader/basic"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.make_dir_all("$root/samples")?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+
+        write_wav_i16("$root/samples/a4.wav", synthesize_sine_stereo(44100u32, 0.25, 440.0, 0.6))?
+        std.sys.Fs.write("$root/sub/part.sfz", sfz_utf8("<region> key=69 pitch_keycenter=69 sample=samples/a4.wav\n"))?
+        let main_sfz =
+            "// #include \"does_not_exist.sfz\"
+#include \"sub/part.sfz\" // inline comment
+<region> key=70 pitch_keycenter=69 sample=samples/a4.wav
+"
+        std.sys.Fs.write("$root/main.sfz", sfz_utf8(main_sfz))?
+
+        let loaded = load_sfz_bank("$root/main.sfz")?
+        assert loaded.rejected_paths.len() == 0u64
+        assert loaded.missing_paths.len() == 0u64
+        assert loaded.bank.def.sample_paths.len() == 1u64
+        assert loaded.bank.def.regions.len() == 2u64
+        assert loaded.bank.samples[0].sample_rate == 44100u32
+
+        let player = audio.SfzPlayer.new(48000u32, 8u64, 42u64)
+        let started = player.note_on(loaded.bank, audio.SfzNote { key: 69u8, vel: 110u8 })
+        assert started == 1u64
+        let out = player.render_stereo(loaded.bank, 4800u64)
+        assert out.all_finite()
+        assert measure_rms_f64(out.samples.view_of(), 200, 4400) > 0.05
+    }
+}
+
+test "sfz_loader: rejects #include cycles, depth overflow, and path traversal" {
+    provide { std.sys.SystemFs } {
+        let root = "target/test-sfz-loader/security"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+
+        // Direct 2-file cycle (including nested dir) and self-include.
+        std.sys.Fs.write("$root/a.sfz", sfz_utf8("#include \"sub/x.sfz\"\n"))?
+        std.sys.Fs.write("$root/sub/x.sfz", sfz_utf8("#include \"y.sfz\"\n"))?
+        std.sys.Fs.write("$root/sub/y.sfz", sfz_utf8("#include \"x.sfz\"\n"))?
+        std.sys.Fs.write("$root/self.sfz", sfz_utf8("#include \"self.sfz\"\n"))?
+        assert sfz_loader_test_fails("$root/a.sfz", true)
+        assert sfz_loader_test_fails("$root/a.sfz", false)
+        assert sfz_loader_test_fails("$root/self.sfz", true)
+
+        // Nesting depth > 8.
+        for d in 0u64..10u64 {
+            let body = if d < 9u64 { "#include \"d${d + 1u64}.sfz\"\n" } else { "<region> key=60 sample=none.wav\n" }
+            std.sys.Fs.write("$root/d$d.sfz", sfz_utf8(body))?
+        }
+        assert sfz_loader_test_fails("$root/d0.sfz", true)
+        assert sfz_loader_test_fails("$root/d0.sfz", false)
+
+        // Traversal via .., absolute path, and ~.
+        std.sys.Fs.write(
+            "$root/trav.sfz",
+            sfz_utf8(
+                "#include \"../escape.sfz\"\n#include \"/etc/passwd\"\n#include \"~/secret.sfz\"\n<region> key=60 sample=../evil.wav\n"
+            )
+        )?
+        assert sfz_loader_test_fails("$root/trav.sfz", true)
+        let len_res = load_sfz_bank_lenient("$root/trav.sfz")?
+        assert len_res.rejected_paths.len() == 4u64
+        assert len_res.bank.def.regions.len() == 0u64
+    }
+}
+
+test "sfz_loader: lenient mode keeps region.sample_id aligned when a WAV is missing" {
+    provide { std.sys.SystemFs } {
+        let root = "target/test-sfz-loader/lenient"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+
+        write_wav_i16("$root/present.wav", synthesize_sine_stereo(48000u32, 0.2, 523.25, 0.5))?
+        let sfz = "<region> key=60 pitch_keycenter=60 sample=missing.wav\n<region> key=72 pitch_keycenter=72 sample=present.wav\n"
+        std.sys.Fs.write("$root/kit.sfz", sfz_utf8(sfz))?
+
+        assert sfz_loader_test_fails("$root/kit.sfz", true)
+        let loaded = load_sfz_bank_lenient("$root/kit.sfz")?
+        assert loaded.missing_paths.len() == 1u64
+        assert loaded.missing_paths[0] == "missing.wav"
+        assert loaded.bank.samples.len() == 2u64
+        assert loaded.bank.samples[0].frames() == 0u64
+        assert loaded.bank.samples[1].frames() > 0u64
+
+        let player = audio.SfzPlayer.new(48000u32, 4u64, 7u64)
+        let _ = player.note_on(loaded.bank, audio.SfzNote { key: 72u8, vel: 120u8 })
+        let out = player.render_stereo(loaded.bank, 4800u64)
+        assert measure_rms_f64(out.samples.view_of(), 200, 4400) > 0.05
+    }
+}

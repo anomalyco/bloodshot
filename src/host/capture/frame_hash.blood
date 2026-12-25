@@ -1,0 +1,499 @@
+/// WyHash 128-bit post-overlay static-frame deduplication: hashes a frame's GPU buffers and the
+/// post-pass state on its `Stage` with canonicalised floats, so identical frames re-emit the
+/// previous encode at their exact CFR PTS.
+namespace bloodshot
+
+// ── WyHash 128-bit post-overlay static-frame deduplication ──────────────────────────────────────
+
+pub const WY_S0: u64 = 0xa076_1d64_78bd_642fu64
+
+pub const WY_S1: u64 = 0xe703_7ed1_a0b4_28dbu64
+
+pub const WY_S2: u64 = 0x8ebc_6af0_9c88_c6e3u64
+
+pub const WY_S3: u64 = 0x5899_65cc_7537_4cc3u64
+
+/// 128-bit deterministic WyHash digest of an evaluated `FrameBuffers` + text byte table.
+@derive(Copy, Eq, Show)
+pub struct FrameHash {
+    pub lo: u64
+    pub hi: u64
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wymix(a: u64, b: u64) -> u64 {
+    let w = a.mul_wide(b)
+    w.lo ^ w.hi
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn f32_canon_bits(v: f32) -> u32 {
+    let b = v.to_bits()
+    if b == 0x8000_0000u32 { 0u32 } else { b }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_step(h: FrameHash, a: u64, b: u64) -> FrameHash {
+    FrameHash {
+        lo: wymix(a ^ WY_S1, b ^ h.lo)
+        hi: wymix(b ^ WY_S2, a ^ h.hi)
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_f32x4(h: FrameHash, v: simd<f32, 4>) -> FrameHash {
+    let a = std.simd.f32x4.to_array(v)
+    let w0 = pack_u32_pair(f32_canon_bits(a[0]), f32_canon_bits(a[1]))
+    let w1 = pack_u32_pair(f32_canon_bits(a[2]), f32_canon_bits(a[3]))
+    wy_step(h, w0, w1)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_f16x4(h: FrameHash, v: simd<f16, 4>) -> FrameHash {
+    let a = std.simd.f16x4.to_array(v)
+    let w0 = pack_u32_pair(f32_canon_bits(a[0].to_f32()), f32_canon_bits(a[1].to_f32()))
+    let w1 = pack_u32_pair(f32_canon_bits(a[2].to_f32()), f32_canon_bits(a[3].to_f32()))
+    wy_step(h, w0, w1)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_u32x4(h: FrameHash, v: simd<u32, 4>) -> FrameHash {
+    let a = std.simd.u32x4.to_array(v)
+    wy_step(h, pack_u32_pair(a[0], a[1]), pack_u32_pair(a[2], a[3]))
+}
+
+/// Folds `xs.len` and every canonicalised float in `xs` (including trailing 1..3 lanes) into `h`.
+@budget(max_heap_allocs: 0)
+priv fn wy_f32s(h0: FrameHash, xs: [f32]) -> FrameHash {
+    let h = wy_step(h0, xs.len, WY_S3)
+    let i: u64 = 0
+    while i + 3 < xs.len {
+        h = wy_step(
+            h, pack_u32_pair(f32_canon_bits(xs[i]), f32_canon_bits(xs[i + 1])),
+            pack_u32_pair(f32_canon_bits(xs[i + 2]), f32_canon_bits(xs[i + 3]))
+        )
+        i += 4
+    }
+    let rem = xs.len - i
+    if rem > 0 {
+        let a = f32_canon_bits(xs[i])
+        let b = if rem > 1 { f32_canon_bits(xs[i + 1]) } else { 0u32 }
+        let c = if rem > 2 { f32_canon_bits(xs[i + 2]) } else { 0u32 }
+        h = wy_step(h, pack_u32_pair(a, b), pack_u32_pair(c, rem.to_u32()))
+    }
+    h
+}
+
+/// Folds everything the Metal post-passes read off a `Stage` into `h`: the shader stamps as the
+/// GPU receives them, each pre-comp layer's effects, transform and ranges, the MacroLens pose, and
+/// the film grade with its grain seed. Two frames with one digest composite to one picture, so a
+/// held frame with a post-pass is rendered once. `params` is packing scratch
+/// (`PostScratch.shader_params`).
+pub fn hash_post_state(
+    h0: FrameHash,
+    shaders: [bloodshot.gpu.ShaderInst],
+    layers: [bloodshot.gpu.LayerInst],
+    lens: LensPose,
+    grade: bloodshot.gpu.CinemaGrade,
+    mut params: Vec<f32>,
+) -> FrameHash {
+    let h = wy_step(h0, shaders.len, layers.len)
+    params.clear()
+    // The draw list spans all passes; the reusable scratch fits one. Flush
+    // deterministically between complete stamps.
+    let capacity = bloodshot.gpu.SHADER_MAX_RECTS * bloodshot.gpu.SHADER_STRIDE
+    for i in 0..shaders.len {
+        let words = shaders[i].kind.rect_count() * bloodshot.gpu.SHADER_STRIDE
+        if params.len() + words > capacity {
+            h = wy_f32s(h, params.view_of())
+            params.clear()
+        }
+        shaders[i].pack_into(false, mut params)
+    }
+    h = wy_f32s(h, params.view_of())
+    for i in 0..layers.len {
+        let l = layers[i]
+        h = wy_f32s(h, l.xform.gpu_params(1.0, 1080.0))
+        if l.isolation != 0u32 {
+            h = wy_step(h, l.isolation.to_u64(), WY_S3)
+            h = wy_f32s(h, l.outer.gpu_params(1.0, 1080.0))
+        }
+        if l.adjustment is .Some(bg) {
+            h = wy_step(h, 0x41444a, WY_S2)
+            h = wy_f32s(h, [bg.r, bg.g, bg.b, bg.a])
+        }
+        if l.effects.count > 0 {
+            h = wy_step(h, l.effects.count, WY_S2)
+            h = wy_f32s(h, l.effects.packed())
+        }
+        h = wy_step(h, l.node_lo, l.node_hi)
+        h = wy_step(h, l.light_lo, l.light_hi)
+        h = wy_step(h, l.tri_lo, l.tri_hi)
+        h = wy_step(h, l.image_lo, l.image_hi)
+        h = wy_step(h, l.shader_lo, l.shader_hi)
+    }
+    h = wy_step(h, if lens.is_active() { 1 } else { 0 }, if grade.enabled() { 1 } else { 0 })
+    h = wy_f32s(h, lens.gpu_params(1080.0, false))
+    // Keep unsaturated resolved bokeh_px in the key: 1080p clamping at 96 still differs at <= 540p.
+    h = wy_f32s(h, [lens.resolved().bokeh_px])
+    // A neutral look keeps the original five float4s' fingerprint.
+    let stock = grade.gpu_params(1080.0)
+    let has_optical = stock[36] != 0.0
+    let has_film = false
+    for i in 24..36 { if stock[i] != 0.0 { has_film = true } }
+    let n = if has_optical { 42u64 } else if has_film { 36u64 } else if stock[20]==1.0 && stock[21]==0.0 && stock[22]==0.0 &&
+        stock[23]<0.0 { 20u64 } else { 24u64 }
+    h = wy_f32s(h,stock[0..n])
+    wy_step(h, grade.grain_seed.to_u64(), WY_S3)
+}
+
+/// Computes a fast deterministic 128-bit WyHash digest over `spec` dimensions/theme, every
+/// encoded `FrameBuffers` slice (`quads`, `tris`, `icons`, `runs`, `glyphs`, `strokes`, `images`),
+/// and the `text_bytes` UTF-8 table. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn hash_frame_buffers(spec: CanvasSpec, fb: ui.engine.FrameBuffers, text_bytes: [u8]) -> FrameHash {
+    let theme_tag: u64 = match spec.theme {
+        ui.tokens.Theme.Dark => 1u64
+        ui.tokens.Theme.Light => 2u64
+    }
+    let h = FrameHash {
+        lo: wymix(WY_S0, pack_u32_pair(spec.width_px.to_u64().to_u32(), spec.height_px.to_u64().to_u32()))
+        hi: wymix(WY_S3, (spec.scale.factor().to_u64() << 8) | theme_tag)
+    }
+    h = wy_step(h, fb.quads.len(), fb.tris.len())
+    h = wy_step(h, fb.icons.len(), fb.runs.len())
+    h = wy_step(h, fb.glyphs.len(), fb.strokes.len())
+    h = wy_step(h, fb.images.len(), text_bytes.len)
+
+    for i in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        h = wy_f32x4(h, q.rect)
+        h = wy_f32x4(h, q.clip)
+        h = wy_step(h, pack_u32_pair(q.kind, q.flags), WY_S0)
+        h = wy_f16x4(h, q.radii)
+        h = wy_f16x4(h, q.border)
+        h = wy_f16x4(h, q.fill)
+        h = wy_f16x4(h, q.second_ink)
+        h = wy_f16x4(h, q.shadow)
+    }
+
+    for i in 0..fb.tris.len() {
+        let t = fb.tris[i]
+        let ta = std.simd.f32x2.to_array(t.a)
+        let tb = std.simd.f32x2.to_array(t.b)
+        let tc = std.simd.f32x2.to_array(t.c)
+        h = wy_step(
+            h,
+            pack_u32_pair(f32_canon_bits(ta[0]), f32_canon_bits(ta[1])),
+            pack_u32_pair(f32_canon_bits(tb[0]), f32_canon_bits(tb[1])),
+        )
+        h = wy_step(
+            h,
+            pack_u32_pair(f32_canon_bits(tc[0]), f32_canon_bits(tc[1])),
+            WY_S1,
+        )
+        h = wy_f16x4(h, t.ink_a)
+        h = wy_f16x4(h, t.ink_b)
+        h = wy_f16x4(h, t.ink_c)
+        h = wy_u32x4(h, t.meta)
+    }
+
+    for i in 0..fb.icons.len() {
+        let ic = fb.icons[i]
+        h = wy_f32x4(h, ic.rect)
+        h = wy_f32x4(h, ic.clip)
+        let meta_lo: u32 = ic.size_milli.to_u32() | (ic.kind.to_u32() << 16) | (ic.weight.to_u32() << 24)
+        let rgba_u32: u32 = ic.rgba[0].to_u32()
+            | (ic.rgba[1].to_u32() << 8)
+            | (ic.rgba[2].to_u32() << 16)
+            | (ic.rgba[3].to_u32() << 24)
+        h = wy_step(h, pack_u32_pair(ic.byte_off, ic.byte_len), pack_u32_pair(meta_lo, rgba_u32))
+    }
+
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        h = wy_f32x4(h, r.rect)
+        h = wy_f32x4(h, r.clip)
+        let meta_lo: u32 = r.size_milli.to_u32() | (r.face.to_u32() << 16) | (r.align.to_u32() << 24)
+        let rgba_u32: u32 = r.rgba[0].to_u32()
+            | (r.rgba[1].to_u32() << 8)
+            | (r.rgba[2].to_u32() << 16)
+            | (r.rgba[3].to_u32() << 24)
+        h = wy_step(h, pack_u32_pair(r.byte_off, r.byte_len), pack_u32_pair(meta_lo, rgba_u32))
+        let sh = std.simd.f32x2.to_array(r.shift)
+        h = wy_step(
+            h,
+            pack_u32_pair(f32_canon_bits(sh[0]), f32_canon_bits(sh[1])),
+            pack_u32_pair(f32_canon_bits(r.loose), 0u32),
+        )
+    }
+
+    for i in 0..fb.glyphs.len() {
+        let g = fb.glyphs[i]
+        let p = std.simd.f32x2.to_array(g.pos)
+        let sz = std.simd.f16x2.to_array(g.size)
+        let up = std.simd.f16x2.to_array(g.uv_pos)
+        let us = std.simd.f16x2.to_array(g.uv_size)
+        h = wy_step(
+            h,
+            pack_u32_pair(f32_canon_bits(p[0]), f32_canon_bits(p[1])),
+            pack_u32_pair(f32_canon_bits(sz[0].to_f32()), f32_canon_bits(sz[1].to_f32())),
+        )
+        h = wy_step(
+            h,
+            pack_u32_pair(f32_canon_bits(up[0].to_f32()), f32_canon_bits(up[1].to_f32())),
+            pack_u32_pair(f32_canon_bits(us[0].to_f32()), f32_canon_bits(us[1].to_f32())),
+        )
+        h = wy_f16x4(h, g.color)
+        h = wy_step(h, g.clip_ix.to_u64(), WY_S2)
+    }
+
+    for i in 0..fb.strokes.len() {
+        let s = fb.strokes[i]
+        h = wy_f32x4(h, s.ctrl)
+        h = wy_f32x4(h, s.end_w)
+        h = wy_f16x4(h, s.arc)
+        h = wy_f16x4(h, s.ink)
+        h = wy_u32x4(h, s.meta)
+    }
+
+    for i in 0..fb.images.len() {
+        let im = fb.images[i]
+        h = wy_f32x4(h, im.rect)
+        h = wy_f32x4(h, im.clip)
+        h = wy_f32x4(h, im.uv)
+        h = wy_f16x4(h, im.tint)
+        h = wy_step(h, pack_u32_pair(im.image, im.flags), WY_S3)
+    }
+
+    h = wy_step(h, fb.clips.len(), WY_S3)
+    for i in 0..fb.clips.len() {
+        h = wy_f32x4(h, fb.clips[i].rect)
+        h = wy_f32x4(h, fb.clips[i].radii)
+    }
+
+    let nbytes = text_bytes.len
+    let bi: u64 = 0
+    while bi + 16 <= nbytes {
+        let w0: u64 = text_bytes[bi].to_u64()
+            | (text_bytes[bi + 1].to_u64() << 8)
+            | (text_bytes[bi + 2].to_u64() << 16)
+            | (text_bytes[bi + 3].to_u64() << 24)
+            | (text_bytes[bi + 4].to_u64() << 32)
+            | (text_bytes[bi + 5].to_u64() << 40)
+            | (text_bytes[bi + 6].to_u64() << 48)
+            | (text_bytes[bi + 7].to_u64() << 56)
+        let w1: u64 = text_bytes[bi + 8].to_u64()
+            | (text_bytes[bi + 9].to_u64() << 8)
+            | (text_bytes[bi + 10].to_u64() << 16)
+            | (text_bytes[bi + 11].to_u64() << 24)
+            | (text_bytes[bi + 12].to_u64() << 32)
+            | (text_bytes[bi + 13].to_u64() << 40)
+            | (text_bytes[bi + 14].to_u64() << 48)
+            | (text_bytes[bi + 15].to_u64() << 56)
+        h = wy_step(h, w0, w1)
+        bi += 16
+    }
+    if bi < nbytes {
+        let t0: u64 = 0
+        let t1: u64 = 0
+        let k: u64 = 0
+        while bi < nbytes {
+            let bv = text_bytes[bi].to_u64()
+            if k < 8 {
+                t0 = t0 | (bv << (k * 8))
+            } else {
+                t1 = t1 | (bv << ((k - 8) * 8))
+            }
+            bi += 1
+            k += 1
+        }
+        h = wy_step(h, t0, t1 ^ (k << 56))
+    }
+
+    wy_step(h, h.lo ^ WY_S0, h.hi ^ nbytes)
+}
+
+test "bloodshot.runner: WyHash static-frame dedup determinism, -0.0 canonicalization, and sensitivity" {
+    let spec = CanvasSpec.hd1080p60()
+    let fb_a = ui.engine.FrameBuffers.new()
+    let fb_b = ui.engine.FrameBuffers.new()
+    let bytes_a: Vec<u8> = ['H', 'i']
+    let bytes_b: Vec<u8> = ['H', 'i']
+
+    fb_a.quads.push(ui.engine.quad(
+        ui.Rect.new(0.0, 10.0, 100.0, 50.0), ui.Rect.zero(),
+        ui.engine.QUAD_RECT, 0u32, 4.0, 0.0,
+        ui.Color.from_rgb(0x112233u32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+    ))
+    fb_b.quads.push(ui.engine.quad(
+        ui.Rect.new(-0.0, 10.0, 100.0, 50.0), ui.Rect.zero(),
+        ui.engine.QUAD_RECT, 0u32, 4.0, 0.0,
+        ui.Color.from_rgb(0x112233u32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+    ))
+    let ha = hash_frame_buffers(spec, fb_a, bytes_a.view_of())
+    let hb = hash_frame_buffers(spec, fb_b, bytes_b.view_of())
+    assert ha == hb
+
+    // Changing one byte in text table must flip hash.
+    bytes_b[1] = 'o'
+    assert hash_frame_buffers(spec, fb_b, bytes_b.view_of()) != ha
+    bytes_b[1] = 'i'
+
+    // Changing sub-pixel quad position must flip hash.
+    fb_b.quads[0] = ui.engine.quad(
+        ui.Rect.new(0.01, 10.0, 100.0, 50.0), ui.Rect.zero(),
+        ui.engine.QUAD_RECT, 0u32, 4.0, 0.0,
+        ui.Color.from_rgb(0x112233u32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+    )
+    assert hash_frame_buffers(spec, fb_b, bytes_b.view_of()) != ha
+
+    // Changing theme must flip hash.
+    let spec_light = CanvasSpec { theme: ui.tokens.Theme.Light, ..spec }
+    assert hash_frame_buffers(spec_light, fb_a, bytes_a.view_of()) != ha
+}
+
+test "bloodshot.runner: hash_post_state is stable for a held post-pass frame and moves with every input a Metal pass reads" {
+    let h0 = FrameHash { lo: 11u64, hi: 29u64 }
+    let params: Vec<f32> = []
+    let grade = bloodshot.gpu.CinemaGrade.apple_dark()
+    let lens = LensPose.identity()
+    let cards = [bloodshot.gpu.ShaderInst {
+        rect: ui.Rect.new(40.0, 40.0, 300.0, 120.0),
+        kind: bloodshot.gpu.ShaderKind.Surface { surface: bloodshot.gpu.Surface.sculpted(18.0) },
+        time_s: 0.0,
+        alpha: 1.0
+    }]
+    let layers = [bloodshot.gpu.LayerInst {
+        xform: bloodshot.gpu.LayerTransform.about(190.0, 100.0), shader_lo: 0, shader_hi: 1, node_lo: 2, node_hi: 5,
+        ..bloodshot.gpu.LayerInst.zero()
+    }]
+    let held = hash_post_state(h0, cards, layers, lens, grade, mut params)
+    // A held frame hashes to one digest however often it is asked, on reused scratch.
+    assert hash_post_state(h0, cards, layers, lens, grade, mut params) == held
+    // A grade with the grain switched off is still part of the picture: it dedups like any other.
+    let still = bloodshot.gpu.CinemaGrade { grain: 0.0, ..grade }
+    assert still.enabled() && hash_post_state(
+        h0, cards, layers, lens, still, mut params
+    ) == hash_post_state(h0, cards, layers, lens, still, mut params)
+    assert hash_post_state(h0, cards, layers, lens, still, mut params) != held
+    // Every input a pass reads moves the digest.
+    assert hash_post_state(h0, cards, layers, lens, grade.with_grain_frame(7, 600), mut params) != held
+    assert hash_post_state(h0, cards, layers, lens, bloodshot.gpu.CinemaGrade { toe_lift: 0.02, ..grade }, mut params) != held
+    assert hash_post_state(h0, cards, layers, lens, bloodshot.gpu.CinemaGrade { exposure_ev: 0.5, ..grade }, mut params) != held
+    assert hash_post_state(h0, [bloodshot.gpu.ShaderInst { alpha: 0.5, ..cards[0].clone() }], layers, lens, grade, mut params) != held
+    // A surface reads no clock, so it holds still; a caustic bar's does not.
+    assert hash_post_state(h0, [bloodshot.gpu.ShaderInst { time_s: 0.25, ..cards[0].clone() }], layers, lens, grade, mut params) == held
+    let bars = [bloodshot.gpu.ShaderInst { kind: bloodshot.gpu.ShaderKind.bar(0.5, 1.0, 0.0, 0.0), ..cards[0].clone() }]
+    assert hash_post_state(h0, bars, layers, lens, grade, mut params) != hash_post_state(
+        h0, [bloodshot.gpu.ShaderInst { time_s: 0.25, ..bars[0].clone() }], layers, lens, grade, mut params
+    )
+    assert held.lo != 0 && held.hi != 0
+    assert hash_post_state(
+        h0,
+        cards,
+        [bloodshot.gpu.LayerInst { xform: layers[0].xform.faded(0.5), ..layers[0].clone() }],
+        lens,
+        grade,
+        mut params
+    ) != held
+    assert hash_post_state(
+        h0,
+        cards,
+        [bloodshot.gpu.LayerInst { xform: layers[0].xform.moved(0.25, 0.0), ..layers[0].clone() }],
+        lens,
+        grade,
+        mut params
+    ) != held
+    assert hash_post_state(h0, cards, [bloodshot.gpu.LayerInst { node_hi: 6, ..layers[0].clone() }], lens, grade, mut params) != held
+    assert hash_post_state(h0, cards, layers, LensPose { pitch_deg: -6.0, ..lens }, grade, mut params) != held
+    // Bokeh above the 1080p 96 px cap still stays distinct (e.g. 50 vs 70 px at 540p) and holds when unchanged.
+    let b100 = hash_post_state(h0, cards, layers, LensPose { pitch_deg: -6.0, bokeh_px: 100.0, ..lens }, grade, mut params)
+    let b140 = hash_post_state(h0, cards, layers, LensPose { pitch_deg: -6.0, bokeh_px: 140.0, ..lens }, grade, mut params)
+    assert b100 != b140
+    assert hash_post_state(h0, cards, layers, LensPose { pitch_deg: -6.0, bokeh_px: 100.0, ..lens }, grade, mut params) == b100
+    let no_shaders: [bloodshot.gpu.ShaderInst; 0] = []
+    let no_layers: [bloodshot.gpu.LayerInst; 0] = []
+    assert hash_post_state(h0, no_shaders, layers, lens, grade, mut params) != held
+    assert hash_post_state(h0, cards, no_layers, lens, grade, mut params) != held
+    assert hash_post_state(FrameHash { lo: 12u64, hi: 29u64 }, cards, layers, lens, grade, mut params) != held
+}
+
+priv fn fx_digest(effects: [bloodshot.gpu.LayerEffect]) -> FrameHash {
+    let l = bloodshot.gpu.LayerInst.zero()
+    for i in 0..effects.len { let _ = l.effects.push(effects[i]) }
+    let scratch: Vec<f32> = []
+    hash_post_state(FrameHash { lo: 11, hi: 29 }, [], [l], LensPose.identity(), bloodshot.gpu.CinemaGrade.none(), mut scratch)
+}
+
+test "bloodshot: frame dedup keys on effect order, length, radius and edge mode" {
+    let a = bloodshot.gpu.LayerEffect.gaussian_blur(18.125, .Clamp)
+    let inv = bloodshot.gpu.LayerEffect.invert()
+    let pair = [inv.clone(), a.clone()]
+    let held = fx_digest(pair)
+    assert fx_digest(pair) == held
+    assert fx_digest([a, inv.clone()]) != held
+    assert fx_digest([inv.clone()]) != held && fx_digest([]) != held
+    assert fx_digest([inv.clone(), bloodshot.gpu.LayerEffect.gaussian_blur(18.25, .Clamp)]) != held
+    assert fx_digest([inv, bloodshot.gpu.LayerEffect.gaussian_blur(18.125, .Transparent)]) != held
+}
+
+test "bloodshot.runner: wy_f32s folds length and trailing 1..3 lanes for weighted LayerEffect.mix and LensCards" {
+    let h0 = FrameHash { lo: 3u64, hi: 7u64 }
+    let empty: [f32; 0] = []
+    let z1: [f32; 1] = [0.0]
+    let z2: [f32; 2] = [0.0, 0.0]
+    let z3: [f32; 3] = [0.0, 0.0, 0.0]
+    let z4: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    assert wy_f32s(h0, empty) != wy_f32s(h0, z1)
+    assert wy_f32s(h0, z1) != wy_f32s(h0, z2)
+    assert wy_f32s(h0, z2) != wy_f32s(h0, z3)
+    assert wy_f32s(h0, z3) != wy_f32s(h0, z4)
+    // -0.0 canonicalizes on trailing lanes too.
+    assert wy_f32s(h0, [-0.0f32]) == wy_f32s(h0, z1)
+    assert wy_f32s(h0, [1.0f32, 2.0, -0.0]) == wy_f32s(h0, [1.0f32, 2.0, 0.0])
+    assert wy_f32s(h0, [1.0f32]) != wy_f32s(h0, [2.0f32])
+    assert wy_f32s(h0, [1.0f32, 2.0]) != wy_f32s(h0, [1.0f32, 3.0])
+    assert wy_f32s(h0, [1.0f32, 2.0, 3.0]) != wy_f32s(h0, [1.0f32, 2.0, 4.0])
+
+    // 1..3 weighted LayerEffects pack to 17, 34, 51 floats (remainders 1, 2, 3 mod 4).
+    let base = bloodshot.gpu.LayerEffect.invert()
+    let m_a = bloodshot.gpu.LayerEffect { mix: 0.25, ..base.clone() }
+    let m_b = bloodshot.gpu.LayerEffect { mix: 0.75, ..base.clone() }
+    assert fx_digest([m_a.clone()]) != fx_digest([m_b.clone()])
+    assert fx_digest([base.clone(), m_a.clone()]) != fx_digest([base.clone(), m_b.clone()])
+    assert fx_digest([base.clone(), base.clone(), m_a]) != fx_digest([base.clone(), base.clone(), m_b])
+
+    // 1..3 LensCards pack to 33, 62, 91 floats (remainders 1, 2, 3 mod 4); feather is the final lane.
+    let lens = CardLens {}
+    for count in 1..4u64 {
+        let ca = LensCards {}
+        let cb = LensCards {}
+        ca.begin(lens)
+        cb.begin(lens)
+        for k in 0..count {
+            let last = k + 1 == count
+            ca.pack(LensCard { source: 1u32, feather: if last { 2.0 } else { 0.0 } })
+            cb.pack(LensCard { source: 1u32, feather: if last { 8.0 } else { 0.0 } })
+        }
+        assert wy_f32s(h0, ca.params.view_of()) != wy_f32s(h0, cb.params.view_of())
+    }
+}
+
+test "bloodshot.runner: hash_frame_buffers folds ClipRect.radii" {
+    let spec = CanvasSpec.hd1080p60()
+    let fb_a = ui.engine.FrameBuffers.new()
+    let fb_b = ui.engine.FrameBuffers.new()
+    let r = ui.Rect.new(10.0, 20.0, 200.0, 100.0)
+    fb_a.clips.push(ui.engine.clip_rect_rounded(r, 0.0, 0.0, 0.0, 0.0))
+    fb_b.clips.push(ui.engine.clip_rect_rounded(r, -0.0, 0.0, 0.0, 0.0))
+    let ha = hash_frame_buffers(spec, fb_a, [])
+    assert ha == hash_frame_buffers(spec, fb_b, [])
+    fb_b.clips[0] = ui.engine.clip_rect_rounded(r, 12.0, 12.0, 12.0, 12.0)
+    assert hash_frame_buffers(spec, fb_b, []) != ha
+}

@@ -1,0 +1,429 @@
+/// Probe snapshot recording and per-frame geometric displacement measurement for adaptive
+/// motion-blur shutter sampling (`shutter.blood`).
+namespace bloodshot
+
+/// Exact maximum Euclidean displacement across all 4 corners of two axis-aligned rects.
+@inline @budget(max_heap_allocs: 0)
+pub fn rect_max_corner_disp(a: ui.Rect, b: ui.Rect) -> f32 {
+    let dxl = (b.x - a.x).abs()
+    let dxr = ((b.x + b.w) - (a.x + a.w)).abs()
+    let dyt = (b.y - a.y).abs()
+    let dyb = ((b.y + b.h) - (a.y + a.h)).abs()
+    let dx = if dxl > dxr { dxl } else { dxr }
+    let dy = if dyt > dyb { dyt } else { dyb }
+    if dx == 0.0 && dy == 0.0 { 0.0 } else { std.f32.sqrt(dx * dx + dy * dy) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn pt_disp(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx == 0.0 && dy == 0.0 { 0.0 } else { std.f32.sqrt(dx * dx + dy * dy) }
+}
+
+@derive(Copy)
+priv struct ProbeNode {
+    key: u64
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+@derive(Copy)
+priv struct ProbeQuad {
+    kind: u32
+    flags: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    visible: bool
+}
+
+@derive(Copy)
+priv struct ProbeRect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    visible: bool
+}
+
+@derive(Copy)
+priv struct ProbeTri {
+    ax: f32
+    ay: f32
+    bx: f32
+    by: f32
+    cx: f32
+    cy: f32
+    visible: bool
+}
+
+@derive(Copy)
+priv struct ProbeStroke {
+    x0: f32
+    y0: f32
+    xc: f32
+    yc: f32
+    x1: f32
+    y1: f32
+    s0: f32
+    s1: f32
+    visible: bool
+}
+
+/// Reusable snapshot buffers for one displacement probe tap (zero warm heap allocations).
+priv struct ProbeSnap {
+    nodes: Vec<ProbeNode>
+    quads: Vec<ProbeQuad>
+    runs: Vec<ProbeRect>
+    icons: Vec<ProbeRect>
+    images: Vec<ProbeRect>
+    tris: Vec<ProbeTri>
+    strokes: Vec<ProbeStroke>
+    stamps: Vec<ui.canvas.Pt>
+    uniforms: Vec<f32>
+}
+
+priv fn probe_snap_new() -> ProbeSnap {
+    ProbeSnap {
+        nodes: Vec.with_capacity(128)
+        quads: Vec.with_capacity(256)
+        runs: Vec.with_capacity(128)
+        icons: Vec.with_capacity(32)
+        images: Vec.with_capacity(16)
+        tris: Vec.with_capacity(64)
+        strokes: Vec.with_capacity(64)
+        stamps: Vec.with_capacity(128)
+        uniforms: Vec.with_capacity(64)
+    }
+}
+
+priv fn clear_probe_snap(mut s: ProbeSnap) {
+    s.nodes.clear()
+    s.quads.clear()
+    s.runs.clear()
+    s.icons.clear()
+    s.images.clear()
+    s.tris.clear()
+    s.strokes.clear()
+    s.stamps.clear()
+    s.uniforms.clear()
+}
+
+priv fn copy_probe_snap(src: ProbeSnap, mut dst: ProbeSnap) {
+    copy_vec_into(src.nodes, mut dst.nodes)
+    copy_vec_into(src.quads, mut dst.quads)
+    copy_vec_into(src.runs, mut dst.runs)
+    copy_vec_into(src.icons, mut dst.icons)
+    copy_vec_into(src.images, mut dst.images)
+    copy_vec_into(src.tris, mut dst.tris)
+    copy_vec_into(src.strokes, mut dst.strokes)
+    copy_vec_into(src.stamps, mut dst.stamps)
+    copy_vec_into(src.uniforms, mut dst.uniforms)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stamp_point(x: bloodshot.gpu.LayerTransform, a: f32, b: f32) -> ui.canvas.Pt {
+    let (u,v) = x.map_point(a,b)
+    ui.canvas.Pt.new(u,v)
+}
+
+/// The camera has already moved the rect. Follow its corners through the
+/// remaining layer transform, and follow the ink even on a stationary track.
+priv fn probe_stamps(stamps: [bloodshot.gpu.ShaderInst], layers: [bloodshot.gpu.LayerInst], mut out: ProbeSnap) {
+    for i in 0..stamps.len {
+        let stamp = stamps[i]
+        let x = match bloodshot.gpu.layer_of_shader(layers,i) {
+            .Some(k) => layers[k].xform
+            .None => bloodshot.gpu.LayerTransform.identity()
+        }
+        if !x.visible() || stamp.alpha*x.opacity < 0.004 { continue }
+        let r = stamp.rect
+        out.stamps.push(stamp_point(x,r.x,r.y))
+        out.stamps.push(stamp_point(x,r.right(),r.y))
+        out.stamps.push(stamp_point(x,r.x,r.bottom()))
+        out.stamps.push(stamp_point(x,r.right(),r.bottom()))
+        let middle = r.y+0.5*r.h
+        match stamp.kind {
+            .CausticBar { frac, sheet, wake, .. } => {
+                let track = ui.nonneg_f32(r.w-1.0)
+                let fill = std.num.max<f32>(0.006,ui.clamp01(frac))
+                let tip = std.num.min<f32>(track,std.num.max<f32>(3.0,fill*track))
+                out.stamps.push(stamp_point(x,r.x+tip,middle))
+                if sheet {
+                    let end = std.num.max<f32>(tip,ui.clamp01(wake)*track)
+                    out.stamps.push(stamp_point(x,r.x+end,middle))
+                }
+            }
+            .OpticalBeam { head, .. } => out.stamps.push(stamp_point(x,r.x+ui.clamp01(head)*r.w,middle))
+            .HatchSpan { reveal, .. } => out.stamps.push(stamp_point(x,r.x+ui.clamp01(reveal)*r.w,middle))
+            .InkWater { water } => out.stamps.push(stamp_point(x,r.x+water.drop_x*water.zoom,r.y+water.drop_y*water.zoom))
+            .CausticDrop | .Surface => ()
+            .Custom | .Field => {
+                // A shader can move its entire subject inside a fixed frame.
+                // Keep its clock and complete payload, without treating an
+                // arbitrary uniform as a pixel coordinate.
+                let ink = bloodshot.gpu.ShaderInst { rect:ui.Rect.zero(), alpha:1.0, ..stamp }
+                ink.pack_into(false,mut out.uniforms)
+            }
+        }
+    }
+}
+
+priv fn shader_changed(a: ProbeSnap, b: ProbeSnap) -> bool {
+    if a.stamps.len() != b.stamps.len() || a.uniforms.len() != b.uniforms.len() { return true }
+    for i in 0..a.uniforms.len() {
+        if a.uniforms[i] != b.uniforms[i] { return true }
+    }
+    false
+}
+
+/// Nodes inside a pre-comp layer (`layers`) are recorded where the GPU shows them, so a layer
+/// that whips across the frame raises the adaptive sample count like any other moving element.
+priv fn record_probe_snap(shown: ui.engine.Shown, fb: ui.engine.FrameBuffers, stage: Stage, mut out: ProbeSnap) {
+    clear_probe_snap(mut out)
+    probe_stamps(stage.shaders,stage.layers,mut out)
+    let nn = shown.presented.len()
+    for i in 0..nn {
+        let r = match bloodshot.gpu.layer_of_node(stage.layers, i) {
+            Option.Some(k) => stage.layers[k].xform.map_rect(shown.presented[i])
+            Option.None => shown.presented[i]
+        }
+        let a = shown.alpha[i]
+        if a > 0.01 && r.w > 0.001 && r.h > 0.001 {
+            out.nodes.push(ProbeNode { key: shown.id[i].bits, x: r.x, y: r.y, w: r.w, h: r.h })
+        }
+    }
+    for i in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        let qr = std.simd.f32x4.to_array(q.rect)
+        let fa = std.simd.f16x4.to_array(q.fill)[3].to_f32()
+        let ba = std.simd.f16x4.to_array(q.second_ink)[3].to_f32()
+        let sa = std.simd.f16x4.to_array(q.shadow)[3].to_f32()
+        let vis = qr[2] > 0.001 && qr[3] > 0.001 && (fa > 0.004 || ba > 0.004 || sa > 0.004)
+        out.quads.push(ProbeQuad {
+            kind: q.kind
+            flags: q.flags
+            x: qr[0]
+            y: qr[1]
+            w: qr[2]
+            h: qr[3]
+            visible: vis
+        })
+    }
+    for i in 0..fb.runs.len() {
+        let tr = fb.runs[i]
+        let rr = std.simd.f32x4.to_array(tr.rect)
+        let sh = std.simd.f32x2.to_array(tr.shift)
+        let vis = tr.rgba[3] > 2u8 && tr.byte_len > 0u32 && rr[2] > 0.001 && rr[3] > 0.001
+        out.runs.push(ProbeRect { x: rr[0] + sh[0], y: rr[1] + sh[1], w: rr[2], h: rr[3], visible: vis })
+    }
+    for i in 0..fb.icons.len() {
+        let ic = fb.icons[i]
+        let ir = std.simd.f32x4.to_array(ic.rect)
+        // A pre-warm slot is not drawn by this frame (its glyph is only uploaded).
+        let base_kind = ic.kind & 127u8
+        let vis = base_kind != ui.engine.ICON_PREWARM && ic.rgba[3] > 2u8 && ir[2] > 0.001 && ir[3] > 0.001
+        out.icons.push(ProbeRect { x: ir[0], y: ir[1], w: ir[2], h: ir[3], visible: vis })
+    }
+    for i in 0..fb.images.len() {
+        let im = fb.images[i]
+        let ir = std.simd.f32x4.to_array(im.rect)
+        let ta = std.simd.f16x4.to_array(im.tint)[3].to_f32()
+        // Slot 0 is an unbound image: nothing to compare across taps.
+        let vis = im.image != 0u32 && ta > 0.004 && ir[2] > 0.001 && ir[3] > 0.001
+        out.images.push(ProbeRect { x: ir[0], y: ir[1], w: ir[2], h: ir[3], visible: vis })
+    }
+    for i in 0..fb.tris.len() {
+        let t = fb.tris[i]
+        let a = std.simd.f32x2.to_array(t.a)
+        let b = std.simd.f32x2.to_array(t.b)
+        let c = std.simd.f32x2.to_array(t.c)
+        let ia = std.simd.f16x4.to_array(t.ink_a)[3].to_f32()
+        let ib = std.simd.f16x4.to_array(t.ink_b)[3].to_f32()
+        let ic_a = std.simd.f16x4.to_array(t.ink_c)[3].to_f32()
+        out.tris.push(ProbeTri {
+            ax: a[0], ay: a[1], bx: b[0], by: b[1], cx: c[0], cy: c[1],
+            visible: ia > 0.004 || ib > 0.004 || ic_a > 0.004,
+        })
+    }
+    for i in 0..fb.strokes.len() {
+        let s = fb.strokes[i]
+        let c = std.simd.f32x4.to_array(s.ctrl)
+        let e = std.simd.f32x4.to_array(s.end_w)
+        let arc = std.simd.f16x4.to_array(s.arc)
+        let sa = std.simd.f16x4.to_array(s.ink)[3].to_f32()
+        let s0 = arc[0].to_f32()
+        let s1 = arc[1].to_f32()
+        out.strokes.push(ProbeStroke {
+            x0: c[0], y0: c[1], xc: c[2], yc: c[3], x1: e[0], y1: e[1],
+            s0, s1,
+            visible: sa > 0.004 && s1 > s0 + 0.001,
+        })
+    }
+}
+
+@derive(Copy)
+priv struct ProbeKeyIdx { key: u64, idx: u64 }
+
+priv fn max_snap_disp_pt(a: ProbeSnap, b: ProbeSnap) -> f32 {
+    let best: f32 = 0.0
+
+    // Keyed slab nodes handle insertions/removals cleanly across a shutter window.
+    // Stay O(N) with zero allocation while indices line up; on the first mismatch of a larger
+    // snapshot, sort a (key, idx) index once so shifted trees stay O(N log N) and keep first-match.
+    let na = a.nodes.len()
+    let nb = b.nodes.len()
+    let index: Vec<ProbeKeyIdx> = []
+    let indexed = false
+    for i in 0..na {
+        let p = a.nodes[i]
+        let matched = false
+        let q = p
+        if i < nb && b.nodes[i].key == p.key {
+            q = b.nodes[i]
+            matched = true
+        } else if nb >= 16 {
+            if !indexed {
+                index.reserve(nb)
+                for j in 0..nb { index.push(ProbeKeyIdx { key: b.nodes[j].key, idx: j }) }
+                index.sort_unstable_by(|u: ProbeKeyIdx, v: ProbeKeyIdx| -> Ordering {
+                    if u.key < v.key { .Less }
+                    else if u.key > v.key { .Greater }
+                    else if u.idx < v.idx { .Less }
+                    else if u.idx > v.idx { .Greater }
+                    else { .Equal }
+                })
+                indexed = true
+            }
+            let lo: u64 = 0
+            let hi: u64 = nb
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if index[mid].key < p.key { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < nb && index[lo].key == p.key {
+                q = b.nodes[index[lo].idx]
+                matched = true
+            }
+        } else {
+            for j in 0..nb {
+                if b.nodes[j].key == p.key {
+                    q = b.nodes[j]
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            let d = rect_max_corner_disp(ui.Rect.new(p.x, p.y, p.w, p.h), ui.Rect.new(q.x, q.y, q.w, q.h))
+            if d > best { best = d }
+        }
+    }
+
+    // Index-matched GPU instances capture procedural overlays (capsules, dots, arcs, strikes).
+    if a.quads.len() == b.quads.len() {
+        for i in 0..a.quads.len() {
+            let p = a.quads[i]
+            let q = b.quads[i]
+            if p.visible && q.visible && p.kind == q.kind && p.flags == q.flags {
+                let d = rect_max_corner_disp(ui.Rect.new(p.x, p.y, p.w, p.h), ui.Rect.new(q.x, q.y, q.w, q.h))
+                if d > best { best = d }
+            }
+        }
+    }
+    if a.runs.len() == b.runs.len() {
+        for i in 0..a.runs.len() {
+            let p = a.runs[i]
+            let q = b.runs[i]
+            if p.visible && q.visible {
+                let d = rect_max_corner_disp(ui.Rect.new(p.x, p.y, p.w, p.h), ui.Rect.new(q.x, q.y, q.w, q.h))
+                if d > best { best = d }
+            }
+        }
+    }
+    if a.icons.len() == b.icons.len() {
+        for i in 0..a.icons.len() {
+            let p = a.icons[i]
+            let q = b.icons[i]
+            if p.visible && q.visible {
+                let d = rect_max_corner_disp(ui.Rect.new(p.x, p.y, p.w, p.h), ui.Rect.new(q.x, q.y, q.w, q.h))
+                if d > best { best = d }
+            }
+        }
+    }
+    if a.images.len() == b.images.len() {
+        for i in 0..a.images.len() {
+            let p = a.images[i]
+            let q = b.images[i]
+            if p.visible && q.visible {
+                let d = rect_max_corner_disp(ui.Rect.new(p.x, p.y, p.w, p.h), ui.Rect.new(q.x, q.y, q.w, q.h))
+                if d > best { best = d }
+            }
+        }
+    }
+    if a.stamps.len() == b.stamps.len() {
+        for i in 0..a.stamps.len() {
+            let p = a.stamps[i]
+            let q = b.stamps[i]
+            let d = pt_disp(p.x,p.y,q.x,q.y)
+            if d > best { best = d }
+        }
+    }
+    if a.tris.len() == b.tris.len() {
+        for i in 0..a.tris.len() {
+            let p = a.tris[i]
+            let q = b.tris[i]
+            if p.visible && q.visible {
+                let d0 = pt_disp(p.ax, p.ay, q.ax, q.ay)
+                let d1 = pt_disp(p.bx, p.by, q.bx, q.by)
+                let d2 = pt_disp(p.cx, p.cy, q.cx, q.cy)
+                if d0 > best { best = d0 }
+                if d1 > best { best = d1 }
+                if d2 > best { best = d2 }
+            }
+        }
+    }
+    if a.strokes.len() == b.strokes.len() {
+        for i in 0..a.strokes.len() {
+            let p = a.strokes[i]
+            let q = b.strokes[i]
+            if p.visible && q.visible {
+                let d0 = pt_disp(p.x0, p.y0, q.x0, q.y0)
+                let d1 = pt_disp(p.xc, p.yc, q.xc, q.yc)
+                let d2 = pt_disp(p.x1, p.y1, q.x1, q.y1)
+                let ds0 = (q.s0 - p.s0).abs()
+                let ds1 = (q.s1 - p.s1).abs()
+                if d0 > best { best = d0 }
+                if d1 > best { best = d1 }
+                if d2 > best { best = d2 }
+                if ds0 > best { best = ds0 }
+                if ds1 > best { best = ds1 }
+            }
+        }
+    }
+
+    best
+}
+
+test "bloodshot.shutter: max_snap_disp_pt indexed fallback matches linear scan with shifts and duplicates" {
+    let a = probe_snap_new()
+    let b = probe_snap_new()
+    b.nodes.push(ProbeNode { key: 9999u64, x: 0.0, y: 0.0, w: 10.0, h: 10.0 })
+    for i in 0u64..40u64 {
+        let k = if i == 10 || i == 25 { 42u64 } else { 100u64 + i }
+        a.nodes.push(ProbeNode { key: 100u64 + i, x: i.to_f32(), y: 0.0, w: 4.0, h: 4.0 })
+        b.nodes.push(ProbeNode { key: k, x: (i + if i == 25 { 100u64 } else { 3u64 }).to_f32(), y: 0.0, w: 4.0, h: 4.0 })
+    }
+    a.nodes.push(ProbeNode { key: 42u64, x: 10.0, y: 0.0, w: 4.0, h: 4.0 })
+    let got = max_snap_disp_pt(a, b)
+    // Duplicate key 42 must match the first occurrence at i=10 (x=13, disp=3), not i=25 (x=125).
+    assert got == 3.0
+    // Verify exact agreement on a missing key and an aligned key with larger move.
+    a.nodes.push(ProbeNode { key: 8888u64, x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
+    b.nodes[15] = ProbeNode { key: 114u64, x: 30.0, y: 0.0, w: 4.0, h: 4.0 }
+    assert max_snap_disp_pt(a, b) == 16.0
+}

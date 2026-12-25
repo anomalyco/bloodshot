@@ -1,0 +1,559 @@
+/// Pure-Blood performance compiler and occlusion-bench host runner (port of
+/// `scripts/performance/compiler.py` and `scripts/performance/occlusion_bench.py`'s driver).
+/// Stages output directories atomically beside the destination and removes them on failure.
+namespace bloodshot
+
+/// Summary returned by `perf_comp_bake` for assembling `library.json`.
+pub struct PerfCompBaked {
+    pub report_json: str
+    pub summary_json: str
+    pub beats: PerfBehavBeats
+    pub steps: u64
+    pub duration_s: f64
+}
+
+priv fn perf_comp_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn perf_comp_basename(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let start: u64 = 0u64
+    for i in 0..end {
+        if path.byte(i) == 47u8 { start = i + 1u64 }
+    }
+    path[start..end].clone()
+}
+
+priv fn perf_comp_stem(path: str) -> str {
+    let base = perf_comp_basename(path)
+    if base.len() <= 1u64 { return base }
+    let dot: u64 = 0u64
+    let found = false
+    for i in 1..base.len() {
+        if base.byte(i) == 46u8 { dot = i; found = true }
+    }
+    if found && dot + 1u64 < base.len() { base[0..dot].clone() } else { base }
+}
+
+priv fn perf_comp_parent_dir(path: str) -> str {
+    let p = std.path.parent(path) ?? ""
+    if p.len() == 0u64 { "." } else { p }
+}
+
+priv fn perf_comp_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn perf_comp_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn perf_comp_make_dir_all(path: str) needs { std.sys.Fs } fails { PerfError } {
+    if path.len() == 0u64 || path == "." { return }
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot create directory: $path" }
+    }
+}
+
+priv fn perf_comp_make_stage(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    perf_comp_make_dir_all(parent)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    for k in 0u64..1024u64 {
+        let cand = std.path.join(parent, "${prefix}${pid}-${nonce}-${k}")
+        let made = try { std.sys.Fs.create_dir_mode(cand, 448u32)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if made { return cand }
+    }
+    fail PerfError { detail: "cannot create staging directory in $parent" }
+}
+
+priv fn perf_comp_read_text(path: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot read $path" }
+        std.Malformed { .. } => fail PerfError { detail: "$path: not valid UTF-8" }
+    }
+}
+
+priv fn perf_comp_read_json_obj(path: str) -> std.json.Value needs { std.sys.Fs } fails { PerfError } {
+    let text = perf_comp_read_text(path)?
+    perf_json_decode_obj(text, path)?
+}
+
+priv fn perf_comp_write_text(path: str, text: str) needs { std.sys.Fs } fails { PerfError } {
+    try { std.sys.Fs.write_atomic(path, text)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot write $path" }
+    }
+}
+
+priv fn perf_comp_write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { PerfError } {
+    try { std.sys.Fs.write(path, data)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot write $path" }
+    }
+}
+
+/// Writes `text` exclusively to `path`, creating parent directories and failing if `path` exists.
+priv fn perf_comp_write_exclusive(path: str, text: str) needs { std.sys.Fs } fails { PerfError } {
+    if perf_comp_path_exists(path) {
+        fail PerfError { detail: "File exists: '$path'" }
+    }
+    let parent = perf_comp_parent_dir(path)
+    perf_comp_make_dir_all(parent)?
+    if perf_comp_path_exists(path) {
+        fail PerfError { detail: "File exists: '$path'" }
+    }
+    perf_comp_write_text(path, text)?
+}
+
+priv fn perf_comp_rename(src: str, dst: str) needs { std.sys.Fs } fails { PerfError } {
+    try { std.sys.Fs.rename(src, dst)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot publish $dst" }
+    }
+}
+
+/// Formats and writes a `motion1 N fps 22` interchange track (matches `compiler.py:_track`).
+priv fn perf_comp_write_track(
+    path: str, p: [PerfVec3], flags: [u32], fps: u64,
+) needs { std.sys.Fs } fails { PerfError } {
+    let n = flags.len()
+    if p.len() != n * PERF_RIG_JOINTS {
+        fail PerfError { detail: "track pose count does not match flags" }
+    }
+    let out: str = "motion1 $n $fps $PERF_RIG_JOINTS\n"
+    for i in 0..n {
+        out.push_u64(flags[i].to_u64())
+        let base = i * PERF_RIG_JOINTS
+        for j in 0..PERF_RIG_JOINTS {
+            let q = p[base + j]
+            if !pv3_finite(q) { fail PerfError { detail: "non-finite joint position in track" } }
+            out.push(" "); out.push(perf_write_fixed7(q.x))
+            out.push(" "); out.push(perf_write_fixed7(q.y))
+            out.push(" "); out.push(perf_write_fixed7(q.z))
+        }
+        out.push("\n")
+    }
+    perf_comp_write_text(path, out)?
+}
+
+priv fn perf_comp_spec_to_changes(spec: PerfStyleSpec) -> PerfStyleChanges {
+    PerfStyleChanges {
+        name: .Some(spec.name.clone()),
+        mass_kg: .Some(spec.mass_kg),
+        box_size: .Some(spec.box_size),
+        scale: .Some(spec.scale),
+        fatigue: .Some(spec.fatigue),
+        distance: .Some(spec.distance),
+        tempo: .Some(spec.tempo),
+        exaggeration: .Some(spec.exaggeration),
+        anticipation: .Some(spec.anticipation),
+    }
+}
+
+/// Produces `<name>.motion`, `<name>.glb`, and `<name>.json` into `folder` (matches `compiler.py:bake`).
+priv fn perf_comp_bake(
+    score: PerfBehavScore, spec_in: PerfStyleSpec, folder: str,
+) -> PerfCompBaked needs { std.sys.Fs } fails { PerfError } {
+    let spec = perf_style_specification(perf_comp_spec_to_changes(spec_in))?
+    let solved = perf_solve_spec(score, spec)?
+    let n = solved.frames
+    let flags: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let f: u32 = 0u32
+        if solved.contacts.left[i] { f = f | 1u32 }
+        if solved.contacts.right[i] { f = f | 2u32 }
+        if solved.contacts.grip[i] { f = f | 4u32 }
+        flags.push(f)
+    }
+    let dyn_spec = PerfDynSpec {
+        mass_kg: .Some(spec.mass_kg),
+        scale: .Some(spec.scale),
+        fatigue: spec.fatigue,
+    }
+    let dyn = try {
+        perf_dyn_analyze(
+            solved.poses.view_of(), solved.rots.view_of(), PERF_STYLE_FPS.to_f64(),
+            dyn_spec, solved.contacts.left.view_of(), solved.contacts.right.view_of(),
+            solved.contacts.grip.view_of(),
+        )?
+    } catch {
+        PerfError { detail } => fail PerfError { detail }
+        LinalgError { .. } => fail PerfError { detail: "dynamics linear algebra failed" }
+    }
+    let name = spec.name.clone()
+    if perf_comp_ascii_lower(name) == "library" {
+        fail PerfError { detail: "reserved clip name: library" }
+    }
+    let duration_s = dyn.summary.duration_s
+    let beats = solved.phrase.beats
+    let steps = solved.phrase.steps
+    let summary_json = perf_json_dyn_summary_encode(dyn.summary)
+    let report_json = perf_json_dyn_report_encode(
+        dyn, spec, beats, steps, flags.view_of(), solved.phrase.source.view_of(),
+    )
+    perf_comp_write_track(
+        std.path.join(folder, "$name.motion"), solved.poses.view_of(), flags.view_of(), PERF_STYLE_FPS,
+    )?
+    let glb = perf_skin_encode_glb(
+        solved.poses.view_of(), solved.rots.view_of(), PERF_STYLE_FPS, spec, solved.contacts,
+    )?
+    perf_comp_write_bytes(std.path.join(folder, "$name.glb"), glb)?
+    let rep_line: str = report_json.clone()
+    rep_line.push("\n")
+    perf_comp_write_text(std.path.join(folder, "$name.json"), rep_line)?
+    PerfCompBaked {
+        report_json: move report_json, summary_json: move summary_json,
+        beats, steps, duration_s,
+    }
+}
+
+priv fn perf_comp_library_stage(
+    score: PerfBehavScore, score_json_raw: str, specs: [PerfStyleSpec],
+    folder: str, out: str, viewer: bool, repo_root: str,
+) -> Vec<(str, f64)> needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let durations: Vec<(str, f64)> = Vec.with_capacity(specs.len())
+    let index: str = "{\"version\":1,\"fps\":$PERF_STYLE_FPS,\"joints\":"
+    perf_dj_str_list(mut index, PERF_RIG_NAMES)
+    index.push(",\"clips\":[")
+    for i in 0..specs.len() {
+        let baked = perf_comp_bake(score, specs[i], folder)?
+        if i > 0 { index.push(",") }
+        index.push("{\"spec\":")
+        index.push(perf_json_style_spec_encode(specs[i]))
+        index.push(",\"beats\":")
+        perf_json_push_beats(mut index, baked.beats)
+        index.push(",\"steps\":${baked.steps},\"summary\":")
+        index.push(baked.summary_json)
+        index.push("}")
+        durations.push((specs[i].name.clone(), baked.duration_s))
+    }
+    index.push("]}\n")
+    perf_comp_write_text(std.path.join(folder, "library.json"), index)?
+    let src_text: str = score_json_raw.clone()
+    if !src_text.ends_with("\n") { src_text.push("\n") }
+    perf_comp_write_text(std.path.join(folder, "source.score.json"), src_text)?
+    if viewer {
+        let bundle = std.path.join(repo_root, "scripts/performance/bundle.mjs")
+        let cmd = std.sys.command("node")
+        cmd.args = [bundle, folder.clone()]
+        let ran = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => fail PerfError { detail: "failed to run node for viewer bundle" }
+        }
+        if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+            let msg = ran.stderr.trim()
+            fail PerfError { detail: "viewer bundle failed: $msg" }
+        }
+    }
+    if perf_comp_path_exists(out) {
+        fail PerfError { detail: "choose a new folder: $out" }
+    }
+    perf_comp_rename(folder, out)?
+    durations
+}
+
+/// Compiles one or more style specs into a new atomically published library folder
+/// (matches `compiler.py:library`). Returns `(clip_name, duration_s)` pairs.
+priv fn perf_comp_library(
+    score: PerfBehavScore, score_json_raw: str, specs: [PerfStyleSpec],
+    out: str, viewer: bool, repo_root: str,
+) -> Vec<(str, f64)> needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    if perf_comp_path_exists(out) {
+        fail PerfError { detail: "choose a new folder: $out" }
+    }
+    let parent = perf_comp_parent_dir(out)
+    let folder = perf_comp_make_stage(parent, ".performance-")?
+    try {
+        perf_comp_library_stage(score, score_json_raw, specs, folder, out, viewer, repo_root)?
+    } catch {
+        PerfError { detail } => {
+            perf_comp_remove_tree_quiet(folder)
+            fail PerfError { detail }
+        }
+    }
+}
+
+priv fn perf_comp_clone_runs(runs: [PerfRun]) -> Vec<PerfRun> {
+    let out: Vec<PerfRun> = Vec.with_capacity(runs.len())
+    for i in 0..runs.len() { out.push(runs[i]) }
+    out
+}
+
+priv fn perf_comp_phys_support(sup: PerfDirectSupportReport) -> PerfPhysSupport {
+    let ps = perf_phys_support_empty()
+    ps.left = perf_comp_clone_runs(sup.ground.intervals.left.view_of())
+    ps.right = perf_comp_clone_runs(sup.ground.intervals.right.view_of())
+    if sup.ground.toe_pads is .Some(tp) {
+        ps.left_toe_pad = perf_comp_clone_runs(tp.left.view_of())
+        ps.right_toe_pad = perf_comp_clone_runs(tp.right.view_of())
+    }
+    if sup.patches is .Some(list) {
+        for i in 0..list.len() {
+            let slot = list[i].slot
+            let iv = perf_comp_clone_runs(list[i].intervals.view_of())
+            if slot == 0u64 { ps.left_palm = move iv }
+            else if slot == 1u64 { ps.left_knee = move iv }
+            else if slot == 2u64 { ps.left_toe = move iv }
+            else if slot == 3u64 { ps.left_heel = move iv }
+            else if slot == 4u64 { ps.right_palm = move iv }
+            else if slot == 5u64 { ps.right_knee = move iv }
+            else if slot == 6u64 { ps.right_toe = move iv }
+            else if slot == 7u64 { ps.right_heel = move iv }
+        }
+    }
+    ps
+}
+
+priv fn perf_comp_mocap_contacts(
+    n: u64, support: Option<PerfDirectSupportReport>,
+) -> (Vec<u32>, PerfSkinContacts) {
+    let flags: Vec<u32> = Vec.filled(n, 0u32)
+    let contacts = perf_skin_contacts_empty()
+    if support is .Some(sup) {
+        let left: Vec<bool> = Vec.filled(n, false)
+        for k in 0..sup.ground.intervals.left.len() {
+            let r = sup.ground.intervals.left[k]
+            let stop = if r.stop < n { r.stop } else { n }
+            for i in r.start..stop { flags[i] = flags[i] | 1u32; left[i] = true }
+        }
+        contacts.left = move left
+        contacts.has_left = true
+
+        let right: Vec<bool> = Vec.filled(n, false)
+        for k in 0..sup.ground.intervals.right.len() {
+            let r = sup.ground.intervals.right[k]
+            let stop = if r.stop < n { r.stop } else { n }
+            for i in r.start..stop { flags[i] = flags[i] | 2u32; right[i] = true }
+        }
+        contacts.right = move right
+        contacts.has_right = true
+
+        if sup.ground.toe_pads is .Some(tp) {
+            if tp.left.len() > 0u64 {
+                let pad: Vec<bool> = Vec.filled(n, false)
+                for k in 0..tp.left.len() {
+                    let r = tp.left[k]
+                    let stop = if r.stop < n { r.stop } else { n }
+                    for i in r.start..stop { pad[i] = true }
+                }
+                contacts.left_pad = move pad
+                contacts.has_left_pad = true
+            }
+            if tp.right.len() > 0u64 {
+                let pad: Vec<bool> = Vec.filled(n, false)
+                for k in 0..tp.right.len() {
+                    let r = tp.right[k]
+                    let stop = if r.stop < n { r.stop } else { n }
+                    for i in r.start..stop { pad[i] = true }
+                }
+                contacts.right_pad = move pad
+                contacts.has_right_pad = true
+            }
+        }
+    }
+    (flags, contacts)
+}
+
+priv fn perf_comp_mocap_stage(
+    folder: str, out: str, p: [PerfVec3], g: [PerfMat3], fps: u64,
+    flags: [u32], contacts: PerfSkinContacts, mannequin: Option<PerfMannInput>,
+    digits: Option<Vec<PerfVec3>>, target: Option<PerfRetShape>, fit_json: str,
+) needs { std.sys.Fs } fails { PerfError } {
+    let bvh_text = if target is .Some(sh) {
+        perf_bvh_format_motion(p, g, fps.to_f64(), .Some(sh.offset.view_of()))?
+    } else {
+        perf_bvh_format_motion(p, g, fps.to_f64(), .None)?
+    }
+    let glb = try {
+        perf_skin_encode_capture(p, g, fps, contacts, mannequin, digits, target)?
+    } catch {
+        PerfError { detail } => fail PerfError { detail }
+        LinalgError { .. } => fail PerfError { detail: "capture GLB linear algebra failed" }
+    }
+    perf_comp_write_bytes(std.path.join(folder, "capture.glb"), glb)?
+    perf_comp_write_text(std.path.join(folder, "capture.bvh"), bvh_text)?
+    perf_comp_write_track(std.path.join(folder, "capture.motion"), p, flags, fps)?
+    let fit_line: str = fit_json.clone()
+    fit_line.push("\n")
+    perf_comp_write_text(std.path.join(folder, "fit.json"), fit_line)?
+    if perf_comp_path_exists(out) {
+        fail PerfError { detail: "choose a new folder: $out" }
+    }
+    perf_comp_rename(folder, out)?
+}
+
+/// Reconstructs one pose per capture sample and publishes `capture.{glb,bvh,motion}` + `fit.json`
+/// into a new folder `out` (matches `compiler.py:mocap`). Returns a compact JSON object with
+/// `fps`, `frames`, `visible_count`, and `detector_residual_px`.
+priv fn perf_comp_mocap(
+    take: PerfDirectTake, out: str, opts_in: PerfDirectOptions,
+    proportions: Option<str>, physics: bool, mannequin: Option<PerfMannInput>,
+) -> str needs { std.sys.Fs } fails { PerfError } {
+    if perf_comp_path_exists(out) {
+        fail PerfError { detail: "choose a new folder: $out" }
+    }
+    let is_observed = match proportions { .Some(s) => s == "observed", .None => false }
+    let opts = opts_in.clone()
+    opts.observed = is_observed
+    let fps = take.fps
+    let rec = try { perf_direct_reconstruct(take, opts)? } catch {
+        PerfError { detail } => fail PerfError { detail }
+        LinalgError { .. } => fail PerfError { detail: "reconstruction linear algebra failed" }
+    }
+    let p = move rec.p
+    let g = move rec.g
+    let report = move rec.report
+    let target: Option<PerfRetShape> = .None
+    if proportions is .Some(prop) {
+        if prop == "observed" {
+            let .Some(ob) = report.observed else {
+                fail PerfError { detail: "observed proportions missing from reconstruction" }
+            }
+            let (rest, offset) = perf_meas_bind(ob.length_ratios.view_of())?
+            target = .Some(PerfRetShape { rest: move rest, offset: move offset })
+        } else {
+            let shape = if prop == "from-fbx" {
+                let .Some(mann_in) = mannequin else {
+                    fail PerfError { detail: "--proportions from-fbx needs --mannequin" }
+                }
+                perf_ret_shape(perf_ext_from_fbx(mann_in)?)?
+            } else if prop == "tall" || prop == "compact" || prop == "stylized" {
+                perf_ret_shape_preset(prop)?
+            } else {
+                let text = perf_comp_read_text(prop)?
+                perf_ret_shape_json(text)?
+            }
+            let ret_rep = perf_ret_report(report.fps.to_f64())
+            if report.support is .Some(sup) {
+                if sup.patches is .Some(list) {
+                    for i in 0..list.len() {
+                        if list[i].slot == 0u64 {
+                            ret_rep.left_palm = perf_comp_clone_runs(list[i].intervals.view_of())
+                        } else if list[i].slot == 4u64 {
+                            ret_rep.right_palm = perf_comp_clone_runs(list[i].intervals.view_of())
+                        }
+                    }
+                }
+            }
+            let tr = perf_ret_transfer(p.view_of(), g.view_of(), mut ret_rep, shape.offset.view_of())?
+            p = move tr.out
+            g = move tr.rot
+            report.target = .Some(move ret_rep.target)
+            target = .Some(move shape)
+        }
+    }
+    if physics {
+        let leg_scale = match report.target { .Some(tg) => tg.leg_scale, .None => 1.0 }
+        let phys_sup: Option<PerfPhysSupport> = match report.support {
+            .Some(sup) => .Some(perf_comp_phys_support(sup))
+            .None => .None
+        }
+        let phys_rep = PerfPhysReport {
+            fps: report.fps.to_f64(), leg_scale, support: move phys_sup,
+        }
+        let phys_res = try { perf_phys_analyze(p.view_of(), g.view_of(), phys_rep)? } catch {
+            PerfError { detail } => fail PerfError { detail }
+            LinalgError { .. } => fail PerfError { detail: "physics linear algebra failed" }
+        }
+        report.physics = .Some(move phys_res)
+    }
+    let n = p.len() / PERF_RIG_JOINTS
+    let (flags, contacts) = perf_comp_mocap_contacts(n, report.support)
+    let digits: Option<Vec<PerfVec3>> = if (mannequin is .Some(_)) && (report.hands is .Some(h)) {
+        .Some(h.rotvec.clone())
+    } else {
+        .None
+    }
+    let fit_json = perf_direct_report_json(report)
+    let parent = perf_comp_parent_dir(out)
+    let folder = perf_comp_make_stage(parent, ".mocap-")?
+    try {
+        perf_comp_mocap_stage(
+            folder, out, p.view_of(), g.view_of(), fps, flags.view_of(),
+            contacts, mannequin, digits, target, fit_json,
+        )?
+    } catch {
+        PerfError { detail } => {
+            perf_comp_remove_tree_quiet(folder)
+            fail PerfError { detail }
+        }
+    }
+    let reply: str =
+        "{\"fps\":${report.fps},\"frames\":${report.frames},\"visible_count\":${report.visible_count},\"detector_residual_px\":"
+    perf_dj_residual(mut reply, report.detector_residual_px)
+    reply.push("}")
+    reply
+}
+
+priv fn perf_comp_occ_fixed(folder: str, length: u64) -> Vec<PerfOccCase>
+    needs { std.sys.Fs } fails { PerfError } {
+    let out: Vec<PerfOccCase> = Vec.with_capacity(PERF_OCC_SCHEDULE.len())
+    for i in 0..PERF_OCC_SCHEDULE.len() {
+        let (name, group, side, start) = PERF_OCC_SCHEDULE[i]
+        let path = std.path.join(folder, "$name.json")
+        let val = perf_comp_read_json_obj(path)?
+        let take = perf_direct_take_from_json(val)?
+        if take.fps != 25u64 {
+            fail PerfError { detail: "the frozen schedule expects 25 Hz takes" }
+        }
+        out.push(PerfOccCase {
+            name: name.clone(), take: move take, group: group.clone(), side, start, length,
+        })
+    }
+    out
+}
+
+priv fn perf_comp_occ_additional(paths: [str], seconds: f64) -> Vec<PerfOccCase>
+    needs { std.sys.Fs } fails { PerfError } {
+    let out: Vec<PerfOccCase> = []
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        let val = perf_comp_read_json_obj(path)?
+        let has_null = perf_json_has_null_frame(val)
+        if has_null { continue }
+        let take = perf_direct_take_from_json(val)?
+        let stem = perf_comp_stem(path)
+        let batch = perf_occ_additional_for_take(stem, take, has_null, seconds)
+        for k in 0..batch.len() { out.push(batch[k].clone()) }
+    }
+    out
+}
+
+/// Runs the frozen 4/8/20-frame occlusion benchmark plus optional 0.24 s / 0.64 s additional takes
+/// (matches `scripts/performance/occlusion_bench.py:__main__`).
+priv fn perf_comp_occlusion_bench(folder: str, additional: [str]) -> str
+    needs { std.sys.Fs } fails { PerfError } {
+    let lengths: [u64; 3] = [4u64, 8u64, 20u64]
+    let out: str = "{"
+    for i in 0u64..3u64 {
+        let n = lengths[i]
+        let cases = perf_comp_occ_fixed(folder, n)?
+        let ev = try { perf_occ_evaluate(cases.view_of())? } catch {
+            PerfError { detail } => fail PerfError { detail }
+            LinalgError { .. } => fail PerfError { detail: "occlusion benchmark linear algebra failed" }
+        }
+        if i > 0u64 { out.push(",") }
+        out.push("\"$n\":")
+        out.push(perf_occ_eval_json(ev))
+    }
+    if additional.len() > 0u64 {
+        let secs: [f64; 2] = [0.24, 0.64]
+        let labels: [str; 2] = ["0.24s", "0.64s"]
+        for i in 0u64..2u64 {
+            let cases = perf_comp_occ_additional(additional, secs[i])?
+            let ev = try { perf_occ_evaluate(cases.view_of())? } catch {
+                PerfError { detail } => fail PerfError { detail }
+                LinalgError { .. } => fail PerfError { detail: "occlusion benchmark linear algebra failed" }
+            }
+            out.push(",\"${labels[i]}\":")
+            out.push(perf_occ_eval_json(ev))
+        }
+    }
+    out.push("}")
+    out
+}

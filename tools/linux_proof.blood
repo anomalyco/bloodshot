@@ -1,0 +1,360 @@
+/// Linux renderer integration check: signed HALF EXR overlay and shuffled camera seeks.
+namespace tools.linux_proof
+
+priv const W: u64 = 320
+priv const H: u64 = 180
+priv const BGRA_LIMIT: u64 = 256 * 1024 * 1024
+
+/// Why the integration check failed.
+priv struct Refused { detail: str }
+
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+@derive(std.Json)
+priv struct Media {
+    cam: str
+    plate: str
+}
+
+// ── Half-float and OpenEXR ─────────────────────────────────────────────────────────────────────
+
+/// Decodes IEEE-754 binary16 bits to `f32` (`std.f16.from_bits` was added in Blood 0.0.18).
+priv fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits.to_u32() & 0x8000) << 16
+    let exp = (bits >> 10) & 0x1F
+    let frac = (bits & 0x03FF).to_u32()
+    if exp == 0 {
+        if frac == 0 { return std.f32.from_bits(sign) }
+        let e: u32 = 127 - 14
+        let m = frac
+        while (m & 0x0400) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        return std.f32.from_bits(sign | (e << 23) | ((m & 0x03FF) << 13))
+    }
+    if exp == 0x1F {
+        let payload = if frac == 0 { 0u32 } else { (frac << 13) | 0x0040_0000 }
+        return std.f32.from_bits(sign | 0x7F80_0000 | payload)
+    }
+    std.f32.from_bits(sign | ((exp.to_u32() + 112) << 23) | (frac << 13))
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, name: str, kind: str, data: [u8]) {
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_str(kind)
+    out.push_byte(0)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+/// Uncompressed linear Rec.709 ABGR HALF OpenEXR header matching `linear_scopes._header`.
+priv fn exr_header(width: u64, height: u64) -> std.bytes.Bytes {
+    let channels = std.bytes.Bytes.new()
+    for ch in [65u8, 66, 71, 82] {
+        channels.push_byte(ch)
+        channels.push_byte(0)
+        channels.push_u32_le(1)
+        channels.push_u32_le(0)
+        channels.push_u32_le(1)
+        channels.push_u32_le(1)
+    }
+    channels.push_byte(0)
+
+    let bounds = std.bytes.Bytes.new()
+    bounds.push_u32_le(0)
+    bounds.push_u32_le(0)
+    bounds.push_u32_le((width - 1).to_u32())
+    bounds.push_u32_le((height - 1).to_u32())
+
+    let one = std.bytes.Bytes.new()
+    one.push_u32_le(1.0f32.to_bits())
+
+    let primaries = std.bytes.Bytes.new()
+    let coords: [f32; 8] = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290]
+    for v in coords { primaries.push_u32_le(v.to_bits()) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(20000630)
+    out.push_u32_le(2)
+    push_attr(mut out, "channels", "chlist", channels.view_of())
+    push_attr(mut out, "compression", "compression", [0])
+    push_attr(mut out, "dataWindow", "box2i", bounds.view_of())
+    push_attr(mut out, "displayWindow", "box2i", bounds.view_of())
+    push_attr(mut out, "lineOrder", "lineOrder", [0])
+    push_attr(mut out, "pixelAspectRatio", "float", one.view_of())
+    push_attr(mut out, "screenWindowCenter", "v2f", [0u8; 8])
+    push_attr(mut out, "screenWindowWidth", "float", one.view_of())
+    push_attr(mut out, "chromaticities", "chromaticities", primaries.view_of())
+    push_attr(mut out, "colorInteropID", "string", b"lin_rec709_scene")
+    out.push_byte(0)
+    out
+}
+
+/// Builds a uniform ABGR HALF EXR plate whose signed blue (-2) and HDR red (2) must survive OVER.
+priv fn build_plate_exr(width: u64, height: u64) -> std.bytes.Bytes {
+    let header = exr_header(width, height)
+    let row = std.bytes.Bytes.with_capacity(width * 8)
+    // Exact binary16 encodings for 0.5, -2.0, 0.25, 2.0 (ABGR).
+    for bits in [0x3800u16, 0xC000, 0x3400, 0x4000] {
+        for _ in 0..width { row.push_u16_le(bits) }
+    }
+    let start = header.len() + height * 8
+    let stride = 8 + row.len()
+    let out = std.bytes.Bytes.with_capacity(start + height * stride)
+    out.push_bytes(header.view_of())
+    for y in 0..height { out.push_u64_le(start + y * stride) }
+    for y in 0..height {
+        out.push_u32_le(y.to_u32())
+        out.push_u32_le(row.len().to_u32())
+        out.push_bytes(row.view_of())
+    }
+    out
+}
+
+// ── Parsing and processes ──────────────────────────────────────────────────────────────────────
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_lower_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') }
+
+/// Extracts `frame-sha256 <digits> <64-hex>` pairs from stderr, keeping the last hash per frame.
+priv fn parse_frame_hashes(stderr: str) -> Map<str, str> {
+    let hashes: Map<str, str> = Map.new()
+    let bytes = std.bytes.of_str(stderr)
+    let tag = b"frame-sha256 "
+    let i: u64 = 0
+    while i + tag.len() < bytes.len() {
+        if !std.slice.eq(bytes[i..i + tag.len()], tag) {
+            i += 1
+            continue
+        }
+        let num_start = i + tag.len()
+        let j = num_start
+        while j < bytes.len() && is_digit(bytes[j]) { j += 1 }
+        if j == num_start || j + 1 + 64 > bytes.len() || bytes[j] != ' ' {
+            i = num_start
+            continue
+        }
+        let hex_start = j + 1
+        let ok = for k in 0..64u64 {
+            if !is_lower_hex(bytes[hex_start + k]) {
+                break false
+            }
+        } else { true }
+        if !ok {
+            i = num_start
+            continue
+        }
+        hashes.insert(stderr[num_start..j].clone(), stderr[hex_start..hex_start + 64].clone())
+        i = hex_start + 64
+    }
+    hashes
+}
+
+priv fn pad10(n: u64) -> str {
+    let s = "$n"
+    "${"0".repeat(std.u64.saturating_sub(10, s.len()))}$s"
+}
+
+priv fn run_cmd(program: str, args: [str]) needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let ran = std.sys.Process.run_status(cmd)?
+    match ran.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0 { fail refused("$program exited with status $code") }
+        }
+        std.sys.Exit.Signal { number } => fail refused("$program terminated by signal $number")
+        std.sys.Exit.Unknown => fail refused("$program exited abnormally")
+    }
+}
+
+priv fn write_edit_json(path: str, movie_name: str, w: u64, h: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wr = std.json.Writer.new()
+    wr.begin_object()
+    wr.field_u64("version", 1)
+    wr.key("size")
+    wr.begin_array()
+    wr.u64(w)
+    wr.u64(h)
+    wr.end_array()
+    wr.field_str("rate", "24")
+    wr.field("media", Media { cam: movie_name.clone(), plate: "plate.exr" })
+    wr.key("clips")
+    wr.begin_array()
+    let tracks: [str; 2] = ["cam", "plate"]
+    for t in 0..2u64 {
+        let name = tracks[t]
+        wr.begin_object()
+        wr.field_str("id", name)
+        wr.field_str("src", name)
+        wr.field_u64("at", 0)
+        wr.field_u64("in", 0)
+        wr.field_u64("duration", 7)
+        wr.field_u64("track", t)
+        wr.field_bool("audio", false)
+        wr.end_object()
+    }
+    wr.end_array()
+    wr.end_object()
+    let text = wr.finish()
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+// ── Checks ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn check_title(motion: str, root: str) needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let film = "proto_bumper_minimal"
+    let cmd = std.sys.command(motion)
+    cmd.args = ["render", film.clone(), "$root/title.mp4", "--from", "f12", "--to", "f21", "--frame-hashes"]
+    cmd.stdout = .Inherit
+    cmd.stderr = .Capture
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status != (std.sys.Exit.Code { code: 0 }) {
+        let detail = ran.stderr.trim()
+        fail refused(if detail.len() > 0 { detail } else { "$motion render failed" })
+    }
+    let hashes = parse_frame_hashes(ran.stderr)
+    let unique: Vec<str> = []
+    hashes.for_each(|_, v| {
+        if !unique.contains(v) { unique.push(v.clone()) }
+    })
+    if unique.len() != 9 { fail refused(ran.stderr) }
+    for n in [20u64, 12, 18] {
+        let path = "$root/title-$n.png"
+        run_cmd(motion, ["frame", film.clone(), "f$n", path.clone()])?
+        let ff = std.sys.command("ffmpeg")
+        ff.args = ["-v", "error", "-i", path, "-pix_fmt", "bgra", "-f", "rawvideo", "-"]
+        let out = std.sys.run_bytes(ff, BGRA_LIMIT)?
+        if out.truncated { fail refused("ffmpeg output exceeded limit for frame $n") }
+        if out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail refused("ffmpeg decode failed for frame $n: ${std.text.from_utf8_lossy(out.stderr).trim()}")
+        }
+        let got = std.enc.hex_32(std.crypto.sha256(out.stdout))
+        let .Some(want) = hashes.get_view("$n") else { fail refused("missing frame-sha256 for frame $n") }
+        if got != want { fail refused("frame $n hash mismatch: got $got expected $want") }
+    }
+}
+
+priv fn check_proof(motion: str, root: str) needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let header = exr_header(W, H)
+    let movie = "$root/camera.mp4"
+    run_cmd("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24",
+        "-frames:v", "8", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params",
+        "pools=2:log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-chroma_sample_location", "left", "-tag:v", "hvc1", movie,
+    ])?
+    std.sys.Fs.write_atomic("$root/plate.exr", build_plate_exr(W, H).view_of())?
+    let project = "$root/edit.json"
+    write_edit_json(project, "camera.mp4", W, H)?
+    let export_dir = "$root/export"
+    run_cmd(motion, ["project", "render", project.clone(), "-o", export_dir.clone(), "--codec", "exr", "--no-audio", "--engine", "linear"])?
+    let start = header.len() + H * 8
+    let min_len = start + 8 + W * 8
+    let seen: Vec<str> = []
+    for n in [6u64, 0, 3, 2, 5, 1, 4] {
+        let still = "$root/$n.exr"
+        run_cmd(motion, ["project", "still", project.clone(), "--at", "$n", "-o", still.clone(), "--engine", "linear"])?
+        let data = std.sys.Fs.read(still)?
+        let exported = std.sys.Fs.read("$export_dir/frame-${pad10(n)}.exr")?
+        if !std.slice.eq(data, exported) { fail refused("still $n does not match exported frame") }
+        if data.len() < min_len || !std.slice.eq(data[0..header.len()], header.view_of()) {
+            fail refused("still $n has unexpected EXR header")
+        }
+        let a = f16_to_f32(std.bytes.load_u16_le(data, start + 8))
+        let b = f16_to_f32(std.bytes.load_u16_le(data, start + 8 + 2 * W))
+        let g = f16_to_f32(std.bytes.load_u16_le(data, start + 8 + 4 * W))
+        let r = f16_to_f32(std.bytes.load_u16_le(data, start + 8 + 6 * W))
+        if !(a == 1.0f32 && b < 0.0f32 && r > 1.0f32 && g > 0.2f32 && g < 0.9f32) {
+            fail refused("still $n pixel (0,0) out of range: a=$a b=$b g=$g r=$r")
+        }
+        let digest = std.enc.hex_32(std.crypto.sha256(data))
+        if !seen.contains(digest) { seen.push(digest) }
+    }
+    if seen.len() != 7 { fail refused("expected 7 distinct EXR frames, got ${seen.len()}") }
+}
+
+priv fn run_in(motion: str, base: str) needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("linux-proof")
+    let rel = std.path.join(base, "linux-proof-$pid-$nonce")
+    std.sys.Fs.make_dir_all(rel)?
+    let root = std.path.resolve(rel)?
+    defer { std.sys.Fs.remove_tree(root) ?? () }
+    check_title(motion, root)?
+    check_proof(motion, root)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if std.sys.Env.arg(0).is_some() {
+            std.sys.Stdio.eprintln("usage: linux_proof")
+            return 2
+        }
+        try {
+            run_in("./scripts/bloodshot", "target")?
+            0
+        } catch {
+            Refused { detail, .. } => { std.sys.Stdio.eprintln("linux_proof: $detail"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("linux_proof: $path: $kind"); 1 }
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "tools.linux_proof: EXR header and plate match native writer bytes" {
+    let header = exr_header(W, H)
+    assert header.len() == 439
+    assert std.enc.hex_32(std.crypto.sha256(header.view_of())) == "10c22f60a4c6f4ba1b591f9cd056292dbf2b2359963eb66826998aeeb44537e3"
+    let plate = build_plate_exr(W, H)
+    assert plate.len() == 464119
+    assert std.enc.hex_32(std.crypto.sha256(plate.view_of())) == "307136a09fbbf2163524fcab117dc44907ae7e95c2e67758b0a99c1f573e0ca5"
+}
+
+test "tools.linux_proof: f16 decoding handles normals, subnormals, signed zero and inf" {
+    assert f16_to_f32(0x0000) == 0.0f32
+    assert f16_to_f32(0x8000).to_bits() == 0x8000_0000
+    assert f16_to_f32(0x3800) == 0.5f32
+    assert f16_to_f32(0xC000) == -2.0f32
+    assert f16_to_f32(0x3400) == 0.25f32
+    assert f16_to_f32(0x4000) == 2.0f32
+    assert f16_to_f32(0x3C00) == 1.0f32
+    assert f16_to_f32(0x0001).to_bits() == 0x3380_0000
+    assert f16_to_f32(0x7C00) == std.f32.INFINITY
+    assert f16_to_f32(0xFC00) == std.f32.NEG_INFINITY
+    assert f16_to_f32(0x7E00).is_nan()
+}
+
+test "tools.linux_proof: parses frame-sha256 lines and ignores malformed tokens" {
+    let h1 = "0".repeat(64)
+    let h2 = "a".repeat(64)
+    let bad = "g".repeat(64)
+    let log = "noise frame-sha256 12 $h1\nframe-sha256 13 $bad\nframe-sha256 x $h2\nframe-sha256 12 $h2\n"
+    let found = parse_frame_hashes(log)
+    assert found.len() == 1
+    assert found.get_view("12") == .Some(h2)
+    assert pad10(6) == "0000000006"
+}
+
+test "tools.linux_proof: write_edit_json emits valid edit document with in=0" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("lp-json")
+        let root = "target/lp-json-$pid-$nonce"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = "$root/edit.json"
+        write_edit_json(path, "camera.mp4", W, H)?
+        let doc = std.json.Value.parse_bytes(std.sys.Fs.read(path)?)?
+        assert doc.get_view("version") is .Some(v) && v.as_u64() == .Some(1)
+        let .Some(cs) = doc.get_view("clips") else { assert false }
+        assert cs.len() == 2
+        let .Some(c1) = cs.at_view(1) else { assert false }
+        assert c1.get_view("in") is .Some(iv) && iv.as_u64() == .Some(0)
+        assert c1.get_view("audio") is .Some(av) && av.as_bool() == .Some(false)
+    }
+}

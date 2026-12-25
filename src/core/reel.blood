@@ -1,0 +1,545 @@
+/// Static, vtable-free multi-scene reel sequencer (`TransitionKind`, `ShotSlot`, `ReelPlan`,
+/// `ActiveShots`, `SharedSheet`, and equal-power cosine crossfade curves).
+///
+/// Overlaps snap to exact rational frame boundaries via `frame_to_ns` and enforce a strict
+/// maximum of 2 concurrent shots at any global timestamp so rendering allocates zero heap memory.
+namespace bloodshot
+
+/// Transition style entering a `ShotSlot`; payload is the overlap duration in nanoseconds
+/// (automatically snapped to an exact `frame_to_ns` boundary when added to a `ReelPlan`).
+@derive(Copy, Eq, Show)
+pub enum TransitionKind {
+    Cut
+    CrossDissolve(u64)
+    MatchSheet(u64)
+    SlideLeft(u64)
+    WhipLeft(u64)
+}
+
+/// Returns the nearest rational frame index for `t_ns` at `fps`, round-tripping exact
+/// `frame_to_ns(k, fps)` outputs cleanly even when `1_000_000_000 % fps != 0` (e.g. 60 fps).
+@budget(max_heap_allocs: 0)
+priv fn nearest_frame_ix(t_ns: u64, fps: Fps) -> u64 {
+    if t_ns == 0 { return 0 }
+    let f0 = ns_to_frame(t_ns, fps)
+    let f1 = sat_add_u64(f0, 1)
+    let t0 = frame_to_ns(f0, fps)
+    let t1 = frame_to_ns(f1, fps)
+    let d0 = if t_ns >= t0 { t_ns - t0 } else { t0 - t_ns }
+    let d1 = if t1 >= t_ns { t1 - t_ns } else { t_ns - t1 }
+    if d1 <= d0 { f1 } else { f0 }
+}
+
+/// Snaps a duration `dur_ns` to the nearest exact frame boundary at `fps` via `frame_to_ns`.
+/// Any positive `dur_ns` snaps to at least 1 frame so non-zero overlaps never collapse to a cut.
+@budget(max_heap_allocs: 0)
+pub fn snap_to_frame_ns(dur_ns: u64, fps: Fps) -> u64 {
+    if dur_ns == 0 { return 0 }
+    let f = nearest_frame_ix(dur_ns, fps)
+    let clamped_f = if f == 0 { 1 } else { f }
+    frame_to_ns(clamped_f, fps)
+}
+
+/// Overlap duration in nanoseconds carried by `tr` (`0` for `TransitionKind.Cut`).
+@inline @budget(max_heap_allocs: 0)
+pub fn TransitionKind.overlap_ns(tr: TransitionKind) -> u64 {
+    match tr {
+        TransitionKind.Cut => 0
+        TransitionKind.CrossDissolve(d) => d
+        TransitionKind.MatchSheet(d) => d
+        TransitionKind.SlideLeft(d) => d
+        TransitionKind.WhipLeft(d) => d
+    }
+}
+
+/// Rebuilds `tr` with overlap duration replaced by `ov_ns` (`0` stays `Cut` if `tr` is `Cut`).
+@inline @budget(max_heap_allocs: 0)
+priv fn transition_with_overlap(tr: TransitionKind, ov_ns: u64) -> TransitionKind {
+    if ov_ns == 0 { return TransitionKind.Cut }
+    match tr {
+        TransitionKind.Cut => TransitionKind.Cut
+        TransitionKind.CrossDissolve(_) => TransitionKind.CrossDissolve(ov_ns)
+        TransitionKind.MatchSheet(_) => TransitionKind.MatchSheet(ov_ns)
+        TransitionKind.SlideLeft(_) => TransitionKind.SlideLeft(ov_ns)
+        TransitionKind.WhipLeft(_) => TransitionKind.WhipLeft(ov_ns)
+    }
+}
+
+/// Returns `tr` with its overlap duration snapped to an exact `frame_to_ns` boundary at `fps`.
+@inline @budget(max_heap_allocs: 0)
+pub fn TransitionKind.snapped(tr: TransitionKind, fps: Fps) -> TransitionKind {
+    match tr {
+        TransitionKind.Cut => TransitionKind.Cut
+        TransitionKind.CrossDissolve(d) => if d == 0 { TransitionKind.Cut } else { TransitionKind.CrossDissolve(snap_to_frame_ns(d, fps)) }
+        TransitionKind.MatchSheet(d) => if d == 0 { TransitionKind.Cut } else { TransitionKind.MatchSheet(snap_to_frame_ns(d, fps)) }
+        TransitionKind.SlideLeft(d) => if d == 0 { TransitionKind.Cut } else { TransitionKind.SlideLeft(snap_to_frame_ns(d, fps)) }
+        TransitionKind.WhipLeft(d) => if d == 0 { TransitionKind.Cut } else { TransitionKind.WhipLeft(snap_to_frame_ns(d, fps)) }
+    }
+}
+
+/// One placed shot inside a `ReelPlan`.
+pub struct ShotSlot {
+    pub name: str
+    pub start_ns: u64
+    pub duration_ns: u64
+    pub trim_in_ns: u64
+    pub transition_in: TransitionKind
+}
+
+/// One active shot entry returned by `ReelPlan.active_at`.
+@derive(Copy, Eq, Show)
+pub struct ActiveShot {
+    pub shot_ix: u64
+    pub local_ns: u64
+    pub weight: f32
+}
+
+/// Zero, one, or two active shots at a single global timestamp `t_ns`.
+@derive(Copy, Eq, Show)
+pub enum ActiveShots {
+    Empty
+    Solo { shot: ActiveShot }
+    Overlap {
+        outgoing: ActiveShot
+        incoming: ActiveShot
+        transition: TransitionKind
+        mix_u: f32
+    }
+}
+
+/// Static sequential reel plan resolving 0, 1, or 2 overlapping shots at any `t_ns` with 0 allocs.
+pub struct ReelPlan {
+    pub fps: Fps
+    pub shots: Vec<ShotSlot>
+    pub total_ns: u64
+}
+
+/// Creates an empty `ReelPlan` locked to frame rate `fps`.
+pub fn ReelPlan.new(fps: Fps) -> ReelPlan {
+    ReelPlan { fps, shots: [], total_ns: 0 }
+}
+
+/// Appends a shot (`trim_in_ns = 0`) entering with `tr` (snapped to an exact frame boundary via
+/// `frame_to_ns` and clamped so at most 2 shots ever overlap simultaneously).
+pub fn ReelPlan.add_shot(mut plan: ReelPlan, name: str, dur_ns: u64, tr: TransitionKind) {
+    plan.add_shot_trimmed(name, dur_ns, 0, tr)
+}
+
+/// Appends a shot starting at local `trim_in_ns` for `dur_ns`, entering with frame-snapped `tr`.
+pub fn ReelPlan.add_shot_trimmed(mut plan: ReelPlan, name: str, dur_ns: u64, trim_in_ns: u64, tr: TransitionKind) {
+    let n = plan.shots.len()
+    if n == 0 {
+        plan.shots.push(ShotSlot {
+            name: name.clone()
+            start_ns: 0
+            duration_ns: dur_ns
+            trim_in_ns
+            transition_in: TransitionKind.Cut
+        })
+        plan.total_ns = dur_ns
+        return
+    }
+    let prev_start = plan.shots[n - 1].start_ns
+    let prev_dur = plan.shots[n - 1].duration_ns
+    let prev_ov = plan.shots[n - 1].transition_in.overlap_ns()
+    let prev_end = sat_add_u64(prev_start, prev_dur)
+
+    // Available non-overlapping tail on the previous shot prevents 3-way simultaneous overlaps.
+    // Use the saturated timeline span when `prev_start + prev_dur` clamps at `u64.MAX`.
+    let prev_span = prev_end - prev_start
+    let prev_tail = if prev_span > prev_ov { prev_span - prev_ov } else { 0 }
+    let max_ov = if prev_tail < dur_ns { prev_tail } else { dur_ns }
+
+    let snapped = tr.snapped(plan.fps)
+    let want_ov = snapped.overlap_ns()
+    let eff_ov_frames: u64 = if want_ov == 0 || max_ov == 0 {
+        0
+    } else if want_ov <= max_ov {
+        nearest_frame_ix(want_ov, plan.fps)
+    } else {
+        // Largest exact frame count whose `frame_to_ns(f, fps) <= max_ov`.
+        let f_est = nearest_frame_ix(max_ov, plan.fps)
+        if frame_to_ns(f_est, plan.fps) <= max_ov {
+            f_est
+        } else if f_est > 0 {
+            f_est - 1
+        } else {
+            0
+        }
+    }
+
+    let snapped_ov = frame_to_ns(eff_ov_frames, plan.fps)
+    let end_f = nearest_frame_ix(prev_end, plan.fps)
+    let start_ns = if eff_ov_frames == 0 {
+        prev_end
+    } else if prev_end < std.u64.MAX && frame_to_ns(end_f, plan.fps) == prev_end && end_f >= eff_ov_frames {
+        // Subtract in exact frame space when `prev_end` lies on a frame grid so `start_ns` never
+        // drifts by 1 ns under floor division (e.g. 60 fps 16_666_666 / 33_333_333 ns).
+        frame_to_ns(end_f - eff_ov_frames, plan.fps)
+    } else if prev_end > snapped_ov {
+        prev_end - snapped_ov
+    } else {
+        0
+    }
+    let eff_tr = transition_with_overlap(tr, snapped_ov)
+    plan.shots.push(ShotSlot {
+        name: name.clone()
+        start_ns
+        duration_ns: dur_ns
+        trim_in_ns
+        transition_in: eff_tr
+    })
+    let end_ns = sat_add_u64(start_ns, dur_ns)
+    if end_ns > plan.total_ns {
+        plan.total_ns = end_ns
+    }
+}
+
+/// Resolves the 0, 1, or 2 active shots at global timestamp `t_ns` with zero heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn ReelPlan.active_at(plan: ReelPlan, t_ns: u64) -> ActiveShots {
+    let found: u64 = 0
+    let first_ix: u64 = 0
+    let second_ix: u64 = 0
+    for i in 0..plan.shots.len() {
+        let s_start = plan.shots[i].start_ns
+        let s_end = sat_add_u64(s_start, plan.shots[i].duration_ns)
+        if t_ns >= s_start && t_ns < s_end {
+            if found == 0 {
+                first_ix = i
+                found = 1
+            } else {
+                second_ix = i
+                found = 2
+                break
+            }
+        }
+    }
+    if found == 0 {
+        return ActiveShots.Empty
+    }
+    let f_start = plan.shots[first_ix].start_ns
+    let f_trim = plan.shots[first_ix].trim_in_ns
+    if found == 1 {
+        return ActiveShots.Solo {
+            shot: ActiveShot {
+                shot_ix: first_ix
+                local_ns: sat_add_u64(f_trim, t_ns - f_start)
+                weight: 1.0
+            }
+        }
+    }
+    let f_end = sat_add_u64(f_start, plan.shots[first_ix].duration_ns)
+    let s_start = plan.shots[second_ix].start_ns
+    let s_trim = plan.shots[second_ix].trim_in_ns
+    let ov_dur = if f_end > s_start { f_end - s_start } else { 0 }
+    let mix_u: f32 = if ov_dur > 0 {
+        ui.clamp01(((t_ns - s_start).to_f64() / ov_dur.to_f64()).to_f32())
+    } else {
+        1.0
+    }
+    ActiveShots.Overlap {
+        outgoing: ActiveShot {
+            shot_ix: first_ix
+            local_ns: sat_add_u64(f_trim, t_ns - f_start)
+            weight: 1.0 - mix_u
+        }
+        incoming: ActiveShot {
+            shot_ix: second_ix
+            local_ns: sat_add_u64(s_trim, t_ns - s_start)
+            weight: mix_u
+        }
+        transition: plan.shots[second_ix].transition_in
+        mix_u
+    }
+}
+
+// =============================================================================
+// Continuous Shared Sheet (`SharedSheet`) for MatchSheet Cuts
+// =============================================================================
+
+/// Sampled pose of a `SharedSheet` at a single frame.
+@derive(Copy, Eq)
+pub struct SheetPose {
+    pub frame: ui.Rect
+    pub fill: ui.Color
+    pub rim: ui.Color
+}
+
+/// Continuous animated card/surface (`frame`, `fill`, `rim`) that survives shot boundaries with
+/// exact analytic velocity preservation across `MatchSheet` transitions.
+@derive(Copy, Eq, Show)
+pub struct SharedSheet {
+    pub frame: RectProp
+    pub fill: ColorProp
+    pub rim: ColorProp
+}
+
+/// Allocates a `SharedSheet`'s 12 scalar tracks on `seq` (`$name.frame`, `$name.fill`, `$name.rim`).
+pub fn SharedSheet.new(mut seq: Seq, name: str, frame: ui.Rect, fill: ui.Color, rim: ui.Color) -> SharedSheet {
+    SharedSheet {
+        frame: seq.rect("${name}.frame", frame)
+        fill: seq.color("${name}.fill", fill)
+        rim: seq.color("${name}.rim", rim)
+    }
+}
+
+/// Instantaneously sets all `SharedSheet` channels at `seq.now()`.
+pub fn SharedSheet.set(sh: SharedSheet, mut seq: Seq, frame: ui.Rect, fill: ui.Color, rim: ui.Color) {
+    sh.set_at(mut seq, seq.cursor_ns, frame, fill, rim)
+}
+
+/// Instantaneously sets all `SharedSheet` channels at absolute `at_ns`.
+pub fn SharedSheet.set_at(sh: SharedSheet, mut seq: Seq, at_ns: u64, frame: ui.Rect, fill: ui.Color, rim: ui.Color) {
+    sh.frame.set_at(mut seq, at_ns, frame)
+    sh.fill.set_at(mut seq, at_ns, fill)
+    sh.rim.set_at(mut seq, at_ns, rim)
+}
+
+/// Springs all `SharedSheet` channels toward new targets at absolute `at_ns` (velocity-preserving).
+pub fn SharedSheet.morph_at(sh: SharedSheet, mut seq: Seq, at_ns: u64, frame: ui.Rect,
+    fill: ui.Color, rim: ui.Color, sp: ui.motion.Spring) {
+    sh.frame.spring_at(mut seq, at_ns, frame, sp)
+    sh.fill.spring_at(mut seq, at_ns, fill, sp)
+    sh.rim.spring_at(mut seq, at_ns, rim, sp)
+}
+
+/// Timing and curve for a `SharedSheet.ease_at` tween.
+@derive(Copy)
+priv struct SheetEase {
+    at_ns: u64
+    dur_ns: u64
+    ease: Ease
+}
+
+/// Tweens all `SharedSheet` channels toward new targets over `dur_ns` starting at `seq.now()`.
+pub fn SharedSheet.ease_to(sh: SharedSheet, mut seq: Seq, dur_ns: u64, frame: ui.Rect, fill: ui.Color, rim: ui.Color, ease: Ease) {
+    sh.ease_at(mut seq, SheetPose { frame, fill, rim }, SheetEase { at_ns: seq.cursor_ns, dur_ns, ease })
+}
+
+/// Tweens all `SharedSheet` channels toward `pose` over `tween`.
+priv fn SharedSheet.ease_at(sh: SharedSheet, mut seq: Seq, pose: SheetPose, tween: SheetEase) {
+    sh.frame.ease_at(mut seq, tween.at_ns, tween.dur_ns, pose.frame, tween.ease)
+    sh.fill.ease_at(mut seq, tween.at_ns, tween.dur_ns, pose.fill, tween.ease)
+    sh.rim.ease_at(mut seq, tween.at_ns, tween.dur_ns, pose.rim, tween.ease)
+}
+
+// =============================================================================
+// Unit Tests (`bloodshot.reel`)
+// =============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn reel_hot_budget_probe(plan: ReelPlan) -> f32 {
+    let acc: f32 = 0.0
+    for f in 0..90 {
+        let t = frame_to_ns(f, plan.fps)
+        match plan.active_at(t) {
+            ActiveShots.Empty => ()
+            ActiveShots.Solo { shot } => {
+                acc = acc + shot.weight + (shot.local_ns / NS_PER_MS).to_f32() * 0.001
+            }
+            ActiveShots.Overlap { outgoing, incoming, .. } => {
+                acc = acc + outgoing.weight + incoming.weight
+            }
+        }
+    }
+    acc + (snap_to_frame_ns(ms(305), plan.fps) / NS_PER_MS).to_f32()
+}
+
+test "dsl_comp_reel: ReelPlan frame-boundary snapping and overlap resolution" {
+    let fps = Fps(60u32)
+
+    // Frame-boundary snapping via exact frame_to_ns (including 60 fps 1-frame non-integer ms).
+    assert snap_to_frame_ns(0, fps) == 0
+    assert snap_to_frame_ns(ms(500), fps) == frame_to_ns(30, fps)
+    assert snap_to_frame_ns(ms(305), fps) == frame_to_ns(18, fps)
+    assert snap_to_frame_ns(ms(312), fps) == frame_to_ns(19, fps)
+    assert snap_to_frame_ns(ms(2), fps) == frame_to_ns(1, fps)
+    assert snap_to_frame_ns(frame_to_ns(1, fps), fps) == frame_to_ns(1, fps)
+    assert snap_to_frame_ns(frame_to_ns(2, fps), fps) == frame_to_ns(2, fps)
+    assert TransitionKind.CrossDissolve(ms(305)).snapped(fps) == TransitionKind.CrossDissolve(frame_to_ns(18, fps))
+
+    let plan = ReelPlan.new(fps)
+    assert plan.active_at(0) == ActiveShots.Empty
+
+    // Shot 0: [0, 1000ms)
+    plan.add_shot("intro", ms(1000), TransitionKind.Cut)
+    // Shot 1: 305ms snaps to 300ms (18 frames) -> starts at 700ms, [700ms, 1700ms), trimmed in by 100ms
+    plan.add_shot_trimmed("detail", ms(1000), ms(100), TransitionKind.CrossDissolve(ms(305)))
+    // Shot 2: requests 900ms overlap, clamped to prev non-overlapping tail (1000 - 300 = 700ms) -> 2-shot invariant!
+    plan.add_shot("outro", ms(800), TransitionKind.MatchSheet(ms(900)))
+
+    assert plan.shots.len() == 3
+    assert plan.shots[0].start_ns == 0
+    assert plan.shots[1].start_ns == ms(700)
+    assert plan.shots[1].transition_in == TransitionKind.CrossDissolve(ms(300))
+    assert plan.shots[2].start_ns == ms(1000)
+    assert plan.shots[2].transition_in == TransitionKind.MatchSheet(ms(700))
+    assert plan.total_ns == ms(1800)
+
+    // Solo before first overlap.
+    let a0 = plan.active_at(ms(400))
+    let ActiveShots.Solo { shot: s0 } = a0 else { assert false; return }
+    assert s0.shot_ix == 0 && s0.local_ns == ms(400) && s0.weight == 1.0
+
+    // Midpoint of first overlap: 850ms is halfway through [700ms, 1000ms).
+    let a1 = plan.active_at(ms(850))
+    let ActiveShots.Overlap { outgoing, incoming, transition, mix_u } = a1 else { assert false; return }
+    assert outgoing.shot_ix == 0 && outgoing.local_ns == ms(850)
+    assert incoming.shot_ix == 1 && incoming.local_ns == ms(250)
+    assert transition == TransitionKind.CrossDissolve(ms(300))
+    assert (mix_u - 0.5).abs() < 0.001
+    assert (outgoing.weight - 0.5).abs() < 0.001
+    assert (incoming.weight - 0.5).abs() < 0.001
+
+    // Exact boundary at 1000ms: shot 0 ended, shots 1 & 2 are active (never 3!).
+    let a2 = plan.active_at(ms(1000))
+    let ActiveShots.Overlap { outgoing: o2, incoming: i2, mix_u: m2, .. } = a2 else { assert false; return }
+    assert o2.shot_ix == 1 && i2.shot_ix == 2 && m2 == 0.0
+
+    // Past end -> None.
+    assert plan.active_at(ms(1800)) == ActiveShots.Empty
+
+    // 1-frame non-integer 60 fps overlap keeps start_ns on exact frame grid (no 1 ns drift).
+    let grid = ReelPlan.new(fps)
+    grid.add_shot("a", frame_to_ns(62, fps), TransitionKind.Cut)
+    grid.add_shot("b", frame_to_ns(30, fps), TransitionKind.SlideLeft(frame_to_ns(1, fps)))
+    assert grid.shots[1].start_ns == frame_to_ns(61, fps)
+
+    let hot = reel_hot_budget_probe(plan)
+    assert std.f32.is_finite(hot) && hot > 0.0
+}
+
+test "dsl_comp_reel: retarget coalescing keeps a preceding set and replaces duplicate cues" {
+    // Retarget coalescing preserves preceding `set(t)` while replacing duplicate non-Set cues.
+    let tc = Timeline.new()
+    let tr = tc.track("p", 0.0)
+    let _ = tc.set(tr, ms(100), 20.0)
+    let _ = tc.retarget_or_spring(tr, ms(100), 60.0, spring_quick(), ms(250))
+    let _ = tc.retarget_or_spring(tr, ms(100), 100.0, spring_quick(), ms(250))
+    let _ = tc.retarget_or_ease(tr, ms(500), ms(200), 150.0, Ease.Linear)
+    let _ = tc.retarget_or_ease(tr, ms(500), ms(200), 200.0, Ease.Linear)
+    let cc = try { tc.compile()? } catch { _ => { assert false; return } }
+    // Starts at the preserved `set(100ms, 20.0)` and settles toward 100.0, then eases to 200.0.
+    assert (cc.at(tr, ms(100)) - 20.0).abs() < 0.01
+    assert cc.at(tr, ms(480)) > 95.0
+    assert (cc.at(tr, ms(700)) - 200.0).abs() < 0.01
+}
+
+test "dsl_comp_reel: Seq *_at cues coalesce and SharedSheet keeps its velocity across a cut" {
+    let seq = Seq.new()
+    let alpha = seq.prop("alpha", 0.0)
+    let box = seq.rect("box", ui.Rect.new(0.0, 0.0, 100.0, 40.0))
+    let tint = seq.color("tint", ui.Color.srgb(20u8, 24u8, 30u8, 1.0))
+    let sheet = SharedSheet.new(
+        mut seq,
+        "sheet",
+        ui.Rect.new(100.0, 100.0, 300.0, 180.0),
+        ui.Color.srgb(18u8, 20u8, 26u8, 1.0),
+        ui.Color.srgb(90u8, 100u8, 120u8, 0.5),
+    )
+
+    seq.seek(ms(200))
+    alpha.ease_to(mut seq, ms(200), 0.5, Ease.Linear)
+    seq.seek(ms(500))
+
+    // `*_at` absolute cues leave `seq.now()` untouched AND coalesce duplicate same-timestamp cues.
+    alpha.set_at(mut seq, ms(0), 0.0)
+    alpha.ease_at(mut seq, ms(600), ms(200), 0.8, Ease.Linear)
+    alpha.ease_at(mut seq, ms(600), ms(200), 1.0, Ease.Linear)
+    box.spring_at(mut seq, ms(100), ui.Rect.new(50.0, 20.0, 200.0, 60.0), spring_crisp())
+    tint.ease_at(mut seq, ms(100), ms(300), ui.Color.srgb(120u8, 220u8, 170u8, 1.0), Ease.CubicOut)
+    assert seq.now() == ms(500)
+
+    // Inline *_at audio cues do not move the cursor.
+    seq.tap_at(ms(100), 420.0, 0.6, 20.0, 0.0, 0.3)
+    seq.chime_at(ms(200), 660.0, 150.0, 0.2, 0.25)
+    seq.sweep_at(ms(300), 200.0, 400.0, 1200.0, -0.3, 0.3, 0.2)
+    seq.brush_at(ms(400), 30.0, 1500.0, 0.1, 0.2)
+    seq.glide_tone_at(ms(450), 150.0, 440.0, 660.0, -0.1, 0.1, 0.2)
+    seq.sub_lock_at(ms(500), 110.0, 50.0, 60.0, 0.4)
+    seq.voice_at(ms(0), "unused.wav", -12.0)
+    assert seq.sfx_ops.len() == 7
+    assert seq.now() == ms(500)
+
+    // SharedSheet continuous velocity-preserving morph across a cut.
+    let ease_pose = SheetPose {
+        frame: ui.Rect.new(300.0, 100.0, 400.0, 220.0)
+        fill: ui.Color.srgb(24u8, 28u8, 36u8, 1.0)
+        rim: ui.Color.srgb(120u8, 200u8, 160u8, 0.8)
+    }
+    sheet.ease_at(mut seq, ease_pose, SheetEase { at_ns: ms(0), dur_ns: ms(1000), ease: Ease.Linear })
+    sheet.morph_at(
+        mut seq, ms(500),
+        ui.Rect.new(500.0, 120.0, 360.0, 200.0),
+        ui.Color.srgb(28u8, 32u8, 40u8, 1.0),
+        ui.Color.srgb(140u8, 230u8, 180u8, 1.0),
+        spring_weighted(),
+    )
+
+    let tl = try { seq.compile_timeline()? } catch { _ => { assert false; return } }
+    assert (tl.at(alpha.id, ms(300)) - 0.25).abs() < 0.01
+    assert (tl.at(alpha.id, ms(800)) - 1.0).abs() < 0.01
+
+    // Velocity continuity of SharedSheet.frame.x across the 500ms cut (200 pt/s preserved).
+    let vb = tl.pose(sheet.frame.x, ms(500) - 1_000).v
+    let va = tl.pose(sheet.frame.x, ms(500) + 1_000).v
+    assert (vb - 200.0).abs() < 1.0 && (va - vb).abs() < 2.0
+
+}
+
+test "dsl_comp_reel: ReelPlan and snap_to_frame_ns saturate near u64.MAX" {
+    let max = std.u64.MAX
+    let fps = Fps(60u32)
+    assert snap_to_frame_ns(max, fps) == max
+    assert snap_to_frame_ns(max - 1, fps) == max
+    let plan = ReelPlan.new(fps)
+    plan.add_shot_trimmed("a", max - ms(10), max - 5, TransitionKind.Cut)
+    plan.add_shot_trimmed("b", ms(100), max - 3, TransitionKind.CrossDissolve(ms(50)))
+    plan.add_shot("c", ms(100), TransitionKind.Cut)
+    assert plan.total_ns == max
+    assert plan.shots[1].start_ns == max - ms(60)
+    assert plan.shots[2].start_ns == max
+    let ActiveShots.Overlap { outgoing, incoming, .. } = plan.active_at(max - ms(35)) else { assert false; return }
+    assert outgoing.shot_ix == 0 && outgoing.local_ns == max
+    assert incoming.shot_ix == 1 && incoming.local_ns == max
+    let ActiveShots.Solo { shot } = plan.active_at(max - 1) else { assert false; return }
+    assert shot.shot_ix == 1 && shot.local_ns == max
+    assert plan.active_at(max) == ActiveShots.Empty
+
+    // Saturated second shot: `prev_tail` uses the clamped span (not raw `prev_dur`), so a third
+    // shot with a requested overlap cannot create a 3-way simultaneous overlap with shot 0.
+    let tight = ReelPlan.new(fps)
+    let a_end = max - ms(10)
+    tight.add_shot_trimmed("a", a_end, 0, TransitionKind.Cut)
+    tight.add_shot_trimmed("b", ms(100), 0, TransitionKind.CrossDissolve(ms(50)))
+    tight.add_shot_trimmed("c", ms(100), 0, TransitionKind.CrossDissolve(ms(50)))
+    assert tight.shots[1].start_ns == max - ms(60)
+    assert tight.shots[2].start_ns >= a_end
+    assert tight.shots[2].transition_in == TransitionKind.Cut
+
+    // Partial saturated tail: 20 ms remains after shot 0 ends, so only 1 frame (16.67 ms) fits.
+    let partial = ReelPlan.new(fps)
+    let a2_end = max - ms(20)
+    partial.add_shot_trimmed("a", a2_end, 0, TransitionKind.Cut)
+    partial.add_shot_trimmed("b", ms(100), 0, TransitionKind.CrossDissolve(ms(50)))
+    partial.add_shot_trimmed("c", ms(100), 0, TransitionKind.CrossDissolve(ms(50)))
+    let one_frame = frame_to_ns(1, fps)
+    assert partial.shots[2].transition_in == TransitionKind.CrossDissolve(one_frame)
+    assert partial.shots[2].start_ns == max - one_frame
+    assert partial.shots[2].start_ns >= a2_end
+    let active_at_mid: u64 = 0
+    for s in partial.shots {
+        if a2_end - 1 >= s.start_ns && a2_end - 1 < sat_add_u64(s.start_ns, s.duration_ns) {
+            active_at_mid += 1
+        }
+    }
+    assert active_at_mid == 2
+
+    // Fully saturated shot at `u64.MAX` has zero tail.
+    let full = ReelPlan.new(fps)
+    full.add_shot_trimmed("a", max, 0, TransitionKind.Cut)
+    full.add_shot_trimmed("b", ms(100), 0, TransitionKind.Cut)
+    full.add_shot_trimmed("c", ms(100), 0, TransitionKind.CrossDissolve(ms(50)))
+    assert full.shots[2].start_ns == max && full.shots[2].transition_in == TransitionKind.Cut
+}

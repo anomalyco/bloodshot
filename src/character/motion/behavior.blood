@@ -1,0 +1,456 @@
+/// Reduces one lift/carry/set-down take into editable intent on its own clock.
+///
+/// Observations carry timing and posture, not world scale. A beat is the start of an action in
+/// source pictures; annotate ambiguous beats once, then reuse the score for any target. The
+/// world-space task (direction, distance and load) is authored separately.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+priv const PERF_BEHAV_BEATS: [str; 6] = ["start", "grasp", "stand", "lower", "release", "finish"]
+priv const PERF_BEHAV_CHANNELS: [str; 7] = ["hands", "hips", "bend", "roll", "head", "stride", "advance"]
+
+/// One capture take: version-1 landmark frames plus an optional flat 3D root `[frames, 3]`.
+/// Empty `root_m` means the root is absent and derived from the image-plane waist.
+pub struct PerfBehavTake {
+    pub version: u64
+    pub fps: u64
+    pub frames: PerfLandmarks
+    pub root_m: Vec<f64>
+}
+
+/// Six source-picture beat indices in `PERF_BEHAV_BEATS` order.
+@derive(Copy, Eq, Show)
+pub struct PerfBehavBeats {
+    pub start: u64
+    pub grasp: u64
+    pub stand: u64
+    pub lower: u64
+    pub release: u64
+    pub finish: u64
+}
+
+/// Reduced take score: beat map, seven channels sliced to the action interval, and coverage.
+pub struct PerfBehavScore {
+    pub version: u64
+    pub fps: u64
+    pub beats: PerfBehavBeats
+    pub hands: Vec<f64>
+    pub hips: Vec<f64>
+    pub bend: Vec<f64>
+    pub roll: Vec<f64>
+    pub head: Vec<f64>
+    pub stride: Vec<f64>
+    pub advance: Vec<f64>
+    pub coverage: f64
+}
+
+/// Validates a version-1 take and returns its landmark grid with `fps` (matches `_observations`).
+priv fn perf_behav_observations(take: PerfBehavTake) -> (PerfLandmarks, u64) fails { PerfError } {
+    if take.version != 1 || take.fps < 10 || take.fps > 120 {
+        fail PerfError { detail: "expected capture version 1, 10-120 fps" }
+    }
+    if take.frames.frames < 2 * take.fps + 1 || take.frames.frames > 120 * take.fps + 1 {
+        fail PerfError { detail: "select one 2-120 s action for direction" }
+    }
+    if take.frames.count != 33 {
+        fail PerfError { detail: "expected 33 x,y,X,Y,Z,visibility landmarks or null per frame" }
+    }
+    let n = take.frames.frames
+    if take.frames.data.len() != n * 33 * 6 {
+        fail PerfError { detail: "expected 33 x,y,X,Y,Z,visibility landmarks or null per frame" }
+    }
+    for f in 0..n {
+        for j in 0..33 {
+            let base = (f * 33 + j) * 6
+            for c in 0..6 {
+                if !std.f64.is_finite(take.frames.data[base + c]) {
+                    fail PerfError { detail: "expected 33 x,y,X,Y,Z,visibility landmarks or null per frame" }
+                }
+            }
+            let vis = take.frames.data[base + 5]
+            if vis < 0.0 || vis > 1.0 {
+                fail PerfError { detail: "expected 33 x,y,X,Y,Z,visibility landmarks or null per frame" }
+            }
+        }
+    }
+    (perf_landmarks_clone(take.frames), take.fps)
+}
+
+/// Visibility-weighted fusion and nearest-smoothed track for landmarks `ids` and columns.
+/// A side-on take with one hidden hand keeps the visible side's value.
+priv fn perf_behav_guide(
+    a: PerfLandmarks,
+    ids: [u64],
+    columns: [u64],
+    fps: f64,
+    required: bool,
+) -> Mat fails { PerfError } {
+    let n = a.frames
+    let n_ids = ids.len()
+    let n_cols = columns.len()
+    let valid: Vec<bool> = Vec.with_capacity(n)
+    let valid_count: u64 = 0
+    for f in 0..n {
+        let best: f64 = 0.0
+        for k in 0..n_ids {
+            let conf = std.f64.clamp(perf_lm_get(a, f, ids[k], 5), 0.0, 1.0)
+            if k == 0 || conf > best { best = conf }
+        }
+        let ok = best > 0.35
+        valid.push(ok)
+        if ok { valid_count += 1 }
+    }
+    if n == 0 { return mat_zeros(0, n_cols) }
+    if valid_count.to_f64() / n.to_f64() < 0.32 {
+        if required { fail PerfError { detail: "too few reliable observations for landmarks" } }
+        return mat_zeros(n, n_cols)
+    }
+    let value = mat_zeros(n, n_cols)
+    for f in 0..n {
+        let den: f64 = 0.0
+        for k in 0..n_ids {
+            let conf = std.f64.clamp(perf_lm_get(a, f, ids[k], 5), 0.0, 1.0)
+            den += conf * conf
+        }
+        let denom = std.f64.max(den, 1.0e-8)
+        for c in 0..n_cols {
+            let num: f64 = 0.0
+            for k in 0..n_ids {
+                let conf = std.f64.clamp(perf_lm_get(a, f, ids[k], 5), 0.0, 1.0)
+                let w = conf * conf
+                num += perf_lm_get(a, f, ids[k], columns[c]) * w
+            }
+            value.data[f * n_cols + c] = num / denom
+        }
+    }
+    let xp: Vec<f64> = Vec.with_capacity(valid_count)
+    for f in 0..n {
+        if valid[f] { xp.push(f.to_f64()) }
+    }
+    let x = vec_zeros(n)
+    for f in 0..n { x[f] = f.to_f64() }
+    let values = mat_zeros(n, n_cols)
+    let fp = vec_zeros(valid_count)
+    for c in 0..n_cols {
+        let vi: u64 = 0
+        for f in 0..n {
+            if valid[f] {
+                fp[vi] = value.data[f * n_cols + c]
+                vi += 1
+            }
+        }
+        let col = perf_interp(x.view_of(), xp.view_of(), fp.view_of())
+        for f in 0..n { values.data[f * n_cols + c] = col[f] }
+    }
+    perf_gaussian_cols(values, fps * 0.075, PerfPadMode.Nearest)
+}
+
+/// Normalizes a signal to `[0, 1]` with a fixed 0.04 floor (matches `_span`).
+priv fn perf_behav_span(x: [f64]) -> Vec<f64> {
+    let lo = perf_percentile(x, 5.0)
+    let hi = perf_percentile(x, 95.0)
+    let span = std.f64.max(hi - lo, 0.04)
+    let out = vec_zeros(x.len())
+    for i in 0..x.len() {
+        out[i] = std.f64.clamp((x[i] - lo) / span, 0.0, 1.0)
+    }
+    out
+}
+
+/// Finds the two deepest reach dips and the carry interval between them (matches `_detect`).
+priv fn perf_behav_detect(hands: [f64], hips: [f64], fps: u64) -> [u64; 6] fails { PerfError } {
+    let n = hands.len()
+    let depth = vec_zeros(n)
+    for i in 0..n { depth[i] = 1.0 - 0.72 * hands[i] - 0.28 * hips[i] }
+    let lows = perf_find_peaks(depth.view_of(), 0.22, fps.to_f64())
+    if lows.len() < 2 {
+        fail PerfError { detail: "could not identify two reaches; mark six source pictures with --beats" }
+    }
+    let best_idx: u64 = 0
+    let second_idx: u64 = 1
+    if depth[lows[1]] > depth[lows[0]] {
+        best_idx = 1
+        second_idx = 0
+    }
+    for k in 2..lows.len() {
+        let dp = depth[lows[k]]
+        if dp > depth[lows[best_idx]] {
+            second_idx = best_idx
+            best_idx = k
+        } else if dp > depth[lows[second_idx]] {
+            second_idx = k
+        }
+    }
+    let p0 = lows[best_idx]
+    let p1 = lows[second_idx]
+    let a = if p0 < p1 { p0 } else { p1 }
+    let b = if p0 < p1 { p1 } else { p0 }
+    let min_d = depth[a]
+    for i in (a + 1)..b {
+        if depth[i] < min_d { min_d = depth[i] }
+    }
+    let first: u64 = 0
+    let last: u64 = 0
+    let found = false
+    for i in a..b {
+        if depth[i] <= min_d + 0.15 {
+            if !found {
+                first = i
+                found = true
+            }
+            last = i
+        }
+    }
+    if !found { fail PerfError { detail: "no carry interval found; use --beats" } }
+    let lead = std.f64.round_ties_even(1.4 * fps.to_f64()).to_u64()
+    let start = if a > lead { a - lead } else { 0 }
+    let end_raw = b + lead
+    let end = if end_raw < n { end_raw } else { n - 1 }
+    [start, a, first, last, b, end]
+}
+
+/// Rounds the half-open slice `[start, stop)` to a decimal grid (banker's rounding like `np.round`).
+priv fn perf_behav_round_slice(xs: [f64], start: u64, stop: u64, factor: f64) -> Vec<f64> {
+    let len = stop - start
+    let out = vec_zeros(len)
+    for i in 0..len {
+        let v = xs[start + i]
+        let scaled = v * factor
+        out[i] = if std.f64.is_finite(scaled) { std.f64.round_ties_even(scaled) / factor } else { v }
+    }
+    out
+}
+
+/// Reduces a validated take to beats, channels and coverage (matches `reduce_take`).
+/// Pass `.None` for beats to auto-detect them from the image-plane reach profile.
+priv fn perf_behav_reduce_take(take: PerfBehavTake, beats_in: Option<[u64; 6]>) -> PerfBehavScore fails { PerfError } {
+    let (a, fps) = perf_behav_observations(take)?
+    let fps_f = fps.to_f64()
+    let n = a.frames
+    let waist = perf_behav_guide(a, [23, 24], [0, 1], fps_f, true)?
+    let chest = perf_behav_guide(a, [11, 12], [0, 1], fps_f, true)?
+    let hands = perf_behav_guide(a, [15, 16], [0, 1], fps_f, true)?
+    let feet = perf_behav_guide(a, [27, 28], [0, 1], fps_f, true)?
+    let dists = vec_zeros(n)
+    for f in 0..n {
+        let dx = waist.data[f * 2] - chest.data[f * 2]
+        let dy = waist.data[f * 2 + 1] - chest.data[f * 2 + 1]
+        dists[f] = std.f64.hypot(dx, dy)
+    }
+    let reference = perf_percentile(dists.view_of(), 80.0)
+    if reference < 5.0 { fail PerfError { detail: "torso too small to measure" } }
+    let hand_height = vec_zeros(n)
+    let hip_height = vec_zeros(n)
+    for f in 0..n {
+        hand_height[f] = (feet.data[f * 2 + 1] - hands.data[f * 2 + 1]) / reference
+        hip_height[f] = (feet.data[f * 2 + 1] - waist.data[f * 2 + 1]) / reference
+    }
+    let beats_arr: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    if beats_in is .Some(b) {
+        beats_arr = b
+    } else {
+        let hs = perf_behav_span(hand_height.view_of())
+        let hip_s = perf_behav_span(hip_height.view_of())
+        beats_arr = perf_behav_detect(hs.view_of(), hip_s.view_of(), fps)?
+    }
+    for i in 0..6 {
+        if beats_arr[i] >= n {
+            fail PerfError { detail: "beats must be six ordered source picture numbers at least two frames apart" }
+        }
+    }
+    for i in 0..5 {
+        if beats_arr[i + 1] < beats_arr[i] + 2 {
+            fail PerfError { detail: "beats must be six ordered source picture numbers at least two frames apart" }
+        }
+    }
+    let start = beats_arr[0]
+    let finish = beats_arr[5]
+    let stop = finish + 1
+    let mid = perf_behav_guide(a, [23, 24], [2, 3, 4], fps_f, true)?
+    let chest_world = perf_behav_guide(a, [11, 12], [2, 3, 4], fps_f, true)?
+    let bend = vec_zeros(n)
+    for f in 0..n {
+        let b = f * 3
+        let sx = chest_world.data[b] - mid.data[b]
+        let sy = chest_world.data[b + 1] - mid.data[b + 1]
+        let sz = chest_world.data[b + 2] - mid.data[b + 2]
+        bend[f] = std.f64.atan2(std.f64.hypot(sx, sz), std.f64.max(sy, 0.01))
+    }
+    // In the image plane roll includes foreshortening, so use it as a small accent.
+    let shoulder_raw = mat_zeros(n, 2)
+    for f in 0..n {
+        shoulder_raw.data[f * 2] = perf_lm_get(a, f, 11, 0) - perf_lm_get(a, f, 12, 0)
+        shoulder_raw.data[f * 2 + 1] = perf_lm_get(a, f, 11, 1) - perf_lm_get(a, f, 12, 1)
+    }
+    let shoulders = perf_gaussian_cols(shoulder_raw, 0.12 * fps_f, PerfPadMode.Reflect)
+    let roll = vec_zeros(n)
+    for f in 0..n {
+        roll[f] = std.f64.atan2(
+            -shoulders.data[f * 2 + 1],
+            std.f64.max(shoulders.data[f * 2].abs(), 0.32 * reference),
+        )
+    }
+    let face_full = perf_behav_guide(a, [0], [0, 1], fps_f, false)?
+    let face = vec_zeros(n)
+    let face_any = false
+    for f in 0..n {
+        face[f] = face_full.data[f * 2]
+        if face[f] != 0.0 { face_any = true }
+    }
+    let head = vec_zeros(n)
+    if face_any {
+        for f in 0..n { head[f] = (face[f] - chest.data[f * 2]) / reference }
+    }
+    let foot_l = perf_behav_guide(a, [27], [1], fps_f, false)?
+    let foot_r = perf_behav_guide(a, [28], [1], fps_f, false)?
+    let stride = vec_zeros(n)
+    for f in 0..n { stride[f] = (foot_l.data[f] - foot_r.data[f]) / reference }
+    // Preserve real speed changes, while excluding camera jitter or turns from the path direction.
+    let root = mat_zeros(n, 2)
+    for f in 0..n {
+        root.data[f * 2] = waist.data[f * 2] / reference
+        root.data[f * 2 + 1] = waist.data[f * 2 + 1] / reference
+    }
+    if take.root_m.len() > 0 {
+        if take.root_m.len() != n * 3 {
+            fail PerfError { detail: "expected a finite 3D root for every picture" }
+        }
+        for i in 0..take.root_m.len() {
+            if !std.f64.is_finite(take.root_m[i]) {
+                fail PerfError { detail: "expected a finite 3D root for every picture" }
+            }
+        }
+        for f in 0..n {
+            root.data[f * 2] = take.root_m[f * 3]
+            root.data[f * 2 + 1] = take.root_m[f * 3 + 2]
+        }
+    }
+    let root_smooth = perf_gaussian_cols(root, 0.14 * fps_f, PerfPadMode.Reflect)
+    let rx = vec_zeros(n)
+    let rz = vec_zeros(n)
+    for f in 0..n {
+        rx[f] = root_smooth.data[f * 2]
+        rz[f] = root_smooth.data[f * 2 + 1]
+    }
+    let dx = perf_gradient_1d(rx.view_of(), 1.0)
+    let dz = perf_gradient_1d(rz.view_of(), 1.0)
+    let advance = vec_zeros(n)
+    let acc: f64 = 0.0
+    for f in 0..n {
+        acc += std.f64.hypot(dx[f], dz[f])
+        advance[f] = acc
+    }
+    let sum_vis: f64 = 0.0
+    for f in start..stop {
+        sum_vis += perf_lm_get(a, f, 11, 5) + perf_lm_get(a, f, 12, 5)
+    }
+    let coverage = std.f64.round_ties_even((sum_vis / (stop - start).to_f64() / 2.0) * 1.0e4) / 1.0e4
+    PerfBehavScore {
+        version: 1,
+        fps: fps,
+        beats: PerfBehavBeats {
+            start: beats_arr[0],
+            grasp: beats_arr[1],
+            stand: beats_arr[2],
+            lower: beats_arr[3],
+            release: beats_arr[4],
+            finish: beats_arr[5],
+        },
+        hands: perf_behav_round_slice(hand_height.view_of(), start, stop, 1.0e6),
+        hips: perf_behav_round_slice(hip_height.view_of(), start, stop, 1.0e6),
+        bend: perf_behav_round_slice(bend.view_of(), start, stop, 1.0e6),
+        roll: perf_behav_round_slice(roll.view_of(), start, stop, 1.0e6),
+        head: perf_behav_round_slice(head.view_of(), start, stop, 1.0e6),
+        stride: perf_behav_round_slice(stride.view_of(), start, stop, 1.0e6),
+        advance: perf_behav_round_slice(advance.view_of(), start, stop, 1.0e6),
+        coverage: coverage,
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Synthetic lift/carry/set-down take: two crouches at frames 43 and 166, a three-frame dropout
+/// at 90-92, and an optional straight 3D root along `(0.01, 0, 0.02)` per frame.
+priv fn perf_behav_test_source(has_root: bool) -> PerfBehavTake {
+    let n: u64 = 211
+    let lm = perf_landmarks_zeros(n, 33)
+    for f in 0..n {
+        let tf = f.to_f64()
+        let d0 = (tf - 43.0) / 17.0
+        let d1 = (tf - 166.0) / 17.0
+        let crouch = std.f64.exp(-(d0 * d0)) + std.f64.exp(-(d1 * d1))
+        for j in 0..33 { perf_lm_set(mut lm, f, j, 5, 1.0) }
+        for k in 0..2 {
+            let j = 11 + k
+            perf_lm_set(mut lm, f, j, 1, 170.0 + 180.0 * crouch)
+            perf_lm_set(mut lm, f, j, 3, 0.47 - 0.17 * crouch)
+            perf_lm_set(mut lm, f, j, 4, 0.26 * crouch)
+            perf_lm_set(mut lm, f, j + 4, 1, 275.0 + 264.0 * crouch)
+            perf_lm_set(mut lm, f, j + 12, 1, 319.0 + 115.0 * crouch)
+            perf_lm_set(mut lm, f, j + 16, 1, 575.0)
+        }
+    }
+    for f in 90..93 {
+        for j in 0..33 {
+            for c in 0..6 { perf_lm_set(mut lm, f, j, c, 0.0) }
+        }
+    }
+    let root_m: Vec<f64> = if has_root {
+        let r = vec_zeros(n * 3)
+        for f in 0..n {
+            let ff = f.to_f64()
+            r[f * 3] = 0.01 * ff
+            r[f * 3 + 2] = 0.02 * ff
+        }
+        r
+    } else {
+        vec_zeros(0)
+    }
+    PerfBehavTake { version: 1, fps: 30, frames: lm, root_m: root_m }
+}
+
+test "perf behav: synthetic lift-carry-set-down reduces beats and channels" {
+    let take = perf_behav_test_source(false)
+    let score = perf_behav_reduce_take(take, .None)?
+    assert PERF_BEHAV_BEATS.len() == 6 && PERF_BEHAV_CHANNELS.len() == 7
+    assert PERF_BEHAV_BEATS[1] == "grasp" && PERF_BEHAV_CHANNELS[0] == "hands"
+    assert score.version == 1 && score.fps == 30
+    assert (score.beats.grasp.to_f64() - 43.0).abs() <= 1.0
+    assert (score.beats.release.to_f64() - 166.0).abs() <= 1.0
+    let b: [u64; 6] = [
+        score.beats.start, score.beats.grasp, score.beats.stand,
+        score.beats.lower, score.beats.release, score.beats.finish,
+    ]
+    for i in 0..5 { assert b[i + 1] >= b[i] + 2 }
+    let len = score.beats.finish - score.beats.start + 1
+    assert score.hands.len() == len && score.hips.len() == len
+    assert score.bend.len() == len && score.roll.len() == len
+    assert score.head.len() == len && score.stride.len() == len && score.advance.len() == len
+    assert score.coverage > 0.98 && score.coverage < 0.99
+    assert score.hands[0] > 1.9 && score.hips[0] > 1.6
+    let hands_min = score.hands[0]
+    let hands_max = score.hands[0]
+    for i in 0..len {
+        if score.hands[i] < hands_min { hands_min = score.hands[i] }
+        if score.hands[i] > hands_max { hands_max = score.hands[i] }
+    }
+    assert hands_min < 0.6 && hands_max > 1.9
+    for i in 0..len {
+        assert score.roll[i].abs() < 1.0e-9
+        assert score.head[i].abs() < 1.0e-9
+        assert score.stride[i].abs() < 1.0e-9
+    }
+    for i in 1..len { assert score.advance[i] >= score.advance[i - 1] }
+    assert score.advance[len - 1] > 2.0
+    let marked = perf_behav_reduce_take(take, .Some(b))?
+    assert marked.beats.grasp == score.beats.grasp && marked.coverage == score.coverage
+    assert (marked.hands[0] - score.hands[0]).abs() < 1.0e-12
+    let rooted = perf_behav_reduce_take(perf_behav_test_source(true), .None)?
+    assert rooted.advance[rooted.advance.len() - 1] > score.advance[len - 1]
+    let bad_version = PerfBehavTake { version: 2, fps: 30, frames: perf_landmarks_zeros(61, 33), root_m: vec_zeros(0) }
+    assert (try perf_behav_reduce_take(bad_version, .None)).is_err()
+    let blank = PerfBehavTake { version: 1, fps: 30, frames: perf_landmarks_zeros(61, 33), root_m: vec_zeros(0) }
+    assert (try perf_behav_reduce_take(blank, .None)).is_err()
+    assert (try perf_behav_reduce_take(take, .Some([0, 1, 2, 3, 4, 5]))).is_err()
+}

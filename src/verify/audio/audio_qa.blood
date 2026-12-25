@@ -1,0 +1,374 @@
+/// Extended signal-level audio QA (`AudioQaConfig`, `AudioQaReport`, `analyze_audio_qa`):
+/// wraps `audio.analyze_qa_loop` (`QaReport`: LUFS, dBTP, LRA, crest, spectral bands, `< 120 Hz`
+/// stereo side energy, stereo phase correlation, DC offset, click count, loop `seam_delta`) and
+/// adds per-channel signed DC offset, start/end-of-file (SOF/EOF) hard-chop detection, and a
+/// sliding-window quiet-frame high-frequency noise-floor step detector.
+namespace bloodshot
+
+/// Configurable thresholds for `analyze_audio_qa`.
+pub struct AudioQaConfig {
+    /// Maximum absolute per-channel DC offset (linear, 0..1).
+    pub max_dc_offset: f32 = 0.005
+    /// Maximum allowed sample-step click discontinuities.
+    pub max_clicks: u64 = 0
+    /// Minimum Pearson L/R stereo correlation for non-silent audio (`rms_dbfs > -90.0`).
+    pub min_stereo_corr: f32 = 0.15
+    /// Maximum allowed `< 120 Hz` stereo side energy in dBFS (`0.0` leaves it permissive).
+    pub max_sub_side_db: f32 = 0.0
+    /// Treat the clip as a seamless cyclic loop: checks `seam_delta` and skips SOF/EOF chop checks.
+    pub is_loop: bool = false
+    /// Maximum allowed cyclic wrap-around sample step when `is_loop` is true.
+    pub max_seam_delta: f32 = 0.05
+    /// Exempt the start of file from the hard-chop check (intentional hard-in cut).
+    pub allow_sof_hard_cut: bool = false
+    /// Exempt the end of file from the hard-chop check (intentional hard-out cut).
+    pub allow_eof_hard_cut: bool = false
+    /// Edge window length in milliseconds for SOF/EOF hard-chop detection.
+    pub edge_window_ms: u32 = 20u32
+    /// Maximum allowed RMS level (dBFS) in the SOF/EOF edge window.
+    pub edge_max_rms_dbfs: f32 = -45.0
+    /// Maximum allowed sample peak (dBFS) in the SOF/EOF edge window.
+    pub edge_max_peak_dbfs: f32 = -45.0
+    /// Analysis window length in milliseconds for HF noise-floor step detection.
+    pub hf_window_ms: u32 = 100u32
+    /// One-pole high-pass cutoff frequency in Hz for isolating hiss / HF room tone.
+    pub hf_cutoff_hz: f32 = 4000.0
+    /// Only windows whose broadband RMS is at or below this level (dBFS) count as quiet frames.
+    pub hf_quiet_max_rms_dbfs: f32 = -30.0
+    /// At least the louder side of a quiet-window HF step must exceed this floor (dBFS).
+    pub hf_floor_min_dbfs: f32 = -55.0
+    /// Maximum allowed step (dB) between consecutive steady quiet-frame HF floors.
+    pub hf_max_step_db: f32 = 6.0
+    /// Consecutive quiet windows required to establish a steady HF floor (avoids transient tails).
+    pub hf_min_quiet_windows: u32 = 2u32
+    /// Maximum spread (dB) across `hf_min_quiet_windows` for a quiet block to count as steady.
+    pub hf_steady_spread_db: f32 = 4.0
+}
+
+pub fn AudioQaConfig.default() -> AudioQaConfig { AudioQaConfig {} }
+
+/// One detected jump in the quiet-frame high-frequency noise floor.
+@derive(Copy, Eq, Show)
+pub struct HfFloorStep {
+    pub at_ms: u64
+    pub from_dbfs: f32
+    pub to_dbfs: f32
+    pub step_db: f32
+}
+
+/// Complete signal-level audio QA verdict combining `audio.QaReport` with edge-chop and HF-floor checks.
+pub struct AudioQaReport {
+    pub qa: audio.QaReport
+    pub finite: bool
+    pub dc_offset_l: f32
+    pub dc_offset_r: f32
+    pub sof_rms_dbfs: f32
+    pub sof_peak_dbfs: f32
+    pub sof_chop: bool
+    pub eof_rms_dbfs: f32
+    pub eof_peak_dbfs: f32
+    pub eof_chop: bool
+    pub hf_floor_steps: Vec<HfFloorStep>
+    pub max_hf_step_db: f32
+    pub lufs_ok: bool
+    pub dc_ok: bool
+    pub clicks_ok: bool
+    pub corr_ok: bool
+    pub sub_side_ok: bool
+    pub seam_ok: bool
+    pub edge_ok: bool
+    pub hf_floor_ok: bool
+    pub passed: bool
+}
+
+@derive(Copy)
+priv struct EdgeStats {
+    rms_dbfs: f32
+    peak_dbfs: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_edge_window(samples: [f32], start_f: u64, end_f: u64) -> EdgeStats {
+    let total = samples.len / 2
+    let lo = std.num.min<u64>(start_f, total)
+    let hi = std.num.min<u64>(end_f, total)
+    if hi <= lo {
+        return EdgeStats { rms_dbfs: -120.0, peak_dbfs: -120.0 }
+    }
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    for fi in lo..hi {
+        let l = samples[fi * 2].to_f64()
+        let r = samples[fi * 2 + 1].to_f64()
+        sum_sq = sum_sq + 0.5 * (l * l + r * r)
+        let al = l.abs()
+        let ar = r.abs()
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+    }
+    let rms = std.f64.sqrt(sum_sq / (hi - lo).to_f64())
+    EdgeStats { rms_dbfs: linear_to_db(rms), peak_dbfs: linear_to_db(peak) }
+}
+
+@derive(Copy)
+priv struct QuietWin {
+    at_ms: u64
+    hf_db: f32
+    quiet: bool
+}
+
+/// Detects sudden steps in the quiet-frame high-frequency noise floor using a one-pole high-pass
+/// filter and a sliding `hf_min_quiet_windows` steady-floor tracker. Decaying SFX tails whose
+/// window-to-window spread exceeds `hf_steady_spread_db` are ignored so only sustained hiss or
+/// room-tone jumps between shots/segments trigger.
+priv fn detect_hf_floor_steps(
+    samples: [f32],
+    sr: u32,
+    cfg: AudioQaConfig,
+) -> (Vec<HfFloorStep>, f32) {
+    let steps: Vec<HfFloorStep> = []
+    let frames = samples.len / 2
+    let sr_u = sr.to_u64()
+    if frames == 0 || sr_u == 0 || cfg.hf_window_ms == 0u32 {
+        return (steps, 0.0)
+    }
+    let win_f = (sr_u * cfg.hf_window_ms.to_u64()) / 1000
+    if win_f < 8 || frames < win_f * 2 {
+        return (steps, 0.0)
+    }
+
+    // One-pole high-pass filter coefficient: y[n] = alpha * (y[n-1] + x[n] - x[n-1]).
+    let sr_f = sr.to_f64()
+    let fc_raw = cfg.hf_cutoff_hz.to_f64()
+    let nyq = sr_f * 0.49
+    let fc = if fc_raw <= 10.0 { 10.0 } else if fc_raw > nyq { nyq } else { fc_raw }
+    let rc = 1.0 / (std.f64.TAU * fc)
+    let dt = 1.0 / sr_f
+    let alpha = rc / (rc + dt)
+
+    let n_wins = frames / win_f
+    let wins: Vec<QuietWin> = Vec.with_capacity(n_wins)
+    let prev_xl: f64 = 0.0
+    let prev_xr: f64 = 0.0
+    let prev_yl: f64 = 0.0
+    let prev_yr: f64 = 0.0
+    let inv_w = 1.0 / win_f.to_f64()
+
+    for wi in 0..n_wins {
+        let base = wi * win_f
+        let bb_sq: f64 = 0.0
+        let hf_sq: f64 = 0.0
+        for j in 0..win_f {
+            let idx = (base + j) * 2
+            let xl = samples[idx].to_f64()
+            let xr = samples[idx + 1].to_f64()
+            let yl = alpha * (prev_yl + xl - prev_xl)
+            let yr = alpha * (prev_yr + xr - prev_xr)
+            prev_xl = xl
+            prev_xr = xr
+            prev_yl = yl
+            prev_yr = yr
+            bb_sq = bb_sq + 0.5 * (xl * xl + xr * xr)
+            hf_sq = hf_sq + 0.5 * (yl * yl + yr * yr)
+        }
+        let bb_db = linear_to_db(std.f64.sqrt(bb_sq * inv_w))
+        let hf_db = linear_to_db(std.f64.sqrt(hf_sq * inv_w))
+        let at_ms = (base * 1000) / sr_u
+        wins.push(QuietWin { at_ms, hf_db, quiet: bb_db <= cfg.hf_quiet_max_rms_dbfs })
+    }
+
+    let k: u64 = if cfg.hf_min_quiet_windows == 0u32 { 1 } else { cfg.hf_min_quiet_windows.to_u64() }
+    if n_wins < k { return (steps, 0.0) }
+
+    let has_prev = false
+    let prev_floor: f32 = -120.0
+    let max_step: f32 = 0.0
+    for i in 0..(n_wins - k + 1) {
+        let all_quiet = true
+        let lo: f32 = 120.0
+        let hi: f32 = -120.0
+        let sum: f64 = 0.0
+        for j in 0..k {
+            let w = wins[i + j]
+            if !w.quiet {
+                all_quiet = false
+                break
+            }
+            if w.hf_db < lo { lo = w.hf_db }
+            if w.hf_db > hi { hi = w.hf_db }
+            sum = sum + w.hf_db.to_f64()
+        }
+        if !all_quiet { continue }
+        // Blocks completely at or below the floor threshold count as steady silence/low floor.
+        let steady = hi <= cfg.hf_floor_min_dbfs || (hi - lo) <= cfg.hf_steady_spread_db
+        if !steady { continue }
+        let floor_db = (sum / k.to_f64()).to_f32()
+        let louder = if floor_db > prev_floor { floor_db } else { prev_floor }
+        if has_prev && louder > cfg.hf_floor_min_dbfs {
+            let delta = (floor_db - prev_floor).abs()
+            if delta > max_step { max_step = delta }
+            if delta > cfg.hf_max_step_db {
+                steps.push(HfFloorStep {
+                    at_ms: wins[i].at_ms
+                    from_dbfs: prev_floor
+                    to_dbfs: floor_db
+                    step_db: floor_db - prev_floor
+                })
+            }
+        }
+        prev_floor = floor_db
+        has_prev = true
+    }
+    (steps, max_step)
+}
+
+/// Evaluates `buf` with `audio.analyze_qa_loop` plus per-channel DC offset, SOF/EOF hard-chop,
+/// and sliding-window HF noise-floor step checks.
+pub fn analyze_audio_qa(
+    buf: audio.Buffer,
+    gate: AudioGateConfig,
+    config: AudioQaConfig,
+) -> AudioQaReport {
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    let frames = buf.frames()
+    let target_lufs = 0.5 * (gate.min_lufs + gate.max_lufs)
+    let lufs_tol = (0.5 * (gate.max_lufs - gate.min_lufs)).abs()
+    let seam_opt: Option<f32> = if config.is_loop { .Some(config.max_seam_delta) } else { .None }
+    let qa = audio.analyze_qa_loop(buf, target_lufs, lufs_tol, gate.max_true_peak_dbtp, seam_opt)
+
+    if frames == 0 || !std.f32.is_finite(qa.rms_dbfs) || !std.f32.is_finite(qa.dc_offset) {
+        let nan_v = std.f32.from_bits(0x7FC0_0000)
+        let dc_v: f32 = if frames == 0 { 0.0 } else { nan_v }
+        let lv_v: f32 = if frames == 0 { -120.0 } else { nan_v }
+        return AudioQaReport {
+            qa
+            finite: frames == 0
+            dc_offset_l: dc_v
+            dc_offset_r: dc_v
+            sof_rms_dbfs: lv_v
+            sof_peak_dbfs: lv_v
+            sof_chop: false
+            eof_rms_dbfs: lv_v
+            eof_peak_dbfs: lv_v
+            eof_chop: false
+            hf_floor_steps: []
+            max_hf_step_db: 0.0
+            lufs_ok: false
+            dc_ok: false
+            clicks_ok: false
+            corr_ok: false
+            sub_side_ok: false
+            seam_ok: false
+            edge_ok: false
+            hf_floor_ok: false
+            passed: false
+        }
+    }
+
+    let samples = buf.samples.view_of()
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    for fi in 0..frames {
+        sum_l = sum_l + samples[fi * 2].to_f64()
+        sum_r = sum_r + samples[fi * 2 + 1].to_f64()
+    }
+    let inv_n = 1.0 / frames.to_f64()
+    let dc_l = (sum_l * inv_n).to_f32()
+    let dc_r = (sum_r * inv_n).to_f32()
+
+    let edge_f_raw = (sr.to_u64() * config.edge_window_ms.to_u64()) / 1000
+    let edge_f = if edge_f_raw == 0 { 1 } else if edge_f_raw > frames { frames } else { edge_f_raw }
+    let sof = measure_edge_window(samples, 0, edge_f)
+    let eof = measure_edge_window(samples, frames - edge_f, frames)
+    let sof_hot = sof.rms_dbfs > config.edge_max_rms_dbfs || sof.peak_dbfs > config.edge_max_peak_dbfs
+    let eof_hot = eof.rms_dbfs > config.edge_max_rms_dbfs || eof.peak_dbfs > config.edge_max_peak_dbfs
+    let sof_chop = !config.is_loop && !config.allow_sof_hard_cut && config.edge_window_ms > 0u32 && sof_hot
+    let eof_chop = !config.is_loop && !config.allow_eof_hard_cut && config.edge_window_ms > 0u32 && eof_hot
+
+    let (hf_steps, max_hf_step) = detect_hf_floor_steps(samples, sr, config)
+
+    let lufs_ok = qa.integrated_lufs >= gate.min_lufs
+        && qa.integrated_lufs <= gate.max_lufs
+        && qa.true_peak_dbtp <= gate.max_true_peak_dbtp
+        && qa.clipped_samples <= gate.max_clipped
+    let dc_ok = dc_l.abs() <= config.max_dc_offset && dc_r.abs() <= config.max_dc_offset
+    let clicks_ok = qa.click_count <= config.max_clicks
+    let corr_ok = qa.rms_dbfs <= -90.0 || qa.stereo_correlation >= config.min_stereo_corr
+    let sub_side_ok = !std.f32.is_finite(qa.sub_side_db) || qa.sub_side_db <= config.max_sub_side_db
+    let seam_ok = !config.is_loop || qa.seam_ok
+    let edge_ok = !sof_chop && !eof_chop
+    let hf_floor_ok = hf_steps.len() == 0
+    let passed = lufs_ok && dc_ok && clicks_ok && corr_ok && sub_side_ok && seam_ok && edge_ok && hf_floor_ok
+
+    AudioQaReport {
+        qa
+        finite: true
+        dc_offset_l: dc_l
+        dc_offset_r: dc_r
+        sof_rms_dbfs: sof.rms_dbfs
+        sof_peak_dbfs: sof.peak_dbfs
+        sof_chop
+        eof_rms_dbfs: eof.rms_dbfs
+        eof_peak_dbfs: eof.peak_dbfs
+        eof_chop
+        hf_floor_steps: move hf_steps
+        max_hf_step_db: max_hf_step
+        lufs_ok
+        dc_ok
+        clicks_ok
+        corr_ok
+        sub_side_ok
+        seam_ok
+        edge_ok
+        hf_floor_ok
+        passed
+    }
+}
+
+priv fn aqa_num(v: f32, decimals: u32) -> str {
+    if std.f32.is_finite(v) { bloodshot.measure.fmt_f(v.to_f64(), decimals) } else { "null" }
+}
+
+/// Formats `r` as a compact single-line RFC 8259 JSON object (`null` for non-finite values).
+pub fn AudioQaReport.to_json(r: AudioQaReport) -> str {
+    let q = r.qa
+    let s: str = "{\"passed\":${r.passed},\"finite\":${r.finite},\"sample_rate\":${q.sample_rate}"
+    s.push(",\"frames\":${q.frames},\"duration_ms\":${q.duration_ms}")
+    s.push(",\"integrated_lufs\":${aqa_num(q.integrated_lufs, 2u32)},\"max_momentary_lufs\":${aqa_num(q.max_momentary_lufs, 2u32)}")
+    s.push(",\"true_peak_dbtp\":${aqa_num(q.true_peak_dbtp, 2u32)},\"lra_lu\":${aqa_num(q.lra_lu, 2u32)}")
+    s.push(",\"rms_dbfs\":${aqa_num(q.rms_dbfs, 2u32)},\"peak_dbfs\":${aqa_num(q.peak_dbfs, 2u32)}")
+    s.push(",\"crest_factor_db\":${aqa_num(q.crest_factor_db, 2u32)}")
+    s.push(",\"sub_side_db\":${aqa_num(q.sub_side_db, 2u32)},\"stereo_correlation\":${aqa_num(q.stereo_correlation, 4u32)}")
+    s.push(",\"dc_offset\":${aqa_num(q.dc_offset, 5u32)},\"dc_offset_l\":${aqa_num(r.dc_offset_l, 5u32)}")
+    s.push(",\"dc_offset_r\":${aqa_num(r.dc_offset_r, 5u32)}")
+    s.push(",\"click_count\":${q.click_count},\"max_step\":${aqa_num(q.max_step, 4u32)},\"clipped_samples\":${q.clipped_samples}")
+    s.push(",\"seam_delta\":${aqa_num(q.seam_delta, 5u32)},\"seam_ok\":${r.seam_ok}")
+    s.push(",\"sof\":{\"rms_dbfs\":${aqa_num(r.sof_rms_dbfs, 2u32)}")
+    s.push(",\"peak_dbfs\":${aqa_num(r.sof_peak_dbfs, 2u32)},\"chop\":${r.sof_chop}}")
+    s.push(",\"eof\":{\"rms_dbfs\":${aqa_num(r.eof_rms_dbfs, 2u32)}")
+    s.push(",\"peak_dbfs\":${aqa_num(r.eof_peak_dbfs, 2u32)},\"chop\":${r.eof_chop}}")
+    s.push(",\"max_hf_step_db\":${aqa_num(r.max_hf_step_db, 2u32)},\"hf_floor_steps\":[")
+    for i in 0..r.hf_floor_steps.len() {
+        if i > 0 { s.push(",") }
+        let st = r.hf_floor_steps[i]
+        s.push("{\"at_ms\":${st.at_ms},\"from_dbfs\":${aqa_num(st.from_dbfs, 2u32)}")
+        s.push(",\"to_dbfs\":${aqa_num(st.to_dbfs, 2u32)},\"step_db\":${aqa_num(st.step_db, 2u32)}}")
+    }
+    s.push("],\"checks\":{\"lufs\":${r.lufs_ok},\"dc\":${r.dc_ok},\"clicks\":${r.clicks_ok}")
+    s.push(",\"stereo_corr\":${r.corr_ok},\"sub_side\":${r.sub_side_ok},\"seam\":${r.seam_ok}")
+    s.push(",\"edge_chop\":${r.edge_ok},\"hf_floor\":${r.hf_floor_ok}}}")
+    s
+}
+
+/// One-line human-readable summary of `r`.
+pub fn AudioQaReport.summary(r: AudioQaReport) -> str {
+    let q = r.qa
+    let tag = if r.passed { "PASS" } else { "FAIL" }
+    let s = "audio_qa $tag: LUFS=${aqa_num(q.integrated_lufs, 2u32)} dBTP=${aqa_num(q.true_peak_dbtp, 2u32)}"
+    s.push(" LRA=${aqa_num(q.lra_lu, 2u32)} crest=${aqa_num(q.crest_factor_db, 2u32)}")
+    s.push(" corr=${aqa_num(q.stereo_correlation, 3u32)} sub_side=${aqa_num(q.sub_side_db, 1u32)}dB")
+    s.push(" dc=(${aqa_num(r.dc_offset_l, 4u32)},${aqa_num(r.dc_offset_r, 4u32)})")
+    s.push(" clicks=${q.click_count} seam=${aqa_num(q.seam_delta, 4u32)}")
+    s.push(" sof_chop=${r.sof_chop} eof_chop=${r.eof_chop} hf_steps=${r.hf_floor_steps.len()}")
+    s
+}

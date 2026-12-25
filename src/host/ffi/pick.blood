@@ -1,0 +1,430 @@
+/// Single-pixel 3D hit, reflection ray, and per-light attribution inspector (`--pick x,y`).
+/// Dispatches the lazy MetalRT `pick_pixel` probe (no full-frame render, no WindowShell).
+namespace bloodshot
+
+priv const PICK_HEADER_FLOATS: u64 = 48
+priv const PICK_LIGHT_FLOATS: u64 = 16
+priv const PICK_MAX_LIGHTS: u64 = 64
+priv const PICK_TOTAL_FLOATS: u64 = PICK_HEADER_FLOATS + PICK_MAX_LIGHTS * PICK_LIGHT_FLOATS
+
+@derive(Copy, std.Json)
+priv struct PickPixel { x: u32, y: u32 }
+
+@derive(Copy, std.Json)
+priv struct PickSize { w: u32, h: u32 }
+
+@derive(std.Json)
+priv struct PickAim {
+    dist_m: f32
+    pos: Vec<f32>
+}
+
+@derive(Copy, std.Json)
+priv struct PickReflectHit {
+    hit: bool
+    @std.Json(omit_empty: true) instance_id: Option<u32> = .None
+    is_light: bool = false
+    is_emissive: bool = false
+    distance: f32 = 0.0
+}
+
+@derive(std.Json)
+priv struct PickLight {
+    index: u32
+    draw_index: u32
+    kind: str
+    in_reflection: bool
+    angle_from_reflect_deg: f32
+    occluded: bool
+    partially_occluded: bool
+    visibility: f32
+    dominant: str
+    luma: f32
+    unoccluded_luma: f32
+    share_pct: f32
+    rgb: Vec<f32>
+    diffuse_rgb: Vec<f32>
+    specular_rgb: Vec<f32>
+    coat_rgb: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct PickEnv {
+    in_reflection: bool
+    luma: f32
+    share_pct: f32
+    rgb: Vec<f32>
+    diffuse_rgb: Vec<f32>
+    specular_rgb: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct PickIndirect {
+    luma: f32
+    share_pct: f32
+    rgb: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct PickReport {
+    pixel: PickPixel
+    frame_size: PickSize
+    hit: bool
+    @std.Json(omit_empty: true) pos: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) normal: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) geom_normal: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) distance: Option<f32> = .None
+    @std.Json(omit_empty: true) instance_id: Option<u32> = .None
+    @std.Json(omit_empty: true) mesh_id: Option<u32> = .None
+    @std.Json(omit_empty: true) material_id: Option<u32> = .None
+    @std.Json(omit_empty: true) uv: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) albedo: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) roughness: Option<f32> = .None
+    @std.Json(omit_empty: true) metallic: Option<f32> = .None
+    @std.Json(omit_empty: true) coat: Option<f32> = .None
+    @std.Json(omit_empty: true) coat_roughness: Option<f32> = .None
+    @std.Json(omit_empty: true) view_dir: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) reflect_dir: Option<Vec<f32>> = .None
+    @std.Json(omit_empty: true) reflection_hit: Option<PickReflectHit> = .None
+    @std.Json(omit_empty: true) aim_highlight: Vec<PickAim> = []
+    @std.Json(omit_empty: true) total_lights: Option<u32> = .None
+    @std.Json(omit_empty: true) total_luma: Option<f32> = .None
+    @std.Json(omit_empty: true) exposure: Option<f32> = .None
+    lights: Vec<PickLight> = []
+    @std.Json(omit_empty: true) env: Option<PickEnv> = .None
+    @std.Json(omit_empty: true) indirect: Option<PickIndirect> = .None
+}
+
+priv fn pick_fin(x: f32) -> f32 {
+    if std.f32.is_finite(x) {
+        if x == 0.0 { 0.0 } else { x }
+    } else {
+        0.0
+    }
+}
+
+priv fn pick_luma(r: f32, g: f32, b: f32) -> f32 {
+    pick_fin(0.2126 * r + 0.7152 * g + 0.0722 * b)
+}
+
+priv fn pick_vec3(v: V3) -> Vec<f32> {
+    [pick_fin(v.x), pick_fin(v.y), pick_fin(v.z)]
+}
+
+priv fn pick_light_kind(k: u32) -> str {
+    if k == 1u32 { "softbox" }
+    else if k == 2u32 { "studio_light" }
+    else if k == 3u32 { "diffuser" }
+    else if k == 4u32 { "star" }
+    else if k == 5u32 { "spot" }
+    else if k == 6u32 { "directional" }
+    else if k == 7u32 { "silk" }
+    else if k == 8u32 { "point_light" }
+    else { "unknown" }
+}
+
+priv fn pick_dominant(dl: f32, sl: f32, cl: f32) -> str {
+    if dl <= 1.0e-12 && sl <= 1.0e-12 && cl <= 1.0e-12 { return "none" }
+    if cl >= sl && cl >= dl { return "coat" }
+    if sl >= dl { return "specular" }
+    "diffuse"
+}
+
+/// Parses `--pick x,y` into non-negative physical-pixel coordinates.
+priv fn parse_pick_xy(raw: str) -> (u64, u64) fails { Error } {
+    let s = raw.trim()
+    let comma: u64 = s.len
+    let found: u64 = 0
+    for i in 0..s.len {
+        if s.byte(i) == ',' {
+            comma = i
+            found += 1
+        }
+    }
+    if found != 1 || comma == 0 || comma + 1 >= s.len {
+        fail err(ErrorKind.Cli, "invalid --pick '$raw' (expected x,y, e.g. 940,610)")
+    }
+    let sx = s[0..comma].trim().clone()
+    let sy = s[(comma + 1)..s.len].trim().clone()
+    let x = try { cli.read_u64(sx)? } catch {
+        _ => fail err(ErrorKind.Cli, "invalid x in --pick '$raw'")
+    }
+    let y = try { cli.read_u64(sy)? } catch {
+        _ => fail err(ErrorKind.Cli, "invalid y in --pick '$raw'")
+    }
+    (x, y)
+}
+
+/// Parses optional `--pick-dist` (single positive float or comma-separated list, default `[1, 2, 3]`).
+priv fn parse_pick_dists(raw: Option<str>) -> Vec<f32> fails { Error } {
+    let .Some(text) = raw else { return [1.0, 2.0, 3.0] }
+    let s = text.trim()
+    if s.len == 0 {
+        fail err(ErrorKind.Cli, "invalid --pick-dist '' (expected positive meters, e.g. 1.5 or 1,2,3)")
+    }
+    let out: Vec<f32> = []
+    let start: u64 = 0
+    for i in 0..=s.len {
+        if i == s.len || s.byte(i) == ',' {
+            let part = s[start..i].trim().clone()
+            let v = try { std.num.parse_f64(part)? } catch {
+                _ => fail err(ErrorKind.Cli, "invalid distance in --pick-dist '$text'")
+            }
+            let vf = v.to_f32()
+            if !std.f32.is_finite(vf) || vf <= 0.0 {
+                fail err(ErrorKind.Cli, "--pick-dist values must be finite and > 0 (got '$text')")
+            }
+            out.push(vf)
+            start = i + 1
+        }
+    }
+    move out
+}
+
+priv fn pick_decode_report(raw: [f32], w: u32, h: u32, px: u32, py: u32, dists: [f32]) -> PickReport {
+    let pixel = PickPixel { x: px, y: py }
+    let frame_size = PickSize { w, h }
+    if raw.len() < PICK_TOTAL_FLOATS || raw[0] < 0.5 {
+        return PickReport { pixel, frame_size, hit: false }
+    }
+    let pos = v3(pick_fin(raw[1]), pick_fin(raw[2]), pick_fin(raw[3]))
+    let normal = v3(pick_fin(raw[4]), pick_fin(raw[5]), pick_fin(raw[6]))
+    let gnorm = v3(pick_fin(raw[7]), pick_fin(raw[8]), pick_fin(raw[9]))
+    let dist = pick_fin(raw[10])
+    let inst_id = std.f32.to_bits(raw[11])
+    let mesh_id = std.f32.to_bits(raw[12])
+    let mat_id = std.f32.to_bits(raw[13])
+    let uv: Vec<f32> = [pick_fin(raw[14]), pick_fin(raw[15])]
+    let albedo: Vec<f32> = [pick_fin(raw[16]), pick_fin(raw[17]), pick_fin(raw[18])]
+    let roughness = pick_fin(raw[19])
+    let metallic = pick_fin(raw[20])
+    let coat = pick_fin(raw[21])
+    let coat_roughness = pick_fin(raw[22])
+    let view_dir = v3(pick_fin(raw[23]), pick_fin(raw[24]), pick_fin(raw[25]))
+    let reflect_dir = v3(pick_fin(raw[26]), pick_fin(raw[27]), pick_fin(raw[28]))
+    let eye = v3(pick_fin(raw[29]), pick_fin(raw[30]), pick_fin(raw[31]))
+    let total_lights = std.f32.to_bits(raw[32])
+    let rep_lights = std.num.min<u64>(std.f32.to_bits(raw[33]).to_u64(), PICK_MAX_LIGHTS)
+    let r_id = std.f32.to_bits(raw[34])
+    let r_flags = std.f32.to_bits(raw[35])
+    let r_dist = pick_fin(raw[36])
+    let r_hit = (r_flags & 1u32) != 0u32
+    let reflection_hit = PickReflectHit {
+        hit: r_hit
+        instance_id: if r_hit { .Some(r_id) } else { .None }
+        is_light: (r_flags & 2u32) != 0u32
+        is_emissive: (r_flags & 4u32) != 0u32
+        distance: if r_hit { r_dist } else { 0.0 }
+    }
+
+    let aims: Vec<PickAim> = []
+    for i in 0..dists.len() {
+        let d = dists[i]
+        let p = aim_highlight(pos, normal, eye, d)
+        aims.push(PickAim { dist_m: d, pos: pick_vec3(p) })
+    }
+
+    let edr = pick_fin(raw[37]); let edg = pick_fin(raw[38]); let edb = pick_fin(raw[39])
+    let esr = pick_fin(raw[40]); let esg = pick_fin(raw[41]); let esb = pick_fin(raw[42])
+    let er = edr + esr; let eg = edg + esg; let eb = edb + esb
+    let env_luma = pick_luma(er, eg, eb)
+    let ir = pick_fin(raw[43]); let ig = pick_fin(raw[44]); let ib = pick_fin(raw[45])
+    let ind_luma = pick_luma(ir, ig, ib)
+    let env_in_refl = raw[46] >= 0.5
+    let exposure = pick_fin(raw[47])
+
+    let lights: Vec<PickLight> = []
+    let total_luma: f32 = env_luma + ind_luma
+    for j in 0..rep_lights {
+        let o = PICK_HEADER_FLOATS + j * PICK_LIGHT_FLOATS
+        let idx = std.f32.to_bits(raw[o])
+        let draw_idx = std.f32.to_bits(raw[o + 1])
+        let kind_id = std.f32.to_bits(raw[o + 2])
+        let fl = std.f32.to_bits(raw[o + 3])
+        let ang = pick_fin(raw[o + 4])
+        let dr = pick_fin(raw[o + 5]); let dg = pick_fin(raw[o + 6]); let db = pick_fin(raw[o + 7])
+        let sr = pick_fin(raw[o + 8]); let sg = pick_fin(raw[o + 9]); let sb = pick_fin(raw[o + 10])
+        let cr = pick_fin(raw[o + 11]); let cg = pick_fin(raw[o + 12]); let cb = pick_fin(raw[o + 13])
+        let tr = dr + sr + cr; let tg = dg + sg + cg; let tb = db + sb + cb
+        let dl = pick_luma(dr, dg, db)
+        let sl = pick_luma(sr, sg, sb)
+        let cl = pick_luma(cr, cg, cb)
+        let luma = pick_luma(tr, tg, tb)
+        let unocc = pick_fin(raw[o + 14])
+        let vis = pick_fin(raw[o + 15])
+        total_luma += luma
+        lights.push(PickLight {
+            index: idx
+            draw_index: draw_idx
+            kind: pick_light_kind(kind_id)
+            in_reflection: (fl & 1u32) != 0u32
+            angle_from_reflect_deg: ang
+            occluded: (fl & 2u32) != 0u32
+            partially_occluded: (fl & 4u32) != 0u32
+            visibility: vis
+            dominant: pick_dominant(dl, sl, cl)
+            luma
+            unoccluded_luma: unocc
+            share_pct: 0.0
+            rgb: [tr, tg, tb]
+            diffuse_rgb: [dr, dg, db]
+            specular_rgb: [sr, sg, sb]
+            coat_rgb: [cr, cg, cb]
+        })
+    }
+
+    let inv_tot: f32 = if total_luma > 1.0e-12 { 100.0 / total_luma } else { 0.0 }
+    for light in mut lights {
+        light.share_pct = pick_fin(light.luma * inv_tot)
+    }
+    // Insertion sort descending by luma (<= 64 lights), tie-break unoccluded_luma desc, index asc.
+    for i in 1..lights.len() {
+        let k = i
+        while k > 0 {
+            let a_l = lights[k].luma; let b_l = lights[k - 1].luma
+            let a_u = lights[k].unoccluded_luma; let b_u = lights[k - 1].unoccluded_luma
+            let better = a_l > b_l || (a_l == b_l && (a_u > b_u || (a_u == b_u && lights[k].index < lights[k - 1].index)))
+            if !better { break }
+            lights.swap(k - 1, k)
+            k -= 1
+        }
+    }
+
+    let env = PickEnv {
+        in_reflection: env_in_refl
+        luma: env_luma
+        share_pct: pick_fin(env_luma * inv_tot)
+        rgb: [er, eg, eb]
+        diffuse_rgb: [edr, edg, edb]
+        specular_rgb: [esr, esg, esb]
+    }
+    let indirect = PickIndirect {
+        luma: ind_luma
+        share_pct: pick_fin(ind_luma * inv_tot)
+        rgb: [ir, ig, ib]
+    }
+
+    PickReport {
+        pixel, frame_size, hit: true
+        pos: .Some(pick_vec3(pos))
+        normal: .Some(pick_vec3(normal))
+        geom_normal: .Some(pick_vec3(gnorm))
+        distance: .Some(dist)
+        instance_id: .Some(inst_id)
+        mesh_id: .Some(mesh_id)
+        material_id: .Some(mat_id)
+        uv: .Some(move uv)
+        albedo: .Some(move albedo)
+        roughness: .Some(roughness)
+        metallic: .Some(metallic)
+        coat: .Some(coat)
+        coat_roughness: .Some(coat_roughness)
+        view_dir: .Some(pick_vec3(view_dir))
+        reflect_dir: .Some(pick_vec3(reflect_dir))
+        reflection_hit: .Some(reflection_hit)
+        aim_highlight: move aims
+        total_lights: .Some(total_lights)
+        total_luma: .Some(pick_fin(total_luma))
+        exposure: .Some(exposure)
+        lights: move lights
+        env: .Some(move env)
+        indirect: .Some(move indirect)
+    }
+}
+
+/// Runs the single-pixel MetalRT probe against `g` and `s` at physical pixel `(px, py)`.
+priv fn pick_scene3d_gpu(
+    g: Geometry3D,
+    s: Scene3D,
+    w: u32,
+    h: u32,
+    px: u32,
+    py: u32,
+    dists: [f32],
+) -> PickReport needs { Host } fails { Error } {
+    if w == 0u32 || h == 0u32 || px >= w || py >= h {
+        fail err(ErrorKind.Cli, "--pick ($px,$py) exceeds frame bounds (${w}x${h} px)")
+    }
+    if s.params.len() == 0 {
+        return PickReport { pixel: PickPixel { x: px, y: py }, frame_size: PickSize { w, h }, hit: false }
+    }
+    s.patch.check()?
+    if std.os.target_os() != 1u8 {
+        fail err(ErrorKind.Host, "--pick requires the macOS MetalRT host")
+    }
+    let buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS, 0.0)
+    let out = std.buf.slice_mut<f32>(mut buf, 0, PICK_TOTAL_FLOATS)
+    let empty_tail: [f32] = []
+    let (pmesh, ptail) = if s.patch.state is .Ready {
+        (s.patch.mesh, s.patch.data.view_of())
+    } else {
+        (0u32, empty_tail)
+    }
+    if Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, s.params,
+                                 pmesh, ptail, s.mat_exts.data, s.mat_exts.ext_of_draw,
+                                 w, h, px, py, mut out) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D --pick probe failed"))
+    }
+    pick_decode_report(std.buf.slice<f32>(buf, 0, PICK_TOTAL_FLOATS), w, h, px, py, dists)
+}
+
+priv fn pick_fmt3(v: [f32]) -> str {
+    if v.len() < 3 { return "[0, 0, 0]" }
+    "[${v[0]}, ${v[1]}, ${v[2]}]"
+}
+
+priv fn pick_report_text(r: PickReport) -> str {
+    let s = "pick (${r.pixel.x}, ${r.pixel.y}) of ${r.frame_size.w}x${r.frame_size.h}: "
+    if !r.hit {
+        s.push("MISS")
+        return move s
+    }
+    let inst = r.instance_id ?? 0u32
+    let mesh = r.mesh_id ?? 0u32
+    let mat = r.material_id ?? 0u32
+    let dist = r.distance ?? 0.0
+    s.push("HIT instance=$inst mesh=$mesh material=$mat dist=$dist\n")
+    if r.pos is .Some(p) { s.push("  pos:         ${pick_fmt3(p.view_of())}\n") }
+    if r.normal is .Some(n) { s.push("  normal:      ${pick_fmt3(n.view_of())}\n") }
+    if r.geom_normal is .Some(gn) { s.push("  geom_normal: ${pick_fmt3(gn.view_of())}\n") }
+    if r.uv is .Some(uv) && uv.len() >= 2 { s.push("  uv:          [${uv[0]}, ${uv[1]}]\n") }
+    if r.albedo is .Some(a) {
+        let rg = r.roughness ?? 0.0
+        let mt = r.metallic ?? 0.0
+        let ct = r.coat ?? 0.0
+        let cr = r.coat_roughness ?? 0.0
+        s.push("  material:    albedo=${pick_fmt3(a.view_of())} rough=$rg metallic=$mt coat=$ct coat_rough=$cr\n")
+    }
+    if r.view_dir is .Some(vd) { s.push("  view_dir:    ${pick_fmt3(vd.view_of())}\n") }
+    if r.reflect_dir is .Some(rd) { s.push("  reflect_dir: ${pick_fmt3(rd.view_of())}\n") }
+    if r.reflection_hit is .Some(rh) {
+        if rh.hit {
+            let rid = rh.instance_id ?? 0u32
+            s.push("  reflect_hit: instance=$rid dist=${rh.distance} light=${rh.is_light} emissive=${rh.is_emissive}\n")
+        } else {
+            s.push("  reflect_hit: miss (env)\n")
+        }
+    }
+    for i in 0..r.aim_highlight.len() {
+        let a = r.aim_highlight[i]
+        s.push("  aim @ ${a.dist_m}m:   ${pick_fmt3(a.pos.view_of())}\n")
+    }
+    let tl = r.total_lights ?? 0u32
+    let tlum = r.total_luma ?? 0.0
+    s.push("  lights (${r.lights.len()}/$tl, total_luma=$tlum):\n")
+    for i in 0..r.lights.len() {
+        let l = r.lights[i]
+        let occ = if l.occluded { " OCCLUDED" } else if l.partially_occluded { " PARTIAL" } else { "" }
+        let rf = if l.in_reflection { " IN_REFL" } else { "" }
+        s.push("    #${l.index} (draw ${l.draw_index}, ${l.kind}): ${l.share_pct}% luma=${l.luma} [${l.dominant}] ")
+        s.push("angle=${l.angle_from_reflect_deg}deg$rf$occ rgb=${pick_fmt3(l.rgb.view_of())}\n")
+    }
+    if r.env is .Some(e) {
+        let rf = if e.in_reflection { " IN_REFL" } else { "" }
+        s.push("    env: ${e.share_pct}% luma=${e.luma}$rf rgb=${pick_fmt3(e.rgb.view_of())}\n")
+    }
+    if r.indirect is .Some(ind) {
+        s.push("    indirect: ${ind.share_pct}% luma=${ind.luma} rgb=${pick_fmt3(ind.rgb.view_of())}")
+    }
+    move s
+}

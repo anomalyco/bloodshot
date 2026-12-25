@@ -1,0 +1,271 @@
+/// Random-access stereo analysis. Allocate an `AudioSpectrum` once, then `at(buf, t_ns)`
+/// replaces the whole spectrum; the workspace carries no signal history. `power[k]` is
+/// one-sided mean-square energy at `k * bin_hz`. `log_bands` writes into caller storage.
+namespace bloodshot
+
+/// Maximum accepted sample rate (768 kHz): caps malformed headers so even the largest `u64`
+/// timestamp converts to an audio sample without overflowing a window.
+priv const AUDIO_MAX_SAMPLE_RATE: u32 = 768000u32
+
+/// Canonical sample-rate normalization shared across `src/audio/`: maps `0` to `fallback`
+/// (itself clamped to `AUDIO_MAX_SAMPLE_RATE`) and caps malformed headers above 768 kHz.
+@inline @budget(max_heap_allocs: 0)
+priv fn audio_rate_or(sample_rate: u32, fallback: u32) -> u32 {
+    let raw = if sample_rate == 0u32 { fallback } else { sample_rate }
+    std.num.min<u32>(raw, AUDIO_MAX_SAMPLE_RATE)
+}
+
+/// Canonical sample-rate normalization defaulting `0` to `audio.SR` and capping at 768 kHz.
+@inline @budget(max_heap_allocs: 0)
+priv fn audio_rate_or_default(sample_rate: u32) -> u32 {
+    audio_rate_or(sample_rate, audio.SR)
+}
+
+/// Match the mixer's zero-rate fallback, capped at 768 kHz.
+@inline @budget(max_heap_allocs: 0)
+priv fn analysis_rate(buf: audio.Buffer) -> u32 {
+    audio_rate_or_default(buf.sample_rate)
+}
+
+/// Ignore an unpaired trailing sample. Non-finite PCM reads as silence; finite overloads
+/// saturate at digital full scale, including in the time-domain meters and onset picker.
+@inline @budget(max_heap_allocs: 0)
+priv fn analysis_pcm(x: f32) -> f32 {
+    if std.f32.is_finite(x) { audio.clamp_f32(x, -1.0, 1.0) } else { 0.0 }
+}
+
+pub struct AudioSpectrum {
+    pub bin_hz: f64
+    pub power: Vec<f32>
+    pub window: Vec<f32>
+    pub re: Vec<f32>
+    pub im: Vec<f32>
+}
+
+/// Periodic Hann window, rounded up to a radix-2 size in 64..32768 (2048 = 42.7 ms at 48 kHz).
+pub fn AudioSpectrum.new(points: u64) -> AudioSpectrum {
+    let n: u64 = 64
+    while n < points && n < 32768 { n = n << 1 }
+    let window: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let phase = std.f64.TAU * i.to_f64() / n.to_f64()
+        window.push((0.5 - 0.5 * std.f64.cos(phase)).to_f32())
+    }
+    AudioSpectrum {
+        bin_hz: 0.0
+        power: Vec.filled(n / 2 + 1, 0.0)
+        window
+        re: Vec.filled(n, 0.0)
+        im: Vec.filled(n, 0.0)
+    }
+}
+
+/// Centre on the nearest audio sample and zero-pad both edges. The onset pass takes
+/// first differences before windowing; display spectra retain the unfiltered signal.
+@budget(max_heap_allocs: 0)
+priv fn spectrum_frame(mut s: AudioSpectrum, buf: audio.Buffer, centre: u64, changes: bool) {
+    let n = s.window.len()
+    let half = n / 2
+    let frames = buf.samples.len() / 2
+    s.bin_hz = analysis_rate(buf).to_f64() / n.to_f64()
+    let lo = if centre < half { std.num.min<u64>(n, half - centre) } else { 0u64 }
+    let start_frame = if centre >= half { centre - half } else { 0u64 }
+    let avail = if start_frame < frames { frames - start_frame } else { 0u64 }
+    let hi = lo + std.num.min<u64>(n - lo, avail)
+    for i in 0..lo {
+        s.re[i] = 0.0
+        s.im[i] = 0.0
+    }
+    if changes {
+        if lo < hi {
+            let prev_ix = if start_frame > 0 { (start_frame - 1) * 2 } else { 0u64 }
+            let prev_l = analysis_pcm(buf.samples[prev_ix])
+            let prev_r = analysis_pcm(buf.samples[prev_ix + 1])
+            let ix = start_frame * 2
+            for i in lo..hi {
+                let left = analysis_pcm(buf.samples[ix])
+                let right = analysis_pcm(buf.samples[ix + 1])
+                let w = s.window[i]
+                s.re[i] = (left - prev_l) * w
+                s.im[i] = (right - prev_r) * w
+                prev_l = left
+                prev_r = right
+                ix += 2
+            }
+        }
+    } else {
+        let ix = start_frame * 2
+        for i in lo..hi {
+            let w = s.window[i]
+            s.re[i] = analysis_pcm(buf.samples[ix]) * w
+            s.im[i] = analysis_pcm(buf.samples[ix + 1]) * w
+            ix += 2
+        }
+    }
+    for i in hi..n {
+        s.re[i] = 0.0
+        s.im[i] = 0.0
+    }
+
+    // Pack L+iR into one complex transform. Folding the mirrored powers cancels the
+    // cross terms: |Z[k]|² + |Z[N-k]|² = 2(|L[k]|² + |R[k]|²), even in anti-phase.
+    // Divide by two channels and the Hann power gain (3/8). DC and Nyquist occur once.
+    audio.fft_radix2_inplace(mut s.re, mut s.im, n)
+    let scale = 1.0 / (0.75 * n.to_f32() * n.to_f32())
+    for k in 0..half + 1 {
+        let energy = s.re[k] * s.re[k] + s.im[k] * s.im[k]
+        if k > 0 && k < half {
+            let j = n - k
+            energy += s.re[j] * s.re[j] + s.im[j] * s.im[j]
+        }
+        s.power[k] = energy * scale
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AudioSpectrum.at(mut s: AudioSpectrum, buf: audio.Buffer, t_ns: u64) {
+    spectrum_frame(mut s, buf, audio.ns_to_frame(t_ns, analysis_rate(buf)), false)
+}
+
+/// Geometric edges from `low_hz` to `high_hz` (capped at Nyquist). Split each bin's energy
+/// by fractional overlap, so sub-bin bass bands don't flash between full and empty. DC is
+/// excluded. Empty, non-positive, reversed and non-finite ranges write silence. O(N + bins).
+@budget(max_heap_allocs: 0)
+pub fn AudioSpectrum.log_bands(s: AudioSpectrum, low_hz: f32, high_hz: f32, mut bands: [f32]) {
+    if bands.len == 0 { return }
+    let half = s.power.len() - 1
+    let nyquist = half.to_f64() * s.bin_hz
+    let low = low_hz.to_f64()
+    let high = std.num.min<f64>(high_hz.to_f64(), nyquist)
+    if !(low > 0.0 && high > low) || !std.f32.is_finite(high_hz) {
+        for b in mut bands { b = 0.0 }
+        return
+    }
+    let ratio = std.f64.pow(high / low, 1.0 / bands.len.to_f64())
+    let edge = low / s.bin_hz
+    let k = std.num.max<u64>(1, (edge + 0.5).to_u64())
+    let high_bin = high / s.bin_hz
+    for i in 0..bands.len {
+        let end = if i + 1 == bands.len { high_bin } else { edge * ratio }
+        let sum: f64 = 0.0
+        let done = false
+        if k < half {
+            let left = k.to_f64() - 0.5
+            if left < end && left < edge {
+                let right = left + 1.0
+                let overlap = std.num.min<f64>(end, right) - edge
+                if overlap > 0.0 { sum += s.power[k].to_f64() * overlap }
+                if right > end { done = true } else { k += 1 }
+            }
+            if !done && end >= 0.5 {
+                let stop = std.num.min<u64>(half, (end - 0.5).to_u64() + 1)
+                while stop > k && (stop - 1).to_f64() + 0.5 > end { stop -= 1 }
+                while k < stop {
+                    sum += s.power[k].to_f64()
+                    k += 1
+                }
+            }
+        }
+        if !done {
+            while k <= half {
+                let left = k.to_f64() - 0.5
+                if !(left < end) { break }
+                let right = left + (if k == half { 0.5 } else { 1.0 })
+                let overlap = std.num.min<f64>(end, right) - std.num.max<f64>(edge, left)
+                if overlap > 0.0 {
+                    sum += s.power[k].to_f64() * (if k == half { overlap * 2.0 } else { overlap })
+                }
+                if right > end { break }
+                k += 1
+            }
+        }
+        bands[i] = sum.to_f32()
+        edge = end
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "audio.analysis: bin-centred sine conserves power through 64 log bands, even in anti-phase" {
+    for sr in [44100u32, 48000u32] {
+        let hz = sr.to_f64() / 32.0
+        let buf = synthesize_sine_stereo(sr, 0.25, hz, 0.8)
+        for i in 0..buf.samples.len() / 2 { buf.samples[2 * i + 1] = -buf.samples[2 * i] }
+        let s = AudioSpectrum.new(2048)
+        s.at(buf, ms(113))
+        assert s.bin_hz * 64.0 == hz
+        let peak: u64 = 0
+        let energy: f32 = 0.0
+        for k in 0..s.power.len() {
+            if s.power[k] > s.power[peak] { peak = k }
+            energy += s.power[k]
+        }
+        assert peak == 64 && (energy - 0.32).abs() < 0.00001
+
+        // 8 octaves, 8 bands/octave. Place the tone in the middle of band 40.
+        let bands: [f32; 64] = [0.0; 64]
+        let low = (hz / std.f64.pow(2.0, 40.5 / 8.0)).to_f32()
+        s.log_bands(low, low * 256.0, mut bands)
+        assert (bands[40] - 0.32).abs() < 0.00001
+        let all: [f32; 1] = [0.0; 1]
+        s.log_bands(1.0, 50000.0, mut all)
+        assert (all[0] - energy).abs() < 0.00001
+    }
+}
+
+test "audio.analysis: DC, Nyquist, edge padding, malformed PCM and seeks overwrite scratch" {
+    let s = AudioSpectrum.new(1000)
+    let buf = audio.Buffer { sample_rate: 0u32, samples: Vec.filled(4096, 1.0) }
+    s.at(buf, ms(21))
+    assert s.power.len() == 513 && (s.power[0] - 2.0 / 3.0).abs() < 0.00001
+    assert (s.power[1] - 1.0 / 3.0).abs() < 0.00001
+    for i in 0..1024 {
+        buf.samples[4 * i] = -2.0
+        buf.samples[4 * i + 1] = -1.0
+    }
+    s.at(buf, ms(21))
+    let saved = s.power[512]
+    assert (saved - 2.0 / 3.0).abs() < 0.00001
+    let bands: [f32; 3] = [1.0; 3]
+    s.log_bands(23976.5625, 24000.0, mut bands)
+    assert (bands[0] + bands[1] + bands[2] - saved).abs() < 0.00001
+    s.at(buf, 0)
+    assert s.power[512] < saved && s.power[512] > 0.0
+    s.at(buf, 0xffffffffffffffffu64)
+    for p in s.power { assert p == 0.0 }
+    s.at(buf, ms(21))
+    assert s.power[512] == saved
+
+    let one = audio.Buffer { sample_rate: 48000u32, samples: [1.0, -1.0] }
+    s.at(one, 0)
+    let total: f32 = 0.0
+    for p in s.power { total += p }
+    assert (total - 1.0 / (1024.0 * 0.375)).abs() < 0.000001
+
+    let bad = audio.Buffer { sample_rate: 0xffffffffu32, samples: [std.f32.NAN, std.f32.INFINITY, 1.0] }
+    s.at(bad, 0)
+    for p in s.power { assert p == 0.0 }
+    for high in [0.0f32, 10.0f32, std.f32.INFINITY, std.f32.NAN] {
+        s.log_bands(20.0, high, mut bands)
+        for v in bands { assert v == 0.0 }
+    }
+    s.at(audio.Buffer { sample_rate: 0u32, samples: [] }, 0)
+    assert s.power[0] == 0.0
+}
+
+test "audio.analysis: a warm stereo spectrum and 64 bands allocate nothing" {
+    let buf = synthesize_sine_stereo(48000u32, 1.0, 997.0, 0.5)
+    let s = AudioSpectrum.new(2048)
+    let bands: [f32; 64] = [0.0; 64]
+    s.at(buf, 0)
+    s.log_bands(20.0, 20000.0, mut bands)
+    let count = std.perf.heap_allocs()
+    let sum: f32 = 0.0
+    for i in 0..120 {
+        s.at(buf, frame_to_ns(i, Fps(120u32)))
+        s.log_bands(20.0, 20000.0, mut bands)
+        sum += bands[36]
+    }
+    assert std.perf.heap_allocs() == count
+    assert sum > 1.0
+}

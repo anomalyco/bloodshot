@@ -1,0 +1,613 @@
+/// Font resolution and installed face search.
+///
+/// Mirrors standalone `.ttf`/`.otf` validation, exact installed PostScript lookup,
+/// `ttcf` collection member selection, and the `fonts` CLI search reply.
+namespace bloodshot
+
+@derive(Copy)
+priv struct ProjFlTables {
+    has_fvar: bool
+    has_name: bool
+    has_cmap: bool
+    name_off: u64
+    name_len: u64
+}
+
+priv struct ProjFlFace {
+    postscript: str
+    family: str
+    style: str
+    path: str
+    postscript_l: str
+    family_l: str
+    style_l: str
+    family_style_l: str
+}
+
+priv fn proj_fl_err(message: str) -> ProjError {
+    proj_problem("font_error", "", message)
+}
+
+priv fn proj_fl_repr(s: str) -> str {
+    let has_single = s.contains("'")
+    let has_double = s.contains("\"")
+    let quote = if has_single && !has_double { "\"" } else { "'" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(quote)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' { out.push_str("\\\\") }
+        else if quote == "'" && b == '\'' { out.push_str("\\'") }
+        else if quote == "\"" && b == '"' { out.push_str("\\\"") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_str(quote)
+    out.to_str() ?? ""
+}
+
+priv fn proj_fl_tables(data: [u8], start: u64) -> ProjFlTables fails { ProjError } {
+    let sig_ok = start + 12 <= data.len() && (
+        (data[start] == 0u8 && data[start + 1] == 1u8 && data[start + 2] == 0u8 && data[start + 3] == 0u8)
+        || proj_tag_eq(data, start, "true") || proj_tag_eq(data, start, "OTTO"))
+    if !sig_ok {
+        if start > 0 { fail proj_fl_err("invalid font collection member") }
+        fail proj_fl_err("expected a standalone TrueType or OpenType font, not a collection")
+    }
+    let ntables = proj_be_u16(data, start + 4).to_u64()
+    let end = start + 12 + 16 * ntables
+    if end > data.len() { fail proj_fl_err("truncated font table directory") }
+    let seen = Set.new<u32>()
+    let out = ProjFlTables { has_fvar: false, has_name: false, has_cmap: false, name_off: 0, name_len: 0 }
+    for i in 0..ntables {
+        let at = start + 12 + 16 * i
+        let tag = proj_be_u32(data, at)
+        let off = proj_be_u32(data, at + 8).to_u64()
+        let sz = proj_be_u32(data, at + 12).to_u64()
+        let overlaps = off < end && (start == 0 || off + sz > start)
+        if seen.contains(tag) || overlaps || off + sz > data.len() {
+            fail proj_fl_err("invalid font table directory")
+        }
+        let _ = seen.insert(tag)
+        if proj_tag_eq(data, at, "fvar") { out.has_fvar = true }
+        if proj_tag_eq(data, at, "name") && sz > 0 {
+            out.has_name = true
+            out.name_off = off
+            out.name_len = sz
+        }
+        if proj_tag_eq(data, at, "cmap") && sz > 0 { out.has_cmap = true }
+    }
+    out
+}
+
+priv fn proj_fl_has_name(table: [u8], name: str) -> bool {
+    if table.len() < 6 || !proj_is_postscript_name(name) { return false }
+    let count = proj_be_u16(table, 2).to_u64()
+    let strings = proj_be_u16(table, 4).to_u64()
+    let end = 6 + 12 * count
+    if !(end <= strings && strings <= table.len()) { return false }
+    for i in 0..count {
+        let at = 6 + 12 * i
+        let platform = proj_be_u16(table, at)
+        let key = proj_be_u16(table, at + 6)
+        if key != 6u16 { continue }
+        let length = proj_be_u16(table, at + 8).to_u64()
+        let offset = proj_be_u16(table, at + 10).to_u64()
+        let start = strings + offset
+        if start + length > table.len() { continue }
+        let utf16 = platform == 0u16 || platform == 3u16
+        if utf16 {
+            if length != name.len() * 2u64 { continue }
+            let ok = for j in 0..name.len() {
+                if proj_be_u16(table, start + j * 2u64) != name.byte(j).to_u16() { break false }
+            } else { true }
+            if ok { return true }
+        } else {
+            if length != name.len() { continue }
+            let ok = for j in 0..name.len() {
+                if table[start + j] != name.byte(j) { break false }
+            } else { true }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn proj_fl_embedded(table: [u8]) -> str fails { ProjError } {
+    if table.len() < 6 { fail proj_fl_err("invalid name table") }
+    let count = proj_be_u16(table, 2).to_u64()
+    let strings = proj_be_u16(table, 4).to_u64()
+    let end = 6 + 12 * count
+    if !(end <= strings && strings <= table.len()) { fail proj_fl_err("invalid name records") }
+    let names: Vec<str> = []
+    for i in 0..count {
+        let at = 6 + 12 * i
+        let platform = proj_be_u16(table, at)
+        let key = proj_be_u16(table, at + 6)
+        if key != 6u16 { continue }
+        let length = proj_be_u16(table, at + 8).to_u64()
+        let offset = proj_be_u16(table, at + 10).to_u64()
+        let pos = strings + offset
+        if pos + length > table.len() { fail proj_fl_err("truncated PostScript name") }
+        let buf = std.bytes.Bytes.new()
+        if platform == 0u16 || platform == 3u16 {
+            if length % 2u64 != 0u64 {
+                fail proj_fl_err("missing or ambiguous embedded PostScript name")
+            }
+            let j: u64 = 0
+            while j < length {
+                let u = proj_be_u16(table, pos + j)
+                if u >= 0x80u16 {
+                    fail proj_fl_err("missing or ambiguous embedded PostScript name")
+                }
+                buf.push_byte(u.to_u8())
+                j += 2
+            }
+        } else {
+            for j in 0..length {
+                let b = table[pos + j]
+                if b >= 0x80u8 {
+                    fail proj_fl_err("missing or ambiguous embedded PostScript name")
+                }
+                buf.push_byte(b)
+            }
+        }
+        let value = buf.to_str() ?? ""
+        let dup = for k in 0..names.len() {
+            if names[k] == value { break true }
+        } else { false }
+        if !dup { names.push(value) }
+    }
+    if names.len() != 1 {
+        fail proj_fl_err("missing or ambiguous embedded PostScript name")
+    }
+    if !proj_is_postscript_name(names[0]) {
+        fail proj_fl_err("missing or ambiguous embedded PostScript name")
+    }
+    names[0].clone()
+}
+
+priv fn proj_fl_member_tables(data: [u8], name: str) -> ProjFlTables fails { ProjError } {
+    let hdr_ok = data.len() >= 12 && proj_tag_eq(data, 0, "ttcf")
+        && data[4] == 0u8 && (data[5] == 1u8 || data[5] == 2u8)
+        && data[6] == 0u8 && data[7] == 0u8
+    if !hdr_ok { fail proj_fl_err("invalid font collection header") }
+    let count = proj_be_u32(data, 8).to_u64()
+    let end = 12 + 4 * count
+    let header = end + (if data[5] == 2u8 { 12u64 } else { 0u64 })
+    if !(count >= 1 && count <= 4096) || header > data.len() {
+        fail proj_fl_err("invalid font collection directory")
+    }
+    let found: Option<ProjFlTables> = .None
+    for i in 0..count {
+        let off = proj_be_u32(data, 12 + 4 * i).to_u64()
+        if off < header { fail proj_fl_err("invalid font collection offset") }
+        let tables = proj_fl_tables(data, off)?
+        let matched = if tables.has_name {
+            proj_fl_has_name(data[tables.name_off..tables.name_off + tables.name_len], name)
+        } else {
+            false
+        }
+        if matched {
+            if found is .Some(_) {
+                fail proj_fl_err("ambiguous PostScript name ${proj_fl_repr(name)} in collection")
+            }
+            found = .Some(tables)
+        }
+    }
+    let .Some(matched) = found else {
+        fail proj_fl_err("missing embedded PostScript name ${proj_fl_repr(name)} in collection")
+    }
+    matched
+}
+
+priv fn proj_fl_installed(name: str) -> str needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let os = std.os.target_os()
+    if os == 2u8 {
+        fail proj_fl_err("Windows requires a standalone .ttf or .otf path, not a PostScript name")
+    }
+    if os == 0u8 {
+        let cmd = std.sys.command("fc-list")
+        cmd.args = ["-f", "%{postscriptname}\t%{file}\n"]
+        cmd.timeout_ns = 10_000_000_000u64
+        let ran = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, "fc-list"))
+        }
+        let ok = false
+        if ran.status is std.sys.Exit.Code { code: 0u8 } { ok = true }
+        if !ok { fail proj_fl_err("cannot list installed PostScript names with Fontconfig") }
+        let found: Vec<str> = []
+        let seen = Set.new<str>()
+        let lines = ran.stdout.lines()
+        for li in 0..lines.len() {
+            let row = lines[li].clone()
+            let tab = row.find_byte_in(0, row.len(), '\t')
+            let has_tab = tab < row.len()
+            let key = if has_tab { row[0..tab].clone() } else { row.clone() }
+            let path = if has_tab { row[(tab + 1u64)..row.len()].clone() } else { "" }
+            if key == name && path.len() > 0 {
+                let resolved = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+                if seen.insert(resolved.clone()) { found.push(resolved) }
+            }
+        }
+        if found.len() == 0 {
+            fail proj_fl_err("no installed font with exact PostScript name ${proj_fl_repr(name)}")
+        }
+        if found.len() != 1 {
+            fail proj_fl_err("ambiguous installed font ${proj_fl_repr(name)}; use an exact standalone path")
+        }
+        return found[0].clone()
+    }
+    let pair_opt = proj_os_font_lookup(name)
+    let .Some(pair) = pair_opt else {
+        fail proj_fl_err("no installed font with exact PostScript name ${proj_fl_repr(name)}")
+    }
+    if pair.0 != name {
+        fail proj_fl_err("no installed font with exact PostScript name ${proj_fl_repr(name)}")
+    }
+    pair.1.clone()
+}
+
+priv fn proj_fl_inspect(path: str, identity: std.sys.Stat, member: str) -> (str, str)
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, path))
+    }
+    defer std.sys.close_quiet(move fd)
+    let st_open = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, path))
+    }
+    if st_open != identity { fail proj_fl_err("font changed while opening it") }
+    let data = std.bytes.Bytes.new()
+    let n = try { std.sys.Fs.read_at(fd, 0, identity.len + 1u64, mut data)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, path))
+    }
+    let st_after = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, path))
+    }
+    if n != identity.len || st_after != identity { fail proj_fl_err("font changed while reading it") }
+    let d = data.view_of()
+    let tables = if member.len() > 0 { proj_fl_member_tables(d, member)? } else { proj_fl_tables(d, 0)? }
+    if tables.has_fvar { fail proj_fl_err("variable fonts are unsupported; use a static face") }
+    if !tables.has_name || !tables.has_cmap { fail proj_fl_err("missing font name or character map") }
+    let digest = proj_sha256_bytes(d)
+    if member.len() > 0 {
+        return (member.clone(), digest)
+    }
+    let os = std.os.target_os()
+    if os == 0u8 || os == 2u8 {
+        let ps = proj_fl_embedded(d[tables.name_off..tables.name_off + tables.name_len])?
+        return (ps, digest)
+    }
+    let name_opt = proj_os_font_data_ps(d)
+    let .Some(name) = name_opt else {
+        fail proj_fl_err("invalid font or missing font metadata")
+    }
+    if !proj_fl_has_name(d[tables.name_off..tables.name_off + tables.name_len], name) {
+        fail proj_fl_err("missing or invalid embedded PostScript name")
+    }
+    (name, digest)
+}
+
+priv fn proj_fl_resolve_inner(font: str, base: str) -> PJson
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let lower = proj_ascii_lower(font)
+    if lower.ends_with(".ttc") || lower.ends_with(".otc") {
+        fail proj_fl_err("font collections require an exact installed PostScript name, not a path")
+    }
+    let by_path = lower.ends_with(".ttf") || lower.ends_with(".otf")
+    let joined = ""
+    if by_path {
+        joined = if std.path.is_abs_in(std.path.host_flavor(), font) {
+            font.clone()
+        } else {
+            std.path.join(base, font)
+        }
+    } else {
+        if !proj_is_postscript_name(font) { fail proj_fl_err(PROJ_FONT_SYNTAX) }
+        joined = proj_fl_installed(font)?
+    }
+    let path = try { std.sys.Fs.resolve(joined)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, proj_sv_abs(joined)))
+    }
+    let suffix = proj_ascii_lower(proj_sv_suffix(path))
+    let collection = !by_path && (suffix == ".ttc" || suffix == ".otc")
+    if !collection && suffix != ".ttf" && suffix != ".otf" {
+        fail proj_fl_err("expected a standalone .ttf or .otf file: ${path}")
+    }
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, path))
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > PROJ_MAX_FONT_BYTES {
+        fail proj_fl_err("expected a regular font file up to 128 MiB: ${path}")
+    }
+    let member = if collection { font.clone() } else { "" }
+    let (name, digest) = proj_fl_inspect(path, st, member)?
+    let st2 = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => fail proj_fl_err(proj_cf_io_msg(kind, path))
+    }
+    if st2 != st { fail proj_fl_err("font changed while reading it: ${path}") }
+    if !by_path && name != font {
+        fail proj_fl_err("font file does not contain ${proj_fl_repr(font)}: ${path}")
+    }
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "path", PJson.Str(path.clone()))
+    pjson_obj_push(mut entries, "postscript", PJson.Str(name.clone()))
+    pjson_obj_push(mut entries, "sha256", PJson.Str(digest.clone()))
+    if collection { pjson_obj_push(mut entries, "collection", PJson.Bool(true)) }
+    PJson.Obj(move entries)
+}
+
+/// Resolve one exact font face; fails with `invalid_font` on missing or ambiguous faces.
+priv fn proj_font_resolve(font: str, base: str, field: str) -> PJson
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    proj_require(proj_str_nonblank(font) && !proj_str_has_nul(font), field, PROJ_FONT_SYNTAX)?
+    let face = PJson.Null
+    let failed = false
+    let fail_msg = ""
+    try {
+        face = proj_fl_resolve_inner(font, base)?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            failed = true
+            fail_msg = message.clone()
+        }
+    }
+    if failed { fail proj_problem("invalid_font", field, fail_msg) }
+    face
+}
+
+// ---------------------------------------------------------------------------
+// Installed font search
+// ---------------------------------------------------------------------------
+
+priv fn proj_fl_strip(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && proj_fl_space(s.byte(start)) { start += 1 }
+    while end > start && proj_fl_space(s.byte(end - 1u64)) { end -= 1 }
+    if start < end { s[start..end].clone() } else { "" }
+}
+
+priv fn proj_fl_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn proj_fl_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let in_word = false
+    for i in 0..n {
+        if proj_fl_space(text.byte(i)) {
+            if in_word {
+                out.push(text[start..i].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = i
+            in_word = true
+        }
+    }
+    if in_word { out.push(text[start..n].clone()) }
+    out
+}
+
+priv fn proj_fl_rank_cmp(a: u64, b: u64, faces: [ProjFlFace], query: str) -> Ordering {
+    let an = faces[a].postscript_l != query
+    let bn = faces[b].postscript_l != query
+    if an != bn { return if an { Ordering.Greater } else { Ordering.Less } }
+    let af = faces[a].family_l != query
+    let bf = faces[b].family_l != query
+    if af != bf { return if af { Ordering.Greater } else { Ordering.Less } }
+    let afs = faces[a].family_style_l != query
+    let bfs = faces[b].family_style_l != query
+    if afs != bfs { return if afs { Ordering.Greater } else { Ordering.Less } }
+    let o1 = proj_str_cmp(faces[a].family_l, faces[b].family_l)
+    if !(o1 is Ordering.Equal) { return o1 }
+    let ar = faces[a].style != "Regular"
+    let br = faces[b].style != "Regular"
+    if ar != br { return if ar { Ordering.Greater } else { Ordering.Less } }
+    let o2 = proj_str_cmp(faces[a].style_l, faces[b].style_l)
+    if !(o2 is Ordering.Equal) { return o2 }
+    let o3 = proj_str_cmp(faces[a].postscript, faces[b].postscript)
+    if !(o3 is Ordering.Equal) { return o3 }
+    proj_str_cmp(faces[a].path, faces[b].path)
+}
+
+priv fn proj_fl_matches(query: str) -> Vec<ProjFlFace> needs { Host } fails { ProjError } {
+    let rows_opt = proj_os_fonts_list()
+    let .Some(rows) = rows_opt else {
+        fail proj_delegate("CoreText font catalog unavailable")
+    }
+    let terms = proj_fl_words(query)
+    let faces: Vec<ProjFlFace> = []
+    let seen = Set.new<str>()
+    for i in 0..rows.len() {
+        let name = rows[i].postscript.clone()
+        let family = rows[i].family.clone()
+        let style = rows[i].style.clone()
+        let path = rows[i].path.clone()
+        if name.len() == 0 { continue }
+        let name_l = proj_ascii_lower(name)
+        let family_l = proj_ascii_lower(family)
+        let style_l = proj_ascii_lower(style)
+        let text = "${name_l} ${family_l} ${style_l}"
+        let ok = for t in 0..terms.len() {
+            if !text.contains(terms[t]) { break false }
+        } else { true }
+        if !ok { continue }
+        let key = std.bytes.Bytes.new()
+        key.push_str(name)
+        key.push_byte(0u8)
+        key.push_str(family)
+        key.push_byte(0u8)
+        key.push_str(style)
+        key.push_byte(0u8)
+        key.push_str(path)
+        let ks = key.to_str() ?? ""
+        if !seen.insert(ks) { continue }
+        let fstyle_l = "${family_l} ${style_l}"
+        faces.push(ProjFlFace {
+            postscript: name, family: family, style: style, path: path,
+            postscript_l: name_l, family_l: family_l, style_l: style_l, family_style_l: fstyle_l,
+        })
+    }
+    let order: Vec<u64> = []
+    for i in 0..faces.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { proj_fl_rank_cmp(a, b, faces.view_of(), query) })
+    let out: Vec<ProjFlFace> = Vec.with_capacity(faces.len())
+    for i in 0..order.len() {
+        let idx = order[i]
+        out.push(ProjFlFace {
+            postscript: faces[idx].postscript.clone(),
+            family: faces[idx].family.clone(),
+            style: faces[idx].style.clone(),
+            path: faces[idx].path.clone(),
+            postscript_l: faces[idx].postscript_l.clone(),
+            family_l: faces[idx].family_l.clone(),
+            style_l: faces[idx].style_l.clone(),
+            family_style_l: faces[idx].family_style_l.clone(),
+        })
+    }
+    out
+}
+
+priv fn proj_fl_rejection(name: str, path: str) -> str
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    if path.len() == 0 { return "CoreText did not report a local font file" }
+    let face = PJson.Null
+    let failed = false
+    let reason = ""
+    try {
+        face = proj_font_resolve(name, ".", "font")?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            failed = true
+            reason = message.clone()
+        }
+    }
+    if failed { return reason.clone() }
+    let ps = pjson_get_str(face, "postscript") ?? ""
+    let fpath = pjson_get_str(face, "path") ?? ""
+    if ps != name || !proj_sv_samefile(path, fpath) {
+        return "PostScript name resolves to a different face or file"
+    }
+    ""
+}
+
+priv fn proj_fl_replace_all(text: str, needle: str, repl: str) -> str {
+    if needle.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let m = needle.len()
+    let i: u64 = 0
+    while i < n {
+        if i + m <= n && text[i..i + m] == needle {
+            out.push_str(repl)
+            i += m
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Dispatch `fonts`: search installed CoreText faces and report exact project names.
+priv fn proj_dispatch_fonts(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let k: u64 = if args.len() > 0 && args[0] == "fonts" { 1u64 } else { 0u64 }
+    let search = ""
+    let limit: i64 = 8
+    let include_unavailable = false
+    let pos: Vec<str> = []
+    let i = k
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { i += 1; continue }
+        else if a == "--include-unavailable" { include_unavailable = true }
+        else if a == "--search" || a.starts_with("--search=") {
+            search = proj_take_flag_val(args, mut i, "--search")?
+        } else if a == "--limit" || a.starts_with("--limit=") {
+            let raw = proj_take_flag_val(args, mut i, "--limit")?
+            limit = proj_parse_i64_arg(raw, "--limit")?
+        } else if a == "--" {
+            i += 1
+            while i < args.len() { pos.push(args[i].clone()); i += 1 }
+            break
+        } else if a.starts_with("-") && a.len() > 1 {
+            fail proj_delegate("flag ${a}")
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1
+    }
+    if pos.len() > 0 { fail proj_delegate("unexpected argument ${pos[0]}") }
+    let _ = proj_integer(PJson.Int(limit), "limit", 1, 50)?
+    let query = proj_ascii_lower(proj_fl_strip(search))
+    let faces = proj_fl_matches(query)?
+    let rows: Vec<PJson> = []
+    let truncated = false
+    let first_issue = ""
+    let any_available = false
+    for oi in 0..faces.len() {
+        if rows.len() == limit.to_u64() {
+            truncated = true
+            break
+        }
+        let name = faces[oi].postscript.clone()
+        let path = faces[oi].path.clone()
+        let reason = proj_fl_rejection(name, path)?
+        if reason.len() > 0 && !include_unavailable {
+            if first_issue.len() == 0 {
+                let base = if path.len() > 0 {
+                    std.path.file_name(path) ?? path.clone()
+                } else {
+                    ""
+                }
+                first_issue = proj_fl_replace_all(reason, path, base)
+            }
+            continue
+        }
+        let available = reason.len() == 0
+        if available { any_available = true }
+        let re: Vec<PJsonEntry> = []
+        pjson_obj_push(mut re, "postscript", PJson.Str(name.clone()))
+        pjson_obj_push(mut re, "family", PJson.Str(faces[oi].family.clone()))
+        pjson_obj_push(mut re, "style", PJson.Str(faces[oi].style.clone()))
+        if path.len() > 0 {
+            pjson_obj_push(mut re, "path", PJson.Str(path.clone()))
+        } else {
+            pjson_obj_push(mut re, "path", PJson.Null)
+        }
+        pjson_obj_push(mut re, "available", PJson.Bool(available))
+        if !available {
+            let suffix = ": ${path}"
+            let stripped = if reason.ends_with(suffix) {
+                let cut = reason.len() - suffix.len()
+                reason[0..cut].clone()
+            } else {
+                reason.clone()
+            }
+            pjson_obj_push(mut re, "reason", PJson.Str(stripped))
+        }
+        rows.push(PJson.Obj(move re))
+    }
+    let hint: Option<str> = .None
+    if faces.len() > 0 && rows.len() == 0 {
+        hint = .Some("No usable matches: ${first_issue}. See --include-unavailable.")
+    } else if rows.len() > 0 && !any_available {
+        hint = .Some("No usable faces shown. Try a standalone font file.")
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "matches", PJson.Int(faces.len().to_i64()))
+    pjson_obj_push(mut out, "fonts", PJson.Arr(move rows))
+    if truncated { pjson_obj_push(mut out, "truncated", PJson.Bool(true)) }
+    if hint is .Some(h) { pjson_obj_push(mut out, "hint", PJson.Str(h.clone())) }
+    proj_json_encode(proj_wrap_ok(out))?
+}

@@ -1,0 +1,683 @@
+/// The composited frame as light: how the theme ground, `InkWater` / `OpticalBeam` backdrops,
+/// oriented quad fills, `Surface` bodies, upper-layer occlusion and `CinemaGrade` ambient key
+/// light add up behind a text run, for WCAG contrast, with the audit rig its tests share.
+namespace bloodshot
+
+/// Records an `InkWater` (KIND 6) packed shader rect as an under-pass backdrop for contrast checks,
+/// reading the pack-layout offsets owned by `src/shading/stamps/ink_water.blood`.
+pub fn AuditView.record_packed_shader(mut av: AuditView, local_rect: ui.Rect, seg: u32, seg_op: f32) {
+    if av.pack_scratch.len() < bloodshot.gpu.INK_HEAD_LEN { return }
+    if (av.pack_scratch[bloodshot.gpu.INK_SLOT_KIND] - bloodshot.gpu.SHADER_KIND_INK).abs() > 0.01 { return }
+    let emerge = ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_EMERGE])
+    let alpha = ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_ALPHA] * seg_op)
+    if alpha <= 0.004 { return }
+    let wine = std.num.min<f32>(std.num.max<f32>(av.pack_scratch[bloodshot.gpu.INK_SLOT_WINE], 0.0), 4.0)
+    let bg_def = ui.srgb_u8_to_linear(10u8)
+    let has_bg = av.pack_scratch.len() >= bloodshot.gpu.INK_FULL_LEN &&
+        (av.pack_scratch[bloodshot.gpu.INK_SLOT_FLAGS].to_u32() & bloodshot.gpu.INK_FLAG_HAS_BG) != 0u32
+    let bgr = if has_bg { ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_BG_R]) } else { bg_def }
+    let bgg = if has_bg { ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_BG_G]) } else { bg_def }
+    let bgb = if has_bg { ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_BG_B]) } else { bg_def }
+    let wr = ui.srgb_u8_to_linear(28u8)
+    let wg = ui.srgb_u8_to_linear(7u8)
+    let wb = ui.srgb_u8_to_linear(11u8)
+    let k = ui.clamp01(0.35 * emerge * wine)
+    av.backdrops.push(AuditBackdrop {
+        local_rect
+        r: bgr + (wr - bgr) * k
+        g: bgg + (wg - bgg) * k
+        b: bgb + (wb - bgb) * k
+        alpha
+        under: true
+        additive: false
+        seg
+    })
+}
+
+/// Premultiplied linear (`r`, `g`, `b`, `a`) laid over `c`.
+@inline @budget(max_heap_allocs: 0)
+priv fn lay_over(c: (f32, f32, f32), r: f32, g: f32, b: f32, a: f32) -> (f32, f32, f32) {
+    let inv = 1.0 - a
+    (ui.clamp01(r + c.0 * inv), ui.clamp01(g + c.1 * inv), ui.clamp01(b + c.2 * inv))
+}
+
+/// Applies `CinemaGrade`'s radial ambient key light (`src/mac/cinema_mac.m:208-212`) at `(cx, cy)`.
+@budget(max_heap_allocs: 0)
+pub fn AuditView.apply_cinema_ambient(av: AuditView, cx: f32, cy: f32, overlay: bool, c: (f32, f32, f32)) -> (f32, f32, f32) {
+    let g = av.cinema
+    if g.ambient_strength <= 0.0 { return c }
+    if g.ambient_rgb.r <= 0.0 && g.ambient_rgb.g <= 0.0 && g.ambient_rgb.b <= 0.0 { return c }
+    let vw = std.num.max<f32>(av.vw, 1.0)
+    let vh = std.num.max<f32>(av.vh, 1.0)
+    let asp = vw / vh
+    let raw_u = cx / vw
+    let raw_v = cy / vh
+    let (su, sv) = if !overlay && av.lens.is_active() {
+        av.lens.project(raw_u, raw_v, asp)
+    } else {
+        (raw_u, raw_v)
+    }
+    let a = bloodshot.gpu.ambient_at(g, su.to_f64(), sv.to_f64(), asp.to_f64())
+    (
+        ui.clamp01(c.0 + a.r.to_f32() * (1.0 - ui.clamp01(c.0))), ui.clamp01(c.1 + a.g.to_f32() * (1.0 - ui.clamp01(c.1))),
+        ui.clamp01(c.2 + a.b.to_f32() * (1.0 - ui.clamp01(c.2))),
+    )
+}
+
+@derive(Copy)
+priv struct LayProbe { seg: u32, behind: bool, lx: f32, ly: f32 }
+
+/// Lays segment `p.seg`'s surfaces that cover local (`p.lx`, `p.ly`) over `c` when `p.behind`, or
+/// returns `.None` when an opaque surface above the run hides it.
+@budget(max_heap_allocs: 0)
+priv fn AuditView.lay_surfaces(av: AuditView, p: LayProbe, c: (f32, f32, f32)) -> Option<(f32, f32, f32)> {
+    let out = c
+    for i in 0..av.surfaces.len() {
+        let s = av.surfaces[i]
+        if s.seg != p.seg || !s.local_rect.contains(p.lx, p.ly) { continue }
+        let body = s.surface.body_at((p.ly - s.local_rect.y) / std.num.max<f32>(s.local_rect.h, 1.0))
+        let a = ui.clamp01(body.3 * s.alpha)
+        if p.behind {
+            out = lay_over(out, body.0 * a, body.1 * a, body.2 * a, a)
+        } else if a >= AUDIT_OCCLUDE_ALPHA {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn AuditView.lay_backdrops(av: AuditView, p: LayProbe, under: bool, c: (f32, f32, f32)) -> (f32, f32, f32) {
+    if !p.behind { return c }
+    let out = c
+    for i in 0..av.backdrops.len() {
+        let b = av.backdrops[i]
+        if b.seg != p.seg || b.under != under || !b.local_rect.contains(p.lx, p.ly) { continue }
+        if b.additive {
+            out = (ui.clamp01(out.0 + b.r * b.alpha), ui.clamp01(out.1 + b.g * b.alpha), ui.clamp01(out.2 + b.b * b.alpha))
+        } else {
+            out = lay_over(out, b.r * b.alpha, b.g * b.alpha, b.b * b.alpha, b.alpha)
+        }
+    }
+    out
+}
+
+/// Barycentric sample of a premultiplied linear `TriInst` at segment-local `(lx, ly)`.
+/// On a shared triangle-fan diagonal (`TRI_SHARP_CA`), yields to the next triangle so
+/// semi-transparent polygon fills neither crack nor double-blend at their exact centre.
+@budget(max_heap_allocs: 0)
+priv fn sample_tri_premul(t: ui.engine.TriInst, clip: ui.Rect, lx: f32, ly: f32) -> Option<(f32, f32, f32, f32)> {
+    if !av_is_zero_clip(clip) && !clip.contains(lx, ly) { return .None }
+    let a = std.simd.f32x2.to_array(t.a)
+    let b = std.simd.f32x2.to_array(t.b)
+    let c = std.simd.f32x2.to_array(t.c)
+    let denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+    if denom.abs() <= 1.0e-6 { return .None }
+    let w0 = ((b[1] - c[1]) * (lx - c[0]) + (c[0] - b[0]) * (ly - c[1])) / denom
+    let w1 = ((c[1] - a[1]) * (lx - c[0]) + (a[0] - c[0]) * (ly - c[1])) / denom
+    let w2 = 1.0 - w0 - w1
+    if w0 < -1.0e-6 || w1 < -1.0e-6 || w2 < -1.0e-6 { return .None }
+    let flags = std.simd.u32x4.to_array(t.meta)[1]
+    if (flags & ui.engine.TRI_SHARP_CA) != 0u32 && w1 <= 1.0e-6 { return .None }
+    let k0 = ui.clamp01(w0)
+    let k1 = ui.clamp01(w1)
+    let k2 = ui.clamp01(w2)
+    let ia = std.simd.f16x4.to_array(t.ink_a)
+    let ib = std.simd.f16x4.to_array(t.ink_b)
+    let ic = std.simd.f16x4.to_array(t.ink_c)
+    let fa = ui.clamp01(ia[3].to_f32() * k0 + ib[3].to_f32() * k1 + ic[3].to_f32() * k2)
+    if fa <= 0.004 { return .None }
+    .Some((
+        ia[0].to_f32() * k0 + ib[0].to_f32() * k1 + ic[0].to_f32() * k2,
+        ia[1].to_f32() * k0 + ib[1].to_f32() * k1 + ic[1].to_f32() * k2,
+        ia[2].to_f32() * k0 + ib[2].to_f32() * k1 + ic[2].to_f32() * k2,
+        fa,
+    ))
+}
+
+/// The linear RGB behind a text run of segment `seg` at (`cx`, `cy`): theme base tone, `InkWater`
+/// / `OpticalBeam` backdrops, oriented quad fills (including gradients), filled triangles
+/// (`Stage.fill_polygon` / `Stage.tri`), `Surface` bodies, upper-layer image occlusion, and
+/// `CinemaGrade` ambient light. `.None` when covered opaquely.
+@budget(max_heap_allocs: 0)
+pub fn sample_bg_linear(
+    fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, cx: f32, cy: f32, seg: u32,
+) -> Option<(f32, f32, f32)> {
+    let base = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Base).rgb, 1.0)
+    let c = (base.r, base.g, base.b)
+    let nq = fb.quads.len()
+    let nt = if av.layered { av.tri_local.len() } else { fb.tris.len() }
+    let nim = fb.images.len()
+    let flat_clips = fb.clips.view_of()
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let imi: u64 = 0
+    for s in 0..av.segs {
+        let s32 = s.to_u32()
+        let behind = s32 <= seg
+        let (lx, ly) = if av.layered && s > 0 { unmap_layer_point(av.segment_transform(s32), cx, cy) } else { (cx, cy) }
+        c = av.lay_backdrops(LayProbe { seg: s32, behind, lx, ly }, true, c)
+        if s > 0 {
+            let .Some(under) = av.lay_surfaces(LayProbe { seg: s32, behind, lx, ly }, c) else { return .None }
+            c = under
+        }
+        while qi < nq && av.seg_of_quad(qi) == s32 {
+            let q = fb.quads[qi]
+            let qr = if av.layered && qi < av.quad_local.len() { av.quad_local[qi] } else { av_rect4(q.rect) }
+            let qc = if av.layered && qi < av.quad_local_clip.len() { av.quad_local_clip[qi] } else { av_rect4(q.clip) }
+            qi += 1
+            if q.kind == ui.engine.QUAD_VIBRANCY || q.kind == ui.engine.QUAD_GLOW { continue }
+            if !av_is_zero_clip(qc) && !qc.contains(lx, ly) { continue }
+            if !qr.contains(lx, ly) { continue }
+            let f0 = std.simd.f16x4.to_array(q.fill)
+            let (pr, pg, pb, fa) = if q.kind == ui.engine.QUAD_GRADIENT {
+                let f1 = std.simd.f16x4.to_array(q.second_ink)
+                let u = ui.clamp01((ly - qr.y) / std.num.max<f32>(qr.h, 1.0))
+                (
+                    f0[0].to_f32() + (f1[0].to_f32() - f0[0].to_f32()) * u,
+                    f0[1].to_f32() + (f1[1].to_f32() - f0[1].to_f32()) * u,
+                    f0[2].to_f32() + (f1[2].to_f32() - f0[2].to_f32()) * u,
+                    ui.clamp01(f0[3].to_f32() + (f1[3].to_f32() - f0[3].to_f32()) * u),
+                )
+            } else {
+                (f0[0].to_f32(), f0[1].to_f32(), f0[2].to_f32(), ui.clamp01(f0[3].to_f32()))
+            }
+            if fa <= 0.004 { continue }
+            if behind {
+                c = lay_over(c, pr, pg, pb, fa)
+            } else if fa >= AUDIT_OCCLUDE_ALPHA {
+                return .None
+            }
+        }
+        while ti < nt && (!av.layered || (ti < av.tri_seg.len() && av.tri_seg[ti] == s32)) {
+            let t = if av.layered { av.tri_local[ti] } else { fb.tris[ti] }
+            let tc = if av.layered && ti < av.tri_local_clip.len() {
+                av.tri_local_clip[ti]
+            } else {
+                resolve_tri_clip(flat_clips, t)
+            }
+            ti += 1
+            if sample_tri_premul(t, tc, lx, ly) is .Some(tp) {
+                if behind {
+                    c = lay_over(c, tp.0, tp.1, tp.2, tp.3)
+                } else if tp.3 >= AUDIT_OCCLUDE_ALPHA {
+                    return .None
+                }
+            }
+        }
+        while imi < nim && (!av.layered || (imi < av.image_seg.len() && av.image_seg[imi] == s32)) {
+            let im = fb.images[imi]
+            let ir = if av.layered && imi < av.image_local.len() { av.image_local[imi] } else { av_rect4(im.rect) }
+            imi += 1
+            if !behind && ir.contains(lx, ly) {
+                let ta = std.simd.f16x4.to_array(im.tint)[3].to_f32()
+                if ta >= AUDIT_OCCLUDE_ALPHA { return .None }
+            }
+            if !av.layered && imi >= nim { break }
+        }
+        if s == 0 {
+            c = av.lay_backdrops(LayProbe { seg: 0u32, behind: seg > 0u32, lx, ly }, false, c)
+            let .Some(stamped) = av.lay_surfaces(LayProbe { seg: 0u32, behind: seg > 0u32, lx, ly }, c) else { return .None }
+            c = stamped
+        } else {
+            c = av.lay_backdrops(LayProbe { seg: s32, behind: s32 < seg, lx, ly }, false, c)
+        }
+    }
+    .Some(av.apply_cinema_ambient(cx, cy, false, c))
+}
+
+// ── Tests ──
+
+@derive(Copy)
+priv struct AuditRig {
+    /// 0..7 = existing layer & surface modes,
+    /// 8 = MacroLens yaw/zoom tilting sharp headline off-screen (must fail clip_violation),
+    /// 9 = bright CinemaGrade ambient key light washing out mid-grey text (must fail contrast_low),
+    /// 10 = 75-degree rotated pre-comp layer keeping all 4 ink corners inside frame (must pass clean, 0 TextOverflow),
+    /// 11 = one scaled pre-comp layer plus a base shader stamp (the audit must not add or drop either),
+    /// 12 = dark ink over a declared bone Scene3D ground (must pass), 13 = the same ink undeclared (must fail).
+    mode: u8
+}
+
+impl Painter for AuditRig {
+    fn draw(rig: AuditRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        // A filled root would cover a declared Scene3D ground, as any quad does; 12 and 13 leave it bare.
+        let root_st = if rig.mode < 12u8 {
+            v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.tone(ui.tokens.Tone.Base).rgb, 1.0)) })
+        } else {
+            ui.StyleId.none()
+        }
+        let root = v.open_stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let murk = ui.Color.srgb(30u8, 30u8, 33u8, 1.0)
+        if rig.mode == 8u8 {
+            stage.set_lens(LensPose {
+                yaw_deg: 24.0
+                zoom: 1.45
+                focus_u: 0.88
+                focus_v: 0.5
+                screen_u: 0.96
+                screen_v: 0.5
+                bokeh_px: 20.0
+            })
+            let tg = place(mut v, "lt", 780.0, 250.0, 160.0, 28.0)
+            let txt_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(white) })
+            v.text_box("t", "Tilted offscreen", ui.Sizing.Fixed { pt: 160.0 }, ui.Sizing.Fixed { pt: 28.0 }, txt_st)
+            v.end(move tg)
+            v.end(move root)
+            return
+        }
+        if rig.mode == 9u8 {
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                ambient_rgb: ui.Color.srgb(150u8, 150u8, 160u8, 1.0)
+                ambient_strength: 1.0
+                ambient_u: 0.5
+                ambient_v: 0.5
+                ambient_radius: 1.2
+            })
+            let mid_grey = ui.Color.srgb(122u8, 122u8, 128u8, 1.0)
+            let tg = place(mut v, "lt", 380.0, 250.0, 200.0, 20.0)
+            let txt_st_2 = v.style(ui.Style { font: ui.Font.body(), color: .Some(mid_grey) })
+            v.text_box("t", "Washed by key light", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 20.0 }, txt_st_2)
+            v.end(move tg)
+            v.end(move root)
+            return
+        }
+        if rig.mode == 10u8 {
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(480.0, 270.0).rotated(75.0))
+            let tg = place(mut v, "lt", 380.0, 258.0, 200.0, 24.0)
+            let txt_st_3 = v.style(ui.Style { font: ui.Font.body(), color: .Some(white) })
+            v.text_box("t", "Rotated spine title", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 24.0 }, txt_st_3)
+            v.end(move tg)
+            stage.layer_end(v)
+            v.end(move root)
+            return
+        }
+        if rig.mode == 11u8 {
+            // One pre-comp layer plus a base shader stamp: the audit re-encodes the frame pass by
+            // pass and must hand back the same stamps and layers it was given.
+            stage.shader(ui.Rect.new(120.0, 120.0, 200.0, 60.0), bloodshot.gpu.ShaderKind.bar(0.5, 1.0, 3.0, 1.0), 0.0, 1.0)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(480.0, 270.0).scaled(0.8))
+            let tg = place(mut v, "lt", 380.0, 258.0, 200.0, 24.0)
+            let txt_st_4 = v.style(ui.Style { font: ui.Font.body(), color: .Some(white) })
+            v.text_box("t", "Stamped layer title", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 24.0 }, txt_st_4)
+            v.end(move tg)
+            stage.layer_end(v)
+            v.end(move root)
+            return
+        }
+
+        if rig.mode == 12u8 || rig.mode == 13u8 {
+            if rig.mode == 12u8 { stage.plate_ground_full(ui.Color.srgb(238u8, 230u8, 214u8, 1.0)) }
+            let ink = ui.Color.srgb(22u8, 16u8, 16u8, 1.0)
+            let tg = place(mut v, "lt", 380.0, 250.0, 200.0, 24.0)
+            let txt_st_5 = v.style(ui.Style { font: ui.Font.body(), color: .Some(ink) })
+            v.text_box("t", "Ink on a lit plate", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 24.0 }, txt_st_5)
+            v.end(move tg)
+            v.end(move root)
+            return
+        }
+
+        let card = ui.Rect.new(180.0, 100.0, 240.0, 80.0)
+        let rest = bloodshot.gpu.LayerTransform.about(300.0, 140.0)
+        if rig.mode == 4u8 || rig.mode == 5u8 {
+            let bg = place(mut v, "bg", card.x, card.y, card.w, card.h)
+            let bx_st = v.style(ui.Style { bg: .Some(white) })
+            v.stack("box", ui.Box { style: bx_st, w: ui.Sizing.Fixed { pt: card.w }, h: ui.Sizing.Fixed { pt: card.h } }) { mut _v => () }
+            v.end(move bg)
+        }
+        if rig.mode == 6u8 {
+            stage.surface(card, bloodshot.gpu.Surface.sculpted(18.0), 1.0)
+        } else {
+            let x = if rig.mode == 0u8 {
+                rest.faded(0.0)
+            } else if rig.mode == 2u8 {
+                rest.moved(2000.0, 0.0)
+            } else if rig.mode == 3u8 {
+                rest.moved(-1900.0, 0.0)
+            } else if rig.mode == 7u8 {
+                rest.scaled(0.5).faded(0.5)
+            } else {
+                rest
+            }
+            stage.layer_begin(v, x)
+            if rig.mode == 4u8 || rig.mode == 5u8 { stage.surface(card, bloodshot.gpu.Surface.sculpted(18.0), 1.0) }
+        }
+        let ink = if rig.mode == 0u8 || rig.mode == 1u8 || rig.mode == 5u8 || rig.mode == 6u8 { murk } else { white }
+        let tx: f32 = if rig.mode == 3u8 { 2100.0 } else { 200.0 }
+        let tg = place(mut v, "lt", tx, 128.0, 200.0, 24.0)
+        let txt_st_6 = v.style(ui.Style { font: ui.Font.body(), color: .Some(ink) })
+        v.text_box("t", "Layered headline", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 24.0 }, txt_st_6)
+        v.end(move tg)
+        if rig.mode != 6u8 { stage.layer_end(v) }
+        v.end(move root)
+    }
+}
+
+priv fn audit_scene(mode: u8) -> Scene<AuditRig> {
+    let tl = Timeline.new()
+    let compiled = try { tl.compile()? } catch { Error { .. } => CompiledTimeline {
+        tracks: [], segs: [], beats: [], duration_ns: ms(100),
+    } }
+    Scene<AuditRig> {
+        title: "AuditView"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(100)
+        rig: AuditRig { mode }
+        tl: compiled
+        audio: []
+    }
+}
+
+test "bloodshot.verify: lay_over lays premultiplied light and CinemaGrade ambient lifts toward its centre" {
+    // Premultiplied light: `r + c * (1 - a)`, so half-opaque red over grey lifts red only.
+    let c = lay_over((0.2, 0.2, 0.2), 0.5, 0.0, 0.0, 0.5)
+    assert (c.0 - 0.6).abs() < 0.0001 && (c.1 - 0.1).abs() < 0.0001 && (c.2 - 0.1).abs() < 0.0001
+    let opaque = lay_over((0.2, 0.2, 0.2), 0.9, 0.0, 0.0, 1.0)
+    assert (opaque.0 - 0.9).abs() < 0.0001 && (opaque.1 - 0.0).abs() < 0.0001
+
+    let av = AuditView.new()
+    let flat = av.apply_cinema_ambient(480.0, 270.0, false, (0.1, 0.1, 0.1))
+    assert flat.0 == 0.1
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        ambient_strength: 1.0
+        ambient_u: 0.5
+        ambient_v: 0.5
+        ambient_radius: 0.4
+    }
+    let lit = av.apply_cinema_ambient(480.0, 270.0, false, (0.1, 0.1, 0.1))
+    let far = av.apply_cinema_ambient(20.0, 20.0, false, (0.1, 0.1, 0.1))
+    assert lit.0 > far.0 && far.0 >= 0.1
+
+    // Out-of-range ambient centers clamp to [-4.0, 4.0] to match bloodshot.gpu.ambient_at.
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let base = (0.1f32, 0.2f32, 0.3f32)
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: white, ambient_strength: 1.0, ambient_u: 10.0, ambient_v: -9.5, ambient_radius: 6.0,
+    }
+    let a0 = std.perf.heap_allocs()
+    let hi = av.apply_cinema_ambient(480.0, 270.0, false, base)
+    assert std.perf.heap_allocs() == a0
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: white, ambient_strength: 1.0, ambient_u: 4.0, ambient_v: -4.0, ambient_radius: 6.0,
+    }
+    let hi_c = av.apply_cinema_ambient(480.0, 270.0, false, base)
+    assert hi.0 == hi_c.0 && hi.1 == hi_c.1 && hi.2 == hi_c.2 && hi.0 > base.0
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: white, ambient_strength: 1.0, ambient_u: -12.0, ambient_v: 12.0, ambient_radius: 6.0,
+    }
+    let lo = av.apply_cinema_ambient(240.0, 135.0, false, base)
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: white, ambient_strength: 1.0, ambient_u: -4.0, ambient_v: 4.0, ambient_radius: 6.0,
+    }
+    let lo_c = av.apply_cinema_ambient(240.0, 135.0, false, base)
+    assert lo.0 == lo_c.0 && lo.1 == lo_c.1 && lo.2 == lo_c.2 && lo.0 > base.0
+
+    // Overlay bypass skips lens projection while non-overlay projects through it.
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: white, ambient_strength: 1.0, ambient_u: 0.2, ambient_v: 0.5, ambient_radius: 0.35,
+    }
+    av.lens = LensPose { yaw_deg: 24.0, zoom: 1.6, focus_u: 0.5, focus_v: 0.5, screen_u: 0.5, screen_v: 0.5, bokeh_px: 0.0 }
+    let over = av.apply_cinema_ambient(640.0, 270.0, true, base)
+    let under = av.apply_cinema_ambient(640.0, 270.0, false, base)
+    assert over.0 != under.0
+    // Zero-RGB fast path leaves c unchanged even when strength > 0.
+    av.cinema = bloodshot.gpu.CinemaGrade {
+        ambient_rgb: ui.Color.srgb(0u8, 0u8, 0u8, 1.0), ambient_strength: 2.0, ambient_u: 0.5, ambient_v: 0.5,
+        ambient_radius: 1.0,
+    }
+    let z = av.apply_cinema_ambient(480.0, 270.0, false, base)
+    assert z.0 == base.0 && z.1 == base.1 && z.2 == base.2
+}
+
+test "bloodshot.verify: a pre-comp layer at opacity 0 is not audited; the same layer shown is" {
+    provide { TextHost } {
+        let shown = try { verify_picture(
+            audit_scene(1u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert shown.contrast_low == shown.frames_checked && !shown.clean()
+        let .Some(d) = shown.first_defect else { assert false; return }
+        assert d.rule == "contrast_low" && d.frame == 0
+        let hidden = try { verify_picture(
+            audit_scene(0u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert hidden.contrast_low == 0 && hidden.clean()
+    }
+}
+
+test "bloodshot.verify: a layer's content is audited where its transform puts it" {
+    provide { TextHost } {
+        let off = try { verify_picture(
+            audit_scene(2u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert off.clip_violations == off.frames_checked && !off.clean()
+        let on = try { verify_picture(
+            audit_scene(3u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert on.clip_violations == 0 && on.clean()
+    }
+}
+
+test "bloodshot.verify: type on a Surface is judged against the surface, not what lies under it" {
+    provide { TextHost } {
+        let on_card = try { verify_picture(
+            audit_scene(4u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert on_card.contrast_low == 0 && on_card.clean()
+        let lost = try { verify_picture(
+            audit_scene(5u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert lost.contrast_low == lost.frames_checked
+        let covered = try { verify_picture(
+            audit_scene(6u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert covered.contrast_low == 0 && covered.clean()
+    }
+}
+
+test "bloodshot.verify: AuditView maps a layer's runs through its transform, fades them and scales their advance" {
+    let sc = audit_scene(7u8)
+    let slab = ui.engine.Frame.new<PreviewMsg>(64, sc.spec.logical_w(), sc.spec.logical_h())
+    let fb = ui.engine.FrameBuffers.new()
+    let scratch = EvalScratch.new()
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    let av = AuditView.new()
+    eval_scene_frame_into(sc, 0, 0, ui.OutlineText {}, mut st, mut slab, mut scratch, mut fb)
+    assert st.layers.len() == 1 && fb.runs.len() == 1
+    let flat = std.simd.f32x4.to_array(fb.runs[0].rect)
+    av.build(sc, 0, mut st, mut slab, mut scratch)
+    assert av.layered && av.segs == 2 && av.fb.runs.len() == 1
+    assert av.seg_of_run(0) == 1u32 && av.scale_of_run(0) == 0.5 && av.scale_of_run(9) == 1.0
+    let seen = std.simd.f32x4.to_array(av.fb.runs[0].rect)
+    assert (seen[0] - (300.0 + (flat[0] - 300.0) * 0.5)).abs() < 0.001 && (seen[1] - (140.0 + (flat[1] - 140.0) * 0.5)).abs() < 0.001
+    assert (seen[2] - flat[2] * 0.5).abs() < 0.001 && (seen[3] - flat[3] * 0.5).abs() < 0.001
+    assert av.fb.runs[0].rgba[3] == 128u8 && av.fb.runs[0].size_milli == fb.runs[0].size_milli
+    assert av.quad_seg.len() == av.fb.quads.len() && av.seg_of_quad(0) == 0u32
+
+    let flat_sc = audit_scene(6u8)
+    eval_scene_frame_into(flat_sc, 0, 0, ui.OutlineText {}, mut st, mut slab, mut scratch, mut fb)
+    av.build(flat_sc, 0, mut st, mut slab, mut scratch)
+    assert !av.layered && av.segs == 1 && av.quad_seg.len() == 0 && av.surfaces.len() == 1
+    assert av.surfaces[0].seg == 0u32 && av.surfaces[0].rect.w == 240.0
+    assert sample_bg_linear(fb, av, flat_sc.spec.theme, 300.0, 140.0, 0u32) is .None
+    assert sample_bg_linear(fb, av, flat_sc.spec.theme, 20.0, 20.0, 0u32) is .Some(_)
+}
+
+test "bloodshot.verify.p0_m5: MacroLens offscreen tilt, CinemaGrade ambient washout, InkWater KIND-6 backdrop, and 75deg rotated layer" {
+    provide { TextHost } {
+        // 1. MacroLens yaw/zoom (and pure whole-stage pan/tilt at zoom 1.0) pushes sharp headline off edge -> clip_violation!
+        let lensed = try { verify_picture(
+            audit_scene(8u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert lensed.clip_violations == lensed.frames_checked && !lensed.clean()
+        if lensed.first_defect is .Some(d) { assert d.rule == "clip_violation" }
+
+        // 2. CinemaGrade bright ambient key light lifts background behind mid-grey text -> contrast_low!
+        let washed = try { verify_picture(
+            audit_scene(9u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert washed.contrast_low == washed.frames_checked && !washed.clean()
+        if washed.first_defect is .Some(d) { assert d.rule == "contrast_low" }
+
+        // 3. 75-degree rotated layer with wide text stays clean (0 false TextOverflow or ClipViolation).
+        let rot = try { verify_picture(
+            audit_scene(10u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert rot.text_overflows == 0 && rot.clip_violations == 0 && rot.clean()
+
+        // 4. InkWater KIND-6 packed backdrop overrides unfilled Theme.Light ground to #0A0A0A + wine murk.
+        let av = AuditView.new()
+        av.pack_scratch.clear()
+        av.pack_scratch.push(6.0)
+        av.pack_scratch.push(0.0)
+        av.pack_scratch.push(0.0)
+        av.pack_scratch.push(960.0)
+        av.pack_scratch.push(540.0)
+        av.pack_scratch.push(1.0)
+        av.pack_scratch.push(1.0)
+        av.pack_scratch.push(1.0)
+        av.pack_scratch.push(1.0)
+        av.pack_scratch.push(0.0)
+        av.pack_scratch.push(1.0)
+        av.pack_scratch.push(480.0)
+        av.pack_scratch.push(270.0)
+        av.pack_scratch.push(1.0)
+        av.pack_scratch.push(0.0)
+        av.pack_scratch.push(0.0)
+        av.record_packed_shader(ui.Rect.new(0.0, 0.0, 960.0, 540.0), 0u32, 1.0)
+        let empty_fb = ui.engine.FrameBuffers.new()
+        let .Some(ink_bg) = sample_bg_linear(empty_fb, av, ui.tokens.Theme.Light, 480.0, 270.0, 0u32) else { assert false; return }
+        assert ink_bg.0 < 0.02 && ink_bg.1 < 0.01 && ink_bg.0 > ink_bg.1
+    }
+}
+
+test "bloodshot.verify: type over a Scene3D plate is judged against the ground the film declares" {
+    provide { TextHost } {
+        let lit = try { verify_picture(
+            audit_scene(12u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert lit.contrast_low == 0 && lit.clean()
+        let blind = try { verify_picture(
+            audit_scene(13u8), ui.OutlineText {}, VerifyConfig.default(),
+        )? } catch { _ => { assert false; return } }
+        assert blind.contrast_low == blind.frames_checked && !blind.clean()
+    }
+}
+
+test "bloodshot.verify: AuditView.build re-encodes the frame without adding or dropping a stamp or a layer" {
+    let sc = audit_scene(11u8)
+    let slab = ui.engine.Frame.new<PreviewMsg>(64, sc.spec.logical_w(), sc.spec.logical_h())
+    let fb = ui.engine.FrameBuffers.new()
+    let scratch = EvalScratch.new()
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    eval_scene_frame_into(sc, 0, 0, ui.OutlineText {}, mut st, mut slab, mut scratch, mut fb)
+    let stamps = st.shaders.len()
+    let layers = st.layers.len()
+    assert stamps == 1 && layers == 1
+    let av = AuditView.new()
+    av.build(sc, 0, mut st, mut slab, mut scratch)
+    assert av.layered && av.segs == 2
+    assert st.shaders.len() == stamps && st.layers.len() == layers
+    assert av.shader_boxes.len() == 1 && av.shader_boxes[0].alpha == 1.0
+}
+
+@derive(Copy)
+priv struct PolygonPanelRig {
+    /// 0 = dark ink on yellow chamfered fill_polygon (flat, clean)
+    /// 1 = dark ink on yellow chamfered fill_polygon (moved pre-comp layer, clean)
+    /// 2 = bright ink on yellow chamfered fill_polygon (pre-comp layer, contrast_low)
+    /// 3 = dark ink on dark ground occluded by upper-layer fill_polygon (clean)
+    /// 4 = dark ink on yellow draw_panel_spec (pre-comp layer, clean)
+    /// 5 = 50% white fill_polygon rect sampled on its exact diagonal centre
+    mode: u8
+}
+
+impl Painter for PolygonPanelRig {
+    fn draw(rig: PolygonPanelRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let _ = sample
+        let void_ink = ui.Color.srgb(5u8, 7u8, 11u8, 1.0)
+        let yellow = ui.Color.srgb(252u8, 238u8, 10u8, 1.0)
+        let paper = ui.Color.srgb(226u8, 240u8, 245u8, 1.0)
+        let slab = [
+            ui.canvas.Pt.new(200.0, 120.0), ui.canvas.Pt.new(400.0, 120.0),
+            ui.canvas.Pt.new(400.0, 150.0), ui.canvas.Pt.new(390.0, 160.0),
+            ui.canvas.Pt.new(200.0, 160.0),
+        ]
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        if rig.mode == 5u8 {
+            let rect_pts = [
+                ui.canvas.Pt.new(200.0, 120.0), ui.canvas.Pt.new(400.0, 120.0),
+                ui.canvas.Pt.new(400.0, 160.0), ui.canvas.Pt.new(200.0, 160.0),
+            ]
+            stage.fill_polygon(rect_pts, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.5)
+            v.end(move root)
+            return
+        }
+        let layered = rig.mode == 1u8 || rig.mode == 2u8 || rig.mode == 4u8
+        if layered {
+            let xf = if rig.mode == 1u8 {
+                bloodshot.gpu.LayerTransform.identity().moved(40.0, 30.0)
+            } else {
+                bloodshot.gpu.LayerTransform.identity()
+            }
+            stage.layer_begin(v, xf)
+        }
+        if rig.mode == 0u8 || rig.mode == 1u8 || rig.mode == 2u8 {
+            stage.fill_polygon(slab, yellow, 1.0)
+        } else if rig.mode == 4u8 {
+            let _ = draw_panel_spec(mut v, "p", ui.Rect.new(200.0, 120.0, 200.0, 40.0), PanelSpec { fill: yellow })
+        }
+        let ink = if rig.mode == 2u8 { paper } else { void_ink }
+        let tg = place(mut v, "lt", 216.0, 128.0, 160.0, 24.0)
+        let st = v.style(ui.Style { font: ui.Font.body(), color: .Some(ink) })
+        v.text_box("t", "BOTH SHOWN", ui.Sizing.Fixed { pt: 160.0 }, ui.Sizing.Fixed { pt: 24.0 }, st)
+        v.end(move tg)
+        if layered { stage.layer_end(v) }
+        if rig.mode == 3u8 {
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+            stage.fill_polygon(slab, yellow, 1.0)
+            stage.layer_end(v)
+        }
+        v.end(move root)
+    }
+}
+
+priv fn polygon_panel_scene(mode: u8) -> Scene<PolygonPanelRig> {
+    Scene<PolygonPanelRig> {
+        title: "PolygonPanel"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(50)
+        rig: PolygonPanelRig { mode }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(50) }
+        audio: []
+    }
+}
+
+test "bloodshot.verify: contrast audit treats Stage.fill_polygon and draw_panel_spec panels as backgrounds" {
+    provide { TextHost } {
+        let flat_ok = verify_picture(polygon_panel_scene(0u8), ui.OutlineText {}, VerifyConfig.default())?
+        assert flat_ok.contrast_low == 0 && flat_ok.clean()
+        let moved_ok = verify_picture(polygon_panel_scene(1u8), ui.OutlineText {}, VerifyConfig.default())?
+        assert moved_ok.contrast_low == 0 && moved_ok.clean()
+        let bad = verify_picture(polygon_panel_scene(2u8), ui.OutlineText {}, VerifyConfig.default())?
+        assert bad.contrast_low == bad.frames_checked && !bad.clean()
+        let covered = verify_picture(polygon_panel_scene(3u8), ui.OutlineText {}, VerifyConfig.default())?
+        assert covered.contrast_low == 0 && covered.clean()
+        let quad_ok = verify_picture(polygon_panel_scene(4u8), ui.OutlineText {}, VerifyConfig.default())?
+        assert quad_ok.contrast_low == 0 && quad_ok.clean()
+    }
+    // Exact centre (300, 140) lies on the shared fan diagonal: blended once, not twice or missed.
+    let sc = polygon_panel_scene(5u8)
+    let slab = ui.engine.Frame.new<PreviewMsg>(64, sc.spec.logical_w(), sc.spec.logical_h())
+    let fb = ui.engine.FrameBuffers.new()
+    let scratch = EvalScratch.new()
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(50) })
+    eval_scene_frame_into(sc, 0, 0, ui.OutlineText {}, mut st, mut slab, mut scratch, mut fb)
+    let av = AuditView.new()
+    av.build(sc, 0, mut st, mut slab, mut scratch)
+    let base = ui.Color.from_rgb(sc.spec.theme.tone(ui.tokens.Tone.Base).rgb, 1.0)
+    let .Some(mid) = sample_bg_linear(fb, av, sc.spec.theme, 300.0, 140.0, 0u32) else { assert false; return }
+    let want = 0.5 + base.r * 0.5
+    assert (mid.0 - want).abs() < 0.01
+}

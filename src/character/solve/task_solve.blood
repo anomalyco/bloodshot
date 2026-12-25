@@ -1,0 +1,459 @@
+/// Task-space retargeter: fits a grounded walk, then solves the closed hand/box chain.
+/// The solver works in nominal body metres until
+/// the final scale, so a load changes timing and pose but never stretches the rig.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Solved world-space take: per-frame joint poses and rotations, contact masks and phrase.
+pub struct PerfSolveResult {
+    pub frames: u64
+    pub poses: Vec<PerfVec3>
+    pub rots: Vec<PerfMat3>
+    pub contacts: PerfStyleContacts
+    pub phrase: PerfStylePhrase
+}
+
+priv fn perf_solve_mix(x: f64, y: f64, weight: f64) -> f64 {
+    x + (y - x) * weight
+}
+
+/// Normalizes `v` by dividing by `max(||v||, 1e-12)`.
+priv fn perf_solve_unit(v: PerfVec3) -> PerfVec3 {
+    let n = std.f64.max(pv3_norm(v), 1.0e-12)
+    pv3(v.x / n, v.y / n, v.z / n)
+}
+
+/// Exact two-bone triangle; a small reserve keeps the hinge off the singularity.
+priv fn perf_solve_chain(
+    base: PerfVec3, target: PerfVec3, pole: PerfVec3, a: f64, b: f64,
+) -> PerfVec3 fails { PerfError } {
+    let line = pv3_sub(target, base)
+    let ray = perf_solve_unit(line)
+    let size = pv3_norm(line)
+    if size >= a + b || size <= (a - b).abs() {
+        fail PerfError { detail: "unreachable contact: ${size} m for ${a + b} m chain" }
+    }
+    let t = (size * size + a * a - b * b) / (2.0 * size)
+    let off = pv3_sub(pole, pv3_scale(ray, pv3_dot(ray, pole)))
+    let bend = perf_solve_unit(off)
+    let height = std.f64.sqrt(std.f64.max(0.0, a * a - t * t))
+    pv3_add(pv3_add(base, pv3_scale(ray, t)), pv3_scale(bend, height))
+}
+
+/// Leg frame: columns `(cross(y, z), y, z)` with `y = -unit(axis)`.
+priv fn perf_solve_leg(axis: PerfVec3) -> PerfMat3 {
+    let y = pv3_scale(perf_solve_unit(axis), -1.0)
+    let z = perf_solve_unit(pv3_cross(pv3(1.0, 0.0, 0.0), y))
+    pm3_from_cols(pv3_cross(y, z), y, z)
+}
+
+/// Arm frame: columns `(side * unit(axis), normal, cross(x, normal))`.
+priv fn perf_solve_arm(axis: PerfVec3, normal: PerfVec3, side: f64) -> PerfMat3 {
+    let x = pv3_scale(perf_solve_unit(axis), side)
+    pm3_from_cols(x, normal, pv3_cross(x, normal))
+}
+
+/// C2 blend under both bounds, exact outside the transition band.
+priv fn perf_solve_soft_min(a: f64, b: f64, radius: f64) -> f64 {
+    let mn = std.f64.min(a, b)
+    let d = radius - (a - b).abs()
+    if d > 0.0 { return mn - d * d * d / (6.0 * radius * radius) }
+    mn
+}
+
+/// Places joint `j` in every frame from its parent rotation and local bind offset.
+priv fn perf_solve_place_frames(
+    mut poses: Vec<PerfVec3>, rots: [PerfMat3], frames: u64, j: u64,
+) {
+    let parent = PERF_PARENTS[j].to_u64()
+    let off = perf_offset(j)
+    for f in 0..frames {
+        let pidx = f * PERF_RIG_JOINTS
+        let p = pv3_add(poses[pidx + parent], pm3_mul_vec(rots[pidx + parent], off))
+        poses[pidx + j] = p
+    }
+}
+
+/// Solves `score` under target `changes`: world poses, rotations, contacts and phrase.
+priv fn perf_solve(score: PerfBehavScore, changes: PerfStyleChanges) -> PerfSolveResult fails { PerfError } {
+    let spec = perf_style_specification(changes)?
+    perf_solve_spec(score, spec)?
+}
+
+/// Solves `score` against an already validated target specification.
+priv fn perf_solve_spec(score: PerfBehavScore, spec: PerfStyleSpec) -> PerfSolveResult fails { PerfError } {
+    let phrase = perf_style_direct(score, spec)?
+    let (rise, reach, payload, travel, feet, sway, bob, contacts) = perf_style_kinematics(phrase, spec)
+    let grasp = phrase.beats.grasp
+    let up = phrase.beats.stand
+    let lower = phrase.beats.lower
+    let release = phrase.beats.release
+    let end = phrase.beats.finish
+    let n = end + 1
+    let count = n * PERF_RIG_JOINTS
+    let poses: Vec<PerfVec3> = Vec.with_capacity(count)
+    for _ in 0..count { poses.push(pv3_zero()) }
+    let rots: Vec<PerfMat3> = Vec.with_capacity(count)
+    for _ in 0..count { rots.push(pm3_eye()) }
+    let clock = vec_zeros(n)
+    for f in 0..n { clock[f] = f.to_f64() / PERF_STYLE_FPS.to_f64() }
+    let scale = spec.scale
+    let w = spec.box_size[0] / scale
+    let h = spec.box_size[1] / scale
+    let depth = spec.box_size[2] / scale
+    let load = phrase.load
+    let bulk = phrase.bulk
+    let tired = spec.fatigue
+    let style = spec.exaggeration
+    let hips_sig = phrase.signals.hips.clone()
+    let bend_sig = phrase.signals.bend.clone()
+    let roll_sig = phrase.signals.roll.clone()
+    let head_sig = phrase.signals.head.clone()
+
+    // Anticipation and recovery are independent of the observed box path.
+    let brace = vec_zeros(n)
+    for f in 0..n {
+        let d0 = (f.to_f64() - grasp.to_f64() + 9.0) / 7.0
+        let d1 = (f.to_f64() - release.to_f64() - 9.0) / 8.0
+        brace[f] = spec.anticipation * (std.f64.exp(-(d0 * d0)) + std.f64.exp(-(d1 * d1)))
+    }
+    let crouch = vec_zeros(n)
+    let rest = vec_zeros(n)
+    let walking = vec_zeros(n)
+    let breath = vec_zeros(n)
+    let slump = vec_zeros(n)
+    let ramp_up = perf_style_ramp(phrase, up.to_f64() - 2.0, up.to_f64() + 8.0)
+    let ramp_low = perf_style_ramp(phrase, lower.to_f64() - 8.0, lower.to_f64() + 2.0)
+    for f in 0..n {
+        crouch[f] = 1.0 - rise[f]
+        rest[f] = 1.0 - reach[f]
+        walking[f] = ramp_up[f] * (1.0 - ramp_low[f])
+        breath[f] = std.f64.sin(clock[f] * 4.2) * (0.004 + tired * 0.013)
+        slump[f] = tired * (0.35 + 0.65 * clock[f] / clock[n - 1])
+    }
+    let hip_shape = vec_zeros(n)
+    let hip_med = perf_median(hips_sig.view_of())
+    let hip_lo: f64 = hips_sig[0]
+    let hip_hi: f64 = hips_sig[0]
+    for f in 1..n {
+        if hips_sig[f] < hip_lo { hip_lo = hips_sig[f] }
+        if hips_sig[f] > hip_hi { hip_hi = hips_sig[f] }
+    }
+    let hip_span = std.f64.max(hip_hi - hip_lo, 0.15)
+    for f in 0..n { hip_shape[f] = (hips_sig[f] - hip_med) / hip_span }
+    let crouch_height = 0.444 - 0.016 * load + 0.025 * tired + 0.019 * bulk
+    let hip_height = vec_zeros(n)
+    let hip_z = vec_zeros(n)
+    let hip_x = vec_zeros(n)
+    for f in 0..n {
+        let low_h = 0.934 - 0.031 * load * payload[f] - 0.026 * slump[f]
+        let hh = perf_solve_mix(low_h, crouch_height, crouch[f])
+        hip_height[f] = hh + 0.018 * hip_shape[f] * style + breath[f] * 0.6 - 0.012 * brace[f]
+            + walking[f] * (0.039 * bob[f] - 0.077 - 0.017 * load)
+        hip_z[f] = travel[f] - crouch[f] * (0.15 + 0.025 * load - 0.012 * bulk)
+            - 0.067 * load * payload[f] * rise[f]
+        hip_x[f] = (0.09 + load * 0.012) * sway[f]
+    }
+
+    // The root is on the ground, so the asset can also be consumed in-place.
+    for f in 0..n { poses[f * PERF_RIG_JOINTS + 18] = pv3(0.0, 0.0, travel[f]) }
+    let foot_signs: [f64; 2] = [1.0, -1.0]
+    let foot_joints: [u64; 2] = [12, 16]
+    for k in 0..2 {
+        let s = foot_signs[k]
+        let j = foot_joints[k]
+        let foot_rot = pm3_from_euler("Y", [s * 6.0], true)?
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            let b = f * 3
+            let fx = if s > 0.0 { feet.left.data[b] } else { feet.right.data[b] }
+            let fy = if s > 0.0 { feet.left.data[b + 1] } else { feet.right.data[b + 1] }
+            let fz = if s > 0.0 { feet.left.data[b + 2] } else { feet.right.data[b + 2] }
+            poses[pidx + j] = pv3(fx, fy + 0.092, fz)
+            rots[pidx + j] = foot_rot.clone()
+            rots[pidx + j + 1] = foot_rot.clone()
+        }
+        perf_solve_place_frames(mut poses, rots.view_of(), n, j + 1)
+    }
+    let tilt = vec_zeros(n)
+    for f in 0..n { tilt[f] = 0.75 * style * sway[f] }
+    for f in 0..n {
+        let hip_bend = (49.0 - 3.0 * load + 5.0 * tired) * crouch[f] + 2.0
+        rots[f * PERF_RIG_JOINTS] = pm3_from_euler("YXZ", [-4.0 * sway[f], hip_bend, tilt[f]], true)?
+    }
+    let bound = vec_zeros(n)
+    for f in 0..n { bound[f] = std.f64.INFINITY }
+    let leg_joints: [u64; 2] = [10, 14]
+    for k in 0..2 {
+        let j = leg_joints[k]
+        let off = perf_offset(j)
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            let start = pv3_add(pv3(hip_x[f], 0.0, hip_z[f]), pm3_mul_vec(rots[pidx], off))
+            let delta = pv3_sub(start, poses[pidx + j + 2])
+            let horiz = delta.x * delta.x + delta.z * delta.z
+            let limit = std.f64.sqrt(std.f64.max(0.001, 0.877 * 0.877 - horiz)) - delta.y
+            bound[f] = perf_solve_soft_min(bound[f], limit, 0.025)
+        }
+    }
+    let soft_h = vec_zeros(n)
+    for f in 0..n { soft_h[f] = perf_solve_soft_min(hip_height[f], bound[f], 0.036) }
+    let filtered_h = perf_gaussian_1d(soft_h.view_of(), 1.5, PerfPadMode.Nearest)
+    let height = vec_zeros(n)
+    for f in 0..n { height[f] = perf_solve_soft_min(filtered_h[f], bound[f] + 0.004, 0.008) }
+    for f in 0..n { poses[f * PERF_RIG_JOINTS] = pv3(hip_x[f], height[f], hip_z[f]) }
+    let leg_signs: [f64; 2] = [1.0, -1.0]
+    for k in 0..2 {
+        let j = leg_joints[k]
+        let s = leg_signs[k]
+        perf_solve_place_frames(mut poses, rots.view_of(), n, j)
+        let pole = pv3(s * (0.032 + 0.020 * bulk), 0.0, 1.0)
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            let base = poses[pidx + j]
+            let target = poses[pidx + j + 2]
+            let knee = perf_solve_chain(base, target, pole, 0.455, 0.432)?
+            poses[pidx + j + 1] = knee
+            rots[pidx + j] = perf_solve_leg(pv3_sub(knee, base))
+            rots[pidx + j + 1] = perf_solve_leg(pv3_sub(target, knee))
+        }
+    }
+
+    let lean_raw = vec_zeros(n)
+    let roll_raw = vec_zeros(n)
+    for f in 0..n {
+        lean_raw[f] = std.f64.clamp(bend_sig[f] * (180.0 / std.f64.PI), 0.0, 90.0)
+        roll_raw[f] = roll_sig[f] * (180.0 / std.f64.PI)
+    }
+    let lean_med = perf_median(lean_raw.view_of())
+    let lean_shift = vec_zeros(n)
+    for f in 0..n { lean_shift[f] = lean_raw[f] - lean_med }
+    let lean = perf_gaussian_1d(lean_shift.view_of(), 2.7, PerfPadMode.Nearest)
+    let roll_f = perf_gaussian_1d(roll_raw.view_of(), 3.0, PerfPadMode.Nearest)
+    let roll = vec_zeros(n)
+    for f in 0..n { roll[f] = std.f64.clamp(roll_f[f], -12.0, 12.0) }
+    let head_med = perf_median(head_sig.view_of())
+    let gaze = vec_zeros(n)
+    for f in 0..n {
+        gaze[f] = std.f64.clamp(head_sig[f] - head_med, -1.0, 1.0)
+    }
+    let twist = vec_zeros(n)
+    let bend_ang = vec_zeros(n)
+    for f in 0..n {
+        let carry_pitch = 5.0 + 11.0 * slump[f] - 11.0 * load * payload[f] + breath[f] * 88.0
+        let settle = 60.0 - 6.0 * load + 3.0 * tired - 5.0 * bulk
+        let bend0 = perf_solve_mix(carry_pitch, settle, crouch[f])
+        bend_ang[f] = bend0 + 0.05 * lean[f] * style + 3.0 * brace[f]
+        twist[f] = 3.4 * sway[f] + 0.38 * roll[f]
+    }
+    let head_raw = vec_zeros(n)
+    for f in 0..n { head_raw[f] = 16.0 * gaze[f] + twist[f] }
+    let head_y = perf_gaussian_1d(head_raw.view_of(), 2.8, PerfPadMode.Nearest)
+    for f in 0..n {
+        let pidx = f * PERF_RIG_JOINTS
+        rots[pidx + 1] = pm3_from_euler("YXZ", [0.5 * twist[f], bend_ang[f] * 1.025, tilt[f] * 0.55], true)?
+        rots[pidx + 2] = pm3_from_euler("YXZ", [twist[f], bend_ang[f] * 1.015, 0.33 * roll[f] - tilt[f]], true)?
+        let head_bend = 3.0 + 0.40 * bend_ang[f] + 16.0 * slump[f] - 6.0 * walking[f]
+        rots[pidx + 3] = pm3_from_euler("YXZ", [head_y[f], head_bend, 0.24 * roll[f]], true)?
+    }
+    for j in [1u64, 2u64, 3u64] { perf_solve_place_frames(mut poses, rots.view_of(), n, j) }
+    let shoulder_joints: [u64; 2] = [19, 20]
+    for k in 0..2 {
+        let s = foot_signs[k]
+        let j = shoulder_joints[k]
+        perf_solve_place_frames(mut poses, rots.view_of(), n, j)
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            let y_ang = -s * (5.0 + reach[f] * (15.0 - 5.0 * bulk) + 5.0 * crouch[f])
+            let z_ang = s * (-4.0 + 5.0 * reach[f] + 6.0 * crouch[f] - 4.0 * slump[f])
+            let rel = pm3_from_euler("YZ", [y_ang, z_ang], true)?
+            rots[pidx + j] = pm3_mul(rots[pidx + 2], rel)
+        }
+        let child = if s > 0.0 { 4u64 } else { 7u64 }
+        perf_solve_place_frames(mut poses, rots.view_of(), n, child)
+    }
+
+    // Position the rigid cargo first, then tuck the load towards the chest.
+    let clearance = 0.465 + 0.012 * load
+    let box_x = vec_zeros(n)
+    let box_y = vec_zeros(n)
+    let box_z = vec_zeros(n)
+    for f in 0..n {
+        let carried = if contacts.grip[f] { rise[f] } else { 0.0 }
+        let hold = 0.97 + 0.15 * bulk - 0.05 * load - 0.096 * slump[f]
+            + 0.55 * (height[f] - 0.92) * walking[f]
+            + 0.009 * style * bob[f] + breath[f] + 0.010 * tired * std.f64.sin(9.0 * clock[f])
+        box_y[f] = perf_solve_mix(h * 0.5, hold, carried)
+            + (0.22 - 0.12 * bulk) * carried * (1.0 - carried)
+        let carry_depth = 0.280 + 0.018 * bulk - 0.029 * load + 0.04 * slump[f]
+        box_z[f] = travel[f] + depth * 0.5 + perf_solve_mix(clearance, carry_depth, carried)
+        box_x[f] = 0.54 * hip_x[f] * carried
+    }
+    // Do not transport the box before pickup or after release.
+    for f in 0..n {
+        let src = if f < grasp { grasp } else if f > release { release } else { f }
+        poses[f * PERF_RIG_JOINTS + 21] = pv3(box_x[src], box_y[src], box_z[src])
+    }
+
+    let arm_joints: [u64; 2] = [4, 7]
+    for k in 0..2 {
+        let j = arm_joints[k]
+        let s = foot_signs[k]
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            let base = poses[pidx + j]
+            let box = poses[pidx + 21]
+            let contact = pv3(box.x + s * (w * 0.5 + 0.05), box.y, box.z - 0.43 * depth)
+            let free = pv3(
+                base.x + s * (0.077 + 0.016 * rest[f]),
+                base.y - 0.591 + 0.021 * slump[f],
+                base.z + 0.073 + breath[f],
+            )
+            let sn = std.f64.sin(std.f64.PI * reach[f])
+            let sn2 = sn * sn
+            let hx = perf_solve_mix(free.x, contact.x, reach[f]) + s * 0.122 * sn2
+            let hy = perf_solve_mix(free.y, contact.y, reach[f]) + 0.080 * sn2
+            let hz = perf_solve_mix(free.z, contact.z, reach[f])
+            let hand0 = pv3(hx, hy, hz)
+            let pole = pv3(
+                s * (1.12 + 1.75 * bulk + 1.25 * crouch[f]),
+                -0.83 + 0.53 * crouch[f],
+                -0.90 - 0.14 * bulk + 0.72 * crouch[f],
+            )
+            let delta = pv3_sub(hand0, base)
+            let length = pv3_norm(delta)
+            if contacts.grip[f] && length > 0.627 {
+                fail PerfError { detail: "box outside arm reach; use a smaller crate or reduce fatigue" }
+            }
+            let soft = perf_solve_soft_min(length, 0.615, 0.095)
+            let reach_limit = perf_solve_mix(soft, length, perf_style_ease((reach[f] - 0.80) / 0.20))
+            let hand = pv3_add(base, pv3_scale(delta, reach_limit / length))
+            let elbow = perf_solve_chain(base, hand, pole, 0.307, 0.327)?
+            let fore = perf_solve_unit(pv3_sub(hand, elbow))
+            let upper = perf_solve_unit(pv3_sub(elbow, base))
+            let axis = perf_solve_unit(pv3_cross(fore, pv3_scale(upper, s)))
+            poses[pidx + j + 1] = elbow
+            poses[pidx + j + 2] = pv3_add(elbow, pv3_scale(fore, 0.272))
+            rots[pidx + j] = perf_solve_arm(upper, axis, s)
+            let arm_f = perf_solve_arm(fore, axis, s)
+            rots[pidx + j + 1] = arm_f.clone()
+            rots[pidx + j + 2] = arm_f
+        }
+    }
+    for pos in mut poses { pos = pv3_scale(pos, scale) }
+    PerfSolveResult {
+        frames: n,
+        poses: move poses,
+        rots: move rots,
+        contacts: move contacts,
+        phrase: move phrase,
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Synthetic lift/carry/set-down score matching the reference solver fixture.
+priv fn perf_solve_test_score() -> PerfBehavScore fails { PerfError } {
+    let n: u64 = 211
+    let lm = perf_landmarks_zeros(n, 33)
+    for f in 0..n {
+        let tf = f.to_f64()
+        let d0 = (tf - 43.0) / 17.0
+        let d1 = (tf - 166.0) / 17.0
+        let crouch = std.f64.exp(-(d0 * d0)) + std.f64.exp(-(d1 * d1))
+        for j in 0..33 { perf_lm_set(mut lm, f, j, 5, 1.0) }
+        for k in 0..2 {
+            let j = 11 + k
+            perf_lm_set(mut lm, f, j, 1, 170.0 + 180.0 * crouch)
+            perf_lm_set(mut lm, f, j, 3, 0.47 - 0.17 * crouch)
+            perf_lm_set(mut lm, f, j, 4, 0.26 * crouch)
+            perf_lm_set(mut lm, f, j + 4, 1, 275.0 + 264.0 * crouch)
+            perf_lm_set(mut lm, f, j + 12, 1, 319.0 + 115.0 * crouch)
+            perf_lm_set(mut lm, f, j + 16, 1, 575.0)
+        }
+    }
+    for f in 90..93 {
+        for j in 0..33 {
+            for c in 0..6 { perf_lm_set(mut lm, f, j, c, 0.0) }
+        }
+    }
+    let take = PerfBehavTake { version: 1, fps: 30, frames: move lm, root_m: vec_zeros(0) }
+    perf_behav_reduce_take(take, .None)?
+}
+
+test "perf solve: FK bone lengths and rigid rotations hold across presets" {
+    let score = perf_solve_test_score()?
+    for p in 0..PERF_STYLE_PRESETS.len() {
+        let spec = perf_style_preset(PERF_STYLE_PRESETS[p])?
+        let res = perf_solve_spec(score, spec)?
+        let n = res.frames
+        assert n == res.phrase.beats.finish + 1
+        assert res.poses.len() == n * PERF_RIG_JOINTS
+        assert res.rots.len() == n * PERF_RIG_JOINTS
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            for j in 0..PERF_RIG_JOINTS {
+                let rot = res.rots[pidx + j]
+                assert (pm3_det(rot) - 1.0).abs() < 1.0e-8
+                if j == 0 || j == 18 || j == 21 { continue }
+                let parent = PERF_PARENTS[j].to_u64()
+                let off = pv3_scale(perf_offset(j), spec.scale)
+                let expected = pv3_add(res.poses[pidx + parent], pm3_mul_vec(res.rots[pidx + parent], off))
+                assert pv3_norm(pv3_sub(res.poses[pidx + j], expected)) < 1.0e-8
+            }
+        }
+    }
+}
+
+test "perf solve: contacts stay planted, box stays grounded, grip closes both hands" {
+    let score = perf_solve_test_score()?
+    let changes = perf_style_changes_default()
+    let default_res = perf_solve(score, changes)?
+    assert default_res.frames > 0
+    for p in 0..PERF_STYLE_PRESETS.len() {
+        let spec = perf_style_preset(PERF_STYLE_PRESETS[p])?
+        let res = perf_solve_spec(score, spec)?
+        let n = res.frames
+        let scale = spec.scale
+        let w = spec.box_size[0]
+        let h = spec.box_size[1]
+        let d = spec.box_size[2]
+        assert res.contacts.left.len() == n && res.contacts.right.len() == n
+        assert res.contacts.grip.len() == n
+        let min_box_y: f64 = std.f64.INFINITY
+        for f in 0..n {
+            let pidx = f * PERF_RIG_JOINTS
+            assert res.contacts.left[f] || res.contacts.right[f]
+            if f > 0 {
+                let prev = (f - 1) * PERF_RIG_JOINTS
+                if res.contacts.left[f] && res.contacts.left[f - 1] {
+                    assert pv3_norm(pv3_sub(res.poses[pidx + 12], res.poses[prev + 12])) < 1.0e-8
+                }
+                if res.contacts.right[f] && res.contacts.right[f - 1] {
+                    assert pv3_norm(pv3_sub(res.poses[pidx + 16], res.poses[prev + 16])) < 1.0e-8
+                }
+            }
+            let box = res.poses[pidx + 21]
+            if box.y < min_box_y { min_box_y = box.y }
+            if res.contacts.grip[f] {
+                let wrists: [u64; 2] = [6, 9]
+                let signs: [f64; 2] = [1.0, -1.0]
+                for k in 0..2 {
+                    let wrist = wrists[k]
+                    let sign = signs[k]
+                    let palm_off = pv3(sign * 0.055 * scale, 0.0, 0.0)
+                    let palm = pv3_add(res.poses[pidx + wrist], pm3_mul_vec(res.rots[pidx + wrist], palm_off))
+                    let desired = pv3_add(box, pv3(sign * (w * 0.5 + 0.05 * scale), 0.0, -0.43 * d))
+                    assert pv3_norm(pv3_sub(palm, desired)) < 1.0e-8
+                }
+            }
+        }
+        assert min_box_y >= h * 0.5 - 1.0e-9
+        let travel = res.poses[(n - 1) * PERF_RIG_JOINTS + 21].z - res.poses[21].z
+        assert (travel - spec.distance).abs() < 1.0e-8
+        assert res.contacts.grip[res.phrase.beats.grasp]
+        assert res.contacts.grip[res.phrase.beats.release]
+        assert !res.contacts.grip[res.phrase.beats.release + 1]
+    }
+}

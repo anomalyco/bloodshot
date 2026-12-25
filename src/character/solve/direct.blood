@@ -1,0 +1,361 @@
+/// Direct monocular capture reconstruction onto the 22-joint Kite rig on the source picture clock.
+///
+/// Neural ONNX depth lifting (`motionbert` / `motionagformer`) is not bundled and enters here
+/// as a precomputed `depth_prior`; requesting `depth_provider` without `depth_prior` fails
+/// with `PerfError`. Stage helpers live in `src/performance/direct_stages.blood`.
+/// Functions are `priv` (visible across `namespace bloodshot`).
+namespace bloodshot
+
+/// Rig joint indices snapped to the pelvis XZ projection at `y = 0`.
+priv const PERF_DIRECT_JOINT_ROOT: u64 = 18
+priv const PERF_DIRECT_JOINT_BOX: u64 = 21
+/// Number of body offsets exported in `PerfDirectObservedReport` (excludes `Box`).
+priv const PERF_DIRECT_OBSERVED_JOINTS: u64 = 21
+/// Percentile of ankle heights used to seat an ungrounded take onto `PERF_SOLE_M`.
+priv const PERF_DIRECT_UNGROUNDED_FLOOR_PCT: f64 = 2.0
+/// Maximum allowed deviation of `det(R)` from `1.0` for solved rig rotations.
+priv const PERF_DIRECT_DET_TOL: f64 = 2.0e-5
+/// Upper percentile reported in `PerfDirectResidual`.
+priv const PERF_DIRECT_RESIDUAL_P90: f64 = 90.0
+/// Decimal rounding scales for serialized `PerfDirectReport` fields.
+priv const PERF_DIRECT_ROUND_PX: f64 = 1.0e3
+priv const PERF_DIRECT_ROUND_CONF: f64 = 1.0e4
+priv const PERF_DIRECT_ROUND_RATIO: f64 = 1.0e5
+priv const PERF_DIRECT_ROUND_METRIC: f64 = 1.0e6
+
+/// Parsed version-1 fixed-camera capture take for `perf_direct_reconstruct`.
+pub struct PerfDirectTake {
+    pub version: u64
+    pub size: [u64; 2]
+    pub fps: u64
+    pub frames: PerfLandmarks
+    pub has_root_m: bool = false
+    pub source_start_s: Option<f64> = .None
+    pub orientation: i64 = -1
+    pub source_fps: f64 = -1.0
+    pub pts: Vec<f64>
+    pub hands: Option<Vec<PerfFingerRow>> = .None
+}
+
+/// Reconstruction options mirroring `direct.reconstruct` keyword arguments.
+pub struct PerfDirectOptions {
+    pub edits: Option<Vec<PerfIdEdit>> = .None
+    pub grounded: bool = false
+    pub calibration: Option<PerfCamConfig> = .None
+    pub track: Option<PerfBgTrack> = .None
+    pub steady: bool = false
+    pub depth_provider: Option<str> = .None
+    pub depth_prior: Option<Vec<PerfVec3>> = .None
+    pub actor: bool = false
+    pub body: bool = false
+    pub patches: bool = false
+    pub observed: bool = false
+    pub refine: bool = false
+    pub ballistic: bool = false
+    pub rapid: bool = false
+}
+
+/// Median and 90th-percentile 2D reprojection residual in pixels.
+@derive(Copy, Eq, Show)
+pub struct PerfDirectResidual {
+    pub median: f64
+    pub p90: f64
+}
+
+/// Solved hand visibility (`frames * 2`) and finger rotation vectors (`frames * 30`, rounded 1e-6).
+pub struct PerfDirectHandsReport {
+    pub visible: Vec<bool>
+    pub rotvec: Vec<PerfVec3>
+    pub joints: Vec<str>
+}
+
+/// Source-proportion fit diagnostics recorded when `actor = true`.
+pub struct PerfDirectActorReport {
+    pub projected_px: Vec<f64>
+    pub source_joints_m: Vec<PerfVec3>
+    pub length_ratios: Vec<f64>
+    pub bones: Vec<(str, str)>
+    pub detector_residual_px: PerfDirectResidual
+}
+
+/// Unloaded shoulder moments (Nm/kg) recorded when `body = true`.
+pub struct PerfDirectEffortReport {
+    pub left: Vec<f64>
+    pub right: Vec<f64>
+}
+
+/// Calibrated source-proportion diagnostics recorded when `observed = true`.
+pub struct PerfDirectObservedReport {
+    pub length_ratios: Vec<f64>
+    pub offsets_m: Vec<PerfVec3>
+    pub pitch_bias_deg: f64
+}
+
+/// Grounding report paired with optional non-flat support patches (`patches = true`).
+pub struct PerfDirectSupportReport {
+    pub ground: PerfGroundReport
+    pub patches: Option<Vec<PerfSupPatch>>
+}
+
+/// Full JSON-serializable camera-fit and reconstruction report (matches `direct.reconstruct`).
+/// `projected_px` is frame-major `frames * 18 * 2`; `confidence` is frame-major `frames * 18`.
+pub struct PerfDirectReport {
+    pub fps: u64
+    pub size: [u64; 2]
+    pub source_start_s: Option<f64>
+    pub frames: u64
+    pub identity_review: PerfIdReview
+    pub applied_swaps: Vec<PerfIdEdit>
+    pub px_per_m: Option<f64>
+    pub origin_px: Option<[f64; 2]>
+    pub joints: Vec<str>
+    pub projected_px: Vec<f64>
+    pub confidence: Vec<f64>
+    pub visible_count: u64
+    pub detector_residual_px: PerfDirectResidual
+    pub rapid: Option<PerfDirectRapidReport> = .None
+    pub flight: Option<PerfFlightReport> = .None
+    pub refine: bool = false
+    pub pronation: Option<PerfPronReport> = .None
+    pub hands: Option<PerfDirectHandsReport> = .None
+    pub actor: Option<PerfDirectActorReport> = .None
+    pub shoulder_moment_nm_per_kg: Option<PerfDirectEffortReport> = .None
+    pub depth_provider: Option<str> = .None
+    pub observed: Option<PerfDirectObservedReport> = .None
+    pub steady: bool = false
+    pub reference_to_image: Option<Vec<PerfMat3>> = .None
+    pub support: Option<PerfDirectSupportReport> = .None
+    pub camera: Option<PerfCamConfig> = .None
+    pub target: Option<PerfRetTarget> = .None
+    pub physics: Option<PerfPhysResult> = .None
+}
+
+/// Output of `perf_direct_reconstruct`: `p` and `g` are frame-major `frames * 22`.
+pub struct PerfDirectResult {
+    pub p: Vec<PerfVec3>
+    pub g: Vec<PerfMat3>
+    pub report: PerfDirectReport
+}
+
+/// Constructs a minimal `PerfDirectTake` with no metadata or hands.
+priv fn perf_direct_take_new(
+    version: u64, size: [u64; 2], fps: u64, frames: PerfLandmarks,
+) -> PerfDirectTake {
+    let pts: Vec<f64> = []
+    PerfDirectTake { version, size, fps, frames: perf_landmarks_clone(frames), pts: move pts }
+}
+
+@inline
+priv fn perf_direct_round(x: f64, scale: f64) -> f64 {
+    let r = std.f64.round_ties_even(x * scale) / scale
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// Reconstructs source-timed 22-joint positions, rotations, and camera-fit metadata.
+priv fn perf_direct_reconstruct(
+    take: PerfDirectTake,
+    opts: PerfDirectOptions,
+) -> PerfDirectResult fails { PerfError, LinalgError } {
+    let has_cal = opts.calibration is .Some(_)
+    let background = perf_direct_build_background(take, opts)?
+    let rapid = opts.rapid
+    let t = perf_direct_targets(take, opts.edits, background, rapid)?
+    let target = move t.target
+    let vis = move t.confidence
+    let model = move t.model
+    let scale = t.scale
+    let origin = t.origin
+    let fps_u = t.fps
+    let fps = fps_u.to_f64()
+    let identity = move t.identity
+    let landmarks = move t.landmarks
+    let valid_pixels = move t.valid_pixels
+    let recovery = move t.recovery
+    let has_inference = t.has_inference
+    let inference = move t.inference
+    let n = vis.rows
+    let nj = PERF_DIRECT_JOINTS
+
+    if opts.observed && (!has_cal || opts.actor) {
+        fail PerfError { detail: "observed proportions require --camera and replace --actor" }
+    }
+    let body = opts.body || opts.refine
+    let grounded = opts.grounded || opts.ballistic
+    let steady = opts.steady || body || opts.observed || rapid
+    let detector = model.clone()
+    let used_provider = perf_direct_apply_depth_prior(opts, n, mut model, mut target)?
+
+    let camera: Option<PerfCam> = if opts.calibration is .Some(cfg) {
+        .Some(perf_cam_new(cfg, take.size)?)
+    } else {
+        .None
+    }
+    let has_cam = camera is .Some(_)
+    let uv = perf_direct_target_uv(target.view_of(), scale, origin)
+    let flexion: Option<PerfGroundFlexion> = if has_cam && body {
+        let (meas_b, wt_b) = perf_loco_leg_bends(landmarks, fps)
+        .Some(PerfGroundFlexion { measured: move meas_b, weight: move wt_b })
+    } else {
+        .None
+    }
+
+    let has_contacts = grounded || has_cam || opts.patches
+    let cs = perf_direct_detect_contacts(
+        landmarks, valid_pixels.view_of(), camera,
+        PerfDirectContactSpec { scale, fps, body, rapid, patches: opts.patches, has_contacts },
+    )?
+
+    let offsets = perf_offsets_all()
+    let ratios: Vec<f64> = []
+    let bias: f64 = 0.0
+    if opts.observed {
+        if camera is .Some(cam) {
+            let obs = perf_direct_apply_observed(
+                cam, uv, vis, detector.view_of(), cs.contacts.view_of(), fps, mut model, mut target,
+            )?
+            offsets = move obs.offsets
+            ratios = move obs.ratios
+            bias = obs.bias
+        }
+    }
+
+    let shape: Vec<f64> = []
+    if opts.actor {
+        let actor_target = if camera is .Some(cam) {
+            perf_loco_measure(cam, uv, target, cs.contacts.view_of(), fps, PERF_SOLE_M)?
+        } else {
+            target.clone()
+        }
+        shape = perf_mech_proportions(PERF_DIRECT_BONES, actor_target.view_of(), model.view_of(), vis)
+    }
+    if has_cam {
+        for i in 0u64..(n * nj) {
+            target[i] = pv3(uv.data[i * 2], uv.data[i * 2 + 1], target[i].z)
+        }
+    }
+
+    let actor_fit_opt: Option<PerfDirectActorFit> = if opts.actor {
+        let aspec = PerfDirectActorSpec { fps, scale, origin, camera: camera.clone(), steady, has_inference }
+        .Some(perf_direct_fit_actor(
+            target.view_of(), vis, model.view_of(), cs.contacts.view_of(),
+            inference, shape.view_of(), background, aspec,
+        )?)
+    } else {
+        .None
+    }
+    let transfer_opt: Option<Vec<PerfVec3>> = if actor_fit_opt is .Some(af) {
+        .Some(af.transfer.clone())
+    } else {
+        .None
+    }
+    let fit_spec = PerfDirectFitSpec {
+        fps, camera: camera.clone(), steady, body,
+        observed: opts.observed,
+        has_inference,
+        shape: if opts.observed { .Some(ratios.clone()) } else { .None },
+        transfer: move transfer_opt,
+    }
+    let q = perf_direct_fit(target.view_of(), vis, model.view_of(), cs.contacts.view_of(), inference, fit_spec)?
+    if body { perf_mech_joints(mut q, n, fps)? }
+
+    let rig_spec = PerfDirectRigSpec { fps, steady, body, refine: opts.refine }
+    let (p_init, g_init) = perf_direct_build_rig(q.view_of(), vis, landmarks, offsets.view_of(), rig_spec)?
+    let p = move p_init
+    let g = move g_init
+
+    let gspec = PerfDirectGroundSpec {
+        fps, scale, camera: camera.clone(), steady, body, patches: opts.patches, ballistic: opts.ballistic,
+    }
+    let gr = perf_direct_ground_rig(
+        mut p, mut g, move cs, landmarks, valid_pixels.view_of(), move flexion, offsets.view_of(), gspec,
+    )?
+    let shift = gr.shift
+    let regions = move gr.regions
+    let support_opt = move gr.support
+    let flight_opt = move gr.flight
+
+    let projected = perf_direct_project_rig(p.view_of(), n, camera, scale, origin, shift)?
+    if rapid && !has_cam && has_contacts {
+        origin = perf_direct_recenter_rapid(mut projected, origin, uv, vis)
+    }
+    if background is .Some(bg) {
+        uv = perf_bg_project(bg, uv, nj)?
+        projected = perf_bg_project(bg, projected, nj)?
+    }
+
+    let empty_px = mat_zeros(0, 0)
+    let (err, before_err) = if actor_fit_opt is .Some(af) {
+        perf_direct_check_residuals(projected, uv, af.source_pixels, vis, g.view_of(), true)?
+    } else {
+        perf_direct_check_residuals(projected, uv, empty_px, vis, g.view_of(), false)?
+    }
+
+    let applied_swaps = perf_direct_collect_swaps(opts.edits, recovery)
+    let (pron_opt, hands_opt) = perf_direct_finish_hands(
+        take, p.view_of(), mut g, regions, applied_swaps.view_of(), recovery, background,
+        PerfDirectHandsSpec { fps, refine: opts.refine, camera },
+    )?
+
+    let actor_opt: Option<PerfDirectActorReport> = match move actor_fit_opt {
+        .Some(af) => .Some(perf_direct_build_actor_report(move af, before_err.view_of())),
+        .None => .None,
+    }
+    let effort_opt: Option<PerfDirectEffortReport> = if body {
+        let (el, er) = perf_mech_effort(p.view_of(), n, fps)
+        .Some(PerfDirectEffortReport { left: move el, right: move er })
+    } else {
+        .None
+    }
+    let observed_opt: Option<PerfDirectObservedReport> = if opts.observed {
+        let offs21: Vec<PerfVec3> = Vec.with_capacity(PERF_DIRECT_OBSERVED_JOINTS)
+        for j in 0..PERF_DIRECT_OBSERVED_JOINTS { offs21.push(offsets[j]) }
+        .Some(PerfDirectObservedReport { length_ratios: move ratios, offsets_m: move offs21, pitch_bias_deg: bias })
+    } else {
+        .None
+    }
+    let ref_to_img: Option<Vec<PerfMat3>> = if background is .Some(bg) { .Some(bg.m.clone()) } else { .None }
+
+    let joints: Vec<str> = Vec.with_capacity(nj)
+    for j in 0..nj { joints.push(PERF_RIG_NAMES[j].clone()) }
+    let proj_out = vec_zeros(n * nj * 2)
+    for i in 0u64..(n * nj * 2) { proj_out[i] = perf_direct_round(projected.data[i], PERF_DIRECT_ROUND_PX) }
+    let conf_out = vec_zeros(n * nj)
+    for i in 0u64..(n * nj) { conf_out[i] = perf_direct_round(vis.data[i], PERF_DIRECT_ROUND_CONF) }
+
+    let residual = PerfDirectResidual {
+        median: perf_median(err.view_of()),
+        p90: perf_percentile(err.view_of(), PERF_DIRECT_RESIDUAL_P90),
+    }
+    let origin_out: [f64; 2] = [origin[0], -origin[1] - shift * scale]
+    let report = PerfDirectReport {
+        fps: fps_u,
+        size: take.size,
+        source_start_s: take.source_start_s,
+        frames: n,
+        identity_review: move identity,
+        applied_swaps: move applied_swaps,
+        px_per_m: if has_cam { .None } else { .Some(scale) },
+        origin_px: if has_cam { .None } else { .Some(origin_out) },
+        joints: move joints,
+        projected_px: move proj_out,
+        confidence: move conf_out,
+        visible_count: err.len(),
+        detector_residual_px: residual,
+        rapid: move recovery,
+        flight: move flight_opt,
+        refine: opts.refine,
+        pronation: move pron_opt,
+        hands: move hands_opt,
+        actor: move actor_opt,
+        shoulder_moment_nm_per_kg: move effort_opt,
+        depth_provider: move used_provider,
+        observed: move observed_opt,
+        steady,
+        reference_to_image: move ref_to_img,
+        support: move support_opt,
+        camera: opts.calibration.clone(),
+        target: .None,
+        physics: .None,
+    }
+    PerfDirectResult { p: move p, g: move g, report: move report }
+}

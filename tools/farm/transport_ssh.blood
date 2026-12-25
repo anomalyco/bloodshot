@@ -1,0 +1,175 @@
+/// SSH command construction and stdin-streaming helpers for `farm` worker transport.
+namespace farm
+
+pub fn worker_remote_root(cfg: RealTransportConfig, worker: WorkerSpec) -> str {
+    match worker.remote_root {
+        .Some(r) => if r.is_empty() { cfg.default_remote.clone() } else { r.clone() },
+        .None => cfg.default_remote.clone(),
+    }
+}
+
+priv fn make_ssh_command_inner(
+    cfg: RealTransportConfig,
+    worker: WorkerSpec,
+    remote_cmd: str,
+    timeout_s: u64,
+    wrap_exec_prefix: bool,
+) -> std.sys.Command {
+    let base = build_ssh_base_args(
+        worker,
+        cfg.default_ssh_key,
+        cfg.connect_timeout,
+        cfg.strict_host_key,
+        cfg.home_dir,
+        cfg.ssh_control_dir,
+    )
+    let ssh_args: Vec<str> = Vec.with_capacity(base.len())
+    for i in 1..base.len() { ssh_args.push(base[i].clone()) }
+    ssh_args.push(remote_cmd.clone())
+    let (prog, final_args) = if wrap_exec_prefix {
+        apply_exec_prefix(cfg.exec_prefix.view_of(), cfg.ssh_program, ssh_args.view_of())
+    } else {
+        (cfg.ssh_program.clone(), ssh_args)
+    }
+    let cmd = std.sys.command(prog)
+    cmd.args = final_args
+    cmd.timeout_ns = timeout_s * NS_PER_SEC
+    cmd
+}
+
+/// Phase A / Phase C SSH command (never wrapped by `--exec-prefix`).
+pub fn make_ssh_command(cfg: RealTransportConfig, worker: WorkerSpec, remote_cmd: str, timeout_s: u64) -> std.sys.Command {
+    make_ssh_command_inner(cfg, worker, remote_cmd, timeout_s, false)
+}
+
+/// Phase B render SSH command (wrapped by `--exec-prefix` when configured).
+priv fn make_ssh_render_command(cfg: RealTransportConfig, worker: WorkerSpec, remote_cmd: str, timeout_s: u64) -> std.sys.Command {
+    make_ssh_command_inner(cfg, worker, remote_cmd, timeout_s, true)
+}
+
+pub fn run_ssh_with_stdin_bytes(
+    cfg: RealTransportConfig,
+    worker: WorkerSpec,
+    remote_cmd: str,
+    payload: [u8],
+    timeout_s: u64,
+    label: str,
+) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = make_ssh_command(cfg, worker, remote_cmd, timeout_s)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        e => fail err("$label failed to spawn ssh: ${e.kind}"),
+    }
+    if payload.len > 0 {
+        let wres: Result<(), std.sys.IoError> = try {
+            child.write_all(payload)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if wres is .Err(e) {
+            if e.kind != std.sys.IoKind.BrokenPipe {
+                std.sys.IoChild.abort(move child)
+                if e.kind == std.sys.IoKind.TimedOut {
+                    fail err("$label timed out after ${timeout_s}s")
+                }
+                fail io_err(e)
+            }
+        }
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind == std.sys.IoKind.TimedOut {
+                fail err("$label timed out after ${timeout_s}s")
+            }
+            fail err("$label failed ($p): $kind")
+        },
+    }
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        fail err("$label failed (rc=$rc): ${tail_bytes(out.stderr.trim(), 1000)}")
+    }
+    out
+}
+
+pub fn run_ssh_with_stdin_file(
+    cfg: RealTransportConfig,
+    worker: WorkerSpec,
+    remote_cmd: str,
+    file_path: str,
+    timeout_s: u64,
+    label: str,
+) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = make_ssh_command(cfg, worker, remote_cmd, timeout_s)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        e => fail err("$label failed to spawn ssh: ${e.kind}"),
+    }
+    let bfd = try { std.sys.Fs.open(file_path, .Read)? } catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail io_err(e)
+        },
+    }
+    let chunk = std.bytes.Bytes.with_capacity(262144)
+    let off = 0u64
+    let stream_err: Option<std.sys.IoError> = .None
+    loop {
+        chunk.clear()
+        let rres: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(bfd, off, 262144, mut chunk)?)
+        } catch {
+            e => .Err(e),
+        }
+        let got = match rres {
+            .Ok(n) => n,
+            .Err(e) => { stream_err = .Some(e); break },
+        }
+        if got == 0 { break }
+        let wres: Result<(), std.sys.IoError> = try {
+            child.write_all(chunk.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if wres is .Err(e) {
+            if e.kind == std.sys.IoKind.BrokenPipe { break }
+            stream_err = .Some(e)
+            break
+        }
+        off += got
+    }
+    std.sys.Fs.close_quiet(move bfd)
+    if stream_err is .Some(se) {
+        std.sys.IoChild.abort(move child)
+        if se.kind == std.sys.IoKind.TimedOut {
+            fail err("$label timed out after ${timeout_s}s")
+        }
+        fail io_err(se)
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind == std.sys.IoKind.TimedOut {
+                fail err("$label timed out after ${timeout_s}s")
+            }
+            fail err("$label failed ($p): $kind")
+        },
+    }
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        fail err("$label failed (rc=$rc): ${tail_bytes(out.stderr.trim(), 1000)}")
+    }
+    out
+}

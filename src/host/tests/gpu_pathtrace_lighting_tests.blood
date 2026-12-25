@@ -1,0 +1,420 @@
+/// Raw, ungraded GPU path-tracer measurements for environment windows, spatial DI,
+/// forward caustics, participating air, shutter tracking, GLB, probes, wetness and stars.
+namespace bloodshot
+
+priv fn window_probe(turn: f32, bounces: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let b = std.bytes.Bytes.new()
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n")
+    for i in 0..128 {
+        b.push_u32_le(if i == 58 { 0x85002080u32 } else { 0u32 })
+    }
+    let sky = g.hdr(b.view_of())?
+    let sphere = g.add(Mesh3D.sphere(1.0,3))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0,0.0,3.0), target: v3(0.0,0.0,0.0), focus_distance: 2.0, fov_y_deg: 1.0 },
+        Trace3D { spp: 96u32, bounces, hdri: Environment3D { image: sky, rotation: turn } })
+    s.instance(sphere,Transform3D {},Material3D { albedo: v3(0.8,0.8,0.8), roughness: 1.0 })
+    trace_probe(g,s)?
+}
+
+test "bloodshot.gpu: Wave 2 off-axis RGBE cell matches the matte sphere solid-angle integral with and without MIS" {
+    provide { Host } {
+        // Integrate the cosine and roughness-one Smith terms independently
+        // over [45,67.5] degrees longitude, [0,22.5] degrees elevation.
+        let expected = 0.0f32
+        let da = std.f32.PI/(8.0*32.0)
+        for y in 0..32 {
+            for x in 0..32 {
+                let c = std.f32.cos((y.to_f32()+0.5)*da)
+                let nl = c*std.f32.cos(std.f32.PI*0.25+(x.to_f32()+0.5)*da)
+                let f = 0.04+0.96*std.f32.pow(1.0-std.f32.sqrt(0.5+0.5*nl),5.0)
+                expected += 16.0*da*da*c*nl*(0.8*(1.0-f)+0.5*f/(1.0+nl))/std.f32.PI
+            }
+        }
+        let direct = window_probe(0.0,1u32)?
+        let mis = window_probe(0.0,2u32)?
+        let behind = window_probe(std.f32.PI,2u32)?
+        assert expected > 0.25 && std.f32.abs(probe_center(direct,0)-expected) < expected*0.025
+        assert std.f32.abs(probe_center(mis,0)-expected) < expected*0.03
+        assert std.f32.abs(probe_center(mis,1)*4.0-expected) < expected*0.03
+        assert probe_center(behind,0) == 0.0
+    }
+}
+
+priv fn di_probe(spp: u32, candidates: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let plane = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0,0.0,2.0), target: v3(0.0,0.0,0.0), focus_distance: 2.0, fov_y_deg: 18.0 },
+        Trace3D { spp, bounces: 1u32, candidates, neighbours: 5u32, firefly_limit: 0.0,
+            hdri: Environment3D { studio: true, strength: 0.023, probability: 0.125 } })
+    s.instance(plane,Transform3D {},Material3D { albedo: v3(0.57,0.48,0.36), metallic: 0.42, roughness: 0.49 })
+    // Seven apertures have equal power, two are useful. The dark side
+    // still costs a proposal in both experiments. One visibility slot per spp.
+    for i in 0..7 {
+        let z = if i < 2 { 2.3f32 } else { -2.3f32 }
+        s.studio_light(plane,v3(0.64*i.to_f32()-0.41,0.29,z),
+            v3(0.58,0.0,0.0),v3(0.0,0.41,0.0),v3(11.0,8.0,5.0))
+    }
+    trace_probe(g,s)?
+}
+
+priv fn red_error(test_img: [f32], ref_img: [f32]) -> f32 {
+    let err2 = 0.0f32
+    for i in 0..(test_img.len/4) {
+        let d = test_img[i*4]-ref_img[i*4]
+        err2 += d*d
+    }
+    std.f32.sqrt(err2/(test_img.len/4).to_f32())
+}
+
+test "bloodshot.gpu: Wave 2 spatial DI lowers rough-metal RMSE at one shadow opportunity per pixel" {
+    provide { Host, std.sys.SystemStdio } {
+        let ref_img = di_probe(512u32,0u32)?
+        let naive = di_probe(1u32,0u32)?
+        let reused = di_probe(1u32,8u32)?
+        let a = red_error(naive,ref_img)
+        let b = red_error(reused,ref_img)
+        std.sys.Stdio.eprintln("DI RMSE: 1 spp naive $a, 8 candidates + 5 neighbours $b")
+        assert a > 0.02 && b < a*0.45
+        let energy = 0.0f32
+        let target = 0.0f32
+        for i in 0..1024 { energy += reused[i*4]; target += ref_img[i*4] }
+        assert std.f32.abs(energy-target) < 0.13*target
+    }
+}
+
+priv fn forward_probe(with_lens: bool, photons: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.60,3))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0,1.6,3.0), target: v3(0.0,0.0,0.0), focus_distance: 3.4, fov_y_deg: 10.0 },
+        Trace3D { spp: 4u32, bounces: 1u32, photons, candidates: 4u32 })
+    s.instance(panel,Transform3D {}.pitch(-std.f32.PI*0.5).scaled(6.0,6.0,1.0),
+        Material3D { albedo: v3(0.82,0.82,0.82), roughness: 0.9 })
+    s.spot(panel,Spot3D { center: v3(0.0,5.0,0.0), aim: v3(0.0,0.0,0.0), inner_deg: 6.5, outer_deg: 8.4,
+        width: 0.10, height: 0.10, radiance: v3(120.0,120.0,120.0), caustics: true })
+    if with_lens {
+        s.instance(ball,Transform3D.at(v3(0.0,1.10,0.0)),
+            Material3D { ior: 1.50, dispersion: 0.003, sigma_a: v3(0.04,4.0,6.0) })
+    }
+    trace_probe(g,s)?
+}
+
+test "bloodshot.gpu: Wave 2 forward glass focus beats both shadow and bare lamp and replays after unrelated draws" {
+    provide { Host, std.sys.SystemStdio } {
+        let a = forward_probe(true,65536u32)?
+        let dark = forward_probe(true,0u32)?
+        let bare = forward_probe(false,65536u32)?
+        let _ = di_probe(1u32,6u32)?
+        let _ = window_probe(0.0,1u32)?
+        let b = forward_probe(true,65536u32)?
+        let red = probe_center(a,0)
+        let empty = probe_center(bare,0)
+        let shadow = probe_center(dark,0)
+        std.sys.Stdio.eprintln("Focus: red $red, shadow $shadow, no lens $empty")
+        assert shadow < 0.0001 && empty > 0.005 && red > 4.0*empty
+        assert red > 10.0*probe_center(a,1)
+        for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+    }
+}
+
+priv fn air_probe(n: u32, guided: bool, t: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0,0.0,3.0), target: v3(0.0,0.0,0.0), focus_distance: 3.0, fov_y_deg: 7.0 },
+        Trace3D { spp: 1u32, bounces: 1u32,
+            air: Air3D { sigma_s: 0.085, distance: 10.0, g: 0.3, variation: 0.46, frequency: 1.4,
+                steps: n, equiangular: guided, bilateral: guided, time_s: t } })
+    s.spot(panel,Spot3D { center: v3(-1.12,0.0,0.0), aim: v3(0.0,0.0,0.0), width: 0.07, height: 0.07,
+        radiance: v3(900.0,900.0,900.0), inner_deg: 7.0, outer_deg: 15.0 })
+    trace_size(g,s,64u32,64u32)?
+}
+
+test "bloodshot.gpu: Wave 2 equiangular bilateral air reduces equal-step residual against dense quadrature" {
+    provide { Host, std.sys.SystemStdio } {
+        let dense = air_probe(192u32,true,0.0)?
+        let noisy = air_probe(8u32,false,0.0)?
+        let clean = air_probe(8u32,true,0.0)?
+        let later = air_probe(8u32,true,1.2)?
+        let again = air_probe(8u32,true,0.0)?
+        let a = red_error(noisy,dense)
+        let b = red_error(clean,dense)
+        std.sys.Stdio.eprintln("Shaft RMSE: uniform $a, equiangular and filtered $b")
+        assert a > 0.0001 && b < a*0.45 && red_error(later,clean) > 0.00001
+        for i in 0..clean.len() { assert clean[i].to_bits() == again[i].to_bits() }
+    }
+}
+
+priv fn shutter_probe(moving: bool, follow: bool) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let open = Camera3D { eye: v3(0.0,0.0,2.0), target: v3(0.0,0.0,0.0), focus_distance: 2.0, fov_y_deg: 36.0 }
+    let offset = v3(0.32,0.0,0.0)
+    let close = Camera3D { eye: open.eye.add(offset), target: open.target.add(offset), ..open }
+    s.begin_shutter(open,if follow { close } else { open },Trace3D { spp: 64u32, bounces: 1u32 })
+    let a = Transform3D {}.scaled(0.15,0.80,1.0)
+    let b = Transform3D { origin: offset, ..a }
+    let mat = Material3D { emission: v3(1.0,0.1,0.0) }
+    if moving { s.moving_instance(panel,a,b,mat) } else { s.instance(panel,a,mat) }
+    trace_probe(g,s)?
+}
+
+test "bloodshot.gpu: Wave 2 shutter tracking cancels moving-instance blur at every ray time" {
+    provide { Host } {
+        let moving = shutter_probe(true,false)?
+        let pan = shutter_probe(false,true)?
+        let follow = shutter_probe(true,true)?
+        let still = shutter_probe(false,false)?
+        let k = 4*(16*32+20)
+        assert moving[k] > 0.3 && moving[k] < 0.7 && pan[k] == 0.0
+        assert pan[4*(16*32+11)] > 0.3 && still[k] == 0.0
+        assert follow[4*(16*32+16)] == 1.0 && red_error(follow,still) < 0.002
+    }
+}
+
+test "bloodshot.3d: Wave 2 binary GLB interleaved position, normal, UV, u16 indices and PBR transmission" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0x46546c67u32)
+    bytes.push_u32_le(2u32)
+    bytes.push_u32_le(0u32)
+    bytes.push_u32_le(0u32)
+    bytes.push_u32_le(0x4e4f534au32)
+    bytes.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":102}],")
+    bytes.push_str("\"bufferViews\":[{\"buffer\":0,\"byteLength\":96,\"byteStride\":32},{\"buffer\":0,\"byteOffset\":96,")
+    bytes.push_str("\"byteLength\":6}],")
+    bytes.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+    bytes.push_str("{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+    bytes.push_str("{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},")
+    bytes.push_str("{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],")
+    bytes.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,")
+    bytes.push_str("\"material\":0}]}],")
+    bytes.push_str("\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.75,0.2,0.1,1],\"metallicFactor\":0.25,")
+    bytes.push_str("\"roughnessFactor\":0.125},")
+    bytes.push_str("\"emissiveFactor\":[0.5,0,0],\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.625}}}]}")
+    while bytes.len()%4 != 0 { bytes.push_byte(32u8) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le(104u32)
+    bytes.push_u32_le(0x004e4942u32)
+    for i in 0..3 {
+        let x = (i%2).to_f32()
+        let y = (i/2).to_f32()
+        let v = [x,y,0.0f32,0.0f32,0.0f32,1.0f32,x,y]
+        for j in 0..8 { bytes.push_u32_le(v[j].to_bits()) }
+    }
+    for i in 0..3 { bytes.push_u16_le(i.to_u16()) }
+    bytes.push_u16_le(0u16)
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let parts = g.glb(bytes.view_of())?
+    assert parts.len() == 1 && parts[0].mesh.index == 1u32 && g.indices[8] == 2u32
+    assert g.vertices[40] == 1.0 && g.vertices[45] == 1.0 && g.vertices[47] == 1.0
+    let m = parts[0].material
+    assert m.albedo.x == 0.75 && m.metallic == 0.25 && m.roughness == 0.125 && m.emission.x == 0.5
+    assert m.transmission == 0.625 && m.ior == 1.5
+    bytes.set(bytes.len()-4,7u8)
+    let bad = try { let _ = g.glb(bytes.view_of())?; false } catch { Error { .. } => true }
+    assert bad && g.spans.len() == 8
+    bytes.truncate(bytes.len()-1)
+    let short = try { let _ = g.glb(bytes.view_of())?; false } catch { Error { .. } => true }
+    assert short
+}
+
+
+priv fn chamber_probe(block: bool, iterations: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let grid = ProbeGrid3D { origin: v3(-1.83,0.13,-1.8), spacing: 0.4, width: 10u32,
+        height: 8u32, depth: 10u32, iterations }
+    s.begin(Camera3D { eye: v3(-0.19,0.8,1.2), target: v3(-0.19,0.0,0.0), focus_distance: 1.42, fov_y_deg: 5.0 },
+        Trace3D { spp: 8u32, bounces: 1u32, probes: grid, split_glass: true, denoise_passes: 1u32 })
+    // The test patch is under a black canopy. Its only source is sunlight
+    // bounced off the red wall in the adjacent bay.
+    let dark = Material3D { albedo: v3(0.0,0.0,0.0) }
+    s.instance(panel,Transform3D {}.pitch(-1.5707963).scaled(10.0,10.0,1.0),Material3D {})
+    s.instance(panel,Transform3D.at(v3(-3.0,2.0,0.0)).pitch(1.5707963).scaled(6.0,10.0,1.0),dark)
+    s.instance(panel,Transform3D.at(v3(2.0,1.5,0.0)).yaw(-1.5707963).scaled(10.0,3.0,1.0),
+        Material3D { albedo: v3(0.8,0.016,0.015) })
+    if block {
+        s.instance(panel,Transform3D.at(v3(0.0,2.0,0.0)).yaw(-1.5707963).scaled(10.0,4.0,1.0),dark)
+    }
+    s.directional(panel,v3(0.67,-1.0,0.0),0.24,v3(9.0,9.0,9.0))
+    trace_probe(g,s)?
+}
+
+test "bloodshot.gpu: Wave 2 probe transport bounces sunlight under cover and stops at a partition" {
+    provide { Host, std.sys.SystemStdio } {
+        let open = chamber_probe(false,2u32)?
+        let blocked = chamber_probe(true,3u32)?
+        let replay = chamber_probe(false,2u32)?
+        let red = probe_center(open,0)
+        let green = probe_center(open,1)
+        let leak = probe_center(blocked,0)
+        std.sys.Stdio.eprintln("Probe transfer: open $red, green $green, blocked $leak")
+        assert red > 0.012 && red > green*9.0 && leak < red*0.1
+        for i in 0..open.len() { assert open[i].to_bits() == replay[i].to_bits() }
+    }
+}
+
+priv fn film_probe(channel: u8) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let wet = g.image(1u32,1u32,[channel,0u8,0u8,255u8])?
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0,0.6,3.0), target: v3(0.0,0.0,0.0), focus_distance: 3.06, fov_y_deg: 3.0 },
+        Trace3D { spp: 64u32, bounces: 2u32 })
+    s.instance(panel,Transform3D {}.pitch(-1.5707963).scaled(10.0,10.0,1.0),
+        Material3D { wetness: 1.0, wetness_map: wet, roughness: 0.9, albedo: v3(0.01,0.01,0.01) })
+    s.instance(panel,Transform3D.at(v3(0.0,0.6,-3.0)).scaled(0.8,0.8,1.0),
+        Material3D { emission: v3(1.0,0.01,0.02) })
+    trace_probe(g,s)?
+}
+
+test "bloodshot.gpu: Wave 2 linear wetness map opens a grazing Fresnel reflection" {
+    provide { Host } {
+        let wet = film_probe(255u8)?
+        let dry = film_probe(0u8)?
+        let red = probe_center(wet,0)
+        assert red > 0.19 && red < 0.4 && probe_center(dry,0) < 0.035
+    }
+}
+
+// Fix the ray outside the photosphere. A black flag placed halfway through
+// the scattering shell must transmit part of the column, even though all
+// three placements cover the same solid angle.
+priv fn plasma_probe(depth: f32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let star = g.add(Mesh3D.sphere(1.0,3))
+    let flag = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(1.32,0.0,9.0), target: v3(1.32,0.0,0.0), focus_distance: 9.0, fov_y_deg: 0.1 },
+        Trace3D { spp: 16u32, bounces: 1u32, firefly_limit: 0.0 })
+    s.star(star,v3(0.0,0.0,0.0),Stellar3D {
+        radius: 1.0, radiance: v3(180.0,170.0,160.0), corona: Corona3D { electrons: 0.01 }
+    })
+    s.terrain(flag,Transform3D.at(v3(1.32,0.0,depth)), Material3D { albedo: v3(0.0,0.0,0.0) })
+    probe_center(trace_probe(g,s)?,1)
+}
+
+test "bloodshot.gpu: stellar volume stops at a BVH hit before, within or behind the plasma" {
+    provide { Host } {
+        let full = plasma_probe(-6.0)?
+        let partial = plasma_probe(0.0)?
+        assert full > 0.01
+        assert partial > 0.1*full && partial < 0.9*full
+        assert plasma_probe(6.0)? == 0.0
+    }
+}
+
+// A luminous corona is not a photosphere. Put it well above the ordinary
+// aperture threshold. The focus channel must still go black as the moving
+// body covers the last ray, including at a seek back from clear daylight.
+priv fn contact_probe(start: f32, end: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let ball = g.add(Mesh3D.sphere(1.0,3))
+    let cam = Camera3D { eye: v3(0.0,0.0,5.0), target: v3(0.0,0.0,0.0), focus_distance: 5.0, fov_y_deg: 36.0 }
+    let s = Scene3D {}
+    s.begin_shutter(cam,cam,Trace3D { spp: 32u32, bounces: 1u32, firefly_limit: 0.0 })
+    s.star(ball,v3(0.0,0.0,-5.0),Stellar3D {
+        radius: 1.8, radiance: v3(180.0,170.0,160.0)
+        corona: Corona3D { electrons: 0.12, activity: 1.0 }
+    })
+    s.regolith(ball,Transform3D.at(v3(start,0.0,0.0)),Transform3D.at(v3(end,0.0,0.0)),
+        1.0,Material3D { texture_strength: 1.0 })
+    trace_probe(g,s)?
+}
+
+test "bloodshot.gpu: a moving limb shuts off the stellar lens channel while the corona stays superwhite" {
+    provide { Host } {
+        let open = probe_center(contact_probe(1.8,1.8)?,3)
+        let closing = probe_center(contact_probe(1.8,0.0)?,3)
+        assert open > 100.0 && closing > 0.2*open && closing < 0.7*open
+        let dark = contact_probe(0.0,0.0)?
+        let peak = 0.0f32
+        for p in 0..(dark.len()/4) {
+            peak = std.num.max<f32>(peak,dark[4*p+1])
+            assert dark[4*p+3] == 0.0
+        }
+        assert peak > 10.0
+    }
+}
+
+// The camera travels 1.5 units across a uniform star. At x = 1 and 30
+// the centre ray passes 1.43 units from the axis at mid-shutter, outside
+// the unit disk. Each wing actually sees it for about (1.01+.75-1.43)/1.5
+// of the exposure. The off-axis moon leaves both wings unobstructed.
+test "bloodshot.gpu: a fast pan records both ends of the stellar trail" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let ball = g.add(Mesh3D.sphere(1.0,4))
+        let a = Camera3D { eye: v3(-0.75,0.0,10.0), target: v3(-0.75,0.0,0.0), focus_distance: 10.0, fov_y_deg: 18.0 }
+        let b = Camera3D { eye: v3(0.75,0.0,10.0), target: v3(0.75,0.0,0.0), ..a }
+        let s = Scene3D {}
+        s.begin_shutter(a,b,Trace3D { spp: 16u32, stellar_edge_spp: 256u32, bounces: 1u32, firefly_limit: 0.0 })
+        s.star(ball,v3(0.0,0.0,0.0),Stellar3D { radius: 1.0, radiance: v3(1.0,1.0,1.0) })
+        let off = Transform3D.at(v3(0.0,-7.0,0.0))
+        s.regolith(ball,off,off,1.0,Material3D {})
+        let frame = trace_probe(g,s)?
+        for y in 14..18 {
+            let left = frame[(y*32+1)*4+3]
+            let right = frame[(y*32+30)*4+3]
+            assert left > 0.16 && left < 0.26
+            assert right > 0.16 && right < 0.26
+        }
+    }
+}
+
+// A diffuse white panel sees L sin²(theta) regardless of the photographic
+// disk size or camera filter. Without a map its central U contributes 0.5.
+test "bloodshot.gpu: a half-degree Sun lights the receiver through its physical cone" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let ball = g.add(Mesh3D.sphere(1.0,3))
+        let panel = g.add(Mesh3D.panel())
+        let camera = Camera3D { eye: v3(0.0,0.0,2.0), target: v3(0.0,0.0,0.0), focus_distance: 2.0, fov_y_deg: 4.0 }
+        let light = Stellar3D {
+            radius: 1.0, shadow_radius_deg: 0.265, transmission: 0.0001, radiance: v3(10000.0,10000.0,10000.0)
+        }
+        let q = Trace3D { spp: 8u32, bounces: 1u32, firefly_limit: 0.0 }
+        let s = Scene3D {}
+        for radius in [0.5f32,1.5f32] {
+            s.begin(camera,q)
+            s.terrain(panel,Transform3D {},Material3D { albedo: v3(1.0,1.0,1.0), roughness: 0.0 })
+            s.star(ball,v3(0.0,0.0,8.0),Stellar3D { radius, ..light })
+            let value = probe_center(trace_probe(g,s)?,0)
+            assert value > 0.104 && value < 0.110
+        }
+        // No analytic fill when both disks lie below the surveyed plane.
+        s.begin(camera,q)
+        s.surveyed_regolith(panel,Transform3D {},Transform3D {},
+                            Survey3D { radius: 1.0, max_relief: 0.01 },Material3D {})
+        s.star(ball,v3(0.0,0.0,-8.0),light)
+        s.directional(panel,v3(0.0,0.0,1.0),0.95,v3(1.0,1.0,1.0))
+        assert probe_center(trace_probe(g,s)?,0) == 0.0
+    }
+}
+
+test "bloodshot.3d: a bank at the entrance pupil turns a visible light into the next quadrant" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let c = Camera3D { eye: v3(0.0,0.0,2.0), target: v3(0.0,0.0,0.0), focus_distance: 2.0, fov_y_deg: 36.0 }
+        let shot = Scene3D {}
+        let lamp = Transform3D { origin: v3(0.32,0.0,0.0) }.scaled(0.15,0.15,1.0)
+        let banked = c.moved(CameraOffset { roll_deg: 90.0 })
+        shot.begin(banked,Trace3D { spp: 4u32, bounces: 1u32 })
+        shot.instance(panel,lamp,Material3D { emission: v3(1.0,0.1,0.0) })
+        let frame = trace_probe(g,shot)?
+        assert frame[4*(8*32+16)]>0.9 && frame[4*(16*32+24)]==0.0
+        shot.begin_shutter(c,banked,Trace3D { spp: 64u32, bounces: 1u32 })
+        shot.instance(panel,lamp,Material3D { emission: v3(1.0,0.1,0.0) })
+        let sweep = trace_probe(g,shot)?
+        assert sweep[4*(10*32+21)]>0.04 && sweep[4*(16*32+16)]==0.0
+    }
+}

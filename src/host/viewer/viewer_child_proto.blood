@@ -1,0 +1,362 @@
+/// JSONL protocol parsing and request encoding for the persistent `--view-worker` child bridge
+/// (`viewer_child.blood`).
+namespace bloodshot
+
+/// Parameters for one `--view-worker` `render` JSONL request.
+priv struct WcRenderReq {
+    progressive: bool = false
+    frame: u64 = 0u64
+    orbit: OrbitState
+    w: u32
+    h: u32
+    slice: RenderSlice
+}
+
+priv fn wc_has_field(val: std.json.Value, key: str) -> bool {
+    try { let _ = val.get(key)?; true } catch { std.NotFound { .. } => false }
+}
+
+priv fn wc_req_field(val: std.json.Value, ctx: str, key: str, expected: str) -> std.json.Value fails { Error } {
+    try { val.get(key)? } catch {
+        std.NotFound { .. } => fail err(ErrorKind.Io, "worker reply ($ctx) missing required field '$key' (expected $expected)")
+    }
+}
+
+priv fn wc_req_str(val: std.json.Value, ctx: str, key: str) -> str fails { Error } {
+    match wc_req_field(val, ctx, key, "string")? {
+        std.json.Value.Str { value } => move value
+        _ => fail err(ErrorKind.Io, "worker reply ($ctx) has invalid field '$key' (expected string)")
+    }
+}
+
+priv fn wc_req_range(val: std.json.Value, ctx: str, key: str, lo: u64, hi: u64) -> u64 fails { Error } {
+    let n = wc_req_u64(val, ctx, key)?
+    if n < lo || n > hi { fail err(ErrorKind.Io, "worker reply ($ctx) field '$key'=$n out of range $lo..=$hi") }
+    n
+}
+
+priv fn wc_req_bool(val: std.json.Value, ctx: str, key: str) -> bool fails { Error } {
+    match wc_req_field(val, ctx, key, "boolean")? {
+        std.json.Value.Bool { value } => value
+        _ => fail err(ErrorKind.Io, "worker reply ($ctx) has invalid field '$key' (expected boolean)")
+    }
+}
+
+priv fn wc_req_u64(val: std.json.Value, ctx: str, key: str) -> u64 fails { Error } {
+    match wc_req_field(val, ctx, key, "unsigned integer")? {
+        std.json.Value.Number { value } => try { std.num.parse_u64(value.text)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail err(
+                ErrorKind.Io, "worker reply ($ctx) has invalid field '$key' (expected unsigned integer)",
+            )
+        }
+        _ => fail err(ErrorKind.Io, "worker reply ($ctx) has invalid field '$key' (expected unsigned integer)")
+    }
+}
+
+priv fn wc_req_u32(val: std.json.Value, ctx: str, key: str) -> u32 fails { Error } {
+    let n = wc_req_u64(val, ctx, key)?
+    if n > 4_294_967_295u64 { fail err(ErrorKind.Io, "worker reply ($ctx) field '$key'=$n exceeds u32 max") }
+    n.to_u32()
+}
+
+priv fn wc_req_f32(val: std.json.Value, ctx: str, key: str) -> f32 fails { Error } {
+    let raw = wc_req_field(val, ctx, key, "finite number")?
+    if vj_val_f32(raw) is .Some(x) && std.f32.is_finite(x) { return x }
+    fail err(ErrorKind.Io, "worker reply ($ctx) has invalid field '$key' (expected finite number)")
+}
+
+priv fn wc_req_v3(val: std.json.Value, ctx: str, key: str) -> V3 fails { Error } {
+    let _ = wc_req_field(val, ctx, key, "3-element numeric array")?
+    if vj_v3(val, key) is .Some(v) && std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) {
+        return v
+    }
+    fail err(ErrorKind.Io, "worker reply ($ctx) has invalid field '$key' (expected 3-element numeric array)")
+}
+
+priv fn wc_parse_reply(line: str) -> std.json.Value fails { Error } {
+    let v = try { std.json.decode<std.json.Value>(line.trim())? } catch {
+        std.json.Bad { at, .. } => fail err(ErrorKind.Io, "worker sent invalid JSON at byte $at")
+    }
+    if !wc_req_bool(v, "envelope", "ok")? { fail err(ErrorKind.Host, vj_str(v, "error") ?? "worker reported error") }
+    v
+}
+
+priv fn wc_parse_info(v: std.json.Value) -> WorkerInfo fails { Error } {
+    let title = wc_req_str(v, "info", "title")?
+    let fps = wc_req_range(v, "info", "fps", 1u64, 240u64)?.to_u32()
+    let total_frames = wc_req_u64(v, "info", "total_frames")?
+    if total_frames < 1u64 { fail err(ErrorKind.Io, "worker reply (info) field 'total_frames'=0 must be >= 1") }
+    let duration_ns = wc_req_u64(v, "info", "duration_ns")?
+    let max_dim = VW_DIM_MAX.to_u64()
+    let width = wc_req_range(v, "info", "width", 1u64, max_dim)?.to_u32()
+    let height = wc_req_range(v, "info", "height", 1u64, max_dim)?.to_u32()
+    let has_3d = wc_req_bool(v, "info", "has_3d")?
+    let beats: Vec<WorkerBeat> = []
+    let std.json.Value.List { items } = wc_req_field(v, "info", "beats", "array")? else {
+        fail err(ErrorKind.Io, "worker reply (info) has invalid field 'beats' (expected array)")
+    }
+    for i in 0..items.len() {
+        let b = items.get(i)
+        if !(b is std.json.Value.Object { .. }) {
+            fail err(ErrorKind.Io, "worker reply (info) has invalid field 'beats[$i]' (expected object)")
+        }
+        let bctx = "info.beats[$i]"; let name = wc_req_str(b, bctx, "name")?; let _ = wc_req_u64(b, bctx, "frame")?
+        beats.push(WorkerBeat { name: move name, at_ns: wc_req_u64(b, bctx, "at_ns")? })
+    }
+    let default_spp = std.num.min<u64>(vj_u64(v, "spp") ?? 0u64, VW_SPP_MAX.to_u64()).to_u32()
+    let progressive = if wc_has_field(v, "progressive") { wc_req_bool(v, "info", "progressive")? } else { false }
+    WorkerInfo {
+        title: move title, fps, total_frames, duration_ns, width, height, has_3d, default_spp, progressive,
+        controls: vj_bool(v, "viewer_controls") ?? false, beats: move beats
+    }
+}
+
+priv fn wc_parse_reply_dim(val: std.json.Value, key: str, expected: u32) -> u32 fails { Error } {
+    let raw = wc_req_range(val, "render", key, 1u64, VW_DIM_MAX.to_u64())?
+    if raw != expected.to_u64() { fail err(ErrorKind.Io, "worker reply '$key'=$raw does not match requested ${expected.to_u64()}") }
+    raw.to_u32()
+}
+
+priv fn wc_parse_render_meta(val: std.json.Value, w: u32, h: u32) -> WorkerFrameMeta fails { Error } {
+    let need = w.to_u64() * h.to_u64() * 4
+    let bytes = wc_req_u64(val, "render", "bytes")?
+    if bytes != need { fail err(ErrorKind.Io, "worker reply (render) 'bytes'=$bytes does not match expected $need") }
+    WorkerFrameMeta {
+        frame: wc_req_u64(val, "render", "frame")?
+        t_ns: wc_req_u64(val, "render", "t_ns")?
+        w, h, has_3d: wc_req_bool(val, "render", "has_3d")?
+        boom_radius: wc_req_f32(val, "render", "boom_radius")?
+        render_ms: wc_req_u64(val, "render", "render_ms")?
+        camera: orbit_parse_camera(val), part_count: vj_u64(val, "part_count") ?? 0u64
+        min_elev: vj_f32(val, "min_elev_deg") ?? 0.0
+        has_min_elev: if vj_f32(val, "min_elev_deg") is .Some(m) { std.f32.is_finite(m) } else { false }
+        accum_spp: if wc_has_field(val, "accum_spp") { wc_req_u32(val, "render", "accum_spp")? } else { 0u32 }
+    }
+}
+
+/// Encodes a `--view-worker` `render` request JSON line. Progressive fields are omitted for legacy
+/// workers; `target_spp` is omitted when `accum` is `"off"` or `target_spp == 0`.
+priv fn wc_render_req_json(r: WcRenderReq) -> str {
+    let draft_s = if orbit_is_draft(r.orbit) { "true" } else { "false" }
+    let req = "{\"op\":\"render\",\"frame\":${r.frame}"
+    req.push(",\"yaw\":${va_f(r.orbit.yaw, 4)},\"elevation\":${va_f(r.orbit.elevation, 4)}")
+    req.push(",\"distance\":${va_f(r.orbit.distance, 5)},\"lift\":${va_f(r.orbit.lift, 5)}")
+    req.push(",\"draft\":$draft_s,\"spp\":${r.slice.spp},\"w\":${r.w},\"h\":${r.h}")
+    if r.progressive {
+        let acc_s = match r.slice.accum { .Off => "off", .Reset => "reset", .Add => "add" }
+        req.push(",\"accum\":\"$acc_s\",\"sample_start\":${r.slice.sample_start}")
+        if !(r.slice.accum is .Off) && r.slice.target_spp > 0u32 {
+            req.push(",\"target_spp\":${r.slice.target_spp}")
+        }
+    }
+    if r.slice.controls {
+        req.push(",")
+        req.push(orbit_pan_fields(r.orbit))
+        req.push("\"selected_part\":${r.slice.selected_part}")
+        if !(r.slice.accum is .Off) { req.push(",\"interruptible\":true") }
+    }
+    req.push(",\"sets\":[]}")
+    req
+}
+
+priv fn wc_parse_pick(val: std.json.Value, u: f32, v: f32) -> Option<PickHit> fails { Error } {
+    if !wc_req_bool(val, "pick", "hit")? { return .None }
+    .Some(PickHit {
+        draw_index: wc_req_u64(val, "pick", "draw_index")?
+        mesh_id: wc_req_u32(val, "pick", "mesh_id")?
+        world_pos: v3(wc_req_f32(val, "pick", "wx")?, wc_req_f32(val, "pick", "wy")?, wc_req_f32(val, "pick", "wz")?)
+        distance: wc_req_f32(val, "pick", "dist")?, albedo: wc_req_v3(val, "pick", "albedo")?
+        roughness: wc_req_f32(val, "pick", "rough")?, metallic: wc_req_f32(val, "pick", "metal")?
+        transmission: wc_req_f32(val, "pick", "trans")?, ior: wc_req_f32(val, "pick", "ior")?
+        world_min: v3(wc_req_f32(val, "pick", "min_x")?, wc_req_f32(val, "pick", "min_y")?, wc_req_f32(val, "pick", "min_z")?)
+        world_max: v3(wc_req_f32(val, "pick", "max_x")?, wc_req_f32(val, "pick", "max_y")?, wc_req_f32(val, "pick", "max_z")?)
+        screen_u: ui.clamp01(u), screen_v: ui.clamp01(v)
+    })
+}
+
+test "bloodshot.viewer_child: wc_parse_info and wc_parse_pick round-trip worker replies" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, std.sys.ProcSys, ui.WindowHost, Host } {
+        let sc = vw_test_scene(true)
+        let vw = vw_open(sc, "256x256", "target/vc-unused.bgra")?
+        assert vw_dispatch_str(mut vw, sc, "{\"op\":\"info\"}")
+        let info_line = std.text.from_utf8_lossy(vw.reply.view_of())
+        let info = wc_parse_info(wc_parse_reply(info_line)?)?
+        assert info.title == "Test \"Film\"" && info.fps == 60u32 && info.total_frames == 60 && info.duration_ns == ms(1000)
+            && info.has_3d && info.width == 1920u32 && info.height == 1080u32
+        assert info.beats.len() == 2 && info.beats[0].at_ns == 0u64 && info.beats[1].name == "hit" && info.beats[1].at_ns == ms(500)
+
+        let st = ViewerState { fps: info.fps, total_frames: info.total_frames, beats: move info.beats }
+        let rt = ViewerRuntime {}
+        viewer_step_item_or_beat(mut st, mut rt, 1)
+        assert st.frame == 30 && rt.content_dirty
+        rt.content_dirty = false
+        viewer_step_item_or_beat(mut st, mut rt, -1)
+        assert st.frame == 0 && rt.content_dirty
+
+        assert try {
+            let bad = "{\"ok\":true,\"fps\":30,\"beats\":[{\"name\":\"a\",\"frame\":0},{\"name\":\"b\",\"frame\":15}]}"
+            let _ = wc_parse_info(wc_parse_reply(bad)?)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("worker reply (info)")
+        }
+        let sub_raw = "{\"ok\":true,\"title\":\"\",\"fps\":60,\"total_frames\":1,\"duration_ns\":0,"
+        sub_raw.push("\"width\":16,\"height\":16,\"has_3d\":false,")
+        sub_raw.push("\"beats\":[{\"name\":\"s\",\"frame\":1,\"at_ns\":12345}]}")
+        let sub_ns = wc_parse_info(wc_parse_reply(sub_raw)?)?
+        assert sub_ns.title == "" && sub_ns.duration_ns == 0u64 && sub_ns.beats[0].at_ns == 12345u64
+
+        eval_scene_frame_into(sc, 0u64, 0u64, SfText {}, mut vw.eval.stage, mut vw.eval.slab, mut vw.eval.scratch, mut vw.eval.fb)
+        vw.has_rendered = true; vw.rendered_frame = 0u64
+        assert vw_dispatch_str(mut vw, sc, "{\"op\":\"pick\",\"u\":0.5,\"v\":0.5,\"w\":256,\"h\":256}")
+        let pick_line = std.text.from_utf8_lossy(vw.reply.view_of())
+        let .Some(hit) = wc_parse_pick(wc_parse_reply(pick_line)?, 0.5, 0.5)? else { assert false; return }
+        assert hit.draw_index == 0 && std.f32.abs(hit.distance - 4.0) < 0.001
+        assert std.f32.abs(hit.albedo.x - 0.7) < 0.001 && std.f32.abs(hit.albedo.y - 0.2) < 0.001 && std.f32.abs(hit.albedo.z - 0.2) < 0.001
+        assert std.f32.abs(hit.roughness - 0.25) < 0.001 && std.f32.abs(hit.metallic - 0.5) < 0.001
+        assert std.f32.abs(hit.transmission - 0.1) < 0.001 && std.f32.abs(hit.ior - 1.45) < 0.001
+
+        assert wc_parse_pick(wc_parse_reply("{\"ok\":true,\"hit\":false}")?, 0.5, 0.5)?.is_none()
+        let empty_hit_err = try { let _ = wc_parse_pick(wc_parse_reply("{\"ok\":true,\"hit\":true}")?, 0.2, 0.8)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("missing") && detail.contains("draw_index")
+        }
+        assert empty_hit_err
+    }
+}
+
+test "bloodshot.viewer_child: info and render reject out-of-range or mismatched dimensions before u32 cast" {
+    let ik: [str; 8] = ["title", "fps", "total_frames", "duration_ns", "width", "height", "has_3d", "beats"]
+    let iv: [str; 8] = ["\"t\"", "60", "1", "0", "1", "4096", "false", "[]"]
+    let ok_min = wc_parse_info(wc_parse_reply(wc_test_obj(ik, iv, 99, 99, ""))?)?; assert ok_min.width == 1u32 && ok_min.height == 4096u32
+    for dim_i in [4u64, 5u64] { for bad in ["0", "4097", "4294967360", "18446744073709551615"] {
+        let v = wc_parse_reply(wc_test_obj(ik, iv, 99, dim_i, bad))?
+        assert try {
+            let _ = wc_parse_info(v)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("out of range") && detail.contains("'${ik[dim_i]}'")
+        }
+    } }
+
+    if !wc_is_posix() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, Host } {
+        let in_p = std.sys.PipePair { read: -1, write: -1 }
+        let out_p = std.sys.PipePair { read: -1, write: -1 }
+        wc_make_pipe(mut in_p)?; wc_make_pipe(mut out_p)?
+        defer { std.sys.close_raw(in_p.read); std.sys.close_raw(out_p.write) }
+        let w = WorkerChild { active: true, pid: -1, in_fd: in_p.write, out_fd: out_p.read, out_bgra: "target/nonexistent.bgra" }
+        defer { wc_reset(mut w) }
+        let replies: [str; 6] = [
+            "{\"ok\":true,\"w\":0,\"h\":64}\n"
+            "{\"ok\":true,\"w\":64,\"h\":4097}\n"
+            "{\"ok\":true,\"w\":4294967360,\"h\":64}\n"
+            "{\"ok\":true,\"w\":18446744073709551615,\"h\":64}\n"
+            "{\"ok\":true,\"w\":128,\"h\":64}\n"
+            "{\"ok\":true,\"w\":-5,\"h\":64}\n"
+        ]
+        let rgba: Vec<u8> = []
+        for i in 0..6u64 {
+            std.os.write_raw_all(out_p.write, replies[i])?
+            let rejected = try {
+                let _ = worker_render(mut w, 0u64, orbit_new(), RenderSlice {}, 64u32, 64u32, mut rgba)?
+                false
+            } catch {
+                Error { kind, detail } => kind == ErrorKind.Io && detail.contains("worker reply")
+            }
+            assert rejected
+        }
+    }
+}
+
+priv fn wc_test_obj(keys: [str], vals: [str], skip: u64, rep_idx: u64, rep_val: str) -> str {
+    let s = "{\"ok\":true"
+    for i in 0..keys.len() {
+        if i == skip { continue }
+        s.push(",\"${keys[i]}\":")
+        if i == rep_idx { s.push(rep_val) } else { s.push(vals[i]) }
+    }
+    s.push("}")
+    s
+}
+
+test "bloodshot.viewer_child: wc_parse_pick and render reject missing or mistyped keys" {
+    for bad_env in ["{}", "{\"ok\":\"true\"}", "{\"ok\":null}"] {
+        assert try {
+            let _ = wc_parse_reply(bad_env)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("'ok'")
+        }
+    }
+    assert wc_parse_pick(wc_parse_reply("{\"ok\":true,\"hit\":false}")?, 0.25, 0.75)?.is_none()
+    for bad_hit in ["{\"ok\":true}", "{\"ok\":true,\"hit\":\"false\"}", "{\"ok\":true,\"hit\":null}"] {
+        let v = wc_parse_reply(bad_hit)?
+        assert try {
+            let _ = wc_parse_pick(v, 0.5, 0.5)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("'hit'")
+        }
+    }
+
+    let pk: [str; 18] = [
+        "hit", "draw_index", "mesh_id", "wx", "wy", "wz", "dist", "albedo", "rough", "metal", "trans", "ior", "min_x", "min_y",
+        "min_z", "max_x", "max_y", "max_z",
+    ]
+    let pv: [str; 18] = [
+        "true", "1", "2", "0.0", "1.0", "-2.0", "3.0", "[0.25,0.5,0.75]", "0.4", "0.1", "0.0", "1.5", "-1.0", "0.0", "-3.0", "1.0",
+        "2.0", "-1.0",
+    ]
+    assert wc_parse_pick(wc_parse_reply(wc_test_obj(pk, pv, 99, 99, ""))?, 0.5, 0.5)?.is_some()
+    for i in 0..18u64 {
+        let v = wc_parse_reply(wc_test_obj(pk, pv, i, 99, ""))?
+        assert try {
+            let _ = wc_parse_pick(v, 0.5, 0.5)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("missing") && detail.contains("'${pk[i]}'")
+        }
+    }
+    let bad_pi: [u64; 10] = [1, 1, 2, 2, 3, 6, 7, 7, 7, 11]
+    let bad_pv: [str; 10] = ["\"1\"", "1.5", "-1", "4294967296", "1e100", "\"3\"", "[0.5,0.5]", "[0.5,\"x\",0.5]", "[1e100,0,0]", "null"]
+    for i in 0..10u64 {
+        let idx = bad_pi[i]
+        let v = wc_parse_reply(wc_test_obj(pk, pv, 99, idx, bad_pv[i]))?
+        assert try {
+            let _ = wc_parse_pick(v, 0.5, 0.5)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("'${pk[idx]}'")
+        }
+    }
+
+    let rk: [str; 8] = ["frame", "t_ns", "w", "h", "bytes", "has_3d", "boom_radius", "render_ms"]
+    let rv: [str; 8] = ["0", "0", "64", "64", "16384", "true", "1.0", "2"]
+    let ok_r = wc_parse_reply(wc_test_obj(rk, rv, 99, 99, ""))?
+    let rw = wc_parse_reply_dim(ok_r, "w", 64u32)?; let rh = wc_parse_reply_dim(ok_r, "h", 64u32)?
+    assert wc_parse_render_meta(ok_r, rw, rh)?.render_ms == 2
+    let opt_raw = "{\"ok\":true,\"frame\":1,\"t_ns\":16666666,\"w\":64,\"h\":64,\"bytes\":16384,"
+    opt_raw.push("\"has_3d\":false,\"boom_radius\":1.0,\"render_ms\":0,\"unsupported_sets\":[\"a\"]}")
+    let opt_r = wc_parse_reply(opt_raw)?
+    assert wc_parse_render_meta(opt_r, 64u32, 64u32)?.frame == 1
+    for i in 0..8u64 {
+        let v = wc_parse_reply(wc_test_obj(rk, rv, i, 99, ""))?
+        assert try {
+            let dw = wc_parse_reply_dim(v, "w", 64u32)?; let dh = wc_parse_reply_dim(v, "h", 64u32)?
+            let _ = wc_parse_render_meta(v, dw, dh)?; false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io
+                && detail.contains("worker reply") && detail.contains("missing") && detail.contains("'${rk[i]}'")
+        }
+    }
+    let bad_ri: [u64; 7] = [0, 1, 2, 4, 5, 6, 7]
+    let bad_rv: [str; 7] = ["1.5", "-1", "null", "128", "\"true\"", "1e100", "null"]
+    for i in 0..7u64 {
+        let idx = bad_ri[i]
+        let v = wc_parse_reply(wc_test_obj(rk, rv, 99, idx, bad_rv[i]))?
+        assert try {
+            let dw = wc_parse_reply_dim(v, "w", 64u32)?; let dh = wc_parse_reply_dim(v, "h", 64u32)?
+            let _ = wc_parse_render_meta(v, dw, dh)?; false
+        } catch { Error { kind, detail } => kind == ErrorKind.Io && detail.contains("worker reply") && detail.contains("'${rk[idx]}'") }
+    }
+}

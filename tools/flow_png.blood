@@ -1,0 +1,197 @@
+/// Minimal 8-bit RGB PNG codec and shared CLI/path/JSON helpers for `tools.flow`.
+namespace tools.flow
+
+priv const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+priv const MAX_SIDE: u64 = 16384
+
+/// Tight 8-bit RGB image.
+@derive(Eq, Show)
+priv struct Picture { width: u64, height: u64, rgb: Vec<u8> }
+
+// ── PNG ────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = (p - a.to_i32()).abs()
+    let pb = (p - b.to_i32()).abs()
+    let pc = (p - c.to_i32()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Decodes a non-interlaced 8-bit PNG (types 0, 2, 3, 4, 6) to RGB, dropping any alpha channel
+/// to match Pillow's `Image.convert("RGB")`.
+priv fn decode_png(path: str, square: bool) -> Picture needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let bad_sq = refused("expected a square PNG: $path")
+    if data.len() < 33 || !std.slice.eq(data[0..8], SIGNATURE) { fail bad_sq }
+    let bad = refused("expected a plain 8-bit PNG: $path")
+    if std.bytes.load_u32_be(data, 8) != 13 || !std.slice.eq(data[12..16], b"IHDR") { fail bad }
+    let width = std.bytes.load_u32_be(data, 16).to_u64()
+    let height = std.bytes.load_u32_be(data, 20).to_u64()
+    if square && width != height { fail bad_sq }
+    let kind = data[25]
+    let step: u64 = match kind { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => fail bad }
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE ||
+        data[24] != 8 || data[26] != 0 || data[27] != 0 || data[28] != 0 { fail bad }
+    let packed: Vec<u8> = []
+    let plte: Vec<u8> = []
+    let at: u64 = 8
+    let ended = false
+    while !ended {
+        if at + 12 > data.len() { fail bad }
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        if at + 12 + size > data.len() { fail bad }
+        let tag = data[at + 4..at + 8]
+        let body = data[at + 8..at + 8 + size]
+        if std.hash.crc32(data[at + 4..at + 8 + size]) != std.bytes.load_u32_be(data, at + 8 + size) { fail bad }
+        if std.slice.eq(tag, b"IDAT") { packed.push_bytes(body) }
+        else if std.slice.eq(tag, b"PLTE") { plte.push_bytes(body) }
+        else if std.slice.eq(tag, b"IEND") { ended = true }
+        at += size + 12
+    }
+    if kind == 3 && (plte.len() == 0 || plte.len() % 3 != 0) { fail bad }
+    let stride = width * step
+    let total = height * (stride + 1)
+    let rows = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: total }) catch { _ => fail bad }
+    if rows.len() != total { fail bad }
+    let above: Vec<u8> = Vec.filled(stride, 0)
+    let row: Vec<u8> = Vec.with_capacity(stride)
+    let rgb: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        let start = y * (stride + 1)
+        let mode = rows[start]
+        row.clear()
+        row.push_bytes(rows[start + 1..start + 1 + stride])
+        for i in 0..stride {
+            let left = if i >= step { row[i - step] } else { 0 }
+            let corner = if i >= step { above[i - step] } else { 0 }
+            let guess = match mode {
+                0 => 0, 1 => left, 2 => above[i],
+                3 => ((left.to_u32() + above[i].to_u32()) / 2).to_u8(),
+                4 => paeth(left, above[i], corner),
+                _ => fail bad,
+            }
+            row[i] = row[i].wrapping_add(guess)
+        }
+        if kind == 2 { rgb.push_bytes(row) }
+        else if kind == 6 { for x in 0..width { rgb.push_bytes(row[x * 4..x * 4 + 3]) } }
+        else if kind == 0 || kind == 4 {
+            for x in 0..width {
+                let v = row[x * step]
+                rgb.push(v)
+                rgb.push(v)
+                rgb.push(v)
+            }
+        } else {
+            for x in 0..width {
+                let off = row[x].to_u64() * 3
+                if off + 3 > plte.len() { fail bad }
+                rgb.push_bytes(plte[off..off + 3])
+            }
+        }
+        above.clear()
+        above.push_bytes(row)
+    }
+    Picture { width, height, rgb }
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(tag), body))
+}
+
+priv fn encode_png(path: str, p: Picture) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stride = p.width * 3
+    let best: Vec<u8> = []
+    let raw: Vec<u8> = Vec.with_capacity(p.height * (stride + 1))
+    for mode in 0u8..3 {
+        raw.clear()
+        for y in 0..p.height {
+            raw.push(mode)
+            let base = y * stride
+            for j in 0..stride {
+                let i = base + j
+                let guess = if mode == 1 && j >= 3 { p.rgb[i - 3] } else if mode == 2 && y > 0 { p.rgb[i - stride] } else { 0 }
+                raw.push(p.rgb[i].wrapping_sub(guess))
+            }
+        }
+        let body = std.compress.deflate.deflate_zlib_level(raw, 6)
+        if mode == 0 || body.len() < best.len() { best = body }
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.width.to_u32())
+    head.push_u32_be(p.height.to_u32())
+    head.push_bytes([8, 2, 0, 0, 0])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    push_chunk(mut out, b"IHDR", head.view_of())
+    push_chunk(mut out, b"sRGB", [0])
+    push_chunk(mut out, b"IDAT", best)
+    push_chunk(mut out, b"IEND", [])
+    std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+// ── Shared helpers ─────────────────────────────────────────────────────────────────────────────
+
+priv fn parse_f64(raw: str, label: str) -> f64 fails { Refused } {
+    std.num.parse_f64(raw.trim()) catch { std.Malformed { .. } => fail refused("invalid float for $label: $raw") }
+}
+
+priv fn parse_i64(raw: str, label: str) -> i64 fails { Refused } {
+    std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } => fail refused("invalid int for $label: $raw")
+        std.Overflow { .. } => fail refused("invalid int for $label: $raw")
+    }
+}
+
+/// Splits `--flag=val` into `("--flag", Some("val"))`, leaving other tokens untouched.
+priv fn split_opt(arg: str) -> (str, Option<str>) {
+    let bytes: [u8] = arg
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    for i in 2..bytes.len() {
+        if bytes[i] == '=' { return (arg[..i].clone(), .Some(arg[i + 1..].clone())) }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn opt_val(args: [str], mut i: u64, flag: str, inline: Option<str>) -> str fails { Refused } {
+    if inline is .Some(v) { return v.clone() }
+    if i >= args.len() { fail refused("missing value for $flag") }
+    let v = args[i].clone()
+    i += 1
+    v
+}
+
+priv fn no_inline(flag: str, inline: Option<str>) fails { Refused } {
+    if inline.is_some() { fail refused("$flag does not take an inline value") }
+}
+
+/// Matches Python `pathlib.Path` stringification: collapses `//`, drops `.` and trailing `/`,
+/// and keeps `..` untouched.
+priv fn clean_path(raw: str) -> str {
+    let out = if raw.starts_with("//") && !raw.starts_with("///") { "//" }
+        else if raw.starts_with("/") { "/" } else { "" }
+    let first = true
+    for part in raw.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if !first { out.push("/") }
+        out.push(part)
+        first = false
+    }
+    if out.len() == 0 { "." } else { out }
+}
+
+priv fn join_clean(dir: str, name: str) -> str {
+    if dir == "." { name.clone() } else if dir == "/" || dir == "//" { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn push_field(mut out: str, key: str, xs: [f64]) {
+    out.push(", \"$key\": [")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_f64_shortest(mut out, xs[i])
+    }
+    out.push("]")
+}

@@ -1,0 +1,334 @@
+/// Native 3D voxel buffers (`Vol3D`, `VolFormat3D`, `VolId`) and heterogeneous
+/// 3D solid medium descriptors (`Medium3D`) for `Scene3D` MetalRT path tracing.
+///
+/// ## Channel contract (sampled with hardware trilinear `clamp_to_edge`)
+/// At object-space point `p`, `uvw = (p - center) / (2 * half_extent) + 0.5`
+/// reads `v = (R, G, B, A)` (non-negative; `A` is clamped to `[0, 1]` as a
+/// density/mask multiplier, so unmasked volumes store `A = 1.0`):
+/// - `R`: scattering / milkiness factor -> `sigma_s = R * A * sigma_s_scale`
+/// - `G`: absorption / stain factor     -> `sigma_a = sigma_a_base + G * A * sigma_a_scale`
+/// - `B`: internal emission / glow      -> `emit    = B * A * emit_scale * emit_color`
+/// - `A`: density / mask in `[0, 1]`    -> scales `R`, `G`, and `B` (`0` = clear)
+///
+/// `Medium3D` records live in a deduplicated side-table referenced by
+/// `BmMatExt.medium_id` (mirrors `src/gpu/pathtrace_mat_ext_abi.h`), keeping
+/// the 496-byte GPU `Object` record unchanged. Scenes without any active
+/// `Medium3D` specialize `has_hetero_medium` to `false` and stay on the lean
+/// `BS_SURFACE_ONLY` tier.
+namespace bloodshot
+
+priv const VOL3D_MAX_DIM: u32 = 512u32
+priv const VOL3D_DEPTH_SHIFT: u32 = 16u32
+priv const VOL3D_F16_BIT: u32 = 0x8000_0000u32
+priv const MEDIUM_WORDS: u64 = 24
+
+/// GPU storage format for a `Vol3D` uploaded into `Geometry3D.maps`.
+@derive(Copy, Eq)
+pub enum VolFormat3D {
+    /// 8-bit unsigned normalized RGBA (4 bytes/voxel, values clamped to `[0, 1]`).
+    Rgba8Unorm
+    /// 16-bit IEEE-754 half-float RGBA (8 bytes/voxel, finite non-negative `[0, 65504]`).
+    Rgba16Float
+}
+
+/// 1-based handle to a 3D volume record stored in `Geometry3D.maps` (`0` = unbound).
+@derive(Copy, Eq)
+pub struct VolId {
+    pub index: u32 = 0u32
+}
+
+/// Dense 4-channel `f32` 3D voxel buffer laid out in `((z * ny + y) * nx + x) * 4` order.
+pub struct Vol3D {
+    pub nx: u32 = 0u32
+    pub ny: u32 = 0u32
+    pub nz: u32 = 0u32
+    pub data: Vec<f32> = []
+}
+
+/// Allocates a zero-filled `nx × ny × nz` 4-channel volume (`1..=512` per axis,
+/// total voxels at most `67_108_864` to match the 256 MiB map-record budget).
+pub fn Vol3D.new(nx: u32, ny: u32, nz: u32) -> Vol3D fails { Error } {
+    if nx == 0u32 || ny == 0u32 || nz == 0u32 ||
+       nx > VOL3D_MAX_DIM || ny > VOL3D_MAX_DIM || nz > VOL3D_MAX_DIM {
+        fail err(ErrorKind.Io, "Vol3D dimensions must be in 1..=512 per axis")
+    }
+    let voxels = nx.to_u64() * ny.to_u64() * nz.to_u64()
+    if voxels > MAP_MAX_TEXELS {
+        fail err(ErrorKind.Io, "Vol3D exceeds maximum 67108864 voxel budget")
+    }
+    let n = voxels * 4u64
+    let data: Vec<f32> = []
+    data.reserve(n)
+    for _ in 0u64..n { data.push(0.0f32) }
+    Vol3D { nx, ny, nz, data }
+}
+
+@inline
+priv fn vol3d_offset(v: Vol3D, x: u32, y: u32, z: u32) -> u64 {
+    ((z.to_u64() * v.ny.to_u64() + y.to_u64()) * v.nx.to_u64() + x.to_u64()) * 4u64
+}
+
+/// Fills every voxel of `v` with `(r, g, b, a)`.
+pub fn Vol3D.fill(mut v: Vol3D, r: f32, g: f32, b: f32, a: f32) {
+    let i: u64 = 0u64
+    let n = v.data.len()
+    while i + 3u64 < n {
+        v.data[i] = r
+        v.data[i + 1u64] = g
+        v.data[i + 2u64] = b
+        v.data[i + 3u64] = a
+        i += 4u64
+    }
+}
+
+/// Writes `(r, g, b, a)` at `(x, y, z)`. Out-of-bounds coordinates are ignored.
+pub fn Vol3D.set(mut v: Vol3D, x: u32, y: u32, z: u32, r: f32, g: f32, b: f32, a: f32) {
+    if x >= v.nx || y >= v.ny || z >= v.nz { return }
+    let o = vol3d_offset(v, x, y, z)
+    if o + 3u64 >= v.data.len() { return }
+    v.data[o] = r
+    v.data[o + 1u64] = g
+    v.data[o + 2u64] = b
+    v.data[o + 3u64] = a
+}
+
+/// Reads `(r, g, b, a)` at `(x, y, z)`, returning `(0, 0, 0, 0)` when out of bounds.
+pub fn Vol3D.get(v: Vol3D, x: u32, y: u32, z: u32) -> (f32, f32, f32, f32) {
+    if x >= v.nx || y >= v.ny || z >= v.nz { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let o = vol3d_offset(v, x, y, z)
+    if o + 3u64 >= v.data.len() { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    (v.data[o], v.data[o + 1u64], v.data[o + 2u64], v.data[o + 3u64])
+}
+
+@inline
+priv fn vol3d_axis(coord: f32, n: u32) -> (u32, u32, f32) {
+    let c = if std.f32.is_finite(coord) { coord } else { 0.0f32 }
+    let hi = (n - 1u32).to_f32()
+    let raw = c * n.to_f32() - 0.5f32
+    let g = if raw <= 0.0f32 { 0.0f32 } else if raw >= hi { hi } else { raw }
+    let i0 = std.f32.floor(g).to_u32()
+    let i1 = if i0 + 1u32 < n { i0 + 1u32 } else { n - 1u32 }
+    (i0, i1, g - i0.to_f32())
+}
+
+@inline
+priv fn vol3d_lerp4(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32) -> (f32, f32, f32, f32) {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
+}
+
+/// Deterministic CPU trilinear sample at normalized `(u, vt, w)` in `[0, 1]³`,
+/// matching Metal `coord::normalized, address::clamp_to_edge, filter::linear`
+/// (voxel centers at `(i + 0.5) / n`).
+pub fn Vol3D.sample_trilinear(v: Vol3D, u: f32, vt: f32, w: f32) -> (f32, f32, f32, f32) {
+    if v.nx == 0u32 || v.ny == 0u32 || v.nz == 0u32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let (x0, x1, fx) = vol3d_axis(u, v.nx)
+    let (y0, y1, fy) = vol3d_axis(vt, v.ny)
+    let (z0, z1, fz) = vol3d_axis(w, v.nz)
+    let c00 = vol3d_lerp4(v.get(x0, y0, z0), v.get(x1, y0, z0), fx)
+    let c10 = vol3d_lerp4(v.get(x0, y1, z0), v.get(x1, y1, z0), fx)
+    let c01 = vol3d_lerp4(v.get(x0, y0, z1), v.get(x1, y0, z1), fx)
+    let c11 = vol3d_lerp4(v.get(x0, y1, z1), v.get(x1, y1, z1), fx)
+    let c0 = vol3d_lerp4(c00, c10, fy)
+    let c1 = vol3d_lerp4(c01, c11, fy)
+    vol3d_lerp4(c0, c1, fz)
+}
+
+@inline
+priv fn vol3d_u8(x: f32) -> u8 {
+    if !(x > 0.0f32) { return 0u8 }
+    if x >= 1.0f32 { return 255u8 }
+    std.f32.floor(x * 255.0f32 + 0.5f32).to_u8()
+}
+
+/// Encodes `v` as tightly packed `RGBA8Unorm` bytes (4 bytes/voxel, clamped to `[0, 1]`).
+pub fn Vol3D.to_rgba8_bytes(v: Vol3D) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(v.data.len())
+    for i in 0u64..v.data.len() { out.push(vol3d_u8(v.data[i])) }
+    out
+}
+
+/// Encodes `v` as little-endian `RGBA16Float` bytes (8 bytes/voxel, finite non-negative `[0, 65504]`).
+pub fn Vol3D.to_rgba16f_bytes(v: Vol3D) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(v.data.len() * 2u64)
+    for i in 0u64..v.data.len() { tex2d_push_u16_le(mut out, tex2d_f32_to_f16_nonneg(v.data[i])) }
+    out
+}
+
+/// Uploads `v` into `g.maps` as a native 3D texture record (`BM_MAP_VOL3D_BIT`).
+/// Up to 64 distinct 3D volumes may be active in one MetalRT `MapBank`.
+pub fn Geometry3D.volume(mut g: Geometry3D, v: Vol3D, fmt: VolFormat3D) -> VolId fails { Error } {
+    if v.nx == 0u32 || v.ny == 0u32 || v.nz == 0u32 ||
+       v.nx > VOL3D_MAX_DIM || v.ny > VOL3D_MAX_DIM || v.nz > VOL3D_MAX_DIM {
+        fail err(ErrorKind.Io, "invalid Scene3D Vol3D dimensions (expected 1..=512 per axis)")
+    }
+    let voxels = v.nx.to_u64() * v.ny.to_u64() * v.nz.to_u64()
+    if v.data.len() != voxels * 4u64 {
+        fail err(ErrorKind.Io, "invalid Scene3D Vol3D data length")
+    }
+    let is_f16 = fmt is .Rgba16Float
+    let max_vox = if is_f16 { MAP_MAX_WIDE_TEXELS } else { MAP_MAX_TEXELS }
+    if voxels > max_vox {
+        fail err(ErrorKind.Io, "Scene3D Vol3D exceeds 256 MiB map-record budget")
+    }
+    let words = if is_f16 { voxels * 2u64 } else { voxels }
+    if g.map_count < MAP_MAX_COUNT { g.maps.reserve(words + 2u64) }
+    let hdr1 = v.ny | (v.nz << VOL3D_DEPTH_SHIFT) | (if is_f16 { VOL3D_F16_BIT } else { 0u32 })
+    let id = begin_map_record(mut g, v.nx | MAP_VOL3D_BIT, hdr1)?
+    if is_f16 {
+        for i in 0u64..voxels {
+            let o = i * 4u64
+            let r = tex2d_f32_to_f16_nonneg(v.data[o])
+            let gr = tex2d_f32_to_f16_nonneg(v.data[o + 1u64])
+            let b = tex2d_f32_to_f16_nonneg(v.data[o + 2u64])
+            let a = tex2d_f32_to_f16_nonneg(v.data[o + 3u64])
+            g.maps.push(r | (gr << 16u32))
+            g.maps.push(b | (a << 16u32))
+        }
+    } else {
+        for i in 0u64..voxels {
+            let o = i * 4u64
+            let r = vol3d_u8(v.data[o]).to_u32()
+            let gr = vol3d_u8(v.data[o + 1u64]).to_u32()
+            let b = vol3d_u8(v.data[o + 2u64]).to_u32()
+            let a = vol3d_u8(v.data[o + 3u64]).to_u32()
+            g.maps.push(r | (gr << 8u32) | (b << 16u32) | (a << 24u32))
+        }
+    }
+    VolId { index: id.index }
+}
+
+/// Heterogeneous 3D solid medium attached to a dielectric/transmissive `Material3D.medium`.
+/// Active when `volume.index > 0`. Sampled via unbiased, bounded Woodcock delta tracking
+/// inside the solid and ratio tracking for `clear_shadow` transmittance.
+///
+/// Set `majorant >= max(sigma_s + max_c(sigma_a))` across the volume (in world units)
+/// for unbiased null-scattering transport.
+pub struct Medium3D {
+    /// 3D voxel texture uploaded via `Geometry3D.volume` (`0` = disabled).
+    pub volume: VolId = VolId {}
+    /// Object-space half-extent of the box `center + [-half_extent, +half_extent]` mapped to `[0, 1]³`.
+    pub half_extent: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Object-space center of the volume box.
+    pub center: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Woodcock delta-tracking upper bound `sigma_t_max` (world units, `> 0` when active).
+    pub majorant: f32 = 1.0
+    /// Multiplier on voxel `R * A` for isotropic/HG scattering coefficient `sigma_s`.
+    pub sigma_s_scale: f32 = 0.0
+    /// Constant base absorption coefficient `sigma_a` (linear RGB, world units).
+    pub sigma_a_base: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Multiplier on voxel `G * A` added to `sigma_a_base` (linear RGB, world units).
+    pub sigma_a_scale: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Internal volumetric emission tint (linear RGB).
+    pub emit_color: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Multiplier on voxel `B * A * emit_color` (radiance per world unit length).
+    pub emit_scale: f32 = 0.0
+    /// Henyey-Greenstein phase anisotropy in `[-0.99, 0.99]` (`0` = isotropic).
+    pub phase_g: f32 = 0.0
+    /// Maximum null-scattering steps per ray segment (`1..=4096`).
+    pub max_steps: u32 = 512u32
+    /// Extra interior scattering bounces granted beyond `Trace3D.bounces` (`0..=256`).
+    pub max_scatters: u32 = 48u32
+    /// Optional frosted-skin blend in `[0, 1]` where dense interior scattering meets the entry face.
+    pub skin_frost: f32 = 0.0
+}
+
+priv fn medium_pack(m: Medium3D) -> [u32; 24] {
+    [
+        m.center.x.to_bits(), m.center.y.to_bits(), m.center.z.to_bits(), m.majorant.to_bits(),
+        m.half_extent.x.to_bits(), m.half_extent.y.to_bits(), m.half_extent.z.to_bits(), m.sigma_s_scale.to_bits(),
+        m.sigma_a_base.x.to_bits(), m.sigma_a_base.y.to_bits(), m.sigma_a_base.z.to_bits(), m.phase_g.to_bits(),
+        m.sigma_a_scale.x.to_bits(), m.sigma_a_scale.y.to_bits(), m.sigma_a_scale.z.to_bits(), m.skin_frost.to_bits(),
+        m.emit_color.x.to_bits(), m.emit_color.y.to_bits(), m.emit_color.z.to_bits(), m.emit_scale.to_bits(),
+        m.volume.index, m.max_steps, m.max_scatters, 0u32,
+    ]
+}
+
+priv fn mediums_intern(mut s: MaterialExtensions3D, m: Medium3D) -> u32 {
+    if m.volume.index == 0u32 { return 0u32 }
+    let rec = medium_pack(m)
+    let count = s.mediums.len() / MEDIUM_WORDS
+    for i in 0u64..count {
+        let base = i * MEDIUM_WORDS
+        let same = for k in 0u64..MEDIUM_WORDS {
+            if s.mediums[base + k] != rec[k] { break false }
+        } else { true }
+        if same { return (i + 1u64).to_u32() }
+    }
+    for k in 0u64..MEDIUM_WORDS { s.mediums.push(rec[k]) }
+    (count + 1u64).to_u32()
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.tex3d: Vol3D bounds, get/set/fill, RGBA8/RGBA16F round-trip, and trilinear sampling" {
+    assert (try { let _ = Vol3D.new(0u32, 2u32, 2u32)?; false } catch { Error { .. } => true })
+    assert (try { let _ = Vol3D.new(513u32, 1u32, 1u32)?; false } catch { Error { .. } => true })
+    assert (try { let _ = Vol3D.new(512u32, 512u32, 512u32)?; false } catch { Error { .. } => true })
+
+    let v = Vol3D.new(2u32, 2u32, 2u32)?
+    v.fill(0.0, 0.25, 0.5, 1.0)
+    assert v.get(1u32, 1u32, 1u32) == (0.0, 0.25, 0.5, 1.0)
+    // Out-of-bounds set is ignored; get returns zeros.
+    v.set(2u32, 0u32, 0u32, 9.0, 9.0, 9.0, 9.0)
+    assert v.get(2u32, 0u32, 0u32) == (0.0, 0.0, 0.0, 0.0)
+
+    v.set(0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 1.0)
+    v.set(1u32, 0u32, 0u32, 1.0, 0.5, 4.0, 1.0)
+    v.set(0u32, 1u32, 0u32, 0.0, 0.0, 0.0, 1.0)
+    v.set(1u32, 1u32, 0u32, 1.0, 0.5, 4.0, 1.0)
+    v.set(0u32, 0u32, 1u32, 0.0, 0.0, 0.0, 1.0)
+    v.set(1u32, 0u32, 1u32, 1.0, 0.5, 4.0, 1.0)
+    v.set(0u32, 1u32, 1u32, 0.0, 0.0, 0.0, 1.0)
+    v.set(1u32, 1u32, 1u32, 1.0, 0.5, 4.0, 1.0)
+
+    // Trilinear: voxel centers at 0.25 and 0.75, midpoint at 0.5, clamp_to_edge outside.
+    let left = v.sample_trilinear(0.25, 0.25, 0.25)
+    let mid = v.sample_trilinear(0.5, 0.5, 0.5)
+    let right = v.sample_trilinear(1.5, 0.5, -0.5)
+    assert std.f32.abs(left.0 - 0.0) < 1.0e-6 && std.f32.abs(left.3 - 1.0) < 1.0e-6
+    assert std.f32.abs(mid.0 - 0.5) < 1.0e-6 && std.f32.abs(mid.1 - 0.25) < 1.0e-6 && std.f32.abs(mid.2 - 2.0) < 1.0e-6
+    assert std.f32.abs(right.0 - 1.0) < 1.0e-6 && std.f32.abs(right.2 - 4.0) < 1.0e-6
+
+    // RGBA8 bytes clamp [0, 1].
+    let b8 = v.to_rgba8_bytes()
+    assert b8.len() == 32u64
+    assert b8[0] == 0u8 && b8[3] == 255u8
+    assert b8[4] == 255u8 && b8[5] == 128u8 && b8[6] == 255u8 && b8[7] == 255u8
+
+    // RGBA16F bytes preserve HDR 4.0.
+    let b16 = v.to_rgba16f_bytes()
+    assert b16.len() == 64u64
+    let h_b = b16[12].to_u32() | (b16[13].to_u32() << 8u32)
+    assert std.f32.abs(glbe_f16_to_f32(h_b) - 4.0) < 1.0e-4
+
+    // Geometry3D.volume record header & word counts + Medium3D deduplication.
+    let g = Geometry3D {}
+    let id8 = g.volume(v, .Rgba8Unorm)?
+    let id16 = g.volume(v, .Rgba16Float)?
+    assert id8.index == 1u32 && id16.index == 2u32
+    assert g.maps[0] == (2u32 | MAP_VOL3D_BIT)
+    assert g.maps[1] == (2u32 | (2u32 << 16u32))
+    assert g.maps[10] == (2u32 | MAP_VOL3D_BIT)
+    assert g.maps[11] == (2u32 | (2u32 << 16u32) | VOL3D_F16_BIT)
+    assert g.maps.len() == (2u64 + 8u64) + (2u64 + 16u64)
+
+    // GLB map scanner walks past 3D volume records cleanly.
+    let recs = glbe_scan_maps(g.maps)?
+    assert recs.len() == 2u64 && recs[0].kind == GLBE_MAP_VOL3D && recs[1].kind == GLBE_MAP_VOL3D
+
+    // Medium3D and matte_group intern cleanly into MaterialExtensions3D.
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 45.0, focus_distance: 4.0 }, Trace3D {})
+    let mesh = MeshId { index: 0u32 }
+    let med = Medium3D { volume: id8, majorant: 10.0, sigma_s_scale: 8.0, emit_scale: 2.0 }
+    s.instance(mesh, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, medium: med.clone(), matte_group: 1u8 })
+    s.instance(mesh, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, medium: med, matte_group: 1u8 })
+    s.instance(mesh, Transform3D {}, Material3D { matte_group: 3u8 })
+    assert s.mat_exts.mediums.len() == MEDIUM_WORDS
+    assert s.mat_exts.data.len() == 2u64 * MAT_EXT_WORDS
+    assert s.mat_exts.ext_of_draw[0] == 1u32 && s.mat_exts.ext_of_draw[1] == 1u32 && s.mat_exts.ext_of_draw[2] == 2u32
+    assert s.mat_exts.data[24] == 1u32 && s.mat_exts.data[25] == 1u32
+    assert s.mat_exts.data[MAT_EXT_WORDS + 24u64] == 0u32 && s.mat_exts.data[MAT_EXT_WORDS + 25u64] == 3u32
+}

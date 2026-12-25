@@ -1,0 +1,571 @@
+/// Immediate-mode vector sketches and small, pure craft helpers shared by every scene:
+/// - `Sketch`: collect up to 384 SDF strokes (lines, quadratic Béziers, exact arc-length trimmed
+///   curves, subdivided cubics, filleted multi-segment paths, dashed curves, tapered pressure
+///   lines, hexagons, rounded rects, SVG paths, arcs, feathered comet pulses) while drawing a
+///   frame, then hand the value to `View.canvas` with `paint_sketch`.
+///   A plain owned value with fixed storage, so building and painting one allocates nothing.
+/// - Color blending in linear light (`mix_color`, `with_alpha`).
+/// - Clock-derived envelopes (`ramp`, `smoother`, `flash`, `ease_window`) so every value stays a
+///   pure function of the frame time.
+namespace bloodshot
+
+/// Strokes one `Sketch` holds; more are counted in `Sketch.dropped` instead of drawn.
+pub const SKETCH_CAP: u64 = 384
+
+priv const SK_PI: f32 = 3.1415927
+
+priv const SK_HALF_PI: f32 = 1.5707964
+
+priv const SK_TAU: f32 = 6.2831855
+
+/// 3-point Gauss-Legendre node `sqrt(3/5)` and weights `5/9`, `8/9`.
+priv const SK_GL3_NODE: f32 = 0.77459667
+
+priv const SK_GL3_W0: f32 = 0.55555556
+
+priv const SK_GL3_W1: f32 = 0.88888889
+
+/// Geometry of one sketched stroke.
+@derive(Copy, Eq, Show)
+pub enum SketchKind {
+    Line
+    Bezier
+    Arc
+}
+
+/// One recorded stroke's geometry: `a`/`c` are the end points (`b` the Bézier control); an arc
+/// stores its centre in `a`, its angles in `b` and its radius in `c.x`. Its paint style lives at
+/// the same index in `Sketch.styles` so `SketchOp` stays small and `Copy` for inline arrays.
+@derive(Copy)
+pub struct SketchOp {
+    pub kind: SketchKind
+    pub a: ui.canvas.Pt
+    pub b: ui.canvas.Pt
+    pub c: ui.canvas.Pt
+}
+
+/// A fixed-capacity list of strokes recorded during `Painter.draw`.
+pub struct Sketch {
+    pub ops: [SketchOp; 384]
+    pub styles: [ui.canvas.StrokeStyle; 384]
+    pub n: u64
+    pub dropped: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Sketch.new() -> Sketch {
+    let o = ui.canvas.Pt.new(0.0, 0.0)
+    let blank = SketchOp { kind: SketchKind.Line, a: o, b: o, c: o }
+    Sketch { ops: [blank; 384], styles: [ui.canvas.StrokeStyle {}; 384], n: 0, dropped: 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Sketch.put(mut sk: Sketch, op: SketchOp, st: ui.canvas.StrokeStyle) {
+    if sk.n >= SKETCH_CAP {
+        sk.dropped += 1u32
+    } else {
+        sk.ops[sk.n] = op
+        sk.styles[sk.n] = st
+        sk.n += 1
+    }
+}
+
+/// A straight stroke from `a` to `b`.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.line(mut sk: Sketch, a: ui.canvas.Pt, b: ui.canvas.Pt, st: ui.canvas.StrokeStyle) {
+    sk.put(SketchOp { kind: SketchKind.Line, a, b: ui.canvas.Pt.mid(a, b), c: b }, st)
+}
+
+/// The quadratic Bézier `p0` -> `ctrl` -> `p1`.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.bezier(mut sk: Sketch, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, st: ui.canvas.StrokeStyle) {
+    sk.put(SketchOp { kind: SketchKind.Bezier, a: p0, b: ctrl, c: p1 }, st)
+}
+
+/// A feathered comet: only the `s0..s1` window of the Bézier is lit, its tail fading over
+/// `feather_px` device pixels toward `s0`.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.pulse(
+    mut sk: Sketch, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt,
+    s0: f32, s1: f32, feather_px: f32, st: ui.canvas.StrokeStyle,
+) {
+    let lit = ui.canvas.StrokeStyle { s0: ui.clamp01(s0), s1: ui.clamp01(s1), tail_feather_px: feather_px, ..st }
+    sk.put(SketchOp { kind: SketchKind.Bezier, a: p0, b: ctrl, c: p1 }, lit)
+}
+
+/// An arc of the circle at `center` from `a0_rad` to `a1_rad` (`st.s0..st.s1` slices it).
+@budget(max_heap_allocs: 0)
+pub fn Sketch.arc(mut sk: Sketch, center: ui.canvas.Pt, radius: f32, a0_rad: f32, a1_rad: f32, st: ui.canvas.StrokeStyle) {
+    sk.put(SketchOp { kind: SketchKind.Arc, a: center, b: ui.canvas.Pt.new(a0_rad, a1_rad), c: ui.canvas.Pt.new(radius, 0.0) }, st)
+}
+
+/// `View.canvas` painter replaying every recorded stroke of `sk` into the box.
+pub fn paint_sketch(sk: Sketch, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in 0..sk.n {
+        let op = sk.ops[i]
+        let st = sk.styles[i]
+        match op.kind {
+            SketchKind.Line => c.line(op.a, op.c, st)
+            SketchKind.Bezier => c.quad_bezier(op.a, op.b, op.c, st)
+            SketchKind.Arc => c.arc(op.a, op.c.x, op.b.x, op.b.y, st)
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact CPU quadratic Bézier arc-length LUT (8 chords) + 6-step bisection inversion.
+// ---------------------------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sk_lerp_pt(a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sk_quad_speed(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, t: f32) -> f32 {
+    let b1x = ctrl.x - p0.x
+    let b1y = ctrl.y - p0.y
+    let b2x = p0.x - 2.0 * ctrl.x + p1.x
+    let b2y = p0.y - 2.0 * ctrl.y + p1.y
+    let dx = 2.0 * (b1x + b2x * t)
+    let dy = 2.0 * (b1y + b2y * t)
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// 3-point Gauss-Legendre arc length of quadratic `(p0, ctrl, p1)` on parameter interval `[a, b]`.
+@inline @budget(max_heap_allocs: 0)
+priv fn sk_quad_sub_len(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, a: f32, b: f32) -> f32 {
+    let mid = (a + b) * 0.5
+    let half = (b - a) * 0.5
+    let k = SK_GL3_NODE * half
+    let s_lo = sk_quad_speed(p0, ctrl, p1, mid - k)
+    let s_mid = sk_quad_speed(p0, ctrl, p1, mid)
+    let s_hi = sk_quad_speed(p0, ctrl, p1, mid + k)
+    half * (SK_GL3_W0 * s_lo + SK_GL3_W1 * s_mid + SK_GL3_W0 * s_hi)
+}
+
+/// Evaluates quadratic Bézier `p0 -> ctrl -> p1` at parameter `t`.
+@inline @budget(max_heap_allocs: 0)
+pub fn quad_eval(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    let u = 1.0 - t
+    ui.canvas.Pt.new(
+        u * u * p0.x + 2.0 * u * t * ctrl.x + t * t * p1.x,
+        u * u * p0.y + 2.0 * u * t * ctrl.y + t * t * p1.y,
+    )
+}
+
+/// True when quadratic `p0 -> ctrl -> p1` has arc length `> 1e-5`, avoiding quadrature on ordinary curves.
+@inline @budget(max_heap_allocs: 0)
+priv fn sk_quad_nonempty(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt) -> bool {
+    if (p1.x - p0.x).abs() > 1.0e-5 || (p1.y - p0.y).abs() > 1.0e-5
+        || (ctrl.x - p0.x).abs() > 4.0e-5 || (ctrl.y - p0.y).abs() > 4.0e-5 {
+        return true
+    }
+    quad_arc_len(p0, ctrl, p1) > 1.0e-5
+}
+
+/// Exact arc length of quadratic Bézier `p0 -> ctrl -> p1` over an 8-segment Gauss-Legendre walk.
+@budget(max_heap_allocs: 0)
+pub fn quad_arc_len(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..8 {
+        let a = i.to_f32() * 0.125
+        total = total + sk_quad_sub_len(p0, ctrl, p1, a, a + 0.125)
+    }
+    total
+}
+
+/// Inverts normalized arc-length fraction `frac` (`0..1`) to exact quadratic Bézier parameter `t`
+/// using an 8-chord cumulative LUT followed by 6-step bisection and linear polish (error < 0.01%).
+@budget(max_heap_allocs: 0)
+pub fn quad_t_at_arc(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, frac: f32) -> f32 {
+    if frac <= 0.0 { return 0.0 }
+    if frac >= 1.0 { return 1.0 }
+    let lut: [f32; 9] = [0.0; 9]
+    for i in 0..8 {
+        let a = i.to_f32() * 0.125
+        lut[i + 1] = lut[i] + sk_quad_sub_len(p0, ctrl, p1, a, a + 0.125)
+    }
+    let total = lut[8]
+    if total <= 1.0e-6 { return frac }
+    let target = frac * total
+    let seg: u64 = 0
+    while seg < 7 && lut[seg + 1] < target {
+        seg += 1
+    }
+    let lo = seg.to_f32() * 0.125
+    let hi = (seg + 1).to_f32() * 0.125
+    let lo_len = lut[seg]
+    let hi_len = lut[seg + 1]
+    for _ in 0..6 {
+        let mid = (lo + hi) * 0.5
+        let mid_len = lo_len + sk_quad_sub_len(p0, ctrl, p1, lo, mid)
+        if mid_len < target {
+            lo = mid
+            lo_len = mid_len
+        } else {
+            hi = mid
+            hi_len = mid_len
+        }
+    }
+    let span = hi_len - lo_len
+    if span <= 1.0e-6 {
+        (lo + hi) * 0.5
+    } else {
+        lo + (hi - lo) * ((target - lo_len) / span)
+    }
+}
+
+/// Exact de Casteljau (blossom) sub-curve of quadratic `p0 -> ctrl -> p1` on `[t0, t1]`.
+@budget(max_heap_allocs: 0)
+pub fn quad_subdivide(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, t0: f32,
+    t1: f32) -> (ui.canvas.Pt, ui.canvas.Pt, ui.canvas.Pt) {
+    let q0 = quad_eval(p0, ctrl, p1, t0)
+    let q1 = quad_eval(p0, ctrl, p1, t1)
+    let u0 = 1.0 - t0
+    let u1 = 1.0 - t1
+    let w0 = u0 * u1
+    let w1 = t0 * u1 + t1 * u0
+    let w2 = t0 * t1
+    let qc = ui.canvas.Pt.new(
+        w0 * p0.x + w1 * ctrl.x + w2 * p1.x,
+        w0 * p0.y + w1 * ctrl.y + w2 * p1.y,
+    )
+    (q0, qc, q1)
+}
+
+/// Uniform-velocity trimmed quadratic Bézier covering arc-length fraction `s0_arc..s1_arc`.
+/// Extracts the exact de Casteljau sub-curve on the CPU so zero shader edits are required.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.bezier_arc(
+    mut sk: Sketch, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt,
+    s0_arc: f32, s1_arc: f32, st: ui.canvas.StrokeStyle,
+) {
+    let a0 = ui.clamp01(s0_arc)
+    let a1 = ui.clamp01(s1_arc)
+    if a1 <= a0 + 1.0e-5 { return }
+    let full = ui.canvas.StrokeStyle { s0: 0.0, s1: 1.0, ..st }
+    if a0 <= 1.0e-5 && a1 >= 1.0 - 1.0e-5 {
+        sk.bezier(p0, ctrl, p1, full)
+        return
+    }
+    let t0 = quad_t_at_arc(p0, ctrl, p1, a0)
+    let t1 = quad_t_at_arc(p0, ctrl, p1, a1)
+    if t1 <= t0 + 1.0e-6 { return }
+    let (q0, qc, q1) = quad_subdivide(p0, ctrl, p1, t0, t1)
+    sk.bezier(q0, qc, q1, full)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adaptive cubic Bézier -> 6 G1-continuous quadratics with uniform arc-length trim.
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SkQuad {
+    p0: ui.canvas.Pt
+    ctrl: ui.canvas.Pt
+    p1: ui.canvas.Pt
+}
+
+@derive(Copy)
+priv struct SkCubic {
+    p0: ui.canvas.Pt
+    c1: ui.canvas.Pt
+    c2: ui.canvas.Pt
+    p1: ui.canvas.Pt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_cubic_split(cb: SkCubic, t: f32) -> (SkCubic, SkCubic) {
+    let p01 = sk_lerp_pt(cb.p0, cb.c1, t)
+    let p12 = sk_lerp_pt(cb.c1, cb.c2, t)
+    let p23 = sk_lerp_pt(cb.c2, cb.p1, t)
+    let p012 = sk_lerp_pt(p01, p12, t)
+    let p123 = sk_lerp_pt(p12, p23, t)
+    let mid = sk_lerp_pt(p012, p123, t)
+    (
+        SkCubic { p0: cb.p0, c1: p01, c2: p012, p1: mid },
+        SkCubic { p0: mid, c1: p123, c2: p23, p1: cb.p1 },
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_cubic_pair(cb: SkCubic) -> (SkQuad, SkQuad) {
+    let qc0 = sk_lerp_pt(cb.p0, cb.c1, 0.75)
+    let qc1 = sk_lerp_pt(cb.p1, cb.c2, 0.75)
+    let mid = ui.canvas.Pt.mid(qc0, qc1)
+    (
+        SkQuad { p0: cb.p0, ctrl: qc0, p1: mid },
+        SkQuad { p0: mid, ctrl: qc1, p1: cb.p1 },
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_cubic_weight_at(wlut: [f32; 13], frac: f32) -> f32 {
+    let total = wlut[12]
+    if total <= 1.0e-6 { return frac }
+    let target = frac * total
+    let i: u64 = 0
+    while i < 11 && wlut[i + 1] < target {
+        i += 1
+    }
+    let span = wlut[i + 1] - wlut[i]
+    let f = if span <= 1.0e-6 { 0.5 } else { (target - wlut[i]) / span }
+    (i.to_f32() + f) / 12.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_cubic_to_quads(p0: ui.canvas.Pt, c1: ui.canvas.Pt, c2: ui.canvas.Pt, p1: ui.canvas.Pt) -> [SkQuad; 6] {
+    // Weight split knots by sqrt(|C''(t)|) so tighter bends receive finer quadratic spans.
+    let wlut: [f32; 13] = [0.0; 13]
+    let d0x = 6.0 * (p0.x - 2.0 * c1.x + c2.x)
+    let d0y = 6.0 * (p0.y - 2.0 * c1.y + c2.y)
+    let d1x = 6.0 * (c1.x - 2.0 * c2.x + p1.x)
+    let d1y = 6.0 * (c1.y - 2.0 * c2.y + p1.y)
+    for i in 0..12 {
+        let t = (i.to_f32() + 0.5) / 12.0
+        let ax = d0x + (d1x - d0x) * t
+        let ay = d0y + (d1y - d0y) * t
+        let mag = std.f32.sqrt(ax * ax + ay * ay)
+        let w = std.f32.sqrt(std.num.max<f32>(mag, 1.0e-3))
+        wlut[i + 1] = wlut[i] + w
+    }
+    let raw_u1 = sk_cubic_weight_at(wlut, 0.33333334)
+    let raw_u2 = sk_cubic_weight_at(wlut, 0.6666667)
+    let u1 = if raw_u1 < 0.08 { 0.08 } else if raw_u1 > 0.84 { 0.84 } else { raw_u1 }
+    let min_u2 = u1 + 0.08
+    let u2 = if raw_u2 < min_u2 { min_u2 } else if raw_u2 > 0.92 { 0.92 } else { raw_u2 }
+
+    let root = SkCubic { p0, c1, c2, p1 }
+    let (s0, rest) = sk_cubic_split(root, u1)
+    let rel = (u2 - u1) / std.num.max<f32>(1.0 - u1, 1.0e-5)
+    let (s1, s2) = sk_cubic_split(rest, rel)
+    let (q0, q1) = sk_cubic_pair(s0)
+    let (q2, q3) = sk_cubic_pair(s1)
+    let (q4, q5) = sk_cubic_pair(s2)
+    [q0, q1, q2, q3, q4, q5]
+}
+
+@derive(Copy)
+priv struct SkEmitWin {
+    acc: f32
+    seg_len: f32
+    win0: f32
+    win1: f32
+}
+
+@derive(Copy)
+priv struct SkArcSpec {
+    center: ui.canvas.Pt
+    radius: f32
+    a0_rad: f32
+    a1_rad: f32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn SkEmitWin.local(w: SkEmitWin) -> Option<(f32, f32)> {
+    if w.seg_len <= 1.0e-5 { return .None }
+    let lo = std.num.max<f32>(w.acc, w.win0)
+    let hi = std.num.min<f32>(w.acc + w.seg_len, w.win1)
+    if hi <= lo + 1.0e-5 { return .None }
+    .Some(((lo - w.acc) / w.seg_len, (hi - w.acc) / w.seg_len))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_emit_line_win(mut sk: Sketch, a: ui.canvas.Pt, b: ui.canvas.Pt, win: SkEmitWin, st: ui.canvas.StrokeStyle) {
+    let .Some((l0, l1)) = win.local() else { return }
+    let full = ui.canvas.StrokeStyle { s0: 0.0, s1: 1.0, ..st }
+    sk.line(sk_lerp_pt(a, b, l0), sk_lerp_pt(a, b, l1), full)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_emit_quad_win(mut sk: Sketch, q: SkQuad, win: SkEmitWin, st: ui.canvas.StrokeStyle) {
+    let .Some((l0, l1)) = win.local() else { return }
+    sk.bezier_arc(q.p0, q.ctrl, q.p1, l0, l1, st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sk_emit_arc_win(mut sk: Sketch, arc: SkArcSpec, win: SkEmitWin, st: ui.canvas.StrokeStyle) {
+    let .Some((l0, l1)) = win.local() else { return }
+    let span = arc.a1_rad - arc.a0_rad
+    let full = ui.canvas.StrokeStyle { s0: 0.0, s1: 1.0, ..st }
+    sk.arc(arc.center, arc.radius, arc.a0_rad + span * l0, arc.a0_rad + span * l1, full)
+}
+
+/// Cubic Bézier `p0 -> c1 -> c2 -> p1` adaptively subdivided into 6 G1-continuous quadratics,
+/// trimmed uniformly by arc length using `st.s0..st.s1`.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.cubic(mut sk: Sketch, p0: ui.canvas.Pt, c1: ui.canvas.Pt, c2: ui.canvas.Pt, p1: ui.canvas.Pt, st: ui.canvas.StrokeStyle) {
+    let a0 = ui.clamp01(st.s0)
+    let a1 = ui.clamp01(st.s1)
+    if a1 <= a0 + 1.0e-5 { return }
+    let qs = sk_cubic_to_quads(p0, c1, c2, p1)
+    if a0 <= 0.0 && a1 >= 1.0 {
+        let full = ui.canvas.StrokeStyle { s0: 0.0, s1: 1.0, ..st }
+        for i in 0..6 {
+            if sk_quad_nonempty(qs[i].p0, qs[i].ctrl, qs[i].p1) {
+                sk.bezier(qs[i].p0, qs[i].ctrl, qs[i].p1, full)
+            }
+        }
+        return
+    }
+    let lens: [f32; 6] = [0.0; 6]
+    let total: f32 = 0.0
+    for i in 0..6 {
+        let l = quad_arc_len(qs[i].p0, qs[i].ctrl, qs[i].p1)
+        lens[i] = l
+        total = total + l
+    }
+    if total <= 1.0e-5 { return }
+    let win0 = total * a0
+    let win1 = total * a1
+    let acc: f32 = 0.0
+    for i in 0..6 {
+        sk_emit_quad_win(mut sk, qs[i], SkEmitWin { acc, seg_len: lens[i], win0, win1 }, st)
+        acc = acc + lens[i]
+    }
+}
+
+/// Expanding concentric ring ripple that thins and fades smoothly as it radiates outward.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.ripple(
+    mut sk: Sketch,
+    cx: f32,
+    cy: f32,
+    r_start: f32,
+    r_end: f32,
+    width: f32,
+    col: ui.Color,
+    u: f32,
+) {
+    let t = ui.clamp01(u)
+    if t <= 0.005 || t >= 0.995 { return }
+    let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    let r = r_start + (r_end - r_start) * ease
+    let fade = (1.0 - t) * (1.0 - t)
+    sk.arc(
+        ui.canvas.Pt.new(cx, cy),
+        r,
+        0.0,
+        SK_TAU,
+        ui.canvas.StrokeStyle { width: width * (1.0 - 0.5 * t), ink: with_alpha(col, col.a * fade) },
+    )
+}
+
+/// Crisp vector chevron arrowhead at `tip` pointing along `dir_rad`, drawn progressively by `prog`.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.arrow_head(
+    mut sk: Sketch,
+    tip: ui.canvas.Pt,
+    dir_rad: f32,
+    size: f32,
+    width: f32,
+    col: ui.Color,
+    prog: f32,
+) {
+    let p = ui.clamp01(prog)
+    if p <= 0.01 { return }
+    let spread: f32 = 0.56
+    let back = dir_rad + SK_PI
+    let l = ui.canvas.Pt.new(tip.x + std.f32.cos(back + spread) * size, tip.y + std.f32.sin(back + spread) * size)
+    let r = ui.canvas.Pt.new(tip.x + std.f32.cos(back - spread) * size, tip.y + std.f32.sin(back - spread) * size)
+    let st = ui.canvas.StrokeStyle { width, ink: col, caps: ui.CAP_ROUND }
+    sk.line(tip, l, st.sliced(0.0, p))
+    sk.line(tip, r, st.sliced(0.0, p))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unit tests.
+// ---------------------------------------------------------------------------------------------
+
+priv fn sk_ref_arc_to(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, t: f32) -> f32 {
+    let steps: u64 = 512
+    let total: f32 = 0.0
+    let prev = p0
+    for i in 1..(steps + 1) {
+        let u = t * i.to_f32() / steps.to_f32()
+        let cur = quad_eval(p0, ctrl, p1, u)
+        total = total + ui.canvas.Pt.dist(prev, cur)
+        prev = cur
+    }
+    total
+}
+
+test "bloodshot.sketch: quad_t_at_arc midpoint accuracy < 0.5% on skewed quadratics" {
+    let p0 = ui.canvas.Pt.new(0.0, 0.0)
+    let ctrl = ui.canvas.Pt.new(200.0, 0.0)
+    let p1 = ui.canvas.Pt.new(200.0, 10.0)
+    let total = sk_ref_arc_to(p0, ctrl, p1, 1.0)
+    let raw_mid_frac = sk_ref_arc_to(p0, ctrl, p1, 0.5) / total
+    // Raw t = 0.5 is far off the arc midpoint on a heavily skewed curve.
+    assert (raw_mid_frac - 0.5).abs() > 0.15
+
+    let fracs: [f32; 5] = [0.1, 0.25, 0.5, 0.75, 0.9]
+    for i in 0..5 {
+        let f = fracs[i]
+        let t = quad_t_at_arc(p0, ctrl, p1, f)
+        let got = sk_ref_arc_to(p0, ctrl, p1, t) / total
+        assert (got - f).abs() < 0.005
+    }
+
+    // bezier_arc emits the exact half-arc sub-curve.
+    let sk = Sketch.new()
+    let st = ui.canvas.StrokeStyle.plain(ui.Color.srgb(240u8, 240u8, 245u8, 1.0))
+    sk.bezier_arc(p0, ctrl, p1, 0.0, 0.5, st)
+    assert sk.n == 1
+    let op = sk.ops[0]
+    let sub_len = quad_arc_len(op.a, op.b, op.c)
+    assert ((sub_len / total) - 0.5).abs() < 0.005
+}
+
+test "bloodshot.sketch: capacity 384 and dropped counter plus primitives" {
+    let sk = Sketch.new()
+    let st = ui.canvas.StrokeStyle.plain(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+    let a = ui.canvas.Pt.new(0.0, 0.0)
+    let b = ui.canvas.Pt.new(10.0, 0.0)
+    for _ in 0..400 {
+        sk.line(a, b, st)
+    }
+    assert sk.n == 384
+    assert sk.dropped == 16u32
+
+    // Exercise cubic, path with fillets, hexagon, round_rect.
+    let sk_p = Sketch.new()
+    sk_p.cubic(
+        ui.canvas.Pt.new(0.0, 0.0),
+        ui.canvas.Pt.new(40.0, 80.0),
+        ui.canvas.Pt.new(80.0, -80.0),
+        ui.canvas.Pt.new(120.0, 0.0),
+        st,
+    )
+    assert sk_p.n == 6
+    let pts: [ui.canvas.Pt; 3] = [
+        ui.canvas.Pt.new(0.0, 0.0),
+        ui.canvas.Pt.new(50.0, 0.0),
+        ui.canvas.Pt.new(50.0, 50.0),
+    ]
+    sk_p.path(pts, false, 10.0, 0.0, 1.0, st)
+    assert sk_p.n == 9
+    sk_p.hexagon(ui.canvas.Pt.new(100.0, 100.0), 24.0, 0.0, st)
+    assert sk_p.n == 15
+    sk_p.round_rect(ui.Rect.new(0.0, 0.0, 80.0, 40.0), 8.0, 0.0, 1.0, st)
+    assert sk_p.n == 23
+    assert sk_p.dropped == 0u32
+
+    // Cubic trim keeps exact endpoints at s0=0, s1=1 and drops total length by half at 0.25..0.75.
+    let sk_cf = Sketch.new()
+    let sk_ch = Sketch.new()
+    let cp0 = ui.canvas.Pt.new(0.0, 0.0)
+    let cc1 = ui.canvas.Pt.new(60.0, 120.0)
+    let cc2 = ui.canvas.Pt.new(120.0, -120.0)
+    let cp1 = ui.canvas.Pt.new(180.0, 0.0)
+    sk_cf.cubic(cp0, cc1, cc2, cp1, st)
+    sk_ch.cubic(cp0, cc1, cc2, cp1, st.sliced(0.25, 0.75))
+    let lf: f32 = 0.0
+    for i in 0..sk_cf.n { lf = lf + quad_arc_len(sk_cf.ops[i].a, sk_cf.ops[i].b, sk_cf.ops[i].c) }
+    let lh: f32 = 0.0
+    for i in 0..sk_ch.n { lh = lh + quad_arc_len(sk_ch.ops[i].a, sk_ch.ops[i].b, sk_ch.ops[i].c) }
+    assert ((lh / lf) - 0.5).abs() < 0.005
+    assert sk_cf.ops[0].a.x == 0.0 && sk_cf.ops[5].c.x == 180.0
+}

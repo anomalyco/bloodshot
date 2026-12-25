@@ -1,0 +1,249 @@
+/// The Metal post-passes as Blood calls. Each takes the plain-data description a scene set on
+/// its `Stage` (`ShaderInst`, `LayerTransform`, `LensPose`, `CinemaGrade`, from `src/gpu/` and
+/// `src/camera/`). Films chain them on the GPU canvas (`capture_post.blood`), which takes the
+/// packed parameters from here; the `*_apply` / `layer_composite` calls run one pass alone in
+/// place over a tight BGRA8 frame, for the GPU tests.
+namespace bloodshot
+
+/// Reusable per-render post-pass scratch: MacroLens's split HUD buffer and the shader stamps'
+/// packed rects (reserved once, reused per frame).
+pub struct PostScratch {
+    pub hud_fb: ui.engine.FrameBuffers
+    pub shader_params: Vec<f32>
+    pub history: HistoryScratch
+}
+
+pub fn PostScratch.new() -> PostScratch {
+    let shader_params: Vec<f32> = []
+    shader_params.reserve(bloodshot.gpu.SHADER_MAX_RECTS * bloodshot.gpu.SHADER_STRIDE)
+    PostScratch { hud_fb: ui.engine.FrameBuffers.new(), shader_params, history: HistoryScratch.new() }
+}
+
+/// The compiled pipeline handle for custom shader `id`: 1-based, or 0 when no spec carries it
+/// or its MSL failed to compile. The host caches each spec by source + entry, so only the first
+/// frame pays the compile.
+priv fn compile_custom_spec(spec: bloodshot.gpu.CustomShaderSpec) -> u64 needs { Host } {
+    if spec.data_map.len > 0 {
+        Host.shader_compile_mapped(spec.source(), spec.entry, spec.data_map)
+    } else { Host.shader_compile_msl(spec.source(), spec.entry) }
+}
+
+pub fn custom_shader_handle(id: u32) -> u64 needs { Host } {
+    match bloodshot.gpu.custom_shader(id) {
+        Option.Some(spec) => compile_custom_spec(spec)
+        Option.None => 0u64
+    }
+}
+
+/// Packs the shader stamps of `shaders` that `pass` draws (`src/gpu/layer.blood`) into `params`
+/// and returns the number of packed 16-float rects (an `InkWater` packs three, a custom shader
+/// two). Reject an oversized pass at the same boundary as `Budget.from_frame`.
+/// Scene-local custom shaders (`shader_id >= SCENE_SHADER_BASE`) resolve from `customs`;
+/// smaller IDs fall back to the legacy built-in registry in `src/gpu/shader_registry.blood`.
+/// Count only this pass, even if its first stamp follows an entire upload. A `ShaderKind.Custom` stamp's
+/// shader_id is resolved to the native pipeline handle here, so the one packed list carries every
+/// stamp kind and the GPU canvas, `Budget` and the frame hash all see it.
+pub fn pack_shader_pass(
+    shaders: [bloodshot.gpu.ShaderInst],
+    pass: bloodshot.gpu.LayerPass,
+    layers: [bloodshot.gpu.LayerInst],
+    fields: [bloodshot.gpu.FieldSpec],
+    customs: [bloodshot.gpu.CustomShaderSpec],
+    mut params: Vec<f32>,
+) -> u32 needs { Host } fails { Error } {
+    params.clear()
+    if shaders.len == 0 { return 0u32 }
+    let count: u64 = 0
+    let under = pass is bloodshot.gpu.LayerPass.Layer { .. }
+    for i in 0..shaders.len {
+        if pass.draws_item(layers, i, 3) {
+            let need = shaders[i].kind.rect_count()
+            if count + need > bloodshot.gpu.SHADER_MAX_RECTS {
+                fail err(
+                    ErrorKind.Host,
+                    "ShaderStamp: ${count+need} shader rects in one pass, past the cap of ${bloodshot.gpu.SHADER_MAX_RECTS}"
+                )
+            }
+            let at = params.len()
+            shaders[i].pack_into(under, mut params)
+            match shaders[i].kind {
+                bloodshot.gpu.ShaderKind.Custom { shader_id, .. } => {
+                    let handle = if shader_id >= bloodshot.gpu.SCENE_SHADER_BASE {
+                        let idx = (shader_id - bloodshot.gpu.SCENE_SHADER_BASE).to_u64()
+                        if idx >= customs.len {
+                            fail err(ErrorKind.Host, "scene custom shader $idx is absent from this scene")
+                        }
+                        compile_custom_spec(customs[idx])
+                    } else { custom_shader_handle(shader_id) }
+                    if handle == 0 {
+                        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Custom, "custom shader $shader_id"))
+                    }
+                    params[at + 7] = handle.to_f32()
+                }
+                bloodshot.gpu.ShaderKind.Field { field, .. } => {
+                    let id = field.index()
+                    if id >= fields.len {
+                        fail err(ErrorKind.Host, "field $id is absent from this scene")
+                    }
+                    let layout = fields[id].layout()
+                    let handle = Host.shader_compile_field(fields[id].bake, fields[id].view, fields[id].entry,
+                        fields[id].input, fields[id].view_input, fields[id].width, fields[id].height, layout)
+                    if handle == 0 {
+                        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Custom, fields[id].entry))
+                    }
+                    params[at + 7] = handle.to_f32()
+                }
+                _ => ()
+            }
+            count += need
+        }
+    }
+    count.to_u32()
+}
+
+/// Shades the stamps of `shaders` that `pass` draws (`src/gpu/layer.blood`) in place into the tight
+/// BGRA8 frame `bgra` (`w x h` device px at `scale` px per point) on the Metal GPU: the whole flat
+/// frame's (`LayerPass.All`), the base frame's, or one pre-comp layer's into that layer's own
+/// transparent buffer. `params` is reusable packing scratch. Fails, rather than leave stamps out,
+/// when the pass needs more than `GPU_MAX_SHADER_RECTS` rects.
+pub fn shader_apply_pass(
+    shaders: [bloodshot.gpu.ShaderInst],
+    pass: bloodshot.gpu.LayerPass,
+    layers: [bloodshot.gpu.LayerInst],
+    mut params: Vec<f32>,
+    mut bgra: [u8],
+    w: u32,
+    h: u32,
+    scale: f32,
+) needs { Host } fails { Error } {
+    let none: [bloodshot.gpu.FieldSpec; 0] = []
+    let no_customs: [bloodshot.gpu.CustomShaderSpec; 0] = []
+    let count = pack_shader_pass(shaders, pass, layers, none, no_customs, mut params)?
+    if count != 0u32 && Host.shader_apply_bgra(mut bgra, w, h, scale, params, count) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Shader, "ShaderStamp failed"))
+    }
+}
+
+/// Lays the pre-comp `layer` over the frame `dst` in place through `x` on the Metal GPU. Both are
+/// tight premultiplied BGRA8 (`w x h` device px at `scale` px per point); `layer` was rendered on
+/// a transparent clear. An invisible or empty layer leaves `dst` untouched.
+pub fn layer_composite(
+    x: bloodshot.gpu.LayerTransform, mut dst: [u8], layer: [u8], w: u32, h: u32, scale: f32
+) needs { Host } fails { Error } {
+    if !x.visible() { return }
+    let params = x.gpu_params(scale, h.to_f32())
+    if Host.layer_composite_bgra(mut dst, layer, w, h, params, []) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Layer, "LayerComp failed"))
+    }
+}
+
+/// Runs MacroLens in place over tight BGRA8 `bgra` (`w x h`), compositing `hud` (same size,
+/// premultiplied, transparent clear) upright on top when `has_hud`.
+pub fn lens_apply(p: LensPose, mut bgra: [u8], hud: [u8], has_hud: bool, w: u32, h: u32) needs { Host } fails { Error } {
+    let params = p.gpu_params(h.to_f32(), has_hud)
+    if Host.lens_apply_bgra(mut bgra, hud, w, h, params) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Lens, "MacroLens failed"))
+    }
+}
+
+/// Grades the finished frame `bgra` (tight BGRA8, `w x h` device px) in place through `g` on the
+/// Metal GPU. `CinemaGrade.none()`, or any grade with nothing switched on, returns at once and
+/// leaves every byte alone.
+pub fn cinema_apply(g: bloodshot.gpu.CinemaGrade, mut bgra: [u8], w: u32, h: u32) needs { Host } fails { Error } {
+    if !g.enabled() { return }
+    let params = g.gpu_params(h.to_f32())
+    if Host.cinema_post(mut bgra, w, h, params, g.grain_seed) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Cinema, "CinemaGrade failed"))
+    }
+}
+
+/// Path-traces `s` over `g` into a newly allocated linear RGBA32F buffer of size `w x h`.
+pub fn trace_size(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let n = w.to_u64() * h.to_u64() * 4
+    let pixels = std.buf.filled<f32>(n, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
+    if Host.pathtrace_linear(g.vertices, g.indices, g.spans, g.maps, s.params, w, h, mut rgba) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D probe failed"))
+    }
+    rgba.to_vec()
+}
+
+test "bloodshot: a half-pixel title stroke keeps its sharp crest until the focus pull" {
+    provide { Host } {
+        // One white column over clear. At half a pixel Catmull-Rom gives
+        // two 9/16 crests. A bilinear layer would put 128 in both alphas.
+        let n: u64 = 11 * 7 * 4
+        let layer = Vec.filled<u8>(n, 0u8)
+        for y in 0..7 {
+            for c in 0..4 { layer[(y * 11 + 5) * 4 + c] = 255u8 }
+        }
+        let p = bloodshot.gpu.LayerTransform.identity().moved(0.5, 0.0).gpu_params(1.0, 1080.0)
+        for blurred in [false, true] {
+            // Sigma .5 followed by a linear read gives 44.65% coverage.
+            if blurred { p[8] = 0.5 }
+            let out = Vec.filled<u8>(n, 0u8)
+            let pixels = out.slice_mut(0, n)
+            assert Host.layer_composite_bgra(mut pixels, layer.view_of(), 11u32, 7u32, p, []) == 1
+            for x in 5..7 {
+                let i = (3 * 11 + x) * 4
+                let alpha = if blurred { 114.0f32 } else { 143.0f32 }
+                assert (pixels[i + 3].to_f32() - alpha).abs() <= 1.0
+                if !blurred { assert pixels[i] >= 197u8 && pixels[i] <= 199u8 }
+            }
+            // Neither negative lobe can darken the pixels beside the stroke.
+            if !blurred {
+                assert pixels[(3 * 11 + 4) * 4 + 3] == 0u8
+                assert pixels[(3 * 11 + 7) * 4 + 3] == 0u8
+            }
+        }
+    }
+}
+
+test "bloodshot: Metal drop shadow preserves source ink and filters across a clipped corner before shifting" {
+    provide { Host } {
+        // A red impulse at the top-left and a half-covered green pixel. Use
+        // odd dimensions to exercise partial groups and read back over clear.
+        let n: u64 = 35 * 19 * 4
+        let layer = Vec.filled<u8>(n, 0u8)
+        layer[2] = 255u8
+        layer[3] = 255u8
+        let mid: u64 = (10 * 35 + 23) * 4
+        layer[mid + 1] = 188u8
+        layer[mid + 3] = 128u8
+        let params = bloodshot.gpu.LayerTransform.identity().gpu_params(1.0, 19.0)
+        let outline = bloodshot.gpu.DropShadow {
+            radius_px: 0.0, spread_px: 2.5, dy_px: 0.0, tint: ui.Color.from_rgb(0x0000ffu32, 1.0)
+        }
+        let soft = bloodshot.gpu.DropShadow {
+            radius_px: 4.0, spread_px: 0.0, dx_px: 4.0, dy_px: 4.0, shadow_only: true, ..outline
+        }
+        for style in [outline, soft] {
+            let out = Vec.filled<u8>(n, 0u8)
+            let pixels = out.slice_mut(0, n)
+            let fx = bloodshot.gpu.LayerEffect.drop_shadow(style)
+            assert Host.layer_composite_bgra(mut pixels, layer.view_of(), 35u32, 19u32, params, fx.words) == 1
+            if style.shadow_only {
+                // Sigma 2 puts 10/255 at the peak and 6/255 two pixels
+                // either side. Cropping the blur before shifting loses one.
+                assert pixels[(4 * 35 + 4) * 4 + 3] == 10u8
+                assert pixels[(4 * 35 + 2) * 4 + 3] == 6u8 && pixels[(2 * 35 + 4) * 4 + 3] == 6u8
+                assert pixels[(4 * 35 + 6) * 4 + 3] == 6u8 && pixels[mid + 1] == 0u8
+            } else {
+                assert pixels[0] == 0u8 && pixels[2] == 255u8 && pixels[3] == 255u8
+                assert pixels[2 * 4] == 255u8 && pixels[3 * 4 + 3] == 128u8
+                assert pixels[(35 + 3) * 4 + 3] == 0u8
+                // Half green over half blue: 1/2 green, 1/4 blue, 3/4 alpha.
+                assert pixels[mid] == 137u8 && pixels[mid + 1] == 188u8 && pixels[mid + 3] == 192u8
+            }
+        }
+        for only in [false, true] {
+            let out = Vec.filled<u8>(n, 0u8)
+            let pixels = out.slice_mut(0, n)
+            let fx = bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+                tint: ui.Color.clear(), shadow_only: only, spread_px: 12.0
+            })
+            assert Host.layer_composite_bgra(mut pixels, layer.view_of(), 35u32, 19u32, params, fx.words) == 1
+            for i in 0..n { assert pixels[i] == (if only { 0u8 } else { layer[i] }) }
+        }
+    }
+}

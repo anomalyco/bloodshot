@@ -1,0 +1,534 @@
+/// Pose-accuracy scoring for synchronized, unshifted picture clocks.
+///
+/// Coordinates are metres in one world frame. The 12 joints are left then right:
+/// shoulder, elbow, wrist, hip, knee, ankle. Contact labels are optional per sample
+/// and ankle: -1 unknown, 0 airborne, 1 planted.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+priv const PERF_ACC_NAMES: [str; 12] = [
+    "left_shoulder", "left_elbow", "left_wrist",
+    "left_hip", "left_knee", "left_ankle",
+    "right_shoulder", "right_elbow", "right_wrist",
+    "right_hip", "right_knee", "right_ankle",
+]
+
+priv const PERF_ACC_HIPS: [u64; 2] = [3, 9]
+priv const PERF_ACC_ANKLES: [u64; 2] = [5, 11]
+
+/// Summary statistics (mean, median, 90th percentile) rounded to 3 decimals.
+@derive(Copy, Eq, Show)
+pub struct PerfAccStats {
+    pub count: u64
+    pub mean: f64
+    pub median: f64
+    pub p90: f64
+}
+
+/// Contact-scoring summary (counts and horizontal slip during held plants).
+@derive(Copy, Eq, Show)
+pub struct PerfAccContacts {
+    pub labelled: u64
+    pub true_positive: u64
+    pub missed: u64
+    pub false_lock: u64
+    pub slip_mm_s: PerfAccStats
+}
+
+/// Relative lag of one tracked joint (positive frames means the estimate trails).
+@derive(Copy, Eq, Show)
+pub struct PerfAccLag {
+    pub frames: i64
+    pub ms: f64
+    pub at_search_limit: bool
+    pub count: u64
+}
+
+/// Relative lag per wrist and ankle; `None` when the joint was skipped.
+@derive(Eq, Show)
+pub struct PerfAccTiming {
+    pub left_wrist: Option<PerfAccLag>
+    pub left_ankle: Option<PerfAccLag>
+    pub right_wrist: Option<PerfAccLag>
+    pub right_ankle: Option<PerfAccLag>
+}
+
+/// Full accuracy report for one predicted track against a reference track.
+@derive(Eq, Show)
+pub struct PerfAccScore {
+    pub world_mm: PerfAccStats
+    pub root_relative_mm: PerfAccStats
+    pub root_mm: PerfAccStats
+    pub joints_mm: [PerfAccStats; 12]
+    pub reference_root_excursion_mm: Option<f64>
+    pub travel_error_mm: Option<PerfAccStats>
+    pub velocity_mm_s: PerfAccStats
+    pub acceleration_m_s2: PerfAccStats
+    pub bone_direction_deg: PerfAccStats
+    pub joint_flexion_deg: PerfAccStats
+    pub lag: PerfAccTiming
+    pub contacts: Option<PerfAccContacts>
+}
+
+priv fn perf_acc_empty_stats() -> PerfAccStats {
+    PerfAccStats { count: 0, mean: 0.0, median: 0.0, p90: 0.0 }
+}
+
+priv fn perf_acc_round(x: f64, digits: u64) -> f64 {
+    let scale: f64 = 1.0
+    for _ in 0..digits { scale *= 10.0 }
+    std.f64.round_ties_even(x * scale) / scale
+}
+
+/// Stats over `data`, rounding mean/median/p90 to 3 decimals with ties-to-even.
+priv fn perf_acc_stats(data: [f64]) -> PerfAccStats {
+    if data.len() == 0 { return perf_acc_empty_stats() }
+    let sum = 0.0
+    for i in 0..data.len() { sum += data[i] }
+    let mean = sum / data.len().to_f64()
+    PerfAccStats {
+        count: data.len(),
+        mean: perf_acc_round(mean, 3),
+        median: perf_acc_round(perf_median(data), 3),
+        p90: perf_acc_round(perf_percentile(data, 90.0), 3),
+    }
+}
+
+/// Angle in degrees between two 3D vectors.
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_acc_angle(a: PerfVec3, b: PerfVec3) -> f64 {
+    std.f64.atan2(pv3_norm(pv3_cross(a, b)), pv3_dot(a, b)) * (180.0 / std.f64.PI)
+}
+
+/// Contact lock accuracy and horizontal foot slip while planted.
+priv fn perf_acc_contacts(
+    p: [PerfVec3],
+    valid: [bool],
+    labels: [i64],
+    predicted: [bool],
+    fps: f64,
+    up: PerfVec3,
+) -> PerfAccContacts fails { PerfError } {
+    if p.len() % 12 != 0 || valid.len() != p.len() {
+        fail PerfError { detail: "expected two contact labels per sample" }
+    }
+    let frames = p.len() / 12
+    if labels.len() != frames * 2 || predicted.len() != labels.len() {
+        fail PerfError { detail: "expected two contact labels per sample" }
+    }
+    for i in 0..labels.len() {
+        let l = labels[i]
+        if l != -1 && l != 0 && l != 1 {
+            fail PerfError { detail: "bad contact label" }
+        }
+    }
+    let planted: Vec<bool> = Vec.with_capacity(frames * 2)
+    let labelled: u64 = 0
+    let true_positive: u64 = 0
+    let missed: u64 = 0
+    let false_lock: u64 = 0
+    for f in 0..frames {
+        for a in 0..2 {
+            let lab = labels[f * 2 + a]
+            let known = lab >= 0 && valid[f * 12 + PERF_ACC_ANKLES[a]]
+            let is_planted = known && lab == 1
+            planted.push(is_planted)
+            if known { labelled += 1 }
+            if is_planted && predicted[f * 2 + a] { true_positive += 1 }
+            if is_planted && !predicted[f * 2 + a] { missed += 1 }
+            if known && lab == 0 && predicted[f * 2 + a] { false_lock += 1 }
+        }
+    }
+    let slips: Vec<f64> = []
+    for f in 0..(frames - 1) {
+        for a in 0..2 {
+            if planted[f * 2 + a] && planted[(f + 1) * 2 + a] {
+                let ankle = PERF_ACC_ANKLES[a]
+                let step = pv3_sub(p[(f + 1) * 12 + ankle], p[f * 12 + ankle])
+                let horizontal = pv3_sub(step, pv3_scale(up, pv3_dot(step, up)))
+                slips.push(pv3_norm(horizontal) * 1000.0 * fps)
+            }
+        }
+    }
+    PerfAccContacts {
+        labelled,
+        true_positive,
+        missed,
+        false_lock,
+        slip_mm_s: perf_acc_stats(slips.view_of()),
+    }
+}
+
+/// Relative lag without shifting any accuracy scores: compares demeaned trajectories over the
+/// same reference samples at every lag. Positive frames means the estimate trails.
+priv fn perf_acc_timing(
+    p: [PerfVec3],
+    truth: [PerfVec3],
+    valid: [bool],
+    fps: f64,
+) -> PerfAccTiming {
+    let result = PerfAccTiming {
+        left_wrist: .None,
+        left_ankle: .None,
+        right_wrist: .None,
+        right_ankle: .None,
+    }
+    let frames = p.len() / 12
+    let radius = std.f64.max(1.0, std.f64.round_ties_even(0.15 * fps)).to_i64()
+    if frames.to_i64() < 2 * radius + 5 { return result }
+    let fps_i = fps.to_u64()
+    let min_count = if fps_i > 5 { fps_i } else { 5 }
+    let r_u = radius.to_u64()
+    let start = r_u
+    let stop = frames - r_u
+    for ji in 0..4 {
+        let j = ji * 3 + 2
+        let picture: Vec<u64> = []
+        for f in start..stop {
+            if valid[f * 12 + j] { picture.push(f) }
+        }
+        let count = picture.len()
+        if count < min_count { continue }
+        let mean_ref = pv3_zero()
+        for k in 0..count { mean_ref = pv3_add(mean_ref, truth[picture[k] * 12 + j]) }
+        let inv = 1.0 / count.to_f64()
+        let mean_ref = pv3_scale(mean_ref, inv)
+        let ref: Vec<PerfVec3> = Vec.with_capacity(count)
+        for k in 0..count { ref.push(pv3_sub(truth[picture[k] * 12 + j], mean_ref)) }
+        let rms_acc = 0.0
+        for k in 0..count { rms_acc += pv3_dot(ref[k], ref[k]) }
+        if std.f64.sqrt(rms_acc / count.to_f64()) < 0.08 { continue }
+        let errors: Vec<f64> = Vec.with_capacity((2 * radius + 1).to_u64())
+        for lag in -radius..=radius {
+            let mean_est = pv3_zero()
+            for k in 0..count {
+                let f = (picture[k].to_i64() + lag).to_u64()
+                mean_est = pv3_add(mean_est, p[f * 12 + j])
+            }
+            let mean_est = pv3_scale(mean_est, inv)
+            let sum = 0.0
+            for k in 0..count {
+                let f = (picture[k].to_i64() + lag).to_u64()
+                let d = pv3_sub(pv3_sub(p[f * 12 + j], mean_est), ref[k])
+                sum += pv3_norm(d)
+            }
+            errors.push(sum / count.to_f64())
+        }
+        let best: u64 = 0
+        let best_err = errors[0]
+        let best_dist = radius.abs()
+        for i in 1..errors.len() {
+            let e = errors[i]
+            let d = (i.to_i64() - radius).abs()
+            if e < best_err || (e == best_err && d < best_dist) {
+                best = i
+                best_err = e
+                best_dist = d
+            }
+        }
+        let lag_frames = best.to_i64() - radius
+        let entry = PerfAccLag {
+            frames: lag_frames,
+            ms: perf_acc_round(1000.0 * lag_frames.to_f64() / fps, 2),
+            at_search_limit: best == 0 || best == (2 * radius).to_u64(),
+            count,
+        }
+        if j == 2 {
+            result.left_wrist = .Some(entry)
+        } else if j == 5 {
+            result.left_ankle = .Some(entry)
+        } else if j == 8 {
+            result.right_wrist = .Some(entry)
+        } else {
+            result.right_ankle = .Some(entry)
+        }
+    }
+    result
+}
+
+/// Scores predicted tracks `p` against reference `truth` with no learned alignment, time
+/// warping, or left/right reassignment. Both tracks are frame-major `[frames * 12]`.
+priv fn perf_acc_score(
+    p: [PerfVec3],
+    truth: [PerfVec3],
+    valid: [bool],
+    fps: f64,
+    labels: Option<Vec<i64>>,
+    predicted: Option<Vec<bool>>,
+    up: PerfVec3,
+) -> PerfAccScore fails { PerfError } {
+    let total = p.len()
+    if p.len() != truth.len() || total % 12 != 0 || valid.len() != total {
+        fail PerfError { detail: "expected synchronized finite [frames,12,3] joint tracks" }
+    }
+    let frames = total / 12
+    if frames < 3 || fps <= 0.0 || !std.f64.is_finite(fps) {
+        fail PerfError { detail: "expected synchronized finite [frames,12,3] joint tracks" }
+    }
+    let any_valid = false
+    for i in 0..total {
+        if valid[i] { any_valid = true }
+        if !pv3_finite(p[i]) { fail PerfError { detail: "expected synchronized finite [frames,12,3] joint tracks" } }
+        if valid[i] && !pv3_finite(truth[i]) {
+            fail PerfError { detail: "expected synchronized finite [frames,12,3] joint tracks" }
+        }
+    }
+    if !any_valid { fail PerfError { detail: "expected synchronized finite [frames,12,3] joint tracks" } }
+
+    let errs: Vec<PerfVec3> = Vec.with_capacity(total)
+    for i in 0..total { errs.push(pv3_sub(p[i], truth[i])) }
+
+    let hips: Vec<bool> = Vec.with_capacity(frames)
+    let root_errs: Vec<PerfVec3> = Vec.with_capacity(frames)
+    for f in 0..frames {
+        let b = f * 12
+        let h = valid[b + 3] && valid[b + 9]
+        hips.push(h)
+        let mean = pv3_scale(pv3_add(errs[b + 3], errs[b + 9]), 0.5)
+        root_errs.push(mean)
+    }
+
+    let world_data: Vec<f64> = []
+    for i in 0..total {
+        if valid[i] { world_data.push(pv3_norm(errs[i]) * 1000.0) }
+    }
+    let rr_data: Vec<f64> = []
+    let root_data: Vec<f64> = []
+    for f in 0..frames {
+        if hips[f] {
+            root_data.push(pv3_norm(root_errs[f]) * 1000.0)
+            let b = f * 12
+            for j in 0..12 {
+                if valid[b + j] {
+                    rr_data.push(pv3_norm(pv3_sub(errs[b + j], root_errs[f])) * 1000.0)
+                }
+            }
+        }
+    }
+    let joints: [PerfAccStats; 12] = [PerfAccStats { count: 0, mean: 0.0, median: 0.0, p90: 0.0 }; 12]
+    for j in 0..12 {
+        let data: Vec<f64> = []
+        for f in 0..frames {
+            if valid[f * 12 + j] { data.push(pv3_norm(errs[f * 12 + j]) * 1000.0) }
+        }
+        joints[j] = perf_acc_stats(data.view_of())
+    }
+
+    let ref_excursion: Option<f64> = .None
+    let travel: Option<PerfAccStats> = .None
+    let first_hip: Option<u64> = .None
+    for f in 0..frames {
+        if hips[f] {
+            first_hip = .Some(f)
+            break
+        }
+    }
+    if first_hip is .Some(fh) {
+        let r0 = pv3_scale(pv3_add(truth[fh * 12 + 3], truth[fh * 12 + 9]), 0.5)
+        let max_exc = 0.0
+        let travel_data: Vec<f64> = []
+        for f in 0..frames {
+            if hips[f] {
+                let rf = pv3_scale(pv3_add(truth[f * 12 + 3], truth[f * 12 + 9]), 0.5)
+                let d = pv3_norm(pv3_sub(rf, r0)) * 1000.0
+                if d > max_exc { max_exc = d }
+                travel_data.push(pv3_norm(pv3_sub(root_errs[f], root_errs[fh])) * 1000.0)
+            }
+        }
+        ref_excursion = .Some(perf_acc_round(max_exc, 2))
+        travel = .Some(perf_acc_stats(travel_data.view_of()))
+    }
+
+    // A derivative spanning a missed landmark is invalid, even if the endpoints are valid.
+    let velocity_data: Vec<f64> = []
+    for f in 0..(frames - 1) {
+        for j in 0..12 {
+            if valid[f * 12 + j] && valid[(f + 1) * 12 + j] {
+                let d = pv3_sub(errs[(f + 1) * 12 + j], errs[f * 12 + j])
+                velocity_data.push(pv3_norm(d) * fps * 1000.0)
+            }
+        }
+    }
+    let accel_data: Vec<f64> = []
+    for f in 0..(frames - 2) {
+        for j in 0..12 {
+            if valid[f * 12 + j] && valid[(f + 1) * 12 + j] && valid[(f + 2) * 12 + j] {
+                let a = errs[(f + 2) * 12 + j]
+                let b = pv3_scale(errs[(f + 1) * 12 + j], 2.0)
+                let d = pv3_add(pv3_sub(a, b), errs[f * 12 + j])
+                accel_data.push(pv3_norm(d) * fps * fps)
+            }
+        }
+    }
+
+    let directions: Vec<f64> = []
+    let bends: Vec<f64> = []
+    for bi in 0..4 {
+        let j = bi * 3
+        for f in 0..frames {
+            let b = f * 12
+            let c = pv3_sub(truth[b + j + 1], truth[b + j])
+            let first = valid[b + j] && valid[b + j + 1] && pv3_norm(c) > 0.01
+            if first {
+                let a = pv3_sub(p[b + j + 1], p[b + j])
+                if pv3_norm(a) < 1.0e-6 { fail PerfError { detail: "collapsed predicted limb" } }
+                directions.push(perf_acc_angle(a, c))
+            }
+        }
+        for f in 0..frames {
+            let b = f * 12
+            let d = pv3_sub(truth[b + j + 2], truth[b + j + 1])
+            let last = valid[b + j + 1] && valid[b + j + 2] && pv3_norm(d) > 0.01
+            if last {
+                let bv = pv3_sub(p[b + j + 2], p[b + j + 1])
+                if pv3_norm(bv) < 1.0e-6 { fail PerfError { detail: "collapsed predicted limb" } }
+                directions.push(perf_acc_angle(bv, d))
+            }
+        }
+        for f in 0..frames {
+            let b = f * 12
+            let c = pv3_sub(truth[b + j + 1], truth[b + j])
+            let d = pv3_sub(truth[b + j + 2], truth[b + j + 1])
+            let first = valid[b + j] && valid[b + j + 1] && pv3_norm(c) > 0.01
+            let last = valid[b + j + 1] && valid[b + j + 2] && pv3_norm(d) > 0.01
+            if first && last {
+                let a = pv3_sub(p[b + j + 1], p[b + j])
+                let bv = pv3_sub(p[b + j + 2], p[b + j + 1])
+                let delta = perf_acc_angle(a, bv) - perf_acc_angle(c, d)
+                bends.push(delta.abs())
+            }
+        }
+    }
+
+    let contacts_out: Option<PerfAccContacts> = .None
+    if labels is .Some(lab) {
+        let pr: Vec<bool> = match predicted {
+            .Some(pv) => pv,
+            .None => fail PerfError { detail: "expected two contact labels per sample" }
+        }
+        let up_norm = pv3_norm(up)
+        if (up_norm - 1.0).abs() > 1.0e-8 + 1.0e-5 {
+            fail PerfError { detail: "expected unit world up" }
+        }
+        contacts_out = .Some(perf_acc_contacts(p, valid, lab.view_of(), pr.view_of(), fps, up)?)
+    }
+
+    PerfAccScore {
+        world_mm: perf_acc_stats(world_data.view_of()),
+        root_relative_mm: perf_acc_stats(rr_data.view_of()),
+        root_mm: perf_acc_stats(root_data.view_of()),
+        joints_mm: joints,
+        reference_root_excursion_mm: ref_excursion,
+        travel_error_mm: travel,
+        velocity_mm_s: perf_acc_stats(velocity_data.view_of()),
+        acceleration_m_s2: perf_acc_stats(accel_data.view_of()),
+        bone_direction_deg: perf_acc_stats(directions.view_of()),
+        joint_flexion_deg: perf_acc_stats(bends.view_of()),
+        lag: perf_acc_timing(p, truth, valid, fps),
+        contacts: contacts_out,
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn perf_acc_test_pose() -> Vec<PerfVec3> {
+    let left: [PerfVec3; 6] = [
+        pv3(0.2, 1.5, 0.0),
+        pv3(0.5, 1.5, 0.0),
+        pv3(0.5, 1.2, 0.0),
+        pv3(0.1, 0.9, 0.0),
+        pv3(0.1, 0.5, 0.0),
+        pv3(0.1, 0.1, 0.0),
+    ]
+    let out: Vec<PerfVec3> = Vec.with_capacity(8 * 12)
+    for f in 0..8 {
+        for j in 0..6 { out.push(left[j]) }
+        for j in 0..6 { out.push(pv3(-left[j].x, left[j].y, left[j].z)) }
+    }
+    out
+}
+
+test "perf acc: translation is separate from pose and timing errors" {
+    let ref = perf_acc_test_pose()
+    let valid: Vec<bool> = Vec.with_capacity(8 * 12)
+    for _ in 0..96 { valid.push(true) }
+    let fit: Vec<PerfVec3> = Vec.with_capacity(96)
+    for i in 0..96 {
+        let v = ref[i]
+        fit.push(pv3(v.x + 0.1, v.y, v.z))
+    }
+    let r = perf_acc_score(fit.view_of(), ref.view_of(), valid.view_of(), 25.0, .None, .None, pv3(0.0, 1.0, 0.0))?
+    assert r.world_mm.mean == 100.0
+    assert r.root_relative_mm.mean == 0.0
+    assert r.root_mm.mean == 100.0
+    assert (r.travel_error_mm ?? perf_acc_empty_stats()).mean == 0.0
+    assert r.velocity_mm_s.mean == 0.0
+    assert r.bone_direction_deg.mean == 0.0
+    assert r.joint_flexion_deg.mean == 0.0
+
+    let shifts: [f64; 3] = [0.12, 0.03, 0.0]
+    for f in 3..8 {
+        let v = fit[f * 12 + 2]
+        fit[f * 12 + 2] = pv3(v.x + shifts[0], v.y + shifts[1], v.z + shifts[2])
+    }
+    let r2 = perf_acc_score(fit.view_of(), ref.view_of(), valid.view_of(), 25.0, .None, .None, pv3(0.0, 1.0, 0.0))?
+    assert r2.joint_flexion_deg.mean > 0.0
+    assert r2.acceleration_m_s2.mean > 0.0
+}
+
+test "perf acc: occlusion breaks derivatives and missed locks still score" {
+    let ref = perf_acc_test_pose()
+    let valid: Vec<bool> = Vec.with_capacity(96)
+    for _ in 0..96 { valid.push(true) }
+    valid[3 * 12 + 2] = false
+    ref[3 * 12 + 2] = pv3(std.f64.NAN, std.f64.NAN, std.f64.NAN)
+    let labels: Vec<i64> = Vec.with_capacity(16)
+    for f in 0..8 {
+        labels.push(1)
+        labels.push(-1)
+        if f == 7 { labels[7 * 2] = 0 }
+    }
+    let predicted: Vec<bool> = Vec.with_capacity(16)
+    for i in 0..16 { predicted.push(i >= 14) }
+    let fit = perf_acc_test_pose()
+    for f in 0..8 {
+        let v = fit[f * 12 + 5]
+        fit[f * 12 + 5] = pv3(v.x, v.y, v.z + f.to_f64() * 0.01)
+    }
+    let r = perf_acc_score(fit.view_of(), ref.view_of(), valid.view_of(), 25.0, .Some(labels), .Some(predicted), pv3(0.0, 1.0, 0.0))?
+    assert r.world_mm.count == 8 * 12 - 1
+    assert r.velocity_mm_s.count == 7 * 12 - 2
+    assert r.acceleration_m_s2.count == 6 * 12 - 3
+    let c = r.contacts ?? PerfAccContacts {
+        labelled: 0, true_positive: 0, missed: 0, false_lock: 0, slip_mm_s: perf_acc_empty_stats(),
+    }
+    assert c.missed == 7
+    assert c.false_lock == 1
+    assert c.slip_mm_s.mean == 250.0
+    assert r.reference_root_excursion_mm.is_some()
+}
+
+test "perf acc: timing reports delay but does not align the world score" {
+    let base = perf_acc_test_pose()
+    let truth: Vec<PerfVec3> = Vec.with_capacity(12 * 96)
+    for _ in 0..12 {
+        for i in 0..96 { truth.push(base[i]) }
+    }
+    for f in 0..96 {
+        let v = truth[f * 12 + 2]
+        let wave = std.f64.sin(f.to_f64() * 0.12) * 0.25
+        truth[f * 12 + 2] = pv3(v.x + wave, v.y, v.z)
+    }
+    let late: Vec<PerfVec3> = Vec.with_capacity(96)
+    for f in 0..96 {
+        let src = if f >= 2 { f - 2 } else { f + 96 - 2 }
+        for j in 0..12 { late.push(truth[src * 12 + j]) }
+    }
+    let valid: Vec<bool> = Vec.with_capacity(96 * 12)
+    for _ in 0u64..(96u64 * 12u64) { valid.push(true) }
+    let r = perf_acc_score(late.view_of(), truth.view_of(), valid.view_of(), 30.0, .None, .None, pv3(0.0, 1.0, 0.0))?
+    assert (r.lag.left_wrist ?? PerfAccLag { frames: 0, ms: 0.0, at_search_limit: false, count: 0 }).frames == 2
+    assert r.lag.right_wrist.is_none()
+    assert r.world_mm.mean > 0.0
+}

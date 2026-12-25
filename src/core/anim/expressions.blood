@@ -1,0 +1,394 @@
+/// Composable, allocation-free sampling of ScalarTrack and PointTrack, in nanoseconds.
+/// Apply signed shifts and posterization in call order. Loop rules apply to the resulting
+/// time, strictly outside the authored keys. The same ExprTime can drive many properties.
+/// `value_at_time` returns both value and velocity per input second. As on raw tracks,
+/// output components and their slopes clamp independently to finite f32 range.
+namespace bloodshot
+
+@derive(Copy)
+pub enum LoopMode {
+    Cycle
+    PingPong
+    Offset
+    Continue
+}
+
+@derive(Copy)
+priv struct ExprLoop { mode: LoopMode, spans: u64 }
+
+/// Signed magnitude retains the full scene clock and permits pre-roll before time zero.
+@derive(Copy)
+pub struct ExprTime {
+    priv ns: u64
+    priv negative: bool = false
+    priv held: bool = false
+    priv before: Option<ExprLoop> = .None
+    priv after: Option<ExprLoop> = .None
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn ExprTime.at(t_ns: u64) -> ExprTime { ExprTime { ns: t_ns } }
+
+/// Saturate at either magnitude limit and rest there. An unlooped negative sample
+/// holds the first value, even if the first key at zero has nonzero outgoing velocity.
+@budget(max_heap_allocs: 0)
+pub fn ExprTime.offset_ns(t: ExprTime, delta_ns: i64) -> ExprTime {
+    let d = delta_ns.unsigned_abs()
+    if t.negative == (delta_ns < 0) {
+        if d > std.u64.MAX - t.ns { return ExprTime { ns: std.u64.MAX, held: true, ..t } }
+        return ExprTime { ns: t.ns + d, ..t }
+    }
+    if d >= t.ns { return ExprTime { ns: d - t.ns, negative: d > t.ns && delta_ns < 0, ..t } }
+    ExprTime { ns: t.ns - d, ..t }
+}
+
+/// Floor to the most recent floor(k * den * 10^9 / num) boundary, including negative k.
+/// As a sample-and-hold, velocity is zero even at the step. Zero numerator or denominator
+/// freezes time at zero. Rates above 1 GHz have a boundary at every integer ns.
+@budget(max_heap_allocs: 0)
+pub fn ExprTime.posterize_time(t: ExprTime, num: u32, den: u32) -> ExprTime {
+    if num == 0 || den == 0 { return ExprTime { ns: 0, negative: false, held: true, ..t } }
+    let n = num.to_u64()
+    let d = den.to_u64()
+    let period = d * NS_PER_S
+    // Invert the core's floored boundary convention directly: ns since the boundary
+    // is ((time*n + n-1) mod period) / n. Reduce whole seconds before multiplying,
+    // so every product fits even at u64.MAX, with no frame-index overflow or drift.
+    let sec_phase = ((t.ns / NS_PER_S) % d * n) % d
+    let phase = (sec_phase * NS_PER_S + (t.ns % NS_PER_S) * n) % period
+    let signed = if t.negative && phase != 0 { period - phase } else { phase }
+    let back = ((signed + n - 1) % period) / n
+    if !t.negative { return ExprTime { ns: t.ns - back, held: true, ..t } }
+    let ns = if back > std.u64.MAX - t.ns { std.u64.MAX } else { t.ns + back }
+    ExprTime { ns, held: true, ..t }
+}
+
+/// Repeat the first `spans` key intervals before the first key. Zero means the
+/// whole track; oversized counts clamp. Continue extends the first outgoing tangent.
+@inline @budget(max_heap_allocs: 0)
+pub fn ExprTime.loop_in(t: ExprTime, mode: LoopMode, spans: u64) -> ExprTime {
+    ExprTime { before: .Some(ExprLoop { mode, spans }), ..t }
+}
+
+/// Repeat the last `spans` intervals after the last key. Continue always extends
+/// the last incoming tangent. Empty, single-key and collapsed tracks keep resting.
+@inline @budget(max_heap_allocs: 0)
+pub fn ExprTime.loop_out(t: ExprTime, mode: LoopMode, spans: u64) -> ExprTime {
+    ExprTime { after: .Some(ExprLoop { mode, spans }), ..t }
+}
+
+@derive(Copy)
+priv struct ExprPhase { rem: u64, odd: bool, cycles: f64 }
+
+/// Euclidean division relative to the selected start. For pre-roll the gap can be
+/// 65 bits. Combine quotient parity and remainders without forming the sum or 2*period.
+/// Only the final property displacement needs a floating-point count.
+@budget(max_heap_allocs: 0)
+priv fn loop_phase(t: ExprTime, start: u64, period: u64) -> ExprPhase {
+    if !t.negative && t.ns >= start {
+        let elapsed = t.ns - start
+        let count = elapsed / period
+        return ExprPhase { rem: elapsed % period, odd: count % 2 != 0, cycles: count.to_f64() }
+    }
+    let a = if t.negative { start } else { start - t.ns }
+    let b: u64 = if t.negative { t.ns } else { 0 }
+    let qa = a / period
+    let qb = b / period
+    let ra = a % period
+    let rb = b % period
+    let carry = ra >= period - rb
+    let rem = if carry { ra - (period - rb) } else { ra + rb }
+    let extra: u64 = if carry { 1 } else { 0 }
+    if rem != 0 { extra += 1 }
+    ExprPhase {
+        rem: if rem == 0 { 0 } else { period - rem }
+        odd: ((qa ^ qb ^ extra) & 1) != 0
+        cycles: -(qa.to_f64() + qb.to_f64() + extra.to_f64())
+    }
+}
+
+@derive(Copy)
+priv struct ExprLookup {
+    at_ns: u64
+    reverse: bool = false
+    rest: bool = false
+    extend_s: f64 = 0.0
+    cycles: f64 = 0.0
+    first: u64 = 0
+    last: u64 = 0
+}
+
+/// Cycle and Offset use [start, end) at repeated seams; PingPong hits both endpoints
+/// and takes the direction of the next leg. Authored endpoints retain ordinary poses.
+@budget(max_heap_allocs: 0)
+priv fn expression_lookup(t: ExprTime, times: [u64]) -> ExprLookup {
+    if times.len < 2 { return ExprLookup { at_ns: 0, rest: true } }
+    let end = times.len - 1
+    let early = t.negative || t.ns < times[0]
+    if !early && t.ns <= times[end] { return ExprLookup { at_ns: t.ns } }
+    let rule = if early { t.before } else { t.after }
+    let .Some(spec) = rule else {
+        return ExprLookup { at_ns: if early { times[0] } else { times[end] }, rest: true }
+    }
+    if spec.mode is LoopMode.Continue {
+        let at_ns = if early { times[0] } else { times[end] }
+        let delta = if t.negative { -(t.ns.to_f64() + at_ns.to_f64()) }
+                    else if early { -(at_ns - t.ns).to_f64() } else { (t.ns - at_ns).to_f64() }
+        return ExprLookup { at_ns, extend_s: delta / NS_PER_S.to_f64() }
+    }
+    let count = if spec.spans == 0 { end } else { std.num.min<u64>(end, spec.spans) }
+    let first: u64 = if early { 0 } else { end - count }
+    let last = if early { count } else { end }
+    let start = times[first]
+    let finish = times[last]
+    if finish <= start { return ExprLookup { at_ns: start, rest: true } }
+    let phase = loop_phase(t, start, finish - start)
+    if spec.mode is LoopMode.PingPong && phase.odd {
+        return ExprLookup { at_ns: finish - phase.rem, reverse: true }
+    }
+    let cycles = if spec.mode is LoopMode.Offset { phase.cycles } else { 0.0 }
+    ExprLookup { at_ns: start + phase.rem, first, last, cycles }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn expr_velocity(v: f32, sample: ExprLookup, held: bool) -> f32 {
+    if held || sample.rest { 0.0 } else if sample.reverse { -v } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ScalarTrack.value_at_time(tr: ScalarTrack, t: ExprTime) -> ui.motion.Pose {
+    let sample = expression_lookup(t, tr.clock.times.view_of())
+    let p = tr.pose_side(sample.at_ns, sample.reverse || sample.extend_s > 0.0)
+    let x = p.x
+    if sample.cycles != 0.0 {
+        let delta = tr.values[sample.last].to_f64() - tr.values[sample.first].to_f64()
+        x = key_f32(x.to_f64() + sample.cycles * delta)
+    } else if sample.extend_s != 0.0 {
+        x = key_f32(x.to_f64() + sample.extend_s * p.v.to_f64())
+    }
+    ui.motion.Pose { x, v: expr_velocity(p.v, sample, t.held) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PointTrack.value_at_time(tr: PointTrack, t: ExprTime) -> PointPose {
+    let sample = expression_lookup(t, tr.key_times_ns())
+    let p = tr.pose_side(sample.at_ns, sample.reverse || sample.extend_s > 0.0)
+    let pos = p.position
+    if sample.cycles != 0.0 {
+        let a = tr.points[sample.first]
+        let b = tr.points[sample.last]
+        pos.x = key_f32(pos.x.to_f64() + sample.cycles * (b.x.to_f64() - a.x.to_f64()))
+        pos.y = key_f32(pos.y.to_f64() + sample.cycles * (b.y.to_f64() - a.y.to_f64()))
+    } else if sample.extend_s != 0.0 {
+        pos.x = key_f32(pos.x.to_f64() + sample.extend_s * p.velocity.x.to_f64())
+        pos.y = key_f32(pos.y.to_f64() + sample.extend_s * p.velocity.y.to_f64())
+    }
+    PointPose {
+        position: pos
+        velocity: ui.canvas.Pt.new(expr_velocity(p.velocity.x, sample, t.held), expr_velocity(p.velocity.y, sample, t.held))
+    }
+}
+
+test "anim: scalar expression times select endpoint intervals and preserve the authored endpoints" {
+    let tr = ScalarTrack.compile([
+        ScalarKey { at_ns: ms(1000), value: 10.0 },
+        ScalarKey { at_ns: ms(2000), value: 30.0 },
+        ScalarKey { at_ns: ms(4000), value: 40.0 },
+    ])
+    let t = ExprTime.at(ms(4500)).loop_out(LoopMode.Cycle, 1).loop_in(LoopMode.Offset, 1)
+    let p = tr.value_at_time(t)
+    assert p.x == 32.5 && p.v == 5.0
+    let prior = tr.value_at_time(t.offset_ns(-4_000_000_000))
+    assert prior.x == 0.0 && prior.v == 20.0
+    assert tr.value_at_time(t.offset_ns(-500_000_000)).x == 40.0
+    assert tr.value_at_time(t.offset_ns(-500_000_000)).v == 0.0
+    assert tr.value_at_time(t.offset_ns(1_500_000_000)).x == 30.0
+    assert tr.value_at_time(t.loop_out(LoopMode.Cycle, 0)).x == 20.0
+    assert tr.value_at_time(t.loop_out(LoopMode.Offset, 1)).x == 42.5
+    assert tr.value_at_time(t.loop_out(LoopMode.Continue, 0)).x == 42.5
+}
+
+test "anim: negative loop phase, ping-pong turns and exact reverse key derivatives" {
+    let tr = ScalarTrack.compile([
+        ScalarKey { at_ns: 0, value: 0.0 },
+        ScalarKey { at_ns: ms(1000), value: 2.0 },
+        ScalarKey { at_ns: ms(3000), value: 10.0 },
+    ])
+    let ping = ExprTime.at(0).loop_in(LoopMode.PingPong, 1).loop_out(LoopMode.PingPong, std.u64.MAX)
+    let pre = tr.value_at_time(ping.offset_ns(-1_000_000_000))
+    assert pre.x == 2.0 && pre.v == -2.0
+    let neg = ping.offset_ns(-2_250_000_000)
+    assert tr.value_at_time(neg).x == 0.5 && tr.value_at_time(neg).v == -2.0
+    assert tr.value_at_time(neg.loop_in(LoopMode.Cycle, 1)).x == 1.5
+    assert tr.value_at_time(neg.loop_in(LoopMode.Offset, 1)).x == -4.5
+    assert tr.value_at_time(neg.offset_ns(2_250_000_000)).v == 2.0
+    let corner = tr.value_at_time(ping.offset_ns(5_000_000_000))
+    let low = tr.value_at_time(ping.offset_ns(6_000_000_000))
+    let high = tr.value_at_time(ping.offset_ns(9_000_000_000))
+    assert corner.x == 2.0 && corner.v == -2.0
+    assert low.x == 0.0 && low.v == 2.0 && high.x == 10.0 && high.v == -4.0
+    assert tr.value_at_time(ExprTime.at(0).offset_ns(-1)).v == 0.0
+}
+
+test "anim: continue follows endpoint Bezier tangents, not a secant or the resting final pose" {
+    let tr = ScalarTrack.compile([
+        ScalarKey { at_ns: 0, value: 0.0, ease: KeyEase.continuous_bezier(-7.0, 20.0, 80.0) },
+        ScalarKey { at_ns: NS_PER_S, value: 10.0, ease: KeyEase.continuous_bezier(3.0, 40.0, 60.0) },
+    ])
+    let t = ExprTime.at(0).loop_in(LoopMode.Continue, 0).loop_out(LoopMode.Continue, 1)
+    let early = tr.value_at_time(t.offset_ns(-500_000_000))
+    let late = tr.value_at_time(t.offset_ns(1_500_000_000))
+    assert early.x == 3.5 && early.v == -7.0 && late.x == 11.5 && late.v == 3.0
+    let exact = tr.value_at_time(t.offset_ns(123_456_789))
+    assert exact.x == tr.at(123_456_789) && exact.v == tr.pose(123_456_789).v
+    let held = tr.value_at_time(t.offset_ns(1_599_999_999).posterize_time(2, 1))
+    assert held.x == late.x && held.v == 0.0
+}
+
+test "anim: spatial expressions follow curved tangents and the solved roving intervals" {
+    let z = ui.canvas.Pt.new(0.0, 0.0)
+    let up = ui.canvas.Pt.new(0.0, 4000.0)
+    let a = PointKey { at_ns: 0, value: z, spatial: SpatialTangents.Bezier { incoming: z, outgoing: up } }
+    let b = PointKey {
+        at_ns: NS_PER_S, value: ui.canvas.Pt.new(4000.0, 0.0),
+        spatial: SpatialTangents.Bezier { incoming: up, outgoing: z },
+    }
+    let arch = PointTrack.compile([a, b])
+    let t = ExprTime.at(ms(1500)).loop_out(LoopMode.Continue, 0)
+    let post = arch.value_at_time(t)
+    assert post.position == ui.canvas.Pt.new(4000.0, -4000.0) && post.velocity == ui.canvas.Pt.new(0.0, -8000.0)
+    let pre = t.offset_ns(-2_000_000_000).loop_in(LoopMode.Continue, 0)
+    assert arch.value_at_time(pre).position == ui.canvas.Pt.new(0.0, -4000.0)
+    let c = PointKey { at_ns: ms(1500), value: ui.canvas.Pt.new(4000.0, 4000.0) }
+    let tr = PointTrack.compile_roving([a, PointKey { at_ns: 0, ..b }, c], [false, true, false])?
+    let back = tr.value_at_time(pre.loop_in(LoopMode.Offset, 1))
+    assert back.position == ui.canvas.Pt.new(-2000.0, 3000.0) && back.velocity == ui.canvas.Pt.new(8000.0, 0.0)
+    let ahead = tr.value_at_time(t.offset_ns(250_000_000).loop_out(LoopMode.Offset, 1))
+    assert ahead.position == ui.canvas.Pt.new(4000.0, 6000.0) && ahead.velocity == ui.canvas.Pt.new(0.0, 8000.0)
+    let reverse = ExprTime.at(ms(2000)).loop_out(LoopMode.PingPong, 0)
+    let corner = tr.value_at_time(reverse)
+    assert corner.position == b.value && corner.velocity == ui.canvas.Pt.new(0.0, 8000.0)
+    let mid = tr.value_at_time(reverse.offset_ns(500_000_000))
+    assert mid.position == ui.canvas.Pt.new(2000.0, 3000.0) && mid.velocity == ui.canvas.Pt.new(-8000.0, 0.0)
+    let stepped = tr.value_at_time(reverse.offset_ns(999_999_999).posterize_time(2, 1))
+    assert stepped.position == mid.position && stepped.velocity == z
+    let next = tr.value_at_time(reverse.loop_out(LoopMode.Cycle, 1))
+    assert next.position == b.value && next.velocity == ui.canvas.Pt.new(0.0, 8000.0)
+}
+
+test "anim: reversed cusp takes the direction leaving the turn" {
+    let z = ui.canvas.Pt.new(0.0, 0.0)
+    let right = ui.canvas.Pt.new(4.0, 0.0)
+    let path = PointTrack.compile([
+        PointKey { at_ns: 0, value: z, spatial: SpatialTangents.Bezier { incoming: z, outgoing: right } },
+        PointKey { at_ns: NS_PER_S, value: z, spatial: SpatialTangents.Bezier { incoming: right, outgoing: z } },
+    ])
+    let p = path.value_at_time(ExprTime.at(ms(1500)).loop_out(LoopMode.PingPong, 0))
+    assert p.position.x == 3.0 && p.velocity.x == -6.0
+}
+
+test "anim: holds retain exact jump values, zero slopes and offset displacement" {
+    let tr = ScalarTrack.compile([
+        ScalarKey { at_ns: 0, value: 5.0, ease: KeyEase.Hold },
+        ScalarKey { at_ns: 10, value: 9.0 },
+        ScalarKey { at_ns: 20, value: 11.0 },
+    ])
+    let ping = ExprTime.at(30).loop_out(LoopMode.PingPong, 0)
+    assert tr.value_at_time(ping).x == 9.0 && tr.value_at_time(ping).v == 0.0
+    assert tr.value_at_time(ping.offset_ns(1)).x == 5.0
+    let before = tr.value_at_time(ExprTime.at(0).offset_ns(-1).loop_in(LoopMode.Continue, 0))
+    assert before.x == 5.0 && before.v == 0.0
+    let z = ui.canvas.Pt.new(0.0, 0.0)
+    let end = ui.canvas.Pt.new(3.0, -4.0)
+    let path = PointTrack.compile([
+        PointKey { at_ns: 0, value: z, ease: KeyEase.Hold },
+        PointKey { at_ns: 10, value: end },
+    ])
+    let turn = path.value_at_time(ping)
+    assert turn.position == end && turn.velocity == z && path.value_at_time(ping.offset_ns(1)).position == z
+    assert path.value_at_time(ping.loop_out(LoopMode.Continue, 0)).position == end
+    assert path.value_at_time(ping.loop_out(LoopMode.Offset, 0)).position == ui.canvas.Pt.new(9.0, -12.0)
+}
+
+test "anim: all loop modes rest on empty, single and duplicate-only tracks" {
+    let empty_s: Vec<ScalarKey> = []
+    let empty_p: Vec<PointKey> = []
+    let s = ScalarTrack.compile(empty_s)
+    let p = PointTrack.compile(empty_p)
+    let z = ui.canvas.Pt.new(0.0, 0.0)
+    let pos = ui.canvas.Pt.new(12.0, -3.0)
+    let single = PointTrack.compile([PointKey { at_ns: 5, value: pos }])
+    let collapsed = ScalarTrack.compile([ScalarKey { at_ns: 5, value: 2.0 }, ScalarKey { at_ns: 5, value: 4.0 }])
+    let modes: [LoopMode; 4] = [LoopMode.Cycle, LoopMode.PingPong, LoopMode.Offset, LoopMode.Continue]
+    for mode in modes {
+        let early = ExprTime.at(0).loop_in(mode, 1)
+        let late = ExprTime.at(std.u64.MAX).loop_out(mode, 1)
+        assert s.value_at_time(early).x == 0.0 && p.value_at_time(late).position == z
+        assert single.value_at_time(early).position == pos && single.value_at_time(late).velocity == z
+        assert collapsed.value_at_time(late).x == 4.0 && collapsed.value_at_time(early).v == 0.0
+    }
+}
+
+test "anim: posterize hits floor-rounded broadcast boundaries through 24 hours and u64.MAX" {
+    let nums: [u32; 5] = [120, 24_000, 60_000, 24_000, std.u32.MAX]
+    let dens: [u32; 5] = [1, 1001, 1001, 1001, std.u32.MAX - 1]
+    let stamps: [u64; 5] = [frame_to_ns(29, Fps(120u32)), 709_041_666, 86_399_997_016_666,
+                            18_446_744_073_674_583_333, 18_446_744_073_705_032_702]
+    for i in 0..5 {
+        let at = stamps[i]
+        let tr = ScalarTrack.compile([
+            ScalarKey { at_ns: at - 1, value: -1.0 },
+            ScalarKey { at_ns: at, value: 1.0 },
+            ScalarKey { at_ns: at + 1, value: 3.0 },
+        ])
+        let before = tr.value_at_time(ExprTime.at(at - 1).posterize_time(nums[i], dens[i]))
+        let on = tr.value_at_time(ExprTime.at(at).posterize_time(nums[i], dens[i]))
+        let later = if i >= 3 { std.u64.MAX } else { at + 1 }
+        let held = tr.value_at_time(ExprTime.at(later).posterize_time(nums[i], dens[i]))
+        assert before.x == -1.0 && on.x == 1.0 && held.x == 1.0 && on.v == 0.0 && held.v == 0.0
+    }
+}
+
+test "anim: signed posterization floors before zero and composes shifts in call order" {
+    let tr = ScalarTrack.compile([
+        ScalarKey { at_ns: 0, value: 0.0 },
+        ScalarKey { at_ns: 1, value: 1.0 },
+        ScalarKey { at_ns: 2, value: 2.0 },
+    ])
+    let a = ExprTime.at(0).offset_ns(-1)
+    let b = a.offset_ns(-41_708_333)
+    assert tr.value_at_time(a.posterize_time(24_000, 1001).offset_ns(41_708_335)).x == 1.0
+    assert tr.value_at_time(b.posterize_time(24_000, 1001).offset_ns(41_708_335)).x == 1.0
+    assert tr.value_at_time(b.offset_ns(-1).posterize_time(24_000, 1001).offset_ns(83_416_668)).x == 1.0
+    assert tr.value_at_time(a.offset_ns(41_708_335).posterize_time(24_000, 1001)).x == 2.0
+    assert tr.value_at_time(ExprTime.at(2).posterize_time(0, 1)).x == 0.0
+    assert tr.value_at_time(ExprTime.at(2).posterize_time(24, 0)).v == 0.0
+    assert tr.value_at_time(ExprTime.at(1).posterize_time(std.u32.MAX, 1)).x == 1.0
+}
+
+test "anim: loop parity and ns resolution survive 65-bit gaps, doubled periods and saturation" {
+    let max = std.u64.MAX
+    let near = ScalarTrack.compile([
+        ScalarKey { at_ns: max - 10, value: 0.0 },
+        ScalarKey { at_ns: max, value: 10.0 },
+    ])
+    let pre = ExprTime.at(0).offset_ns(std.i64.MIN).loop_in(LoopMode.PingPong, 0)
+    let even = near.value_at_time(pre)
+    let odd = near.value_at_time(pre.offset_ns(4))
+    assert even.x == 7.0 && even.v == 1.0e9 && odd.x == 9.0 && odd.v == -1.0e9
+    assert near.value_at_time(pre.offset_ns(4).loop_in(LoopMode.Cycle, 0)).x == 1.0
+    let wide = ScalarTrack.compile([
+        ScalarKey { at_ns: 0, value: 0.0 },
+        ScalarKey { at_ns: 5, value: 5.0 },
+        ScalarKey { at_ns: std.i64.MAX.to_u64() + 2, value: 6.0 },
+    ])
+    let end = ExprTime.at(max).loop_out(LoopMode.PingPong, 0)
+    assert wide.value_at_time(end).x == 3.0 && wide.value_at_time(end).v == -1.0e9
+    assert wide.value_at_time(end.offset_ns(1)).x == 3.0 && wide.value_at_time(end.offset_ns(1)).v == 0.0
+    let low = pre.offset_ns(std.i64.MIN).posterize_time(1, std.u32.MAX)
+    assert near.value_at_time(low).x == 0.0 && near.value_at_time(low).v == 0.0
+    let big = std.f32.from_bits(0x7f7f_ffffu32)
+    let huge = ScalarTrack.compile([ScalarKey { at_ns: 0, value: -big }, ScalarKey { at_ns: 1, value: big }])
+    assert huge.value_at_time(end.loop_out(LoopMode.Offset, 0)).x == big
+    assert huge.value_at_time(pre.loop_in(LoopMode.Continue, 0)).x == -big
+}

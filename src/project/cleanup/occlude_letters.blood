@@ -1,0 +1,648 @@
+/// Bounded, shaped ink ownership for the opt-in foreground planner.
+///
+/// Performs straight-line letter
+/// cluster probes, plane ownership passes, per-cluster and outer-fifth checks.
+namespace bloodshot
+
+priv const PROJ_OCL_MIN_EDGE: f64 = 0.60
+priv const PROJ_OCL_MIN_PIXELS: u64 = 48u64
+priv const PROJ_OCL_OPAQUE: u8 = 236u8
+priv const PROJ_OCL_ANCHOR: u8 = 166u8
+
+priv struct ProjOclErr {
+    message: str
+}
+
+priv struct ProjOclRegion {
+    where: PJson
+    offsets: Vec<u32>
+    mass: i64
+}
+
+priv struct ProjOclProtection {
+    target: PJson
+    info: PJson
+    frames: Vec<i64>
+    labels: Vec<str>
+    groups: Vec<Vec<u64>>
+    generator: PJson
+    source_outline: bool
+    min_keep: f64
+    regions: Vec<Vec<ProjOclRegion>>
+}
+
+@derive(Copy)
+priv struct ProjOclCluster {
+    at: i64
+    len: i64
+    space: bool
+    rtl: bool
+    left: f64
+    right: f64
+}
+
+priv struct ProjOclWorst {
+    kind: str
+    removed: f64
+    where: PJson
+}
+
+priv fn proj_ocl_err(message: str) -> ProjOclErr {
+    ProjOclErr { message: message.clone() }
+}
+
+priv fn proj_ocl_blank() -> ProjOclProtection {
+    ProjOclProtection {
+        target: PJson.Null,
+        info: PJson.Obj([]),
+        frames: [],
+        labels: [],
+        groups: [],
+        generator: PJson.Null,
+        source_outline: false,
+        min_keep: 0.72,
+        regions: [],
+    }
+}
+
+/// `InkProbe(self.generator, group)`: a generator copy carrying the probe's cluster list.
+priv fn proj_ocl_probe(generator: PJson, group: [u64]) -> PJson {
+    let items: Vec<PJson> = Vec.with_capacity<PJson>(group.len())
+    for i in 0..group.len() {
+        items.push(PJson.Int(group[i].to_i64()))
+    }
+    pjson_with_field(pjson_clone(generator), "__ink_clusters", PJson.Arr(move items))
+}
+
+priv fn proj_ocl_is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn proj_ocl_values_min(v: PJson) -> f64 {
+    if v is .Arr(items) {
+        let have = false
+        let best: f64 = 0.0
+        for i in 0..items.len() {
+            let item = items[i]
+            let kv = if pjson_is_obj(item) { pjson_get(item, "value") ?? PJson.Null } else { pjson_clone(item) }
+            let x = pjson_as_f64(kv) ?? 0.0
+            if !have || x < best { best = x; have = true }
+        }
+        if have { best } else { 0.0 }
+    } else {
+        pjson_as_f64(v) ?? 0.0
+    }
+}
+
+priv fn proj_ocl_values_any(v: PJson) -> bool {
+    if v is .Arr(items) {
+        for i in 0..items.len() {
+            let item = items[i]
+            let kv = if pjson_is_obj(item) { pjson_get(item, "value") ?? PJson.Null } else { pjson_clone(item) }
+            if pjson_truthy(kv) { return true }
+        }
+        false
+    } else {
+        pjson_truthy(v)
+    }
+}
+
+priv fn proj_ocl_planes(clusters: [ProjOclCluster], gaps: (f64, f64), clearance: f64)
+    -> Vec<Vec<u64>> fails { ProjOclErr } {
+    let n = clusters.len()
+    let l0 = Vec.filled<f64>(n, 0.0)
+    let r0 = Vec.filled<f64>(n, 0.0)
+    let l1 = Vec.filled<f64>(n, 0.0)
+    let r1 = Vec.filled<f64>(n, 0.0)
+    let order: Vec<u64> = []
+    let step: i64 = 0
+    for i in 0..n {
+        if !clusters[i].space {
+            let st = step.to_f64()
+            l0[i] = clusters[i].left + st * gaps.0
+            r0[i] = clusters[i].right + st * gaps.0
+            l1[i] = clusters[i].left + st * gaps.1
+            r1[i] = clusters[i].right + st * gaps.1
+            order.push(i)
+        }
+        step += if clusters[i].rtl { -1i64 } else { 1i64 }
+    }
+    let groups: Vec<Vec<u64>> = []
+    for oi in 0..order.len() {
+        let i = order[oi]
+        let placed = for gi in 0..groups.len() {
+            let ok = for gj in 0..groups[gi].len() {
+                let j = groups[gi][gj]
+                let ib = r0[i] + clearance <= l0[j] && r1[i] + clearance <= l1[j]
+                let jb = r0[j] + clearance <= l0[i] && r1[j] + clearance <= l1[i]
+                if !(ib || jb) { break false }
+            } else { true }
+            if ok {
+                groups[gi].push(i)
+                break true
+            }
+        } else { false }
+        if !placed {
+            if groups.len() == 4u64 {
+                fail proj_ocl_err("overlapping ink needs more than 4 ownership passes")
+            }
+            let g: Vec<u64> = []
+            g.push(i)
+            groups.push(move g)
+        }
+    }
+    if groups.len() == 0u64 { fail proj_ocl_err("no non-space clusters") }
+    groups
+}
+
+/// Validate opt-in ink protection for one target and prepare its ownership passes.
+priv fn proj_ocl_protection(target: PJson, source: PJson, doc_w: i64, doc_h: i64,
+    frames: [i64], sample_w: i64, min_keep: f64, mut report: PJson)
+    -> ProjOclProtection needs { Host, TextHost } fails { ProjOclErr, ProjError } {
+    let info_entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut info_entries, "min_keep", PJson.Float(min_keep))
+    pjson_obj_push(mut info_entries, "min_edge_keep", PJson.Float(PROJ_OCL_MIN_EDGE))
+    let info0 = PJson.Obj(move info_entries)
+    report = pjson_with_field(report, "letters", pjson_clone(info0))
+
+    let label = pjson_get(source, "generator") ?? PJson.Null
+    let label_text = pjson_get_str(label, "text") ?? ""
+    let anim_ok = true
+    if pjson_get(label, "animator") is .Some(av) {
+        if !(av is .Null) {
+            let exp_e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut exp_e, "opacity", PJson.Int(1))
+            let expected = PJson.Obj(move exp_e)
+            if !pjson_eq_py(av, expected) { anim_ok = false }
+        }
+    }
+    if label_text.contains("\n") || pjson_has(label, "text_path") || !anim_ok {
+        fail proj_ocl_err("need one straight text line with optional tracking, no posed glyphs or path")
+    }
+    let pose = pjson_get(target, "transform") ?? PJson.Obj([])
+    let sx = proj_ocl_values_min(pjson_get(pose, "scale_x") ?? PJson.Int(1))
+    let sy = proj_ocl_values_min(pjson_get(pose, "scale_y") ?? PJson.Int(1))
+    let rot = pjson_get(pose, "rotation") ?? PJson.Int(0)
+    if sx <= 0.0 || sy <= 0.0 || proj_ocl_values_any(rot) {
+        fail proj_ocl_err("need upright lettering with positive scale")
+    }
+    let effects: Vec<PJson> = []
+    if pjson_get(target, "effects") is .Some(ev) {
+        if ev is .Arr(fx_list) {
+            for i in 0..fx_list.len() {
+                let fx = fx_list[i]
+                let ft = pjson_get_str(fx, "type") ?? ""
+                if ft == "turbulent_displace" {
+                    effects.push(pjson_clone(fx))
+                } else {
+                    let shadow = pjson_truthy(pjson_get(fx, "shadow_only") ?? PJson.Null)
+                    let allowed = ft == "drop_shadow" || ft == "glow" || ft == "film_grain"
+                        || ft == "grade" || ft == "invert" || ft == "lut"
+                    if shadow || !allowed {
+                        fail proj_ocl_err("cannot isolate structural ink with $ft")
+                    }
+                }
+            }
+        }
+    }
+    let filtered = pjson_with_field(pjson_clone(target), "effects", PJson.Arr(move effects))
+    let rect_v = pjson_get(target, "rect")
+        ?? PJson.Arr([PJson.Int(0), PJson.Int(0), PJson.Int(doc_w), PJson.Int(doc_h)])
+    let (ink_v, gaps, vector) = proj_typx_cluster_ink(pjson_clone(source), pjson_clone(rect_v))?
+    let clusters: Vec<ProjOclCluster> = []
+    if ink_v is .Arr(ink_items) {
+        for i in 0..ink_items.len() {
+            let item = ink_items[i]
+            clusters.push(ProjOclCluster {
+                at: pjson_get_i64(item, "at") ?? 0,
+                len: pjson_get_i64(item, "len") ?? 0,
+                space: pjson_get_bool(item, "space", false),
+                rtl: pjson_get_bool(item, "rtl", false),
+                left: pjson_as_f64(pjson_get(item, "left") ?? PJson.Float(0.0)) ?? 0.0,
+                right: pjson_as_f64(pjson_get(item, "right") ?? PJson.Float(0.0)) ?? 0.0,
+            })
+        }
+    }
+    if !pjson_has(source, "font") && !proj_ocl_is_ascii(label_text) {
+        let mono = (pjson_get_str(label, "font") ?? "system") == "mono"
+        let size = pjson_as_f64(pjson_get(label, "size") ?? PJson.Int(64)) ?? 64.0
+        let code = proj_os_font_check_fallback(mono, size, label_text)
+        if code == 1i32 { fail proj_ocl_err("missing glyph (LastResort)") }
+        if code == 2i32 { fail proj_ocl_err("missing glyph (glyph 0)") }
+        if code < 0i32 { fail proj_ocl_err("missing glyph (font fallback unavailable)") }
+    }
+    let labels: Vec<str> = []
+    let joined = std.bytes.Bytes.new()
+    let text_len = label_text.len().to_i64()
+    for i in 0..clusters.len() {
+        let at = clusters[i].at
+        let end_i = at + clusters[i].len
+        let part = if at >= 0 && end_i >= at && end_i <= text_len {
+            label_text[at.to_u64()..end_i.to_u64()].clone()
+        } else { "" }
+        joined.push_str(part)
+        labels.push(part)
+    }
+    if (joined.to_str() ?? "") != label_text {
+        fail proj_ocl_err("incomplete shaped cluster mapping")
+    }
+    let info = pjson_clone(info0)
+    info = pjson_with_field(info, "source",
+        PJson.Str(if vector { "outline" } else { "atlas" }))
+    info = pjson_with_field(info, "clusters", PJson.Int(clusters.len().to_i64()))
+    report = pjson_with_field(report, "letters", pjson_clone(info))
+    let scale = sample_w.to_f64() / doc_w.to_f64()
+    if !(scale * sx != 0.0) {
+        fail proj_ocl_err("lettering is too narrow at analysis resolution")
+    }
+    let clear0 = 3.0 / (scale * sx)
+    let clearance = if clear0 > 3.0 { clear0 } else { 3.0 }
+    let groups = proj_ocl_planes(clusters.view_of(), gaps, clearance)?
+    if !vector && groups.len() != 1u64 {
+        fail proj_ocl_err("cannot separate overlapping plain atlas glyphs")
+    }
+    info = pjson_with_field(info, "passes", PJson.Int(groups.len().to_i64()))
+    report = pjson_with_field(report, "letters", pjson_clone(info))
+    let generator = pjson_without_field(pjson_clone(label), "animator")
+    let frames_v: Vec<i64> = Vec.with_capacity<i64>(frames.len())
+    for i in 0..frames.len() { frames_v.push(frames[i]) }
+    ProjOclProtection {
+        target: filtered,
+        info: info,
+        frames: frames_v,
+        labels: labels,
+        groups: groups,
+        generator: generator,
+        source_outline: vector,
+        min_keep: min_keep,
+        regions: [],
+    }
+}
+
+priv fn proj_ocl_level(v: u8) -> u8 {
+    let vv = v.to_u32()
+    let q = (vv + 42u32) / 85u32
+    let target = q * 85u32
+    let diff = if vv >= target { vv - target } else { target - vv }
+    if diff <= 26u32 { q.to_u8() } else { 64u8 }
+}
+
+priv fn proj_ocl_owner(raw: [u8], pixel: u32, palette: [Option<u64>]) -> Option<u64> {
+    let p = pixel.to_u64() * 4u64
+    if raw[p + 3u64] < PROJ_OCL_ANCHOR { return .None }
+    let code = (proj_ocl_level(raw[p]).to_u32() << 4u32)
+        | (proj_ocl_level(raw[p + 1u64]).to_u32() << 2u32)
+        | proj_ocl_level(raw[p + 2u64]).to_u32()
+    if code >= 64u32 { return .None }
+    let o = palette[code.to_u64()]
+    if o is .Some(owner) { return .Some(owner) }
+    .None
+}
+
+priv fn proj_ocl_nearby(raw: [u8], pixel: u32, palette: [Option<u64>], width: i64)
+    -> u64 fails { ProjOclErr } {
+    for rad in 1..4u64 {
+        let r = rad.to_i64()
+        let owners: Vec<u64> = []
+        let dy = -r
+        while dy <= r {
+            let dx = -r
+            while dx <= r {
+                let np = pixel.to_i64() + dy * width + dx
+                if np >= 0 {
+                    let idx = np.to_u64()
+                    if idx * 4u64 + 4u64 <= raw.len() {
+                        if proj_ocl_owner(raw, idx.to_u32(), palette) is .Some(o) {
+                            if !owners.contains(o) { owners.push(o) }
+                        }
+                    }
+                }
+                dx += 1i64
+            }
+            dy += 1i64
+        }
+        if owners.len() == 1u64 { return owners[0] }
+        if owners.len() > 1u64 { break }
+    }
+    fail proj_ocl_err("ambiguous or unassigned opaque letter ink")
+}
+
+priv fn proj_ocl_clone_u32(items: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(items.len())
+    for i in 0..items.len() { out.push(items[i]) }
+    out
+}
+
+priv fn proj_ocl_edge_region(side: [u32], name: str, where_v: PJson,
+    indices: [u32], alpha: [u8], mass: i64) -> Option<ProjOclRegion> {
+    if side.len() < PROJ_OCL_MIN_PIXELS { return .None }
+    let ink: i64 = 0
+    for i in 0..side.len() {
+        let idx = indices[side[i].to_u64()].to_u64()
+        ink += alpha[idx].to_i64()
+    }
+    if ink * 100i64 < 6i64 * mass { return .None }
+    let w = pjson_with_field(pjson_clone(where_v), "side", PJson.Str(name.clone()))
+    .Some(ProjOclRegion { where: w, offsets: proj_ocl_clone_u32(side), mass: ink })
+}
+
+/// `_regions`: pack one group's ink offsets into the per-pixel loss vector.
+priv fn proj_ocl_regions(width: i64, alpha: [u8], indices: [u32], raw: [u8],
+    group: [u64], labels: [str], frame: i64, has_cov: bool, mut coverage: Vec<u8>,
+    mut out: Vec<ProjOclRegion>) fails { ProjOclErr } {
+    let palette: Vec<Option<u64>> = Vec.filled<Option<u64>>(64u64, .None)
+    let oidx: Vec<u64> = []
+    let obody: Vec<Vec<u32>> = []
+    for gi in 0..group.len() {
+        let ci = group[gi]
+        let slot: Option<u64> = .Some(ci)
+        palette[((ci * 29u64 + 7u64) % 64u64)] = slot
+        oidx.push(ci)
+        let body: Vec<u32> = []
+        obody.push(move body)
+    }
+    for k in 0..indices.len() {
+        let pixel = indices[k]
+        if has_cov {
+            let a = raw[pixel.to_u64() * 4u64 + 3u64]
+            let summed = coverage[k].to_u32() + a.to_u32()
+            coverage[k] = if summed > 255u32 { 255u8 } else { summed.to_u8() }
+            if a < PROJ_OCL_OPAQUE { continue }
+        }
+        let owner = proj_ocl_owner(raw, pixel, palette.view_of())
+        let ci = match owner {
+            .Some(o) => o,
+            .None => proj_ocl_nearby(raw, pixel, palette.view_of(), width)?
+        }
+        let oi: Option<u64> = .None
+        for j in 0..oidx.len() {
+            if oidx[j] == ci { oi = .Some(j); break }
+        }
+        let .Some(pos) = oi else { fail proj_ocl_err("unknown ink owner") }
+        obody[pos].push(k.to_u32())
+    }
+    for oi in 0..oidx.len() {
+        let ci = oidx[oi]
+        let body = obody[oi].view_of()
+        if body.len() < PROJ_OCL_MIN_PIXELS {
+            fail proj_ocl_err("too little opaque ink for cluster $ci (${proj_ops_py_repr(labels[ci].clone())})")
+        }
+        let xs: Vec<i64> = Vec.with_capacity<i64>(body.len())
+        let min_x: i64 = 0
+        let max_x: i64 = 0
+        let first = true
+        for bi in 0..body.len() {
+            let idx = indices[body[bi].to_u64()].to_u64()
+            let u = (idx % width.to_u64()).to_i64()
+            xs.push(u)
+            if first || u < min_x { min_x = u }
+            if first || u > max_x { max_x = u }
+            first = false
+        }
+        let x = min_x
+        let r = max_x + 1i64
+        let y = (indices[body[0].to_u64()].to_u64() / width.to_u64()).to_i64()
+        let b = (indices[body[body.len() - 1u64].to_u64()].to_u64() / width.to_u64()).to_i64() + 1i64
+        let dx = (r - x).to_f64() / 5.0
+        let dy = (b - y).to_f64() / 5.0
+        let top: Vec<u32> = []
+        let bottom: Vec<u32> = []
+        let left: Vec<u32> = []
+        let right: Vec<u32> = []
+        for bi in 0..body.len() {
+            let k = body[bi]
+            let idx = indices[k.to_u64()].to_u64()
+            let u = xs[bi]
+            let v = (idx / width.to_u64()).to_i64()
+            if v.to_f64() + 0.5 <= y.to_f64() + dy { top.push(k) }
+            if v.to_f64() + 0.5 >= b.to_f64() - dy { bottom.push(k) }
+            if u.to_f64() + 0.5 <= x.to_f64() + dx { left.push(k) }
+            if u.to_f64() + 0.5 >= r.to_f64() - dx { right.push(k) }
+        }
+        let mass: i64 = 0
+        for bi in 0..body.len() {
+            let idx = indices[body[bi].to_u64()].to_u64()
+            mass += alpha[idx].to_i64()
+        }
+        let we: Vec<PJsonEntry> = []
+        pjson_obj_push(mut we, "index", PJson.Int(ci.to_i64()))
+        pjson_obj_push(mut we, "text", PJson.Str(labels[ci].clone()))
+        pjson_obj_push(mut we, "frame", PJson.Int(frame))
+        let where_v = PJson.Obj(move we)
+        out.push(ProjOclRegion { where: pjson_clone(where_v), offsets: proj_ocl_clone_u32(body), mass: mass })
+        if proj_ocl_edge_region(top.view_of(), "top", pjson_clone(where_v), indices, alpha, mass) is .Some(reg) { out.push(reg) }
+        if proj_ocl_edge_region(bottom.view_of(), "bottom", pjson_clone(where_v), indices, alpha, mass) is .Some(reg) { out.push(reg) }
+        if proj_ocl_edge_region(left.view_of(), "left", pjson_clone(where_v), indices, alpha, mass) is .Some(reg) { out.push(reg) }
+        if proj_ocl_edge_region(right.view_of(), "right", pjson_clone(where_v), indices, alpha, mass) is .Some(reg) { out.push(reg) }
+    }
+}
+
+priv fn proj_ocl_entries_clone(entries: [PJsonEntry]) -> Vec<PJsonEntry> {
+    let out = Vec.with_capacity<PJsonEntry>(entries.len())
+    for i in 0..entries.len() {
+        out.push(PJsonEntry { key: entries[i].key.clone(), value: pjson_clone(entries[i].value) })
+    }
+    out
+}
+
+/// `Protection.check`: floor each shaped cluster and significant outer fifth.
+priv fn proj_ocl_check(mut prot: ProjOclProtection, result: PJson, losses: [Vec<u8>], rendered: bool) -> PJson {
+    let out = pjson_clone(result)
+    let worst: Vec<ProjOclWorst> = []
+    for s in 0..prot.regions.len() {
+        let loss = losses[s].view_of()
+        let rlist = prot.regions[s].view_of()
+        for ri in 0..rlist.len() {
+            let where_v = pjson_clone(rlist[ri].where)
+            let offsets = rlist[ri].offsets.view_of()
+            let mass = rlist[ri].mass
+            let total = if rendered { mass } else { 255i64 * offsets.len().to_i64() }
+            let sum: i64 = 0
+            for k in 0..offsets.len() { sum += loss[offsets[k].to_u64()].to_i64() }
+            let removed = sum.to_f64() / total.to_f64()
+            let kind = if pjson_has(where_v, "side") { "edge" } else { "cluster" }
+            let found: Option<u64> = .None
+            for wi in 0..worst.len() {
+                if worst[wi].kind == kind { found = .Some(wi); break }
+            }
+            if found is .Some(wi) {
+                if removed > worst[wi].removed {
+                    worst[wi].removed = removed
+                    worst[wi].where = pjson_clone(where_v)
+                }
+            } else {
+                worst.push(ProjOclWorst { kind: kind, removed: removed, where: pjson_clone(where_v) })
+            }
+        }
+    }
+    let summary_entries: Vec<PJsonEntry> = []
+    let failed_new: Vec<str> = []
+    for wi in 0..worst.len() {
+        let kind = worst[wi].kind.clone()
+        let removed = worst[wi].removed
+        let kept = proj_flw_round_nd(1.0 - removed, 5u8)
+        let entry = pjson_with_field(pjson_clone(worst[wi].where), "kept", PJson.Float(kept))
+        pjson_obj_push(mut summary_entries, kind, pjson_clone(entry))
+        let floor = if kind == "edge" { PROJ_OCL_MIN_EDGE } else { prot.min_keep }
+        if 1.0 - removed < floor { failed_new.push("${kind}_visibility") }
+    }
+    out = pjson_with_field(out, "letters", PJson.Obj(proj_ocl_entries_clone(summary_entries.view_of())))
+    if failed_new.len() > 0u64 {
+        let failed_items = pjson_arr_items(pjson_get(out, "failed") ?? PJson.Arr([]))
+        for i in 0..failed_new.len() { failed_items.push(PJson.Str(failed_new[i].clone())) }
+        out = pjson_with_field(out, "failed", PJson.Arr(move failed_items))
+        out = pjson_with_field(out, "viable", PJson.Bool(false))
+    }
+    if rendered {
+        prot.info = pjson_with_field(pjson_clone(prot.info), "stage", PJson.Str("confirmed"))
+        for i in 0..summary_entries.len() {
+            prot.info = pjson_with_field(pjson_clone(prot.info), summary_entries[i].key.clone(),
+                pjson_clone(summary_entries[i].value))
+        }
+    }
+    out
+}
+
+/// `_inputs`: validate the plate and editable title clip relationship.
+priv fn proj_occ_inputs(doc: PJson, media: [ProjMediaMetadata], plate: str, target: str)
+    -> (PJson, PJson) fails { ProjError } {
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Arr([]))
+    let producers: Vec<str> = []
+    for i in 0..clips.len() {
+        if pjson_get(clips[i], "matte") is .Some(mv) {
+            if pjson_truthy(mv) {
+                let mc = pjson_get_str(mv, "clip") ?? ""
+                if !producers.contains(mc.clone()) { producers.push(mc) }
+            }
+        }
+    }
+    let keys: [str; 2] = ["plate", "target"]
+    let names: [str; 2] = [plate.clone(), target.clone()]
+    for ni in 0..2u64 {
+        let key = keys[ni].clone()
+        let name = names[ni].clone()
+        proj_identifier_str(name, key)?
+        let clip_opt = proj_occ_find_clip(clips.view_of(), name)
+        let .Some(c) = clip_opt else {
+            fail proj_problem("invalid", key, "unknown clip ${proj_ops_py_repr(name)}")
+        }
+        let video_on = pjson_get_bool(c, "video", true)
+        let opacity_ok = proj_occ_num_eq_one(pjson_get(c, "opacity") ?? PJson.Int(1))
+        let blend_ok = (pjson_get_str(c, "blend") ?? "normal") == "normal"
+        proj_require(video_on && opacity_ok && blend_ok, key,
+            "expected enabled video at full clip opacity with normal blending")?
+        let parent_v = pjson_get(c, "parent") ?? PJson.Null
+        let pin_v = pjson_get(c, "pin") ?? PJson.Null
+        proj_require(!pjson_truthy(parent_v) && !pjson_truthy(pin_v), key,
+            "parented or pinned clips are not supported")?
+        let matte_v = pjson_get(c, "matte") ?? PJson.Null
+        let mv_v = pjson_get(c, "matte_visible") ?? PJson.Null
+        let in_prod = producers.contains(name.clone())
+        proj_require(!in_prod && !pjson_truthy(matte_v) && !pjson_truthy(mv_v), key,
+            "unlink existing matte routes first")?
+    }
+    let .Some(p) = proj_occ_find_clip(clips.view_of(), plate) else {
+        fail proj_problem("invalid", "plate", "unknown clip ${proj_ops_py_repr(plate)}")
+    }
+    let .Some(t) = proj_occ_find_clip(clips.view_of(), target) else {
+        fail proj_problem("invalid", "target", "unknown clip ${proj_ops_py_repr(target)}")
+    }
+    let p_track = pjson_get_i64(p, "track") ?? 0
+    let t_track = pjson_get_i64(t, "track") ?? 0
+    proj_require(p_track < t_track, "target", "place the title above the plate")?
+    let t_at = pjson_get_i64(t, "at") ?? 0
+    let t_dur = pjson_get_i64(t, "duration") ?? 0
+    let p_at = pjson_get_i64(p, "at") ?? 0
+    let p_dur = pjson_get_i64(p, "duration") ?? 0
+    let start = t_at
+    let end = t_at + t_dur
+    proj_require(p_at <= start && end <= p_at + p_dur, "plate", "plate must cover the entire title")?
+    proj_require(!proj_uses_shutter(pjson_clone(doc)), "shutter", "sample a single exposure per frame")?
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(szv) = size_v else { fail proj_problem("invalid", "size", "expected [width,height]") }
+    let w = pjson_as_i64(szv[0]) ?? 0
+    let h = pjson_as_i64(szv[1]) ?? 0
+    proj_require(w * h <= 3840i64 * 2160i64, "size", "occlusion supports up to 3840 x 2160 pixels")?
+    let src_id = pjson_get_str(p, "src") ?? ""
+    let src = proj_occ_media_json(media, src_id)
+    let src_video = pjson_truthy(pjson_get(src, "video") ?? PJson.Null)
+    let has_path = pjson_has(src, "path")
+    let src_still = pjson_truthy(pjson_get(src, "still") ?? PJson.Null)
+    let src_alpha = pjson_truthy(pjson_get(src, "alpha_capable") ?? PJson.Null)
+    proj_require(src_video && has_path && !src_still && !src_alpha, "plate", "expected opaque movie footage")?
+    let src_w = pjson_get_i64(src, "width") ?? 0
+    let src_h = pjson_get_i64(src, "height") ?? 0
+    let rot = pjson_get_i64(src, "rotation") ?? 0
+    let (sw, sh) = proj_display_size(src_w, src_h, rot)
+    let default_rect = PJson.Arr([PJson.Int(0), PJson.Int(0), PJson.Int(w), PJson.Int(h)])
+    let rect_v = pjson_get(p, "rect") ?? default_rect
+    let rect_ok = pjson_eq_py(rect_v, PJson.Arr([PJson.Int(0), PJson.Int(0), PJson.Int(w), PJson.Int(h)]))
+    let transform_v = pjson_get(p, "transform") ?? PJson.Null
+    let aspect_ok = (rot % 90i64 == 0i64) && sw * h == sh * w
+    let shape_ok = aspect_ok && !pjson_truthy(transform_v) && rect_ok
+        && !pjson_has(p, "fit") && !pjson_has(p, "fit_align")
+    proj_require(shape_ok, "plate",
+        "use a full-canvas plate with matching upright aspect and no transform or fit")?
+    if pjson_has(p, "ramp") {
+        let audio_false = match pjson_get(p, "audio") {
+            .Some(v) => v is .Bool(b) && !b
+            .None => false
+        }
+        let ramp_v = pjson_get(p, "ramp") ?? PJson.Null
+        proj_require(audio_false && !pjson_has(ramp_v, "sound"), "plate",
+            "expected a silent video speed ramp")?
+        let fades = (pjson_get_i64(p, "fade_in") ?? 0) + (pjson_get_i64(p, "fade_out") ?? 0)
+        proj_require(fades <= t_dur, "plate",
+            "inherited audio fades would exceed the trimmed matte duration")?
+    }
+    if pjson_get(p, "effects") is .Some(ev) {
+        if ev is .Arr(fx_list) {
+            for i in 0..fx_list.len() {
+                let ft = pjson_get_str(fx_list[i], "type") ?? ""
+                let ok = ft == "grade" || ft == "lut" || ft == "invert" || ft == "glow"
+                    || ft == "frame" || ft == "blur" || ft == "directional_blur"
+                proj_require(ok, "plate.effects", "unsupported plate effect: $ft")?
+            }
+        }
+    }
+    let t_src_id = pjson_get_str(t, "src") ?? ""
+    let t_src = proj_occ_media_json(media, t_src_id)
+    let gen_v = pjson_get(t_src, "generator") ?? PJson.Null
+    let gen_type = pjson_get_str(gen_v, "type") ?? ""
+    proj_require(gen_type == "text", "target", "expected an editable text clip")?
+    if pjson_get(t, "effects") is .Some(tev) {
+        if tev is .Arr(tfx) {
+            for i in 0..tfx.len() {
+                let typ = pjson_get_str(tfx[i], "type") ?? ""
+                let is_key = typ == "mask" || typ == "luma_key" || typ == "chroma_key"
+                proj_require(!is_key, "target.effects", "remove the existing wipe or key before planning")?
+            }
+        }
+    }
+    for i in 0..clips.len() {
+        let c = pjson_clone(clips[i])
+        let ct = pjson_get_i64(c, "track") ?? 0
+        let c_at = pjson_get_i64(c, "at") ?? 0
+        let c_dur = pjson_get_i64(c, "duration") ?? 0
+        if p_track < ct && ct < t_track && c_at < end && c_at + c_dur > start {
+            let video_on = pjson_get_bool(c, "video", true)
+            let c_src = pjson_get_str(c, "src") ?? ""
+            let cv_video = match proj_media_index(media, c_src) {
+                .Some(mi) => media[mi].video
+                .None => false
+            }
+            let op_on = pjson_truthy(pjson_get(c, "opacity") ?? PJson.Int(1))
+            let cid = pjson_get_str(c, "id") ?? ""
+            let is_prod = producers.contains(cid.clone())
+            let mv_on = pjson_truthy(pjson_get(c, "matte_visible") ?? PJson.Null)
+            if video_on && cv_video && op_on && (!is_prod || mv_on) {
+                fail proj_problem("invalid", "target",
+                    "intervening video layer ${proj_ops_py_repr(cid)} covers the plate")
+            }
+        }
+    }
+    (p, t)
+}

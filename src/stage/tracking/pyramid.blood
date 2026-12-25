@@ -1,0 +1,425 @@
+/// CPU tracking uses tightly packed 8-bit greyscale frames. Integer coordinates are pixel
+/// centres; x increases right, y down. A GaussianPyramid owns its base frame. Refill level
+/// zero and call rebuild() to reuse all its storage, including the separable filter scratch.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub enum TrackError {
+    InvalidImage
+    InvalidOptions
+    InvalidMatch
+    TooFewMatches
+    Degenerate
+}
+
+@derive(Copy)
+pub struct TrackPoint { pub x: f64, pub y: f64 }
+@derive(Copy)
+pub struct TrackMatch { pub src: TrackPoint, pub dst: TrackPoint }
+
+pub struct GrayImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// Bound dimensions before multiplying or allocating. Allows landscape and portrait 8K.
+pub fn GrayImage.valid(g: GrayImage) -> bool {
+    g.width > 0 && g.width <= 8192 && g.height > 0 && g.height <= 8192
+        && g.pixels.len() == g.width * g.height
+}
+
+pub struct GaussianPyramid {
+    pub levels: Vec<GrayImage>
+    priv scratch: Vec<u16>
+}
+
+/// `depth` includes the original image. Stop at 1x1, even for larger requests.
+pub fn GaussianPyramid.new(move base: GrayImage, depth: u64) -> GaussianPyramid fails { TrackError } {
+    if !base.valid() { fail TrackError.InvalidImage }
+    if depth == 0 { fail TrackError.InvalidOptions }
+    let w = base.width
+    let h = base.height
+    let n = if depth > 1 { ((w + 1) / 2) * 5 } else { 0u64 }
+    let levels: Vec<GrayImage> = []
+    levels.push(move base)
+    while levels.len() < depth && (w > 1 || h > 1) {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        levels.push(GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) })
+    }
+    let pyramid = GaussianPyramid { levels: move levels, scratch: Vec.filled(n, 0u16) }
+    pyramid.rebuild()?
+    pyramid
+}
+
+pub fn GaussianPyramid.valid(p: GaussianPyramid) -> bool {
+    if p.levels.len() == 0 || !p.levels[0].valid() { return false }
+    let w = p.levels[0].width
+    let h = p.levels[0].height
+    if p.levels.len() > 1 && p.scratch.len() < ((w + 1) / 2) * 5 { return false }
+    for i in 1..p.levels.len() {
+        if w == 1 && h == 1 { return false }
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        if p.levels[i].width != w || p.levels[i].height != h || !p.levels[i].valid() { return false }
+    }
+    true
+}
+
+/// Binomial [1 4 6 4 1] in both axes, replicated edges, one rounding after both
+/// passes. Samples at even coordinates so point positions halve exactly between levels.
+/// Uses a 5-row sliding ring buffer in `scratch` so horizontal sums stay L1-resident.
+@budget(max_heap_allocs: 0)
+pub fn GaussianPyramid.rebuild(mut p: GaussianPyramid) fails { TrackError } {
+    if !p.valid() { fail TrackError.InvalidImage }
+    for i in 1..p.levels.len() {
+        let w = p.levels[i - 1].width
+        let h = p.levels[i - 1].height
+        let dw = p.levels[i].width
+        let dh = p.levels[i].height
+        let computed: u64 = 0
+        for y in 0..dh {
+            let mid = 2 * y
+            let r_a = if mid >= 2 { mid - 2 } else { 0u64 }
+            let r_b = if mid > 0 { mid - 1 } else { 0u64 }
+            let r_d = if mid + 1 < h { mid + 1 } else { h - 1 }
+            let r_e = if mid + 2 < h { mid + 2 } else { h - 1 }
+            let need = r_e + 1
+            while computed < need {
+                let hspec = HorizRowSpec { w, dw, y: computed, slot: computed % 5 }
+                track_horiz_row(p.levels[i - 1].pixels.view_of(), hspec, mut p.scratch)
+                computed += 1
+            }
+            let vspec = VertRowSpec {
+                w: dw, a: (r_a % 5) * dw, b: (r_b % 5) * dw, c: (mid % 5) * dw,
+                d: (r_d % 5) * dw, e: (r_e % 5) * dw, dst_row: y * dw,
+            }
+            track_vert_row(p.scratch.view_of(), vspec, mut p.levels[i].pixels)
+        }
+    }
+}
+
+// The validated size bounds offsets; row sums are at most 4080 and the
+// final (rounded) sum at most 65408, so the u16 arithmetic cannot wrap.
+@inline @overflow(wrap)
+priv fn track_horiz_clamped(src: [u8], row: u64, end: u64, x: u64) -> u16 {
+    let a = if x >= row + 2 { x - 2 } else { row }
+    let b = if x > row { x - 1 } else { row }
+    let d = if x < end { x + 1 } else { end }
+    let e = if x + 2 < end { x + 2 } else { end }
+    src[a].to_u16() + src[e].to_u16() + 6 * src[x].to_u16() + 4 * (src[b].to_u16() + src[d].to_u16())
+}
+
+@derive(Copy)
+priv struct HorizRowSpec {
+    w: u64
+    dw: u64
+    y: u64
+    slot: u64
+}
+
+@derive(Copy)
+priv struct VertRowSpec {
+    w: u64
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+    e: u64
+    dst_row: u64
+}
+
+@overflow(wrap)
+priv fn track_horiz_row(src: [u8], spec: HorizRowSpec, mut scratch: Vec<u16>) {
+    let w = spec.w
+    let dw = spec.dw
+    let y = spec.y
+    let slot = spec.slot
+    let row = y * w
+    let end = row + w - 1
+    let dst = slot * dw
+    scratch[dst] = track_horiz_clamped(src, row, end, row)
+    if dw > 2 {
+        let last = dw - 1
+        let x = row + 2
+        for i in 1..last {
+            scratch[dst + i] = src[x - 2].to_u16() + src[x + 2].to_u16() + 6 * src[x].to_u16()
+                + 4 * (src[x - 1].to_u16() + src[x + 1].to_u16())
+            x += 2
+        }
+    }
+    if dw > 1 {
+        let last = dw - 1
+        scratch[dst + last] = track_horiz_clamped(src, row, end, row + 2 * last)
+    }
+}
+
+@overflow(wrap)
+priv fn track_vert_row(src: [u16], spec: VertRowSpec, mut dst: Vec<u8>) {
+    for x in 0..spec.w {
+        let sum = src[spec.a + x] + src[spec.e + x] + 6 * src[spec.c + x] + 4 * (src[spec.b + x] + src[spec.d + x])
+        dst[spec.dst_row + x] = ((sum + 128) >> 8).to_u8()
+    }
+}
+
+test "track: odd Gaussian levels keep phase, exact filter weights and constant edges" {
+    let image = GrayImage { width: 9, height: 7, pixels: Vec.filled(63, 0u8) }
+    image.pixels[2 * 9 + 4] = 255
+    let p = GaussianPyramid.new(move image, 99)?
+    assert p.levels.len() == 5
+    assert p.levels[1].width == 5 && p.levels[1].height == 4
+    assert p.levels[1].pixels[7] == 36
+    assert p.levels[1].pixels[6] == 6
+    assert p.levels[1].pixels[1] == 1
+    assert p.levels[1].pixels[0] == 0
+    for i in 0..63 { p.levels[0].pixels[i] = 255 }
+    p.rebuild()?
+    assert p.levels[4].pixels[0] == 255
+}
+
+test "track: malformed buffers fail before indexing and a single pixel stops the pyramid" {
+    let g = GrayImage { width: 1, height: 1, pixels: [87] }
+    let p = GaussianPyramid.new(move g, 5)?
+    assert p.levels.len() == 1 && p.levels[0].pixels[0] == 87
+    p.levels[0].pixels.clear()
+    assert (try p.rebuild()).is_err()
+    let bad = GrayImage { width: 18446744073709551615, height: 3, pixels: [] }
+    assert (try GaussianPyramid.new(move bad, 1)).is_err()
+}
+
+/// Smooth random lattices give the test camera a continuous textured plane at two
+/// spatial scales. Each frame samples that plane independently, without resampling
+/// the previous image or using the tracker's bilinear interpolation.
+priv fn track_test_lattice(grid: [f64], stride: u64, x: f64, y: f64) -> f64 {
+    let i = y.to_u64() * stride + x.to_u64()
+    let a = x - x.to_u64().to_f64()
+    let b = y - y.to_u64().to_f64()
+    let u = a * a * (3.0 - 2.0 * a)
+    let v = b * b * (3.0 - 2.0 * b)
+    let top = (1.0 - u) * grid[i] + u * grid[i + 1]
+    let bottom = (1.0 - u) * grid[i + stride] + u * grid[i + stride + 1]
+    (1.0 - v) * top + v * bottom
+}
+
+priv fn track_test_frame(w: u64, h: u64, t: TrackTransform, noise: f64, seed: u64) -> GrayImage {
+    let stride = w / 4 + 2
+    let lattice = std.rand.seeded(6147)
+    let grid: Vec<f64> = Vec.filled(stride * (h / 4 + 2), 0.0)
+    for g in mut grid { g = lattice.unit() }
+    let rng = std.rand.seeded(seed)
+    let pixels: Vec<u8> = Vec.filled(w * h, 0u8)
+    for row in 0..h {
+        for col in 0..w {
+            // Invert the two projection equations at this output pixel.
+            let u = col.to_f64()
+            let v = row.to_f64()
+            let a = t.a - t.p * u
+            let b = t.b - t.q * u
+            let c = t.c - t.p * v
+            let d = t.d - t.q * v
+            let det = a * d - b * c
+            let x = ((u - t.tx) * d - (v - t.ty) * b) / det
+            let y = ((v - t.ty) * a - (u - t.tx) * c) / det
+            if x >= 0.0 && y >= 0.0 && x < w.to_f64() && y < h.to_f64() {
+                let fine = track_test_lattice(grid.view_of(), stride, x / 4.0, y / 4.0)
+                let coarse = track_test_lattice(grid.view_of(), stride, x / 13.0, y / 13.0)
+                let value = 18.0 + 150.0 * fine + 70.0 * coarse + noise * (2.0 * rng.unit() - 1.0)
+                pixels[row * w + col] = (value + 0.5).to_u8()
+            }
+        }
+    }
+    GrayImage { width: w, height: h, pixels: move pixels }
+}
+
+priv fn track_test_distance(a: TrackPoint, b: TrackPoint) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn track_test_fit(model: TrackModel, t: TrackTransform) -> TrackFit fails { TrackError } {
+    let a = GaussianPyramid.new(track_test_frame(384, 256, TrackTransform {}, 5.0, 10), 4)?
+    let b = GaussianPyramid.new(track_test_frame(384, 256, t, 5.0, 11), 4)?
+    let detector = CornerDetector.new(a.levels[0])?
+    let points: [TrackPoint; 200] = [TrackPoint { x: 0.0, y: 0.0 }; 200]
+    let matches: Vec<TrackMatch> = Vec.with_capacity(100)
+    let allocs = std.perf.heap_allocs()
+    let count = detector.detect(a.levels[0], CornerOptions { spacing: 11 }, mut points)?
+    for i in 0..count {
+        if track_point(a, b, points[i], 0.5) is .Some(pair) {
+            matches.push(pair)
+            if matches.len() == 100 { break }
+        }
+    }
+    assert matches.len() == 100
+    // A coherent second motion competes with the intended transform on exactly 30%.
+    for i in 0..100 {
+        if i % 10 < 3 {
+            matches[i].dst.x += 37.0
+            matches[i].dst.y -= 19.0
+        }
+    }
+    let fit = estimate_motion(matches.view_of(), model, 0.65, 42)?
+    let again = estimate_motion(matches.view_of(), model, 0.65, 42)?
+    assert std.perf.heap_allocs() == allocs
+    assert fit.transform.tx == again.transform.tx && fit.transform.ty == again.transform.ty
+    assert fit.inliers == again.inliers && fit.rms_px == again.rms_px
+    assert fit.inliers >= 65 && fit.inliers <= 70
+    for i in 0..100 {
+        if i % 10 < 3 { assert !fit.is_inlier(matches[i]) }
+    }
+    fit
+}
+
+test "track: four-level KLT and RANSAC recover noisy fractional translation to 0.05 px with 30% outliers" {
+    let t = TrackTransform { tx: 13.375, ty: -7.625 }
+    let fit = track_test_fit(.Translation, t)?
+    let dx = fit.transform.tx - t.tx
+    let dy = fit.transform.ty - t.ty
+    assert std.f64.sqrt(dx * dx + dy * dy) < 0.05
+}
+
+test "track: noisy similarity with 30% outliers recovers angle to 0.001 rad and scale to 0.001" {
+    let angle: f64 = 0.042
+    let scale: f64 = 1.022
+    let a = scale * std.f64.cos(angle)
+    let c = scale * std.f64.sin(angle)
+    let t = TrackTransform { a, b: -c, c, d: a, tx: 194.4 - a * 192.0 + c * 128.0, ty: 125.2 - c * 192.0 - a * 128.0 }
+    let fit = track_test_fit(.Similarity, t)?
+    let got = fit.transform
+    assert (std.f64.atan2(got.c, got.a) - angle).abs() < 0.001
+    assert (std.f64.sqrt(got.a * got.a + got.c * got.c) - scale).abs() < 0.001
+    assert (got.tx - t.tx).abs() < 0.15 && (got.ty - t.ty).abs() < 0.15
+}
+
+test "track: noisy affine with 30% outliers recovers shear and anisotropic scale to 0.001" {
+    let t = TrackTransform { a: 1.015, b: 0.033, c: -0.016, d: 0.984, tx: -7.25, ty: 5.8 }
+    let fit = track_test_fit(.Affine, t)?
+    let got = fit.transform
+    assert (got.a - t.a).abs() < 0.001 && (got.b - t.b).abs() < 0.001
+    assert (got.c - t.c).abs() < 0.001 && (got.d - t.d).abs() < 0.001
+    assert (got.tx - t.tx).abs() < 0.15 && (got.ty - t.ty).abs() < 0.15
+}
+
+test "track: noisy homography with 30% outliers recovers perspective to 2e-6 and corners to 0.25 px" {
+    let t = TrackTransform { a: 1.028, b: -0.024, c: 0.012, d: 1.005, tx: -3.1, ty: -2.3, p: 0.000115, q: -0.000095 }
+    let fit = track_test_fit(.Homography, t)?
+    let got = fit.transform
+    assert (got.p - t.p).abs() < 2.0e-6 && (got.q - t.q).abs() < 2.0e-6
+    for i in 0..4 {
+        let point = TrackPoint { x: (i % 2).to_f64() * 383.0, y: (i / 2).to_f64() * 255.0 }
+        let a = t.project(point)
+        let b = got.project(point)
+        assert a is .Some(exact) && b is .Some(actual) && track_test_distance(actual, exact) < 0.25
+    }
+}
+
+test "track: a sub-pixel point tracks precisely while one leaving the frame is lost" {
+    let t = TrackTransform { tx: 14.375, ty: 1.5 }
+    let a = GaussianPyramid.new(track_test_frame(256, 192, TrackTransform {}, 0.0, 1), 4)?
+    let b = GaussianPyramid.new(track_test_frame(256, 192, t, 0.0, 1), 4)?
+    let edge = TrackPoint { x: 246.0, y: 96.0 }
+    assert track_point(a, a, edge, 0.1) is .Some(_)
+    assert track_point(a, b, edge, 0.75) is .None
+    let centre = TrackPoint { x: 129.25, y: 98.25 }
+    let expected = TrackPoint { x: centre.x + t.tx, y: centre.y + t.ty }
+    let result = track_point(a, b, centre, 0.5)
+    assert result is .Some(pair) && track_test_distance(pair.dst, expected) < 0.05
+}
+
+test "track: a reverse solve rejects plausible but wrong forward matches" {
+    let t = TrackTransform { tx: 14.375, ty: 1.5 }
+    let a = GaussianPyramid.new(track_test_frame(256, 192, TrackTransform {}, 0.0, 1), 4)?
+    let b = GaussianPyramid.new(track_test_frame(256, 192, t, 0.0, 1), 4)?
+    let detector = CornerDetector.new(a.levels[0])?
+    let points: [TrackPoint; 200] = [TrackPoint { x: 0.0, y: 0.0 }; 200]
+    let n = detector.detect(a.levels[0], CornerOptions {}, mut points)?
+    let rejected: u64 = 0
+    for i in 0..n {
+        // Both directions found locally plausible patches, but a false minimum
+        // differs from the true motion by at least two full pixels.
+        if track_point(a, b, points[i], 512.0) is .Some(loose) {
+            let expected = TrackPoint { x: points[i].x + t.tx, y: points[i].y + t.ty }
+            if track_test_distance(loose.dst, expected) > 2.0 && track_point(a, b, points[i], 0.5) is .None {
+                rejected += 1
+            }
+        }
+    }
+    assert rejected > 0
+}
+
+test "track: an ROI follows the original centre across frames and stays lost after occlusion" {
+    let roi = TrackRegion { x: 80, y: 48, w: 64, h: 64 }
+    let first = track_test_frame(256, 192, TrackTransform {}, 0.0, 1)
+    let tr = AnchorTracker.new(move first, roi, .Similarity)?
+    assert tr.sample().confidence == 1.0
+    for i in 1..7 {
+        let t = TrackTransform { tx: i.to_f64() * 6.0, ty: i.to_f64() * 1.5 }
+        let frame = track_test_frame(256, 192, t, 0.0, 1)
+        let s = tr.advance(frame.pixels.view_of())?
+        let expected = TrackPoint { x: 112.0 + t.tx, y: 80.0 + t.ty }
+        assert s.state is .Tracked { center, .. } && track_test_distance(center, expected) < 0.1
+        assert s.inliers <= s.matches && s.confidence >= 0.75
+    }
+    let flat: Vec<u8> = Vec.filled(256 * 192, 0u8)
+    let lost = tr.advance(flat.view_of())?
+    assert lost.state is .Lost { reason: .TooFewPoints } && lost.confidence == 0.0
+    let restored = track_test_frame(256, 192, TrackTransform {}, 0.0, 1)
+    assert tr.advance(restored.pixels.view_of())?.state is .Lost { reason: .TooFewPoints }
+    assert (try tr.advance([])).is_err()
+}
+
+test "track: an empty ROI fails safely and a flat seed never produces a false identity" {
+    let g = GrayImage { width: 96, height: 64, pixels: Vec.filled(6144, 8u8) }
+    let r = TrackRegion { x: 5, y: 2, w: 50, h: 55 }
+    assert !TrackRegion { w: 0, ..r }.fits(96, 64)
+    assert !TrackRegion { x: std.u64.MAX, ..r }.fits(96, 64)
+    let tr = AnchorTracker.new(move g, r, .Translation)?
+    assert tr.sample().state is .Lost { reason: .NoFeatures } && tr.sample().inliers == 0
+}
+
+test "track: GaussianPyramid 5-row ring matches naive separable reference for all edge sizes" {
+    for h in 1u64..12u64 {
+        for w in 1u64..12u64 {
+            let src: Vec<u8> = Vec.filled(w * h, 0u8)
+            for y in 0..h {
+                for x in 0..w { src[y * w + x] = ((y * 53 + x * 31 + w * 7 + h * 13) % 256).to_u8() }
+            }
+            let p = GaussianPyramid.new(GrayImage { width: w, height: h, pixels: src.clone() }, 3)?
+            assert p.scratch.len() == ((w + 1) / 2) * 5
+            if p.levels.len() > 1 {
+                let dw = (w + 1) / 2
+                let dh = (h + 1) / 2
+                let tmp: Vec<u16> = Vec.filled(dw * h, 0u16)
+                for y in 0..h {
+                    for i in 0..dw {
+                        let cx = 2 * i
+                        let a = if cx >= 2 { cx - 2 } else { 0 }
+                        let b = if cx >= 1 { cx - 1 } else { 0 }
+                        let d = if cx + 1 < w { cx + 1 } else { w - 1 }
+                        let e = if cx + 2 < w { cx + 2 } else { w - 1 }
+                        tmp[y * dw + i] = src[y * w + a].to_u16() + src[y * w + e].to_u16()
+                            + 6 * src[y * w + cx].to_u16() + 4 * (src[y * w + b].to_u16() + src[y * w + d].to_u16())
+                    }
+                }
+                for y in 0..dh {
+                    let cy = 2 * y
+                    let ra = if cy >= 2 { cy - 2 } else { 0 }
+                    let rb = if cy >= 1 { cy - 1 } else { 0 }
+                    let rd = if cy + 1 < h { cy + 1 } else { h - 1 }
+                    let re = if cy + 2 < h { cy + 2 } else { h - 1 }
+                    for x in 0..dw {
+                        let sum = tmp[ra * dw + x] + tmp[re * dw + x] + 6 * tmp[cy * dw + x]
+                            + 4 * (tmp[rb * dw + x] + tmp[rd * dw + x])
+                        let want = ((sum + 128) / 256).to_u8()
+                        assert p.levels[1].pixels[y * dw + x] == want
+                    }
+                }
+            }
+            let a0 = std.perf.heap_allocs()
+            p.rebuild()?
+            assert std.perf.heap_allocs() == a0
+        }
+    }
+}

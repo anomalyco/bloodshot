@@ -1,0 +1,350 @@
+#ifdef AE_PREPASS
+// Integer fine-grid fetch for density restriction and majorant construction.
+// Like the normalized eye fetch below, return (medium, total extinction).
+inline float2 ae_sample_density(Grid grid,uint3 i,uint endpoint) {
+    return abs(float2(grid.read(i+uint3(0,0,endpoint*(grid.get_depth()/2))).ra));
+}
+#else
+inline float4 ae_thermal_at(ThermalGrid map, float3 uv, float time, bool staticVol) {
+    if (!staticVol) return thermal_at(map, uv, time);
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float dz = 1.f / float(map.get_depth());
+    return float4(map.sample(s, float3(uv.xy, 0.5f * clamp(uv.z, dz, 1.f - dz)), level(0.f)));
+}
+// Exact central-difference density gradient; skips the second shutter half when shutter == 0
+// (12 -> 6 trilinear fetches) and shares the clamped z0 coordinate across x/y taps otherwise.
+inline float3 ae_density_grad(ThermalGrid map, float3 uvp, float3 uvH, float3 inv2H, float time, bool staticVol) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float dz = 1.f / float(map.get_depth());
+    float z0 = 0.5f * clamp(uvp.z, dz, 1.f - dz);
+    float zp = 0.5f * clamp(uvp.z + uvH.z, dz, 1.f - dz);
+    float zm = 0.5f * clamp(uvp.z - uvH.z, dz, 1.f - dz);
+    float gx = float(map.sample(s, float3(uvp.x + uvH.x, uvp.y, z0), level(0.f)).a)
+             - float(map.sample(s, float3(uvp.x - uvH.x, uvp.y, z0), level(0.f)).a);
+    float gy = float(map.sample(s, float3(uvp.x, uvp.y + uvH.y, z0), level(0.f)).a)
+             - float(map.sample(s, float3(uvp.x, uvp.y - uvH.y, z0), level(0.f)).a);
+    float gz = float(map.sample(s, float3(uvp.xy, zp), level(0.f)).a)
+             - float(map.sample(s, float3(uvp.xy, zm), level(0.f)).a);
+    if (!staticVol) {
+        float gx1 = float(map.sample(s, float3(uvp.x + uvH.x, uvp.y, z0 + 0.5f), level(0.f)).a)
+                  - float(map.sample(s, float3(uvp.x - uvH.x, uvp.y, z0 + 0.5f), level(0.f)).a);
+        float gy1 = float(map.sample(s, float3(uvp.x, uvp.y + uvH.y, z0 + 0.5f), level(0.f)).a)
+                  - float(map.sample(s, float3(uvp.x, uvp.y - uvH.y, z0 + 0.5f), level(0.f)).a);
+        float gz1 = float(map.sample(s, float3(uvp.xy, zp + 0.5f), level(0.f)).a)
+                  - float(map.sample(s, float3(uvp.xy, zm + 0.5f), level(0.f)).a);
+        return mix(float3(gx, gy, gz), float3(gx1, gy1, gz1), time) * inv2H;
+    }
+    return float3(gx, gy, gz) * inv2H;
+}
+
+// Fast 3D Amanatides-Woo DDA ratio tracking through the 8^3 super-voxel majorant grid!
+inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
+                         float3 p, float3 d, float maxDist, float time, thread uint &rng, bool staticVol = false) {
+    float2 rngT = air_chord(cam, p, d, maxDist);
+    if (rngT.y <= rngT.x) return 1.0f;
+    float3 span = 2.0f * cam.extent.xyz;
+    int3 md = int3(maj.get_width(), maj.get_height(), maj.get_depth());
+    float3 u0 = clamp(grid_uv(cam, p + d * rngT.x), 1e-5f, 1.0f - 1e-5f);
+    int3 cell = clamp(int3(u0 * float3(md)), int3(0), md - 1);
+    int3 step = select(int3(-1), int3(1), d >= 0.0f);
+    float3 invD = select(float3(-1e9f), float3(1e9f), d >= 0.0f);
+    invD = select(invD, 1.0f / d, abs(d) > 1e-8f);
+    float3 csz = span / float3(md);
+    float3 nextB = (float3(cell) + select(float3(0.0f), float3(1.0f), d >= 0.0f)) * csz - span * 0.5f + cam.aerosol.xyz;
+    float3 tMax = (nextB - p) * invD;
+    float3 tDelta = abs(csz * invD);
+
+    int maxIter = md.x + md.y + md.z + 3;
+    float T = 1.0f;
+    float t = rngT.x;
+    for (int iter = 0; iter < maxIter && t < rngT.y && T > 0.002f; ++iter) {
+        float tNext = min(rngT.y, min(tMax.x, min(tMax.y, tMax.z)));
+        float smaj = float(maj.read(uint3(cell)).x);
+        if (smaj > 1e-5f) {
+            float tc = t;
+            for (int k = 0; k < 24; ++k) {
+                tc -= log(max(1e-6f, 1.0f - ae_u01(rng))) / smaj;
+                if (tc >= tNext) break;
+                float sig = ae_thermal_at(map, grid_uv(cam, p + d * tc), time, staticVol).a;
+                T *= clamp(1.0f - sig / smaj, 0.0f, 1.0f);
+                if (T < 0.002f) return 0.0f;
+            }
+        }
+        t = tNext;
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) { tMax.x += tDelta.x; cell.x += step.x; }
+        else if (tMax.y <= tMax.z)                { tMax.y += tDelta.y; cell.y += step.y; }
+        else                                      { tMax.z += tDelta.z; cell.z += step.z; }
+        if (any(cell < 0) || any(cell >= md)) break;
+    }
+    return T;
+}
+
+// Next-Event Estimation at a volume scatter vertex (directional sun + sky + top-2 point lights).
+inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, AetherUni au,
+                     AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol) {
+    float3 sum = float3(0.0f);
+    if (au.sunDir.w > 0.5f) {
+        float3 sd = au.sunDir.xyz;
+        float ph = ae_phase_eval_p(dot(rd, sd), phase, relax);
+        if (ph > 1e-6f) {
+            float tr = ae_ratio_tr(map, maj, cam, p, sd, INFINITY, time, rng, staticVol);
+            sum += au.sunRad.rgb * (ph * tr);
+        }
+    }
+    if (au.pt0Pos.w > 0.0f) {
+        float3 dl = au.pt0Pos.xyz - p;
+        float d2 = dot(dl, dl);
+        float invD = rsqrt(max(d2, 1e-6f));
+        float3 ld = dl * invD;
+        float dist = max(d2, 1e-6f) * invD;
+        float tr = ae_ratio_tr(map, maj, cam, p, ld, dist, time, rng, staticVol);
+        sum += au.pt0Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt0Pos.w, 0.25f)));
+    }
+    if (au.pt1Pos.w > 0.0f) {
+        float3 dl = au.pt1Pos.xyz - p;
+        float d2 = dot(dl, dl);
+        float invD = rsqrt(max(d2, 1e-6f));
+        float3 ld = dl * invD;
+        float dist = max(d2, 1e-6f) * invD;
+        float tr = ae_ratio_tr(map, maj, cam, p, ld, dist, time, rng, staticVol);
+        sum += au.pt1Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt1Pos.w, 0.25f)));
+    }
+    // Single unbiased phase-weighted / uniform-sphere sky + ground sample (exact 1/(4*pi) pdf, zero pole bias!)
+    float3 ambD = ae_scatter_dir(float3(0, 1, 0), 2.0f * ae_u01(rng) - 1.0f, 2.0f * pi * ae_u01(rng));
+    float trA = ae_ratio_tr(map, maj, cam, p, ambD, INFINITY, time, rng, staticVol);
+    float3 ambC = (ambD.y >= 0.0f) ? au.skyRad.rgb : au.gndRad.rgb;
+    sum += ambC * (ae_phase_eval_p(dot(rd, ambD), phase, relax) * trA * 4.0f * pi);
+    return sum;
+}
+
+// Delta tracking through the 8^3 super-voxel majorant grid; returns true if real scatter occurred at tHit.
+inline bool ae_delta_track(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
+                           float3 p, float3 d, float end, float time, thread uint &rng,
+                           thread float &tHit, thread float4 &cellHit, bool staticVol = false) {
+    float2 rngT = air_chord(cam, p, d, end);
+    if (rngT.y <= rngT.x) return false;
+    float3 span = 2.0f * cam.extent.xyz;
+    int3 md = int3(maj.get_width(), maj.get_height(), maj.get_depth());
+    float3 u0 = clamp(grid_uv(cam, p + d * rngT.x), 1e-5f, 1.0f - 1e-5f);
+    int3 cell = clamp(int3(u0 * float3(md)), int3(0), md - 1);
+    int3 step = select(int3(-1), int3(1), d >= 0.0f);
+    float3 invD = select(float3(-1e9f), float3(1e9f), d >= 0.0f);
+    invD = select(invD, 1.0f / d, abs(d) > 1e-8f);
+    float3 csz = span / float3(md);
+    float3 nextB = (float3(cell) + select(float3(0.0f), float3(1.0f), d >= 0.0f)) * csz - span * 0.5f + cam.aerosol.xyz;
+    float3 tMax = (nextB - p) * invD;
+    float3 tDelta = abs(csz * invD);
+
+    int maxIter = md.x + md.y + md.z + 3;
+    float t = rngT.x;
+    for (int iter = 0; iter < maxIter && t < rngT.y; ++iter) {
+        float tNext = min(rngT.y, min(tMax.x, min(tMax.y, tMax.z)));
+        float smaj = float(maj.read(uint3(cell)).x);
+        if (smaj > 1e-5f) {
+            float tc = t;
+            for (int k = 0; k < 32; ++k) {
+                tc -= log(max(1e-6f, 1.0f - ae_u01(rng))) / smaj;
+                if (tc >= tNext) break;
+                float4 c = ae_thermal_at(map, grid_uv(cam, p + d * tc), time, staticVol);
+                if (ae_u01(rng) * smaj < c.a) {
+                    tHit = tc;
+                    cellHit = c;
+                    return true;
+                }
+            }
+        }
+        t = tNext;
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) { tMax.x += tDelta.x; cell.x += step.x; }
+        else if (tMax.y <= tMax.z)                { tMax.y += tDelta.y; cell.y += step.y; }
+        else                                      { tMax.z += tDelta.z; cell.z += step.z; }
+        if (any(cell < 0) || any(cell >= md)) break;
+    }
+    return false;
+}
+
+inline float ae_fine_g3(float3 p) {
+    uint3 i = as_type<uint3>(int3(floor(p)));
+    uint b = i.x + 1319u * i.y + 195017u * i.z;
+    float3 f = fract(p); f = f * f * (3.0f - 2.0f * f);
+    uint4 h0 = b + uint4(0u, 1u, 1319u, 1320u);
+    h0 ^= h0 >> 16u;
+    h0 *= 0x7feb352du;
+    h0 ^= h0 >> 15u;
+    h0 *= 0x846ca68bu;
+    h0 ^= h0 >> 16u;
+    uint4 h1 = (b + 195017u) + uint4(0u, 1u, 1319u, 1320u);
+    h1 ^= h1 >> 16u;
+    h1 *= 0x7feb352du;
+    h1 ^= h1 >> 15u;
+    h1 *= 0x846ca68bu;
+    h1 ^= h1 >> 16u;
+    float4 pl = mix(float4(h0 >> 8u) * 0x1p-23f - 1.0f, float4(h1 >> 8u) * 0x1p-23f - 1.0f, f.z);
+    float2 rw = mix(pl.xz, pl.yw, f.x);
+    return mix(rw.x, rw.y, f.y);
+}
+inline float ae_fine_dtau(ThermalGrid map, constant Camera &cam, float3 p, float3 dir, float sig0, float cell2, float time,
+    bool staticVol = false) {
+    float2 ch = air_chord(cam, p, dir, cell2 * 10.5f);
+    float L = max(0.0f, ch.y - max(0.0f, ch.x));
+    if (L < cell2 * 0.25f) return 0.0f;
+    const float edges[5] = { 0.0f, 1.0f, 3.0f, 6.0f, 10.5f };
+    float tauF = 0.0f, sigEnd = sig0;
+    for (int k = 0; k < 4; k++) {
+        float e0 = min(edges[k] * cell2, L), e1 = min(edges[k + 1] * cell2, L);
+        float w = e1 - e0;
+        if (w <= 1e-6f) break;
+        float s = ae_thermal_at(map, clamp(grid_uv(cam, p + dir * (0.5f * (e0 + e1))), 0.0f, 1.0f), time, staticVol).a;
+        tauF += s * w;
+        sigEnd = s;
+    }
+    float tauC = 0.5f * (sig0 + sigEnd) * L;
+    return clamp(tauF - tauC, -0.7f, 1.6f);
+}
+
+// Evaluate each advected register before blending. A/B share a seed and a
+// rotation, so coincident rest coordinates produce identical lobes.
+constexpr sampler ae36_clamp(coord::normalized,address::clamp_to_edge,filter::linear);
+constexpr sampler ae36_wrap(coord::normalized,address::repeat,filter::linear);
+
+inline float4 ae36_clock(float4 m, float time, float hy) {
+    float t = mix(m.x,m.y,time);
+    // A reset cuts interpolation only for the register whose weight vanishes.
+    float ta = ceil(m.x/144.f)==ceil(m.y/144.f) ? time : (ceil(t/144.f)==ceil(m.x/144.f) ? 0.f:1.f);
+    float tb = ceil((m.x-72.f)/144.f)==ceil((m.y-72.f)/144.f) ? time :
+               (ceil((t-72.f)/144.f)==ceil((m.x-72.f)/144.f) ? 0.f:1.f);
+    return float4(ta,tb,.5f-.5f*cos(t*(2.f*pi/144.f)),max(.22f*m.z,3.6f*hy));
+}
+inline float2 ae36_cell(AeLut lut, float3 p) {
+    // Center F1 at its LUT mean; small F2-F1 marks a crease between cells.
+    float2 v = lut.sample(ae36_wrap,p,level(0.f)).rg;
+    return float2(.5949f-smoothstep(.04f,.88f,v.x),
+                  smoothstep(.22f,.59f,v.x)*(1.f-smoothstep(.012f,.14f,v.y)));
+}
+inline float2 ae36_band(AeLut lut, float3 a, float3 b, float2 foot,
+                        float ell, float off, float w, float dr2) {
+    // Fade each band at its own Nyquist limit, including local stretch.
+    float2 f = 1.f-smoothstep(float2(.26f),float2(.50f),foot/ell);
+    if (max(f.x,f.y)<=0.f) return float2(0.f);
+    float2 A = ae36_cell(lut,a*(.125f/ell)+off);
+    float2 B = ae36_cell(lut,b*(.125f/ell)+off);
+    float c = exp(-2.8f*dr2/max(ell*ell,1e-10f));
+    float vp = rsqrt(max(.5f,1.f-2.f*w*(1.f-w)*(1.f-c)));
+    return mix(f.y*B,f.x*A,w)*float2(vp,1.f);
+}
+// x = extinction, y = seam weight, z = shell weight.
+inline float3 ae36_field(AeMaps m, float3 p, float3 uv, float4 clk, float seedO,
+                         float h, float footprint, float raw, float strength) {
+    float q = raw*h;
+    float skin = smoothstep(.0008f,.014f,q)*(1.f-smoothstep(.30f,.85f,q))*strength;
+    if (skin<.001f || footprint>=.25f*clk.w) return float3(raw,0,0);
+    float4 a = mix(float4(m.ao.sample(ae36_clamp,uv,level(0.f))),
+                   float4(m.ac.sample(ae36_clamp,uv,level(0.f))),clk.x);
+    float4 b = mix(float4(m.bo.sample(ae36_clamp,uv,level(0.f))),
+                   float4(m.bc.sample(ae36_clamp,uv,level(0.f))),clk.y);
+    float2 fp = footprint*max(float2(a.w,b.w),float2(1.f));
+    if (min(fp.x,fp.y)>=.25f*clk.w) return float3(raw,0,0);
+    float3 dr = a.xyz-b.xyz;
+    float dr2 = dot(dr,dr);
+    const float3x3 R = float3x3(float3(.80f,.60f,0),float3(-.36f,.48f,.80f),float3(.48f,-.64f,.60f));
+    float3 A = R*(p+a.xyz), B = R*(p+b.xyz);
+    float2 g = .49f*ae36_band(m.lut,A,B,fp,.500f*clk.w,seedO+.41f,clk.z,dr2);
+    A=R*A; B=R*B;
+    g += .32f*ae36_band(m.lut,A,B,fp,.261f*clk.w,seedO+.63f,clk.z,dr2);
+    A=R*A; B=R*B;
+    g += .19f*ae36_band(m.lut,A,B,fp,.136f*clk.w,seedO+.87f,clk.z,dr2);
+    float z = (q-.070f)/(q+.070f), d = 1.65f*g.x;
+    float shift = .5f*(smoothstep(-.46f,.46f,z+d)-smoothstep(-.46f,.46f,z-d));
+    float gain = clamp(1.f+skin*(1.55f*g.x+1.10f*shift),.07f,2.15f);
+    return float3(raw*gain,skin*g.y,skin);
+}
+inline float3 ae36_shade(AeMaps m, ThermalGrid map, constant Camera &cam, AetherUni au,
+        float4 clk, float3 p, float3 uv, float3 rd, float time, float h, float fp,
+        float raw, float3 v, float strength, float3 M, float3 H) {
+    float4 f = float4(m.flux.sample(ae36_clamp,uv,level(0.f)));
+    float3 j = f.xyz/max(f.w,1e-5f);
+    float j2 = dot(j,j);
+    float3 key = j*rsqrt(max(j2,1e-9f));
+    float phase = clamp(4.f*pi*ae_phase_eval(dot(rd,key),au.albedo.w,au.optics.x,.14f),.30f,8.5f);
+    float dir = smoothstep(.025f,.48f,j2);
+    H *= mix(1.f,phase,dir);
+    if (v.z<.001f) return M+H;
+    float hot = dir*smoothstep(.025f,.38f,lum(H)/max(lum(H+M),1e-5f));
+    float3 d = mix(float3(0,1,0),key,hot);
+    float d2 = dot(d,d);
+    d = d2>1e-5f ? d*rsqrt(max(d2,1e-5f)) : float3(0,1,0);
+    float e = clamp(1.12f*fp,.16f*h,.42f*h);
+    float3 p1 = p+e*d, u1 = grid_uv(cam,p1);
+    float r1 = all(u1>=0.f) && all(u1<=1.f) ? thermal_at(map,u1,time).a : 0.f;
+    float s1 = ae36_field(m,p1,u1,clk,au.micro.w,h,fp,r1,strength).x;
+    float D = v.z*(v.x-s1)/(v.x+s1+.014f/h);
+    // The cone already integrates macro extinction. Shadow only the residual.
+    float residual = .5f*e*((v.x-raw)+(s1-r1));
+    float shadow = exp(-clamp(residual+.36f*max(-D,0.f),-.20f,.78f));
+    float multi = (1.f-.21f*v.y)*(1.f+mix(.42f,.20f,hot)*D);
+    float direct = (1.f-.12f*v.y)*clamp(1.f+.93f*D,.36f,1.75f)*shadow;
+    return M*multi+H*direct;
+}
+inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float time, float3 fallback) {
+    float3 a=float3(1,-1,-1), b=float3(-1,-1,1), c=float3(-1,1,-1), d=float3(1,1,1);
+    float3 g = a*thermal_at(map,u+a*du,time).a+b*thermal_at(map,u+b*du,time).a
+             + c*thermal_at(map,u+c*du,time).a+d*thermal_at(map,u+d*du,time).a;
+    g /= h;
+    float g2=dot(g,g);
+    return g2>1e-8f ? -g*rsqrt(max(g2,1e-8f)) : fallback;
+}
+
+// Pure R3 starts with free flight at the eye. On a shared chord the
+// first scatter is a quadrature node; continue that path at bounce one.
+inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, AetherUni au,
+                    AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
+                    bool staticVol, thread float3 &power, thread float3 &radiance) {
+    int maxB = clamp(int(au.mode.z + 0.5f), 1, 256);
+    float3 rp = r.origin, rd = r.direction;
+    float rEnd = end;
+    float3 thru = power;
+    for (int b = first; b < maxB; ++b) {
+        float tHit; float4 cell;
+        if (!ae_delta_track(map, maj, cam, rp, rd, rEnd, time, rng, tHit, cell, staticVol)) {
+            if (b == 0) return; // Primary escape: continue to geometry or sky.
+            // Subsequent escapes already contributed through next-event estimation.
+            power = float3(0.0f);
+            return;
+        }
+        float3 xp = rp + rd * tHit;
+        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) radiance += thru * (cell.rgb / cell.a);
+        // Relax the phase anisotropy after four scatters.
+        float relax = clamp(float(max(b - 3, 0)) / 6.0f, 0.0f, 0.85f);
+        float3 nee = ae_nee(map, maj, cam, au, phase, xp, rd, time, relax, rng, staticVol);
+        radiance += thru * w0 * nee;
+        thru *= w0;
+        // Russian roulette after bounce 4
+        if (b >= 4) {
+            float q = clamp(max(thru.x, max(thru.y, thru.z)), 0.05f, 0.96f);
+            if (ae_u01(rng) > q) { power = float3(0.0f); return; }
+            thru /= q;
+        }
+        rd = ae_phase_sample_p(rd, phase, relax, rng);
+        rp = xp;
+        rEnd = INFINITY;
+    }
+    power = float3(0.0f);
+}
+
+inline float3 ae_hybrid_residual(ThermalGrid soot, ThermalGrid sootDir, float3 uvp, float3 rd) {
+    constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 l0 = float3(soot.sample(haze, uvp, level(0.0f)).rgb);
+    if (!is_null_texture(sootDir)) {
+        float4 d4 = float4(sootDir.sample(haze, uvp, level(0.0f)));
+        float invW = smoothstep(0.0f, 0.015f, d4.a) / max(d4.a, 1e-4f);
+        l0 *= invW;
+        float3 l1 = d4.xyz * invW;
+        float l1m = metal::length(l1);
+        if (l1m > 1e-4f) {
+            float mu = dot(rd, l1 / l1m);
+            float mod = clamp(1.0f + 0.55f * mu * clamp(l1m / max(dot(l0, float3(0.33f)), 1e-3f), 0.0f, 1.0f), 0.45f, 1.85f);
+            l0 *= mod;
+        }
+    }
+    return l0;
+}
+

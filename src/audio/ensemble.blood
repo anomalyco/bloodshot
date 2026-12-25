@@ -1,0 +1,642 @@
+/// A scoring desk at the studio rack's native 48 kHz (or any track sample rate). Place a swell by
+/// its audible crest, not by compensating for an instrument's attack. Bow, horn and voice share
+/// that envelope. The dry track is a normal sfx.SfxTrack: add stage sounds before `hall` (or
+/// `hall_with_tail` / `hall_convolve`), close ones to its return.
+namespace bloodshot
+
+pub struct Ensemble { pub track: audio.sfx.Track }
+
+@budget(max_heap_allocs: 0)
+priv fn ensemble_sr(tr: audio.sfx.Track) -> u32 { audio_rate_or_default(tr.sample_rate) }
+
+@budget(max_heap_allocs: 0)
+priv fn ensemble_pan(pan: f32) -> (f64, f64) {
+    let p: f64 = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan.to_f64() }
+    let ang = (p + 1.0) * 0.25 * std.f64.PI
+    (std.f64.cos(ang), std.f64.sin(ang))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ensemble_mix(mut tr: audio.sfx.Track, fi: u64, l: f64, r: f64) {
+    let total = tr.samples.len() / 2
+    if fi < total {
+        let idx = fi * 2
+        tr.samples[idx] = tr.samples[idx] + l.to_f32()
+        tr.samples[idx + 1] = tr.samples[idx + 1] + r.to_f32()
+    }
+}
+
+pub fn Ensemble.new(duration_ns: u64) -> Ensemble {
+    Ensemble { track: audio.sfx.Track.new(duration_ns, audio.SR) }
+}
+
+pub fn Ensemble.new_at_sr(duration_ns: u64, sample_rate: u32) -> Ensemble {
+    let sr = audio_rate_or_default(sample_rate)
+    Ensemble { track: audio.sfx.Track.new(duration_ns, sr) }
+}
+
+@derive(Copy)
+pub struct Swell {
+    pub start_s: f64
+    pub crest_s: f64
+    pub end_s: f64
+    pub hz: f64
+    pub level_db: f32
+    pub pan: f32 = 0.0
+    pub slide_st: f64 = 0.0
+}
+
+priv fn Swell.span_at(n: Swell, sr: u32) -> (u64, u64) {
+    if !std.f64.is_finite(n.start_s) || !std.f64.is_finite(n.crest_s)
+        || !std.f64.is_finite(n.end_s) || !std.f64.is_finite(n.hz)
+        || !std.f32.is_finite(n.level_db) || !std.f32.is_finite(n.pan)
+        || !std.f64.is_finite(n.slide_st)
+        || !(n.start_s >= 0.0 && n.start_s < n.crest_s && n.crest_s < n.end_s && n.hz > 0.0)
+    {
+        return (0, 0)
+    }
+    let srf = sr.to_f64()
+    ((n.start_s * srf + 0.5).to_u64(), ((n.end_s - n.start_s) * srf + 0.5).to_u64())
+}
+
+@derive(Copy)
+priv struct Phasor { c: f64, s: f64, dc: f64, ds: f64 }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn Phasor.new(phase: f64, step: f64) -> Phasor {
+    Phasor { c: std.f64.cos(phase), s: std.f64.sin(phase), dc: std.f64.cos(step), ds: std.f64.sin(step) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn Phasor.advance(mut p: Phasor) {
+    let nc = p.c * p.dc - p.s * p.ds
+    p.s = p.s * p.dc + p.c * p.ds
+    p.c = nc
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn Phasor.renorm(mut p: Phasor) {
+    let inv = 0.5 * (3.0 - (p.c * p.c + p.s * p.s))
+    p.c *= inv
+    p.s *= inv
+}
+
+priv struct SwellEnv {
+    crest_i: u64
+    end_i: u64
+    rise: Phasor
+    fall: Phasor
+}
+
+@budget(max_heap_allocs: 0)
+priv fn SwellEnv.new(crest_s: f64, tail_s: f64, srf: f64) -> SwellEnv {
+    let ci = (crest_s * srf).to_u64()
+    while ci.to_f64() / srf < crest_s { ci += 1 }
+    while ci > 0 && (ci - 1).to_f64() / srf >= crest_s { ci -= 1 }
+    let ei = (tail_s * srf).to_u64()
+    while ei.to_f64() / srf < tail_s { ei += 1 }
+    while ei > ci && (ei - 1).to_f64() / srf >= tail_s { ei -= 1 }
+    let fall_span = tail_s - crest_s
+    let fall_t0 = ci.to_f64() / srf
+    let fall_u0 = audio.clamp_f64((tail_s - fall_t0) / fall_span, 0.0, 1.0)
+    SwellEnv {
+        crest_i: ci
+        end_i: ei
+        rise: Phasor.new(0.0, std.f64.PI / (crest_s * srf))
+        fall: Phasor.new(std.f64.PI * fall_u0, -std.f64.PI / (fall_span * srf))
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn SwellEnv.next(mut env: SwellEnv, i: u64) -> f64 {
+    if i < env.crest_i {
+        let v = 0.5 - 0.5 * env.rise.c
+        env.rise.advance()
+        if (i & 1023) == 1023 { env.rise.renorm() }
+        return v
+    }
+    if i < env.end_i {
+        let v = 0.5 - 0.5 * env.fall.c
+        env.fall.advance()
+        if (i & 1023) == 1023 { env.fall.renorm() }
+        return v
+    }
+    0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn geom_lerp(lo: f64, hi: f64, t: f64) -> f64 {
+    lo * std.f64.pow(hi / lo, t)
+}
+
+priv fn add_48k_to_track(mut tr: audio.sfx.Track, move samples_48: Vec<f32>, start_s: f64) {
+    let dst_sr = ensemble_sr(tr)
+    let buf = audio.Buffer { sample_rate: audio.SR, samples: move samples_48 }
+    let start_ns = (start_s * 1_000_000_000.0 + 0.5).to_u64()
+    audio.mix_resampled(mut tr.samples, dst_sr, buf, start_ns, 0, buf.frames(), 0.0, 0.0, 0.0)
+}
+
+priv struct Sink48 { direct: bool, start_48: u64, limit: u64, buf: Vec<f32> }
+
+priv fn Sink48.new(tr: audio.sfx.Track, start_48: u64, direct_cap: u64, resample_cap: u64, reserve: u64) -> Sink48 {
+    if ensemble_sr(tr) == audio.SR {
+        let total = tr.samples.len() / 2
+        let avail = if start_48 < total { total - start_48 } else { 0u64 }
+        return Sink48 { direct: true, start_48, limit: std.num.min<u64>(direct_cap, avail), buf: [] }
+    }
+    Sink48 { direct: false, start_48, limit: resample_cap, buf: Vec.with_capacity(reserve * 2) }
+}
+
+@inline
+priv fn Sink48.push(mut s: Sink48, mut tr: audio.sfx.Track, i: u64, l: f32, r: f32) {
+    if s.direct {
+        let idx = (s.start_48 + i) * 2
+        tr.samples[idx] = tr.samples[idx] + l
+        tr.samples[idx + 1] = tr.samples[idx + 1] + r
+    } else {
+        s.buf.push(l)
+        s.buf.push(r)
+    }
+}
+
+priv fn Sink48.finish(move s: Sink48, mut tr: audio.sfx.Track, start_s: f64) {
+    if !s.direct { add_48k_to_track(mut tr, move s.buf, start_s) }
+}
+
+/// Smooth continuous register parameters (air, wood, bridge Hz, vibrato depth) morphing in
+/// log-frequency space from cello (~110 Hz) to violin (~330 Hz) with no cliff at 175 Hz.
+@budget(max_heap_allocs: 0)
+priv fn bow_body_params(hz: f64) -> (f64, f64, f64, f64) {
+    let reg_u = audio.clamp_f64((std.f64.log2(hz) - std.f64.log2(110.0)) / (std.f64.log2(330.0) - std.f64.log2(110.0)), 0.0, 1.0)
+    let reg = reg_u * reg_u * (3.0 - 2.0 * reg_u)
+    (
+        geom_lerp(108.0, 282.0, reg),
+        geom_lerp(213.0, 518.0, reg),
+        geom_lerp(1850.0, 2710.0, reg),
+        0.0038 + 0.0030 * reg,
+    )
+}
+
+/// Renders one physically modeled bowed chair into `out_lr` with continuous log-frequency body
+/// resonances (no timbre cliff at 175 Hz) and a warm 2x oversampled `Ladder2x` felt rolloff.
+@derive(Copy)
+priv struct BowChairSpec { chair: f64, count: u64, sr: u32 }
+
+priv fn bow_chair(mut out_lr: Vec<f32>, mut bus: audio.sfx.Track, n: Swell, spec: BowChairSpec) {
+    let chair = spec.chair
+    let count = spec.count
+    let srf = spec.sr.to_f64()
+    let sr32 = spec.sr.to_f32()
+    let osc_scale = 48000.0 / srf
+    let (air_f, wood_f, bridge_f, cents) = bow_body_params(n.hz)
+    let air_hz = air_f.to_f32()
+    let wood_hz = wood_f.to_f32()
+    let bridge_hz = bridge_f.to_f32()
+
+    let salt = 1.131 * n.hz + 3.77 * n.start_s + chair
+    let phi = 0.5 + 0.49 * std.f64.sin(salt)
+    let pitch = n.hz * (1.0 + chair * 0.0021)
+    let rate = 4.74 + 0.68 * std.f64.cos(salt)
+    let trem = std.f64.TAU * rate
+    let speed = std.f64.pow(2.0, n.slide_st / (12.0 * count.to_f64()))
+    let gain = 0.50 * db_to_linear(n.level_db).to_f64()
+    let (l, r) = ensemble_pan(n.pan + (0.19 * chair).to_f32())
+    let gl = gain * l
+    let gr = gain * r
+    let inv_sr = 1.0 / srf
+
+    let string = audio.PolyBlepOsc.new(phi.to_f32())
+    let air = audio.CytomicSvf.new_at_sr(air_hz, 2.6, sr32)
+    let wood = audio.CytomicSvf.new_at_sr(wood_hz, 3.4, sr32)
+    let bridge = audio.CytomicSvf.new_at_sr(bridge_hz, 2.1, sr32)
+    let felt = audio.Ladder2x.new_at_sr(1200.0, 0.14, 1.08, sr32)
+    let env_osc = SwellEnv.new(n.crest_s - n.start_s, n.end_s - n.start_s, srf)
+    let mod_osc = Phasor.new(phi, 3.95 * inv_sr)
+    let car_osc = Phasor.new(salt, trem * inv_sr)
+    let hand_osc = Phasor.new(salt, 4.17 * inv_sr)
+    let drift = 0.0f64
+    let pressure = 0.0f64
+    let drift_c = 1.0 - std.f64.exp(-1.0 / std.num.max<f64>(0.033 * srf, 1.0))
+
+    for i in 0..count {
+        let env = env_osc.next(i)
+        let noise = bus.white_noise()
+        drift += drift_c * (noise - drift)
+        if (i & 31) == 0 {
+            let t = i.to_f64() * inv_sr
+            let arm = 0.09 * std.f64.sin(salt + 3.21 * t) + 0.052 * std.f64.cos(13.7 * t + chair)
+            pressure = 0.43 + 0.56 * env + arm + drift * 0.51
+            let fc = audio.clamp_f64(680.0 + 2.6 * n.hz + 1520.0 * pressure * pressure, 160.0, srf * 0.40).to_f32()
+            felt.set_params_smooth_at_sr(fc, 0.14, 1.08 + 0.12 * pressure.to_f32(), 32u32, sr32)
+        }
+        // |mb| <= 0.54: degree-9/10 Taylor matches sin/cos to < 1e-10 without libm calls.
+        let mb = 0.54 * mod_osc.s
+        let mb2 = mb * mb
+        let sb = mb * (1.0 - mb2 * (1.0 / 6.0 - mb2 * (1.0 / 120.0 - mb2 * (1.0 / 5040.0 - mb2 / 362880.0))))
+        let cb = 1.0 - mb2 * (0.5 - mb2 * (1.0 / 24.0 - mb2 * (1.0 / 720.0 - mb2 * (1.0 / 40320.0 - mb2 / 3628800.0))))
+        let vib = car_osc.s * cb + car_osc.c * sb
+        let hand = 0.0016 * hand_osc.s + 0.028 * drift
+        mod_osc.advance()
+        car_osc.advance()
+        hand_osc.advance()
+        if (i & 1023) == 1023 {
+            mod_osc.renorm()
+            car_osc.renorm()
+            hand_osc.renorm()
+        }
+        let hz = pitch * (1.0 + hand + cents * env * vib)
+        pitch *= speed
+        let spoke = string.step(.Saw, (hz * osc_scale).to_f32(), 0.5)
+        let scrape = (noise * (0.018 + 0.042 * pressure)).to_f32()
+        let x = spoke + scrape
+        let resonant = 0.215 * air.step(.BandPass, x) + 0.122 * wood.step(.BandPass, x)
+        let bite = bridge.step(.BandPass, x + scrape)
+        let out = felt.step(0.55 * x + resonant + 0.21 * pressure.to_f32() * bite)
+        let value = env * (0.63 + 0.36 * pressure) * out.to_f64()
+        let j = i * 2
+        out_lr[j] = out_lr[j] + (value * gl).to_f32()
+        out_lr[j + 1] = out_lr[j + 1] + (value * gr).to_f32()
+    }
+}
+
+/// Lush bowed string section: two continuously morphed resonant chairs paired with a detuned
+/// `AnalogPolySynth` string body (`TapeDrift` print weave) glued by `EnsembleChorus`.
+pub fn Ensemble.bow(mut e: Ensemble, n: Swell) {
+    let sr = ensemble_sr(e.track)
+    let (start, count) = n.span_at(sr)
+    if count == 0 { return }
+    let total = e.track.samples.len() / 2
+    if start >= total { return }
+    let render = std.num.min<u64>(count, total - start)
+    let srf = sr.to_f64()
+    let sr32 = sr.to_f32()
+    let buf: Vec<f32> = Vec.filled(render * 2, 0.0)
+    bow_chair(mut buf, mut e.track, n, BowChairSpec { chair: -1.0, count: render, sr })
+    bow_chair(mut buf, mut e.track, n, BowChairSpec { chair: 1.0, count: render, sr })
+
+    let patch = audio.AnalogPatch.juno_strings()
+    patch.hpf_cutoff_hz = 55.0
+    patch.amp_attack_ms = 8.0
+    patch.amp_decay_ms = 120.0
+    patch.amp_sustain = 0.96
+    patch.amp_release_ms = 24.0
+    patch.lpf_cutoff_hz = audio.clamp_f64(900.0 + 2.2 * n.hz, 400.0, srf * 0.38).to_f32()
+    patch.gain = 0.24
+    let seed = start ^ ((n.hz * 65537.0).to_u64() + 0x51A7u64)
+    let synth = audio.AnalogPolySynth.with_config(patch, 2u64, sr32, seed)
+    synth.note_on(n.hz.to_f32(), 0.85)
+    let tape = audio.TapeDrift.new_at_sr(0.14, 0.10, sr32, seed ^ 0x9E37_79B9u64)
+    let chorus = audio.EnsembleChorus.new_at_sr(.JunoI, 0.24, sr32)
+    let pad_gain = 0.55 * db_to_linear(n.level_db).to_f64()
+    let (pl, pr) = ensemble_pan(n.pan)
+    let pl_g = pad_gain * pl
+    let pr_g = pad_gain * pr
+    let inv_count = 1.0 / count.to_f64()
+    let fade_len = std.num.min<u64>(render, std.num.max<u64>((0.008 * srf).to_u64(), 1u64))
+    let env_osc = SwellEnv.new(n.crest_s - n.start_s, n.end_s - n.start_s, srf)
+
+    for i in 0..render {
+        let env = env_osc.next(i)
+        if (i & 31) == 0 && n.slide_st != 0.0 {
+            let bend = n.slide_st * i.to_f64() * inv_count
+            synth.set_pitch_bend(bend.to_f32())
+        }
+        let (sl, sr_v) = synth.step_stereo()
+        let (tl, tr_v) = tape.step(sl, sr_v)
+        let j = i * 2
+        let dry_l = buf[j] + (tl.to_f64() * env * pl_g).to_f32()
+        let dry_r = buf[j + 1] + (tr_v.to_f64() * env * pr_g).to_f32()
+        let (cl, cr) = chorus.step(dry_l, dry_r)
+        let tail_g: f32 = if render - i <= fade_len && fade_len > 1 {
+            ((render - 1 - i).to_f64() / (fade_len - 1).to_f64()).to_f32()
+        } else {
+            1.0f32
+        }
+        ensemble_mix(mut e.track, start + i, (cl * tail_g).to_f64(), (cr * tail_g).to_f64())
+    }
+}
+
+priv fn auto_voice_part(hz: f64) -> audio.VoicePart {
+    if hz < 146.0 { .Bass }
+    else if hz < 247.0 { .Tenor }
+    else if hz < 392.0 { .Alto }
+    else { .Soprano }
+}
+
+priv fn sing_with_part(mut e: Ensemble, n: Swell, part: audio.VoicePart, vowel: audio.Vowel, to: audio.Vowel) {
+    let (start_48, count) = n.span_at(audio.SR)
+    if count == 0 { return }
+    let seed = start_48 + (n.hz * 131071.0).to_u64() + 13
+    let v = audio.VocalVoice.new_part(part)
+    let tilt: f32 = match part {
+        .Bass => 0.38
+        .Tenor => 0.46
+        .Alto => 0.56
+        .Soprano => 0.64
+    }
+    v.set_breath_tilt(tilt)
+    let vibrato = 4.3 + 0.077 * (seed % 19).to_f32()
+    v.trigger(
+        n.hz.to_f32(), count, 1.0, n.pan, vowel, to, 1.0, 6.0, 5.0,
+        0.27, 0.54, 14.0, vibrato, 4.35, n.slide_st.to_f32(),
+        (n.end_s - n.start_s).to_f32() * 1000.0, 0.0, seed,
+    )
+    let gain = db_to_linear(n.level_db).to_f64()
+    let env_osc = SwellEnv.new(n.crest_s - n.start_s, n.end_s - n.start_s, 48000.0)
+    let sink = Sink48.new(e.track, start_48, count, count, count)
+    for i in 0..sink.limit {
+        let (l, r) = v.step()
+        let level = gain * env_osc.next(i)
+        sink.push(mut e.track, i, (l.to_f64() * level).to_f32(), (r.to_f64() * level).to_f32())
+    }
+    sink.finish(mut e.track, n.start_s)
+}
+
+/// A wordless, breath-driven 5-formant SATB choir line (auto-voiced from pitch).
+pub fn Ensemble.sing(mut e: Ensemble, n: Swell, vowel: audio.Vowel, to: audio.Vowel) {
+    sing_with_part(mut e, n, auto_voice_part(n.hz), vowel, to)
+}
+
+/// Like `Ensemble.sing`, selecting an explicit 5-formant SATB `VoicePart`.
+pub fn Ensemble.sing_part(mut e: Ensemble, n: Swell, part: audio.VoicePart, vowel: audio.Vowel, to: audio.Vowel) {
+    sing_with_part(mut e, n, part, vowel, to)
+}
+
+/// Breath and bell settle on the written crest (2x oversampled `BraamHorn` with dynamic bell flare
+/// and pitch key-tracking). The extra pair of players leans `interval` semitones away.
+pub fn Ensemble.brass(mut e: Ensemble, n: Swell, interval: f32, grit: f32) {
+    let (start_48, count) = n.span_at(audio.SR)
+    if count == 0 { return }
+    let g = audio.clamp_f32(if std.f32.is_finite(grit) { grit } else { 0.0 }, 0.0, 1.0)
+    let horns = audio.BraamHorn.new()
+    horns.set_character(0.38, 0.25 + 0.35 * g, 0.10 + 0.10 * g)
+    let bloom = ((n.crest_s - n.start_s) * 1000.0).to_f32()
+    horns.trigger(n.hz.to_f32(), 1.0, count, bloom, grit, interval, 0.0)
+    let base = horns.target_oct
+    let level = db_to_linear(n.level_db).to_f64()
+    let (l, r) = ensemble_pan(n.pan)
+    let env_osc = SwellEnv.new(n.crest_s - n.start_s, n.end_s - n.start_s, 48000.0)
+    let pl = level * l
+    let pr = level * r
+    let sink = Sink48.new(e.track, start_48, count, count, count)
+    for i in 0..sink.limit {
+        if (i & 63) == 0 {
+            let octaves = n.slide_st * i.to_f64() / (12.0 * count.to_f64())
+            horns.target_oct = base + octaves.to_f32()
+            horns.update_quantum()
+        }
+        let (a, b, _, _) = horns.step()
+        let env = env_osc.next(i)
+        sink.push(mut e.track, i, (a.to_f64() * env * pl).to_f32(), (b.to_f64() * env * pr).to_f32())
+    }
+    sink.finish(mut e.track, n.start_s)
+}
+
+/// One membrane and its shell. The attack lands on the specified sample.
+pub fn Ensemble.drum(mut e: Ensemble, time_s: f64, root_hz: f32, decay_s: f32, level_db: f32) {
+    if !(time_s >= 0.0 && root_hz > 0.0 && decay_s > 0.0) { return }
+    let sr = ensemble_sr(e.track)
+    let start_48 = (time_s * 48000.0 + 0.5).to_u64()
+    let drum = audio.CinemaDrum.new()
+    let level = db_to_linear(level_db)
+    drum.trigger(root_hz, 1.0, decay_s * 1000.0, 0.83, 0.44, 0.0, start_48 + 5497, audio.SubPhaseLock {})
+    let max_48 = if sr == audio.SR { 0u64 } else { ((decay_s.to_f64() + 0.5) * 48000.0).to_u64() }
+    let sink = Sink48.new(e.track, start_48, std.u64.MAX, max_48, std.num.min<u64>(max_48, 48000u64))
+    let i = 0u64
+    while !drum.drained && i < sink.limit {
+        let (l, r, _, _) = drum.step(false)
+        sink.push(mut e.track, i, level * l, level * r)
+        i += 1
+    }
+    sink.finish(mut e.track, time_s)
+}
+
+/// Bowed bronze. Couples close inharmonic `CytomicSvf` pairs to one friction source at the track's
+/// native sample rate; their beats move across the stereo field and upper partials decay first.
+pub fn Ensemble.bronze(mut e: Ensemble, n: Swell) {
+    let sr = ensemble_sr(e.track)
+    let srf = sr.to_f64()
+    let sr32 = sr.to_f32()
+    let (start, count) = n.span_at(sr)
+    if count == 0 { return }
+    let (l, r) = ensemble_pan(n.pan)
+    let gain = db_to_linear(n.level_db).to_f64()
+    let nyq_guard = srf * 0.402
+    let ratios: [f64; 9] = [1.0, 1.481, 2.636, 3.157, 4.093, 5.74, 6.863, 9.312, 12.416]
+    for k in 0..ratios.len {
+        let j = k.to_f64()
+        let centre = n.hz * ratios[k]
+        if centre > nyq_guard { break }
+        let width = 0.0083 + 0.0043 * std.f64.cos(3.71 * j)
+        let q = (33.0 + 11.0 * std.f64.sin(4.53 * j)).to_f32()
+        let a = audio.CytomicSvf.new_at_sr(centre.to_f32(), q, sr32)
+        let b = audio.CytomicSvf.new_at_sr((centre * (1.0 + width)).to_f32(), q, sr32)
+        let stroke = std.f64.TAU * (5.07 + 0.376 * j)
+        let tail = n.crest_s - n.start_s
+        let stop = tail + (n.end_s - n.crest_s) / (1.0 + 0.039 * j)
+        let units = std.num.min<u64>(count, (stop * srf).to_u64())
+        let base = 0.472 * gain / (1.0 + 0.114 * j) / std.f64.sqrt(ratios[k])
+        let gl = base * l
+        let gr = base * r
+        let total = e.track.samples.len() / 2
+        let limit = if start < total { std.num.min<u64>(units, total - start) } else { 0u64 }
+        let env_osc = SwellEnv.new(tail, stop, srf)
+        let jit_osc = Phasor.new(1.618 * j, stroke / srf)
+        for i in 0..limit {
+            let env = env_osc.next(i)
+            let jitter = 0.77 + 0.23 * jit_osc.c
+            jit_osc.advance()
+            if (i & 1023) == 1023 { jit_osc.renorm() }
+            let drive = (e.track.white_noise() * jitter).to_f32()
+            let x = a.step(.BandPass, drive).to_f64()
+            let y = b.step(.BandPass, drive).to_f64()
+            let idx = (start + i) * 2
+            e.track.samples[idx] = e.track.samples[idx] + ((x + 0.28 * y) * env * gl).to_f32()
+            e.track.samples[idx + 1] = e.track.samples[idx + 1] + ((y + 0.28 * x) * env * gr).to_f32()
+        }
+    }
+}
+
+priv fn ensemble_hall_cfg(decay_s: f32) -> AuxReverbConfig {
+    AuxReverbConfig {
+        decay_s
+        predelay_ms: 24.0
+        damp: 0.58
+        size: 1.0
+        early_level: 0.24
+        input_hpf_hz: 65.0
+        lf_ratio: 1.18
+        lf_xover_hz: 260.0
+        mod_depth: 8.5
+    }
+}
+
+priv fn ensemble_hall_impl(move e: Ensemble, decay_s: f32, return_db: f32, keep_tail: bool) -> audio.sfx.Track {
+    let tr = move e.track
+    let sr = ensemble_sr(tr)
+    let wet = run_fdn_interleaved(tr.samples.view_of(), sr, ensemble_hall_cfg(decay_s), keep_tail)
+    let gain = db_to_linear(return_db)
+    let wet_len = wet.samples.len()
+    if wet_len > tr.samples.len() {
+        tr.samples.reserve(wet_len - tr.samples.len())
+        for _ in tr.samples.len()..wet_len { tr.samples.push(0.0) }
+    }
+    for i in 0..wet_len {
+        tr.samples[i] = tr.samples[i] + wet.samples[i] * gain
+    }
+    move tr
+}
+
+/// One diffusing hall for all the players: 12-tap stereo early reflections, 65 Hz bass-preserving
+/// input HPF, 2-band LF warmth damping, and subtle quadrature modulation. Preserves `e.track`'s
+/// exact frame length so synced film stems stay aligned; use `Ensemble.hall_with_tail` to append
+/// the full decaying tail past the end of the track.
+pub fn Ensemble.hall(move e: Ensemble, decay_s: f32, return_db: f32) -> audio.sfx.Track {
+    ensemble_hall_impl(move e, decay_s, return_db, false)
+}
+
+/// Same upgraded hall as `Ensemble.hall`, appending the full decaying reverb tail (with a 20 ms
+/// cosine fade-out at the end) so standalone cues never truncate.
+pub fn Ensemble.hall_with_tail(move e: Ensemble, decay_s: f32, return_db: f32) -> audio.sfx.Track {
+    ensemble_hall_impl(move e, decay_s, return_db, true)
+}
+
+/// Additive stereo convolution hall using `audio.StereoConvolver` (resamples `ir` to the track's
+/// sample rate if needed, and appends the `ir_len - 1` tail when `keep_tail` is `true`).
+pub fn Ensemble.hall_convolve(move e: Ensemble, ir: audio.Buffer, return_db: f32, keep_tail: bool) -> audio.sfx.Track {
+    let tr = move e.track
+    let sr = ensemble_sr(tr)
+    let wet = convolve_stereo_interleaved(tr.samples.view_of(), ir, sr, keep_tail)
+    let gain = db_to_linear(return_db)
+    let wet_len = wet.samples.len()
+    if wet_len > tr.samples.len() {
+        tr.samples.reserve(wet_len - tr.samples.len())
+        for _ in tr.samples.len()..wet_len { tr.samples.push(0.0) }
+    }
+    for i in 0..wet_len {
+        tr.samples[i] = tr.samples[i] + wet.samples[i] * gain
+    }
+    move tr
+}
+
+test "ensemble: neither the desk nor its hall anticipates a cue; the room still rings after release" {
+    let e = Ensemble.new(500_000_000)
+    let phrase = Swell { start_s: 0.08, crest_s: 0.14, end_s: 0.22, hz: 293.66, level_db: -12.0 }
+    e.bow(phrase)
+    e.sing(Swell { hz: 146.83, slide_st: 0.5, ..phrase }, .O, .A)
+    let tr = e.hall(1.4, -8.0)
+    let body = 0.0f32
+    let tail = 0.0f32
+    for i in 0..tr.samples.len() {
+        let v = tr.samples[i]
+        assert std.f32.is_finite(v)
+        if i < 2 * 3840 { assert v == 0.0 }
+        if i < 2 * 10560 { body += v * v }
+        if i > 2 * 14400 { tail += v * v }
+    }
+    assert body > 0.01 && tail > 0.00001 && tail < body
+}
+
+priv fn ensemble_check_pair(a: [f32], b: [f32], silent_frames: u64) -> f64 {
+    assert a.len() == b.len()
+    let energy = 0.0f64
+    for i in 0..a.len() {
+        let v = a[i]
+        assert std.f32.is_finite(v) && v == b[i]
+        if i < silent_frames * 2 { assert v == 0.0 }
+        energy += v.to_f64() * v.to_f64()
+    }
+    energy
+}
+
+test "ensemble: brass, drum and bronze are finite, non-silent, causal and deterministic" {
+    let dur = 250_000_000u64
+    let cue = Swell { start_s: 0.04, crest_s: 0.10, end_s: 0.18, hz: 110.0, level_db: -6.0, slide_st: 1.0 }
+    let silent = 1920u64
+
+    let br1 = Ensemble.new(dur)
+    let br2 = Ensemble.new(dur)
+    br1.brass(cue, 7.0, 0.35)
+    br2.brass(cue, 7.0, 0.35)
+    assert ensemble_check_pair(br1.track.samples.view_of(), br2.track.samples.view_of(), silent) > 0.01
+
+    let dr1 = Ensemble.new(dur)
+    let dr2 = Ensemble.new(dur)
+    dr1.drum(0.04, 65.0, 0.15, -6.0)
+    dr2.drum(0.04, 65.0, 0.15, -6.0)
+    assert ensemble_check_pair(dr1.track.samples.view_of(), dr2.track.samples.view_of(), silent) > 0.01
+
+    let bz_cue = Swell { start_s: 0.04, crest_s: 0.10, end_s: 0.18, hz: 440.0, level_db: -6.0, pan: 0.2 }
+    let bz1 = Ensemble.new(dur)
+    let bz2 = Ensemble.new(dur)
+    bz1.bronze(bz_cue)
+    bz2.bronze(bz_cue)
+    assert ensemble_check_pair(bz1.track.samples.view_of(), bz2.track.samples.view_of(), silent) > 0.0001
+
+    let off = Ensemble.new(100_000_000u64)
+    let bad = Swell { start_s: 0.05, crest_s: 0.05, end_s: 0.10, hz: 220.0, level_db: -6.0 }
+    off.brass(bad, 0.0, 0.0)
+    off.bronze(Swell { hz: 0.0, ..cue })
+    off.drum(-0.1, 65.0, 0.1, -6.0)
+    off.drum(0.0, 0.0, 0.1, -6.0)
+    off.drum(0.0, 65.0, 0.0, -6.0)
+    for v in off.track.samples { assert v == 0.0 }
+}
+
+test "ensemble: bow has no 175 Hz cliff, hall_with_tail and hall_convolve preserve tail, and 44.1 kHz works" {
+    // Register resonances morph smoothly across the former 175 Hz split (< 1% across 0.2 Hz).
+    let (a0, w0, b0, c0) = bow_body_params(174.9)
+    let (a1, w1, b1, c1) = bow_body_params(175.1)
+    assert (a1 - a0).abs() / a0 < 0.01 && (w1 - w0).abs() / w0 < 0.01
+    assert (b1 - b0).abs() / b0 < 0.01 && (c1 - c0).abs() / c0 < 0.01
+    let dur = 300_000_000u64
+    let lo = Ensemble.new(dur)
+    let hi = Ensemble.new(dur)
+    lo.bow(Swell { start_s: 0.02, crest_s: 0.12, end_s: 0.26, hz: 174.5, level_db: -10.0 })
+    hi.bow(Swell { start_s: 0.02, crest_s: 0.12, end_s: 0.26, hz: 175.5, level_db: -10.0 })
+    let rms_lo = measure_rms_f64(lo.track.samples.view_of(), 960, 12480)
+    let rms_hi = measure_rms_f64(hi.track.samples.view_of(), 960, 12480)
+    assert rms_lo > 0.01 && rms_hi > 0.01
+    // Also check determinism of upgraded bow (AnalogPolySynth + TapeDrift + EnsembleChorus).
+    let lo2 = Ensemble.new(dur)
+    lo2.bow(Swell { start_s: 0.02, crest_s: 0.12, end_s: 0.26, hz: 174.5, level_db: -10.0 })
+    assert ensemble_check_pair(lo.track.samples.view_of(), lo2.track.samples.view_of(), 960u64) > 0.01
+
+    let tailed = lo.hall_with_tail(0.5, -6.0)
+    assert tailed.frames() > 14400u64 + 20000u64
+    assert measure_rms_f64(tailed.samples.view_of(), 15000, 26000) > 0.0002
+    assert tailed.samples[tailed.samples.len() - 1].abs() < 1.0e-5
+
+    let ir = audio.Buffer.silent(48000u32, 4800u64)
+    ir.samples[3200 * 2] = 0.6
+    ir.samples[3800 * 2 + 1] = 0.6
+    let conv = hi.hall_convolve(ir, -4.0, true)
+    assert conv.frames() == 14400u64 + 4799u64
+    assert measure_rms_f64(conv.samples.view_of(), 14400, 16800) > 0.0001
+
+    let e44 = Ensemble.new_at_sr(200_000_000u64, 44100u32)
+    e44.bow(Swell { start_s: 0.02, crest_s: 0.08, end_s: 0.16, hz: 220.0, level_db: -12.0 })
+    e44.sing_part(Swell { start_s: 0.02, crest_s: 0.08, end_s: 0.16, hz: 330.0, level_db: -14.0 }, .Alto, .A, .O)
+    let tr44 = e44.hall(0.4, -8.0)
+    assert tr44.sample_rate == 44100u32
+    assert measure_rms_f64(tr44.samples.view_of(), 1000, 7000) > 0.005
+    for v in tr44.samples { assert std.f32.is_finite(v) }
+}
+
+test "ensemble: Swell.span_at rejects NaN and inf across all fields" {
+    let base = Swell { start_s: 0.01, crest_s: 0.04, end_s: 0.08, hz: 220.0, level_db: -6.0 }
+    let (n32, i32, n64, i64) = (std.f32.NAN, std.f32.INFINITY, std.f64.NAN, std.f64.INFINITY)
+    let bads = [
+        Swell { pan: n32, ..base }, Swell { pan: i32, ..base },
+        Swell { level_db: n32, ..base }, Swell { level_db: std.f32.NEG_INFINITY, ..base },
+        Swell { slide_st: n64, ..base }, Swell { slide_st: i64, ..base },
+        Swell { start_s: n64, ..base }, Swell { crest_s: n64, ..base },
+        Swell { end_s: i64, ..base }, Swell { hz: i64, ..base },
+    ]
+    let e = Ensemble.new(100_000_000u64)
+    for b in bads {
+        assert b.span_at(audio.SR) == (0u64, 0u64)
+        e.bronze(b)
+    }
+    for v in e.track.samples { assert v == 0.0 }
+}

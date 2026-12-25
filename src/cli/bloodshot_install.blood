@@ -1,0 +1,516 @@
+/// Self-update fetch, verification, executable mode-bit policy, and staged installation for
+/// `bloodshot.cli`.
+namespace bloodshot.cli
+
+priv const DEFAULT_EXE_MODE: u16 = 493u16 // 0o755
+priv const MODE_PERM_MASK: u16 = 4095u16 // 0o7777 (special + rwx bits)
+priv const MODE_ALLOWED_MASK: u16 = 493u16 // 0o755 (drop special and group/other write bits)
+priv const MODE_EXEC_ANY: u16 = 73u16 // 0o111
+priv const MODE_EXEC_OWNER: u16 = 64u16 // 0o100
+
+priv fn resolve_self_exe() -> ExeResolution needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let invoked = match std.sys.Env.arg0_bytes() {
+        .Some(b) => b.to_str() ?? ""
+        .None => ""
+    }
+    if invoked.starts_with("/") && is_managed_path(invoked) {
+        return ExeResolution.Managed { path: invoked }
+    }
+    let raw_self = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return ExeResolution.Invalid { reason: "failed to query executable path" }
+    }
+    if raw_self.len() == 0 || !raw_self.starts_with("/") {
+        return ExeResolution.Invalid { reason: "could not determine absolute executable path" }
+    }
+    let canonical = try { std.sys.Fs.resolve(raw_self)? } catch {
+        std.sys.IoError { .. } => return ExeResolution.Invalid { reason: "failed to resolve executable path '$raw_self'" }
+    }
+    let checked = validate_exe_paths(invoked, raw_self, canonical)
+    let ExeResolution.Ok { path } = checked else { return checked }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return ExeResolution.Invalid { reason: "executable path '$path' does not exist" }
+    }
+    if st.kind != std.sys.FileKind.File {
+        return ExeResolution.Invalid { reason: "executable path '$path' is not a regular file" }
+    }
+    ExeResolution.Ok { path: path.clone() }
+}
+
+priv const CMD_REASON_MAX_BYTES: u64 = 160
+
+priv enum CmdResult {
+    Ok { stdout: str }
+    Exited { status: std.sys.Exit, stderr: str }
+    SpawnFailed
+}
+
+priv fn CmdResult.is_ok(r: CmdResult) -> bool {
+    r is .Ok { .. }
+}
+
+/// First non-empty line of `raw`, restricted to printable ASCII and capped in length so subprocess
+/// stderr stays safe and concise in a single-line diagnostic.
+priv fn sanitize_cmd_stderr(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let started = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\n' || b == '\r' {
+            if started { break }
+            continue
+        }
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            if !started && b == ' ' { continue }
+            started = true
+            if out.len() >= CMD_REASON_MAX_BYTES { break }
+            out.push_byte(b)
+        } else if started && out.len() < CMD_REASON_MAX_BYTES {
+            out.push_byte(' ')
+        }
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+priv fn CmdResult.failure_reason(r: CmdResult) -> str {
+    match r {
+        .Ok { .. } => "ok"
+        .SpawnFailed => "failed to start command"
+        .Exited { status, stderr } => {
+            let head = match status {
+                .Code { code } => "exit $code"
+                .Signal { number } => "signal $number"
+                .Unknown => "unknown exit status"
+            }
+            let detail = sanitize_cmd_stderr(stderr)
+            if detail.is_empty() { head } else { "$head: $detail" }
+        }
+    }
+}
+
+priv fn run_cmd_in(prog: str, cwd: str, args: Vec<str>) -> CmdResult needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .SpawnFailed
+    }
+    if ran.status is std.sys.Exit.Code { code: 0u8 } {
+        .Ok { stdout: ran.stdout }
+    } else {
+        .Exited { status: ran.status, stderr: ran.stderr }
+    }
+}
+
+priv fn run_cmd(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    run_cmd_in(prog, "", args).is_ok()
+}
+
+priv fn make_temp_dir(parent: str, prefix: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if parent.len() == 0 { return .None }
+    let tmpl = std.path.join(parent, "$prefix.XXXXXX")
+    let .Ok { stdout: out } = run_cmd_in("mktemp", "", ["-d", tmpl]) else { return .None }
+    let dir = trim_trailing_newlines(out)
+    if dir.len() == 0 || !dir.starts_with("/") { return .None }
+    let st = try { std.sys.Fs.lstat(dir)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if st.kind != std.sys.FileKind.Dir { return .None }
+    .Some(dir)
+}
+
+priv fn temp_base_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(val) && val.len() > 0 && val.starts_with("/") {
+        return val
+    }
+    "/tmp"
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_valid_target_mode(mode: u16) -> bool {
+    (mode & MODE_ALLOWED_MASK) == mode && (mode & MODE_EXEC_ANY) != 0u16
+}
+
+priv fn intended_exe_mode(existing_mode: u16) -> u16 {
+    let perms = existing_mode & MODE_ALLOWED_MASK
+    if perms == 0u16 { return DEFAULT_EXE_MODE }
+    if (perms & MODE_EXEC_ANY) == 0u16 { return perms | MODE_EXEC_OWNER }
+    perms
+}
+
+priv fn mode_to_octal(mode: u16) -> str {
+    let d3 = (mode >> 9u16) & 7u16
+    let d2 = (mode >> 6u16) & 7u16
+    let d1 = (mode >> 3u16) & 7u16
+    let d0 = mode & 7u16
+    "${d3}${d2}${d1}${d0}"
+}
+
+priv fn chmod_and_verify_fd(fd: std.os.Fd, target_mode: u16, want_id: std.sys.FileId) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to inspect extracted binary")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Some("extracted binary is not a regular file")
+    }
+    if st.file_id() != .Some(want_id) {
+        return .Some("extracted binary changed before setting permissions")
+    }
+    if std.sys.Fs.native_fd(fd).is_none() {
+        return .Some("cannot set executable mode on non-native filesystem")
+    }
+    try { std.os.fchmod(fd.borrow().raw_fd(), target_mode.to_u32())? } catch {
+        std.os.Errno { code } => return .Some("failed to set permissions on extracted binary (errno $code)")
+    }
+    let after = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to verify permissions on extracted binary")
+    }
+    let actual = after.mode & MODE_PERM_MASK
+    if after.kind != std.sys.FileKind.File || after.file_id() != .Some(want_id) {
+        return .Some("extracted binary changed while verifying permissions")
+    }
+    if actual != target_mode {
+        return .Some("extracted binary mode mismatch (got ${mode_to_octal(actual)}, expected ${mode_to_octal(target_mode)})")
+    }
+    .None
+}
+
+priv fn apply_staged_mode(path: str, target_mode: u16) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    if !is_valid_target_mode(target_mode) {
+        return .Some("refusing to apply invalid executable mode ${mode_to_octal(target_mode)}")
+    }
+    let initial = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return .Some("extracted binary missing")
+    }
+    if initial.kind != std.sys.FileKind.File {
+        return .Some("extracted binary is not a regular file")
+    }
+    let .Some(want_id) = initial.file_id() else {
+        return .Some("failed to identify extracted binary before setting permissions")
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to open extracted binary without following symlinks")
+    }
+    let fd_err = chmod_and_verify_fd(fd, target_mode, want_id)
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    match fd_err {
+        .Some(reason) => return .Some(reason)
+        .None => {}
+    }
+    let verified = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return .Some("extracted binary missing after setting permissions")
+    }
+    let actual = verified.mode & MODE_PERM_MASK
+    if verified.kind != std.sys.FileKind.File || verified.file_id() != .Some(want_id) || actual != target_mode {
+        return .Some("extracted binary changed or mode mismatch after setting permissions")
+    }
+    .None
+}
+
+priv fn fetch_manifest(tmp_path: str) -> Option<ReleaseManifest> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let url = manifest_url()
+    let res = run_cmd_in("curl", "", [
+        "-fsS",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--retry", "2",
+        "--max-time", "30",
+        "-A", user_agent(),
+        "-o", tmp_path.clone(),
+        url.clone(),
+    ])
+    if !res.is_ok() {
+        let reason = res.failure_reason()
+        std.sys.Stdio.eprintln("bloodshot update: failed to fetch $url ($reason)")
+        return .None
+    }
+    let body = try { std.sys.Fs.read(tmp_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to read downloaded manifest")
+            return .None
+        }
+    }
+    let parsed = try { std.json.decode_bytes<ReleaseManifest>(body.view_of())? } catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: invalid manifest at byte $at (expected $expected)")
+            return .None
+        }
+    }
+    .Some(parsed)
+}
+
+priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let .Some(manifest_dir) = make_temp_dir(temp_base_dir(), "bloodshot-update") else {
+        std.sys.Stdio.eprintln("bloodshot update: failed to create temporary directory")
+        return 1u8
+    }
+    defer { remove_tree_quiet(manifest_dir) }
+
+    let manifest_file = std.path.join(manifest_dir, "manifest.json")
+    let .Some(m) = fetch_manifest(manifest_file) else { return 1u8 }
+    let latest = m.release.version
+    if latest == BLOODSHOT_VERSION {
+        let _ = bloodshot.write_stdout("up to date: bloodshot $BLOODSHOT_VERSION ($BLOODSHOT_CHANNEL)\n")
+        return 0u8
+    }
+
+    let .Some(target) = m.release.targets.macos_arm64 else {
+        std.sys.Stdio.eprintln("bloodshot update: no macos-arm64 target in manifest for $latest")
+        return 1u8
+    }
+
+    if check_only {
+        let _ = bloodshot.write_stdout("update available: bloodshot $BLOODSHOT_VERSION -> $latest ($BLOODSHOT_CHANNEL)\n")
+        return 0u8
+    }
+
+    if BLOODSHOT_VERSION == "0.0.0-local" {
+        std.sys.Stdio.eprintln("bloodshot update: refusing to self-update a source build (0.0.0-local)")
+        return 1u8
+    }
+
+    let exe = match resolve_self_exe() {
+        .Ok { path } => path
+        .Managed { path } => {
+            std.sys.Stdio.eprintln("bloodshot update: install at '$path' is externally managed; update via its package manager")
+            return 1u8
+        }
+        .Invalid { reason } => {
+            std.sys.Stdio.eprintln("bloodshot update: $reason")
+            return 1u8
+        }
+    }
+
+    let exe_stat = try { std.sys.Fs.lstat(exe)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to inspect executable '$exe'")
+            return 1u8
+        }
+    }
+    if exe_stat.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("bloodshot update: executable path '$exe' is not a regular file")
+        return 1u8
+    }
+    let target_mode = intended_exe_mode(exe_stat.mode)
+
+    if !is_valid_sha256(target.sha256) {
+        std.sys.Stdio.eprintln("bloodshot update: invalid SHA-256 digest in manifest")
+        return 1u8
+    }
+
+    let .Some(dl_url) = resolve_download_url(target.url) else {
+        std.sys.Stdio.eprintln("bloodshot update: rejected untrusted download URL in manifest")
+        return 1u8
+    }
+
+    let exe_dir = try { std.path.parent(exe)? } catch {
+        std.NotFound {} => {
+            std.sys.Stdio.eprintln("bloodshot update: could not determine parent directory for '$exe'")
+            return 1u8
+        }
+    }
+
+    let .Some(stage_dir) = make_temp_dir(exe_dir, ".bloodshot-update") else {
+        std.sys.Stdio.eprintln("bloodshot update: failed to create staging directory in '$exe_dir'")
+        return 1u8
+    }
+    defer { remove_tree_quiet(stage_dir) }
+
+    let tarball = std.path.join(stage_dir, "bloodshot.tar.gz")
+    if !run_cmd("curl", [
+        "-fsSL",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--proto-redir", "=https",
+        "--retry", "2",
+        "--max-time", "120",
+        "-A", user_agent(),
+        "-o", tarball.clone(),
+        dl_url,
+    ]) {
+        std.sys.Stdio.eprintln("bloodshot update: download failed")
+        return 1u8
+    }
+
+    let tb_stat = try { std.sys.Fs.lstat(tarball)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to inspect downloaded archive")
+            return 1u8
+        }
+    }
+    if tb_stat.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("bloodshot update: downloaded archive is not a regular file")
+        return 1u8
+    }
+    if target.size > 0 && tb_stat.len != target.size {
+        std.sys.Stdio.eprintln("bloodshot update: downloaded size mismatch (got ${tb_stat.len}, expected ${target.size})")
+        return 1u8
+    }
+
+    let sum_file = std.path.join(stage_dir, "expected.sha256")
+    let sum_line = "${target.sha256}  bloodshot.tar.gz\n"
+    try { std.sys.Fs.write_atomic(sum_file, sum_line)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to write checksum file")
+            return 1u8
+        }
+    }
+    if !run_cmd_in("shasum", stage_dir, ["-a", "256", "-c", "expected.sha256"]).is_ok() {
+        std.sys.Stdio.eprintln("bloodshot update: SHA-256 verification failed")
+        return 1u8
+    }
+
+    if !run_cmd("tar", [
+        "--no-same-owner",
+        "--no-same-permissions",
+        "-xzf", tarball,
+        "-C", stage_dir.clone(),
+        "--",
+        "bloodshot",
+    ]) {
+        std.sys.Stdio.eprintln("bloodshot update: failed to extract release archive")
+        return 1u8
+    }
+
+    let staged = std.path.join(stage_dir, "bloodshot")
+    let staged_stat = try { std.sys.Fs.lstat(staged)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: extracted binary missing")
+            return 1u8
+        }
+    }
+    if staged_stat.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("bloodshot update: extracted binary is not a regular file")
+        return 1u8
+    }
+
+    let req_arg = "-R=$UPDATE_REQUIREMENT"
+    if !run_cmd("codesign", ["--verify", "--strict", "--check-notarization", req_arg, staged.clone()]) {
+        std.sys.Stdio.eprintln("bloodshot update: codesign update requirement verification failed")
+        return 1u8
+    }
+
+    if apply_staged_mode(staged, target_mode) is .Some(reason) {
+        std.sys.Stdio.eprintln("bloodshot update: $reason")
+        return 1u8
+    }
+
+    try { std.sys.Fs.rename(staged, exe)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to replace $exe")
+            return 1u8
+        }
+    }
+
+    let _ = bloodshot.write_stdout("updated bloodshot $BLOODSHOT_VERSION -> $latest ($BLOODSHOT_CHANNEL)\n")
+    0u8
+}
+
+test "bloodshot.cli: make_temp_dir creates a private unique dir and resolve_self_exe resolves regular file" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("target")?
+        let root = std.sys.Fs.resolve("target")?
+        let .Some(d1) = make_temp_dir(root, ".bloodshot-cli-test") else { assert false; return () }
+        defer { remove_tree_quiet(d1) }
+        let .Some(d2) = make_temp_dir(root, ".bloodshot-cli-test") else { assert false; return () }
+        defer { remove_tree_quiet(d2) }
+        assert d1 != d2
+        assert d1.starts_with(root)
+        assert std.sys.Fs.lstat(d1)?.kind == std.sys.FileKind.Dir
+        let .Ok { path } = resolve_self_exe() else { assert false; return () }
+        assert path.starts_with("/")
+        assert std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.File
+    }
+}
+
+test "bloodshot.cli: intended_exe_mode preserves sanitized executable bits" {
+    assert intended_exe_mode(0u16) == 493u16
+    assert intended_exe_mode(32768u16) == 493u16
+    assert intended_exe_mode(33261u16) == 493u16 // 0o100755 -> 0o755
+    assert intended_exe_mode(33256u16) == 488u16 // 0o100750 -> 0o750
+    assert intended_exe_mode(33216u16) == 448u16 // 0o100700 -> 0o700
+    assert intended_exe_mode(33133u16) == 365u16 // 0o100555 -> 0o555
+    assert intended_exe_mode(35309u16) == 493u16 // 0o104755 -> 0o755
+    assert intended_exe_mode(34285u16) == 493u16 // 0o102755 -> 0o755
+    assert intended_exe_mode(33279u16) == 493u16 // 0o100777 -> 0o755
+    assert intended_exe_mode(33277u16) == 493u16 // 0o100775 -> 0o755
+    assert intended_exe_mode(33188u16) == 484u16 // 0o100644 -> 0o744
+    assert intended_exe_mode(33152u16) == 448u16 // 0o100600 -> 0o700
+    assert mode_to_octal(493u16) == "0755" && mode_to_octal(448u16) == "0700" && mode_to_octal(2541u16) == "4755"
+    assert is_valid_target_mode(493u16) && is_valid_target_mode(448u16)
+    assert !is_valid_target_mode(420u16) && !is_valid_target_mode(511u16) && !is_valid_target_mode(2541u16)
+}
+
+test "bloodshot.cli: apply_staged_mode restores mode under umask and rejects symlinks" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.sys.Fs.make_dir_all("target")?
+        let root = std.sys.Fs.resolve("target")?
+        let .Some(dir) = make_temp_dir(root, ".bloodshot-mode-test") else { assert false; return () }
+        defer { remove_tree_quiet(dir) }
+
+        let src = std.path.join(dir, "bloodshot")
+        std.sys.Fs.write_atomic(src, "#!/bin/sh\n")?
+        assert run_cmd("chmod", ["0755", src.clone()])
+        let tb = std.path.join(dir, "rel.tar.gz")
+        assert run_cmd("tar", ["-czf", tb.clone(), "-C", dir.clone(), "bloodshot"])
+
+        let out77 = std.path.join(dir, "u077")
+        std.sys.Fs.make_dir_all(out77)?
+        let cmd77 = "umask 0077 && tar --no-same-owner --no-same-permissions -xzf \"$1\" -C \"$2\" -- bloodshot"
+        assert run_cmd("sh", ["-c", cmd77, "--", tb.clone(), out77.clone()])
+        let f77 = std.path.join(out77, "bloodshot")
+        assert (std.sys.Fs.lstat(f77)?.mode & MODE_PERM_MASK) == 448u16
+        assert apply_staged_mode(f77, 493u16).is_none()
+        assert (std.sys.Fs.lstat(f77)?.mode & MODE_PERM_MASK) == 493u16
+        assert apply_staged_mode(f77, 448u16).is_none()
+        assert (std.sys.Fs.lstat(f77)?.mode & MODE_PERM_MASK) == 448u16
+
+        let out133 = std.path.join(dir, "u133")
+        std.sys.Fs.make_dir_all(out133)?
+        let cmd133 = "umask 0133 && tar --no-same-owner --no-same-permissions -xzf \"$1\" -C \"$2\" -- bloodshot"
+        assert run_cmd("sh", ["-c", cmd133, "--", tb, out133.clone()])
+        let f133 = std.path.join(out133, "bloodshot")
+        assert (std.sys.Fs.lstat(f133)?.mode & MODE_PERM_MASK) == 420u16
+        assert apply_staged_mode(f133, 493u16).is_none()
+        assert (std.sys.Fs.lstat(f133)?.mode & MODE_PERM_MASK) == 493u16
+
+        let target_file = std.path.join(dir, "target.bin")
+        std.sys.Fs.write_atomic(target_file, "data")?
+        assert run_cmd("chmod", ["0600", target_file.clone()])
+        let link = std.path.join(dir, "link.bin")
+        std.sys.Fs.symlink(target_file, link)?
+        assert apply_staged_mode(link, 493u16).is_some()
+        assert (std.sys.Fs.lstat(target_file)?.mode & MODE_PERM_MASK) == 384u16
+
+        assert apply_staged_mode(dir, 493u16).is_some()
+        assert apply_staged_mode(std.path.join(dir, "missing"), 493u16).is_some()
+        assert apply_staged_mode(target_file, 420u16).is_some()
+        assert apply_staged_mode(target_file, 2541u16).is_some()
+        assert (std.sys.Fs.lstat(target_file)?.mode & MODE_PERM_MASK) == 384u16
+    }
+}
+
+test "bloodshot.cli: CmdResult.failure_reason formats status and sanitizes stderr" {
+    assert (CmdResult.SpawnFailed).failure_reason() == "failed to start command"
+    let empty_err = CmdResult.Exited { status: .Code { code: 22u8 }, stderr: "  \n\r\n" }
+    assert empty_err.failure_reason() == "exit 22"
+    let sig_err = CmdResult.Exited { status: .Signal { number: 9u8 }, stderr: "" }
+    assert sig_err.failure_reason() == "signal 9"
+    let unk_err = CmdResult.Exited { status: .Unknown, stderr: "" }
+    assert unk_err.failure_reason() == "unknown exit status"
+    let noisy = CmdResult.Exited {
+        status: .Code { code: 6u8 }
+        stderr: "\n  curl: (6)\x1b[31m Could not resolve host\nsecond line ignored"
+    }
+    assert noisy.failure_reason() == "exit 6: curl: (6) [31m Could not resolve host"
+    let long_raw = std.bytes.Bytes.new()
+    for _ in 0..200 { long_raw.push_byte('x') }
+    let long_s = long_raw.to_str() ?? ""
+    assert sanitize_cmd_stderr(long_s).len() == CMD_REASON_MAX_BYTES
+}

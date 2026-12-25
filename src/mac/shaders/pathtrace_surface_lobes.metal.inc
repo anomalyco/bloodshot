@@ -1,0 +1,347 @@
+    // At grazing incidence a bump may not flip a closed interface.
+    float slope = dot(delta,view);
+    if (slope < 0) delta *= min(1.f,.8f*dot(n,view)/(-slope));
+    f = reframe(f, normalize(n+delta));
+    if (!(has_maps && o.scatter.w > 0)) coatFrame = f;
+    return Surface{f,coatFrame,saturate(base),saturate(rough),saturate(coatRough),front,water,ao,level,metallic,emission,pitch,geometric,
+        tissue,float2(0),mc,effCoat};
+}
+
+float3 axes_local(Frame f, float3 x) { return float3(dot(x,f.t),dot(x,f.b),dot(x,f.n)); }
+// Elliptical GGX in the material frame. The same axes enter D, Smith G,
+// the visible-normal sampler and its solid-angle Jacobian.
+struct Lobes { float3 kd, f0, boost, substrate; float3 coatBoost, returnPath;
+    float3 fuzzColor, fuzzLtc;
+    device const Object *material;
+    float footprint, tail, diffuseRough, fuzzWeight, pf;
+    float2 alpha;
+    float coat, gloss, ps, pc;
+    Frame frame, coatFrame;
+    bool regolith;
+    float through;
+    float3 facet;
+    float fiberRadius;
+    Fiber strand;
+    float4 coatParam;
+    float filmNm;
+    };
+Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank &bank) {
+    Lobes m;
+    m.frame = s.frame;
+    m.coatFrame = s.coatFrame;
+    m.through = o.finish.w==0 ? max(0.f, o.lamp.z) : 0.f;
+    m.facet = s.geometric;
+    m.footprint=s.footprint;
+    m.regolith = has_regolith && o.finish.w == -2;
+    m.material=&o;
+    m.fuzzColor=float3(0);
+    m.fuzzLtc=float3(0);
+    m.fuzzWeight=0.f;
+    m.pf=0.f;
+    m.fiberRadius=has_fiber ? s.strand.y : 0.f;
+    if (has_fiber && m.fiberRadius!=0) {
+        float betaN=o.optic.x>0 ? max(.10f,o.optic.x) : .30f;
+        m.strand=fiber_finish(s.frame.b,view,s.strand.x,s.frame.n,abs(s.strand.y)==ribbon_radius,
+                              s.base,s.rough,betaN);
+        m.kd=0;
+        m.ps=1;
+        m.pc=0;
+        m.coat=0;
+        m.through=0;
+        m.diffuseRough=0;
+        m.alpha=float2(s.rough,betaN); m.gloss=s.rough;
+        return m;
+    }
+    bool inst=o.finish.w==0;
+    device const MatExt *ext=(has_mat_ext && inst) ? mat_ext_lookup(bank,o.label.x) : nullptr;
+    uint eb=(has_mat_ext && ext) ? ext->present_bits : 0u;
+    m.coat=has_coat && inst ? surface_coat(s,o) : 0.f;
+    m.diffuseRough=inst ? saturate(o.surface.y) : 0.f;
+    float sw=inst ? max(0.f,o.surface.z) : 1.f;
+    float3 st=inst ? saturate(o.spec_tint.xyz) : float3(1.f);
+    float baseIor=o.film.w;
+    float4 coatParam=o.coat;
+    float filmNm=o.film.x;
+    float aniso=o.optic.x;
+    if (has_mat_ext && eb!=0u) {
+        if (eb & kExtDiffRough) m.diffuseRough=saturate(mask_apply1(bank,ext->diffuse_roughness,m.diffuseRough,s.mask));
+        if (eb & kExtSpecWeight) sw=max(0.f,mask_apply1(bank,ext->specular_weight,sw,s.mask));
+        if (eb & kExtSpecTint) st=saturate(mask_apply3(bank,ext->specular_tint,st,s.mask));
+        if (eb & kExtBaseIor) baseIor=clamp(mask_apply1(bank,ext->base_ior,baseIor,s.mask),1.f,3.f);
+        if (eb & kExtCoatColor) coatParam.xyz=saturate(mask_apply3(bank,ext->coat_color,coatParam.xyz,s.mask));
+        if (eb & kExtCoatIor) coatParam.w=clamp(mask_apply1(bank,ext->coat_ior,coatParam.w,s.mask),1.f,3.f);
+        if (eb & kExtFilmNm) filmNm=clamp(mask_apply1(bank,ext->film_thickness_nm,filmNm,s.mask),0.f,1e6f);
+        if (eb & kExtAnisotropy) aniso=clamp(mask_apply1(bank,ext->anisotropy,aniso,s.mask),-1.f,1.f);
+        if ((eb & kExtDiffTrans) && o.lamp.z>=0.f) m.through=saturate(mask_apply1(bank,ext->diffuse_transmission,m.through,s.mask));
+    }
+    m.coatParam=coatParam;
+    m.filmNm=filmNm;
+    float baseF=normal_R(baseIor);
+    float relative=normal_R(baseIor/coatParam.w);
+    float dielectric_raw=mix(baseF,relative,m.coat);
+    float dielectric=min(1.f,dielectric_raw*sw);
+    // A matched interface vanishes, including its grazing Fresnel tail.
+    m.tail=mix(min(1.f,sw*saturate(25*dielectric_raw)),1.f,s.metallic);
+    m.f0 = mix(min(float3(1.f),dielectric*st),s.base,s.metallic);
+    m.kd = s.base*(1-s.metallic)*s.ao;
+    m.f0*=1-.94f*s.water;
+    float aspect = sqrt(1-.92f*abs(aniso));
+    float2 axes = float2(1/aspect,aspect);
+    float coatRough=s.coatRough;
+    // Widen waxy clearcoat over large ray footprints on thin foliage to prevent sparkle.
+    if (m.coat>0 && m.through>0 && s.footprint>0) {
+        float fp=saturate(s.footprint*18.f);
+        coatRough=sqrt(saturate(coatRough*coatRough+fp*fp*.14f));
+    }
+    float alpha=sq(s.rough);
+    if (m.coat>0) alpha=sqrt(min(1.f,sq(alpha)+2*m.coat*sq(sq(coatRough))));
+    m.alpha = max(float2(.005f),alpha*(aniso<0 ? axes.yx : axes));
+    m.gloss = max(.005f,sq(coatRough));
+    bool lambert=has_standard && inst && o.cone.w==0 && m.coat==0 && s.metallic==0 && s.rough==0 && s.water==0 && baseIor==1 &&
+        m.through==0 && m.tail==0 && all(m.f0==float3(0));
+    m.pc = .15f*m.coat;
+    m.ps = (1-m.pc)*clamp(peak(m.f0)/(peak(m.f0)+peak(m.kd)+1e-6f),.16f,1.f);
+    if (!has_standard || o.finish.w < 0 || lambert || (peak(m.f0)==0 && m.coat==0 && m.tail==0)) {
+        m.ps = 0; m.pc = 0;
+        if (!has_standard || o.finish.w < 0) m.kd = s.base;
+        else if (lambert) m.alpha=float2(0);
+    }
+    // Turquin: the missing white-furnace energy is 1-Ess. Re-distribute
+    // it over the visible lobe, tinting each extra event by F0. The PDF
+    // stays the VNDF mixture; MIS and path throughput see the same BRDF.
+    m.boost=float3(1);
+    m.coatBoost=1; m.returnPath=1;
+    float underWeight=peak(m.kd);
+    if (m.ps>0) {
+        float3 v=axes_local(m.frame,view), coatR=0, trans=1;
+        float2 E=directional_albedo(bank,v,sqrt(alpha),aniso);
+        m.boost+=m.f0*((1-E.x)/max(.0001f,E.x));
+        // The second channel integrates the Schlick tail. Reserve that
+        // energy too before allowing light to return through the pigment.
+        float3 albedo=m.boost*(m.f0*E.x+(1-m.f0)*(m.tail*E.y));
+        m.substrate=saturate(1-albedo);
+        if (m.coat>0) {
+            float3 vc=axes_local(m.coatFrame,view);
+            vc.z=max(1e-5f,vc.z);
+            float2 Ec=directional_albedo(bank,vc,coatRough,0);
+            float3 Fc=has_mat_ext ? coat_fresnel_ext(1.f,o,m.coat,coatParam.w,filmNm) : coat_fresnel(1.f,o);
+            m.coatBoost+=Fc*((1-Ec.x)/max(.0001f,Ec.x));
+            float3 reflected=saturate(m.coatBoost*(Fc*Ec.x+(1-Fc)*Ec.y));
+            float3 base=saturate(albedo+m.substrate*m.kd);
+            float3 fraction=saturate(albedo/max(base,float3(1e-6f)))*(1-alpha);
+            m.returnPath=(1-reflected)*coat_delta(coatParam,vc.z,base,fraction)*coat_path(coatParam,vc.z);
+            coatR=m.coat*reflected; trans=mix(float3(1),m.returnPath,m.coat);
+        }
+        float wc=peak(coatR), ws=peak(trans*albedo), wd=peak(trans*m.substrate*m.kd), wt=wc+ws+wd;
+        underWeight=wt;
+        if (wt>1e-6f) {
+            m.pc=m.coat>0 ? clamp(wc/wt,m.coat*mix(.25f,.05f,coatRough),.95f) : 0.f;
+            m.ps=ws<=1e-6f ? 0.f : (1-m.pc)*(wd<=1e-6f ? 1.f : clamp(ws/max(ws+wd,1e-6f),mix(.25f,.05f,sqrt(alpha)),.98f));
+        } else {
+            m.pc=0.f; m.ps=0.f;
+        }
+    } else m.substrate=float3(1);
+    float fwRaw=inst ? o.fuzz.w : 0.f;
+    if (has_fuzz && has_mat_ext && (eb & kExtFuzzWeight)) fwRaw=saturate(mask_apply1(bank,ext->fuzz_weight,fwRaw,s.mask));
+    if (has_fuzz && inst && fwRaw>0.f) {
+        float fw=saturate(fwRaw);
+        float fr=o.surface.x;
+        if (has_mat_ext && (eb & kExtFuzzRough)) fr=saturate(mask_apply1(bank,ext->fuzz_roughness,fr,s.mask));
+        float3 v=axes_local(m.frame,view);
+        float3 ltc=fuzz_ltc(max(1e-5f,v.z),clamp(fr,.01f,1.f));
+        if (ltc.x>=1e-5f && ltc.z>=1e-5f) {
+            float3 fc=saturate(o.fuzz.xyz);
+            if (has_mat_ext && (eb & kExtFuzzColor)) fc=saturate(mask_apply3(bank,ext->fuzz_color,fc,s.mask));
+            m.fuzzWeight=fw;
+            m.fuzzColor=fc;
+            m.fuzzLtc=ltc;
+            float wf=fw*ltc.z*peak(fc);
+            float wu=(1.f-fw*ltc.z)*underWeight;
+            if (wf>1e-6f) {
+                float pf=wu<=1e-6f ? 1.f : clamp(wf/(wf+wu),.05f*fw,.95f);
+                m.pf=pf;
+                float keep=1.f-pf;
+                m.pc*=keep; m.ps*=keep;
+            }
+        }
+    }
+    return m;
+}
+float ndf(float3 h, float2 a) {
+    float2 t = h.xy/a;
+    return 1/(pi*a.x*a.y*sq(dot(t,t)+sq(h.z)));
+}
+// Two-term Henyey-Greenstein particle phase function. The phase angle
+// here is between the light and the observer, not the propagation vectors.
+float particle_phase(float cosine, float g) {
+    float d=1+g*g-2*g*cosine;
+    return (1-g*g)/(d*sqrt(d));
+}
+
+// Hapke radiance factor times incident cosine, divided by pi. Shadow
+// hiding gives the opposition surge; H(mu) accounts for multiple grain
+// scattering. Preserve the Oren-Nayar rough facet term on the diffuse part.
+float3 hapke(float3 w, float cosine, float nl, float nv, float rough) {
+    float g=clamp(cosine,-1.f,1.f);
+    float opposition=1.32f/(1+sqrt((1-g)/max(1e-6f,1+g))/.066f);
+    float phase=.79f*particle_phase(g,.355f)+.21f*particle_phase(g,-.32f);
+    float3 gamma=sqrt(1-min(w,.76f));
+    float3 h=(1+2*nl)*(1+2*nv)/((1+2*nl*gamma)*(1+2*nv*gamma));
+    float3 factor=phase*(1+opposition)+(h-1)*rough;
+    float dust=1+.44f*pow5(1-nv)*saturate(-g);
+    return w*(dust*nl/(4*pi*(nl+nv)))*factor;
+}
+// A lamina has two cosine lobes sharing one albedo; reflection by the
+// waxy interface stays on the observer's side. Direct and continuation
+// rays must leave from the same side of the actual triangle.
+bool is_fiber(Lobes m) { return has_fiber && m.fiberRadius!=0; }
+bool receives(Lobes m,float3 l) { return is_fiber(m) || m.through>0 || dot(m.frame.n,l)>0 || (m.coat>0 && dot(m.coatFrame.n,l)>0); }
+float3 light_origin(Lobes m,float3 p,float3 l) {
+    if (is_fiber(m)) {
+        // Here p is unshifted. The ordinary 256-ulp offset can cross
+        // a fine shaft entirely. Keep a few ulps for triangle roundoff.
+        float bias=0x1p-20f*max(1.f,peak(abs(p)));
+        return p+m.facet*(dot(l,m.facet)<0 ? -bias : bias);
+    }
+    // p has already moved one offset toward the eye.
+    return m.through>0 && dot(m.frame.n,l)<0 ? ray_origin(p,-2*m.facet) : p;
+}
+Response evaluate(Lobes m, float3 view, float3 light) {
+    if (is_fiber(m)) return fiber_evaluate(m.strand,m.frame.b,light);
+    float3 v=axes_local(m.frame,view), l=axes_local(m.frame,light);
+    float3 vc=m.coat>0 ? axes_local(m.coatFrame,view) : v;
+    float3 lc=m.coat>0 ? axes_local(m.coatFrame,light) : l;
+    vc.z=max(1e-5f,vc.z);
+    Response r={float3(0),float3(0),0.f};
+    float pf=has_fuzz && m.pf>0.f ? min(m.pf,max(0.f,1.f-m.ps-m.pc)) : 0.f;
+    float pd=has_fuzz && m.pf>0.f ? max(0.f,1.f-m.ps-m.pc-pf) : (1-m.ps-m.pc);
+    if (l.z<=0) {
+        if (m.through>0 && l.z<0) {
+            float amount=m.through*(-l.z/pi);
+            // Energy-conserving Beer-Lambert chromatic enrichment for backlit lamina:
+            // identity on neutral grays and on the peak channel, richer on colored leaves.
+            float3 txTint=powr(saturate(m.kd/max(peak(m.kd),1e-4f)),float3(.42f));
+            float3 kd=m.kd*m.substrate*txTint;
+            if (m.coat>0) {
+                float4 cp=has_mat_ext ? m.coatParam : m.material->coat;
+                kd*=mix(float3(1),m.returnPath*coat_path(cp,max(1e-5f,abs(lc.z))),m.coat);
+            }
+            r.diffuse=kd*amount;
+            r.pdf=amount*pd;
+        }
+        if (has_standard && (m.ps>0 || m.pc>0) && m.coat>0 && lc.z>0) {
+            float3 hc=normalize(vc+lc);
+            float2 a=float2(m.gloss);
+            float dc=ndf(hc,a)*smith(vc,a)/(4*vc.z);
+            float mu=saturate(dot(vc,hc));
+            float3 cf=has_mat_ext ? coat_fresnel_ext(mu,*m.material,m.coat,m.coatParam.w,m.filmNm) : coat_fresnel(mu,*m.material);
+            r.gloss=dc*m.coat*cf*smith(lc,a)*m.coatBoost;
+            r.pdf+=m.pc*dc;
+        }
+        if (has_fuzz && m.fuzzWeight>0.f) {
+            float att=1.f-m.fuzzWeight*m.fuzzLtc.z;
+            r.diffuse*=att; r.gloss*=att;
+        }
+        return r;
+    }
+    float3 h=normalize(v+l);
+    float nv=max(1e-5f,v.z), nl=saturate(l.z), vh=saturate(dot(v,h));
+    if (!has_standard || (m.ps == 0 && m.pc == 0)) {
+        if (has_standard && m.material->finish.w == 0) {
+            float3 pigment=m.diffuseRough>0.f ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv) : m.kd*(nl/pi);
+            if (!(has_fuzz && m.fuzzWeight>0.f))
+                return Response{pigment*(1-m.through),float3(0),(1-m.through)*nl/pi};
+            float att=1.f-m.fuzzWeight*m.fuzzLtc.z;
+            float df=fuzz_eval_ltc(float3(v.x,v.y,nv),l,m.fuzzLtc.x,m.fuzzLtc.y);
+            return Response{pigment*(1-m.through)*att,
+                            m.fuzzColor*(m.fuzzWeight*m.fuzzLtc.z*df),
+                            pd*(1-m.through)*nl/pi+pf*df};
+        }
+        float r2 = m.alpha.x;
+        float a = 1-.5f*r2/(r2+.33f), b = .45f*r2/(r2+.09f);
+        float s = max(0.f,dot(l,v)-nl*nv);
+        float rough=a+b*s/max(nl,nv);
+        float3 pigment=m.regolith ? hapke(m.kd,dot(l,v),nl,nv,rough) : m.kd*(nl/pi)*rough;
+        return Response{pigment*(1-m.through),float3(0),(1-m.through)*nl/pi};
+    }
+    if (m.ps > 0) {
+        float3 f = mix(m.f0,float3(1),m.tail*pow5(1-vh));
+        float d = ndf(h,m.alpha)*smith(v,m.alpha)/(4*nv);
+        float3 baseDiff=m.diffuseRough>0.f
+            ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*min(1-f,m.substrate)
+            : m.kd*min(1-f,m.substrate)*(nl/pi);
+        r = Response{baseDiff,d*f*smith(l,m.alpha)*m.boost,pd*(1-m.through)*nl/pi+m.ps*d};
+        if (has_procedural && m.material->finish.w==0 && m.material->cone.w==8 && !(has_fuzz && m.fuzzWeight>0.f)) {
+            // Short pile: Charlie NDF and Neubelt visibility. A convex
+            // mixture below the coat. For inverse width <= 2, D <= 2/pi
+            // and nl/(nl+nv-nl*nv) <= 1, so this lobe returns at most one.
+            // The existing cosine + VNDF proposal still covers both lobes.
+            float inv=2/(1+sqrt(m.alpha.x*m.alpha.y));
+            float pile=(2+inv)*pow(saturate(1-h.z*h.z),.5f*inv)/(2*pi);
+            float w=.187f*saturate(m.material->finish.y)*(1-saturate(m.material->emit.w));
+            r.diffuse*=1-w;
+            r.gloss=mix(r.gloss,float3(pile*nl/(4*(nl+nv-nl*nv))),w);
+        }
+    } else {
+        float3 baseDiff=m.diffuseRough>0.f ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*m.substrate : m.kd*m.substrate*(nl/pi);
+        r = Response{baseDiff,float3(0),(has_fuzz && m.pf>0.f ? pd : (1-m.pc))*(1-m.through)*nl/pi};
+    }
+    if (m.coat > 0) {
+        device const Object &o=*m.material;
+        float4 cp=has_mat_ext ? m.coatParam : o.coat;
+        float3 transmit=mix(float3(1),m.returnPath*coat_path(cp,max(1e-5f,abs(lc.z))),m.coat);
+        r.diffuse *= transmit;
+        r.gloss *= transmit;
+        if (lc.z > 0) {
+            float3 hc=normalize(vc+lc);
+            float2 a = float2(m.gloss);
+            float dc = ndf(hc,a)*smith(vc,a)/(4*vc.z);
+            float mu=saturate(dot(vc,hc));
+            float3 fc=m.coat*(has_mat_ext ? coat_fresnel_ext(mu,o,m.coat,cp.w,m.filmNm) : coat_fresnel(mu,o));
+            r.gloss += dc*fc*smith(lc,a)*m.coatBoost;
+            r.pdf += m.pc*dc;
+        }
+    }
+    r.diffuse*=1-m.through;
+    if (has_fuzz && m.fuzzWeight>0.f) {
+        float att=1.f-m.fuzzWeight*m.fuzzLtc.z;
+        float df=fuzz_eval_ltc(float3(v.x,v.y,nv),l,m.fuzzLtc.x,m.fuzzLtc.y);
+        r.diffuse*=att;
+        r.gloss=r.gloss*att+m.fuzzColor*(m.fuzzWeight*m.fuzzLtc.z*df);
+        r.pdf+=pf*df;
+    }
+    return r;
+}
+float3 probe_albedo(Lobes m) {
+    float4 cp=has_mat_ext ? m.coatParam : m.material->coat;
+    float3 a=m.coat<=0 ? m.kd : m.kd*mix(float3(1),m.returnPath*coat_path(cp,2.f/3),m.coat);
+    if (has_fuzz && m.fuzzWeight>0.f) a*=1.f-m.fuzzWeight*m.fuzzLtc.z;
+    return a;
+}
+float3 scatter(Lobes m, float3 view, float3 r) {
+    if (is_fiber(m)) return fiber_scatter(m.strand,m.frame.b,r);
+    Frame f = m.frame;
+    float2 xy=polar(r.x)*sqrt(r.y);
+    float pf=has_fuzz && m.pf>0.f ? min(m.pf,max(0.f,1.f-m.ps-m.pc)) : 0.f;
+    if (has_fuzz && pf>0.f && r.z >= 1.f-pf) {
+        float3 lv=axes_local(f,view);
+        lv.z=max(1e-5f,lv.z);
+        float3 ll=fuzz_sample_ltc(lv,xy,sqrt(max(0.f,1.f-r.y)),m.fuzzLtc.x,m.fuzzLtc.y);
+        return f.t*ll.x+f.b*ll.y+f.n*ll.z;
+    }
+    if (r.z >= m.ps+m.pc) {
+        float side = (has_fuzz && pf>0.f)
+            ? (r.z < (1.f-pf)-m.through*max(0.f,1.f-pf-m.ps-m.pc) ? 1.f : -1.f)
+            : (r.z < 1-m.through*(1-m.ps-m.pc) ? 1.f : -1.f);
+        return f.t*xy.x+f.b*xy.y+f.n*(side*sqrt(1-r.y));
+    }
+    // Heitz visible normals: stretch the view, sample the projected disk,
+    // then unstretch the normal. Avoid wasted grazing-angle backface samples.
+    bool coat = m.coat > 0 && r.z < m.pc;
+    if (coat) f = m.coatFrame;
+    float2 a = coat ? float2(m.gloss) : m.alpha;
+    float3 lv = axes_local(f,view);
+    lv.z = max(1e-5f,lv.z);
+    float3 h=visible_normal(lv,a,xy);
+    return reflect(-view,f.t*h.x+f.b*h.y+f.n*h.z);
+}

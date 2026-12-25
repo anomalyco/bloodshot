@@ -1,0 +1,591 @@
+/// Compile a clip's source window into a stateless map of absolute timeline boundaries.
+/// Keys are local frame offsets, starting at zero. The last offset sets the duration.
+/// Speeds are source frames per timeline frame; zero is a freeze. Linear speed gives
+/// quadratic source time. Hold keeps the outgoing speed constant until the next key.
+namespace bloodshot.edit
+
+@derive(Copy)
+pub struct SpeedKey {
+    pub at: i64
+    pub speed: Speed
+    pub hold: bool = false
+}
+
+/// Exact source coordinate in frames, ticks / scale. Results are always reduced.
+@derive(Copy, Eq, Show)
+pub struct SourceFrame { pub ticks: i64, pub scale: i64 = 1 }
+
+@derive(Copy)
+priv struct Curve {
+    start: i64
+    end: i64
+    scale: i64
+    c: i64
+    b: i64
+    a: i64
+}
+
+@derive(Copy)
+priv struct Extent { near: SourceFrame, far: SourceFrame }
+
+priv struct Reach {
+    source: SourceFrame
+    frame: i64
+    curve: u64
+    later: Option<Extent> = .None
+}
+
+pub struct SpeedRamp {
+    priv curves: Vec<Curve>
+    priv reaches: Vec<Reach>
+    priv reverse: bool
+    priv out: SourceFrame
+}
+
+// During compilation the same reduced fractions represent signed rates. Never take
+// abs(i64.MIN); all denominators are positive and public source coordinates nonnegative.
+priv fn reduced(ticks: i64, scale: i64) -> SourceFrame {
+    let d = gcd(ticks.abs(), scale)
+    SourceFrame { ticks: ticks / d, scale: scale / d }
+}
+
+priv fn common_scale(a: i64, b: i64) -> i64 fails { Error } {
+    product(a / gcd(a, b), b)?
+}
+
+priv fn SourceFrame.on_grid(p: SourceFrame, scale: i64) -> i64 fails { Error } {
+    if scale % p.scale != 0 { fail Error { kind: Issue.OffGrid } }
+    product(p.ticks, scale / p.scale)?
+}
+
+priv fn SourceFrame.add(p: SourceFrame, q: SourceFrame) -> SourceFrame fails { Error } {
+    let scale = common_scale(p.scale, q.scale)?
+    let ticks = plus(p.on_grid(scale)?, q.on_grid(scale)?)?
+    if ticks == std.i64.MIN { fail Error { kind: Issue.Overflow } }
+    reduced(ticks, scale)
+}
+
+priv fn SourceFrame.over(p: SourceFrame, d: i64) -> SourceFrame fails { Error } {
+    let factor = gcd(p.ticks.abs(), d)
+    SourceFrame { ticks: p.ticks / factor, scale: product(p.scale, d / factor)? }
+}
+
+/// Compare nonnegative coordinates without overflowing either cross product.
+priv fn SourceFrame.before(p: SourceFrame, q: SourceFrame, reverse: bool) -> bool {
+    let l = p.ticks.to_u64().mul_wide(q.scale.to_u64())
+    let r = q.ticks.to_u64().mul_wide(p.scale.to_u64())
+    if l.hi != r.hi { return if reverse { l.hi > r.hi } else { l.hi < r.hi } }
+    if reverse { l.lo > r.lo } else { l.lo < r.lo }
+}
+
+/// P(x) = P(0) + u*x + (v-u)*x²/(2*length). Each interval gets its own
+/// integer polynomial; only the reduced endpoint passes into the next interval.
+priv fn Curve.compile(start: i64, end: i64, origin: SourceFrame, from: Speed, to: Speed) -> Curve fails { Error } {
+    let u = reduced(from.num.to_i64(), from.den.to_i64())
+    let v = reduced(to.num.to_i64(), to.den.to_i64())
+    let delta = v.add(SourceFrame { ticks: 0 - u.ticks, scale: u.scale })?
+    let bend = delta.over(end - start)?.over(2)?
+    let scale = common_scale(origin.scale, common_scale(u.scale, bend.scale)?)?
+    let a = bend.on_grid(scale)?
+    let b = u.on_grid(scale)?
+    if a == std.i64.MIN || b == std.i64.MIN { fail Error { kind: Issue.Overflow } }
+    Curve { start, end, scale, c: origin.on_grid(scale)?, b, a }
+}
+
+/// A reversal may peak *between* frames. Include the exact extremum in both the
+/// bounds check and the inverse index. At zero velocity, displacement = u*x/2.
+priv fn Curve.turn(q: Curve, index: u64) -> Reach fails { Error } {
+    let x = reduced(q.b.abs(), q.a.abs()).over(2)?
+    let half = reduced(q.b, q.scale).over(2)?
+    let left = half.over(x.scale)?
+    let right = SourceFrame { ticks: x.ticks }.over(left.scale)?
+    let area = product(left.ticks, right.ticks)?
+    let source = reduced(q.c, q.scale).add(SourceFrame { ticks: area, scale: right.scale })?
+    let frame = if x.scale == 1 { q.start + x.ticks } else { -1i64 }
+    Reach { source, frame, curve: index }
+}
+
+priv fn SourceFrame.check_window(p: SourceFrame, low: SourceFrame, high: SourceFrame, scale: i64) fails { Error } {
+    if p.ticks < 0 || p.before(low, false) || high.before(p, false) { fail Error { kind: Issue.Source } }
+    if (SourceFrame { ticks: std.i64.MAX, scale }).before(p, false) { fail Error { kind: Issue.Overflow } }
+}
+
+/// Starting at a window edge makes first visits strictly ordered in source space.
+/// Save the range of *later* knots before discarding repeat visits. This distinguishes
+/// a unique turning point from a held or revisited value in one binary search.
+priv fn index_reaches(mut knots: Vec<Reach>, reverse: bool) {
+    let later: Option<Extent> = .None
+    let i = knots.len()
+    while i > 0 {
+        i -= 1
+        knots[i].later = later
+        let p = knots[i].source
+        let range = Extent { near: p, far: p }
+        if later is .Some(r) {
+            if r.near.before(p, reverse) { range.near = r.near }
+            if p.before(r.far, reverse) { range.far = r.far }
+        }
+        later = .Some(range)
+    }
+    let count: u64 = 1
+    for k in 1..knots.len() {
+        if knots[count - 1].source.before(knots[k].source, reverse) {
+            knots[count] = knots[k]
+            count += 1
+        }
+    }
+    knots.truncate(count)
+}
+
+/// The first moving interval chooses the in or out boundary. All extrema must
+/// stay in the clip. This map owns its coefficients, not the clip or the keys.
+pub fn SpeedRamp.compile(c: Clip, keys: [SpeedKey]) -> SpeedRamp fails { Error } {
+    let _ = c.duration()?
+    if keys.len < 2 { fail Error { kind: Issue.Empty } }
+    let direction: i32 = 0
+    for i in 0..keys.len {
+        let k = keys[i]
+        if (i == 0 && k.at != 0) || (i > 0 && k.at <= keys[i - 1].at) {
+            fail Error { kind: Issue.SpeedKey { index: i } }
+        }
+        if k.speed.den == 0 { fail Error { kind: Issue.Speed } }
+        if direction == 0 && i + 1 < keys.len {
+            direction = if k.hold || k.speed.num != 0 { k.speed.num } else { keys[i + 1].speed.num }
+        }
+    }
+    let reverse = direction < 0
+    let low = reduced(c.source_in, c.speed.den.to_i64())
+    let high = reduced(c.source_out, c.speed.den.to_i64())
+    let origin = if reverse { high } else { low }
+    let curves: Vec<Curve> = Vec.with_capacity(keys.len - 1)
+    let reaches: Vec<Reach> = Vec.with_capacity(keys.len)
+    reaches.push(Reach { source: origin, frame: c.at, curve: 0 })
+    for i in 0..(keys.len - 1) {
+        let k = keys[i]
+        let to = if k.hold { k.speed } else { keys[i + 1].speed }
+        let end = plus(c.at, keys[i + 1].at)?
+        let q = Curve.compile(c.at + k.at, end, origin, k.speed, to)?
+        // Check the largest products and both endpoint velocities before publishing.
+        // Together with the extremum check this proves Horner evaluation fits for all x.
+        let n = end - q.start
+        let bend = product(n, q.a)?
+        let mean = plus(q.b, bend)?
+        let exit = plus(mean, bend)?
+        if exit == std.i64.MIN { fail Error { kind: Issue.Overflow } }
+        if (q.b < 0 && exit > 0) || (q.b > 0 && exit < 0) {
+            let peak = Curve.turn(q, i)?
+            peak.source.check_window(low, high, q.scale)?
+            reaches.push(peak)
+        }
+        let finish = plus(q.c, product(n, mean)?)?
+        if finish < 0 { fail Error { kind: Issue.Source } }
+        origin = reduced(finish, q.scale)
+        origin.check_window(low, high, q.scale)?
+        reaches.push(Reach { source: origin, frame: end, curve: i })
+        curves.push(q)
+    }
+    index_reaches(mut reaches, reverse)
+    SpeedRamp { curves, reaches, reverse, out: high }
+}
+
+priv fn SpeedRamp.curve_at(r: SpeedRamp, frame: i64) -> Curve fails { Error } {
+    let lo: u64 = 0
+    let hi = r.curves.len()
+    if frame < r.curves[0].start { fail Error { kind: Issue.BeforeStart } }
+    if frame > r.curves[hi - 1].end { fail Error { kind: Issue.Clip } }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.curves[mid].start <= frame { lo = mid } else { hi = mid }
+    }
+    r.curves[lo]
+}
+
+@inline
+priv fn curve_ticks(q: Curve, frame: i64) -> i64 {
+    let x = frame - q.start
+    q.c + x * (q.b + q.a * x)
+}
+
+/// Exact boundary, including the terminal boundary. Reverse starts at source out.
+@budget(max_heap_allocs: 0)
+pub fn SpeedRamp.source_at(r: SpeedRamp, frame: i64) -> SourceFrame fails { Error } {
+    let q = r.curve_at(frame)?
+    reduced(curve_ticks(q, frame), q.scale)
+}
+
+/// Picture sample: the lower of the frame's two source boundaries, as in resolve_on.
+/// A hold exactly at the exclusive source out has no readable sample.
+@budget(max_heap_allocs: 0)
+pub fn SpeedRamp.sample_at(r: SpeedRamp, frame: i64) -> SourceFrame fails { Error } {
+    let q = r.curve_at(frame)?
+    if frame == q.end { fail Error { kind: Issue.Clip } }
+    let p = reduced(std.num.min<i64>(curve_ticks(q, frame), curve_ticks(q, frame + 1)), q.scale)
+    if p == r.out { fail Error { kind: Issue.Source } }
+    p
+}
+
+/// Use the composition clock's inverse of floored nanosecond boundaries, including
+/// fractional broadcast rates. The integrated source position never passes through ns.
+@budget(max_heap_allocs: 0)
+pub fn Timebase.frame_at(base: Timebase, ns: u64) -> i64 fails { Error } {
+    let rate = bloodshot.CompRate { num: base.num, den: base.den }
+    let frame = rate.frame_at(ns) catch {
+        bloodshot.CompError.InvalidRate => fail Error { kind: Issue.Timebase }
+        _ => fail Error { kind: Issue.Timebase }
+    }
+    if frame > std.i64.MAX.to_u64() { fail Error { kind: Issue.Overflow } }
+    frame.to_i64()
+}
+
+/// Square root of a nonnegative discriminant. Newton's method on the common
+/// single-word path; compare wide squares for very long or highly scaled ramps.
+/// A fractional root is not a frame. No float estimates or tolerance.
+priv fn exact_root(d: std.u64.Wide) -> u64 fails { Error } {
+    if d.hi == 0 {
+        if d.lo < 2 { return d.lo }
+        let n = 1u64 << ((65 - d.lo.leading_zeros()) / 2)
+        let next = (n + d.lo / n) / 2
+        while next < n {
+            n = next
+            next = (n + d.lo / n) / 2
+        }
+        if n * n == d.lo { return n }
+    } else {
+        let lo = 1u64 << 32
+        let hi = 1u64 << 63
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let square = mid.mul_wide(mid)
+            if square.hi == d.hi && square.lo == d.lo { return mid }
+            if square.hi < d.hi || (square.hi == d.hi && square.lo < d.lo) {
+                lo = mid + 1
+            } else { hi = mid }
+        }
+    }
+    fail Error { kind: Issue.OffGrid }
+}
+
+/// v(x)² = b² + 4*a*(P(x)-c). Both products fit two words; the result is
+/// bounded by the squared endpoint velocities checked at compile time.
+priv fn crossing_speed(q: Curve, distance: i64) -> u64 fails { Error } {
+    let b = q.b.abs().to_u64()
+    let square = b.mul_wide(b)
+    let term = (2 * q.a.abs().to_u64()).mul_wide(2 * distance.abs().to_u64())
+    if (q.a < 0) == (distance < 0) {
+        let (lo, carry) = square.lo.add_carry(term.lo, 0)
+        exact_root(std.u64.Wide { hi: square.hi + term.hi + carry, lo })?
+    } else {
+        let (lo, borrow) = square.lo.sub_borrow(term.lo, 0)
+        exact_root(std.u64.Wide { hi: square.hi - term.hi - borrow, lo })?
+    }
+}
+
+/// Only called for a first visit strictly inside the interval. Its velocity
+/// points towards the target, fixing the root sign. x = 2*(P-c)/(b+v(x)).
+priv fn Curve.crossing(q: Curve, source: SourceFrame) -> i64 fails { Error } {
+    let distance = source.on_grid(q.scale)? - q.c
+    let delta = distance.abs().to_u64()
+    let b = q.b.abs().to_u64()
+    let numerator = delta
+    let denominator = b
+    if q.a != 0 {
+        let speed = crossing_speed(q, distance)?
+        numerator = 2 * delta
+        denominator = if (q.b < 0) == (distance < 0) { speed + b } else { speed - b }
+    }
+    if denominator == 0 || numerator % denominator != 0 { fail Error { kind: Issue.OffGrid } }
+    q.start + (numerator / denominator).to_i64()
+}
+
+/// Unique inverse of source_at. A freeze or repeated visit is ambiguous even
+/// when only one visit lies on a whole frame. A unique subframe hit is OffGrid.
+@budget(max_heap_allocs: 0)
+pub fn SpeedRamp.frame_at(r: SpeedRamp, source: SourceFrame) -> i64 fails { Error } {
+    if source.ticks < 0 || source.scale <= 0 { fail Error { kind: Issue.Source } }
+    let p = reduced(source.ticks, source.scale)
+    let lo: u64 = 0
+    let hi = r.reaches.len()
+    if p.before(r.reaches[0].source, r.reverse) { fail Error { kind: Issue.Source } }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.reaches[mid].source.before(p, r.reverse) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == r.reaches.len() { fail Error { kind: Issue.Source } }
+    let hit = r.reaches[lo]
+    let exact = hit.source == p
+    // For an interior crossing the interval still reaches beyond p. At a
+    // knot, only the strictly later range can contain a second visit.
+    if hit.later is .Some(later) {
+        if !p.before(later.near, r.reverse) && (!exact || !later.far.before(p, r.reverse)) {
+            fail Error { kind: Issue.Ambiguous }
+        }
+    }
+    if !exact { return Curve.crossing(r.curves[hit.curve], p)? }
+    if hit.frame < 0 { fail Error { kind: Issue.OffGrid } }
+    hit.frame
+}
+
+test "edit: linear speed integrates exactly through a stop, freeze and restart" {
+    let c = Clip { source: SourceId { raw: 0 }, at: 40, source_in: 3, source_out: 20 }
+    let stop = Speed { num: 0 }
+    let r = SpeedRamp.compile(c, [
+        SpeedKey { at: 0, speed: Speed { num: 2 } },
+        SpeedKey { at: 4, speed: stop, hold: true },
+        SpeedKey { at: 6, speed: Speed { den: 3 } },
+        SpeedKey { at: 9, speed: Speed { num: 2, den: 3 } }
+    ])?
+    assert r.source_at(40)? == SourceFrame { ticks: 3 }
+    assert r.source_at(41)? == SourceFrame { ticks: 19, scale: 4 }
+    assert r.source_at(43)? == SourceFrame { ticks: 27, scale: 4 }
+    for t in 44i64..47i64 { assert r.source_at(t)? == SourceFrame { ticks: 7 } }
+    assert r.source_at(47)? == SourceFrame { ticks: 133, scale: 18 }
+    assert r.source_at(49)? == SourceFrame { ticks: 17, scale: 2 }
+    assert r.sample_at(45)? == SourceFrame { ticks: 7 }
+    assert r.frame_at(SourceFrame { ticks: 38, scale: 8 })? == 41
+    for t in 40i64..50i64 {
+        if t < 44 || t > 46 { assert r.frame_at(r.source_at(t)?)? == t }
+    }
+    assert try { let _ = r.frame_at(SourceFrame { ticks: 7 })?; false } catch {
+        Error { kind } => kind == Issue.Ambiguous
+    }
+    assert try { let _ = r.frame_at(SourceFrame { ticks: 5 })?; false } catch {
+        Error { kind } => kind == Issue.OffGrid
+    }
+    assert try { let _ = r.sample_at(49)?; false } catch {
+        Error { kind } => kind == Issue.Clip
+    }
+}
+
+test "edit: constant reverse agrees with timeline samples at fractional razor cuts" {
+    let c = Clip {
+        source: SourceId { raw: 0 }, at: 200, source_in: 1, source_out: 25
+        speed: Speed { num: -3, den: 2 }
+    }
+    let s = Sequence.new(Timebase { num: 24000, den: 1001 }, [13], [Track { kind: TrackKind.Video, clips: [c] }])?
+    let r = SpeedRamp.compile(c, [
+        SpeedKey { at: 0, speed: c.speed, hold: true },
+        SpeedKey { at: 8, speed: Speed { num: 0 } }
+    ])?
+    assert r.source_at(200)? == SourceFrame { ticks: 25, scale: 2 }
+    assert r.source_at(208)? == SourceFrame { ticks: 1, scale: 2 }
+    for t in 200i64..208i64 {
+        let .Some(hit) = s.resolve_on(bloodshot.TrackId { raw: 0 }, t) else { assert false; return }
+        let p = r.sample_at(t)?
+        assert p.ticks * hit.scale.to_i64() == hit.ticks * p.scale
+        assert r.frame_at(p)? == t + 1
+    }
+    assert try { let _ = r.source_at(199)?; false } catch { Error { kind } => kind == Issue.BeforeStart }
+    assert try { let _ = r.source_at(209)?; false } catch { Error { kind } => kind == Issue.Clip }
+}
+
+test "edit: inverse tells a unique peak and a later first crossing from repeated visits" {
+    let c = Clip { source: SourceId { raw: 0 }, at: 20, source_in: 0, source_out: 24 }
+    for sign in [1i32, -1i32] {
+        let a = SpeedKey { at: 0, speed: Speed { num: 2 * sign } }
+        let b = SpeedKey { at: 12, speed: Speed { num: 0 - sign } }
+        let r = SpeedRamp.compile(c, [a, b])?
+        let top = SourceFrame { ticks: if sign > 0 { 8i64 } else { 16i64 } }
+        assert r.source_at(28)? == top && r.frame_at(top)? == 28
+        assert r.frame_at(r.source_at(23)?)? == 23
+        assert r.source_at(24)? == r.source_at(32)?
+        assert try { let _ = r.frame_at(r.source_at(24)?)?; false } catch {
+            Error { kind } => kind == Issue.Ambiguous
+        }
+        let folded = SpeedRamp.compile(c, [a, b, SpeedKey { at: 18, speed: Speed { num: 5 * sign } }])?
+        assert try { let _ = folded.frame_at(top)?; false } catch { Error { kind } => kind == Issue.Ambiguous }
+        // The second quadratic heads away from this target before crossing it.
+        assert folded.frame_at(SourceFrame { ticks: if sign > 0 { 10i64 } else { 14i64 } })? == 36
+        assert folded.frame_at(folded.source_at(38)?)? == 38
+    }
+}
+
+test "edit: fractional turn checks continuous bounds even when every integer seek fits" {
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 0, source_out: 2, speed: Speed { den: 3 } }
+    let keys = [SpeedKey { at: 0, speed: Speed {} }, SpeedKey { at: 3, speed: Speed { num: -1 } }]
+    assert try { let _ = SpeedRamp.compile(c, keys)?; false } catch { Error { kind } => kind == Issue.Source }
+    let r = SpeedRamp.compile(Clip { source_out: 3, ..c }, keys)?
+    assert r.source_at(1)? == SourceFrame { ticks: 2, scale: 3 } && r.source_at(1)? == r.source_at(2)?
+    assert try { let _ = r.frame_at(SourceFrame { ticks: 3, scale: 4 })?; false } catch {
+        Error { kind } => kind == Issue.OffGrid
+    }
+    assert try { let _ = r.frame_at(SourceFrame { ticks: 7, scale: 10 })?; false } catch {
+        Error { kind } => kind == Issue.Ambiguous
+    }
+    assert try { let _ = r.frame_at(SourceFrame { ticks: 4, scale: 5 })?; false } catch {
+        Error { kind } => kind == Issue.Source
+    }
+}
+
+test "edit: NTSC seeks straddle a ramp key and the terminal cut after a day" {
+    let rates: [u32; 4] = [24000, 30000, 60000, 120000]
+    let frames: [i64; 4] = [2_071_528, 2_589_410, 5_178_821, 10_357_642]
+    let stamps: [u64; 4] = [86_399_980_333_333, 86_399_980_333_333, 86_399_997_016_666, 86_399_997_016_666]
+    for i in 0..4 {
+        let base = Timebase { num: rates[i], den: 1001 }
+        let f = frames[i]
+        let c = Clip { source: SourceId { raw: 0 }, at: f - 12, source_in: 0, source_out: 24 }
+        let r = SpeedRamp.compile(c, [
+            SpeedKey { at: 0, speed: Speed { num: 2 } },
+            SpeedKey { at: 12, speed: Speed { num: 0 } },
+            SpeedKey { at: 24, speed: Speed { num: 2 } }
+        ])?
+        let t = stamps[i]
+        assert base.ns(f)? == t && base.frame_at(86_400_000_000_000)? == f
+        assert r.source_at(base.frame_at(t - 1)?)? == SourceFrame { ticks: 143, scale: 12 }
+        assert r.source_at(base.frame_at(t)?)? == SourceFrame { ticks: 12 }
+        assert r.source_at(base.frame_at(t + 1)?)? == SourceFrame { ticks: 12 }
+        assert r.source_at(base.frame_at(base.ns(f + 1)?)?)? == SourceFrame { ticks: 145, scale: 12 }
+        let end = base.ns(r.frame_at(SourceFrame { ticks: 24 })?)?
+        assert base.frame_at(end - 1)? == f + 11 && base.frame_at(end)? == f + 12
+        assert r.sample_at(base.frame_at(end - 1)?)? == SourceFrame { ticks: 265, scale: 12 }
+        assert try { let _ = r.sample_at(base.frame_at(end)?)?; false } catch { Error { kind } => kind == Issue.Clip }
+    }
+}
+
+test "edit: wide inverse squares and adjacent ticks stay exact at the i64 horizon" {
+    let n = 3_000_000_000i64
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 0, source_out: n }
+    let stop = Speed { num: 0 }
+    let brake = SpeedRamp.compile(c, [
+        SpeedKey { at: 0, speed: Speed { num: 2 } }, SpeedKey { at: n, speed: stop }
+    ])?
+    let back = SpeedRamp.compile(c, [
+        SpeedKey { at: 0, speed: stop }, SpeedKey { at: n, speed: Speed { num: -2 } }
+    ])?
+    let near = SourceFrame { ticks: 8_999_999_999_999_999_999, scale: n }
+    assert brake.source_at(n - 1)? == near && back.source_at(1)? == near
+    for t in [0i64, 1i64, 200_000_003i64, n / 2, n - 1, n] {
+        assert brake.frame_at(brake.source_at(t)?)? == t
+        assert back.frame_at(back.source_at(t)?)? == t
+    }
+    let full = SpeedRamp.compile(Clip { source_out: std.i64.MAX, ..c }, [
+        SpeedKey { at: 0, speed: Speed {} }, SpeedKey { at: std.i64.MAX, speed: Speed {} }
+    ])?
+    assert full.frame_at(SourceFrame { ticks: std.i64.MAX - 1 })? == std.i64.MAX - 1
+    assert full.source_at(std.i64.MAX)? == SourceFrame { ticks: std.i64.MAX }
+    assert try {
+        let _ = SpeedRamp.compile(Clip { source_out: 4_000_000_000, ..c }, [
+            SpeedKey { at: 0, speed: Speed { num: 2 } }, SpeedKey { at: 4_000_000_000, speed: stop }
+        ])?
+        false
+    } catch { Error { kind } => kind == Issue.Overflow }
+    assert try { let _ = Timebase { num: 1_000_000_000 }.frame_at(std.u64.MAX)?; false } catch {
+        Error { kind } => kind == Issue.Overflow
+    }
+}
+
+test "edit: malformed keys, gaps in the inverse grid and constant freezes fail explicitly" {
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 0, source_out: 16 }
+    let zero = SpeedKey { at: 0, speed: Speed { num: 0 } }
+    let end = SpeedKey { at: 2, speed: Speed { num: 16 } }
+    assert try { let _ = SpeedRamp.compile(c, [])?; false } catch { Error { kind } => kind == Issue.Empty }
+    assert try { let _ = SpeedRamp.compile(c, [zero])?; false } catch { Error { kind } => kind == Issue.Empty }
+    assert try { let _ = SpeedRamp.compile(c, [end, zero])?; false } catch {
+        Error { kind } => kind == Issue.SpeedKey { index: 0 }
+    }
+    assert try { let _ = SpeedRamp.compile(c, [zero, end, end])?; false } catch {
+        Error { kind } => kind == Issue.SpeedKey { index: 2 }
+    }
+    assert try { let _ = SpeedRamp.compile(c, [zero, SpeedKey { at: 3, speed: Speed { den: 0 } }])?; false } catch {
+        Error { kind } => kind == Issue.Speed
+    }
+    let r = SpeedRamp.compile(c, [zero, end])?
+    for p in [SourceFrame { ticks: 1 }, SourceFrame { ticks: 1, scale: 2 }] {
+        assert try { let _ = r.frame_at(p)?; false } catch { Error { kind } => kind == Issue.OffGrid }
+    }
+    for p in [SourceFrame { ticks: 0, scale: 0 }, SourceFrame { ticks: -1 }, SourceFrame { ticks: 17 }] {
+        assert try { let _ = r.frame_at(p)?; false } catch { Error { kind } => kind == Issue.Source }
+    }
+    let frozen = SpeedRamp.compile(c, [zero, SpeedKey { at: 12, ..zero }])?
+    assert frozen.sample_at(11)? == SourceFrame { ticks: 0 }
+    assert try { let _ = frozen.frame_at(SourceFrame { ticks: 0 })?; false } catch {
+        Error { kind } => kind == Issue.Ambiguous
+    }
+    assert try { let _ = Timebase { num: 0 }.frame_at(1)?; false } catch { Error { kind } => kind == Issue.Timebase }
+}
+
+test "edit: 8192 seeded seeks match midpoint integration in both directions without allocations" {
+    let rng = std.rand.seeded(0x3AD5_1EED)
+    let lengths: [i64; 10] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15]
+    for sign in [1i32, -1i32] {
+        let c = Clip {
+            source: SourceId { raw: 0 }, at: 10_357_642, source_in: 1, source_out: 120_001
+            speed: Speed { den: 3 }
+        }
+        let keys: Vec<SpeedKey> = []
+        let offset: i64 = 0
+        for i in 0..129 {
+            let n = sign * (rng.below(8).to_i32() + 1)
+            let d = rng.below(6).to_u32() + 1
+            keys.push(SpeedKey { at: offset, speed: Speed { num: n, den: d }, hold: rng.below(4) == 0 })
+            offset += lengths[rng.below(10)]
+        }
+        // Exact sequential oracle: each unit interval integrates to its midpoint
+        // velocity. All chosen rates divide 60 and segment lengths divide 120.
+        let positions: Vec<i64> = []
+        let ticks = (if sign > 0 { c.source_in } else { c.source_out }) * 4800
+        positions.push(ticks)
+        for i in 0..128 {
+            let left = keys[i]
+            let right = keys[i + 1]
+            let n = right.at - left.at
+            let u = left.speed.num.to_i64() * 60 / left.speed.den.to_i64()
+            let v = if left.hold { u } else { right.speed.num.to_i64() * 60 / right.speed.den.to_i64() }
+            for j in 0i64..n {
+                let mid = 2 * j + 1
+                ticks += ((2 * n - mid) * u + mid * v) * (120 / n)
+                positions.push(ticks)
+            }
+        }
+        let r = SpeedRamp.compile(c, keys)?
+        let allocs = std.perf.heap_allocs()
+        for j in 0..4096 {
+            let i = rng.below(positions.len())
+            let t = c.at + i.to_i64()
+            let p = r.source_at(t)?
+            assert p.ticks * 14400 == positions[i] * p.scale
+            assert r.frame_at(SourceFrame { ticks: positions[i], scale: 14400 })? == t
+            if i + 1 < positions.len() {
+                let sample = r.sample_at(t)?
+                let ix = if sign > 0 { i } else { i + 1 }
+                assert sample.ticks * 14400 == positions[ix] * sample.scale
+            }
+        }
+        assert std.perf.heap_allocs() == allocs
+    }
+}
+
+test "edit: seeded jump cuts and freezes invert only source frames visited exactly once" {
+    let rng = std.rand.seeded(0x5EED_1024)
+    let c = Clip { source: SourceId { raw: 0 }, at: 10, source_in: 0, source_out: 1024 }
+    let keys: Vec<SpeedKey> = []
+    let visits: [u64; 1025] = [0; 1025]
+    let path: Vec<i64> = [0]
+    visits[0] = 1
+    let p: i64 = 0
+    for i in 0..200 {
+        let n = 1 + rng.below(5).to_i64()
+        let step = if p < n { 1i64 } else { std.num.min<i64>(1, rng.below(5).to_i64() - 1) }
+        keys.push(SpeedKey { at: path.len().to_i64() - 1, speed: Speed { num: step.to_i32() }, hold: true })
+        for t in 0i64..n {
+            p += step
+            path.push(p)
+            visits[p.to_u64()] = visits[p.to_u64()] + 1
+        }
+    }
+    keys.push(SpeedKey { at: path.len().to_i64() - 1, speed: Speed {} })
+    let r = SpeedRamp.compile(c, keys)?
+    let unique: u64 = 0
+    for i in 0..path.len() {
+        let frame = c.at + i.to_i64()
+        let point = SourceFrame { ticks: path[i] }
+        assert r.source_at(frame)? == point
+        if visits[path[i].to_u64()] == 1 {
+            assert r.frame_at(point)? == frame
+            unique += 1
+        } else {
+            assert try { let _ = r.frame_at(point)?; false } catch { Error { kind } => kind == Issue.Ambiguous }
+        }
+    }
+    assert unique > 0 && unique < path.len()
+}

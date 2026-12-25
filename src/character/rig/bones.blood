@@ -1,0 +1,273 @@
+/// Rigid 2D bones in parent-before-child order. Positions are in stage units, angles in
+/// radians from +x towards +y. Use f64 so tiny joint corrections survive a long chain.
+/// All solves overwrite caller-owned poses. Dimensions are bounded to 1e12, with zero
+/// or >= 1e-12 lengths; invalid input fails before any non-finite geometry is emitted.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub struct RigPoint { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+/// The first bone starts at the root. A missing parent thereafter means the previous
+/// bone. `offset` is measured from the parent's tip in its rotated coordinate system.
+/// Limits are inclusive local angles in [-pi, pi]; the rest angle is projected into them.
+@derive(Copy)
+pub struct Bone {
+    pub length: f64
+    pub rest_rad: f64 = 0.0
+    pub min_rad: f64 = -3.141592653589793
+    pub max_rad: f64 = 3.141592653589793
+    pub parent: Option<u64> = .None
+    pub offset: RigPoint = RigPoint {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct BonePose {
+    pub head: RigPoint = RigPoint {}
+    pub tip: RigPoint = RigPoint {}
+    pub local_rad: f64 = 0.0
+    pub world_rad: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RigErrorKind { Empty, Output, Geometry, Topology, Limits, Options }
+
+/// `at` indexes the offending bone, or the first missing output slot.
+@derive(Copy)
+pub struct RigError { pub kind: RigErrorKind, pub at: u64 = 0 }
+
+@inline
+priv fn rig_valid_point(p: RigPoint) -> bool {
+    p.x.abs() <= 1.0e12 && p.y.abs() <= 1.0e12
+}
+
+@inline
+priv fn rig_valid_length(d: f64) -> bool {
+    d == 0.0 || (d >= 1.0e-12 && d <= 1.0e12)
+}
+
+@inline
+priv fn rig_distance(a: RigPoint, b: RigPoint) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    std.f64.sqrt(x * x + y * y)
+}
+
+/// Nearest allowed rotation on the circle, even across atan2's branch cut.
+@inline
+priv fn rig_limit(b: Bone, angle: f64) -> f64 {
+    if angle >= b.min_rad && angle <= b.max_rad { return angle }
+    let mid = (b.min_rad + b.max_rad) * 0.5
+    let turns = std.f64.round((angle - mid) / std.f64.TAU)
+    let nearest = angle - turns * std.f64.TAU
+    std.f64.min(b.max_rad, std.f64.max(b.min_rad, nearest))
+}
+
+@inline
+priv fn rig_place(head: RigPoint, parent_rad: f64, local: f64, length: f64) -> BonePose {
+    let world = parent_rad + local
+    let tip = RigPoint {
+        x: head.x + length * std.f64.cos(world)
+        y: head.y + length * std.f64.sin(world)
+    }
+    BonePose { head, tip, local_rad: local, world_rad: world }
+}
+
+/// Forward kinematics for a chain or branching hierarchy. Each explicit parent must
+/// precede its child: no sorting, cycles or recursion. Only the first bones.len poses are used.
+@budget(max_heap_allocs: 0)
+pub fn rig_fk(root: RigPoint, bones: [Bone], mut poses: [BonePose]) fails { RigError } {
+    if bones.len == 0 { fail RigError { kind: RigErrorKind.Empty } }
+    if poses.len < bones.len { fail RigError { kind: RigErrorKind.Output, at: poses.len } }
+    if !rig_valid_point(root) { fail RigError { kind: RigErrorKind.Geometry } }
+    for i in 0..bones.len {
+        let b = bones[i]
+        if !rig_valid_length(b.length) || !rig_valid_point(b.offset) || !(b.rest_rad.abs() <= 1.0e12) {
+            fail RigError { kind: RigErrorKind.Geometry, at: i }
+        }
+        if !(b.min_rad >= -std.f64.PI && b.min_rad <= b.max_rad && b.max_rad <= std.f64.PI) {
+            fail RigError { kind: RigErrorKind.Limits, at: i }
+        }
+        let parent = BonePose { tip: root }
+        if b.parent is .Some(p) {
+            if p >= i { fail RigError { kind: RigErrorKind.Topology, at: i } }
+            parent = poses[p]
+        } else if i > 0 {
+            parent = poses[i - 1]
+        }
+        let head = parent.tip
+        if b.offset.x != 0.0 || b.offset.y != 0.0 {
+            let c = std.f64.cos(parent.world_rad)
+            let s = std.f64.sin(parent.world_rad)
+            head.x += b.offset.x * c - b.offset.y * s
+            head.y += b.offset.x * s + b.offset.y * c
+        }
+        poses[i] = rig_place(head, parent.world_rad, rig_limit(b, b.rest_rad), b.length)
+    }
+}
+
+/// Sign of the second bone's local angle. Positive puts the elbow on the -y side
+/// of a target on the +x axis.
+@derive(Copy, Eq, Show)
+pub enum IkBend { Positive, Negative }
+
+@derive(Copy)
+pub struct TwoBoneOptions {
+    pub bend: IkBend = IkBend.Positive
+    pub stretch: bool = false
+    pub softness: f64 = 0.0
+}
+
+/// Exponential reach has unit slope at the threshold and approaches full extension
+/// asymptotically. The short series avoids cancellation when the soft zone spans the limb.
+priv fn rig_soft_reach(d: f64, reach: f64, soft: f64) -> f64 {
+    let start = reach - soft
+    if soft == 0.0 { return std.f64.min(d, reach) }
+    if d <= start { return d }
+    let t = (d - start) / soft
+    if t < 1.0e-5 { return start + (d - start) * (1.0 - t * (0.5 - t / 6.0)) }
+    reach - soft * std.f64.exp(0.0 - t)
+}
+
+/// Analytic two-link IK. Softness is a distance, capped to the bendable span. With
+/// stretch, both lengths scale together to keep the tip pinned as softening takes hold.
+/// Inside the inner radius the chain folds back; at the root +x is the reference ray.
+@budget(max_heap_allocs: 0)
+pub fn ik_two_bone(root: RigPoint, target: RigPoint, upper: f64, lower: f64,
+    opt: TwoBoneOptions) -> (BonePose, BonePose) fails { RigError } {
+    if !rig_valid_point(root) || !rig_valid_point(target) || !rig_valid_length(upper) {
+        fail RigError { kind: RigErrorKind.Geometry }
+    }
+    if !rig_valid_length(lower) { fail RigError { kind: RigErrorKind.Geometry, at: 1 } }
+    if !(opt.softness >= 0.0 && opt.softness <= 1.0e12) { fail RigError { kind: RigErrorKind.Options } }
+    let d = rig_distance(root, target)
+    let aim = if d > 0.0 { std.f64.atan2(target.y - root.y, target.x - root.x) } else { 0.0 }
+    let reach = upper + lower
+    let inner = (upper - lower).abs()
+    let soft = std.f64.min(opt.softness, reach - inner)
+    let radius = std.f64.max(inner, rig_soft_reach(d, reach, soft))
+    let scale = if opt.stretch && d > radius && radius > 0.0 { d / radius } else { 1.0 }
+    let shoulder = aim
+    let elbow: f64 = 0.0
+    if radius < reach {
+        // Factored half-angle identities stay conditioned at both ends of the annulus.
+        let a = std.f64.sqrt((reach - radius) * (reach + radius))
+        let b = std.f64.sqrt((radius - inner) * (radius + inner))
+        let sign: f64 = if opt.bend == IkBend.Positive { 1.0 } else { -1.0 }
+        elbow = sign * 2.0 * std.f64.atan2(a, b)
+        if upper == lower {
+            shoulder -= elbow * 0.5
+        } else {
+            shoulder -= sign * std.f64.atan2(a * b, radius * radius + (upper - lower) * reach)
+        }
+    }
+    let first = rig_place(root, 0.0, shoulder, upper * scale)
+    let second = rig_place(first.tip, shoulder, elbow, lower * scale)
+    (first, second)
+}
+
+test "rig: FK rotates child offsets, inherits world angles and branches from an earlier tip" {
+    let half = std.f64.PI * 0.5
+    let bones: [Bone; 4] = [
+        Bone { length: 4.0, rest_rad: half },
+        Bone { length: 3.0, rest_rad: -half },
+        Bone { length: 2.0, rest_rad: -half },
+        Bone { length: 1.0, parent: .Some(0), offset: RigPoint { x: 2.0, y: 1.0 }, rest_rad: half }
+    ]
+    let poses: [BonePose; 4] = [BonePose {}; 4]
+    rig_fk(RigPoint { x: 10.0, y: 20.0 }, bones, mut poses)?
+    assert rig_distance(poses[2].tip, RigPoint { x: 13.0, y: 22.0 }) < 1.0e-12
+    assert poses[2].world_rad == -half
+    assert rig_distance(poses[3].head, RigPoint { x: 9.0, y: 26.0 }) < 1.0e-12
+    assert rig_distance(poses[3].tip, RigPoint { x: 8.0, y: 26.0 }) < 1.0e-12
+    assert poses[3].world_rad == std.f64.PI
+}
+
+test "rig: analytic IK chooses either 3-4-5 triangle and keeps the elbow sign" {
+    let origin = RigPoint { x: 2.0, y: 1.0 }
+    let goal = RigPoint { x: 7.0, y: 1.0 }
+    let (a, b) = ik_two_bone(origin, goal, 3.0, 4.0, TwoBoneOptions {})?
+    let (c, d) = ik_two_bone(origin, goal, 3.0, 4.0, TwoBoneOptions { bend: IkBend.Negative })?
+    assert rig_distance(a.tip, RigPoint { x: 3.8, y: -1.4 }) < 1.0e-12
+    assert rig_distance(c.tip, RigPoint { x: 3.8, y: 3.4 }) < 1.0e-12
+    assert (b.local_rad - 0.5 * std.f64.PI).abs() < 1.0e-12
+    assert (d.local_rad + 0.5 * std.f64.PI).abs() < 1.0e-12
+    assert rig_distance(b.tip, goal) < 1.0e-12 && rig_distance(d.tip, goal) < 1.0e-12
+}
+
+test "rig: exact extension, unreachable, proportional stretch and inner dead zone" {
+    let root = RigPoint {}
+    let far = RigPoint { x: -6.0, y: 8.0 }
+    let full = RigPoint { x: -3.0, y: 4.0 }
+    let (a, b) = ik_two_bone(root, full, 2.0, 3.0, TwoBoneOptions {})?
+    let (c, d) = ik_two_bone(root, far, 2.0, 3.0, TwoBoneOptions {})?
+    assert b.local_rad == 0.0 && d.local_rad == 0.0
+    assert a.world_rad == c.world_rad && rig_distance(b.tip, full) < 1.0e-12
+    assert rig_distance(d.tip, full) < 1.0e-12
+    let (e, f) = ik_two_bone(root, far, 2.0, 3.0, TwoBoneOptions { stretch: true })?
+    assert (rig_distance(root, e.tip) - 4.0).abs() < 1.0e-12
+    assert rig_distance(f.tip, far) < 1.0e-12
+    let (g, h) = ik_two_bone(root, RigPoint { x: 1.0 }, 2.0, 5.0, TwoBoneOptions {})?
+    assert (g.tip.x + 2.0).abs() < 1.0e-12 && (h.tip.x - 3.0).abs() < 1.0e-12
+    assert (h.local_rad - std.f64.PI).abs() < 1.0e-12
+}
+
+test "rig: root target and collapsed analytic links have defined orientations" {
+    let root = RigPoint {}
+    let (a, b) = ik_two_bone(root, root, 3.0, 3.0, TwoBoneOptions {})?
+    assert (a.local_rad + std.f64.PI * 0.5).abs() < 1.0e-12
+    assert rig_distance(b.tip, root) < 1.0e-12
+    let goal = RigPoint { y: 4.0 }
+    let (c, d) = ik_two_bone(root, goal, 0.0, 4.0, TwoBoneOptions {})?
+    assert c.tip == root && rig_distance(d.tip, goal) < 1.0e-12
+    let (e, f) = ik_two_bone(root, goal, 0.0, 0.0, TwoBoneOptions { stretch: true })?
+    assert e.tip == root && f.tip == root && f.local_rad == 0.0
+}
+
+test "rig: soft IK has unit entry speed, no pop through extension and a pinned stretch mode" {
+    let root = RigPoint {}
+    let soft = TwoBoneOptions { softness: 2.0 }
+    let previous: f64 = std.f64.PI
+    for i in 0..601 {
+        let x = 7.0 + 0.01 * i.to_f64()
+        let goal = RigPoint { x }
+        let (a, b) = ik_two_bone(root, goal, 5.0, 5.0, soft)?
+        let (c, d) = ik_two_bone(root, goal, 5.0, 5.0, TwoBoneOptions { stretch: true, ..soft })?
+        let expected = if x <= 8.0 { x } else { 10.0 - 2.0 * std.f64.exp((8.0 - x) / 2.0) }
+        assert (b.tip.x - expected).abs() < 1.0e-10
+        assert b.local_rad > 0.0 && b.local_rad < previous
+        if i > 0 { assert previous - b.local_rad < 0.004 }
+        assert a.local_rad == c.local_rad && rig_distance(d.tip, goal) < 1.0e-10
+        previous = b.local_rad
+    }
+}
+
+test "rig: malformed geometry, cycles, bad limits and short buffers fail explicitly" {
+    let root = RigPoint {}
+    let empty: Vec<Bone> = []
+    let bones: [Bone; 2] = [Bone { length: 1.0 }; 2]
+    let poses: [BonePose; 2] = [BonePose {}; 2]
+    let short: [BonePose; 1] = [BonePose {}]
+    let no_links = try { rig_fk(root, empty.view_of(), mut poses)?; false } catch { RigError { kind, .. } => kind == RigErrorKind.Empty }
+    assert no_links
+    let too_short = try { rig_fk(root, bones, mut short)?; false } catch { RigError { kind, at } => kind == RigErrorKind.Output && at == 1 }
+    assert too_short
+    bones[1].parent = .Some(1)
+    let cycle = try { rig_fk(root, bones, mut poses)?; false } catch { RigError { kind, at } => kind == RigErrorKind.Topology && at == 1 }
+    assert cycle
+    bones[1] = Bone { length: 1.0, min_rad: 2.0, max_rad: 1.0 }
+    let inverted = try { rig_fk(root, bones, mut poses)?; false } catch { RigError { kind, .. } => kind == RigErrorKind.Limits }
+    assert inverted
+    let invalid: [f64; 4] = [-1.0, std.f64.NAN, std.f64.INFINITY, 1.0e300]
+    for bad in invalid {
+        bones[1] = Bone { length: bad }
+        let refused = try { rig_fk(root, bones, mut poses)?; false } catch {
+            RigError { kind, at } => kind == RigErrorKind.Geometry && at == 1
+        }
+        assert refused
+    }
+    let bad_goal = try {
+        let _ = ik_two_bone(root, RigPoint { y: std.f64.NAN }, 1.0, 1.0, TwoBoneOptions {})?
+        false
+    } catch { RigError { kind, .. } => kind == RigErrorKind.Geometry }
+    assert bad_goal
+}

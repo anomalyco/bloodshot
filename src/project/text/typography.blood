@@ -1,0 +1,314 @@
+/// Batch CoreText text measurements in process and place untruncated ink in clip rectangles.
+///
+/// Handles generator packing and font binding, deterministic layout arithmetic and
+/// overflow rounding, project metrics, and layout validation.
+namespace bloodshot
+priv struct ProjTypoLabel {
+    src: str
+    label: PJson
+}
+priv struct ProjTypoUseGroup {
+    src: str
+    indices: Vec<u64>
+}
+priv struct ProjTypoJob {
+    src: str
+    label: PJson
+    size: Option<(i64, i64)>
+    indices: Vec<u64>
+}
+priv struct ProjTypoRow {
+    src: str
+    label: PJson
+    row: PJson
+    indices: Vec<u64>
+}
+priv fn proj_typo_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 }
+priv fn proj_typo_tail_chars(s: str, keep: u64) -> str {
+    let total = proj_str_char_count(s)
+    if total <= keep { return s.clone() }
+    let skip = total - keep
+    let at: u64 = 0
+    let c: u64 = 0
+    while c < skip {
+        let (_, step) = proj_decode_utf8_at(s, at)
+        at += step
+        c += 1
+    }
+    s[at..s.len()].clone()
+}
+/// Exact `Problem("measure_failed", "text", proc.stderr.strip()[-1600:] or ...)`.
+priv fn proj_typo_measure_fail(detail: str) -> ProjError {
+    let raw = "project_render: $detail\n"
+    let start: u64 = 0
+    let end = raw.len
+    while start < end && proj_typo_space(raw.byte(start)) { start += 1 }
+    while end > start && proj_typo_space(raw.byte(end - 1)) { end -= 1 }
+    let body = if start < end { raw[start..end].clone() } else { "" }
+    let tail = proj_typo_tail_chars(body, 1600)
+    let msg = if tail.len == 0 { "text measurement failed" } else { tail }
+    proj_problem("measure_failed", "text", msg)
+}
+priv fn proj_typo_tracking_range(curves_v: PJson) -> PJson {
+    let keys_v = PJson.Null
+    let found = false
+    if curves_v is .Arr(curves) {
+        for i in 0..curves.len() {
+            if found { break }
+            let c = curves[i]
+            if (pjson_get_str(c, "name") ?? "") == "tracking_em" {
+                keys_v = pjson_get(c, "keys") ?? PJson.Null
+                found = true
+            }
+        }
+    }
+    let min_v = PJson.Int(0)
+    let max_v = PJson.Int(0)
+    let set = false
+    if found && keys_v is .Arr(keys) {
+        for i in 0..keys.len() {
+            let val = pjson_get(keys[i], "value") ?? PJson.Null
+            let x = pjson_as_f64(val) ?? 0.0
+            if !set {
+                min_v = pjson_clone(val)
+                max_v = pjson_clone(val)
+                set = true
+            } else {
+                let lo = pjson_as_f64(min_v) ?? 0.0
+                let hi = pjson_as_f64(max_v) ?? 0.0
+                if x < lo { min_v = pjson_clone(val) }
+                if x > hi { max_v = pjson_clone(val) }
+            }
+        }
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "min_em", move min_v)
+    pjson_obj_push(mut out, "max_em", move max_v)
+    PJson.Obj(move out)
+}
+priv fn proj_typo_path_offsets(curves_v: PJson) -> (f64, f64) fails { ProjError } {
+    if curves_v is .Arr(curves) {
+        for i in 0..curves.len() {
+            let c = curves[i]
+            if (pjson_get_str(c, "name") ?? "") == "path_offset" {
+                let kv = pjson_get(c, "keys") ?? PJson.Null
+                let .Arr(keys) = kv else { fail proj_failed("path_offset needs keys") }
+                if keys.len() == 0 { fail proj_failed("path_offset needs keys") }
+                let lo = pjson_as_f64(pjson_get(keys[0], "value") ?? PJson.Int(0)) ?? 0.0
+                let hi = lo
+                for j in 1..keys.len() {
+                    let x = pjson_as_f64(pjson_get(keys[j], "value") ?? PJson.Int(0)) ?? 0.0
+                    if x < lo { lo = x }
+                    if x > hi { hi = x }
+                }
+                return (lo, hi)
+            }
+        }
+    }
+    fail proj_failed("missing path_offset curve")
+}
+priv fn proj_typo_measure_one(g: ProjectGenerator, index: u64) -> ProjectTextMetrics needs { TextHost } fails { Error } {
+    if g.kind != "text" || g.text.len == 0 || g.text.len > 2048 || !(g.size >= 6.0 && g.size <= 1024.0) {
+        fail err(ErrorKind.Cli, "generator $index: expected text up to 2048 UTF-8 bytes at size 6..1024")
+    }
+    let step = if g.line_height is .Some(px) { px } else { line_height(g.size) }
+    let bad_block = "generator $index: expected nonblank text, up to 16 LF-separated lines without other controls, line_height 1..7680"
+    if !(step >= 1.0 && step <= 7680.0) { fail err(ErrorKind.Cli, bad_block) }
+    let ends: [u64; 16] = [0; 16]
+    let count: u64 = 0
+    let nonblank = false
+    let at: u64 = 0
+    while at < g.text.len {
+        let d = g.text.decode_char(at)
+        if d.c == 10 {
+            if count + 1 >= ends.len { fail err(ErrorKind.Cli, bad_block) }
+            ends[count] = at; count += 1
+        } else if d.c < 32 || (d.c >= 127 && d.c <= 159) || d.c == 8232 || d.c == 8233 { fail err(
+            ErrorKind.Cli,
+            bad_block
+        ) } else if !nonblank && !std.text.is_whitespace(d.c) { nonblank = true }
+        at += d.len }
+    if !nonblank { fail err(ErrorKind.Cli, bad_block) }
+    ends[count] = g.text.len; count += 1
+    let face_slot = if project_font_face(g) is .Some(slot) { slot } else { ui.FACE_REGULAR }
+    let align_v = match g.align { "left" => ui.TextAlign.Left, "right" => ui.TextAlign.Right, _ => ui.TextAlign.Center }
+    let face = ui.Font.aligned(g.size, face_slot, align_v).face
+    if (g.align != "left" && g.align != "center" && g.align != "right") || (
+        g.valign != "top" && g.valign != "center" && g.valign != "bottom"
+    ) {
+        fail err(ErrorKind.Cli, "generator $index: invalid text alignment")
+    }
+    if g.rgb > 0xffffffu32 || !(g.alpha >= 0.0 && g.alpha <= 1.0) || g.radius != 0.0 {
+        fail err(ErrorKind.Cli, "generator $index: invalid text paint")
+    }
+    let font = exact_font_metrics(g.size, face)
+    if g.glyph_rest is .Some(range) {
+        if count != 1 || !(range.min_em >= -1.0 && range.min_em <= range.max_em && range.max_em <= 1.0) {
+            fail err(ErrorKind.Cli, "generator $index: glyph rest needs one line and -1 <= min_em <= max_em <= 1")
+        }
+        let (width, ink, arc) = measure_project_glyph(g, range)?
+        return ProjectTextMetrics {
+            arc,
+            advance: width,
+            ink: [ink.x, -(ink.y_from_base + ink.h), ink.w, ink.h],
+            ascent: font.ascent,
+            descent: font.descent,
+            line_height: step,
+            glyph_rest: .Some(range)
+        }
+    }
+    if g.arc_request.is_some() { fail err(ErrorKind.Cli, "generator $index: text_path needs glyph rest metrics") }
+    let result = ProjectTextMetrics {
+        advance: 0.0,
+        ink: [0.0, 0.0, 0.0, 0.0],
+        ascent: font.ascent,
+        descent: font.descent,
+        line_height: step
+    }
+    let start: u64 = 0
+    for i in 0..count {
+        let end = ends[i]
+        let text = g.text[start..end].clone()
+        let advance = exact_advance(text, g.size, face)
+        let ink = exact_ink(text, g.size, face)
+        let bounds: Vec<f32> = [ink.x, -(ink.y_from_base + ink.h), ink.w, ink.h]
+        result.advance = std.num.max<f32>(result.advance, advance)
+        if count == 1 { result.ink = move bounds; return result }
+        result.line_metrics.push(ProjectLineMetrics { advance, ink: move bounds, x: 0.0, baseline: i.to_f32() * step })
+        start = end + 1
+    }
+    result.lines = .Some(count); let union = ui.Rect.zero()
+    for i in 0..count {
+        let spare = result.advance - result.line_metrics[i].advance
+        result.line_metrics[i].x = match g.align { "left" => 0.0, "right" => spare, _ => spare * 0.5 }
+        let line = result.line_metrics[i]; if line.ink[2] <= 0.0 || line.ink[3] <= 0.0 { continue }
+        let r = ui.Rect.new(line.x + line.ink[0], line.baseline + line.ink[1], line.ink[2], line.ink[3])
+        if union.w == 0.0 { union = r; continue }
+        let x = std.num.min<f32>(union.x, r.x); let y = std.num.min<f32>(union.y, r.y)
+        union = ui.Rect.new(x, y, std.num.max<f32>(union.right(), r.right()) - x, std.num.max<f32>(union.bottom(), r.bottom()) - y)
+    }
+    result.ink = [union.x, union.y, union.w, union.h]; result
+}
+
+/// Run packed generators in process through the same CoreText bridge as `_project-render --measure`.
+priv fn proj_typo_inner_measure(packed: Vec<PJson>) -> Vec<PJson>
+    needs { TextHost } fails { ProjError } {
+    if packed.len() == 0 { return [] }
+    let opts = ProjJsonOptions { sort_keys: false, ensure_ascii: false, indent: 0, item_sep: ", ", key_sep: ": " }
+    let raw = proj_json_dumps(PJson.Arr(packed.clone()), opts)?
+    let bytes = std.bytes.of_str(raw)
+    let generators = try { std.json.decode_bytes<Vec<ProjectGenerator>>(bytes.view_of())? } catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let f = field ?? ""
+            fail proj_typo_measure_fail("invalid project text at byte $at, field '$f': expected $expected")
+        }
+    }
+    let results: Vec<ProjectTextMetrics> = Vec.with_capacity(generators.len())
+    let fonts: Vec<FontSpec> = []
+    for i in 0..generators.len() {
+        let orig_slot = generators[i].font_slot
+        let row_opt: Option<ProjectTextMetrics> = .None
+        let done = false
+        while !done {
+            let failed = false
+            let detail_s = ""
+            try {
+                generators[i].prepare_font(i, 0.0, mut fonts)?
+            } catch {
+                Error { detail, .. } => {
+                    failed = true
+                    detail_s = detail.clone()
+                }
+            }
+            if failed {
+                let slot = generators[i].font_slot
+                if detail_s.contains("slot already bound to a different face") && generators[i].face == "file" && slot < 255u8 {
+                    generators[i].font_slot = slot + 1u8
+                    continue
+                }
+                let fixed = if generators[i].face == "file" && slot != orig_slot {
+                    std.text.replace(detail_s, "font_slot $slot", "font_slot $orig_slot")
+                } else {
+                    detail_s
+                }
+                fail proj_typo_measure_fail(fixed)
+            }
+            try {
+                row_opt = .Some(proj_typo_measure_one(generators[i], i)?)
+            } catch {
+                Error { detail, .. } => {
+                    let slot = generators[i].font_slot
+                    let fixed = if generators[i].face == "file" && slot != orig_slot {
+                        std.text.replace(detail.clone(), "font_slot $slot", "font_slot $orig_slot")
+                    } else {
+                        detail.clone()
+                    }
+                    fail proj_typo_measure_fail(fixed)
+                }
+            }
+            done = true
+        }
+        let .Some(row) = row_opt else { fail proj_failed("unreachable") }
+        results.push(move row)
+    }
+    let encoded = std.json.encode(results)
+    let parsed = proj_parse_json(encoded)?
+    let .Arr(rows) = parsed else { fail proj_failed("incomplete text metrics") }
+    proj_require(rows.len() == generators.len(), "text", "incomplete text metrics")?
+    for i in 0..rows.len() {
+        if !pjson_has(rows[i], "lines") {
+            rows[i] = pjson_with_field(pjson_clone(rows[i]), "lines", PJson.Int(1))
+        }
+    }
+    rows
+}
+priv fn proj_typo_measure(sources: [PJson], base: str, bindings: [Option<(PJson, f64, f64)>]) -> Vec<PJson>
+    needs { std.sys.Fs, std.sys.Process, Host, TextHost } fails { ProjError } {
+    let packed: Vec<PJson> = []
+    let slots = Map.new<str, i64>()
+    for i in 0..sources.len() {
+        let source = sources[i]
+        let field = "text[$i]"
+        proj_require(pjson_is_obj(source) && pjson_str_eq(pjson_get(source, "type") ?? PJson.Null, "text"),
+                     field, "expected a text generator")?
+        let packed_source = proj_pack_source_json(source, field)?
+        let generator_v = pjson_get(packed_source, "generator") ?? PJson.Null
+        let entries = pjson_obj_entries(generator_v)
+        let face = pjson_get_str(generator_v, "face") ?? ""
+        if face == "file" {
+            let face_opt = proj_source_face(source, base, field)?
+            let .Some((face_json, _)) = face_opt else { fail proj_failed("expected a custom font face") }
+            proj_fonts_bind(mut entries, face_json, mut slots, field)?
+        }
+        if pjson_get(packed_source, "glyph") is .Some(glyph) {
+            let curves_v = pjson_get(glyph, "curves") ?? PJson.Null
+            let range = proj_typo_tracking_range(curves_v)
+            pjson_obj_set(mut entries, "glyph_rest", move range)
+            if pjson_has(source, "text_path") {
+                let bound = i < bindings.len() && bindings[i] is .Some(_)
+                proj_require(bound, "$field.text_path", "measure a path title in its project")?
+                let guide_v = PJson.Null
+                let bw = 0.0
+                let bh = 0.0
+                match bindings[i] {
+                    .Some((g, w, h)) => {
+                        guide_v = pjson_clone(g)
+                        bw = w
+                        bh = h
+                    }
+                    .None => fail proj_failed("measure a path title in its project")
+                }
+                let (lo, hi) = proj_typo_path_offsets(curves_v)?
+                let ae: Vec<PJsonEntry> = []
+                pjson_obj_push(mut ae, "guide", move guide_v)
+                pjson_obj_push(mut ae, "w", PJson.Float(bw))
+                pjson_obj_push(mut ae, "h", PJson.Float(bh))
+                pjson_obj_push(mut ae, "lo", PJson.Float(lo))
+                pjson_obj_push(mut ae, "hi", PJson.Float(hi))
+                pjson_obj_set(mut entries, "arc_request", PJson.Obj(move ae))
+            }
+        }
+        packed.push(PJson.Obj(move entries))
+    }
+    proj_typo_inner_measure(packed)?
+}

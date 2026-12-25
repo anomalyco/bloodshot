@@ -1,0 +1,259 @@
+// Single C/Obj-C layout contract for Scene3D's 26-float4 (104-float) draw-record
+// stream. Shared by src/mac/ (MetalRT) and src/linux/trace/ (CPU/WGSL), matching
+// INST_WORDS = 104 in src/gpu/scene3d_abi.blood, BsObject's first 26 rows in
+// src/mac/pathtrace_internal.h, and union Material in src/linux/trace/world.h.
+#pragma once
+
+#include <stddef.h>
+
+enum {
+    BS_BURST_STREAMS = 32,
+    BS_DRAW_ROWS = 26,
+    BS_DRAW_WORDS = 104,
+    BS_DRAW_MESH_SLOT = 30,
+    BS_DRAW_KIND_SLOT = 31,
+    BS_DRAW_CLOSE_OFFSET = 56,
+    BS_DRAW_FIRE_SLOT = 59,
+    BS_DRAW_MOTION_SLOT = 71,
+    BS_DRAW_CTL_OFFSET = 72,
+    BS_DRAW_MEDIA_OFFSET = 80,
+    BS_DRAW_SCATTER_OFFSET = 84,
+    BS_DRAW_FUZZ_OFFSET = 88,
+    BS_DRAW_SURFACE_OFFSET = 92,
+    BS_DRAW_AUX_MAPS_OFFSET = 96,
+    BS_DRAW_SPEC_TINT_OFFSET = 100,
+    BS_DRAW_HOLDOUT_BIT = 1 << 16, // abs(pbr.w) - 1 = alpha map binding + optional holdout bit
+    BS_DRAW_DIFFUSE_TRANSMISSION_SLOT = 78, // row 19 / lamp.z
+};
+
+// High tag bits on `Geometry3D.spans[mesh * 4 + 1]` (local vertex count).
+// Paint follows the pose(s); a guide tape (groom) is mutually exclusive with both.
+// Mirrored in src/gpu/mesh3d.blood (SPAN_*) and
+// src/mac/shaders/pathtrace_reveal.metal.inc (kBm*), checked by tools/layouts/constants.blood.
+enum {
+    BS_SPAN_GROOM = (1u << 29),
+    BS_SPAN_PAINT = (1u << 30),
+    BS_SPAN_MOVING = (1u << 31),
+    BS_SPAN_COUNT_MASK = (BS_SPAN_GROOM - 1u),
+};
+
+// Slot 78 (row 19 / lamp.z) holds diffuse_transmission in [0, 1] on ordinary
+// instances. Because subsurface cannot combine with diffuse_transmission,
+// negative values in [-2.9, -1.1] encode opt-in 3D Random-Walk SSS as
+// -(2.0 + anisotropy) with Henyey-Greenstein anisotropy in [-0.9, 0.9].
+static inline bool bs_sss_random_walk_valid(float lamp_z) {
+    return lamp_z >= -2.9f && lamp_z <= -1.1f;
+}
+
+// Draw-record kind stored in slot BS_DRAW_KIND_SLOT (row 7 / finish.w).
+// Negative tags are special non-emitting geometry or field handles; zero is an
+// ordinary surface instance; positive tags are sampled emitters.
+enum BsDrawKind {
+    BS_DRAW_CRYO = -10,           // Scene3D.cryo_jet / cryo_shell (lit droplet field)
+    BS_DRAW_CONTACT_SHADOWS = -9, // Scene3D.contact_shadows (screen-local AO handle)
+    BS_DRAW_MIST = -8,            // Scene3D.mist (ellipsoidal spray field handle)
+    BS_DRAW_BURST_JET = -7,       // Scene3D.burst stream trajectory handle
+    BS_DRAW_OPTICAL_SHELL = -6,   // Scene3D.optical_shell / moving_glass
+    BS_DRAW_PLUME = -5,           // Scene3D.plume (pyro fluid domain source handle)
+    BS_DRAW_PANE = -4,            // Scene3D.pane (finite parallel plate face/edge)
+    BS_DRAW_BOUNCE_CARD = -3,     // Scene3D.bounce_card or Scene3D.scrim
+    BS_DRAW_REGOLITH = -2,        // Scene3D.regolith / surveyed_regolith
+    BS_DRAW_TERRAIN = -1,         // Scene3D.terrain
+    BS_DRAW_INSTANCE = 0,         // Scene3D.instance / moving_instance / rolling_sphere
+    BS_DRAW_SOFTBOX = 1,          // Scene3D.softbox
+    BS_DRAW_STUDIO_LIGHT = 2,     // Scene3D.studio_light (camera-hidden softbox)
+    BS_DRAW_DIFFUSER = 3,         // Scene3D.diffuser (cosine-squared emitter)
+    BS_DRAW_STAR = 4,             // Scene3D.star (spherical emitter + corona)
+    BS_DRAW_SPOT = 5,             // Scene3D.spot / Scene3D.project
+    BS_DRAW_DIRECTIONAL = 6,      // Scene3D.directional (distant disk)
+    BS_DRAW_SILK = 7,             // Scene3D.silk / Scene3D.haze_light
+    BS_DRAW_POINT_LIGHT = 8,      // Scene3D.point_light
+    BS_DRAW_KIND_MIN = BS_DRAW_CRYO,
+    BS_DRAW_KIND_MAX = BS_DRAW_POINT_LIGHT,
+};
+
+// Named float-slot indices inside a BS_DRAW_PLUME (104-float) record.
+enum BsDrawPlumeSlot {
+    BS_PLUME_DIAMETER_X = 0,
+    BS_PLUME_DIAMETER_Y = 5,
+    BS_PLUME_BASE_X = 12,
+    BS_PLUME_BASE_Y = 13,
+    BS_PLUME_BASE_Z = 14,
+    BS_PLUME_VEL_X = 16,
+    BS_PLUME_VEL_Y = 17,
+    BS_PLUME_VEL_Z = 18,
+    BS_PLUME_TURBULENCE = 19,
+    BS_PLUME_RAD_R = 20,
+    BS_PLUME_RAD_G = 21,
+    BS_PLUME_RAD_B = 22,
+    BS_PLUME_TRAIL_START_S = 24,
+    BS_PLUME_TRAIL_DURATION_S = 25,
+    BS_PLUME_TRAIL_RADIUS = 26,
+    BS_PLUME_TRAIL_DOWN_SLOPE = 29,
+    BS_PLUME_SHUTTER_S = 33,
+    BS_PLUME_BURST = 35,
+    BS_PLUME_RESOLUTION = 36,
+    BS_PLUME_BREAKUP = 37,
+    BS_PLUME_TRAIL_EXTINCTION = 39,
+    BS_PLUME_HEIGHT = 72,
+    BS_PLUME_AGE_S = 73,
+    BS_PLUME_SOOT = 74,
+    BS_PLUME_SEED = 75,
+    BS_PLUME_DURATION_S = 76,
+    BS_PLUME_ALBEDO_R = 80,
+    BS_PLUME_ALBEDO_G = 81,
+    BS_PLUME_ALBEDO_B = 82,
+    BS_PLUME_ANISOTROPY = 83,
+    BS_PLUME_SOLVER_FLAGS = 84,
+    BS_PLUME_RENDER_MODE = 85,
+    BS_PLUME_CURL_DETAIL = 86,
+    BS_PLUME_DROPLET_UM = 87,
+};
+
+// Hidden BS_DRAW_PLUME subrecords. Resolution is otherwise positive.
+// Exhaust: origins 12/68, unit axes 16/80, radiances 20/24, r0/r1/L/sigma 72/84,
+// core 19/23, Mach count 37/77, clock 39/83, seed 35/76 (open/close).
+// Steam box: center 12, half sizes 16, medium/absorber coefficients 72/73.
+enum {
+    BS_PLUME_EXHAUST = -1, BS_PLUME_STEAM_BOX = -2,
+    BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8,
+};
+
+enum BsPlumeSolverFlag {
+    BS_PLUME_OPEN_BOUNDS = 1,
+    BS_PLUME_MULTIGRID = 2,
+    BS_PLUME_FLOW_MAP = 4,
+    BS_PLUME_WORLEY_CAULI = 8,
+    BS_PLUME_SCALE_INVARIANT = 16,
+    BS_PLUME_STEAM_ONLY = 32,
+    BS_PLUME_COUPLED = 64,
+    BS_PLUME_VAPOR = 128,
+    BS_PLUME_IMPACT = 256,
+    BS_PLUME_SOLVER_MASK = 511,
+};
+
+enum BsPlumeRenderMode {
+    BS_PLUME_RENDER_LEGACY = 0,
+    BS_PLUME_RENDER_MIP_CONE = 1,
+    BS_PLUME_RENDER_MIP_SH = 2,
+    BS_PLUME_RENDER_NULL_SCATTER = 3,
+    BS_PLUME_RENDER_HYBRID = 4,
+    BS_PLUME_RENDER_NEUMANN_P1 = 5,
+    BS_PLUME_RENDER_MAX = 5,
+};
+
+// Named float-slot indices inside a BS_DRAW_BURST_JET (104-float) record.
+enum BsDrawBurstJetSlot {
+    BS_JET_BOW_X = 12,
+    BS_JET_BOW_Y = 13,
+    BS_JET_BOW_Z = 14,
+    BS_JET_REACH_X = 16,
+    BS_JET_REACH_Y = 17,
+    BS_JET_REACH_Z = 18,
+    BS_JET_TAPER = 19,
+    BS_JET_RADIUS = 72,
+    BS_JET_START_S = 73,
+    BS_JET_STOP_S = 74,
+    BS_JET_GAIN = 75,
+};
+
+// Wire-exact 104-float (416-byte) layout of a BS_DRAW_PLUME record.
+// Mirrors PlumePacket3D in src/gpu/scene3d_abi.blood.
+typedef struct {
+    float diameter_x, pad_r0[3];
+    float pad_r1_x, diameter_y, pad_r1_zw[2];
+    float pad_r2_xy[2], scale_z, pad_r2_w;
+    float base_x, base_y, base_z, camera_visible;
+    float velocity_x, velocity_y, velocity_z, turbulence;
+    float radiance_r, radiance_g, radiance_b, pad_r5_w;
+    float trail_start_s, trail_duration_s, trail_radius, pad_r6_w;
+    float pad_r7_x, trail_down_slope, mesh_index, kind;
+    float pad_r8_x, shutter_s, pad_r8_z, burst;
+    float resolution, breakup, pad_r9_z, trail_extinction;
+    float pad_maps[3], uv_scale;
+    float pad_pbr[3], normal_y_sign;
+    float coat_color[3], coat_ior;
+    float film_thickness_nm, film_ior, film_sigma_nm, base_ior;
+    float close_diameter_x, pad_r14[3];
+    float pad_r15_x, close_diameter_y, pad_r15_zw[2];
+    float pad_r16_xy[2], close_scale_z, pad_r16_w;
+    float close_base_x, close_base_y, close_base_z, motion_mode;
+    float height, age_s, soot, seed;
+    float duration_s, pad_r19_yz[2], transmission;
+    float media[4];
+    float scatter[4];
+    float ext[16];
+} BsDrawPlume;
+
+// Wire-exact 104-float (416-byte) layout of a BS_DRAW_BURST_JET record.
+// Mirrors BurstJetPacket3D in src/gpu/scene3d_abi.blood.
+typedef struct {
+    float basis_x[4];
+    float basis_y[4];
+    float basis_z[4];
+    float bow_x, bow_y, bow_z, camera_visible;
+    float reach_x, reach_y, reach_z, taper;
+    float pad_r5[4];
+    float pad_r6[4];
+    float pad_r7[2], mesh_index, kind;
+    float pad_r8_x, coat_roughness, pad_r8_zw[2];
+    float texture_scale, normal_strength, pad_r9_zw[2];
+    float pad_maps[3], uv_scale;
+    float pad_pbr[3], normal_y_sign;
+    float coat_color[3], coat_ior;
+    float film_thickness_nm, film_ior, film_sigma_nm, base_ior;
+    float close_basis_x[4];
+    float close_basis_y[4];
+    float close_basis_z[4];
+    float close_bow_x, close_bow_y, close_bow_z, motion_mode;
+    float radius, start_s, stop_s, gain;
+    float pad_r19_xyz[3], transmission;
+    float media[4];
+    float scatter[4];
+    float ext[16];
+} BsDrawBurstJet;
+
+_Static_assert(BS_DRAW_WORDS == 104, "BS_DRAW_WORDS must be 104");
+_Static_assert(BS_DRAW_ROWS * 4 == BS_DRAW_WORDS, "BS_DRAW_WORDS must equal 26 float4 rows");
+_Static_assert(BS_DRAW_CLOSE_OFFSET == 56, "BS_DRAW_CLOSE_OFFSET must be row 14");
+_Static_assert(BS_DRAW_CTL_OFFSET == 72, "BS_DRAW_CTL_OFFSET must be row 18");
+_Static_assert(BS_DRAW_MEDIA_OFFSET == 80, "BS_DRAW_MEDIA_OFFSET must be row 20");
+_Static_assert(BS_DRAW_SCATTER_OFFSET == 84, "BS_DRAW_SCATTER_OFFSET must be row 21");
+_Static_assert(BS_DRAW_FUZZ_OFFSET == 88, "BS_DRAW_FUZZ_OFFSET must be row 22");
+_Static_assert(BS_DRAW_SURFACE_OFFSET == 92, "BS_DRAW_SURFACE_OFFSET must be row 23");
+_Static_assert(BS_DRAW_AUX_MAPS_OFFSET == 96, "BS_DRAW_AUX_MAPS_OFFSET must be row 24");
+_Static_assert(BS_DRAW_SPEC_TINT_OFFSET == 100, "BS_DRAW_SPEC_TINT_OFFSET must be row 25");
+_Static_assert(sizeof(BsDrawPlume) == BS_DRAW_WORDS * sizeof(float), "BsDrawPlume must be 416 bytes");
+_Static_assert(sizeof(BsDrawBurstJet) == BS_DRAW_WORDS * sizeof(float), "BsDrawBurstJet must be 416 bytes");
+_Static_assert(offsetof(BsDrawPlume, ext) == BS_DRAW_FUZZ_OFFSET * sizeof(float), "plume ext slot");
+_Static_assert(offsetof(BsDrawBurstJet, ext) == BS_DRAW_FUZZ_OFFSET * sizeof(float), "burst jet ext slot");
+_Static_assert(offsetof(BsDrawPlume, media) == BS_DRAW_MEDIA_OFFSET * sizeof(float), "plume media slot");
+_Static_assert(offsetof(BsDrawPlume, scatter) == BS_DRAW_SCATTER_OFFSET * sizeof(float), "plume scatter slot");
+_Static_assert(offsetof(BsDrawBurstJet, media) == BS_DRAW_MEDIA_OFFSET * sizeof(float), "burst jet media slot");
+_Static_assert(offsetof(BsDrawBurstJet, scatter) == BS_DRAW_SCATTER_OFFSET * sizeof(float), "burst jet scatter slot");
+_Static_assert(offsetof(BsDrawPlume, kind) == BS_DRAW_KIND_SLOT * sizeof(float), "plume kind slot");
+_Static_assert(offsetof(BsDrawPlume, trail_down_slope) == BS_PLUME_TRAIL_DOWN_SLOPE * sizeof(float), "plume slope slot");
+_Static_assert(offsetof(BsDrawPlume, shutter_s) == BS_PLUME_SHUTTER_S * sizeof(float), "plume shutter slot");
+_Static_assert(offsetof(BsDrawPlume, resolution) == BS_PLUME_RESOLUTION * sizeof(float), "plume resolution slot");
+_Static_assert(offsetof(BsDrawPlume, height) == BS_PLUME_HEIGHT * sizeof(float), "plume height slot");
+_Static_assert(offsetof(BsDrawPlume, duration_s) == BS_PLUME_DURATION_S * sizeof(float), "plume duration slot");
+_Static_assert(offsetof(BsDrawBurstJet, kind) == BS_DRAW_KIND_SLOT * sizeof(float), "burst jet kind slot");
+_Static_assert(offsetof(BsDrawBurstJet, bow_x) == BS_JET_BOW_X * sizeof(float), "burst jet bow slot");
+_Static_assert(offsetof(BsDrawBurstJet, reach_x) == BS_JET_REACH_X * sizeof(float), "burst jet reach slot");
+_Static_assert(offsetof(BsDrawBurstJet, radius) == BS_JET_RADIUS * sizeof(float), "burst jet radius slot");
+
+#ifndef __METAL_VERSION__
+_Static_assert(BS_SPAN_GROOM == 0x20000000u, "BS_SPAN_GROOM must be bit 29");
+_Static_assert(BS_SPAN_PAINT == 0x40000000u, "BS_SPAN_PAINT must be bit 30");
+_Static_assert(BS_SPAN_MOVING == 0x80000000u, "BS_SPAN_MOVING must be bit 31");
+_Static_assert(BS_SPAN_COUNT_MASK == 0x1fffffffu, "BS_SPAN_COUNT_MASK must cover bits 0..28");
+_Static_assert((BS_SPAN_GROOM | BS_SPAN_PAINT | BS_SPAN_MOVING | BS_SPAN_COUNT_MASK) == 0xffffffffu,
+               "span tag bits and count mask must cover all 32 bits");
+_Static_assert((BS_SPAN_GROOM & BS_SPAN_PAINT) == 0u &&
+               (BS_SPAN_GROOM & BS_SPAN_MOVING) == 0u &&
+               (BS_SPAN_GROOM & BS_SPAN_COUNT_MASK) == 0u &&
+               (BS_SPAN_PAINT & BS_SPAN_MOVING) == 0u &&
+               (BS_SPAN_PAINT & BS_SPAN_COUNT_MASK) == 0u &&
+               (BS_SPAN_MOVING & BS_SPAN_COUNT_MASK) == 0u,
+               "span tag bits and count mask must be pairwise disjoint");
+#endif

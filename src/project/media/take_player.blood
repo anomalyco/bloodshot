@@ -1,0 +1,444 @@
+/// Resident procedural take players and the single-threaded editor picture channel.
+///
+/// A player owns one private JSONL pipe and BGRA plate file; the channel binds at
+/// most 32 take sources, serves one 8-byte request from the editor socket per call,
+/// and keeps the latest per-source receipt.
+namespace bloodshot
+
+priv struct ProjTakePlayer {
+    film: str
+    size_w: i64
+    size_h: i64
+    builds: i64
+    frames: i64
+    raw: str
+    log: str
+    work: str
+    pid: i64
+    stdin_fd: i32
+    stdout_fd: i32
+}
+
+priv struct ProjTcSource {
+    name: str
+    exe: str
+    size_w: i64
+    size_h: i64
+    sets: Vec<str>
+    fps: i64
+    frames: i64
+    revision: str
+}
+
+priv struct ProjTakeChannel {
+    sources: Vec<ProjTcSource>
+    players: Vec<ProjTakePlayer>
+    latest: PJson
+    has_error: bool
+    error_msg: str
+}
+
+priv fn proj_tp_round2(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    proj_round_even_f64(x * 100.0) / 100.0
+}
+
+priv fn proj_tp_py_int(v: PJson) -> i64 {
+    match v {
+        .Bool(b) => if b { 1i64 } else { 0i64 }
+        .Int(n) => n
+        .Float(x) => if std.f64.is_finite(x) { x.to_i64() } else { 0i64 }
+        .BigInt(s) => proj_pm_py_int_str(s) ?? 0i64
+        .Str(s) => proj_pm_py_int_str(s) ?? 0i64
+        _ => 0i64
+    }
+}
+
+priv fn proj_tp_log_or(log: str, fallback: str) -> str needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(log)? } catch { std.sys.IoError { .. } => return fallback.clone() }
+    let n = data.len()
+    let take = if n > 1500u64 { 1500u64 } else { n }
+    let b = std.bytes.Bytes.with_capacity(take)
+    let start = n - take
+    for i in 0..take { b.push_byte(data[start + i]) }
+    let text = std.bytes.Bytes.into_str_lossy(move b)
+    let detail = text.trim().clone()
+    if detail.len() > 0 { detail } else { fallback.clone() }
+}
+
+priv fn proj_tp_kill(mut player: ProjTakePlayer) needs { Host } {
+    if player.pid > 0 {
+        let _ = proj_os_proc_wait(player.pid, 0i32, 2u32)
+        player.pid = -1i64
+    }
+}
+
+/// Spawn `[film, "--take-source", "WxH", raw]` with a private plate and log beside the film.
+priv fn proj_tp_open(film: str, size_w: i64, size_h: i64) -> ProjTakePlayer
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let parent = proj_sv_parent(film)
+    let (seed_pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("motion")
+    let work = proj_sv_temp_dir(parent, seed_pid, nonce)?
+    let raw = std.path.join(work, "frame.bgra")
+    let log = std.path.join(work, "source.log")
+    let argv: Vec<str> = []
+    argv.push(film.clone())
+    argv.push("--take-source")
+    argv.push("${size_w}x${size_h}")
+    argv.push(raw.clone())
+    let cwd = proj_sv_parent(parent)
+    let env_kv: Vec<str> = []
+    let child = match proj_os_proc_spawn(argv.view_of(), cwd, env_kv.view_of(), log, false, false) {
+        .Ok(c) => c
+        .Err(_) => {
+            std.sys.Fs.remove_tree(work) ?? ()
+            fail proj_failed("cannot start take producer: $film")
+        }
+    }
+    ProjTakePlayer {
+        film: film.clone(),
+        size_w: size_w,
+        size_h: size_h,
+        builds: 0i64,
+        frames: 0i64,
+        raw: move raw,
+        log: move log,
+        work: move work,
+        pid: child.pid,
+        stdin_fd: child.stdin_fd,
+        stdout_fd: child.stdout_fd,
+    }
+}
+
+/// Send one complete pose request and return controls plus receipt (including hashes).
+priv fn proj_tp_sample(mut player: ProjTakePlayer, frame: i64, sets: [str]) -> (PJson, PJson)
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let cmd_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut cmd_e, "frame", PJson.Int(frame))
+    let set_items: Vec<PJson> = []
+    for i in 0..sets.len() { set_items.push(PJson.Str(sets[i].clone())) }
+    pjson_obj_push(mut cmd_e, "sets", PJson.Arr(move set_items))
+    let command = proj_json_encode(PJson.Obj(move cmd_e))?
+    proj_require(command.len() <= 65536u64, "set", "take request too long")?
+    let payload = std.bytes.Bytes.with_capacity(command.len() + 1u64)
+    payload.push_str(command)
+    payload.push_byte('\n')
+    let data = std.bytes.Bytes.into_vec(move payload)
+    let wrote = proj_os_fd_write(player.stdin_fd, -1i32, data.view_of())
+    if wrote != data.len().to_i64() {
+        let detail = proj_tp_log_or(player.log, "closed source pipe")
+        fail proj_problem("source_closed", "film", detail)
+    }
+    let line = match proj_os_fd_readline(player.stdout_fd, 180000i32, 1048576u64) {
+        .Ok(s) => s
+        .Err(code) => {
+            let fallback = if code == -1i64 { "source frame timed out" } else { "closed source pipe" }
+            if code == -1i64 { proj_tp_kill(mut player) }
+            let detail = proj_tp_log_or(player.log, fallback)
+            fail proj_problem("source_closed", "film", detail)
+        }
+    }
+    if line.len() == 0 {
+        let detail = proj_tp_log_or(player.log, "closed source pipe")
+        fail proj_problem("source_closed", "film", detail)
+    }
+    let reply = proj_parse_json(line)?
+    if pjson_has(reply, "error") {
+        let err_v = pjson_get(reply, "error") ?? PJson.Null
+        let err_msg = pjson_as_str(pjson_clone(err_v)) ?? (proj_json_encode(pjson_clone(err_v)) ?? "")
+        fail proj_problem("rejected", "take", err_msg)
+    }
+    let frame_ok = pjson_eq_py(pjson_get(reply, "frame") ?? PJson.Null, PJson.Int(frame))
+    let need = player.size_w * player.size_h * 4i64
+    let plate_ok = false
+    if proj_sv_stat_follow(player.raw) is .Some(st) {
+        plate_ok = st.len == need.to_u64()
+    }
+    proj_require(frame_ok && plate_ok, "at", "bad source frame or incomplete plate")?
+    let rebuilt_v = pjson_get(reply, "rebuilt") ?? PJson.Int(0)
+    let params_v = pjson_get(reply, "params") ?? PJson.Null
+    let controls_e: Vec<PJsonEntry> = []
+    if params_v is .Arr(items) {
+        for i in 0..items.len() {
+            let p = items[i]
+            let name = pjson_get_str(p, "name") ?? ""
+            pjson_obj_set(mut controls_e, name, pjson_clone(p))
+        }
+    } else {
+        fail proj_failed("expected params list")
+    }
+    player.builds += proj_tp_py_int(rebuilt_v)
+    player.frames += 1i64
+    let entries = pjson_obj_entries(reply)
+    let _ = pjson_obj_remove(mut entries, "params")
+    let proof0 = PJson.Obj(move entries)
+    let size_items: Vec<PJson> = []
+    size_items.push(PJson.Int(player.size_w))
+    size_items.push(PJson.Int(player.size_h))
+    let proof1 = pjson_with_field(proof0, "size", PJson.Arr(move size_items))
+    let proof2 = pjson_with_field(proof1, "frame_hash",
+        PJson.Str(proj_fingerprint_file(player.raw)?))
+    let proof3 = pjson_with_field(proof2, "builds", PJson.Int(player.builds))
+    let proof = pjson_with_field(proof3, "reads", PJson.Int(player.frames))
+    (PJson.Obj(move controls_e), proof)
+}
+
+/// Sample a single frame (or copy it out), matching `TakePlayer.preview`.
+priv fn proj_tp_preview(mut player: ProjTakePlayer, at: PJson, sets: [str], path: Option<str>)
+    -> (PJson, PJson) needs { std.sys.Fs, std.sys.Clock, Host } fails { ProjError } {
+    if pjson_is_arr(at) {
+        if path is .Some(out) {
+            return proj_tp_sheet(mut player, pjson_arr_items(at), sets, out)?
+        }
+        fail proj_failed("a sheet needs an output path")
+    }
+    let frame = match pjson_as_i64(at) {
+        .Some(n) => n
+        .None => { fail proj_problem("invalid", "at", "expected source frames") }
+    }
+    let (controls, proof) = proj_tp_sample(mut player, frame, sets)?
+    match path {
+        .None => {
+            let dir = std.path.parent(player.raw) ?? "."
+            let latest = std.path.join(dir, "preview.bgra")
+            try { std.sys.Fs.rename(player.raw, latest)? } catch {
+                std.sys.IoError { .. } => fail proj_failed("cannot replace $latest")
+            }
+            let p1 = pjson_with_field(proof, "format", PJson.Str("bgra"))
+            let p2 = pjson_with_field(p1, "out", PJson.Str(latest.clone()))
+            let p3 = pjson_with_field(p2, "temporary", PJson.Bool(true))
+            (controls, p3)
+        }
+        .Some(p) => {
+            let suffix = proj_sv_suffix(p)
+            if suffix == ".bgra" {
+                let _ = try { std.sys.Fs.copy_file(player.raw, p)? } catch {
+                    std.sys.IoError { .. } => fail proj_failed("cannot copy plate: $p")
+                }
+                (controls, pjson_with_field(proof, "format", PJson.Str("bgra")))
+            } else {
+                let _ = proj_png_write(p, player.size_w, player.size_h, [player.raw.clone()])?
+                (controls, pjson_with_field(proof, "format", PJson.Str("png")))
+            }
+        }
+    }
+}
+
+/// Bind each seek against the same complete pose; publish only after the last read.
+priv fn proj_tp_sheet(mut player: ProjTakePlayer, frames: [PJson], sets: [str], path: str)
+    -> (PJson, PJson) needs { std.sys.Fs, std.sys.Clock, Host } fails { ProjError } {
+    let parent = proj_sv_parent(player.raw)
+    let (seed_pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("motion")
+    let folder = proj_sv_temp_dir(parent, seed_pid, nonce)?
+    defer { std.sys.Fs.remove_tree(folder) ?? () }
+    let controls = PJson.Obj([])
+    let timing = PJson.Obj([])
+    let pictures: Vec<PJson> = []
+    let plates: Vec<str> = []
+    for i in 0..frames.len() {
+        let frame = match pjson_as_i64(pjson_clone(frames[i])) {
+            .Some(n) => n
+            .None => { fail proj_problem("invalid", "at", "expected source frames") }
+        }
+        let started = std.sys.Clock.now()
+        let (after, proof) = proj_tp_sample(mut player, frame, sets)?
+        let clock_e: Vec<PJsonEntry> = []
+        let clock_keys = ["frames", "fps", "samples", "degrees"]
+        for k in 0..clock_keys.len() {
+            let key = clock_keys[k]
+            pjson_obj_push(mut clock_e, key, pjson_get(proof, key) ?? PJson.Null)
+        }
+        let clock = PJson.Obj(move clock_e)
+        if plates.len() == 0u64 {
+            controls = pjson_clone(after)
+            timing = pjson_clone(clock)
+        }
+        let same_pose = pjson_eq_py(pjson_clone(after), pjson_clone(controls))
+        let same_clock = pjson_eq_py(pjson_clone(clock), pjson_clone(timing))
+        proj_require(same_pose && same_clock, "film", "pose or exposure changed during proof")?
+        let plate = std.path.join(folder, "${plates.len()}.bgra")
+        try { std.sys.Fs.rename(player.raw, plate)? } catch {
+            std.sys.IoError { .. } => fail proj_failed("cannot move plate: $plate")
+        }
+        plates.push(plate)
+        let elapsed_ns = std.sys.Clock.now() - started
+        let read_ms = proj_tp_round2(elapsed_ns.to_f64() / 1000000.0)
+        let pe: Vec<PJsonEntry> = []
+        pjson_obj_push(mut pe, "frame", PJson.Int(frame))
+        pjson_obj_push(mut pe, "frame_hash", pjson_get(proof, "frame_hash") ?? PJson.Null)
+        pjson_obj_push(mut pe, "rebuilt", pjson_get(proof, "rebuilt") ?? PJson.Null)
+        pjson_obj_push(mut pe, "read_ms", PJson.Float(read_ms))
+        pictures.push(PJson.Obj(move pe))
+    }
+    let started_enc = std.sys.Clock.now()
+    let output = proj_png_write(path, player.size_w, player.size_h, plates.view_of())?
+    let merged_e: Vec<PJsonEntry> = []
+    let timing_entries = pjson_obj_entries(timing)
+    for i in 0..timing_entries.len() {
+        pjson_obj_push(mut merged_e, timing_entries[i].key.clone(), pjson_clone(timing_entries[i].value))
+    }
+    let output_entries = pjson_obj_entries(output)
+    for i in 0..output_entries.len() {
+        pjson_obj_set(mut merged_e, output_entries[i].key.clone(), pjson_clone(output_entries[i].value))
+    }
+    let cell: Vec<PJson> = []
+    cell.push(PJson.Int(player.size_w))
+    cell.push(PJson.Int(player.size_h))
+    pjson_obj_set(mut merged_e, "cell_size", PJson.Arr(move cell))
+    pjson_obj_set(mut merged_e, "pictures", PJson.Arr(move pictures))
+    pjson_obj_set(mut merged_e, "builds", PJson.Int(player.builds))
+    pjson_obj_set(mut merged_e, "reads", PJson.Int(player.frames))
+    pjson_obj_set(mut merged_e, "sheet_hash", PJson.Str(proj_fingerprint_file(path)?))
+    let encode_ns = std.sys.Clock.now() - started_enc
+    pjson_obj_set(mut merged_e, "encode_ms", PJson.Float(proj_tp_round2(encode_ns.to_f64() / 1000000.0)))
+    (controls, PJson.Obj(move merged_e))
+}
+
+/// Close pipes, wait gracefully (killing after 10s), and remove the private work folder.
+priv fn proj_tp_close(mut player: ProjTakePlayer) needs { std.sys.Fs, Host } {
+    if player.stdin_fd >= 0i32 {
+        proj_os_fd_close(player.stdin_fd)
+        player.stdin_fd = -1i32
+    }
+    if player.pid > 0 {
+        let _ = proj_os_proc_wait(player.pid, 10000i32, 1u32)
+        player.pid = -1i64
+    }
+    if player.stdout_fd >= 0i32 {
+        proj_os_fd_close(player.stdout_fd)
+        player.stdout_fd = -1i32
+    }
+    if player.work.len() > 0 {
+        std.sys.Fs.remove_tree(player.work) ?? ()
+        player.work = ""
+    }
+}
+
+priv fn proj_tc_new() -> ProjTakeChannel {
+    ProjTakeChannel {
+        sources: [],
+        players: [],
+        latest: PJson.Obj([]),
+        has_error: false,
+        error_msg: "",
+    }
+}
+
+/// Bind a fresh list of take sources between seeks; existing pipes stay open for reuse.
+priv fn proj_tc_bind(mut ch: ProjTakeChannel, sources: [ProjLtSource]) fails { ProjError } {
+    proj_require(sources.len() <= 32u64, "media", "at most 32 procedural sources")?
+    let built: Vec<ProjTcSource> = []
+    for i in 0..sources.len() {
+        built.push(ProjTcSource {
+            name: sources[i].name.clone(),
+            exe: sources[i].exe.clone(),
+            size_w: sources[i].size_w,
+            size_h: sources[i].size_h,
+            sets: sources[i].sets.clone(),
+            fps: sources[i].fps,
+            frames: sources[i].frames,
+            revision: sources[i].revision.clone(),
+        })
+    }
+    ch.sources = move built
+    ch.latest = PJson.Obj([])
+}
+
+/// Serve one 8-byte little-endian (slot, frame) request and stream its BGRA plate.
+/// Returns false at EOF or on error (with the error retained for `proj_tc_check`).
+priv fn proj_tc_serve_one(mut ch: ProjTakeChannel, take_fd: i32) -> bool
+    needs { std.sys.Fs, Host } {
+    if ch.has_error { return false }
+    let message = match proj_os_fd_read_exact(take_fd, -1i32, 8u64) {
+        .Ok(m) => m
+        .Err(code) => {
+            if code == 0i64 { return false }
+            ch.has_error = true
+            ch.error_msg = "cannot read take request"
+            return false
+        }
+    }
+    let slot = proj_le_u32(message.view_of(), 0u64)
+    let frame = proj_le_u32(message.view_of(), 4u64)
+    if slot.to_u64() >= ch.sources.len() {
+        ch.has_error = true
+        ch.error_msg = "list index out of range"
+        return false
+    }
+    let si = slot.to_u64()
+    let name = ch.sources[si].name.clone()
+    let exe = ch.sources[si].exe.clone()
+    let sw = ch.sources[si].size_w
+    let sh = ch.sources[si].size_h
+    let sets = ch.sources[si].sets.clone()
+    let fps = ch.sources[si].fps
+    let frames = ch.sources[si].frames
+    let source_revision = ch.sources[si].revision.clone()
+    let pidx_opt: Option<u64> = .None
+    for i in 0..ch.players.len() {
+        if ch.players[i].film == exe && ch.players[i].size_w == sw && ch.players[i].size_h == sh {
+            pidx_opt = .Some(i)
+            break
+        }
+    }
+    let pidx: u64 = 0u64
+    if pidx_opt is .Some(found) {
+        pidx = found
+    } else {
+        let opened = try { proj_tp_open(exe, sw, sh)? } catch {
+            ProjError { message, .. } => {
+                ch.has_error = true
+                ch.error_msg = message.clone()
+                return false
+            }
+        }
+        ch.players.push(opened)
+        pidx = ch.players.len() - 1u64
+    }
+    let sampled = try {
+        proj_tp_sample(mut ch.players[pidx], frame.to_i64(), sets.view_of())?
+    } catch {
+        ProjError { message, .. } => {
+            ch.has_error = true
+            ch.error_msg = message.clone()
+            return false
+        }
+    }
+    let (_, receipt) = sampled
+    let r_frames = pjson_get(receipt, "frames") ?? PJson.Null
+    let r_fps = pjson_get(receipt, "fps") ?? PJson.Null
+    let clock_ok = pjson_eq_py(r_frames, PJson.Int(frames)) && pjson_eq_py(r_fps, PJson.Int(fps))
+    if !clock_ok {
+        ch.has_error = true
+        ch.error_msg = "producer changed clock during playback"
+        return false
+    }
+    let with_rev = pjson_with_field(receipt, "revision", PJson.Str(source_revision))
+    let latest_entries = pjson_obj_entries(pjson_clone(ch.latest))
+    pjson_obj_set(mut latest_entries, name, move with_rev)
+    ch.latest = PJson.Obj(move latest_entries)
+    let expected = sw * sh * 4i64
+    let sent = proj_os_fd_send_file(take_fd, ch.players[pidx].raw.clone(), -1i32)
+    if sent != expected {
+        ch.has_error = true
+        ch.error_msg = "take frame send failed"
+        return false
+    }
+    true
+}
+
+priv fn proj_tc_check(ch: ProjTakeChannel) fails { ProjError } {
+    if ch.has_error {
+        fail proj_problem("take_source", "media", ch.error_msg)
+    }
+}
+
+priv fn proj_tc_close(mut ch: ProjTakeChannel) needs { std.sys.Fs, Host } {
+    for player in mut ch.players {
+        proj_tp_close(mut player)
+    }
+    let empty_players: Vec<ProjTakePlayer> = []
+    let empty_sources: Vec<ProjTcSource> = []
+    ch.players = move empty_players
+    ch.sources = move empty_sources
+}

@@ -1,0 +1,387 @@
+/// Adobe .cube text to a validated, red-fastest array of packed RGB triples. No filesystem,
+/// no per-line list or temporary table. One 1D or 3D table per file. Parse once; sample in O(1).
+/// Input coordinates clamp to the declared domain (NaN selects the low end); output values may
+/// be negative or HDR. A 1D table interpolates each channel independently in either mode.
+namespace bloodshot.color
+
+@derive(Copy, Eq, Show)
+pub enum Interpolation { Trilinear, Tetrahedral }
+
+@derive(Copy, Eq, Show)
+pub enum CubeIssue {
+    MissingSize
+    InvalidSize
+    DuplicateHeader
+    LateHeader
+    UnknownHeader
+    InvalidTitle
+    ColumnCount
+    InvalidNumber
+    InvalidDomain
+    TooFewRows
+    TooManyRows
+}
+
+/// Physical line, one-based. A truncated file reports the first missing line.
+@derive(Copy, Eq, Show)
+pub struct CubeError { pub line: u64, pub kind: CubeIssue }
+
+pub struct CubeLut {
+    priv title: str
+    priv size: u64
+    priv plane: u64
+    priv is_3d: bool
+    priv domain_min: Rgb
+    priv domain_max: Rgb
+    priv scale_r: f64
+    priv scale_g: f64
+    priv scale_b: f64
+    priv data: Vec<Rgb>
+}
+
+priv fn cube_size(token: str, is_3d: bool, line: u64) -> u64 fails { CubeError } {
+    let error = CubeError { line, kind: CubeIssue.InvalidSize }
+    let n = try { std.num.parse_u64(token)? } catch {
+        std.Malformed { .. } => fail error
+        std.Overflow { .. } => fail error
+    }
+    // Bound the side before cubing, even for hostile size declarations.
+    if n < 2 || n > 65536 || (is_3d && n > 256) { fail error }
+    n
+}
+
+priv fn cube_number(token: str, line: u64) -> f32 fails { CubeError } {
+    let n = try { std.num.parse_f64(token)? } catch {
+        std.Malformed { .. } => fail CubeError { line, kind: CubeIssue.InvalidNumber }
+    }
+    let x = n.to_f32()
+    if !std.f32.is_finite(x) { fail CubeError { line, kind: CubeIssue.InvalidNumber } }
+    x
+}
+
+priv fn cube_row(s: str, line: u64) -> Rgb fails { CubeError } {
+    let a = s.next_word(0)
+    let b = s.next_word(a.1)
+    let c = s.next_word(b.1)
+    if c.0 == c.1 || c.1 != s.len { fail CubeError { line, kind: CubeIssue.ColumnCount } }
+    Rgb.new(cube_number(s[a.0..a.1], line)?, cube_number(s[b.0..b.1], line)?, cube_number(s[c.0..c.1], line)?)
+}
+
+priv fn cube_title(s: str, line: u64) -> str fails { CubeError } {
+    let error = CubeError { line, kind: CubeIssue.InvalidTitle }
+    if s.len < 2 || s.byte(0) != '"' { fail error }
+    // A # inside a quoted title is part of the name.
+    let end = s.find_byte_in(1, s.len, '"')
+    if end == s.len || s.find_byte_in(1, end, 0u8) < end { fail error }
+    let rest = s.next_word(end + 1)
+    if rest.0 < s.len && s.byte(rest.0) != '#' { fail error }
+    s[1..end].clone()
+}
+
+@derive(Copy)
+priv struct CubeHeader {
+    limit_3d: Option<u64> = .None
+    title: bool = false
+    minimum: bool = false
+    maximum: bool = false
+    domain_line: u64 = 1
+    rows: u64 = 0
+}
+
+priv fn cube_data_row(mut lut: CubeLut, header: CubeHeader, s: str, line: u64) fails { CubeError } {
+    if lut.size == 0 { fail CubeError { line, kind: CubeIssue.MissingSize } }
+    if lut.data.len() >= header.rows { fail CubeError { line, kind: CubeIssue.TooManyRows } }
+    let a = s.next_word(0)
+    let b = s.next_word(a.1)
+    let c = s.next_word(b.1)
+    if c.0 < c.1 && c.1 == s.len {
+        if (try {
+            let r = cube_number(s[a.0..a.1], line)?
+            let g = cube_number(s[b.0..b.1], line)?
+            let bl = cube_number(s[c.0..c.1], line)?
+            lut.data.push(Rgb.new(r, g, bl))
+            true
+        } catch { CubeError { .. } => false }) { return }
+    }
+    let end = s.find_byte_in(0, s.len, '#')
+    lut.data.push(cube_row(s[0..end].trim_view(), line)?)
+}
+
+priv fn cube_line(mut lut: CubeLut, mut header: CubeHeader, s: str, line: u64, bytes: u64) fails { CubeError } {
+    if s.len == 0 { return }
+    let b0 = s.byte(0)
+    if b0 == '#' { return }
+    if (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.' {
+        cube_data_row(mut lut, header, s, line)?
+        return
+    }
+    let first = s.next_word(0)
+    let key = s[0..first.1]
+    let is_size = key == "LUT_1D_SIZE" || key == "LUT_3D_SIZE"
+    let is_domain = key == "DOMAIN_MIN" || key == "DOMAIN_MAX"
+    if key == "TITLE" || is_size || is_domain {
+        if lut.data.len() != 0 { fail CubeError { line, kind: CubeIssue.LateHeader } }
+        let dup = CubeError { line, kind: CubeIssue.DuplicateHeader }
+        if key == "TITLE" {
+            if header.title { fail dup }
+            lut.title = cube_title(s[first.1..s.len].trim_view(), line)?
+            header.title = true
+            return
+        }
+        let end = s.find_byte_in(first.1, s.len, '#')
+        let args = s[first.1..end]
+        let value = args.trim_view()
+        if is_size {
+            if lut.size != 0 { fail dup }
+            lut.is_3d = key == "LUT_3D_SIZE"
+            let n = cube_size(value, lut.is_3d, line)?
+            if header.limit_3d is .Some(limit) {
+                if !lut.is_3d || n > limit { fail CubeError { line, kind: CubeIssue.InvalidSize } }
+            }
+            lut.size = n
+            header.rows = if lut.is_3d { n * n * n } else { n }
+            // A short file claiming a huge cube should never reserve the whole cube.
+            lut.data.reserve(std.num.min<u64>(header.rows, bytes / 6))
+        } else {
+            header.domain_line = line
+            if key == "DOMAIN_MIN" {
+                if header.minimum { fail dup }
+                lut.domain_min = cube_row(value, line)?
+                header.minimum = true
+            } else {
+                if header.maximum { fail dup }
+                lut.domain_max = cube_row(value, line)?
+                header.maximum = true
+            }
+        }
+        return
+    }
+    let is_special = key.eq_ignore_ascii_case("nan") || key.eq_ignore_ascii_case("inf") || key.eq_ignore_ascii_case("infinity")
+    if std.text.is_ascii_alpha(s.byte(0)) && !is_special {
+        fail CubeError { line, kind: CubeIssue.UnknownHeader }
+    }
+    cube_data_row(mut lut, header, s, line)?
+}
+
+/// The grammar accepts LF, CRLF and CR, an optional UTF-8 BOM, and full-line or trailing # comments.
+pub fn CubeLut.parse(source: str) -> CubeLut fails { CubeError } {
+    parse_cube(source, .None)?
+}
+
+/// Bound the side before reserving any rows. Hand off the validated grid in file order
+/// (red fastest), without copying its samples or exposing mutable CubeLut internals.
+pub fn CubeLut.parse_3d(source: str, max_side: u64) -> (u64, Rgb, Rgb, Vec<Rgb>) fails { CubeError } {
+    let lut = parse_cube(source, .Some(max_side))?
+    let CubeLut { size, domain_min, domain_max, data, .. } = move lut
+    (size, domain_min, domain_max, move data)
+}
+
+priv fn parse_cube(source: str, limit_3d: Option<u64>) -> CubeLut fails { CubeError } {
+    let lut = CubeLut {
+        title: "", size: 0, plane: 0, is_3d: false, data: []
+        domain_min: Rgb.new(0.0, 0.0, 0.0)
+        domain_max: Rgb.new(1.0, 1.0, 1.0)
+        scale_r: 0.0, scale_g: 0.0, scale_b: 0.0
+    }
+    let header = CubeHeader { limit_3d }
+    let line: u64 = 1
+    let at: u64 = 0
+    if source.len >= 3 && source.byte(0) == 239 && source.byte(1) == 187 && source.byte(2) == 191 { at = 3 }
+    while at < source.len {
+        let start = at
+        while at < source.len && source.byte(at) != '\n' && source.byte(at) != '\r' { at += 1 }
+        cube_line(mut lut, mut header, source[start..at].trim_view(), line, source.len)?
+        if at < source.len && source.byte(at) == '\r' { at += 1 }
+        if at < source.len && source.byte(at) == '\n' { at += 1 }
+        line += 1
+    }
+    if lut.size == 0 { fail CubeError { line, kind: CubeIssue.MissingSize } }
+    let lo = lut.domain_min
+    let hi = lut.domain_max
+    if lo.r >= hi.r || lo.g >= hi.g || lo.b >= hi.b {
+        fail CubeError { line: header.domain_line, kind: CubeIssue.InvalidDomain }
+    }
+    if lut.data.len() != header.rows { fail CubeError { line, kind: CubeIssue.TooFewRows } }
+    let span = (lut.size - 1).to_f64()
+    lut.scale_r = span / (hi.r.to_f64() - lo.r.to_f64())
+    lut.scale_g = span / (hi.g.to_f64() - lo.g.to_f64())
+    lut.scale_b = span / (hi.b.to_f64() - lo.b.to_f64())
+    lut.plane = lut.size * lut.size
+    lut
+}
+
+// Always choose a complete cell, including at the upper boundary. f64 differences keep
+// opposite-sign extreme f32 domains finite and the high endpoint of the last cell exact.
+@derive(Copy)
+priv struct Axis { i: u64, t: f64 }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn axis(x: f32, lo: f32, hi: f32, scale: f64, n_m2: u64) -> Axis {
+    if !(x > lo) { return Axis { i: 0, t: 0.0 } }
+    if x >= hi { return Axis { i: n_m2, t: 1.0 } }
+    let p = (x.to_f64() - lo.to_f64()) * scale
+    let i = std.num.min<u64>(p.to_u64(), n_m2)
+    let t = p - i.to_f64()
+    Axis { i, t: if t > 1.0 { 1.0 } else { t } }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn blend(a: f32, b: f32, t: f64) -> f32 {
+    ((1.0 - t) * a.to_f64() + t * b.to_f64()).to_f32()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn blend_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    Rgb.new(blend(a.r, b.r, t), blend(a.g, b.g, t), blend(a.b, b.b, t))
+}
+
+@derive(Copy)
+priv struct CubeCell { i: u64, j: u64, k: u64, last: u64 }
+@derive(Copy)
+priv struct CubeWeights { hi: f64, mid: f64, lo: f64 }
+
+// Walk from 000 to 111 by taking axes in descending fractional order: just four reads
+// along that path. The barycentric weights sum to one, even on faces and ties.
+@inline @budget(max_heap_allocs: 0)
+priv fn tetra(lut: CubeLut, cell: CubeCell, wt: CubeWeights) -> Rgb {
+    let a = lut.data[cell.i]
+    let b = lut.data[cell.i + cell.j]
+    let c = lut.data[cell.i + cell.k]
+    let d = lut.data[cell.last]
+    let u = 1.0 - wt.hi
+    let v = wt.hi - wt.mid
+    let w = wt.mid - wt.lo
+    Rgb.new(
+        (u * a.r.to_f64() + v * b.r.to_f64() + w * c.r.to_f64() + wt.lo * d.r.to_f64()).to_f32(),
+        (u * a.g.to_f64() + v * b.g.to_f64() + w * c.g.to_f64() + wt.lo * d.g.to_f64()).to_f32(),
+        (u * a.b.to_f64() + v * b.b.to_f64() + w * c.b.to_f64() + wt.lo * d.b.to_f64()).to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CubeLut.sample(lut: CubeLut, c: Rgb, mode: Interpolation) -> Rgb {
+    let n = lut.size
+    let n_m2 = n - 2
+    let r = axis(c.r, lut.domain_min.r, lut.domain_max.r, lut.scale_r, n_m2)
+    let g = axis(c.g, lut.domain_min.g, lut.domain_max.g, lut.scale_g, n_m2)
+    let b = axis(c.b, lut.domain_min.b, lut.domain_max.b, lut.scale_b, n_m2)
+    if !lut.is_3d {
+        return Rgb.new(
+            blend(lut.data[r.i].r, lut.data[r.i + 1].r, r.t),
+            blend(lut.data[g.i].g, lut.data[g.i + 1].g, g.t),
+            blend(lut.data[b.i].b, lut.data[b.i + 1].b, b.t))
+    }
+    let plane = lut.plane
+    let i = r.i + n * g.i + plane * b.i
+    let last = i + plane + n + 1
+    if mode == Interpolation.Trilinear {
+        let rg0 = blend_rgb(blend_rgb(lut.data[i], lut.data[i + 1], r.t),
+                            blend_rgb(lut.data[i + n], lut.data[i + n + 1], r.t), g.t)
+        let rg1 = blend_rgb(blend_rgb(lut.data[i + plane], lut.data[i + plane + 1], r.t),
+                            blend_rgb(lut.data[last - 1], lut.data[last], r.t), g.t)
+        return blend_rgb(rg0, rg1, b.t)
+    }
+    if r.t >= g.t {
+        if g.t >= b.t { return tetra(lut, CubeCell { i, j: 1, k: 1 + n, last }, CubeWeights { hi: r.t, mid: g.t, lo: b.t }) }
+        if r.t >= b.t { return tetra(lut, CubeCell { i, j: 1, k: 1 + plane, last }, CubeWeights { hi: r.t, mid: b.t, lo: g.t }) }
+        return tetra(lut, CubeCell { i, j: plane, k: plane + 1, last }, CubeWeights { hi: b.t, mid: r.t, lo: g.t })
+    }
+    if r.t >= b.t { return tetra(lut, CubeCell { i, j: n, k: n + 1, last }, CubeWeights { hi: g.t, mid: r.t, lo: b.t }) }
+    if g.t >= b.t { return tetra(lut, CubeCell { i, j: n, k: n + plane, last }, CubeWeights { hi: g.t, mid: b.t, lo: r.t }) }
+    tetra(lut, CubeCell { i, j: plane, k: plane + n, last }, CubeWeights { hi: b.t, mid: g.t, lo: r.t })
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "color: 1D cube reads a quoted title with #, comments, exponents and independent HDR domains" {
+    let hdr = "# File\r\nTITLE \"Film #2\" # title\nDOMAIN_MIN -1 0 -2\rLUT_1D_SIZE\t3\nDOMAIN_MAX 1 4 2\n"
+    let rows = " \t-1 0 2\n0 2 0 # middle\n+1.0 4e0 -2.0"
+    let lut = CubeLut.parse("${hdr}${rows}")?
+    assert lut.title == "Film #2" && lut.size == 3 && !lut.is_3d
+    assert lut.domain_min == Rgb.new(-1.0, 0.0, -2.0) && lut.domain_max == Rgb.new(1.0, 4.0, 2.0)
+    assert lut.sample(Rgb.new(-0.5, 3.0, 1.5), Interpolation.Trilinear) == Rgb.new(-0.5, 3.0, -1.5)
+    assert lut.sample(Rgb.new(std.f32.NAN, std.f32.INFINITY, -99.0), Interpolation.Tetrahedral) == Rgb.new(-1.0, 4.0, 2.0)
+}
+
+test "color: 1D identity and asymmetric 3D domains handle signed HDR and extreme widths" {
+    let ramp = CubeLut.parse("LUT_1D_SIZE 2\n0 0 0\n1 1 1")?
+    let c = Rgb.new(0.111, 0.633, 0.921)
+    assert ramp.sample(c, Interpolation.Trilinear) == c && ramp.sample(c, Interpolation.Tetrahedral) == c
+    let hdr = "DOMAIN_MIN -3e38 -2 1\nLUT_3D_SIZE 2\nDOMAIN_MAX 3e38 2 5\n"
+    let rows = "-1 0 0\n3 0 0\n-1 1 0\n3 1 0\n-1 0 4\n3 0 4\n-1 1 4\n3 1 4"
+    let lut = CubeLut.parse("${hdr}${rows}")?
+    let p = Rgb.new(0.0, -1.0, 4.0)
+    assert lut.sample(p, Interpolation.Trilinear) == Rgb.new(1.0, 0.25, 3.0)
+    assert lut.sample(p, Interpolation.Tetrahedral) == Rgb.new(1.0, 0.25, 3.0)
+}
+
+test "color: red-fastest 3D identity holds inside every cell and clamps outside the cube" {
+    let z0 = "0 0 0\n.5 0 0\n1 0 0\n0 .5 0\n.5 .5 0\n1 .5 0\n0 1 0\n.5 1 0\n1 1 0\n"
+    let z1 = "0 0 .5\n.5 0 .5\n1 0 .5\n0 .5 .5\n.5 .5 .5\n1 .5 .5\n0 1 .5\n.5 1 .5\n1 1 .5\n"
+    let z2 = "0 0 1\n.5 0 1\n1 0 1\n0 .5 1\n.5 .5 1\n1 .5 1\n0 1 1\n.5 1 1\n1 1 1\n"
+    let lut = CubeLut.parse("LUT_3D_SIZE 3\n${z0}${z1}${z2}")?
+    for i in 0..729 {
+        let c = Rgb.new((i % 9).to_f32() / 8.0, (i / 9 % 9).to_f32() / 8.0, (i / 81).to_f32() / 8.0)
+        assert lut.sample(c, Interpolation.Tetrahedral) == c
+        assert lut.sample(c, Interpolation.Trilinear) == c
+    }
+    let outside = Rgb.new(std.f32.NAN, -0.02, 4.0)
+    assert lut.sample(outside, Interpolation.Tetrahedral) == Rgb.new(0.0, 0.0, 1.0)
+    assert lut.sample(outside, Interpolation.Trilinear) == Rgb.new(0.0, 0.0, 1.0)
+}
+
+test "color: nonlinear corner products distinguish all six tetrahedra from trilinear sampling" {
+    // At corners (r*g, g*b, b*r) is binary AND. Inside, tetrahedra yield minima, tri yields products.
+    let lut = CubeLut.parse("LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n1 0 0\n0 0 0\n0 0 1\n0 1 0\n1 1 1")?
+    for i in 0..125 {
+        let r = (i % 5).to_f32() / 4.0
+        let g = (i / 5 % 5).to_f32() / 4.0
+        let b = (i / 25).to_f32() / 4.0
+        let c = Rgb.new(r, g, b)
+        assert lut.sample(c, Interpolation.Trilinear) == Rgb.new(r * g, g * b, b * r)
+        assert lut.sample(c, Interpolation.Tetrahedral) == Rgb.new(std.f32.min(r, g), std.f32.min(g, b), std.f32.min(b, r))
+    }
+}
+
+priv fn cube_rejects(source: str, expected: CubeIssue, at: u64) -> bool {
+    try {
+        let _ = CubeLut.parse(source)?
+        false
+    } catch {
+        CubeError { kind, line } => kind == expected && line == at
+    }
+}
+
+test "color: malformed cube headers, sizes, error lines and domain constraints are typed" {
+    assert cube_rejects("", CubeIssue.MissingSize, 1)
+    assert cube_rejects("# only\n0 0 0", CubeIssue.MissingSize, 2)
+    assert cube_rejects("FOO 2", CubeIssue.UnknownHeader, 1)
+    assert cube_rejects("TITLE not quoted", CubeIssue.InvalidTitle, 1)
+    assert cube_rejects("TITLE \"open", CubeIssue.InvalidTitle, 1)
+    assert cube_rejects("TITLE \"closed\" extra", CubeIssue.InvalidTitle, 1)
+    assert cube_rejects("TITLE \"\"\nTITLE \"again\"", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("DOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("DOMAIN_MAX 1 1 1\nDOMAIN_MAX 1 1 1", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("LUT_3D_SIZE 2\nLUT_1D_SIZE 4", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0\nDOMAIN_MIN 0 0 0", CubeIssue.LateHeader, 3)
+    assert cube_rejects("LUT_1D_SIZE", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_1D_SIZE 1", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_1D_SIZE 65537", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 257", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 2.5", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 999999999999999999999999", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 2\nDOMAIN_MIN -1 1 0", CubeIssue.InvalidDomain, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\nDOMAIN_MAX 1 1 -1", CubeIssue.InvalidDomain, 2)
+}
+
+test "color: malformed cube rows reject nonfinite, partial, surplus and nonnumeric data" {
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0", CubeIssue.TooFewRows, 3)
+    assert cube_rejects("LUT_3D_SIZE 256", CubeIssue.TooFewRows, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n2 2 2", CubeIssue.TooManyRows, 4)
+    assert cube_rejects("LUT_3D_SIZE 2\n0 1", CubeIssue.ColumnCount, 2)
+    assert cube_rejects("DOMAIN_MIN 1 1 1 1", CubeIssue.ColumnCount, 1)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 xx 1", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 1e 2", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\nNaN 0 0", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("DOMAIN_MAX 1 1 inf", CubeIssue.InvalidNumber, 1)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 1e40 0", CubeIssue.InvalidNumber, 2)
+}

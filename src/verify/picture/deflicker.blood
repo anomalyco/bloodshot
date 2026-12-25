@@ -1,0 +1,429 @@
+/// Pure-Blood localized, shot-aware temporal deflicker for straight-alpha sRGB RGBA8 frames.
+///
+/// Builds a low-spatial-frequency linear-RGB envelope per frame (area downsample, 3-pass separable
+/// box blur via `qa_box_blur_f32`, bilinear upsample via `fq_sample_bilinear`), smooths it across
+/// a shot-clamped Gaussian temporal window `[t - r, t + r]`, and applies a clamped envelope-ratio
+/// gain (plus optional direct linear-RGB temporal blend) inside an optional smoothstep-feathered
+/// ROI. Pixels outside the ROI and all alpha bytes are preserved byte-for-byte. sRGB <-> linear
+/// delegates to `bloodshot.color.Transfer.Srgb`. All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const DF_ENV_EPS: f64 = 1.0e-4
+priv const DF_MAX_SIGMA_PX: f64 = 512.0
+priv const DF_MAX_GAIN_CAP: f64 = 1024.0
+priv const DF_MAX_DOWNSCALE: u64 = 16
+
+/// Parameters controlling localized, shot-aware temporal deflickering.
+@derive(Copy)
+priv struct DeflickerSpec {
+    /// Half-width of the temporal window `[t - r, t + r]`, clamped to the current shot.
+    radius_frames: u32 = 3u32
+    /// Spatial Gaussian sigma (in pixels) for the low-frequency linear-RGB envelope.
+    sigma_px: f32 = 16.0
+    /// Optional pixel ROI `[x0, x1) x [y0, y1)`. `.None` processes the full frame unfeathered.
+    roi: Option<bloodshot.measure.RectI> = .None
+    /// Smoothstep feather width (in pixels) inward from `roi` edges; `0` gives a hard edge.
+    feather_px: u32 = 32u32
+    /// Envelope-ratio correction strength in `0..=1`.
+    strength: f32 = 1.0
+    /// Optional direct linear-RGB temporal blend in `0..=1` inside the feathered ROI.
+    blend: f32 = 0.0
+    /// Maximum gain ratio `r >= 1`; clamps envelope gain to `[1 / r, r]`.
+    max_gain_ratio: f32 = 2.0
+}
+
+/// Target frame coordinate and raster dimensions for `deflicker_window_rgba8`.
+@derive(Copy)
+priv struct DfQuery { frame_idx: u64, total_frames: u64, width: u32, height: u32 }
+
+/// Sanitized, finite `DeflickerSpec` scalars and resolved ROI bounds.
+priv struct DfCleanSpec {
+    radius: u32
+    sigma_px: f64
+    has_roi: bool
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+    feather_px: u32
+    strength: f64
+    blend: f64
+    min_gain: f64
+    max_gain: f64
+}
+
+/// Padded coarse-grid geometry shared by every frame's `DeflickerEnv` for a given `(w, h, spec)`.
+@derive(Copy, Eq)
+priv struct DfEnvGrid { px0: u64, py0: u64, pw: u64, ph: u64, dw: u64, dh: u64, scale: u64 }
+
+/// Downsampled, blurred planar linear-RGB envelope for one frame.
+priv struct DeflickerEnv { grid: DfEnvGrid, r: Vec<f32>, g: Vec<f32>, b: Vec<f32> }
+
+/// One decoded RGBA8 frame paired with its precomputed `DeflickerEnv` for sliding-window reuse.
+priv struct DeflickerFrame { index: u64, rgba: Vec<u8>, env: DeflickerEnv }
+
+/// Active slot indices and normalized weights for one shot-clamped window.
+priv struct DfActive { cur_slot: u64, slots: Vec<u64>, weights: Vec<f64> }
+
+/// Builds the 256-entry sRGB byte -> linear `f32` table via `bloodshot.color.Transfer.Srgb`.
+priv fn df_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        lut.push(bloodshot.color.Transfer.Srgb.decode(i.to_f64() / 255.0).to_f32())
+    }
+    lut
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_lin_to_srgb_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u8 }
+    if v >= 1.0 { return 255u8 }
+    let s = bloodshot.color.Transfer.Srgb.encode(v)
+    std.f64.floor(std.num.clamp<f64>(s * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_rgba_byte_len(width: u32, height: u32) -> Option<u64> {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    if wu == 0 || hu == 0 || wu > (std.u64.MAX / 4) / hu { return .None }
+    .Some(wu * hu * 4)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_sanitize_unit(v: f32) -> f64 {
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.num.clamp<f64>(v.to_f64(), 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_clean_spec(spec: DeflickerSpec, width: u32, height: u32) -> DfCleanSpec {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let sigma = if std.f32.is_finite(spec.sigma_px) && spec.sigma_px > 0.0f32 {
+        std.f64.min(spec.sigma_px.to_f64(), DF_MAX_SIGMA_PX)
+    } else { 0.0 }
+    let max_g = if std.f32.is_finite(spec.max_gain_ratio) && spec.max_gain_ratio >= 1.0f32 {
+        std.f64.min(spec.max_gain_ratio.to_f64(), DF_MAX_GAIN_CAP)
+    } else { 1.0 }
+    let (has_roi, x0, y0, x1, y1) = match spec.roi {
+        .None => (false, 0u64, 0u64, wu, hu)
+        .Some(r) => (
+            true,
+            std.num.min(r.x0.to_u64(), wu), std.num.min(r.y0.to_u64(), hu),
+            std.num.min(r.x1.to_u64(), wu), std.num.min(r.y1.to_u64(), hu),
+        )
+    }
+    DfCleanSpec {
+        radius: spec.radius_frames, sigma_px: sigma, has_roi, x0, y0, x1, y1,
+        feather_px: spec.feather_px, strength: df_sanitize_unit(spec.strength),
+        blend: df_sanitize_unit(spec.blend), min_gain: 1.0 / max_g, max_gain: max_g,
+    }
+}
+
+/// Returns the half-open temporal window `[lo, hi)` around `t`, strictly clamped to the shot
+/// bounded by `cuts` (0-based first frame of each new shot; unsorted/duplicate entries are safe).
+@budget(max_heap_allocs: 0)
+priv fn df_shot_window(t: u64, total_frames: u64, radius: u32, cuts: [u64]) -> (u64, u64) {
+    if total_frames == 0 || t >= total_frames { return (0u64, 0u64) }
+    let shot_start: u64 = 0
+    let shot_end: u64 = total_frames
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        if c <= t && c > shot_start { shot_start = c }
+        else if c > t && c < shot_end { shot_end = c }
+    }
+    let r = radius.to_u64()
+    let win_lo = if t > r { t - r } else { 0u64 }
+    let win_hi = if total_frames - 1 - t > r { t + r + 1 } else { total_frames }
+    let lo = std.num.max(win_lo, shot_start)
+    let hi = std.num.min(win_hi, shot_end)
+    if lo >= hi { (t, t + 1) } else { (lo, hi) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_temporal_weight(dist: u64, radius: u32) -> f64 {
+    if radius == 0u32 || dist == 0 { return 1.0 }
+    if dist > radius.to_u64() { return 0.0 }
+    let sigma = std.f64.max(radius.to_f64() * 0.5, 0.85)
+    let u = dist.to_f64() / sigma
+    std.f64.exp(-0.5 * u * u)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_feather_weight(x: u64, y: u64, cs: DfCleanSpec) -> f64 {
+    if !cs.has_roi || cs.feather_px == 0u32 { return 1.0 }
+    let dx = std.num.min(x - cs.x0, cs.x1 - 1 - x)
+    let dy = std.num.min(y - cs.y0, cs.y1 - 1 - y)
+    let u = std.num.clamp<f64>((std.num.min(dx, dy).to_f64() + 0.5) / cs.feather_px.to_f64(), 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Kovesi 3-pass box-blur radii approximating a Gaussian of standard deviation `sigma`.
+@budget(max_heap_allocs: 0)
+priv fn df_box_radii(sigma: f64, max_r: u64) -> [u64; 3] {
+    if !std.f64.is_finite(sigma) || sigma <= 0.0 || max_r == 0 { return [0u64, 0u64, 0u64] }
+    let s2 = sigma * sigma
+    let wl_raw = std.f64.floor(std.f64.sqrt(4.0 * s2 + 1.0)).to_u64()
+    let wl_odd = if wl_raw == 0 { 1u64 } else if (wl_raw % 2) == 0 { wl_raw - 1 } else { wl_raw }
+    let wlf = wl_odd.to_f64()
+    let m_ideal = (12.0 * s2 - 3.0 * wlf * wlf - 12.0 * wlf - 9.0) / (-4.0 * wlf - 4.0)
+    let m = std.num.clamp<f64>(std.f64.floor(m_ideal + 0.5), 0.0, 3.0).to_u64()
+    let rl = std.num.min((wl_odd - 1) / 2, max_r)
+    let ru = std.num.min((wl_odd - 1) / 2 + 1, max_r)
+    [if m > 0 { rl } else { ru }, if m > 1 { rl } else { ru }, if m > 2 { rl } else { ru }]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_empty_env() -> DeflickerEnv {
+    let grid = DfEnvGrid { px0: 0, py0: 0, pw: 0, ph: 0, dw: 0, dh: 0, scale: 1 }
+    DeflickerEnv { grid, r: [], g: [], b: [] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_plan_grid(cs: DfCleanSpec, width: u32, height: u32) -> (DfEnvGrid, f64) {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let pad = std.f64.ceil(cs.sigma_px * 3.0).to_u64()
+    let px0 = if cs.x0 > pad { cs.x0 - pad } else { 0u64 }
+    let py0 = if cs.y0 > pad { cs.y0 - pad } else { 0u64 }
+    let px1 = if wu - cs.x1 > pad { cs.x1 + pad } else { wu }
+    let py1 = if hu - cs.y1 > pad { cs.y1 + pad } else { hu }
+    let pw = px1 - px0
+    let ph = py1 - py0
+    let scale: u64 = 1
+    let eff = cs.sigma_px
+    while scale < DF_MAX_DOWNSCALE && eff >= 4.0 && pw / (scale * 2) >= 2 && ph / (scale * 2) >= 2 {
+        scale *= 2
+        eff *= 0.5
+    }
+    let dw = (pw + scale - 1) / scale
+    let dh = (ph + scale - 1) / scale
+    (DfEnvGrid { px0, py0, pw, ph, dw, dh, scale }, eff)
+}
+
+priv fn df_blur_plane(move src: Vec<f32>, dw: u64, dh: u64, radii: [u64; 3]) -> Vec<f32> {
+    let cur = move src
+    for k in 0..3u64 {
+        if radii[k] > 0 { cur = qa_box_blur_f32(cur.view_of(), dw, dh, radii[k]) }
+    }
+    cur
+}
+
+/// Computes the low-spatial-frequency linear-RGB envelope for one RGBA8 frame.
+priv fn df_build_env(rgba: [u8], width: u32, height: u32, spec: DeflickerSpec, lut: [f32]) -> DeflickerEnv {
+    let .Some(need) = df_rgba_byte_len(width, height) else { return df_empty_env() }
+    if rgba.len() != need || lut.len() != 256 { return df_empty_env() }
+    let cs = df_clean_spec(spec, width, height)
+    if cs.strength <= 0.0 || cs.x0 >= cs.x1 || cs.y0 >= cs.y1 { return df_empty_env() }
+    let (grid, eff_sigma) = df_plan_grid(cs, width, height)
+    let cn = grid.dw * grid.dh
+    let pr: Vec<f32> = Vec.with_capacity(cn)
+    let pg: Vec<f32> = Vec.with_capacity(cn)
+    let pb: Vec<f32> = Vec.with_capacity(cn)
+    let wu = width.to_u64()
+    for cy in 0..grid.dh {
+        let sy0 = grid.py0 + cy * grid.scale
+        let sy1 = std.num.min(sy0 + grid.scale, grid.py0 + grid.ph)
+        for cx in 0..grid.dw {
+            let sx0 = grid.px0 + cx * grid.scale
+            let sx1 = std.num.min(sx0 + grid.scale, grid.px0 + grid.pw)
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            for sy in sy0..sy1 {
+                let row = sy * wu
+                for sx in sx0..sx1 {
+                    let off = (row + sx) * 4
+                    sr += lut[rgba[off].to_u64()].to_f64()
+                    sg += lut[rgba[off + 1].to_u64()].to_f64()
+                    sb += lut[rgba[off + 2].to_u64()].to_f64()
+                }
+            }
+            let inv = 1.0 / ((sx1 - sx0) * (sy1 - sy0)).to_f64()
+            pr.push((sr * inv).to_f32())
+            pg.push((sg * inv).to_f32())
+            pb.push((sb * inv).to_f32())
+        }
+    }
+    let radii = df_box_radii(eff_sigma, std.num.max(grid.dw, grid.dh))
+    DeflickerEnv {
+        grid,
+        r: df_blur_plane(move pr, grid.dw, grid.dh, radii),
+        g: df_blur_plane(move pg, grid.dw, grid.dh, radii),
+        b: df_blur_plane(move pb, grid.dw, grid.dh, radii),
+    }
+}
+
+/// Wraps an owned RGBA8 frame with its precomputed envelope for `deflicker_window_rgba8`.
+priv fn df_make_frame(
+    index: u64, move rgba: Vec<u8>, width: u32, height: u32, spec: DeflickerSpec, lut: [f32],
+) -> DeflickerFrame {
+    let env = df_build_env(rgba.view_of(), width, height, spec, lut)
+    DeflickerFrame { index, rgba: move rgba, env: move env }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_env_valid(env: DeflickerEnv, grid: DfEnvGrid) -> bool {
+    let cn = grid.dw * grid.dh
+    cn > 0 && env.grid == grid && env.r.len() == cn && env.g.len() == cn && env.b.len() == cn
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_apply_gain(in_lin: f64, cur_env: f64, smooth_env: f64, ws: f64, cs: DfCleanSpec) -> f64 {
+    if ws <= 0.0 { return in_lin }
+    let ratio = std.f64.max(smooth_env, 0.0) / std.f64.max(cur_env, DF_ENV_EPS)
+    let clamped = std.num.clamp<f64>(ratio, cs.min_gain, cs.max_gain)
+    in_lin * (1.0 + (clamped - 1.0) * ws)
+}
+
+priv fn df_collect_active(window: [DeflickerFrame], q: DfQuery, span: (u64, u64), need: u64, radius: u32) -> Option<DfActive> {
+    let (lo, hi) = span
+    let cur_opt: Option<u64> = .None
+    let slots: Vec<u64> = []
+    let weights: Vec<f64> = []
+    let wsum: f64 = 0.0
+    for i in 0..window.len() {
+        let idx = window[i].index
+        if idx < lo || idx >= hi || window[i].rgba.len() != need { continue }
+        if idx == q.frame_idx { cur_opt = .Some(i) }
+        let dist = if idx >= q.frame_idx { idx - q.frame_idx } else { q.frame_idx - idx }
+        let wt = df_temporal_weight(dist, radius)
+        if wt > 0.0 {
+            slots.push(i)
+            weights.push(wt)
+            wsum += wt
+        }
+    }
+    let .Some(cur_slot) = cur_opt else { return .None }
+    if wsum <= 0.0 { return .None }
+    let inv = 1.0 / wsum
+    for wt in mut weights { wt *= inv }
+    .Some(DfActive { cur_slot, slots: move slots, weights: move weights })
+}
+
+priv fn df_accumulate_env(window: [DeflickerFrame], act: DfActive, grid: DfEnvGrid) -> Option<DeflickerEnv> {
+    let cn = grid.dw * grid.dh
+    if cn == 0 { return .None }
+    for k in 0..act.slots.len() {
+        if !df_env_valid(window[act.slots[k]].env, grid) { return .None }
+    }
+    let sr: Vec<f32> = Vec.filled(cn, 0.0f32)
+    let sg: Vec<f32> = Vec.filled(cn, 0.0f32)
+    let sb: Vec<f32> = Vec.filled(cn, 0.0f32)
+    for k in 0..act.slots.len() {
+        let wt = act.weights[k].to_f32()
+        let env = window[act.slots[k]].env
+        for p in 0..cn {
+            sr[p] += env.r[p] * wt
+            sg[p] += env.g[p] * wt
+            sb[p] += env.b[p] * wt
+        }
+    }
+    .Some(DeflickerEnv { grid, r: move sr, g: move sg, b: move sb })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_blend_rgb(window: [DeflickerFrame], act: DfActive, off: u64, lut: [f32]) -> (f64, f64, f64) {
+    let ar: f64 = 0.0
+    let ag: f64 = 0.0
+    let ab: f64 = 0.0
+    for k in 0..act.slots.len() {
+        let wt = act.weights[k]
+        let px = window[act.slots[k]].rgba
+        ar += lut[px[off].to_u64()].to_f64() * wt
+        ag += lut[px[off + 1].to_u64()].to_f64() * wt
+        ab += lut[px[off + 2].to_u64()].to_f64() * wt
+    }
+    (ar, ag, ab)
+}
+
+/// Deflickers `q.frame_idx` from a (possibly ring-buffered) slice of prepared `DeflickerFrame`s.
+/// Returns `[]` only on invalid dimensions, invalid `lut`, or when `q.frame_idx` is absent/malformed.
+priv fn deflicker_window_rgba8(
+    window: [DeflickerFrame], q: DfQuery, spec: DeflickerSpec, cuts: [u64], lut: [f32],
+) -> Vec<u8> {
+    let .Some(need) = df_rgba_byte_len(q.width, q.height) else { return [] }
+    if lut.len() != 256 { return [] }
+    let cs = df_clean_spec(spec, q.width, q.height)
+    let span = df_shot_window(q.frame_idx, q.total_frames, cs.radius, cuts)
+    if span.0 >= span.1 { return [] }
+    let .Some(act) = df_collect_active(window, q, span, need, cs.radius) else { return [] }
+    let cur_rgba = window[act.cur_slot].rgba
+    let out = cur_rgba.clone()
+    if act.slots.len() <= 1 || cs.x0 >= cs.x1 || cs.y0 >= cs.y1 { return out }
+    if cs.strength <= 0.0 && cs.blend <= 0.0 { return out }
+
+    let cur_env = window[act.cur_slot].env
+    let smooth_opt: Option<DeflickerEnv> = if cs.strength > 0.0 {
+        df_accumulate_env(window, act, cur_env.grid)
+    } else { .None }
+    let (has_smooth, se) = match smooth_opt {
+        .Some(env) => (true, move env)
+        .None => (false, df_empty_env())
+    }
+    let g = se.grid
+    let inv_s = 1.0 / g.scale.to_f64()
+    let wu = q.width.to_u64()
+    for y in cs.y0..cs.y1 {
+        let row = y * wu
+        for x in cs.x0..cs.x1 {
+            let fw = df_feather_weight(x, y, cs)
+            let ws = fw * cs.strength
+            let wb = fw * cs.blend
+            if ws <= 0.0 && wb <= 0.0 { continue }
+            let off = (row + x) * 4
+            let vr = lut[cur_rgba[off].to_u64()].to_f64()
+            let vg = lut[cur_rgba[off + 1].to_u64()].to_f64()
+            let vb = lut[cur_rgba[off + 2].to_u64()].to_f64()
+            if has_smooth && ws > 0.0 {
+                let u = ((x - g.px0).to_f64() + 0.5) * inv_s - 0.5
+                let v = ((y - g.py0).to_f64() + 0.5) * inv_s - 0.5
+                let cr = fq_sample_bilinear(cur_env.r.view_of(), g.dw, g.dh, u, v).to_f64()
+                let cg = fq_sample_bilinear(cur_env.g.view_of(), g.dw, g.dh, u, v).to_f64()
+                let cb = fq_sample_bilinear(cur_env.b.view_of(), g.dw, g.dh, u, v).to_f64()
+                let sr = fq_sample_bilinear(se.r.view_of(), g.dw, g.dh, u, v).to_f64()
+                let sg = fq_sample_bilinear(se.g.view_of(), g.dw, g.dh, u, v).to_f64()
+                let sb = fq_sample_bilinear(se.b.view_of(), g.dw, g.dh, u, v).to_f64()
+                vr = df_apply_gain(vr, cr, sr, ws, cs)
+                vg = df_apply_gain(vg, cg, sg, ws, cs)
+                vb = df_apply_gain(vb, cb, sb, ws, cs)
+            }
+            if wb > 0.0 {
+                let (ar, ag, ab) = df_blend_rgb(window, act, off, lut)
+                vr += (ar - vr) * wb
+                vg += (ag - vg) * wb
+                vb += (ab - vb) * wb
+            }
+            out[off] = df_lin_to_srgb_u8(vr)
+            out[off + 1] = df_lin_to_srgb_u8(vg)
+            out[off + 2] = df_lin_to_srgb_u8(vb)
+        }
+    }
+    out
+}
+
+/// Deflickers an in-memory sequence of RGBA8 frames using a bounded `2 * radius + 1` ring buffer.
+priv fn deflicker_sequence_rgba8(
+    frames: [Vec<u8>], width: u32, height: u32, spec: DeflickerSpec, cuts: [u64],
+) -> Vec<Vec<u8>> {
+    let n = frames.len()
+    if n == 0 || df_rgba_byte_len(width, height).is_none() { return [] }
+    let lut = df_srgb_lut()
+    let r = spec.radius_frames.to_u64()
+    let cap = if r >= n { n } else { std.num.min(r * 2 + 1, n) }
+    let ring: Vec<DeflickerFrame> = Vec.with_capacity(cap)
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let next_load: u64 = 0
+    for t in 0..n {
+        let (_, hi) = df_shot_window(t, n, spec.radius_frames, cuts)
+        while next_load < hi {
+            let prep = df_make_frame(next_load, frames[next_load].clone(), width, height, spec, lut.view_of())
+            if ring.len() < cap { ring.push(move prep) } else { ring[next_load % cap] = move prep }
+            next_load += 1
+        }
+        let q = DfQuery { frame_idx: t, total_frames: n, width, height }
+        out.push(deflicker_window_rgba8(ring.view_of(), q, spec, cuts, lut.view_of()))
+    }
+    out
+}

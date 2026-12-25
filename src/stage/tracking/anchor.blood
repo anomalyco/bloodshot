@@ -1,0 +1,230 @@
+/// A tracked anchor is a cohort of corners in a source-frame region. KLT follows
+/// each surviving point between adjacent frames, while RANSAC fits the original
+/// coordinates directly to the current ones. There is no chain of rounded matrices,
+/// no re-seeding onto a new object after loss, and no allocation after construction.
+namespace bloodshot
+
+@derive(Copy)
+pub struct TrackRegion { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+pub fn TrackRegion.fits(r: TrackRegion, width: u64, height: u64) -> bool {
+    r.w > 0 && r.h > 0 && r.x < width && r.y < height && r.w <= width - r.x && r.h <= height - r.y
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnchorLoss { NoFeatures, TooFewPoints, Degenerate, WeakConsensus, OutsideFrame }
+
+@derive(Copy)
+pub enum AnchorState {
+    Tracked { transform: TrackTransform, center: TrackPoint, rms_px: f64 }
+    Lost { reason: AnchorLoss }
+}
+
+/// Confidence is the fraction of the original support still in consensus; zero
+/// on loss. `matches` counts forward/backward survivors before model rejection.
+pub struct AnchorSample {
+    pub state: AnchorState
+    pub matches: u64
+    pub inliers: u64
+    pub confidence: f64
+}
+
+pub struct AnchorTracker {
+    priv model: TrackModel
+    priv origin: TrackPoint
+    priv frames: Vec<GaussianPyramid>
+    priv active: Vec<TrackMatch>
+    priv candidates: Vec<TrackMatch>
+    priv initial: u64
+    priv latest: AnchorSample
+}
+
+pub fn AnchorTracker.sample(tr: AnchorTracker) -> AnchorSample { tr.latest }
+
+priv fn anchor_lost(reason: AnchorLoss, matches: u64, inliers: u64) -> AnchorSample {
+    AnchorSample { state: .Lost { reason }, matches, inliers, confidence: 0.0 }
+}
+
+/// Without a mask the ROI limits detection only. With a mask the ROI places
+/// the artwork, while the mask supplies both seed and follow support.
+priv fn anchor_features(frame: GaussianPyramid, roi: TrackRegion, support: TrackSupport) -> Vec<TrackMatch> fails { TrackError } {
+    let .Some(r) = support.search(roi) else { return [] }
+    if !r.fits(frame.levels[0].width, frame.levels[0].height) { fail TrackError.InvalidImage }
+    let patch = GrayImage { width: r.w, height: r.h, pixels: Vec.filled(r.w * r.h, 0u8) }
+    for y in 0..r.h {
+        let start = (r.y + y) * frame.levels[0].width + r.x
+        patch.pixels.items.copy_from_slice(y * r.w, frame.levels[0].pixels.view_of(), start, r.w)
+    }
+    let detector = CornerDetector.new(patch)?
+    let points: [TrackPoint; 128] = [TrackPoint { x: 0.0, y: 0.0 }; 128]
+    let count = detector.detect_support(patch, CornerOptions { spacing: 6, border: 3 }, mut points, support, r.x, r.y)?
+    let pairs: Vec<TrackMatch> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = TrackPoint { x: points[i].x + r.x.to_f64(), y: points[i].y + r.y.to_f64() }
+        // Exclude corners that cannot support a full KLT template even at rest.
+        if track_point_masked(frame, frame, p, 0.75, support, support) is .Some(pair) { pairs.push(pair) }
+    }
+    pairs
+}
+
+/// Require more than a minimal fit so a few unrelated matches cannot define
+/// their own perfect model. The seed itself must have full rank.
+priv fn anchor_fit(pairs: [TrackMatch], model: TrackModel, initial: u64) -> TrackFit fails { AnchorLoss } {
+    if initial == 0 { fail AnchorLoss.NoFeatures }
+    if pairs.len < std.num.max<u64>(3, track_minimum(model) + 1) { fail AnchorLoss.TooFewPoints }
+    try { estimate_motion(pairs, model, 1.5, 0x47524159)? } catch {
+        e => fail AnchorLoss.Degenerate
+    }
+}
+
+/// Frame zero is an exact identity at the centre of the half-open source ROI.
+/// A flat or underconstrained ROI is already lost on that first sample.
+pub fn AnchorTracker.new(move first: GrayImage, roi: TrackRegion, model: TrackModel) -> AnchorTracker fails { TrackError } {
+    AnchorTracker.with_support(move first, roi, model, TrackSupport.all())?
+}
+
+pub fn AnchorTracker.with_support(
+    move first: GrayImage, roi: TrackRegion, model: TrackModel, support: TrackSupport,
+) -> AnchorTracker fails { TrackError } {
+    let w = first.width
+    let h = first.height
+    if !first.valid() || !roi.fits(w, h) || !support_matches(support, w, h) { fail TrackError.InvalidImage }
+    let origin = TrackPoint {
+        x: roi.x.to_f64() + roi.w.to_f64() * 0.5
+        y: roi.y.to_f64() + roi.h.to_f64() * 0.5
+    }
+    let frames: Vec<GaussianPyramid> = []
+    frames.push(GaussianPyramid.new(move first, 4)?)
+    let active = anchor_features(frames[0], roi, support)?
+    let initial = active.len()
+    let sample = try {
+        let _ = anchor_fit(active.view_of(), model, initial)?
+        AnchorSample {
+            state: .Tracked { transform: TrackTransform {}, center: origin, rms_px: 0.0 }
+            matches: initial, inliers: initial, confidence: 1.0
+        }
+    } catch {
+        reason => anchor_lost(reason, initial, 0)
+    }
+    if sample.state is .Tracked {
+        frames.push(GaussianPyramid.new(GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }, 4)?)
+    }
+    AnchorTracker {
+        model, origin, frames: move frames, active: move active
+        candidates: Vec.with_capacity(initial), initial, latest: sample
+    }
+}
+
+priv fn anchor_follow(mut tr: AnchorTracker, before: TrackSupport, after: TrackSupport) -> AnchorSample {
+    tr.candidates.clear()
+    for i in 0..tr.active.len() {
+        let old = tr.active[i]
+        if track_point_masked(tr.frames[0], tr.frames[1], old.dst, 0.75, before, after) is .Some(next) {
+            tr.candidates.push(TrackMatch { src: old.src, dst: next.dst })
+        }
+    }
+    let count = tr.candidates.len()
+    let fit = try { anchor_fit(tr.candidates.view_of(), tr.model, tr.initial)? } catch {
+        reason => return anchor_lost(reason, count, 0)
+    }
+    // Require a majority of matches and at least a quarter of the seed.
+    // Keep the actual vote count even when it falls short.
+    if fit.inliers <= track_minimum(tr.model) || fit.inliers * 2 <= count || fit.inliers * 4 < tr.initial {
+        return anchor_lost(.WeakConsensus, count, fit.inliers)
+    }
+    if fit.transform.project(tr.origin) is .Some(center) {
+        if center.x >= 0.0 && center.y >= 0.0 && center.x < tr.frames[1].levels[0].width.to_f64()
+            && center.y < tr.frames[1].levels[0].height.to_f64() {
+            tr.active.clear()
+            for pair in tr.candidates.view_of() {
+                if fit.is_inlier(pair) { tr.active.push(pair) }
+            }
+            tr.frames.swap(0, 1)
+            return AnchorSample {
+                state: .Tracked { transform: fit.transform, center, rms_px: fit.rms_px }
+                matches: count, inliers: fit.inliers, confidence: fit.inliers.to_f64() / tr.initial.to_f64()
+            }
+        }
+    }
+    anchor_lost(.OutsideFrame, count, fit.inliers)
+}
+
+/// Feed one tightly packed frame of identical size. Loss is terminal for the
+/// requested range: subsequent samples keep its reason and report no matches.
+@budget(max_heap_allocs: 0)
+pub fn AnchorTracker.advance(mut tr: AnchorTracker, gray: [u8]) -> AnchorSample fails { TrackError } {
+    let all = TrackSupport.all()
+    tr.advance_support(gray, all, all)?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AnchorTracker.advance_support(
+    mut tr: AnchorTracker, gray: [u8], before: TrackSupport, after: TrackSupport,
+) -> AnchorSample fails { TrackError } {
+    let w = tr.frames[0].levels[0].width
+    let h = tr.frames[0].levels[0].height
+    if gray.len != tr.frames[0].levels[0].pixels.len()
+        || !support_matches(before, w, h) || !support_matches(after, w, h) {
+        fail TrackError.InvalidImage
+    }
+    if tr.latest.state is .Lost { reason } {
+        tr.latest = anchor_lost(reason, 0, 0)
+    } else {
+        tr.frames[1].levels[0].pixels.items.copy_from_slice(0, gray, 0, gray.len)
+        tr.frames[1].rebuild()?
+        tr.latest = anchor_follow(mut tr, before, after)
+    }
+    tr.latest
+}
+
+priv fn anchor_checker(w: u64, h: u64) -> GrayImage {
+    let px: Vec<u8> = Vec.filled(w * h, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            px[y * w + x] = if ((x / 6) + (y / 6)) % 2 == 0 { 220u8 } else { 30u8 }
+        }
+    }
+    GrayImage { width: w, height: h, pixels: move px }
+}
+
+test "bloodshot.track: AnchorTracker.with_support validates mask dimensions and validity" {
+    let w: u64 = 64
+    let h: u64 = 64
+    let roi = TrackRegion { x: 8, y: 8, w: 48, h: 48 }
+    let mask = TrackMask { polygons: [ts_box(TsBoxSpec { x0: 8.0, y0: 8.0, x1: 56.0, y1: 56.0 })], edges: 4 }
+
+    // Valid matching mask succeeds and keeps tracking on an identical frame.
+    let ok_sup = TrackSupport.new(mask, w, h)
+    assert ok_sup.draw(mask, 0)
+    let tr = AnchorTracker.with_support(anchor_checker(w, h), roi, TrackModel.Translation, ok_sup)?
+    let next = anchor_checker(w, h)
+    let _ = tr.advance_support(next.pixels.view_of(), ok_sup, ok_sup)?
+
+    // Mismatched mask dimensions (both larger and smaller) fail before copying pixels.
+    let big_mask = TrackMask { polygons: [ts_box(TsBoxSpec { x0: 0.0, y0: 0.0, x1: 128.0, y1: 128.0 })], edges: 4 }
+    let big_sup = TrackSupport.new(big_mask, 128, 128)
+    assert big_sup.draw(big_mask, 0)
+    let bad_big = try { let _ = AnchorTracker.with_support(anchor_checker(w, h), roi, TrackModel.Translation, big_sup)?; false } catch {
+        e => e == TrackError.InvalidImage
+    }
+    let small_sup = TrackSupport.new(mask, 32, 64)
+    assert small_sup.draw(mask, 0)
+    let bad_small = try { let _ = AnchorTracker.with_support(anchor_checker(w, h), roi, TrackModel.Translation, small_sup)?; false } catch {
+        e => e == TrackError.InvalidImage
+    }
+    assert bad_big && bad_small
+
+    // advance_support also rejects mismatched mask dimensions.
+    let bad_adv = try { let _ = tr.advance_support(next.pixels.view_of(), ok_sup, big_sup)?; false } catch {
+        e => e == TrackError.InvalidImage
+    }
+    assert bad_adv
+
+    // Invalid TrackSupport fails cleanly.
+    let bad_mask = TrackMask { polygons: [ts_box(TsBoxSpec { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 })], edges: 0 }
+    let inv_sup = TrackSupport.new(bad_mask, w, h)
+    let bad_inv = try { let _ = AnchorTracker.with_support(anchor_checker(w, h), roi, TrackModel.Translation, inv_sup)?; false } catch {
+        e => e == TrackError.InvalidImage
+    }
+    assert bad_inv
+}

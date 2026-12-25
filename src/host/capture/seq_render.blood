@@ -1,0 +1,176 @@
+/// Renders a `Seq`'s inline audio cues (voice clips and `sfx.SfxTrack` foley) to a mastered WAV.
+namespace bloodshot
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(idx) && idx > 0 {
+        let dir = path[0..idx].clone()
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Audio, "failed to create parent directory '$dir'")
+        }
+    }
+}
+
+priv fn ensure_track_frames(mut tr: audio.sfx.Track, frames: u64) {
+    let need = sat_mul_u64(frames, 2)
+    let old = tr.samples.len()
+    if need > old {
+        tr.samples.reserve(need - old)
+        for _ in old..need { tr.samples.push(0.0) }
+    }
+}
+
+/// Synthesizes & mixes all queued procedural SFX ops and voice WAVs into a 48 kHz stereo master
+/// sized to cover `seq.duration_ns()`, every synth cue tail, and every decoded voice WAV's full
+/// resampled length (one decoded WAV resident at a time). Normalizes loudness to `target_lufs`
+/// (ITU-R BS.1770-4) under `ceiling_dbtp`, writes a 16-bit WAV to `wav_path`, and returns
+/// `[AudioClip]` (or `[]` when no audio ops were queued).
+pub fn Seq.render_audio(
+    seq: Seq,
+    wav_path: str,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+) -> Vec<AudioClip> needs { std.sys.Fs } fails { Error } {
+    if seq.sfx_ops.len() == 0 {
+        return []
+    }
+    let dur_ns = seq.duration_ns()
+    let has_synth = false
+    for i in 0..seq.sfx_ops.len() {
+        let tail = match seq.sfx_ops[i] {
+            SeqAudioOp.Tap { at_ns, dur_ms, .. } => { has_synth = true; audio_end_ns(at_ns, dur_ms) }
+            SeqAudioOp.Chime { at_ns, dur_ms, .. } => { has_synth = true; audio_end_ns(at_ns, dur_ms) }
+            SeqAudioOp.Sweep { at_ns, dur_ms, .. } => { has_synth = true; audio_end_ns(at_ns, dur_ms) }
+            SeqAudioOp.Brush { at_ns, dur_ms, .. } => { has_synth = true; audio_end_ns(at_ns, dur_ms) }
+            SeqAudioOp.GlideTone { at_ns, dur_ms, .. } => { has_synth = true; audio_end_ns(at_ns, dur_ms) }
+            SeqAudioOp.SubLock { at_ns, dur_ms, .. } => { has_synth = true; audio_end_ns(at_ns, dur_ms) }
+            SeqAudioOp.Voice { at_ns, .. } => at_ns
+        }
+        if tail > dur_ns { dur_ns = tail }
+    }
+    if dur_ns == 0 && has_synth { dur_ns = ms(500) }
+    let init_frames = audio.ns_to_frame(dur_ns, audio.SR)
+    let tr = audio.sfx.Track {
+        sample_rate: audio.SR
+        samples: Vec.filled(sat_mul_u64(init_frames, 2), 0.0)
+        rng: 0x9E37_79B9_7F4A_7C15u64
+    }
+    for i in 0..seq.sfx_ops.len() {
+        match seq.sfx_ops[i] {
+            SeqAudioOp.Tap { at_ns, freq_hz, drop_ratio, dur_ms, click_mix, pan, gain } => {
+                tr.tap(at_ns, freq_hz, drop_ratio, dur_ms, click_mix, pan, gain)
+            }
+            SeqAudioOp.Chime { at_ns, freq_hz, dur_ms, harm2, pan, gain } => {
+                tr.chime(at_ns, freq_hz, dur_ms, harm2, pan, gain)
+            }
+            SeqAudioOp.Sweep { at_ns, dur_ms, f0, f1, q, pan0, pan1, gain } => {
+                tr.sweep(at_ns, dur_ms, f0, f1, q, pan0, pan1, gain)
+            }
+            SeqAudioOp.Brush { at_ns, dur_ms, freq_hz, pan, gain } => {
+                tr.brush(at_ns, dur_ms, freq_hz, pan, gain)
+            }
+            SeqAudioOp.GlideTone { at_ns, dur_ms, f0, f1, pan0, pan1, gain } => {
+                tr.glide_tone(at_ns, dur_ms, f0, f1, pan0, pan1, gain)
+            }
+            SeqAudioOp.SubLock { at_ns, f0, f1, dur_ms, gain } => {
+                tr.sub_lock(at_ns, f0, f1, dur_ms, gain)
+            }
+            SeqAudioOp.Voice { at_ns, wav_path: vpath, gain_db } => {
+                let vbuf = read_wav(vpath)?
+                let sr = if vbuf.sample_rate == 0u32 { audio.SR } else { vbuf.sample_rate }
+                let start_f = audio.ns_to_frame(at_ns, audio.SR)
+                let clip_f = audio.resampled_frames(vbuf.frames(), sr, audio.SR)
+                ensure_track_frames(mut tr, sat_add_u64(start_f, clip_f))
+                audio.mix_resampled(mut tr.samples, tr.sample_rate, vbuf, at_ns, 0, vbuf.frames(), gain_db, 0.0, 0.0)
+            }
+        }
+    }
+    if tr.samples.len() == 0 {
+        ensure_track_frames(mut tr, audio.ns_to_frame(ms(500), audio.SR))
+    }
+
+    // Reserve 0.1 dB below ceiling_dbtp so 16-bit PCM WAV quantization never nudges true peak over gate.
+    let eff_ceiling = ceiling_dbtp - 0.1
+    let mastered = tr.master_clean(target_lufs, eff_ceiling)
+    ensure_parent_dir(wav_path)?
+    write_wav_i16(wav_path, mastered)?
+    [AudioClip { id: ClipId { raw: 0u32 }, path: wav_path.clone(), start_ns: 0, gain_db: 0.0 }]
+}
+
+priv fn peak_abs_in_frames(buf: audio.Buffer, first: u64, end: u64) -> f32 {
+    let total = buf.samples.len() / 2
+    let lo = std.num.min<u64>(first, total)
+    let hi = std.num.min<u64>(end, total)
+    let pk: f32 = 0.0
+    for f in lo..hi {
+        let l = buf.samples[f * 2].abs()
+        let r = buf.samples[f * 2 + 1].abs()
+        if l > pk { pk = l }
+        if r > pk { pk = r }
+    }
+    pk
+}
+
+test "seq_render: voice_at sizes sfx.SfxTrack from actual WAV durations across late, resampled and long cues" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target")?
+        let in_48 = "target/test_seq_render_48k.wav"
+        let in_24 = "target/test_seq_render_24k.wav"
+        let in_long = "target/test_seq_render_long.wav"
+        let out_late = "target/test_seq_render_out_late.wav"
+        let out_24 = "target/test_seq_render_out_24k.wav"
+        let out_long = "target/test_seq_render_out_long.wav"
+        let out_hold = "target/test_seq_render_out_hold.wav"
+        defer {
+            std.sys.Fs.remove(in_48) ?? ()
+            std.sys.Fs.remove(in_24) ?? ()
+            std.sys.Fs.remove(in_long) ?? ()
+            std.sys.Fs.remove(out_late) ?? ()
+            std.sys.Fs.remove(out_24) ?? ()
+            std.sys.Fs.remove(out_long) ?? ()
+            std.sys.Fs.remove(out_hold) ?? ()
+        }
+        write_wav_i16(in_48, synthesize_sine_stereo(48000u32, 0.20, 440.0, db_to_linear(-12.0)))?
+        write_wav_i16(in_24, synthesize_sine_stereo(24000u32, 0.25, 330.0, db_to_linear(-12.0)))?
+        write_wav_i16(in_long, synthesize_sine_stereo(48000u32, 1.20, 220.0, db_to_linear(-12.0)))?
+
+        // 1. Bare Seq with voice_at at at_ns > 0 (note_end sets duration_ns = 250 ms; must not drop WAV).
+        let s_late = Seq.new()
+        assert s_late.duration_ns() == 0
+        s_late.voice_at(ms(250), in_48, 0.0)
+        assert s_late.duration_ns() == ms(250)
+        assert s_late.render_audio(out_late, -17.0, -1.5)?.len() == 1
+        let b_late = read_wav(out_late)?
+        assert b_late.sample_rate == 48000u32 && b_late.samples.len() / 2 == audio.ns_to_frame(ms(450), 48000u32)
+        assert peak_abs_in_frames(b_late, 0, 11500) < 0.001
+        assert peak_abs_in_frames(b_late, 12500, 21000) > 0.05
+
+        // 2. Resampled 24 kHz voice extending past an existing shorter hold(300 ms) -> 450 ms.
+        let s_24 = Seq.new()
+        s_24.hold(ms(300))
+        s_24.voice_at(ms(200), in_24, 0.0)
+        assert s_24.render_audio(out_24, -17.0, -1.5)?.len() == 1
+        let b_24 = read_wav(out_24)?
+        assert b_24.samples.len() / 2 == audio.ns_to_frame(ms(450), 48000u32)
+        assert peak_abs_in_frames(b_24, 15000, 21000) > 0.05
+
+        // 3. Long 1.2 s voice at t = 0 is not truncated at the old 1.0 s fallback.
+        let s_long = Seq.new()
+        s_long.voice_at(0, in_long, 0.0)
+        assert s_long.render_audio(out_long, -17.0, -1.5)?.len() == 1
+        let b_long = read_wav(out_long)?
+        assert b_long.samples.len() / 2 == audio.ns_to_frame(ms(1200), 48000u32)
+        assert peak_abs_in_frames(b_long, 49000, 56000) > 0.05
+
+        // 4. Existing longer timeline duration is preserved, and empty Seq still returns [].
+        let s_hold = Seq.new()
+        s_hold.hold(ms(800))
+        s_hold.voice_at(ms(100), in_48, 0.0)
+        assert s_hold.render_audio(out_hold, -17.0, -1.5)?.len() == 1
+        assert read_wav(out_hold)?.samples.len() / 2 == audio.ns_to_frame(ms(800), 48000u32)
+        assert Seq.new().render_audio("target/test_seq_render_unused.wav", -17.0, -1.5)?.len() == 0
+    }
+}

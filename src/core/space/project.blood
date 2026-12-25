@@ -1,0 +1,296 @@
+/// A planar layer needs one 3x3 projective map, not two affine triangles. The compositor
+/// covers the convex screen polygon and samples through to_layer at each covered pixel.
+/// Clip in homogeneous space first: even if the local origin is behind the eye, the surviving
+/// piece has the very same homography. None means culled, singular or unrepresentable.
+namespace bloodshot.space3d
+
+/// Column-major 3x3: (x, y, 1) -> x*u + y*v + t, then divide X and Y by Z.
+pub struct Homography {
+    pub u: Vec3
+    pub v: Vec3
+    pub t: Vec3
+}
+
+@inline
+pub fn Homography.apply(h: Homography, x: f64, y: f64) -> Vec3 {
+    h.u.scaled(x).add(h.v.scaled(y)).add(h.t)
+}
+
+/// Map a point on the positive side of the horizon. The polygon carries the clip limits.
+@budget(max_heap_allocs: 0)
+pub fn Homography.map(h: Homography, x: f64, y: f64) -> Option<ui.canvas.Pt> {
+    h.apply(x, y).divide()
+}
+
+pub struct ProjectedLayer {
+    pub to_comp: Homography
+    pub to_layer: Homography
+    /// Boundary in source winding order (reversed on screen for a mirrored layer).
+    pub screen: [ui.canvas.Pt; 9]
+    pub count: u64
+    /// Signed distance of the source rectangle's centre along the camera axis.
+    pub depth: f64
+}
+
+/// H = K [u v t], where K adds Zoom and the principal point. Invert [u v t] before
+/// applying K^-1 so a wide lens does not bury small differences under the comp centre.
+@budget(max_heap_allocs: 0)
+priv fn inverse_plane(p: Projection, u: Vec3, v: Vec3, t: Vec3) -> Option<Homography> {
+    let normal = u.cross(v)
+    let det = normal.dot(t)
+    // Relative test: reject a collapsed plane or one through the eye, including the
+    // trigonometric residue of an exact 90 degree turn. A negative determinant is valid.
+    if !(det * det > 1.0e-28 * u.dot(u) * v.dot(v) * t.dot(t)) || !std.f64.is_finite(det) { return .None }
+    let a = v.cross(t)
+    let b = t.cross(u)
+    let k = 1.0 / det
+    let x = Vec3.new(a.x, b.x, normal.x).scaled(k / p.zoom_px)
+    let y = Vec3.new(a.y, b.y, normal.y).scaled(k / p.zoom_px)
+    let z = Vec3.new(a.z, b.z, normal.z).scaled(k).sub(x.scaled(p.cx)).sub(y.scaled(p.cy))
+    if !x.finite() || !y.finite() || !z.finite() { return .None }
+    .Some(Homography { u: x, v: y, t: z })
+}
+
+/// Clipping a convex quad by five half-spaces adds at most five vertices.
+priv struct Polygon {
+    points: [Vec3; 9] = [Vec3 {}; 9]
+    count: u64 = 0
+}
+
+@derive(Copy)
+priv enum Plane { Near, Left, Right, Top, Bottom }
+
+@inline
+priv fn distance(p: Projection, plane: Plane, v: Vec3) -> f64 {
+    match plane {
+        .Near => v.z - p.near_px
+        .Left => v.x
+        .Right => 2.0 * p.cx * v.z - v.x
+        .Top => v.y
+        .Bottom => 2.0 * p.cy * v.z - v.y
+    }
+}
+
+/// Sutherland-Hodgman. Strict crossings emit an intersection; a vertex on the plane
+/// is already emitted exactly once. Interpolate from the closer endpoint for precision.
+@budget(max_heap_allocs: 0)
+priv fn cut(p: Projection, poly: Polygon, plane: Plane) -> Polygon {
+    let out = Polygon {}
+    let a = poly.points[poly.count - 1]
+    let da = distance(p, plane, a)
+    for i in 0..poly.count {
+        let b = poly.points[i]
+        let db = distance(p, plane, b)
+        if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+            let hit = if da.abs() <= db.abs() {
+                a.add(b.sub(a).scaled(da / (da - db)))
+            } else {
+                b.add(a.sub(b).scaled(db / (db - da)))
+            }
+            match plane {
+                .Near => hit.z = p.near_px
+                .Left => hit.x = 0.0
+                .Right => hit.x = 2.0 * p.cx * hit.z
+                .Top => hit.y = 0.0
+                .Bottom => hit.y = 2.0 * p.cy * hit.z
+            }
+            if !hit.finite() || out.count == 9 { return Polygon {} }
+            out.points[out.count] = hit
+            out.count += 1
+        }
+        if db >= 0.0 {
+            if out.count == 9 { return Polygon {} }
+            out.points[out.count] = b
+            out.count += 1
+        }
+        a = b
+        da = db
+    }
+    out
+}
+
+/// Avoid all polygon passes in the common case; reject a quad outside a single plane
+/// without dividing any corner. Behind-eye corners must be clipped before screen edges.
+@budget(max_heap_allocs: 0)
+priv fn visible(p: Projection, h: Homography, rect: ui.Rect) -> Polygon {
+    let a = h.apply(rect.x.to_f64(), rect.y.to_f64())
+    let x = h.u.scaled(rect.w.to_f64())
+    let y = h.v.scaled(rect.h.to_f64())
+    let corners: [Vec3; 4] = [a, a.add(x), a.add(x).add(y), a.add(y)]
+    let poly = Polygon { count: 4 }
+    let any: u32 = 0
+    let common: u32 = 31
+    for i in 0..4 {
+        let v = corners[i]
+        if !v.finite() { return Polygon {} }
+        let bits: u32 = 0
+        if distance(p, .Near, v) < 0.0 { bits = bits | 1u32 }
+        if distance(p, .Left, v) < 0.0 { bits = bits | 2u32 }
+        if distance(p, .Right, v) < 0.0 { bits = bits | 4u32 }
+        if distance(p, .Top, v) < 0.0 { bits = bits | 8u32 }
+        if distance(p, .Bottom, v) < 0.0 { bits = bits | 16u32 }
+        any = any | bits
+        common = common & bits
+        poly.points[i] = v
+    }
+    if common != 0 { return Polygon {} }
+    if any == 0 { return poly }
+    let planes: [Plane; 5] = [.Near, .Left, .Right, .Top, .Bottom]
+    for i in 0..5 {
+        if (any & (1u32 << i.to_u32())) != 0 {
+            poly = cut(p, poly, planes[i])
+            if poly.count < 3 { return Polygon {} }
+        }
+    }
+    poly
+}
+
+/// Project the local z=0 rectangle, in layer pixels. `world` is a resolved affine layer matrix.
+/// There is no back-face cull: rotating a card through 180 degrees mirrors its content.
+@budget(max_heap_allocs: 0)
+pub fn Projection.project_layer(p: Projection, world: Mat4, rect: ui.Rect) -> Option<ProjectedLayer> {
+    if !(rect.w > 0.0 && rect.h > 0.0) { return .None }
+    let u = p.axes.transpose_vector(world.x())
+    let v = p.axes.transpose_vector(world.y())
+    let t = p.camera_space(world.origin())
+    let h = Homography { u: p.homogeneous(u), v: p.homogeneous(v), t: p.homogeneous(t) }
+    let poly = visible(p, h, rect)
+    if poly.count < 3 { return .None }
+    let .Some(inv) = inverse_plane(p, u, v, t) else { return .None }
+    let depth = t.z + u.z * (rect.x.to_f64() + 0.5 * rect.w.to_f64())
+        + v.z * (rect.y.to_f64() + 0.5 * rect.h.to_f64())
+    if !std.f64.is_finite(depth) { return .None }
+    let screen: [ui.canvas.Pt; 9] = [ui.canvas.Pt.new(0.0, 0.0); 9]
+    for i in 0..poly.count {
+        let .Some(point) = poly.points[i].divide() else { return .None }
+        screen[i] = point
+    }
+    .Some(ProjectedLayer { to_comp: h, to_layer: inv, screen, count: poly.count, depth })
+}
+
+/// Sort just the keys of visible layers. index is original paint order, so equal distances
+/// retain stack order with an in-place, zero-allocation O(n log n) sort.
+@derive(Copy)
+pub struct DepthKey { pub index: u64, pub depth: f64 }
+
+@budget(max_heap_allocs: 0)
+pub fn sort_back_to_front(mut keys: [DepthKey]) {
+    std.slice.sort_unstable_by<DepthKey>(mut keys, |a: DepthKey, b: DepthKey| -> Ordering {
+        let da = if std.f64.is_finite(a.depth) { a.depth } else { std.f64.NEG_INFINITY }
+        let db = if std.f64.is_finite(b.depth) { b.depth } else { std.f64.NEG_INFINITY }
+        if da > db { Ordering.Less }
+        else if da < db { Ordering.Greater }
+        else if a.index < b.index { Ordering.Less }
+        else if a.index > b.index { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "space3d: full-size layer, offset source rectangle and inverse on an 8K comp" {
+    let .Some(p) = Camera.default_comp(7680.0, 4320.0).prepare(7680.0, 4320.0) else { assert false; return }
+    let r = ui.Rect.new(100.0, 200.0, 7000.0, 4000.0)
+    let .Some(q) = p.project_layer(Mat4 {}, r) else { assert false; return }
+    assert q.count == 4 && q.depth == p.zoom_px
+    assert q.screen[0].x == 100.0 && q.screen[0].y == 200.0
+    assert q.screen[2].x == 7100.0 && q.screen[2].y == 4200.0
+    let .Some(pt) = q.to_layer.map(1234.5, 678.25) else { assert false; return }
+    assert pt.x == 1234.5 && pt.y == 678.25
+}
+
+test "space3d: tilted plane has a projective interior and a true screen-to-layer inverse" {
+    let c = Camera { position: Vec3 {}, zoom_px: 100.0 }
+    let .Some(p) = c.prepare(200.0, 200.0) else { assert false; return }
+    let l = Layer { position: Vec3 { z: 100.0 }, rotation_deg: Vec3 { x: 60.0 } }
+    let .Some(m) = l.world(Mat4 {}, p.eye) else { assert false; return }
+    let .Some(q) = p.project_layer(m, ui.Rect.new(0.0, 0.0, 50.0, 100.0)) else { assert false; return }
+    // Bottom right is (50,50,100 + 50 sqrt(3)), so its screen offset is 100/(2 + sqrt(3)).
+    assert q.count == 4 && q.screen[1].x == 150.0 && q.screen[1].y == 100.0
+    assert (q.screen[2].x - 126.79492).abs() < 0.00002 && (q.screen[2].y - 126.79492).abs() < 0.00002
+    let .Some(pt) = q.to_comp.map(25.0, 50.0) else { assert false; return }
+    assert (pt.x - 117.44576).abs() < 0.00002 && (pt.y - 117.44576).abs() < 0.00002
+    let .Some(uv) = q.to_layer.map(pt.x.to_f64(), pt.y.to_f64()) else { assert false; return }
+    assert (uv.x - 25.0).abs() < 0.00002 && (uv.y - 50.0).abs() < 0.00002
+}
+
+test "space3d: a single behind-eye corner clips to a pentagon before division" {
+    let c = Camera { position: Vec3 {}, zoom_px: 10.0 }
+    let .Some(p) = c.prepare(200.0, 200.0) else { assert false; return }
+    // X=.02u, Y=.02v, Z=-.01+.04(u+v); the near plane Z=.01 cuts both axes at .5.
+    let m = Mat4.affine(Vec3.new(0.02, 0.0, 0.04), Vec3.new(0.0, 0.02, 0.04), Vec3 { z: 1.0 }, Vec3 { z: -0.01 })
+    let .Some(q) = p.project_layer(m, ui.Rect.new(0.0, 0.0, 1.0, 1.0)) else { assert false; return }
+    assert q.count == 5 && q.to_comp.map(0.0, 0.0).is_none()
+    assert q.screen[0].x == 100.0 && q.screen[0].y == 110.0
+    assert q.screen[1].x == 110.0 && q.screen[1].y == 100.0
+    assert (q.screen[3].x - 102.85714).abs() < 0.00002
+    let .Some(edge) = q.to_layer.map(110.0, 100.0) else { assert false; return }
+    assert (edge.x - 0.5).abs() < 0.00001 && edge.y.abs() < 0.00001
+}
+
+test "space3d: behind, on the eye, zero area, edge-on and invalid layers are culled" {
+    let c = Camera { position: Vec3 {}, zoom_px: 100.0 }
+    let .Some(p) = c.prepare(200.0, 200.0) else { assert false; return }
+    let rect = ui.Rect.new(-10.0, -10.0, 20.0, 20.0)
+    let l = Layer { position: Vec3 { z: 100.0 } }
+    let hidden: [Layer; 5] = [
+        Layer { position: Vec3 { z: -50.0 } }, Layer {},
+        Layer { scale_pct: Vec3 {}, ..l }, Layer { scale_pct: Vec3.new(100.0, 0.0, 100.0), ..l },
+        Layer { rotation_deg: Vec3 { y: 90.0 }, ..l },
+    ]
+    for h in hidden {
+        let .Some(m) = h.world(Mat4 {}, p.eye) else { assert false; return }
+        assert p.project_layer(m, rect).is_none()
+    }
+    let flat = Layer { scale_pct: Vec3.new(-100.0, 100.0, 0.0), ..l }
+    let .Some(m) = flat.world(Mat4 {}, p.eye) else { assert false; return }
+    let .Some(q) = p.project_layer(m, rect) else { assert false; return }
+    assert q.screen[0].x == 110.0 && q.screen[1].x == 90.0
+    assert p.project_layer(m, ui.Rect.zero()).is_none()
+    assert p.project_layer(m, ui.Rect { w: std.f32.NAN, ..rect }).is_none()
+    let bad = Layer { rotation_deg: Vec3 { x: std.f64.NAN } }
+    assert bad.world(Mat4 {}, p.eye).is_none()
+}
+
+test "space3d: all four screen edges clip a card across the eye without unbounded coordinates" {
+    let c = Camera { position: Vec3 {}, zoom_px: 100.0 }
+    let .Some(p) = c.prepare(200.0, 200.0) else { assert false; return }
+    // A plane X=10 spans Z=-50..150. Its visible part starts at Z=10 on the right edge.
+    let l = Layer { position: Vec3.new(10.0, 0.0, 150.0), rotation_deg: Vec3 { y: 90.0 } }
+    let .Some(m) = l.world(Mat4 {}, p.eye) else { assert false; return }
+    let .Some(q) = p.project_layer(m, ui.Rect.new(0.0, -200.0, 200.0, 400.0)) else { assert false; return }
+    assert q.count == 4
+    for i in 0..q.count {
+        let a = q.screen[i]
+        assert a.x == 200.0 || (a.x - 106.66667).abs() < 0.00002
+        assert a.y == 0.0 || a.y == 200.0
+    }
+    let .Some(full) = Camera.default_comp(200.0, 200.0).prepare(200.0, 200.0) else { assert false; return }
+    let .Some(cover) = full.project_layer(Mat4 {}, ui.Rect.new(-500.0, -500.0, 1000.0, 1000.0)) else { assert false; return }
+    assert cover.count == 4
+    for i in 0..4 {
+        let a = cover.screen[i]
+        assert (a.x == 0.0 || a.x == 200.0) && (a.y == 0.0 || a.y == 200.0)
+    }
+}
+
+test "space3d: depth follows the camera axis, ties keep paint order; empty and single spans" {
+    let c = Camera { position: Vec3 { x: -20.0 }, point_of_interest: .Some(Vec3 {}), zoom_px: 100.0 }
+    let .Some(p) = c.prepare(200.0, 200.0) else { assert false; return }
+    let layers: [f64; 4] = [80.0, 180.0, 80.0, 120.0]
+    let keys: [DepthKey; 4] = [DepthKey { index: 0, depth: 0.0 }; 4]
+    for i in 0..4 {
+        let l = Layer { position: Vec3 { x: layers[i] }, rotation_deg: Vec3 { y: 90.0 } }
+        let .Some(m) = l.world(Mat4 {}, p.eye) else { assert false; return }
+        let .Some(q) = p.project_layer(m, ui.Rect.new(0.0, 0.0, 10.0, 10.0)) else { assert false; return }
+        keys[i] = DepthKey { index: i, depth: q.depth }
+    }
+    assert keys[0].depth == 100.0 && keys[1].depth == 200.0
+    let none: [DepthKey; 0] = []
+    let one: [DepthKey; 1] = [keys[3]]
+    sort_back_to_front(mut none)
+    sort_back_to_front(mut one)
+    assert one[0].index == 3
+    sort_back_to_front(mut keys)
+    assert keys[0].index == 1 && keys[1].index == 3 && keys[2].index == 0 && keys[3].index == 2
+}

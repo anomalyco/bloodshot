@@ -1,0 +1,183 @@
+/// Shared pure helpers for the two interactive `ui.Window` players (`preview.blood` and
+/// `viewer_app.blood`): frame clamping/stepping, scrubber math, beat-jump selection, single-line
+/// text/note editing, and keyboard shortcut decoding.
+///
+/// All three `ui` hosts (`shell_mac.m`, `shell_linux.c`, `shell_win.c`) emit named keys
+/// (including `Space`) on `EV_KEY` and plain/Shift printable ASCII (`33..126`) on `EV_TEXT`.
+/// Decoding printable shortcuts strictly from `EV_TEXT` (and ignoring `EV_TEXT` space `32` while
+/// typing) keeps duplicate `(EV_KEY, EV_TEXT)` pairs from double-firing toggles or inserting a
+/// literal `'t'` right after entering note mode.
+namespace bloodshot
+
+/// `ui.engine.HostEvent.mods` bit positions: bit 0 Cmd, 1 Shift, 2 Alt, 3 Ctrl.
+priv const PLAYER_MOD_SHIFT: u32 = 2u32
+priv const PLAYER_MOD_NON_SHIFT: u32 = 13u32
+
+@derive(Copy)
+priv struct PvScrubGeom {
+    hud: ui.Rect
+    track_x: f32
+    track_w: f32
+    track_y: f32
+}
+
+/// Clamps `frame` into `[0, total_frames - 1]`, returning `0` when `total_frames <= 1`.
+priv fn player_clamp_frame(frame: u64, total_frames: u64) -> u64 {
+    if total_frames <= 1 { return 0 }
+    let last = total_frames - 1
+    if frame > last { last } else { frame }
+}
+
+/// Steps `cur_frame` backward (`!forward`) or forward (`forward`) by `step` without underflow
+/// or overflow, returning `0` when `total_frames <= 1`.
+priv fn player_step_frame(cur_frame: u64, step: u64, forward: bool, total_frames: u64) -> u64 {
+    if total_frames <= 1 { return 0 }
+    let last = total_frames - 1
+    if !forward {
+        return player_clamp_frame(if cur_frame > step { cur_frame - step } else { 0 }, total_frames)
+    }
+    if cur_frame >= last || step >= last - cur_frame { last } else { cur_frame + step }
+}
+
+/// Normalized scrubber position in `[0.0, 1.0]`, returning `0.0` when `total_frames <= 1`.
+priv fn pv_scrub_frac(frame: u64, total_frames: u64) -> f32 {
+    if total_frames <= 1 { return 0.0 }
+    let f = player_clamp_frame(frame, total_frames)
+    ui.clamp01(f.to_f32() / (total_frames - 1).to_f32())
+}
+
+/// Maps pointer x inside `[track_x, track_x + track_w]` to a clamped frame index, returning `0`
+/// when the track width is non-positive/NaN or `total_frames <= 1`.
+priv fn pv_scrub_frame_in(px: f32, track_x: f32, track_w: f32, total_frames: u64) -> u64 {
+    if !(track_w > 0.0) || total_frames <= 1 { return 0 }
+    let last = total_frames - 1
+    let t = ui.clamp01((px - track_x) / track_w)
+    player_clamp_frame(std.f32.floor(t * last.to_f32() + 0.5).to_u64(), total_frames)
+}
+
+priv fn pv_still_toast(path: str, saved: bool) -> str {
+    if saved { "Saved $path" } else { "Save failed: $path" }
+}
+
+/// Updates the running beat pick `(found, best)` for `dir < 0` (previous beat with 40 ms grace),
+/// `dir > 0` (first following beat with 40 ms grace), or `dir == 0` (current/replay beat).
+priv fn player_beat_pick(at_ns: u64, cur_t: u64, dir: i32, mut found: bool, mut best: u64) {
+    let grace = ms(40)
+    if dir < 0 {
+        if cur_t > grace && at_ns < cur_t - grace { found = true; best = at_ns }
+    } else if dir > 0 {
+        if !found && at_ns > grace && at_ns - grace > cur_t { found = true; best = at_ns }
+    } else if at_ns <= cur_t {
+        found = true; best = at_ns
+    }
+}
+
+priv fn player_finish_beat(found: bool, best: u64, dir: i32, fps: Fps, fallback: u64) -> u64 {
+    if dir > 0 && !found { return fallback }
+    ns_to_frame(if found { best } else { 0 }, fps)
+}
+
+priv fn pv_jump_beat(beats: [Beat], cur_t: u64, dir: i32, fps: Fps, fallback: u64) -> u64 {
+    let found = false
+    let best: u64 = 0
+    for bi in 0..beats.len {
+        player_beat_pick(beats[bi].at_ns, cur_t, dir, mut found, mut best)
+    }
+    player_finish_beat(found, best, dir, fps, fallback)
+}
+
+@derive(Copy, Eq)
+priv enum PlayerTextEdit {
+    Unchanged
+    Cancel
+    Commit
+    Backspace
+    Insert { cp: u32 }
+}
+
+/// Decodes one `HostEvent` while a single-line input (annotation note or search box) is focused.
+priv fn player_text_edit(e: ui.engine.HostEvent) -> PlayerTextEdit {
+    if e.kind == ui.engine.EV_KEY {
+        if e.a == ui.engine.HOST_KEY_ESCAPE { return .Cancel }
+        if e.a == ui.engine.HOST_KEY_ENTER { return .Commit }
+        if e.a == ui.engine.HOST_KEY_BACKSPACE { return .Backspace }
+        if e.a == ui.engine.HOST_KEY_SPACE { return .Insert { cp: 32u32 } }
+        return .Unchanged
+    }
+    if e.kind == ui.engine.EV_TEXT && e.b > 32 {
+        return .Insert { cp: e.b.to_u32() }
+    }
+    .Unchanged
+}
+
+@derive(Copy, Eq)
+priv enum PlayerNoteOutcome {
+    Unchanged
+    Changed
+    Committed
+}
+
+/// Applies one `HostEvent` to `ann` while `ann.typing_note` is active.
+priv fn player_handle_note_key(e: ui.engine.HostEvent, mut ann: AnnotationSet) -> PlayerNoteOutcome {
+    match player_text_edit(e) {
+        .Cancel => { ann_cancel_note(mut ann); .Changed }
+        .Commit => { ann_commit_note(mut ann); .Committed }
+        .Backspace => if ann_pop_char(mut ann) { .Changed } else { .Unchanged }
+        .Insert { cp } => if ann_push_scalar(mut ann, cp) { .Changed } else { .Unchanged }
+        .Unchanged => .Unchanged
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PlayerKeyAction {
+    Idle
+    Quit
+    TogglePlay
+    StepFrame { step: u64, forward: bool }
+    PrevBeat
+    NextBeat
+    /// `R`/`r` is intentionally player-specific: `preview` replays the current beat
+    /// (`preview.blood`), while `viewer_app` reloads the active item (`viewer_ipc.blood`).
+    KeyR
+    SaveStill
+    ExportReview
+    OrbitReset
+    OrbitZoom { zoom_in: bool }
+    ToggleDraw
+    StartNote
+    ClearAnnotations
+    UndoAnnotation
+    /// Named `EV_KEY` (without Cmd/Alt/Ctrl) not bound by shared player controls.
+    OtherKey { code: i32 }
+    /// Printable ASCII `EV_TEXT` (`33..126`, without Cmd/Alt/Ctrl) not bound by shared controls.
+    OtherText { ch: i32 }
+}
+
+/// Maps one `HostEvent` (when no text input is focused) to a shared `PlayerKeyAction`.
+priv fn player_key_action(e: ui.engine.HostEvent) -> PlayerKeyAction {
+    if (e.mods & PLAYER_MOD_NON_SHIFT) != 0u32 { return .Idle }
+    let shift = (e.mods & PLAYER_MOD_SHIFT) != 0u32
+    let step: u64 = if shift { 10 } else { 1 }
+    if e.kind == ui.engine.EV_KEY {
+        if e.a == ui.engine.HOST_KEY_ESCAPE { return .Quit }
+        if e.a == ui.engine.HOST_KEY_SPACE { return .TogglePlay }
+        if e.a == ui.engine.HOST_KEY_LEFT { return .StepFrame { step, forward: false } }
+        if e.a == ui.engine.HOST_KEY_RIGHT { return .StepFrame { step, forward: true } }
+        return .OtherKey { code: e.a }
+    }
+    if e.kind != ui.engine.EV_TEXT || e.b <= 32 || e.b >= 127 { return .Idle }
+    let ch = e.b
+    if ch == 91 { .PrevBeat }
+    else if ch == 93 { .NextBeat }
+    else if ch == 114 || ch == 82 { .KeyR }
+    else if ch == 115 || ch == 83 { .SaveStill }
+    else if ch == 112 || ch == 80 { .ExportReview }
+    else if ch == 99 || ch == 67 || ch == 104 || ch == 72 { .OrbitReset }
+    else if ch == 43 || ch == 61 { .OrbitZoom { zoom_in: true } }
+    else if ch == 45 || ch == 95 { .OrbitZoom { zoom_in: false } }
+    else if ch == 97 || ch == 65 { .ToggleDraw }
+    else if ch == 116 || ch == 84 { .StartNote }
+    else if ch == 88 || (ch == 120 && shift) { .ClearAnnotations }
+    else if ch == 120 { .UndoAnnotation }
+    else { .OtherText { ch } }
+}

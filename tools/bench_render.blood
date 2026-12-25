@@ -1,0 +1,633 @@
+/// Render-speed benchmark and parity harness for `target/hex_spotlight`. Self-contained in `std`
+/// (keeping the same CLI options, stdout summary lines, JSON record shape and exit codes as the
+/// prior Python harness). Run from the checkout.
+namespace tools.bench_render
+
+priv const USAGE: str = """
+usage: bench_render [--save-baseline] [--check-parity] [--full-4x] [--only-parity] [--skip-lint]
+                    [--runs-1x N] [--runs-4x N] [--runs-4k N] [--runs-full-4x N] [--runs-lint N]
+                    [--id ID] [--hypothesis TEXT] [--decision TEXT] [--notes TEXT] [--append-jsonl] [-h]
+
+"""
+
+priv struct Stopped { code: u8, message: str }
+priv struct Ctx { root: str, bin: str, perf_dir: str, tmp_dir: str }
+priv struct Stats { median: f64, mad: f64, min: f64, max: f64, runs: Vec<f64> }
+@derive(Copy) priv struct BaselineRefs { lines: u64, av_1x_bytes: u64, av_4x_bytes: u64 }
+@derive(Copy) priv struct AvParity { psnr_db: f64, max_delta_f15: i64 }
+@derive(Copy) priv struct Parity { ffmpeg_exact: Option<bool>, av_1x: Option<AvParity>, av_4x: Option<AvParity> }
+priv struct BenchSpec { key: str, name: str, out_name: str, warmup: u64, runs: i64, expected: u64 }
+priv struct RecordSpec { ls: [f64; 3], le: [f64; 3], base: Option<BaselineRefs>, parity: Option<Parity> }
+
+priv struct Config {
+    help: bool = false
+    save_baseline: bool = false
+    check_parity: bool = false
+    full_4x: bool = false
+    only_parity: bool = false
+    skip_lint: bool = false
+    runs_1x: i64 = 7
+    runs_4x: i64 = 5
+    runs_4k: i64 = 5
+    runs_full_4x: i64 = 3
+    runs_lint: i64 = 7
+    id: str = "adhoc"
+    hypothesis: str = ""
+    decision: str = ""
+    notes: str = ""
+    append_jsonl: bool = false
+}
+
+priv struct Metric {
+    key: str
+    name: str
+    frames: u64
+    warmup: u64
+    measured: u64
+    internal_ms: Stats
+    wall_ms: Stats
+    fps: Option<f64>
+    sample_line: Option<str>
+}
+
+priv fn stop(code: u8, text: str) -> Stopped { Stopped { code, message: text.clone() } }
+
+// ── CLI ────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn parse_int(flag: str, raw: str) -> i64 fails { Stopped } {
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => fail stop(2, "bench_render: argument $flag: invalid int value: '$raw'")
+        std.Overflow { .. } => fail stop(2, "bench_render: argument $flag: integer out of range: '$raw'")
+    }
+}
+
+priv fn next_val(flag: str, inline: Option<str>, args: [str], mut i: u64) -> str fails { Stopped } {
+    if inline is .Some(v) { return v.clone() }
+    if i + 1 >= args.len() { fail stop(2, "bench_render: argument $flag: expected one argument") }
+    i += 1
+    args[i].clone()
+}
+
+priv fn parse_args(args: [str]) -> Config fails { Stopped } {
+    let cfg = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let split: Option<std.text.Pair> = if arg.starts_with("--") {
+            try { .Some(std.text.split_once(arg, "=")?) } catch { NotFound => .None }
+        } else { .None }
+        let (flag, inline) = match split {
+            .Some(pair) => (pair.before, Option<str>.Some(pair.after))
+            .None => (arg.clone(), Option<str>.None)
+        }
+        let is_bool = flag == "-h" || flag == "--help" || flag == "--save-baseline" || flag == "--check-parity"
+            || flag == "--full-4x" || flag == "--only-parity" || flag == "--skip-lint" || flag == "--append-jsonl"
+        if is_bool && inline.is_some() { fail stop(2, "bench_render: argument $flag: ignored explicit argument") }
+        match flag {
+            "-h" | "--help" => { cfg.help = true; return cfg }
+            "--save-baseline" => cfg.save_baseline = true
+            "--check-parity" => cfg.check_parity = true
+            "--full-4x" => cfg.full_4x = true
+            "--only-parity" => cfg.only_parity = true
+            "--skip-lint" => cfg.skip_lint = true
+            "--append-jsonl" => cfg.append_jsonl = true
+            "--runs-1x" => cfg.runs_1x = parse_int(flag, next_val(flag, inline, args, mut i)?)?
+            "--runs-4x" => cfg.runs_4x = parse_int(flag, next_val(flag, inline, args, mut i)?)?
+            "--runs-4k" => cfg.runs_4k = parse_int(flag, next_val(flag, inline, args, mut i)?)?
+            "--runs-full-4x" => cfg.runs_full_4x = parse_int(flag, next_val(flag, inline, args, mut i)?)?
+            "--runs-lint" => cfg.runs_lint = parse_int(flag, next_val(flag, inline, args, mut i)?)?
+            "--id" => { let v = next_val(flag, inline, args, mut i)?; cfg.id = if v.len() > 0 { v } else { "adhoc" } }
+            "--hypothesis" => cfg.hypothesis = next_val(flag, inline, args, mut i)?
+            "--decision" => cfg.decision = next_val(flag, inline, args, mut i)?
+            "--notes" => cfg.notes = next_val(flag, inline, args, mut i)?
+            _ => fail stop(2, "bench_render: unrecognized arguments: $arg")
+        }
+        i += 1
+    }
+    cfg
+}
+
+// ── Math & parsing ─────────────────────────────────────────────────────────────────────────────
+
+priv fn round2(x: f64) -> f64 { std.f64.round_ties_even(x * 100.0) / 100.0 }
+
+priv fn fmt_f(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+priv fn median_of(vals: [f64]) -> f64 {
+    let s = vals.to_vec()
+    std.slice.sort_f64(mut s)
+    let n = s.len()
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+
+priv fn stats(vals: [f64]) -> Stats fails { Stopped } {
+    if vals.len() == 0 { fail stop(1, "no median for empty data") }
+    let med = median_of(vals)
+    let devs: Vec<f64> = Vec.with_capacity(vals.len())
+    let runs: Vec<f64> = Vec.with_capacity(vals.len())
+    let (lo, hi) = (vals[0], vals[0])
+    for v in vals {
+        devs.push(std.f64.abs(v - med))
+        runs.push(round2(v))
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    Stats { median: round2(med), mad: round2(median_of(devs)), min: round2(lo), max: round2(hi), runs }
+}
+
+priv fn run_while(b: [u8], at: u64, pred: u8 -> bool) -> u64 fails { NotFound } {
+    let p = at
+    while p < b.len() && pred(b[p]) { p += 1 }
+    if p == at { fail NotFound {} }
+    p
+}
+
+priv fn lit(b: [u8], at: u64, want: [u8]) -> u64 fails { NotFound } {
+    if at + want.len() <= b.len() && std.slice.eq(b[at..at + want.len()], want) { at + want.len() } else { fail NotFound {} }
+}
+
+/// Matches `(\d+)\s+frames\s+\[\d+\.\.\d+\)\s+in\s+(\d+)\s+ms`.
+priv fn parse_render_at(s: str, b: [u8], i: u64) -> (u64, f64) fails { NotFound } {
+    let d1 = run_while(b, i, |c| std.text.is_ascii_digit(c))?
+    let p = lit(b, run_while(b, d1, |c| std.text.is_ascii_space(c))?, b"frames")?
+    p = lit(b, run_while(b, p, |c| std.text.is_ascii_space(c))?, b"[")?
+    p = lit(b, run_while(b, p, |c| std.text.is_ascii_digit(c))?, b"..")?
+    p = lit(b, run_while(b, p, |c| std.text.is_ascii_digit(c))?, b")")?
+    p = lit(b, run_while(b, p, |c| std.text.is_ascii_space(c))?, b"in")?
+    let m0 = run_while(b, p, |c| std.text.is_ascii_space(c))?
+    let m1 = run_while(b, m0, |c| std.text.is_ascii_digit(c))?
+    let _ = lit(b, run_while(b, m1, |c| std.text.is_ascii_space(c))?, b"ms")?
+    let frames = std.num.parse_u64(s[i..d1]) catch { std.Malformed { .. } => fail NotFound {}, std.Overflow { .. } => fail NotFound {} }
+    let ms = std.num.parse_f64(s[m0..m1]) catch { std.Malformed { .. } => fail NotFound {} }
+    (frames, ms)
+}
+
+priv fn parse_render(s: str) -> Option<(u64, f64)> {
+    for i in 0..s.len() {
+        if std.text.is_ascii_digit(s.byte(i)) && (i == 0 || !std.text.is_ascii_digit(s.byte(i - 1))) {
+            let hit: Option<(u64, f64)> = try { .Some(parse_render_at(s, s, i)?) } catch { NotFound => .None }
+            if hit is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// Matches `average:([0-9.]+|inf)` in ffmpeg's `psnr` output; returns 0.0 if absent.
+priv fn parse_psnr(s: str, b: [u8]) -> f64 fails { Stopped } {
+    let i: u64 = 0
+    while i + 8 < b.len() {
+        let found: Option<u64> = try { .Some(lit(b, i, b"average:")?) } catch { NotFound => .None }
+        if found is .Some(at) {
+            let num: Option<u64> = try { .Some(run_while(b, at, |c| std.text.is_ascii_digit(c) || c == '.')?) } catch { NotFound => .None }
+            if num is .Some(end) {
+                return std.num.parse_f64(s[at..end]) catch { std.Malformed { .. } => fail stop(1, "invalid PSNR value: ${s[at..end]}") }
+            }
+            if (try { let _ = lit(b, at, b"inf")?; true } catch { NotFound => false }) { return std.f64.INFINITY }
+            i = at
+        } else { i += 1 }
+    }
+    0.0
+}
+
+priv fn parse_loadavg(raw: str) -> Option<[f64; 3]> {
+    let (out, got): ([f64; 3], u64) = ([0.0, 0.0, 0.0], 0)
+    for tok in std.text.split_whitespace(raw) {
+        if tok == "{" || tok == "}" { continue }
+        out[got] = round2(std.num.parse_f64(tok) catch { std.Malformed { .. } => return .None })
+        got += 1
+        if got == 3 { return .Some(out) }
+    }
+    .None
+}
+
+priv fn format_timestamp(now: std.time.Timestamp, offset_s: i64) -> str {
+    let out = std.time.format_civil(std.time.at_offset(now, offset_s), "%Y-%m-%dT%H:%M:%S")
+    out.push(if offset_s < 0 { "-" } else { "+" })
+    let mag = (if offset_s < 0 { -offset_s } else { offset_s }).to_u64()
+    std.text.push_u64_pad_start(mut out, mag / 3600, 2, std.text.Char(48))
+    std.text.push_u64_pad_start(mut out, (mag % 3600) / 60, 2, std.text.Char(48))
+    out
+}
+
+priv fn max_byte_diff(a: [u8], b: [u8]) -> i64 {
+    if a.len() == 0 || a.len() != b.len() { return -1 }
+    let worst = 0u8
+    for i in 0..a.len() {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        if d > worst { worst = d }
+    }
+    worst.to_i64()
+}
+
+// ── Host & subprocess helpers ──────────────────────────────────────────────────────────────────
+
+priv fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rm(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+priv fn read_utf8(path: str) -> str needs { std.sys.Fs } fails { Stopped, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail stop(1, "invalid UTF-8 in $path"), _ => ? }
+}
+
+/// Walks up from `cwd` to the checkout root so invocation works from subdirectories too.
+priv fn find_root(cwd: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = cwd.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))?
+            && std.sys.Fs.exists(std.path.join(dir, "scripts/bloodshot"))? { return dir }
+        let parent = std.path.parent(dir) catch { NotFound => return cwd.clone() }
+        if parent == dir || parent.len() == 0 { return cwd.clone() }
+        dir = parent
+    }
+    cwd.clone()
+}
+
+/// Runs a child with stderr merged into stdout and returns `(output, elapsed_ms)`.
+priv fn run_cmd(program: str, args: [str], cwd: str) -> (str, f64)
+    needs { std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let t0 = std.sys.Clock.now()
+    let ran = std.sys.Process.run_status(cmd)?
+    let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    let rc: i64 = match ran.status {
+        .Code { code } => if code == 0 { return (ran.stdout, dt) } else { code.to_i64() }
+        .Signal { number } => -number.to_i64()
+        .Unknown => 1
+    }
+    let exit = match ran.status { .Code { code } => code, .Signal { number } => (0u8).wrapping_sub(number), .Unknown => 1 }
+    let line = "FAILED ($rc): $program"
+    for a in args { line.push(" "); line.push(a) }
+    fail Stopped { code: exit, message: "$line\n${ran.stdout}" }
+}
+
+/// `std` has no 3-value `getloadavg` without `Libc`, so read `/proc/loadavg` or call `sysctl`.
+priv fn read_loadavg() -> [f64; 3] needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let raw = if std.sys.Fs.exists("/proc/loadavg")? { read_utf8("/proc/loadavg")? } else { run_cmd("sysctl", ["-n", "vm.loadavg"], "")?.0 }
+    match parse_loadavg(raw) { .Some(v) => v, .None => fail stop(1, "could not parse loadavg: ${raw.trim()}") }
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n")?
+}
+
+// ── Benchmarks & parity ────────────────────────────────────────────────────────────────────────
+
+priv const FF_PARITY: [str; 11] = ["--backend", "ffmpeg", "--fps", "60", "--size", "1920x1080", "--from", "5.5s", "--to", "6.5s",
+    "--no-verify"]
+priv const AV1_PARITY: [str; 11] = ["--backend", "avfoundation", "--fps", "60", "--size", "1920x1080", "--from", "5.5s", "--to",
+    "6.5s", "--no-verify"]
+priv const AV4_PARITY: [str; 15] = ["--backend", "avfoundation", "--fps", "60", "--size", "1920x1080", "--from", "5.5s", "--to",
+    "6.0s", "--no-verify", "--shutter-samples", "4", "--shutter-kernel", "hann"]
+
+priv fn render_args(out_path: str, extra: [str]) -> Vec<str> {
+    let args: Vec<str> = ["--render", out_path.clone()]
+    for a in extra { args.push(a.clone()) }
+    args
+}
+
+priv fn bench_render(ctx: Ctx, spec: BenchSpec, extra: [str]) -> Metric
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let out_path = std.path.join(ctx.tmp_dir, spec.out_name)
+    let args = render_args(out_path, extra)
+    for _ in 0..spec.warmup { rm(out_path)?; let _ = run_cmd(ctx.bin, args, ctx.root)? }
+    let count: u64 = if spec.runs > 0 { spec.runs.to_u64() } else { 0 }
+    let (internal_ms, wall_ms): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(count), Vec.with_capacity(count))
+    let (frames_seen, sample) = (spec.expected, "")
+    for _ in 0..count {
+        rm(out_path)?
+        let (out, dt) = run_cmd(ctx.bin, args, ctx.root)?
+        let trimmed = out.trim()
+        match parse_render(trimmed) { .Some((f, ms)) => { frames_seen = f; internal_ms.push(ms) }, .None => internal_ms.push(dt) }
+        wall_ms.push(dt)
+        let lines = std.text.lines(trimmed)
+        sample = if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "" }
+    }
+    rm(out_path)?
+    let (st_int, st_wall) = (stats(internal_ms)?, stats(wall_ms)?)
+    let fps = if st_int.median > 0.0 { round2(frames_seen.to_f64() * 1000.0 / st_int.median) } else { 0.0 }
+    Metric {
+        key: spec.key.clone(), name: spec.name.clone(), frames: frames_seen, warmup: spec.warmup, measured: count, internal_ms: st_int, wall_ms: st_wall,
+        fps: .Some(fps), sample_line: .Some(sample)
+    }
+}
+
+priv fn bench_lint(ctx: Ctx, warmup: u64, runs: i64) -> Metric
+    needs { std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    for _ in 0..warmup { let _ = run_cmd(ctx.bin, ["--lint", "--json"], ctx.root)? }
+    let count: u64 = if runs > 0 { runs.to_u64() } else { 0 }
+    let (internal_ms, wall_ms): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(count), Vec.with_capacity(count))
+    for _ in 0..count {
+        let (out, dt) = run_cmd(ctx.bin, ["--lint", "--json"], ctx.root)?
+        let doc = std.json.Value.parse(out) catch { std.json.Bad { .. } => fail stop(1, "--lint --json: invalid JSON") }
+        if !doc.is_object() { fail stop(1, "--lint --json: expected a JSON object") }
+        let elapsed = match doc.get_view("elapsed_ms") {
+            .None => dt
+            .Some(v) => v.as_f64() ?? fail stop(1, "--lint --json: elapsed_ms must be a number")
+        }
+        internal_ms.push(elapsed)
+        wall_ms.push(dt)
+    }
+    Metric {
+        key: "lint_564f", name: "lint_564f", frames: 564, warmup, measured: count, internal_ms: stats(internal_ms)?,
+        wall_ms: stats(wall_ms)?, fps: .None, sample_line: .None
+    }
+}
+
+priv fn compute_framemd5(root: str, mp4: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let (out, _) = run_cmd("ffmpeg", ["-v", "error", "-i", mp4.clone(), "-map", "0:v:0", "-f", "framemd5", "-"], root)?
+    let lines: Vec<str> = []
+    for line in std.text.lines(out) { if !line.starts_with("#") { lines.push(line.clone()) } }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn check_av(ctx: Ctx, ref_name: str, tmp_name: str, extra: [str]) -> Option<AvParity>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let ref_mp4 = std.path.join(ctx.perf_dir, ref_name)
+    if !exists_follow(ref_mp4) { return .None }
+    let tst_mp4 = std.path.join(ctx.tmp_dir, tmp_name)
+    let _ = run_cmd(ctx.bin, render_args(tst_mp4, extra), ctx.root)?
+    let (out, _) = run_cmd("ffmpeg",
+        ["-v", "info", "-i", tst_mp4.clone(), "-i", ref_mp4.clone(), "-lavfi", "psnr", "-f", "null", "-"], ctx.root)?
+    let psnr = parse_psnr(out, out)?
+    let (ref_raw, tst_raw) = (std.path.join(ctx.tmp_dir, "psnr_ref.rgb"), std.path.join(ctx.tmp_dir, "psnr_tst.rgb"))
+    let pairs: [(str, str); 2] = [(ref_mp4.clone(), ref_raw.clone()), (tst_mp4.clone(), tst_raw.clone())]
+    for (src, dst) in pairs {
+        rm(dst)?
+        let _ = run_cmd("ffmpeg",
+            ["-v", "error", "-i", src.clone(), "-vf", "select=eq(n\\,15)", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
+            dst.clone()], ctx.root)?
+    }
+    let (a, b) = (std.sys.Fs.read(ref_raw)?, std.sys.Fs.read(tst_raw)?)
+    rm(ref_raw)?; rm(tst_raw)?; rm(tst_mp4)?
+    .Some(AvParity { psnr_db: psnr, max_delta_f15: max_byte_diff(a, b) })
+}
+
+priv fn save_baseline(ctx: Ctx) -> BaselineRefs needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ctx.perf_dir)?
+    let ff_mp4 = std.path.join(ctx.tmp_dir, "base_ff.mp4")
+    let _ = run_cmd(ctx.bin, render_args(ff_mp4, FF_PARITY), ctx.root)?
+    let md5 = compute_framemd5(ctx.root, ff_mp4)?
+    std.sys.Fs.write_atomic(std.path.join(ctx.perf_dir, "baseline.framemd5"), md5)?
+    rm(ff_mp4)?
+    let (av1, av4) = (std.path.join(ctx.perf_dir, "baseline_av_1x.mp4"), std.path.join(ctx.perf_dir, "baseline_av_4x.mp4"))
+    let _ = run_cmd(ctx.bin, render_args(av1, AV1_PARITY), ctx.root)?
+    let _ = run_cmd(ctx.bin, render_args(av4, AV4_PARITY), ctx.root)?
+    let trimmed = md5.trim()
+    BaselineRefs {
+        lines: if trimmed.len() == 0 { 0 } else { std.text.lines(trimmed).len() },
+        av_1x_bytes: std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(av1))?.len,
+        av_4x_bytes: std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(av4))?.len,
+    }
+}
+
+priv fn check_parity(ctx: Ctx) -> Parity needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let ff_ref = std.path.join(ctx.perf_dir, "baseline.framemd5")
+    let ff_exact: Option<bool> = if exists_follow(ff_ref) {
+        let ff_mp4 = std.path.join(ctx.tmp_dir, "chk_ff.mp4")
+        let _ = run_cmd(ctx.bin, render_args(ff_mp4, FF_PARITY), ctx.root)?
+        let got = compute_framemd5(ctx.root, ff_mp4)?
+        rm(ff_mp4)?
+        .Some(got == read_utf8(ff_ref)?)
+    } else { .None }
+    Parity {
+        ffmpeg_exact: ff_exact,
+        av_1x: check_av(ctx, "baseline_av_1x.mp4", "chk_av_1x.mp4", AV1_PARITY)?,
+        av_4x: check_av(ctx, "baseline_av_4x.mp4", "chk_av_4x.mp4", AV4_PARITY)?,
+    }
+}
+
+// ── Python-compatible JSON & report formatting ─────────────────────────────────────────────────
+// Matches Python's default `json.dumps` (`", "` / `": "` separators, `ensure_ascii=True`) so
+// `JSON ...` and `perf/results.jsonl` stay byte-compatible with existing entries.
+
+priv fn q(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_non_ascii: true })
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn flist(xs: [f64]) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push(fmt_f(x)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn j_stats(s: Stats) -> str {
+    "{\"median\": ${fmt_f(s.median)}, \"mad\": ${fmt_f(s.mad)}, \"min\": ${fmt_f(s.min)}, \"max\": ${fmt_f(s.max)}, \"runs\": ${flist(s.runs)}}"
+}
+
+priv fn j_metric(m: Metric) -> str {
+    let s =
+        "${q(m.key)}: {\"name\": ${q(m.name)}, \"frames\": ${m.frames}, \"warmup\": ${m.warmup}, \"measured\": ${m.measured}, \"internal_ms\": ${j_stats(m.internal_ms)}, \"wall_ms\": ${j_stats(m.wall_ms)}"
+    if m.fps is .Some(fps) { s.push(", \"fps\": ${fmt_f(fps)}") }
+    if m.sample_line is .Some(line) { s.push(", \"sample_line\": ${q(line)}") }
+    s.push("}")
+    s
+}
+
+priv fn psnr_text(v: f64) -> str { if std.f64.is_infinite(v) { "inf" } else { fmt_f(round2(v)) } }
+
+priv fn encode_record(ts: str, cfg: Config, metrics: [Metric], spec: RecordSpec) -> str {
+    let (ls, le, base, parity) = (spec.ls, spec.le, spec.base, spec.parity)
+    let mparts: Vec<str> = []
+    for m in metrics { mparts.push(j_metric(m)) }
+    let s = "{\"ts\": ${q(ts)}, \"id\": ${q(cfg.id)}, \"loadavg_start\": ${flist(ls)}, \"metrics\": {${std.text.join(mparts, ", ")}}"
+    if base is .Some(b) {
+        s.push(", \"baseline_refs\": {\"framemd5_lines\": ${b.lines}, \"baseline_av_1x_bytes\": ${b.av_1x_bytes}, \"baseline_av_4x_bytes\": ${b.av_4x_bytes}}")
+    }
+    if parity is .Some(p) {
+        let pp: Vec<str> = []
+        if p.ffmpeg_exact is .Some(ok) { pp.push("\"ffmpeg_framemd5_exact\": ${if ok { "true" } else { "false" }}") }
+        if p.av_1x is .Some(av) {
+            let v = if std.f64.is_infinite(av.psnr_db) { "\"inf\"" } else { fmt_f(round2(av.psnr_db)) }
+            pp.push("\"av_1x_psnr_db\": $v, \"av_1x_max_delta_f15\": ${av.max_delta_f15}")
+        }
+        if p.av_4x is .Some(av) {
+            let v = if std.f64.is_infinite(av.psnr_db) { "\"inf\"" } else { fmt_f(round2(av.psnr_db)) }
+            pp.push("\"av_4x_psnr_db\": $v, \"av_4x_max_delta_f15\": ${av.max_delta_f15}")
+        }
+        s.push(", \"parity\": {${std.text.join(pp, ", ")}}")
+    }
+    s.push(", \"loadavg_end\": ${flist(le)}")
+    if cfg.hypothesis.len() > 0 { s.push(", \"hypothesis\": ${q(cfg.hypothesis)}") }
+    if cfg.decision.len() > 0 { s.push(", \"decision\": ${q(cfg.decision)}") }
+    if cfg.notes.len() > 0 { s.push(", \"notes\": ${q(cfg.notes)}") }
+    s.push("}")
+    s
+}
+
+// ── Command ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { Stopped, std.sys.IoError } {
+    let cfg = parse_args(args)?
+    if cfg.help { std.sys.Stdio.write_out(USAGE)?; return 0 }
+    let cwd = std.sys.Fs.resolve(".")?
+    let root = find_root(cwd)?
+    let tmp_env = std.sys.Env.var("BLOODSHOT_PERF_TMP") ?? ""
+    let tmp_dir = if tmp_env.len() > 0 {
+        if cwd != root && !std.path.is_abs(tmp_env) { std.sys.Fs.resolve(tmp_env)? } else { tmp_env }
+    } else { std.path.join(std.sys.temp_dir(), "bloodshot-perf-tmp") }
+    let ctx = Ctx {
+        root: root.clone(), bin: std.path.join(root, "target/hex_spotlight"), perf_dir: std.path.join(root, "perf"),
+        tmp_dir: tmp_dir.clone()
+    }
+    if !exists_follow(ctx.bin) { fail stop(2, "Missing binary: ${ctx.bin} (run ./scripts/bloodshot build hex_spotlight)") }
+    std.sys.Fs.make_dir_all(ctx.tmp_dir)?
+    defer { std.sys.Fs.remove_tree(ctx.tmp_dir) ?? () }
+
+    let ls = read_loadavg()?
+    let wall = std.sys.Clock.wall()
+    let ts = format_timestamp(wall, std.sys.Clock.zone_offset(wall)?)
+    let base: Option<BaselineRefs> = if cfg.save_baseline { .Some(save_baseline(ctx)?) } else { .None }
+    let metrics: Vec<Metric> = []
+    if !cfg.only_parity {
+        metrics.push(bench_render(ctx, BenchSpec { key: "render_1080p60_1x", name: "render_1080p60_1x_564f", out_name: "s1.mp4", warmup: 1, runs: cfg.runs_1x, expected: 564 },
+            ["--backend", "avfoundation", "--fps", "60", "--size", "1920x1080", "--no-verify"])?)
+        metrics.push(bench_render(ctx, BenchSpec { key: "render_1080p60_4x_hann_180f", name: "render_1080p60_4x_hann_180f", out_name: "s4_180f.mp4", warmup: 1, runs: cfg.runs_4x, expected: 180 },
+            ["--backend", "avfoundation", "--fps", "60", "--size", "1920x1080", "--from", "5.0s", "--to", "8.0s", "--no-verify", "--shutter-samples", "4", "--shutter-kernel", "hann"])?)
+        if cfg.full_4x {
+            metrics.push(bench_render(ctx, BenchSpec { key: "render_1080p60_4x_hann_564f", name: "render_1080p60_4x_hann_564f", out_name: "s4_564f.mp4", warmup: 1, runs: cfg.runs_full_4x, expected: 564 },
+                ["--backend", "avfoundation", "--fps", "60", "--size", "1920x1080", "--no-verify", "--shutter-samples", "4", "--shutter-kernel", "hann"])?)
+        }
+        metrics.push(bench_render(ctx, BenchSpec { key: "render_4k60_1x_120f", name: "render_4k60_1x_120f", out_name: "s4k_120f.mp4", warmup: 1, runs: cfg.runs_4k, expected: 120 },
+            ["--backend", "avfoundation", "--fps", "60", "--size", "3840x2160", "--from", "5.0s", "--to", "7.0s", "--no-verify"])?)
+        if !cfg.skip_lint { metrics.push(bench_lint(ctx, 1, cfg.runs_lint)?) }
+    }
+    let parity: Option<Parity> = if cfg.check_parity { .Some(check_parity(ctx)?) } else { .None }
+    let le = read_loadavg()?
+    let record = encode_record(ts, cfg, metrics, RecordSpec { ls, le, base, parity })
+
+    let report = "LOADAVG start=${flist(ls)} end=${flist(le)}\n"
+    if ls[0] > 4.0 || le[0] > 4.0 { report.push("WARN high_loadavg (>4.0) — interpret small deltas against MAD carefully!\n") }
+    for m in metrics {
+        report.push("METRIC ${m.key}_ms=${fmt_f(m.internal_ms.median)} (mad=${fmt_f(m.internal_ms.mad)}, wall=${fmt_f(m.wall_ms.median)})\n")
+        if m.fps is .Some(fps) { report.push("METRIC ${m.key}_fps=${fmt_f(fps)}\n") }
+    }
+    if parity is .Some(p) {
+        if p.ffmpeg_exact is .Some(ok) { report.push("PARITY ffmpeg_framemd5_exact=${if ok { "True" } else { "False" }}\n") }
+        if p.av_1x is .Some(av) {
+            report.push("PARITY av_1x_psnr_db=${psnr_text(av.psnr_db)}\nPARITY av_1x_max_delta_f15=${av.max_delta_f15}\n")
+        }
+        if p.av_4x is .Some(av) {
+            report.push("PARITY av_4x_psnr_db=${psnr_text(av.psnr_db)}\nPARITY av_4x_max_delta_f15=${av.max_delta_f15}\n")
+        }
+    }
+    std.sys.Stdio.write_out(report)?
+    if cfg.append_jsonl {
+        std.sys.Fs.make_dir_all(ctx.perf_dir)?
+        append_line(std.path.join(ctx.perf_dir, "results.jsonl"), record)?
+    }
+    std.sys.Stdio.write_out("JSON $record\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            Stopped { code, message } => { std.sys.Stdio.eprintln(message); code }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bench_render: $path: $kind"); 1 }
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn scratch() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bench-render")
+    let root = "target/bench-render-${pid}-${nonce}"
+    std.sys.Fs.make_dir_all(root)?
+    root
+}
+
+test "tools.bench_render: parses render, psnr and loadavg lines" {
+    assert parse_render("rendered: /tmp/s1.mp4 (1920x1080 @ 60fps, 564 frames [0..564) in 2075 ms, ~271.8 fps)") == .Some((564u64, 2075.0))
+    assert parse_render("12  frames\t[300..480) in 4729 ms") == .Some((12u64, 4729.0))
+    assert parse_render("no timing here") == .None
+    let inf_out = "[Parsed_psnr_0] PSNR y:inf u:inf v:inf average:inf min:inf max:inf\n"
+    assert std.f64.is_infinite(parse_psnr(inf_out, inf_out)?)
+    assert parse_psnr("PSNR average:42.567 min:40.0", "PSNR average:42.567 min:40.0")? == 42.567
+    assert parse_psnr("nothing", "nothing")? == 0.0
+    assert parse_loadavg("{ 17.37 19.86 20.85 }\n") == .Some([17.37, 19.86, 20.85])
+    assert parse_loadavg("1.20 0.50 0.05 2/345 12345\n") == .Some([1.2, 0.5, 0.05])
+    assert parse_loadavg("bad") == .None
+}
+
+test "tools.bench_render: stats, rounding and timestamp match Python formatting" {
+    let st = stats([3345.0, 3114.0, 4287.0, 2708.0, 2278.0, 2186.0, 2075.0])?
+    assert st.median == 2708.0 && st.mad == 522.0 && st.min == 2075.0 && st.max == 4287.0
+    assert fmt_f(st.median) == "2708.0" && fmt_f(round2(136.10)) == "136.1"
+    let even = stats([1.0, 2.0, 3.0, 4.0])?
+    assert even.median == 2.5 && even.mad == 1.0
+    assert try { let _ = stats([])?; false } catch { Stopped { code, .. } => code == 1 }
+    assert format_timestamp(std.time.Timestamp { ns: 1_796_795_053_000_000_000 }, -28_800) == "2026-12-08T21:44:13-0800"
+    assert format_timestamp(std.time.Timestamp { ns: 0 }, 19_800) == "1970-01-01T05:30:00+0530"
+    assert max_byte_diff([10, 20], [15, 5]) == 15 && max_byte_diff([], []) == -1 && max_byte_diff([1], [1, 2]) == -1
+}
+
+test "tools.bench_render: CLI flags, defaults and error handling" {
+    let d = parse_args([])?
+    assert !d.save_baseline && !d.check_parity && !d.full_4x && !d.only_parity && !d.skip_lint
+    assert d.runs_1x == 7 && d.runs_4x == 5 && d.runs_4k == 5 && d.runs_full_4x == 3 && d.runs_lint == 7 && d.id == "adhoc"
+    let c = parse_args(["--full-4x", "--skip-lint", "--runs-1x=2", "--runs-4x", "3", "--id", "", "--notes=a—b"])?
+    assert c.full_4x && c.skip_lint && c.runs_1x == 2 && c.runs_4x == 3 && c.id == "adhoc" && c.notes == "a—b"
+    let bad_cases: Vec<Vec<str>> = [["--nope"], ["--runs-1x"], ["--runs-1x", "abc"], ["--full-4x=1"], ["extra"]]
+    for bad in bad_cases {
+        assert try { let _ = parse_args(bad)?; false } catch { Stopped { code, .. } => code == 2 }
+    }
+}
+
+test "tools.bench_render: JSON matches Python key order, spacing and ASCII escaping" {
+    let cfg = parse_args(["--id", "exp1", "--notes", "ok — \"yes\""])?
+    let json = encode_record("2026-12-08T21:44:13-0800", cfg, [], RecordSpec { ls: [1.0, 2.5, 3.25], le: [4.0, 5.0, 6.0],
+        base: .Some(BaselineRefs { lines: 60, av_1x_bytes: 100, av_4x_bytes: 200 }),
+        parity: .Some(Parity { ffmpeg_exact: .Some(true), av_1x: .Some(AvParity { psnr_db: std.f64.INFINITY, max_delta_f15: 0 }),
+            av_4x: .Some(AvParity { psnr_db: 41.256, max_delta_f15: -1 }) }) })
+    assert json ==
+        "{\"ts\": \"2026-12-08T21:44:13-0800\", \"id\": \"exp1\", \"loadavg_start\": [1.0, 2.5, 3.25], \"metrics\": {}, \"baseline_refs\": {\"framemd5_lines\": 60, \"baseline_av_1x_bytes\": 100, \"baseline_av_4x_bytes\": 200}, \"parity\": {\"ffmpeg_framemd5_exact\": true, \"av_1x_psnr_db\": \"inf\", \"av_1x_max_delta_f15\": 0, \"av_4x_psnr_db\": 41.26, \"av_4x_max_delta_f15\": -1}, \"loadavg_end\": [4.0, 5.0, 6.0], \"notes\": \"ok \\u2014 \\\"yes\\\"\"}"
+}
+
+test "tools.bench_render: benchmarks a stub binary and rejects bad lint JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let abs = std.sys.Fs.resolve(root)?
+        let (stub, bad, tmp) = ("$abs/stub.sh", "$abs/bad.sh", "$abs/tmp")
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.write_text(stub,
+            "#!/bin/sh\nif [ \"$1\" = \"--lint\" ]; then echo '{\"elapsed_ms\": 33, \"ok\": true}'; exit 0; fi\necho \"rendered: $2 (100 frames [0..100) in 200 ms)\"\n")?
+        std.sys.write_text(bad, "#!/bin/sh\necho 'not-json'\n")?
+        let _ = run_cmd("chmod", ["+x", stub.clone(), bad.clone()], abs)?
+        let ctx = Ctx { root: abs.clone(), bin: stub.clone(), perf_dir: "$abs/perf", tmp_dir: tmp.clone() }
+        let m = bench_render(ctx, BenchSpec { key: "k", name: "n", out_name: "out.mp4", warmup: 1, runs: 3, expected: 100 }, ["--fps", "60"])?
+        assert m.frames == 100 && m.internal_ms.median == 200.0 && m.fps == .Some(500.0)
+        assert m.sample_line == .Some("rendered: $tmp/out.mp4 (100 frames [0..100) in 200 ms)")
+        let l = bench_lint(ctx, 1, 2)?
+        assert l.internal_ms.median == 33.0 && l.fps == .None && l.sample_line == .None
+        let bad_ctx = Ctx { root: abs.clone(), bin: bad, perf_dir: "$abs/perf", tmp_dir: tmp }
+        assert try {
+            let _ = bench_lint(bad_ctx, 0, 1)?; false
+        } catch {
+            Stopped { code, .. } => code == 1, std.sys.IoError { .. } => false
+        }
+        let log = "$abs/results.jsonl"
+        append_line(log, "{\"a\": 1}")?; append_line(log, "{\"b\": 2}")?
+        assert std.sys.Fs.read_text(log)? == "{\"a\": 1}\n{\"b\": 2}\n"
+    }
+}

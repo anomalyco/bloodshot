@@ -1,0 +1,563 @@
+/// Ordered project effects. Sample curves in authored units before invoking the typed
+/// constructor: e.g. exposure and white balance jointly determine three GPU words.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectEffect {
+    pub kind: str
+    pub args: Vec<f32>
+    @std.Json(omit_empty: true) pub curves: Vec<ProjectCurve> = []
+}
+
+priv enum ProjectEffectOp {
+    Fixed { value: bloodshot.gpu.LayerEffect }
+    Blur { edge: bloodshot.gpu.BlurEdge }
+    ChromaKey { matte: bool }
+    LumaKey { matte: bool }
+    Grade
+    HslSecondary
+    Lut { slot: u32, srgb: bool }
+    FilmGrain { seed: u32 }
+    FractalNoise { field: bloodshot.gpu.NoiseField }
+    TurbulentDisplace { field: bloodshot.gpu.NoiseField, edge: bloodshot.gpu.BlurEdge }
+    MatteCleanup
+    Glow
+    LightWrap
+    Mask { shape: bloodshot.gpu.MaskShape, invert: bool }
+    DirectionalBlur { edge: bloodshot.gpu.BlurEdge }
+    Frame { rect: ui.Rect, border: ui.Color }
+    DropShadow { only: bool }
+}
+
+priv struct ProjectEffectTrack {
+    arg: u64
+    keys: Vec<ProjectKnot>
+}
+
+// A sampled control only. The manifest keeps the original grade and glow constructor arguments.
+priv const EFFECT_MIX: u64 = 15
+
+pub struct CompiledProjectEffect {
+    priv op: ProjectEffectOp
+    priv args: [f32; 16]
+    priv tracks: Vec<ProjectEffectTrack>
+}
+
+priv fn ProjectEffect.check_args(fx: ProjectEffect, count: u64) fails { Error } {
+    if fx.args.len() != count {
+        fail err(ErrorKind.Cli, "${fx.kind}: expected $count effect arguments, got ${fx.args.len()}")
+    }
+    for i in 0..count {
+        if !std.f32.is_finite(fx.args[i]) {
+            fail err(ErrorKind.Cli, "${fx.kind}: expected a finite number at args[$i]")
+        }
+    }
+}
+
+priv fn ProjectEffect.uint_arg(fx: ProjectEffect, i: u64, limit: u32) -> u32 fails { Error } {
+    let x = fx.args[i]
+    if x < 0.0 || x > limit.to_f32() || std.f32.trunc(x) != x {
+        fail err(ErrorKind.Cli, "${fx.kind}: expected an integer in 0..$limit at args[$i]")
+    }
+    x.to_u32()
+}
+
+priv fn ProjectEffect.edge(fx: ProjectEffect, i: u64) -> bloodshot.gpu.BlurEdge fails { Error } {
+    if fx.uint_arg(i, 1)? == 1 { .Transparent } else { .Clamp }
+}
+
+priv fn ProjectEffect.noise_field(fx: ProjectEffect) -> bloodshot.gpu.NoiseField fails { Error } {
+    // The low and high halves of the seed are each exact in a JSON f32 array.
+    let low = fx.uint_arg(3, 65535)?
+    let high = fx.uint_arg(4, 65535)?
+    bloodshot.gpu.NoiseField { seed: low | (high << 16), octaves: fx.uint_arg(5, 8)? }
+}
+
+pub fn ProjectEffect.lut_args(fx: ProjectEffect) -> (u32, bool) fails { Error } {
+    fx.check_args(3)?
+    if fx.args[1] < 0.0 || fx.args[1] > 1.0 { fail err(ErrorKind.Cli, "lut: strength must be in 0..1") }
+    (fx.uint_arg(0, 3)?, fx.uint_arg(2, 1)? == 1)
+}
+
+/// The adjustment allowlist is narrower than a source layer. Validate constant
+/// controls too: the typed constructors otherwise clamp out-of-range values.
+pub fn ProjectEffect.check_adjustment(fx: ProjectEffect) fails { Error } {
+    if fx.kind == "invert" || fx.kind == "lut" || fx.kind == "film_grain" || fx.kind == "hsl_secondary" { return }
+    match fx.kind {
+        "light_wrap" => fail err(ErrorKind.Cli, "light_wrap requires a painter layer, not an adjustment")
+        "grade" => {
+            fx.check_args(15)?
+            let low: [f32; 15] = [-16.0, 1667.0, -1.0, -2.0, -2.0, -2.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let high: [f32; 15] = [16.0, 25000.0, 1.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 8.0, 8.0, 8.0, 4.0, 4.0, 4.0]
+            for i in 0..15 {
+                if fx.args[i] < low[i] || fx.args[i] > high[i] {
+                    fail err(ErrorKind.Cli, "adjustment grade: args[$i] outside ${low[i]}..${high[i]}")
+                }
+            }
+        }
+        "blur" => {
+            fx.check_args(2)?
+            if fx.args[0] < 0.0 || fx.args[0] > 250.0 { fail err(ErrorKind.Cli, "adjustment blur: radius outside 0..250") }
+        }
+        "luma_key" => {
+            fx.check_args(5)?
+            for i in 0..4 {
+                if fx.args[i] < 0.0 || fx.args[i] > 1.0 { fail err(ErrorKind.Cli, "adjustment luma_key: args[$i] outside 0..1") }
+            }
+            if fx.args[4] != 0.0 { fail err(ErrorKind.Cli, "adjustment luma_key: matte output is not supported") }
+        }
+        _ => fail err(ErrorKind.Cli, "unsupported adjustment effect '${fx.kind}'")
+    }
+}
+
+/// Check sizes before indexing and resolve discrete controls once.
+priv fn ProjectEffect.op(fx: ProjectEffect) -> ProjectEffectOp fails { Error } {
+    match fx.kind {
+        "blur" => {
+            fx.check_args(2)?
+            .Blur(fx.edge(1)?)
+        }
+        "invert" => {
+            fx.check_args(0)?
+            .Fixed(bloodshot.gpu.LayerEffect.invert())
+        }
+        "chroma_key" => {
+            fx.check_args(8)?
+            .ChromaKey(fx.uint_arg(7, 1)? == 1)
+        }
+        "luma_key" => {
+            fx.check_args(5)?
+            .LumaKey(fx.uint_arg(4, 1)? == 1)
+        }
+        "hsl_secondary" => {
+            fx.check_args(14)?
+            let lo: [f32; 12] = [-3600.0, 0.0, 0.0, 0.0, 0.0, 0.0, -24.0, -24.0, 0.0, -3600.0, 0.0, -8.0]
+            let hi: [f32; 12] = [3600.0, 180.0, 180.0, 1.0, 1.0, 1.0, 24.0, 24.0, 8.0, 3600.0, 4.0, 8.0]
+            for i in 0..12 {
+                if fx.args[i] < lo[i] || fx.args[i] > hi[i] {
+                    fail err(ErrorKind.Cli, "hsl_secondary: invalid args[$i]")
+                }
+            }
+            let _ = fx.uint_arg(12, 1)?
+            let _ = fx.uint_arg(13, 1)?
+            .HslSecondary
+        }
+        "grade" => {
+            fx.check_args(15)?
+            .Grade
+        }
+        "lut" => {
+            let (slot, srgb) = fx.lut_args()?
+            .Lut { slot, srgb }
+        }
+        "film_grain" => {
+            fx.check_args(10)?
+            let high: [f32; 8] = [1.0, 0.08, 0.08, 4.0, 1.0, 1.0, 1.0, 1.0]
+            for i in 0..8 {
+                if fx.args[i] < 0.0 || fx.args[i] > high[i] || (i == 3 && fx.args[i] < 0.6) {
+                    fail err(ErrorKind.Cli, "film_grain: invalid args[$i]")
+                }
+            }
+            let lo = fx.uint_arg(8, 65535)?
+            let hi = fx.uint_arg(9, 65535)?
+            .FilmGrain { seed: lo | (hi << 16) }
+        }
+        "fractal_noise" => {
+            fx.check_args(7)?
+            .FractalNoise(fx.noise_field()?)
+        }
+        "turbulent_displace" => {
+            fx.check_args(9)?
+            .TurbulentDisplace { field: fx.noise_field()?, edge: fx.edge(8)? }
+        }
+        "corner_pin" => {
+            fx.check_args(12)?
+            let a = fx.args.view_of()
+            let src = ui.Rect.new(a[0], a[1], a[2], a[3])
+            let pin = bloodshot.gpu.LayerEffect.corner_pin(src, [
+                ui.canvas.Pt.new(a[4], a[5]), ui.canvas.Pt.new(a[6], a[7]),
+                ui.canvas.Pt.new(a[8], a[9]), ui.canvas.Pt.new(a[10], a[11]),
+            ])
+            // A singular pin is encoded as an empty crop by the GPU constructor.
+            if pin.words[12] <= pin.words[10] || pin.words[13] <= pin.words[11] {
+                fail err(ErrorKind.Cli, "corner_pin: expected a positive source and a convex quad")
+            }
+            .Fixed(pin)
+        }
+        "matte_cleanup" => {
+            fx.check_args(3)?
+            .MatteCleanup
+        }
+        "light_wrap" => {
+            fx.check_args(6)?
+            if fx.args[0] < 0.0 || fx.args[0] > 1.0 || fx.args[1] < 0.0 || fx.args[1] > 64.0
+                || fx.args[2] < 0.0 || fx.args[2] > 64.0 || fx.args[3] < -1.0 || fx.args[3] > 1.0 {
+                fail err(ErrorKind.Cli, "light_wrap: invalid strength, radius, edge width or bias")
+            }
+            let _ = fx.uint_arg(4, 1)?
+            let _ = fx.uint_arg(5, 1)?
+            .LightWrap
+        }
+        "glow" => {
+            fx.check_args(10)?
+            .Glow
+        }
+        "mask" => {
+            fx.check_args(12)?
+            let shape: bloodshot.gpu.MaskShape = if fx.uint_arg(0, 1)? == 1 { .RoundedBox } else { .Ellipse }
+            .Mask { shape, invert: fx.uint_arg(10, 1)? == 1 }
+        }
+        "directional_blur" => {
+            fx.check_args(4)?
+            .DirectionalBlur(fx.edge(3)?)
+        }
+        "frame" => {
+            fx.check_args(14)?
+            let a = fx.args.view_of()
+            let rect = ui.Rect.new(a[0], a[1], a[2], a[3])
+            if rect.x.abs() > 65536.0 || rect.y.abs() > 65536.0 || rect.w > 65536.0 || rect.h > 65536.0
+                || rect.right() <= rect.x || rect.bottom() <= rect.y {
+                fail err(ErrorKind.Cli, "frame.rect: expected a positive rectangle with components within ±65536 px")
+            }
+            .Frame { rect, border: ui.Color { r: a[6], g: a[7], b: a[8], a: a[9] } }
+        }
+        "drop_shadow" => {
+            fx.check_args(10)?
+            .DropShadow { only: fx.uint_arg(9, 1)? == 1 }
+        }
+        _ => fail err(ErrorKind.Cli, "unknown project effect '${fx.kind}'")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn project_noise(field: bloodshot.gpu.NoiseField, a: [f32]) -> bloodshot.gpu.NoiseField {
+    bloodshot.gpu.NoiseField { scale_x_px: a[0], scale_y_px: a[1], evolution: a[2], ..field }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_project_effect(op: ProjectEffectOp, a: [f32], amount: f32) -> bloodshot.gpu.LayerEffect {
+    let fx = match op {
+        .Fixed { value } => value
+        .Blur { edge } => bloodshot.gpu.LayerEffect.gaussian_blur(a[0], edge)
+        .ChromaKey { matte } => bloodshot.gpu.LayerEffect.chroma_key(bloodshot.gpu.ChromaKey {
+            screen: ui.Color { r: a[0], g: a[1], b: a[2], a: 1.0 }
+            tolerance: a[3], feather: a[4], spill: a[5], strength: a[6], matte
+        })
+        .LumaKey { matte } => bloodshot.gpu.LayerEffect.luma_key(bloodshot.gpu.LumaKey {
+            level: a[0], tolerance: a[1], feather: a[2], strength: a[3], matte
+        })
+        .Lut { slot, srgb } => bloodshot.gpu.LayerEffect.lut(slot, a[1], srgb)
+        .HslSecondary => bloodshot.gpu.LayerEffect.hsl_secondary(bloodshot.gpu.HslSecondary {
+            center_deg: a[0], radius_deg: a[1], feather_deg: a[2]
+            sat_min: a[3], sat_max: a[4], sat_feather: a[5]
+            ev_min: a[6], ev_max: a[7], ev_feather: a[8]
+            hue_deg: a[9], saturation: a[10], stops: a[11], invert: a[12] == 1.0, matte: a[13] == 1.0
+        })
+        .Grade => bloodshot.gpu.LayerEffect.grade(bloodshot.gpu.LayerGrade {
+            stops: a[0], kelvin: a[1], tint: a[2]
+            wheels: bloodshot.color.LiftGammaGain {
+                lift: bloodshot.color.Rgb.new(a[3], a[4], a[5])
+                gamma: bloodshot.color.Rgb.new(a[6], a[7], a[8])
+                gain: bloodshot.color.Rgb.new(a[9], a[10], a[11])
+            }
+            contrast: a[12], pivot: a[13], saturation: a[14]
+        })
+        .FilmGrain { seed } => bloodshot.gpu.LayerEffect.film_grain(bloodshot.gpu.FilmGrain {
+            amount: a[0], luma: a[1], chroma: a[2], size_px: a[3], coarse: a[4]
+            shadows: a[5], highlights: a[6], response: a[7], seed
+        }, 0)
+        .FractalNoise { field } => bloodshot.gpu.LayerEffect.fractal_noise(project_noise(field, a), a[6])
+        .TurbulentDisplace { field, edge } => bloodshot.gpu.LayerEffect.turbulent_displace(project_noise(field, a), a[6], a[7], edge)
+        .MatteCleanup => bloodshot.gpu.LayerEffect.matte_cleanup(bloodshot.gpu.MatteCleanup {
+            choke_px: a[0], feather_px: a[1], edge_protection: a[2]
+        })
+        .LightWrap => bloodshot.gpu.LayerEffect.light_wrap(bloodshot.gpu.LightWrap {
+            strength: a[0], radius_px: a[1], edge_width_px: a[2], bias: a[3]
+            only_lighten: a[4] == 1.0, matte: a[5] == 1.0
+        })
+        .Glow => bloodshot.gpu.LayerEffect.glow(bloodshot.gpu.Glow {
+            threshold: a[0], knee: a[1]
+            tint: ui.Color { r: a[2], g: a[3], b: a[4], a: a[5] }
+            radius_px: a[6], decay: a[7], intensity: a[8], alpha_falloff: a[9]
+        })
+        .Mask { shape, invert } => bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+            shape, center_x_px: a[1], center_y_px: a[2], half_width_px: a[3], half_height_px: a[4]
+            angle_deg: a[5], corner_radius_px: a[6], expansion_px: a[7], feather_px: a[8]
+            // Only an omitted override follows feather. An explicit zero stays sharp.
+            outer_feather_px: if a[9] == -1.0 { .None } else { .Some(a[9]) }
+            invert, opacity: a[11]
+        })
+        .DirectionalBlur { edge } => bloodshot.gpu.LayerEffect.directional_blur(bloodshot.gpu.DirectionalBlur {
+            length_px: a[0], angle_deg: a[1], bias: a[2], edge
+        })
+        .Frame { rect, border } => bloodshot.gpu.LayerEffect.frame(bloodshot.gpu.LayerFrame {
+            rect_px: rect, radius_px: a[4], border_width_px: a[5], border
+            shadow_alpha: a[10], shadow_dx_px: a[11], shadow_dy_px: a[12], shadow_softness_px: a[13]
+        })
+        .DropShadow { only } => bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: a[0], spread_px: a[1], dx_px: a[2], dy_px: a[3]
+            tint: ui.Color { r: a[4], g: a[5], b: a[6], a: a[7] * a[8] }, shadow_only: only
+        })
+    }
+    bloodshot.gpu.LayerEffect { mix: amount, ..fx }
+}
+
+pub fn project_effect(fx: ProjectEffect) -> bloodshot.gpu.LayerEffect fails { Error } {
+    if fx.curves.len() != 0 {
+        fail err(ErrorKind.Timeline, "${fx.kind}: use compile_project_effect for animated controls")
+    }
+    let op = fx.op()?
+    build_project_effect(op, fx.args.view_of(), 1.0)
+}
+
+/// Constructor argument index and inclusive bounds. Discrete, vector, geometric and
+/// coupled controls (glow threshold/knee) cannot be addressed by a scalar curve.
+priv fn effect_control(path: str) -> (u64, f64, f64) fails { Error } {
+    match path {
+        "blur.radius" => (0, 0.0, 250.0)
+        "chroma_key.tolerance" => (3, 0.0, 1.0)
+        "chroma_key.feather" => (4, 0.0, 1.0)
+        "chroma_key.spill" => (5, 0.0, 1.0)
+        "chroma_key.strength" => (6, 0.0, 1.0)
+        "luma_key.level" => (0, 0.0, 1.0)
+        "luma_key.tolerance" => (1, 0.0, 1.0)
+        "luma_key.feather" => (2, 0.0, 1.0)
+        "luma_key.strength" => (3, 0.0, 1.0)
+        "lut.strength" => (1, 0.0, 1.0)
+        "hsl_secondary.center" => (0, -3600.0, 3600.0)
+        "hsl_secondary.radius" => (1, 0.0, 180.0)
+        "hsl_secondary.feather" => (2, 0.0, 180.0)
+        "hsl_secondary.sat_min" => (3, 0.0, 1.0)
+        "hsl_secondary.sat_max" => (4, 0.0, 1.0)
+        "hsl_secondary.sat_feather" => (5, 0.0, 1.0)
+        "hsl_secondary.ev_min" => (6, -24.0, 24.0)
+        "hsl_secondary.ev_max" => (7, -24.0, 24.0)
+        "hsl_secondary.ev_feather" => (8, 0.0, 8.0)
+        "hsl_secondary.hue" => (9, -3600.0, 3600.0)
+        "hsl_secondary.saturation" => (10, 0.0, 4.0)
+        "hsl_secondary.stops" => (11, -8.0, 8.0)
+        "hsl_secondary.invert" => (12, 0.0, 1.0)
+        "hsl_secondary.matte" => (13, 0.0, 1.0)
+        "hsl_secondary.mix" => (EFFECT_MIX, 0.0, 1.0)
+        "grade.mix" => (EFFECT_MIX, 0.0, 1.0)
+        "glow.mix" => (EFFECT_MIX, 0.0, 1.0)
+        "grade.stops" => (0, -16.0, 16.0)
+        "grade.kelvin" => (1, 1667.0, 25000.0)
+        "grade.tint" => (2, -1.0, 1.0)
+        "grade.contrast" => (12, 0.0, 4.0)
+        "grade.pivot" => (13, 0.0, 4.0)
+        "grade.saturation" => (14, 0.0, 4.0)
+        "fractal_noise.scale_x" | "turbulent_displace.scale_x" => (0, 1.0, 65536.0)
+        "fractal_noise.scale_y" | "turbulent_displace.scale_y" => (1, 1.0, 65536.0)
+        "fractal_noise.evolution" | "turbulent_displace.evolution" => (2, -65536.0, 65536.0)
+        "film_grain.amount" => (0, 0.0, 1.0)
+        "film_grain.luma" => (1, 0.0, 0.08)
+        "film_grain.chroma" => (2, 0.0, 0.08)
+        "film_grain.size" => (3, 0.6, 4.0)
+        "film_grain.coarse" => (4, 0.0, 1.0)
+        "film_grain.shadows" => (5, 0.0, 1.0)
+        "film_grain.highlights" => (6, 0.0, 1.0)
+        "film_grain.response" => (7, 0.0, 1.0)
+        "fractal_noise.amount" => (6, 0.0, 1.0)
+        "turbulent_displace.dx" => (6, -8192.0, 8192.0)
+        "turbulent_displace.dy" => (7, -8192.0, 8192.0)
+        "matte_cleanup.choke" => (0, -12.0, 12.0)
+        "matte_cleanup.feather" => (1, 0.0, 8.0)
+        "matte_cleanup.edge_protection" => (2, 0.0, 1.0)
+        "light_wrap.strength" => (0, 0.0, 1.0)
+        "light_wrap.radius" => (1, 0.0, 64.0)
+        "light_wrap.edge_width" => (2, 0.0, 64.0)
+        "light_wrap.bias" => (3, -1.0, 1.0)
+        "light_wrap.only_lighten" => (4, 0.0, 1.0)
+        "light_wrap.matte" => (5, 0.0, 1.0)
+        "glow.radius" => (6, 0.0, 512.0)
+        "glow.decay" => (7, 0.0, 1.0)
+        "glow.intensity" => (8, 0.0, 16.0)
+        "glow.alpha_falloff" => (9, 0.5, 2.0)
+        "mask.center_x" => (1, -65536.0, 65536.0)
+        "mask.center_y" => (2, -65536.0, 65536.0)
+        "mask.half_width" => (3, 0.0, 65536.0)
+        "mask.half_height" => (4, 0.0, 65536.0)
+        "mask.angle" => (5, -360000.0, 360000.0)
+        "mask.radius" => (6, 0.0, 65536.0)
+        "mask.expansion" => (7, -65536.0, 65536.0)
+        "mask.feather" => (8, 0.0, 65536.0)
+        "mask.outer_feather" => (9, 0.0, 65536.0)
+        "mask.opacity" => (11, 0.0, 1.0)
+        "directional_blur.length" => (0, 0.0, 160.0)
+        "directional_blur.angle" => (1, -360000.0, 360000.0)
+        "directional_blur.bias" => (2, -1.0, 1.0)
+        "frame.radius" => (4, 0.0, 65536.0)
+        "frame.border_width" => (5, 0.0, 65536.0)
+        "frame.shadow_alpha" => (10, 0.0, 1.0)
+        "frame.shadow_dx" => (11, -65536.0, 65536.0)
+        "frame.shadow_dy" => (12, -65536.0, 65536.0)
+        "frame.shadow_softness" => (13, 0.0, 512.0)
+        "drop_shadow.radius" => (0, 0.0, 250.0)
+        "drop_shadow.spread" => (1, 0.0, 12.0)
+        "drop_shadow.dx" => (2, -65536.0, 65536.0)
+        "drop_shadow.dy" => (3, -65536.0, 65536.0)
+        "drop_shadow.opacity" => (8, 0.0, 1.0)
+        _ => fail err(ErrorKind.Timeline, "$path: expected an animatable effect control")
+    }
+}
+
+/// Keep clip-local keys outside trims. Single keys fold into the constant arguments;
+/// an effect with no remaining tracks is built just once.
+pub fn compile_project_effect(fx: ProjectEffect) -> CompiledProjectEffect fails { Error } {
+    let op = fx.op()?
+    let args: [f32; 16] = [0.0; 16]
+    args[EFFECT_MIX] = 1.0
+    for i in 0..fx.args.len() { args[i] = fx.args[i] }
+    let tracks: Vec<ProjectEffectTrack> = []
+    for i in 0..fx.curves.len() {
+        let path = "${fx.kind}.${fx.curves[i].name}"
+        let (arg, low, high) = effect_control(path)?
+        for j in 0..i {
+            if fx.curves[j].name == fx.curves[i].name {
+                fail err(ErrorKind.Timeline, "$path: duplicate effect curve")
+            }
+        }
+        let count = fx.curves[i].keys.len()
+        if count == 0 || count > 65_536 {
+            fail err(ErrorKind.Timeline, "$path: expected 1..65536 keys")
+        }
+        let keys: Vec<ProjectKnot> = Vec.with_capacity(if count > 1 { count } else { 0u64 })
+        for j in 0..count {
+            let at = fx.curves[i].keys[j].at
+            let value = fx.curves[i].keys[j].value
+            if at < -9_007_199_254_740_991 || at > 9_007_199_254_740_991 {
+                fail err(ErrorKind.Timeline, "$path[$j].at: expected a safe signed frame")
+            }
+            if j > 0 && at <= fx.curves[i].keys[j - 1].at {
+                fail err(ErrorKind.Timeline, "$path[$j].at: frames must increase")
+            }
+            if !(low <= value && value <= high) {
+                fail err(ErrorKind.Timeline, "$path[$j].value: outside $low..$high")
+            }
+            let flag = (fx.kind == "light_wrap" && arg >= 4) ||
+                       (fx.kind == "hsl_secondary" && (arg == 12 || arg == 13))
+            if flag && ((value != 0.0 && value != 1.0) || fx.curves[i].keys[j].ease != "hold") {
+                fail err(ErrorKind.Timeline, "$path[$j]: expected a boolean hold key")
+            }
+            let outgoing = try { project_outgoing(fx.curves[i].keys[j], fx.curves[i].name, j)? } catch {
+                Error { kind, detail } => fail err(kind, std.text.replace(detail, "transform.", "${fx.kind}."))
+            }
+            if count == 1 {
+                args[arg] = value.to_f32()
+            } else {
+                keys.push(ProjectKnot { frame: at.to_f64(), value, outgoing })
+            }
+        }
+        if count > 1 { tracks.push(ProjectEffectTrack { arg, keys }) }
+    }
+    if tracks.len() == 0 { op = .Fixed(build_project_effect(op, args, args[EFFECT_MIX])) }
+    CompiledProjectEffect { op, args, tracks }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CompiledProjectEffect.sample(fx: CompiledProjectEffect, local_frame: f64) -> bloodshot.gpu.LayerEffect {
+    if fx.op is .Fixed(value) { return value }
+    let args = fx.args
+    for track in fx.tracks { args[track.arg] = sample_project_keys(track.keys.view_of(), local_frame) }
+    build_project_effect(fx.op, args, args[EFFECT_MIX])
+}
+
+/// Curves follow the local shutter phase. Grain changes only on the integer
+/// output clock, even for a fixed stack, a held source or a nonzero render start.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn CompiledProjectEffect.at_output(fx: CompiledProjectEffect, local_frame: f64, frame: u64) -> bloodshot.gpu.LayerEffect {
+    let value = fx.sample(local_frame)
+    value.grain_frame(frame)
+    value
+}
+
+test "project effect: effect_control maps representative controls and rejects unknown or out-of-range curves" {
+    let names: [str; 22] = [
+        "blur.radius", "chroma_key.tolerance", "chroma_key.strength", "luma_key.level",
+        "lut.strength", "hsl_secondary.center", "hsl_secondary.ev_min", "hsl_secondary.invert",
+        "hsl_secondary.mix", "grade.mix", "glow.mix", "grade.kelvin",
+        "fractal_noise.scale_x", "turbulent_displace.scale_x", "fractal_noise.evolution",
+        "turbulent_displace.evolution", "film_grain.luma", "film_grain.size",
+        "matte_cleanup.choke", "light_wrap.radius", "glow.alpha_falloff", "drop_shadow.opacity",
+    ]
+    let args: [u64; 22] = [
+        0, 3, 6, 0,
+        1, 0, 6, 12,
+        EFFECT_MIX, EFFECT_MIX, EFFECT_MIX, 1,
+        0, 0, 2,
+        2, 1, 3,
+        0, 1, 9, 8,
+    ]
+    let lows: [f64; 22] = [
+        0.0, 0.0, 0.0, 0.0,
+        0.0, -3600.0, -24.0, 0.0,
+        0.0, 0.0, 0.0, 1667.0,
+        1.0, 1.0, -65536.0,
+        -65536.0, 0.0, 0.6,
+        -12.0, 0.0, 0.5, 0.0,
+    ]
+    let highs: [f64; 22] = [
+        250.0, 1.0, 1.0, 1.0,
+        1.0, 3600.0, 24.0, 1.0,
+        1.0, 1.0, 1.0, 25000.0,
+        65536.0, 65536.0, 65536.0,
+        65536.0, 0.08, 4.0,
+        12.0, 64.0, 2.0, 1.0,
+    ]
+    for i in 0..22 {
+        let (arg, lo, hi) = effect_control(names[i])?
+        assert arg == args[i] && lo == lows[i] && hi == highs[i]
+    }
+    let (ma, mlo, mhi) = effect_control("mask.angle")?
+    assert ma == 5 && mlo == -360000.0 && mhi == 360000.0
+    let (da, dlo, dhi) = effect_control("directional_blur.length")?
+    assert da == 0 && dlo == 0.0 && dhi == 160.0
+    let (fa, flo, fhi) = effect_control("frame.border_width")?
+    assert fa == 5 && flo == 0.0 && fhi == 65536.0
+
+    for bad in ["", "blur", "blur.edge", "blur.mix", "glow.threshold", "glow.knee",
+                "lut.slot", "invert.mix", "film_grain.seed", "mask.invert", "unknown.radius"] {
+        assert try { let _ = effect_control(bad)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Timeline && detail.contains("animatable effect control")
+        }
+    }
+
+    // Out-of-range, NaN, unknown, empty and non-hold boolean curves fail compilation.
+    let bad_vals: [f64; 3] = [-0.01, 250.01, std.f64.NAN]
+    for v in bad_vals {
+        let fx = ProjectEffect {
+            kind: "blur", args: [0.0f32, 0.0]
+            curves: [ProjectCurve { name: "radius", keys: [ProjectTransformKey { at: 0, value: v, ease: "linear" }] }]
+        }
+        assert try { let _ = compile_project_effect(fx)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Timeline && detail.contains("outside")
+        }
+    }
+    let bad_flag = ProjectEffect {
+        kind: "light_wrap", args: [0.5f32, 4.0, 2.0, 0.0, 0.0, 0.0]
+        curves: [ProjectCurve { name: "only_lighten", keys: [ProjectTransformKey { at: 0, value: 1.0, ease: "linear" }] }]
+    }
+    assert try { let _ = compile_project_effect(bad_flag)?; false } catch {
+        Error { kind, detail } => kind == ErrorKind.Timeline && detail.contains("boolean hold")
+    }
+    let empty_curve = ProjectEffect {
+        kind: "blur", args: [0.0f32, 0.0]
+        curves: [ProjectCurve { name: "radius", keys: [] }]
+    }
+    assert try { let _ = compile_project_effect(empty_curve)?; false } catch {
+        Error { kind, detail } => kind == ErrorKind.Timeline && detail.contains("1..65536")
+    }
+
+    // Inclusive endpoints compile and sample cleanly through the unified sampler.
+    let ok = compile_project_effect(ProjectEffect {
+        kind: "blur", args: [1.0f32, 0.0]
+        curves: [ProjectCurve { name: "radius", keys: [
+            ProjectTransformKey { at: 0, value: 0.0, ease: "linear" }
+            ProjectTransformKey { at: 4, value: 250.0, ease: "linear" }
+        ] }]
+    })?
+    let mid = ok.sample(2.0)
+    let want = bloodshot.gpu.LayerEffect.gaussian_blur(125.0, bloodshot.gpu.BlurEdge.Clamp)
+    for j in 0..16 { assert mid.words[j] == want.words[j] }
+}

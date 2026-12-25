@@ -1,0 +1,641 @@
+/// Reduced-resolution occlusion fitting for `project occlude`.
+///
+/// Computes sample evidence, three separable blur
+/// passes, nine linear-luma and spatial candidates, scoring, and candidate choice.
+namespace bloodshot
+
+priv const PROJ_OCF_MIN_KEEP: f64 = 0.72
+priv const PROJ_OCF_PERCENTILES: [i64; 5] = [10, 25, 50, 75, 90]
+
+priv struct ProjOccSample {
+    width: i64
+    alpha: Vec<u8>
+    luma: Vec<u8>
+    indices: Vec<u32>
+    seed: [i64; 5]
+    background: [i64; 5]
+    inner: Vec<u32>
+    support: Vec<u8>
+    bounds: [i64; 4]
+}
+
+@derive(Copy)
+priv struct ProjOccMeasure {
+    loss: f64
+    edges: i64
+    supported: i64
+    isolated: i64
+}
+
+priv fn proj_ocf_i64_cmp(a: i64, b: i64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn proj_ocf_median(mut vals: Vec<i64>) -> i64 {
+    vals.sort_by(|a: i64, b: i64| -> Ordering { proj_ocf_i64_cmp(a, b) })
+    let n = vals.len()
+    if n == 0u64 { return 0 }
+    if (n % 2u64) == 1u64 { return vals[n / 2u64] }
+    let a = vals[n / 2u64 - 1u64]
+    let b = vals[n / 2u64]
+    (a + b) / 2i64
+}
+
+priv fn proj_ocf_quantiles(counts: [u64; 256], total: i64) -> [i64; 5] {
+    let out: [i64; 5] = [0, 0, 0, 0, 0]
+    for pi in 0..5u64 {
+        let idx = (total * PROJ_OCF_PERCENTILES[pi] - 1i64) / 100i64
+        let cum: i64 = 0
+        let chosen: i64 = 0
+        let found = false
+        for v in 0..256u64 {
+            cum += counts[v].to_i64()
+            if !found && cum > idx {
+                chosen = v.to_i64()
+                found = true
+            }
+        }
+        out[pi] = chosen
+    }
+    out
+}
+
+priv fn proj_ocf_sample_new(luma: Vec<u8>, alpha: Vec<u8>, width: i64, seed_region: [u32], mut report: PJson)
+    -> ProjOccSample fails { ProjError } {
+    let indices: Vec<u32> = []
+    let min_x: i64 = 0
+    let max_x: i64 = 0
+    let have = false
+    let w_u = width.to_u64()
+    for i in 0..alpha.len() {
+        if alpha[i] >= 236u8 {
+            indices.push(i.to_u32())
+            let x = (i % w_u).to_i64()
+            if !have {
+                min_x = x
+                max_x = x
+                have = true
+            } else {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+            }
+        }
+    }
+    if indices.len() < 180u64 {
+        fail proj_occ_reject(mut report, "target", "too little opaque lettering at a sampled frame")
+    }
+    let height = (alpha.len() / w_u).to_i64()
+    let first_idx = indices[0].to_u64()
+    let last_idx = indices[indices.len() - 1u64].to_u64()
+    let bounds: [i64; 4] = [
+        min_x,
+        (first_idx / w_u).to_i64(),
+        max_x + 1i64,
+        (last_idx / w_u).to_i64() + 1i64,
+    ]
+    let m0 = bounds[0]
+    let m1 = bounds[1]
+    let m2 = width - bounds[2]
+    let m3 = height - bounds[3]
+    let marg = if m0 < m1 { m0 } else { m1 }
+    let marg2 = if m2 < m3 { m2 } else { m3 }
+    let smallest = if marg < marg2 { marg } else { marg2 }
+    if smallest < 3i64 {
+        fail proj_occ_reject(mut report, "target", "keep the title inside the canvas at every sample")
+    }
+    let scounts: [u64; 256] = [0; 256]
+    for i in 0..seed_region.len() {
+        let v = luma[seed_region[i].to_u64()].to_u64()
+        scounts[v] += 1u64
+    }
+    let seed = proj_ocf_quantiles(scounts, seed_region.len().to_i64())
+    let bcounts: [u64; 256] = [0; 256]
+    for i in 0..indices.len() {
+        let v = luma[indices[i].to_u64()].to_u64()
+        bcounts[v] += 1u64
+    }
+    let background = proj_ocf_quantiles(bcounts, indices.len().to_i64())
+    let inner: Vec<u32> = []
+    let support = Vec.filled<u8>(alpha.len(), 0u8)
+    for k in 0..indices.len() {
+        let idx = indices[k].to_u64()
+        let n01 = idx - 1u64
+        let n10 = idx - w_u - 1u64
+        let n11 = idx - w_u
+        let n12 = idx - w_u + 1u64
+        let n21 = idx + w_u - 1u64
+        let n22 = idx + w_u
+        let n23 = idx + w_u + 1u64
+        let nine = alpha[n01] >= 236u8 && alpha[idx] >= 236u8 && alpha[idx + 1u64] >= 236u8
+            && alpha[n10] >= 236u8 && alpha[n11] >= 236u8 && alpha[n12] >= 236u8
+            && alpha[n21] >= 236u8 && alpha[n22] >= 236u8 && alpha[n23] >= 236u8
+        if nine {
+            inner.push(indices[k])
+            let patch: [u8; 9] = [
+                luma[n01], luma[idx], luma[idx + 1u64],
+                luma[n10], luma[n11], luma[n12],
+                luma[n21], luma[n22], luma[n23],
+            ]
+            let mn = patch[0]
+            let mx = patch[0]
+            for j in 0..9u64 {
+                if patch[j] < mn { mn = patch[j] }
+                if patch[j] > mx { mx = patch[j] }
+            }
+            if mx - mn >= 12u8 { support[idx] = 1u8 }
+        }
+    }
+    ProjOccSample {
+        width: width,
+        alpha: alpha.clone(),
+        luma: luma.clone(),
+        indices: indices,
+        seed: seed,
+        background: background,
+        inner: inner,
+        support: support,
+        bounds: bounds,
+    }
+}
+
+priv fn proj_ocf_blur(luma: [u8], width: i64, bounds: [i64; 4], radius: f64) -> (Vec<u8>, i64) {
+    let x0 = bounds[0]
+    let y0 = bounds[1]
+    let x1 = bounds[2]
+    let y1 = bounds[3]
+    let stride = x1 - x0 + 6i64
+    let start = (y0 - 3i64) * width + x0 - 3i64
+    let stop = (y1 + 3i64) * width + x0 - 3i64
+    let pixels = Vec.with_capacity<u8>((stop - start).to_u64())
+    let row = start
+    while row < stop {
+        let off = row.to_u64()
+        for k in 0..stride.to_u64() { pixels.push(luma[off + k]) }
+        row += width
+    }
+    let delta: Vec<i64> = Vec.with_capacity<i64>(1021u64)
+    for i in 0..1021u64 {
+        let val = (i.to_i64() - 510i64).to_f64() * radius * radius / 6.0
+        delta.push(proj_round_even_f64(val).to_i64())
+    }
+    let steps: [i64; 2] = [1i64, stride]
+    for si in 0..2u64 {
+        let step = steps[si].to_u64()
+        for _ in 0..3u64 {
+            let n = pixels.len()
+            let mid_len = n - 2u64 * step
+            let next = Vec.with_capacity<u8>(n)
+            for j in 0..step { next.push(pixels[j]) }
+            for j in 0..mid_len {
+                let a = pixels[j].to_i64()
+                let b = pixels[j + step].to_i64()
+                let c = pixels[j + 2u64 * step].to_i64()
+                let li = 510i64 + a + c - 2i64 * b
+                let val = b + delta[li.to_u64()]
+                let clamped = if val < 0i64 { 0u8 } else if val > 255i64 { 255u8 } else { val.to_u8() }
+                next.push(clamped)
+            }
+            let tail = n - step
+            for j in tail..n { next.push(pixels[j]) }
+            pixels = next
+        }
+    }
+    (pixels, stride)
+}
+
+priv fn proj_ocf_prepare_values(luma: [u8], width: i64, bounds: [i64; 4],
+    indices: [u32], axis: i64, radius: f64) -> (Vec<u8>, Vec<u32>) {
+    let (pixels, stride) = proj_ocf_blur(luma, width, bounds, radius)
+    let values = Vec.with_capacity<u8>(indices.len())
+    let positions = Vec.with_capacity<u32>(indices.len())
+    let w_u = width.to_u64()
+    for k in 0..indices.len() {
+        let idx = indices[k].to_u64()
+        let row = idx / w_u
+        let col = idx % w_u
+        let rr = row.to_i64() - bounds[1] + 3i64
+        let cc = col.to_i64() - bounds[0] + 3i64
+        let off = rr.to_u64() * stride.to_u64() + cc.to_u64()
+        values.push(pixels[off])
+        positions.push(if axis != 0i64 { row.to_u32() } else { col.to_u32() })
+    }
+    (values, positions)
+}
+
+priv fn proj_ocf_measure(width: i64, alpha: [u8], indices: [u32], inner: [u32],
+    support: [u8], loss: [u8], total: f64) -> ProjOccMeasure {
+    let cut = Vec.filled<u8>(support.len(), 0u8)
+    let loss_sum: u64 = 0
+    for k in 0..indices.len() {
+        let v = loss[k]
+        loss_sum += v.to_u64()
+        if v >= 128u8 { cut[indices[k].to_u64()] = 1u8 }
+    }
+    let edges: i64 = 0
+    let supported: i64 = 0
+    let isolated: i64 = 0
+    for k in 0..inner.len() {
+        let i = inner[k].to_i64()
+        let a = i - width
+        let b = i + width
+        let count = cut[(a - 1i64).to_u64()].to_i64() + cut[a.to_u64()].to_i64()
+            + cut[(a + 1i64).to_u64()].to_i64()
+            + cut[(i - 1i64).to_u64()].to_i64() + cut[i.to_u64()].to_i64()
+            + cut[(i + 1i64).to_u64()].to_i64()
+            + cut[(b - 1i64).to_u64()].to_i64() + cut[b.to_u64()].to_i64()
+            + cut[(b + 1i64).to_u64()].to_i64()
+        if count > 0i64 && count < 9i64 {
+            edges += 1i64
+            supported += support[i.to_u64()].to_i64()
+            let high = count >= 5i64
+            let center = cut[i.to_u64()] != 0u8
+            if high != center { isolated += 1i64 }
+        }
+    }
+    ProjOccMeasure {
+        loss: loss_sum.to_f64() / total,
+        edges: edges,
+        supported: supported,
+        isolated: isolated,
+    }
+}
+
+priv fn proj_ocf_rendered_loss(indices: [u32], orig: [u8], raw: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(indices.len())
+    for k in 0..indices.len() {
+        let idx = indices[k].to_u64()
+        let a = orig[idx]
+        let b = raw[idx * 4u64 + 3u64]
+        out.push(if a > b { a - b } else { 0u8 })
+    }
+    out
+}
+
+priv fn proj_ocf_score(measurements: [ProjOccMeasure]) -> PJson {
+    let n = measurements.len()
+    let max_loss = measurements[0].loss
+    let sum_loss: f64 = 0.0
+    let n_edges: i64 = 0
+    let sum_supported: i64 = 0
+    let sum_isolated: i64 = 0
+    let count_gt_012: i64 = 0
+    let count_ge_018: i64 = 0
+    for i in 0..n {
+        let m = measurements[i]
+        if m.loss > max_loss { max_loss = m.loss }
+        sum_loss += m.loss
+        n_edges += m.edges
+        sum_supported += m.supported
+        sum_isolated += m.isolated
+        if m.loss > 0.012 { count_gt_012 += 1i64 }
+        if m.loss >= 0.018 { count_ge_018 += 1i64 }
+    }
+    let nf = n.to_f64()
+    let mean_loss = sum_loss / nf
+    let d0 = if n_edges > 1i64 { n_edges } else { 1i64 }
+    let denom = d0.to_f64()
+    let aligned = sum_supported.to_f64() / denom
+    let noise = sum_isolated.to_f64() / denom
+    let failed: Vec<PJson> = []
+    if max_loss > 1.0 - PROJ_OCF_MIN_KEEP {
+        failed.push(PJson.Str("visibility"))
+    }
+    if mean_loss < 0.023 || max_loss < 0.05 || count_gt_012.to_f64() / nf < 0.55 {
+        failed.push(PJson.Str("insufficient_crossing"))
+    }
+    if n_edges < 80i64 || aligned < 0.60 {
+        failed.push(PJson.Str("edge_support"))
+    }
+    if noise >= 0.15 {
+        failed.push(PJson.Str("fragmentation"))
+    }
+    let frac_ge_018 = count_ge_018.to_f64() / nf
+    let score = aligned - 1.8 * noise - 1.6 * std.f64.abs(0.095 - mean_loss)
+        - 0.3 * max_loss + 0.18 * frac_ge_018
+    let kept: Vec<PJson> = Vec.with_capacity<PJson>(n)
+    for i in 0..n {
+        kept.push(PJson.Float(proj_flw_round_nd(1.0 - measurements[i].loss, 5u8)))
+    }
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "viable", PJson.Bool(failed.len() == 0u64))
+    pjson_obj_push(mut entries, "failed", PJson.Arr(move failed))
+    pjson_obj_push(mut entries, "score", PJson.Float(proj_flw_round_nd(score, 5u8)))
+    pjson_obj_push(mut entries, "kept", PJson.Arr(move kept))
+    pjson_obj_push(mut entries, "edges", PJson.Int(n_edges))
+    pjson_obj_push(mut entries, "supported", PJson.Float(proj_flw_round_nd(aligned, 5u8)))
+    pjson_obj_push(mut entries, "isolated", PJson.Float(proj_flw_round_nd(noise, 5u8)))
+    PJson.Obj(move entries)
+}
+
+priv fn proj_ocf_evaluate(samples: [ProjOccSample], losses: [Vec<u8>], has_letters: bool,
+    mut prot: ProjOclProtection, rendered: bool) -> PJson {
+    let measurements: Vec<ProjOccMeasure> = []
+    for si in 0..samples.len() {
+        let total = if rendered {
+            let sum: i64 = 0
+            for k in 0..samples[si].indices.len() {
+                let idx = samples[si].indices[k].to_u64()
+                sum += samples[si].alpha[idx].to_i64()
+            }
+            sum
+        } else {
+            255i64 * samples[si].indices.len().to_i64()
+        }
+        let m = proj_ocf_measure(samples[si].width, samples[si].alpha.view_of(),
+            samples[si].indices.view_of(), samples[si].inner.view_of(),
+            samples[si].support.view_of(), losses[si].view_of(), total.to_f64())
+        measurements.push(m)
+    }
+    let result = proj_ocf_score(measurements.view_of())
+    if has_letters {
+        return proj_ocl_check(mut prot, result, losses, rendered)
+    }
+    result
+}
+
+priv fn proj_ocf_smooth(value: f64) -> f64 {
+    let x0 = 0.5 + value
+    let x = if x0 < 0.0 { 0.0 } else if x0 > 1.0 { 1.0 } else { x0 }
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn proj_ocf_percentile(profile: [i64], fraction: f64) -> i64 {
+    let total: i64 = 0
+    for i in 0..profile.len() { total += profile[i] }
+    let remaining = total.to_f64() * fraction
+    for i in 0..profile.len() {
+        remaining -= profile[i].to_f64()
+        if remaining <= 0.0 { return i.to_i64() }
+    }
+    profile.len().to_i64() - 1i64
+}
+
+priv fn proj_ocf_clone_pjson_vec(items: [PJson]) -> Vec<PJson> {
+    let out = Vec.with_capacity<PJson>(items.len())
+    for i in 0..items.len() { out.push(pjson_clone(items[i])) }
+    out
+}
+
+priv struct ProjOcfFitSpec {
+    box: [i64; 4], scale: f64, doc_w: i64, doc_h: i64, sample_w: i64, sample_h: i64,
+}
+
+priv fn proj_ocf_fit(samples: [ProjOccSample], spec: ProjOcfFitSpec,
+    mut report: PJson, has_letters: bool, mut prot: ProjOclProtection) -> PJson fails { ProjError } {
+    let box = spec.box; let scale = spec.scale
+    let doc_w = spec.doc_w; let doc_h = spec.doc_h
+    let sample_w = spec.sample_w; let sample_h = spec.sample_h
+    let fg_vals: Vec<i64> = []
+    let bg_vals: Vec<i64> = []
+    let diff_vals: Vec<i64> = []
+    for i in 0..samples.len() {
+        fg_vals.push(samples[i].seed[2])
+        bg_vals.push(samples[i].background[2])
+        diff_vals.push(samples[i].seed[2] - samples[i].background[2])
+    }
+    let fg = proj_ocf_median(mut fg_vals)
+    let bg = proj_ocf_median(mut bg_vals)
+    let md = proj_ocf_median(mut diff_vals)
+    let sign = if md > 0i64 { 1i64 } else { -1i64 }
+    let side_vals: Vec<i64> = []
+    for i in 0..samples.len() {
+        side_vals.push(if sign > 0i64 { samples[i].seed[1] } else { samples[i].seed[3] })
+    }
+    let side_med = proj_ocf_median(mut side_vals)
+    let gap = sign * (side_med - bg)
+    let consistent_n: i64 = 0
+    for i in 0..samples.len() {
+        if sign * (samples[i].seed[2] - samples[i].background[2]) >= 7i64 { consistent_n += 1i64 }
+    }
+    let consistent = consistent_n.to_f64() / samples.len().to_f64()
+    report = pjson_with_field(report, "seed_median",
+        PJson.Float(proj_flw_round_nd(fg.to_f64() / 255.0, 5u8)))
+    report = pjson_with_field(report, "background_median",
+        PJson.Float(proj_flw_round_nd(bg.to_f64() / 255.0, 5u8)))
+    report = pjson_with_field(report, "clear_gap",
+        PJson.Float(proj_flw_round_nd(gap.to_f64() / 255.0, 5u8)))
+    report = pjson_with_field(report, "consistency",
+        PJson.Float(proj_flw_round_nd(consistent, 5u8)))
+    report = pjson_with_field(report, "polarity",
+        PJson.Str(if sign > 0i64 { "bright" } else { "dark" }))
+    let spread_vals: Vec<i64> = []
+    for i in 0..samples.len() { spread_vals.push(samples[i].seed[3] - samples[i].seed[1]) }
+    let spread = proj_ocf_median(mut spread_vals)
+    if consistent < 0.8 || gap < 10i64 || spread > gap {
+        fail proj_occ_reject(mut report, "seed", "seed overlaps the title background or changes polarity")
+    }
+    let bounds: [i64; 4] = [0, 0, 0, 0]
+    for c in 0..4u64 {
+        let vals: Vec<i64> = []
+        for i in 0..samples.len() { vals.push(samples[i].bounds[c]) }
+        bounds[c] = proj_ocf_median(mut vals)
+    }
+    let spans: [i64; 2] = [bounds[2] - bounds[0], bounds[3] - bounds[1]]
+    let off0 = (box[0] + box[2] - bounds[0] - bounds[2]).to_f64()
+        / (2.0 * spans[0].to_f64())
+    let off1 = (box[1] + box[3] - bounds[1] - bounds[3]).to_f64()
+        / (2.0 * spans[1].to_f64())
+    let axis = if std.f64.abs(off0) >= std.f64.abs(off1) { 0i64 } else { 1i64 }
+    let off_axis = if axis == 0i64 { off0 } else { off1 }
+    if std.f64.abs(off_axis) < 0.18 {
+        fail proj_occ_reject(mut report, "seed", "seed does not identify a side of the lettering")
+    }
+    let direction = if off_axis > 0.0 { 1i64 } else { -1i64 }
+    report = pjson_with_field(report, "axis",
+        PJson.Str(if axis == 0i64 { "x" } else { "y" }))
+    let side_name = if axis == 0i64 {
+        if direction > 0i64 { "right" } else { "left" }
+    } else {
+        if direction > 0i64 { "bottom" } else { "top" }
+    }
+    report = pjson_with_field(report, "side", PJson.Str(side_name))
+    let thickness = if spans[0] < spans[1] { spans[0] } else { spans[1] }
+    let r0 = thickness.to_f64() * 0.009
+    let r1 = if r0 < 1.6 { r0 } else { 1.6 }
+    let radius = if r1 > 0.56 { r1 } else { 0.56 }
+    let sr = proj_round_even_f64(thickness.to_f64() * 0.31).to_i64()
+    let soft = if sr > 2i64 { sr } else { 2i64 }
+    let g14 = gap.to_f64() * 0.14
+    let fmin = if g14 < 22.0 { g14 } else { 22.0 }
+    let feather = if fmin > 3.0 { fmin } else { 3.0 }
+
+    let values_s: Vec<Vec<u8>> = []
+    let positions_s: Vec<Vec<u32>> = []
+    for si in 0..samples.len() {
+        let (vals, pos) = proj_ocf_prepare_values(samples[si].luma.view_of(),
+            samples[si].width, samples[si].bounds, samples[si].indices.view_of(), axis, radius)
+        values_s.push(move vals)
+        positions_s.push(move pos)
+    }
+
+    let fractions: [f64; 3] = [0.23, 0.37, 0.51]
+    let portions: [f64; 3] = [0.32, 0.52, 0.72]
+    let candidates: Vec<PJson> = []
+    for fri in 0..3u64 {
+        let fraction = fractions[fri]
+        let threshold = bg.to_f64() + sign.to_f64() * fraction * gap.to_f64()
+        let lut = Vec.with_capacity<u8>(256u64)
+        for v in 0..256u64 {
+            let sv = sign.to_f64() * (v.to_f64() - threshold) / feather
+            let sm = proj_ocf_smooth(sv)
+            let q = proj_round_even_f64(255.0 * sm).to_i64()
+            lut.push(if q < 0i64 { 0u8 } else if q > 255i64 { 255u8 } else { q.to_u8() })
+        }
+        let masks: Vec<Vec<u8>> = []
+        for si in 0..samples.len() {
+            let vals = values_s[si].view_of()
+            let mask = Vec.with_capacity<u8>(vals.len())
+            for k in 0..vals.len() { mask.push(lut[vals[k].to_u64()]) }
+            masks.push(move mask)
+        }
+        let plen = if axis == 0i64 { sample_w } else { sample_h }
+        let profile = Vec.filled<i64>(plen.to_u64(), 0i64)
+        for si in 0..samples.len() {
+            let pos = positions_s[si].view_of()
+            let mask = masks[si].view_of()
+            for k in 0..pos.len() {
+                profile[pos[k].to_u64()] += mask[k].to_i64()
+            }
+        }
+        let total_prof: i64 = 0
+        for i in 0..profile.len() { total_prof += profile[i] }
+        if total_prof == 0i64 { continue }
+        for pi in 0..3u64 {
+            let portion = portions[pi]
+            let pfraction = if direction < 0i64 { portion } else { 1.0 - portion }
+            let limit0 = proj_ocf_percentile(profile.view_of(), pfraction)
+            let limit = if direction < 0i64 {
+                let bound = box[axis.to_u64() + 2u64] + soft
+                if bound > limit0 { bound } else { limit0 }
+            } else {
+                let bound = box[axis.to_u64()] - soft
+                if bound < limit0 { bound } else { limit0 }
+            }
+            let gate = Vec.with_capacity<f64>(profile.len())
+            for v in 0..profile.len() {
+                let sv = direction.to_f64() * ((v.to_f64() + 0.5) - limit.to_f64())
+                    / (2.0 * soft.to_f64())
+                gate.push(proj_ocf_smooth(sv))
+            }
+            let losses: Vec<Vec<u8>> = []
+            for si in 0..samples.len() {
+                let mask = masks[si].view_of()
+                let pos = positions_s[si].view_of()
+                let loss = Vec.with_capacity<u8>(mask.len())
+                for k in 0..mask.len() {
+                    let val = mask[k].to_f64() * gate[pos[k].to_u64()]
+                    let q = proj_round_even_f64(val).to_i64()
+                    loss.push(if q < 0i64 { 0u8 } else if q > 255i64 { 255u8 } else { q.to_u8() })
+                }
+                losses.push(move loss)
+            }
+            let eval_res = proj_ocf_evaluate(samples, losses.view_of(), has_letters, mut prot, false)
+            let entries = pjson_obj_entries(pjson_clone(eval_res))
+            pjson_obj_push(mut entries, "midpoint", PJson.Float(threshold / 255.0))
+            let lim_px = proj_round_even_f64(limit.to_f64() / scale).to_i64()
+            pjson_obj_push(mut entries, "limit_px", PJson.Int(lim_px))
+            candidates.push(PJson.Obj(move entries))
+        }
+    }
+    report = pjson_with_field(report, "candidates",
+        PJson.Arr(proj_ocf_clone_pjson_vec(candidates.view_of())))
+
+    let best_idx: Option<u64> = .None
+    for ci in 0..candidates.len() {
+        if !pjson_get_bool(candidates[ci], "viable", false) { continue }
+        let score = pjson_as_f64(pjson_get(candidates[ci], "score") ?? PJson.Float(0.0)) ?? 0.0
+        if best_idx is .Some(bi) {
+            let bs = pjson_as_f64(pjson_get(candidates[bi], "score") ?? PJson.Float(0.0)) ?? 0.0
+            if score > bs { best_idx = .Some(ci) }
+        } else {
+            best_idx = .Some(ci)
+        }
+    }
+    if best_idx is .None {
+        if has_letters && candidates.len() > 0u64 {
+            let elig: Vec<u64> = []
+            for ci in 0..candidates.len() {
+                let failed_items = pjson_arr_items(pjson_get(candidates[ci], "failed") ?? PJson.Arr([]))
+                let ok = for fi in 0..failed_items.len() {
+                    let fs = pjson_as_str(failed_items[fi]) ?? ""
+                    if fs != "cluster_visibility" && fs != "edge_visibility" { break false }
+                } else { true }
+                if ok { elig.push(ci) }
+            }
+            let pool: Vec<u64> = []
+            if elig.len() > 0u64 {
+                for i in 0..elig.len() { pool.push(elig[i]) }
+            } else {
+                for i in 0..candidates.len() { pool.push(i) }
+            }
+            let example_idx = pool[0]
+            let best_s = 0.0
+            for pi in 0..pool.len() {
+                let ci = pool[pi]
+                let score = pjson_as_f64(pjson_get(candidates[ci], "score") ?? PJson.Float(0.0)) ?? 0.0
+                if pi == 0u64 || score > best_s {
+                    example_idx = ci
+                    best_s = score
+                }
+            }
+            prot.info = pjson_with_field(pjson_clone(prot.info), "stage", PJson.Str("candidate"))
+            prot.info = pjson_with_field(pjson_clone(prot.info), "candidate", PJson.Int(example_idx.to_i64()))
+            let lx = pjson_get(candidates[example_idx], "letters") ?? PJson.Null
+            if lx is .Obj(lentries) {
+                for li in 0..lentries.len() {
+                    prot.info = pjson_with_field(pjson_clone(prot.info), lentries[li].key.clone(),
+                        pjson_clone(lentries[li].value))
+                }
+            }
+            report = pjson_with_field(report, "letters", pjson_clone(prot.info))
+            if elig.len() > 0u64 {
+                fail proj_occ_reject(mut report, "target",
+                    "no supported crossing preserves the cluster and outer-fifth floors")
+            }
+        }
+        fail proj_occ_reject(mut report, "seed",
+            "no supported crossing satisfies the visibility and edge floors")
+    }
+    let bi = best_idx ?? 0u64
+    report = pjson_with_field(report, "best", pjson_clone(candidates[bi]))
+    let bmid = pjson_as_f64(pjson_get(candidates[bi], "midpoint") ?? PJson.Float(0.0)) ?? 0.0
+    report = pjson_with_field(report, "midpoint", PJson.Float(proj_flw_round_nd(bmid, 6u8)))
+    let blim = pjson_get_i64(candidates[bi], "limit_px") ?? 0
+    report = pjson_with_field(report, "limit_px", PJson.Int(blim))
+    let level = if sign > 0i64 { 0i64 } else { 1i64 }
+    let tolerance = std.f64.abs(level.to_f64() - bmid) - feather / 510.0
+    if tolerance < 0.0 {
+        fail proj_occ_reject(mut report, "seed", "key too close to clipping")
+    }
+    let blur_r = proj_flw_round_nd(radius / scale, 3u8)
+    let tol_r = proj_flw_round_nd(tolerance, 6u8)
+    let feather_r = proj_flw_round_nd(feather / 255.0, 6u8)
+    let rect_f = proj_flw_round_nd(soft.to_f64() / scale, 2u8)
+    let rect_entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut rect_entries, "type", PJson.Str("mask"))
+    pjson_obj_push(mut rect_entries, "shape", PJson.Str("rounded_box"))
+    pjson_obj_push(mut rect_entries, "center_x", PJson.Float(doc_w.to_f64() / 2.0))
+    pjson_obj_push(mut rect_entries, "center_y", PJson.Float(doc_h.to_f64() / 2.0))
+    pjson_obj_push(mut rect_entries, "half_width", PJson.Int(doc_w))
+    pjson_obj_push(mut rect_entries, "half_height", PJson.Int(doc_h))
+    pjson_obj_push(mut rect_entries, "feather", PJson.Float(rect_f))
+    if axis == 0i64 {
+        pjson_obj_set(mut rect_entries, "center_x", PJson.Int(blim + direction * doc_w))
+    } else {
+        pjson_obj_set(mut rect_entries, "center_y", PJson.Int(blim + direction * doc_h))
+    }
+    let blur_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut blur_e, "type", PJson.Str("blur"))
+    pjson_obj_push(mut blur_e, "radius", PJson.Float(blur_r))
+    let key_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut key_e, "type", PJson.Str("luma_key"))
+    pjson_obj_push(mut key_e, "level", PJson.Int(level))
+    pjson_obj_push(mut key_e, "tolerance", PJson.Float(tol_r))
+    pjson_obj_push(mut key_e, "feather", PJson.Float(feather_r))
+    let effects: Vec<PJson> = [
+        PJson.Obj(move blur_e),
+        PJson.Obj(move key_e),
+        PJson.Obj(move rect_entries),
+    ]
+    PJson.Arr(move effects)
+}

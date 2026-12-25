@@ -1,0 +1,455 @@
+/// Apply batches of project edits and execute the `apply` CLI command.
+namespace bloodshot
+
+priv const PROJ_OA_HELP_ORDER: str =
+    "add, duplicate, insert, lift, set, patch, remove, split, trim, roll, transition, slide, slip, shift_keys, scale_keys, scale_values, group, ungroup, media, generate, unmedia, marker, unmarker, shutter, optical_glow"
+
+priv fn proj_oa_get(v: PJson, key: str) -> PJson { pjson_get(v, key) ?? PJson.Null }
+priv fn proj_oa_clips(doc: PJson) -> Vec<PJson> {
+    let cv = pjson_get(doc, "clips") ?? PJson.Null
+    if pjson_is_arr(cv) { pjson_arr_items(cv) } else { [] }
+}
+priv fn proj_oa_set_clips(mut doc: PJson, clips: Vec<PJson>) { doc = pjson_with_field(doc, "clips", PJson.Arr(clips.clone())) }
+priv fn proj_oa_map_set(v: PJson, key: str, value: PJson) -> PJson {
+    let entries = pjson_obj_entries(v); pjson_obj_set(mut entries, key, value.clone()); PJson.Obj(move entries)
+}
+/// Strips leading whitespace for the input-shape check in `parse_ops`.
+priv fn proj_oa_lstrip(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let (cp, step) = proj_decode_utf8_at(s, i)
+        if !proj_is_py_space(cp) { break }
+        i += step
+    }
+    s[i..s.len()].clone()
+}
+priv fn proj_oa_wrap(i: u64, p: ProjError) -> ProjError {
+    if p.code == "not_implemented" { return proj_delegate(p.message) }
+    if p.code == "ops_value_error" { return proj_ops_err("ops[$i]: ${p.message}") }
+    proj_ops_err("ops[$i]: ${p.field}: ${p.message}")
+}
+/// `groups.compile_layers(result)` with `media=None`.
+priv fn proj_oa_compile_layers(doc: PJson) fails { ProjError } {
+    let clips = proj_oa_clips(doc)
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    let kept: Vec<PJson> = []
+    for k in 0..clips.len() {
+        let c = clips[k]
+        let src = pjson_get_str(c, "src") ?? ""
+        let src_v = pjson_get(media_obj, src) ?? PJson.Null
+        if !pjson_is_obj(src_v) && !proj_needs_metal(pjson_clone(c))? {
+            let parent_ok = !pjson_has(c, "parent") || pjson_is_null(pjson_get(c, "parent") ?? PJson.Null)
+            let matte_ok = !pjson_has(c, "matte") || pjson_is_null(pjson_get(c, "matte") ?? PJson.Null)
+            if parent_ok && matte_ok { continue }
+        }
+        kept.push(pjson_clone(c))
+    }
+    let media_video = Map.new<str, bool>()
+    let mentries = pjson_obj_entries(media_obj)
+    for i in 0..mentries.len() { media_video.insert(mentries[i].key.clone(), true) }
+    for i in 0..kept.len() { media_video.insert(pjson_get_str(kept[i], "src") ?? "", true) }
+    let size_items = pjson_arr_items(pjson_get(doc, "size") ?? PJson.Null)
+    let sw = if size_items.len() >= 1 { pjson_as_i64(size_items[0]) ?? 0 } else { 0 }
+    let sh = if size_items.len() >= 2 { pjson_as_i64(size_items[1]) ?? 0 } else { 0 }
+    proj_validate_groups_and_layers(doc, kept.view_of(), sw, sh, media_video)?
+}
+
+priv fn proj_ops_edit(mut doc: PJson, op: PJson) -> Vec<str> fails { ProjError } {
+    if !pjson_is_obj(op) { fail proj_ops_err("expected an operation object") }
+    let kind_v = proj_oa_get(op, "op")
+    let kind = pjson_as_str(kind_v) ?? ""
+    if pjson_str_eq(kind_v, "transition") {
+        for side in ["left", "right"] {
+            let cv = proj_oa_get(op, side)
+            if cv is .Str(cid) {
+                let cs = proj_oa_clips(doc)
+                if proj_ops_find_clip(cs.view_of(), cid) is .Some(ci) {
+                    if pjson_has(cs[ci], "ramp") {
+                        fail proj_ops_err("transition requires 1x footage; clip ${proj_ops_py_repr(cid)} has a speed ramp")
+                    }
+                }
+            }
+        }
+        let edits = proj_tr_lower(pjson_clone(doc), op)?
+        let moved: Vec<str> = []
+        for ei in 0..edits.len() {
+            let sub = proj_ops_edit(mut doc, pjson_clone(edits[ei]))?
+            for k in 0..sub.len() { moved.push(sub[k].clone()) }
+        }
+        return moved
+    }
+    if !pjson_is_str(kind_v) {
+        fail proj_ops_err("unknown op ${proj_ops_py_repr_val(kind_v)}; expected one of $PROJ_OA_HELP_ORDER")
+    }
+    let .Some(spec) = proj_ops_op_spec(kind) else {
+        fail proj_ops_err("unknown op ${proj_ops_py_repr_val(kind_v)}; expected one of $PROJ_OA_HELP_ORDER")
+    }
+    if kind == "marker" && pjson_has(op, "fixed") {
+        fail proj_ops_err("unknown marker key 'fixed'; use at to place a marker at a fixed frame")
+    }
+    let required: Vec<str> = []
+    for i in 0..spec.0.len() { required.push(spec.0[i].clone()) }
+    required.push("op")
+    let target: Option<str> = .None
+    if kind == "patch" || kind == "shift_keys" || kind == "scale_keys" || kind == "scale_values" {
+        let count: i64 = (if pjson_has(op, "id") { 1i64 } else { 0i64 })
+            + (if pjson_has(op, "group") { 1i64 } else { 0i64 })
+            + (if pjson_has(op, "media") { 1i64 } else { 0i64 })
+        if count != 1 { fail proj_ops_err("$kind requires exactly one of id, group or media") }
+        if pjson_has(op, "id") { target = .Some("id") }
+        else if pjson_has(op, "group") { target = .Some("group") }
+        else { target = .Some("media") }
+        if target is .Some(t) { required.push(t.clone()) }
+    }
+    let allowed: Vec<str> = []
+    for i in 0..required.len() { allowed.push(required[i].clone()) }
+    for i in 0..spec.1.len() { allowed.push(spec.1[i].clone()) }
+    proj_ops_keys(pjson_clone(op), kind, allowed.view_of(), required.view_of())?
+    proj_ops_values(pjson_clone(op))?
+
+    if kind == "optical_glow" {
+        let controls: Vec<PJsonEntry> = []
+        let entries = pjson_obj_entries(op)
+        for i in 0..entries.len() {
+            if entries[i].key != "op" {
+                pjson_obj_push(mut controls, entries[i].key.clone(), pjson_clone(entries[i].value))
+            }
+        }
+        if controls.len() > 0 {
+            let cjson = PJson.Obj(move controls)
+            let _ = proj_optical_glow(pjson_clone(cjson))?
+            doc = pjson_with_field(doc, "optical_glow", move cjson)
+        } else {
+            doc = pjson_without_field(doc, "optical_glow")
+        }
+        return []
+    }
+    if kind == "shutter" {
+        let has_d = pjson_has(op, "degrees")
+        let has_s = pjson_has(op, "samples")
+        if !has_d && !has_s {
+            doc = pjson_without_field(doc, "shutter_deg")
+            doc = pjson_without_field(doc, "shutter_samples")
+            return []
+        }
+        let d_ok = false; let d_val: i64 = 0
+        if pjson_get(op, "degrees") is .Some(dv) {
+            if dv is .Int(n) { if n >= 0 && n <= 360 { d_ok = true; d_val = n } }
+        }
+        if !d_ok { fail proj_ops_err("shutter needs integer degrees 0..360") }
+        let s_ok = false; let s_val: i64 = 0
+        if pjson_get(op, "samples") is .Some(sv) {
+            if sv is .Int(n) { if n >= 1 && n <= 16 { s_ok = true; s_val = n } }
+        }
+        if !s_ok { fail proj_ops_err("shutter needs integer samples 1..16") }
+        doc = pjson_with_field(doc, "shutter_deg", PJson.Int(d_val))
+        doc = pjson_with_field(doc, "shutter_samples", PJson.Int(s_val))
+        return []
+    }
+    if target is .Some(t) {
+        if t == "media" {
+            let name = proj_identifier(proj_oa_get(op, "media"), "media")?
+            let media = pjson_get(doc, "media") ?? PJson.Null
+            if !pjson_has(media, name) { fail proj_ops_err("unknown media id ${proj_ops_py_repr(name)}") }
+            let old = pjson_get(media, name) ?? PJson.Null
+            let updated = proj_ops_edit_generator(old, pjson_clone(op))?
+            let nm = proj_oa_map_set(media, name, updated)
+            doc = pjson_with_field(doc, "media", move nm)
+            return []
+        }
+        if t == "group" {
+            let name = proj_identifier(proj_oa_get(op, "group"), "group")?
+            let groups = pjson_get(doc, "groups") ?? PJson.Null
+            if !pjson_has(groups, name) { fail proj_ops_err("unknown group ${proj_ops_py_repr(name)}") }
+            let group = pjson_get(groups, name) ?? PJson.Null
+            proj_ops_keys(pjson_clone(group), "group",
+                          ["parent", "transform", "isolate", "blend", "shutter"], [])?
+            if kind == "patch" {
+                let _ = proj_ops_patch(mut group, pjson_clone(op))?
+            } else {
+                proj_ops_retime_keys(mut group, pjson_clone(op))?
+            }
+            let ng = proj_oa_map_set(groups, name, group)
+            doc = pjson_with_field(doc, "groups", move ng)
+            return []
+        }
+        let name = pjson_get_str(op, "id") ?? ""
+        let clips_now = proj_oa_clips(doc)
+        let ci_opt = proj_ops_find_clip(clips_now.view_of(), name)
+        if ci_opt is .None {
+            let media = pjson_get(doc, "media") ?? PJson.Null
+            if pjson_is_obj(pjson_get(media, name) ?? PJson.Null) {
+                let js = proj_json_encode(PJson.Str(name.clone()))?
+                fail proj_ops_err("${proj_ops_py_repr(name)} is a generator, not a clip; use \"media\":$js instead of \"id\" for $kind")
+            }
+            let groups = pjson_get(doc, "groups") ?? PJson.Null
+            if pjson_has(groups, name) {
+                let js = proj_json_encode(PJson.Str(name.clone()))?
+                fail proj_ops_err("${proj_ops_py_repr(name)} is a group, not a clip; use \"group\":$js instead of \"id\" for $kind")
+            }
+            fail proj_ops_err("unknown clip ${proj_ops_py_repr(name)} (id)")
+        }
+        let ci = ci_opt ?? 0
+        let clip = pjson_clone(clips_now[ci])
+        let moved: Vec<str> = if kind == "patch" {
+            proj_ops_patch(mut clip, pjson_clone(op))?
+        } else {
+            proj_ops_retime_keys(mut clip, pjson_clone(op))?
+            []
+        }
+        clips_now[ci] = clip
+        proj_oa_set_clips(mut doc, clips_now)
+        return moved
+    }
+    if kind == "group" {
+        let gv = pjson_get(op, "group") ?? PJson.Null
+        proj_ops_keys(pjson_clone(gv), "group",
+                      ["parent", "transform", "isolate", "blend", "shutter"], [])?
+        let gid = pjson_get_str(op, "id") ?? ""
+        let groups = pjson_get(doc, "groups") ?? PJson.Obj([])
+        let ng = proj_oa_map_set(groups, gid, gv)
+        doc = pjson_with_field(doc, "groups", move ng)
+        return []
+    }
+    if kind == "ungroup" {
+        let gid = pjson_get_str(op, "id") ?? ""
+        let groups = pjson_get(doc, "groups") ?? PJson.Null
+        if !pjson_has(groups, gid) { fail proj_ops_err("unknown group ${proj_ops_py_repr(gid)}") }
+        let entries = pjson_obj_entries(groups)
+        let _ = pjson_obj_remove(mut entries, gid)
+        doc = pjson_with_field(doc, "groups", PJson.Obj(move entries))
+        return []
+    }
+    if kind == "media" {
+        let has_source = pjson_has(op, "source")
+        let has_path = pjson_has(op, "path")
+        if has_source == has_path { fail proj_ops_err("media requires exactly one of path or source") }
+        let mid = pjson_get_str(op, "id") ?? ""
+        if has_source {
+            if pjson_has(op, "type") { fail proj_ops_err("media source already declares its type; drop type") }
+            let src_v = pjson_get(op, "source") ?? PJson.Null
+            let seq = if pjson_is_obj(src_v) && pjson_str_eq(pjson_get(src_v, "type") ?? PJson.Null, "take") {
+                pjson_clone(src_v)
+            } else {
+                proj_ops_sequence(src_v, mid)?
+            }
+            let media = pjson_get(doc, "media") ?? PJson.Null
+            let nm = proj_oa_map_set(media, mid, seq)
+            doc = pjson_with_field(doc, "media", move nm)
+            return []
+        }
+        if pjson_has(op, "type") {
+            if !pjson_str_eq(pjson_get(op, "type") ?? PJson.Null, "comp") {
+                fail proj_ops_err("media type must be 'comp', 'exr_sequence' with source, or omitted for files")
+            }
+        }
+        let path = pjson_get_str(op, "path") ?? ""
+        let child = pjson_has(op, "type") || proj_ascii_lower(proj_sv_suffix(path)) == ".json"
+        let val = if child {
+            let e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e, "type", PJson.Str("comp"))
+            pjson_obj_push(mut e, "path", PJson.Str(path.clone()))
+            PJson.Obj(move e)
+        } else { PJson.Str(path.clone()) }
+        let media = pjson_get(doc, "media") ?? PJson.Null
+        let nm = proj_oa_map_set(media, mid, val)
+        doc = pjson_with_field(doc, "media", move nm)
+        return []
+    }
+    if kind == "generate" {
+        let src_v = pjson_get(op, "source") ?? PJson.Null
+        if !pjson_is_obj(src_v) { fail proj_ops_err("generate needs a source object") }
+        let mid = pjson_get_str(op, "id") ?? ""
+        let _ = pjson_get_str(src_v, "type") ?? ""
+        let val = if proj_is_exr_sequence(src_v) {
+            proj_ops_sequence(pjson_clone(src_v), mid)?
+        } else { pjson_clone(src_v) }
+        let media = pjson_get(doc, "media") ?? PJson.Null
+        let nm = proj_oa_map_set(media, mid, val)
+        doc = pjson_with_field(doc, "media", move nm)
+        return []
+    }
+    if kind == "unmedia" {
+        let mid = pjson_get_str(op, "id") ?? ""
+        let media = pjson_get(doc, "media") ?? PJson.Null
+        if !pjson_has(media, mid) { fail proj_ops_err("unknown media id ${proj_ops_py_repr(mid)}") }
+        let entries = pjson_obj_entries(media)
+        let _ = pjson_obj_remove(mut entries, mid)
+        doc = pjson_with_field(doc, "media", PJson.Obj(move entries))
+        return []
+    }
+    if kind == "marker" {
+        let name = pjson_get_str(op, "name") ?? ""
+        let marker = proj_ops_marker(pjson_clone(op))?
+        let markers = pjson_get(doc, "markers") ?? PJson.Obj([])
+        let nm = proj_oa_map_set(markers, name, marker)
+        doc = pjson_with_field(doc, "markers", move nm)
+        return []
+    }
+    if kind == "unmarker" {
+        let name = pjson_get_str(op, "name") ?? ""
+        let markers = pjson_get(doc, "markers") ?? PJson.Null
+        if !pjson_has(markers, name) { fail proj_ops_err("unknown marker ${proj_ops_py_repr(name)}") }
+        let entries = pjson_obj_entries(markers)
+        let _ = pjson_obj_remove(mut entries, name)
+        doc = pjson_with_field(doc, "markers", PJson.Obj(move entries))
+        return []
+    }
+    if kind == "lift" { return proj_ops_splice(mut doc, pjson_clone(op), .None)? }
+    if kind == "add" || kind == "insert" {
+        let clip_op = pjson_get(op, "clip") ?? PJson.Null
+        let ck = proj_ops_clip_keys(); let rk = proj_ops_required_clip_keys()
+        proj_ops_keys(pjson_clone(clip_op), "clip", ck.view_of(), rk.view_of())?
+        proj_ops_values(pjson_clone(clip_op))?
+        let cid_v = pjson_get(clip_op, "id") ?? PJson.Null
+        let clips_now = proj_oa_clips(doc)
+        let added = proj_ops_copy_as(clips_now, pjson_clone(clip_op), cid_v)?
+        if kind == "insert" { return proj_ops_splice(mut doc, pjson_clone(op), .Some(added))? }
+        let added_id = pjson_get_str(added, "id") ?? ""
+        let cl = proj_oa_clips(doc); cl.push(added)
+        proj_oa_set_clips(mut doc, cl)
+        return [added_id]
+    }
+
+    let clips_chk = proj_oa_clips(doc)
+    if kind == "roll" {
+        let left_id = pjson_get_str(op, "left") ?? ""
+        let right_id = pjson_get_str(op, "right") ?? ""
+        if proj_ops_find_clip(clips_chk.view_of(), left_id).is_none() {
+            fail proj_ops_err("unknown clip ${proj_ops_py_repr(left_id)} (left)")
+        }
+        if proj_ops_find_clip(clips_chk.view_of(), right_id).is_none() {
+            fail proj_ops_err("unknown clip ${proj_ops_py_repr(right_id)} (right)")
+        }
+        let li = proj_ops_find_clip(clips_chk.view_of(), left_id) ?? 0
+        let ri = proj_ops_find_clip(clips_chk.view_of(), right_id) ?? 0
+        let left = clips_chk[li]; let right = clips_chk[ri]
+        let lt = pjson_get_i64(left, "track") ?? 0; let rt = pjson_get_i64(right, "track") ?? 0
+        let rat = pjson_get_i64(right, "at") ?? 0
+        if lt != rt || proj_ops_end(left) != rat {
+            fail proj_ops_err("roll needs adjacent left and right clips on the same track")
+        }
+        return proj_ops_move_edges(mut doc, left_id, right_id, pjson_clone(op))?
+    }
+    let cid = pjson_get_str(op, "id") ?? ""
+    if proj_ops_find_clip(clips_chk.view_of(), cid).is_none() {
+        fail proj_ops_err("unknown clip ${proj_ops_py_repr(cid)} (id)")
+    }
+    let ci = proj_ops_find_clip(clips_chk.view_of(), cid) ?? 0
+    let clip = clips_chk[ci]
+    if kind == "duplicate" {
+        let new_id = pjson_get_str(op, "new_id") ?? ""
+        let copy = proj_ops_copy_as(clips_chk, pjson_clone(clip), PJson.Str(new_id.clone()))?
+        copy = pjson_with_field(copy, "at", pjson_get(op, "at") ?? PJson.Null)
+        copy = pjson_with_field(copy, "track", pjson_get(op, "track") ?? PJson.Null)
+        let rid = pjson_get_str(copy, "id") ?? new_id.clone()
+        let cl = proj_oa_clips(doc); cl.push(copy)
+        proj_oa_set_clips(mut doc, cl)
+        return [rid]
+    }
+    if kind == "slide" { return proj_ops_slide(mut doc, cid, pjson_clone(op))? }
+    if kind == "split" {
+        let cut = pjson_get_i64(op, "at") ?? 0
+        return proj_ops_split(mut doc, ci, cut, pjson_get(op, "new_id") ?? PJson.Null)?
+    }
+    if kind == "set" {
+        let fields = proj_ops_clip_fields(pjson_get(op, "fields") ?? PJson.Null, "fields")?
+        let cl = proj_oa_clips(doc)
+        let k = proj_ops_find_clip(cl.view_of(), cid) ?? 0
+        let c = pjson_clone(cl[k])
+        let moved = proj_ops_update_clip(mut c, fields)
+        cl[k] = c
+        proj_oa_set_clips(mut doc, cl)
+        if moved { return [cid] }
+        return []
+    }
+    if kind == "slip" {
+        let media = pjson_get(doc, "media") ?? PJson.Null
+        if proj_is_adjustment(pjson_clone(media), pjson_clone(clip)) {
+            fail proj_ops_err("adjustment ${proj_ops_py_repr(cid)} has no source to slip")
+        }
+        let pair_ids: Vec<str> = []; pair_ids.push(cid.clone())
+        if pjson_has(op, "rejoin") {
+            let rid = pjson_get_str(op, "rejoin") ?? ""
+            let speed_clip = proj_ops_speed(pjson_get(clip, "speed") ?? PJson.Str("1"))?
+            let bad = !rat_eq(speed_clip, rat_zero())
+            let resume_i = proj_ops_find_clip(clips_chk.view_of(), rid)
+            if !bad {
+                if resume_i is .None {
+                    bad = true
+                } else {
+                    let res = clips_chk[resume_i ?? 0]
+                    if (pjson_get_i64(res, "at") ?? 0) != proj_ops_end(pjson_clone(clip)) { bad = true }
+                    if !bad && (pjson_get_i64(res, "track") ?? 0) != (pjson_get_i64(clip, "track") ?? 0) { bad = true }
+                    if !bad {
+                        if (pjson_get_str(res, "src") ?? "") != (pjson_get_str(clip, "src") ?? "") { bad = true }
+                    }
+                    if !bad {
+                        let speed_res = proj_ops_speed(pjson_get(res, "speed") ?? PJson.Str("1"))?
+                        if rat_eq(speed_res, rat_zero()) { bad = true }
+                    }
+                    if !bad && pjson_has(res, "ramp") { bad = true }
+                }
+            }
+            if bad {
+                fail proj_ops_err("slip rejoin needs a freeze followed by a moving clip on the same track and source")
+            }
+            pair_ids.push(rid)
+        }
+        let delta = pjson_get_i64(op, "delta") ?? 0
+        let cl = proj_oa_clips(doc)
+        for pi in 0..pair_ids.len() {
+            let rid = pair_ids[pi]
+            let ri = proj_ops_find_clip(cl.view_of(), rid) ?? 0
+            let row = cl[ri]
+            let new_in = (pjson_get_i64(row, "in") ?? 0) + delta
+            if new_in < 0 { fail proj_ops_err("slip would make ${proj_ops_py_repr(rid)} source 'in' negative") }
+            cl[ri] = pjson_with_field(row, "in", PJson.Int(new_in))
+        }
+        proj_oa_set_clips(mut doc, cl)
+        return []
+    }
+
+    let at = pjson_get_i64(clip, "at") ?? 0
+    let end = proj_ops_end(clip)
+    let ripple = pjson_get_bool(op, "ripple", false)
+    let moved: Vec<str> = []
+    let shift: i64 = 0
+    let cl = proj_oa_clips(doc)
+    let k = proj_ops_find_clip(cl.view_of(), cid) ?? 0
+    if kind == "remove" {
+        let kept: Vec<PJson> = []
+        for i in 0..cl.len() { if i != k { kept.push(cl[i].clone()) } }
+        cl = kept
+        shift = -(pjson_get_i64(clip, "duration") ?? 0)
+    } else {
+        if !pjson_has(op, "start") && !pjson_has(op, "end") { fail proj_ops_err("trim requires start or end") }
+        let start = pjson_get_i64(op, "start") ?? at
+        let stop = pjson_get_i64(op, "end") ?? end
+        if !(at <= start && start < stop && stop <= end) {
+            fail proj_ops_err("trim needs $at <= start < end <= $end")
+        }
+        shift = (stop - start) - (pjson_get_i64(clip, "duration") ?? 0)
+        if shift == 0 { return [] }
+        let newclip = pjson_clone(clip)
+        proj_ops_trim_start(pjson_clone(doc), mut newclip, start - at, end - stop)?
+        newclip = pjson_with_field(newclip, "at", PJson.Int(if ripple { at } else { start }))
+        newclip = pjson_with_field(newclip, "duration", PJson.Int(stop - start))
+        cl[k] = newclip
+        moved.push(cid.clone())
+    }
+    if ripple && shift != 0 {
+        let ctrack = pjson_get_i64(clip, "track") ?? 0
+        for i in 0..cl.len() {
+            let other = cl[i]
+            let ot = pjson_get_i64(other, "track") ?? 0
+            let oat = pjson_get_i64(other, "at") ?? 0
+            if ot == ctrack && oat >= end {
+                cl[i] = pjson_with_field(other, "at", PJson.Int(oat + shift))
+                moved.push(pjson_get_str(cl[i], "id") ?? "")
+            }
+        }
+    }
+    proj_oa_set_clips(mut doc, cl)
+    moved
+}

@@ -1,0 +1,363 @@
+/// Scene specs, the `Scene<Rig>` contract, `Painter`, scrubber messages and choreography readback.
+namespace bloodshot
+
+/// Messages handled by the interactive scrubber shell (`host/preview.blood`).
+@derive(Copy, Eq, Show)
+pub enum PreviewMsg {
+    TogglePlay
+    StepFrame { delta: i32 }
+    PrevBeat
+    NextBeat
+    ReplayBeat
+    JumpStart
+    SaveStill
+    Quit
+}
+
+/// Reusable single-frame commit scratch buffers so `eval_scene_frame_into` executes with zero
+/// per-frame heap allocations (avoiding `Shown.new(0)`'s ~64 KB stroke buffer allocation per frame).
+pub struct EvalScratch {
+    pub eph: ui.engine.Ephemera
+    pub tracks: ui.engine.Tracks
+    pub empty_prev: ui.engine.Shown
+    pub saved_rects: Vec<ui.Rect> = []
+}
+
+pub fn EvalScratch.new() -> EvalScratch {
+    EvalScratch {
+        eph: ui.engine.Ephemera.new()
+        tracks: ui.engine.Tracks.new(0)
+        empty_prev: ui.engine.Shown.new(0)
+        saved_rects: []
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EvalScratch.clear(mut s: EvalScratch) {
+    s.tracks.items.clear()
+    s.tracks.handoffs.clear()
+    s.empty_prev.id.clear()
+    s.empty_prev.kind.clear()
+    s.empty_prev.laid.clear()
+    s.empty_prev.presented.clear()
+    s.empty_prev.clip.clear()
+    s.empty_prev.alpha.clear()
+    s.empty_prev.state.clear()
+    s.empty_prev.style.clear()
+    s.empty_prev.tags.clear()
+    s.empty_prev.live.clear()
+    s.empty_prev.lives.clear()
+    s.empty_prev.exiting_from = 0u32
+    s.saved_rects.clear()
+}
+
+/// Pure scene painter trait: draws a single frame at `sample` into `v`, queuing any post-layout
+/// `CalloutDraw`s and light quads on `stage` (monomorphized, zero closures).
+pub trait Painter {
+    fn draw(rig: Self, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>)
+}
+
+/// Custom CoreText / system font binding loaded into user face slot `slot` (`16..=255`).
+/// `spec` is either a font file path containing `/` (e.g. `/System/Library/Fonts/Supplemental/Georgia Bold.ttf`)
+/// or a family/PostScript name (e.g. `"Georgia"`, `"New York"`). `weight` is `0..=3` (reg/med/semi/bold).
+pub struct FontSpec {
+    pub slot: u8
+    pub spec: str
+    pub weight: u8 = 0u8
+}
+
+/// Pure scene description pairing spec, compiled timeline, user rig, optional camera, and audio clips.
+/// When `auto_glide` is `true`, moving text runs automatically let go of the device pixel grid
+/// during travel and ramp cleanly back onto it over 4 frames at rest with zero manual `Stage.glide_at`.
+pub struct Scene<Rig> {
+    pub title: str
+    pub spec: CanvasSpec
+    pub duration_ns: u64
+    pub rig: Rig
+    pub geometry: Geometry3D = Geometry3D {}
+    pub fields: bloodshot.gpu.FieldTable = bloodshot.gpu.FieldTable {}
+    pub shaders: bloodshot.gpu.ShaderTable = bloodshot.gpu.ShaderTable {}
+    pub camera: Option<CameraRig> = .None
+    pub tl: CompiledTimeline
+    pub audio: Vec<AudioClip>
+    pub auto_glide: bool = false
+    pub fonts: Vec<FontSpec> = []
+    pub images: Vec<ImageSpec> = []
+    /// One-based still paths or directories containing 000000.png, 000001.png, ...
+    pub card_sources: Vec<str> = []
+    /// Editorial hard cuts, as film times in ns. At each one the picture may change completely in
+    /// a single frame: `bloodshot.verify` does not read the frame pair across a declared cut as a
+    /// pop, a jump, a teleport or a strobe (`VerifyConfig.honor_cuts`). The renderer keeps
+    /// shutter taps and text probes in the shot containing the frame centre. Switch on
+    /// `sample.t_ns >= cut_ns` or `sample.frame >= bloodshot.cut_frame(cut_ns, fps)`.
+    pub cuts: Vec<u64> = []
+}
+
+/// Static image asset pre-uploaded once into GPU texture slot `slot` (1-based, 1..=64) when a
+/// `Scene` opens its render host, then referenced by `Stage.image(slot, rect, alpha)`.
+pub struct ImageSpec {
+    /// 1-based texture slot passed back to `Stage.image` (e.g. `1u32`).
+    pub slot: u32
+    /// Path to a PNG, JPEG, WebP, or HEIC image on disk; or, with `symbol`, an Apple SF Symbol
+    /// name such as `"bolt.fill"`.
+    pub path: str
+    /// When set, `path` names an SF Symbol rendered with these settings instead of a file.
+    pub symbol: Option<SfSymbol> = .None
+}
+
+/// Apple SF Symbol weights (`NSFontWeight`), lightest to heaviest.
+@derive(Copy, Eq, Show)
+pub enum SfWeight {
+    UltraLight
+    Thin
+    Light
+    Regular
+    Medium
+    Semibold
+    Bold
+    Heavy
+    Black
+}
+
+/// `NSFontWeight` index `src/mac/image_mac.m` reads (0 ultralight .. 8 black).
+@budget(max_heap_allocs: 0)
+pub fn SfWeight.index(w: SfWeight) -> u64 {
+    match w {
+        SfWeight.UltraLight => 0
+        SfWeight.Thin => 1
+        SfWeight.Light => 2
+        SfWeight.Regular => 3
+        SfWeight.Medium => 4
+        SfWeight.Semibold => 5
+        SfWeight.Bold => 6
+        SfWeight.Heavy => 7
+        SfWeight.Black => 8
+    }
+}
+
+/// How an SF Symbol is rasterised: point size, weight, one flat tint, and the pixels per point
+/// it is drawn at (4 = twice Retina, so it stays crisp under a 2x push-in).
+@derive(Copy, Eq)
+pub struct SfSymbol {
+    pub pt: f32
+    pub weight: SfWeight = SfWeight.Regular
+    pub tint: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub px_per_pt: f32 = 4.0
+}
+
+/// The SF Symbol `name` (`"bolt.fill"`, `"terminal"`, `"checkmark.circle.fill"`, ...) at `pt`
+/// points in `weight` and `tint`, loaded into texture slot `slot` like any other image: draw it
+/// with `Stage.image(slot, rect, alpha)`, sized by `bloodshot.sf_symbol_size`.
+pub fn ImageSpec.sf_symbol(slot: u32, name: str, pt: f32, weight: SfWeight, tint: ui.Color) -> ImageSpec {
+    ImageSpec { slot, path: name.clone(), symbol: .Some(SfSymbol { pt, weight, tint }) }
+}
+
+// ── Declarative 2D draw specs (`stage/draw.blood`) ──────────────────────────────────────────────
+
+/// Style options for `draw_panel_spec`. Positive `radius` draws a squircle; `0.0` draws sharp
+/// corners. Borders draw only when `border_w > 0.0` and `border.a > 0.001`.
+@derive(Copy)
+pub struct PanelSpec {
+    pub radius: f32 = 0.0
+    pub fill: ui.Color = ui.Color.clear()
+    pub border: ui.Color = ui.Color.clear()
+    pub border_w: f32 = 0.0
+    pub shadow_alpha: f32 = 0.0
+}
+
+/// Style options for `draw_pill_spec` (capsule corners sized to half the rect height).
+/// Borders draw only when `border_w > 0.0` and `border.a > 0.001`.
+@derive(Copy)
+pub struct PillSpec {
+    pub fill: ui.Color = ui.Color.clear()
+    pub border: ui.Color = ui.Color.clear()
+    pub border_w: f32 = 0.0
+}
+
+/// Placement, typography, sub-pixel glide and clip mask for `draw_text_spec`.
+/// `(x, y)` is the top-left of the line box (signed inside `Stage.bleed_begin`, clamped to `>= 0`
+/// outside). `mask_bits == 0` leaves the line unmasked.
+@derive(Copy)
+pub struct TextSpec {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub size_pt: f32 = 14.0
+    pub face: u8 = ui.FACE_REGULAR
+    pub ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub loose: f32 = 0.0
+    pub mask_bits: u64 = 0u64
+}
+
+/// Parameters for `draw_masked_rise_spec`: text rises `lift_pt` points up through its own
+/// line-height mask as `progress` goes `0.0 -> 1.0` (overshoot is preserved for bouncy springs).
+@derive(Copy)
+pub struct MaskedRiseSpec {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub size_pt: f32 = 14.0
+    pub face: u8 = ui.FACE_REGULAR
+    pub ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub progress: f32 = 1.0
+    pub lift_pt: f32 = 24.0
+    pub loose: f32 = 0.0
+}
+
+/// Parameters for `draw_slot_roll_spec`: swaps `old_text` (`progress == 0.0`) for `new_text`
+/// (`progress == 1.0`) over `roll_pt` points of vertical travel inside one shared mask.
+@derive(Copy)
+pub struct SlotRollSpec {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub size_pt: f32 = 14.0
+    pub face: u8 = ui.FACE_REGULAR
+    pub old_ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub new_ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub progress: f32 = 0.0
+    pub roll_pt: f32 = 22.0
+    pub loose: f32 = 0.0
+}
+
+// ── Reading choreography back: the per-frame value, pose and looseness of a `Prop`, `RectProp`,
+// `ColorProp` or `SharedSheet` compiled into `stage.tl` ──────────────────────────────────────────
+
+/// Pure O(log K) zero-allocation scalar sampling at `sample.t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Prop.at(p: Prop, stage: Stage, sample: Sample) -> f32 {
+    stage.at(p.id, sample)
+}
+
+/// Pure O(log K) zero-allocation `(x, v)` pose sampling at `sample.t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Prop.pose(p: Prop, stage: Stage, sample: Sample) -> ui.motion.Pose {
+    stage.pose(p.id, sample)
+}
+
+/// Sub-pixel text-glide `loose` (`0.0..=1.0`) for text driven by `p`: `1.0` on every frame
+/// `|Δp| > eps` (defaulting to `0.002` when `eps <= 0.0`), ramping `0.2`/frame over 4 frames
+/// before and after motion so resting text snaps cleanly onto the device pixel grid.
+@budget(max_heap_allocs: 0)
+pub fn Prop.loose(p: Prop, stage: Stage, sample: Sample, eps: f32) -> f32 {
+    let thresh: f32 = if eps > 0.0 { eps } else { 0.002 }
+    let moved: [bool; 9] = [false; 9]
+    let ts = stage.glide_clock().times(sample.t_ns)
+    let prev = stage.tl.at(p.id, ts[0])
+    for k in 0..9 {
+        let cur = stage.tl.at(p.id, ts[k+1])
+        moved[k] = (cur - prev).abs() > thresh
+        prev = cur
+    }
+    loose_of_moves(moved)
+}
+
+/// Pure zero-allocation `ui.Rect` sampling at `sample.t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn RectProp.at(rp: RectProp, stage: Stage, sample: Sample) -> ui.Rect {
+    ui.Rect.new(
+        stage.at(rp.x, sample),
+        stage.at(rp.y, sample),
+        stage.at(rp.w, sample),
+        stage.at(rp.h, sample),
+    )
+}
+
+/// Sub-pixel text-glide `loose` (`0.0..=1.0`) for text positioned or centered inside `rp`.
+@budget(max_heap_allocs: 0)
+pub fn RectProp.loose(rp: RectProp, stage: Stage, sample: Sample) -> f32 {
+    let moved: [bool; 9] = [false; 9]
+    let ts = stage.glide_clock().times(sample.t_ns)
+    let t0 = ts[0]
+    let px = stage.tl.at(rp.x, t0)
+    let py = stage.tl.at(rp.y, t0)
+    let pw = stage.tl.at(rp.w, t0)
+    let ph = stage.tl.at(rp.h, t0)
+    for k in 0..9 {
+        let tk = ts[k+1]
+        let x = stage.tl.at(rp.x, tk)
+        let y = stage.tl.at(rp.y, tk)
+        let w = stage.tl.at(rp.w, tk)
+        let h = stage.tl.at(rp.h, tk)
+        let d = std.num.max<f32>(
+            std.num.max<f32>((x - px).abs(), (y - py).abs()),
+            std.num.max<f32>((w - pw).abs(), (h - ph).abs()),
+        )
+        moved[k] = d > 0.002
+        px = x
+        py = y
+        pw = w
+        ph = h
+    }
+    loose_of_moves(moved)
+}
+
+/// Pure zero-allocation linear-light `ui.Color` sampling at `sample.t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn ColorProp.at(cp: ColorProp, stage: Stage, sample: Sample) -> ui.Color {
+    ui.Color {
+        r: ui.clamp01(stage.at(cp.r, sample))
+        g: ui.clamp01(stage.at(cp.g, sample))
+        b: ui.clamp01(stage.at(cp.b, sample))
+        a: ui.clamp01(stage.at(cp.a, sample))
+    }
+}
+
+/// Pure zero-allocation sampling of `sh` at `sample.t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn SharedSheet.sample(sh: SharedSheet, stage: Stage, sample: Sample) -> SheetPose {
+    SheetPose {
+        frame: sh.frame.at(stage, sample)
+        fill: sh.fill.at(stage, sample)
+        rim: sh.rim.at(stage, sample)
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.stage: set_cinema_grade asks for the GPU post-pass and Stage.begin resets it" {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 })
+    assert !st.needs_gpu_post() && !st.cinema.enabled()
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark())
+    assert st.needs_gpu_post() && st.cinema == bloodshot.gpu.CinemaGrade.apple_dark()
+    // A grade with nothing switched on is no post-pass at all.
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade.none())
+    assert !st.needs_gpu_post()
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade.crimson_halation())
+    st.begin()
+    assert !st.needs_gpu_post() && st.cinema == bloodshot.gpu.CinemaGrade.none()
+}
+
+test "bloodshot.widgets.tri: fill_quad_gradient and fill_polygon emit zero-alloc TriInsts" {
+    let tl = CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 }
+    let st = Stage.new(move tl)
+    let fb = ui.engine.FrameBuffers.new()
+    let c0 = ui.Color.srgb(108u8, 242u8, 178u8, 1.0)
+    let c1 = ui.Color.srgb(10u8, 10u8, 12u8, 0.0)
+    st.fill_quad_gradient(
+        ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(110.0, 20.0),
+        ui.canvas.Pt.new(100.0, 90.0), ui.canvas.Pt.new(0.0, 80.0),
+        c0, c0, c1, c1, 1.0,
+    )
+    let tri_pts: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(40.0, 0.0),
+        ui.canvas.Pt.new(40.0, 40.0), ui.canvas.Pt.new(0.0, 40.0),
+    ]
+    st.fill_polygon(tri_pts, c0, 0.8)
+    st.compose_lights(bloodshot.gpu.LayerPass.All, mut fb)
+    assert fb.tris.len() == 4u64
+}
+
+test "bloodshot.stage: Stage.shader holds the base to 256 rects, so an InkWater costs three" {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 })
+    let water = bloodshot.gpu.ShaderKind.InkWater { water: bloodshot.gpu.InkWater.new() }
+    let bar = bloodshot.gpu.ShaderKind.bar(0.5, 0.0, 5.0, 1.0)
+    let r = ui.Rect.new(0.0, 0.0, 960.0, 540.0)
+    for _ in 0..85 { st.shader(r, water, 0.0, 1.0) }
+    assert st.shaders.len() == 85 && st.shader_rects == 255 && st.dropped == 0
+    st.shader(r, water, 0.0, 1.0)
+    assert st.shaders.len() == 85 && st.shader_rects == 255 && st.dropped == 1
+    st.shader(r, bar, 0.0, 1.0)
+    assert st.shaders.len() == 86 && st.shader_rects == 256 && st.dropped == 1
+    st.shader(r, bar, 0.0, 1.0)
+    assert st.shaders.len() == 86 && st.shader_rects == 256 && st.dropped == 2
+    st.begin()
+    assert st.shader_rects == 0 && st.shaders.len() == 0 && st.dropped == 0
+}

@@ -1,0 +1,324 @@
+/// PNG export and straight-alpha pixel conversion for the Metal capture and preview paths.
+namespace bloodshot
+
+/// Writes the tight premultiplied BGRA8 frame `bgra` (`spec` size) to a PNG at `out_path`.
+priv fn write_bgra_png(spec: CanvasSpec, bgra: [u8], out_path: str) needs { ui.WindowHost, Host } fails { Error } {
+    let w = spec.width_px.to_u64()
+    let h = spec.height_px.to_u64()
+    if std.os.target_os() == 1u8 {
+        let rc = Host.image_write_png(out_path, bgra, w, h, 1u32)
+        if rc == 1u64 { return }
+        if rc != 2u64 { fail err(ErrorKind.Host, "failed to write PNG to '$out_path'") }
+    }
+    let rgba = nearest_upscale_crop_bgra_to_rgba(bgra, w, 0, 0, w, h, 1)
+    write_rgba_png_window(rgba.view_of(), w, h, spec.theme, out_path)?
+}
+
+// The Linux window normally clears to the desktop tint. Punch out the
+// full image rect first, including for the preview alpha calibration ramp.
+priv fn clear_png_backing(mut sh: ui.Window, w: f32, h: f32) {
+    if std.os.target_os() == 0u8 {
+        sh.core.fb.quads.push(ui.engine.quad(ui.Rect.new(0.0, 0.0, w, h), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
+            0u32, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+    }
+}
+
+/// Writes tightly-packed straight-alpha RGBA8 pixels (`w x h`) to a PNG at `out_path`.
+/// On macOS, frames with only `a == 0` and `a == 255` encode directly via ImageIO;
+/// translucent frames fall back to the 1x headless shell to keep `preview_png_lut` rounding.
+priv fn write_rgba_png(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    theme: ui.tokens.Theme,
+    out_path: str,
+) needs { ui.WindowHost, Host } fails { Error } {
+    if std.os.target_os() == 1u8 {
+        let rc = Host.image_write_png(out_path, rgba, w, h, 0u32)
+        if rc == 1u64 { return }
+        if rc != 2u64 { fail err(ErrorKind.Host, "failed to write PNG to '$out_path'") }
+    }
+    write_rgba_png_window(rgba, w, h, theme, out_path)?
+}
+
+/// Uploads tightly-packed RGBA8 pixels (`w x h`) into a 1x headless Metal shell and saves a PNG.
+priv fn write_rgba_png_window(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    theme: ui.tokens.Theme,
+    out_path: str,
+) needs { ui.WindowHost } fails { Error } {
+    let sh = ui.Window.open(w.to_f32(), h.to_f32(), "PNG Export", theme, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if sh.host_handle() == 0 {
+        fail err(ErrorKind.Host, "failed to open headless WindowShell (${w}x${h} px) for PNG output")
+    }
+    defer sh.close()
+    let img_id = sh.upload_image(rgba, w, h)
+    if img_id.is_none() {
+        fail err(ErrorKind.Host, "failed to upload ${w}x${h} image to Metal for PNG output")
+    }
+    sh.core.fb.clear()
+    clear_png_backing(mut sh, w.to_f32(), h.to_f32())
+    sh.core.fb.images.push(ui.engine.image_inst(
+        ui.Rect.new(0.0, 0.0, w.to_f32(), h.to_f32()),
+        ui.Rect.zero(),
+        img_id,
+        0u32,
+        1.0,
+    ))
+    let empty_bytes: Vec<u8> = []
+    let _ = sh.flush_offscreen(empty_bytes.view_of(), ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+    if !sh.screenshot(out_path) {
+        fail err(ErrorKind.Host, "failed to write PNG to '$out_path'")
+    }
+}
+
+/// Metal stores sRGB(linear * alpha). Dividing the encoded byte brightens translucent edges.
+@inline @budget(max_heap_allocs: 0)
+priv fn unpremul_u8(c: u8, a: u8) -> u8 {
+    if a == 255u8 { return c }
+    if a == 0u8 { return 0u8 }
+    ui.linear_to_srgb_u8(ui.srgb_u8_to_linear(c) * (255.0f32 / a.to_f32()))
+}
+
+// A crop can cover millions of pixels but only 256 x 256 channel/alpha pairs.
+// Zero is a safe cache miss: unpremultiplying a nonzero channel never reduces it.
+@inline @budget(max_heap_allocs: 0)
+priv fn png_channel(c: u8, a: u8, mut lut: [u8]) -> u8 {
+    if a == 255u8 { return c }
+    if a == 0u8 || c == 0u8 { return 0u8 }
+    let i = a.to_u64() * 256 + c.to_u64()
+    if lut[i] == 0u8 { lut[i] = unpremul_u8(c, a) }
+    lut[i]
+}
+
+// Post-pass PNGs upload the straight pixels to an sRGB target before screenshot.
+// That second 8-bit rounding matters at edges. Run all channel/alpha pairs through
+// the same image pass once, not a second full-size surface on every seek.
+priv fn preview_png_lut(theme: ui.tokens.Theme) -> std.bytes.Bytes needs { ui.WindowHost } fails { Error } {
+    let table = std.bytes.Bytes.zeroed(256 * 256)
+    let lut = table.slice_mut(0, table.len())
+    let ramp = std.bytes.Bytes.zeroed(256 * 256 * 4)
+    let px = ramp.slice_mut(0, ramp.len())
+    for i in 0..lut.len {
+        let a = (i / 256).to_u8()
+        px[i * 4 + 2] = png_channel((i % 256).to_u8(), a, mut lut)
+        px[i * 4 + 3] = a
+    }
+    let sh = ui.Window.open(256.0, 256.0, "Preview alpha", theme, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    defer sh.close()
+    let img = sh.upload_image(px, 256, 256)
+    if img.is_none() { fail err(ErrorKind.Host, "failed to upload preview alpha table") }
+    clear_png_backing(mut sh, 256.0, 256.0)
+    sh.core.fb.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, 256.0, 256.0), ui.Rect.zero(), img, 0u32, 1.0))
+    let _ = sh.flush_offscreen(b"", ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+    if sh.read_pixels(mut px) != px.len { fail err(ErrorKind.Host, "failed to read preview alpha table") }
+    // RGBA upload, BGRA readback. Match ui_metal_save_png's float division by coverage.
+    for i in 256..(255u64 * 256) {
+        let alpha = (i / 256).to_f32() / 255.0f32
+        lut[i] = ui.linear_to_srgb_u8(ui.srgb_u8_to_linear(px[i * 4]) / alpha)
+    }
+    table
+}
+
+// Reuse this across live preview, transparent movie delivery and receipts.
+// It accounts for both association in linear light and PNG upload rounding.
+priv fn straight_bgra(theme: ui.tokens.Theme, mut alpha_table: std.bytes.Bytes, mut dst: [u8])
+    needs { ui.WindowHost } fails { Error } {
+    if alpha_table.len() == 0 { alpha_table = preview_png_lut(theme)? }
+    let lut = alpha_table.view_of()
+    for i in 0..(dst.len / 4) {
+        let off = i * 4
+        // Skip clear black and opaque pixels, the bulk of a sparse overlay.
+        let pixel = std.bytes.load_u32_le(dst, off)
+        if pixel == 0u32 || pixel >= 0xff000000u32 { continue }
+        let row = (pixel >> 24).to_u64() * 256
+        dst[off] = lut[row + dst[off].to_u64()]
+        dst[off + 1] = lut[row + dst[off + 1].to_u64()]
+        dst[off + 2] = lut[row + dst[off + 2].to_u64()]
+    }
+}
+
+/// Slices pixel ROI `[x..x+w, y..y+h]` from premultiplied `src_bgra` (`sw` px wide), swaps it to
+/// straight-alpha RGBA and integer-nearest upscales by `scale` (`1..=4`).
+pub fn nearest_upscale_crop_bgra_to_rgba(
+    src_bgra: [u8],
+    sw: u64,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    scale: u64,
+) -> Vec<u8> {
+    let s = if scale == 0 { 1 } else { scale }
+    let dw = w * s
+    let dh = h * s
+    let out: Vec<u8> = Vec.filled(dw * dh * 4, 255u8)
+    let table = std.buf.filled<u8>(256 * 256, 0u8)
+    let lut = std.buf.slice_mut<u8>(mut table, 0, 256 * 256)
+    for ry in 0..h {
+        let src_row = (y + ry) * sw
+        for rx in 0..w {
+            let soff = (src_row + x + rx) * 4
+            let a = src_bgra[soff + 3]
+            let b = png_channel(src_bgra[soff], a, mut lut)
+            let g = png_channel(src_bgra[soff + 1], a, mut lut)
+            let r = png_channel(src_bgra[soff + 2], a, mut lut)
+            for uy in 0..s {
+                let dst_row = (ry * s + uy) * dw
+                for ux in 0..s {
+                    let doff = (dst_row + rx * s + ux) * 4
+                    out[doff] = r
+                    out[doff + 1] = g
+                    out[doff + 2] = b
+                    out[doff + 3] = a
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Box-filter downscales `src_bgra` (`sw x sh`) to straight-alpha RGBA8 `dst_rgba` (`dw x dh`).
+priv fn box_downscale_bgra_to_rgba(src_bgra: [u8], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(dw * dh * 4, 255u8)
+    for dy in 0..dh {
+        let y0 = dy * sh / dh
+        let y1_raw = (dy + 1) * sh / dh
+        let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1 }
+        for dx in 0..dw {
+            let x0 = dx * sw / dw
+            let x1_raw = (dx + 1) * sw / dw
+            let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1 }
+            let acc_r: u64 = 0
+            let acc_g: u64 = 0
+            let acc_b: u64 = 0
+            let acc_a: u64 = 0
+            let cnt: u64 = 0
+            for sy in y0..y1 {
+                let row = sy * sw
+                for sx in x0..x1 {
+                    let off = (row + sx) * 4
+                    acc_b += src_bgra[off].to_u64()
+                    acc_g += src_bgra[off + 1].to_u64()
+                    acc_r += src_bgra[off + 2].to_u64()
+                    acc_a += src_bgra[off + 3].to_u64()
+                    cnt += 1
+                }
+            }
+            let dst_off = (dy * dw + dx) * 4
+            if cnt > 0 {
+                let a = (acc_a / cnt).to_u8()
+                out[dst_off] = unpremul_u8((acc_r / cnt).to_u8(), a)
+                out[dst_off + 1] = unpremul_u8((acc_g / cnt).to_u8(), a)
+                out[dst_off + 2] = unpremul_u8((acc_b / cnt).to_u8(), a)
+                out[dst_off + 3] = a
+            }
+        }
+    }
+    out
+}
+
+test "bloodshot.capture: bgra_to_rgba_cached matches bgra_to_rgba_into across all alpha values" {
+    let n: u64 = 256 * 256 * 4
+    let bgra: Vec<u8> = Vec.filled(n, 0u8)
+    for a in 0u64..256u64 {
+        for c in 0u64..256u64 {
+            let o = (a * 256 + c) * 4
+            bgra[o] = ((c + 17) % 256).to_u8()
+            bgra[o + 1] = c.to_u8()
+            bgra[o + 2] = (255 - c).to_u8()
+            bgra[o + 3] = a.to_u8()
+        }
+    }
+    let want: Vec<u8> = Vec.filled(n, 0u8)
+    let got: Vec<u8> = Vec.filled(n, 0u8)
+    let lut = std.buf.filled<u8>(0, 0u8)
+    bgra_to_rgba_into(bgra.view_of(), mut want)
+    bgra_to_rgba_cached(bgra.view_of(), mut got, mut lut)
+    assert std.buf.len<u8>(lut) == 65536
+    for i in 0..n { assert got[i] == want[i] }
+    let a0 = std.perf.heap_allocs()
+    bgra_to_rgba_cached(bgra.view_of(), mut got, mut lut)
+    assert std.perf.heap_allocs() == a0
+}
+
+test "bloodshot.capture: direct PNG export matches headless window for opaque, dirty-zero and translucent frames" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let fast = "target/png-direct-fast.png"
+        let refp = "target/png-direct-ref.png"
+        defer {
+            std.sys.Fs.remove(fast) ?? ()
+            std.sys.Fs.remove(refp) ?? ()
+        }
+        // 1. Opaque + clear-black + dirty-zero (a == 0, rgb != 0, e.g. straight-alpha SF Symbol).
+        let w = 16u64
+        let h = 16u64
+        let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+        let bgra: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+        for i in 0..(w * h) {
+            let o = i * 4
+            let r = ((i * 29 + 7) % 256).to_u8()
+            let g = ((i * 53 + 19) % 256).to_u8()
+            let b = ((i * 97 + 3) % 256).to_u8()
+            let a = if i == 0 || i == 5 { 0u8 } else { 255u8 }
+            let rr = if i == 0 { 0u8 } else { r }
+            let gg = if i == 0 { 0u8 } else { g }
+            let bb = if i == 0 { 0u8 } else { b }
+            rgba[o] = rr
+            rgba[o + 1] = gg
+            rgba[o + 2] = bb
+            rgba[o + 3] = a
+            bgra[o] = bb
+            bgra[o + 1] = gg
+            bgra[o + 2] = rr
+            bgra[o + 3] = a
+        }
+        assert Host.image_write_png(fast, rgba.view_of(), w, h, 0u32) == 1u64
+        write_rgba_png_window(rgba.view_of(), w, h, ui.tokens.Theme.Dark, refp)?
+        let fb = std.sys.Fs.read(fast)?
+        let rb = std.sys.Fs.read(refp)?
+        assert std.bytes.eq(fb.view_of(), rb.view_of())
+        let dec = decode_image_rgba(fast)?
+        assert dec.width == 16u32 && dec.height == 16u32
+        // Dirty-zero pixel (i == 5) must be zeroed to 00000000.
+        assert dec.rgba[20] == 0u8 && dec.rgba[21] == 0u8 && dec.rgba[22] == 0u8 && dec.rgba[23] == 0u8
+
+        // 2. BGRA fast path matches the same reference bytes.
+        let spec = CanvasSpec { width_px: EvenPx(16u32), height_px: EvenPx(16u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+        write_bgra_png(spec, bgra.view_of(), fast)?
+        let bb_bytes = std.sys.Fs.read(fast)?
+        assert std.bytes.eq(bb_bytes.view_of(), rb.view_of())
+
+        // 3. Zero-copy clean RGBA (only 00000000 and a == 255).
+        rgba[20] = 0u8; rgba[21] = 0u8; rgba[22] = 0u8
+        write_rgba_png(rgba.view_of(), w, h, ui.tokens.Theme.Dark, fast)?
+        let zb = std.sys.Fs.read(fast)?
+        assert std.bytes.eq(zb.view_of(), rb.view_of())
+
+        // 4. Translucent pixel (0 < a < 255) returns 2 and falls back to exact window output.
+        rgba[4 * 3 + 3] = 128u8
+        bgra[4 * 3 + 3] = 128u8
+        assert Host.image_write_png(fast, rgba.view_of(), w, h, 0u32) == 2u64
+        assert Host.image_write_png(fast, bgra.view_of(), w, h, 1u32) == 2u64
+        write_rgba_png(rgba.view_of(), w, h, ui.tokens.Theme.Dark, fast)?
+        write_rgba_png_window(rgba.view_of(), w, h, ui.tokens.Theme.Dark, refp)?
+        let tb = std.sys.Fs.read(fast)?
+        let tr = std.sys.Fs.read(refp)?
+        assert std.bytes.eq(tb.view_of(), tr.view_of())
+
+        // 4b. Non-even small dimensions (3x2) also match the window path.
+        let odd: [u8; 24] = [10u8, 20u8, 30u8, 255u8, 0u8, 0u8, 0u8, 0u8, 200u8, 100u8, 50u8, 255u8,
+                             99u8, 88u8, 77u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 254u8, 253u8, 255u8]
+        write_rgba_png(odd, 3u64, 2u64, ui.tokens.Theme.Dark, fast)?
+        write_rgba_png_window(odd, 3u64, 2u64, ui.tokens.Theme.Dark, refp)?
+        assert std.bytes.eq(std.sys.Fs.read(fast)?.view_of(), std.sys.Fs.read(refp)?.view_of())
+
+        // 5. Invalid inputs return 0 cleanly.
+        assert Host.image_write_png(fast, rgba.view_of(), w, h + 1, 0u32) == 0u64
+        assert Host.image_write_png("", rgba.view_of(), w, h, 0u32) == 0u64
+    }
+}

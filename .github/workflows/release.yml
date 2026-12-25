@@ -1,0 +1,335 @@
+name: Release
+
+# Release pipeline for the Bloodshot CLI (anomalyco/bloodshot):
+#
+#   0. plan         — resolves version + channel and checks scripts/package-cli.sh.
+#                     No secrets, no id-token.
+#   1. build-macos  — builds the standalone unsigned macOS arm64 CLI binary via
+#                     scripts/package-cli.sh, verifies --version, and hashes it.
+#                     No release environment, no secrets, no id-token.
+#   2. sign-macos   — runs inside the `release` environment, sparse-checks out
+#                     only .github/release/, verifies input SHA-256, signs with
+#                     Anomaly Developer ID + hardened runtime, notarizes, and
+#                     verifies against .github/release/update-requirement.txt.
+#   3. verify-macos — unprivileged verification of the signed tarball, codesign
+#                     update requirement, TeamIdentifier, hardened runtime,
+#                     timestamp, notarization ticket, and binary smoke test.
+#   4. publish      — publishes to anoma.ly/release/bloodshot/cli/<channel>.json
+#                     via GitHub OIDC and verifies every served artifact byte for byte.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: check (build, sign and verify only), dev, or stable
+        type: choice
+        options: [check, dev, stable]
+        default: check
+      bump:
+        description: Stable version bump after the first release
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+  push:
+    branches: [dev]
+    paths-ignore: ["docs/**", "**/*.md"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BLOODSHOT_TEAM_ID: 5NZ4Q7NXJ4
+  RELEASE_ORIGIN: https://anoma.ly/release
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      ready: ${{ steps.meta.outputs.ready }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /.github/release/
+            /scripts/package-cli.sh
+            /changelog/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - id: meta
+        name: Resolve version, channel and readiness
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: bash .github/release/plan.sh
+
+  build-macos:
+    name: build-macos (unsigned)
+    needs: plan
+    if: needs.plan.outputs.ready == 'true'
+    concurrency:
+      group: release-build-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate update requirement syntax
+        run: |
+          update_req="$(< .github/release/update-requirement.txt)"
+          [[ -n "$update_req" ]] || { echo "::error::.github/release/update-requirement.txt is empty"; exit 1; }
+          /usr/bin/csreq -r "=$update_req" -t >/dev/null
+
+      - name: Build unsigned CLI binary
+        env:
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          BLOODSHOT_CHANNEL: ${{ needs.plan.outputs.channel }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          bash scripts/package-cli.sh \
+            --target macos-arm64 \
+            --version "$BLOODSHOT_VERSION" \
+            --channel "$BLOODSHOT_CHANNEL" \
+            --out "$RUNNER_TEMP/unsigned/bloodshot-macos-arm64"
+
+      - id: pack
+        name: Check unsigned binary and record digest
+        env:
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          bin="$RUNNER_TEMP/unsigned/bloodshot-macos-arm64"
+          [[ -x "$bin" ]] || { echo "::error::Missing executable $bin"; exit 1; }
+          got="$("$bin" --version)"
+          [[ "$got" == *"$BLOODSHOT_VERSION"* ]] || {
+            echo "::error::bloodshot --version returned '$got', expected version '$BLOODSHOT_VERSION'"
+            exit 1
+          }
+          digest="$(shasum -a 256 "$bin" | awk '{ print $1 }')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-macos-arm64
+          path: ${{ runner.temp }}/unsigned/bloodshot-macos-arm64
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-macos:
+    name: sign-macos (Developer ID + notary)
+    if: github.ref == 'refs/heads/dev'
+    needs: [plan, build-macos]
+    concurrency:
+      group: release-sign-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download unsigned binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned-macos-arm64
+          path: ${{ runner.temp }}/in
+
+      - name: Verify unsigned artifact digest
+        env:
+          EXPECTED_SHA: ${{ needs.build-macos.outputs.sha256 }}
+        run: |
+          bin="$RUNNER_TEMP/in/bloodshot-macos-arm64"
+          actual="$(shasum -a 256 "$bin" | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_SHA" ]] || {
+            echo "::error::Unsigned binary digest mismatch (expected $EXPECTED_SHA, got $actual)."
+            exit 1
+          }
+
+      - name: Require Apple notary identifiers
+        env:
+          KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          for name in KEY_ID ISSUER; do
+            [[ -n "${!name}" ]] || { echo "::error::Missing required release environment var: $name"; exit 1; }
+          done
+
+      - id: aws
+        name: Assume release signing role via OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/bloodshot-release
+          role-session-name: bloodshot-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+
+      - name: Import signing certificate into ephemeral keychain
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh \
+            APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
+            -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+
+      - id: sign
+        name: Sign, notarize, and verify update requirement
+        env:
+          BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          BLOODSHOT_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          BLOODSHOT_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bash .github/release/sign-macos.sh \
+            "$RUNNER_TEMP/in/bloodshot-macos-arm64" \
+            "$RUNNER_TEMP/out"
+          digest="$(awk '{ print $1 }' "$RUNNER_TEMP/out/bloodshot-${BLOODSHOT_VERSION}-macos-arm64.tar.gz.sha256")"
+          [[ -n "$digest" ]] || { echo "::error::Missing signed tarball SHA-256 output."; exit 1; }
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up signing credentials
+        if: always()
+        run: |
+          if [[ -f .github/release/macos-credentials.sh ]]; then
+            bash .github/release/macos-credentials.sh --cleanup "$RUNNER_TEMP/credentials"
+          else
+            security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
+            rm -rf "$RUNNER_TEMP/credentials"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-macos-arm64
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-macos:
+    name: verify-macos (unprivileged)
+    if: github.ref == 'refs/heads/dev'
+    needs: [plan, sign-macos]
+    concurrency:
+      group: release-verify-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+      EXPECTED_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+    steps:
+      - name: Check out release verification requirements only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download signed artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-macos-arm64
+          path: ${{ runner.temp }}/signed
+
+      - name: Verify digest, codesign update requirement, notarization, and smoke test
+        run: |
+          dir="$RUNNER_TEMP/signed"
+          tarball="$dir/bloodshot-${BLOODSHOT_VERSION}-macos-arm64.tar.gz"
+          actual="$(shasum -a 256 "$tarball" | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_SHA" ]] || { echo "::error::Signed tarball digest mismatch."; exit 1; }
+          (cd "$dir" && shasum -a 256 -c "bloodshot-${BLOODSHOT_VERSION}-macos-arm64.tar.gz.sha256")
+
+          check="$(mktemp -d)"
+          trap 'rm -rf "$check"' EXIT
+          tar -xzf "$tarball" -C "$check"
+          bin="$check/bloodshot"
+          [[ -x "$bin" ]] || { echo "::error::Tarball missing executable bloodshot binary."; exit 1; }
+
+          update_req="$(< .github/release/update-requirement.txt)"
+          [[ -n "$update_req" ]] || { echo "::error::update-requirement.txt is empty."; exit 1; }
+          /usr/bin/csreq -r "=$update_req" -t >/dev/null
+
+          codesign --verify --strict --check-notarization -R="$update_req" "$bin"
+          details="$(codesign --display --verbose=4 "$bin" 2>&1)"
+          grep -qx "TeamIdentifier=$BLOODSHOT_TEAM_ID" <<< "$details" || { echo "::error::Wrong TeamIdentifier"; exit 1; }
+          grep -q 'flags=.*(runtime)' <<< "$details" || { echo "::error::Hardened runtime missing"; exit 1; }
+          grep -q '^Timestamp=' <<< "$details" || { echo "::error::Secure timestamp missing"; exit 1; }
+
+          got="$("$bin" --version)"
+          [[ "$got" == *"$BLOODSHOT_VERSION"* ]] || {
+            echo "::error::Signed binary --version returned '$got', expected '$BLOODSHOT_VERSION'"
+            exit 1
+          }
+
+  publish:
+    name: publish (anoma.ly/release)
+    needs: [plan, sign-macos, verify-macos]
+    concurrency:
+      group: release-publish-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    if: github.ref == 'refs/heads/dev' && needs.plan.outputs.channel != 'check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BLOODSHOT_VERSION: ${{ needs.plan.outputs.version }}
+      BLOODSHOT_CHANNEL: ${{ needs.plan.outputs.channel }}
+      EXPECTED_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download signed artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-macos-arm64
+          path: ${{ runner.temp }}/signed
+
+      - name: Verify signed artifact digest
+        run: |
+          tarball="$RUNNER_TEMP/signed/bloodshot-${BLOODSHOT_VERSION}-macos-arm64.tar.gz"
+          [[ "$(sha256sum "$tarball" | awk '{ print $1 }')" == "$EXPECTED_SHA" ]] || exit 1
+
+      - name: Publish to anoma.ly/release via OIDC and verify served bytes
+        env:
+          MACOS_TARBALL: ${{ runner.temp }}/signed/bloodshot-${{ needs.plan.outputs.version }}-macos-arm64.tar.gz
+        run: bash .github/release/publish.sh

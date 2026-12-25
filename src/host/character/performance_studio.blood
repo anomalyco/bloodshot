@@ -1,0 +1,398 @@
+/// Local live retargeting HTTP server (pure-Blood port of `scripts/performance/studio.py`).
+/// Binds `127.0.0.1` only; the browser sends direction JSON (<= 4096 bytes), never paths or code.
+/// All functions are `priv` (visible across `namespace bloodshot`) to keep `unwired_export` flat.
+namespace bloodshot
+
+priv const PERF_STUDIO_MAX_HEAD: u64 = 16384u64
+priv const PERF_STUDIO_MAX_BODY: u64 = 4096u64
+
+pub struct PerfStudioHead {
+    pub method: str
+    pub path: str
+    pub origin: str
+    pub content_length: str
+    pub body_start: u64
+}
+
+priv fn perf_studio_replace_first(hay: [u8], needle: [u8], repl: [u8]) -> Vec<u8> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 || m > n {
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { out.push(hay[i]) }
+        return out
+    }
+    let limit = n - m + 1u64
+    for i in 0..limit {
+        let ok = for k in 0..m {
+            if hay[i + k] != needle[k] { break false }
+        } else { true }
+        if ok {
+            let out: Vec<u8> = Vec.with_capacity(n - m + repl.len())
+            for k in 0..i { out.push(hay[k]) }
+            for k in 0..repl.len() { out.push(repl[k]) }
+            for k in (i + m)..n { out.push(hay[k]) }
+            return out
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(hay[i]) }
+    out
+}
+
+priv fn perf_studio_find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4u64 { return .None }
+    let limit = raw.len() - 3u64
+    for i in 0..limit {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 &&
+           raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn perf_studio_parse_head(raw: [u8], body_start: u64) -> Option<PerfStudioHead> {
+    if body_start < 4u64 { return .None }
+    let text = std.text.from_utf8_lossy(raw[0..(body_start - 4u64)])
+    let len = text.len()
+    let line_end: u64 = 0u64
+    while line_end < len && text.byte(line_end) != 13u8 { line_end += 1u64 }
+    let req_line = text[0..line_end].clone()
+    let sp1: u64 = 0u64
+    while sp1 < req_line.len() && req_line.byte(sp1) != 32u8 { sp1 += 1u64 }
+    if sp1 == 0u64 || sp1 + 1u64 >= req_line.len() { return .None }
+    let sp2 = sp1 + 1u64
+    while sp2 < req_line.len() && req_line.byte(sp2) != 32u8 { sp2 += 1u64 }
+    if sp2 == sp1 + 1u64 { return .None }
+    let method = req_line[0..sp1].clone()
+    let path = req_line[(sp1 + 1u64)..sp2].clone()
+
+    let origin: str = ""
+    let content_length: str = "0"
+    let pos = line_end
+    while pos + 2u64 <= len {
+        if text.byte(pos) == 13u8 && text.byte(pos + 1u64) == 10u8 { pos += 2u64 }
+        else { break }
+        let end = pos
+        while end < len && text.byte(end) != 13u8 { end += 1u64 }
+        let line = text[pos..end].clone()
+        let colon: u64 = 0u64
+        while colon < line.len() && line.byte(colon) != 58u8 { colon += 1u64 }
+        if colon > 0u64 && colon < line.len() {
+            let key = perf_comp_ascii_lower(line[0..colon].clone().trim())
+            let val = line[(colon + 1u64)..line.len()].clone().trim()
+            if key == "origin" { origin = val }
+            else if key == "content-length" { content_length = val }
+        }
+        pos = end
+    }
+    .Some(PerfStudioHead {
+        method: move method,
+        path: move path,
+        origin: move origin,
+        content_length: move content_length,
+        body_start,
+    })
+}
+
+priv fn perf_studio_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn perf_studio_response(code: u64, reason: str, mime: str, body: [u8]) -> Vec<u8> {
+    let hdr: str =
+        "HTTP/1.1 $code $reason\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    let out: Vec<u8> = Vec.with_capacity(hdr.len() + body.len())
+    for i in 0..hdr.len() { out.push(hdr.byte(i)) }
+    for i in 0..body.len() { out.push(body[i]) }
+    out
+}
+
+priv fn perf_studio_err_422(msg: str) -> Vec<u8> {
+    let s: str = "{\"error\":"
+    s.push(std.json.encode(msg))
+    s.push("}")
+    let bytes = perf_studio_str_bytes(s)
+    perf_studio_response(422u64, "Unprocessable Entity", "application/json", bytes.view_of())
+}
+
+/// Bakes one direction JSON object and returns the report JSON with inline base64 `"glb"`
+/// (matches `compiler.py:studio_clip(target, bake(score, spec, target))`).
+priv fn perf_studio_clip_json(
+    score: PerfBehavScore, body_text: str, temp_root: str,
+) -> str needs { std.sys.Fs } fails { PerfError } {
+    let val = try { std.json.decode<std.json.Value>(body_text)? } catch {
+        std.json.Bad { .. } => fail PerfError { detail: "expected a direction object" }
+    }
+    if !(val is std.json.Value.Object { .. }) {
+        fail PerfError { detail: "expected a direction object" }
+    }
+    let changes = perf_json_style_changes(val)?
+    let spec = perf_style_specification(changes)?
+    let stage = perf_comp_make_stage(temp_root, ".bs-studio-")?
+    try {
+        let baked = perf_comp_bake(score, spec, stage)?
+        let glb_path = std.path.join(stage, "${spec.name}.glb")
+        let glb = try { std.sys.Fs.read(glb_path)? } catch {
+            std.sys.IoError { .. } => fail PerfError { detail: "cannot read baked GLB" }
+        }
+        let b64 = perf_json_base64(glb.view_of())
+        let rep = baked.report_json
+        if rep.len() < 2u64 || !rep.ends_with("}") {
+            fail PerfError { detail: "malformed baked report JSON" }
+        }
+        let out: str = rep[0..(rep.len() - 1u64)].clone()
+        out.push(",\"glb\":\"")
+        out.push(b64)
+        out.push("\"}")
+        perf_comp_remove_tree_quiet(stage)
+        out
+    } catch {
+        PerfError { detail } => {
+            perf_comp_remove_tree_quiet(stage)
+            fail PerfError { detail }
+        }
+    }
+}
+
+priv fn perf_studio_handle(
+    head: PerfStudioHead, body: [u8], origin: str, html: [u8],
+    score: PerfBehavScore, temp_root: str,
+) -> Vec<u8> needs { std.sys.Fs } {
+    if head.method == "GET" {
+        if head.path == "/" {
+            return perf_studio_response(200u64, "OK", "text/html; charset=utf-8", html)
+        }
+        let empty: Vec<u8> = []
+        return perf_studio_response(404u64, "Not Found", "text/plain; charset=utf-8", empty.view_of())
+    }
+    if head.method == "POST" {
+        if head.path != "/direct" || head.origin != origin {
+            let empty: Vec<u8> = []
+            return perf_studio_response(403u64, "Forbidden", "text/plain; charset=utf-8", empty.view_of())
+        }
+        let body_text = try {
+            let b = std.bytes.Bytes.new()
+            for i in 0..body.len() { b.push_byte(body[i]) }
+            b.to_str()?
+        } catch {
+            std.Malformed { .. } => return perf_studio_err_422("expected UTF-8 direction object")
+        }
+        return try {
+            let json = perf_studio_clip_json(score, body_text, temp_root)?
+            let bytes = perf_studio_str_bytes(json)
+            perf_studio_response(200u64, "OK", "application/json", bytes.view_of())
+        } catch {
+            PerfError { detail } => perf_studio_err_422(detail)
+        }
+    }
+    let empty: Vec<u8> = []
+    perf_studio_response(405u64, "Method Not Allowed", "text/plain; charset=utf-8", empty.view_of())
+}
+
+priv fn perf_studio_send_quiet(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send(fd, data)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn perf_studio_serve_conn(
+    fd: std.os.Fd, origin: str, html: [u8], score: PerfBehavScore, temp_root: str,
+) needs { std.sys.Net, std.sys.Fs } {
+    let rx = std.bytes.Bytes.new()
+    let head_end: Option<u64> = .None
+    while rx.len() < PERF_STUDIO_MAX_HEAD {
+        let got = try { std.sys.Net.recv_upto(fd, mut rx, 4096u64)? } catch {
+            std.sys.IoError { .. } => return
+        }
+        if got == 0u64 { break }
+        let found = perf_studio_find_header_end(rx.view_of())
+        if found is .Some(_) { head_end = found; break }
+    }
+    let .Some(body_start) = head_end else {
+        let empty: Vec<u8> = []
+        let resp = perf_studio_response(400u64, "Bad Request", "text/plain; charset=utf-8", empty.view_of())
+        perf_studio_send_quiet(fd, resp.view_of())
+        return
+    }
+    let .Some(head) = perf_studio_parse_head(rx.view_of(), body_start) else {
+        let empty: Vec<u8> = []
+        let resp = perf_studio_response(400u64, "Bad Request", "text/plain; charset=utf-8", empty.view_of())
+        perf_studio_send_quiet(fd, resp.view_of())
+        return
+    }
+    if head.method == "POST" {
+        if head.path != "/direct" || head.origin != origin {
+            let empty: Vec<u8> = []
+            let resp = perf_studio_response(403u64, "Forbidden", "text/plain; charset=utf-8", empty.view_of())
+            perf_studio_send_quiet(fd, resp.view_of())
+            return
+        }
+        let size = try { std.num.parse_u64(head.content_length)? } catch {
+            std.Malformed { .. } => {
+                let resp = perf_studio_err_422("expected small direction object")
+                perf_studio_send_quiet(fd, resp.view_of())
+                return
+            }
+            std.Overflow { .. } => {
+                let resp = perf_studio_err_422("expected small direction object")
+                perf_studio_send_quiet(fd, resp.view_of())
+                return
+            }
+        }
+        if size == 0u64 || size > PERF_STUDIO_MAX_BODY {
+            let resp = perf_studio_err_422("expected small direction object")
+            perf_studio_send_quiet(fd, resp.view_of())
+            return
+        }
+        let need = body_start + size
+        while rx.len() < need {
+            let got = try { std.sys.Net.recv_upto(fd, mut rx, need - rx.len())? } catch {
+                std.sys.IoError { .. } => return
+            }
+            if got == 0u64 {
+                let resp = perf_studio_err_422("truncated direction body")
+                perf_studio_send_quiet(fd, resp.view_of())
+                return
+            }
+        }
+        let view = rx.view_of()
+        let resp = perf_studio_handle(head, view[body_start..need], origin, html, score, temp_root)
+        perf_studio_send_quiet(fd, resp.view_of())
+        return
+    }
+    let empty: Vec<u8> = []
+    let resp = perf_studio_handle(head, empty.view_of(), origin, html, score, temp_root)
+    perf_studio_send_quiet(fd, resp.view_of())
+}
+
+/// Serves `folder/index.html` (with `data-live="1"`) and `POST /direct` on `127.0.0.1:port`.
+priv fn perf_studio_serve(folder: str, port_i: i64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio } fails { PerfError } {
+    if port_i < 0 || port_i > 65535 {
+        fail PerfError { detail: "invalid port" }
+    }
+    let score_val = perf_comp_read_json_obj(std.path.join(folder, "source.score.json"))?
+    let score = perf_json_behav_score_decode(score_val)?
+    let html_path = std.path.join(folder, "index.html")
+    let raw_html = try { std.sys.Fs.read(html_path)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot read $html_path" }
+    }
+    let html = perf_studio_replace_first(raw_html.view_of(), b"data-live=\"0\"", b"data-live=\"1\"")
+    let port_u16: u16 = try { std.num.parse_u16("$port_i")? } catch {
+        std.Malformed { .. } => fail PerfError { detail: "invalid port" }
+        std.Overflow { .. } => fail PerfError { detail: "invalid port" }
+    }
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port_u16), std.sys.ListenOptions { backlog: 16 })?
+    } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot bind 127.0.0.1:$port_i" }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let bound = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => fail PerfError { detail: "cannot read bound studio port" }
+    }
+    let origin = "http://127.0.0.1:$bound"
+    if !bloodshot.write_stdout("$origin/\n") {
+        fail PerfError { detail: "cannot write studio URL to stdout" }
+    }
+    let temp_root = perf_ext_temp_root()
+    while true {
+        let client = try { std.sys.Net.accept(listener)? } catch {
+            std.sys.IoError { .. } => break
+        }
+        perf_studio_serve_conn(client, origin, html.view_of(), score, temp_root)
+        let _ = try { std.sys.Net.close(move client)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "perf studio: replace_first, HTTP routing, origin guard, and live bake" {
+    let patched = perf_studio_replace_first(
+        b"<body data-live=\"0\" data-live=\"0\">", b"data-live=\"0\"", b"data-live=\"1\"",
+    )
+    assert std.text.from_utf8_lossy(patched.view_of()) == "<body data-live=\"1\" data-live=\"0\">"
+
+    let raw_get = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n"
+    let .Some(ge) = perf_studio_find_header_end(raw_get) else { assert false; return }
+    let .Some(gh) = perf_studio_parse_head(raw_get, ge) else { assert false; return }
+    assert gh.method == "GET" && gh.path == "/"
+
+    let take = perf_behav_test_source(true)
+    let score = perf_behav_reduce_take(take, .None)?
+    let origin = "http://127.0.0.1:9999"
+    let html = b"<html data-live=\"1\"></html>"
+    let empty: Vec<u8> = []
+
+    provide { std.sys.SystemFs, std.sys.Net.Live } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bloodshot-perf-studio")
+        let tmp = "target/bloodshot_perf_studio_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(tmp)?
+        defer { std.sys.Fs.remove_tree(tmp) ?? () }
+
+        let r200 = std.text.from_utf8_lossy(
+            perf_studio_handle(gh, empty.view_of(), origin, html, score, tmp).view_of(),
+        )
+        assert r200.starts_with("HTTP/1.1 200 OK\r\n") && r200.contains("data-live=\"1\"")
+
+        let h404 = PerfStudioHead {
+            method: "GET", path: "/nope", origin: "",
+            content_length: "0", body_start: 0u64,
+        }
+        let r404 = std.text.from_utf8_lossy(
+            perf_studio_handle(h404, empty.view_of(), origin, html, score, tmp).view_of(),
+        )
+        assert r404.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        let h403 = PerfStudioHead {
+            method: "POST", path: "/direct", origin: "http://evil.test",
+            content_length: "2", body_start: 0u64,
+        }
+        let r403 = std.text.from_utf8_lossy(
+            perf_studio_handle(h403, b"{}", origin, html, score, tmp).view_of(),
+        )
+        assert r403.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        let h422 = PerfStudioHead {
+            method: "POST", path: "/direct", origin: origin.clone(),
+            content_length: "2", body_start: 0u64,
+        }
+        let r422 = std.text.from_utf8_lossy(
+            perf_studio_handle(h422, b"[]", origin, html, score, tmp).view_of(),
+        )
+        assert r422.starts_with("HTTP/1.1 422 Unprocessable Entity\r\n")
+        assert r422.contains("expected a direction object")
+
+        let hok = PerfStudioHead {
+            method: "POST", path: "/direct", origin: origin.clone(),
+            content_length: "14", body_start: 0u64,
+        }
+        let rok = std.text.from_utf8_lossy(
+            perf_studio_handle(hok, b"{\"mass_kg\":12}", origin, html, score, tmp).view_of(),
+        )
+        assert rok.starts_with("HTTP/1.1 200 OK\r\n") && rok.contains("\"glb\":\"Z2xURg")
+
+        // Loopback socket round-trip: oversized Content-Length is rejected with 422 immediately.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let lo = "http://127.0.0.1:$port"
+        let cli_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close(move cli_fd) ?? () }
+        let req = "POST /direct HTTP/1.1\r\nOrigin: $lo\r\nContent-Length: 5000\r\n\r\n"
+        let req_b = perf_studio_str_bytes(req)
+        std.sys.Net.send(cli_fd, req_b.view_of())?
+        let srv_fd = std.sys.Net.accept(listener)?
+        perf_studio_serve_conn(srv_fd, lo, html, score, tmp)
+        std.sys.Net.close(move srv_fd)?
+        let reply = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(cli_fd, mut reply, 1024u64)? > 0u64 {}
+        let reply_s = std.text.from_utf8_lossy(reply.view_of())
+        assert reply_s.starts_with("HTTP/1.1 422 Unprocessable Entity\r\n")
+        assert reply_s.contains("expected small direction object")
+    }
+}

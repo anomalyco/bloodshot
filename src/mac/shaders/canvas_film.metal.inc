@@ -1,0 +1,90 @@
+// Every float texture here is linear and premultiplied.
+
+// An 8-bit sRGB raster, exactly. The sampler decodes sRGB to about 12 linear bits, which puts dark
+// codes up to 0.4 of a step from where they belong, so `src` is a view of the stored codes.
+struct FilmLoad {
+    uint2 origin;
+    uint2 pad;
+    float light[256];
+};
+kernel void film_load(texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::write> film [[texture(1)]],
+                      constant FilmLoad &u [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 p = gid + u.origin;
+    float4 c = src.read(p);
+    uint3 code = uint3(c.rgb * 255.0f + 0.5f);
+    film.write(float4(u.light[code.r], u.light[code.g], u.light[code.b], c.a), p);
+}
+
+struct FilmSum {
+    float weight;
+    uint first;
+};
+kernel void film_sum(texture2d<float, access::read> src [[texture(0)]],
+                     texture2d<float, access::read_write> sum [[texture(1)]],
+                     constant FilmSum &u [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    float4 c = src.read(p) * u.weight;
+    sum.write(u.first ? c : sum.read(p) + c, p);
+}
+
+// Screen-static and uniform in [0, 1). White rather than the interleaved gradient noise pkg/ui
+// already added to an 8-bit raster: the same pattern twice would line up and band.
+inline float film_noise(uint2 p, uint channel) {
+    return float(bs_pcg(bs_pcg(bs_pcg(p.x) + p.y) + channel) >> 8) * (1.0f / 16777216.0f);
+}
+
+// A channel that sits on a code keeps it, so flat colours and untouched pictures stay clean.
+inline float film_code(float v, float noise) {
+    float near = round(v);
+    return abs(v - near) < 0.0625f ? near : floor(v + noise);
+}
+
+kernel void film_bgra(texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::write> dst [[texture(1)]],
+                      constant uint &premultiplied [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    float4 c = src.read(p);
+    float4 v = float4(sf_to_srgb(c.rgb), saturate(c.a)) * 255.0f;
+    float n = premultiplied || v.a >= 254.5f ? film_noise(p, 0u) : 0.5f;
+    dst.write(float4(film_code(v.r, n), film_code(v.g, n), film_code(v.b, n), film_code(v.a, n)) * (1.0f / 255.0f), p);
+}
+
+inline float3 film_ycc(float3 rgb) {
+    float y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    return float3(y, (rgb.b - y) * (1.0f / 1.8556f), (rgb.r - y) * (1.0f / 1.5748f));
+}
+
+// One thread per 2 x 2 block. Chroma sits on the left column between the two rows, where H.264 and
+// HEVC players expect it when a file does not say.
+kernel void film_420(texture2d<float, access::read> src [[texture(0)]],
+                     texture2d<float, access::write> luma [[texture(1)]],
+                     texture2d<float, access::write> chroma [[texture(2)]],
+                     constant uint &depth [[buffer(0)]], uint2 block [[thread_position_in_grid]]) {
+    uint2 o = block * 2u;
+    float scale = float(1u << (depth - 8u));
+    float store = depth == 8u ? 1.0f / 255.0f : float(1u << (16u - depth)) / 65535.0f;
+    float2 cc = 0.0f;
+    for (uint j = 0u; j < 2u; ++j) {
+        cc += 0.125f * film_ycc(sf_to_srgb(src.read(uint2(max(o.x, 1u) - 1u, o.y + j)).rgb)).yz;
+        for (uint i = 0u; i < 2u; ++i) {
+            uint2 p = o + uint2(i, j);
+            float3 v = film_ycc(sf_to_srgb(src.read(p).rgb));
+            cc += (i == 0u ? 0.25f : 0.125f) * v.yz;
+            float y = floor((16.0f + 219.0f * v.x) * scale + film_noise(p, 0u));
+            luma.write(float4(min(y, 235.0f * scale) * store), p);
+        }
+    }
+    float2 noise = float2(film_noise(o, 1u), film_noise(o, 2u));
+    float2 code = clamp(floor((128.0f + 224.0f * cc) * scale + noise), 16.0f * scale, 240.0f * scale);
+    chroma.write(float4(code * store, 0.0f, 0.0f), block);
+}
+
+kernel void film_444(texture2d<float, access::read> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     constant uint &straight [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    float4 c = src.read(p);
+    c.a = saturate(c.a);
+    if (straight) c.rgb = c.a * 65535.0f >= 0.5f ? c.rgb / c.a : 0.0f;  // no colour under alpha 0
+    float3 v = film_ycc(sf_to_srgb(c.rgb));
+    float3 code = float3(16.0f + 219.0f * v.x, 128.0f + 224.0f * v.yz) * (256.0f / 65535.0f);
+    dst.write(float4(c.a, code), p);
+}

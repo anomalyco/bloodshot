@@ -1,0 +1,382 @@
+/// Pure-Blood headless audio spectrogram + waveform RGBA8 renderer (`audio_spec`).
+///
+/// Reuses `audio.fft_radix2_inplace` with a periodic Hann window, log-frequency vertical axis
+/// (`max_hz` at the top of the spectrogram, `min_hz` at the bottom), configurable dBFS floor and
+/// ceiling (default `-90..0 dBFS`), and a perceptually uniform 9-stop magma colormap. Also renders
+/// a zoomed `+-half_window_ms` loop-seam waveform strip (`render_seam_waveform_rgba8`).
+/// Performs zero filesystem I/O; callers encode the returned `RGBA8` buffer via `measure_png.blood`.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap` until wired into the CLI.
+namespace bloodshot
+
+priv const AS_LN10: f64 = 2.302585092994046
+
+/// 9-stop perceptually uniform magma sRGB ramp (`t = 0.0, 0.125, ..., 1.0`).
+priv const AS_MAGMA_R: [u8; 9] = [0u8, 24u8, 81u8, 130u8, 183u8, 230u8, 251u8, 254u8, 252u8]
+priv const AS_MAGMA_G: [u8; 9] = [0u8, 15u8, 18u8, 37u8, 55u8, 81u8, 135u8, 194u8, 253u8]
+priv const AS_MAGMA_B: [u8; 9] = [4u8, 61u8, 124u8, 129u8, 121u8, 100u8, 97u8, 135u8, 191u8]
+
+/// Layout and analysis settings for `render_spectrogram_rgba8`.
+@derive(Copy)
+pub struct SpecStyle {
+    pub width: u32 = 1024u32
+    pub height: u32 = 512u32
+    /// Top waveform strip height in pixels (`0` renders spectrogram only).
+    pub waveform_height: u32 = 96u32
+    /// `1` for mono, `2` for interleaved stereo (`0` defaults to `1`).
+    pub channels: u32 = 1u32
+    /// FFT window length (rounded up to a power of two in `64..32768`).
+    pub fft_size: u32 = 2048u32
+    pub min_hz: f32 = 20.0
+    pub max_hz: f32 = 20000.0
+    pub floor_db: f32 = -90.0
+    pub ceil_db: f32 = 0.0
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn as_sanitize(x: f32) -> f32 {
+    if std.f32.is_finite(x) { audio.clamp_f32(x, -1.0, 1.0) } else { 0.0 }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn as_magma(t_in: f64) -> (u8, u8, u8) {
+    let t = if !std.f64.is_finite(t_in) || t_in <= 0.0 { 0.0 } else if t_in >= 1.0 { 1.0 } else { t_in }
+    let scaled = t * 8.0
+    let i0 = std.f64.floor(scaled).to_u64()
+    if i0 >= 8 { return (AS_MAGMA_R[8], AS_MAGMA_G[8], AS_MAGMA_B[8]) }
+    let f = scaled - i0.to_f64()
+    let r = AS_MAGMA_R[i0].to_f64() + (AS_MAGMA_R[i0 + 1].to_f64() - AS_MAGMA_R[i0].to_f64()) * f
+    let g = AS_MAGMA_G[i0].to_f64() + (AS_MAGMA_G[i0 + 1].to_f64() - AS_MAGMA_G[i0].to_f64()) * f
+    let b = AS_MAGMA_B[i0].to_f64() + (AS_MAGMA_B[i0 + 1].to_f64() - AS_MAGMA_B[i0].to_f64()) * f
+    (
+        std.f64.floor(r + 0.5).to_u64().to_u8(),
+        std.f64.floor(g + 0.5).to_u64().to_u8(),
+        std.f64.floor(b + 0.5).to_u64().to_u8(),
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn as_put_px(mut rgba: Vec<u8>, w: u64, x: u64, y: u64, rgb: (u8, u8, u8)) {
+    let off = (y * w + x) * 4
+    rgba[off] = rgb.0
+    rgba[off + 1] = rgb.1
+    rgba[off + 2] = rgb.2
+    rgba[off + 3] = 255u8
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn as_mono_sample(samples: [f32], frame: u64, ch: u64) -> f32 {
+    if ch == 1 {
+        as_sanitize(samples[frame])
+    } else {
+        0.5 * (as_sanitize(samples[frame * ch]) + as_sanitize(samples[frame * ch + 1]))
+    }
+}
+
+priv fn as_freq_bounds(sr: u32, spec: SpecStyle) -> (f64, f64) {
+    let nyq = sr.to_f64() * 0.5
+    let lo_raw = if std.f32.is_finite(spec.min_hz) && spec.min_hz > 1.0 { spec.min_hz.to_f64() } else { 20.0 }
+    let hi_raw = if std.f32.is_finite(spec.max_hz) && spec.max_hz > 0.0 { spec.max_hz.to_f64() } else { nyq }
+    let hi = if hi_raw > nyq { nyq } else { hi_raw }
+    let lo = if lo_raw >= hi { hi * 0.25 } else { lo_raw }
+    (if lo > 0.5 { lo } else { 0.5 }, if hi > 1.0 { hi } else { 1.0 })
+}
+
+@derive(Copy)
+priv struct WaveStripSpec { frames: u64, ch: u64, w: u64, wf_h: u64 }
+
+priv fn as_draw_waveform_strip(mut rgba: Vec<u8>, samples: [f32], sp: WaveStripSpec) {
+    let frames = sp.frames
+    let ch = sp.ch
+    let w = sp.w
+    let wf_h = sp.wf_h
+    if wf_h == 0 { return }
+    let mid_y = wf_h / 2
+    for y in 0..wf_h {
+        let is_mid = y == mid_y
+        let is_sep = y + 1 == wf_h
+        let r: u8 = if is_sep { 56u8 } else if is_mid { 38u8 } else { 10u8 }
+        let g: u8 = if is_sep { 52u8 } else if is_mid { 36u8 } else { 10u8 }
+        let b: u8 = if is_sep { 68u8 } else if is_mid { 48u8 } else { 16u8 }
+        for x in 0..w { as_put_px(mut rgba, w, x, y, (r, g, b)) }
+    }
+    if frames == 0 || wf_h < 3 { return }
+    let half_h = (wf_h - 1).to_f64() * 0.5
+    for x in 0..w {
+        let f0 = (x * frames) / w
+        let f1_raw = ((x + 1) * frames) / w
+        let f1 = if f1_raw > f0 { f1_raw } else { f0 + 1 }
+        let lo: f64 = 1.0
+        let hi: f64 = -1.0
+        let sq: f64 = 0.0
+        for fi in f0..f1 {
+            let s = as_mono_sample(samples, fi, ch).to_f64()
+            if s < lo { lo = s }
+            if s > hi { hi = s }
+            sq += s * s
+        }
+        let rms = std.f64.sqrt(sq / (f1 - f0).to_f64())
+        let y_top = std.f64.floor((1.0 - hi) * half_h + 0.5).to_u64()
+        let y_bot = std.f64.floor((1.0 - lo) * half_h + 0.5).to_u64()
+        let yt = if y_top >= wf_h { wf_h - 1 } else { y_top }
+        let yb = if y_bot >= wf_h { wf_h - 1 } else { y_bot }
+        for y in yt..=yb { as_put_px(mut rgba, w, x, y, (145u8, 86u8, 168u8)) }
+        let r_top = std.f64.floor((1.0 - rms) * half_h + 0.5).to_u64()
+        let r_bot = std.f64.floor((1.0 + rms) * half_h + 0.5).to_u64()
+        let rt = if r_top >= wf_h { wf_h - 1 } else { r_top }
+        let rb = if r_bot >= wf_h { wf_h - 1 } else { r_bot }
+        for y in rt..=rb { as_put_px(mut rgba, w, x, y, (248u8, 178u8, 122u8)) }
+    }
+}
+
+/// Renders a mono or interleaved-stereo PCM slice into a tightly packed `RGBA8` image
+/// (`spec.width * spec.height * 4` bytes) with an optional top waveform strip and a log-frequency
+/// magma spectrogram below it. Non-finite samples are treated as silence.
+priv fn render_spectrogram_rgba8(samples: [f32], sample_rate: u32, spec: SpecStyle) -> Vec<u8> {
+    let w = spec.width.to_u64()
+    let h = spec.height.to_u64()
+    if w == 0 || h == 0 { return [] }
+    let sr = if sample_rate == 0u32 { audio.SR } else { std.num.min<u32>(sample_rate, 768000u32) }
+    let ch: u64 = if spec.channels >= 2u32 { 2 } else { 1 }
+    let frames = samples.len() / ch
+    let wf_h = std.num.min<u64>(spec.waveform_height.to_u64(), h)
+    let spec_h = h - wf_h
+
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    as_draw_waveform_strip(mut rgba, samples, WaveStripSpec { frames, ch, w, wf_h })
+    if spec_h == 0 { return rgba }
+
+    let (fr0, fg0, fb0) = as_magma(0.0)
+    if frames == 0 {
+        for y in wf_h..h {
+            for x in 0..w { as_put_px(mut rgba, w, x, y, (fr0, fg0, fb0)) }
+        }
+        return rgba
+    }
+
+    // Reuse AudioSpectrum's radix-2 sizing & periodic Hann window.
+    let ws = AudioSpectrum.new(spec.fft_size.to_u64())
+    let n = ws.window.len()
+    let half = n / 2
+    let bin_hz = sr.to_f64() / n.to_f64()
+    let mag: Vec<f64> = Vec.filled(half + 1, 0.0)
+
+    let (lo_hz, hi_hz) = as_freq_bounds(sr, spec)
+    let log_ratio = hi_hz / lo_hz
+    let floor_db = if std.f32.is_finite(spec.floor_db) { spec.floor_db.to_f64() } else { -90.0 }
+    let ceil_raw = if std.f32.is_finite(spec.ceil_db) { spec.ceil_db.to_f64() } else { 0.0 }
+    let ceil_db = if ceil_raw > floor_db + 1.0e-3 { ceil_raw } else { floor_db + 1.0 }
+    let inv_span = 1.0 / (ceil_db - floor_db)
+
+    // Precompute each spectrogram row's center/edge FFT bin coordinate (top = hi_hz, bottom = lo_hz).
+    let row_bin: Vec<f64> = Vec.with_capacity(spec_h)
+    let row_lo: Vec<f64> = Vec.with_capacity(spec_h)
+    let row_hi: Vec<f64> = Vec.with_capacity(spec_h)
+    let sh_f = spec_h.to_f64()
+    for sy in 0..spec_h {
+        let f_hi = 1.0 - sy.to_f64() / sh_f
+        let f_mid = 1.0 - (sy.to_f64() + 0.5) / sh_f
+        let f_lo = 1.0 - (sy.to_f64() + 1.0) / sh_f
+        row_lo.push(lo_hz * std.f64.pow(log_ratio, f_lo) / bin_hz)
+        row_bin.push(lo_hz * std.f64.pow(log_ratio, f_mid) / bin_hz)
+        row_hi.push(lo_hz * std.f64.pow(log_ratio, f_hi) / bin_hz)
+    }
+
+    // Hann coherent gain is 0.5 -> unit sine peak is 4 * |X[k]| / N (2 * |X[k]| / N at DC/Nyquist).
+    let scale_ac = 4.0 / n.to_f64()
+    let scale_dc = 2.0 / n.to_f64()
+    let inv_sqrt2 = 0.7071067811865475
+
+    for x in 0..w {
+        let centre = (x * frames + frames / (2 * w)) / w
+        let c_clamped = if centre >= frames { frames - 1 } else { centre }
+        for i in 0..n {
+            let fi_i = c_clamped.to_i64() + i.to_i64() - half.to_i64()
+            if fi_i < 0 || fi_i.to_u64() >= frames {
+                ws.re[i] = 0.0
+                ws.im[i] = 0.0
+            } else {
+                let fi = fi_i.to_u64()
+                let win = ws.window[i]
+                if ch == 1 {
+                    ws.re[i] = as_sanitize(samples[fi]) * win
+                    ws.im[i] = 0.0
+                } else {
+                    // Pack L + iR into one complex FFT; fold mirrored bins to preserve anti-phase energy.
+                    ws.re[i] = as_sanitize(samples[fi * 2]) * win
+                    ws.im[i] = as_sanitize(samples[fi * 2 + 1]) * win
+                }
+            }
+        }
+        audio.fft_radix2_inplace(mut ws.re, mut ws.im, n)
+        for k in 0..=half {
+            let rk = ws.re[k].to_f64()
+            let ik = ws.im[k].to_f64()
+            let e = rk * rk + ik * ik
+            let amp = if ch == 1 {
+                std.f64.sqrt(e) * (if k == 0 || k == half { scale_dc } else { scale_ac })
+            } else if k == 0 || k == half {
+                std.f64.sqrt(e) * inv_sqrt2 * scale_dc
+            } else {
+                let j = n - k
+                let rj = ws.re[j].to_f64()
+                let ij = ws.im[j].to_f64()
+                // |Z[k]|^2 + |Z[N-k]|^2 = 2(|L[k]|^2 + |R[k]|^2) -> RMS of L,R is sqrt(sum / 4).
+                std.f64.sqrt((e + rj * rj + ij * ij) * 0.25) * scale_ac
+            }
+            mag[k] = amp
+        }
+
+        for sy in 0..spec_h {
+            let blo = row_lo[sy]
+            let bhi = row_hi[sy]
+            let amp: f64 = if bhi - blo > 1.0 {
+                // Peak-hold across bins spanned by a high-frequency row so narrow tones never vanish.
+                let k0 = std.num.min<u64>(half, std.f64.floor(std.f64.max(blo, 0.0)).to_u64())
+                let k1 = std.num.min<u64>(half, std.f64.ceil(std.f64.max(bhi, 0.0)).to_u64())
+                let best: f64 = 0.0
+                for k in k0..=k1 {
+                    if mag[k] > best { best = mag[k] }
+                }
+                best
+            } else {
+                let bf = std.f64.max(0.0, std.f64.min(row_bin[sy], half.to_f64()))
+                let k0 = std.f64.floor(bf).to_u64()
+                let k1 = if k0 + 1 <= half { k0 + 1 } else { half }
+                let frac = bf - k0.to_f64()
+                mag[k0] + (mag[k1] - mag[k0]) * frac
+            }
+            let db = if amp <= 1.0e-12 { -240.0 } else { 20.0 * (std.f64.ln(amp) / AS_LN10) }
+            let (r, g, b) = as_magma((db - floor_db) * inv_span)
+            as_put_px(mut rgba, w, x, wf_h + sy, (r, g, b))
+        }
+    }
+    rgba
+}
+
+/// Renders a zoomed `[-half_window_ms, +half_window_ms]` waveform strip wrapped across the cyclic
+/// loop boundary (`end -> start`) into `width * height * 4` RGBA8 bytes. `half_window_ms <= 0`
+/// defaults to `20.0` ms. The seam sits at `x = width / 2` marked with a vertical accent line.
+priv fn render_seam_waveform_rgba8(
+    samples: [f32], sample_rate: u32, channels: u32, width: u32, height: u32, half_window_ms: f32,
+) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 { return [] }
+    let sr = if sample_rate == 0u32 { audio.SR } else { std.num.min<u32>(sample_rate, 768000u32) }
+    let ch: u64 = if channels >= 2u32 { 2 } else { 1 }
+    let frames = samples.len() / ch
+    let win_ms = if std.f32.is_finite(half_window_ms) && half_window_ms > 0.0 {
+        half_window_ms.to_f64()
+    } else {
+        20.0
+    }
+    let half_f = std.num.max<u64>(1, std.f64.floor(sr.to_f64() * win_ms * 0.001 + 0.5).to_u64())
+    let total_f = half_f * 2
+
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let mid_x = w / 2
+    let mid_y = h / 2
+    for y in 0..h {
+        for x in 0..w {
+            if x == mid_x {
+                as_put_px(mut rgba, w, x, y, (220u8, 68u8, 88u8))
+            } else if y == mid_y {
+                as_put_px(mut rgba, w, x, y, (48u8, 48u8, 60u8))
+            } else {
+                as_put_px(mut rgba, w, x, y, (10u8, 10u8, 16u8))
+            }
+        }
+    }
+    if frames == 0 { return rgba }
+
+    let half_h = (h - 1).to_f64() * 0.5
+    let prev_y: u64 = mid_y
+    for x in 0..w {
+        let i0 = (x * total_f) / w
+        let i1_raw = ((x + 1) * total_f) / w
+        let i1 = if i1_raw > i0 { i1_raw } else { i0 + 1 }
+        let lo: f64 = 1.0
+        let hi: f64 = -1.0
+        for k in i0..i1 {
+            // k in 0..half_f -> tail before seam; k in half_f..2*half_f -> head after seam.
+            let rel = k.to_i64() - half_f.to_i64()
+            let fm = frames.to_i64()
+            let fi = (((rel % fm) + fm) % fm).to_u64()
+            let s = as_mono_sample(samples, fi, ch).to_f64()
+            if s < lo { lo = s }
+            if s > hi { hi = s }
+        }
+        let y_top = std.num.min<u64>(h - 1, std.f64.floor((1.0 - hi) * half_h + 0.5).to_u64())
+        let y_bot = std.num.min<u64>(h - 1, std.f64.floor((1.0 - lo) * half_h + 0.5).to_u64())
+        let draw_lo = if x > 0 && prev_y < y_top { prev_y } else { y_top }
+        let draw_hi = if x > 0 && prev_y > y_bot { prev_y } else { y_bot }
+        for y in draw_lo..=draw_hi {
+            as_put_px(mut rgba, w, x, y, (252u8, 224u8, 150u8))
+        }
+        prev_y = (y_top + y_bot) / 2
+    }
+    rgba
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "audio_spec: silence and NaN produce exact magma floor color and exact buffer size" {
+    let sr: u32 = 48000u32
+    let pcm: Vec<f32> = Vec.filled(4800, 0.0)
+    pcm[100] = std.f32.from_bits(0x7FC0_0000u32)
+    let style = SpecStyle { width: 32u32, height: 64u32, waveform_height: 0u32, fft_size: 1024u32 }
+    let img = render_spectrogram_rgba8(pcm.view_of(), sr, style)
+    assert img.len() == 32 * 64 * 4
+    for i in 0..(32u64 * 64u64) {
+        let off = i * 4
+        assert img[off] == 0u8 && img[off + 1] == 0u8 && img[off + 2] == 4u8 && img[off + 3] == 255u8
+    }
+}
+
+test "audio_spec: 440 Hz sine peaks at the expected log-frequency row (mono and stereo)" {
+    let sr: u32 = 48000u32
+    let frames: u64 = 12000
+    let mono: Vec<f32> = Vec.with_capacity(frames)
+    let stereo: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let s = (0.8 * std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / sr.to_f64())).to_f32()
+        mono.push(s)
+        stereo.push(s)
+        stereo.push(-s) // anti-phase stereo must still show full 440 Hz energy
+    }
+    let wf_h: u32 = 24u32
+    let spec_h: u32 = 128u32
+    let style = SpecStyle {
+        width: 16u32, height: wf_h + spec_h, waveform_height: wf_h,
+        channels: 1u32, fft_size: 4096u32, min_hz: 20.0, max_hz: 20000.0,
+    }
+    let img = render_spectrogram_rgba8(mono.view_of(), sr, style)
+    assert img.len() == 16 * 152 * 4
+
+    // Expected row for 440 Hz: frac = ln(440/20) / ln(20000/20), sy = (1 - frac) * spec_h.
+    let frac = std.f64.ln(440.0 / 20.0) / std.f64.ln(20000.0 / 20.0)
+    let expected_sy = (1.0 - frac) * spec_h.to_f64()
+
+    let col: u64 = 8
+    let best_sy: u64 = 0
+    let best_lum: u64 = 0
+    for sy in 0..spec_h.to_u64() {
+        let off = ((wf_h.to_u64() + sy) * 16 + col) * 4
+        let lum = img[off].to_u64() + img[off + 1].to_u64() + img[off + 2].to_u64()
+        if lum > best_lum { best_lum = lum; best_sy = sy }
+    }
+    assert best_lum > 500
+    assert (best_sy.to_f64() + 0.5 - expected_sy).abs() <= 2.0
+
+    let st_style = SpecStyle { channels: 2u32, ..style }
+    let st_img = render_spectrogram_rgba8(stereo.view_of(), sr, st_style)
+    let st_off = ((wf_h.to_u64() + best_sy) * 16 + col) * 4
+    let st_lum = st_img[st_off].to_u64() + st_img[st_off + 1].to_u64() + st_img[st_off + 2].to_u64()
+    assert st_lum > 500
+
+    // Seam waveform zoom strip returns exact size and marks the center seam.
+    let seam = render_seam_waveform_rgba8(mono.view_of(), sr, 1u32, 80u32, 40u32, 20.0)
+    assert seam.len() == 80 * 40 * 4
+    assert seam[40 * 4] == 220u8 && seam[40 * 4 + 3] == 255u8
+}

@@ -1,0 +1,563 @@
+/// Finds Bloodshot authoring APIs, CLI commands, film call sites and recipes in this checkout.
+/// Backing tool for `./scripts/bloodshot catalog`. Uses only `std` so `blood run` stays self-contained.
+namespace tools.catalog
+
+priv const USAGE: str = "usage: bloodshot catalog [-h] [--json] [--limit N] [query ...]"
+priv const HELP: str =
+    "usage: bloodshot catalog [-h] [--json] [--limit N] [query ...]\n\nFind Bloodshot authoring APIs, film call sites and recipes in this checkout.\n\npositional arguments:\n  query       words, substring or qualified name\n\noptions:\n  -h, --help  show this help message and exit\n  --json      one object; omit query for the full index\n  --limit N   positive result count (default: 7, or 12 for JSON search)\n"
+
+priv struct Refused { detail: str }
+priv struct Example { kind: str, source: str, code: str }
+priv struct Args { query: str, json: bool, limit: Option<u64>, help: bool }
+priv struct Index { entries: Vec<Entry>, by_name: Map<str, u64>, films: Map<str, str> }
+
+priv struct Entry {
+    kind: str, name: str, source: str, summary: str
+    namespace_: Option<str> = .None, module: Option<str> = .None, section: Option<str> = .None, signature: Option<str> = .None
+    steps: Option<Vec<str>> = .None, controls: Option<Vec<str>> = .None, animatable: Option<Vec<str>> = .None,
+    easing: Option<Vec<str>> = .None
+    variants: Option<Vec<str>> = .None, methods: Option<Vec<str>> = .None, commands: Option<Vec<str>> = .None,
+    examples: Option<Vec<Example>> = .None
+}
+
+priv fn put_entry(mut idx: Index, move e: Entry) {
+    if idx.by_name.get_cloned_str(e.name) is .Some(i) { idx.entries[i] = move e; return }
+    let key = e.name.clone(); idx.by_name.insert(move key, idx.entries.len()); idx.entries.push(move e)
+}
+priv fn get_idx(idx: Index, name: str) -> Option<u64> { idx.by_name.get_cloned_str(name) }
+priv fn entry_sig(idx: Index, name: str) -> str {
+    if get_idx(idx, name) is .Some(i) && idx.entries[i].signature is .Some(s) { s.clone() } else { "" }
+}
+priv fn entry_src(idx: Index, name: str) -> str { if get_idx(idx, name) is .Some(i) { idx.entries[i].source.clone() } else { "" } }
+priv struct RecipeSpec { name: str, source: str, section: str = "" }
+
+priv fn to_vec(xs: [str]) -> Vec<str> {
+    let v: Vec<str> = []; for x in xs { v.push(x.clone()) }; v
+}
+
+priv fn recipe(spec: RecipeSpec, summary: str, controls: [str], cmds: [str]) -> Entry {
+    let e = Entry { kind: "recipe", name: spec.name.clone(), source: spec.source.clone(), summary: summary.clone() }
+    e.steps = .Some([])
+    if spec.section.len() > 0 { e.section = .Some(spec.section.clone()) }
+    if controls.len() > 0 { e.controls = .Some(to_vec(controls)) }
+    e.commands = .Some(to_vec(cmds)); e
+}
+
+// ── Search & fuzzy matching ────────────────────────────────────────────────────────────────────
+
+priv const STOP: [str; 15] = ["a", "an", "the", "to", "how", "do", "i", "use", "using", "with", "for", "some", "and", "of", "on"]
+priv const GENERIC: [str; 8] = ["project", "effect", "generator", "motion", "bloodshot", "schema", "section", "ops"]
+
+priv fn words(text: str) -> Vec<str> {
+    // Matches Python's non-overlapping `([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])`.
+    let out: Vec<str> = []; let cur = std.bytes.Bytes.new(); let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if i + 1 < text.len() && (is_lower(b) || is_digit(b)) && is_upper(text.byte(i + 1)) {
+            cur.push_byte(b)
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            cur.push_byte(std.text.ascii_lower(text.byte(i + 1)))
+            i += 2
+        } else if i + 2 < text.len() && is_upper(b) && is_upper(text.byte(i + 1)) && is_lower(text.byte(i + 2)) {
+            cur.push_byte(std.text.ascii_lower(b))
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            cur.push_byte(std.text.ascii_lower(text.byte(i + 1)))
+            cur.push_byte(text.byte(i + 2))
+            i += 3
+        } else if is_alnum(b) { cur.push_byte(std.text.ascii_lower(b)); i += 1 } else {
+            if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur.view_of())); cur.clear() }; i += 1
+        }
+    }
+    if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur.view_of())) }; out
+}
+
+priv fn normalize(word: str, vocab: Set<str>) -> str {
+    if word.ends_with("s") && word.len() > 1 {
+        let base = sub(word, 0, word.len() - 1)
+        if vocab.contains_str(base) && (word.len() > 4 || !vocab.contains_str(word)) { return base }
+    }
+    if vocab.contains_str(word) { return word.clone() }
+    for suf in ["ing", "ed", "ion", "ions"] {
+        if word.ends_with(suf) && word.len() >= suf.len() {
+            let base = sub(word, 0, word.len() - suf.len())
+            if vocab.contains_str(base) { return base }
+            if vocab.contains_str("${base}e") { return "${base}e" }
+        }
+    }
+    word.clone()
+}
+
+@derive(Copy)
+priv struct GestaltSpec { alo: u64, ahi: u64, blo: u64, bhi: u64 }
+
+priv fn gestalt(a: [u8], b: [u8], span: GestaltSpec) -> u64 {
+    if span.alo >= span.ahi || span.blo >= span.bhi { return 0 }
+    let bi = span.alo
+    let bj = span.blo
+    let best: u64 = 0
+    let blen = span.bhi - span.blo
+    let prev: Vec<u64> = Vec.filled(blen + 1, 0); let curr: Vec<u64> = Vec.filled(blen + 1, 0)
+    for i in span.alo..span.ahi {
+        for j in 0..blen {
+            if a[i] == b[span.blo + j] {
+                let k = prev[j] + 1
+                curr[j + 1] = k
+                if k > best { best = k; bi = i + 1 - k; bj = span.blo + j + 1 - k }
+            } else { curr[j + 1] = 0 }
+        }
+        for j in 0..blen + 1 { prev[j] = curr[j] }
+    }
+    if best == 0 { 0 } else { best + gestalt(a, b, GestaltSpec { alo: span.alo, ahi: bi, blo: span.blo, bhi: bj }) + gestalt(a, b, GestaltSpec { alo: bi + best, ahi: span.ahi, blo: bj + best, bhi: span.bhi }) }
+}
+
+priv fn close_matches(word: str, sorted_vocab: [str], vocab: Set<str>) -> Vec<str> {
+    let wb: [u8] = word[..]; let wlen = wb.len(); let wcnt: Vec<u64> = Vec.filled(128, 0)
+    for i in 0..wlen { if wb[i] < 128 { wcnt[wb[i].to_u64()] += 1 } }
+    let scored: Vec<(f64, str)> = []
+    for x in sorted_vocab {
+        let xb: [u8] = x[..]; let xlen = xb.len(); let den = (xlen + wlen).to_f64()
+        if 2.0 * std.num.min(xlen, wlen).to_f64() / den < 0.79 { continue }
+        let rem: Vec<u64> = Vec.filled(128, 0); let qm: u64 = 0
+        for i in 0..xlen { let c = xb[i].to_u64(); if c < 128 && rem[c] < wcnt[c] { rem[c] += 1; qm += 1 } }
+        if 2.0 * qm.to_f64() / den < 0.79 { continue }
+        let r = 2.0 * gestalt(xb, wb, GestaltSpec { alo: 0, ahi: xlen, blo: 0, bhi: wlen }).to_f64() / den
+        if r >= 0.79 { scored.push((r, x.clone())) }
+    }
+    std.slice.sort_by(mut scored.view_of_mut(), |a,
+        b| if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { b.1.cmp(a.1) })
+    let out: Vec<str> = []; for i in 0..std.num.min<u64>(3, scored.len()) { out.push(scored[i].1.clone()) }
+    if wlen <= 4 {
+        for i in 0..wlen - 1 {
+            let bs = wb.to_vec()
+            let tmp = bs[i]
+            bs[i] = bs[i + 1]
+            bs[i + 1] = tmp
+            let t = std.text.from_utf8_lossy(bs.view_of()); if vocab.contains_str(t) { out.push(move t) }
+        }
+    }
+    out
+}
+
+priv fn add_words_norm(mut dst: Set<str>, s: str, vocab: Set<str>) { for w in words(s) { let _ = dst.insert(normalize(w, vocab)) } }
+priv fn bump(mut m: Map<str, u64>, k: str) { m.insert(k.clone(), (m.get_cloned_str(k) ?? 0) + 1) }
+
+priv fn search(idx: Index, query: str) -> Vec<u64> {
+    let n = idx.entries.len()
+    if query.len() == 0 {
+        let recs: Vec<u64> = []; let rest: Vec<u64> = []
+        for i in 0..n { if idx.entries[i].kind == "recipe" { recs.push(i) } else { rest.push(i) } }
+        for i in rest { recs.push(i) }; return recs
+    }
+    let raw_terms: Vec<str> = []
+    for w in words(query.strip_prefix("bloodshot.") catch { NotFound => query.clone() }) {
+        if !has_str(STOP, w) { raw_terms.push(w.clone()) }
+    }
+    if raw_terms.len() == 0 { return [] }
+    let names: Vec<Vec<str>> = Vec.with_capacity(n); let vocab: Set<str> = Set.new()
+    for i in 0..n {
+        let nm = idx.entries[i].name.strip_prefix("bloodshot.") catch { NotFound => idx.entries[i].name.clone() }
+        let toks = words(after_last(nm, "/")); for t in toks { let _ = vocab.insert(t.clone()) }; names.push(move toks)
+    }
+    let terms: Vec<str> = []; let tseen: Set<str> = Set.new()
+    for w in raw_terms { let nw = normalize(w, vocab); if tseen.insert(nw.clone()) { terms.push(move nw) } }
+    if terms.len() > 1 && (terms[0] == "apply" || terms[0] == "add") { terms = terms[1..].to_vec() }
+    let hints: Map<u64, Set<str>> = Map.new()
+    let tasks: Map<u64, Set<str>> = Map.new()
+    let freq: Map<str, u64> = Map.new()
+    let any_sup = false
+    for i in 0..n {
+        if idx.entries[i].kind != "recipe" { continue }
+        let row = idx.entries[i].clone(); let hs: Set<str> = Set.new(); add_words_norm(mut hs, row.summary, vocab)
+        let flds: Vec<str> = if row.controls is .Some(cs) { cs } else if row.section.is_none() &&
+            row.commands is .Some(cm) { cm } else { [] }
+        for f in flds { add_words_norm(mut hs, f, vocab) }
+        if row.animatable is .Some(av) && av.len() > 0 {
+            for kw in ["animate", "animated", "keyframe", "keyframes"] { let _ = hs.insert(normalize(kw, vocab)) }
+            if row.easing is .Some(es) { for e in es { let _ = hs.insert(normalize(e, vocab)) } }
+        }
+        let ts = hs.clone(); for t in names[i] { let _ = ts.insert(t.clone()) }
+        for w in ts.items() { bump(mut freq, w) }
+        if !any_sup && std.slice.all(terms.view_of(), |t| ts.contains_str(t)) { any_sup = true }
+        hints.insert(i, move hs); tasks.insert(i, move ts)
+    }
+    let dotted = for i in 1..query.len() {
+        if i + 1 < query.len() && query.byte(i) == '.' &&
+            is_word(query.byte(i - 1)) && is_word(query.byte(i + 1))
+        {
+            break true
+        }
+    } else { false }
+    let partial = !dotted && !any_sup
+    let specific: Set<str> = Set.new(); let term_set: Set<str> = Set.new()
+    for w in terms {
+        let _ = term_set.insert(w.clone()); let f = freq.get_cloned_str(w) ?? 0
+        if (f == 1 || f == 2) && !has_str(GENERIC, w) { let _ = specific.insert(w.clone()) }
+    }
+    let labels: Map<u64, Set<str>> = Map.new()
+    let primary: Set<u64> = Set.new()
+    let subjects: Map<str, u64> = Map.new()
+    let covered: Set<str> = Set.new()
+    for i in 0..n {
+        let is_hint = hints.contains(i); if !is_hint && !idx.entries[i].name.starts_with("bloodshot project ") { continue }
+        let ls: Set<str> = Set.new()
+        for t in names[i] { let nw = normalize(t, vocab); if !has_str(STOP, nw) && !has_str(GENERIC, nw) { let _ = ls.insert(move nw) } }
+        if is_hint || idx.entries[i].section.is_none() { let _ = primary.insert(i); for w in ls.items() { bump(mut subjects, w) } }
+        if std.slice.all(ls.items_view(), |w| term_set.contains_str(w)) { for w in ls.items() { let _ = covered.insert(w.clone()) } }
+        labels.insert(i, move ls)
+    }
+    let sorted_vocab: Vec<str> = []; let near: Map<str, Vec<str>> = Map.new()
+    for w in terms {
+        if w.len() >= 3 && w.len() <= 32 && !vocab.contains_str(w) && !freq.contains_str(w) {
+            if sorted_vocab.len() == 0 { sorted_vocab = vocab.items(); sorted_vocab.sort() }
+            near.insert(w.clone(), close_matches(w, sorted_vocab.view_of(), vocab))
+        }
+    }
+    let needle = std.text.join(terms, ""); let qlow = std.text.lower(query); let scores: Map<u64, f64> = Map.new()
+    for i in 0..n {
+        let row = idx.entries[i].clone(); let toks = names[i].view_of()
+        let joined = ""; for t in toks { if !has_str(STOP, t) { joined.push(t) } }
+        let nlow = std.text.ascii_lower_str(row.name); let score: f64 = 0.0
+        let nstrip = nlow.strip_prefix("bloodshot.") catch { NotFound => nlow.clone() }
+        if qlow == nlow || qlow == nstrip { score = 1200.0 }
+        else if row.section is .Some(sec) && (qlow == sec || qlow == "bloodshot project schema --section $sec") { score = 1100.0 }
+        else if query.starts_with("--") && row.commands is .Some(cs) &&
+            std.slice.any(cs.view_of(), |c| has_str(c.split_whitespace().view_of(), query)) { score = 900.0 }
+        else if needle == joined { score = if row.kind == "module" { 530.0 } else { 1000.0 } }
+        else if toks.len() > 0 && toks[toks.len() - 1] == needle { score = 750.0 }
+        else if joined.contains(needle) { score = if joined.ends_with(needle) { 650.0 } else { 550.0 } }
+        else {
+            let is_rec = hints.contains(i)
+            let is_sec = !is_rec && row.section.is_some()
+            let is_proj = !is_rec && !is_sec && row.name.starts_with("bloodshot project ")
+            let dset: Set<str> = Set.new(); if is_proj { add_words_norm(mut dset, "${row.summary} ${row.signature ?? ""}", vocab) }
+            let dstr = if !is_rec && !is_sec && !is_proj {
+                std.text.lower("${row.signature ?? ""} ${row.summary} ${row.module ?? ""}")
+            } else {
+                ""
+            }
+            let pts: u64 = 0
+            let hits: u64 = 0
+            let ok = for w in terms {
+                if has_str(toks, w) { pts += 400 }
+                else if !is_rec && w.len() >= 3 && joined.contains(w) { pts += 320 }
+                else if near.get_view_str(w) is .Some(ns) && std.slice.any(ns.view_of(), |t| has_str(toks, t)) { pts += 210 }
+                else if is_rec && hints.get_view(i) is .Some(hs) && hs.contains_str(w) { pts += 100 }
+                else if is_proj && dset.contains_str(w) { pts += 40 }
+                else if !is_rec && !is_sec && !is_proj && dstr.contains(w) { pts += 40 }
+                else if !partial || !labels.contains(i) { break false }
+                else { continue }
+                hits += 1
+            } else { true }
+            if ok {
+                if hits < terms.len() {
+                    let ls = labels.get_cloned(i) ?? Set.new(); let named: Vec<str> = []
+                    for w in ls.items() { if term_set.contains_str(w) { named.push(w.clone()) } }
+                    let anchored = named.len() >= 2 ||
+                        (primary.contains(i) && std.slice.any(named.view_of(),
+                            |w| (subjects.get_cloned_str(w) ?? 0) == 1) && (hits >= 2 || (named.len() == ls.len() && covered.len() >= 2)))
+                    let desc = is_rec && hits >= 2 && hits * 2 >= terms.len() && tasks.get_view(i) is .Some(ts) &&
+                        std.slice.any(specific.items_view(), |w| ts.contains_str(w))
+                    if anchored || desc { score = pts.to_f64() / (2 * terms.len()).to_f64() }
+                } else { score = pts.to_f64() / terms.len().to_f64() }
+            }
+        }
+        if score != 0.0 {
+            scores.insert(i,
+                score + if row.kind == "recipe" { 40.0 } else if row.kind == "method" || row.kind == "function" { 10.0 } else if row.kind ==
+                    "module" { -15.0 } else { 0.0 })
+        }
+    }
+    for i in 0..n {
+        let base = scores.get_cloned(i) ?? 0.0
+        if idx.entries[i].kind == "recipe" && base >= 245.0 && idx.entries[i].steps is .Some(ss) {
+            let cap = if base / 2.0 < 510.0 { base / 2.0 } else { 510.0 }
+            for si in 0..ss.len() {
+                if get_idx(idx, ss[si]) is .Some(ti) {
+                    let c = cap - si.to_f64(); if c > (scores.get_cloned(ti) ?? 0.0) { scores.insert(ti, c) }
+                }
+            }
+        }
+    }
+    let out = scores.keys()
+    std.slice.sort_by(mut out.view_of_mut(), |a, b| {
+        let sa = scores.get_cloned(a) ?? 0.0; let sb = scores.get_cloned(b) ?? 0.0
+        if sa > sb { Ordering.Less } else if sa < sb { Ordering.Greater } else if idx.entries[a].name.len() != idx.entries[b].name.len() {
+            if idx.entries[a].name.len() < idx.entries[b].name.len() { Ordering.Less } else { Ordering.Greater }
+        } else { idx.entries[a].name.cmp(idx.entries[b].name) }
+    })
+    out
+}
+
+// ── Film call sites, presentation & CLI ────────────────────────────────────────────────────────
+
+priv fn attach_examples(mut idx: Index, root: str, rows: [u64]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let wanted: Set<str> = Set.new()
+    for ri in rows {
+        if idx.entries[ri].name.starts_with("bloodshot.") { let _ = wanted.insert(idx.entries[ri].name.clone()) }
+        if idx.entries[ri].steps is .Some(ss) { for s in ss { if s.starts_with("bloodshot.") { let _ = wanted.insert(s.clone()) } } }
+    }
+    let films = idx.films.values()
+    std.slice.sort_by(mut films.view_of_mut(), |a, b| {
+        let as_ = a.starts_with("src/examples/studies/"); let bs_ = b.starts_with("src/examples/studies/")
+        if as_ != bs_ { if as_ { Ordering.Less } else { Ordering.Greater } } else { a.cmp(b) }
+    })
+    for rel in films {
+        if wanted.is_empty() { break }
+        let source = before1(std.sys.Fs.read_text("$root/$rel")?, "\ntest \"")
+        let lines = std.text.lines(source); let stripped = std.text.lines(strip_comments(source, true))
+        let types: Map<str, str> = Map.new(); let found: Set<str> = Set.new()
+        for i in 0..stripped.len() {
+            let line = stripped[i]
+            if line.contains("fn ") || (line.len() > 0 && !line.starts_with(" ")) { types.clear() }
+            if !line.contains(".") { continue }
+            if line.contains(": bloodshot.") {
+                let p: u64 = 0
+                while p < line.len() {
+                    let at = line.find_from(": bloodshot.", p) catch { NotFound => break }
+                    let vs = std.text.rskip_bytes(line, at, |b| is_word(b))
+                    let q = scan_dotted(line, at + 2)
+                    if vs < at && q > at + 11 { types.insert(sub(line, vs, at), sub(line, at + 2, q)) }
+                    p = at + 12
+                }
+            }
+            if line.contains("fn ") || line.contains("priv ") { continue }
+            if line.contains("let ") {
+                let p: u64 = 0
+                while p < line.len() {
+                    let at = line.find_from("let ", p) catch { NotFound => break }
+                    p = at + 4
+                    if at > 0 && is_word(line.byte(at - 1)) { continue }
+                    let vs = if line.matches_at(at + 4, "mut ") { at + 8 } else { at + 4 }
+                    let q = skip_word(line, vs)
+                    if q <= vs || !line.matches_at(q, " = ") { continue }
+                    let vn = sub(line, vs, q)
+                    let cs = if line.matches_at(q + 3, "try ") { q + 7 } else { q + 3 }
+                    let ce = std.text.skip_bytes(line, cs, |b| is_word(b) || b == '.')
+                    if ce <= cs || ce >= line.len() || line.byte(ce) != '(' { continue }
+                    let callee = sub(line, cs, ce); let owner = before_last(callee, ".")
+                    let key = "${types.get_cloned_str(owner) ?? owner}.${after_last(callee, ".")}"
+                    let sig = entry_sig(idx, key)
+                    let rp = sig.find(") -> ") catch { NotFound => sig.len() }
+                    let rb = if rp < sig.len() { skip_word(sig, rp + 5) } else { 0 }
+                    if rp < sig.len() && rb > rp + 5 {
+                        types.insert(move vn, "${rsplit2_first(key)}.${sub(sig, rp + 5, rb)}")
+                    } else {
+                        let _ = types.remove(vn)
+                    }
+                    break
+                }
+            }
+            let p: u64 = 0
+            while p < line.len() {
+                if p > 0 && (is_word(line.byte(p - 1)) || line.byte(p - 1) == '.') { p += 1; continue }
+                let name = ""; let end = p
+                if line.matches_at(p, "bloodshot.") && p + 10 < line.len() && is_word(line.byte(p + 10)) {
+                    end = scan_dotted(line, p); name = sub(line, p, end)
+                } else if is_lower(line.byte(p)) {
+                    let q = skip_word(line, p + 1)
+                    if q + 1 < line.len() && line.byte(q) == '.' && is_word(line.byte(q + 1)) {
+                        let me = skip_word(line, q + 1)
+                        if me < line.len() && line.byte(me) == '(' {
+                            name = "${types.get_cloned_str(sub(line, p, q)) ?? ""}.${sub(line, q + 1, me)}"; end = me
+                        }
+                    }
+                }
+                if name.len() == 0 { p += 1; continue }
+                p = end
+                let .Some(ni) = get_idx(idx, name) else { continue }
+                if has_str(["struct", "enum", "type"], idx.entries[ni].kind) {
+                    let r = end
+                    if r < line.len() && line.byte(r) == '<' {
+                        let s = skip_word(line, r + 1); if s > r + 1 && s < line.len() && line.byte(s) == '>' { r = s + 1 }
+                    }
+                    r = skip_space(line, r); if r >= line.len() || (line.byte(r) != '{' && line.byte(r) != '(') { continue }
+                }
+                for rf in [name.clone(), before_last(name, ".")] {
+                    if !wanted.contains_str(rf) || found.contains_str(rf) { continue }
+                    let _ = found.insert(rf.clone()); let code = lines[i].trim()
+                    if code.ends_with("(") {
+                        let extra: Vec<str> = []; for k in i + 1..std.num.min(i + 3, lines.len()) { extra.push(lines[k].trim()) }
+                        code = "$code ${std.text.join(extra, " ")}"
+                    }
+                    if get_idx(idx, rf) is .Some(ri) {
+                        let refs = idx.entries[ri].examples.clone() ?? []
+                        refs.push(Example { kind: "film", source: "$rel:${i + 1}", code: short(code, 180) })
+                        if refs.len() >= 2 { let _ = wanted.remove(rf) }
+                        idx.entries[ri].examples = .Some(move refs)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..idx.entries.len() {
+        if idx.entries[i].kind != "recipe" && idx.entries[i].examples is .Some(refs) && refs.len() > 0 {
+            let film: Vec<Example> = []; let rest: Vec<Example> = []
+            for e in refs { if e.kind == "film" { film.push(e.clone()) } else { rest.push(e.clone()) } }
+            for e in rest { film.push(e.clone()) }
+            if film.len() > 2 { film.truncate(2) }; idx.entries[i].examples = .Some(move film)
+        }
+    }
+}
+
+priv fn step_examples(idx: Index, steps: [str]) -> Vec<Example> {
+    let seen: Map<str, Example> = Map.new()
+    for s in steps {
+        if get_idx(idx, s) is .Some(i) && idx.entries[i].examples is .Some(es) && es.len() > 0 {
+            seen.insert(es[0].source.clone(), es[0].clone())
+        }
+    }
+    let out = seen.values(); if out.len() > 3 { out.truncate(3) }; out
+}
+
+priv fn write_strs(mut w: std.json.Writer, key: str, xs: [str]) { w.field_array(key, |w| { for x in xs { w.str(x) } }) }
+priv fn write_examples(mut w: std.json.Writer, xs: [Example]) {
+    w.field_array("examples",
+        |w| { for e in xs { w.object(|w| { w.field_str("kind", e.kind); w.field_str("source", e.source); w.field_str("code", e.code) }) } })
+}
+
+priv fn encode_json(idx: Index, query: str, total: u64, rows: [u64]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("query", query)
+    w.field_u64("total", total)
+    w.key("results")
+    w.begin_array()
+    for ri in rows {
+        let e = idx.entries[ri].clone()
+        w.begin_object()
+        w.field_str("kind", e.kind)
+        w.field_str("name", e.name)
+        if e.namespace_ is .Some(v) { w.field_str("namespace", v) }; if e.module is .Some(v) { w.field_str("module", v) }
+        w.field_str("source", e.source); if e.section is .Some(v) { w.field_str("section", v) }
+        if e.signature is .Some(v) { w.field_str("signature", v) }; w.field_str("summary", e.summary)
+        let has_steps = false
+        if e.steps is .Some(ss) {
+            if ss.len() > 0 {
+                has_steps = true; w.key("steps"); w.begin_array()
+                for s in ss {
+                    w.begin_object()
+                    w.field_str("name", s)
+                    w.field_str("signature", entry_sig(idx, s))
+                    w.field_str("source", entry_src(idx, s))
+                    w.end_object()
+                }
+                w.end_array()
+            } else { write_strs(mut w, "steps", []) }
+        }
+        if e.controls is .Some(v) { write_strs(mut w, "controls", v.view_of()) }
+        if e.animatable is .Some(v) { write_strs(mut w, "animatable", v.view_of()) }
+        if e.easing is .Some(v) { write_strs(mut w, "easing", v.view_of()) }
+        if e.variants is .Some(v) { write_strs(mut w, "variants", v.view_of()) }
+        if e.methods is .Some(v) { write_strs(mut w, "methods", v.view_of()) }
+        if e.commands is .Some(v) { write_strs(mut w, "commands", v.view_of()) }
+        if has_steps && e.steps is .Some(ss) {
+            write_examples(mut w, step_examples(idx, ss.view_of()).view_of())
+        } else if e.examples is .Some(v) {
+            write_examples(mut w, v.view_of())
+        }
+        w.end_object()
+    }
+    w.end_array(); w.end_object(); "${w.finish()}\n"
+}
+
+priv fn format_text(idx: Index, query: str, total: u64, rows: [u64]) -> str {
+    if rows.len() == 0 { return "No matching bloodshot entries.\n" }
+    let out = std.bytes.Bytes.new(); out.push_str("${rows.len()} of $total · bloodshot catalog [query] [--limit N] [--json]\n")
+    for ri in rows {
+        let e = idx.entries[ri].clone()
+        if query.len() == 0 { out.push_str("${e.name}  ${e.source}\n"); continue }
+        let exs = if e.steps is .Some(ss) && ss.len() > 0 { step_examples(idx, ss.view_of()) } else { e.examples ?? [] }
+        let ref_s = if exs.len() > 0 && exs[0].source != e.source { "  e.g. ${exs[0].source}" } else { "" }
+        out.push_str("${e.name}  ${e.source}$ref_s\n")
+        if e.signature is .Some(s) && s.len() > 0 { out.push_str("  $s\n") }
+        if e.commands is .Some(cs) && cs.len() > 0 {
+            out.push_str("  ${std.text.join(cs, "  →  ")}\n")
+            for ex in exs { if ex.kind == "animated" { out.push_str("  Keyframes: ${ex.code}\n") } }
+        } else if e.steps is .Some(ss) && ss.len() > 0 {
+            let ns: Vec<str> = []; for s in ss { ns.push(s.strip_prefix("bloodshot.") catch { NotFound => s.clone() }) }
+            out.push_str("  ${std.text.join(ns, " → ")}\n")
+        }
+        if e.summary.len() > 0 { out.push_str("  ${short(e.summary, 115)}\n") }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_py_int(raw: str) -> Option<i64> {
+    let t = raw.trim(); let neg = t.starts_with("-")
+    let d = if neg || t.starts_with("+") { sub(t, 1, t.len()) } else { t.clone() }
+    if d.len() == 0 || skip_digits(d, 0) != d.len() { return .None }
+    .Some(std.text.parse_i64(if neg { t } else { d }) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => if neg { -1 } else { std.i64.MAX }
+    })
+}
+
+priv fn parse_args(args: [str]) -> Args fails { Refused } {
+    let json = false
+    let limit: Option<i64> = .None
+    let query: Vec<str> = []
+    let bad: Vec<str> = []
+    let rest = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]; i += 1
+        if rest { query.push(a.clone()); continue }
+        if a == "--" { rest = true }
+        else if a == "-h" || a == "--help" { return Args { query: "", json, limit: .None, help: true } }
+        else if a == "--json" { json = true }
+        else if a == "--limit" || a.starts_with("--limit=") {
+            let val = if a.starts_with("--limit=") { sub(a, 8, a.len()) }
+                else if i < args.len() && (!args[i].starts_with("-") || parse_py_int(args[i]).is_some()) {
+                    let v = args[i].clone(); i += 1; v
+                }
+                else { fail Refused { detail: "argument --limit: expected one argument" } }
+            let .Some(n) = parse_py_int(val) else { fail Refused { detail: "argument --limit: invalid int value: '$val'" } }
+            limit = .Some(n)
+        } else if a.starts_with("-") && a.len() > 1 { bad.push(a.clone()) } else { query.push(a.clone()) }
+    }
+    if bad.len() > 0 { fail Refused { detail: "unrecognized arguments: ${std.text.join(bad, " ")}" } }
+    let lim_u: Option<u64> = if limit is .Some(n) {
+        if n <= 0 { fail Refused { detail: "--limit must be positive" } }; .Some(n.to_u64())
+    } else {
+        .None
+    }
+    Args { query: std.text.join(query, " ").trim(), json, limit: lim_u, help: false }
+}
+
+priv fn run_in(root: str, args: [str], schema_override: Option<str>) -> (u8, str, str)
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
+    let parsed = parse_args(args) catch {
+        Refused { detail } => return if has_str(args, "--json") {
+            (2, "{\"ok\": false, \"message\": ${std.json.encode(detail)}}\n", "")
+        } else {
+            (2, "", "$USAGE\nbloodshot catalog: error: $detail\n")
+        }
+    }
+    if parsed.help { return (0, HELP.clone(), "") }
+    let idx = build_catalog(root, schema_override)?; let matches = search(idx, parsed.query)
+    let lim = parsed.limit ?? if parsed.json { if parsed.query.len() > 0 { 12 } else { idx.entries.len() } } else { 7 }
+    let rows = if matches.len() > lim { matches[0..lim].to_vec() } else { matches.clone() }
+    if parsed.json || parsed.query.len() > 0 { attach_examples(mut idx, root, rows.view_of())? }
+    (0,
+        if parsed.json { encode_json(idx, parsed.query, matches.len(), rows.view_of()) } else { format_text(idx, parsed.query,
+        matches.len(), rows.view_of()) }, "")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []; while std.sys.Env.arg(args.len()) is .Some(a) { args.push(move a) }
+        let (code, out, err) = run_in(".", args.view_of(), .None) catch {
+            Refused { detail } => { std.sys.Stdio.eprintln("bloodshot catalog: $detail"); return 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodshot catalog: $path: $kind"); return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodshot catalog: invalid UTF-8"); return 1 }
+        }
+        if out.len() > 0 {
+            std.sys.Stdio.write_out(out) catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 } }
+        }
+        if err.len() > 0 { std.sys.Stdio.write_err_bytes(err) catch { std.sys.IoError { .. } => return code } }
+        code
+    }
+}

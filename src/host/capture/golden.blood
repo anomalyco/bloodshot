@@ -1,0 +1,178 @@
+/// `bloodshot golden` runs the actual beat exporter twice on one scene, then once afresh in
+/// another process. Compare decoded RGBA8, never incidental PNG container metadata. The CLI
+/// owns a private scratch directory per invocation; only failure images survive in target/.
+namespace bloodshot
+
+priv const GOLDEN_HEADER: str = "motion-golden-v1 960x540 RGBA8 sha256 base64(zstd(32x18 meanRGBA sdRGBA)) tolerance=1"
+
+priv fn golden_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot list $dir")
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".png") { names.push(entry.name.clone()) }
+    }
+    if names.len() == 0 { fail err(ErrorKind.Verify, "no beat stills in $dir") }
+    names.sort()
+    names
+}
+
+priv fn golden_pixels(path: str) -> Vec<u8> needs { Host } fails { Error } {
+    let img = decode_image_rgba(path)?
+    if img.width.to_u64() != GOLDEN_W || img.height.to_u64() != GOLDEN_H || img.rgba.len() != GOLDEN_W * GOLDEN_H * 4 {
+        fail err(ErrorKind.Verify, "$path: expected a ${GOLDEN_W}x${GOLDEN_H} RGBA8 still")
+    }
+    img.rgba
+}
+
+priv fn golden_save(dir: str, name: str, src: str, expected: [u8], diff: [u8])
+    needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file(src, "$dir/actual-$name")?
+    } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot save $dir/actual-$name")
+    }
+    write_rgba_png(expected, GOLDEN_W, GOLDEN_H, ui.tokens.Theme.Dark, "$dir/expected-$name")?
+    write_rgba_png(diff, GOLDEN_W, GOLDEN_H, ui.tokens.Theme.Dark, "$dir/diff-$name")?
+}
+
+priv struct GoldenTarget { path: str, scope: str, out: str, name: str }
+
+priv fn golden_identical(first: [u8], t: GoldenTarget)
+    needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    let other = golden_pixels(t.path)?
+    if golden_first_difference(first, other.view_of()) is .Some(i) {
+        let pixel = i / 4
+        let x = pixel % GOLDEN_W
+        let y = pixel / GOLDEN_W
+        let channel = "RGBA"
+        let c = i % 4
+        let ch = channel[c..(c + 1)]
+        let detail = "${t.scope} nondeterminism at ${t.name}: first differing pixel ($x,$y) $ch: ${first[i]} vs ${other[i]}"
+        let diff: Vec<u8> = Vec.filled(first.len, 255u8)
+        for p in 0..(first.len / 4) {
+            let value = 0u8
+            for k in (p * 4)..(p * 4 + 4) {
+                if first[k] != other[k] { value = 255u8 }
+            }
+            for k in 0..3 { diff[p * 4 + k] = value }
+        }
+        golden_save(t.out, t.name, t.path, first, diff.view_of())?
+        fail err(ErrorKind.Verify, "$detail; tile (${x / GOLDEN_TILE},${y / GOLDEN_TILE}); see ${t.out}/")
+    }
+}
+
+/// Reconstruct tile means and show the measured difference (peak change in mean or sigma
+/// across channels, amplified 16x). Unlike subtracting the full still from the mosaic,
+/// this stays black where a detailed tile is unchanged.
+priv fn golden_images(dir: str, name: str, src: str, expected: GoldenPrint, actual: GoldenPrint)
+    needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    let reference: Vec<u8> = Vec.filled(GOLDEN_W * GOLDEN_H * 4, 255u8)
+    let heat: Vec<u8> = Vec.filled(GOLDEN_W * GOLDEN_H * 4, 255u8)
+    for i in 0..(GOLDEN_COLS * GOLDEN_ROWS) {
+        let x = (i % GOLDEN_COLS) * GOLDEN_TILE
+        let y = (i / GOLDEN_COLS) * GOLDEN_TILE
+        let d = std.num.min<u64>(255, golden_delta(expected, actual, i) * 16).to_u8()
+        for row in y..(y + GOLDEN_TILE) {
+            for col in x..(x + GOLDEN_TILE) {
+                let off = (row * GOLDEN_W + col) * 4
+                for c in 0..3 {
+                    reference[off + c] = expected.tiles[i * 8 + c]
+                    heat[off + c] = d
+                }
+            }
+        }
+    }
+    golden_save(dir, name, src, reference.view_of(), heat.view_of())?
+}
+
+priv fn golden_records(path: str, count: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read $path; use --update to record it")
+        std.Malformed { .. } => fail err(ErrorKind.Verify, "$path: not UTF-8")
+    }
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != GOLDEN_HEADER {
+        fail err(ErrorKind.Verify, "$path: missing or incompatible golden header")
+    }
+    if lines.len() != count + 1 {
+        fail err(ErrorKind.Verify, "$path: expected ${lines.len() - 1} beat stills, rendered $count")
+    }
+    lines
+}
+
+priv fn golden_check(film: str, dir: str, update: bool)
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Host } fails { Error } {
+    let path = "goldens/$film.txt"
+    let out = "target/golden/$film"
+    let names = golden_files("$dir/first")?
+    let repeat = golden_files("$dir/repeat")?
+    let fresh = golden_files("$dir/fresh")?
+    if names.len() != repeat.len() || names.len() != fresh.len() {
+        fail err(ErrorKind.Verify, "nondeterministic beat count ${names.len()}/${repeat.len()}/${fresh.len()}")
+    }
+    let lines: Vec<str> = if update { [] } else { golden_records(path, names.len())? }
+    let output = "$GOLDEN_HEADER\n"
+    let failed: u64 = 0
+    let tolerated: u64 = 0
+    for i in 0..names.len() {
+        let name = names[i]
+        if name != repeat[i] || name != fresh[i] {
+            fail err(ErrorKind.Verify, "nondeterministic beat names: $name, ${repeat[i]}, ${fresh[i]}")
+        }
+        let src = "$dir/first/$name"
+        let pixels = golden_pixels(src)?
+        golden_identical(pixels.view_of(), GoldenTarget {
+            path: "$dir/repeat/$name", scope: "in-process", out: out.clone(), name: name.clone(),
+        })?
+        golden_identical(pixels.view_of(), GoldenTarget {
+            path: "$dir/fresh/$name", scope: "cross-process", out: out.clone(), name: name.clone(),
+        })?
+        let actual = golden_fingerprint(pixels.view_of())?
+        if update {
+            output.push(actual.line(name))
+            output.push("\n")
+        } else {
+            let expected = golden_parse(lines[i + 1], name)?
+            try { golden_compare(expected, actual)? } catch {
+                Error { detail, .. } => {
+                    std.sys.Stdio.eprintln("golden: $film/$name: $detail")
+                    golden_images(out, name, src, expected, actual)?
+                    failed += 1
+                    continue
+                }
+            }
+            if expected.digest != actual.digest { tolerated += 1 }
+        }
+    }
+    if failed > 0 { fail err(ErrorKind.Verify, "$failed changed stills; see $out/") }
+    if update {
+        try { std.sys.Fs.write_atomic(path, output)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write $path")
+        }
+    }
+    let status = if update { "recorded" } else { "ok" }
+    let drift = if tolerated > 0 { ", $tolerated changed within tolerance" } else { "" }
+    println_out("golden: $film $status (${names.len()} stills$drift; exact in-process and cross-process repeats)")?
+}
+
+/// The script supplies the leaf (film builder); the host knows only the generic scene.
+/// At 1x, the 960x540 layout in points is unchanged from the 1080p Retina render.
+pub fn golden_beats<Rig: Painter>(scene: Scene<Rig>, film: str, dir: str, mode: str)
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Host } fails { Error } {
+    let spec = CanvasSpec {
+        width_px: EvenPx(960u32)
+        height_px: EvenPx(540u32)
+        scale: BackingScale.OneX
+        ..scene.spec
+    }
+    if mode == "pair" {
+        let _ = render_beats(scene, spec, "$dir/first")?
+        let _ = render_beats(scene, spec, "$dir/repeat")?
+    } else {
+        let _ = render_beats(scene, spec, "$dir/fresh")?
+        golden_check(film, dir, mode == "update")?
+    }
+}

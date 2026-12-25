@@ -1,0 +1,113 @@
+# Noise, fireflies and slow frames
+
+Measure a bright edge, a quiet shadow and the fastest move. Keep one fixed-budget reference. Compare the same frame and a short run of adjacent frames. A clean still can hide crawling noise.
+
+## Change one cost at a time
+
+After [installing Celadon](first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d), try these MetalRT exposures. Each environment assignment affects just that command.
+
+```sh
+BLOODSHOT_GPU_INFO=1 BLOODSHOT_SPP=32 BLOODSHOT_ADAPTIVE_ERROR=0 \
+  ./target/celadon --size 640x360 --scale 1 --stills target/fixed --at f56,f57,f58 --json
+BLOODSHOT_GPU_INFO=1 BLOODSHOT_SPP=32 BLOODSHOT_ADAPTIVE_ERROR=0.03 \
+  ./target/celadon --size 640x360 --scale 1 --stills target/adaptive --at f56,f57,f58 --json
+```
+
+| [Override](../../../src/gpu/pathtrace_overrides.h) | Meaning | Check |
+|---|---|---|
+| `BLOODSHOT_SPP=1..1024` | Camera samples per pixel. Also caps minimum, opaque and edge budgets. | Check the rim, reflection and dark return. `--shutter-samples` controls a separate outer loop. |
+| `BLOODSHOT_BOUNCES=1..32` | Path depth. | Compare the inside of the cup. Too little depth loses indirect fill and can blacken glass. |
+| `BLOODSHOT_ADAPTIVE_ERROR=0..0.5` | Relative error target. Zero disables early termination. | Leave room above `Trace3D.min_spp` (default 8). A smaller tolerance requires a tighter estimate. |
+| `BLOODSHOT_FILTER_GLOSSY=0..10` | Path roughness regularization, off at **0.0**. | Try 1 against 0. Smoother glossy returns can suppress rare bright paths at the cost of biased, softer reflections. |
+
+[Trace3D](../../../src/scene/scene3d.blood) defaults to 32 spp, 8 bounces and zero adaptive error; a film can override them. A fixed `sample_key` helps line up comparisons. Check another seed before accepting a subtle difference. Use `[pixels × spp × outer taps]` as a first cost estimate, then time it.
+
+**Read stderr with `BLOODSHOT_GPU_INFO=1`.** The [pipeline](../../../src/mac/pathtrace_pipeline_mac.m) selects [BS_SURFACE_ONLY](../../../src/mac/pathtrace_msl_mac.m) (`tier=surface`) for eligible scenes without plume or cryo fields, `tier=full` otherwise. `flat=1` flattens the sample and bounce loops for eligible fixed-budget shots. Adaptive sampling, split glass, spatial denoising or history can select `flat=0`. These are diagnostics. Keep the features the shot needs.
+
+The compacted adaptive path refines groups of pixels in waves, using nearby errors on the same object and extra care at mixed edges. Where logged, compare `avg`, `trace_ms` and `waves` to the cap. Include reader setup and output in [end-to-end timing](iteration.md#spend-time-on-the-right-pass).
+
+## Diagnose with a pair
+
+| Symptom | Compare | If confirmed |
+|---|---|---|
+| Random grain on a matte shadow | Same shot at 4× spp | Spend samples where the variance lives. Check emitter size and indirect depth. |
+| Isolated bright specks behind glass | Remove one light, then try a [split pane](materials.md#choose-the-response) | Check shell normals, overlaps and caustics. `firefly_limit` softens outliers (default 18, zero disables); compare highlight energy. |
+| A line crawls as the camera moves | Remove the fine normal map; inspect the uncompressed sequence | Filter the relief, check UV density and choose enough samples for coverage. |
+| A stripe stays put after relighting | Compare albedo, normals and specular below | Remove baked lighting from color; inspect tangent seams or face normals. |
+| Doubled contour | Compare one instantaneous pose, one exposure and temporal history | Check [who owns the shutter](camera.md#one-exposure) and reset history at cuts. |
+| Waxy detail | Raw paths versus spatial filtering versus denoising | Turn down the offending stage. Check detail again in motion. |
+
+## Keep fine detail
+
+`Trace3D.denoise_passes` controls spatial à-trous filtering (0–6). `coverage_filter` helps mixed pixels on the final spatial pass. For [temporal reconstruction](../../../src/host/ffi/history3d.blood), `Temporal3D` uses its own `spatial_passes` and a bounded history of up to twelve earlier exposures. Check a cold seek over a cut and disocclusion.
+
+For [Open Image Denoise](../../../src/mac/pathtrace_resolve_mac.m) on supported Metal hardware, set `BLOODSHOT_DENOISE=oidn`. OIDN **replaces** the spatial à-trous passes (`Trace3D.denoise_passes`) rather than stacking after them, so frames are not double-filtered (it is skipped only on viewer batch/draft and temporal warmup). When `denoise_passes > 0`, OIDN recombines `albedo × diffuse + specular` (using `Temporal3D`'s resolved buffers when active) together with the `split_glass` / key-light front-reflection buffer before denoising, so `split_glass` reflections are retained; at `denoise_passes == 0`, it denoises the combined plate and enables the albedo and normal guides automatically. A nonempty `BLOODSHOT_OIDN_LIB` must point to the **library file**. A failed override stops the load. Otherwise the loader tries `libOpenImageDenoise.dylib` in the following order:
+
+1. `/Applications/Blender.app/Contents/Resources/lib/`
+2. `/opt/homebrew/opt/open-image-denoise/lib/`
+3. The dynamic loader's search path, using the bare filename.
+
+```sh
+BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_QUALITY=balanced \
+  BLOODSHOT_DENOISE_AUX=clean BLOODSHOT_GPU_INFO=1 \
+  ./target/celadon --stills target/oidn --at f56,f57,f58
+```
+
+Quality is `fast`, `balanced` or `high` (default). Auxiliary albedo and normal guides use `clean` by default. Try `prefilter` for noisy guides, or `noisy` to mark them as such. The shared Metal queue can run filters asynchronously when supported. Look for `async=1`; separate `oidn_init_ms` from `oidn_exec_ms`. Logging can synchronize work, so remeasure without diagnostics.
+
+## Measure two pictures
+
+Use the [Blood measurement CLI](../../../src/host/measure/measure_cli.blood) on matching views, for example the two [stripe tests](first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d). Keep size and framing identical. If `resized` is true the candidate was resampled to the reference.
+
+```sh
+./scripts/measure grid target/wide/f57.png target/rim-grid.png --step 0.1 --minor 0.05
+./scripts/measure compare target/wide/f57.png target/rough/f57.png \
+  --crops auto:4 --heatmap --out target/change --json
+./scripts/measure audit target/wide/f57.png target/rough/f57.png \
+  --regions 'rim:0.25,0.2,0.75,0.45' --silhouette px:62,170,8 --bands 5 --json
+```
+
+Start with the four worst tiles. A bright halo on both sides of every edge suggests misregistration. Changes along the stripe alone suggest a material difference. `compare` also always reports [perceptual metrics](../../../src/host/measure/measure_metrics.blood) (after resizing the candidate to the reference): `ssim` (Rec.709 luma, 11×11 Gaussian), `delta_e76_mean` and CIEDE2000 `delta_e00_mean`, `delta_e00_p95`, `delta_e00_max` (shown on the `percept` line in text output). At matching native sizes, [hp_ratio](../../../src/verify/measure/compare.blood) compares fine luminance contrast (candidate / reference). A low value can mean lost texture; a high one can mean noise.
+
+Place a tighter normalized box over the actual highlight for the [region audit](../../../src/host/measure/measure_audit_cli.blood). Compare p10/p50/p90/p99 luminance, clip counts and p99−p50 spread. A few hot pixels can move the last value while leaving the median still. Check the silhouette row scans and outer bands for edge and backdrop changes.
+
+**Does the light move with the lamp?** Use the original [cup exposure](first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d) and move only the key to the other side. Measure the response in Blood:
+
+```sh
+./target/celadon --lint --set key_x=2.85
+BLOODSHOT_SPP=8 ./target/celadon --size 640x360 --scale 1 \
+  --stills target/right --at f57 --set key_x=2.85
+./scripts/measure relight-diff target/cup/f57.png target/right/f57.png \
+  --out target/relight --json
+```
+
+Look at `highlight_shift_px` and `frozen_frac` beside the pictures. Check which light owns the brightest feature. The second light stayed fixed. If a shadow clings to the painted surface, inspect the color map under flat light.
+
+For EXR inputs, [choose a display transform or read the floats](grade.md#keep-a-negative) before comparing.
+
+## Inspect the light passes
+
+```sh
+BLOODSHOT_AOV_DIR=target/rim-passes ./target/celadon --still target/rim.png --at f57
+./scripts/measure aov-sheet target/rim-passes auto target/rim-passes.png --json
+```
+
+These are ungraded, linear HALF ZIP files. Lighting passes include the trace exposure. The normal and depth guides carry numbers; `id` uses false color. The [spatial filter](../../../src/mac/shaders/pathtrace_resolve.metal.inc) restores the albedo factor to diffuse light, so adding raw diffuse and specular cannot reproduce the final picture.
+
+Use a fresh directory per exposure: another capture at the same tick overwrites the files. [AOV files](../../../src/mac/pathtrace_aov_mac.m) use the **sampling tick**: Celadon's fixed key gives `f191_*.exr`, even at `f57`. `auto` needs one tick. `BLOODSHOT_AOV` selects from **eleven** comma-separated passes. The default group is `albedo,normal,roughness,depth,diffuse,specular,id` (instance ID). Diffuse and specular drop out at zero denoise passes. Request `volume,sky,transmittance,matte` explicitly and inspect those EXRs separately (`matte` writes antialiased RGB coverage for `Material3D.matte_group` 1/2/3). Switch off pass capture for the final timing.
+
+**Read the albedo audit.** On a uniform surface `albedo_audit.shading_leak_warn` is a reason to look for painted lighting. The [test](../../../src/verify/measure/measure_aov.blood) flags a directional luminance difference above 0.08 or p90−p10 above 0.30. Real color changes can also trigger it. Check the foreground mask; `--keep-bg-id` keeps a backdrop identified from the four corners.
+
+## Render across remote Macs
+
+[scripts/farm/render_macs](../../../scripts/farm/README.md) builds and runs the pure-Blood `tools/farm` dispatcher with SSH multiplexing and content-addressed (CAS) delta sync:
+
+```sh
+./scripts/farm/render_macs --binary target/celadon --frames 0..119 --out target/farm-cup \
+  --auto-assets --format both --negative --resume
+```
+
+- **Mode (pick one):** `--frames SPEC`, `--still AT`, `--crop SPEC` or `--pick SPEC`. `--format png|exr|both` sets expected outputs (defaults to `png`, or `both` with `--negative`).
+- **CAS & staging:** `--remote-cache DIR` (env `BLOODSHOT_FARM_CAS`, default `~/.cache/bloodshot/cas`), `--cas-max-gb N` (default 40, `0` = unlimited), `--no-cas`, `--auto-assets` (add `--source` or `--allow-audio` as needed), `--asset-dir DIR` and `--manifest PATH`.
+- **Forwarding & wrapping:** `--set NAME=VALUE` (repeatable), `--exec-prefix CMD` (env `BLOODSHOT_FARM_EXEC_PREFIX`, wraps only the render phase), `--audio PATH` (muxes a mastered WAV when paired with `--mux` and `--fps`). `--params-json <PATH|JSON>` is wired in `FilmCli` (`run_cli` and `FilmParams.apply_cli_overrides` apply `BLOODSHOT_PARAMS < --params-json < --set`). `--aov` is forwarded verbatim and not defined by `FilmCli`, so pass `BLOODSHOT_AOV` via `--env KEY=VAL` for standard films.
+- **Strict `--resume`:** skips an output only when every expected file passes PNG `IEND` / EXR v2 header checks and any `.sha256` sidecar matches.

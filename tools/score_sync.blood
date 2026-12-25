@@ -1,0 +1,385 @@
+/// Check a film's decoded soundtrack against its stereo master at named times.
+///
+///   blood run tools/score_sync.blood -- target/mix.wav target/film.mp4 --at 1.392 2.899 3.206 10.8
+///
+/// The WAV is the full mix from sample zero. A positive offset means the movie is late. Check
+/// active cues: a silent window cannot establish sync.
+namespace tools.score_sync
+
+priv const RATE: u64 = 48000
+priv const USAGE: str = "usage: score_sync [-h] --at SECONDS [SECONDS ...] wav movie"
+
+priv struct Refused { detail: str }
+priv struct Stereo { left: Vec<f64>, right: Vec<f64> }
+@derive(Copy)
+priv struct Cue { time_s: f64, offset_samples: i64, correlation: f64 }
+
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+priv fn is_finite(x: f64) -> bool { (std.f64.to_bits(x) & std.f64.INF) != std.f64.INF }
+priv fn fmt_f64(x: f64) -> str { let s = ""; std.text.push_f64_shortest(mut s, x); s }
+
+/// Streams raw stdout bytes from a child (inheriting stderr) with no fixed buffer cap.
+priv fn run_bytes(program: str, move args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let buf = std.bytes.Bytes.new()
+    let got: Result<(), std.sys.IoError> = try { while child.read_stdout_some(mut buf)? > 0 {}; .Ok(()) } catch { e => .Err(e) }
+    match move got {
+        .Ok(()) => {
+            if child.wait()? != (std.sys.Exit.Code { code: 0 }) { fail refused("$program returned non-zero exit status") }
+            std.bytes.Bytes.into_vec(move buf)
+        }
+        .Err(e) => { child.abort(); fail e }
+    }
+}
+
+/// Reads a 48 kHz stereo PCM16 RIFF WAV into normalized left and right channels.
+priv fn master(path: str) -> Stereo needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    if data.len() < 12 || !std.slice.eq(data[0..4], b"RIFF") || !std.slice.eq(data[8..12], b"WAVE") {
+        fail refused("$path: file does not start with RIFF id")
+    }
+    let has_fmt = false
+    let fmt_ok = false
+    let at: u64 = 12
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    let has_data = false
+    while at + 8 <= data.len() {
+        let id = data[at..at + 4]
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let body = at + 8
+        if size > data.len() - body { fail refused("$path: truncated WAV chunk") }
+        if std.slice.eq(id, b"fmt ") && size >= 16 {
+            fmt_ok = std.bytes.load_u16_le(data, body) == 1 &&
+                std.bytes.load_u16_le(data, body + 2) == 2 &&
+                std.bytes.load_u32_le(data, body + 4).to_u64() == RATE &&
+                std.bytes.load_u16_le(data, body + 14) == 16
+            has_fmt = true
+        } else if std.slice.eq(id, b"data") {
+            data_start = body
+            data_len = size
+            has_data = true
+            break
+        }
+        at = body + size + (size & 1)
+    }
+    if !has_fmt || !has_data { fail refused("$path: missing fmt or data chunk") }
+    if !fmt_ok { fail refused("expected a 48 kHz stereo PCM16 master") }
+    let frames = data_len / 4
+    let left: Vec<f64> = Vec.with_capacity(frames)
+    let right: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        left.push(std.bytes.load_i16_le(data, data_start + i * 4).to_f64() / 32768.0)
+        right.push(std.bytes.load_i16_le(data, data_start + i * 4 + 2).to_f64() / 32768.0)
+    }
+    Stereo { left, right }
+}
+
+priv fn field_i64(s: view std.json.Value, key: str) -> Option<i64> {
+    if s.get_view(key) is .Some(v) { v.as_i64() } else { .None }
+}
+
+/// Verifies both stream origins and decodes the movie's first audio stream to stereo float64.
+priv fn decode(path: str) -> Stereo needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let info = run_bytes("ffprobe", move [
+        "-v", "error", "-show_entries", "stream=codec_type,start_pts,sample_rate,channels",
+        "-of", "json", path.clone(),
+    ])?
+    let doc = std.json.Value.parse_bytes(info) catch { std.json.Bad { .. } => fail refused("invalid ffprobe JSON") }
+    let .Some(streams) = doc.get_view("streams") else { fail refused("missing streams in ffprobe output") }
+    for kind in ["audio", "video"] {
+        let found = for i in 0..streams.len() {
+            let .Some(s) = streams.at_view(i) else { continue }
+            let .Some(ct) = s.get_view("codec_type") else { continue }
+            if ct.as_str() != .Some(kind.clone()) { continue }
+            if field_i64(s, "start_pts") != .Some(0) { fail refused("expected $kind starting at zero") }
+            if kind == "audio" {
+                let sr = if s.get_view("sample_rate") is .Some(v) { v.as_str() ?? "" } else { "" }
+                if sr != "48000" || field_i64(s, "channels") != .Some(2) {
+                    fail refused("delivery changed channel count or sample rate")
+                }
+            }
+            break true
+        } else { false }
+        if !found { fail refused("expected $kind starting at zero") }
+    }
+    let pcm = run_bytes("ffmpeg", move [
+        "-nostdin", "-v", "error", "-xerror", "-i", path.clone(),
+        "-map", "0:a:0", "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1",
+    ])?
+    let frames = pcm.len() / 8
+    let left: Vec<f64> = Vec.with_capacity(frames)
+    let right: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        left.push(std.f32.from_bits(std.bytes.load_u32_le(pcm, i * 8)).to_f64())
+        right.push(std.f32.from_bits(std.bytes.load_u32_le(pcm, i * 8 + 4)).to_f64())
+    }
+    Stereo { left, right }
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT; `re.len()` must be a power of two.
+priv fn fft(mut re: Vec<f64>, mut im: Vec<f64>, invert: bool) {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 { j ^= bit; bit >>= 1 }
+        j ^= bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    let len: u64 = 2
+    let sign = if invert { 2.0 * std.f64.PI } else { -2.0 * std.f64.PI }
+    while len <= n {
+        let (wi_step, wr_step) = std.f64.sin_cos(sign / len.to_f64())
+        let half = len >> 1
+        let i: u64 = 0
+        while i < n {
+            let wr = 1.0; let wi = 0.0
+            for k in 0..half {
+                let ur = re[i + k]; let ui = im[i + k]
+                let vr = re[i + k + half] * wr - im[i + k + half] * wi
+                let vi = re[i + k + half] * wi + im[i + k + half] * wr
+                re[i + k] = ur + vr; im[i + k] = ui + vi
+                re[i + k + half] = ur - vr; im[i + k + half] = ui - vi
+                let nw = wr * wr_step - wi * wi_step
+                wi = wr * wi_step + wi * wr_step; wr = nw
+            }
+            i += len
+        }
+        len <<= 1
+    }
+    if invert {
+        let inv = 1.0 / n.to_f64()
+        for i in 0..n { re[i] *= inv; im[i] *= inv }
+    }
+}
+
+@derive(Copy) priv struct XcorrSpec { xo: u64, xl: u64, yo: u64, yl: u64, ym: f64, p: u64 }
+priv fn add_xcorr(x: [f64], y: [f64], spec: XcorrSpec, mut ar: Vec<f64>, mut ai: Vec<f64>) {
+    let xr: Vec<f64> = Vec.filled(spec.p, 0.0); let xi: Vec<f64> = Vec.filled(spec.p, 0.0)
+    let yr: Vec<f64> = Vec.filled(spec.p, 0.0); let yi: Vec<f64> = Vec.filled(spec.p, 0.0)
+    for i in 0..spec.xl { xr[i] = x[spec.xo + i] }
+    for i in 0..spec.yl { yr[i] = y[spec.yo + i] - spec.ym }
+    fft(mut xr, mut xi, false); fft(mut yr, mut yi, false)
+    for i in 0..spec.p { ar[i] += xr[i] * yr[i] + xi[i] * yi[i]; ai[i] += xi[i] * yr[i] - xr[i] * yi[i] }
+}
+
+/// Measures the sample offset around `t` seconds using normalized stereo cross-correlation.
+priv fn alignment(ref_st: Stereo, dec: Stereo, t: f64) -> Cue fails { Refused } {
+    let n = std.num.min(ref_st.left.len(), dec.left.len())
+    let radius = std.num.min<u64>(4096, n / 6)
+    let size = std.num.min<u64>(16384, n - 2 * radius)
+    if !is_finite(t) || t < 0.0 || t >= n.to_f64() / RATE.to_f64() || size < 256 {
+        fail refused("${fmt_f64(t)} s: cue outside usable audio")
+    }
+    let center = std.f64.round_ties_even(t * RATE.to_f64()).to_i64() - (size / 3).to_i64()
+    let start = std.num.clamp(center, radius.to_i64(), (n - size - radius).to_i64()).to_u64()
+    let sl = 0.0; let sr = 0.0
+    for j in 0..size { sl += ref_st.left[start + j]; sr += ref_st.right[start + j] }
+    let ml = sl / size.to_f64(); let mr = sr / size.to_f64()
+    let ye = 0.0
+    for j in 0..size {
+        let dl = ref_st.left[start + j] - ml; let dr = ref_st.right[start + j] - mr
+        ye += dl * dl + dr * dr
+    }
+    let xo = start - radius; let xl = size + 2 * radius
+    let p: u64 = 1
+    while p < xl { p <<= 1 }
+    let ar: Vec<f64> = Vec.filled(p, 0.0); let ai: Vec<f64> = Vec.filled(p, 0.0)
+    add_xcorr(dec.left, ref_st.left, XcorrSpec { xo, xl, yo: start, yl: size, ym: ml, p }, mut ar, mut ai)
+    add_xcorr(dec.right, ref_st.right, XcorrSpec { xo, xl, yo: start, yl: size, ym: mr, p }, mut ar, mut ai)
+    fft(mut ar, mut ai, true)
+    let energy: Vec<f64> = Vec.with_capacity(xl + 1)
+    energy.push(0.0)
+    let run = 0.0
+    for i in 0..xl {
+        let a = dec.left[xo + i]; let b = dec.right[xo + i]
+        run += a * a + b * b; energy.push(run)
+    }
+    let best: u64 = 0; let peak = -1e300
+    for k in 0..=2 * radius {
+        let prod = (energy[k + size] - energy[k]) * ye
+        let scale = std.f64.sqrt(if prod > 0.0 { prod } else { 0.0 })
+        let sim = ar[k] / (if scale > 1e-18 { scale } else { 1e-18 })
+        if k == 0 || sim > peak { peak = sim; best = k }
+    }
+    if !is_finite(peak) || peak < 0.95 {
+        fail refused("${fmt_f64(t)} s: no reliable match (correlation ${std.text.fmt_f64_fixed(peak, 4)})")
+    }
+    Cue {
+        time_s: t, offset_samples: best.to_i64() - radius.to_i64(), correlation: std.f64.round_ties_even(peak * 1_000_000.0) / 1_000_000.0
+    }
+}
+
+priv fn usage_err(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    std.sys.Stdio.eprintln("score_sync: error: $msg")
+    2
+}
+
+priv enum Cli { Help, Run { wav: str, movie: str, times: Vec<f64> } }
+
+priv fn is_neg_num(s: str) -> bool { s.len() >= 2 && s.byte(0) == '-' && ((s.byte(1) >= '0' && s.byte(1) <= '9') || s.byte(1) == '.') }
+
+priv fn parse_cue_time(tok: str) -> f64 fails { Refused } {
+    let v = std.num.parse_f64(tok) catch { std.Malformed { .. } => fail refused("argument --at: invalid float value: '$tok'") }
+    if !is_finite(v) || v < 0.0 { fail refused("argument --at: expected a non-negative finite float: '$tok'") }
+    v
+}
+
+priv fn parse_cli(args: [str]) -> Cli fails { Refused } {
+    for a in args { if a == "--" { break }; if a == "-h" || a == "--help" { return .Help } }
+    let pos: Vec<str> = []
+    let times: Vec<f64> = []
+    let saw_at = false
+    let opts = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if opts && a == "--" { opts = false; i += 1 }
+        else if opts && a == "--at" {
+            saw_at = true; times.clear(); i += 1
+            while i < args.len() && (!args[i].starts_with("-") || is_neg_num(args[i])) {
+                times.push(parse_cue_time(args[i])?); i += 1
+            }
+            if times.len() == 0 { fail refused("argument --at: expected at least one argument") }
+        } else if opts && a.starts_with("--at=") {
+            saw_at = true; times.clear()
+            let b = std.bytes.Bytes.new(); b.push_str_range(a, 5, a.len() - 5)
+            times.push(parse_cue_time(std.bytes.Bytes.into_str_lossy(move b))?); i += 1
+        } else if opts && a.starts_with("-") { fail refused("unrecognized arguments: $a") }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 2 {
+        fail refused(if pos.len() < 2 { "the following arguments are required: wav, movie" } else { "unrecognized arguments: ${pos[2]}" })
+    }
+    if !saw_at { fail refused("the following arguments are required: --at") }
+    .Run { wav: pos[0].clone(), movie: pos[1].clone(), times }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let .Run { wav, movie, times } = parse_cli(args)? else {
+        std.sys.Stdio.write_out("$USAGE\n\nCheck a film's decoded soundtrack against its stereo master at named times.\n")?
+        return 0
+    }
+    let ref_st = master(wav)?; let mov_st = decode(movie)?
+    let exact = ref_st.left.len() == mov_st.left.len()
+    let out = "{\"master_samples\": ${ref_st.left.len()}, \"decoded_samples\": ${mov_st.left.len()}, \"cues\": ["
+    for idx in 0..times.len() {
+        let c = alignment(ref_st, mov_st, times[idx])?
+        if c.offset_samples != 0 { exact = false }
+        if idx > 0 { out.push(", ") }
+        out.push("{\"time_s\": ${fmt_f64(c.time_s)}, \"offset_samples\": ${c.offset_samples}, \"correlation\": ${fmt_f64(c.correlation)}}")
+    }
+    out.push(if exact { "], \"exact\": true}\n" } else { "], \"exact\": false}\n" })
+    std.sys.Stdio.write_out(out)?
+    if exact { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run_cli(args) catch {
+            Refused { detail } => usage_err(detail)
+            std.sys.IoError { kind, path } => usage_err("$path: $kind")
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn write_wav(path: str, left: [i16], right: [i16], rate: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = (left.len() * 4).to_u32()
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(36 + n)
+    b.push_bytes(b"WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * 4)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_bytes(b"data"); b.push_u32_le(n)
+    for i in 0..left.len() { b.push_u16_le(left[i].to_u16()); b.push_u16_le(right[i].to_u16()) }
+    std.sys.Fs.write_atomic(path, b.view_of())?
+}
+
+priv fn noise_stereo(n: u64, shift: i64) -> Stereo {
+    let rng = std.rand.seeded(42)
+    let sl: Vec<f64> = Vec.from_fn(n, |_| (rng.next() % 2001).to_f64() / 1000.0 - 1.0)
+    let sr: Vec<f64> = Vec.from_fn(n, |_| (rng.next() % 2001).to_f64() / 1000.0 - 1.0)
+    let left: Vec<f64> = Vec.with_capacity(n); let right: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let idx = i.to_i64() - shift
+        if idx >= 0 && idx < n.to_i64() { left.push(sl[idx.to_u64()]); right.push(sr[idx.to_u64()]) }
+        else { left.push(0.0); right.push(0.0) }
+    }
+    Stereo { left, right }
+}
+
+test "tools.score_sync: alignment finds zero, positive and negative offsets" {
+    let r = noise_stereo(RATE, 0)
+    let same = alignment(r, r, 0.4)?; assert same.offset_samples == 0 && same.correlation > 0.9999
+    let late = alignment(r, noise_stereo(RATE, 137), 0.4)?; assert late.offset_samples == 137 && late.correlation > 0.999
+    let early = alignment(r, noise_stereo(RATE, -91), 0.4)?; assert early.offset_samples == -91 && early.correlation > 0.999
+}
+
+test "tools.score_sync: rejects silent audio and out-of-range cues" {
+    let silent = Stereo { left: Vec.filled(RATE, 0.0), right: Vec.filled(RATE, 0.0) }
+    assert try { let _ = alignment(silent, silent, 0.2)?; false } catch { Refused { detail } => detail.contains("no reliable match") }
+    assert try { let _ = alignment(silent, silent, 1.5)?; false } catch { Refused { detail } => detail.contains("outside usable audio") }
+}
+
+test "tools.score_sync: reads PCM16 WAV and rejects wrong sample rate" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("score-sync")
+        let root = "target/score-sync-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        write_wav("$root/ok.wav", [0i16, 16384i16, -32768i16], [32767i16, -16384i16, 0i16], 48000)?
+        let st = master("$root/ok.wav")?
+        assert st.left.len() == 3 && st.left[1] == 0.5 && st.left[2] == -1.0 && st.right[1] == -0.5
+        write_wav("$root/bad.wav", [0i16], [0i16], 44100)?
+        assert try {
+            let _ = master("$root/bad.wav")?; false
+        } catch {
+            Refused { detail } => detail.contains("48 kHz"), std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "tools.score_sync: CLI parses --at=, -- and rejects negative cues" {
+    assert parse_cli(["--at", "1", "--", "-h", "-m"])? is .Run { wav: "-h", movie: "-m", .. }
+    let .Run { wav, movie, times } = parse_cli(["w.wav", "m.mp4", "--at=1.5"])? else { assert false }
+    assert wav == "w.wav" && movie == "m.mp4" && times.len() == 1 && times[0] == 1.5
+    let .Run { times: t0, .. } = parse_cli(["w.wav", "m.mp4", "--at", "-0"])? else { assert false }
+    assert t0.len() == 1 && t0[0] == 0.0
+    assert parse_cli(["--at", "-h"])? is .Help
+    assert try {
+        let _ = parse_cli(["w.wav", "m.mp4", "--at", "-1"])?; false
+    } catch {
+        Refused { detail } => detail.contains("non-negative")
+    }
+    assert try { let _ = parse_cli(["w.wav", "m.mp4", "--at=-1"])?; false } catch { Refused { detail } => detail.contains("non-negative") }
+    assert try {
+        let _ = parse_cli(["w.wav", "m.mp4", "--at=-inf"])?; false
+    } catch {
+        Refused { detail } => detail.contains("argument --at")
+    }
+    assert try {
+        let _ = parse_cli(["w.wav", "m.mp4", "--at", "--"])?; false
+    } catch {
+        Refused { detail } => detail.contains("expected at least one")
+    }
+    assert try { let _ = parse_cli(["--", "-w.wav", "m.mp4"])?; false } catch { Refused { detail } => detail.contains("required: --at") }
+}

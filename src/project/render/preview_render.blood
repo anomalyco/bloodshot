@@ -1,0 +1,181 @@
+/// Preview frame rendering, file output, linear receipt attachment, and scope measurement.
+namespace bloodshot
+
+/// Attach take receipts, plate digest, cache counters and live Baku stats to a render reply.
+priv fn proj_pv_attach_linear(mut player: ProjPlayer, move entries: Vec<PJsonEntry>) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    let out = move entries
+    if pjson_obj_len(pjson_clone(player.takes.latest)) > 0u64 {
+        pjson_obj_set(mut out, "takes", pjson_clone(player.takes.latest))
+        pjson_obj_set(mut out, "frame_hash", PJson.Str(proj_fingerprint_file(player.raw)?))
+    }
+    if player.engine == "linear" {
+        pjson_obj_set(mut out, "frame_hash", PJson.Str(player.last_hash.clone()))
+        pjson_obj_set(mut out, "cache_stats", pjson_clone(player.last_cache_stats))
+    }
+    if player.has_live {
+        let stats = proj_bi_provider_stats(player.baku)
+        pjson_obj_set(mut out, "baku_renders", pjson_get(stats, "baku_renders") ?? PJson.Obj([]))
+        pjson_obj_set(mut out, "baku_cached", pjson_get(stats, "baku_cached") ?? PJson.Obj([]))
+    }
+    PJson.Obj(move out)
+}
+priv fn proj_pv_move(src: str, dst: str) needs { std.sys.Fs } fails { ProjError } {
+    let renamed = try {
+        let _ = std.sys.Fs.rename(src, dst)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if renamed { return }
+    let data = try { std.sys.Fs.read(src)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot read ${src}")
+    }
+    try { std.sys.Fs.write(dst, data)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot write ${dst}")
+    }
+    std.sys.Fs.remove(src) ?? ()
+}
+priv fn proj_pv_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { ProjError } {
+    let data = try { std.sys.Fs.read(src)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot read ${src}")
+    }
+    try { std.sys.Fs.write(dst, data)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot write ${dst}")
+    }
+}
+priv fn proj_pv_io_problem(kind: std.sys.IoKind, path: str) -> ProjError {
+    proj_failed(proj_io_errno_message(kind, path, "cannot access ${path}"))
+}
+/// One JPEG/BGRA/PNG/EXR preview picture. Mirrors `preview.Player.render`.
+priv fn proj_pv_render(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64,
+    out: Option<str>, crop: Option<(i64, i64, i64, i64)>) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let out_path = proj_pv_out_text(out)
+    let has_out = out_path.len() > 0u64
+    let ext = if has_out { proj_ascii_lower(proj_sv_suffix(out_path)) } else { "" }
+    let sw = match crop { .Some(c) => c.2, .None => player.size_w }
+    let sh = match crop { .Some(c) => c.3, .None => player.size_h }
+    let size_json = PJson.Arr([PJson.Int(sw), PJson.Int(sh)])
+    if player.engine == "linear" && ext == ".exr" {
+        if crop.is_some() { fail proj_problem("invalid", "crop", "an EXR preview writes the full canvas") }
+        let exr_path = player.exr.clone()
+        std.sys.Fs.remove(exr_path) ?? ()
+        proj_pv_seek_linear(mut player, doc, media, children, pins, rev, frame, 0i64, 0i64, .None,
+            .Some(exr_path.clone()))?
+        proj_pv_move(exr_path, out_path)?
+        let entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut entries, "format", PJson.Str("exr"))
+        pjson_obj_push(mut entries, "size", pjson_get(doc, "size") ?? PJson.Null)
+        return proj_pv_attach_linear(mut player, move entries)?
+    }
+    if ext == ".jpg" || ext == ".jpeg" {
+        if player.transparent {
+            fail proj_problem("invalid", "out", "JPEG has no alpha; use PNG or BGRA with --transparent")
+        }
+        let longest = if sw > sh { sw } else { sh }
+        let dw = proj_pv_round_scaled(sw, player.max_edge, longest)
+        let dh = proj_pv_round_scaled(sh, player.max_edge, longest)
+        if std.os.target_os() == 0u8 || std.os.target_os() == 2u8 {
+            proj_pv_seek(mut player, doc, media, children, pins, rev, frame, dw, dh, crop, .None)?
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
+                "-s", "${dw}x${dh}", "-i", player.raw.clone(), "-frames:v", "1", "-q:v", "2", out_path.clone()]
+            let cmd = std.sys.command("ffmpeg")
+            cmd.args = move args
+            cmd.timeout_ns = 0u64
+            let ran = try { std.sys.Process.run_status(cmd)? } catch {
+                std.sys.IoError { kind, .. } => fail proj_pv_io_problem(kind, "ffmpeg")
+            }
+            if proj_runner_exit_code(ran.status) != 0 {
+                fail proj_failed("ffmpeg JPEG preview failed")
+            }
+            let entries: Vec<PJsonEntry> = []
+            pjson_obj_push(mut entries, "format", PJson.Str("jpeg"))
+            pjson_obj_push(mut entries, "size", PJson.Arr([PJson.Int(dw), PJson.Int(dh)]))
+            return proj_pv_attach_linear(mut player, move entries)?
+        }
+        proj_pv_seek(mut player, doc, media, children, pins, rev, frame, dw, dh, crop, .None)?
+        let raw = try { std.sys.Fs.read(player.raw)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_pv_io_problem(kind, player.raw)
+        }
+        let jpeg_opt = proj_os_bgra_jpeg(raw.view_of(), dw.to_u32(), dh.to_u32(), 0.85f64)
+        let .Some(jpeg) = jpeg_opt else { fail proj_failed("JPEG encoding failed") }
+        try { std.sys.Fs.write(out_path, jpeg)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_pv_io_problem(kind, out_path)
+        }
+        let entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut entries, "format", PJson.Str("jpeg"))
+        pjson_obj_push(mut entries, "size", PJson.Arr([PJson.Int(dw), PJson.Int(dh)]))
+        return proj_pv_attach_linear(mut player, move entries)?
+    }
+    proj_pv_seek(mut player, doc, media, children, pins, rev, frame, sw, sh, crop, .None)?
+    if !has_out {
+        let entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut entries, "format", PJson.Str("bgra"))
+        pjson_obj_push(mut entries, "size", pjson_clone(size_json))
+        pjson_obj_push(mut entries, "out", PJson.Str(player.raw.clone()))
+        pjson_obj_push(mut entries, "temporary", PJson.Bool(true))
+        return proj_pv_attach_linear(mut player, move entries)?
+    }
+    if ext == ".bgra" {
+        proj_pv_copy_file(player.raw, out_path)?
+        let entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut entries, "format", PJson.Str("bgra"))
+        pjson_obj_push(mut entries, "size", pjson_clone(size_json))
+        return proj_pv_attach_linear(mut player, move entries)?
+    }
+    let plates: Vec<str> = [player.raw.clone()]
+    let _ = proj_png_write(out_path, sw, sh, plates.view_of())?
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "format", PJson.Str("png"))
+    pjson_obj_push(mut entries, "size", move size_json)
+    proj_pv_attach_linear(mut player, move entries)?
+}
+/// A run of frames as fragmented 10-bit HEVC moved into `out`.
+priv fn proj_pv_piece(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64,
+    count: i64, crf: i64, out: str) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let sw = player.size_w; let sh = player.size_h
+    std.sys.Fs.remove(player.video) ?? ()
+    proj_pv_seek(mut player, doc, media, children, pins, rev, frame,
+        sw, sh, .None, .Some((count, crf)))?
+    proj_pv_move(player.video, out)?
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "format", PJson.Str("hevc"))
+    pjson_obj_push(mut entries, "size", PJson.Arr([PJson.Int(sw), PJson.Int(sh)]))
+    pjson_obj_push(mut entries, "frames", PJson.Int(count))
+    PJson.Obj(move entries)
+}
+/// Tight BGRA8 at the requested size, returned as its temporary path.
+priv fn proj_pv_scaled_raw(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64,
+    dst_w: i64, dst_h: i64, crop: Option<(i64, i64, i64, i64)>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    std.sys.Fs.remove(player.raw) ?? ()
+    proj_pv_seek(mut player, doc, media, children, pins, rev, frame, dst_w, dst_h, crop, .None)?
+    player.raw.clone()
+}
+/// Measure display-code scopes on the actual rendered display plate (never a JPEG).
+priv fn proj_pv_measure(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64, options: PJson) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let (roi, histogram) = proj_sc_request(player.size_w, player.size_h, options)?
+    let rw = roi.2
+    let rh = roi.3
+    proj_pv_seek(mut player, doc, media, children, pins, rev, frame, rw, rh, .Some(roi), .None)?
+    let opt_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut opt_e, "histogram", PJson.Bool(histogram))
+    let analysis = proj_sc_analyze(player.raw, rw, rh, PJson.Obj(move opt_e))?
+    let entries = pjson_obj_entries(analysis)
+    if player.engine == "linear" {
+        pjson_obj_set(mut entries, "encoding", PJson.Str("rec709_rgb_full_8"))
+    }
+    pjson_obj_set(mut entries, "roi", PJson.Arr([
+        PJson.Int(roi.0), PJson.Int(roi.1), PJson.Int(roi.2), PJson.Int(roi.3),
+    ]))
+    PJson.Obj(move entries)
+}

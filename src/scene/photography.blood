@@ -1,0 +1,260 @@
+/// Photographic inputs to Scene3D. Sensor height and focal length are in the
+/// same length unit as the scene. Use full edge lengths for an area source.
+/// A card's power is the flux on its working side; it emits equally on the
+/// reverse side. Changing area at constant power changes softness and glare.
+namespace bloodshot
+
+/// The target gives the view direction. Focus is an independent axial distance
+/// from the eye. Pass a zero f-number for a pinhole.
+pub fn Camera3D.photograph(eye: V3, target: V3, focus: f32, sensor_height: f32, focal: f32, stop: f32) -> Camera3D {
+    Camera3D {
+        eye, target, focus_distance: focus
+        fov_y_deg: std.f32.atan2(sensor_height*0.5, focal)*360.0/std.f32.PI
+        lens_radius: if stop > 0.0 { focal/(2.0*stop) } else { 0.0 }
+    }
+}
+
+/// Convert total Lambertian working-side `flux` (W) on a `width × height` rectangle to
+/// constant linear radiance (W/sr/m²): `flux / (π × width × height)`. Use this when moving a
+/// power budget from `Scene3D.area_light` to `Spot3D`, `studio_light`, `softbox`, or `diffuser`.
+pub fn flux_to_radiance(flux: V3, width: f32, height: f32) -> V3 {
+    let area = std.f32.abs(width * height)
+    if area <= 1.0e-12 { return v3(0.0, 0.0, 0.0) }
+    flux.mul(1.0 / (std.f32.PI * area))
+}
+
+// Deliberate studio-lighting bounds: a tighter sub-range of the shared Kang-fit bounds
+// (`bloodshot.color.PLANCKIAN_MIN_K..PLANCKIAN_MAX_K`, 1667..25000 K) used by `white_balance`.
+priv const KELVIN_MIN_K: f32 = 1800.0
+priv const KELVIN_MAX_K: f32 = 12000.0
+
+/// Linear Rec.709 blackbody colour for `kelvin` K, clamped to `1800..12000 K` (a deliberate
+/// tighter lighting sub-range of `bloodshot.color.PLANCKIAN_MIN_K..PLANCKIAN_MAX_K`, `1667..25000 K`;
+/// non-finite defaults to `6500 K`). Reuses `bloodshot.color.planckian` anchored at D65
+/// `(0.3127, 0.3290)` for `6500 K` (same fit and D65 anchor as `bloodshot.color.white_balance`,
+/// narrower clamp bounds), converts CIE xyY to linear Rec.709 via
+/// `bloodshot.color.Primaries.Rec709.from_xyz`, clamps negative out-of-gamut channels to zero, and
+/// normalizes by the brightest channel so `max(r, g, b) == 1.0` and `6500 K` is `(1.0, 1.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn kelvin_to_rgb(kelvin: f32) -> V3 {
+    let k = if std.f32.is_finite(kelvin) { std.num.clamp<f32>(kelvin, KELVIN_MIN_K, KELVIN_MAX_K) } else { 6500.0 }
+    if k == 6500.0 { return v3(1.0, 1.0, 1.0) }
+    let xy = bloodshot.color.planckian(k.to_f64())
+    let ref_xy = bloodshot.color.planckian(6500.0)
+    let x = 0.3127 + (xy.0 - ref_xy.0)
+    let y = 0.3290 + (xy.1 - ref_xy.1)
+    let cx = x / y
+    let cz = (1.0 - x - y) / y
+    let m = bloodshot.color.Primaries.from_xyz(bloodshot.color.Primaries.Rec709)
+    let r = std.num.max<f64>(0.0, m.x[0] * cx + m.x[1] + m.x[2] * cz)
+    let g = std.num.max<f64>(0.0, m.y[0] * cx + m.y[1] + m.y[2] * cz)
+    let b = std.num.max<f64>(0.0, m.z[0] * cx + m.z[1] + m.z[2] * cz)
+    let peak = std.num.max<f64>(r, std.num.max<f64>(g, b))
+    if peak <= 1.0e-12 { return v3(1.0, 1.0, 1.0) }
+    let inv = 1.0 / peak
+    v3((r * inv).to_f32(), (g * inv).to_f32(), (b * inv).to_f32())
+}
+
+/// An aimed rectangular Lambertian source, hidden only on primary rays.
+/// Takes total `flux` (divides by `π × width × height`), unlike `Spot3D`, `studio_light`,
+/// `softbox`, and `diffuser`, which take raw radiance. `up` sets the emitter height axis.
+pub fn Scene3D.area_light(mut s: Scene3D, panel: MeshId, center: V3, target: V3, up: V3,
+                      width: f32, height: f32, flux: V3) {
+    let back = center.sub(target).unit()
+    let across = up.cross(back).unit()
+    let vertical = back.cross(across)
+    let radiance = flux_to_radiance(flux, width, height)
+    s.studio_light(panel,center,across.mul(width),vertical.mul(height),radiance)
+}
+
+/// One-sided aimed rectangular Lambertian source matching `area_light`, but backed by
+/// `studio_light_onesided` so it emits strictly into the hemisphere facing `target` (`+u × v`).
+pub fn Scene3D.area_light_onesided(mut s: Scene3D, panel: MeshId, center: V3, target: V3, up: V3,
+                               width: f32, height: f32, flux: V3) {
+    let fwd = target.sub(center).unit()
+    let across = up.cross(fwd).unit()
+    let vertical = fwd.cross(across)
+    let radiance = flux_to_radiance(flux, width, height)
+    s.studio_light_onesided(panel, center, across.mul(width), vertical.mul(height), radiance)
+}
+
+/// Smooth edge-feathered studio silk/scrim transmission mask (sRGB-encoded so
+/// `screen_flux` decodes a clean linear gradient from 1 at the core to 0 at edges).
+/// `feather` is the fractional border width in (0.01..0.5) on each side.
+pub fn Geometry3D.softbox_map(mut g: Geometry3D, size: u32, feather: f32) -> Map3D fails { Error } {
+    let n = if size < 8u32 { 8u32 } else if size > 256u32 { 256u32 } else { size }
+    let f = std.num.min<f32>(0.5, std.num.max<f32>(0.01, feather))
+    let count = n.to_u64()
+    let px = Vec.with_capacity<u8>(count * count * 4u64)
+    let inv = 1.0 / (n.to_f32() - 1.0)
+    for y in 0..count {
+        let dy = std.num.min<f32>(y.to_f32() * inv, 1.0 - y.to_f32() * inv)
+        let ty = ui.clamp01(dy / f)
+        let wy = ty * ty * (3.0 - 2.0 * ty)
+        for x in 0..count {
+            let dx = std.num.min<f32>(x.to_f32() * inv, 1.0 - x.to_f32() * inv)
+            let tx = ui.clamp01(dx / f)
+            let wx = tx * tx * (3.0 - 2.0 * tx)
+            // Gentle domed hotspot + smooth cosine-like perimeter falloff.
+            let cx = 2.0 * (x.to_f32() * inv) - 1.0
+            let cy = 2.0 * (y.to_f32() * inv) - 1.0
+            let dome = 0.72 + 0.28 * ui.clamp01(1.0 - 0.5 * (cx * cx + cy * cy))
+            let lin = ui.clamp01(wx * wy * dome)
+            let srgb = (std.f32.pow(lin, 1.0 / 2.2) * 255.0 + 0.5).to_u8()
+            px.push(srgb)
+            px.push(srgb)
+            px.push(srgb)
+            px.push(255u8)
+        }
+    }
+    let map = g.image(n, n, px)?
+    Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..map }
+}
+
+test "bloodshot.photography: a longer lens and a proportionally taller gate preserve framing but open the pupil" {
+    let aim = v3(0.0,0.0,0.0)
+    let eye = v3(0.0,1.0,4.0)
+    let a = Camera3D.photograph(eye,aim,4.0,0.024,0.050,2.0)
+    let b = Camera3D.photograph(eye,aim,2.5,0.048,0.100,2.0)
+    assert std.f32.abs(a.fov_y_deg-26.9915)<0.001
+    assert a.fov_y_deg==b.fov_y_deg && b.focus_distance==2.5
+    assert a.lens_radius==0.0125 && b.lens_radius==2.0*a.lens_radius
+    let rad = flux_to_radiance(v3(std.f32.PI * 12.0, 0.0, 6.0 * std.f32.PI), 3.0, 4.0)
+    assert std.f32.abs(rad.x - 1.0) < 0.00001 && rad.y == 0.0 && std.f32.abs(rad.z - 0.5) < 0.00001
+    assert flux_to_radiance(v3(10.0, 10.0, 10.0), 0.0, 2.0).length() == 0.0
+}
+
+/// Relative move about the point of interest. Angles are in degrees,
+/// distance and pupil are multipliers, and lift, pan, and focus are in world units.
+/// The focus plane follows the subject on a dolly. Apply the same move to
+/// both shutter endpoints; changing the view never changes the scene clock.
+@derive(Copy)
+pub struct CameraView3D {
+    pub yaw: f32 = 0.0
+    pub elevation: f32 = 0.0
+    pub distance: f32 = 1.0
+    pub focus: f32 = 0.0
+    pub pupil: f32 = 1.0
+    pub lift: f32 = 0.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub pan_z: f32 = 0.0
+}
+
+pub fn Camera3D.reframe(c: Camera3D, view: CameraView3D) -> Camera3D {
+    let pan_zero = view.pan_x==0.0 && view.pan_y==0.0 && view.pan_z==0.0
+    let target = if view.lift==0.0 && pan_zero { c.target } else {
+        c.target.add(v3(view.pan_x,view.lift+view.pan_y,view.pan_z))
+    }
+    let boom = c.eye.sub(c.target)
+    let radius = boom.length()
+    let eye = if view.yaw==0.0 && view.elevation==0.0 {
+        if view.distance==1.0 && view.lift==0.0 && pan_zero { c.eye } else { target.add(boom.mul(view.distance)) }
+    } else {
+        let h = std.f32.sqrt(boom.x*boom.x+boom.z*boom.z)
+        let az = std.f32.atan2(boom.x,boom.z)+view.yaw*(std.f32.PI/180.0)
+        let pitch = std.f32.atan2(boom.y,h)+view.elevation*(std.f32.PI/180.0)
+        let a = std.num.min<f32>(1.51843645,std.num.max<f32>(-1.51843645,pitch))
+        let arm = v3(std.f32.sin(az)*std.f32.cos(a),std.f32.sin(a),std.f32.cos(az)*std.f32.cos(a))
+        target.add(arm.mul(radius*view.distance))
+    }
+    Camera3D {
+        eye, target, focus_distance: c.focus_distance+(view.distance-1.0)*radius+view.focus
+        lens_radius: c.lens_radius*view.pupil, ..c
+    }
+}
+
+test "bloodshot.photography: two views of a moving subject keep the same focus offset without changing aperture" {
+    let c = Camera3D.photograph(v3(-1.0,1.0,4.0),v3(-1.0,1.0,0.0),3.72,0.024,0.048,2.0)
+    let close = Camera3D { eye: v3(0.0,1.0,4.0), target: v3(0.0,1.0,0.0), ..c }
+    let v = CameraView3D { yaw: 90.0, distance: 0.5, lift: 1.0 }
+    let a = c.reframe(v)
+    let b = close.reframe(v)
+    assert a.eye.sub(v3(1.0,2.0,0.0)).length()<0.00001
+    assert b.eye.sub(a.eye).sub(v3(1.0,0.0,0.0)).length()<0.00001
+    assert b.lens_radius==c.lens_radius && std.f32.abs(b.focus_distance-1.72)<0.00001
+    assert c.reframe(CameraView3D {}).eye.x==c.eye.x
+    // World-space pan shifts target and eye equally while keeping lift and identity exact.
+    let id = c.reframe(CameraView3D {})
+    assert id.eye.x==c.eye.x && id.eye.y==c.eye.y && id.eye.z==c.eye.z
+    assert id.target.x==c.target.x && id.target.y==c.target.y && id.target.z==c.target.z
+    let p = c.reframe(CameraView3D { lift: 0.5, pan_x: 1.5, pan_y: -0.25, pan_z: 2.0 })
+    assert p.target.sub(c.target).sub(v3(1.5,0.25,2.0)).length()<0.00001
+    assert p.eye.sub(c.eye).sub(v3(1.5,0.25,2.0)).length()<0.00001
+    let rp = c.reframe(CameraView3D { yaw: 90.0, distance: 0.5, lift: 1.0, pan_x: 2.0, pan_y: -0.5, pan_z: -1.0 })
+    assert rp.target.sub(a.target).sub(v3(2.0,-0.5,-1.0)).length()<0.00001
+    assert rp.eye.sub(a.eye).sub(v3(2.0,-0.5,-1.0)).length()<0.00001
+}
+
+test "bloodshot.photography: kelvin_to_rgb spans warm tungsten, D65 neutral, cool sky and clamps safely" {
+    let warm = kelvin_to_rgb(2700.0)
+    let d65 = kelvin_to_rgb(6500.0)
+    let near_d65 = kelvin_to_rgb(6500.5)
+    let cool = kelvin_to_rgb(10000.0)
+    assert warm.x == 1.0 && warm.y > 0.35 && warm.y < 0.55 && warm.z > 0.05 && warm.z < 0.20
+    assert d65.x == 1.0 && d65.y == 1.0 && d65.z == 1.0
+    assert std.f32.abs(near_d65.x - 1.0) < 0.002 && std.f32.abs(near_d65.y - 1.0) < 0.002 && std.f32.abs(near_d65.z - 1.0) < 0.002
+    assert cool.z == 1.0 && cool.x > 0.50 && cool.x < 0.70 && cool.y > cool.x && cool.y < cool.z
+    // Out-of-range and non-finite inputs clamp cleanly to 1800 K, 12000 K, and 6500 K.
+    let lo = kelvin_to_rgb(1800.0)
+    let lo_clamp = kelvin_to_rgb(500.0)
+    assert lo.x == lo_clamp.x && lo.y == lo_clamp.y && lo.z == lo_clamp.z && lo.z >= 0.0
+    let hi = kelvin_to_rgb(12000.0)
+    let hi_clamp = kelvin_to_rgb(40000.0)
+    assert hi.x == hi_clamp.x && hi.y == hi_clamp.y && hi.z == hi_clamp.z
+    let bad = kelvin_to_rgb(std.f32.NAN)
+    assert bad.x == 1.0 && bad.y == 1.0 && bad.z == 1.0
+}
+
+test "bloodshot.photography: kelvin_to_rgb matches bloodshot.color.planckian across shared temperatures" {
+    assert KELVIN_MIN_K >= bloodshot.color.PLANCKIAN_MIN_K && KELVIN_MAX_K <= bloodshot.color.PLANCKIAN_MAX_K
+    let to_xyz = bloodshot.color.Primaries.to_xyz(bloodshot.color.Primaries.Rec709)
+    let ref_xy = bloodshot.color.planckian(6500.0)
+    // All samples stay strictly inside Rec.709 gamut (1800 K clips blue to 0), including Kang branch joins.
+    let temps: [f32; 8] = [2000.0, 2222.0, 3200.0, 4000.0, 5500.0, 6500.0, 10000.0, 12000.0]
+    for k in temps {
+        let rgb = kelvin_to_rgb(k)
+        assert std.num.max<f32>(rgb.x, std.num.max<f32>(rgb.y, rgb.z)) == 1.0
+        let xy = bloodshot.color.planckian(k.to_f64())
+        let want_x = 0.3127 + (xy.0 - ref_xy.0)
+        let want_y = 0.3290 + (xy.1 - ref_xy.1)
+        let xyz = to_xyz.apply(bloodshot.color.Rgb.new(rgb.x, rgb.y, rgb.z))
+        let sum = xyz.r.to_f64() + xyz.g.to_f64() + xyz.b.to_f64()
+        assert std.f64.abs(xyz.r.to_f64() / sum - want_x) < 1.0e-6
+        assert std.f64.abs(xyz.g.to_f64() / sum - want_y) < 1.0e-6
+    }
+    // Outer Kang-fit bounds clamp cleanly to the tighter 1800..12000 K studio-lighting range.
+    let at_min = kelvin_to_rgb(KELVIN_MIN_K)
+    let at_fit_min = kelvin_to_rgb(bloodshot.color.PLANCKIAN_MIN_K)
+    assert at_min.x == at_fit_min.x && at_min.y == at_fit_min.y && at_min.z == at_fit_min.z
+    let at_max = kelvin_to_rgb(KELVIN_MAX_K)
+    let at_fit_max = kelvin_to_rgb(bloodshot.color.PLANCKIAN_MAX_K)
+    assert at_max.x == at_fit_max.x && at_max.y == at_fit_max.y && at_max.z == at_fit_max.z
+}
+
+test "bloodshot.photography: area_light_onesided aims +z toward target with matching flux and INST_CTL flag" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let center = v3(1.0, 2.0, 3.0)
+    let target = v3(-1.0, 0.0, 1.0)
+    let up = v3(0.0, 1.0, 0.0)
+    let flux = v3(12.0, 9.0, 6.0)
+    let two = Scene3D {}
+    let one = Scene3D {}
+    two.area_light(panel, center, target, up, 2.0, 1.5, flux)
+    one.area_light_onesided(panel, center, target, up, 2.0, 1.5, flux)
+    assert one.params.len() == INST_WORDS && two.params[INST_CTL] == 0.0 && one.params[INST_CTL] == 1.0
+    // Packed +z axis (slots 8..10) must point straight toward target (dot == 1), opposite area_light's back axis.
+    let fwd = target.sub(center).unit()
+    let z_one = v3(one.params[8], one.params[9], one.params[10])
+    assert z_one.dot(fwd) > 0.9999
+    // Packed u x v must also agree with +z and preserve exact panel area.
+    let u_one = v3(one.params[0], one.params[1], one.params[2])
+    let v_one = v3(one.params[4], one.params[5], one.params[6])
+    let cross_uv = u_one.cross(v_one)
+    assert std.f32.abs(cross_uv.length() - 3.0) < 0.0001 && cross_uv.unit().dot(fwd) > 0.9999
+    // Emission radiance matches two-sided area_light identically.
+    for i in 0..3 {
+        assert std.f32.abs(one.params[INST_EMISSION + i] - two.params[INST_EMISSION + i]) < 0.00001
+    }
+}

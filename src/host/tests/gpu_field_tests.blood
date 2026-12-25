@@ -1,0 +1,392 @@
+/// Metal makes immutable data once per model. A new set of uniforms must see
+/// the same field; a new model must not get a stale bake with the same MSL.
+namespace bloodshot.gpu
+
+priv const WITNESS_FIELD: str = "
+kernel void field_seed(texture2d<half, access::write> model [[texture(0)]],
+                       device const float *data [[buffer(3)]], uint2 p [[thread_position_in_grid]]) {
+    model.write(half4(data[0] + float(p.x), 0, 0, 1),p);
+}
+kernel void field_cover(texture2d<half, access::read> model [[texture(0)]],
+                        texture2d<half, access::write> cover [[texture(7)]],
+                        uint2 p [[thread_position_in_grid]]) {
+    cover.write(model.read(p)+half4(4),p);
+}
+kernel void field_derive(texture2d<half, access::read> cover [[texture(7)]],
+                         texture2d<half, access::write> view [[texture(2)]],
+                         uint2 p [[thread_position_in_grid]]) {
+    view.write(cover.read(p) * .5h,p);
+}
+kernel void field_gather(texture2d<half, access::read> model [[texture(0)]],
+                         texture2d<half, access::read> derived [[texture(2)]],
+                         texture2d<half, access::write> far [[texture(6)]],
+                         uint2 p [[thread_position_in_grid]]) {
+    half4 x=2.h*model.read(4*p)+4.h*derived.read(2*p,1);
+    far.write(x+half(far.get_width()),p);
+}
+"
+
+priv const WITNESS_VIEW: str = "
+kernel void inspect_field(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]],
+                          texture2d<half, access::read> model [[texture(0)]],
+                          texture2d<half, access::read> derived [[texture(2)]],
+                          texture2d<half, access::read> far [[texture(6)]],
+                          texture2d<half, access::read> cover [[texture(7)]],
+                          uint2 p [[thread_position_in_grid]]) {
+    uchar4 value=uchar4(model.read(p).r, derived.read(p).r, u.params[0]+cover.read(p).r, far.read(p/4).r);
+    img[p.y*u.stride+p.x] = value + uchar4(u.change[0]+u.change[4],u.change[1],u.change[2],u.change[3]);
+}
+"
+
+priv fn specimen(value: f32, width: u32) -> FieldSpec {
+    FieldSpec { width, height: 8u32, input: [value], bake: WITNESS_FIELD, view: WITNESS_VIEW, entry: "inspect_field" }
+}
+
+test "bloodshot.gpu: separate ground and cover survive derive, gather, view changes and an out-of-order replay" {
+    provide { bloodshot.Host } {
+        let bank = FieldTable {}
+        let a = bank.add(specimen(10.0,8u32))?
+        let b = bank.add(specimen(24.0,8u32))?
+        let c = bank.add(specimen(10.0,16u32))?
+        let order = [a,b,c,a]
+        let packed: Vec<f32> = []
+        let none: [LayerInst; 0] = []
+        let first = 0u64
+        let frame: buf<u8> = std.buf.filled<u8>(8*8*4,0u8)
+        for i in 0..4 {
+            let p = CustomParams.zero().set(0, i.to_f32())
+            let view = order[i].moving_stamp(p,[1.0f32,2.0,3.0,4.0,5.0])
+            let stamp = ShaderInst { rect: ui.Rect.new(0.0,0.0,8.0,8.0), time_s: 0.0, alpha: 1.0, kind: view.scaled(1.25) }
+            let n = bloodshot.pack_shader_pass([stamp], LayerPass.All, none, bank.programs, [], mut packed)?
+            assert n == 2u32
+            let k = packed[7].to_u64()
+            if i == 0 { first = k }
+            if i == 3 { assert k == first }
+            let out: [u8] = std.buf.slice_mut<u8>(mut frame,0,8*8*4)
+            assert bloodshot.Host.shader_dispatch_custom(mut out,8u32,8u32,1.0,k,0.0,0.0,8.0,8.0,0.0,1.0,p.raw()) == 1
+            let v = if i == 1 { 26u8 } else { 12u8 }
+            assert std.buf.get<u8>(frame,8) == v && std.buf.get<u8>(frame,9) == v/2u8+2u8 && std.buf.get<u8>(frame,10) == v+4u8+i.to_u8()
+            // Mip 1 averages columns 0 and 1; the next gather cell starts at 4.
+            let mean = (v-2u8)*4u8+1u8+8u8
+            let quarter = if i == 2 { 4u8 } else { 2u8 }
+            assert std.buf.get<u8>(frame,11) == mean+quarter
+            assert std.buf.get<u8>(frame,27) == mean+quarter+16u8
+            // The stamp has differentials in all five lanes; the plain
+            // dispatch above is untracked. Both read the same bake.
+            let stamped = std.buf.slice_mut<u8>(mut frame,0,8*8*4)
+            assert bloodshot.Host.shader_apply_bgra(mut stamped,8u32,8u32,1.0,packed,n)==1
+            assert std.buf.get<u8>(frame,8) == v+6u8 && std.buf.get<u8>(frame,9) == v/2u8+4u8
+            assert std.buf.get<u8>(frame,10) == v+7u8+i.to_u8() && std.buf.get<u8>(frame,11) == mean+quarter+4u8
+        }
+    }
+}
+
+test "bloodshot.gpu: a zero-step tape or one over the memory or dispatch budget is rejected before Metal allocates" {
+    let bank = FieldTable {}
+    let spec = FieldHistory { width: 768u32, height: 768u32, samples: 433u32, steps: 28u32 }
+    let bad = [
+        FieldHistory { steps: 0u32, ..spec }
+        FieldHistory { samples: 1u32, ..spec }
+        FieldHistory { samples: 457u32, ..spec }
+        FieldHistory { steps: 152u32, ..spec }
+        FieldHistory { width: 8192u32, height: 8192u32, samples: 2u32, ..spec }
+    ]
+    for i in 0..bad.len {
+        let s = specimen(1.0,8u32)
+        s.history = .Some(bad[i])
+        let rejected = try { let _ = bank.add(move s)?; false } catch {
+            bloodshot.Error { kind: .Host, .. } => true
+            e => fail e
+        }
+        assert rejected
+    }
+    assert bank.programs.len()==0
+}
+
+// The detail grid (4x4), the primary clock (2x2) and the deposit plane
+// (8x8) are deliberately different. A wrong dispatcher changes the sum.
+// Read both recorded grids, a baked texel, the input and the view clock.
+priv const SCATTER_SOURCE: str = "
+kernel void field_seed(texture2d<half,access::write> sheet [[texture(0)]],
+                       uint2 p [[thread_position_in_grid]]) {
+    sheet.write(half4(2+p.x),p);
+}
+kernel void field_step(texture2d_array<half,access::write> tape [[texture(3)]],
+                       constant uint4 &k [[buffer(4)]],uint2 p [[thread_position_in_grid]]) {
+    if (k.w!=0xffffffffu) tape.write(half4(2+k.x),p,k.w);
+}
+kernel void field_detail(texture2d_array<half,access::write> fine [[texture(9)]],
+                         constant uint4 &k [[buffer(4)]],uint2 p [[thread_position_in_grid]]) {
+    if (k.w!=0xffffffffu) fine.write(half4(2+k.x+4*p.y),p,k.w);
+}
+"
+
+priv const DEPOSIT: str = "
+kernel void field_scatter(constant BmCustomUni &u [[buffer(1)]],
+                          device const float *data [[buffer(3)]],
+                          device atomic_uint *plane [[buffer(5)]],
+                          texture2d<half,access::read> sheet [[texture(0)]],
+                          texture2d_array<half,access::read> tape [[texture(3)]],
+                          texture2d_array<half,access::read> fine [[texture(9)]],
+                          uint2 p [[thread_position_in_grid]]) {
+    if (any(p>=4)) {
+        atomic_fetch_add_explicit(plane+62,1u,memory_order_relaxed);
+        return;
+    }
+    if (p.x+p.y>=uint(u.params[1])) return;
+    uint w=uint(u.params[0]);
+    uint value=uint(data[0])+uint(sheet.read(p).x)+uint(tape.read(p/2,1).x)+uint(fine.read(p,1).x);
+    atomic_fetch_add_explicit(plane+8*p.y+p.x,value*w,memory_order_relaxed);
+    atomic_fetch_add_explicit(plane+63,(1+p.x+p.y)*w+uint(u.time_s),memory_order_relaxed);
+}
+"
+
+priv const RESOLVE: str = "
+kernel void resolve(constant BmCustomUni &u [[buffer(1)]],device uchar4 *img [[buffer(0)]],
+                     device const uint *plane [[buffer(5)]],uint2 p [[thread_position_in_grid]]) {
+    uint v=plane[p.y*8+p.x];
+    img[(p.y+u.y0)*u.stride+p.x+u.x0]=uchar4(v&255,(v>>8)&255,(v>>16)&255,255);
+}
+"
+
+priv fn scatter_probe(emit: str) -> FieldSpec {
+    FieldSpec {
+        width: 8u32, height: 8u32, input: [2.0]
+        bake: "${SCATTER_SOURCE}${emit}"
+        history: .Some(FieldHistory { width: 2u32, height: 2u32, samples: 2u32, steps: 1u32 })
+        detail: .Some(FieldHistory { width: 4u32, height: 4u32, samples: 2u32, steps: 1u32 })
+        view: RESOLVE, entry: "resolve"
+    }
+}
+
+test "bloodshot.gpu: scatter resolves collisions, clears between exposures and replays on both capture paths" {
+    provide { bloodshot.Host } {
+        let bank = FieldTable {}
+        let field = bank.add(scatter_probe(DEPOSIT))?
+        let none: [LayerInst; 0] = []
+        let packed: Vec<f32> = []
+        // 16 cells. Then the 10 with x+y < 4 at t=7. Then empty. Then A.
+        // At texel 63 the sums are 64*2000 and 30*41+10*7.
+        let weights = [2000u64,41u64,1u64,2000u64]
+        let limits = [16u64,4u64,0u64,16u64]
+        let totals = [128000u64,1300u64,0u64,128000u64]
+        let slot = 0u64
+        for i in 0..4 {
+            let time = if i==1 { 7.0f32 } else { 0.0f32 }
+            let p = CustomParams.zero().set(0,weights[i].to_f32()).set(1,limits[i].to_f32())
+            let stamp = ShaderInst { rect: ui.Rect.new(2.0,0.0,8.0,8.0), time_s: time, alpha: 1.0, kind: field.stamp(p) }
+            let n = bloodshot.pack_shader_pass([stamp],LayerPass.All,none,bank.programs, [],mut packed)?
+            if i==0 { slot=packed[7].to_u64() }
+            assert n==2u32 && slot!=0 && slot==packed[7].to_u64()
+            let frame = std.buf.filled<u8>(384,90u8)
+            let out = std.buf.slice_mut<u8>(mut frame,0,384)
+            if i==0 {
+                assert bloodshot.Host.shader_dispatch_custom(mut out,12u32,8u32,1.0,slot,2.0,0.0,8.0,8.0,time,1.0,p.raw())==1
+            } else {
+                assert bloodshot.Host.shader_apply_bgra(mut out,12u32,8u32,1.0,packed,n)==1
+            }
+            for y in 0..8u64 {
+                for px in 0..12u64 {
+                    let j = 4*(y*12+px)
+                    if px<2 || px>=10 {
+                        for ch in 0..4 { assert std.buf.get<u8>(frame,j+ch)==90u8 }
+                        continue
+                    }
+                    let x = px-2
+                    let value = if x==7 && y==7 { totals[i] }
+                        else if x<4 && y<4 && x+y<limits[i] { (10+x+4*y)*weights[i] }
+                        else { 0u64 }
+                    let rgb = std.buf.get<u8>(frame,j).to_u64()+256*std.buf.get<u8>(frame,j+1).to_u64()+65536*
+                        std.buf.get<u8>(frame,j+2).to_u64()
+                    assert rgb==value && std.buf.get<u8>(frame,j+3)==255u8
+                }
+            }
+        }
+    }
+}
+
+test "bloodshot.gpu: a view reading a scatter plane without a producer is rejected at registration" {
+    provide { bloodshot.Host } {
+        let bank = FieldTable {}
+        let field = bank.add(scatter_probe(""))?
+        let none: [LayerInst; 0] = []
+        let packed: Vec<f32> = []
+        let stamp = ShaderInst { rect: ui.Rect.new(0.0,0.0,8.0,8.0), time_s: 0.0, alpha: 1.0, kind: field.stamp(CustomParams.zero()) }
+        let refused = try { let _ = bloodshot.pack_shader_pass([stamp],LayerPass.All,none,bank.programs, [],mut packed)?; false } catch {
+            bloodshot.Error { kind: .Host, .. } => true
+            e => fail e
+        }
+        assert refused && bloodshot.c_last_error_str(bloodshot.HostErrorChannel.Custom).contains("buffer(5)")
+    }
+}
+
+// A persistent lookup reads the last step of *both* histories, including
+// the final word of the index. Its consumers can be either a view or a
+// scatter that runs before that view. A different input must build anew.
+priv const LOOKUP: str = "
+kernel void field_index(device const float *a [[buffer(3)]],
+                        device uint2 *lookup [[buffer(6)]],
+                        texture2d_array<half,access::read> tape [[texture(3)]],
+                        texture2d_array<half,access::read> detail [[texture(9)]],
+                        uint i [[thread_position_in_grid]]) {
+    lookup[i]=uint2(uint(tape.read(uint2(0),1).r),uint(a[i])+uint(detail.read(uint2(0,i),1).r));
+}
+"
+
+priv const LOOKUP_VIEW: str = "
+kernel void inspect_lookup(device uchar4 *img [[buffer(0)]],constant BmCustomUni &u [[buffer(1)]],
+                           device const uint2 *lookup [[buffer(6)]],uint2 p [[thread_position_in_grid]]) {
+    img[p.y*u.stride+p.x]=uchar4(lookup[2].x+lookup[2].y,0,0,255);
+}
+"
+
+priv const LOOKUP_SCATTER: str = "
+kernel void field_scatter(device atomic_uint *plane [[buffer(5)]],
+                          device const uint2 *lookup [[buffer(6)]],uint2 p [[thread_position_in_grid]]) {
+    if (all(p==0u)) atomic_store_explicit(plane,lookup[2].x+lookup[2].y,memory_order_relaxed);
+}
+"
+
+priv fn indexed_probe(value: f32, scatter: bool, produce: bool) -> FieldSpec {
+    let table = if produce { LOOKUP } else { "" }
+    let f = scatter_probe("${table}${LOOKUP_SCATTER}")
+    f.input = [1.0,2.0,value]
+    if !scatter { f.view = LOOKUP_VIEW; f.entry = "inspect_lookup" }
+    move f
+}
+
+test "bloodshot.gpu: a baked lookup sees completed histories, follows the model and survives switching views" {
+    provide { bloodshot.Host } {
+        let bank = FieldTable {}
+        let a = bank.add(indexed_probe(23.0,false,true))?
+        let b = bank.add(indexed_probe(23.0,true,true))?
+        let c = bank.add(indexed_probe(71.0,true,true))?
+        let order = [a,b,c,a,b]
+        let packed: Vec<f32> = []
+        let none: [LayerInst; 0] = []
+        let frame = std.buf.filled<u8>(256,0u8)
+        for i in 0..5 {
+            let stamp = ShaderInst { rect: ui.Rect.new(0.0,0.0,8.0,8.0), time_s: 0.0, alpha: 1.0,
+                kind: order[i].stamp(CustomParams.zero()) }
+            let n = bloodshot.pack_shader_pass([stamp],LayerPass.All,none,bank.programs, [],mut packed)?
+            let pixels = std.buf.slice_mut<u8>(mut frame,0,256)
+            assert bloodshot.Host.shader_apply_bgra(mut pixels,8u32,8u32,1.0,packed,n)==1
+            // Last coarse value 3 + last detail value 11 + model input.
+            let expect = if i==2 { 85u8 } else { 37u8 }
+            assert std.buf.get<u8>(frame,0)==expect
+        }
+    }
+}
+
+test "bloodshot.gpu: a missing index fails registration even if only the scatter uses it" {
+    provide { bloodshot.Host } {
+        for scatter in [false,true] {
+            let bank = FieldTable {}
+            let field = bank.add(indexed_probe(23.0,scatter,false))?
+            let none: [LayerInst; 0] = []
+            let packed: Vec<f32> = []
+            let stamp = ShaderInst { rect: ui.Rect.new(0.0,0.0,8.0,8.0), time_s: 0.0, alpha: 1.0, kind: field.stamp(CustomParams.zero()) }
+            let refused = try { let _ = bloodshot.pack_shader_pass([stamp],LayerPass.All,none,bank.programs, [],
+                mut packed)?; false } catch {
+                bloodshot.Error { kind: .Host, .. } => true
+                e => fail e
+            }
+            assert refused && bloodshot.c_last_error_str(bloodshot.HostErrorChannel.Custom).contains("buffer(6)")
+        }
+    }
+}
+
+priv const FILTERED_SCATTER: str = "
+kernel void field_scatter(device atomic_uint *deposits [[buffer(5)]],
+                          device const uint2 *idx [[buffer(6)]],
+                          device const float *look [[buffer(7)]],
+                          uint2 p [[thread_position_in_grid]]) {
+    if (all(p==0u)) atomic_store_explicit(deposits,idx[2].y+uint(look[0]),memory_order_relaxed);
+}
+"
+priv const FILTERED_VIEW: str = "
+kernel void filtered(constant BmCustomUni &u [[buffer(1)]],device uchar4 *img [[buffer(0)]],
+                      device const uint *deposits [[buffer(5)]],device const uint2 *idx [[buffer(6)]],
+                      device const float *look [[buffer(7)]],uint2 p [[thread_position_in_grid]]) {
+    uint v=deposits[p.y*8+p.x]+uint(look[1])+idx[2].x+uint(u.params[0]);
+    img[p.y*u.stride+p.x]=uchar4(v,0,0,255);
+}
+"
+
+priv fn filtered_probe(look: f32) -> FieldSpec {
+    let f = scatter_probe("${LOOKUP}${FILTERED_SCATTER}")
+    f.input = [1.0,2.0,23.0]
+    f.view_input = [look,5.0]
+    f.view = FILTERED_VIEW
+    f.entry = "filtered"
+    move f
+}
+
+test "bloodshot.gpu: scatter and resolve see the same look, changing exposure keeps the handle, changing look does not" {
+    provide { bloodshot.Host } {
+        let bank = FieldTable {}
+        let a = bank.add(filtered_probe(9.0))?
+        let b = bank.add(filtered_probe(17.0))?
+        let c = bank.add(filtered_probe(9.0))?
+        let order = [a,b,a,c]
+        let packed: Vec<f32> = []
+        let none: [LayerInst; 0] = []
+        let handle = 0u64
+        for i in 0..4 {
+            let p = CustomParams.zero().set(0,i.to_f32())
+            let stamp = ShaderInst { rect: ui.Rect.new(0.0,0.0,8.0,8.0), time_s: 0.0, alpha: 1.0, kind: order[i].stamp(p) }
+            let n = bloodshot.pack_shader_pass([stamp],LayerPass.All,none,bank.programs, [],mut packed)?
+            let k = packed[7].to_u64()
+            if i==0 { handle = k }
+            assert k!=0 && (k==handle)==(i!=1)
+            let frame = std.buf.filled<u8>(256,0u8)
+            let pixels = std.buf.slice_mut<u8>(mut frame,0,256)
+            if i<2 {
+                assert bloodshot.Host.shader_dispatch_custom(mut pixels,8u32,8u32,1.0,k,0.0,0.0,8.0,8.0,0.0,1.0,p.raw())==1
+            } else {
+                assert bloodshot.Host.shader_apply_bgra(mut pixels,8u32,8u32,1.0,packed,n)==1
+            }
+            let deposited = if i==1 { 51u8 } else { 43u8 }
+            assert std.buf.get<u8>(frame,0)==deposited+8u8+i.to_u8()
+            assert std.buf.get<u8>(frame,4)==8u8+i.to_u8()
+        }
+    }
+}
+
+test "bloodshot.gpu: neither a bake nor an index can depend on the view and missing view data fails early" {
+    provide { bloodshot.Host } {
+        let seed = "
+kernel void field_seed(texture2d<half,access::write> tex [[texture(0)]],
+                       device const float *input [[buffer(7)]],uint2 p [[thread_position_in_grid]]) {
+    tex.write(half4(input[0]),p);
+}
+"
+        let index = "
+kernel void field_index(device const float *input [[buffer(7)]],device uint2 *dst [[buffer(6)]],
+                        uint i [[thread_position_in_grid]]) {
+    dst[i]=uint2(uint(input[0]));
+}
+"
+        for i in 0..3 {
+            let bank = FieldTable {}
+            let f = filtered_probe(12.0)
+            if i==0 { f.view_input=[] }
+            if i==1 {
+                f.bake = "${seed}${LOOKUP}${FILTERED_SCATTER}"
+                f.history = .None
+                f.detail = .None
+            }
+            if i==2 { f.bake = "${SCATTER_SOURCE}${index}${FILTERED_SCATTER}" }
+            let field = bank.add(move f)?
+            let packed: Vec<f32> = []
+            let none: [LayerInst; 0] = []
+            let stamp = ShaderInst { rect: ui.Rect.new(0.0,0.0,8.0,8.0), time_s: 0.0, alpha: 1.0, kind: field.stamp(CustomParams.zero()) }
+            let refused = try { let _ = bloodshot.pack_shader_pass([stamp],LayerPass.All,none,bank.programs, [],
+                mut packed)?; false } catch {
+                bloodshot.Error { kind: .Host, .. } => true
+                e => fail e
+            }
+            assert refused && bloodshot.c_last_error_str(bloodshot.HostErrorChannel.Custom).contains("buffer(7)")
+        }
+    }
+}

@@ -1,0 +1,371 @@
+/// Hermetic unit tests for WCAG 2.3.1 photosensitivity (`PictureQaScanner`), picture-health
+/// checks, extended signal-level audio QA (`analyze_audio_qa`), and `VerifyReport.to_json`
+/// numeric bounding boxes and configurable `word_collision_details` cap.
+namespace bloodshot
+
+priv fn qa_solid_rgb(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 3)
+    for _ in 0..n {
+        out.push(r); out.push(g); out.push(b)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct QaRectSpec { x: u32, y: u32, w: u32, h: u32, r: u8, g: u8, b: u8 }
+
+@derive(Copy)
+priv struct QaSineSpec { dur_s: f64, freq_hz: f64, pad_ms: u64, fade_ms: u64, sr: u32, amp: f32 }
+
+priv fn qa_paint_rect(mut rgb: Vec<u8>, w: u32, s: QaRectSpec) {
+    let wu = w.to_u64()
+    for y in s.y.to_u64()..(s.y + s.h).to_u64() {
+        for x in s.x.to_u64()..(s.x + s.w).to_u64() {
+            let off = (y * wu + x) * 3
+            rgb[off] = s.r
+            rgb[off + 1] = s.g
+            rgb[off + 2] = s.b
+        }
+    }
+}
+
+priv fn qa_faded_sine(s: QaSineSpec) -> audio.Buffer {
+    let buf = synthesize_sine_stereo(s.sr, s.dur_s, s.freq_hz, s.amp)
+    let frames = buf.frames()
+    let pad_f = (s.sr.to_u64() * s.pad_ms) / 1000
+    let fade_f = (s.sr.to_u64() * s.fade_ms) / 1000
+    for fi in 0..frames {
+        let gain: f32 = if fi < pad_f || fi + pad_f >= frames {
+            0.0
+        } else if fade_f > 0 && fi < pad_f + fade_f {
+            (fi - pad_f).to_f32() / fade_f.to_f32()
+        } else if fade_f > 0 && fi + pad_f + fade_f >= frames {
+            (frames - pad_f - 1 - fi).to_f32() / fade_f.to_f32()
+        } else {
+            1.0
+        }
+        buf.samples[fi * 2] = buf.samples[fi * 2] * gain
+        buf.samples[fi * 2 + 1] = buf.samples[fi * 2 + 1] * gain
+    }
+    buf
+}
+
+@overflow(wrap)
+priv fn qa_next_noise(mut state: u64) -> f32 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    let u = ((x >> 11) & 0x1F_FFFFu64).to_f64() / 1_048_576.0
+    (u - 1.0).to_f32()
+}
+
+test "qa.picture: WCAG 2.3.1 general flash passes at 2/s and high-luma 4/s, fails at 4/s" {
+    let dark = qa_solid_rgb(16u32, 12u32, 0u8, 0u8, 0u8)
+    let bright = qa_solid_rgb(16u32, 12u32, 255u8, 255u8, 255u8)
+    let cfg = PictureQaConfig.default()
+
+    // 2 Hz at 24 fps: half-period = 6 frames (2 full opposing cycles per 24-frame second).
+    let sc2 = PictureQaScanner.new(16u32, 12u32, 24.0, cfg)
+    for f in 0..48u64 {
+        let on = ((f / 6) % 2) == 1
+        sc2.push_rgb(if on { bright.view_of() } else { dark.view_of() })
+    }
+    let r2 = sc2.finish()
+    assert r2.passed && r2.flash_violations == 0 && r2.peak_general_flashes_per_s == 2u32
+
+    // 4 Hz at 24 fps: half-period = 3 frames (4 full opposing cycles in 24 frames -> > 3/s).
+    let sc4 = PictureQaScanner.new(16u32, 12u32, 24.0, cfg)
+    for f in 0..36u64 {
+        let on = ((f / 3) % 2) == 1
+        sc4.push_rgb(if on { bright.view_of() } else { dark.view_of() })
+    }
+    let r4 = sc4.finish()
+    assert !r4.passed && r4.flash_violations >= 1 && r4.peak_general_flashes_per_s == 4u32
+    assert r4.flash_spans[0].kind is FlashKind.General
+    assert r4.flash_spans[0].scope is FlashScope.FullFrame
+    assert r4.flash_spans[0].bbox == QaBounds { x: 0u32, y: 0u32, w: 16u32, h: 12u32 }
+    let j4 = r4.to_json()
+    let parsed = std.json.decode<std.json.Value>(j4)?
+    assert parsed is std.json.Value.Object { .. }
+    assert j4.contains("\"kind\":\"general\"") && j4.contains("\"scope\":\"full_frame\"")
+
+    // Darker state >= 0.80 (sRGB 235 -> L ~ 0.831, sRGB 255 -> L = 1.0, dL ~ 0.169) is exempt.
+    let hi_a = qa_solid_rgb(16u32, 12u32, 235u8, 235u8, 235u8)
+    let sc_hi = PictureQaScanner.new(16u32, 12u32, 24.0, cfg)
+    for f in 0..36u64 {
+        let on = ((f / 3) % 2) == 1
+        sc_hi.push_rgb(if on { bright.view_of() } else { hi_a.view_of() })
+    }
+    let r_hi = sc_hi.finish()
+    assert r_hi.passed && r_hi.peak_general_flashes_per_s == 0u32
+}
+
+test "qa.picture: WCAG 2.3.1 saturated red flash catches isoluminant red/grey at 4/s" {
+    // sRGB(127,127,127) has L ~ 0.212; sRGB(255,0,0) has L = 0.2126 (dL < 0.01, no general flash).
+    let grey = qa_solid_rgb(16u32, 12u32, 127u8, 127u8, 127u8)
+    let red = qa_solid_rgb(16u32, 12u32, 255u8, 0u8, 0u8)
+    let sc = PictureQaScanner.new(16u32, 12u32, 24.0, PictureQaConfig.default())
+    for f in 0..36u64 {
+        let on = ((f / 3) % 2) == 1
+        sc.push_rgb(if on { red.view_of() } else { grey.view_of() })
+    }
+    let rep = sc.finish()
+    assert !rep.passed
+    assert rep.peak_general_flashes_per_s == 0u32
+    assert rep.peak_red_flashes_per_s == 4u32
+    assert rep.flash_violations >= 1
+    assert rep.flash_spans[0].kind is FlashKind.SaturatedRed
+    assert rep.flash_spans[0].scope is FlashScope.FullFrame
+}
+
+test "qa.picture: local 341x256-scaled window violation and strict small-patch warning report bbox" {
+    // On 64x48, scaled 341x256 window is 21x16 = 336 px (25% = 84 px).
+    let base = qa_solid_rgb(64u32, 48u32, 40u8, 40u8, 40u8)
+    let local_on = base.clone()
+    // 10x10 = 100 px: 29.8% of local window, only 3.3% of full frame.
+    qa_paint_rect(mut local_on, 64u32, QaRectSpec { x: 20u32, y: 12u32, w: 10u32, h: 10u32, r: 255u8, g: 255u8, b: 255u8 })
+
+    let sc_loc = PictureQaScanner.new(64u32, 48u32, 24.0, PictureQaConfig.default())
+    for f in 0..36u64 {
+        let on = ((f / 3) % 2) == 1
+        sc_loc.push_rgb(if on { local_on.view_of() } else { base.view_of() })
+    }
+    let r_loc = sc_loc.finish()
+    assert !r_loc.passed && r_loc.flash_violations == 1
+    assert r_loc.window_w == 21u32 && r_loc.window_h == 16u32
+    let sp = r_loc.flash_spans[0]
+    assert sp.scope is FlashScope.LocalWindow && !sp.warning
+    assert sp.bbox == QaBounds { x: 20u32, y: 12u32, w: 10u32, h: 10u32 }
+    assert sp.peak_flashes_per_s == 4u32 && sp.end_frame >= sp.start_frame
+
+    // 4x4 = 16 px: 4.76% of local window (>= 2% small-patch threshold, < 25% WCAG fail).
+    let small_on = base.clone()
+    qa_paint_rect(mut small_on, 64u32, QaRectSpec { x: 8u32, y: 6u32, w: 4u32, h: 4u32, r: 255u8, g: 255u8, b: 255u8 })
+
+    let sc_sm = PictureQaScanner.new(64u32, 48u32, 24.0, PictureQaConfig.default())
+    for f in 0..36u64 {
+        let on = ((f / 3) % 2) == 1
+        sc_sm.push_rgb(if on { small_on.view_of() } else { base.view_of() })
+    }
+    let r_sm = sc_sm.finish()
+    assert r_sm.passed && r_sm.flash_violations == 0 && r_sm.flash_warnings == 1
+    assert r_sm.flash_spans[0].scope is FlashScope.SmallPatch && r_sm.flash_spans[0].warning
+    assert r_sm.flash_spans[0].bbox == QaBounds { x: 8u32, y: 6u32, w: 4u32, h: 4u32 }
+
+    let strict_cfg = PictureQaConfig { fail_on_small_patch: true, ..PictureQaConfig.default() }
+    let sc_st = PictureQaScanner.new(64u32, 48u32, 24.0, strict_cfg)
+    for f in 0..36u64 {
+        let on = ((f / 3) % 2) == 1
+        sc_st.push_rgb(if on { small_on.view_of() } else { base.view_of() })
+    }
+    let r_st = sc_st.finish()
+    assert !r_st.passed && r_st.flash_violations == 1
+}
+
+test "qa.picture: black head/tail, crushed low-luma spans, and near-duplicate freeze runs" {
+    let black = qa_solid_rgb(8u32, 8u32, 0u8, 0u8, 0u8)
+    let dim = qa_solid_rgb(8u32, 8u32, 20u8, 20u8, 20u8) // L ~ 0.007 <= 0.015, peak <= 0.10
+    let dark_ui = qa_solid_rgb(8u32, 8u32, 10u8, 10u8, 10u8)
+    // Crisp white glyph on dark UI.
+    qa_paint_rect(mut dark_ui, 8u32, QaRectSpec { x: 0u32, y: 0u32, w: 1u32, h: 1u32, r: 240u8, g: 240u8, b: 240u8 })
+
+    let cfg = PictureQaConfig {
+        max_black_head_frames: 4
+        max_black_tail_frames: 5
+        min_low_luma_frames: 6
+        min_freeze_frames: 8
+        ..PictureQaConfig.default()
+    }
+    let sc = PictureQaScanner.new(8u32, 8u32, 30.0, cfg)
+    // 2 black head frames (below warn=4)
+    for _ in 0..2u64 { sc.push_rgb(black.view_of()) }
+    // 10 varying mid-bright frames (not frozen, not low-luma)
+    for i in 0..10u64 {
+        let v = (100u64 + i * 8).to_u8()
+        let fr = qa_solid_rgb(8u32, 8u32, v, v, v)
+        sc.push_rgb(fr.view_of())
+    }
+    // 6 crushed low-luma frames (indices 12..=17)
+    for _ in 0..6u64 { sc.push_rgb(dim.view_of()) }
+    // 8 identical dark-mode UI frames (indices 18..=25): frozen, NOT crushed low-luma
+    for _ in 0..8u64 { sc.push_rgb(dark_ui.view_of()) }
+    // 5 black tail frames (indices 26..=30): triggers black_tail_warn
+    for _ in 0..5u64 { sc.push_rgb(black.view_of()) }
+
+    let rep = sc.finish()
+    assert rep.passed // advisory by default
+    assert rep.black_head_frames == 2 && !rep.black_head_warn
+    assert rep.black_tail_frames == 5 && rep.black_tail_warn
+    assert rep.low_luma_spans.len() == 1
+    assert rep.low_luma_spans[0].start_frame == 12 && rep.low_luma_spans[0].end_frame == 17
+    assert rep.frozen_spans.len() == 1
+    assert rep.frozen_spans[0].start_frame == 18 && rep.frozen_spans[0].end_frame == 25 && rep.frozen_spans[0].frames == 8
+    assert rep.warning_count >= 3
+
+    // Strict health promotes black tail / freeze to failure.
+    let sc_fail = PictureQaScanner.new(8u32, 8u32, 30.0, PictureQaConfig { fail_on_black_edges: true, ..cfg })
+    for _ in 0..5u64 { sc_fail.push_rgb(black.view_of()) }
+    assert !sc_fail.finish().passed
+
+    // Isoluminant color change is not misclassified as a freeze.
+    let grey = qa_solid_rgb(8u32, 8u32, 127u8, 127u8, 127u8)
+    let red = qa_solid_rgb(8u32, 8u32, 255u8, 0u8, 0u8)
+    let sc_iso = PictureQaScanner.new(8u32, 8u32, 30.0, PictureQaConfig { min_freeze_frames: 3, ..cfg })
+    for f in 0..6u64 { sc_iso.push_rgb(if (f % 2) == 0 { grey.view_of() } else { red.view_of() }) }
+    assert sc_iso.finish().frozen_spans.len() == 0
+}
+
+test "qa.audio: clean faded tone passes, per-channel DC offset and SOF/EOF hard chops are caught" {
+    let gate = AudioGateConfig.default()
+    let cfg = AudioQaConfig.default()
+
+    let clean = qa_faded_sine(QaSineSpec {
+        dur_s: 1.0, freq_hz: 997.0, pad_ms: 30, fade_ms: 20, sr: 48000u32, amp: db_to_linear(-16.0),
+    })
+    let r_ok = analyze_audio_qa(clean, gate, cfg)
+    assert r_ok.passed && r_ok.dc_ok && r_ok.edge_ok && r_ok.hf_floor_ok && r_ok.clicks_ok
+    let parsed = std.json.decode<std.json.Value>(r_ok.to_json())?
+    assert parsed is std.json.Value.Object { .. }
+
+    // Per-channel signed DC offset (+0.02 L, -0.01 R).
+    let dc_buf = qa_faded_sine(QaSineSpec {
+        dur_s: 1.0, freq_hz: 997.0, pad_ms: 30, fade_ms: 20, sr: 48000u32, amp: db_to_linear(-16.0),
+    })
+    for fi in 0..dc_buf.frames() {
+        dc_buf.samples[fi * 2] = dc_buf.samples[fi * 2] + 0.02
+        dc_buf.samples[fi * 2 + 1] = dc_buf.samples[fi * 2 + 1] - 0.01
+    }
+    let r_dc = analyze_audio_qa(dc_buf, gate, AudioQaConfig { allow_sof_hard_cut: true, allow_eof_hard_cut: true, ..cfg })
+    assert !r_dc.passed && !r_dc.dc_ok
+    assert (r_dc.dc_offset_l - 0.02).abs() < 0.002
+    assert (r_dc.dc_offset_r + 0.01).abs() < 0.002
+
+    // Unfaded sine triggers both SOF and EOF hard chop; exemptions and is_loop clear them.
+    let raw = synthesize_sine_stereo(48000u32, 1.0, 1000.0, db_to_linear(-16.0))
+    let r_chop = analyze_audio_qa(raw, gate, cfg)
+    assert !r_chop.passed && r_chop.sof_chop && r_chop.eof_chop && !r_chop.edge_ok
+
+    let r_exempt = analyze_audio_qa(raw, gate, AudioQaConfig { allow_sof_hard_cut: true, allow_eof_hard_cut: true, ..cfg })
+    assert r_exempt.passed && !r_exempt.sof_chop && !r_exempt.eof_chop
+
+    // 1000 Hz at 48 kHz for 1.0 s is an exact integer number of cycles -> seamless loop.
+    let r_loop = analyze_audio_qa(raw, gate, AudioQaConfig { is_loop: true, max_seam_delta: 0.05, ..cfg })
+    assert r_loop.passed && r_loop.seam_ok && !r_loop.sof_chop && !r_loop.eof_chop
+
+    // Discontinuous loop wrap fails seam_ok.
+    let bad_loop = synthesize_sine_stereo(48000u32, 0.5, 1000.0, db_to_linear(-16.0))
+    let last = bad_loop.frames() - 1
+    bad_loop.samples[last * 2] = 0.25
+    bad_loop.samples[last * 2 + 1] = 0.25
+    let r_bad_loop = analyze_audio_qa(bad_loop, gate, AudioQaConfig { is_loop: true, max_seam_delta: 0.05, ..cfg })
+    assert !r_bad_loop.seam_ok && !r_bad_loop.passed
+}
+
+test "qa.audio: sliding-window HF noise-floor step catches hiss jumps and ignores sub-floor shifts" {
+    let sr = 48000u32
+    let frames = 48000u64 // 1.0 s = 10 x 100 ms windows
+    let samples: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let lo_amp = db_to_linear(-68.0)
+    let hi_amp = db_to_linear(-38.0)
+    for fi in 0..frames {
+        let a = if fi < 24000 { lo_amp } else { hi_amp }
+        let s = qa_next_noise(mut rng) * a
+        samples[fi * 2] = s
+        samples[fi * 2 + 1] = s
+    }
+    let buf = audio.Buffer { sample_rate: sr, samples }
+    let wide_gate = AudioGateConfig { min_lufs: -120.0, max_lufs: 0.0, max_true_peak_dbtp: 0.0, max_clipped: 0 }
+    let cfg = AudioQaConfig { allow_sof_hard_cut: true, allow_eof_hard_cut: true, ..AudioQaConfig.default() }
+    let rep = analyze_audio_qa(buf, wide_gate, cfg)
+    assert !rep.hf_floor_ok && !rep.passed
+    assert rep.hf_floor_steps.len() == 1
+    assert rep.hf_floor_steps[0].step_db > 20.0
+    assert rep.hf_floor_steps[0].at_ms >= 400 && rep.hf_floor_steps[0].at_ms <= 600
+
+    // Jump staying below -55 dBFS (-85 -> -62 dBFS) must not trigger.
+    let quiet_s: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let q_lo = db_to_linear(-85.0)
+    let q_hi = db_to_linear(-62.0)
+    for fi in 0..frames {
+        let a = if fi < 24000 { q_lo } else { q_hi }
+        let s = qa_next_noise(mut rng) * a
+        quiet_s[fi * 2] = s
+        quiet_s[fi * 2 + 1] = s
+    }
+    let r_q = analyze_audio_qa(audio.Buffer { sample_rate: sr, samples: quiet_s }, wide_gate, cfg)
+    assert r_q.hf_floor_ok && r_q.hf_floor_steps.len() == 0
+}
+
+@derive(Copy)
+priv struct QaBboxDefectRig {}
+
+impl Painter for QaBboxDefectRig {
+    fn draw(rig: QaBboxDefectRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.tone(ui.tokens.Tone.Base).rgb, 1.0)) })
+        let root = v.open_stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        // Very low contrast text on dark base to trigger ContrastLow with a real run bbox.
+        let dim = ui.Color.srgb(24u8, 24u8, 26u8, 1.0)
+        let g = place(mut v, "low", 80.0, 60.0, 120.0, 24.0)
+        let txt_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(dim) })
+        v.text_box("t", "faint", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 24.0 }, txt_st)
+        v.end(move g)
+        v.end(move root)
+    }
+}
+
+test "verify.json: emits numeric bboxes, configurable word_collision_details cap, and audio_qa" {
+    provide { TextHost } {
+        let tl = CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(50) }
+        let sc = Scene<QaBboxDefectRig> {
+            title: "Bbox", spec: CanvasSpec.hd1080p60(), duration_ns: ms(50),
+            rig: QaBboxDefectRig {}, tl, audio: [],
+        }
+        let rep = verify_picture(sc, ui.OutlineText {}, VerifyConfig.default())?
+        assert !rep.clean()
+        let .Some(d) = rep.first_defect else { assert false; return }
+        assert d.rule == "contrast_low" && d.bbox is .Some(_)
+
+        // Populate 8 word collisions to verify default cap (64) no longer truncates at 5.
+        for i in 0..8u64 {
+            let y = 100.0 + i.to_f32() * 20.0
+            rep.word_collision_hits.push(WordCollisionHit {
+                first_frame: 0, last_frame: 1, span_frames: 2,
+                key_a: i * 2 + 1, key_b: i * 2 + 2,
+                text_a: "left$i", text_b: "right$i", min_gap_pt: -1.0,
+                bbox_a: .Some(ui.Rect.new(10.0, y, 40.0, 16.0)),
+                bbox_b: .Some(ui.Rect.new(49.0, y, 40.0, 16.0)),
+            })
+        }
+        rep.word_collisions = 8
+
+        let j_def = rep.to_json()
+        let v_def = std.json.decode<std.json.Value>(j_def)?
+        let fd_box = v_def.get("first_defect")?.get("bbox")?
+        assert fd_box is std.json.Value.Object { .. }
+        assert j_def.contains("\"left7\"") && j_def.contains("\"bbox_a\":{\"x\":10") && j_def.contains("\"bbox_b\":{\"x\":49")
+        assert j_def.contains("\"audio_qa\":null")
+
+        // Configurable cap = 3 truncates to 3; cap = 0 leaves all 8.
+        rep.max_word_collision_details = 3
+        let j_cap = rep.to_json()
+        assert j_cap.contains("\"left2\"") && !j_cap.contains("\"left3\"")
+        rep.max_word_collision_details = 0
+        let j_all = rep.to_json()
+        assert j_all.contains("\"left7\"")
+
+        // strict_audio_qa propagates AudioQaReport failure and keeps audio_failures == 1.
+        let raw = synthesize_sine_stereo(48000u32, 0.5, 997.0, db_to_linear(-16.0))
+        let aqa = analyze_audio_qa(raw, AudioGateConfig.default(), AudioQaConfig.default())
+        assert !aqa.passed
+        rep.include_audio_qa(.Some(aqa), true)
+        assert rep.audio_failures == 1
+        let j_aqa = rep.to_json()
+        assert j_aqa.contains("\"audio_qa\":{\"passed\":false")
+        let v_aqa = std.json.decode<std.json.Value>(j_aqa)?
+        assert v_aqa is std.json.Value.Object { .. }
+    }
+}

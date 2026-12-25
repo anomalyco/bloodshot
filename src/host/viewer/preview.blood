@@ -1,0 +1,660 @@
+/// Beat and strip stills and the live `ui.Window` scrubber with beat jumps. The pure CPU
+/// layout dump (`--dump-layout <t>s --json`) and its beat naming live in `preview_dump.blood`.
+namespace bloodshot
+
+/// Renders one 1080p sRGB PNG still for every named beat in `scene.tl.beats` (plus the
+/// midpoint of each beat window) into `<out_dir>/<NN>_<slug>[_mid].png` using a single headless
+/// Metal `WindowShell`, returning a compact summary table.
+pub fn render_beats<Rig: Painter>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    out_dir: str,
+) -> str needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to create beats directory '$out_dir'")
+    }
+
+    let step_ns = frame_step_ns(spec.fps)
+    let captures: Vec<BeatCapture> = []
+    if scene.tl.beats.len() == 0 {
+        captures.push(BeatCapture { label: "start", slug: "start", t_ns: 0, is_mid: false })
+        if scene.duration_ns > step_ns * 2 {
+            captures.push(BeatCapture { label: "mid", slug: "start", t_ns: scene.duration_ns / 2, is_mid: true })
+        }
+    } else {
+        for bi in 0..scene.tl.beats.len() {
+            let b = scene.tl.beats[bi]
+            let slug = beat_slug(b.name)
+            captures.push(BeatCapture {
+                label: b.name.clone()
+                slug: slug.clone()
+                t_ns: b.at_ns
+                is_mid: false
+            })
+            let next_ns = if bi + 1 < scene.tl.beats.len() {
+                scene.tl.beats[bi + 1].at_ns
+            } else {
+                scene.duration_ns
+            }
+            if next_ns > b.at_ns + step_ns * 2 {
+                let mid_ns = b.at_ns + (next_ns - b.at_ns) / 2
+                captures.push(BeatCapture {
+                    label: "${b.name} (mid)"
+                    slug
+                    t_ns: mid_ns
+                    is_mid: true
+                })
+            }
+        }
+    }
+
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if sh.host_handle() == 0 {
+        fail err(ErrorKind.Host, "failed to open headless Metal WindowShell for --beats")
+    }
+    defer sh.close()
+
+    let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
+
+    let dir_clean = if out_dir.len > 1 && out_dir.ends_with("/") {
+        out_dir[0..(out_dir.len - 1)].clone()
+    } else {
+        out_dir.clone()
+    }
+
+    let lx = PostScratch.new()
+    let bgra_buf: buf<u8> = std.buf.filled<u8>(1, 0u8)
+    let report = "beats: wrote ${captures.len()} stills to $dir_clean (${spec.width_px.to_u64()}x${spec.height_px.to_u64()})\n"
+    report.push("  #   FRAME   TIMECODE   BEAT                    FILE")
+    for ci in 0..captures.len() {
+        let cap = captures[ci]
+        let idx_s = if ci < 10 { "0$ci" } else { "$ci" }
+        let suffix = if cap.is_mid { "_mid.png" } else { ".png" }
+        let path = "$dir_clean/${idx_s}_${cap.slug}$suffix"
+        let frame = ns_to_frame(cap.t_ns, spec.fps)
+        let snapped_ns = frame_to_ns(frame, spec.fps)
+        eval_scene_frame_host_into(scene, frame, snapped_ns, sh.window, mut stage, mut slab, mut eval_scratch, mut fb)
+        export_scene_png(scene, spec, snapped_ns, path, mut sh, mut stage, mut slab, mut eval_scratch, mut fb, mut lx, mut bgra_buf)?
+        let f_col = pad_right("F$frame", 6)
+        let tc_col = format_timecode(snapped_ns)
+        let b_col = pad_right(cap.label, 22)
+        report.push("\n  $idx_s  $f_col  $tc_col  $b_col  $path")
+    }
+    report
+}
+
+@derive(Copy)
+priv struct StripPlan {
+    first: u64
+    end: u64
+    count: u64
+    ranged: bool
+}
+
+/// Use the video frame covering --from and the exclusive frame boundary at --to.
+/// Supplying even one bound opts into endpoint sampling and the video shutter.
+priv fn strip_plan(duration_ns: u64, fps: Fps, count_in: u64, from_at: Option<str>, to_at: Option<str>) -> StripPlan fails { Error } {
+    let count: u64 = if count_in < 2 { 2 } else if count_in > 32 { 32 } else { count_in }
+    if !stray_is_set(from_at) && !stray_is_set(to_at) {
+        return StripPlan { first: 0, end: total_frames_for(duration_ns, fps), count, ranged: false }
+    }
+    let start_ns: u64 = 0
+    let until_ns = duration_ns
+    if from_at is .Some(s) && s.len > 0 { start_ns = parse_time_ns(s, fps)? }
+    if to_at is .Some(s) && s.len > 0 { until_ns = std.num.min<u64>(duration_ns, parse_time_ns(s, fps)?) }
+    if until_ns <= start_ns {
+        fail err(ErrorKind.Cli, "empty frame range for --strip: --from must precede --to and the end of the film")
+    }
+    let first = ns_to_frame(start_ns, fps)
+    let end = total_frames_for(until_ns, fps)
+    StripPlan { first, end, count: std.num.min<u64>(count, end - first), ranged: true }
+}
+
+/// Whole-film strips sample slice centers. Ranged strips span the first through last
+/// included frame, rounding each interior sample to the nearest source frame.
+@budget(max_heap_allocs: 0)
+priv fn strip_frame(plan: StripPlan, i: u64) -> u64 {
+    if !plan.ranged { return ((2 * i + 1) * plan.end) / (2 * plan.count) }
+    if plan.count == 1 { return plan.first }
+    let steps = plan.count - 1
+    plan.first + (i * (plan.end - plan.first - 1) + steps / 2) / steps
+}
+
+/// Renders a labeled N-frame contact sheet PNG (`--strip`) using headless Metal + `ui`
+/// `FACE_TABULAR_MONO` timestamp and frame overlays.
+pub fn render_strip<Rig: Painter>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    out_path: str,
+    cols_in: u64,
+    count_in: u64,
+    from_at: Option<str>,
+    to_at: Option<str>,
+    blur: BlurConfig,
+) -> str needs { ui.WindowHost, Host } fails { Error } {
+    let plan = strip_plan(scene.duration_ns, spec.fps, count_in, from_at, to_at)?
+    let count = plan.count
+    let cols: u64 = if cols_in == 0 { 4 } else if cols_in > 8 { 8 } else { cols_in }
+    if plan.ranged && cols > count { cols = count }
+    let rows: u64 = (count + cols - 1) / cols
+
+    let sw = spec.width_px.to_u64()
+    let sh_px = spec.height_px.to_u64()
+    // Tiles are laid out in points on a 2x sheet, so they are captured at 2x pixels to stay crisp.
+    let tile_w: u64 = 448
+    let tile_h: u64 = (tile_w * sh_px) / sw
+    let tile_h_even: u64 = if tile_h < 64 { 64 } else { tile_h }
+    let tile_px_w: u64 = tile_w * 2
+    let tile_px_h: u64 = tile_h_even * 2
+
+    let src_sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if src_sh.host_handle() == 0 {
+        fail err(ErrorKind.Host, "failed to open headless Metal WindowShell for strip")
+    }
+    defer src_sh.close()
+
+    let eval = EvalHarness.for_spec(scene.tl, spec)
+    let total_bytes = spec.frame_bytes()
+    let bgra_buf: buf<u8> = std.buf.filled<u8>(total_bytes, 0u8)
+    let lx = PostScratch.new()
+
+    let tiles_rgba: Vec<Vec<u8>> = []
+    // Probe against the full film, including neighbors outside the selected window.
+    let auto_samples: [SubSamples; 32] = [SubSamples(1u8); 32]
+    if plan.ranged && blur.mode is ShutterMode.Auto {
+        let probe = AdaptiveProbe.new(scene.tl, spec)
+        let total = total_frames_for(scene.duration_ns, spec.fps)
+        for i in 0..count {
+            auto_samples[i] = choose_adaptive_samples_host(scene, spec, strip_frame(plan, i), total, src_sh.window, mut probe)
+        }
+    }
+    let prev_hash: Option<FrameHash> = .None
+
+    for i in 0..count {
+        let f = strip_frame(plan, i)
+        let dst_sl: [u8] = std.buf.slice_mut<u8>(mut bgra_buf, 0, total_bytes)
+        if plan.ranged {
+            let n_sub = match blur.mode {
+                ShutterMode.Fixed { samples } => samples
+                ShutterMode.Auto => auto_samples[i]
+            }
+            let req = FrameRenderSpec { output: spec, frame: f, n_sub, blur }
+            let hit = render_frame_gpu(scene, req, mut src_sh, mut eval, mut lx, mut prev_hash)?
+            if !hit { canvas_read_into(spec, mut dst_sl)? }
+        } else {
+            let t_ns = frame_to_ns(f, spec.fps)
+            eval_scene_frame_host_into(scene, f, t_ns, src_sh.window, mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb)
+            capture_scene_bgra(scene, spec, t_ns, mut src_sh, mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb, mut lx, mut dst_sl)?
+        }
+        let bgra_ro: [u8] = std.buf.slice<u8>(bgra_buf, 0, total_bytes)
+        tiles_rgba.push(box_downscale_bgra_to_rgba(bgra_ro, sw, sh_px, tile_px_w, tile_px_h))
+    }
+
+    // Compose the labeled contact sheet in a headless Metal sheet shell at 2x Retina sharpness.
+    let pad_pt: u64 = 32
+    let gap_pt: u64 = 18
+    let header_h: u64 = 56
+    let label_h: u64 = 30
+    let cell_w_pt: u64 = tile_w
+    let cell_h_pt: u64 = tile_h_even + label_h + 4
+    let sheet_w: u64 = pad_pt * 2 + cols * cell_w_pt + (cols - 1) * gap_pt
+    let sheet_h: u64 = pad_pt * 2 + header_h + rows * cell_h_pt + (rows - 1) * gap_pt
+
+    let sheet_sh = ui.Window.open(sheet_w.to_f32(), sheet_h.to_f32(), "Contact Sheet", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if sheet_sh.host_handle() == 0 {
+        fail err(ErrorKind.Host, "failed to open contact-sheet WindowShell")
+    }
+    defer sheet_sh.close()
+
+    let img_ids: Vec<ui.ImageId> = []
+    for i in 0..count {
+        img_ids.push(sheet_sh.upload_image(tiles_rgba[i].view_of(), tile_px_w, tile_px_h))
+    }
+
+    let s_slab = ui.engine.Frame.new<PreviewMsg>(512, sheet_w.to_f32(), sheet_h.to_f32())
+    s_slab.v.begin()
+    s_slab.v.vw = sheet_w.to_f32()
+    s_slab.v.vh = sheet_h.to_f32()
+
+    let root_st = s_slab.v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.tone(ui.tokens.Tone.Sunken).rgb, 1.0))
+        pad: ui.Insets.all(pad_pt.to_f32())
+    })
+    let root = s_slab.v.open_col("sheet_root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 18.0 })
+
+    let hdr = s_slab.v.open_row(
+        "sheet_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 38.0 }, gap: 12.0, align: ui.Align.Center },
+    )
+    if plan.ranged {
+        let txt_st = s_slab.v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Title).rgb, 1.0)) })
+        s_slab.v.text_box("title", scene.title, ui.Sizing.Fill, ui.Sizing.Fixed { pt: 30.0 }, txt_st)
+    } else {
+        let txt_st_2 = s_slab.v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Title).rgb, 1.0)) })
+        s_slab.v.text("title", scene.title, txt_st_2)
+        s_slab.v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+    }
+    let span = if !plan.ranged { format_timecode(scene.duration_ns) } else if count == 1 { "F${plan.first}" } else {
+        "F${plan.first}–F${plan.end - 1}"
+    }
+    let frames_label = if count == 1 { "1 frame" } else { "$count frames" }
+    let meta_txt = "${spec.width_px.to_u64()} × ${spec.height_px.to_u64()}  ·  ${spec.fps.to_u64()} fps  ·  $span  ·  $frames_label"
+    let txt_st_3 = s_slab.v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Quiet).rgb, 1.0)) })
+    s_slab.v.text("meta", meta_txt, txt_st_3)
+    s_slab.v.end(move hdr)
+
+    for r in 0..rows {
+        let row_g = s_slab.v.open_row(
+            "sr_$r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: cell_h_pt.to_f32() }, gap: gap_pt.to_f32() },
+        )
+        for c in 0..cols {
+            let ix = r * cols + c
+            if ix < count {
+                let cell_st = s_slab.v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.tone(ui.tokens.Tone.Raised).rgb, 1.0))
+                    radius: 12.0
+                    corners: ui.CornerShape.Squircle
+                    border_w: 1.0
+                    border: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.tone(ui.tokens.Tone.Selected).rgb, 1.0))
+                    clip_children: true
+                })
+                let cell = s_slab.v.open_col("c_$ix", ui.Box { style: cell_st, w: ui.Sizing.Fixed { pt: cell_w_pt.to_f32() }, h: ui.Sizing.Fixed { pt: cell_h_pt.to_f32() }, gap: 4.0 })
+                s_slab.v.image("img_$ix", ui.Size { w: tile_w.to_f32(), h: tile_h_even.to_f32() }, img_ids[ix])
+                let lbl_row = s_slab.v.open_row("lbl_row_$ix", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: label_h.to_f32() }, gap: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
+                let fnum = strip_frame(plan, ix)
+                let t_ns = frame_to_ns(fnum, spec.fps)
+                let tc = format_timecode(t_ns)
+                let beat_up = active_beat_name(scene.tl.beats.view_of(), t_ns)
+                let h18 = ui.Sizing.Fixed { pt: 18.0 }
+                let bw = ui.Sizing.Fixed { pt: text_w(beat_up, 11.0, ui.FACE_SEMIBOLD) + 4.0 }
+                let txt_st_4 = s_slab.v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Title).rgb, 1.0)) })
+                s_slab.v.text_box("b_$ix", beat_up, bw, h18, txt_st_4)
+                s_slab.v.spacer("bsp_$ix", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+                let mono11 = ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+                let txt_st_5 = s_slab.v.style(ui.Style { font: mono11, color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Quiet).rgb, 1.0)) })
+                s_slab.v.text_box("t_$ix", tc, ui.Sizing.Fixed { pt: 84.0 }, h18, txt_st_5)
+                let txt_st_6 = s_slab.v.style(ui.Style { font: mono11, color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Faint).rgb, 1.0)) })
+                s_slab.v.text_box("f_$ix", "F$fnum", ui.Sizing.Fixed { pt: 40.0 }, h18, txt_st_6)
+                s_slab.v.end(move lbl_row)
+                s_slab.v.end(move cell)
+            } else {
+                s_slab.v.spacer("empty_$ix", ui.Sizing.Fixed { pt: cell_w_pt.to_f32() }, ui.Sizing.Fixed { pt: cell_h_pt.to_f32() })
+            }
+        }
+        s_slab.v.end(move row_g)
+    }
+    s_slab.v.end(move root)
+
+    ui.engine.place_host(s_slab.v.decl, sheet_w.to_f32(), sheet_h.to_f32(), sheet_sh, mut s_slab.laid)
+    eval.scratch.clear()
+    reserve_shown_sidecars(s_slab.v.decl, mut s_slab.shown)
+    ui.engine.commit(
+        s_slab.v.decl, s_slab.laid, eval.scratch.eph, eval.scratch.empty_prev,
+        mut eval.scratch.tracks, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, 0, mut s_slab.shown,
+    )
+    ui.engine.encode_gpu(s_slab.v.decl, s_slab.shown, ui.tokens.Theme.Dark, mut sheet_sh.core.fb)
+    let _ = sheet_sh.flush_offscreen(s_slab.v.decl.bytes.view_of(), ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+    if !sheet_sh.screenshot(out_path) {
+        fail err(ErrorKind.Host, "failed to write contact sheet PNG to '$out_path'")
+    }
+    if !plan.ranged { return "strip: wrote $out_path ($count_in frames, $cols_in cols)" }
+    let cols_label = if cols == 1 { "1 col" } else { "$cols cols" }
+    "strip: wrote $out_path ($frames_label, $cols_label) from [f${plan.first}..f${plan.end})"
+}
+
+@derive(Copy)
+priv enum PreviewDrag { Idle, Scrub, Orbit, Annotate }
+
+priv fn pv_scrub_geom(vw: f32, vh: f32, hud_h: f32) -> PvScrubGeom {
+    let hud = ui.Rect.new(12.0, vh + 6.0, ui.nonneg_f32(vw - 24.0), ui.nonneg_f32(hud_h - 12.0))
+    PvScrubGeom {
+        hud
+        track_x: hud.x + 160.0
+        track_w: ui.nonneg_f32(hud.w - 300.0)
+        track_y: hud.y + hud.h * 0.5
+    }
+}
+
+priv fn pv_scrub_frame(px: f32, vw: f32, total_frames: u64) -> u64 {
+    let g = pv_scrub_geom(vw, 0.0, 0.0)
+    pv_scrub_frame_in(px, g.track_x, g.track_w, total_frames)
+}
+
+@derive(Copy)
+priv struct PvScrubber {
+    vw: f32, vh: f32, hud_h: f32, playing: bool, lint_clean: bool
+    cur_frame: u64, total_frames: u64, t_ns: u64
+}
+
+priv fn pv_draw_scrubber(
+    theme: ui.tokens.Theme, sc: PvScrubber, mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>,
+) {
+    let vp_all = ui.Rect.new(0.0, 0.0, sc.vw, sc.vh + sc.hud_h)
+    let g = pv_scrub_geom(sc.vw, sc.vh, sc.hud_h)
+    let hud_r = g.hud
+    let hud_bg = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Overlay).rgb, 0.92)
+    let hud_rim = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Selected).rgb, 0.85)
+    let pill_flags = ui.engine.QUAD_OVERLAY | ui.engine.QUAD_SQUIRCLE
+    fb.quads.push(ui.engine.glass_quad(
+        hud_r, vp_all, ui.engine.QUAD_GLASS_PILL, pill_flags, 14.0, hud_bg, hud_rim, ui.GlassRim {}, 1.0,
+    ))
+    let frac = pv_scrub_frac(sc.cur_frame, sc.total_frames)
+    let track_bg = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Selected).rgb, 0.7)
+    let track_fg = ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Accent).rgb, 1.0)
+    let clr = ui.Color.clear()
+    let bg_r = ui.Rect.new(g.track_x, g.track_y - 2.0, g.track_w, 4.0)
+    let fg_r = ui.Rect.new(g.track_x, g.track_y - 2.0, g.track_w * frac, 4.0)
+    fb.quads.push(ui.engine.quad(bg_r, vp_all, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, 2.0, 0.0, track_bg, clr, 0.0, 0.0, 0.0, 1.0))
+    fb.quads.push(ui.engine.quad(fg_r, vp_all, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, 2.0, 0.0, track_fg, clr, 0.0, 0.0, 0.0, 1.0))
+    let play_lbl = if sc.playing { "PLAY" } else { "PAUSE" }
+    let tc = "$play_lbl  ${format_timecode(sc.t_ns)}  ${sc.cur_frame}/${sc.total_frames}"
+    let tc_r = ui.Rect.new(hud_r.x + 14.0, hud_r.y + 8.0, 140.0, 16.0)
+    let tc_rgb = theme.ink(ui.tokens.Ink.Text).rgb
+    va_push_text(mut fb, mut bytes, tc_r, vp_all, tc, 11.0, ui.FACE_TABULAR_MONO, 0u8, tc_rgb, 255u8)
+    let badge_s = if sc.lint_clean { "LINT: CLEAN" } else { "LINT: DEFECT" }
+    let b_rgb = theme.ink(if sc.lint_clean { ui.tokens.Ink.Ok } else { ui.tokens.Ink.Danger }).rgb
+    let b_r = ui.Rect.new(hud_r.right() - 124.0, hud_r.y + 8.0, 112.0, 16.0)
+    va_push_text(mut fb, mut bytes, b_r, vp_all, badge_s, 11.0, ui.FACE_TABULAR_MONO, 2u8, b_rgb, 255u8)
+}
+
+priv fn pv_poll_ms(playing: bool, dirty: bool, orbit: OrbitState, drag: PreviewDrag, has_toast: bool) -> u64 {
+    if dirty { 0 }
+    else if playing { 8 }
+    else if orbit_is_draft(orbit) && !(drag is .Orbit) { 16 }
+    else if has_toast { 100 }
+    else { 200 }
+}
+
+@derive(Copy)
+priv enum PreviewKeyAction { Idle, Quit, SaveStill, ExportReview }
+
+@derive(Copy)
+priv struct PreviewKeyCtx {
+    fps: Fps
+    total_frames: u64
+    has_3d: bool
+    now_ev: u64
+}
+
+priv struct PreviewKeyState {
+    cur_frame: u64 = 0
+    playing: bool = false
+    last_tick_ns: u64 = 0u64
+    scene_dirty: bool = false
+    ui_dirty: bool = false
+    post_fresh: bool = true
+    orbit: OrbitState = orbit_new()
+    ann: AnnotationSet = ann_new()
+}
+
+/// Routes one keyboard `HostEvent` (`EV_KEY` / `EV_TEXT`) for the preview window via
+/// `player_common.blood`. `R` replays the current beat here (in `viewer_app`, `R` reloads).
+priv fn pv_handle_key(
+    e: ui.engine.HostEvent,
+    beats: [Beat],
+    ctx: PreviewKeyCtx,
+    mut st: PreviewKeyState,
+) -> PreviewKeyAction {
+    if st.ann.typing_note {
+        if !(player_handle_note_key(e, mut st.ann) is .Unchanged) { st.ui_dirty = true }
+        return .Idle
+    }
+    match player_key_action(e) {
+        .Quit => return .Quit
+        .SaveStill => return .SaveStill
+        .ExportReview => return .ExportReview
+        .TogglePlay => { st.playing = !st.playing; st.last_tick_ns = ctx.now_ev; st.ui_dirty = true }
+        .StepFrame { step, forward } => if ctx.total_frames > 1 {
+            st.playing = false
+            let nf = player_step_frame(st.cur_frame, step, forward, ctx.total_frames)
+            if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+            st.ui_dirty = true
+        }
+        .PrevBeat => {
+            let nf = player_clamp_frame(
+                pv_jump_beat(beats, frame_to_ns(st.cur_frame, ctx.fps), -1, ctx.fps, st.cur_frame), ctx.total_frames,
+            )
+            if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+        }
+        .NextBeat => {
+            let nf = player_clamp_frame(
+                pv_jump_beat(beats, frame_to_ns(st.cur_frame, ctx.fps), 1, ctx.fps, st.cur_frame), ctx.total_frames,
+            )
+            if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+        }
+        .KeyR => {
+            let nf = player_clamp_frame(
+                pv_jump_beat(beats, frame_to_ns(st.cur_frame, ctx.fps), 0, ctx.fps, st.cur_frame), ctx.total_frames,
+            )
+            if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+            st.playing = true
+            st.last_tick_ns = ctx.now_ev
+            st.ui_dirty = true
+        }
+        .OrbitReset => if ctx.has_3d && orbit_reset(mut st.orbit, ctx.now_ev) {
+            st.scene_dirty = true; st.post_fresh = false
+        }
+        .OrbitZoom { zoom_in } => if ctx.has_3d && orbit_zoom_step(mut st.orbit, zoom_in, ctx.now_ev) {
+            st.playing = false
+            st.scene_dirty = true
+            st.post_fresh = false
+        }
+        .ToggleDraw => { st.ann.draw_mode = !st.ann.draw_mode; st.ui_dirty = true }
+        .StartNote => { st.playing = false; ann_start_note(mut st.ann); st.ui_dirty = true }
+        .ClearAnnotations => { ann_clear(mut st.ann); st.ui_dirty = true }
+        .UndoAnnotation => if ann_undo(mut st.ann) { st.ui_dirty = true }
+        .OtherText { ch } => if ch == 48 && st.cur_frame != 0 { st.cur_frame = 0; st.scene_dirty = true }
+        .OtherKey => ()
+        .Idle => ()
+    }
+    .Idle
+}
+
+/// Interactive native `ui.Window` scrubber and read-only 3D orbit/pick/annotate viewer
+/// (`--preview`, default when no output flag is given). A frame that asks for a Metal post-pass
+/// is composited on a headless twin through the renderer's own post path and shown as one image
+/// under the HUD; idle paused frames skip redraw completely.
+/// Controls: drag orbit (3D), Shift+drag lift (3D), scroll or +/- zoom (3D), C/H reset view (3D),
+/// click pick part (3D), A toggle draw/pin mode, T type note (Enter commit, Esc cancel), X undo
+/// (Shift+X clear), P export review PNG/JSON/TXT, Space play/pause, Left/Right ±1 frame
+/// (Shift ±10), [/] prev/next beat, R replay beat, 0 jump start, S save PNG still, Escape quit.
+pub fn run_preview<Rig: Painter>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    verify_cfg: VerifyConfig,
+) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host, TextHost } fails { Error } {
+    let vw = spec.logical_w(); let vh = spec.logical_h(); let hud_h: f32 = 44.0
+    let total_frames = total_frames_for(scene.duration_ns, spec.fps)
+    let lint_clean = verify_with_spec(scene, spec, SfText {}, verify_cfg)?.clean()
+
+    let sh = ui.Window.open(vw, vh + hud_h, scene.title, spec.theme, ui.SurfaceMode.Standard {})
+    if sh.host_handle() == 0 { fail err(ErrorKind.Host, "failed to open interactive WindowShell") }
+    defer sh.close()
+    apply_scene_fonts(mut sh, scene.fonts.view_of())?
+    apply_scene_images(mut sh, scene.images.view_of())?
+    let twin = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if twin.host_handle() == 0 { fail err(ErrorKind.Host, "failed to open the preview's headless post-pass WindowShell") }
+    defer twin.close()
+
+    let lx = PostScratch.new(); let post = PreviewPost.new()
+    let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let st = PreviewKeyState {
+        playing: total_frames > 1, last_tick_ns: std.sys.Clock.now(),
+        scene_dirty: true, ui_dirty: true, post_fresh: post.fresh,
+    }
+    let open = true; let accum_ns: u64 = 0; let step_ns = frame_step_ns(spec.fps)
+    let pick_idx = pick_index_new()
+    let drag = PreviewDrag.Idle; let stroke_started = false
+    let down_x: f32 = 0.0
+    let down_y: f32 = 0.0
+    let last_x: f32 = 0.0
+    let last_y: f32 = 0.0
+    let moved_max: f32 = 0.0
+    let has_3d = false; let scene_is_post = false; let boom_radius: f32 = 1.0
+    let cached_cam: Option<PickCamera> = .None
+    let pending_png: Option<str> = .None; let pending_toast: Option<str> = .None
+
+    while open {
+        let ev_sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 32)
+        let wait = pv_poll_ms(st.playing, st.scene_dirty || st.ui_dirty || pending_png.is_some(), st.orbit, drag, st.ann.toast.len() > 0)
+        let n = sh.poll(wait, mut ev_sl)
+        let now_ev = std.sys.Clock.now()
+        for i in 0..n {
+            let e = ev_buf.get(i)
+            if e.kind == ui.engine.EV_QUIT { open = false; continue }
+            if e.kind == ui.engine.EV_RESIZE || e.kind == ui.engine.EV_FOCUS { st.ui_dirty = true; continue }
+            if e.kind == ui.engine.EV_DOWN {
+                let px = e.a.to_f32() / 16.0; let py = e.b.to_f32() / 16.0
+                down_x = px
+                down_y = py
+                last_x = px
+                last_y = py
+                moved_max = 0.0
+                stroke_started = false
+                if py >= vh {
+                    drag = .Scrub; st.playing = false; st.ui_dirty = true
+                    let nf = pv_scrub_frame(px, vw, total_frames)
+                    if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+                } else if st.ann.draw_mode { drag = .Annotate; st.playing = false; st.ui_dirty = true }
+                else { drag = .Orbit }
+                continue
+            }
+            if e.kind == ui.engine.EV_MOVE {
+                let px = e.a.to_f32() / 16.0; let py = e.b.to_f32() / 16.0
+                let dx = px - last_x
+                let dy = py - last_y
+                last_x = px
+                last_y = py
+                if drag is .Idle { continue }
+                let dist = std.f32.sqrt((px - down_x) * (px - down_x) + (py - down_y) * (py - down_y))
+                if dist > moved_max { moved_max = dist }
+                match drag {
+                    .Scrub => {
+                        let nf = pv_scrub_frame(px, vw, total_frames)
+                        if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+                        st.playing = false; st.ui_dirty = true
+                    }
+                    .Orbit => if has_3d && moved_max >= 4.0 {
+                        st.playing = false
+                        let changed = if (e.mods & 2u32) != 0u32 { orbit_pan_lift(mut st.orbit, dy, boom_radius, now_ev) }
+                            else { orbit_drag(mut st.orbit, dx, dy, now_ev, true) }
+                        if changed { st.scene_dirty = true; post.fresh = false }
+                    }
+                    .Annotate => if moved_max >= 4.0 && vw > 0.0 && vh > 0.0 {
+                        if !stroke_started { ann_begin_stroke(mut st.ann, down_x / vw, down_y / vh); stroke_started = true }
+                        ann_extend_stroke(mut st.ann, px / vw, py / vh); st.ui_dirty = true
+                    }
+                    .Idle => ()
+                }
+                continue
+            }
+            if e.kind == ui.engine.EV_UP {
+                match drag {
+                    .Orbit => if has_3d && moved_max < 4.0 && vw > 0.0 && vh > 0.0 {
+                        st.playing = false
+                        st.ann.selected = pick_scene3d(mut pick_idx, scene.geometry, stage.scene3d, down_x / vw, down_y / vh, vw, vh)
+                        st.ui_dirty = true
+                    }
+                    .Annotate => if stroke_started { ann_finish_stroke(mut st.ann); st.ui_dirty = true }
+                        else if vw > 0.0 && vh > 0.0 { ann_add_pin(mut st.ann, down_x / vw, down_y / vh); st.ui_dirty = true }
+                    _ => ()
+                }
+                drag = .Idle; stroke_started = false; orbit_keep_alive(mut st.orbit, now_ev)
+                continue
+            }
+            if e.kind == ui.engine.EV_SCROLL && has_3d {
+                if orbit_zoom_scroll(mut st.orbit, e.b.to_f32() / 16.0, now_ev) {
+                    st.playing = false; st.scene_dirty = true; post.fresh = false
+                }
+                continue
+            }
+            if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT {
+                let ctx = PreviewKeyCtx { fps: spec.fps, total_frames, has_3d, now_ev }
+                st.post_fresh = post.fresh
+                let act = pv_handle_key(e, scene.tl.beats.view_of(), ctx, mut st)
+                post.fresh = st.post_fresh
+                match act {
+                    .Quit => open = false
+                    .SaveStill => {
+                        let p = "still_f${st.cur_frame}.png"
+                        let saved = sh.screenshot(p)
+                        ann_set_toast(mut st.ann, pv_still_toast(p, saved), now_ev)
+                        st.ui_dirty = true
+                    }
+                    .ExportReview => {
+                        try {
+                            let exp = export_review_files(
+                                "target/annotations", scene.title, st.cur_frame,
+                                frame_to_ns(st.cur_frame, spec.fps), st.orbit, mut st.ann,
+                            )?
+                            st.ann.toast = ""
+                            pending_toast = .Some("Saved ${exp.stem}")
+                            pending_png = .Some(move exp.png_path)
+                        } catch { Error { detail, .. } => ann_set_toast(mut st.ann, "Export failed: $detail", now_ev) }
+                        st.ui_dirty = true
+                    }
+                    .Idle => ()
+                }
+            }
+        }
+        if !open { break }
+
+        let now = std.sys.Clock.now()
+        if st.playing {
+            accum_ns += now - st.last_tick_ns
+            while accum_ns >= step_ns {
+                accum_ns -= step_ns
+                let nf = if st.cur_frame + 1 < total_frames { st.cur_frame + 1 } else { 0 }
+                if nf != st.cur_frame { st.cur_frame = nf; st.scene_dirty = true }
+            }
+        }
+        st.last_tick_ns = now
+        let holding = drag is .Orbit && moved_max >= 4.0
+        if holding { orbit_keep_alive(mut st.orbit, now) }
+        if orbit_tick_settle_once(mut st.orbit, now, holding) { st.scene_dirty = true; post.fresh = false }
+        if ann_tick_toast(mut st.ann, now) { st.ui_dirty = true }
+        if !st.scene_dirty && !st.ui_dirty && pending_png.is_none() { continue }
+
+        let t_ns = frame_to_ns(st.cur_frame, spec.fps)
+        if st.scene_dirty || !scene_is_post {
+            stage.scene3d.capture_view = orbit_view(st.orbit)
+            eval_scene_frame_host_into(scene, st.cur_frame, t_ns, sh, mut stage, mut slab, mut eval_scratch, mut fb)
+            has_3d = stage.scene3d.params.len() >= CAM_WORDS
+            if has_3d {
+                boom_radius = scene3d_boom_radius(stage.scene3d)
+                orbit_apply_scene3d(st.orbit, mut stage.scene3d)
+                cached_cam = pick_cam_from_params(stage.scene3d.params.view_of())
+            } else { cached_cam = .None }
+            scene_is_post = stage.needs_gpu_post()
+            if scene_is_post {
+                preview_post_frame(
+                    scene, spec, st.cur_frame, t_ns, mut twin, mut sh, mut stage, mut slab, mut eval_scratch, mut fb, mut lx, mut post,
+                )?
+            } else { bind_video_samples(mut sh, 0, stage.videos.view_of())? }
+        } else {
+            fb.clear(); slab.v.decl.bytes.clear()
+            fb.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, vw, vh), ui.Rect.zero(), post.image, 0u32, 1.0))
+        }
+        draw_viewer_overlay(
+            spec.theme, vw, vh, ui.Rect.new(0.0, 0.0, vw, vh), ui.Rect.zero(), has_3d, cached_cam, st.orbit, st.ann, mut fb,
+            mut slab.v.decl.bytes,
+        )
+        let sc = PvScrubber { vw, vh, hud_h, playing: st.playing, lint_clean, cur_frame: st.cur_frame, total_frames, t_ns }
+        pv_draw_scrubber(spec.theme, sc, mut fb, mut slab.v.decl.bytes)
+        copy_fb_into(fb, mut sh.core.fb)
+        let _ = sh.flush(slab.v.decl.bytes.view_of(), ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, st.playing)
+        st.scene_dirty = false; st.ui_dirty = false
+
+        if pending_png is .Some(png_path) {
+            let saved = sh.screenshot(png_path)
+            pending_png = .None
+            if pending_toast is .Some(msg) {
+                ann_set_toast(mut st.ann, if saved { msg.clone() } else { "$msg (png failed)" }, std.sys.Clock.now())
+                pending_toast = .None
+                st.ui_dirty = true
+            }
+        }
+    }
+}

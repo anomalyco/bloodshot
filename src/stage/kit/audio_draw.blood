@@ -1,0 +1,359 @@
+/// Audio-reactive strokes for `Sketch` / `paint_sketch`. Build tracks once from the mix,
+/// then pass `sample.t_ns` (or a remapped clip time) inside `Painter.draw`. Each plot uses
+/// at most one canvas worth of lines; split larger compositions across `View.canvas` calls.
+namespace bloodshot
+
+/// Logarithmic frequency range, FFT window in samples and number of bars. The window follows
+/// `AudioSpectrum.new`; one plot is capped at `ui.canvas.CTX_STROKES` (256).
+@derive(Copy)
+pub struct SpectrumSpec {
+    pub low_hz: f32 = 20.0
+    pub high_hz: f32 = 20000.0
+    pub points: u64 = 2048
+    pub bands: u64 = 64
+}
+
+pub struct SpectrumTrack {
+    pub sample_rate: u32
+    pub frames: u64
+    pub hop: u64
+    pub bands: u64
+    pub rms: Vec<f32>
+}
+
+/// Cache one row of band RMS every eighth of a Hann window (5.33 ms at 2048 / 48 kHz).
+/// Include the next window beyond the last sample for interpolation. No PCM needed at draw time.
+pub fn spectrum_track(buf: audio.Buffer, spec: SpectrumSpec) -> SpectrumTrack {
+    let sample_rate = analysis_rate(buf)
+    let frames = buf.samples.len() / 2
+    let bands = std.num.min<u64>(spec.bands, ui.canvas.CTX_STROKES)
+    if bands == 0 || frames == 0 || !(spec.low_hz > 0.0 && spec.low_hz < spec.high_hz)
+        || !std.f32.is_finite(spec.high_hz) || spec.low_hz >= sample_rate.to_f32() * 0.5 {
+        return SpectrumTrack { sample_rate, frames, hop: 1, bands: 0, rms: [] }
+    }
+    let s = AudioSpectrum.new(spec.points)
+    let hop = s.window.len() / 8
+    let rows = (frames - 1) / hop + 2
+    let rms: Vec<f32> = Vec.filled(rows * bands, 0.0)
+    for i in 0..rows {
+        spectrum_frame(mut s, buf, i * hop, false)
+        let row = rms.slice_mut(i * bands, (i + 1) * bands)
+        s.log_bands(spec.low_hz, spec.high_hz, mut row)
+        for j in 0..bands { row[j] = std.f32.sqrt(row[j]) }
+    }
+    SpectrumTrack { sample_rate, frames, hop, bands, rms }
+}
+
+/// Local origin (left baseline or circle centre), points per unit amplitude, ink and line width.
+@derive(Copy)
+pub struct AudioPlot {
+    pub x: f32
+    pub y: f32
+    pub scale: f32 = 100.0
+    pub ink: ui.Color
+    pub stroke: f32 = 2.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn AudioPlot.visible(p: AudioPlot) -> bool {
+    p.x.abs() <= 1.0e6 && p.y.abs() <= 1.0e6 && p.scale > 0.0 && p.scale <= 1.0e6
+        && p.stroke > 0.0 && p.stroke <= 1.0e6 && p.ink.a > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn AudioPlot.style(p: AudioPlot) -> ui.canvas.StrokeStyle {
+    let c = p.ink
+    ui.canvas.StrokeStyle {
+        width: p.stroke
+        ink: ui.Color { r: ui.clamp01(c.r), g: ui.clamp01(c.g), b: ui.clamp01(c.b), a: ui.clamp01(c.a) }
+    }
+}
+
+/// Interpolate the two surrounding rows directly at the requested sample, never a frame counter.
+@budget(max_heap_allocs: 0)
+priv fn spectrum_lines(mut sk: Sketch, track: SpectrumTrack, t_ns: u64, p: AudioPlot, extent: f32, radial: bool) {
+    if !p.visible() || !(extent > 0.0 && extent <= 1.0e6) || track.bands == 0 { return }
+    let frame = audio.ns_to_frame(t_ns, track.sample_rate)
+    if frame >= track.frames { return }
+    let base = (frame / track.hop) * track.bands
+    let frac = (frame % track.hop).to_f32() / track.hop.to_f32()
+    let st = p.style()
+    for i in 0..track.bands {
+        let a = track.rms[base + i]
+        let b = track.rms[base + track.bands + i]
+        let height = (a + (b - a) * frac) * p.scale
+        if height < 0.001 { continue }
+        if radial {
+            let angle = std.f32.TAU * i.to_f32() / track.bands.to_f32()
+            let dx = std.f32.sin(angle)
+            let dy = -std.f32.cos(angle)
+            sk.line(ui.canvas.Pt.new(p.x + dx * extent, p.y + dy * extent),
+                ui.canvas.Pt.new(p.x + dx * (extent + height), p.y + dy * (extent + height)), st)
+        } else {
+            let x = p.x + extent * (i.to_f32() + 0.5) / track.bands.to_f32()
+            sk.line(ui.canvas.Pt.new(x, p.y), ui.canvas.Pt.new(x, p.y - height), st)
+        }
+    }
+}
+
+/// Low to high from left to right. Bars rise from the baseline at the centre of each cell.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.spectrum(mut sk: Sketch, track: SpectrumTrack, t_ns: u64, width: f32, p: AudioPlot) {
+    spectrum_lines(mut sk, track, t_ns, p, width, false)
+}
+
+/// Low to high clockwise from 12 o'clock, growing outward from the supplied inner radius.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.radial_spectrum(mut sk: Sketch, track: SpectrumTrack, t_ns: u64, radius: f32, p: AudioPlot) {
+    spectrum_lines(mut sk, track, t_ns, p, radius, true)
+}
+
+// ── Waveform ─────────────────────────────────────────────────────────────────────────────────
+
+priv const WAVE_BLOCK: u64 = 16
+
+@derive(Copy)
+priv struct WaveRange {
+    low: f32 = 1.0
+    high: f32 = -1.0
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wave_include(mut r: WaveRange, other: WaveRange) {
+    r.low = std.num.min<f32>(r.low, other.low)
+    r.high = std.num.max<f32>(r.high, other.high)
+}
+
+/// Read both channels independently: neither a side-only transient nor its polarity can vanish.
+@budget(max_heap_allocs: 0)
+priv fn wave_scan(mut r: WaveRange, buf: audio.Buffer, first: u64, end: u64) {
+    for i in (2 * first)..(2 * end) {
+        let x = analysis_pcm(buf.samples[i])
+        r.low = std.num.min<f32>(r.low, x)
+        r.high = std.num.max<f32>(r.high, x)
+    }
+}
+
+pub struct AudioWaveform {
+    pub pcm: audio.Buffer
+    pub tree: Vec<WaveRange>
+}
+
+/// Take ownership of the PCM for exact sub-block edges. A compact min/max tree over complete
+/// 16-frame blocks costs one extra byte per stereo frame; the last partial block stays in PCM.
+pub fn AudioWaveform.new(move pcm: audio.Buffer) -> AudioWaveform {
+    let leaves = pcm.samples.len() / 2 / WAVE_BLOCK
+    let tree: Vec<WaveRange> = Vec.filled(2 * leaves, WaveRange {})
+    for i in 0..leaves {
+        let r = WaveRange {}
+        wave_scan(mut r, pcm, i * WAVE_BLOCK, (i + 1) * WAVE_BLOCK)
+        tree[leaves + i] = r
+    }
+    let j = leaves
+    while j > 1 {
+        j -= 1
+        let r = tree[2 * j]
+        wave_include(mut r, tree[2 * j + 1])
+        tree[j] = r
+    }
+    AudioWaveform { pcm, tree }
+}
+
+/// Exact extrema in a non-empty half-open sample interval. Scan at most two partial blocks;
+/// reduce the interior in O(log frames), even when a column covers several minutes.
+@budget(max_heap_allocs: 0)
+priv fn AudioWaveform.range(w: AudioWaveform, first: u64, end: u64) -> WaveRange {
+    let r = WaveRange {}
+    let lo = (first + WAVE_BLOCK - 1) / WAVE_BLOCK
+    let hi = end / WAVE_BLOCK
+    if lo >= hi {
+        wave_scan(mut r, w.pcm, first, end)
+        return r
+    }
+    wave_scan(mut r, w.pcm, first, lo * WAVE_BLOCK)
+    wave_scan(mut r, w.pcm, hi * WAVE_BLOCK, end)
+    lo += w.tree.len() / 2
+    hi += w.tree.len() / 2
+    while lo < hi {
+        if lo % 2 == 1 {
+            wave_include(mut r, w.tree[lo])
+            lo += 1
+        }
+        if hi % 2 == 1 {
+            hi -= 1
+            wave_include(mut r, w.tree[hi])
+        }
+        lo = lo / 2
+        hi = hi / 2
+    }
+    r
+}
+
+/// Centred time window, zero-padded at the clip edges. Partition into consecutive cells without
+/// skipping samples. Positive goes up, negative down; a constant nonzero cell is a single point.
+/// At most one column per sample and 256 per canvas. Silence emits no strokes.
+@budget(max_heap_allocs: 0)
+pub fn Sketch.waveform(mut sk: Sketch, wave: AudioWaveform, t_ns: u64, window_ns: u64, columns: u64, width: f32, p: AudioPlot) {
+    let frames = wave.pcm.samples.len() / 2
+    if frames == 0 || columns == 0 || window_ns == 0 || !p.visible() || !(width > 0.0 && width <= 1.0e6) { return }
+    let sr = analysis_rate(wave.pcm)
+    let centre = audio.ns_to_frame(t_ns, sr)
+    let span = std.num.max<u64>(1, audio.ns_to_frame(window_ns, sr))
+    let count = std.num.min<u64>(span, std.num.min<u64>(columns, ui.canvas.CTX_STROKES))
+    let half = span / 2
+    let st = ui.canvas.StrokeStyle { caps: ui.CAP_ROUND, ..p.style() }
+    // Bias all sample positions by `half` until clipping, so even t=0 is unsigned and exact.
+    let left = centre
+    for i in 0..count {
+        let right = centre + (i + 1) * span / count
+        if left >= frames + half { break }
+        if right > half {
+            let first = std.num.max<u64>(left, half) - half
+            let end = std.num.min<u64>(right - half, frames)
+            let r = wave.range(first, end)
+            if left < half || right > frames + half { wave_include(mut r, WaveRange { low: 0.0, high: 0.0 }) }
+            if r.low != 0.0 || r.high != 0.0 {
+                let x = p.x + width * (i.to_f32() + 0.5) / count.to_f32()
+                sk.line(ui.canvas.Pt.new(x, p.y - p.scale * r.high), ui.canvas.Pt.new(x, p.y - p.scale * r.low), st)
+            }
+        }
+        left = right
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "audio.draw: one anti-phase tone lands in the same log band on a baseline and a ring" {
+    for sr in [44100u32, 48000u32] {
+        let buf = synthesize_sine_stereo(sr, 0.1, sr.to_f64() / 32.0, 0.8)
+        for i in 0..buf.samples.len() / 2 { buf.samples[2 * i + 1] = -buf.samples[2 * i] }
+        let bars = spectrum_track(buf, SpectrumSpec { low_hz: 500.0, high_hz: 8000.0, bands: 4 })
+        let ink = ui.Color.from_rgb(0xff7010u32, 0.7)
+        let p = AudioPlot { x: 10.0, y: 120.0, scale: 100.0, stroke: 3.0, ink }
+        let sk = Sketch.new()
+        sk.spectrum(bars, ms(50), 400.0, p)
+        sk.radial_spectrum(bars, ms(50), 30.0, p)
+        assert sk.n == 2
+        let a = sk.ops[0]
+        let b = sk.ops[1]
+        let h = std.f32.sqrt(0.32) * 100.0
+        assert sk.styles[0].ink == ink && sk.styles[0].width == 3.0
+        assert a.a == ui.canvas.Pt.new(160.0, 120.0) && a.c.x == a.a.x
+        assert (a.c.y - (120.0 - h)).abs() < 0.001
+        assert (b.a.x - 40.0).abs() < 0.001 && (b.c.x - (40.0 + h)).abs() < 0.001
+        assert (b.a.y - 120.0).abs() < 0.001 && (b.c.y - 120.0).abs() < 0.001
+    }
+}
+
+test "audio.draw: off-hop seeks interpolate the attack, repeat bit-exactly and stop at EOF" {
+    let buf = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(8192, 0.0) }
+    buf.samples[4096] = 1.0
+    let bars = spectrum_track(buf, SpectrumSpec { bands: 1 })
+    let p = AudioPlot { x: 0.0, y: 0.0, ink: ui.Color.from_rgb(0xffffffu32, 1.0) }
+    let sk = Sketch.new()
+    for i in [1792u64, 1920u64, 2048u64, 4095u64, 4096u64, 1920u64] {
+        sk.spectrum(bars, audio.frame_to_ns(i, 48000u32), 20.0, p)
+    }
+    assert sk.n == 4
+    assert sk.ops[0].c.y > sk.ops[1].c.y && sk.ops[1].c.y > sk.ops[2].c.y
+    assert (sk.ops[1].c.y - 0.5 * (sk.ops[0].c.y + sk.ops[2].c.y)).abs() < 0.00001
+    assert sk.ops[1].c == sk.ops[3].c
+    let last = audio.Buffer { sample_rate: 48000u32, samples: [0.0, 0.0, 1.0, -1.0] }
+    sk.spectrum(spectrum_track(last, SpectrumSpec { bands: 1 }), audio.frame_to_ns(1, 48000u32), 20.0, p)
+    assert sk.n == 5 && sk.ops[4].c.y < -1.0
+}
+
+test "audio.draw: asymmetric single-sample peaks stay in the correct columns including the final partial block" {
+    let buf = audio.Buffer { sample_rate: 44100u32, samples: Vec.filled(2002, 0.0) }
+    buf.samples[2 * 249] = 0.75
+    buf.samples[2 * 250 + 1] = -0.5
+    buf.samples[2 * 641] = 1.1
+    buf.samples[2 * 641 + 1] = -0.25
+    buf.samples[2 * 1000 + 1] = -1.0
+    let wave = AudioWaveform.new(move buf)
+    let sk = Sketch.new()
+    let p = AudioPlot { x: 100.0, y: 100.0, scale: 80.0, ink: ui.Color.from_rgb(0xffffffu32, 1.0) }
+    sk.waveform(wave, audio.frame_to_ns(500, 44100u32), audio.frame_to_ns(1001, 44100u32), 4, 80.0, p)
+    assert sk.n == 4
+    assert sk.ops[0].a == ui.canvas.Pt.new(110.0, 40.0) && sk.ops[0].c.y == 100.0
+    assert sk.ops[1].a == ui.canvas.Pt.new(130.0, 100.0) && sk.ops[1].c.y == 140.0
+    assert sk.ops[2].a == ui.canvas.Pt.new(150.0, 20.0) && sk.ops[2].c.y == 120.0
+    assert sk.ops[3].a == ui.canvas.Pt.new(170.0, 100.0) && sk.ops[3].c.y == 180.0
+}
+
+test "audio.draw: zooming over DC and unaligned intervals retains both signed extrema" {
+    let buf = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(1042, 0.0) }
+    for i in 0..521 {
+        buf.samples[i * 2] = (i % 23).to_f32() / 32.0 + 0.125
+        buf.samples[i * 2 + 1] = (i % 71).to_f32() / 128.0 + 0.25
+    }
+    let wave = AudioWaveform.new(move buf)
+    for i in 0..521 {
+        let end = std.num.min<u64>(521, i + 1 + (i * 17) % 305)
+        let lo: f32 = 1.0
+        let hi: f32 = -1.0
+        for j in (2 * i)..(2 * end) {
+            lo = std.num.min<f32>(lo, wave.pcm.samples[j])
+            hi = std.num.max<f32>(hi, wave.pcm.samples[j])
+        }
+        let r = wave.range(i, end)
+        assert r.low == lo && r.high == hi
+    }
+    let sk = Sketch.new()
+    let p = AudioPlot { x: 0.0, y: 0.0, ink: ui.Color.from_rgb(0xabcdefu32, 1.0) }
+    for t in [ms(4), ms(10), 0u64, ms(4)] { sk.waveform(wave, t, ms(2), 1, 30.0, p) }
+    assert sk.n == 4 && sk.ops[0].c.y < 0.0 && sk.ops[2].c.y == 0.0
+    assert sk.ops[0].a == sk.ops[3].a && sk.ops[0].c == sk.ops[3].c
+}
+
+test "audio.draw: silence, malformed inputs, one sample, tiny and extreme windows and canvas capacity" {
+    let p = AudioPlot { x: 0.0, y: 0.0, ink: ui.Color.from_rgb(0xff0022u32, 1.0) }
+    let sk = Sketch.new()
+    let empty = audio.Buffer { sample_rate: 0u32, samples: [] }
+    sk.spectrum(spectrum_track(empty, SpectrumSpec {}), 0, 1.0, p)
+    sk.waveform(AudioWaveform.new(move empty), 0, 1, 1, 1.0, p)
+    let bad = audio.Buffer { sample_rate: 0xffffffffu32, samples: [std.f32.NAN, std.f32.INFINITY, 1.0] }
+    sk.waveform(AudioWaveform.new(move bad), 0, ms(1), 10, 100.0, p)
+    let buf = audio.Buffer { sample_rate: 0u32, samples: [0.5, -1.0] }
+    let huge = 0xffffffffffffffffu64
+    let bars = spectrum_track(buf, SpectrumSpec { bands: huge })
+    let silent = spectrum_track(buf, SpectrumSpec { low_hz: std.f32.NAN })
+    let wave = AudioWaveform.new(move buf)
+    sk.spectrum(silent, 0, 100.0, p)
+    sk.radial_spectrum(bars, 0, -1.0, p)
+    sk.spectrum(bars, huge, 100.0, p)
+    sk.spectrum(bars, 0, 100.0, AudioPlot { scale: std.f32.INFINITY, ..p })
+    sk.waveform(wave, huge, huge, huge, 7680.0, p)
+    sk.waveform(wave, 0, 0, 10, 100.0, p)
+    sk.waveform(wave, 0, ms(1), 0, 100.0, p)
+    assert sk.n == 0
+    sk.waveform(wave, 0, 1, huge, 7680.0, p)
+    assert sk.n == 1 && sk.ops[0].a == ui.canvas.Pt.new(3840.0, -50.0) && sk.ops[0].c.y == 100.0
+    let ring = Sketch.new()
+    ring.radial_spectrum(bars, 0, 800.0, p)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 7680.0, 4320.0), 0)
+    let painted = paint_sketch(ring, mut c)
+    assert painted.len() == ui.canvas.CTX_STROKES && painted.dropped() == 0
+}
+
+test "audio.draw: 64 bars, 64 spokes and 128 waveform columns replay without warm allocations" {
+    let buf = synthesize_sine_stereo(48000u32, 0.25, 997.0, 0.8)
+    let bars = spectrum_track(buf, SpectrumSpec {})
+    let wave = AudioWaveform.new(move buf)
+    let p = AudioPlot { x: 0.0, y: 540.0, ink: ui.Color.from_rgb(0xff0022u32, 1.0) }
+    let count = std.perf.heap_allocs()
+    let drawn: u64 = 0
+    for i in 0..30 {
+        let t = frame_to_ns(i, Fps(120u32))
+        let sk = Sketch.new()
+        sk.spectrum(bars, t, 1920.0, p)
+        sk.radial_spectrum(bars, t, 200.0, p)
+        sk.waveform(wave, t, ms(70), 128, 1920.0, p)
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 1920.0, 1080.0), t)
+        let painted = paint_sketch(sk, mut c)
+        assert painted.dropped() == 0 && painted.len() == sk.n
+        drawn += painted.len()
+    }
+    assert std.perf.heap_allocs() == count
+    assert drawn > 3500
+}

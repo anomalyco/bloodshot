@@ -1,0 +1,657 @@
+/// Offline `sheet` contact-sheet and frame-strip CLI (PNG, JPEG, linear EXR, and MP4/MOV via
+/// `ffmpeg`) plus dispatch for `image crop|grid|probe|exr2png`. Exposed via `src/cli/sheet.blood`.
+namespace bloodshot
+
+/// Frame-selection strategy for `sheet`.
+priv enum SheetSelect {
+    All
+    Frames { indices: Vec<u64> }
+    Every { step: u64 }
+    Count { count: u64 }
+}
+
+/// Whether to render a 5x7 bitmap-font label bar above each tile.
+@derive(Copy)
+priv enum SheetLabels {
+    Off
+    On
+}
+
+/// One resolved input tile before loading/compositing.
+priv struct SheetItem {
+    path: str
+    label: str
+}
+
+/// Parsed `sheet` options.
+priv struct SheetOpts {
+    inputs: Vec<str>
+    select: SheetSelect
+    cols: u32
+    tile_w: u32
+    crop: Option<ImgRect>
+    gap: u32
+    labels: SheetLabels
+    ref_path: str
+    ev: f64
+    transfer: bloodshot.measure.ExrMode
+    out_path: str
+    fmt: CliOutFmt
+}
+
+priv fn sheet_usage_text() -> str {
+    let s: str = "Usage:\n"
+    s.push("  sheet --in <dir|file1,file2,...|video.mp4> [options] --out <strip.png>\n")
+    s.push("  sheet image <crop|grid|probe|exr2png> [options]\n\n")
+    s.push("Build a labeled PNG contact sheet or strip from PNG/JPEG/EXR images or MP4/MOV video.\n\n")
+    s.push("Options:\n")
+    s.push("  --in SPEC              Directory, comma-separated image paths, or .mp4/.mov file\n")
+    s.push("  --frames 0,15,30       Select explicit 0-based frame indices\n")
+    s.push("  --every N              Select every N-th frame (0, N, 2N, ...)\n")
+    s.push("  --count K              Select K evenly spaced frames across the input\n")
+    s.push("  --cols C               Grid columns (default: min(tiles, 4))\n")
+    s.push("  --tile-w W             Resize each tile to width W px (default: first tile width)\n")
+    s.push("  --crop x,y,w,h         Crop every tile (and --ref) before resizing\n")
+    s.push("  --gap G                Gap between tiles in pixels (default: 4)\n")
+    s.push("  --labels               Draw a crisp 5x7 label bar above each tile\n")
+    s.push("  --ref PATH             Prepend a reference PNG/EXR as tile 0\n")
+    s.push("  --ev STOPS             Linear exposure adjustment in stops (default: 0.0)\n")
+    s.push("  --transfer MODE        EXR (or --ev != 0) transfer: agx|srgb|linear (default: agx)\n")
+    s.push("  --out PATH             Output PNG path (required)\n")
+    s.push("  --json                 Emit a single RFC 8259 JSON summary object\n")
+    s.push("  -h, --help             Show this help text\n")
+    s
+}
+
+priv fn sheet_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn sheet_parse_frames(raw: str) -> Vec<u64> fails { Error } {
+    let parts = split_byte(raw, ',')
+    if parts.len() == 0 {
+        fail err(ErrorKind.Cli, "--frames requires at least one 0-based index")
+    }
+    let out: Vec<u64> = []
+    for i in 0..parts.len() {
+        let v = try { std.num.parse_u64(parts[i].clone())? } catch {
+            std.Malformed { .. } => fail err(ErrorKind.Cli, "invalid frame index '${parts[i]}'")
+            std.Overflow { .. } => fail err(ErrorKind.Cli, "frame index out of range '${parts[i]}'")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn sheet_pick_indices(total: u64, sel: SheetSelect) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    if total == 0 { return out }
+    match sel {
+        .All => {
+            for i in 0..total { out.push(i) }
+        }
+        .Frames { indices } => {
+            for i in 0..indices.len() {
+                let idx = indices[i]
+                if idx >= total {
+                    fail err(ErrorKind.Cli, "frame index $idx out of range (have $total frames, 0..${total - 1})")
+                }
+                out.push(idx)
+            }
+        }
+        .Every { step } => {
+            let i: u64 = 0
+            while i < total {
+                out.push(i)
+                if step > total - i { break }
+                i += step
+            }
+        }
+        .Count { count } => {
+            if count >= total {
+                for i in 0..total { out.push(i) }
+            } else if count == 1 {
+                out.push(0)
+            } else {
+                for k in 0..count {
+                    let idx = (k.wrapping_mul(total - 1) + (count - 1) / 2) / (count - 1)
+                    out.push(idx)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sheet_collect_dir(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot list input directory '$dir'")
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if img_is_image(name) { names.push(name.clone()) }
+    }
+    if names.len() == 0 {
+        fail err(ErrorKind.Cli, "no .png/.exr/.jpg/.jpeg images found in '$dir'")
+    }
+    names.sort()
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        out.push(std.path.join(dir, names[i]))
+    }
+    out
+}
+
+priv fn sheet_parse_rate(raw: str) -> f64 {
+    let t = raw.trim().clone()
+    let parts = split_byte(t, '/')
+    if parts.len() == 2 {
+        let num = std.num.parse_f64(parts[0].clone()) ?? 0.0
+        let den = std.num.parse_f64(parts[1].clone()) ?? 0.0
+        if den > 0.0 && num > 0.0 && std.f64.is_finite(num / den) { return num / den }
+        return 0.0
+    }
+    let v = std.num.parse_f64(t) ?? 0.0
+    if v > 0.0 && std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// Probes `(nb_frames, fps)` via `ffprobe`; returns `(0, 0.0)` when unavailable or unknown.
+priv fn sheet_probe_video(path: str) -> (u64, f64) needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=nb_frames,avg_frame_rate",
+        "-of", "default=noprint_wrappers=1", path.clone(),
+    ]
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return (0, 0.0)
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return (0, 0.0) }
+    let txt = ran.stdout
+    let frames: u64 = 0
+    let fps = 0.0
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim().clone()
+        if ln.starts_with("nb_frames=") {
+            frames = std.num.parse_u64(ln[10..ln.len()].clone()) ?? 0
+        } else if ln.starts_with("avg_frame_rate=") {
+            fps = sheet_parse_rate(ln[15..ln.len()].clone())
+        }
+    }
+    (frames, fps)
+}
+
+priv fn sheet_run_ffmpeg(args: Vec<str>, label: str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to launch ffmpeg for '$label' (is ffmpeg on PATH?)")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        let msg = ran.stderr.trim().clone()
+        if msg.len() > 0 {
+            fail err(ErrorKind.Io, "ffmpeg failed extracting '$label': $msg")
+        }
+        fail err(ErrorKind.Io, "ffmpeg exited non-zero extracting '$label'")
+    }
+}
+
+priv fn sheet_video_label(idx: u64, fps: f64) -> str {
+    if fps > 0.0 {
+        let sec = idx.to_f64() / fps
+        "f$idx ${ff(sec, 2u32)}s"
+    } else {
+        "f$idx"
+    }
+}
+
+priv fn sheet_select_expr(sorted_unique: [u64]) -> str {
+    let expr: str = "select='"
+    for i in 0..sorted_unique.len {
+        if i > 0 { expr.push("+") }
+        expr.push("eq(n\\,${sorted_unique[i]})")
+    }
+    expr.push("'")
+    expr
+}
+
+priv fn sheet_extract_video_indices(video: str, tmp_dir: str, want: [u64], fps: f64) -> Vec<SheetItem>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let uniq: Vec<u64> = []
+    for i in 0..want.len { uniq.push(want[i]) }
+    uniq.sort()
+    let dedup: Vec<u64> = []
+    for i in 0..uniq.len() {
+        if i == 0 || uniq[i] != uniq[i - 1] { dedup.push(uniq[i]) }
+    }
+    let pattern = std.path.join(tmp_dir, "f_%06d.png")
+    let vf = sheet_select_expr(dedup.view_of())
+    sheet_run_ffmpeg([
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", video.clone(), "-vf", vf, "-vsync", "0", pattern,
+    ], video)?
+    let extracted = sheet_collect_dir(tmp_dir)?
+    if extracted.len() < dedup.len() {
+        fail err(ErrorKind.Cli, "video '$video' yielded ${extracted.len()} of ${dedup.len()} requested frames (index out of range)")
+    }
+    let items: Vec<SheetItem> = []
+    for i in 0..want.len {
+        let target = want[i]
+        let pos: u64 = 0
+        for j in 0..dedup.len() {
+            if dedup[j] == target { pos = j; break }
+        }
+        items.push(SheetItem { path: extracted[pos].clone(), label: sheet_video_label(target, fps) })
+    }
+    items
+}
+
+priv fn sheet_extract_video(video: str, tmp_dir: str, sel: SheetSelect) -> Vec<SheetItem>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let (nb_frames, fps) = sheet_probe_video(video)
+    match sel {
+        .Frames { indices } => {
+            return sheet_extract_video_indices(video, tmp_dir, indices.view_of(), fps)?
+        }
+        .Every { step } => {
+            let pattern = std.path.join(tmp_dir, "f_%06d.png")
+            let vf = "select='not(mod(n\\,$step))'"
+            sheet_run_ffmpeg([
+                "-nostdin", "-y", "-loglevel", "error",
+                "-i", video.clone(), "-vf", vf, "-vsync", "0", pattern,
+            ], video)?
+            let extracted = sheet_collect_dir(tmp_dir)?
+            let items: Vec<SheetItem> = []
+            for i in 0..extracted.len() {
+                items.push(SheetItem { path: extracted[i].clone(), label: sheet_video_label(i * step, fps) })
+            }
+            return items
+        }
+        .Count { count } => {
+            if nb_frames > 0 {
+                let want = sheet_pick_indices(nb_frames, SheetSelect.Count { count })?
+                return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps)?
+            }
+        }
+        .All => {}
+    }
+    // Fallback (All, or Count when container lacks nb_frames): decode all frames then pick.
+    let pattern = std.path.join(tmp_dir, "f_%06d.png")
+    sheet_run_ffmpeg([
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", video.clone(), "-vsync", "0", pattern,
+    ], video)?
+    let extracted = sheet_collect_dir(tmp_dir)?
+    let picked = sheet_pick_indices(extracted.len(), sel)?
+    let items: Vec<SheetItem> = []
+    for i in 0..picked.len() {
+        let idx = picked[i]
+        items.push(SheetItem { path: extracted[idx].clone(), label: sheet_video_label(idx, fps) })
+    }
+    items
+}
+
+priv fn sheet_fit_tile(src: bloodshot.measure.RgbImage, tw: u32, th: u32) -> bloodshot.measure.RgbImage {
+    if src.width == tw && src.height == th {
+        return bloodshot.measure.RgbImage { width: src.width, height: src.height, rgb: src.rgb.clone() }
+    }
+    let sx = tw.to_f64() / src.width.to_f64()
+    let sy = th.to_f64() / src.height.to_f64()
+    let s = if sx < sy { sx } else { sy }
+    let rw_raw = (src.width.to_f64() * s + 0.5).to_u32()
+    let rh_raw = (src.height.to_f64() * s + 0.5).to_u32()
+    let rw = if rw_raw == 0u32 { 1u32 } else if rw_raw > tw { tw } else { rw_raw }
+    let rh = if rh_raw == 0u32 { 1u32 } else if rh_raw > th { th } else { rh_raw }
+    let scaled = bloodshot.measure.resize_rgb(src, rw, rh)
+    if rw == tw && rh == th { return scaled }
+    let canvas = bloodshot.measure.RgbImage.filled(tw, th, 16u8, 16u8, 22u8)
+    bloodshot.measure.blit(mut canvas, scaled, (tw - rw) / 2u32, (th - rh) / 2u32)
+    canvas
+}
+
+priv fn sheet_truncate_label(text: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    if text.len() <= max_chars { return text.clone() }
+    if max_chars <= 2 { return text[0..max_chars].clone() }
+    let cut = text.floor_char_boundary(max_chars - 2)
+    let out = text[0..cut].clone()
+    out.push("..")
+    out
+}
+
+priv fn sheet_build_and_save(opts: SheetOpts, items: Vec<SheetItem>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    if items.len() == 0 {
+        fail err(ErrorKind.Cli, "sheet: no frames selected")
+    }
+    let loaded: Vec<bloodshot.measure.RgbImage> = []
+    for i in 0..items.len() {
+        let raw = img_load_display(items[i].path, opts.ev, opts.transfer)?
+        if raw.width == 0u32 || raw.height == 0u32 {
+            fail err(ErrorKind.Io, "sheet: empty image '${items[i].path}'")
+        }
+        let tile = match opts.crop {
+            .Some(r) => {
+                img_check_rect(r, raw.width, raw.height, items[i].path)?
+                img_crop_rgb(raw, r)
+            }
+            .None => raw
+        }
+        loaded.push(move tile)
+    }
+
+    let first_w = loaded[0].width
+    let first_h = loaded[0].height
+    let tile_w = if opts.tile_w > 0u32 { opts.tile_w } else { first_w }
+    let tile_h_raw = (first_h.to_f64() * (tile_w.to_f64() / first_w.to_f64()) + 0.5).to_u32()
+    let tile_h = if tile_h_raw > 0u32 { tile_h_raw } else { 1u32 }
+
+    let n = loaded.len()
+    let cols_u64 = if opts.cols > 0u32 {
+        opts.cols.to_u64()
+    } else if n < 4 {
+        n
+    } else {
+        4u64
+    }
+    let rows_u64 = (n + cols_u64 - 1) / cols_u64
+    let sc: i64 = if tile_w >= 320u32 { 2 } else { 1 }
+    let label_h: u32 = match opts.labels {
+        .On => (7 * sc + 6).to_u32()
+        .Off => 0u32
+    }
+    let cell_h = tile_h.to_u64() + label_h.to_u64()
+    let gap_u64 = opts.gap.to_u64()
+    let out_w_u64 = cols_u64 * tile_w.to_u64() + (cols_u64 - 1) * gap_u64
+    let out_h_u64 = rows_u64 * cell_h + (rows_u64 - 1) * gap_u64
+    if out_w_u64 == 0 || out_h_u64 == 0 || out_w_u64 > 16384 || out_h_u64 > 16384 {
+        fail err(ErrorKind.Cli, "sheet: output dimensions ${out_w_u64}x${out_h_u64} exceed 16384 px limit")
+    }
+    let out_w = out_w_u64.to_u32()
+    let out_h = out_h_u64.to_u32()
+    let sheet = bloodshot.measure.RgbImage.filled(out_w, out_h, 16u8, 16u8, 22u8)
+    let has_ref = opts.ref_path.len() > 0
+
+    for i in 0..n {
+        let col = i % cols_u64
+        let row = i / cols_u64
+        let ox = (col * (tile_w.to_u64() + gap_u64)).to_u32()
+        let oy = (row * (cell_h + gap_u64)).to_u32()
+        if label_h > 0u32 {
+            let is_ref = has_ref && i == 0
+            let bg_r = if is_ref { 38u8 } else { 24u8 }
+            let bg_g = if is_ref { 32u8 } else { 24u8 }
+            let bg_b = if is_ref { 20u8 } else { 32u8 }
+            bloodshot.measure.fill_rect(mut sheet, ox.to_i64(), oy.to_i64(), tile_w.to_i64(), label_h.to_i64(), bg_r, bg_g, bg_b)
+            let pad_x: i64 = 3
+            let avail = tile_w.to_i64() - pad_x * 2
+            let max_chars = if avail > 0 { (avail / (6 * sc)).to_u64() } else { 0u64 }
+            let lbl = sheet_truncate_label(items[i].label, max_chars)
+            let fg_r = if is_ref { 255u8 } else { 232u8 }
+            let fg_g = if is_ref { 220u8 } else { 236u8 }
+            let fg_b = if is_ref { 120u8 } else { 244u8 }
+            bloodshot.measure.draw_text(mut sheet, ox.to_i64() + pad_x, oy.to_i64() + 3, sc, lbl, fg_r, fg_g, fg_b)
+        }
+        let fitted = sheet_fit_tile(loaded[i], tile_w, tile_h)
+        bloodshot.measure.blit(mut sheet, fitted, ox, oy + label_h)
+    }
+
+    img_ensure_parent(opts.out_path)?
+    save_rgb_png(opts.out_path, sheet)?
+
+    if opts.fmt is .Json {
+        let o: str = "{"
+        o.push("\"out\":${std.json.encode(opts.out_path)},\"width\":$out_w,\"height\":$out_h,")
+        o.push("\"cols\":$cols_u64,\"rows\":$rows_u64,\"tiles\":$n,")
+        o.push("\"tile_w\":$tile_w,\"tile_h\":$tile_h,\"label_h\":$label_h,\"gap\":${opts.gap},")
+        o.push("\"has_ref\":${bstr(has_ref)},\"labels\":[")
+        for i in 0..n {
+            if i > 0 { o.push(",") }
+            o.push(std.json.encode(items[i].label))
+        }
+        o.push("]}\n")
+        measure_stdout(o)?
+    }
+}
+
+priv fn sheet_run_cmd(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } fails { Error } {
+    let inputs: Vec<str> = []
+    let select = SheetSelect.All
+    let sel_set = false
+    let cols: u32 = 0u32
+    let tile_w: u32 = 0u32
+    let crop: Option<ImgRect> = .None
+    let gap: u32 = 4u32
+    let labels = SheetLabels.Off
+    let ref_path: str = ""
+    let ev = 0.0
+    let transfer = bloodshot.measure.ExrMode.Agx
+    let out_path: str = ""
+    let fmt = CliOutFmt.Text
+
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            measure_stdout(sheet_usage_text())?
+            return 0u8
+        } else if a == "--in" {
+            let raw = need_arg(args, mut i, a)?
+            let parts = split_byte(raw, ',')
+            for p in 0..parts.len() { inputs.push(parts[p].clone()) }
+        } else if a == "--frames" {
+            if sel_set { fail err(ErrorKind.Cli, "use only one of --frames, --every, or --count") }
+            select = .Frames { indices: sheet_parse_frames(need_arg(args, mut i, a)?)? }
+            sel_set = true
+        } else if a == "--every" {
+            if sel_set { fail err(ErrorKind.Cli, "use only one of --frames, --every, or --count") }
+            let step = parse_u32(need_arg(args, mut i, a)?, "--every")?
+            if step == 0u32 { fail err(ErrorKind.Cli, "--every must be >= 1") }
+            select = .Every { step: step.to_u64() }
+            sel_set = true
+        } else if a == "--count" {
+            if sel_set { fail err(ErrorKind.Cli, "use only one of --frames, --every, or --count") }
+            let cnt = parse_u32(need_arg(args, mut i, a)?, "--count")?
+            if cnt == 0u32 { fail err(ErrorKind.Cli, "--count must be >= 1") }
+            select = .Count { count: cnt.to_u64() }
+            sel_set = true
+        } else if a == "--cols" {
+            cols = parse_u32(need_arg(args, mut i, a)?, "--cols")?
+            if cols == 0u32 { fail err(ErrorKind.Cli, "--cols must be >= 1") }
+        } else if a == "--tile-w" {
+            tile_w = parse_u32(need_arg(args, mut i, a)?, "--tile-w")?
+            if tile_w == 0u32 { fail err(ErrorKind.Cli, "--tile-w must be >= 1") }
+        } else if a == "--crop" {
+            crop = .Some(img_parse_rect(need_arg(args, mut i, a)?, "--crop")?)
+        } else if a == "--gap" {
+            gap = parse_u32(need_arg(args, mut i, a)?, "--gap")?
+        } else if a == "--labels" {
+            labels = .On
+        } else if a == "--ref" {
+            ref_path = need_arg(args, mut i, a)?
+        } else if a == "--ev" {
+            ev = parse_f(need_arg(args, mut i, a)?, "--ev")?
+        } else if a == "--transfer" {
+            transfer = img_parse_transfer(need_arg(args, mut i, a)?)?
+        } else if a == "--out" {
+            out_path = need_arg(args, mut i, a)?
+        } else if a == "--json" {
+            fmt = .Json
+        } else if a.starts_with("-") {
+            fail err(ErrorKind.Cli, "unknown option '$a'")
+        } else {
+            inputs.push(a.clone())
+        }
+        i += 1
+    }
+
+    if inputs.len() == 0 { fail err(ErrorKind.Cli, "missing --in <dir|file1,file2,...|video.mp4>") }
+    if out_path.len() == 0 { fail err(ErrorKind.Cli, "missing --out <strip.png>") }
+
+    let tmp_dir: str = ""
+    let items: Vec<SheetItem> = []
+    if ref_path.len() > 0 {
+        items.push(SheetItem { path: ref_path.clone(), label: "REF ${img_basename(ref_path)}" })
+    }
+
+    let is_single_video = inputs.len() == 1 && img_is_video(inputs[0]) && !sheet_is_dir(inputs[0])
+    if is_single_video {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-vid")
+        tmp_dir = "target/sheet-vid-${pid}-${nonce}"
+        try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot create temp dir '$tmp_dir'")
+        }
+    }
+    defer {
+        if tmp_dir.len() > 0 { std.sys.Fs.remove_tree(tmp_dir) ?? () }
+    }
+
+    if is_single_video {
+        let vid_items = sheet_extract_video(inputs[0], tmp_dir, select)?
+        for k in 0..vid_items.len() {
+            items.push(SheetItem { path: vid_items[k].path.clone(), label: vid_items[k].label.clone() })
+        }
+    } else {
+        let all_paths: Vec<str> = []
+        for k in 0..inputs.len() {
+            let p = inputs[k]
+            if sheet_is_dir(p) {
+                let found = sheet_collect_dir(p)?
+                for j in 0..found.len() { all_paths.push(found[j].clone()) }
+            } else if img_is_video(p) {
+                fail err(ErrorKind.Cli, "pass a single video file to --in (cannot mix '$p' with other inputs)")
+            } else {
+                all_paths.push(p.clone())
+            }
+        }
+        let picked = sheet_pick_indices(all_paths.len(), select)?
+        for k in 0..picked.len() {
+            let p = all_paths[picked[k]]
+            items.push(SheetItem { path: p.clone(), label: img_basename(p) })
+        }
+    }
+
+    let opts = SheetOpts {
+        inputs: move inputs, select: SheetSelect.All, cols, tile_w, crop, gap, labels,
+        ref_path: move ref_path, ev, transfer, out_path: move out_path, fmt,
+    }
+    sheet_build_and_save(opts, items)?
+    0u8
+}
+
+priv fn run_sheet_args(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(sheet_usage_text())
+        return 2u8
+    }
+    let res: Result<u8, Error> = try {
+        let first = args[0]
+        let code = if first == "image" {
+            run_image_subcommand(args, 1)?
+        } else if first == "sheet" {
+            sheet_run_cmd(args, 1)?
+        } else {
+            sheet_run_cmd(args, 0)?
+        }
+        Result.Ok(code)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        Result.Ok(code) => code
+        Result.Err(e) => {
+            std.sys.Stdio.eprintln("sheet: ${e.detail}")
+            if e.kind == ErrorKind.Cli { 2u8 } else { 1u8 }
+        }
+    }
+}
+
+/// Entry point invoked by `src/cli/sheet.blood`.
+pub fn run_sheet_cli() -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } {
+    run_sheet_args(std.os.args())
+}
+
+test "sheet.cli: builds exact-dimension PNGs with --cols, --crop, --labels, --ref, and selection" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-cli")
+        let root = "target/sheet-cli-test-${pid}-${nonce}"
+        let frames_dir = std.path.join(root, "frames")
+        std.sys.Fs.make_dir_all(frames_dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 4 synthetic 40x30 PNGs in distinct solid colors + 1 reference PNG.
+        let colors: [[u8; 3]; 4] = [
+            [200u8, 40u8, 40u8],
+            [40u8, 200u8, 40u8],
+            [40u8, 40u8, 200u8],
+            [220u8, 200u8, 40u8],
+        ]
+        for i in 0..4u64 {
+            let p = std.path.join(frames_dir, "f0${i}.png")
+            let c = colors[i]
+            save_rgb_png(p, bloodshot.measure.RgbImage.filled(40u32, 30u32, c[0], c[1], c[2]))?
+        }
+        let ref_p = std.path.join(root, "ref.png")
+        save_rgb_png(ref_p, bloodshot.measure.RgbImage.filled(40u32, 30u32, 240u8, 240u8, 240u8))?
+
+        // 1. 4 frames, --cols 2, --crop 5,5,20,10, --gap 4, --labels (scale 1 -> label_h = 13).
+        //    out_w = 2*20 + 4 = 44, out_h = 2*(10 + 13) + 4 = 50.
+        let out1 = std.path.join(root, "s1.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc1 = run_sheet_args([
+            "--in", frames_dir.clone(), "--cols", "2", "--crop", "5,5,20,10",
+            "--gap", "4", "--labels", "--out", out1.clone(), "--json",
+        ])
+        assert rc1 == 0u8
+        let j1 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let p1 = std.json.decode<std.json.Value>(j1)?
+        assert p1 is std.json.Value.Object { .. }
+        let img1 = load_rgb_image(out1)?
+        assert img1.width == 44u32 && img1.height == 50u32
+        // Tile 0 (red) starts at (0, 13); tile 1 (green) starts at (24, 13).
+        let t0 = (13u64 * 44 + 2) * 3
+        let t1 = (13u64 * 44 + 26) * 3
+        assert img1.rgb[t0] == 200u8 && img1.rgb[t0 + 1] == 40u8
+        assert img1.rgb[t1] == 40u8 && img1.rgb[t1 + 1] == 200u8
+
+        // 2. With --ref prepended -> 5 tiles, --cols 2 -> 3 rows, --gap 2, no labels, --crop 0,0,20,10.
+        //    out_w = 2*20 + 2 = 42, out_h = 3*10 + 2*2 = 34.
+        let out2 = std.path.join(root, "s2.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = run_sheet_args([
+            "--in", frames_dir.clone(), "--ref", ref_p, "--cols", "2",
+            "--crop", "0,0,20,10", "--gap", "2", "--out", out2.clone(), "--json",
+        ])
+        assert rc2 == 0u8
+        let img2 = load_rgb_image(out2)?
+        assert img2.width == 42u32 && img2.height == 34u32
+        assert img2.rgb[0] == 240u8 && img2.rgb[22 * 3] == 200u8
+
+        // 3. --every 2 selects f00 and f02; --tile-w 20 scales 40x30 -> 20x15; --gap 0 -> 40x15.
+        let out3 = std.path.join(root, "s3.png")
+        let rc3 = run_sheet_args([
+            "--in", frames_dir.clone(), "--every", "2", "--tile-w", "20", "--gap", "0", "--out", out3.clone(),
+        ])
+        assert rc3 == 0u8
+        let img3 = load_rgb_image(out3)?
+        assert img3.width == 40u32 && img3.height == 15u32
+        assert img3.rgb[0] == 200u8 && img3.rgb[20 * 3 + 2] == 200u8
+
+        // 4. --count and --frames and mutually exclusive error + image subcommand dispatch.
+        let picked = sheet_pick_indices(10, SheetSelect.Count { count: 3 })?
+        assert picked.len() == 3 && picked[0] == 0 && picked[1] == 5 && picked[2] == 9
+        let rc_bad = run_sheet_args(["--in", frames_dir.clone(), "--every", "2", "--count", "2", "--out", out3])
+        assert rc_bad == 2u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_img = run_sheet_args(["image", "--help"])
+        assert rc_img == 0u8 && (std.sys.Stdio.Capture.stdout_text() ?? "").contains("exr2png")
+    }
+}

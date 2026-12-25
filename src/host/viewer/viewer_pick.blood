@@ -1,0 +1,549 @@
+/// Pure-Blood CPU ray picking and screen projection against `Scene3D` + `Geometry3D`.
+/// Mirrors `lens_at` / `film_axis` in `src/mac/shaders/pathtrace_msl_common.metal.inc` and runs
+/// identically on macOS, Linux, and Windows with zero C/ABI changes.
+namespace bloodshot
+
+priv const VP_INF: f32 = 1.0e30
+priv const VP_T_MIN: f32 = 1.0e-5
+// Slot 15 holds packed shadow_group / camera_visible bit (`origin.w`).
+priv const VP_INST_VIS: u64 = 15
+
+@derive(Copy)
+priv struct Aabb3D {
+    min: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    max: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    valid: bool = false
+}
+
+@derive(Copy)
+priv struct Ray3D { origin: V3, dir: V3 }
+@derive(Copy)
+priv struct ScreenPt { x: f32, y: f32 }
+
+@derive(Copy)
+priv struct PickCamera {
+    eye: V3
+    fwd: V3
+    right: V3
+    up: V3
+    slope: f32
+}
+
+priv struct PickHit {
+    draw_index: u64
+    mesh_id: u32
+    world_pos: V3
+    distance: f32
+    albedo: V3
+    roughness: f32
+    metallic: f32
+    transmission: f32
+    ior: f32
+    world_min: V3
+    world_max: V3
+    screen_u: f32
+    screen_v: f32
+}
+
+/// Lazily cached local-space AABBs for every mesh in a `Geometry3D` bank.
+priv struct PickIndex {
+    boxes: Vec<Aabb3D> = []
+    spans_len: u64 = 0
+    verts_len: u64 = 0
+    indices_len: u64 = 0
+}
+
+@derive(Copy)
+priv struct Mat3Inv {
+    ok: bool
+    r0: V3
+    r1: V3
+    r2: V3
+}
+
+priv fn pick_index_new() -> PickIndex { PickIndex {} }
+
+priv fn vp_lens_right(back: V3) -> V3 {
+    let r = v3(back.z, 0.0, -back.x)
+    if r.dot(r) > 1.0e-12 { r.unit() } else { v3(1.0, 0.0, 0.0) }
+}
+
+/// Extract the open-shutter pinhole basis from a packed `Scene3D.params` stream.
+priv fn pick_cam_from_params(p: [f32]) -> Option<PickCamera> {
+    if p.len < CAM_WORDS { return .None }
+    let eye = v3(p[0], p[1], p[2])
+    let slope = p[3]
+    let target = v3(p[4], p[5], p[6])
+    if !std.f32.is_finite(eye.x) || !std.f32.is_finite(eye.y) || !std.f32.is_finite(eye.z)
+        || !std.f32.is_finite(target.x) || !std.f32.is_finite(target.y) || !std.f32.is_finite(target.z) {
+        return .None
+    }
+    let delta = target.sub(eye)
+    let dlen = delta.length()
+    if !(dlen > 1.0e-7) || !std.f32.is_finite(dlen) || !(slope > 0.0) || !std.f32.is_finite(slope) { return .None }
+    let fwd = delta.unit()
+    let right = vp_lens_right(fwd.mul(-1.0))
+    let roll_rad = p[68] * (std.f32.PI / 180.0)
+    if std.f32.is_finite(roll_rad) && std.f32.abs(roll_rad) > 1.0e-7 {
+        let ca = std.f32.cos(roll_rad)
+        let sa = std.f32.sin(roll_rad)
+        right = right.mul(ca).sub(right.cross(fwd).mul(sa)).unit()
+    }
+    .Some(PickCamera { eye, fwd, right, up: right.cross(fwd), slope })
+}
+
+/// Primary ray for normalized top-left viewport coordinates `(u, v)` in `[0, 1]`.
+priv fn pick_cam_ray(c: PickCamera, u: f32, v: f32, vw: f32, vh: f32) -> Ray3D {
+    let aspect = if vh > 0.0 { vw / vh } else { 1.0 }
+    let uvx = (2.0 * u - 1.0) * aspect * c.slope
+    let uvy = (1.0 - 2.0 * v) * c.slope
+    let dir = c.fwd.add(c.right.mul(uvx)).add(c.up.mul(uvy)).unit()
+    Ray3D { origin: c.eye, dir }
+}
+
+/// Project a world-space point into logical viewport points (`.None` when behind camera).
+priv fn pick_cam_project(c: PickCamera, pt: V3, vw: f32, vh: f32) -> Option<ScreenPt> {
+    if !(vw > 0.0 && vh > 0.0) { return .None }
+    let d = pt.sub(c.eye)
+    let z = d.dot(c.fwd)
+    if !(z > 1.0e-4) { return .None }
+    let inv_z = 1.0 / (z * c.slope)
+    let nx = d.dot(c.right) * inv_z / (vw / vh)
+    let ny = d.dot(c.up) * inv_z
+    .Some(ScreenPt { x: (nx * 0.5 + 0.5) * vw, y: (0.5 - ny * 0.5) * vh })
+}
+
+priv fn vp_aabb_empty() -> Aabb3D {
+    Aabb3D { min: v3(VP_INF, VP_INF, VP_INF), max: v3(-VP_INF, -VP_INF, -VP_INF), valid: false }
+}
+
+priv fn vp_aabb_grow(b: Aabb3D, p: V3) -> Aabb3D {
+    Aabb3D {
+        min: v3(std.num.min<f32>(b.min.x, p.x), std.num.min<f32>(b.min.y, p.y), std.num.min<f32>(b.min.z, p.z))
+        max: v3(std.num.max<f32>(b.max.x, p.x), std.num.max<f32>(b.max.y, p.y), std.num.max<f32>(b.max.z, p.z))
+        valid: true
+    }
+}
+
+priv fn vp_mesh_aabb(verts: [f32], first: u64, vcount: u64) -> Aabb3D {
+    let b = vp_aabb_empty()
+    for i in 0..vcount {
+        let o = (first + i) * 8
+        b = vp_aabb_grow(b, v3(verts[o], verts[o + 1], verts[o + 2]))
+    }
+    b
+}
+
+priv fn pick_index_ensure(mut idx: PickIndex, g: Geometry3D) {
+    let n_meshes = g.spans.len() / 4
+    if idx.boxes.len() == n_meshes && idx.spans_len == g.spans.len()
+        && idx.verts_len == g.vertices.len() && idx.indices_len == g.indices.len() {
+        return
+    }
+    idx.boxes.clear()
+    let verts = g.vertices.view_of()
+    let n_verts_total = verts.len / 8
+    let n_idx_total = g.indices.len()
+    for m in 0..n_meshes {
+        let k = m * 4
+        let tag = g.spans[k + 1]
+        if (tag & SPAN_GROOM) != 0u32 {
+            idx.boxes.push(Aabb3D {})
+            continue
+        }
+        let first = g.spans[k].to_u64()
+        let vcount = (tag & SPAN_COUNT_MASK).to_u64()
+        let ioff = g.spans[k + 2].to_u64()
+        let icount = g.spans[k + 3].to_u64()
+        if vcount == 0 || icount < 3 || icount % 3 != 0
+            || first + vcount > n_verts_total || ioff + icount > n_idx_total {
+            idx.boxes.push(Aabb3D {})
+            continue
+        }
+        idx.boxes.push(vp_mesh_aabb(verts, first, vcount))
+    }
+    idx.spans_len = g.spans.len()
+    idx.verts_len = g.vertices.len()
+    idx.indices_len = g.indices.len()
+}
+
+priv fn vp_world_aabb(local: Aabb3D, m: Transform3D) -> Aabb3D {
+    let lo = m.origin
+    let hi = m.origin
+    let ax = m.x.mul(local.min.x)
+    let bx = m.x.mul(local.max.x)
+    let ay = m.y.mul(local.min.y)
+    let by = m.y.mul(local.max.y)
+    let az = m.z.mul(local.min.z)
+    let bz = m.z.mul(local.max.z)
+    lo = v3(
+        lo.x + std.num.min<f32>(ax.x, bx.x) + std.num.min<f32>(ay.x, by.x) + std.num.min<f32>(az.x, bz.x),
+        lo.y + std.num.min<f32>(ax.y, bx.y) + std.num.min<f32>(ay.y, by.y) + std.num.min<f32>(az.y, bz.y),
+        lo.z + std.num.min<f32>(ax.z, bx.z) + std.num.min<f32>(ay.z, by.z) + std.num.min<f32>(az.z, bz.z),
+    )
+    hi = v3(
+        hi.x + std.num.max<f32>(ax.x, bx.x) + std.num.max<f32>(ay.x, by.x) + std.num.max<f32>(az.x, bz.x),
+        hi.y + std.num.max<f32>(ax.y, bx.y) + std.num.max<f32>(ay.y, by.y) + std.num.max<f32>(az.y, bz.y),
+        hi.z + std.num.max<f32>(ax.z, bx.z) + std.num.max<f32>(ay.z, by.z) + std.num.max<f32>(az.z, bz.z),
+    )
+    Aabb3D { min: lo, max: hi, valid: true }
+}
+
+priv fn vp_slab(ro: f32, rd: f32, bmin: f32, bmax: f32, mut tmin: f32, mut tmax: f32) -> bool {
+    if std.f32.abs(rd) < 1.0e-12 { return ro >= bmin && ro <= bmax }
+    let inv = 1.0 / rd
+    let t0 = (bmin - ro) * inv
+    let t1 = (bmax - ro) * inv
+    if t0 > t1 { let tmp = t0; t0 = t1; t1 = tmp }
+    if t0 > tmin { tmin = t0 }
+    if t1 < tmax { tmax = t1 }
+    tmax >= tmin
+}
+
+priv fn vp_hit_aabb(r: Ray3D, bb: Aabb3D, max_t: f32) -> bool {
+    if !bb.valid { return false }
+    let tmin: f32 = 0.0
+    let tmax: f32 = max_t
+    if !vp_slab(r.origin.x, r.dir.x, bb.min.x, bb.max.x, mut tmin, mut tmax) { return false }
+    if !vp_slab(r.origin.y, r.dir.y, bb.min.y, bb.max.y, mut tmin, mut tmax) { return false }
+    vp_slab(r.origin.z, r.dir.z, bb.min.z, bb.max.z, mut tmin, mut tmax)
+}
+
+priv fn vp_invert3(x: V3, y: V3, z: V3) -> Mat3Inv {
+    let c0 = y.cross(z)
+    let c1 = z.cross(x)
+    let c2 = x.cross(y)
+    let det = x.dot(c0)
+    if std.f32.abs(det) < 1.0e-12 || !std.f32.is_finite(det) {
+        let z0 = v3(0.0, 0.0, 0.0)
+        return Mat3Inv { ok: false, r0: z0, r1: z0, r2: z0 }
+    }
+    let inv = 1.0 / det
+    Mat3Inv { ok: true, r0: c0.mul(inv), r1: c1.mul(inv), r2: c2.mul(inv) }
+}
+
+priv fn vp_apply_inv(inv: Mat3Inv, v: V3) -> V3 {
+    v3(inv.r0.dot(v), inv.r1.dot(v), inv.r2.dot(v))
+}
+
+/// Two-sided Möller–Trumbore ray-triangle test (valid when `t` lies in `(VP_T_MIN, max_t)`).
+priv fn vp_hit_tri(ro: V3, rd: V3, a: V3, b: V3, c: V3, max_t: f32) -> f32 {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = rd.cross(e2)
+    let det = e1.dot(h)
+    if std.f32.abs(det) < 1.0e-12 { return VP_INF }
+    let inv_det = 1.0 / det
+    let s = ro.sub(a)
+    let u = inv_det * s.dot(h)
+    if u < 0.0 || u > 1.0 { return VP_INF }
+    let q = s.cross(e1)
+    let v = inv_det * rd.dot(q)
+    if v < 0.0 || u + v > 1.0 { return VP_INF }
+    let t = inv_det * e2.dot(q)
+    if t > VP_T_MIN && t < max_t { t } else { VP_INF }
+}
+
+priv fn vp_pickable(kind: f32, vis_word: f32) -> bool {
+    if !std.f32.is_finite(vis_word) || vis_word < 0.0 { return false }
+    if (std.f32.floor(vis_word + 0.5).to_u32() & 1u32) == 0u32 { return false }
+    if !std.f32.is_finite(kind) { return false }
+    let k = std.f32.floor(kind + 0.5)
+    // Match Metal primary visibility: bounce cards and silk only light the scene.
+    k == DRAW_KIND_INSTANCE || k == DRAW_KIND_TERRAIN || k == DRAW_KIND_REGOLITH
+        || k == DRAW_KIND_PANE || k == DRAW_KIND_OPTICAL_SHELL
+        || k == DRAW_KIND_SOFTBOX || k == DRAW_KIND_DIFFUSER || k == DRAW_KIND_STAR
+
+}
+
+priv fn vp_test_tris_local(
+    verts: [f32], first: u64, vcount: u64, idxs: [u32], ioff: u64, n_tris: u64,
+    lro: V3, lrd: V3, best_in: f32,
+) -> f32 {
+    let best = best_in
+    for ti in 0..n_tris {
+        let base_i = ioff + ti * 3
+        let ia = idxs[base_i].to_u64()
+        let ib = idxs[base_i + 1].to_u64()
+        let ic = idxs[base_i + 2].to_u64()
+        if ia >= vcount || ib >= vcount || ic >= vcount { continue }
+        let oa = (first + ia) * 8
+        let ob = (first + ib) * 8
+        let oc = (first + ic) * 8
+        let a = v3(verts[oa], verts[oa + 1], verts[oa + 2])
+        let b = v3(verts[ob], verts[ob + 1], verts[ob + 2])
+        let c = v3(verts[oc], verts[oc + 1], verts[oc + 2])
+        let t = vp_hit_tri(lro, lrd, a, b, c, best)
+        if t < best { best = t }
+    }
+    best
+}
+
+priv fn vp_test_tris_world(
+    verts: [f32], first: u64, vcount: u64, idxs: [u32], ioff: u64, n_tris: u64,
+    m: Transform3D, ro: V3, rd: V3, best_in: f32,
+) -> f32 {
+    let best = best_in
+    for ti in 0..n_tris {
+        let bi = ioff + ti * 3
+        let ia = idxs[bi].to_u64()
+        let ib = idxs[bi + 1].to_u64()
+        let ic = idxs[bi + 2].to_u64()
+        if ia >= vcount || ib >= vcount || ic >= vcount { continue }
+        let oa = (first + ia) * 8
+        let ob = (first + ib) * 8
+        let oc = (first + ic) * 8
+        let a = m.point(v3(verts[oa], verts[oa + 1], verts[oa + 2]))
+        let b = m.point(v3(verts[ob], verts[ob + 1], verts[ob + 2]))
+        let c = m.point(v3(verts[oc], verts[oc + 1], verts[oc + 2]))
+        let t = vp_hit_tri(ro, rd, a, b, c, best)
+        if t < best { best = t }
+    }
+    best
+}
+
+/// Cast one ray at normalized viewport `(u, v)` and return the closest visible hit, if any.
+priv fn pick_scene3d(
+    mut idx: PickIndex, g: Geometry3D, s: Scene3D, u: f32, v: f32, vw: f32, vh: f32,
+) -> Option<PickHit> {
+    let p = s.params.view_of()
+    let cam = pick_cam_from_params(p) ?? return .None
+    pick_index_ensure(mut idx, g)
+    let ray = pick_cam_ray(cam, u, v, vw, vh)
+    let extra = if p[67] >= 1.0 && p[67] <= 12.0 { std.f32.floor(p[67]).to_u64() } else { 0u64 }
+    let rec_len = if extra > 0 { p.len / (extra + 1) } else { p.len }
+    if rec_len < CAM_WORDS + INST_WORDS { return .None }
+    let n_inst = (rec_len - CAM_WORDS) / INST_WORDS
+    let n_meshes = idx.boxes.len()
+    let bank_verts = g.vertices.view_of()
+    let idxs = g.indices.view_of()
+    let patch_ready = s.patch.state is .Ready
+    let patch_verts = s.patch.data.view_of()
+
+    let best_t = VP_INF
+    let best_di: u64 = 0
+    let best_mesh: u32 = 0u32
+    let best_box = Aabb3D {}
+    let found = false
+
+    for di in 0..n_inst {
+        let base = CAM_WORDS + di * INST_WORDS
+        if !vp_pickable(p[base + INST_KIND], p[base + VP_INST_VIS]) { continue }
+        let mf = p[base + INST_MESH]
+        if !(mf >= 0.0) || !std.f32.is_finite(mf) { continue }
+        let mid = std.f32.floor(mf + 0.5).to_u64()
+        if mid >= n_meshes { continue }
+        let m = Transform3D {
+            x: v3(p[base], p[base + 1], p[base + 2])
+            y: v3(p[base + 4], p[base + 5], p[base + 6])
+            z: v3(p[base + 8], p[base + 9], p[base + 10])
+            origin: v3(p[base + 12], p[base + 13], p[base + 14])
+        }
+        if !idx.boxes[mid].valid { continue }
+        let sk = mid * 4
+        let vcount = (g.spans[sk + 1] & SPAN_COUNT_MASK).to_u64()
+        let ioff = g.spans[sk + 2].to_u64()
+        let n_tris = g.spans[sk + 3].to_u64() / 3
+        let use_patch = patch_ready && s.patch.mesh.to_u64() == mid && patch_verts.len == vcount * 8
+        let local_box = if use_patch { vp_mesh_aabb(patch_verts, 0, vcount) } else { idx.boxes[mid] }
+        if !local_box.valid { continue }
+        let wbox = vp_world_aabb(local_box, m)
+        if !vp_hit_aabb(ray, wbox, best_t) { continue }
+
+        let inv = vp_invert3(m.x, m.y, m.z)
+        let hit_t = best_t
+        if inv.ok {
+            let lro = vp_apply_inv(inv, ray.origin.sub(m.origin))
+            let lrd = vp_apply_inv(inv, ray.dir)
+            hit_t = if use_patch {
+                vp_test_tris_local(patch_verts, 0, vcount, idxs, ioff, n_tris, lro, lrd, best_t)
+            } else {
+                vp_test_tris_local(bank_verts, g.spans[sk].to_u64(), vcount, idxs, ioff, n_tris, lro, lrd, best_t)
+            }
+        } else {
+            hit_t = if use_patch {
+                vp_test_tris_world(patch_verts, 0, vcount, idxs, ioff, n_tris, m, ray.origin, ray.dir, best_t)
+            } else {
+                vp_test_tris_world(bank_verts, g.spans[sk].to_u64(), vcount, idxs, ioff, n_tris, m, ray.origin, ray.dir, best_t)
+            }
+        }
+        if hit_t < best_t {
+            best_t = hit_t
+            best_di = di
+            best_mesh = mid.to_u32()
+            best_box = wbox
+            found = true
+        }
+    }
+    if !found { return .None }
+    let base = CAM_WORDS + best_di * INST_WORDS
+    let ior = p[base + INST_IOR]
+    let transmission = if p[base + INST_KIND] == DRAW_KIND_INSTANCE && std.f32.is_finite(ior)
+        && ior > 1.0 { p[base + INST_TRANSMISSION] } else {
+        0.0
+    }
+    .Some(PickHit {
+        draw_index: best_di
+        mesh_id: best_mesh
+        world_pos: ray.origin.add(ray.dir.mul(best_t))
+        distance: best_t
+        albedo: v3(p[base + INST_ALBEDO], p[base + INST_ALBEDO + 1], p[base + INST_ALBEDO + 2])
+        roughness: p[base + INST_ROUGHNESS]
+        metallic: p[base + INST_METALLIC]
+        transmission
+        ior
+        world_min: best_box.min
+        world_max: best_box.max
+        screen_u: ui.clamp01(u)
+        screen_v: ui.clamp01(v)
+    })
+}
+
+priv fn vp_make_grid(n: u64) -> Mesh3D {
+    let m = Mesh3D {}
+    let denom = (n - 1).to_f32()
+    for y in 0..n {
+        for x in 0..n {
+            let u = x.to_f32() / denom
+            let v = y.to_f32() / denom
+            m.vertex(v3(u - 0.5, v - 0.5, 0.0), v3(0.0, 0.0, 1.0), u, v)
+        }
+    }
+    for y in 0..(n - 1) {
+        for x in 0..(n - 1) {
+            let a = y * n + x
+            m.triangle(a, a + 1, a + n)
+            m.triangle(a + n, a + 1, a + n + 1)
+        }
+    }
+    m
+}
+
+test "bloodshot.viewer_pick: ray projection, closest hit, material summary, visibility and transforms" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 60.0, focus_distance: 5.0 }
+    s.begin(cam, Trace3D {})
+    // Instance 0: hidden in front (must be skipped).
+    let hidden = Material3D { albedo: v3(1.0, 0.0, 0.0), camera_visible: false }
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 3.0)), hidden)
+    // Instance 1: visible back.
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)), Material3D { roughness: 0.9 })
+    // Instance 2: visible front brass/glass panel, scaled & shifted.
+    let front = Material3D { albedo: v3(0.8, 0.6, 0.2), roughness: 0.32, metallic: 0.85, transmission: 0.15, ior: 1.52 }
+    s.instance(panel, Transform3D.at(v3(0.1, 0.0, 1.0)).scaled(2.0, 2.0, 1.0), front)
+    // Instance 3: invisible studio light right in front of camera.
+    s.studio_light(panel, v3(0.0, 0.0, 4.0), v3(2.0, 0.0, 0.0), v3(0.0, 2.0, 0.0), v3(10.0, 10.0, 10.0))
+
+    let .Some(pc) = pick_cam_from_params(s.params.view_of()) else { assert false; return }
+    let r = pick_cam_ray(pc, 0.25, 0.75, 1920.0, 1080.0)
+    let .Some(proj) = pick_cam_project(pc, r.origin.add(r.dir.mul(4.0)), 1920.0, 1080.0) else { assert false; return }
+    assert std.f32.abs(proj.x - 480.0) < 0.05 && std.f32.abs(proj.y - 810.0) < 0.05
+
+    let idx = pick_index_new()
+    let .Some(hit) = pick_scene3d(mut idx, g, s, 0.5, 0.5, 1280.0, 720.0) else { assert false; return }
+    assert hit.draw_index == 2 && hit.mesh_id == panel.index
+    assert std.f32.abs(hit.distance - 4.0) < 0.001
+    assert std.f32.abs(hit.world_pos.z - 1.0) < 0.001
+    assert std.f32.abs(hit.roughness - 0.32) < 0.001 && std.f32.abs(hit.metallic - 0.85) < 0.001
+    assert std.f32.abs(hit.transmission - 0.15) < 0.001 && std.f32.abs(hit.ior - 1.52) < 0.001
+    assert std.f32.abs(hit.albedo.x - 0.8) < 0.001
+
+    // Miss off to the far corner.
+    assert pick_scene3d(mut idx, g, s, 0.01, 0.01, 1280.0, 720.0).is_none()
+}
+
+test "bloodshot.viewer_pick: 10k-tri grid pick with cached AABB completes quickly" {
+    let g = Geometry3D {}
+    let grid = g.add(vp_make_grid(72)) // 10,082 triangles
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 50.0, focus_distance: 4.0 }, Trace3D {})
+    s.instance(grid, Transform3D.at(v3(0.0, 0.0, 0.0)), Material3D { roughness: 0.4 })
+    for k in 0..12 {
+        s.instance(grid, Transform3D.at(v3((k.to_f32() + 3.0) * 5.0, 0.0, 0.0)), Material3D {})
+    }
+    let idx = pick_index_new()
+    pick_index_ensure(mut idx, g)
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let hit = pick_scene3d(mut idx, g, s, 0.5, 0.5, 1280.0, 720.0)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert hit is .Some(h) && h.draw_index == 0 && std.f32.abs(h.distance - 4.0) < 0.002
+        assert elapsed_ms < 200u64
+    }
+}
+
+test "bloodshot.viewer_pick: transmission is gated on ordinary instances with ior > 1.0" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 50.0, focus_distance: 4.0 }
+    let idx = pick_index_new()
+    let s = Scene3D {}
+    // Default opaque Material3D has transmission == 1.0 and ior == 0.0.
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D {}, Material3D {})
+    let .Some(h_opaque) = pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0) else { assert false; return }
+    assert h_opaque.transmission == 0.0
+    // Boundary ior == 1.0 stays gated off.
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D {}, Material3D { ior: 1.0, transmission: 0.9 })
+    let .Some(h_one) = pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0) else { assert false; return }
+    assert h_one.transmission == 0.0
+    // Non-instance kind (optical_shell) with ior > 1.0 returns 0.0.
+    s.begin(cam, Trace3D {})
+    s.optical_shell(panel, Transform3D {}, Material3D { ior: 1.5, transmission: 0.9 }, 0.02)
+    let .Some(h_shell) = pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0) else { assert false; return }
+    assert h_shell.transmission == 0.0
+    // Ordinary instance with ior > 1.0 reports its transmission.
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D {}, Material3D { ior: 1.5, transmission: 0.4 })
+    let .Some(h_glass) = pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0) else { assert false; return }
+    assert std.f32.abs(h_glass.transmission - 0.4) < 0.001
+}
+
+test "bloodshot.viewer_pick: rejects NaN camera delta, validates idx.boxes on use_patch, and reads patch_verts when singular" {
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 50.0, focus_distance: 4.0 }
+    let s_nan = Scene3D {}
+    s_nan.begin(cam, Trace3D {})
+    s_nan.params[4] = std.f32.NAN
+    assert pick_cam_from_params(s_nan.params.view_of()).is_none()
+    s_nan.params[4] = 0.0
+    s_nan.params[0] = std.f32.NAN
+    assert pick_cam_from_params(s_nan.params.view_of()).is_none()
+    s_nan.params[0] = 0.0
+    s_nan.params[5] = std.f32.INFINITY
+    assert pick_cam_from_params(s_nan.params.view_of()).is_none()
+    // Non-finite roll does not poison the camera basis.
+    s_nan.params[5] = 0.0
+    s_nan.params[68] = std.f32.NAN
+    let .Some(pc_roll) = pick_cam_from_params(s_nan.params.view_of()) else { assert false; return }
+    assert std.f32.is_finite(pc_roll.right.x) && std.f32.is_finite(pc_roll.up.y)
+    // vp_pickable rejects NaN and non-pickable kinds.
+    assert !vp_pickable(std.f32.NAN, 1.0) && !vp_pickable(DRAW_KIND_PLUME, 1.0)
+    assert vp_pickable(DRAW_KIND_INSTANCE, 1.0) && vp_pickable(DRAW_KIND_OPTICAL_SHELL, 1.0) && !vp_pickable(DRAW_KIND_SILK, 1.0)
+    assert !vp_pickable(DRAW_KIND_BOUNCE_CARD, 1.0)
+
+    // Patched panel with singular transform (!inv.ok) must read patch_verts, not bank_verts.
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let vcount = (g.spans[1] & SPAN_COUNT_MASK).to_u64()
+    let patched: Vec<f32> = g.vertices.clone()
+    // Move patched vertices far to the right (+50 x) so center ray misses, while bank sits at origin.
+    for i in 0..vcount { patched[i * 8] = patched[i * 8] + 50.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(1.0, 1.0, 0.0), Material3D {})
+    s.patch = PatchPose { data: move patched, mesh: panel.index, state: .Ready }
+    let idx = pick_index_new()
+    assert pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0).is_none()
+    // Shift patch back to center with z = 0; singular transform hits it.
+    for i in 0..vcount { s.patch.data[i * 8] = s.patch.data[i * 8] - 50.0 }
+    let .Some(hit) = pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0) else { assert false; return }
+    assert std.f32.abs(hit.distance - 4.0) < 0.002
+
+    // Invalid span (out-of-bounds indices or SPAN_GROOM) with use_patch == true must be skipped safely.
+    g.spans[2] = g.indices.len().to_u32() + 10u32
+    idx.spans_len = 0
+    assert pick_scene3d(mut idx, g, s, 0.5, 0.5, 640.0, 480.0).is_none()
+}

@@ -1,0 +1,540 @@
+/// Local and SSH worker transport (plus in-process mock backend for hermetic scheduler tests).
+namespace farm
+
+pub const NS_PER_SEC: u64 = 1_000_000_000
+
+pub struct RealTransportConfig {
+    pub run_id: str
+    pub binary: str
+    pub safe_bin_name: str
+    pub binary_arches: Option<Vec<str>>
+    pub assets: Vec<AssetEntry>
+    pub out_dir: str
+    pub extra_args: Vec<str>
+    pub default_remote: str
+    pub default_ssh_key: Option<str>
+    pub connect_timeout: u64
+    pub strict_host_key: str
+    pub timeout_s: u64
+    pub stage_timeout_s: u64
+    pub min_disk_gib: f64
+    pub home_dir: Option<str>
+    pub temp_dir: str
+    pub base_env: Vec<str>
+    pub ssh_program: str = "ssh"
+    pub ssh_control_dir: Option<str> = .None
+    pub use_cas: bool = true
+    pub remote_cache: str = DEFAULT_REMOTE_CAS
+    pub cas_max_gb: u64 = DEFAULT_CAS_MAX_GB
+    pub exec_prefix: Vec<str> = []
+    pub mode: RenderMode = .Stills
+    pub output_format: OutputFormat = .Png
+}
+
+pub struct RealTransportState {
+    pub bundle_dir: Option<str> = .None
+    pub bundle_path: Option<str> = .None
+    pub bundle_building: bool = false
+    pub cas_manifest: Option<Vec<CasEntry>> = .None
+    pub cas_building: bool = false
+    pub local_dirs: Map<str, str> = Map.new()
+}
+
+pub struct MockTransportState {
+    pub out_dir: str
+    pub delays_ms: Map<str, u64> = Map.new()
+    pub fail_batch_calls: Map<str, u64> = Map.new()
+    pub fail_setup: Set<str> = Set.new()
+    pub always_fail: bool = false
+    pub macos_versions: Map<str, str> = Map.new()
+    pub staged: Vec<str> = []
+    pub cleaned: Vec<str> = []
+    pub preflighted: Vec<str> = []
+    pub rendered_by: Map<str, Vec<u64>> = Map.new()
+    pub calls_by_batch: Map<u64, Vec<str>> = Map.new()
+    pub envs_seen: Map<str, Map<str, str>> = Map.new()
+}
+
+pub enum TransportBackend {
+    Real { cfg: RealTransportConfig }
+    Mock
+}
+
+priv fn clone_cas_vec(xs: [CasEntry]) -> Vec<CasEntry> {
+    let out: Vec<CasEntry> = Vec.with_capacity(xs.len)
+    for i in 0..xs.len { out.push(cas_entry_clone(xs[i])) }
+    out
+}
+
+priv fn ensure_cas_manifest(
+    cfg: RealTransportConfig,
+    state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+) -> Vec<CasEntry> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    loop {
+        let (existing, claimed) = std.sync.Shared.with_mutex(state, |mut st| -> (Option<Vec<CasEntry>>, bool) {
+            if st.cas_manifest is .Some(m) { return (.Some(clone_cas_vec(m.view_of())), false) }
+            if st.cas_building { return (.None, false) }
+            st.cas_building = true
+            (.None, true)
+        })
+        if existing is .Some(m) { return m }
+        if claimed { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let built: Result<Vec<CasEntry>, Error> = try {
+        .Ok(build_cas_manifest(cfg.binary, cfg.safe_bin_name, cfg.assets.view_of())?)
+    } catch {
+        p => .Err(p),
+    }
+    match move built {
+        .Ok(entries) => {
+            let cached = clone_cas_vec(entries.view_of())
+            std.sync.Shared.with_mutex(state, |mut st| -> () {
+                st.cas_manifest = .Some(move cached)
+                st.cas_building = false
+            })
+            entries
+        },
+        .Err(p) => {
+            std.sync.Shared.with_mutex(state, |mut st| -> () {
+                st.cas_building = false
+            })
+            fail p
+        },
+    }
+}
+
+priv fn ensure_bundle(
+    cfg: RealTransportConfig,
+    state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let (existing, claimed) = std.sync.Shared.with_mutex(state, |mut st| -> (Option<str>, bool) {
+            if st.bundle_path is .Some(p) { return (.Some(p.clone()), false) }
+            if st.bundle_building { return (.None, false) }
+            st.bundle_building = true
+            (.None, true)
+        })
+        if existing is .Some(p) { return p }
+        if claimed { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let built: Result<(str, str), Error> = try {
+        let bdir = mkdtemp_in(cfg.temp_dir, "bloodshot-farm-bundle-")?
+        let bundle = std.path.join(bdir, "stage.tar.gz")
+        let cres: Result<(), Error> = try {
+            create_stage_tarball(bundle, cfg.binary, cfg.safe_bin_name, cfg.assets.view_of())?
+            .Ok(())
+        } catch {
+            p => .Err(p),
+        }
+        match cres {
+            .Ok(_) => .Ok((bdir, bundle)),
+            .Err(p) => {
+                remove_tree_quiet(bdir)
+                .Err(p)
+            },
+        }
+    } catch {
+        p => .Err(p),
+    }
+    match move built {
+        .Ok((bdir, bundle)) => {
+            std.sync.Shared.with_mutex(state, |mut st| -> () {
+                st.bundle_dir = .Some(bdir.clone())
+                st.bundle_path = .Some(bundle.clone())
+                st.bundle_building = false
+            })
+            bundle
+        },
+        .Err(p) => {
+            std.sync.Shared.with_mutex(state, |mut st| -> () {
+                st.bundle_building = false
+            })
+            fail p
+        },
+    }
+}
+
+pub fn real_close(state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>) needs { std.sys.Fs } {
+    let bdir = std.sync.Shared.with_mutex(state, |mut st| -> Option<str> {
+        let d = st.bundle_dir.clone()
+        st.bundle_dir = .None
+        st.bundle_path = .None
+        d
+    })
+    if bdir is .Some(d) { remove_tree_quiet(d) }
+}
+
+priv fn run_probe_local(temp_dir: str) -> (str, str, str, f64)
+    needs { std.sys.Process } fails { Error }
+{
+    let script =
+        "uname -s && uname -m && (sw_vers -productVersion 2>/dev/null || uname -r) && df -kP ${shlex_quote(temp_dir)} | awk 'NR==2 {print $$4}'"
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script]
+    cmd.timeout_ns = 30 * NS_PER_SEC
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        fail err("local preflight failed (rc=$rc): ${out.stderr.trim()}")
+    }
+    let lines = out.stdout.lines()
+    if lines.len() < 4 {
+        fail err("unexpected local preflight output: '${out.stdout}'")
+    }
+    let os_name = lines[0].trim()
+    let arch = lines[1].trim()
+    let ver = lines[2].trim()
+    let kib_s = lines[3].trim()
+    let kib = std.num.parse_i64(kib_s) ?? fail err("could not parse local free disk space: '$kib_s'")
+    let free_gib = kib.to_f64() / (1024.0 * 1024.0)
+    (os_name, arch, if ver.is_empty() { os_name.clone() } else { ver }, free_gib)
+}
+
+pub fn real_preflight(cfg: RealTransportConfig, worker: WorkerSpec) -> PreflightReport
+    needs { std.sys.Process } fails { Error }
+{
+    if worker.is_local {
+        let (os_name, arch, mac_ver, free_gib) = run_probe_local(cfg.temp_dir)?
+        if free_gib < cfg.min_disk_gib {
+            fail err("insufficient local disk space: ${fmt_fixed(free_gib, 2)} GiB free < ${fmt_fixed(cfg.min_disk_gib, 2)} GiB")
+        }
+        if os_name == "Darwin" {
+            if cfg.binary_arches is .Some(arches) {
+                if !str_in(arch, arches.view_of()) {
+                    fail err("local binary arch mismatch: host is '$arch', binary supports [${std.text.join(arches, ", ")}]")
+                }
+            }
+        }
+        return PreflightReport {
+            os_name,
+            arch,
+            macos_version: mac_ver,
+            free_disk_gib: round_n(free_gib, 2),
+        }
+    }
+
+    let remote_root = validate_remote_root(worker_remote_root(cfg, worker))?
+    let pd = posix_dirname(remote_root)
+    let probe_dir = if pd.is_empty() { "/tmp" } else { pd }
+    let rcmd =
+        "uname -s && uname -m && (sw_vers -productVersion 2>/dev/null || echo '') && d=${shlex_quote(probe_dir)}; while [ ! -d \"$$d\" ] && [ \"$$d\" != \"/\" ]; do d=$$(dirname \"$$d\"); done; df -kP \"$$d\" | awk 'NR==2 {print $$4}'"
+    let to = if cfg.connect_timeout + 20 > 30 { cfg.connect_timeout + 20 } else { 30 }
+    let cmd = make_ssh_command(cfg, worker, rcmd, to)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind == std.sys.IoKind.TimedOut { fail err("SSH preflight timed out") }
+            fail err("SSH preflight failed ($p): $kind")
+        },
+    }
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        fail err("SSH preflight failed (rc=$rc): ${out.stderr.trim()}")
+    }
+    parse_preflight_output(out.stdout, cfg.min_disk_gib, cfg.binary_arches)?
+}
+
+/// Phase A: stage binary and assets (CAS delta sync by default; never wrapped by `--exec-prefix`).
+pub fn real_stage(
+    cfg: RealTransportConfig,
+    state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    worker: WorkerSpec,
+) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    if worker.is_local {
+        let stage_dir = mkdtemp_in(cfg.temp_dir, "bloodshot-farm-local-")?
+        std.sync.Shared.with_mutex(state, |mut st| -> () {
+            let _ = st.local_dirs.insert(worker.name.clone(), stage_dir.clone())
+        })
+        mkdir_all(std.path.join(stage_dir, "bin"))?
+        mkdir_all(std.path.join(stage_dir, "work/assets"))?
+        mkdir_all(std.path.join(stage_dir, "work/target"))?
+        mkdir_all(std.path.join(stage_dir, "out"))?
+        let dst_bin = std.path.join(stage_dir, "bin/${cfg.safe_bin_name}")
+        try { let _ = std.sys.Fs.copy_file(cfg.binary, dst_bin)? } catch { e => fail io_err(e) }
+        chmod_file(dst_bin, 0o755u32)?
+        for i in 0..cfg.assets.len() {
+            let a = cfg.assets[i]
+            let dst = std.path.join(stage_dir, "work/${a.rel}")
+            let parent = std.path.parent(dst) ?? ""
+            if !parent.is_empty() { mkdir_all(parent)? }
+            let linked = try {
+                std.sys.Fs.symlink(a.path, dst)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !linked {
+                try { let _ = std.sys.Fs.copy_file(a.path, dst)? } catch { e => fail io_err(e) }
+            }
+        }
+        return StageResult { stage_s: (std.sys.Clock.now() - t0).to_f64() / 1.0e9 }
+    }
+
+    let remote_root = validate_remote_root(worker_remote_root(cfg, worker))?
+    if cfg.use_cas {
+        let entries = ensure_cas_manifest(cfg, state)?
+        let cas = cas_stage_remote(cfg, worker, remote_root, entries.view_of())?
+        return StageResult { stage_s: (std.sys.Clock.now() - t0).to_f64() / 1.0e9, cas }
+    }
+
+    let bundle = ensure_bundle(cfg, state)?
+    let remote_bin = "$remote_root/bin/${cfg.safe_bin_name}"
+    let q_root = shlex_quote(remote_root)
+    let rcmd =
+        "if [ -L $q_root ]; then echo 'remote root is a symlink' >&2; exit 2; fi && mkdir -p $q_root/bin $q_root/work/assets $q_root/work/target $q_root/out && COPYFILE_DISABLE=1 tar -xzf - -C $q_root && chmod +x ${shlex_quote(remote_bin)}"
+    let _ = run_ssh_with_stdin_file(cfg, worker, rcmd, bundle, cfg.stage_timeout_s, "staging")?
+    StageResult { stage_s: (std.sys.Clock.now() - t0).to_f64() / 1.0e9 }
+}
+
+priv fn real_run_batch_local(
+    cfg: RealTransportConfig,
+    state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    worker: WorkerSpec,
+    batch: Batch,
+    env: Map<str, str>,
+) -> BatchTiming needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let stage_opt = std.sync.Shared.with_mutex(state, |mut st| -> Option<str> {
+        st.local_dirs.lookup(worker.name)
+    })
+    let .Some(stage_dir) = stage_opt else {
+        fail err("local worker '${worker.name}' is not staged")
+    }
+    let local_bin = std.path.join(stage_dir, "bin/${cfg.safe_bin_name}")
+    let local_work = std.path.join(stage_dir, "work")
+    let batch_out = std.path.join(stage_dir, "out/b${batch.batch_id}-a${batch.attempts}")
+    mkdir_all(batch_out)?
+    defer remove_tree_quiet(batch_out)
+
+    let argv = build_binary_argv(local_bin, batch_out, batch.frames.view_of(), cfg.extra_args.view_of(), cfg.mode)
+    let bin_args: Vec<str> = Vec.with_capacity(argv.len() - 1)
+    for i in 1..argv.len() { bin_args.push(argv[i].clone()) }
+    let (prog, final_args) = apply_exec_prefix(cfg.exec_prefix.view_of(), argv[0], bin_args.view_of())
+    let cmd = std.sys.command(prog)
+    cmd.args = final_args
+    cmd.cwd = local_work
+    cmd.env = .Some(merge_env_vec(cfg.base_env.view_of(), env))
+    cmd.timeout_ns = cfg.timeout_s * NS_PER_SEC
+
+    // Phase B: render (wrapped by optional `--exec-prefix`).
+    let t0 = std.sys.Clock.now()
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind == std.sys.IoKind.TimedOut {
+                fail err("batch timed out after ${cfg.timeout_s}s")
+            }
+            fail err("binary launch failed ($p): $kind")
+        },
+    }
+    let render_s = (std.sys.Clock.now() - t0).to_f64() / 1.0e9
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        let raw_detail = if !out.stderr.is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail err("binary exited with code $rc: ${tail_bytes(raw_detail, 1000)}")
+    }
+
+    // Phase C: verify and collect outputs (outside `--exec-prefix`).
+    let tx = std.sys.Clock.now()
+    if cfg.mode is .Pick { out_name, .. } {
+        let dest = std.path.join(cfg.out_dir, out_name)
+        write_output_atomic(out.stdout, dest, .Raw, cfg.run_id)?
+    } else {
+        let expected = expected_batch_outputs(batch.frames.view_of(), cfg.out_dir, cfg.mode, cfg.output_format)
+        for i in 0..expected.len() {
+            let eo = expected[i]
+            let src = std.path.join(batch_out, eo.remote_name)
+            if lstat_opt(src).is_none() {
+                fail err("binary did not write expected output ${eo.remote_name}")
+            }
+            copy_output_atomic(src, eo.dest_path, eo.kind, cfg.run_id)?
+        }
+    }
+    let transfer_s = (std.sys.Clock.now() - tx).to_f64() / 1.0e9
+    BatchTiming { render_s, transfer_s }
+}
+
+priv fn real_run_batch_remote(
+    cfg: RealTransportConfig,
+    worker: WorkerSpec,
+    batch: Batch,
+    env: Map<str, str>,
+) -> BatchTiming needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let remote_root = validate_remote_root(worker_remote_root(cfg, worker))?
+    let remote_batch_out = "$remote_root/out/b${batch.batch_id}-a${batch.attempts}"
+    let rcmd = build_remote_render_command(
+        remote_root,
+        cfg.safe_bin_name,
+        batch.batch_id,
+        batch.frames.view_of(),
+        cfg.extra_args.view_of(),
+        env,
+        batch.attempts,
+        cfg.mode,
+    )?
+    // Phase B: remote render (the ONLY phase wrapped by `--exec-prefix`).
+    let t0 = std.sys.Clock.now()
+    let cmd = make_ssh_render_command(cfg, worker, rcmd, cfg.timeout_s)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind == std.sys.IoKind.TimedOut {
+                fail err("remote batch timed out after ${cfg.timeout_s}s")
+            }
+            fail err("remote batch failed ($p): $kind")
+        },
+    }
+    let render_s = (std.sys.Clock.now() - t0).to_f64() / 1.0e9
+    let rc = exit_code_i64(out.status)
+    if rc != 0 {
+        let raw_detail = if !out.stderr.is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail err("remote binary failed (rc=$rc): ${tail_bytes(raw_detail, 1000)}")
+    }
+
+    // Phase C: fetch and strictly verify outputs (outside `--exec-prefix`).
+    let tx = std.sys.Clock.now()
+    if cfg.mode is .Pick { out_name, .. } {
+        let dest = std.path.join(cfg.out_dir, out_name)
+        write_output_atomic(out.stdout, dest, .Raw, cfg.run_id)?
+    } else {
+        let expected = expected_batch_outputs(batch.frames.view_of(), cfg.out_dir, cfg.mode, cfg.output_format)
+        let qnames: Vec<str> = Vec.with_capacity(expected.len())
+        for i in 0..expected.len() { qnames.push(shlex_quote(expected[i].remote_name)) }
+        let fetch_cmd = "cd ${shlex_quote(remote_batch_out)} && COPYFILE_DISABLE=1 tar -cf - ${std.text.join(qnames, " ")}"
+        let tmp_tar = mkstemp_path(cfg.temp_dir, "bloodshot-farm-dl-", ".tar")?
+        let dl_res: Result<(), Error> = try {
+            let dl_cmd = make_ssh_command(cfg, worker, fetch_cmd, cfg.stage_timeout_s)
+            dl_cmd.stdout = .File { path: tmp_tar.clone(), append: false }
+            dl_cmd.stderr = .Capture
+            let dl = try { std.sys.Process.run_status(dl_cmd)? } catch {
+                std.sys.IoError { kind, path: p } => {
+                    if kind == std.sys.IoKind.TimedOut {
+                        fail err("output download timed out after ${cfg.stage_timeout_s}s")
+                    }
+                    fail err("output download failed ($p): $kind")
+                },
+            }
+            let drc = exit_code_i64(dl.status)
+            if drc != 0 {
+                fail err("output download failed (rc=$drc): ${tail_bytes(dl.stderr.trim(), 1000)}")
+            }
+            extract_verified_batch_tar(tmp_tar, expected.view_of(), cfg.run_id)?
+            .Ok(())
+        } catch {
+            p => .Err(p),
+        }
+        remove_quiet(tmp_tar)
+        match dl_res {
+            .Ok(_) => (),
+            .Err(p) => fail p,
+        }
+    }
+    let transfer_s = (std.sys.Clock.now() - tx).to_f64() / 1.0e9
+
+    // Free remote batch output directory so long multi-batch runs stay bounded on disk.
+    let rm_cmd = make_ssh_command(cfg, worker, "rm -rf -- ${shlex_quote(remote_batch_out)}", 30)
+    let _ = std.sys.Process.run_status(rm_cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+    BatchTiming { render_s, transfer_s }
+}
+
+pub fn real_run_batch(
+    cfg: RealTransportConfig,
+    state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    worker: WorkerSpec,
+    batch: Batch,
+    env: Map<str, str>,
+) -> BatchTiming needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    if worker.is_local {
+        return real_run_batch_local(cfg, state, worker, batch, env)?
+    }
+    real_run_batch_remote(cfg, worker, batch, env)?
+}
+
+pub fn real_cleanup(
+    cfg: RealTransportConfig,
+    state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    worker: WorkerSpec,
+) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if worker.is_local {
+        let dir_opt = std.sync.Shared.with_mutex(state, |mut st| -> Option<str> {
+            st.local_dirs.remove(worker.name)
+        })
+        if dir_opt is .Some(d) { remove_tree_quiet(d) }
+        return
+    }
+    let rcmd = build_remote_cleanup_command(worker_remote_root(cfg, worker))?
+    let cmd = make_ssh_command(cfg, worker, rcmd, 60)
+    let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+// --- Mock transport helpers (used by hermetic scheduler/failover tests) ---
+
+pub fn mock_preflight(
+    state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+    worker: WorkerSpec,
+) -> PreflightReport fails { Error } {
+    let (should_fail, ver) = std.sync.Shared.with_mutex(state, |mut st| -> (bool, str) {
+        st.preflighted.push(worker.name.clone())
+        let sf = st.fail_setup.contains(worker.name)
+        let v = st.macos_versions.lookup(worker.name) ?? "15.3.0"
+        (sf, v)
+    })
+    if should_fail { fail err("unreachable in test") }
+    PreflightReport { os_name: "Darwin", arch: "arm64", macos_version: ver, free_disk_gib: 250.0 }
+}
+
+pub fn mock_stage(
+    state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+    worker: WorkerSpec,
+) -> StageResult {
+    std.sync.Shared.with_mutex(state, |mut st| -> () {
+        st.staged.push(worker.name.clone())
+    })
+    StageResult { stage_s: 0.001 }
+}
+
+pub fn mock_run_batch(
+    state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+    worker: WorkerSpec,
+    batch: Batch,
+    env: Map<str, str>,
+) -> BatchTiming needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let (delay_ms, out_dir) = std.sync.Shared.with_mutex(state, |mut st| -> (u64, str) {
+        let d = st.delays_ms.lookup(worker.name) ?? 0u64
+        (d, st.out_dir.clone())
+    })
+    if delay_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    }
+    let failed = std.sync.Shared.with_mutex(state, |mut st| -> bool {
+        let prev_calls = st.calls_by_batch.lookup(batch.batch_id) ?? []
+        prev_calls.push(worker.name.clone())
+        let _ = st.calls_by_batch.insert(batch.batch_id, move prev_calls)
+        let _ = st.envs_seen.insert(worker.name.clone(), env_clone(env))
+        let rem = st.fail_batch_calls.lookup(worker.name) ?? 0u64
+        if st.always_fail || rem > 0 {
+            if rem > 0 { let _ = st.fail_batch_calls.insert(worker.name.clone(), rem - 1) }
+            return true
+        }
+        let prev_r = st.rendered_by.lookup(worker.name) ?? []
+        for i in 0..batch.frames.len() { prev_r.push(batch.frames[i]) }
+        let _ = st.rendered_by.insert(worker.name.clone(), move prev_r)
+        false
+    })
+    if failed { fail err("simulated failure on ${worker.name}") }
+    let png = sample_png_bytes()
+    for i in 0..batch.frames.len() {
+        let dest = std.path.join(out_dir, frame_output_name(batch.frames[i]))
+        try { std.sys.Fs.write(dest, png)? } catch { e => fail io_err(e) }
+    }
+    let delay_s = delay_ms.to_f64() / 1000.0
+    BatchTiming { render_s: if delay_s > 0.001 { delay_s } else { 0.001 }, transfer_s: 0.001 }
+}
+
+pub fn mock_cleanup(
+    state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+    worker: WorkerSpec,
+) {
+    std.sync.Shared.with_mutex(state, |mut st| -> () {
+        st.cleaned.push(worker.name.clone())
+    })
+}

@@ -1,0 +1,126 @@
+/// Opt-in planar tracking. Each proposal is fitted directly to the immutable
+/// first frame, even while locked. A rejected proposal clears the confirmation
+/// chain: there is no unverified KLT fallback, backfill or template refresh.
+namespace bloodshot
+
+pub struct TrackRecovery {
+    priv storage: Vec<u8>
+    priv roi: TrackRegion
+    priv origin: TrackPoint
+    priv initial: u64
+    priv scale: f64
+    priv previous: Option<TrackTransform>
+}
+
+pub fn TrackRecovery.new(first: GrayImage, roi: TrackRegion) -> (TrackRecovery, AnchorSample) needs { Host } {
+    let bytes = Host.recovery_bytes()
+    let storage: Vec<u8> = Vec.filled(bytes, 0u8)
+    let state = std.buf.slice_u8_mut(mut storage.items, 0, bytes)
+    // At most 256 x 256 box means. Scale the robust-fit tolerances with this pitch.
+    let pitch = std.num.max<u64>(2, (std.num.max(first.width, first.height) + 255) / 256)
+    let initial = Host.recovery_init(
+        mut state, first.pixels.view_of(), first.width, first.height, roi.x, roi.y, roi.w, roi.h, pitch,
+    )
+    let origin = TrackPoint {
+        x: roi.x.to_f64() + roi.w.to_f64() * 0.5
+        y: roi.y.to_f64() + roi.h.to_f64() * 0.5
+    }
+    let seed = if initial == 0 {
+        anchor_lost(.NoFeatures, 0, 0)
+    } else {
+        AnchorSample {
+            state: .Tracked { transform: TrackTransform {}, center: origin, rms_px: 0.0 }
+            matches: initial, inliers: initial, confidence: 1.0
+        }
+    }
+    let tracker = TrackRecovery {
+        storage: move storage, roi, origin, initial, scale: pitch.to_f64() / 8.0
+        previous: if initial == 0 { .None } else { .Some(TrackTransform {}) }
+    }
+    (move tracker, seed)
+}
+
+priv fn recovery_matrix(t: TrackTransform) -> [f64; 8] {
+    [t.a, t.b, t.tx, t.c, t.d, t.ty, t.p, t.q]
+}
+
+/// Coarse similarity votes propose a search window, not a pose. Refine with the
+/// existing deterministic homography estimator, then verify the final inliers
+/// and the appearance of the entire key under that actual transform.
+@budget(max_heap_allocs: 0)
+priv fn recovery_fit(
+    mut state: [u8], gray: [u8], origin: TrackPoint, initial: u64, scale: f64,
+) -> AnchorSample needs { Host } {
+    let raw: [f64; 240] = [0.0; 240]
+    let zero = TrackPoint { x: 0.0, y: 0.0 }
+    let pairs: [TrackMatch; 60] = [TrackMatch { src: zero, dst: zero }; 60]
+    let model = TrackTransform {}
+    for level in 0..2 {
+        let h = recovery_matrix(model)
+        let n = Host.recovery_matches(mut state, gray, h[0..(level * 8)], mut raw)
+        if n < 14 || n > 60 { return anchor_lost(.TooFewPoints, n, 0) }
+        for j in 0..n {
+            pairs[j] = TrackMatch {
+                src: TrackPoint { x: raw[j * 4], y: raw[j * 4 + 1] }
+                dst: TrackPoint { x: raw[j * 4 + 2], y: raw[j * 4 + 3] }
+            }
+        }
+        let tol = (if level == 0 { 3.5 } else { 1.9 }) * scale
+        let estimate = try estimate_motion(pairs[0..n], .Homography, tol, 0x47524159)
+        let .Some(fit) = estimate.ok() else { return anchor_lost(.Degenerate, n, 0) }
+        model = fit.transform
+        if level == 1 {
+            let used: u64 = 0
+            for j in 0..n {
+                if fit.is_inlier(pairs[j]) {
+                    raw[used * 2] = pairs[j].src.x
+                    raw[used * 2 + 1] = pairs[j].src.y
+                    used += 1
+                }
+            }
+            if used < 14 || used * 3 < initial || used * 5 < n * 3 || fit.rms_px > 1.25 * scale
+                || Host.recovery_verify(mut state, gray, recovery_matrix(model), raw[0..(used * 2)]) == 0 {
+                return anchor_lost(.WeakConsensus, n, used)
+            }
+            let .Some(center) = model.project(origin) else { return anchor_lost(.Degenerate, n, used) }
+            return AnchorSample {
+                state: .Tracked { transform: model, center, rms_px: fit.rms_px }
+                matches: n, inliers: used, confidence: used.to_f64() / initial.to_f64()
+            }
+        }
+    }
+    anchor_lost(.TooFewPoints, 0, 0)
+}
+
+priv fn recovery_agrees(roi: TrackRegion, a: TrackTransform, b: TrackTransform) -> bool {
+    let limit = 0.16 * std.num.min(roi.w, roi.h).to_f64()
+    for i in 0..4 {
+        let p = TrackPoint {
+            x: (roi.x + (i % 2) * roi.w).to_f64() - 0.5
+            y: (roi.y + (i / 2) * roi.h).to_f64() - 0.5
+        }
+        let .Some(u) = a.project(p) else { return false }
+        let .Some(v) = b.project(p) else { return false }
+        let dx = u.x - v.x
+        let dy = u.y - v.y
+        if dx * dx + dy * dy > limit * limit { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TrackRecovery.advance(mut tr: TrackRecovery, gray: [u8]) -> AnchorSample needs { Host } {
+    if tr.initial == 0 { return anchor_lost(.NoFeatures, 0, 0) }
+    let size = tr.storage.len()
+    let state = std.buf.slice_u8_mut(mut tr.storage.items, 0, size)
+    let sample = recovery_fit(mut state, gray, tr.origin, tr.initial, tr.scale)
+    let previous = tr.previous
+    tr.previous = .None
+    if sample.state is .Tracked { transform: current, .. } {
+        tr.previous = .Some(current)
+        if previous is .Some(last) && recovery_agrees(tr.roi, last, current) { return sample }
+        // The first verified observation after loss or a jump is pending only.
+        return anchor_lost(.WeakConsensus, sample.matches, sample.inliers)
+    }
+    sample
+}

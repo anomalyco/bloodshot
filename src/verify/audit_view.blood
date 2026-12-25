@@ -1,0 +1,640 @@
+/// `AuditView`: one frame as it reaches the screen, for the per-frame visual audit
+/// (`visual.blood`).
+///
+/// Rebuilds the frame the way the runner composites it (`src/host/capture_post.blood`):
+/// - the base frame, then each visible pre-comp layer in declaration order, with oriented
+///   `LayerTransform` mapping (avoiding rotated AABB inflation and double-clip inflation);
+/// - `Surface` stamps, backdrop/beam luminance and `CinemaGrade` ambient key light behind type
+///   (`audit_luminance.blood`, which also holds the rig these tests share);
+/// - `MacroLens` 3D display-plane pose (`stage.lens`) for homography screen-bounds verification.
+namespace bloodshot
+
+/// A cover at least this opaque, painted above a run, hides it: the run is not judged.
+pub const AUDIT_OCCLUDE_ALPHA: f32 = 0.5
+/// A layer scaled below this in either axis leaves nothing on the frame to audit.
+pub const AUDIT_MIN_SCALE: f32 = 0.001
+/// Maximum backdrop stamps (`plate_ground`, `OpticalBeam`, `InkWater`) retained per audited frame.
+pub const AUDIT_MAX_BACKDROPS: u64 = 64
+
+/// One `Surface` stamp as the audit sees it.
+pub struct AuditSurface {
+    /// Axis-aligned screen bounds (its layer's transform applied).
+    pub rect: ui.Rect
+    /// Rest-pose rect inside its own segment (`seg`).
+    pub local_rect: ui.Rect
+    pub surface: bloodshot.gpu.Surface
+    /// The stamp's alpha times its layer's group opacity.
+    pub alpha: f32
+    /// 0 for the base frame, `k + 1` for pre-comp layer `k`.
+    pub seg: u32
+}
+
+/// One backdrop or light shader stamp contributing to background luminance (`InkWater`, `OpticalBeam`).
+@derive(Copy)
+pub struct AuditBackdrop {
+    pub local_rect: ui.Rect
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub alpha: f32
+    pub under: bool
+    pub additive: bool
+    pub seg: u32
+}
+
+/// One visible non-backdrop shader stamp (`CausticBar`, `CausticDrop`) checked under `MacroLens`.
+@derive(Copy)
+pub struct AuditShaderBox {
+    pub rect: ui.Rect
+    pub alpha: f32
+}
+
+pub struct AuditView {
+    /// The composited frame; filled only when `layered`.
+    pub fb: ui.engine.FrameBuffers
+    /// One pass's encode, before it is mapped into `fb`.
+    pub pass: ui.engine.FrameBuffers
+    /// The segment of each quad, run and image of `fb` (0 = base, `k + 1` = layer `k`), in paint order.
+    pub quad_seg: Vec<u32>
+    pub quad_local: Vec<ui.Rect>
+    pub quad_local_clip: Vec<ui.Rect>
+    priv tri_seg: Vec<u32>
+    priv tri_local: Vec<ui.engine.TriInst>
+    priv tri_local_clip: Vec<ui.Rect>
+    pub run_seg: Vec<u32>
+    pub run_scale: Vec<f32>
+    pub run_local: Vec<ui.Rect>
+    pub run_local_clip: Vec<ui.Rect>
+    pub run_keys: Vec<u64>
+    pub image_seg: Vec<u32>
+    pub image_local: Vec<ui.Rect>
+    pub seg_xform: Vec<bloodshot.gpu.LayerTransform>
+    pub surfaces: Vec<AuditSurface>
+    pub backdrops: Vec<AuditBackdrop>
+    pub shader_boxes: Vec<AuditShaderBox>
+    pub pack_scratch: Vec<f32>
+    /// Segments in paint order: 1 + the frame's layers.
+    pub segs: u64
+    /// True when the frame has pre-comp layers and `fb` is the frame to audit.
+    pub layered: bool
+    /// Logical viewport dimensions and post-pass camera/grade state.
+    pub vw: f32
+    pub vh: f32
+    pub lens: LensPose
+    pub cinema: bloodshot.gpu.CinemaGrade
+    /// Where the frame's declared bleed reaches the screen (`Stage.bleed_rects_into`, capped at `BLEED_MAX`).
+    pub bleed_rects: Vec<ui.Rect>
+}
+
+pub fn AuditView.new() -> AuditView {
+    AuditView {
+        fb: bloodshot.gpu.frame_buffers()
+        pass: bloodshot.gpu.frame_buffers()
+        quad_seg: Vec.with_capacity(bloodshot.gpu.GPU_MAX_QUADS)
+        quad_local: Vec.with_capacity(bloodshot.gpu.GPU_MAX_QUADS)
+        quad_local_clip: Vec.with_capacity(bloodshot.gpu.GPU_MAX_QUADS)
+        tri_seg: Vec.with_capacity(bloodshot.gpu.GPU_MAX_TRIS)
+        tri_local: Vec.with_capacity(bloodshot.gpu.GPU_MAX_TRIS)
+        tri_local_clip: Vec.with_capacity(bloodshot.gpu.GPU_MAX_TRIS)
+        run_seg: Vec.with_capacity(1024)
+        run_scale: Vec.with_capacity(1024)
+        run_local: Vec.with_capacity(1024)
+        run_local_clip: Vec.with_capacity(1024)
+        run_keys: Vec.with_capacity(1024)
+        image_seg: Vec.with_capacity(256)
+        image_local: Vec.with_capacity(256)
+        seg_xform: Vec.with_capacity(1 + bloodshot.gpu.LAYER_MAX)
+        surfaces: Vec.with_capacity(bloodshot.gpu.SHADER_FRAME_CAP)
+        backdrops: Vec.with_capacity(AUDIT_MAX_BACKDROPS)
+        shader_boxes: Vec.with_capacity(bloodshot.gpu.SHADER_FRAME_CAP)
+        pack_scratch: Vec.with_capacity(64)
+        segs: 1
+        layered: false
+        vw: 960.0
+        vh: 540.0
+        lens: LensPose.identity()
+        cinema: bloodshot.gpu.CinemaGrade.none()
+        bleed_rects: Vec.with_capacity(BLEED_MAX)
+    }
+}
+
+/// True when `r` lies inside a rect of declared bleed (2 pt of slack for a border or an inset):
+/// ink the scene said would leave the frame.
+@budget(max_heap_allocs: 0)
+pub fn AuditView.in_bleed(av: AuditView, r: ui.Rect) -> bool {
+    for i in 0..av.bleed_rects.len() {
+        let b = av.bleed_rects[i]
+        if r.x >= b.x - 2.0 && r.y >= b.y - 2.0 && r.right() <= b.right() + 2.0 && r.bottom() <= b.bottom() + 2.0 { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AuditView.seg_of_quad(av: AuditView, i: u64) -> u32 { if i < av.quad_seg.len() { av.quad_seg[i] } else { 0u32 } }
+
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_tri_clip(clips: [ui.engine.ClipRect], t: ui.engine.TriInst) -> ui.Rect {
+    let ix = std.simd.u32x4.to_array(t.meta)[0]
+    if ix == ui.engine.NO_CLIP { return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    let u = ix.to_u64()
+    if u < clips.len { av_rect4(clips[u].rect) } else { ui.Rect.new(-1.0, -1.0, 0.0, 0.0) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AuditView.seg_of_run(av: AuditView, i: u64) -> u32 { if i < av.run_seg.len() { av.run_seg[i] } else { 0u32 } }
+
+@budget(max_heap_allocs: 0)
+pub fn AuditView.key_of_run(av: AuditView, i: u64) -> u64 { if i < av.run_keys.len() { av.run_keys[i] } else { 0u64 } }
+
+/// How far run `i`'s layer scales its advance (1 for a run in no layer).
+@budget(max_heap_allocs: 0)
+pub fn AuditView.scale_of_run(av: AuditView, i: u64) -> f32 { if i < av.run_scale.len() { av.run_scale[i] } else { 1.0 } }
+
+@budget(max_heap_allocs: 0)
+pub fn AuditView.segment_transform(av: AuditView, seg: u32) -> bloodshot.gpu.LayerTransform {
+    let i = seg.to_u64()
+    if i < av.seg_xform.len() { av.seg_xform[i] } else { bloodshot.gpu.LayerTransform.identity() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AuditView.run_is_rotated(av: AuditView, ri: u64) -> bool {
+    if !av.layered { return false }
+    let x = av.segment_transform(av.seg_of_run(ri))
+    x.oriented()
+}
+
+/// Inverse of `LayerTransform.map_point`, including the full basis after camera projection.
+@budget(max_heap_allocs: 0)
+pub fn unmap_layer_point(x: bloodshot.gpu.LayerTransform, sx: f32, sy: f32) -> (f32, f32) {
+    x.unmap_point(sx, sy, AUDIT_MIN_SCALE)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn av_rect4(v: simd<f32, 4>) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(v)
+    ui.Rect.new(a[0], a[1], a[2], a[3])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn av_is_zero_clip(r: ui.Rect) -> bool {
+    r.x == 0.0 && r.y == 0.0 && r.w == 0.0 && r.h == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn av_intersect(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x0 = std.num.max<f32>(a.x, b.x)
+    let y0 = std.num.max<f32>(a.y, b.y)
+    let x1 = std.num.min<f32>(a.right(), b.right())
+    let y1 = std.num.min<f32>(a.bottom(), b.bottom())
+    ui.Rect.new(x0, y0, ui.nonneg_f32(x1 - x0), ui.nonneg_f32(y1 - y0))
+}
+
+/// True when a layer at `x` leaves something on the frame to audit.
+@budget(max_heap_allocs: 0)
+priv fn layer_audited(x: bloodshot.gpu.LayerTransform) -> bool {
+    if !x.visible() { return false }
+    if x.affine_basis() is .Some(m) { return m.min_scale() >= AUDIT_MIN_SCALE }
+    x.sx.abs() >= AUDIT_MIN_SCALE && x.sy.abs() >= AUDIT_MIN_SCALE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layer_rect4(x: bloodshot.gpu.LayerTransform, v: simd<f32, 4>) -> simd<f32, 4> {
+    let r = x.map_rect(av_rect4(v))
+    std.simd.f32x4.from_array([r.x, r.y, r.w, r.h])
+}
+
+/// Maps `clip_v` for rest-pose box `box_r` through `x`: intersects `box_r ∩ clip_r` in local rest
+/// space BEFORE rotating so two rotated AABBs never over-inflate their intersection.
+@budget(max_heap_allocs: 0)
+priv fn layer_clipped_for(x: bloodshot.gpu.LayerTransform, box_r: ui.Rect, clip_v: simd<f32, 4>) -> simd<f32, 4> {
+    let c = av_rect4(clip_v)
+    if av_is_zero_clip(c) { return clip_v }
+    if !x.oriented() { return layer_rect4(x, clip_v) }
+    let vis = av_intersect(box_r, c)
+    if !(vis.w > 0.0 && vis.h > 0.0) {
+        let m = x.map_rect(box_r)
+        return std.simd.f32x4.from_array([m.right() + 8.0, m.y, 0.25, 0.25])
+    }
+    let mv = x.map_rect(vis)
+    std.simd.f32x4.from_array([mv.x, mv.y, mv.w, mv.h])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fade4(v: simd<f16, 4>, k: f32) -> simd<f16, 4> {
+    let a = std.simd.f16x4.to_array(v)
+    std.simd.f16x4.from_array([
+        (a[0].to_f32() * k).to_f16(), (a[1].to_f32() * k).to_f16(), (a[2].to_f32() * k).to_f16(),
+        (a[3].to_f32() * k).to_f16(),
+    ])
+}
+
+/// Collects slab node `ui.Id.bits` keys in exact `encode_gpu` run emission order for `pass`.
+@budget(max_heap_allocs: 0)
+priv fn append_pass_run_keys(
+    slab: ui.engine.Frame<PreviewMsg>, pass: bloodshot.gpu.LayerPass, layers: [bloodshot.gpu.LayerInst],
+    expected: u64, mut out: Vec<u64>,
+) {
+    let start_len = out.len()
+    let n = slab.v.decl.len()
+    for i in 0..slab.shown.id.len() {
+        if out.len() - start_len >= expected { break }
+        if !pass.draws_node(layers, i) { continue }
+        let k = slab.shown.kind[i]
+        if i < n && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button) && slab.v.decl.text_len[i] > 0u32 {
+            out.push(slab.shown.id[i].bits)
+        }
+    }
+    while out.len() - start_len < expected {
+        out.push(0u64)
+    }
+}
+
+/// Appends the pass in `av.pass` to `av.fb` as segment `seg`, through `x` (identity for the base).
+priv fn AuditView.append(mut av: AuditView, x: bloodshot.gpu.LayerTransform, seg: u32) {
+    let rest = seg == 0u32
+    let op = ui.clamp01(x.opacity)
+    for i in 0..av.pass.quads.len() {
+        let q = av.pass.quads[i]
+        let lr = av_rect4(q.rect)
+        let lc = av_rect4(q.clip)
+        av.quad_seg.push(seg)
+        av.quad_local.push(lr)
+        av.quad_local_clip.push(lc)
+        if rest {
+            av.fb.quads.push(q)
+        } else {
+            av.fb.quads.push(ui.engine.QuadInst {
+                rect: layer_rect4(x, q.rect)
+                clip: layer_clipped_for(x, lr, q.clip)
+                fill: fade4(q.fill, op)
+                second_ink: fade4(q.second_ink, op)
+                ..q
+            })
+        }
+    }
+    let pass_clips = av.pass.clips.view_of()
+    for i in 0..av.pass.tris.len() {
+        let t = av.pass.tris[i]
+        av.tri_seg.push(seg)
+        av.tri_local_clip.push(resolve_tri_clip(pass_clips, t))
+        if rest {
+            av.tri_local.push(t)
+        } else {
+            av.tri_local.push(ui.engine.TriInst {
+                ink_a: fade4(t.ink_a, op)
+                ink_b: fade4(t.ink_b, op)
+                ink_c: fade4(t.ink_c, op)
+                ..t
+            })
+        }
+    }
+    for i in 0..av.pass.runs.len() {
+        let tr = av.pass.runs[i]
+        let a = std.simd.f32x4.to_array(tr.rect)
+        let sh = std.simd.f32x2.to_array(tr.shift)
+        let lr = ui.Rect.new(a[0] + sh[0], a[1] + sh[1], a[2], a[3])
+        let lc = av_rect4(tr.clip)
+        av.run_seg.push(seg)
+        av.run_local.push(lr)
+        av.run_local_clip.push(lc)
+        if rest {
+            av.fb.runs.push(tr)
+            av.run_scale.push(1.0)
+        } else {
+            let m = x.map_rect(lr)
+            let moved = ui.engine.TextRun {
+                rect: std.simd.f32x4.from_array([m.x, m.y, m.w, m.h])
+                clip: layer_clipped_for(x, lr, tr.clip)
+                rgba: [tr.rgba[0], tr.rgba[1], tr.rgba[2], (tr.rgba[3].to_f32() * op + 0.5).to_u8()]
+                ..tr
+            }
+            av.fb.runs.push(moved.shifted(0.0, 0.0, tr.loose))
+            let advance = if x.affine_basis() is .Some(b) {
+                std.f64.sqrt(b.xx.to_f64() * b.xx.to_f64() + b.yx.to_f64() * b.yx.to_f64()).to_f32()
+            } else { x.sx.abs() }
+            av.run_scale.push(advance)
+        }
+    }
+    for i in 0..av.pass.icons.len() {
+        let ic = av.pass.icons[i]
+        let lr = av_rect4(ic.rect)
+        let ic_out = if rest {
+            ic
+        } else {
+            ui.engine.IconRun { rect: layer_rect4(x, ic.rect), clip: layer_clipped_for(x, lr, ic.clip), ..ic }
+        }
+        av.fb.icons.push(ic_out)
+    }
+    for i in 0..av.pass.images.len() {
+        let im = av.pass.images[i]
+        let lr = av_rect4(im.rect)
+        av.image_seg.push(seg)
+        av.image_local.push(lr)
+        let im_out = if rest {
+            im
+        } else {
+            ui.engine.ImageInst {
+                rect: layer_rect4(x, im.rect),
+                clip: layer_clipped_for(x, lr, im.clip),
+                tint: fade4(im.tint, op),
+                ..im
+            }
+        }
+        av.fb.images.push(im_out)
+    }
+    let stroke_scale = if rest {
+        1.0f32
+    } else if x.affine_basis() is .Some(m) {
+        m.min_scale()
+    } else {
+        std.num.min<f32>(x.sx.abs(), x.sy.abs())
+    }
+    let stroke_rot = if rest {
+        0.0f32
+    } else if x.affine_basis() is .Some(m) {
+        std.f32.atan2(m.yx, m.xx)
+    } else {
+        x.rotate_deg * (std.f32.PI / 180.0)
+    }
+    for i in 0..av.pass.strokes.len() {
+        let st = av.pass.strokes[i]
+        if rest {
+            av.fb.strokes.push(st)
+        } else {
+            let kind = std.simd.u32x4.to_array(st.meta)[3]
+            let c = std.simd.f32x4.to_array(st.ctrl)
+            let e = std.simd.f32x4.to_array(st.end_w)
+            let faded = fade4(st.ink, op)
+            if kind == ui.engine.STROKE_ARC {
+                let ctr = x.map_point(c[0], c[1])
+                av.fb.strokes.push(ui.engine.StrokeInst {
+                    ctrl: std.simd.f32x4.from_array([ctr.0, ctr.1, c[2] + stroke_rot, c[3] + stroke_rot])
+                    end_w: std.simd.f32x4.from_array([e[0] * stroke_scale, e[1], e[2] * stroke_scale, e[3] * stroke_scale])
+                    ink: faded
+                    ..st
+                })
+            } else {
+                let p0 = x.map_point(c[0], c[1])
+                let pc = x.map_point(c[2], c[3])
+                let p1 = x.map_point(e[0], e[1])
+                av.fb.strokes.push(ui.engine.StrokeInst {
+                    ctrl: std.simd.f32x4.from_array([p0.0, p0.1, pc.0, pc.1])
+                    end_w: std.simd.f32x4.from_array([p1.0, p1.1, e[2] * stroke_scale, e[3] * stroke_scale])
+                    ink: faded
+                    ..st
+                })
+            }
+        }
+    }
+}
+
+/// Rebuilds the view for the frame `eval_scene_frame_into` just evaluated at `t_ns`.
+pub fn AuditView.build<Rig: Painter>(
+    mut av: AuditView,
+    scene: Scene<Rig>,
+    t_ns: u64,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+) {
+    av.quad_seg.clear()
+    av.quad_local.clear()
+    av.quad_local_clip.clear()
+    av.tri_seg.clear()
+    av.tri_local.clear()
+    av.tri_local_clip.clear()
+    av.run_seg.clear()
+    av.run_scale.clear()
+    av.run_local.clear()
+    av.run_local_clip.clear()
+    av.run_keys.clear()
+    av.image_seg.clear()
+    av.image_local.clear()
+    av.seg_xform.clear()
+    av.surfaces.clear()
+    av.backdrops.clear()
+    av.shader_boxes.clear()
+    av.vw = stage.canvas.w
+    av.vh = stage.canvas.h
+    av.lens = stage.lens
+    av.cinema = stage.cinema.clone()
+    let nl = stage.layers.len()
+    av.segs = 1 + nl
+    av.layered = nl > 0
+    av.seg_xform.push(bloodshot.gpu.LayerTransform.identity())
+    for k in 0..nl {
+        av.seg_xform.push(stage.layers[k].xform)
+    }
+
+    // A declared Scene3D ground lies beneath everything the 2D pass draws.
+    for gi in 0..stage.grounds.len() {
+        if av.backdrops.len() >= AUDIT_MAX_BACKDROPS { break }
+        let g = stage.grounds[gi]
+        av.backdrops.push(AuditBackdrop {
+            local_rect: g.rect, r: g.color.r, g: g.color.g, b: g.color.b, alpha: ui.clamp01(g.color.a)
+            under: true, additive: false, seg: 0u32
+        })
+    }
+    for i in 0..stage.shaders.len() {
+        let inst = stage.shaders[i]
+        let (seg, x, ok) = match bloodshot.gpu.layer_of_shader(stage.layers, i) {
+            Option.Some(k) => {
+                let lx = stage.layers[k].xform
+                ((k + 1).to_u32(), lx, layer_audited(lx))
+            }
+            Option.None => (0u32, bloodshot.gpu.LayerTransform.identity(), true)
+        }
+        if !ok { continue }
+        let seg_op = ui.clamp01(x.opacity)
+        let eff_a = inst.alpha * seg_op
+        match inst.kind {
+            bloodshot.gpu.ShaderKind.Surface { surface } => {
+                let mapped = if seg == 0u32 { inst.rect } else { x.map_rect(inst.rect) }
+                av.surfaces.push(AuditSurface { rect: mapped, local_rect: inst.rect, surface, alpha: eff_a, seg })
+            }
+            bloodshot.gpu.ShaderKind.OpticalBeam { head, tint, glow, core_pt, .. } => {
+                let bw = inst.rect.w * ui.clamp01(head)
+                let cy = inst.rect.y + inst.rect.h * 0.5
+                let band = std.num.max<f32>(core_pt * 3.0, 2.0)
+                if bw > 0.5 && eff_a > 0.01 && av.backdrops.len() < AUDIT_MAX_BACKDROPS {
+                    let core_r = ui.Rect.new(inst.rect.x, cy - band, bw, band * 2.0)
+                    av.backdrops.push(AuditBackdrop {
+                        local_rect: core_r
+                        r: tint.r * glow * 0.45
+                        g: tint.g * glow * 0.45
+                        b: tint.b * glow * 0.45
+                        alpha: ui.clamp01(eff_a)
+                        under: false
+                        additive: true
+                        seg
+                    })
+                }
+            }
+            bloodshot.gpu.ShaderKind.CausticBar { .. } | bloodshot.gpu.ShaderKind.CausticDrop { .. } => {
+                let mapped = if seg == 0u32 { inst.rect } else { x.map_rect(inst.rect) }
+                if eff_a >= 0.15 {
+                    av.shader_boxes.push(AuditShaderBox { rect: mapped, alpha: eff_a })
+                }
+            }
+            _ => {
+                if av.backdrops.len() < AUDIT_MAX_BACKDROPS {
+                    av.pack_scratch.clear()
+                    inst.pack_into(false, mut av.pack_scratch)
+                    av.record_packed_shader(inst.rect, seg, seg_op)
+                }
+            }
+        }
+    }
+
+    if !av.layered {
+        let n_runs: u64 = {
+            let cnt: u64 = 0
+            let dn = slab.v.decl.len()
+            for i in 0..slab.shown.id.len() {
+                let k = slab.shown.kind[i]
+                if i < dn && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button) && slab.v.decl.text_len[i] > 0u32 {
+                    cnt += 1
+                }
+            }
+            cnt
+        }
+        append_pass_run_keys(slab, bloodshot.gpu.LayerPass.All, stage.layers.view_of(), n_runs, mut av.run_keys)
+        return
+    }
+
+    av.fb.clear()
+    eval_scene_pass_into(scene, t_ns, bloodshot.gpu.LayerPass.Base, mut stage, mut slab, mut scratch, mut av.pass)
+    append_pass_run_keys(slab, bloodshot.gpu.LayerPass.Base, stage.layers.view_of(), av.pass.runs.len(), mut av.run_keys)
+    av.append(bloodshot.gpu.LayerTransform.identity(), 0u32)
+    for k in 0..nl {
+        let x = stage.layers[k].xform
+        if !layer_audited(x) { continue }
+        let pass = bloodshot.gpu.LayerPass.Layer { index: k }
+        eval_scene_pass_into(scene, t_ns, pass, mut stage, mut slab, mut scratch, mut av.pass)
+        append_pass_run_keys(slab, pass, stage.layers.view_of(), av.pass.runs.len(), mut av.run_keys)
+        av.append(x, (k + 1).to_u32())
+    }
+}
+
+test "bloodshot: affine layer preserves parent shear through camera, inverse inspection and local clipping" {
+    let parent = bloodshot.gpu.LayerTransform { sx: 1.75, sy: 0.625, anchor_x: 960.0, anchor_y: 540.0 }
+    let slash = bloodshot.gpu.LayerTransform.about(1010.0, 540.0).rotated(16.0)
+    let w = LayerWorld {}.child(parent, LayerId { raw: 0u32 })?.child(slash, LayerId { raw: 0u32 })?
+    let x = slash.with_affine(w.xx, w.xy, w.tx, w.yx, w.yy, w.ty)
+    let c = CameraPose { x: 800.0, y: 520.0, zoom: 1.25, ..CameraPose.identity(1920.0, 1080.0) }
+    let filmed = c.layer_transform(x)
+    let .Some(m) = filmed.affine_basis() else { assert false; return }
+    assert filmed.oriented() && (m.min_scale() - 0.625).abs() < 0.0001
+    let again = LayerWorld {}.child(x, LayerId { raw: 0u32 })?
+    for i in 0..4 {
+        let px = if i % 2 == 0 { 1006.0f32 } else { 1014.0f32 }
+        let py = if i < 2 { 404.0f32 } else { 676.0f32 }
+        let (sx, sy) = slash.map_point(px, py)
+        let (wx, wy) = parent.map_point(sx, sy)
+        let (rx, ry) = again.map_point(px, py)?
+        assert (rx - wx).abs() < 0.001 && (ry - wy).abs() < 0.001
+        let screen = c.point(wx, wy)
+        let src = c.point(px, py)
+        let (u, v) = unmap_layer_point(filmed, screen.x, screen.y)
+        assert (u - src.x).abs() < 0.002 && (v - src.y).abs() < 0.002
+    }
+    let box = ui.Rect.new(1006.0, 404.0, 8.0, 272.0)
+    let clip = std.simd.f32x4.from_array([-20.0, -50.0, 1120.0, 590.0])
+    assert av_rect4(layer_clipped_for(x, box, clip)) == x.map_rect(ui.Rect.new(1006.0, 404.0, 8.0, 136.0))
+}
+
+@derive(Copy)
+priv struct AuditCapRig {
+    mode: u8
+}
+
+impl Painter for AuditCapRig {
+    fn draw(rig: AuditCapRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let col = ui.Color.srgb(200u8, 40u8, 40u8, 1.0)
+        let r = ui.Rect.new(0.0, 0.0, 100.0, 10.0)
+        let _ = sample
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if rig.mode == 0u8 {
+                for _ in 0..80 { stage.plate_ground(r, col) }
+            } else if rig.mode == 1u8 {
+                for _ in 0..80 { stage.shader(r, bloodshot.gpu.ShaderKind.beam(1.0, 0.0, col), 0.0, 1.0) }
+                stage.surface(r, bloodshot.gpu.Surface.sculpted(8.0), 1.0)
+            } else if rig.mode == 2u8 {
+                for _ in 0..70 { stage.ink_water(r, bloodshot.gpu.InkWater.new(), 0.0) }
+            } else {
+                stage.bleed_begin(v)
+                for i in 0..300 {
+                    v.stack("b${i}", ui.Box { w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fixed { pt: 4.0 } }) { mut _v => () }
+                }
+                stage.bleed_end(v)
+            }
+        }
+    }
+}
+
+test "bloodshot.verify: AuditView caps backdrops and bleed_rects at their reservations" {
+    let av = AuditView.new()
+    for mode in [0u8, 1u8, 2u8] {
+        let sc = Scene<AuditCapRig> {
+            title: "AuditCap"
+            spec: CanvasSpec.hd1080p60()
+            duration_ns: ms(100)
+            rig: AuditCapRig { mode }
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+            audio: []
+        }
+        let h = EvalHarness.new(sc)
+        h.frame(sc, 0)
+        let a0 = std.perf.heap_allocs()
+        av.build(sc, 0, mut h.stage, mut h.slab, mut h.scratch)
+        assert std.perf.heap_allocs() == a0
+        assert av.backdrops.len() == AUDIT_MAX_BACKDROPS
+        if mode == 1u8 { assert av.surfaces.len() == 1 }
+    }
+    let sc_b = Scene<AuditCapRig> {
+        title: "AuditBleedCap"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(100)
+        rig: AuditCapRig { mode: 3u8 }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+        audio: []
+    }
+    let hb = EvalHarness.new(sc_b)
+    hb.frame(sc_b, 0)
+    let ab = std.perf.heap_allocs()
+    hb.stage.bleed_rects_into(hb.slab.v.decl, hb.slab.shown, mut av.bleed_rects)
+    assert std.perf.heap_allocs() == ab && av.bleed_rects.len() == BLEED_MAX
+}
+
+test "bloodshot.verify: AuditView.append transforms layered stroke endpoints, arcs, width and opacity" {
+    let av = AuditView.new()
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let bez = ui.engine.stroke_inst(
+        10.0, 20.0, 30.0, 20.0, 50.0, 40.0, 2.0, 44.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_BEZIER, ui.CAP_ROUND,
+        white, 1.0, ui.engine.NO_CLIP,
+    )
+    let arc = ui.engine.stroke_inst(
+        100.0, 50.0, 0.25, 1.25, 20.0, 0.0, 1.5, 20.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_ARC, 0u32, white, 1.0,
+        ui.engine.NO_CLIP,
+    )
+    av.pass.clear()
+    av.pass.strokes.push(bez)
+    av.append(bloodshot.gpu.LayerTransform.identity(), 0u32)
+    let base_c = std.simd.f32x4.to_array(av.fb.strokes[0].ctrl)
+    assert base_c[0] == 10.0 && base_c[1] == 20.0 && std.simd.f32x4.to_array(av.fb.strokes[0].end_w)[2] == 2.0
+    av.pass.clear()
+    av.pass.strokes.push(bez)
+    av.pass.strokes.push(arc)
+    let x = bloodshot.gpu.LayerTransform.about(0.0, 0.0).scaled(2.0).moved(15.0, -5.0).faded(0.25)
+    av.append(x, 1u32)
+    let bc = std.simd.f32x4.to_array(av.fb.strokes[1].ctrl)
+    let be = std.simd.f32x4.to_array(av.fb.strokes[1].end_w)
+    let bi = std.simd.f16x4.to_array(av.fb.strokes[1].ink)
+    assert (bc[0] - 35.0).abs() < 0.01 && (bc[1] - 35.0).abs() < 0.01 && (bc[2] - 75.0).abs() < 0.01
+    assert (be[0] - 115.0).abs() < 0.01 && (be[1] - 75.0).abs() < 0.01 && (be[2] - 4.0).abs() < 0.01 && (be[3] - 88.0).abs() < 0.01
+    assert (bi[3].to_f32() - 0.25).abs() < 0.01
+    let ac = std.simd.f32x4.to_array(av.fb.strokes[2].ctrl)
+    let ae = std.simd.f32x4.to_array(av.fb.strokes[2].end_w)
+    assert (ac[0] - 215.0).abs() < 0.01 && (ac[1] - 95.0).abs() < 0.01 && (ae[0] - 40.0).abs() < 0.01 && (ae[2] - 3.0).abs() < 0.01
+}

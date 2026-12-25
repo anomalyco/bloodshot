@@ -1,0 +1,112 @@
+#pragma once
+#import "pathtrace_internal.h"
+#include <stddef.h>
+
+typedef struct { simd_float4 center, axis, flux; } BsFireLight;
+
+typedef struct { simd_float4 reach, bow, shape; } BsFireJet;
+
+// Position and velocity are in the same units as the mesh. Keep this
+// packet in lockstep with FireBox in the simulation library.
+typedef struct {
+    simd_float4 lo, span, grid, tip, jet, chemistry, power, clock, sky;
+    BsFireLight lights[8];
+    simd_float4 streams;
+    BsFireJet jets[BS_BURST_STREAMS];
+    simd_float4 trail; // start, duration, radius, extinction
+    simd_float4 solver; // flags, render mode, coupled lighting endpoint and order
+} BsFireBox;
+
+static_assert(sizeof(BsFireLight) == 48 && alignof(BsFireLight) == 16 &&
+              offsetof(BsFireLight, center) == 0 && offsetof(BsFireLight, axis) == 16 &&
+              offsetof(BsFireLight, flux) == 32,
+              "BsFireLight must match MSL FireLight in pathtrace_fluid_mac.m");
+static_assert(sizeof(BsFireJet) == 48 && alignof(BsFireJet) == 16 &&
+              offsetof(BsFireJet, reach) == 0 && offsetof(BsFireJet, bow) == 16 &&
+              offsetof(BsFireJet, shape) == 32,
+              "BsFireJet must match MSL FireJet in pathtrace_fluid_mac.m");
+static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
+              offsetof(BsFireBox, lo) == 0 && offsetof(BsFireBox, span) == 16 &&
+              offsetof(BsFireBox, grid) == 32 && offsetof(BsFireBox, tip) == 48 &&
+              offsetof(BsFireBox, jet) == 64 && offsetof(BsFireBox, chemistry) == 80 &&
+              offsetof(BsFireBox, power) == 96 && offsetof(BsFireBox, clock) == 112 &&
+              offsetof(BsFireBox, sky) == 128 && offsetof(BsFireBox, lights) == 144 &&
+              offsetof(BsFireBox, streams) == 528 && offsetof(BsFireBox, jets) == 544 &&
+              offsetof(BsFireBox, trail) == 2080 &&
+              offsetof(BsFireBox, solver) == 2096,
+              "BsFireBox must match MSL FireBox in pathtrace_fluid_mac.m");
+
+// Opaque mid-shutter obstacles for secondary packet flights.
+BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
+                        const float *vertices,const uint32_t *indices);
+// Filled once from the fixed poses in a field, sampled by the fluid step.
+bool bs_fire_surface(id<MTLTexture> shape, const BsFireBox *box,
+                     const BsObject *objects, NSUInteger count, const float *vertices,
+                     const uint32_t *indices, char *err, size_t cap);
+
+NSString *bs_fire_fluid(void);
+NSString *bs_fire_shading(void);
+
+enum {
+    BsPlumeOpenBounds = BS_PLUME_OPEN_BOUNDS,
+    BsPlumeMultigrid = BS_PLUME_MULTIGRID,
+    BsPlumeFlowMap = BS_PLUME_FLOW_MAP,
+    BsPlumeWorleyCauli = BS_PLUME_WORLEY_CAULI,
+    BsPlumeScaleInvariant = BS_PLUME_SCALE_INVARIANT,
+    BsPlumeSteamOnly = BS_PLUME_STEAM_ONLY,
+    BsPlumeCoupled = BS_PLUME_COUPLED,
+    BsPlumeVapor = BS_PLUME_VAPOR,
+    BsPlumeImpact = BS_PLUME_IMPACT,
+    BsReferenceBounces = 256,
+    BsAetherMaxBounces = 64,
+};
+
+bool bs_aether_clear_fuel(id<MTLCommandBuffer> cb,id<MTLTexture> field,char *err,size_t cap);
+bool bs_impact_light_field(id<MTLCommandBuffer> cb, const BsFireBox *box, float age, float diameter,
+                           id<MTLTexture> field, char *err, size_t cap);
+NSString *bs_aether_vol_msl(void);
+void bs_aether_forget(void);
+bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode, char *err, size_t cap);
+void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box);
+typedef struct {
+    const BsFireBox *box;
+    int step;
+    unsigned flags;
+    id<MTLTexture> flowA, gasA, restA0, restB0;
+    id<MTLTexture> flowB, gasB, restA1, restB1;
+    id<MTLTexture> shape, adv, movGas, spin, prov, p1;
+    id<MTLTexture> skinA, skinB, ashA, ashB;
+    id<MTLComputePipelineState> reactPipe;
+} BsAetherStepSpec;
+
+typedef struct {
+    BsTrace *frame;
+    const BsFireBox *box;
+    BsAetherUni *au;
+    id<MTLTexture> shape;
+    id<MTLTexture> flowA, flowB, gasA, gasB;
+    id<MTLTexture> restA0, restB0, restA1, restB1;
+    id<MTLTexture> bodyA, bodyB, volume, scatter;
+    id<MTLBuffer> lights;
+    int halfIdx;
+    bool doLight;
+} BsAetherShadeSpec;
+
+typedef struct {
+    const BsFireBox *box;
+    BsAetherUni *au;
+    id<MTLTexture> dMip, shape, bodyA, bodyB, scatter, outDir;
+    id<MTLBuffer> lights;
+} BsAetherR5Spec;
+
+bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *spec, char *err, size_t cap);
+bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *spec, char *err, size_t cap);
+void bs_aether_get_textures(id<MTLTexture> __strong *outDir, id<MTLTexture> __strong *outMaj, float *outMajMax);
+NSString *bs_aether_r5_msl(void);
+bool bs_aether_r5_init(id<MTLLibrary> lib, const BsFireBox *box, char *err, size_t cap);
+bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *spec, char *err, size_t cap);
+void bs_aether_r5_get_textures(id<MTLTexture> __strong *outOrd, id<MTLTexture> __strong *outLut);
+
+bool bs_fire_leaves(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> bank,
+                    const BsFireBox *box,id<MTLTexture> before,id<MTLTexture> after,
+                    id<MTLTexture> ash0,id<MTLTexture> ash1,char *err,size_t cap);

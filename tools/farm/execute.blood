@@ -1,0 +1,647 @@
+/// Thread-safe work coordinator, parallel worker execution, signal handling, and manifest assembly.
+namespace farm
+
+pub struct CoordinatorState {
+    pub live_workers: Set<u64>
+    pub home_queues: Vec<Vec<Batch>>
+    pub shared_queue: Vec<Batch>
+    pub retry_queue: Vec<Batch>
+    pub in_flight: u64 = 0
+    pub max_attempts: u64
+    pub max_consecutive_failures: u64 = 3
+    pub consecutive_failures: Vec<u64>
+    pub total_batches: u64
+    pub completed_frames: u64 = 0
+    pub total_retries: u64 = 0
+    pub permanent_failures: Vec<PermanentFailure> = []
+    pub aborted: bool = false
+    pub abort_reason: Option<str> = .None
+}
+
+pub enum PollBatch {
+    Got(Batch)
+    Wait
+    Done
+}
+
+priv fn pop_front_batch(mut q: Vec<Batch>) -> Option<Batch> {
+    if q.is_empty() { return .None }
+    let first = batch_clone(q[0])
+    let rest: Vec<Batch> = Vec.with_capacity(q.len() - 1)
+    for i in 1..q.len() { rest.push(batch_clone(q[i])) }
+    q = rest
+    .Some(first)
+}
+
+priv fn push_front_batch(mut q: Vec<Batch>, move b: Batch) {
+    let out: Vec<Batch> = Vec.with_capacity(q.len() + 1)
+    out.push(move b)
+    for i in 0..q.len() { out.push(batch_clone(q[i])) }
+    q = out
+}
+
+pub fn coord_new(num_workers: u64, home_batches: [Vec<Batch>], shared_batches: [Batch], retries: u64) -> CoordinatorState {
+    let live: Set<u64> = Set.new()
+    let consec: Vec<u64> = Vec.with_capacity(num_workers)
+    let homes: Vec<Vec<Batch>> = Vec.with_capacity(num_workers)
+    let total = shared_batches.len
+    for i in 0..num_workers {
+        let _ = live.insert(i)
+        consec.push(0)
+        let src = home_batches[i]
+        let copy: Vec<Batch> = Vec.with_capacity(src.len())
+        for j in 0..src.len() { copy.push(batch_clone(src[j])) }
+        total += copy.len()
+        homes.push(move copy)
+    }
+    let shared: Vec<Batch> = Vec.with_capacity(shared_batches.len)
+    for i in 0..shared_batches.len { shared.push(batch_clone(shared_batches[i])) }
+    CoordinatorState {
+        live_workers: live,
+        home_queues: homes,
+        shared_queue: shared,
+        retry_queue: [],
+        max_attempts: 1 + retries,
+        consecutive_failures: consec,
+        total_batches: total,
+    }
+}
+
+priv fn coord_has_pending(c: CoordinatorState) -> bool {
+    if !c.retry_queue.is_empty() || !c.shared_queue.is_empty() { return true }
+    let live = c.live_workers.items_view()
+    for i in 0..live.len {
+        if !c.home_queues[live[i]].is_empty() { return true }
+    }
+    false
+}
+
+priv fn coord_has_other_live(c: CoordinatorState, b: Batch) -> bool {
+    let live = c.live_workers.items_view()
+    for i in 0..live.len {
+        if !batch_has_failed_worker(b, live[i]) { return true }
+    }
+    false
+}
+
+priv fn coord_pop_eligible_retry(mut c: CoordinatorState, wi: u64) -> Option<Batch> {
+    let n = c.retry_queue.len()
+    for _ in 0..n {
+        let .Some(b) = pop_front_batch(mut c.retry_queue) else { break }
+        if !batch_has_failed_worker(b, wi) || !coord_has_other_live(c, b) {
+            return .Some(b)
+        }
+        c.retry_queue.push(move b)
+    }
+    .None
+}
+
+pub fn coord_try_next(mut c: CoordinatorState, wi: u64) -> PollBatch {
+    if c.aborted || !c.live_workers.contains(wi) {
+        return .Done
+    }
+    if coord_pop_eligible_retry(mut c, wi) is .Some(b) {
+        c.in_flight += 1
+        return .Got(b)
+    }
+    if !c.home_queues[wi].is_empty() {
+        let hq = std.mem.replace(mut c.home_queues[wi], [])
+        let picked = pop_front_batch(mut hq)
+        c.home_queues[wi] = hq
+        if picked is .Some(b) {
+            c.in_flight += 1
+            return .Got(b)
+        }
+    }
+    if pop_front_batch(mut c.shared_queue) is .Some(b) {
+        c.in_flight += 1
+        return .Got(b)
+    }
+    if !coord_has_pending(c) && c.in_flight == 0 {
+        return .Done
+    }
+    .Wait
+}
+
+pub fn coord_abort(mut c: CoordinatorState, reason: str) {
+    c.aborted = true
+    if c.abort_reason.is_none() {
+        c.abort_reason = .Some(reason.clone())
+    }
+}
+
+pub fn coord_report_success(mut c: CoordinatorState, wi: u64, frame_count: u64) {
+    c.in_flight -= 1
+    c.consecutive_failures[wi] = 0
+    c.completed_frames += frame_count
+}
+
+pub fn coord_report_failure(mut c: CoordinatorState, wi: u64, move batch: Batch, error: str) -> (bool, bool) {
+    c.in_flight -= 1
+    batch.attempts += 1
+    if !batch_has_failed_worker(batch, wi) {
+        batch.failed_workers.push(wi)
+    }
+    let cf = c.consecutive_failures[wi] + 1
+    c.consecutive_failures[wi] = cf
+    let retired = false
+    if c.live_workers.len() > 1 && cf >= c.max_consecutive_failures {
+        let _ = c.live_workers.remove(wi)
+        let hq = std.mem.replace(mut c.home_queues[wi], [])
+        for i in 0..hq.len() { c.shared_queue.push(batch_clone(hq[i])) }
+        retired = true
+    }
+    let will_retry = batch.attempts < c.max_attempts && c.live_workers.len() > 0
+    if will_retry {
+        c.total_retries += 1
+        c.retry_queue.push(move batch)
+    } else {
+        let bid = batch.batch_id
+        c.permanent_failures.push(PermanentFailure {
+            batch_id: bid,
+            frames: format_frame_range(batch.frames.view_of()),
+            frame_count: batch.frames.len(),
+            attempts: batch.attempts,
+            error: error.clone(),
+        })
+        c.aborted = true
+        c.abort_reason = .Some("batch $bid failed permanently")
+    }
+    (will_retry, retired)
+}
+
+pub fn coord_report_worker_dead(mut c: CoordinatorState, wi: u64, batch: Option<Batch>, error: str) {
+    let _ = c.live_workers.remove(wi)
+    if batch is .Some(b) {
+        c.in_flight -= 1
+        push_front_batch(mut c.retry_queue, batch_clone(b))
+    }
+    let hq = std.mem.replace(mut c.home_queues[wi], [])
+    for i in 0..hq.len() { c.shared_queue.push(batch_clone(hq[i])) }
+    if c.live_workers.len() == 0 && coord_has_pending(c) {
+        c.aborted = true
+        c.abort_reason = .Some("all workers failed: $error")
+    }
+}
+
+pub struct ExecuteOptions {
+    pub preflight: bool = true
+    pub retries: u64 = 1
+    pub keep_remote: bool = false
+    pub retry_backoff_s: f64 = 1.0
+    pub quiet: bool = false
+    pub watch_signals: bool = false
+    pub path_env: str = ""
+    pub temp_dir: str = "/tmp"
+}
+
+pub struct SharedRun {
+    pub coord: CoordinatorState
+    pub stats: Vec<WorkerStats>
+    pub errors: Vec<FarmError>
+    pub finished_workers: u64 = 0
+}
+
+priv struct BatchRunSpec { backend: TransportBackend, worker: WorkerSpec, batch: Batch, env: Map<str, str> }
+priv struct WorkerRunSpec { wi: u64, home_total: u64, global_total: u64, opts: ExecuteOptions, backend: TransportBackend }
+priv struct WorkersRunSpec { home_totals: Vec<u64>, opts: ExecuteOptions, global_total: u64, backend: TransportBackend }
+
+priv fn emit_log(quiet: bool, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if !quiet { log_msg(msg) }
+}
+
+priv fn next_batch_blocking(shared: view std.sync.Shared<std.sync.Mutex<SharedRun>>, wi: u64) -> Option<Batch> needs { std.sys.Clock } {
+    loop {
+        let res = std.sync.Shared.with_mutex(shared, |mut sr| -> PollBatch {
+            coord_try_next(mut sr.coord, wi)
+        })
+        match move res {
+            .Got(b) => return .Some(b),
+            .Done => return .None,
+            .Wait => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+}
+
+priv fn backend_preflight(backend: TransportBackend, mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>, worker: WorkerSpec) -> PreflightReport needs { std.sys.Process } fails { Error } {
+    match backend {
+        .Real { cfg } => real_preflight(cfg, worker)?,
+        .Mock => mock_preflight(mock_state, worker)?,
+    }
+}
+
+priv fn backend_stage(backend: TransportBackend, real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>, worker: WorkerSpec) -> StageResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    match backend {
+        .Real { cfg } => real_stage(cfg, real_state, worker)?,
+        .Mock => mock_stage(mock_state, worker),
+    }
+}
+
+priv fn backend_run_batch(spec: BatchRunSpec, real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>) -> BatchTiming needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    match spec.backend {
+        .Real { cfg } => real_run_batch(cfg, real_state, spec.worker, spec.batch, spec.env)?,
+        .Mock => mock_run_batch(mock_state, spec.worker, spec.batch, spec.env)?,
+    }
+}
+
+priv fn backend_cleanup(backend: TransportBackend, real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>, worker: WorkerSpec) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    match backend {
+        .Real { cfg } => real_cleanup(cfg, real_state, worker)?,
+        .Mock => mock_cleanup(mock_state, worker),
+    }
+}
+
+priv fn run_worker_loop(
+    plan: FarmPlan,
+    spec: WorkerRunSpec,
+    shared: view std.sync.Shared<std.sync.Mutex<SharedRun>>,
+    real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let wi = spec.wi
+    let w = worker_clone(plan.workers[wi])
+    let w_env = effective_worker_env(plan.global_env, w, plan.global_oidn_lib)
+    let ws = WorkerStats { worker: worker_clone(w) }
+    let touched = false
+    let local_seq = 0u64
+    let t_worker = std.sys.Clock.now()
+
+    loop {
+        let .Some(batch) = next_batch_blocking(shared, wi) else { break }
+        if !ws.staged {
+            let setup_res: Result<(Option<PreflightReport>, StageResult), Error> = try {
+                let pf: Option<PreflightReport> = if spec.opts.preflight {
+                    .Some(backend_preflight(spec.backend, mock_state, w)?)
+                } else {
+                    .None
+                }
+                touched = true
+                let sr = backend_stage(spec.backend, real_state, mock_state, w)?
+                .Ok((pf, sr))
+            } catch {
+                p => .Err(p),
+            }
+            match move setup_res {
+                .Ok((pf, sr)) => {
+                    ws.preflight = pf
+                    ws.stage_s = sr.stage_s
+                    ws.cas = sr.cas
+                    ws.staged = true
+                    ws.status = "ok"
+                },
+                .Err(p) => {
+                    let msg = p.message.clone()
+                    ws.status = "failed"
+                    ws.error = .Some(msg.clone())
+                    emit_log(spec.opts.quiet, "[${w.name}] setup failed: $msg")
+                    std.sync.Shared.with_mutex(shared, |mut sr| -> () {
+                        sr.errors.push(FarmError {
+                            worker: .Some(w.name.clone()),
+                            phase: "setup",
+                            error: msg.clone(),
+                        })
+                        coord_report_worker_dead(mut sr.coord, wi, .Some(batch_clone(batch)), msg)
+                    })
+                    break
+                },
+            }
+        }
+
+        if batch_has_failed_worker(batch, wi) && spec.opts.retry_backoff_s > 0.0 {
+            let ns = (spec.opts.retry_backoff_s * 1.0e9).to_u64()
+            std.sys.Clock.sleep(std.time.nanos(ns))
+        }
+
+        local_seq += 1
+        let run_res: Result<BatchTiming, Error> = try {
+            .Ok(backend_run_batch(BatchRunSpec {
+                backend: spec.backend.clone(),
+                worker: worker_clone(w),
+                batch: batch_clone(batch),
+                env: env_clone(w_env),
+            }, real_state, mock_state)?)
+        } catch {
+            p => .Err(p),
+        }
+        match run_res {
+            .Err(p) => {
+                let msg = p.message.clone()
+                ws.batches_failed += 1
+                let bid = batch.batch_id
+                let fr = format_frame_range(batch.frames.view_of())
+                let (will_retry, retired) = std.sync.Shared.with_mutex(shared, |mut sr| -> (bool, bool) {
+                    let out = coord_report_failure(mut sr.coord, wi, batch_clone(batch), msg)
+                    if !out.0 {
+                        sr.errors.push(FarmError {
+                            worker: .Some(w.name.clone()),
+                            phase: "render",
+                            batch_id: .Some(bid),
+                            error: msg.clone(),
+                        })
+                    }
+                    out
+                })
+                let suffix = if will_retry { " (retrying)" } else { " (permanent)" }
+                if retired {
+                    ws.status = "retired"
+                    ws.error = .Some(msg.clone())
+                    suffix.push(" [worker retired]")
+                }
+                emit_log(spec.opts.quiet, "[${w.name}] batch #$bid ($fr) failed: $msg$suffix")
+                if retired { break }
+                continue
+            },
+            .Ok(timing) => {
+                let fc = batch.frames.len()
+                ws.batches_completed += 1
+                ws.frames += fc
+                ws.render_s += timing.render_s
+                ws.transfer_s += timing.transfer_s
+                std.sync.Shared.with_mutex(shared, |mut sr| -> () {
+                    coord_report_success(mut sr.coord, wi, fc)
+                })
+                let fps_rate = if timing.render_s > 0.0 { fc.to_f64() / timing.render_s } else { 0.0 }
+                let label = if plan.schedule == "weighted" && spec.home_total > 0 && local_seq <= spec.home_total {
+                    "batch $local_seq/${spec.home_total}"
+                } else {
+                    "batch #${batch.batch_id + 1}/${spec.global_total}"
+                }
+                let fr = format_frame_range(batch.frames.view_of())
+                emit_log(
+                    spec.opts.quiet,
+                    "[${w.name}] $label ($fr): ${fmt_fixed(timing.render_s, 1)}s (${fmt_fixed(fps_rate, 2)} fps)",
+                )
+            },
+        }
+    }
+
+    if ws.staged || ws.status != "idle" {
+        ws.elapsed_s = (std.sys.Clock.now() - t_worker).to_f64() / 1.0e9
+    }
+    if touched && !spec.opts.keep_remote {
+        let cres: Result<(), Error> = try {
+            backend_cleanup(spec.backend, real_state, mock_state, w)?
+            .Ok(())
+        } catch {
+            p => .Err(p),
+        }
+        if cres is .Err(p) {
+            emit_log(spec.opts.quiet, "[${w.name}] cleanup warning: ${p.message}")
+        }
+    }
+    std.sync.Shared.with_mutex(shared, |mut sr| -> () {
+        sr.stats[wi] = move ws
+        sr.finished_workers += 1
+    })
+}
+
+priv fn run_workers_parallel(
+    plan: FarmPlan,
+    spec: WorkersRunSpec,
+    shared: view std.sync.Shared<std.sync.Mutex<SharedRun>>,
+    real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let nw = plan.workers.len()
+    std.tasks.parallel_for(nw, |wi| -> () {
+        run_worker_loop(plan, WorkerRunSpec {
+            wi,
+            home_total: spec.home_totals[wi],
+            global_total: spec.global_total,
+            opts: spec.opts.clone(),
+            backend: spec.backend.clone(),
+        }, shared, real_state, mock_state)
+    })
+}
+
+priv fn run_workers_with_signals(
+    plan: FarmPlan,
+    spec: WorkersRunSpec,
+    shared: view std.sync.Shared<std.sync.Mutex<SharedRun>>,
+    real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } {
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(watcher) = move opened else {
+        run_workers_parallel(plan, spec, shared, real_state, mock_state)
+        return
+    }
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let job = fork {
+            run_workers_parallel(plan, spec, shared, real_state, mock_state)
+            done.notify_all()
+        }
+        while !done.is_set() {
+            let sig_opt: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, .Some(50_000_000u64)) ?? .None
+            if sig_opt is .Some(sig) {
+                let num = sig.number()
+                emit_log(spec.opts.quiet, "signal $num received; stopping dispatch and cleaning up workers...")
+                std.sync.Shared.with_mutex(shared, |mut sr| -> () {
+                    coord_abort(mut sr.coord, "interrupted by signal $num")
+                })
+                break
+            }
+        }
+        let _ = std.tasks.Task.join_ok(move job)
+    }
+    std.sync.WaitFlag.close(move done)
+    std.sys.Signals.close(move watcher) ?? ()
+}
+
+pub fn execute_plan_with(plan: FarmPlan, backend: TransportBackend,
+    real_state: view std.sync.Shared<std.sync.Mutex<RealTransportState>>,
+    mock_state: view std.sync.Shared<std.sync.Mutex<MockTransportState>>, opts: ExecuteOptions) -> Manifest
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { Error }
+{
+    let t_all = std.sys.Clock.now()
+    mkdir_all(plan.out_dir)?
+
+    let nw = plan.workers.len()
+    let init_stats: Vec<WorkerStats> = Vec.with_capacity(nw)
+    let home_totals: Vec<u64> = Vec.with_capacity(nw)
+    for i in 0..nw {
+        init_stats.push(WorkerStats { worker: worker_clone(plan.workers[i]) })
+        home_totals.push(plan.home_batches[i].len())
+    }
+    let coord = coord_new(nw, plan.home_batches.view_of(), plan.shared_batches.view_of(), opts.retries)
+    let global_total = coord.total_batches
+    let shared = std.sync.Shared.new_mutex(SharedRun {
+        coord,
+        stats: init_stats,
+        errors: [],
+    })
+
+    if !plan.skipped_frames.is_empty() {
+        emit_log(
+            opts.quiet,
+            "resume: ${plan.skipped_frames.len()} frame(s) present, ${plan.pending_frames.len()} remaining",
+        )
+    }
+
+    if !plan.pending_frames.is_empty() {
+        let workers_spec = WorkersRunSpec {
+            home_totals: home_totals.clone(),
+            opts: opts.clone(),
+            global_total,
+            backend: backend.clone(),
+        }
+        if opts.watch_signals {
+            run_workers_with_signals(plan, workers_spec, shared, real_state, mock_state)
+        } else {
+            run_workers_parallel(plan, workers_spec, shared, real_state, mock_state)
+        }
+    }
+
+    if backend is .Real { .. } {
+        real_close(real_state)
+    }
+
+    let final_run = match std.sync.Shared.try_unwrap_mutex(move shared) {
+        .Ok(sr) => sr,
+        .Err(still) => {
+            std.sync.Shared.release_mutex(move still)
+            fail err("internal error: worker state still shared after join")
+        },
+    }
+
+    // Warn if active Darwin workers span different major macOS releases.
+    let majors: Set<str> = Set.new()
+    for i in 0..final_run.stats.len() {
+        if final_run.stats[i].preflight is .Some(pf) {
+            if pf.os_name == "Darwin" {
+                let maj = match find_byte_opt(pf.macos_version, '.') {
+                    .Some(dot) => slice_str(pf.macos_version, 0, dot),
+                    .None => pf.macos_version.clone(),
+                }
+                let _ = majors.insert(move maj)
+            }
+        }
+    }
+    if majors.len() > 1 {
+        let mv = majors.items_view()
+        let ml: Vec<str> = Vec.with_capacity(mv.len)
+        for i in 0..mv.len { ml.push(mv[i].clone()) }
+        ml.sort()
+        emit_log(
+            opts.quiet,
+            "warning: fleet mixes macOS major versions (${std.text.join(ml, ", ")}); verify rendered output consistency",
+        )
+    }
+
+    let errors = final_run.errors
+    let rendered_frames = final_run.coord.completed_frames
+    let failed_frames = plan.pending_frames.len() - rendered_frames
+    if final_run.coord.abort_reason is .Some(reason) {
+        if errors.is_empty() && final_run.coord.permanent_failures.is_empty() {
+            errors.push(FarmError { phase: "coordinator", error: reason.clone() })
+        }
+    }
+    let ok = failed_frames == 0 && final_run.coord.permanent_failures.is_empty() && !final_run.coord.aborted
+
+    let mux_out: Option<str> = .None
+    if ok {
+        if plan.mux_path is .Some(mp) {
+            if plan.mux_fps is .Some(mf) {
+                let mres: Result<(), Error> = try {
+                    mux_frames(
+                        plan.requested_frames.view_of(),
+                        plan.out_dir,
+                        mp,
+                        mf,
+                        plan.mux_crf,
+                        plan.mux_audio,
+                        opts.path_env,
+                        opts.temp_dir,
+                    )?
+                    .Ok(())
+                } catch {
+                    p => .Err(p),
+                }
+                match mres {
+                    .Ok(_) => {
+                        mux_out = .Some(mp.clone())
+                        emit_log(opts.quiet, "muxed ${plan.requested_frames.len()} frame(s) -> $mp")
+                    },
+                    .Err(p) => {
+                        ok = false
+                        errors.push(FarmError { phase: "mux", error: p.message.clone() })
+                        emit_log(opts.quiet, "mux failed: ${p.message}")
+                    },
+                }
+            }
+        }
+    }
+
+    let wall_s = (std.sys.Clock.now() - t_all).to_f64() / 1.0e9
+    let worker_sum_s = 0.0
+    let render_sum_s = 0.0
+    for i in 0..final_run.stats.len() {
+        let ws = final_run.stats[i]
+        if ws.staged {
+            worker_sum_s += ws.render_s + ws.transfer_s + ws.stage_s
+        }
+        render_sum_s += ws.render_s
+    }
+    let speedup = if wall_s > 0.0 && worker_sum_s > 0.0 {
+        round_n(worker_sum_s / wall_s, 3)
+    } else {
+        0.0
+    }
+
+    let manifest = Manifest {
+        version: 1,
+        run_id: plan.run_id.clone(),
+        ok,
+        binary: posix_basename(plan.binary),
+        binary_sha256: sha256_file(plan.binary)?,
+        schedule: plan.schedule.clone(),
+        batch_size: plan.batch_size,
+        requested_frames: plan.requested_frames.len(),
+        skipped_frames: plan.skipped_frames.len(),
+        rendered_frames,
+        failed_frames,
+        retries: final_run.coord.total_retries,
+        wall_s: round_n(wall_s, 3),
+        worker_sum_s: round_n(worker_sum_s, 3),
+        render_sum_s: round_n(render_sum_s, 3),
+        speedup,
+        out_dir: plan.out_dir.clone(),
+        mux: mux_out,
+        extra_args: plan.extra_args.clone(),
+        env_keys: env_sorted_keys(plan.global_env),
+        workers: final_run.stats,
+        errors,
+    }
+    let json_text = manifest_to_json(manifest)
+    write_json_atomic(std.path.join(plan.out_dir, "manifest.json"), json_text, plan.run_id)?
+    manifest
+}
+
+pub fn execute_plan_real(plan: FarmPlan, move cfg: RealTransportConfig, opts: ExecuteOptions) -> Manifest
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { Error }
+{
+    let real_state = std.sync.Shared.new_mutex(RealTransportState {})
+    let mock_state = std.sync.Shared.new_mutex(MockTransportState { out_dir: "" })
+    let backend = TransportBackend.Real { cfg }
+    let res: Result<Manifest, Error> = try {
+        .Ok(execute_plan_with(plan, backend, real_state, mock_state, opts)?)
+    } catch {
+        p => .Err(p),
+    }
+    std.sync.Shared.release_mutex(move real_state)
+    std.sync.Shared.release_mutex(move mock_state)
+    match move res {
+        .Ok(m) => m,
+        .Err(p) => fail p,
+    }
+}

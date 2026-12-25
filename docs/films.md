@@ -1,0 +1,39 @@
+# Example films and rendering
+
+Run commands from the repository root after [setup](setup.md). To write your own
+scene, start with [the first film tutorial](../skills/bloodshot/references/first-film.md).
+
+## Starter films
+
+| Film | What it is | Length |
+|---|---|---|
+| [`copper_relay`](../src/examples/flagship/copper_relay.blood) | Pin meets socket at 120 BPM; one contact drives lamp and sound | 2.5 s |
+
+For a minimal 3D path-traced lesson, see [`celadon.blood`](../skills/bloodshot/examples/celadon.blood)
+and [Lesson 2](../skills/bloodshot/references/first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d).
+
+`./scripts/bloodshot list` shows every film under `src/examples/` grouped by folder.
+Only `flagship/` is populated today; the launcher also accepts `bgrep/`, `hex/` and `studies/`.
+
+## Build and render
+
+```sh
+./scripts/bloodshot check                  # the gate: layout, types, DAG, lint, file sizes, tests
+./scripts/bloodshot list                   # every film, by folder
+
+./scripts/bloodshot build copper_relay     # compile a film -> target/copper_relay
+./scripts/bloodshot verify copper_relay    # check all 150 frames on the CPU
+./scripts/bloodshot beats copper_relay     # 1080p stills at every beat
+./scripts/bloodshot render copper_relay    # the full 1080p60 film -> target/copper_relay.mp4
+```
+
+Use the short name regardless of the film’s folder. `verify`, `beats` and `render` build it if needed.
+On macOS, the compiled film also accepts these commands:
+
+```sh
+./target/copper_relay --preview                    # interactive scrubber
+./target/copper_relay --still frame.png --at 1.5s  # one sRGB still
+./target/copper_relay -o out.mp4 --preset master   # export presets: master, social-x, prores, ...
+```
+
+`copper_relay` synthesises its own audio to `target/copper_relay.wav` and needs no external assets.

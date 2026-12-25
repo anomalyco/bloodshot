@@ -1,0 +1,306 @@
+/// CPU jobs use compacted instance slices; GPU jobs use one packet each for both static-frame
+/// hashing and drawing. Each pre-comp draws only its own jobs, in submission order.
+namespace bloodshot
+
+/// Called before the dedup decision (or once per still / shutter tap). Grow geometrically rather
+/// than reallocating for each new birth while an emitter is ramping up.
+pub fn ParticleQueue.prepare(mut q: ParticleQueue) fails { Error } {
+    if q.overflow {
+        fail err(
+            ErrorKind.Host,
+            "Particle budget exceeded: at most $PARTICLE_MAX_DRAWS draws and $PARTICLE_MAX_INSTANCES candidates per frame"
+        )
+    }
+    let max_gpu: u64 = 0
+    for i in 0..q.jobs.len() {
+        particle_forces_validate(q.jobs[i].style.forces)?
+        if std.os.target_os() != 1u8 && q.jobs[i].style.evaluation is ParticleEvaluation.Gpu && q.jobs[i].count > max_gpu {
+            max_gpu = q.jobs[i].count
+        }
+    }
+    if max_gpu > 0 && std.buf.len<ParticleInst>(q.gpu_scratch) < max_gpu {
+        let cap: u64 = 256
+        while cap < max_gpu { cap *= 2 }
+        q.gpu_scratch = std.buf.filled<ParticleInst>(cap, ParticleInst.zero())
+    }
+    if q.cpu_candidates == 0 { return }
+    if std.buf.len<ParticleInst>(q.instances) < q.cpu_candidates {
+        let cap: u64 = 256
+        while cap < q.cpu_candidates { cap *= 2 }
+        q.instances = std.buf.filled<ParticleInst>(cap, ParticleInst.zero())
+    }
+    let offset: u64 = 0
+    for i in 0..q.jobs.len() {
+        let job = q.jobs[i]
+        if job.style.evaluation is ParticleEvaluation.Gpu { continue }
+        let dst = std.buf.slice_mut<ParticleInst>(mut q.instances, offset, q.cpu_candidates)
+        let count = try { job.eval_cpu(mut dst)? } catch {
+            ParticleCapacity { required, available } =>
+                fail err(ErrorKind.Host, "Particle draw needs $required instances; $available available")
+        }
+        q.jobs[i] = ParticleJob { offset, count, ..job }
+        offset += count
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ParticleQueue.has_layer(q: ParticleQueue, layer: u64) -> bool {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].layer == layer && q.jobs[i].count != 0 { return true }
+    }
+    false
+}
+
+/// CPU hashes rendered attributes, not age. GPU hashes the full generator input including
+/// sample time. Batch order, blend, camera and layer ownership all matter.
+@budget(max_heap_allocs: 0)
+pub fn hash_particles(h0: FrameHash, q: ParticleQueue) -> FrameHash {
+    let h = wy_f32s(h0, q.camera)
+    for i in 0..q.jobs.len() {
+        let job = q.jobs[i]
+        if job.count == 0 { continue }
+        let mode: u32 = if job.style.blend is ParticleBlend.Additive { 1 } else { 0 }
+        let gpu = job.style.evaluation is ParticleEvaluation.Gpu
+        if gpu { mode |= 2u32 }
+        h = wy_step(h, job.layer, job.count)
+        h = wy_step(h, pack_u32_pair(mode, f32_canon_bits(job.style.streak_s)), WY_S2)
+        if gpu {
+            h = job.gpu_packet().hash(h)
+            continue
+        }
+        let xs = std.buf.slice<ParticleInst>(q.instances, job.offset, job.offset + job.count)
+        for j in 0..xs.len {
+            let p = xs[j]
+            h = wy_f32x4(h, p.position_size)
+            h = wy_f32x4(h, p.rgba)
+            if job.style.streak_s > 0.0 { h = wy_f32x4(h, p.velocity_rotation) }
+        }
+    }
+    h
+}
+
+/// The Metal emitter receives a packed force program. Reference draws and
+/// portable canvases instead materialize that same program in world space.
+@budget(max_heap_allocs: 0)
+priv fn ParticleJob.eval_cpu(job: ParticleJob, mut dst: [ParticleInst]) -> u64 fails { ParticleCapacity } {
+    let all = ParticleRange { first:0, end:std.u64.MAX }
+    eval_particles(job.system,job.t_ns,all,job.style,mut dst)?
+}
+
+/// The native arm copies each slice before returning. No pointer to Blood storage crosses a flush.
+pub fn ParticleQueue.arm(mut q: ParticleQueue, layer: u64) needs { Host } fails { Error } {
+    for i in 0..q.jobs.len() {
+        let job = q.jobs[i]
+        if job.layer != layer || job.count == 0 { continue }
+        let additive: u32 = if job.style.blend is ParticleBlend.Additive { 1 } else { 0 }
+        // The WGSL host evaluates the birth window with the shared deterministic evaluator.
+        // Only the compacted sprites cross the ABI; projection and blending stay on GPU.
+        let ok = if std.os.target_os() != 1u8 && job.style.evaluation is ParticleEvaluation.Gpu {
+            if std.buf.len<ParticleInst>(q.gpu_scratch) < job.count {
+                let cap: u64 = 256
+                while cap < job.count { cap *= 2 }
+                q.gpu_scratch = std.buf.filled<ParticleInst>(cap, ParticleInst.zero())
+            }
+            let dst = std.buf.slice_mut<ParticleInst>(mut q.gpu_scratch, 0, job.count)
+            let live = try { job.eval_cpu(mut dst)? } catch {
+                ParticleCapacity { .. } => fail err(ErrorKind.Host, "particle budget exceeded")
+            }
+            let none: [ParticleGpuPacket; 0] = []
+            Host.canvas_particles(
+                std.buf.slice<ParticleInst>(q.gpu_scratch, 0, live), q.camera, job.style.streak_s, additive,
+                q.candidates, none
+            )
+        } else if job.style.evaluation is ParticleEvaluation.Gpu {
+            let none: [ParticleInst; 0] = []
+            let packet = [job.gpu_packet()]
+            Host.canvas_particles(none, q.camera, job.style.streak_s, additive, q.candidates, packet)
+        } else {
+            let none: [ParticleGpuPacket; 0] = []
+            let xs = std.buf.slice<ParticleInst>(q.instances, job.offset, job.offset + job.count)
+            Host.canvas_particles(xs, q.camera, job.style.streak_s, additive, q.cpu_candidates, none)
+        }
+        if ok == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas particle upload failed"))
+        }
+    }
+}
+
+test "bloodshot.particles: a held burst hashes by rendered attributes; moving, restyled and refilmed bursts change the frame" {
+    let stage = Stage.new(CompiledTimeline.empty(NS_PER_S))
+    let cam = CameraPose.identity(80.0, 48.0)
+    let seed = FrameHash { lo: 11, hi: 17 }
+    let burst = ParticleSystem { burst: 2, origin: ParticleVec3 { x: 16.0, y: 24.0 } }
+    stage.particles(burst, 0, ParticleStyle {})
+    stage.particle_queue.project(cam)
+    stage.particle_queue.prepare()?
+    let held = hash_particles(seed, stage.particle_queue)
+    let before = std.perf.heap_allocs()
+    stage.begin()
+    stage.particles(burst, ms(500), ParticleStyle {})
+    stage.particle_queue.project(cam)
+    stage.particle_queue.prepare()?
+    assert hash_particles(seed, stage.particle_queue) == held
+    stage.particle_queue.project(CameraPose { zoom: 2.0, ..cam })
+    assert hash_particles(seed, stage.particle_queue) != held
+    stage.begin()
+    stage.particles(burst, 0, ParticleStyle { blend: .Additive })
+    stage.particle_queue.project(cam)
+    stage.particle_queue.prepare()?
+    assert hash_particles(seed, stage.particle_queue) != held
+    stage.begin()
+    stage.particles(ParticleSystem { speed: 10.0, ..burst }, ms(500), ParticleStyle {})
+    stage.particle_queue.project(cam)
+    stage.particle_queue.prepare()?
+    assert hash_particles(seed, stage.particle_queue) != held
+    assert std.perf.heap_allocs() == before
+    stage.particles(ParticleSystem { burst: 1_048_577 }, 0, ParticleStyle {})
+    let refused = try { stage.particle_queue.prepare()?; false } catch {
+        Error { detail, .. } => detail.contains("Particle budget exceeded")
+    }
+    assert refused
+}
+
+test "bloodshot.particles: Metal blends linear circles and trailing capsules on the camera-projected Retina canvas" {
+    provide { ui.WindowHost, Host } {
+        let sh = ui.Window.open(80.0, 48.0, "Particles", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+        assert sh.host_handle() != 0
+        defer sh.close()
+        let stage = Stage.new(CompiledTimeline.empty(NS_PER_S))
+        let red = ParticleSystem {
+            burst: 2, size: ParticleCurve.flat(4.0)
+            origin: ParticleVec3 { x: 22.125, y: 20.125 }
+            color: ParticleGradient.flat(ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 })
+        }
+        let green = ParticleSystem {
+            origin: ParticleVec3 { x: 42.125, y: 20.125 }
+            direction: ParticleVec3 { x: 1.0 }, speed: 10.0
+            color: ParticleGradient.flat(ui.Color { r: 0.0, g: 1.0, b: 0.0, a: 0.5 })
+            ..red
+        }
+        stage.particles(red, 0, ParticleStyle {})
+        stage.particles(green, 0, ParticleStyle { blend: .Additive, streak_s: 0.5 })
+        stage.particle_queue.project(CameraPose { x: 32.0, y: 20.0, zoom: 2.0, ..CameraPose.identity(80.0, 48.0) })
+        stage.particle_queue.prepare()?
+        let blank: [f32; 0] = []
+        let text: [u8; 0] = []
+        canvas_begin(0, false, 0.0, 0)?
+        assert Host.canvas_arm_base(sh.host_handle(), 160, 96, 2.0, blank, 0, 0, 1, blank, blank, 0) == 1
+        stage.particle_queue.arm(0)?
+        let _ = sh.flush_offscreen(text, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+        assert Host.canvas_finish() == 1
+        let buf8 = std.buf.filled<u8>(160 * 96 * 4, 0u8)
+        let pixels = std.buf.slice_mut<u8>(mut buf8, 0, 160 * 96 * 4)
+        assert Host.canvas_read_bgra(mut pixels, 160, 96) == 1
+        // Two half-alpha reds at (40.5, 48.5): sRGB(.75) = 225, alpha = 191. 8 px radius.
+        let center = (48u64 * 160 + 40) * 4
+        assert pixels[center + 2] >= 224 && pixels[center + 2] <= 226
+        assert pixels[center + 3] >= 190 && pixels[center + 3] <= 193
+        let edge = pixels[center + 8 * 4 + 3]
+        assert edge > 100 && edge < 120
+        assert pixels[center + (7 * 160 + 7) * 4 + 3] == 0
+        // Additive green head at 120.5, trail reaches 100.5, no extension ahead or sideways.
+        let head = (48u64 * 160 + 120) * 4
+        assert pixels[head + 1] >= 254 && pixels[head - 20 * 4 + 1] >= 254
+        assert pixels[head + 10 * 4 + 3] == 0 && pixels[head + 10 * 160 * 4 + 3] == 0
+    }
+}
+
+test "bloodshot.particles: GPU-only work hashes the generator without allocating instance storage and fails closed at capacity" {
+    let stage = Stage.new(CompiledTimeline.empty(NS_PER_S))
+    let style = ParticleStyle { evaluation: .Gpu }
+    let system = ParticleSystem { burst: PARTICLE_MAX_INSTANCES.to_u32(), speed: 30.0, spread_deg: 60.0 }
+    let seed = FrameHash { lo: 3, hi: 7 }
+    let before = std.perf.heap_allocs()
+    stage.particles(system, 0, style)
+    stage.particle_queue.prepare()?
+    let start = hash_particles(seed, stage.particle_queue)
+    stage.begin()
+    stage.particles(system, ms(50), style)
+    stage.particle_queue.prepare()?
+    let moved = hash_particles(seed, stage.particle_queue)
+    assert moved != start
+    stage.begin()
+    stage.particles(ParticleSystem { seed: 2, ..system }, ms(50), style)
+    stage.particle_queue.prepare()?
+    assert hash_particles(seed, stage.particle_queue) != moved
+    assert std.buf.len<ParticleInst>(stage.particle_queue.instances) == 0
+    assert std.perf.heap_allocs() == before
+    stage.particles(ParticleSystem { burst: 1 }, 0, style)
+    let rejected = try { stage.particle_queue.prepare()?; false } catch {
+        Error { kind, detail } => kind is ErrorKind.Host && detail.contains("Particle budget exceeded")
+    }
+    assert rejected && stage.dropped == 1
+}
+
+test "bloodshot.particles: fused Metal stays close to CPU across mixed draws, fractional births, early deaths and reverse seeks" {
+    provide { ui.WindowHost, Host } {
+        let sh = ui.Window.open(
+            80.0, 48.0, "Particle evaluation", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
+        )
+        assert sh.host_handle() != 0
+        defer sh.close()
+        let stage = Stage.new(CompiledTimeline.empty(NS_PER_S))
+        let spray = ParticleSystem {
+            seed: 0xcafe_1234_5678_9abc, burst: 13, rate: 127, start_ns: ms(19)
+            life_ns: ms(591), life_random: 0.8
+            shape: ParticleShape.SphereVolume { radius: 9.0 }
+            origin: ParticleVec3 { x: 25.0, y: 20.0 }
+            direction: ParticleVec3 { x: 1.0, y: -0.3, z: 0.2 }
+            speed: 23.0, speed_random: 0.65, spread_deg: 60.0
+            gravity: ParticleVec3 { y: 19.0 }, drag: 0.01
+            size: ParticleCurve { start: 1.0, mid: 2.75, end: 0.1, mid_at: 0.35 }
+            opacity: ParticleCurve { start: 0.5, mid: 0.9, end: 0.2 }
+        }
+        let tail = ParticleSystem {
+            origin: ParticleVec3 { x: 58.0, y: 20.0 }, drag: 2.0
+            shape: ParticleShape.Line { to: ParticleVec3 { x: -5.0, y: 12.0 } }, ..spray
+        }
+        let dot = ParticleSystem { burst: 1, size: ParticleCurve.flat(3.0), origin: ParticleVec3 { x: 4.0, y: 8.0 } }
+        let blank: [f32; 0] = []
+        let text: [u8; 0] = []
+        let bytes: u64 = 160 * 96 * 4
+        let frames = std.buf.filled<u8>(bytes * 6, 0u8)
+        let times = [ms(183), ms(2433), std.u64.MAX - 10, ms(2433), ms(183)]
+        for j in 0..5 {
+            for k in 0..2 {
+                stage.begin()
+                let mode = if k == 0 { ParticleEvaluation.Cpu } else { ParticleEvaluation.Gpu }
+                stage.particles(spray, times[j], ParticleStyle { evaluation: mode })
+                stage.particles(dot, 0, ParticleStyle {})
+                stage.particles(tail, times[j], ParticleStyle { evaluation: mode, blend: .Additive, streak_s: 0.2 })
+                stage.particles(ParticleSystem { origin: ParticleVec3 { x: 76.0, y: 8.0 }, ..dot }, 0, ParticleStyle {})
+                stage.particle_queue.project(CameraPose.identity(80.0, 48.0))
+                stage.particle_queue.prepare()?
+                if k == 1 { assert stage.particle_queue.cpu_candidates == 2 }
+                canvas_begin(0, false, 0.0, 0)?
+                assert Host.canvas_arm_base(sh.host_handle(), 160, 96, 2.0, blank, 0, 0, 1, blank, blank, 0) == 1
+                stage.particle_queue.arm(0)?
+                let _ = sh.flush_offscreen(text, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+                assert Host.canvas_finish() == 1
+                let at = if k == 0 { 0u64 } else { (j + 1) * bytes }
+                let dst = std.buf.slice_mut<u8>(mut frames, at, at + bytes)
+                assert Host.canvas_read_bgra(mut dst, 160, 96) == 1
+            }
+            let gpu = (j + 1) * bytes
+            let lit: u64 = 0
+            let error: u64 = 0
+            for i in 0..bytes {
+                let a = std.buf.get<u8>(frames, i).to_u64()
+                let b = std.buf.get<u8>(frames, gpu + i).to_u64()
+                if b > 0 { lit += 1 }
+                error += if a > b { a - b } else { b - a }
+                if j > 2 { assert b == std.buf.get<u8>(frames, (5 - j) * bytes + i).to_u64() }
+            }
+            assert lit > 1000 && error < bytes / 100
+        }
+        // A bad packet cannot sneak past the native budget by supplying an empty CPU slice.
+        canvas_begin(0, false, 0.0, 0)?
+        assert Host.canvas_arm_base(sh.host_handle(), 160, 96, 2.0, blank, 0, 0, 1, blank, blank, 0) == 1
+        let packet = [stage.particle_queue.jobs[0].gpu_packet()]
+        let none: [ParticleInst; 0] = []
+        assert Host.canvas_particles(none, stage.particle_queue.camera, 0.0, 0, 1, packet) == 0
+        assert c_last_error_str(HostErrorChannel.Canvas).contains("budget")
+        assert Host.canvas_finish() == 0
+    }
+}

@@ -1,0 +1,458 @@
+/// Project document validation and core types for the native `bloodshot project` CLI.
+///
+/// Validates project timelines, media, and nested compositions; unknown verbs and features not
+/// yet ported to Blood return a structured `not_implemented` error (exit 2).
+namespace bloodshot
+
+pub struct ProjChildComp {
+    pub path: str
+    pub doc: PJson
+    pub media: Vec<ProjMediaMetadata>
+    pub rate: Rational
+    pub size_w: i64
+    pub size_h: i64
+}
+
+priv fn proj_find_child_comp(children: [ProjChildComp], path: str) -> Option<u64> {
+    for i in 0..children.len() {
+        if children[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+pub struct ProjValidated {
+    pub rate: Rational
+    pub size_w: i64
+    pub size_h: i64
+    pub media: Vec<ProjMediaMetadata>
+    pub children: Vec<ProjChildComp>
+    pub needs_layout: bool
+    pub pins: Map<str, PJson>
+}
+
+priv fn proj_media_index(media: [ProjMediaMetadata], id: str) -> Option<u64> {
+    for i in 0..media.len() {
+        if media[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn proj_is_exr_sequence(v: PJson) -> bool {
+    pjson_is_obj(v) && (pjson_get_str(v, "type") ?? "") == "exr_sequence"
+}
+
+priv fn proj_is_adjustment_fx(kind: str) -> bool {
+    kind == "grade" || kind == "hsl_secondary" || kind == "invert" || kind == "lut"
+        || kind == "blur" || kind == "film_grain" || kind == "luma_key"
+}
+
+/// Validate a parsed project document against `base` (its parent directory).
+priv fn proj_validate_doc(doc: PJson, base: str, child: bool) -> ProjValidated
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    proj_fields(doc, "$", ["version", "rate", "size", "media", "clips"],
+                ["markers", "groups", "shutter_deg", "shutter_samples", "optical_glow", "events"])?
+    if pjson_get(doc, "optical_glow") is .Some(og) {
+        let _ = proj_optical_glow(og)?
+    }
+    let _ = proj_integer(pjson_get(doc, "shutter_deg") ?? PJson.Int(0), "shutter_deg", 0, 360)?
+    let _ = proj_integer(pjson_get(doc, "shutter_samples") ?? PJson.Int(1), "shutter_samples", 1, 16)?
+    proj_require(pjson_has(doc, "shutter_deg") == pjson_has(doc, "shutter_samples"),
+                 "shutter", "set both shutter_deg and shutter_samples")?
+    let _ = proj_integer(pjson_get(doc, "version") ?? PJson.Null, "version", 1, 1)?
+    let rate = proj_rate_of(doc)?
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(size_items) = size_v else {
+        fail proj_problem("invalid", "size", "expected [width,height]")
+    }
+    proj_require(size_items.len() == 2, "size", "expected [width,height]")?
+    let size_w = proj_integer(size_items[0], "size", 16, 7680)?
+    proj_require(size_w % 2 == 0, "size", "even dimensions required")?
+    let size_h = proj_integer(size_items[1], "size", 16, 7680)?
+    proj_require(size_h % 2 == 0, "size", "even dimensions required")?
+
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    let .Obj(media_entries) = media_obj else {
+        fail proj_problem("invalid", "media", "expected a map of IDs to file paths or generators")
+    }
+    let media: Vec<ProjMediaMetadata> = []
+    let file_ids: Vec<str> = []
+    let file_paths: Vec<str> = []
+    let file_id_set = Set.new<str>()
+    let children = Map.new<str, ProjMediaMetadata>()
+    let child_comps: Vec<ProjChildComp> = []
+    let needs_layout = false
+    let pins = Map.new<str, PJson>()
+    let tracks = Map.new<str, PJson>()
+
+    for i in 0..media_entries.len() {
+        let name = media_entries[i].key
+        let entry = media_entries[i].value
+        proj_identifier_str(name, "media")?
+        let field = "media.$name"
+        if proj_is_comp(entry) {
+            proj_require(!child, field, "only one level of child compositions is supported")?
+            let info = proj_resolve_comp(name, entry, base, field, mut children, mut child_comps)?
+            if info.needs_layout { needs_layout = true }
+            media.push(move info)
+            continue
+        }
+        if pjson_is_obj(entry) && (pjson_get_str(entry, "type") ?? "") == "take" {
+            proj_require(!child, field, "place live takes in the parent timeline")?
+            fail proj_delegate("live take source")
+        }
+        if pjson_is_obj(entry) && (pjson_get_str(entry, "type") ?? "") == "baku" {
+            proj_require(!child, field, "live sources require a top-level linear timeline")?
+            let info = proj_bi_resolve(name, entry, base, field, size_w, size_h, rate)?
+            media.push(move info)
+            continue
+        }
+        if proj_is_exr_sequence(entry) {
+            let info = proj_exr_resolve(name, entry, base, field)?
+            media.push(move info)
+            continue
+        }
+        if pjson_is_obj(entry) {
+            proj_validate_source(entry, field)?
+            let face_opt = proj_source_face(entry, base, field)?
+            let e: Vec<PJsonEntry> = []
+            pjson_obj_push(mut e, "video", PJson.Bool(true))
+            pjson_obj_push(mut e, "audio", PJson.Bool(false))
+            pjson_obj_push(mut e, "generator", pjson_clone(entry))
+            let fsha = ""
+            let src_layout = pjson_has(entry, "animator") || pjson_has(entry, "tracking_em") || pjson_has(entry, "text_path")
+            if face_opt is .Some(pair) {
+                pjson_obj_push(mut e, "font", pair.0)
+                fsha = pair.1
+                src_layout = true
+            }
+            if src_layout { needs_layout = true }
+            media.push(ProjMediaMetadata {
+                id: name.clone(), video: true, audio: false, still: false,
+                is_generator: true, is_comp: false, is_lut: false,
+                width: 0, height: 0, rotation: 0, frames: .None,
+                rate: "", seconds: "", path: "",
+                sha256: "", font_sha256: fsha, needs_layout: src_layout,
+                json: PJson.Obj(move e),
+            })
+            continue
+        }
+        let ps = pjson_as_str(entry) ?? ""
+        proj_require(pjson_is_str(entry) && ps.len() > 0 && !proj_str_has_nul(ps), field, "expected a file path")?
+        let resolved = proj_join_and_resolve(base, ps)
+        let _ = file_id_set.insert(name.clone())
+        file_ids.push(name.clone())
+        file_paths.push(resolved)
+    }
+
+    for mi in 0..media.len() {
+        if pjson_has(media[mi].json, "baku") {
+            let _ = proj_bi_bindings(media.view_of())?
+            break
+        }
+    }
+    proj_validate_text_paths(media_obj)?
+
+    let clips_v = pjson_get(doc, "clips") ?? PJson.Null
+    let .Arr(clips) = clips_v else {
+        fail proj_problem("invalid", "clips", "expected an array")
+    }
+    let clip_opt = [
+        "clock", "speed", "ramp", "audio", "video", "audio_offset_samples",
+        "gain_db", "fade_in", "fade_out", "opacity", "rect", "fit", "fit_align",
+        "effects", "transform", "blend", "pin", "parent", "matte", "matte_visible", "curve_handles",
+    ]
+    let ids = Set.new<str>()
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let key = "clips[$i]"
+        proj_fields(c, key, ["id", "src", "at", "in", "duration", "track"], clip_opt)?
+        let bv = pjson_get(c, "blend") ?? PJson.Str("normal")
+        let bs = pjson_as_str(bv) ?? ""
+        proj_require(pjson_is_str(bv) && proj_is_blend(bs), "$key.blend", "use one of: $PROJ_BLENDS_CSV")?
+        let cid = proj_identifier(pjson_get(c, "id") ?? PJson.Null, "$key.id")?
+        proj_require(!ids.contains(cid), "$key.id", "duplicate clip ID: $cid")?
+        let _ = ids.insert(cid.clone())
+        let src = proj_identifier(pjson_get(c, "src") ?? PJson.Null, "$key.src")?
+        proj_require(pjson_has(media_obj, src), "$key.src", "unknown media ID: $src")?
+        let _ = proj_integer(pjson_get(c, "at") ?? PJson.Null, "$key.at", 0, PROJ_MAX_FRAME)?
+        let _ = proj_integer(pjson_get(c, "in") ?? PJson.Null, "$key.in", 0, PROJ_MAX_FRAME)?
+        let dur = proj_integer(pjson_get(c, "duration") ?? PJson.Null, "$key.duration", 1, PROJ_MAX_FRAME)?
+        let _ = proj_curve_handles(c, key)?
+        let fi = proj_integer(pjson_get(c, "fade_in") ?? PJson.Int(0), "$key.fade_in", 0, dur)?
+        let fo = proj_integer(pjson_get(c, "fade_out") ?? PJson.Int(0), "$key.fade_out", 0, dur)?
+        proj_require(fi + fo <= dur, "$key.fade_out", "fade_in + fade_out cannot exceed the clip duration")?
+        let _ = proj_integer(pjson_get(c, "track") ?? PJson.Null, "$key.track", 0, 65535)?
+        let speed = proj_scalar_speed(pjson_get(c, "speed") ?? PJson.Str("1"), "$key.speed")?
+        let is_file = file_id_set.contains(src)
+        let is_comp = match proj_media_index(media.view_of(), src) {
+            .Some(mi) => media[mi].is_comp
+            .None => false
+        }
+        let is_exr_seq = match proj_media_index(media.view_of(), src) {
+            .Some(mi) => pjson_truthy(pjson_get(media[mi].json, "exr_sequence") ?? PJson.Null),
+            .None => false,
+        }
+        let timed = is_file || is_exr_seq
+        let picture = timed || is_comp
+        for bname in ["video", "audio"] {
+            if pjson_get(c, bname) is .Some(v) {
+                proj_require(pjson_is_bool(v), "$key.$bname", "expected true or false")?
+            }
+        }
+        if pjson_get(c, "audio_offset_samples") is .Some(aov) {
+            let af = "$key.audio_offset_samples"
+            let _ = proj_integer(aov, af, PROJ_AUDIO_OFFSET_MIN, PROJ_AUDIO_OFFSET_MAX)?
+            proj_require(rat_eq(speed, rat_one()) && !pjson_has(c, "ramp"), af,
+                "requires speed 1 without a ramp")?
+        }
+        let clk_v = pjson_get(c, "clock") ?? PJson.Str("time")
+        proj_require(pjson_str_eq(clk_v, "time") || pjson_str_eq(clk_v, "pictures"),
+                     "$key.clock", "expected time or pictures")?
+        if pjson_str_eq(clk_v, "pictures") {
+            proj_require(timed, "$key.clock", "expected a movie, live take or EXR sequence source")?
+            proj_require(rat_eq(speed, rat_one()), "$key.speed", "picture clock requires speed 1")?
+            proj_require(!pjson_has(c, "ramp"), "$key.ramp", "picture clock does not support ramps")?
+        }
+        if rat_le(speed, rat_zero()) {
+            let audio_false = match pjson_get(c, "audio") { .Some(v) => v is .Bool(b) && !b, .None => false }
+            proj_require(audio_false, "$key.audio", "freeze and reverse require explicit audio:false")?
+            proj_require(pjson_get_bool(c, "video", true) && picture, "$key.speed",
+                "freeze and reverse require an enabled movie or comp")?
+        }
+        if proj_is_adjustment(media_obj, c) {
+            proj_check_adjustment(c, key, size_w, size_h, speed)?
+        }
+        if pjson_get(c, "pin") is .Some(pv) {
+            if !pjson_is_null(pv) {
+                let packed = proj_pin_pack(pv, "$key.pin", base, mut tracks, .Some((size_w, size_h)))?
+                if pjson_get(packed, "mesh") is .Some(mesh_v) && pjson_truthy(pjson_clone(mesh_v)) {
+                    let mw = pjson_get_i64(mesh_v, "width") ?? 0
+                    let mh = pjson_get_i64(mesh_v, "height") ?? 0
+                    proj_require(mw == size_w && mh == size_h, "$key.pin",
+                        "surface tracking pixels must match the project canvas")?
+                }
+                pins.insert(cid.clone(), packed)
+            }
+        }
+        let gain_v = pjson_get(c, "gain_db") ?? PJson.Int(0)
+        let gain_ok = match gain_v {
+            .Int(n) => n >= -120 && n <= 36
+            .Float(x) => std.f64.is_finite(x) && x >= -120.0 && x <= 36.0
+            _ => false
+        }
+        proj_require(gain_ok, "$key.gain_db", "expected -120..36")?
+        let op_v = pjson_get(c, "opacity") ?? PJson.Int(0)
+        let op_ok = match op_v {
+            .Int(n) => n >= 0 && n <= 1
+            .Float(x) => std.f64.is_finite(x) && x >= 0.0 && x <= 1.0
+            _ => false
+        }
+        proj_require(op_ok, "$key.opacity", "expected 0..1")?
+        let fit_v = pjson_get(c, "fit") ?? PJson.Str("contain")
+        proj_require(pjson_str_eq(fit_v, "contain") || pjson_str_eq(fit_v, "cover") || pjson_str_eq(fit_v, "stretch"),
+                     "$key.fit", "use contain, cover or stretch")?
+        if pjson_get(c, "fit_align") is .Some(av) {
+            let .Arr(align) = av else { fail proj_problem("invalid", "$key.fit_align", "expected [x,y]") }
+            proj_require(align.len() == 2, "$key.fit_align", "expected [x,y]")?
+            if proj_keyed_fit(c) {
+                proj_require(pjson_str_eq(fit_v, "cover"), "$key.fit_align", "keyed alignment requires cover")?
+            }
+            for axis in 0..2 {
+                let _ = proj_transform_keys_i(align[axis], "$key.fit_align[$axis]", 0, 1)?
+            }
+            proj_require(!pjson_str_eq(fit_v, "stretch") && picture && pjson_get_bool(c, "video", true),
+                "$key.fit_align", "requires a fitted video, image or comp")?
+        }
+        if pjson_get(c, "rect") is .Some(rv) {
+            let .Arr(rect) = rv else { fail proj_problem("invalid", "$key.rect", "use [x,y,width,height]") }
+            proj_require(rect.len() == 4, "$key.rect", "use [x,y,width,height]")?
+            for j in 0..4 {
+                let lo: i64 = if j < 2 { -15360 } else { 2 }
+                let rn = proj_integer(rect[j], "$key.rect", lo, 15360)?
+                proj_require(rn % 2 == 0, "$key.rect", "use even pixel coordinates and dimensions")?
+            }
+        }
+        if pjson_get(c, "transform") is .Some(tv) {
+            let rect = proj_clip_rect(c, size_w, size_h)
+            let curves = proj_pack_transform(tv, "$key.transform", rect, dur)?
+            proj_check_curve_times(c, curves.view_of(), "$key.transform")?
+        }
+    }
+
+    let _ = proj_marker_frames(doc)?
+
+    // Same-track overlap check (stable sort by `at`).
+    let order = Vec.with_capacity<u64>(clips.len())
+    for i in 0..clips.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let aa = pjson_get_i64(clips[a], "at") ?? 0
+        let ab = pjson_get_i64(clips[b], "at") ?? 0
+        if aa < ab { Ordering.Less } else if aa > ab { Ordering.Greater }
+        else if a < b { Ordering.Less } else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let last_end = Map.new<i64, i64>()
+    let last_id = Map.new<i64, str>()
+    for k in 0..order.len() {
+        let c = clips[order[k]]
+        let tr = pjson_get_i64(c, "track") ?? 0
+        let at = pjson_get_i64(c, "at") ?? 0
+        let dur = pjson_get_i64(c, "duration") ?? 0
+        let cid = pjson_get_str(c, "id") ?? ""
+        if last_end.lookup(tr) is .Some(prev_end) {
+            if at < prev_end {
+                let prev_id = last_id.lookup(tr) ?? ""
+                fail proj_problem("overlap", cid, "overlaps $prev_id on track $tr; use another track")
+            }
+        }
+        last_end.insert(tr, at + dur)
+        last_id.insert(tr, cid)
+    }
+
+    // Probe file-backed media and append in `doc.media` order.
+    let probed_cache = Map.new<str, ProjMediaMetadata>()
+    for i in 0..file_ids.len() {
+        let fid = file_ids[i]
+        let fp = file_paths[i]
+        if probed_cache.lookup(fp) is .Some(cached) {
+            let copy = proj_media_clone(cached)
+            copy.id = fid.clone()
+            media.push(move copy)
+        } else {
+            let info = proj_probe_file_media(fid, fp)?
+            probed_cache.insert(fp.clone(), proj_media_clone(info))
+            media.push(move info)
+        }
+    }
+
+    if pjson_get(doc, "events") is .Some(ev_map) {
+        let .Obj(ev_entries) = ev_map else {
+            fail proj_problem("invalid", "events", "expected a map of media IDs to event arrays")
+        }
+        for i in 0..ev_entries.len() {
+            let mid = ev_entries[i].key
+            proj_identifier_str(mid, "events")?
+            let .Some(mi) = proj_media_index(media.view_of(), mid) else {
+                fail proj_problem("invalid", "events.$mid", "unknown media ID: $mid")
+            }
+            if pjson_get(media_obj, mid) is .Some(me) {
+                proj_require(!(pjson_is_obj(me) && pjson_has(me, "events")), "events.$mid",
+                    "events are defined both inline and in the project events map; keep one")?
+            }
+            let fc: Option<i64> = if media[mi].still { .None } else { media[mi].frames }
+            proj_validate_events(ev_entries[i].value, "events.$mid", fc)?
+        }
+    }
+
+    // Per-clip checks against probed media.
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let clip_id = pjson_get_str(c, "id") ?? ""
+        let src_id = pjson_get_str(c, "src") ?? ""
+        let mi = proj_media_index(media.view_of(), src_id) ?? 0
+        let src = media[mi]
+        if (pjson_get_i64(c, "audio_offset_samples") ?? 0) != 0 {
+            proj_require(src.audio, "clips[$i].audio_offset_samples", "source has no audio stream")?
+        }
+        proj_require(!src.is_lut, "clips[$i].src", "use a .cube source in a lut effect, not as a clip")?
+        if pjson_has(c, "fit_align") {
+            proj_require(src.video && src.rotation % 90 == 0, "clips[$i].fit_align",
+                "requires video or image with quarter-turn orientation")?
+        }
+        if pjson_has(c, "ramp") {
+            proj_require(!src.is_comp, "clips[$i].ramp", "use scalar speed for a child composition")?
+            let _ = proj_ramp_pack(c, src, rate, "clips[$i]")?
+        }
+        let speed = proj_scalar_speed(pjson_get(c, "speed") ?? PJson.Str("1"), "clips[$i].speed")?
+        if rat_le(speed, rat_zero()) {
+            proj_require(!src.still && src.video, "clips[$i].speed", "freeze and reverse require a movie, not a still")?
+        }
+        let c_vid = pjson_get_bool(c, "video", true)
+        let c_aud = pjson_get_bool(c, "audio", true)
+        if proj_needs_metal(c)? {
+            proj_require(src.video && c_vid, "clips[$i]",
+                "effects, mattes, tracking, transforms and blending require an enabled video stream")?
+        }
+        let muted = src.audio && !c_vid && !c_aud
+        proj_require(muted || (src.video && c_vid) || (src.audio && c_aud),
+                     "clips[$i]", "no enabled stream available on this source")?
+        let fx_len: i64 = match pjson_get(c, "effects") {
+            .Some(fxv) => pjson_arr_len(fxv).to_i64(),
+            .None => 0,
+        }
+        if pjson_get(c, "effects") is .Some(fx_v) {
+            let vis: Option<[f64; 4]> = if src.video {
+                let vspec = ProjVisibleRectSpec {
+                    is_gen: src.is_generator, src_w: src.width, src_h: src.height,
+                    src_rot: src.rotation, size_w: size_w, size_h: size_h,
+                }
+                .Some(proj_visible_rect(c, vspec))
+            } else {
+                .None
+            }
+            let packed = proj_validate_effects(fx_v, "clips[$i].effects", vis)?
+            let adj = proj_is_adjustment(media_obj, c)
+            if fx_v is .Arr(fx_list) {
+                for j in 0..fx_list.len() {
+                    let ffield = "clips[$i].effects[$j]"
+                    proj_check_curve_times(c, packed[j].view_of(), ffield)?
+                    let ftype = pjson_get_str(fx_list[j], "type") ?? ""
+                    if adj {
+                        let msg = "adjustments support grade, hsl_secondary, invert, lut, blur, film_grain and luma_key"
+                        proj_require(proj_is_adjustment_fx(ftype), "$ffield.type", msg)?
+                        let lk_matte = ftype == "luma_key" && pjson_get_bool(fx_list[j], "matte", false)
+                        proj_require(!lk_matte, "$ffield.matte", "adjustments cannot output a luma key matte")?
+                    }
+                    if ftype == "lut" {
+                        let lsrc = pjson_get_str(fx_list[j], "src") ?? ""
+                        let is_lut = match proj_media_index(media.view_of(), lsrc) { .Some(li) => media[li].is_lut, .None => false }
+                        proj_require(is_lut, "$ffield.src", "expected the media ID of a .cube file")?
+                    }
+                }
+            }
+            proj_require(!pins.contains(clip_id) || fx_len < 16, "clips[$i].effects",
+                "at most 15 effects alongside a tracking pin")?
+        }
+        if pjson_get(c, "pin") is .Some(pin_v) {
+            if pjson_truthy(pin_v) && pjson_has(pin_v, "after_effects") {
+                let _ = proj_integer(pjson_get(pin_v, "after_effects") ?? PJson.Null,
+                    "clips[$i].pin.after_effects", 0, fx_len)?
+            }
+        }
+        if (pjson_get_str(c, "clock") ?? "time") != "pictures" {
+            if src.is_generator || src.still { continue }
+        }
+        if src.is_comp {
+            let cin = pjson_get_i64(c, "in") ?? 0
+            let dur = pjson_get_i64(c, "duration") ?? 1
+            let cid = pjson_get_str(c, "id") ?? ""
+            let cframes = src.frames ?? 0
+            let pos_sp = if rat_gt(speed, rat_zero()) { speed } else { rat_zero() }
+            let (latest_sec, earliest) = try {
+                let dm1 = rat_from_i64(dur - 1)
+                let latest = rat_add(rat_from_i64(cin), rat_mul(pos_sp, dm1)?)?
+                let last_pos = rat_add(rat_from_i64(cin), rat_mul(speed, dm1)?)?
+                (rat_div(latest, rate)?, last_pos)
+            } catch {
+                RationalError { .. } => fail proj_failed("comp sample bounds overflow")
+            }
+            let pic = proj_comp_picture(src.rate, latest_sec)?
+            if pic >= cframes || rat_lt(earliest, rat_zero()) {
+                let p = proj_problem("source_bounds", "clips[$i].duration", "sample outside child project")
+                fail proj_problem_with(move p, "clip", PJson.Str(cid))
+            }
+            continue
+        }
+        proj_check_movie_bounds(c, i, src, rate, speed)?
+    }
+
+    let media_video = Map.new<str, bool>()
+    for i in 0..media.len() {
+        media_video.insert(media[i].id.clone(), media[i].video)
+    }
+    proj_validate_mattes(media_obj, clips.view_of(), media_video)?
+    proj_validate_groups_and_layers(doc, clips.view_of(), size_w, size_h, media_video)?
+    if pins.len() > 0 { proj_pic_bind(doc, media.view_of(), mut pins)? }
+
+    ProjValidated { rate, size_w, size_h, media: move media, children: move child_comps, needs_layout, pins: move pins }
+}

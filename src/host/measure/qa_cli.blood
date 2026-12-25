@@ -1,0 +1,546 @@
+/// Offline `qa` CLI driver combining WCAG 2.3.1 photosensitivity / picture-health scanning over
+/// rendered image sequences with extended signal-level WAV audio QA. Exposed via `src/cli/qa.blood`.
+namespace bloodshot
+
+priv fn qa_usage_text() -> str {
+    let s: str = "Usage: qa [options] [frame1.png frame2.png ...]\n\n"
+    s.push("Run pure-Blood WCAG 2.3.1 flash/picture-health QA and signal-level audio QA.\n\n")
+    s.push("Options:\n")
+    s.push("  --frames DIR           Scan sorted .png/.jpg/.jpeg frames in DIR\n")
+    s.push("  --fps F                Frame rate for picture QA (default 60)\n")
+    s.push("  --max-flashes N        Max allowed flashes per second (default 3, WCAG 2.3.1)\n")
+    s.push("  --small-patch F        Small-patch warning fraction of WCAG window (default 0.02, 0 disables)\n")
+    s.push("  --strict-small-patch   Fail on small-patch flash warnings\n")
+    s.push("  --strict-health        Fail on black head/tail, crushed low-luma, or frozen-frame spans\n")
+    s.push("  --seam                 Compare last frame vs first frame for loop-seam continuity\n")
+    s.push("  --join A.png:B.png     Compare two explicit frames across a cut or join\n")
+    s.push("  --seam-out FILE.png    Write amplified diff PNG for --seam (or --join)\n")
+    s.push("  --flicker              Measure pairwise temporal flicker and single-frame patch pops\n")
+    s.push("  --audio FILE.wav       Run extended signal-level audio QA on a WAV file\n")
+    s.push("  --spec-out FILE.png    Render spectrogram + waveform PNG for --audio\n")
+    s.push("  --cues SPEC            Check A/V sync within +-150 ms: 't1,t2,...' or 'name:sec,...'\n")
+    s.push("  --sections SPEC        Analyze named spans: 'name:start_s:end_s,...'\n")
+    s.push("  --stem NAME=FILE.wav   Add a stem WAV for per-stem section/masking QA (repeatable)\n")
+    s.push("  --chroma               Emit 12-bin normalized chroma (C..B) per section (or full audio)\n")
+    s.push("  --loop                 Treat audio as a seamless loop (check seam_delta, skip edge chops)\n")
+    s.push("  --loop-audio           Run detailed cyclic loop-seam QA (step, slope, RMS, xfade hint)\n")
+    s.push("  --seam-wave-out FILE   Render zoomed loop-seam waveform PNG (requires --loop-audio)\n")
+    s.push("  --allow-sof-cut        Allow intentional hard audio cut at start of file\n")
+    s.push("  --allow-eof-cut        Allow intentional hard audio cut at end of file\n")
+    s.push("  --edge-db F            SOF/EOF hard-chop RMS & peak threshold in dBFS (default -45)\n")
+    s.push("  --hf-step-db F         Max quiet-frame HF noise-floor step in dB (default 6)\n")
+    s.push("  --json                 Emit a single RFC 8259 JSON object\n")
+    s.push("  -h, --help             Show this help text\n")
+    s
+}
+
+priv fn collect_frame_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot list frames directory '$dir'")
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if img_is_image(entry.name) && !img_is_exr(entry.name) { names.push(entry.name.clone()) }
+    }
+    if names.len() == 0 {
+        fail err(ErrorKind.Cli, "no image frames (.png/.jpg/.jpeg) found in '$dir'")
+    }
+    names.sort()
+    for i in 0..names.len() {
+        out.push(std.path.join(dir, names[i]))
+    }
+}
+
+priv fn scan_frame_paths(
+    paths: [str], fps: f64, cfg: PictureQaConfig, want_lumas: bool, mut lumas: Vec<f64>,
+) -> PictureQaReport needs { Host } fails { Error } {
+    let first = load_rgb_image(paths[0])?
+    let w = first.width
+    let h = first.height
+    let sc = PictureQaScanner.new(w, h, fps, cfg)
+    if want_lumas { lumas.push(qa_mean_luma_rgb(first.rgb.view_of())) }
+    sc.push_rgb(first.rgb.view_of())
+    for i in 1..paths.len {
+        let img = load_rgb_image(paths[i])?
+        if img.width != w || img.height != h {
+            fail err(ErrorKind.Verify, "frame '${paths[i]}' is ${img.width}x${img.height}, expected ${w}x${h}")
+        }
+        if want_lumas { lumas.push(qa_mean_luma_rgb(img.rgb.view_of())) }
+        sc.push_rgb(img.rgb.view_of())
+    }
+    sc.finish()
+}
+
+priv fn parse_qa_sections(spec: str) -> Vec<SectionMark> fails { Error } {
+    let out: Vec<SectionMark> = []
+    let parts = spec.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.len() == 0 { continue }
+        let fields = item.split(":")
+        if fields.len() != 3 {
+            fail err(ErrorKind.Cli, "invalid --sections entry '$item': expected name:start_s:end_s")
+        }
+        let name = fields[0].trim()
+        if name.len() == 0 { fail err(ErrorKind.Cli, "empty section name in --sections '$item'") }
+        let start_s = parse_f(fields[1].trim(), "--sections")?
+        let end_s = parse_f(fields[2].trim(), "--sections")?
+        if start_s < 0.0 || !(end_s > start_s) {
+            fail err(ErrorKind.Cli, "invalid --sections range '$item': need 0 <= start_s < end_s")
+        }
+        out.push(SectionMark { name, start_s, end_s })
+    }
+    if out.len() == 0 { fail err(ErrorKind.Cli, "--sections requires at least one name:start_s:end_s") }
+    out
+}
+
+priv fn parse_qa_stem_arg(raw: str) -> (str, str) fails { Error } {
+    let eq = try { raw.find("=")? } catch {
+        NotFound => fail err(ErrorKind.Cli, "invalid --stem '$raw': expected NAME=FILE.wav")
+    }
+    let name = raw[0..eq].trim()
+    let path = raw[eq + 1..raw.len()].trim()
+    if name.len() == 0 || path.len() == 0 {
+        fail err(ErrorKind.Cli, "invalid --stem '$raw': expected NAME=FILE.wav")
+    }
+    (name, path)
+}
+
+priv fn qa_chroma_json(name: str, ch: [f32; 12]) -> str {
+    let s: str = "{\"name\":${std.json.encode(name)},\"bins\":["
+    for i in 0..12 {
+        if i > 0 { s.push(",") }
+        s.push(ff(ch[i].to_f64(), 4u32))
+    }
+    s.push("]}")
+    s
+}
+
+priv struct QaCliOptions {
+    frame_paths: Vec<str> = []
+    frames_dir: str = ""
+    audio_path: str = ""
+    section_marks: Vec<SectionMark> = []
+    stem_specs: Vec<(str, str)> = []
+    want_chroma: bool = false
+    want_loop_audio: bool = false
+    want_seam: bool = false
+    want_flicker: bool = false
+    join_pair: Option<(str, str)> = .None
+    seam_out: str = ""
+    spec_out: str = ""
+    seam_wave_out: str = ""
+    cue_specs: Vec<QaCueSpec> = []
+    fps: f64 = 60.0
+    as_json: bool = false
+    pcfg: PictureQaConfig = PictureQaConfig.default()
+    acfg: AudioQaConfig = AudioQaConfig.default()
+}
+
+priv struct QaRunResults {
+    pic_rep: Option<PictureQaReport> = .None
+    seam_json: str = ""
+    seam_text: str = ""
+    join_json: str = ""
+    join_text: str = ""
+    flicker_rep: Option<QaFlickerSummary> = .None
+    aud_rep: Option<AudioQaReport> = .None
+    sec_reps: Vec<SectionReport> = []
+    chroma_json: str = ""
+    loop_rep: Option<AudioLoopReport> = .None
+    cue_reps: Vec<QaCueResult> = []
+    stem_reps: Vec<StemReport> = []
+}
+
+/// Parses `qa` CLI arguments; returns `.None` when `-h` / `--help` is encountered.
+priv fn parse_qa_args(args: Vec<str>) -> Option<QaCliOptions> fails { Error } {
+    let opts = QaCliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .None
+        } else if a == "--frames" {
+            opts.frames_dir = need_arg(args, mut i, a)?
+        } else if a == "--fps" {
+            opts.fps = parse_f(need_arg(args, mut i, a)?, a)?
+            if opts.fps <= 0.0 || opts.fps > 480.0 {
+                fail err(ErrorKind.Cli, "--fps must be in (0, 480]")
+            }
+        } else if a == "--max-flashes" {
+            let n = qa_parse_max_flashes(need_arg(args, mut i, a)?)?
+            opts.pcfg = PictureQaConfig { max_flashes_per_s: n, ..opts.pcfg }
+        } else if a == "--seam" {
+            opts.want_seam = true
+        } else if a == "--join" {
+            opts.join_pair = .Some(qa_parse_join_arg(need_arg(args, mut i, a)?)?)
+        } else if a == "--seam-out" {
+            opts.seam_out = need_arg(args, mut i, a)?
+        } else if a == "--flicker" {
+            opts.want_flicker = true
+        } else if a == "--spec-out" {
+            opts.spec_out = need_arg(args, mut i, a)?
+        } else if a == "--seam-wave-out" {
+            opts.seam_wave_out = need_arg(args, mut i, a)?
+        } else if a == "--cues" {
+            opts.cue_specs = qa_parse_cues(need_arg(args, mut i, a)?)?
+        } else if a == "--small-patch" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if v < 0.0 || v > 1.0 { fail err(ErrorKind.Cli, "--small-patch must be in [0, 1]") }
+            opts.pcfg = PictureQaConfig { small_patch_fraction: v.to_f32(), ..opts.pcfg }
+        } else if a == "--strict-small-patch" {
+            opts.pcfg = PictureQaConfig { fail_on_small_patch: true, ..opts.pcfg }
+        } else if a == "--strict-health" {
+            opts.pcfg = PictureQaConfig {
+                fail_on_black_edges: true
+                fail_on_low_luma: true
+                fail_on_frozen: true
+                ..opts.pcfg
+            }
+        } else if a == "--audio" {
+            opts.audio_path = need_arg(args, mut i, a)?
+        } else if a == "--sections" {
+            opts.section_marks = parse_qa_sections(need_arg(args, mut i, a)?)?
+        } else if a == "--stem" {
+            opts.stem_specs.push(parse_qa_stem_arg(need_arg(args, mut i, a)?)?)
+        } else if a == "--chroma" {
+            opts.want_chroma = true
+        } else if a == "--loop" {
+            opts.acfg = AudioQaConfig { is_loop: true, ..opts.acfg }
+        } else if a == "--loop-audio" {
+            opts.want_loop_audio = true
+        } else if a == "--allow-sof-cut" {
+            opts.acfg = AudioQaConfig { allow_sof_hard_cut: true, ..opts.acfg }
+        } else if a == "--allow-eof-cut" {
+            opts.acfg = AudioQaConfig { allow_eof_hard_cut: true, ..opts.acfg }
+        } else if a == "--edge-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?.to_f32()
+            opts.acfg = AudioQaConfig { edge_max_rms_dbfs: v, edge_max_peak_dbfs: v, ..opts.acfg }
+        } else if a == "--hf-step-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?.to_f32()
+            if v <= 0.0 { fail err(ErrorKind.Cli, "--hf-step-db must be > 0") }
+            opts.acfg = AudioQaConfig { hf_max_step_db: v, ..opts.acfg }
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a.starts_with("-") {
+            fail err(ErrorKind.Cli, "unknown option '$a'")
+        } else {
+            opts.frame_paths.push(a.clone())
+        }
+        i += 1
+    }
+    .Some(move opts)
+}
+
+priv fn validate_qa_options(mut opts: QaCliOptions) needs { std.sys.Fs } fails { Error } {
+    if opts.frames_dir.len() > 0 {
+        collect_frame_dir(opts.frames_dir, mut opts.frame_paths)?
+    }
+    if opts.frame_paths.len() == 0 && opts.audio_path.len() == 0 && opts.stem_specs.len() == 0 && opts.join_pair is .None {
+        fail err(ErrorKind.Cli, "provide --frames DIR, image paths, --join A:B, --audio FILE.wav, and/or --stem NAME=FILE.wav")
+    }
+    if (opts.want_chroma || opts.want_loop_audio || opts.spec_out.len() > 0) && opts.audio_path.len() == 0 {
+        fail err(ErrorKind.Cli, "--chroma, --loop-audio, and --spec-out require --audio FILE.wav")
+    }
+    if opts.seam_wave_out.len() > 0 && (!opts.want_loop_audio || opts.audio_path.len() == 0) {
+        fail err(ErrorKind.Cli, "--seam-wave-out requires --audio FILE.wav and --loop-audio")
+    }
+    if (opts.want_seam || opts.want_flicker) && opts.frame_paths.len() < 2 {
+        fail err(ErrorKind.Cli, "--seam and --flicker require at least 2 frames")
+    }
+    if opts.seam_out.len() > 0 && !opts.want_seam && opts.join_pair is .None {
+        fail err(ErrorKind.Cli, "--seam-out requires --seam or --join A.png:B.png")
+    }
+    if opts.cue_specs.len() > 0 && (opts.frame_paths.len() == 0 || opts.audio_path.len() == 0) {
+        fail err(ErrorKind.Cli, "--cues requires both frames (--frames DIR) and --audio FILE.wav")
+    }
+}
+
+priv fn qa_run_audio(
+    opts: QaCliOptions, frame_lumas: [f64], mut out: QaRunResults,
+) needs { std.sys.Fs, Host } fails { Error } {
+    let buf = read_wav(opts.audio_path)?
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    let sv = buf.samples.view_of()
+    if opts.section_marks.len() > 0 {
+        out.sec_reps = analyze_sections(sv, sr, opts.section_marks.view_of())
+    }
+    if opts.want_chroma {
+        let cs: str = "["
+        if opts.section_marks.len() > 0 {
+            for mi in 0..opts.section_marks.len() {
+                if mi > 0 { cs.push(",") }
+                let m = opts.section_marks[mi]
+                cs.push(qa_chroma_json(m.name, chroma_profile(sv, sr, m.start_s, m.end_s)))
+            }
+        } else {
+            let dur_s = buf.frames().to_f64() / sr.to_f64()
+            cs.push(qa_chroma_json("full", chroma_profile(sv, sr, 0.0, dur_s)))
+        }
+        cs.push("]")
+        out.chroma_json = cs
+    }
+    if opts.want_loop_audio {
+        out.loop_rep = .Some(check_audio_loop_seam(sv, sr))
+    }
+    if opts.spec_out.len() > 0 {
+        qa_write_spectrogram(opts.spec_out, sv, sr)?
+    }
+    if opts.seam_wave_out.len() > 0 {
+        qa_write_seam_waveform(opts.seam_wave_out, sv, sr)?
+    }
+    if opts.cue_specs.len() > 0 {
+        out.cue_reps = qa_analyze_cues(opts.cue_specs.view_of(), frame_lumas, opts.fps, sv, sr)
+    }
+    out.aud_rep = .Some(analyze_audio_qa(buf, AudioGateConfig.default(), opts.acfg))
+}
+
+priv fn qa_run_stems(opts: QaCliOptions) -> Vec<StemReport> needs { std.sys.Fs } fails { Error } {
+    let inputs_v: Vec<StemInput> = Vec.with_capacity(opts.stem_specs.len())
+    let stem_sr: u32 = 0u32
+    let max_f: u64 = 0
+    for si in 0..opts.stem_specs.len() {
+        let (sname, spath) = (opts.stem_specs[si].0.clone(), opts.stem_specs[si].1.clone())
+        let sbuf = read_wav(spath)?
+        let sr = if sbuf.sample_rate == 0u32 { audio.SR } else { sbuf.sample_rate }
+        if stem_sr == 0u32 {
+            stem_sr = sr
+        } else if sr != stem_sr {
+            fail err(ErrorKind.Verify, "stem '$sname' is ${sr} Hz, expected ${stem_sr} Hz")
+        }
+        if sbuf.frames() > max_f { max_f = sbuf.frames() }
+        inputs_v.push(StemInput { name: sname, samples: move sbuf.samples })
+    }
+    let marks_use: Vec<SectionMark> = if opts.section_marks.len() > 0 {
+        opts.section_marks.clone()
+    } else {
+        [SectionMark { name: "full", start_s: 0.0, end_s: max_f.to_f64() / stem_sr.to_f64() }]
+    }
+    analyze_stems(inputs_v.view_of(), stem_sr, marks_use.view_of())
+}
+
+priv fn execute_qa_checks(opts: QaCliOptions) -> QaRunResults needs { std.sys.Fs, Host } fails { Error } {
+    let out = QaRunResults {}
+    let frame_lumas: Vec<f64> = []
+    if opts.frame_paths.len() > 0 {
+        out.pic_rep = .Some(scan_frame_paths(
+            opts.frame_paths.view_of(), opts.fps, opts.pcfg, opts.cue_specs.len() > 0, mut frame_lumas,
+        )?)
+    }
+    if opts.want_seam {
+        let last_p = opts.frame_paths[opts.frame_paths.len() - 1].clone()
+        let first_p = opts.frame_paths[0].clone()
+        let sr_rep = qa_run_seam_pair(last_p, first_p, opts.seam_out)?
+        out.seam_json = qa_seam_json(sr_rep, last_p, first_p, opts.seam_out)
+        out.seam_text = qa_seam_summary("seam", sr_rep, opts.seam_out)
+    }
+    if opts.join_pair is .Some((ja, jb)) {
+        let j_out = if opts.want_seam { "" } else { opts.seam_out.clone() }
+        let jr_rep = qa_run_seam_pair(ja, jb, j_out)?
+        out.join_json = qa_seam_json(jr_rep, ja, jb, j_out)
+        out.join_text = qa_seam_summary("join", jr_rep, j_out)
+    }
+    if opts.want_flicker {
+        out.flicker_rep = .Some(qa_scan_flicker(opts.frame_paths.view_of())?)
+    }
+    if opts.audio_path.len() > 0 {
+        qa_run_audio(opts, frame_lumas.view_of(), mut out)?
+    }
+    if opts.stem_specs.len() > 0 {
+        out.stem_reps = qa_run_stems(opts)?
+    }
+    out
+}
+
+priv fn format_qa_json(opts: QaCliOptions, res: QaRunResults, passed: bool, pic_out: str, aud_out: str) -> str {
+    let out: str = "{\"passed\":$passed,\"picture\":$pic_out,\"audio\":$aud_out"
+    if opts.section_marks.len() > 0 && opts.audio_path.len() > 0 {
+        out.push(",\"sections\":[")
+        for si in 0..res.sec_reps.len() {
+            if si > 0 { out.push(",") }
+            out.push(res.sec_reps[si].to_json())
+        }
+        out.push("]")
+    }
+    if res.stem_reps.len() > 0 {
+        out.push(",\"stems\":[")
+        for si in 0..res.stem_reps.len() {
+            if si > 0 { out.push(",") }
+            out.push(res.stem_reps[si].to_json())
+        }
+        out.push("]")
+    }
+    if opts.want_chroma { out.push(",\"chroma\":${res.chroma_json}") }
+    if res.loop_rep is .Some(lr) { out.push(",\"loop_seam\":${lr.to_json()}") }
+    if res.seam_json.len() > 0 { out.push(",\"seam\":${res.seam_json}") }
+    if res.join_json.len() > 0 { out.push(",\"join\":${res.join_json}") }
+    if res.flicker_rep is .Some(fr) { out.push(",\"flicker\":${qa_flicker_json(fr)}") }
+    if opts.spec_out.len() > 0 { out.push(",\"spec_out\":${std.json.encode(opts.spec_out)}") }
+    if opts.seam_wave_out.len() > 0 { out.push(",\"seam_wave_out\":${std.json.encode(opts.seam_wave_out)}") }
+    if opts.cue_specs.len() > 0 { out.push(",\"cues\":${qa_cues_json(res.cue_reps.view_of())}") }
+    out.push("}\n")
+    out
+}
+
+priv fn write_qa_text(
+    opts: QaCliOptions, res: QaRunResults, pic_out: str, aud_out: str,
+) needs { std.sys.Stdio } fails { Error } {
+    if pic_out.len() > 0 { measure_stdout("$pic_out\n")? }
+    if aud_out.len() > 0 { measure_stdout("$aud_out\n")? }
+    if res.seam_text.len() > 0 { measure_stdout("${res.seam_text}\n")? }
+    if res.join_text.len() > 0 { measure_stdout("${res.join_text}\n")? }
+    if res.flicker_rep is .Some(fr) { measure_stdout("${qa_flicker_summary(fr)}\n")? }
+    if opts.spec_out.len() > 0 { measure_stdout("spec_out: ${opts.spec_out}\n")? }
+    if opts.seam_wave_out.len() > 0 { measure_stdout("seam_wave_out: ${opts.seam_wave_out}\n")? }
+    for ci in 0..res.cue_reps.len() {
+        measure_stdout("${qa_cue_summary(res.cue_reps[ci])}\n")?
+    }
+    for si in 0..res.sec_reps.len() {
+        let r = res.sec_reps[si]
+        let lufs = ff(r.integrated_lufs.to_f64(), 2u32)
+        let rms = ff(r.rms_dbfs.to_f64(), 2u32)
+        measure_stdout("section ${r.name} [${r.start_s}..${r.end_s}s]: LUFS=$lufs rms=${rms}dBFS clicks=${r.click_count}\n")?
+    }
+    for si in 0..res.stem_reps.len() {
+        measure_stdout("stem ${res.stem_reps[si].name}: ${res.stem_reps[si].to_json()}\n")?
+    }
+    if opts.want_chroma { measure_stdout("chroma: ${res.chroma_json}\n")? }
+    if res.loop_rep is .Some(lr) { measure_stdout("loop_seam: ${lr.to_json()}\n")? }
+}
+
+priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Host } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(qa_usage_text())
+        return 2u8
+    }
+    let res: Result<u8, Error> = try {
+        let .Some(opts) = parse_qa_args(args)? else {
+            measure_stdout(qa_usage_text())?
+            return 0u8
+        }
+        validate_qa_options(mut opts)?
+        let run = execute_qa_checks(opts)?
+        let (pic_ok, pic_out) = match run.pic_rep {
+            .Some(p) => (p.passed, if opts.as_json { p.to_json() } else { p.summary() })
+            .None => (true, if opts.as_json { "null" } else { "" })
+        }
+        let (aud_ok, aud_out) = match run.aud_rep {
+            .Some(a) => (a.passed, if opts.as_json { a.to_json() } else { a.summary() })
+            .None => (true, if opts.as_json { "null" } else { "" })
+        }
+        let loop_ok = match run.loop_rep { .Some(lr) => lr.ok, .None => true }
+        let passed = pic_ok && aud_ok && loop_ok
+        if opts.as_json {
+            measure_stdout(format_qa_json(opts, run, passed, pic_out, aud_out))?
+        } else {
+            write_qa_text(opts, run, pic_out, aud_out)?
+        }
+        Result.Ok(if passed { 0u8 } else { 1u8 })
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        Result.Ok(code) => code
+        Result.Err(e) => {
+            std.sys.Stdio.eprintln("qa: ${e.detail}")
+            if e.kind == ErrorKind.Cli { 2u8 } else { 1u8 }
+        }
+    }
+}
+
+/// Entry point invoked by `src/cli/qa.blood`.
+pub fn run_qa_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } {
+    run_qa_args(std.os.args())
+}
+
+test "qa.cli: validates args and emits JSON for audio and PNG frame sequences" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-cli")
+        let root = "target/qa-cli-test-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_help = run_qa_args(["--help"])
+        let out_help = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_help == 0u8 && out_help.contains("Usage: qa")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_bad = run_qa_args(["--fps", "0"])
+        assert rc_bad == 2u8
+
+        let f0 = std.path.join(root, "f00.png")
+        let f1 = std.path.join(root, "f01.png")
+        let rgb: Vec<u8> = Vec.filled(4 * 4 * 3, 128u8)
+        save_rgb_png(f0, bloodshot.measure.RgbImage { width: 4u32, height: 4u32, rgb: rgb.clone() })?
+        save_rgb_png(f1, bloodshot.measure.RgbImage { width: 4u32, height: 4u32, rgb: move rgb })?
+
+        let wav = std.path.join(root, "tone.wav")
+        let tone = synthesize_sine_stereo(48000u32, 0.5, 997.0, db_to_linear(-16.0))
+        write_wav_i16(wav, tone)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_ok = run_qa_args([
+            "--frames", root.clone(), "--fps", "24", "--audio", wav.clone(), "--allow-sof-cut",
+            "--allow-eof-cut", "--json"
+        ])
+        let out_ok = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_ok == 0u8
+        let parsed = std.json.decode<std.json.Value>(out_ok)?
+        assert parsed is std.json.Value.Object { .. }
+        assert out_ok.contains("\"passed\":true") && !out_ok.contains("\"sections\":")
+        assert !out_ok.contains("\"seam\":") && !out_ok.contains("\"join\":")
+        assert !out_ok.contains("\"flicker\":") && !out_ok.contains("\"cues\":")
+        assert !out_ok.contains("\"spec_out\":") && !out_ok.contains("\"seam_wave_out\":")
+
+        let rc_bad_sw = run_qa_args(["--audio", wav.clone(), "--seam-wave-out", "w.png"])
+        assert rc_bad_sw == 2u8
+        let rc_bad_so = run_qa_args(["--frames", root.clone(), "--seam-out", "d.png"])
+        assert rc_bad_so == 2u8
+        let rc_bad_cue = run_qa_args(["--audio", wav.clone(), "--cues", "0.1"])
+        assert rc_bad_cue == 2u8
+
+        let loop_wav = std.path.join(root, "loop.wav")
+        let loop_tone = synthesize_sine_stereo(48000u32, 0.5, 400.0, db_to_linear(-16.0))
+        write_wav_i16(loop_wav, loop_tone)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_ext = run_qa_args([
+            "--audio", loop_wav.clone(), "--sections", "a:0:0.25,b:0.25:0.5",
+            "--stem", "lead=$loop_wav", "--stem", "ref=$wav",
+            "--chroma", "--loop-audio", "--allow-sof-cut", "--allow-eof-cut", "--json",
+        ])
+        let out_ext = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_ext == 0u8
+        let parsed_ext = std.json.decode<std.json.Value>(out_ext)?
+        assert parsed_ext is std.json.Value.Object { .. }
+        assert out_ext.contains("\"sections\":[") && out_ext.contains("\"stems\":[")
+        assert out_ext.contains("\"chroma\":[") && out_ext.contains("\"loop_seam\":{\"ok\":true")
+
+        let out_dir = std.path.join(root, "out")
+        std.sys.Fs.make_dir_all(out_dir)?
+        let diff_png = std.path.join(out_dir, "seam.png")
+        let wave_png = std.path.join(out_dir, "wave.png")
+        let spec_png = std.path.join(out_dir, "spec.png")
+        let f0_p = std.path.join(root, "f00.png")
+        let f1_p = std.path.join(root, "f01.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_new = run_qa_args([
+            "--frames", root.clone(), "--fps", "24", "--max-flashes", "2",
+            "--seam", "--seam-out", diff_png.clone(), "--join", "$f0_p:$f1_p", "--flicker",
+            "--audio", loop_wav.clone(), "--loop-audio",
+            "--spec-out", spec_png.clone(), "--seam-wave-out", wave_png.clone(),
+            "--cues", "start:0.05", "--allow-sof-cut", "--allow-eof-cut", "--json",
+        ])
+        let out_new = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_new == 0u8
+        assert std.json.decode<std.json.Value>(out_new)? is std.json.Value.Object { .. }
+        assert out_new.contains("\"seam\":{") && out_new.contains("\"join\":{")
+        assert out_new.contains("\"flicker\":{\"pairs\":1") && out_new.contains("\"cues\":[")
+        assert std.sys.Fs.exists(diff_png)? && std.sys.Fs.exists(wave_png)? && std.sys.Fs.exists(spec_png)?
+    }
+}

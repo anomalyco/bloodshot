@@ -1,0 +1,638 @@
+/// Pure-Blood 3D mesh clearance, signed-distance, and vertex-motion QA.
+///
+/// Builds a flat-array median-split triangle BVH (`TriBvh3D`) over a transformed `Mesh3D` with
+/// exact Ericson point-to-triangle squared distance (evaluated in `f64`) and a 3-ray parity
+/// majority-vote sign estimate for closed meshes. Also checks per-vertex speed and acceleration
+/// across three consecutive poses (`check_vertex_motion`) to catch single-frame pops or jumps.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap` until wired into the CLI.
+namespace bloodshot
+
+priv const CL_LEAF_MAX: u64 = 4
+priv const CL_SURF_EPS: f32 = 1.0e-6f32
+priv const CL_RAY_EPS: f64 = 1.0e-12
+
+/// Flat BVH node. `count > 0` denotes a leaf over `tri_order[left_or_first .. left_or_first + count]`;
+/// `count == 0` denotes an internal node whose children sit at `left_or_first` and `left_or_first + 1`.
+@derive(Copy)
+priv struct ClBvhNode {
+    min_x: f32
+    min_y: f32
+    min_z: f32
+    max_x: f32
+    max_y: f32
+    max_z: f32
+    left_or_first: u32
+    count: u32
+}
+
+@derive(Copy)
+priv struct ClBuildTask {
+    node_idx: u64
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct ClClosest {
+    dist_sq: f64
+    point: V3
+    tri_idx: u32
+}
+
+/// Flat-array median-split triangle BVH in world space over a `Mesh3D`.
+pub struct TriBvh3D {
+    priv v0: Vec<V3>
+    priv v1: Vec<V3>
+    priv v2: Vec<V3>
+    priv tri_order: Vec<u32>
+    priv nodes: Vec<ClBvhNode>
+}
+
+/// Result of `check_mesh_clearance`. `min_dist` is signed (negative when penetrating, `0` when
+/// touching, positive when separated); `max_penetration` is `max(0, -min_dist)`.
+@derive(Copy)
+pub struct ClearanceReport {
+    pub min_dist: f32
+    pub max_penetration: f32
+    pub penetrating_verts: u64
+    pub worst_vert_idx: u64
+    pub worst_point: V3
+    pub ok: bool
+}
+
+/// Result of `check_vertex_motion` across three consecutive vertex poses separated by `dt_s`.
+@derive(Copy)
+priv struct VertexMotionReport {
+    pub max_speed: f32
+    pub max_accel: f32
+    pub worst_speed_idx: u64
+    pub worst_accel_idx: u64
+    pub ok: bool
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cl_v3_finite(p: V3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cl_min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cl_max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cl_axis_val(p: V3, axis: u64) -> f32 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+@derive(Copy)
+priv struct ClPartition { start: u64, end: u64, k: u64, axis: u64 }
+
+@derive(Copy)
+priv struct ClSpan { start: u64, end: u64 }
+
+priv struct ClRay { ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, idx: f64, idy: f64, idz: f64 }
+
+@derive(Copy)
+priv struct MotionLimits { dt_s: f32, max_speed: f32, max_accel: f32 }
+
+/// Deterministic in-place quickselect so `order[p.k]` holds the `p.k`-th centroid along `p.axis`.
+priv fn cl_nth_element(mut order: Vec<u32>, centroids: [V3], p: ClPartition) {
+    if p.end <= p.start + 1 { return }
+    let lo = p.start
+    let hi = p.end - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pivot = cl_axis_val(centroids[order[mid].to_u64()], p.axis)
+        // 3-way partition around `pivot` handles many equal centroids in linear time.
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i <= gt {
+            let val = cl_axis_val(centroids[order[i].to_u64()], p.axis)
+            if val < pivot {
+                let tmp = order[lt]
+                order[lt] = order[i]
+                order[i] = tmp
+                lt += 1
+                i += 1
+            } else if val > pivot {
+                let tmp = order[i]
+                order[i] = order[gt]
+                order[gt] = tmp
+                if gt == 0 { break }
+                gt -= 1
+            } else {
+                i += 1
+            }
+        }
+        if p.k < lt {
+            hi = lt - 1
+        } else if p.k > gt {
+            lo = gt + 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn cl_range_bounds(v0: [V3], v1: [V3], v2: [V3], order: [u32], span: ClSpan) -> (f32, f32, f32, f32, f32, f32) {
+    let mnx = std.f32.INFINITY
+    let mny = std.f32.INFINITY
+    let mnz = std.f32.INFINITY
+    let mxx = -std.f32.INFINITY
+    let mxy = -std.f32.INFINITY
+    let mxz = -std.f32.INFINITY
+    for i in span.start..span.end {
+        let t = order[i].to_u64()
+        let a = v0[t]
+        let b = v1[t]
+        let c = v2[t]
+        mnx = cl_min_f32(mnx, cl_min_f32(a.x, cl_min_f32(b.x, c.x)))
+        mny = cl_min_f32(mny, cl_min_f32(a.y, cl_min_f32(b.y, c.y)))
+        mnz = cl_min_f32(mnz, cl_min_f32(a.z, cl_min_f32(b.z, c.z)))
+        mxx = cl_max_f32(mxx, cl_max_f32(a.x, cl_max_f32(b.x, c.x)))
+        mxy = cl_max_f32(mxy, cl_max_f32(a.y, cl_max_f32(b.y, c.y)))
+        mxz = cl_max_f32(mxz, cl_max_f32(a.z, cl_max_f32(b.z, c.z)))
+    }
+    (mnx, mny, mnz, mxx, mxy, mxz)
+}
+
+/// Builds a flat-array median-split BVH over `mesh` transformed into world space by `xf`.
+/// Out-of-bounds indices and triangles with non-finite transformed vertices are skipped.
+priv fn TriBvh3D.build(mesh: Mesh3D, xf: Transform3D) -> TriBvh3D {
+    let nv = mesh.positions.len()
+    let n_raw = mesh.indices.len() / 3
+    let v0: Vec<V3> = Vec.with_capacity(n_raw)
+    let v1: Vec<V3> = Vec.with_capacity(n_raw)
+    let v2: Vec<V3> = Vec.with_capacity(n_raw)
+    let centroids: Vec<V3> = Vec.with_capacity(n_raw)
+    let tri_order: Vec<u32> = Vec.with_capacity(n_raw)
+
+    let inv3: f32 = 1.0f32 / 3.0f32
+    for t in 0..n_raw {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let a = xf.point(mesh.positions[i0])
+        let b = xf.point(mesh.positions[i1])
+        let c = xf.point(mesh.positions[i2])
+        if !cl_v3_finite(a) || !cl_v3_finite(b) || !cl_v3_finite(c) { continue }
+        let idx = v0.len().to_u32()
+        v0.push(a)
+        v1.push(b)
+        v2.push(c)
+        centroids.push(v3((a.x + b.x + c.x) * inv3, (a.y + b.y + c.y) * inv3, (a.z + b.z + c.z) * inv3))
+        tri_order.push(idx)
+    }
+
+    let nt = v0.len()
+    let nodes: Vec<ClBvhNode> = []
+    if nt == 0 {
+        return TriBvh3D { v0, v1, v2, tri_order, nodes }
+    }
+
+    nodes.reserve(nt * 2)
+    let dummy = ClBvhNode {
+        min_x: 0.0, min_y: 0.0, min_z: 0.0,
+        max_x: 0.0, max_y: 0.0, max_z: 0.0,
+        left_or_first: 0u32, count: 0u32,
+    }
+    nodes.push(dummy)
+
+    let stack: Vec<ClBuildTask> = [ClBuildTask { node_idx: 0, start: 0, end: nt }]
+    while stack.len() > 0 {
+        let task = stack.pop() catch { NotFound => break }
+        let start = task.start
+        let end = task.end
+        let count = end - start
+        let (mnx, mny, mnz, mxx, mxy, mxz) = cl_range_bounds(
+            v0.view_of(), v1.view_of(), v2.view_of(), tri_order.view_of(), ClSpan { start, end },
+        )
+        if count <= CL_LEAF_MAX {
+            nodes[task.node_idx] = ClBvhNode {
+                min_x: mnx, min_y: mny, min_z: mnz,
+                max_x: mxx, max_y: mxy, max_z: mxz,
+                left_or_first: start.to_u32(),
+                count: count.to_u32(),
+            }
+            continue
+        }
+
+        let cmnx = std.f32.INFINITY
+        let cmny = std.f32.INFINITY
+        let cmnz = std.f32.INFINITY
+        let cmxx = -std.f32.INFINITY
+        let cmxy = -std.f32.INFINITY
+        let cmxz = -std.f32.INFINITY
+        for i in start..end {
+            let ct = centroids[tri_order[i].to_u64()]
+            cmnx = cl_min_f32(cmnx, ct.x); cmxx = cl_max_f32(cmxx, ct.x)
+            cmny = cl_min_f32(cmny, ct.y); cmxy = cl_max_f32(cmxy, ct.y)
+            cmnz = cl_min_f32(cmnz, ct.z); cmxz = cl_max_f32(cmxz, ct.z)
+        }
+        let ex = cmxx - cmnx
+        let ey = cmxy - cmny
+        let ez = cmxz - cmnz
+        let axis: u64 = if ex >= ey && ex >= ez { 0 } else if ey >= ez { 1 } else { 2 }
+        let mid = start + count / 2
+        cl_nth_element(mut tri_order, centroids.view_of(), ClPartition { start, end, k: mid, axis })
+
+        let left_idx = nodes.len()
+        nodes.push(dummy)
+        nodes.push(dummy)
+        nodes[task.node_idx] = ClBvhNode {
+            min_x: mnx, min_y: mny, min_z: mnz,
+            max_x: mxx, max_y: mxy, max_z: mxz,
+            left_or_first: left_idx.to_u32(),
+            count: 0u32,
+        }
+        stack.push(ClBuildTask { node_idx: left_idx + 1, start: mid, end })
+        stack.push(ClBuildTask { node_idx: left_idx, start, end: mid })
+    }
+
+    TriBvh3D { v0, v1, v2, tri_order, nodes }
+}
+
+/// Exact squared distance from `p` to AABB `n` in `f64`.
+@inline @budget(max_heap_allocs: 0)
+priv fn cl_aabb_dist_sq(n: ClBvhNode, px: f64, py: f64, pz: f64) -> f64 {
+    let dx = if px < n.min_x.to_f64() { n.min_x.to_f64() - px }
+             else if px > n.max_x.to_f64() { px - n.max_x.to_f64() }
+             else { 0.0 }
+    let dy = if py < n.min_y.to_f64() { n.min_y.to_f64() - py }
+             else if py > n.max_y.to_f64() { py - n.max_y.to_f64() }
+             else { 0.0 }
+    let dz = if pz < n.min_z.to_f64() { n.min_z.to_f64() - pz }
+             else if pz > n.max_z.to_f64() { pz - n.max_z.to_f64() }
+             else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Exact closest point on triangle `(a, b, c)` to `p` (Ericson, Real-Time Collision Detection 5.1.5).
+@budget(max_heap_allocs: 0)
+priv fn cl_point_tri_closest(p: V3, a: V3, b: V3, c: V3) -> (f64, V3) {
+    let px = p.x.to_f64(); let py = p.y.to_f64(); let pz = p.z.to_f64()
+    let ax = a.x.to_f64(); let ay = a.y.to_f64(); let az = a.z.to_f64()
+    let bx = b.x.to_f64(); let by = b.y.to_f64(); let bz = b.z.to_f64()
+    let cx = c.x.to_f64(); let cy = c.y.to_f64(); let cz = c.z.to_f64()
+
+    let abx = bx - ax; let aby = by - ay; let abz = bz - az
+    let acx = cx - ax; let acy = cy - ay; let acz = cz - az
+    let apx = px - ax; let apy = py - ay; let apz = pz - az
+
+    let d1 = abx * apx + aby * apy + abz * apz
+    let d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (apx * apx + apy * apy + apz * apz, a)
+    }
+
+    let bpx = px - bx; let bpy = py - by; let bpz = pz - bz
+    let d3 = abx * bpx + aby * bpy + abz * bpz
+    let d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 && d4 <= d3 {
+        return (bpx * bpx + bpy * bpy + bpz * bpz, b)
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom > 0.0 { d1 / denom } else { 0.0 }
+        let qx = ax + v * abx; let qy = ay + v * aby; let qz = az + v * abz
+        let ex = px - qx; let ey = py - qy; let ez = pz - qz
+        return (ex * ex + ey * ey + ez * ez, v3(qx.to_f32(), qy.to_f32(), qz.to_f32()))
+    }
+
+    let cpx = px - cx; let cpy = py - cy; let cpz = pz - cz
+    let d5 = abx * cpx + aby * cpy + abz * cpz
+    let d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 && d5 <= d6 {
+        return (cpx * cpx + cpy * cpy + cpz * cpz, c)
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom > 0.0 { d2 / denom } else { 0.0 }
+        let qx = ax + w * acx; let qy = ay + w * acy; let qz = az + w * acz
+        let ex = px - qx; let ey = py - qy; let ez = pz - qz
+        return (ex * ex + ey * ey + ez * ez, v3(qx.to_f32(), qy.to_f32(), qz.to_f32()))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 0.0 { (d4 - d3) / denom } else { 0.0 }
+        let qx = bx + w * (cx - bx); let qy = by + w * (cy - by); let qz = bz + w * (cz - bz)
+        let ex = px - qx; let ey = py - qy; let ez = pz - qz
+        return (ex * ex + ey * ey + ez * ez, v3(qx.to_f32(), qy.to_f32(), qz.to_f32()))
+    }
+
+    let sum = va + vb + vc
+    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 }
+    let v = vb * inv
+    let w = vc * inv
+    let qx = ax + abx * v + acx * w
+    let qy = ay + aby * v + acy * w
+    let qz = az + abz * v + acz * w
+    let ex = px - qx; let ey = py - qy; let ez = pz - qz
+    (ex * ex + ey * ey + ez * ez, v3(qx.to_f32(), qy.to_f32(), qz.to_f32()))
+}
+
+priv fn cl_closest(bvh: TriBvh3D, p: V3) -> ClClosest {
+    let best = ClClosest { dist_sq: std.f64.INFINITY, point: p, tri_idx: 0u32 }
+    if bvh.nodes.len() == 0 || !cl_v3_finite(p) { return best }
+    let px = p.x.to_f64(); let py = p.y.to_f64(); let pz = p.z.to_f64()
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1
+    stack[0] = 0u32
+
+    while sp > 0 {
+        sp -= 1
+        let node = bvh.nodes[stack[sp].to_u64()]
+        if cl_aabb_dist_sq(node, px, py, pz) >= best.dist_sq { continue }
+        if node.count > 0u32 {
+            let first = node.left_or_first.to_u64()
+            let last = first + node.count.to_u64()
+            for i in first..last {
+                let ti = bvh.tri_order[i]
+                let tu = ti.to_u64()
+                let (d2, q) = cl_point_tri_closest(p, bvh.v0[tu], bvh.v1[tu], bvh.v2[tu])
+                if d2 < best.dist_sq {
+                    best = ClClosest { dist_sq: d2, point: q, tri_idx: ti }
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            let ri = li + 1u32
+            let dl = cl_aabb_dist_sq(bvh.nodes[li.to_u64()], px, py, pz)
+            let dr = cl_aabb_dist_sq(bvh.nodes[ri.to_u64()], px, py, pz)
+            if dl < dr {
+                if dr < best.dist_sq && sp < 64 { stack[sp] = ri; sp += 1 }
+                if dl < best.dist_sq && sp < 64 { stack[sp] = li; sp += 1 }
+            } else {
+                if dl < best.dist_sq && sp < 64 { stack[sp] = li; sp += 1 }
+                if dr < best.dist_sq && sp < 64 { stack[sp] = ri; sp += 1 }
+            }
+        }
+    }
+    best
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cl_ray_aabb(n: ClBvhNode, r: ClRay) -> bool {
+    let tx0 = (n.min_x.to_f64() - r.ox) * r.idx
+    let tx1 = (n.max_x.to_f64() - r.ox) * r.idx
+    let tmin = std.f64.min(tx0, tx1)
+    let tmax = std.f64.max(tx0, tx1)
+    let ty0 = (n.min_y.to_f64() - r.oy) * r.idy
+    let ty1 = (n.max_y.to_f64() - r.oy) * r.idy
+    tmin = std.f64.max(tmin, std.f64.min(ty0, ty1))
+    tmax = std.f64.min(tmax, std.f64.max(ty0, ty1))
+    let tz0 = (n.min_z.to_f64() - r.oz) * r.idz
+    let tz1 = (n.max_z.to_f64() - r.oz) * r.idz
+    tmin = std.f64.max(tmin, std.f64.min(tz0, tz1))
+    tmax = std.f64.min(tmax, std.f64.max(tz0, tz1))
+    tmax >= std.f64.max(tmin, 0.0)
+}
+
+/// Möller-Trumbore ray-triangle hit test for `t > 0` (double-sided).
+@budget(max_heap_allocs: 0)
+priv fn cl_ray_tri_hit(r: ClRay, a: V3, b: V3, c: V3) -> bool {
+    let e1x = b.x.to_f64() - a.x.to_f64()
+    let e1y = b.y.to_f64() - a.y.to_f64()
+    let e1z = b.z.to_f64() - a.z.to_f64()
+    let e2x = c.x.to_f64() - a.x.to_f64()
+    let e2y = c.y.to_f64() - a.y.to_f64()
+    let e2z = c.z.to_f64() - a.z.to_f64()
+    let hx = r.dy * e2z - r.dz * e2y
+    let hy = r.dz * e2x - r.dx * e2z
+    let hz = r.dx * e2y - r.dy * e2x
+    let det = e1x * hx + e1y * hy + e1z * hz
+    if det.abs() < CL_RAY_EPS { return false }
+    let inv = 1.0 / det
+    let sx = r.ox - a.x.to_f64()
+    let sy = r.oy - a.y.to_f64()
+    let sz = r.oz - a.z.to_f64()
+    let u = inv * (sx * hx + sy * hy + sz * hz)
+    if u < 0.0 || u > 1.0 { return false }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = inv * (r.dx * qx + r.dy * qy + r.dz * qz)
+    if v < 0.0 || u + v > 1.0 { return false }
+    let t = inv * (e2x * qx + e2y * qy + e2z * qz)
+    t > CL_RAY_EPS
+}
+
+priv fn cl_ray_parity_odd(bvh: TriBvh3D, p: V3, dx: f64, dy: f64, dz: f64) -> bool {
+    if bvh.nodes.len() == 0 { return false }
+    let ray = ClRay {
+        ox: p.x.to_f64(), oy: p.y.to_f64(), oz: p.z.to_f64(),
+        dx, dy, dz, idx: 1.0 / dx, idy: 1.0 / dy, idz: 1.0 / dz,
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1
+    stack[0] = 0u32
+    let hits: u64 = 0
+    while sp > 0 {
+        sp -= 1
+        let node = bvh.nodes[stack[sp].to_u64()]
+        if !cl_ray_aabb(node, ray) { continue }
+        if node.count > 0u32 {
+            let first = node.left_or_first.to_u64()
+            let last = first + node.count.to_u64()
+            for i in first..last {
+                let tu = bvh.tri_order[i].to_u64()
+                if cl_ray_tri_hit(ray, bvh.v0[tu], bvh.v1[tu], bvh.v2[tu]) {
+                    hits += 1
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            if sp < 64 { stack[sp] = li + 1u32; sp += 1 }
+            if sp < 64 { stack[sp] = li; sp += 1 }
+        }
+    }
+    (hits & 1) == 1
+}
+
+/// Exact unsigned squared distance from `p` to the nearest triangle in `bvh` (`INFINITY` if empty).
+priv fn cl_build_bvh(mesh: Mesh3D, xf: Transform3D) -> TriBvh3D { TriBvh3D.build(mesh, xf) }
+priv fn cl_distance_sq(bvh: TriBvh3D, p: V3) -> f32 { bvh.distance_sq(p) }
+priv fn cl_signed_distance(bvh: TriBvh3D, p: V3) -> f32 { bvh.signed_distance(p) }
+
+priv fn TriBvh3D.distance_sq(bvh: TriBvh3D, p: V3) -> f32 {
+    cl_closest(bvh, p).dist_sq.to_f32()
+}
+
+/// Signed distance from `p` to a closed mesh `bvh` (negative inside, `0` on surface, positive outside).
+/// Uses a 3-ray parity majority vote along slightly tilted non-axis-aligned directions so shared
+/// edges and axis-aligned box diagonals cannot flip the sign, regardless of triangle winding.
+priv fn TriBvh3D.signed_distance(bvh: TriBvh3D, p: V3) -> f32 {
+    if bvh.nodes.len() == 0 || !cl_v3_finite(p) { return std.f32.INFINITY }
+    let d = std.f64.sqrt(cl_closest(bvh, p).dist_sq).to_f32()
+    if d <= CL_SURF_EPS { return 0.0 }
+    let root = bvh.nodes[0]
+    if p.x < root.min_x || p.x > root.max_x ||
+       p.y < root.min_y || p.y > root.max_y ||
+       p.z < root.min_z || p.z > root.max_z {
+        return d
+    }
+    let votes: u64 = 0
+    if cl_ray_parity_odd(bvh, p, 1.0, 0.0013719, 0.0029173) { votes += 1 }
+    if cl_ray_parity_odd(bvh, p, 0.0023311, 1.0, 0.0017923) { votes += 1 }
+    if cl_ray_parity_odd(bvh, p, 0.0019377, 0.0027119, 1.0) { votes += 1 }
+    if votes >= 2 { -d } else { d }
+}
+
+/// Checks clearance and interpenetration between two transformed meshes `a` and `b`.
+///
+/// Evaluates signed distance symmetrically: all vertices of `a` against `b`, all vertices of `b`
+/// against `a`, plus triangle centroids of both meshes so coplanar-edge overlaps (where corners
+/// lie right on the other mesh's boundary) still report true interior penetration depth.
+/// `penetrating_verts` counts vertices (across `a` and `b`) strictly inside the opposing mesh;
+/// `worst_vert_idx` records the vertex index of the deepest/closest vertex in `a` (or in `b` when
+/// a vertex of `b` is strictly worse, with ties favoring `a`).
+priv fn check_mesh_clearance(
+    a: Mesh3D, xf_a: Transform3D, b: Mesh3D, xf_b: Transform3D, min_gap: f32,
+) -> ClearanceReport {
+    let bvh_b = TriBvh3D.build(b, xf_b)
+    let bvh_a = TriBvh3D.build(a, xf_a)
+    if bvh_a.nodes.len() == 0 || bvh_b.nodes.len() == 0 {
+        return ClearanceReport {
+            min_dist: std.f32.INFINITY,
+            max_penetration: 0.0,
+            penetrating_verts: 0,
+            worst_vert_idx: 0,
+            worst_point: v3(0.0, 0.0, 0.0),
+            ok: std.f32.is_finite(min_gap),
+        }
+    }
+
+    let min_dist = std.f32.INFINITY
+    let pen_verts: u64 = 0
+    let worst_idx: u64 = 0
+    let worst_pt = v3(0.0, 0.0, 0.0)
+
+    for i in 0..a.positions.len() {
+        let p = xf_a.point(a.positions[i])
+        if !cl_v3_finite(p) { continue }
+        let sd = bvh_b.signed_distance(p)
+        if sd < -CL_SURF_EPS { pen_verts += 1 }
+        if sd < min_dist {
+            min_dist = sd
+            worst_idx = i
+            worst_pt = p
+        }
+    }
+
+    for j in 0..b.positions.len() {
+        let p = xf_b.point(b.positions[j])
+        if !cl_v3_finite(p) { continue }
+        let sd = bvh_a.signed_distance(p)
+        if sd < -CL_SURF_EPS { pen_verts += 1 }
+        if sd < min_dist {
+            min_dist = sd
+            worst_idx = j
+            worst_pt = p
+        }
+    }
+
+    // Also probe triangle centroids to catch overlaps whose vertices sit on the opposing boundary.
+    let inv3: f32 = 1.0f32 / 3.0f32
+    for t in 0..bvh_a.v0.len() {
+        let p0 = bvh_a.v0[t]; let p1 = bvh_a.v1[t]; let p2 = bvh_a.v2[t]
+        let c = v3((p0.x + p1.x + p2.x) * inv3, (p0.y + p1.y + p2.y) * inv3, (p0.z + p1.z + p2.z) * inv3)
+        let sd = bvh_b.signed_distance(c)
+        if sd < min_dist {
+            min_dist = sd
+            worst_pt = c
+        }
+    }
+    for t in 0..bvh_b.v0.len() {
+        let p0 = bvh_b.v0[t]; let p1 = bvh_b.v1[t]; let p2 = bvh_b.v2[t]
+        let c = v3((p0.x + p1.x + p2.x) * inv3, (p0.y + p1.y + p2.y) * inv3, (p0.z + p1.z + p2.z) * inv3)
+        let sd = bvh_a.signed_distance(c)
+        if sd < min_dist {
+            min_dist = sd
+            worst_pt = c
+        }
+    }
+
+    let max_pen = if min_dist < 0.0 { -min_dist } else { 0.0 }
+    let ok = std.f32.is_finite(min_dist) && std.f32.is_finite(min_gap) && min_dist >= min_gap
+    ClearanceReport {
+        min_dist,
+        max_penetration: max_pen,
+        penetrating_verts: pen_verts,
+        worst_vert_idx: worst_idx,
+        worst_point: worst_pt,
+        ok,
+    }
+}
+
+/// Checks per-vertex speed and acceleration across three consecutive poses separated by `dt_s`.
+/// Speed is `max(|curr - prev|, |next - curr|) / dt_s` so a single-frame spike is never canceled
+/// by a central difference; acceleration is `|next - 2*curr + prev| / dt_s^2`.
+priv fn check_vertex_motion(prev: [V3], curr: [V3], next: [V3], lim: MotionLimits) -> VertexMotionReport {
+    let dt_s = lim.dt_s
+    let n = curr.len()
+    let same_len = prev.len() == n && next.len() == n
+    let dt_ok = std.f32.is_finite(dt_s) && dt_s > 0.0
+    if !same_len || !dt_ok {
+        return VertexMotionReport {
+            max_speed: if !dt_ok { std.f32.INFINITY } else { 0.0 },
+            max_accel: if !dt_ok { std.f32.INFINITY } else { 0.0 },
+            worst_speed_idx: 0,
+            worst_accel_idx: 0,
+            ok: false,
+        }
+    }
+    let inv_dt = 1.0 / dt_s.to_f64()
+    let inv_dt2 = inv_dt * inv_dt
+    let best_v: f64 = 0.0
+    let best_a: f64 = 0.0
+    let best_vi: u64 = 0
+    let best_ai: u64 = 0
+    let all_finite = true
+
+    for i in 0..n {
+        let p0 = prev[i]; let p1 = curr[i]; let p2 = next[i]
+        if !cl_v3_finite(p0) || !cl_v3_finite(p1) || !cl_v3_finite(p2) {
+            all_finite = false
+            best_v = std.f64.INFINITY; best_vi = i
+            best_a = std.f64.INFINITY; best_ai = i
+            break
+        }
+        let d0x = p1.x.to_f64() - p0.x.to_f64()
+        let d0y = p1.y.to_f64() - p0.y.to_f64()
+        let d0z = p1.z.to_f64() - p0.z.to_f64()
+        let d1x = p2.x.to_f64() - p1.x.to_f64()
+        let d1y = p2.y.to_f64() - p1.y.to_f64()
+        let d1z = p2.z.to_f64() - p1.z.to_f64()
+        let s0 = std.f64.sqrt(d0x * d0x + d0y * d0y + d0z * d0z) * inv_dt
+        let s1 = std.f64.sqrt(d1x * d1x + d1y * d1y + d1z * d1z) * inv_dt
+        let sp = if s0 > s1 { s0 } else { s1 }
+        let ax = d1x - d0x
+        let ay = d1y - d0y
+        let az = d1z - d0z
+        let ac = std.f64.sqrt(ax * ax + ay * ay + az * az) * inv_dt2
+        if sp > best_v { best_v = sp; best_vi = i }
+        if ac > best_a { best_a = ac; best_ai = i }
+    }
+
+    let mv = best_v.to_f32()
+    let ma = best_a.to_f32()
+    let ok = all_finite && mv <= lim.max_speed && ma <= lim.max_accel
+    VertexMotionReport {
+        max_speed: mv,
+        max_accel: ma,
+        worst_speed_idx: best_vi,
+        worst_accel_idx: best_ai,
+        ok,
+    }
+}

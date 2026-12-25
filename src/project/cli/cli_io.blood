@@ -1,0 +1,248 @@
+/// JSON file loading, response builders, and frame-receipt comparison for project CLI.
+namespace bloodshot
+
+// ---------------------------------------------------------------------------
+// CLI response builders
+// ---------------------------------------------------------------------------
+
+priv fn proj_read_json_file(path: str) -> PJson needs { std.sys.Fs } fails { ProjError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, path, "cannot read file: $path"))
+        }
+        std.Malformed { .. } => fail proj_failed("invalid UTF-8 in file: $path")
+    }
+    // `cli.read` uses `utf-8-sig` (strips one BOM) then `parse_json` (strips one more if present).
+    if text.len() >= 3 && text.byte(0) == 0xefu8 && text.byte(1) == 0xbbu8 && text.byte(2) == 0xbfu8 {
+        return proj_parse_json(text[3..text.len()])?
+    }
+    proj_parse_json(text)?
+}
+
+priv fn proj_summary_entries(doc: PJson) -> Vec<PJsonEntry> fails { ProjError } {
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "ok", PJson.Bool(true))
+    pjson_obj_push(mut out, "revision", PJson.Str(proj_revision(doc)?))
+    pjson_obj_push(mut out, "frames", PJson.Int(proj_extent(doc)))
+    pjson_obj_push(mut out, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    pjson_obj_push(mut out, "size", pjson_get(doc, "size") ?? PJson.Null)
+    let nclips = pjson_arr_len(pjson_get(doc, "clips") ?? PJson.Null).to_i64()
+    pjson_obj_push(mut out, "clips", PJson.Int(nclips))
+    let markers = proj_marker_frames(doc)?
+    pjson_obj_push(mut out, "markers", PJson.Obj(move markers))
+    if pjson_get(doc, "optical_glow") is .Some(og) {
+        pjson_obj_push(mut out, "optical_glow", proj_optical_glow(og)?)
+    }
+    out
+}
+
+priv fn proj_append_hashes(mut out: Vec<PJsonEntry>, media: [ProjMediaMetadata], pins: Map<str, PJson>)
+    needs { std.sys.Fs } fails { ProjError } {
+    let shas: Vec<PJsonEntry> = []
+    let fshas: Vec<PJsonEntry> = []
+    for i in 0..media.len() {
+        let m = media[i]
+        let digest = if m.is_comp {
+            m.sha256.clone()
+        } else if m.path.len() > 0 {
+            proj_fingerprint_file(m.path)?
+        } else {
+            let gen = pjson_get(m.json, "generator") ?? PJson.Null
+            proj_revision(gen)?
+        }
+        pjson_obj_push(mut shas, m.id, PJson.Str(digest))
+        if m.font_sha256.len() > 0 {
+            pjson_obj_push(mut fshas, m.id, PJson.Str(m.font_sha256.clone()))
+        }
+    }
+    pjson_obj_push(mut out, "sha256", PJson.Obj(move shas))
+    if pins.len() > 0 {
+        let tshas: Vec<PJsonEntry> = []
+        let keys = pins.keys()
+        for i in 0..keys.len() {
+            let pv = pins.lookup(keys[i].clone()) ?? PJson.Null
+            let pstr = pjson_get_str(pv, "path") ?? ""
+            pjson_obj_push(mut tshas, keys[i].clone(), PJson.Str(proj_fingerprint_file(pstr)?))
+        }
+        pjson_obj_push(mut out, "track_sha256", PJson.Obj(move tshas))
+    }
+    if fshas.len() > 0 {
+        pjson_obj_push(mut out, "font_sha256", PJson.Obj(move fshas))
+    }
+}
+
+priv fn proj_compact_clip(clip: PJson) -> PJson {
+    let keep = [
+        "id", "src", "track", "at", "in", "duration", "clock", "speed", "video", "audio",
+        "audio_offset_samples", "parent", "blend", "matte", "matte_source", "matte_visible",
+        "fit", "rect", "source_frame", "source_seconds", "comp_frame", "picture", "pts_ns",
+        "picture_audio_offset_samples",
+    ]
+    let row: Vec<PJsonEntry> = []
+    for i in 0..keep.len() {
+        if pjson_get(clip, keep[i]) is .Some(v) {
+            pjson_obj_push(mut row, keep[i], move v)
+        }
+    }
+    if pjson_get(clip, "ramp") is .Some(rv) {
+        let klen = pjson_arr_len(pjson_get(rv, "keys") ?? PJson.Null).to_i64()
+        pjson_obj_push(mut row, "ramp_keys", PJson.Int(klen))
+    }
+    if pjson_get(clip, "transform") is .Some(tv) {
+        if tv is .Obj(entries) {
+            let ch: Vec<PJson> = []
+            for i in 0..entries.len() { ch.push(PJson.Str(entries[i].key.clone())) }
+            pjson_obj_push(mut row, "channels", PJson.Arr(move ch))
+        }
+    }
+    if pjson_get(clip, "effects") is .Some(ev) {
+        if ev is .Arr(items) {
+            if items.len() > 0 {
+                let names: Vec<PJson> = []
+                for i in 0..items.len() {
+                    names.push(pjson_get(items[i], "type") ?? PJson.Null)
+                }
+                pjson_obj_push(mut row, "effects", PJson.Arr(move names))
+            }
+        }
+    }
+    if pjson_has(clip, "pin") {
+        pjson_obj_push(mut row, "pinned", PJson.Bool(true))
+    }
+    if pjson_get(clip, "pose") is .Some(pv) {
+        let pe = pjson_obj_entries(pv)
+        if pjson_find(pe.view_of(), "mesh") is .Some(mi) {
+            let me = pjson_obj_entries(pe[mi].value)
+            let _ = pjson_obj_remove(mut me, "vertices")
+            let _ = pjson_obj_remove(mut me, "confidence")
+            pe[mi] = PJsonEntry { key: "mesh", value: PJson.Obj(move me) }
+        }
+        if pjson_find(pe.view_of(), "path") is .Some(pi) {
+            let p2 = pjson_without_field(pe[pi].value, "commands")
+            pe[pi] = PJsonEntry { key: "path", value: move p2 }
+        }
+        if pjson_find(pe.view_of(), "glyph") is .Some(gi) {
+            let g2 = pjson_without_field(pe[gi].value, "commands")
+            pe[gi] = PJsonEntry { key: "glyph", value: move g2 }
+        }
+        pjson_obj_push(mut row, "pose", PJson.Obj(move pe))
+    }
+    PJson.Obj(move row)
+}
+
+pub struct ProjFrameReceipt {
+    pub start: i64
+    pub end: i64
+    pub w: i64
+    pub h: i64
+    pub rate: Rational
+    pub fmt: str
+    pub alpha: str
+    pub hashes: Vec<str>
+}
+
+priv fn proj_parse_frame_receipt(result: PJson, name: str) -> ProjFrameReceipt fails { ProjError } {
+    let ok_true = match pjson_get(result, "ok") { .Some(v) => v is .Bool(b) && b, .None => false }
+    proj_require(pjson_is_obj(result) && ok_true && pjson_has(result, "frame_hashes"),
+                 name, "expected a successful project render --frame-hashes JSON receipt")?
+    let proof = pjson_get(result, "frame_hashes") ?? PJson.Null
+    proj_fields(proof, "$name.frame_hashes", ["start", "sha256", "format", "alpha"], [])?
+    let start = proj_integer(pjson_get(proof, "start") ?? PJson.Null, "$name.start", 0, PROJ_MAX_FRAME)?
+    let n = proj_integer(pjson_get(result, "frames") ?? PJson.Null, "$name.frames", 1, 100_000)?
+    let span_v = pjson_get(result, "range") ?? PJson.Null
+    let span_ok = false
+    if span_v is .Arr(sp) {
+        if sp.len() == 2 {
+            if sp[0] is .Int(s0) {
+                if sp[1] is .Int(s1) {
+                    span_ok = s0 == start && s1 == start + n
+                }
+            }
+        }
+    }
+    proj_require(span_ok, "$name.range", "inconsistent frame range")?
+    let size_v = pjson_get(result, "size") ?? PJson.Null
+    let w: i64 = 0
+    let h: i64 = 0
+    let size_ok = false
+    if size_v is .Arr(sz) {
+        if sz.len() == 2 {
+            if sz[0] is .Int(sw) {
+                if sz[1] is .Int(sh) {
+                    if sw >= 16 && sw <= 7680 && sh >= 16 && sh <= 7680 {
+                        w = sw; h = sh; size_ok = true
+                    }
+                }
+            }
+        }
+    }
+    proj_require(size_ok, "$name.size", "expected render dimensions")?
+    proj_require(pjson_has(result, "rate"), "$name.rate", "expected project rate")?
+    let fmt = pjson_get_str(proof, "format") ?? ""
+    let alpha = pjson_get_str(proof, "alpha") ?? ""
+    let fmt_ok = ((fmt == "bgra8" || fmt == "ayuv64") && (alpha == "opaque" || alpha == "straight"))
+        || (fmt == "rgba16f" && (alpha == "opaque" || alpha == "associated"))
+        || ((fmt == "nv12" || fmt == "p010") && alpha == "opaque")
+    proj_require(fmt_ok, "$name.frame_hashes",
+                 "expected BGRA8 or AYUV64 (opaque or straight), NV12 or P010 (opaque), or RGBA16F (opaque or associated)")?
+    let hv = pjson_get(proof, "sha256") ?? PJson.Null
+    let .Arr(hitems) = hv else {
+        fail proj_problem("invalid", "$name.sha256", "expected one SHA-256 digest per frame")
+    }
+    proj_require(hitems.len() == n.to_u64(), "$name.sha256", "expected one SHA-256 digest per frame")?
+    let hashes = Vec.with_capacity<str>(hitems.len())
+    for i in 0..hitems.len() {
+        let hs = pjson_as_str(hitems[i]) ?? ""
+        proj_require(pjson_is_str(hitems[i]) && proj_is_lower_hex64(hs), "$name.sha256",
+                     "expected one SHA-256 digest per frame")?
+        hashes.push(hs)
+    }
+    let rate = proj_rate_of(result)?
+    ProjFrameReceipt { start, end: start + n, w, h, rate, fmt, alpha, hashes: move hashes }
+}
+
+priv fn proj_compare_frames(before: PJson, after: PJson) -> PJson fails { ProjError } {
+    let a = proj_parse_frame_receipt(before, "before")?
+    let b = proj_parse_frame_receipt(after, "after")?
+    proj_require(a.start == b.start && a.end == b.end, "range", "render receipts must have the same range")?
+    proj_require(a.w == b.w && a.h == b.h, "size", "render receipts must have the same size")?
+    proj_require(rat_eq(a.rate, b.rate), "rate", "render receipts must have the same rate")?
+    proj_require(a.fmt == b.fmt, "format", "render receipts must have the same format")?
+    proj_require(a.alpha == b.alpha, "alpha", "render receipts must have the same alpha")?
+    let d_start: Vec<i64> = []
+    let d_end: Vec<i64> = []
+    let changed: i64 = 0
+    for i in 0..a.hashes.len() {
+        if a.hashes[i] == b.hashes[i] { continue }
+        let frame = a.start + i.to_i64()
+        changed += 1
+        let m = d_end.len()
+        if m > 0 && d_end[m - 1] == frame {
+            d_end[m - 1] = frame + 1
+        } else {
+            d_start.push(frame)
+            d_end.push(frame + 1)
+        }
+    }
+    let dirty: Vec<PJson> = []
+    for i in 0..d_start.len() {
+        dirty.push(PJson.Arr([PJson.Int(d_start[i]), PJson.Int(d_end[i])]))
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "ok", PJson.Bool(true))
+    pjson_obj_push(mut out, "range", PJson.Arr([PJson.Int(a.start), PJson.Int(a.end)]))
+    pjson_obj_push(mut out, "frames", PJson.Int(a.hashes.len().to_i64()))
+    pjson_obj_push(mut out, "identical", PJson.Bool(changed == 0))
+    pjson_obj_push(mut out, "changed_frames", PJson.Int(changed))
+    pjson_obj_push(mut out, "dirty", PJson.Arr(move dirty))
+    PJson.Obj(move out)
+}
+
+priv fn proj_wrap_ok(entries: Vec<PJsonEntry>) -> PJson {
+    let out = Vec.with_capacity<PJsonEntry>(entries.len() + 1)
+    pjson_obj_push(mut out, "ok", PJson.Bool(true))
+    for i in 0..entries.len() {
+        out.push(PJsonEntry { key: entries[i].key.clone(), value: pjson_clone(entries[i].value) })
+    }
+    PJson.Obj(move out)
+}

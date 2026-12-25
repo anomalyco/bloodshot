@@ -1,0 +1,176 @@
+/// Voice sidechain ducking (with optional lookahead) and active-RMS voice leveling.
+namespace bloodshot
+
+/// Configuration for automatic lookahead sidechain ducking inside `MixGraph`.
+/// `depth_db` specifies attenuation in dB (negative by convention, e.g. `-8.0`; public entry
+/// points normalize its magnitude via `.abs()` for backward compatibility).
+@derive(Copy)
+pub struct DuckConfig {
+    pub depth_db: f32 = -8.0
+    pub lookahead_ms: f32 = 8.0
+    pub attack_ms: f32 = 6.0
+    pub release_ms: f32 = 130.0
+    pub thresh_db: f32 = -34.0
+}
+
+/// Normalized sidechain-ducker parameters in one unit family (milliseconds, non-negative
+/// attenuation magnitude `depth_db >= 0.0`).
+@derive(Copy)
+priv struct DuckSpec {
+    depth_db: f32
+    lookahead_ms: f32
+    det_attack_ms: f32
+    attack_ms: f32
+    release_ms: f32
+    thresh_db: f32
+}
+
+/// Smoothly ducks `target` (music/SFX bed) around `spec.thresh_db` using a 9 dB smoothstep soft
+/// knee (starting at `thresh_db - 3 dB` and reaching full depth at `thresh_db + 6 dB`).
+/// `spec.depth_db` must be a non-negative attenuation magnitude in dB (callers normalize sign at
+/// the public boundary); values `<= 0.0` or non-finite are a no-op. All time constants are in ms.
+priv fn duck_by_impl(mut target: audio.Buffer, sidechain: audio.Buffer, spec: DuckSpec) {
+    let depth_abs: f64 = spec.depth_db.to_f64()
+    if !(depth_abs > 0.0) || !std.f64.is_finite(depth_abs) { return }
+    let t_frames = target.samples.len() / 2
+    let sc_frames = sidechain.samples.len() / 2
+    if t_frames == 0 || sc_frames == 0 { return }
+
+    let t_sr = audio_rate_or_default(target.sample_rate)
+    let sc_sr = audio_rate_or(sidechain.sample_rate, t_sr)
+    let sr = t_sr.to_f64()
+    let ratio = sc_sr.to_f64() / sr
+    let la_frames: u64 = (std.num.max<f64>(spec.lookahead_ms.to_f64(), 0.0) * 0.001 * sr + 0.5).to_u64()
+
+    let det_att = std.f64.exp(-1.0 / std.num.max<f64>(spec.det_attack_ms.to_f64() * 0.001 * sr, 1.0))
+    let det_rel = std.f64.exp(-1.0 / std.num.max<f64>(0.018 * sr, 1.0))
+    let gr_att = std.f64.exp(-1.0 / std.num.max<f64>(std.num.max<f64>(spec.attack_ms.to_f64(), 0.1) * 0.001 * sr, 1.0))
+    let gr_rel = std.f64.exp(-1.0 / std.num.max<f64>(std.num.max<f64>(spec.release_ms.to_f64(), 1.0) * 0.001 * sr, 1.0))
+    let thresh = spec.thresh_db.to_f64()
+
+    let env_sq: f64 = 0.0
+    let cur_gr_db: f64 = 0.0
+    for fi in 0..t_frames {
+        let probe_f = fi + la_frames
+        let sc_pwr: f64 = 0.0
+        if sc_sr == t_sr {
+            if probe_f < sc_frames {
+                let sl = sidechain.samples[probe_f * 2].to_f64()
+                let sr_v = sidechain.samples[probe_f * 2 + 1].to_f64()
+                sc_pwr = (sl * sl + sr_v * sr_v) * 0.5
+            }
+        } else {
+            let si = (probe_f.to_f64() * ratio).to_u64()
+            if si < sc_frames {
+                let sl = sidechain.samples[si * 2].to_f64()
+                let sr_v = sidechain.samples[si * 2 + 1].to_f64()
+                sc_pwr = (sl * sl + sr_v * sr_v) * 0.5
+            }
+        }
+        let dc = if sc_pwr > env_sq { det_att } else { det_rel }
+        env_sq = sc_pwr + dc * (env_sq - sc_pwr)
+
+        let sc_db = linear_to_db(std.f64.sqrt(env_sq)).to_f64()
+        let over = sc_db - (thresh - 3.0)
+        let want_gr_db: f64 = if over <= 0.0 {
+            0.0
+        } else {
+            let u = audio.clamp_f64(over / 9.0, 0.0, 1.0)
+            depth_abs * u * u * (3.0 - 2.0 * u)
+        }
+        let gc = if want_gr_db > cur_gr_db { gr_att } else { gr_rel }
+        cur_gr_db = want_gr_db + gc * (cur_gr_db - want_gr_db)
+
+        if cur_gr_db > 0.0001 {
+            let g: f32 = db_to_linear((-cur_gr_db).to_f32())
+            let idx = fi * 2
+            target.samples[idx] = target.samples[idx] * g
+            target.samples[idx + 1] = target.samples[idx + 1] * g
+        }
+    }
+}
+
+/// Applies lookahead sidechain ducking from a `DuckConfig`, normalizing `cfg.depth_db` to a
+/// non-negative magnitude once at the boundary.
+priv fn duck_by_config(mut target: audio.Buffer, sidechain: audio.Buffer, cfg: DuckConfig) {
+    duck_by_impl(mut target, sidechain, DuckSpec {
+        depth_db: cfg.depth_db.abs()
+        lookahead_ms: cfg.lookahead_ms
+        det_attack_ms: 2.5
+        attack_ms: cfg.attack_ms
+        release_ms: cfg.release_ms
+        thresh_db: cfg.thresh_db
+    })
+}
+
+/// Smoothly ducks `target` against `sidechain` with zero lookahead. `depth_db` is normalized to
+/// its magnitude (accepts either `-10.0` or `10.0` for 10 dB of attenuation).
+pub fn duck_by(
+    mut target: audio.Buffer,
+    sidechain: audio.Buffer,
+    depth_db: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    thresh_db: f32,
+) {
+    duck_by_impl(mut target, sidechain, DuckSpec {
+        depth_db: depth_db.abs()
+        lookahead_ms: 0.0
+        det_attack_ms: 3.0
+        attack_ms
+        release_ms
+        thresh_db
+    })
+}
+
+/// Lookahead sidechain ducking: shifts sidechain RMS detection earlier by `lookahead_ms`
+/// (typically 8–10 ms) so foley/music attenuates *before* the first voice consonant hits.
+/// `depth_db` is normalized to its magnitude (accepts either `-10.0` or `10.0`).
+pub fn duck_by_lookahead(
+    mut target: audio.Buffer,
+    sidechain: audio.Buffer,
+    depth_db: f32,
+    lookahead_ms: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    thresh_db: f32,
+) {
+    duck_by_config(mut target, sidechain, DuckConfig {
+        depth_db
+        lookahead_ms
+        attack_ms
+        release_ms
+        thresh_db
+    })
+}
+
+/// Active-speech RMS in dBFS (ignoring frames quieter than `-45 dBFS` silence floor).
+pub fn active_rms_dbfs(buf: audio.Buffer) -> f32 {
+    let frames = buf.samples.len() / 2
+    if frames == 0 { return -120.0 }
+    let floor_pwr: f64 = 3.16227766e-5
+    let acc: f64 = 0.0
+    let active: u64 = 0
+    for fi in 0..frames {
+        let l = buf.samples[fi * 2].to_f64()
+        let r = buf.samples[fi * 2 + 1].to_f64()
+        let p = (l * l + r * r) * 0.5
+        if p >= floor_pwr {
+            acc = acc + p
+            active += 1
+        }
+    }
+    if active == 0 { return -120.0 }
+    linear_to_db(std.f64.sqrt(acc / active.to_f64()))
+}
+
+/// Scales a voice or stem clip so its active-speech RMS hits `target_dbfs` (clamped to +-18 dB).
+pub fn level_active_rms(mut buf: audio.Buffer, target_dbfs: f32) {
+    let cur = active_rms_dbfs(buf)
+    if cur <= -90.0 { return }
+    let delta = audio.clamp_f64((target_dbfs - cur).to_f64(), -18.0, 18.0).to_f32()
+    let g = db_to_linear(delta)
+    for s in mut buf.samples {
+        s = s * g
+    }
+}

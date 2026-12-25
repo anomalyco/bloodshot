@@ -1,0 +1,540 @@
+/// Validation and packing for project generators (`solid`, `text`, `adjustment`, `path`) and text-path guides.
+namespace bloodshot
+
+priv const PROJ_TEXT_MAX_BYTES: u64 = 2048
+priv const PROJ_TEXT_MAX_LINES: u64 = 16
+priv const PROJ_FONT_SYNTAX: str =
+    "A .ttf or .otf path (project-relative or absolute), or an exact, case-sensitive installed PostScript name."
+
+priv const PROJ_PATH_LIMIT: i64 = 65536
+priv const PROJ_PATH_MAX_COMMANDS: u64 = 256
+priv const PROJ_PATH_MAX_CONTOURS: u64 = 64
+priv const PROJ_PATH_MAX_STROKES: u64 = 384
+priv const PROJ_PATH_MAX_PERCENT_KEYS: u64 = 4096
+priv const PROJ_PATH_MAX_POSES: u64 = 16
+priv const PROJ_PATH_MAX_POSE_COMMANDS: u64 = 1024
+
+pub struct ProjPathCmd {
+    pub op: u8
+    pub coords: Vec<f64>
+}
+
+priv fn proj_decode_utf8_at(s: str, i: u64) -> (u32, u64) {
+    let n = s.len()
+    let b = s.byte(i)
+    if b < 0x80u8 { return (b.to_u32(), 1) }
+    if (b & 0xe0u8) == 0xc0u8 && i + 1 < n {
+        let cp = ((b & 0x1fu8).to_u32() << 6) | (s.byte(i + 1) & 0x3fu8).to_u32()
+        return (cp, 2)
+    }
+    if (b & 0xf0u8) == 0xe0u8 && i + 2 < n {
+        let cp = ((b & 0x0fu8).to_u32() << 12)
+            | ((s.byte(i + 1) & 0x3fu8).to_u32() << 6)
+            | (s.byte(i + 2) & 0x3fu8).to_u32()
+        return (cp, 3)
+    }
+    if (b & 0xf8u8) == 0xf0u8 && i + 3 < n {
+        let cp = ((b & 0x07u8).to_u32() << 18)
+            | ((s.byte(i + 1) & 0x3fu8).to_u32() << 12)
+            | ((s.byte(i + 2) & 0x3fu8).to_u32() << 6)
+            | (s.byte(i + 3) & 0x3fu8).to_u32()
+        return (cp, 4)
+    }
+    (b.to_u32(), 1)
+}
+
+priv fn proj_is_py_space(cp: u32) -> bool {
+    cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0du32) || (cp >= 0x1cu32 && cp <= 0x1fu32)
+        || cp == 0x85u32 || cp == 0xa0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32) || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32
+}
+
+priv fn proj_str_nonblank(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let (cp, step) = proj_decode_utf8_at(s, i)
+        if !proj_is_py_space(cp) { return true }
+        i += step
+    }
+    false
+}
+
+priv fn proj_str_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn proj_str_char_count(s: str) -> u64 {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() {
+        let (_, step) = proj_decode_utf8_at(s, i)
+        i += step
+        count += 1
+    }
+    count
+}
+
+priv fn proj_is_builtin_font(s: str) -> bool {
+    s == "system" || s == "mono" || s == "tabular"
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+priv fn proj_percent_keys(value: PJson, field: str) -> Vec<ProjCurveKey> fails { ProjError } {
+    if value is .Arr(items) {
+        proj_require(items.len() <= PROJ_PATH_MAX_PERCENT_KEYS, field, "at most $PROJ_PATH_MAX_PERCENT_KEYS keys")?
+    }
+    proj_transform_keys_i(value, field, 0, 100)?
+}
+
+priv fn proj_path_paint(source: PJson, field: str, name: str) -> (u32, f64) fails { ProjError } {
+    let val = pjson_get(source, name) ?? PJson.Str("#00000000")
+    proj_hex_color(val, "$field.$name")?
+}
+
+priv fn proj_path_commands(rows_v: PJson, field: str, has_fill: bool, has_stroke: bool) -> Vec<ProjPathCmd> fails { ProjError } {
+    let .Arr(rows) = rows_v else {
+        fail proj_problem("invalid", field, "expected 1..$PROJ_PATH_MAX_COMMANDS commands")
+    }
+    proj_require(rows.len() >= 1 && rows.len() <= PROJ_PATH_MAX_COMMANDS, field,
+                 "expected 1..$PROJ_PATH_MAX_COMMANDS commands")?
+    let out = Vec.with_capacity<ProjPathCmd>(rows.len())
+    let contours: u64 = 0
+    let strokes: u64 = 0
+    let has_start = false
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let drawn = false
+    let lim = PROJ_PATH_LIMIT.to_f64()
+    for i in 0..rows.len() {
+        let path = "$field[$i]"
+        let .Arr(row) = rows[i] else {
+            fail proj_problem("invalid", path, "expected M, L, C or Z")
+        }
+        proj_require(row.len() >= 1, path, "expected M, L, C or Z")?
+        let op_s = pjson_as_str(row[0]) ?? ""
+        let op: u8 = if op_s == "M" { 0u8 }
+            else if op_s == "L" { 1u8 }
+            else if op_s == "C" { 2u8 }
+            else if op_s == "Z" { 3u8 }
+            else { fail proj_problem("invalid", path, "expected M, L, C or Z") }
+        let arity: u64 = if op == 0u8 || op == 1u8 { 2 } else if op == 2u8 { 6 } else { 0 }
+        proj_require(row.len() == arity + 1, path, "$op_s needs $arity coordinates")?
+        let coords = Vec.with_capacity<f64>(arity)
+        for j in 1..row.len() {
+            let ok = false
+            let cv: f64 = 0.0
+            match row[j] {
+                .Int(n) => {
+                    let x = n.to_f64()
+                    if x >= -lim && x <= lim { ok = true; cv = x }
+                }
+                .Float(x) => {
+                    if std.f64.is_finite(x) && x >= -lim && x <= lim { ok = true; cv = x }
+                }
+                _ => ()
+            }
+            proj_require(ok, "$path[$j]", "expected a finite coordinate in -$PROJ_PATH_LIMIT..$PROJ_PATH_LIMIT")?
+            coords.push(cv)
+        }
+        if op == 0u8 {
+            proj_require(!has_start || drawn, path, "empty contour")?
+            proj_require(!has_fill || !has_start, path, "close filled contours with Z")?
+            contours += 1
+            proj_require(contours <= PROJ_PATH_MAX_CONTOURS, path, "at most $PROJ_PATH_MAX_CONTOURS contours")?
+            has_start = true
+            sx = coords[0]
+            sy = coords[1]
+            drawn = false
+        } else {
+            proj_require(has_start, path, "start each contour with M")?
+            if op == 3u8 {
+                proj_require(drawn, path, "empty contour")?
+                has_start = false
+            } else {
+                let k: u64 = 0
+                while k + 1 < coords.len() {
+                    if coords[k] != sx || coords[k + 1] != sy { drawn = true }
+                    k += 2
+                }
+            }
+            strokes += if op == 2u8 { 6 } else { 1 }
+            proj_require(!has_stroke || strokes <= PROJ_PATH_MAX_STROKES, path,
+                         "stroke exceeds $PROJ_PATH_MAX_STROKES primitives")?
+        }
+        out.push(ProjPathCmd { op, coords: move coords })
+    }
+    proj_require(!has_start || drawn, field, "empty contour")?
+    proj_require(!has_fill || !has_start, field, "close filled contours with Z")?
+    out
+}
+
+priv fn proj_det2(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    ux * vy - uy * vx
+}
+
+priv fn proj_path_convex_interval(a: [ProjPathCmd], b: [ProjPathCmd], field: str) fails { ProjError } {
+    let n = a.len() - 1
+    let d01x = a[1].coords[0] - a[0].coords[0]
+    let d01y = a[1].coords[1] - a[0].coords[1]
+    let d02x = a[2].coords[0] - a[0].coords[0]
+    let d02y = a[2].coords[1] - a[0].coords[1]
+    let sign = if proj_det2(d01x, d01y, d02x, d02y) > 0.0 { 1.0 } else { -1.0 }
+    let max_c = 1.0
+    for i in 0..a.len() {
+        for j in 0..a[i].coords.len() {
+            let v = std.f64.abs(a[i].coords[j])
+            if v > max_c { max_c = v }
+        }
+    }
+    for i in 0..b.len() {
+        for j in 0..b[i].coords.len() {
+            let v = std.f64.abs(b[i].coords[j])
+            if v > max_c { max_c = v }
+        }
+    }
+    let eps = max_c * (1.0 / 4194304.0) // 2^-22
+    for i in 0..n {
+        let k = (i + 1) % n
+        let ux = a[k].coords[0] - a[i].coords[0]
+        let uy = a[k].coords[1] - a[i].coords[1]
+        let vx = b[k].coords[0] - b[i].coords[0]
+        let vy = b[k].coords[1] - b[i].coords[1]
+        for j in 0..n {
+            if j == i || j == k { continue }
+            let px = a[j].coords[0] - a[i].coords[0]
+            let py = a[j].coords[1] - a[i].coords[1]
+            let qx = b[j].coords[0] - b[i].coords[0]
+            let qy = b[j].coords[1] - b[i].coords[1]
+            let s1 = std.f64.abs(ux) + std.f64.abs(uy) + std.f64.abs(px) + std.f64.abs(py)
+            let s2 = std.f64.abs(vx) + std.f64.abs(vy) + std.f64.abs(qx) + std.f64.abs(qy)
+            let sm = if s1 > s2 { s1 } else { s2 }
+            let margin = eps * (sm + 2.0 * eps)
+            let first = sign * proj_det2(ux, uy, px, py) - margin
+            let mixed = sign * 0.5 * (proj_det2(ux, uy, qx, qy) + proj_det2(vx, vy, px, py)) - margin
+            let last = sign * proj_det2(vx, vy, qx, qy) - margin
+            let ok = first > 0.0 && last > 0.0 && (mixed >= 0.0 || mixed * mixed < first * last)
+            proj_require(ok, field, "fill must stay strictly convex from the previous key (edge $i, vertex $j)")?
+        }
+    }
+}
+
+/// Validate a `path` generator source. Returns `true` when it has animated `poses`.
+priv fn proj_validate_path(source: PJson, field: str) -> bool fails { ProjError } {
+    proj_fields(source, field, ["type", "viewbox", "commands"],
+                ["fill", "stroke", "stroke_width", "trim_start", "trim_end"])?
+    proj_require(pjson_str_eq(pjson_get(source, "type") ?? PJson.Null, "path"), "$field.type", "expected path")?
+    let box_v = pjson_get(source, "viewbox") ?? PJson.Null
+    let lim = PROJ_PATH_LIMIT.to_f64()
+    let box_ok = false
+    if box_v is .Arr(items) {
+        if items.len() == 2 {
+            let ok0 = match items[0] {
+                .Int(n) => n >= 1 && n <= PROJ_PATH_LIMIT
+                .Float(x) => std.f64.is_finite(x) && x >= 1.0 && x <= lim
+                _ => false
+            }
+            let ok1 = match items[1] {
+                .Int(n) => n >= 1 && n <= PROJ_PATH_LIMIT
+                .Float(x) => std.f64.is_finite(x) && x >= 1.0 && x <= lim
+                _ => false
+            }
+            box_ok = ok0 && ok1
+        }
+    }
+    proj_require(box_ok, "$field.viewbox", "expected [width,height] in 1..$PROJ_PATH_LIMIT")?
+    let (_, fa) = proj_path_paint(source, field, "fill")?
+    let (_, sa) = proj_path_paint(source, field, "stroke")?
+    let has_fill = fa != 0.0
+    let has_stroke = sa != 0.0
+    proj_require(has_fill || has_stroke, field, "expected a visible fill or stroke")?
+    proj_require(!(has_fill && sa > 0.0 && sa < 1.0), "$field.stroke",
+                 "use a separate clip for a translucent stroke over a fill")?
+    if has_stroke {
+        let wv = pjson_get(source, "stroke_width") ?? PJson.Int(0)
+        let wok = match wv {
+            .Int(n) => n > 0 && n <= PROJ_PATH_LIMIT
+            .Float(x) => std.f64.is_finite(x) && x > 0.0 && x <= lim
+            _ => false
+        }
+        proj_require(wok, "$field.stroke_width", "expected an explicit width in (0,$PROJ_PATH_LIMIT]")?
+    } else {
+        for k in ["stroke_width", "trim_start", "trim_end"] {
+            proj_require(!pjson_has(source, k), "$field.$k", "requires a visible stroke")?
+        }
+    }
+    let rows_v = pjson_get(source, "commands") ?? PJson.Null
+    let cfield = "$field.commands"
+    let is_anim = false
+    if rows_v is .Arr(rows) {
+        if rows.len() > 0 && pjson_is_obj(rows[0]) {
+            is_anim = true
+        }
+    }
+    if !is_anim {
+        let _ = proj_path_commands(rows_v, cfield, has_fill, has_stroke)?
+    } else {
+        let .Arr(rows) = rows_v else { fail proj_failed("unreachable") }
+        let alone = (!pjson_has(source, "fill") && has_stroke) || (!pjson_has(source, "stroke") && has_fill)
+        proj_require(alone, cfield, "animated commands require a fill or stroke alone")?
+        proj_require(rows.len() >= 2 && rows.len() <= PROJ_PATH_MAX_POSES, cfield,
+                     "expected 2..$PROJ_PATH_MAX_POSES path keys")?
+        let prev_at: i64 = 0
+        let prev_cmds: Vec<ProjPathCmd> = []
+        let topo: Vec<u8> = []
+        for i in 0..rows.len() {
+            let path = "$cfield[$i]"
+            let key = rows[i]
+            proj_fields(key, path, ["at", "value"], [])?
+            let at = proj_integer(pjson_get(key, "at") ?? PJson.Null, "$path.at", -PROJ_MAX_FRAME, PROJ_MAX_FRAME)?
+            if i > 0 {
+                proj_require(at > prev_at, "$path.at", "path key frames must increase")?
+            }
+            let cmds = proj_path_commands(pjson_get(key, "value") ?? PJson.Null, "$path.value", has_fill, has_stroke)?
+            if i == 0 {
+                proj_require(cmds.len() * rows.len() <= PROJ_PATH_MAX_POSE_COMMANDS, cfield,
+                             "at most $PROJ_PATH_MAX_POSE_COMMANDS commands across all keys")?
+                for j in 0..cmds.len() { topo.push(cmds[j].op) }
+                if has_fill {
+                    let poly_ok = cmds.len() >= 4 && topo[0] == 0u8 && topo[cmds.len() - 1] == 3u8
+                    if poly_ok {
+                        for j in 1..(cmds.len() - 1) {
+                            if topo[j] != 1u8 { poly_ok = false }
+                        }
+                    }
+                    proj_require(poly_ok, "$path.value",
+                        "animated fill requires one closed polygon (M, at least two L, Z)")?
+                }
+            } else {
+                let same = cmds.len() == topo.len()
+                if same {
+                    for j in 0..cmds.len() {
+                        if cmds[j].op != topo[j] { same = false }
+                    }
+                }
+                proj_require(same, "$path.value",
+                             "expected the same command count and M/L/C/Z order as the first key")?
+                if has_fill {
+                    proj_path_convex_interval(prev_cmds.view_of(), cmds.view_of(), "$path.value")?
+                }
+            }
+            prev_at = at
+            prev_cmds = move cmds
+        }
+    }
+    let _ = proj_percent_keys(pjson_get(source, "trim_start") ?? PJson.Int(0), "$field.trim_start")?
+    let _ = proj_percent_keys(pjson_get(source, "trim_end") ?? PJson.Int(100), "$field.trim_end")?
+    is_anim
+}
+
+priv fn proj_validate_guide_version(cmds_v: PJson, prefix: str, live: bool) fails { ProjError } {
+    let .Arr(cmds) = cmds_v else { return }
+    for i in 1..cmds.len() {
+        let key = "$prefix[$i]"
+        let .Arr(prev) = cmds[i - 1] else { continue }
+        let .Arr(row) = cmds[i] else { continue }
+        let op = pjson_as_str(row[0]) ?? ""
+        proj_require(op == "L" || op == "C", key, "text path must have one open contour")?
+        let px = pjson_as_f64(prev[prev.len() - 2]) ?? 0.0
+        let py = pjson_as_f64(prev[prev.len() - 1]) ?? 0.0
+        let nonzero = false
+        let j: u64 = 1
+        while j + 1 < row.len() {
+            let rx = pjson_as_f64(row[j]) ?? 0.0
+            let ry = pjson_as_f64(row[j + 1]) ?? 0.0
+            if rx != px || ry != py { nonzero = true }
+            j += 2
+        }
+        proj_require(nonzero, key, "zero-length text path segment")?
+        if live {
+            let x = px
+            let y = py
+            let k: u64 = 1
+            while k + 1 < row.len() {
+                let nx = pjson_as_f64(row[k]) ?? 0.0
+                let ny = pjson_as_f64(row[k + 1]) ?? 0.0
+                let dx = nx - x
+                let dy = ny - y
+                proj_require(dx > 0.0 && std.f64.abs(dy) <= dx, key,
+                             "animated text paths need forward controls within 45 degrees")?
+                x = nx
+                y = ny
+                k += 2
+            }
+        }
+    }
+}
+
+/// Validate a `text_path` guide. Returns `true` if animated.
+priv fn proj_validate_guide(guide: PJson, field: str) -> bool fails { ProjError } {
+    let live = proj_validate_path(guide, field)?
+    let cmds_v = pjson_get(guide, "commands") ?? PJson.Null
+    if live {
+        if cmds_v is .Arr(keys) {
+            for n in 0..keys.len() {
+                let vv = pjson_get(keys[n], "value") ?? PJson.Null
+                proj_validate_guide_version(vv, "$field.commands[$n].value", true)?
+            }
+        }
+    } else {
+        proj_validate_guide_version(cmds_v, "$field.commands", false)?
+    }
+    live
+}
+
+// ---------------------------------------------------------------------------
+// Generators
+// ---------------------------------------------------------------------------
+
+priv fn proj_validate_text_paths(media_obj: PJson) fails { ProjError } {
+    let .Obj(entries) = media_obj else { return }
+    let guides = Map.new<str, bool>()
+    for i in 0..entries.len() {
+        let name = entries[i].key
+        let source = entries[i].value
+        if !pjson_is_obj(source) || !pjson_has(source, "text_path") { continue }
+        let field = "media.$name.text_path"
+        let ref_id = proj_identifier(pjson_get(source, "text_path") ?? PJson.Null, field)?
+        let live = if guides.lookup(ref_id) is .Some(v) {
+            v
+        } else {
+            let .Some(guide) = pjson_get(media_obj, ref_id) else {
+                fail proj_problem("invalid", field, "expected a path media source, got '$ref_id'")
+            }
+            proj_require(pjson_is_obj(guide) && (pjson_get_str(guide, "type") ?? "") == "path",
+                         field, "expected a path media source, got '$ref_id'")?
+            let is_live = proj_validate_guide(guide, "media.$ref_id")?
+            guides.insert(ref_id.clone(), is_live)
+            is_live
+        }
+        if pjson_has(source, "path_progress") {
+            proj_require(live, "media.$name.path_progress", "requires an animated text_path")?
+        }
+    }
+}
+
+priv fn proj_text_has_bad_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let (cp, step) = proj_decode_utf8_at(s, i)
+        if (cp <= 0x09u32) || (cp >= 0x0bu32 && cp <= 0x1fu32)
+            || (cp >= 0x7fu32 && cp <= 0x9fu32)
+            || cp == 0x2028u32 || cp == 0x2029u32
+            || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+            return true
+        }
+        i += step
+    }
+    false
+}
+
+priv fn proj_validate_generator(gen: PJson, field: str) -> str fails { ProjError } {
+    let kind_v = pjson_get(gen, "type") ?? PJson.Null
+    let is_text = pjson_str_eq(kind_v, "text")
+    let is_solid = pjson_str_eq(kind_v, "solid")
+    proj_require(is_text || is_solid, "$field.type",
+                 "expected text, solid, gradient, path, particles or adjustment")?
+    if is_solid {
+        proj_fields(gen, field, ["type"], ["color", "alpha", "radius"])?
+    } else {
+        proj_fields(gen, field, ["type", "text"],
+                    ["color", "alpha", "text_path", "path_offset", "path_progress",
+                     "tracking_em", "animator", "text", "size", "line_height",
+                     "font", "font_sha256", "weight", "align", "valign"])?
+    }
+    let _ = proj_hex_color(pjson_get(gen, "color") ?? PJson.Str("#FFFFFF"), "$field.color")?
+    let _ = proj_number_i(pjson_get(gen, "alpha") ?? PJson.Int(1), "$field.alpha", 0, 1)?
+    if is_solid {
+        let _ = proj_number_i(pjson_get(gen, "radius") ?? PJson.Int(0), "$field.radius", 0, 7680)?
+        return ""
+    }
+    let text_v = pjson_get(gen, "text") ?? PJson.Null
+    let .Str(text) = text_v else {
+        fail proj_problem("invalid", "$field.text", "expected nonblank UTF-8 with only LF line breaks and no other controls")
+    }
+    proj_require(proj_str_nonblank(text) && !proj_text_has_bad_control(text), "$field.text",
+                 "expected nonblank UTF-8 with only LF line breaks and no other controls")?
+    proj_require(text.len() <= PROJ_TEXT_MAX_BYTES, "$field.text",
+                 "expected at most $PROJ_TEXT_MAX_BYTES UTF-8 bytes")?
+    let newlines: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { newlines += 1 }
+    }
+    proj_require(newlines < PROJ_TEXT_MAX_LINES, "$field.text",
+                 "expected at most $PROJ_TEXT_MAX_LINES lines")?
+    if pjson_get(gen, "line_height") is .Some(lh) {
+        let _ = proj_number_i(lh, "$field.line_height", 1, 7680)?
+    }
+    let font_v = pjson_get(gen, "font") ?? PJson.Str("system")
+    let font_s = pjson_as_str(font_v) ?? ""
+    if pjson_is_str(font_v) && proj_is_builtin_font(font_s) {
+        let wv = pjson_get(gen, "weight") ?? PJson.Str("regular")
+        let ws = pjson_as_str(wv) ?? ""
+        let wok = pjson_is_str(wv) && (ws == "light" || ws == "regular" || ws == "medium" || ws == "semibold" || ws == "bold")
+        proj_require(wok, "$field.weight", "expected light, regular, medium, semibold, bold")?
+        proj_require(font_s == "system" || ws == "regular", "$field.weight",
+                     "mono and tabular support regular weight only")?
+        proj_require(!pjson_has(gen, "font_sha256"), "$field.font_sha256", "requires a custom font")?
+    } else {
+        proj_require(pjson_is_str(font_v) && proj_str_nonblank(font_s) && !proj_str_has_nul(font_s),
+                     "$field.font", PROJ_FONT_SYNTAX)?
+        proj_require(!pjson_has(gen, "weight"), "$field.weight", "omit weight: the font file sets the weight")?
+        if pjson_get(gen, "font_sha256") is .Some(dv) {
+            let ds = pjson_as_str(dv) ?? ""
+            proj_require(pjson_is_str(dv) && proj_is_lower_hex64(ds), "$field.font_sha256",
+                         "expected a lowercase SHA-256 hex digest")?
+        }
+    }
+    let _ = proj_number_i(pjson_get(gen, "size") ?? PJson.Int(64), "$field.size", 6, 1024)?
+    let av = pjson_get(gen, "align") ?? PJson.Str("center")
+    proj_require(pjson_str_eq(av, "left") || pjson_str_eq(av, "center") || pjson_str_eq(av, "right"),
+                 "$field.align", "expected left, center, right")?
+    let vv = pjson_get(gen, "valign") ?? PJson.Str("center")
+    proj_require(pjson_str_eq(vv, "top") || pjson_str_eq(vv, "center") || pjson_str_eq(vv, "bottom"),
+                 "$field.valign", "expected top, center, bottom")?
+    text.clone()
+}
+
+priv fn proj_validate_source(gen: PJson, field: str) fails { ProjError } {
+    proj_require(pjson_is_obj(gen), field, "expected a generator object")?
+    let kind = pjson_get_str(gen, "type") ?? ""
+    if kind == "adjustment" {
+        proj_fields(gen, field, ["type"], [])?
+        return
+    }
+    if kind == "gradient" {
+        proj_validate_gradient(gen, field)?
+        return
+    }
+    if kind == "particles" {
+        proj_validate_particles(gen, field)?
+        return
+    }
+    if kind == "path" {
+        let _ = proj_validate_path(gen, field)?
+        return
+    }
+    let text = proj_validate_generator(gen, field)?
+    let has_spec = proj_validate_glyph(gen, field)?
+    if pjson_has(gen, "text_path") {
+        let _ = proj_identifier(pjson_get(gen, "text_path") ?? PJson.Null, "$field.text_path")?
+        let _ = proj_transform_keys_i(pjson_get(gen, "path_offset") ?? PJson.Int(0), "$field.path_offset", -65536, 65536)?
+        has_spec = true
+        if pjson_get(gen, "path_progress") is .Some(pp) {
+            let _ = proj_percent_keys(pp, "$field.path_progress")?
+        }
+    } else {
+        proj_require(!pjson_has(gen, "path_progress"), "$field.path_progress", "requires text_path")?
+        proj_require(!pjson_has(gen, "path_offset"), "$field.path_offset", "requires text_path")?
+    }
+    if has_spec {
+        proj_require(!text.contains("\n"), "$field.text",
+                     "glyph tracking, animation and text paths require a single line")?
+    }
+}

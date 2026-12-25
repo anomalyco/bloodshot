@@ -1,0 +1,206 @@
+/// A terraced watershed, cut by a measured network. Build once, then pose
+/// the lens and currents in world units. Four static fields and a seekable
+/// simulation share the same coordinates:
+///   seed = dry relief, bank distance, inlay distance, route measure
+///   cover = limestone and debris envelope, two supports, lodged-block bin
+///   derivative = incident sunlight, sky visibility, current or feeder
+///   gather = diffuse transfer of sun and sky, occlusion, edge diffusion
+///   history = depth, depth-weighted elevation, discharge in x and y
+///   tracer = entrained air fraction, transported with the current
+///   optional detail = free-surface displacement and breaking foam
+namespace bloodshot.flow
+
+/// The field is unchanged by a pulse, the camera or the stage clock.
+@derive(Copy)
+pub struct Watershed {
+    priv field: bloodshot.gpu.FieldId
+    pub pass: SurveyPass
+}
+
+/// Vents are located on the chart but emit mist only in the view.
+/// A dry vent never produces steam.
+@derive(Copy)
+pub struct Vent {
+    pub at: motion.Mark
+    pub radius: f32
+    pub strength: f32 = 1.0
+    /// Height above the source at which a plume has thinned by 1/e.
+    pub height: f32 = 32.0
+}
+
+/// Where a break in the cloud crosses a mark on the river. Direction is
+/// set by the baked sun; wind carries the opening across the beam. Positive
+/// drift moves across the sun, so taller features are illuminated sooner or
+/// later according to the same shaft geometry as the water and the vapor.
+@derive(Copy)
+pub struct Sunbreak {
+    pub over: motion.Mark
+    pub at_s: f64
+    pub width: f32
+    pub length: f32
+    pub drift: f32
+    pub strength: f32
+}
+
+pub struct Weather {
+    pub vents: Vec<Vent>
+    pub sun: Vec<Sunbreak>
+}
+
+priv const WEATHER_VENT_STRIDE: u64 = 5
+priv const WEATHER_SUNBREAK_STRIDE: u64 = 8
+
+/// Exposure table: ticks per unit, vent count + `WEATHER_VENT_STRIDE` words per vent,
+/// sunbreak count + `WEATHER_SUNBREAK_STRIDE` words per break. See atmosphere() in DAYLIGHT_MSL.
+priv fn Weather.tables(sky: Weather, ticks: f32) -> Vec<f32> fails { bloodshot.Error } {
+    if sky.vents.len()>32 || sky.sun.len()>16 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"atmosphere outside the survey budget")
+    }
+    let words = 3 + sky.vents.len()*WEATHER_VENT_STRIDE + sky.sun.len()*WEATHER_SUNBREAK_STRIDE
+    let data: Vec<f32> = Vec.with_capacity(words)
+    data.push(ticks)
+    data.push(sky.vents.len().to_f32())
+    for v in sky.vents {
+        let site = v.at.site
+        if !(v.radius>0.0 && v.strength>=0.0 && v.height>0.0) || !std.f32.is_finite(site.x+site.y+v.radius+v.strength+v.height) {
+            fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid mist vent")
+        }
+        data.push(site.x)
+        data.push(site.y)
+        data.push(1.0/v.radius)
+        data.push(v.strength)
+        data.push(1.0/v.height)
+    }
+    data.push(sky.sun.len().to_f32())
+    for b in sky.sun {
+        let site = b.over.site
+        if !(b.width>0.0 && b.length>0.0 && b.strength>=0.0)
+            || !std.f32.is_finite(site.x+site.y+b.width+b.length+b.strength+b.drift+b.at_s.to_f32()) {
+            fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid sunbreak")
+        }
+        let start = data.len()
+        data.push(site.x)
+        data.push(site.y)
+        data.push(1.0/b.width)
+        data.push(1.0/b.length)
+        data.push(b.drift)
+        data.push(b.at_s.to_f32())
+        data.push(b.strength)
+        while data.len()-start < WEATHER_SUNBREAK_STRIDE { data.push(0.0) }
+    }
+    data
+}
+
+/// Gauge is a plan view for measuring the solve. Use the native cell
+/// count for both output axes. PNG channels encode depth × 16, speed ÷ 2,
+/// and air × 255. Heights encodes (basement+16) × 2, loose overburden × 8,
+/// (surface+16) × 8 (zero if dry). Skip the cinema grade when measuring.
+/// Arrival measures the first crossing of a positive depth across
+/// the whole recording. RGB = milliseconds since initialization + 1,
+/// most significant byte first. Zero means the cell never reached it.
+/// Surface reads the separate wave solve: elevation in hundredths above
+/// 128, foam × 255 and depth × 16. It uses the original domain.
+@derive(Copy)
+pub enum SurveyPass { Photograph, Gauge, Heights, Arrival { depth: f32 }, Surface }
+
+/// World resolution, recording and editorial time are independent. The
+/// reference speed says how many measured units a second of tape covers.
+pub struct SurveyStock {
+    /// Texture width including the dry margin. The margin is in world
+    /// units on each side; the solve and diagnostics retain their domain.
+    pub resolution: u32
+    /// Joint subpixel and aperture samples at each shutter time (1..16).
+    pub lens_samples: u32 = 1u32
+    pub margin: f32 = 0.0
+    pub recording: Recording
+    pub rapids: Option<Rapids> = .None
+    pub reference_speed: f32
+    pub pass: SurveyPass = .Photograph
+}
+
+pub fn Watershed.carve(mut fields: bloodshot.gpu.FieldTable, net: Network, domain: Domain, reservoir: Inflow,
+                   sky: Weather, stock: SurveyStock) -> Watershed fails { bloodshot.Error } {
+    if stock.pass is .Arrival { depth } {
+        if !(depth>0.0) || !std.f32.is_finite(depth) {
+            fail bloodshot.err(bloodshot.ErrorKind.Host,"an arrival needs a positive finite depth")
+        }
+    }
+    let m = stock.margin
+    if !(m>=0.0) || !(domain.extent>0.0) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid watershed boundary")
+    }
+    let bounds = Domain { x: domain.x-m, y: domain.y-m, extent: domain.extent+2.0*m, ..domain }
+    let data = net.chart(bounds)?
+    reservoir.write(stock.recording,domain.extent,mut data)?
+    let history = stock.recording.history(domain,reservoir)?
+    let ticks = stock.recording.fps.to_f32()/stock.reference_speed
+    if !(stock.reference_speed>0.0) || !std.f32.is_finite(ticks) || !(ticks>0.0) {
+        fail bloodshot.err(bloodshot.ErrorKind.Timeline,"a survey needs a positive finite reference speed")
+    }
+    let exposure = sky.tables(ticks)?
+    let detail: Option<bloodshot.gpu.FieldHistory> = match stock.rapids {
+        .Some(patch) => .Some(patch.record(stock.recording,reservoir.gravity,mut data)?)
+        .None => .None
+    }
+    if stock.pass is .Surface && detail is .None {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"a surface gauge needs a wave recording")
+    }
+    let waves = if detail is .Some(_) { RAPIDS_MSL } else { "" }
+    let resolution = stock.resolution
+    if stock.lens_samples==0u32 || stock.lens_samples>16u32 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"a survey uses 1..16 pupil samples")
+    }
+    let pupil = "\n#define BM_LENS_SAMPLES ${stock.lens_samples}\n"
+    let view_head = "${pupil}${DAYLIGHT_MSL}${RAPIDS_VIEW_MSL}${PARCEL_MSL}${CURRENT_MSL}"
+    let f = fields.add(bloodshot.gpu.FieldSpec {
+        width: resolution, height: resolution
+        input: move data, view_input: move exposure, history: .Some(history), detail
+        entry: match stock.pass {
+            .Gauge => "flow_gauge"
+            .Heights => "flow_heights"
+            .Surface => "flow_rapids"
+            .Arrival => "flow_arrival"
+            .Photograph => "estuary"
+        }
+        bake: "${CHART_MSL}${ROCK_MSL}${IRRADIANCE_MSL}${TALUS_MSL}${SHALLOW_MSL}${FLOOD_MSL}${TRANSPORT_MSL}${RIPPLE_MSL}${waves}"
+        view: "${view_head}${OPTICS_MSL}${RIVER_AIR_MSL}${TALUS_VIEW_MSL}${SURVEY_MSL}"
+    })?
+    Watershed { field: f, pass: stock.pass }
+}
+
+/// Lens and playback clock at one film instant. Compare adjacent sights
+/// to find the distance a given parcel travels *in the frame*. A locked
+/// lens, a tracking shot and a speed ramp see different fine detail.
+@derive(Copy)
+pub struct Sight {
+    pub lens: Survey
+    pub time_s: f64
+}
+
+/// A single observation, as for a gauge or still with no relative travel.
+@budget(max_heap_allocs: 0)
+pub fn Watershed.expose(w: Watershed, lens: Survey, day: Daylight, fill: motion.Pulse, time_s: f64) -> bloodshot.gpu.ShaderKind {
+    let at = Sight { lens, time_s }
+    w.track(at,at,day,fill)
+}
+
+/// Pass the sight one output frame later, not the next shutter tap.
+/// The second sight sets the filter footprint; it contributes no colour.
+@budget(max_heap_allocs: 0)
+pub fn Watershed.track(w: Watershed, at: Sight, next: Sight, day: Daylight, fill: motion.Pulse) -> bloodshot.gpu.ShaderKind {
+    if w.pass is .Arrival { depth } {
+        return w.field.stamp(bloodshot.gpu.CustomParams.zero().set(0,depth))
+    }
+    let lens = at.lens
+    let travel = (next.time_s-at.time_s).to_f32()*fill.speed()
+    let p = bloodshot.gpu.CustomParams.zero()
+        .vec4(0,lens.x,lens.y,lens.width,lens.azimuth)
+        .vec4(4,lens.elevation,lens.focal,lens.aperture,lens.focus_y)
+        .vec4(8,fill.at(at.time_s),travel,next.lens.x-lens.x,next.lens.y-lens.y)
+        .vec4(12,lens.roll_deg,day.sunlight,day.skylight,day.mist)
+    w.field.moving_stamp(p,[
+        next.lens.width-lens.width, next.lens.azimuth-lens.azimuth
+        next.lens.elevation-lens.elevation, next.lens.focal-lens.focal
+        next.lens.roll_deg-lens.roll_deg
+    ])
+}

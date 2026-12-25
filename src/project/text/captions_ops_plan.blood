@@ -1,0 +1,458 @@
+/// Caption plan assembly: document operations, overlap checks, update validation and plan emitters.
+namespace bloodshot
+
+priv fn proj_cap_operations(doc: PJson, args: ProjCapArgs, media_order: [str], media: Map<str, PJson>,
+    clip_order: [str], clips: Map<str, PJson>, mut measured: Map<str, PJson>) -> (Vec<PJson>, i64)
+    needs { std.sys.Fs, std.sys.Process, Host, TextHost } fails { ProjError } {
+    let doc_m = pjson_get(doc, "media") ?? PJson.Obj([])
+    let doc_clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Arr([]))
+    let existing = Map.new<str, PJson>()
+    let uses = Map.new<str, i64>()
+    for ci in 0..doc_clips.len() {
+        let c = pjson_clone(doc_clips[ci])
+        let cid0 = pjson_get_str(c, "id") ?? ""
+        existing.insert(cid0.clone(), pjson_clone(c))
+        let src0 = pjson_get_str(c, "src") ?? ""
+        let prev = uses.lookup(src0.clone()) ?? 0i64
+        uses.insert(src0, prev + 1i64)
+    }
+    let prefix = args.prefix.clone()
+    let plate = "${prefix}.plate"
+    if args.update {
+        let producers = proj_matte_producers(doc_clips.view_of())
+        for pi in 0..clip_order.len() {
+            if producers.contains(clip_order[pi].clone()) {
+                proj_require(false, "update",
+                    "a caption layer is used as a matte; unlink it before updating")?
+            }
+        }
+    }
+    let backings: Vec<ProjCapBackingIn> = []
+    let overlays: Vec<ProjCapOverlayIn> = []
+    for oi in 0..clip_order.len() {
+        let cid = clip_order[oi].clone()
+        let clip = clips.lookup(cid.clone()) ?? PJson.Null
+        let src = pjson_get_str(clip, "src") ?? ""
+        if src == plate { continue }
+        let prior_opt = existing.lookup(cid.clone())
+        let prior_exists = prior_opt.is_some()
+        let prior_v = prior_opt ?? PJson.Null
+        if cid.ends_with(".accent") {
+            if prior_exists || pjson_has(doc_m, src) {
+                proj_require(args.update && prior_exists, cid,
+                    "active-color ID already in use; choose another --prefix")?
+                let base_id = cid[0..(cid.len - 7u64)].clone()
+                let base_opt = existing.lookup(base_id)
+                proj_cap_check_accent(pjson_clone(prior_v), base_opt, pjson_clone(doc_m), uses)?
+                let ms = pjson_get(doc_m, src) ?? PJson.Null
+                overlays.push(ProjCapOverlayIn { prior: pjson_clone(prior_v), source: move ms })
+            }
+            continue
+        }
+        if !prior_exists && !pjson_has(doc_m, src) {
+            let bg_id = "${cid}.bg"
+            proj_require(existing.lookup(bg_id).is_none() || !args.plate, cid,
+                "backing clip ID already in use")?
+            continue
+        }
+        proj_require(args.update, cid,
+            "caption ID already in use; change --prefix or use --update for a prior import")?
+        let source_v = pjson_get(doc_m, src) ?? PJson.Null
+        let custom = pjson_is_obj(source_v) && pjson_has(source_v, "align")
+        proj_require(!custom || !pjson_is_null(args.rect), cid,
+            "repeat --rect to update a custom caption box")?
+        let cond = prior_exists && pjson_is_obj(source_v) &&
+            (pjson_get_str(source_v, "type") ?? "") == "text" &&
+            (uses.lookup(src.clone()) ?? 0i64) == 1i64
+        if cond {
+            let text_v = pjson_get(source_v, "text") ?? PJson.Null
+            let size_v = pjson_get(source_v, "size") ?? PJson.Null
+            let expected_src = proj_cap_source_v(pjson_clone(text_v), pjson_clone(size_v), custom)
+            if !pjson_eq_py(pjson_clone(source_v), expected_src) { cond = false }
+        }
+        if cond {
+            let size_f = pjson_as_f64(pjson_get(source_v, "size") ?? PJson.Int(0)) ?? 0.0
+            let (cw, ch) = proj_cap_canvas(pjson_clone(doc))?
+            let prior_rect: Option<PJson> = if custom {
+                if pjson_get(prior_v, "rect") is .Some(rv) { .Some(pjson_clone(rv)) } else { .None }
+            } else {
+                .None
+            }
+            let box = proj_cap_box(cw, ch, size_f, prior_rect)?
+            let exp_entries = pjson_obj_entries(clip)
+            pjson_obj_set(mut exp_entries, "at", pjson_get(prior_v, "at") ?? PJson.Null)
+            pjson_obj_set(mut exp_entries, "duration", pjson_get(prior_v, "duration") ?? PJson.Null)
+            pjson_obj_set(mut exp_entries, "rect", proj_cap_rect_json(box))
+            if !pjson_eq_py(pjson_clone(prior_v), PJson.Obj(move exp_entries)) { cond = false }
+        }
+        proj_require(cond, cid,
+            "expected an unshared imported caption on this track; choose another --prefix")?
+        let accent_id = "${cid}.accent"
+        proj_require(existing.lookup(accent_id.clone()).is_none() || clips.lookup(accent_id).is_some(),
+            cid,
+            "this caption has an active-color overlay; supply --active-color when updating")?
+        let bg_opt = existing.lookup("${cid}.bg")
+        proj_require(bg_opt.is_some() == args.plate, cid, "use the original --plate setting")?
+        if bg_opt is .Some(bg) {
+            backings.push(ProjCapBackingIn {
+                prior: pjson_clone(prior_v), source: pjson_clone(source_v),
+                bg: pjson_clone(bg) })
+        }
+    }
+    if args.plate && pjson_has(doc_m, plate) {
+        let ok = backings.len() > 0u64 &&
+            pjson_eq_py(pjson_get(doc_m, plate) ?? PJson.Null, proj_cap_plate())
+        proj_require(ok, plate, "backing media ID already in use")?
+    }
+    let saved_runs: Vec<ProjCapRun> = []
+    for oi in 0..overlays.len() {
+        let source = pjson_clone(overlays[oi].source)
+        let label = pjson_get_str(pjson_clone(source), "text") ?? ""
+        let size_v = pjson_get(source, "size") ?? PJson.Null
+        proj_cap_runs_push(mut saved_runs, label, size_v)
+    }
+    let batches = proj_cap_measure(saved_runs.view_of(), mut measured)?
+    for oi in 0..overlays.len() {
+        proj_cap_check_positions(pjson_clone(overlays[oi].prior),
+            pjson_clone(overlays[oi].source), measured)?
+    }
+    let backing_runs: Vec<ProjCapRun> = []
+    for bi in 0..backings.len() {
+        let source = pjson_clone(backings[bi].source)
+        let label = pjson_get_str(pjson_clone(source), "text") ?? ""
+        let size_v = pjson_get(source, "size") ?? PJson.Null
+        backing_runs.push(ProjCapRun { label: label.clone(), size: pjson_clone(size_v) })
+    }
+    let saved_batches2 = proj_cap_measure(backing_runs.view_of(), mut measured)?
+    let total_batches = batches + saved_batches2
+    let (cw, ch) = proj_cap_canvas(pjson_clone(doc))?
+    for bi in 0..backings.len() {
+        let prior = pjson_clone(backings[bi].prior)
+        let source = pjson_clone(backings[bi].source)
+        let bg = pjson_clone(backings[bi].bg)
+        let label = pjson_get_str(pjson_clone(source), "text") ?? ""
+        let size_v = pjson_get(pjson_clone(source), "size") ?? PJson.Null
+        let key = proj_cap_measure_key(label, pjson_clone(size_v))
+        let .Some(row) = measured.lookup(key) else { fail proj_failed("missing text measurement") }
+        let box = proj_cap_backing(cw, ch, pjson_clone(prior), source, row)?
+        let pid = pjson_get_str(pjson_clone(prior), "id") ?? ""
+        let new_bg = clips.lookup("${pid}.bg") ?? PJson.Null
+        let exp_bg = pjson_obj_entries(new_bg)
+        pjson_obj_set(mut exp_bg, "at", pjson_get(prior, "at") ?? PJson.Null)
+        pjson_obj_set(mut exp_bg, "duration", pjson_get(prior, "duration") ?? PJson.Null)
+        pjson_obj_set(mut exp_bg, "rect", proj_cap_rect_json(box))
+        proj_require(pjson_eq_py(bg, PJson.Obj(move exp_bg)), pid,
+            "backing clip does not match this caption")?
+    }
+    let edits: Vec<PJson> = []
+    let guard: Vec<PJsonEntry> = []
+    pjson_obj_push(mut guard, "op", PJson.Str("guard"))
+    pjson_obj_push(mut guard, "revision", PJson.Str(proj_revision(pjson_clone(doc))?))
+    edits.push(PJson.Obj(move guard))
+    for mi in 0..media_order.len() {
+        let key = media_order[mi].clone()
+        let source = media.lookup(key.clone()) ?? PJson.Null
+        let old_v = pjson_get(doc_m, key) ?? PJson.Null
+        if !pjson_eq_py(old_v, pjson_clone(source)) {
+            let ge: Vec<PJsonEntry> = []
+            pjson_obj_push(mut ge, "op", PJson.Str("generate"))
+            pjson_obj_push(mut ge, "id", PJson.Str(key.clone()))
+            pjson_obj_push(mut ge, "source", pjson_clone(source))
+            edits.push(PJson.Obj(move ge))
+        }
+    }
+    for ci in 0..clip_order.len() {
+        let cid = clip_order[ci].clone()
+        let clip = clips.lookup(cid.clone()) ?? PJson.Null
+        if existing.lookup(cid.clone()).is_none() {
+            let ae: Vec<PJsonEntry> = []
+            pjson_obj_push(mut ae, "op", PJson.Str("add"))
+            pjson_obj_push(mut ae, "clip", pjson_clone(clip))
+            edits.push(PJson.Obj(move ae))
+        } else {
+            let old_clip = existing.lookup(cid.clone()) ?? PJson.Null
+            let clip_entries = pjson_obj_entries(clip)
+            let changed: Vec<PJsonEntry> = []
+            for ki in 0..clip_entries.len() {
+                let key = clip_entries[ki].key.clone()
+                let old_v = pjson_get(old_clip, key) ?? PJson.Null
+                if !pjson_eq_py(old_v, pjson_clone(clip_entries[ki].value)) {
+                    pjson_obj_push(mut changed, key, pjson_clone(clip_entries[ki].value))
+                }
+            }
+            if changed.len() > 0u64 {
+                let se: Vec<PJsonEntry> = []
+                pjson_obj_push(mut se, "op", PJson.Str("set"))
+                pjson_obj_push(mut se, "id", PJson.Str(cid.clone()))
+                pjson_obj_push(mut se, "fields", PJson.Obj(move changed))
+                edits.push(PJson.Obj(move se))
+            }
+        }
+    }
+    for ci in 0..clip_order.len() {
+        let cid = clip_order[ci].clone()
+        let clip = clips.lookup(cid.clone()) ?? PJson.Null
+        existing.insert(cid, move clip)
+    }
+    let tracks = Set.new<i64>()
+    for ci in 0..clip_order.len() {
+        let cid = clip_order[ci].clone()
+        let _ = tracks.insert(pjson_get_i64(clips.lookup(cid) ?? PJson.Null, "track") ?? 0i64)
+    }
+    let occupied: Vec<ProjCapOcc> = []
+    let ekeys = existing.keys()
+    for ei in 0..ekeys.len() {
+        let c = existing.lookup(ekeys[ei].clone()) ?? PJson.Null
+        let track = pjson_get_i64(pjson_clone(c), "track") ?? 0i64
+        if tracks.contains(track) {
+            let at = pjson_get_i64(pjson_clone(c), "at") ?? 0i64
+            let dur = pjson_get_i64(c, "duration") ?? 0i64
+            occupied.push(ProjCapOcc { track: track, at: at, end: at + dur,
+                id: pjson_get_str(existing.lookup(ekeys[ei].clone()) ?? PJson.Null, "id") ?? ekeys[ei].clone() })
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..occupied.len() {
+        order.push(i)
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let ta = occupied[a].track
+        let tb = occupied[b].track
+        let aa = occupied[a].at
+        let ab = occupied[b].at
+        let ea = occupied[a].end
+        let eb = occupied[b].end
+        if ta < tb {
+            Ordering.Less
+        } else if ta > tb {
+            Ordering.Greater
+        } else if aa < ab {
+            Ordering.Less
+        } else if aa > ab {
+            Ordering.Greater
+        } else if ea < eb {
+            Ordering.Less
+        } else if ea > eb {
+            Ordering.Greater
+        } else {
+            proj_str_cmp(occupied[a].id, occupied[b].id)
+        }
+    })
+    if order.len() > 1u64 {
+        for oi in 0..(order.len() - 1u64) {
+            let a = occupied[order[oi]]
+            let b = occupied[order[oi + 1u64]]
+            if a.track == b.track && b.at < a.end {
+                fail proj_problem("overlap", b.id,
+                    "overlaps ${a.id} on track ${a.track} at frame ${b.at}; use another --track")
+            }
+        }
+    }
+    (edits, total_batches)
+}
+priv fn proj_cap_plan(doc: PJson, args: ProjCapArgs) -> PJson
+    needs { std.sys.Fs, std.sys.Process, Host, TextHost } fails { ProjError } {
+    let prefix = args.prefix.clone()
+    let track = args.track
+    let size = args.size
+    let plate_flag = args.plate
+    proj_identifier_str(prefix, "prefix")?
+    proj_require(prefix.len <= 48u64, "prefix", "use at most 48 ID characters")?
+    let lo_track = if plate_flag { 1i64 } else { 0i64 }
+    let _ = proj_integer(PJson.Int(track), "track", lo_track, 65535i64)?
+    let _ = proj_integer(PJson.Int(size), "size", 6i64, 256i64)?
+    let rate = proj_rate_of(pjson_clone(doc))?
+    let limit = proj_extent(pjson_clone(doc))
+    let (cw, ch) = proj_cap_canvas(pjson_clone(doc))?
+    let requested_present = !pjson_is_null(args.rect)
+    let requested: Option<PJson> = if requested_present {
+        .Some(pjson_clone(args.rect))
+    } else {
+        .None
+    }
+    let rect = proj_cap_box(cw, ch, size.to_f64(), requested)?
+    let (kind, word_count0, entries, truncation) = proj_cap_read(
+        args.input, rate, limit, args.clip_to_cut)?
+    let color_set = args.active_color is .Some(_)
+    let color = ""
+    if args.active_color is .Some(cv) {
+        proj_require(proj_cap_color_ok(cv), "active_color", "expected #RRGGBB")?
+        proj_require(kind == "words", "input", "--active-color requires transcript JSON with timed words")?
+        proj_require(track < 65535i64, "track", "reserve track + 1 for --active-color")?
+        color = proj_cap_upper_color(cv)
+    }
+    let cue_ids: Vec<str> = []
+    let cue_a: Vec<i64> = []
+    let cue_b: Vec<i64> = []
+    let cue_text: Vec<str> = []
+    let cue_spans: Vec<Vec<ProjCapSpan>> = []
+    let last = 0i64
+    let gaps = 0i64
+    for ei in 0..entries.len() {
+        let item = entries[ei]
+        let cid = "${prefix}.${item.key}"
+        proj_require(cue_ids.len().to_i64() < PROJ_CAP_MAX_CUES, "input", "expected at most 2000 cues")?
+        let a = proj_cap_time_frame(item.start, rate, limit)?
+        let b = proj_cap_time_frame(item.end, rate, limit)?
+        if cue_ids.len() > 0u64 && a > last { gaps += 1i64 }
+        proj_require(a < b, cid, "no frame samples this cue; extend or combine it")?
+        proj_require(b <= limit, cid, "cue ends at frame ${b}, beyond the project end ${limit}")?
+        let text = item.text.clone()
+        let lines = text.split("\n")
+        let lines_ok = lines.len() <= 2u64
+        if lines_ok {
+            for li in 0..lines.len() {
+                if proj_cap_py_strip(lines[li].clone()).len == 0u64 { lines_ok = false }
+            }
+        }
+        proj_require(lines_ok, cid, "expected one or two nonblank lines")?
+        let src0 = proj_cap_source(text, size, false)
+        let _ = proj_pack_generator_json(src0, cid)?
+        if color_set {
+            proj_require(proj_os_unicode_ltr_ok(text), cid,
+                "--active-color requires left-to-right text without format controls")?
+        }
+        cue_ids.push(cid)
+        cue_a.push(a)
+        cue_b.push(b)
+        cue_text.push(text)
+        let spans: Vec<ProjCapSpan> = []
+        for si in 0..item.spans.len() {
+            spans.push(item.spans[si].clone())
+        }
+        cue_spans.push(move spans)
+        last = b
+    }
+    let (best, measured, batches) = proj_cap_layouts(cue_text.view_of(), size, rect, color_set)?
+    let clips_order: Vec<str> = []
+    let clips = Map.new<str, PJson>()
+    let media_order: Vec<str> = []
+    let media = Map.new<str, PJson>()
+    let plate = "${prefix}.plate"
+    if plate_flag {
+        let pv = proj_cap_plate()
+        proj_cap_ordered_put(mut media_order, mut media, plate, move pv)
+    }
+    let two_lines = 0i64
+    let active = 0i64
+    for ci in 0..cue_ids.len() {
+        let cid = cue_ids[ci].clone()
+        let a = cue_a[ci]
+        let b = cue_b[ci]
+        let text = cue_text[ci].clone()
+        let label_v = best.lookup(text) ?? PJson.Null
+        let label = ""
+        let found_label = false
+        if label_v is .Str(ls) {
+            label = ls.clone()
+            found_label = true
+        }
+        if !found_label {
+            let p0 = proj_problem("no_fit", cid,
+                "caption overflows; split the cue or reduce --size")
+            fail proj_problem_with(move p0, "rect", proj_cap_rect_json(rect))
+        }
+        let key = proj_cap_measure_key(label, PJson.Int(size))
+        let .Some(row) = measured.lookup(key) else { fail proj_failed("missing text measurement") }
+        if (pjson_get_i64(row, "lines") ?? 1i64) == 2i64 { two_lines += 1i64 }
+        active += b - a
+        let src = "${cid}.text"
+        let source_v = proj_cap_source(label, size, requested_present)
+        proj_cap_ordered_put(mut media_order, mut media, src, move source_v)
+        let clip_e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut clip_e, "id", PJson.Str(cid.clone()))
+        pjson_obj_push(mut clip_e, "src", PJson.Str(src.clone()))
+        pjson_obj_push(mut clip_e, "track", PJson.Int(track))
+        pjson_obj_push(mut clip_e, "at", PJson.Int(a))
+        pjson_obj_push(mut clip_e, "in", PJson.Int(0))
+        pjson_obj_push(mut clip_e, "duration", PJson.Int(b - a))
+        pjson_obj_push(mut clip_e, "rect", proj_cap_rect_json(rect))
+        let clip_p = PJson.Obj(move clip_e)
+        if plate_flag {
+            let src_v = media.lookup(src.clone()) ?? PJson.Null
+            let box = proj_cap_backing(cw, ch, pjson_clone(clip_p), src_v, pjson_clone(row))?
+            let bg_e = pjson_obj_entries(pjson_clone(clip_p))
+            pjson_obj_set(mut bg_e, "id", PJson.Str("${cid}.bg"))
+            pjson_obj_set(mut bg_e, "src", PJson.Str(plate.clone()))
+            pjson_obj_set(mut bg_e, "track", PJson.Int(track - 1i64))
+            pjson_obj_set(mut bg_e, "rect", proj_cap_rect_json(box))
+            proj_cap_ordered_put(mut clips_order, mut clips, "${cid}.bg", PJson.Obj(move bg_e))
+        }
+        proj_cap_ordered_put(mut clips_order, mut clips, cid, move clip_p)
+    }
+    let highlighted = 0i64
+    if color_set {
+        for ci in 0..cue_ids.len() {
+            let cid = cue_ids[ci].clone()
+            let text = cue_text[ci].clone()
+            let label_v = best.lookup(text.clone()) ?? PJson.Null
+            let label = pjson_as_str(label_v) ?? ""
+            proj_require(std.text.replace(label, "\n", " ") == text, cid,
+                "a word wraps across lines; reduce --size or omit --active-color")?
+            let src = "${cid}.text"
+            let source_v = media.lookup(src.clone()) ?? PJson.Null
+            let clip_p = clips.lookup(cid.clone()) ?? PJson.Null
+            let spans = cue_spans[ci].view_of()
+            let (overlay, count) = proj_cap_accent(clip_p, pjson_clone(source_v), spans,
+                measured, rate, limit)?
+            let oid = pjson_get_str(overlay, "id") ?? ""
+            let osrc = pjson_get_str(overlay, "src") ?? ""
+            let with_color = pjson_with_field(pjson_clone(source_v), "color", PJson.Str(color.clone()))
+            proj_cap_ordered_put(mut media_order, mut media, osrc, move with_color)
+            proj_cap_ordered_put(mut clips_order, mut clips, oid, move overlay)
+            highlighted += count
+        }
+    }
+    let active_opt: Option<str> = if args.active_color is .Some(cv) {
+        .Some(cv.clone())
+    } else {
+        .None
+    }
+    let op_args = ProjCapArgs { input: args.input.clone(), prefix: prefix.clone(), track: track,
+        size: size, clip_to_cut: args.clip_to_cut, rect: pjson_clone(args.rect), plate: plate_flag,
+        active_color: active_opt, update: args.update, emit_ops: args.emit_ops }
+    let (edits, saved_batches) = proj_cap_operations(pjson_clone(doc), op_args,
+        media_order.view_of(), media, clips_order.view_of(), clips, mut measured)?
+    let start_f = cue_a[0]
+    let end_f = cue_b[cue_ids.len() - 1u64]
+    let word_count = if word_count0 is .Some(wc) {
+        wc
+    } else {
+        let total_w = 0i64
+        for ci in 0..cue_text.len() {
+            total_w += proj_cap_py_words(cue_text[ci].clone()).len().to_i64()
+        }
+        total_w
+    }
+    let rev = pjson_get_str(pjson_clone(edits[0]), "revision") ?? ""
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "revision", PJson.Str(rev))
+    pjson_obj_push(mut out, "format", PJson.Str(kind.clone()))
+    pjson_obj_push(mut out, "rate", PJson.Str(rat_to_str(rate)))
+    pjson_obj_push(mut out, "prefix", PJson.Str(prefix.clone()))
+    pjson_obj_push(mut out, "cues", PJson.Int(cue_ids.len().to_i64()))
+    pjson_obj_push(mut out, "words", PJson.Int(word_count))
+    pjson_obj_push(mut out, "start", PJson.Int(start_f))
+    pjson_obj_push(mut out, "end", PJson.Int(end_f))
+    pjson_obj_push(mut out, "active_frames", PJson.Int(active))
+    pjson_obj_push(mut out, "gaps", PJson.Int(gaps))
+    pjson_obj_push(mut out, "gap_frames", PJson.Int(end_f - start_f - active))
+    pjson_obj_push(mut out, "track", PJson.Int(track))
+    pjson_obj_push(mut out, "rect", proj_cap_rect_json(rect))
+    pjson_obj_push(mut out, "size", PJson.Int(size))
+    pjson_obj_push(mut out, "plate", PJson.Bool(plate_flag))
+    pjson_obj_push(mut out, "two_lines", PJson.Int(two_lines))
+    pjson_obj_push(mut out, "measurements", PJson.Int(measured.len().to_i64()))
+    pjson_obj_push(mut out, "batches", PJson.Int(batches + saved_batches))
+    pjson_obj_push(mut out, "ops", PJson.Arr(move edits))
+    if truncation is .Some(tv) {
+        pjson_obj_push(mut out, "truncation", pjson_clone(tv))
+    }
+    if color_set {
+        pjson_obj_push(mut out, "active_color", PJson.Str(color.clone()))
+        pjson_obj_push(mut out, "active_track", PJson.Int(track + 1i64))
+        pjson_obj_push(mut out, "highlighted_words", PJson.Int(highlighted))
+        pjson_obj_push(mut out, "unsampled_words", PJson.Int(word_count - highlighted))
+    }
+    PJson.Obj(move out)
+}

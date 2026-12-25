@@ -1,0 +1,570 @@
+/// Interactive 3D preview orbit camera state: dynamic-resolution Draft frames (EMA-paced on all
+/// workers), the legacy three-stage settle machine (Draft -> Preview -> Settled), the progressive
+/// accumulation scheduler (Draft -> Refining -> Settled with `reset`/`add` slicing, cumulative
+/// sample ramp, and adaptive refinement-edge fallback), the ground-plane elevation guard, and
+/// Scene3D camera-packet clamping. Pure CPU, cross-platform, zero edits to any film.
+namespace bloodshot
+
+priv const ORBIT_REFINE_DELAY_NS: u64 = 55_000_000u64
+priv const ORBIT_PREVIEW_NS: u64 = 140_000_000u64
+priv const ORBIT_SETTLE_NS: u64 = 260_000_000u64
+priv const ORBIT_DEG_PER_PT: f32 = 0.40
+priv const ORBIT_ELEV_MAX_DEG: f32 = 85.0
+/// Relative elevation floor used when a worker does not report `min_elev_deg` (older builds).
+priv const ORBIT_FLOOR_FALLBACK_DEG: f32 = -16.0
+/// Lowest eye height above the `y = 0` ground plane an orbit may reach without Option held.
+priv const ORBIT_FLOOR_EYE_Y: f32 = 0.04
+priv const ORBIT_DIST_MIN: f32 = 0.15
+priv const ORBIT_DIST_MAX: f32 = 8.0
+priv const ORBIT_ZOOM_KEY_FACTOR: f32 = 0.85
+priv const ORBIT_SCROLL_RATE: f32 = 0.006
+priv const ORBIT_SCROLL_CLAMP_PT: f32 = 120.0
+priv const ORBIT_LIFT_PER_PT: f32 = 0.002
+priv const ORBIT_DRAFT_MAX_SPP: f32 = 1.0
+priv const ORBIT_DRAFT_MAX_BOUNCES: f32 = 5.0
+priv const ORBIT_DRAFT_FILTER: f32 = 2.0
+priv const ORBIT_MIN_FOCUS: f32 = 0.001
+/// Dynamic Draft longest-edge bounds and quantization step (px), starting at `960`.
+priv const ORBIT_DRAFT_EDGE_INIT: u32 = 960u32
+priv const ORBIT_DRAFT_EDGE_MIN: u32 = 640u32
+priv const ORBIT_DRAFT_EDGE_MAX: u32 = 1280u32
+priv const ORBIT_DRAFT_EDGE_STEP: u32 = 32u32
+priv const ORBIT_DRAFT_EMA_ALPHA: f32 = 0.35
+priv const ORBIT_DRAFT_SLOW_MS: f32 = 16.5
+priv const ORBIT_DRAFT_FAST_MS: f32 = 11.0
+priv const ORBIT_DRAFT_FAST_STREAK: u32 = 3u32
+priv const ORBIT_DRAFT_DROP_SCALE: f32 = 0.85
+priv const ORBIT_DRAFT_RAISE_SCALE: f32 = 1.12
+/// Longest rendered edge (px) for Preview and full-res Refining/Settled frames.
+priv const ORBIT_PREVIEW_EDGE: u32 = 1440u32
+priv const ORBIT_SETTLED_EDGE: u32 = 1920u32
+priv const ORBIT_DRAFT_SPP: u32 = 1u32
+priv const ORBIT_PREVIEW_SPP: u32 = 4u32
+priv const ORBIT_SETTLED_SPP: u32 = 32u32
+/// Progressive target spp clamp (overridden by `BLOOD_VIEW_SPP` in `1..=1024`).
+priv const ORBIT_TARGET_SPP_MIN: u32 = 128u32
+priv const ORBIT_TARGET_SPP_MAX: u32 = 256u32
+priv const ORBIT_ENV_SPP_MIN: u32 = 1u32
+priv const ORBIT_ENV_SPP_MAX: u32 = 1024u32
+/// Progressive batch pacing: 4 single-sample slices, then time-budgeted batches clamped to `1..=16`.
+priv const ORBIT_REFINE_SINGLES: u32 = 4u32
+priv const ORBIT_SLICE_BUDGET_MS: f32 = 40.0
+priv const ORBIT_BATCH_MAX: u32 = 16u32
+priv const ORBIT_REFINE_EMA_ALPHA: f32 = 0.40
+/// Only fall back if even one full-resolution sample is prohibitively slow.
+priv const ORBIT_REFINE_SLOW_MS: f32 = 140.0
+priv const ORBIT_REFINE_TARGET_MS: f32 = 30.0
+priv const ORBIT_REFINE_MIN_DROP: u32 = 64u32
+priv const ORBIT_REFINE_MAX_DROPS: u32 = 2u32
+
+// Camera header slot offsets complementing `src/gpu/scene3d_cam_abi.blood`.
+priv const VO_CAM_FOCUS: u64 = 7
+priv const VO_CAM_LENS: u64 = 11
+priv const VO_CAM_SPP: u64 = 12
+priv const VO_CAM_BOUNCES: u64 = 13
+priv const VO_CAM_OPAQUE_SPP: u64 = 18
+priv const VO_CAM_MIN_SPP: u64 = 19
+priv const VO_CAM_ADAPTIVE_ERROR: u64 = 22
+priv const VO_CAM_HIST_COUNT: u64 = 65
+priv const VO_CAM_HIST_GAMMA: u64 = 66
+priv const VO_CAM_HIST_EXTRA: u64 = 67
+
+@derive(Copy)
+priv enum OrbitQuality {
+    Settled
+    Draft
+    Preview
+    Refining
+}
+
+/// Progressive accumulation mode sent on `--view-worker` `render` requests.
+@derive(Copy)
+priv enum AccumMode {
+    Off
+    Reset
+    Add
+}
+
+/// One scheduled `--view-worker` render slice (`target_spp == 0` omits the cumulative target).
+@derive(Copy)
+priv struct RenderSlice {
+    controls: bool = false
+    selected_part: u32 = VIEWER_NO_PART
+    accum: AccumMode = .Off
+    sample_start: u32 = 0u32
+    spp: u32 = 0u32
+    target_spp: u32 = 0u32
+}
+
+/// Relative orbit offset applied via `Scene3D.capture_view` (`Camera3D.reframe`), plus dynamic
+/// Draft sizing and progressive refinement progress read by HUD and `state.json`.
+priv struct OrbitState {
+    yaw: f32 = 0.0
+    elevation: f32 = 0.0
+    distance: f32 = 1.0
+    lift: f32 = 0.0
+    pan_x: f32 = 0.0
+    pan_y: f32 = 0.0
+    pan_z: f32 = 0.0
+    /// True while an Option-free move has crossed (or may cross) below the ground guard.
+    free: bool = false
+    /// Latest reframed camera basis reported by the worker or GLB host (`valid == false` until known).
+    camera: OrbitCamera = OrbitCamera {}
+    focus_move: Option<FocusMove> = .None
+    quality: OrbitQuality = .Settled
+    last_input_ns: u64 = 0u64
+    /// When the current Preview frame or progressive slice finished presenting.
+    stage_ns: u64 = 0u64
+    /// Lowest relative elevation a plain drag may reach (the ground guard); Option ignores it.
+    min_elev: f32 = -85.0
+    /// Samples on screen. Keep the final count visible to IPC until the next input.
+    accum_spp: u32 = 0u32
+    /// Target for this pass, retained at settle.
+    target_spp: u32 = 0u32
+    /// Dynamic longest edge (px) for `Draft` renders, quantized to 32 in `[640, 1280]`.
+    draft_max_edge: u32 = ORBIT_DRAFT_EDGE_INIT
+    draft_ema_ms: f32 = 0.0
+    draft_fast_streak: u32 = 0u32
+    draft_slow_streak: u32 = 0u32
+    refine_max_edge: u32 = ORBIT_SETTLED_EDGE
+    refine_ms_per_spp: f32 = 0.0
+    refine_drops: u32 = 0u32
+    refine_need_reset: bool = false
+}
+
+priv fn vo_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+priv fn vo_wrap_deg(deg: f32) -> f32 {
+    if !std.f32.is_finite(deg) { return 0.0 }
+    let w = deg - std.f32.floor((deg + 180.0) / 360.0) * 360.0
+    if w == 0.0 { 0.0 } else { w }
+}
+
+priv fn vo_cap_spp(v: f32, cap: f32, allow_zero: bool) -> f32 {
+    if allow_zero && v <= 0.0 { return 0.0 }
+    let lo: f32 = if allow_zero { 0.0 } else { 1.0 }
+    let clamped = vo_clamp(std.f32.floor(v), lo, cap)
+    if clamped == 0.0 && !allow_zero { 1.0 } else { clamped }
+}
+
+priv fn orbit_new() -> OrbitState { OrbitState {} }
+
+priv fn orbit_is_modified(o: OrbitState) -> bool {
+    o.yaw != 0.0 || o.elevation != 0.0 || o.distance != 1.0 || o.lift != 0.0
+        || o.pan_x != 0.0 || o.pan_y != 0.0 || o.pan_z != 0.0
+}
+
+priv fn orbit_is_draft(o: OrbitState) -> bool { o.quality is .Draft }
+
+/// True while a cheaper Draft or Preview frame is on screen and a sharper one is still coming.
+priv fn orbit_is_refining(o: OrbitState) -> bool { !(o.quality is .Settled) }
+
+priv fn orbit_quality_name(q: OrbitQuality) -> str {
+    match q { .Draft => "draft", .Preview => "preview", .Refining => "refining", .Settled => "settled" }
+}
+
+priv fn orbit_view(o: OrbitState) -> CameraView3D {
+    CameraView3D {
+        yaw: o.yaw, elevation: o.elevation, distance: o.distance, lift: o.lift
+        pan_x: o.pan_x, pan_y: o.pan_y, pan_z: o.pan_z
+    }
+}
+
+priv fn orbit_clear_refine(mut o: OrbitState) {
+    o.focus_move = .None
+    o.accum_spp = 0u32
+    o.target_spp = 0u32
+    o.refine_need_reset = false
+    o.refine_drops = 0u32
+    o.refine_ms_per_spp = 0.0
+    o.refine_max_edge = ORBIT_SETTLED_EDGE
+}
+
+/// Stops any active Draft/Preview/Refining transition after a render error without moving the camera.
+priv fn orbit_abort_error(mut o: OrbitState) {
+    orbit_clear_refine(mut o)
+    o.quality = .Settled
+}
+
+priv fn orbit_touch(mut o: OrbitState, now_ns: u64) {
+    orbit_clear_refine(mut o)
+    o.quality = .Draft
+    o.last_input_ns = now_ns
+}
+
+/// Drop to Draft for a window resize so each resize step renders a small frame.
+priv fn orbit_poke_draft(mut o: OrbitState, now_ns: u64) { orbit_touch(mut o, now_ns) }
+
+/// Apply pointer drag delta in logical points (left-drag turntable orbit). Unless `free`
+/// (Option held), a downward move stops at `o.min_elev` so the eye stays above the ground.
+priv fn orbit_drag(mut o: OrbitState, dx_pt: f32, dy_pt: f32, now_ns: u64, free: bool) -> bool {
+    if !std.f32.is_finite(dx_pt) || !std.f32.is_finite(dy_pt) { return false }
+    let ny = vo_wrap_deg(o.yaw - dx_pt * ORBIT_DEG_PER_PT)
+    let raw = vo_clamp(o.elevation + dy_pt * ORBIT_DEG_PER_PT, -ORBIT_ELEV_MAX_DEG, ORBIT_ELEV_MAX_DEG)
+    let lo = if free { -ORBIT_ELEV_MAX_DEG } else { std.num.max<f32>(vc_effective_min_elev(o), -ORBIT_ELEV_MAX_DEG) }
+    let ne = if raw < lo && raw < o.elevation { if o.elevation >= lo { lo } else { o.elevation } } else { raw }
+    if ny == o.yaw && ne == o.elevation { return false }
+    let dyaw = ny - o.yaw
+    let delev = ne - o.elevation
+    o.yaw = ny
+    o.elevation = ne
+    if o.camera.valid { vc_rotate_camera(mut o.camera, dyaw, delev) }
+    vc_update_free(mut o, free)
+    orbit_touch(mut o, now_ns)
+    true
+}
+
+/// Apply Shift+drag vertical lift scaled by the current camera-to-target boom length.
+priv fn orbit_pan_lift(mut o: OrbitState, dy_pt: f32, radius: f32, now_ns: u64) -> bool {
+    if !std.f32.is_finite(dy_pt) || dy_pt == 0.0 { return false }
+    let r = if std.f32.is_finite(radius) && radius > 0.05 { radius } else { 0.05 }
+    let dl = vc_clamp_shift_y(o, dy_pt * r * ORBIT_LIFT_PER_PT, o.free)
+    let nl = o.lift + dl
+    if !std.f32.is_finite(nl) || nl == o.lift { return false }
+    o.lift = nl
+    if o.camera.valid { vc_shift_camera(mut o, v3(0.0, dl, 0.0)) }
+    orbit_touch(mut o, now_ns)
+    true
+}
+
+/// Apply multiplicative zoom from scroll delta in logical points (`e.b / 16`).
+priv fn orbit_zoom_scroll(mut o: OrbitState, dy_pt: f32, now_ns: u64) -> bool {
+    if !std.f32.is_finite(dy_pt) || dy_pt == 0.0 { return false }
+    let clamped_dy = vo_clamp(dy_pt, -ORBIT_SCROLL_CLAMP_PT, ORBIT_SCROLL_CLAMP_PT)
+    let nd = vo_clamp(o.distance * std.f32.exp(-clamped_dy * ORBIT_SCROLL_RATE), ORBIT_DIST_MIN, ORBIT_DIST_MAX)
+    vc_apply_zoom(mut o, nd, now_ns)
+}
+
+/// Apply one discrete keyboard zoom step (`+`/`=` in, `-`/`_` out).
+priv fn orbit_zoom_step(mut o: OrbitState, zoom_in: bool, now_ns: u64) -> bool {
+    let factor: f32 = if zoom_in { ORBIT_ZOOM_KEY_FACTOR } else { 1.0 / ORBIT_ZOOM_KEY_FACTOR }
+    let nd = vo_clamp(o.distance * factor, ORBIT_DIST_MIN, ORBIT_DIST_MAX)
+    vc_apply_zoom(mut o, nd, now_ns)
+}
+
+/// Reset back to the authored camera pose and settle immediately.
+priv fn orbit_reset(mut o: OrbitState, now_ns: u64) -> bool {
+    let changed = orbit_is_modified(o) || orbit_is_refining(o)
+    o.yaw = 0.0
+    o.elevation = 0.0
+    o.distance = 1.0
+    o.lift = 0.0
+    o.pan_x = 0.0
+    o.pan_y = 0.0
+    o.pan_z = 0.0
+    o.free = false
+    o.camera = OrbitCamera {}
+    orbit_clear_refine(mut o)
+    o.quality = .Settled
+    o.last_input_ns = now_ns
+    changed
+}
+
+/// Defer refinement while the user is actively holding a drag or just released it.
+priv fn orbit_keep_alive(mut o: OrbitState, now_ns: u64) {
+    if orbit_is_draft(o) { o.last_input_ns = now_ns }
+}
+
+/// Starts the Settled countdown once a Preview frame is actually on screen.
+priv fn orbit_mark_rendered(mut o: OrbitState, now_ns: u64) {
+    if o.quality is .Preview { o.stage_ns = now_ns }
+}
+
+/// Advance Draft -> Preview `140 ms` after the last input, then Preview -> Settled `260 ms`
+/// after the Preview frame landed. Never advances while the pointer is held.
+priv fn orbit_tick_settle(mut o: OrbitState, now_ns: u64, holding: bool) -> bool {
+    if holding { return false }
+    match o.quality {
+        .Draft => {
+            if now_ns < o.last_input_ns || now_ns - o.last_input_ns < ORBIT_PREVIEW_NS { return false }
+            o.quality = .Preview; o.stage_ns = now_ns; true
+        }
+        .Preview => {
+            let since = std.num.max<u64>(o.stage_ns, o.last_input_ns)
+            if now_ns < since || now_ns - since < ORBIT_SETTLE_NS { return false }
+            o.quality = .Settled; true
+        }
+        .Refining => false
+        .Settled => false
+    }
+}
+
+/// Target sample count for progressive refinement: `env_spp` (`BLOOD_VIEW_SPP`, clamped to
+/// `1..=1024`) when non-zero, otherwise the authored `film_spp` clamped to `128..=256`.
+priv fn orbit_target_spp(film_spp: u32, env_spp: u32) -> u32 {
+    if env_spp > 0u32 {
+        std.num.min<u32>(std.num.max<u32>(env_spp, ORBIT_ENV_SPP_MIN), ORBIT_ENV_SPP_MAX)
+    } else {
+        std.num.min<u32>(std.num.max<u32>(film_spp, ORBIT_TARGET_SPP_MIN), ORBIT_TARGET_SPP_MAX)
+    }
+}
+
+/// Always try the full stage first. Draft timings include shader warmup and resizing.
+priv fn orbit_begin_refine(mut o: OrbitState, target_spp: u32, now_ns: u64) {
+    orbit_clear_refine(mut o)
+    o.quality = .Refining
+    o.target_spp = std.num.min<u32>(std.num.max<u32>(target_spp, ORBIT_ENV_SPP_MIN), ORBIT_ENV_SPP_MAX)
+    o.refine_need_reset = true
+    o.stage_ns = now_ns
+}
+
+/// Advances `Draft -> Refining` `55 ms` after the last input on progressive 3D workers.
+priv fn orbit_tick_progressive(mut o: OrbitState, now_ns: u64, holding: bool, target_spp: u32) -> bool {
+    if holding || !(o.quality is .Draft) { return false }
+    if now_ns < o.last_input_ns || now_ns - o.last_input_ns < ORBIT_REFINE_DELAY_NS { return false }
+    orbit_begin_refine(mut o, target_spp, now_ns)
+    true
+}
+
+/// Nanoseconds remaining until the next Draft/Preview settle transition (`0` if due or active).
+priv fn orbit_settle_wait_ns(o: OrbitState, now_ns: u64, progressive: bool) -> u64 {
+    match o.quality {
+        .Draft => {
+            let delay = if progressive { ORBIT_REFINE_DELAY_NS } else { ORBIT_PREVIEW_NS }
+            if now_ns < o.last_input_ns { return delay }
+            let el = now_ns - o.last_input_ns
+            if el >= delay { 0u64 } else { delay - el }
+        }
+        .Preview => {
+            let since = std.num.max<u64>(o.stage_ns, o.last_input_ns)
+            if now_ns < since { return ORBIT_SETTLE_NS }
+            let el = now_ns - since
+            if el >= ORBIT_SETTLE_NS { 0u64 } else { ORBIT_SETTLE_NS - el }
+        }
+        .Refining => 0u64
+        .Settled => 0u64
+    }
+}
+
+priv fn vo_quantize_edge(raw: f32) -> u32 {
+    if !std.f32.is_finite(raw) { return ORBIT_DRAFT_EDGE_INIT }
+    let c = vo_clamp(raw, ORBIT_DRAFT_EDGE_MIN.to_f32(), ORBIT_DRAFT_EDGE_MAX.to_f32())
+    let q = std.f32.floor(c / ORBIT_DRAFT_EDGE_STEP.to_f32() + 0.5).to_u32() * ORBIT_DRAFT_EDGE_STEP
+    std.num.min<u32>(std.num.max<u32>(q, ORBIT_DRAFT_EDGE_MIN), ORBIT_DRAFT_EDGE_MAX)
+}
+
+/// Updates the dynamic Draft edge EMA from a measured roundtrip (render + transfer + upload, ms).
+/// Drops by `0.85` after 3 consecutive EMA `> 16.5 ms`; raises by `1.12` after 3 consecutive EMA `< 11 ms` frames.
+/// Returns `true` when `o.draft_max_edge` changes (and resets the EMA for the new resolution).
+priv fn orbit_record_draft_ms(mut o: OrbitState, elapsed_ms: f32) -> bool {
+    if !std.f32.is_finite(elapsed_ms) || elapsed_ms < 0.0 { return false }
+    let sample = std.num.max<f32>(elapsed_ms, 0.01)
+    let ema = if o.draft_ema_ms > 0.0 && std.f32.is_finite(o.draft_ema_ms) {
+        o.draft_ema_ms * (1.0 - ORBIT_DRAFT_EMA_ALPHA) + sample * ORBIT_DRAFT_EMA_ALPHA
+    } else { sample }
+    o.draft_ema_ms = ema
+    let cur = vo_quantize_edge(o.draft_max_edge.to_f32())
+    let next = cur
+    if ema <= ORBIT_DRAFT_SLOW_MS { o.draft_slow_streak = 0u32 }
+    if ema > ORBIT_DRAFT_SLOW_MS {
+        o.draft_fast_streak = 0u32
+        o.draft_slow_streak += 1u32
+        if o.draft_slow_streak >= 3u32 {
+            o.draft_slow_streak = 0u32
+            next = vo_quantize_edge(cur.to_f32() * ORBIT_DRAFT_DROP_SCALE)
+        }
+    } else if ema < ORBIT_DRAFT_FAST_MS {
+        o.draft_fast_streak += 1u32
+        if o.draft_fast_streak >= ORBIT_DRAFT_FAST_STREAK {
+            o.draft_fast_streak = 0u32
+            next = vo_quantize_edge(cur.to_f32() * ORBIT_DRAFT_RAISE_SCALE)
+        }
+    } else {
+        o.draft_fast_streak = 0u32
+    }
+    o.draft_max_edge = next
+    if next != cur { o.draft_ema_ms = 0.0; true } else { false }
+}
+
+priv fn orbit_budget_batch(ms_per_spp: f32, draft_ms: f32) -> u32 {
+    if !std.f32.is_finite(ms_per_spp) || !(ms_per_spp > 0.0) { return ORBIT_BATCH_MAX }
+    // A cancellation also pays for a draft. Reserve its measured cost
+    // inside 40 ms, leaving 10 ms for resizing the shell and presenting.
+    let budget = ORBIT_SLICE_BUDGET_MS - vo_clamp(draft_ms, 0.0, ORBIT_DRAFT_SLOW_MS)
+    let raw = std.f32.floor(budget / ms_per_spp)
+    if !(raw >= 1.0) { 1u32 }
+    else if raw >= ORBIT_BATCH_MAX.to_f32() { ORBIT_BATCH_MAX }
+    else { raw.to_u32() }
+}
+
+/// Cumulative sample milestone sequence `4 -> 6 -> 8 -> 12 -> 16 -> 24 -> 32 -> 48 -> ...`.
+priv fn orbit_next_milestone(accum: u32) -> u32 {
+    let p = ORBIT_REFINE_SINGLES
+    while p < ORBIT_ENV_SPP_MAX {
+        let mid = p + p / 2u32
+        if accum < mid { return mid }
+        let hi = p * 2u32
+        if accum < hi { return hi }
+        p = hi
+    }
+    ORBIT_ENV_SPP_MAX
+}
+
+/// Plans the next progressive `reset`/`add` slice, or `.None` when not refining or already done.
+priv fn orbit_next_slice(o: OrbitState) -> Option<RenderSlice> {
+    if !(o.quality is .Refining) || o.target_spp == 0u32 { return .None }
+    if o.refine_need_reset || o.accum_spp == 0u32 {
+        return .Some(RenderSlice { accum: .Reset, sample_start: 0u32, spp: 1u32, target_spp: o.target_spp })
+    }
+    if o.accum_spp >= o.target_spp { return .None }
+    let rem = o.target_spp - o.accum_spp
+    let spp = if o.accum_spp < ORBIT_REFINE_SINGLES {
+        1u32
+    } else {
+        let budget = orbit_budget_batch(o.refine_ms_per_spp, o.draft_ema_ms)
+        let nm = orbit_next_milestone(o.accum_spp)
+        let ramp = if nm > o.accum_spp { nm - o.accum_spp } else { ORBIT_BATCH_MAX }
+        std.num.min<u32>(budget, std.num.min<u32>(ramp, rem))
+    }
+    .Some(RenderSlice { accum: .Add, sample_start: o.accum_spp, spp, target_spp: o.target_spp })
+}
+
+priv fn vo_refine_drop_edge(rendered_long: u32, slice_ms: f32, cur_cap: u32) -> u32 {
+    if rendered_long <= ORBIT_DRAFT_EDGE_MIN || !std.f32.is_finite(slice_ms) || slice_ms <= ORBIT_REFINE_SLOW_MS {
+        return cur_cap
+    }
+    let scale = std.f32.sqrt(ORBIT_REFINE_TARGET_MS / slice_ms)
+    let raw = rendered_long.to_f32() * scale
+    let q = std.f32.floor(raw / ORBIT_DRAFT_EDGE_STEP.to_f32()).to_u32() * ORBIT_DRAFT_EDGE_STEP
+    let next = std.num.min<u32>(std.num.max<u32>(q, ORBIT_DRAFT_EDGE_MIN), rendered_long)
+    if next < cur_cap && next + ORBIT_REFINE_MIN_DROP <= rendered_long { next } else { cur_cap }
+}
+
+/// Records one completed progressive slice. Returns `true` when another slice should be scheduled
+/// immediately, or `false` when settled (target reached, worker disabled accum, or stalled).
+/// If the initial 1-spp `reset` slice takes more than 140 ms, reduces
+/// `refine_max_edge` and restarts accumulation at most `ORBIT_REFINE_MAX_DROPS` times.
+priv fn orbit_record_slice(
+    mut o: OrbitState, was_reset: bool, req_spp: u32, reported_accum: u32,
+    slice_ms: f32, rendered_long: u32, now_ns: u64,
+) -> bool {
+    if !(o.quality is .Refining) { return false }
+    o.stage_ns = now_ns
+    let prev = if was_reset { 0u32 } else { o.accum_spp }
+    if reported_accum == 0u32 || reported_accum <= prev {
+        o.accum_spp = reported_accum
+        if was_reset && reported_accum == 0u32 { o.target_spp = 0u32 }
+        o.refine_need_reset = false
+        o.quality = .Settled
+        return false
+    }
+    if reported_accum >= o.target_spp {
+        o.accum_spp = reported_accum
+        o.refine_need_reset = false
+        o.quality = .Settled
+        return false
+    }
+    if was_reset && req_spp == 1u32 && o.refine_drops < ORBIT_REFINE_MAX_DROPS
+        && std.f32.is_finite(slice_ms) && slice_ms > ORBIT_REFINE_SLOW_MS {
+        let next = vo_refine_drop_edge(rendered_long, slice_ms, o.refine_max_edge)
+        if next < o.refine_max_edge {
+            o.refine_max_edge = next
+            o.refine_drops += 1u32
+            o.accum_spp = 0u32
+            o.refine_need_reset = true
+            o.refine_ms_per_spp = 0.0
+            return true
+        }
+    }
+    let delta = reported_accum - prev
+    if std.f32.is_finite(slice_ms) && slice_ms >= 0.0 {
+        let per = std.num.max<f32>(slice_ms / delta.to_f32(), 0.05)
+        o.refine_ms_per_spp = if was_reset || !(o.refine_ms_per_spp > 0.0) {
+            per
+        } else {
+            o.refine_ms_per_spp * (1.0 - ORBIT_REFINE_EMA_ALPHA) + per * ORBIT_REFINE_EMA_ALPHA
+        }
+    }
+    o.accum_spp = reported_accum
+    o.refine_need_reset = false
+    true
+}
+
+/// Two-stage settle for a host that always renders full size (the film's own `--preview`
+/// window): Draft goes straight to Settled `180 ms` after the last input.
+priv fn orbit_tick_settle_once(mut o: OrbitState, now_ns: u64, holding: bool) -> bool {
+    if !orbit_is_draft(o) || holding { return false }
+    if now_ns < o.last_input_ns || now_ns - o.last_input_ns < 180_000_000u64 { return false }
+    o.quality = .Settled; true
+}
+
+priv fn vo_even_px(v: u32) -> u32 { std.num.max<u32>(16u32, v & 0xFFFF_FFFEu32) }
+
+/// Nearest even pixel count (at least 16), keeping a scaled render's aspect closest to the stage.
+priv fn vo_even_round(v: f32) -> u32 { std.num.max<u32>(16u32, (v * 0.5 + 0.5).to_u32() * 2u32) }
+
+priv fn orbit_edge_cap(o: OrbitState) -> u32 {
+    match o.quality {
+        .Draft => vo_quantize_edge(o.draft_max_edge.to_f32())
+        .Preview => ORBIT_PREVIEW_EDGE
+        .Refining => std.num.min<u32>(std.num.max<u32>(o.refine_max_edge, ORBIT_DRAFT_EDGE_MIN), ORBIT_SETTLED_EDGE)
+        .Settled => std.num.min<u32>(std.num.max<u32>(o.refine_max_edge, ORBIT_DRAFT_EDGE_MIN), ORBIT_SETTLED_EDGE)
+    }
+}
+
+/// Render size for a stage of `stage_w x stage_h` pixels for orbit state `o`: the stage itself when
+/// its longest edge fits the current cap, else scaled down with the same aspect ratio (even dims).
+priv fn orbit_render_px(o: OrbitState, stage_w: u32, stage_h: u32) -> (u32, u32) {
+    let cap = orbit_edge_cap(o)
+    let long = std.num.max<u32>(stage_w, stage_h)
+    if long <= cap { return (vo_even_px(stage_w), vo_even_px(stage_h)) }
+    let k = cap.to_f32() / long.to_f32()
+    (vo_even_round(stage_w.to_f32() * k), vo_even_round(stage_h.to_f32() * k))
+}
+
+/// Samples per pixel requested at quality `q` (`0` keeps the film's own count). `film_spp` is
+/// the film's default when its worker reports one (`0` when unknown, as in older builds).
+priv fn orbit_render_spp(q: OrbitQuality, film_spp: u32) -> u32 {
+    let cap = match q {
+        .Draft => ORBIT_DRAFT_SPP
+        .Preview => ORBIT_PREVIEW_SPP
+        .Refining => ORBIT_SETTLED_SPP
+        .Settled => ORBIT_SETTLED_SPP
+    }
+    if film_spp > 0u32 && film_spp <= cap { 0u32 } else { cap }
+}
+
+/// Distance between open-shutter eye and target in `s.params`, defaulting to `1.0`.
+priv fn scene3d_boom_radius(s: Scene3D) -> f32 {
+    if s.params.len() < CAM_WORDS { return 1.0 }
+    let eye = v3(s.params[0], s.params[1], s.params[2])
+    let tgt = v3(s.params[4], s.params[5], s.params[6])
+    let d = eye.sub(tgt).length()
+    if std.f32.is_finite(d) && d > 0.05 { d } else { 1.0 }
+}
+
+/// Lowest relative elevation (degrees) keeping the reframed eye at least `ORBIT_FLOOR_EYE_Y`
+/// above the `y = 0` ground plane, given the packet was framed at relative `elevation`. `.None`
+/// when the target sits below the ground or the authored camera already starts at or under it.
+priv fn scene3d_floor_min_elev(s: Scene3D, elevation: f32) -> Option<f32> {
+    vc_scene_floor_min_elev(s, elevation)
+}
+
+/// Clamp reframed focus distances to stay strictly positive, and in `Draft` mode lower trace
+/// cost (`spp = 1`, `bounces <= 5`, adaptive off, pinhole lens, spatial denoise, temporal off).
+priv fn orbit_apply_scene3d(o: OrbitState, mut s: Scene3D) {
+    if s.params.len() < CAM_WORDS { return }
+    if !o.free && orbit_is_modified(o) { vc_guard_scene3d_floor(o, mut s) }
+    if !(s.params[VO_CAM_FOCUS] >= ORBIT_MIN_FOCUS) { s.params[VO_CAM_FOCUS] = ORBIT_MIN_FOCUS }
+    if !(s.params[CAM_CLOSE_FOCUS] >= ORBIT_MIN_FOCUS) { s.params[CAM_CLOSE_FOCUS] = ORBIT_MIN_FOCUS }
+    if !orbit_is_draft(o) { return }
+    let spp = vo_cap_spp(s.params[VO_CAM_SPP], ORBIT_DRAFT_MAX_SPP, false)
+    s.params[VO_CAM_SPP] = spp
+    if s.params[VO_CAM_BOUNCES] > ORBIT_DRAFT_MAX_BOUNCES { s.params[VO_CAM_BOUNCES] = ORBIT_DRAFT_MAX_BOUNCES }
+    s.params[VO_CAM_ADAPTIVE_ERROR] = 0.0
+    s.params[VO_CAM_LENS] = 0.0
+    s.params[CAM_CLOSE_LENS_RADIUS] = 0.0
+    s.params[CAM_DENOISE_PASSES] = ORBIT_DRAFT_FILTER
+    s.params[CAM_IN_EDGE_SPP] = vo_cap_spp(s.params[CAM_IN_EDGE_SPP], spp, true)
+    s.params[CAM_EDGE_SPP] = vo_cap_spp(s.params[CAM_EDGE_SPP], spp, true)
+    s.params[VO_CAM_OPAQUE_SPP] = vo_cap_spp(s.params[VO_CAM_OPAQUE_SPP], spp, true)
+    s.params[VO_CAM_MIN_SPP] = vo_cap_spp(s.params[VO_CAM_MIN_SPP], spp, false)
+    if s.temporal is .Some(_) || s.params[VO_CAM_HIST_COUNT] > 0.0 {
+        s.temporal = .None
+        s.params[VO_CAM_HIST_COUNT] = 0.0
+        s.params[VO_CAM_HIST_GAMMA] = 0.0
+        s.params[VO_CAM_HIST_EXTRA] = 0.0
+    }
+}

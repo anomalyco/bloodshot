@@ -1,0 +1,432 @@
+/// Parallel-transport limb frames, 22-joint rig assembly, patch reconciliation, and ballistic /
+/// hand post-passes for direct capture reconstruction.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`).
+namespace bloodshot
+
+/// Right-handed frame; preserves `x`, orthogonalizes `y` (matches `direct._basis`).
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_direct_basis(x: PerfVec3, y: PerfVec3) -> PerfMat3 {
+    let xu = pv3_unit(x)
+    let zu = pv3_unit(pv3_cross(xu, y))
+    pm3_from_cols(xu, pv3_cross(zu, xu), zu)
+}
+
+/// Parallel-transports roll along `axis`, pulled toward a visible flexed bend plane
+/// (matches `direct._transport`).
+priv fn perf_direct_transport(
+    axis: [PerfVec3],
+    reference: [PerfVec3],
+    hint: [PerfVec3],
+    confidence: [f64],
+    fps: f64,
+    steady: bool,
+) -> Vec<PerfMat3> fails { LinalgError } {
+    let n = axis.len()
+    if n == 0 { return [] }
+    let y: Vec<PerfVec3> = Vec.with_capacity(n)
+    let z: Vec<PerfVec3> = Vec.with_capacity(n)
+    y.push(pm3_col(perf_direct_basis(axis[0], reference[0]), 1))
+    for i in 0u64..(n - 1) {
+        let r = perf_swing(axis[i], axis[i + 1])
+        let yi = y[i]
+        y.push(pm3_mul_vec(r, yi))
+    }
+    let u_raw = vec_zeros(n)
+    let v_raw = vec_zeros(n)
+    for i in 0..n {
+        let zi = pv3_cross(axis[i], y[i])
+        z.push(zi)
+        let w = confidence[i] * pv3_norm(hint[i])
+        let guide = pv3_add(pv3_scale(pv3_unit(hint[i]), w), pv3_scale(reference[i], 0.018))
+        u_raw[i] = pv3_dot(guide, y[i])
+        v_raw[i] = pv3_dot(guide, zi)
+    }
+    let su = perf_gaussian_1d(u_raw.view_of(), fps * 0.09, PerfPadMode.Nearest)
+    let sv = perf_gaussian_1d(v_raw.view_of(), fps * 0.09, PerfPadMode.Nearest)
+    let angle = if steady {
+        let pairs: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for i in 0..n { pairs.push((su[i], sv[i])) }
+        perf_temporal_twist(pairs.view_of(), fps)?
+    } else {
+        let raw_ang = vec_zeros(n)
+        for i in 0..n { raw_ang[i] = std.f64.atan2(sv[i], su[i]) }
+        let unw = perf_unwrap(raw_ang.view_of(), 2.0 * std.f64.PI)
+        perf_gaussian_1d(unw.view_of(), fps * 0.13, PerfPadMode.Reflect)
+    }
+    let out: Vec<PerfMat3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ca = std.f64.cos(angle[i])
+        let sa = std.f64.sin(angle[i])
+        let dir = pv3_add(pv3_scale(y[i], ca), pv3_scale(z[i], sa))
+        out.push(perf_direct_basis(axis[i], dir))
+    }
+    out
+}
+
+
+priv fn perf_direct_runs_to_spans(runs: [PerfRun]) -> Vec<PerfFlightSpan> {
+    let out: Vec<PerfFlightSpan> = Vec.with_capacity(runs.len())
+    for i in 0..runs.len() {
+        out.push(PerfFlightSpan { start: runs[i].start, stop: runs[i].stop })
+    }
+    out
+}
+
+/// Timing and optional refinement flags for `perf_direct_build_rig`.
+@derive(Copy)
+priv struct PerfDirectRigSpec {
+    fps: f64
+    steady: bool
+    body: bool
+    refine: bool
+}
+
+priv fn perf_direct_build_rig(
+    q: [PerfVec3],
+    vis: Mat,
+    landmarks: PerfLandmarks,
+    offsets: [PerfVec3],
+    spec: PerfDirectRigSpec,
+) -> (Vec<PerfVec3>, Vec<PerfMat3>) fails { PerfError, LinalgError } {
+    let fps = spec.fps
+    let steady = spec.steady
+    let body = spec.body
+    let refine = spec.refine
+    let n = vis.rows
+    let nj = PERF_DIRECT_JOINTS
+    let rj = PERF_RIG_JOINTS
+    let p: Vec<PerfVec3> = Vec.with_capacity(n * rj)
+    let g: Vec<PerfMat3> = Vec.with_capacity(n * rj)
+    for f in 0..n {
+        for j in 0..rj {
+            p.push(if j < nj { q[f * nj + j] } else { pv3_zero() })
+            g.push(pm3_eye())
+        }
+    }
+
+    let shoulders: Vec<PerfVec3> = Vec.with_capacity(n)
+    let head_fb: Vec<PerfMat3> = Vec.with_capacity(n)
+    let chest_rot: Vec<PerfMat3> = Vec.with_capacity(n)
+    for f in 0..n {
+        let qb = f * nj
+        let pb = f * rj
+        let up = pv3_unit(pv3_sub(q[qb + 2], q[qb]))
+        let sh = pv3_unit(pv3_sub(q[qb + 4], q[qb + 7]))
+        let hp = pv3_unit(pv3_sub(q[qb + 10], q[qb + 14]))
+        shoulders.push(sh)
+        g[pb] = perf_direct_basis(hp, up)
+        // One connected torso: aim both central links along the measured spine.
+        let x = pv3_unit(pv3_cross(up, pv3_cross(sh, up)))
+        g[pb + 1] = perf_direct_basis(x, up)
+        let g2 = perf_direct_basis(sh, pv3_sub(q[qb + 3], q[qb + 2]))
+        p[pb + 3] = pv3_add(q[qb + 2], pm3_mul_vec(g2, offsets[3]))
+        g[pb + 2] = g2.clone()
+        chest_rot.push(g2)
+        let g3 = perf_direct_basis(sh, up)
+        g[pb + 3] = g3.clone()
+        head_fb.push(g3)
+    }
+    if steady {
+        let heads = perf_temporal_head(landmarks, head_fb.view_of(), fps)?
+        for f in 0..n { g[f * rj + 3] = heads[f] }
+    }
+
+    let sides: [(f64, u64, u64, u64); 2] = [(1.0, 4, 10, 19), (-1.0, 7, 14, 20)]
+    for si in 0..2u64 {
+        let (side, arm, leg, clav) = sides[si]
+        for f in 0..n {
+            let pb = f * rj
+            g[pb + clav] = g[pb + 2]
+            p[pb + clav] = pv3_add(p[pb + 2], pm3_mul_vec(g[pb + 2], offsets[clav]))
+        }
+        if body {
+            let upper: Vec<PerfVec3> = Vec.with_capacity(n)
+            for f in 0..n {
+                let qb = f * nj
+                upper.push(pv3_sub(q[qb + arm + 1], q[qb + arm]))
+            }
+            let clav_rot = perf_mech_shoulder(chest_rot.view_of(), upper.view_of(), side, fps)?
+            for f in 0..n {
+                let pb = f * rj
+                let qb = f * nj
+                g[pb + clav] = clav_rot[f]
+                let socket = pv3_add(p[pb + clav], pm3_mul_vec(clav_rot[f], offsets[arm]))
+                let delta = pv3_sub(socket, q[qb + arm])
+                for k in 0..3u64 {
+                    p[pb + arm + k] = pv3_add(p[pb + arm + k], delta)
+                }
+            }
+        }
+
+        let chains: [(u64, f64); 2] = [(arm, side), (leg, -1.0)]
+        for ci in 0..2u64 {
+            let (j, sign) = chains[ci]
+            let a_vec: Vec<PerfVec3> = Vec.with_capacity(n)
+            let b_vec: Vec<PerfVec3> = Vec.with_capacity(n)
+            let conf: Vec<f64> = Vec.with_capacity(n)
+            let ax: Vec<PerfVec3> = Vec.with_capacity(n)
+            let ref_v: Vec<PerfVec3> = Vec.with_capacity(n)
+            let hint: Vec<PerfVec3> = Vec.with_capacity(n)
+            let is_arm = j == arm
+            for f in 0..n {
+                let qb = f * nj
+                let pb = f * rj
+                let av = pv3_unit(pv3_sub(q[qb + j + 1], q[qb + j]))
+                let bv = pv3_unit(pv3_sub(q[qb + j + 2], q[qb + j + 1]))
+                a_vec.push(av)
+                b_vec.push(bv)
+                conf.push(std.f64.min(vis.data[qb + j + 1], vis.data[qb + j + 2]))
+                if is_arm {
+                    let as_v = pv3_scale(av, sign)
+                    ax.push(as_v)
+                    ref_v.push(pm3_col(g[pb + 2], 1))
+                    hint.push(pv3_cross(bv, as_v))
+                } else {
+                    ax.push(pv3_scale(av, -1.0))
+                    ref_v.push(pm3_col(g[pb], 2))
+                    hint.push(pv3_sub(pv3_scale(av, pv3_dot(av, bv)), bv))
+                }
+            }
+            if is_arm {
+                let frame = perf_direct_transport(
+                    ax.view_of(), ref_v.view_of(), hint.view_of(), conf.view_of(), fps, steady,
+                )?
+                let b_ax: Vec<PerfVec3> = Vec.with_capacity(n)
+                let f_ref: Vec<PerfVec3> = Vec.with_capacity(n)
+                for f in 0..n {
+                    g[f * rj + j] = frame[f]
+                    b_ax.push(pv3_scale(b_vec[f], sign))
+                    f_ref.push(pm3_col(frame[f], 1))
+                }
+                let fore = perf_direct_transport(
+                    b_ax.view_of(), f_ref.view_of(), hint.view_of(), conf.view_of(), fps, steady,
+                )?
+                for f in 0..n {
+                    let pb = f * rj
+                    g[pb + j + 1] = fore[f]
+                    g[pb + j + 2] = fore[f]
+                }
+            } else {
+                // Local -Y down the thigh, +Z toward the kneecap.
+                let basis = perf_direct_transport(
+                    ax.view_of(), ref_v.view_of(), hint.view_of(), conf.view_of(), fps, false,
+                )?
+                for f in 0..n {
+                    let pb = f * rj
+                    let bf = basis[f]
+                    let fr = pm3_from_cols(pm3_col(bf, 2), pm3_col(bf, 0), pm3_col(bf, 1))
+                    let shin = pm3_mul(perf_swing(a_vec[f], b_vec[f]), fr)
+                    g[pb + j] = fr
+                    g[pb + j + 1] = shin.clone()
+                    g[pb + j + 2] = shin
+                }
+            }
+        }
+
+        // Transported roll preserves observed toe direction without a vertical-foot yaw singularity.
+        let toe: Vec<PerfVec3> = Vec.with_capacity(n)
+        let f_ref: Vec<PerfVec3> = Vec.with_capacity(n)
+        let right: Vec<PerfVec3> = Vec.with_capacity(n)
+        let t_conf: Vec<f64> = Vec.with_capacity(n)
+        let world_up = pv3(0.0, 1.0, 0.0)
+        for f in 0..n {
+            let qb = f * nj
+            let tv = pv3_unit(pv3_sub(q[qb + leg + 3], q[qb + leg + 2]))
+            toe.push(tv)
+            f_ref.push(pm3_col(g[f * rj], 0))
+            right.push(pv3_cross(world_up, tv))
+            t_conf.push(vis.data[qb + leg + 3])
+        }
+        let foot = perf_direct_transport(
+            toe.view_of(), f_ref.view_of(), right.view_of(), t_conf.view_of(), fps, false,
+        )?
+        let local = pv3_unit(offsets[leg + 3])
+        let bind_t = pm3_transpose(perf_direct_basis(local, pv3(1.0, 0.0, 0.0)))
+        for f in 0..n {
+            let pb = f * rj
+            let rot = pm3_mul(foot[f], bind_t)
+            g[pb + leg + 2] = rot.clone()
+            g[pb + leg + 3] = rot
+        }
+    }
+
+    // Fold the fitted spine direction into the pelvis while preserving hip width and exact FK.
+    for f in 0..n {
+        let pb = f * rj
+        p[pb + 1] = pv3_add(p[pb], pm3_mul_vec(g[pb], offsets[1]))
+    }
+    if refine {
+        let q_chest: Vec<PerfVec3> = Vec.with_capacity(n)
+        for f in 0..n { q_chest.push(q[f * nj + 2]) }
+        perf_mech_spine(mut p, mut g, n, q_chest.view_of(), shoulders.view_of(), offsets)
+    } else {
+        for f in 0..n {
+            let pb = f * rj
+            p[pb + 2] = pv3_add(p[pb + 1], pm3_mul_vec(g[pb + 1], offsets[2]))
+        }
+    }
+    for f in 0..n {
+        let pb = f * rj
+        let delta = pv3_sub(p[pb + 2], q[f * nj + 2])
+        for j in 3..10u64 { p[pb + j] = pv3_add(p[pb + j], delta) }
+        p[pb + 19] = pv3_add(p[pb + 19], delta)
+        p[pb + 20] = pv3_add(p[pb + 20], delta)
+    }
+    if refine {
+        let arms: [u64; 2] = [4, 7]
+        for ai in 0..2u64 {
+            let arm = arms[ai]
+            let wt: Vec<PerfVec3> = Vec.with_capacity(n)
+            let wc: Vec<f64> = Vec.with_capacity(n)
+            for f in 0..n {
+                let qb = f * nj
+                wt.push(q[qb + arm + 2])
+                wc.push(vis.data[qb + arm + 2])
+            }
+            perf_mech_follow(mut p, mut g, n, arm, wt.view_of(), wc.view_of(), fps)?
+        }
+    }
+    (p, g)
+}
+
+priv fn perf_direct_reconcile_patches(
+    mut regions: PerfSupMasks,
+    mut contacts: Vec<bool>,
+    mut air: Vec<f64>,
+    has_cam: bool,
+) {
+    let n = regions.frames
+    for slot in 0..8u64 {
+        if !regions.present[slot] { continue }
+        let mask = perf_sup_mask_get(regions, slot)
+        let part = slot % 4
+        if part == 2 || part == 3 {
+            let col = slot / 4
+            let knee_slot = col * 4 + 1
+            let any_outside = for f in 0..n {
+                if !mask[f] && (contacts[f * 2] || contacts[f * 2 + 1]) {
+                    break true
+                }
+            } else { false }
+            if has_cam || regions.present[knee_slot] || !any_outside {
+                for f in 0..n {
+                    if contacts[f * 2 + col] { mask[f] = false }
+                }
+                perf_sup_mask_set(mut regions, slot, mask.view_of())
+            } else {
+                for f in 0..n {
+                    if mask[f] { contacts[f * 2 + col] = false }
+                }
+            }
+        }
+        for f in 0..n {
+            if mask[f] { air[f] = 0.0 }
+        }
+    }
+}
+
+priv fn perf_direct_apply_ballistic(
+    mut p: Vec<PerfVec3>,
+    g: [PerfMat3],
+    mut greport: PerfGroundReport,
+    patch_opt: Option<Vec<PerfSupPatch>>,
+    landmarks: PerfLandmarks,
+    valid_pixels: [bool],
+    scale: f64,
+    fps: f64,
+) -> PerfFlightReport fails { PerfError, LinalgError } {
+    let n = landmarks.frames
+    let feet: [u64; 4] = [27, 28, 31, 32]
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let img_h = mat_zeros(n, 4)
+    for f in 0..n {
+        let ok = true
+        for k in 0..4u64 {
+            let lm = feet[k]
+            if !(valid_pixels[f * 33 + lm] && perf_lm_get(landmarks, f, lm, 5) > 0.35) {
+                ok = false
+            }
+            img_h.data[f * 4 + k] = -perf_lm_get(landmarks, f, lm, 1) / scale
+        }
+        seen.push(ok)
+    }
+    let f_pads: Option<PerfFlightPadSpans> = if greport.toe_pads is .Some(tp) {
+        .Some(PerfFlightPadSpans {
+            left: perf_direct_runs_to_spans(tp.left.view_of()),
+            right: perf_direct_runs_to_spans(tp.right.view_of()),
+        })
+    } else {
+        .None
+    }
+    let f_patches: Vec<PerfFlightPatch> = []
+    if patch_opt is .Some(ps) {
+        for i in 0..ps.len() {
+            f_patches.push(PerfFlightPatch {
+                intervals: perf_direct_runs_to_spans(ps[i].intervals.view_of()),
+            })
+        }
+    }
+    let fs = PerfFlightSupport {
+        intervals: .Some(PerfFlightIntervals {
+            left: .Some(perf_direct_runs_to_spans(greport.intervals.left.view_of())),
+            right: .Some(perf_direct_runs_to_spans(greport.intervals.right.view_of())),
+        }),
+        toe_pads: move f_pads,
+        patches: move f_patches,
+        sole_clearance_m: greport.sole_clearance_m.clone(),
+        min_clearance_m: greport.min_clearance_m,
+    }
+    let fr = perf_flight_correct(
+        mut p, g, mut fs, fps, .Some(move seen), .Some(move img_h),
+    )?
+    greport.sole_clearance_m = fs.sole_clearance_m.clone()
+    greport.min_clearance_m = fs.min_clearance_m
+    fr
+}
+
+priv fn perf_direct_solve_hands(
+    raw_rows: [PerfFingerRow],
+    mut g: Vec<PerfMat3>,
+    fps: f64,
+    applied_swaps: [PerfIdEdit],
+    recovery: Option<PerfDirectRapidReport>,
+    camera: Option<PerfCam>,
+    background: Option<PerfBg>,
+) -> (Vec<PerfVec3>, Vec<bool>) fails { PerfError } {
+    let rows: Vec<PerfFingerRow> = Vec.with_capacity(raw_rows.len())
+    if recovery is .Some(rec) {
+        for i in 0..raw_rows.len() {
+            let rej = for k in 0..rec.rejected_frames.len() {
+                if rec.rejected_frames[k] == i { break true }
+            } else { false }
+            if !rej {
+                rej = for k in 0..rec.merged_chains.arms.len() {
+                    if rec.merged_chains.arms[k] == i { break true }
+                } else { false }
+            }
+            rows.push(if rej { PerfFingerRow { left: .None, right: .None } } else { raw_rows[i].clone() })
+        }
+    } else {
+        for i in 0..raw_rows.len() { rows.push(raw_rows[i].clone()) }
+    }
+    let f_swaps: Vec<PerfFingerSwap> = Vec.with_capacity(applied_swaps.len())
+    for i in 0..applied_swaps.len() {
+        f_swaps.push(PerfFingerSwap {
+            group: applied_swaps[i].group.clone(),
+            start: applied_swaps[i].start.to_u64(),
+            stop: applied_swaps[i].stop.to_u64(),
+        })
+    }
+    let f_cam: Option<PerfFingerCamera> = if camera is .Some(cam) {
+        .Some(PerfFingerCamera { level: cam.level })
+    } else {
+        .None
+    }
+    let f_bg: Option<PerfFingerBackground> = if background is .Some(bg) {
+        .Some(PerfFingerBackground { m: bg.m.clone() })
+    } else {
+        .None
+    }
+    perf_finger_solve(rows.view_of(), mut g, fps, f_swaps.view_of(), f_cam, f_bg)?
+}

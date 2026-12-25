@@ -1,0 +1,246 @@
+/// Regression tests for pathtrace_kernel.metal.inc and pathtrace_ser.metal.inc:
+/// - Distant hits beyond half max (65504) clamp depth in geometry/EXR so atrous
+///   does not produce NaN/Inf on `abs(h.w - g.w)`.
+/// - Extreme finite HDR impulses whose squared moment overflows f32 stay finite
+///   under Winsorization and atrous filtering.
+/// - Ordered quartet (sample_lanes = 4) with gated dead shuffles matches serial
+///   (BLOODSHOT_NO_QUARTET=1, sample_lanes = 1) bit-for-bit at denoise_passes = 0
+///   (and bit-for-bit on RGB, within 1e-5 on variance alpha, at denoise_passes = 2).
+/// - Orbital cohort (sample_lanes = 8) write_aov emits finite AOVs and keeps
+///   beauty bytes bit-identical.
+namespace bloodshot
+
+priv const KERN_W: u32 = 32u32
+priv const KERN_H: u32 = 32u32
+
+priv fn kern_finite(v: f32) -> bool {
+    (std.f32.to_bits(v) & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+priv fn kern_fail(m: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.eprintln("KERN_FAIL: $m")
+    fail err(ErrorKind.Host, m)
+}
+
+priv fn kern_rm_dir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.remove_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn kern_write_f32s(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for i in 0..vals.len() {
+        let bits = std.f32.to_bits(vals[i])
+        for sh in 0..4u32 { out.push(((bits >> (sh * 8u32)) & 0xffu32).to_u8()) }
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn kern_far_scene(spp: u32, passes: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -100000.0), focus_distance: 100000.0, fov_y_deg: 20.0 },
+        Trace3D { spp, bounces: 1u32, denoise_passes: passes, firefly_limit: 0.0 },
+    )
+    s.instance(
+        panel,
+        Transform3D.at(v3(0.0, 0.0, -100000.0)).scaled(200000.0, 200000.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 1.0 },
+    )
+    s.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(1.0, 1.0, 1.0))
+    (move g, move s)
+}
+
+priv fn kern_quartet_scene(passes: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.45, 3))
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 30.0 },
+        Trace3D { spp: 16u32, bounces: 2u32, denoise_passes: passes, firefly_limit: 4.0 },
+    )
+    s.instance(ball, Transform3D.at(v3(-0.15, 0.0, 0.0)), Material3D { albedo: v3(0.7, 0.3, 0.2), roughness: 0.45 })
+    s.studio_light(panel, v3(0.8, 1.2, 1.8), v3(0.8, 0.0, 0.0), v3(0.0, 0.8, 0.0), v3(12.0, 10.0, 8.0))
+    (move g, move s)
+}
+
+priv fn kern_orbit_scene(edge: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let ball = g.add(Mesh3D.sphere(1.0, 2))
+    let c = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 24.0 }
+    let s = Scene3D {}
+    s.begin_shutter(c, c, Trace3D { spp: 16u32, stellar_edge_spp: edge, bounces: 1u32, firefly_limit: 0.0 })
+    // Regolith fills left side; sky (and faint corona) occupies right side.
+    let rock = Transform3D.at(v3(-1.05, 0.0, 0.0))
+    s.regolith(ball, rock, rock, 1.0, Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 1.0 })
+    s.star(ball, v3(4.0, 0.0, -4.0), Stellar3D {
+        radius: 1.0, radiance: v3(4.0, 4.0, 4.0), corona: Corona3D { electrons: 0.1 }
+    })
+    (move g, move s)
+}
+
+priv fn kern_spawn(exe: str, role: str, aov_dir: str, no_quartet: bool)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV", "-u", "BLOODSHOT_NO_QUARTET", "BLOODSHOT_KERN_TEST_ROLE=$role"]
+    if aov_dir.len() > 0 { cmd.args.push("BLOODSHOT_AOV_DIR=$aov_dir") }
+    if no_quartet { cmd.args.push("BLOODSHOT_NO_QUARTET=1") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let m = "role $role failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln("KERN_FAIL: $m")
+        fail err(ErrorKind.Host, m)
+    }
+}
+
+priv fn kern_dump(path: str, g: Geometry3D, s: Scene3D) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let px = trace_size(g, s, KERN_W, KERN_H)?
+    kern_write_f32s(path, px.view_of())?
+}
+
+priv fn kern_run_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if role == "ref" {
+        let (gf, sf) = kern_far_scene(16u32, 0u32)
+        kern_dump("target/kern_test_ref/far.bin", gf, sf)?
+        let (go, so) = kern_orbit_scene(64u32)
+        kern_dump("target/kern_test_ref/orb.bin", go, so)?
+        let (gq0, sq0) = kern_quartet_scene(0u32)
+        kern_dump("target/kern_test_ref/q0.bin", gq0, sq0)?
+        let (gq2, sq2) = kern_quartet_scene(2u32)
+        kern_dump("target/kern_test_ref/q2.bin", gq2, sq2)?
+        return true
+    }
+    if role == "serial" {
+        let (gq0, sq0) = kern_quartet_scene(0u32)
+        kern_dump("target/kern_test_ref/s0.bin", gq0, sq0)?
+        let (gq2, sq2) = kern_quartet_scene(2u32)
+        kern_dump("target/kern_test_ref/s2.bin", gq2, sq2)?
+        return true
+    }
+    if role == "far_aov" {
+        let (gf, sf) = kern_far_scene(16u32, 0u32)
+        kern_dump("target/kern_test_ref/far_aov.bin", gf, sf)?
+        return true
+    }
+    if role == "orb_aov" {
+        let (go, so) = kern_orbit_scene(64u32)
+        kern_dump("target/kern_test_ref/orb_aov.bin", go, so)?
+        return true
+    }
+    false
+}
+
+test "bloodshot.gpu: kernel clamps half-overflow depth, survives extreme Winsorized impulses, and preserves quartet parity" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_KERN_TEST_ROLE") ?? ""
+        if role.len() > 0 {
+            if !kern_run_child(role)? { fail err(ErrorKind.Host, "child $role returned false") }
+            return
+        }
+
+        // 1. Distant panel past half max (65504): serial (4 spp) and quartet (16 spp) stay finite under atrous.
+        let (gr, sr) = kern_far_scene(4u32, 0u32)
+        let far_raw = trace_size(gr, sr, KERN_W, KERN_H)?
+        let expected = far_raw[(16u64 * 32u64 + 16u64) * 4u64]
+        assert kern_finite(expected) && expected > 0.1 && expected < 0.5
+        for spp in [4u32, 16u32] {
+            let (gd, sd) = kern_far_scene(spp, 2u32)
+            let img = trace_size(gd, sd, KERN_W, KERN_H)?
+            for i in 0..img.len() { assert kern_finite(img[i]) }
+            let c = img[(16u64 * 32u64 + 16u64) * 4u64]
+            assert std.f32.abs(c - expected) < 0.01
+        }
+
+        // 2. Extreme finite impulse (> 1e19, whose dot(c,c) overflows f32) stays finite under Winsorize + atrous.
+        let gw = Geometry3D {}
+        let panel = gw.add(Mesh3D.panel())
+        let sw = Scene3D {}
+        sw.begin(
+            Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 20.0 },
+            Trace3D { spp: 16u32, bounces: 1u32, firefly_limit: 2.0, denoise_passes: 2u32, environment: v3(0.0, 0.5, 0.5) },
+        )
+        sw.instance(panel, Transform3D {}.scaled(0.008, 2.0, 1.0), Material3D { emission: v3(1.0e22, 0.0, 0.0) })
+        let wimg = trace_size(gw, sw, KERN_W, KERN_H)?
+        for i in 0..wimg.len() {
+            assert kern_finite(wimg[i])
+            assert wimg[i] >= 0.0
+        }
+        let corner = (2u64 * 32u64 + 2u64) * 4u64
+        assert std.f32.abs(wimg[corner]) < 0.01 && std.f32.abs(wimg[corner + 1] - 0.5) < 0.01
+
+        // 3 & 4. Isolated children verify quartet vs BLOODSHOT_NO_QUARTET=1 parity, distant depth EXR, and orbital AOVs.
+        let dir_ref = "target/kern_test_ref"
+        let dir_far = "target/kern_test_far"
+        let dir_orb = "target/kern_test_orb"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer {
+            let _ = kern_rm_dir(dir_ref); let _ = kern_rm_dir(dir_far); let _ = kern_rm_dir(dir_orb)
+        }
+        let _ = kern_rm_dir(dir_ref); let _ = kern_rm_dir(dir_far); let _ = kern_rm_dir(dir_orb)
+        std.sys.Fs.make_dir_all(dir_ref)?
+
+        let exe = std.sys.Process.self_path()?
+        kern_spawn(exe, "ref", "", false)?
+        kern_spawn(exe, "serial", "", true)?
+        kern_spawn(exe, "far_aov", dir_far, false)?
+        kern_spawn(exe, "orb_aov", dir_orb, false)?
+
+        let q0 = std.sys.Fs.read("target/kern_test_ref/q0.bin")?
+        let s0 = std.sys.Fs.read("target/kern_test_ref/s0.bin")?
+        if !std.bytes.eq(q0.view_of(), s0.view_of()) { kern_fail("q0 != s0")? }
+        let q2 = std.sys.Fs.read("target/kern_test_ref/q2.bin")?
+        let s2 = std.sys.Fs.read("target/kern_test_ref/s2.bin")?
+        let n2 = q2.len() / 4
+        if n2 != s2.len() / 4 { kern_fail("q2/s2 len mismatch")? }
+        for i in 0..n2 {
+            let o = i * 4
+            let qb = q2[o].to_u32() | (q2[o + 1].to_u32() << 8u32) | (q2[o + 2].to_u32() << 16u32) | (q2[o + 3].to_u32() << 24u32)
+            let sb = s2[o].to_u32() | (s2[o + 1].to_u32() << 8u32) | (s2[o + 2].to_u32() << 16u32) | (s2[o + 3].to_u32() << 24u32)
+            if i % 4 != 3 {
+                if qb != sb { kern_fail("q2 != s2 rgb at $i")? }
+            } else {
+                // Variance alpha can differ by 1 half-ULP between 1-lane and 4-lane schedules under MTLMathModeFast.
+                let qv = std.f32.from_bits(qb)
+                let sv = std.f32.from_bits(sb)
+                if std.f32.abs(qv - sv) > 1.0e-5 { kern_fail("q2 != s2 var at $i q=$qv s=$sv")? }
+            }
+        }
+
+        let ref_far = std.sys.Fs.read("target/kern_test_ref/far.bin")?
+        let aov_far = std.sys.Fs.read("target/kern_test_ref/far_aov.bin")?
+        if !std.bytes.eq(ref_far.view_of(), aov_far.view_of()) { kern_fail("far != far_aov")? }
+        let dep = decode_exr_rgba(std.path.join(dir_far, "f0_depth.exr"))?
+        for i in 0..dep.rgba.len() {
+            if !kern_finite(dep.rgba[i]) { kern_fail("non-finite depth at $i")? }
+        }
+        let d_mid = dep.rgba[(16u64 * 32u64 + 16u64) * 4u64]
+        if !(d_mid >= 64000.0 && d_mid <= 65000.0) { kern_fail("d_mid=$d_mid")? }
+
+        let ref_orb = std.sys.Fs.read("target/kern_test_ref/orb.bin")?
+        let aov_orb = std.sys.Fs.read("target/kern_test_ref/orb_aov.bin")?
+        if !std.bytes.eq(ref_orb.view_of(), aov_orb.view_of()) { kern_fail("orb != orb_aov")? }
+        for name in ["f0_albedo.exr", "f0_normal.exr", "f0_depth.exr", "f0_id.exr"] {
+            let img = decode_exr_rgba(std.path.join(dir_orb, name))?
+            for i in 0..img.rgba.len() {
+                if !kern_finite(img.rgba[i]) { kern_fail("non-finite $name at $i")? }
+            }
+        }
+        let oid = decode_exr_rgba(std.path.join(dir_orb, "f0_id.exr"))?
+        let o_hit = oid.rgba[(16u64 * 32u64 + 4u64) * 4u64 + 3u64]
+        let o_sky = oid.rgba[(16u64 * 32u64 + 28u64) * 4u64 + 3u64]
+        if !(std.f32.abs(o_hit - 1.0) < 0.001 && o_sky == 0.0) {
+            kern_fail("orb id alpha hit=$o_hit sky=$o_sky")?
+        }
+    }
+}

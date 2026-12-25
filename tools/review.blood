@@ -1,0 +1,273 @@
+/// Review rendered media with ffmpeg and ffprobe, independently of a film build.
+/// Implements `bloodshot lab`, `bloodshot diff`, and `bloodshot review`. Project JSON operations
+/// delegate to `scripts/bloodshot project` so review stays pure `std` with no Python imports.
+namespace tools.review
+
+// ── CLI and output ─────────────────────────────────────────────────────────────────────────────
+
+priv fn parse_region(s: str, opt: str) -> Rect fails { Fail } {
+    let p = std.text.split(s, ",")
+    if p.len() == 4 && parse_u64_strict(p[0], 5) is .Some(x) && parse_u64_strict(p[1], 5) is .Some(y)
+        && parse_u64_strict(p[2], 5) is .Some(w) && parse_u64_strict(p[3], 5) is .Some(h) { return Rect { x, y, w, h } }
+    fail err_cli("expected $opt x,y,w,h in pixels")
+}
+
+priv fn parse_frame_only(s: str) -> Option<u64> {
+    if s.len() < 2 || (s.byte(0) != 'f' && s.byte(0) != 'F') { .None } else { parse_u64_strict(sub(s, 1, s.len()), 9) }
+}
+
+priv fn parse_pos(s: str) -> Pos fails { Fail } {
+    let is_ms = s.ends_with("ms")
+    if (is_ms && s.len() >= 3) || (s.ends_with("s") && !is_ms && s.len() >= 2) {
+        let body = sub(s, 0, s.len() - (if is_ms { 2 } else { 1 }))
+        let ok = match find_opt(body, ".") {
+            .Some(d) => parse_u64_strict(sub(body, 0, d), 9).is_some() && parse_u64_strict(sub(body, d + 1, body.len()), 9).is_some()
+            .None => parse_u64_strict(body, 9).is_some()
+        }
+        if ok { return .Time { raw: s.clone() } }
+    }
+    if s.starts_with("@") && s.len() > 1 { return .Marker { name: s.clone() } }
+    if parse_frame_only(s) is .Some(n) { return .Frame { n } }
+    fail err_cli("expected f34, @marker, 1.5s or 250ms")
+}
+
+priv fn parse_frame_list(s: str) -> Vec<u64> fails { Fail } {
+    let parts = std.text.split(s, ",")
+    if parts.len() > 121 { fail err_cli("at most 121 frames per sheet") }
+    let out: Vec<u64> = []
+    for p in parts {
+        let body = if p.len() > 0 && (p.byte(0) == 'f' || p.byte(0) == 'F') { sub(p, 1, p.len()) } else { p.clone() }
+        let .Some(n) = parse_u64_strict(body, 9) else { fail err_cli("expected zero-based frame numbers such as 25,90,125 or f25,f90") }
+        out.push(n)
+    }
+    out
+}
+
+priv fn input_path(s: str) -> str needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let p = abs_path(s)?; if !is_file(p) { fail err_cli("missing input: $p") }; p
+}
+
+priv fn diff_input(s: str) -> (str, Option<u64>) needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    if rfind_opt(s, "@") is .Some(at) && !is_file(s) {
+        let left = sub(s, 0, at)
+        if left.len() > 0 && is_file(left) {
+            let .Some(f) = parse_frame_only(sub(s, at + 1, s.len())) else { fail err_cli("expected a zero-based frame such as f34") }
+            return (input_path(left)?, .Some(f))
+        }
+    }
+    (input_path(s)?, .None)
+}
+
+priv fn prepare_out(raw: str, suffix: str, inputs: Vec<str>) -> (str, str) needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let out = abs_path(raw)?
+    if suffix_lower(out) != suffix || is_symlink(out) || (stat_follow(out).is_some() && !is_file(out)) {
+        fail err("expected a regular $suffix output path")
+    }
+    if stat_follow(out).is_some() { for inp in inputs { if same_file(inp, out) { fail err("output must differ from inputs") } } }
+    std.sys.Fs.make_dir_all(parent_dir(out))?
+    (out.clone(), make_temp_dir(parent_dir(out), "review")?)
+}
+
+priv struct PublishTarget { cmd: str, raw_out: str, out: str, dest: str }
+
+priv fn publish(t: PublishTarget, want_json: bool, txt: str, jv: std.json.Value)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let size = if stat_follow(t.dest) is .Some(s) { s.len } else { 0u64 }
+    if size == 0 { fail err("empty output") }
+    std.sys.Fs.rename(t.dest, t.out)?
+    if want_json {
+        let o = std.json.object(); o.push("out", js(t.raw_out)); jmerge(mut o, jv)
+        let jb = std.bytes.Bytes.new(); push_py_json(mut jb, o.finish()); jb.push_byte('\n')
+        std.sys.Stdio.write_out(jb.view_of())?
+    } else {
+        std.sys.Stdio.write_out("${txt}${t.cmd}: wrote ${t.raw_out}\n")?
+    }
+}
+
+priv fn split_opt(a: str) -> (str, Option<str>) {
+    if a.starts_with("--") && find_opt(a, "=") is .Some(eq) {
+        (sub(a, 0, eq), .Some(sub(a, eq + 1, a.len())))
+    } else { (a.clone(), .None) }
+}
+priv fn opt_flag(opt: str, val: Option<str>) fails { Fail } {
+    if val is .Some(v) { fail err_cli("$opt: ignored explicit argument '$v'") }
+}
+priv fn opt_val(args: [str], mut i: u64, opt: str, val: Option<str>) -> str fails { Fail } {
+    if val is .Some(v) { return v.clone() }
+    i += 1; if i >= args.len() { fail err_cli("$opt: expected one argument") }; args[i].clone()
+}
+priv fn opt_i64(args: [str], mut i: u64, opt: str, val: Option<str>) -> i64 fails { Fail } {
+    let v = opt_val(args, mut i, opt, val)?
+    std.text.parse_i64(v) catch {
+        std.Malformed { .. } => fail err_cli("$opt: invalid int value: '$v'"),
+        std.Overflow { .. } => fail err_cli("$opt: invalid int value: '$v'")
+    }
+}
+
+priv fn help_text(cmd: str) -> str {
+    match cmd {
+        "lab" => "usage: review lab [-h] a b out [left_label] [right_label]\n\n1080p60 split screen with A's audio.\n"
+        "diff" =>
+            "usage: review diff [-h] [--roi x,y,w,h] [--depth {native,8}] [--threshold N] [--max-edge N] --out OUT [--json] a b\n\nEach input is a PNG or movie@fN (zero-based presentation frame).\nRGB panels: A | B | 4x absolute difference, including transparent RGB.\nAlpha is compared separately (missing = opaque). bbox is [left, top, right, bottom].\n"
+        "review" =>
+            "usage: review review [-h] [--compare OTHER] (--around POSITION | --frames N,N,... | --changes | --seam) [--crop X,Y,W,H] [--align-marker] [--span SPAN] [--step N] --out OUT [--json] input\n\nInspect a cut or selected project frames. Audio peaks are max absolute amplitude (full scale = 1).\n"
+        _ =>
+            "usage: review [-h] {lab,diff,review} ...\n\nReview rendered media with ffmpeg and ffprobe, independently of a film build.\n  lab     1080p60 split screen with A's audio\n  diff    compare equal-size PNGs or movie frames\n  review  inspect a cut or compare project edits\n"
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    if args.len() == 0 {
+        fail err_cli("usage: review [-h] {lab,diff,review} ...\nreview: error: the following arguments are required: command")
+    }
+    let (cmd0, cmd_val) = split_opt(args[0])
+    if cmd0 == "-h" || cmd0 == "--help" { opt_flag(cmd0, cmd_val)?; std.sys.Stdio.write_out(help_text(""))?; return 0 }
+    let cmd = args[0]; let rest = args[1..]
+    if cmd == "lab" {
+        let pos: Vec<str> = []; let lit = false
+        for a in rest {
+            if !lit && a == "--" { lit = true; continue }
+            if !lit && a.starts_with("-") && a != "-" {
+                let (opt, val) = split_opt(a)
+                if opt == "-h" || opt == "--help" { opt_flag(opt, val)?; std.sys.Stdio.write_out(help_text(cmd))?; return 0 }
+                fail err_cli("unrecognized arguments: $a")
+            }
+            pos.push(a.clone())
+        }
+        if pos.len() < 3 || pos.len() > 5 { fail err_cli("usage: review lab [-h] a b out [left_label] [right_label]") }
+        let a = input_path(pos[0])?; let b = input_path(pos[1])?
+        let (out, work) = prepare_out(pos[2], ".mp4", [a.clone(), b.clone()])?; defer { std.sys.Fs.remove_tree(work) ?? () }
+        let dest = std.path.join(work, "output.mp4")
+        run_lab(LabSpec {
+            a, b, dest: dest.clone(), work: work.clone(),
+            ll: if pos.len() >= 4 { pos[3].clone() } else { "A" },
+            rl: if pos.len() >= 5 { pos[4].clone() } else { "B" },
+        })?
+        publish(PublishTarget { cmd: "lab", raw_out: py_norm(pos[2]), out, dest }, false, "", .Null)?; return 0
+    }
+    if cmd == "diff" {
+        let pos: Vec<str> = []
+        let roi: Option<Rect> = .None
+        let depth = "native"
+        let thresh: Option<i64> = .None
+        let max_edge: Option<i64> = .None
+        let out_arg: Option<str> = .None
+        let want_json = false
+        let lit = false
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i]
+            if lit { pos.push(a.clone()) }
+            else if a == "--" { lit = true }
+            else if a.starts_with("-") && a != "-" {
+                let (opt, val) = split_opt(a)
+                if opt == "-h" || opt == "--help" { opt_flag(opt, val)?; std.sys.Stdio.write_out(help_text(cmd))?; return 0 }
+                else if opt == "--roi" { roi = .Some(parse_region(opt_val(rest, mut i, opt, val)?, opt)?) }
+                else if opt == "--depth" {
+                    depth = opt_val(rest, mut i, opt, val)?
+                    if depth != "native" && depth != "8" { fail err_cli("--depth: choose native or 8") }
+                }
+                else if opt == "--threshold" { thresh = .Some(opt_i64(rest, mut i, opt, val)?) }
+                else if opt == "--max-edge" { max_edge = .Some(opt_i64(rest, mut i, opt, val)?) }
+                else if opt == "--out" { out_arg = .Some(opt_val(rest, mut i, opt, val)?) }
+                else if opt == "--json" { opt_flag(opt, val)?; want_json = true }
+                else { fail err_cli("unrecognized arguments: $a") }
+            }
+            else { pos.push(a.clone()) }
+            i += 1
+        }
+        let .Some(oa) = out_arg else { fail err_cli("the following arguments are required: --out") }
+        if pos.len() != 2 { fail err_cli("the following arguments are required: a, b") }
+        let (ap, af) = diff_input(pos[0])?; let (bp, bf) = diff_input(pos[1])?
+        let (out, work) = prepare_out(oa, ".png", [ap.clone(), bp.clone()])?; defer { std.sys.Fs.remove_tree(work) ?? () }
+        let dest = std.path.join(work, "output.png")
+        let (txt, jv) = run_diff(DiffSpec {
+            ap: move ap, bp: move bp, af, bf, roi, depth: move depth, thresh, max_edge, want_json,
+            dest: dest.clone(), work: work.clone(),
+        })?
+        publish(PublishTarget { cmd: "diff", raw_out: py_norm(oa), out, dest }, want_json, txt, jv)?; return 0
+    }
+    if cmd != "review" { fail err_cli("invalid choice: '$cmd' (choose from 'lab', 'diff', 'review')") }
+    let pos: Vec<str> = []; let cmp_arg: Option<str> = .None; let around: Option<Pos> = .None
+    let frames_arg: Option<Vec<u64>> = .None
+    let changes = false
+    let seam = false
+    let crop: Option<Rect> = .None
+    let align_marker = false; let span_arg: Option<i64> = .None; let step_arg: Option<i64> = .None
+    let out_arg: Option<str> = .None
+    let want_json = false
+    let lit = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if lit { pos.push(a.clone()) }
+        else if a == "--" { lit = true }
+        else if a.starts_with("-") && a != "-" {
+            let (opt, val) = split_opt(a)
+            if opt == "-h" || opt == "--help" { opt_flag(opt, val)?; std.sys.Stdio.write_out(help_text(cmd))?; return 0 }
+            else if opt == "--compare" { cmp_arg = .Some(opt_val(rest, mut i, opt, val)?) }
+            else if opt == "--around" { around = .Some(parse_pos(opt_val(rest, mut i, opt, val)?)?) }
+            else if opt == "--frames" { frames_arg = .Some(parse_frame_list(opt_val(rest, mut i, opt, val)?)?) }
+            else if opt == "--changes" { opt_flag(opt, val)?; changes = true }
+            else if opt == "--seam" { opt_flag(opt, val)?; seam = true }
+            else if opt == "--crop" { crop = .Some(parse_region(opt_val(rest, mut i, opt, val)?, opt)?) }
+            else if opt == "--align-marker" { opt_flag(opt, val)?; align_marker = true }
+            else if opt == "--span" { span_arg = .Some(opt_i64(rest, mut i, opt, val)?) }
+            else if opt == "--step" { step_arg = .Some(opt_i64(rest, mut i, opt, val)?) }
+            else if opt == "--out" { out_arg = .Some(opt_val(rest, mut i, opt, val)?) }
+            else if opt == "--json" { opt_flag(opt, val)?; want_json = true }
+            else { fail err_cli("unrecognized arguments: $a") }
+        }
+        else { pos.push(a.clone()) }
+        i += 1
+    }
+    let modes: u64 = (if around.is_some() { 1 } else { 0 }) + (if frames_arg.is_some() { 1 } else { 0 }) +
+        (if changes { 1 } else { 0 }) + (if seam { 1 } else { 0 })
+    if modes == 0 { fail err_cli("one of the arguments --around --frames --changes --seam is required") }
+    if modes > 1 { fail err_cli("only one of --around --frames --changes --seam may be given") }
+    let .Some(oa) = out_arg else { fail err_cli("the following arguments are required: --out") }
+    if pos.len() != 1 { fail err_cli("the following arguments are required: input") }
+    let inp = input_path(pos[0])?; let paths: Vec<str> = [inp.clone()]
+    if cmp_arg is .Some(ca) { paths.push(input_path(ca)?) }
+    let (out, work) = prepare_out(oa, ".png", paths)?; defer { std.sys.Fs.remove_tree(work) ?? () }
+    let dest = std.path.join(work, "output.png")
+    if crop.is_some() && frames_arg.is_none() { fail err("--crop requires --frames") }
+    if seam && (paths.len() == 2 || suffix_lower(inp) != ".json") { fail err("--seam requires one project JSON without --compare") }
+    let all_json = true; for p in paths { if suffix_lower(p) != ".json" { all_json = false } }
+    if frames_arg.is_some() && !all_json { fail err("--frames requires project JSON inputs") }
+    if align_marker && changes { fail err("--align-marker cannot be used with --changes") }
+    if align_marker && !(around is .Some(.Marker)) { fail err("--align-marker requires --around @marker") }
+    if (changes || align_marker) && (paths.len() != 2 || !all_json) {
+        fail err("${if changes { "--changes" } else { "--align-marker" }} requires two projects: BEFORE.json --compare AFTER.json")
+    }
+    if around.is_none() && (span_arg.is_some() || step_arg.is_some()) { fail err("--span and --step are only valid with --around") }
+    let span_i = span_arg ?? 4; let step_i = step_arg ?? 1
+    if step_i < 1 || step_i > 3600 { fail err("--step must be between 1 and 3600 frames") }
+    if span_i < 0 || span_i > 3600 { fail err("--span must be between 0 and 3600 frames") }
+    let span = span_i.to_u64(); let step = step_i.to_u64()
+    if span / step > 60 { fail err("at most 60 samples per side; reduce --span or increase --step") }
+    let (projs, stamps) = load_projects(paths)?
+    let (txt, jv) = if frames_arg is .Some(fs) { run_frames(paths, projs, fs, crop, OutSpec { out: out.clone(), dest: dest.clone(), work: work.clone() })? }
+        else if seam { let .Some(p) = find_proj(projs, inp) else { fail err("missing project") }; run_seam(p, out, dest, work)? }
+        else if changes { run_changes(paths, projs, out, dest, work)? }
+        else {
+            let .Some(p0) = around else { fail err("missing --around") }
+            let st_opt: Option<u64> = if step_arg.is_some() { .Some(step) } else { .None }
+            run_around(paths, projs, AroundSpec { pos: move p0, align_marker, span, step_opt: st_opt },
+                OutSpec { out: out.clone(), dest: dest.clone(), work: work.clone() })?
+        }
+    verify_projects(projs, stamps)?
+    publish(PublishTarget { cmd: "review", raw_out: py_norm(oa), out, dest }, want_json, txt, jv)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+        run(args) catch {
+            Fail { code, raw, msg } => { std.sys.Stdio.eprintln(if raw { msg } else { "bloodshot: $msg" }); code }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodshot: $path: $kind"); 1 }
+        }
+    }
+}

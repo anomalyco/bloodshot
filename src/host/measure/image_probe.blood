@@ -1,0 +1,515 @@
+/// Pure-Blood RGB8 and linear OpenEXR patch statistics (`min`/`max`/`mean`/`std`, exact
+/// `p10`/`p50`/`p90`/`p99`, NaN/Inf/clipping counts, and dominant-hue summary) for `image probe`.
+namespace bloodshot
+
+/// Source pixel domain for `image probe`.
+@derive(Copy)
+priv enum ImgProbeDomain {
+    Rgb8
+    Exr
+}
+
+/// Summary statistics for one channel (R, G, B, or Rec.709 luma).
+priv struct ImgChanStats {
+    count: u64
+    min: f64
+    max: f64
+    mean: f64
+    std: f64
+    p10: f64
+    p50: f64
+    p90: f64
+    p99: f64
+}
+
+/// Dominant-hue and saturation summary over a probed rectangle.
+priv struct ImgHueSummary {
+    dominant: str
+    dominant_deg: f64
+    mean_saturation: f64
+    chromatic_pct: f64
+}
+
+/// Complete `image probe` report.
+priv struct ImgProbeReport {
+    path: str
+    domain: ImgProbeDomain
+    width: u32
+    height: u32
+    rect: ImgRect
+    pixels: u64
+    finite_pixels: u64
+    nonfinite_pixels: u64
+    nan_count: u64
+    inf_count: u64
+    clipped_low_pct: f64
+    clipped_high_pct: f64
+    clipped_black_pct: f64
+    clipped_white_pct: f64
+    negative_pct: f64
+    r: ImgChanStats
+    g: ImgChanStats
+    b: ImgChanStats
+    luma: ImgChanStats
+    hue: ImgHueSummary
+}
+
+@inline
+priv fn img_f32_to_ord(v: f32) -> u32 {
+    let b = std.f32.to_bits(v)
+    if (b & 0x8000_0000u32) != 0u32 { b ^ 0xffff_ffffu32 } else { b ^ 0x8000_0000u32 }
+}
+
+@inline
+priv fn img_ord_to_f64(k: u32) -> f64 {
+    let b = if (k & 0x8000_0000u32) != 0u32 { k ^ 0x8000_0000u32 } else { k ^ 0xffff_ffffu32 }
+    std.f32.from_bits(b).to_f64()
+}
+
+@inline
+priv fn img_f32_is_nan(v: f32) -> bool {
+    let b = std.f32.to_bits(v)
+    ((b >> 23) & 0xffu32) == 0xffu32 && (b & 0x7f_ffffu32) != 0u32
+}
+
+@inline
+priv fn img_f32_is_inf(v: f32) -> bool {
+    let b = std.f32.to_bits(v)
+    ((b >> 23) & 0xffu32) == 0xffu32 && (b & 0x7f_ffffu32) == 0u32
+}
+
+priv fn img_pct_ord(sorted: [u32], p: f64) -> f64 {
+    let n = sorted.len
+    if n == 0 { return 0.0 }
+    if n == 1 { return img_ord_to_f64(sorted[0]) }
+    let pos = p * (n - 1).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = if lo + 1 < n { lo + 1 } else { n - 1 }
+    let frac = pos - lo.to_f64()
+    let a = img_ord_to_f64(sorted[lo])
+    let b = img_ord_to_f64(sorted[hi])
+    a + (b - a) * frac
+}
+
+priv fn img_stats_from_ord(mut keys: Vec<u32>, sum: f64, sum_sq: f64) -> ImgChanStats {
+    let n = keys.len()
+    if n == 0 {
+        return ImgChanStats { count: 0, min: 0.0, max: 0.0, mean: 0.0, std: 0.0, p10: 0.0, p50: 0.0, p90: 0.0, p99: 0.0 }
+    }
+    keys.sort()
+    let v = keys.view_of()
+    let nf = n.to_f64()
+    let mean = sum / nf
+    let var_raw = sum_sq / nf - mean * mean
+    let sd = if var_raw > 0.0 { std.f64.sqrt(var_raw) } else { 0.0 }
+    ImgChanStats {
+        count: n,
+        min: img_ord_to_f64(v[0]),
+        max: img_ord_to_f64(v[n - 1]),
+        mean,
+        std: sd,
+        p10: img_pct_ord(v, 0.10),
+        p50: img_pct_ord(v, 0.50),
+        p90: img_pct_ord(v, 0.90),
+        p99: img_pct_ord(v, 0.99),
+    }
+}
+
+priv fn img_hist_at(h: [u64; 256], idx: u64) -> f64 {
+    let acc: u64 = 0
+    for i in 0..256u64 {
+        acc += h[i]
+        if acc > idx { return i.to_f64() }
+    }
+    255.0
+}
+
+priv fn img_stats_from_hist(h: [u64; 256], n: u64, sum: f64, sum_sq: f64) -> ImgChanStats {
+    if n == 0 {
+        return ImgChanStats { count: 0, min: 0.0, max: 0.0, mean: 0.0, std: 0.0, p10: 0.0, p50: 0.0, p90: 0.0, p99: 0.0 }
+    }
+    let nf = n.to_f64()
+    let mean = sum / nf
+    let var_raw = sum_sq / nf - mean * mean
+    let sd = if var_raw > 0.0 { std.f64.sqrt(var_raw) } else { 0.0 }
+    let ps: [f64; 4] = [0.10, 0.50, 0.90, 0.99]
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        let pos = ps[i] * (n - 1).to_f64()
+        let lo = std.f64.floor(pos).to_u64()
+        let hi = if lo + 1 < n { lo + 1 } else { n - 1 }
+        let a = img_hist_at(h, lo)
+        let b = img_hist_at(h, hi)
+        out[i] = a + (b - a) * (pos - lo.to_f64())
+    }
+    ImgChanStats {
+        count: n,
+        min: img_hist_at(h, 0),
+        max: img_hist_at(h, n - 1),
+        mean,
+        std: sd,
+        p10: out[0],
+        p50: out[1],
+        p90: out[2],
+        p99: out[3],
+    }
+}
+
+priv fn img_hue_bucket(deg: f64) -> u64 {
+    if deg < 15.0 || deg >= 345.0 { return 0 } // red
+    if deg < 45.0 { return 1 }                  // orange
+    if deg < 75.0 { return 2 }                  // yellow
+    if deg < 165.0 { return 3 }                 // green
+    if deg < 195.0 { return 4 }                 // cyan
+    if deg < 265.0 { return 5 }                 // blue
+    6                                           // magenta
+}
+
+priv fn img_hue_name(bucket: u64) -> str {
+    if bucket == 0 { return "red" }
+    if bucket == 1 { return "orange" }
+    if bucket == 2 { return "yellow" }
+    if bucket == 3 { return "green" }
+    if bucket == 4 { return "cyan" }
+    if bucket == 5 { return "blue" }
+    "magenta"
+}
+
+priv fn img_rgb_hue_sat(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let rr = if r > 0.0 { r } else { 0.0 }
+    let gg = if g > 0.0 { g } else { 0.0 }
+    let bb = if b > 0.0 { b } else { 0.0 }
+    let mx = if rr >= gg && rr >= bb { rr } else if gg >= bb { gg } else { bb }
+    let mn = if rr <= gg && rr <= bb { rr } else if gg <= bb { gg } else { bb }
+    let d = mx - mn
+    if mx <= 1.0e-12 || d <= 1.0e-12 { return (0.0, 0.0, 0.0) }
+    let sat = d / mx
+    let h_raw = if mx == rr {
+        (gg - bb) / d
+    } else if mx == gg {
+        2.0 + (bb - rr) / d
+    } else {
+        4.0 + (rr - gg) / d
+    }
+    let raw_deg = h_raw * 60.0
+    let wrapped = if raw_deg < 0.0 { raw_deg + 360.0 } else { raw_deg }
+    let deg = if wrapped >= 360.0 { wrapped - 360.0 } else { wrapped }
+    (deg, sat, mx)
+}
+
+/// Chroma-weighted 36-bin (10 deg) circular hue histogram with 72 (5 deg) sub-bins
+/// so the final circular mean averages exactly the pixels within +-20 deg of the
+/// smoothed peak bin center in a single pass with zero heap allocation.
+priv struct HueHistogram {
+    priv bins: [f64; 36] = [0.0; 36]
+    priv sin_sub: [f64; 72] = [0.0; 72]
+    priv cos_sub: [f64; 72] = [0.0; 72]
+    priv sat_sum: f64 = 0.0
+    priv chrom: u64 = 0
+}
+
+priv fn HueHistogram.push(mut h: HueHistogram, r: f64, g: f64, b: f64, scale: f64) {
+    let (deg, sat, mx) = img_rgb_hue_sat(r, g, b)
+    h.sat_sum += sat
+    if sat < 0.12 { return }
+    h.chrom += 1
+    // Normalized chroma in (0, 1]: equals (max - min) / 255 for RGB8 and caps
+    // HDR EXR highlights at value 1.0 so one specular pixel cannot swamp the mode.
+    let weight = sat * std.num.min<f64>(mx * scale, 1.0)
+    if !(weight > 0.0) { return }
+    let bin = std.f64.floor(deg / 10.0).to_u64() % 36u64
+    let sub = std.f64.floor(deg / 5.0).to_u64() % 72u64
+    let rad = deg * (std.f64.PI / 180.0)
+    h.bins[bin] += weight
+    h.sin_sub[sub] += weight * std.f64.sin(rad)
+    h.cos_sub[sub] += weight * std.f64.cos(rad)
+}
+
+priv fn HueHistogram.finish(h: HueHistogram, total: u64) -> ImgHueSummary {
+    if total == 0 {
+        return ImgHueSummary { dominant: "neutral", dominant_deg: 0.0, mean_saturation: 0.0, chromatic_pct: 0.0 }
+    }
+    let mean_sat = h.sat_sum / total.to_f64()
+    let chrom_pct = 100.0 * h.chrom.to_f64() / total.to_f64()
+    if h.chrom == 0 || chrom_pct < 5.0 {
+        return ImgHueSummary { dominant: "neutral", dominant_deg: 0.0, mean_saturation: mean_sat, chromatic_pct: chrom_pct }
+    }
+    // Smooth the 36-bin circular histogram with a [1, 2, 1] kernel and pick the mode.
+    let peak: u64 = 0
+    let best_score = -1.0
+    for i in 0..36u64 {
+        let prev = (i + 35u64) % 36u64
+        let next = (i + 1u64) % 36u64
+        let score = h.bins[prev] + 2.0 * h.bins[i] + h.bins[next]
+        if score > best_score {
+            best_score = score
+            peak = i
+        }
+    }
+    if !(best_score > 0.0) {
+        return ImgHueSummary { dominant: "neutral", dominant_deg: 0.0, mean_saturation: mean_sat, chromatic_pct: chrom_pct }
+    }
+    // Bin `peak` is centered at 10*peak + 5 deg; 8 sub-bins starting at 2*peak - 3
+    // span [10*peak - 15, 10*peak + 25) = center +- 20 deg.
+    let sy = 0.0
+    let sx = 0.0
+    let start = 2u64 * peak + 69u64
+    for j in 0..8u64 {
+        let sub = (start + j) % 72u64
+        sy += h.sin_sub[sub]
+        sx += h.cos_sub[sub]
+    }
+    let raw_deg = std.f64.atan2(sy, sx) * (180.0 / std.f64.PI)
+    let wrapped = if raw_deg < 0.0 { raw_deg + 360.0 } else { raw_deg }
+    let avg_deg = if wrapped >= 360.0 { 0.0 } else { wrapped }
+    ImgHueSummary {
+        dominant: img_hue_name(img_hue_bucket(avg_deg)),
+        dominant_deg: avg_deg,
+        mean_saturation: mean_sat,
+        chromatic_pct: chrom_pct,
+    }
+}
+
+priv fn img_probe_rgb8(path: str, img: bloodshot.measure.RgbImage, rect: ImgRect) -> ImgProbeReport {
+    let hr: [u64; 256] = [0u64; 256]
+    let hg: [u64; 256] = [0u64; 256]
+    let hb: [u64; 256] = [0u64; 256]
+    let n = rect.w.to_u64().wrapping_mul(rect.h.to_u64())
+    let luma_keys: Vec<u32> = Vec.with_capacity(n)
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let sl = 0.0
+    let qr = 0.0
+    let qg = 0.0
+    let qb = 0.0
+    let ql = 0.0
+    let c_lo: u64 = 0
+    let c_hi: u64 = 0
+    let c_blk: u64 = 0
+    let c_wht: u64 = 0
+    let hue = HueHistogram {}
+    let sw = img.width.to_u64()
+    for y in 0..rect.h.to_u64() {
+        let row = (rect.y.to_u64() + y).wrapping_mul(sw)
+        for x in 0..rect.w.to_u64() {
+            let o = row.wrapping_add(rect.x.to_u64() + x).wrapping_mul(3)
+            let ru = img.rgb[o]; let gu = img.rgb[o + 1]; let bu = img.rgb[o + 2]
+            hr[ru.to_u64()] += 1; hg[gu.to_u64()] += 1; hb[bu.to_u64()] += 1
+            if ru == 0u8 || gu == 0u8 || bu == 0u8 { c_lo += 1 }
+            if ru == 255u8 || gu == 255u8 || bu == 255u8 { c_hi += 1 }
+            if ru == 0u8 && gu == 0u8 && bu == 0u8 { c_blk += 1 }
+            if ru == 255u8 && gu == 255u8 && bu == 255u8 { c_wht += 1 }
+            let rf = ru.to_f64(); let gf = gu.to_f64(); let bf = bu.to_f64()
+            let lf = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+            sr += rf
+            sg += gf
+            sb += bf
+            sl += lf
+            qr += rf * rf
+            qg += gf * gf
+            qb += bf * bf
+            ql += lf * lf
+            luma_keys.push(img_f32_to_ord(lf.to_f32()))
+            hue.push(rf, gf, bf, 1.0 / 255.0)
+        }
+    }
+    let nf = if n > 0 { n.to_f64() } else { 1.0 }
+    ImgProbeReport {
+        path: path.clone(), domain: .Rgb8, width: img.width, height: img.height, rect,
+        pixels: n, finite_pixels: n, nonfinite_pixels: 0, nan_count: 0, inf_count: 0,
+        clipped_low_pct: 100.0 * c_lo.to_f64() / nf,
+        clipped_high_pct: 100.0 * c_hi.to_f64() / nf,
+        clipped_black_pct: 100.0 * c_blk.to_f64() / nf,
+        clipped_white_pct: 100.0 * c_wht.to_f64() / nf,
+        negative_pct: 0.0,
+        r: img_stats_from_hist(hr, n, sr, qr),
+        g: img_stats_from_hist(hg, n, sg, qg),
+        b: img_stats_from_hist(hb, n, sb, qb),
+        luma: img_stats_from_ord(mut luma_keys, sl, ql),
+        hue: hue.finish(n),
+    }
+}
+
+priv fn img_probe_exr(path: str, dec: DecodedExr, rect: ImgRect) -> ImgProbeReport {
+    let n = rect.w.to_u64().wrapping_mul(rect.h.to_u64())
+    let kr: Vec<u32> = Vec.with_capacity(n)
+    let kg: Vec<u32> = Vec.with_capacity(n)
+    let kb: Vec<u32> = Vec.with_capacity(n)
+    let kl: Vec<u32> = Vec.with_capacity(n)
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let sl = 0.0
+    let qr = 0.0
+    let qg = 0.0
+    let qb = 0.0
+    let ql = 0.0
+    let nan_c: u64 = 0; let inf_c: u64 = 0; let fin_px: u64 = 0
+    let c_lo: u64 = 0
+    let c_hi: u64 = 0
+    let c_blk: u64 = 0
+    let c_wht: u64 = 0
+    let c_neg: u64 = 0
+    let hue = HueHistogram {}
+    let sw = dec.width.to_u64()
+    for y in 0..rect.h.to_u64() {
+        let row = (rect.y.to_u64() + y).wrapping_mul(sw)
+        for x in 0..rect.w.to_u64() {
+            let o = row.wrapping_add(rect.x.to_u64() + x).wrapping_mul(4)
+            let rv = dec.rgba[o]; let gv = dec.rgba[o + 1]; let bv = dec.rgba[o + 2]
+            let r_ok = std.f32.is_finite(rv); let g_ok = std.f32.is_finite(gv); let b_ok = std.f32.is_finite(bv)
+            if !r_ok { if img_f32_is_nan(rv) { nan_c += 1 } else if img_f32_is_inf(rv) { inf_c += 1 } }
+            if !g_ok { if img_f32_is_nan(gv) { nan_c += 1 } else if img_f32_is_inf(gv) { inf_c += 1 } }
+            if !b_ok { if img_f32_is_nan(bv) { nan_c += 1 } else if img_f32_is_inf(bv) { inf_c += 1 } }
+            if r_ok {
+                let f = rv.to_f64()
+                sr += f
+                qr += f * f
+                kr.push(img_f32_to_ord(rv))
+            }
+            if g_ok {
+                let f = gv.to_f64()
+                sg += f
+                qg += f * f
+                kg.push(img_f32_to_ord(gv))
+            }
+            if b_ok {
+                let f = bv.to_f64()
+                sb += f
+                qb += f * f
+                kb.push(img_f32_to_ord(bv))
+            }
+            if r_ok && g_ok && b_ok {
+                fin_px += 1
+                let rf = rv.to_f64(); let gf = gv.to_f64(); let bf = bv.to_f64()
+                if rf <= 0.0 || gf <= 0.0 || bf <= 0.0 { c_lo += 1 }
+                if rf >= 1.0 || gf >= 1.0 || bf >= 1.0 { c_hi += 1 }
+                if rf <= 0.0 && gf <= 0.0 && bf <= 0.0 { c_blk += 1 }
+                if rf >= 1.0 && gf >= 1.0 && bf >= 1.0 { c_wht += 1 }
+                if rf < 0.0 || gf < 0.0 || bf < 0.0 { c_neg += 1 }
+                let lf = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+                sl += lf; ql += lf * lf
+                kl.push(img_f32_to_ord(lf.to_f32()))
+                hue.push(rf, gf, bf, 1.0)
+            }
+        }
+    }
+    let denom = if fin_px > 0 { fin_px.to_f64() } else { 1.0 }
+    ImgProbeReport {
+        path: path.clone(), domain: .Exr, width: dec.width, height: dec.height, rect,
+        pixels: n, finite_pixels: fin_px, nonfinite_pixels: n - fin_px, nan_count: nan_c, inf_count: inf_c,
+        clipped_low_pct: 100.0 * c_lo.to_f64() / denom,
+        clipped_high_pct: 100.0 * c_hi.to_f64() / denom,
+        clipped_black_pct: 100.0 * c_blk.to_f64() / denom,
+        clipped_white_pct: 100.0 * c_wht.to_f64() / denom,
+        negative_pct: 100.0 * c_neg.to_f64() / denom,
+        r: img_stats_from_ord(mut kr, sr, qr),
+        g: img_stats_from_ord(mut kg, sg, qg),
+        b: img_stats_from_ord(mut kb, sb, qb),
+        luma: img_stats_from_ord(mut kl, sl, ql),
+        hue: hue.finish(fin_px),
+    }
+}
+
+priv fn img_chan_json(c: ImgChanStats, d: u32) -> str {
+    let o: str = "{\"count\":${c.count},\"min\":${ff(c.min, d)},\"max\":${ff(c.max, d)},\"mean\":${ff(c.mean, d)},"
+    o.push("\"std\":${ff(c.std, d)},\"p10\":${ff(c.p10, d)},\"p50\":${ff(c.p50, d)},")
+    o.push("\"p90\":${ff(c.p90, d)},\"p99\":${ff(c.p99, d)}}")
+    move o
+}
+
+priv fn img_probe_json(rep: ImgProbeReport) -> str {
+    let (fmt_s, scale_s, d) = match rep.domain {
+        .Rgb8 => ("rgb8", "0..255", 3u32)
+        .Exr => ("exr", "linear", 5u32)
+    }
+    let o: str = "{"
+    o.push("\"path\":${std.json.encode(rep.path)},\"format\":\"$fmt_s\",\"scale\":\"$scale_s\",")
+    o.push("\"width\":${rep.width},\"height\":${rep.height},")
+    o.push("\"rect\":[${rep.rect.x},${rep.rect.y},${rep.rect.w},${rep.rect.h}],")
+    o.push("\"pixels\":${rep.pixels},\"finite_pixels\":${rep.finite_pixels},\"nonfinite_pixels\":${rep.nonfinite_pixels},")
+    o.push("\"nan_count\":${rep.nan_count},\"inf_count\":${rep.inf_count},")
+    o.push("\"clipped_low_pct\":${ff(rep.clipped_low_pct, 3u32)},\"clipped_high_pct\":${ff(rep.clipped_high_pct, 3u32)},")
+    o.push("\"clipped_black_pct\":${ff(rep.clipped_black_pct, 3u32)},\"clipped_white_pct\":${ff(rep.clipped_white_pct, 3u32)},")
+    o.push("\"negative_pct\":${ff(rep.negative_pct, 3u32)},")
+    o.push("\"r\":${img_chan_json(rep.r, d)},\"g\":${img_chan_json(rep.g, d)},")
+    o.push("\"b\":${img_chan_json(rep.b, d)},\"luma\":${img_chan_json(rep.luma, d)},")
+    o.push("\"hue\":{\"dominant\":${std.json.encode(rep.hue.dominant)},\"dominant_deg\":${ff(rep.hue.dominant_deg, 1u32)},")
+    o.push("\"mean_saturation\":${ff(rep.hue.mean_saturation, 4u32)},\"chromatic_pct\":${ff(rep.hue.chromatic_pct, 2u32)}}")
+    o.push("}\n")
+    o
+}
+
+priv fn img_chan_line(name: str, c: ImgChanStats, d: u32) -> str {
+    let o: str = "  $name  min=${ff(c.min, d)} p10=${ff(c.p10, d)} p50=${ff(c.p50, d)} p90=${ff(c.p90, d)} "
+    o.push("p99=${ff(c.p99, d)} max=${ff(c.max, d)} mean=${ff(c.mean, d)} std=${ff(c.std, d)}\n")
+    move o
+}
+
+priv fn img_probe_text(rep: ImgProbeReport) -> str {
+    let (fmt_s, d) = match rep.domain { .Rgb8 => ("rgb8 0..255", 2u32), .Exr => ("exr linear", 4u32) }
+    let o: str = "${rep.path}  ${rep.width}x${rep.height} ($fmt_s)  rect=${rep.rect.x},${rep.rect.y},${rep.rect.w},${rep.rect.h}  "
+    o.push("px=${rep.pixels}\n")
+    o.push(img_chan_line("R   ", rep.r, d))
+    o.push(img_chan_line("G   ", rep.g, d))
+    o.push(img_chan_line("B   ", rep.b, d))
+    o.push(img_chan_line("luma", rep.luma, d))
+    o.push("  clip  low=${ff(rep.clipped_low_pct, 2u32)}% high=${ff(rep.clipped_high_pct, 2u32)}% ")
+    o.push("black=${ff(rep.clipped_black_pct, 2u32)}% white=${ff(rep.clipped_white_pct, 2u32)}%")
+    if rep.domain is .Exr {
+        o.push(" neg=${ff(rep.negative_pct, 2u32)}% nan=${rep.nan_count} inf=${rep.inf_count}")
+    }
+    o.push("\n  hue   ${rep.hue.dominant} (${ff(rep.hue.dominant_deg, 1u32)} deg)  sat=${ff(rep.hue.mean_saturation, 3u32)}  ")
+    o.push("chromatic=${ff(rep.hue.chromatic_pct, 1u32)}%\n")
+    o
+}
+
+test "bloodshot.image_probe: bimodal gold and blue hue picks a real mode, never magenta" {
+    let rect = ImgRect { x: 0u32, y: 0u32, w: 10u32, h: 1u32 }
+    // 50% warm gold (240, 190, 20) ~ 46.4 deg + 50% cool blue (20, 100, 240) ~ 218.2 deg.
+    let split: Vec<u8> = Vec.with_capacity(30)
+    for i in 0..10u64 {
+        if i < 5 {
+            split.push(240u8); split.push(190u8); split.push(20u8)
+        } else {
+            split.push(20u8); split.push(100u8); split.push(240u8)
+        }
+    }
+    let split_img = bloodshot.measure.RgbImage { width: 10u32, height: 1u32, rgb: move split }
+    let split_rep = img_probe_rgb8("split.png", split_img, rect)
+    assert split_rep.hue.dominant == "yellow" || split_rep.hue.dominant == "orange" || split_rep.hue.dominant == "blue"
+    assert split_rep.hue.dominant != "magenta"
+    let near_gold = (split_rep.hue.dominant_deg - 46.36).abs() < 1.0
+    let near_blue = (split_rep.hue.dominant_deg - 218.18).abs() < 1.0
+    assert near_gold || near_blue
+
+    // Dark low-chroma magenta-tinted shadows (40%) must not outweigh vivid gold (30%) and blue (30%).
+    let shadow: Vec<u8> = Vec.with_capacity(30)
+    for i in 0..10u64 {
+        if i < 4 {
+            shadow.push(12u8); shadow.push(9u8); shadow.push(12u8)
+        } else if i < 7 {
+            shadow.push(240u8); shadow.push(190u8); shadow.push(20u8)
+        } else {
+            shadow.push(20u8); shadow.push(90u8); shadow.push(250u8)
+        }
+    }
+    let shadow_rep = img_probe_rgb8("shadow.png", bloodshot.measure.RgbImage { width: 10u32, height: 1u32, rgb: move shadow }, rect)
+    assert shadow_rep.hue.dominant == "blue"
+
+    // Pure red, green, blue, grey, and red straddling the 0/360 seam.
+    let r4 = ImgRect { x: 0u32, y: 0u32, w: 4u32, h: 1u32 }
+    let red = img_probe_rgb8("r.png", bloodshot.measure.RgbImage.filled(4u32, 1u32, 255u8, 0u8, 0u8), r4)
+    let grn = img_probe_rgb8("g.png", bloodshot.measure.RgbImage.filled(4u32, 1u32, 0u8, 255u8, 0u8), r4)
+    let blu = img_probe_rgb8("b.png", bloodshot.measure.RgbImage.filled(4u32, 1u32, 0u8, 0u8, 255u8), r4)
+    let gry = img_probe_rgb8("n.png", bloodshot.measure.RgbImage.filled(4u32, 1u32, 128u8, 128u8, 128u8), r4)
+    assert red.hue.dominant == "red" && red.hue.dominant_deg < 0.01
+    assert grn.hue.dominant == "green" && (grn.hue.dominant_deg - 120.0).abs() < 0.01
+    assert blu.hue.dominant == "blue" && (blu.hue.dominant_deg - 240.0).abs() < 0.01
+    assert gry.hue.dominant == "neutral" && gry.hue.chromatic_pct == 0.0
+
+    let seam_rgb: Vec<u8> = [240u8, 20u8, 0u8, 240u8, 0u8, 20u8, 240u8, 20u8, 0u8, 240u8, 0u8, 20u8]
+    let seam = img_probe_rgb8("s.png", bloodshot.measure.RgbImage { width: 4u32, height: 1u32, rgb: move seam_rgb }, r4)
+    assert seam.hue.dominant == "red" && (seam.hue.dominant_deg < 0.01 || seam.hue.dominant_deg > 359.99)
+}

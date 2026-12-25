@@ -1,0 +1,443 @@
+/// Orthogonal decompositions on `Mat`: reduced Householder QR, thin one-sided Jacobi SVD (with
+/// QR pre-reduction for tall matrices and transpose for wide matrices), rank, Moore-Penrose
+/// pseudoinverse, and minimum-norm least squares. Symmetric `eigh`, damped/LM steps, and NNLS
+/// live in `linalg_solvers.blood`.
+///
+/// Functions are `priv` (visible across every file in `namespace bloodshot`) so `unwired_export`
+/// stays inside the `scripts/bloodshot` ratchet cap until wired into a `main()` entry point.
+namespace bloodshot
+
+/// Reduced QR factorization `A = Q * R` (`Q` is `m x k` with orthonormal columns, `R` is `k x n`
+/// upper trapezoidal, `k = min(m, n)`).
+pub struct QrFactor {
+    pub q: Mat
+    pub r: Mat
+}
+
+/// Thin SVD `A = U * diag(s) * V^T` (`U` is `m x k`, `s` has length `k` sorted descending and
+/// non-negative, `V` is `n x k`, `k = min(m, n)`).
+pub struct SvdFactor {
+    pub u: Mat
+    pub s: Vec<f64>
+    pub v: Mat
+}
+
+// ── Householder QR ─────────────────────────────────────────────────────────────────────────────
+
+/// Reduced Householder QR factorization (`mode='reduced'`).
+priv fn mat_qr(a: Mat) -> QrFactor fails { LinalgError } {
+    if a.rows == 0 || a.cols == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if !mat_is_finite(a) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let m = a.rows
+    let n = a.cols
+    let k = if m < n { m } else { n }
+    let r_full = mat_clone(a)
+    let vs: Vec<Vec<f64>> = Vec.with_capacity(k)
+    let betas = vec_zeros(k)
+
+    for j in 0..k {
+        let len = m - j
+        let v = vec_zeros(len)
+        let scale = 0.0
+        for i in 0..len {
+            let val = r_full.data[(j + i) * n + j]
+            v[i] = val
+            let av = val.abs()
+            if av > scale { scale = av }
+        }
+        if scale == 0.0 {
+            vs.push(move v)
+            continue
+        }
+        let ssq = 0.0
+        for i in 0..len {
+            let u = v[i] / scale
+            v[i] = u
+            ssq += u * u
+        }
+        let norm = std.f64.sqrt(ssq)
+        let alpha = if v[0] >= 0.0 { -norm } else { norm }
+        v[0] -= alpha
+        let v_norm_sq = 0.0
+        for i in 0..len { v_norm_sq += v[i] * v[i] }
+        if v_norm_sq == 0.0 {
+            vs.push(move v)
+            continue
+        }
+        let beta = 2.0 / v_norm_sq
+        betas[j] = beta
+        // Apply H = I - beta * v * v^T to R[j..m, j..n].
+        for c in j..n {
+            let dot = 0.0
+            for i in 0..len { dot += v[i] * r_full.data[(j + i) * n + c] }
+            let f = beta * dot
+            for i in 0..len { r_full.data[(j + i) * n + c] -= f * v[i] }
+        }
+        for i in 1..len { r_full.data[(j + i) * n + j] = 0.0 }
+        vs.push(move v)
+    }
+
+    // Accumulate thin Q (m x k) by applying reflectors in reverse order to [I_k; 0].
+    let q = mat_zeros(m, k)
+    for i in 0..k { q.data[i * k + i] = 1.0 }
+    let idx = k
+    while idx > 0 {
+        idx -= 1
+        let beta = betas[idx]
+        if beta == 0.0 { continue }
+        let len = m - idx
+        for c in idx..k {
+            let dot = 0.0
+            for i in 0..len { dot += vs[idx][i] * q.data[(idx + i) * k + c] }
+            let f = beta * dot
+            for i in 0..len { q.data[(idx + i) * k + c] -= f * vs[idx][i] }
+        }
+    }
+
+    let r = mat_zeros(k, n)
+    for i in 0..k {
+        for c in i..n { r.data[i * n + c] = r_full.data[i * n + c] }
+    }
+    QrFactor { q, r }
+}
+
+/// Solves full-rank overdetermined (or square) `min ||A * x - b||_2` via Householder QR.
+/// For rank-deficient or underdetermined systems, use `mat_lstsq`.
+priv fn mat_qr_solve(a: Mat, b: [f64]) -> Vec<f64> fails { LinalgError } {
+    if a.rows < a.cols || b.len() != a.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !vec_is_finite(b) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let qr = mat_qr(a)?
+    let n = a.cols
+    let rhs = mat_t_mul_vec(qr.q, b)?
+    let scale = mat_max_abs(qr.r)
+    if scale == 0.0 { fail LinalgError { kind: LinalgErrorKind.Singular } }
+    let tol = scale * std.f64.EPSILON * a.rows.to_f64()
+    let x = vec_zeros(n)
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let d = qr.r.data[idx * n + idx]
+        if d.abs() <= tol { fail LinalgError { kind: LinalgErrorKind.Singular } }
+        let s = rhs[idx]
+        for j in (idx + 1)..n { s -= qr.r.data[idx * n + j] * x[j] }
+        x[idx] = s / d
+    }
+    x
+}
+
+// ── One-sided Jacobi SVD ───────────────────────────────────────────────────────────────────────
+
+/// Orthonormalizes any zero/tiny columns of `u` (`m x n`, `m >= n`) against earlier columns.
+priv fn svd_complete_u(mut u: Mat, valid: [bool]) {
+    let m = u.rows
+    let n = u.cols
+    for c in 0..n {
+        if valid[c] { continue }
+        let found = for basis in 0..m {
+            let col = vec_zeros(m)
+            col[basis] = 1.0
+            // Two passes of modified Gram-Schmidt against all valid earlier columns and already-valid later ones.
+            for _ in 0..2 {
+                for j in 0..n {
+                    if j == c { continue }
+                    if j > c && !valid[j] { continue }
+                    let dot = 0.0
+                    for r in 0..m { dot += u.data[r * n + j] * col[r] }
+                    for r in 0..m { col[r] -= dot * u.data[r * n + j] }
+                }
+            }
+            let nrm = vec_norm(col.view_of())
+            if nrm > 1.0e-6 {
+                for r in 0..m { u.data[r * n + c] = col[r] / nrm }
+                break true
+            }
+        } else { false }
+        if !found && c < m { u.data[c * n + c] = 1.0 }
+    }
+}
+
+/// One-sided Jacobi SVD for a square `n x n` finite matrix already scaled to `max_abs <= 1`.
+priv fn svd_jacobi_square(a: Mat) -> SvdFactor fails { LinalgError } {
+    let n = a.rows
+    let w = mat_clone(a)
+    let v = mat_eye(n)
+    let max_sweeps: u64 = 100
+    let tol = 1.0e-15 * n.to_f64()
+    let converged = for _ in 0..max_sweeps {
+        let rotated = false
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let alpha = 0.0
+                let beta = 0.0
+                let gamma = 0.0
+                for i in 0..n {
+                    let wp = w.data[i * n + p]
+                    let wq = w.data[i * n + q]
+                    alpha += wp * wp
+                    beta += wq * wq
+                    gamma += wp * wq
+                }
+                if alpha == 0.0 || beta == 0.0 { continue }
+                if gamma.abs() <= tol * std.f64.sqrt(alpha * beta) { continue }
+                rotated = true
+                let zeta = (beta - alpha) / (2.0 * gamma)
+                let t = if zeta >= 0.0 {
+                    1.0 / (zeta + std.f64.hypot(1.0, zeta))
+                } else {
+                    -1.0 / (-zeta + std.f64.hypot(1.0, zeta))
+                }
+                let c = 1.0 / std.f64.hypot(1.0, t)
+                let s = c * t
+                for i in 0..n {
+                    let wp = w.data[i * n + p]
+                    let wq = w.data[i * n + q]
+                    w.data[i * n + p] = c * wp - s * wq
+                    w.data[i * n + q] = s * wp + c * wq
+                    let vp = v.data[i * n + p]
+                    let vq = v.data[i * n + q]
+                    v.data[i * n + p] = c * vp - s * vq
+                    v.data[i * n + q] = s * vp + c * vq
+                }
+            }
+        }
+        if !rotated {
+            break true
+        }
+    } else { false }
+    if !converged { fail LinalgError { kind: LinalgErrorKind.NoConvergence } }
+
+    let s = vec_zeros(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for j in 0..n {
+        let col = mat_col(w, j)?
+        s[j] = vec_norm(col.view_of())
+        order.push(j)
+    }
+    // Sort singular values descending (insertion sort keeps determinism).
+    for i in 1..n {
+        let key = order[i]
+        let ks = s[key]
+        let j = i
+        while j > 0 && s[order[j - 1]] < ks {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let u_out = mat_zeros(n, n)
+    let v_out = mat_zeros(n, n)
+    let s_out = vec_zeros(n)
+    let valid: Vec<bool> = Vec.with_capacity(n)
+    let s_max = if n > 0 { s[order[0]] } else { 0.0 }
+    let zero_cut = s_max * std.f64.EPSILON * n.to_f64() * 0.5
+    for c in 0..n {
+        let src = order[c]
+        let sv = s[src]
+        s_out[c] = sv
+        for r in 0..n { v_out.data[r * n + c] = v.data[r * n + src] }
+        if sv > zero_cut && sv > 0.0 {
+            for r in 0..n { u_out.data[r * n + c] = w.data[r * n + src] / sv }
+            valid.push(true)
+        } else {
+            valid.push(false)
+        }
+    }
+    svd_complete_u(mut u_out, valid.view_of())
+    SvdFactor { u: u_out, s: s_out, v: v_out }
+}
+
+/// Thin SVD `A = U * diag(s) * V^T` for any non-empty finite `m x n` matrix.
+priv fn mat_svd(a: Mat) -> SvdFactor fails { LinalgError } {
+    if a.rows == 0 || a.cols == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if !mat_is_finite(a) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    if a.rows < a.cols {
+        let st = mat_svd(mat_transpose(a))?
+        return SvdFactor { u: st.v, s: st.s, v: st.u }
+    }
+    let scale = mat_max_abs(a)
+    if scale == 0.0 {
+        let u = mat_zeros(a.rows, a.cols)
+        for i in 0..a.cols { u.data[i * a.cols + i] = 1.0 }
+        return SvdFactor { u, s: vec_zeros(a.cols), v: mat_eye(a.cols) }
+    }
+    let scaled = mat_scale(a, 1.0 / scale)
+    let res = if scaled.rows > scaled.cols {
+        let qr = mat_qr(scaled)?
+        let sr = svd_jacobi_square(qr.r)?
+        SvdFactor { u: mat_mul(qr.q, sr.u)?, s: sr.s, v: sr.v }
+    } else {
+        svd_jacobi_square(scaled)?
+    }
+    let s = vec_scale(res.s.view_of(), scale)
+    SvdFactor { u: res.u, s, v: res.v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svd_cutoff(rows: u64, cols: u64, s0: f64, rcond: f64) -> f64 {
+    let rc = if rcond < 0.0 {
+        let mx = if rows > cols { rows } else { cols }
+        mx.to_f64() * std.f64.EPSILON
+    } else {
+        rcond
+    }
+    s0 * rc
+}
+
+/// Numerical rank of `A`. Pass `rcond < 0.0` for numpy's default `max(m, n) * eps`.
+priv fn mat_rank(a: Mat, rcond: f64) -> u64 fails { LinalgError } {
+    let svd = mat_svd(a)?
+    if svd.s.len() == 0 || svd.s[0] == 0.0 { return 0 }
+    let cut = svd_cutoff(a.rows, a.cols, svd.s[0], rcond)
+    let r: u64 = 0
+    for i in 0..svd.s.len() {
+        if svd.s[i] > cut { r += 1 }
+    }
+    r
+}
+
+/// Moore-Penrose pseudoinverse `A^+` via SVD. Pass `rcond < 0.0` for numpy's default.
+priv fn mat_pinv(a: Mat, rcond: f64) -> Mat fails { LinalgError } {
+    let svd = mat_svd(a)?
+    let k = svd.s.len()
+    let out = mat_zeros(a.cols, a.rows)
+    if k == 0 || svd.s[0] == 0.0 { return out }
+    let cut = svd_cutoff(a.rows, a.cols, svd.s[0], rcond)
+    for t in 0..k {
+        if svd.s[t] <= cut { continue }
+        let inv_s = 1.0 / svd.s[t]
+        for i in 0..a.cols {
+            let vi = svd.v.data[i * k + t] * inv_s
+            let row = i * a.rows
+            for j in 0..a.rows {
+                out.data[row + j] += vi * svd.u.data[j * k + t]
+            }
+        }
+    }
+    out
+}
+
+/// Minimum-norm least-squares solution to `A * x ≈ b` via SVD (handles overdetermined,
+/// underdetermined, and rank-deficient matrices). Pass `rcond < 0.0` for numpy's default.
+priv fn mat_lstsq(a: Mat, b: [f64], rcond: f64) -> Vec<f64> fails { LinalgError } {
+    if b.len() != a.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !vec_is_finite(b) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let svd = mat_svd(a)?
+    let k = svd.s.len()
+    let x = vec_zeros(a.cols)
+    if k == 0 || svd.s[0] == 0.0 { return x }
+    let cut = svd_cutoff(a.rows, a.cols, svd.s[0], rcond)
+    let utb = mat_t_mul_vec(svd.u, b)?
+    for t in 0..k {
+        if svd.s[t] <= cut { continue }
+        let coeff = utb[t] / svd.s[t]
+        for i in 0..a.cols { x[i] += svd.v.data[i * k + t] * coeff }
+    }
+    x
+}
+
+/// Minimum-norm least-squares solution to `A * X ≈ B` for multiple right-hand-side columns.
+priv fn mat_lstsq_mat(a: Mat, b: Mat, rcond: f64) -> Mat fails { LinalgError } {
+    if b.rows != a.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let pinv = mat_pinv(a, rcond)?
+    mat_mul(pinv, b)?
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn assert_svd_ok(a: Mat, svd: SvdFactor, tol: f64) fails { LinalgError } {
+    let k = svd.s.len()
+    let utu = mat_t_mul(svd.u, svd.u)?
+    let vtv = mat_t_mul(svd.v, svd.v)?
+    assert mat_max_abs(mat_sub(utu, mat_eye(k))?) < tol
+    assert mat_max_abs(mat_sub(vtv, mat_eye(k))?) < tol
+    let us = mat_mul(svd.u, mat_diag(svd.s.view_of()))?
+    let rec = mat_mul(us, mat_transpose(svd.v))?
+    assert mat_max_abs(mat_sub(rec, a)?) < tol * std.f64.max(1.0, mat_max_abs(a))
+}
+
+test "linalg_decomp: QR, SVD, and lstsq on overdetermined and underdetermined matrices" {
+    let a_over = mat_from_slice(5, 3, [
+        1.0, 0.0, 1.0,
+        1.0, 1.0, 0.0,
+        1.0, 2.0, 1.0,
+        1.0, 3.0, 4.0,
+        1.0, 4.0, 2.0,
+    ])?
+    let b_over: [f64; 5] = [2.1, 1.9, 4.2, 8.8, 7.1]
+    let qr = mat_qr(a_over)?
+    assert mat_max_abs(mat_sub(mat_t_mul(qr.q, qr.q)?, mat_eye(3))?) < 1.0e-13
+    assert mat_max_abs(mat_sub(mat_mul(qr.q, qr.r)?, a_over)?) < 1.0e-13
+
+    let x_qr = mat_qr_solve(a_over, b_over)?
+    let x_ls = mat_lstsq(a_over, b_over, -1.0)?
+    let want_over: [f64; 3] = [0.94, 0.94, 1.25]
+    for i in 0..3 {
+        assert (x_qr[i] - want_over[i]).abs() < 1.0e-12
+        assert (x_ls[i] - want_over[i]).abs() < 1.0e-12
+    }
+
+    let svd_o = mat_svd(a_over)?
+    assert_svd_ok(a_over, svd_o, 1.0e-13)?
+    let want_so: [f64; 3] = [7.201328776431196, 1.9155853721995193, 1.213011350136182]
+    for i in 0..3 { assert (svd_o.s[i] - want_so[i]).abs() < 1.0e-12 }
+
+    let a_under = mat_from_slice(2, 4, [
+        1.0, 2.0, 0.0, -1.0,
+        0.0, 1.0, 3.0, 2.0,
+    ])?
+    let svd_u = mat_svd(a_under)?
+    assert_svd_ok(a_under, svd_u, 1.0e-13)?
+    assert (svd_u.s[0] - 3.7416573867739413).abs() < 1.0e-12
+    assert (svd_u.s[1] - 2.449489742783178).abs() < 1.0e-12
+    let x_u = mat_lstsq(a_under, [3.0, 5.0], -1.0)?
+    let want_u: [f64; 4] = [0.5, 1.3571428571428574, 1.0714285714285714, 0.2142857142857141]
+    for i in 0..4 { assert (x_u[i] - want_u[i]).abs() < 1.0e-12 }
+}
+
+test "linalg_decomp: rank-deficient, zero, and ill-conditioned SVD, pinv, and lstsq" {
+    let a_rd = mat_from_slice(4, 3, [
+        1.0, 2.0, 5.0,
+        2.0, -1.0, 0.0,
+        3.0, 1.0, 5.0,
+        -1.0, 3.0, 5.0,
+    ])?
+    assert mat_rank(a_rd, -1.0)? == 2
+    let svd_rd = mat_svd(a_rd)?
+    assert_svd_ok(a_rd, svd_rd, 1.0e-12)?
+    assert (svd_rd.s[0] - 9.48683298050514).abs() < 1.0e-12
+    assert (svd_rd.s[1] - 3.872983346207417).abs() < 1.0e-12
+    assert svd_rd.s[2] < 1.0e-13
+
+    let x_rd = mat_lstsq(a_rd, [4.0, 1.0, 6.0, 2.0], -1.0)?
+    let want_rd: [f64; 3] = [0.8, -0.06666666666666667, 0.6666666666666667]
+    for i in 0..3 { assert (x_rd[i] - want_rd[i]).abs() < 1.0e-12 }
+
+    let p = mat_pinv(a_rd, -1.0)?
+    let apa = mat_mul(mat_mul(a_rd, p)?, a_rd)?
+    assert mat_max_abs(mat_sub(apa, a_rd)?) < 1.0e-12
+
+    // Zero matrix and extreme scaling.
+    let z = mat_zeros(3, 2)
+    assert mat_rank(z, -1.0)? == 0
+    assert_svd_ok(z, mat_svd(z)?, 1.0e-13)?
+    let tiny = mat_scale(a_rd, 1.0e-150)
+    let st = mat_svd(tiny)?
+    assert (st.s[0] * 1.0e150 - 9.48683298050514).abs() < 1.0e-11
+
+    // Hilbert 5x5 singular values.
+    let h = mat_zeros(5, 5)
+    for i in 0..5 {
+        for j in 0..5 { mat_set(mut h, i, j, 1.0 / (i + j + 1).to_f64()) }
+    }
+    let sh = mat_svd(h)?
+    let want_hs: [f64; 5] = [
+        1.567050691098231,
+        0.20853421861101346,
+        0.011407491623419804,
+        0.0003058980401511903,
+        3.2879287721711787e-6,
+    ]
+    for i in 0..5 { assert (sh.s[i] - want_hs[i]).abs() < 1.0e-12 }
+}
+

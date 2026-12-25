@@ -1,0 +1,196 @@
+/// Temporal capture shares the scene clock with the ordinary render, a seek,
+/// the preview and the still exporter. A packet is the requested exposure then
+/// at most twelve earlier ones, newest first. No recursive history, overlay or
+/// grading. Metal compares the packets before reusing any resident raw samples.
+namespace bloodshot
+
+/// Append one prior exposure. A change of topology or time base ends the
+/// sequence. Cuts, including a one-frame explicit reset, are hard boundaries.
+priv fn append_previous(mut shot: Scene3D, earlier: Scene3D) -> bool {
+    // A history packet carries transforms, not earlier vertex buffers.
+    if !(earlier.patch.state is .Idle) { return false }
+    let current = shot.temporal ?? return false
+    let old = earlier.temporal ?? return false
+    if shot.params.len() < CAM_WORDS || earlier.params.len() < CAM_WORDS { return false }
+    let prev_extra = shot.params[CAM_HISTORY_EXTRA]
+    if !std.f32.is_finite(prev_extra) || prev_extra < 0.0 || prev_extra >= CAM_MAX_HISTORY.to_f32() {
+        return false
+    }
+    let age = prev_extra.to_u64()+1
+    if age > CAM_MAX_HISTORY || age > current.history.to_u64() || old.frame+age != current.frame ||
+       earlier.params.len()*age != shot.params.len() || earlier.params[CAM_HISTORY_EXTRA] != 0.0 {
+        return false
+    }
+    shot.params[CAM_HISTORY_EXTRA] = age.to_f32()
+    let en = earlier.params.len()
+    if en > 0 {
+        let at = shot.params.len()
+        shot.params.reserve(en)
+        std.buf.copy_from_slice<f32>(mut shot.params.items, at, earlier.params.view_of(), 0, en)
+    }
+    old.history > 0u32
+}
+
+/// Lazily initialized scratch reused across temporal 3D exposures so `capture_plate` does not
+/// rebuild `Stage` (including 24 probe slots), the 512-node UI frame slab, and the output
+/// parameter buffer on every frame or shutter tap.
+pub struct HistoryScratch {
+    pub past: Option<Stage>
+    pub slab: Option<ui.engine.Frame<PreviewMsg>>
+    pub shot: Scene3D
+}
+
+pub fn HistoryScratch.new() -> HistoryScratch {
+    HistoryScratch { past: .None, slab: .None, shot: Scene3D {} }
+}
+
+priv fn history_same_spec(a: CanvasSpec, b: CanvasSpec) -> bool {
+    a.width_px == b.width_px && a.height_px == b.height_px && a.scale == b.scale
+        && a.fps == b.fps && a.shutter_samples == b.shutter_samples && a.shutter_deg == b.shutter_deg
+}
+
+/// Builds the temporal packet into `scratch.shot`. Returns `false` when no prior exposure is
+/// eligible (frame 0, history 0, or immediately after a cut), leaving `current.params` usable
+/// directly without copying or allocating scratch.
+priv fn history_window_into<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, stamp: u64, current: Scene3D, clock: Temporal3D,
+    mut scratch: HistoryScratch,
+) -> bool {
+    let max_steps = CAM_MAX_HISTORY
+    if clock.frame < max_steps { max_steps = clock.frame }
+    if clock.history.to_u64() < max_steps { max_steps = clock.history.to_u64() }
+    if max_steps == 0 { return false }
+    let now = frame_to_ns(clock.frame,spec.fps)
+    // Replay the corresponding phase of an outer shutter, not just the
+    // centre of each preceding frame. Explicit holds keep their own clock.
+    let half = frame_step_ns(spec.fps)/2
+    let lead = if now > stamp && now-stamp <= half { now-stamp } else { 0u64 }
+    let lag = if stamp > now && stamp-now <= half { stamp-now } else { 0u64 }
+    let start = ShotWindow.at(scene.cuts,now+lag-lead).first_ns
+    let first_centre = frame_to_ns(clock.frame-1,spec.fps)
+    if first_centre < start { return false }
+    let first_base = first_centre+lag
+    let first_t = if first_base > lead { first_base-lead } else { 0u64 }
+    if first_t < start { return false }
+
+    // Count eligible steps before the cut so params reserves only what this exposure can hold.
+    let steps: u64 = 1
+    while steps < max_steps {
+        let centre = frame_to_ns(clock.frame-1-steps,spec.fps)
+        if centre < start { break }
+        let base = centre+lag
+        let t_ns = if base > lead { base-lead } else { 0u64 }
+        if t_ns < start { break }
+        steps += 1
+    }
+
+    let need_init = match scratch.past {
+        .None => true
+        .Some(st) => !history_same_spec(st.output, spec)
+    }
+    if need_init {
+        scratch.past = .Some(Stage.for_spec(scene.tl.clone(), spec))
+        // Replay on the same point grid and time base as the exposed frame.
+        scratch.slab = .Some(ui.engine.Frame.new<PreviewMsg>(FRAME_SLAB_CAP, spec.logical_w(), spec.logical_h()))
+    }
+    let .Some(past) = std.mem.take(mut scratch.past) else { return false }
+    let .Some(slab) = std.mem.take(mut scratch.slab) else {
+        scratch.past = .Some(move past)
+        return false
+    }
+    past.tl = scene.tl.clone()
+    past.scene3d.capture_view = current.capture_view
+
+    let cn = current.params.len()
+    scratch.shot.params.clear()
+    scratch.shot.params.reserve(cn * (steps + 1))
+    if cn > 0 { std.buf.copy_from_slice<f32>(mut scratch.shot.params.items, 0, current.params.view_of(), 0, cn) }
+    scratch.shot.temporal = .Some(clock)
+
+    for i in 0..steps {
+        let frame = clock.frame-1-i
+        // A phase after a cut cannot resurrect a frame whose centre was
+        // still in the previous shot. Both the tick and tap must belong.
+        let centre = frame_to_ns(frame,spec.fps)
+        let base = centre+lag
+        let t_ns = if base > lead { base-lead } else { 0u64 }
+        past.begin_sample(t_ns,scene.cuts)
+        slab.v.begin()
+        slab.v.vw = spec.logical_w()
+        slab.v.vh = spec.logical_h()
+        slab.v.now_ns = t_ns
+        let sample = Sample { frame, t_ns, vw_pt: slab.v.vw, vh_pt: slab.v.vh }
+        Painter.draw(scene.rig,sample,mut past,mut slab.v)
+        if !append_previous(mut scratch.shot,past.scene3d) { break }
+    }
+    scratch.past = .Some(move past)
+    scratch.slab = .Some(move slab)
+    true
+}
+
+priv fn history_window<Rig: Painter>(scene: Scene<Rig>, spec: CanvasSpec, stamp: u64, current: Scene3D, clock: Temporal3D) -> Scene3D {
+    let scratch = HistoryScratch.new()
+    if !history_window_into(scene, spec, stamp, current, clock, mut scratch) {
+        return Scene3D { params: current.params.clone(), temporal: .Some(clock) }
+    }
+    move scratch.shot
+}
+
+priv fn capture_plate<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, t_ns: u64, current: Scene3D, exr: ExrPlateSample, mut history: HistoryScratch
+) needs { Host } fails { Error } {
+    if exr.handle != 0 && Host.canvas_exr_plate(exr.handle, exr.picture, exr.exposure_stops) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "EXR plate setup failed"))
+    }
+    current.patch.check()?
+    if current.params.len() == 0 { return }
+    let ok = if current.patch.state is .Ready {
+        Host.canvas_scene3d_sampled(
+            scene.geometry.vertices, scene.geometry.indices, scene.geometry.spans,
+            scene.geometry.maps, current.params, current.patch.mesh, current.patch.data
+        )
+    } else {
+        match current.temporal {
+            .None =>
+                Host.canvas_scene3d(
+                    scene.geometry.vertices, scene.geometry.indices, scene.geometry.spans, scene.geometry.maps,
+                    current.params
+                )
+            .Some(clock) => {
+                if history_window_into(scene,spec,t_ns,current,clock,mut history) {
+                    Host.canvas_scene3d(
+                        scene.geometry.vertices, scene.geometry.indices, scene.geometry.spans, scene.geometry.maps,
+                        history.shot.params
+                    )
+                } else {
+                    Host.canvas_scene3d(
+                        scene.geometry.vertices, scene.geometry.indices, scene.geometry.spans, scene.geometry.maps,
+                        current.params
+                    )
+                }
+            }
+        }
+    }
+    if ok == 0 { fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas,"Scene3D setup failed")) }
+    if pass_reveal_active(current.pass_reveal) {
+        let rv = pass_reveal_pack(current.pass_reveal)
+        if Host.canvas_pass_reveal(rv) == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas,"Scene3D pass reveal setup failed"))
+        }
+    }
+    if current.mat_exts.mediums.len() > 0 {
+        if Host.canvas_mediums(current.mat_exts.mediums) == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas,"Scene3D heterogeneous medium setup failed"))
+        }
+    }
+    if current.mat_exts.data.len() > 0 {
+        if Host.canvas_mat_ext(current.mat_exts.data, current.mat_exts.ext_of_draw) == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas,"Scene3D material mask setup failed"))
+        }
+    }
+    if current.spheres.spans.len() > 0 {
+        if Host.canvas_spheres(current.spheres.data, current.spheres.spans, current.spheres.materials) == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas,"Scene3D sphere cloud setup failed"))
+        }
+    }
+}

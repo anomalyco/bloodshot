@@ -1,0 +1,523 @@
+/// Perspective support fitting for sustained travel across the camera range.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// One observed contact span and its starting depth/scale estimate.
+@derive(Copy)
+pub struct PerfLocoSpan {
+    pub start: u64
+    pub stop: u64
+    pub side: u64
+    pub center: f64
+}
+
+/// Smooths actual velocity into a plant with a banded fourth/sixth-order penalty
+/// (matches `locomotion.swing_path`).
+priv fn perf_loco_swing_path(
+    raw: Mat,
+    target: Mat,
+    mask: [bool],
+    fps: f64,
+    duration: f64 = 0.20,
+) -> Mat fails { LinalgError } {
+    let n = mask.len()
+    if raw.rows != n || target.rows != n || raw.cols != target.cols {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    if n == 0 { return mat_clone(target) }
+    let h = band_spd_new(n, 3)
+    for i in 0..n { band_spd_add_lower(mut h, i, i, 1.0)? }
+    let t = duration * fps
+    let t4 = t * t * t * t
+    let tj = 0.72 * t
+    let t6 = tj * tj * tj * tj * tj * tj
+    perf_add_diff_gram(mut h, n, [1.0, -2.0, 1.0], t4)?
+    perf_add_diff_gram(mut h, n, [-1.0, 3.0, -3.0, 1.0], t6)?
+    let out = mat_clone(target)
+    let free: Vec<u64> = []
+    for i in 0..n { if !mask[i] { free.push(i) } }
+    let nf = free.len()
+    if nf > 0 {
+    let hf = band_spd_new(nf, 3)
+    let rhs = mat_zeros(nf, raw.cols)
+    for a in 0..nf {
+        let ia = free[a]
+        let b0 = if a > 3 { a - 3 } else { 0u64 }
+        for b in b0..=a {
+            let ib = free[b]
+            if ia - ib <= 3 {
+                let hv = band_spd_get(h, ia, ib)
+                if hv != 0.0 { band_spd_add_lower(mut hf, a, b, hv)? }
+            }
+        }
+        let jlo = if ia > 3 { ia - 3 } else { 0u64 }
+        let jhi = if ia + 4 < n { ia + 4 } else { n }
+        for c in 0..raw.cols {
+            let acc: f64 = 0.0
+            for j in jlo..jhi {
+                if mask[j] { acc += band_spd_get(h, ia, j) * out.data[j * raw.cols + c] }
+            }
+            rhs.data[a * raw.cols + c] = raw.data[ia * raw.cols + c] - acc
+        }
+    }
+    let delta = band_spd_solve_mat(hf, rhs)?
+    for a in 0..nf {
+        let ia = free[a]
+        for c in 0..raw.cols { out.data[ia * raw.cols + c] = delta.data[a * raw.cols + c] }
+    }
+    }
+    out
+}
+
+/// Moves all joints together in depth and returns the fitted support locations
+/// (matches `locomotion.stabilize`). Mutates `p` in place; the returned anchors are
+/// `frames x 2` (left/right ankle).
+priv fn perf_loco_stabilize(
+    mut p: Vec<PerfVec3>,
+    contact: [bool],
+    fps: f64,
+) -> Option<Vec<PerfVec3>> fails { LinalgError } {
+    if p.len() % PERF_RIG_JOINTS != 0 {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let n = p.len() / PERF_RIG_JOINTS
+    if contact.len() != n * 2 {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    if n == 0 { return .None }
+    let spans: Vec<PerfLocoSpan> = []
+    for s in 0..2 {
+        let joint = if s == 0 { 12u64 } else { 16u64 }
+        let side_mask: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n { side_mask.push(contact[f * 2 + s]) }
+        let runs = perf_runs(side_mask.view_of())
+        for k in 0..runs.len() {
+            let run = runs[k]
+            let vals: Vec<f64> = Vec.with_capacity(run.stop - run.start)
+            for f in run.start..run.stop { vals.push(p[f * PERF_RIG_JOINTS + joint].z) }
+            spans.push(PerfLocoSpan {
+                start: run.start,
+                stop: run.stop,
+                side: s,
+                center: perf_median(vals.view_of()),
+            })
+        }
+    }
+    let m = spans.len()
+    if m < 3 { return .None }
+    let cmin = spans[0].center
+    let cmax = spans[0].center
+    for k in 1..m {
+        if spans[k].center < cmin { cmin = spans[k].center }
+        if spans[k].center > cmax { cmax = spans[k].center }
+    }
+    if cmax - cmin < 1.2 { return .None }
+
+    let d = n + m
+    let start = vec_zeros(d)
+    let w = vec_zeros(d)
+    let h = mat_zeros(d, d)
+    for f in 0..n {
+        w[f] = 1.0
+        start[f] = p[f * PERF_RIG_JOINTS].z
+        h.data[f * d + f] = 1.0
+    }
+    let frames: Vec<u64> = []
+    let cols: Vec<u64> = []
+    for k in 0..m {
+        let sp = spans[k]
+        let len = (sp.stop - sp.start).to_f64()
+        w[n + k] = 0.40 * len
+        start[n + k] = sp.center
+        h.data[(n + k) * d + (n + k)] = w[n + k]
+        for f in sp.start..sp.stop {
+            frames.push(f)
+            cols.push(k)
+        }
+    }
+    let mrow = frames.len()
+    let s2 = 0.46 * fps
+    let w2 = s2 * s2 * s2 * s2
+    if n >= 3 {
+        let st: [f64; 3] = [1.0, -2.0, 1.0]
+        for r in 0..(n - 2) {
+            for a in 0..3 {
+                for b in 0..3 {
+                    h.data[(r + a) * d + (r + b)] += w2 * st[a] * st[b]
+                }
+            }
+        }
+    }
+    for r in 0..mrow {
+        let i = frames[r]
+        let j = n + cols[r]
+        h.data[i * d + i] += 0.18
+        h.data[i * d + j] -= 0.18
+        h.data[j * d + i] -= 0.18
+        h.data[j * d + j] += 0.18
+    }
+    let b = vec_zeros(d)
+    for i in 0..d { b[i] = w[i] * start[i] }
+    let z = mat_solve(h, b.view_of())?
+    for _ in 0..6 {
+        let delta = vec_zeros(mrow)
+        let active = false
+        for r in 0..mrow {
+            let dv = z[frames[r]] - z[n + cols[r]]
+            delta[r] = dv
+            if dv.abs() > 0.34 { active = true }
+        }
+        if !active { break }
+        let h2 = mat_clone(h)
+        let b2 = b.clone()
+        for r in 0..mrow {
+            let dv = delta[r]
+            if dv.abs() > 0.34 {
+                let i = frames[r]
+                let j = n + cols[r]
+                let sgn = if dv > 0.0 { 1.0 } else { -1.0 }
+                let val = 0.34 * sgn
+                h2.data[i * d + i] += 70.0
+                h2.data[i * d + j] -= 70.0
+                h2.data[j * d + i] -= 70.0
+                h2.data[j * d + j] += 70.0
+                b2[i] += 70.0 * val
+                b2[j] -= 70.0 * val
+            }
+        }
+        z = mat_solve(h2, b2.view_of())?
+    }
+    for f in 0..n {
+        let dz = z[f] - p[f * PERF_RIG_JOINTS].z
+        for j in 0..PERF_RIG_JOINTS {
+            let idx = f * PERF_RIG_JOINTS + j
+            let v = p[idx]
+            p[idx] = pv3(v.x, v.y, v.z + dz)
+        }
+    }
+    let target: Vec<PerfVec3> = Vec.with_capacity(n * 2)
+    for f in 0..n {
+        target.push(p[f * PERF_RIG_JOINTS + 12])
+        target.push(p[f * PERF_RIG_JOINTS + 16])
+    }
+    for k in 0..m {
+        let sp = spans[k]
+        let anchor = z[n + k]
+        for f in sp.start..sp.stop {
+            let idx = f * 2 + sp.side
+            let v = target[idx]
+            target[idx] = pv3(v.x, v.y, anchor)
+        }
+    }
+    .Some(target)
+}
+
+/// Shares a knee hinge across both links (matches `locomotion.hinge`).
+priv fn perf_loco_hinge(
+    mut p: Vec<PerfVec3>,
+    mut g: Vec<PerfMat3>,
+    hip: u64,
+    ray: [PerfVec3],
+    bend: [PerfVec3],
+) {
+    let frames = p.len() / PERF_RIG_JOINTS
+    for f in 0..frames {
+        let lateral = pv3_unit(pv3_cross(bend[f], ray[f]))
+        for jj in 0..2 {
+            let j = hip + jj
+            let base = f * PERF_RIG_JOINTS + j
+            let up = pv3_unit(pv3_sub(p[base], p[base + 1]))
+            g[base] = pm3_from_cols(lateral, up, pv3_cross(lateral, up))
+        }
+    }
+}
+
+/// Measures source proportions at the local scale of the observed stance
+/// (matches `locomotion.measure`). `target` is `frames x joints`; `uv` is `frames*J x 2`.
+priv fn perf_loco_measure(
+    cam: PerfCam,
+    uv: Mat,
+    target: Vec<PerfVec3>,
+    contacts: [bool],
+    fps: f64,
+    sole: f64,
+) -> Vec<PerfVec3> fails { PerfError, LinalgError } {
+    if contacts.len() % 2 != 0 || uv.cols != 2 {
+        fail PerfError { detail: "measure expects two contact columns and uv pairs" }
+    }
+    let n = contacts.len() / 2
+    if n == 0 { return target.clone() }
+    if target.len() % n != 0 || uv.rows != target.len() {
+        fail PerfError { detail: "measure target and ray rows must match frames x joints" }
+    }
+    let joints = target.len() / n
+    let (rays, in_range) = perf_cam_rays_masked(cam, uv)?
+    let valid: Vec<bool> = Vec.with_capacity(n * 2)
+    let depth = vec_zeros(n * 2)
+    let any_valid = false
+    for f in 0..n {
+        for s in 0..2 {
+            let joint = if s == 0 { 12u64 } else { 16u64 }
+            let idx = f * joints + joint
+            let rx = rays.data[idx * 2]
+            let ry = rays.data[idx * 2 + 1]
+            let slope = rx * cam.up.x + ry * cam.up.y - cam.up.z
+            let ok = contacts[f * 2 + s] && slope < -0.02
+            valid.push(ok)
+            depth[f * 2 + s] = (cam.height - sole) / std.f64.max(0.02, -slope)
+            if ok { any_valid = true }
+        }
+    }
+    if !any_valid { return target.clone() }
+    let t = vec_zeros(n)
+    let t_seen: Vec<f64> = Vec.with_capacity(n)
+    let range_seen: Vec<f64> = Vec.with_capacity(n)
+    for f in 0..n {
+        t[f] = f.to_f64()
+        let c0 = valid[f * 2]
+        let c1 = valid[f * 2 + 1]
+        if c0 || c1 {
+            let sum = (if c0 { depth[f * 2] } else { 0.0 })
+                + (if c1 { depth[f * 2 + 1] } else { 0.0 })
+            let cnt: u64 = (if c0 { 1u64 } else { 0u64 }) + (if c1 { 1u64 } else { 0u64 })
+            t_seen.push(f.to_f64())
+            range_seen.push(sum / std.f64.max(cnt.to_f64(), 1.0))
+        }
+    }
+    let raw = perf_interp(t.view_of(), t_seen.view_of(), range_seen.view_of())
+    let values = mat_zeros(n, 1)
+    for f in 0..n { values.data[f] = raw[f] }
+    let smoothed = perf_temporal_smooth(values, fps, 0.36)?
+    let out = target.clone()
+    for f in 0..n {
+        let distance = smoothed.data[f]
+        for j in 0..joints {
+            let idx = f * joints + j
+            if in_range[idx] {
+                let factor = distance - target[idx].z
+                out[idx] = pv3(
+                    rays.data[idx * 2] * factor,
+                    rays.data[idx * 2 + 1] * factor,
+                    target[idx].z,
+                )
+            } else {
+                out[idx] = target[idx]
+            }
+        }
+    }
+    out
+}
+
+/// Relative landmark flexion survives the changing apparent body scale
+/// (matches `locomotion.leg_bends`). Returns `frames x 2` angles and confidences.
+priv fn perf_loco_leg_bends(a: PerfLandmarks, fps: f64) -> (Mat, Mat) {
+    let n = a.frames
+    let angle = mat_zeros(n, 2)
+    let weight = mat_zeros(n, 2)
+    for f in 0..n {
+        for s in 0..2 {
+            let hip = 23 + s
+            let knee = 25 + s
+            let ankle = 27 + s
+            let upper = pv3_unit(pv3_sub(perf_lm_world(a, f, knee), perf_lm_world(a, f, hip)))
+            let lower = pv3_unit(pv3_sub(perf_lm_world(a, f, ankle), perf_lm_world(a, f, knee)))
+            let c = std.f64.clamp(pv3_dot(upper, lower), -1.0, 1.0)
+            let vis = std.f64.min(
+                perf_lm_get(a, f, hip, 5),
+                std.f64.min(perf_lm_get(a, f, knee, 5), perf_lm_get(a, f, ankle, 5)),
+            )
+            angle.data[f * 2 + s] = std.f64.acos(c)
+            weight.data[f * 2 + s] = std.f64.clamp((vis - 0.35) / 0.5, 0.0, 1.0)
+        }
+    }
+    let sigma = 0.085 * fps
+    let weighted = mat_zeros(n, 2)
+    for i in 0..(n * 2) { weighted.data[i] = angle.data[i] * weight.data[i] }
+    let confidence = perf_gaussian_cols(weight, sigma, PerfPadMode.Reflect)
+    let numerator = perf_gaussian_cols(weighted, sigma, PerfPadMode.Reflect)
+    let value = mat_zeros(n, 2)
+    for i in 0..(n * 2) {
+        value.data[i] = numerator.data[i] / std.f64.max(confidence.data[i], 0.01)
+    }
+    (value, confidence)
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn perf_loco_test_cam() -> PerfCam fails { PerfError } {
+    let cfg = PerfCamConfig {
+        size: [1280, 720],
+        focal_px: [900.0, 900.0],
+        principal_px: [640.0, 360.0],
+        height_m: 1.5,
+        up_cv: [0.0, -1.0, 0.0],
+    }
+    perf_cam_new(cfg, cfg.size)?
+}
+
+test "perf loco: changing range is not flight but a two-foot lift is" {
+    let cam = perf_loco_test_cam()?
+    let n: u64 = 130
+    let contact: Vec<bool> = Vec.with_capacity(n * 2)
+    for f in 0..n {
+        contact.push(f < 35 || f >= 95)
+        contact.push(f >= 45 && f < 85)
+    }
+    let t = vec_zeros(n)
+    for f in 0..n { t[f] = f.to_f64() }
+    let yy = perf_interp(
+        t.view_of(),
+        [0.0, 34.0, 45.0, 84.0, 95.0, 129.0],
+        [510.0, 510.0, 540.0, 540.0, 590.0, 590.0],
+    )
+    let feet = mat_zeros(n, 12)
+    for f in 0..n {
+        for p in 0..3 {
+            for s in 0..2 {
+                let base = f * 12 + p * 4 + s * 2
+                feet.data[base] = if s == 0 { 650.0 } else { 630.0 }
+                let yv = yy[f] - (if p == 0 { 10.0 } else if p == 1 { 3.0 } else { 0.0 })
+                feet.data[base + 1] = if f >= 88 && f < 93 { yv - 25.0 } else { yv }
+            }
+        }
+    }
+    let valid: Vec<bool> = Vec.with_capacity(n * 2)
+    for _ in 0..(n * 2) { valid.push(true) }
+    let air_opt = perf_loco_travel(feet, valid.view_of(), mut contact, PerfLocoTravelSpec { cam, fps: 50.0, sole: PERF_SOLE_M })?
+    let air = match air_opt {
+        .Some(a) => a,
+        .None => vec_zeros(n),
+    }
+    let max_low: f64 = 0.0
+    for f in 0..85 { if air[f] > max_low { max_low = air[f] } }
+    assert max_low < 0.01
+    assert air[90] > 0.10 && !contact[180] && !contact[181]
+}
+
+test "perf loco: solving depth across plants rejects range surges" {
+    let n: u64 = 180
+    let bind = perf_bind_all()
+    let z = vec_zeros(n)
+    let p: Vec<PerfVec3> = Vec.with_capacity(n * PERF_RIG_JOINTS)
+    for f in 0..n {
+        z[f] = -7.0 + 0.02 * f.to_f64()
+        let wobble = z[f] + 0.12 * std.f64.sin(f.to_f64() * 0.30)
+        for j in 0..PERF_RIG_JOINTS {
+            p.push(pv3(bind[j].x, bind[j].y, bind[j].z + wobble))
+        }
+    }
+    let contact: Vec<bool> = Vec.with_capacity(n * 2)
+    for _ in 0..(n * 2) { contact.push(false) }
+    for k in 0..6 {
+        let side = k % 2
+        for f in (30 * k)..(30 * k + 30) {
+            contact[f * 2 + side] = true
+            let idx = f * PERF_RIG_JOINTS + 12 + 4 * side
+            let v = p[idx]
+            p[idx] = pv3(v.x, v.y, z[30 * k + 15])
+        }
+    }
+    let anchors_opt = perf_loco_stabilize(mut p, contact.view_of(), 30.0)?
+    let empty: Vec<PerfVec3> = []
+    let anchors = match anchors_opt {
+        .Some(a) => a,
+        .None => empty,
+    }
+    for f in 1..n {
+        assert p[f * PERF_RIG_JOINTS].z > p[(f - 1) * PERF_RIG_JOINTS].z
+    }
+    let max_err: f64 = 0.0
+    for f in 0..n {
+        let e = (p[f * PERF_RIG_JOINTS].z - z[f]).abs()
+        if e > max_err { max_err = e }
+    }
+    assert max_err < 0.09
+    for k in 0..6 {
+        let side = k % 2
+        let lo = 30 * k
+        let z0 = anchors[lo * 2 + side].z
+        for f in lo..(lo + 30) {
+            assert (anchors[f * 2 + side].z - z0).abs() < 1.0e-12
+        }
+    }
+}
+
+test "perf loco: swing path keeps fixed rows, hinge builds orthonormal columns" {
+    let n: u64 = 20
+    let raw = mat_from_slice(n, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+        10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0])?
+    let target = mat_zeros(n, 1)
+    let mask: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n { mask.push(f >= 5 && f < 10) }
+    for f in 5..10 { target.data[f] = 100.0 }
+    let fitted = perf_loco_swing_path(raw, target, mask.view_of(), 30.0)?
+    for f in 5..10 { assert (fitted.data[f] - 100.0).abs() < 1.0e-12 }
+
+    let bind = perf_bind_all()
+    let p: Vec<PerfVec3> = Vec.with_capacity(n * PERF_RIG_JOINTS)
+    let g: Vec<PerfMat3> = Vec.with_capacity(n * PERF_RIG_JOINTS)
+    for _ in 0..n {
+        for j in 0..PERF_RIG_JOINTS { p.push(bind[j]) }
+        for _ in 0..PERF_RIG_JOINTS { g.push(pm3_eye()) }
+    }
+    let ray: Vec<PerfVec3> = Vec.with_capacity(n)
+    let bend: Vec<PerfVec3> = Vec.with_capacity(n)
+    for _ in 0..n {
+        ray.push(pv3(0.0, 0.0, 1.0))
+        bend.push(pv3(0.0, 1.0, 0.0))
+    }
+    perf_loco_hinge(mut p, mut g, 10, ray.view_of(), bend.view_of())
+    for f in 0..n {
+        let m = g[f * PERF_RIG_JOINTS + 10]
+        assert (pm3_det(m) - 1.0).abs() < 1.0e-12
+        let c0 = pm3_col(m, 0)
+        let c1 = pm3_col(m, 1)
+        assert pv3_dot(c0, c1).abs() < 1.0e-12
+        assert pv3_norm(pv3_sub(c0, pv3(1.0, 0.0, 0.0))) < 1.0e-12
+    }
+
+    let a = perf_landmarks_zeros(4, 33)
+    for f in 0..4 {
+        for s in 0..2 {
+            let hip = 23 + s
+            let knee = 25 + s
+            let ankle = 27 + s
+            let xoff = if s == 0 { -0.1 } else { 0.1 }
+            perf_lm_set(mut a, f, hip, 2, xoff)
+            perf_lm_set(mut a, f, hip, 3, 1.0)
+            perf_lm_set(mut a, f, knee, 2, xoff)
+            perf_lm_set(mut a, f, knee, 3, 0.5)
+            perf_lm_set(mut a, f, ankle, 2, xoff)
+            perf_lm_set(mut a, f, ankle, 4, 0.0)
+            perf_lm_set(mut a, f, hip, 5, 1.0)
+            perf_lm_set(mut a, f, knee, 5, 1.0)
+            perf_lm_set(mut a, f, ankle, 5, 1.0)
+        }
+    }
+    let (value, confidence) = perf_loco_leg_bends(a, 25.0)
+    for i in 0..8 {
+        assert value.data[i].abs() < 1.0e-9
+        assert (confidence.data[i] - 1.0).abs() < 1.0e-9
+    }
+}
+
+test "perf loco: measure without contacts keeps the target" {
+    let cam = perf_loco_test_cam()?
+    let n: u64 = 3
+    let joints: u64 = 18
+    let target: Vec<PerfVec3> = Vec.with_capacity(n * joints)
+    for f in 0..n {
+        for j in 0..joints {
+            target.push(pv3(j.to_f64() * 0.1, f.to_f64() * 0.01, -2.0))
+        }
+    }
+    let uv = mat_zeros(n * joints, 2)
+    let contacts: Vec<bool> = Vec.with_capacity(n * 2)
+    for _ in 0..(n * 2) { contacts.push(false) }
+    let out = perf_loco_measure(cam, uv, target, contacts.view_of(), 25.0, PERF_SOLE_M)?
+    assert out.len() == n * joints
+    for i in 0..out.len() {
+        assert out[i].x == target[i].x && out[i].y == target[i].y && out[i].z == target[i].z
+    }
+}

@@ -1,0 +1,382 @@
+/// Review modes (`seam`, `frames`, `changes`, `around`) and contact sheets for `tools.review`.
+namespace tools.review
+
+// ── Review modes and contact sheets ────────────────────────────────────────────────────────────
+
+priv fn is_portrait(path: str, proj: Option<Project>) -> bool needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    if proj is .Some(p) { return p.w < p.h }
+    let .Some(v) = stream(path, "V:0")? else { fail err("missing video: $path") }
+    let w = (j_i64(v, "width") ?? 0).to_u64(); let h = (j_i64(v, "height") ?? 0).to_u64()
+    if j_str(v, "display_aspect_ratio") is .Some(dar) && find_opt(dar, ":") is .Some(c) {
+        w = parse_u64_strict(sub(dar, 0, c), 9) ?? w; h = parse_u64_strict(sub(dar, c + 1, dar.len()), 9) ?? h
+    }
+    if v.get_view("side_data_list") is .Some(sd) {
+        let rot = false
+        for i in 0..j_arr_len(sd) { if (j_i64(sd.at(i) catch { NotFound => continue }, "rotation") ?? 0).abs() % 180 == 90 { rot = true } }
+        if rot { let t = w; w = h; h = t }
+    }
+    w < h
+}
+
+priv fn review_layout(paths: Vec<str>, projs: Vec<Project>, out: str, span: u64) -> (u64, u64)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    if stat_follow(out).is_some() {
+        for p in projs { for d in p.deps { if same_file(out, d) { fail err("output must differ from project media: ${p.path}") } } }
+    }
+    for path in paths { if is_portrait(path, find_proj(projs, path))? { return if span <= 24 { (432, 768) } else { (288, 512) } } }
+    (512, 288)
+}
+
+priv fn review_grid(count: u64, portrait: bool, paired: bool) -> (u64, u64, u64) {
+    let cols = if portrait { std.num.min(count, std.f64.ceil(std.f64.sqrt((if paired { count } else { 2 * count }).to_f64())).to_u64()) }
+        else if paired { std.num.min(11, count) } else { std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u64() }
+    (cols, (count + cols - 1) / cols, if portrait && paired { 16u64 } else { SHEET_GAP })
+}
+
+@derive(Copy) priv struct SheetSpec { count: u64, focus: Option<u64>, w: u64, h: u64, frame_only: bool }
+
+priv fn review_sheet(dest: str, work: str, wins: Vec<Window>, spec: SheetSpec)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let in_p = std.path.join(work, "sheet.raw")
+    if spec.count == 0 {
+        write_bytes(in_p, labels(["No changed frames"], spec.w, 80, 20, work))?
+        let a: Vec<str> = []; push_raw_in(mut a, spec.w, 80, "rgb24", in_p); push_png_out(mut a, dest)
+        return ffmpeg(a, work)?
+    }
+    let paired = wins.len() == 2
+    let portrait = spec.h > spec.w
+    let caps: Vec<str> = []
+    let max_len: u64 = 1
+    for i in 0..spec.count {
+        for r in 0..wins.len() {
+            let cap = match wins[r].frames[i] {
+                .None => if r == 0 { "Before" } else { "After" }
+                .Some(f) => {
+                    let t = "f${f.index}"
+                    if !spec.frame_only { t.push(" ${fmt_caption_4(f.time_s)}s") }
+                    if f.peak is .Some(pk) { t.push(" peak ${fmt_caption_4(pk)}") }
+                    if paired { t = (if r == 0 { "Before " } else { "After " }).concat(t) }
+                    if spec.focus is .Some(fc) && fc == i { "> $t <" } else { t }
+                }
+            }
+            let cl = std.text.char_count(cap); if cl > max_len { max_len = cl }; caps.push(cap)
+        }
+    }
+    let pts = if portrait { std.num.min<u64>(18, ((spec.w - 32).to_f64() / (0.61 * max_len.to_f64())).to_u64()) } else { 18u64 }
+    let bands = labels(caps, spec.w, SHEET_BAR, pts, work)
+    let sz = spec.w * spec.h * 3; let foot = spec.w * SHEET_BAR * 3
+    let tiles: Vec<u8> = Vec.with_capacity(spec.count * wins.len() * (sz + foot))
+    for i in 0..spec.count {
+        for r in 0..wins.len() {
+            tiles.push_bytes(wins[r].rgb[i * sz..(i + 1) * sz])
+            let off = (i * wins.len() + r) * foot; tiles.push_bytes(bands[off..off + foot])
+        }
+    }
+    write_bytes(in_p, tiles)?
+    let pair = if !paired { "" } else if portrait { "tile=2x1:padding=$SHEET_GAP," } else { "tile=1x2:padding=$SHEET_GAP," }
+    let (cols, rows, gap) = review_grid(spec.count, portrait, paired)
+    let a: Vec<str> = []; push_raw_in(mut a, spec.w, spec.h + SHEET_BAR, "rgb24", in_p)
+    push_all(mut a, ["-vf", "${pair}tile=${cols}x${rows}:nb_frames=${spec.count}:padding=$gap:margin=$SHEET_GAP"])
+    push_png_out(mut a, dest); ffmpeg(a, work)?
+}
+
+priv fn fmt_review_rows(rows: Vec<(str, Vec<Option<FrameRec>>)>, dirty: Vec<(u64, u64)>, sampled: Vec<u64>, is_changes: bool,
+    is_cmp: bool) -> str {
+    let s = ""
+    if is_changes {
+        if dirty.len() == 0 { s.push("No changed frames\n") } else {
+            s.push("dirty: [")
+            for i in 0..dirty.len() { if i > 0 { s.push(", ") }; s.push("[${dirty[i].0}, ${dirty[i].1}]") }
+            s.push("]\n")
+        }
+    }
+    for r in 0..rows.len() {
+        if is_cmp { s.push("${if r == 0 { "Before" } else { "After" }}: ${rows[r].0}\n") }
+        let fs = rows[r].1
+        for i in 0..fs.len() {
+            match fs[i] {
+                .None => s.push("f${sampled[i]}  past end of cut\n")
+                .Some(f) =>
+                    s.push("f${f.index}  ${std.text.fmt_f64_fixed(f.time_s, 6)}s${if f.peak is .Some(v) { "  peak=${std.text.fmt_f64_fixed(v, 6)}" } else { "" }}\n")
+            }
+        }
+    }
+    s
+}
+
+priv fn j_seam_chan(psnr: Option<f64>, mae: f64, mx: u64, ch: Changed) -> std.json.Value fails { Fail } {
+    let o = std.json.object()
+    o.push("psnr_db", jof(psnr)?)
+    o.push("mae", jf(mae)?)
+    o.push("max_delta", ju(mx))
+    o.push("identical", jb(psnr.is_none()))
+    jpush_changed(mut o, "", ch)?; o.finish()
+}
+
+priv fn run_seam(p: Project, out: str, dest: str, work: str) -> (str, std.json.Value)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    if p.frames < 2 { fail err("--seam requires at least two project frames") }
+    let (w, h) = review_layout([p.path.clone()], [p.clone()], out, 0)?
+    let indices: Vec<u64> = if p.frames > 2 { [p.frames - 2, p.frames - 1, 0, 1] } else { [1, 0] }
+    let sampled: Vec<u64> = []; for idx in indices { if !sampled.contains(idx) { sampled.push(idx) } }
+    let dir = make_temp_dir(work, "seam")?; defer { std.sys.Fs.remove_tree(dir) ?? () }
+    preview_bgra(p, sampled, dir, PreviewBgraSpec { max_edge: std.num.max(w, h), transparent: true, crop: .None })?
+    if p.frames == 3 {
+        let dst = std.path.join(dir, "3.bgra")
+        std.sys.Fs.symlink("0.bgra", dst) catch {
+            std.sys.IoError { .. } => { let _ = std.sys.Fs.copy_file(std.path.join(dir, "0.bgra"), dst)? }
+        }
+    }
+    let panel = fit(w, h)
+    let graph =
+        "[0:v]format=gbrap,split[view][seq];[view]premultiply=inplace=1,$panel,format=rgba[fg];nullsrc=s=${w}x${h},format=gray,geq=lum='44+12*mod(floor(X/16)+floor(Y/16),2)'[bg];[bg][fg]overlay=format=rgb:shortest=1:alpha=premultiplied,format=rgb24[pictures];[seq]tblend=all_mode=difference,split[stats][small];[stats]extractplanes=r+g+b+a[dr][dg][db][da];${delta_planes(true)}[small]lutrgb=r=val*4:g=val*4:b=val*4:a=val*4,split[color][mask];[color]format=gbrp,$panel,format=rgb24[rgb];[mask]alphaextract,$panel,format=rgb24[a];[rgb][a]vstack[proof]"
+    ffmpeg(["-f", "image2", "-c:v", "rawvideo", "-pixel_format", "bgra", "-video_size", "${p.w}x${p.h}", "-i", "%d.bgra",
+        "-filter_complex", graph, "-map", "[pictures]", "-f", "rawvideo", "pics", "-map", "[proof]", "-fps_mode", "passthrough",
+        "-f", "rawvideo", "proof", "-map", "[raw]", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "deltas"], dir)?
+    let pics = std.sys.Fs.read(std.path.join(dir, "pics"))?; let proof = std.sys.Fs.read(std.path.join(dir, "proof"))?
+    let deltas = std.sys.Fs.read(std.path.join(dir, "deltas"))?
+    let px = p.w * p.h; let tile = w * h * 3; let cnt = indices.len() - 1
+    if pics.len() != (cnt + 1) * tile || proof.len() != 2 * cnt * tile || deltas.len() != cnt * 5 * px {
+        fail err("incomplete seam comparison")
+    }
+    let reg = Rect { x: 0, y: 0, w: p.w, h: p.h }
+    let caps: Vec<str> = []; let jtrs: Vec<std.json.Value> = []
+    let txt = "${p.w}x${p.h} at ${p.rate} fps  straight RGB and alpha (8-bit codes, 0-255)\n"
+    for i in 0..cnt {
+        let base = i * 5 * px
+        let (rp, rm, rmx, _) = error_stats(deltas, base, 3 * px, 1); let (rc, _) = changed_pixels(deltas, base + 3 * px, 1, reg, 0)
+        let (ap, am, amx, _) = error_stats(deltas, base + 4 * px, px, 1); let (ac, _) = changed_pixels(deltas, base + 4 * px, 1, reg, 0)
+        let s = indices[i]; let e = indices[i + 1]
+        let kind = if e == 0 { "seam" } else if s == 0 { "after" } else { "before" }
+        let name = if cnt == 1 { "Seam only" } else if kind == "seam" { "Seam" } else if kind == "after" { "After" } else { "Before" }
+        let score = match rp { .Some(v) => "PSNR ${std.text.fmt_f64_fixed(v, 3)} dB", .None => "identical" }
+        push_all(mut caps, ["$name  f$s", "-> f$e", "4x RGB diff   $score", "4x alpha diff   ${fmt_g(ac.pct, 4)}% changed"])
+        let pad = " ".repeat(std.u64.saturating_sub(6, kind.len()))
+        txt.push("${kind}$pad f$s -> f$e  RGB $score, MAE ${fmt_g(rm, 4)}, ${fmt_g(rc.pct, 4)}% changed  alpha MAE ${fmt_g(am, 4)}, ${fmt_g(ac.pct, 4)}% changed\n")
+        let to = std.json.object()
+        to.push("kind", js(kind))
+        to.push("from", ju(s))
+        to.push("to", ju(e))
+        to.push("rgb", j_seam_chan(rp, rm, rmx, rc)?); to.push("alpha", j_seam_chan(ap, am, amx, ac)?); jtrs.push(to.finish())
+    }
+    if cnt == 1 { txt.push("No independent neighboring step in a two-frame project.\n") }
+    let bands = labels(caps, w, SHEET_BAR, 18, work); let foot = w * SHEET_BAR * 3
+    let tiles: Vec<u8> = Vec.with_capacity(cnt * 4 * (tile + foot))
+    for i in 0..cnt {
+        for j in 0u64..4 {
+            if j == 0 { tiles.push_bytes(pics[i * tile..(i + 1) * tile]) }
+            else if j == 1 { tiles.push_bytes(pics[(i + 1) * tile..(i + 2) * tile]) }
+            else if j == 2 { tiles.push_bytes(proof[2 * i * tile..(2 * i + 1) * tile]) }
+            else { tiles.push_bytes(proof[(2 * i + 1) * tile..(2 * i + 2) * tile]) }
+            let off = (4 * i + j) * foot; tiles.push_bytes(bands[off..off + foot])
+        }
+    }
+    let tp = std.path.join(work, "seam_tiles.raw"); write_bytes(tp, tiles)?
+    let fa: Vec<str> = []; push_raw_in(mut fa, w, h + SHEET_BAR, "rgb24", tp)
+    push_all(mut fa, ["-vf", "tile=4x$cnt:padding=4:margin=4"]); push_png_out(mut fa, dest); ffmpeg(fa, work)?
+    let rate = rat_parse(p.rate)?; let jfs: Vec<std.json.Value> = []
+    for idx in sampled {
+        jfs.push(jframe(FrameRec { index: idx, time_s: r_f64(r_div(r_u64(idx), rate)?), end_s: r_f64(r_div(r_u64(idx + 1), rate)?),
+            peak: .None, tile: .None })?)
+    }
+    let o = std.json.object()
+    o.push("input", js(std.sys.Fs.resolve(p.path)?)); o.push("revision", js(p.rev)); o.push("total_frames", ju(p.frames))
+    o.push("size", jarr([ju(p.w), ju(p.h)])); o.push("rate", js(p.rate)); o.push("frames", jarr(jfs))
+    o.push("bit_depth", ju(8)); o.push("full_scale", ju(255)); o.push("delta_units", js("code values"))
+    o.push("alpha_mode", js("straight")); o.push("include_transparent_rgb", jb(true)); o.push("transitions", jarr(jtrs))
+    (txt, o.finish())
+}
+
+priv struct OutSpec { out: str, dest: str, work: str }
+priv struct AroundSpec { pos: Pos, align_marker: bool, span: u64, step_opt: Option<u64> }
+
+priv fn run_frames(paths: Vec<str>, projs: Vec<Project>, samples: Vec<u64>, crop: Option<Rect>, os: OutSpec) -> (str, std.json.Value)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let cnt = samples.len(); let paired = paths.len() == 2
+    let (w, h) = review_layout(paths, projs, os.out, cnt / 2)?
+    let mx: u64 = 0; for s in samples { if s > mx { mx = s } }
+    for path in paths {
+        let .Some(p) = find_proj(projs, path) else { continue }
+        for s in samples { if s >= p.frames { fail err("$path: f$s outside project range [0,${p.frames})") } }
+        if crop is .Some(c) && (c.w == 0 || c.h == 0 || c.x + c.w > p.w || c.y + c.h > p.h) {
+            fail err("--crop must be nonempty and inside ${p.w}x${p.h} pixels: $path")
+        }
+    }
+    if crop is .Some(c) {
+        let cap = (if paired { "Before " } else { "" }).concat("f$mx"); w = std.num.max(c.w, 32 + 11 * cap.len()); h = c.h
+    }
+    let portrait = h > w; let (cols, rows, gap) = review_grid(cnt, portrait, paired)
+    let (px, py) = if portrait { (w + SHEET_GAP, 0u64) } else { (0u64, h + SHEET_BAR + SHEET_GAP) }
+    let dx = w + gap + (if paired { px } else { 0 }); let dy = h + SHEET_BAR + gap + (if paired { py } else { 0 })
+    let sw = cols * dx + 2 * SHEET_GAP - gap; let sh = rows * dy + 2 * SHEET_GAP - gap
+    if !supported_png_size(sw, sh) { fail err("sheet too large (${sw}x${sh}); use fewer frames or a smaller --crop") }
+    let tw = if crop is .Some(c) { c.w } else { w }
+    let wins: Vec<Window> = []; let res_rows: Vec<(str, Vec<Option<FrameRec>>)> = []; let jrows: Vec<std.json.Value> = []
+    for side in 0..paths.len() {
+        let .Some(p) = find_proj(projs, paths[side]) else { fail err("missing project") }
+        let rate = rat_parse(p.rate)?; let fs: Vec<Option<FrameRec>> = []
+        for i in 0..cnt {
+            let idx = samples[i]
+            let tile = Rect {
+                x: SHEET_GAP + (i % cols) * dx + side * px + (w - tw) / 2, y: SHEET_GAP + (i / cols) * dy + side * py, w: tw, h
+            }
+            fs.push(.Some(FrameRec { index: idx, time_s: r_f64(r_div(r_u64(idx), rate)?),
+                end_s: r_f64(r_div(r_u64(idx + 1), rate)?), peak: .None, tile: .Some(tile) }))
+        }
+        let pics = if side == 1 && paths[1] == paths[0] { wins[0].rgb.clone() } else { sparse_pictures(p, samples, SparseSpec { w, h, crop }, os.work)? }
+        let resolved = std.sys.Fs.resolve(p.path)?
+        wins.push(Window { rgb: pics, frames: fs.clone() }); res_rows.push((resolved.clone(), fs.clone()))
+        let ro = std.json.object()
+        ro.push("input", js(resolved)); ro.push("revision", js(p.rev)); ro.push("total_frames", ju(p.frames))
+        ro.push("size", jarr([ju(p.w), ju(p.h)])); ro.push("rate", js(p.rate)); ro.push("frames", jframes(fs)?)
+        jrows.push(ro.finish())
+    }
+    review_sheet(os.dest, os.work, wins, SheetSpec { count: cnt, focus: .None, w, h, frame_only: true })?
+    let o = std.json.object(); jmerge(mut o, jrows[0])
+    let jsamp: Vec<std.json.Value> = []; for s in samples { jsamp.push(ju(s)) }
+    o.push("sampled", jarr(jsamp))
+    o.push("crop", match crop { .Some(c) => jarr([ju(c.x), ju(c.y), ju(c.w), ju(c.h)]), .None => .Null })
+    o.push("sheet_size", jarr([ju(sw), ju(sh)]))
+    if paired { o.push("compare", jrows[1].clone()) }
+    (fmt_review_rows(res_rows, [], [], false, paired), o.finish())
+}
+
+priv fn run_changes(paths: Vec<str>, projs: Vec<Project>, out: str, dest: str, work: str) -> (str, std.json.Value)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let (w, h) = review_layout(paths, projs, out, 0)?
+    let dinfo = project_cli("diff", paths[0], [paths[1].clone()])?
+    let .Some(pa) = find_proj(projs, paths[0]) else { fail err("missing project") }
+    let .Some(pb) = find_proj(projs, paths[1]) else { fail err("missing project") }
+    if (j_str(dinfo, "base") ?? "") != pa.rev || (j_str(dinfo, "revision") ?? "") != pb.rev {
+        fail err("project changed during review; retry with the current revisions")
+    }
+    let dirty: Vec<(u64, u64)> = []; let jdirty: Vec<std.json.Value> = []
+    if dinfo.get_view("changes") is .Some(ch) && ch.get_view("dirty") is .Some(ds) {
+        for i in 0..j_arr_len(ds) {
+            let pair = ds.at(i) catch { NotFound => continue }
+            let a = j_at_i64(pair, 0).to_u64(); let b = j_at_i64(pair, 1).to_u64()
+            dirty.push((a, b)); jdirty.push(jarr([ju(a), ju(b)]))
+        }
+    }
+    let samples = change_samples(dirty)
+    let wins: Vec<Window> = []; let rows: Vec<(str, Vec<Option<FrameRec>>)> = []; let jrows: Vec<std.json.Value> = []
+    for p in [pa, pb] {
+        let win = project_samples(p, samples, work, SampleSpec { metal: samples.len() > 0 && samples[0] < p.frames && uses_metal(p), w, h, win: .None })?
+        let res = std.sys.Fs.resolve(p.path)?
+        rows.push((res.clone(), win.frames.clone()))
+        let ro = std.json.object()
+        ro.push("input", js(res))
+        ro.push("total_frames", ju(p.frames))
+        ro.push("frames", jframes(win.frames)?)
+        jrows.push(ro.finish()); wins.push(win)
+    }
+    review_sheet(dest, work, wins, SheetSpec { count: samples.len(), focus: .None, w, h, frame_only: false })?
+    let jsamp: Vec<std.json.Value> = []; for s in samples { jsamp.push(ju(s)) }
+    let o = std.json.object(); o.push("dirty", jarr(jdirty)); o.push("sampled", jarr(jsamp))
+    jmerge(mut o, jrows[0]); o.push("compare", jrows[1].clone())
+    (fmt_review_rows(rows, dirty, samples, true, true), o.finish())
+}
+
+priv fn run_around(paths: Vec<str>, projs: Vec<Project>, a: AroundSpec, os: OutSpec) -> (str, std.json.Value)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let step = a.step_opt ?? 1
+    let unique: Vec<str> = []; for p in paths { if !unique.contains(p) { unique.push(p.clone()) } }
+    let (w, h) = review_layout(unique, projs, os.out, a.span / step)?
+    let centers: Vec<u64> = Vec.filled(unique.len(), 0); let grids: Vec<Option<Cfr>> = []
+    for _ in 0..unique.len() { grids.push(.None) }
+    match a.pos {
+        .Marker { name } => {
+            if projs.len() == 0 { fail err("--around @marker requires a project") }
+            let key = sub(name, 1, name.len())
+            for i in 0..unique.len() {
+                let src: Option<Project> = if a.align_marker { find_proj(projs, unique[i]) } else { .Some(projs[0].clone()) }
+                let .Some(sp) = src else { fail err("--around @marker requires a project") }
+                let .Some(mv) = j_i64(sp.markers, key) else { fail err("${sp.path}: unknown marker $name") }
+                centers[i] = mv.to_u64()
+            }
+        }
+        .Time { raw } => {
+            let secs = rat_parse_time(raw)?; let half = rat(bi(1), bi(2))?
+            for i in 0..unique.len() {
+                if find_proj(projs, unique[i]) is .Some(p) {
+                    centers[i] = r_to_i64(r_add(r_mul(secs, rat_parse(p.rate)?), half), -1)?.to_u64()
+                }
+                else {
+                    let .Some(g) = cfr_grid(unique[i], .None)? else {
+                        fail err("${unique[i]}: seconds require a verified CFR movie; use --around fN for VFR")
+                    }
+                    let rate = r_div(r_int(1), r_mul(r_int(g.step), g.tick))?
+                    let c = r_to_i64(r_add(r_mul(secs, rate), half), -1)?.to_u64()
+                    if c >= g.count { fail err("${unique[i]}: f$c is beyond the last frame (f${g.count - 1})") }
+                    centers[i] = c; grids[i] = .Some(g)
+                }
+            }
+        }
+        .Frame { n } => { for i in 0..unique.len() { centers[i] = n } }
+    }
+    let lead = a.span; let tail = a.span
+    for i in 0..unique.len() {
+        if centers[i] < lead { lead = centers[i] }
+        if find_proj(projs, unique[i]) is .Some(p) {
+            if centers[i] >= p.frames { fail err("${unique[i]}: f${centers[i]} outside project range [0,${p.frames})") }
+            tail = std.num.min(tail, p.frames - centers[i] - 1)
+        }
+    }
+    let off = lead % step; let length = lead + 1 + tail
+    // Movies first so a movie's EOF clips length before rendering a project window.
+    let order: Vec<u64> = []
+    for is_p in [false, true] { for i in 0..unique.len() { if find_proj(projs, unique[i]).is_some() == is_p { order.push(i) } } }
+    let wmap: Vec<Window> = []; for _ in 0..unique.len() { wmap.push(Window { rgb: [], frames: [] }) }
+    for idx in order {
+        let up = unique[idx]
+        let center = centers[idx]
+        let first = center - lead
+        let stop = first + length
+        if find_proj(projs, up) is .Some(p) {
+            if step > 1 {
+                let idxs: Vec<u64> = []
+                let k = first + off
+                while k < stop { idxs.push(k); k += step }
+                wmap[idx] = project_samples(p, idxs, os.work, SampleSpec { metal: uses_metal(p), w, h, win: .Some((first, stop)) })?
+            } else {
+                let d = make_temp_dir(os.work, "pw")?; defer { std.sys.Fs.remove_tree(d) ?? () }
+                let pw = project_window(p, d, WindowSpec { first, stop, w, h, audio: true })?
+                length = std.num.min(length, pw.frames.len()); wmap[idx] = pw
+            }
+        } else {
+            let d = make_temp_dir(os.work, "mw")?; defer { std.sys.Fs.remove_tree(d) ?? () }
+            let sel: Option<(u64, u64)> = if step > 1 { .Some(((center - first) % step, step)) } else { .None }
+            let (rgb, ts) = thumbnails(up, d, ThumbSpec { first, stop, w, h, sel }, grids[idx].clone())?
+            let last = first + ts.len() - 2
+            if last < center { fail err("f$center is beyond the last frame (f$last)") }
+            let all_f = frame_records(first, ts, audio_peaks(up, ts, false, d)?)
+            length = std.num.min(length, all_f.len())
+            let kept: Vec<Option<FrameRec>> = []
+            let k = off
+            while k < all_f.len() { kept.push(all_f[k].clone()); k += step }
+            wmap[idx] = Window { rgb, frames: kept }
+        }
+    }
+    let count = range_count(off, length, step)
+    let ordered_wins: Vec<Window> = []; let rows: Vec<(str, Vec<Option<FrameRec>>)> = []
+    for p in paths {
+        let ui: u64 = 0; while unique[ui] != p { ui += 1 }
+        ordered_wins.push(wmap[ui].clone())
+        let slice_f: Vec<Option<FrameRec>> = []; for k in 0..count { slice_f.push(wmap[ui].frames[k].clone()) }
+        rows.push((std.sys.Fs.resolve(p)?, slice_f))
+    }
+    review_sheet(os.dest, os.work, ordered_wins, SheetSpec { count, focus: .Some(lead / step), w, h, frame_only: false })?
+    let o = std.json.object()
+    o.push("around", ju(centers[0])); o.push("span", ju(a.span)); o.push("frames", jframes(rows[0].1)?)
+    if a.step_opt.is_some() { o.push("step", ju(step)) }
+    if a.pos is .Marker { name } { o.push("marker", js(name)) }
+    if paths.len() == 2 {
+        let ui: u64 = if unique.len() == 2 { 1 } else { 0 }
+        o.push("input", js(rows[0].0))
+        let co = std.json.object(); co.push("input", js(rows[1].0)); co.push("frames", jframes(rows[1].1)?)
+        if a.align_marker || a.pos is .Time { co.push("around", ju(centers[ui])) }
+        o.push("compare", co.finish())
+        if a.align_marker { o.push("align_marker", jb(true)) }
+    }
+    (fmt_review_rows(rows, [], [], false, paths.len() == 2), o.finish())
+}

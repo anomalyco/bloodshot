@@ -1,0 +1,157 @@
+/// Equirectangular radiance. Rotation is in radians about Y. U=.5 looks along
+/// +Z, V=0 is the zenith. RGBE bytes use their own interpretation on upload;
+/// image() maps and sky maps share the immutable bank, never an sRGB decode.
+namespace bloodshot
+
+@derive(Copy)
+pub struct Environment3D {
+    pub image: Map3D = Map3D {}
+    /// MetalRT: sample the decoded dome with longitude wrap and latitude
+    /// clamp. Set `Trace3D.hdri` or call `Scene3D.set_environment` after begin.
+    /// Keep cell sampling for HDR emitters represented by individual texels.
+    pub linear_filter: bool = false
+    pub studio: bool = false
+    /// Blue vault and warm horizon. Pair with a directional disk along
+    /// (1, -0.62, 0.67) at rotation 0. Daylight takes precedence over studio.
+    pub daylight: bool = false
+    pub strength: f32 = 1.0
+    pub rotation: f32 = 0.0
+    /// Fraction of next-event proposals when finite sources are also present.
+    pub probability: f32 = 0.30
+}
+
+// Metal camera-header wire values and word offsets for the environment dome.
+priv const ENV_SOURCE_DAYLIGHT: f32 = -2.0
+priv const ENV_SOURCE_STUDIO: f32 = -1.0
+priv const ENV_SOURCE_LINEAR_FILTER_OFFSET: f32 = 0.5
+priv const ENV_TARGET_OS_MACOS: u8 = 1u8
+priv const CAM_ENV_SOURCE: u64 = 36
+priv const CAM_ENV_STRENGTH: u64 = 37
+priv const CAM_ENV_ROTATION: u64 = 38
+priv const CAM_ENV_PROBABILITY: u64 = 39
+
+/// A half-integer marks a filtered image in the Metal camera header. Every
+/// allowed index and its half step are exactly representable in float32.
+pub fn Environment3D.camera_source(e: Environment3D) -> f32 {
+    if e.daylight { return ENV_SOURCE_DAYLIGHT }
+    if e.studio { return ENV_SOURCE_STUDIO }
+    let id = e.image.index.to_f32()
+    let filtered = id > 0.0 && e.linear_filter && std.os.target_os() == ENV_TARGET_OS_MACOS
+    if filtered { id + ENV_SOURCE_LINEAR_FILTER_OFFSET } else { id }
+}
+
+/// Change the dome on an open exposure, including a moving camera. The
+/// four words travel with the camera, so frame reuse sees a sampler change.
+pub fn Scene3D.set_environment(mut s: Scene3D, dome: Environment3D) {
+    if s.params.len() < CAM_WORDS { return }
+    s.params[CAM_ENV_SOURCE] = dome.camera_source()
+    s.params[CAM_ENV_STRENGTH] = dome.strength
+    s.params[CAM_ENV_ROTATION] = dome.rotation
+    s.params[CAM_ENV_PROBABILITY] = dome.probability
+}
+
+priv fn hdr_line(data: [u8], mut at: u64) -> str fails { Error } {
+    let start = at
+    while at < data.len && data[at] != 10u8 { at += 1 }
+    if at == data.len { fail err(ErrorKind.Io,"HDR: truncated header") }
+    let line = std.text.from_utf8_lossy(data[start..at])
+    at += 1
+    line.trim().clone()
+}
+
+priv fn hdr_scan(data: [u8], mut at: u64, mut row: Vec<u32>, w: u64) fails { Error } {
+    if data.len-at < 4 { fail err(ErrorKind.Io,"HDR: missing scanline") }
+    if w < 8 || w > 32767 || data[at] != 2u8 || data[at+1] != 2u8 || data[at+2] >= 128u8 {
+        // Uncompressed/old-style RGBE, including the little-endian repeat marker.
+        let x = 0u64
+        let scale = 1u64
+        while x < w {
+            if data.len-at < 4 { fail err(ErrorKind.Io,"HDR: short flat row") }
+            let v = std.bytes.load_u32_le(data,at)
+            at += 4
+            if (v & 0x00ffffffu32) == 0x00010101u32 {
+                let n = (v >> 24).to_u64()*scale
+                if x == 0 || scale > w || n > w-x { fail err(ErrorKind.Io,"HDR: bad old RLE packet") }
+                let last = row[x-1]
+                for i in 0..n { row[x+i] = last }
+                x += n
+                scale *= 256
+            } else {
+                row[x] = v
+                x += 1
+                scale = 1
+            }
+        }
+        return
+    }
+    if data[at+2].to_u64()*256+data[at+3].to_u64() != w { fail err(ErrorKind.Io,"HDR: width mismatch") }
+    at += 4
+    for c in 0..4 {
+        let x = 0u64
+        while x < w {
+            if at >= data.len { fail err(ErrorKind.Io,"HDR: missing channel packet") }
+            let k = data[at].to_u64()
+            at += 1
+            let n = if k > 128 { k-128 } else { k }
+            let used = if k > 128 { 1u64 } else { n }
+            if n == 0 || n > w-x || used > data.len-at { fail err(ErrorKind.Io,"HDR: invalid channel packet") }
+            for j in 0..n {
+                let v = data[at+j%used].to_u32()
+                let old = if c == 0 { 0u32 } else { row[x+j] }
+                row[x+j] = old | (v << (8*c).to_u32())
+            }
+            at += used
+            x += n
+        }
+    }
+}
+
+/// Load a Radiance .hdr from file bytes. Accept either sign of Y and X in
+/// Y-major order. A malformed stream leaves the bank untouched.
+pub fn Geometry3D.hdr(mut g: Geometry3D, data: [u8]) -> Map3D fails { Error } {
+    let at = 0u64
+    let magic = hdr_line(data,mut at)?
+    if magic != "#?RADIANCE" && magic != "#?RGBE" { fail err(ErrorKind.Io,"HDR: bad signature") }
+    let rgb = false
+    while true {
+        let line = hdr_line(data,mut at)?
+        if line.len == 0 { break }
+        if line == "FORMAT=32-bit_rle_rgbe" { rgb = true }
+    }
+    let dims = std.text.split_whitespace(hdr_line(data,mut at)?)
+    if !rgb || dims.len() != 4 || (dims[0] != "-Y" && dims[0] != "+Y") || (dims[2] != "+X" && dims[2] != "-X") {
+        fail err(ErrorKind.Io,"HDR: expected Y-major 32-bit RGBE")
+    }
+    let h = std.num.parse_u64(dims[1]) ?? fail err(ErrorKind.Io,"HDR: invalid height")
+    let w = std.num.parse_u64(dims[3]) ?? fail err(ErrorKind.Io,"HDR: invalid width")
+    if w == 0 || h == 0 || w > MAP_MAX_DIM.to_u64() || h > MAP_MAX_DIM.to_u64() || w*h > MAP_MAX_WIDE_TEXELS {
+        fail err(ErrorKind.Io,"HDR: oversized environment")
+    }
+    let words: Vec<u32> = []
+    let row: Vec<u32> = []
+    for x in 0..w { row.push(0u32) }
+    for i in 0..(w*h) { words.push(0u32) }
+    for y in 0..h {
+        hdr_scan(data,mut at,mut row,w)?
+        let offset = w*(if dims[0] == "-Y" { y } else { h-1-y })
+        for x in 0..w {
+            let u = if dims[2] == "+X" { x } else { w-1-x }
+            words[offset+u] = row[x]
+        }
+    }
+    let id = begin_map_record(mut g,w.to_u32(),h.to_u32())?
+    g.maps.append_move(move words)
+    id
+}
+
+test "bloodshot.3d: Radiance literal and run packets reverse correctly; bad runs are atomic" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 -X 8\n")
+    b.push_bytes([2u8,2u8,0u8,8u8,8u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,136u8,16u8,136u8,0u8,136u8,130u8])
+    let g = Geometry3D {}
+    let sky = g.hdr(b.view_of())?
+    assert sky.index == 1u32 && g.maps[2] == 0x82001008u32 && g.maps[9] == 0x82001001u32
+    b.set(b.len()-2,137u8)
+    let bad = try { let _ = g.hdr(b.view_of())?; false } catch { Error { .. } => true }
+    assert bad && g.maps.len() == 10
+}

@@ -1,0 +1,470 @@
+/// Conservative contact inference and fixed-length foot planting for direct takes. Uses observed
+/// ankle, heel and toe positions, never a
+/// prescribed stride; detection lives in `src/performance/ground_detect.blood` and solver helpers
+/// live in `src/performance/ground_solve.blood` and `src/performance/ground_leg.blood`.
+///
+/// Functions and constants are `priv` (visible across `namespace bloodshot`) to stay within
+/// `unwired_cap`.
+namespace bloodshot
+
+/// Rig joint index for the left knee (holds the thigh rest offset in `offsets`).
+priv const PERF_GROUND_JOINT_LEFT_LEG: u64 = 11
+/// Support-patch slot layout per side (`hand, knee, toe, heel`).
+priv const PERF_GROUND_PATCH_PARTS: u64 = 4
+priv const PERF_GROUND_PATCH_TOE_PART: u64 = 2
+priv const PERF_GROUND_PATCH_HEEL_PART: u64 = 3
+/// Percentile of planted ankle heights used to place the uncalibrated floor plane.
+priv const PERF_GROUND_SHIFT_PCT: f64 = 15.0
+/// Minimum effective lift (m) assigned to frames covered by a toe or heel patch.
+priv const PERF_GROUND_PATCH_LIFT_M: f64 = 0.16
+/// Travelling-support foot tilt clamp bounds (metres, radians, damping, smoothing seconds).
+priv const PERF_GROUND_TRAVEL_LOW_M: f64 = 0.30
+priv const PERF_GROUND_TRAVEL_LOW_SPAN_M: f64 = 0.10
+priv const PERF_GROUND_TRAVEL_PITCH_MIN: f64 = -0.28
+priv const PERF_GROUND_TRAVEL_PITCH_MAX: f64 = 0.64
+priv const PERF_GROUND_TRAVEL_ROLL_DAMP: f64 = 0.75
+priv const PERF_GROUND_TRAVEL_ANGLE_SMOOTH_S: f64 = 0.085
+/// Maximum forefoot-rock follow weight that keeps a prior patch hold active.
+priv const PERF_GROUND_TUCKED_HOLD_MAX: f64 = 0.2
+/// Takeoff/landing taper duration (seconds) for image-derived flight clearance on release.
+priv const PERF_GROUND_RELEASE_TAPER_S: f64 = 0.12
+/// Decimal rounding scales for serialized `PerfGroundReport` fields.
+priv const PERF_GROUND_ROUND_SCORE: f64 = 1.0e4
+priv const PERF_GROUND_ROUND_CLEAR: f64 = 1.0e6
+priv const PERF_GROUND_ROUND_PITCH: f64 = 1.0e3
+
+/// Output of `perf_ground_detect`: `contact` and `score` are frame-major `[frames * 2]`, and
+/// `air` has length `frames`.
+pub struct PerfGroundDetect {
+    pub contact: Vec<bool>
+    pub score: Vec<f64>
+    pub air: Vec<f64>
+}
+
+/// Confidence-weighted heel-to-toe axes and relative ankle elevations, both frame-major
+/// `[frames * 2]` (matches `ground.sole_directions`).
+pub struct PerfGroundDirections {
+    pub axes: Vec<PerfVec3>
+    pub elevation: Vec<f64>
+}
+
+/// Per-side half-open frame intervals `[start, stop)`.
+pub struct PerfGroundIntervals {
+    pub left: Vec<PerfRun>
+    pub right: Vec<PerfRun>
+}
+
+/// Support report returned by `perf_ground_plant` (matches the `data` dict of `ground.plant`).
+/// `scores`, `sole_clearance_m`, and `sole_pitch_deg` are frame-major `[frames * 2]`.
+pub struct PerfGroundReport {
+    pub intervals: PerfGroundIntervals
+    pub scores: Vec<f64>
+    pub supported_frames: u64
+    pub sole_clearance_m: Vec<f64>
+    pub sole_pitch_deg: Vec<f64>
+    pub depth_travel_m: f64
+    pub min_clearance_m: f64
+    pub mode: str
+    pub toe_pads: Option<PerfGroundIntervals>
+}
+
+/// Solver configuration and optional priors for `perf_ground_plant`.
+/// Leave `offsets` as `.None` (or empty) to use the default `PERF_OFFSETS`.
+priv struct PerfGroundPlantSpec {
+    fps: f64
+    camera: Option<PerfCam> = .None
+    steady: bool = false
+    anatomical: bool = false
+    tucked: Option<PerfForeObservations> = .None
+    release: Option<Vec<f64>> = .None
+    flexion: Option<PerfGroundFlexion> = .None
+    offsets: Option<Vec<PerfVec3>> = .None
+}
+
+/// Applies support anchors and solves each knee on its original bend plane
+/// (matches `ground.plant`). Mutates `p`, `g`, `contact`, and `patches` in place (matching
+/// `forefoot.rock` clearing overridden toe/heel patches and contacts). Pass
+/// `perf_sup_masks_new(n)` when no patches are active.
+priv fn perf_ground_plant(
+    mut p: Vec<PerfVec3>,
+    mut g: Vec<PerfMat3>,
+    mut contact: Vec<bool>,
+    mut patches: PerfSupMasks,
+    score: [f64],
+    air: [f64],
+    directions: PerfGroundDirections,
+    spec: PerfGroundPlantSpec,
+) -> (f64, PerfGroundReport) fails { PerfError, LinalgError } {
+    let fps = spec.fps
+    let camera = spec.camera
+    let steady = spec.steady
+    let anatomical = spec.anatomical
+    if p.len() % PERF_RIG_JOINTS != 0 || g.len() != p.len() {
+        fail PerfError { detail: "pose and rotation buffers must be frames x 22" }
+    }
+    let n = p.len() / PERF_RIG_JOINTS
+    if contact.len() != n * 2 || score.len() != n * 2 || air.len() != n
+        || directions.axes.len() != n * 2 || directions.elevation.len() != n * 2 {
+        fail PerfError { detail: "ground inputs must match frame count" }
+    }
+    let offs: Vec<PerfVec3> = if spec.offsets is .Some(raw_offs) {
+        if raw_offs.len() == 0 {
+            perf_offsets_all()
+        } else if raw_offs.len() < PERF_RIG_JOINTS {
+            fail PerfError { detail: "offsets must hold 22 rig joints" }
+        } else {
+            raw_offs.clone()
+        }
+    } else {
+        perf_offsets_all()
+    }
+
+    let has_cam = !camera.is_none()
+    let shift: f64 = 0.0
+    if camera is .Some(cam) {
+        for k in 0..p.len() {
+            let v = pm3_mul_vec(cam.level, p[k])
+            p[k] = pv3(v.x, v.y + cam.height, v.z)
+            g[k] = pm3_mul(cam.level, g[k])
+        }
+    } else {
+        let planted_y: Vec<f64> = []
+        for f in 0..n {
+            for s in 0..2u64 {
+                if contact[f * 2 + s] {
+                    planted_y.push(p[f * PERF_RIG_JOINTS + PERF_GROUND_FEET[s].ankle].y)
+                }
+            }
+        }
+        if planted_y.len() == 0 {
+            fail PerfError { detail: "no reliable planted interval; use an ungrounded capture" }
+        }
+        shift = perf_percentile(planted_y.view_of(), PERF_GROUND_SHIFT_PCT) - PERF_SOLE_M
+        for v in mut p { v = pv3(v.x, v.y - shift, v.z) }
+        let dz = perf_ground_depth(p.view_of(), contact.view_of(), fps)?
+        for f in 0..n {
+            let base = f * PERF_RIG_JOINTS
+            let d = dz[f]
+            for j in 0..PERF_RIG_JOINTS {
+                let v = p[base + j]
+                p[base + j] = pv3(v.x, v.y, v.z + d)
+            }
+        }
+    }
+
+    let anchors_opt: Option<Vec<PerfVec3>> = if has_cam && anatomical {
+        perf_loco_stabilize(mut p, contact.view_of(), fps)?
+    } else {
+        .None
+    }
+    let travel = !anchors_opt.is_none()
+    let original = p.clone()
+    let feet: Vec<PerfVec3> = Vec.with_capacity(n * 2)
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        feet.push(p[base + PERF_GROUND_FEET[0].ankle])
+        feet.push(p[base + PERF_GROUND_FEET[1].ankle])
+    }
+    let held = contact.clone()
+
+    // Relative ankle height identifies a single raised foot. The common clearance covers jumps
+    // where neither ankle is higher than the other.
+    let lift = vec_zeros(n * 2)
+    for f in 0..n {
+        for s in 0..2u64 {
+            let rel = feet[f * 2 + s].y - feet[f * 2 + (1 - s)].y
+            let hi = std.f64.max(rel, directions.elevation[f * 2 + s])
+            lift[f * 2 + s] = std.f64.max(hi, air[f])
+        }
+    }
+
+    let has_patches = perf_ground_has_patches(patches)
+    if has_patches && patches.frames != n {
+        fail PerfError { detail: "patch masks must match frame count" }
+    }
+
+    for i in 0..2u64 {
+        let j = PERF_GROUND_FEET[i].ankle
+        if has_patches {
+            for part in PERF_GROUND_PATCH_TOE_PART..PERF_GROUND_PATCH_PARTS {
+                let slot = i * PERF_GROUND_PATCH_PARTS + part
+                if !patches.present[slot] { continue }
+                for f in 0..n {
+                    if patches.data[slot * n + f] {
+                        lift[f * 2 + i] = std.f64.max(lift[f * 2 + i], PERF_GROUND_PATCH_LIFT_M)
+                    }
+                }
+            }
+        }
+        let raw_j: Vec<PerfMat3> = Vec.with_capacity(n)
+        let shin_j: Vec<PerfMat3> = Vec.with_capacity(n)
+        let axes_i: Vec<PerfVec3> = Vec.with_capacity(n)
+        let lift_i = vec_zeros(n)
+        for f in 0..n {
+            let base = f * PERF_RIG_JOINTS
+            raw_j.push(g[base + j].clone())
+            shin_j.push(g[base + j - 1].clone())
+            axes_i.push(directions.axes[f * 2 + i])
+            lift_i[f] = lift[f * 2 + i]
+        }
+        let contact_i = perf_ground_side_mask(contact.view_of(), n, i)
+        let angles = perf_ground_foot_angles(
+            raw_j.view_of(), shin_j.view_of(), axes_i.view_of(),
+            lift_i.view_of(), contact_i.view_of(), fps,
+        )
+        if travel {
+            // Low resolution heel/toe detections can imply a pointed foot at push-off. Bound tilt
+            // only for a travelling support sequence.
+            for f in 0..n {
+                let low = std.f64.clamp(
+                    (PERF_GROUND_TRAVEL_LOW_M - lift_i[f]) / PERF_GROUND_TRAVEL_LOW_SPAN_M, 0.0, 1.0,
+                )
+                let a1 = angles.data[f * 3 + 1]
+                let clamped = std.f64.clamp(a1, PERF_GROUND_TRAVEL_PITCH_MIN, PERF_GROUND_TRAVEL_PITCH_MAX)
+                angles.data[f * 3 + 1] = a1 + low * (clamped - a1)
+                angles.data[f * 3 + 2] *= 1.0 - PERF_GROUND_TRAVEL_ROLL_DAMP * low
+            }
+        }
+        let foot_raw = perf_sup_feet_track(feet.view_of(), i)
+        let target = mat_clone(foot_raw)
+        let fixed = mat_zeros(n, 3)
+        let runs = perf_runs(contact_i.view_of())
+        for r in 0..runs.len() {
+            let lo = runs[r].start
+            let hi = runs[r].stop
+            let mx = perf_sup_median_col(foot_raw, lo, hi, 0)
+            let mz = perf_sup_median_col(foot_raw, lo, hi, 2)
+            let myaw = perf_sup_median_col(angles, lo, hi, 0)
+            for f in lo..hi {
+                target.data[f * 3] = mx
+                target.data[f * 3 + 1] = PERF_SOLE_M
+                target.data[f * 3 + 2] = if anchors_opt is .Some(anc) { anc[f * 2 + i].z } else { mz }
+                fixed.data[f * 3] = myaw
+            }
+        }
+        let foot_fit = if travel {
+            perf_loco_swing_path(foot_raw, target, contact_i.view_of(), fps)?
+        } else {
+            perf_temporal_constrain(foot_raw, target, contact_i.view_of(), fps)?
+        }
+        // Fit continuous angles rather than averaging matrices across a turn.
+        let fitted = if travel {
+            perf_loco_swing_path(angles, fixed, contact_i.view_of(), fps, PERF_GROUND_TRAVEL_ANGLE_SMOOTH_S)?
+        } else {
+            perf_temporal_constrain(angles, fixed, contact_i.view_of(), fps)?
+        }
+        let rot_j: Vec<PerfMat3> = Vec.with_capacity(n)
+        for f in 0..n {
+            let e: [f64; 3] = [fitted.data[f * 3], fitted.data[f * 3 + 1], fitted.data[f * 3 + 2]]
+            let rot = pm3_from_euler("YXZ", e, false)?
+            let base = f * PERF_RIG_JOINTS
+            g[base + j] = rot.clone()
+            g[base + j + 1] = rot.clone()
+            rot_j.push(rot)
+        }
+        if has_patches {
+            let toe_slot = i * PERF_GROUND_PATCH_PARTS + PERF_GROUND_PATCH_TOE_PART
+            let heel_slot = i * PERF_GROUND_PATCH_PARTS + PERF_GROUND_PATCH_HEEL_PART
+            let toe = if patches.present[toe_slot] {
+                perf_sup_mask_get(patches, toe_slot)
+            } else {
+                perf_id_bool_zeros(n)
+            }
+            let heel = if patches.present[heel_slot] {
+                perf_sup_mask_get(patches, heel_slot)
+            } else {
+                perf_id_bool_zeros(n)
+            }
+            foot_fit = perf_sup_roll(
+                foot_fit, rot_j.view_of(), heel.view_of(), toe.view_of(), contact_i.view_of(), fps,
+            )?
+            for f in 0..n {
+                if heel[f] || toe[f] { held[f * 2 + i] = true }
+            }
+        }
+        for f in 0..n { feet[f * 2 + i] = perf_sup_row(foot_fit, f) }
+    }
+
+    let has_tucked = !spec.tucked.is_none()
+    let has_release = !spec.release.is_none()
+    let follow = mat_zeros(n, 2)
+    let pads = perf_id_bool_zeros(n * 2)
+    if spec.tucked is .Some(obs) {
+        follow = perf_fore_rock(p.view_of(), mut g, mut feet, mut contact, mut patches, obs, fps)?
+        for k in 0u64..(n * 2) {
+            pads[k] = obs.mask[k]
+            held[k] = contact[k] || pads[k] || (held[k] && follow.data[k] <= PERF_GROUND_TUCKED_HOLD_MAX)
+        }
+    }
+    if spec.release is .Some(rel) {
+        if rel.len() != n * 2 {
+            fail PerfError { detail: "release pitch must be frames x 2" }
+        }
+        perf_rapid_roll(mut feet, mut g, n, contact.view_of(), rel.view_of(), fps)?
+        for k in 0u64..(n * 2) {
+            let on = rel[k] > 0.0
+            pads[k] = on
+            if on { held[k] = true }
+        }
+    }
+
+    let poles = if has_patches {
+        perf_sup_kneel(mut p, feet.view_of(), patches, fps, offs.view_of())?
+    } else {
+        PerfSupPoles { left: .None, right: .None }
+    }
+    let has_poles = !poles.left.is_none() || !poles.right.is_none()
+
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        p[base + PERF_GROUND_FEET[0].ankle] = feet[f * 2]
+        p[base + PERF_GROUND_FEET[1].ankle] = feet[f * 2 + 1]
+    }
+
+    let clearance = if has_release {
+        perf_ground_articulated_floor(p.view_of(), g.view_of())
+    } else {
+        perf_ground_floor_height(p.view_of(), g.view_of())
+    }
+    let air_eff = vec_from_slice(air)
+    if has_release {
+        // Taper the image-derived flight floor into takeoff and landing.
+        let free_any: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n { free_any.push(!(held[f * 2] || held[f * 2 + 1])) }
+        let dist = perf_edt_1d(free_any.view_of())
+        let denom = PERF_GROUND_RELEASE_TAPER_S * fps
+        for f in 0..n { air_eff[f] *= std.f64.min(1.0, dist[f] / denom) }
+    }
+
+    let floor = vec_zeros(n * 2)
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        for s in 0..2u64 {
+            let idx = f * 2 + s
+            floor[idx] = p[base + PERF_GROUND_FEET[s].ankle].y - clearance[idx] + air_eff[f]
+        }
+    }
+    if has_tucked {
+        for f in 0..n {
+            let base = f * PERF_RIG_JOINTS
+            for s in 0..2u64 {
+                let j = PERF_GROUND_FEET[s].ankle
+                let idx = f * 2 + s
+                let pad_h = PERF_FORE_PAD - pm3_mul_vec(g[base + j], perf_offset(j + 1)).y
+                floor[idx] += follow.data[idx] * (pad_h - floor[idx])
+                if pads[idx] { floor[idx] = feet[idx].y }
+            }
+        }
+    }
+    if has_patches {
+        // Lock the vertical component at the lowest sole corner as well; otherwise the height
+        // solve can lift a pivot away from the floor.
+        for f in 0..n {
+            let base = f * PERF_RIG_JOINTS
+            for s in 0..2u64 {
+                let idx = f * 2 + s
+                if held[idx] && !contact[idx] {
+                    let j = PERF_GROUND_FEET[s].ankle
+                    let cur = p[base + j]
+                    p[base + j] = pv3(cur.x, floor[idx], cur.z)
+                }
+            }
+        }
+    }
+
+    let a_len = pv3_norm(offs[PERF_GROUND_JOINT_LEFT_LEG])
+    let b_len = pv3_norm(offs[PERF_GROUND_FEET[0].ankle])
+    let hspec = PerfGroundHeightsSpec { a: a_len, b: b_len, fps, steady }
+    let dy = if travel {
+        perf_ground_heights(mut p, original.view_of(), held.view_of(), floor.view_of(), hspec, spec.flexion)?
+    } else {
+        perf_ground_heights(mut p, original.view_of(), held.view_of(), floor.view_of(), hspec, .None)?
+    }
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        let d = dy[f]
+        for ui in 0..PERF_SUP_UPPER.len() {
+            let j = PERF_SUP_UPPER[ui]
+            let cur = p[base + j]
+            p[base + j] = pv3(cur.x, cur.y + d, cur.z)
+        }
+    }
+
+    for i in 0..2u64 {
+        let lspec = PerfGroundLegSpec {
+            side: i, a_len, b_len, fps, anatomical, travel, has_tucked, has_poles,
+        }
+        perf_ground_solve_leg(mut p, mut g, original.view_of(), follow, poles, lspec)?
+    }
+
+    if has_patches {
+        perf_sup_palms(mut p, mut g, patches, fps, offs.view_of())?
+    }
+
+    clearance = if has_release {
+        perf_ground_articulated_floor(p.view_of(), g.view_of())
+    } else {
+        perf_ground_floor_height(p.view_of(), g.view_of())
+    }
+    if has_tucked {
+        // The rigid boot envelope no longer describes a flexed toe.
+        for f in 0..n {
+            let base = f * PERF_RIG_JOINTS
+            for s in 0..2u64 {
+                let idx = f * 2 + s
+                let toe = PERF_GROUND_FEET[s].ankle + 1
+                clearance[idx] += follow.data[idx] * (p[base + toe].y - PERF_FORE_PAD - clearance[idx])
+            }
+        }
+    }
+
+    let left_c = perf_ground_side_mask(contact.view_of(), n, 0)
+    let right_c = perf_ground_side_mask(contact.view_of(), n, 1)
+    let intervals = PerfGroundIntervals {
+        left: perf_runs(left_c.view_of()),
+        right: perf_runs(right_c.view_of()),
+    }
+    let scores_out = vec_zeros(n * 2)
+    let clear_out = vec_zeros(n * 2)
+    let pitch_out = vec_zeros(n * 2)
+    let rad_to_deg = 180.0 / std.f64.PI
+    let min_clear = if n == 0 { 0.0 } else { std.f64.INFINITY }
+    let z_min = std.f64.INFINITY
+    let z_max = -std.f64.INFINITY
+    let supported: u64 = 0
+    for f in 0..n {
+        let base = f * PERF_RIG_JOINTS
+        if contact[f * 2] || contact[f * 2 + 1] { supported += 1 }
+        let pz = p[base].z
+        if pz < z_min { z_min = pz }
+        if pz > z_max { z_max = pz }
+        for s in 0..2u64 {
+            let idx = f * 2 + s
+            scores_out[idx] = perf_ground_round(score[idx], PERF_GROUND_ROUND_SCORE)
+            let cl = clearance[idx]
+            if cl < min_clear { min_clear = cl }
+            clear_out[idx] = perf_ground_round(cl, PERF_GROUND_ROUND_CLEAR)
+            let sp = std.f64.asin(std.f64.clamp(-g[base + PERF_GROUND_FEET[s].ankle].m[5], -1.0, 1.0))
+            pitch_out[idx] = perf_ground_round(sp * rad_to_deg, PERF_GROUND_ROUND_PITCH)
+        }
+    }
+    let toe_pads: Option<PerfGroundIntervals> = if has_tucked || has_release {
+        let pl = perf_ground_side_mask(pads.view_of(), n, 0)
+        let pr = perf_ground_side_mask(pads.view_of(), n, 1)
+        .Some(PerfGroundIntervals { left: perf_runs(pl.view_of()), right: perf_runs(pr.view_of()) })
+    } else {
+        .None
+    }
+    let report = PerfGroundReport {
+        intervals: move intervals,
+        scores: move scores_out,
+        supported_frames: supported,
+        sole_clearance_m: move clear_out,
+        sole_pitch_deg: move pitch_out,
+        depth_travel_m: if n == 0 { 0.0 } else { z_max - z_min },
+        min_clearance_m: min_clear,
+        mode: if has_cam { "calibrated" } else { "support_relative" },
+        toe_pads: move toe_pads,
+    }
+    (shift, report)
+}

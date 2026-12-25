@@ -1,0 +1,485 @@
+/// Pure-Blood CPU micro-displacement for `Mesh3D`.
+///
+/// Kept in a sibling file to keep `src/gpu/mesh3d.blood` within its line-count budget.
+/// Subdivides triangles adaptively using crack-free edge-split (1-to-2/3/4) midpoint
+/// refinement with edge-keyed vertex sharing, displaces vertices along smoothed unit
+/// normals via bilinear tiled UV lookup (matching `image_uv`'s top-left origin flip),
+/// averages displacement across coincident quantized 3D positions so UV seams stay
+/// watertight, and recomputes area-weighted smooth vertex normals.
+namespace bloodshot
+
+priv const DISPLACE_POS_SCALE_MAX: f64 = 1.0e15
+
+/// Parameters controlling `Mesh3D.displace_height`.
+@derive(Copy)
+pub struct DisplaceSpec {
+    /// Peak-to-peak displacement amplitude in physical metres (`0` disables displacement).
+    pub scale_m: f32 = 0.0
+    /// Length of one local mesh scene unit in metres (must be finite and `> 0`).
+    pub unit_scale_m: f32 = 1.0
+    /// Normalized height value that produces zero displacement (default `0.5`).
+    pub midlevel: f32 = 0.5
+    /// Target maximum world-space edge length in metres (`<= 0` skips subdivision).
+    pub max_edge_m: f32 = 0.0
+    /// Maximum adaptive subdivision passes (default `4`).
+    pub max_subdiv: u32 = 4u32
+    /// Hard upper bound on output triangle count to prevent runaway allocation.
+    pub max_tris: u64 = 1_000_000
+    /// Position quantization grid in scene units for seam-safe displacement and normal
+    /// averaging across UV seams (`<= 0` disables seam welding).
+    pub seam_eps: f32 = 1.0e-5
+}
+
+priv fn disp_finite_v3(p: V3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+priv fn disp_mix64(z0: u64) -> u64 {
+    let z = z0.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn disp_pos_key(p: V3, inv_eps: f64) -> u64 {
+    let qx = std.f64.floor(p.x.to_f64() * inv_eps + 0.5).to_i64().to_u64()
+    let qy = std.f64.floor(p.y.to_f64() * inv_eps + 0.5).to_i64().to_u64()
+    let qz = std.f64.floor(p.z.to_f64() * inv_eps + 0.5).to_i64().to_u64()
+    disp_mix64(qx ^ disp_mix64(qy ^ disp_mix64(qz)))
+}
+
+priv fn disp_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+priv fn disp_sample_bilinear(height: [f32], w: u64, h: u64, uv: UV3D) -> f32 {
+    if w == 1 && h == 1 { return height[0] }
+    let s = uv.u - std.f32.floor(uv.u)
+    // Match `image_uv` (OBJ bottom-left UV -> top-left image row origin).
+    let vt = 1.0f32 - uv.v
+    let t = vt - std.f32.floor(vt)
+    let fx = s * w.to_f32() - 0.5f32
+    let fy = t * h.to_f32() - 0.5f32
+    let x0f = std.f32.floor(fx)
+    let y0f = std.f32.floor(fy)
+    let tx = fx - x0f
+    let ty = fy - y0f
+    // s, t in [0, 1] (1.0 possible for tiny negative UVs) and w, h <= MAP_MAX_DIM << 2^24,
+    // so x0i in {-1, 0..w-1} and y0i in {-1, 0..h-1}.
+    let x0i = x0f.to_i64()
+    let y0i = y0f.to_i64()
+    let x0 = if x0i < 0i64 { w - 1 } else { x0i.to_u64() }
+    let x1 = if x0 + 1 == w { 0 } else { x0 + 1 }
+    let y0r = if y0i < 0i64 { h - 1 } else { y0i.to_u64() }
+    let y1r = if y0r + 1 == h { 0 } else { y0r + 1 }
+    let y0 = y0r * w
+    let y1 = y1r * w
+    let c00 = height[y0 + x0]
+    let c10 = height[y0 + x1]
+    let c01 = height[y1 + x0]
+    let c11 = height[y1 + x1]
+    let c0 = c00 + (c10 - c00) * tx
+    let c1 = c01 + (c11 - c01) * tx
+    c0 + (c1 - c0) * ty
+}
+
+priv fn disp_unit_or(v: V3, fallback: V3) -> V3 {
+    let d = v.length()
+    if d > 1.0e-12f32 && std.f32.is_finite(d) { v.mul(1.0f32 / d) } else { fallback }
+}
+
+priv fn disp_emit_tri(mut idx: Vec<u32>, a: u32, b: u32, c: u32) {
+    idx.push(a); idx.push(b); idx.push(c)
+}
+
+priv fn disp_midpoint(mut out: Mesh3D, mut mids: Map<u64, u32>, a: u32, b: u32) -> u32 {
+    let key = disp_edge_key(a, b)
+    if mids.get_cloned(key) is .Some(id) { return id }
+    let ia = a.to_u64()
+    let ib = b.to_u64()
+    let p = out.positions[ia].add(out.positions[ib]).mul(0.5f32)
+    let n = disp_unit_or(out.normals[ia].add(out.normals[ib]), out.normals[ia])
+    let ua = out.uvs[ia]
+    let ub = out.uvs[ib]
+    let id = out.positions.len().to_u32()
+    out.vertex(p, n, 0.5f32 * (ua.u + ub.u), 0.5f32 * (ua.v + ub.v))
+    mids.insert(key, id)
+    id
+}
+
+/// Returns a displaced copy of `mesh` driven by a row-major linear normalized height
+/// buffer `height` (`width * height_px` texels in `[0, 1]`, top-left origin).
+///
+/// Guards empty meshes (returns `Mesh3D {}`), `scale_m == 0` (returns an unmodified clone),
+/// invalid dimensions or `unit_scale_m <= 0`, mismatched index/attribute lengths, and any
+/// non-finite input values.
+pub fn Mesh3D.displace_height(mesh: Mesh3D, height: [f32], width: u64, height_px: u64,
+                          spec: DisplaceSpec) -> Mesh3D fails { Error } {
+    if !std.f32.is_finite(spec.scale_m + spec.unit_scale_m + spec.midlevel + spec.max_edge_m + spec.seam_eps) {
+        fail err(ErrorKind.Verify, "displace3d: non-finite DisplaceSpec parameter")
+    }
+    if spec.unit_scale_m <= 0.0f32 {
+        fail err(ErrorKind.Verify, "displace3d: unit_scale_m must be > 0")
+    }
+    let nv = mesh.positions.len()
+    let ni = mesh.indices.len()
+    if mesh.normals.len() != nv || mesh.uvs.len() != nv || ni % 3 != 0 {
+        fail err(ErrorKind.Verify, "displace3d: mismatched mesh attribute or index lengths")
+    }
+    if nv == 0 || ni == 0 { return Mesh3D {} }
+    for i in 0..nv {
+        let uv = mesh.uvs[i]
+        if !disp_finite_v3(mesh.positions[i]) || !disp_finite_v3(mesh.normals[i]) ||
+           !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) {
+            fail err(ErrorKind.Verify, "displace3d: non-finite mesh vertex attribute")
+        }
+    }
+    for i in 0..ni {
+        if mesh.indices[i].to_u64() >= nv {
+            fail err(ErrorKind.Verify, "displace3d: vertex index out of bounds")
+        }
+    }
+    if spec.scale_m == 0.0f32 {
+        return Mesh3D {
+            positions: mesh.positions.clone()
+            normals: mesh.normals.clone()
+            uvs: mesh.uvs.clone()
+            indices: mesh.indices.clone()
+        }
+    }
+    if width == 0 || height_px == 0 || width > MAP_MAX_DIM.to_u64() || height_px > MAP_MAX_DIM.to_u64() {
+        fail err(ErrorKind.Verify, "displace3d: invalid height buffer dimensions")
+    }
+    if height.len() != width * height_px {
+        fail err(ErrorKind.Verify, "displace3d: height buffer length must equal width * height_px")
+    }
+    for v in height {
+        if !std.f32.is_finite(v) {
+            fail err(ErrorKind.Verify, "displace3d: non-finite height texel")
+        }
+    }
+
+    let out = Mesh3D {
+        positions: mesh.positions.clone()
+        normals: mesh.normals.clone()
+        uvs: mesh.uvs.clone()
+        indices: mesh.indices.clone()
+    }
+
+    // 1. Crack-free adaptive edge-split subdivision (1-to-2/3/4) preserving winding.
+    if spec.max_edge_m > 0.0f32 && spec.max_subdiv > 0u32 && spec.max_tris > 0 {
+        let thresh = spec.max_edge_m / spec.unit_scale_m
+        let thresh2 = thresh * thresh
+        let split_edges: Set<u64> = Set.new()
+        let masks: Vec<u8> = []
+        for _ in 0..spec.max_subdiv {
+            let tris = out.indices.len() / 3
+            if tris >= spec.max_tris { break }
+            split_edges.clear()
+            let any_split = false
+            for t in 0..tris {
+                let i0 = out.indices[3 * t]
+                let i1 = out.indices[3 * t + 1]
+                let i2 = out.indices[3 * t + 2]
+                let p0 = out.positions[i0.to_u64()]
+                let p1 = out.positions[i1.to_u64()]
+                let p2 = out.positions[i2.to_u64()]
+                let d0 = p1.sub(p0); let d1 = p2.sub(p1); let d2 = p0.sub(p2)
+                if d0.dot(d0) > thresh2 {
+                    if !any_split { split_edges.reserve(tris + tris / 2); any_split = true }
+                    let _ = split_edges.insert(disp_edge_key(i0, i1))
+                }
+                if d1.dot(d1) > thresh2 {
+                    if !any_split { split_edges.reserve(tris + tris / 2); any_split = true }
+                    let _ = split_edges.insert(disp_edge_key(i1, i2))
+                }
+                if d2.dot(d2) > thresh2 {
+                    if !any_split { split_edges.reserve(tris + tris / 2); any_split = true }
+                    let _ = split_edges.insert(disp_edge_key(i2, i0))
+                }
+            }
+            if !any_split { break }
+            masks.clear()
+            masks.reserve(tris)
+            let projected = 0u64
+            for t in 0..tris {
+                let i0 = out.indices[3 * t]
+                let i1 = out.indices[3 * t + 1]
+                let i2 = out.indices[3 * t + 2]
+                let s0 = split_edges.contains(disp_edge_key(i0, i1))
+                let s1 = split_edges.contains(disp_edge_key(i1, i2))
+                let s2 = split_edges.contains(disp_edge_key(i2, i0))
+                let mask = (if s0 { 1u8 } else { 0u8 })
+                         | (if s1 { 2u8 } else { 0u8 })
+                         | (if s2 { 4u8 } else { 0u8 })
+                masks.push(mask)
+                let c = (if s0 { 1u64 } else { 0u64 })
+                      + (if s1 { 1u64 } else { 0u64 })
+                      + (if s2 { 1u64 } else { 0u64 })
+                projected += 1u64 + c
+            }
+            if projected > spec.max_tris { break }
+            let n_split = split_edges.len()
+            let mids: Map<u64, u32> = Map.with_capacity(n_split)
+            out.positions.reserve(n_split)
+            out.normals.reserve(n_split)
+            out.uvs.reserve(n_split)
+            let next_idx = Vec.with_capacity<u32>(projected * 3)
+            for t in 0..tris {
+                let i0 = out.indices[3 * t]
+                let i1 = out.indices[3 * t + 1]
+                let i2 = out.indices[3 * t + 2]
+                let mask = masks[t].to_u32()
+                match mask {
+                    0u32 => disp_emit_tri(mut next_idx, i0, i1, i2)
+                    1u32 => {
+                        let m0 = disp_midpoint(mut out, mut mids, i0, i1)
+                        disp_emit_tri(mut next_idx, i0, m0, i2)
+                        disp_emit_tri(mut next_idx, m0, i1, i2)
+                    }
+                    2u32 => {
+                        let m1 = disp_midpoint(mut out, mut mids, i1, i2)
+                        disp_emit_tri(mut next_idx, i1, m1, i0)
+                        disp_emit_tri(mut next_idx, m1, i2, i0)
+                    }
+                    4u32 => {
+                        let m2 = disp_midpoint(mut out, mut mids, i2, i0)
+                        disp_emit_tri(mut next_idx, i2, m2, i1)
+                        disp_emit_tri(mut next_idx, m2, i0, i1)
+                    }
+                    3u32 => {
+                        let m0 = disp_midpoint(mut out, mut mids, i0, i1)
+                        let m1 = disp_midpoint(mut out, mut mids, i1, i2)
+                        disp_emit_tri(mut next_idx, i0, m0, m1)
+                        disp_emit_tri(mut next_idx, m0, i1, m1)
+                        disp_emit_tri(mut next_idx, i0, m1, i2)
+                    }
+                    6u32 => {
+                        let m1 = disp_midpoint(mut out, mut mids, i1, i2)
+                        let m2 = disp_midpoint(mut out, mut mids, i2, i0)
+                        disp_emit_tri(mut next_idx, i1, m1, m2)
+                        disp_emit_tri(mut next_idx, m1, i2, m2)
+                        disp_emit_tri(mut next_idx, i1, m2, i0)
+                    }
+                    5u32 => {
+                        let m2 = disp_midpoint(mut out, mut mids, i2, i0)
+                        let m0 = disp_midpoint(mut out, mut mids, i0, i1)
+                        disp_emit_tri(mut next_idx, i2, m2, m0)
+                        disp_emit_tri(mut next_idx, m2, i0, m0)
+                        disp_emit_tri(mut next_idx, i2, m0, i1)
+                    }
+                    _ => {
+                        let m0 = disp_midpoint(mut out, mut mids, i0, i1)
+                        let m1 = disp_midpoint(mut out, mut mids, i1, i2)
+                        let m2 = disp_midpoint(mut out, mut mids, i2, i0)
+                        disp_emit_tri(mut next_idx, i0, m0, m2)
+                        disp_emit_tri(mut next_idx, m0, i1, m1)
+                        disp_emit_tri(mut next_idx, m2, m1, i2)
+                        disp_emit_tri(mut next_idx, m0, m1, m2)
+                    }
+                }
+            }
+            out.indices = move next_idx
+        }
+    }
+
+    // 2. Build optional quantized-position seam groups so UV seams move together.
+    let n = out.positions.len()
+    let scale_scene = spec.scale_m / spec.unit_scale_m
+    let weld = spec.seam_eps > 0.0f32 && (1.0 / spec.seam_eps.to_f64()) <= DISPLACE_POS_SCALE_MAX
+    let groups = Vec.with_capacity<u64>(if weld { n } else { 0 })
+    let sum_n: Vec<V3> = []
+    let sum_h: Vec<f32> = []
+    let cnt: Vec<u32> = []
+    if weld {
+        let inv_eps = 1.0 / spec.seam_eps.to_f64()
+        let table: Map<u64, u64> = Map.with_capacity(n)
+        for i in 0..n {
+            let key = disp_pos_key(out.positions[i], inv_eps)
+            let hv = disp_sample_bilinear(height, width, height_px, out.uvs[i])
+            let nv_i = disp_unit_or(out.normals[i], v3(0.0, 1.0, 0.0))
+            if table.get_cloned(key) is .Some(g) {
+                sum_n[g] = sum_n[g].add(nv_i)
+                sum_h[g] += hv
+                cnt[g] += 1u32
+                groups.push(g)
+            } else {
+                let g = cnt.len()
+                table.insert(key, g)
+                sum_n.push(nv_i)
+                sum_h.push(hv)
+                cnt.push(1u32)
+                groups.push(g)
+            }
+        }
+        for i in 0..n {
+            let g = groups[i]
+            let avg_n = disp_unit_or(sum_n[g], v3(0.0, 0.0, 0.0))
+            let avg_h = sum_h[g] / cnt[g].to_f32()
+            out.positions[i] = out.positions[i].add(avg_n.mul((avg_h - spec.midlevel) * scale_scene))
+        }
+    } else {
+        for i in 0..n {
+            let hv = disp_sample_bilinear(height, width, height_px, out.uvs[i])
+            let nv_i = disp_unit_or(out.normals[i], v3(0.0, 1.0, 0.0))
+            out.positions[i] = out.positions[i].add(nv_i.mul((hv - spec.midlevel) * scale_scene))
+        }
+    }
+
+    // 3. Recompute area-weighted smooth vertex normals (shared across welded seams).
+    let zero = v3(0.0, 0.0, 0.0)
+    let tris = out.indices.len() / 3
+    if weld {
+        for s in mut sum_n { s = zero }
+        for t in 0..tris {
+            let i0 = out.indices[3 * t].to_u64()
+            let i1 = out.indices[3 * t + 1].to_u64()
+            let i2 = out.indices[3 * t + 2].to_u64()
+            let fn_w = out.positions[i1].sub(out.positions[i0]).cross(out.positions[i2].sub(out.positions[i0]))
+            sum_n[groups[i0]] = sum_n[groups[i0]].add(fn_w)
+            sum_n[groups[i1]] = sum_n[groups[i1]].add(fn_w)
+            sum_n[groups[i2]] = sum_n[groups[i2]].add(fn_w)
+        }
+        for i in 0..n { out.normals[i] = disp_unit_or(sum_n[groups[i]], out.normals[i]) }
+    } else {
+        let acc = Vec.filled<V3>(n, zero)
+        for t in 0..tris {
+            let i0 = out.indices[3 * t].to_u64()
+            let i1 = out.indices[3 * t + 1].to_u64()
+            let i2 = out.indices[3 * t + 2].to_u64()
+            let fn_w = out.positions[i1].sub(out.positions[i0]).cross(out.positions[i2].sub(out.positions[i0]))
+            acc[i0] = acc[i0].add(fn_w)
+            acc[i1] = acc[i1].add(fn_w)
+            acc[i2] = acc[i2].add(fn_w)
+        }
+        for i in 0..n { out.normals[i] = disp_unit_or(acc[i], out.normals[i]) }
+    }
+    out
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn disp_near(a: f32, b: f32, eps: f32) -> bool { std.f32.abs(a - b) <= eps }
+
+test "bloodshot.displace3d: flat midlevel leaves mesh unchanged and nonzero height displaces along normal" {
+    let p = Mesh3D.panel()
+    let flat: Vec<f32> = [0.5f32, 0.5f32, 0.5f32, 0.5f32]
+    let d0 = p.displace_height(flat.view_of(), 2, 2, DisplaceSpec {
+        scale_m: 0.25, unit_scale_m: 1.0, midlevel: 0.5, max_edge_m: 0.0
+    })?
+    assert d0.positions.len() == p.positions.len() && d0.indices.len() == p.indices.len()
+    for i in 0..p.positions.len() {
+        assert d0.positions[i].sub(p.positions[i]).length() < 1.0e-6f32
+    }
+
+    // Height = 1.0, midlevel = 0.5, scale_m = 0.4, unit_scale_m = 0.5 -> +0.2 / 0.5 = +0.4 along +Z.
+    let high: Vec<f32> = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let d1 = p.displace_height(high.view_of(), 2, 2, DisplaceSpec {
+        scale_m: 0.4, unit_scale_m: 0.5, midlevel: 0.5, max_edge_m: 0.0
+    })?
+    for i in 0..d1.positions.len() {
+        assert disp_near(d1.positions[i].z, 0.4f32, 1.0e-5f32)
+        assert disp_near(d1.normals[i].z, 1.0f32, 1.0e-5f32)
+    }
+
+    // scale_m == 0 returns an exact clone without requiring height data.
+    let empty_h: Vec<f32> = []
+    let dz = p.displace_height(empty_h.view_of(), 0, 0, DisplaceSpec { scale_m: 0.0 })?
+    assert dz.positions.len() == 4 && dz.indices.len() == 6
+}
+
+test "bloodshot.displace3d: adaptive subdivision meets max_edge_m with shared midpoint vertices and max_tris cap" {
+    let p = Mesh3D.panel() // 1x1 panel, diagonal = sqrt(2) ~= 1.414
+    let h: Vec<f32> = [0.5f32]
+    let d = p.displace_height(h.view_of(), 1, 1, DisplaceSpec {
+        scale_m: 0.01, unit_scale_m: 1.0, max_edge_m: 0.4, max_subdiv: 4u32, max_tris: 10000
+    })?
+    let tris = d.indices.len() / 3
+    assert tris >= 16
+    // Verify every triangle edge is <= 0.4 and no edge is split inconsistently (every interior edge appears twice).
+    let edges: Map<u64, u32> = Map.new()
+    for t in 0..tris {
+        let i0 = d.indices[3 * t]; let i1 = d.indices[3 * t + 1]; let i2 = d.indices[3 * t + 2]
+        assert d.positions[i1.to_u64()].sub(d.positions[i0.to_u64()]).length() <= 0.4001f32
+        assert d.positions[i2.to_u64()].sub(d.positions[i1.to_u64()]).length() <= 0.4001f32
+        assert d.positions[i0.to_u64()].sub(d.positions[i2.to_u64()]).length() <= 0.4001f32
+        for k in [disp_edge_key(i0, i1), disp_edge_key(i1, i2), disp_edge_key(i2, i0)] {
+            if edges.get_cloned(k) is .Some(c) { edges.insert(k, c + 1u32) }
+            else { edges.insert(k, 1u32) }
+        }
+    }
+    // Every triangle edge must be shared by 1 (boundary) or 2 (interior) triangles; shared midpoints prevent cracks.
+    for t in 0..tris {
+        let i0 = d.indices[3 * t]; let i1 = d.indices[3 * t + 1]; let i2 = d.indices[3 * t + 2]
+        for k in [disp_edge_key(i0, i1), disp_edge_key(i1, i2), disp_edge_key(i2, i0)] {
+            assert (edges.get_cloned(k) ?? 0u32) <= 2u32
+        }
+    }
+    // Euler characteristic for subdivided disk: V - E + F = 1.
+    let e_count = edges.len()
+    assert d.positions.len().to_i64() - e_count.to_i64() + tris.to_i64() == 1i64
+
+    // Respect max_tris cap.
+    let capped = p.displace_height(h.view_of(), 1, 1, DisplaceSpec {
+        scale_m: 0.01, unit_scale_m: 1.0, max_edge_m: 0.01, max_subdiv: 6u32, max_tris: 16
+    })?
+    assert capped.indices.len() / 3 <= 16
+}
+
+test "bloodshot.displace3d: welds UV seams and guards empty, zero-dim, bad scale, and NaN inputs" {
+    // Two disjoint vertices at the exact same 3D position with different UVs & heights.
+    let m = Mesh3D {}
+    m.vertex(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.1, 0.5)
+    m.vertex(v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.1, 0.5)
+    m.vertex(v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), 0.1, 0.5)
+    m.vertex(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.9, 0.5) // seam duplicate of v0
+    m.vertex(v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), 0.9, 0.5)
+    m.vertex(v3(-1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.9, 0.5)
+    m.triangle(0, 1, 2)
+    m.triangle(3, 4, 5)
+    let h: Vec<f32> = [0.0f32, 1.0f32] // 2x1: left=0, right=1
+    let d = m.displace_height(h.view_of(), 2, 1, DisplaceSpec {
+        scale_m: 0.5, unit_scale_m: 1.0, midlevel: 0.5, max_edge_m: 0.0
+    })?
+    assert d.positions[0].sub(d.positions[3]).length() < 1.0e-6f32
+
+    // Empty mesh returns empty.
+    let empty = Mesh3D {}
+    let de = empty.displace_height(h.view_of(), 2, 1, DisplaceSpec { scale_m: 0.1 })?
+    assert de.positions.len() == 0 && de.indices.len() == 0
+
+    let p = Mesh3D.panel()
+    let bad_dims = try { let _ = p.displace_height(h.view_of(), 0, 1, DisplaceSpec { scale_m: 0.1 })?; false }
+        catch { Error { kind, .. } => kind is .Verify }
+    assert bad_dims
+    let bad_unit = try { let _ = p.displace_height(h.view_of(), 2, 1, DisplaceSpec { scale_m: 0.1, unit_scale_m: 0.0 })?; false }
+        catch { Error { kind, .. } => kind is .Verify }
+    assert bad_unit
+    let nan_h: Vec<f32> = [std.f32.NAN, 0.5f32]
+    let bad_nan = try { let _ = p.displace_height(nan_h.view_of(), 2, 1, DisplaceSpec { scale_m: 0.1 })?; false }
+        catch { Error { kind, .. } => kind is .Verify }
+    assert bad_nan
+    let bad_spec = try { let _ = p.displace_height(h.view_of(), 2, 1, DisplaceSpec { scale_m: std.f32.INFINITY })?; false }
+        catch { Error { kind, .. } => kind is .Verify }
+    assert bad_spec
+}
+
+test "bloodshot.displace3d: cancelling opposite normals on a welded seam stay coincident" {
+    let m = Mesh3D {}
+    m.vertex(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 0.5, 0.5)
+    m.vertex(v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), 0.5, 0.5)
+    m.vertex(v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0), 0.5, 0.5)
+    m.vertex(v3(0.0, 0.0, 0.0), v3(-1.0, 0.0, 0.0), 0.5, 0.5)
+    m.vertex(v3(0.0, 0.0, 1.0), v3(-1.0, 0.0, 0.0), 0.5, 0.5)
+    m.vertex(v3(0.0, 1.0, 0.0), v3(-1.0, 0.0, 0.0), 0.5, 0.5)
+    m.triangle(0, 1, 2)
+    m.triangle(3, 4, 5)
+    let h: Vec<f32> = [1.0f32]
+    let d = m.displace_height(h.view_of(), 1, 1, DisplaceSpec {
+        scale_m: 0.5, unit_scale_m: 1.0, midlevel: 0.5, max_edge_m: 0.0
+    })?
+    assert d.positions[0].sub(d.positions[3]).length() == 0.0f32
+    assert d.positions[0].length() == 0.0f32
+}

@@ -1,0 +1,253 @@
+/// Fit-authored text wrapping and candidate layout planning for Project sources.
+namespace bloodshot
+
+// Fit an authored text source by measuring complete, explicitly broken CoreText runs.
+// Covers box fitting, Unicode breaks, ragged ranking,
+// tracking/animation glyph fitting, static text_path refitting, guarded ops, and CLI dispatch.
+priv const PROJ_FT_MAX_BREAKS: i64 = 64
+priv const PROJ_FT_BATCH: i64 = 512
+priv const PROJ_FT_MAX_MEASURES: i64 = 8192
+priv const PROJ_FT_MIN_GAP: f64 = 2.0
+priv const PROJ_FT_GLYPH_BATCH: u64 = 7
+priv const PROJ_FT_GLYPH_MEASURES: i64 = 32
+priv const PROJ_FT_MAX_BYTES: u64 = 2048
+priv struct ProjFtPlan { text: str, forced: Vec<str>, stops: i64 }
+priv struct ProjFtWord { word: str, starts: Vec<i64> }
+priv struct ProjFtSpot { cut_end: i64, cut_after: i64, word: str, has_word: bool, punct: bool }
+priv struct ProjFtSize { val: f64, json: PJson }
+priv fn proj_ft_limit(reason: str, limit: i64) -> ProjError {
+    let p0 = proj_problem("search_limit", "source.text", "fit search exceeds $limit $reason; narrow the input")
+    let p1 = proj_problem_with(move p0, "reason", PJson.Str(reason.clone()))
+    proj_problem_with(move p1, "limit", PJson.Int(limit))
+}
+priv fn proj_ft_has_nul(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+priv fn proj_ft_split_lf(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        if text.byte(i) == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..text.len].clone())
+    out
+}
+priv fn proj_ft_rstrip_spaces(text: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        let (cp, step) = proj_decode_utf8_at(text, i)
+        i += step
+        if cp != 0x20u32 && cp != 0x3000u32 { cut = i }
+    }
+    text[0..cut].clone()
+}
+priv fn proj_ft_nonblank(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len {
+        let (cp, step) = proj_decode_utf8_at(text, i)
+        if !proj_is_py_space(cp) { return true }
+        i += step
+    }
+    false
+}
+priv fn proj_ft_word_breakable(word: str) -> bool {
+    if proj_str_char_count(word) <= 1u64 { return false }
+    if word.contains("\u{a0}") || word.contains("\u{2007}") || word.contains("\u{202f}") ||
+        word.contains("\u{2060}") || word.contains("\u{2011}") {
+        return false
+    }
+    true
+}
+priv fn proj_ft_last_punct(word: str) -> bool {
+    word.ends_with("、") || word.ends_with("。") || word.ends_with("！") || word.ends_with("？") ||
+        word.ends_with(",") || word.ends_with(";") || word.ends_with(":") || word.ends_with("—")
+}
+priv fn proj_ft_add_word(mut words: Vec<ProjFtWord>, word: str, start: i64) {
+    let at: i64 = -1
+    for i in 0..words.len() {
+        if words[i].word == word {
+            at = i.to_i64()
+            break
+        }
+    }
+    if at >= 0 {
+        words[at.to_u64()].starts.push(start)
+    } else {
+        let starts: Vec<i64> = []
+        starts.push(start)
+        words.push(ProjFtWord { word: word.clone(), starts: move starts })
+    }
+}
+priv fn proj_ft_segments(text: str, unit: u32) -> Vec<str> needs { Host } fails { ProjError } {
+    let .Some(parts) = proj_os_ubrk_segments(text, unit) else {
+        fail proj_problem("measure_failed", "source.text", "cannot determine Unicode breaks")
+    }
+    parts
+}
+priv fn proj_ft_spot_order(a: u64, b: u64, spots: [ProjFtSpot]) -> Ordering {
+    let ea = spots[a].cut_end
+    let eb = spots[b].cut_end
+    let o1 = if ea < eb { Ordering.Less } else if ea > eb { Ordering.Greater } else { Ordering.Equal }
+    if !(o1 is Ordering.Equal) { return o1 }
+    let aa = spots[a].cut_after
+    let ab = spots[b].cut_after
+    let o2 = if aa < ab { Ordering.Less } else if aa > ab { Ordering.Greater } else { Ordering.Equal }
+    if !(o2 is Ordering.Equal) { return o2 }
+    let o3 = proj_str_cmp(spots[a].word, spots[b].word)
+    if !(o3 is Ordering.Equal) { return o3 }
+    if spots[a].punct == spots[b].punct { return Ordering.Equal }
+    if !spots[a].punct { Ordering.Less } else { Ordering.Greater }
+}
+priv fn proj_ft_wraps_scan(text: str, extra: i64) -> (Vec<ProjFtSpot>, Vec<ProjFtWord>)
+    needs { Host } fails { ProjError } {
+    let spots: Vec<ProjFtSpot> = []
+    let words: Vec<ProjFtWord> = []
+    let start: i64 = 0
+    let parts = proj_ft_split_lf(text)
+    for pi in 0..parts.len() {
+        let paragraph = parts[pi].clone()
+        let end = start + paragraph.len.to_i64()
+        let pieces = proj_ft_segments(paragraph, 2u32)?
+        for qi in 0..pieces.len() {
+            let piece = pieces[qi].clone()
+            let word = proj_ft_rstrip_spaces(piece)
+            if proj_ft_nonblank(word) {
+                proj_ft_add_word(mut words, word, start)
+                if extra != 0 && start + piece.len.to_i64() < end {
+                    spots.push(ProjFtSpot {
+                        cut_end: start + word.len.to_i64(),
+                        cut_after: start + piece.len.to_i64(),
+                        word: "",
+                        has_word: false,
+                        punct: proj_ft_last_punct(word)
+                    })
+                }
+            }
+            start += piece.len.to_i64()
+        }
+        start += 1
+    }
+    if spots.len() > PROJ_FT_MAX_BREAKS.to_u64() { fail proj_ft_limit("breaks", PROJ_FT_MAX_BREAKS) }
+    (spots, words)
+}
+priv fn proj_ft_comb_capped(n: i64, k: i64, cap: i64) -> i64 {
+    if k < 0 || k > n { return 0 }
+    let m = if k < n - k { k } else { n - k }
+    let res: i64 = 1
+    let i: i64 = 1
+    while i <= m {
+        if res > cap { return cap + 1 }
+        res = res * (n - m + i) / i
+        i += 1
+    }
+    if res > cap { cap + 1 } else { res }
+}
+priv fn proj_ft_emit_cut(text: str, spots: [ProjFtSpot], cuts: [u64],
+    mut plans: Vec<ProjFtPlan>, mut plan_index: Map<str, u64>) {
+    let lines: Vec<str> = []
+    let start: i64 = 0
+    let forced: Vec<str> = []
+    let stops: i64 = 0
+    for k in 0..cuts.len() {
+        let si = cuts[k]
+        lines.push(text[start.to_u64()..spots[si].cut_end.to_u64()].clone())
+        start = spots[si].cut_after
+        if spots[si].has_word && spots[si].word.len > 0u64 { forced.push(spots[si].word.clone()) }
+        if spots[si].punct { stops += 1 }
+    }
+    let out = std.bytes.Bytes.new()
+    for li in 0..lines.len() {
+        if li > 0u64 { out.push_byte(10u8) }
+        out.push_str(lines[li].clone())
+    }
+    if lines.len() > 0u64 { out.push_byte(10u8) }
+    out.push_str(text[start.to_u64()..text.len].clone())
+    let wrapped = out.to_str() ?? ""
+    if wrapped.len <= PROJ_FT_MAX_BYTES {
+        if plan_index.lookup(wrapped.clone()) is .Some(pos) {
+            plans[pos].forced = move forced
+            plans[pos].stops = stops
+        } else {
+            let pos = plans.len()
+            plan_index.insert(wrapped.clone(), pos)
+            plans.push(ProjFtPlan { text: wrapped.clone(), forced: move forced, stops: stops })
+        }
+    }
+}
+priv fn proj_ft_wraps_build(text: str, extra: i64, spots: [ProjFtSpot]) -> Vec<ProjFtPlan> fails { ProjError } {
+    if spots.len() > PROJ_FT_MAX_BREAKS.to_u64() { fail proj_ft_limit("breaks", PROJ_FT_MAX_BREAKS) }
+    let n_spot = spots.len().to_i64()
+    let total: i64 = 0
+    let exceeded = false
+    let e: i64 = 0
+    while e <= extra {
+        let c = proj_ft_comb_capped(n_spot, e, PROJ_FT_BATCH)
+        if c > PROJ_FT_BATCH - total {
+            exceeded = true
+            break
+        }
+        total += c
+        e += 1
+    }
+    if exceeded { fail proj_ft_limit("layouts", PROJ_FT_BATCH) }
+    let plans: Vec<ProjFtPlan> = []
+    let plan_index = Map.new<str, u64>()
+    let n: i64 = 0
+    let max_cut = if extra < n_spot { extra } else { n_spot }
+    while n <= max_cut {
+        if n == 0 {
+            let cuts: Vec<u64> = []
+            proj_ft_emit_cut(text, spots, cuts.view_of(), mut plans, mut plan_index)
+        } else {
+            let idx: Vec<u64> = []
+            let k: u64 = 0
+            while k < n.to_u64() {
+                idx.push(k)
+                k += 1
+            }
+            let done = false
+            while !done {
+                proj_ft_emit_cut(text, spots, idx.view_of(), mut plans, mut plan_index)
+                let pos: i64 = n - 1
+                let advanced = false
+                while pos >= 0 {
+                    let pu = pos.to_u64()
+                    let lim = spots.len() - n.to_u64() + pu
+                    if idx[pu] < lim {
+                        idx[pu] += 1u64
+                        let q = pu + 1u64
+                        while q < n.to_u64() {
+                            idx[q] = idx[q - 1u64] + 1u64
+                            q += 1u64
+                        }
+                        advanced = true
+                        break
+                    }
+                    pos -= 1
+                }
+                if !advanced { done = true }
+            }
+        }
+        n += 1
+    }
+    plans
+}
+/// Wrap keys for `captions.blood`'s measure-free, extra=1 candidate expansion.
+priv fn proj_ft_wraps_plain(text: str, extra: i64) -> Vec<str> needs { Host } fails { ProjError } {
+    let (spots, _) = proj_ft_wraps_scan(text, extra)?
+    let plans = proj_ft_wraps_build(text, extra, spots.view_of())?
+    let out: Vec<str> = []
+    for i in 0..plans.len() {
+        out.push(plans[i].text.clone())
+    }
+    out
+}

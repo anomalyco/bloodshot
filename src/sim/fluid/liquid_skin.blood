@@ -1,0 +1,657 @@
+/// Closed, indexed liquid for Scene3D, built once from a centered reservoir
+/// sample. Each 40-byte record is little-endian f32: xyz, radius, velocity xyz,
+/// group, time since landing (negative in flight), age. All lengths, including
+/// cell, are in solver units. Return Y-up (x,z,-y); no camera or host required.
+namespace bloodshot
+
+pub const LIQUID_MAX_MARKERS: u64 = 1_000_000
+pub const LIQUID_MAX_TRIS: u64 = 2_097_152
+
+@derive(Copy)
+priv struct LiquidMarker {
+    point: V3
+    radius: f32
+    velocity: V3
+    landed: f32
+}
+
+@inline pub fn liquid_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline pub fn liquid_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline pub fn liquid_up(p: V3) -> V3 { v3(p.x,p.z,-p.y) }
+
+/// One solver-space derivative per center vertex, in the same Y-up basis.
+/// Units are length per unit of solver time (tau), not per movie frame.
+pub struct LiquidMotion { pub mesh: Mesh3D, pub velocity: Vec<V3> }
+
+/// Expose a single reconstructed topology. `open` and `close` are signed
+/// offsets from the reconstruction instant in solver time; negative rates
+/// are allowed. All cameras share these immutable poses. A stopped clock
+/// needs only the centre mesh. Positive Y is up and `bed` is the floor.
+pub fn Geometry3D.liquid_shutter(mut g: Geometry3D, move skin: LiquidMotion,
+                             open: f32,close: f32,bed: f32) -> Option<MeshId> fails { Error } {
+    let m = move skin.mesh
+    if m.indices.len()==0 { return .None }
+    if !std.f32.is_finite(open) || !std.f32.is_finite(close) || !std.f32.is_finite(bed) {
+        fail err(ErrorKind.Verify,"liquid: expected a finite shutter interval and bed")
+    }
+    if open==0.0 && close==0.0 {
+        if !mesh3d_valid(g,m) { fail err(ErrorKind.Verify,"liquid: invalid or overflowing shutter mesh") }
+        let id = g.add(move m)
+        if id.index == MESH_INVALID_ID { fail err(ErrorKind.Verify,"liquid: invalid or overflowing shutter mesh") }
+        return .Some(id)
+    }
+    if skin.velocity.len()!=m.positions.len() {
+        fail err(ErrorKind.Verify,"liquid: each shutter vertex needs a velocity")
+    }
+    let endpoint: Vec<V3> = []
+    endpoint.reserve(skin.velocity.len())
+    for k in 0..skin.velocity.len() {
+        let p=m.positions[k]
+        let v=skin.velocity[k]
+        let from=p.add(v.mul(open))
+        let to=p.add(v.mul(close))
+        if !std.f32.is_finite(to.x) || !std.f32.is_finite(to.y) || !std.f32.is_finite(to.z) {
+            fail err(ErrorKind.Verify,"liquid: non-finite shutter endpoint")
+        }
+        m.positions[k]=V3 { y: liquid_max(from.y,bed), ..from }
+        endpoint.push(V3 { y: liquid_max(to.y,bed), ..to })
+    }
+    if !mesh3d_valid(g,m) { fail err(ErrorKind.Verify,"liquid: invalid or overflowing shutter mesh") }
+    let same: [V3; 0] = []
+    let id = g.shutter_mesh(move m,endpoint.view_of(),same)?
+    if id.index == MESH_INVALID_ID { fail err(ErrorKind.Verify,"liquid: invalid or overflowing shutter mesh") }
+    .Some(id)
+}
+
+/// Controls reconstruction in solver units. With anisotropy at zero
+/// the contour uses the radial kernel. Raise it towards one to thin
+/// membranes across their normal and join a strand along its axis.
+/// The coarse solver state and detached spray are never resampled.
+@derive(Copy)
+pub struct LiquidSurface3D {
+    pub cell: f32
+    pub anisotropy: f32 = 0.0
+}
+
+pub fn LiquidSurface3D.motion(fit: LiquidSurface3D, samples: [u8]) -> LiquidMotion fails { Error } {
+    liquid_build(samples, samples, LiquidBuildSpec { fit, moving: true })?
+}
+
+pub fn liquid_motion(samples: [u8], cell: f32) -> LiquidMotion fails { Error } {
+    LiquidSurface3D { cell }.motion(samples)?
+}
+
+pub fn liquid_between(earlier: [u8], later: [u8], span: f32, at: f32, cell: f32) -> LiquidMotion fails { Error } {
+    LiquidSurface3D { cell }.between(earlier,later,span,at)?
+}
+
+/// Sample two adjacent records without interpolating triangle indices.
+/// Markers are in append-only birth order. Interpolate each trajectory
+/// and its derivative in solver time, then contour a fresh liquid skin.
+/// A point appended after the first sample exists only after its birth.
+pub fn LiquidSurface3D.between(fit: LiquidSurface3D, earlier: [u8], later: [u8], span: f32, at: f32) -> LiquidMotion fails { Error } {
+    if !std.f32.is_finite(span) || !std.f32.is_finite(at) || span<=0.0 || at<0.0 || at>span ||
+       earlier.len%40!=0 || later.len%40!=0 || earlier.len>later.len {
+        fail err(ErrorKind.Io,"liquid: need an ordered marker interval and an offset within it")
+    }
+    if at==0.0 { return fit.motion(earlier)? }
+    if at==span { return fit.motion(later)? }
+    liquid_build(later, earlier, LiquidBuildSpec { fit, moving: true, span, at })?
+}
+
+@inline
+priv fn marker_values(samples: [u8], i: u64) -> [f32; 10] fails { Error } {
+    let base = i * 40
+    let b0 = std.bytes.load_u32_le(samples, base)
+    let b1 = std.bytes.load_u32_le(samples, base + 4)
+    let b2 = std.bytes.load_u32_le(samples, base + 8)
+    let b3 = std.bytes.load_u32_le(samples, base + 12)
+    let b4 = std.bytes.load_u32_le(samples, base + 16)
+    let b5 = std.bytes.load_u32_le(samples, base + 20)
+    let b6 = std.bytes.load_u32_le(samples, base + 24)
+    let b7 = std.bytes.load_u32_le(samples, base + 28)
+    let b8 = std.bytes.load_u32_le(samples, base + 32)
+    let b9 = std.bytes.load_u32_le(samples, base + 36)
+    let exp = 0x7f800000u32
+    if ((b0 & exp) == exp) || ((b1 & exp) == exp) || ((b2 & exp) == exp) || ((b3 & exp) == exp) ||
+       ((b4 & exp) == exp) || ((b5 & exp) == exp) || ((b6 & exp) == exp) || ((b7 & exp) == exp) ||
+       ((b8 & exp) == exp) || ((b9 & exp) == exp) {
+        fail err(ErrorKind.Io,"liquid: non-finite marker $i")
+    }
+    let r = std.f32.from_bits(b3)
+    if r<=0.0 { fail err(ErrorKind.Io,"liquid: non-positive radius at marker $i") }
+    [std.f32.from_bits(b0), std.f32.from_bits(b1), std.f32.from_bits(b2), r,
+     std.f32.from_bits(b4), std.f32.from_bits(b5), std.f32.from_bits(b6),
+     std.f32.from_bits(b7), std.f32.from_bits(b8), std.f32.from_bits(b9)]
+}
+
+priv fn marker_at(earlier: [u8], i: u64, end: [f32; 10], span: f32, at: f32) -> Option<LiquidMarker> fails { Error } {
+    let p = v3(end[0],end[1],end[2])
+    let v = v3(end[4],end[5],end[6])
+    let rest = span-at
+    if span>0.0 {
+        if i<earlier.len/40 {
+            let a = marker_values(earlier,i)?
+            if a[3]!=end[3] || a[7]!=end[7] || std.f32.abs(end[9]-a[9]-span)>0.00002*(1.0+span) {
+                fail err(ErrorKind.Io,"liquid: marker identity changed at $i")
+            }
+            let x = v3(a[0],a[1],a[2])
+            let w = v3(a[4],a[5],a[6])
+            let u = at/span
+            // Hermite in a displacement basis avoids cancellation at a
+            // distant origin. Tangents are scaled in units of this interval.
+            let delta = p.sub(x)
+            let h = w.mul(span)
+            let b = delta.mul(3.0).sub(h.mul(2.0)).sub(v.mul(span))
+            let c = h.add(v.mul(span)).sub(delta.mul(2.0))
+            p = x.add(h.add(b.add(c.mul(u)).mul(u)).mul(u))
+            v = h.add(b.mul(2.0).add(c.mul(3.0*u)).mul(u)).mul(1.0/span)
+        } else {
+            if end[9]>span+0.00002 { fail err(ErrorKind.Io,"liquid: missing earlier record for marker $i") }
+            if end[9]<rest { return .None }
+            p = p.sub(v.mul(rest))
+        }
+        p.z = liquid_max(0.001,p.z)
+    }
+    .Some(LiquidMarker { point: p, radius: end[3], velocity: v, landed: end[8]-rest })
+}
+
+@derive(Copy)
+priv struct LiquidBuildSpec { fit: LiquidSurface3D, moving: bool = false, span: f32 = 0.0, at: f32 = 0.0 }
+
+priv fn liquid_build(samples: [u8], earlier: [u8], spec: LiquidBuildSpec) -> LiquidMotion fails { Error } {
+    let fit = spec.fit
+    let moving = spec.moving
+    let span = spec.span
+    let at = spec.at
+    let cell = fit.cell
+    if !(fit.anisotropy>=0.0 && fit.anisotropy<=1.0) {
+        fail err(ErrorKind.Io,"liquid: expected anisotropy in 0..1")
+    }
+    if samples.len%40 != 0 || !std.f32.is_finite(cell) || cell <= 0.0 {
+        fail err(ErrorKind.Io,"liquid: expected 40-byte records and a positive cell")
+    }
+    if samples.len/40 > LIQUID_MAX_MARKERS { fail err(ErrorKind.Io,"liquid: marker count exceeds $LIQUID_MAX_MARKERS") }
+    let cloud: Vec<LiquidMarker> = []
+    let spray: Vec<LiquidMarker> = []
+    for i in 0..samples.len/40 {
+        let q = marker_values(samples,i)?
+        let s = marker_at(earlier,i,q,span,at)? ?? continue
+        let p = s.point
+        // Only the coherent mass contributes to the volume's extent.
+        if q[7] < 3.0 && p.x > -5.76 && p.x < 7.22 && std.f32.abs(p.y) < 5.81 && p.z > -1.0 && p.z < 6.91 {
+            cloud.push(s)
+        } else if std.f32.abs(p.x) < 11.0 && std.f32.abs(p.y) < 10.0 && p.z > -1.0 && p.z < 9.0 {
+            spray.push(s)
+        }
+    }
+    let m = Mesh3D {}
+    let velocity: Vec<V3> = []
+    if cloud.len() > 0 {
+        let grid = liquid_index(cloud.view_of())
+        liquid_sheet(mut m,cloud.view_of(),grid,fit)?
+        if moving {
+            velocity.reserve(m.positions.len())
+            liquid_lift(mut velocity,m.positions.view_of(),cloud.view_of(),grid)
+        }
+    }
+    if spray.len() > 0 {
+        if m.indices.len()/3 + spray.len()*80 > LIQUID_MAX_TRIS { fail err(
+            ErrorKind.Io, "liquid: output exceeds $LIQUID_MAX_TRIS triangles"
+        ) }
+        let seed = liquid_sphere()
+        if moving { velocity.reserve(spray.len()*seed.positions.len()) }
+        m.positions.reserve(spray.len()*42)
+        m.normals.reserve(spray.len()*42)
+        m.uvs.reserve(spray.len()*42)
+        m.indices.reserve(spray.len()*240)
+        for i in 0..spray.len() {
+            liquid_drop(mut m,seed,spray[i])
+            if moving {
+                let v = liquid_up(spray[i].velocity)
+                for j in 0..seed.positions.len() { velocity.push(v) }
+            }
+        }
+    }
+    LiquidMotion { mesh: move m, velocity: move velocity }
+}
+
+// Work in raw xyz so bin boundaries, neighbour traversal and accumulation
+// order all agree with the reservoir's lift.
+@inline priv fn liquid_bin(x: f32) -> i64 { std.f64.floor(x.to_f64()/0.142).to_i64() }
+
+@inline priv fn liquid_bucket(x: i64, y: i64, z: i64) -> u64 {
+    (((x*73856093) ^ (y*19349663) ^ (z*83492791)) & 131071).to_u64()
+}
+
+// Match the solver's single-rounding float multiply-add on Apple Silicon.
+@inline priv fn liquid_square_add(a: f32, b: f32) -> f32 {
+    let x = std.simd.f32x4.splat(a)
+    std.simd.f32x4.lane(std.simd.f32x4.fma(x,x,std.simd.f32x4.splat(b)),0)
+}
+
+priv struct LiquidBins { head: Vec<u32>, next: Vec<u32>, bx: Vec<i64>, by: Vec<i64>, bz: Vec<i64> }
+
+priv fn liquid_index(cloud: [LiquidMarker]) -> LiquidBins {
+    let head = Vec.filled<u32>(131072,0u32)
+    let next = Vec.with_capacity<u32>(cloud.len)
+    let bx = Vec.with_capacity<i64>(cloud.len)
+    let by = Vec.with_capacity<i64>(cloud.len)
+    let bz = Vec.with_capacity<i64>(cloud.len)
+    for i in 0..cloud.len {
+        let p = cloud[i].point
+        let cx = liquid_bin(p.x)
+        let cy = liquid_bin(p.y)
+        let cz = liquid_bin(p.z)
+        bx.push(cx); by.push(cy); bz.push(cz)
+        let key = liquid_bucket(cx,cy,cz)
+        next.push(head[key])
+        head[key] = (i+1).to_u32()
+    }
+    LiquidBins { head: move head, next: move next, bx: move bx, by: move by, bz: move bz }
+}
+
+priv fn liquid_lift(mut out: Vec<V3>, points: [V3], cloud: [LiquidMarker], grid: LiquidBins) {
+    if points.len == 0 { return }
+    let h2 = Vec.with_capacity<f32>(cloud.len)
+    for s in cloud {
+        let h = liquid_max(0.056,s.radius*(if s.landed >= 0.0 { 5.0 } else { 3.72 }))
+        h2.push(h*h)
+    }
+    for point in points {
+        let p = v3(point.x,-point.z,point.y)
+        let x = liquid_bin(p.x)-1
+        let y = liquid_bin(p.y)-1
+        let z = liquid_bin(p.z)-1
+        let hx = [x*73856093, (x+1)*73856093, (x+2)*73856093]
+        let hy = [y*19349663, (y+1)*19349663, (y+2)*19349663]
+        let hz = [z*83492791, (z+1)*83492791, (z+2)*83492791]
+        let sum = std.simd.f32x4.splat(0.0)
+        let best = 0.03f32
+        let nearest = v3(0.0,0.0,0.0)
+        for dz in 0..3 {
+            let c = z + dz.to_i64()
+            let cz = hz[dz]
+            for dy in 0..3 {
+                let b = y + dy.to_i64()
+                let cyz = hy[dy] ^ cz
+                for dx in 0..3 {
+                    let a = x + dx.to_i64()
+                    let id = grid.head[((hx[dx] ^ cyz) & 131071).to_u64()]
+                    while id != 0u32 {
+                        let j = id.to_u64()-1
+                        id = grid.next[j]
+                        // The bins on opposite sides of zero can alias under XOR.
+                        if grid.bx[j]!=a || grid.by[j]!=b || grid.bz[j]!=c { continue }
+                        let d = p.sub(cloud[j].point)
+                        let r2 = liquid_square_add(d.z,liquid_square_add(d.x,d.y*d.y))
+                        let hh = h2[j]
+                        if r2 < best { best = r2; nearest = cloud[j].velocity }
+                        if !(r2 < hh) { continue }
+                        let u = 1.0-r2/hh
+                        if u <= 0.0 { continue }
+                        let weight = u*u*u
+                        let vel = cloud[j].velocity
+                        let value = std.simd.f32x4.from_array([vel.x,vel.y,vel.z,1.0])
+                        sum = std.simd.f32x4.fma(std.simd.f32x4.splat(weight),value,sum)
+                    }
+                }
+            }
+        }
+        let q = std.simd.f32x4.to_array(sum)
+        let v = if q[3] > 0.00001 { v3(q[0]/q[3],q[1]/q[3],q[2]/q[3]) } else { nearest }
+        out.push(liquid_up(v))
+    }
+}
+
+// The covariance is in solver space. Form a compact ellipsoid without
+// choosing eigenvectors: C / cbrt(det(C)) has determinant one, and its
+// inverse is adj(C) / det(C)^(2/3). Repeated eigenvalues are harmless.
+// A small isotropic component bounds the axis ratio even for a line.
+@derive(Copy)
+priv struct LiquidFoot {
+    offset: V3
+    extent: V3
+    diagonal: V3
+    mixed: V3
+}
+
+priv fn liquid_foot(s: LiquidMarker, cloud: [LiquidMarker], grid: LiquidBins, strength: f32, cell: f32) -> LiquidFoot {
+    let p = s.point
+    let x = liquid_bin(p.x)-1
+    let y = liquid_bin(p.y)-1
+    let z = liquid_bin(p.z)-1
+    let mass = 0.0f32
+    let sum = v3(0.0,0.0,0.0)
+    let diag = sum
+    let cross = sum
+    let span = std.num.clamp<f32>(liquid_max(5.86*s.radius,3.27*cell),1.0e-7,0.141)
+    let inv = 1.0/(span*span)
+    let hx = [x*73856093, (x+1)*73856093, (x+2)*73856093]
+    let hy = [y*19349663, (y+1)*19349663, (y+2)*19349663]
+    let hz = [z*83492791, (z+1)*83492791, (z+2)*83492791]
+    for dz in 0..3 {
+        let c = z + dz.to_i64()
+        let cz = hz[dz]
+        for dy in 0..3 {
+            let b = y + dy.to_i64()
+            let cyz = hy[dy] ^ cz
+            for dx in 0..3 {
+                let a = x + dx.to_i64()
+                let id = grid.head[((hx[dx] ^ cyz) & 131071).to_u64()]
+                while id != 0u32 {
+                    let j = id.to_u64()-1
+                    id = grid.next[j]
+                    let d = cloud[j].point.sub(p)
+                    let h = 1.0-d.dot(d)*inv
+                    if h<=0.0 { continue }
+                    // The bins on opposite sides of zero can alias under XOR.
+                    if grid.bx[j]!=a || grid.by[j]!=b || grid.bz[j]!=c { continue }
+                    let w = h*h*h
+                    mass += w
+                    sum = sum.add(d.mul(w))
+                    diag = diag.add(v3(d.x*d.x,d.y*d.y,d.z*d.z).mul(w))
+                    cross = cross.add(v3(d.y*d.z,d.z*d.x,d.x*d.y).mul(w))
+                }
+            }
+        }
+    }
+    let u = sum.mul(1.0/mass)
+    let q = diag.sub(v3(u.x*sum.x,u.y*sum.y,u.z*sum.z))
+    let m = cross.sub(v3(u.y*sum.z,u.z*sum.x,u.x*sum.y))
+    let flow = strength*liquid_min(1.0,(mass-1.0)*0.31)*(1.0-liquid_min(1.0,liquid_max(0.0,s.landed)*3.5))
+    let tr = liquid_max(1.0e-12,q.x+q.y+q.z)
+    let amount = flow*0.704
+    let lift = 1.0-amount
+    let factor = 3.0*amount/tr
+    let a = q.x*factor+lift
+    let b = q.y*factor+lift
+    let c = q.z*factor+lift
+    let d = m.x*factor
+    let e = m.y*factor
+    let f = m.z*factor
+    let k = v3(b*c-d*d,a*c-e*e,a*b-f*f)
+    let r = v3(e*f-a*d,f*d-b*e,d*e-c*f)
+    let det = a*k.x+f*r.z+e*r.y
+    let g = 1.0/std.f32.pow(det,1.0/3.0)
+    let ext = v3(std.f32.sqrt(a*g),std.f32.sqrt(b*g),std.f32.sqrt(c*g))
+    LiquidFoot {
+        offset: u.mul(liquid_min(0.762*flow/cell,0.969/liquid_max(1.0e-10,u.length())))
+        extent: ext, diagonal: k.mul(g*g), mixed: r.mul(2.0*g*g)
+    }
+}
+
+// Rasterize the exact section at each lattice row. q(x) is a quadratic
+// on that row; solve its two roots instead of visiting an entire cube.
+@derive(Copy)
+priv struct LiquidRibbonSpec { nx: u64, plane: u64, p: V3, xy: f32, rz: f32 }
+
+priv fn liquid_ribbon(mut field: Vec<f32>, spec: LiquidRibbonSpec, foot: LiquidFoot) {
+    let nx = spec.nx
+    let plane = spec.plane
+    let xy = spec.xy
+    let rz = spec.rz
+    let c = spec.p.add(foot.offset)
+    let d = foot.diagonal
+    let m = foot.mixed
+    let y0 = (c.y-xy*foot.extent.y).to_u64()
+    let y1 = (c.y+xy*foot.extent.y).to_u64()+1
+    let z0 = liquid_max(1.0,c.z-rz*foot.extent.z).to_u64()
+    let z1 = liquid_max(1.0,c.z+rz*foot.extent.z+1.0).to_u64()
+    for z in z0..z1 {
+        let h = (z.to_f32()-c.z)/rz
+        for y in y0..y1 {
+            let k = (y.to_f32()-c.y)/xy
+            let at = -0.5*(h*m.y+k*m.z)/d.x
+            let peak = 1.0-k*k*d.y-h*h*d.z-k*h*m.x+d.x*at*at
+            if peak<=0.0 { continue }
+            let mid = c.x+at*xy
+            let span = xy*std.f32.sqrt(peak/d.x)
+            let base = z*plane+y*nx
+            for x in (mid-span).to_u64()..(mid+span).to_u64()+1 {
+                let t = (x.to_f32()-mid)/xy
+                let w = peak-d.x*t*t
+                if w>0.0 { field[base+x] = field[base+x]+w*w*w }
+            }
+        }
+    }
+}
+
+// The field is sampled at world lattice points, never at a moving box's
+// fractional origin. One empty layer under the floor closes the meniscus.
+priv fn liquid_sheet(mut m: Mesh3D, cloud: [LiquidMarker], grid: LiquidBins, fit: LiquidSurface3D) fails { Error } {
+    let cell = fit.cell
+    let low = cloud[0].point
+    let high = low
+    for s in cloud {
+        let p = s.point
+        low = v3(liquid_min(low.x,p.x),liquid_min(low.y,p.y),liquid_min(low.z,p.z))
+        high = v3(liquid_max(high.x,p.x),liquid_max(high.y,p.y),liquid_max(high.z,p.z))
+    }
+    let origin = v3(std.f32.floor(low.x/cell)-10.0,std.f32.floor(low.y/cell)-10.0,
+                    liquid_max(-1.0,std.f32.floor(low.z/cell)-10.0))
+    let span = high.mul(1.0/cell).sub(origin).add(v3(11.0,11.0,11.0))
+    if !(span.x < 1024.0 && span.y < 1024.0 && span.z < 1024.0 && span.z >= 2.0) ||
+       span.x*span.y*span.z > 240000000.0 {
+        fail err(ErrorKind.Io,"liquid: cell too fine for the marker extent")
+    }
+    let nx = span.x.to_u64()
+    let ny = span.y.to_u64()
+    let nz = span.z.to_u64()
+    let plane = nx*ny
+    let field = Vec.filled<f32>(plane*nz,-0.489)
+    for s in cloud {
+        let c = s.point.mul(1.0/cell).sub(origin)
+        let r = liquid_min(5.08,liquid_max(2.18,s.radius*(3.72/cell)))
+        let bump = 1.0+0.473*liquid_min(1.0,liquid_max(0.0,s.landed)*2.44)
+        let xy = r*bump
+        let rz = r/std.f32.pow(bump,1.673)
+        if fit.anisotropy>0.0 && s.landed<1.0/3.5 {
+            let foot = liquid_foot(s,cloud,grid,fit.anisotropy,cell)
+            // Leave a layer for the contour even at maximum tilt.
+            let limit = 8.97/liquid_max(foot.extent.x,foot.extent.y)
+            let rs = LiquidRibbonSpec { nx, plane, p: c, xy: liquid_min(xy, limit), rz: liquid_min(rz, 8.97 / foot.extent.z) }
+            liquid_ribbon(mut field, rs, foot)
+            continue
+        }
+        let inv = 1.0/(xy*xy)
+        let x0 = (c.x-xy).to_u64()
+        let x1 = (c.x+xy).to_u64()+1
+        let y0 = (c.y-xy).to_u64()
+        let y1 = (c.y+xy).to_u64()+1
+        let z0 = liquid_max(1.0,c.z-rz).to_u64()
+        let z1 = liquid_max(1.0,c.z+rz+1.0).to_u64()
+        for z in z0..z1 {
+            let h = (z.to_f32()-c.z)/rz
+            let w = 1.0-h*h
+            if w <= 0.0 { continue }
+            for y in y0..y1 {
+                let dy = y.to_f32()-c.y
+                let row = w-dy*dy*inv
+                if row <= 0.0 { continue }
+                let base = z*plane+y*nx
+                for x in x0..x1 {
+                    let dx = x.to_f32()-c.x
+                    let d = row-dx*dx*inv
+                    if d > 0.0 { field[base+x] = field[base+x]+d*d*d }
+                }
+            }
+        }
+    }
+    if !liquid_contour_cap(mut m,field.view_of(),nx,ny,nz,origin,cell,LIQUID_MAX_TRIS) {
+        fail err(ErrorKind.Io,"liquid: output exceeds $LIQUID_MAX_TRIS triangles")
+    }
+    liquid_polish(mut m)
+}
+
+test "bloodshot.3d: landed lift widens support and empty kernels fall back only locally" {
+    let a = LiquidMarker { point: v3(0.0,0.0,0.0), radius: 0.02, velocity: v3(1.0,0.0,0.0), landed: -1.0 }
+    let b = LiquidMarker { point: v3(0.01,0.0,0.0), radius: 0.02, velocity: v3(2.0,0.0,0.0), landed: 0.0 }
+    let cloud: [LiquidMarker; 2] = [a,b]
+    let points: [V3; 3] = [v3(-0.08,0.0,0.0),v3(-0.12,0.0,0.0),v3(0.22,0.0,0.0)]
+    let v: Vec<V3> = []
+    liquid_lift(mut v,points,cloud,liquid_index(cloud))
+    assert v[0].x == 2.0 && v[1].x == 1.0 && v[2].x == 0.0
+}
+
+test "bloodshot.liquid: subframes follow a ballistic drop and exclude the next birth" {
+    let start = std.bytes.Bytes.new()
+    for x in [0.0f32,0.0f32,5.0f32,0.03f32,1.0f32,0.0f32,0.0f32,3.0f32,-1.0f32,0.5f32] {
+        start.push_u32_le(x.to_bits())
+    }
+    let first = std.bytes.Bytes.into_vec(move start)
+    let finish: [f32; 10] = [2.0,0.0,3.0,0.03,1.0,0.0,-2.0,3.0,-1.0,2.5]
+    let m = marker_at(first.view_of(),0,finish,2.0,0.5)?
+    if m is .Some(a) {
+        assert a.point.x==0.5 && a.point.z==4.875 && a.velocity.z== -0.5
+    } else { assert false }
+    let birth: [f32; 10] = [1.0,0.0,1.0,0.03,1.0,0.0,0.0,3.0,-1.0,0.2]
+    assert marker_at(first.view_of(),1,birth,2.0,0.5)? is .None
+    let invalid = try { let _ = marker_at(first.view_of(),0,birth,2.0,1.0)?; false } catch {
+        Error { kind: ErrorKind.Io, .. } => true
+        other => fail other
+    }
+    assert invalid
+}
+
+test "bloodshot.liquid: covariance thins an airborne film, preserving transport on either side" {
+    let data=std.bytes.Bytes.new()
+    for i in 0..81 {
+        let x=((i%9).to_f32()-4.0)*0.029
+        let y=((i/9).to_f32()-4.0)*0.029
+        for v in [x,y,0.57f32,0.021,0.3,0.9,-0.47,0.0,-1.0,1.0] { data.push_u32_le(v.to_bits()) }
+    }
+    let bytes=data.view_of()
+    let radial=liquid_motion(bytes,0.015)?
+    let model=LiquidSurface3D { cell:0.015,anisotropy:0.94 }
+    let sheet=model.motion(bytes)?
+    let a=0.0f32
+    let b=0.0f32
+    for p in radial.mesh.positions { a=liquid_max(a,std.f32.abs(p.y-0.57)) }
+    for i in 0..sheet.mesh.positions.len() {
+        let p=sheet.mesh.positions[i]
+        if p.x*p.x+p.z*p.z<0.0049 {
+            b=liquid_max(b,std.f32.abs(p.y-0.57))
+            assert sheet.velocity[i].sub(v3(0.3,-0.47,-0.9)).length()<0.0001
+        }
+    }
+    assert b>0.006 && b<0.85*a
+    let bad=LiquidSurface3D { cell:0.015,anisotropy:1.1 }
+    let rejected=try { let _=bad.motion(bytes)?; false } catch { Error { .. } => true }
+    assert rejected
+}
+
+test "bloodshot.liquid: an oblique landing keeps its flattened underside facing out" {
+    let data=std.bytes.Bytes.new()
+    for v in [0.6907f32,1.1256,0.0215,0.0228,1.6392,0.7253,-0.0566,3.0,0.0205,0.6592] {
+        data.push_u32_le(v.to_bits())
+    }
+    let m = liquid_build(data.view_of(), data.view_of(), LiquidBuildSpec { fit: LiquidSurface3D { cell: 0.033 } })?.mesh
+    for i in 0..m.indices.len()/3 {
+        let a=m.positions[m.indices[i*3].to_u64()]
+        let b=m.positions[m.indices[i*3+1].to_u64()]
+        let c=m.positions[m.indices[i*3+2].to_u64()]
+        let face=b.sub(a).cross(c.sub(a))
+        for k in 0..3 { assert face.dot(m.normals[m.indices[i*3+k].to_u64()])>0.0 }
+    }
+}
+
+test "bloodshot.liquid: liquid_shutter rejects non-finite meshes, overflowing endpoints and misaligned banks" {
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let zeros: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)]
+    let bad_p = Mesh3D.panel(); bad_p.positions[0] = v3(std.f32.NAN, 0.0, 0.0)
+    let r_static = try {
+        let _ = g.liquid_shutter(LiquidMotion { mesh: move bad_p, velocity: zeros.clone() }, 0.0, 0.0, 0.0)?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    let bad_n = Mesh3D.panel(); bad_n.normals[1] = v3(0.0, std.f32.INFINITY, 0.0)
+    let r_norm = try {
+        let _ = g.liquid_shutter(LiquidMotion { mesh: move bad_n, velocity: zeros.clone() }, 0.0, 0.01, 0.0)?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    let huge = Mesh3D.panel(); huge.positions[0] = v3(2.5e38, 0.0, 0.0)
+    let fast: Vec<V3> = [v3(2.5e38, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)]
+    let r_ovf = try { let _ = g.liquid_shutter(LiquidMotion { mesh: move huge, velocity: move fast }, 0.0, 1.0, 0.0)?; false } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    assert r_static && r_norm && r_ovf && g.vertices.len() == 32 && g.indices.len() == 6 && g.spans.len() == 4
+    let mis = Geometry3D {}
+    mis.spans.push(0u32)
+    let r_mis = try {
+        let _ = mis.liquid_shutter(LiquidMotion { mesh: Mesh3D.panel(), velocity: zeros.clone() }, 0.0, 0.0, 0.0)?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    assert r_mis && mis.spans.len() == 1 && mis.vertices.len() == 0
+    let ok = g.liquid_shutter(LiquidMotion { mesh: Mesh3D.panel(), velocity: move zeros }, 0.0, 0.0, 0.0)?
+    assert ok is .Some(id) && id.index == 1u32
+}
+
+test "bloodshot.liquid: liquid_lift skips XOR-aliased neighbor bins without double-counting" {
+    // Bins (-1, -1, 3) and (1, 1, 3) collide under the 17-bit XOR hash for odd primes.
+    assert liquid_bucket(-1, -1, 3) == liquid_bucket(1, 1, 3)
+    let a = LiquidMarker { point: v3(-0.015625, -0.015625, 0.5), radius: 0.02, velocity: v3(0.0, 0.0, 0.0), landed: -1.0 }
+    let b = LiquidMarker { point: v3(0.046875, 0.046875, 0.5), radius: 0.02, velocity: v3(3.0, 0.0, 0.0), landed: -1.0 }
+    let cloud: [LiquidMarker; 2] = [a, b]
+    // Y-up (x, z, -y) maps back to solver (0.015625, 0.015625, 0.5), equidistant from a and b.
+    let points: [V3; 1] = [v3(0.015625, 0.5, -0.015625)]
+    let v: Vec<V3> = []
+    liquid_lift(mut v, points, cloud, liquid_index(cloud))
+    assert std.f32.abs(v[0].x - 1.5) < 0.0001
+}
+
+test "bloodshot.liquid: liquid_build drops markers far below the floor without overflowing bins" {
+    let deep = std.bytes.Bytes.new()
+    for z in [-1.0e30f32, -5.0f32] {
+        for q in [0.0f32, 0.0f32, z, 0.02f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, 0.1f32] {
+            deep.push_u32_le(q.to_bits())
+        }
+    }
+    for q in [0.0f32, 0.0f32, -1.0e30f32, 0.02f32, 0.0f32, 0.0f32, 0.0f32, 3.0f32, -1.0f32, 0.1f32] {
+        deep.push_u32_le(q.to_bits())
+    }
+    let empty = liquid_build(deep.view_of(), deep.view_of(), LiquidBuildSpec { fit: LiquidSurface3D { cell: 0.03 } })?.mesh
+    assert empty.positions.len() == 0 && empty.indices.len() == 0
+
+    let near = std.bytes.Bytes.new()
+    for z in [-0.05f32, 0.25f32] {
+        for q in [0.0f32, 0.0f32, z, 0.025f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, 0.1f32] {
+            near.push_u32_le(q.to_bits())
+        }
+    }
+    let mesh = liquid_build(near.view_of(), near.view_of(), LiquidBuildSpec { fit: LiquidSurface3D { cell: 0.03 } })?.mesh
+    assert mesh.indices.len() > 0
+}
+
+test "bloodshot.liquid: stopped-clock liquid_shutter accepts empty velocity while moving shutter requires it" {
+    let g = Geometry3D {}
+    let empty_v: Vec<V3> = []
+    let stopped = g.liquid_shutter(LiquidMotion { mesh: Mesh3D.panel(), velocity: empty_v.clone() }, 0.0, 0.0, 0.0)?
+    assert stopped is .Some(id) && id.index == 0u32
+    let bad_m = Mesh3D.panel(); bad_m.positions[0] = v3(std.f32.NAN, 0.0, 0.0)
+    let r_mesh = try {
+        let _ = g.liquid_shutter(LiquidMotion { mesh: move bad_m, velocity: empty_v.clone() }, 0.0, 0.0, 0.0)?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    let r_bed = try {
+        let _ = g.liquid_shutter(LiquidMotion { mesh: Mesh3D.panel(), velocity: empty_v.clone() }, 0.0, 0.0, std.f32.NAN)?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    let r_move = try {
+        let _ = g.liquid_shutter(LiquidMotion { mesh: Mesh3D.panel(), velocity: move empty_v }, 0.0, 0.01, 0.0)?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, .. } => true, other => fail other
+    }
+    assert r_mesh && r_bed && r_move && g.spans.len() == 4
+}

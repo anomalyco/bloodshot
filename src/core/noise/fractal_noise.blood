@@ -1,0 +1,545 @@
+/// After Effects Fractal Noise parameter model, one pixel in layer space.
+/// `FractalNoise { seed: 7 }.pixel(x, y)` returns grey; `.sample(x, y)` also
+/// gives the analytic screen gradient. Offsets are pixels, clockwise rotation
+/// is degrees, scales/influence/contrast/brightness are percentages. At 100%
+/// a grid cell spans 64 px. Evolution is in revolutions, NOT degrees or time.
+///
+/// The 17 fractal recipes below are original mathematical approximations of
+/// the AE looks, not Adobe's private random sequence. Every interpolation mode
+/// visits the same evolving knots. Block holds spatially but still animates
+/// smoothly. Clip and WrapBack report zero slope at a clipping/folding cusp.
+namespace bloodshot
+
+@derive(Copy, Eq)
+pub enum FractalKind {
+    Basic
+    TurbulentSmooth
+    TurbulentBasic
+    TurbulentSharp
+    Dynamic
+    DynamicProgressive
+    DynamicTwist
+    Max
+    Smeary
+    Swirly
+    Rocky
+    Cloudy
+    Terrain
+    Subscale
+    SmallBumps
+    Strings
+    Threads
+}
+
+@derive(Copy, Eq)
+pub enum NoiseKind { Block, Linear, SoftLinear, Spline }
+
+@derive(Copy, Eq)
+pub enum NoiseOverflow { Clip, SoftClamp, WrapBack, AllowHdr }
+
+pub struct FractalNoise {
+    pub seed: u32 = 0
+    pub fractal_type: FractalKind = FractalKind.Basic
+    pub noise_type: NoiseKind = NoiseKind.SoftLinear
+    pub invert: bool = false
+    pub contrast: f32 = 100.0
+    pub brightness: f32 = 0.0
+    pub overflow: NoiseOverflow = NoiseOverflow.AllowHdr
+    pub rotation: f32 = 0.0
+    pub scale_x: f32 = 100.0
+    pub scale_y: f32 = 100.0
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub complexity: f32 = 6.0
+    pub sub_influence: f32 = 70.0
+    pub sub_scaling: f32 = 56.0
+    pub sub_rotation: f32 = 0.0
+    pub sub_offset_x: f32 = 0.0
+    pub sub_offset_y: f32 = 0.0
+    pub evolution: f64 = 0.0
+    pub cycle_evolution: bool = false
+    pub cycle_revolutions: u32 = 1
+}
+
+// ── Time and space interpolation ─────────────────────────────────────────────
+
+@derive(Copy)
+priv struct FractalPhase { zb: u32, z4: [u32; 4], wt: [f32; 4], has_frac: bool }
+@derive(Copy)
+priv struct FractalGrid { seed: u32, lw: u32, mode: NoiseKind, phase: FractalPhase }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_spline_w(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    [t * (-0.5 + t * (1.0 - 0.5 * t)), 1.0 + t2 * (-2.5 + 1.5 * t), t * (0.5 + t * (2.0 - 1.5 * t)), t2 * (-0.5 + 0.5 * t)]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_spline_dw(t: f32) -> [f32; 4] {
+    [-0.5 + t * (2.0 - 1.5 * t), t * (-5.0 + 4.5 * t), 0.5 + t * (4.0 - 4.5 * t), t * (-1.0 + 1.5 * t)]
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_make_phase(a: i32, b: i32, c: i32, d: i32, f: f32) -> FractalPhase {
+    FractalPhase {
+        zb: b.to_u32() * NOISE_CZ
+        z4: [a.to_u32() * NOISE_CZ, b.to_u32() * NOISE_CZ, c.to_u32() * NOISE_CZ, d.to_u32() * NOISE_CZ]
+        wt: if f == 0.0 { [0.0, 1.0, 0.0, 0.0] } else { fractal_spline_w(f) }
+        has_frac: f != 0.0
+    }
+}
+
+/// Four lattice steps per revolution. Reduce whole turns before converting to
+/// i32, then wrap the *integer knot indices* including both spline neighbours.
+/// Canonicalize phase to 24 fractional bits so e.g. 0.1 and 3.1 agree exactly.
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_phase(s: FractalNoise) -> FractalPhase {
+    if s.evolution == 0.0 { return fractal_make_phase(-1i32, 0i32, 1i32, 2i32, 0.0f32) }
+    let length = std.num.clamp<u32>(s.cycle_revolutions, 1, 268435456).to_i32()
+    let turns: f64 = if std.f64.is_finite(s.evolution) { s.evolution } else { 0.0 }
+    if s.cycle_evolution {
+        // Beyond 2^53 even adjacent whole turns cannot be distinguished.
+        if turns.abs() >= 9007199254740992.0 { turns = 0.0 }
+        let whole = std.f64.floor(turns)
+        turns = (whole.to_i64() % length.to_i64()).to_f64() + (turns - whole)
+    } else {
+        turns = std.num.clamp<f64>(turns, -268435456.0, 268435456.0)
+    }
+    let u = std.f64.floor(turns * 67108864.0 + 0.5) / 16777216.0
+    let k = std.f64.floor(u)
+    let i = k.to_i32()
+    let f = (u - k).to_f32()
+    if !s.cycle_evolution { return fractal_make_phase(i - 1, i, i + 1, i + 2, f) }
+    let period = length * 4
+    let b = i % period
+    if b < 0 { b += period }
+    fractal_make_phase((b + period - 1) % period, b, (b + 1) % period, (b + 2) % period, f)
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_knot(grid: FractalGrid, x: i32, y: i32) -> f32 {
+    let xyw = x.to_u32() * NOISE_CX + y.to_u32() * NOISE_CY + grid.lw
+    if !grid.phase.has_frac { return noise_u32_to_signed(noise_pcg1(grid.seed, xyw + grid.phase.zb)) }
+    let z4 = grid.phase.z4
+    let v = noise_signed4(grid.seed, std.simd.u32x4.splat(xyw) + std.simd.u32x4.from_array(z4))
+    (v * std.simd.f32x4.from_array(grid.phase.wt)).reduce_add()
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_pair_time(grid: FractalGrid, xb0: u32, xb1: u32, yw: u32) -> (f32, f32) {
+    let z = grid.phase.z4; let w = grid.phase.wt
+    let b0 = xb0 + yw; let b1 = xb1 + yw
+    let v = noise_signed8(grid.seed, std.simd.u32x8.from_array([
+        b0 + z[0], b0 + z[1], b0 + z[2], b0 + z[3],
+        b1 + z[0], b1 + z[1], b1 + z[2], b1 + z[3],
+    ]))
+    let p = (v * std.simd.f32x8.from_array([w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3]])).to_array()
+    (p[0] + p[1] + p[2] + p[3], p[4] + p[5] + p[6] + p[7])
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_spline_row(grid: FractalGrid, xb: [u32; 4], yw: u32, wx: simd<f32, 4>, dwx: simd<f32, 4>) -> (f32, f32) {
+    let row = if !grid.phase.has_frac {
+        let off = yw + grid.phase.zb
+        noise_signed4(grid.seed, std.simd.u32x4.from_array([xb[0] + off, xb[1] + off, xb[2] + off, xb[3] + off]))
+    } else {
+        let (k0, k1) = fractal_pair_time(grid, xb[0], xb[1], yw)
+        let (k2, k3) = fractal_pair_time(grid, xb[2], xb[3], yw)
+        std.simd.f32x4.from_array([k0, k1, k2, k3])
+    }
+    ((row * wx).reduce_add(), (row * dwx).reduce_add())
+}
+
+@derive(Copy)
+priv struct FractalDomain { x: NoiseSample, y: NoiseSample }
+
+/// Evaluate the 4x4 separable spline patch at cell `(ix, iy)` and offset `(fx, fy)`,
+/// returning `(value, d/dx, d/dy)` in grid coordinates.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_read_spline(grid: FractalGrid, ix: i32, iy: i32, fx: f32, fy: f32) -> (f32, f32, f32) {
+    let xb: [u32; 4] = [
+        (ix - 1i32).to_u32() * NOISE_CX,
+        ix.to_u32() * NOISE_CX,
+        (ix + 1i32).to_u32() * NOISE_CX,
+        (ix + 2i32).to_u32() * NOISE_CX,
+    ]
+    let wx = std.simd.f32x4.from_array(fractal_spline_w(fx))
+    let dwx = std.simd.f32x4.from_array(fractal_spline_dw(fx))
+    let r0 = fractal_spline_row(grid, xb, (iy - 1i32).to_u32() * NOISE_CY + grid.lw, wx, dwx)
+    let r1 = fractal_spline_row(grid, xb, iy.to_u32() * NOISE_CY + grid.lw, wx, dwx)
+    let r2 = fractal_spline_row(grid, xb, (iy + 1i32).to_u32() * NOISE_CY + grid.lw, wx, dwx)
+    let r3 = fractal_spline_row(grid, xb, (iy + 2i32).to_u32() * NOISE_CY + grid.lw, wx, dwx)
+    let wy = std.simd.f32x4.from_array(fractal_spline_w(fy))
+    let dwy = std.simd.f32x4.from_array(fractal_spline_dw(fy))
+    let vr = std.simd.f32x4.from_array([r0.0, r1.0, r2.0, r3.0])
+    let dr = std.simd.f32x4.from_array([r0.1, r1.1, r2.1, r3.1])
+    ((vr * wy).reduce_add(), (dr * wy).reduce_add(), (vr * dwy).reduce_add())
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_read_line(grid: FractalGrid, ix: i32, iy: i32, fx: f32, fy: f32) -> (f32, f32, f32) {
+    let x0 = ix.to_u32() * NOISE_CX; let x1 = (ix + 1i32).to_u32() * NOISE_CX
+    let yw0 = iy.to_u32() * NOISE_CY + grid.lw; let yw1 = (iy + 1i32).to_u32() * NOISE_CY + grid.lw
+    let (k00, k10, k01, k11) = if !grid.phase.has_frac {
+        let o0 = yw0 + grid.phase.zb; let o1 = yw1 + grid.phase.zb
+        let h = noise_pcg4(std.simd.u32x4.splat(grid.seed) ^ std.simd.u32x4.from_array([x0 + o0, x1 + o0, x0 + o1, x1 + o1])).to_array()
+        (noise_u32_to_signed(h[0]), noise_u32_to_signed(h[1]), noise_u32_to_signed(h[2]), noise_u32_to_signed(h[3]))
+    } else {
+        let (a0, a1) = fractal_pair_time(grid, x0, x1, yw0)
+        let (b0, b1) = fractal_pair_time(grid, x0, x1, yw1)
+        (a0, a1, b0, b1)
+    }
+    let (tx, dtx) = if grid.mode == NoiseKind.Linear { (fx, 1.0f32) } else { (fx * fx * (3.0 - 2.0 * fx), 6.0 * fx * (1.0 - fx)) }
+    let (ty, dty) = if grid.mode == NoiseKind.Linear { (fy, 1.0f32) } else { (fy * fy * (3.0 - 2.0 * fy), 6.0 * fy * (1.0 - fy)) }
+    let v0 = k10 - k00; let v1 = k11 - k01
+    let rb = k00 + tx * v0; let rc = k01 + tx * v1
+    let db = v0 * dtx; let dc = v1 * dtx
+    (rb + ty * (rc - rb), db + ty * (dc - db), (rc - rb) * dty)
+}
+
+/// Sample the grid in `grid.mode` (flat knot for `Block`, else separable interpolant)
+/// and pull both slopes through the domain (including any feedback warp).
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_read(grid: FractalGrid, p: FractalDomain) -> NoiseSample {
+    let x = noise_coord(p.x.value)
+    let y = noise_coord(p.y.value)
+    let ix = std.f32.floor(x).to_i32()
+    let iy = std.f32.floor(y).to_i32()
+    if grid.mode == NoiseKind.Block { return NoiseSample { value: fractal_knot(grid, ix, iy) } }
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let s = if grid.mode == NoiseKind.Spline {
+        fractal_read_spline(grid, ix, iy, fx, fy)
+    } else {
+        fractal_read_line(grid, ix, iy, fx, fy)
+    }
+    let g = p.x.gradient.scaled(s.1).add_scaled(p.y.gradient, s.2)
+    NoiseSample { value: s.0, gradient: g }
+}
+
+// ── Grid transforms and octave recipes ───────────────────────────────────────
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_add(a: NoiseSample, b: NoiseSample, k: f32) -> NoiseSample {
+    NoiseSample { value: a.value + k * b.value, gradient: a.gradient.add_scaled(b.gradient, k) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_map(s: NoiseSample, value: f32, slope: f32) -> NoiseSample {
+    NoiseSample { value, gradient: s.gradient.scaled(slope) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_scale(s: NoiseSample, k: f32) -> NoiseSample { fractal_map(s, s.value * k, k) }
+
+@derive(Copy)
+priv struct FractalAxes { c: f32, s: f32, sx: f32, sy: f32, ox: f32, oy: f32 }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_axes(rotation: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> FractalAxes {
+    let deg = noise_coord(rotation)
+    let (c, s) = if deg == 0.0 {
+        (1.0f32, 0.0f32)
+    } else {
+        let angle = (deg - 360.0 * std.f32.floor(deg / 360.0)) * 0.01745329252
+        (std.f32.cos(angle), std.f32.sin(angle))
+    }
+    FractalAxes {
+        c, s
+        sx: 100.0 / std.num.max<f32>(1.0, noise_coord(sx))
+        sy: 100.0 / std.num.max<f32>(1.0, noise_coord(sy))
+        ox: noise_coord(ox) * 0.015625, oy: noise_coord(oy) * 0.015625
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_transform(p: FractalDomain, a: FractalAxes) -> FractalDomain {
+    let x = NoiseSample { value: p.x.value - a.ox, gradient: p.x.gradient }
+    let y = NoiseSample { value: p.y.value - a.oy, gradient: p.y.gradient }
+    let u = fractal_scale(fractal_add(fractal_scale(x, a.c), y, a.s), a.sx)
+    let v = fractal_scale(fractal_add(fractal_scale(y, a.c), x, 0.0 - a.s), a.sy)
+    FractalDomain {
+        x: NoiseSample { value: noise_coord(u.value), gradient: u.gradient }
+        y: NoiseSample { value: noise_coord(v.value), gradient: v.gradient }
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_sin(s: NoiseSample, k: f32) -> NoiseSample {
+    let a = s.value * k
+    fractal_map(s, std.f32.sin(a), k * std.f32.cos(a))
+}
+
+/// Dynamic fields bend the grid before sampling. Progressive feeds coarser
+/// detail into the next layer. Twist bends along a rotating unit vector.
+@budget(max_heap_allocs: 0)
+priv fn fractal_bend(kind: FractalKind, grid: FractalGrid, p: FractalDomain, coarse: NoiseSample) -> FractalDomain {
+    let low = FractalDomain { x: fractal_scale(p.x, 0.65), y: fractal_scale(p.y, 0.65) }
+    let a = fractal_read(FractalGrid { seed: grid.seed ^ 0xb5297a4du32, ..grid }, low)
+    if kind == FractalKind.DynamicTwist {
+        let phase = a.value * 3.14159265
+        let u = fractal_map(a, std.f32.cos(phase), -3.14159265 * std.f32.sin(phase))
+        let v = fractal_sin(a, 3.14159265)
+        return FractalDomain { x: fractal_add(p.x, u, 0.45), y: fractal_add(p.y, v, 0.45) }
+    }
+    let b = fractal_read(FractalGrid { seed: grid.seed ^ 0x68bc21ebu32, ..grid }, low)
+    let u = fractal_add(p.x, a, 0.8)
+    let v = fractal_add(p.y, b, 0.8)
+    if kind == FractalKind.DynamicProgressive {
+        FractalDomain { x: fractal_add(u, coarse, 1.2), y: fractal_add(v, coarse, -0.7) }
+    } else { FractalDomain { x: u, y: v } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fractal_octave(kind: FractalKind, grid: FractalGrid, p: FractalDomain, coarse: NoiseSample) -> NoiseSample {
+    let domain = if kind == FractalKind.Dynamic || kind == FractalKind.DynamicProgressive || kind == FractalKind.DynamicTwist {
+        fractal_bend(kind, grid, p, coarse)
+    } else { p }
+    let s = fractal_read(grid, domain)
+    let v = s.value
+    let a = v.abs()
+    let sign: f32 = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+    match kind {
+        FractalKind.Basic | FractalKind.Max => s
+        FractalKind.Dynamic | FractalKind.DynamicProgressive | FractalKind.DynamicTwist => s
+        FractalKind.TurbulentSmooth => fractal_map(s, 2.0 * v * v - 1.0, 4.0 * v)
+        FractalKind.TurbulentBasic => fractal_map(s, 2.0 * a - 1.0, 2.0 * sign)
+        FractalKind.TurbulentSharp => {
+            let root = std.f32.sqrt(a)
+            fractal_map(s, 2.0 * root - 1.0, if root > 0.0 { sign / root } else { 0.0 })
+        }
+        FractalKind.Smeary => {
+            let u = fractal_scale(p.x, 0.28)
+            fractal_read(grid, FractalDomain { x: u, y: fractal_add(p.y, s, 0.35) })
+        }
+        FractalKind.Swirly => fractal_sin(fractal_add(s, coarse, 0.65), 6.2831853)
+        FractalKind.Rocky => {
+            let den = std.f32.sqrt(v * v + 0.025)
+            fractal_map(s, v / den, 0.025 / (den * den * den))
+        }
+        FractalKind.Cloudy => fractal_map(s, 1.0 - 0.5 * (1.0 - v) * (1.0 - v), 1.0 - v)
+        FractalKind.Terrain => fractal_add(s, fractal_sin(s, 12.5663706), -0.07957747)
+        FractalKind.Subscale => {
+            let detail = fractal_read(grid, FractalDomain { x: fractal_scale(p.x, 2.0), y: fractal_scale(p.y, 2.0) })
+            NoiseSample { value: v * detail.value, gradient: s.gradient.scaled(detail.value).add_scaled(detail.gradient, v) }
+        }
+        FractalKind.SmallBumps => {
+            let den = 1.0 + 12.0 * v * v
+            fractal_map(s, 1.0 - 2.0 / den, 48.0 * v / (den * den))
+        }
+        FractalKind.Strings => {
+            let den = 1.0 + 80.0 * v * v
+            fractal_map(s, 2.0 / den - 1.0, -320.0 * v / (den * den))
+        }
+        FractalKind.Threads => fractal_scale(fractal_sin(fractal_add(p.y, s, 0.33), 12.5663706), 0.45)
+    }
+}
+
+priv struct FractalPrepared {
+    seed: u32
+    fractal_type: FractalKind
+    noise_type: NoiseKind
+    overflow: NoiseOverflow
+    complexity: f32
+    influence: f32
+    gain: f32
+    bias: f32
+    axes: FractalAxes
+    child: FractalAxes
+    phase: FractalPhase
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_prepare(s: FractalNoise) -> FractalPrepared {
+    let complexity = std.num.clamp<f32>(noise_coord(s.complexity), 0.0, 20.0)
+    let influence = std.num.clamp<f32>(noise_coord(s.sub_influence) * 0.01, 0.0, 4.0)
+    let axes = fractal_axes(s.rotation, s.scale_x, s.scale_y, s.offset_x, s.offset_y)
+    let child = if complexity > 1.0 && influence != 0.0 {
+        let sub = std.num.max<f32>(10.0, noise_coord(s.sub_scaling))
+        fractal_axes(s.sub_rotation, sub, sub, s.sub_offset_x, s.sub_offset_y)
+    } else {
+        FractalAxes { c: 1.0, s: 0.0, sx: 1.0, sy: 1.0, ox: 0.0, oy: 0.0 }
+    }
+    let polarity: f32 = if s.invert { -1.0 } else { 1.0 }
+    let gain = polarity * noise_coord(s.contrast) * 0.005
+    let bias = 0.5 + noise_coord(s.brightness) * 0.01
+    let phase = if complexity > 0.0 { fractal_phase(s) } else { fractal_make_phase(0, 0, 0, 0, 0.0) }
+    FractalPrepared {
+        seed: s.seed, fractal_type: s.fractal_type, noise_type: s.noise_type, overflow: s.overflow
+        complexity, influence, gain, bias, axes, child, phase
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fractal_tone_prepared(pr: FractalPrepared, grey: NoiseSample) -> NoiseSample {
+    let v = pr.bias + pr.gain * grey.value
+    let raw = fractal_map(grey, v, pr.gain)
+    match pr.overflow {
+        NoiseOverflow.AllowHdr => raw
+        NoiseOverflow.Clip => {
+            if v <= 0.0 || v >= 1.0 { NoiseSample { value: ui.clamp01(v) } } else { raw }
+        }
+        NoiseOverflow.SoftClamp => {
+            let c = v - 0.5
+            let den = std.f32.sqrt(1.0 + 4.0 * c * c)
+            fractal_map(raw, 0.5 + c / den, 1.0 / (den * den * den))
+        }
+        NoiseOverflow.WrapBack => {
+            let q = v - 2.0 * std.f32.floor(v * 0.5)
+            let slope: f32 = if q == 0.0 || q == 1.0 { 0.0 } else if q < 1.0 { 1.0 } else { -1.0 }
+            fractal_map(raw, 1.0 - (q - 1.0).abs(), slope)
+        }
+    }
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn fractal_sample_prepared(pr: FractalPrepared, x: f32, y: f32) -> NoiseSample {
+    let layer = FractalDomain {
+        x: NoiseSample { value: noise_coord(x) * 0.015625, gradient: NoisePoint { x: 0.015625 } }
+        y: NoiseSample { value: noise_coord(y) * 0.015625, gradient: NoisePoint { y: 0.015625 } }
+    }
+    let p = fractal_transform(layer, pr.axes)
+    let amp: f32 = 1.0
+    let weight: f32 = 0.0
+    let grey = NoiseSample {}
+    for i in 0..20 {
+        let remaining = pr.complexity - i.to_f32()
+        if remaining <= 0.0 || amp == 0.0 { break }
+        let grid = FractalGrid { seed: pr.seed, lw: i.to_i32().to_u32() * NOISE_CW, mode: pr.noise_type, phase: pr.phase }
+        let sample = if pr.fractal_type == FractalKind.Basic {
+            fractal_read(grid, p)
+        } else {
+            fractal_octave(pr.fractal_type, grid, p, grey)
+        }
+        let amount = amp * ui.clamp01(remaining)
+        weight += amount
+        let k: f32 = if pr.fractal_type == FractalKind.Max && i > 0 {
+            if sample.value > grey.value { ui.clamp01(amount) } else { 0.0 }
+        } else { amount / std.num.max<f32>(weight, 1.0) }
+        grey = fractal_add(grey, fractal_add(sample, grey, -1.0), k)
+        if remaining <= 1.0 || pr.influence == 0.0 { break }
+        p = fractal_transform(p, pr.child)
+        amp *= pr.influence
+    }
+    let result = fractal_tone_prepared(pr, grey)
+    NoiseSample {
+        value: result.value
+        gradient: NoisePoint { x: noise_coord(result.gradient.x), y: noise_coord(result.gradient.y) }
+    }
+}
+
+/// A fractional last layer fades in with its fraction of the normal weight.
+/// A zero-layer field is neutral grey. `Max` takes the brighter layer, with the
+/// same fractional/influence control over the incoming difference.
+@budget(max_heap_allocs: 0)
+pub fn FractalNoise.sample(s: FractalNoise, x: f32, y: f32) -> NoiseSample {
+    fractal_sample_prepared(fractal_prepare(s), x, y)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FractalNoise.pixel(s: FractalNoise, x: f32, y: f32) -> f32 { s.sample(x, y).value }
+
+test "Fractal Noise modes share 64 px knots but use distinct interpolation" {
+    let base = FractalNoise { seed: 81, complexity: 1.0, noise_type: NoiseKind.Block }
+    let a = base.pixel(-64.0, 0.0)
+    let b = base.pixel(0.0, 0.0)
+    assert a == base.pixel(-0.25, 63.0)
+    let linear = FractalNoise { noise_type: NoiseKind.Linear, ..base }
+    let soft = FractalNoise { noise_type: NoiseKind.SoftLinear, ..base }
+    let spline = FractalNoise { noise_type: NoiseKind.Spline, ..base }
+    assert a == linear.pixel(-64.0, 0.0) && a == soft.pixel(-64.0, 0.0) && a == spline.pixel(-64.0, 0.0)
+    assert (linear.pixel(-48.0, 0.0) - (a + 0.25 * (b - a))).abs() < 0.000001
+    assert (soft.pixel(-48.0, 0.0) - (a + 0.15625 * (b - a))).abs() < 0.000001
+    assert spline.pixel(-48.0, 0.0) != soft.pixel(-48.0, 0.0)
+}
+
+test "cycle evolution wraps the spline and its neighbours exactly at positive and negative phases" {
+    for mode in [NoiseKind.Block, NoiseKind.Linear, NoiseKind.SoftLinear, NoiseKind.Spline] {
+        let base = FractalNoise { seed: 77, noise_type: mode, cycle_evolution: true, cycle_revolutions: 3, complexity: 4.5 }
+        for t in [-3.0f64, -0.113, 0.0, 0.1, 0.25, 2.994] {
+            let a = FractalNoise { evolution: t, ..base }.sample(347.5, -62.0)
+            let b = FractalNoise { evolution: t + 3.0, ..base }.sample(347.5, -62.0)
+            assert a == b
+        }
+        let start = base.pixel(47.5, 23.0)
+        assert start == FractalNoise { evolution: -3000000000.0, ..base }.pixel(47.5, 23.0)
+        let end = FractalNoise { evolution: 2.999999, ..base }.pixel(47.5, 23.0)
+        assert (start - end).abs() < 0.00001
+        assert start != FractalNoise { evolution: 1.0, ..base }.pixel(47.5, 23.0)
+        assert start != FractalNoise { cycle_evolution: false, evolution: 3.0, ..base }.pixel(47.5, 23.0)
+    }
+}
+
+test "Fractal Noise transform, subsettings and fractional complexity have layer-relative units" {
+    let base = FractalNoise { seed: 71, complexity: 1.0, evolution: 0.31 }
+    let moved = FractalNoise { scale_x: 200.0, scale_y: 50.0, offset_x: 14.0, offset_y: 31.0, ..base }
+    assert moved.pixel(36.0, 41.0) == base.pixel(11.0, 20.0)
+    let rotated = FractalNoise { rotation: 90.0, ..base }
+    assert (rotated.pixel(-20.0, 11.0) - base.pixel(11.0, 20.0)).abs() < 0.000001
+    let detail = FractalNoise {
+        complexity: 2.0, sub_influence: 50.0, sub_scaling: 50.0, sub_rotation: 90.0
+        sub_offset_x: 4.0, sub_offset_y: 6.0, ..base
+    }
+    let a = base.pixel(11.0, 20.0)
+    let b = detail.pixel(11.0, 20.0)
+    let c = FractalNoise { complexity: 1.5, ..detail }.pixel(11.0, 20.0)
+    assert a != b && (c - (a + 0.6 * (b - a))).abs() < 0.000001
+    assert a == FractalNoise { sub_influence: 0.0, complexity: 20.0, ..detail }.pixel(11.0, 20.0)
+    assert b != FractalNoise { sub_rotation: 0.0, ..detail }.pixel(11.0, 20.0)
+    assert b != FractalNoise { sub_offset_x: 0.0, ..detail }.pixel(11.0, 20.0)
+    assert b != FractalNoise { sub_scaling: 80.0, ..detail }.pixel(11.0, 20.0)
+    assert FractalNoise { complexity: 0.0 }.pixel(11.0, 20.0) == 0.5
+}
+
+test "Fractal Noise contrast, brightness, polarity and overflow have distinct transfer curves" {
+    let base = FractalNoise { seed: 1 }
+    let grey = base.pixel(45.0, 18.0)
+    let rev = FractalNoise { invert: true, ..base }.pixel(45.0, 18.0)
+    assert (grey + rev - 1.0).abs() < 0.000001
+    let s = FractalNoise { contrast: 0.0, brightness: 75.0 }
+    assert s.pixel(0.0, 0.0) == 1.25
+    assert FractalNoise { overflow: NoiseOverflow.Clip, ..s }.pixel(0.0, 0.0) == 1.0
+    assert FractalNoise { overflow: NoiseOverflow.WrapBack, ..s }.pixel(0.0, 0.0) == 0.75
+    assert FractalNoise { overflow: NoiseOverflow.WrapBack, brightness: -75.0, ..s }.pixel(0.0, 0.0) == 0.25
+    let soft = FractalNoise { overflow: NoiseOverflow.SoftClamp, ..s }.pixel(0.0, 0.0)
+    assert soft > 0.75 && soft < 1.0
+}
+
+test "every Fractal Noise recipe is finite, has screen-space gradients and loops for fractional complexity" {
+    let profile = FractalNoise {
+        seed: 173, complexity: 2.36, rotation: 28.0, scale_x: 117.0, scale_y: 79.0
+        sub_rotation: 18.0, sub_offset_y: 57.0, sub_influence: 60.0
+        evolution: -0.78, cycle_evolution: true, cycle_revolutions: 2
+    }
+    let h: f32 = 0.00390625
+    for kind in [
+        FractalKind.Basic, FractalKind.TurbulentSmooth, FractalKind.TurbulentBasic, FractalKind.TurbulentSharp,
+        FractalKind.Dynamic, FractalKind.DynamicProgressive, FractalKind.DynamicTwist, FractalKind.Max,
+        FractalKind.Smeary, FractalKind.Swirly, FractalKind.Rocky, FractalKind.Cloudy, FractalKind.Terrain,
+        FractalKind.Subscale, FractalKind.SmallBumps, FractalKind.Strings, FractalKind.Threads
+    ] {
+        for mode in [NoiseKind.Block, NoiseKind.Linear, NoiseKind.SoftLinear, NoiseKind.Spline] {
+            let s = FractalNoise { fractal_type: kind, noise_type: mode, ..profile }
+            let a = s.sample(31.5, -63.25)
+            let b = FractalNoise { evolution: 1.22, ..s }.sample(31.5, -63.25)
+            assert a == b && std.f32.is_finite(a.value)
+            let fd = (s.pixel(31.5 + h, -63.25) - s.pixel(31.5 - h, -63.25)) / (2.0 * h)
+            assert (a.gradient.x - fd).abs() < 0.001
+        }
+    }
+}
+
+test "degenerate Fractal Noise controls and 8K coordinates are bounded" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    let huge = std.f32.from_bits(0x7f7fffff)
+    let s = FractalNoise {
+        seed: 0xffffffff, scale_x: 0.0, scale_y: nan, rotation: huge, offset_x: nan
+        sub_influence: huge, sub_scaling: 0.0, complexity: huge, evolution: -1.0e100
+        cycle_evolution: true, cycle_revolutions: 0, overflow: NoiseOverflow.Clip
+    }
+    let a = s.sample(7680.0, 4320.0)
+    assert a.value >= 0.0 && a.value <= 1.0 && std.f32.is_finite(a.gradient.x)
+    assert s.sample(nan, huge) == s.sample(0.0, 268435456.0)
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    assert FractalNoise { evolution: inf }.pixel(0.0, 0.0) == FractalNoise {}.pixel(0.0, 0.0)
+}

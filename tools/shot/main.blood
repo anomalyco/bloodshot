@@ -1,0 +1,412 @@
+/// Plan a Bloodshot shot without building a film. Uses only `std`, reads no files, prints JSON.
+namespace shot
+
+priv struct Usage {
+    message: str
+    code: u8 = 2
+}
+
+priv fn bad(message: str) -> Usage { Usage { message: message.clone(), code: 2 } }
+priv fn help_exit(text: str) -> Usage { Usage { message: text.clone(), code: 0 } }
+
+priv const ROOT_HELP: str =
+    "usage: shot {cue,spring,lens,roll} [options]\n\nPlan a Bloodshot shot without building a film.\n\ncommands:\n  cue     frame, fixed Stage taps, audio offset and smear\n  spring  critical spring from rest to a position tolerance\n  lens    project a detail onto the gate, all lengths in mm\n  roll    budget a constant-rate serial render from a timed slice\n"
+
+priv const CUE_HELP: str =
+    "usage: shot cue frame [--fps N] [--hz N] [--deg N] [--taps N] [--step PX]\n\n  frame      zero-based frame number, e.g. f90\n  --fps N    output frames/s, 1-240 (default: 60)\n  --hz N     audio sample rate (default: 48000)\n  --deg N    shutter angle, 0-360 (default: 180)\n  --taps N   fixed outer samples, 1-16 (default: 1)\n  --step PX  distance per frame, pixels (default: 0.0)\n"
+
+priv const SPRING_HELP: str =
+    "usage: shot spring distance [--duration S] [--tolerance PX] [--fps N]\n\n  distance        travel in output pixels\n  --duration S    spring duration in seconds (default: 0.56)\n  --tolerance PX  remaining pixels (default: 0.5)\n  --fps N         output frames/s, 1-240 (default: 60)\n"
+
+priv const LENS_HELP: str =
+    "usage: shot lens --focal MM --depth MM --detail MM [--sensor MM] [--stop F] [--height PX]\n\n  --sensor MM  active sensor height (default: 24.0)\n  --focal MM   focal length (required)\n  --stop F     f-number (default: 5.6)\n  --depth MM   depth along optical axis (required)\n  --detail MM  size of detail in plane (required)\n  --height PX  output raster height in pixels (default: 1080)\n"
+
+priv const ROLL_HELP: str =
+    "usage: shot roll frames --window N --per-frame S [--setup S] [--width PX] [--height PX] [--bytes-px N]\n\n  frames         total output frames\n  --window N     maximum frames per roll (required)\n  --per-frame S  seconds per warm frame (required)\n  --setup S      seconds of overhead per roll (default: 0.0)\n  --width PX     output width in pixels (default: 1920)\n  --height PX    output height in pixels (default: 1080)\n  --bytes-px N   bytes per raw pixel across all plates (default: 4)\n"
+
+pub struct CueOut {
+    pub frame: u64
+    pub time_ns: u64
+    pub stage_taps_ns: Vec<u64>
+    pub exposure_ms: f64
+    pub first_audio_sample_per_channel: u64
+    pub samples_per_channel_this_frame: u64
+    pub smear_px_at_constant_speed: f64
+}
+
+@derive(Copy)
+pub struct SpringOut {
+    pub lead_frames: u64
+    pub lead_seconds: f64
+    pub remaining_px_at_lead: f64
+    pub remaining_px_at_duration: f64
+    pub peak_speed_px_per_second: f64
+}
+
+@derive(Copy)
+pub struct LensOut {
+    pub vertical_fov_deg: f64
+    pub pupil_radius_mm: f64
+    pub framed_height_mm: f64
+    pub mm_per_pixel: f64
+    pub detail_px: f64
+}
+
+@derive(Copy)
+pub struct RollOut {
+    pub rolls: u64
+    pub last_roll_start: u64
+    pub last_roll_stop_exclusive: u64
+    pub estimated_serial_seconds: f64
+    pub largest_roll_seconds: f64
+    pub raw_gib: f64
+}
+
+priv fn sample_at(f: u64, hz: u64, fps: u64) -> u64 {
+    (2 * f * hz + fps) / (2 * fps)
+}
+
+/// Mirror `src/core/time.blood`'s integer midpoint placement for fixed Stage taps.
+pub fn compute_cue(frame: u64, fps: u64, hz: u64, deg: u64, taps: u64, step: f64) -> CueOut {
+    let base = frame * 1_000_000_000 / fps
+    let width = (1_000_000_000 / fps) * deg / 360
+    let n = if width > 0 { taps } else { 1u64 }
+    let times: Vec<u64> = Vec.with_capacity(n)
+    let ni = n.to_i64()
+    for k in 0..n {
+        let offset = 2 * k.to_i64() + 1 - ni
+        let abs_off = if offset >= 0 { offset.to_u64() } else { (-offset).to_u64() }
+        let ns = (width * abs_off + n) / (2 * n)
+        let t = if offset >= 0 {
+            base + ns
+        } else if base > ns {
+            base - ns
+        } else {
+            0u64
+        }
+        times.push(t)
+    }
+    let pair = sample_at(frame, hz, fps)
+    CueOut {
+        frame,
+        time_ns: base,
+        stage_taps_ns: move times,
+        exposure_ms: 1000.0 * deg.to_f64() / (360.0 * fps.to_f64()),
+        first_audio_sample_per_channel: pair,
+        samples_per_channel_this_frame: sample_at(frame + 1, hz, fps) - pair,
+        smear_px_at_constant_speed: step * deg.to_f64() / 360.0,
+    }
+}
+
+priv fn spring_error(distance: f64, w: f64, fps: u64, frame_index: i64) -> f64 {
+    let q = w * frame_index.to_f64() / fps.to_f64()
+    distance * (1.0 + q) * std.f64.exp(-q)
+}
+
+/// Rest-to-rest critical damping; bounds position, not velocity.
+pub fn compute_spring(distance: f64, duration: f64, tolerance: f64, fps: u64) -> SpringOut {
+    let tau = std.f64.TAU
+    let w = tau / duration
+    let low: i64 = -1
+    let high: i64 = 1
+    while spring_error(distance, w, fps, high) > tolerance {
+        high *= 2
+    }
+    while high > low + 1 {
+        let mid = (low + high) / 2
+        // Match Python floor division when low + high is negative (here only -1 + 0 = -1, never reached since high > low + 1).
+        if spring_error(distance, w, fps, mid) <= tolerance {
+            high = mid
+        } else {
+            low = mid
+        }
+    }
+    let lead = high.to_u64()
+    SpringOut {
+        lead_frames: lead,
+        lead_seconds: lead.to_f64() / fps.to_f64(),
+        remaining_px_at_lead: spring_error(distance, w, fps, high),
+        remaining_px_at_duration: distance * (1.0 + tau) * std.f64.exp(-tau),
+        peak_speed_px_per_second: distance * w / std.f64.E,
+    }
+}
+
+/// Frontoparallel patch, on axis. Distances are axial, not slant range.
+pub fn compute_lens(sensor: f64, focal: f64, stop: f64, depth: f64, detail: f64, height: u64) -> LensOut {
+    let hf = height.to_f64()
+    let mm_per_px = depth * sensor / (focal * hf)
+    let fov_rad = 2.0 * std.f64.atan(sensor / (2.0 * focal))
+    LensOut {
+        vertical_fov_deg: fov_rad * 180.0 / std.f64.PI,
+        pupil_radius_mm: focal / (2.0 * stop),
+        framed_height_mm: mm_per_px * hf,
+        mm_per_pixel: mm_per_px,
+        detail_px: detail / mm_per_px,
+    }
+}
+
+/// Budget a constant-rate serial render from a timed slice.
+pub fn compute_roll(frames: u64, window: u64, per_frame: f64, setup: f64, width: u64, height: u64, bytes_px: u64) -> RollOut {
+    let windows = (frames + window - 1) / window
+    let largest = if frames < window { frames } else { window }
+    let raw_bytes = width.to_f64() * height.to_f64() * bytes_px.to_f64() * frames.to_f64()
+    RollOut {
+        rolls: windows,
+        last_roll_start: (windows - 1) * window,
+        last_roll_stop_exclusive: frames,
+        estimated_serial_seconds: frames.to_f64() * per_frame + windows.to_f64() * setup,
+        largest_roll_seconds: largest.to_f64() * per_frame + setup,
+        raw_gib: raw_bytes / 1073741824.0,
+    }
+}
+
+priv fn fmt_f64(x: f64) -> str fails { Usage } {
+    if !std.f64.is_finite(x) {
+        fail bad("out of range float value is not JSON compliant")
+    }
+    let w = std.json.Writer.new()
+    w.f64(if x == 0.0 { 0.0 } else { x })
+    let s = std.json.Writer.finish(move w)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        s.push(".0")
+    }
+    s
+}
+
+priv fn push_u64_field(mut out: str, key: str, val: u64, last: bool) {
+    out.push("  \"$key\": $val")
+    if !last { out.push(",") }
+    out.push("\n")
+}
+
+priv fn push_f64_field(mut out: str, key: str, val: f64, last: bool) fails { Usage } {
+    let s = fmt_f64(val)?
+    out.push("  \"$key\": $s")
+    if !last { out.push(",") }
+    out.push("\n")
+}
+
+pub fn format_cue(c: CueOut) -> str fails { Usage } {
+    let out = "{\n"
+    push_u64_field(mut out, "frame", c.frame, false)
+    push_u64_field(mut out, "time_ns", c.time_ns, false)
+    out.push("  \"stage_taps_ns\": [\n")
+    for i in 0..c.stage_taps_ns.len() {
+        out.push("    ${c.stage_taps_ns[i]}")
+        if i + 1 < c.stage_taps_ns.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push("  ],\n")
+    push_f64_field(mut out, "exposure_ms", c.exposure_ms, false)?
+    push_u64_field(mut out, "first_audio_sample_per_channel", c.first_audio_sample_per_channel, false)
+    push_u64_field(mut out, "samples_per_channel_this_frame", c.samples_per_channel_this_frame, false)
+    push_f64_field(mut out, "smear_px_at_constant_speed", c.smear_px_at_constant_speed, true)?
+    out.push("}\n")
+    out
+}
+
+pub fn format_spring(s: SpringOut) -> str fails { Usage } {
+    let out = "{\n"
+    push_u64_field(mut out, "lead_frames", s.lead_frames, false)
+    push_f64_field(mut out, "lead_seconds", s.lead_seconds, false)?
+    push_f64_field(mut out, "remaining_px_at_lead", s.remaining_px_at_lead, false)?
+    push_f64_field(mut out, "remaining_px_at_duration", s.remaining_px_at_duration, false)?
+    push_f64_field(mut out, "peak_speed_px_per_second", s.peak_speed_px_per_second, true)?
+    out.push("}\n")
+    out
+}
+
+pub fn format_lens(l: LensOut) -> str fails { Usage } {
+    let out = "{\n"
+    push_f64_field(mut out, "vertical_fov_deg", l.vertical_fov_deg, false)?
+    push_f64_field(mut out, "pupil_radius_mm", l.pupil_radius_mm, false)?
+    push_f64_field(mut out, "framed_height_mm", l.framed_height_mm, false)?
+    push_f64_field(mut out, "mm_per_pixel", l.mm_per_pixel, false)?
+    push_f64_field(mut out, "detail_px", l.detail_px, true)?
+    out.push("}\n")
+    out
+}
+
+pub fn format_roll(r: RollOut) -> str fails { Usage } {
+    let out = "{\n"
+    push_u64_field(mut out, "rolls", r.rolls, false)
+    push_u64_field(mut out, "last_roll_start", r.last_roll_start, false)
+    push_u64_field(mut out, "last_roll_stop_exclusive", r.last_roll_stop_exclusive, false)
+    push_f64_field(mut out, "estimated_serial_seconds", r.estimated_serial_seconds, false)?
+    push_f64_field(mut out, "largest_roll_seconds", r.largest_roll_seconds, false)?
+    push_f64_field(mut out, "raw_gib", r.raw_gib, true)?
+    out.push("}\n")
+    out
+}
+
+priv fn parse_float(text: str, label: str) -> f64 fails { Usage } {
+    let t = text.trim()
+    if t.is_empty() { fail bad("argument $label: invalid float value: '$text'") }
+    std.num.parse_f64(t) ?? fail bad("argument $label: invalid float value: '$text'")
+}
+
+priv fn parse_positive(text: str, label: str) -> f64 fails { Usage } {
+    let v = parse_float(text, label)?
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        fail bad("argument $label: expected a positive finite number")
+    }
+    v
+}
+
+priv fn parse_int(text: str, label: str) -> i64 fails { Usage } {
+    let t = text.trim()
+    if t.is_empty() { fail bad("argument $label: invalid int value: '$text'") }
+    std.num.parse_i64(t) ?? fail bad("argument $label: invalid int value: '$text'")
+}
+
+priv fn parse_count(text: str, label: str) -> u64 fails { Usage } {
+    let v = parse_int(text, label)?
+    if v < 1 { fail bad("argument $label: expected a positive integer") }
+    v.to_u64()
+}
+
+priv fn parse_frame(text: str) -> u64 fails { Usage } {
+    let raw = if text.starts_with("f") { text[1..text.len()].clone() } else { text.clone() }
+    let v = parse_int(raw, "frame")?
+    if v < 0 { fail bad("argument frame: use a zero-based frame") }
+    v.to_u64()
+}
+
+priv struct ParsedArgs {
+    pos: Vec<str>
+    opts: Map<str, str>
+}
+
+priv fn is_negative_number(tok: str) -> bool {
+    if tok.len() < 2 || tok.byte(0) != '-' { return false }
+    let b = tok.byte(1)
+    (b >= '0' && b <= '9') || b == '.'
+}
+
+priv fn split_args(args: [str], known: [str], help_text: str) -> ParsedArgs fails { Usage } {
+    let pos: Vec<str> = []
+    let opts: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < args.len {
+        let tok = args[i]
+        if tok == "-h" || tok == "--help" {
+            fail help_exit(help_text)
+        }
+        if tok.starts_with("--") {
+            let eq = tok.find("=") ?? std.u64.MAX
+            let key = if eq != std.u64.MAX { tok[0..eq].clone() } else { tok.clone() }
+            let ok = false
+            for k in known {
+                if k == key { ok = true }
+            }
+            if !ok { fail bad("unrecognized arguments: $tok") }
+            let val = if eq != std.u64.MAX {
+                tok[(eq + 1)..tok.len()].clone()
+            } else {
+                if i + 1 >= args.len { fail bad("argument $key: expected one argument") }
+                i += 1
+                args[i].clone()
+            }
+            opts.insert(move key, move val)
+        } else if tok.starts_with("-") && tok.len() > 1 && !is_negative_number(tok) {
+            fail bad("unrecognized arguments: $tok")
+        } else {
+            pos.push(tok.clone())
+        }
+        i += 1
+    }
+    ParsedArgs { pos: move pos, opts: move opts }
+}
+
+priv fn check_fps(fps: u64) fails { Usage } {
+    if fps > 240 { fail bad("use the film's integer frame rate in 1-240") }
+}
+
+pub fn run_cli(args: [str]) -> str fails { Usage } {
+    if args.len == 0 {
+        fail bad("the following arguments are required: command")
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" {
+        fail help_exit(ROOT_HELP)
+    }
+    let rest = args[1..args.len]
+    if cmd == "cue" {
+        let p = split_args(rest, ["--fps", "--hz", "--deg", "--taps", "--step"], CUE_HELP)?
+        if p.pos.len() == 0 { fail bad("the following arguments are required: frame") }
+        if p.pos.len() > 1 { fail bad("unrecognized arguments: ${p.pos[1]}") }
+        let frame = parse_frame(p.pos[0])?
+        let fps = if p.opts.lookup("--fps") is .Some(v) { parse_count(v, "--fps")? } else { 60u64 }
+        let hz = if p.opts.lookup("--hz") is .Some(v) { parse_count(v, "--hz")? } else { 48000u64 }
+        let deg_i = if p.opts.lookup("--deg") is .Some(v) { parse_int(v, "--deg")? } else { 180i64 }
+        let taps = if p.opts.lookup("--taps") is .Some(v) { parse_count(v, "--taps")? } else { 1u64 }
+        let step = if p.opts.lookup("--step") is .Some(v) { parse_float(v, "--step")? } else { 0.0 }
+        check_fps(fps)?
+        if taps > 16 || deg_i < 0 || deg_i > 360 || !std.f64.is_finite(step) || step < 0.0 {
+            fail bad("use 1-16 taps, 0-360 degrees and a finite nonnegative pixel distance")
+        }
+        return format_cue(compute_cue(frame, fps, hz, deg_i.to_u64(), taps, step))?
+    }
+    if cmd == "spring" {
+        let p = split_args(rest, ["--duration", "--tolerance", "--fps"], SPRING_HELP)?
+        if p.pos.len() == 0 { fail bad("the following arguments are required: distance") }
+        if p.pos.len() > 1 { fail bad("unrecognized arguments: ${p.pos[1]}") }
+        let distance = parse_positive(p.pos[0], "distance")?
+        let duration = if p.opts.lookup("--duration") is .Some(v) { parse_positive(v, "--duration")? } else { 0.56 }
+        let tolerance = if p.opts.lookup("--tolerance") is .Some(v) { parse_positive(v, "--tolerance")? } else { 0.5 }
+        let fps = if p.opts.lookup("--fps") is .Some(v) { parse_count(v, "--fps")? } else { 60u64 }
+        check_fps(fps)?
+        return format_spring(compute_spring(distance, duration, tolerance, fps))?
+    }
+    if cmd == "lens" {
+        let p = split_args(rest, ["--sensor", "--focal", "--stop", "--depth", "--detail", "--height"], LENS_HELP)?
+        if p.pos.len() > 0 { fail bad("unrecognized arguments: ${p.pos[0]}") }
+        let .Some(focal_s) = p.opts.lookup("--focal") else { fail bad("the following arguments are required: --focal") }
+        let .Some(depth_s) = p.opts.lookup("--depth") else { fail bad("the following arguments are required: --depth") }
+        let .Some(detail_s) = p.opts.lookup("--detail") else { fail bad("the following arguments are required: --detail") }
+        let sensor = if p.opts.lookup("--sensor") is .Some(v) { parse_positive(v, "--sensor")? } else { 24.0 }
+        let focal = parse_positive(focal_s, "--focal")?
+        let stop = if p.opts.lookup("--stop") is .Some(v) { parse_positive(v, "--stop")? } else { 5.6 }
+        let depth = parse_positive(depth_s, "--depth")?
+        let detail = parse_positive(detail_s, "--detail")?
+        let height = if p.opts.lookup("--height") is .Some(v) { parse_count(v, "--height")? } else { 1080u64 }
+        return format_lens(compute_lens(sensor, focal, stop, depth, detail, height))?
+    }
+    if cmd == "roll" {
+        let p = split_args(rest, ["--window", "--per-frame", "--setup", "--width", "--height", "--bytes-px"], ROLL_HELP)?
+        if p.pos.len() == 0 { fail bad("the following arguments are required: frames") }
+        if p.pos.len() > 1 { fail bad("unrecognized arguments: ${p.pos[1]}") }
+        let .Some(window_s) = p.opts.lookup("--window") else { fail bad("the following arguments are required: --window") }
+        let .Some(pf_s) = p.opts.lookup("--per-frame") else { fail bad("the following arguments are required: --per-frame") }
+        let frames = parse_count(p.pos[0], "frames")?
+        let window = parse_count(window_s, "--window")?
+        let per_frame = parse_positive(pf_s, "--per-frame")?
+        let setup = if p.opts.lookup("--setup") is .Some(v) { parse_float(v, "--setup")? } else { 0.0 }
+        let width = if p.opts.lookup("--width") is .Some(v) { parse_count(v, "--width")? } else { 1920u64 }
+        let height = if p.opts.lookup("--height") is .Some(v) { parse_count(v, "--height")? } else { 1080u64 }
+        let bytes_px = if p.opts.lookup("--bytes-px") is .Some(v) { parse_count(v, "--bytes-px")? } else { 4u64 }
+        if !std.f64.is_finite(setup) || setup < 0.0 {
+            fail bad("setup time must be finite and nonnegative")
+        }
+        return format_roll(compute_roll(frames, window, per_frame, setup, width, height, bytes_px))?
+    }
+    fail bad("argument command: invalid choice: '$cmd' (choose from 'cue', 'spring', 'lens', 'roll')")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let text = try { run_cli(args.view_of())? } catch {
+            Usage { message, code } => {
+                if code == 0 {
+                    std.sys.Stdio.write_out(message) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("shot: error: $message")
+                }
+                return code
+            },
+        }
+        std.sys.Stdio.write_out(text) ?? ()
+    }
+    0u8
+}

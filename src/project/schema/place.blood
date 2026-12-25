@@ -1,0 +1,479 @@
+/// Place a generator-only project as editable layers under one parent.
+///
+/// Handles input validation, window trimming,
+/// font relocation, group and clip ID remapping, markers, key shifting, and op emission.
+namespace bloodshot
+
+/// Parsed `project place` CLI arguments (raw argv after the verb).
+pub struct ProjPlArgs {
+    pub input: str, pub prefix: str, pub at: str, pub start: str, pub end: Option<str>, pub track: Option<i64>
+    pub transform: Option<str>, pub isolate: bool, pub blend: Option<str>, pub opacity: Option<f64>,
+    pub emit_ops: bool
+}
+pub struct ProjPlFont { pub id: str, pub path: str }
+
+priv fn proj_pl_has_str(items: [str], needle: str) -> bool {
+    for i in 0..items.len() { if items[i] == needle { return true } }
+    false
+}
+priv fn proj_pl_has_i64(items: [i64], needle: i64) -> bool {
+    for i in 0..items.len() { if items[i] == needle { return true } }
+    false
+}
+priv fn proj_pl_push_unique(mut out: Vec<str>, s: str) {
+    if !proj_pl_has_str(out.view_of(), s) { out.push(s.clone()) }
+}
+priv fn proj_pl_join(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+priv fn proj_pl_io_err(kind: std.sys.IoKind, path: str) -> ProjError {
+    proj_failed(proj_io_errno_message(kind, path, "cannot read file: $path"))
+}
+priv fn proj_pl_float_flag(args: [str], mut i: u64, flag: str) -> f64 fails { ProjError } {
+    let raw = proj_take_flag_val(args, mut i, flag)?
+    match proj_ld_py_float(raw) {
+        .Some(v) => v
+        .None => fail proj_problem("usage", "command", "argument ${flag}: invalid float value: '${raw}'; see bloodshot project --help")
+    }
+}
+priv fn proj_pl_int_flag(args: [str], mut i: u64, flag: str) -> i64 fails { ProjError } {
+    let raw = proj_take_flag_val(args, mut i, flag)?
+    try { std.num.parse_i64(raw.trim())? } catch {
+        std.Malformed { .. } => fail proj_delegate("invalid ${flag} value")
+        std.Overflow { .. } => fail proj_delegate("invalid ${flag} value")
+    }
+}
+priv fn proj_pl_parse_args(args: [str]) -> ProjPlArgs fails { ProjError } {
+    let input: Option<str> = .None; let prefix: Option<str> = .None
+    let at: str = "0"; let start: str = "0"
+    let end: Option<str> = .None; let track: Option<i64> = .None
+    let transform: Option<str> = .None; let isolate = false
+    let blend: Option<str> = .None; let opacity: Option<f64> = .None; let emit_ops = false
+    let extras: Vec<str> = []; let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { i += 1; continue }
+        else if a == "--input" || a.starts_with("--input=") { input = .Some(proj_take_flag_val(args, mut i, "--input")?) }
+        else if a == "--prefix" || a.starts_with("--prefix=") { prefix = .Some(proj_take_flag_val(args, mut i, "--prefix")?) }
+        else if a == "--at" || a.starts_with("--at=") { at = proj_take_flag_val(args, mut i, "--at")? }
+        else if a == "--from" || a.starts_with("--from=") { start = proj_take_flag_val(args, mut i, "--from")? }
+        else if a == "--to" || a.starts_with("--to=") { end = .Some(proj_take_flag_val(args, mut i, "--to")?) }
+        else if a == "--track" || a.starts_with("--track=") { track = .Some(proj_pl_int_flag(args, mut i, "--track")?) }
+        else if a == "--transform" || a.starts_with("--transform=") { transform = .Some(proj_take_flag_val(args, mut i, "--transform")?) }
+        else if a == "--isolate" { isolate = true }
+        else if a == "--blend" || a.starts_with("--blend=") {
+            let braw = proj_take_flag_val(args, mut i, "--blend")?
+            if !proj_is_blend(braw) {
+                fail proj_problem(
+                    "usage",
+                    "command",
+                    "argument --blend: invalid choice: ${proj_ops_py_repr(braw)} (choose from 'normal', 'multiply', 'screen', 'overlay', 'add', 'difference', 'soft_light', 'darken', 'lighten', 'matte'); see bloodshot project --help"
+                )
+            }
+            blend = .Some(braw)
+        }
+        else if a == "--opacity" || a.starts_with("--opacity=") { opacity = .Some(proj_pl_float_flag(args, mut i, "--opacity")?) }
+        else if a == "--emit-ops" { emit_ops = true }
+        else { extras.push(a.clone()) }
+        i += 1
+    }
+    let missing: Vec<str> = []
+    if input is .None { missing.push("--input") }
+    if prefix is .None { missing.push("--prefix") }
+    if missing.len() > 0 {
+        let joined = proj_pl_join(missing.view_of(), ", ")
+        fail proj_problem("usage", "command", "the following arguments are required: $joined; see bloodshot project --help")
+    }
+    if extras.len() > 0 {
+        let joined = proj_pl_join(extras.view_of(), " ")
+        fail proj_problem("usage", "command", "unrecognized arguments: $joined; see bloodshot project --help")
+    }
+    let .Some(in_val) = input else { fail proj_failed("missing input") }
+    let .Some(pre_val) = prefix else { fail proj_failed("missing prefix") }
+    ProjPlArgs {
+        input: in_val, prefix: pre_val, at: at, start: start, end: end, track: track,
+        transform: transform, isolate: isolate, blend: blend, opacity: opacity, emit_ops: emit_ops,
+    }
+}
+priv fn proj_pl_parent(prefix: str, root: str, item: PJson) -> str {
+    let pv = pjson_get(item, "parent") ?? PJson.Null
+    if pjson_truthy(pv) { let p = pjson_as_str(pv) ?? ""; "${prefix}.g.${p}" } else { root.clone() }
+}
+priv fn proj_pl_ancestors(group_entries: [PJsonEntry], clip: PJson) -> Vec<str> fails { ProjError } {
+    proj_require(pjson_is_obj(clip), "clip", "expected a clip object")?
+    let pv = pjson_get(clip, "parent") ?? PJson.Null
+    if pjson_is_null(pv) { return [] }
+    let pname = pjson_as_str(pv) ?? ""
+    let chain = proj_group_chain(group_entries, pname, "clip.parent", Map.new<str, u64>())?
+    proj_require(chain.len() <= 64u64, "clip.parent", "expected at most 64 ancestors")?
+    chain
+}
+priv fn proj_pl_shift_group_keys(group: PJson, shift: i64) -> PJson {
+    let tv = pjson_get(group, "transform") ?? PJson.Null
+    if !pjson_is_obj(tv) { return group.clone() }
+    let tentries = pjson_obj_entries(tv); let out: Vec<PJsonEntry> = []
+    for i in 0..tentries.len() {
+        let key = tentries[i].key.clone(); let val = pjson_clone(tentries[i].value)
+        let nv: PJson = if pjson_is_arr(val) {
+            let items = pjson_arr_items(val); let keys_out: Vec<PJson> = []
+            for j in 0..items.len() {
+                let kv = pjson_clone(items[j]); let at = pjson_get_i64(kv, "at") ?? 0
+                keys_out.push(pjson_with_field(kv, "at", PJson.Int(at + shift)))
+            }
+            PJson.Arr(move keys_out)
+        } else { pjson_clone(val) }
+        pjson_obj_push(mut out, key, move nv)
+    }
+    pjson_with_field(group, "transform", PJson.Obj(move out))
+}
+priv fn proj_pl_font_path(fonts: [ProjPlFont], name: str) -> str {
+    for i in 0..fonts.len() { if fonts[i].id == name { return fonts[i].path.clone() } }
+    ""
+}
+priv fn proj_pl_remap(tracks: [i64], base_track: i64, old: i64) -> i64 {
+    for i in 0..tracks.len() { if tracks[i] == old { return base_track + i.to_i64() } }
+    base_track
+}
+priv fn proj_pl_input(path: str, host: PJson) -> (PJson, Vec<ProjPlFont>)
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let resolved = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+    let text = try { std.sys.Fs.read_text(resolved)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_pl_io_err(kind, resolved)
+        std.Malformed { .. } => fail proj_failed("invalid UTF-8 in file: $resolved")
+    }
+    let child = proj_parse_json(text)?
+    let shape_ok = pjson_is_obj(child) && pjson_is_obj(pjson_get(child, "media") ?? PJson.Null)
+        && pjson_is_arr(pjson_get(child, "clips") ?? PJson.Null)
+    proj_require(shape_ok, "input", "expected a project with media and clips")?
+    let media_obj = pjson_get(pjson_clone(child), "media") ?? PJson.Null
+    let media_entries = pjson_obj_entries(media_obj)
+    for i in 0..media_entries.len() {
+        let name = media_entries[i].key.clone()
+        proj_require(pjson_is_obj(pjson_clone(media_entries[i].value)), "input.media.$name", "only inline generators can be placed")?
+    }
+    let clips = pjson_arr_items(pjson_get(pjson_clone(child), "clips") ?? PJson.Null)
+    for i in 0..clips.len() {
+        let clip = pjson_clone(clips[i])
+        let pin_ok = !pjson_is_obj(clip) || !pjson_has(clip, "pin")
+            || pjson_is_null(pjson_get(clip, "pin") ?? PJson.Null)
+        proj_require(pjson_is_obj(clip) && pin_ok, "input.clips[$i]", "expected a clip without a tracking pin")?
+    }
+    let parent = std.path.parent(resolved) ?? "."
+    let val = proj_validate_doc(pjson_clone(child), parent, false)?
+    proj_require(pjson_eq_py(pjson_get(pjson_clone(child), "size") ?? PJson.Null,
+                             pjson_get(pjson_clone(host), "size") ?? PJson.Null),
+                 "input.size", "canvas must match the host")?
+    let cr = proj_rate_of(pjson_clone(child))?; let hr = proj_rate_of(pjson_clone(host))?
+    proj_require(rat_eq(cr, hr), "input.rate", "rate must match the host")?
+    if proj_uses_shutter(pjson_clone(child)) {
+        let same = true; let keys = ["shutter_deg", "shutter_samples"]
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let cv = pjson_get(pjson_clone(child), k) ?? PJson.Null
+            let hv = pjson_get(pjson_clone(host), k) ?? PJson.Null
+            if !pjson_eq_py(cv, hv) { same = false }
+        }
+        proj_require(same, "input.shutter", "match the host shutter or reset it on the input before placement")?
+    }
+    let fonts: Vec<ProjPlFont> = []
+    for i in 0..val.media.len() {
+        let fv = pjson_get(pjson_clone(val.media[i].json), "font") ?? PJson.Null
+        if pjson_is_obj(fv) {
+            fonts.push(ProjPlFont { id: val.media[i].id.clone(), path: pjson_get_str(fv, "path") ?? "" })
+        }
+    }
+    (child, fonts)
+}
+priv fn proj_pl_window(child: PJson, start: i64, end: i64) -> Vec<PJson> fails { ProjError } {
+    let child_clips = pjson_arr_items(pjson_get(pjson_clone(child), "clips") ?? PJson.Null)
+    let kept: Vec<PJson> = []; let kept_ids: Vec<str> = []; let trims: Vec<PJson> = []
+    for i in 0..child_clips.len() {
+        let clip = pjson_clone(child_clips[i]); let cid = pjson_get_str(clip, "id") ?? ""
+        let a = pjson_get_i64(clip, "at") ?? 0
+        let b = a + (pjson_get_i64(clip, "duration") ?? 0)
+        if a >= end || b <= start { continue }
+        kept.push(pjson_clone(clip)); kept_ids.push(cid.clone())
+        if a < start || b > end {
+            let s = if a > start { a } else { start }; let e = if b < end { b } else { end }
+            let tr: Vec<PJsonEntry> = []
+            pjson_obj_push(mut tr, "op", PJson.Str("trim")); pjson_obj_push(mut tr, "id", PJson.Str(cid))
+            pjson_obj_push(mut tr, "start", PJson.Int(s)); pjson_obj_push(mut tr, "end", PJson.Int(e))
+            trims.push(PJson.Obj(move tr))
+        }
+    }
+    proj_require(kept.len() > 0, "range", "no clips in the selected input range")?
+    for i in 0..child_clips.len() {
+        let clip = pjson_clone(child_clips[i]); let matte = pjson_get(clip, "matte") ?? PJson.Null
+        if pjson_truthy(matte) {
+            let src = pjson_get_str(pjson_clone(matte), "clip") ?? ""
+            let cid = pjson_get_str(pjson_clone(clip), "id") ?? ""
+            let in_c = proj_pl_has_str(kept_ids.view_of(), cid)
+            let in_s = proj_pl_has_str(kept_ids.view_of(), src)
+            proj_require(in_c == in_s, "range",
+                         "keep matte ${proj_ops_py_repr(src)} and consumer ${proj_ops_py_repr(cid)} in the same window")?
+        }
+    }
+    let sliced_in = pjson_with_field(pjson_clone(child), "clips", PJson.Arr(kept))
+    let sliced = try { proj_ops_apply(sliced_in, PJson.Arr(trims), false)? } catch {
+        ProjError { code, field, message, extra } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail proj_problem("invalid", "range", message)
+        }
+    }
+    pjson_arr_items(pjson_get(sliced, "clips") ?? PJson.Null)
+}
+/// Plan a placed instance; returns `(plan_json, emit_ops)`.
+priv fn proj_pl_plan(doc: PJson, project_path: str, args: [str]) -> (PJson, bool)
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let _ = project_path.len()
+    let pargs = proj_pl_parse_args(args)?
+    let prefix = pargs.prefix.clone()
+    proj_identifier_str(prefix, "prefix")?
+    // Group, generate and marker ops are upserts. Reserve the whole namespace first.
+    let occupied: Vec<str> = []
+    let doc_media = pjson_obj_entries(pjson_get(pjson_clone(doc), "media") ?? PJson.Null)
+    for i in 0..doc_media.len() { proj_pl_push_unique(mut occupied, doc_media[i].key.clone()) }
+    let doc_groups = pjson_obj_entries(pjson_get(pjson_clone(doc), "groups") ?? PJson.Null)
+    for i in 0..doc_groups.len() { proj_pl_push_unique(mut occupied, doc_groups[i].key.clone()) }
+    let doc_markers = pjson_obj_entries(pjson_get(pjson_clone(doc), "markers") ?? PJson.Null)
+    for i in 0..doc_markers.len() { proj_pl_push_unique(mut occupied, doc_markers[i].key.clone()) }
+    let doc_clips = pjson_arr_items(pjson_get(pjson_clone(doc), "clips") ?? PJson.Null)
+    for i in 0..doc_clips.len() { proj_pl_push_unique(mut occupied, pjson_get_str(pjson_clone(doc_clips[i]), "id") ?? "") }
+    let pref_dot = "${prefix}."; let clash = false
+    for i in 0..occupied.len() { if occupied[i] == prefix || occupied[i].starts_with(pref_dot) { clash = true } }
+    proj_require(!clash, "prefix", "instance prefix already in use; choose another --prefix")?
+
+    let (child, media_entries) = proj_pl_input(pargs.input, pjson_clone(doc))?
+    let at = proj_frame_at(pargs.at, pjson_clone(doc))?
+    let start = proj_frame_at(pargs.start, pjson_clone(child))?
+    let extent = proj_extent(pjson_clone(child))
+    let end = match pargs.end.clone() {
+        .Some(es) => proj_frame_at(es, pjson_clone(child))?
+        .None => extent
+    }
+    proj_require(start >= 0 && start < end && end <= extent, "range",
+                 "expected a nonempty input range within [0,$extent)")?
+    let shift = at - start
+    let _ = proj_integer(PJson.Int(end + shift), "at", 0, PROJ_MAX_FRAME)?
+
+    let clips = proj_pl_window(pjson_clone(child), start, end)?
+    let clip_keys: Vec<str> = []
+    for i in 0..clips.len() { clip_keys.push(pjson_get_str(pjson_clone(clips[i]), "id") ?? "") }
+    let used: Vec<str> = []
+    for i in 0..clips.len() {
+        proj_pl_push_unique(mut used, pjson_get_str(pjson_clone(clips[i]), "src") ?? "")
+    }
+    let child_media_v = pjson_get(pjson_clone(child), "media") ?? PJson.Obj([])
+    let snap = used.len()
+    for i in 0..snap {
+        let k = used[i].clone()
+        let src_entry = pjson_get(pjson_clone(child_media_v), k) ?? PJson.Null
+        if pjson_has(src_entry, "text_path") {
+            let tp = pjson_get_str(pjson_clone(src_entry), "text_path") ?? ""
+            proj_pl_push_unique(mut used, tp)
+        }
+    }
+    let child_groups_v = pjson_get(pjson_clone(child), "groups") ?? PJson.Obj([])
+    let child_groups = pjson_obj_entries(child_groups_v)
+    let parents: Vec<str> = []
+    for i in 0..clips.len() {
+        let chain = proj_pl_ancestors(child_groups.view_of(), pjson_clone(clips[i]))?
+        for j in 0..chain.len() { proj_pl_push_unique(mut parents, chain[j].clone()) }
+    }
+    let max_track: i64 = -1
+    for i in 0..doc_clips.len() {
+        let t = pjson_get_i64(pjson_clone(doc_clips[i]), "track") ?? 0
+        if t > max_track { max_track = t }
+    }
+    let track = match pargs.track {
+        .Some(t) => t
+        .None => max_track + 1
+    }
+    let tracks: Vec<i64> = []
+    for i in 0..clips.len() {
+        let t = pjson_get_i64(pjson_clone(clips[i]), "track") ?? 0
+        if !proj_pl_has_i64(tracks.view_of(), t) { tracks.push(t) }
+    }
+    tracks.sort_by(|a: i64, b: i64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let track_hi = 65536i64 - tracks.len().to_i64()
+    let _ = proj_integer(PJson.Int(track), "track", 0, track_hi)?
+
+    let root = "${prefix}.root"
+    let transform = match pargs.transform.clone() {
+        .Some(ts) => proj_parse_json(ts)?
+        .None => PJson.Obj([])
+    }
+    proj_require(pjson_is_obj(transform), "transform", "expected a group transform object")?
+    let placement_entries: Vec<PJsonEntry> = []
+    let blend_opt = pargs.blend.clone(); let opacity_opt = pargs.opacity
+    if pargs.isolate {
+        let isolated_parent = false
+        for i in 0..parents.len() {
+            let pname = parents[i].clone()
+            for j in 0..child_groups.len() {
+                if child_groups[j].key == pname {
+                    let iv = pjson_get(pjson_clone(child_groups[j].value), "isolate") ?? PJson.Null
+                    if pjson_truthy(iv) { isolated_parent = true }
+                }
+            }
+        }
+        proj_require(!isolated_parent, "input.groups",
+                     "nested isolation is not supported; omit --isolate or remove the input isolation")?
+        let mut_transform = transform
+        match opacity_opt {
+            .Some(op) => {
+                proj_require(!pjson_has(mut_transform, "opacity"), "opacity", "set --opacity or transform.opacity, not both")?
+                mut_transform = pjson_with_field(mut_transform, "opacity", PJson.Float(op))
+            }
+            .None => ()
+        }
+        pjson_obj_push(mut placement_entries, "transform", mut_transform)
+        pjson_obj_push(mut placement_entries, "isolate", PJson.Bool(true))
+        match blend_opt.clone() { .Some(b) => pjson_obj_push(mut placement_entries, "blend", PJson.Str(b)), .None => () }
+    } else {
+        proj_require(blend_opt.is_none() && opacity_opt.is_none() && !pjson_has(transform, "opacity"),
+                     "transform", "group blend and opacity require --isolate")?
+        pjson_obj_push(mut placement_entries, "transform", pjson_clone(transform))
+    }
+
+    let rev_doc = proj_revision(pjson_clone(doc))?; let edits: Vec<PJson> = []
+    let guard: Vec<PJsonEntry> = []
+    pjson_obj_push(mut guard, "op", PJson.Str("guard")); pjson_obj_push(mut guard, "revision", PJson.Str(rev_doc.clone()))
+    edits.push(PJson.Obj(move guard))
+    let group_op: Vec<PJsonEntry> = []
+    pjson_obj_push(mut group_op, "op", PJson.Str("group")); pjson_obj_push(mut group_op, "id", PJson.Str(root.clone()))
+    pjson_obj_push(mut group_op, "group", PJson.Obj(move placement_entries))
+    edits.push(PJson.Obj(move group_op))
+
+    let child_media_entries = pjson_obj_entries(pjson_clone(child_media_v))
+    for i in 0..child_media_entries.len() {
+        let name = child_media_entries[i].key.clone()
+        if !proj_pl_has_str(used.view_of(), name) { continue }
+        let key = "${prefix}.m.${name}"
+        proj_identifier_str(key, "media")?
+        let mut_src = pjson_clone(child_media_entries[i].value)
+        if proj_file_source(pjson_clone(mut_src)).is_some() {
+            let font_path = proj_pl_font_path(media_entries.view_of(), name)
+            mut_src = pjson_with_field(mut_src, "font", PJson.Str(font_path))
+        }
+        if pjson_has(mut_src, "text_path") {
+            let tp = pjson_get_str(pjson_clone(mut_src), "text_path") ?? ""
+            mut_src = pjson_with_field(mut_src, "text_path", PJson.Str("${prefix}.m.${tp}"))
+        }
+        let gen: Vec<PJsonEntry> = []
+        pjson_obj_push(mut gen, "op", PJson.Str("generate")); pjson_obj_push(mut gen, "id", PJson.Str(key))
+        pjson_obj_push(mut gen, "source", mut_src)
+        edits.push(PJson.Obj(move gen))
+    }
+    for i in 0..child_groups.len() {
+        let name = child_groups[i].key.clone()
+        if !proj_pl_has_str(parents.view_of(), name) { continue }
+        let original = pjson_clone(child_groups[i].value)
+        let new_parent = proj_pl_parent(prefix, root, pjson_clone(original))
+        let mut_group = pjson_with_field(original, "parent", PJson.Str(new_parent))
+        mut_group = proj_pl_shift_group_keys(mut_group, shift)
+        let gop: Vec<PJsonEntry> = []
+        pjson_obj_push(mut gop, "op", PJson.Str("group"))
+        pjson_obj_push(mut gop, "id", PJson.Str("${prefix}.g.${name}"))
+        pjson_obj_push(mut gop, "group", mut_group)
+        edits.push(PJson.Obj(move gop))
+    }
+
+    let mut_clips = clips
+    for ci in 0..mut_clips.len() {
+        let name = clip_keys[ci].clone(); let old = pjson_clone(mut_clips[ci])
+        let new_id = "${prefix}.c.${name}"
+        let old_src = pjson_get_str(pjson_clone(old), "src") ?? ""
+        let new_src = "${prefix}.m.${old_src}"
+        let new_at = (pjson_get_i64(pjson_clone(old), "at") ?? 0) + shift
+        let old_track = pjson_get_i64(pjson_clone(old), "track") ?? 0
+        let new_track = proj_pl_remap(tracks.view_of(), track, old_track)
+        let new_parent = proj_pl_parent(prefix, root, pjson_clone(old))
+        let mut_clip = pjson_with_field(old, "id", PJson.Str(new_id.clone()))
+        mut_clip = pjson_with_field(mut_clip, "src", PJson.Str(new_src))
+        mut_clip = pjson_with_field(mut_clip, "at", PJson.Int(new_at))
+        mut_clip = pjson_with_field(mut_clip, "track", PJson.Int(new_track))
+        mut_clip = pjson_with_field(mut_clip, "parent", PJson.Str(new_parent))
+        proj_identifier_str(new_id, "clips")?
+        let matte = pjson_get(pjson_clone(mut_clip), "matte") ?? PJson.Null
+        if pjson_truthy(matte) {
+            let mclip = pjson_get_str(pjson_clone(matte), "clip") ?? ""
+            let new_matte = pjson_with_field(matte, "clip", PJson.Str("${prefix}.c.${mclip}"))
+            mut_clip = pjson_with_field(mut_clip, "matte", new_matte)
+        }
+        let add_op: Vec<PJsonEntry> = []
+        pjson_obj_push(mut add_op, "op", PJson.Str("add")); pjson_obj_push(mut add_op, "clip", pjson_clone(mut_clip))
+        edits.push(PJson.Obj(move add_op))
+        mut_clips[ci] = mut_clip
+    }
+
+    let marker_ops: Vec<PJson> = []
+    let markers_resolved = proj_marker_frames(pjson_clone(child))?
+    for mi in 0..markers_resolved.len() {
+        let name = markers_resolved[mi].key.clone()
+        let frame = pjson_as_i64(pjson_clone(markers_resolved[mi].value)) ?? 0
+        if !(frame >= start && frame < end) { continue }
+        let key = "${prefix}.marker.${name}"
+        proj_identifier_str(key, "markers")?
+        let raw_markers = pjson_get(pjson_clone(child), "markers") ?? PJson.Null
+        let value = pjson_get(pjson_clone(raw_markers), name) ?? PJson.Null
+        if !pjson_is_obj(value) {
+            let mop: Vec<PJsonEntry> = []
+            pjson_obj_push(mut mop, "op", PJson.Str("marker")); pjson_obj_push(mut mop, "name", PJson.Str(key))
+            pjson_obj_push(mut mop, "at", PJson.Int(frame + shift))
+            marker_ops.push(PJson.Obj(move mop)); continue
+        }
+        let ref_clip = pjson_get_str(pjson_clone(value), "clip") ?? ""
+        let found: Option<u64> = .None
+        for ci in 0..clip_keys.len() { if clip_keys[ci] == ref_clip { found = .Some(ci) } }
+        let .Some(ci) = found else {
+            fail proj_problem("invalid", "markers.$name", "marker refers to a clip outside the input range")
+        }
+        let clip = pjson_clone(mut_clips[ci])
+        let edge = pjson_get_str(pjson_clone(value), "edge") ?? "start"
+        let cid = pjson_get_str(pjson_clone(clip), "id") ?? ""
+        let cat = pjson_get_i64(pjson_clone(clip), "at") ?? 0
+        let cdur = pjson_get_i64(pjson_clone(clip), "duration") ?? 0
+        let anchor = cat + (if edge == "end" { cdur } else { 0 })
+        let mop: Vec<PJsonEntry> = []
+        pjson_obj_push(mut mop, "op", PJson.Str("marker")); pjson_obj_push(mut mop, "name", PJson.Str(key))
+        pjson_obj_push(mut mop, "clip", PJson.Str(cid)); pjson_obj_push(mut mop, "edge", PJson.Str(edge))
+        pjson_obj_push(mut mop, "offset", PJson.Int(frame + shift - anchor))
+        marker_ops.push(PJson.Obj(move mop))
+    }
+    let marker_count = marker_ops.len().to_i64()
+    for i in 0..marker_ops.len() { edits.push(pjson_clone(marker_ops[i])) }
+
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "revision", PJson.Str(rev_doc))
+    pjson_obj_push(mut out, "input_revision", PJson.Str(proj_revision(pjson_clone(child))?))
+    pjson_obj_push(mut out, "prefix", PJson.Str(prefix.clone()))
+    pjson_obj_push(mut out, "root", PJson.Str(root.clone()))
+    pjson_obj_push(mut out, "at", PJson.Int(at))
+    pjson_obj_push(mut out, "from", PJson.Int(start))
+    pjson_obj_push(mut out, "to", PJson.Int(end))
+    pjson_obj_push(mut out, "duration", PJson.Int(end - start))
+    pjson_obj_push(mut out, "track", PJson.Int(track))
+    pjson_obj_push(mut out, "tracks", PJson.Int(tracks.len().to_i64()))
+    pjson_obj_push(mut out, "clips", PJson.Int(mut_clips.len().to_i64()))
+    pjson_obj_push(mut out, "media", PJson.Int(used.len().to_i64()))
+    pjson_obj_push(mut out, "groups", PJson.Int((parents.len() + 1u64).to_i64()))
+    pjson_obj_push(mut out, "markers", PJson.Int(marker_count))
+    pjson_obj_push(mut out, "ops", PJson.Arr(edits))
+    if pargs.isolate {
+        pjson_obj_push(mut out, "isolate", PJson.Bool(true))
+        let blend_val = match blend_opt.clone() {
+            .Some(b) => b
+            .None => "normal"
+        }
+        pjson_obj_push(mut out, "blend", PJson.Str(blend_val))
+    }
+    (PJson.Obj(move out), pargs.emit_ops)
+}

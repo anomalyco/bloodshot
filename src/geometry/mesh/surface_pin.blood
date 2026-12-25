@@ -1,0 +1,537 @@
+/// An attachment on an indexed asset. The triangle and its barycentric
+/// weights stay fixed while the shutter bends the mesh. Object space in,
+/// object space out: place the result with the instance that owns it.
+/// Re-pin after a topology change. No projection from a camera or a UV atlas.
+namespace bloodshot
+
+@derive(Copy)
+pub struct SurfacePin3D {
+    pub mesh: MeshId
+    pub triangle: u64
+    pub weights: V3
+}
+
+@derive(Copy)
+pub struct SurfacePoint3D {
+    pub point: V3
+    pub normal: V3
+}
+
+@derive(Copy)
+priv struct PinRange {
+    first: u64
+    count: u64
+    offset: u64
+    triangles: u64
+    moving: bool
+}
+
+@derive(Copy)
+priv enum PinPose {
+    Open
+    Close
+}
+
+@derive(Copy)
+priv enum PinAttr {
+    Position
+    Normal
+}
+
+priv fn pin_range(g: Geometry3D, id: MeshId) -> Option<PinRange> {
+    let k = id.index.to_u64() * 4
+    if k + 3 >= g.spans.len() { return .None }
+    let tag = g.spans[k + 1]
+    if tag & SPAN_GROOM != 0u32 { return .None } // GPU groom, not triangles
+    let moving = tag & SPAN_MOVING != 0u32
+    let first = g.spans[k].to_u64()
+    let count = (tag & SPAN_COUNT_MASK).to_u64()
+    let offset = g.spans[k + 2].to_u64()
+    let n = g.spans[k + 3].to_u64()
+    let poses = if moving { count * 2 } else { count }
+    let total = if tag & SPAN_PAINT != 0u32 { poses + count } else { poses }
+    if n % 3 != 0 || n < 3 || offset + n > g.indices.len() || (first + total) * 8 > g.vertices.len() {
+        return .None
+    }
+    .Some(PinRange { first, count, offset, triangles: n / 3, moving })
+}
+
+@derive(Copy)
+priv struct PinFace {
+    a: V3
+    b: V3
+    c: V3
+}
+
+priv fn pin_fetch(g: Geometry3D, k: u64) -> V3 {
+    v3(g.vertices[k], g.vertices[k + 1], g.vertices[k + 2])
+}
+
+priv fn pin_face(g: Geometry3D, r: PinRange, tri: u64, pose: PinPose, attr: PinAttr) -> Option<PinFace> {
+    if tri >= r.triangles { return .None }
+    let i = r.offset + 3 * tri
+    let a = g.indices[i].to_u64()
+    let b = g.indices[i + 1].to_u64()
+    let c = g.indices[i + 2].to_u64()
+    if a >= r.count || b >= r.count || c >= r.count { return .None }
+    let start = if (pose is .Close) && r.moving { r.first + r.count } else { r.first }
+    let k = 8 * start + (if attr is .Normal { 3u64 } else { 0u64 })
+    .Some(PinFace {
+        a: pin_fetch(g, k + 8 * a)
+        b: pin_fetch(g, k + 8 * b)
+        c: pin_fetch(g, k + 8 * c)
+    })
+}
+
+priv fn pin_blend(t: PinFace, w: V3) -> V3 {
+    t.a.mul(w.x).add(t.b.mul(w.y)).add(t.c.mul(w.z))
+}
+
+priv fn pin_along(a: V3, b: V3, x: V3) -> f32 {
+    let d = b.sub(a)
+    ui.clamp01(x.sub(a).dot(d) / std.num.max<f32>(1.0e-24, d.dot(d)))
+}
+
+priv fn pin_length2(p: V3) -> f32 { p.dot(p) }
+
+// Orthogonal projection inside the triangle. Outside it the minimizer
+// belongs to one of three closed line segments (including the corners).
+priv fn pin_closest(t: PinFace, x: V3) -> Option<V3> {
+    let e = t.b.sub(t.a)
+    let f = t.c.sub(t.a)
+    let n = e.cross(f)
+    let d = n.dot(n)
+    if d < 1.0e-24 { return .None }
+    let p = x.sub(t.a)
+    let b = p.cross(f).dot(n) / d
+    let c = e.cross(p).dot(n) / d
+    if b >= 0.0 && c >= 0.0 && b + c <= 1.0 { return .Some(v3(1.0 - b - c, b, c)) }
+    let u = pin_along(t.a, t.b, x)
+    let v = pin_along(t.b, t.c, x)
+    let w = pin_along(t.c, t.a, x)
+    let first = v3(1.0 - u, u, 0.0)
+    for weights in [v3(0.0, 1.0 - v, v), v3(w, 0.0, 1.0 - w)] {
+        if pin_length2(pin_blend(t, weights).sub(x)) < pin_length2(pin_blend(t, first).sub(x)) {
+            first = weights
+        }
+    }
+    .Some(first)
+}
+
+/// Bind to the nearest front-facing surface at shutter open. `outward`
+/// points back towards the incident drop, `reach` is a distance limit.
+/// A shared edge belongs to the first authored triangle at equal distance.
+pub fn Geometry3D.pin(g: Geometry3D, mesh: MeshId, point: V3, outward: V3, reach: f32) -> Option<SurfacePin3D> {
+    let .Some(r) = pin_range(g, mesh) else { return .None }
+    if reach <= 0.0 || !std.f32.is_finite(point.length() + outward.length() + reach) { return .None }
+    let best = reach * reach
+    let side = outward.unit()
+    let result: Option<SurfacePin3D> = .None
+    for i in 0..r.triangles {
+        let .Some(t) = pin_face(g, r, i, .Open, .Position) else { continue }
+        let .Some(w) = pin_closest(t, point) else { continue }
+        let d = pin_length2(pin_blend(t, w).sub(point))
+        if d > best || (d == best && result is .Some(_)) { continue }
+        let .Some(n) = pin_face(g, r, i, .Open, .Normal) else { continue }
+        if pin_blend(n, w).unit().dot(side) <= 0.08 { continue }
+        best = d
+        result = .Some(SurfacePin3D { mesh, triangle: i, weights: w })
+    }
+    result
+}
+
+pub fn SurfacePin3D.sample(pin: SurfacePin3D, g: Geometry3D, phase: f32) -> Option<SurfacePoint3D> {
+    if !std.f32.is_finite(phase) || phase < 0.0 || phase > 1.0 { return .None }
+    let .Some(r) = pin_range(g, pin.mesh) else { return .None }
+    let i = pin.triangle
+    let .Some(p) = pin_face(g, r, i, .Open, .Position) else { return .None }
+    let .Some(n) = pin_face(g, r, i, .Open, .Normal) else { return .None }
+    let at = pin_blend(p, pin.weights)
+    let axis = pin_blend(n, pin.weights)
+    if r.moving && phase > 0.0 {
+        let .Some(q) = pin_face(g, r, i, .Close, .Position) else { return .None }
+        let .Some(m) = pin_face(g, r, i, .Close, .Normal) else { return .None }
+        at = at.add(pin_blend(q, pin.weights).sub(at).mul(phase))
+        axis = axis.add(pin_blend(m, pin.weights).sub(axis).mul(phase))
+    }
+    .Some(SurfacePoint3D { point: at, normal: axis.unit() })
+}
+
+@derive(Copy)
+priv struct PinIsland {
+    index: u64
+    face: PinFace
+}
+
+// A fractured mesh duplicates points at seams. Join by two shared
+// positions instead of vertex IDs, never just a common corner.
+priv fn pin_joins(x: PinFace, y: PinFace, eps: f32) -> bool {
+    let n = 0u64
+    for p in [x.a, x.b, x.c] {
+        if pin_length2(p.sub(y.a)) < eps || pin_length2(p.sub(y.b)) < eps ||
+           pin_length2(p.sub(y.c)) < eps {
+            n += 1
+        }
+    }
+    n >= 2
+}
+
+// Clip in rest space, but interpolate *weights*. The same clipped
+// triangle then has an exact second pose, including on a fold.
+@derive(Copy)
+priv struct PinClipSpec { face: PinFace, origin: V3, axis: V3, limit: f32 }
+
+priv fn pin_clip_into(poly: [V3], spec: PinClipSpec, mut next: Vec<V3>) {
+    next.clear()
+    let a = poly[poly.len - 1]
+    let da = pin_blend(spec.face, a).sub(spec.origin).dot(spec.axis) - spec.limit
+    for b in poly {
+        let db = pin_blend(spec.face, b).sub(spec.origin).dot(spec.axis) - spec.limit
+        if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+            next.push(a.add(b.sub(a).mul(da / (da - db))))
+        }
+        if db <= 0.0 { next.push(b) }
+        a = b
+        da = db
+    }
+}
+
+priv fn pin_mix64(z0: u64) -> u64 {
+    let z = z0.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn pin_cell_hash(qx: i64, qy: i64, qz: i64) -> u64 {
+    pin_mix64(qx.to_u64() ^ pin_mix64(qy.to_u64() ^ pin_mix64(qz.to_u64())))
+}
+
+priv fn pin_quant(v: f32, base: f32, inv_cell: f64) -> Option<i64> {
+    let q = (v.to_f64() - base.to_f64()) * inv_cell
+    if !(q > -1.0e12 && q < 1.0e12) { return .None }
+    .Some(std.f64.floor(q).to_i64())
+}
+
+// Spatial hash grid mapping quantized rest-vertex cells to linked lists of incident
+// candidate faces. Cell width exceeds sqrt(eps) so any vertex within eps lies in the
+// 3x3x3 neighborhood, and pin_joins still verifies the exact squared distance.
+priv struct PinGrid {
+    inv_cell: f64
+    origin: V3
+    heads: Map<u64, u64>
+    next: Vec<u64>
+    face: Vec<u64>
+}
+
+priv fn pin_build_grid(faces: [PinIsland], origin: V3, eps: f32) -> Option<PinGrid> {
+    let cell = std.f64.sqrt(eps.to_f64()) * 1.001
+    if !(cell > 0.0) { return .None }
+    let inv_cell = 1.0 / cell
+    if !(inv_cell > 0.0 && inv_cell < 1.0e300) { return .None }
+    let cap = faces.len * 3
+    let heads: Map<u64, u64> = Map.with_capacity(cap)
+    let next: Vec<u64> = Vec.with_capacity(cap)
+    let face: Vec<u64> = Vec.with_capacity(cap)
+    for i in 0..faces.len {
+        let f = faces[i].face
+        for p in [f.a, f.b, f.c] {
+            let .Some(qx) = pin_quant(p.x, origin.x, inv_cell) else { return .None }
+            let .Some(qy) = pin_quant(p.y, origin.y, inv_cell) else { return .None }
+            let .Some(qz) = pin_quant(p.z, origin.z, inv_cell) else { return .None }
+            let key = pin_cell_hash(qx, qy, qz)
+            let slot = face.len()
+            let prev = heads.get_cloned(key) ?? std.u64.MAX
+            heads.insert(key, slot)
+            next.push(prev)
+            face.push(i)
+        }
+    }
+    .Some(PinGrid { inv_cell, origin, heads, next, face })
+}
+
+@derive(Copy)
+priv struct PinCollectSpec { t: PinFace, eps: f32, step: u64 }
+
+priv struct PinScratch { seen: Vec<u64>, found: Vec<u64> }
+
+priv fn pin_collect_grid(
+    grid: PinGrid,
+    faces: [PinIsland],
+    spec: PinCollectSpec,
+    covered: [bool],
+    mut scratch: PinScratch,
+) {
+    let t = spec.t
+    scratch.found.clear()
+    for p in [t.a, t.b, t.c] {
+        let qx = std.f64.floor((p.x.to_f64() - grid.origin.x.to_f64()) * grid.inv_cell).to_i64()
+        let qy = std.f64.floor((p.y.to_f64() - grid.origin.y.to_f64()) * grid.inv_cell).to_i64()
+        let qz = std.f64.floor((p.z.to_f64() - grid.origin.z.to_f64()) * grid.inv_cell).to_i64()
+        for dx in [-1i64, 0i64, 1i64] {
+            for dy in [-1i64, 0i64, 1i64] {
+                for dz in [-1i64, 0i64, 1i64] {
+                    let cur = grid.heads.get_cloned(pin_cell_hash(qx + dx, qy + dy, qz + dz)) ?? std.u64.MAX
+                    while cur != std.u64.MAX {
+                        let k = grid.face[cur]
+                        if !covered[k] && scratch.seen[k] != spec.step {
+                            scratch.seen[k] = spec.step
+                            if pin_joins(t, faces[k].face, spec.eps) { scratch.found.push(k) }
+                        }
+                        cur = grid.next[cur]
+                    }
+                }
+            }
+        }
+    }
+    // Sort ascending so BFS expansion matches the original linear candidate scan.
+    for i in 1..scratch.found.len() {
+        let kv = scratch.found[i]
+        let m = i
+        while m > 0 && scratch.found[m - 1] > kv {
+            scratch.found[m] = scratch.found[m - 1]
+            m -= 1
+        }
+        scratch.found[m] = kv
+    }
+}
+
+priv fn pin_frame(n: V3) -> V3 {
+    if std.f32.abs(n.y) < 0.86 {
+        n.cross(v3(0.0, 1.0, 0.0)).unit()
+    } else {
+        n.cross(v3(1.0, 0.0, 0.0)).unit()
+    }
+}
+
+/// A shallow, edge-clipped film following the connected surface at a pin.
+/// The stamp shares the asset's transform and shutter. Radius and peak
+/// thickness are in rest coordinates. Call once when baking a deposit.
+pub fn Geometry3D.imprint(mut g: Geometry3D, pin: SurfacePin3D, radius: f32, thickness: f32)
+        -> MeshId fails { Error } {
+    if !std.f32.is_finite(radius + thickness) || radius <= 0.0 || thickness <= 0.0 || thickness > 0.25 * radius {
+        fail err(ErrorKind.Verify, "imprint: need a positive radius and thin deposit")
+    }
+    let .Some(r) = pin_range(g, pin.mesh) else { fail err(ErrorKind.Verify, "imprint: missing mesh") }
+    let .Some(anchor) = pin.sample(g, 0.0) else { fail err(ErrorKind.Verify, "imprint: missing triangle") }
+    let axis = anchor.normal
+    let origin = anchor.point
+    let u = pin_frame(axis)
+    let v = axis.cross(u)
+    let faces: Vec<PinIsland> = []
+    let root = 0u64
+    for i in 0..r.triangles {
+        let .Some(t) = pin_face(g, r, i, .Open, .Position) else { continue }
+        let .Some(w) = pin_closest(t, origin) else { continue }
+        if pin_length2(pin_blend(t, w).sub(origin)) > radius * radius { continue }
+        let .Some(n) = pin_face(g, r, i, .Open, .Normal) else { continue }
+        if pin_blend(n, w).unit().dot(axis) < 0.25 { continue }
+        if i == pin.triangle { root = faces.len() }
+        faces.push(PinIsland { index: i, face: t })
+    }
+    if faces.len() == 0 || faces[root].index != pin.triangle {
+        fail err(ErrorKind.Verify, "imprint: no surface at anchor")
+    }
+    let eps = 1.0e-10 * radius * radius
+    let grid: Option<PinGrid> = if eps > 0.0 && faces.len() > 16 {
+        pin_build_grid(faces.view_of(), origin, eps)
+    } else {
+        .None
+    }
+    let scratch = PinScratch {
+        seen: Vec.filled(if grid.is_some() { faces.len() } else { 0u64 }, 0u64),
+        found: [],
+    }
+    let visit: Vec<u64> = [root]
+    let covered = Vec.filled(faces.len(), false)
+    covered[root] = true
+    let j = 0u64
+    let mesh = Mesh3D {}
+    let close: Vec<V3> = []
+    let normals: Vec<V3> = []
+    let clip_dirs = Vec.with_capacity<V3>(16)
+    for k in 0..16 {
+        let a = std.f32.TAU * k.to_f32() / 16.0
+        clip_dirs.push(u.mul(std.f32.cos(a)).add(v.mul(std.f32.sin(a))))
+    }
+    let clip_lim = 0.9807853 * radius
+    let weights = Vec.with_capacity<V3>(20)
+    let w_tmp = Vec.with_capacity<V3>(20)
+    while j < visit.len() {
+        let part = faces[visit[j]]
+        j += 1
+        let tri = part.index
+        let t = part.face
+        weights.clear()
+        weights.push(v3(1.0, 0.0, 0.0))
+        weights.push(v3(0.0, 1.0, 0.0))
+        weights.push(v3(0.0, 0.0, 1.0))
+        let use_w = true
+        for k in 0..16 {
+            let cs = PinClipSpec { face: t, origin, axis: clip_dirs[k], limit: clip_lim }
+            if use_w {
+                pin_clip_into(weights.view_of(), cs, mut w_tmp)
+                use_w = false
+                if w_tmp.len() < 3 { break }
+            } else {
+                pin_clip_into(w_tmp.view_of(), cs, mut weights)
+                use_w = true
+                if weights.len() < 3 { break }
+            }
+        }
+        if !use_w {
+            weights.clear()
+            for item in w_tmp { weights.push(item) }
+        }
+        if weights.len() < 3 { continue }
+        if eps > 0.0 {
+            if grid is .Some(ref_grid) {
+                let qs = PinCollectSpec { t, eps, step: j }
+                pin_collect_grid(ref_grid, faces.view_of(), qs, covered.view_of(), mut scratch)
+                for k in scratch.found {
+                    visit.push(k)
+                    covered[k] = true
+                }
+            } else {
+                for k in 0..faces.len() {
+                    if covered[k] || !pin_joins(t, faces[k].face, eps) { continue }
+                    visit.push(k)
+                    covered[k] = true
+                }
+            }
+        }
+        let .Some(n) = pin_face(g, r, tri, .Open, .Normal) else { continue }
+        let .Some(q) = pin_face(g, r, tri, .Close, .Position) else { continue }
+        let .Some(m) = pin_face(g, r, tri, .Close, .Normal) else { continue }
+        let base = mesh.positions.len()
+        let center = v3(0.0, 0.0, 0.0)
+        for w in weights { center = center.add(w) }
+        weights.push(center.mul(1.0 / weights.len().to_f32()))
+        for w in weights {
+            let p = pin_blend(t, w)
+            let normal = pin_blend(n, w).unit()
+            let offset = p.sub(origin).mul(1.0 / radius)
+            let h = thickness * (1.0 - 0.74 * ui.clamp01(offset.dot(offset)))
+            mesh.vertex(p.add(normal.mul(h)), normal, 0.5 + 0.5 * offset.dot(u), 0.5 + 0.5 * offset.dot(v))
+            if r.moving {
+                let end = pin_blend(m, w).unit()
+                close.push(pin_blend(q, w).add(end.mul(h)))
+                normals.push(end)
+            }
+        }
+        let count = weights.len() - 1
+        for k in 0..count { mesh.triangle(base + k, base + (k + 1) % count, base + count) }
+    }
+    if mesh.indices.len() == 0 { fail err(ErrorKind.Verify, "imprint: degenerate contact") }
+    if r.moving { return g.shutter_mesh(move mesh, close, normals)? }
+    g.add(move mesh)
+}
+
+test "bloodshot.pin: a pin follows the same triangle when a panel folds during the shutter" {
+    let g = Geometry3D {}
+    let mesh = Mesh3D.panel()
+    let close = mesh.positions.clone()
+    close[3] = v3(0.5, 0.5, 0.30)
+    let id = g.shutter_mesh(move mesh, close, [])?
+    let p = v3(0.20, 0.10, 0.012)
+    let front = v3(0.0, 0.0, 1.0)
+    assert g.pin(id, p, front.mul(-1.0), 0.2) is .None
+    assert g.pin(id, p, front, 0.011) is .None
+    let .Some(key) = g.pin(id, p, front, 0.08) else { fail err(ErrorKind.Verify, "pin: missed") }
+    assert key.triangle == 1
+    for time in [1.0f32, 0.0, 0.5, 1.0] {
+        let .Some(q) = key.sample(g, time) else { fail err(ErrorKind.Verify, "pin: dropped") }
+        assert q.point.sub(v3(0.20, 0.10, 0.09 * time)).length() < 0.000001
+    }
+    let stamp = g.imprint(key, 0.34, 0.002)?
+    let .Some(span) = pin_range(g, stamp) else { fail err(ErrorKind.Verify, "pin: no imprint") }
+    assert span.moving
+    for j in 0..span.count {
+        let a = pin_fetch(g, (span.first + j) * 8)
+        let b = pin_fetch(g, (span.first + span.count + j) * 8)
+        let rise = 0.30 * std.num.max<f32>(0.0, a.x + a.y)
+        assert std.f32.abs(b.z - a.z - rise) < 0.000001
+    }
+}
+
+test "bloodshot.pin: a mark crosses a seam without jumping to a nearby disconnected layer" {
+    let mesh = Mesh3D.panel()
+    let front = v3(0.0, 0.0, 1.0)
+    for p in [v3(-0.3, -0.3, -0.003), v3(0.3, -0.3, -0.003), v3(0.0, 0.3, -0.003)] {
+        mesh.vertex(p, front, 0.0, 0.0)
+    }
+    mesh.triangle(4, 5, 6)
+    let g = Geometry3D {}
+    let id = g.add(move mesh)
+    let .Some(pin) = g.pin(id, v3(0.0, 0.0, 0.01), front, 0.1) else { fail err(ErrorKind.Verify, "pin: missed") }
+    let stamp = g.imprint(pin, 0.15, 0.001)?
+    let .Some(span) = pin_range(g, stamp) else { fail err(ErrorKind.Verify, "pin: no imprint") }
+    let area = 0.0f32
+    for i in 0..span.triangles {
+        let .Some(t) = pin_face(g, span, i, .Open, .Position) else { fail err(ErrorKind.Verify, "pin: seam") }
+        area += 0.5 * std.f32.abs(t.b.sub(t.a).cross(t.c.sub(t.a)).z)
+        assert t.a.z > 0.0 && t.b.z > 0.0 && t.c.z > 0.0
+    }
+    assert area > 0.068 && area < 0.071
+}
+
+test "bloodshot.pin: spatial-hash imprint matches shared grid across sub-tolerance jittered seams" {
+    let n = 10u64
+    let step = 0.1f32
+    let front = v3(0.0, 0.0, 1.0)
+    let shared = Mesh3D {}
+    for iy in 0..(n + 1) {
+        for ix in 0..(n + 1) {
+            let x = -0.5 + ix.to_f32() * step
+            let y = -0.5 + iy.to_f32() * step
+            shared.vertex(v3(x, y, 0.0), front, ix.to_f32() / n.to_f32(), iy.to_f32() / n.to_f32())
+        }
+    }
+    let split = Mesh3D {}
+    let radius = 0.32f32
+    // Sub-tolerance seam jitter (< 1e-5 * radius = 3.2e-6) straddling hash-cell edges.
+    let jitter = 1.0e-6f32
+    for iy in 0..n {
+        for ix in 0..n {
+            let a = iy * (n + 1) + ix
+            let b = a + 1
+            let c = a + (n + 1)
+            let d = c + 1
+            shared.triangle(a, b, d)
+            shared.triangle(a, d, c)
+            let sgn = if (ix + iy) % 2 == 0 { jitter } else { -jitter }
+            let x0 = -0.5 + ix.to_f32() * step
+            let y0 = -0.5 + iy.to_f32() * step
+            let base = split.positions.len()
+            split.vertex(v3(x0 + sgn, y0, 0.0), front, 0.0, 0.0)
+            split.vertex(v3(x0 + step + sgn, y0, 0.0), front, 1.0, 0.0)
+            split.vertex(v3(x0 + step + sgn, y0 + step, 0.0), front, 1.0, 1.0)
+            split.vertex(v3(x0 + sgn, y0 + step, 0.0), front, 0.0, 1.0)
+            split.triangle(base, base + 1, base + 2)
+            split.triangle(base, base + 2, base + 3)
+        }
+    }
+    // Disconnected triangle beyond tolerance must stay excluded.
+    let disc = split.positions.len()
+    split.vertex(v3(-0.05, -0.05, -0.001), front, 0.0, 0.0)
+    split.vertex(v3(0.05, -0.05, -0.001), front, 0.0, 0.0)
+    split.vertex(v3(0.0, 0.05, -0.001), front, 0.0, 0.0)
+    split.triangle(disc, disc + 1, disc + 2)
+
+    let g = Geometry3D {}
+    let id_shared = g.add(move shared)
+    let id_split = g.add(move split)
+    let .Some(p_shared) = g.pin(id_shared, v3(0.04, 0.06, 0.01), front, 0.1) else { assert false; return }
+    let .Some(p_split) = g.pin(id_split, v3(0.04, 0.06, 0.01), front, 0.1) else { assert false; return }
+    assert p_shared.triangle == p_split.triangle
+    let s1 = g.imprint(p_shared, radius, 0.002)?
+    let s2 = g.imprint(p_split, radius, 0.002)?
+    let .Some(r1) = pin_range(g, s1) else { assert false; return }
+    let .Some(r2) = pin_range(g, s2) else { assert false; return }
+    assert r1.triangles > 16 && r1.triangles == r2.triangles && r1.count == r2.count
+    for i in 0..r1.count {
+        let q1 = pin_fetch(g, (r1.first + i) * 8)
+        let q2 = pin_fetch(g, (r2.first + i) * 8)
+        assert q2.z > 0.0 && q1.sub(q2).length() < 1.0e-5
+    }
+}

@@ -1,0 +1,573 @@
+/// Shares the fitted palm's axial twist with the forearm after solving hand contacts.
+///
+/// The forearm rotates about its elbow-to-wrist axis. The hand world transform stays fixed, and the
+/// corresponding wrist-local rotation is recovered on export. Functions are `priv` (visible across
+/// `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+priv const PERF_PRON_RAD_PER_DEG: f64 = 0.017453292519943295
+priv const PERF_PRON_RAD2DEG: f64 = 57.29577951308232
+priv const PERF_PRON_MAX_TWIST: f64 = 1.4835298641951802 // radians(85.0)
+priv const PERF_PRON_MAX_RATE: f64 = 6.981317007977318 // radians(400.0) per second
+priv const PERF_PRON_SMOOTH_S: f64 = 0.06
+priv const PERF_PRON_HOLD_S: f64 = 0.18
+priv const PERF_PRON_FADE_S: f64 = 0.55
+
+/// Per-frame joint positions `[frames][joints]` in metres.
+pub struct PerfPronPositions {
+    pub frames: u64
+    pub joints: u64
+    pub data: Vec<PerfVec3>
+}
+
+/// Per-frame joint rotations `[frames][joints]` (same layout as `PerfPronPositions`).
+pub struct PerfPronRotations {
+    pub frames: u64
+    pub joints: u64
+    pub data: Vec<PerfMat3>
+}
+
+/// Per-frame left/right hand confidence pairs `[frames, 2]`.
+pub struct PerfPronMasks {
+    pub frames: u64
+    pub data: Vec<bool>
+}
+
+/// Diagnostics for one forearm/hand side.
+pub struct PerfPronSummary {
+    pub observed: f64
+    pub twist_deg: Vec<f64>
+    pub median_deg: f64
+    pub p95_deg: f64
+    pub max_deg: f64
+    pub wrist_deg: f64
+    pub wrist_p95_deg: f64
+    pub clamped_frames: u64
+    pub wrist_drift_m: f64
+}
+
+/// Diagnostics for both sides.
+pub struct PerfPronReport {
+    pub fps: f64
+    pub limit_deg: f64
+    pub max_rate_deg_s: f64
+    pub smooth_s: f64
+    pub hold_s: f64
+    pub fade_s: f64
+    pub left: PerfPronSummary
+    pub right: PerfPronSummary
+}
+
+@budget(max_heap_allocs: 0)
+priv fn perf_pron_round(x: f64, digits: u64) -> f64 {
+    let f: f64 = 1.0
+    for _ in 0..digits { f *= 10.0 }
+    let y = x * f
+    if !std.f64.is_finite(y) { return x }
+    std.f64.round_ties_even(y) / f
+}
+
+/// Wrist-local rotation `g[:, fore]^T @ g[:, hand]` for each frame.
+priv fn perf_pron_local(g: PerfPronRotations, fore: u64, hand: u64) -> Vec<PerfMat3> {
+    let n = g.frames
+    let out: Vec<PerfMat3> = Vec.with_capacity(n)
+    for f in 0..n {
+        let base = f * g.joints
+        out.push(pm3_mul(pm3_transpose(g.data[base + fore]), g.data[base + hand]))
+    }
+    out
+}
+
+/// The forearm's own long axis in its local frame, and the wrist offset, per frame.
+priv fn perf_pron_axis(p: PerfPronPositions, g: PerfPronRotations, fore: u64, hand: u64) -> (Vec<PerfVec3>, Vec<PerfVec3>) {
+    let n = g.frames
+    let axes: Vec<PerfVec3> = Vec.with_capacity(n)
+    let offsets: Vec<PerfVec3> = Vec.with_capacity(n)
+    for f in 0..n {
+        let base = f * g.joints
+        let diff = pv3_sub(p.data[base + hand], p.data[base + fore])
+        let offset = pm3_t_mul_vec(g.data[base + fore], diff)
+        let length = pv3_norm(offset)
+        let axis = if length > 1.0e-9 {
+            pv3_scale(offset, 1.0 / std.f64.max(length, 1.0e-12))
+        } else {
+            pv3(1.0, 0.0, 0.0)
+        }
+        axes.push(axis)
+        offsets.push(offset)
+    }
+    (axes, offsets)
+}
+
+/// Axial angle of each rotation about a per-frame unit axis, in `(-pi, pi]`.
+///
+/// Swing-twist decomposition: project the quaternion onto the axis, so a pure wrist flex or
+/// deviation reads zero and only roll is returned.
+priv fn perf_pron_twist(rot: [PerfMat3], axes: [PerfVec3]) -> Vec<f64> {
+    let n = rot.len()
+    let out = vec_zeros(n)
+    for f in 0..n {
+        let q = pm3_to_quat_xyzw(rot[f])
+        let sign: f64 = if q[3] < 0.0 { -1.0 } else { 1.0 }
+        let ax = axes[f]
+        let dot = q[0] * ax.x + q[1] * ax.y + q[2] * ax.z
+        out[f] = 2.0 * std.f64.atan2(dot * sign, q[3] * sign)
+    }
+    out
+}
+
+/// Bridge short gaps, then follow the wrist solver's decay on long losses.
+priv fn perf_pron_bridge(twist: [f64], seen: [bool], fps: f64) -> Vec<f64> {
+    let n = twist.len()
+    if n == 0 { return [] }
+    let any_seen: bool = false
+    for i in 0..n { if seen[i] { any_seen = true } }
+    if !any_seen { return vec_zeros(n) }
+    let xp: Vec<f64> = []
+    let fp: Vec<f64> = []
+    for i in 0..n {
+        if seen[i] {
+            xp.push(i.to_f64())
+            fp.push(twist[i])
+        }
+    }
+    let index = vec_zeros(n)
+    for i in 0..n { index[i] = i.to_f64() }
+    let held = perf_interp(index.view_of(), xp.view_of(), fp.view_of())
+    let before = vec_zeros(n)
+    let after = vec_zeros(n)
+    let cur_before = std.f64.NEG_INFINITY
+    for i in 0..n {
+        if seen[i] { cur_before = i.to_f64() }
+        before[i] = cur_before
+    }
+    let cur_after = std.f64.INFINITY
+    let k = n
+    while k > 0 {
+        k -= 1
+        if seen[k] { cur_after = k.to_f64() }
+        after[k] = cur_after
+    }
+    let out = vec_zeros(n)
+    for i in 0..n {
+        let i_f = i.to_f64()
+        let age = std.f64.min(i_f - before[i], after[i] - i_f) / fps
+        let confidence: f64 = if !std.f64.is_finite(age) {
+            0.0
+        } else {
+            let late = std.f64.max(0.0, age - PERF_PRON_HOLD_S) / PERF_PRON_FADE_S
+            std.f64.exp(-(late * late))
+        }
+        out[i] = confidence * held[i] + (1.0 - confidence) * twist[i]
+    }
+    out
+}
+
+/// Clamp the frame-to-frame change without leaving the signal's basin.
+priv fn perf_pron_slew(values: [f64], step: f64) -> Vec<f64> {
+    let out = vec_from_slice(values)
+    if out.len() <= 1 { return out }
+    let limit = step.abs()
+    for i in 1..out.len() {
+        out[i] = std.f64.clamp(out[i], out[i - 1] - limit, out[i - 1] + limit)
+    }
+    out
+}
+
+priv fn perf_pron_zero_summary() -> PerfPronSummary {
+    PerfPronSummary {
+        observed: 0.0,
+        twist_deg: [],
+        median_deg: 0.0,
+        p95_deg: 0.0,
+        max_deg: 0.0,
+        wrist_deg: 0.0,
+        wrist_p95_deg: 0.0,
+        clamped_frames: 0,
+        wrist_drift_m: 0.0,
+    }
+}
+
+/// Transfers one side's wrist twist into its forearm in place and summarizes the result.
+priv fn perf_pron_side(
+    p: PerfPronPositions,
+    mut g: PerfPronRotations,
+    fore: u64,
+    hand: u64,
+    column: u64,
+    flags: [bool],
+    fps: f64,
+) -> PerfPronSummary {
+    let n = g.frames
+    let joints = g.joints
+    let (axis, offset) = perf_pron_axis(p, g, fore, hand)
+    let local = perf_pron_local(g, fore, hand)
+    let twist = perf_pron_twist(local.view_of(), axis.view_of())
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n { seen.push(flags[f * 2 + column]) }
+    let target = perf_pron_bridge(twist.view_of(), seen.view_of(), fps)
+    let sigma = std.f64.max(1.0e-3, fps * PERF_PRON_SMOOTH_S)
+    let smooth = perf_gaussian_1d(target.view_of(), sigma, PerfPadMode.Nearest)
+    let raw = perf_pron_slew(smooth.view_of(), PERF_PRON_MAX_RATE / fps)
+    let carried = vec_zeros(n)
+    let clamped_frames: u64 = 0
+    for f in 0..n {
+        let val = raw[f]
+        if val.abs() > PERF_PRON_MAX_TWIST { clamped_frames += 1 }
+        carried[f] = std.f64.clamp(val, -PERF_PRON_MAX_TWIST, PERF_PRON_MAX_TWIST)
+    }
+    // The hand is left alone on purpose: A' = A @ R and A' @ R^T @ local is A @ local, so its
+    // world attitude is preserved to the last bit.
+    for f in 0..n {
+        let idx = f * joints + fore
+        let cur = g.data[idx]
+        let rot = pm3_from_rotvec(pv3_scale(axis[f], carried[f]))
+        g.data[idx] = pm3_mul(cur, rot)
+    }
+    let drift: f64 = 0.0
+    for f in 0..n {
+        let base = f * joints
+        let rebuilt = pv3_add(p.data[base + fore], pm3_mul_vec(g.data[base + fore], offset[f]))
+        let d = pv3_norm(pv3_sub(rebuilt, p.data[base + hand]))
+        if d > drift { drift = d }
+    }
+    let local_after = perf_pron_local(g, fore, hand)
+    let wrist = perf_pron_twist(local_after.view_of(), axis.view_of())
+    let twist_deg = vec_zeros(n)
+    let tilt = vec_zeros(n)
+    let wrist_abs_deg = vec_zeros(n)
+    let seen_count: u64 = 0
+    for f in 0..n {
+        if seen[f] { seen_count += 1 }
+        twist_deg[f] = perf_pron_round(carried[f] * PERF_PRON_RAD2DEG, 4)
+        tilt[f] = carried[f].abs() * PERF_PRON_RAD2DEG
+        wrist_abs_deg[f] = wrist[f].abs() * PERF_PRON_RAD2DEG
+    }
+    let tilt_max: f64 = 0.0
+    for f in 0..n { if tilt[f] > tilt_max { tilt_max = tilt[f] } }
+    let observed: f64 = if n == 0 { 0.0 } else { seen_count.to_f64() / n.to_f64() }
+    PerfPronSummary {
+        observed: perf_pron_round(observed, 4),
+        twist_deg: move twist_deg,
+        median_deg: perf_pron_round(perf_median(tilt.view_of()), 4),
+        p95_deg: perf_pron_round(perf_percentile(tilt.view_of(), 95.0), 4),
+        max_deg: perf_pron_round(tilt_max, 4),
+        wrist_deg: perf_pron_round(perf_median(wrist_abs_deg.view_of()), 4),
+        wrist_p95_deg: perf_pron_round(perf_percentile(wrist_abs_deg.view_of(), 95.0), 4),
+        clamped_frames: clamped_frames,
+        wrist_drift_m: perf_pron_round(drift, 9),
+    }
+}
+
+/// Move the fitted wrist twist down into the forearm, in place (matches `pronation.apply`).
+///
+/// `p` is untouched: the hand sits on the forearm's axis, so rolling the forearm cannot move it.
+/// Returns json-safe diagnostics.
+priv fn perf_pron_apply(
+    p: PerfPronPositions,
+    mut g: PerfPronRotations,
+    valid: Option<PerfPronMasks>,
+    fps: f64,
+) -> PerfPronReport fails { PerfError } {
+    let n = g.frames
+    if !std.f64.is_finite(fps) || fps <= 0.0 {
+        fail PerfError { detail: "expected a positive frame rate" }
+    }
+    if g.joints < 10 {
+        fail PerfError { detail: "expected one rotation per joint and picture" }
+    }
+    if p.frames != g.frames || p.joints != g.joints
+        || p.data.len() != g.frames * g.joints || g.data.len() != g.frames * g.joints {
+        fail PerfError { detail: "expected one position per joint and picture" }
+    }
+    let report_fps = perf_pron_round(fps, 4)
+    let limit_deg = perf_pron_round(PERF_PRON_MAX_TWIST * PERF_PRON_RAD2DEG, 4)
+    let max_rate_deg_s = perf_pron_round(PERF_PRON_MAX_RATE * PERF_PRON_RAD2DEG, 4)
+    if n == 0 {
+        return PerfPronReport {
+            fps: report_fps,
+            limit_deg: limit_deg,
+            max_rate_deg_s: max_rate_deg_s,
+            smooth_s: PERF_PRON_SMOOTH_S,
+            hold_s: PERF_PRON_HOLD_S,
+            fade_s: PERF_PRON_FADE_S,
+            left: perf_pron_zero_summary(),
+            right: perf_pron_zero_summary(),
+        }
+    }
+    let flags: Vec<bool> = Vec.with_capacity(n * 2)
+    if valid is .Some(m) {
+        if m.frames != n || m.data.len() != n * 2 {
+            fail PerfError { detail: "expected one left/right hand confidence per picture" }
+        }
+        for i in 0..m.data.len() { flags.push(m.data[i]) }
+    } else {
+        for _ in 0..(n * 2) { flags.push(false) }
+    }
+    let left = perf_pron_side(p, mut g, 5, 6, 0, flags.view_of(), fps)
+    let right = perf_pron_side(p, mut g, 8, 9, 1, flags.view_of(), fps)
+    PerfPronReport {
+        fps: report_fps,
+        limit_deg: limit_deg,
+        max_rate_deg_s: max_rate_deg_s,
+        smooth_s: PERF_PRON_SMOOTH_S,
+        hold_s: PERF_PRON_HOLD_S,
+        fade_s: PERF_PRON_FADE_S,
+        left: move left,
+        right: move right,
+    }
+}
+
+// ── Test helpers ───────────────────────────────────────────────────────────────────────────────
+
+priv fn perf_pron_const_roll(count: u64, degrees: f64) -> Vec<f64> {
+    let out = Vec.with_capacity(count)
+    for _ in 0..count { out.push(degrees * PERF_PRON_RAD_PER_DEG) }
+    out
+}
+
+priv fn perf_pron_masks(count: u64, value: bool) -> PerfPronMasks {
+    let data: Vec<bool> = Vec.with_capacity(count * 2)
+    for _ in 0..(count * 2) { data.push(value) }
+    PerfPronMasks { frames: count, data: data }
+}
+
+/// Positions that follow the rotations, in binding order.
+priv fn perf_pron_chains(g: PerfPronRotations) -> PerfPronPositions {
+    let count = g.frames
+    let joints = g.joints
+    let pdata: Vec<PerfVec3> = Vec.with_capacity(count * joints)
+    for _ in 0..(count * joints) { pdata.push(pv3_zero()) }
+    for f in 0..count {
+        let base = f * joints
+        for k in 0..PERF_TOPO_ORDER.len() {
+            let j = PERF_TOPO_ORDER[k]
+            let parent = PERF_PARENTS[j].to_u64()
+            pdata[base + j] = pv3_add(pdata[base + parent], pm3_mul_vec(g.data[base + parent], perf_offset(j)))
+        }
+    }
+    PerfPronPositions { frames: count, joints: joints, data: pdata }
+}
+
+/// Both arms with a chosen wrist roll, and the rest of the body at rest.
+priv fn perf_pron_rig(count: u64, twist: [f64], flex: f64) -> (PerfPronPositions, PerfPronRotations) {
+    let gdata: Vec<PerfMat3> = Vec.with_capacity(count * PERF_RIG_JOINTS)
+    for _ in 0..(count * PERF_RIG_JOINTS) { gdata.push(pm3_eye()) }
+    let g = PerfPronRotations { frames: count, joints: PERF_RIG_JOINTS, data: gdata }
+    let flexed = pm3_axis_rot('Y', flex * PERF_PRON_RAD_PER_DEG)
+    let base_fore = pm3_mul(pm3_axis_rot('z', 20.0 * PERF_PRON_RAD_PER_DEG), flexed)
+    for f in 0..count {
+        let base = f * PERF_RIG_JOINTS
+        let roll_l = pm3_from_rotvec(pv3(twist[f], 0.0, 0.0))
+        let roll_r = pm3_from_rotvec(pv3(-twist[f], 0.0, 0.0))
+        g.data[base + 5] = base_fore.clone()
+        g.data[base + 6] = pm3_mul(pm3_mul(base_fore, roll_l), flexed)
+        g.data[base + 8] = base_fore.clone()
+        g.data[base + 9] = pm3_mul(pm3_mul(base_fore, roll_r), flexed)
+    }
+    let p = perf_pron_chains(g)
+    (p, g)
+}
+
+/// The axial twist the wrist is left carrying, in degrees.
+priv fn perf_pron_wrist_deg(p: PerfPronPositions, g: PerfPronRotations, fore: u64, hand: u64) -> Vec<f64> {
+    let (axis, offset) = perf_pron_axis(p, g, fore, hand)
+    let _ = offset
+    let local = perf_pron_local(g, fore, hand)
+    let rad = perf_pron_twist(local.view_of(), axis.view_of())
+    let deg = vec_zeros(rad.len())
+    for i in 0..rad.len() { deg[i] = rad[i] * PERF_PRON_RAD2DEG }
+    deg
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "perf pron: transfer keeps the palm, rig, and joint positions" {
+    let count: u64 = 40
+    let gdata: Vec<PerfMat3> = Vec.with_capacity(count * PERF_RIG_JOINTS)
+    for f in 0..count {
+        for j in 0..PERF_RIG_JOINTS {
+            let a = (f * 37 + j * 17).to_f64() * 0.013
+            let b = (f * 53 + j * 29).to_f64() * 0.017
+            let c = (f * 71 + j * 11).to_f64() * 0.019
+            gdata.push(pm3_from_rotvec(pv3(a, b, c)))
+        }
+    }
+    let g = PerfPronRotations { frames: count, joints: PERF_RIG_JOINTS, data: gdata }
+    let p = perf_pron_chains(g)
+    let p_before = p.data.clone()
+    let palm6: Vec<PerfMat3> = Vec.with_capacity(count)
+    let palm9: Vec<PerfMat3> = Vec.with_capacity(count)
+    for f in 0..count {
+        palm6.push(g.data[f * PERF_RIG_JOINTS + 6].clone())
+        palm9.push(g.data[f * PERF_RIG_JOINTS + 9].clone())
+    }
+    let valid = perf_pron_masks(count, true)
+    let report = perf_pron_apply(p, mut g, .Some(valid), 25.0)?
+    for idx in 0..p.data.len() { assert p.data[idx] == p_before[idx] }
+    for f in 0..count {
+        let base = f * PERF_RIG_JOINTS
+        assert g.data[base + 6] == palm6[f]
+        assert g.data[base + 9] == palm9[f]
+        for j in 0..PERF_RIG_JOINTS {
+            let r = g.data[base + j]
+            assert (pm3_det(r) - 1.0).abs() < 1.0e-12
+            let gram = pm3_mul(pm3_transpose(r), r)
+            for i in 0..9 {
+                let expected: f64 = if i == 0 || i == 4 || i == 8 { 1.0 } else { 0.0 }
+                assert (gram.m[i] - expected).abs() < 1.0e-12
+            }
+        }
+        let fores: [u64; 2] = [5, 8]
+        let hands: [u64; 2] = [6, 9]
+        for s in 0..2 {
+            let fore = fores[s]
+            let hand = hands[s]
+            let want = pv3_add(p.data[base + fore], pm3_mul_vec(g.data[base + fore], perf_offset(hand)))
+            assert pv3_norm(pv3_sub(p.data[base + hand], want)) < 1.0e-12
+        }
+    }
+    assert report.left.wrist_drift_m < 1.0e-12
+    assert report.right.wrist_drift_m < 1.0e-12
+}
+
+test "perf pron: measured roll moves to forearm and a second pass settles" {
+    let count: u64 = 50
+    let roll = perf_pron_const_roll(count, 50.0)
+    let (p, g) = perf_pron_rig(count, roll.view_of(), 25.0)
+    let w0 = perf_pron_wrist_deg(p, g, 5, 6)
+    for f in 0..count { assert (w0[f] - 50.0).abs() < 1.0 }
+    let tip5: Vec<PerfVec3> = Vec.with_capacity(count)
+    let tip8: Vec<PerfVec3> = Vec.with_capacity(count)
+    for f in 0..count {
+        tip5.push(pm3_mul_vec(g.data[f * PERF_RIG_JOINTS + 5], perf_offset(6)))
+        tip8.push(pm3_mul_vec(g.data[f * PERF_RIG_JOINTS + 8], perf_offset(9)))
+    }
+    let report = perf_pron_apply(p, mut g, .Some(perf_pron_masks(count, true)), 25.0)?
+    assert (report.left.median_deg - 50.0).abs() < 1.0
+    let wl = perf_pron_wrist_deg(p, g, 5, 6)
+    let wr = perf_pron_wrist_deg(p, g, 8, 9)
+    for f in 0..count {
+        assert wl[f].abs() < 1.5
+        assert wr[f].abs() < 1.5
+        let l = pm3_mul_vec(g.data[f * PERF_RIG_JOINTS + 5], perf_offset(6))
+        let r = pm3_mul_vec(g.data[f * PERF_RIG_JOINTS + 8], perf_offset(9))
+        assert pv3_norm(pv3_sub(l, tip5[f])) < 1.0e-12
+        assert pv3_norm(pv3_sub(r, tip8[f])) < 1.0e-12
+    }
+    let settled: Vec<PerfMat3> = Vec.with_capacity(count)
+    for f in 0..count { settled.push(g.data[f * PERF_RIG_JOINTS + 5].clone()) }
+    let again = perf_pron_apply(p, mut g, .Some(perf_pron_masks(count, true)), 25.0)?
+    for f in 0..count {
+        let cur = g.data[f * PERF_RIG_JOINTS + 5]
+        for i in 0..9 { assert (cur.m[i] - settled[f].m[i]).abs() < 1.0e-6 }
+    }
+    assert again.left.max_deg < 1.0e-4
+    assert again.left.observed == 1.0
+}
+
+test "perf pron: excursion clamps at 85 degrees and keeps the palm exact" {
+    let count: u64 = 40
+    let roll = perf_pron_const_roll(count, 150.0)
+    let (p, g) = perf_pron_rig(count, roll.view_of(), 0.0)
+    let palm: Vec<PerfMat3> = Vec.with_capacity(count)
+    for f in 0..count { palm.push(g.data[f * PERF_RIG_JOINTS + 6].clone()) }
+    let report = perf_pron_apply(p, mut g, .Some(perf_pron_masks(count, true)), 25.0)?
+    assert (report.left.max_deg - 85.0).abs() < 0.5
+    assert report.left.clamped_frames == count
+    let wrist = perf_pron_wrist_deg(p, g, 5, 6)
+    for f in 0..count {
+        assert (wrist[f] - 65.0).abs() < 1.0
+        assert g.data[f * PERF_RIG_JOINTS + 6] == palm[f]
+    }
+    assert (report.left.wrist_deg - 65.0).abs() < 1.0
+}
+
+test "perf pron: gap bridging, lost side, and spike stay on the wrist" {
+    // Short gap bridged; long loss follows the fallback and re-bridges.
+    let count: u64 = 160
+    let roll = perf_pron_const_roll(count, 50.0)
+    let seen_data: Vec<bool> = Vec.with_capacity(count * 2)
+    for _ in 0..(count * 2) { seen_data.push(true) }
+    for f in 60..64 {
+        roll[f] = 0.0
+        seen_data[f * 2] = false
+    }
+    for f in 90..150 {
+        roll[f] = 0.0
+        seen_data[f * 2] = false
+    }
+    let (p, g) = perf_pron_rig(count, roll.view_of(), 0.0)
+    let seen = PerfPronMasks { frames: count, data: seen_data }
+    let report = perf_pron_apply(p, mut g, .Some(seen), 25.0)?
+    let carried = report.left.twist_deg
+    for f in 61..63 { assert (carried[f] - 50.0).abs() < 2.0 }
+    for f in 121..123 { assert carried[f].abs() < 3.0 }
+    let wrist = perf_pron_wrist_deg(p, g, 5, 6)
+    for f in 121..123 { assert wrist[f].abs() < 3.0 }
+    let late_max: f64 = 0.0
+    for f in 128..140 { if carried[f] > late_max { late_max = carried[f] } }
+    assert late_max > 20.0
+
+    // A lost side is left alone.
+    let count2: u64 = 30
+    let roll2 = perf_pron_const_roll(count2, 60.0)
+    let (p2, g2) = perf_pron_rig(count2, roll2.view_of(), 0.0)
+    let fore5: Vec<PerfMat3> = Vec.with_capacity(count2)
+    let fore8: Vec<PerfMat3> = Vec.with_capacity(count2)
+    for f in 0..count2 {
+        fore5.push(g2.data[f * PERF_RIG_JOINTS + 5].clone())
+        fore8.push(g2.data[f * PERF_RIG_JOINTS + 8].clone())
+    }
+    let rep2 = perf_pron_apply(p2, mut g2, .Some(perf_pron_masks(count2, false)), 25.0)?
+    for f in 0..count2 {
+        let r5 = g2.data[f * PERF_RIG_JOINTS + 5]
+        let r8 = g2.data[f * PERF_RIG_JOINTS + 8]
+        for i in 0..9 {
+            assert (r5.m[i] - fore5[f].m[i]).abs() < 1.0e-12
+            assert (r8.m[i] - fore8[f].m[i]).abs() < 1.0e-12
+        }
+    }
+    assert rep2.left.observed == 0.0 && rep2.left.max_deg == 0.0
+    assert rep2.right.observed == 0.0 && rep2.right.max_deg == 0.0
+
+    // A single frame spike stays mostly on the wrist.
+    let count3: u64 = 60
+    let roll3 = vec_zeros(count3)
+    roll3[30] = 60.0 * PERF_PRON_RAD_PER_DEG
+    let (p3, g3) = perf_pron_rig(count3, roll3.view_of(), 0.0)
+    let rep3 = perf_pron_apply(p3, mut g3, .Some(perf_pron_masks(count3, true)), 25.0)?
+    assert rep3.left.twist_deg[30].abs() < 20.0
+    let wrist3 = perf_pron_wrist_deg(p3, g3, 5, 6)
+    assert wrist3[30].abs() > 40.0
+    assert wrist3[10].abs() < 0.5
+}
+
+test "perf pron: split follows the measured elbow-to-wrist line and refusals fail" {
+    let count: u64 = 24
+    let roll = perf_pron_const_roll(count, 45.0)
+    let (p, g) = perf_pron_rig(count, roll.view_of(), 0.0)
+    for f in 0..count {
+        let base = f * PERF_RIG_JOINTS
+        p.data[base + 6] = pv3_add(p.data[base + 5], pm3_mul_vec(g.data[base + 5], pv3(0.0, 0.0, 0.272)))
+    }
+    let palm: Vec<PerfMat3> = Vec.with_capacity(count)
+    for f in 0..count { palm.push(g.data[f * PERF_RIG_JOINTS + 6].clone()) }
+    let report = perf_pron_apply(p, mut g, .Some(perf_pron_masks(count, true)), 25.0)?
+    for f in 0..count { assert g.data[f * PERF_RIG_JOINTS + 6] == palm[f] }
+    assert report.left.wrist_drift_m < 1.0e-12
+    let (axis, offset) = perf_pron_axis(p, g, 5, 6)
+    let _ = offset
+    for f in 0..count {
+        let row2 = pm3_row(g.data[f * PERF_RIG_JOINTS + 5], 2)
+        assert pv3_norm(pv3_sub(axis[f], row2)) < 1.0e-12
+    }
+
+    // Refuses a confidence table that is not one pair per picture, and a non-positive fps.
+    let count4: u64 = 12
+    let roll4 = perf_pron_const_roll(count4, 10.0)
+    let (p4, g4) = perf_pron_rig(count4, roll4.view_of(), 0.0)
+    let bad = perf_pron_masks(count4 - 1, true)
+    assert (try perf_pron_apply(p4, mut g4, .Some(bad), 25.0)).is_err()
+    assert (try perf_pron_apply(p4, mut g4, .Some(perf_pron_masks(count4, true)), 0.0)).is_err()
+}

@@ -1,0 +1,660 @@
+/// Project paths in viewbox coordinates. Compile static fills, prove moving
+/// polygons convex and measure stroke poses once. Sample geometry on the
+/// fractional source clock, including individual shutter taps.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectPathPose {
+    pub at: i64
+    pub commands: Vec<Vec<f32>>
+}
+
+@derive(std.Json)
+pub struct ProjectPathSpec {
+    pub viewbox: Vec<f32>
+    /// Absolute M, L, C, Z packed as opcodes 0, 1, 2, 3 followed by coordinate pairs.
+    pub commands: Vec<Vec<f32>>
+    @std.Json(omit_empty: true) pub poses: Option<Vec<ProjectPathPose>> = .None
+    pub join_prev: bool = false
+    pub join_next: bool = false
+    pub fill: u32
+    pub fill_alpha: f32
+    pub stroke: u32
+    pub stroke_alpha: f32
+    pub width: f32
+    pub start: Vec<ProjectTransformKey>
+    pub end: Vec<ProjectTransformKey>
+}
+
+pub struct ProjectPath {
+    priv rect: ui.Rect
+    priv geometry: ShapePath
+    priv poses: Vec<PathPose>
+    priv join_prev: bool
+    priv join_next: bool
+    priv fill: ui.Color
+    priv mesh: Vec<TextInkTri>
+    priv pen: ui.canvas.StrokeStyle
+    priv strokes: u64
+    priv start: Vec<ProjectKnot>
+    priv end: Vec<ProjectKnot>
+}
+
+/// The most strokes the paths of one frame may need together.
+pub fn project_path_stroke_limit() -> u64 {
+    std.num.min<u64>(FRAME_SLAB_CAP * 4, bloodshot.gpu.GPU_MAX_STROKES)
+}
+
+/// Sum these maxima over simultaneous clips, even if their trims currently hide them.
+@budget(max_heap_allocs: 0)
+pub fn ProjectPath.triangle_count(g: ProjectPath) -> u64 {
+    if g.strokes == 0 && !g.poses.is_empty() { return g.poses[0].geometry.segments.len() - 2 }
+    g.mesh.len()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ProjectPath.stroke_count(g: ProjectPath) -> u64 { g.strokes }
+
+/// Fade single-paint sources once on the layer: round caps and antialiased
+/// corners can overlap. With both paints, only the fill can be translucent.
+@budget(max_heap_allocs: 0)
+pub fn ProjectPath.layer_opacity(g: ProjectPath) -> f32 {
+    if g.strokes == 0 { g.fill.a } else { g.pen.ink.a }
+}
+
+priv fn path_keys(raw: [ProjectTransformKey], name: str) -> Vec<ProjectKnot> fails { Error } {
+    if raw.len() == 0 || raw.len() > 4096 { fail err(ErrorKind.Timeline, "path.$name: expected 1..4096 keys") }
+    let keys: Vec<ProjectKnot> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let k = raw[i]
+        if k.at < -9_007_199_254_740_991 || k.at > 9_007_199_254_740_991 || (i > 0 && k.at <= raw[i - 1].at) {
+            fail err(ErrorKind.Timeline, "path.$name[$i]: expected increasing safe signed frames")
+        }
+        if !(k.value >= 0.0 && k.value <= 100.0) { fail err(ErrorKind.Timeline, "path.$name[$i]: expected 0..100") }
+        let outgoing = try { project_outgoing(k, name, i)? } catch {
+            Error { kind, detail } => fail err(kind, std.text.replace(detail, "transform.", "path."))
+        }
+        keys.push(ProjectKnot { frame: k.at.to_f64(), value: k.value, outgoing })
+    }
+    keys
+}
+
+priv fn path_geometry(s: ProjectPathSpec, commands: [Vec<f32>], scale: f32, dx: f32, dy: f32)
+    -> (ShapePath, u64) fails { Error } {
+    if commands.len == 0 || commands.len > 256 { fail err(ErrorKind.Cli, "path: expected 1..256 commands") }
+    let p = ShapePath.new()
+    let opened = false
+    let cost: u64 = 0
+    for i in 0..commands.len {
+        let row = commands[i]
+        if row.is_empty() { fail err(ErrorKind.Cli, "path.commands[$i]: missing opcode") }
+        let op = row[0]
+        let n: u64 = if op == 0.0 || op == 1.0 { 1 } else if op == 2.0 { 3 } else if op == 3.0 { 0 }
+            else { fail err(ErrorKind.Cli, "path.commands[$i]: expected M, L, C or Z") }
+        if row.len() != 1 + n * 2 { fail err(ErrorKind.Cli, "path.commands[$i]: wrong coordinate count") }
+        let a = [ui.canvas.Pt.new(0.0, 0.0); 3]
+        for j in 0..n {
+            let x = row[2 * j + 1]
+            let y = row[2 * j + 2]
+            let pt = ui.canvas.Pt.new(dx + x * scale, dy + y * scale)
+            if !(x.abs() <= 65536.0 && y.abs() <= 65536.0 && pt.x.abs() <= 65536.0 && pt.y.abs() <= 65536.0) {
+                fail err(ErrorKind.Cli, "path.commands[$i]: coordinates must fit +/-65536 before and after fitting")
+            }
+            a[j] = pt
+        }
+        if op == 0.0 {
+            if p.contours.len() >= 64 { fail err(ErrorKind.Cli, "path: at most 64 contours") }
+            p.move_to(a[0])
+            opened = true
+        } else if !opened {
+            fail err(ErrorKind.Cli, "path.commands[$i]: expected M")
+        } else if op == 1.0 {
+            p.line_to(a[0])
+            cost += 1
+        } else if op == 2.0 {
+            p.cubic_to(a[0], a[1], a[2])
+            cost += 6
+        } else {
+            if s.poses.is_some() { p.line_to(p.contours[p.contours.len() - 1].start) }
+            p.close()
+            opened = false
+            cost += 1
+        }
+    }
+    for c in p.contours {
+        if !(c.length > 0.0) { fail err(ErrorKind.Cli, "path: empty contour") }
+        if s.fill_alpha > 0.0 && !c.closed { fail err(ErrorKind.Cli, "path: close filled contours with Z") }
+    }
+    if s.stroke_alpha == 0.0 { cost = 0 }
+    if cost > SKETCH_CAP { fail err(ErrorKind.Cli, "path needs $cost strokes, limit $SKETCH_CAP") }
+    (p, cost)
+}
+
+priv struct PathPose {
+    frame: f64
+    geometry: ShapePath
+}
+
+priv fn path_vector(a: ui.canvas.Pt, b: ui.canvas.Pt) -> (f64, f64) {
+    (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+}
+
+priv fn path_det(u: (f64, f64), v: (f64, f64)) -> f64 { u.0 * v.1 - u.1 * v.0 }
+
+// Every nonincident vertex must stay strictly inside every directed edge.
+// Testing adjacent turns alone admits stars. The signed side is a quadratic
+// A(1-t)^2 + 2Bt(1-t) + Ct^2, positive iff A,C > 0 and B > -sqrt(AC).
+priv fn path_convex_interval(a: ShapePath, b: ShapePath, key: u64) fails { Error } {
+    let sign: f64 = if a.signed_area() < 0.0 { -1.0 } else { 1.0 }
+    let n = a.segments.len()
+    for i in 0..n {
+        let x = a.segments[i].curve
+        let y = b.segments[i].curve
+        let u = path_vector(x.p0, x.p1)
+        let v = path_vector(y.p0, y.p1)
+        for j in 0..n {
+            if j == i || j == (i + 1) % n { continue }
+            let p = path_vector(x.p0, a.segments[j].curve.p0)
+            let q = path_vector(y.p0, b.segments[j].curve.p0)
+            // Mix, rect translation, ink_vertex snap and the spoke overlap
+            // move each coordinate by <3/64 px. Bound determinant error for two
+            // vectors perturbed by 3/32 per axis, including cross term and f64 slack.
+            let span = std.f64.max(u.0.abs() + u.1.abs() + p.0.abs() + p.1.abs(),
+                v.0.abs() + v.1.abs() + q.0.abs() + q.1.abs())
+            let margin = (span + 1.0) * (3.0 / 32.0)
+            let first = sign * path_det(u, p) - margin
+            let mixed = sign * 0.5 * (path_det(u, q) + path_det(v, p)) - margin
+            let last = sign * path_det(v, q) - margin
+            if !(first > 0.0 && last > 0.0 && (mixed >= 0.0 || mixed * mixed < first * last)) {
+                fail err(
+                    ErrorKind.Cli,
+                    "path.poses[$key]: fill must stay strictly convex from the previous key (edge $i, vertex $j); check order and fitted size"
+                )
+            }
+        }
+    }
+}
+
+// Identical opcodes guarantee identical contour boundaries and worst-case stroke cost.
+// Keep one segment per drawing command, including a possibly zero-length Z edge.
+priv fn path_poses(s: ProjectPathSpec, raw: [ProjectPathPose], scale: f32, dx: f32, dy: f32)
+    -> (Vec<PathPose>, u64) fails { Error } {
+    let fill = s.fill_alpha > 0.0
+    if !s.commands.is_empty() || !((fill && s.stroke_alpha == 0.0) || (s.fill_alpha == 0.0 && s.stroke_alpha > 0.0)) {
+        fail err(ErrorKind.Cli, "path.poses: use fill or stroke alone, without static commands")
+    }
+    if fill && (s.start.len() != 1 || s.end.len() != 1 || s.start[0].value != 0.0 || s.end[0].value != 100.0) {
+        fail err(ErrorKind.Cli, "path.poses: trim requires a stroke")
+    }
+    if raw.len < 2 || raw.len > 16 || raw[0].commands.len() > 1024 / raw.len {
+        fail err(ErrorKind.Cli, "path.poses: expected 2..16 keys and at most 1024 total commands")
+    }
+    let keys: Vec<PathPose> = Vec.with_capacity(raw.len)
+    let strokes: u64 = 0
+    for i in 0..raw.len {
+        let k = raw[i]
+        if k.at < -9_007_199_254_740_991 || k.at > 9_007_199_254_740_991 || (i > 0 && k.at <= raw[i - 1].at) {
+            fail err(ErrorKind.Timeline, "path.poses[$i].at: expected increasing safe signed frames")
+        }
+        if k.commands.len() != raw[0].commands.len() {
+            fail err(ErrorKind.Cli, "path.poses[$i]: command count must match the first key")
+        }
+        let (geometry, cost) = path_geometry(s, k.commands, scale, dx, dy)?
+        for j in 0..k.commands.len() {
+            if fill && i == 0 {
+                let op: f32 = if j == 0 { 0.0 } else if j + 1 == k.commands.len() { 3.0 } else { 1.0 }
+                if k.commands.len() < 4 || k.commands[j][0] != op {
+                    fail err(ErrorKind.Cli, "path.poses: fill requires one closed polygon (M, at least two L, Z)")
+                }
+            }
+            if k.commands[j][0] != raw[0].commands[j][0] {
+                fail err(ErrorKind.Cli, "path.poses[$i].commands[$j]: opcode must match the first key")
+            }
+        }
+        if fill && i > 0 { path_convex_interval(keys[i - 1].geometry, geometry, i)? }
+        strokes = cost
+        keys.push(PathPose { frame: k.at.to_f64(), geometry: move geometry })
+    }
+    (keys, strokes)
+}
+
+// Use the unclamped shutter delta only through proven continuous joins. Add it
+// to the exact integral tick, not to a potentially large clip-local frame.
+@budget(max_heap_allocs: 0)
+priv fn path_source_frame(g: ProjectPath, layer: ProjectLayer, whole: u64, phase: f64, source: f64) -> f64 {
+    if g.poses.is_empty() || phase == 0.0
+        || (whole == 0 && phase < 0.0 && !g.join_prev)
+        || (whole + 1 == layer.duration && phase > 0.0 && !g.join_next) { return source }
+    let c = layer.clock
+    ((c.first + whole * c.step).to_f64() + phase * c.step.to_f64()) / c.scale.to_f64()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn path_interpolate(a: ShapePath, b: ShapePath, t: f32, mut out: ShapePath) {
+    out.clear()
+    for i in 0..a.contours.len() {
+        let c = a.contours[i]
+        out.move_to(sk_lerp_pt(c.start, b.contours[i].start, t))
+        let end = c.first + c.count - (if c.closed { 1u64 } else { 0u64 })
+        for j in c.first..end {
+            let x = a.segments[j].curve
+            let y = b.segments[j].curve
+            out.cubic_to(sk_lerp_pt(x.c1, y.c1, t), sk_lerp_pt(x.c2, y.c2, t), sk_lerp_pt(x.p1, y.p1, t))
+        }
+        if c.closed { out.close() }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn ProjectPath.stroke(g: ProjectPath, frame: f64, alpha: f32, mut scratch: ShapePath) -> Sketch {
+    let keys = g.poses.view_of()
+    if keys.len == 0 { return g.trace(g.geometry, frame, alpha) }
+    let i = keys.partition_point(|k: PathPose| -> bool { k.frame <= frame })
+    if i == 0 { return g.trace(keys[0].geometry, frame, alpha) }
+    let a = keys[i - 1]
+    if i == keys.len || frame == a.frame { return g.trace(a.geometry, frame, alpha) }
+    let b = keys[i]
+    let t = ((frame - a.frame) / (b.frame - a.frame)).to_f32()
+    path_interpolate(a.geometry, b.geometry, t, mut scratch)
+    g.trace(scratch, frame, alpha)
+}
+
+@derive(Copy)
+priv struct PathCrossing { top: f32, bottom: f32 }
+
+priv fn path_edge_x(a: ui.canvas.Pt, b: ui.canvas.Pt, y: f32) -> f32 {
+    if y == a.y { return a.x }
+    if y == b.y { return b.x }
+    let t = (y.to_f64() - a.y.to_f64()) / (b.y.to_f64() - a.y.to_f64())
+    (a.x.to_f64() + (b.x.to_f64() - a.x.to_f64()) * t).to_f32()
+}
+
+@derive(Copy)
+priv struct PathHoriz { y: f32, lo: f32, hi: f32 }
+
+@derive(Copy)
+priv struct PathSloped { y_min: f32, y_max: f32, p0: ui.canvas.Pt, p1: ui.canvas.Pt }
+
+priv fn path_exposed(horiz: [PathHoriz], y: f32, lo: f32, hi: f32) -> bool {
+    let l: u64 = 0
+    let r: u64 = horiz.len
+    while l < r {
+        let m = l + (r - l) / 2
+        if horiz[m].y < y { l = m + 1 } else { r = m }
+    }
+    while l < horiz.len && horiz[l].y == y {
+        if horiz[l].lo > lo { break }
+        if horiz[l].hi >= hi { return true }
+        l += 1
+    }
+    false
+}
+
+/// Merge supplies simple, oriented linear rings, including holes and self-intersections.
+/// Between consecutive vertex heights the crossing order is constant. Pair crossings
+/// as in the glyph band tessellator; only outline edges get antialiasing.
+priv fn path_fill(p: ShapePath, limit: u64) -> Vec<TextInkTri> fails { Error } {
+    let rings = try { p.merge_paths(ShapePath.new(), .Union)? } catch {
+        MergeError.Coordinates => fail err(ErrorKind.Cli, "path: invalid fill coordinates")
+        MergeError.Complexity => fail err(ErrorKind.Cli, "path: fill exceeds merge budget")
+        MergeError.Topology => fail err(ErrorKind.Cli, "path: invalid fill topology")
+    }
+    let edges = rings.segments.view_of()
+    if edges.len() > 4096 { fail err(ErrorKind.Cli, "path: fill exceeds 4096 normalized edges") }
+    let levels: Vec<f32> = Vec.with_capacity(edges.len())
+    let horiz: Vec<PathHoriz> = []
+    let sloped: Vec<PathSloped> = Vec.with_capacity(edges.len())
+    for edge in edges {
+        let a = edge.curve.p0
+        let b = edge.curve.p1
+        levels.push(a.y)
+        if a.y == b.y {
+            horiz.push(PathHoriz { y: a.y, lo: std.f32.min(a.x, b.x), hi: std.f32.max(a.x, b.x) })
+        } else {
+            sloped.push(PathSloped { y_min: std.f32.min(a.y, b.y), y_max: std.f32.max(a.y, b.y), p0: a, p1: b })
+        }
+    }
+    levels.sort_unstable_by(|a: f32, b: f32| -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    horiz.sort_unstable_by(|a: PathHoriz, b: PathHoriz| -> Ordering {
+        if a.y < b.y { .Less }
+        else if a.y > b.y { .Greater }
+        else if a.lo < b.lo { .Less }
+        else if a.lo > b.lo { .Greater }
+        else { .Equal }
+    })
+    sloped.sort_unstable_by(|a: PathSloped, b: PathSloped| -> Ordering {
+        if a.y_min < b.y_min { .Less } else if a.y_min > b.y_min { .Greater } else { .Equal }
+    })
+    let horiz_v = horiz.view_of()
+    let mesh: Vec<TextInkTri> = []
+    let cuts: Vec<PathCrossing> = []
+    let active: Vec<PathSloped> = []
+    let next_edge: u64 = 0
+    for i in 1..levels.len() {
+        let y = levels[i - 1]
+        let z = levels[i]
+        if y == z { continue }
+        let keep: u64 = 0
+        for k in 0..active.len() {
+            if active[k].y_max >= z {
+                active[keep] = active[k]
+                keep += 1
+            }
+        }
+        active.truncate(keep)
+        while next_edge < sloped.len() && sloped[next_edge].y_min <= y {
+            let e = sloped[next_edge]
+            if e.y_max >= z { active.push(e) }
+            next_edge += 1
+        }
+        cuts.clear()
+        for e in active {
+            cuts.push(PathCrossing { top: path_edge_x(e.p0, e.p1, y), bottom: path_edge_x(e.p0, e.p1, z) })
+        }
+        if cuts.len() % 2 != 0 { fail err(ErrorKind.Cli, "path: unpaired fill crossing") }
+        cuts.sort_unstable_by(|a: PathCrossing, b: PathCrossing| -> Ordering {
+            let x = a.top.to_f64() + a.bottom.to_f64()
+            let u = b.top.to_f64() + b.bottom.to_f64()
+            if x < u { .Less } else if x > u { .Greater } else { .Equal }
+        })
+        for j in 0..(cuts.len() / 2) {
+            let l = cuts[j * 2]
+            let r = cuts[j * 2 + 1]
+            let upper = l.top < r.top
+            let lower = l.bottom < r.bottom
+            let count = if upper && lower { 2u64 } else if upper || lower { 1u64 } else { 0u64 }
+            if mesh.len() + count > limit {
+                fail err(ErrorKind.Cli, "path: fill exceeds $limit triangles; separate strokes from dense fills or simplify the outline")
+            }
+            if upper {
+                let flags = if lower { ui.engine.TRI_SHARP_CA } else { 0u32 }
+                if !path_exposed(horiz_v, y, l.top, r.top) { flags = flags | ui.engine.TRI_SHARP_AB }
+                mesh.push(TextInkTri { ax: l.top, ay: y, bx: r.top, by: y, cx: r.bottom, cy: z, cluster: 0u32, flags })
+            }
+            if lower {
+                let flags = if upper { ui.engine.TRI_SHARP_AB } else { 0u32 }
+                if !path_exposed(horiz_v, z, l.bottom, r.bottom) { flags = flags | ui.engine.TRI_SHARP_BC }
+                mesh.push(TextInkTri { ax: l.top, ay: y, bx: r.bottom, by: z, cx: l.bottom, cy: z, cluster: 0u32, flags })
+            }
+        }
+    }
+    if mesh.is_empty() { fail err(ErrorKind.Cli, "path: empty nonzero fill") }
+    mesh
+}
+
+pub fn compile_project_path(s: ProjectPathSpec, rect: ui.Rect) -> ProjectPath fails { Error } {
+    if !(rect.x.abs() <= 15360.0 && rect.y.abs() <= 15360.0 && rect.w > 0.0 && rect.w <= 15360.0
+        && rect.h > 0.0 && rect.h <= 15360.0) { fail err(ErrorKind.Cli, "path: expected a finite positive clip rect") }
+    if s.viewbox.len() != 2 || !(s.viewbox[0] >= 1.0 && s.viewbox[0] <= 65536.0
+        && s.viewbox[1] >= 1.0 && s.viewbox[1] <= 65536.0) {
+        fail err(ErrorKind.Cli, "path.viewbox: expected [width,height] in 1..65536")
+    }
+    let fa = s.fill_alpha
+    let sa = s.stroke_alpha
+    if !(s.fill <= 0xffffffu32 && s.stroke <= 0xffffffu32 && fa >= 0.0 && fa <= 1.0 && sa >= 0.0 && sa <= 1.0
+        && (sa > 0.0 || fa > 0.0)) { fail err(ErrorKind.Cli, "path: expected a visible RGB fill or stroke") }
+    if fa > 0.0 && sa > 0.0 && sa < 1.0 { fail err(ErrorKind.Cli, "path: use a separate clip for a translucent stroke over a fill") }
+    let scale = std.f32.min(rect.w / s.viewbox[0], rect.h / s.viewbox[1])
+    let width = s.width * scale
+    if !(s.width <= 65536.0 && ((sa == 0.0 && s.width == 0.0) || (sa > 0.0 && width > 0.0 && width <= 512.0))) {
+        fail err(ErrorKind.Cli, "path.stroke_width: expected a positive width up to 512 fitted pixels for strokes only")
+    }
+    let start = path_keys(s.start, "trim_start")?
+    let end = path_keys(s.end, "trim_end")?
+    let dx = (rect.w - s.viewbox[0] * scale) * 0.5
+    let dy = (rect.h - s.viewbox[1] * scale) * 0.5
+    let (geometry, poses, strokes) = if s.poses is .Some(raw) {
+        let (keys, cost) = path_poses(s, raw, scale, dx, dy)?
+        (ShapePath.new(), move keys, cost)
+    } else {
+        let (path, cost) = path_geometry(s, s.commands, scale, dx, dy)?
+        let empty: Vec<PathPose> = []
+        (move path, move empty, cost)
+    }
+    // Only a fill with no canvas strokes can use the native triangle-only upload.
+    let limit = if sa == 0.0 { TEXT_MESH_MAX_TRIS } else { bloodshot.gpu.GPU_MAX_TRIS }
+    let mesh: Vec<TextInkTri> = if fa > 0.0 && poses.is_empty() { path_fill(geometry, limit)? } else { [] }
+    let pen = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(s.stroke, sa), width, caps: ui.CAP_ROUND }
+    ProjectPath {
+        rect, geometry: move geometry, poses: move poses, join_prev: s.join_prev, join_next: s.join_next
+        fill: ui.Color.from_rgb(s.fill, fa), mesh, pen, strokes, start, end
+    }
+}
+
+/// Individually, no offset: one contiguous span of the measured tape. Stream the
+/// two boundary cuts straight into Sketch rather than allocating a trimmed path.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn ProjectPath.trace(g: ProjectPath, geometry: ShapePath, frame: f64, alpha: f32) -> Sketch {
+    let a = sample_project_keys_f64(g.start, frame)
+    let b = sample_project_keys_f64(g.end, frame)
+    let length = geometry.length()
+    let lo = std.num.min<f64>(a, b) / 100.0 * length
+    let hi = std.num.max<f64>(a, b) / 100.0 * length
+    let sk = Sketch.new()
+    if hi <= lo { return sk }
+    let pen = ui.canvas.StrokeStyle { ink: with_alpha(g.pen.ink, alpha), ..g.pen }
+    let contours = geometry.contours.view_of()
+    let first = contours.partition_point(|c: ShapeContour| -> bool { c.from + c.length <= lo })
+    for k in first..contours.len() {
+        let c = contours[k]
+        if c.from >= hi { break }
+        let segments = geometry.segments.view_of()[c.first..(c.first + c.count)]
+        let epsilon = c.length * 8.0 * std.f64.EPSILON
+        let start = lo - c.from
+        let stop = hi - c.from
+        let i = segments.partition_point(|s: ShapeSegment| -> bool { s.end <= start + epsilon })
+        for j in i..segments.len() {
+            let s = segments[j]
+            let from = if j == 0 { 0.0 } else { segments[j - 1].end }
+            if from >= stop - epsilon { break }
+            if s.end <= from { continue }
+            let len = s.end - from
+            let left = if start - from < epsilon { 0.0 } else { start - from }
+            let right = if s.end - stop < epsilon { len } else { stop - from }
+            let curve = shape_slice(s.curve, left, right, len)
+            if curve.p0 == curve.p1 && shape_is_line(curve) { continue }
+            shape_sketch_segments([ShapeSegment { curve, end: len }], pen, mut sk)
+        }
+    }
+    sk
+}
+
+/// A Sketch can exceed the 256-stroke canvas. Stack its two batches at the same origin.
+@budget(max_heap_allocs: 0)
+priv fn path_canvas(mut sk: Sketch, size: ui.Size, mut v: ui.View<PreviewMsg>) {
+    if sk.n <= ui.canvas.CTX_STROKES {
+        v.canvas("path", size, { mut c, _ => let _ = paint_sketch(sk, mut c) })
+        return
+    }
+    v.stack("path", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        let rest = sk.n - ui.canvas.CTX_STROKES
+        sk.n = ui.canvas.CTX_STROKES
+        v.canvas("first", size, { mut c, _ => let _ = paint_sketch(sk, mut c) })
+        for i in 0..rest { sk.ops[i] = sk.ops[i + ui.canvas.CTX_STROKES]; sk.styles[i] = sk.styles[i + ui.canvas.CTX_STROKES] }
+        sk.n = rest
+        v.canvas("last", size, { mut c, _ => let _ = paint_sketch(sk, mut c) })
+    }
+}
+
+// One vertex per segment including the closing edge; Z takes the last command slot.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn ProjectPath.draw_polygon(g: ProjectPath, frame: f64, alpha: f32, mut stage: Stage) {
+    let keys = g.poses.view_of()
+    let i = keys.partition_point(|k: PathPose| -> bool { k.frame <= frame })
+    let j = std.num.clamp<u64>(i, 1, keys.len - 1)
+    let a = keys[j - 1]
+    let b = keys[j]
+    let t = std.num.clamp<f64>((frame - a.frame) / (b.frame - a.frame), 0.0, 1.0)
+    let paint = GlyphTransform { ink: with_alpha(g.fill, alpha) }
+    let n = a.geometry.segments.len()
+    let root = ui.canvas.Pt.new(0.0, 0.0)
+    let prev = root
+    let sign: f32 = if a.geometry.contours[0].area < 0.0 { -1.0 } else { 1.0 }
+    for k in 0..n {
+        let p = rail_mix(a.geometry.segments[k].curve.p0, b.geometry.segments[k].curve.p0, t)
+        let (x, y) = ink_vertex(paint, g.rect.x, g.rect.y, p.x, p.y)
+        if k == 0 { root = ui.canvas.Pt.new(x, y); continue }
+        // Metal interpolates separate bounding quads: even sharp diagonals can
+        // miss a pixel on both sides at 4K. Widen opaque shared spokes by at
+        // most 1/64 px per axis. Paint opacity lives on the enclosing layer.
+        let dx = x - root.x
+        let dy = y - root.y
+        let pad = if alpha == 1.0 && k > 1 && k + 1 < n {
+            sign / (64.0 * std.f32.max(dx.abs(), dy.abs()))
+        } else { 0.0f32 }
+        if k > 1 {
+            let ab = if k > 2 { ui.engine.TRI_SHARP_AB } else { 0u32 }
+            let ca = if k + 1 < n { ui.engine.TRI_SHARP_CA } else { 0u32 }
+            stage.tri(ui.engine.tri_solid(root.x, root.y, prev.x, prev.y, x - dy * pad, y + dx * pad,
+                paint.ink, 1.0, ui.engine.NO_CLIP, ab | ca))
+        }
+        prev = ui.canvas.Pt.new(x + dy * pad, y - dx * pad)
+    }
+}
+
+/// Call before `draw`, which may not allocate: a `ui.View` starts with no room for strokes.
+pub fn ProjectPath.reserve(g: ProjectPath, mut v: ui.View<PreviewMsg>) {
+    if g.strokes == 0 { return }
+    v.decl.strokes.reserve(g.strokes)
+    v.decl.canvas_clip.reserve(g.strokes)
+    v.decl.drift.reserve(g.strokes)
+    v.decl.canvases.reserve(2)
+}
+
+/// Emit inside the caller's layer. Reject the whole path before writing any partial geometry.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn ProjectPath.draw(g: ProjectPath, frame: f64, alpha: f32, id: str, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+    if !std.f64.is_finite(frame) || !(alpha >= 0.0 && alpha <= 1.0)
+        || stage.tris.len() + g.triangle_count() > stage.tri_limit()
+        || v.decl.strokes.len() + g.stroke_count() > project_path_stroke_limit() {
+        stage.record_dropped(1)
+        return
+    }
+    if alpha == 0.0 { return }
+    if g.strokes == 0 && !g.poses.is_empty() {
+        g.draw_polygon(frame, alpha, mut stage)
+        return
+    }
+    let sk = if g.strokes > 0 { g.stroke(frame, alpha, mut stage.path_scratch) } else { Sketch.new() }
+    if sk.dropped != 0u32 || sk.n > g.strokes || sk.n > 2 * ui.canvas.CTX_STROKES {
+        stage.record_dropped(1)
+        return
+    }
+    let r = g.rect
+    let fill_alpha = if g.strokes == 0 { alpha } else { g.fill.a * alpha }
+    let paint = GlyphTransform { ink: with_alpha(g.fill, fill_alpha) }
+    for t in g.mesh { emit_ink(mut stage, t, paint, r.x, r.y) }
+    if sk.n == 0 { return }
+    let box = stage.place_bleed(mut v, id, r.x, r.y, r.w, r.h)
+    path_canvas(mut sk, ui.Size { w: r.w, h: r.h }, mut v)
+    v.end(move box)
+}
+
+test "project path: path_fill tessellates rectangles, triangles and holes and rejects empty, invalid or over-budget shapes" {
+    let rect = ShapePath.rectangle(ui.canvas.Pt.new(10.0, 20.0), ui.canvas.Pt.new(40.0, 30.0), 0.0)
+    let r_tris = path_fill(rect, 2)?
+    assert r_tris.len() == 2
+    let r_area = 0.0
+    for t in r_tris {
+        let cross = (t.bx - t.ax).to_f64() * (t.cy - t.ay).to_f64() - (t.cx - t.ax).to_f64() * (t.by - t.ay).to_f64()
+        r_area += cross.abs() * 0.5
+    }
+    assert (r_area - 1200.0).abs() < 1e-6
+    assert (r_tris[0].flags & ui.engine.TRI_SHARP_CA) != 0 && (r_tris[1].flags & ui.engine.TRI_SHARP_AB) != 0
+    for limit in [0u64, 1] {
+        assert try { let _ = path_fill(rect, limit)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("exceeds $limit triangles")
+        }
+    }
+
+    let tri = ShapePath.new()
+    tri.add_points([ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(10.0, 0.0), ui.canvas.Pt.new(0.0, 20.0)], true)
+    let t_tris = path_fill(tri, 1)?
+    assert t_tris.len() == 1
+    let t0 = t_tris[0]
+    let t_area = ((t0.bx - t0.ax).to_f64() * (t0.cy - t0.ay).to_f64() - (t0.cx - t0.ax).to_f64() * (t0.by - t0.ay).to_f64()).abs() * 0.5
+    assert (t_area - 100.0).abs() < 1e-6
+
+    // Reverse-wound inner square punches a 10x10 hole out of a 20x20 outer square.
+    let donut = ShapePath.new()
+    donut.add_points(
+        [ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(20.0, 0.0), ui.canvas.Pt.new(20.0, 20.0), ui.canvas.Pt.new(0.0, 20.0)],
+        true
+    )
+    donut.add_points(
+        [ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(5.0, 15.0), ui.canvas.Pt.new(15.0, 15.0), ui.canvas.Pt.new(15.0, 5.0)],
+        true
+    )
+    let d_tris = path_fill(donut, 32)?
+    let d_area = 0.0
+    for t in d_tris {
+        let cross = (t.bx - t.ax).to_f64() * (t.cy - t.ay).to_f64() - (t.cx - t.ax).to_f64() * (t.by - t.ay).to_f64()
+        d_area += cross.abs() * 0.5
+    }
+    assert d_tris.len() >= 8 && (d_area - 300.0).abs() < 1e-6
+
+    // Empty and degenerate zero-area paths fail with empty nonzero fill.
+    let empty = ShapePath.new()
+    let line = ShapePath.new()
+    line.add_points([ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(10.0, 0.0)], true)
+    for zero in [empty, line] {
+        assert try { let _ = path_fill(zero, 16)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("empty nonzero fill")
+        }
+    }
+
+    // Coordinates outside merge range, malformed contour spans and merge-budget blowups fail cleanly.
+    let huge = ShapePath.new()
+    huge.move_to(ui.canvas.Pt.new(70000.0, 1.0))
+    assert try { let _ = path_fill(huge, 16)?; false } catch {
+        Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("invalid fill coordinates")
+    }
+    let bad_topo = ShapePath.new()
+    bad_topo.contours.push(ShapeContour { start: ui.canvas.Pt.new(0.0, 0.0), first: 5, count: 1, from: 0.0 })
+    assert try { let _ = path_fill(bad_topo, 16)?; false } catch {
+        Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("invalid fill topology")
+    }
+    let dense = ShapePath.new()
+    let left = ui.canvas.Pt.new(-60000.0, 0.0)
+    let right = ui.canvas.Pt.new(60000.0, 0.0)
+    for _ in 0..16 { dense.cubic_to(left, right, left) }
+    assert try { let _ = path_fill(dense, 16)?; false } catch {
+        Error { kind, detail } => kind == ErrorKind.Cli && detail.contains("merge budget")
+    }
+}
+
+test "project path: path_fill sweep preserves area and exposed horizontal AA flags on comb shapes" {
+    let comb = ShapePath.new()
+    comb.add_points([
+        ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(40.0, 0.0),
+        ui.canvas.Pt.new(40.0, 10.0), ui.canvas.Pt.new(30.0, 10.0),
+        ui.canvas.Pt.new(30.0, 20.0), ui.canvas.Pt.new(20.0, 20.0),
+        ui.canvas.Pt.new(20.0, 10.0), ui.canvas.Pt.new(10.0, 10.0),
+        ui.canvas.Pt.new(10.0, 20.0), ui.canvas.Pt.new(0.0, 20.0),
+    ], true)
+    let tris = path_fill(comb, 64)?
+    let area = 0.0
+    let exposed_top: u64 = 0
+    let exposed_teeth: u64 = 0
+    let sharp_mid_top: u64 = 0
+    for t in tris {
+        let cross = (t.bx - t.ax).to_f64() * (t.cy - t.ay).to_f64() - (t.cx - t.ax).to_f64() * (t.by - t.ay).to_f64()
+        area += cross.abs() * 0.5
+        if t.ay == 0.0 && t.by == 0.0 && (t.flags & ui.engine.TRI_SHARP_AB) == 0u32 { exposed_top += 1 }
+        if t.by == 20.0 && t.cy == 20.0 && (t.flags & ui.engine.TRI_SHARP_BC) == 0u32 { exposed_teeth += 1 }
+        if t.ay == 10.0 && t.by == 10.0 && (t.flags & ui.engine.TRI_SHARP_AB) != 0u32 { sharp_mid_top += 1 }
+    }
+    // 40x10 top bar (400) + two 10x10 teeth (200) = 600; 1 exposed top (y=0), 2 exposed teeth (y=20), 2 internal seams (y=10).
+    assert (area - 600.0).abs() < 1e-6 && exposed_top == 1 && exposed_teeth == 2 && sharp_mid_top == 2
+    // Verify path_exposed binary search on shared-y sorted horizontal segments.
+    let horiz: [PathHoriz; 3] = [
+        PathHoriz { y: 10.0, lo: 10.0, hi: 20.0 },
+        PathHoriz { y: 10.0, lo: 30.0, hi: 40.0 },
+        PathHoriz { y: 20.0, lo: 0.0, hi: 10.0 },
+    ]
+    assert path_exposed(horiz, 10.0, 12.0, 18.0) && path_exposed(horiz, 10.0, 30.0, 40.0)
+    assert !path_exposed(horiz, 10.0, 0.0, 10.0) && !path_exposed(horiz, 10.0, 15.0, 25.0)
+    assert !path_exposed(horiz, 15.0, 0.0, 1.0) && path_exposed(horiz, 20.0, 0.0, 10.0)
+}

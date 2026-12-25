@@ -1,0 +1,613 @@
+/// 3D assembly checked part handles, `Assembly` builder spine, `Rig` handle, and pure bank-binding helpers.
+///
+/// Handles carry a deterministic FNV-1a 64-bit path key hashing `(assembly, parent_key, name)`.
+/// Mirror twins are reflected across `Z = 0` and triangle-rewound once at `Assembly.seal` so every
+/// emitted GPU instance keeps a positive determinant.
+namespace bloodshot.shot
+
+/// Handle to one part inside a rig. `key` hashes the assembly name, parent key, and part name.
+@derive(Copy, Eq, Show)
+pub struct PartId {
+    priv slot: u32
+    priv key: u64
+}
+
+/// A frame on a part, in that part's local coordinates.
+@derive(Copy)
+pub struct Seat {
+    priv on: PartId
+    priv frame: bloodshot.Transform3D
+}
+
+/// Surface query coordinate for `Assembly.at`.
+@derive(Copy, Eq, Show)
+pub enum Site {
+    Side(f32, f32)
+    Uv(f32, f32)
+    Polar(f32, f32)
+    Knot(u32)
+    Span(u32, f32)
+}
+
+/// Where a new part attaches inside its `Assembly`.
+@derive(Copy)
+pub enum Anchor {
+    Root
+    Under(PartId)
+    On(Seat)
+}
+
+/// Whether a part is emitted alone or paired with a Z-mirrored twin in its parent frame.
+@derive(Copy, Eq, Show)
+pub enum Sides { Single, MirrorZ }
+
+/// Defaulted option bag for `Assembly.mesh`.
+pub struct BodySpec {
+    pub finish: Finish = Finish {}
+    pub on: Anchor = .Root
+    pub pose: bloodshot.Transform3D = bloodshot.Transform3D {}
+    pub sides: Sides = .Single
+}
+
+/// Defaulted option bag for `Assembly.scatter` (one shared mesh, `N` fixed local poses).
+pub struct ScatterSpec {
+    pub poses: Vec<bloodshot.Transform3D>
+    pub finish: Finish = Finish {}
+    pub on: Anchor = .Root
+}
+
+/// Named failures returned by `Assembly.seal`, `Rig.install`, `Rig.check`, and `Rig.expose`.
+@derive(Eq, Show)
+pub enum Error {
+    ForeignPart { slot: u32, rig: str, used_by: str }
+    NoChart { part: str, site: str }
+    Invalid { part: str, why: str }
+    Texture { path: str }
+}
+
+priv const NONE: u32 = 4294967295u32
+priv const BANK_MAX_U64: u64 = 4294967295u64
+priv const DET_EPS: f64 = 0.000000000001
+priv const FNV_OFFSET: u64 = 14695981039346656037u64
+priv const FNV_PRIME: u64 = 1099511628211u64
+
+priv struct Node {
+    name: str
+    key: u64
+    parent: u32
+    mesh: u32
+    twin: u32 = NONE
+    rest: bloodshot.Transform3D
+    finish: Finish
+    mirror: bool
+    root: bool
+    readable: bool = false
+    scatter: bool = false
+    copies: Vec<bloodshot.Transform3D> = []
+    light: Option<Light> = .None
+}
+
+/// Sealed, immutable result of `Assembly.seal`. `Rig.install` binds it to one scene's bank.
+pub struct Rig {
+    priv name: str
+    priv nodes: Vec<Node>
+    priv geometry: bloodshot.Geometry3D
+    priv panel: u32
+    priv images: Vec<(str, u32)>
+    priv base: u32 = NONE
+    priv maps: Vec<u32> = []
+    priv mats: Vec<bloodshot.Material3D> = []
+}
+
+/// Number of indexed meshes packed inside `r` (including baked twins and the canonical light card).
+pub fn Rig.meshes(r: Rig) -> u64 { r.geometry.spans.len() / 4u64 }
+
+/// Number of unique `(path, colour_space)` image entries queued for `Rig.install`.
+pub fn Rig.images(r: Rig) -> u64 { r.images.len() }
+
+@derive(Copy)
+priv enum Chart { Pivot, Hull }
+
+priv struct Part {
+    node: Node
+    chart: Chart
+}
+
+/// Pure, mutable assembly builder converted once into an immutable `Rig` by `Assembly.seal`.
+pub struct Assembly {
+    priv owner: u64
+    priv name: str
+    priv parts: Vec<Part> = []
+    priv geometry: bloodshot.Geometry3D = bloodshot.Geometry3D {}
+    priv fault: Option<Error> = .None
+}
+
+@overflow(wrap)
+priv fn fnv_step(seed: u64, name: str) -> u64 {
+    let h = seed
+    for i in 0u64..name.len() {
+        h = (h ^ name.byte(i).to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+priv fn vdot(a: bloodshot.V3, b: bloodshot.V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn flip_z(v: bloodshot.V3) -> bloodshot.V3 { bloodshot.v3(v.x, v.y, -v.z) }
+
+/// `S m S` with `S = diag(1, 1, -1)`: preserves `det > 0` for proper transforms `m`.
+priv fn conj_z(m: bloodshot.Transform3D) -> bloodshot.Transform3D {
+    bloodshot.Transform3D {
+        x: flip_z(m.x)
+        y: flip_z(m.y)
+        z: flip_z(m.z).mul(-1.0)
+        origin: flip_z(m.origin)
+    }
+}
+
+priv fn v3_finite(v: bloodshot.V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@derive(Copy)
+priv struct D3 { x: f64, y: f64, z: f64 }
+@derive(Copy)
+priv enum XformKind { Ok, NonFinite, Singular }
+
+priv fn d3(v: bloodshot.V3) -> D3 { D3 { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+priv fn d3_dot(a: D3, b: D3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn d3_cross(a: D3, b: D3) -> D3 {
+    D3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+priv fn d3_scale(a: D3, s: f64) -> D3 { D3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+priv fn d3_lin(a: D3, sa: f64, b: D3, sb: f64) -> D3 {
+    D3 { x: a.x * sa + b.x * sb, y: a.y * sa + b.y * sb, z: a.z * sa + b.z * sb }
+}
+
+/// Finite components and strictly positive `f64` determinant above `DET_EPS * max(1, |x||y||z|)`.
+priv fn xform_check(m: bloodshot.Transform3D) -> XformKind {
+    if !v3_finite(m.x) || !v3_finite(m.y) || !v3_finite(m.z) || !v3_finite(m.origin) { return .NonFinite }
+    let (x, y, z) = (d3(m.x), d3(m.y), d3(m.z))
+    let det = d3_dot(x, d3_cross(y, z))
+    let scale = std.f64.sqrt(d3_dot(x, x) * d3_dot(y, y) * d3_dot(z, z))
+    if std.f64.is_finite(det) && std.f64.is_finite(scale) && det > DET_EPS * std.num.max<f64>(1.0, scale) {
+        .Ok
+    } else {
+        .Singular
+    }
+}
+
+/// Matches the engine's `mesh3d_valid` rules, returning a named fault reason instead of a sentinel.
+priv fn mesh_fault(m: bloodshot.Mesh3D) -> str {
+    let n = m.positions.len()
+    if n == 0u64 || m.indices.len() == 0u64 || m.indices.len() % 3u64 != 0u64 {
+        return "needs indexed triangles"
+    }
+    if m.normals.len() != n { return "needs one normal per position" }
+    if m.uvs.len() != n { return "needs one uv per position" }
+    for idx in m.indices {
+        if idx.to_u64() >= n { return "index $idx is past $n positions" }
+    }
+    for i in 0u64..n {
+        if !v3_finite(m.positions[i]) { return "has a non-finite position" }
+        if !v3_finite(m.normals[i]) { return "has a non-finite normal" }
+        let uv = m.uvs[i]
+        if !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) { return "has a non-finite uv" }
+    }
+    ""
+}
+
+priv fn geom_extent(g: bloodshot.Geometry3D, mesh: u32) -> (bloodshot.V3, bloodshot.V3) {
+    let s = mesh.to_u64() * 4u64
+    let v_first = g.spans[s].to_u64()
+    let v_count = g.spans[s + 1u64].to_u64()
+    if v_count == 0u64 {
+        let z = bloodshot.v3(0.0, 0.0, 0.0)
+        return (z, z)
+    }
+    let b0 = v_first * 8u64
+    let lo = bloodshot.v3(g.vertices[b0], g.vertices[b0 + 1u64], g.vertices[b0 + 2u64])
+    let hi = lo
+    for k in 1u64..v_count {
+        let b = (v_first + k) * 8u64
+        let vx = g.vertices[b]
+        let vy = g.vertices[b + 1u64]
+        let vz = g.vertices[b + 2u64]
+        lo = bloodshot.v3(std.f32.min(lo.x, vx), std.f32.min(lo.y, vy), std.f32.min(lo.z, vz))
+        hi = bloodshot.v3(std.f32.max(hi.x, vx), std.f32.max(hi.y, vy), std.f32.max(hi.z, vz))
+    }
+    (lo, hi)
+}
+
+/// Highest vertex over `(x, y)` within 20 mm, else the nearest vertex (in the mesh's own frame).
+priv fn geom_crown(g: bloodshot.Geometry3D, mesh: u32, x: f32, y: f32) -> Option<f32> {
+    let s = mesh.to_u64() * 4u64
+    let v_first = g.spans[s].to_u64()
+    let v_count = g.spans[s + 1u64].to_u64()
+    if v_count == 0u64 { return .None }
+    let best: Option<f32> = .None
+    let b0 = v_first * 8u64
+    let dx0 = g.vertices[b0] - x
+    let dy0 = g.vertices[b0 + 1u64] - y
+    let near_d = std.f32.sqrt(dx0 * dx0 + dy0 * dy0)
+    let near_z = g.vertices[b0 + 2u64]
+    for k in 0u64..v_count {
+        let b = (v_first + k) * 8u64
+        let dx = g.vertices[b] - x
+        let dy = g.vertices[b + 1u64] - y
+        let vz = g.vertices[b + 2u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d <= 0.02 {
+            best = match best {
+                .Some(t) => .Some(std.f32.max(t, vz))
+                .None => .Some(vz)
+            }
+        }
+        if d < near_d {
+            near_d = d
+            near_z = vz
+        }
+    }
+    if best is .None { .Some(near_z) } else { best }
+}
+
+/// Reflect positions and normals across `Z = 0` and rewind every triangle so the twin keeps
+/// outward normals and front faces; `readable` also flips `u` so decal lettering reads forward.
+priv fn geom_mirror_mesh(g: bloodshot.Geometry3D, mesh: u32, readable: bool) -> bloodshot.Mesh3D {
+    let s = mesh.to_u64() * 4u64
+    let v_first = g.spans[s].to_u64()
+    let v_count = g.spans[s + 1u64].to_u64()
+    let i_first = g.spans[s + 2u64].to_u64()
+    let i_count = g.spans[s + 3u64].to_u64()
+    let pts: Vec<bloodshot.V3> = []
+    let nrm: Vec<bloodshot.V3> = []
+    let uvs: Vec<bloodshot.UV3D> = []
+    let idx: Vec<u32> = []
+    pts.reserve(v_count)
+    nrm.reserve(v_count)
+    uvs.reserve(v_count)
+    idx.reserve(i_count)
+    for k in 0u64..v_count {
+        let b = (v_first + k) * 8u64
+        pts.push(bloodshot.v3(g.vertices[b], g.vertices[b + 1u64], -g.vertices[b + 2u64]))
+        nrm.push(bloodshot.v3(g.vertices[b + 3u64], g.vertices[b + 4u64], -g.vertices[b + 5u64]))
+        let u = g.vertices[b + 6u64]
+        uvs.push(bloodshot.UV3D { u: if readable { 1.0 - u } else { u }, v: g.vertices[b + 7u64] })
+    }
+    for t in 0u64..(i_count / 3u64) {
+        let j = i_first + t * 3u64
+        idx.push(g.indices[j])
+        idx.push(g.indices[j + 2u64])
+        idx.push(g.indices[j + 1u64])
+    }
+    bloodshot.Mesh3D { positions: move pts, normals: move nrm, uvs: move uvs, indices: move idx }
+}
+
+priv fn rig_tex_map<C>(r: Rig, t: Tex<C>, space: u32) -> bloodshot.Map3D {
+    if t.map.index != 0u32 { return t.map }
+    let n = std.num.min<u64>(r.images.len(), r.maps.len())
+    for k in 0u64..n {
+        if r.images[k].0 == t.path && r.images[k].1 == space {
+            return bloodshot.Map3D { index: r.maps[k], wrap_u: t.wrap, wrap_v: t.wrap }
+        }
+    }
+    bloodshot.Map3D {}
+}
+
+priv fn rig_resolve_finish(r: Rig, f: Finish) -> bloodshot.Material3D {
+    let m = f.mat.clone()
+    if f.albedo is .Some(t) { m.albedo_map = rig_tex_map(r, t, SPACE_SRGB) }
+    if f.coverage is .Some(t) { m.alpha_map = rig_tex_map(r, t, SPACE_LINEAR) }
+    if f.metal_rough is .Some(t) { m.metallic_roughness_map = rig_tex_map(r, t, SPACE_LINEAR) }
+    if f.normal is .Some(t) { m.normal_map = rig_tex_map(r, t, SPACE_NORMAL) }
+    m
+}
+
+/// Pure bank-binding step shared by `Rig.install` (after reading images) and pure `core` tests.
+/// Appends all packed meshes from `r.geometry` into `g`, stores `r.base` and `r.maps`, and resolves
+/// every node's `Finish` into `r.mats`. Fails cleanly before mutating `g` on overflow/alignment errors.
+priv fn rig_bind_bank(mut r: Rig, mut g: bloodshot.Geometry3D, move maps: Vec<u32>) fails { Error } {
+    if r.base != NONE { fail .Invalid { part: r.name.clone(), why: "installed twice" } }
+    if maps.len() != r.images.len() {
+        fail .Invalid { part: r.name.clone(), why: "resolved image count mismatch" }
+    }
+    let gv = g.vertices.len()
+    let gi = g.indices.len()
+    let gs = g.spans.len()
+    let rv = r.geometry.vertices.len()
+    let ri = r.geometry.indices.len()
+    let rs = r.geometry.spans.len()
+    if gv % 8u64 != 0u64 || gs % 4u64 != 0u64 || rv % 8u64 != 0u64 || rs % 4u64 != 0u64
+        || rv > BANK_MAX_U64 - gv || ri > BANK_MAX_U64 - gi || rs > BANK_MAX_U64 - gs
+    {
+        fail .Invalid { part: r.name.clone(), why: "Geometry3D bank overflow or misalignment" }
+    }
+    let base = (gs / 4u64).to_u32()
+    let v_base = (gv / 8u64).to_u32()
+    let i_base = gi.to_u32()
+    g.vertices.reserve(rv)
+    g.indices.reserve(ri)
+    g.spans.reserve(rs)
+    for k in 0u64..rv { g.vertices.push(r.geometry.vertices[k]) }
+    for k in 0u64..ri { g.indices.push(r.geometry.indices[k]) }
+    let nm = rs / 4u64
+    for k in 0u64..nm {
+        let s = k * 4u64
+        g.spans.push(r.geometry.spans[s] + v_base)
+        g.spans.push(r.geometry.spans[s + 1u64])
+        g.spans.push(r.geometry.spans[s + 2u64] + i_base)
+        g.spans.push(r.geometry.spans[s + 3u64])
+    }
+    r.maps = move maps
+    r.base = base
+    let mats: Vec<bloodshot.Material3D> = []
+    mats.reserve(r.nodes.len())
+    for i in 0u64..r.nodes.len() {
+        mats.push(rig_resolve_finish(r, r.nodes[i].finish))
+    }
+    r.mats = move mats
+}
+
+pub fn Assembly.new(name: str) -> Assembly {
+    Assembly { owner: fnv_step(FNV_OFFSET, name), name: name.clone() }
+}
+
+priv fn assembly_flag(mut a: Assembly, move e: Error) {
+    if a.fault is .None {
+        a.fault = .Some(move e)
+    }
+}
+
+priv fn assembly_valid(mut a: Assembly, id: PartId, used_by: str) -> bool {
+    if id.slot.to_u64() < a.parts.len() && a.parts[id.slot.to_u64()].node.key == id.key {
+        return true
+    }
+    assembly_flag(mut a, move Error.ForeignPart {
+        slot: id.slot
+        rig: a.name.clone()
+        used_by: used_by.clone()
+    })
+    false
+}
+
+priv fn assembly_taken(a: Assembly, key: u64) -> bool {
+    for p in a.parts {
+        if p.node.key == key { return true }
+    }
+    false
+}
+
+priv fn assembly_bake(mut a: Assembly, name: str, move mesh: bloodshot.Mesh3D) -> u32 {
+    let why = mesh_fault(mesh)
+    if why != "" {
+        assembly_flag(mut a, move Error.Invalid { part: name.clone(), why })
+        return NONE
+    }
+    let id = a.geometry.add(move mesh).index
+    if id == NONE {
+        assembly_flag(mut a, move Error.Invalid { part: name.clone(), why: "Geometry3D.add refused mesh" })
+    }
+    id
+}
+
+priv struct AssemblyPartSpec {
+    mesh: u32 = NONE
+    anchor: Anchor = .Root
+    pose: bloodshot.Transform3D = bloodshot.Transform3D {}
+    sides: Sides = .Single
+    chart: Chart = .Pivot
+}
+
+priv fn assembly_add(mut a: Assembly, name: str, spec: AssemblyPartSpec, finish: Finish) -> PartId {
+    let mesh = spec.mesh
+    let anchor = spec.anchor
+    let pose = spec.pose
+    let sides = spec.sides
+    let chart = spec.chart
+    let ok = match anchor {
+        .Root => true
+        .Under(p) => assembly_valid(mut a, p, name)
+        .On(s) => assembly_valid(mut a, s.on, name)
+    }
+    let up = if !ok {
+        NONE
+    } else {
+        match anchor {
+            .Root => NONE
+            .Under(p) => p.slot
+            .On(s) => s.on.slot
+        }
+    }
+    let base = match anchor {
+        .On(s) => s.frame
+        _ => bloodshot.Transform3D {}
+    }
+    let seed = if up == NONE { a.owner } else { a.parts[up.to_u64()].node.key }
+    let key = fnv_step(seed, name)
+    if assembly_taken(a, key) {
+        assembly_flag(mut a, move Error.Invalid {
+            part: name.clone()
+            why: "another part under the same parent has this name"
+        })
+    }
+    let rest = base.compose(pose)
+    match xform_check(rest) {
+        .Ok => {}
+        .NonFinite => assembly_flag(mut a, move Error.Invalid {
+            part: name.clone()
+            why: "a non-finite pose"
+        })
+        .Singular => assembly_flag(mut a, move Error.Invalid {
+            part: name.clone()
+            why: "a singular or reflecting pose; reflect with Sides.MirrorZ"
+        })
+    }
+    let inherited = up != NONE && a.parts[up.to_u64()].node.mirror
+    let twin = sides is .MirrorZ
+    if twin && inherited {
+        assembly_flag(mut a, move Error.Invalid {
+            part: name.clone()
+            why: "MirrorZ under a mirrored parent"
+        })
+    }
+    let node = Node {
+        name: name.clone()
+        key
+        parent: up
+        mesh
+        rest
+        finish: finish.clone()
+        mirror: twin || inherited
+        root: twin && !inherited
+    }
+    a.parts.push(Part { node: move node, chart })
+    PartId { slot: (a.parts.len() - 1u64).to_u32(), key }
+}
+
+/// A pivot: no surface, only a frame that its children ride.
+pub fn Assembly.group(mut a: Assembly, name: str, on: Anchor, pose: bloodshot.Transform3D) -> PartId {
+    assembly_add(mut a, name, AssemblyPartSpec { anchor: on, pose }, Finish {})
+}
+
+/// Any indexed triangle mesh (must satisfy `Geometry3D.add`: matching positions, normals, and UVs).
+pub fn Assembly.mesh(mut a: Assembly, name: str, move mesh: bloodshot.Mesh3D, spec: BodySpec) -> PartId {
+    let id = assembly_bake(mut a, name, move mesh)
+    let part = AssemblyPartSpec { mesh: id, anchor: spec.on, pose: spec.pose, sides: spec.sides, chart: .Hull }
+    assembly_add(mut a, name, part, spec.finish)
+}
+
+/// One mesh, many fixed poses, one node and one BLAS; the batch moves as one. Empty emits nothing.
+pub fn Assembly.scatter(mut a: Assembly, name: str, move mesh: bloodshot.Mesh3D, move spec: ScatterSpec) -> PartId {
+    let id = assembly_bake(mut a, name, move mesh)
+    let p = assembly_add(mut a, name, AssemblyPartSpec { mesh: id, anchor: spec.on, chart: .Hull }, spec.finish)
+    a.parts[p.slot.to_u64()].node.scatter = true
+    a.parts[p.slot.to_u64()].node.copies = move spec.poses
+    p
+}
+
+/// A light declared once with the rig so its silk is sealed and its record order is fixed.
+/// Pose and dim it per frame via `Exposure`.
+pub fn Assembly.light(mut a: Assembly, name: str, light: Light) -> PartId {
+    let p = assembly_add(mut a, name, AssemblyPartSpec {}, Finish {})
+    a.parts[p.slot.to_u64()].node.light = .Some(light.clone())
+    p
+}
+
+/// Shift a `Seat` along its own local `+Z` axis by `d` metres.
+pub fn Seat.offset(s: Seat, d: f32) -> Seat {
+    Seat { frame: s.frame.compose(bloodshot.Transform3D.at(bloodshot.v3(0.0, 0.0, d))), ..s }
+}
+
+/// Query a `Seat` frame on `on` at `site`. Records `Error.NoChart` if the part's chart rejects `site`.
+pub fn Assembly.at(mut a: Assembly, on: PartId, site: Site) -> Seat {
+    if !assembly_valid(mut a, on, "at") {
+        return Seat { on, frame: bloodshot.Transform3D {} }
+    }
+    let slot = on.slot.to_u64()
+    let mesh = a.parts[slot].node.mesh
+    let pt: Option<bloodshot.V3> = match a.parts[slot].chart {
+        .Hull => {
+            if mesh == NONE {
+                .None
+            } else {
+                let (lo, hi) = geom_extent(a.geometry, mesh)
+                let xy: Option<(f32, f32)> = match site {
+                    .Side(x, y) => .Some((x, y))
+                    .Uv(u, v) => .Some((lo.x + u * (hi.x - lo.x), lo.y + v * (hi.y - lo.y)))
+                    _ => .None
+                }
+                match xy {
+                    .Some(c) => match geom_crown(a.geometry, mesh, c.0, c.1) {
+                        .Some(h) => .Some(bloodshot.v3(c.0, c.1, h))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            }
+        }
+        .Pivot => .None
+    }
+    if pt is .Some(p) {
+        return Seat { on, frame: bloodshot.Transform3D.at(p) }
+    }
+    assembly_flag(mut a, move Error.NoChart {
+        part: a.parts[slot].node.name.clone()
+        site: "$site"
+    })
+    Seat { on, frame: bloodshot.Transform3D {} }
+}
+
+/// Freeze the assembly: reports the first sticky fault, checks map-slot conflicts, collects unique
+/// `(path, space)` images (including light silks), bakes rewound mirrored twins, and adds one
+/// hidden canonical light card (`Mesh3D.panel()`).
+pub fn Assembly.seal(move a: Assembly) -> Rig fails { Error } {
+    if a.fault is .Some(f) { fail f.clone() }
+    let geometry = move a.geometry
+    let images: Vec<(str, u32)> = []
+    let initial_meshes = geometry.spans.len() / 4u64
+    let twins: Vec<u32> = Vec.filled<u32>(initial_meshes, NONE)
+    let nodes: Vec<Node> = []
+    nodes.reserve(a.parts.len())
+    for i in 0u64..a.parts.len() {
+        let n = a.parts[i].node.clone()
+        if finish_has_conflict(n.finish) {
+            fail .Invalid { part: n.name.clone(), why: "a map slot is set by both a Tex and a Map3D" }
+        }
+        finish_note_images(n.finish, mut images)
+        if n.light is .Some(l) {
+            if l is .Scrim { silk: .Some(t), .. } {
+                note_image(mut images, t.path, SPACE_SRGB)
+            }
+        }
+        if n.mirror && n.mesh != NONE {
+            let mi = n.mesh.to_u64()
+            if n.readable || twins[mi] == NONE {
+                let flipped = geom_mirror_mesh(geometry, n.mesh, n.readable)
+                let id = geometry.add(move flipped).index
+                if id == NONE {
+                    fail .Invalid { part: n.name.clone(), why: "Geometry3D.add refused mirrored mesh" }
+                }
+                if !n.readable { twins[mi] = id }
+                n.twin = id
+            } else {
+                n.twin = twins[mi]
+            }
+        }
+        nodes.push(move n)
+    }
+    let panel = geometry.add(bloodshot.Mesh3D.panel()).index
+    if panel == NONE {
+        fail .Invalid { part: a.name.clone(), why: "Geometry3D.add refused canonical panel" }
+    }
+    Rig {
+        name: a.name.clone()
+        nodes: move nodes
+        geometry: move geometry
+        panel
+        images: move images
+    }
+}
+
+test "bloodshot.shot: xform_check distinguishes non-finite and duplicate-column singular bases" {
+    let (inf, nan) = (std.f32.INFINITY, std.f32.NAN)
+    let dup = bloodshot.Transform3D { x: bloodshot.v3(1.0, 2.0, 3.0), y: bloodshot.v3(1.0, 2.0, 3.0), z: bloodshot.v3(0.0, 0.1, 1.0) }
+    let nonfinite = [
+        bloodshot.Transform3D { x: bloodshot.v3(inf, 0.0, 0.0) },
+        bloodshot.Transform3D { y: bloodshot.v3(0.0, nan, 0.0) },
+        bloodshot.Transform3D { origin: bloodshot.v3(nan, 0.0, inf) },
+    ]
+    let ok = Assembly.new("ok")
+    let p = ok.group("p", .Root, bloodshot.Transform3D {})
+    let rig = Assembly.seal(move ok)?
+    for bad in nonfinite {
+        let a = Assembly.new("bad")
+        let _ = a.group("p", .Root, bad)
+        let sealed = try { let _ = Assembly.seal(move a)?; "" } catch { Error.Invalid { why, .. } => why, e => fail e }
+        let checked = try { rig.check(Exposure { poses: [(p, bad)] })?; "" } catch { Error.Invalid { why, .. } => why, e => fail e }
+        assert sealed == "a non-finite pose" && checked == "a non-finite pose"
+    }
+    let a = Assembly.new("dup")
+    let _ = a.group("p", .Root, dup)
+    let s_dup = try { let _ = Assembly.seal(move a)?; "" } catch { Error.Invalid { why, .. } => why, e => fail e }
+    let c_dup = try { rig.check(Exposure { poses: [(p, dup)] })?; "" } catch { Error.Invalid { why, .. } => why, e => fail e }
+    assert s_dup == "a singular or reflecting pose; reflect with Sides.MirrorZ" && c_dup == "a singular or reflecting pose"
+}

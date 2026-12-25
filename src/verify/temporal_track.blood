@@ -1,0 +1,500 @@
+/// The verifier's 4-frame sliding ring and its tracked capture: per-node and per-run snapshots
+/// (`TrackedNode`, `TrackedRun`), $O(1)$ epoch-stamped lookup helpers, sibling chains,
+/// `capture_tracked_nodes` / `capture_tracked_runs`, and the text-run jitter pass.
+namespace bloodshot
+
+pub fn FrameRing.new(cap: u64) -> FrameRing {
+    FrameRing {
+        prev2: Vec.with_capacity<TrackedNode>(cap)
+        prev: Vec.with_capacity<TrackedNode>(cap)
+        cur: Vec.with_capacity<TrackedNode>(cap)
+        next: Vec.with_capacity<TrackedNode>(cap)
+        runs_prev2: Vec.with_capacity<TrackedRun>(cap)
+        runs_prev: Vec.with_capacity<TrackedRun>(cap)
+        runs_cur: Vec.with_capacity<TrackedRun>(cap)
+        runs_next: Vec.with_capacity<TrackedRun>(cap)
+        idx_prev2: KeyIndex.new()
+        idx_prev: KeyIndex.new()
+        idx_cur: KeyIndex.new()
+        idx_next: KeyIndex.new()
+        ridx_prev2: KeyIndex.new()
+        ridx_prev: KeyIndex.new()
+        ridx_cur: KeyIndex.new()
+        ridx_next: KeyIndex.new()
+        sib_cur: SiblingChain.new(cap)
+        t_prev2: 0
+        t_prev: 0
+        t_cur: 0
+        t_next: 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FrameRing.index_next(mut ring: FrameRing) {
+    ring.idx_next.build_nodes(ring.next)
+    ring.ridx_next.build_runs(ring.runs_next)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rotate_vec4<T>(mut s0: Vec<T>, mut s1: Vec<T>, mut s2: Vec<T>, mut s3: Vec<T>) {
+    let recycled = move s0
+    s0 = move s1
+    s1 = move s2
+    s2 = move s3
+    recycled.clear()
+    s3 = move recycled
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rotate_index4(mut s0: KeyIndex, mut s1: KeyIndex, mut s2: KeyIndex, mut s3: KeyIndex) {
+    let recycled = move s0
+    s0 = move s1
+    s1 = move s2
+    s2 = move s3
+    recycled.bump_epoch()
+    recycled.indexed_len = 0u64
+    s3 = move recycled
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FrameRing.shift_left(mut ring: FrameRing) {
+    rotate_vec4(mut ring.prev2, mut ring.prev, mut ring.cur, mut ring.next)
+    rotate_vec4(mut ring.runs_prev2, mut ring.runs_prev, mut ring.runs_cur, mut ring.runs_next)
+    rotate_index4(mut ring.idx_prev2, mut ring.idx_prev, mut ring.idx_cur, mut ring.idx_next)
+    rotate_index4(mut ring.ridx_prev2, mut ring.ridx_prev, mut ring.ridx_cur, mut ring.ridx_next)
+    ring.t_prev2 = ring.t_prev
+    ring.t_prev = ring.t_cur
+    ring.t_cur = ring.t_next
+    ring.t_next = 0
+    ring.sib_cur.build(ring.cur)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_run(runs: Vec<TrackedRun>, key: u64) -> Option<u64> {
+    for i in 0..runs.len() {
+        if runs[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn lookup_run(runs: Vec<TrackedRun>, idx: KeyIndex, key: u64) -> Option<u64> {
+    if idx.indexed_len == runs.len() && runs.len() > 0 {
+        if idx.get(key) is .Some(i) {
+            if i < runs.len() && runs[i].key == key { return .Some(i) }
+        }
+        return .None
+    }
+    find_run(runs, key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn off_pixel_grid(v: f32, scale: f32) -> bool {
+    let px = v * scale
+    let frac = (px - std.f32.round(px)).abs()
+    frac > 0.08
+}
+
+/// Captures emitted `fb.runs` paired with their slab node `ui.Id` bits (in `encode_gpu` order).
+@budget(max_heap_allocs: 0)
+pub fn capture_tracked_runs(
+    decl: ui.engine.Decl, shown: ui.engine.Shown, fb: ui.engine.FrameBuffers, layers: [bloodshot.gpu.LayerInst],
+    mut dst: Vec<TrackedRun>,
+) {
+    dst.clear()
+    let n = decl.len()
+    let run_ix: u64 = 0
+    for i in 0..shown.id.len() {
+        let k = shown.kind[i]
+        let is_run = i < n && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button) && decl.text_len[i] > 0u32
+        if is_run {
+            if run_ix < fb.runs.len() {
+                let tr = fb.runs[run_ix]
+                let a = std.simd.f32x4.to_array(tr.rect)
+                let sh = std.simd.f32x2.to_array(tr.shift)
+                let c = std.simd.f32x4.to_array(tr.clip)
+                let has_clip = !(c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0)
+                let vr = visible_run_rect(tr)
+                let group_a: f32 = match bloodshot.gpu.layer_of_node(layers, i) {
+                    Option.Some(k) => ui.clamp01(layers[k].xform.opacity)
+                    Option.None => 1.0
+                }
+                dst.push(TrackedRun {
+                    key: shown.id[i].bits
+                    x: a[0] + sh[0]
+                    y: a[1] + sh[1]
+                    w: a[2]
+                    h: a[3]
+                    has_clip
+                    clip_w: c[2]
+                    clip_h: c[3]
+                    vis_w: vr.w
+                    vis_h: vr.h
+                    size_milli: tr.size_milli
+                    loose: tr.loose
+                    alpha: group_a * tr.rgba[3].to_f32() / 255.0
+                    align: tr.align & 3u8
+                })
+            }
+            run_ix += 1
+        }
+    }
+}
+
+/// Counts text-jitter defects on frame `f` across emitted `fb.runs`.
+@derive(Copy)
+pub struct TextJitterCounts {
+    pub pixel_snap: u64 = 0
+    pub size_step: u64 = 0
+    pub loose_pop: u64 = 0
+    pub subpixel_jiggle: u64 = 0
+}
+
+pub fn TextJitterCounts.total(c: TextJitterCounts) -> u64 {
+    c.pixel_snap + c.size_step + c.loose_pop + c.subpixel_jiggle
+}
+
+pub fn lint_text_runs(
+    ring: FrameRing,
+    f: u64,
+    scale: f32,
+    cut: CutWindow,
+    mut counts: TextJitterCounts,
+    mut first_defect: Option<DefectHit>,
+) {
+    if f == 0 || cut.here { return }
+
+    for i in 0..ring.runs_cur.len() {
+        let cur = ring.runs_cur[i]
+        if cur.alpha <= 0.05 { continue }
+        if lookup_run(ring.runs_prev, ring.ridx_prev, cur.key) is .Some(pi) {
+            let prev = ring.runs_prev[pi]
+            if prev.alpha <= 0.05 { continue }
+            let dx_px = (cur.x - prev.x) * scale
+            let dy_px = (cur.y - prev.y) * scale
+            let moved = dx_px.abs() > 0.02 || dy_px.abs() > 0.02
+
+            if moved && cur.loose < 0.9 {
+                counts.pixel_snap += 1
+                if first_defect is .None {
+                    first_defect = .Some(DefectHit {
+                        frame: f
+                        key: cur.key
+                        rule: ExtraRule.TextPixelSnap.slug()
+                        detail: {
+                            let d = "moving TextRun (dx=$dx_px px, dy=$dy_px px) has loose=${cur.loose}"
+                            d.push(" (CoreText snaps to whole px; call Stage.glide)")
+                            d
+                        }
+                        bbox: .Some(ui.Rect.new(cur.x, cur.y, cur.w, cur.h))
+                    })
+                }
+            }
+
+            if cur.size_milli != prev.size_milli {
+                counts.size_step += 1
+                if first_defect is .None {
+                    first_defect = .Some(DefectHit {
+                        frame: f
+                        key: cur.key
+                        rule: ExtraRule.TextSizeStep.slug()
+                        detail: {
+                            let d = "TextRun size_milli stepped ${prev.size_milli} -> ${cur.size_milli}"
+                            d.push(" (discrete CoreText bucket jump during zoom)")
+                            d
+                        }
+                        bbox: .Some(ui.Rect.new(cur.x, cur.y, cur.w, cur.h))
+                    })
+                }
+            }
+
+            if (cur.loose - prev.loose).abs() > 0.35 && (off_pixel_grid(cur.x, scale) || off_pixel_grid(cur.y, scale)) {
+                counts.loose_pop += 1
+                if first_defect is .None {
+                    first_defect = .Some(DefectHit {
+                        frame: f
+                        key: cur.key
+                        rule: ExtraRule.TextLoosePop.slug()
+                        detail: "TextRun loose jumped ${prev.loose} -> ${cur.loose} off pixel grid at (${cur.x}, ${cur.y})"
+                        bbox: .Some(ui.Rect.new(cur.x, cur.y, cur.w, cur.h))
+                    })
+                }
+            }
+        }
+    }
+}
+
+
+@budget(max_heap_allocs: 0)
+priv fn find_node(nodes: Vec<TrackedNode>, key: u64) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn lookup_node(nodes: Vec<TrackedNode>, idx: KeyIndex, key: u64) -> Option<u64> {
+    if idx.indexed_len == nodes.len() && nodes.len() > 0 {
+        if idx.get(key) is .Some(i) {
+            if i < nodes.len() && nodes[i].key == key { return .Some(i) }
+        }
+        return .None
+    }
+    find_node(nodes, key)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn finite_rect(r: ui.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn step_pt(a: ui.Rect, b: ui.Rect) -> f32 {
+    std.num.max<f32>((a.x - b.x).abs(), (a.y - b.y).abs())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn span_s(from_ns: u64, to_ns: u64) -> f32 {
+    if to_ns <= from_ns { 0.0001 } else { ((to_ns - from_ns).to_f64() / 1_000_000_000.0).to_f32() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn box_overlap_area(a: ui.Rect, b: ui.Rect) -> f32 {
+    let w = std.num.min<f32>(a.right(), b.right()) - std.num.max<f32>(a.x, b.x)
+    let h = std.num.min<f32>(a.bottom(), b.bottom()) - std.num.max<f32>(a.y, b.y)
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn box_gap(a: ui.Rect, b: ui.Rect) -> f32 {
+    let dx = std.num.max<f32>(b.x - a.right(), a.x - b.right())
+    let dy = std.num.max<f32>(b.y - a.bottom(), a.y - b.bottom())
+    if dx <= 0.0 || dy <= 0.0 { std.num.max<f32>(dx, dy) } else { std.f32.sqrt(dx * dx + dy * dy) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn node_visible_alpha(shown: ui.engine.Shown, i: u64) -> f32 {
+    let base_a = shown.alpha[i]
+    let k = shown.kind[i]
+    let st = shown.style[i]
+    if k is ui.engine.Kind.Text {
+        match st.color {
+            Option.Some(c) => base_a * c.a
+            Option.None => base_a
+        }
+    } else {
+        match st.bg {
+            Option.Some(c) => base_a * c.a
+            Option.None => if st.border_w > 0.0 || !(st.glass is ui.Glass.Flat) {
+                base_a
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Captures live nodes from `decl` + `shown` into `dst` with zero heap allocations after warm-up,
+/// preserving oriented rest-pose `local_r` and local-clipped `vis_r` for rotated `LayerTransform`s.
+@budget(max_heap_allocs: 0)
+pub fn capture_tracked_nodes(decl: ui.engine.Decl, shown: ui.engine.Shown, stage: Stage, mut dst: Vec<TrackedNode>) {
+    let layers = stage.layers.view_of()
+    let any_bleed = stage.bleeds.len() > 0
+    dst.clear()
+    let n = decl.len()
+    let total = shown.id.len()
+    let lim = if total < n { total } else { n }
+    for i in 0..lim {
+        let k = shown.kind[i]
+        let is_text = k is ui.engine.Kind.Text
+        let is_leaf = is_text || k is ui.engine.Kind.Button || k is ui.engine.Kind.Icon
+        let st = shown.style[i]
+        let has_fill = st.bg is .Some(_) || st.gradient is .Some(_) ||
+            !(st.glass is ui.Glass.Flat)
+        if !(is_leaf || has_fill) { continue }
+        let eff_a = node_visible_alpha(shown, i)
+        let local_r = shown.presented[i]
+        let r = local_r
+        let vis_r = local_r
+        let has_vis = false
+        let layer_ix = 0u8
+        let area_sc: f32 = 1.0
+        let min_sc: f32 = 1.0
+        if bloodshot.gpu.layer_of_node(layers, i) is .Some(lk) {
+            let x = layers[lk].xform
+            eff_a = eff_a * ui.clamp01(x.opacity)
+            r = x.map_rect(local_r)
+            layer_ix = (lk + 1).to_u8()
+            if x.affine_basis() is .Some(m) {
+                if x.visible() {
+                    area_sc = m.det().abs().to_f32()
+                    min_sc = m.min_scale()
+                } else {
+                    eff_a = 0.0
+                    area_sc = 0.0
+                    min_sc = 0.0
+                }
+            } else {
+                area_sc = (x.sx * x.sy).abs()
+                min_sc = std.num.min<f32>(x.sx.abs(), x.sy.abs())
+            }
+            if x.oriented() && i < shown.clip.len() {
+                let c = shown.clip[i]
+                if !ui.engine.is_no_clip(c) {
+                    let x0 = std.num.max<f32>(local_r.x, c.x)
+                    let y0 = std.num.max<f32>(local_r.y, c.y)
+                    let x1 = std.num.min<f32>(local_r.right(), c.right())
+                    let y1 = std.num.min<f32>(local_r.bottom(), c.bottom())
+                    let iv = ui.Rect.new(x0, y0, ui.nonneg_f32(x1 - x0), ui.nonneg_f32(y1 - y0))
+                    vis_r = if iv.w > 0.0 && iv.h > 0.0 { x.map_rect(iv) } else { ui.Rect.zero() }
+                    has_vis = true
+                }
+            }
+        }
+        dst.push(TrackedNode {
+            key: shown.id[i].bits
+            parent: decl.parent[i]
+            r
+            local_r
+            vis_r
+            has_vis
+            layer_ix
+            layer_area_scale: area_sc
+            layer_min_scale: min_sc
+            alpha: eff_a
+            is_leaf
+            is_text
+            has_fill
+            bleed: any_bleed && stage.is_bled(decl, i)
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn check_sibling_pair(m: TrackedNode, b: TrackedNode, f: u64, config: VerifyConfig, mut v: Verdict) {
+    if !(b.is_leaf && b.parent == m.parent && b.alpha > 0.05 && b.r.w > 0.0 && b.r.h > 0.0) { return }
+    let same_rot_layer = m.layer_ix > 0u8 && m.layer_ix == b.layer_ix
+    let ov = if same_rot_layer { box_overlap_area(m.local_r, b.local_r) * m.layer_area_scale } else { box_overlap_area(m.r, b.r) }
+    if ov > 1.0 {
+        Verdict.pad_hit(mut v, PadRule.Overlap, f, m.key, b.key)
+    } else if config.check_crowded {
+        let gap = if same_rot_layer { box_gap(m.local_r, b.local_r) * m.layer_min_scale } else { box_gap(m.r, b.r) }
+        if gap < config.pad_pt {
+            Verdict.pad_hit(mut v, PadRule.Crowded, f, m.key, b.key)
+        }
+    }
+}
+
+test "bloodshot.verify: FrameRing.shift_left ages four frames and reindexes the one it lands on" {
+    let ring = FrameRing.new(8)
+    ring.next.push(TrackedNode {
+        key: 11, parent: 0u32, r: ui.Rect.new(10.0, 10.0, 40.0, 20.0), alpha: 1.0, is_leaf: true, is_text: false,
+        has_fill: true,
+    })
+    ring.next.push(TrackedNode {
+        key: 12, parent: 0u32, r: ui.Rect.new(10.0, 30.0, 40.0, 20.0), alpha: 1.0, is_leaf: true, is_text: false,
+        has_fill: true,
+    })
+    ring.t_next = 1_000
+    ring.index_next()
+    assert ring.t_cur == 0
+    ring.shift_left()
+    assert ring.t_cur == 1_000 && ring.t_prev == 0 && ring.idx_cur.get(12) is .Some(1) && ring.idx_cur.get(11) is .Some(0)
+    assert ring.t_prev == 0
+    ring.shift_left()
+    assert ring.t_prev == 1_000 && ring.idx_prev.get(11) is .Some(0) && ring.t_prev2 == 0
+}
+
+priv fn ring_test_node(key: u64, x: f32) -> TrackedNode {
+    TrackedNode { key, parent: 1u32, r: ui.Rect.new(x, 10.0, 20.0, 10.0), alpha: 1.0, is_leaf: true, is_text: false, has_fill: true }
+}
+
+priv fn ring_test_run(key: u64, x: f32) -> TrackedRun {
+    TrackedRun {
+        key, x, y: 10.0, w: 20.0, h: 10.0, has_clip: false, clip_w: 0.0, clip_h: 0.0, vis_w: 20.0, vis_h: 10.0,
+        size_milli: 14000u16, loose: 0.0, alpha: 1.0, align: 0u8,
+    }
+}
+
+test "bloodshot.verify: FrameRing.shift_left rotates slots in place with zero allocs over six frames" {
+    let ring = FrameRing.new(16)
+    let alloc0 = std.perf.heap_allocs()
+    let hist_t: [u64; 6] = [1_000, 2_000, 3_000, 4_000, 5_000, 6_000]
+
+    // Frame 0: duplicate node & run keys (first index must win).
+    ring.next.push(ring_test_node(10, 1.0))
+    ring.next.push(ring_test_node(20, 2.0))
+    ring.next.push(ring_test_node(10, 3.0))
+    ring.runs_next.push(ring_test_run(100, 1.0))
+    ring.runs_next.push(ring_test_run(101, 2.0))
+    ring.runs_next.push(ring_test_run(100, 3.0))
+    ring.t_next = hist_t[0]
+    ring.index_next()
+    ring.shift_left()
+    assert ring.next.len() == 0 && ring.runs_next.len() == 0 && ring.idx_next.indexed_len == 0 &&
+        ring.ridx_next.indexed_len == 0 && ring.t_next == 0
+    assert ring.t_cur == 1_000 && ring.t_prev == 0 && ring.t_prev2 == 0
+    assert lookup_node(ring.cur, ring.idx_cur, 10) == .Some(0u64) && ring.cur[0].r.x == 1.0
+    assert lookup_node(ring.cur, ring.idx_cur, 20) == .Some(1u64)
+    assert lookup_run(ring.runs_cur, ring.ridx_cur, 100) == .Some(0u64) && lookup_run(ring.runs_cur, ring.ridx_cur, 101) == .Some(1u64)
+    assert ring.sib_cur.indexed_len == 3
+
+    // Frame 1: empty frame.
+    ring.t_next = hist_t[1]
+    ring.index_next()
+    ring.shift_left()
+    assert ring.cur.len() == 0 && ring.runs_cur.len() == 0 && ring.t_cur == 2_000
+    assert ring.idx_cur.get(10) is .None && ring.ridx_cur.get(100) is .None
+    assert ring.t_prev == 1_000 && lookup_node(ring.prev, ring.idx_prev, 10) == .Some(0u64) &&
+        lookup_run(ring.runs_prev, ring.ridx_prev, 101) == .Some(1u64)
+
+    // Frame 2: differing keys.
+    ring.next.push(ring_test_node(30, 30.0))
+    ring.next.push(ring_test_node(40, 40.0))
+    ring.runs_next.push(ring_test_run(200, 30.0))
+    ring.t_next = hist_t[2]
+    ring.index_next()
+    ring.shift_left()
+    assert ring.t_cur == 3_000 && ring.t_prev == 2_000 && ring.t_prev2 == 1_000
+    assert lookup_node(ring.cur, ring.idx_cur, 30) == .Some(0u64) && lookup_node(ring.cur, ring.idx_cur, 10) is .None
+    assert ring.prev.len() == 0 && lookup_node(ring.prev2, ring.idx_prev2, 20) == .Some(1u64)
+    assert lookup_run(ring.runs_prev2, ring.ridx_prev2, 100) == .Some(0u64)
+
+    // Frame 3: evicts frame 0 into recycled `next`; stale keys 10/20/100/101 must be cleared.
+    ring.next.push(ring_test_node(50, 50.0))
+    ring.next.push(ring_test_node(10, 51.0))
+    ring.runs_next.push(ring_test_run(300, 50.0))
+    ring.t_next = hist_t[3]
+    ring.index_next()
+    ring.shift_left()
+    assert ring.next.len() == 0 && ring.runs_next.len() == 0 && ring.t_next == 0
+    assert ring.idx_next.get(10) is .None && ring.idx_next.get(20) is .None && ring.ridx_next.get(100) is .None &&
+        ring.ridx_next.get(101) is .None
+    assert ring.t_cur == 4_000 && ring.t_prev == 3_000 && ring.t_prev2 == 2_000
+    assert lookup_node(ring.cur, ring.idx_cur, 10) == .Some(1u64) && ring.cur[1].r.x == 51.0
+    assert lookup_node(ring.prev, ring.idx_prev, 40) == .Some(1u64) && ring.prev2.len() == 0
+
+    // Frame 4: empty frame (evicts empty frame 1).
+    ring.t_next = hist_t[4]
+    ring.index_next()
+    ring.shift_left()
+    assert ring.t_cur == 5_000 && ring.t_prev == 4_000 && ring.t_prev2 == 3_000
+    assert ring.cur.len() == 0 && lookup_node(ring.prev, ring.idx_prev, 50) == .Some(0u64) &&
+        lookup_run(ring.runs_prev2, ring.ridx_prev2, 200) == .Some(0u64)
+
+    // Frame 5: duplicates again; evicts frame 2 so key 30/40/200 must not linger in `next`.
+    ring.next.push(ring_test_node(70, 70.0))
+    ring.next.push(ring_test_node(70, 71.0))
+    ring.next.push(ring_test_node(80, 80.0))
+    ring.runs_next.push(ring_test_run(400, 70.0))
+    ring.t_next = hist_t[5]
+    ring.index_next()
+    ring.shift_left()
+    assert ring.idx_next.get(30) is .None && ring.idx_next.get(40) is .None && ring.ridx_next.get(200) is .None
+    assert ring.t_cur == 6_000 && ring.t_prev == 5_000 && ring.t_prev2 == 4_000
+    assert lookup_node(ring.cur, ring.idx_cur, 70) == .Some(0u64) && lookup_node(ring.cur, ring.idx_cur, 80) == .Some(2u64)
+    assert ring.prev.len() == 0 && lookup_run(ring.runs_prev2, ring.ridx_prev2, 300) == .Some(0u64)
+
+    assert std.perf.heap_allocs() - alloc0 == 0
+}

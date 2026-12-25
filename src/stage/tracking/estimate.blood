@@ -1,0 +1,388 @@
+/// Robust 2D motion, source pixels to destination pixels. RANSAC draws minimal
+/// sets without replacement from a local seeded stream. Rank by consensus size,
+/// then squared reprojection error. Refit the consensus by least squares, twice
+/// so the first refit can recover inliers missed by a noisy minimal sample.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub enum TrackModel { Translation, Similarity, Affine, Homography }
+
+/// Rows (a, b, tx), (c, d, ty), (p, q, 1). Identity by default. A transform
+/// with a horizon through the coordinate origin has no finite representation.
+@derive(Copy)
+pub struct TrackTransform {
+    pub a: f64 = 1.0, pub b: f64 = 0.0, pub tx: f64 = 0.0
+    pub c: f64 = 0.0, pub d: f64 = 1.0, pub ty: f64 = 0.0
+    pub p: f64 = 0.0, pub q: f64 = 0.0
+}
+
+pub struct TrackFit {
+    pub transform: TrackTransform
+    pub inliers: u64
+    pub rms_px: f64
+    pub threshold_px: f64
+}
+
+@inline
+pub fn TrackTransform.project(t: TrackTransform, src: TrackPoint) -> Option<TrackPoint> {
+    let z = t.p * src.x + t.q * src.y + 1.0
+    if z.abs() < 1.0e-12 || !std.f64.is_finite(z) { return .None }
+    let x = (t.a * src.x + t.b * src.y + t.tx) / z
+    let y = (t.c * src.x + t.d * src.y + t.ty) / z
+    if std.f64.is_finite(x) && std.f64.is_finite(y) { .Some(TrackPoint { x, y }) } else { .None }
+}
+
+@inline
+priv fn track_residual(t: TrackTransform, pair: TrackMatch) -> f64 {
+    if t.project(pair.src) is .Some(p) {
+        let dx = p.x - pair.dst.x
+        let dy = p.y - pair.dst.y
+        return dx * dx + dy * dy
+    }
+    std.f64.INFINITY
+}
+
+/// Recover the final inlier set in input order without allocating a separate mask.
+pub fn TrackFit.is_inlier(fit: TrackFit, pair: TrackMatch) -> bool {
+    track_residual(fit.transform, pair) <= fit.threshold_px * fit.threshold_px
+}
+
+priv fn track_minimum(model: TrackModel) -> u64 {
+    match model {
+        TrackModel.Translation => 1
+        TrackModel.Similarity => 2
+        TrackModel.Affine => 3
+        TrackModel.Homography => 4
+    }
+}
+
+/// Accumulate A' A and A' b together in a stack-resident 8x9 augmented matrix.
+/// The two equations are x' and y' of the same observation in normalised space.
+priv fn track_equations(mut m: [f64; 72], size: u64, src: TrackPoint, dst: TrackPoint) {
+    let x = src.x
+    let y = src.y
+    let u = dst.x
+    let v = dst.y
+    let rx: [f64; 8] = [x, y, 1.0, 0.0, 0.0, 0.0, -x * u, -y * u]
+    let ry: [f64; 8] = [0.0, 0.0, 0.0, x, y, 1.0, -x * v, -y * v]
+    if size == 4 {
+        // The similarity constraint ties the second column to the first.
+        rx[1] = -y
+        ry[0] = y
+        ry[1] = x
+        ry[3] = 1.0
+    }
+    for i in 0..size {
+        for j in 0..size {
+            let k = i * 9 + j
+            m[k] = m[k] + rx[i] * rx[j] + ry[i] * ry[j]
+        }
+        m[i * 9 + 8] = m[i * 9 + 8] + rx[i] * u + ry[i] * v
+    }
+}
+
+/// Partial pivoting with a relative rank test. Normalising before accumulation
+/// keeps the perspective columns comparable to the others even at 8K.
+priv fn track_solve(mut m: [f64; 72], size: u64) -> bool {
+    let scale: f64 = 0.0
+    for i in 0..size {
+        if m[9 * i + i] > scale { scale = m[9 * i + i] }
+    }
+    for i in 0..size {
+        let pivot = i
+        for j in (i + 1)..size {
+            if m[9 * j + i].abs() > m[9 * pivot + i].abs() { pivot = j }
+        }
+        let diag = m[9 * pivot + i]
+        if !(diag.abs() > scale * 1.0e-11) { return false }
+        for k in i..9 {
+            let tmp = m[9 * pivot + k]
+            m[9 * pivot + k] = m[9 * i + k]
+            m[9 * i + k] = tmp / diag
+        }
+        for j in 0..size {
+            if j != i {
+                let factor = m[9 * j + i]
+                for k in i..9 { m[9 * j + k] = m[9 * j + k] - factor * m[9 * i + k] }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct TrackNorm {
+    src: TrackPoint
+    dst: TrackPoint
+    ks: f64
+    kd: f64
+}
+
+priv fn track_denormalise(m: [f64; 72], size: u64, norm: TrackNorm) -> Option<TrackTransform> {
+    let src = norm.src
+    let dst = norm.dst
+    let ks = norm.ks
+    let kd = norm.kd
+    let a = m[8]
+    let b = if size == 4 { -m[17] } else { m[17] }
+    let c = if size == 4 { m[17] } else { m[35] }
+    let d = if size == 4 { m[8] } else { m[44] }
+    let tx = m[26]
+    let ty = if size == 4 { m[35] } else { m[53] }
+    let p = m[62]
+    let q = m[71]
+    let det = a * (d - ty * q) - b * (c - ty * p) + tx * (c * q - d * p)
+    let z = 1.0 - ks * (p * src.x + q * src.y)
+    if !(det.abs() > 1.0e-10 && z.abs() > 1.0e-12) { return .None }
+    // H = inverse(T_dst) * H_normalised * T_src; divide by H[2,2].
+    let scale = ks / z
+    .Some(TrackTransform {
+        a: (a / kd + p * dst.x) * scale, b: (b / kd + q * dst.x) * scale
+        c: (c / kd + p * dst.y) * scale, d: (d / kd + q * dst.y) * scale
+        tx: dst.x + (tx - ks * (a * src.x + b * src.y)) / (kd * z)
+        ty: dst.y + (ty - ks * (c * src.x + d * src.y)) / (kd * z)
+        p: p * scale, q: q * scale
+    })
+}
+
+@inline
+priv fn track_selected(mask: Option<TrackFit>, pair: TrackMatch) -> bool {
+    if mask is .Some(fit) { return fit.is_inlier(pair) }
+    true
+}
+
+priv fn track_least_squares(pairs: [TrackMatch], model: TrackModel, mask: Option<TrackFit>) -> Option<TrackTransform> {
+    let src = TrackPoint { x: 0.0, y: 0.0 }
+    let dst = TrackPoint { x: 0.0, y: 0.0 }
+    let count: u64 = 0
+    for pair in pairs {
+        if track_selected(mask, pair) {
+            if model is .Translation {
+                // Average displacements directly to retain small offsets on large coordinates.
+                dst.x += pair.dst.x - pair.src.x
+                dst.y += pair.dst.y - pair.src.y
+            } else {
+                src.x += pair.src.x
+                src.y += pair.src.y
+                dst.x += pair.dst.x
+                dst.y += pair.dst.y
+            }
+            count += 1
+        }
+    }
+    if count < track_minimum(model) { return .None }
+    let n = count.to_f64()
+    src.x = src.x / n
+    src.y = src.y / n
+    dst.x = dst.x / n
+    dst.y = dst.y / n
+    if model is .Translation { return .Some(TrackTransform { tx: dst.x, ty: dst.y }) }
+
+    let source_energy: f64 = 0.0
+    let dest_energy: f64 = 0.0
+    for pair in pairs {
+        if track_selected(mask, pair) {
+            let x = pair.src.x - src.x
+            let y = pair.src.y - src.y
+            let u = pair.dst.x - dst.x
+            let v = pair.dst.y - dst.y
+            source_energy += x * x + y * y
+            dest_energy += u * u + v * v
+        }
+    }
+    if source_energy < 1.0e-16 || dest_energy < 1.0e-16 { return .None }
+    let ks = std.f64.sqrt(n / source_energy)
+    let kd = std.f64.sqrt(n / dest_energy)
+    let size = track_minimum(model) * 2
+    let m: [f64; 72] = [0.0; 72]
+    for pair in pairs {
+        if track_selected(mask, pair) {
+            let ns = TrackPoint { x: (pair.src.x - src.x) * ks, y: (pair.src.y - src.y) * ks }
+            let nd = TrackPoint { x: (pair.dst.x - dst.x) * kd, y: (pair.dst.y - dst.y) * kd }
+            track_equations(mut m, size, ns, nd)
+        }
+    }
+    if !track_solve(mut m, size) { return .None }
+    track_denormalise(m, size, TrackNorm { src, dst, ks, kd })
+}
+
+/// ln(1 - 0.999) for adaptive RANSAC trial shrinking (capped at 128).
+priv const RANSAC_LOG_FAIL: f64 = -6.907755278982137
+
+@budget(max_heap_allocs: 0)
+priv fn track_score_bounded(pairs: [TrackMatch], t: TrackTransform, threshold: f64, min_inliers: u64) -> Option<TrackFit> {
+    let thresh2 = threshold * threshold
+    let n = pairs.len
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    if t.p == 0.0 && t.q == 0.0 {
+        for i in 0..n {
+            let pair = pairs[i]
+            let px = t.a * pair.src.x + t.b * pair.src.y + t.tx
+            let py = t.c * pair.src.x + t.d * pair.src.y + t.ty
+            let dx = px - pair.dst.x
+            let dy = py - pair.dst.y
+            let r = dx * dx + dy * dy
+            if r <= thresh2 {
+                sum += r
+                count += 1
+            } else if count + (n - 1 - i) < min_inliers {
+                return .None
+            }
+        }
+    } else {
+        for i in 0..n {
+            let r = track_residual(t, pairs[i])
+            if r <= thresh2 {
+                sum += r
+                count += 1
+            } else if count + (n - 1 - i) < min_inliers {
+                return .None
+            }
+        }
+    }
+    let rms = if count > 0 { std.f64.sqrt(sum / count.to_f64()) } else { 0.0 }
+    .Some(TrackFit { transform: t, inliers: count, rms_px: rms, threshold_px: threshold })
+}
+
+priv fn track_score(pairs: [TrackMatch], t: TrackTransform, threshold: f64) -> TrackFit {
+    match track_score_bounded(pairs, t, threshold, 0) {
+        .Some(fit) => fit
+        .None => TrackFit { transform: t, inliers: 0, rms_px: 0.0, threshold_px: threshold }
+    }
+}
+
+/// Floyd sampling: on a collision take j, which could not occur in any earlier draw.
+priv fn track_draw(pairs: [TrackMatch], model: TrackModel, mut rng: std.rand.Rng) -> Option<TrackTransform> {
+    let n = track_minimum(model)
+    let indices: [u64; 4] = [0; 4]
+    let sample: [TrackMatch; 4] = [pairs[0]; 4]
+    for i in 0..n {
+        let j = pairs.len - n + i
+        let pick = rng.below(j + 1)
+        for k in 0..i {
+            if indices[k] == pick { pick = j }
+        }
+        indices[i] = pick
+        sample[i] = pairs[pick]
+    }
+    track_least_squares(sample[0..n], model, .None)
+}
+
+/// Finite pixel coordinates up to ±10 million. `threshold_px` is a positive
+/// Euclidean reprojection radius in destination pixels. Translation needs one
+/// pair, similarity two distinct points, affine three non-collinear points and
+/// homography four in general position. Rank-deficient consensus fails explicitly.
+@budget(max_heap_allocs: 0)
+pub fn estimate_motion(pairs: [TrackMatch], model: TrackModel, threshold_px: f64, seed: u64) -> TrackFit fails { TrackError } {
+    if !(threshold_px > 0.0 && threshold_px <= 1.0e7) { fail TrackError.InvalidOptions }
+    let minimum = track_minimum(model)
+    if pairs.len < minimum { fail TrackError.TooFewMatches }
+    for pair in pairs {
+        if !(pair.src.x.abs() <= 1.0e7 && pair.src.y.abs() <= 1.0e7 && pair.dst.x.abs() <= 1.0e7 && pair.dst.y.abs() <= 1.0e7) {
+            fail TrackError.InvalidMatch
+        }
+    }
+    let rng = std.rand.seeded(seed)
+    let best = TrackFit { transform: TrackTransform {}, inliers: 0, rms_px: 0.0, threshold_px }
+    let trials: u64 = if pairs.len == minimum { 1 } else { 128 }
+    let n_f = pairs.len.to_f64()
+    let i: u64 = 0
+    while i < trials {
+        i += 1
+        let .Some(t) = track_draw(pairs, model, mut rng) else { continue }
+        let .Some(fit) = track_score_bounded(pairs, t, threshold_px, best.inliers) else { continue }
+        let gained = fit.inliers > best.inliers
+        if !gained && !(fit.inliers == best.inliers && fit.rms_px < best.rms_px) { continue }
+        best = fit
+        if best.inliers == pairs.len { break }
+        if !gained || best.inliers < minimum || pairs.len <= minimum { continue }
+        let w = best.inliers.to_f64() / n_f
+        let p = w
+        for _ in 1..minimum { p *= w }
+        if !(p > 0.0 && p < 1.0) { continue }
+        let denom = std.f64.ln(1.0 - p)
+        if !(denom < 0.0) { continue }
+        let needed_f = std.f64.ceil(RANSAC_LOG_FAIL / denom)
+        if needed_f < trials.to_f64() {
+            trials = std.num.max<u64>(needed_f.to_u64(), 1)
+        }
+    }
+    if best.inliers < minimum { fail TrackError.Degenerate }
+    for i in 0..2 {
+        if track_least_squares(pairs, model, .Some(best)) is .Some(t) {
+            best = track_score(pairs, t, threshold_px)
+            if best.inliers < minimum { fail TrackError.Degenerate }
+        } else {
+            fail TrackError.Degenerate
+        }
+    }
+    best
+}
+
+test "track: translation refits the inlier mean and reports RMS about that mean" {
+    let pairs: [TrackMatch; 4] = [
+        TrackMatch { src: TrackPoint { x: 8.0, y: 2.0 }, dst: TrackPoint { x: 10.0, y: 4.0 } },
+        TrackMatch { src: TrackPoint { x: 5.0, y: 1.0 }, dst: TrackPoint { x: 8.0, y: 3.0 } },
+        TrackMatch { src: TrackPoint { x: 3.0, y: 5.0 }, dst: TrackPoint { x: 6.0, y: 7.0 } },
+        TrackMatch { src: TrackPoint { x: 0.0, y: 1.0 }, dst: TrackPoint { x: 37.0, y: 0.0 } }
+    ]
+    let fit = estimate_motion(pairs, .Translation, 1.1, 456)?
+    assert fit.inliers == 3 && !fit.is_inlier(pairs[3])
+    assert (fit.transform.tx - 8.0 / 3.0).abs() < 1.0e-12 && fit.transform.ty == 2.0
+    assert (fit.rms_px - std.f64.sqrt(2.0 / 9.0)).abs() < 1.0e-12
+    let one = estimate_motion(pairs[0..1], .Translation, 0.1, 1)?
+    assert one.transform.tx == 2.0 && one.inliers == 1
+}
+
+test "track: each model enforces its minimum and rank, including collinear and coincident points" {
+    let zero = TrackPoint { x: 0.0, y: 0.0 }
+    let pairs: [TrackMatch; 8] = [TrackMatch { src: zero, dst: zero }; 8]
+    assert (try estimate_motion(pairs, .Similarity, 0.5, 0)).is_err()
+    let models: [TrackModel; 4] = [.Translation, .Similarity, .Affine, .Homography]
+    for i in 0..4 {
+        let result = try estimate_motion(pairs[0..i], models[i], 0.5, 0)
+        assert result.err() is .Some(.TooFewMatches)
+    }
+    for i in 0..8 {
+        let x = 1024.0 * i.to_f64()
+        pairs[i] = TrackMatch { src: TrackPoint { x, y: 0.5 * x + 4.0 }, dst: TrackPoint { x: x + 7.0, y: 0.5 * x } }
+    }
+    let along = estimate_motion(pairs, .Similarity, 0.25, 312)?
+    assert along.inliers == 8 && along.rms_px < 1.0e-8
+    assert (try estimate_motion(pairs, .Affine, 0.5, 0)).err() is .Some(.Degenerate)
+    assert (try estimate_motion(pairs, .Homography, 0.5, 0)).err() is .Some(.Degenerate)
+    assert (try estimate_motion(pairs, .Translation, std.f64.NAN, 0)).err() is .Some(.InvalidOptions)
+    pairs[0].src.x = std.f64.INFINITY
+    assert (try estimate_motion(pairs, .Translation, 0.5, 0)).err() is .Some(.InvalidMatch)
+}
+
+test "track: four 8K correspondences determine a unique homography and points on its horizon are undefined" {
+    let t = TrackTransform { a: 1.03, b: -0.037, c: 0.022, d: 0.98, tx: -89.0, ty: 121.0, p: 0.00002, q: -0.00004 }
+    let pairs: Vec<TrackMatch> = []
+    for i in 0..4 {
+        let point = TrackPoint { x: (i % 2).to_f64() * 8191.0, y: (i / 2).to_f64() * 4319.0 }
+        if t.project(point) is .Some(dst) { pairs.push(TrackMatch { src: point, dst }) }
+    }
+    let fit = estimate_motion(pairs.view_of(), .Homography, 0.01, 97)?
+    assert fit.inliers == 4 && fit.rms_px < 1.0e-8
+    assert (fit.transform.p - t.p).abs() < 1.0e-12 && (fit.transform.q - t.q).abs() < 1.0e-12
+    assert t.project(TrackPoint { x: 0.0, y: 25000.0 }) is .None
+    pairs[3].dst = pairs[1].dst
+    assert (try estimate_motion(pairs.view_of(), .Homography, 0.01, 97)).err() is .Some(.Degenerate)
+    // Adaptive RANSAC with 25% outliers stays deterministic, accurate and zero-alloc on both Affine and Homography.
+    let rng = std.rand.seeded(77u64)
+    let big: Vec<TrackMatch> = Vec.with_capacity(80)
+    for k in 0..80 {
+        let src = TrackPoint { x: rng.below(1000).to_f64(), y: rng.below(1000).to_f64() }
+        if t.project(src) is .Some(d0) {
+            let dst = if (k % 4) == 0 { TrackPoint { x: d0.x + 120.0, y: d0.y - 90.0 } } else { d0 }
+            big.push(TrackMatch { src, dst })
+        }
+    }
+    let a0 = std.perf.heap_allocs()
+    let f1 = estimate_motion(big.view_of(), .Homography, 0.1, 19)?
+    let f2 = estimate_motion(big.view_of(), .Homography, 0.1, 19)?
+    assert std.perf.heap_allocs() == a0
+    assert f1.inliers == 60 && f2.inliers == 60 && f1.transform.tx == f2.transform.tx && f1.rms_px < 1.0e-8
+}

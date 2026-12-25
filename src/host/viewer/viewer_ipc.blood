@@ -1,0 +1,677 @@
+/// Pure-Blood control-directory IPC for `bloodshot.viewer`: polls `cmd/*.json` (sorted, non-blocking),
+/// writes atomic `reply/<id>.json` and atomic `state.json`, and parses command + playlist JSON.
+namespace bloodshot
+
+priv struct ViewerItem {
+    kind: str = ""
+    target: str = ""
+    target_b: str = ""
+    title: str = ""
+    subtitle: str = ""
+    label_a: str = ""
+    label_b: str = ""
+    caption: str = ""
+    workdir: str = ""
+    frame: u64 = 0
+    has_orbit: bool = false
+    yaw: f32 = 0.0
+    elevation: f32 = 0.0
+    distance: f32 = 1.0
+    lift: f32 = 0.0
+    mode: str = ""
+    has_split: bool = false
+    split_pos: f32 = 0.5
+}
+
+priv struct ViewerPlaylist {
+    title: str = ""
+    items: Vec<ViewerItem> = []
+}
+
+priv struct RawCmdFile {
+    id: str
+    text: str
+    read_err: str = ""
+}
+
+priv struct ViewerCmd {
+    id: str = ""
+    op: str = ""
+    item: ViewerItem = ViewerItem {}
+    playlist_title: str = ""
+    items: Vec<ViewerItem> = []
+    index: Option<u64> = .None
+    yaw: Option<f32> = .None
+    elevation: Option<f32> = .None
+    distance: Option<f32> = .None
+    pan_x: Option<f32> = .None, pan_y: Option<f32> = .None, pan_z: Option<f32> = .None
+    lift: Option<f32> = .None
+    reset: bool = false
+    frame: u64 = 0
+    play: Option<bool> = .None
+    mode: str = ""
+    split_pos: Option<f32> = .None
+    enabled: bool = false
+    caption: Option<str> = .None
+    subtitle: Option<str> = .None
+    toast: Option<str> = .None
+    uv: Option<(f32, f32)> = .None
+    draw_index: Option<u64> = .None
+    clear: bool = false
+    note: str = ""
+    open: bool = false
+    path: str = ""
+}
+
+priv fn vj_trim_slash(dir: str) -> str {
+    if dir.len > 1 && dir.ends_with("/") { dir[0..(dir.len - 1)].clone() } else { dir.clone() }
+}
+
+priv fn vj_basename(path: str) -> str {
+    let n = path.len
+    if n == 0 { return "" }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { return path[(i + 1)..n].clone() }
+    }
+    path.clone()
+}
+
+priv fn vj_parent_dir(path: str) -> str {
+    let n = path.len
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { return if i == 0 { "/" } else { path[0..i].clone() } }
+    }
+    "."
+}
+
+priv fn vj_ends_ci(s: str, suf: str) -> bool {
+    if suf.len > s.len { return false }
+    let off = s.len - suf.len
+    for i in 0..suf.len {
+        if vc_lower_byte(s.byte(off + i)) != vc_lower_byte(suf.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn vj_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn vj_is_win_drive_rel(p: str) -> bool {
+    p.len >= 2 && vj_is_ascii_alpha(p.byte(0)) && p.byte(1) == ':'
+        && (p.len == 2 || (p.byte(2) != '/' && p.byte(2) != '\\'))
+}
+
+priv fn vj_check_control_dir(dir: str) fails { Error } {
+    let t = dir.trim()
+    if t.is_empty() { fail err(ErrorKind.Cli, "control-dir must not be empty") }
+    if vj_is_win_drive_rel(t) {
+        fail err(ErrorKind.Cli, "control-dir must not be a drive-relative path: '$dir'")
+    }
+    for flavor in [std.path.PathFlavor.Posix, std.path.PathFlavor.Windows] {
+        let norm = std.path.normalize_in(flavor, t)
+        let drive_rel = flavor == std.path.PathFlavor.Windows && vj_is_win_drive_rel(norm)
+        if drive_rel || (std.path.is_abs_in(flavor, norm) && std.path.is_root_in(flavor, norm)) {
+            fail err(ErrorKind.Cli, "control-dir must not be a filesystem root: '$dir'")
+        }
+    }
+}
+
+priv fn is_film_ident(name: str) -> bool {
+    if name.len == 0 { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if !vj_is_ascii_alpha(b) && !(b >= '0' && b <= '9') && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_repo_checkout(root: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists(vc_join(root, "src/package.blood")) ?? false)
+        && (std.sys.Fs.exists(vc_join(root, "scripts/bloodshot")) ?? false)
+}
+
+priv fn ipc_detect_kind_in(path: str, root: str) -> str needs { std.sys.Fs } {
+    if vj_ends_ci(path, ".glb") || vj_ends_ci(path, ".gltf") { return "glb" }
+    if vj_ends_ci(path, ".png") || vj_ends_ci(path, ".jpg") || vj_ends_ci(path, ".jpeg")
+        || vj_ends_ci(path, ".webp") || vj_ends_ci(path, ".heic") { return "image" }
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return if is_film_ident(path) && is_repo_checkout(root) { "film" } else { "unknown" }
+    }
+    if st.kind == std.sys.FileKind.File && ((st.mode & 73u16) != 0u16 || vj_ends_ci(path, ".exe")) {
+        return "binary"
+    }
+    "unknown"
+}
+
+/// Auto-detects viewer item kind from extension or executable bit.
+priv fn ipc_detect_kind(path: str) -> str needs { std.sys.Fs } {
+    ipc_detect_kind_in(path, ".")
+}
+
+priv fn vj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try { obj.get(key)? } catch { std.NotFound { .. } => return .None } {
+        std.json.Value.Null => .None
+        other => .Some(move other)
+    }
+}
+
+priv fn vj_str(obj: std.json.Value, key: str) -> Option<str> {
+    match vj_get(obj, key) {
+        .Some(std.json.Value.Str { value }) => .Some(move value)
+        _ => .None
+    }
+}
+
+priv fn vj_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match vj_get(obj, key) {
+        .Some(std.json.Value.Bool { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn vj_val_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None
+    }
+}
+
+
+priv fn vj_val_f32(v: std.json.Value) -> Option<f32> {
+    match vj_val_f64(v) {
+        .Some(x) => {
+            if !std.f64.is_finite(x) { return .None }
+            let f = x.to_f32()
+            if std.f32.is_finite(f) { .Some(f) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn vj_f32(obj: std.json.Value, key: str) -> Option<f32> {
+    match vj_get(obj, key) { .Some(v) => vj_val_f32(v), .None => .None }
+}
+
+priv fn vj_v3(obj: std.json.Value, key: str) -> Option<V3> {
+    if vj_get(obj, key) is .Some(std.json.Value.List { items }) && items.len() == 3 {
+        match (vj_val_f32(items.get(0)), vj_val_f32(items.get(1)), vj_val_f32(items.get(2))) {
+            (.Some(x), .Some(y), .Some(z)) => return .Some(v3(x, y, z))
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn vj_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match vj_get(obj, key) {
+        .Some(std.json.Value.Number { value }) => {
+            let u: Option<u64> = try { .Some(std.num.parse_u64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            if u is .Some(n) { return .Some(n) }
+            let f: Option<f64> = try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+            match f {
+                .Some(x) => if x >= 0.0 && std.f64.is_finite(x) { .Some(x.to_u64()) } else { .None }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn ipc_parse_item(v: std.json.Value) -> ViewerItem {
+    let it = ViewerItem {}
+    if vj_str(v, "kind") is .Some(s) { it.kind = move s }
+    if vj_str(v, "target") is .Some(s) { it.target = move s }
+    if vj_str(v, "target_b") is .Some(s) { it.target_b = move s }
+    if vj_str(v, "title") is .Some(s) { it.title = move s }
+    if vj_str(v, "subtitle") is .Some(s) { it.subtitle = move s }
+    if vj_str(v, "label_a") is .Some(s) { it.label_a = move s }
+    if vj_str(v, "label_b") is .Some(s) { it.label_b = move s }
+    if vj_str(v, "caption") is .Some(s) { it.caption = move s }
+    if vj_str(v, "workdir") is .Some(s) { it.workdir = move s }
+    if vj_u64(v, "frame") is .Some(n) { it.frame = n }
+    if vj_f32(v, "yaw") is .Some(x) { it.yaw = x; it.has_orbit = true }
+    if vj_f32(v, "elevation") is .Some(x) { it.elevation = x; it.has_orbit = true }
+    if vj_f32(v, "distance") is .Some(x) { it.distance = x; it.has_orbit = true }
+    if vj_f32(v, "lift") is .Some(x) { it.lift = x; it.has_orbit = true }
+    if vj_str(v, "mode") is .Some(s) { it.mode = move s }
+    if vj_f32(v, "split_pos") is .Some(x) { it.split_pos = ui.clamp01(x); it.has_split = true }
+    it
+}
+
+priv fn ipc_parse_items_val(v: std.json.Value) -> Vec<ViewerItem> {
+    let out: Vec<ViewerItem> = []
+    if v is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            out.push(ipc_parse_item(items.get(i)))
+        }
+    }
+    out
+}
+
+priv fn ipc_parse_playlist_text(text: str) -> ViewerPlaylist fails { Error } {
+    let root = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { at, expected, .. } => fail err(ErrorKind.Io, "invalid playlist JSON at byte $at (expected $expected)")
+    }
+    if root is std.json.Value.List { .. } {
+        return ViewerPlaylist { title: "", items: ipc_parse_items_val(root) }
+    }
+    let title = vj_str(root, "title") ?? ""
+    let items = match vj_get(root, "items") {
+        .Some(lv) => ipc_parse_items_val(lv)
+        .None => []
+    }
+    ViewerPlaylist { title, items }
+}
+
+priv fn ipc_load_playlist(path: str) -> ViewerPlaylist needs { std.sys.Fs } fails { Error } {
+    let text = read_text_file(path)?
+    ipc_parse_playlist_text(text)?
+}
+
+priv fn ipc_parse_cmd(id: str, text: str) -> ViewerCmd fails { Error } {
+    let root = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { at, expected, .. } => fail err(ErrorKind.Cli, "invalid command JSON at byte $at (expected $expected)")
+    }
+    let op = vj_str(root, "op") ?? fail err(ErrorKind.Cli, "command missing string field 'op'")
+    let c = ViewerCmd { id: id.clone(), op: move op }
+    if c.op == "open" {
+        c.item = match vj_get(root, "item") {
+            .Some(iv) => ipc_parse_item(iv)
+            .None => ipc_parse_item(root)
+        }
+    } else if c.op == "playlist_set" {
+        c.playlist_title = vj_str(root, "title") ?? ""
+        if vj_get(root, "items") is .Some(lv) { c.items = ipc_parse_items_val(lv) }
+    } else if c.op == "playlist_add" {
+        c.item = match vj_get(root, "item") {
+            .Some(iv) => ipc_parse_item(iv)
+            .None => ipc_parse_item(root)
+        }
+    } else if c.op == "playlist_select" {
+        c.index = .Some(vj_u64(root, "index") ?? fail err(ErrorKind.Cli, "playlist_select requires integer 'index'"))
+    } else if c.op == "camera" {
+        c.yaw = vj_f32(root, "yaw")
+        c.elevation = vj_f32(root, "elevation")
+        c.distance = vj_f32(root, "distance")
+        c.lift = vj_f32(root, "lift")
+        c.pan_x = vj_f32(root, "pan_x"); c.pan_y = vj_f32(root, "pan_y"); c.pan_z = vj_f32(root, "pan_z")
+        c.reset = vj_bool(root, "reset") ?? false
+    } else if c.op == "frame" {
+        c.frame = vj_u64(root, "frame") ?? fail err(ErrorKind.Cli, "frame requires integer 'frame'")
+        c.play = vj_bool(root, "play")
+    } else if c.op == "mode" {
+        c.mode = vj_str(root, "mode") ?? ""
+        if vj_f32(root, "split_pos") is .Some(x) { c.split_pos = .Some(ui.clamp01(x)) }
+    } else if c.op == "blind" {
+        c.enabled = vj_bool(root, "enabled") ?? fail err(ErrorKind.Cli, "blind requires boolean 'enabled'")
+    } else if c.op == "inspect" {
+        c.enabled = vj_bool(root, "enabled") ?? fail err(ErrorKind.Cli, "inspect requires boolean 'enabled'")
+    } else if c.op == "caption" {
+        c.caption = vj_str(root, "caption")
+        c.subtitle = vj_str(root, "subtitle")
+        c.toast = vj_str(root, "toast")
+    } else if c.op == "pin" {
+        let u = ui.clamp01(vj_f32(root, "u") ?? fail err(ErrorKind.Cli, "pin requires numeric 'u'"))
+        let v = ui.clamp01(vj_f32(root, "v") ?? fail err(ErrorKind.Cli, "pin requires numeric 'v'"))
+        c.uv = .Some((u, v))
+        c.note = vj_str(root, "note") ?? ""
+    } else if c.op == "highlight" {
+        c.clear = vj_bool(root, "clear") ?? false
+        c.draw_index = vj_u64(root, "draw_index")
+        match (vj_f32(root, "u"), vj_f32(root, "v")) {
+            (.Some(ux), .Some(vy)) => c.uv = .Some((ui.clamp01(ux), ui.clamp01(vy)))
+            _ => ()
+        }
+    } else if c.op == "sidebar" {
+        c.open = vj_bool(root, "open") ?? fail err(ErrorKind.Cli, "sidebar requires boolean 'open'")
+    } else if c.op == "screenshot" {
+        c.path = vj_str(root, "path") ?? fail err(ErrorKind.Cli, "screenshot requires string 'path'")
+    }
+    c
+}
+
+priv fn ipc_ensure_dirs(ctrl_dir: str) needs { std.sys.Fs } fails { Error } {
+    vj_check_control_dir(ctrl_dir)?
+    let abs = try { std.sys.Fs.resolve(ctrl_dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to resolve viewer dir '$ctrl_dir'")
+    }
+    vj_check_control_dir(abs)?
+    let base = vj_trim_slash(ctrl_dir)
+    let dirs: [str; 3] = ["$base/cmd", "$base/reply", "$base/annotations"]
+    for i in 0..3 {
+        try { std.sys.Fs.make_dir_all(dirs[i].clone())? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to create viewer dir '${dirs[i]}'")
+        }
+    }
+}
+
+priv fn ipc_write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed atomic write to '$path'")
+    }
+}
+
+/// Polls `cmd/*.json` sorted by filename, reads each file, and removes it before returning.
+priv fn ipc_poll_cmds(ctrl_dir: str) -> Vec<RawCmdFile> needs { std.sys.Fs } {
+    let cmd_dir = "${vj_trim_slash(ctrl_dir)}/cmd"
+    let entries = try { std.sys.Fs.list(cmd_dir)? } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.starts_with(".") && nm.len > 5 {
+            names.push(nm.clone())
+        }
+    }
+    if names.len() == 0 { return [] }
+    names.sort()
+    let out: Vec<RawCmdFile> = []
+    for i in 0..names.len() {
+        let nm = names[i]
+        let id = nm[0..(nm.len - 5)].clone()
+        let full = "$cmd_dir/$nm"
+        let (text, rerr) = try {
+            (std.sys.Fs.read_text(full)?, "")
+        } catch {
+            std.sys.IoError { .. } => ("", "failed to read command file")
+            std.Malformed { .. } => ("", "command file is not valid UTF-8")
+        }
+        let _ = try { std.sys.Fs.remove(full)?; true } catch { std.sys.IoError { .. } => false }
+        out.push(RawCmdFile { id, text, read_err: rerr })
+    }
+    out
+}
+
+priv fn ipc_write_logged(path: str, json_body: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        ipc_write_atomic_text(path, json_body)?
+        true
+    } catch {
+        Error { detail, .. } => {
+            std.sys.Stdio.eprintln("bloodshot_view: $detail")
+            false
+        }
+    }
+}
+
+priv fn ipc_write_reply(ctrl_dir: str, id: str, json_body: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    ipc_write_logged("${vj_trim_slash(ctrl_dir)}/reply/$id.json", json_body)
+}
+
+priv fn ipc_reply_ok(extra_fields: str) -> str {
+    if extra_fields.len == 0 { "{\"ok\":true}" } else { "{\"ok\":true,$extra_fields}" }
+}
+
+priv fn ipc_reply_err(msg: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+}
+
+priv fn ipc_write_state(ctrl_dir: str, json_body: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    ipc_write_logged("${vj_trim_slash(ctrl_dir)}/state.json", json_body)
+}
+
+priv fn ipc_item_json(it: ViewerItem) -> str {
+    let s = "{"
+    s.push("\"kind\":${std.json.encode(it.kind)},")
+    s.push("\"target\":${std.json.encode(it.target)},")
+    s.push("\"target_b\":${std.json.encode(it.target_b)},")
+    s.push("\"title\":${std.json.encode(it.title)},")
+    s.push("\"subtitle\":${std.json.encode(it.subtitle)},")
+    s.push("\"label_a\":${std.json.encode(it.label_a)},")
+    s.push("\"label_b\":${std.json.encode(it.label_b)},")
+    s.push("\"caption\":${std.json.encode(it.caption)},")
+    s.push("\"workdir\":${std.json.encode(it.workdir)},")
+    s.push("\"frame\":${it.frame}")
+    if it.has_orbit {
+        s.push(",\"yaw\":${va_f(it.yaw, 4)},\"elevation\":${va_f(it.elevation, 4)}")
+        s.push(",\"distance\":${va_f(it.distance, 5)},\"lift\":${va_f(it.lift, 5)}")
+    }
+    if it.mode.len > 0 { s.push(",\"mode\":${std.json.encode(it.mode)}") }
+    if it.has_split { s.push(",\"split_pos\":${va_f(it.split_pos, 4)}") }
+    s.push("}")
+    s
+}
+
+priv fn ipc_selected_json(sel: Option<PickHit>) -> str {
+    match sel {
+        .None => "null"
+        .Some(h) => {
+            let s = "{"
+            s.push("\"draw_index\":${h.draw_index},\"mesh_id\":${h.mesh_id},")
+            s.push("\"world_pos\":[${va_f(h.world_pos.x, 4)},${va_f(h.world_pos.y, 4)},${va_f(h.world_pos.z, 4)}],")
+            s.push("\"distance\":${va_f(h.distance, 4)},\"albedo\":[${va_f(h.albedo.x, 4)},${va_f(h.albedo.y, 4)},${va_f(h.albedo.z, 4)}],")
+            s.push("\"roughness\":${va_f(h.roughness, 4)},\"metallic\":${va_f(h.metallic, 4)},")
+            s.push("\"transmission\":${va_f(h.transmission, 4)},\"ior\":${va_f(h.ior, 4)},")
+            s.push("\"screen_u\":${va_f(h.screen_u, 4)},\"screen_v\":${va_f(h.screen_v, 4)}")
+            s.push("}")
+            s
+        }
+    }
+}
+
+priv fn ipc_annotations_json(a: AnnotationSet) -> str {
+    let s = "{\"pins\":["
+    for i in 0..a.pins.len() {
+        if i > 0 { s.push(",") }
+        let pin = a.pins[i]
+        s.push("{\"id\":${pin.id},\"u\":${va_f(pin.u, 4)},\"v\":${va_f(pin.v, 4)},")
+        s.push("\"label\":${std.json.encode(pin.label)}}")
+    }
+    s.push("],\"strokes\":[")
+    for i in 0..a.strokes.len() {
+        if i > 0 { s.push(",") }
+        let pts = a.strokes[i].points.view_of()
+        s.push("[")
+        for j in 0..pts.len {
+            if j > 0 { s.push(",") }
+            s.push("[${va_f(pts[j].u, 4)},${va_f(pts[j].v, 4)}]")
+        }
+        s.push("]")
+    }
+    s.push("],\"note\":${std.json.encode(a.note)}}")
+    s
+}
+
+priv fn viewer_normalize_item(mut it: ViewerItem) needs { std.sys.Fs } {
+    if it.kind.len == 0 {
+        it.kind = if it.target_b.len > 0 { "compare" }
+            else { ipc_detect_kind_in(it.target, if it.workdir.len > 0 { it.workdir } else { "." }) }
+    }
+    if it.title.len == 0 { it.title = vj_basename(it.target) }
+}
+
+priv fn viewer_print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "usage: bloodshot_view [--open PATH | --compare A B | --playlist FILE] [--control-dir DIR] [--size WxH] [--headless]",
+    )
+    let keys = "keys: B/Tab sidebar, / search, Up/Down or [/] item/beat, L blind, 1/2/3 compare, "
+    keys.push("A annotate, T note, X undo, P export, C/H reset, +/- zoom, F focus, ? controls, ")
+    keys.push("Space play, Left/Right frame, R reload, S still, Esc deselect/close/quit")
+    std.sys.Stdio.eprintln(keys)
+}
+
+priv struct ViewerCliOpts {
+    control_dir: str = "target/viewer"
+    width: u32 = 1280u32
+    height: u32 = 800u32
+    headless: bool = false
+    open_path: str = ""
+    compare_a: str = ""
+    compare_b: str = ""
+    playlist_path: str = ""
+    show_help: bool = false
+}
+
+priv fn parse_viewer_args(args: Vec<str>, env_dir: str) -> ViewerCliOpts fails { Error } {
+    let o = ViewerCliOpts { control_dir: if env_dir.len > 0 { env_dir.clone() } else { "target/viewer" } }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { o.show_help = true; i += 1 }
+        else if a == "--headless" { o.headless = true; i += 1 }
+        else if a == "--open" && i + 1 < args.len() { o.open_path = args[i + 1].clone(); i += 2 }
+        else if a == "--compare" && i + 2 < args.len() { o.compare_a = args[i + 1].clone(); o.compare_b = args[i + 2].clone(); i += 3 }
+        else if a == "--playlist" && i + 1 < args.len() { o.playlist_path = args[i + 1].clone(); i += 2 }
+        else if a == "--control-dir" && i + 1 < args.len() {
+            vj_check_control_dir(args[i + 1])?
+            o.control_dir = args[i + 1].clone(); i += 2
+        }
+        else if a == "--size" && i + 1 < args.len() {
+            let (ew, eh) = parse_size_px(args[i + 1])?
+            o.width = ew.to_u64().to_u32(); o.height = eh.to_u64().to_u32(); i += 2
+        } else if !a.starts_with("-") && o.open_path.len == 0 && o.compare_a.len == 0 {
+            o.open_path = a.clone(); i += 1
+        } else { fail err(ErrorKind.Cli, "unknown or incomplete viewer flag '$a'") }
+    }
+    if !o.show_help { vj_check_control_dir(o.control_dir)? }
+    o
+}
+
+test "bloodshot.viewer_ipc: sorted cmd polling, atomic reply/state, playlist and command parsing" {
+    provide { std.sys.SystemFs, VwStdioEof } {
+        let .Some(dir) = open_test_dir("viewer_ipc") else { assert false; return }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+        ipc_ensure_dirs(dir)?
+
+        ipc_write_atomic_text("$dir/cmd/002_cam.json", "{\"op\":\"camera\",\"yaw\":30,\"elevation\":-12.5,\"distance\":1.4}")?
+        let open_j = "{\"op\":\"open\",\"kind\":\"compare\",\"target\":\"a.png\",\"target_b\":\"b.png\","
+        open_j.push("\"label_a\":\"Old\",\"label_b\":\"New\",\"split_pos\":0.4}")
+        ipc_write_atomic_text("$dir/cmd/001_open.json", open_j)?
+        ipc_write_atomic_text("$dir/cmd/003_tmp.json.tmp", "ignore")?
+
+        let polled = ipc_poll_cmds(dir)
+        assert polled.len() == 2
+        assert polled[0].id == "001_open" && polled[1].id == "002_cam"
+        assert ipc_poll_cmds(dir).len() == 0
+
+        let c1 = ipc_parse_cmd(polled[0].id, polled[0].text)?
+        assert c1.op == "open" && c1.item.kind == "compare" && c1.item.target == "a.png" && c1.item.target_b == "b.png"
+        assert c1.item.label_a == "Old" && c1.item.has_split && std.f32.abs(c1.item.split_pos - 0.4) < 0.001
+
+        let c2 = ipc_parse_cmd(polled[1].id, polled[1].text)?
+        let .Some(c2_yaw) = c2.yaw else { assert false; return }
+        let .Some(c2_elev) = c2.elevation else { assert false; return }
+        assert c2.op == "camera" && std.f32.abs(c2_yaw - 30.0) < 0.001 && std.f32.abs(c2_elev + 12.5) < 0.001 && c2.lift.is_none()
+
+        let pl_raw = "{\"title\":\"Lookdev\",\"items\":[{\"kind\":\"glb\",\"target\":\"hero.glb\"},"
+        pl_raw.push("{\"kind\":\"image\",\"target\":\"ref.png\",\"frame\":0}]}")
+        let pl = ipc_parse_playlist_text(pl_raw)?
+        assert pl.title == "Lookdev" && pl.items.len() == 2 && pl.items[0].target == "hero.glb"
+
+        assert ipc_write_reply(dir, "001_open", ipc_reply_ok("\"index\":0"))
+        assert read_text_file("$dir/reply/001_open.json")? == "{\"ok\":true,\"index\":0}"
+        assert ipc_write_state(dir, "{\"pid\":42}")
+        assert read_text_file("$dir/state.json")? == "{\"pid\":42}"
+        assert !ipc_write_reply("$dir/no_such_dir", "bad", "{}")
+        assert !ipc_write_state("$dir/no_such_dir", "{}")
+
+        assert ipc_detect_kind("foo/bar.GLB") == "glb"
+        assert ipc_detect_kind("foo/bar.png") == "image"
+        let .Some(repo) = open_test_dir("viewer_ipc_repo") else { assert false; return }
+        defer { let _ = try { std.sys.Fs.remove_tree(repo)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Fs.make_dir_all("$repo/src")?; std.sys.Fs.make_dir_all("$repo/scripts")?
+        write_text_file("$repo/src/package.blood", "")?
+        let missing_film = "__nonexistent_bloodshot_film_test__"
+        assert !(std.sys.Fs.exists(missing_film)?)
+        assert ipc_detect_kind_in(missing_film, repo) == "unknown"
+        write_text_file("$repo/scripts/bloodshot", "")?
+        assert ipc_detect_kind_in(missing_film, repo) == "film"
+
+        let full_it = ViewerItem {
+            kind: "compare", target: "a.png", target_b: "b.png", title: "Shot 1", subtitle: "v2"
+            label_a: "Before", label_b: "After", caption: "Check", workdir: "sub", frame: 17
+            has_orbit: true, yaw: 45.25, elevation: -15.5, distance: 2.375, lift: 0.125
+            mode: "side_by_side", has_split: true, split_pos: 0.625
+        }
+        let rt_full = ipc_parse_item(std.json.decode<std.json.Value>(ipc_item_json(full_it))?)
+        assert rt_full.kind == "compare" && rt_full.target == "a.png" && rt_full.target_b == "b.png"
+        assert rt_full.title == "Shot 1" && rt_full.subtitle == "v2" && rt_full.label_a == "Before" && rt_full.label_b == "After"
+        assert rt_full.caption == "Check" && rt_full.workdir == "sub" && rt_full.frame == 17
+        assert rt_full.has_orbit && std.f32.abs(rt_full.yaw - 45.25) < 0.001 && std.f32.abs(rt_full.elevation + 15.5) < 0.001
+        assert std.f32.abs(rt_full.distance - 2.375) < 0.001 && std.f32.abs(rt_full.lift - 0.125) < 0.001
+        assert rt_full.mode == "side_by_side" && rt_full.has_split && std.f32.abs(rt_full.split_pos - 0.625) < 0.001
+
+        let plain_it = ViewerItem { kind: "image", target: "x.png" }
+        let rt_plain = ipc_parse_item(std.json.decode<std.json.Value>(ipc_item_json(plain_it))?)
+        assert !rt_plain.has_orbit && !rt_plain.has_split && rt_plain.mode == ""
+
+        let sel_hit = PickHit {
+            draw_index: 3, mesh_id: 1u32, world_pos: v3(1.0, 2.0, 3.0), distance: 4.5
+            albedo: v3(0.8, 0.4, 0.2), roughness: 0.3, metallic: 0.1, transmission: 0.0, ior: 1.5
+            world_min: v3(0.0, 0.0, 0.0), world_max: v3(1.0, 1.0, 1.0), screen_u: 0.5, screen_v: 0.5
+        }
+        let sel_v = std.json.decode<std.json.Value>(ipc_selected_json(.Some(sel_hit)))?
+        let salb = vj_v3(sel_v, "albedo") ?? v3(0.0, 0.0, 0.0)
+        assert std.f32.abs(salb.x - 0.8) < 0.001 && std.f32.abs(salb.y - 0.4) < 0.001 && std.f32.abs(salb.z - 0.2) < 0.001
+
+        assert ipc_detect_kind_in("$dir/missing/../nope", repo) == "unknown" && ipc_detect_kind_in("$dir/notes.txt", repo) == "unknown"
+        assert ipc_detect_kind_in("$dir/reply/001_open.json", repo) == "unknown" && ipc_detect_kind_in("$dir/a\\b", repo) == "unknown"
+        assert ipc_detect_kind_in(missing_film, dir) == "unknown"
+        assert is_film_ident("demo_1-a") && !is_film_ident("") && !is_film_ident("../x") && !is_film_ident("a.b") && !is_film_ident("a\\b")
+
+        for bd in [
+            "", "   ", "\t\n", "/", "///", "/.", "/..", "/./..", "/foo/..", "\\.", "C:", "C:.", "C:..", "C:../..", "C:..\\..",
+            "C:sub", "c:..", " C:.. ", "C:/", "C:\\", "C:///", "C:\\.", "C:/..", "C:\\a\\..", "\\\\server\\share",
+            "\\\\server\\share\\", "\\\\server\\share\\sub\\..", "\\\\?\\C:\\", " / ",
+        ] {
+            assert (try {
+                let _ = parse_viewer_args(["--control-dir", bd.clone()], "")?
+                false
+            } catch { Error { kind, .. } => kind == ErrorKind.Cli })
+            assert (try { ipc_ensure_dirs(bd)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cli })
+        }
+        let host = std.path.host_flavor()
+        let cur = std.sys.Fs.resolve(".")?
+        let up_root = ""
+        while !std.path.is_root_in(host, cur) {
+            if !up_root.is_empty() { up_root.push("/") }
+            up_root.push("..")
+            cur = try { std.path.parent_in(host, cur)? } catch { std.NotFound { .. } => break }
+        }
+        if up_root.is_empty() { up_root = "." }
+        assert std.path.is_root_in(host, std.sys.Fs.resolve(up_root)?)
+        assert (try { ipc_ensure_dirs(up_root)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cli })
+        write_text_file("$dir/blocker", "")?
+        assert (try { ipc_ensure_dirs("$dir/blocker/child")?; false } catch { Error { kind, .. } => kind == ErrorKind.Io })
+
+        let .Some(missing_root) = open_test_dir("viewer_ipc_missing") else { assert false; return }
+        defer { let _ = try { std.sys.Fs.remove_tree(missing_root)?; true } catch { std.sys.IoError { .. } => false } }
+        let missing_parent = "$missing_root/nonexistent"
+        ipc_ensure_dirs("$missing_parent/sub")?
+        assert std.sys.Fs.exists("$missing_parent/sub/cmd")?
+        assert std.sys.Fs.exists("$missing_parent/sub/reply")?
+        assert std.sys.Fs.exists("$missing_parent/sub/annotations")?
+
+        if host == std.path.PathFlavor.Posix {
+            std.sys.Fs.make_dir_all("$dir/rootlink")?
+            let root_link = "$dir/rootlink "
+            std.sys.Fs.symlink("/", root_link)?
+            assert (try { ipc_ensure_dirs(root_link)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cli })
+            assert !(std.sys.Fs.exists("$dir/rootlink/cmd")?)
+        }
+
+        assert (parse_viewer_args([], "")?).control_dir == "target/viewer"
+        assert (parse_viewer_args(["--control-dir", "target/ok/"], "/")?).control_dir == "target/ok/"
+        assert (parse_viewer_args(["--control-dir", "C:/viewer"], "")?).control_dir == "C:/viewer"
+        assert (parse_viewer_args(["--control-dir", "C:\\tmp\\v"], "")?).control_dir == "C:\\tmp\\v"
+        assert (parse_viewer_args(["--control-dir", "\\\\server\\share\\sub"], "")?).control_dir == "\\\\server\\share\\sub"
+        assert (parse_viewer_args(["--control-dir", "\\\\?\\C:\\tmp\\v"], "")?).control_dir == "\\\\?\\C:\\tmp\\v"
+        assert (parse_viewer_args(["--control-dir", "/tmp/../var"], "")?).control_dir == "/tmp/../var"
+        assert (try { let _ = parse_viewer_args([], "   ")?; false } catch { Error { kind, .. } => kind == ErrorKind.Cli })
+
+        let nums = std.json.decode<std.json.Value>("{\"pos\":1e40,\"neg\":-1e40,\"ok\":3.4e38,\"small\":-1.5}")?
+        assert vj_f32(nums, "pos").is_none() && vj_f32(nums, "neg").is_none()
+        assert vj_f32(nums, "ok").is_some() && vj_f32(nums, "small").is_some()
+    }
+}

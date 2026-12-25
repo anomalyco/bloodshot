@@ -1,0 +1,251 @@
+namespace bloodshot
+
+test "bloodshot.viewer_orbit: dynamic draft EMA hysteresis, quantization, and clamp" {
+    let o = orbit_new()
+    assert o.draft_max_edge == 960u32
+    assert !orbit_record_draft_ms(mut o, -1.0) && !orbit_record_draft_ms(mut o, std.f32.NAN)
+        && !orbit_record_draft_ms(mut o, std.f32.INFINITY)
+    for _ in 0..4 { assert !orbit_record_draft_ms(mut o, 11.0) }
+    assert !orbit_record_draft_ms(mut o, 16.5) && o.draft_max_edge == 960u32
+    // A single late presentation must not ratchet the edge down.
+    let transient = orbit_new()
+    assert !orbit_record_draft_ms(mut transient, 18.0)
+    assert !orbit_record_draft_ms(mut transient, 12.0)
+    assert transient.draft_max_edge == 960u32
+    let down: [u32; 4] = [832u32, 704u32, 640u32, 640u32]
+    for i in 0..4u64 {
+        assert !orbit_record_draft_ms(mut o, 30.0) && !orbit_record_draft_ms(mut o, 30.0)
+        let chg = orbit_record_draft_ms(mut o, 30.0)
+        assert o.draft_max_edge == down[i] && chg == (i < 3u64)
+    }
+    let up = orbit_new()
+    let edges: [u32; 4] = [1088u32, 1216u32, 1280u32, 1280u32]
+    for i in 0..4u64 {
+        assert !orbit_record_draft_ms(mut up, 8.0) && !orbit_record_draft_ms(mut up, 8.0)
+        let chg = orbit_record_draft_ms(mut up, 8.0)
+        assert up.draft_max_edge == edges[i] && chg == (i < 3u64)
+    }
+}
+
+test "bloodshot.viewer_orbit: progressive target, reset/add ramp, budget clamp, adaptive edge, and abort" {
+    assert orbit_target_spp(0u32, 0u32) == 128u32 && orbit_target_spp(32u32, 0u32) == 128u32
+    assert orbit_target_spp(180u32, 0u32) == 180u32 && orbit_target_spp(512u32, 0u32) == 256u32
+    assert orbit_target_spp(180u32, 1u32) == 1u32 && orbit_target_spp(180u32, 512u32) == 512u32
+    assert orbit_target_spp(180u32, 2048u32) == 1024u32
+
+    // 55 ms idle gate transitions Draft -> Refining, never while held.
+    let o = orbit_new()
+    orbit_poke_draft(mut o, 100_000_000u64)
+    assert orbit_settle_wait_ns(o, 150_000_000u64, true) == 5_000_000u64
+    assert !orbit_tick_progressive(mut o, 154_999_999u64, false, 128u32) && orbit_is_draft(o)
+    assert !orbit_tick_progressive(mut o, 200_000_000u64, true, 128u32) && orbit_is_draft(o)
+    assert orbit_tick_progressive(mut o, 155_000_000u64, false, 128u32) && (o.quality is .Refining) && o.target_spp == 128u32
+
+    // Fast GPU: reset 1, first 4 single, then cumulative ramp 4->6->8->12->16->24->32->48->64->80->96->112->128.
+    let exp_n: [u32; 16] = [1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 4u32, 4u32, 8u32, 8u32, 16u32, 16u32, 16u32, 16u32, 16u32, 16u32]
+    let tot = 0u32
+    for i in 0..16u64 {
+        let .Some(sl) = orbit_next_slice(o) else { assert false; return }
+        assert (if i == 0u64 { sl.accum is .Reset } else { sl.accum is .Add })
+        assert sl.sample_start == tot && sl.spp == exp_n[i] && sl.target_spp == 128u32
+        tot += sl.spp
+        let more = orbit_record_slice(mut o, sl.accum is .Reset, sl.spp, tot, sl.spp.to_f32() * 1.0, 1920u32, 200u64 + i)
+        assert more == (i < 15u64) && o.accum_spp == tot
+    }
+    assert (o.quality is .Settled) && o.accum_spp == 128u32 && orbit_next_slice(o).is_none()
+
+    // Budget floor(40 / ms_per_spp) clamps batch to 1..=16 and respects remaining spp.
+    assert orbit_budget_batch(100.0, 0.0) == 1u32 && orbit_budget_batch(28.0, 0.0) == 1u32 && orbit_budget_batch(10.0, 0.0) == 4u32
+    assert orbit_budget_batch(5.0, 0.0) == 8u32 && orbit_budget_batch(0.5, 0.0) == 16u32
+    let rem_o = orbit_new(); orbit_begin_refine(mut rem_o, 15u32, 0u64)
+    rem_o.accum_spp = 12u32; rem_o.refine_need_reset = false; rem_o.refine_ms_per_spp = 0.5
+    let .Some(last_sl) = orbit_next_slice(rem_o) else { assert false; return }
+    assert (last_sl.accum is .Add) && last_sl.sample_start == 12u32 && last_sl.spp == 3u32
+    let slow_o = orbit_new(); orbit_begin_refine(mut slow_o, 32u32, 0u64)
+    slow_o.accum_spp = 16u32; slow_o.refine_need_reset = false; slow_o.refine_ms_per_spp = 10.0
+    let .Some(sb) = orbit_next_slice(slow_o) else { assert false; return }
+    assert sb.spp == 4u32
+    slow_o.draft_ema_ms = 9.0
+    let .Some(reserved) = orbit_next_slice(slow_o) else { assert false; return }
+    assert reserved.spp == 3u32
+    let paced = orbit_new()
+    let _ = orbit_record_draft_ms(mut paced, 8.0)
+    orbit_begin_refine(mut paced, 128u32, 0u64)
+    assert paced.refine_max_edge == 1920u32
+
+    // Adaptive refinement edge: 60 ms stays 1920; 160 ms drops 1920 -> 800 -> 640 and caps at 2 drops.
+    let ad = orbit_new(); orbit_begin_refine(mut ad, 64u32, 0u64)
+    assert orbit_record_slice(mut ad, true, 1u32, 1u32, 60.0, 1920u32, 1u64) && ad.refine_max_edge == 1920u32 && ad.accum_spp == 1u32
+    orbit_begin_refine(mut ad, 64u32, 0u64)
+    assert orbit_record_slice(mut ad, true, 1u32, 1u32, 160.0, 1920u32, 1u64) && ad.refine_max_edge == 800u32
+        && ad.accum_spp == 0u32 && ad.refine_need_reset
+    assert orbit_record_slice(mut ad, true, 1u32, 1u32, 160.0, 800u32, 2u64) && ad.refine_max_edge == 640u32 && ad.accum_spp == 0u32
+    assert orbit_record_slice(mut ad, true, 1u32, 1u32, 160.0, 640u32, 3u64) && ad.refine_max_edge == 640u32 && ad.accum_spp == 1u32
+    // Slow `add` slice never drops edge mid-pass; 1-spp target never restarts; stall/zero settles instead of looping.
+    assert orbit_record_slice(mut ad, false, 1u32, 2u32, 180.0, 640u32, 4u64) && ad.refine_max_edge == 640u32 && ad.accum_spp == 2u32
+    let one = orbit_new(); orbit_begin_refine(mut one, 1u32, 0u64)
+    assert !orbit_record_slice(mut one, true, 1u32, 1u32, 90.0, 1920u32, 1u64) && (one.quality is .Settled)
+        && one.refine_max_edge == 1920u32
+    let st = orbit_new(); orbit_begin_refine(mut st, 64u32, 0u64)
+    assert !orbit_record_slice(mut st, true, 1u32, 0u32, 5.0, 1920u32, 1u64) && (st.quality is .Settled) && st.target_spp == 0u32
+    orbit_begin_refine(mut st, 64u32, 0u64); st.accum_spp = 4u32; st.refine_need_reset = false
+    assert !orbit_record_slice(mut st, false, 2u32, 4u32, 5.0, 1920u32, 2u64) && (st.quality is .Settled)
+    orbit_begin_refine(mut st, 64u32, 0u64); orbit_abort_error(mut st)
+    assert (st.quality is .Settled) && st.accum_spp == 0u32 && st.target_spp == 0u32
+}
+
+test "bloodshot.viewer_orbit: drag wrap, elevation clamp, ground guard, zoom bounds, lift and three-stage settle" {
+    let o = orbit_new()
+    assert !orbit_is_modified(o) && !orbit_is_draft(o) && !orbit_is_refining(o)
+    assert !orbit_reset(mut o, 100u64)
+
+    assert orbit_drag(mut o, 100.0, 20.0, 1_000_000u64, false)
+    assert std.f32.abs(o.yaw + 40.0) < 0.001
+    assert std.f32.abs(o.elevation - 8.0) < 0.001
+    assert orbit_is_modified(o) && orbit_is_draft(o)
+
+    // Elevation clamps to [-85, +85]; yaw wraps into [-180, 180).
+    assert orbit_drag(mut o, -1000.0, 500.0, 2_000_000u64, false)
+    assert o.elevation == 85.0
+    assert o.yaw >= -180.0 && o.yaw < 180.0
+    assert orbit_drag(mut o, 0.0, -2000.0, 3_000_000u64, false)
+    assert o.elevation == -85.0
+
+    // The ground guard stops a plain drag at min_elev; Option (free) passes it; never snaps up.
+    let g = OrbitState { min_elev: -16.0 }
+    assert orbit_drag(mut g, 0.0, -200.0, 10u64, false) && g.elevation == -16.0
+    assert !orbit_drag(mut g, 0.0, -50.0, 20u64, false) && g.elevation == -16.0
+    assert orbit_drag(mut g, 0.0, -50.0, 30u64, true) && std.f32.abs(g.elevation + 36.0) < 0.001
+    assert !orbit_drag(mut g, 0.0, -5.0, 40u64, false) && std.f32.abs(g.elevation + 36.0) < 0.001
+    assert orbit_drag(mut g, 0.0, 10.0, 50u64, false) && std.f32.abs(g.elevation + 32.0) < 0.001
+
+    // Lift scales with radius.
+    assert orbit_pan_lift(mut o, 100.0, 2.5, 4_000_000u64)
+    assert std.f32.abs(o.lift - 0.5) < 0.0001
+
+    // Zoom clamps cleanly to [0.15, 8.0].
+    for _ in 0..40 { let _ = orbit_zoom_step(mut o, true, 5_000_000u64) }
+    assert std.f32.abs(o.distance - 0.15) < 0.0001
+    for _ in 0..60 { let _ = orbit_zoom_step(mut o, false, 6_000_000u64) }
+    assert std.f32.abs(o.distance - 8.0) < 0.0001
+    assert orbit_zoom_scroll(mut o, 40.0, 7_000_000u64)
+    assert o.distance < 8.0
+
+    // Draft -> Preview after 140 ms idle, never while held; Preview -> Settled 260 ms after the
+    // Preview frame lands; fresh input drops straight back to Draft.
+    assert !orbit_tick_settle(mut o, 146_999_999u64, false) && orbit_is_draft(o)
+    assert !orbit_tick_settle(mut o, 500_000_000u64, true) && orbit_is_draft(o)
+    assert orbit_tick_settle(mut o, 147_000_000u64, false) && o.quality is .Preview && orbit_is_refining(o)
+    orbit_mark_rendered(mut o, 250_000_000u64)
+    assert !orbit_tick_settle(mut o, 509_999_999u64, false) && o.quality is .Preview
+    assert orbit_tick_settle(mut o, 510_000_000u64, false) && o.quality is .Settled && !orbit_is_refining(o)
+    assert !orbit_tick_settle(mut o, 900_000_000u64, false)
+    orbit_poke_draft(mut o, 910_000_000u64)
+    assert orbit_is_draft(o) && !orbit_tick_settle_once(mut o, 1_089_999_999u64, false)
+    assert orbit_tick_settle_once(mut o, 1_090_000_000u64, false) && o.quality is .Settled
+    orbit_poke_draft(mut o, 1_100_000_000u64)
+
+    // Reset restores authored pose immediately.
+    assert orbit_reset(mut o, 950_000_000u64)
+    assert !orbit_is_modified(o) && !orbit_is_refining(o)
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 50.0, focus_distance: 4.0 }
+    assert cam.reframe(orbit_view(o)).eye.sub(cam.eye).length() < 0.00001
+}
+
+test "bloodshot.viewer_orbit: per-stage render size keeps aspect, caps the long edge, and picks spp" {
+    let (dw, dh) = orbit_render_px(OrbitState { quality: .Draft }, 2560u32, 1410u32)
+    assert dw == 960u32 && dh == 528u32
+    assert ORBIT_DRAFT_EDGE_MIN >= 640u32
+    let (pw, ph) = orbit_render_px(OrbitState { quality: .Preview }, 2560u32, 1410u32)
+    assert pw == 1440u32 && ph == 794u32
+    let (sw, sh) = orbit_render_px(OrbitState { quality: .Settled }, 2560u32, 1410u32)
+    assert sw == 1920u32 && sh == 1058u32
+    let (rw, rh) = orbit_render_px(OrbitState { quality: .Refining, refine_max_edge: 1152u32 }, 2560u32, 1410u32)
+    assert rw == 1152u32 && rh == 634u32
+    // A stage already under the cap renders at its own (even) size; portrait caps the height.
+    let (nw, nh) = orbit_render_px(OrbitState { quality: .Draft }, 501u32, 401u32)
+    assert nw == 500u32 && nh == 400u32
+    let (tw, th) = orbit_render_px(OrbitState { quality: .Draft }, 900u32, 1600u32)
+    assert th == 960u32 && tw == 540u32
+    let (mw, _) = orbit_render_px(OrbitState { quality: .Draft, draft_max_edge: 960u32 }, 2560u32, 1410u32)
+    assert mw == 960u32
+    assert orbit_render_spp(.Draft, 0u32) == 1u32 && orbit_render_spp(.Preview, 0u32) == 4u32
+    assert orbit_render_spp(.Settled, 0u32) == 32u32 && orbit_render_spp(.Settled, 1024u32) == 32u32
+    assert orbit_render_spp(.Settled, 16u32) == 0u32 && orbit_render_spp(.Preview, 2u32) == 0u32
+    assert orbit_quality_name(.Refining) == "refining"
+}
+
+test "bloodshot.viewer_orbit: ground guard keeps the eye above y = 0 for a raised hero camera" {
+    let cam = Camera3D { eye: v3(0.0, 1.4, 4.0), target: v3(0.0, 0.5, 0.0), fov_y_deg: 40.0, focus_distance: 4.0 }
+    let q = Trace3D { spp: 8u32 }
+    for e in [0.0f32, -10.0f32, 12.0f32] {
+        let s = Scene3D {}
+        s.capture_view = CameraView3D { elevation: e }
+        s.begin(cam, q)
+        let .Some(m) = scene3d_floor_min_elev(s, e) else { assert false; return }
+        let at = Scene3D {}
+        at.capture_view = CameraView3D { elevation: m }
+        at.begin(cam, q)
+        assert std.f32.abs(at.params[1] - ORBIT_FLOOR_EYE_Y) < 0.002
+        assert m < 0.0 && m > -40.0
+    }
+    // A camera that already starts below the ground (or a sunken target) is left unguarded.
+    let low = Scene3D {}
+    low.begin(Camera3D { eye: v3(0.0, -1.0, 4.0), target: v3(0.0, 0.5, 0.0), fov_y_deg: 40.0, focus_distance: 4.0 }, q)
+    assert scene3d_floor_min_elev(low, 0.0).is_none()
+    let sunk = Scene3D {}
+    sunk.begin(Camera3D { eye: v3(0.0, 1.0, 4.0), target: v3(0.0, -2.0, 0.0), fov_y_deg: 40.0, focus_distance: 4.0 }, q)
+    assert scene3d_floor_min_elev(sunk, 0.0).is_none()
+}
+
+test "bloodshot.viewer_orbit: draft clamp enforces spp 1, five bounces, adaptive/lens/temporal off" {
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 50.0, focus_distance: 0.5, lens_radius: 0.02 }
+    let q = Trace3D {
+        spp: 64u32
+        bounces: 8u32
+        denoise_passes: 4u32
+        edge_spp: 16u32
+        opaque_spp: 32u32
+        min_spp: 8u32
+        adaptive_error: 0.02
+        temporal: .Some(Temporal3D { frame: 3, history: 6u32, spatial_passes: 3u32, edge_spp: 12u32 })
+    }
+    let o = orbit_new()
+    for _ in 0..30 { let _ = orbit_zoom_step(mut o, true, 10u64) }
+    s.capture_view = orbit_view(o)
+    s.begin(cam, q)
+    assert s.params[VO_CAM_FOCUS] <= 0.0
+    assert std.f32.abs(scene3d_boom_radius(s) - 0.75) < 0.001
+    assert s.params[VO_CAM_LENS] > 0.0 && s.params[VO_CAM_BOUNCES] == 8.0
+
+    orbit_apply_scene3d(o, mut s)
+    assert s.params[VO_CAM_FOCUS] >= ORBIT_MIN_FOCUS && s.params[CAM_CLOSE_FOCUS] >= ORBIT_MIN_FOCUS
+    assert s.params[VO_CAM_SPP] == 1.0 && s.params[VO_CAM_BOUNCES] == 5.0
+    assert s.params[VO_CAM_ADAPTIVE_ERROR] == 0.0
+    assert s.params[VO_CAM_LENS] == 0.0 && s.params[CAM_CLOSE_LENS_RADIUS] == 0.0
+    assert s.params[CAM_DENOISE_PASSES] == ORBIT_DRAFT_FILTER
+    assert s.params[CAM_IN_EDGE_SPP] == 1.0 && s.params[CAM_EDGE_SPP] == 1.0
+    assert s.params[VO_CAM_OPAQUE_SPP] == 1.0 && s.params[VO_CAM_MIN_SPP] == 1.0
+    assert s.temporal is .None && s.params[VO_CAM_HIST_COUNT] == 0.0
+
+    // Preview and Refining keep authored spp/bounces/adaptive/lens/denoise/temporal while clamping focus.
+    assert orbit_tick_settle(mut o, 200_000_000u64, false) && o.quality is .Preview
+    s.begin(cam, q)
+    orbit_apply_scene3d(o, mut s)
+    assert s.params[VO_CAM_FOCUS] >= ORBIT_MIN_FOCUS && s.params[VO_CAM_SPP] == 64.0 && s.params[VO_CAM_BOUNCES] == 8.0
+    assert std.f32.abs(s.params[VO_CAM_ADAPTIVE_ERROR] - 0.02) < 1.0e-5 && s.params[VO_CAM_LENS] > 0.0
+    assert s.params[CAM_DENOISE_PASSES] == 3.0 && s.temporal is .Some(_)
+    orbit_begin_refine(mut o, 128u32, 210_000_000u64)
+    s.begin(cam, q)
+    orbit_apply_scene3d(o, mut s)
+    assert s.params[VO_CAM_SPP] == 64.0 && s.params[VO_CAM_BOUNCES] == 8.0 && s.params[VO_CAM_LENS] > 0.0
+
+    // Draft preserves bounces = 1 and optional 0-valued overrides (opaque_spp=0, edge_spp=0).
+    let s2 = Scene3D {}
+    s2.begin(cam, Trace3D { spp: 1u32, opaque_spp: 0u32, edge_spp: 0u32, min_spp: 1u32, bounces: 1u32 })
+    let _ = orbit_zoom_step(mut o, false, 250_000_000u64)
+    orbit_apply_scene3d(o, mut s2)
+    assert s2.params[VO_CAM_SPP] == 1.0 && s2.params[VO_CAM_OPAQUE_SPP] == 0.0 && s2.params[CAM_IN_EDGE_SPP] == 0.0
+    assert s2.params[VO_CAM_BOUNCES] == 1.0 && s2.params[VO_CAM_ADAPTIVE_ERROR] == 0.0
+}

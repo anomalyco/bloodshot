@@ -1,0 +1,507 @@
+/// Godot 4 runtime fidelity audits for an exported performance GLB: clock, skeleton, world,
+/// travel and support checks.
+/// Types, parsing, and report JSON formatting live in `godot_check_json.blood`.
+namespace bloodshot
+
+priv fn perf_godot_result(errors: Vec<str>, detail: str) -> PerfGodotCheck {
+    if errors.len() == 0 { return PerfGodotCheck { ok: true, detail: detail.clone() } }
+    let joined = ""
+    for i in 0..errors.len() { if i > 0 { joined.push("; ") }; joined.push(errors[i].clone()) }
+    PerfGodotCheck { ok: false, detail: move joined }
+}
+priv fn perf_godot_clock(fit: std.json.Value, mo: PerfGodotMotion, rt: std.json.Value)
+    -> PerfGodotCheck fails { PerfError } {
+    let n = mo.frames; let fps = mo.fps; let anim = perf_godot_field(rt, "animation")?
+    let errors: Vec<str> = []
+    let fit_frames = perf_godot_opt_num(fit, "frames"); let fit_fps = perf_godot_opt_num(fit, "fps")
+    let clocks_match = match (fit_frames, fit_fps) {
+        (.Some(a), .Some(b)) => a == n.to_f64() && b == fps.to_f64(), _ => false,
+    }
+    if !clocks_match { errors.push("fit.json and motion clocks differ") }
+    let keys_max = perf_godot_opt_num(anim, "keys_max"); let keys_max_text = perf_godot_opt_text(anim, "keys_max")
+    let keys_max_ok = match keys_max { .Some(v) => v == n.to_f64(), .None => false }
+    if !keys_max_ok { errors.push("$keys_max_text keys for $n frames") }
+    let loop_mode = perf_godot_opt_num(anim, "loop_mode")
+    let loops = match loop_mode { .Some(v) => v != 0.0, .None => true }
+    if loops { errors.push("animation loops") }
+    let length = perf_godot_need_num(anim, "length")?
+    if (length - (n - 1u64).to_f64() / fps.to_f64()).abs() > PERF_GODOT_LENGTH { errors.push("animation length is not (frames-1)/fps") }
+    let drift: f64 = 0.0
+    for key in ["seek_time", "advance_time"] {
+        let arr = perf_godot_need_array(rt, key)?
+        if arr.dims.len() != 1 || arr.dims[0] != n { fail PerfError { detail: "clock $key shape mismatch" } }
+        for i in 0..n { drift = std.f64.max(drift, (arr.values[i] - i.to_f64() / fps.to_f64()).abs()) }
+    }
+    if drift > PERF_GODOT_CLOCK { errors.push("playback clock drifts ${perf_godot_fmt_sci(drift)} s") }
+    let seek_arr = perf_godot_need_array(rt, "seek")?; let adv_arr = perf_godot_need_array(rt, "advance")?
+    let delta: f64 = if !perf_godot_dims_eq(seek_arr.dims.view_of(), adv_arr.dims.view_of()) { std.f64.INFINITY }
+    else if seek_arr.dims.len() != 3 { fail PerfError { detail: "seek shape is not 3D" } }
+    else {
+        let rows = seek_arr.dims[0] * seek_arr.dims[1]; let last = seek_arr.dims[2]; let worst: f64 = 0.0
+        for r in 0..rows {
+            let base = r * last; let ss: f64 = 0.0
+            for k in 0..last { let d = seek_arr.values[base + k] - adv_arr.values[base + k]; ss += d * d }
+            worst = std.f64.max(worst, std.f64.sqrt(ss))
+        }
+        worst
+    }
+    if delta > PERF_GODOT_PLAYBACK {
+        errors.push("fixed-step advance diverges ${perf_godot_fmt_sci(delta)} m from seek")
+    }
+    let keys_min_text = perf_godot_opt_text(anim, "keys_min")
+    let detail: str = "$n frames @ $fps fps, ${perf_godot_fmt_fixed(length, 6u64)} s, "
+    detail.push("keys $keys_min_text..$keys_max_text, advance vs seek ${perf_godot_fmt_sci(delta)} m")
+    perf_godot_result(errors, detail)
+}
+priv fn perf_godot_need_value_num(v: std.json.Value) -> f64 fails { PerfError } {
+    match perf_godot_val_f64(v) { .Some(x) => x, .None => fail PerfError { detail: "expected a number" } }
+}
+priv fn perf_godot_bones_parse(rt: std.json.Value) -> Vec<PerfGodotBone> fails { PerfError } {
+    let bones_val = perf_godot_field(rt, "bones")?
+    match bones_val {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len()); let out: Vec<PerfGodotBone> = []
+            for i in 0..n {
+                let name = keys.get(i).clone()
+                match values.get(i) {
+                    std.json.Value.List { items: fields } => {
+                        if fields.len() < 4 { fail PerfError { detail: "bone $name is malformed" } }
+                        let parent: str = ""; let parent_str = false
+                        match fields.get(0) { std.json.Value.Str { value } => { parent = value.clone(); parent_str = true }, _ => () }
+                        let x = perf_godot_need_value_num(fields.get(1))?
+                        let y = perf_godot_need_value_num(fields.get(2))?
+                        let z = perf_godot_need_value_num(fields.get(3))?
+                        out.push(PerfGodotBone { name: move name, parent: move parent, parent_str, x, y, z })
+                    }
+                    _ => fail PerfError { detail: "bone $name is malformed" },
+                }
+            }
+            out
+        }
+        _ => fail PerfError { detail: "bones is not an object" },
+    }
+}
+priv fn perf_godot_bone_index(bones: [PerfGodotBone], name: str) -> Option<u64> {
+    for i in 0..bones.len() { if bones[i].name == name { return .Some(i) } }
+    .None
+}
+priv fn perf_godot_joint_names_ok(obj: std.json.Value, key: str, count: u64) -> bool {
+    match perf_godot_get(obj, key) {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                if items.len() != count { return false }
+                for i in 0..count {
+                    match items.get(i) { std.json.Value.Str { value } => if value != PERF_RIG_NAMES[i] { return false }, _ => return false }
+                }
+                true
+            }
+            _ => false,
+        }
+        .None => false,
+    }
+}
+priv fn perf_godot_pick_none() -> PerfGodotOffsetPick {
+    PerfGodotOffsetPick { has_value: false, ok: false, shape: "", values: [], leg_scale: .None }
+}
+priv fn perf_godot_leg_scale(cand: std.json.Value) -> Option<f64> {
+    match perf_godot_get(cand, "leg_scale") {
+        .Some(v) => match v {
+            std.json.Value.Number { value } => perf_godot_parse_f64(value.text),
+            std.json.Value.Bool { value } => .Some(if value { 1.0 } else { 0.0 }), _ => .None,
+        }
+        .None => .None,
+    }
+}
+priv fn perf_godot_offsets_pick(fit: std.json.Value, candidate: str) -> PerfGodotOffsetPick {
+    let cand = match perf_godot_get(fit, candidate) { .Some(v) => v, .None => return perf_godot_pick_none() }
+    let off = match perf_godot_get(cand, "offsets_m") { .Some(v) => v, .None => return perf_godot_pick_none() }
+    let arr = perf_godot_array_parse(off); let shape = perf_godot_shape_desc(arr.dims.view_of())
+    let shape_ok = arr.numeric && arr.dims.len() == 2 && arr.dims[0] == PERF_GODOT_RUNTIME && arr.dims[1] == 3u64
+    let values: Vec<PerfVec3> = []
+    if shape_ok {
+        for i in 0..PERF_GODOT_RUNTIME {
+            let b = i * 3; values.push(pv3(arr.values[b], arr.values[b + 1], arr.values[b + 2]))
+        }
+    }
+    let leg: Option<f64> = if candidate == "target" { perf_godot_leg_scale(cand) } else { .None }
+    PerfGodotOffsetPick { has_value: true, ok: shape_ok, shape: move shape, values: move values, leg_scale: leg }
+}
+priv fn perf_godot_skeleton(fit: std.json.Value, rt: std.json.Value) -> PerfGodotCheck fails { PerfError } {
+    let bones = perf_godot_bones_parse(rt)?; let errors: Vec<str> = []
+    let tpick = perf_godot_offsets_pick(fit, "target"); let opick = perf_godot_offsets_pick(fit, "observed")
+    let target_leg = tpick.leg_scale
+    let source: str = ""; let rest: Vec<PerfVec3> = []; let problem: Option<str> = .None
+    if tpick.has_value {
+        source = "target"
+        if tpick.ok { for i in 0..tpick.values.len() { rest.push(tpick.values[i]) } }
+        else { problem = .Some("target.offsets_m is ${tpick.shape}") }
+    } else if opick.has_value {
+        source = "observed"
+        if opick.ok { for i in 0..opick.values.len() { rest.push(opick.values[i]) } }
+        else { problem = .Some("observed.offsets_m is ${opick.shape}") }
+    }
+    if problem is .Some(p) { errors.push(move p) }
+    if !perf_godot_joint_names_ok(fit, "joints", PERF_GODOT_FIT) { errors.push("fit.json joint order is not body.NAMES[:18]") }
+    let missing: Vec<str> = []
+    for j in 0..PERF_GODOT_RUNTIME {
+        let name = PERF_RIG_NAMES[j]
+        if perf_godot_bone_index(bones.view_of(), name).is_none() { missing.push(name.clone()) }
+    }
+    if missing.len() > 0 {
+        let msg = "skeleton misses "
+        for i in 0..missing.len() { if i > 0 { msg.push(", ") }; msg.push(missing[i].clone()) }; errors.push(move msg)
+    }
+    let rest_error: f64 = 0.0
+    if rest.len() > 0 && missing.len() == 0 {
+        for j in 0..PERF_GODOT_RUNTIME {
+            let bi = perf_godot_bone_index(bones.view_of(), PERF_RIG_NAMES[j]) ?? 0u64; let b = rest[j]
+            let dx = bones[bi].x - b.x; let dy = bones[bi].y - b.y; let dz = bones[bi].z - b.z
+            rest_error = std.f64.max(rest_error, std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+        }
+        if rest_error > PERF_GODOT_REST {
+            errors.push("rest offsets differ by ${perf_godot_fmt_sci(rest_error)} m from $source")
+        }
+    }
+    let wrong: Vec<str> = []
+    for k in 0..PERF_GODOT_PARENT_ORDER.len() {
+        let j = PERF_GODOT_PARENT_ORDER[k]
+        if perf_godot_bone_index(bones.view_of(), PERF_RIG_NAMES[j]) is .Some(bi) {
+            let pi = PERF_PARENTS[j]; let expected = if pi < 0 { "" } else { PERF_RIG_NAMES[pi.to_u64()] }
+            if !(bones[bi].parent_str && bones[bi].parent == expected) { wrong.push(PERF_RIG_NAMES[j].clone()) }
+        }
+    }
+    if wrong.len() > 0 {
+        let msg = "wrong parents: "
+        for i in 0..wrong.len() { if i > 0 { msg.push(", ") }; msg.push(wrong[i].clone()) }; errors.push(move msg)
+    }
+    let skel = perf_godot_need_array(rt, "skeleton")?
+    if skel.dims.len() != 1 || skel.dims[0] != 12u64 { fail PerfError { detail: "skeleton transform is not 12 numbers" } }
+    let transform: f64 = 0.0
+    for i in 0..3u64 { transform = std.f64.max(transform, skel.values[i].abs()) }
+    let eye: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for i in 0..9u64 { transform = std.f64.max(transform, (skel.values[3 + i] - eye[i]).abs()) }
+    if transform > PERF_GODOT_ROOT_TOL { errors.push("skeleton transform is not identity (${perf_godot_fmt_sci(transform)})") }
+    let leg: Option<f64> = .None
+    let source_is_target = source == "target"
+    if source_is_target && rest.len() > 0 && target_leg is .Some(declared) {
+        let value = (pv3_norm(rest[11]) + pv3_norm(rest[12])) / PERF_BIND_LEG_M
+        leg = .Some(value)
+        if (value - declared).abs() > 1.0e-3 {
+            errors.push("leg scale ${perf_godot_fmt_fixed(value, 4u64)} != ${perf_godot_fmt_fixed(declared, 4u64)}")
+        }
+    }
+    let detail: str = if source.len() > 0 {
+        let d = "${bones.len()} bones, $source rest ${perf_godot_fmt_sci(rest_error)} m"
+        if leg is .Some(v) { d.push(", leg scale ${perf_godot_fmt_fixed(v, 3u64)}") }; d
+    } else {
+        "${bones.len()} bones, no target/observed offsets (rest skipped)"
+    }
+    perf_godot_result(errors, detail)
+}
+priv fn perf_godot_world(mo: PerfGodotMotion, rt: std.json.Value) -> PerfGodotCheck fails { PerfError } {
+    if !perf_godot_joint_names_ok(rt, "joints", PERF_GODOT_RUNTIME) {
+        let errs: Vec<str> = ["runtime joint set/order differs from body.NAMES[:21]"]
+        return perf_godot_result(errs, "")
+    }
+    let n = mo.frames; let seek = perf_godot_need_array(rt, "seek")?
+    let expected: [u64; 3] = [n, PERF_GODOT_RUNTIME, 3u64]
+    if !perf_godot_dims_eq(seek.dims.view_of(), expected) {
+        let errs: Vec<str> = ["runtime samples are ${perf_godot_shape_desc(seek.dims.view_of())}"]
+        return perf_godot_result(errs, "")
+    }
+    let per_joint: Vec<f64> = Vec.with_capacity(PERF_GODOT_RUNTIME)
+    for _ in 0..PERF_GODOT_RUNTIME { per_joint.push(0.0) }
+    let worst_err: f64 = 0.0
+    let box_max: f64 = 0.0
+    let span: f64 = 0.0
+    let native_span: f64 = 0.0
+    let sq_sum: f64 = 0.0
+    for f in 0..n {
+        for j in 0..PERF_GODOT_RUNTIME {
+            let got = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, f, j)
+            let want = perf_godot_pos(mo.p.view_of(), PERF_RIG_JOINTS, f, j)
+            let e = pv3_norm(pv3_sub(got, want))
+            worst_err = std.f64.max(worst_err, e); sq_sum += e * e
+            if e > per_joint[j] { per_joint[j] = e }
+            let base = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, 0, j)
+            span = std.f64.max(span, pv3_norm(pv3_sub(got, base)))
+        }
+        let root = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, f, 18)
+        let bx = perf_godot_pos(mo.p.view_of(), PERF_RIG_JOINTS, f, 21)
+        box_max = std.f64.max(box_max, pv3_norm(pv3_sub(bx, root)))
+        for j in 0..PERF_RIG_JOINTS {
+            let got = perf_godot_pos(mo.p.view_of(), PERF_RIG_JOINTS, f, j)
+            let base = perf_godot_pos(mo.p.view_of(), PERF_RIG_JOINTS, 0, j)
+            native_span = std.f64.max(native_span, pv3_norm(pv3_sub(got, base)))
+        }
+    }
+    let worst_idx: u64 = 0; let best = per_joint[0]
+    for j in 1..PERF_GODOT_RUNTIME { if per_joint[j] > best { best = per_joint[j]; worst_idx = j } }
+    let errors: Vec<str> = []; let overall = std.f64.max(worst_err, box_max)
+    if overall > PERF_GODOT_WORLD { errors.push("world max error ${perf_godot_fmt_sci(overall)} m") }
+    if span <= PERF_GODOT_SPAN && native_span > PERF_GODOT_SPAN {
+        errors.push("pose span ${perf_godot_fmt_sci(span)} m: the animation did not play")
+    }
+    let rms = std.f64.sqrt(sq_sum / (n * PERF_GODOT_RUNTIME).to_f64())
+    let detail: str = "max ${perf_godot_fmt_sci(worst_err)} m, rms ${perf_godot_fmt_sci(rms)} m, "
+    detail.push("worst ${PERF_RIG_NAMES[worst_idx]}, span ${perf_godot_fmt_fixed(span, 2u64)} m")
+    perf_godot_result(errors, detail)
+}
+priv fn perf_godot_travel(mo: PerfGodotMotion, rt: std.json.Value) -> PerfGodotCheck fails { PerfError } {
+    let n = mo.frames; let root = perf_godot_need_array(rt, "root")?
+    let expected: [u64; 2] = [n, 12u64]
+    if !perf_godot_dims_eq(root.dims.view_of(), expected) {
+        let errs: Vec<str> = ["root samples are ${perf_godot_shape_desc(root.dims.view_of())}"]
+        return perf_godot_result(errs, "")
+    }
+    let height: f64 = 0.0
+    let rotation: f64 = 0.0
+    let path: f64 = 0.0
+    let motion_path: f64 = 0.0
+    let max_error: f64 = 0.0
+    let eye: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let min_x = root.values[0]
+    let max_x = root.values[0]
+    let min_z = root.values[2]
+    let max_z = root.values[2]
+    for f in 0..n {
+        let base = f * 12u64
+        let rx = root.values[base]; let ry = root.values[base + 1]; let rz = root.values[base + 2]
+        height = std.f64.max(height, ry.abs())
+        for k in 0..9u64 { rotation = std.f64.max(rotation, (root.values[base + 3 + k] - eye[k]).abs()) }
+        min_x = std.f64.min(min_x, rx); max_x = std.f64.max(max_x, rx)
+        min_z = std.f64.min(min_z, rz); max_z = std.f64.max(max_z, rz)
+        let rv = pv3(rx, ry, rz); let mr = perf_godot_pos(mo.p.view_of(), PERF_RIG_JOINTS, f, 18)
+        max_error = std.f64.max(max_error, pv3_norm(pv3_sub(rv, mr)))
+        if f > 0 {
+            let prev = pv3(root.values[base - 12], root.values[base - 11], root.values[base - 10])
+            path += pv3_norm(pv3_sub(rv, prev))
+            let mprev = perf_godot_pos(mo.p.view_of(), PERF_RIG_JOINTS, f - 1, 18)
+            motion_path += pv3_norm(pv3_sub(mr, mprev))
+        }
+    }
+    let last = (n - 1u64) * 12u64
+    let displacement = pv3_norm(pv3_sub(
+        pv3(root.values[last], root.values[last + 1], root.values[last + 2]),
+        pv3(root.values[0], root.values[1], root.values[2]),
+    ))
+    let errors: Vec<str> = []
+    if height > PERF_GODOT_ROOT_TOL { errors.push("root leaves the floor: max |y| ${perf_godot_fmt_sci(height)} m") }
+    if rotation > PERF_GODOT_ROOT_TOL { errors.push("root rotates ${perf_godot_fmt_sci(rotation)} from identity") }
+    if max_error > PERF_GODOT_WORLD { errors.push("root differs from capture.motion by ${perf_godot_fmt_sci(max_error)} m") }
+    if (path - motion_path).abs() > 1.0e-3 + 1.0e-3 * motion_path {
+        errors.push("root path ${perf_godot_fmt_fixed(path, 4u64)} m != motion ${perf_godot_fmt_fixed(motion_path, 4u64)} m")
+    }
+    let dx_s = perf_godot_fmt_fixed(max_x - min_x, 3u64)
+    let dz_s = perf_godot_fmt_fixed(max_z - min_z, 3u64)
+    let detail: str = "path ${perf_godot_fmt_fixed(path, 3u64)} m, "
+    detail.push("displacement ${perf_godot_fmt_fixed(displacement, 3u64)} m, ")
+    detail.push("x/z $dx_s/$dz_s m, y ${perf_godot_fmt_sci(height)}, rot ${perf_godot_fmt_sci(rotation)}")
+    perf_godot_result(errors, detail)
+}
+priv fn perf_godot_bool_zeros(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(false) }
+    out
+}
+priv fn perf_godot_no_support() -> PerfGodotCheck {
+    let none: Vec<str> = []; perf_godot_result(none, "no support intervals")
+}
+priv fn perf_godot_raw_spans(raw: std.json.Value, side: str) -> Option<Vec<(i64, i64)>> {
+    let side_val = match perf_godot_get_raw(raw, side) { .None => return .Some([]), .Some(v) => v }
+    match side_val {
+        std.json.Value.List { items } => {
+            let out: Vec<(i64, i64)> = []
+            for i in 0..items.len() {
+                match items.get(i) {
+                    std.json.Value.List { items: pair } => {
+                        if pair.len() != 2 { return .None }
+                        match (perf_godot_int_like(pair.get(0)), perf_godot_int_like(pair.get(1))) {
+                            (.Some(a), .Some(b)) => out.push((a, b)),
+                            _ => return .None,
+                        }
+                    }
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+priv fn perf_godot_side_pads(spec: std.json.Value, side: str) -> Vec<PerfGodotPad> fails { PerfError } {
+    let pads_v = match perf_godot_get_raw(spec, "toe_pads") {
+        .None => return [], .Some(std.json.Value.Null) => fail PerfError { detail: "toe_pads is null" }, .Some(v) => v,
+    }
+    if !(pads_v is std.json.Value.Object { .. }) { fail PerfError { detail: "toe_pads is not an object" } }
+    let side_v = match perf_godot_get_raw(pads_v, side) { .None => return [], .Some(v) => v }
+    match side_v {
+        std.json.Value.List { items } => {
+            let out: Vec<PerfGodotPad> = []
+            for i in 0..items.len() {
+                match items.get(i) {
+                    std.json.Value.List { items: pair } => {
+                        if pair.len() != 2 { fail PerfError { detail: "toe pad intervals must be pairs" } }
+                        let a = match perf_godot_int_like(pair.get(0)) {
+                            .Some(x) => x,
+                            .None => fail PerfError { detail: "toe pad interval is not numeric" },
+                        }
+                        let b = match perf_godot_int_like(pair.get(1)) {
+                            .Some(x) => x,
+                            .None => fail PerfError { detail: "toe pad interval is not numeric" },
+                        }
+                        out.push(PerfGodotPad { start: a, stop: b })
+                    }
+                    _ => fail PerfError { detail: "toe pad intervals must be pairs" },
+                }
+            }
+            out
+        }
+        _ => fail PerfError { detail: "toe_pads side is not a list" },
+    }
+}
+@derive(Copy)
+priv struct PerfGodotDriftSpec {
+    stride: u64
+    feet: u64
+    frames: u64
+}
+priv fn perf_godot_side_drift(
+    positions: [f64], spans: [PerfGodotSpan], pads: [PerfGodotPad], mask: [bool], spec: PerfGodotDriftSpec,
+) -> Option<f64> {
+    let stride = spec.stride
+    let n = spec.frames
+    let worst: f64 = 0.0
+    let feet0 = spec.feet
+    let feet1 = spec.feet + 1
+    for s in spans {
+        let base0 = perf_godot_pos(positions, stride, s.start, feet0); let base1 = perf_godot_pos(positions, stride, s.start, feet1)
+        for f in s.start..s.stop {
+            let v0 = perf_godot_pos(positions, stride, f, feet0); let v1 = perf_godot_pos(positions, stride, f, feet1)
+            worst = std.f64.max(worst, pv3_norm(pv3_sub(v0, base0)))
+            worst = std.f64.max(worst, pv3_norm(pv3_sub(v1, base1)))
+        }
+    }
+    for pad in pads {
+        if pad.start < 0 || pad.start >= pad.stop || pad.stop > n.to_i64() { return .None }
+        let lo = pad.start.to_u64(); let hi = pad.stop.to_u64()
+        for f in lo..hi { if mask[f] { return .None } }
+        let base = perf_godot_pos(positions, stride, lo, feet1)
+        for f in lo..hi {
+            let v = perf_godot_pos(positions, stride, f, feet1)
+            worst = std.f64.max(worst, pv3_norm(pv3_sub(v, base)))
+        }
+    }
+    .Some(worst)
+}
+priv fn perf_godot_support(fit: std.json.Value, mo: PerfGodotMotion, rt: std.json.Value)
+    -> PerfGodotCheck fails { PerfError } {
+    let n = mo.frames
+    let spec = match perf_godot_get(fit, "support") { .Some(v) => v, .None => return perf_godot_no_support() }
+    if !(spec is std.json.Value.Object { .. }) { return perf_godot_no_support() }
+    let raw = match perf_godot_get(spec, "intervals") { .Some(v) => v, .None => return perf_godot_no_support() }
+    if !perf_godot_truthy(raw) { return perf_godot_no_support() }
+    if !(raw is std.json.Value.Object { .. }) { fail PerfError { detail: "support.intervals is not an object" } }
+    let left_opt = perf_godot_raw_spans(raw, "left"); let right_opt = perf_godot_raw_spans(raw, "right")
+    if left_opt.is_none() || right_opt.is_none() {
+        let errs: Vec<str> = ["support.intervals must be [start, stop) pairs"]; return perf_godot_result(errs, "")
+    }
+    let left_pairs: Vec<(i64, i64)> = match left_opt { .Some(v) => v, .None => [] }
+    let right_pairs: Vec<(i64, i64)> = match right_opt { .Some(v) => v, .None => [] }
+    let limit = n.to_i64(); let bad = false
+    for p in left_pairs.view_of() { if p.0 < 0 || p.0 >= p.1 || p.1 > limit { bad = true } }
+    for p in right_pairs.view_of() { if p.0 < 0 || p.0 >= p.1 || p.1 > limit { bad = true } }
+    if bad { let errs: Vec<str> = ["support interval out of range"]; return perf_godot_result(errs, "") }
+    let left_spans: Vec<PerfGodotSpan> = []
+    for f in 0..left_pairs.len() { left_spans.push(PerfGodotSpan { start: left_pairs[f].0.to_u64(), stop: left_pairs[f].1.to_u64() }) }
+    let right_spans: Vec<PerfGodotSpan> = []
+    for f in 0..right_pairs.len() { right_spans.push(PerfGodotSpan { start: right_pairs[f].0.to_u64(), stop: right_pairs[f].1.to_u64() }) }
+    let left_mask = perf_godot_bool_zeros(n); let right_mask = perf_godot_bool_zeros(n)
+    for s in left_spans.view_of() { for f in s.start..s.stop { left_mask[f] = true } }
+    for s in right_spans.view_of() { for f in s.start..s.stop { right_mask[f] = true } }
+    let errors: Vec<str> = []; let mismatch: u64 = 0
+    for f in 0..n {
+        let expected: u64 = (if left_mask[f] { 1u64 } else { 0u64 }) + (if right_mask[f] { 2u64 } else { 0u64 })
+        let r = mo.flags[f] % 4i64; let low: u64 = (if r < 0i64 { r + 4i64 } else { r }).to_u64()
+        if low != expected { mismatch += 1 }
+    }
+    if mismatch > 0u64 { errors.push("$mismatch frames disagree with motion flags") }
+    let union: u64 = 0
+    for f in 0..n { if left_mask[f] || right_mask[f] { union += 1u64 } }
+    match perf_godot_get_raw(spec, "supported_frames") {
+        .Some(v) => match v {
+            std.json.Value.Number { value } => match perf_godot_json_int_text(value.text) {
+                .Some(d) => if d != union.to_i64() { errors.push("supported_frames $d != interval union $union") }, .None => (),
+            },
+            std.json.Value.Bool { value } => {
+                let d: i64 = if value { 1i64 } else { 0i64 }
+                if d != union.to_i64() { errors.push("supported_frames $d != interval union $union") }
+            }
+            _ => (),
+        }
+        .None => (),
+    }
+    let seek = perf_godot_need_array(rt, "seek")?
+    let expected_dims: [u64; 3] = [n, PERF_GODOT_RUNTIME, 3u64]
+    if !perf_godot_dims_eq(seek.dims.view_of(), expected_dims) { fail PerfError { detail: "runtime seek shape mismatch" } }
+    let pads_left = perf_godot_side_pads(spec, "left")?; let pads_right = perf_godot_side_pads(spec, "right")?
+    let drift_runtime: f64 = 0.0; let drift_motion: f64 = 0.0
+    for side in 0..2u64 {
+        let feet: u64 = if side == 0u64 { 12u64 } else { 16u64 }
+        let spans = if side == 0u64 { left_spans.view_of() } else { right_spans.view_of() }
+        let pads = if side == 0u64 { pads_left.view_of() } else { pads_right.view_of() }
+        let mask = if side == 0u64 { left_mask.view_of() } else { right_mask.view_of() }
+        let rt_spec = PerfGodotDriftSpec { stride: PERF_GODOT_RUNTIME, feet, frames: n }
+        match perf_godot_side_drift(seek.values.view_of(), spans, pads, mask, rt_spec) {
+            .Some(w) => drift_runtime = std.f64.max(drift_runtime, w),
+            .None => { let errs: Vec<str> = ["invalid or overlapping toe pad interval"]; return perf_godot_result(errs, "") },
+        }
+        let mo_spec = PerfGodotDriftSpec { stride: PERF_RIG_JOINTS, feet, frames: n }
+        match perf_godot_side_drift(mo.p.view_of(), spans, pads, mask, mo_spec) {
+            .Some(w) => drift_motion = std.f64.max(drift_motion, w),
+            .None => { let errs: Vec<str> = ["invalid or overlapping toe pad interval"]; return perf_godot_result(errs, "") },
+        }
+    }
+    if drift_runtime > PERF_GODOT_PLANT { errors.push("planted ankle/toe drifts ${perf_godot_fmt_sci(drift_runtime)} m") }
+    if drift_motion > PERF_GODOT_PLANT { errors.push("capture.motion itself drifts ${perf_godot_fmt_sci(drift_motion)} m") }
+    let low_left: Vec<f64> = Vec.with_capacity(n); let low_right: Vec<f64> = Vec.with_capacity(n)
+    for f in 0..n {
+        let lf = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, f, 12)
+        let lt = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, f, 13)
+        let rf = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, f, 16)
+        let rtoe = perf_godot_pos(seek.values.view_of(), PERF_GODOT_RUNTIME, f, 17)
+        low_left.push(std.f64.min(lf.y, lt.y)); low_right.push(std.f64.min(rf.y, rtoe.y))
+    }
+    let planted: Vec<f64> = []
+    for f in 0..n { if left_mask[f] { planted.push(low_left[f]) }; if right_mask[f] { planted.push(low_right[f]) } }
+    if planted.len() == 0 {
+        return perf_godot_result(errors, "no flat-foot datum; toe drift ${perf_godot_fmt_sci(drift_runtime)} m")
+    }
+    let floor = perf_median(planted.view_of()); let min_left = low_left[0]; let min_right = low_right[0]
+    for f in 0..n { min_left = std.f64.min(min_left, low_left[f]); min_right = std.f64.min(min_right, low_right[f]) }
+    let penetration = std.f64.max(0.0, floor - std.f64.min(min_left, min_right))
+    if penetration > PERF_GODOT_PENETRATION { errors.push("a foot sinks ${perf_godot_fmt_sci(penetration)} m below the support floor") }
+    let plants = left_spans.len() + right_spans.len()
+    let detail: str = "$plants plants / $union planted frames, drift ${perf_godot_fmt_sci(drift_runtime)} m, "
+    detail.push("floor ${perf_godot_fmt_fixed(floor, 4u64)} m, penetration ${perf_godot_fmt_sci(penetration)} m")
+    perf_godot_result(errors, detail)
+}
+priv fn perf_godot_audit(fit: std.json.Value, mo: PerfGodotMotion, rt: std.json.Value)
+    -> PerfGodotAudit fails { PerfError } {
+    for key in ["seek", "advance", "seek_time", "advance_time", "root", "skeleton"] {
+        let arr = perf_godot_array_parse(perf_godot_field(rt, key)?)
+        if !arr.numeric { fail PerfError { detail: "nonfinite Godot samples in $key" } }
+        for i in 0..arr.values.len() {
+            if !std.f64.is_finite(arr.values[i]) { fail PerfError { detail: "nonfinite Godot samples in $key" } }
+        }
+    }
+    let clock = perf_godot_clock(fit, mo, rt)?; let skeleton = perf_godot_skeleton(fit, rt)?
+    let world = perf_godot_world(mo, rt)?; let travel = perf_godot_travel(mo, rt)?
+    let support = perf_godot_support(fit, mo, rt)?
+    let ok = clock.ok && skeleton.ok && world.ok && travel.ok && support.ok
+    let checks = PerfGodotChecks {
+        clock: move clock, skeleton: move skeleton, world: move world,
+        travel: move travel, support: move support,
+    }
+    PerfGodotAudit { ok, checks: move checks }
+}

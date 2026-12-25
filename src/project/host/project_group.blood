@@ -1,0 +1,184 @@
+/// Spatial parents with optional, single-level isolation. The manifest indexes groups in parent-first order;
+/// compile their paths once so a clip can seek independently, even at a shutter subframe.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectGroupSpec {
+    pub id: str
+    pub parent: i32
+    pub curves: Vec<ProjectCurve>
+    pub isolate: bool = false
+    pub blend: str = "normal"
+    pub shutter: bool = true
+}
+
+priv struct ProjectGroup {
+    path: Vec<u32>
+    transform: ProjectTransform
+    isolation: u32
+    blend: bloodshot.gpu.LayerBlend
+    shutter: bool
+}
+
+pub struct ProjectGroups {
+    priv nodes: Vec<ProjectGroup>
+}
+
+priv fn project_group_id(id: str) -> bool {
+    if id.len == 0 || id.len > 128 { return false }
+    for i in 0..id.len {
+        let b = id.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if b != '.' && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// Each path includes the group itself. The depth limit applies per branch, not per project.
+pub fn compile_project_groups(specs: Vec<ProjectGroupSpec>) -> ProjectGroups fails { Error } {
+    let ids: Set<str> = Set.new()
+    let nodes: Vec<ProjectGroup> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        if !project_group_id(spec.id) {
+            fail err(ErrorKind.Timeline, "groups[$i].id: expected 1..128 letters, digits, dots, dashes or underscores")
+        }
+        if !ids.insert(spec.id.clone()) {
+            fail err(ErrorKind.Timeline, "groups[$i].id: duplicate group '${spec.id}'")
+        }
+        let parent = spec.parent
+        if parent < -1 || (parent >= 0 && parent.to_u64() >= i) {
+            fail err(ErrorKind.Timeline, "groups[$i].parent: expected -1 or an earlier group index, got $parent")
+        }
+        let path: Vec<u32> = if parent < 0 { [] } else { nodes[parent.to_u64()].path.clone() }
+        if path.len() >= 64 {
+            fail err(ErrorKind.Timeline, "groups[$i].parent: more than 64 nested groups")
+        }
+        let isolation = if parent < 0 { 0u32 } else { nodes[parent.to_u64()].isolation }
+        if spec.isolate {
+            if isolation != 0u32 { fail err(ErrorKind.Timeline, "groups[$i]: nested isolation is not supported") }
+            isolation = i.to_u32() + 1u32
+        } else if spec.blend != "normal" {
+            fail err(ErrorKind.Timeline, "groups[$i].blend: requires isolate")
+        }
+        let blend = project_blend(spec.blend)?
+        path.push(i.to_u32())
+        let transform = compile_project_transform(spec.curves.clone())?
+        nodes.push(ProjectGroup { path, transform, isolation, blend, shutter: spec.shutter })
+    }
+    ProjectGroups { nodes }
+}
+
+pub fn ProjectGroups.check_parent(groups: ProjectGroups, parent: i32) fails { Error } {
+    if parent < -1 || (parent >= 0 && parent.to_u64() >= groups.nodes.len()) {
+        fail err(ErrorKind.Timeline, "clip parent: expected -1 or a group index, got $parent")
+    }
+}
+
+/// The nearest isolated ancestor, one-based so zero always means the host canvas.
+/// Both the child and the outer chain come from this one validated parent path.
+@budget(max_heap_allocs: 0)
+pub fn ProjectGroups.isolation(groups: ProjectGroups, parent: i32) -> u32 {
+    if parent < 0 { 0u32 } else { groups.nodes[parent.to_u64()].isolation }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ProjectGroups.resolve(groups: ProjectGroups, parent: i32, frame: f64, x: bloodshot.gpu.LayerTransform, outer: bool)
+    -> Option<bloodshot.gpu.LayerTransform> fails { CompError } {
+    if parent < 0 || parent.to_u64() >= groups.nodes.len() || !std.f64.is_finite(frame) { return .None }
+    let node = groups.nodes[parent.to_u64()]
+    let path = node.path.view_of()
+    let first = if outer || node.isolation == 0u32 { 0u64 } else { groups.nodes[node.isolation.to_u64() - 1].path.len() }
+    let world = LayerWorld {}
+    for raw in path[first..path.len] {
+        // Project exposures are centered and at most one frame wide. Midpoint
+        // taps stay strictly inside +/-0.5, including a cut's leading half.
+        let ancestor = groups.nodes[raw.to_u64()]
+        let time = if ancestor.shutter { frame } else { std.f64.floor(frame + 0.5) }
+        let group = ancestor.transform.sample(time)
+        world = world.child(group, LayerId { raw })?
+        // Stop here: multiplying a collapsed basis by a rotation can round it back to rank two.
+        if world.with_area().is_none() { return .None }
+    }
+    if outer {
+        return .Some(x.with_affine(world.xx, world.xy, world.tx, world.yx, world.yy, world.ty).faded(world.opacity).blended(node.blend))
+    }
+    // Identity reparenting is a no-op, including the legacy TRS path's rounding and tiny scales.
+    if world.xx == 1.0 && world.yy == 1.0 && world.xy == 0.0 && world.yx == 0.0 && world.tx == 0.0 && world.ty == 0.0 {
+        return .Some(x)
+    }
+    if x.affine_basis() is .Some(b) {
+        if b.det() == 0.0 { return .None }
+    }
+    let .Some(w) = world.child(x, LayerId { raw: std.u32.MAX })?.with_area() else { return .None }
+    .Some(x.with_affine(w.xx, w.xy, w.tx, w.yx, w.yy, w.ty))
+}
+
+/// Resolve the prefix through the isolated group. Only that group's own opacity
+/// and blend apply; ordinary ancestors on either side remain spatial parents.
+@budget(max_heap_allocs: 0)
+pub fn ProjectGroups.outer_pose(groups: ProjectGroups, isolation: u32, frame: f64) -> bloodshot.gpu.LayerTransform {
+    let x = bloodshot.gpu.LayerTransform {}
+    let pose = groups.resolve((isolation - 1u32).to_i32(), frame, x, true) ?? .None
+    pose ?? x.faded(0.0)
+}
+
+/// The caller already sampled x in clip-local time. Only the parents use project time.
+/// A singular or overflowing chain draws nothing; group opacity never reaches the child.
+@budget(max_heap_allocs: 0)
+pub fn ProjectGroups.pose(groups: ProjectGroups, parent: i32, absolute_frame: f64, x: bloodshot.gpu.LayerTransform)
+    -> bloodshot.gpu.LayerTransform {
+    if parent == -1 { return x }
+    let pose = groups.resolve(parent, absolute_frame, x, false) ?? .None
+    let .Some(resolved) = pose else { return x.with_affine(0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    resolved
+}
+
+test "project groups: fractional project seeks keep child style and compose in parent order without allocations" {
+    let groups = compile_project_groups([
+        ProjectGroupSpec { id: "stretch", parent: -1, curves: [
+            ProjectCurve { name: "anchor_x", keys: [ProjectTransformKey { at: 0, value: 960.0, ease: "linear" }] }
+            ProjectCurve { name: "scale_x", keys: [ProjectTransformKey { at: 0, value: -1.75, ease: "linear" }] }
+        ] }
+        ProjectGroupSpec { id: "title", parent: 0, curves: [
+            ProjectCurve { name: "tx", keys: [
+                ProjectTransformKey { at: 80, value: 10.0, ease: "linear" }
+                ProjectTransformKey { at: 100, value: 30.0, ease: "linear" }
+            ] }
+            ProjectCurve { name: "opacity", keys: [ProjectTransformKey { at: 0, value: 0.0, ease: "linear" }] }
+        ] }
+    ])?
+    let x = bloodshot.gpu.LayerTransform.about(1010.0, 540.0).rotated(16.0).faded(0.375).blended(.Screen).blurred(3.0)
+    let (u, v) = x.map_point(1006.0, 404.0)
+    let before = std.perf.heap_allocs()
+    let untouched = groups.pose(-1, std.f64.NAN, x)
+    assert untouched.basis.is_none()
+    let got = untouched.gpu_params(2.0, 2160.0)
+    let want = x.gpu_params(2.0, 2160.0)
+    for i in 0..16 { assert got[i] == want[i] }
+    for i in 0..128 {
+        let t = 80.0 + ((i * 17) % 40).to_f64() * 0.5
+        let pose = groups.pose(1, t, x)
+        let (px, py) = pose.map_point(1006.0, 404.0)
+        assert (px - (960.0 - 1.75 * (u + (t - 70.0).to_f32() - 960.0))).abs() < 0.001
+        assert (py - v).abs() < 0.001 && pose.opacity == x.opacity && pose.blend == x.blend && pose.blur_px == x.blur_px
+    }
+    assert !groups.pose(1, std.f64.NAN, x).visible() && !groups.pose(2, 90.0, x).visible()
+    assert std.perf.heap_allocs() == before
+}
+
+test "project groups: reject forward references and the 65th ancestor before draw" {
+    let specs: Vec<ProjectGroupSpec> = []
+    for i in 0..64 {
+        specs.push(ProjectGroupSpec { id: "group$i", parent: i.to_i32() - 1, curves: [] })
+    }
+    let groups = compile_project_groups(specs)?
+    groups.check_parent(-1)?
+    groups.check_parent(63)?
+    assert groups.pose(63, 0.0, bloodshot.gpu.LayerTransform {}).is_identity()
+    assert try { groups.check_parent(64)?; false } catch { Error { kind, .. } => kind == ErrorKind.Timeline }
+    specs.push(ProjectGroupSpec { id: "deep", parent: 63, curves: [] })
+    assert try { let _ = compile_project_groups(specs)?; false } catch { Error { detail, .. } => detail.contains("64 nested") }
+    specs[0].parent = 1
+    assert try { let _ = compile_project_groups(specs)?; false } catch { Error { detail, .. } => detail.contains("groups[0].parent") }
+}

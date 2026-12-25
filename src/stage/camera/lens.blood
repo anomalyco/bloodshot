@@ -1,0 +1,666 @@
+/// `MacroLens`: a native Metal post-pass that films the rendered frame as a physical display.
+///
+/// The frame is a plane tilted in 3D (`pitch`, `yaw`, `roll`) in front of a pinhole camera with
+/// focal length `focal_len` (in frame heights). Every output pixel casts an exact ray at that
+/// plane; the hit picks the source texel and its depth off the focal plane sets an optical circle
+/// of confusion. A 64-tap golden-angle disc gather in linear light (`src/mac/lens_mac.m`) melts
+/// everything off the focal plane into smooth bokeh while the focal plane stays razor sharp.
+///
+/// Overlay items (`ui.engine.QUAD_OVERLAY` quads, images and triangles, overlay text runs, icons and
+/// strokes) are the HUD: the runner renders them separately on a transparent clear and the lens
+/// composites them upright and sharp on top, so a floating capsule hovers in front of the tilted,
+/// defocused display. `LensPose.project` maps a frame point to where the lens shows it, so a HUD
+/// element (a pen tip) can sit exactly on lensed content.
+///
+/// The lens's own `zoom` resamples pixels; for crisp text, magnify with a vector `CameraRig` and
+/// keep the lens near `1.0`.
+namespace bloodshot
+
+/// One MacroLens pose: display-plane orientation, focus, depth of field and glass finish.
+@derive(Copy)
+pub struct LensPose {
+    /// 3D vertical pitch of the display plane in degrees (e.g. -14.0 tilts top away).
+    pub pitch_deg: f32 = 0.0
+    /// 3D horizontal yaw in degrees (e.g. +14.0 turns right edge closer / left edge away).
+    pub yaw_deg: f32 = 0.0
+    /// 2D/3D camera roll in degrees (e.g. -7.0 for cinematic macro cant).
+    pub roll_deg: f32 = 0.0
+    /// Optical magnification (>= 1.0 zooms closer into the focal pivot).
+    pub zoom: f32 = 1.0
+    /// Focal target in normalized canvas UV (0..1, 0..1): stays tack-sharp at `screen_u/v`.
+    pub focus_u: f32 = 0.5
+    pub focus_v: f32 = 0.5
+    /// Where the focal target lands on output screen UV (e.g. 0.72, 0.74 for a lower-right hero).
+    pub screen_u: f32 = 0.5
+    pub screen_v: f32 = 0.5
+    /// Perspective strength (1.6 = dramatic 50mm macro, 2.4 = telephoto 85mm macro).
+    pub focal_len: f32 = 1.9
+    /// Maximum optical disc bokeh blur radius in output pixels at 1080p (e.g. 24.0..34.0).
+    pub bokeh_px: f32 = 0.0
+    /// Depth tolerance around the focal plane that stays tack-sharp (e.g. 0.06..0.10).
+    pub focus_band: f32 = 0.07
+    /// Distance-to-CoC slope: how fast blur ramps off the focal plane (e.g. 2.2..3.2).
+    pub dof_slope: f32 = 2.6
+    /// Optical lens vignette (0.0..1.0).
+    pub vignette: f32 = 0.0
+    /// Glass-display diagonal specular sheen (0.0..0.15).
+    pub sheen: f32 = 0.0
+}
+
+/// The neutral lens: flat, unmagnified, in focus everywhere (`is_active` is false).
+@budget(max_heap_allocs: 0)
+pub fn LensPose.identity() -> LensPose { LensPose {} }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lens_finite(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lens_at_least(v: f32, fallback: f32, lo: f32) -> f32 {
+    let x = lens_finite(v, fallback)
+    if x < lo { lo } else { x }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lens_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && (a - b).abs() <= eps
+}
+
+/// Replaces non-finite fields with `LensPose` defaults and clamps domains to match `lens_fill_gpu`
+/// (retaining the unscaled 1080p `bokeh_px >= 0.0` before per-height capping in `lens_bokeh_at`).
+@budget(max_heap_allocs: 0)
+pub fn LensPose.resolved(p: LensPose) -> LensPose {
+    let d = LensPose {}
+    LensPose {
+        pitch_deg: lens_finite(p.pitch_deg, d.pitch_deg)
+        yaw_deg: lens_finite(p.yaw_deg, d.yaw_deg)
+        roll_deg: lens_finite(p.roll_deg, d.roll_deg)
+        zoom: lens_at_least(p.zoom, d.zoom, 0.05)
+        focus_u: lens_finite(p.focus_u, d.focus_u)
+        focus_v: lens_finite(p.focus_v, d.focus_v)
+        screen_u: lens_finite(p.screen_u, d.screen_u)
+        screen_v: lens_finite(p.screen_v, d.screen_v)
+        focal_len: lens_at_least(p.focal_len, d.focal_len, 0.2)
+        bokeh_px: lens_at_least(p.bokeh_px, d.bokeh_px, 0.0)
+        focus_band: lens_at_least(p.focus_band, d.focus_band, 0.0)
+        dof_slope: lens_at_least(p.dof_slope, d.dof_slope, 0.0)
+        vignette: ui.clamp01(lens_finite(p.vignette, d.vignette))
+        sheen: ui.clamp01(lens_finite(p.sheen, d.sheen))
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lens_bokeh_at(bokeh_px: f32, height_px: f32) -> f32 {
+    if !std.f32.is_finite(height_px) || height_px <= 0.0 { return 0.0 }
+    let scaled = bokeh_px * height_px / 1080.0
+    if scaled > 96.0 { 96.0 } else if scaled > 0.0 { scaled } else { 0.0 }
+}
+
+/// True when the lens changes any pixel (tilt, roll, zoom, refocus, bokeh, vignette or sheen),
+/// or when any of those pose fields is non-finite (never treated as neutral).
+@budget(max_heap_allocs: 0)
+pub fn LensPose.is_active(p: LensPose) -> bool {
+    let e: f32 = 0.0005
+    !(lens_near(p.pitch_deg, 0.0, e)
+        && lens_near(p.yaw_deg, 0.0, e)
+        && lens_near(p.roll_deg, 0.0, e)
+        && lens_near(p.zoom, 1.0, e)
+        && std.f32.is_finite(p.bokeh_px) && p.bokeh_px <= 0.01
+        && std.f32.is_finite(p.vignette) && p.vignette <= e
+        && std.f32.is_finite(p.sheen) && p.sheen <= e
+        && lens_near(p.focus_u, p.screen_u, 0.00001)
+        && lens_near(p.focus_v, p.screen_v, 0.00001))
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lmix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+/// Field-wise interpolation from `a` (`u = 0`) to `b` (`u = 1`); `u` is clamped to `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn LensPose.lerp(a: LensPose, b: LensPose, u: f32) -> LensPose {
+    let k = ui.clamp01(u)
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    LensPose {
+        pitch_deg: lmix(a.pitch_deg, b.pitch_deg, k)
+        yaw_deg: lmix(a.yaw_deg, b.yaw_deg, k)
+        roll_deg: lmix(a.roll_deg, b.roll_deg, k)
+        zoom: lmix(a.zoom, b.zoom, k)
+        focus_u: lmix(a.focus_u, b.focus_u, k)
+        focus_v: lmix(a.focus_v, b.focus_v, k)
+        screen_u: lmix(a.screen_u, b.screen_u, k)
+        screen_v: lmix(a.screen_v, b.screen_v, k)
+        focal_len: lmix(a.focal_len, b.focal_len, k)
+        bokeh_px: lmix(a.bokeh_px, b.bokeh_px, k)
+        focus_band: lmix(a.focus_band, b.focus_band, k)
+        dof_slope: lmix(a.dof_slope, b.dof_slope, k)
+        vignette: lmix(a.vignette, b.vignette, k)
+        sheen: lmix(a.sheen, b.sheen, k)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn basis_resolved(r: LensPose) -> [f32; 9] {
+    let d2r: f32 = 0.017453292
+    let cx = std.f32.cos(r.pitch_deg * d2r)
+    let sx = std.f32.sin(r.pitch_deg * d2r)
+    let cy = std.f32.cos(r.yaw_deg * d2r)
+    let sy = std.f32.sin(r.yaw_deg * d2r)
+    let cz = std.f32.cos(r.roll_deg * d2r)
+    let sz = std.f32.sin(r.roll_deg * d2r)
+    [
+        cz * cy, sz * cy, 0.0 - sy,
+        cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx,
+        cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx,
+    ]
+}
+
+/// The display plane's camera-space basis `[U; V; N]` (columns of `Rz(roll) Ry(yaw) Rx(pitch)`),
+/// matching `lens_fill_gpu` in `src/mac/lens_mac.m`.
+@budget(max_heap_allocs: 0)
+pub fn LensPose.basis(p: LensPose) -> [f32; 9] { basis_resolved(p.resolved()) }
+
+/// Where the lens shows canvas point `(u, v)` (normalized UV) on screen, as normalized UV, for a
+/// frame of aspect `aspect` (w / h). Points behind the camera land far off screen.
+@budget(max_heap_allocs: 0)
+pub fn LensPose.project(p: LensPose, u: f32, v: f32, aspect: f32) -> (f32, f32) {
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) || !std.f32.is_finite(aspect) || aspect <= 0.0 {
+        return (-10.0, -10.0)
+    }
+    let r = p.resolved()
+    let m = basis_resolved(r)
+    let f = r.focal_len
+    let a = (u - r.focus_u) * aspect * r.zoom
+    let b = (v - r.focus_v) * r.zoom
+    let x = a * m[0] + b * m[3]
+    let y = a * m[1] + b * m[4]
+    let zz = f + a * m[2] + b * m[5]
+    if !std.f32.is_finite(zz) || !(zz > 0.01) { return (-10.0, -10.0) }
+    let su = r.screen_u + (x * f / zz) / aspect
+    let sv = r.screen_v + y * f / zz
+    if !std.f32.is_finite(su) || !std.f32.is_finite(sv) { return (-10.0, -10.0) }
+    (su, sv)
+}
+
+/// Ray-plane hit at `zoom == 1.0` for a resolved pose `r` as `(du, dv, rz)` relative to
+/// `(r.focus_u, r.focus_v)`, or `.None` when the ray crosses the horizon (`dn <= 0.00001`).
+@budget(max_heap_allocs: 0)
+priv fn unproject_unit(r: LensPose, m: [f32; 9], su: f32, sv: f32, aspect: f32) -> Option<(f32, f32, f32)> {
+    let f = r.focal_len
+    let dx = (su - r.screen_u) * aspect
+    let dy = sv - r.screen_v
+    let dn = dx * m[6] + dy * m[7] + f * m[8]
+    if !std.f32.is_finite(dn) || !(dn > 0.00001) { return .None }
+    let t = f * m[8] / dn
+    let rx = dx * t
+    let ry = dy * t
+    let rz = f * t - f
+    let a = rx * m[0] + ry * m[1] + rz * m[2]
+    let b = rx * m[3] + ry * m[4] + rz * m[5]
+    let du = a / aspect
+    if !std.f32.is_finite(du) || !std.f32.is_finite(b) || !std.f32.is_finite(rz) { return .None }
+    .Some((du, b, rz))
+}
+
+/// The canvas UV the lens samples for screen UV `(su, sv)`, and that ray's depth off the focal
+/// plane (positive = farther). Mirrors `lens_warp_coc` in `src/mac/lens_mac.m`.
+@budget(max_heap_allocs: 0)
+pub fn LensPose.unproject(p: LensPose, su: f32, sv: f32, aspect: f32) -> (f32, f32, f32) {
+    if !std.f32.is_finite(su) || !std.f32.is_finite(sv) || !std.f32.is_finite(aspect) || aspect <= 0.0 {
+        return (-10.0, -10.0, 1000.0)
+    }
+    let r = p.resolved()
+    let m = basis_resolved(r)
+    match unproject_unit(r, m, su, sv, aspect) {
+        .Some((du, dv, rz)) => {
+            let u = r.focus_u + du / r.zoom
+            let v = r.focus_v + dv / r.zoom
+            if std.f32.is_finite(u) && std.f32.is_finite(v) { (u, v, rz) } else { (-10.0, -10.0, 1000.0) }
+        }
+        .None => (-10.0, -10.0, 1000.0)
+    }
+}
+
+/// `p` with its zoom raised just enough that all four output corners sample inside the canvas
+/// (`[0, 1]` UV), for a frame of aspect `aspect`: a tilted display then fills the frame edge to
+/// edge instead of showing the canvas's own rectangular edge. Unprojection scales every offset from
+/// the focus by `1 / zoom`, so for resolved `focus_u`/`focus_v` strictly in `(0.001, 0.999)` and
+/// finite `zoom`, the bound is exact and a pose that already covers is returned as is (the flat
+/// identity covers at `1.0`). When an outward offset faces a degenerate or negative margin (focus
+/// `<= 0.001` with offset `< 0`, or `>= 0.999` with offset `> 0`), `cover_need` returns a fixed
+/// `1000.0` fallback (not a cap), which can overshoot an already-covering pose or undershoot and
+/// leave a corner uncovered (e.g. `yaw_deg = 64.0`, `focus_u = 0.0005`). Rays past the horizon
+/// (`dn <= 0.00001`) cannot be covered by `zoom` alone and are skipped; `u <= -9.0` hits stay in.
+@budget(max_heap_allocs: 0)
+pub fn LensPose.cover(p: LensPose, aspect: f32) -> LensPose {
+    let r = p.resolved()
+    let z = r.zoom
+    if !std.f32.is_finite(aspect) || aspect <= 0.0 {
+        return if std.f32.is_finite(p.zoom) { p } else { LensPose { zoom: z, ..p } }
+    }
+    let m = basis_resolved(r)
+    let need = z
+    for c in 0..4 {
+        let su: f32 = if c % 2 == 0 { 0.0 } else { 1.0 }
+        let sv: f32 = if c < 2 { 0.0 } else { 1.0 }
+        if unproject_unit(r, m, su, sv, aspect) is .Some((du, dv, _)) {
+            need = std.num.max<f32>(need, cover_need(du, r.focus_u))
+            need = std.num.max<f32>(need, cover_need(dv, r.focus_v))
+        }
+    }
+    let out_z = if std.f32.is_finite(need) { need } else { z }
+    if std.f32.is_finite(p.zoom) && out_z <= z { p } else { LensPose { zoom: out_z, ..p } }
+}
+
+/// The zoom at which offset `d` (at zoom 1) from focus coordinate `f` lands exactly on `[0, 1]`.
+@budget(max_heap_allocs: 0)
+priv fn cover_need(d: f32, f: f32) -> f32 {
+    if d < 0.0 {
+        if f > 0.001 { (0.0 - d) / f } else { 1000.0 }
+    } else if d > 0.0 {
+        if f < 0.999 { d / (1.0 - f) } else { 1000.0 }
+    } else { 0.0 }
+}
+
+/// Circle-of-confusion radius (output px at `height_px`) for depth `dz` off the focal plane.
+@budget(max_heap_allocs: 0)
+pub fn LensPose.coc_px(p: LensPose, dz: f32, height_px: f32) -> f32 {
+    let r = p.resolved()
+    let k = ui.clamp01((dz.abs() - r.focus_band) * r.dof_slope)
+    k * lens_bokeh_at(r.bokeh_px, height_px)
+}
+
+/// The 16-float parameter block `Host.lens_apply_bgra` reads (resolved to finite `LensPose`
+/// defaults, with bokeh scaled from 1080p to `height_px` and clamped to `0..=96`).
+@budget(max_heap_allocs: 0)
+pub fn LensPose.gpu_params(p: LensPose, height_px: f32, has_hud: bool) -> [f32; 16] {
+    let r = p.resolved()
+    [
+        r.pitch_deg, r.yaw_deg, r.roll_deg, r.zoom,
+        r.focus_u, r.focus_v, r.screen_u, r.screen_v,
+        r.focal_len, lens_bokeh_at(r.bokeh_px, height_px), r.focus_band, r.dof_slope,
+        r.vignette, r.sheen, if has_hud { 1.0 } else { 0.0 }, 0.0,
+    ]
+}
+
+/// Splits `src` into the lensed base layer (`base`) and the upright HUD overlay layer (`hud`),
+/// keeping draw order within each and the shared clip table in both. True when `hud` has items.
+pub fn split_lens_layers(src: ui.engine.FrameBuffers, mut base: ui.engine.FrameBuffers, mut hud: ui.engine.FrameBuffers) -> bool {
+    base.clear()
+    hud.clear()
+    for i in 0..src.quads.len() {
+        let q = src.quads[i]
+        if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { hud.quads.push(q) } else { base.quads.push(q) }
+    }
+    for i in 0..src.tris.len() {
+        let t = src.tris[i]
+        if (std.simd.u32x4.to_array(t.meta)[1] & ui.engine.QUAD_OVERLAY) != 0u32 { hud.tris.push(t) } else { base.tris.push(t) }
+    }
+    for i in 0..src.icons.len() {
+        let ic = src.icons[i]
+        if (ic.kind & ui.engine.ICON_OVERLAY) != 0u8 { hud.icons.push(ic) } else { base.icons.push(ic) }
+    }
+    for i in 0..src.runs.len() {
+        let r = src.runs[i]
+        if (r.align & 128u8) != 0u8 { hud.runs.push(r) } else { base.runs.push(r) }
+    }
+    for i in 0..src.glyphs.len() { base.glyphs.push(src.glyphs[i]) }
+    for i in 0..src.strokes.len() {
+        let s = src.strokes[i]
+        if ui.canvas.stroke_is_overlay(s) { hud.strokes.push(s) } else { base.strokes.push(s) }
+    }
+    for i in 0..src.images.len() {
+        let im = src.images[i]
+        if (im.flags & ui.engine.QUAD_OVERLAY) != 0u32 { hud.images.push(im) } else { base.images.push(im) }
+    }
+    for i in 0..src.clips.len() {
+        base.clips.push(src.clips[i])
+        hud.clips.push(src.clips[i])
+    }
+    // Preserve each layer's bit (bit 0 = base, bit 1 = overlay) when that destination received items.
+    base.glass_layers = if base.quads.len() > 0 { src.glass_layers & 1u8 } else { 0u8 }
+    hud.glass_layers = if hud.quads.len() > 0 { src.glass_layers & 2u8 } else { 0u8 }
+    base.glyph_layers = if base.runs.len() + base.icons.len() + base.glyphs.len() > 0 { src.glyph_layers & 1u8 } else { 0u8 }
+    hud.glyph_layers = if hud.runs.len() + hud.icons.len() > 0 { src.glyph_layers & 2u8 } else { 0u8 }
+    hud.quads.len() + hud.tris.len() + hud.icons.len() + hud.runs.len() + hud.strokes.len() + hud.images.len() > 0
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn lens_macro_pose() -> LensPose {
+    LensPose {
+        pitch_deg: -13.0
+        yaw_deg: 12.0
+        roll_deg: -7.5
+        zoom: 1.1
+        focus_u: 0.7
+        focus_v: 0.7
+        screen_u: 0.7
+        screen_v: 0.7
+        bokeh_px: 26.0
+        focus_band: 0.065
+        dof_slope: 2.8
+        vignette: 0.28
+        sheen: 0.045
+    }
+}
+
+test "bloodshot.lens: identity is inactive, lerp hits both ends, macro pose is active" {
+    let id = LensPose.identity()
+    assert !id.is_active()
+    assert LensPose { focus_u: 0.3, screen_u: 0.3 }.is_active() == false
+    assert LensPose { focus_u: 0.3 }.is_active()
+    let m = lens_macro_pose()
+    assert m.is_active()
+    let a = LensPose.lerp(id, m, 0.0)
+    let b = LensPose.lerp(id, m, 1.0)
+    assert !a.is_active() && b.pitch_deg == m.pitch_deg && b.bokeh_px == m.bokeh_px && b.zoom == m.zoom
+    let h = LensPose.lerp(id, m, 0.5)
+    assert (h.yaw_deg - 6.0).abs() < 0.0001 && (h.bokeh_px - 13.0).abs() < 0.0001
+    assert LensPose.lerp(id, m, 7.0).roll_deg == m.roll_deg
+}
+
+test "bloodshot.lens: projection pins focus, round-trips, and tilts the top-left away" {
+    let p = lens_macro_pose()
+    let asp: f32 = 16.0 / 9.0
+    // The focal target lands exactly on its screen point, on the focal plane.
+    let (fu, fv) = p.project(p.focus_u, p.focus_v, asp)
+    assert (fu - p.screen_u).abs() < 0.00001 && (fv - p.screen_v).abs() < 0.00001
+    let (cu, cv, cdz) = p.unproject(p.screen_u, p.screen_v, asp)
+    assert (cu - p.focus_u).abs() < 0.00001 && (cv - p.focus_v).abs() < 0.00001 && cdz.abs() < 0.00001
+    assert p.coc_px(cdz, 1080.0) == 0.0
+    // project(unproject(s)) == s across the frame.
+    let pts: [f32; 6] = [0.1, 0.25, 0.5, 0.62, 0.8, 0.95]
+    for i in 0..6 {
+        for j in 0..6 {
+            let (u, v, _) = p.unproject(pts[i], pts[j], asp)
+            let (su, sv) = p.project(u, v, asp)
+            assert (su - pts[i]).abs() < 0.0005 && (sv - pts[j]).abs() < 0.0005
+        }
+    }
+    // Negative pitch + positive yaw: the top-left is far behind the focal plane and fully
+    // defocused; the bottom-right swings toward the camera.
+    let (_, _, dz_tl) = p.unproject(0.02, 0.02, asp)
+    let (_, _, dz_br) = p.unproject(0.98, 0.98, asp)
+    assert dz_tl > 0.3 && dz_br < 0.0
+    assert (p.coc_px(dz_tl, 1080.0) - 26.0).abs() < 0.001
+    assert (p.coc_px(dz_tl, 540.0) - 13.0).abs() < 0.001
+    // Parameter block layout matches `src/mac/lens_mac.m`.
+    let gp = p.gpu_params(2160.0, true)
+    assert gp[0] == -13.0 && gp[3] == 1.1 && gp[9] == 52.0 && gp[14] == 1.0 && gp[15] == 0.0
+}
+
+test "bloodshot.lens: split keeps HUD overlay items out of the lensed base layer" {
+    let src = ui.engine.FrameBuffers.new()
+    let none = ui.Rect.zero()
+    let c = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    src.quads.push(ui.engine.quad(ui.Rect.new(0.0, 0.0, 10.0, 10.0), none, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, c, c, 0.0, 0.0, 0.0, 1.0))
+    src.quads.push(ui.engine.quad(
+        ui.Rect.new(2.0, 2.0, 4.0, 4.0), none, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, 0.0, 0.0, c, c, 0.0, 0.0, 0.0,
+        1.0,
+    ))
+    src.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, 4.0, 4.0), none, ui.ImageId { raw: 1u32 }, ui.engine.QUAD_OVERLAY, 1.0))
+    src.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, 4.0, 4.0), none, ui.ImageId { raw: 1u32 }, 0u32, 1.0))
+    let base = ui.engine.FrameBuffers.new()
+    let hud = ui.engine.FrameBuffers.new()
+    assert split_lens_layers(src, mut base, mut hud)
+    assert base.quads.len() == 1 && hud.quads.len() == 1 && (hud.quads[0].flags & ui.engine.QUAD_OVERLAY) != 0u32
+    assert base.images.len() == 1 && hud.images.len() == 1
+    let flat = ui.engine.FrameBuffers.new()
+    flat.quads.push(src.quads[0])
+    assert !split_lens_layers(flat, mut base, mut hud)
+    assert base.quads.len() == 1 && hud.quads.len() == 0
+}
+
+test "bloodshot.lens: split_lens_layers routes runs, icons, strokes, tris, clips, and glyphs" {
+    let none = ui.Rect.zero()
+    let c = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let src = ui.engine.FrameBuffers.new()
+
+    // Runs: bit 7 (128) on align routes to hud; low align bits and draw order stay intact.
+    let r_b0 = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 20.0, 10.0), none, 10u32, 2u32, 14.0, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let r_h0 = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 20.0, 10.0), none, 20u32, 2u32, 14.0, 0u8, 128u8, 255u8, 255u8, 255u8, 255u8)
+    let r_b1 = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 20.0, 10.0), none, 30u32, 2u32, 14.0, 0u8, 2u8, 255u8, 255u8, 255u8, 255u8)
+    let r_h1 = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 20.0, 10.0), none, 40u32, 2u32, 14.0, 0u8, 128u8 | 1u8, 255u8, 255u8, 255u8, 255u8)
+    src.runs.push(r_b0)
+    src.runs.push(r_h0)
+    src.runs.push(r_b1)
+    src.runs.push(r_h1)
+
+    // Icons: ICON_OVERLAY bit routes to hud while preserving draw order.
+    let ic_b0 = ui.engine.icon_symbol(ui.Rect.new(0.0, 0.0, 12.0, 12.0), none, 1u32, 4u32, 12.0, 0u8, false, 255u8, 255u8, 255u8, 255u8)
+    let ic_h0 = ui.engine.icon_symbol(ui.Rect.new(0.0, 0.0, 12.0, 12.0), none, 2u32, 4u32, 12.0, 0u8, true, 255u8, 255u8, 255u8, 255u8)
+    let ic_b1 = ui.engine.icon_symbol(ui.Rect.new(0.0, 0.0, 12.0, 12.0), none, 3u32, 4u32, 12.0, 0u8, false, 255u8, 255u8, 255u8, 255u8)
+    let ic_h1 = ui.engine.icon_symbol(ui.Rect.new(0.0, 0.0, 12.0, 12.0), none, 4u32, 4u32, 12.0, 0u8, true, 255u8, 255u8, 255u8, 255u8)
+    src.icons.push(ic_b0)
+    src.icons.push(ic_h0)
+    src.icons.push(ic_b1)
+    src.icons.push(ic_h1)
+
+    // Strokes: STROKE_OVERLAY bit in caps routes to hud.
+    let st_b0 = ui.engine.stroke_inst(
+        1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 1.0, 2.0, 0.0, 1.0, 1.0, 0.0, 0u32, ui.engine.STROKE_BEZIER, 0u32, c, 1.0,
+        ui.engine.NO_CLIP,
+    )
+    let st_h0 = ui.engine.stroke_inst(
+        4.0, 0.0, 5.0, 0.0, 6.0, 0.0, 1.0, 2.0, 0.0, 1.0, 1.0, 0.0, 0u32, ui.engine.STROKE_BEZIER, ui.canvas.STROKE_OVERLAY,
+        c, 1.0, ui.engine.NO_CLIP,
+    )
+    let st_h1 = ui.engine.stroke_inst(
+        7.0, 0.0, 8.0, 0.0, 9.0, 0.0, 1.0, 2.0, 0.0, 1.0, 1.0, 0.0, 0u32, ui.engine.STROKE_BEZIER,
+        ui.canvas.STROKE_OVERLAY | 1u32, c, 1.0, ui.engine.NO_CLIP,
+    )
+    src.strokes.push(st_b0); src.strokes.push(st_h0); src.strokes.push(st_h1)
+
+    // Triangles: QUAD_OVERLAY bit in meta[1] routes to hud.
+    let tr_b0 = ui.engine.tri_solid(1.0, 0.0, 2.0, 0.0, 1.0, 2.0, c, 1.0, 0u32, 0u32)
+    let tr_h0 = ui.engine.tri_solid(5.0, 0.0, 6.0, 0.0, 5.0, 2.0, c, 1.0, 0u32, ui.engine.QUAD_OVERLAY)
+    let tr_b1 = ui.engine.tri_solid(9.0, 0.0, 10.0, 0.0, 9.0, 2.0, c, 1.0, 1u32, 0u32)
+    src.tris.push(tr_b0); src.tris.push(tr_h0); src.tris.push(tr_b1)
+
+    // Clips are duplicated to both buffers in order; glyphs always route to base.
+    src.clips.push(ui.engine.clip_rect(ui.Rect.new(10.0, 20.0, 30.0, 40.0)))
+    src.clips.push(ui.engine.clip_rect(ui.Rect.new(50.0, 60.0, 70.0, 80.0)))
+    let g0 = ui.engine.glyph(3.0, 4.0, 8.0, 10.0, 0.0, 0.0, 0.5, 0.5, c, 0u32)
+    let g1 = ui.engine.glyph(12.0, 14.0, 8.0, 10.0, 0.5, 0.5, 0.5, 0.5, c, ui.engine.NO_CLIP)
+    src.glyphs.push(g0); src.glyphs.push(g1)
+
+    let base = ui.engine.FrameBuffers.new()
+    let hud = ui.engine.FrameBuffers.new()
+    assert split_lens_layers(src, mut base, mut hud)
+    assert base.runs.len() == 2 && base.runs[0].byte_off == 10u32 && base.runs[1].byte_off == 30u32
+    assert hud.runs.len() == 2 && hud.runs[0].byte_off == 20u32 && hud.runs[1].byte_off == 40u32 && hud.runs[1].align == (128u8 | 1u8)
+    assert base.icons.len() == 2 && base.icons[0].byte_off == 1u32 && base.icons[1].byte_off == 3u32
+    assert hud.icons.len() == 2 && hud.icons[0].byte_off == 2u32 && hud.icons[1].byte_off == 4u32 &&
+        (hud.icons[0].kind & ui.engine.ICON_OVERLAY) != 0u8
+    assert base.strokes.len() == 1 && std.simd.f32x4.to_array(base.strokes[0].ctrl)[0] == 1.0
+    assert hud.strokes.len() == 2 && std.simd.f32x4.to_array(hud.strokes[0].ctrl)[0] == 4.0 &&
+        std.simd.f32x4.to_array(hud.strokes[1].ctrl)[0] == 7.0
+    assert ui.canvas.stroke_is_overlay(hud.strokes[0]) && ui.canvas.stroke_is_overlay(hud.strokes[1])
+    assert base.tris.len() == 2 && std.simd.f32x2.to_array(base.tris[0].a)[0] == 1.0 && std.simd.f32x2.to_array(base.tris[1].a)[0] == 9.0
+    assert hud.tris.len() == 1 && std.simd.f32x2.to_array(hud.tris[0].a)[0] == 5.0 &&
+        (std.simd.u32x4.to_array(hud.tris[0].meta)[1] & ui.engine.QUAD_OVERLAY) != 0u32
+    assert base.glyphs.len() == 2 && hud.glyphs.len() == 0
+    assert std.simd.f32x2.to_array(base.glyphs[0].pos)[0] == 3.0 && std.simd.f32x2.to_array(base.glyphs[1].pos)[0] == 12.0
+    assert base.clips.len() == 2 && hud.clips.len() == 2
+    assert std.simd.f32x4.to_array(base.clips[0].rect)[0] == 10.0 && std.simd.f32x4.to_array(hud.clips[1].rect)[0] == 50.0
+
+    // Glyphs + clips alone return false, clear prior stale hud entries, and still mirror clips.
+    let only_g = ui.engine.FrameBuffers.new()
+    only_g.glyphs.push(g0)
+    only_g.clips.push(ui.engine.clip_rect(ui.Rect.new(1.0, 2.0, 3.0, 4.0)))
+    assert !split_lens_layers(only_g, mut base, mut hud)
+    assert base.glyphs.len() == 1 && hud.glyphs.len() == 0
+    assert base.clips.len() == 1 && hud.clips.len() == 1
+    assert hud.runs.len() == 0 && hud.icons.len() == 0 && hud.strokes.len() == 0 && hud.tris.len() == 0
+
+    // Each overlay primitive channel individually reports has_hud == true.
+    let one_r = ui.engine.FrameBuffers.new(); one_r.runs.push(r_h0)
+    assert split_lens_layers(one_r, mut base, mut hud) && hud.runs.len() == 1 && base.runs.len() == 0
+    let one_i = ui.engine.FrameBuffers.new(); one_i.icons.push(ic_h0)
+    assert split_lens_layers(one_i, mut base, mut hud) && hud.icons.len() == 1 && hud.runs.len() == 0
+    let one_s = ui.engine.FrameBuffers.new(); one_s.strokes.push(st_h0)
+    assert split_lens_layers(one_s, mut base, mut hud) && hud.strokes.len() == 1 && hud.icons.len() == 0
+    let one_t = ui.engine.FrameBuffers.new(); one_t.tris.push(tr_h0)
+    assert split_lens_layers(one_t, mut base, mut hud) && hud.tris.len() == 1 && hud.strokes.len() == 0
+}
+
+test "bloodshot.lens: non-finite pose fields are active and project/unproject match GPU defaults" {
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    let asp: f32 = 16.0 / 9.0
+    let active_bad: [LensPose; 10] = [
+        LensPose { pitch_deg: nan },
+        LensPose { yaw_deg: nan },
+        LensPose { roll_deg: nan },
+        LensPose { zoom: nan },
+        LensPose { bokeh_px: nan },
+        LensPose { bokeh_px: -inf },
+        LensPose { vignette: nan },
+        LensPose { sheen: nan },
+        LensPose { focus_u: nan, screen_u: 0.7 },
+        LensPose { focus_v: inf, screen_v: inf },
+    ]
+    for p in active_bad {
+        assert p.is_active()
+    }
+    // All-non-finite pose packs to exact finite LensPose defaults and finite zero CoC.
+    let all_bad = LensPose {
+        pitch_deg: nan, yaw_deg: inf, roll_deg: -inf, zoom: nan,
+        focus_u: nan, focus_v: inf, screen_u: -inf, screen_v: nan,
+        focal_len: nan, bokeh_px: nan, focus_band: -inf, dof_slope: inf,
+        vignette: inf, sheen: nan,
+    }
+    let gp = all_bad.gpu_params(1080.0, true)
+    let id_gp = LensPose.identity().gpu_params(1080.0, true)
+    for i in 0..16 { assert std.f32.is_finite(gp[i]) && gp[i] == id_gp[i] }
+    assert all_bad.coc_px(0.5, 1080.0) == 0.0
+    assert LensPose { bokeh_px: 20.0 }.coc_px(nan, 1080.0) == 0.0
+    assert LensPose { bokeh_px: 20.0 }.gpu_params(nan, false)[9] == 0.0
+    assert LensPose { bokeh_px: 20.0 }.gpu_params(-10.0, false)[9] == 0.0
+    // Out-of-range finite fields clamp in gpu_params and coc_px to match lens_fill_gpu.
+    let hi_gp = LensPose { bokeh_px: 120.0, vignette: 2.0, sheen: 1.5 }.gpu_params(1080.0, false)
+    assert hi_gp[9] == 96.0 && hi_gp[12] == 1.0 && hi_gp[13] == 1.0
+    // Scale bokeh_px before the 96 px cap (100/140 -> 50/70 at 540p, 96/96 at 1080p).
+    assert LensPose { bokeh_px: 100.0 }.gpu_params(540.0, false)[9] == 50.0 &&
+        LensPose { bokeh_px: 140.0 }.gpu_params(540.0, false)[9] == 70.0
+    assert LensPose { bokeh_px: 100.0 }.gpu_params(1080.0, false)[9] == 96.0 &&
+        LensPose { bokeh_px: 140.0 }.gpu_params(1080.0, false)[9] == 96.0
+    let lo_gp = LensPose {
+        zoom: -2.0, focal_len: -1.0, bokeh_px: -5.0, focus_band: -1.0, dof_slope: -1.0, vignette: -0.5, sheen: -0.5,
+    }.gpu_params(1080.0, false)
+    assert lo_gp[3] == 0.05 && lo_gp[8] == 0.2 && lo_gp[9] == 0.0 && lo_gp[10] == 0.0 && lo_gp[11] == 0.0 &&
+        lo_gp[12] == 0.0 && lo_gp[13] == 0.0
+    assert LensPose { bokeh_px: 120.0, focus_band: -1.0, dof_slope: 2.0 }.coc_px(1.0, 1080.0) == 96.0
+    // Tilted pose checks focal_len fallback (1.9) and sub-minimum clamps (zoom 0.05, focal_len 0.2).
+    let ref_tilt = LensPose { pitch_deg: -18.0, yaw_deg: 14.0, zoom: 1.0, focal_len: 1.9 }
+    let alt_tilt = LensPose { focal_len: 0.8, ..ref_tilt }
+    let bad_tilt = LensPose { zoom: nan, focal_len: inf, ..ref_tilt }
+    let (ru, rv) = ref_tilt.project(0.2, 0.8, asp)
+    let (au, _) = alt_tilt.project(0.2, 0.8, asp)
+    let (tu, tv) = bad_tilt.project(0.2, 0.8, asp)
+    assert (ru - au).abs() > 0.005 && (tu - ru).abs() < 0.0001 && (tv - rv).abs() < 0.0001
+    let (ruu, ruv, ruz) = ref_tilt.unproject(0.2, 0.8, asp)
+    let (tuu, tuv, tuz) = bad_tilt.unproject(0.2, 0.8, asp)
+    assert (tuu - ruu).abs() < 0.0001 && (tuv - ruv).abs() < 0.0001 && (tuz - ruz).abs() < 0.0001
+    let ref_min = LensPose { pitch_deg: -18.0, yaw_deg: 14.0, zoom: 0.05, focal_len: 0.2 }
+    let sub_min = LensPose { zoom: 0.01, focal_len: 0.05, ..ref_min }
+    let (m0u, m0v) = ref_min.project(0.2, 0.8, asp)
+    let (m1u, m1v) = sub_min.project(0.2, 0.8, asp)
+    assert (m1u - m0u).abs() < 0.0001 && (m1v - m0v).abs() < 0.0001
+    let (mu0, mv0, mz0) = ref_min.unproject(0.45, 0.55, asp)
+    let (mu1, mv1, mz1) = sub_min.unproject(0.45, 0.55, asp)
+    assert (mu1 - mu0).abs() < 0.0001 && (mv1 - mv0).abs() < 0.0001 && (mz1 - mz0).abs() < 0.0001
+    let (bu, bv) = LensPose.identity().project(nan, 0.5, asp)
+    assert bu == -10.0 && bv == -10.0
+    let (mu, mv, mz) = LensPose.identity().unproject(0.5, inf, 0.0)
+    assert mu == -10.0 && mv == -10.0 && mz == 1000.0
+    let cov_nan = LensPose { zoom: nan }.cover(asp)
+    assert std.f32.is_finite(cov_nan.zoom) && (cov_nan.zoom - 1.0).abs() < 0.0001
+}
+
+test "bloodshot.lens: cover includes steep valid hits past u <= -9 and stays finite past the horizon" {
+    let asp: f32 = 16.0 / 9.0
+    // yaw = 64 deg hits the plane on all four corners (dn > 0), with left corners at u ~= -27.5 <= -9.
+    let cases: [LensPose; 3] = [
+        LensPose { yaw_deg: 64.0, focal_len: 1.9 },
+        LensPose { pitch_deg: 74.0, yaw_deg: 5.0, focal_len: 1.9 },
+        LensPose { zoom: 0.05, focus_u: 0.1, screen_u: 0.9 },
+    ]
+    for p in cases {
+        let cov = p.cover(asp)
+        assert std.f32.is_finite(cov.zoom) && cov.zoom > 1.0
+        for c in 0..4 {
+            let su: f32 = if c % 2 == 0 { 0.0 } else { 1.0 }
+            let sv: f32 = if c < 2 { 0.0 } else { 1.0 }
+            let (u, v, _) = cov.unproject(su, sv, asp)
+            assert u >= -0.0005 && u <= 1.0005 && v >= -0.0005 && v <= 1.0005
+        }
+    }
+    // Past the horizon (atan(2 * 1.9) ~= 75.26 deg), zoom scales canvas UV without changing ray dn.
+    let past = LensPose { pitch_deg: 80.0, focal_len: 1.9 }.cover(asp)
+    assert std.f32.is_finite(past.zoom) && past.focal_len == 1.9
+    let (mu, mv, mz) = past.unproject(0.0, 1.0, asp)
+    assert mu == -10.0 && mv == -10.0 && mz == 1000.0
+}
+
+test "bloodshot.lens: split_lens_layers masks glass_layers and glyph_layers to each destination" {
+    let none = ui.Rect.zero()
+    let c = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let qb = ui.engine.quad(ui.Rect.new(0.0, 0.0, 10.0, 10.0), none, ui.engine.QUAD_GLASS, 0u32, 0.0, 0.0, c, c, 0.0, 0.0, 0.0, 1.0)
+    let qh = ui.engine.quad(
+        ui.Rect.new(0.0, 0.0, 10.0, 10.0), none, ui.engine.QUAD_GLASS, ui.engine.QUAD_OVERLAY, 0.0, 0.0, c, c, 0.0, 0.0, 0.0,
+        1.0,
+    )
+    let rb = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 20.0, 10.0), none, 0u32, 1u32, 12.0, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let rh = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 20.0, 10.0), none, 0u32, 1u32, 12.0, 0u8, 128u8, 255u8, 255u8, 255u8, 255u8)
+    let base = ui.engine.FrameBuffers.new()
+    let hud = ui.engine.FrameBuffers.new()
+
+    let both = ui.engine.FrameBuffers.new()
+    both.quads.push(qb)
+    both.quads.push(qh)
+    both.runs.push(rb)
+    both.runs.push(rh)
+    both.glass_layers = 3u8; both.glyph_layers = 3u8
+    assert split_lens_layers(both, mut base, mut hud)
+    assert base.glass_layers == 1u8 && hud.glass_layers == 2u8
+    assert base.glyph_layers == 1u8 && hud.glyph_layers == 2u8
+
+    // Overlay-only and base-only masks never leak into the other destination, and stale bits clear.
+    let only_base = ui.engine.FrameBuffers.new()
+    only_base.quads.push(qb); only_base.runs.push(rb)
+    only_base.glass_layers = 3u8; only_base.glyph_layers = 1u8
+    assert !split_lens_layers(only_base, mut base, mut hud)
+    assert base.glass_layers == 1u8 && hud.glass_layers == 0u8
+    assert base.glyph_layers == 1u8 && hud.glyph_layers == 0u8
+
+    let only_hud = ui.engine.FrameBuffers.new()
+    only_hud.quads.push(qh); only_hud.runs.push(rh)
+    only_hud.glass_layers = 2u8; only_hud.glyph_layers = 3u8
+    assert split_lens_layers(only_hud, mut base, mut hud)
+    assert base.glass_layers == 0u8 && hud.glass_layers == 2u8
+    assert base.glyph_layers == 0u8 && hud.glyph_layers == 2u8
+
+    // Distinct glass and glyph masks (base glass + HUD text) stay independent and are not swapped;
+    // a plain HUD quad and base prewarm icon populate both sides while unset source bits stay clear.
+    let qh_plain = ui.engine.quad(
+        ui.Rect.new(0.0, 0.0, 10.0, 10.0), none, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, 0.0, 0.0, c, c, 0.0, 0.0, 0.0,
+        1.0,
+    )
+    let ic_b = ui.engine.icon_prewarm(1u32, 4u32)
+    let mixed = ui.engine.FrameBuffers.new()
+    mixed.quads.push(qb)
+    mixed.quads.push(qh_plain)
+    mixed.icons.push(ic_b)
+    mixed.runs.push(rh)
+    mixed.glass_layers = 1u8; mixed.glyph_layers = 2u8
+    assert split_lens_layers(mixed, mut base, mut hud)
+    assert base.quads.len() == 1 && hud.quads.len() == 1 && base.icons.len() == 1 && hud.runs.len() == 1
+    assert base.glass_layers == 1u8 && base.glyph_layers == 0u8
+    assert hud.glass_layers == 0u8 && hud.glyph_layers == 2u8
+    mixed.glass_layers = 0u8; mixed.glyph_layers = 0u8
+    assert split_lens_layers(mixed, mut base, mut hud)
+    assert base.glass_layers == 0u8 && base.glyph_layers == 0u8 && hud.glass_layers == 0u8 && hud.glyph_layers == 0u8
+}

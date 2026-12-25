@@ -1,0 +1,243 @@
+/// Linear replay and interleaved bit-for-bit A/B timing for real film takes.
+namespace transport
+
+pub fn verify_negative(pixels: [f32], w: u64, h: u64, negative: str) needs { std.sys.Process } fails { Error } {
+    let npix = w * h
+    let expected = npix * 4 * 2
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-v", "error", "-i", negative.clone(), "-pix_fmt", "gbrapf16le", "-f", "rawvideo", "-"]
+    let out = try { std.sys.run_bytes(cmd, expected + 1024)? } catch {
+        e => fail io_err(e),
+    }
+    if !(out.status == (std.sys.Exit.Code { code: 0 })) {
+        fail err("ffmpeg failed decoding $negative (${out.status})")
+    }
+    if out.truncated || out.stdout.len() != expected {
+        fail err("$negative: expected $expected raw f16 bytes, got ${out.stdout.len()}")
+    }
+    let raw = out.stdout.view_of()
+    let plane_map: [u64; 3] = [2, 0, 1] // gbrapf16le -> R=2, G=0, B=1, A=3
+    let mismatches = 0u64
+    let max_delta = 0.0f32
+    for p in 0..npix {
+        let a_bits = u16_le(raw, (3 * npix + p) * 2)
+        check(f16_is_finite(a_bits) && f16_to_f32(a_bits) == 1.0f32, "$negative: alpha != 1")?
+        for ch in 0..3u64 {
+            let ref_bits = u16_le(raw, (plane_map[ch] * npix + p) * 2)
+            check(f16_is_finite(ref_bits), "$negative: non-finite f16 sample")?
+            let got_bits = f32_to_f16_bits(pixels[p * 4 + ch])
+            let d = std.f32.abs(f16_to_f32(got_bits) - f16_to_f32(ref_bits))
+            if d != 0.0f32 {
+                mismatches += 1
+                if d > max_delta { max_delta = d }
+            }
+        }
+    }
+    check(mismatches == 0, "$negative: $mismatches f16 mismatches (max delta $max_delta)")?
+}
+
+pub struct ReplayFrameStat {
+    pub seen: bool
+    pub sha256: str
+    pub mean_rgb: [f64; 3]
+    pub max_rgb: f64
+    pub spp: u64
+    pub bounces: u64
+    pub key: u64
+}
+
+pub fn replay_timer(
+    mut eyes: Vec<Bench>, take: Take, w: u64, h: u64, blocks: u64, stills: Option<str>,
+) -> str needs { Native, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let ne = eyes.len()
+    let nf = take.frames.len()
+    let npix = w * h
+    let spans = Vec.filled<f64>(ne * blocks * nf, 0.0)
+    let cold: Vec<f64> = []
+    let stats: Vec<ReplayFrameStat> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        stats.push(ReplayFrameStat {
+            seen: false, sha256: "", mean_rgb: [0.0, 0.0, 0.0],
+            max_rgb: 0.0, spp: 0, bounces: 0, key: 0,
+        })
+    }
+    let k = -1i64
+    while k < blocks.to_i64() {
+        let odd = py_mod(k, 2) == 1
+        for ei in 0..ne {
+            let idx = if odd { ei } else { ne - 1 - ei }
+            for fi_step in 0..nf {
+                let fi = if odd { fi_step } else { nf - 1 - fi_step }
+                let f = take.frames[fi]
+                let pose = take.poses[fi].view_of()
+                let pixels = bench_read_mesh(mut eyes[idx], take.mesh, take.maps.view_of(), pose, w, h, 0)?
+                let ms = eyes[idx].ms
+                if k < 0 && fi_step == 0 { cold.push(ms) }
+                if k >= 0 { spans[(idx * blocks + k.to_u64()) * nf + fi] = ms }
+                let digest = sha256_f32(pixels.view_of())
+                if !stats[fi].seen {
+                    if stills is .Some(sdir) {
+                        verify_negative(pixels.view_of(), w, h, "$sdir/f$f.exr")?
+                    }
+                    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+                    let mx = pixels[0]
+                    for p in 0..npix {
+                        for ch in 0..3u64 {
+                            let v = pixels[p * 4 + ch]
+                            sum[ch] += v.to_f64()
+                            if v > mx { mx = v }
+                        }
+                    }
+                    stats[fi] = ReplayFrameStat {
+                        seen: true,
+                        sha256: digest,
+                        mean_rgb: [sum[0] / npix.to_f64(), sum[1] / npix.to_f64(), sum[2] / npix.to_f64()],
+                        max_rgb: mx.to_f64(),
+                        spp: pose[12].to_f64().to_u64(),
+                        bounces: pose[13].to_f64().to_u64(),
+                        key: pose[64].to_f64().to_u64(),
+                    }
+                } else {
+                    check(digest == stats[fi].sha256, "replay digest mismatch (frame=$f, k=$k, eye=$idx)")?
+                }
+            }
+        }
+        k += 1
+    }
+
+    let block_means: Vec<Vec<f64>> = Vec.with_capacity(ne)
+    let qs: Vec<[f64; 3]> = Vec.with_capacity(ne)
+    for idx in 0..ne {
+        let bm = Vec.with_capacity<f64>(blocks)
+        for b in 0..blocks {
+            let s = 0.0
+            for fi in 0..nf { s += spans[(idx * blocks + b) * nf + fi] }
+            bm.push(s / nf.to_f64())
+        }
+        qs.push(quartiles(bm.view_of()))
+        block_means.push(move bm)
+    }
+
+    let line = "cold ["
+    for i in 0..cold.len() {
+        if i > 0 { line.push(" ") }
+        line.push(fmt_fixed(cold[i], 2))
+    }
+    line.push("] ms, warm Q1/median/Q3 ms [")
+    for idx in 0..ne {
+        for q in 0..3u64 {
+            if idx > 0 || q > 0 { line.push(" ") }
+            line.push(fmt_fixed(qs[idx][q], 2))
+        }
+    }
+    line.push("]")
+    println(line)?
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    j_field_u64_slice(mut jw, "size", [w, h])
+    j_field_u64_slice(mut jw, "frames", take.frames.view_of())
+    jw.key("data")
+    jw.begin_object()
+    for fi in 0..nf {
+        let st = stats[fi]
+        jw.key("${take.frames[fi]}")
+        jw.begin_object()
+        jw.field_str("sha256", st.sha256)
+        j_field_f64_slice(mut jw, "mean", st.mean_rgb)?
+        j_field_f64(mut jw, "max", st.max_rgb)?
+        jw.field_u64("spp", st.spp)
+        jw.field_u64("bounces", st.bounces)
+        jw.field_u64("key", st.key)
+        jw.end_object()
+    }
+    jw.end_object()
+    j_field_f64_slice(mut jw, "cold", cold.view_of())?
+    if ne > 1 {
+        let ratios = Vec.with_capacity<f64>(blocks)
+        for b in 0..blocks { ratios.push(block_means[1][b] / block_means[0][b]) }
+        let ratio = median(ratios.view_of())
+        j_field_f64(mut jw, "ab", ratio)?
+        println("paired ${fmt_fixed(ratio, 4)}")?
+    }
+    jw.key("ms")
+    jw.begin_array()
+    for idx in 0..ne {
+        jw.begin_array()
+        for b in 0..blocks {
+            jw.begin_array()
+            for fi in 0..nf { j_f64(mut jw, spans[(idx * blocks + b) * nf + fi])? }
+            jw.end_array()
+        }
+        jw.end_array()
+    }
+    jw.end_array()
+    jw.key("quartiles")
+    jw.begin_array()
+    for idx in 0..ne {
+        jw.begin_array()
+        for q in 0..3u64 { j_f64(mut jw, qs[idx][q])? }
+        jw.end_array()
+    }
+    jw.end_array()
+    jw.end_object()
+    finish_pretty(move jw)
+}
+
+pub fn run_replay(args: [str]) needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = []
+    let control: Option<str> = .None
+    let stills: Option<str> = .None
+    let device = false
+    let w = 176i64
+    let h = 100i64
+    let blocks = 9i64
+    let i = 0u64
+    while i < args.len {
+        let tok = args[i]
+        if tok == "-h" || tok == "--help" {
+            fail help_msg("usage: transport replay take out [--control DIR] [--device] [--size W H] [--blocks N] [--stills DIR]\n")
+        } else if tok == "--control" {
+            control = .Some(take_opt_val(args, mut i, tok)?)
+        } else if tok == "--stills" {
+            stills = .Some(take_opt_val(args, mut i, tok)?)
+        } else if tok == "--device" {
+            device = true
+        } else if tok == "--size" {
+            w = parse_i64(take_opt_val(args, mut i, tok)?, tok)?
+            h = parse_i64(take_opt_val(args, mut i, tok)?, tok)?
+        } else if tok == "--blocks" {
+            blocks = parse_i64(take_opt_val(args, mut i, tok)?, tok)?
+        } else if is_flag(tok) {
+            fail usage_err("unrecognized argument: $tok")
+        } else {
+            pos.push(tok.clone())
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_err("usage: transport replay take out [options]") }
+    let take_dir = pos[0].clone()
+    let out_dir = pos[1].clone()
+    if control is .Some(cdir) {
+        if resolve_path(cdir)? == resolve_path(out_dir)? {
+            fail err("keep the control and edit sensors separate")
+        }
+    }
+    if w < 1 || h < 1 || blocks < 1 {
+        fail err("require positive dimensions and block count")
+    }
+    let mode = if device { "wgpu" } else { "cpu" }
+    set_trace_mode(mode)?
+    println("$mode $take_dir")?
+    let root = repo_root()?
+    let eyes: Vec<Bench> = []
+    if control is .Some(cdir) { eyes.push(reuse_sensor(root, cdir)?) }
+    eyes.push(build_sensor(root, out_dir, true)?)
+    defer {
+        let k: u64 = 0
+        while k < eyes.len() { bench_close(mut eyes[k]); k += 1 }
+    }
+    let take = load_take(take_dir)?
+    let text = replay_timer(mut eyes, take, w.to_u64(), h.to_u64(), blocks.to_u64(), stills)?
+    write_text_file("$out_dir/replay-$mode.json", "$text\n")?
+}

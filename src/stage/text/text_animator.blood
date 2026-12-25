@@ -1,0 +1,368 @@
+/// 2D text animators. Shape the paragraph once with `SfText.animator_layout`. At each
+/// sample, pass the current property values and a flat list of selectors to `animate_into`:
+///
+///     let props: [TextAnimator; 2] = [TextAnimator { ty: 20.0 }, TextAnimator { opacity: 0.0 }]
+///     let ranges: [RangeSelector; 2] = [rise, fade]
+///     let count = layout.animate_into(props, ranges, mut glyphs)?
+///
+/// `glyphs[i]` transforms the original cluster `layout.clusters[i]` from its local baseline
+/// into paragraph space. No per-frame shaping, string slicing, allocation or previous sample.
+namespace bloodshot
+
+/// Lengths are in points except `tracking_em` (extra em after this cluster). Scale and
+/// opacity are factors, 1 = unchanged. Positive rotation is clockwise; positive skew leans
+/// the top right. Each animator consumes the next `selector_count` ranges (zero = select all).
+pub struct TextAnimator {
+    pub selector_count: u64 = 1
+    pub tx: f32 = 0.0
+    pub ty: f32 = 0.0
+    pub anchor_x: f32 = 0.0
+    pub anchor_y: f32 = 0.0
+    pub sx: f32 = 1.0
+    pub sy: f32 = 1.0
+    pub rotate_deg: f32 = 0.0
+    pub skew_deg: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub tracking_em: f32 = 0.0
+    pub fill: Option<ui.Color> = .None
+}
+
+/// Row-major affine transform and straight linear colour, including combined opacity.
+/// The input origin (0, 0) is the left edge of the cluster on its baseline.
+@derive(Copy, Eq)
+pub struct GlyphTransform {
+    pub xx: f32 = 1.0
+    pub xy: f32 = 0.0
+    pub tx: f32 = 0.0
+    pub yx: f32 = 0.0
+    pub yy: f32 = 1.0
+    pub ty: f32 = 0.0
+    pub ink: ui.Color = ui.Color.clear()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GlyphTransform.map_point(g: GlyphTransform, x: f32, y: f32) -> (f32, f32) {
+    (g.xx * x + g.xy * y + g.tx, g.yx * x + g.yy * y + g.ty)
+}
+
+/// Reject unreasonable geometry before any output is written. Leave ample headroom for
+/// applying a full stack; even compounded scales saturate well before f32 overflow.
+@budget(max_heap_allocs: 0)
+priv fn animator_valid(a: TextAnimator) -> bool {
+    a.tx.abs() <= 1.0e6 && a.ty.abs() <= 1.0e6 && a.anchor_x.abs() <= 1.0e6 && a.anchor_y.abs() <= 1.0e6
+        && a.sx.abs() <= 1.0e6 && a.sy.abs() <= 1.0e6 && a.rotate_deg.abs() <= 1.0e6
+        && a.tracking_em.abs() <= 1024.0 && std.f32.is_finite(a.skew_deg) && std.f32.is_finite(a.opacity)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn glyph_limit(x: f32) -> f32 {
+    if !(x >= -1.0e12) { -1.0e12 } else if x > 1.0e12 { 1.0e12 } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn glyph_ink(c: ui.Color) -> ui.Color {
+    ui.Color { r: ui.clamp01(c.r), g: ui.clamp01(c.g), b: ui.clamp01(c.b), a: ui.clamp01(c.a) }
+}
+
+/// A fill blends the current RGB, not the original colour. Alpha multiplies so a later fill
+/// cannot undo an earlier fade. Negative weights extrapolate, then clamp to the colour gamut.
+@budget(max_heap_allocs: 0)
+priv fn animated_ink(ink: ui.Color, a: TextAnimator, w: f32) -> ui.Color {
+    let alpha = ink.a * (1.0 + (ui.clamp01(a.opacity) - 1.0) * w)
+    if a.fill is .Some(fill) {
+        let c = glyph_ink(fill)
+        let rgb = if w < 0.0 {
+            ui.Color {
+                r: ui.clamp01(ink.r + (c.r - ink.r) * w),
+                g: ui.clamp01(ink.g + (c.g - ink.g) * w),
+                b: ui.clamp01(ink.b + (c.b - ink.b) * w), a: ink.a,
+            }
+        } else {
+            mix_color(ink, c, w)
+        }
+        return with_alpha(rgb, alpha * (1.0 + (c.a - 1.0) * w))
+    }
+    with_alpha(ink, alpha)
+}
+
+/// Left-compose in the glyph's rest frame. Its default pivot is the baseline midpoint.
+/// The weighted Anchor Point is subtracted before scale, skew and rotation; Position is
+/// added afterwards. Setting Position = Anchor Point moves the pivot without moving it
+/// on screen. Keeping the affine product preserves order even for nonuniform scale.
+@budget(max_heap_allocs: 0)
+priv fn animate_glyph(g: GlyphTransform, a: TextAnimator, w: f32, centre: f32) -> GlyphTransform {
+    let ink = animated_ink(g.ink, a, w)
+    let x = g.tx - w * a.anchor_x
+    let y = g.ty - w * a.anchor_y
+    if a.sx == 1.0 && a.sy == 1.0 && a.rotate_deg == 0.0 && a.skew_deg == 0.0 {
+        return GlyphTransform { tx: glyph_limit(x + w * a.tx), ty: glyph_limit(y + w * a.ty), ink, ..g }
+    }
+    let sx = 1.0 + (a.sx - 1.0) * w
+    let sy = 1.0 + (a.sy - 1.0) * w
+    let rad = a.rotate_deg * w * 0.017453292
+    let c: f32 = if rad == 0.0 { 1.0 } else { std.f32.cos(rad) }
+    let s: f32 = if rad == 0.0 { 0.0 } else { std.f32.sin(rad) }
+    let skew = std.f32.max(-89.0, std.f32.min(89.0, a.skew_deg * w))
+    let k: f32 = if skew == 0.0 { 0.0 } else { 0.0 - std.f32.tan(skew * 0.017453292) }
+    let xx = c * sx
+    let xy = (c * k - s) * sy
+    let yx = s * sx
+    let yy = (s * k + c) * sy
+    GlyphTransform {
+        xx: glyph_limit(xx * g.xx + xy * g.yx),
+        xy: glyph_limit(xx * g.xy + xy * g.yy),
+        tx: glyph_limit(xx * (x - centre) + xy * y + centre + w * a.tx),
+        yx: glyph_limit(yx * g.xx + yy * g.yx),
+        yy: glyph_limit(yx * g.xy + yy * g.yy),
+        ty: glyph_limit(yx * (x - centre) + yy * y + w * a.ty),
+        ink,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn animator_stack_error(stack: [TextAnimator], count: u64) -> Option<TextAnimatorError> {
+    let remaining = count
+    for a in stack {
+        if a.selector_count > remaining { return .Some(TextAnimatorError.SelectorCount) }
+        if !animator_valid(a) { return .Some(TextAnimatorError.InvalidProperty) }
+        remaining -= a.selector_count
+    }
+    if remaining != 0 { return .Some(TextAnimatorError.SelectorCount) }
+    .None
+}
+
+/// Stream the same poses to caller storage or directly to Stage. Tracking is the only
+/// dependency between clusters. Start it again at zero for every line and every sample.
+@budget(max_heap_allocs: 0)
+priv fn animator_pose(
+    l: TextAnimatorLayout, i: u64, stack: [TextAnimator], selectors: [RangeSelector], mut tracking: f32,
+) -> GlyphTransform {
+    let c = l.clusters[i]
+    if i > 0 && l.clusters[i - 1].line != c.line { tracking = 0.0 }
+    let pose = GlyphTransform { ink: glyph_ink(l.style.ink) }
+    let gap: f32 = 0.0
+    let from: u64 = 0
+    for a in stack {
+        let end = from + a.selector_count
+        let w = l.weight(i, selectors[from..end])
+        if w != 0.0 {
+            pose = animate_glyph(pose, a, w, c.advance * 0.5)
+            gap += a.tracking_em * w
+        }
+        from = end
+    }
+    pose.tx = glyph_limit(c.x + tracking + pose.tx)
+    pose.ty = glyph_limit(c.y + pose.ty)
+    let extra = gap * l.style.size_pt
+    tracking = glyph_limit(tracking + if c.rtl { 0.0 - extra } else { extra })
+    pose
+}
+
+/// Write exactly `clusters.len()` poses, leaving the tail untouched. On error the entire
+/// destination is untouched. Tracking accumulates along the line after the local transforms,
+/// so opening a gap moves every following cluster, even outside the selector that opened it.
+@budget(max_heap_allocs: 0)
+pub fn TextAnimatorLayout.animate_into(
+    l: TextAnimatorLayout, stack: [TextAnimator], selectors: [RangeSelector], mut out: [GlyphTransform],
+) -> u64 fails { TextAnimatorError } {
+    let n = l.clusters.len()
+    if n > out.len { fail TextAnimatorError.ShortBuffer }
+    if animator_stack_error(stack, selectors.len) is .Some(reason) { fail reason }
+    let tracking: f32 = 0.0
+    for i in 0..n {
+        out[i] = animator_pose(l, i, stack, selectors, mut tracking)
+    }
+    n
+}
+
+test "bloodshot.textanim: weighted anchor, nonuniform scale, rotation, position, opacity and fill" {
+    provide { TextHost } {
+        let m = SfText {}
+        let blue = ui.Color { r: 0.2, g: 0.4, b: 0.8, a: 0.8 }
+        let l = m.animator_layout("X", TypeStyle { size_pt: 24.0, ink: blue })?
+        let out: [GlyphTransform; 2] = [GlyphTransform { tx: 42.0 }; 2]
+        let a = TextAnimator {
+            tx: 12.0, ty: -8.0, anchor_x: 8.0, anchor_y: -2.0, sx: 3.0, sy: 0.0,
+            rotate_deg: 180.0, opacity: 0.25, fill: .Some(ui.Color.srgb(255u8, 0u8, 0u8, 1.0)),
+        }
+        let n = l.animate_into([a], [RangeSelector { amount: 50.0 }], mut out)?
+        assert n == 1 && out[1].tx == 42.0
+        let g = out[0]
+        let h = l.clusters[0].advance * 0.5
+        let p = g.map_point(h + 4.0, -1.0)
+        assert (p.0 - h - 6.0).abs() < 0.0001
+        assert (p.1 - l.clusters[0].y + 4.0).abs() < 0.0001
+        assert g.xx.abs() < 0.0001 && (g.xy + 0.5).abs() < 0.0001
+        assert (g.yx - 2.0).abs() < 0.0001 && g.yy.abs() < 0.0001
+        assert (g.ink.r - 0.6).abs() < 0.0001 && g.ink.g == 0.2 && g.ink.b == 0.4
+        assert g.ink.a == 0.5
+    }
+}
+
+test "bloodshot.textanim: transforms and colour compose in order, without stale poses" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("x", TypeStyle { size_pt: 20.0, ink: ui.Color.srgb(0u8, 0u8, 0u8, 1.0) })?
+        let h = l.clusters[0].advance * 0.5
+        let y = l.clusters[0].y
+        let a = TextAnimator { tx: 20.0, opacity: 0.0, fill: .Some(ui.Color.srgb(255u8, 0u8, 0u8, 1.0)) }
+        let b = TextAnimator { rotate_deg: 180.0, fill: .Some(ui.Color.srgb(0u8, 0u8, 255u8, 1.0)) }
+        let half = RangeSelector { amount: 50.0 }
+        let out: [GlyphTransform; 1] = [GlyphTransform {}]
+        let _ = l.animate_into([a.clone(), b.clone()], [half, half], mut out)?
+        let p = out[0].map_point(h, 0.0)
+        assert (p.0 - h).abs() < 0.0001 && (p.1 - y - 10.0).abs() < 0.0001
+        assert out[0].ink.r == 0.25 && out[0].ink.b == 0.5 && out[0].ink.a == 0.5
+        let _ = l.animate_into([b, a], [half, half], mut out)?
+        let q = out[0].map_point(h, 0.0)
+        assert (q.0 - h - 10.0).abs() < 0.0001 && (q.1 - y).abs() < 0.0001
+        assert out[0].ink.r == 0.5 && out[0].ink.b == 0.25
+        let _ = l.animate_into([TextAnimator { skew_deg: 45.0 }], [RangeSelector {}], mut out)?
+        assert (out[0].map_point(0.0, -10.0).0 - 10.0).abs() < 0.0001
+        let _ = l.animate_into([], [], mut out)?
+        assert out[0].tx == 0.0 && out[0].ty == y && out[0].xy == 0.0 && out[0].ink == l.style.ink
+    }
+}
+
+test "bloodshot.textanim: every profile moves the first character by the sampled amount" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("abcd", TypeStyle { size_pt: 24.0 })?
+        let shapes: [RangeShape; 6] = [RangeShape.Square, RangeShape.RampUp, RangeShape.RampDown,
+            RangeShape.Triangle, RangeShape.Round, RangeShape.Smooth]
+        let want: [f32; 6] = [8.0, 1.0, 7.0, 2.0, 5.2915026, 1.1715729]
+        let out: [GlyphTransform; 4] = [GlyphTransform {}; 4]
+        for i in 0..6 {
+            let _ = l.animate_into([TextAnimator { tx: 8.0 }], [RangeSelector { shape: shapes[i] }], mut out)?
+            assert (out[0].tx - want[i]).abs() < 0.00001
+        }
+    }
+}
+
+test "bloodshot.textanim: mixed bases, negative amount and per-line tracking across a combining cluster" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("ab c\ne\u{0301}d", TypeStyle { size_pt: 20.0 })?
+        let out: [GlyphTransform; 6] = [GlyphTransform {}; 6]
+        let first = RangeSelector { units: RangeUnits.Index, end: 1.0, basis: RangeBasis.Words }
+        let second = RangeSelector { basis: RangeBasis.Lines, offset: 1.0, ..first }
+        let chars = RangeSelector { basis: RangeBasis.CharactersExcludingSpaces, start: 1.0, end: 5.0, ..first }
+        let props: [TextAnimator; 3] = [
+            TextAnimator { tracking_em: 0.1 },
+            TextAnimator { ty: 12.0, selector_count: 2 },
+            TextAnimator { tx: 10.0 },
+        ]
+        let n = l.animate_into(props, [first, chars, RangeSelector { mode: RangeMode.Intersect, ..second },
+            RangeSelector { amount: -50.0, ..chars }], mut out)?
+        assert n == 6 && out[0].tx == 0.0
+        assert (out[1].tx - l.clusters[1].x + 3.0).abs() < 0.0001
+        assert (out[2].tx - l.clusters[2].x - 4.0).abs() < 0.0001
+        assert (out[3].tx - l.clusters[3].x + 1.0).abs() < 0.0001
+        assert out[3].ty == l.clusters[3].y && out[4].tx == -5.0
+        assert out[4].ty == l.clusters[4].y + 12.0 && out[5].ty == out[4].ty
+    }
+}
+
+test "bloodshot.textanim: empty and whitespace-only paragraphs keep their distinct domains" {
+    provide { TextHost } {
+        let m = SfText {}
+        let style = TypeStyle { size_pt: 18.0 }
+        let empty = m.animator_layout("", style)?
+        let out: [GlyphTransform; 3] = [GlyphTransform { tx: 9.0 }; 3]
+        let all = RangeSelector {}
+        assert empty.weight(0, [all]) == 0.0 && empty.lines == 0
+        assert empty.animate_into([TextAnimator {}], [all], mut out)? == 0 && out[0].tx == 9.0
+        let spaces = m.animator_layout(" \u{00A0} ", style)?
+        let words = RangeSelector { basis: RangeBasis.Words }
+        let letters = RangeSelector { basis: RangeBasis.CharactersExcludingSpaces }
+        assert spaces.clusters.len() == 3 && spaces.non_spaces == 0 && spaces.words == 0
+        assert spaces.weight(1, [words]) == 0.0 && spaces.weight(2, [letters]) == 0.0
+        assert spaces.weight(1, [all]) == 1.0
+        let _ = spaces.animate_into([TextAnimator { tx: 15.0 }, TextAnimator { ty: 9.0 }], [letters, all], mut out)?
+        assert out[1].tx == spaces.clusters[1].x && out[1].ty == spaces.clusters[1].y + 9.0
+    }
+}
+
+test "bloodshot.textanim: right-to-left tracking follows logical cluster order" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("אבג", TypeStyle { size_pt: 24.0 })?
+        let out: [GlyphTransform; 3] = [GlyphTransform {}; 3]
+        let first = RangeSelector { units: RangeUnits.Index, end: 1.0 }
+        let _ = l.animate_into([TextAnimator { tracking_em: 0.25, ty: 5.0 }], [first], mut out)?
+        assert l.weight(0, [first]) == 1.0 && l.weight(2, [first]) == 0.0
+        assert out[0].tx == l.clusters[0].x && out[0].ty == l.clusters[0].y + 5.0
+        assert out[1].tx == l.clusters[1].x - 6.0 && out[2].tx == -6.0
+    }
+}
+
+test "bloodshot.textanim: reject invalid dimensions, short buffers and malformed stacks atomically" {
+    provide { TextHost } {
+        let m = SfText {}
+        let nan = std.f32.from_bits(0x7fc00000u32)
+        let inf = std.f32.from_bits(0x7f800000u32)
+        let huge = std.f32.from_bits(0x7f7fffffu32)
+        assert try { let _ = m.animator_layout("a", TypeStyle { size_pt: nan })?; false }
+            catch { TextAnimatorError.InvalidMetrics => true, _ => ? }
+        assert try { let _ = m.animator_layout("a", TypeStyle { size_pt: 14.0, face: ui.FACE_USER })?; false }
+            catch { TextAnimatorError.InvalidMetrics => true, _ => ? }
+        let l = m.animator_layout("a", TypeStyle { size_pt: 14.0 })?
+        let short: [GlyphTransform; 0] = []
+        assert try { let _ = l.animate_into([], [], mut short)?; false }
+            catch { TextAnimatorError.ShortBuffer => true, _ => ? }
+        let out: [GlyphTransform; 1] = [GlyphTransform { tx: 77.0 }]
+        let too_many = TextAnimator { selector_count: 0xffffffffffffffff }
+        assert try { let _ = l.animate_into([too_many], [], mut out)?; false }
+            catch { TextAnimatorError.SelectorCount => true, _ => ? }
+        assert try { let _ = l.animate_into([], [RangeSelector {}], mut out)?; false }
+            catch { TextAnimatorError.SelectorCount => true, _ => ? }
+        let bad = TextAnimator { selector_count: 0, rotate_deg: inf }
+        assert try { let _ = l.animate_into([bad], [], mut out)?; false }
+            catch { TextAnimatorError.InvalidProperty => true, _ => ? }
+        assert out[0].tx == 77.0
+        let nan_range = RangeSelector { offset: nan }
+        let far = RangeSelector { start: huge, end: huge, offset: huge }
+        assert nan_range.weight(0, 1) == 0.0 && far.weight(0, 1) == 0.0
+        let big = TextAnimator { selector_count: 0, sx: 1.0e6, sy: -1.0e6, skew_deg: huge }
+        let stack: Vec<TextAnimator> = []
+        for _ in 0..10 { stack.push(big.clone()) }
+        let _ = l.animate_into(stack, [], mut out)?
+        assert std.f32.is_finite(out[0].xx) && std.f32.is_finite(out[0].xy)
+        assert std.f32.is_finite(out[0].yy) && std.f32.is_finite(out[0].tx)
+    }
+}
+
+test "bloodshot.textanim: 2000 clusters and three changing animators reuse one output buffer" {
+    provide { TextHost } {
+        let text: str = ""
+        for _ in 0..20 {
+            text.push("A measured paragraph carries a word along the baseline and keeps the clusters together as it moves. ")
+        }
+        let m = SfText {}
+        let l = m.animator_layout(text, TypeStyle { size_pt: 24.0 })?
+        assert l.clusters.len() == 2000
+        let stack: [TextAnimator; 3] = [
+            TextAnimator { tx: 5.0, ty: 20.0, sx: 1.15, sy: 0.85 },
+            TextAnimator { anchor_y: -4.0, rotate_deg: 24.0, skew_deg: 9.0, tracking_em: 0.05 },
+            TextAnimator { opacity: 0.25, fill: .Some(ui.Color.srgb(255u8, 32u8, 48u8, 1.0)) },
+        ]
+        let ranges: [RangeSelector; 3] = [
+            RangeSelector { shape: RangeShape.RampUp },
+            RangeSelector { shape: RangeShape.Triangle, basis: RangeBasis.Words },
+            RangeSelector { shape: RangeShape.Smooth },
+        ]
+        let out: [GlyphTransform; 2000] = [GlyphTransform {}; 2000]
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        let n = l.animate_into(stack, ranges, mut out)?
+        let mid = out[999]
+        ranges[0].offset = 100.0
+        let _ = l.animate_into(stack, ranges, mut out)?
+        let shifted = out[999]
+        ranges[0].offset = 0.0
+        let _ = l.animate_into(stack, ranges, mut out)?
+        assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+        assert n == 2000 && mid == out[999] && shifted != mid
+        assert (mid.ink.a - 0.25).abs() < 0.00001 && out[1999].tx > l.clusters[1999].x
+    }
+}

@@ -1,0 +1,365 @@
+/// Canonical typography for films: one measured `TypeBox`, first-order `AlignX` / `AlignY`
+/// anchors, first-class `RevealAccent` (flash-decay glint and recoil) and the algebraic `TextReveal`.
+///
+/// Every `TextReveal` style is lint-clean by construction, so a film never re-derives the rules:
+/// - no `PopIn`: every new run fades in from alpha 0 (`Instant` is present from its first frame);
+/// - no `PopOut`: every run that leaves fades to alpha 0 first, and per-letter runs merge into the
+///   word's own run behind zero-width masks before they go;
+/// - no `TextJitter`: every run glides at `loose = 1` and no run changes its font size;
+/// - no `ClipCloseRace`: masks only open, slide or hold, never shrink in height;
+/// - `Contrast` stays with the caller's `ink` and `hot` colours (bright on the dark ground).
+///
+/// `draw_text_reveal` (or `Stage.text`) is the single entry point.
+namespace bloodshot
+
+/// Fade-in length shared by the reveals (ms): long enough to never pop, short enough to read as a cut.
+priv const RV_FADE_IN_MS: u64 = 90
+/// Seated per-letter ghost runs fade out behind zero-width masks over this window (ms).
+priv const RV_MERGE_MS: u64 = 120
+/// Recoil bump time constant (s): the dip peaks at `RV_RECOIL_TAU` and is gone by ~12x.
+priv const RV_RECOIL_TAU: f32 = 0.042
+/// Flash attack (ms): one frame of rise so the glint reads as an impulse, not a cut.
+priv const RV_FLASH_ATTACK_MS: u64 = 18
+/// Odometer reel length (digits rolled through before landing).
+priv const RV_ODO_REEL: u64 = 4
+/// Per-glyph styles land by fading the exact-kerned word run in over the parts (ms) before the
+/// parts fade out over `RV_MERGE_MS`: the settled line is always one CoreText run.
+priv const RV_XFADE_MS: u64 = 90
+
+// =============================================================================================
+// TypeBox
+// =============================================================================================
+
+/// One measured line box of `pt` / `face` text, positioned by its top edge. All offsets are
+/// relative to the line-box top: `cap_mid_rel` is the cap-height centre line (optical centre for
+/// caps and figures), `base_rel` the baseline, `ink_dy` how far the cap centre sits below the box
+/// centre, and `pill_h` a snug pill height around the caps.
+@derive(Copy, Eq, Show)
+pub struct TypeBox {
+    pub pt: f32
+    pub face: u8
+    pub lh: f32
+    pub cap: f32
+    pub cap_mid_rel: f32
+    pub base_rel: f32
+    pub ink_dy: f32
+    pub pill_h: f32
+}
+
+/// The `TypeBox` of `pt` / `face` given its CoreText metrics `fm` (pure; `measure` fetches them).
+@budget(max_heap_allocs: 0)
+pub fn TypeBox.from_metrics(pt: f32, face: u8, fm: FontMetrics) -> TypeBox {
+    let lh = line_height(pt)
+    // Matches `pkg/ui/mac/metal_mac.m`: the baseline of a run centred in its line box.
+    let base = (lh + fm.ascent - fm.descent) * 0.5
+    let cap_mid = base - fm.cap_height * 0.5
+    TypeBox {
+        pt
+        face
+        lh
+        cap: fm.cap_height
+        cap_mid_rel: cap_mid
+        base_rel: base
+        ink_dy: cap_mid - lh * 0.5
+        pill_h: fm.cap_height + pt * 0.44
+    }
+}
+
+/// Measures `pt` / `face` through CoreText (`exact_font_metrics`).
+pub fn TypeBox.measure(pt: f32, face: u8) -> TypeBox needs { TextHost } {
+    TypeBox.from_metrics(pt, face, exact_font_metrics(pt, face))
+}
+
+// =============================================================================================
+// Alignment
+// =============================================================================================
+
+/// Horizontal anchor of a line: its left edge, centre or right edge at the given x (pt).
+@derive(Copy, Eq, Show)
+pub enum AlignX {
+    Left(f32)
+    Center(f32)
+    Right(f32)
+}
+
+/// Vertical anchor of a line: its line-box top, cap-height centre or baseline at the given y (pt).
+@derive(Copy, Eq, Show)
+pub enum AlignY {
+    Top(f32)
+    CapCenter(f32)
+    Baseline(f32)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_half_pt(v: f32) -> f32 { std.f32.floor(v * 2.0 + 0.5) * 0.5 }
+
+/// The half-point-snapped left edge of a line `w` pt wide.
+@budget(max_heap_allocs: 0)
+pub fn AlignX.left(a: AlignX, w: f32) -> f32 {
+    match a {
+        AlignX.Left(x) => rv_half_pt(x)
+        AlignX.Center(cx) => rv_half_pt(cx - w * 0.5)
+        AlignX.Right(r) => rv_half_pt(r - w)
+    }
+}
+
+/// The line-box top of `tb` for this anchor.
+@budget(max_heap_allocs: 0)
+pub fn AlignY.top(a: AlignY, tb: TypeBox) -> f32 {
+    match a {
+        AlignY.Top(y) => y
+        AlignY.CapCenter(cy) => cy - tb.cap_mid_rel
+        AlignY.Baseline(by) => by - tb.base_rel
+    }
+}
+
+// =============================================================================================
+// RevealAccent
+// =============================================================================================
+
+/// A flash-decay glint toward `hot` struck at `at_ns`, cooling over `decay_ns`.
+@derive(Copy, Eq)
+pub struct Flash {
+    pub at_ns: u64
+    pub hot: ui.Color
+    pub decay_ns: u64
+}
+
+/// A single downward recoil dip of `pt` points struck at `at_ns`.
+@derive(Copy, Eq)
+pub struct Recoil {
+    pub at_ns: u64
+    pub pt: f32
+}
+
+/// First-class text juice layered over any `TextReveal`: an optional flash-decay glint and an
+/// optional recoil dip. Neither changes a run's identity, size or alpha, so juice can never add
+/// a lint finding.
+@derive(Copy, Eq)
+pub struct RevealAccent {
+    pub flash: Option<Flash>
+    pub recoil: Option<Recoil>
+}
+
+/// No juice.
+@budget(max_heap_allocs: 0)
+pub fn RevealAccent.none() -> RevealAccent { RevealAccent { flash: .None, recoil: .None } }
+
+/// A glint toward `hot_ink` at `at_ns` that cools exponentially over `decay_ns`.
+@budget(max_heap_allocs: 0)
+pub fn RevealAccent.flash(at_ns: u64, hot_ink: ui.Color, decay_ns: u64) -> RevealAccent {
+    RevealAccent { flash: .Some(Flash { at_ns, hot: hot_ink, decay_ns }), recoil: .None }
+}
+
+/// `j` plus a recoil dip.
+@budget(max_heap_allocs: 0)
+pub fn RevealAccent.with_recoil(j: RevealAccent, at_ns: u64, pt: f32) -> RevealAccent {
+    RevealAccent { recoil: .Some(Recoil { at_ns, pt }), ..j }
+}
+
+/// A crisp impulse and its cool-down: `0` before `hit_ns`, a linear rise to `1` over
+/// `attack_ns` (instant when `0`), then `e^(-4.6 x)` over `x = (t - peak) / decay_ns`, windowed to
+/// land on exactly `0` at `x = 1`.
+@budget(max_heap_allocs: 0)
+pub fn flash_decay(t_ns: u64, hit_ns: u64, attack_ns: u64, decay_ns: u64) -> f32 {
+    if t_ns < hit_ns { return 0.0 }
+    let dt = t_ns - hit_ns
+    if dt < attack_ns { return dt.to_f32() / attack_ns.to_f32() }
+    if decay_ns == 0 { return 0.0 }
+    let x = (dt - attack_ns).to_f32() / decay_ns.to_f32()
+    if x >= 1.0 { return 0.0 }
+    std.f32.exp(-4.6 * x) * (1.0 - smoother((x - 0.7) / 0.3))
+}
+
+/// The recoil offset (pt, positive = down): one `x e^(1 - x)` bump peaking at `pt` after
+/// `RV_RECOIL_TAU`, a single velocity reversal and an exact rest.
+@budget(max_heap_allocs: 0)
+pub fn recoil_bump(t_ns: u64, at_ns: u64, pt: f32) -> f32 {
+    if t_ns <= at_ns { return 0.0 }
+    let x = secs(t_ns - at_ns) / RV_RECOIL_TAU
+    if x >= 12.0 { return 0.0 }
+    pt * x * std.f32.exp(1.0 - x) * (1.0 - smoother((x - 8.0) / 4.0))
+}
+
+/// `base` glinting toward the flash's `hot` ink at time `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn RevealAccent.ink(j: RevealAccent, base: ui.Color, t_ns: u64) -> ui.Color {
+    match j.flash {
+        Option.Some(f) => {
+            let k = flash_decay(t_ns, f.at_ns, ms(RV_FLASH_ATTACK_MS), f.decay_ns)
+            if k <= 0.0 { base } else { with_alpha(mix_color(base, f.hot, k), base.a) }
+        }
+        Option.None => base
+    }
+}
+
+/// The vertical recoil offset (pt) at `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn RevealAccent.dy(j: RevealAccent, t_ns: u64) -> f32 {
+    match j.recoil {
+        Option.Some(r) => recoil_bump(t_ns, r.at_ns, r.pt)
+        Option.None => 0.0
+    }
+}
+
+// =============================================================================================
+// TextReveal
+// =============================================================================================
+
+/// How a line of text arrives. First-order data: a film stores it, compares it and hands it to
+/// `draw_text_reveal`; every variant is lint-clean by construction (see the module doc).
+@derive(Copy, Eq)
+pub enum TextReveal {
+    /// Already there: drawn from the first frame, never animates.
+    Instant
+    /// Swiss clipped baseline slot roll: the line springs up `lift_em` line heights out of a
+    /// stationary line-height slot (blood-lang.org's `RollWord`).
+    RollUp { at_ns: u64, sp: ui.motion.Spring, lift_em: f32 }
+    /// Stationary left-to-right ink reveal over `dur_ns` with a bright `hot` specular leading edge.
+    InkSweep { at_ns: u64, dur_ns: u64, hot: ui.Color }
+    /// Hex's signature per-letter feathered rise with true kerning: letters step `lag_ms` apart and
+    /// spring up out of a baseline floor under a `bg` feather veil.
+    LetterRise { at_ns: u64, lag_ms: u64, sp: ui.motion.Spring, bg: ui.Color }
+    /// Letters start tracked wide by `spread_em` and snap taut over `dur_ns`, cooling from `hot`;
+    /// as they lock they glint and hand over to one exact CoreText-kerned run.
+    KerningSnap { at_ns: u64, dur_ns: u64, spread_em: f32, hot: ui.Color }
+    /// A punchy focal entrance: a spring lift of `lift_pt` with a flash-decay glint toward `hot`.
+    SpringPop { at_ns: u64, sp: ui.motion.Spring, lift_pt: f32, hot: ui.Color }
+    /// Vertical rolling numerals: every digit column spins up a short reel into place, columns
+    /// staggered `stagger_ms` apart; other characters roll up in their own slots. Once the last
+    /// column lands, the line hands over to one exact CoreText run.
+    Odometer { at_ns: u64, dur_ns: u64, stagger_ms: u64 }
+}
+
+/// How long spring `sp` takes from launch to its exact rest (`spring01` returns `1.0` from here).
+@budget(max_heap_allocs: 0)
+pub fn spring_rest_ns(sp: ui.motion.Spring) -> u64 {
+    let rest = spring_rest_s(sp)
+    if !(rest > 0.0) { return 0 }
+    (rest.to_f64() * 1_000_000_000.0).to_u64() + ms(1)
+}
+
+/// When the reveal's onset is (`0` for `Instant`).
+@budget(max_heap_allocs: 0)
+priv fn rv_onset_ns(rev: TextReveal) -> u64 {
+    match rev {
+        TextReveal.Instant => 0
+        TextReveal.RollUp { at_ns, .. } => at_ns
+        TextReveal.InkSweep { at_ns, .. } => at_ns
+        TextReveal.LetterRise { at_ns, .. } => at_ns
+        TextReveal.KerningSnap { at_ns, .. } => at_ns
+        TextReveal.SpringPop { at_ns, .. } => at_ns
+        TextReveal.Odometer { at_ns, .. } => at_ns
+    }
+}
+
+/// Number of extended grapheme clusters in `s`, matching `animator_layout_bounded`.
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_grapheme_count(s: str) -> u64 {
+    s.grapheme_count()
+}
+
+/// When `s` revealed by `rev` is completely still and drawn as its final runs.
+@budget(max_heap_allocs: 0)
+pub fn TextReveal.settled_ns(rev: TextReveal, s: str) -> u64 {
+    let n = rv_grapheme_count(s)
+    let last = if n > 0 { n - 1 } else { 0 }
+    match rev {
+        TextReveal.Instant => 0
+        TextReveal.RollUp { at_ns, sp, .. } => at_ns + spring_rest_ns(sp)
+        TextReveal.InkSweep { at_ns, dur_ns, .. } => at_ns + dur_ns + ms(RV_SWEEP_COOL_MS)
+        TextReveal.LetterRise { at_ns, lag_ms, sp, .. } => at_ns + ms(lag_ms) * last + spring_rest_ns(sp) + ms(RV_MERGE_MS)
+        TextReveal.KerningSnap { at_ns, dur_ns, .. } => at_ns + dur_ns + ms(RV_XFADE_MS + RV_MERGE_MS)
+        TextReveal.SpringPop { at_ns, sp, .. } => std.num.max<u64>(at_ns + spring_rest_ns(sp), at_ns + ms(RV_POP_GLINT_MS))
+        TextReveal.Odometer { at_ns, dur_ns, stagger_ms } => at_ns + ms(stagger_ms) * last + dur_ns + ms(RV_XFADE_MS + RV_MERGE_MS)
+    }
+}
+
+priv const RV_SWEEP_COOL_MS: u64 = 160
+priv const RV_POP_GLINT_MS: u64 = 460
+
+/// Draws `s` in `tb` anchored at `(ax, ay)` in `ink`, arriving by `rev` with `juice` on top, at
+/// time `t_ns`. `key` names the line's runs (unique per line in the frame).
+pub fn draw_text_reveal(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    s: str,
+    ax: AlignX,
+    ay: AlignY,
+    tb: TypeBox,
+    ink: ui.Color,
+    rev: TextReveal,
+    juice: RevealAccent,
+    t_ns: u64,
+) {
+    let empty: [f32; 0] = []
+    draw_text_reveal_at(mut v, mut stage, key, s, ax, ay, tb, ink, rev, juice, t_ns, empty)
+}
+
+/// Pure `draw_text_reveal` using optional pre-measured codepoint-boundary x-offsets (`offsets[k]`
+/// in points from the line's left, as returned by `exact_char_offsets` or `FaceTable.offsets_into`;
+/// `FaceTable.measure` rejects built-in faces `< ui.FACE_USER` and `exact_char_offsets` needs
+/// `TextHost`, so callers measure once during setup and pass the slice here). When `offsets`
+/// is empty or shorter than `s`'s codepoint count + 1, missing entries fall back to `sf_advance`.
+pub fn draw_text_reveal_at(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    s: str,
+    ax: AlignX,
+    ay: AlignY,
+    tb: TypeBox,
+    ink: ui.Color,
+    rev: TextReveal,
+    juice: RevealAccent,
+    t_ns: u64,
+    offsets: [f32],
+) {
+    if s.len == 0 || ink.a <= 0.003 || tb.pt <= 0.0 { return }
+    let total_cp = if offsets.len > 0 { utf8_codepoint_count(s) } else { 0u64 }
+    let has_total = total_cp < offsets.len && std.f32.is_finite(offsets[total_cp])
+    let w = if has_total { offsets[total_cp] } else { sf_advance(s, 0, s.len, tb.pt, tb.face) }
+    let full_w = if has_total { ui.nonneg_f32(w) + 2.0 } else { text_w(s, tb.pt, tb.face) + 2.0 }
+    let ctx = RevealCtx {
+        x: ax.left(w)
+        y: ay.top(tb) + juice.dy(t_ns)
+        w
+        full_w
+        tb
+        ink: juice.ink(ink, t_ns)
+        t_ns
+    }
+    match rev {
+        TextReveal.Instant => rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y, ctx.ink, 0))
+        TextReveal.RollUp { at_ns, sp, lift_em } =>
+            rv_roll_up(mut v, mut stage, key, s, RvRollUp { ctx, at_ns, sp, lift_em })
+        TextReveal.InkSweep { at_ns, dur_ns, hot } =>
+            rv_ink_sweep(mut v, mut stage, key, s, RvInkSweep { ctx, at_ns, dur_ns, hot })
+        TextReveal.LetterRise { at_ns, lag_ms, sp, bg } =>
+            rv_letter_rise(mut v, mut stage, key, s, RvLetterRise { ctx, at_ns, lag_ms, sp, bg }, offsets)
+        TextReveal.KerningSnap { at_ns, dur_ns, spread_em, hot } =>
+            rv_kerning_snap(mut v, mut stage, key, s, RvKerningSnap { ctx, at_ns, dur_ns, spread_em, hot }, offsets)
+        TextReveal.SpringPop { at_ns, sp, lift_pt, hot } =>
+            rv_spring_pop(mut v, mut stage, key, s, RvSpringPop { ctx, at_ns, sp, lift_pt, hot })
+        TextReveal.Odometer { at_ns, dur_ns, stagger_ms } =>
+            rv_odometer(mut v, mut stage, key, s, RvOdometer { ctx, at_ns, dur_ns, stagger_ms }, offsets)
+    }
+}
+
+/// `draw_text_reveal` as a `Stage` call: `stage.text(mut v, key, s, ax, ay, tb, ink, rev, juice, t)`.
+pub fn Stage.text(
+    mut st: Stage,
+    mut v: ui.View<PreviewMsg>,
+    key: str,
+    s: str,
+    ax: AlignX,
+    ay: AlignY,
+    tb: TypeBox,
+    ink: ui.Color,
+    rev: TextReveal,
+    juice: RevealAccent,
+    t_ns: u64,
+) {
+    draw_text_reveal(mut v, mut st, key, s, ax, ay, tb, ink, rev, juice, t_ns)
+}

@@ -1,0 +1,583 @@
+/// Forward footage clock: exact speed-ramp compilation, evaluation, inverse lookup,
+/// ffprobe CFR-grid proof, varispeed audio-stream probing, and packed ramp JSON.
+namespace bloodshot
+priv const PROJ_RAMP_I64_LIMIT: u64 = 1u64 << 63
+priv const PROJ_RAMP_GRID_FINAL: str = "timestamps do not cover an exact zero-origin project-rate grid"
+/// One speed key of an authored ramp.
+@derive(Copy)
+pub struct ProjRampKey { pub at: i64, pub speed: Rational, pub hold: bool }
+/// One compiled integer Horner segment: value(x) = c + x * (b + x * a), divided by scale.
+@derive(Copy)
+pub struct ProjRampSeg { pub start: i64, pub a: i64, pub b: i64, pub c: i64, pub scale: i64 }
+/// Compiled forward footage clock for one clip.
+pub struct ProjRampMap {
+    pub offset: i64
+    pub duration: i64
+    pub keys: Vec<ProjRampKey>
+    pub starts: Vec<i64>
+    pub segments: Vec<ProjRampSeg>
+    pub source_end: Rational
+}
+/// Audio stream timing needed by varispeed stems.
+@derive(Copy)
+pub struct ProjRampAudioStream { pub aac: bool, pub first: i64, pub end: i64, pub padding: i64 }
+/// Four-word unsigned value for overflow-safe product comparisons.
+@derive(Copy)
+pub struct ProjRampU256 { pub w0: u64, pub w1: u64, pub w2: u64, pub w3: u64 }
+priv fn proj_ramp_wide_cmp(a: std.u64.Wide, b: std.u64.Wide) -> Ordering {
+    if a.hi < b.hi { return Ordering.Less }
+    if a.hi > b.hi { return Ordering.Greater }
+    if a.lo < b.lo { return Ordering.Less }
+    if a.lo > b.lo { return Ordering.Greater }
+    Ordering.Equal
+}
+priv fn proj_ramp_wide_add(a: std.u64.Wide, b: std.u64.Wide) -> (std.u64.Wide, u64) {
+    let (lo, c0) = std.u64.add_carry(a.lo, b.lo, 0)
+    let (hi, c1) = std.u64.add_carry(a.hi, b.hi, c0)
+    (std.u64.Wide { hi, lo }, c1)
+}
+priv fn proj_ramp_wide_add_u64(a: std.u64.Wide, b: u64) -> std.u64.Wide {
+    let (lo, carry) = std.u64.add_carry(a.lo, b, 0)
+    if carry == 0 { return std.u64.Wide { hi: a.hi, lo } }
+    if a.hi == std.u64.MAX { return std.u64.Wide { hi: std.u64.MAX, lo: std.u64.MAX } }
+    std.u64.Wide { hi: a.hi + 1, lo }
+}
+priv fn proj_ramp_mul_ww(a: std.u64.Wide, b: std.u64.Wide) -> ProjRampU256 {
+    let p0 = std.u64.mul_wide(a.lo, b.lo); let p1 = std.u64.mul_wide(a.lo, b.hi)
+    let p2 = std.u64.mul_wide(a.hi, b.lo); let p3 = std.u64.mul_wide(a.hi, b.hi)
+    let (s1a, c1a) = std.u64.add_carry(p0.hi, p1.lo, 0)
+    let (w1, c1b) = std.u64.add_carry(s1a, p2.lo, 0)
+    let (s2a, c2a) = std.u64.add_carry(p1.hi, p2.hi, 0)
+    let (s2b, c2b) = std.u64.add_carry(s2a, p3.lo, 0)
+    let (s2c, c2c) = std.u64.add_carry(s2b, c1a, 0)
+    let (w2, c2d) = std.u64.add_carry(s2c, c1b, 0)
+    let (s3a, _) = std.u64.add_carry(p3.hi, c2a, 0)
+    let (s3b, _) = std.u64.add_carry(s3a, c2b, 0)
+    let (s3c, _) = std.u64.add_carry(s3b, c2c, 0)
+    let (w3, _) = std.u64.add_carry(s3c, c2d, 0)
+    ProjRampU256 { w0: p0.lo, w1, w2, w3 }
+}
+priv fn proj_ramp_lcm(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 { return .None }
+    let prod = std.u64.mul_wide(a / gcd_u64(a, b), b)
+    if prod.hi != 0 || prod.lo >= PROJ_RAMP_I64_LIMIT { return .None }
+    .Some(prod.lo)
+}
+priv fn proj_ramp_compile(first: i64, keys: [ProjRampKey]) -> Option<(Vec<ProjRampSeg>, Rational)> {
+    let origin = rat_from_i64(first)
+    let segments: Vec<ProjRampSeg> = []
+    for i in 0..keys.len() {
+        if i + 1 >= keys.len() { break }
+        let start = keys[i].at; let end = keys[i + 1].at
+        let length_i = end - start
+        if length_i <= 0 { return .None }
+        let length = length_i.to_u64()
+        let u = keys[i].speed; let v = keys[i + 1].speed; let hold = keys[i].hold
+        let bend_den: u64 = 1u64
+        if !hold {
+            let diff = try { rat_sub(v, u)? } catch { RationalError { .. } => return .None }
+            if diff.num != 0 {
+                let two_l = length * 2u64
+                let g = gcd_u64(diff.num.unsigned_abs(), two_l)
+                let bd = std.u64.mul_wide(diff.den.to_u64(), two_l / g)
+                if bd.hi != 0 || bd.lo >= PROJ_RAMP_I64_LIMIT { return .None }
+                bend_den = bd.lo
+            }
+        }
+        let .Some(s1) = proj_ramp_lcm(origin.den.to_u64(), u.den.to_u64()) else { return .None }
+        let .Some(scale) = proj_ramp_lcm(s1, bend_den) else { return .None }
+        let b_w = std.u64.mul_wide(u.num.unsigned_abs(), scale / u.den.to_u64())
+        if b_w.hi != 0 || b_w.lo >= PROJ_RAMP_I64_LIMIT { return .None }
+        let b = b_w.lo
+        let v_den = v.den.to_u64()
+        let v_prod = std.u64.mul_wide(v.num.unsigned_abs(), scale)
+        if v_prod.hi / v_den != 0 { return .None }
+        let v_div = try { std.u64.div_rem_wide(v_prod, v_den)? } catch {
+            std.DivByZero { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        let vq = v_div.0; let vr = v_div.1
+        if vr != 0 || vq >= PROJ_RAMP_I64_LIMIT { return .None }
+        if origin.num < 0 { return .None }
+        let c_w = std.u64.mul_wide(origin.num.to_u64(), scale / origin.den.to_u64())
+        let term = std.u64.mul_wide((b + vq) / 2u64, length)
+        let (sum_w, carry) = proj_ramp_wide_add(c_w, term)
+        if carry != 0 || sum_w.hi != 0 || sum_w.lo >= PROJ_RAMP_I64_LIMIT { return .None }
+        if c_w.hi != 0 { return .None }
+        let finish = sum_w.lo.to_i64()
+        let diff_i = vq.to_i64() - b.to_i64()
+        let a = diff_i / (length * 2u64).to_i64()
+        segments.push(ProjRampSeg {
+            start, a, b: b.to_i64(), c: c_w.lo.to_i64(), scale: scale.to_i64(),
+        })
+        let next_origin = try { rat_new(finish, scale.to_i64())? } catch {
+            RationalError { .. } => return .None
+        }
+        origin = next_origin
+    }
+    .Some((segments, origin))
+}
+priv fn proj_ramp_source_time_ok(end: Rational, rate: Rational) -> bool {
+    if end.num < 0 { return true }
+    let lhs = std.u64.mul_wide(end.num.to_u64(), 1_000_000_000u64 * rate.den.to_u64())
+    let p = std.u64.mul_wide(end.den.to_u64(), rate.num.to_u64())
+    if p.hi != 0 { return true }
+    lhs.hi < p.lo
+}
+/// Validate and compile `clip.ramp` (the full clip JSON is passed as `spec`).
+priv fn proj_ramp_map(spec: PJson, duration: i64, rate: Rational, field: str) -> ProjRampMap fails { ProjError } {
+    proj_require(!pjson_has(spec, "speed"), "$field.speed", "choose a constant speed or a ramp, not both")?
+    let audio_field = "$field.audio"; let f = "$field.ramp"
+    let .Some(ramp_v) = pjson_get(spec, "ramp") else {
+        fail proj_problem("invalid", f, "missing required field")
+    }
+    proj_fields(ramp_v, f, ["keys"], ["offset", "sound"])?
+    let has_sound = pjson_has(ramp_v, "sound")
+    if has_sound {
+        proj_require(pjson_str_eq(pjson_get(ramp_v, "sound") ?? PJson.Null, "varispeed"),
+                     "$f.sound", "expected varispeed")?
+        let is_true = match pjson_get(spec, "audio") { .Some(v) => v is .Bool(b) && b, .None => false }
+        proj_require(is_true, audio_field, "varispeed requires explicit audio:true")?
+    } else {
+        let is_false = match pjson_get(spec, "audio") { .Some(v) => v is .Bool(b) && !b, .None => false }
+        proj_require(is_false, audio_field,
+                     "speed ramps require explicit audio:false or audio:true with ramp.sound:\"varispeed\"")?
+    }
+    let offset = proj_integer(pjson_get(ramp_v, "offset") ?? PJson.Int(0), "$f.offset", 0, 9007199254740991)?
+    let keys_v = pjson_get(ramp_v, "keys") ?? PJson.Null
+    let .Arr(key_items) = keys_v else {
+        fail proj_problem("invalid", "$f.keys", "expected 2..256 speed keys")
+    }
+    proj_require(key_items.len() >= 2 && key_items.len() <= 256, "$f.keys",
+                 "expected 2..256 speed keys")?
+    let keys: Vec<ProjRampKey> = []
+    for i in 0..key_items.len() {
+        let key = key_items[i]; let path = "$f.keys[$i]"
+        proj_fields(key, path, ["at", "speed"], ["hold"])?
+        let at = proj_integer(pjson_get(key, "at") ?? PJson.Null, "$path.at", 0, 2147483647)?
+        if i == 0 {
+            proj_require(at == 0, "$path.at", "start at zero and increase strictly")?
+        } else {
+            proj_require(at > keys[keys.len() - 1].at, "$path.at", "start at zero and increase strictly")?
+        }
+        let speed = proj_ratio(pjson_get(key, "speed") ?? PJson.Null, "$path.speed",
+                               Rational { num: 1, den: 16 }, rat_from_i64(16))?
+        let hold = match pjson_get(key, "hold") {
+            .Some(v) => match v {
+                .Bool(b) => b
+                _ => fail proj_problem("invalid", "$path.hold", "expected true or false")
+            }
+            .None => false
+        }
+        keys.push(ProjRampKey { at, speed, hold })
+    }
+    let last_at = keys[keys.len() - 1].at
+    if offset > last_at || duration > last_at - offset {
+        fail proj_problem("invalid", f,
+                          "ramp offset + duration exceeds the final key; extend the curve first")
+    }
+    let in_i = proj_integer(pjson_get(spec, "in") ?? PJson.Null, "in", 0, 9007199254740991)?
+    let compiled = proj_ramp_compile(in_i, keys.view_of())
+    let .Some(pair) = compiled else {
+        fail proj_problem("invalid", f, "speed ramp overflows the native clock; simplify the fractions")
+    }
+    let segments = pair.0; let source_end = pair.1
+    proj_require(proj_ramp_source_time_ok(source_end, rate), f,
+                 "ramp source time exceeds the native clock")?
+    if has_sound {
+        let s_num0 = 48000u64 * rate.den.to_u64(); let s_den0 = rate.num.to_u64()
+        let g = gcd_u64(s_num0, s_den0); let p = s_num0 / g; let q = s_den0 / g
+        if p == 0 || q == 0 {
+            fail proj_problem("invalid", "$f.sound", "varispeed exceeds the exact mixer clock")
+        }
+        let at_i = pjson_get_i64(spec, "at") ?? 0
+        let total_w = if at_i < 0 || duration < 0 {
+            std.u64.Wide { hi: std.u64.MAX, lo: std.u64.MAX }
+        } else {
+            let (lo, carry) = std.u64.add_carry(at_i.to_u64(), duration.to_u64(), 0)
+            if carry != 0 { std.u64.Wide { hi: 1u64, lo } } else { std.u64.Wide { hi: 0u64, lo } }
+        }
+        let lhs = proj_ramp_mul_ww(total_w, std.u64.Wide { hi: 0u64, lo: p })
+        let rhs = std.u64.mul_wide((1u64 << 53) - 1u64, q)
+        let mixer_ok = if lhs.w2 != 0 || lhs.w3 != 0 {
+            false
+        } else {
+            proj_ramp_wide_cmp(std.u64.Wide { hi: lhs.w1, lo: lhs.w0 }, rhs) is Ordering.Less
+        }
+        if !mixer_ok {
+            fail proj_problem("invalid", "$f.sound", "varispeed exceeds the exact mixer clock")
+        }
+        let two_p = p * 2u64
+        let k = std.u64.mul_wide(two_p, two_p)
+        let pq = std.u64.mul_wide(p, q)
+        for i in 0..segments.len() {
+            let seg = segments[i]; let length = (keys[i + 1].at - seg.start).to_u64()
+            let la = std.u64.mul_wide(seg.a.unsigned_abs(), length)
+            let inner = proj_ramp_wide_add_u64(la, seg.b.to_u64())
+            let prod1 = proj_ramp_mul_ww(inner, std.u64.Wide { hi: 0u64, lo: length })
+            let base = if prod1.w2 != 0 || prod1.w3 != 0 {
+                std.u64.Wide { hi: std.u64.MAX, lo: std.u64.MAX }
+            } else {
+                std.u64.Wide { hi: prod1.w1, lo: prod1.w0 }
+            }
+            let base2 = proj_ramp_wide_add_u64(base, seg.c.to_u64())
+            let u1 = proj_ramp_mul_ww(base2, k)
+            let ok1 = u1.w3 == 0 && u1.w2 == 0 && u1.w1 < (1u64 << 61)
+            let u2 = proj_ramp_mul_ww(pq, std.u64.Wide { hi: 0u64, lo: seg.scale.to_u64() })
+            let ok2 = u2.w3 == 0 && u2.w2 == 0 && u2.w1 < (1u64 << 59)
+            if !(ok1 && ok2) {
+                fail proj_problem("invalid", "$f.sound",
+                    "varispeed overflows the sample clock; simplify the fractions")
+            }
+        }
+    }
+    let starts: Vec<i64> = []
+    for i in 0..(keys.len() - 1u64) { starts.push(keys[i].at) }
+    ProjRampMap { offset, duration, keys, starts, segments, source_end }
+}
+/// Exact source frame at a clip-local integer boundary, including the exclusive end.
+priv fn proj_ramp_at(m: ProjRampMap, local: i64) -> Rational fails { ProjError } {
+    if local < 0 || local > m.duration { fail proj_failed("frame outside the ramp window") }
+    let t = m.offset + local
+    let lo: u64 = 0u64; let hi: u64 = m.starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if m.starts[mid] <= t { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0 { fail proj_failed("frame outside the ramp window") }
+    let seg = m.segments[lo - 1u64]; let x = t - seg.start
+    let num = seg.c + x * (seg.b + x * seg.a)
+    let out = try { rat_new(num, seg.scale)? } catch {
+        RationalError { .. } => fail proj_failed("speed ramp fraction overflow")
+    }
+    out
+}
+/// Visible integer boundary only for an exact hit on the ramp's source grid.
+priv fn proj_ramp_inverse(m: ProjRampMap, source: Rational) -> i64 fails { ProjError } {
+    let lo: i64 = 0; let hi = m.duration
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rat_lt(proj_ramp_at(m, mid)?, source) { lo = mid + 1 } else { hi = mid }
+    }
+    if !rat_eq(proj_ramp_at(m, lo)?, source) {
+        fail proj_failed("source position is off the ramp window's frame grid")
+    }
+    lo
+}
+priv fn proj_ramp_rstrip(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8 || b == 0x0bu8 || b == 0x0cu8 {
+            end -= 1
+        } else { break }
+    }
+    s[0..end].clone()
+}
+priv fn proj_ramp_json_fraction(v: PJson) -> Rational fails { ProjError } {
+    match v {
+        .Int(n) => rat_from_i64(n),
+        .Str(s) => {
+            let r = try { rat_from_str(s)? } catch {
+                RationalError { .. } => fail proj_failed("Invalid literal for Fraction: '$s'")
+            }
+            r
+        }
+        .Float(x) => {
+            let r = try { rat_from_str(std.text.show(x))? } catch {
+                RationalError { .. } => fail proj_failed("Invalid literal for Fraction")
+            }
+            r
+        }
+        _ => fail proj_failed("Invalid literal for Fraction")
+    }
+}
+priv fn proj_ramp_seconds_ok(seconds: str, rate: Rational, frames: i64) -> bool {
+    let secs = try { Option.Some(rat_from_str(seconds)?) } catch { RationalError { .. } => return false }
+    let .Some(s) = secs else { return false }
+    let prod = try { Option.Some(rat_mul(s, rate)?) } catch { RationalError { .. } => return false }
+    let .Some(v) = prod else { return false }
+    rat_eq(v, rat_from_i64(frames))
+}
+/// Prove every video packet PTS, including B pictures, forms an exact CFR grid at `rate`.
+priv fn proj_ramp_grid(path: str, rate: Rational) -> i64 needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v",
+        "-show_entries", "packet=pts,duration:stream=time_base,start_pts,duration_ts:stream_disposition=attached_pic",
+        "-of", "compact", path.clone()]
+    cmd.timeout_ns = 120_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffprobe", "cannot read video packet timestamps"))
+        }
+    }
+    let ok_rc = ran.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok_rc || ran.stderr.len() > 0 { fail proj_failed("cannot read video packet timestamps") }
+    let stream_seen = false; let stream_start: Option<str> = .None
+    let stream_dur_ts: Option<str> = .None; let stream_tb: Option<str> = .None
+    let step_opt: Option<i64> = .None; let expected: i64 = 0
+    let pending = Set.new<i64>()
+    let text = ran.stdout.clone(); let n = text.len(); let pos: u64 = 0u64
+    while pos < n {
+        let nl = text.find_byte_in(pos, n, 0x0au8)
+        let line = proj_ramp_rstrip(text[pos..nl].clone())
+        pos = if nl < n { nl + 1u64 } else { n }
+        let parts = line.split("|")
+        if parts.len() > 0 {
+            let kind = parts[0]
+            if kind == "stream" {
+                if stream_seen { fail proj_failed("requires one unambiguous video stream") }
+                let disp: Option<str> = .None; let s_start: Option<str> = .None
+                let s_dts: Option<str> = .None; let s_tb: Option<str> = .None
+                for j in 1..parts.len() {
+                    let part = parts[j]; let eq = part.find_byte_in(0, part.len(), '=')
+                    if eq < part.len() {
+                        let k = part[0..eq]; let val = part[eq + 1..part.len()]
+                        if k == "disposition:attached_pic" { disp = .Some(val.clone()) }
+                        else if k == "start_pts" { s_start = .Some(val.clone()) }
+                        else if k == "duration_ts" { s_dts = .Some(val.clone()) }
+                        else if k == "time_base" { s_tb = .Some(val.clone()) }
+                    }
+                }
+                let disp_ok = match disp { .Some(v) => v == "0", .None => false }
+                if !disp_ok { fail proj_failed("requires one unambiguous video stream") }
+                stream_seen = true; stream_start = s_start
+                stream_dur_ts = s_dts; stream_tb = s_tb
+            } else if kind == "packet" {
+                let pts_raw: Option<str> = .None; let dur_raw: Option<str> = .None
+                for j in 1..parts.len() {
+                    let part = parts[j]; let eq = part.find_byte_in(0, part.len(), '=')
+                    if eq < part.len() {
+                        let k = part[0..eq]; let val = part[eq + 1..part.len()]
+                        if k == "pts" { pts_raw = .Some(val.clone()) }
+                        else if k == "duration" { dur_raw = .Some(val.clone()) }
+                    }
+                }
+                let .Some(praw) = pts_raw else { fail proj_failed("'pts'") }
+                let .Some(draw) = dur_raw else { fail proj_failed("'duration'") }
+                let .Some(pts) = proj_pm_py_int_str(praw) else {
+                    fail proj_failed("invalid literal for int() with base 10: '$praw'")
+                }
+                let .Some(pdur) = proj_pm_py_int_str(draw) else {
+                    fail proj_failed("invalid literal for int() with base 10: '$draw'")
+                }
+                if step_opt.is_none() { step_opt = .Some(pdur) }
+                let .Some(step) = step_opt else {
+                    fail proj_failed("irregular, shifted or duplicate picture timestamps")
+                }
+                if step <= 0 { fail proj_failed("irregular, shifted or duplicate picture timestamps") }
+                if pdur != step || pts < expected || pts % step != 0 || pending.contains(pts) {
+                    fail proj_failed("irregular, shifted or duplicate picture timestamps")
+                }
+                let _ = pending.insert(pts)
+                while pending.contains(expected) {
+                    let _ = pending.remove(expected); expected += step
+                }
+                if pending.len() > 32u64 {
+                    fail proj_failed("missing picture or unsupported reorder depth")
+                }
+            }
+        }
+    }
+    if !stream_seen { fail proj_failed(PROJ_RAMP_GRID_FINAL) }
+    let .Some(step) = step_opt else { fail proj_failed(PROJ_RAMP_GRID_FINAL) }
+    if step <= 0 || pending.len() > 0 { fail proj_failed(PROJ_RAMP_GRID_FINAL) }
+    let .Some(sp) = stream_start else { fail proj_failed("'start_pts'") }
+    if sp != "0" { fail proj_failed(PROJ_RAMP_GRID_FINAL) }
+    let .Some(dts_raw) = stream_dur_ts else { fail proj_failed("'duration_ts'") }
+    let .Some(dts) = proj_pm_py_int_str(dts_raw) else {
+        fail proj_failed("invalid literal for int() with base 10: '$dts_raw'")
+    }
+    if expected != dts { fail proj_failed(PROJ_RAMP_GRID_FINAL) }
+    let .Some(tb_raw) = stream_tb else { fail proj_failed("'time_base'") }
+    let tb = proj_ramp_json_fraction(PJson.Str(tb_raw))?
+    let prod = try { rat_mul(rat_from_i64(step), tb)? } catch {
+        RationalError { .. } => fail proj_failed(PROJ_RAMP_GRID_FINAL)
+    }
+    let prod_rate = try { rat_mul(prod, rate)? } catch {
+        RationalError { .. } => fail proj_failed(PROJ_RAMP_GRID_FINAL)
+    }
+    if !rat_eq(prod_rate, rat_one()) { fail proj_failed(PROJ_RAMP_GRID_FINAL) }
+    expected / step
+}
+/// Probe the first audio stream's codec and exact 48 kHz sample range.
+priv fn proj_ramp_audio_stream(path: str)
+    -> ProjRampAudioStream needs { std.sys.Process } fails { ProjError } {
+    let attrs = "stream=codec_name,profile,sample_rate,channels,channel_layout,start_pts,duration_ts,time_base,initial_padding"
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0",
+        "-show_entries", attrs, "-of", "json", path.clone()]
+    cmd.timeout_ns = 25_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffprobe", "cannot probe audio stream"))
+        }
+    }
+    let ok_rc = ran.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok_rc || ran.stderr.len() > 0 { fail proj_failed("cannot probe audio stream") }
+    let data = try { proj_parse_json(ran.stdout)? } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail proj_failed(message)
+        }
+    }
+    let .Some(sv) = pjson_get(data, "streams") else { fail proj_failed("missing audio stream") }
+    if !pjson_truthy(sv) { fail proj_failed("missing audio stream") }
+    let .Arr(streams) = sv else { fail proj_failed("missing audio stream") }
+    if streams.len() == 0 { fail proj_failed("missing audio stream") }
+    let track = pjson_clone(streams[0])
+    let codec = match pjson_get(track, "codec_name") { .Some(v) => pjson_as_str(v) ?? "", .None => "" }
+    let profile_ok = match pjson_get(track, "profile") { .Some(v) => pjson_str_eq(v, "LC"), .None => false }
+    let aac = codec == "aac" && profile_ok
+    let sr_ok = match pjson_get(track, "sample_rate") { .Some(v) => pjson_str_eq(v, "48000"), .None => false }
+    let ch_ok = match pjson_get(track, "channels") {
+        .Some(v) => match v { .Int(n) => n == 2, .Float(x) => x == 2.0, .BigInt(s) => s == "2", _ => false },
+        .None => false
+    }
+    let layout_ok = match pjson_get(track, "channel_layout") { .Some(v) => pjson_str_eq(v, "stereo"), .None => true }
+    if !(aac || codec.starts_with("pcm_")) || !sr_ok || !ch_ok || !layout_ok {
+        fail proj_failed("expected 48 kHz stereo PCM or AAC-LC")
+    }
+    let tb_v = pjson_get(track, "time_base") ?? PJson.Null
+    let tb = try { proj_ramp_json_fraction(tb_v)? } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail proj_failed("missing or invalid audio timing")
+        }
+    }
+    let unit = try { rat_mul(rat_from_i64(48000), tb)? } catch {
+        RationalError { .. } => fail proj_failed("missing or invalid audio timing")
+    }
+    let start_v = pjson_get(track, "start_pts") ?? PJson.Null
+    let .Some(start_i) = proj_pm_json_int(start_v) else {
+        fail proj_failed("missing or invalid audio timing")
+    }
+    let first = try { rat_mul(rat_from_i64(start_i), unit)? } catch {
+        RationalError { .. } => fail proj_failed("missing or invalid audio timing")
+    }
+    let dur_v = pjson_get(track, "duration_ts") ?? PJson.Null
+    let .Some(dur_i) = proj_pm_json_int(dur_v) else {
+        fail proj_failed("missing or invalid audio timing")
+    }
+    let dur_span = try { rat_mul(rat_from_i64(dur_i), unit)? } catch {
+        RationalError { .. } => fail proj_failed("missing or invalid audio timing")
+    }
+    let end = try { rat_add(first, dur_span)? } catch {
+        RationalError { .. } => fail proj_failed("missing or invalid audio timing")
+    }
+    let pad_v = pjson_get(track, "initial_padding") ?? PJson.Int(0)
+    let .Some(padding) = proj_pm_json_int(pad_v) else {
+        fail proj_failed("missing or invalid audio timing")
+    }
+    let range_ok = !rat_le(unit, rat_zero()) && first.den == 1 && end.den == 1
+        && first.num >= 0 && first.num < end.num && end.num < 9007199254740992
+        && padding >= 0
+    if !range_ok { fail proj_failed("expected an integral nonnegative sample range") }
+    ProjRampAudioStream { aac, first: first.num, end: end.num, padding }
+}
+priv fn proj_ramp_source_path(source: ProjMediaMetadata) -> Option<str> {
+    if pjson_has(source.json, "path") { return pjson_as_str(pjson_get(source.json, "path") ?? PJson.Null) }
+    if source.path.len() > 0 && !source.is_comp && !source.is_generator && !source.is_lut { return .Some(source.path.clone()) }
+    .None
+}
+priv fn proj_ramp_movie_frames(source: ProjMediaMetadata, rate: Rational) -> i64 needs { std.sys.Process } fails { ProjError } {
+    let rv = match pjson_get(source.json, "rate") {
+        .Some(v) => v
+        .None => if source.rate.len() > 0 { PJson.Str(source.rate.clone()) } else { fail proj_failed("'rate'") }
+    }
+    let src_rate = proj_ramp_json_fraction(rv)?
+    if !rat_eq(src_rate, rate) { fail proj_failed("source and project rates differ") }
+    let nv = match pjson_get(source.json, "nominal_rate") {
+        .Some(v) => v
+        .None => if source.rate.len() > 0 { PJson.Str(source.rate.clone()) } else { fail proj_failed("'nominal_rate'") }
+    }
+    let nom_rate = proj_ramp_json_fraction(nv)?
+    if !rat_eq(nom_rate, rate) { fail proj_failed("source and project rates differ") }
+    let path = proj_ramp_source_path(source) ?? ""
+    proj_ramp_grid(path, rate)?
+}
+/// Validate the authored ramp window and return the packed ramp JSON.
+priv fn proj_ramp_pack(clip: PJson, source: ProjMediaMetadata, rate: Rational, field: str)
+    -> PJson needs { std.sys.Process } fails { ProjError } {
+    let dur = pjson_get_i64(clip, "duration") ?? 0
+    let clock = proj_ramp_map(clip, dur, rate, field)?
+    let ramp_field = "$field.ramp"
+    let exr_seq = match pjson_get(source.json, "exr_sequence") {
+        .Some(v) => pjson_truthy(v)
+        .None => false
+    }
+    let has_take = pjson_has(source.json, "take")
+    let clip_video = match pjson_get(clip, "video") { .Some(v) => pjson_truthy(v), .None => true }
+    let path_opt = proj_ramp_source_path(source)
+    let frames: i64 = 0
+    if exr_seq || has_take {
+        proj_require(clip_video && source.video, ramp_field,
+                     "speed ramps require enabled video footage")?
+        let .Some(fv) = source.frames else {
+            fail proj_problem("invalid", ramp_field, "invalid take frame count")
+        }
+        proj_require(fv > 0, ramp_field, "invalid take frame count")?
+        frames = fv
+        let srate = match pjson_get(source.json, "rate") {
+            .Some(v) => match v { .Str(s) => s.clone(), _ => source.rate.clone() },
+            .None => source.rate.clone()
+        }
+        if srate.len() > 0 && srate != "0/1" {
+            let parsed = proj_ramp_json_fraction(PJson.Str(srate))?
+            proj_require(rat_eq(parsed, rate), ramp_field,
+                         "ramp requires matching-rate take (${rat_to_str(rate)})")?
+        }
+    } else {
+        proj_require(clip_video && source.video && path_opt.is_some() && !source.still,
+                     ramp_field, "speed ramps require enabled movie footage")?
+        let movie_frames = try { proj_ramp_movie_frames(source, rate)? } catch {
+            ProjError { code, message, .. } => {
+                if code == "not_implemented" { fail proj_delegate(message) }
+                fail proj_problem("invalid", ramp_field,
+                    "ramp requires matching-rate CFR footage (${rat_to_str(rate)}): $message")
+            }
+        }
+        frames = movie_frames
+        let frames_ok = match source.frames { .None => true, .Some(n) => n == frames }
+        let dur_ok = if frames_ok {
+            proj_ramp_seconds_ok(source.seconds, rate, frames)
+        } else { false }
+        proj_require(frames_ok && dur_ok, ramp_field,
+                     "source duration and frame count disagree with the CFR timestamps")?
+    }
+    if rat_gt(clock.source_end, rat_from_i64(frames)) {
+        let p = proj_problem("source_bounds", ramp_field,
+                             "ramp ends at source frame ${rat_to_str(clock.source_end)}, past $frames")
+        let cid = pjson_get(clip, "id") ?? PJson.Null
+        fail proj_problem_with(move p, "clip", move cid)
+    }
+    let has_sound = if pjson_has(clip, "ramp") {
+        let rspec = pjson_get(clip, "ramp") ?? PJson.Null
+        pjson_has(rspec, "sound")
+    } else { false }
+    if has_sound {
+        proj_require(source.audio, "${ramp_field}.sound",
+                     "varispeed requires a source audio stream")?
+        let path_s = match path_opt { .Some(p) => p, .None => "" }
+        let _ = try { proj_ramp_audio_stream(path_s)? } catch {
+            ProjError { code, message, .. } => {
+                if code == "not_implemented" { fail proj_delegate(message) }
+                fail proj_problem("invalid", "${ramp_field}.sound", "varispeed: $message")
+            }
+        }
+    }
+    let packed_keys: Vec<PJson> = []
+    for i in 0..clock.keys.len() {
+        let k = clock.keys[i]; let ke: Vec<PJsonEntry> = []
+        pjson_obj_push(mut ke, "at", PJson.Int(k.at))
+        pjson_obj_push(mut ke, "num", PJson.Int(k.speed.num))
+        pjson_obj_push(mut ke, "den", PJson.Int(k.speed.den))
+        pjson_obj_push(mut ke, "hold", PJson.Bool(k.hold))
+        packed_keys.push(PJson.Obj(move ke))
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "offset", PJson.Int(clock.offset))
+    pjson_obj_push(mut out, "source_frames", PJson.Int(frames))
+    pjson_obj_push(mut out, "keys", PJson.Arr(move packed_keys))
+    PJson.Obj(move out)
+}

@@ -1,0 +1,362 @@
+/// Signed, associated linear Rec.709 plate passes. Share the edit clock and interpolation
+/// rules with the interactive compositor, but never round-trip camera or EXR samples via BGRA.
+/// Cameras, EXR stills and layered EXR sequences bind once into one schedule that the export
+/// and the resident preview both compile.
+namespace bloodshot
+
+/// One probe reports the selected part: 6 words of width, height, compression, chromaticity
+/// tag, widest pixel type and whether the part carries alpha.
+pub fn probe_project_exr_layer(path: str, layer: str) needs { Host, std.sys.Stdio } fails { Error } {
+    let words = std.buf.filled<u64>(6, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 6)
+    if Host.linear_probe_layer(path, layer, mut meta) == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot probe linear plate"))
+    }
+    let width = words.get(0)
+    let height = words.get(1)
+    let zip = if words.get(2) == 0 { "none" } else if words.get(2) == 2 { "zips" } else { "zip" }
+    let tagged = if words.get(3) == 0 { "false" } else { "true" }
+    let pixel_type = if words.get(4) == 2 { "float" } else { "half" }
+    let has_alpha = if words.get(5) == 0 { "false" } else { "true" }
+    if !bloodshot.write_stdout("{\"width\":$width,\"height\":$height,\"compression\":\"$zip\",\"tagged\":$tagged,\"pixel_type\":\"$pixel_type\",\"has_alpha\":$has_alpha}\n") {
+        fail err(ErrorKind.Io, "cannot report EXR metadata")
+    }
+}
+
+pub fn probe_project_exr(path: str) needs { Host, std.sys.Stdio } fails { Error } {
+    probe_project_exr_layer(path, "")?
+}
+
+@derive(std.Json)
+priv struct ProjectOpticalGlow {
+    strength: f32
+    radius: f32
+    threshold: f32
+    knee: f32
+    tint: Vec<f32>
+}
+
+/// A signed EXR take: kind 0 is one still file, 1 a frame pattern, 2 a list of frame paths.
+@derive(std.Json)
+priv struct ProjectExrSequence {
+    kind: u32
+    frame_origin: i64 = 0
+    count: u64
+    spec: str
+    layer: str = ""
+}
+
+/// The renderer's blend modes: OVER, EMIT, MULTIPLY and MATTE in that order.
+priv struct LinearStyle {
+    ramp: Option<ProjectRamp> = .None
+    opacity: ProjectTransform
+    exposure: Vec<ProjectKnot>
+    mode: u32
+}
+
+priv fn linear_style(c: ProjectClip, i: u64) -> LinearStyle fails { Error } {
+    if c.comp != 0u32 { fail err(ErrorKind.Cli, "clips[$i].comp: precomps require the Metal renderer") }
+    if c.picture_clock && c.exr_seq == 0 { fail err(ErrorKind.Cli, "clips[$i]: picture clock requires an EXR sequence") }
+    if c.parent != -1 || c.matte_route != 0 || c.adjustment || c.pan.is_some() || c.generator.is_some() || c.gradient.is_some()
+        || c.particles.is_some() || c.glyph.is_some() || c.pin.is_some() || c.path.is_some() {
+        fail err(ErrorKind.Cli, "clips[$i]: linear rendering requires an independent camera or EXR plate")
+    }
+    if !(c.opacity >= 0.0 && c.opacity <= 1.0) {
+        fail err(ErrorKind.Cli, "clips[$i]: expected opacity in 0..1")
+    }
+    let mode = match c.blend {
+        "normal" => 0u32
+        "add" => 1u32
+        "multiply" => 2u32
+        "matte" => 3u32
+        _ => fail err(ErrorKind.Cli, "clips[$i]: expected normal, add, multiply or matte blending")
+    }
+    for curve in c.curves {
+        if curve.name != "opacity" { fail err(ErrorKind.Cli, "clips[$i]: linear plates only animate opacity and exposure") }
+    }
+    let exposure: Vec<ProjectKnot> = []
+    for fx in c.effects {
+        if c.effects.len() != 1 || fx.kind != "exposure" || fx.args.len() != 1 || fx.args[0] != 0.0
+            || fx.curves.len() != 1 || fx.curves[0].name != "stops" {
+            fail err(ErrorKind.Cli, "clips[$i]: expected a single exposure track")
+        }
+        let count = fx.curves[0].keys.len()
+        if count == 0 || count > 65_536 { fail err(ErrorKind.Cli, "clips[$i]: expected 1..65536 exposure keys") }
+        exposure.reserve(count)
+        for j in 0..count { exposure.push(project_knot(fx.curves[0], j, -16.0, 16.0)?) }
+    }
+    LinearStyle { opacity: compile_project_transform(c.curves.clone())?, exposure, mode }
+}
+
+/// Cameras take the two slot ids; every EXR source takes a sequence slot above them, stills
+/// first and then the authored sequences in order. Export and preview both bind through here.
+priv fn linear_bind_sources(handle: u64, p: ProjectManifest) -> (Vec<u64>, Vec<u64>) needs { Host } fails { Error } {
+    if p.files.len() > 2 || p.images.len() + p.exr_sequences.len() > 16 {
+        fail err(ErrorKind.Cli, "linear: expected at most two cameras and sixteen EXR sources")
+    }
+    let cameras: Vec<u64> = Vec.with_capacity(p.files.len())
+    for i in 0..p.files.len() {
+        let n = Host.linear_bind(handle, i.to_u32(), p.files[i])
+        if n == 0 { fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "files[$i]")) }
+        cameras.push(n)
+    }
+    let plates: Vec<u64> = Vec.with_capacity(p.images.len() + p.exr_sequences.len())
+    for i in 0..p.images.len() {
+        let n = Host.linear_bind_seq(handle, i.to_u32(), 0u32, 0i64, 1u64, p.images[i], "")
+        if n == 0 { fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "images[$i]")) }
+        plates.push(n)
+    }
+    // Sequence slots follow the legacy stills; each entry is that source's usable frame count.
+    for j in 0..p.exr_sequences.len() {
+        let slot = (p.images.len() + j).to_u32()
+        let n = Host.linear_bind_seq(handle, slot, p.exr_sequences[j].kind,
+            p.exr_sequences[j].frame_origin, p.exr_sequences[j].count, p.exr_sequences[j].spec,
+            p.exr_sequences[j].layer)
+        if n == 0 { fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "exr_sequences[$j]")) }
+        plates.push(n)
+    }
+    (cameras, plates)
+}
+
+/// A still addresses picture 0 of its own slot. A sequence either follows the project clock,
+/// replays the authored ramp or runs its scalar speed, which may freeze or reverse.
+priv fn linear_layer(p: ProjectManifest, c: ProjectClip, i: u64, cams: [u64], plates: [u64])
+    -> (ProjectLayer, LinearStyle) fails { Error } {
+    if c.duration == 0 || c.at > std.u64.MAX - c.duration || c.at >= p.end || c.at + c.duration <= p.start {
+        fail err(ErrorKind.Cli, "clips[$i]: expected a positive overlapping interval")
+    }
+    let rect = project_rect(c.rect.view_of(), i, "rect")?
+    let crop = project_rect(c.crop.view_of(), i, "crop")?
+    if rect.x != 0.0 || rect.y != 0.0 || rect.w != p.width.to_f32() || rect.h != p.height.to_f32()
+        || crop.w != 0.0 || crop.h != 0.0 {
+        fail err(ErrorKind.Cli, "clips[$i]: linear rendering requires uncropped canvas-size plates")
+    }
+    let clock = project_clock(p, c, i)?
+    let style = linear_style(c, i)?
+    let slot: u64 = 0
+    if c.image != 0 {
+        if c.exr_seq != 0 || c.image.to_u64() > p.images.len() || c.file != 0 || c.ramp.is_some() {
+            fail err(ErrorKind.Cli, "clips[$i]: invalid linear EXR source")
+        }
+        slot = 1 + c.image.to_u64()
+    } else if c.exr_seq != 0 {
+        if c.file != 0 || c.exr_seq.to_u64() > p.exr_sequences.len() {
+            fail err(ErrorKind.Cli, "clips[$i]: invalid linear EXR sequence")
+        }
+        let index = p.images.len() + c.exr_seq.to_u64() - 1
+        if index >= plates.len { fail err(ErrorKind.Cli, "clips[$i]: invalid linear EXR sequence slot") }
+        slot = 2 + index
+        let frames = plates[index]
+        if c.picture_clock {
+            if c.ramp.is_some() || c.reverse || c.speed_num != 1 || c.speed_den != 1 {
+                fail err(ErrorKind.Cli, "clips[$i].picture_clock: expected a 1x EXR sequence without a ramp")
+            }
+            // A picture-clock take advances one authored frame per project frame from source_in.
+            if clock.first >= frames || c.duration > frames - clock.first {
+                fail err(ErrorKind.Cli, "clips[$i]: source picture past EXR sequence end")
+            }
+        } else if c.ramp is .Some(r) {
+            if c.speed_num != 1 || c.speed_den != 1 || r.source_frames != frames {
+                fail err(ErrorKind.Cli, "clips[$i]: invalid EXR sequence ramp clock")
+            }
+            style.ramp = .Some(project_ramp_map(r, i, clock, c.duration, frames)?)
+        } else if project_ticks(clock, if clock.reverse { 0u64 } else { c.duration - 1 }) / clock.scale >= frames {
+            fail err(ErrorKind.Cli, "clips[$i]: source picture past EXR sequence end")
+        }
+    } else {
+        slot = c.file
+        if slot >= cams.len { fail err(ErrorKind.Cli, "clips[$i]: invalid camera slot") }
+        if c.ramp is .Some(r) {
+            if c.speed_num != 1 || c.speed_den != 1 || r.source_frames != cams[slot] {
+                fail err(ErrorKind.Cli, "clips[$i]: invalid camera ramp clock")
+            }
+            style.ramp = .Some(project_ramp_map(r, i, clock, c.duration, cams[slot])?)
+        } else if project_ticks(clock, if clock.reverse { 0u64 } else { c.duration - 1 }) / clock.scale >= cams[slot] {
+            fail err(ErrorKind.Cli, "clips[$i]: source picture past camera end")
+        }
+    }
+    let layer = ProjectLayer {
+        index: i, triangles: 0, strokes: 0, particles: ProjectParticleBudget {}, slot, image: c.image
+        exr_seq: c.exr_seq, picture_clock: c.picture_clock, at: c.at, end: c.at + c.duration, duration: c.duration
+        clock, rect, crop, opacity: c.opacity
+    }
+    (layer, move style)
+}
+
+/// Compile every clip against the bound sources, then prove no start carries more than the
+/// eight plates the linear stack holds.
+priv fn linear_compile_schedule(p: ProjectManifest, cams: [u64], plates: [u64])
+    -> (Vec<ProjectLayer>, Vec<LinearStyle>, Vec<ProjectRun>, Vec<u64>, u64) fails { Error } {
+    let layers: Vec<ProjectLayer> = Vec.with_capacity(p.clips.len())
+    let styles: Vec<LinearStyle> = Vec.with_capacity(p.clips.len())
+    for i in 0..p.clips.len() {
+        let (layer, style) = linear_layer(p, p.clips[i], i, cams, plates)?
+        layers.push(layer)
+        styles.push(move style)
+    }
+    let (runs, ids, _) = project_runs(layers.view_of(), p.start)?
+    let peak: u64 = 0
+    for run in runs {
+        let active = run_ids(runs.view_of(), ids.view_of(), run.at)
+        if active.len > 8 { fail err(ErrorKind.Cli, "frame ${run.at}: more than eight linear plates") }
+        peak = std.num.max<u64>(peak, active.len)
+    }
+    (layers, styles, runs, ids, peak)
+}
+
+priv fn draw_linear_plate(handle: u64, layer: ProjectLayer, style: LinearStyle, frame: u64)
+    needs { Host } fails { Error } {
+    let local = frame - layer.at
+    let alpha = layer.opacity * style.opacity.sample(local.to_f64()).opacity
+    if alpha <= 0.0 { return }
+    let clock = layer.clock
+    let picture = if layer.image != 0 { 0u64 } else if layer.picture_clock {
+        clock.first + local
+    } else if style.ramp is .Some(r) {
+        ramp_picture(r, local)
+    } else { project_ticks(clock, local) / clock.scale }
+    let stops = if style.exposure.is_empty() { 0.0f32 } else {
+        sample_project_keys(style.exposure.view_of(), local.to_f64())
+    }
+    if Host.linear_draw_mode(handle, layer.slot.to_u32(), picture, alpha, stops, style.mode) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "clips[${layer.index}] at frame $frame"))
+    }
+}
+
+/// An empty output compiles and binds all sources for preflight. Only the private render
+/// stage can start an encoder, and every failed pass unwinds the reader and writer together.
+priv fn linear_project(p: ProjectManifest, out: str) needs { Host, std.sys.Stdio } fails { Error } {
+    let _ = project_spec(p)?
+    let count = p.end - p.start
+    if p.rate_num > 2_147_483_647 || p.rate_den > 2_147_483_647 || count > 4_294_967_295
+        || p.width > 4096u32 || p.height > 4096u32 || p.width.to_u64() * p.height.to_u64() > 4096 * 2160 {
+        fail err(ErrorKind.Cli, "linear: expected a 32-bit movie clock and up to 4096 x 2160 pixels by area")
+    }
+    let sequence = p.codec == "exr_sequence"
+    if sequence && count > 10_000 {
+        fail err(ErrorKind.Cli, "linear: an EXR sequence requires 1..10000 frames")
+    }
+    if (!sequence && p.codec != "prores" && !(p.codec == "exr" && count == 1)) || p.draft || p.video_bitrate_kbps != 0
+        || p.proof_rgb.is_some() || (p.shutter_deg > 0 && p.shutter_samples > 1) {
+        fail err(ErrorKind.Cli, "linear: expected ProRes, one EXR or an EXR sequence, without shutter, draft, bitrate or proof background")
+    }
+    if p.files.len() > 2 || p.images.len() + p.exr_sequences.len() > 16
+        || !p.comps.is_empty() || !p.groups.is_empty() || !p.luts.is_empty() || !p.surfaces.is_empty() {
+        fail err(ErrorKind.Cli, "linear: at most two cameras and sixteen EXR sources, without groups or LUTs")
+    }
+    let handle = Host.linear_open(p.width, p.height, p.rate_num.to_u32(), p.rate_den.to_u32(), u32_flag(p.transparent))
+    if handle == 0 { fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot start linear renderer")) }
+    defer Host.linear_close(handle)
+    if p.optical_glow is .Some(g) {
+        if Host.linear_optical_glow(handle, g.strength, g.radius, g.threshold, g.knee, g.tint.view_of()) == 0 {
+            fail err(ErrorKind.Cli, host_err_text(HostErrorChannel.Media, "invalid optical_glow"))
+        }
+    }
+    let (camera_frames, exr_frames) = linear_bind_sources(handle, p)?
+    let (layers, styles, runs, ids, peak) = linear_compile_schedule(p, camera_frames.view_of(), exr_frames.view_of())?
+    let report = ProjectCapacity {
+        video_sources: camera_frames.len(), image_sources: exr_frames.len(), custom_fonts: 0
+        peak_layers: peak, peak_triangles: 0
+    }
+    if out.len == 0 {
+        if !bloodshot.write_stdout("${std.json.encode(report)}\n") { fail err(ErrorKind.Io, "cannot write linear capacity") }
+        return
+    }
+    let opened = if sequence {
+        // Output mode 2 prefixes the directory bytes with the absolute [start, end)
+        // as two little-endian u64s. The existing emit loop still owns the clock.
+        let dest: Vec<u8> = Vec.with_capacity(16 + out.len)
+        for i in 0..8 { dest.push(((p.start >> (8 * i)) & 255).to_u8()) }
+        for i in 0..8 { dest.push(((p.end >> (8 * i)) & 255).to_u8()) }
+        for i in 0..out.len { dest.push(out.byte(i)) }
+        Host.linear_output(handle, 2u32, dest.view_of())
+    } else { Host.linear_output(handle, u32_flag(p.codec == "exr"), out) }
+    if opened == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot start linear output"))
+    }
+    let hex_buf = std.buf.filled<u8>(64, 0u8)
+    for frame in p.start..p.end {
+        for id in run_ids(runs.view_of(), ids.view_of(), frame) {
+            if frame < layers[id].end { draw_linear_plate(handle, layers[id], styles[id], frame)? }
+        }
+        // A hash receipt names the signed plate the encoder just took, like the Metal path.
+        if p.frame_hashes {
+            let hex = std.buf.slice_mut<u8>(mut hex_buf, 0, 64)
+            if Host.linear_emit_hash(handle, mut hex) == 0 {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot emit linear frame $frame"))
+            }
+            let digest = std.text.from_utf8_lossy(std.buf.slice<u8>(hex_buf, 0, 64))
+            if !bloodshot.write_stdout("frame-sha256 $frame $digest\n") { fail err(ErrorKind.Io, "cannot report linear frame hash") }
+        } else if Host.linear_emit(handle) == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot emit linear frame $frame"))
+        }
+        let done = frame - p.start + 1
+        if done % 30 == 0 && done < count { std.sys.Stdio.eprintln("render: frame $done/$count") }
+    }
+    if Host.linear_finish(handle) == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot finish linear output"))
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn lin_test_clip(
+    exr_seq: u32,
+    comp: u32,
+    picture_clock: bool,
+    speed_num: u64,
+    speed_den: u64,
+    reverse: bool,
+    move ramp: Option<ProjectRampSpec>,
+) -> ProjectClip {
+    ProjectClip {
+        ramp: move ramp, comp, exr_seq, file: 0, at: 0, duration: 2, source_in: 4
+        speed_num, speed_den, reverse, picture_clock
+        rect: [0.0f32, 0.0, 16.0, 16.0], crop: [0.0f32, 0.0, 0.0, 0.0]
+        opacity: 1.0, blend: "normal", effects: [], curves: []
+    }
+}
+
+priv fn lin_test_manifest(move clip: ProjectClip) -> ProjectManifest {
+    ProjectManifest {
+        high_depth: true, width: 16u32, height: 16u32, rate_num: 24, rate_den: 1, start: 0, end: 4
+        codec: "prores", quality: 90u8, files: ["/tmp/cam.mov"]
+        exr_sequences: [ProjectExrSequence { kind: 0u32, count: 16, spec: "/tmp/seq.exr" }]
+        clips: [move clip]
+    }
+}
+
+test "project linear: linear_layer rejects retimed, reversed or ramped picture_clock and comp clips" {
+    let ok_clip = lin_test_clip(1u32, 0u32, true, 1, 1, false, .None)
+    let ok_p = lin_test_manifest(move ok_clip)
+    let (layer, _) = linear_layer(ok_p, ok_p.clips[0], 0, [16u64], [16u64])?
+    assert layer.picture_clock && layer.exr_seq == 1u32
+
+    let ramp = ProjectRampSpec {
+        offset: 0, source_frames: 16
+        keys: [
+            ProjectRateKey { at: 0, num: 1, den: 1u32 },
+            ProjectRateKey { at: 2, num: 1, den: 1u32 },
+        ]
+    }
+    let bad_clips: [ProjectClip; 6] = [
+        lin_test_clip(1u32, 0u32, true, 2, 1, false, .None),
+        lin_test_clip(1u32, 0u32, true, 1, 2, false, .None),
+        lin_test_clip(1u32, 0u32, true, 0, 1, false, .None),
+        lin_test_clip(1u32, 0u32, true, 1, 1, true, .None),
+        lin_test_clip(1u32, 0u32, true, 1, 1, false, .Some(move ramp)),
+        lin_test_clip(0u32, 1u32, false, 1, 1, false, .None),
+    ]
+    for c in move bad_clips {
+        let p = lin_test_manifest(move c)
+        let rejected = try { let _ = linear_layer(p, p.clips[0], 0, [16u64], [16u64])?; false } catch {
+            Error { kind, .. } => kind is ErrorKind.Cli
+        }
+        assert rejected
+    }
+    // Non-picture-clock EXR sequence still allows reversal within bounds.
+    let rev_clip = lin_test_clip(1u32, 0u32, false, 1, 1, true, .None)
+    let rev_p = lin_test_manifest(move rev_clip)
+    let (rev_layer, _) = linear_layer(rev_p, rev_p.clips[0], 0, [16u64], [16u64])?
+    assert rev_layer.clock.reverse && !rev_layer.picture_clock
+}

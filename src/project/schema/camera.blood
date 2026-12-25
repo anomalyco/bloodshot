@@ -1,0 +1,542 @@
+/// Fit a fixed-intrinsics pinhole camera to a measured planar track.
+///
+/// Covers plane homography solve, Rodrigues
+/// rotation, Levenberg-Marquardt refinement, and the `camera` CLI reply.
+namespace bloodshot
+
+priv const PROJ_CAM_ASSUME_IMAGE: str =
+    "Zero-based pixel centers, +x right, +y down. Fixed pinhole, square pixels, zero skew, no distortion correction."
+priv const PROJ_CAM_ASSUME_WORLD: str = "Static rectangle centered at the origin, +X right, +Y toward the far (TL-TR) edge, +Z up."
+priv const PROJ_CAM_ASSUME_MATRIX: str = "Blender matrix_world in meters: 4x4 rows, column vectors, local -Z view and +Y up."
+priv const PROJ_CAM_ASSUME_RESIDUAL: str =
+    "RMS 2D reprojection distance to the measured homography on a uniform 5x5 rectangle grid including edges. Measures pinhole fit, not tracking accuracy."
+priv const PROJ_CAM_ASSUME_VALID: str =
+    "Independent front-facing solution with positive depth. On loss or failed solve, camera_to_world and residual_px are null; no interpolation."
+
+priv struct ProjCamPose {
+    a: [f64; 3],
+    b: [f64; 3],
+    t: [f64; 3]
+}
+@derive(Copy)
+priv struct ProjCamSample { x: f64, y: f64, u: f64, v: f64 }
+priv struct ProjCamPlane {
+    c0: [f64; 3],
+    c1: [f64; 3],
+    c2: [f64; 3]
+}
+
+/// 2^exp for -1074 <= exp <= 1023.
+priv fn proj_cam_pow2(exp: i64) -> f64 {
+    if exp >= -1022 { return std.f64.from_bits((exp + 1023).to_u64() << 52) }
+    std.f64.from_bits(1u64 << (exp + 1074).to_u64())
+}
+
+/// C frexp exponent of a positive finite double.
+priv fn proj_cam_frexp_exp(x: f64) -> i64 {
+    let bits = std.f64.to_bits(x)
+    let exp_field = ((bits >> 52) & 0x7ffu64).to_i64()
+    if exp_field != 0 { return exp_field - 1022 }
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    if frac == 0u64 { return 0 }
+    let hi: i64 = 0
+    for k in 0..52 { if (frac & (1u64 << k)) != 0u64 { hi = k.to_i64() } }
+    hi - 1073
+}
+
+/// Overflow-safe 3D Euclidean norm using scaled Dekker-split squaring.
+priv fn proj_cam_hypot3(v: [f64; 3]) -> f64 {
+    let c0 = std.f64.abs(v[0])
+    let c1 = std.f64.abs(v[1])
+    let c2 = std.f64.abs(v[2])
+    let coords: [f64; 3] = [c0, c1, c2]
+    let max = 0.0
+    let found_nan = false
+    for i in 0..3 {
+        let x = coords[i]
+        if std.f64.is_nan(x) { found_nan = true }
+        if x > max { max = x }
+    }
+    if max == std.f64.INFINITY { return max }
+    if found_nan { return std.f64.NAN }
+    if max == 0.0 { return max }
+    let max_e = proj_cam_frexp_exp(max)
+    if max_e < -1023 {
+        let dbmin = std.f64.MIN_POSITIVE
+        let scaled: [f64; 3] = [c0 / dbmin, c1 / dbmin, c2 / dbmin]
+        return dbmin * proj_cam_hypot3(scaled)
+    }
+    let scale = proj_cam_pow2(-max_e)
+    let csum = 1.0
+    let frac1 = 0.0
+    let frac2 = 0.0
+    for i in 0..3 {
+        let x = coords[i] * scale
+        let pz = x * x
+        let pzz = std.f64.fma(x, x, -pz)
+        let sx = csum + pz
+        let sy = (csum - sx) + pz
+        csum = sx
+        frac1 = frac1 + pzz
+        frac2 = frac2 + sy
+    }
+    let h0 = std.f64.sqrt((csum - 1.0) + (frac1 + frac2))
+    let nh = -h0
+    let qz = nh * h0
+    let qzz = std.f64.fma(nh, h0, -qz)
+    let ux = csum + qz
+    let uy = (csum - ux) + qz
+    csum = ux
+    frac1 = frac1 + qzz
+    frac2 = frac2 + uy
+    let xdiff = (csum - 1.0) + (frac1 + frac2)
+    let h = h0 + xdiff / (2.0 * h0)
+    h / scale
+}
+
+priv fn proj_cam_dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let s = 0.0
+    s = s + a[0] * b[0]
+    s = s + a[1] * b[1]
+    s = s + a[2] * b[2]
+    s
+}
+
+priv fn proj_cam_cross(a: [f64; 3], b: [f64; 3])
+    -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+priv fn proj_cam_unit(v: [f64; 3]) -> [f64; 3] fails { ProjError } {
+    let length = proj_cam_hypot3(v)
+    if length == 0.0 { fail proj_problem("cam_arith", "", "float division by zero") }
+    [v[0] / length, v[1] / length, v[2] / length]
+}
+
+/// Pivoted Gauss-Jordan elimination on an n-row augmented (n+1)-column matrix.
+priv fn proj_cam_solve(mut rows: Vec<f64>, n: u64) -> Vec<f64> fails { ProjError } {
+    let w = n + 1
+    for i in 0..n {
+        let pivot = i
+        let best = std.f64.abs(rows[i * w + i])
+        let j0 = i + 1
+        for j in j0..n {
+            let v = std.f64.abs(rows[j * w + i])
+            if v > best { best = v; pivot = j }
+        }
+        if pivot != i {
+            for k in 0..w {
+                let tmp = rows[i * w + k]
+                rows[i * w + k] = rows[pivot * w + k]
+                rows[pivot * w + k] = tmp
+            }
+        }
+        let d = rows[i * w + i]
+        if d == 0.0 || !std.f64.is_finite(d) {
+            fail proj_problem("cam_value", "", "singular system")
+        }
+        for k in 0..w { rows[i * w + k] = rows[i * w + k] / d }
+        for j in 0..n {
+            if i != j {
+                let factor = rows[j * w + i]
+                for k in 0..w { rows[j * w + k] = rows[j * w + k] - factor * rows[i * w + k] }
+            }
+        }
+    }
+    let out: Vec<f64> = []
+    for i in 0..n { out.push(rows[i * w + n]) }
+    out
+}
+
+priv fn proj_cam_plane(corners: [f64], w: f64, h: f64) -> ProjCamPlane fails { ProjError } {
+    let rows: Vec<f64> = []
+    let wx: [f64; 4] = [-w, w, w, -w]
+    let wy: [f64; 4] = [h, h, -h, -h]
+    for i in 0..4 {
+        let x = wx[i]; let y = wy[i]
+        let u = corners[2 * i]; let v = corners[2 * i + 1]
+        rows.push(x)
+        rows.push(y)
+        rows.push(1.0)
+        rows.push(0.0)
+        rows.push(0.0)
+        rows.push(0.0)
+        rows.push(-u * x); rows.push(-u * y); rows.push(u)
+        rows.push(0.0)
+        rows.push(0.0)
+        rows.push(0.0)
+        rows.push(x)
+        rows.push(y)
+        rows.push(1.0)
+        rows.push(-v * x); rows.push(-v * y); rows.push(v)
+    }
+    let sol = proj_cam_solve(mut rows, 8u64)?
+    ProjCamPlane {
+        c0: [sol[0], sol[3], sol[6]],
+        c1: [sol[1], sol[4], sol[7]],
+        c2: [sol[2], sol[5], 1.0],
+    }
+}
+
+priv fn proj_cam_rotate(v: [f64; 3], omega: [f64; 3])
+    -> [f64; 3] fails { ProjError } {
+    let angle = proj_cam_hypot3(omega)
+    if angle == 0.0 { return v }
+    let axis = proj_cam_unit(omega)?
+    if !std.f64.is_finite(angle) && !std.f64.is_nan(angle) {
+        fail proj_problem("cam_value", "", "math domain error")
+    }
+    let c = std.f64.cos(angle); let s = std.f64.sin(angle)
+    let along = (1.0 - c) * proj_cam_dot3(axis, v)
+    let cr = proj_cam_cross(axis, v)
+    [c * v[0] + s * cr[0] + along * axis[0],
+     c * v[1] + s * cr[1] + along * axis[1],
+     c * v[2] + s * cr[2] + along * axis[2]]
+}
+
+priv fn proj_cam_push_jac(mut rows: Vec<f64>, q: [f64; 3], g: [f64; 3], miss: f64) {
+    let cr = proj_cam_cross(q, g)
+    rows.push(cr[0]); rows.push(cr[1]); rows.push(cr[2])
+    rows.push(g[0])
+    rows.push(g[1])
+    rows.push(g[2])
+    rows.push(miss)
+}
+
+priv fn proj_cam_evaluate(pose: ProjCamPose, samples: [ProjCamSample], focal: f64) -> (f64, Vec<f64>) {
+    let ab = proj_cam_cross(pose.a, pose.b)
+    if proj_cam_dot3(ab, pose.t) >= 0.0 { return (std.f64.INFINITY, []) }
+    let rows: Vec<f64> = []
+    let error = 0.0
+    for si in 0..samples.len() {
+        let smp = samples[si]
+        let x = smp.x; let y = smp.y
+        let q: [f64; 3] = [
+            x * pose.a[0] + y * pose.b[0],
+            x * pose.a[1] + y * pose.b[1],
+            x * pose.a[2] + y * pose.b[2],
+        ]
+        let X = q[0] + pose.t[0]
+        let Y = q[1] + pose.t[1]
+        let Z = q[2] + pose.t[2]
+        if Z <= 0.0 { return (std.f64.INFINITY, []) }
+        let scale = focal / Z
+        let du = smp.u - X * scale
+        let dv = smp.v - Y * scale
+        error = error + (du * du + dv * dv)
+        proj_cam_push_jac(mut rows, q, [scale, 0.0, ((-X) * scale) / Z], du)
+        proj_cam_push_jac(mut rows, q, [0.0, scale, ((-Y) * scale) / Z], dv)
+    }
+    (error, rows)
+}
+
+priv fn proj_cam_refine(pose0: ProjCamPose, samples: [ProjCamSample], focal: f64) -> (ProjCamPose, f64) fails { ProjError } {
+    let (err0, rows0) = proj_cam_evaluate(pose0, samples, focal)
+    if !std.f64.is_finite(err0) { fail proj_problem("cam_value", "", "invalid depth or facing") }
+    let pose = pose0
+    let error = err0
+    let rows = rows0
+    let damping = 1e-4
+    let converged = false
+    let mrows = samples.len() * 2
+    for _ in 0..32 {
+        if error < 1e-18 { converged = true; break }
+        let normal: Vec<f64> = []
+        for i in 0..6 {
+            for j in 0..7 {
+                let s = 0.0
+                for r in 0..mrows { s = s + rows[r * 7 + i] * rows[r * 7 + j] }
+                normal.push(s)
+            }
+        }
+        for i in 0..6 { normal[i * 7 + i] = normal[i * 7 + i] * (1.0 + damping) }
+        let step = proj_cam_solve(mut normal, 6u64)?
+        let omega: [f64; 3] = [step[0], step[1], step[2]]
+        let na = proj_cam_rotate(pose.a, omega)?
+        let nb = proj_cam_rotate(pose.b, omega)?
+        let nt: [f64; 3] = [pose.t[0] + step[3], pose.t[1] + step[4], pose.t[2] + step[5]]
+        let candidate = ProjCamPose { a: na, b: nb, t: nt }
+        let (trial, jacobian) = proj_cam_evaluate(candidate, samples, focal)
+        let change = error - trial
+        if change > 0.0 {
+            pose = candidate
+            error = trial
+            rows = jacobian
+            damping = damping * 0.25
+        } else {
+            damping = damping * 10.0
+        }
+        if std.f64.abs(change) < 1e-12 * std.f64.max(1.0, error) {
+            converged = true
+            break
+        }
+    }
+    if !converged { fail proj_problem("cam_value", "", "fit did not converge") }
+    (pose, std.f64.sqrt(error / (samples.len().to_f64())))
+}
+
+@derive(Copy)
+priv struct ProjCamFitSpec { w: f64, h: f64, focal: f64, cx: f64, cy: f64 }
+
+priv fn proj_cam_fit(plane: ProjCamPlane, motion: PJson, spec: ProjCamFitSpec)
+    -> (PJson, f64) fails { ProjError } {
+    let w = spec.w; let h = spec.h
+    let focal = spec.focal
+    let cx = spec.cx; let cy = spec.cy
+    let mrows = pjson_arr_items(motion)
+    let m: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in 0..3 {
+        let cells = pjson_arr_items(mrows[r])
+        for c in 0..3 { m[r * 3 + c] = pjson_as_f64(cells[c]) ?? 0.0 }
+    }
+    let pcols: [f64; 9] = [
+        plane.c0[0], plane.c0[1], plane.c0[2],
+        plane.c1[0], plane.c1[1], plane.c1[2],
+        plane.c2[0], plane.c2[1], plane.c2[2],
+    ]
+    let uvwk: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for ci in 0..3 {
+        let u = 0.0
+        u = u + m[0] * pcols[ci * 3]; u = u + m[1] * pcols[ci * 3 + 1]; u = u + m[2] * pcols[ci * 3 + 2]
+        let v = 0.0
+        v = v + m[3] * pcols[ci * 3]; v = v + m[4] * pcols[ci * 3 + 1]; v = v + m[5] * pcols[ci * 3 + 2]
+        let ww = 0.0
+        ww = ww + m[6] * pcols[ci * 3]; ww = ww + m[7] * pcols[ci * 3 + 1]; ww = ww + m[8] * pcols[ci * 3 + 2]
+        uvwk[ci * 3] = (u - cx * ww) / focal
+        uvwk[ci * 3 + 1] = (v - cy * ww) / focal
+        uvwk[ci * 3 + 2] = ww
+    }
+    let a0: [f64; 3] = [uvwk[0], uvwk[1], uvwk[2]]
+    let b0: [f64; 3] = [uvwk[3], uvwk[4], uvwk[5]]
+    let t0: [f64; 3] = [uvwk[6], uvwk[7], uvwk[8]]
+    let samples: Vec<ProjCamSample> = []
+    for yi in 0..5 {
+        let y = ((yi.to_i64() - 2).to_f64() * h) / 2.0
+        for xi in 0..5 {
+            let x = ((xi.to_i64() - 2).to_f64() * w) / 2.0
+            let X = x * a0[0] + y * b0[0] + t0[0]
+            let Y = x * a0[1] + y * b0[1] + t0[1]
+            let Z = x * a0[2] + y * b0[2] + t0[2]
+            if Z * t0[2] <= 0.0 {
+                fail proj_problem("cam_value", "", "rectangle crosses the projective horizon")
+            }
+            samples.push(ProjCamSample { x: x, y: y, u: focal * X / Z, v: focal * Y / Z })
+        }
+    }
+    let den = proj_cam_hypot3(a0) + proj_cam_hypot3(b0)
+    if den == 0.0 { fail proj_problem("cam_arith", "", "float division by zero") }
+    let scale = std.f64.copysign(2.0 / den, t0[2])
+    let right = proj_cam_unit([scale * a0[0], scale * a0[1], scale * a0[2]])?
+    let ab_unit = proj_cam_unit(proj_cam_cross(a0, b0))?
+    let up = proj_cam_cross(ab_unit, right)
+    let init = ProjCamPose { a: right, b: up, t: [scale * t0[0], scale * t0[1], scale * t0[2]] }
+    let (refined, rms) = proj_cam_refine(init, samples.view_of(), focal)?
+    let ca = proj_cam_cross(refined.a, refined.b)
+    let axes: Vec<[f64; 3]> = [refined.a, refined.b, ca]
+    let out_rows: Vec<PJson> = []
+    for ai in 0..3 {
+        let axis = axes[ai]
+        let row: Vec<PJson> = [
+            PJson.Float(axis[0]), PJson.Float(-axis[1]), PJson.Float(-axis[2]),
+            PJson.Float(-proj_cam_dot3(axis, refined.t)),
+        ]
+        out_rows.push(PJson.Arr(move row))
+    }
+    let last: Vec<PJson> = [PJson.Int(0), PJson.Int(0), PJson.Int(0), PJson.Int(1)]
+    out_rows.push(PJson.Arr(move last))
+    (PJson.Arr(move out_rows), rms)
+}
+
+priv fn proj_cam_parse_f64_arg(text: str, flag: str) -> f64 fails { ProjError } {
+    let t = text.trim().clone()
+    let low = proj_ascii_lower(t)
+    let neg = low.starts_with("-")
+    let body = if neg || low.starts_with("+") { low[1..low.len()].clone() } else { low.clone() }
+    if body == "inf" || body == "infinity" {
+        if neg { return std.f64.NEG_INFINITY }
+        return std.f64.INFINITY
+    }
+    if body == "nan" { return std.f64.NAN }
+    try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => fail proj_delegate("invalid $flag $text")
+    }
+}
+
+priv fn proj_cam_take_floats(args: [str], mut i: u64, flag: str, count: u64) -> Vec<f64> fails { ProjError } {
+    if i + count >= args.len() { fail proj_delegate("expected $count values for $flag") }
+    let out: Vec<f64> = []
+    for k in 0..count {
+        let tok = args[i + 1 + k]
+        if tok.starts_with("--") { fail proj_delegate("expected $count values for $flag") }
+        out.push(proj_cam_parse_f64_arg(tok, flag)?)
+    }
+    i = i + count
+    out
+}
+
+/// Native `project camera` CLI dispatch.
+priv fn proj_dispatch_camera(args: [str]) -> str needs { std.sys.Fs } fails { ProjError } {
+    let track_arg: Option<str> = .None
+    let corners_arg: Option<Vec<f64>> = .None
+    let size_arg: Option<Vec<f64>> = .None
+    let focal_arg: Option<f64> = .None
+    let principal_arg: Option<Vec<f64>> = .None
+    let start_arg: Option<i64> = .None
+    let end_arg: Option<i64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1
+            continue
+        } else if a == "--track" || a.starts_with("--track=") {
+            track_arg = .Some(proj_take_flag_val(args, mut i, "--track")?)
+        } else if a == "--corners" || a.starts_with("--corners=") {
+            if a != "--corners" { fail proj_delegate("corners expects 8 values") }
+            corners_arg = .Some(proj_cam_take_floats(args, mut i, "--corners", 8u64)?)
+        } else if a == "--size-mm" || a.starts_with("--size-mm=") {
+            if a != "--size-mm" { fail proj_delegate("size-mm expects 2 values") }
+            size_arg = .Some(proj_cam_take_floats(args, mut i, "--size-mm", 2u64)?)
+        } else if a == "--focal-px" || a.starts_with("--focal-px=") {
+            let v = proj_take_flag_val(args, mut i, "--focal-px")?
+            focal_arg = .Some(proj_cam_parse_f64_arg(v, "--focal-px")?)
+        } else if a == "--principal-px" || a.starts_with("--principal-px=") {
+            if a != "--principal-px" { fail proj_delegate("principal-px expects 2 values") }
+            principal_arg = .Some(proj_cam_take_floats(args, mut i, "--principal-px", 2u64)?)
+        } else if a == "--from" || a.starts_with("--from=") {
+            let v = proj_take_flag_val(args, mut i, "--from")?
+            start_arg = .Some(proj_parse_i64_arg(v, "--from")?)
+        } else if a == "--to" || a.starts_with("--to=") {
+            let v = proj_take_flag_val(args, mut i, "--to")?
+            end_arg = .Some(proj_parse_i64_arg(v, "--to")?)
+        } else {
+            fail proj_delegate("camera arg $a")
+        }
+        i += 1
+    }
+    let .Some(track_path) = track_arg else { fail proj_delegate("camera missing --track") }
+    let .Some(corners_vec) = corners_arg else { fail proj_delegate("camera missing --corners") }
+    let .Some(size_vec) = size_arg else { fail proj_delegate("camera missing --size-mm") }
+    let .Some(focal) = focal_arg else { fail proj_delegate("camera missing --focal-px") }
+
+    let is_file = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(track_path))?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    proj_require(is_file, "track", "expected a local motion track file")?
+    let track = proj_pin_read_track(track_path)?
+    let model = pjson_get_str(track, "model") ?? ""
+    proj_require(model == "homography", "track", "expected a homography track")?
+    let first = pjson_get_i64(track, "from") ?? 0
+    let last = pjson_get_i64(track, "to") ?? 0
+    let start = start_arg ?? first
+    let end = end_arg ?? last
+    proj_require(first <= start && start < end && end <= last, "range", "expected a nonempty range within [$first,$last)")?
+    let width = pjson_get_i64(track, "width") ?? 0
+    let height = pjson_get_i64(track, "height") ?? 0
+    let principal: [f64; 2] = match principal_arg {
+        .Some(pv) => [pv[0], pv[1]],
+        .None => [(width - 1).to_f64() / 2.0, (height - 1).to_f64() / 2.0],
+    }
+    proj_require(std.f64.is_finite(principal[0]) && std.f64.is_finite(principal[1]), "principal_px", "expected finite pixel coordinates")?
+    proj_require(std.f64.is_finite(focal) && focal > 0.0, "focal_px", "expected a positive finite focal length")?
+    let w = size_vec[0] / 2000.0
+    let h = size_vec[1] / 2000.0
+    proj_require(std.f64.is_finite(w) && w > 0.0 && std.f64.is_finite(h) && h > 0.0, "size_mm", "expected positive finite dimensions")?
+    for ci in 0..4 {
+        let x = corners_vec[ci * 2]; let y = corners_vec[ci * 2 + 1]
+        proj_require(
+            x >= 0.0 && x <= (width - 1).to_f64() && y >= 0.0 && y <= (height - 1).to_f64(),
+            "corners",
+            "expected reference image pixel centers"
+        )?
+        let ai = ((ci + 3) % 4) * 2; let bi = ((ci + 1) % 4) * 2
+        let ax = corners_vec[ai]; let ay = corners_vec[ai + 1]
+        let bx = corners_vec[bi]; let by = corners_vec[bi + 1]
+        proj_require(
+            (x - ax) * (by - y) - (y - ay) * (bx - x) > 1e-8,
+            "corners",
+            "expected a strictly convex clockwise quad in TL TR BR BL order"
+        )?
+    }
+    let plane = try {
+        proj_cam_plane(corners_vec.view_of(), w, h)?
+    } catch {
+        ProjError { code, field, message, extra } => {
+            if code == "cam_value" { fail proj_failed(message.clone()) }
+            if code == "cam_arith" { fail proj_failed("degenerate projection") }
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    let frames_v = pjson_get(track, "frames") ?? PJson.Null
+    let frames_out: Vec<PJson> = []
+    if frames_v is .Arr(items) {
+        let count = (end - start).to_u64()
+        let base = (start - first).to_u64()
+        for k in 0..count {
+            let obs = items[base + k]
+            let status = pjson_get_str(obs, "status") ?? ""
+            let reason = pjson_get(obs, "reason") ?? PJson.Null
+            let matrix_v = PJson.Null
+            let rms_v = PJson.Null
+            let valid = false
+            if status == "tracked" {
+                let motion = pjson_get(obs, "motion") ?? PJson.Null
+                try {
+                    let fit = ProjCamFitSpec { w: w, h: h, focal: focal, cx: principal[0], cy: principal[1] }
+                    let (matrix, rms) = proj_cam_fit(plane, motion, fit)?
+                    matrix_v = matrix; rms_v = PJson.Float(rms); valid = true
+                } catch {
+                    ProjError { code, field, message, extra } => {
+                        if code == "cam_value" {
+                            reason = PJson.Str(message.clone())
+                        } else if code == "cam_arith" {
+                            reason = PJson.Str("degenerate projection")
+                        } else {
+                            fail ProjError { code, field, message, extra }
+                        }
+                    }
+                }
+            }
+            let fentries: Vec<PJsonEntry> = []
+            pjson_obj_push(mut fentries, "frame", PJson.Int(pjson_get_i64(obs, "frame") ?? 0))
+            pjson_obj_push(mut fentries, "valid", PJson.Bool(valid))
+            pjson_obj_push(mut fentries, "reason", move reason)
+            pjson_obj_push(mut fentries, "camera_to_world", move matrix_v)
+            pjson_obj_push(mut fentries, "residual_px", move rms_v)
+            frames_out.push(PJson.Obj(move fentries))
+        }
+    }
+    let assumptions: Vec<PJsonEntry> = []
+    pjson_obj_push(mut assumptions, "image", PJson.Str(PROJ_CAM_ASSUME_IMAGE.clone()))
+    pjson_obj_push(mut assumptions, "world", PJson.Str(PROJ_CAM_ASSUME_WORLD.clone()))
+    pjson_obj_push(mut assumptions, "camera_to_world", PJson.Str(PROJ_CAM_ASSUME_MATRIX.clone()))
+    pjson_obj_push(mut assumptions, "residual_px", PJson.Str(PROJ_CAM_ASSUME_RESIDUAL.clone()))
+    pjson_obj_push(mut assumptions, "valid", PJson.Str(PROJ_CAM_ASSUME_VALID.clone()))
+    let corners_pj: Vec<PJson> = []
+    for ci in 0..4 {
+        let pair: Vec<PJson> = [PJson.Float(corners_vec[ci * 2]), PJson.Float(corners_vec[ci * 2 + 1])]
+        corners_pj.push(PJson.Arr(move pair))
+    }
+    let calib: Vec<PJsonEntry> = []
+    pjson_obj_push(mut calib, "corners", PJson.Arr(move corners_pj))
+    let size_pj: Vec<PJson> = [PJson.Float(size_vec[0]), PJson.Float(size_vec[1])]
+    pjson_obj_push(mut calib, "size_mm", PJson.Arr(move size_pj))
+    pjson_obj_push(mut calib, "focal_px", PJson.Float(focal))
+    let principal_pj: Vec<PJson> = [PJson.Float(principal[0]), PJson.Float(principal[1])]
+    pjson_obj_push(mut calib, "principal_px", PJson.Arr(move principal_pj))
+    let reference = pjson_get_i64(track, "reference") ?? first
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "version", PJson.Int(1))
+    pjson_obj_push(mut out, "reference", PJson.Int(reference))
+    pjson_obj_push(mut out, "from", PJson.Int(start))
+    pjson_obj_push(mut out, "to", PJson.Int(end))
+    pjson_obj_push(mut out, "width", PJson.Int(width))
+    pjson_obj_push(mut out, "height", PJson.Int(height))
+    pjson_obj_push(mut out, "assumptions", PJson.Obj(move assumptions))
+    pjson_obj_push(mut out, "calibration", PJson.Obj(move calib))
+    pjson_obj_push(mut out, "frames", PJson.Arr(move frames_out))
+    proj_json_encode(proj_wrap_ok(out))?
+}

@@ -1,0 +1,487 @@
+/// Exact displayed video pictures resolved from the native reader's local PTS index.
+///
+/// Resolves probed movie starts via in-process
+/// `Host.video_probe`, synthetic EXR/take grids, frame selection, plate windows and
+/// picture-bound tracking pins. Speed ramps return `not_implemented` until wired.
+namespace bloodshot
+
+priv const PROJ_PIC_NS: u64 = 1_000_000_000u64
+priv const PROJ_PIC_MAX_DURATION: i64 = 100_000
+priv const PROJ_PIC_PROBE_WORDS: u64 = 1 + 1_048_576u64
+priv const PROJ_PIC_SELECTION: str =
+    "Hold the latest presentation start at or before source time. Use pin.plate for tracking."
+
+/// A movie's presentation-start grid or a synthetic EXR take grid, in nanoseconds.
+pub struct ProjPicTimeline {
+    pub starts: Vec<u64>
+    pub duration: u64
+}
+
+/// One clip's frame-coverage window returned by `proj_pic_windows`.
+pub struct ProjPicSpan {
+    pub clip: PJson
+    pub lo: i64
+    pub hi: i64
+}
+
+priv fn proj_pic_io_text(kind: std.sys.IoKind, path: str) -> str {
+    proj_io_errno_message(kind, path, "cannot stat file")
+}
+
+priv fn proj_pic_stat(path: str, field: str) -> std.sys.Stat needs { std.sys.Fs } fails { ProjError } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_problem("probe_failed", field, "$path: ${proj_pic_io_text(kind, path)}")
+        }
+    }
+    st
+}
+
+priv fn proj_pic_stamp_eq(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi && a.len == b.len
+        && a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns
+}
+
+priv fn proj_pic_wide_div(w: std.u64.Wide, d: u64) -> u64 fails { ProjError } {
+    let q: u64 = 0
+    try {
+        let (qq, _) = std.u64.div_rem_wide(w, d)?
+        q = qq
+    } catch {
+        std.DivByZero { .. } => fail proj_failed("picture timestamp overflow")
+        std.Overflow { .. } => fail proj_failed("picture timestamp overflow")
+    }
+    q
+}
+
+priv fn proj_pic_grid_at(i: u64, step: u64, num: u64) -> u64 fails { ProjError } {
+    proj_pic_wide_div(i.mul_wide(step), num)?
+}
+
+priv fn proj_pic_source_rate(src: ProjMediaMetadata, field: str) -> Rational fails { ProjError } {
+    let rv = pjson_get(src.json, "rate") ?? PJson.Null
+    let r = match rv {
+        .Str(s) => try {
+            rat_from_str(s)?
+        } catch {
+            RationalError { .. } => fail proj_problem("invalid", field,
+                "expected a positive integer or fraction string")
+        }
+        .Int(n) => rat_from_i64(n)
+        .BigInt(s) => try {
+            rat_from_str(s)?
+        } catch {
+            RationalError { .. } => fail proj_problem("invalid", field,
+                "expected a positive integer or fraction string")
+        }
+        _ => fail proj_problem("invalid", field, "expected a positive integer or fraction string")
+    }
+    r
+}
+
+priv fn proj_pic_sequence(src: ProjMediaMetadata, field: str, rate: Option<Rational>)
+    -> ProjPicTimeline fails { ProjError } {
+    let count_v = pjson_get(src.json, "frames") ?? PJson.Null
+    let count_opt = pjson_as_i64(count_v)
+    let has_count = count_opt.is_some()
+    let count = match count_opt { .Some(n) => n, .None => 0 }
+    proj_require(has_count && count > 0, field, "expected a resolved take")?
+    let chosen = rate
+    if pjson_get(src.json, "rate") is .Some(rate_v) {
+        let skip = match rate_v {
+            .Null => true
+            .Str(rs) => rs == "0/1"
+            _ => false
+        }
+        if !skip { chosen = .Some(proj_pic_source_rate(src, field)?) }
+    }
+    let rate_ok = match chosen {
+        .Some(r) => rat_gt(r, rat_zero()) && rat_le(r, rat_from_i64(240))
+        .None => false
+    }
+    proj_require(rate_ok, field, "an EXR take without a rate needs the project rate")?
+    let r = match chosen { .Some(v) => v, .None => rat_one() }
+    let den = r.den.to_u64()
+    let num = r.num.to_u64()
+    let step = PROJ_PIC_NS * den
+    let n = count.to_u64()
+    let starts = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        starts.push(proj_pic_grid_at(i, step, num)?)
+    }
+    let duration = proj_pic_grid_at(n, step, num)?
+    ProjPicTimeline { starts: move starts, duration }
+}
+
+/// A movie's probed PTS grid, or the synthetic grid a resolved take declares.
+priv fn proj_pic_timeline(src: ProjMediaMetadata, field: str, rate: Option<Rational>)
+    -> ProjPicTimeline needs { std.sys.Fs, Host } fails { ProjError } {
+    let is_sequence = pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null)
+        || pjson_has(src.json, "take")
+    if is_sequence {
+        return proj_pic_sequence(src, field, rate)?
+    }
+    let video = pjson_truthy(pjson_get(src.json, "video") ?? PJson.Null)
+    let still = pjson_truthy(pjson_get(src.json, "still") ?? PJson.Null)
+    proj_require(video && pjson_has(src.json, "path") && !still, field, "expected a movie plate")?
+    let path = pjson_get_str(src.json, "path") ?? ""
+    let stamp = proj_pic_stat(path, field)?
+    let timeline = std.buf.filled<u64>(PROJ_PIC_PROBE_WORDS, 0)
+    let fields = std.buf.slice_mut<u64>(mut timeline, 0, PROJ_PIC_PROBE_WORDS)
+    let count = Host.video_probe(path, mut fields)
+    if count == 0u64 {
+        let detail = host_err_text(HostErrorChannel.Media, "cannot probe video pictures")
+        fail proj_problem("probe_failed", field, "$path: project_render: $detail")
+    }
+    let after = proj_pic_stat(path, field)?
+    if !proj_pic_stamp_eq(stamp, after) {
+        fail proj_problem("probe_failed", field, "$path: movie changed while reading picture timestamps")
+    }
+    let starts = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        starts.push(timeline.get(i + 1u64))
+    }
+    let duration = timeline.get(0u64)
+    ProjPicTimeline { starts: move starts, duration }
+}
+
+/// Summarize variable cadence without streaming every PTS to the caller.
+priv fn proj_pic_timing(src: ProjMediaMetadata) -> PJson
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let field = pjson_get_str(src.json, "path") ?? "take"
+    let tl = proj_pic_timeline(src, field, .None)?
+    let n = tl.starts.len()
+    let duration = tl.duration.to_i64()
+    let first_start = if n > 1u64 { tl.starts[1u64].to_i64() } else { duration }
+    let lo = first_start
+    let hi = first_start
+    let first: Option<u64> = .None
+    for i in 0..n {
+        let next = if i + 1u64 < n { tl.starts[i + 1u64].to_i64() } else { duration }
+        let delta = next - tl.starts[i].to_i64()
+        if delta < lo { lo = delta }
+        if delta > hi { hi = delta }
+        if first.is_none() && hi - lo > 1 { first = .Some(i) }
+    }
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "count", PJson.Int(n.to_i64()))
+    pjson_obj_push(mut out, "duration_ns", PJson.Int(duration))
+    pjson_obj_push(mut out, "min_duration_ns", PJson.Int(lo))
+    pjson_obj_push(mut out, "max_duration_ns", PJson.Int(hi))
+    let first_v: PJson = match first {
+        .Some(i) => PJson.Int(i.to_i64())
+        .None => PJson.Null
+    }
+    pjson_obj_push(mut out, "first_duration_change", move first_v)
+    pjson_obj_push(mut out, "selection", PJson.Str(PROJ_PIC_SELECTION.clone()))
+    PJson.Obj(move out)
+}
+
+/// Number of project sample starts before both the stream end and the native reader's end.
+priv fn proj_pic_sample_count(src: ProjMediaMetadata, rate: Rational, field: str) -> i64
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let tl = proj_pic_timeline(src, field, .Some(rate))?
+    let end = try {
+        rat_new(tl.duration.to_i64(), PROJ_PIC_NS.to_i64())?
+    } catch {
+        RationalError { .. } => fail proj_failed("sample count overflow")
+    }
+    if pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null) {
+        let prod = try {
+            rat_mul(end, rate)?
+        } catch {
+            RationalError { .. } => fail proj_failed("sample count overflow")
+        }
+        return rat_ceil(prod)
+    }
+    let seconds = try {
+        rat_from_str(src.seconds)?
+    } catch {
+        RationalError { .. } => fail proj_failed("invalid media duration")
+    }
+    let bound = rat_min(seconds, end)
+    let prod = try {
+        rat_mul(bound, rate)?
+    } catch {
+        RationalError { .. } => fail proj_failed("sample count overflow")
+    }
+    rat_ceil(prod)
+}
+
+/// Keep the last partial interval when a movie's audio is detached too.
+priv fn proj_pic_partial_tail(clip: PJson, src: ProjMediaMetadata, rate: Rational) -> bool
+    fails { ProjError } {
+    let video = pjson_truthy(pjson_get(src.json, "video") ?? PJson.Null)
+    let has_path = pjson_has(src.json, "path") || pjson_has(src.json, "take")
+    let still = pjson_truthy(pjson_get(src.json, "still") ?? PJson.Null)
+    if !(video && has_path && !still) { return false }
+    if pjson_has(clip, "ramp") { return false }
+    let speed = proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
+    if !rat_eq(speed, rat_one()) { return false }
+    let cin = pjson_get_i64(clip, "in") ?? 0
+    let dur = pjson_get_i64(clip, "duration") ?? 0
+    let full = proj_full_frames(src, rate)?
+    cin + dur > full
+}
+
+priv fn proj_pic_rat_ordinal(cin: i64, delta: i64, speed: Rational) -> i64 fails { ProjError } {
+    let out = try {
+        let prod = rat_mul(rat_from_i64(delta), speed)?
+        let total = rat_add(rat_from_i64(cin), prod)?
+        rat_floor(total)
+    } catch {
+        RationalError { .. } => fail proj_failed("picture ordinal overflow")
+    }
+    out
+}
+
+priv fn proj_pic_movie_ns(base: i64, numerator: u64, denominator: u64) -> i64 fails { ProjError } {
+    let neg = base < 0
+    let mag = base.unsigned_abs()
+    let w = mag.mul_wide(numerator)
+    let q: u64 = 0
+    let r: u64 = 0
+    try {
+        let (qq, rr) = std.u64.div_rem_wide(w, denominator)?
+        q = qq
+        r = rr
+    } catch {
+        std.DivByZero { .. } => fail proj_failed("picture time overflow")
+        std.Overflow { .. } => fail proj_failed("picture time overflow")
+    }
+    if neg {
+        if r != 0u64 { -(q.to_i64()) - 1 } else { -(q.to_i64()) }
+    } else {
+        q.to_i64()
+    }
+}
+
+priv fn proj_pic_bisect_right(starts: [u64], ns: i64) -> i64 {
+    if ns < 0 { return 0 }
+    let target = ns.to_u64()
+    let lo = 0u64
+    let hi = starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo.to_i64()
+}
+
+/// Same rounding sequence as project_plate_ns, then zero-based video_ordinal.
+priv fn proj_pic_select(clip: PJson, src: ProjMediaMetadata, rate: Rational, frames: [i64], field: str)
+    -> Vec<i64> needs { std.sys.Fs, Host } fails { ProjError } {
+    let exr = pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null)
+    if exr {
+        // A take has no PTS: its source frame is the picture. Floor exactly as the
+        // linear host does, for a scalar speed, a freeze, a reverse and a ramp.
+        let count_opt = pjson_get_i64(src.json, "frames")
+        let count = match count_opt { .Some(n) => n, .None => src.frames ?? 0 }
+        let cin = pjson_get_i64(clip, "in") ?? 0
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clock_pictures = (pjson_get_str(clip, "clock") ?? "time") == "pictures"
+        let ordinals = Vec.with_capacity<i64>(frames.len())
+        if clock_pictures {
+            for k in 0..frames.len() {
+                ordinals.push(cin + frames[k] - at)
+            }
+        } else if pjson_has(clip, "ramp") {
+            // Speed-ramp frame mapping (floor of mapped source clock) is not wired yet.
+            fail proj_delegate("picture ramp")
+        } else {
+            let speed = proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
+            for k in 0..frames.len() {
+                ordinals.push(proj_pic_rat_ordinal(cin, frames[k] - at, speed)?)
+            }
+        }
+        let ok = true
+        for k in 0..ordinals.len() {
+            let o = ordinals[k]
+            if !(o >= 0 && o < count) { ok = false }
+        }
+        proj_require(ok, field, "picture outside the EXR take")?
+        return ordinals
+    }
+    let tl = proj_pic_timeline(src, field, .None)?
+    let cin = pjson_get_i64(clip, "in") ?? 0
+    let at = pjson_get_i64(clip, "at") ?? 0
+    if (pjson_get_str(clip, "clock") ?? "time") == "pictures" {
+        let ordinals = Vec.with_capacity<i64>(frames.len())
+        for k in 0..frames.len() {
+            ordinals.push(cin + frames[k] - at)
+        }
+        let limit = tl.starts.len().to_i64()
+        let ok = true
+        for k in 0..ordinals.len() {
+            let o = ordinals[k]
+            if !(o >= 0 && o < limit) { ok = false }
+        }
+        proj_require(ok, field, "picture outside the movie")?
+        return ordinals
+    }
+    let numerator = PROJ_PIC_NS * rate.den.to_u64()
+    if pjson_has(clip, "ramp") {
+        // Speed-ramp timestamp mapping to nanoseconds is not wired yet.
+        fail proj_delegate("picture ramp")
+    }
+    let speed = proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
+    let origin = cin * speed.den
+    let denominator = rate.num.to_u64() * speed.den.to_u64()
+    let ordinals = Vec.with_capacity<i64>(frames.len())
+    for k in 0..frames.len() {
+        let base = origin + (frames[k] - at) * speed.num
+        let ns = proj_pic_movie_ns(base, numerator, denominator)?
+        ordinals.push(proj_pic_bisect_right(tl.starts.view_of(), ns) - 1)
+    }
+    ordinals
+}
+
+/// Validate even in an offline package, without probing or opening any assets.
+priv fn proj_pic_windows(doc: PJson, target: PJson, field: str)
+    -> Vec<ProjPicSpan> fails { ProjError } {
+    let pin_v = pjson_get(target, "pin") ?? PJson.Null
+    let plate = pjson_get(pin_v, "plate") ?? PJson.Null
+    let duration = pjson_get_i64(target, "duration") ?? 0
+    proj_require(duration <= PROJ_PIC_MAX_DURATION, field,
+                 "picture-bound pins support up to 100000 frames")?
+    let start = pjson_get_i64(target, "at") ?? 0
+    let end = start + duration
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Arr([]))
+    let parts = Vec.with_capacity<u64>(clips.len())
+    if plate is .Str(plate_s) {
+        for ci in 0..clips.len() {
+            if (pjson_get_str(clips[ci], "id") ?? "") == plate_s { parts.push(ci) }
+        }
+        proj_require(parts.len() > 0, field, "unknown plate clip ${proj_ops_py_repr(plate_s)}")?
+    } else {
+        let psrc = pjson_get_str(plate, "src") ?? ""
+        let ptrack = pjson_get_i64(plate, "track") ?? 0
+        for ci in 0..clips.len() {
+            if (pjson_get_str(clips[ci], "src") ?? "") == psrc
+                && (pjson_get_i64(clips[ci], "track") ?? 0) == ptrack {
+                parts.push(ci)
+            }
+        }
+        parts.sort_by(|a: u64, b: u64| -> Ordering {
+            let aa = pjson_get_i64(clips[a], "at") ?? 0
+            let ab = pjson_get_i64(clips[b], "at") ?? 0
+            if aa < ab { Ordering.Less } else if aa > ab { Ordering.Greater }
+            else if a < b { Ordering.Less } else if a > b { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    let spans = Vec.with_capacity<ProjPicSpan>(parts.len())
+    let cursor = start
+    for pi in 0..parts.len() {
+        let c = clips[parts[pi]]
+        let cat = pjson_get_i64(c, "at") ?? 0
+        let cdur = pjson_get_i64(c, "duration") ?? 0
+        let lo = if cat > start { cat } else { start }
+        let chi = cat + cdur
+        let hi = if chi < end { chi } else { end }
+        if lo >= hi { continue }
+        let video_v = pjson_get(c, "video")
+        let video_ok = match video_v {
+            .None => true
+            .Some(bv) => bv is .Bool(b) && b
+        }
+        let csrc = pjson_get_str(c, "src") ?? ""
+        let media_v = pjson_get(media_obj, csrc)
+        let media_str = match media_v {
+            .Some(entry) => pjson_is_str(entry)
+            .None => false
+        }
+        let cid = pjson_get_str(c, "id") ?? ""
+        proj_require(video_ok && media_str, field, "$cid must be an enabled movie clip")?
+        let least = if lo < cursor { lo } else { cursor }
+        proj_require(lo == cursor, field, "expected exactly one plate at frame $least")?
+        spans.push(ProjPicSpan { clip: pjson_clone(c), lo, hi })
+        cursor = hi
+    }
+    proj_require(cursor == end, field, "plate does not cover frame $cursor")?
+    spans
+}
+
+priv fn proj_pic_vec_eq(a: [i64], b: [i64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Reject non-movie or non-baseline donors, then bind each plate clip's exact picture ordinals.
+priv fn proj_pic_bind(doc: PJson, media: [ProjMediaMetadata], mut pins: Map<str, PJson>)
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let rate = proj_rate_of(doc)?
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Arr([]))
+    let size_items = pjson_arr_items(pjson_get(doc, "size") ?? PJson.Null)
+    let size_w = if size_items.len() == 2u64 { pjson_as_i64(size_items[0]) ?? 0 } else { 0 }
+    let size_h = if size_items.len() == 2u64 { pjson_as_i64(size_items[1]) ?? 0 } else { 0 }
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        let pin = pjson_get(clip, "pin") ?? PJson.Null
+        if !pjson_has(pin, "plate") { continue }
+        let field = "clips[$i].pin.plate"
+        let clone = pjson_has(pin, "clone")
+        let clone_field = "clips[$i].pin.clone"
+        let src_id = pjson_get_str(clip, "src") ?? ""
+        let src_idx = proj_media_index(media, src_id) ?? 0u64
+        let src_path = media[src_idx].path.clone()
+        if clone {
+            let (sw, sh) = proj_display_size(media[src_idx].width, media[src_idx].height,
+                media[src_idx].rotation)
+            let display_ok = size_items.len() == 2u64
+                && pjson_as_i64(size_items[0]) == .Some(sw)
+                && pjson_as_i64(size_items[1]) == .Some(sh)
+            let expected = PJson.Arr([
+                PJson.Int(0), PJson.Int(0), PJson.Int(size_w), PJson.Int(size_h),
+            ])
+            let rect_ok = match pjson_get(clip, "rect") {
+                .None => true
+                .Some(rv) => pjson_eq_py(rv, expected)
+            }
+            let has_path = pjson_has(media[src_idx].json, "path")
+            let src_ok = has_path && media[src_idx].video && !media[src_idx].still
+            proj_require(src_ok && display_ok && rect_ok, clone_field,
+                "expected a full-frame movie matching the project canvas")?
+        }
+        let spans = proj_pic_windows(doc, clip, field)?
+        let pictures = Vec.with_capacity<i64>((pjson_get_i64(clip, "duration") ?? 0).to_u64())
+        for si in 0..spans.len() {
+            let part = pjson_clone(spans[si].clip)
+            let part_src_id = pjson_get_str(part, "src") ?? ""
+            let part_idx = proj_media_index(media, part_src_id) ?? 0u64
+            let frames = Vec.with_capacity<i64>((spans[si].hi - spans[si].lo).to_u64())
+            let f = spans[si].lo
+            while f < spans[si].hi {
+                frames.push(f)
+                f += 1
+            }
+            let selected = proj_pic_select(part, media[part_idx], rate, frames.view_of(), field)?
+            if clone {
+                let donor = proj_pic_select(clip, media[src_idx], rate, frames.view_of(), field)?
+                proj_require(media[part_idx].path == src_path
+                    && proj_pic_vec_eq(selected.view_of(), donor.view_of()),
+                    clone_field, "donor must show the same movie pictures as the plate")?
+            }
+            for k in 0..selected.len() {
+                pictures.push(selected[k])
+            }
+        }
+        let pic_json = Vec.with_capacity<PJson>(pictures.len())
+        for k in 0..pictures.len() {
+            pic_json.push(PJson.Int(pictures[k]))
+        }
+        let cid = pjson_get_str(clip, "id") ?? ""
+        match pins.lookup(cid.clone()) {
+            .Some(pv) => {
+                pins.insert(cid.clone(), pjson_with_field(pv, "pictures", PJson.Arr(move pic_json)))
+            }
+            .None => fail proj_failed("missing pin for clip $cid")
+        }
+    }
+}

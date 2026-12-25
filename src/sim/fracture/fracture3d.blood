@@ -1,0 +1,238 @@
+/// FRG1: indexed rigid shells in Scene3D coordinates. Load once into the scene's
+/// Geometry3D, keep the returned track in the rig, borrow it on each draw.
+/// Times are solver times, not film frames. The film owns the cut from intact to
+/// fractured. Each piece has three consecutive mesh IDs: outer, cut wall, inner.
+namespace bloodshot
+
+@derive(Copy)
+pub struct FractureKey3D { pub center: V3, pub v: V3, pub w: f32 }
+pub struct Fracture3D {
+    pub first: u32
+    pub pieces: u64
+    pub samples: u64
+    pub step: f32
+    pub keys: Vec<FractureKey3D>
+}
+
+priv fn frg_float(b: [u8], at: u64) -> f32 fails { Error } {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(b, at))
+    if !std.f32.is_finite(x) { fail err(ErrorKind.Io, "fracture: nonfinite scalar") }
+    x
+}
+
+priv fn frg_vec(b: [u8], at: u64) -> V3 fails { Error } {
+    v3(frg_float(b,at)?, frg_float(b,at+4)?, frg_float(b,at+8)?)
+}
+
+// Little endian: header (magic, piece count, sample count, f32 step), then
+// three groups per piece, then sample-major f32 center.xyz, quaternion.xyzw.
+priv fn frg_load(mut g: Geometry3D, b: [u8]) -> Fracture3D fails { Error } {
+    if b.len < 16 || std.bytes.load_u32_le(b,0) != 0x31475246u32 {
+        fail err(ErrorKind.Io, "fracture: expected FRG1")
+    }
+    let pieces = std.bytes.load_u32_le(b,4).to_u64()
+    let samples = std.bytes.load_u32_le(b,8).to_u64()
+    let step = frg_float(b,12)?
+    let first = g.spans.len()/4
+    if pieces == 0 || first+3*pieces > 16_777_216 || samples < 2 || samples > 16_777_216 ||
+       step <= 0.0 || pieces*samples > (b.len-16)/28 {
+        fail err(ErrorKind.Io, "fracture: invalid pose grid")
+    }
+    let end = b.len-28*pieces*samples
+    let at: u64 = 16
+    for group in 0..(pieces*3) {
+        if at+8 > end { fail err(ErrorKind.Io, "fracture: missing group $group") }
+        let nv = std.bytes.load_u32_le(b,at).to_u64()
+        let ni = std.bytes.load_u32_le(b,at+4).to_u64()
+        at += 8
+        if nv < 3 || nv > 65536 || ni == 0 || ni%3 != 0 || at+24*nv+2*ni > end ||
+           g.vertices.len()+8*nv > 4_294_967_295 || g.indices.len()+ni > 4_294_967_295 {
+            fail err(ErrorKind.Io, "fracture: invalid group $group")
+        }
+        let mesh = Mesh3D {}
+        for i in 0..nv {
+            let p = frg_vec(b,at+24*i)?
+            let n = frg_vec(b,at+24*i+12)?
+            if std.f32.abs(n.dot(n)-1.0) > 0.001 { fail err(ErrorKind.Io, "fracture: invalid corner normal") }
+            mesh.vertex(p,n,0.0,0.0)
+        }
+        at += 24*nv
+        mesh.indices.reserve(ni)
+        for j in 0..ni {
+            let k = b[at+2*j].to_u64()+256*b[at+2*j+1].to_u64()
+            if k >= nv { fail err(ErrorKind.Io, "fracture: nonlocal index in group $group") }
+            mesh.indices.push(k.to_u32())
+        }
+        at += 2*ni
+        let _ = g.add(move mesh)
+    }
+    if at != end { fail err(ErrorKind.Io, "fracture: unexpected bytes before poses") }
+    let keys: Vec<FractureKey3D> = []
+    keys.reserve(pieces*samples)
+    for i in 0..(pieces*samples) {
+        let p = end+i*28
+        let center = frg_vec(b,p)?
+        let v = frg_vec(b,p+12)?
+        let w = frg_float(b,p+24)?
+        if std.f32.abs(v.dot(v)+w*w-1.0) > 0.0001 { fail err(ErrorKind.Io, "fracture: invalid rotation") }
+        keys.push(FractureKey3D { center, v, w })
+    }
+    Fracture3D { first: first.to_u32(), pieces, samples, step, keys: move keys }
+}
+
+/// The source bytes can be released immediately. Reject the entire addition on
+/// a malformed mesh or key, including errors in the very last sample.
+pub fn Geometry3D.fracture(mut g: Geometry3D, bytes: [u8]) -> Fracture3D fails { Error } {
+    let v = g.vertices.len()
+    let i = g.indices.len()
+    let s = g.spans.len()
+    try { frg_load(mut g,bytes)? } catch {
+        e => {
+            g.vertices.truncate(v)
+            g.indices.truncate(i)
+            g.spans.truncate(s)
+            fail e
+        }
+    }
+}
+
+// Lerp translation independently of rotation. Correct the quaternion hemisphere
+// before spherical interpolation. For coincident keys normalize the linear limit.
+pub fn FractureKey3D.between(a: FractureKey3D, b: FractureKey3D, u: f32) -> Transform3D {
+    let d = a.v.dot(b.v)+a.w*b.w
+    let c = std.f32.abs(d)
+    let l = 1.0f32-u
+    let r = u
+    if c < 0.9999999 && u > 0.0 && u < 1.0 {
+        let s = std.f32.sqrt(1.0-c*c)
+        let angle = std.f32.atan2(s,c)
+        l = std.f32.sin((1.0-u)*angle)/s
+        r = std.f32.sin(u*angle)/s
+    }
+    if d < 0.0 { r = -r }
+    let v = a.v.mul(l).add(b.v.mul(r))
+    let w = a.w*l+b.w*r
+    Transform3D { origin: a.center.mul(1.0-u).add(b.center.mul(u)), ..Transform3D.quaternion(v,w) }
+}
+
+pub fn FractureKey3D.transform(a:FractureKey3D) -> Transform3D { a.between(a,0.0) }
+
+@derive(Copy)
+priv struct FrgInterval { start: u64, u: f32 }
+priv fn frg_interval(track: Fracture3D, t: f32) -> FrgInterval {
+    let phase = if t > 0.0 { t/track.step } else { 0.0f32 }
+    if phase >= (track.samples-1).to_f32() {
+        return FrgInterval { start: (track.samples-2)*track.pieces, u: 1.0 }
+    }
+    let k = phase.to_u64()
+    FrgInterval { start: k*track.pieces, u: phase-k.to_f32() }
+}
+
+priv fn frg_transform(track: Fracture3D, piece: u64, span: FrgInterval) -> Transform3D {
+    let k = span.start+piece
+    track.keys[k].between(track.keys[k+track.pieces],span.u)
+}
+
+/// Local-to-world pose of one shard, at the same solver time as pose().
+/// Useful when dressing another set with pieces from the same take.
+pub fn Fracture3D.piece_at(track: Fracture3D, piece: u64, t: f32) -> Transform3D {
+    frg_transform(track,piece,frg_interval(track,t))
+}
+
+/// Sample both endpoints on the solver clock. Scene3D interpolates the affine
+/// columns between them, so use short shutters. Equal endpoints are static.
+pub fn Fracture3D.pose_shutter(track: Fracture3D, mut scene: Scene3D, t: f32, close: f32,
+                           outer: Material3D, wall: Material3D, inner: Material3D) {
+    let a = frg_interval(track,t)
+    let b = frg_interval(track,close)
+    for i in 0..track.pieces {
+        let from = frg_transform(track,i,a)
+        let to = if t == close { from } else { frg_transform(track,i,b) }
+        let m0 = MeshId { index: track.first+(i*3).to_u32() }
+        let m1 = MeshId { index: track.first+(i*3+1).to_u32() }
+        let m2 = MeshId { index: track.first+(i*3+2).to_u32() }
+        if t == close {
+            scene.instance(m0,from,outer)
+            scene.instance(m1,from,wall)
+            scene.instance(m2,from,inner)
+        } else {
+            scene.moving_instance(m0,from,to,outer)
+            scene.moving_instance(m1,from,to,wall)
+            scene.moving_instance(m2,from,to,inner)
+        }
+    }
+}
+
+priv struct FractureMatsSpec {
+    outer: Material3D
+    wall: Material3D
+    inner: Material3D
+}
+
+/// Clamp at the ends of the recording. Submitting a pose never changes the bank.
+priv fn Fracture3D.pose(track: Fracture3D, mut scene: Scene3D, t: f32, mats: FractureMatsSpec) {
+    track.pose_shutter(mut scene, t, t, mats.outer, mats.wall, mats.inner)
+}
+
+priv fn frg_fixture() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("FRG1")
+    b.push_u32_le(1u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(0.5f32.to_bits())
+    for j in 0..3 {
+        b.push_u32_le(3u32)
+        b.push_u32_le(3u32)
+        for p in [v3(0.0,0.0,0.0),v3(1.0,0.0,0.0),v3(0.0,1.0,0.0)] {
+            for x in [p.x,p.y,j.to_f32(),0.0f32,0.0f32,1.0f32] { b.push_u32_le(x.to_bits()) }
+        }
+        for ix in [0u16,1u16,2u16] { b.push_u16_le(ix) }
+    }
+    // Negative of the quaternion for +120 degrees about Y.
+    for x in [0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,1.0f32,
+              2.0f32,0.0f32,0.0f32,0.0f32,-0.8660254f32,0.0f32,-0.5f32] {
+        b.push_u32_le(x.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "bloodshot.3d: indexed shell keeps the previous mesh, material order and shortest rigid arc" {
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let data = frg_fixture()
+    let track = g.fracture(data.view_of())?
+    let s = Scene3D {}
+    let a = Material3D { roughness: 0.1 }
+    let b = Material3D { roughness: 0.6 }
+    let c = Material3D { roughness: 0.9 }
+    track.pose(mut s, 0.125, FractureMatsSpec { outer: a.clone(), wall: b.clone(), inner: c.clone() })
+    assert !s.endpoint_motion && s.params.len() == 3 * INST_WORDS
+    assert s.params[30] == 1.0 && s.params[INST_WORDS + 30] == 2.0 && s.params[2 * INST_WORDS + 30] == 3.0
+    assert s.params[19] == 0.1 && s.params[INST_WORDS + 19] == 0.6 && s.params[2 * INST_WORDS + 19] == 0.9
+    assert std.f32.abs(s.params[2]+0.5) < 0.00001 && std.f32.abs(s.params[8]-0.5) < 0.00001
+    assert s.params[12] == 0.5 && g.spans[4] == 4u32 && g.spans[6] == 6u32
+    let landed=track.piece_at(0,2.0)
+    assert landed.origin.x==2.0 && std.f32.abs(landed.x.x+0.5)<0.00001
+    s.params.clear()
+    track.pose_shutter(mut s,-1.0,2.0,a,b,c)
+    assert s.endpoint_motion && s.params[12] == 0.0 && s.params[INST_CLOSE + 12] == 2.0 && s.params[INST_CLOSE + 15] == 1.0
+    assert std.f32.abs(s.params[INST_CLOSE]+0.5) < 0.00001
+}
+
+test "bloodshot.3d: fracture refuses truncated, nonlocal and invalid final data atomically" {
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let data = frg_fixture()
+    for n in [0u64,15u64,data.len()-1] {
+        let bad = try { let _ = g.fracture(data.view_of()[0..n])?; false } catch { Error { .. } => true }
+        assert bad
+    }
+    let end = data.len()
+    data[end-1] = 0u8
+    let bad_key = try { let _ = g.fracture(data.view_of())?; false } catch { Error { .. } => true }
+    assert bad_key
+    data[end-1] = 191u8
+    data[end-58] = 3u8
+    let bad_index = try { let _ = g.fracture(data.view_of())?; false } catch { Error { .. } => true }
+    assert bad_index && g.vertices.len() == 32 && g.spans.len() == 4 && g.indices.len() == 6
+}

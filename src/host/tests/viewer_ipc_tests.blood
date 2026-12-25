@@ -1,0 +1,160 @@
+/// Hermetic IPC tests for headless `bloodshot.viewer`: opening a valid PNG then a corrupt PNG drops
+/// prior pixels from both `ViewerState` and rendered screenshots, and `state` emits `build_detail`.
+namespace bloodshot
+
+priv struct VitPump {
+    slab: ui.engine.Frame<ViewerMsg>
+    scratch: EvalScratch
+    ov_fb: ui.engine.FrameBuffers
+    pid: u32
+}
+
+priv fn vit_pump_once(
+    mut s: ViewerState,
+    mut rt: ViewerRuntime,
+    mut sh: ui.Window,
+    mut pump: VitPump,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    let open = true
+    let cmds = ipc_poll_cmds(rt.ctrl_dir)
+    for ci in 0..cmds.len() {
+        let raw = cmds[ci]
+        if raw.read_err.len > 0 {
+            let _ = ipc_write_reply(rt.ctrl_dir, raw.id, ipc_reply_err(raw.read_err))
+            continue
+        }
+        let parsed: Result<ViewerCmd, Error> = try { .Ok(ipc_parse_cmd(raw.id, raw.text)?) } catch { e => .Err(e) }
+        match parsed {
+            .Ok(c) => viewer_handle_cmd(mut s, mut rt, move c, pump.pid, 100u64, mut open)
+            .Err(Error { detail, .. }) => { let _ = ipc_write_reply(rt.ctrl_dir, raw.id, ipc_reply_err(detail)) }
+        }
+    }
+    if rt.content_dirty { viewer_load_active(mut s, mut rt, mut sh) }
+    if rt.ui_dirty || rt.pending_shot_id.is_some() {
+        let media = ViewerMedia { img_a: rt.img_a, img_b: rt.img_b }
+        let cam: Option<PickCamera> = if s.active_kind == "glb" { rt.glb.last_cam } else { .None }
+        viewer_encode_frame(s, media, cam, mut sh, mut pump.slab, mut pump.scratch, mut pump.ov_fb)
+        let _ = sh.flush_offscreen(pump.slab.v.decl.bytes.view_of(), ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+        rt.ui_dirty = false
+        let sid_opt = move rt.pending_shot_id; rt.pending_shot_id = .None
+        let sp_opt = move rt.pending_shot_path; rt.pending_shot_path = .None
+        if sid_opt is .Some(sid) {
+            let sp = match sp_opt { .Some(v) => v, .None => "" }
+            let saved = sh.screenshot(sp)
+            let _ = ipc_write_reply(
+                rt.ctrl_dir, sid,
+                if saved { ipc_reply_ok("\"path\":${std.json.encode(sp)}") } else { ipc_reply_err("failed to save screenshot '$sp'") },
+            )
+        }
+    }
+    if rt.state_dirty {
+        let _ = ipc_write_state(rt.ctrl_dir, viewer_state_json(s, pump.pid))
+        rt.state_dirty = false
+    }
+}
+
+priv fn vit_solid_rgb(w: u32, h: u32, r: u8, g: u8, b: u8) -> bloodshot.measure.RgbImage {
+    let n = w.to_u64() * h.to_u64()
+    let rgb = Vec.with_capacity<u8>(n * 3)
+    for _ in 0..n {
+        rgb.push(r); rgb.push(g); rgb.push(b)
+    }
+    bloodshot.measure.RgbImage { width: w, height: h, rgb }
+}
+
+priv fn vit_count_bright_green(img: DecodedImage) -> u64 {
+    let n = img.width.to_u64() * img.height.to_u64()
+    let hits: u64 = 0
+    for i in 0..n {
+        let r = img.rgba[i * 4]
+        let g = img.rgba[i * 4 + 1]
+        let b = img.rgba[i * 4 + 2]
+        if g > 200u8 && r < 40u8 && b < 40u8 { hits += 1 }
+    }
+    hits
+}
+
+test "bloodshot.viewer_ipc: corrupt PNG after valid PNG drops prior pixels and state emits build_detail" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, VwStdioEof, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, ui.WindowHost,
+        Host
+    } {
+        let (seed_pid, nonce) = std.sys.Fs.temp_seed("bm-viewer-ipc")
+        let root = "target/viewer_ipc_corrupt_${seed_pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let ctrl = "$root/ctrl"
+        ipc_ensure_dirs(ctrl)?
+        let good_png = "$root/good.png"
+        let bad_png = "$root/corrupt.png"
+        let shot_ok = "$root/shot_ok.png"
+        let shot_bad = "$root/shot_bad.png"
+        save_rgb_png(good_png, vit_solid_rgb(160u32, 120u32, 0u8, 255u8, 0u8))?
+        std.sys.Fs.write_atomic(
+            bad_png, [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 0xffu8, 0x00u8, 0xdeu8, 0xadu8],
+        )?
+
+        let sh = ui.Window.open(
+            320.0, 240.0, "viewer-ipc-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+        )
+        assert sh.host_handle() != 0
+        defer sh.close()
+
+        let s = ViewerState { win_w: 320.0, win_h: 240.0, sidebar_open: false }
+        let rt = ViewerRuntime { ctrl_dir: ctrl.clone() }
+        defer { worker_stop(mut rt.worker); build_job_cancel(mut rt.build); glb_viewer_clear(mut rt.glb) }
+        let slab = ui.engine.Frame.new<ViewerMsg>(128, s.win_w, s.win_h)
+        let scratch = EvalScratch.new()
+        let ov_fb = ui.engine.FrameBuffers.new()
+        let pid = 4242u32
+        let pump = VitPump { slab, scratch, ov_fb, pid }
+
+        // 1. Open valid green PNG and take screenshot.
+        ipc_write_atomic_text(
+            "$ctrl/cmd/001_open_good.json", "{\"op\":\"open\",\"kind\":\"image\",\"target\":${std.json.encode(good_png)}}",
+        )?
+        ipc_write_atomic_text("$ctrl/cmd/002_shot_ok.json", "{\"op\":\"screenshot\",\"path\":${std.json.encode(shot_ok)}}")?
+        vit_pump_once(mut s, mut rt, mut sh, mut pump)
+
+        assert s.has_img_a && !s.has_img_b && s.build_status == "ready" && s.build_detail == ""
+        assert (read_text_file("$ctrl/reply/001_open_good.json") ?? "").contains("\"ok\":true")
+        assert (read_text_file("$ctrl/reply/002_shot_ok.json") ?? "").contains("\"ok\":true")
+        let img_ok = decode_image_rgba(shot_ok)?
+        let green_before = vit_count_bright_green(img_ok)
+        assert green_before > 5000
+
+        // 2. Open corrupt PNG and take screenshot; prior green pixels must be gone.
+        ipc_write_atomic_text("$ctrl/cmd/003_open_bad.json", "{\"op\":\"open\",\"kind\":\"image\",\"target\":${std.json.encode(bad_png)}}")?
+        ipc_write_atomic_text("$ctrl/cmd/004_shot_bad.json", "{\"op\":\"screenshot\",\"path\":${std.json.encode(shot_bad)}}")?
+        vit_pump_once(mut s, mut rt, mut sh, mut pump)
+
+        assert !s.has_img_a && !s.has_img_b
+        assert s.img_a_w == 0u32 && s.img_a_h == 0u32
+        assert s.build_status == "error" && s.build_detail.len > 0
+        assert (read_text_file("$ctrl/reply/003_open_bad.json") ?? "").contains("\"ok\":true")
+        assert (read_text_file("$ctrl/reply/004_shot_bad.json") ?? "").contains("\"ok\":true")
+        let img_bad = decode_image_rgba(shot_bad)?
+        let green_after = vit_count_bright_green(img_bad)
+        assert green_after == 0
+
+        // 3. Query state via IPC and verify build_detail is emitted in both reply and state.json.
+        ipc_write_atomic_text("$ctrl/cmd/005_state.json", "{\"op\":\"state\"}")?
+        vit_pump_once(mut s, mut rt, mut sh, mut pump)
+        let st_reply = read_text_file("$ctrl/reply/005_state.json") ?? ""
+        let st_file = read_text_file("$ctrl/state.json") ?? ""
+        assert st_reply.contains("\"ok\":true")
+        assert st_reply.contains("\"build_status\":\"error\"")
+        assert st_reply.contains("\"build_detail\":${std.json.encode(s.build_detail)}")
+        assert st_file.contains("\"build_detail\":${std.json.encode(s.build_detail)}")
+
+        // 4. Compare where A is valid and B is corrupt also drops stale images and reports build_detail.
+        ipc_write_atomic_text(
+            "$ctrl/cmd/006_cmp_bad.json",
+            "{\"op\":\"open\",\"kind\":\"compare\",\"target\":${std.json.encode(good_png)},\"target_b\":${std.json.encode(bad_png)}}",
+        )?
+        vit_pump_once(mut s, mut rt, mut sh, mut pump)
+        assert !s.has_img_a && !s.has_img_b && s.build_status == "error" && s.build_detail.len > 0
+        assert viewer_state_json(s, pid).contains("\"build_detail\":${std.json.encode(s.build_detail)}")
+    }
+}

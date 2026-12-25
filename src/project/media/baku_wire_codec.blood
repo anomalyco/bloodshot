@@ -1,0 +1,509 @@
+/// Pure-binary baku.bin-rpc/1 (BKU1) wire codec and error type.
+///
+/// Framing, encoder/decoder, request builders and reply parser for BKU1.
+/// Each request is a 4-byte `BKU1` magic plus one
+/// little-endian envelope `<BBHII>` (op, flags, reserved=0, id, body_bytes) and body.
+/// Replies carry no magic: zero or more empty 0x81 Heartbeat frames, then one terminal reply.
+namespace bloodshot
+
+priv const PROJ_BW_MAGIC: str = "BKU1"
+priv const PROJ_BW_ENVELOPE_BYTES: u64 = 12u64
+priv const PROJ_BW_FLAG_TOKEN: u8 = 1u8
+priv const PROJ_BW_PROTOCOL_VERSION: i64 = 6i64
+priv const PROJ_BW_MAX_FRAME_BYTES: u64 = 4194304u64
+priv const PROJ_BW_MAX_ARRAY_LEN: u64 = 65536u64
+priv const PROJ_BW_MAX_ITEMS: u64 = 262144u64
+priv const PROJ_BW_SESSION_ID_MAX_LEN: u64 = 64u64
+
+// Request opcodes.
+priv const PROJ_BW_OP_SESSION_INFO: u8 = 0x0fu8
+priv const PROJ_BW_OP_RENDER_FRAME: u8 = 0x10u8
+priv const PROJ_BW_OP_RENDER_SEQUENCE: u8 = 0x1au8
+
+// Reply opcodes.
+priv const PROJ_BW_REP_ERROR: u8 = 0x80u8
+priv const PROJ_BW_REP_HEARTBEAT: u8 = 0x81u8
+priv const PROJ_BW_REP_SESSION_INFO: u8 = 0x8fu8
+priv const PROJ_BW_REP_RENDER_FRAME: u8 = 0x90u8
+priv const PROJ_BW_REP_RENDER_SEQUENCE: u8 = 0x9au8
+
+/// A failed Baku BKU1 call.
+priv struct ProjBwError {
+    message: str
+    code: str
+    fix_hint: Option<str>
+    details: Option<PJson>
+    session: Option<str>
+}
+
+priv fn proj_bw_error(message: str, code: str) -> ProjBwError {
+    ProjBwError { message: message.clone(), code: code.clone(), fix_hint: .None, details: .None, session: .None }
+}
+priv fn proj_bw_error_full(message: str, code: str, fix_hint: Option<str>, details: Option<PJson>, session: Option<str>) -> ProjBwError {
+    ProjBwError {
+        message: message.clone(),
+        code: code.clone(),
+        fix_hint: proj_bw_opt_str_clone(fix_hint),
+        details: proj_bw_opt_pjson_clone(details),
+        session: proj_bw_opt_str_clone(session)
+    }
+}
+priv fn proj_bw_opt_str_clone(v: Option<str>) -> Option<str> {
+    match v { .Some(s) => .Some(s.clone()), .None => .None }
+}
+priv fn proj_bw_opt_pjson_clone(v: Option<PJson>) -> Option<PJson> {
+    match v { .Some(p) => .Some(pjson_clone(p)), .None => .None }
+}
+priv fn proj_bw_error_clone(e: ProjBwError) -> ProjBwError {
+    ProjBwError { message: e.message.clone(), code: e.code.clone(), fix_hint: proj_bw_opt_str_clone(e.fix_hint),
+        details: proj_bw_opt_pjson_clone(e.details), session: proj_bw_opt_str_clone(e.session) }
+}
+/// Convert a `ProjBwError` to the project `ProjError` shape for callers that speak `ProjError`.
+/// `code` keeps the Baku error code; extras hold `fix_hint`, `details` and `session` when present.
+priv fn proj_bw_error_problem(e: ProjBwError) -> ProjError {
+    let extra: Vec<PJsonEntry> = []
+    match e.fix_hint { .Some(h) => pjson_obj_push(mut extra, "fix_hint", PJson.Str(h.clone())), .None => () }
+    match e.details { .Some(d) => pjson_obj_push(mut extra, "details", pjson_clone(d)), .None => () }
+    match e.session { .Some(s) => pjson_obj_push(mut extra, "session", PJson.Str(s.clone())), .None => () }
+    ProjError { code: e.code.clone(), field: "", message: e.message.clone(), extra: move extra }
+}
+priv fn proj_bw_protocol_err(message: str, session: Option<str>) -> ProjBwError {
+    ProjBwError {
+        message: message.clone(),
+        code: "PROTOCOL_ERROR",
+        fix_hint: .None,
+        details: .None,
+        session: proj_bw_opt_str_clone(session)
+    }
+}
+priv fn proj_bw_hex2(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4u8).to_u64()
+    let lo = (v & 0x0fu8).to_u64()
+    let hs = digits[hi..hi + 1u64].clone()
+    let ls = digits[lo..lo + 1u64].clone()
+    "$hs$ls"
+}
+/// Quoted, escaped string literal for diagnostics.
+priv fn proj_bw_repr_str(s: str) -> str {
+    let has_single = false
+    let has_double = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 { has_single = true }
+        else if b == 34u8 { has_double = true }
+    }
+    let quote: u8 = if has_single && !has_double { 34u8 } else { 39u8 }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == quote {
+            out.push_byte(92u8)
+            out.push_byte(b)
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            out.push_str("\\x")
+            out.push_str(proj_bw_hex2(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(quote)
+    out.to_str() ?? ""
+}
+
+priv fn proj_bw_py_repr_json(v: PJson) -> str {
+    match v {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Int(n) => "$n",
+        .BigInt(s) => s.clone(),
+        .Float(x) => std.text.show(x),
+        .Str(s) => proj_bw_repr_str(s),
+        .Arr(items) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(proj_bw_py_repr_json(pjson_clone(items[i])))
+            }
+            out.push_byte(93u8)
+            out.to_str() ?? "[]"
+        }
+        .Obj(entries) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(123u8)
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(proj_bw_repr_str(entries[i].key.clone()))
+                out.push_str(": ")
+                out.push_str(proj_bw_py_repr_json(pjson_clone(entries[i].value)))
+            }
+            out.push_byte(125u8)
+            out.to_str() ?? "{}"
+        }
+    }
+}
+
+/// Strict UTF-8 decode error text, or None when `data` is valid UTF-8.
+priv fn proj_bw_utf8_invalid(data: [u8]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i]
+        if b < 0x80u8 { i += 1u64; continue }
+        let need: u64 = 0u64
+        if b >= 0xc2u8 && b <= 0xdfu8 {
+            need = 1u64
+        } else if b >= 0xe0u8 && b <= 0xefu8 {
+            need = 2u64
+        } else if b >= 0xf0u8 && b <= 0xf4u8 {
+            need = 3u64
+        }
+        if need == 0u64 {
+            return .Some("'utf-8' codec can't decode byte 0x${proj_bw_hex2(b)} in position $i: invalid start byte")
+        }
+        let k: u64 = 1u64
+        while k <= need {
+            if i + k >= data.len() {
+                let end_pos = data.len() - 1u64
+                if end_pos == i {
+                    return .Some("'utf-8' codec can't decode byte 0x${proj_bw_hex2(data[i])} in position $i: unexpected end of data")
+                }
+                return .Some("'utf-8' codec can't decode bytes in position $i-$end_pos: unexpected end of data")
+            }
+            let c = data[i + k]
+            let cont = c >= 0x80u8 && c <= 0xbfu8
+            let first_ok = true
+            if k == 1u64 {
+                if b == 0xe0u8 { first_ok = c >= 0xa0u8 && c <= 0xbfu8 }
+                else if b == 0xedu8 { first_ok = c >= 0x80u8 && c <= 0x9fu8 }
+                else if b == 0xf0u8 { first_ok = c >= 0x90u8 && c <= 0xbfu8 }
+                else if b == 0xf4u8 { first_ok = c >= 0x80u8 && c <= 0x8fu8 }
+                else { first_ok = cont }
+            } else {
+                first_ok = cont
+            }
+            if !first_ok {
+                let end_pos = if k == 1u64 { i } else { i + k - 1u64 }
+                if end_pos == i {
+                    return .Some("'utf-8' codec can't decode byte 0x${proj_bw_hex2(data[i])} in position $i: invalid continuation byte")
+                }
+                return .Some("'utf-8' codec can't decode bytes in position $i-$end_pos: invalid continuation byte")
+            }
+            k += 1u64
+        }
+        i += need + 1u64
+    }
+    .None
+}
+
+priv fn proj_bw_utf8_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 { n += 1u64 }
+    }
+    n
+}
+
+priv struct ProjBwSessionInfoBody { want_digest: bool = false, camera: Option<str> = .None }
+
+priv struct ProjBwRenderFrame {
+    frame: i64 = 0i64, width: i64 = 0i64, height: i64 = 0i64, percentage: i64 = 100i64, samples: i64 = 0i64
+    engine: str = "CYCLES", device: str = "AUTO", file_format: str = "OPEN_EXR"
+    film_transparent: bool = false, camera: Option<str> = .None, scene: Option<str> = .None
+    passes: Vec<str> = [], path: Option<str> = .None, use_cache: bool = true
+}
+
+priv struct ProjBwRenderSequence {
+    start: Option<i64> = .None, end: Option<i64> = .None, step: Option<i64> = .None, frames: Vec<i64> = []
+    width: i64 = 0i64, height: i64 = 0i64, percentage: i64 = 100i64, samples: i64 = 0i64
+    engine: str = "CYCLES", device: str = "AUTO", file_format: str = "OPEN_EXR"
+    film_transparent: bool = false, camera: Option<str> = .None, scene: Option<str> = .None
+    passes: Vec<str> = [], output_dir: Option<str> = .None, use_cache: bool = true
+}
+
+priv enum ProjBwRequest {
+    SessionInfo(ProjBwSessionInfoBody)
+    RenderFrame(ProjBwRenderFrame)
+    RenderSequence(ProjBwRenderSequence)
+}
+
+priv fn proj_bw_str_vec_clone(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+priv fn proj_bw_i64_vec_clone(items: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..items.len() { out.push(items[i]) }
+    out
+}
+priv fn proj_bw_session_info_body_clone(b: ProjBwSessionInfoBody) -> ProjBwSessionInfoBody {
+    ProjBwSessionInfoBody { want_digest: b.want_digest, camera: proj_bw_opt_str_clone(b.camera) }
+}
+priv fn proj_bw_render_frame_clone(b: ProjBwRenderFrame) -> ProjBwRenderFrame {
+    ProjBwRenderFrame {
+        frame: b.frame, width: b.width, height: b.height, percentage: b.percentage,
+        samples: b.samples, engine: b.engine.clone(), device: b.device.clone(),
+        file_format: b.file_format.clone(), film_transparent: b.film_transparent,
+        camera: proj_bw_opt_str_clone(b.camera), scene: proj_bw_opt_str_clone(b.scene),
+        passes: proj_bw_str_vec_clone(b.passes.view_of()), path: proj_bw_opt_str_clone(b.path),
+        use_cache: b.use_cache,
+    }
+}
+priv fn proj_bw_render_sequence_clone(b: ProjBwRenderSequence) -> ProjBwRenderSequence {
+    ProjBwRenderSequence {
+        start: b.start, end: b.end, step: b.step,
+        frames: proj_bw_i64_vec_clone(b.frames.view_of()),
+        width: b.width, height: b.height, percentage: b.percentage, samples: b.samples,
+        engine: b.engine.clone(), device: b.device.clone(), file_format: b.file_format.clone(),
+        film_transparent: b.film_transparent, camera: proj_bw_opt_str_clone(b.camera),
+        scene: proj_bw_opt_str_clone(b.scene), passes: proj_bw_str_vec_clone(b.passes.view_of()),
+        output_dir: proj_bw_opt_str_clone(b.output_dir), use_cache: b.use_cache,
+    }
+}
+
+priv fn proj_bw_request_clone(r: ProjBwRequest) -> ProjBwRequest {
+    match r {
+        ProjBwRequest.SessionInfo(b) => ProjBwRequest.SessionInfo(proj_bw_session_info_body_clone(b)),
+        ProjBwRequest.RenderFrame(b) => ProjBwRequest.RenderFrame(proj_bw_render_frame_clone(b)),
+        ProjBwRequest.RenderSequence(b) => ProjBwRequest.RenderSequence(proj_bw_render_sequence_clone(b)),
+    }
+}
+
+priv fn proj_bw_engine_code(value: str) -> u8 fails { ProjBwError } {
+    if value == "CYCLES" { return 0u8 }
+    if value == "EEVEE" || value == "BLENDER_EEVEE" { return 1u8 }
+    fail proj_bw_error("invalid BKU1 engine: ${proj_bw_repr_str(value)}", "VALIDATION_ERROR")
+}
+
+priv fn proj_bw_device_code(value: str) -> u8 fails { ProjBwError } {
+    if value == "AUTO" { return 0u8 }
+    if value == "CPU" { return 1u8 }
+    if value == "GPU" { return 2u8 }
+    if value == "OPTIX" { return 3u8 }
+    if value == "METAL" { return 4u8 }
+    fail proj_bw_error("invalid BKU1 device: ${proj_bw_repr_str(value)}", "VALIDATION_ERROR")
+}
+
+priv fn proj_bw_file_format_code(value: str) -> u8 fails { ProjBwError } {
+    if value == "PNG" { return 0u8 }
+    if value == "OPEN_EXR" { return 1u8 }
+    if value == "OPEN_EXR_MULTILAYER" { return 2u8 }
+    fail proj_bw_error("invalid BKU1 file_format: ${proj_bw_repr_str(value)}", "VALIDATION_ERROR")
+}
+
+priv fn proj_bw_file_format_name(code: u8) -> Option<str> {
+    if code == 0u8 { return .Some("PNG") }
+    if code == 1u8 { return .Some("OPEN_EXR") }
+    if code == 2u8 { return .Some("OPEN_EXR_MULTILAYER") }
+    .None
+}
+
+priv struct ProjBwEncoder {
+    buf: std.bytes.Bytes
+    items: u64
+}
+
+priv fn proj_bw_enc_new() -> ProjBwEncoder {
+    ProjBwEncoder { buf: std.bytes.Bytes.new(), items: 0u64 }
+}
+
+priv fn proj_bw_enc_put_u32(mut enc: ProjBwEncoder, v: u32) {
+    enc.buf.push_byte((v & 0xffu32).to_u8())
+    enc.buf.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    enc.buf.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    enc.buf.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn proj_bw_enc_u8(mut enc: ProjBwEncoder, value: u8) {
+    enc.buf.push_byte(value)
+}
+
+priv fn proj_bw_enc_bool(mut enc: ProjBwEncoder, value: bool) {
+    enc.buf.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+priv fn proj_bw_enc_u32(mut enc: ProjBwEncoder, value: i64, what: str) fails { ProjBwError } {
+    if value < 0i64 || value > 4294967295i64 {
+        fail proj_bw_error("invalid BKU1 $what: $value", "VALIDATION_ERROR")
+    }
+    proj_bw_enc_put_u32(mut enc, value.to_u32())
+}
+
+priv fn proj_bw_enc_i32(mut enc: ProjBwEncoder, value: i64, what: str) fails { ProjBwError } {
+    if value < -2147483648i64 || value > 2147483647i64 {
+        fail proj_bw_error("invalid BKU1 $what: $value", "VALIDATION_ERROR")
+    }
+    let u: u32 = if value < 0i64 {
+        (value + 2147483648i64).to_u32() | 0x8000_0000u32
+    } else {
+        value.to_u32()
+    }
+    proj_bw_enc_put_u32(mut enc, u)
+}
+
+priv fn proj_bw_enc_opt_i32(mut enc: ProjBwEncoder, value: Option<i64>, what: str) fails { ProjBwError } {
+    match value {
+        .Some(v) => {
+            enc.buf.push_byte(1u8)
+            proj_bw_enc_i32(mut enc, v, what)?
+        }
+        .None => enc.buf.push_byte(0u8),
+    }
+}
+
+priv fn proj_bw_enc_count(mut enc: ProjBwEncoder, n: u64, what: str) fails { ProjBwError } {
+    if n > PROJ_BW_MAX_ARRAY_LEN || enc.items + n > PROJ_BW_MAX_ITEMS {
+        fail proj_bw_error("BKU1 $what exceeds array bound ($n)", "VALIDATION_ERROR")
+    }
+    enc.items += n
+    proj_bw_enc_put_u32(mut enc, n.to_u32())
+}
+
+priv fn proj_bw_enc_string(mut enc: ProjBwEncoder, value: str, what: str) fails { ProjBwError } {
+    let raw = std.bytes.of_str(value)
+    match proj_bw_utf8_invalid(raw.view_of()) {
+        .Some(msg) => fail proj_bw_error("invalid UTF-8 in BKU1 $what: $msg", "VALIDATION_ERROR"),
+        .None => (),
+    }
+    if raw.len() > PROJ_BW_MAX_FRAME_BYTES {
+        fail proj_bw_error("BKU1 $what exceeds ${PROJ_BW_MAX_FRAME_BYTES} bytes", "VALIDATION_ERROR")
+    }
+    proj_bw_enc_put_u32(mut enc, raw.len().to_u32())
+    enc.buf.push_bytes(raw.view_of())
+}
+
+priv fn proj_bw_enc_opt_string(mut enc: ProjBwEncoder, value: Option<str>, what: str) fails { ProjBwError } {
+    match value {
+        .Some(s) => {
+            enc.buf.push_byte(1u8)
+            proj_bw_enc_string(mut enc, s, what)?
+        }
+        .None => enc.buf.push_byte(0u8),
+    }
+}
+
+priv fn proj_bw_enc_string_list(mut enc: ProjBwEncoder, values: [str], what: str) fails { ProjBwError } {
+    proj_bw_enc_count(mut enc, values.len(), what)?
+    for i in 0..values.len() {
+        proj_bw_enc_string(mut enc, values[i].clone(), what)?
+    }
+}
+
+priv fn proj_bw_pack_request(op: u8, req_id: u64, token: Option<str>, body: Vec<u8>) -> Vec<u8> fails { ProjBwError } {
+    if req_id > 4294967295u64 {
+        fail proj_bw_error("invalid BKU1 request id: $req_id", "VALIDATION_ERROR")
+    }
+    let payload = std.bytes.Bytes.new()
+    let flags: u8 = 0u8
+    if token is .Some(t) {
+        let prefix = proj_bw_enc_new()
+        proj_bw_enc_string(mut prefix, t, "token")?
+        payload.push_bytes(prefix.buf.view_of())
+        payload.push_bytes(body.view_of())
+        flags = PROJ_BW_FLAG_TOKEN
+    } else {
+        payload.push_bytes(body.view_of())
+    }
+    if payload.len() > PROJ_BW_MAX_FRAME_BYTES {
+        fail proj_bw_error("BKU1 request is ${payload.len()} bytes, over the ${PROJ_BW_MAX_FRAME_BYTES} byte limit", "VALIDATION_ERROR")
+    }
+    let out = std.bytes.Bytes.new()
+    let magic = std.bytes.of_str(PROJ_BW_MAGIC); out.push_bytes(magic.view_of())
+    out.push_byte(op)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte((req_id & 0xffu64).to_u8())
+    out.push_byte(((req_id >> 8u64) & 0xffu64).to_u8())
+    out.push_byte(((req_id >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((req_id >> 24u64) & 0xffu64).to_u8())
+    let blen = payload.len().to_u32()
+    out.push_byte((blen & 0xffu32).to_u8())
+    out.push_byte(((blen >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((blen >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((blen >> 24u32) & 0xffu32).to_u8())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn proj_bw_encode_session_info(session: str, req_id: u64, token: Option<str>,
+    body: ProjBwSessionInfoBody) -> Vec<u8> fails { ProjBwError } {
+    let name = proj_bw_validate_session(session)?
+    let enc = proj_bw_enc_new()
+    proj_bw_enc_string(mut enc, name, "session")?
+    proj_bw_enc_bool(mut enc, body.want_digest)
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.camera), "camera")?
+    let packet_body = std.bytes.Bytes.into_vec(move enc.buf)
+    proj_bw_pack_request(PROJ_BW_OP_SESSION_INFO, req_id, token, packet_body)?
+}
+
+priv fn proj_bw_encode_render_frame(session: str, req_id: u64, token: Option<str>,
+    body: ProjBwRenderFrame) -> Vec<u8> fails { ProjBwError } {
+    let name = proj_bw_validate_session(session)?
+    let enc = proj_bw_enc_new()
+    proj_bw_enc_string(mut enc, name, "session")?
+    proj_bw_enc_i32(mut enc, body.frame, "frame")?
+    proj_bw_enc_u32(mut enc, body.width, "width")?
+    proj_bw_enc_u32(mut enc, body.height, "height")?
+    proj_bw_enc_u32(mut enc, body.percentage, "percentage")?
+    proj_bw_enc_u32(mut enc, body.samples, "samples")?
+    proj_bw_enc_u8(mut enc, proj_bw_engine_code(body.engine)?)
+    proj_bw_enc_u8(mut enc, proj_bw_device_code(body.device)?)
+    proj_bw_enc_u8(mut enc, proj_bw_file_format_code(body.file_format)?)
+    proj_bw_enc_bool(mut enc, body.film_transparent)
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.camera), "camera")?
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.scene), "scene")?
+    proj_bw_enc_string_list(mut enc, body.passes.view_of(), "passes")?
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.path), "path")?
+    proj_bw_enc_bool(mut enc, body.use_cache)
+    let packet_body = std.bytes.Bytes.into_vec(move enc.buf)
+    proj_bw_pack_request(PROJ_BW_OP_RENDER_FRAME, req_id, token, packet_body)?
+}
+
+priv fn proj_bw_encode_render_sequence(session: str, req_id: u64, token: Option<str>,
+    body: ProjBwRenderSequence) -> Vec<u8> fails { ProjBwError } {
+    let name = proj_bw_validate_session(session)?
+    let enc = proj_bw_enc_new()
+    proj_bw_enc_string(mut enc, name, "session")?
+    proj_bw_enc_opt_i32(mut enc, body.start, "start")?
+    proj_bw_enc_opt_i32(mut enc, body.end, "end")?
+    proj_bw_enc_opt_i32(mut enc, body.step, "step")?
+    proj_bw_enc_count(mut enc, body.frames.len(), "frames")?
+    for i in 0..body.frames.len() {
+        proj_bw_enc_i32(mut enc, body.frames[i], "frame")?
+    }
+    proj_bw_enc_u32(mut enc, body.width, "width")?
+    proj_bw_enc_u32(mut enc, body.height, "height")?
+    proj_bw_enc_u32(mut enc, body.percentage, "percentage")?
+    proj_bw_enc_u32(mut enc, body.samples, "samples")?
+    proj_bw_enc_u8(mut enc, proj_bw_engine_code(body.engine)?)
+    proj_bw_enc_u8(mut enc, proj_bw_device_code(body.device)?)
+    proj_bw_enc_u8(mut enc, proj_bw_file_format_code(body.file_format)?)
+    proj_bw_enc_bool(mut enc, body.film_transparent)
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.camera), "camera")?
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.scene), "scene")?
+    proj_bw_enc_string_list(mut enc, body.passes.view_of(), "passes")?
+    proj_bw_enc_opt_string(mut enc, proj_bw_opt_str_clone(body.output_dir), "output_dir")?
+    proj_bw_enc_bool(mut enc, body.use_cache)
+    let packet_body = std.bytes.Bytes.into_vec(move enc.buf)
+    proj_bw_pack_request(PROJ_BW_OP_RENDER_SEQUENCE, req_id, token, packet_body)?
+}
+
+priv fn proj_bw_encode_request(session: str, req_id: u64, token: Option<str>,
+    req: ProjBwRequest) -> Vec<u8> fails { ProjBwError } {
+    match req {
+        ProjBwRequest.SessionInfo(b) => proj_bw_encode_session_info(session, req_id, proj_bw_opt_str_clone(token), b)?,
+        ProjBwRequest.RenderFrame(b) => proj_bw_encode_render_frame(session, req_id, proj_bw_opt_str_clone(token), b)?,
+        ProjBwRequest.RenderSequence(b) => proj_bw_encode_render_sequence(session, req_id, proj_bw_opt_str_clone(token), b)?,
+    }
+}

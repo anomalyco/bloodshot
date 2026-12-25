@@ -1,0 +1,234 @@
+/// A bounded, relightable cumulus bank on a scene-linear plate. Positions in km,
+/// Y up, origin at the centre of the bank. The volume spans 10 × 6 × 8 km.
+/// The camera may fly through it. Pass absolute seconds to Stage.shader.
+/// The light cache approximates diffuse transport through the cloud itself;
+/// this is a background, not an occluder in the triangle acceleration structure.
+namespace bloodshot.gpu
+
+pub const CUSTOM_SHADER_CUMULUS: u32 = 23u32
+@derive(Copy)
+pub enum CloudView { Beauty, Density, Sunlight, Direct }
+
+@derive(Copy)
+pub struct Cumulus {
+    pub seed: u32 = 17u32
+    pub extinction: f32 = 5.4     // inverse km at full density
+    pub erosion: f32 = 1.0        // breakup at the boundary
+    pub wind: f32 = 0.025         // horizontal drift, km/s
+    pub sun: bloodshot.V3 = bloodshot.V3 { x: 0.25, y: 0.20, z: -1.0 }
+    pub bounce: f32 = 1.0
+    pub view: CloudView = .Beauty
+}
+
+pub fn Cumulus.shader(sky: Cumulus, camera: bloodshot.Camera3D) -> ShaderKind {
+    let dir = camera.target.sub(camera.eye).unit()
+    let light = sky.sun.unit()
+    let mode = match sky.view {
+        .Beauty => 0.0f32
+        .Density => 1.0f32
+        .Sunlight => 2.0f32
+        .Direct => 3.0f32
+    }
+    let packet = CustomParams.zero()
+        .vec4(0,camera.eye.x,camera.eye.y,camera.eye.z,std.f32.tan(camera.fov_y_deg*std.f32.PI/360.0))
+        .vec4(4,dir.x,dir.y,dir.z,(sky.seed%16777216u32).to_f32())
+        .vec4(8,light.x,light.y,light.z,mode)
+        .vec4(12,sky.extinction,sky.erosion,sky.wind,sky.bounce)
+    ShaderKind.custom(CUSTOM_SHADER_CUMULUS,packet.raw())
+}
+
+pub fn cumulus_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_CUMULUS, name: "cumulus", entry: "cumulus", msl: CUMULUS_MSL }
+}
+
+priv const CUMULUS_MSL: str = "
+constant float3 extent = float3(10,6,8);
+constexpr sampler volumeSampler(coord::normalized, address::clamp_to_zero,
+                                 filter::linear, mip_filter::linear);
+float3 toSun(constant BmCustomUni &u) {
+    float3 d=float3(u.params[8],u.params[9],u.params[10]);
+    return dot(d,d)>.5f ? d : float3(0,1,0);
+}
+float3 uvw(float3 x) { return x/extent+.5f; }
+float3 voxel(uint3 gid,texture3d<half,access::write> grid) {
+    float3 n=float3(grid.get_width(),grid.get_height(),grid.get_depth());
+    return ((float3(gid)+.5f)/n-.5f)*extent;
+}
+
+// Four corners in each of two XY planes. Hash lattice indices rather
+// than positions so the pattern is stable when the camera moves.
+float4 corners(uint i) {
+    uint4 h=i+uint4(0,1,1319,1320);
+    h^=h>>16;
+    h*=0x7feb352du;
+    h^=h>>15;
+    h*=0x846ca68bu;
+    h^=h>>16;
+    return float4(h>>8)*0x1p-23f-1.f;
+}
+float grain3(float3 p) {
+    uint3 i=as_type<uint3>(int3(floor(p)));
+    uint base=i.x+1319u*i.y+195017u*i.z;
+    float3 f=fract(p);
+    f=f*f*(3.f-2.f*f);
+    float4 plane=mix(corners(base),corners(base+195017u),f.z);
+    float2 row=mix(plane.xz,plane.yw,f.x);
+    return mix(row.x,row.y,f.y);
+}
+float3 octave(float3 q) {
+    return 2.1f*float3(.8f*q.y+.6f*q.z, .6f*q.y-.8f*q.z, q.x)+7.21f;
+}
+float cell(float3 p,float3 centre,float3 radii) {
+    return (1.f-length((p-centre)/radii))*min(radii.x,min(radii.y,radii.z));
+}
+float weld(float a,float b) {
+    float overlap=max(.0f,.44f-abs(a-b));
+    return max(a,b)+overlap*overlap/.44f*.25f;
+}
+float cloudBody(float3 p) {
+    float d=cell(p,float3(.0f,-1.14f,.0f),float3(4.45f,1.12f,3.16f));
+    d=weld(d,cell(p,float3(-.66f,.10f,-.42f),float3(1.87f,2.17f,1.60f)));
+    d=weld(d,cell(p,float3(-2.02f,.02f,.47f),float3(1.29f,1.46f,1.28f)));
+    d=weld(d,cell(p,float3(.65f,-.21f,.89f),float3(1.49f,1.36f,1.55f)));
+    d=weld(d,cell(p,float3(2.38f,-.30f,-.47f),float3(1.43f,1.29f,1.58f)));
+    return min(d,p.y+1.82f);
+}
+float3 pattern(float3 p,constant BmCustomUni &u) {
+    float t=u.time_s*u.params[14];
+    uint seed=uint(u.params[7]);
+    return p+float3(seed&255u,(seed>>8)&255u,(seed>>16)&255u)*.81f
+            -float3(t*(1.f+.18f*p.y),.31f*t,.06f*t);
+}
+float mist(float dist) { return smoothstep(-.08f,.23f,dist); }
+
+// RG stores the signed envelope for edge refinement, and a filterable
+// occupancy for cone tracing. No lighting is baked into the shape.
+kernel void cumulus_density(constant BmCustomUni &u [[buffer(1)]],
+                             texture3d<half,access::write> field [[texture(0)]],
+                             uint3 gid [[thread_position_in_grid]]) {
+    float3 p=voxel(gid,field);
+    float3 q=pattern(p,u);
+    float3 warp=float3(grain3(q*.81f),grain3(q*.87f+9),grain3(q*.83f-4));
+    float d=cloudBody(p+.36f*warp);
+    float3 r=q*1.43f+.43f*warp;
+    float relief=0, scale=.63f;
+    for(int i=0;i<4;i++) {
+        relief+=scale*(.33f-abs(grain3(r)));
+        r=octave(r);
+        scale*=.55f;
+    }
+    float wall=min(1.f-abs(p.x)*.2f,min(1.f-abs(p.y)/3.f,1.f-abs(p.z)*.25f));
+    d=min(wall*3.3f-.27f,d+relief);
+    field.write(half4(d,mist(d),0,0),gid);
+}
+
+float massAt(texture3d<half> field,float3 p,float lod) {
+    return float(field.sample(volumeSampler,uvw(p),level(lod)).y);
+}
+
+// Cache light-space optical depth, the openings above and below the voxel,
+// and a source for the wide-angle bounce. Only the latter includes mass.
+kernel void cumulus_light(constant BmCustomUni &u [[buffer(1)]],
+                           texture3d<half> field [[texture(0)]],
+                           texture3d<half,access::write> sunGrid [[texture(1)]],
+                           uint3 gid [[thread_position_in_grid]]) {
+    float3 p=voxel(gid,sunGrid), light=toSun(u);
+    float offset=0, ds=.065f, tau=0, sigma=clamp(u.params[12],0.f,50.f);
+    for(int j=0;j<18 && tau<32.f;j++) {
+        float lod=max(0.f,log2(ds*9.f));
+        tau+=sigma*ds*massAt(field,p+light*(offset+.5f*ds),lod);
+        offset+=ds;
+        ds*=1.235f;
+    }
+    float2 cover=0;
+    for(int j=0;j<5;j++) {
+        float r=.11f*float(1<<j);
+        float3 h=float3(0,r,0);
+        cover+=r*float2(massAt(field,p+h,j),massAt(field,p-h,j));
+    }
+    float2 open=exp(-.5f*sigma*cover);
+    float bounce=massAt(field,p,1)*exp(-.28f*tau);
+    sunGrid.write(half4(tau,open.x,open.y,bounce),gid);
+}
+
+float phase(float c,float g) {
+    float f=max(.002f,1.f+g*g-2.f*g*c);
+    return (1.f-g*g)*rsqrt(f)/f;
+}
+float3 sunlight(float elevation) {
+    return mix(float3(1.f,.34f,.098f),float3(1.f,.945f,.88f),smoothstep(.02f,.46f,elevation));
+}
+float3 atmosphere(float3 ray,float3 light,float mu) {
+    float3 high=float3(.013f,.055f,.184f);
+    float3 horizon=mix(float3(.18f,.215f,.28f),float3(.42f,.305f,.215f),max(mu,0.f));
+    float3 sky=mix(horizon,high,1.f-exp(-5.6f*max(.0f,ray.y)));
+    float a=1.f-mu;
+    return sky+sunlight(light.y)*(.009f/(a+.004f)+68.f*exp(-33500.f*a));
+}
+float2 interval(float3 origin,float3 dir) {
+    float3 inv=select(float3(-1),float3(1),dir>=0.f)/max(abs(dir),float3(1e-7f));
+    float3 a=(-extent*.5f-origin)*inv, b=(extent*.5f-origin)*inv;
+    float3 lo=min(a,b), hi=max(a,b);
+    return float2(max(0.f,max(lo.x,max(lo.y,lo.z))),min(hi.x,min(hi.y,hi.z)));
+}
+
+kernel void cumulus(device half4 *dst [[buffer(0)]],constant BmCustomUni &u [[buffer(1)]],
+                    texture3d<half> field [[texture(0)]],texture3d<half> sunGrid [[texture(1)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    uint2 pixel=uint2(u.x0,u.y0)+gid;
+    uint idx=pixel.x+u.stride*pixel.y;
+    float2 xy=((float2(pixel)+.5f)/u.scale-float2(u.rx,u.ry)-.5f*float2(u.rw_pt,u.rh_pt));
+    xy*=float2(2,-2)*u.params[3]/u.rh_pt;
+    float3 eye=float3(u.params[0],u.params[1],u.params[2]);
+    float3 fwd=float3(u.params[4],u.params[5],u.params[6]);
+    if(dot(fwd,fwd)<.5f) fwd=float3(0,0,-1);
+    float3 right=normalize(cross(fwd,abs(fwd.y)<.999f?float3(0,1,0):float3(0,0,1)));
+    float3 ray=normalize(fwd+xy.x*right+xy.y*cross(right,fwd));
+    float3 light=toSun(u);
+    float mu=clamp(dot(ray,light),-1.f,1.f);
+    float3 key=sunlight(light.y);
+    float3 sky=atmosphere(ray,light,mu);
+    float2 bounds=interval(eye,ray);
+    float step=max(.036f,(bounds.y-bounds.x)/288.f);
+    float offset=fract(52.982f*fract(dot(float2(pixel),float2(.06711056f,.00583715f))));
+    float sigma=clamp(u.params[12],0.f,50.f);
+    float erosion=.095f*clamp(u.params[13],0.f,2.f);
+    int mode=int(u.params[11]);
+    // Water droplets have a narrow forward spike as well as a broad lobe.
+    float beam=.21f*phase(mu,.72f)+.032f*phase(mu,.925f)+.072f*phase(mu,-.24f);
+    float T=1;
+    float3 sum=0;
+    for(int j=0;j<288 && T>.002f;j++) {
+        float t=bounds.x+j*step;
+        if(t>=bounds.y) break;
+        float ds=min(step,bounds.y-t);
+        float3 p=eye+ray*(t+offset*ds);
+        float3 coord=uvw(p);
+        float d=float(field.sample(volumeSampler,coord,level(0.f)).x);
+        // A warped envelope is not an SDF. Keep the lattice phase even
+        // across empty space, and only refine samples near the boundary.
+        if(d<-.08f-1.5f*erosion) continue;
+        if(d<.23f+1.5f*erosion && erosion>0) {
+            float3 q=pattern(p,u)*16.f;
+            d+=erosion*(grain3(q)+.5f*grain3(octave(q)));
+        }
+        float rho=mist(d);
+        if(rho==0) continue;
+        float4 sun=float4(sunGrid.sample(volumeSampler,coord,level(0.f)));
+        float direct=exp(-sun.x);
+        float3 source=key*(beam*direct);
+        if(mode==0) {
+            float nearby=float(sunGrid.sample(volumeSampler,coord,level(2.7f)).w);
+            float3 fill=float3(.074f,.13f,.245f)*sun.y+float3(.080f,.059f,.056f)*sun.z;
+            float multiple=.43f*exp(-.30f*sun.x)+.17f*exp(-.075f*sun.x)+.52f*nearby;
+            source+=max(0.f,u.params[15])*(key*multiple+fill);
+        } else if(mode==1) source=float3(1);
+        else if(mode==2) source=float3(direct);
+        float absorb=1.f-exp(-sigma*rho*ds);
+        sum+=T*absorb*source;
+        T*=1.f-absorb;
+    }
+    float3 radiance=sum+((mode==1 || mode==2)?float3(0):sky*T);
+    dst[idx]=half4(float4(mix(float3(dst[idx].rgb),radiance,u.alpha),1));
+}
+"

@@ -1,0 +1,475 @@
+/// A seamless surface tile, built once. Pixels are laid out top-down in
+/// linear RGB. Height is in object units, so a physical pore has the same
+/// slope at every bake resolution. Blend ingredients *before* differentiating
+/// height: a cut into a coating also leaves a lip along its edge.
+namespace bloodshot
+
+@derive(Copy)
+pub struct Finish3D {
+    pub color: V3
+    pub height: f32
+    pub roughness: f32
+}
+
+pub fn Finish3D.blend(a: Finish3D, b: Finish3D, mask: f32) -> Finish3D {
+    let t = ui.clamp01(mask)
+    Finish3D {
+        color: a.color.add(b.color.sub(a.color).mul(t))
+        height: a.height + t * (b.height - a.height)
+        roughness: a.roughness + t * (b.roughness - a.roughness)
+    }
+}
+
+/// Three handles reference the same repeat. A different stain, polish or
+/// clearcoat can reuse all the pixels; put those controls in the finish.
+/// `bake_swatch` packs `relief` as RGBA8; `bake_swatch16` packs `relief` as
+/// RGBA16Unorm so gentle slopes stay smooth while keeping Toksvig specular AA.
+@derive(Copy)
+pub struct Swatch3D {
+    pub albedo: Map3D
+    pub relief: Map3D
+    pub rough: Map3D
+    pub width: f32
+    pub height: f32
+}
+
+pub fn Swatch3D.apply(s: Swatch3D, finish: Material3D) -> Material3D {
+    Material3D {
+        albedo_map: s.albedo
+        normal_map: s.relief
+        roughness_map: s.rough
+        ..finish.clone()
+    }
+}
+
+priv fn swatch_project_planar(
+    mut mesh: Mesh3D, origin: V3, u_axis: V3, v_axis: V3, u_scale: f32, v_scale: f32,
+) {
+    let x = u_axis.unit().mul(u_scale)
+    let y = v_axis.unit().mul(v_scale)
+    let count = std.num.min<u64>(mesh.positions.len(), mesh.uvs.len())
+    for i in 0..count {
+        let p = mesh.positions[i].sub(origin)
+        mesh.uvs[i] = UV3D { u: 0.5 + p.dot(x), v: 0.5 + p.dot(y) }
+    }
+}
+
+/// One origin and two unit directions align several meshes in object space.
+/// The centre of the tile lands at `origin`. Use -Z for V on a tabletop.
+pub fn Swatch3D.project(s: Swatch3D, mut m: Mesh3D, origin: V3, u: V3, v: V3) {
+    swatch_project_planar(mut m, origin, u, v, 1.0 / s.width, 1.0 / s.height)
+}
+
+@inline
+priv fn pack_rgba_u32(r: u8, gr: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (gr.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+@inline
+priv fn pack_gray_u32(v: u8) -> u32 {
+    let u = v.to_u32()
+    u | (u << 8u32) | (u << 16u32) | 0xFF00_0000u32
+}
+
+@derive(Copy)
+priv enum NormalFormat {
+    Rgba8
+    Rgba16
+}
+
+@derive(Copy)
+priv enum NormalOverflow {
+    Reject
+    FallbackF64
+}
+
+@derive(Copy)
+priv struct NormalBakeSpec {
+    w: u64
+    h: u64
+    sx: f32
+    sy: f32
+    format: NormalFormat
+    overflow: NormalOverflow
+}
+
+@derive(Copy)
+priv struct HeightStencil {
+    left: f32
+    right: f32
+    up: f32
+    down: f32
+}
+
+@inline
+priv fn swatch_slope_scale(n: u64, span: f32) -> f32 {
+    (0.5 * n.to_f32()) / span
+}
+
+@inline
+priv fn swatch_central_normal(st: HeightStencil, spec: NormalBakeSpec) -> Option<V3> {
+    let dx = (st.right - st.left) * spec.sx
+    let dy = (st.down - st.up) * spec.sy
+    // Image rows increase down, material V increases up.
+    let raw = v3(-dx, dy, 1.0)
+    match spec.overflow {
+        .Reject => {
+            let nv = raw.unit()
+            if std.f32.is_finite(nv.x + nv.y + nv.z) { .Some(nv) } else { .None }
+        }
+        .FallbackF64 => {
+            if std.f32.is_finite(dx * dx + dy * dy + 1.0) {
+                .Some(raw.unit())
+            } else {
+                let dxh = (st.right.to_f64() - st.left.to_f64()) * spec.sx.to_f64()
+                let dyh = (st.down.to_f64() - st.up.to_f64()) * spec.sy.to_f64()
+                let d64 = std.f64.sqrt(dxh * dxh + dyh * dyh + 1.0)
+                .Some(v3((-dxh / d64).to_f32(), (dyh / d64).to_f32(), (1.0 / d64).to_f32()))
+            }
+        }
+    }
+}
+
+@inline
+priv fn swatch_pack_normal(mut dst: [u32], out_base: u64, at: u64, n: V3, fmt: NormalFormat) {
+    match fmt {
+        .Rgba16 => {
+            let rx = baked_u16(n.x * 0.5 + 0.5)
+            let gy = baked_u16(n.y * 0.5 + 0.5)
+            let bz = baked_u16(n.z * 0.5 + 0.5)
+            let off = out_base + at * 2
+            dst[off] = rx | (gy << 16u32)
+            dst[off + 1] = bz | 0xFFFF_0000u32
+        }
+        .Rgba8 => {
+            dst[out_base + at] = pack_rgba_u32(
+                baked_byte(n.x * 0.5 + 0.5),
+                baked_byte(n.y * 0.5 + 0.5),
+                baked_byte(n.z * 0.5 + 0.5),
+                255u8,
+            )
+        }
+    }
+}
+
+/// Shared wrapped central-difference tangent-space normal-map baker used by
+/// `swatch3d.blood` and `pbr_swatch3d.blood`. Returns `false` only when
+/// `spec.overflow` is `.Reject` and a texel yields a non-finite normal.
+priv fn swatch_bake_normals<T: Copy>(
+    mut dst: [u32],
+    out_base: u64,
+    samples: [T],
+    spec: NormalBakeSpec,
+    height_of: (T) -> f32,
+) -> bool {
+    let w = spec.w
+    let h = spec.h
+    for j in 0u64..h {
+        let row = j * w
+        let row_u = (if j == 0 { h - 1 } else { j - 1 }) * w
+        let row_d = (if j + 1 == h { 0 } else { j + 1 }) * w
+        for i in 0u64..w {
+            let im = if i == 0 { w - 1 } else { i - 1 }
+            let ip = if i + 1 == w { 0 } else { i + 1 }
+            let st = HeightStencil {
+                left: height_of(samples[row + im])
+                right: height_of(samples[row + ip])
+                up: height_of(samples[row_u + i])
+                down: height_of(samples[row_d + i])
+            }
+            let .Some(nv) = swatch_central_normal(st, spec) else { return false }
+            swatch_pack_normal(mut dst, out_base, row + i, nv, spec.format)
+        }
+    }
+    true
+}
+
+/// Cursor for laying out consecutive `nx x ny` records inside a freshly zeroed
+/// span of `Geometry3D.maps`, shared by `bake_swatch_impl` and `bake_pbr16`.
+@derive(Copy)
+priv struct SwatchMapCursor {
+    nx: u32
+    ny: u32
+    texels: u64
+    word: u64
+    next_id: u32
+}
+
+/// Total `u32` words for one map record (2-word header plus RGBA8 or RGBA16 payload).
+@inline
+priv fn swatch_map_words(texels: u64, norm16: bool) -> u64 {
+    (if norm16 { texels * 2 } else { texels }) + 2
+}
+
+/// Appends `total_words` zeroed words for `count` maps to `g.maps`, bumps `g.map_count`
+/// immediately so `Geometry3D.rewind` sees `maps` and `map_count` in sync, and returns a
+/// cursor at the first header.
+priv fn swatch_map_begin(mut g: Geometry3D, nx: u32, ny: u32, count: u32, total_words: u64) -> SwatchMapCursor {
+    let word = g.maps.len()
+    let next_id = g.map_count
+    append_zeros_u32(mut g.maps, total_words)
+    g.map_count += count
+    SwatchMapCursor { nx, ny, texels: nx.to_u64() * ny.to_u64(), word, next_id }
+}
+
+/// Writes one `(nx [| MAP_NORM16_BIT], ny)` header, advances past its payload,
+/// and returns `(payload_word_offset, handle)`.
+@inline
+priv fn swatch_map_write(mut c: SwatchMapCursor, mut dst: [u32], norm16: bool) -> (u64, Map3D) {
+    let hdr = c.word
+    dst[hdr] = if norm16 { c.nx | MAP_NORM16_BIT } else { c.nx }
+    dst[hdr + 1] = c.ny
+    c.word = hdr + swatch_map_words(c.texels, norm16)
+    c.next_id += 1u32
+    (hdr + 2, Map3D { index: c.next_id })
+}
+
+@inline
+priv fn swatch_map_write_if(mut c: SwatchMapCursor, mut dst: [u32], present: bool, norm16: bool) -> (u64, Map3D) {
+    if present { swatch_map_write(mut c, mut dst, norm16) } else { (0u64, Map3D {}) }
+}
+
+@derive(Copy)
+priv struct SwatchBakeSpec {
+    nx: u32
+    ny: u32
+    width: f32
+    height: f32
+    wide: bool
+}
+
+priv fn bake_swatch_impl(mut g: Geometry3D, tile: [Finish3D], spec: SwatchBakeSpec)
+        -> Swatch3D fails { Error } {
+    let nx = spec.nx
+    let ny = spec.ny
+    let width = spec.width
+    let height = spec.height
+    let wide = spec.wide
+    let w = nx.to_u64()
+    let h = ny.to_u64()
+    let n = w * h
+    let max_texels = if wide { MAP_MAX_WIDE_TEXELS } else { MAP_MAX_TEXELS }
+    if w < 2 || h < 2 || nx > MAP_MAX_DIM || ny > MAP_MAX_DIM || n > max_texels || tile.len != n ||
+       width <= 0.0 || height <= 0.0 || !std.f32.is_finite(width + height) || g.map_count > MAP_MAX_COUNT - 3u32 {
+        fail err(ErrorKind.Verify, "swatch: expected a finite physical tile and room for three maps")
+    }
+    for i in 0u64..n {
+        let p = tile[i]
+        if !std.f32.is_finite(p.color.x + p.color.y + p.color.z + p.roughness + p.height) {
+            fail err(ErrorKind.Verify, "swatch: nonfinite ingredient")
+        }
+    }
+    let mark = g.mark()
+    let total_words = swatch_map_words(n, false) * 2 + swatch_map_words(n, wide)
+    let cur = swatch_map_begin(mut g, nx, ny, 3u32, total_words)
+    let dst = g.maps.view_of_mut()
+    let (off_a, albedo) = swatch_map_write(mut cur, mut dst, false)
+    let (off_n, relief) = swatch_map_write(mut cur, mut dst, wide)
+    let (off_r, rough_map) = swatch_map_write(mut cur, mut dst, false)
+    let nspec = NormalBakeSpec {
+        w
+        h
+        sx: swatch_slope_scale(w, width)
+        sy: swatch_slope_scale(h, height)
+        format: if wide { .Rgba16 } else { .Rgba8 }
+        overflow: .Reject
+    }
+    let ok = swatch_bake_normals(mut dst, off_n, tile, nspec) { s => s.height }
+    if !ok {
+        let _ = g.rewind(mark)
+        fail err(ErrorKind.Verify, "swatch: nonfinite ingredient")
+    }
+    for at in 0u64..n {
+        let p = tile[at]
+        dst[off_a + at] = pack_rgba_u32(baked_srgb(p.color.x), baked_srgb(p.color.y), baked_srgb(p.color.z), 255u8)
+        dst[off_r + at] = pack_gray_u32(baked_byte(p.roughness))
+    }
+    Swatch3D { width, height, albedo, relief, rough: rough_map }
+}
+
+pub fn Geometry3D.bake_swatch(mut g: Geometry3D, tile: [Finish3D], nx: u32, ny: u32, width: f32, height: f32)
+        -> Swatch3D fails { Error } {
+    bake_swatch_impl(mut g, tile, SwatchBakeSpec { nx, ny, width, height, wide: false })?
+}
+
+/// Same central-difference bake as `bake_swatch`, but writes `relief` via
+/// `Geometry3D.normal_image16` (RGBA16Unorm, max 33,554,432 texels) for
+/// 256x finer normal precision with Toksvig specular anti-aliasing intact.
+pub fn Geometry3D.bake_swatch16(mut g: Geometry3D, tile: [Finish3D], nx: u32, ny: u32, width: f32, height: f32)
+        -> Swatch3D fails { Error } {
+    bake_swatch_impl(mut g, tile, SwatchBakeSpec { nx, ny, width, height, wide: true })?
+}
+
+priv fn expect_swatch_fail(mut g: Geometry3D, tile: [Finish3D], spec: SwatchBakeSpec) -> bool {
+    try { let _ = bake_swatch_impl(mut g, tile, spec)?; false } catch {
+        Error { kind: ErrorKind.Verify, .. } => true
+        Error { .. } => false
+    }
+}
+
+priv fn expect_n16_fail(mut g: Geometry3D, w: u32, h: u32, bytes: [u8]) -> bool {
+    let before_len = g.maps.len()
+    let before_cnt = g.map_count
+    let failed = try { let _ = g.normal_image16(w, h, bytes)?; false } catch {
+        Error { kind: ErrorKind.Io, .. } => true
+        Error { .. } => false
+    }
+    failed && g.maps.len() == before_len && g.map_count == before_cnt
+}
+
+test "bloodshot.swatch3d: bake_swatch16 encodes RGBA16 normals and keeps albedo/rough byte-exact" {
+    let tile = Vec.with_capacity<Finish3D>(64)
+    for j in 0u64..2 {
+        for i in 0u64..32 {
+            let h = 0.002f32 * std.f32.sin(std.f32.TAU * i.to_f32() / 32.0f32)
+            tile.push(Finish3D { color: v3(0.25, 0.5, 0.75), height: h, roughness: 0.35 })
+        }
+    }
+    let g8 = Geometry3D {}
+    let s8 = g8.bake_swatch(tile, 32u32, 2u32, 1.0, 1.0)?
+    let g16 = Geometry3D {}
+    let s16 = g16.bake_swatch16(tile, 32u32, 2u32, 1.0, 1.0)?
+    assert s8.albedo.index == 1u32 && s8.relief.index == 2u32 && s8.rough.index == 3u32
+    assert s16.albedo.index == 1u32 && s16.relief.index == 2u32 && s16.rough.index == 3u32
+    let n = 64u64
+    let a_words = 2 + n
+    let r8_off = 2 * (2 + n)
+    let r16_off = (2 + n) + (2 + 2 * n)
+    // Albedo and rough records are byte-exact; relief sets bit 17 and spans 2 words/texel.
+    for k in 0..a_words {
+        assert g8.maps[k] == g16.maps[k]
+        assert g8.maps[r8_off + k] == g16.maps[r16_off + k]
+    }
+    assert g16.maps[a_words] == (32u32 | MAP_NORM16_BIT) && g16.maps[a_words + 1] == 2u32
+    assert g16.maps.len() == (2 + n) + (2 + 2 * n) + (2 + n)
+    // Count distinct encoded X values along row 0: 16-bit resolves the ramp far finer than 8-bit.
+    let lo0 = g16.maps[a_words + 2]
+    let hi0 = g16.maps[a_words + 3]
+    assert (lo0 >> 16) == 32768u32 && (hi0 >> 16) == 65535u32
+    let changes8 = 0u64
+    let changes16 = 0u64
+    for i in 1u64..32 {
+        let p8 = g8.maps[a_words + 2 + i - 1] & 255u32
+        let c8 = g8.maps[a_words + 2 + i] & 255u32
+        if p8 != c8 { changes8 += 1 }
+        let p16 = g16.maps[a_words + 2 + (i - 1) * 2] & 65535u32
+        let c16 = g16.maps[a_words + 2 + i * 2] & 65535u32
+        if p16 != c16 { changes16 += 1 }
+    }
+    assert changes8 <= 6 && changes16 >= 24
+}
+
+test "bloodshot.swatch3d: normal_image16 validation and GLB round-trip" {
+    let g = Geometry3D {}
+    let empty: [u8; 0] = []
+    let four: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert expect_n16_fail(mut g, 0u32, 1u32, empty)
+    assert expect_n16_fail(mut g, 1u32, 0u32, empty)
+    assert expect_n16_fail(mut g, 1u32, 1u32, four)
+    assert expect_n16_fail(mut g, 16385u32, 1u32, empty)
+    assert expect_n16_fail(mut g, 8192u32, 8192u32, empty)
+    let bad_tile: [Finish3D; 4] = [
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: std.f32.NAN, roughness: 0.2 },
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.0, roughness: 0.2 },
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.0, roughness: 0.2 },
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.0, roughness: 0.2 },
+    ]
+    assert try { let _ = g.bake_swatch16(bad_tile, 2u32, 2u32, 1.0, 1.0)?; false } catch { Error { .. } => true }
+    assert g.maps.len() == 0 && g.map_count == 0u32
+
+    let tile: [Finish3D; 4] = [
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.0, roughness: 0.2 },
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.05, roughness: 0.2 },
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.02, roughness: 0.2 },
+        Finish3D { color: v3(0.5, 0.2, 0.1), height: 0.0, roughness: 0.2 },
+    ]
+    let panel = g.add(Mesh3D.panel())
+    let sw = g.bake_swatch16(tile, 2u32, 2u32, 1.0, 1.0)?
+    let recs = glbe_scan_maps(g.maps.view_of())?
+    assert recs.len() == 3 && recs[1].kind == GLBE_MAP_NORM16 && recs[1].width == 2u32 && recs[1].word_len == 8
+    let png = std.bytes.Bytes.new()
+    let mime = glbe_append_map_image(g.maps.view_of(), recs[1], true, mut png)?
+    let pb = png.view_of()
+    assert mime == "image/png" && pb.len > 33 && std.bytes.load_u32_le(pb, 0) == 0x474E_5089u32
+    assert pb[19] == 2u8 && pb[23] == 2u8 && pb[24] == 8u8 && pb[25] == 6u8
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 30.0, focus_distance: 2.0 }
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D {}, sw.apply(Material3D { roughness: 1.0 }))
+    let (glb, stats) = export_scene_glb_stats(g, s)?
+    assert stats.textures == 3
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(glb.view_of())?
+    assert placed.len() == 1 && g2.map_count == 3u32 && placed[0].part.material.normal_map.index > 0u32
+    // Reject Slope16 | Norm16 combined, truncated Norm16, and non-normal binding in GLB.
+    let bad_both: [u32; 4] = [1u32 | MAP_SLOPE_BIT | MAP_NORM16_BIT, 1u32, 0u32, 0u32]
+    assert try { let _ = glbe_scan_maps(bad_both)?; false } catch { Error { .. } => true }
+    let bad_trunc: [u32; 3] = [1u32 | MAP_NORM16_BIT, 1u32, 0u32]
+    assert try { let _ = glbe_scan_maps(bad_trunc)?; false } catch { Error { .. } => true }
+    let s_bad = Scene3D {}
+    s_bad.begin(cam, Trace3D {})
+    s_bad.instance(panel, Transform3D {}, Material3D { albedo_map: sw.relief })
+    assert glbe_expect_io(g, s_bad)
+}
+
+test "bloodshot.swatch3d: invalid tiles leave existing Geometry3D maps untouched" {
+    let g = Geometry3D {}
+    let _ = g.image(1u32, 1u32, [10u8, 20u8, 30u8, 255u8])?
+    let base_len = g.maps.len()
+    let base_cnt = g.map_count
+    let ok = Finish3D { color: v3(0.4, 0.4, 0.4), height: 0.0, roughness: 0.3 }
+    let good: [Finish3D; 4] = [ok, ok, ok, ok]
+    let short: [Finish3D; 3] = [ok, ok, ok]
+    let nan_c: [Finish3D; 4] = [ok, ok, ok, Finish3D { color: v3(std.f32.NAN, 0.0, 0.0), ..ok }]
+    let inf_r: [Finish3D; 4] = [ok, Finish3D { roughness: std.f32.INFINITY, ..ok }, ok, ok]
+    for wide in [false, true] {
+        let s2 = SwatchBakeSpec { nx: 2u32, ny: 2u32, width: 1.0, height: 1.0, wide }
+        for bad_w in [0.0f32, -1.0f32, std.f32.NAN] {
+            assert expect_swatch_fail(mut g, good, SwatchBakeSpec { width: bad_w, ..s2 })
+        }
+        assert expect_swatch_fail(mut g, good, SwatchBakeSpec { nx: 1u32, ny: 4u32, ..s2 })
+        assert expect_swatch_fail(mut g, short, s2)
+        assert expect_swatch_fail(mut g, nan_c, s2)
+        assert expect_swatch_fail(mut g, inf_r, s2)
+        let steep: [Finish3D; 6] = [
+            ok, Finish3D { height: 1.0e30f32, ..ok }, Finish3D { height: -1.0e30f32, ..ok }, ok, ok, ok,
+        ]
+        assert expect_swatch_fail(mut g, steep, SwatchBakeSpec { nx: 3u32, width: 1.0e-20f32, ..s2 })
+        assert g.maps.len() == base_len && g.map_count == base_cnt
+    }
+    let full = Geometry3D { map_count: MAP_MAX_COUNT - 2u32 }
+    assert try { let _ = full.bake_swatch(good, 2u32, 2u32, 1.0, 1.0)?; false } catch {
+        Error { kind: ErrorKind.Verify, .. } => true
+        Error { .. } => false
+    }
+    assert try { let _ = full.bake_swatch16(good, 2u32, 2u32, 1.0, 1.0)?; false } catch {
+        Error { kind: ErrorKind.Verify, .. } => true
+        Error { .. } => false
+    }
+    assert full.maps.len() == 0 && full.map_count == MAP_MAX_COUNT - 2u32
+}
+
+test "bloodshot.swatch3d: fast baked_srgb matches powf exact reference across domain and boundaries" {
+    let edges: [f32; 8] = [-1.0f32, -0.0, 0.0, 0.0031307, 0.0031308, 0.0031309, 1.0, 2.5]
+    for v in edges { assert baked_srgb(v) == baked_srgb_exact(v) }
+    // Sweep across IEEE-754 bit patterns spanning [0.0031308, 1.0) plus dense checks around every sRGB step.
+    let lo = 0.0031308f32.to_bits()
+    let hi = 1.0f32.to_bits()
+    let b = lo
+    while b < hi {
+        let v = std.f32.from_bits(b)
+        assert baked_srgb(v) == baked_srgb_exact(v)
+        b += 1021u32
+    }
+    for q in 1u32..256u32 {
+        let s = (q.to_f64() - 0.5) / 255.0
+        let lin = if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+        let center = lin.to_f32().to_bits()
+        for d in 0u32..9u32 {
+            let v0 = std.f32.from_bits(center - d)
+            let v1 = std.f32.from_bits(center + d)
+            assert baked_srgb(v0) == baked_srgb_exact(v0)
+            assert baked_srgb(v1) == baked_srgb_exact(v1)
+        }
+    }
+}

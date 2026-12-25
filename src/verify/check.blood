@@ -1,0 +1,287 @@
+/// Picture checks use one measured layout per frame. The host times the pass and
+/// supplies a measured soundtrack only when the picture rules allow it.
+namespace bloodshot
+
+/// Nodes and text runs the verifier tracks a frame without growing.
+priv const VERIFY_NODE_CAP: u64 = 1024
+
+/// Check every picture using the authored canvas, without a clock or a soundtrack.
+pub fn verify_picture<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    text: T,
+    config: VerifyConfig,
+) -> VerifyReport needs { TextHost } fails { Error } {
+    let spec = scene.spec
+    verify_picture_with_spec(scene, spec, text, config)?
+}
+
+/// Pre-render verifier using an explicit `spec` (respecting CLI `--size` / `--fps` / `--draft` overrides).
+pub fn verify_picture_with_spec<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    text: T,
+    config: VerifyConfig,
+) -> VerifyReport needs { TextHost } fails { Error } {
+    let slots: Vec<u8> = []
+    for i in 0..scene.fonts.len() { slots.push(scene.fonts[i].slot) }
+    let faces = FaceTables.measure(slots.view_of())
+    verify_frames(scene, spec, text, config, move faces)?
+}
+
+priv fn eval_into_slot<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    text: T,
+    mut slot: FrameSlot,
+    mut st: VisualAuditState,
+    mut ring: FrameRing,
+) fails { Error } {
+    eval_scene_frame_into(scene, slot.f, slot.t_ns, text, mut st.stage, mut slot.slab, mut st.scratch, mut slot.fb)
+    st.stage.scene3d.patch.check()?
+    check_scene3d_materials(st.stage.scene3d, slot.f)?
+    slot.dropped = st.stage.dropped
+    capture_tracked_nodes(slot.slab.v.decl, slot.slab.shown, st.stage, mut ring.next)
+    capture_tracked_runs(slot.slab.v.decl, slot.slab.shown, slot.fb, st.stage.layers, mut ring.runs_next)
+    ring.index_next()
+    ring.t_next = slot.t_ns
+}
+
+/// The frame loop of `verify_picture_with_spec`. `tables` carries the exact metrics of a registered
+/// font when the caller measured them (a root that holds `TextHost`); with none, a
+/// user-face run measures through `text`, exactly as before.
+priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    text: T,
+    cfg: VerifyConfig,
+    move tables: FaceTables,
+) -> VerifyReport fails { Error } {
+    let total = total_frames_for(scene.duration_ns, spec.fps)
+    let vw = spec.logical_w()
+    let vh = spec.logical_h()
+    let page = ui.Rect.new(0.0, 0.0, vw, vh)
+
+    let slot_cur = FrameSlot {
+        slab: ui.engine.Frame.new<PreviewMsg>(FRAME_SLAB_CAP, vw, vh)
+        fb: bloodshot.gpu.frame_buffers()
+    }
+    let slot_next = FrameSlot {
+        slab: ui.engine.Frame.new<PreviewMsg>(FRAME_SLAB_CAP, vw, vh)
+        fb: bloodshot.gpu.frame_buffers()
+    }
+    let st = VisualAuditState {
+        stage: Stage.for_spec(scene.tl.clone(), spec)
+        scratch: EvalScratch.new()
+        av: AuditView.new()
+        run_advs: Vec.with_capacity(VERIFY_NODE_CAP)
+        audit_warns: []
+        word_hits: []
+        tally: VisualTally { gpu_peak: bloodshot.gpu.Budget.zero() }
+        first_defect: .None
+        audit_cfg: ui.AuditConfig { viewport: page, check_all_text_runs: true }
+        tables: move tables
+    }
+    let ring = FrameRing.new(VERIFY_NODE_CAP)
+    let verdict = Verdict.blank()
+    verdict.frames = total
+
+    let frames_evaluated: u64 = 0
+    let frames_checked: u64 = 0
+    let clip_close_races: u64 = 0
+    let oscillations: u64 = 0
+    let shutter = ShutterTally {}
+    let tj = TextJitterCounts {}
+    let scale_f: f32 = spec.scale.factor().to_f32()
+
+    if total > 0 {
+        slot_cur.f = 0
+        slot_cur.t_ns = frame_to_ns(0, spec.fps)
+        eval_into_slot(scene, text, mut slot_cur, mut st, mut ring)?
+        frames_evaluated += 1
+    }
+
+    for f in 0..total {
+        frames_checked = f + 1
+        ring.shift_left()
+
+        if f % 2 == 0 {
+            audit_scene_frame(scene, text, cfg, mut slot_cur, mut st)
+            if cfg.fail_fast && st.first_defect is .Some(_) { break }
+            if f + 1 < total {
+                slot_next.f = f + 1
+                slot_next.t_ns = frame_to_ns(f + 1, spec.fps)
+                eval_into_slot(scene, text, mut slot_next, mut st, mut ring)?
+                frames_evaluated += 1
+            } else {
+                ring.next.clear()
+                ring.runs_next.clear()
+                ring.index_next()
+            }
+        } else {
+            audit_scene_frame(scene, text, cfg, mut slot_next, mut st)
+            if cfg.fail_fast && st.first_defect is .Some(_) { break }
+            if f + 1 < total {
+                slot_cur.f = f + 1
+                slot_cur.t_ns = frame_to_ns(f + 1, spec.fps)
+                eval_into_slot(scene, text, mut slot_cur, mut st, mut ring)?
+                frames_evaluated += 1
+            } else {
+                ring.next.clear()
+                ring.runs_next.clear()
+                ring.index_next()
+            }
+        }
+
+        let cut = if cfg.honor_cuts { CutWindow.at(scene.cuts, f, spec.fps) } else { CutWindow {} }
+        lint_ring_frame(ring, f, total, page, cfg, cut, mut verdict)
+        if cfg.check_text_jitter {
+            lint_text_runs(ring, f, scale_f, cut, mut tj, mut st.first_defect)
+        }
+        if cfg.check_clip_close_race && !cut.here && !cut.back {
+            lint_clip_close_race(ring, f, mut clip_close_races, mut st.first_defect)
+        }
+        lint_reversals_frame(ring, f, total, scale_f, cfg, cut, mut verdict, mut tj, mut oscillations, mut st.first_defect)
+        if cfg.check_shutter {
+            let sf = ShutterFrame {
+                f, total_frames: total, scale: scale_f, samples: spec.shutter_samples, deg: spec.shutter_deg, cut,
+            }
+            lint_shutter_frame(ring, sf, cfg, mut shutter, mut st.first_defect)
+        }
+        let has_motion = Verdict.findings(verdict) > 0 || Verdict.pads_total(verdict) > 0
+        if cfg.fail_fast && (st.first_defect is .Some(_) || has_motion) {
+            break
+        }
+    }
+    verdict.frames = frames_checked
+    let first_defect = move st.first_defect
+    let tally = st.tally
+    let word_hits = move st.word_hits
+
+    if first_defect is .None {
+        for r in 0..LINT_RULE_COUNT {
+            if verdict.counts[r] > 0 {
+                first_defect = .Some(DefectHit {
+                    frame: verdict.at[r]
+                    key: verdict.key[r]
+                    rule: lint_rule_name(r)
+                    detail: "motion rule broken (${verdict.counts[r]}x)"
+                })
+                break
+            }
+        }
+    }
+    if first_defect is .None {
+        for p in 0..PAD_RULE_COUNT {
+            if verdict.pads[p] > 0 {
+                first_defect = .Some(DefectHit {
+                    frame: verdict.pad_at[p]
+                    key: verdict.pad_a[p]
+                    rule: pad_rule_name(p)
+                    detail: "pad rule broken (${verdict.pads[p]}x)"
+                })
+                break
+            }
+        }
+    }
+
+    let dlog = ""
+    for r in 0..LINT_RULE_COUNT {
+        if verdict.counts[r] > 0 {
+            dlog.push("  motion[${lint_rule_name(r)}]: count=${verdict.counts[r]} first_frame=${verdict.at[r]} key=${verdict.key[r]}\n")
+        }
+    }
+    for p in 0..PAD_RULE_COUNT {
+        if verdict.pads[p] > 0 {
+            dlog.push("  pad[${pad_rule_name(p)}]: count=${verdict.pads[p]} first_frame=${verdict.pad_at[p]} key=${verdict.pad_a[p]}\n")
+        }
+    }
+    let gpu_peak = tally.gpu_peak
+    if tally.dropped_shapes > 0 { dlog.push("  ${ExtraRule.DroppedShapes.slug()}: count=${tally.dropped_shapes}\n") }
+    if tally.gpu_cap_exceeded > 0 {
+        dlog.push("  ${ExtraRule.GpuCapExceeded.slug()}: count=${tally.gpu_cap_exceeded}")
+        dlog.push(" peak tris=${gpu_peak.tris} quads=${gpu_peak.quads}")
+        dlog.push(" strokes=${gpu_peak.strokes} shader_rects=${gpu_peak.shader_rects}")
+        dlog.push(" (caps ${bloodshot.gpu.GPU_MAX_TRIS}/${bloodshot.gpu.GPU_MAX_QUADS}")
+        dlog.push("/${bloodshot.gpu.GPU_MAX_STROKES}/${bloodshot.gpu.GPU_MAX_SHADER_RECTS})\n")
+    }
+    if clip_close_races > 0 { dlog.push("  ${ExtraRule.ClipCloseRace.slug()}: count=$clip_close_races\n") }
+    if shutter.strobe_risk > 0 {
+        dlog.push("  ${ExtraRule.BlurStrobeRisk.slug()}: count=${shutter.strobe_risk}")
+        dlog.push(" max_shutter_step_px=${shutter.max_step_px} max_frame_step_px=${shutter.max_frame_px}\n")
+    }
+    if shutter.snap_ghost > 0 { dlog.push("  ${ExtraRule.BlurSnapGhost.slug()}: count=${shutter.snap_ghost}\n") }
+    if oscillations > 0 { dlog.push("  ${ExtraRule.Oscillation.slug()}: count=$oscillations\n") }
+    if tj.pixel_snap > 0 { dlog.push("  text_jitter[${ExtraRule.TextPixelSnap.slug()}]: count=${tj.pixel_snap}\n") }
+    if tj.size_step > 0 { dlog.push("  text_jitter[${ExtraRule.TextSizeStep.slug()}]: count=${tj.size_step}\n") }
+    if tj.loose_pop > 0 { dlog.push("  text_jitter[${ExtraRule.TextLoosePop.slug()}]: count=${tj.loose_pop}\n") }
+    if tj.subpixel_jiggle > 0 { dlog.push("  text_jitter[${ExtraRule.TextSubpixelJiggle.slug()}]: count=${tj.subpixel_jiggle}\n") }
+    VerifyReport {
+        frames_checked
+        frames_evaluated
+        motion_verdict: verdict
+        clip_violations: tally.clip_violations
+        text_overflows: tally.text_overflows
+        sibling_overlaps: tally.sibling_overlaps
+        zero_size_draws: tally.zero_size_draws
+        contrast_low: tally.contrast_low
+        text_jitter: tj.total()
+        text_jitter_counts: tj
+        dropped_shapes: tally.dropped_shapes
+        gpu_cap_exceeded: tally.gpu_cap_exceeded
+        gpu_peak
+        clip_close_races
+        blur_strobe_risk: shutter.strobe_risk
+        blur_snap_ghost: shutter.snap_ghost
+        oscillations
+        word_collisions: tally.word_collisions
+        word_collision_hits: move word_hits
+        pill_crowding: tally.pill_crowding
+        pill_text_collisions: tally.pill_text_collisions
+        min_font_pt: tally.min_font_pt
+        max_pad_asymmetry_pt: tally.max_pad_asymmetry_pt
+        max_shutter_step_px: shutter.max_step_px
+        max_frame_step_px: shutter.max_frame_px
+        max_word_collision_details: cfg.max_word_collision_details
+        audio_failures: 0
+        audio_report: .None
+        audio_qa: .None
+        first_defect: move first_defect
+        detail_log: dlog
+        elapsed_ms: 0
+    }
+}
+
+/// Add measured loudness and peak to an existing picture verdict, keeping
+/// its first failing frame if picture and sound both have findings.
+pub fn VerifyReport.include_audio(mut r: VerifyReport, report: Option<AudioReport>) {
+    if report is .Some(rep) && !rep.passed {
+        r.audio_failures = 1
+        if r.first_defect is .None {
+            r.first_defect = .Some(DefectHit {
+                frame: 0
+                key: 0
+                rule: ExtraRule.AudioGate.slug()
+                detail: "BS.1770-4 gate failed (LUFS=${rep.integrated_lufs}, dBTP=${rep.true_peak_dbtp}, clips=${rep.clipped_samples})"
+            })
+        }
+    }
+    r.audio_report = report
+}
+
+/// Attach extended signal-level audio QA to an existing verdict. When `strict` is true, a failing
+/// `AudioQaReport` also fails the audio gate (keeping `audio_failures` capped at 1 per mix).
+pub fn VerifyReport.include_audio_qa(mut r: VerifyReport, move qa: Option<AudioQaReport>, strict: bool) {
+    if strict {
+        if qa is .Some(rep) && !rep.passed {
+            r.audio_failures = 1
+            if r.first_defect is .None {
+                r.first_defect = .Some(DefectHit {
+                    frame: 0
+                    key: 0
+                    rule: ExtraRule.AudioGate.slug()
+                    detail: rep.summary()
+                })
+            }
+        }
+    }
+    r.audio_qa = move qa
+}

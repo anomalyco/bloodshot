@@ -1,0 +1,381 @@
+/// Resident linear preview: one JSONL child renders signed Rec.709 plates from one long-lived
+/// linear renderer. Cameras, EXR stills, EXR sequences and the Metal stack stay open across a
+/// reload; only the compiled schedule is rebuilt in place.
+///
+/// One request per line, at most 4096 bytes (the EXR form carries an absolute path):
+///   [reload ]FRAME[ W H[ X Y CROP_W CROP_H]]
+///   [reload ]exr FRAME /absolute/out.exr
+/// A reply names the SHA-256 of the composed signed plate, so a preview frame and an exported
+/// EXR of it hash alike, then the renderer's cache counters:
+///   ok <frame> <sha256_64> <hits> <misses> <dirty_reloads> <evictions> <resident_frames> <resident_bytes>
+///   err <one-line message>
+/// A failed frame (a corrupt EXR overwritten mid-reload, a replaced sequence directory) is a
+/// reply, not an exit: the renderer and its warm cache survive. Only a protocol failure (EOF,
+/// a malformed or oversized line, a broken pipe) ends the process.
+///
+/// The renderer halves of the protocol, beside `linear_open`, `linear_bind` and `linear_draw_mode`:
+/// `linear_preview_open`, `linear_preview_emit`, `linear_cache_stats` and `linear_reset_glow`.
+/// One emit composes the stack once and may write it as a signed RGBA16Float EXR, convert it to
+/// tight display-encoded BGRA8 and return its SHA-256, so both request forms share one plate.
+namespace bloodshot
+
+priv const LINEAR_PREVIEW_LINE_MAX: u64 = 4096
+priv const LINEAR_PREVIEW_STATS: u64 = 6
+priv const LINEAR_PREVIEW_SHA_BYTES: u64 = 64
+priv const LINEAR_PREVIEW_MESSAGE_MAX: u64 = 512
+
+priv struct LinearPreviewRequest {
+    reload: bool
+    frame: u64
+    exr: Option<str> = .None
+    width: u32
+    height: u32
+    crop: PreviewCrop
+}
+
+/// The one open renderer, the source counts its slots were bound with, and the schedule
+/// compiled for the manifest. `linear_bind` closes once preview output is open, so a reload
+/// reuses these counts instead of touching the slots again.
+priv struct LinearPreviewState {
+    project: ProjectManifest
+    camera_frames: Vec<u64>
+    exr_frames: Vec<u64>
+    layers: Vec<ProjectLayer>
+    styles: Vec<LinearStyle>
+    runs: Vec<ProjectRun>
+    ids: Vec<u64>
+}
+
+/// "[reload ]exr FRAME /absolute/out.exr" takes the EXR path; anything else is a frame.
+priv fn linear_preview_request(line: [u8], project: ProjectManifest) -> LinearPreviewRequest fails { Error } {
+    let reload = line.len >= 7 && std.bytes.eq(line[0..7], b"reload ")
+    let body = if reload { line[7..line.len] } else { line }
+    if body.len < 5 || !std.bytes.eq(body[0..4], b"exr ") {
+        let (_, frame, width, height, crop) = preview_request(line, project.width, project.height)?
+        return LinearPreviewRequest { reload, frame, width, height, crop }
+    }
+    let at = 4u64
+    let frame = try { std.bytes.parse_u64(body, 10, mut at)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "expected 'exr FRAME /absolute/out.exr'")
+        std.Overflow {} => fail err(ErrorKind.Cli, "exr frame number too large")
+    }
+    if at + 1 >= body.len || body[at] != ' ' || (std.os.target_os() != 2u8 && body[at + 1] != '/') { fail err(
+        ErrorKind.Cli, "exr: expected an absolute output path"
+    ) }
+    at += 1
+    // The request line is reused, so the path crosses into the renderer as its own copy.
+    let raw: Vec<u8> = Vec.with_capacity(body.len)
+    for byte in body[at..body.len] { raw.push(byte) }
+    let path = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "exr: output path is not UTF-8")
+    }
+    if path.len > 1024 { fail err(ErrorKind.Cli, "exr: output path longer than 1024 bytes") }
+    LinearPreviewRequest {
+        reload, frame, exr: .Some(path), width: project.width, height: project.height,
+        crop: PreviewCrop { w: project.width, h: project.height }
+    }
+}
+
+/// A resident renderer may only follow a manifest that keeps its bound sources, canvas, rate and output alpha.
+priv fn linear_preview_manifest(path: str, out: str) -> ProjectManifest needs { std.sys.Fs } fails { Error } {
+    let p = read_project_manifest(path)?
+    let _ = project_spec(p)?
+    if p.width > 4096u32 || p.height > 4096u32 || p.width.to_u64() * p.height.to_u64() > 4096 * 2160
+        || p.rate_num > 2_147_483_647 || p.rate_den > 2_147_483_647 {
+        fail err(ErrorKind.Cli, "linear preview: up to 4096 x 2160 pixels and a 32-bit movie clock")
+    }
+    if out == path || p.files.contains(out) || p.images.contains(out) {
+        fail err(ErrorKind.Cli, "reserve '$out' for the preview frame")
+    }
+    check_project_output(p, out)?
+    p
+}
+
+/// Glow is the one renderer control a reload retunes without reopening the plate.
+priv fn linear_preview_glow(handle: u64, p: ProjectManifest) needs { Host } fails { Error } {
+    let off: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let (strength, radius, threshold, knee, tint) = match p.optical_glow {
+        .Some(g) => (g.strength, g.radius, g.threshold, g.knee, g.tint.clone())
+        .None => (0.0f32, 0.0f32, 0.0f32, 0.0f32, off)
+    }
+    if Host.linear_reset_glow(handle, strength, radius, threshold, knee, tint.view_of()) == 0 {
+        fail err(ErrorKind.Cli, host_err_text(HostErrorChannel.Media, "optical_glow"))
+    }
+}
+
+/// A sequence edit changes which picture a layer addresses, so compare every declared word.
+priv fn linear_preview_same_sequences(a: [ProjectExrSequence], b: [ProjectExrSequence]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i].kind != b[i].kind || a[i].frame_origin != b[i].frame_origin || a[i].count != b[i].count
+            || a[i].spec != b[i].spec || a[i].layer != b[i].layer { return false }
+    }
+    true
+}
+
+/// Recompile against the same bound sources; changed media, canvas, rate or alpha needs a new child.
+priv fn linear_preview_reload(mut state: LinearPreviewState, handle: u64, path: str, out: str)
+    needs { std.sys.Fs, Host } fails { Error } {
+    let next = linear_preview_manifest(path, out)?
+    if next.files != state.project.files || next.images != state.project.images
+        || next.width != state.project.width || next.height != state.project.height
+        || next.rate_num != state.project.rate_num || next.rate_den != state.project.rate_den
+        || next.transparent != state.project.transparent
+        || !linear_preview_same_sequences(next.exr_sequences.view_of(), state.project.exr_sequences.view_of()) {
+        fail err(ErrorKind.Cli, "restart linear preview after changing sources, canvas, rate or alpha")
+    }
+    let (layers, styles, runs, ids, _) = linear_compile_schedule(next, state.camera_frames.view_of(),
+        state.exr_frames.view_of())?
+    linear_preview_glow(handle, next)?
+    state.project = move next
+    state.layers = move layers
+    state.styles = move styles
+    state.runs = move runs
+    state.ids = move ids
+}
+
+/// One line for the parent: control bytes become spaces so a media message cannot break a
+/// record, and a long one is clipped rather than flooding the pipe.
+priv fn linear_preview_message(detail: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(LINEAR_PREVIEW_MESSAGE_MAX)
+    let limit = std.num.min<u64>(detail.len, LINEAR_PREVIEW_MESSAGE_MAX)
+    for i in 0..limit {
+        let byte = detail.byte(i)
+        clean.push_byte(if byte < 32u8 || byte == 127u8 { 32u8 } else { byte })
+    }
+    std.text.from_utf8_lossy(clean.view_of())
+}
+
+/// Reject any EXR output path that aliases or sits beside a bound input sequence.
+priv fn linear_preview_target_clashes(project: ProjectManifest, path: str, target: str) -> bool {
+    if !is_absolute_path(target) || target.find_byte_in(0, target.len, 0u8) < target.len
+        || (std.os.target_os() == 2u8 && (target.contains("\\..\\") || target.ends_with("\\..")))
+        || target.contains("/../") || target.ends_with("/..") || target == path
+        || project.files.contains(target) || project.images.contains(target) {
+        return true
+    }
+    for seq in project.exr_sequences {
+        if seq.kind == 0u32 && target == seq.spec { return true }
+        if seq.kind == 1u32 {
+            let dir = try { std.path.parent_in(std.path.host_flavor(), seq.spec)? } catch { std.NotFound {} => return true }
+            if target == dir || target.starts_with("$dir/") || (std.os.target_os() == 2u8 && target.starts_with("$dir\\")) { return true }
+        }
+        if seq.kind == 2u32 {
+            // Newline-separated absolute frame paths.
+            if seq.spec == target || seq.spec.starts_with("$target\n")
+                || seq.spec.ends_with("\n$target") || seq.spec.contains("\n$target\n") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Compose the pending stack into the resident plate and publish it: BGRA rows or one EXR.
+priv fn linear_preview_publish(handle: u64, project: ProjectManifest, request: LinearPreviewRequest,
+                               mut bgra: [u8], exr: [u8], mut sha: [u8]) -> u64 needs { Host } {
+    Host.linear_preview_emit(handle, u32_flag(project.transparent), request.crop.x, request.crop.y,
+        request.crop.w, request.crop.h, request.width, request.height, mut bgra, exr, mut sha)
+}
+
+/// One request's reply; whatever fails here is media or manifest trouble the parent reads as `err`.
+priv fn linear_preview_answer(
+    handle: u64,
+    mut state: LinearPreviewState,
+    mut pixels: std.bytes.Bytes,
+    mut stats: buf<u64>,
+    request: LinearPreviewRequest,
+    path: str,
+    out: str,
+) -> str needs { std.sys.Fs, Host } fails { Error } {
+    if request.reload { linear_preview_reload(mut state, handle, path, out)? }
+    let frame = request.frame
+    if frame >= state.project.end { fail err(ErrorKind.Cli, "frame $frame outside [0, ${state.project.end})") }
+    if request.exr is .None {
+        let rw = request.width.to_u64()
+        let rh = request.height.to_u64()
+        if rw == 0 || rh == 0 || request.width > state.project.width || request.height > state.project.height
+            || rw > (pixels.len() / 4) / rh {
+            fail err(ErrorKind.Cli, "linear preview: output size ${request.width}x${request.height} exceeds the resident canvas")
+        }
+    }
+    if request.exr is .Some(target) {
+        if linear_preview_target_clashes(state.project, path, target) {
+            fail err(ErrorKind.Cli, "exr: expected an absolute output path beside the sources")
+        }
+    }
+    for id in run_ids(state.runs.view_of(), state.ids.view_of(), frame) {
+        if frame < state.layers[id].end { draw_linear_plate(handle, state.layers[id], state.styles[id], frame)? }
+    }
+    let sha = std.bytes.Bytes.zeroed(LINEAR_PREVIEW_SHA_BYTES)
+    let hex = sha.slice_mut(0, LINEAR_PREVIEW_SHA_BYTES)
+    // One plate, one composition: the EXR and the BGRA preview of a frame agree by construction.
+    match request.exr {
+        .Some(target) => {
+            let empty = pixels.slice_mut(0, 0)
+            if linear_preview_publish(handle, state.project, request, mut empty, target, mut hex) == 0 {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot write '$target'"))
+            }
+        }
+        .None => {
+            let dst = pixels.slice_mut(0, request.width.to_u64() * request.height.to_u64() * 4)
+            if linear_preview_publish(handle, state.project, request, mut dst, b"", mut hex) == 0 {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot compose the preview plate"))
+            }
+            try { std.sys.Fs.write_atomic(out, dst)? } catch {
+                std.sys.IoError { .. } => fail err(ErrorKind.Host, "cannot write preview frame '$out'")
+            }
+        }
+    }
+    let words = std.buf.slice_mut<u64>(mut stats, 0, LINEAR_PREVIEW_STATS)
+    if Host.linear_cache_stats(handle, mut words) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot read linear cache counters"))
+    }
+    "ok $frame ${std.text.from_utf8_lossy(hex)} ${stats.get(0)} ${stats.get(1)} ${stats.get(2)} ${stats.get(3)} ${stats.get(4)} ${stats.get(5)}"
+}
+
+pub fn preview_linear_manifest(path: str)
+    needs { std.sys.Fs, std.sys.Stdio, Host } fails { Error } {
+    let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch {
+        std.NotFound {} => fail err(ErrorKind.Cli, "expected a linear preview manifest path")
+    }
+    let out = std.path.join(parent, "frame.bgra")
+    let project = linear_preview_manifest(path, out)?
+    let handle = Host.linear_open(project.width, project.height, project.rate_num.to_u32(),
+        project.rate_den.to_u32(), u32_flag(project.transparent))
+    if handle == 0 { fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot start the linear renderer")) }
+    defer Host.linear_close(handle)
+    // Cameras and sequences must bind before the resident output exists; a reload keeps them.
+    let (camera_frames, exr_frames) = linear_bind_sources(handle, project)?
+    let (layers, styles, runs, ids, _) = linear_compile_schedule(project, camera_frames.view_of(),
+        exr_frames.view_of())?
+    if Host.linear_preview_open(handle) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "cannot start the resident linear preview"))
+    }
+    linear_preview_glow(handle, project)?
+    let pixels = std.bytes.Bytes.zeroed(project.width.to_u64() * project.height.to_u64() * 4)
+    let state = LinearPreviewState { project, camera_frames, exr_frames, layers, styles, runs, ids }
+    let stats = std.buf.filled<u64>(LINEAR_PREVIEW_STATS, 0)
+    let reader = line_reader_new()
+    let line = std.bytes.Bytes.with_capacity(LINEAR_PREVIEW_LINE_MAX)
+    loop {
+        match read_line(mut reader, mut line, LINEAR_PREVIEW_LINE_MAX, "cannot read linear preview request")? {
+            .Eof => break
+            .Unterminated => fail err(ErrorKind.Cli, "unterminated linear preview request")
+            .TooLong => fail err(ErrorKind.Cli, "linear preview request too long")
+            .Line => ()
+        }
+        let request = linear_preview_request(line.view_of(), state.project)?
+        let reply = try { linear_preview_answer(handle, mut state, mut pixels, mut stats, request, path, out)? } catch {
+            Error { detail, .. } => "err ${linear_preview_message(detail)}"
+        }
+        // The frame is already published; only then does the unbuffered pipe reply.
+        try { std.sys.Stdio.write_out("$reply\n")? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot acknowledge linear preview frame")
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn preview_test_manifest(end: u64, plate: str) -> ProjectManifest {
+    ProjectManifest {
+        high_depth: true, width: 4u32, height: 4u32, rate_num: 24, rate_den: 1, start: 0, end
+        codec: "prores", quality: 90u8, files: [], images: [plate.clone()]
+        exr_sequences: [
+            ProjectExrSequence { kind: 0u32, count: 1, spec: "/tmp/bloodshot_seq_still.exr" },
+            ProjectExrSequence { kind: 1u32, count: 2, spec: "/tmp/bloodshot_seq_dir/f.%04d.exr" },
+            ProjectExrSequence { kind: 2u32, count: 2, spec: "/tmp/bloodshot_list_a.exr\n/tmp/bloodshot_list_b.exr" },
+        ]
+        clips: [ProjectClip {
+            image: 1u32, file: 0, at: 0, duration: 1, source_in: 0, speed_num: 1, speed_den: 1
+            rect: [0.0f32, 0.0, 4.0, 4.0], crop: [0.0f32, 0.0, 0.0, 0.0]
+            opacity: 1.0, blend: "normal", effects: [], curves: []
+        }]
+    }
+}
+
+priv fn preview_reply_sha(reply: str) -> str {
+    let first: u64 = reply.find_byte_in(0, reply.len, ' ')
+    let second: u64 = reply.find_byte_in(first + 1, reply.len, ' ')
+    let third: u64 = reply.find_byte_in(second + 1, reply.len, ' ')
+    reply[(second + 1)..third].clone()
+}
+
+test "linear_preview: target clash is rejected before draw_linear_plate and leaks no queued layer" {
+    provide { std.sys.SystemFs, Host } {
+        let Option.Some(dir) = open_test_dir("lp_clash") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let manifest_path = std.path.join(dir, "project.json")
+        let plate = std.path.join(dir, "plate.exr")
+        let out = std.path.join(dir, "frame.bgra")
+        assert fixture_abgr(plate, 4, 4, false, 0.9, 0.2, 0.1, 1.0)
+
+        let proj = preview_test_manifest(2, plate)
+        let (layers, styles, runs, ids, _) = linear_compile_schedule(proj, [], [1u64])?
+        let state = LinearPreviewState {
+            project: move proj, camera_frames: [], exr_frames: [1u64]
+            layers: move layers, styles: move styles, runs: move runs, ids: move ids
+        }
+        let pixels = std.bytes.Bytes.zeroed(4 * 4 * 4)
+        let stats = std.buf.filled<u64>(LINEAR_PREVIEW_STATS, 0)
+        // With handle = 0, calling draw_linear_plate first would fail with ErrorKind.Host.
+        for bad_target in [
+            manifest_path.clone(),
+            plate.clone(),
+            "relative.exr",
+            "/tmp/../etc/out.exr",
+            "/tmp/bloodshot_seq_still.exr",
+            "/tmp/bloodshot_seq_dir/out.exr",
+            "/tmp/bloodshot_list_b.exr",
+        ] {
+            let req = LinearPreviewRequest {
+                reload: false, frame: 0, exr: .Some(bad_target.clone())
+                width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            let is_cli = try {
+                let _ = linear_preview_answer(0, mut state, mut pixels, mut stats, req, manifest_path, out)?
+                false
+            } catch {
+                Error { kind, detail } => kind is ErrorKind.Cli && detail.contains("beside the sources")
+            }
+            assert is_cli
+        }
+        // On a real resident renderer, a failed clashing EXR on frame 0 must not leak frame 0's
+        // plate into the subsequent empty frame 1.
+        let reply_after = ""
+        {
+            let h_dirty = Host.linear_open(4u32, 4u32, 24u32, 1u32, 0u32)
+            assert h_dirty != 0
+            defer Host.linear_close(h_dirty)
+            assert Host.linear_bind_seq(h_dirty, 0u32, 0u32, 0i64, 1u64, plate, "") == 1
+            assert Host.linear_preview_open(h_dirty) == 1
+            let clash_req = LinearPreviewRequest {
+                reload: false, frame: 0, exr: .Some(plate.clone())
+                width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            assert try {
+                let _ = linear_preview_answer(h_dirty, mut state, mut pixels, mut stats, clash_req, manifest_path, out)?
+                false
+            } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+            let empty_req = LinearPreviewRequest {
+                reload: false, frame: 1, exr: .None
+                width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            let got = linear_preview_answer(h_dirty, mut state, mut pixels, mut stats, empty_req, manifest_path, out)?
+            reply_after = move got
+        }
+
+        let h_clean = Host.linear_open(4u32, 4u32, 24u32, 1u32, 0u32)
+        assert h_clean != 0
+        defer Host.linear_close(h_clean)
+        assert Host.linear_bind_seq(h_clean, 0u32, 0u32, 0i64, 1u64, plate, "") == 1
+        assert Host.linear_preview_open(h_clean) == 1
+        let empty_req2 = LinearPreviewRequest {
+            reload: false, frame: 1, exr: .None
+            width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+        }
+        let reply_clean = linear_preview_answer(h_clean, mut state, mut pixels, mut stats, empty_req2, manifest_path, out)?
+        assert preview_reply_sha(reply_after) == preview_reply_sha(reply_clean)
+    }
+}

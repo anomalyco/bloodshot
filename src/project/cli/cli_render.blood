@@ -1,0 +1,362 @@
+/// Still and render execution: engine selection, destination checks, and receipts.
+///
+/// Handles delivery-rate checks, proof color, render execution, destination validation,
+/// artwork checks and preview signatures, including linear PNG
+/// proofs and EXR sequence exports.
+namespace bloodshot
+
+/// Exact `bloodshot project still|render` reply: `ok: true` envelope with byte-exact fields.
+priv fn proj_dispatch_render(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, Host, TextHost }
+    fails { ProjError } {
+    if args.len() == 0 { fail proj_delegate("no verb") }
+    let verb = args[0]
+    if verb != "still" && verb != "render" { fail proj_delegate("verb $verb") }
+    let a = proj_cr_parse_args(args)?
+    let still = verb == "still"
+    let path = std.sys.Fs.resolve(a.path) ?? a.path.clone()
+    let base_dir = proj_sv_parent(path)
+    let doc = proj_read_json_file(path)?
+    let val = proj_validate_doc(pjson_clone(doc), base_dir, false)?
+
+    let engine_arg = a.engine.clone()
+    let draft = !still && a.draft
+    let frame_hashes = !still && a.frame_hashes
+    proj_require(!frame_hashes || engine_arg == "auto" || engine_arg == "metal"
+        || engine_arg == "vulkan" || engine_arg == "linear", "frame-hashes",
+        "frame hashes require the native or linear renderer")?
+    let transparent = a.transparent
+    let delivery = !still && (a.video_mbps.is_some() || a.max_bytes.is_some())
+    let keyframes = a.keyframes
+    let kf_ok = true
+    if keyframes is .Some(kf) { if kf < 1 || kf > 14400 { kf_ok = false } }
+    proj_require(kf_ok, "keyframes", "expected 1..14400 frames")?
+    let codec_given = if a.codec is .Some(cg) { cg.clone() } else { "" }
+    let two_pass = delivery && a.max_bytes.is_some() && codec_given == "hevc"
+    let audio_kbps = a.audio_kbps
+    proj_require(audio_kbps.is_none() || two_pass, "audio-kbps", "use with --codec hevc --max-bytes")?
+    let linear = engine_arg == "linear"
+    proj_require(linear || !pjson_has(doc, "optical_glow"), "optical_glow",
+        "optical glow requires --engine linear")?
+    proj_require(!linear || (!draft && !delivery && a.quality.is_none() && a.proof_bg.is_none()),
+        "engine", "linear requires EXR, a PNG proof or ProRes 4444, without draft, quality, bitrate or proof background")?
+    proj_require(!delivery || (!draft && !transparent && a.quality.is_none() && engine_arg != "ffmpeg"),
+        "delivery", "use --video-mbps or --max-bytes without --quality, --draft, --transparent or --engine ffmpeg")?
+    let quality = a.quality ?? 17
+    proj_require(!(draft && transparent), "draft", "transparent masters require ProRes, not a draft codec")?
+    proj_require(a.proof_bg.is_none() || engine_arg != "ffmpeg", "engine", "--proof-bg requires Metal")?
+    proj_require(!transparent || engine_arg != "ffmpeg", "engine", "--transparent requires Metal")?
+    proj_require(!draft || engine_arg != "ffmpeg", "engine", "--draft uses the native hardware encoder")?
+
+    let rate = proj_rate_of(pjson_clone(doc))?
+    let shutter = proj_uses_shutter(pjson_clone(doc))
+    proj_require(engine_arg != "ffmpeg" || !proj_cr_has_baku(val.media.view_of()), "engine",
+        "live Baku sources require --engine metal, vulkan or linear")?
+    proj_require(!shutter || engine_arg != "ffmpeg", "engine", "shutter sampling requires Metal")?
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    let skip_composite_scan = a.proof_bg.is_some() || shutter || delivery || draft || transparent || frame_hashes
+    let any_composite = false
+    if !skip_composite_scan {
+        for ci in 0..clips.len() {
+            if proj_cr_clip_composites(clips[ci], val.media.view_of(), rate)? {
+                any_composite = true
+                break
+            }
+        }
+    }
+    let compositing = skip_composite_scan || any_composite
+    let engine: str = if engine_arg == "auto" {
+        if compositing { "metal" } else { "ffmpeg" }
+    } else {
+        engine_arg.clone()
+    }
+    if proj_cr_windows_codec(codec_given) {
+        proj_require(std.os.windows() && (engine_arg == "auto" || engine_arg == "metal"),
+            "codec", "use the native Windows engine")?
+        engine = "metal"
+    }
+    let linux = std.os.target_os() == 0u8
+    if linux && engine_arg == "auto" && (codec_given == "h264_vaapi" || codec_given == "hevc_vaapi") {
+        engine = "vulkan"
+    }
+    if linux && engine == "metal" { engine = "vulkan" }
+    proj_require(engine != "vulkan" || linux, "engine", "vulkan requires Linux")?
+    proj_require(!compositing || engine != "ffmpeg", "engine",
+        "use the native engine for picture clocks, images, comps, alpha, generators, partial tails, ramps, freeze, reverse, effects, transforms or blending")?
+
+    let base_expected = if a.base is .Some(bs) { bs.clone() } else { "" }
+    let base = proj_check_base(pjson_clone(doc), base_expected)?
+    let start_text = if still {
+        if a.at is .Some(s) { s.clone() } else { fail proj_delegate("still missing --at") }
+    } else { a.start.clone() }
+    let start = proj_frame_at(start_text, pjson_clone(doc))?
+    let extent = proj_extent(pjson_clone(doc))
+    let end_arg: Option<str> = if a.end_arg is .Some(es) { .Some(es.clone()) } else { .None }
+    let end = if still { start + 1 }
+        else if end_arg is .Some(es) { proj_frame_at(es, pjson_clone(doc))? }
+        else { extent }
+    proj_require(0 <= start && start < end && end <= extent, "range",
+        "expected nonempty range within [0,$extent)")?
+    proj_require(!frame_hashes || end - start <= 100000, "frame-hashes",
+        "hash at most 100000 frames per range")?
+    let codec_default: str = if transparent || linear { "prores" }
+        else if draft || delivery { "hevc_videotoolbox" } else { "h264_videotoolbox" }
+    if std.os.windows() && !(transparent || linear) {
+        codec_default = if draft || delivery { "hevc_nvenc" } else { "h264" }
+    }
+    if linux && !(transparent || linear) {
+        codec_default = if draft || delivery { "hevc_vaapi" } else { "h264" }
+    }
+    let out = proj_output_path(a.out)
+    let suffix = proj_ascii_lower(proj_sv_suffix(out))
+    let codec: str = if still {
+        let allowed = if linear { ".exr or .png" } else { ".png" }
+        let ok = if linear { suffix == ".exr" || suffix == ".png" } else { suffix == ".png" }
+        proj_require(ok, "out", "still output must end in $allowed")?
+        suffix[1..suffix.len()].clone()
+    } else {
+        let chosen = if a.codec is .Some(cg) { cg.clone() } else { codec_default.clone() }
+        proj_require(!linear || chosen == "exr" || chosen == "prores", "codec",
+            "linear exports require --codec exr for a signed sequence or prores for a display movie")?
+        chosen
+    }
+    proj_require(keyframes.is_none() || codec.starts_with("h264") || codec.starts_with("hevc"),
+        "keyframes", "keyframe spacing applies to H.264 and HEVC")?
+    let proof = linear && codec == "png"
+    proj_require(codec != "exr" || linear, "codec", "EXR export requires --engine linear")?
+    let sequence = !still && codec == "exr"
+    proj_require(!sequence || !a.replace, "replace", "EXR sequences require a new output directory")?
+    proj_require(!sequence || !frame_hashes, "frame-hashes",
+        "use --hash for an EXR sequence; frame hashes cover a movie")?
+    proj_require(!transparent || codec == "png" || codec == "exr" || codec == "prores",
+        "codec", "--transparent needs PNG, EXR or ProRes 4444")?
+    proj_require(!std.os.windows() || !codec.ends_with("_videotoolbox"), "codec",
+        "VideoToolbox requires macOS")?
+    proj_require(!(linux && codec.ends_with("_videotoolbox")), "codec",
+        "use h264, hevc or their _vaapi variants on Linux")?
+    proj_require(!codec.ends_with("_vaapi") || engine == "vulkan", "codec", "VAAPI requires --engine vulkan")?
+    let hardware_codec = proj_cr_windows_codec(codec)
+        || codec == "h264_videotoolbox" || codec == "hevc_videotoolbox"
+        || codec == "h264_vaapi" || codec == "hevc_vaapi"
+    proj_require(!(draft || delivery) || two_pass || hardware_codec, "codec",
+        "use a hardware encoder for draft or delivery, or --codec hevc with --max-bytes")?
+    proj_require((engine != "metal" && engine != "vulkan") || codec != "h264" || quality > 0,
+        "quality", "native h264 needs CRF 1..51")?
+    if !still && !sequence {
+        let allowed = if codec == "prores" { ".mov" } else { ".mp4 or .mov" }
+        let ok = if codec == "prores" { suffix == ".mov" } else { suffix == ".mp4" || suffix == ".mov" }
+        proj_require(ok, "out", "${codec} output must end in $allowed")?
+    }
+    let protected: Vec<str> = []
+    let seen = Set.new<str>()
+    proj_sv_push_unique(mut protected, mut seen, path)
+    let deps = proj_dependencies(val.media.view_of(), val.children.view_of())
+    for di in 0..deps.len() { proj_sv_push_unique(mut protected, mut seen, deps[di].clone()) }
+    let pin_paths = proj_pin_paths(val.pins)
+    for pi in 0..pin_paths.len() { proj_sv_push_unique(mut protected, mut seen, pin_paths[pi].clone()) }
+    let audio = if still || a.no_audio { false } else {
+        let any_audio = for ci in 0..clips.len() {
+            let clip = clips[ci]
+            if pjson_get_bool(clip, "audio", true) {
+                let src = pjson_get_str(clip, "src") ?? ""
+                if proj_media_index(val.media.view_of(), src) is .Some(mi) {
+                    if val.media[mi].audio { break true }
+                }
+            }
+        } else { false }
+        any_audio
+    }
+    proj_require(audio_kbps.is_none() || audio, "audio-kbps", "requires an enabled audio stream")?
+    let kbps: i64 = if delivery && !two_pass {
+        let duration = try { rat_div(rat_from_i64(end - start), rate)? } catch {
+            RationalError { .. } => fail proj_failed("delivery duration overflow")
+        }
+        let mbps_arg: Option<str> = if a.video_mbps is .Some(vm) { .Some(vm.clone()) } else { .None }
+        proj_cr_delivery_rate(mbps_arg, a.max_bytes, duration, audio)?
+    } else { 0 }
+    if sequence {
+        let seq_res = proj_exrs_render(path, pjson_clone(doc), val, out, base,
+            start, end, audio, transparent, a.hash, a.progress)?
+        return proj_json_encode(proj_wrap_ok(pjson_obj_entries(seq_res)))?
+    }
+
+    let started_ns = std.sys.Clock.now()
+    proj_cr_destination_check(out, a.replace, protected.view_of())?
+    let parent = proj_sv_parent(out)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot create output directory: $parent")
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("motion")
+    let dir = proj_sv_temp_dir(parent, pid, nonce)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let staged = std.path.join(dir, "output${proj_sv_suffix(out)}")
+
+    let proof_paths: Vec<str> = []
+    let proof_stamps: Vec<(str, Option<std.sys.Stat>)> = []
+    let stats_raw: Option<PJson> = .None
+    if proof {
+        for pi in 0..protected.len() {
+            if protected[pi] != path { proof_paths.push(protected[pi].clone()) }
+        }
+        proof_stamps = proj_cr_signatures(proof_paths.view_of())
+        stats_raw = .Some(proj_lp_analyze(pjson_clone(doc), val.media.view_of(),
+            val.children.view_of(), val.pins, start, PJson.Obj([]), .Some(staged.clone()), transparent)?)
+        if a.progress { proj_metal_emit_progress(1, 1) }
+    } else if two_pass {
+        let mb = a.max_bytes ?? 0
+        let ak = audio_kbps ?? 128
+        stats_raw = .Some(proj_dlv_render(pjson_clone(doc), val.media.view_of(),
+            val.children.view_of(), val.pins, staged.clone(), start, end, codec.clone(), audio, quality,
+            a.progress, proj_cr_proof_pj(a.proof_bg), mb, ak, frame_hashes, keyframes ?? 0)?)
+    } else if engine != "ffmpeg" {
+        let opts = ProjMetalRenderOptions {
+            start: start, end: end, codec: codec.clone(), audio: audio, quality: quality,
+            progress: a.progress, draft: draft, transparent: transparent,
+            video_bitrate_kbps: kbps, proof_rgb: proj_cr_proof_pj(a.proof_bg), linear: linear,
+            frame_hashes: frame_hashes, keyframes: keyframes ?? 0,
+        }
+        stats_raw = proj_metal_render_pins(pjson_clone(doc), val.media.view_of(),
+            val.children.view_of(), val.pins, staged, opts)?
+    } else {
+        proj_rf_render(pjson_clone(doc), val.media.view_of(), staged.clone(), start, end,
+            codec.clone(), audio, quality, a.progress, keyframes ?? 0)?
+        stats_raw = .None
+    }
+    let stats: PJson = PJson.Null
+    if stats_raw is .Some(sv) { stats = pjson_clone(sv) }
+
+    let size_w = val.size_w
+    let size_h = val.size_h
+    let movie_audio = false
+    let movie_bps: PJson = PJson.Null
+    if codec == "exr" {
+        let info = proj_probe_file_media("out", staged)?
+        let vcodec = pjson_get_str(info.json, "video_codec") ?? ""
+        let tagged = pjson_get_bool(info.json, "exr_tagged", false)
+        proj_require(vcodec == "exr" && tagged && info.width == size_w && info.height == size_h,
+            "out", "invalid linear EXR output")?
+    } else if still {
+        let head = std.bytes.Bytes.new()
+        let fd = try { std.sys.Fs.open(staged, .Read)? } catch {
+            std.sys.IoError { .. } => fail proj_failed("cannot read rendered PNG")
+        }
+        let n = try { std.sys.Fs.read_at(fd, 0, 8, mut head)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.close_quiet(move fd)
+                fail proj_failed("cannot read rendered PNG")
+            }
+        }
+        std.sys.close_quiet(move fd)
+        let hv = head.view_of()
+        let png_ok = n == 8 && hv[0] == 0x89u8 && hv[1] == 'P' && hv[2] == 'N' && hv[3] == 'G'
+            && hv[4] == 0x0du8 && hv[5] == 0x0au8 && hv[6] == 0x1au8 && hv[7] == 0x0au8
+        proj_require(png_ok, "out", "renderer returned an invalid PNG")?
+    } else {
+        let info = proj_probe_file_media("out", staged)?
+        proj_require(info.width == size_w && info.height == size_h, "out",
+            "render dimensions differ")?
+        let parsed_rate = try { rat_from_str(info.rate)? } catch {
+            RationalError { .. } => fail proj_failed("invalid output rate ${info.rate}")
+        }
+        proj_require(rat_eq(parsed_rate, rate), "out", "unexpected output rate ${info.rate}")?
+        let frames_ok = false
+        if info.frames is .Some(nf) {
+            if nf == end - start { frames_ok = true }
+        }
+        let got_frames = if info.frames is .Some(nf) { "$nf" } else { "None" }
+        proj_require(frames_ok, "out", "expected ${end - start} frames, got $got_frames")?
+        if two_pass || linear {
+            let vcodec = pjson_get_str(info.json, "video_codec") ?? ""
+            proj_require(vcodec == codec && info.audio == audio, "out", "unexpected movie streams")?
+        }
+        movie_audio = info.audio
+        movie_bps = pjson_get(info.json, "video_bitrate_bps") ?? PJson.Null
+    }
+    let elapsed_ns = std.sys.Clock.now() - started_ns
+    let elapsed_s = elapsed_ns.to_f64() / 1000000000.0
+    let st_opt = proj_sv_stat_follow(staged)
+    let .Some(st) = st_opt else { fail proj_failed("cannot stat rendered output: $staged") }
+    let bytes = st.len.to_i64()
+    let result: Vec<PJsonEntry> = []
+    pjson_obj_push(mut result, "revision", PJson.Str(base.clone()))
+    pjson_obj_push(mut result, "out", PJson.Str(out.clone()))
+    pjson_obj_push(mut result, "range", PJson.Arr([PJson.Int(start), PJson.Int(end)]))
+    pjson_obj_push(mut result, "frames", PJson.Int(end - start))
+    pjson_obj_push(mut result, "size", pjson_get(doc, "size") ?? PJson.Null)
+    pjson_obj_push(mut result, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    pjson_obj_push(mut result, "codec", PJson.Str(codec.clone()))
+    pjson_obj_push(mut result, "engine", PJson.Str(engine.clone()))
+    pjson_obj_push(mut result, "transparent", PJson.Bool(transparent))
+    pjson_obj_push(mut result, "elapsed_ms", PJson.Int(proj_round_even_f64(elapsed_s * 1000.0).to_i64()))
+    pjson_obj_push(mut result, "bytes", PJson.Int(bytes))
+    if a.proof_bg is .Some(pbg) {
+        pjson_obj_push(mut result, "proof_bg", PJson.Str(proj_cr_hex6(pbg)))
+    }
+    if linear {
+        if pjson_get(doc, "optical_glow") is .Some(og) {
+            pjson_obj_push(mut result, "optical_glow", proj_optical_glow(og)?)
+        }
+        pjson_obj_push(mut result, "working_space", PJson.Str("lin_rec709_scene"))
+        pjson_obj_push(mut result, "working_format", PJson.Str("rgba16f"))
+        pjson_obj_push(mut result, "output_alpha", PJson.Str(if codec == "exr" { "associated" } else { "straight" }))
+        pjson_obj_push(mut result, "output_range", PJson.Str(if codec == "exr" { "signed_half" } else { "display_rec709" }))
+        pjson_obj_push(mut result, "clips_to_unit_range", PJson.Bool(codec != "exr"))
+        if proof {
+            let pe = pjson_obj_entries(pjson_clone(stats))
+            for j in 0..pe.len() { pjson_obj_set(mut result, pe[j].key.clone(), pjson_clone(pe[j].value)) }
+        }
+    }
+    if !still {
+        pjson_obj_push(mut result, "audio", PJson.Bool(movie_audio))
+        pjson_obj_push(mut result, "draft", PJson.Bool(draft))
+        if elapsed_s == 0.0 { fail proj_failed("float division by zero") }
+        let fps = proj_ld_round_nd((end - start).to_f64() / elapsed_s, 2u32)
+        pjson_obj_push(mut result, "render_fps", PJson.Float(fps))
+    }
+    if frame_hashes {
+        let fh_opt = pjson_get(stats, "frame_hashes")
+        let .Some(fh) = fh_opt else { fail proj_failed("missing frame hashes receipt") }
+        pjson_obj_push(mut result, "frame_hashes", fh)
+    }
+    if pjson_has(stats, "baku_renders") { pjson_obj_push(mut result, "baku_renders", pjson_get(stats, "baku_renders") ?? PJson.Null) }
+    if pjson_has(stats, "baku_cached") { pjson_obj_push(mut result, "baku_cached", pjson_get(stats, "baku_cached") ?? PJson.Null) }
+    if pjson_has(stats, "baku_sources") { pjson_obj_push(mut result, "baku_sources", pjson_get(stats, "baku_sources") ?? PJson.Null) }
+    if delivery {
+        let kbps_final = kbps
+        if two_pass {
+            let se = pjson_obj_entries(pjson_clone(stats))
+            for j in 0..se.len() {
+                pjson_obj_set(mut result, se[j].key.clone(), pjson_clone(se[j].value))
+            }
+            kbps_final = pjson_get_i64(stats, "video_bitrate_kbps") ?? kbps
+        }
+        pjson_obj_set(mut result, "video_bitrate_kbps", PJson.Int(kbps_final))
+        pjson_obj_push(mut result, "actual_video_bps", move movie_bps)
+        if a.max_bytes is .Some(mb) {
+            pjson_obj_push(mut result, "max_bytes", PJson.Int(mb))
+            if bytes > mb {
+                let p1 = proj_problem("size_limit", "max-bytes",
+                    "encoded movie exceeds the byte cap; output not replaced")
+                let p2 = proj_problem_with(move p1, "bytes", PJson.Int(bytes))
+                let p3 = proj_problem_with(move p2, "max_bytes", PJson.Int(mb))
+                fail proj_problem_with(move p3, "video_bitrate_kbps", PJson.Int(kbps_final))
+            }
+        }
+    }
+    if a.hash {
+        let digest = proj_fingerprint_file(staged)?
+        pjson_obj_push(mut result, "sha256", PJson.Str(digest))
+    }
+    if proof && !proj_cr_signatures_same(proof_paths.view_of(), proof_stamps.view_of()) {
+        fail proj_problem("source_changed", "project", "input changed during proof render")
+    }
+    let lfd = proj_sv_lock(parent)?
+    defer std.sys.close_quiet(move lfd)
+    if proof { let _ = proj_check_base(proj_read_json_file(path)?, base)? }
+    proj_sv_publish(staged, out, a.replace)?
+    let packed: Vec<PJsonEntry> = []
+    pjson_obj_push(mut packed, "ok", PJson.Bool(true))
+    let result_entries = pjson_obj_entries(PJson.Obj(move result))
+    for i in 0..result_entries.len() { pjson_obj_push(mut packed, result_entries[i].key.clone(), pjson_clone(result_entries[i].value)) }
+    proj_json_encode(PJson.Obj(move packed))?
+}

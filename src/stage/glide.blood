@@ -1,0 +1,419 @@
+/// Sub-pixel text glides and motion looseness on `Stage`: `glide` rides a text run on a spring at
+/// exact sub-pixel positions (`TextRun.shifted`), the 24-slot shutter-safe auto-glide probe cache,
+/// and the `loose` windows the verifier and shutter read to tell intended motion from jitter.
+namespace bloodshot
+
+pub const AUTO_GLIDE_SLOTS: u64 = 24
+
+/// Cached screen-space layout box of one visible text/button node at a probed timestamp.
+@derive(Copy)
+pub struct AutoGlideProbe {
+    pub key: u64
+    pub r: ui.Rect
+}
+
+/// One timestamp-keyed LRU slot in `Stage`'s 24-slot `auto_glide` lookahead ring.
+pub struct AutoGlideSlot {
+    pub valid: bool
+    pub t_ns: u64
+    pub used: u64
+    pub runs: Vec<AutoGlideProbe>
+}
+
+/// Freezes `auto_glide`'s 10-frame lookahead probe window at `anchor_frame_ns` for subsequent
+/// multi-sample shutter sub-frames so they reuse the integer frame's cached probe slots instead
+/// of thrashing the LRU cache, and promotes moving text runs to `loose = 1.0`.
+@budget(max_heap_allocs: 0)
+pub fn Stage.freeze_auto_glide_at(mut st: Stage, anchor_frame_ns: u64) {
+    st.auto_glide_anchor_ns = .Some(anchor_frame_ns)
+}
+
+/// Clears any shutter probe anchor set by `Stage.freeze_auto_glide_at`.
+@budget(max_heap_allocs: 0)
+pub fn Stage.unfreeze_auto_glide(mut st: Stage) {
+    st.auto_glide_anchor_ns = .None
+}
+
+/// Marks the node declared last in `v` as gliding (see `Stage.glide`).
+pub fn Stage.glide_last(mut st: Stage, v: ui.View<PreviewMsg>) {
+    st.glide_last_at(v, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Stage.push_glide(mut st: Stage, key: u64, loose: f32) {
+    if st.glides.len() >= STAGE_MAX_GLIDES {
+        st.dropped += 1
+        return
+    }
+    st.glides.push(key)
+    st.glide_loose.push(loose)
+}
+
+/// Marks the node declared last in `v` as gliding with `loose` (see `Stage.glide_at`).
+pub fn Stage.glide_last_at(mut st: Stage, v: ui.View<PreviewMsg>, loose: f32) {
+    let n = v.decl.id.len()
+    if n > 0 && loose > 0.0 {
+        st.push_glide(v.decl.id[n - 1].bits, ui.clamp01(loose))
+    }
+}
+
+/// Opens a box at absolute `(x, y)` of size `w x h` inside a `View.stack`: a transparent wrapper
+/// whose padding puts its content exactly there. Declare the styled box inside, then `end` it.
+/// `x` and `y` clamp to `>= 0`; `Stage.place_signed` and `Stage.place_bleed` take them signed.
+pub fn place(mut v: ui.View<PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32) -> ui.Group {
+    let px = ui.nonneg_f32(x)
+    let py = ui.nonneg_f32(y)
+    let g = v.open_col(key, ui.Box { w: ui.Sizing.Fixed { pt: px + ui.nonneg_f32(w) }
+        h: ui.Sizing.Fixed { pt: py + ui.nonneg_f32(h) }
+        gap: 0.0, pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 } })
+    g
+}
+
+/// Mirrors `ui.engine`'s `safe_clip`: non-finite bounds fail closed to the explicit empty clip.
+@inline @budget(max_heap_allocs: 0)
+priv fn stage_safe_clip(clip: ui.Rect) -> ui.Rect {
+    if std.f32.is_finite(clip.x) && std.f32.is_finite(clip.y)
+        && std.f32.is_finite(clip.w) && std.f32.is_finite(clip.h) {
+        clip
+    } else {
+        ui.engine.empty_clip()
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn stage_touches_clip(at: ui.Rect, clip: ui.Rect, pad: f32) -> bool {
+    if !(clip.w > 0.0 && clip.h > 0.0) { return ui.engine.is_no_clip(clip) }
+    if pad == 0.0 && !(at.w > 0.0 && at.h > 0.0) { return false }
+    at.y - pad < clip.y + clip.h && at.y + at.h + pad > clip.y
+        && at.x - pad < clip.x + clip.w && at.x + at.w + pad > clip.x
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn stage_inset_rect(at: ui.Rect, pad: ui.Insets) -> ui.Rect {
+    let l = ui.nonneg_f32(pad.left)
+    let t = ui.nonneg_f32(pad.top)
+    let r = ui.nonneg_f32(pad.right)
+    let b = ui.nonneg_f32(pad.bottom)
+    ui.Rect.new(at.x + l, at.y + t, ui.nonneg_f32(at.w - l - r), ui.nonneg_f32(at.h - t - b))
+}
+
+/// Re-encodes every gliding text node's run in `fb` with its `loose`: at 1 the run is drawn at
+/// its exact fractional position, at 0 on the pixel grid, and in between it slides continuously
+/// from one to the other without moving its rect. Mirrors `ui.engine.encode_rows` culling so the
+/// run cursor stays aligned across clipped, zero-size, preedit, and pass-masked rows.
+@budget(max_heap_allocs: 0)
+pub fn Stage.apply_glides(st: Stage, decl: ui.engine.Decl, shown: ui.engine.Shown, unmasked: [ui.Rect], mut fb: ui.engine.FrameBuffers) {
+    if st.glides.len() == 0 && st.mask_text.len() == 0 { return }
+    let n = decl.len()
+    let run_ix: u64 = 0
+    let lb: u64 = 0
+    for i in 0..shown.id.len() {
+        if fb.is_live_valid() {
+            while lb < decl.live_boxes.len() && decl.live_boxes[lb].node.to_u64() < i { lb += 1 }
+            if lb < decl.live_boxes.len() && decl.live_boxes[lb].node.to_u64() == i { continue }
+        }
+        let live = i < n
+        let k = shown.kind[i]
+        let is_btn = k is ui.engine.Kind.Button
+        let has_preedit = live && shown.field_preedit_node.to_u64() == i && shown.field_text.len() > 0u64
+        let is_run = live && (k is ui.engine.Kind.Text || is_btn) && (decl.text_len[i] > 0u32 || has_preedit)
+        if !is_run { continue }
+        let f = decl.font[i]
+        let size_pt = f.effective_pt()
+        if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { continue }
+        let at = shown.presented[i]
+        let clip = stage_safe_clip(shown.clip[i])
+        let test_r = if is_btn { at } else { stage_inset_rect(at, shown.style[i].pad) }
+        if !stage_touches_clip(test_r, clip, 16.0 * f.effective_scale()) { continue }
+        if run_ix < fb.runs.len() {
+            let bits = shown.id[i].bits
+            let loose: f32 = 0.0
+            for g in 0..st.glides.len() {
+                if st.glides[g] == bits { loose = std.num.max<f32>(loose, st.glide_loose[g]) }
+            }
+            if loose > 0.0 {
+                let tr = fb.runs[run_ix]
+                let sh = std.simd.f32x2.to_array(tr.shift)
+                fb.runs[run_ix] = tr.shifted(sh[0], sh[1], loose)
+            }
+            for m in 0..st.mask_text.len() {
+                if st.mask_text[m] == bits {
+                    if shown.find(ui.Id { bits: st.mask_box[m] }) is .Some(row) {
+                        let r = if row < unmasked.len { unmasked[row] } else { shown.presented[row] }
+                        let tr = fb.runs[run_ix]
+                        fb.runs[run_ix] = ui.engine.TextRun { clip: std.simd.f32x4.from_array([r.x, r.y, r.w, r.h]), ..tr }
+                    }
+                }
+            }
+        }
+        run_ix += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.find_probe_slot(mut st: Stage, t_ns: u64) -> Option<u64> {
+    for s in 0..st.probe_slots.len() {
+        if st.probe_slots[s].valid && st.probe_slots[s].t_ns == t_ns {
+            st.probe_clock += 1
+            st.probe_slots[s].used = st.probe_clock
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.alloc_probe_slot(mut st: Stage, pinned: [bool; 24], t_ns: u64) -> Option<u64> {
+    let found = false
+    let best: u64 = 0
+    let best_used: u64 = 18_446_744_073_709_551_615u64
+    let n = st.probe_slots.len()
+    for s in 0..n {
+        let is_pinned = s < AUTO_GLIDE_SLOTS && pinned[s]
+        if !is_pinned {
+            if !st.probe_slots[s].valid {
+                best = s
+                found = true
+                break
+            }
+            if !found || st.probe_slots[s].used < best_used {
+                best_used = st.probe_slots[s].used
+                best = s
+                found = true
+            }
+        }
+    }
+    if !found {
+        // Every probe slot is pinned; return .None instead of silently clobbering slot 0.
+        st.record_dropped(1)
+        return .None
+    }
+    st.probe_clock += 1
+    st.probe_slots[best].valid = true
+    st.probe_slots[best].t_ns = t_ns
+    st.probe_slots[best].used = st.probe_clock
+    st.probe_slots[best].runs.clear()
+    .Some(best)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.record_probe_layout(mut st: Stage, slot: u64, decl: ui.engine.Decl, laid: ui.engine.Laid, cam_pose: CameraPose) {
+    st.probe_slots[slot].runs.clear()
+    let n = decl.len()
+    let lim = if laid.target.len() < n { laid.target.len() } else { n }
+    for i in 0..lim {
+        let k = decl.kind[i]
+        let is_btn = k is ui.engine.Kind.Button
+        let is_run = (k is ui.engine.Kind.Text || is_btn) && decl.text_len[i] > 0u32
+        if is_run {
+            let style = decl.style_of(i)
+            let vis = match style.color {
+                Option.Some(c) => c.a > 0.004
+                Option.None => true
+            }
+            if vis {
+                let raw_r = if is_btn {
+                    laid.target[i].inset_xy(ui.engine.BUTTON_PAD_X, ui.engine.BUTTON_PAD_Y)
+                } else {
+                    laid.target[i]
+                }
+                // A signed placement is probed where it will be presented, not where it was clamped.
+                let placed_r = if st.bleeds.len() > 0 {
+                    let sh = st.bleed_shift_of(decl, i)
+                    ui.Rect { x: raw_r.x + sh.0, y: raw_r.y + sh.1, ..raw_r }
+                } else {
+                    raw_r
+                }
+                let r = if cam_pose.is_identity() { placed_r } else { cam_pose.rect(placed_r) }
+                st.probe_slots[slot].runs.push(AutoGlideProbe { key: decl.id[i].bits, r })
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_down_auto_probes(mut runs: Vec<AutoGlideProbe>, start: u64, end: u64) {
+    let root = start
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1
+        if child + 1 < end && runs[child].key < runs[child + 1].key { child += 1 }
+        if runs[root].key >= runs[child].key { break }
+        let tmp = runs[root]
+        runs[root] = runs[child]
+        runs[child] = tmp
+        root = child
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ensure_auto_probes_sorted(mut runs: Vec<AutoGlideProbe>) {
+    let n = runs.len()
+    if n < 2 { return }
+    let sorted = for i in 1..n {
+        if runs[i - 1].key > runs[i].key {
+            break false
+        }
+    } else { true }
+    if sorted { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down_auto_probes(mut runs, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = runs[end]
+        runs[end] = runs[0]
+        runs[0] = tmp
+        sift_down_auto_probes(mut runs, 0, end)
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn find_auto_probe_sorted(runs: Vec<AutoGlideProbe>, key: u64) -> Option<ui.Rect> {
+    let lo: u64 = 0
+    let hi: u64 = runs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if runs[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < runs.len() && runs[lo].key == key { .Some(runs[lo].r) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn intern_probe_slot(mut uniq: [u64; 10], n_uniq: u64, slot: u64) -> (u64, u64) {
+    for u in 0..n_uniq {
+        if uniq[u] == slot { return (u, n_uniq) }
+    }
+    uniq[n_uniq] = slot
+    (n_uniq, n_uniq + 1)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.populate_auto_glides_shutter(mut st: Stage, decl: ui.engine.Decl, slots: [u64; 10], shutter_active: bool) {
+    let n = decl.len()
+    let n_slots = st.probe_slots.len()
+    let used: [bool; 10] = [false; 10]
+    let any_pair = false
+    for m in 0..9 {
+        let s0 = slots[m]
+        let s1 = slots[m + 1]
+        if s0 != s1 && s0 < n_slots && s1 < n_slots {
+            used[m] = true
+            used[m + 1] = true
+            any_pair = true
+        }
+    }
+    if !any_pair { return }
+    let uniq: [u64; 10] = [0; 10]
+    let slot_ix: [u64; 10] = [10; 10]
+    let n_uniq: u64 = 0
+    for m in 0..10 {
+        if used[m] {
+            let (ix, next_n) = intern_probe_slot(mut uniq, n_uniq, slots[m])
+            slot_ix[m] = ix
+            n_uniq = next_n
+        }
+    }
+    for u in 0..n_uniq {
+        ensure_auto_probes_sorted(mut st.probe_slots[uniq[u]].runs)
+    }
+    for i in 0..n {
+        let k = decl.kind[i]
+        if (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button) && decl.text_len[i] > 0u32 {
+            let key = decl.id[i].bits
+            let has: [bool; 10] = [false; 10]
+            let rects: [ui.Rect; 10] = [ui.Rect.zero(); 10]
+            for u in 0..n_uniq {
+                if find_auto_probe_sorted(st.probe_slots[uniq[u]].runs, key) is .Some(r) {
+                    has[u] = true
+                    rects[u] = r
+                }
+            }
+            let moved: [bool; 9] = [false; 9]
+            for m in 0..9 {
+                let u0 = slot_ix[m]
+                let u1 = slot_ix[m + 1]
+                if u0 < 10 && u1 < 10 && u0 != u1 && has[u0] && has[u1] {
+                    let r0 = rects[u0]
+                    let r1 = rects[u1]
+                    let d = std.num.max<f32>(
+                        std.num.max<f32>((r1.x - r0.x).abs(), (r1.y - r0.y).abs()),
+                        (r1.w - r0.w).abs(),
+                    )
+                    moved[m] = d > 0.002
+                }
+            }
+            let loose = if shutter_active { loose_of_moves_shutter(moved) } else { loose_of_moves(moved) }
+            if loose > 0.0 {
+                st.push_glide(key, loose)
+            }
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.glide: glide_last_at and populate_auto_glides_shutter cap at STAGE_MAX_GLIDES" {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    let v = ui.View.new<PreviewMsg>(128, 960.0, 540.0)
+    v.begin()
+    let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    let a0 = std.perf.heap_allocs()
+    for _ in 0..(STAGE_MAX_GLIDES + 4) { st.glide_last_at(v, 0.5) }
+    st.glide_last_at(v, 0.0)
+    assert std.perf.heap_allocs() == a0
+    assert st.glides.len() == STAGE_MAX_GLIDES && st.glide_loose.len() == STAGE_MAX_GLIDES && st.dropped == 4
+    v.end(move root)
+
+    st.begin()
+    v.begin()
+    let root2 = v.open_stack("root2", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    let moving_n = STAGE_MAX_GLIDES + 6
+    let still_n: u64 = 2
+    for i in 0..(moving_n + still_n) {
+        v.text_box("t${i}", "x", ui.Sizing.Fixed { pt: 10.0 }, ui.Sizing.Fixed { pt: 10.0 }, ui.StyleId.none())
+    }
+    v.end(move root2)
+
+    st.probe_slots[0].runs.clear()
+    st.probe_slots[1].runs.clear()
+    let seen: u64 = 0
+    for i in 0..v.decl.len() {
+        if v.decl.kind[i] is ui.engine.Kind.Text && v.decl.text_len[i] > 0u32 {
+            let key = v.decl.id[i].bits
+            let x1: f32 = if seen < moving_n { 5.0 } else { 0.0 }
+            st.probe_slots[0].runs.push(AutoGlideProbe { key, r: ui.Rect.new(0.0, 0.0, 10.0, 10.0) })
+            st.probe_slots[1].runs.push(AutoGlideProbe { key, r: ui.Rect.new(x1, 0.0, 10.0, 10.0) })
+            seen += 1
+        }
+    }
+    assert seen == moving_n + still_n
+    let slots: [u64; 10] = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+    let a1 = std.perf.heap_allocs()
+    st.populate_auto_glides_shutter(v.decl, slots, true)
+    assert std.perf.heap_allocs() == a1
+    assert st.glides.len() == STAGE_MAX_GLIDES && st.glide_loose.len() == STAGE_MAX_GLIDES
+    assert st.dropped == 6
+    // Unsorted duplicate-free slots, out-of-range slot ids and no-op all-equal slots.
+    st.begin()
+    let same_slots: [u64; 10] = [0; 10]
+    st.populate_auto_glides_shutter(v.decl, same_slots, false)
+    assert st.glides.len() == 0 && st.dropped == 0
+    let oob_slots: [u64; 10] = [99, 0, 99, 0, 99, 0, 99, 0, 99, 0]
+    st.populate_auto_glides_shutter(v.decl, oob_slots, false)
+    assert st.glides.len() == 0 && st.dropped == 0
+    // Reverse slot 2 so ensure_auto_probes_sorted must sort descending keys in place.
+    st.probe_slots[2].runs.clear()
+    let rn = st.probe_slots[1].runs.len()
+    let ri = rn
+    while ri > 0 {
+        ri -= 1
+        st.probe_slots[2].runs.push(st.probe_slots[1].runs[ri])
+    }
+    let mix_slots: [u64; 10] = [0, 2, 0, 2, 0, 2, 0, 2, 0, 2]
+    let a2 = std.perf.heap_allocs()
+    st.populate_auto_glides_shutter(v.decl, mix_slots, true)
+    assert std.perf.heap_allocs() == a2 && st.glides.len() == STAGE_MAX_GLIDES && st.dropped == 6
+}

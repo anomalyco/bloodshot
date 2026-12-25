@@ -1,0 +1,391 @@
+/// Post-layout overlays resolved after layout and camera in the same frame: zero-lag `CalloutDraw`
+/// (`Anchor.Point` | `Anchor.Node`) with label, detail, accent and a leader that draws on and
+/// retracts, and the screen-space edge vignette (`push_vignette`).
+namespace bloodshot
+
+/// Compass attachment edge on an anchored `ui.Id` node.
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    Top
+    Bottom
+    Left
+    Right
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+    Center
+}
+
+/// Where a post-layout `Callout` anchors its leader tip: a world-space point (it follows the
+/// camera) or an edge of a laid-out node.
+@derive(Copy, Eq, Show)
+pub enum Anchor {
+    Point { x: f32, y: f32 }
+    Node { id: ui.Id, edge: Edge }
+}
+
+/// Direction a `Callout` leader extends from its anchor point.
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Above
+    Below
+    Left
+    Right
+    AboveRight
+    AboveLeft
+    BelowRight
+    BelowLeft
+}
+
+/// Post-layout callout overlay resolved AFTER `ui.engine.place`, `ui.engine.commit`, and
+/// `CameraPose.apply_shown` / `CameraPose.apply_buffers` so its leader pins onto moving `ui.Id`
+/// boxes on the exact same frame with 0-frame lag.
+///
+/// The leader draws on with `progress` and retracts into the chip with `retract`; the flat
+/// obsidian pill chip (with a soft contact shadow and hairline accent rim) shows `label` in the
+/// accent and an optional quieter `detail` after it.
+pub struct CalloutDraw {
+    pub key: str
+    pub anchor: Anchor
+    pub side: Side = Side.AboveRight
+    pub reach_pt: f32 = 34.0
+    pub elbow: bool = true
+    pub label: str
+    pub detail: str = ""
+    pub ink: ui.tokens.Ink = ui.tokens.Ink.Warn
+    pub accent: Option<ui.Color> = .None
+    pub progress: f32 = 1.0
+    pub retract: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+/// Queues `c` to be resolved and appended after layout and camera by `Stage.apply_overlays`.
+pub fn Stage.callout(mut st: Stage, move c: CalloutDraw) {
+    st.callouts.push(move c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edge_point(r: ui.Rect, edge: Edge) -> ui.canvas.Pt {
+    match edge {
+        Edge.Top => ui.canvas.Pt.new(r.x + r.w * 0.5, r.y)
+        Edge.Bottom => ui.canvas.Pt.new(r.x + r.w * 0.5, r.bottom())
+        Edge.Left => ui.canvas.Pt.new(r.x, r.y + r.h * 0.5)
+        Edge.Right => ui.canvas.Pt.new(r.right(), r.y + r.h * 0.5)
+        Edge.TopLeft => ui.canvas.Pt.new(r.x, r.y)
+        Edge.TopRight => ui.canvas.Pt.new(r.right(), r.y)
+        Edge.BottomLeft => ui.canvas.Pt.new(r.x, r.bottom())
+        Edge.BottomRight => ui.canvas.Pt.new(r.right(), r.bottom())
+        Edge.Center => ui.canvas.Pt.new(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn side_dir(side: Side) -> (f32, f32) {
+    match side {
+        Side.Above => (0.0, -1.0)
+        Side.Below => (0.0, 1.0)
+        Side.Left => (-1.0, 0.0)
+        Side.Right => (1.0, 0.0)
+        Side.AboveRight => (0.70710677, -0.70710677)
+        Side.AboveLeft => (-0.70710677, -0.70710677)
+        Side.BelowRight => (0.70710677, 0.70710677)
+        Side.BelowLeft => (-0.70710677, 0.70710677)
+    }
+}
+
+@derive(Copy)
+priv struct OverlayTextSpec {
+    r: ui.Rect
+    clip: ui.Rect
+    size_pt: f32
+    face: u8
+    ink: ui.Color
+}
+
+priv fn push_overlay_text(mut fb: ui.engine.FrameBuffers, mut text_bytes: Vec<u8>, s: str, spec: OverlayTextSpec) {
+    let off = text_bytes.len().to_u32()
+    for bi in 0..s.len { text_bytes.push(s.byte(bi)) }
+    let rgba = color_bytes(spec.ink)
+    // Bit 7 (128u8) puts the run on the overlay layer beside its chip.
+    fb.runs.push(ui.engine.text_run(
+        spec.r, spec.clip, off, s.len.to_u32(), spec.size_pt, spec.face, 128u8, rgba[0], rgba[1], rgba[2], rgba[3],
+    ))
+}
+
+/// True when a callout needing 1 stroke, `need_quads` quads, and `need_bytes` UTF-8 text bytes
+/// fits inside Metal's per-frame caps and `ui.engine.TextRun`'s `u32` byte-offset range.
+@budget(max_heap_allocs: 0)
+priv fn overlay_fits(strokes: u64, quads: u64, bytes: u64, need_quads: u64, need_bytes: u64) -> bool {
+    if strokes >= bloodshot.gpu.GPU_MAX_STROKES { return false }
+    if quads > bloodshot.gpu.GPU_MAX_QUADS || need_quads > bloodshot.gpu.GPU_MAX_QUADS - quads { return false }
+    let max_bytes = std.u32.MAX.to_u64()
+    bytes <= max_bytes && need_bytes <= max_bytes - bytes
+}
+
+/// Resolves all queued zero-lag `CalloutDraw`s against the post-camera `Shown` geometry
+/// (world-space `Anchor.Point`s go through `cam`) and appends their overlay strokes, obsidian pill
+/// chips, and text runs directly into `fb` and `text_bytes`. A visible, anchored callout that would
+/// exceed `bloodshot.gpu.GPU_MAX_STROKES`, `bloodshot.gpu.GPU_MAX_QUADS`, or a `u32` `text_bytes` offset
+/// is dropped whole and counted via `Stage.record_dropped`.
+pub fn Stage.apply_overlays(
+    mut st: Stage,
+    shown: ui.engine.Shown,
+    theme: ui.tokens.Theme,
+    cam: CameraPose,
+    vw_pt: f32,
+    vh_pt: f32,
+    mut fb: ui.engine.FrameBuffers,
+    mut text_bytes: Vec<u8>,
+) {
+    let vp_clip = ui.Rect.new(0.0, 0.0, vw_pt, vh_pt)
+    let safe_margin: f32 = 16.0
+
+    for ci in 0..st.callouts.len() {
+        let c = st.callouts[ci]
+        let a = ui.clamp01(c.alpha)
+        let p = ui.clamp01(c.progress)
+        let rt = ui.clamp01(c.retract)
+        if a <= 0.004 || p <= 0.004 || rt >= 0.996 { continue }
+
+        let tip_opt: Option<ui.canvas.Pt> = match c.anchor {
+            Anchor.Point { x, y } => .Some(cam.point(x, y))
+            Anchor.Node { id, edge } => match shown.find(id) {
+                Option.Some(row) => .Some(edge_point(shown.presented[row], edge))
+                Option.None => .None
+            }
+        }
+        let Option.Some(tip) = tip_opt else { continue }
+
+        let dir = side_dir(c.side)
+        // Vertical sides hang the chip centered on a straight stem; diagonal and horizontal
+        // sides run an elbow out to the chip's near edge.
+        let vertical = c.side is Side.Above | Side.Below
+        let elbow_pt = ui.canvas.Pt.new(tip.x + dir.0 * c.reach_pt, tip.y + dir.1 * c.reach_pt)
+        let horiz_sign: f32 = if dir.0 < -0.1 { -1.0 } else { 1.0 }
+        let stem_end = if c.elbow && !vertical { ui.canvas.Pt.new(elbow_pt.x + horiz_sign * 18.0, elbow_pt.y) } else { elbow_pt }
+
+        // Chip measured with proportional SF Pro metrics so it hugs its words.
+        let font_pt: f32 = 11.0
+        let label_w = text_w(c.label, font_pt, ui.FACE_SEMIBOLD)
+        let has_detail = c.detail.len > 0
+        let detail_w: f32 = if has_detail { text_w(c.detail, font_pt, ui.FACE_REGULAR) } else { 0.0 }
+        let inner_gap: f32 = if has_detail { 7.0 } else { 0.0 }
+        let pad_x: f32 = 11.0
+        let chip_w: f32 = label_w + inner_gap + detail_w + pad_x * 2.0 + 4.0
+        let chip_h: f32 = 24.0
+
+        // Chip eases in once the leader has mostly drawn, sliding the last few points along it,
+        // and leaves only after the leader has retracted into it.
+        let chip_in = ui.clamp01((p - 0.35) / 0.65)
+        let chip_out = ui.clamp01((rt - 0.35) / 0.65)
+        let chip_u = smoother(chip_in) * (1.0 - smoother(chip_out))
+        let slide: f32 = (1.0 - smoother(chip_in)) * 5.0
+        let down: f32 = if dir.1 < 0.0 { -1.0 } else { 1.0 }
+        let raw_x: f32 = if vertical {
+            stem_end.x - chip_w * 0.5
+        } else if horiz_sign < 0.0 {
+            stem_end.x - chip_w - slide
+        } else {
+            stem_end.x + slide
+        }
+        let raw_y: f32 = if vertical {
+            (if down > 0.0 { stem_end.y } else { stem_end.y - chip_h }) + slide * down
+        } else {
+            stem_end.y - chip_h * 0.5
+        }
+        let max_x: f32 = ui.nonneg_f32(vw_pt - safe_margin - chip_w)
+        let max_y: f32 = ui.nonneg_f32(vh_pt - safe_margin - chip_h)
+        let chip_x: f32 = if raw_x < safe_margin { safe_margin } else if raw_x > max_x { max_x } else { raw_x }
+        let chip_y: f32 = if raw_y < safe_margin { safe_margin } else if raw_y > max_y { max_y } else { raw_y }
+        let chip_r = ui.Rect.new(chip_x, chip_y, chip_w, chip_h)
+
+        let attach_pt = if vertical {
+            ui.canvas.Pt.new(chip_r.x + chip_r.w * 0.5, if down > 0.0 { chip_r.y + 0.5 } else { chip_r.bottom() - 0.5 })
+        } else {
+            ui.canvas.Pt.new(if horiz_sign < 0.0 { chip_r.right() - 2.0 } else { chip_r.x + 2.0 }, chip_r.y + chip_r.h * 0.5)
+        }
+        let accent = match c.accent {
+            Option.Some(col) => with_alpha(col, 1.0)
+            Option.None => ui.Color.from_rgb(theme.ink(c.ink).rgb, 1.0)
+        }
+
+        let dot_a = a * smoother(ui.clamp01(p * 3.0)) * (1.0 - smoother(ui.clamp01(rt * 2.5)))
+        let chip_a = a * chip_u
+        let draw_dot = dot_a > 0.004
+        let draw_chip = chip_a > 0.01
+        let need_quads: u64 = (if draw_dot { 1 } else { 0 }) + (if draw_chip { 2 } else { 0 })
+        let need_bytes: u64 = if draw_chip { c.label.len + (if has_detail { c.detail.len } else { 0 }) } else { 0 }
+        if !overlay_fits(fb.strokes.len(), fb.quads.len(), text_bytes.len(), need_quads, need_bytes) {
+            st.record_dropped(1)
+            continue
+        }
+
+        // Leader: one smooth quadratic from the anchor through the elbow into the chip, its
+        // visible window `retract..progress` (draws on from the tip, retracts toward the chip).
+        let ctrl = if c.elbow && !vertical { elbow_pt } else { ui.canvas.Pt.mid(tip, attach_pt) }
+        let seg_len = ui.canvas.quad_len(tip, ctrl, attach_pt)
+        fb.strokes.push(ui.engine.stroke_inst(
+            tip.x, tip.y, ctrl.x, ctrl.y, attach_pt.x, attach_pt.y,
+            0.5, seg_len, rt, p, 0.0, 0.0,
+            255u32, ui.engine.STROKE_BEZIER, ui.CAP_ROUND, with_alpha(accent, 0.7), a, ui.engine.NO_CLIP,
+        ))
+
+        // Anchor: one crisp dot, fading as the leader retracts.
+        if draw_dot {
+            let dot_r: f32 = 2.0
+            fb.quads.push(ui.engine.quad(
+                ui.Rect.new(tip.x - dot_r, tip.y - dot_r, dot_r * 2.0, dot_r * 2.0), vp_clip,
+                ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, dot_r, 0.0, accent, ui.Color.clear(), 0.0, 0.0, 0.0, dot_a,
+            ))
+        }
+
+        if draw_chip {
+            // A soft contact shadow under a flat obsidian pill with a hairline accent rim.
+            fb.quads.push(ui.engine.quad(
+                chip_r, vp_clip, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, chip_h * 0.5, 0.0,
+                ui.Color.clear(), ui.Color.clear(), 12.0, 5.0, 0.5, chip_a,
+            ))
+            let bg = ui.Color.srgb(18u8, 20u8, 25u8, 0.97)
+            fb.quads.push(ui.engine.quad(
+                chip_r, vp_clip, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, chip_h * 0.5, 1.0,
+                bg, with_alpha(accent, 0.34), 0.0, 0.0, 0.0, chip_a,
+            ))
+
+            let line_h: f32 = font_pt * 1.2307693
+            let ty = chip_r.y + (chip_h - line_h) * 0.5
+            let lx = chip_r.x + pad_x + 2.0
+            push_overlay_text(mut fb, mut text_bytes, c.label, OverlayTextSpec {
+                r: ui.Rect.new(lx, ty, label_w + 2.0, line_h), clip: vp_clip,
+                size_pt: font_pt, face: ui.FACE_SEMIBOLD, ink: with_alpha(accent, chip_a),
+            })
+            if has_detail {
+                let ink = ui.Color.srgb(178u8, 184u8, 193u8, chip_a)
+                push_overlay_text(mut fb, mut text_bytes, c.detail, OverlayTextSpec {
+                    r: ui.Rect.new(lx + label_w + inner_gap, ty, detail_w + 2.0, line_h), clip: vp_clip,
+                    size_pt: font_pt, face: ui.FACE_REGULAR, ink,
+                })
+            }
+        }
+    }
+}
+
+/// Edge vignette in screen space: four soft gradient bands of strength `v` appended above every
+/// surface (beneath strokes and text), so the eye settles on the centre of frame. Skipped whole
+/// when fewer than four quad slots remain before `bloodshot.gpu.GPU_MAX_QUADS` so a pre-reserved
+/// frame buffer never overflows or reallocates (nor leaves a partial vignette).
+@budget(max_heap_allocs: 0)
+pub fn push_vignette(mut fb: ui.engine.FrameBuffers, vw: f32, vh: f32, v: f32) {
+    let k = ui.clamp01(v)
+    if k <= 0.004 { return }
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    if fb.quads.len() > cap || cap - fb.quads.len() < 4 { return }
+    let vp = ui.Rect.new(0.0, 0.0, vw, vh)
+    let dark = ui.Color.srgb(2u8, 3u8, 6u8, 0.62 * k)
+    let clear = ui.Color.srgb(2u8, 3u8, 6u8, 0.0)
+    let band_y = vh * 0.24
+    let band_x = vw * 0.18
+    fb.quads.push(ui.engine.gradient_quad(ui.Rect.new(0.0, 0.0, vw, band_y), vp, 0u32, 0.0, dark, clear, true, 0.0, 0.0, 1.0))
+    fb.quads.push(ui.engine.gradient_quad(ui.Rect.new(0.0, vh - band_y, vw, band_y), vp, 0u32, 0.0, clear, dark, true, 0.0, 0.0, 1.0))
+    fb.quads.push(ui.engine.gradient_quad(ui.Rect.new(0.0, 0.0, band_x, vh), vp, 0u32, 0.0, dark, clear, false, 0.0, 0.0, 1.0))
+    fb.quads.push(ui.engine.gradient_quad(ui.Rect.new(vw - band_x, 0.0, band_x, vh), vp, 0u32, 0.0, clear, dark, false, 0.0, 0.0, 1.0))
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn overlay_test_stage() -> Stage {
+    Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+}
+
+test "bloodshot.overlay: edge_point, side_dir, and push_vignette geometry" {
+    let r = ui.Rect.new(10.0, 20.0, 100.0, 40.0)
+    assert edge_point(r, Edge.Top) == ui.canvas.Pt.new(60.0, 20.0)
+    assert edge_point(r, Edge.Bottom) == ui.canvas.Pt.new(60.0, 60.0)
+    assert edge_point(r, Edge.Left) == ui.canvas.Pt.new(10.0, 40.0)
+    assert edge_point(r, Edge.Right) == ui.canvas.Pt.new(110.0, 40.0)
+    assert edge_point(r, Edge.TopLeft) == ui.canvas.Pt.new(10.0, 20.0)
+    assert edge_point(r, Edge.TopRight) == ui.canvas.Pt.new(110.0, 20.0)
+    assert edge_point(r, Edge.BottomLeft) == ui.canvas.Pt.new(10.0, 60.0)
+    assert edge_point(r, Edge.BottomRight) == ui.canvas.Pt.new(110.0, 60.0)
+    assert edge_point(r, Edge.Center) == ui.canvas.Pt.new(60.0, 40.0)
+    let sides: [Side; 8] = [Side.Above, Side.Below, Side.Left, Side.Right, Side.AboveRight, Side.AboveLeft, Side.BelowRight, Side.BelowLeft]
+    for i in 0..8 {
+        let d = side_dir(sides[i])
+        assert (d.0 * d.0 + d.1 * d.1 - 1.0).abs() < 0.001
+    }
+    let fb = bloodshot.gpu.frame_buffers()
+    push_vignette(mut fb, 960.0, 540.0, 0.0)
+    assert fb.quads.len() == 0
+    push_vignette(mut fb, 960.0, 540.0, 0.5)
+    assert fb.quads.len() == 4
+}
+
+test "bloodshot.overlay: apply_overlays resolves anchors, clamps chips, and skips hidden/missing callouts" {
+    let st = overlay_test_stage()
+    let fb = bloodshot.gpu.frame_buffers()
+    let bytes: Vec<u8> = Vec.with_capacity(256)
+    let slab = ui.engine.Frame.new<PreviewMsg>(16, 960.0, 540.0)
+    let root = slab.v.open_stack("root", ui.Box { w: ui.Sizing.Fixed { pt: 200.0 }, h: ui.Sizing.Fixed { pt: 80.0 } })
+    slab.v.end(move root)
+    ui.engine.place(slab.v.decl, 960.0, 540.0, SfText {}, mut slab.laid)
+    let scratch = EvalScratch.new()
+    reserve_shown_sidecars(slab.v.decl, mut slab.shown)
+    let kind = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+    ui.engine.commit(slab.v.decl, slab.laid, scratch.eph, scratch.empty_prev, mut scratch.tracks, kind, 0, mut slab.shown)
+    let root_id = ui.Id.root().child("root")
+    let cam = CameraPose.identity(960.0, 540.0)
+    // Visible point callout with detail (near top-left corner to exercise viewport clamping).
+    st.callout(CalloutDraw { key: "a", anchor: Anchor.Point { x: 2.0, y: 2.0 }, side: Side.AboveLeft, label: "Peak", detail: "12 ms" })
+    // Visible node-anchored callout, label only.
+    st.callout(CalloutDraw { key: "b", anchor: Anchor.Node { id: root_id, edge: Edge.Right }, side: Side.Below, label: "Box" })
+    // Hidden / retracted / missing-anchor callouts must skip cleanly without incrementing dropped.
+    st.callout(CalloutDraw { key: "h1", anchor: Anchor.Point { x: 50.0, y: 50.0 }, label: "Off", alpha: 0.0 })
+    st.callout(CalloutDraw { key: "h2", anchor: Anchor.Point { x: 50.0, y: 50.0 }, label: "Zero", progress: 0.0 })
+    st.callout(CalloutDraw { key: "h3", anchor: Anchor.Point { x: 50.0, y: 50.0 }, label: "Gone", retract: 1.0 })
+    st.callout(CalloutDraw { key: "m", anchor: Anchor.Node { id: ui.Id.root().child("missing"), edge: Edge.Center }, label: "Miss" })
+    st.apply_overlays(slab.shown, st.output.theme, cam, 960.0, 540.0, mut fb, mut bytes)
+    assert st.dropped == 0
+    assert fb.strokes.len() == 2 && fb.quads.len() == 6 && fb.runs.len() == 3
+    // Chip 0 (quad index 1 = shadow) is clamped inside the 16 pt safe margin.
+    let q = std.simd.f32x4.to_array(fb.quads[1].rect)
+    assert q[0] >= 16.0 && q[1] >= 16.0
+    assert std.text.from_utf8_lossy(bytes.view_of()) == "Peak12 msBox"
+}
+
+test "bloodshot.overlay: apply_overlays drops overflowing callouts whole and records Stage.dropped" {
+    let cam = CameraPose.identity(960.0, 540.0)
+    let shown = ui.engine.Frame.new<PreviewMsg>(4, 960.0, 540.0).shown
+    let bytes: Vec<u8> = Vec.with_capacity(256)
+    // Stroke cap: full buffer drops a visible callout whole, ignores an invisible one.
+    let st1 = overlay_test_stage()
+    let fb1 = bloodshot.gpu.frame_buffers()
+    for _ in 0..bloodshot.gpu.GPU_MAX_STROKES { fb1.strokes.push(ui.engine.stroke_zero()) }
+    st1.callout(CalloutDraw { key: "vis", anchor: Anchor.Point { x: 100.0, y: 100.0 }, label: "Hit" })
+    st1.callout(CalloutDraw { key: "inv", anchor: Anchor.Point { x: 100.0, y: 100.0 }, label: "Skip", alpha: 0.0 })
+    st1.apply_overlays(shown, st1.output.theme, cam, 960.0, 540.0, mut fb1, mut bytes)
+    assert st1.dropped == 1 && fb1.strokes.len() == bloodshot.gpu.GPU_MAX_STROKES && fb1.quads.len() == 0 && fb1.runs.len() == 0
+    // Quad cap: 2 slots left rejects a 3-quad full callout whole, then admits a 1-quad leader+dot.
+    let st2 = overlay_test_stage()
+    let fb2 = bloodshot.gpu.frame_buffers()
+    let zq = ui.engine.quad(ui.Rect.zero(), ui.Rect.zero(), 0u32, 0u32, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0)
+    for _ in 0..(bloodshot.gpu.GPU_MAX_QUADS - 2) { fb2.quads.push(zq) }
+    st2.callout(CalloutDraw { key: "full", anchor: Anchor.Point { x: 200.0, y: 200.0 }, label: "Full", detail: "3q" })
+    st2.callout(CalloutDraw { key: "early", anchor: Anchor.Point { x: 300.0, y: 200.0 }, label: "Early", progress: 0.2 })
+    st2.apply_overlays(shown, st2.output.theme, cam, 960.0, 540.0, mut fb2, mut bytes)
+    assert st2.dropped == 1 && fb2.strokes.len() == 1 && fb2.quads.len() == bloodshot.gpu.GPU_MAX_QUADS - 1 && fb2.runs.len() == 0
+    // Text byte-offset u32 boundary check (without allocating 4 GiB).
+    let max_u32 = std.u32.MAX.to_u64()
+    assert overlay_fits(0, 0, max_u32 - 4, 3, 4)
+    assert !overlay_fits(0, 0, max_u32 - 4, 3, 5)
+    // push_vignette skips whole when fewer than 4 quad slots remain, and pushes all 4 at -4 with zero allocs.
+    let fb_tight = bloodshot.gpu.frame_buffers()
+    for _ in 0..(bloodshot.gpu.GPU_MAX_QUADS - 3) { fb_tight.quads.push(zq) }
+    let av0 = std.perf.heap_allocs()
+    push_vignette(mut fb_tight, 960.0, 540.0, 0.8)
+    assert std.perf.heap_allocs() == av0 && fb_tight.quads.len() == bloodshot.gpu.GPU_MAX_QUADS - 3
+    let fb_exact = bloodshot.gpu.frame_buffers()
+    for _ in 0..(bloodshot.gpu.GPU_MAX_QUADS - 4) { fb_exact.quads.push(zq) }
+    let av1 = std.perf.heap_allocs()
+    push_vignette(mut fb_exact, 960.0, 540.0, 0.8)
+    assert std.perf.heap_allocs() == av1 && fb_exact.quads.len() == bloodshot.gpu.GPU_MAX_QUADS
+}

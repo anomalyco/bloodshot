@@ -1,0 +1,358 @@
+/// Observation validation, gap filling, weak-perspective scale estimation, and linear-FK path
+/// matrix for direct monocular capture reconstruction.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`).
+namespace bloodshot
+
+/// Diagnostics recorded by `rapid` capture cleaning and gap bridging.
+pub struct PerfDirectRapidReport {
+    pub swaps: Vec<PerfIdEdit>
+    pub rejected_frames: Vec<u64>
+    pub merged_chains: PerfRapidMerged
+    pub bridged_samples: u64
+}
+
+/// Validated, gap-filled observations and weak-perspective scale returned by `perf_direct_targets`.
+pub struct PerfDirectTargets {
+    pub target: Vec<PerfVec3>
+    pub confidence: Mat
+    pub model: Vec<PerfVec3>
+    pub scale: f64
+    pub origin: [f64; 2]
+    pub fps: u64
+    pub identity: PerfIdReview
+    pub landmarks: PerfLandmarks
+    pub valid_pixels: Vec<bool>
+    pub recovery: Option<PerfDirectRapidReport>
+    pub has_inference: bool
+    pub inference: Mat
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn perf_direct_is_landmark_joint(j: u64) -> bool {
+    j >= 4 && j <= 17
+}
+
+priv fn perf_direct_clone_edits(xs: [PerfIdEdit]) -> Vec<PerfIdEdit> {
+    let out: Vec<PerfIdEdit> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(PerfIdEdit {
+            group: xs[i].group.clone(),
+            start: xs[i].start,
+            stop: xs[i].stop,
+        })
+    }
+    out
+}
+
+priv fn perf_direct_vec3_to_mat(vs: [PerfVec3], n: u64, joints: u64) -> Mat {
+    let out = mat_zeros(n, joints * 3)
+    for f in 0..n {
+        for j in 0..joints {
+            let v = vs[f * joints + j]
+            let b = (f * joints + j) * 3
+            out.data[b] = v.x
+            out.data[b + 1] = v.y
+            out.data[b + 2] = v.z
+        }
+    }
+    out
+}
+
+/// Linearly interpolates each column of `a` across invalid rows, clamping at endpoints
+/// (matches `direct._fill`).
+priv fn perf_direct_fill(a: Mat, valid: [bool]) -> Mat {
+    let n = a.rows
+    let cols = a.cols
+    let x = vec_zeros(n)
+    let xp: Vec<f64> = Vec.with_capacity(n)
+    for f in 0..n {
+        x[f] = f.to_f64()
+        if valid[f] { xp.push(f.to_f64()) }
+    }
+    let out = mat_zeros(n, cols)
+    for c in 0..cols {
+        let fp: Vec<f64> = Vec.with_capacity(xp.len())
+        for f in 0..n {
+            if valid[f] { fp.push(a.data[f * cols + c]) }
+        }
+        let col = perf_interp(x.view_of(), xp.view_of(), fp.view_of())
+        for f in 0..n { out.data[f * cols + c] = col[f] }
+    }
+    out
+}
+
+/// Validates a fixed-camera take, applies optional identity edits / rapid cleaning / background
+/// removal, fills missing observations, and estimates weak-perspective scale (`direct._targets`).
+priv fn perf_direct_targets(
+    take: PerfDirectTake,
+    edits: Option<Vec<PerfIdEdit>>,
+    background: Option<PerfBg>,
+    rapid: bool,
+) -> PerfDirectTargets fails { PerfError } {
+    let empty_root: Vec<f64> = []
+    let btake = PerfBehavTake {
+        version: take.version,
+        fps: take.fps,
+        frames: perf_landmarks_clone(take.frames),
+        root_m: move empty_root,
+    }
+    let (a_init, fps_u) = perf_behav_observations(btake)?
+    let a = move a_init
+    if take.has_root_m {
+        fail PerfError { detail: "direct fit expects a fixed-camera movie capture" }
+    }
+    let width = take.size[0]
+    let height = take.size[1]
+    if width == 0 || height == 0 {
+        fail PerfError { detail: "invalid capture dimensions" }
+    }
+    let n = a.frames
+    let fps = fps_u.to_f64()
+    let torso_ids: [u64; 4] = [11, 12, 23, 24]
+    let good: Vec<bool> = Vec.with_capacity(n)
+    let good_count: u64 = 0
+    let prev: i64 = -1
+    let max_gap: i64 = 0
+    for f in 0..n {
+        let min_v = perf_lm_get(a, f, torso_ids[0], 5)
+        for k in 1..4u64 {
+            min_v = std.f64.min(min_v, perf_lm_get(a, f, torso_ids[k], 5))
+        }
+        let ok = min_v > 0.35
+        good.push(ok)
+        if ok {
+            good_count += 1
+            let gap = f.to_i64() - prev
+            if gap > max_gap { max_gap = gap }
+            prev = f.to_i64()
+        }
+    }
+    let tail_gap = n.to_i64() - prev
+    if tail_gap > max_gap { max_gap = tail_gap }
+    let gap_limit = (fps_u / 2 + 1).to_i64()
+    if good_count.to_f64() / n.to_f64() < 0.65 || max_gap > gap_limit {
+        fail PerfError { detail: "lost torso for too long; trim to one visible performer" }
+    }
+
+    let identity = perf_id_review(a)?
+    let has_edits = false
+    if edits is .Some(swaps) {
+        has_edits = true
+        a = perf_id_apply_edits(a, swaps.view_of())?
+    }
+
+    let rec_swaps: Vec<PerfIdEdit> = []
+    let rec_rejected: Vec<u64> = []
+    let rec_legs: Vec<u64> = []
+    let rec_arms: Vec<u64> = []
+    if rapid {
+        let (cleaned, log) = perf_rapid_clean(a, fps, has_edits)?
+        a = move cleaned
+        rec_swaps = perf_direct_clone_edits(log.swaps.view_of())
+        rec_rejected = log.rejected_frames.clone()
+        rec_legs = log.merged_chains.legs.clone()
+        rec_arms = log.merged_chains.arms.clone()
+        for f in 0..n {
+            good[f] = good[f] && perf_lm_get(a, f, 23, 5) > 0.35
+        }
+    }
+
+    let width_f = width.to_f64()
+    let height_f = height.to_f64()
+    let valid_pixels: Vec<bool> = Vec.with_capacity(n * 33)
+    for f in 0..n {
+        for j in 0..33u64 {
+            let u = perf_lm_get(a, f, j, 0)
+            let v = perf_lm_get(a, f, j, 1)
+            valid_pixels.push(u >= 0.0 && u < width_f && v >= 0.0 && v < height_f)
+        }
+    }
+    if background is .Some(bg) {
+        a = perf_bg_remove(bg, a)?
+    }
+
+    let obs = vec_zeros(n * PERF_DIRECT_JOINTS * 6)
+    let confidence = mat_zeros(n, PERF_DIRECT_JOINTS)
+    for f in 0..n {
+        let fb = f * PERF_DIRECT_JOINTS * 6
+        for k in 0..PERF_DIRECT_LANDMARKS.len() {
+            let (j, lm) = PERF_DIRECT_LANDMARKS[k]
+            let jb = fb + j * 6
+            for c in 0..6u64 { obs[jb + c] = perf_lm_get(a, f, lm, c) }
+        }
+        for c in 0..6u64 {
+            let h = (obs[fb + 10 * 6 + c] + obs[fb + 14 * 6 + c]) * 0.5
+            let ch = (obs[fb + 4 * 6 + c] + obs[fb + 7 * 6 + c]) * 0.5
+            let hd = (perf_lm_get(a, f, 7, c) + perf_lm_get(a, f, 8, c)) * 0.5
+            obs[fb + c] = h
+            obs[fb + 2 * 6 + c] = ch
+            obs[fb + 3 * 6 + c] = hd
+            obs[fb + 1 * 6 + c] = (h + ch) * 0.5
+        }
+        for j in 0..PERF_DIRECT_JOINTS {
+            confidence.data[f * PERF_DIRECT_JOINTS + j] = obs[fb + j * 6 + 5]
+        }
+    }
+
+    let inferred = if rapid { mat_zeros(n, PERF_DIRECT_JOINTS) } else { mat_zeros(0, 0) }
+    let torso_px: f64 = 0.0
+    if rapid {
+        let tlens: Vec<f64> = Vec.with_capacity(n)
+        for f in 0..n {
+            if good[f] {
+                let fb = f * PERF_DIRECT_JOINTS * 6
+                let dx = obs[fb + 2 * 6] - obs[fb]
+                let dy = obs[fb + 2 * 6 + 1] - obs[fb + 1]
+                tlens.push(std.f64.hypot(dx, dy))
+            }
+        }
+        torso_px = perf_median(tlens.view_of())
+    }
+
+    let valid: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { valid.push(false) }
+    for j in 0..PERF_DIRECT_JOINTS {
+        let any_valid = false
+        let chan = mat_zeros(n, 5)
+        for f in 0..n {
+            let ok = good[f] && confidence.data[f * PERF_DIRECT_JOINTS + j] > 0.18
+            valid[f] = ok
+            if ok { any_valid = true }
+            let jb = (f * PERF_DIRECT_JOINTS + j) * 6
+            for c in 0..5u64 { chan.data[f * 5 + c] = obs[jb + c] }
+        }
+        if !any_valid {
+            fail PerfError { detail: "no visible ${PERF_RIG_NAMES[j]} observations" }
+        }
+        let filled = perf_direct_fill(chan, valid.view_of())
+        if rapid && perf_direct_is_landmark_joint(j) {
+            let (bridged, trust) = perf_rapid_bridge(filled, valid.view_of(), fps, torso_px)
+            filled = move bridged
+            for f in 0..n { inferred.data[f * PERF_DIRECT_JOINTS + j] = trust[f] }
+        }
+        for f in 0..n {
+            let jb = (f * PERF_DIRECT_JOINTS + j) * 6
+            for c in 0..5u64 { obs[jb + c] = filled.data[f * 5 + c] }
+        }
+    }
+
+    let recovery: Option<PerfDirectRapidReport> = if rapid {
+        let bridged_samples: u64 = 0
+        for i in 0..inferred.data.len() {
+            if inferred.data[i] != 0.0 { bridged_samples += 1 }
+        }
+        .Some(PerfDirectRapidReport {
+            swaps: move rec_swaps,
+            rejected_frames: move rec_rejected,
+            merged_chains: PerfRapidMerged { legs: move rec_legs, arms: move rec_arms },
+            bridged_samples,
+        })
+    } else {
+        .None
+    }
+
+    let xy = vec_zeros(n * PERF_DIRECT_JOINTS * 2)
+    let model: Vec<PerfVec3> = Vec.with_capacity(n * PERF_DIRECT_JOINTS)
+    let hip_x = vec_zeros(n)
+    for f in 0..n {
+        let fb = f * PERF_DIRECT_JOINTS * 6
+        let m0 = pv3(obs[fb + 2], obs[fb + 3], obs[fb + 4])
+        hip_x[f] = obs[fb]
+        for j in 0..PERF_DIRECT_JOINTS {
+            let jb = fb + j * 6
+            let xb = (f * PERF_DIRECT_JOINTS + j) * 2
+            xy[xb] = obs[jb]
+            xy[xb + 1] = -obs[jb + 1]
+            model.push(pv3(obs[jb + 2] - m0.x, obs[jb + 3] - m0.y, obs[jb + 4] - m0.z))
+        }
+    }
+
+    // The 2D projection of a bone is no longer than its 3D length. Estimate px/m from the upper
+    // envelope across well-observed trunk and limb pairs.
+    let bind = perf_bind_all()
+    let scale_bones: [u64; 5] = [0, 4, 6, 8, 11]
+    let scales: Vec<f64> = []
+    for sb in 0..5u64 {
+        let (i, j) = PERF_DIRECT_BONES[scale_bones[sb]]
+        let dists: Vec<f64> = []
+        for f in 0..n {
+            let ci = confidence.data[f * PERF_DIRECT_JOINTS + i]
+            let cj = confidence.data[f * PERF_DIRECT_JOINTS + j]
+            if std.f64.min(ci, cj) > 0.65 {
+                let bi = (f * PERF_DIRECT_JOINTS + i) * 2
+                let bj = (f * PERF_DIRECT_JOINTS + j) * 2
+                dists.push(std.f64.hypot(xy[bj] - xy[bi], xy[bj + 1] - xy[bi + 1]))
+            }
+        }
+        if dists.len() > 0 {
+            let blen = pv3_norm(pv3_sub(bind[j], bind[i]))
+            scales.push(perf_percentile(dists.view_of(), 90.0) / blen)
+        }
+    }
+    if scales.len() == 0 {
+        fail PerfError { detail: "cannot estimate camera scale from this subject" }
+    }
+    let scale = perf_median(scales.view_of())
+    if scale < 10.0 {
+        fail PerfError { detail: "cannot estimate camera scale from this subject" }
+    }
+
+    let origin: [f64; 2] = [perf_median(hip_x.view_of()), -height_f]
+    let target: Vec<PerfVec3> = Vec.with_capacity(n * PERF_DIRECT_JOINTS)
+    for f in 0..n {
+        for j in 0..PERF_DIRECT_JOINTS {
+            let idx = f * PERF_DIRECT_JOINTS + j
+            let xb = idx * 2
+            target.push(pv3(
+                (xy[xb] - origin[0]) / scale,
+                (xy[xb + 1] - origin[1]) / scale,
+                model[idx].z,
+            ))
+        }
+    }
+
+    PerfDirectTargets {
+        target: move target,
+        confidence: move confidence,
+        model: move model,
+        scale,
+        origin,
+        fps: fps_u,
+        identity: move identity,
+        landmarks: move a,
+        valid_pixels: move valid_pixels,
+        recovery: move recovery,
+        has_inference: rapid,
+        inference: move inferred,
+    }
+}
+
+/// Linear forward kinematics matrix (`18 x 15`, row-major) in units of the target's bind lengths
+/// (matches `direct._paths`). Column 0 is the pelvis root; columns `1..15` match `PERF_DIRECT_BONES`.
+priv fn perf_direct_paths() -> Vec<f64> {
+    let cols: u64 = PERF_DIRECT_N_BONES + 1
+    let path = vec_zeros(PERF_DIRECT_JOINTS * cols)
+    let bind = perf_bind_all()
+    let offsets = perf_offsets_all()
+    for j in 0..PERF_DIRECT_JOINTS { path[j * cols] = 1.0 }
+    path[1 * cols + 1] = offsets[1].y
+    path[2 * cols + 1] = bind[2].y - bind[0].y
+    for c in 0..cols { path[3 * cols + c] = path[2 * cols + c] }
+    path[3 * cols + 2] = offsets[3].y
+    for c in 0..cols {
+        path[4 * cols + c] = path[2 * cols + c]
+        path[7 * cols + c] = path[2 * cols + c]
+    }
+    path[4 * cols + 4] = bind[4].x
+    path[7 * cols + 4] = -bind[4].x
+    path[10 * cols + 3] = bind[10].x
+    path[14 * cols + 3] = bind[14].x
+    for bi in 4..PERF_DIRECT_N_BONES {
+        let (i, j) = PERF_DIRECT_BONES[bi]
+        let k = bi + 1
+        for c in 0..cols { path[j * cols + c] = path[i * cols + c] }
+        path[j * cols + k] = pv3_norm(offsets[j])
+    }
+    path
+}

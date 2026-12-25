@@ -1,0 +1,514 @@
+/// Sampled skeletal performance on the scene clock: world joint positions in metres (Y up,
+/// +Z forward, the contract's rig) at `1 / fps`, with the contact flags of every sample.
+/// A take is built once into `Performance`, which owns its storage; after that each query is a
+/// pure function of `t_ns` and allocates nothing, so a film draws from it inside `Scene.draw`.
+/// Contacts are floor-held flags that `contact_spans` turns into cue `Span`s.
+///
+/// A take arrives as interchange text (`load_performance`, `parse_performance` in
+/// `src/host/performance.blood`), and a film frames it with `Performer.fit` or
+/// `Performer.shot` (`src/stage/performer.blood`), which turn joints into stage points.
+namespace bloodshot
+
+/// How a sample in between two frames is filled: `Linear` keeps the captured samples exact and
+/// never leaves their hull, which is what feet and hands on contact want. `Smooth` runs a
+/// uniform Catmull-Rom through the samples for a display pass at a higher rate.
+@derive(Copy, Eq, Show)
+pub enum PerfCurve { Linear, Smooth }
+
+/// Where `t_ns` falls on the take: the sample at or before it, the next sample (clamped), and
+/// the fraction `u` between them in [0, 1].
+@derive(Copy, Eq, Show)
+pub struct PerfClock {
+    pub frame: u64 = 0
+    pub next: u64 = 0
+    pub u: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum PerformanceIssue { Empty, Joints, Frames, Flags, Position, Names }
+
+/// What a builder or loader refused, and where (`at` is a frame, joint or flag index).
+@derive(Copy, Eq, Show)
+pub struct PerformanceError { pub kind: PerformanceIssue, pub at: u64 = 0 }
+
+/// A frozen take: sample-major joint positions, one flag word per sample, optional joint names.
+pub struct Performance {
+    priv frames: Vec<f64>
+    priv flags: Vec<u32>
+    priv names: Vec<str>
+    priv joints: u64
+    priv fps: Fps
+    priv curve: PerfCurve
+}
+
+/// Frames `joints` joints at `fps` before `build` freezes the storage into `Performance`.
+pub struct PerformanceBuilder {
+    priv joints: u64
+    priv fps: Fps
+    priv curve: PerfCurve
+    priv frames: Vec<f64>
+    priv flags: Vec<u32>
+    priv names: Vec<str>
+}
+
+/// An empty take of `joints` joints at `fps`, linear between samples, without joint names.
+pub fn PerformanceBuilder.new(fps: Fps, joints: u64) -> PerformanceBuilder {
+    PerformanceBuilder {
+        joints, fps, curve: PerfCurve.Linear, frames: [], flags: [], names: [],
+    }
+}
+
+/// An empty take of the 22-joint carry rig at `fps`, with the rig's joint names.
+pub fn PerformanceBuilder.rig(fps: Fps) -> PerformanceBuilder {
+    let b = PerformanceBuilder.new(fps, PERF_RIG_JOINTS)
+    for i in 0..PERF_RIG_JOINTS { b.names.push(PERF_RIG_NAMES[i].clone()) }
+    b
+}
+
+/// Fills samples with `curve` instead of the default linear interpolation.
+priv fn PerformanceBuilder.set_curve(mut b: PerformanceBuilder, curve: PerfCurve) { b.curve = curve }
+
+/// The same take, filled between samples with `curve`: a display pass at a higher rate can ask for
+/// `Smooth` without reading the file again, and a contact shot can stay on `Linear`.
+priv fn Performance.with_curve(move p: Performance, curve: PerfCurve) -> Performance {
+    p.curve = curve
+    p
+}
+
+/// Appends one sample: the contact `flags` and `joints * 3` world metres, joint by joint.
+pub fn PerformanceBuilder.add(mut b: PerformanceBuilder, flags: u32, xyz: [f64]) fails { PerformanceError } {
+    let at = b.flags.len()
+    if b.joints == 0 || b.joints > PERF_MAX_JOINTS {
+        fail PerformanceError { kind: PerformanceIssue.Joints, at: b.joints }
+    }
+    if xyz.len != b.joints * 3 {
+        fail PerformanceError { kind: PerformanceIssue.Joints, at: xyz.len }
+    }
+    if at >= PERF_MAX_FRAMES { fail PerformanceError { kind: PerformanceIssue.Frames, at } }
+    if flags > PERF_CONTACT_BITS { fail PerformanceError { kind: PerformanceIssue.Flags, at } }
+    for i in 0..xyz.len {
+        if !(xyz[i].abs() <= PERF_MAX_METRES) {
+            fail PerformanceError { kind: PerformanceIssue.Position, at: i }
+        }
+    }
+    b.flags.push(flags)
+    for i in 0..xyz.len { b.frames.push(xyz[i]) }
+}
+
+/// Freezes the take, taking ownership of its samples. A take holds at least one sample.
+pub fn PerformanceBuilder.build(move b: PerformanceBuilder) -> Performance fails { PerformanceError } {
+    Performance.freeze(move b)?
+}
+
+priv fn Performance.freeze(move b: PerformanceBuilder) -> Performance fails { PerformanceError } {
+    if b.flags.len() == 0 { fail PerformanceError { kind: PerformanceIssue.Empty } }
+    if b.joints == 0 || b.joints > PERF_MAX_JOINTS {
+        fail PerformanceError { kind: PerformanceIssue.Joints, at: b.joints }
+    }
+    if b.names.len() != 0 && b.names.len() != b.joints {
+        fail PerformanceError { kind: PerformanceIssue.Names, at: b.names.len() }
+    }
+    if b.frames.len() != b.flags.len() * b.joints * 3 {
+        fail PerformanceError { kind: PerformanceIssue.Frames, at: b.flags.len() }
+    }
+    Performance { frames: b.frames, flags: b.flags, names: b.names, joints: b.joints, fps: b.fps, curve: b.curve }
+}
+
+/// Joints per sample.
+@budget(max_heap_allocs: 0)
+pub fn Performance.joints(p: Performance) -> u64 { p.joints }
+
+/// Samples in the take (`N` in the interchange header).
+@budget(max_heap_allocs: 0)
+pub fn Performance.sample_count(p: Performance) -> u64 {
+    if p.joints == 0 || p.joints > PERF_MAX_JOINTS { return 0 }
+    p.frames.len() / (p.joints * 3)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Performance.fps(p: Performance) -> Fps { p.fps }
+
+/// How samples are filled in between.
+@budget(max_heap_allocs: 0)
+pub fn Performance.curve(p: Performance) -> PerfCurve { p.curve }
+
+/// Time of sample `frame`, clamped to the take: the first nanosecond at or after `frame / fps`, so
+/// `i * 1e9 / fps` is never asked for as a time a caller cannot represent.
+@budget(max_heap_allocs: 0)
+pub fn Performance.frame_ns(p: Performance, frame: u64) -> u64 {
+    let n = p.sample_count()
+    let f = if n == 0 { 0 } else { std.num.min<u64>(frame, n - 1) }
+    let den = p.fps.to_u64()
+    (f * NS_PER_S + den - 1) / den
+}
+
+/// Last sample time: `(N - 1) / fps` in nanoseconds, rounded up to the first representable one.
+@budget(max_heap_allocs: 0)
+pub fn Performance.duration_ns(p: Performance) -> u64 {
+    let n = p.sample_count()
+    if n <= 1 { 0 } else { p.frame_ns(n - 1) }
+}
+
+/// Take length in seconds.
+@budget(max_heap_allocs: 0)
+pub fn Performance.duration_s(p: Performance) -> f64 { p.duration_ns().to_f64() / 1.0e9 }
+
+/// Name of joint `joint`, if this take carries names.
+pub fn Performance.name(p: Performance, joint: u64) -> Option<str> {
+    if joint >= p.names.len() { return .None }
+    .Some(p.names[joint].clone())
+}
+
+/// Sample index of the named joint, if this take carries names.
+pub fn Performance.index_of(p: Performance, name: str) -> Option<u64> {
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Folds `t_ns` into the take, for a looping film.
+@budget(max_heap_allocs: 0)
+pub fn Performance.loop_at(p: Performance, t_ns: u64) -> u64 {
+    let dur = p.duration_ns()
+    if dur == 0 { 0 } else { t_ns % dur }
+}
+
+/// Where `t_ns` falls on the take, clamped to the ends (`u` divides the gap to the next sample).
+@budget(max_heap_allocs: 0)
+pub fn Performance.clock_at(p: Performance, t_ns: u64) -> PerfClock {
+    let n = p.sample_count()
+    if n <= 1 { return PerfClock {} }
+    let t = std.num.min<u64>(t_ns, p.duration_ns())
+    let den = p.fps.to_u64()
+    let scaled = t * den
+    let frame = scaled / NS_PER_S
+    let rem = scaled % NS_PER_S
+    // A sample sits at the first ns at or after `i / fps`, so a query within one tick of it lands
+    // on the sample itself: the fraction is exactly zero there, never a hair before.
+    if rem > NS_PER_S - den && frame + 1 < n {
+        return PerfClock { frame: frame + 1, next: std.num.min<u64>(frame + 2, n - 1), u: 0.0 }
+    }
+    let u = if rem < den { 0.0 } else { rem.to_f64() / 1.0e9 }
+    PerfClock { frame, next: std.num.min<u64>(frame + 1, n - 1), u }
+}
+
+/// World position of joint `joint` in sample `frame`, clamped to the take.
+@budget(max_heap_allocs: 0)
+pub fn Performance.joint_at_frame(p: Performance, joint: u64, frame: u64) -> space3d.Vec3 {
+    let n = p.sample_count()
+    if n == 0 || joint >= p.joints { return space3d.Vec3 {} }
+    let f = std.num.min<u64>(frame, n - 1)
+    let at = (f * p.joints + joint) * 3
+    space3d.Vec3.new(p.frames[at], p.frames[at + 1], p.frames[at + 2])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn perf_lerp(a: space3d.Vec3, b: space3d.Vec3, u: f64) -> space3d.Vec3 {
+    space3d.Vec3.new(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u, a.z + (b.z - a.z) * u)
+}
+
+/// Uniform Catmull-Rom through `b` (u = 0) and `c` (u = 1), with `a` and `d` as the neighbours.
+@budget(max_heap_allocs: 0)
+priv fn perf_spline(a: space3d.Vec3, b: space3d.Vec3, c: space3d.Vec3, d: space3d.Vec3, u: f64) -> space3d.Vec3 {
+    let u2 = u * u
+    let u3 = u2 * u
+    let k0 = 0.0 - u3 + 2.0 * u2 - u
+    let k1 = 3.0 * u3 - 5.0 * u2 + 2.0
+    let k2 = 0.0 - 3.0 * u3 + 4.0 * u2 + u
+    let k3 = u3 - u2
+    space3d.Vec3.new(
+        (a.x * k0 + b.x * k1 + c.x * k2 + d.x * k3) * 0.5,
+        (a.y * k0 + b.y * k1 + c.y * k2 + d.y * k3) * 0.5,
+        (a.z * k0 + b.z * k1 + c.z * k2 + d.z * k3) * 0.5,
+    )
+}
+
+/// d/du of `perf_spline`.
+@budget(max_heap_allocs: 0)
+priv fn perf_spline_slope(a: space3d.Vec3, b: space3d.Vec3, c: space3d.Vec3, d: space3d.Vec3, u: f64) -> space3d.Vec3 {
+    let u2 = u * u
+    let k0 = 0.0 - 3.0 * u2 + 4.0 * u - 1.0
+    let k1 = 9.0 * u2 - 10.0 * u
+    let k2 = 0.0 - 9.0 * u2 + 8.0 * u + 1.0
+    let k3 = 3.0 * u2 - 2.0 * u
+    space3d.Vec3.new(
+        (a.x * k0 + b.x * k1 + c.x * k2 + d.x * k3) * 0.5,
+        (a.y * k0 + b.y * k1 + c.y * k2 + d.y * k3) * 0.5,
+        (a.z * k0 + b.z * k1 + c.z * k2 + d.z * k3) * 0.5,
+    )
+}
+
+/// The four samples around `c`. Past either end the missing neighbour is mirrored across the
+/// endpoint (`2 b - c`), which pins the first and last sample without bowing a straight take.
+@budget(max_heap_allocs: 0)
+priv fn perf_spline_span(p: Performance, c: PerfClock, joint: u64) -> (space3d.Vec3, space3d.Vec3, space3d.Vec3, space3d.Vec3) {
+    let n = p.sample_count()
+    let s1 = p.joint_at_frame(joint, c.frame)
+    let s2 = p.joint_at_frame(joint, c.next)
+    let s0 = if c.frame > 0 {
+        p.joint_at_frame(joint, c.frame - 1)
+    } else {
+        space3d.Vec3.new(2.0 * s1.x - s2.x, 2.0 * s1.y - s2.y, 2.0 * s1.z - s2.z)
+    }
+    let s3 = if c.frame + 2 < n {
+        p.joint_at_frame(joint, c.frame + 2)
+    } else {
+        space3d.Vec3.new(2.0 * s2.x - s1.x, 2.0 * s2.y - s1.y, 2.0 * s2.z - s1.z)
+    }
+    (s0, s1, s2, s3)
+}
+
+/// World position of joint `joint` at `t_ns`. Exact on a sample time; in between, linear or the
+/// take's spline. Clamped to the take, allocation-free.
+@budget(max_heap_allocs: 0)
+pub fn Performance.joint_at(p: Performance, joint: u64, t_ns: u64) -> space3d.Vec3 {
+    let c = p.clock_at(t_ns)
+    if c.u == 0.0 || c.next == c.frame { return p.joint_at_frame(joint, c.frame) }
+    let a = p.joint_at_frame(joint, c.frame)
+    let b = p.joint_at_frame(joint, c.next)
+    if p.curve is PerfCurve.Linear { return perf_lerp(a, b, c.u) }
+    let (s0, s1, s2, s3) = perf_spline_span(p, c, joint)
+    perf_spline(s0, s1, s2, s3, c.u)
+}
+
+/// World velocity of joint `joint` at `t_ns`, in metres per second.
+/// Returns the right-hand derivative of `joint_at` (matching `CompiledTimeline.pose` and
+/// `ScalarTrack.pose`): forward slope from `t_ns == 0` through interior samples, and zero for an
+/// out-of-range joint, a single-sample take, or once `clock_at` reaches the last sample (rest).
+@budget(max_heap_allocs: 0)
+pub fn Performance.joint_velocity(p: Performance, joint: u64, t_ns: u64) -> space3d.Vec3 {
+    if joint >= p.joints { return space3d.Vec3 {} }
+    let c = p.clock_at(t_ns)
+    let hz = p.fps.to_f64()
+    if c.next == c.frame { return space3d.Vec3 {} }
+    let a = p.joint_at_frame(joint, c.frame)
+    let b = p.joint_at_frame(joint, c.next)
+    if p.curve is PerfCurve.Linear {
+        return space3d.Vec3.new((b.x - a.x) * hz, (b.y - a.y) * hz, (b.z - a.z) * hz)
+    }
+    let (s0, s1, s2, s3) = perf_spline_span(p, c, joint)
+    let v = perf_spline_slope(s0, s1, s2, s3, c.u)
+    space3d.Vec3.new(v.x * hz, v.y * hz, v.z * hz)
+}
+
+/// Contact flag word of sample `frame`, clamped to the take (0 on an empty take).
+@budget(max_heap_allocs: 0)
+pub fn Performance.flags_at_frame(p: Performance, frame: u64) -> u32 {
+    if p.flags.len() == 0 { return 0 }
+    p.flags[std.num.min<u64>(frame, p.flags.len() - 1)]
+}
+
+/// Contact flags holding at `t_ns`: the sample at or before it, so a plant holds through its gap.
+@budget(max_heap_allocs: 0)
+pub fn Performance.flags_at(p: Performance, t_ns: u64) -> u32 {
+    p.flags_at_frame(p.clock_at(t_ns).frame)
+}
+
+/// The contacts holding at `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Performance.contacts_at(p: Performance, t_ns: u64) -> PerfContacts {
+    PerfContacts.from_flags(p.flags_at(t_ns))
+}
+
+/// Whether `which` holds at `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Performance.contact_hold(p: Performance, which: PerfContact, t_ns: u64) -> bool {
+    (p.flags_at(t_ns) & perf_contact_bit(which)) != 0
+}
+
+/// Every run of samples where `which` holds, as a half-open `[start, end)` time span: the start
+/// of the first holding sample to the start of the first one that lets go (the take's end if it
+/// never does). Authoring-time only; not for a draw path.
+pub fn Performance.contact_spans(p: Performance, which: PerfContact) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let bit = perf_contact_bit(which)
+    let start: u64 = 0
+    let open = false
+    for i in 0..p.sample_count() {
+        let on = (p.flags_at_frame(i) & bit) != 0
+        if on && !open {
+            start = i
+            open = true
+        } else if !on && open {
+            spans.push(Span.new(p.frame_ns(start), p.frame_ns(i)))
+            open = false
+        }
+    }
+    if open { spans.push(Span.new(p.frame_ns(start), p.duration_ns())) }
+    spans
+}
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "performance: a linear take samples its own frames exactly, interpolates, and clamps" {
+    let b = PerformanceBuilder.new(Fps(30u32), 2u64)
+    for i in 0..4 {
+        let t = i.to_f64()
+        let xyz: [f64; 6] = [0.0, 1.0, 0.1 * t, 0.5, -0.25, 0.25 * t]
+        b.add(0u32, xyz)?
+    }
+    let p = b.build()?
+    assert p.joints() == 2 && p.sample_count() == 4 && p.fps() == Fps(30u32)
+    assert p.curve() is PerfCurve.Linear
+    assert p.duration_ns() == frame_to_ns(3, Fps(30u32)) && p.duration_ns() == 100_000_000
+    assert (p.duration_s() - 0.1).abs() < 1.0e-12
+    // Every sample time is exact: no rounding, no spline drift, and the fraction is zero there.
+    for i in 0..4 {
+        let c = p.clock_at(p.frame_ns(i))
+        assert c.frame == i && c.u == 0.0
+        let j = p.joint_at(0u64, p.frame_ns(i))
+        assert j.x == 0.0 && j.y == 1.0 && (j.z - 0.1 * i.to_f64()).abs() < 1.0e-15
+    }
+    let c = p.clock_at(ms(50))
+    assert c.frame == 1 && c.next == 2 && (c.u - 0.5).abs() < 1.0e-12
+    let mid = p.joint_at(1u64, ms(50))
+    assert (mid.y + 0.25).abs() < 1.0e-15 && (mid.z - 0.375).abs() < 1.0e-15
+    // A body must not escape the take.
+    assert p.clock_at(sec(10.0)).frame == 3 && (p.joint_at(0u64, sec(10.0)).z - 0.3).abs() < 1.0e-12
+    assert p.loop_at(sec(10.0)) == 0u64 && p.loop_at(ms(250)) == 50_000_000u64
+    // 0.1 m every 1/30 s, and a rest at the last sample.
+    let v = p.joint_velocity(0u64, ms(50))
+    assert (v.z - 3.0).abs() < 1.0e-12 && v.x == 0.0 && v.y == 0.0
+    assert p.joint_velocity(0u64, p.frame_ns(3)).z == 0.0
+    assert p.joint_at(9u64, ms(50)).x == 0.0 && p.joint_at_frame(9u64, 2).x == 0.0
+    // Smoothing a finished take keeps its samples and only changes what lies between them.
+    let smooth = p.with_curve(PerfCurve.Smooth)
+    assert smooth.curve() is PerfCurve.Smooth && smooth.sample_count() == 4
+    assert smooth.joint_at(0u64, smooth.frame_ns(2)).z == 0.2
+}
+
+test "performance: the smooth curve pins samples, is C1 across them, and reports its slope" {
+    let b = PerformanceBuilder.new(Fps(30u32), 2u64)
+    // Root walks a straight line; the box rides a cubic, which a spline has to round.
+    for i in 0..6 {
+        let t = i.to_f64()
+        let xyz: [f64; 6] = [0.5 * t, 0.9, 0.0, t * t * t, 1.0, 0.0]
+        b.add(0u32, xyz)?
+    }
+    b.set_curve(PerfCurve.Smooth)
+    let p = b.build()?
+    assert p.curve() is PerfCurve.Smooth
+    for i in 0..6 {
+        assert p.joint_at(0u64, p.frame_ns(i)).x == 0.5 * i.to_f64()
+        assert p.joint_at(1u64, p.frame_ns(i)).x == i.to_f64() * i.to_f64() * i.to_f64()
+    }
+    // A straight line survives the spline exactly, so a steady walk keeps its velocity.
+    let between: [u64; 6] = [1_000_000, 9_000_000, 17_000_000, 25_000_000, 26_000_000, 40_000_000]
+    for t in between {
+        let frames = t.to_f64() * 30.0 * 1.0e-9
+        assert (p.joint_at(0u64, t).x - 0.5 * frames).abs() < 1.0e-12
+    }
+    // The cubic is rounded away from its linear chord in between samples.
+    let mid = p.joint_at(1u64, ms(50))
+    let chord = (1.0 + 8.0) * 0.5
+    assert (mid.x - chord).abs() > 1.0e-4
+    // C1: the slope either side of a sample agrees to the width of the probe, where a linear
+    // take steps by the whole difference between two sample slopes.
+    let at = p.frame_ns(3)
+    let before = p.joint_velocity(1u64, at - 100)
+    let after = p.joint_velocity(1u64, at + 100)
+    assert (before.x - after.x).abs() < 0.01
+    let flat = PerformanceBuilder.new(Fps(30u32), 2u64)
+    for i in 0..6 {
+        let t = i.to_f64()
+        let xyz: [f64; 6] = [0.5 * t, 0.9, 0.0, t * t * t, 1.0, 0.0]
+        flat.add(0u32, xyz)?
+    }
+    let q = flat.build()?
+    let stepped = q.joint_velocity(1u64, at + 100).x - q.joint_velocity(1u64, at - 100).x
+    assert stepped.abs() > 500.0
+    // The analytic slope matches a central difference of the position.
+    let t = ms(70)
+    let h = 50_000u64
+    let a = p.joint_at(1u64, t - h)
+    let z = p.joint_at(1u64, t + h)
+    assert (p.joint_velocity(1u64, t).x - (z.x - a.x) / (2.0 * h.to_f64() * 1.0e-9)).abs() < 1.0e-2
+}
+
+test "performance: the builder refuses a ragged sample, unknown flags, a non-finite joint or an empty take" {
+    let b = PerformanceBuilder.new(Fps(30u32), 2u64)
+    let short: [f64; 3] = [0.0, 0.0, 0.0]
+    let wide: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ragged = try { b.add(0u32, short)?; false } catch {
+        PerformanceError { kind, .. } => kind is PerformanceIssue.Joints
+    }
+    assert ragged
+    let flagged = try { b.add(8u32, wide)?; false } catch {
+        PerformanceError { kind, .. } => kind is PerformanceIssue.Flags
+    }
+    assert flagged
+    let broken: [f64; 6] = [0.0, 0.0, 0.0, 0.0, std.f64.NAN, 0.0]
+    assert (try b.add(0u32, broken)).is_err()
+    assert (try b.add(0u32, wide)).is_ok()
+    let p = b.build()?
+    assert p.sample_count() == 1
+    let empty = PerformanceBuilder.new(Fps(30u32), 2u64)
+    assert (try empty.build()).is_err()
+    let no_joints = PerformanceBuilder.new(Fps(30u32), 0u64)
+    assert (try no_joints.add(0u32, short)).is_err()
+    assert (try no_joints.build()).is_err()
+    let too_many = PerformanceBuilder.new(Fps(30u32), PERF_MAX_JOINTS + 1)
+    assert (try too_many.build()).is_err()
+}
+
+test "performance: sampling a 90-sample rig take at 60 fps allocates nothing" {
+    let b = PerformanceBuilder.rig(Fps(30u32))
+    let zeros = std.buf.filled<f64>(66, 0.0)
+    for i in 0..90 {
+        zeros[0] = i.to_f64() * 0.01
+        b.add(if i % 4 == 0 { 1u32 } else { 0u32 }, zeros.view_of())?
+    }
+    let p = b.build()?
+    let total: f64 = 0.0
+    let before = std.perf.heap_allocs()
+    for f in 0..120 {
+        let t = f * 16_666_666u64
+        for j in 0..22 {
+            let q = p.joint_at(j, t)
+            total += q.x + q.y + q.z
+            total += p.joint_velocity(j, t).y
+        }
+        total += p.flags_at(t).to_f64()
+        total += if p.contact_hold(PerfContact.Left, t) { 1.0 } else { 0.0 }
+    }
+    assert std.perf.heap_allocs() == before
+    assert total > 0.0 && p.contact_spans(PerfContact.Left).len() == 23
+}
+
+priv fn perf_vec_zero(v: space3d.Vec3) -> bool { v.x == 0.0 && v.y == 0.0 && v.z == 0.0 }
+
+test "performance: joint_velocity matches right-hand derivative at start, end, 1-sample and 2-sample takes" {
+    // Single-sample take is always at rest.
+    let b1 = PerformanceBuilder.new(Fps(30u32), 1u64)
+    b1.add(0u32, [1.0, 2.0, 3.0])?
+    let p1 = b1.build()?
+    assert perf_vec_zero(p1.joint_velocity(0, 0)) && perf_vec_zero(p1.joint_velocity(0, std.u64.MAX))
+    // Two-sample take (Linear and Smooth): constant velocity before end, zero at/past end.
+    let b2 = PerformanceBuilder.new(Fps(30u32), 1u64)
+    b2.add(0u32, [0.0, 0.0, 0.0])?
+    b2.add(0u32, [1.0, -0.5, 0.25])?
+    let p2_lin = b2.build()?
+    let v0 = p2_lin.joint_velocity(0, 0)
+    assert (v0.x - 30.0).abs() < 1.0e-12 && (v0.y + 15.0).abs() < 1.0e-12 && (v0.z - 7.5).abs() < 1.0e-12
+    assert perf_vec_zero(p2_lin.joint_velocity(0, p2_lin.duration_ns()))
+    assert perf_vec_zero(p2_lin.joint_velocity(0, std.u64.MAX))
+    assert perf_vec_zero(p2_lin.joint_velocity(1, 0))
+    let p2_sm = p2_lin.with_curve(PerfCurve.Smooth)
+    let vs0 = p2_sm.joint_velocity(0, 0)
+    let vsm = p2_sm.joint_velocity(0, ms(16))
+    assert (vs0.x - 30.0).abs() < 1.0e-12 && (vsm.x - 30.0).abs() < 1.0e-12
+    assert perf_vec_zero(p2_sm.joint_velocity(0, p2_sm.duration_ns()))
+    // Non-dividing 30 fps 3-sample smooth take: matches right-hand limit at t=0 and approaches last slope before snapping to rest.
+    let b3 = PerformanceBuilder.new(Fps(30u32), 1u64)
+    b3.add(0u32, [0.0, 0.0, 0.0])?
+    b3.add(0u32, [1.0, 0.0, 0.0])?
+    b3.add(0u32, [4.0, 0.0, 0.0])?
+    b3.set_curve(PerfCurve.Smooth)
+    let p3 = b3.build()?
+    assert (p3.joint_velocity(0, 0).x - 30.0).abs() < 1.0e-12
+    assert (p3.joint_velocity(0, p3.duration_ns() - 100).x - 90.0).abs() < 0.01
+    // At dur - 1 (within 1 ns of 2/30 s), clock_at snaps to sample 2 so velocity rests with joint_at.
+    assert perf_vec_zero(p3.joint_velocity(0, p3.duration_ns() - 1))
+    assert perf_vec_zero(p3.joint_velocity(0, p3.duration_ns()))
+    assert perf_vec_zero(p3.joint_velocity(0, p3.duration_ns() + ms(50)))
+}

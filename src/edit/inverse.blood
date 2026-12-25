@@ -1,0 +1,204 @@
+/// Reversible timeline edits. Each inverse splices back just the lost clips on a track and
+/// shifts its surviving tail as a unit. An insert at a cut needs no stored clip data; undo
+/// through a razor restores the *one* original clip rather than leaving a new seam behind.
+namespace bloodshot.edit
+
+priv struct Restore {
+    first: u64
+    tail: u64
+    shift: i64
+    lost: Vec<Clip>
+}
+
+pub struct Inverse {
+    priv revision: u64
+    priv changes: Vec<Restore>
+}
+
+/// The inverse of before -> after, for use with after.undo(...). Compute only when keeping
+/// undo history; ordinary edits neither copy snapshots nor retain earlier sequences.
+pub fn Inverse.between(before: Sequence, after: Sequence) -> Inverse fails { Error } {
+    if before.base != after.base || before.lengths != after.lengths || before.lanes.len() != after.lanes.len() {
+        fail Error { kind: Issue.Revision }
+    }
+    let changes: Vec<Restore> = Vec.with_capacity(before.lanes.len())
+    for ti in 0..before.lanes.len() {
+        if before.lanes[ti].kind != after.lanes[ti].kind { fail Error { kind: Issue.Revision } }
+        let old = before.lanes[ti].clips.view_of()
+        let new = after.lanes[ti].clips.view_of()
+        let first: u64 = 0
+        while first < old.len && first < new.len && old[first] == new[first] { first += 1 }
+        let end = old.len
+        let tail = new.len
+        let shift: i64 = 0
+        while end > first && tail > first {
+            let a = old[end - 1]
+            let b = new[tail - 1]
+            let delta = a.at - b.at
+            if tail != new.len && delta != shift { break }
+            if a != (Clip { at: a.at, ..b }) { break }
+            shift = delta
+            end -= 1
+            tail -= 1
+        }
+        let lost = before.lanes[ti].clips.slice(first, end)
+        changes.push(Restore { first, tail, shift, lost })
+    }
+    Inverse { revision: after.hash(), changes }
+}
+
+/// Reject a stale inverse instead of applying its clip indices to a different revision.
+pub fn Sequence.undo(s: Sequence, inverse: Inverse) -> Sequence fails { Error } {
+    if s.lanes.len() != inverse.changes.len() || s.hash() != inverse.revision {
+        fail Error { kind: Issue.Revision }
+    }
+    let tracks: Vec<Track> = Vec.with_capacity(s.lanes.len())
+    for ti in 0..s.lanes.len() {
+        let current = s.lanes[ti].clips.view_of()
+        let change = inverse.changes[ti]
+        if change.tail > current.len || change.first > change.tail { fail Error { kind: Issue.Revision } }
+        let count = current.len - change.tail + change.first + change.lost.len()
+        let clips: Vec<Clip> = Vec.with_capacity(count)
+        for i in 0..change.first { clips.push(current[i]) }
+        for c in change.lost { clips.push(c) }
+        for i in change.tail..current.len {
+            let c = current[i]
+            let at = c.at.checked_add(change.shift) catch { std.Overflow {} => fail Error { kind: Issue.Overflow } }
+            clips.push(Clip { at, ..c })
+        }
+        tracks.push(Track { kind: s.lanes[ti].kind, clips })
+    }
+    Sequence.new(s.base, s.lengths.clone(), move tracks)?
+}
+
+test "edit: compact inverse unshifts a ripple, rejoins the razor and rejects stale revisions" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 0, source_out: 20 }
+    let s = Sequence.new(Timebase { num: 24 }, [20], [
+        Track { kind: TrackKind.Video, clips: [c, Clip { at: 20, ..c }] }
+    ])?
+    let cut = s.insert(v, Clip { at: 7, ..c })?
+    let inverse = Inverse.between(s, cut)?
+    assert inverse.changes[0].lost.len() == 1 && inverse.changes[0].shift == -20
+    assert cut.undo(inverse)? == s
+    let wrong = try { let _ = s.undo(inverse)?; false } catch { Error { kind } => kind == Issue.Revision }
+    assert wrong
+}
+
+// Reproducible edit histories. Count actual changes, not attempts: gaps, missing handles
+// and occupied destinations can legitimately reject a draw. Replay every inverse both
+// immediately and in a single LIFO pass all the way back to the empty project.
+
+priv fn draw_edit(s: Sequence, mut rng: std.rand.Rng, op: u64, ti: u64) -> Sequence fails { Error } {
+    let track = bloodshot.TrackId { raw: ti.to_u32() }
+    let clips = s.lanes[ti].clips.view_of()
+    let end = if clips.len == 0 { 0i64 } else {
+        let last = clips[clips.len - 1]
+        last.at + last.duration()?
+    }
+    let at = rng.below(end.to_u64() + 9).to_i64()
+    if op < 2 {
+        let rates = [Speed {}, Speed { num: 2 }, Speed { num: -1 }, Speed { num: -3, den: 2 }, Speed { den: 2 }]
+        let speed = rates[rng.below(5)]
+        let first = 100 * speed.den.to_i64()
+        let steps = 1 + rng.below(16).to_i64()
+        let link: Option<bloodshot.TrackId> = if rng.below(3) == 0 {
+            .Some(bloodshot.TrackId { raw: (ti ^ 1).to_u32() })
+        } else { .None }
+        let c = Clip {
+            source: SourceId { raw: rng.below(3).to_u32() }
+            at, speed, link
+            source_in: first
+            source_out: first + steps * speed.num.to_i64().abs()
+            enabled: rng.below(5) != 0
+        }
+        if op == 0 { return s.insert(track, c)? }
+        return s.overwrite(track, c)?
+    }
+    let ci = rng.below(clips.len)
+    let id = bloodshot.ClipId { raw: ci.to_u32() }
+    let c = clips[ci]
+    let frames = c.duration()?
+    let inside = c.at + rng.below(frames.to_u64()).to_i64()
+    let last = inside + 1 + rng.below(24).to_i64()
+    let delta = (1 + rng.below(3).to_i64()) * (if rng.below(2) == 0 { 1i64 } else { -1i64 })
+    match op {
+        2 => s.lift(track, inside, last)?
+        3 => s.ripple_delete(track, inside, last)?
+        4 => s.split(track, inside)?
+        5 => s.trim_in(track, id, delta, Trim.Ripple)?
+        6 => s.trim_out(track, id, delta, Trim.Ripple)?
+        7 => s.trim_in(track, id, delta, Trim.Roll)?
+        8 => s.trim_out(track, id, delta, Trim.Roll)?
+        9 => s.slip(track, id, delta)?
+        10 => s.slide(track, id, delta)?
+        11 => s.move_clip(track, id, track, at)?
+        12 => s.move_clip(track, id, bloodshot.TrackId { raw: (ti ^ 2).to_u32() }, at)?
+        _ => s.close_gap(track, c.at - 1)?
+    }
+}
+
+/// A linear reference independent of the binary search; sample reverse by counting from
+/// the other end, forward by counting from the start.
+priv fn check_sample(s: Sequence, t: i64) fails { Error } {
+    let hits: [Option<Resolved>; 4] = [.None; 4]
+    s.resolve(t, mut hits)?
+    for ti in 0..4 {
+        let expected: Option<Resolved> = .None
+        for ci in 0..s.lanes[ti].clips.len() {
+            let c = s.lanes[ti].clips[ci]
+            let frames = c.duration()?
+            if c.enabled && c.at <= t && t < c.at + frames {
+                let offset = if c.speed.num > 0 { t - c.at } else { frames - 1 - (t - c.at) }
+                expected = .Some(Resolved {
+                    clip: bloodshot.ClipId { raw: ci.to_u32() }
+                    source: c.source
+                    ticks: c.source_in + offset * c.speed.num.to_i64().abs()
+                    scale: c.speed.den
+                })
+            }
+        }
+        assert hits[ti] == expected
+    }
+}
+
+test "edit: 8192 seeded edits across four NTSC rates, every inverse and the full undo stack" {
+    let counts: [u64; 14] = [0; 14]
+    for n in [24000u32, 30000u32, 60000u32, 120000u32] {
+        let rng = std.rand.seeded(0xED17_5EED + n.to_u64())
+        let initial = Sequence.new(Timebase { num: n, den: 1001 }, [512, 512, 512], [
+            Track { kind: TrackKind.Video, clips: [] }, Track { kind: TrackKind.Audio, clips: [] },
+            Track { kind: TrackKind.Video, clips: [] }, Track { kind: TrackKind.Audio, clips: [] }
+        ])?
+        let s = initial.clone()
+        let history: Vec<Inverse> = []
+        for attempt in 0..12000 {
+            if history.len() == 2048 { break }
+            let ti = rng.below(4)
+            let op = if s.lanes[ti].clips.len() == 0 { rng.below(2) } else { rng.below(14) }
+            let next = draw_edit(s, mut rng, op, ti) catch {
+                Error { kind } => {
+                    assert kind == Issue.NoCut || kind == Issue.NoGap || kind == Issue.Empty
+                        || kind == Issue.Source || kind == Issue.BeforeStart || kind == Issue.Overlap
+                    s.validate()?
+                    continue
+                }
+            }
+            next.validate()?
+            if next == s { continue }
+            check_sample(next, rng.below(512).to_i64())?
+            let undo = Inverse.between(s, next)?
+            assert next.undo(undo)? == s
+            history.push(move undo)
+            counts[op] += 1
+            s = move next
+        }
+        assert history.len() == 2048
+        while history.len() > 0 {
+            let undo = history.pop()?
+            s = s.undo(undo)?
+        }
+        assert s == initial
+    }
+    for count in counts { assert count > 10 }
+}

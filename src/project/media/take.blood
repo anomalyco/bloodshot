@@ -1,0 +1,617 @@
+/// Open baku.take/1 shooting manifests as portable, editable bloodshot projects.
+///
+/// Validates take manifests: strict manifest schema,
+/// relative-path containment, optional SHA-256 verification, camera frames, audio stems,
+/// and normalized source-picture events.
+namespace bloodshot
+
+priv const PROJ_TK_MAX_TAKE_BYTES: u64 = 8 << 20
+priv const PROJ_TK_MAX_MANIFEST_BYTES: u64 = 1 << 20
+priv const PROJ_TK_MAX_CAMERA_BYTES: u64 = 16 << 20
+priv const PROJ_TK_MAX_FRAMES: i64 = 100_000
+priv const PROJ_TK_MAX_EVENTS: i64 = 10_000
+priv const PROJ_TK_MAX_STEMS: u64 = 64
+priv const PROJ_TK_FRAME_LIMIT: i64 = 1_000_000_000
+priv const PROJ_TK_SAMPLE_RATE: i64 = 48_000
+
+pub struct ProjTkPass {
+    pub id: str
+    pub role: Option<str>
+    pub variant: Option<str>
+    pub form: str
+    pub count: Option<i64>
+    pub first_index: Option<i64>
+    pub pattern: Option<str>
+    pub paths: Vec<str>
+    pub layer: Option<str>
+    pub manifest: Option<str>
+    pub manifest_span: Option<(i64, i64)>
+    pub sha256: Option<str>
+    pub clock: Option<str>
+}
+
+pub struct ProjTkCamera {
+    pub path: str
+    pub rel: str
+    pub sha256: PJson
+    pub schema: PJson
+    pub convention: PJson
+    pub frames: i64
+}
+
+pub struct ProjTkStem {
+    pub id: str
+    pub role: PJson
+    pub path: str
+    pub sha256: Option<str>
+    pub channels: i64
+    pub codec: PJson
+    pub samples: Option<i64>
+    pub start_offset_samples: i64
+}
+
+pub struct ProjTkTake {
+    pub path: str
+    pub dir: str
+    pub size_w: i64
+    pub size_h: i64
+    pub rate: str
+    pub rate_r: Rational
+    pub avail_first: i64
+    pub avail_last: i64
+    pub count: i64
+    pub frame_origin: i64
+    pub passes: Vec<ProjTkPass>
+    pub camera: Vec<ProjTkCamera>
+    pub audio: Vec<ProjTkStem>
+    pub events: Vec<PJson>
+}
+
+priv fn proj_tk_io_msg(kind: std.sys.IoKind, path: str) -> str {
+    proj_io_errno_message(kind, path, "cannot read file: $path")
+}
+
+priv fn proj_tk_read_json(path: str, field: str, label: str) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_problem("invalid_take", field,
+            "cannot read $label: ${proj_tk_io_msg(kind, path)}")
+        std.Malformed { .. } => fail proj_problem("invalid_take", field, "cannot read $label: invalid UTF-8")
+    }
+    try { proj_parse_json(text)? } catch {
+        ProjError { code: pc, message, .. } => {
+            if pc == "not_implemented" { fail proj_delegate(message) }
+            fail proj_problem("invalid_take", field, "cannot read $label: $message")
+        }
+    }
+}
+
+priv fn proj_tk_declared(value: PJson, field: str) -> str fails { ProjError } {
+    let s = pjson_as_str(value) ?? ""
+    let ok = pjson_is_str(value) && s.len() == 64
+    if ok {
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+                ok = false
+                break
+            }
+        }
+    }
+    proj_require(ok, field, "expected a 64-digit SHA-256 hex digest")?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'F' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn proj_tk_verify_file(path: str, expected: str, field: str)
+    needs { std.sys.Fs } fails { ProjError } {
+    let actual = proj_fingerprint_file(path)?
+    if actual != expected {
+        let name = std.path.file_name(path) ?? path.clone()
+        let p1 = proj_problem("hash_mismatch", field, "SHA-256 mismatch for $name")
+        let p2 = proj_problem_with(p1, "expected", PJson.Str(expected.clone()))
+        let p3 = proj_problem_with(p2, "actual", PJson.Str(actual.clone()))
+        fail p3
+    }
+}
+
+priv fn proj_tk_verify_any(paths: [str], expected: str, field: str)
+    needs { std.sys.Fs } fails { ProjError } {
+    let actuals: Vec<str> = []
+    let names: Vec<str> = []
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        let actual = proj_fingerprint_file(p)?
+        if actual == expected { return }
+        actuals.push(actual)
+        names.push(std.path.file_name(p) ?? p.clone())
+    }
+    let joined = proj_rf_join(names.view_of(), ", ")
+    let p1 = proj_problem("hash_mismatch", field, "SHA-256 matches none of $joined")
+    let p2 = proj_problem_with(p1, "expected", PJson.Str(expected.clone()))
+    let actual_pj: Vec<PJson> = []
+    for i in 0..actuals.len() { actual_pj.push(PJson.Str(actuals[i].clone())) }
+    let p3 = proj_problem_with(p2, "actual", PJson.Arr(move actual_pj))
+    fail p3
+}
+
+priv fn proj_tk_within(base: str, path: str) -> bool {
+    if path == base { return true }
+    let nb = base.len()
+    if nb > 0 && base.byte(nb - 1) == '/' { return path.starts_with(base) }
+    if !path.starts_with(base) { return false }
+    path.len() > nb && path.byte(nb) == '/'
+}
+
+priv fn proj_tk_join_resolve(base: str, rel: str) -> str needs { std.sys.Fs } {
+    let joined = if std.path.is_abs_in(std.path.host_flavor(), rel) {
+        rel.clone()
+    } else {
+        std.path.join(base, rel)
+    }
+    std.sys.Fs.resolve(joined) ?? std.path.normalize(joined)
+}
+
+priv fn proj_tk_safe_rel_str(take_dir: str, rel: str, field: str) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    proj_require(rel.len() > 0, field, "expected a nonempty relative POSIX path")?
+    for i in 0..rel.len() {
+        if rel.byte(i) == 0u8 { fail proj_problem("invalid", field, "NUL is not allowed in a path") }
+    }
+    for i in 0..rel.len() {
+        if rel.byte(i) == '\\' { fail proj_problem("invalid", field, "use POSIX '/' separators, not backslashes") }
+    }
+    proj_require(!rel.starts_with("/") && !is_absolute_path(rel), field,
+                 "expected a path relative to take.json")?
+    let n = rel.len()
+    let start: u64 = 0
+    while start <= n {
+        let end = rel.find_byte_in(start, n, '/')
+        let part = rel[start..end]
+        proj_require(part.len() > 0 && part != "..", field,
+                     "expected a normalized relative path without empty or '..' segments")?
+        if end >= n { break }
+        start = end + 1
+    }
+    let resolved = proj_tk_join_resolve(take_dir, rel)
+    if !proj_tk_within(take_dir, resolved) {
+        fail proj_problem("unsafe_path", field, "path escapes the take folder: $rel")
+    }
+    resolved
+}
+
+priv fn proj_tk_safe_rel(take_dir: str, rel_v: PJson, field: str) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    let .Str(rel) = rel_v else {
+        fail proj_problem("invalid", field, "expected a nonempty relative POSIX path")
+    }
+    proj_tk_safe_rel_str(take_dir, rel, field)?
+}
+
+priv fn proj_tk_file(take_dir: str, rel_v: PJson, field: str, limit: Option<u64>) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    let path = proj_tk_safe_rel(take_dir, rel_v, field)?
+    let rel = pjson_as_str(rel_v) ?? ""
+    let st_opt = proj_sv_stat_follow(path)
+    let .Some(st) = st_opt else { fail proj_problem("source_missing", field, "missing file: $rel") }
+    proj_require(st.kind is std.sys.FileKind.File, field, "expected a regular file: $rel")?
+    if limit is .Some(lim) {
+        let mib = lim >> 20
+        proj_require(st.len <= lim, field, "file exceeds $mib MiB: $rel")?
+    }
+    path
+}
+
+priv fn proj_tk_parse_digits(s: str) -> Option<i64> {
+    if s.len() < 1 || s.len() > 9 { return .None }
+    let v: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn proj_tk_rate(value: PJson) -> (str, Rational) fails { ProjError } {
+    let num: i64 = 0
+    let den: i64 = 1
+    match value {
+        .Arr(items) => {
+            proj_require(items.len() == 2, "rate", "expected [numerator,denominator]")?
+            num = proj_integer(items[0], "rate[0]", 1, 1_000_000_000)?
+            den = proj_integer(items[1], "rate[1]", 1, 1_000_000_000)?
+        }
+        .Str(s) => {
+            let bad = "expected [numerator,denominator] or a 'num/den' string"
+            let slash: Option<u64> = .None
+            for i in 0..s.len() {
+                if s.byte(i) == '/' {
+                    if slash.is_some() { fail proj_problem("invalid", "rate", bad) }
+                    slash = .Some(i)
+                }
+            }
+            let n_opt: Option<i64> = .None
+            let d_opt: Option<i64> = .Some(1)
+            if slash is .Some(k) {
+                n_opt = proj_tk_parse_digits(s[0..k])
+                d_opt = proj_tk_parse_digits(s[k + 1..s.len()])
+            } else {
+                n_opt = proj_tk_parse_digits(s)
+            }
+            let .Some(nv) = n_opt else { fail proj_problem("invalid", "rate", bad) }
+            let .Some(dv) = d_opt else { fail proj_problem("invalid", "rate", bad) }
+            proj_require(nv > 0 && dv > 0, "rate", "expected a positive rational rate")?
+            num = nv
+            den = dv
+        }
+        _ => fail proj_problem("invalid", "rate",
+            "expected [numerator,denominator] or a 'num/den' string")
+    }
+    proj_require(den <= 1_000_000, "rate", "denominator must be at most 1000000")?
+    let r = try { rat_new(num, den)? } catch {
+        RationalError { .. } => fail proj_problem("invalid", "rate", "expected a positive rational rate")
+    }
+    proj_require(rat_ge(r, rat_from_i64(1)) && rat_le(r, rat_from_i64(240)), "rate",
+                 "expected 1..240 frames per second")?
+    (rat_to_str(r), r)
+}
+
+priv fn proj_tk_size(value: PJson) -> (i64, i64) fails { ProjError } {
+    let .Arr(items) = value else { fail proj_problem("invalid", "size", "expected [width,height]") }
+    proj_require(items.len() == 2, "size", "expected [width,height]")?
+    let w = proj_integer(items[0], "size[0]", 16, 7680)?
+    proj_require(w % 2 == 0, "size", "even dimensions required")?
+    let h = proj_integer(items[1], "size[1]", 16, 7680)?
+    proj_require(h % 2 == 0, "size", "even dimensions required")?
+    (w, h)
+}
+
+priv fn proj_tk_available(value: PJson) -> (i64, i64, i64) fails { ProjError } {
+    let .Arr(items) = value else { fail proj_problem("invalid", "available", "expected [first,last)") }
+    proj_require(items.len() == 2, "available", "expected [first,last)")?
+    let first = proj_integer(items[0], "available[0]", -PROJ_TK_FRAME_LIMIT, PROJ_TK_FRAME_LIMIT)?
+    let last = proj_integer(items[1], "available[1]", -PROJ_TK_FRAME_LIMIT, PROJ_TK_FRAME_LIMIT)?
+    proj_require(first < last, "available", "expected first < last")?
+    let count = last - first
+    proj_require(count >= 1 && count <= PROJ_TK_MAX_FRAMES, "available",
+                 "expected 1..$PROJ_TK_MAX_FRAMES frames")?
+    (first, last, count)
+}
+
+priv fn proj_tk_matrix(value: PJson, field: str) fails { ProjError } {
+    let .Arr(rows) = value else { fail proj_problem("invalid", field, "expected a 4x4 matrix") }
+    proj_require(rows.len() == 4, field, "expected a 4x4 matrix")?
+    for r in 0..4 {
+        let row_field = "$field[$r]"
+        let .Arr(cells) = rows[r] else { fail proj_problem("invalid", row_field, "expected four columns") }
+        proj_require(cells.len() == 4, row_field, "expected four columns")?
+        for c in 0..4 {
+            let ok = match cells[c] {
+                .Int(_) => true
+                .BigInt(s) => { let x = std.num.parse_f64(s) ?? std.f64.from_bits(0x7ff0_0000_0000_0000); std.f64.is_finite(x) }
+                .Float(x) => std.f64.is_finite(x)
+                _ => false
+            }
+            proj_require(ok, "$row_field[$c]", "expected a finite number")?
+        }
+    }
+}
+
+priv fn proj_tk_layer(spec: PJson, field: str) -> Option<str> fails { ProjError } {
+    if !pjson_has(spec, "layer") { return .None }
+    let lv = pjson_get(spec, "layer") ?? PJson.Null
+    let name = pjson_as_str(lv) ?? ""
+    let n = name.len()
+    let ok = pjson_is_str(lv) && n >= 1 && n <= 128
+    if ok {
+        for i in 0..n {
+            let b = name.byte(i)
+            if b < 0x20u8 || b > 0x7eu8 { ok = false; break }
+        }
+    }
+    proj_require(ok, field, "expected 1..128 printable ASCII characters")?
+    .Some(name)
+}
+
+priv fn proj_tk_opt_int_field(spec: PJson, key: str, field: str) -> Option<i64> fails { ProjError } {
+    if !pjson_has(spec, key) { return .None }
+    let v = pjson_get(spec, key) ?? PJson.Null
+    if pjson_is_null(v) { return .None }
+    .Some(proj_integer(v, "$field.$key", -PROJ_TK_FRAME_LIMIT, PROJ_TK_FRAME_LIMIT)?)
+}
+
+priv fn proj_tk_role_alias(name: str) -> Option<(str, str)> {
+    if name == "plate" || name == "background" { return .Some(("plate", "any")) }
+    if name == "shadow_mult" || name == "shadow" || name == "shadow_catcher" {
+        return .Some(("shadow", "any"))
+    }
+    if name == "indirect_add" || name == "indirect" { return .Some(("indirect", "any")) }
+    if name == "matte" { return .Some(("matte", "any")) }
+    if name == "beauty" { return .Some(("beauty", "any")) }
+    if name == "beauty_linear" { return .Some(("beauty", "linear")) }
+    if name == "beauty_srgb" { return .Some(("beauty", "srgb")) }
+    .None
+}
+
+priv fn proj_tk_manifest(path: str, take: ProjTkTake, field: str, pattern_path: str, pattern: str,
+    index: i64, count: i64, verify_hashes: bool) -> Option<(i64, i64)>
+    needs { std.sys.Fs } fails { ProjError } {
+    let label = std.path.file_name(path) ?? path.clone()
+    let data = proj_tk_read_json(path, field, label)?
+    proj_require(pjson_is_obj(data)
+                 && pjson_eq_py(pjson_get(data, "version") ?? PJson.Null, PJson.Int(1)),
+                 field, "expected a version 1 sequence manifest")?
+    let mpat_v = pjson_get(data, "pattern") ?? PJson.Null
+    let mpat = pjson_as_str(mpat_v) ?? ""
+    proj_require(pjson_is_str(mpat_v) && mpat.len() > 0 && !proj_str_has_nul(mpat),
+                 "$field.pattern", "expected a frame pattern")?
+    let mparent = std.path.parent(path) ?? "."
+    let resolved_mpat = proj_tk_join_resolve(mparent, mpat)
+    proj_require(resolved_mpat == pattern_path || mpat == pattern, "$field.pattern",
+                 "conflicts with the pass pattern")?
+    let span_v = pjson_get(data, "range") ?? PJson.Null
+    let .Arr(span) = span_v else { fail proj_problem("invalid", field, "expected a [first,last) frame range") }
+    proj_require(span.len() == 2, field, "expected a [first,last) frame range")?
+    let s0 = proj_integer(span[0], "$field.range[0]", -PROJ_TK_FRAME_LIMIT, PROJ_TK_FRAME_LIMIT)?
+    let s1 = proj_integer(span[1], "$field.range[1]", -PROJ_TK_FRAME_LIMIT, PROJ_TK_FRAME_LIMIT)?
+    proj_require(s0 == index && s1 - s0 == count, field,
+                 "manifest range must match first_index and count")?
+    let frames = proj_integer(pjson_get(data, "frames") ?? PJson.Null, "$field.frames", 1,
+        PROJ_TK_MAX_FRAMES)?
+    proj_require(frames == count, "$field.frames", "conflicts with count")?
+    let take_size: Vec<PJson> = [PJson.Int(take.size_w), PJson.Int(take.size_h)]
+    proj_require(pjson_eq_py(pjson_get(data, "size") ?? PJson.Null, PJson.Arr(move take_size)),
+        "$field.size", "conflicts with the take size")?
+    let mrate = proj_ratio(pjson_get(data, "rate") ?? PJson.Null, "$field.rate",
+        rat_from_i64(1), rat_from_i64(240))?
+    proj_require(rat_eq(mrate, take.rate_r), "$field.rate", "conflicts with the take rate")?
+    let digests = pjson_get(data, "sha256") ?? PJson.Null
+    if !pjson_is_null(digests) && verify_hashes {
+        let .Obj(dentries) = digests else {
+            fail proj_problem("invalid", "$field.sha256", "expected a map of file names to digests")
+        }
+        let root0 = std.path.parent(path) ?? "."
+        let root = std.sys.Fs.resolve(root0) ?? std.path.normalize(root0)
+        for di in 0..dentries.len() {
+            let name = dentries[di].key
+            let df = "$field.sha256.$name"
+            let item = proj_tk_safe_rel_str(root, name, df)?
+            let exp = proj_tk_declared(dentries[di].value.clone(), df)?
+            proj_tk_verify_file(item, exp, df)?
+        }
+    }
+    if resolved_mpat == pattern_path { .Some((s0, count)) } else { .None }
+}
+
+priv fn proj_tk_sequence(spec: PJson, take_dir: str, take: ProjTkTake, field: str,
+    verify_hashes: bool, pass_id: str, role: Option<str>, variant: Option<str>)
+    -> ProjTkPass needs { std.sys.Fs } fails { ProjError } {
+    proj_fields(spec, field, ["pattern", "count"],
+                ["first_index", "frame_origin", "layer", "manifest", "sha256"])?
+    let pat_v = pjson_get(spec, "pattern") ?? PJson.Null
+    let pattern = pjson_as_str(pat_v) ?? ""
+    proj_require(pjson_is_str(pat_v) && pattern.len() > 0 && !proj_str_has_nul(pattern),
+                 "$field.pattern", "expected a frame pattern")?
+    let pattern_path = proj_tk_safe_rel_str(take_dir, pattern, "$field.pattern")?
+    let _ = proj_exr_split_str(pattern, "$field.pattern")?
+    let count = proj_integer(pjson_get(spec, "count") ?? PJson.Null, "$field.count", 1,
+        PROJ_TK_MAX_FRAMES)?
+    let first = proj_tk_opt_int_field(spec, "first_index", field)?
+    let origin = proj_tk_opt_int_field(spec, "frame_origin", field)?
+    if first is .Some(fv) {
+        if origin is .Some(ov) {
+            proj_require(fv == ov, field, "first_index and frame_origin must agree when both are present")?
+        }
+    }
+    let index = first ?? (origin ?? take.frame_origin)
+    proj_require(index <= take.avail_first && index + count >= take.avail_last, field,
+                 "sequence must cover every available frame from frame_origin")?
+    let paths: Vec<str> = []
+    for i in 0..count.to_u64() {
+        let name = proj_exr_format_frame(pattern, index + i.to_i64())?
+        paths.push(proj_tk_file(take_dir, PJson.Str(name), "$field.frames[$i]", .None)?)
+    }
+    let layer = proj_tk_layer(spec, "$field.layer")?
+    let manifest: Option<str> = .None
+    let span: Option<(i64, i64)> = .None
+    if pjson_has(spec, "manifest") {
+        let mv = pjson_get(spec, "manifest") ?? PJson.Null
+        let mp = proj_tk_file(take_dir, mv, "$field.manifest",
+            .Some(PROJ_TK_MAX_MANIFEST_BYTES))?
+        manifest = .Some(mp.clone())
+        span = proj_tk_manifest(mp, take, "$field.manifest", pattern_path, pattern,
+            index, count, verify_hashes)?
+    }
+    let digest: Option<str> = .None
+    if pjson_has(spec, "sha256") {
+        digest = .Some(proj_tk_declared(pjson_get(spec, "sha256") ?? PJson.Null, "$field.sha256")?)
+    }
+    if digest.clone() is .Some(dg) {
+        if verify_hashes {
+            let cands: Vec<str> = []
+            if manifest.clone() is .Some(mp) { cands.push(mp.clone()) }
+            cands.push(paths[0].clone())
+            proj_tk_verify_any(cands.view_of(), dg, "$field.sha256")?
+        }
+    }
+    ProjTkPass {
+        id: pass_id.clone(), role: role.clone(), variant: variant.clone(), form: "sequence",
+        count: .Some(count), first_index: .Some(index), pattern: .Some(pattern_path.clone()),
+        paths: move paths, layer: layer.clone(), manifest: manifest.clone(), manifest_span: span,
+        sha256: digest.clone(), clock: .None,
+    }
+}
+
+priv fn proj_tk_movie(spec: PJson, take_dir: str, field: str, verify_hashes: bool,
+                      pass_id: str, role: Option<str>, variant: Option<str>) -> ProjTkPass
+    needs { std.sys.Fs } fails { ProjError } {
+    proj_fields(spec, field, ["path", "clock"], ["sha256"])?
+    let path = proj_tk_file(take_dir, pjson_get(spec, "path") ?? PJson.Null, "$field.path", .None)?
+    let cv = pjson_get(spec, "clock") ?? PJson.Null
+    proj_require(pjson_str_eq(cv, "time") || pjson_str_eq(cv, "pictures"),
+                 "$field.clock", "expected time or pictures")?
+    let clock_s = pjson_get_str(spec, "clock") ?? ""
+    let digest: Option<str> = .None
+    if pjson_has(spec, "sha256") {
+        digest = .Some(proj_tk_declared(pjson_get(spec, "sha256") ?? PJson.Null, "$field.sha256")?)
+    }
+    if digest.clone() is .Some(dg) {
+        if verify_hashes {
+            proj_tk_verify_file(path, dg, "$field.sha256")?
+        }
+    }
+    let paths: Vec<str> = []
+    paths.push(path)
+    ProjTkPass {
+        id: pass_id.clone(), role: role.clone(), variant: variant.clone(), form: "movie",
+        count: .None, first_index: .None, pattern: .None, paths: move paths, layer: .None,
+        manifest: .None, manifest_span: .None, sha256: digest.clone(), clock: .Some(clock_s.clone()),
+    }
+}
+
+priv fn proj_tk_files(spec: PJson, take_dir: str, take: ProjTkTake, field: str,
+                      pass_id: str, role: Option<str>, variant: Option<str>) -> ProjTkPass
+    needs { std.sys.Fs } fails { ProjError } {
+    let fv = pjson_get(spec, "files") ?? PJson.Null
+    let .Arr(items) = fv else {
+        fail proj_problem("invalid", "$field.files", "expected 1..$PROJ_TK_MAX_FRAMES relative frame paths")
+    }
+    proj_require(items.len() >= 1u64 && items.len().to_i64() <= PROJ_TK_MAX_FRAMES, "$field.files",
+                 "expected 1..$PROJ_TK_MAX_FRAMES relative frame paths")?
+    proj_require(items.len().to_i64() >= take.count, "$field.files",
+                 "expected at least ${take.count} frames so the available range is covered")?
+    let paths: Vec<str> = []
+    for i in 0..items.len() {
+        paths.push(proj_tk_file(take_dir, items[i].clone(), "$field.files[$i]", .None)?)
+    }
+    ProjTkPass {
+        id: pass_id.clone(), role: role.clone(), variant: variant.clone(), form: "files",
+        count: .Some(paths.len().to_i64()), first_index: .Some(take.frame_origin),
+        pattern: .None, paths: move paths, layer: .None, manifest: .None, manifest_span: .None,
+        sha256: .None, clock: .None,
+    }
+}
+
+priv fn proj_tk_pass(pass_id: str, spec: PJson, take_dir: str, take: ProjTkTake,
+                     verify_hashes: bool) -> ProjTkPass needs { std.sys.Fs } fails { ProjError } {
+    let field = "passes.$pass_id"
+    proj_identifier_str(pass_id, "passes")?
+    proj_require(pjson_is_obj(spec), field, "expected a pass object")?
+    proj_fields(spec, field, [], ["role", "sequence", "movie", "files"])?
+    let form_count: u64 = 0
+    let form = ""
+    if pjson_has(spec, "sequence") { form = "sequence"; form_count += 1 }
+    if pjson_has(spec, "movie") { form = "movie"; form_count += 1 }
+    if pjson_has(spec, "files") { form = "files"; form_count += 1 }
+    proj_require(form_count == 1, field, "use exactly one of sequence, movie or files")?
+    let role: Option<str> = .None
+    let variant: Option<str> = .None
+    if pjson_has(spec, "role") {
+        let rv = pjson_get(spec, "role") ?? PJson.Null
+        proj_require(pjson_is_str(rv), "$field.role", "expected a role name")?
+        let rs = pjson_as_str(rv) ?? ""
+        let al = proj_tk_role_alias(rs)
+        let .Some(pair) = al else {
+            fail proj_problem("invalid", "$field.role",
+                "use one of: plate, background, shadow_mult, shadow, shadow_catcher, indirect_add, indirect, matte, beauty, beauty_linear, beauty_srgb")
+        }
+        role = .Some(pair.0.clone())
+        variant = .Some(pair.1.clone())
+    } else if proj_tk_role_alias(proj_ascii_lower(pass_id)) is .Some(pair) {
+        role = .Some(pair.0.clone())
+        variant = .Some(pair.1.clone())
+    }
+    if form == "sequence" {
+        return proj_tk_sequence(pjson_get(spec, "sequence") ?? PJson.Null, take_dir, take,
+            "$field.sequence", verify_hashes, pass_id, role, variant)?
+    }
+    if form == "movie" {
+        return proj_tk_movie(pjson_get(spec, "movie") ?? PJson.Null, take_dir, "$field.movie",
+            verify_hashes, pass_id, role, variant)?
+    }
+    proj_tk_files(spec, take_dir, take, field, pass_id, role, variant)?
+}
+
+priv fn proj_tk_validate(take_path: str, verify_hashes: bool) -> ProjTkTake
+    needs { std.sys.Fs } fails { ProjError } {
+    let path = std.sys.Fs.resolve(take_path) ?? proj_sv_abs(take_path)
+    let st_opt = proj_sv_stat_follow(path)
+    let .Some(st) = st_opt else {
+        fail proj_problem("source_missing", "take", "missing take manifest: $take_path")
+    }
+    proj_require(st.kind is std.sys.FileKind.File, "take", "expected a regular take.json file")?
+    proj_require(st.len <= PROJ_TK_MAX_TAKE_BYTES, "take", "take manifest exceeds 8 MiB")?
+    let data = proj_tk_read_json(path, "take", path)?
+    proj_require(pjson_is_obj(data), "take", "expected a JSON object")?
+    proj_fields(data, "$", ["schema", "size", "rate", "available", "passes"],
+                ["frame_origin", "camera", "audio", "events"])?
+    proj_require(pjson_str_eq(pjson_get(data, "schema") ?? PJson.Null, "baku.take/1"),
+                 "schema", "expected baku.take/1")?
+    let take_dir = std.path.parent(path) ?? "."
+    let size = proj_tk_size(pjson_get(data, "size") ?? PJson.Null)?
+    let rate_pair = proj_tk_rate(pjson_get(data, "rate") ?? PJson.Null)?
+    let avail = proj_tk_available(pjson_get(data, "available") ?? PJson.Null)?
+    let origin_v = if pjson_has(data, "frame_origin") { pjson_get(data, "frame_origin") ?? PJson.Null }
+                   else { PJson.Int(avail.0) }
+    let origin = proj_integer(origin_v, "frame_origin", -PROJ_TK_FRAME_LIMIT, PROJ_TK_FRAME_LIMIT)?
+    proj_require(origin == avail.0, "frame_origin",
+                 "must equal available[0]; pictures are the available range, not the handles")?
+    let passes_v = pjson_get(data, "passes") ?? PJson.Null
+    let .Obj(pass_entries) = passes_v else {
+        fail proj_problem("invalid", "passes", "expected a nonempty map of pass IDs")
+    }
+    proj_require(pass_entries.len() > 0, "passes", "expected a nonempty map of pass IDs")?
+    let rate_s = rate_pair.0.clone()
+    let take = ProjTkTake {
+        path: path.clone(), dir: take_dir.clone(), size_w: size.0, size_h: size.1,
+        rate: rate_s.clone(), rate_r: rate_pair.1,
+        avail_first: avail.0, avail_last: avail.1, count: avail.2,
+        frame_origin: origin, passes: [], camera: [], audio: [], events: [],
+    }
+    let normalized: Vec<ProjTkPass> = []
+    let roles = Map.new<str, str>()
+    for i in 0..pass_entries.len() {
+        let pass_id = pass_entries[i].key
+        let rec = proj_tk_pass(pass_id, pass_entries[i].value, take_dir, take, verify_hashes)?
+        if rec.role.clone() is .Some(role_name) {
+            let var_key = if role_name == "beauty" { rec.variant.clone() ?? "any" } else { "any" }
+            let key = "$role_name|$var_key"
+            if roles.lookup(key.clone()) is .Some(prior) {
+                fail proj_problem("invalid", "passes.$pass_id.role",
+                    "duplicate $role_name pass; already provided by $prior")
+            }
+            let _ = roles.insert(key, pass_id.clone())
+        }
+        normalized.push(move rec)
+    }
+    let cameras: Vec<ProjTkCamera> = []
+    if pjson_has(data, "camera") {
+        cameras.push(proj_tk_camera(pjson_get(data, "camera") ?? PJson.Null, take_dir,
+            take, verify_hashes)?)
+    }
+    let audio: Vec<ProjTkStem> = []
+    if pjson_has(data, "audio") {
+        audio = proj_tk_audio(pjson_get(data, "audio") ?? PJson.Null, take_dir, verify_hashes)?
+    }
+    let events: Vec<PJson> = []
+    if pjson_has(data, "events") {
+        events = proj_tk_events(pjson_get(data, "events") ?? PJson.Null, take)?
+    }
+    ProjTkTake {
+        path: path, dir: take_dir, size_w: size.0, size_h: size.1,
+        rate: rate_s, rate_r: rate_pair.1,
+        avail_first: avail.0, avail_last: avail.1, count: avail.2,
+        frame_origin: origin, passes: move normalized, camera: move cameras, audio: move audio, events: move events,
+    }
+}
+
+/// Parse, normalize and verify one baku.take/1 manifest without opening a renderer.
+priv fn proj_tk_validate_take(path: str) -> PJson needs { std.sys.Fs } fails { ProjError } {
+    let take = proj_tk_validate(path, true)?
+    proj_tk_take_pjson(take)
+}

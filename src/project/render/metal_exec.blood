@@ -1,0 +1,308 @@
+/// Native Metal render execution: preflight and render wrappers.
+///
+/// Builds GPU scene payloads, asks the native renderer to check or draw them, and
+/// collects frame-hash receipts and diagnostics. Live take and Baku sources are
+/// rejected during scene assembly so this layer never starts their channels.
+namespace bloodshot
+
+/// Options for one native Metal render pass.
+pub struct ProjMetalRenderOptions {
+    pub start: i64
+    pub end: i64
+    pub codec: str
+    pub audio: bool
+    pub quality: i64
+    pub progress: bool
+    pub draft: bool
+    pub transparent: bool
+    pub video_bitrate_kbps: i64
+    pub proof_rgb: Option<PJson>
+    pub linear: bool
+    pub frame_hashes: bool
+    pub keyframes: i64
+}
+
+/// Trims leading and trailing ASCII whitespace for diagnostics.
+priv fn proj_metal_strip(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && proj_typo_space(s.byte(start)) { start += 1 }
+    while end > start && proj_typo_space(s.byte(end - 1)) { end -= 1 }
+    if start < end { s[start..end].clone() } else { "" }
+}
+
+/// Sibling path beside `out`, matching pathlib `out.with_name(name)`.
+priv fn proj_metal_sibling(out: str, name: str) -> str {
+    let dir = std.path.parent(out) ?? ""
+    if dir.len() == 0 { return name.clone() }
+    std.path.join(dir, name)
+}
+
+/// Runs a runner command with stderr merged into stdout.
+priv fn proj_metal_run_merged(args: [str]) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let cmd = proj_runner_command(args)
+    let program = cmd.program.clone()
+    cmd.stderr = std.sys.Stream.MergeStdout
+    cmd.timeout_ns = 0u64
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot run $program")
+    }
+}
+
+/// `frame-format (bgra8|nv12|p010|ayuv64)` after trimming.
+priv fn proj_metal_frame_format(line: str) -> Option<str> {
+    let s = line.trim()
+    if s == "frame-format bgra8" { return .Some("bgra8") }
+    if s == "frame-format nv12" { return .Some("nv12") }
+    if s == "frame-format p010" { return .Some("p010") }
+    if s == "frame-format ayuv64" { return .Some("ayuv64") }
+    .None
+}
+
+priv fn proj_metal_is_hash64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// `frame-sha256 (\d+) ([0-9a-f]{64}|repeat)` after trimming.
+priv fn proj_metal_parse_hash_line(line: str) -> Option<(i64, str)> {
+    let s = line.trim()
+    if !s.starts_with("frame-sha256 ") { return .None }
+    let rest = s[13..s.len()]
+    let sp = rest.find_byte_in(0, rest.len(), ' ')
+    if sp >= rest.len() { return .None }
+    let num = rest[0..sp]
+    let tok = rest[sp + 1..rest.len()]
+    if num.len() == 0 { return .None }
+    for i in 0..num.len() {
+        let b = num.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let n = try { std.num.parse_i64(num)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if tok != "repeat" && !proj_metal_is_hash64(tok) { return .None }
+    .Some((n, tok.clone()))
+}
+
+/// `render: frame (\d+)/` prefix match for progress updates.
+priv fn proj_metal_progress_frame(line: str) -> Option<i64> {
+    let prefix = "render: frame "
+    if !line.starts_with(prefix) { return .None }
+    let rest = line[prefix.len()..line.len()]
+    let digits: u64 = 0
+    while digits < rest.len() {
+        let b = rest.byte(digits)
+        if b < '0' || b > '9' { break }
+        digits += 1
+    }
+    if digits == 0 || digits >= rest.len() || rest.byte(digits) != '/' { return .None }
+    try { .Some(std.num.parse_i64(rest[0..digits])?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Nameless backtrace lines (`^\s*#\d+ 0x[0-9a-f]+\s*$`).
+priv fn proj_metal_is_backtrace(line: str) -> bool {
+    let s = line.trim()
+    if s.len() < 2 || s.byte(0) != '#' { return false }
+    let i: u64 = 1
+    let d0 = i
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i == d0 || s.len() < i + 4 { return false }
+    if s.byte(i) != ' ' || s.byte(i + 1) != '0' || s.byte(i + 2) != 'x' { return false }
+    for j in i + 3..s.len() {
+        let b = s.byte(j)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Keeps the last 14 stripped diagnostic lines, like `deque(maxlen=14)`.
+priv fn proj_metal_tail_push(mut lines: Vec<str>, line: str) {
+    if lines.len() >= 14u64 {
+        let n = lines.len()
+        for i in 1..n { lines[i - 1] = lines[i].clone() }
+        lines[n - 1] = line.clone()
+    } else {
+        lines.push(line.clone())
+    }
+}
+
+priv fn proj_metal_emit_progress(done: i64, total: i64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("{\"event\":\"progress\",\"done\":${done},\"total\":${total}}")
+}
+
+/// Check one full Metal schedule using the same native compiler as render and preview.
+priv fn proj_metal_preflight(doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp], linear: bool) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let pins = Map.new<str, PJson>()
+    proj_metal_preflight_pins(doc, media, children, pins, linear)?
+}
+
+/// Preflight with packed tracking pins included in the scene plan.
+priv fn proj_metal_preflight_pins(doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp],
+    pins: Map<str, PJson>, linear: bool) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let extent = proj_extent(doc)
+    proj_require(extent > 0, "clips", "place at least one clip for a render preflight")?
+    let codec = if linear { "prores" } else { "png" }
+    let font_slots = Map.new<str, i64>()
+    let plan = proj_metal_scene_pins(doc, media, children, pins, 0, extent, codec, 17, linear, mut font_slots)?
+    let text = proj_metal_scene_dumps(plan)?
+    let tmp = proj_runner_temp_dir("bloodshot-preflight-")?
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let path = std.path.join(tmp, "scene.json")
+    proj_runner_write_text(path, text)?
+    for mi in 0..media.len() {
+        if pjson_has(media[mi].json, "baku") { fail proj_delegate("live baku preflight bridge") }
+    }
+    let ran = proj_runner_run(["_project-render", path.clone(), "--preflight"], 0u64)?
+    if proj_runner_exit_code(ran.status) != 0 {
+        let err = proj_metal_strip(ran.stderr)
+        let tail = proj_typo_tail_chars(err, 1600)
+        let msg = if tail.len() == 0 { "Metal preflight failed" } else { tail }
+        fail proj_problem("preflight_failed", "clips", msg)
+    }
+    proj_parse_json(ran.stdout)?
+}
+
+/// Render a project range with the native Metal engine and optionally mux audio.
+priv fn proj_metal_render(project: PJson, media: [ProjMediaMetadata], children: [ProjChildComp], out: str,
+    opts: ProjMetalRenderOptions) -> Option<PJson>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } fails { ProjError } {
+    let pins = Map.new<str, PJson>()
+    proj_metal_render_pins(project, media, children, pins, out, opts)?
+}
+
+/// Render with packed tracking pins included in the scene plan.
+priv fn proj_metal_render_pins(project: PJson, media: [ProjMediaMetadata], children: [ProjChildComp],
+    pins: Map<str, PJson>, out: str, opts: ProjMetalRenderOptions) -> Option<PJson>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } fails { ProjError } {
+    let start = opts.start
+    let end = opts.end
+    let codec = opts.codec.clone()
+    let audio = opts.audio
+    let quality = opts.quality
+    let progress = opts.progress
+    let draft = opts.draft
+    let transparent = opts.transparent
+    let bitrate = opts.video_bitrate_kbps
+    let linear = opts.linear
+    let frame_hashes = opts.frame_hashes
+    let keyframes = opts.keyframes
+    let proof_rgb: Option<PJson> = match opts.proof_rgb {
+        .Some(pr) => .Some(pjson_clone(pr)),
+        .None => .None,
+    }
+    let font_slots = Map.new<str, i64>()
+    let plan = proj_metal_scene_pins(project, media, children, pins, start, end, codec, quality, linear, mut font_slots)?
+    let payload = pjson_with_field(plan, "draft", PJson.Bool(draft))
+    if keyframes != 0 {
+        payload = pjson_with_field(payload, "keyframe_interval", PJson.Int(keyframes))
+    }
+    if frame_hashes {
+        payload = pjson_with_field(payload, "frame_hashes", PJson.Bool(true))
+    }
+    payload = pjson_with_field(payload, "transparent", PJson.Bool(transparent))
+    if proof_rgb is .Some(pr) {
+        payload = pjson_with_field(payload, "proof_rgb", pjson_clone(pr))
+    }
+    if bitrate != 0 {
+        payload = pjson_with_field(payload, "video_bitrate_kbps", PJson.Int(bitrate))
+    }
+    let rate_den = pjson_get_i64(payload, "rate_den") ?? 0
+    let plan_path = proj_metal_sibling(out, "scene.json")
+    proj_runner_write_text(plan_path.clone(), proj_metal_scene_dumps(payload)?)?
+    let direct = codec == "png" || codec == "exr" || (!audio && (linear || rate_den == 1))
+    let pictures = if direct {
+        out.clone()
+    } else {
+        proj_metal_sibling(out, "picture${proj_sv_suffix(out)}")
+    }
+    for mi in 0..media.len() {
+        if pjson_has(media[mi].json, "baku") || pjson_has(media[mi].json, "take") {
+            fail proj_delegate("live baku/take render bridge")
+        }
+    }
+    let ran = proj_metal_run_merged(["_project-render", plan_path.clone(), pictures.clone()])?
+    let hashes: Vec<str> = []
+    let pixels = "bgra8"
+    let lines: Vec<str> = []
+    let total = end - start
+    let raw_lines = ran.stdout.lines()
+    for li in 0..raw_lines.len() {
+        let line = raw_lines[li]
+        if frame_hashes && line.starts_with("frame-format ") {
+            let frame_fmt = proj_metal_frame_format(line)
+            if frame_fmt is .Some(p) {
+                proj_require(hashes.len() == 0u64, "frame-hashes", "invalid native frame format")?
+                pixels = p.clone()
+            } else {
+                fail proj_problem("invalid", "frame-hashes", "invalid native frame format")
+            }
+            continue
+        }
+        if frame_hashes && line.starts_with("frame-sha256 ") {
+            let parsed = proj_metal_parse_hash_line(line)
+            if parsed is .Some(pair) {
+                let (n, tok) = pair
+                let idx = start + hashes.len().to_i64()
+                proj_require(n == idx && idx < end && (hashes.len() > 0u64 || tok != "repeat"),
+                             "frame-hashes", "invalid encoder frame receipt")?
+                if tok == "repeat" {
+                    hashes.push(hashes[hashes.len() - 1u64].clone())
+                } else {
+                    hashes.push(tok.clone())
+                }
+            } else {
+                fail proj_problem("invalid", "frame-hashes", "invalid encoder frame receipt")
+            }
+            continue
+        }
+        if !proj_metal_is_backtrace(line) {
+            let stripped = proj_metal_strip(line)
+            proj_metal_tail_push(mut lines, stripped)
+        }
+        if progress {
+            if proj_metal_progress_frame(line) is .Some(n) {
+                if 0 < n && n < total { proj_metal_emit_progress(n, total) }
+            }
+        }
+    }
+    if proj_runner_exit_code(ran.status) != 0 {
+        let joined = proj_rf_join(lines.view_of(), "\n")
+        let msg = if joined.len() == 0 { "Metal render failed" } else { joined }
+        fail proj_problem("metal_render", "render", msg)
+    }
+    proj_require(!frame_hashes || hashes.len().to_i64() == total, "frame-hashes",
+                 "incomplete encoder frame receipt")?
+    if !direct {
+        proj_mux_run(project, media, pictures, out, start, end, codec, audio)?
+    }
+    if progress { proj_metal_emit_progress(total, total) }
+    if !frame_hashes { return .None }
+    let sha: Vec<PJson> = []
+    for i in 0..hashes.len() { sha.push(PJson.Str(hashes[i].clone())) }
+    let hash_fmt = if linear { "rgba16f" } else { pixels.clone() }
+    let alpha = if linear {
+        if transparent { "associated" } else { "opaque" }
+    } else {
+        if transparent { "straight" } else { "opaque" }
+    }
+    let fields: Vec<PJsonEntry> = []
+    pjson_obj_push(mut fields, "start", PJson.Int(start))
+    pjson_obj_push(mut fields, "format", PJson.Str(hash_fmt))
+    pjson_obj_push(mut fields, "alpha", PJson.Str(alpha.clone()))
+    pjson_obj_push(mut fields, "sha256", PJson.Arr(move sha))
+    let top: Vec<PJsonEntry> = []
+    pjson_obj_push(mut top, "frame_hashes", PJson.Obj(move fields))
+    .Some(PJson.Obj(move top))
+}

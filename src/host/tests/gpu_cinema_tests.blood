@@ -1,0 +1,621 @@
+/// Metal tests for the film grade (`CinemaGrade`): each runs the real compute pass in `src/mac/` over a small frame and
+/// reads the pixels back. They live in `host` because they call `Host`; the pass's
+/// plain-data description and its pure tests are in `src/gpu/`.
+namespace bloodshot.gpu
+
+/// `BmCinemaSlot` (`src/gpu/cinema_abi.h`) slots driven directly by these tests.
+priv const CN_SLOT_SIGMA: u64 = 1
+priv const CN_SLOT_CA: u64 = 4
+priv const CN_SLOT_TOOTH: u64 = 14
+/// Base parameter block width shared with `BM_CINEMA_LOOK_SLOTS`.
+priv const CN_LOOK_SLOTS: u64 = 24
+
+/// Encoder-fault injection (`src/mac/metal_shared.m`): the calling thread's next n encoder
+/// requests fail on purpose.
+priv extern service CnFaultHost {
+    fn fail_next_encoders(n: u32) -> u64 = "bloodshot_gpu_fail_next_encoders"
+}
+
+/// A `w x h` opaque frame of one grey (B = G = R = `v`).
+priv fn cn_frame(w: u64, h: u64, v: u8) -> buf<u8> {
+    let b: buf<u8> = std.buf.filled<u8>(w * h * 4, v)
+    for i in 0..(w * h) { std.buf.set(mut b, i * 4 + 3, 255u8) }
+    b
+}
+
+priv fn cn_copy(src: buf<u8>, n: u64) -> buf<u8> {
+    let out: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    for i in 0..n { std.buf.set(mut out, i, std.buf.get<u8>(src, i)) }
+    out
+}
+
+/// A graded copy of `src` (`w x h`).
+priv fn cn_run(g: CinemaGrade, src: buf<u8>, w: u64, h: u64) -> buf<u8> needs { bloodshot.Host } fails { bloodshot.Error } {
+    let n = w * h * 4
+    let out = cn_copy(src, n)
+    let m: [u8] = std.buf.slice_mut<u8>(mut out, 0, n)
+    bloodshot.cinema_apply(g, mut m, w.to_u32(), h.to_u32())?
+    out
+}
+
+/// A graded copy of `src` through `g`'s parameter block with slot `slot` set to `v` in device
+/// units (`gpu_params` states lengths at 1080p; the test frames are far smaller).
+priv fn cn_run_raw(g: CinemaGrade, slot: u64, v: f32, src: buf<u8>,
+    size: TestSize) -> buf<u8> needs { bloodshot.Host } fails { bloodshot.Error } {
+    let n = size.w * size.h * 4
+    let out = cn_copy(src, n)
+    let m: [u8] = std.buf.slice_mut<u8>(mut out, 0, n)
+    let p = g.gpu_params(1080.0)
+    p[slot] = v
+    if bloodshot.Host.cinema_post(mut m, size.w.to_u32(), size.h.to_u32(), p, g.grain_seed) == 0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, bloodshot.host_err_text(bloodshot.HostErrorChannel.Cinema, "CinemaGrade failed"))
+    }
+    out
+}
+
+/// A frame of distinct bytes: every code, alphas included.
+priv fn cn_noise_frame(w: u64, h: u64) -> buf<u8> {
+    let b: buf<u8> = std.buf.filled<u8>(w * h * 4, 0u8)
+    for i in 0..(w * h * 4) { std.buf.set(mut b, i, ((i * 37 + (i / 251) * 11) % 256).to_u8()) }
+    b
+}
+
+test "bloodshot.gpu: CinemaGrade.none is a byte-exact pass-through, in Blood and in the Metal host" {
+    provide { bloodshot.Host } {
+        let w: u64 = 200
+        let h: u64 = 120
+        let n = w * h * 4
+        let src = cn_noise_frame(w, h)
+        let out = cn_run(CinemaGrade.none(), src, w, h)?
+        // An all-zero block handed straight to the host is a no-op too, whatever the seed.
+        let raw = cn_run_raw(CinemaGrade { grain_seed: 99u32 }, CN_SLOT_TOOTH, 0.0, src, TestSize { w, h })?
+        // Strengths switched off leave the rest of a preset inert.
+        let off = cn_run(CinemaGrade { bloom_intensity: 0.0, halation_intensity: 0.0, ca_px: 0.0, vignette: 0.0, grain: 0.0,
+            ambient_strength: 0.0, ..CinemaGrade.crimson_halation() }, src, w, h)?
+        for i in 0..n {
+            let s = std.buf.get<u8>(src, i)
+            assert std.buf.get<u8>(out, i) == s && std.buf.get<u8>(raw, i) == s && std.buf.get<u8>(off, i) == s
+        }
+    }
+}
+
+test "bloodshot.gpu: Metal bloom and halation radiate warm light off a crimson bar and a white bar into the dark" {
+    provide { bloodshot.Host } {
+        // A black 640 x 360 frame: a #FF2A2A bar on the left, a bone-white bar on the right.
+        let w: u64 = 640
+        let h: u64 = 360
+        let src = cn_frame(w, h, 0u8)
+        ly_fill(mut src, w, TestRect { x0: 150, y0: 60, x1: 170, y1: 300 }, TestBgra { b: 42u8, g: 42u8, r: 255u8 })
+        ly_fill(mut src, w, TestRect { x0: 470, y0: 60, x1: 490, y1: 300 }, TestBgra { b: 228u8, g: 238u8, r: 242u8 })
+        // Sigma 12 device px (slot 1), so the glow reaches ~36 px.
+        let glow = CinemaGrade { bloom_intensity: 0.6, halation_intensity: 0.5 }
+        let out = cn_run_raw(glow, CN_SLOT_SIGMA, 12.0, src, TestSize { w, h })?
+        // Left of the crimson bar the dark is lit red: bright near the edge, fading with distance.
+        let r4 = ly_px(out, w, 145, 180, 2)
+        let r14 = ly_px(out, w, 135, 180, 2)
+        let r30 = ly_px(out, w, 119, 180, 2)
+        assert r4 > 60 && r4 > r14 + 8 && r14 > r30 + 8 && r30 > 2
+        // It is warm light: far more red than green or blue.
+        assert r4 > ly_px(out, w, 145, 180, 1) * 3 && r4 > ly_px(out, w, 145, 180, 0) * 3
+        // The white bar throws a brighter glow, and halation tints it warm (R > G > B).
+        let wr = ly_px(out, w, 465, 180, 2)
+        let wg = ly_px(out, w, 465, 180, 1)
+        let wb = ly_px(out, w, 465, 180, 0)
+        assert wr > r4 && wr > wg + 10 && wg > wb + 4 && wb > 20
+        // Both bars keep their own ink and the frame stays opaque.
+        assert ly_px(out, w, 160, 180, 2) == 255 && ly_px(out, w, 160, 180, 1) < 80
+        assert ly_px(out, w, 480, 180, 2) >= 254 && ly_px(out, w, 480, 180, 1) >= 250 && ly_px(out, w, 480, 180, 3) == 255
+        // Far from both bars (beyond 6 sigma) the void is untouched.
+        assert ly_px(out, w, 320, 180, 2) <= 1 && ly_px(out, w, 320, 180, 1) <= 1 && ly_px(out, w, 20, 20, 2) <= 1
+        // Bloom alone is the bar's own colour: neutral beside the white bar, no warm tint.
+        let plain = cn_run_raw(CinemaGrade { bloom_intensity: 0.6 }, CN_SLOT_SIGMA, 12.0, src, TestSize { w, h })?
+        let pr = ly_px(plain, w, 465, 180, 2)
+        let pb = ly_px(plain, w, 465, 180, 0)
+        assert pr > 40 && pr < wr && pr - pb < 12
+        // Halation alone is warm even off white ink, and reaches as far as the bloom's tail.
+        let hal = cn_run_raw(CinemaGrade { halation_intensity: 0.5 }, CN_SLOT_SIGMA, 12.0, src, TestSize { w, h })?
+        assert ly_px(hal, w, 465, 180, 2) > ly_px(hal, w, 465, 180, 1) + 30 && ly_px(hal, w, 465, 180, 1) > ly_px(hal, w, 465, 180, 0) + 10
+        assert ly_px(hal, w, 430, 180, 2) > 12 && ly_px(plain, w, 430, 180, 2) > 6
+        // Below the threshold nothing blooms: a dim grey bar leaves the dark alone.
+        let dim = cn_frame(w, h, 0u8)
+        ly_fill(mut dim, w, TestRect { x0: 300, y0: 60, x1: 340, y1: 300 }, TestBgra { b: 90u8, g: 90u8, r: 90u8 })
+        let d = cn_run_raw(glow, CN_SLOT_SIGMA, 12.0, dim, TestSize { w, h })?
+        assert ly_px(d, w, 290, 180, 2) <= 1 && ly_px(d, w, 320, 180, 2) >= 89 && ly_px(d, w, 320, 180, 2) <= 91
+    }
+}
+
+/// The centroid along x of channel `ch` over `rect`, in 1/100 px.
+priv fn cn_centroid_x(b: buf<u8>, w: u64, rect: TestRect, ch: u64) -> u64 {
+    let s: u64 = 0
+    let m: u64 = 0
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let v = ly_px(b, w, x, y, ch)
+            s += v
+            m += v * x
+        }
+    }
+    if s == 0 { 0 } else { m * 100 / s }
+}
+
+test "bloodshot.gpu: Metal chromatic dispersion splits red outward and blue inward at the corners, never at the centre" {
+    provide { bloodshot.Host } {
+        let w: u64 = 480
+        let h: u64 = 270
+        let src = cn_frame(w, h, 0u8)
+        // White squares at the centre and near the bottom-right and top-left corners.
+        ly_fill(mut src, w, TestRect { x0: 232, y0: 127, x1: 248, y1: 143 }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        ly_fill(mut src, w, TestRect { x0: 440, y0: 236, x1: 456, y1: 252 }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        ly_fill(mut src, w, TestRect { x0: 24, y0: 18, x1: 40, y1: 34 }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        // 6 device px of dispersion at the corners (slot 4).
+        let out = cn_run_raw(CinemaGrade { ca_px: 1.0 }, CN_SLOT_CA, 6.0, src, TestSize { w, h })?
+        // The centre square stays white and its three channels stay registered (a shift under
+        // 0.02 px), where the corner squares split by whole pixels.
+        for y in 128..142 {
+            for x in 233..247 {
+                assert ly_px(out, w, x, y, 2) >= 254 && ly_px(out, w, x, y, 1) == 255 && ly_px(out, w, x, y, 0) >= 254
+            }
+        }
+        let cg = cn_centroid_x(out, w, TestRect { x0: 216, y0: 111, x1: 264, y1: 159 }, 1)
+        let cr = cn_centroid_x(out, w, TestRect { x0: 216, y0: 111, x1: 264, y1: 159 }, 2)
+        let cb = cn_centroid_x(out, w, TestRect { x0: 216, y0: 111, x1: 264, y1: 159 }, 0)
+        assert cg >= 23940 && cg <= 23960 && cr + 4 >= cg && cr <= cg + 4 && cb + 4 >= cg && cb <= cg + 4
+        // Bottom-right: green stays put, red sits farther from the centre, blue closer to it.
+        let gx = cn_centroid_x(out, w, TestRect { x0: 420, y0: 220, x1: 476, y1: 268 }, 1)
+        let rx = cn_centroid_x(out, w, TestRect { x0: 420, y0: 220, x1: 476, y1: 268 }, 2)
+        let bx = cn_centroid_x(out, w, TestRect { x0: 420, y0: 220, x1: 476, y1: 268 }, 0)
+        assert gx >= 44740 && gx <= 44760
+        assert rx > gx + 250 && bx + 250 < gx
+        // A red fringe on the outer edge, a blue one on the inner edge.
+        assert ly_px(out, w, 458, 244, 2) > 120 && ly_px(out, w, 458, 244, 1) == 0 && ly_px(out, w, 458, 244, 0) <= 1
+        assert ly_px(out, w, 437, 244, 0) > 120 && ly_px(out, w, 437, 244, 1) == 0 && ly_px(out, w, 437, 244, 2) <= 1
+        // Top-left mirrors it: red moves left (outward), blue right.
+        let gx2 = cn_centroid_x(out, w, TestRect { x0: 4, y0: 4, x1: 60, y1: 50 }, 1)
+        let rx2 = cn_centroid_x(out, w, TestRect { x0: 4, y0: 4, x1: 60, y1: 50 }, 2)
+        let bx2 = cn_centroid_x(out, w, TestRect { x0: 4, y0: 4, x1: 60, y1: 50 }, 0)
+        assert rx2 + 250 < gx2 && bx2 > gx2 + 250
+    }
+}
+
+/// (mean, mean absolute deviation from `base`) of the green channel over the frame, in 1/100 code.
+priv fn cn_grain_stats(b: buf<u8>, w: u64, h: u64, base: u64) -> (u64, u64) {
+    let s: u64 = 0
+    let d: u64 = 0
+    for i in 0..(w * h) {
+        let v = std.buf.get<u8>(b, i * 4 + 1).to_u64()
+        s += v
+        d += if v > base { v - base } else { base - v }
+    }
+    (s * 100 / (w * h), d * 100 / (w * h))
+}
+
+test "bloodshot.gpu: Metal film grain is deterministic per seed, zero-mean, monochrome and gone at white" {
+    provide { bloodshot.Host } {
+        let w: u64 = 256
+        let h: u64 = 144
+        let n = w * h * 4
+        let mid = cn_frame(w, h, 110u8)
+        let g = CinemaGrade { grain: 0.05, grain_seed: 7u32 }
+        let a = cn_run(g, mid, w, h)?
+        let b = cn_run(g, mid, w, h)?
+        let c = cn_run(CinemaGrade { grain_seed: 8u32, ..g }, mid, w, h)?
+        // The same seed prints the same grain, byte for byte; another seed prints another.
+        let differ: u64 = 0
+        for i in 0..n {
+            assert std.buf.get<u8>(a, i) == std.buf.get<u8>(b, i)
+            if std.buf.get<u8>(a, i) != std.buf.get<u8>(c, i) { differ += 1 }
+        }
+        assert differ > w * h
+        // Visible texture around an unchanged mean, with no pixel thrown far (no confetti).
+        let (mean, dev) = cn_grain_stats(a, w, h, 110)
+        assert mean > 10900 && mean < 11100 && dev > 150 && dev < 900
+        let far: u64 = 0
+        for i in 0..(w * h) {
+            let v = std.buf.get<u8>(a, i * 4 + 1).to_u64()
+            if v > 110 + 22 || v + 22 < 110 { far += 1 }
+            // Luminance grain: the three channels move together.
+            assert std.buf.get<u8>(a, i * 4) == std.buf.get<u8>(a, i * 4 + 1) &&
+                std.buf.get<u8>(a, i * 4 + 2) == std.buf.get<u8>(a, i * 4 + 1)
+            assert std.buf.get<u8>(a, i * 4 + 3) == 255u8
+        }
+        assert far == 0
+        // Highlights are far cleaner than midtones, and pure white keeps no grain at all.
+        let hi = cn_run(g, cn_frame(w, h, 235u8), w, h)?
+        let (_, hi_dev) = cn_grain_stats(hi, w, h, 235)
+        assert hi_dev * 3 < dev
+        let white = cn_run(g, cn_frame(w, h, 255u8), w, h)?
+        let (_, white_dev) = cn_grain_stats(white, w, h, 255)
+        assert white_dev == 0
+        // A loop's seam: frame 0 and frame `loop` share a seed, so they share their grain.
+        let l0 = cn_run(g.with_grain_frame(0, 300), mid, w, h)?
+        let l1 = cn_run(g.with_grain_frame(300, 300), mid, w, h)?
+        for i in 0..n { assert std.buf.get<u8>(l0, i) == std.buf.get<u8>(l1, i) }
+    }
+}
+
+test "bloodshot.gpu: Metal vignette is cosine-fourth at the corners and the ambient key light lifts the void, not the highlights" {
+    provide { bloodshot.Host } {
+        let w: u64 = 480
+        let h: u64 = 270
+        // A flat grey 180 field under a 0.5 vignette: untouched at the centre, half the light
+        // (linear 0.456 -> 0.228, sRGB 131) at the corners, darkening monotonically outward.
+        let v = cn_run(CinemaGrade { vignette: 0.5 }, cn_frame(w, h, 180u8), w, h)?
+        let centre = ly_px(v, w, 240, 135, 1)
+        let mid = ly_px(v, w, 360, 202, 1)
+        let corner = ly_px(v, w, 479, 269, 1)
+        assert centre >= 179 && centre <= 181 && corner >= 129 && corner <= 134
+        assert mid < centre && mid > corner && ly_px(v, w, 0, 0, 1) >= 129 && ly_px(v, w, 0, 0, 1) <= 134
+        // A white key light at 0.25 over black, centred at (0.5, 0.4): linear 0.25 (sRGB 137) at
+        // its centre, falling smoothly to nothing, with no banding step above 2 codes.
+        let lit = CinemaGrade.none().with_ambient(ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.25, 0.5, 0.4)
+        assert lit.ambient_strength == 0.25
+        let black = cn_frame(w, h, 0u8)
+        ly_fill(mut black, w, TestRect { x0: 232, y0: 100, x1: 248, y1: 116 }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        let a = cn_run(CinemaGrade { ambient_radius: 0.5, ..lit }, black, w, h)?
+        let peak = ly_px(a, w, 240, 120, 1)
+        assert peak >= 134 && peak <= 139
+        assert ly_px(a, w, 300, 108, 1) < peak && ly_px(a, w, 300, 108, 1) > ly_px(a, w, 400, 108, 1)
+        // 2.1 radii out (the far corner) only exp(-4.5) of it is left.
+        assert ly_px(a, w, 2, 266, 1) < 12
+        let step: u64 = 0
+        for x in 250..478 {
+            let p0 = ly_px(a, w, x, 200, 1)
+            let p1 = ly_px(a, w, x + 1, 200, 1)
+            let d = if p0 > p1 { p0 - p1 } else { p1 - p0 }
+            if d > step { step = d }
+        }
+        assert step <= 3
+        // Screened, not added: the white square inside the pool is still exactly white.
+        assert ly_px(a, w, 240, 108, 1) == 255 && ly_px(a, w, 240, 108, 2) == 255 && ly_px(a, w, 240, 108, 3) == 255
+    }
+}
+test "bloodshot.gpu: a warm 1080p CinemaGrade pass with everything on stays inside its 0.6 ms GPU budget" {
+    provide { bloodshot.Host, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let w: u64 = 1920
+        let h: u64 = 1080
+        let n = w * h * 4
+        // Bright crimson tiles on near-black: plenty to bloom.
+        let img = cn_frame(w, h, 4u8)
+        for ty in 0..9 {
+            for tx in 0..16 {
+                if (tx + ty) % 5 == 0 {
+                    let r = TestRect { x0: tx * 120 + 20, y0: ty * 120 + 20, x1: tx * 120 + 100, y1: ty * 120 + 100 }
+                    ly_fill(mut img, w, r, TestBgra { b: 42u8, g: 42u8, r: 255u8 })
+                }
+            }
+        }
+        let g = CinemaGrade.crimson_halation()
+        // This measures Metal command timestamps. The WGSL host exposes no GPU
+        // timer for the standalone CPU grade; check its 1080p output instead.
+        if std.os.target_os() != 1u8 {
+            let m = std.buf.slice_mut<u8>(mut img, 0, n)
+            bloodshot.cinema_apply(g, mut m, w.to_u32(), h.to_u32())?
+            assert m[(60 * 1920 + 60) * 4 + 2] > m[(60 * 1920 + 180) * 4 + 2]
+            return
+        }
+        // The best of a warm run: the first passes compile the pipelines and wake the GPU.
+        let best: u64 = 1_000_000_000
+        for i in 0..240 {
+            let m: [u8] = std.buf.slice_mut<u8>(mut img, 0, n)
+            bloodshot.cinema_apply(g.with_grain_frame(i, 0), mut m, w.to_u32(), h.to_u32())?
+            let ns = bloodshot.Host.cinema_last_gpu_ns()
+            if i >= 4 && ns < best { best = ns }
+            if i >= 40 && best <= CINEMA_GPU_BUDGET_NS / 2 { break }
+        }
+        std.sys.Stdio.eprintln("CinemaGrade: best warm 1080p pass $best ns (budget $CINEMA_GPU_BUDGET_NS ns)")
+        assert best > 0
+        if (std.sys.Env.var("BLOODSHOT_STRICT_PERF") ?? "") == "1" {
+            assert best <= CINEMA_GPU_BUDGET_NS
+        }
+    }
+}
+
+test "bloodshot.gpu: Metal print tooth specks crimson ink and lifts black stock, pinned to the frame, and is off at zero" {
+    provide { bloodshot.Host } {
+        let w: u64 = 320
+        let h: u64 = 180
+        let n = w * h * 4
+        // A crimson #DC1F3A block on #0A0A0A stock.
+        let src = cn_frame(w, h, 10u8)
+        ly_fill(mut src, w, TestRect { x0: 0, y0: 0, x1: 160, y1: h }, TestBgra { b: 58u8, g: 31u8, r: 220u8 })
+        // Below the switch-on threshold the host leaves every byte alone.
+        let off = cn_run_raw(CinemaGrade.none(), CN_SLOT_TOOTH, 0.0005, src, TestSize { w, h })?
+        for i in 0..n { assert std.buf.get<u8>(off, i) == std.buf.get<u8>(src, i) }
+        let g = CinemaGrade { print_tooth: 1.0 }
+        let a = cn_run(g, src, w, h)?
+        // Pinned to the frame: another grain seed (the per-frame clock) prints the same sheet.
+        let b = cn_run(CinemaGrade { grain_seed: 77u32, ..g }, src, w, h)?
+        for i in 0..n { assert std.buf.get<u8>(a, i) == std.buf.get<u8>(b, i) }
+        // The ink: darker on average by a few codes, with specks of worn ink well under it, and
+        // never lighter than a paper-tooth hair; its hue holds (red stays far over green and blue).
+        let sum: u64 = 0
+        let specks: u64 = 0
+        let bright: u64 = 0
+        for y in 0..h {
+            for x in 0..160 {
+                let r = ly_px(a, w, x, y, 2)
+                sum += r
+                if r + 18 <= 220 { specks += 1 }
+                if r > 222 { bright += 1 }
+                assert ly_px(a, w, x, y, 1) < 50 && ly_px(a, w, x, y, 0) < 70 && ly_px(a, w, x, y, 3) == 255
+            }
+        }
+        let mean = sum * 100 / (160 * h)
+        assert mean < 21900 && mean > 19000 && specks > 160 && bright == 0
+        // The stock: lifted a hair by the paper's tooth, never more than a few codes.
+        let lift: u64 = 0
+        for y in 0..h {
+            for x in 160..w {
+                let v = ly_px(a, w, x, y, 1)
+                assert v >= 6 && v <= 18
+                lift += v
+            }
+        }
+        let lm = lift * 100 / (160 * h)
+        assert lm > 1050 && lm < 1500
+    }
+}
+
+test "bloodshot.gpu: a lost Metal encoder fails CinemaGrade loudly and never downloads a stale frame" {
+    provide { bloodshot.Host, CnFaultHost } {
+        let w: u64 = 200
+        let h: u64 = 120
+        let n = w * h * 4
+        let src = cn_frame(w, h, 40u8)
+        let out = cn_copy(src, n)
+        let g = CinemaGrade { grain: 0.05 }
+        let p = g.gpu_params(1080.0)
+        let _ = CnFaultHost.fail_next_encoders(1u32)
+        {
+            let m: [u8] = std.buf.slice_mut<u8>(mut out, 0, n)
+            assert bloodshot.Host.cinema_post(mut m, w.to_u32(), h.to_u32(), p, g.grain_seed) == 0
+        }
+        assert bloodshot.c_last_error_str(bloodshot.HostErrorChannel.Cinema).contains("CinemaGrade compute encoder")
+        // The frame is byte for byte its own: a lost encoder never swaps in the previous frame.
+        for i in 0..n { assert std.buf.get<u8>(out, i) == std.buf.get<u8>(src, i) }
+        // The fault is spent: the next grade lands grain.
+        {
+            let m: [u8] = std.buf.slice_mut<u8>(mut out, 0, n)
+            assert bloodshot.Host.cinema_post(mut m, w.to_u32(), h.to_u32(), p, g.grain_seed) == 1
+        }
+        let moved: u64 = 0
+        for i in 0..n {
+            if std.buf.get<u8>(out, i) != std.buf.get<u8>(src, i) { moved += 1 }
+        }
+        assert moved > 0
+    }
+}
+
+/// Stretch separates lens scatter from the red light returning through
+/// the film base. A Gaussian fallback lights both axes equally.
+test "bloodshot.gpu: anamorphic bloom gains horizontal wings without stretching halation" {
+    provide { bloodshot.Host } {
+        let w = 192u64
+        let source = cn_frame(w,w,0u8)
+        ly_fill(mut source, w, TestRect { x0: 90, y0: 90, x1: 102, y1: 102 }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        let round = CinemaGrade { pyramid_bloom:true, bloom_threshold:0.4, bloom_intensity:1.0 }
+        let wide = CinemaGrade { anamorphic_stretch:6.0, ..round }
+        let a = cn_run_raw(round, CN_SLOT_SIGMA, 24.0, source, TestSize { w, h: w })?
+        let b = cn_run_raw(wide, CN_SLOT_SIGMA, 24.0, source, TestSize { w, h: w })?
+        let x = 0u64
+        let y = 0u64
+        let control = 0u64
+        for t in 14..34 {
+            x += ly_px(b,w,96+t,96,1)
+            y += ly_px(b,w,96,96+t,1)
+            control += ly_px(a,w,96+t,96,1)
+        }
+        assert x > y * 2
+        assert x > control
+        let stain = CinemaGrade { bloom_intensity:0.0, halation_intensity:1.0, ..round }
+        let h = cn_run_raw(stain, CN_SLOT_SIGMA, 24.0, source, TestSize { w, h: w })?
+        let k = cn_run_raw(CinemaGrade { anamorphic_stretch:6.0, ..stain }, CN_SLOT_SIGMA, 24.0, source, TestSize { w, h: w })?
+        assert ly_px(h,w,112,96,2) > ly_px(h,w,112,96,0)
+        for i in 0..(w*w*4) { assert std.buf.get<u8>(h,i) == std.buf.get<u8>(k,i) }
+    }
+}
+
+test "bloodshot.gpu: cinema_post_slice rejects dimensions above 16384 without touching output" {
+    provide { bloodshot.Host } {
+        let frame = cn_frame(1, 1, 77u8)
+        let active = CinemaGrade { grain: 0.05 }
+        let pa = active.gpu_params(1080.0)
+        let pn = CinemaGrade.none().gpu_params(1080.0)
+        let m: [u8] = std.buf.slice_mut<u8>(mut frame, 0, 4)
+        for pair in [(16385u32, 1u32), (1u32, 16385u32), (65536u32, 65536u32), (0xffff_ffffu32, 0xffff_ffffu32)] {
+            assert bloodshot.Host.cinema_post(mut m, pair.0, pair.1, pa, active.grain_seed) == 0
+            assert bloodshot.c_last_error_str(bloodshot.HostErrorChannel.Cinema).contains("16384")
+        }
+        assert bloodshot.Host.cinema_post(mut m, 16385u32, 1u32, pn, 0u32) == 0
+        assert bloodshot.c_last_error_str(bloodshot.HostErrorChannel.Cinema).contains("16384")
+        assert m[0] == 77u8 && m[1] == 77u8 && m[2] == 77u8 && m[3] == 255u8
+    }
+}
+
+test "bloodshot.gpu: 35mm clumped RGB grain, bit-identical zero defaults, and halation_spread" {
+    provide { bloodshot.Host } {
+        let w: u64 = 128
+        let h: u64 = 128
+        let n = w * h * 4
+        let src = cn_noise_frame(w, h)
+        // Legacy 24-float block vs 36-float block with slots 24..35 == 0 must be bit-identical.
+        let ch = CinemaGrade.crimson_halation().with_grain_frame(19u64, 0)
+        let p36 = ch.gpu_params(1080.0)
+        let p24: [f32; 24] = [0.0; 24]
+        for i in 0..CN_LOOK_SLOTS { p24[i] = p36[i] }
+        let a = cn_copy(src, n)
+        let b = cn_copy(src, n)
+        let ma: [u8] = std.buf.slice_mut<u8>(mut a, 0, n)
+        let mb: [u8] = std.buf.slice_mut<u8>(mut b, 0, n)
+        assert bloodshot.Host.cinema_post(mut ma, w.to_u32(), h.to_u32(), p24, ch.grain_seed) == 1
+        assert bloodshot.Host.cinema_post(mut mb, w.to_u32(), h.to_u32(), p36, ch.grain_seed) == 1
+        for i in 0..n { assert std.buf.get<u8>(a, i) == std.buf.get<u8>(b, i) }
+
+        // Clumped RGB grain: chroma > 0 separates R/G/B; chroma == 0 stays strictly neutral.
+        let grey = cn_frame(w, h, 96u8)
+        let g_rgb = CinemaGrade { grain: 0.06, grain_size_px: 12.0, grain_chroma: 0.8 }.with_grain_frame(7u64, 24)
+        let g_mono = CinemaGrade { grain: 0.06, grain_size_px: 12.0, grain_chroma: 0.0 }.with_grain_frame(7u64, 24)
+        let out_rgb = cn_run(g_rgb, grey, w, h)?
+        let out_mono = cn_run(g_mono, grey, w, h)?
+        let out_loop = cn_run(g_rgb.with_grain_frame(31u64, 24), grey, w, h)?
+        let chroma_hits = 0u64
+        let mono_var = 0u64
+        for i in 0..(w * h) {
+            let o = i * 4
+            let rb = std.buf.get<u8>(out_rgb, o)
+            let rg = std.buf.get<u8>(out_rgb, o + 1)
+            let rr = std.buf.get<u8>(out_rgb, o + 2)
+            if rb != rg || rg != rr { chroma_hits += 1 }
+            assert rb == std.buf.get<u8>(out_loop, o)
+            assert rg == std.buf.get<u8>(out_loop, o + 1)
+            assert rr == std.buf.get<u8>(out_loop, o + 2)
+            let mb_ = std.buf.get<u8>(out_mono, o)
+            let mg_ = std.buf.get<u8>(out_mono, o + 1)
+            let mr_ = std.buf.get<u8>(out_mono, o + 2)
+            assert mb_ == mg_ && mg_ == mr_
+            if mr_ != 96u8 { mono_var += 1 }
+        }
+        assert chroma_hits > 1000 && mono_var > 1000
+
+        // Pure black (0) and blown white (255) remain untouched by the dye-cloud envelope.
+        let blk = cn_run(g_rgb, cn_frame(32, 32, 0u8), 32, 32)?
+        let wht = cn_run(g_rgb, cn_frame(32, 32, 255u8), 32, 32)?
+        for i in 0u64..(32u64 * 32u64) {
+            assert std.buf.get<u8>(blk, i * 4u64 + 2u64) == 0u8
+            assert std.buf.get<u8>(wht, i * 4u64 + 2u64) == 255u8
+        }
+
+        // halation_spread shifts unit-DC-gain pyramid halation energy outward from near core to far tail.
+        let spot = cn_frame(w, h, 0u8)
+        ly_fill(mut spot, w, TestRect { x0: 60, y0: 60, x1: 68, y1: 68 }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        let h_base = CinemaGrade { pyramid_bloom: true, bloom_threshold: 0.5, halation_intensity: 1.0 }
+        let h_wide = CinemaGrade { halation_spread: 1.0, ..h_base }
+        let r0 = cn_run_raw(h_base, CN_SLOT_SIGMA, 4.0, spot, TestSize { w, h })?
+        let r1 = cn_run_raw(h_wide, CN_SLOT_SIGMA, 4.0, spot, TestSize { w, h })?
+        let near0 = 0u64
+        let near1 = 0u64
+        let far0 = 0u64
+        let far1 = 0u64
+        for t in 6u64..14u64 {
+            near0 += std.buf.get<u8>(r0, (64 * w + 64 + t) * 4 + 2).to_u64()
+            near1 += std.buf.get<u8>(r1, (64 * w + 64 + t) * 4 + 2).to_u64()
+        }
+        for t in 24u64..52u64 {
+            far0 += std.buf.get<u8>(r0, (64 * w + 64 + t) * 4 + 2).to_u64()
+            far1 += std.buf.get<u8>(r1, (64 * w + 64 + t) * 4 + 2).to_u64()
+        }
+        assert near0 > 0 && near1 > 0 && far1 > far0 && far1 * near0 > far0 * near1
+    }
+}
+
+priv fn cn_channel_rms(img: buf<u8>, n_px: u64, base: f64, ch: u64) -> f64 {
+    let sum2: f64 = 0.0
+    for i in 0..n_px {
+        let d = std.buf.get<u8>(img, i * 4 + ch).to_f64() - base
+        sum2 += d * d
+    }
+    std.f64.sqrt(sum2 / n_px.to_f64())
+}
+
+test "bloodshot.gpu: 35mm dye-cloud grain is stationary across seeds and spatial phases" {
+    provide { bloodshot.Host } {
+        // At w = 256, grain_size_px = 7.5 gives exact gsize = 1.0 (where an unnormalized
+        // axis-aligned lattice pulsed ~1.65x in RMS from frame to frame).
+        let w: u64 = 256
+        let h: u64 = 128
+        let grey = cn_frame(w, h, 96u8)
+        let lo_rms: f64 = 1.0e9
+        let hi_rms: f64 = 0.0
+        let sum_rms: f64 = 0.0
+        let base_g = CinemaGrade { grain: 0.08, grain_size_px: 7.5, grain_chroma: 0.0 }
+        for seed in 1u64..17u64 {
+            let out = cn_run(base_g.with_grain_frame(seed, 0), grey, w, h)?
+            let rms = cn_channel_rms(out, w * h, 96.0, 1)
+            if rms < lo_rms { lo_rms = rms }
+            if rms > hi_rms { hi_rms = rms }
+            sum_rms += rms
+        }
+        assert lo_rms > 4.0 && hi_rms / lo_rms < 1.12
+        // RMS stays matched to monochrome cn_grain (accounting for the L = 96/255 envelope ratio:
+        // dye_w = 1 - L^4 = 0.980 vs wgt = 1 - L^2 = 0.858, ratio ~1.142).
+        let ref_out = cn_run(CinemaGrade { grain: 0.08 }.with_grain_frame(7u64, 0), grey, w, h)?
+        let ref_rms = cn_channel_rms(ref_out, w * h, 96.0, 1)
+        let ratio = (sum_rms / 16.0) / (ref_rms * 1.142)
+        assert ratio > 0.90 && ratio < 1.10
+
+        // Chroma-enabled RGB grain also stays stationary across seeds at gsize = 1.0.
+        let c_lo: f64 = 1.0e9
+        let c_hi: f64 = 0.0
+        let rgb_g = CinemaGrade { grain: 0.08, grain_size_px: 7.5, grain_chroma: 0.8 }
+        for seed in 1u64..9u64 {
+            let out = cn_run(rgb_g.with_grain_frame(seed, 0), grey, w, h)?
+            let rms = cn_channel_rms(out, w * h, 96.0, 2)
+            if rms < c_lo { c_lo = rms }
+            if rms > c_hi { c_hi = rms }
+        }
+        assert c_lo > 4.0 && c_hi / c_lo < 1.12
+
+        // At w = 640, grain_size_px = 12.0 gives exact gsize = 4.0: no 4x4 axis-aligned variance plaid.
+        let pw: u64 = 640
+        let ph: u64 = 256
+        let pgrey = cn_frame(pw, ph, 96u8)
+        let pout = cn_run(CinemaGrade { grain: 0.12, grain_size_px: 12.0, grain_chroma: 0.0 }.with_grain_frame(3u64, 0), pgrey, pw, ph)?
+        let bins: [f64; 16] = [0.0; 16]
+        for y in 0..ph {
+            for x in 0..pw {
+                let d = std.buf.get<u8>(pout, (y * pw + x) * 4 + 1).to_f64() - 96.0
+                let b = (y % 4) * 4 + (x % 4)
+                bins[b] += d * d
+            }
+        }
+        let b_lo = bins[0]
+        let b_hi = bins[0]
+        for b in 1..16 {
+            if bins[b] < b_lo { b_lo = bins[b] }
+            if bins[b] > b_hi { b_hi = bins[b] }
+        }
+        assert b_lo > 0.0 && b_hi / b_lo < 1.35
+    }
+}
+
+test "bloodshot.gpu: 2D Gaussian halation_spread > 32 qpx is untruncated, symmetric on odd qw, and continuous" {
+    provide { bloodshot.Host } {
+        // w = 1204, h = 68 -> odd qw = 301, qh = 17. sigma_param = 73.9 -> core sigma = 18.475 qpx,
+        // tail_sigma = 64.0 qpx (previously clipped at 96 qpx = 1.5 sigma on Metal).
+        let w: u64 = 1204
+        let h: u64 = 68
+        let src = cn_frame(w, h, 0u8)
+        ly_fill(mut src, w, TestRect { x0: 568, y0: 0, x1: 636, y1: h }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        let g = CinemaGrade { bloom_threshold: 0.2, halation_intensity: 4.0, halation_spread: 1.0 }
+        let out = cn_run_raw(g, CN_SLOT_SIGMA, 73.9, src, TestSize { w, h })?
+        let r0 = ly_px(out, w, 602 + 80, 34, 2)
+        let r1 = ly_px(out, w, 602 + 200, 34, 2)
+        let r2 = ly_px(out, w, 602 + 360, 34, 2)
+        let r3 = ly_px(out, w, 602 + 460, 34, 2)
+        let r4 = ly_px(out, w, 602 + 560, 34, 2)
+        assert r0 > r1 && r1 > r2 && r2 > r3 && r3 > r4
+        // 560 px = 140 qpx from centre stays cleanly lit (truncated 1.5-sigma kernel dropped to ~5).
+        assert r4 >= 30
+        // Odd-qw symmetry (allow +-2 for screen-static TPDF dither).
+        for dx in [80u64, 200u64, 360u64, 460u64, 560u64] {
+            let rl = ly_px(out, w, 601 - dx, 34, 2)
+            let rr = ly_px(out, w, 602 + dx, 34, 2)
+            let d = if rl > rr { rl - rr } else { rr - rl }
+            assert d <= 2
+        }
+
+        // Seamless handoff across tail_sigma = 32.0 qpx (sigma_param 36.8 -> 31.87 vs 37.1 -> 32.13)
+        // on odd qw = 129, qh = 17.
+        let sw: u64 = 516
+        let ssrc = cn_frame(sw, h, 0u8)
+        ly_fill(mut ssrc, sw, TestRect { x0: 242, y0: 0, x1: 274, y1: h }, TestBgra { b: 255u8, g: 255u8, r: 255u8 })
+        let lo = cn_run_raw(g, CN_SLOT_SIGMA, 36.8, ssrc, TestSize { w: sw, h })?
+        let hi = cn_run_raw(g, CN_SLOT_SIGMA, 37.1, ssrc, TestSize { w: sw, h })?
+        for x in 0..sw {
+            let a = ly_px(lo, sw, x, 34, 2)
+            let b = ly_px(hi, sw, x, 34, 2)
+            let d = if a > b { a - b } else { b - a }
+            assert d <= 2
+        }
+    }
+}

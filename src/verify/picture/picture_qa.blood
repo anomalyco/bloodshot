@@ -1,0 +1,629 @@
+/// Pure-Blood WCAG 2.3.1 photosensitivity and picture-health scanner (`PictureQaScanner`).
+///
+/// Streams sRGB RGB8 frames at a known frame rate and checks:
+/// - **General flash:** opposing WCAG 2.x relative-luminance transitions `dL >= 0.10` where the
+///   darker state is `< 0.80`, counting `> 3` flashes (opposing pairs) in any 1 s sliding window.
+/// - **Saturated red flash:** transitions to or from `R / (R + G + B) >= 0.8` crossing
+///   `d(max(0, (R - G - B) * 320)) >= 20` in both directions, `> 3` flashes in any 1 s window.
+/// - **Spatial scopes:** full-frame (`>= 25%`), local `341x256` window scaled proportionally from
+///   WCAG's `1024x768` reference (10 x 7.5 deg FOV, `>= 25%`), plus a configurable strict
+///   small-patch warning reporting exact frame span, peak flash rate, and peak `(x, y, w, h)` bbox.
+/// - **Picture health:** leading/trailing black-frame runs, crushed low-luma spans, and
+///   near-duplicate/frozen-frame runs (advisory warnings by default, optionally fatal).
+namespace bloodshot
+
+priv const FLASH_BIT_GEN_UP: u8 = 1u8
+priv const FLASH_BIT_GEN_DN: u8 = 2u8
+priv const FLASH_BIT_RED_UP: u8 = 4u8
+priv const FLASH_BIT_RED_DN: u8 = 8u8
+
+/// Per-cell streaming state: previous linear RGB, flash hysteresis extrema, and 1 s ring counts
+/// (40 bytes, 4-byte aligned, zero padding).
+@derive(Copy)
+priv struct QaCellState {
+    prev_r: f32 = 0.0
+    prev_g: f32 = 0.0
+    prev_b: f32 = 0.0
+    l_min: f32 = 0.0
+    l_max: f32 = 0.0
+    r_min: f32 = 0.0
+    r_max: f32 = 0.0
+    gen_up: u16 = 0u16
+    gen_dn: u16 = 0u16
+    red_up: u16 = 0u16
+    red_dn: u16 = 0u16
+    l_dir: i8 = 0i8
+    r_dir: i8 = 0i8
+    r_min_sat: bool = false
+    r_max_sat: bool = false
+}
+
+/// Streaming WCAG 2.3.1 photosensitivity and picture-health scanner.
+pub struct PictureQaScanner {
+    priv width: u32
+    priv height: u32
+    priv fps: f64
+    priv cfg: PictureQaConfig
+    priv gw: u64
+    priv gh: u64
+    priv gwin_w: u64
+    priv gwin_h: u64
+    priv win_frames: u64
+    priv lut: Vec<f32>
+    priv frames: u64
+    // Per-cell previous linear RGB, hysteresis extrema, and running 1-second transition counts.
+    priv cells: Vec<QaCellState>
+    // 1-second circular ring of 4-bit per-cell transition flags (length `cells * win_frames`).
+    priv ring: Vec<u8>
+    // Scratch mask and (gw+1)*(gh+1) integral image.
+    priv mask: Vec<u8>
+    priv integral: Vec<u32>
+    // Accumulated flash metrics.
+    priv peak_gen_rate: u32
+    priv peak_red_rate: u32
+    priv flash_spans: Vec<FlashSpan>
+    // Picture-health running state.
+    priv in_black_head: bool
+    priv black_head_frames: u64
+    priv black_tail_frames: u64
+    priv low_run_len: u64
+    priv low_run_start: u64
+    priv low_run_sum: f64
+    priv low_luma_spans: Vec<FrameSpan>
+    priv freeze_run_len: u64
+    priv freeze_run_start: u64
+    priv freeze_run_max_mad: f32
+    priv frozen_spans: Vec<FrameSpan>
+}
+
+/// Exact WCAG 2.x sRGB byte -> linear transfer function (0.04045 threshold; identical to 0.03928 on 8-bit).
+priv fn build_wcag_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        let cs = i.to_f64() / 255.0
+        let lin = if cs <= 0.04045 { cs / 12.92 } else { std.f64.pow((cs + 0.055) / 1.055, 2.4) }
+        lut.push(lin.to_f32())
+    }
+    lut
+}
+
+priv fn scaled_dim(dim: u64, num: u64, den: u64) -> u64 {
+    if dim == 0 { return 1 }
+    let v = (dim * num + den / 2) / den
+    if v == 0 { 1 } else if v > dim { dim } else { v }
+}
+
+/// Creates a streaming scanner for `width x height` sRGB RGB8 frames at `fps`.
+pub fn PictureQaScanner.new(width: u32, height: u32, fps: f64, config: PictureQaConfig) -> PictureQaScanner {
+    let safe_fps = if std.f64.is_finite(fps) && fps > 0.0 { fps } else { 60.0 }
+    let mgw = if config.max_grid_w == 0u32 { 64u64 } else { config.max_grid_w.to_u64() }
+    let mgh = if config.max_grid_h == 0u32 { 48u64 } else { config.max_grid_h.to_u64() }
+    let wu = if width == 0u32 { 1u64 } else { width.to_u64() }
+    let hu = if height == 0u32 { 1u64 } else { height.to_u64() }
+    let gw = if wu < mgw { wu } else { mgw }
+    let gh = if hu < mgh { hu } else { mgh }
+    let cells = gw * gh
+    // WCAG 2.3.1: 341x256 px region on a 1024x768 reference display (10 x 7.5 deg FOV).
+    let gwin_w = scaled_dim(gw, 341, 1024)
+    let gwin_h = scaled_dim(gh, 256, 768)
+    let wf_raw = std.f64.floor(safe_fps + 0.5).to_u64()
+    let win_frames = if wf_raw == 0 { 1 } else if wf_raw > 480 { 480 } else { wf_raw }
+    PictureQaScanner {
+        width
+        height
+        fps: safe_fps
+        cfg: config.clone()
+        gw
+        gh
+        gwin_w
+        gwin_h
+        win_frames
+        lut: build_wcag_srgb_lut()
+        frames: 0
+        cells: Vec.filled(cells, QaCellState {})
+        ring: Vec.filled(cells * win_frames, 0u8)
+        mask: Vec.filled(cells, 0u8)
+        integral: Vec.filled((gw + 1) * (gh + 1), 0u32)
+        peak_gen_rate: 0u32
+        peak_red_rate: 0u32
+        flash_spans: []
+        in_black_head: true
+        black_head_frames: 0
+        black_tail_frames: 0
+        low_run_len: 0
+        low_run_start: 0
+        low_run_sum: 0.0
+        low_luma_spans: []
+        freeze_run_len: 0
+        freeze_run_start: 0
+        freeze_run_max_mad: 0.0
+        frozen_spans: []
+    }
+}
+
+@derive(Copy)
+priv struct CellBox { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+@derive(Copy)
+priv struct CellGrid { gw: u64, gh: u64, width: u32, height: u32 }
+
+@derive(Copy)
+priv struct FlashHit {
+    kind: FlashKind
+    scope: FlashScope
+    frame: u64
+    rate: u32
+    area_frac: f32
+    bbox: QaBounds
+    warning: bool
+}
+
+priv fn cell_box_to_px(b: CellBox, g: CellGrid) -> QaBounds {
+    let wu = g.width.to_u64()
+    let hu = g.height.to_u64()
+    let x0 = (b.x0 * wu) / g.gw
+    let y0 = (b.y0 * hu) / g.gh
+    let x1 = ((b.x1 + 1) * wu + g.gw - 1) / g.gw
+    let y1 = ((b.y1 + 1) * hu + g.gh - 1) / g.gh
+    let cx1 = if x1 > wu { wu } else { x1 }
+    let cy1 = if y1 > hu { hu } else { y1 }
+    let bw = if cx1 > x0 { cx1 - x0 } else { 1 }
+    let bh = if cy1 > y0 { cy1 - y0 } else { 1 }
+    QaBounds { x: x0.to_u32(), y: y0.to_u32(), w: bw.to_u32(), h: bh.to_u32() }
+}
+
+priv fn record_flash_hit(mut spans: Vec<FlashSpan>, h: FlashHit) {
+    let n = spans.len()
+    for rev in 0..n {
+        let idx = n - 1 - rev
+        let prev = spans[idx]
+        if prev.kind == h.kind && prev.scope == h.scope && prev.end_frame + 1 == h.frame {
+            let best_rate = if h.rate > prev.peak_flashes_per_s { h.rate } else { prev.peak_flashes_per_s }
+            let better_area = h.area_frac > prev.peak_area_frac
+            let best_frac = if better_area { h.area_frac } else { prev.peak_area_frac }
+            let best_box = if better_area { h.bbox } else { prev.bbox }
+            spans[idx] = FlashSpan {
+                end_frame: h.frame
+                peak_flashes_per_s: best_rate
+                peak_area_frac: best_frac
+                bbox: best_box
+                ..prev
+            }
+            return
+        }
+        if prev.end_frame + 1 < h.frame { break }
+    }
+    spans.push(FlashSpan {
+        kind: h.kind
+        scope: h.scope
+        start_frame: h.frame
+        end_frame: h.frame
+        peak_flashes_per_s: h.rate
+        peak_area_frac: h.area_frac
+        bbox: h.bbox
+        warning: h.warning
+    })
+}
+
+priv fn eval_flash_channel(mut sc: PictureQaScanner, kind: FlashKind, frame: u64) {
+    let gw = sc.gw
+    let gh = sc.gh
+    let cells = gw * gh
+    let limit = sc.cfg.max_flashes_per_s
+    let total_viol: u64 = 0
+    let max_rate: u32 = 0u32
+    let is_red = kind is FlashKind.SaturatedRed
+    let all_x0: u64 = gw
+    let all_y0: u64 = gh
+    let all_x1: u64 = 0
+    let all_y1: u64 = 0
+
+    for gy in 0..gh {
+        let row = gy * gw
+        for gx in 0..gw {
+            let c = row + gx
+            let st = sc.cells[c]
+            let u = if is_red { st.red_up.to_u32() } else { st.gen_up.to_u32() }
+            let d = if is_red { st.red_dn.to_u32() } else { st.gen_dn.to_u32() }
+            let rate = if u < d { u } else { d }
+            if rate > max_rate { max_rate = rate }
+            if rate > limit {
+                sc.mask[c] = 1u8
+                total_viol += 1
+                if gx < all_x0 { all_x0 = gx }
+                if gy < all_y0 { all_y0 = gy }
+                if gx > all_x1 { all_x1 = gx }
+                if gy > all_y1 { all_y1 = gy }
+            } else {
+                sc.mask[c] = 0u8
+            }
+        }
+    }
+
+    if is_red {
+        if max_rate > sc.peak_red_rate { sc.peak_red_rate = max_rate }
+    } else {
+        if max_rate > sc.peak_gen_rate { sc.peak_gen_rate = max_rate }
+    }
+    if total_viol == 0 { return }
+
+    // 2D prefix sum over the violating-cell mask for exact O(gw * gh) sliding-window maximum.
+    let stride = gw + 1
+    for gy in 0..gh {
+        let row_sum: u32 = 0u32
+        let m_row = gy * gw
+        let i_prev = gy * stride
+        let i_cur = (gy + 1) * stride
+        for gx in 0..gw {
+            row_sum = row_sum + sc.mask[m_row + gx].to_u32()
+            sc.integral[i_cur + gx + 1] = sc.integral[i_prev + gx + 1] + row_sum
+        }
+    }
+
+    let ww = sc.gwin_w
+    let wh = sc.gwin_h
+    let best_cnt: u32 = 0u32
+    let best_wx: u64 = 0
+    let best_wy: u64 = 0
+    for wy in 0..(gh - wh + 1) {
+        let r0 = wy * stride
+        let r1 = (wy + wh) * stride
+        for wx in 0..(gw - ww + 1) {
+            let cnt = sc.integral[r1 + wx + ww] + sc.integral[r0 + wx] - sc.integral[r0 + wx + ww] - sc.integral[r1 + wx]
+            if cnt > best_cnt {
+                best_cnt = cnt
+                best_wx = wx
+                best_wy = wy
+            }
+        }
+    }
+
+    let full_frac = total_viol.to_f32() / cells.to_f32()
+    let win_frac = best_cnt.to_f32() / (ww * wh).to_f32()
+
+    if full_frac >= sc.cfg.area_fraction {
+        let grid = CellGrid { gw, gh, width: sc.width, height: sc.height }
+        let bb = cell_box_to_px(CellBox { x0: all_x0, y0: all_y0, x1: all_x1, y1: all_y1 }, grid)
+        record_flash_hit(mut sc.flash_spans, FlashHit {
+            kind, scope: FlashScope.FullFrame, frame, rate: max_rate, area_frac: full_frac, bbox: bb, warning: false,
+        })
+        return
+    }
+
+    // Tight bbox and peak rate of violating cells inside the peak local window.
+    let lx0: u64 = gw
+    let ly0: u64 = gh
+    let lx1: u64 = 0
+    let ly1: u64 = 0
+    let local_rate: u32 = 0u32
+    for gy in best_wy..(best_wy + wh) {
+        let row = gy * gw
+        for gx in best_wx..(best_wx + ww) {
+            let c = row + gx
+            if sc.mask[c] != 0u8 {
+                if gx < lx0 { lx0 = gx }
+                if gy < ly0 { ly0 = gy }
+                if gx > lx1 { lx1 = gx }
+                if gy > ly1 { ly1 = gy }
+                let st = sc.cells[c]
+                let u = if is_red { st.red_up.to_u32() } else { st.gen_up.to_u32() }
+                let d = if is_red { st.red_dn.to_u32() } else { st.gen_dn.to_u32() }
+                let rate = if u < d { u } else { d }
+                if rate > local_rate { local_rate = rate }
+            }
+        }
+    }
+    let lbox = cell_box_to_px(CellBox { x0: lx0, y0: ly0, x1: lx1, y1: ly1 }, CellGrid { gw, gh, width: sc.width, height: sc.height })
+
+    if win_frac >= sc.cfg.area_fraction {
+        record_flash_hit(mut sc.flash_spans, FlashHit {
+            kind, scope: FlashScope.LocalWindow, frame, rate: local_rate, area_frac: win_frac, bbox: lbox, warning: false,
+        })
+    } else if sc.cfg.small_patch_fraction > 0.0 && win_frac >= sc.cfg.small_patch_fraction {
+        record_flash_hit(mut sc.flash_spans, FlashHit {
+            kind, scope: FlashScope.SmallPatch, frame, rate: local_rate, area_frac: win_frac, bbox: lbox,
+            warning: !sc.cfg.fail_on_small_patch,
+        })
+    }
+}
+
+priv fn flush_low_luma(mut sc: PictureQaScanner) {
+    let min_f = sc.cfg.min_low_luma_frames
+    if min_f > 0 && sc.low_run_len >= min_f {
+        let avg = (sc.low_run_sum / sc.low_run_len.to_f64()).to_f32()
+        sc.low_luma_spans.push(FrameSpan {
+            start_frame: sc.low_run_start
+            end_frame: sc.low_run_start + sc.low_run_len - 1
+            frames: sc.low_run_len
+            metric: avg
+        })
+    }
+    sc.low_run_len = 0
+    sc.low_run_sum = 0.0
+}
+
+priv fn flush_freeze(mut sc: PictureQaScanner) {
+    let min_f = sc.cfg.min_freeze_frames
+    if min_f > 0 && sc.freeze_run_len >= min_f {
+        sc.frozen_spans.push(FrameSpan {
+            start_frame: sc.freeze_run_start
+            end_frame: sc.freeze_run_start + sc.freeze_run_len - 1
+            frames: sc.freeze_run_len
+            metric: sc.freeze_run_max_mad
+        })
+    }
+    sc.freeze_run_len = 0
+    sc.freeze_run_max_mad = 0.0
+}
+
+@inline
+priv fn step_luma_hyst(mut st: QaCellState, lum: f32, dl: f32, dmax: f32) -> u8 {
+    let ld = st.l_dir
+    let next_dir: i8 = if ld == 0i8 {
+        if lum < st.l_min { st.l_min = lum }
+        if lum > st.l_max { st.l_max = lum }
+        if lum - st.l_min >= dl && st.l_min < dmax { 1i8 }
+        else if st.l_max - lum >= dl && lum < dmax { -1i8 }
+        else { 0i8 }
+    } else if ld > 0i8 {
+        if lum > st.l_max {
+            st.l_max = lum
+            0i8
+        } else if st.l_max - lum >= dl && lum < dmax { -1i8 } else { 0i8 }
+    } else {
+        if lum < st.l_min {
+            st.l_min = lum
+            0i8
+        } else if lum - st.l_min >= dl && st.l_min < dmax { 1i8 } else { 0i8 }
+    }
+    if next_dir == 0i8 { return 0u8 }
+    st.l_dir = next_dir
+    st.l_min = lum
+    st.l_max = lum
+    if next_dir > 0i8 { FLASH_BIT_GEN_UP } else { FLASH_BIT_GEN_DN }
+}
+
+@inline
+priv fn step_red_hyst(mut st: QaCellState, rv: f32, sat: bool, rmin_d: f32) -> u8 {
+    let rd = st.r_dir
+    let next_dir: i8 = if rd == 0i8 {
+        if rv < st.r_min {
+            st.r_min = rv
+            st.r_min_sat = sat
+        }
+        if rv > st.r_max {
+            st.r_max = rv
+            st.r_max_sat = sat
+        }
+        if rv - st.r_min >= rmin_d && (sat || st.r_min_sat) {
+            1i8
+        } else if st.r_max - rv >= rmin_d && (sat || st.r_max_sat) {
+            -1i8
+        } else {
+            0i8
+        }
+    } else if rd > 0i8 {
+        if rv > st.r_max {
+            st.r_max = rv
+            st.r_max_sat = sat
+            0i8
+        } else if st.r_max - rv >= rmin_d && (sat || st.r_max_sat) {
+            -1i8
+        } else {
+            0i8
+        }
+    } else {
+        if rv < st.r_min {
+            st.r_min = rv
+            st.r_min_sat = sat
+            0i8
+        } else if rv - st.r_min >= rmin_d && (sat || st.r_min_sat) {
+            1i8
+        } else {
+            0i8
+        }
+    }
+    if next_dir == 0i8 { return 0u8 }
+    st.r_dir = next_dir
+    st.r_min = rv
+    st.r_max = rv
+    st.r_min_sat = sat
+    st.r_max_sat = sat
+    if next_dir > 0i8 { FLASH_BIT_RED_UP } else { FLASH_BIT_RED_DN }
+}
+
+/// Feeds one tightly packed sRGB RGB8 frame (`width * height * 3` bytes) into the scanner.
+/// Buffers with mismatched length or zero dimensions are ignored.
+pub fn PictureQaScanner.push_rgb(mut sc: PictureQaScanner, rgb: [u8]) {
+    let wu = sc.width.to_u64()
+    let hu = sc.height.to_u64()
+    if wu == 0 || hu == 0 || rgb.len != wu * hu * 3 { return }
+
+    let f = sc.frames
+    let gw = sc.gw
+    let gh = sc.gh
+    let cells = gw * gh
+    let slot_base = (f % sc.win_frames) * cells
+    let is_first = f == 0
+
+    let luma_sum: f64 = 0.0
+    let max_luma: f32 = 0.0
+    let mad_sum: f64 = 0.0
+
+    for gy in 0..gh {
+        let y0 = (gy * hu) / gh
+        let y1_raw = ((gy + 1) * hu) / gh
+        let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1 }
+        let row = gy * gw
+        for gx in 0..gw {
+            let x0 = (gx * wu) / gw
+            let x1_raw = ((gx + 1) * wu) / gw
+            let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1 }
+            let sr_acc: f64 = 0.0
+            let sg_acc: f64 = 0.0
+            let sb_acc: f64 = 0.0
+            let cnt = (x1 - x0) * (y1 - y0)
+            for py in y0..y1 {
+                let p_row = py * wu
+                for px in x0..x1 {
+                    let off = (p_row + px) * 3
+                    let rl = sc.lut[rgb[off].to_u64()]
+                    let gl = sc.lut[rgb[off + 1].to_u64()]
+                    let bl = sc.lut[rgb[off + 2].to_u64()]
+                    let pl = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+                    if pl > max_luma { max_luma = pl }
+                    sr_acc = sr_acc + rl.to_f64()
+                    sg_acc = sg_acc + gl.to_f64()
+                    sb_acc = sb_acc + bl.to_f64()
+                }
+            }
+            let inv_c = 1.0 / cnt.to_f64()
+            let r = (sr_acc * inv_c).to_f32()
+            let g = (sg_acc * inv_c).to_f32()
+            let b = (sb_acc * inv_c).to_f32()
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            luma_sum = luma_sum + lum.to_f64()
+
+            let rgb_sum = r + g + b
+            let sat = rgb_sum > 0.0 && (r / rgb_sum) >= sc.cfg.red_ratio_min
+            let rv_raw = (r - g - b) * 320.0
+            let rv: f32 = if rv_raw > 0.0 { rv_raw } else { 0.0 }
+
+            let c = row + gx
+            let st = sc.cells[c]
+            // Evict the slot leaving the 1-second sliding window.
+            let old_bits = sc.ring[slot_base + c]
+            if old_bits != 0u8 {
+                if (old_bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up = st.gen_up - 1u16 }
+                if (old_bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn = st.gen_dn - 1u16 }
+                if (old_bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up = st.red_up - 1u16 }
+                if (old_bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn = st.red_dn - 1u16 }
+            }
+
+            let bits: u8 = 0u8
+            if is_first {
+                st.l_min = lum
+                st.l_max = lum
+                st.l_dir = 0i8
+                st.r_min = rv
+                st.r_max = rv
+                st.r_min_sat = sat
+                st.r_max_sat = sat
+                st.r_dir = 0i8
+            } else {
+                let dr = (r - st.prev_r).abs()
+                let dg = (g - st.prev_g).abs()
+                let db = (b - st.prev_b).abs()
+                mad_sum = mad_sum + ((dr + dg + db).to_f64() / 3.0)
+                let l_bit = step_luma_hyst(mut st, lum, sc.cfg.general_delta_l, sc.cfg.general_dark_max)
+                let r_bit = step_red_hyst(mut st, rv, sat, sc.cfg.red_delta_min)
+                bits = l_bit | r_bit
+            }
+
+            sc.ring[slot_base + c] = bits
+            if bits != 0u8 {
+                if (bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up = st.gen_up + 1u16 }
+                if (bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn = st.gen_dn + 1u16 }
+                if (bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up = st.red_up + 1u16 }
+                if (bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn = st.red_dn + 1u16 }
+            }
+            st.prev_r = r
+            st.prev_g = g
+            st.prev_b = b
+            sc.cells[c] = st
+        }
+    }
+
+    if !is_first {
+        eval_flash_channel(mut sc, FlashKind.General, f)
+        eval_flash_channel(mut sc, FlashKind.SaturatedRed, f)
+    }
+
+    // Picture health: black head/tail, crushed low-luma spans, and near-duplicate freezes.
+    let mean_luma = (luma_sum / cells.to_f64()).to_f32()
+    let is_black = mean_luma <= sc.cfg.black_luma_max && max_luma <= sc.cfg.black_peak_luma_max
+    if is_black {
+        if sc.in_black_head { sc.black_head_frames += 1 }
+        sc.black_tail_frames += 1
+    } else {
+        sc.in_black_head = false
+        sc.black_tail_frames = 0
+    }
+
+    let is_low = mean_luma <= sc.cfg.low_luma_max && max_luma <= sc.cfg.low_luma_peak_max
+    if is_low {
+        if sc.low_run_len == 0 { sc.low_run_start = f }
+        sc.low_run_len += 1
+        sc.low_run_sum = sc.low_run_sum + mean_luma.to_f64()
+    } else {
+        flush_low_luma(mut sc)
+    }
+
+    if !is_first {
+        let mad = (mad_sum / cells.to_f64()).to_f32()
+        if mad <= sc.cfg.freeze_mad_max {
+            if sc.freeze_run_len == 0 {
+                sc.freeze_run_start = f - 1
+                sc.freeze_run_len = 2
+                sc.freeze_run_max_mad = mad
+            } else {
+                sc.freeze_run_len += 1
+                if mad > sc.freeze_run_max_mad { sc.freeze_run_max_mad = mad }
+            }
+        } else {
+            flush_freeze(mut sc)
+        }
+    }
+
+    sc.frames = f + 1
+}
+
+/// Finalizes open spans and returns the `PictureQaReport`.
+pub fn PictureQaScanner.finish(mut sc: PictureQaScanner) -> PictureQaReport {
+    flush_low_luma(mut sc)
+    flush_freeze(mut sc)
+
+    let viols: u64 = 0
+    let fwarns: u64 = 0
+    for i in 0..sc.flash_spans.len() {
+        if sc.flash_spans[i].warning { fwarns += 1 } else { viols += 1 }
+    }
+
+    let bh_warn = sc.cfg.max_black_head_frames > 0 && sc.black_head_frames >= sc.cfg.max_black_head_frames
+    let bt_warn = sc.cfg.max_black_tail_frames > 0 && sc.black_tail_frames >= sc.cfg.max_black_tail_frames
+    let warns = fwarns
+        + (if bh_warn { 1u64 } else { 0u64 })
+        + (if bt_warn { 1u64 } else { 0u64 })
+        + sc.low_luma_spans.len()
+        + sc.frozen_spans.len()
+
+    let health_fail = (sc.cfg.fail_on_black_edges && (bh_warn || bt_warn))
+        || (sc.cfg.fail_on_low_luma && sc.low_luma_spans.len() > 0)
+        || (sc.cfg.fail_on_frozen && sc.frozen_spans.len() > 0)
+    let passed = viols == 0 && !health_fail
+
+    let win_w = scaled_dim(sc.width.to_u64(), 341, 1024).to_u32()
+    let win_h = scaled_dim(sc.height.to_u64(), 256, 768).to_u32()
+
+    PictureQaReport {
+        width: sc.width
+        height: sc.height
+        fps: sc.fps
+        frames: sc.frames
+        window_w: win_w
+        window_h: win_h
+        peak_general_flashes_per_s: sc.peak_gen_rate
+        peak_red_flashes_per_s: sc.peak_red_rate
+        flash_violations: viols
+        flash_warnings: fwarns
+        flash_spans: sc.flash_spans.clone()
+        black_head_frames: sc.black_head_frames
+        black_tail_frames: sc.black_tail_frames
+        black_head_warn: bh_warn
+        black_tail_warn: bt_warn
+        low_luma_spans: sc.low_luma_spans.clone()
+        frozen_spans: sc.frozen_spans.clone()
+        warning_count: warns
+        passed
+    }
+}

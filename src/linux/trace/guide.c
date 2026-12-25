@@ -1,0 +1,129 @@
+// Mid-shutter, mid-pixel pinhole paths for *correspondence*, never colour.
+#include "history.h"
+#include "fuzz.h"
+
+// Follow the principal transmitted ray. Carry apparent displacement in the
+// front instance's frame. A plane parallel stack of thickness D contributes
+// D / n to the paraxial depth, not D or the depth of its outer surface.
+static void transmitted(const World *w,Ray r,Hit h,Surface s,Guide *g,Echo *b) {
+  Ray primary=r;
+  float z=h.t;
+  Pose pose=at_time(w->objects+h.id,.5f);
+  for (unsigned j=0;j<8;j++) {
+    float ior=w->objects[h.id].m.medium.w;
+    if (ior<=1) {
+      b->local=s.local;
+      b->target=h.id;
+      b->displacement=project(dual(pose.b),primary.o+primary.d*z-s.p);
+      return;
+    }
+    float eta=s.front ? 1/ior : ior,ci=sat(-dot(s.frame.z,r.d)),ct;
+    fresnel(ci,eta,&ct);
+    if (ct<=0) return;
+    r=(Ray){offset(s.p,-s.geometric),unit(eta*r.d+(eta*ci-ct)*s.frame.z)};
+    h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);
+    if (!found(h)) return;
+    z+=h.t*(s.front ? 1/ior : 1);
+    g->second+=h.t;
+    s=pt_surface(w,h,r,.5f,0,basis(r.d),false,false);
+  }
+}
+static void reflected(const World *w,Ray r,Surface s,Guide *g,Echo *b) {
+  Ray ray={offset(s.p,s.geometric),reflect(r.d,g->normal)};
+  Hit h=pt_hit(w,ray,.5f,reflection_mask(&w->objects[g->id].m),0,FLT_MAX);
+  if (!found(h)) return;
+  g->second=h.t;
+  Pose pose=at_time(w->objects+h.id,.5f);
+  b->target=h.id;
+  b->local=project(dual(pose.b),ray.o+ray.d*h.t-pose.o);
+}
+// Matched first-bounce lighting probe. Re-evaluate a fixed quadrature in
+// the same light coordinates every tick. Only the change of this proxy is
+// used; the absolute radiance and all fine detail come from the path samples.
+static void lighting(const World *w,const Surface *s,const Material *m,V view,Echo *b) {
+  if (!w->light_count || m->finish.w>0 || peak(s->emission)>0) return;
+  Lobes l=pt_finish(m,s,view);
+  V p=offset(s->p,s->geometric);
+  float choose=(1+w->env_p)*.5f;
+  Source center=pt_propose(w,p,.5f,.5f,choose,false);
+  if (center.pdf>0 && dot(s->frame.z,center.direction)>0)
+    b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
+  if (center.delta && w->light_count==1) return;
+  // Gauss-Legendre on the area light, stratified emitter selection. This
+  // estimates low-frequency change; a narrow highlight can miss all taps.
+  if (l.ps>0 && s->rough<.32f) return;
+  const float x[]={.069431844f,.330009478f,.669990522f,.930568156f};
+  const float weight[]={.173927423f,.326072577f,.326072577f,.173927423f};
+  for (int j=0;j<4;j++)
+    for (int i=0;i<4;i++) {
+    float selector=w->env_p+(1-w->env_p)*((((4*j+i)*7)%16+.5f)/16);
+    Source t=pt_propose(w,p,x[i],x[j],selector,false);
+    if (t.pdf<=0) continue;
+    Response f=pt_eval(&l,t.direction);
+    float v=lum((f.diffuse+f.spec*t.specular_scale)*t.radiance)/t.pdf;
+    if (v>0) b->flux+=v*weight[i]*weight[j];
+  }
+}
+static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
+  const World *w=e->world;
+  const Material *m=&w->objects[h.id].m;
+  Surface s=pt_surface(w,h,r,.5f,2*l.slope*h.t/e->height,(Axes){l.right,l.up,l.fwd},false,true);
+  Guide g={.id=h.id,.z=h.t*dot(l.fwd,r.d),.normal=s.frame.z,.local=s.local,
+           .tint=rgb(1),.rough=s.rough};
+  if (m->medium.w>1 && m->lamp.w>.5f) {
+    b->kind=Transmit;
+    g.rough=0;
+    transmitted(w,r,h,s,&g,b);
+  } else if (s.water>.01f || (s.metal>.25f && s.rough<.25f)) {
+    b->kind=Mirror;
+    if (s.water>.01f) { g.normal=m->scatter.w ? s.coat_frame.z : s.geometric; g.rough=0; }
+    reflected(w,r,s,&g,b);
+  } else {
+    if (!m->finish.w && !peak(s.emission)) {
+      V ga=s.base;
+      if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
+      if (m->fuzz.w>0.f) {
+        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
+        ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
+      }
+      g.tint=vmax(ga,rgb(.015f));
+    }
+    lighting(w,&s,m,-r.d,b);
+  }
+  return g;
+}
+void pt_guide_row(void *ctx,unsigned y) {
+  Merge *m=ctx;
+  const Exposure *e=m->e;
+  Slot *slot=m->current;
+  Lens l=slot->lens;
+  for (unsigned x=0;x<e->width;x++) {
+    unsigned p=y*e->width+x;
+    Echo b={.target=Gap};
+    Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))};
+    Hit h=pt_hit(e->world,r,.5f,Primary,0,FLT_MAX);
+    slot->guide[p]=found(h) ? pinpoint(e,r,l,h,&b) :
+                     (Guide){.id=Gap,.tint=rgb(1),.rough=-1,.z=60000};
+    slot->echo[p]=b;
+  }
+}
+// Decide the budget without consulting jittered samples. Conditioning a
+// change of sample count on their visibility biases the final coverage.
+uint32_t pt_pixel_budget(const Exposure *e,unsigned x,unsigned y) {
+  const float *c=e->world->c;
+  unsigned w=e->width,p=w*y+x;
+  const Guide g=e->guide[p];
+  const Material *m=g.id==Gap ? NULL : &e->world->objects[g.id].m;
+  bool polished=m && m->emit.w>.75f && g.rough<.35f;
+  uint32_t n=c[BS_CAM_SPP];
+  if (c[BS_CAM_OPAQUE_SPP] && !polished && (!m || m->medium.w<=1)) n=lo(n,c[BS_CAM_OPAQUE_SPP]);
+  if (c[BS_CAM_EDGE_BUDGET]>n) {
+    unsigned offsets[4]={x ? p-1:p,x+1<w ? p+1:p,y ? p-w:p,y+1<e->height ? p+w:p};
+    for (unsigned i=0;i<4;i++) {
+      Guide h=e->guide[offsets[i]];
+      V dn=g.normal-h.normal;
+      if (g.id!=h.id || (polished && dot(dn,dn)>.008f)) return c[BS_CAM_EDGE_BUDGET];
+    }
+  }
+  return n;
+}

@@ -1,0 +1,234 @@
+/// Tests for `Geometry3D` mark/rewind, BLAS cache non-aliasing across transient
+/// mesh replacement, and `RenderSession` multi-window capture parity.
+namespace bloodshot
+
+@derive(Copy)
+priv struct RewindWitness {
+    bg: MeshId
+    fg: MeshId
+}
+
+impl Painter for RewindWitness {
+    fn draw(r: RewindWitness, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("rewind-witness", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+        let cam = Camera3D {
+            eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 36.0
+        }
+        st.scene3d.begin(cam, Trace3D { sample_key: .Some(s.frame + 1), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        st.scene3d.instance(r.bg, Transform3D.at(v3(0.0, 0.0, -0.5)).scaled(3.0, 3.0, 1.0),
+            Material3D { emission: v3(0.05, 0.1, 0.8) })
+        // Identical MeshId index and transform across windows; only the mesh vertices change!
+        st.scene3d.instance(r.fg, Transform3D.at(v3(0.0, 0.0, 0.0)),
+            Material3D { emission: v3(0.95, 0.05, 0.05) })
+    }
+}
+
+priv fn make_shifted_sphere(radius: f32, shift_x: f32) -> Mesh3D {
+    let m = Mesh3D.sphere(radius, 2)
+    for i in 0u64..m.positions.len() {
+        m.positions[i] = m.positions[i].add(v3(shift_x, 0.0, 0.0))
+    }
+    m
+}
+
+test "bloodshot.gpu: BLAS cache serves static prefix without aliasing rewound transient mesh at same MeshId" {
+    provide { Host } {
+        let g = Geometry3D {}
+        // Static spheres >= 64 tris enter the content-addressed BLAS cache.
+        let s0 = g.add(Mesh3D.sphere(0.32, 2))
+        let s1 = g.add(Mesh3D.sphere(0.28, 2))
+        let base = g.mark()
+        let cam = Camera3D {
+            eye: v3(0.0, 0.0, 3.2), target: v3(0.0, 0.0, 0.0), focus_distance: 3.2, fov_y_deg: 36.0
+        }
+        let q = Trace3D { sample_key: .Some(7u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 }
+
+        // Window A: transient sphere shifted left at MeshId 2.
+        let fa = g.add(make_shifted_sphere(0.35, -0.55))
+        assert fa.index == 2u32
+        let sa = Scene3D {}
+        sa.begin(cam, q)
+        sa.instance(s0, Transform3D.at(v3(-0.7, 0.6, -0.8)), Material3D { emission: v3(0.1, 0.8, 0.2) })
+        sa.instance(s1, Transform3D.at(v3(0.7, 0.6, -0.8)), Material3D { emission: v3(0.1, 0.2, 0.9) })
+        sa.instance(fa, Transform3D {}, Material3D { emission: v3(0.95, 0.1, 0.1) })
+        let px_a1 = trace_size(g, sa, 48u32, 32u32)?
+
+        // Window B: rewind to base and place a DIFFERENT mesh at the exact same MeshId 2 (shifted right).
+        assert g.rewind(base) && g.generation == 1u64
+        let fb = g.add(make_shifted_sphere(0.35, 0.55))
+        assert fb.index == 2u32 && g.vertices.len() == base.vertices + (g.spans[9] & 0x1fff_ffffu32).to_u64() * 8
+        let px_b = trace_size(g, sa, 48u32, 32u32)?
+
+        // Window A replayed: must match px_a1 bit-for-bit, while px_b must differ from px_a1.
+        assert g.rewind(base) && g.generation == 2u64
+        let fa2 = g.add(make_shifted_sphere(0.35, -0.55))
+        assert fa2.index == 2u32
+        let px_a2 = trace_size(g, sa, 48u32, 32u32)?
+
+        let diff_ab: u64 = 0
+        for i in 0u64..px_a1.len() {
+            assert px_a1[i].to_bits() == px_a2[i].to_bits()
+            if px_a1[i].to_bits() != px_b[i].to_bits() { diff_ab += 1 }
+        }
+        assert diff_ab > 64
+    }
+}
+
+test "bloodshot.capture: RenderSession streams rewound windows without stale frame dedup" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Host,
+        TextHost } {
+        let g = Geometry3D {}
+        let bg = g.add(Mesh3D.panel())
+        let base = g.mark()
+        let fg_a = g.add(make_shifted_sphere(0.30, -0.45))
+        assert fg_a.index == 1u32
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32), height_px: EvenPx(64u32), scale: .OneX,
+            shutter_samples: SubSamples(1u8), ..CanvasSpec.hd1080p60()
+        }
+        let sc = Scene<RewindWitness> {
+            title: "RewindSession", spec, duration_ns: NS_PER_S
+            rig: RewindWitness { bg, fg: fg_a }
+            geometry: move g, tl: CompiledTimeline.empty(NS_PER_S), audio: []
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("sess-win")
+        let root = "target/sess-win-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+        let out = "$root/out.mp4"
+        let opts = RenderOptions { verify_before_render: false, check_lufs: false, log_progress: false }
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }
+
+        let sess = RenderSession.open(sc, spec, out.clone(), 0, 4, opts, false)?
+        // Invalid inverted range fails cleanly without aborting the session prematurely.
+        let bad = try { sess.render_range(sc, 3, 1, blur)?; false } catch { Error { kind: .Cli, .. } => true, Error { .. } => false }
+        assert bad
+        let rerr: Option<Error> = try {
+            sess.render_range(sc, 0, 2, blur)?
+            assert sc.geometry.rewind(base)
+            let fg_b = sc.geometry.add(make_shifted_sphere(0.30, 0.45))
+            assert fg_b.index == 1u32
+            sc.rig.fg = fg_b
+            sess.render_range(sc, 2, 4, blur)?
+            .None
+        } catch { e => .Some(e) }
+        if rerr is .Some(e) { sess.abort(); fail e }
+        let st = sess.close()?
+        assert st.frames == 4 && st.dedup_frames == 0 && std.sys.Fs.exists(out)?
+
+        // Verify frame-hash sensitivity when geometry generation bumps at identical MeshId.
+        let h0 = FrameHash { lo: 1u64, hi: 2u64 }
+        h0 = wy_step(h0, 0u64, sc.geometry.spans.len())
+        let h1 = FrameHash { lo: 1u64, hi: 2u64 }
+        h1 = wy_step(h1, sc.geometry.generation, sc.geometry.spans.len())
+        assert sc.geometry.generation == 1u64 && h0 != h1
+    }
+}
+
+@derive(Copy)
+priv struct SphereDedupWitness {
+    bg: MeshId
+    mode: u32 // 0 = no spheres, 1 = held sphere, 2 = moving sphere
+}
+
+impl Painter for SphereDedupWitness {
+    fn draw(r: SphereDedupWitness, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("sphere-dedup", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+        let cam = Camera3D {
+            eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 36.0
+        }
+        // Hold camera, mesh, and sample_key constant so only sphere clouds can differ.
+        st.scene3d.begin(cam, Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        st.scene3d.instance(r.bg, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(4.0, 4.0, 1.0),
+            Material3D { emission: v3(0.1, 0.1, 0.1) })
+        if r.mode != 0u32 {
+            let x = if r.mode == 2u32 && s.frame > 0u64 { 0.45f32 } else { -0.45f32 }
+            let cloud = SphereCloud3D {}
+            cloud.push(v3(x, 0.0, 0.0), 0.35f32)
+            st.scene3d.sphere_cloud(cloud, Transform3D {}, Material3D { emission: v3(0.9, 0.2, 0.2) })
+        }
+    }
+}
+
+priv fn sphere_dedup_count(mode: u32, tag: str) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost }
+    fails { Error, std.sys.IoError }
+{
+    let g = Geometry3D {}
+    let bg = g.add(Mesh3D.panel())
+    let spec = CanvasSpec {
+        width_px: EvenPx(32u32), height_px: EvenPx(32u32), scale: .OneX,
+        shutter_samples: SubSamples(1u8), ..CanvasSpec.hd1080p60()
+    }
+    let sc = Scene<SphereDedupWitness> {
+        title: "SphereDedup", spec, duration_ns: NS_PER_S
+        rig: SphereDedupWitness { bg, mode }
+        geometry: move g, tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let root = "target/${tag}-${pid}-${nonce}"
+    std.sys.Fs.make_dir_all(root)?
+    defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+    let opts = RenderOptions { verify_before_render: false, check_lufs: false, log_progress: false }
+    let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }
+    let st = render_video_with(sc, spec, "$root/out.mp4", 0, 2, opts, blur, false)?
+    assert st.frames == 2u64
+    st.dedup_frames
+}
+
+test "bloodshot.capture: sphere clouds invalidate frame dedup hash when moving and keep 0-sphere identity" {
+    let base = FrameHash { lo: 17u64, hi: 53u64 }
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 36.0 }
+    let q = Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 }
+    let mat_r = Material3D { emission: v3(1.0, 0.0, 0.0) }
+    let mat_b = Material3D { emission: v3(0.0, 0.0, 1.0) }
+
+    // 0 spheres leaves cur_hash untouched (guarded by spans.len() > 0).
+    let s_empty = Scene3D {}
+    s_empty.begin(cam, q)
+    assert s_empty.spheres.spans.len() == 0u64
+
+    let c_a = SphereCloud3D {}
+    c_a.push(v3(0.0, 0.0, 0.0), 0.25f32)
+    let c_neg0 = SphereCloud3D {}
+    c_neg0.push(v3(-0.0, 0.0, 0.0), 0.25f32)
+    let c_moved = SphereCloud3D {}
+    c_moved.push(v3(0.1, 0.0, 0.0), 0.25f32)
+    let c_rad = SphereCloud3D {}
+    c_rad.push(v3(0.0, 0.0, 0.0), 0.30f32)
+
+    let sa = Scene3D {}; sa.begin(cam, q); sa.sphere_cloud(c_a.clone(), Transform3D {}, mat_r.clone())
+    let sn = Scene3D {}; sn.begin(cam, q); sn.sphere_cloud(c_neg0, Transform3D {}, mat_r.clone())
+    let sm = Scene3D {}; sm.begin(cam, q); sm.sphere_cloud(c_moved, Transform3D {}, mat_r.clone())
+    let sr = Scene3D {}; sr.begin(cam, q); sr.sphere_cloud(c_rad, Transform3D {}, mat_r.clone())
+    let sc_mat = Scene3D {}; sc_mat.begin(cam, q); sc_mat.sphere_cloud(c_a.clone(), Transform3D {}, mat_b)
+    let sc_xf = Scene3D {}; sc_xf.begin(cam, q); sc_xf.sphere_cloud(c_a.clone(), Transform3D.at(v3(1.0, 0.0, 0.0)), mat_r.clone())
+
+    let c_two = SphereCloud3D {}
+    c_two.push(v3(0.0, 0.0, 0.0), 0.25f32)
+    c_two.push(v3(1.0, 0.0, 0.0), 0.25f32)
+    let c_one_b = SphereCloud3D {}
+    c_one_b.push(v3(1.0, 0.0, 0.0), 0.25f32)
+    let s_one_cloud = Scene3D {}; s_one_cloud.begin(cam, q); s_one_cloud.sphere_cloud(c_two, Transform3D {}, mat_r.clone())
+    let s_two_clouds = Scene3D {}; s_two_clouds.begin(cam, q)
+    s_two_clouds.sphere_cloud(c_a, Transform3D {}, mat_r.clone())
+    s_two_clouds.sphere_cloud(c_one_b, Transform3D {}, mat_r)
+
+    let ha = hash_scene_spheres(base, sa.spheres)
+    assert ha != base
+    assert ha == hash_scene_spheres(base, sn.spheres)
+    assert ha != hash_scene_spheres(base, sm.spheres)
+    assert ha != hash_scene_spheres(base, sr.spheres)
+    assert ha != hash_scene_spheres(base, sc_mat.spheres)
+    assert ha != hash_scene_spheres(base, sc_xf.spheres)
+    assert hash_scene_spheres(base, s_one_cloud.spheres) != hash_scene_spheres(base, s_two_clouds.spheres)
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Host,
+        TextHost } {
+        assert sphere_dedup_count(0u32, "sp-dedup-0")? == 1u64
+        assert sphere_dedup_count(1u32, "sp-dedup-1")? == 1u64
+        assert sphere_dedup_count(2u32, "sp-dedup-2")? == 0u64
+    }
+}

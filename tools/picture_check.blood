@@ -1,0 +1,466 @@
+/// The check behind `./scripts/bloodshot pictures`: renders the check pictures one at a time and compares
+/// them with the approved ones in `assets/pictures`. The engine draws them, in the program that
+/// `BLOODSHOT_PROJECT_HOST` names; `bloodshot project` uses it too, so an engine edit costs one build.
+namespace tools.picture_check
+
+priv const APPROVED: str = "assets/pictures"
+priv const OUT: str = "target/pictures"
+/// The path-traced stills, in the order `picture_host --stills` numbers their frames.
+priv const SOLIDS: [str; 2] = ["solids", "solids-lens"]
+
+/// Why a picture could not be drawn or read.
+priv struct Refused { detail: str }
+
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+/// A picture may have `limit` pixels off by more than `step` codes of 255, none by more than `largest`.
+@derive(Copy)
+priv struct Tolerance {
+    step: u8
+    limit: u64
+    largest: u8
+}
+
+// One Mac repeats its own bytes exactly, but GPU generations round differently. M2 Max against
+// M4 Pro and M5 Ultra: a flat picture moved 0 to 9 pixels by 1 code, and a solid one moved up to
+// 153 pixels by more than 1, where a rounding sent single light paths elsewhere (largest 21).
+priv const FLAT: Tolerance = Tolerance { step: 0, limit: 40, largest: 1 }
+priv const SOLID: Tolerance = Tolerance { step: 1, limit: 320, largest: 255 }
+
+/// Tight 8-bit RGB.
+@derive(Eq, Show)
+priv struct Picture {
+    width: u64
+    height: u64
+    rgb: Vec<u8>
+}
+
+// ── PNG ────────────────────────────────────────────────────────────────────────────────────────
+
+priv const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = (p - a.to_i32()).abs()
+    let pb = (p - b.to_i32()).abs()
+    let pc = (p - c.to_i32()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Reads an 8-bit RGB or opaque RGBA PNG.
+priv fn decode(path: str) -> Picture needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let bad = refused("${std.path.file_name(path) ?? path}: expected a plain, opaque 8-bit RGB or RGBA PNG")
+    if data.len() < 33 || !std.slice.eq(data[0..8], SIGNATURE) { fail bad }
+    let width = std.bytes.load_u32_be(data, 16).to_u64()
+    let height = std.bytes.load_u32_be(data, 20).to_u64()
+    let kind = data[25]
+    // A broken header can ask for any size.
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || data[24] != 8 || (kind != 2 && kind != 6) || data[28] != 0 { fail bad }
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        if at + 12 + size > data.len() { fail bad }
+        if std.slice.eq(data[at + 4..at + 8], b"IDAT") { packed.push_bytes(data[at + 8..at + 8 + size]) }
+        at += size + 12
+    }
+    let step: u64 = if kind == 2 { 3 } else { 4 }
+    let stride = width * step
+    let size = height * (stride + 1)
+    let rows = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: size }) catch {
+        _ => fail bad
+    }
+    if rows.len() != size { fail bad }
+    let above: Vec<u8> = Vec.filled(stride, 0)
+    let rgb: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        let start = y * (stride + 1)
+        let mode = rows[start]
+        let row = rows[start + 1..start + 1 + stride].to_vec()
+        for i in 0..stride {
+            let left = if i >= step { row[i - step] } else { 0 }
+            let corner = if i >= step { above[i - step] } else { 0 }
+            let guess = match mode {
+                0 => 0
+                1 => left
+                2 => above[i]
+                3 => ((left.to_u32() + above[i].to_u32()) / 2).to_u8()
+                4 => paeth(left, above[i], corner)
+                _ => fail bad
+            }
+            row[i] = row[i].wrapping_add(guess)
+        }
+        if step == 3 { rgb.push_bytes(row) } else {
+            for x in 0..width {
+                if row[x * 4 + 3] != 255 { fail bad }
+                rgb.push_bytes(row[x * 4..x * 4 + 3])
+            }
+        }
+        above = row
+    }
+    Picture { width, height, rgb }
+}
+
+/// How far apart two codes are.
+priv fn off_by(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(tag), body))
+}
+
+/// A PNG file around `body`, the compressed rows of an 8-bit picture of colour type `kind`.
+priv fn wrap(width: u64, height: u64, kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(width.to_u32())
+    head.push_u32_be(height.to_u32())
+    head.push_bytes([8, kind, 0, 0, 0])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    push_chunk(mut out, b"IHDR", head.view_of())
+    push_chunk(mut out, b"sRGB", [0])
+    push_chunk(mut out, b"IDAT", body)
+    push_chunk(mut out, b"IEND", [])
+    out
+}
+
+/// The smallest of plain, left- and up-filtered rows: exact, and small enough to commit.
+priv fn encode(path: str, p: Picture) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stride = p.width * 3
+    let best: Vec<u8> = []
+    for mode in 0u8..3 {
+        let raw: Vec<u8> = Vec.with_capacity(p.height * (stride + 1))
+        for y in 0..p.height {
+            raw.push(mode)
+            for i in y * stride..(y + 1) * stride {
+                let guess = if mode == 1 && i % stride >= 3 { p.rgb[i - 3] } else if mode == 2 && y > 0 { p.rgb[i - stride] } else { 0 }
+                raw.push(p.rgb[i].wrapping_sub(guess))
+            }
+        }
+        let body = std.compress.deflate.deflate_zlib_level(raw, 9)
+        if mode == 0 || body.len() < best.len() { best = body }
+    }
+    std.sys.Fs.write_atomic(path, wrap(p.width, p.height, 2, best).view_of())?
+}
+
+// ── Verdict ────────────────────────────────────────────────────────────────────────────────────
+
+/// Approved, new, and the difference x16, with white gaps.
+priv fn side_by_side(old: Picture, new: Picture) -> Picture {
+    let stride = new.width * 3
+    let rgb: Vec<u8> = Vec.with_capacity((stride * 3 + 24) * new.height)
+    let gap: [u8; 12] = [255; 12]
+    for y in 0..new.height {
+        rgb.push_bytes(old.rgb[y * stride..(y + 1) * stride])
+        rgb.push_bytes(gap)
+        rgb.push_bytes(new.rgb[y * stride..(y + 1) * stride])
+        rgb.push_bytes(gap)
+        for i in y * stride..(y + 1) * stride {
+            rgb.push(std.num.min<u32>(255, off_by(old.rgb[i], new.rgb[i]).to_u32() * 16).to_u8())
+        }
+    }
+    Picture { width: new.width * 3 + 8, height: new.height, rgb }
+}
+
+/// One line for the reader, and whether the picture just drawn to `out/NAME.png` is acceptable.
+priv fn judge(name: str, approved_dir: str, out_dir: str, approve: bool) -> (str, bool)
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let approved = "$approved_dir/$name.png"
+    let proof = "$out_dir/$name.diff.png"
+    let new = decode("$out_dir/$name.png")?
+    if !std.sys.Fs.exists(approved)? {
+        if approve { encode(approved, new)? }
+        return (if approve { "approved, new picture" } else { "no approved picture; run --approve" }, approve)
+    }
+    let old = decode(approved)?
+    let change = ""
+    if old.width != new.width || old.height != new.height {
+        change = "size ${old.width}x${old.height} -> ${new.width}x${new.height}"
+    } else {
+        let rule = if std.slice.any(SOLIDS, |solid| solid == name) { SOLID } else { FLAT }
+        let pixels = new.width * new.height
+        let off: u64 = 0
+        let worst = 0u8
+        for p in 0..pixels {
+            let moved = 0u8
+            for i in p * 3..p * 3 + 3 { moved = std.num.max(moved, off_by(old.rgb[i], new.rgb[i])) }
+            if moved > rule.step { off += 1 }
+            worst = std.num.max(worst, moved)
+        }
+        if worst == 0 { return ("same", true) }
+        change = "$off of $pixels pixels off by more than ${rule.step} (limit ${rule.limit}), largest $worst of 255"
+        if off <= rule.limit && worst <= rule.largest { return ("same within tolerance: $change", true) }
+        encode(proof, side_by_side(old, new))?
+        change.push("; see $proof")
+    }
+    if approve { encode(approved, new)? }
+    (if approve { "approved, $change" } else { "CHANGED, $change" }, approve)
+}
+
+// ── Command ────────────────────────────────────────────────────────────────────────────────────
+
+/// Every project with a marker called `look`, then the solids.
+priv fn names() -> Vec<str> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(APPROVED)? {
+        let stem = entry.name.strip_suffix(".json") catch { NotFound => continue }
+        let doc = std.json.Value.parse_bytes(std.sys.Fs.read("$APPROVED/${entry.name}")?) catch {
+            _ => fail refused("$APPROVED/${entry.name}: invalid JSON")
+        }
+        if doc.get_view("markers") is .Some(markers) && markers.get_view("look").is_some() { found.push(stem) }
+    }
+    found.sort()
+    for solid in SOLIDS { found.push(solid.clone()) }
+    found
+}
+
+/// Runs a child to a clean exit, or fails with the end of what it said.
+priv fn run_quietly(cmd: std.sys.Command, what: str) needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status == (std.sys.Exit.Code { code: 0 }) { return }
+    // The project command replies in JSON on stdout.
+    let reply = std.json.Value.parse(ran.stdout) ?? .Null
+    if reply.get_view("message") is .Some(m) && m.as_str() is .Some(text) {
+        fail refused(text)
+    }
+    let said = ran.stderr.trim()
+    fail refused(if said.len() > 0 { said } else { "$what stopped" })
+}
+
+/// Draws one picture to `target/pictures/NAME.png`.
+priv fn render(name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused, std.sys.IoError } {
+    let out = "$OUT/$name.png"
+    for old in [out.clone(), "$OUT/$name.diff.png"] {
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
+    }
+    let .Some(host) = std.sys.Env.var("BLOODSHOT_PROJECT_HOST") else { fail refused("run ./scripts/bloodshot pictures") }
+    if std.slice.find_index(SOLIDS, |solid| solid == name) is .Some(frame) {
+        let cmd = std.sys.command(host)
+        cmd.args = ["--stills", "$OUT/solids", "--at", "f$frame", "--no-audio"]
+        run_quietly(cmd, "picture_host")?
+        std.sys.Fs.rename("$OUT/solids/f$frame.png", out)?
+        return
+    }
+    // The project command itself, so a check draws exactly what `bloodshot project still` draws.
+    let cmd = std.sys.command("scripts/bloodshot")
+    cmd.args = ["project", "still", "$APPROVED/$name.json", "--at", "@look", "-o", out]
+    run_quietly(cmd, "bloodshot project still")?
+}
+
+priv fn check(name: str, approve: bool) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    try {
+        render(name)?
+        judge(name, APPROVED, OUT, approve)?
+    } catch {
+        Refused { detail, .. } => ("FAILED, ${detail.trim().replace("\n", "\n    ")}", false)
+        std.sys.IoError { kind, path } => ("FAILED, $path: $kind", false)
+    }
+}
+
+/// `args`: picture names, all of them when none is given, and `--approve`. Run from the checkout.
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let known = names()?
+    let chosen: Vec<str> = []
+    let approve = false
+    for arg in args {
+        if arg == "--approve" { approve = true } else if known.contains(arg) { chosen.push(arg.clone()) } else {
+            let kind = if arg.starts_with("-") { "option" } else { "picture" }
+            std.sys.Stdio.eprintln("bloodshot pictures: unknown $kind $arg; choose from ${std.text.join(known, " ")}")
+            return 2
+        }
+    }
+    if chosen.len() == 0 { chosen = known }
+    std.sys.Fs.make_dir_all(OUT)?
+    let start = std.sys.Clock.now()
+    let good: u64 = 0
+    for name in chosen {
+        let (line, fine) = check(name, approve)
+        if fine { good += 1 }
+        let pad = " ".repeat(std.u64.saturating_sub(14, name.len()))
+        std.sys.Stdio.write_out("$name$pad $line\n")?
+    }
+    std.sys.Fs.remove_tree("$OUT/solids")?
+    let seconds = (std.sys.Clock.now() - start).to_f64() / 1e9
+    std.sys.Stdio.write_out("pictures: $good of ${chosen.len()} ok in ${std.text.fmt_f64_fixed(seconds, 1)} s\n")?
+    if good == chosen.len() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            Refused { detail, .. } => { std.sys.Stdio.eprintln("bloodshot pictures: $detail"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodshot pictures: $path: $kind"); 1 }
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn flat(width: u64, height: u64, code: u8) -> Picture {
+    Picture { width, height, rgb: Vec.filled(width * height * 3, code) }
+}
+
+priv fn nudged(pixel: u64, by: u8) -> Picture {
+    let p = flat(4, 2, 90)
+    p.rgb[pixel * 3] += by
+    p
+}
+
+priv fn png(width: u64, height: u64, kind: u8, rows: [u8]) -> std.bytes.Bytes {
+    wrap(width, height, kind, std.compress.deflate.deflate_zlib(rows))
+}
+
+/// A fresh folder standing in for the approved and rendered pictures.
+priv fn scratch() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("picture-check")
+    let root = "target/picture-check-${pid}-${nonce}"
+    std.sys.Fs.make_dir_all("$root/approved")?
+    std.sys.Fs.make_dir_all("$root/out")?
+    root
+}
+
+/// Judges `p` as if it had just been rendered.
+priv fn judged(root: str, p: Picture, approve: bool) -> (str, bool) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    encode("$root/out/one.png", p)?
+    judge("one", "$root/approved", "$root/out", approve)?
+}
+
+test "tools.picture_check: a PNG round trip is exact" {
+    provide { std.sys.SystemFs } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let rng = std.rand.seeded(7)
+        let noise: Vec<u8> = Vec.from_fn(31 * 7 * 3, |_| (rng.next() & 255).to_u8())
+        let ramp: Vec<u8> = Vec.from_fn(31 * 7 * 3, |i| ((i / 3 % 31 * 8 + i / 93) & 255).to_u8())
+        for rgb in [noise, ramp] {
+            let p = Picture { width: 31, height: 7, rgb: rgb.clone() }
+            encode("$root/p.png", p)?
+            assert decode("$root/p.png")? == p
+        }
+    }
+}
+
+test "tools.picture_check: reads every row filter and refuses a transparent picture" {
+    provide { std.sys.SystemFs } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        // One pixel wide: average halves the row above, and Paeth picks it.
+        let rows: [u8; 20] = [0, 10, 20, 30, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 4, 1, 1, 1]
+        std.sys.Fs.write_atomic("$root/p.png", png(1, 5, 2, rows).view_of())?
+        assert decode("$root/p.png")?.rgb == [10, 20, 30, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3]
+        std.sys.Fs.write_atomic("$root/p.png", png(1, 1, 6, [0, 9, 8, 7, 255]).view_of())?
+        assert decode("$root/p.png")?.rgb == [9, 8, 7]
+        std.sys.Fs.write_atomic("$root/p.png", png(1, 1, 6, [0, 9, 8, 7, 254]).view_of())?
+        assert try { let _ = decode("$root/p.png")?; false } catch {
+            Refused { detail, .. } => detail.contains("opaque")
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "tools.picture_check: a header that asks for a huge picture is refused" {
+    provide { std.sys.SystemFs } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let sizes: [(u64, u64); 3] = [(0xffff_ffff, 0xffff_ffff), (1, 0xffff_ffff), (8193, 1)]
+        for (width, height) in sizes {
+            std.sys.Fs.write_atomic("$root/p.png", png(width, height, 6, [0, 9, 8, 7, 255]).view_of())?
+            assert try { let _ = decode("$root/p.png")?; false } catch {
+                Refused { detail, .. } => detail.contains("expected a plain")
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+test "tools.picture_check: a picture that cannot be drawn leaves no old comparison behind" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all(OUT)?
+        let proof = "$OUT/no-such-picture.diff.png"
+        std.sys.write_text(proof, "old")?
+        assert !check("no-such-picture", false).1
+        assert !std.sys.Fs.exists(proof)?
+    }
+}
+
+test "tools.picture_check: a change fails with a side by side and leaves the approved picture" {
+    provide { std.sys.SystemFs } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let grey = flat(4, 2, 90)
+        assert judged(root, grey, false)? == ("no approved picture; run --approve", false)
+        assert judged(root, grey, true)? == ("approved, new picture", true)
+        assert judged(root, grey, false)? == ("same", true)
+        let before = std.sys.Fs.read("$root/approved/one.png")?
+        let (line, good) = judged(root, nudged(5, 100), false)?
+        assert !good && line.contains("largest 100 of 255")
+        assert std.sys.Fs.read("$root/approved/one.png")? == before
+        let proof = decode("$root/out/one.diff.png")?
+        assert proof.width == 4 * 3 + 8 && proof.height == 2
+        // Pixel 5 is the second of the second row; its difference saturates, its neighbour's is black.
+        let at = (proof.width + 4 * 2 + 8 + 1) * 3
+        assert proof.rgb[at] == 255 && proof.rgb[at + 1] == 0 && proof.rgb[at - 3] == 0
+    }
+}
+
+test "tools.picture_check: one code everywhere is a change but a few rounded pixels are not" {
+    provide { std.sys.SystemFs } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let _ = judged(root, flat(10, 5, 90), true)?
+        let few = flat(10, 5, 90)
+        for i in 0..30 { few.rgb[i] = 91 }
+        assert judged(root, few, false)?.0.starts_with("same within tolerance")
+        assert !judged(root, flat(10, 5, 91), false)?.1
+        let one = flat(10, 5, 90)
+        one.rgb[0] = 92
+        assert !judged(root, one, false)?.1
+    }
+}
+
+test "tools.picture_check: --approve replaces only a picture that would fail" {
+    provide { std.sys.SystemFs } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let _ = judged(root, flat(4, 2, 90), true)?
+        let before = std.sys.Fs.read("$root/approved/one.png")?
+        assert judged(root, nudged(0, 1), true)?.1
+        assert std.sys.Fs.read("$root/approved/one.png")? == before
+        let (line, good) = judged(root, nudged(0, 100), true)?
+        assert good && line.starts_with("approved, ")
+        assert decode("$root/approved/one.png")? == nudged(0, 100)
+        assert judged(root, flat(2, 4, 90), false)? == ("CHANGED, size 4x2 -> 2x4", false)
+    }
+}
+
+test "tools.picture_check: a refused project says why" {
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "echo '{\"ok\":false,\"field\":\"rate\",\"message\":\"expected a rate\"}'; exit 2"]
+        assert try { run_quietly(cmd, "project")?; false } catch {
+            Refused { detail, .. } => detail == "expected a rate"
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "tools.picture_check: every picture has an approved file and no approved file is left over" {
+    provide { std.sys.SystemFs } {
+        let approved: Vec<str> = []
+        for entry in std.sys.Fs.list(APPROVED)? {
+            // chart.png is a source image the pictures draw, not a picture.
+            let stem = entry.name.strip_suffix(".png") catch { NotFound => continue }
+            if stem != "chart" { approved.push(stem) }
+        }
+        approved.sort()
+        let known = names()?
+        known.sort()
+        assert approved == known
+    }
+}

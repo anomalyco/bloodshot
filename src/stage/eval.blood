@@ -1,0 +1,515 @@
+/// CPU frame evaluation: one frame of a `Scene` as a pure function of time, drawn, laid out,
+/// committed and encoded into `ui.engine.FrameBuffers` with zero GPU and zero warm allocations
+/// (`eval_scene_frame_into`), and re-encoded one pre-comp pass at a time (`eval_scene_pass_into`).
+/// The verifier, the preview and the capture runner all read frames through it.
+namespace bloodshot
+
+/// Layout hook so `eval_frame_commit` and `eval_scene_frame_prepare` serve both pure
+/// `ui.engine.TextSystem` callers (`NoHostPlace`) and live `ui.Window` callers (`LiveHostPlace`).
+pub service EvalPlace {
+    fn layout(decl: ui.engine.Decl, vw: f32, vh: f32, mut laid: ui.engine.Laid) -> bool
+}
+
+pub layer NoHostPlace: EvalPlace {
+    fn layout(_decl: ui.engine.Decl, _vw: f32, _vh: f32, mut _laid: ui.engine.Laid) -> bool { false }
+}
+
+pub layer LiveHostPlace(win: ui.Window): EvalPlace needs { ui.WindowHost } {
+    fn layout(decl: ui.engine.Decl, vw: f32, vh: f32, mut laid: ui.engine.Laid) -> bool {
+        ui.engine.place_host(decl, vw, vh, win, mut laid)
+        true
+    }
+}
+
+priv fn eval_place<T: ui.engine.TextSystem>(decl: ui.engine.Decl, vw: f32, vh: f32, text: T, mut laid: ui.engine.Laid) needs { EvalPlace } {
+    if !EvalPlace.layout(decl, vw, vh, mut laid) {
+        ui.engine.place(decl, vw, vh, text, mut laid)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.glide_clock(stage: Stage) -> GlideClock {
+    GlideClock { fps:stage.output.fps, shot:stage.sample_shot }
+}
+
+/// A path shutter starts at the authored pose. End any forward look at
+/// the last instant of this shot, even when a cut is between frame centres.
+pub fn Stage.begin_sample(mut stage: Stage, t_ns: u64, cuts: [u64]) {
+    stage.begin()
+    stage.sample_shot = ShotWindow.at(cuts,t_ns)
+    stage.shutter_s = stage.output.in_path_s()
+    if cuts.len > 0 && stage.shutter_s > 0.0 {
+        let remaining = stage.sample_shot.last_ns - t_ns
+        stage.shutter_s = std.num.min<f32>(stage.shutter_s,remaining.to_f32()*1.0e-9)
+    }
+}
+
+@derive(Copy)
+priv struct EvalTick {
+    frame: u64
+    t_ns: u64
+    dropped: u64 = 0
+}
+
+priv struct EvalPrep {
+    auto_slots: [u64; 10]
+    shutter_active: bool
+}
+
+priv struct EvalFinishSpec {
+    cam_pose: CameraPose
+    auto_glide: bool
+    auto_slots: [u64; 10]
+    shutter_active: bool
+    pass: bloodshot.gpu.LayerPass
+}
+
+/// Draws `scene` at `tick.frame`/`tick.t_ns`, lays it out and commits it into `slab.shown`: one
+/// frame's stage and UI, with no camera or GPU work (`eval_scene_frame_finish` does that).
+priv fn eval_frame_commit<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    tick: EvalTick,
+    text: T,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+) needs { EvalPlace } {
+    let frame = tick.frame
+    let t_ns = tick.t_ns
+    let dropped = tick.dropped
+    let vw = stage.canvas.w
+    let vh = stage.canvas.h
+    let sample = Sample { frame, t_ns, vw_pt: vw, vh_pt: vh }
+    stage.begin_sample(t_ns,scene.cuts)
+    if dropped > 0 { stage.record_dropped(dropped) }
+    slab.v.begin()
+    slab.v.vw = vw
+    slab.v.vh = vh
+    slab.v.now_ns = t_ns
+    Painter.draw(scene.rig, sample, mut stage, mut slab.v)
+    stage.scene3d.sampling_frame(ns_to_frame(t_ns,stage.output.fps))
+    stage.scene3d.seal_patch(scene.geometry)
+    stage.layer_seal(slab.v.decl.len())
+    eval_place(slab.v.decl, vw, vh, text, mut slab.laid)
+    commit_with_scratch(slab.v.decl, slab.laid, t_ns, mut scratch, mut slab.shown)
+    stage.apply_bleeds(slab.v.decl, t_ns, mut slab.shown)
+}
+
+priv fn eval_scene_frame_prepare<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    tick: EvalTick,
+    text: T,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+) -> EvalPrep needs { EvalPlace } {
+    let frame = tick.frame
+    let t_ns = tick.t_ns
+    let vw = stage.canvas.w
+    let vh = stage.canvas.h
+    let shot = ShotWindow.at(scene.cuts,t_ns)
+    let frame_ns = shot.pose_ns(frame_to_ns(frame, stage.output.fps),stage.output.fps)
+    let had_anchor = stage.auto_glide_anchor_ns is .Some(_)
+    let auto_anchored = !had_anchor && t_ns != frame_ns
+    if auto_anchored {
+        stage.freeze_auto_glide_at(frame_ns)
+    }
+    let shutter_active = stage.output.shutter_samples > 1u8 || had_anchor || auto_anchored
+
+    let auto_slots: [u64; 10] = [AUTO_GLIDE_SLOTS; 10]
+    let probe_dropped: u64 = 0
+    if scene.auto_glide {
+        let anchor_ns = match stage.auto_glide_anchor_ns {
+            Option.Some(a) => a
+            Option.None => t_ns
+        }
+        let anchor_frame = if anchor_ns == frame_ns {
+            frame
+        } else {
+            ns_to_frame(anchor_ns, stage.output.fps)
+        }
+        let win = auto_glide_window_times(anchor_frame, anchor_ns, stage.output.fps, shot)
+        let ts = win.0
+        let fs = win.1
+        let hit: [bool; 10] = [false; 10]
+        let pinned: [bool; 24] = [false; 24]
+        for k in 0..10 {
+            if stage.find_probe_slot(ts[k]) is .Some(s) {
+                auto_slots[k] = s
+                if s < AUTO_GLIDE_SLOTS { pinned[s] = true }
+                hit[k] = true
+            }
+        }
+        for k in 0..10 {
+            if hit[k] { continue }
+            if stage.find_probe_slot(ts[k]) is .Some(s_dup) {
+                auto_slots[k] = s_dup
+                if s_dup < AUTO_GLIDE_SLOTS { pinned[s_dup] = true }
+                hit[k] = true
+                continue
+            }
+            match stage.alloc_probe_slot(pinned, ts[k]) {
+                Option.Some(s) => {
+                    if s < AUTO_GLIDE_SLOTS { pinned[s] = true }
+                    auto_slots[k] = s
+                    hit[k] = true
+                    stage.probe_evals += 1
+                    let psample = Sample { frame: fs[k], t_ns: ts[k], vw_pt: vw, vh_pt: vh }
+                    stage.begin_sample(ts[k],scene.cuts)
+                    slab.v.begin()
+                    slab.v.vw = vw
+                    slab.v.vh = vh
+                    slab.v.now_ns = ts[k]
+                    Painter.draw(scene.rig, psample, mut stage, mut slab.v)
+                    eval_place(slab.v.decl, vw, vh, text, mut slab.laid)
+                    let pcam = match scene.camera {
+                        Option.Some(cam) => cam.sample_on(stage.tl, ts[k], stage.glide_clock())
+                        Option.None => CameraPose.identity(vw, vh)
+                    }
+                    stage.record_probe_layout(s, slab.v.decl, slab.laid, pcam)
+                }
+                Option.None => {
+                    probe_dropped += 1
+                    auto_slots[k] = AUTO_GLIDE_SLOTS
+                    hit[k] = true
+                }
+            }
+        }
+    }
+
+    if auto_anchored {
+        stage.unfreeze_auto_glide()
+    }
+
+    eval_frame_commit(scene, EvalTick { frame, t_ns, dropped: probe_dropped }, text, mut stage, mut slab, mut scratch)
+    EvalPrep { auto_slots, shutter_active }
+}
+
+/// Ensures `Shown`'s lazily-allocated sidecar buffers fit `decl` before `ui.engine.commit`
+/// runs `@budget(max_heap_allocs: 0)` passes (`paint_live`, `collect_surfaces`, `resolve_tris`).
+pub fn reserve_shown_sidecars(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
+    let strokes = decl.strokes.len()
+    let canvases = decl.canvases.len()
+    let tris = decl.tris.len()
+    ui.engine.grow_vec(mut shown.live, strokes)
+    ui.engine.grow_vec(mut shown.lives, canvases)
+    ui.engine.grow_vec(mut shown.tris, tris)
+    ui.engine.grow_vec(mut shown.tags, decl.shares.len())
+    ui.engine.grow_vec(mut shown.surfaces, decl.surfaces.len())
+    let clips = ui.sat_add_u64(ui.sat_add_u64(canvases, strokes), tris)
+    ui.engine.grow_vec(mut shown.clips, clips)
+    ui.engine.grow_vec(mut shown.clip_slot_radii, clips)
+}
+
+priv fn commit_with_scratch(
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    t_ns: u64,
+    mut scratch: EvalScratch,
+    mut shown: ui.engine.Shown,
+) {
+    // Deterministic single-frame commit (no inter-frame UI state drift: pure f(t_ns) -> Frame!).
+    // `ui.engine.commit` already calls `paint_live`, `collect_surfaces` and `resolve_tris` at `t_ns`.
+    scratch.clear()
+    reserve_shown_sidecars(decl, mut shown)
+    ui.engine.commit(
+        decl,
+        laid,
+        scratch.eph,
+        scratch.empty_prev,
+        mut scratch.tracks,
+        ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open },
+        t_ns,
+        mut shown,
+    )
+}
+
+/// Hides every slab row `pass` does not draw (zero alpha and an empty rect), so `ui.engine.encode_gpu`
+/// emits it as nothing while every other row keeps its place in the encode order. Ghost rows
+/// past the declared nodes belong to the base frame.
+@budget(max_heap_allocs: 0)
+priv fn mask_pass_nodes(pass: bloodshot.gpu.LayerPass, layers: [bloodshot.gpu.LayerInst], mut shown: ui.engine.Shown) {
+    if pass is bloodshot.gpu.LayerPass.All { return }
+    for i in 0..shown.alpha.len() {
+        if !pass.draws_node(layers, i) {
+            shown.alpha[i] = 0.0
+            shown.presented[i] = ui.Rect.zero()
+        }
+    }
+}
+
+/// Drops the canvas strokes of nodes `pass` does not draw from a freshly encoded `fb` (strokes
+/// carry their own ink, so hiding their node does not hide them). Mirrors `ui.engine.encode_gpu`'s
+/// `shown.lives` walk and `ui.canvas.in_clip` culling so clipped strokes never shift the cursor.
+@budget(max_heap_allocs: 0)
+priv fn keep_pass_strokes(
+    pass: bloodshot.gpu.LayerPass, layers: [bloodshot.gpu.LayerInst], shown: ui.engine.Shown, mut fb: ui.engine.FrameBuffers,
+) {
+    if pass is bloodshot.gpu.LayerPass.All { return }
+    let total = fb.strokes.len()
+    let w: u64 = 0
+    let r: u64 = 0
+    for li in 0..shown.lives.len() {
+        let rec = shown.lives[li]
+        let node = rec.node.to_u64()
+        if node >= shown.presented.len() { continue }
+        let at = shown.presented[node]
+        let keep = pass.draws_node(layers, node)
+        for i in rec.from.to_u64()..rec.to.to_u64() {
+            let stroke = shown.live[i]
+            let ix = ui.canvas.stroke_clip_ix(stroke).to_u64()
+            let clip = stage_safe_clip(if ix < shown.clips.len() { shown.clips[ix] } else { shown.clip[node] })
+            if !ui.canvas.in_clip(stroke, at.x, at.y, clip) { continue }
+            if r < total {
+                if keep {
+                    fb.strokes[w] = fb.strokes[r]
+                    w += 1
+                }
+                r += 1
+            }
+        }
+    }
+    fb.strokes.truncate(w)
+}
+
+/// Drops text runs a pass hid (alpha 0) once the glide pass no longer needs the encode order.
+@budget(max_heap_allocs: 0)
+priv fn drop_hidden_runs(mut fb: ui.engine.FrameBuffers) {
+    let w: u64 = 0
+    for r in 0..fb.runs.len() {
+        let tr = fb.runs[r]
+        if tr.rgba[3] != 0u8 {
+            fb.runs[w] = tr
+            w += 1
+        }
+    }
+    fb.runs.truncate(w)
+}
+
+priv fn eval_cam_pose<Rig: Painter>(scene: Scene<Rig>, stage: Stage, t_ns: u64) -> CameraPose {
+    match scene.camera {
+        Option.Some(cam) => cam.sample_on(stage.tl, t_ns, stage.glide_clock())
+        Option.None => CameraPose.identity(stage.canvas.w, stage.canvas.h)
+    }
+}
+
+priv fn eval_scene_frame_finish(
+    spec: EvalFinishSpec,
+    saved_rects: [ui.Rect],
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    let vw = stage.canvas.w
+    let vh = stage.canvas.h
+    let cam_pose = spec.cam_pose
+    let pass = spec.pass
+    let whole = pass is bloodshot.gpu.LayerPass.All
+    let layered = pass is bloodshot.gpu.LayerPass.Layer { .. }
+    ui.engine.encode_gpu(slab.v.decl, slab.shown, stage.output.theme, mut fb)
+    keep_pass_strokes(pass, stage.layers, slab.shown, mut fb)
+    // Make room for the Stage's tris before the zero-allocation compose copies them in (a no-op
+    // once warm, and on any `bloodshot.gpu.frame_buffers`), so a frame never traps on capacity.
+    fb.tris.reserve(stage.tris.len())
+    // World-space light layers and sub-pixel text glides, then the camera over all of it.
+    stage.compose_lights(pass, mut fb)
+    if spec.auto_glide && whole {
+        stage.populate_auto_glides_shutter(slab.v.decl, spec.auto_slots, spec.shutter_active)
+    }
+    stage.apply_glides(slab.v.decl, slab.shown, saved_rects, mut fb)
+    if !whole { drop_hidden_runs(mut fb) }
+    // Restore unmasked rects on Base so `apply_overlays` anchors to nodes inside pre-comp layers.
+    let base_restore = !whole && !layered && saved_rects.len == slab.shown.presented.len()
+    if base_restore {
+        for i in 0..saved_rects.len { slab.shown.presented[i] = saved_rects[i] }
+    }
+    // A layer pass is projected but not cut to the viewport: its `LayerTransform` is applied after
+    // the camera and may carry what the camera put past an edge back on screen.
+    if layered {
+        cam_pose.apply_layer_shown(mut slab.shown)
+        cam_pose.apply_layer_buffers(mut fb)
+    } else {
+        cam_pose.apply_shown(mut slab.shown)
+        cam_pose.apply_buffers(mut fb)
+    }
+    // Shader stamps ride the camera too, and each layer pivots where its anchor is filmed
+    // (`CameraPose.layer_transform`). Once per frame: the pass re-encodes reuse both.
+    if whole {
+        cam_pose.apply_shaders(mut stage.shaders)
+        cam_pose.apply_layers(mut stage.layers)
+        stage.particle_queue.project(cam_pose)
+        stage.puppets.project(cam_pose)
+    }
+    // Screen-space atmosphere, the vignette and post-layout overlays belong to the base frame.
+    if !layered {
+        stage.compose_under(mut fb)
+        push_vignette(mut fb, vw, vh, cam_pose.vignette)
+        stage.apply_overlays(slab.shown, stage.output.theme, cam_pose, vw, vh, mut fb, mut slab.v.decl.bytes)
+        if base_restore {
+            for i in 0..slab.shown.presented.len() {
+                if !pass.draws_node(stage.layers, i) { slab.shown.presented[i] = ui.Rect.zero() }
+            }
+        }
+    }
+}
+
+/// Evaluates one frame of `scene` purely on CPU into `slab`, `stage`, and `fb`, reusing the
+/// caller-owned `scratch` (`Ephemera`, `Tracks`, `Shown`) so warm calls allocate zero heap memory.
+pub fn eval_scene_frame_into<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    frame: u64,
+    t_ns: u64,
+    text: T,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    provide { NoHostPlace } {
+        let prep = eval_scene_frame_prepare(scene, EvalTick { frame, t_ns }, text, mut stage, mut slab, mut scratch)
+        let fin = EvalFinishSpec {
+            cam_pose: eval_cam_pose(scene, stage, t_ns), auto_glide: scene.auto_glide,
+            auto_slots: prep.auto_slots, shutter_active: prep.shutter_active, pass: bloodshot.gpu.LayerPass.All,
+        }
+        eval_scene_frame_finish(fin, [], mut stage, mut slab, mut fb)
+    }
+}
+
+/// Evaluates one frame of `scene` using `win`'s native host text metrics (`ui.engine.place_host`).
+pub fn eval_scene_frame_host_into<Rig: Painter>(
+    scene: Scene<Rig>, frame: u64, t_ns: u64, win: ui.Window,
+    mut stage: Stage, mut slab: ui.engine.Frame<PreviewMsg>, mut scratch: EvalScratch, mut fb: ui.engine.FrameBuffers,
+) needs { ui.WindowHost } {
+    provide { LiveHostPlace(win) } {
+        let prep = eval_scene_frame_prepare(scene, EvalTick { frame, t_ns }, ui.OutlineText {}, mut stage, mut slab, mut scratch)
+        let fin = EvalFinishSpec {
+            cam_pose: eval_cam_pose(scene, stage, t_ns), auto_glide: scene.auto_glide,
+            auto_slots: prep.auto_slots, shutter_active: prep.shutter_active, pass: bloodshot.gpu.LayerPass.All,
+        }
+        eval_scene_frame_finish(fin, [], mut stage, mut slab, mut fb)
+    }
+}
+
+/// Evaluates one frame of `scene` without the 10-frame `auto_glide` lookahead: the tap the shutter
+/// probe measures (`src/host/shutter.blood`) takes, which must stay a cheap single layout pass.
+/// Everything after the draw is the shared spine (`eval_frame_commit` + `eval_scene_frame_finish`),
+/// so the camera, its layer transforms and the texture glides are applied exactly as the renderer
+/// applies them.
+pub fn eval_scene_frame_single_into<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    frame: u64,
+    t_ns: u64,
+    text: T,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    provide { NoHostPlace } {
+        eval_frame_commit(scene, EvalTick { frame, t_ns }, text, mut stage, mut slab, mut scratch)
+        let fin = EvalFinishSpec {
+            cam_pose: eval_cam_pose(scene, stage, t_ns), auto_glide: scene.auto_glide,
+            auto_slots: [AUTO_GLIDE_SLOTS; 10], shutter_active: false, pass: bloodshot.gpu.LayerPass.All,
+        }
+        eval_scene_frame_finish(fin, [], mut stage, mut slab, mut fb)
+    }
+}
+
+pub fn eval_scene_frame_single_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, frame: u64, t_ns: u64, text: T,
+    mut stage: Stage, mut slab: ui.engine.Frame<PreviewMsg>, mut scratch: EvalScratch, mut fb: ui.engine.FrameBuffers,
+) needs { EvalPlace } {
+    eval_frame_commit(scene, EvalTick { frame, t_ns }, text, mut stage, mut slab, mut scratch)
+    let fin = EvalFinishSpec {
+        cam_pose: eval_cam_pose(scene, stage, t_ns), auto_glide: scene.auto_glide,
+        auto_slots: [AUTO_GLIDE_SLOTS; 10], shutter_active: false, pass: bloodshot.gpu.LayerPass.All,
+    }
+    eval_scene_frame_finish(fin, [], mut stage, mut slab, mut fb)
+}
+
+/// Re-encodes the frame `eval_scene_frame_into` just evaluated into `fb` as only what `pass`
+/// draws: `LayerPass.Base` (everything in no pre-comp layer) or one `LayerPass.Layer`. The scene
+/// is not drawn or laid out again; `slab` and `stage` must still hold that frame. The runner
+/// renders each pass alone and composites the layers on the GPU (`src/host/capture_post.blood`).
+///
+/// Under a `CameraRig` a layer pass is filmed like everything else, and `stage.layers[k].xform`
+/// already holds the transform to composite it with (pivot and move in screen points, set by
+/// `eval_scene_frame_into`), so a layer scales and turns about its own anchor at any zoom. Its
+/// clips are left uncut: the compositor crops the transformed layer to the frame.
+pub fn eval_scene_pass_into<Rig: Painter>(
+    scene: Scene<Rig>,
+    t_ns: u64,
+    pass: bloodshot.gpu.LayerPass,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    commit_with_scratch(slab.v.decl, slab.laid, t_ns, mut scratch, mut slab.shown)
+    stage.apply_bleeds(slab.v.decl, t_ns, mut slab.shown)
+    scratch.saved_rects.clear()
+    if !(pass is bloodshot.gpu.LayerPass.All) {
+        for i in 0..slab.shown.presented.len() { scratch.saved_rects.push(slab.shown.presented[i]) }
+    }
+    mask_pass_nodes(pass, stage.layers, mut slab.shown)
+    let fin = EvalFinishSpec {
+        cam_pose: eval_cam_pose(scene, stage, t_ns), auto_glide: scene.auto_glide,
+        auto_slots: [AUTO_GLIDE_SLOTS; 10], shutter_active: false, pass,
+    }
+    eval_scene_frame_finish(fin, scratch.saved_rects.view_of(), mut stage, mut slab, mut fb)
+}
+
+/// Everything one CPU evaluation of a scene needs, owned in one place: the `Stage`, the slab,
+/// the commit scratch and the `ui.engine.FrameBuffers` the frame is encoded into. For tests and tools
+/// that read frames back: `frame` evaluates one, `pass` re-encodes it as a single pre-comp pass.
+pub struct EvalHarness {
+    pub stage: Stage
+    pub slab: ui.engine.Frame<PreviewMsg>
+    pub scratch: EvalScratch
+    pub fb: ui.engine.FrameBuffers
+}
+
+/// A harness for timeline `tl` on a canvas `spec`: a `Stage` on its own copy of the timeline
+/// (beats included, so a beat window reads the same in a frame as in the film), a slab of
+/// `FRAME_SLAB_CAP` nodes at the canvas's logical size, the commit scratch, and
+/// `bloodshot.gpu.frame_buffers()` with room for a full Metal frame.
+pub fn EvalHarness.for_spec(tl: CompiledTimeline, spec: CanvasSpec) -> EvalHarness {
+    EvalHarness {
+        stage: Stage.for_spec(tl.clone(), spec)
+        slab: ui.engine.Frame.new<PreviewMsg>(FRAME_SLAB_CAP, spec.logical_w(), spec.logical_h())
+        scratch: EvalScratch.new()
+        fb: bloodshot.gpu.frame_buffers()
+    }
+}
+
+/// A harness for `scene`: `EvalHarness.for_spec` on its timeline and canvas.
+pub fn EvalHarness.new<Rig: Painter>(scene: Scene<Rig>) -> EvalHarness {
+    EvalHarness.for_spec(scene.tl, scene.spec)
+}
+
+/// The four owners inside a harness, for a host loop that drives the eval functions directly
+/// (`src/host/capture.blood`, `src/host/preview.blood`, `src/host/shutter.blood`): the harness
+/// builds them once, and the loop keeps the names it reads.
+pub fn EvalHarness.split(move h: EvalHarness) -> (Stage, ui.engine.Frame<PreviewMsg>, EvalScratch, ui.engine.FrameBuffers) {
+    (h.stage, h.slab, h.scratch, h.fb)
+}
+
+/// Evaluates `scene` at film time `t_ns` into `h.fb`, every layer flattened (`LayerPass.All`).
+pub fn EvalHarness.frame<Rig: Painter>(mut h: EvalHarness, scene: Scene<Rig>, t_ns: u64) {
+    let frame = ns_to_frame(t_ns, h.stage.output.fps)
+    eval_scene_frame_into(scene, frame, t_ns, SfText {}, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+}
+
+/// Re-encodes the frame `frame` just evaluated at `t_ns` into `h.fb` as only what `pass` draws.
+pub fn EvalHarness.pass<Rig: Painter>(mut h: EvalHarness, scene: Scene<Rig>, t_ns: u64, pass: bloodshot.gpu.LayerPass) {
+    eval_scene_pass_into(scene, t_ns, pass, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+}
+
+/// The rect of the first quad in `h.fb` that is `w x h` points, if any.
+pub fn EvalHarness.quad_sized(h: EvalHarness, w: f32, ht: f32) -> Option<ui.engine.QuadInst> {
+    for i in 0..h.fb.quads.len() {
+        let q = std.simd.f32x4.to_array(h.fb.quads[i].rect)
+        if (q[2] - w).abs() < 0.001 && (q[3] - ht).abs() < 0.001 { return .Some(h.fb.quads[i]) }
+    }
+    .None
+}

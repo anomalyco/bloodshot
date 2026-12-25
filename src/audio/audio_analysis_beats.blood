@@ -1,0 +1,214 @@
+/// Offline onset map for a stereo audio.AudioBuffer. Pick positive spectral-flux peaks against
+/// their local noise floor, then snap each candidate to the PCM attack. The returned grid
+/// is the engine's own BeatGrid; read it directly from animation or audio cues.
+namespace bloodshot
+
+pub struct AudioBeats {
+    pub onsets_ns: Vec<u64>
+    pub grid: Option<BeatGrid>
+}
+
+/// Positive change in spectral magnitude. The first difference rejects DC and weights
+/// attacks over sustained bass. Preserve both channels, even if the hit is side-only.
+@budget(max_heap_allocs: 0)
+priv fn onset_flux(mut s: AudioSpectrum, buf: audio.Buffer, centre: u64, mut previous: Vec<f32>) -> f64 {
+    spectrum_frame(mut s, buf, centre, true)
+    let flux: f64 = 0.0
+    let change: f64 = 0.0
+    for k in 1..s.power.len() {
+        let magnitude = std.f32.sqrt(s.power[k])
+        let rise = magnitude - previous[k]
+        if rise > 0.0 { flux += rise.to_f64() }
+        change += rise.to_f64() * (magnitude + previous[k]).to_f64()
+        previous[k] = magnitude
+    }
+    // At EOF a truncated sustained tone spreads into new bins as it loses power. Reject
+    // that false rise while admitting an actual attack all the way to the last sample.
+    if centre + s.window.len() / 2 > buf.samples.len() / 2 && change <= 0.0 { return 0.0 }
+    flux
+}
+
+/// The Hann rise peaks ahead of its centre. Search the rising window for the steepest
+/// stereo edge (earliest on ties), rather than assigning the hit to a hop boundary.
+@budget(max_heap_allocs: 0)
+priv fn onset_sample(buf: audio.Buffer, centre: u64, hop: u64) -> u64 {
+    let first = if centre > hop { centre - hop } else { 0 }
+    let end = std.num.min<u64>(buf.samples.len() / 2, centre + 2 * hop + 1)
+    let best: f32 = 0.0
+    let sample = first
+    for i in first..end {
+        let ix = 2 * i
+        let left = analysis_pcm(buf.samples[ix])
+        let right = analysis_pcm(buf.samples[ix + 1])
+        let dl = if i == 0 { left } else { left - analysis_pcm(buf.samples[ix - 2]) }
+        let dr = if i == 0 { right } else { right - analysis_pcm(buf.samples[ix - 1]) }
+        let step = std.num.max<f32>(dl.abs(), dr.abs())
+        if step > best {
+            best = step
+            sample = i
+        }
+    }
+    sample
+}
+
+/// Vote from nearby pairs, weighting adjacent intervals most. Extra offbeats can still
+/// vote across one another. Use the winning cluster to refit the period in nanoseconds,
+/// not the integer BPM histogram; anchor beat zero to its earliest supporting pair.
+priv fn onset_grid(times: [u64]) -> Option<BeatGrid> {
+    if times.len < 2 { return .None }
+    let votes: [u64; 242] = [0; 242]
+    for i in 1..times.len {
+        let first = if i > 4 { i - 4 } else { 0 }
+        for j in first..i {
+            let dt = times[i] - times[j]
+            if dt >= ms(250) && dt <= ms(1500) {
+                let bpm = (60 * NS_PER_S + dt / 2) / dt
+                let weight: u64 = if j + 1 == i { 3 } else { 1 }
+                votes[bpm] = votes[bpm] + weight
+            }
+        }
+    }
+    let winner: u64 = 0
+    let best: u64 = 0
+    for bpm in 40..241 {
+        let score = votes[bpm - 1] + 2 * votes[bpm] + votes[bpm + 1]
+        if score > best {
+            best = score
+            winner = bpm
+        }
+    }
+    if winner == 0 { return .None }
+    let period = 60_000_000_000.0 / winner.to_f64()
+    let phase: u64 = 0
+    let sum: f64 = 0.0
+    let hits: u64 = 0
+    for i in 1..times.len {
+        let first = if i > 4 { i - 4 } else { 0 }
+        for j in first..i {
+            let dt = (times[i] - times[j]).to_f64()
+            if dt >= 250_000_000.0 && dt <= 1_500_000_000.0 && (dt - period).abs() <= 0.04 * period {
+                if hits == 0 { phase = times[j] }
+                sum += dt
+                hits += 1
+            }
+        }
+    }
+    if hits == 0 || hits * 4 < times.len - 1 { return .None }
+    .Some(BeatGrid { bpm: 60_000_000_000.0 * hits.to_f64() / sum, phase_s: phase.to_f64() / 1_000_000_000.0 })
+}
+
+/// Analyse once per recording. Roughly 11 ms of audio per FFT at 44.1/48 kHz, 75% overlap,
+/// 80 ms exponentially weighted mean and variance, 40 ms minimum separation (strongest wins).
+/// There is no tempo without enough consistent 40..240 BPM intervals.
+pub fn detect_beats(buf: audio.Buffer) -> AudioBeats {
+    let sr = analysis_rate(buf)
+    let frames = buf.samples.len() / 2
+    let onsets_ns: Vec<u64> = []
+    if frames < 2 {
+        if frames == 1 && (analysis_pcm(buf.samples[0]) != 0.0 || analysis_pcm(buf.samples[1]) != 0.0) {
+            onsets_ns.push(0)
+        }
+        return AudioBeats { onsets_ns, grid: .None }
+    }
+    let s = AudioSpectrum.new(sr.to_u64() / 100)
+    let hop = s.window.len() / 4
+    let alpha = 1.0 - std.f64.exp(-hop.to_f64() / (0.080 * sr.to_f64()))
+    let previous: Vec<f32> = Vec.filled(s.power.len(), 0.0)
+    let mean: f64 = 0.0
+    let variance: f64 = 0.0
+    let before: f64 = 0.0
+    let peak: f64 = 0.0
+    let threshold: f64 = 0.0
+    let last_strength: f64 = 0.0
+    let centre: u64 = 0
+    // One zero lookahead at EOF flushes the final candidate, including a last-sample click.
+    while centre < frames + hop {
+        let flux = if centre < frames { onset_flux(mut s, buf, centre, mut previous) } else { 0.0 }
+        if peak > threshold && peak > before && peak >= flux {
+            let sample = onset_sample(buf, centre - hop, hop)
+            let t = audio.frame_to_ns(sample, sr)
+            let n = onsets_ns.len()
+            if n == 0 || (t > onsets_ns[n - 1] && t - onsets_ns[n - 1] >= ms(40)) {
+                onsets_ns.push(t)
+                last_strength = peak
+            } else if t >= onsets_ns[n - 1] && peak > last_strength {
+                onsets_ns[n - 1] = t
+                last_strength = peak
+            }
+        }
+        before = peak
+        peak = flux
+        threshold = mean + 2.0 * std.f64.sqrt(variance) + 0.0001
+        let delta = flux - mean
+        mean += alpha * delta
+        variance = (1.0 - alpha) * (variance + alpha * delta * delta)
+        centre += hop
+    }
+    let grid = onset_grid(onsets_ns.view_of())
+    AudioBeats { onsets_ns, grid }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "audio.analysis: 120 BPM clicks survive DC, phase cancellation and off-hop seeks within 2 ms" {
+    for sr in [44100u32, 48000u32] {
+        let step = sr.to_u64() / 2
+        let offset = if sr == 44100u32 { 5371u64 } else { 0u64 }
+        let frames = offset + 7 * step + 1
+        let buf = audio.Buffer { sample_rate: sr, samples: Vec.filled(2 * frames, 0.125) }
+        for i in 0..8 {
+            let ix = 2 * (offset + i * step)
+            let gain: f32 = if i % 2 == 0 { 0.875 } else { 0.2 }
+            buf.samples[ix] = 0.125 + gain
+            buf.samples[ix + 1] = 0.125 - gain
+        }
+        let beats = detect_beats(buf)
+        assert beats.onsets_ns.len() == 8
+        let .Some(grid) = beats.grid else { assert false; return }
+        assert (grid.bpm - 120.0).abs() < 0.000001
+        for i in 0..8 {
+            let expected = audio.frame_to_ns(offset + i * step, sr)
+            assert (beats.onsets_ns[i].to_f64() - expected.to_f64()).abs() <= 2_000_000.0
+            assert (grid.beat_ns(i).to_f64() - expected.to_f64()).abs() <= 2_000_000.0
+        }
+    }
+}
+
+test "audio.analysis: tempo uses precise intervals and ignores a missed beat and a stray pickup" {
+    let buf = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(2 * 170000, 0.0) }
+    let step: u64 = 30037
+    for i in [0u64, 1u64, 2u64, 4u64, 5u64] {
+        let sample = 735 + step * i
+        for j in 0..36 { buf.samples[2 * (sample + j) + 1] = -1.0 }
+    }
+    buf.samples[2 * 81000] = 0.75
+    let beats = detect_beats(buf)
+    assert beats.onsets_ns.len() == 6
+    let .Some(grid) = beats.grid else { assert false; return }
+    assert (grid.bpm - 60.0 * 48000.0 / step.to_f64()).abs() < 0.0001
+    assert grid.beat_ns(0) == 15_312_500
+}
+
+test "audio.analysis: silence, DC and a single isolated onset do not invent a beat grid" {
+    for level in [0.0f32, -0.375f32, 1.0f32, std.f32.NAN] {
+        let buf = audio.Buffer { sample_rate: 44100u32, samples: Vec.filled(24000, level) }
+        let beats = detect_beats(buf)
+        assert beats.onsets_ns.len() == 0 && beats.grid.is_none()
+    }
+    let empty = audio.Buffer { sample_rate: 0u32, samples: [] }
+    assert detect_beats(empty).onsets_ns.len() == 0
+    let one = audio.Buffer { sample_rate: 48000u32, samples: [1.0, -1.0] }
+    let hit = detect_beats(one)
+    assert hit.onsets_ns.len() == 1 && hit.onsets_ns[0] == 0 && hit.grid.is_none()
+}
+
+test "audio.analysis: a sustained note is not a repeating beat" {
+    for sr in [44100u32, 48000u32] {
+        for hz in [80.0f64, 440.0f64, 997.0f64, 6000.0f64] {
+            let buf = synthesize_sine_stereo(sr, 1.0, hz, 0.5)
+            let beats = detect_beats(buf)
+            assert beats.onsets_ns.len() == 1 && beats.onsets_ns[0] < ms(10)
+            assert beats.grid.is_none()
+        }
+    }
+}

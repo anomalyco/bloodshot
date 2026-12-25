@@ -1,0 +1,549 @@
+/// Persistent `--view-worker WxH OUT` child-process bridge (bidirectional JSONL over POSIX pipes
+/// via `std.sys.ProcSys` + `std.os.Libc`), with an automatic one-shot `--still` fallback when a
+/// binary does not speak `--view-worker` (or on Windows), plus async background film builds.
+namespace bloodshot
+
+priv struct WorkerBeat { name: str, at_ns: u64 }
+
+priv struct WorkerInfo {
+    title: str = ""
+    fps: u32 = 60u32
+    total_frames: u64 = 1
+    duration_ns: u64 = 0u64
+    width: u32 = 1280u32
+    height: u32 = 720u32
+    has_3d: bool = false
+    /// The film's own samples per pixel (`0` for 2D films or workers that predate the field).
+    default_spp: u32 = 0u32
+    /// True only when the worker advertises progressive accumulation (Mac 3D workers).
+    progressive: bool = false
+    controls: bool = false
+    beats: Vec<WorkerBeat> = []
+}
+
+priv struct WorkerFrameMeta {
+    frame: u64 = 0, t_ns: u64 = 0u64, w: u32 = 0u32, h: u32 = 0u32
+    has_3d: bool = false, boom_radius: f32 = 1.0, render_ms: u64 = 0
+    /// Ground guard from the worker (`has_min_elev` is false for 2D frames and older workers).
+    min_elev: f32 = 0.0, has_min_elev: bool = false
+    cancelled: bool = false
+    camera: OrbitCamera = OrbitCamera {}
+    part_count: u64 = 0
+    accum_spp: u32 = 0u32
+    /// Round trip, BGRA file read, and BGRA -> RGBA swizzle, in microseconds.
+    rpc_us: u64 = 0u64, read_us: u64 = 0u64, swizzle_us: u64 = 0u64
+}
+
+priv struct WorkerChild {
+    active: bool = false
+    use_fallback: bool = false
+    progressive: bool = false
+    controls: bool = false
+    pid: i32 = -1
+    in_fd: i32 = -1
+    out_fd: i32 = -1
+    bin_path: str = ""
+    workdir: str = ""
+    cmd_dir: str = ""
+    out_bgra: str = ""
+    out_png: str = ""
+    w: u32 = 0u32
+    h: u32 = 0u32
+    read_buf: Vec<u8> = []
+}
+
+priv struct BuildJob { active: bool = false, pid: i32 = -1, film: str = "", log_path: str = "" }
+priv enum BuildOutcome { Pending, Ok { film: str }, Err { film: str, detail: str } }
+
+priv fn worker_new() -> WorkerChild { WorkerChild {} }
+priv fn build_job_new() -> BuildJob { BuildJob {} }
+priv fn wc_is_posix() -> bool { std.os.target_os() != 2u8 && std.os.target_os() != 3u8 }
+
+priv fn wc_bump_fd(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if fd >= 3 { return fd }
+    let hi = std.os.Libc.fcntl(fd, 0, 3)?
+    std.sys.close_raw(fd)
+    hi
+}
+
+priv fn wc_make_pipe(mut p: std.sys.PipePair) needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
+    try {
+        std.sys.ProcSys.pipe(mut p)?
+        p.read = wc_bump_fd(p.read)?; p.write = wc_bump_fd(p.write)?
+        std.sys.close_on_exec(p.read)?; std.sys.close_on_exec(p.write)?
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.close_raw(p.read); std.sys.close_raw(p.write)
+            p.read = -1; p.write = -1
+            fail err(ErrorKind.Io, "pipe creation failed (errno $code)")
+        }
+    }
+}
+
+priv fn wc_reap(pid: i32, wait_ticks: u64) needs { std.sys.ProcSys, std.sys.Clock } {
+    if pid <= 0 || !wc_is_posix() { return }
+    let st = std.sys.SpawnStatus { value: 0 }
+    for _ in 0..wait_ticks {
+        let rc = try { std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)? } catch { std.os.Errno { .. } => return }
+        if rc == pid || rc < 0 { return }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let _ = std.sys.ProcSys.kill(-pid, 15)
+    for _ in 0..10 {
+        let rc = try { std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)? } catch { std.os.Errno { .. } => return }
+        if rc == pid || rc < 0 { return }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+    let _ = try { std.sys.ProcSys.wait(pid, mut st, 0)? } catch { std.os.Errno { .. } => 0i32 }
+}
+
+priv fn wc_release(mut w: WorkerChild, wait_ticks: u64) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if w.in_fd >= 0 {
+        std.sys.close_raw(w.in_fd)
+        w.in_fd = -1
+    }
+    if w.out_fd >= 0 {
+        std.sys.close_raw(w.out_fd)
+        w.out_fd = -1
+    }
+    if w.pid > 0 {
+        wc_reap(w.pid, wait_ticks)
+        w.pid = -1
+    }
+    w.active = false
+    w.use_fallback = false
+    w.progressive = false
+    w.read_buf.clear()
+}
+
+priv fn wc_reset(mut w: WorkerChild) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    wc_release(mut w, 0)
+}
+
+priv fn worker_stop(mut w: WorkerChild) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if w.in_fd >= 0 {
+        let _ = try {
+            std.os.write_raw_all(w.in_fd, "{\"op\":\"quit\"}\n")?
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+    wc_release(mut w, 15)
+}
+
+priv fn wc_spawn_posix(
+    program: str, argv: Vec<str>, workdir: str,
+    stdin_fd: i32, stdout_fd: i32, log_path: str,
+) -> i32 needs { std.sys.ProcSys } fails { Error } {
+    if !wc_is_posix() { fail err(ErrorKind.Io, "posix_spawn unavailable on this platform") }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let a_ok = std.sys.ProcSys.actions_init(mut actions) == 0
+    let t_ok = a_ok && std.sys.ProcSys.attrs_init(mut attrs) == 0
+    let pid = std.sys.SpawnPid { value: 0 }
+    let msg: Option<str> = if t_ok { .None } else { .Some("posix_spawn init failed") }
+    if msg.is_none() {
+        let rc = if stdin_fd >= 0 { std.sys.ProcSys.actions_dup(mut actions, stdin_fd, 0) }
+            else { std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16) }
+        if rc == 0 {
+            if stdout_fd >= 0 {
+                rc = std.sys.ProcSys.actions_dup(mut actions, stdout_fd, 1)
+                if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0u16) }
+            } else {
+                let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+                rc = std.sys.ProcSys.actions_open(mut actions, 1, log_path, flags, 420u16)
+                if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, 1, 2) }
+            }
+        }
+        if rc == 0 && workdir.len > 0 {
+            rc = try { std.sys.ProcSys.actions_dir(mut actions, workdir)? } catch { std.os.Errno { code } => code }
+        }
+        if rc == 0 { rc = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP) }
+        if rc == 0 { rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+        if rc != 0 {
+            msg = .Some("posix_spawn setup failed (errno $rc)")
+        } else {
+            let envp = std.sys.inherited_env()
+            let src = try {
+                std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, envp)?
+            } catch { std.os.Errno { code } => code }
+            if src != 0 { msg = .Some("posix_spawnp failed for '$program' (errno $src)") }
+        }
+    }
+    if t_ok { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    if a_ok { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    if msg is .Some(m) { fail err(ErrorKind.Io, m) }
+    pid.value
+}
+
+priv fn wc_spawn_piped(program: str, argv: Vec<str>, workdir: str) -> (i32, i32, i32)
+    needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let in_p = std.sys.PipePair { read: -1, write: -1 }
+    let out_p = std.sys.PipePair { read: -1, write: -1 }
+    wc_make_pipe(mut in_p)?
+    let p2_err: Option<Error> = try { wc_make_pipe(mut out_p)?; .None } catch { e => .Some(e) }
+    if p2_err is .Some(e) {
+        std.sys.close_raw(in_p.read); std.sys.close_raw(in_p.write); fail e
+    }
+    let spawned: Result<i32, Error> = try {
+        .Ok(wc_spawn_posix(program, argv, workdir, in_p.read, out_p.write, "")?)
+    } catch { e => .Err(e) }
+    std.sys.close_raw(in_p.read); std.sys.close_raw(out_p.write)
+    match spawned {
+        .Ok(pid) => (pid, in_p.write, out_p.read)
+        .Err(e) => { std.sys.close_raw(in_p.write); std.sys.close_raw(out_p.read); fail e }
+    }
+}
+
+priv fn wc_take_line(mut buf: Vec<u8>) -> Option<str> {
+    let n = buf.len()
+    let nl = n
+    for i in 0..n { if buf[i] == '\n' { nl = i; break } }
+    if nl == n { return .None }
+    let line: Vec<u8> = Vec.with_capacity(nl)
+    for i in 0..nl { line.push(buf[i]) }
+    let rest: Vec<u8> = Vec.with_capacity(n - nl - 1)
+    for i in (nl + 1)..n { rest.push(buf[i]) }
+    buf = move rest
+    .Some(std.text.from_utf8_lossy(line.view_of()))
+}
+
+priv fn wc_read_line(mut w: WorkerChild, timeout_ms: u64) -> Option<str>
+    needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let start_ns = std.sys.Clock.now()
+    let limit_ns = timeout_ms * 1_000_000u64
+    let chunk: [u8; 4096] = [0u8; 4096]
+    loop {
+        if wc_take_line(mut w.read_buf) is .Some(s) { return .Some(move s) }
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+        if elapsed >= limit_ns { fail err(ErrorKind.Io, "worker reply timed out") }
+        let rem_ms = ((limit_ns - elapsed) / 1_000_000u64 + 1).to_i32()
+        let fds = std.os.poll_batch(w.out_fd, std.os.POLLIN)
+        let ready = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), rem_ms)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else {
+                fail err(ErrorKind.Io, "worker poll failed (errno $code)")
+            }
+        }
+        if ready <= 0 { fail err(ErrorKind.Io, "worker reply timed out") }
+        let got = try { std.sys.read_raw(w.out_fd, mut chunk)? } catch {
+            std.os.Errno { code } => fail err(ErrorKind.Io, "worker read failed (errno $code)")
+        }
+        if got == 0 && w.read_buf.len() > 0 { fail err(ErrorKind.Io, "worker closed stdout mid-reply") }
+        if got == 0 { return .None }
+        for i in 0..got { w.read_buf.push(chunk[i]) }
+        if w.read_buf.len() > 2_097_152 { fail err(ErrorKind.Io, "worker reply exceeded 2 MiB") }
+    }
+}
+
+priv fn worker_rpc(mut w: WorkerChild, req_json: str, timeout_ms: u64) -> str
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    if !w.active || w.in_fd < 0 || w.out_fd < 0 { fail err(ErrorKind.Io, "worker not running") }
+    try {
+        try {
+            std.os.write_raw_all(w.in_fd, "$req_json\n")?
+        } catch {
+            std.os.Errno { code } => fail err(ErrorKind.Io, "worker write failed (errno $code)")
+        }
+        match wc_read_line(mut w, timeout_ms)? { .Some(line) => move line, .None => fail err(ErrorKind.Io, "worker closed stdout") }
+    } catch { e => { wc_reset(mut w); fail e } }
+}
+
+priv fn wc_probe_info(mut w: WorkerChild, timeout_ms: u64) -> Option<str>
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    try {
+        let _ = try {
+            std.os.write_raw_all(w.in_fd, "{\"op\":\"info\"}\n")?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EPIPE { false } else { fail err(ErrorKind.Io, "worker write failed (errno $code)") }
+        }
+        wc_read_line(mut w, timeout_ms)?
+    } catch { e => { wc_reset(mut w); fail e } }
+}
+
+priv fn wc_abs_path(path: str) -> str needs { std.sys.Fs } {
+    let trimmed = vj_trim_slash(path)
+    let target = if trimmed.len > 0 { trimmed } else { "." }
+    vj_trim_slash(std.sys.Fs.resolve(target) ?? target)
+}
+
+priv fn wc_spawn_bin(bin_path: str, workdir: str) -> str needs { std.sys.Fs } {
+    if workdir.len > 0 && (bin_path.contains("/") || bin_path.contains("\\")) {
+        wc_abs_path(bin_path)
+    } else {
+        bin_path.clone()
+    }
+}
+
+@derive(Copy)
+priv struct WcSize { w: u32, h: u32 }
+
+priv fn wc_init_paths(mut w: WorkerChild, bin_path: str, workdir: str, ctrl_dir: str, sz: WcSize)
+    needs { std.sys.Fs } {
+    let base = wc_abs_path(ctrl_dir)
+    w.bin_path = bin_path.clone(); w.workdir = workdir.clone()
+    w.cmd_dir = std.path.join(base, "cmd")
+    w.out_bgra = std.path.join(base, "worker_frame.bgra")
+    w.out_png = std.path.join(base, "worker_frame.png")
+    w.w = sz.w
+    w.h = sz.h
+}
+
+priv fn wc_open_with_timeout(
+    mut w: WorkerChild, bin_path: str, workdir: str, ctrl_dir: str, req_w: u32, req_h: u32, timeout_ms: u64,
+) -> WorkerInfo needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    worker_stop(mut w)
+    let ew = glb_even_dim(req_w); let eh = glb_even_dim(req_h)
+    wc_init_paths(mut w, bin_path, workdir, ctrl_dir, WcSize { w: ew, h: eh })
+    let prog = wc_spawn_bin(bin_path, workdir)
+    let argv: Vec<str> = [prog.clone(), "--view-worker", "${ew}x${eh}", w.out_bgra.clone()]
+    let spawned: Option<(i32, i32, i32)> = try { .Some(wc_spawn_piped(prog, argv, workdir)?) } catch { Error { .. } => .None }
+    if spawned is .Some(fds) {
+        let (pid, ifd, ofd) = fds
+        w.pid = pid
+        w.in_fd = ifd
+        w.out_fd = ofd
+        w.active = true
+        let line_opt = wc_probe_info(mut w, timeout_ms)?
+        if line_opt is .Some(line) {
+            let info = try { wc_parse_info(wc_parse_reply(line)?)? } catch { e => { worker_stop(mut w); fail e } }
+            w.progressive = info.progressive; w.controls = info.controls
+            return info
+        }
+    }
+    worker_stop(mut w)
+    wc_init_paths(mut w, bin_path, workdir, ctrl_dir, WcSize { w: ew, h: eh })
+    w.use_fallback = true
+    WorkerInfo { title: vj_basename(bin_path), width: ew, height: eh, total_frames: 1, fps: 60u32 }
+}
+
+/// Opens a film binary with `--view-worker WxH OUT`, falling back to one-shot `--still` when
+/// spawning fails or the child closes stdout without replying; protocol errors and timeouts fail.
+priv fn worker_open(
+    mut w: WorkerChild, bin_path: str, workdir: str, ctrl_dir: str, req_w: u32, req_h: u32,
+) -> WorkerInfo needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    wc_open_with_timeout(mut w, bin_path, workdir, ctrl_dir, req_w, req_h, 15_000u64)?
+}
+
+priv fn wc_us_since(t0: u64, t1: u64) -> u64 { if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 } }
+
+/// Renders one frame from the active worker (or `--still` fallback) into tight straight-alpha RGBA8.
+/// `slice.spp` > 0 overrides the film's samples per pixel; a Draft `orbit` asks for the cheap trace.
+priv fn worker_render(
+    mut w: WorkerChild, frame: u64, orbit: OrbitState, slice: RenderSlice, req_w: u32, req_h: u32, mut dst_rgba: Vec<u8>,
+) -> WorkerFrameMeta needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys, std.sys.Clock, Host } fails { Error } {
+    let ew = glb_even_dim(req_w); let eh = glb_even_dim(req_h)
+    if w.use_fallback {
+        let cmd = std.sys.command(wc_spawn_bin(w.bin_path, w.workdir))
+        cmd.args = ["--still", w.out_png.clone(), "--at", "f$frame", "--size", "${ew}x${eh}"]
+        cmd.cwd = w.workdir.clone(); cmd.timeout_ns = 120_000_000_000u64
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed running '${w.bin_path} --still'")
+        }
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            fail err(ErrorKind.Host, "film --still failed: ${out.stderr.trim()}")
+        }
+        let dec = decode_image_rgba(w.out_png)?
+        dst_rgba = move dec.rgba
+        return WorkerFrameMeta { frame, w: dec.width, h: dec.height }
+    }
+    let req = wc_render_req_json(WcRenderReq { progressive: w.progressive, frame, orbit: orbit.clone(), w: ew, h: eh, slice })
+    let t0 = std.sys.Clock.now()
+    let can_cancel = slice.controls && !(slice.accum is .Off)
+    let reply = if can_cancel { wc_slice_rpc(mut w, req)? } else { worker_rpc(mut w, req, 120_000)? }
+    let val = wc_parse_reply(reply)?
+    if can_cancel && (vj_bool(val, "cancelled") ?? false) { return WorkerFrameMeta { cancelled: true } }
+    let rw = wc_parse_reply_dim(val, "w", ew)?
+    let rh = wc_parse_reply_dim(val, "h", eh)?
+    let meta = wc_parse_render_meta(val, rw, rh)?
+    let need = rw.to_u64() * rh.to_u64() * 4
+    let t1 = std.sys.Clock.now()
+    let t2 = worker_read_image(w, need, mut dst_rgba)?
+    let t3 = std.sys.Clock.now()
+    meta.rpc_us = wc_us_since(t0, t1); meta.read_us = wc_us_since(t1, t2); meta.swizzle_us = wc_us_since(t2, t3)
+    meta
+}
+
+/// Sends a 3D pick query to a persistent `--view-worker` child.
+priv fn worker_pick(mut w: WorkerChild, u: f32, v: f32, rw: u32, rh: u32) -> Option<PickHit>
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    if w.use_fallback { return .None }
+    let req = "{\"op\":\"pick\",\"u\":${va_f(u, 5)},\"v\":${va_f(v, 5)},\"w\":$rw,\"h\":$rh}"
+    let val = wc_parse_reply(worker_rpc(mut w, req, 5_000)?)?
+    wc_parse_pick(val, u, v)?
+}
+
+priv fn build_job_cancel(mut job: BuildJob) needs { std.sys.ProcSys, std.sys.Clock } {
+    if !job.active { return }
+    if job.pid > 0 { wc_reap(job.pid, 0) }
+    job.pid = -1; job.active = false
+}
+
+/// Starts `./scripts/bloodshot build <film>` asynchronously, logging output to `<ctrl>/build.log`.
+priv fn build_job_start(mut job: BuildJob, film: str, workdir: str, ctrl_dir: str)
+    needs { std.sys.Fs, std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    build_job_cancel(mut job)
+    let log_path = std.path.join(wc_abs_path(ctrl_dir), "build.log")
+    let argv: Vec<str> = ["./scripts/bloodshot", "build", film.clone()]
+    job.pid = wc_spawn_posix("./scripts/bloodshot", argv, workdir, -1, -1, log_path)?
+    job.active = true; job.film = film.clone(); job.log_path = move log_path
+}
+
+priv fn build_job_poll(mut job: BuildJob) -> BuildOutcome needs { std.sys.Fs, std.sys.ProcSys } {
+    if !job.active || job.pid <= 0 { return .Pending }
+    let st = std.sys.SpawnStatus { value: 0 }
+    let rc = try { std.sys.ProcSys.wait(job.pid, mut st, std.sys.WNOHANG)? } catch {
+        std.os.Errno { .. } => { job.active = false; job.pid = -1; return .Err { film: job.film.clone(), detail: "waitpid failed" } }
+    }
+    if rc == 0 { return .Pending }
+    let film = job.film.clone(); let log = job.log_path.clone()
+    job.active = false; job.pid = -1
+    if std.sys.wait_exit(st.value) is std.sys.Exit.Code { code: 0u8 } { return .Ok { film } }
+    let raw = try { std.sys.Fs.read_text(log)? } catch {
+        std.sys.IoError { .. } => "log unreadable"
+        std.Malformed { .. } => "log not UTF-8"
+    }
+    let text = raw.trim().clone()
+    let tail = if text.len > 180 { text[(text.len - 180)..text.len].clone() } else { move text }
+    .Err { film, detail: if tail.len > 0 { move tail } else { "build exited non-zero" } }
+}
+
+test "bloodshot.viewer_child: worker_rpc resets on timeout and EOF to prevent late-reply desync" {
+    if !wc_is_posix() { return }
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live } {
+        std.sys.Process.ignore_sigpipe()
+        let in_p = std.sys.PipePair { read: -1, write: -1 }
+        let out_p = std.sys.PipePair { read: -1, write: -1 }
+        wc_make_pipe(mut in_p)?; wc_make_pipe(mut out_p)?
+        defer { std.sys.close_raw(in_p.read); std.sys.close_raw(out_p.write) }
+        let w = WorkerChild { active: true, pid: -1, in_fd: in_p.write, out_fd: out_p.read }
+        w.read_buf.push('{')
+        let timed_out = try { let _ = worker_rpc(mut w, "{\"op\":\"info\"}", 0)?; false } catch {
+            Error { detail, .. } => detail.contains("timed out")
+        }
+        assert timed_out && !w.active && w.in_fd == -1 && w.out_fd == -1 && w.read_buf.len() == 0
+        let late_ok = try { std.os.write_raw_all(out_p.write, "{\"ok\":true,\"stale\":1}\n")?; true } catch { std.os.Errno { .. } => false }
+        assert !late_ok
+        let not_running = try { let _ = worker_rpc(mut w, "{\"op\":\"info\"}", 50)?; false } catch {
+            Error { detail, .. } => detail.contains("not running")
+        }
+        assert not_running
+
+        let in2 = std.sys.PipePair { read: -1, write: -1 }
+        let out2 = std.sys.PipePair { read: -1, write: -1 }
+        wc_make_pipe(mut in2)?; wc_make_pipe(mut out2)?
+        defer { std.sys.close_raw(in2.read); std.sys.close_raw(out2.write) }
+        let w2 = WorkerChild { active: true, pid: -1, in_fd: in2.write, out_fd: out2.read }
+        let poll_to = try { let _ = worker_rpc(mut w2, "{\"op\":\"info\"}", 10)?; false } catch {
+            Error { detail, .. } => detail.contains("timed out")
+        }
+        assert poll_to && !w2.active && w2.in_fd == -1 && w2.out_fd == -1
+
+        let in3 = std.sys.PipePair { read: -1, write: -1 }
+        let out3 = std.sys.PipePair { read: -1, write: -1 }
+        wc_make_pipe(mut in3)?; wc_make_pipe(mut out3)?
+        defer { std.sys.close_raw(in3.read) }
+        std.sys.close_raw(out3.write)
+        let w3 = WorkerChild { active: true, pid: -1, in_fd: in3.write, out_fd: out3.read }
+        let eof = try { let _ = worker_rpc(mut w3, "{\"op\":\"info\"}", 100)?; false } catch {
+            Error { detail, .. } => detail.contains("closed stdout")
+        }
+        assert eof && !w3.active && w3.in_fd == -1 && w3.out_fd == -1
+    }
+}
+
+test "bloodshot.viewer_child: relative ctrl_dir resolves across non-empty workdir in worker_render" {
+    if !wc_is_posix() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, ui.WindowHost, Host } {
+        let root = "target/wc_rel_workdir_test"
+        let ctrl = "$root/ctrl"
+        let wd = "$root/other_wd"
+        let script = "$root/fake_worker.sh"
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Fs.make_dir_all(ctrl)?
+        std.sys.Fs.make_dir_all(wd)?
+        let d = std.text.from_utf8([36u8])?
+        let body = "#!/bin/sh\nout=\"${d}3\"\nwhile IFS= read -r line; do\n  case \"${d}line\" in\n"
+        body.push("    *'\"op\":\"info\"'*) printf '%s\\n' '{\"ok\":true,\"title\":\"Fake\",\"fps\":60,")
+        body.push("\"total_frames\":60,\"duration_ns\":1000000000,\"width\":64,\"height\":64,\"has_3d\":true,")
+        body.push("\"beats\":[{\"name\":\"intro\",\"frame\":0,\"at_ns\":0},")
+        body.push("{\"name\":\"hit\",\"frame\":30,\"at_ns\":500000000}]}' ;;\n")
+        body.push("    *'\"op\":\"render\"'*) p='024z'\n")
+        body.push("      for _i in 1 2 3 4 5 6; do p=\"${d}p${d}p${d}p${d}p\"; done\n")
+        body.push("      printf '%s' \"${d}p\" > \"${d}out\"\n")
+        body.push("      printf '%s\\n' '{\"ok\":true,\"frame\":0,\"t_ns\":0,\"w\":64,\"h\":64,")
+        body.push("\"bytes\":16384,\"has_3d\":true,\"boom_radius\":1.0,\"render_ms\":1}' ;;\n")
+        body.push("    *'\"op\":\"pick\"'*) printf '%s\\n' '{\"ok\":true,\"hit\":true,\"draw_index\":1,")
+        body.push("\"mesh_id\":2,\"wx\":0.0,\"wy\":1.0,\"wz\":-2.0,\"dist\":3.0,")
+        body.push("\"albedo\":[0.25,0.5,0.75],\"rough\":0.4,\"metal\":0.1,\"trans\":0.0,\"ior\":1.5,")
+        body.push("\"min_x\":-1.0,\"min_y\":0.0,\"min_z\":-3.0,\"max_x\":1.0,\"max_y\":2.0,\"max_z\":-1.0}' ;;\n")
+        body.push("    *'\"op\":\"quit\"'*) printf '%s\\n' '{\"ok\":true}'\n")
+        body.push("      exit 0 ;;\n  esac\ndone\n")
+        ipc_write_atomic_text(script, body)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["755", script.clone()]
+        let cr = std.sys.Process.run_status(chmod)?
+        assert cr.status is std.sys.Exit.Code { code: 0u8 }
+
+        let w = worker_new()
+        defer worker_stop(mut w)
+        let info = worker_open(mut w, script, wd, ctrl, 64u32, 64u32)?
+        assert w.active && !w.use_fallback
+        assert w.out_bgra.starts_with("/") && w.out_bgra.ends_with("/worker_frame.bgra")
+        assert w.bin_path == script
+        assert info.beats.len() == 2 && info.beats[1].at_ns == ms(500)
+
+        let rgba: Vec<u8> = []
+        let meta = worker_render(mut w, 0u64, orbit_new(), RenderSlice {}, 64u32, 64u32, mut rgba)?
+        assert meta.w == 64u32 && meta.h == 64u32 && meta.has_3d && rgba.len() == 16384
+        assert rgba[0] > rgba[1] && rgba[1] > rgba[2] && rgba[3] == 122u8
+
+        let .Some(hit) = worker_pick(mut w, 0.5, 0.5, 64u32, 64u32)? else { assert false; return }
+        assert hit.draw_index == 1 && hit.mesh_id == 2u32
+        assert std.f32.abs(hit.albedo.x - 0.25) < 0.001 && std.f32.abs(hit.albedo.y - 0.5) < 0.001
+            && std.f32.abs(hit.albedo.z - 0.75) < 0.001
+    }
+}
+
+test "bloodshot.viewer_child: worker_pick propagates RPC, protocol, and inactive errors" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live } {
+        let fb = WorkerChild { use_fallback: true }
+        assert worker_pick(mut fb, 0.5, 0.5, 64u32, 64u32)?.is_none()
+        let idle = worker_new()
+        assert try { let _ = worker_pick(mut idle, 0.5, 0.5, 64u32, 64u32)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("not running")
+        }
+        let vs = ViewerState { has_3d: true, active_kind: "film", img_a_w: 64u32, img_a_h: 64u32 }
+        let vrt = ViewerRuntime {}
+        viewer_pick_at(mut vs, mut vrt, vu_compute_layout(vs), 0.5, 0.5)
+        assert vs.ann.selected.is_none() && vs.build_status == "error" && vs.build_detail.contains("not running")
+        if !wc_is_posix() { return }
+        let in_p = std.sys.PipePair { read: -1, write: -1 }
+        let out_p = std.sys.PipePair { read: -1, write: -1 }
+        wc_make_pipe(mut in_p)?; wc_make_pipe(mut out_p)?
+        let out_w = out_p.write
+        defer { std.sys.close_raw(in_p.read); if out_w >= 0 { std.sys.close_raw(out_w) } }
+        let w = WorkerChild { active: true, pid: -1, in_fd: in_p.write, out_fd: out_p.read }
+        defer { wc_reset(mut w) }
+        std.os.write_raw_all(out_p.write, "{\"ok\":true,\"hit\":false}\n")?
+        assert worker_pick(mut w, 0.5, 0.5, 64u32, 64u32)?.is_none() && w.active
+        std.os.write_raw_all(out_p.write, "{\"ok\":false,\"error\":\"pick boom\"}\n")?
+        assert try { let _ = worker_pick(mut w, 0.5, 0.5, 64u32, 64u32)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Host && detail.contains("pick boom")
+        }
+        std.os.write_raw_all(out_p.write, "{bad\n")?
+        assert try { let _ = worker_pick(mut w, 0.5, 0.5, 64u32, 64u32)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("invalid JSON")
+        }
+        std.os.write_raw_all(out_p.write, "{\"ok\":true,\"hit\":true}\n")?
+        assert try { let _ = worker_pick(mut w, 0.5, 0.5, 64u32, 64u32)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("'draw_index'")
+        }
+        std.sys.close_raw(out_w); out_w = -1
+        assert try { let _ = worker_pick(mut w, 0.5, 0.5, 64u32, 64u32)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("closed stdout")
+        }
+        assert !w.active
+    }
+}

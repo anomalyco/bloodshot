@@ -1,0 +1,360 @@
+/// Project measured airborne centres of mass toward a ballistic arc: the first and last free
+/// heights fix the clock and boundary
+/// velocities across both contacts. Flatten curvature noise first, then spend the remaining
+/// displacement budget on gravity. Never retime slow footage.
+namespace bloodshot
+
+priv const PERF_FLIGHT_LIMIT_M: f64 = 0.025
+priv const PERF_FLIGHT_G: f64 = 9.81
+
+/// One half-open support interval `[start, stop)`.
+@derive(Copy, Eq, Show)
+pub struct PerfFlightSpan {
+    pub start: u64
+    pub stop: u64
+}
+
+pub struct PerfFlightIntervals {
+    pub left: Option<Vec<PerfFlightSpan>>
+    pub right: Option<Vec<PerfFlightSpan>>
+}
+
+pub struct PerfFlightPadSpans {
+    pub left: Vec<PerfFlightSpan>
+    pub right: Vec<PerfFlightSpan>
+}
+
+pub struct PerfFlightPatch {
+    pub intervals: Vec<PerfFlightSpan>
+}
+
+/// Support description for `perf_flight_correct`; `sole_clearance_m` is frame-major `[n * 2]`.
+pub struct PerfFlightSupport {
+    pub intervals: Option<PerfFlightIntervals>
+    pub toe_pads: Option<PerfFlightPadSpans>
+    pub patches: Vec<PerfFlightPatch>
+    pub sole_clearance_m: Vec<f64>
+    pub min_clearance_m: f64
+}
+
+@derive(Eq, Show)
+pub struct PerfFlightArc {
+    pub start: u64
+    pub stop: u64
+    pub acceleration_before_mps2: f64
+    pub acceleration_after_mps2: f64
+    pub gravity_error_before_mps2: f64
+    pub gravity_error_after_mps2: f64
+    pub acceleration_spread_before_mps2: f64
+    pub acceleration_spread_after_mps2: f64
+    pub max_shift_m: f64
+    pub saturated: bool
+}
+
+pub struct PerfFlightRejection {
+    pub start: u64
+    pub stop: u64
+    pub reasons: Vec<str>
+}
+
+pub struct PerfFlightReport {
+    pub mode: str
+    pub limit_m: f64
+    pub supported_frames: u64
+    pub air_frames: u64
+    pub corrected_frames: u64
+    pub max_shift_m: f64
+    pub improved: bool
+    pub arcs: Vec<PerfFlightArc>
+    pub rejected: Vec<PerfFlightRejection>
+}
+
+priv fn perf_flight_round6(x: f64) -> f64 {
+    std.f64.round_ties_even(x * 1.0e6) / 1.0e6 + 0.0
+}
+
+priv fn perf_flight_mark_spans(mut held: Vec<bool>, spans: [PerfFlightSpan]) fails { PerfError } {
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if !(s.start < s.stop && s.stop <= held.len()) {
+            fail PerfError { detail: "invalid support span" }
+        }
+        for f in s.start..s.stop { held[f] = true }
+    }
+}
+
+/// Include non-foot patches so a kneeling transition cannot become flight.
+priv fn perf_flight_support_mask(support: PerfFlightSupport, n: u64) -> Vec<bool> fails { PerfError } {
+    let held: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { held.push(false) }
+    if support.intervals.is_none() {
+        fail PerfError { detail: "support is missing intervals" }
+    }
+    if support.intervals is .Some(iv) {
+        if iv.left.is_none() {
+            fail PerfError { detail: "support intervals are missing 'left'" }
+        }
+        if iv.right.is_none() {
+            fail PerfError { detail: "support intervals are missing 'right'" }
+        }
+        if iv.left is .Some(l) { perf_flight_mark_spans(mut held, l.view_of())? }
+        if iv.right is .Some(r) { perf_flight_mark_spans(mut held, r.view_of())? }
+    }
+    if support.toe_pads is .Some(pads) {
+        perf_flight_mark_spans(mut held, pads.left.view_of())?
+        perf_flight_mark_spans(mut held, pads.right.view_of())?
+    }
+    for i in 0..support.patches.len() {
+        perf_flight_mark_spans(mut held, support.patches[i].intervals.view_of())?
+    }
+    held
+}
+
+priv fn perf_flight_quadratic(y: [f64], fps: f64) -> (f64, f64) fails { LinalgError } {
+    let n = y.len()
+    if n < 3 { return (0.0, 0.0) }
+    let half = 0.5 * (n - 1).to_f64()
+    let a = mat_zeros(n, 3)
+    for i in 0..n {
+        let t = (i.to_f64() - half) / fps
+        a.data[i * 3] = t * t
+        a.data[i * 3 + 1] = t
+        a.data[i * 3 + 2] = 1.0
+    }
+    let coef = mat_lstsq(a, y, -1.0)?
+    let accel = 2.0 * coef[0]
+    let m = n - 2
+    let mean: f64 = 0.0
+    for i in 0..m { mean += (y[i + 2] - 2.0 * y[i + 1] + y[i]) * fps * fps }
+    mean /= m.to_f64()
+    let var: f64 = 0.0
+    for i in 0..m {
+        let d = (y[i + 2] - 2.0 * y[i + 1] + y[i]) * fps * fps - mean
+        var += d * d
+    }
+    (accel, std.f64.sqrt(var / m.to_f64()))
+}
+
+priv fn perf_flight_fraction(start: [f64], direction: [f64], lower: [f64], limit: f64) -> f64 {
+    let best: f64 = 1.0
+    for i in 0..direction.len() {
+        let room = if direction[i] < 0.0 { start[i] - lower[i] } else { limit - start[i] }
+        let denom = std.f64.max(direction[i].abs(), 1.0e-12)
+        let r = std.f64.clamp(room / denom, 0.0, 1.0)
+        if r < best { best = r }
+    }
+    best
+}
+
+/// Intersect a one-dimensional correction ray with per-picture bounds.
+priv fn perf_flight_fit(y: [f64], fps: f64, clearance: [f64], accel: f64) -> (Vec<f64>, bool) {
+    let n = y.len()
+    let curve = vec_zeros(n)
+    let line = vec_zeros(n)
+    let lower = vec_zeros(n)
+    let last_t = (n - 1).to_f64() / fps
+    for i in 0..n {
+        let ti = i.to_f64() / fps
+        curve[i] = 0.5 * ti * (ti - last_t)
+        line[i] = y[0] + (y[n - 1] - y[0]) * (i.to_f64() / (n - 1).to_f64())
+        lower[i] = std.f64.max(-PERF_FLIGHT_LIMIT_M, -clearance[i] + 1.0e-6)
+    }
+    let smooth = vec_zeros(n)
+    for i in 0..n { smooth[i] = line[i] + accel * curve[i] - y[i] }
+    let zeros = vec_zeros(n)
+    let portion = perf_flight_fraction(zeros.view_of(), smooth.view_of(), lower.view_of(), PERF_FLIGHT_LIMIT_M)
+    let shift = vec_zeros(n)
+    for i in 0..n { shift[i] = portion * smooth[i] }
+    let gravity = vec_zeros(n)
+    for i in 0..n { gravity[i] = (-PERF_FLIGHT_G - accel) * curve[i] }
+    let amount: f64 = if portion == 1.0 {
+        perf_flight_fraction(shift.view_of(), gravity.view_of(), lower.view_of(), PERF_FLIGHT_LIMIT_M)
+    } else { 0.0 }
+    let maxabs: f64 = 0.0
+    for i in 0..n {
+        shift[i] += amount * gravity[i]
+        if shift[i].abs() > maxabs { maxabs = shift[i].abs() }
+    }
+    if maxabs < 1.0e-6 { for i in 0..n { shift[i] = 0.0 } }
+    (shift, amount < 1.0 - 1.0e-8)
+}
+
+/// Move body joints vertically in place. Roots 18 and 21 stay on the floor.
+priv fn perf_flight_correct(
+    mut p: Vec<PerfVec3>, g: [PerfMat3], mut support: PerfFlightSupport, fps: f64,
+    visible: Option<Vec<bool>>, image_height: Option<Mat>,
+) -> PerfFlightReport fails { PerfError, LinalgError } {
+    if p.len() == 0 || p.len() % PERF_RIG_JOINTS != 0 || g.len() != p.len() {
+        fail PerfError { detail: "expected [N, 22, 3] positions and corresponding rotations" }
+    }
+    for i in 0..p.len() {
+        if !pv3_finite(p[i]) { fail PerfError { detail: "expected finite poses" } }
+        for k in 0..9 { if !std.f64.is_finite(g[i].m[k]) { fail PerfError { detail: "expected finite poses" } } }
+    }
+    if !std.f64.is_finite(fps) || fps <= 0.0 { fail PerfError { detail: "expected positive fps" } }
+    let n = p.len() / PERF_RIG_JOINTS
+    let held = perf_flight_support_mask(support, n)?
+    if support.sole_clearance_m.len() != n * 2 {
+        fail PerfError { detail: "expected two finite values per frame in sole_clearance_m" }
+    }
+    for i in 0..support.sole_clearance_m.len() {
+        if !std.f64.is_finite(support.sole_clearance_m[i]) {
+            fail PerfError { detail: "expected two finite values per frame in sole_clearance_m" }
+        }
+    }
+    let soles = support.sole_clearance_m.clone()
+    let floor = perf_ground_floor_height(p.view_of(), g)
+    let clearance = vec_zeros(n)
+    for f in 0..n {
+        let c0 = std.f64.min(soles[f * 2], soles[f * 2 + 1])
+        let c1 = std.f64.min(floor[f * 2], floor[f * 2 + 1])
+        clearance[f] = std.f64.min(c0, c1)
+    }
+    let segments = perf_dyn_segment_points(p.view_of(), g, n, 1.0)
+    let shares = perf_dyn_shares()
+    let y = vec_zeros(n)
+    for f in 0..n {
+        let v: f64 = 0.0
+        for s in 0..PERF_DYN_N_SEGS { v += segments[f * PERF_DYN_N_SEGS + s].y * shares[s] }
+        y[f] = v
+    }
+    let free_mask: Vec<bool> = Vec.with_capacity(n)
+    for f in 0..n { free_mask.push(!held[f]) }
+    let air_runs = perf_runs(free_mask.view_of())
+    let shift = vec_zeros(n)
+    let arcs: Vec<PerfFlightArc> = []
+    let rejected: Vec<PerfFlightRejection> = []
+    let min_short = std.f64.max(5.0, std.f64.round_ties_even(0.1 * fps))
+    let rise_needed = std.f64.max(2.0, std.f64.round_ties_even(0.06 * fps))
+    for ri in 0..air_runs.len() {
+        let lo = air_runs[ri].start
+        let hi = air_runs[ri].stop
+        let len = hi - lo
+        let yfree = vec_zeros(len)
+        let cclear = vec_zeros(len)
+        for i in 0..len {
+            yfree[i] = y[lo + i]
+            cclear[i] = clearance[lo + i]
+        }
+        let (accel, spread) = perf_flight_quadratic(yfree.view_of(), fps)?
+        let reasons: Vec<str> = []
+        if lo == 0 || hi == n { reasons.push("clip_edge") }
+        if len.to_f64() < min_short { reasons.push("short") }
+        if len.to_f64() > fps { reasons.push("long") }
+        let cmin: f64 = cclear[0]
+        let cmax: f64 = cclear[0]
+        for i in 0..len {
+            if cclear[i] < cmin { cmin = cclear[i] }
+            if cclear[i] > cmax { cmax = cclear[i] }
+        }
+        if cmin <= 0.0 || cmax < 0.03 { reasons.push("low_clearance") }
+        if accel > -0.5 { reasons.push("not_downward") }
+        if visible is .Some(v) {
+            if v.len() != n { fail PerfError { detail: "visible must match the frame count" } }
+            let start = if lo > 0 { lo - 1 } else { 0 }
+            let stop = if hi < n { hi + 1 } else { n }
+            let seen = true
+            for f in start..stop { if !v[f] { seen = false } }
+            if !seen { reasons.push("unobserved") }
+        }
+        if image_height is .Some(ih) {
+            if ih.rows != n { fail PerfError { detail: "image_height must match the frame count" } }
+            if lo > 0 && hi < n {
+                let cols = ih.cols
+                let count: u64 = 0
+                if cols > 0 {
+                    let denom = (len + 1).to_f64()
+                    for r in 0..len {
+                        let row = lo + r
+                        let param = (r + 1).to_f64() / denom
+                        let minrise: f64 = 1.0e300
+                        for c in 0..cols {
+                            let a0 = ih.data[(lo - 1) * cols + c]
+                            let a1 = ih.data[hi * cols + c]
+                            let chord = a0 + (a1 - a0) * param
+                            let diff = ih.data[row * cols + c] - chord
+                            if diff < minrise { minrise = diff }
+                        }
+                        if minrise > 0.02 { count += 1 }
+                    }
+                }
+                if count.to_f64() < rise_needed { reasons.push("no_bilateral_rise") }
+            }
+        }
+        let stable = lo >= 2 && hi + 2 <= n
+        if stable {
+            for f in (lo - 2)..lo { if !held[f] { stable = false } }
+            for f in hi..(hi + 2) { if !held[f] { stable = false } }
+        }
+        if !stable { reasons.push("unstable_support") }
+        if reasons.len() > 0 {
+            rejected.push(PerfFlightRejection { start: lo, stop: hi, reasons: move reasons })
+            continue
+        }
+        let (delta, saturated) = perf_flight_fit(yfree.view_of(), fps, cclear.view_of(), accel)
+        let corrected = vec_zeros(len)
+        for i in 0..len { corrected[i] = yfree[i] + delta[i] }
+        let (after, noise) = perf_flight_quadratic(corrected.view_of(), fps)?
+        let mshift: f64 = 0.0
+        for i in 0..len {
+            shift[lo + i] = delta[i]
+            if delta[i].abs() > mshift { mshift = delta[i].abs() }
+        }
+        arcs.push(PerfFlightArc {
+            start: lo,
+            stop: hi,
+            acceleration_before_mps2: accel,
+            acceleration_after_mps2: after,
+            gravity_error_before_mps2: (accel + PERF_FLIGHT_G).abs(),
+            gravity_error_after_mps2: (after + PERF_FLIGHT_G).abs(),
+            acceleration_spread_before_mps2: spread,
+            acceleration_spread_after_mps2: noise,
+            max_shift_m: mshift,
+            saturated,
+        })
+    }
+    for f in 0..n {
+        let s = shift[f]
+        if s == 0.0 { continue }
+        for j in 0..18 {
+            let idx = f * PERF_RIG_JOINTS + j
+            let v = p[idx]
+            p[idx] = pv3(v.x, v.y + s, v.z)
+        }
+        for j in 19..21 {
+            let idx = f * PERF_RIG_JOINTS + j
+            let v = p[idx]
+            p[idx] = pv3(v.x, v.y + s, v.z)
+        }
+    }
+    let new_soles = vec_zeros(n * 2)
+    let mins: f64 = 1.0e300
+    for f in 0..n {
+        for side in 0..2 {
+            let v = perf_flight_round6(soles[f * 2 + side] + shift[f])
+            new_soles[f * 2 + side] = v
+            if v < mins { mins = v }
+        }
+    }
+    support.sole_clearance_m = move new_soles
+    support.min_clearance_m = mins
+    let supported: u64 = 0
+    for f in 0..n { if held[f] { supported += 1 } }
+    let corrected_count: u64 = 0
+    let max_shift: f64 = 0.0
+    for f in 0..n {
+        if shift[f] != 0.0 { corrected_count += 1 }
+        if shift[f].abs() > max_shift { max_shift = shift[f].abs() }
+    }
+    PerfFlightReport {
+        mode: "bounded_ballistic",
+        limit_m: PERF_FLIGHT_LIMIT_M,
+        supported_frames: supported,
+        air_frames: n - supported,
+        corrected_frames: corrected_count,
+        max_shift_m: max_shift,
+        improved: corrected_count > 0,
+        arcs: move arcs,
+        rejected: move rejected,
+    }
+}

@@ -1,0 +1,473 @@
+/// Paired-region exposure and white-balance grade planner.
+namespace bloodshot
+
+priv const PROJ_MT_MAX_PAIRS: u64 = 8
+priv const PROJ_MT_MAX_INPUT: u64 = 32768
+priv const PROJ_MT_UNRELIABLE: str = "proj_match_unreliable"
+
+priv struct ProjMtSide {
+    at: i64, has_roi: bool, rx: i64, ry: i64, rw: i64, rh: i64,
+    has_neutral: bool, nx: i64, ny: i64, nw: i64, nh: i64,
+}
+priv struct ProjMtPair { reference: ProjMtSide, target: ProjMtSide, hold: bool }
+priv struct ProjMtRow {
+    mean: f64, y: i64, span: i64, tint0: f64, tint1: f64,
+    has_neutral: bool, neutral0: f64, neutral1: f64, clip_low: f64, clip_high: f64,
+}
+
+priv fn proj_mt_io_message(kind: std.sys.IoKind, path: str) -> str {
+    proj_io_errno_message(kind, path, "cannot read file: ${path}")
+}
+priv fn proj_mt_read_text(path: str) -> str needs { std.sys.Fs } fails { ProjError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_failed(proj_mt_io_message(kind, path))
+        std.Malformed { .. } => fail proj_failed("invalid UTF-8 in file: ${path}")
+    }
+}
+priv fn proj_mt_unreliable(msg: str) -> ProjError { proj_problem(PROJ_MT_UNRELIABLE, "", msg) }
+priv fn proj_mt_doc_size(doc: PJson) -> (i64, i64) {
+    let sv = pjson_get(doc, "size") ?? PJson.Null
+    if sv is .Arr(items) && items.len() == 2 {
+        return (pjson_as_i64(items[0]) ?? 0i64, pjson_as_i64(items[1]) ?? 0i64)
+    }
+    (0i64, 0i64)
+}
+priv fn proj_mt_is_one(v: PJson) -> bool {
+    match v { .Int(n) => n == 1i64, .Float(x) => x == 1.0, _ => false }
+}
+
+priv fn proj_mt_opaque(doc: PJson, media: [ProjMediaMetadata], frame: i64, field: str, expected: Option<str>) fails { ProjError } {
+    let clips_v = pjson_get(doc, "clips") ?? PJson.Null
+    let .Arr(clips) = clips_v else { fail proj_problem("invalid", "clips", "expected an array") }
+    let count = 0u64; let active_idx = 0u64
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let at = pjson_get_i64(c, "at") ?? 0i64
+        let dur = pjson_get_i64(c, "duration") ?? 0i64
+        if at <= frame && frame < at + dur && pjson_get_bool(c, "video", true) {
+            let src_id = pjson_get_str(c, "src") ?? ""
+            let has_video = false
+            if proj_media_index(media, src_id) is .Some(mi) { has_video = media[mi].video }
+            if has_video && pjson_truthy(pjson_get(c, "opacity") ?? PJson.Int(1)) {
+                if count == 0u64 { active_idx = i }
+                count += 1u64
+            }
+        }
+    }
+    let shot_ok = count == 1u64
+    if shot_ok {
+        if expected is .Some(exp) {
+            if !pjson_str_eq(pjson_get(clips[active_idx], "id") ?? PJson.Null, exp) { shot_ok = false }
+        }
+    }
+    proj_require(shot_ok, "${field}.at", "expected the shot alone, without overlays or transitions")?
+    let c = clips[active_idx]
+    let mi_opt = proj_media_index(media, pjson_get_str(c, "src") ?? "")
+    let .Some(mi) = mi_opt else { fail proj_problem("invalid", field, "use an opaque, full-canvas video clip") }
+    let has_path = pjson_has(media[mi].json, "path")
+    let alpha = pjson_truthy(pjson_get(media[mi].json, "alpha_capable") ?? PJson.Null)
+    let op_one = proj_mt_is_one(pjson_get(c, "opacity") ?? PJson.Int(1))
+    let blend_ok = pjson_str_eq(pjson_get(c, "blend") ?? PJson.Str("normal"), "normal")
+    let plain = true
+    for k in 0..3u64 {
+        let key = if k == 0u64 { "transform" } else if k == 1u64 { "pin" } else { "parent" }
+        if pjson_get(c, key) is .Some(v) { if pjson_truthy(v) { plain = false } }
+    }
+    let rect_ok = true
+    if pjson_get(c, "rect") is .Some(rv) {
+        let (w, h) = proj_mt_doc_size(doc)
+        let canvas = PJson.Arr([PJson.Int(0), PJson.Int(0), PJson.Int(w), PJson.Int(h)])
+        if !pjson_eq_py(rv, canvas) { rect_ok = false }
+    }
+    proj_require(has_path && !media[mi].still && !alpha && op_one && blend_ok && plain && rect_ok,
+        field, "use an opaque, full-canvas video clip")?
+}
+
+priv struct ProjMtSideSpec {
+    side_name: str, field: str, expected_clip: Option<str>, expected_neutral: Option<bool>,
+}
+
+priv fn proj_mt_parse_side(pair: PJson, doc: PJson, media: [ProjMediaMetadata],
+    spec: ProjMtSideSpec, mut seen: Set<i64>) -> (ProjMtSide, bool) fails { ProjError } {
+    let p = pjson_get(pair, spec.side_name) ?? PJson.Null
+    let name = "${spec.field}.${spec.side_name}"
+    proj_fields(p, name, ["at"], ["roi", "neutral"])?
+    let at_text = match pjson_get(p, "at") ?? PJson.Null {
+        .Int(n) => "${n}"
+        .BigInt(s) => s.clone()
+        .Str(s) => s.clone()
+        _ => fail proj_problem("invalid", "${name}.at", "expected a frame or project time")
+    }
+    let frame = proj_frame_at(at_text, doc)?
+    proj_require(!seen.contains(frame), "${name}.at", "use distinct frames for each pair")?
+    let _ = seen.insert(frame)
+    let (dw, dh) = proj_mt_doc_size(doc)
+    let side = ProjMtSide {
+        at: frame, has_roi: false, rx: 0i64, ry: 0i64, rw: 0i64, rh: 0i64,
+        has_neutral: false, nx: 0i64, ny: 0i64, nw: 0i64, nh: 0i64,
+    }
+    if pjson_has(p, "roi") {
+        let (x, y, w, h) = proj_region(pjson_get(p, "roi") ?? PJson.Null, dw, dh, "${name}.roi")?
+        side.has_roi = true
+        side.rx = x
+        side.ry = y
+        side.rw = w
+        side.rh = h
+    }
+    if pjson_has(p, "neutral") {
+        let (x, y, w, h) = proj_region(pjson_get(p, "neutral") ?? PJson.Null, dw, dh, "${name}.neutral")?
+        side.has_neutral = true
+        side.nx = x
+        side.ny = y
+        side.nw = w
+        side.nh = h
+    }
+    let has_n = pjson_has(p, "neutral")
+    if spec.expected_neutral is .Some(exp) {
+        proj_require(has_n == exp, "${name}.neutral",
+            "provide aligned neutral patches on every pair or none")?
+    }
+    proj_mt_opaque(doc, media, frame, name, spec.expected_clip)?
+    (side, has_n)
+}
+
+priv fn proj_mt_pairs(text: str, ref: PJson, ref_media: [ProjMediaMetadata],
+    doc: PJson, media: [ProjMediaMetadata], clip_id: str) -> (Vec<ProjMtPair>, Vec<ProjMtPair>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { ProjError } {
+    let body = text.clone()
+    if body == "-" {
+        body = proj_read_stdin_text()?
+    } else {
+        let trimmed = body.trim().clone()
+        if !(trimmed.starts_with("[") || trimmed.starts_with("{")) { body = proj_mt_read_text(body)? }
+    }
+    proj_require(proj_str_char_count(body) <= PROJ_MT_MAX_INPUT, "pairs",
+        "input exceeds 32768 characters")?
+    let parsed = proj_parse_json(body)?
+    let .Arr(items) = parsed else { fail proj_problem("invalid", "pairs", "expected 1..8 pairs") }
+    proj_require(items.len() >= 1u64 && items.len() <= PROJ_MT_MAX_PAIRS, "pairs", "expected 1..8 pairs")?
+    let ref_seen = Set.new<i64>(); let tgt_seen = Set.new<i64>()
+    let fit: Vec<ProjMtPair> = []; let held: Vec<ProjMtPair> = []
+    let first_ref_neutral = false
+    for i in 0..items.len() {
+        let pair = items[i]; let field = "pairs[${i}]"
+        proj_fields(pair, field, ["reference", "target"], ["holdout"])?
+        let hold = false
+        if pjson_get(pair, "holdout") is .Some(hv) {
+            if hv is .Bool(b) { hold = b } else {
+                fail proj_problem("invalid", "${field}.holdout", "expected true or false")
+            }
+        }
+        let exp_ref: Option<bool> = if i == 0u64 { .None } else { .Some(first_ref_neutral) }
+        let ref_spec = ProjMtSideSpec { side_name: "reference", field: field.clone(),
+            expected_clip: .None, expected_neutral: exp_ref }
+        let (ref_side, ref_has_n) = proj_mt_parse_side(pair, ref, ref_media, ref_spec, mut ref_seen)?
+        if i == 0u64 { first_ref_neutral = ref_has_n }
+        let tgt_spec = ProjMtSideSpec { side_name: "target", field: field.clone(),
+            expected_clip: .Some(clip_id.clone()), expected_neutral: .Some(first_ref_neutral) }
+        let (tgt_side, _tn) = proj_mt_parse_side(pair, doc, media, tgt_spec, mut tgt_seen)?
+        let built = ProjMtPair { reference: ref_side, target: tgt_side, hold: hold }
+        if hold { held.push(built) } else { fit.push(built) }
+    }
+    proj_require(fit.len() > 0u64, "pairs", "need at least one non-holdout pair")?
+    (fit, held)
+}
+
+priv fn proj_mt_roi_opts(x: i64, y: i64, w: i64, h: i64) -> PJson {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "roi", PJson.Arr([PJson.Int(x), PJson.Int(y), PJson.Int(w), PJson.Int(h)]))
+    PJson.Obj(move e)
+}
+priv fn proj_mt_tint_of(s: PJson) -> [f64; 2] {
+    let out: [f64; 2] = [0.0, 0.0]
+    let tv = pjson_get(s, "tint") ?? PJson.Null
+    if tv is .Arr(items) && items.len() == 2 {
+        out[0] = pjson_as_f64(items[0]) ?? 0.0
+        out[1] = pjson_as_f64(items[1]) ?? 0.0
+    }
+    out
+}
+
+priv fn proj_mt_check(s: PJson, label: str, neutral: bool) fails { ProjError } {
+    let yv = pjson_get(s, "y") ?? PJson.Null
+    let clip = pjson_get(s, "clip") ?? PJson.Null
+    let roi = pjson_get(s, "roi") ?? PJson.Null
+    let n = pjson_as_i64(pjson_get(s, "n") ?? PJson.Null) ?? 0i64
+    let w = 0i64; let h = 0i64
+    if roi is .Arr(items) && items.len() == 4 {
+        w = pjson_as_i64(items[2]) ?? 0i64; h = pjson_as_i64(items[3]) ?? 0i64
+    }
+    let area = 0.8f64 * w.to_f64() * h.to_f64()
+    let limit = if area > 2048.0f64 { area } else { 2048.0f64 }
+    if n.to_f64() < limit { fail proj_mt_unreliable("${label}: insufficient opaque pixels") }
+    let max_clip = 0.0f64
+    for k in ["any_low", "any_high", "dark", "light"] {
+        let cv = pjson_as_f64(pjson_get(clip, k) ?? PJson.Null) ?? 0.0f64
+        if cv > max_clip { max_clip = cv }
+    }
+    if max_clip > 0.01 { fail proj_mt_unreliable("${label}: clipped patch") }
+    let p50 = pjson_as_i64(pjson_get(yv, "p50") ?? PJson.Null) ?? 0i64
+    let p90 = pjson_as_i64(pjson_get(yv, "p90") ?? PJson.Null) ?? 0i64
+    let p10 = pjson_as_i64(pjson_get(yv, "p10") ?? PJson.Null) ?? 0i64
+    if neutral {
+        let tint = proj_mt_tint_of(s)
+        let a = std.f64.abs(tint[0]); let b = std.f64.abs(tint[1])
+        let mt = if a > b { a } else { b }
+        if p50 < 64i64 || p50 > 235i64 || mt > 24.0 || (p90 - p10) > 55i64 {
+            fail proj_mt_unreliable("${label}: unreliable neutral patch")
+        }
+    } else if (p90 - p10) < 16i64 {
+        fail proj_mt_unreliable("${label}: flat exposure patch")
+    }
+}
+
+priv fn proj_mt_measure(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, pairs: [ProjMtPair], is_target: bool)
+    -> Vec<ProjMtRow>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host } fails { ProjError } {
+    let rev = proj_revision(pjson_clone(doc))?
+    let side_name = if is_target { "target" } else { "reference" }
+    let (dw, dh) = proj_mt_doc_size(doc)
+    let rows: Vec<ProjMtRow> = []
+    for i in 0..pairs.len() {
+        let side = if is_target { pairs[i].target } else { pairs[i].reference }
+        let full = proj_pv_measure(mut player, pjson_clone(doc), media, children,
+            proj_clone_pins(pins), rev, side.at, PJson.Obj([]))?
+        let roi = if side.has_roi {
+            proj_sc_analyze(player.raw, dw, dh, proj_mt_roi_opts(side.rx, side.ry, side.rw, side.rh))?
+        } else { pjson_clone(full) }
+        let label = "${side_name} f${side.at}"
+        proj_mt_check(roi, label, false)?
+        let t0 = 0.0f64; let t1 = 0.0f64
+        if side.has_neutral {
+            let patch = proj_sc_analyze(player.raw, dw, dh,
+                proj_mt_roi_opts(side.nx, side.ny, side.nw, side.nh))?
+            proj_mt_check(patch, "${label} neutral", true)?
+            let nv = proj_mt_tint_of(patch)
+            t0 = nv[0]; t1 = nv[1]
+        }
+        let yv = pjson_get(roi, "y") ?? PJson.Null
+        let mean = pjson_as_f64(pjson_get(yv, "mean") ?? PJson.Null) ?? 0.0
+        let y50 = pjson_as_i64(pjson_get(yv, "p50") ?? PJson.Null) ?? 0i64
+        let cv = pjson_get(roi, "contrast") ?? PJson.Null
+        let span = pjson_as_i64(pjson_get(cv, "p90_p10") ?? PJson.Null) ?? 0i64
+        let tv = proj_mt_tint_of(roi)
+        let cl = pjson_get(full, "clip") ?? PJson.Null
+        let clow = pjson_as_f64(pjson_get(cl, "any_low") ?? PJson.Null) ?? 0.0
+        let chigh = pjson_as_f64(pjson_get(cl, "any_high") ?? PJson.Null) ?? 0.0
+        rows.push(ProjMtRow {
+            mean: mean, y: y50, span: span, tint0: tv[0], tint1: tv[1],
+            has_neutral: side.has_neutral, neutral0: t0, neutral1: t1,
+            clip_low: clow, clip_high: chigh,
+        })
+    }
+    rows
+}
+
+priv fn proj_mt_edits(base: str, clip_id: str, stack: PJson, grade: PJson) -> PJson {
+    let effects: Vec<PJson> = []
+    if stack is .Arr(items) { for i in 0..items.len() { effects.push(pjson_clone(items[i])) } }
+    effects.push(pjson_clone(grade))
+    let fields: Vec<PJsonEntry> = []
+    pjson_obj_push(mut fields, "effects", PJson.Arr(move effects))
+    let guard: Vec<PJsonEntry> = []
+    pjson_obj_push(mut guard, "op", PJson.Str("guard"))
+    pjson_obj_push(mut guard, "revision", PJson.Str(base.clone()))
+    let set: Vec<PJsonEntry> = []
+    pjson_obj_push(mut set, "op", PJson.Str("set"))
+    pjson_obj_push(mut set, "id", PJson.Str(clip_id.clone()))
+    pjson_obj_push(mut set, "fields", PJson.Obj(move fields))
+    let arr: Vec<PJson> = []
+    arr.push(PJson.Obj(move guard)); arr.push(PJson.Obj(move set))
+    PJson.Arr(move arr)
+}
+priv fn proj_mt_edit(doc: PJson, base: str, clip_id: str, stack: PJson, grade: PJson) -> PJson fails { ProjError } {
+    proj_ops_apply(pjson_clone(doc), proj_mt_edits(base, clip_id, stack, grade), false)?
+}
+
+priv fn proj_mt_hypot2(a: f64, b: f64) -> f64 {
+    let aa = std.f64.abs(a); let bb = std.f64.abs(b)
+    let m = if aa > bb { aa } else { bb }
+    if m == 0.0 { return 0.0 }
+    let x = a / m; let y = b / m
+    m * std.f64.sqrt(x * x + y * y)
+}
+priv fn proj_mt_hypot4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let ma = std.f64.abs(a); let mb = std.f64.abs(b)
+    let mc = std.f64.abs(c); let md = std.f64.abs(d)
+    let m = std.f64.max(std.f64.max(ma, mb), std.f64.max(mc, md))
+    if m == 0.0 { return 0.0 }
+    let x = a / m
+    let y = b / m
+    let z = c / m
+    let w = d / m
+    m * std.f64.sqrt(x * x + y * y + z * z + w * w)
+}
+priv fn proj_mt_median(values: [f64]) -> f64 {
+    let n = values.len()
+    if n == 0u64 { return 0.0 }
+    let v: Vec<f64> = []
+    for i in 0..n { v.push(values[i]) }
+    v.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 { return v[mid] }
+    (v[mid - 1u64] + v[mid]) / 2.0
+}
+priv fn proj_mt_linear(y: f64) -> f64 {
+    if y <= 10.31475 { y / (255.0 * 12.92) }
+    else { std.f64.pow((y / 255.0 + 0.055) / 1.055, 2.4) }
+}
+priv fn proj_mt_light(rows: [ProjMtRow]) -> f64 {
+    let means: Vec<f64> = []
+    for i in 0..rows.len() { means.push(rows[i].mean) }
+    proj_mt_linear(proj_mt_median(means.view_of()))
+}
+
+priv fn proj_mt_errors(ref: [ProjMtRow], rows: [ProjMtRow]) -> (PJson, Vec<f64>) {
+    let n = ref.len(); let nf = n.to_f64()
+    let has_neutral = n > 0u64 && ref[0].has_neutral
+    let y_sum = 0i64; let span_sum = 0i64
+    let neutral_sum = 0.0f64; let color_sum = 0.0f64; let error_sum = 0.0f64
+    let errs: Vec<f64> = []
+    for i in 0..n {
+        let r = ref[i]; let t = rows[i]
+        let dy = if r.y >= t.y { r.y - t.y } else { t.y - r.y }
+        let ds = if r.span >= t.span { r.span - t.span } else { t.span - r.span }
+        let dn = 0.0f64; let dc = 0.0f64
+        if r.has_neutral {
+            dn = proj_mt_hypot2(r.neutral0 - t.neutral0, r.neutral1 - t.neutral1)
+            dc = proj_mt_hypot2(r.tint0 - t.tint0, r.tint1 - t.tint1)
+        }
+        let half_c: f64 = if r.has_neutral { dc / 2.0 } else { 0.0 }
+        let err = proj_mt_hypot4(dy.to_f64(), ds.to_f64(), if r.has_neutral { dn } else { 0.0f64 }, half_c)
+        y_sum += dy; span_sum += ds
+        neutral_sum += dn; color_sum += dc; error_sum += err
+        errs.push(err)
+    }
+    let ni = n.to_i64()
+    let out: Vec<PJsonEntry> = []
+    if y_sum % ni == 0i64 { pjson_obj_push(mut out, "y", PJson.Int(y_sum / ni)) }
+    else { pjson_obj_push(mut out, "y", PJson.Float(proj_lm_round_nd(y_sum.to_f64() / nf, 3u8))) }
+    if span_sum % ni == 0i64 { pjson_obj_push(mut out, "span", PJson.Int(span_sum / ni)) }
+    else { pjson_obj_push(mut out, "span", PJson.Float(proj_lm_round_nd(span_sum.to_f64() / nf, 3u8))) }
+    if has_neutral {
+        pjson_obj_push(mut out, "neutral", PJson.Float(proj_lm_round_nd(neutral_sum / nf, 3u8)))
+        pjson_obj_push(mut out, "color", PJson.Float(proj_lm_round_nd(color_sum / nf, 3u8)))
+    }
+    pjson_obj_push(mut out, "error", PJson.Float(proj_lm_round_nd(error_sum / nf, 3u8)))
+    (PJson.Obj(move out), move errs)
+}
+priv fn proj_mt_error_of(summary: PJson) -> f64 {
+    pjson_as_f64(pjson_get(summary, "error") ?? PJson.Null) ?? 0.0
+}
+
+priv fn proj_mt_verify(before: [ProjMtRow], after: [ProjMtRow]) fails { ProjError } {
+    for i in 0..before.len() {
+        if after[i].clip_low - before[i].clip_low > 0.0015
+            || after[i].clip_high - before[i].clip_high > 0.0015 {
+            fail proj_mt_unreliable("full-frame channel clipping grew by more than 0.15 percentage points")
+        }
+    }
+}
+
+priv fn proj_mt_candidates(seed: PJson, ref: [ProjMtRow], src: [ProjMtRow]) -> Vec<PJson> {
+    let out: Vec<PJson> = []
+    out.push(pjson_clone(seed))
+    if !pjson_has(seed, "kelvin") { return out }
+    let stops = pjson_as_f64(pjson_get(seed, "stops") ?? PJson.Null) ?? 0.0
+    let scale = std.f64.pow(2.0, stops / 2.4)
+    let gaps: Vec<f64> = []; let hyps: Vec<f64> = []
+    for i in 0..ref.len() {
+        gaps.push(ref[i].span.to_f64() - scale * src[i].span.to_f64())
+        let ht = proj_mt_hypot2(src[i].tint0, src[i].tint1)
+        let hr = proj_mt_hypot2(ref[i].tint0, ref[i].tint1)
+        hyps.push(ht - hr)
+    }
+    let gap = proj_mt_median(gaps.view_of())
+    let do_contrast = std.f64.abs(gap) >= 4.0
+    let contrast_v: f64 = if gap > 0.0 { 1.01 } else { 0.99 }
+    let do_sat = proj_mt_median(hyps.view_of()) > 2.0
+    if do_contrast || do_sat {
+        let entries = pjson_obj_entries(pjson_clone(seed))
+        if do_contrast { pjson_obj_push(mut entries, "contrast", PJson.Float(contrast_v)) }
+        if do_sat { pjson_obj_push(mut entries, "saturation", PJson.Float(0.95)) }
+        out.push(PJson.Obj(move entries))
+    }
+    out
+}
+
+priv fn proj_mt_probe(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, base: str, clip_id: str, stack: PJson,
+    grade: PJson, side: ProjMtSide, src_row: ProjMtRow) -> [f64; 2]
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host } fails { ProjError } {
+    let edited = proj_mt_edit(doc, base, clip_id, stack, grade)?
+    let rev = proj_revision(pjson_clone(edited))?
+    let s = proj_pv_measure(mut player, pjson_clone(edited), media, children,
+        proj_clone_pins(pins), rev, side.at, proj_mt_roi_opts(side.nx, side.ny, side.nw, side.nh))?
+    proj_mt_check(s, "white balance probe", true)?
+    let tint = proj_mt_tint_of(s)
+    [tint[0] - src_row.neutral0, tint[1] - src_row.neutral1]
+}
+
+priv fn proj_mt_estimate(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, base: str, clip_id: str, stack: PJson,
+    fit: [ProjMtPair], ref_rows: [ProjMtRow], src_rows: [ProjMtRow]) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host } fails { ProjError } {
+    let lref = proj_mt_light(ref_rows); let lsrc = proj_mt_light(src_rows)
+    let stops = std.f64.log2(lref / lsrc)
+    if std.f64.abs(stops) > 0.5 { fail proj_mt_unreliable("exposure difference exceeds half a stop") }
+    for i in 0..ref_rows.len() {
+        let ratio = proj_mt_linear(ref_rows[i].mean) / proj_mt_linear(src_rows[i].mean)
+        if std.f64.abs(std.f64.log2(ratio) - stops) > 0.25 {
+            fail proj_mt_unreliable("fit pairs disagree on exposure by more than a quarter stop")
+        }
+    }
+    let grade_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut grade_e, "type", PJson.Str("grade"))
+    pjson_obj_push(mut grade_e, "stops", PJson.Float(proj_lm_round_nd(stops, 2u8)))
+    let grade = PJson.Obj(move grade_e)
+    if !src_rows[0].has_neutral { return grade }
+    let mid = fit.len() / 2u64
+    let side = fit[mid].target
+    let gk_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut gk_e, "type", PJson.Str("grade"))
+    pjson_obj_push(mut gk_e, "kelvin", PJson.Int(6000))
+    let rk = proj_mt_probe(mut player, pjson_clone(doc), media, children, proj_clone_pins(pins),
+        base, clip_id, pjson_clone(stack), PJson.Obj(move gk_e), side, src_rows[mid])?
+    let gt_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut gt_e, "type", PJson.Str("grade"))
+    pjson_obj_push(mut gt_e, "tint", PJson.Float(-0.2))
+    let rt = proj_mt_probe(mut player, pjson_clone(doc), media, children, proj_clone_pins(pins),
+        base, clip_id, pjson_clone(stack), PJson.Obj(move gt_e), side, src_rows[mid])?
+    let a = rk[0]
+    let b = rk[1]
+    let c = rt[0]
+    let d = rt[1]
+    let det = a * d - b * c
+    if std.f64.abs(det) < 1.0 { fail proj_mt_unreliable("weak neutral response") }
+    let dr_vals: Vec<f64> = []; let db_vals: Vec<f64> = []
+    for i in 0..ref_rows.len() {
+        dr_vals.push(ref_rows[i].neutral0 - src_rows[i].neutral0)
+        db_vals.push(ref_rows[i].neutral1 - src_rows[i].neutral1)
+    }
+    let dr = proj_mt_median(dr_vals.view_of()); let db = proj_mt_median(db_vals.view_of())
+    for i in 0..ref_rows.len() {
+        let x = ref_rows[i].neutral0 - src_rows[i].neutral0 - dr
+        let y = ref_rows[i].neutral1 - src_rows[i].neutral1 - db
+        if proj_mt_hypot2(x, y) > 6.0 { fail proj_mt_unreliable("fit pairs disagree on white balance") }
+    }
+    let kelvin = 6500.0 - 500.0 * (dr * d - db * c) / det
+    let tintv = -0.2 * (a * db - b * dr) / det
+    if kelvin < 5200.0 || kelvin > 7800.0 || std.f64.abs(tintv) > 0.35 {
+        fail proj_mt_unreliable("white balance outside correction limits")
+    }
+    let ke = proj_round_even_f64(kelvin / 10.0).to_i64() * 10i64
+    let oe: Vec<PJsonEntry> = []
+    pjson_obj_push(mut oe, "type", PJson.Str("grade"))
+    pjson_obj_push(mut oe, "stops", PJson.Float(proj_lm_round_nd(stops, 2u8)))
+    pjson_obj_push(mut oe, "kelvin", PJson.Int(ke))
+    pjson_obj_push(mut oe, "tint", PJson.Float(proj_lm_round_nd(tintv, 2u8)))
+    PJson.Obj(move oe)
+}

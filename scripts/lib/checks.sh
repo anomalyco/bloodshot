@@ -1,0 +1,434 @@
+# shellcheck shell=bash
+# Repository gates: layout, file-size budgets, Obj-C/C, hygiene, lint, Python, and batch DAG.
+# Sourced by scripts/bloodshot.
+
+# Films live one level down, in a folder the leaf batch names, under a short name no other film has.
+check_examples_layout() {
+  local bad=0 f g k rel known dupes
+  while IFS= read -r f; do
+    rel="${f#"$ROOT"/src/examples/}"
+    [[ "$rel" == */* && "${rel#*/}" != */* ]] && continue
+    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/ (folders: ${EXAMPLE_GROUPS[*]})" >&2
+    bad=1
+  done < <(if [[ -d "$ROOT/src/examples" ]]; then find "$ROOT/src/examples" -type f -name '*.blood' | LC_ALL=C sort; fi)
+  for f in "$ROOT"/src/examples/*/; do
+    [[ -d "$f" ]] || continue
+    g="$(basename "$f")"
+    known=0
+    for k in "${EXAMPLE_GROUPS[@]}"; do [[ "$k" == "$g" ]] && known=1; done
+    if [[ $known -eq 0 ]]; then
+      echo "layout: src/examples/$g/ is not in EXAMPLE_GROUPS in scripts/bloodshot (${EXAMPLE_GROUPS[*]})" >&2
+      bad=1
+    fi
+  done
+  for g in "${EXAMPLE_GROUPS[@]}"; do
+    # Blood rejects batch globs that match no files, so only non-empty groups belong in src/package.blood.
+    if [[ -n "$(group_names "$g")" ]] && ! grep -q -F "\"src/examples/$g/*.blood\"" "$ROOT/src/package.blood"; then
+      echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*.blood\"" >&2
+      bad=1
+    fi
+  done
+  dupes="$(for g in "${EXAMPLE_GROUPS[@]}"; do group_names "$g"; done | LC_ALL=C sort | uniq -d)"
+  if [[ -n "$dupes" ]]; then
+    echo "layout: short name in more than one folder: $(echo $dupes)" >&2
+    bad=1
+  fi
+  [[ $bad -eq 0 ]] || return 1
+  local summary="" count
+  for g in "${EXAMPLE_GROUPS[@]}"; do
+    count="$(group_names "$g" | wc -l | tr -d ' ')"
+    summary="${summary:+$summary, }$count $g"
+  done
+  echo "layout: $summary; every short name is unique"
+}
+
+# src/mac stays in small files: each at most 750 lines, each .m compiled, warnings fatal.
+check_objc() {
+  local bad=0 f n
+  while IFS= read -r f; do
+    n="$(wc -l < "$f" | tr -d ' ')"
+    if (( n > 750 )); then
+      echo "objc: ${f#"$ROOT"/} has $n lines (budget 750); split it along a seam, as avwriter_*_mac.m share avwriter_internal.h" >&2
+      bad=1
+    fi
+    if [[ "$f" == *.h ]] && grep -q -E '^BLOODSHOT_EXPORT\b' "$f"; then
+      echo "objc: ${f#"$ROOT"/} defines BLOODSHOT_EXPORT inside header; promote implementation to a *_mac.m file in c_sources" >&2
+      bad=1
+    fi
+    if [[ "$f" == *.m ]] && ! grep -q -F "\"mac/${f##*/}\"" "$ROOT/src/package.blood"; then
+      echo "objc: ${f#"$ROOT"/} is not in c_sources in src/package.blood, so it is never compiled" >&2
+      bad=1
+    fi
+  done < <(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) | LC_ALL=C sort)
+  if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/src/package.blood"; then
+    echo "objc: c_flags in src/package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
+    bad=1
+  fi
+  local exp_tmp ext_tmp dupes only_c only_b
+  exp_tmp="$(mktemp)"
+  ext_tmp="$(mktemp)"
+  LC_ALL=C awk '
+    function emit(s,   m) {
+      if (match(s, /bloodshot_[A-Za-z0-9_]+[[:space:]]*\(/)) {
+        m = substr(s, RSTART, RLENGTH)
+        sub(/[[:space:]]*\($/, "", m)
+        print m
+      }
+    }
+    in_decl {
+      buf = buf " " $0
+      if (buf ~ /[;({]/) { emit(buf); in_decl = 0; buf = "" }
+      next
+    }
+    /^[[:space:]]*BLOODSHOT_EXPORT([^A-Za-z0-9_]|$)/ {
+      buf = $0
+      if (buf ~ /[;({]/) { emit(buf); buf = "" } else { in_decl = 1 }
+    }
+  ' "$ROOT"/src/mac/*.m | LC_ALL=C sort > "$exp_tmp"
+  find "$ROOT/src" -type f -name '*.blood' -print0 | LC_ALL=C sort -z | xargs -0 env LC_ALL=C awk '
+    FNR == 1 { prev = "" }
+    {
+      if (index($0, "bloodshot_") > 0 && prev !~ /@target\(os[[:space:]]*[:=][[:space:]]*"(windows|linux)"\)/) {
+        line = $0
+        while (match(line, /"bloodshot_[A-Za-z0-9_]+"/)) {
+          print substr(line, RSTART + 1, RLENGTH - 2)
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+      prev = $0
+    }
+  ' | LC_ALL=C sort -u > "$ext_tmp"
+  dupes="$(LC_ALL=C uniq -d "$exp_tmp" | tr '\n' ' ')"
+  only_c="$(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$exp_tmp") "$ext_tmp" | tr '\n' ' ')"
+  only_b="$(LC_ALL=C comm -13 <(LC_ALL=C sort -u "$exp_tmp") "$ext_tmp" | tr '\n' ' ')"
+  rm -f "$exp_tmp" "$ext_tmp"
+  if [[ -n "$dupes" ]]; then
+    echo "objc: duplicate BLOODSHOT_EXPORT: ${dupes% }" >&2
+    bad=1
+  fi
+  if [[ -n "$only_c" ]]; then
+    echo "objc: BLOODSHOT_EXPORT without macOS Blood extern: ${only_c% }" >&2
+    bad=1
+  fi
+  if [[ -n "$only_b" ]]; then
+    echo "objc: macOS Blood extern without BLOODSHOT_EXPORT: ${only_b% }" >&2
+    bad=1
+  fi
+  [[ $bad -eq 0 ]] || return 1
+  local count largest
+  count="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) | wc -l | tr -d ' ')"
+  largest="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -exec wc -l {} + \
+    | grep -v ' total$' | sort -n | tail -1 | awk '{ print $1 }')"
+  echo "objc: $count files, largest $largest lines;" \
+    "every .m is compiled with -Wall -Wextra -Werror; BLOODSHOT_EXPORT matches macOS externs 1:1"
+}
+
+# Shared Linux and Windows C stays in small files too: each at most 750 lines.
+check_portable_c() {
+  local bad=0 f n count=0 largest=0
+  while IFS= read -r f; do
+    n="$(wc -l < "$f" | tr -d ' ')"
+    count=$((count + 1))
+    if (( n > largest )); then largest=$n; fi
+    if (( n > 750 )); then
+      echo "c: ${f#"$ROOT"/} has $n lines (budget 750); split it along a seam" >&2
+      bad=1
+    fi
+  done < <(find "$ROOT/src/linux" "$ROOT/src/win" -type f \( -name '*.c' -o -name '*.h' \) | LC_ALL=C sort)
+  [[ $bad -eq 0 ]] || return 1
+  echo "c: $count files under src/linux and src/win, largest $largest lines"
+}
+
+# Every batch entry in src/package.blood points at a folder the architecture doc names.
+check_batch_docs() {
+  local bad=0 d count=0
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    count=$((count + 1))
+    case "$d" in
+      src/examples/*)
+        if grep -q -F 'src/examples/*/' "$ROOT/ARCHITECTURE.md"; then continue; fi ;;
+    esac
+    if ! grep -q -F "$d" "$ROOT/ARCHITECTURE.md"; then
+      echo "docs: batch entry $d in src/package.blood is not named in ARCHITECTURE.md" >&2
+      bad=1
+    fi
+  done < <(awk '
+    /batches:[[:space:]]*\[/ { inside = 1 }
+    inside {
+      line = $0
+      while (match(line, /"src\/[^"]+"/)) {
+        p = substr(line, RSTART + 1, RLENGTH - 2)
+        line = substr(line, RSTART + RLENGTH)
+        sub(/\/\*\.blood$/, "", p)
+        print p
+      }
+      if (/^[[:space:]]*\][[:space:]]*$/) exit
+    }' "$ROOT/src/package.blood" | LC_ALL=C sort -u)
+  [[ $bad -eq 0 ]] || return 1
+  echo "docs: $count batch entries in src/package.blood are named in ARCHITECTURE.md"
+}
+
+# Zero-token hygiene guards for bug patterns that must never return.
+#  (a) Shifted-IGN banding dither: metal_shared.m documents that bs_ign(x,y) - bs_ign(x+dx,y+dy)
+#      collapses to a few values and bands; use bs_tpdf(gid) instead (also guards legacy bm_ign in
+#      CUSTOM_MSL_PREAMBLE).
+#  (b) Bool-indexed pipeline lookup: a deforming traversal (BsDeform == 2) must index
+#      shoot/seedDI by bs_traversal(frame), never by frame->transforms != nil (0/1).
+check_hygiene() {
+  local bad=0 hits rc
+  local grep_cmd=(grep -rnE)
+  if command -v bgrep >/dev/null 2>&1; then
+    grep_cmd=(bgrep -n)
+  fi
+  hits="$(cd "$ROOT" && "${grep_cmd[@]}" 'b[ms]_ign\([^;]*\) *- *b[ms]_ign\(' src/mac src/gpu src/shading 2>&1)" && rc=0 || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "hygiene: shifted-IGN banding dither (bs_ign(...) - bs_ign(...)); use bs_tpdf instead" >&2
+    bad=1
+  elif [[ $rc -ne 1 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "hygiene: grep failed (exit $rc) while checking shifted-IGN dither" >&2
+    bad=1
+  fi
+  hits="$(cd "$ROOT" && "${grep_cmd[@]}" '\[[A-Za-z0-9_>.* ()-]*transforms != nil\]' src/mac/pathtrace_*.m 2>&1)" && rc=0 || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "hygiene: bool-indexed pipeline lookup (transforms != nil); index by bs_traversal(frame)" >&2
+    bad=1
+  elif [[ $rc -ne 1 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "hygiene: grep failed (exit $rc) while checking bool-indexed pipeline lookup" >&2
+    bad=1
+  fi
+  [[ $bad -eq 0 ]] || return 1
+  echo "hygiene: no shifted-IGN dither or bool-indexed traversal pipeline lookup"
+}
+
+# Engine Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
+check_engine_sizes() {
+  local size_bad=0 f total prod
+  while IFS= read -r f; do
+    total="$(wc -l < "$f" | tr -d ' ')"
+    prod="$(awk '/^test "/ { t = 1 } !t { n++ } t && /^}/ { t = 0 } END { print n + 0 }' "$f")"
+    if (( total >= 800 || prod >= 750 )); then
+      echo "size: ${f#"$ROOT"/} has $prod lines outside its tests, $total in all" >&2
+      size_bad=1
+    fi
+  done < <(find "$ROOT/src" -type f -name '*.blood' -not -path "$ROOT/src/examples/*" | LC_ALL=C sort)
+  [[ $size_bad -eq 0 ]] || return 1
+  echo "size: every engine file is inside its budget"
+}
+
+# Compile and run the standalone C23 regression harnesses for src/linux/stamps.c, routes.h and
+# isolation.h without requiring Python or the Blood compiler (so `bloodshot static` stays usable
+# in CI jobs without Blood; `bloodshot check` also runs the Blood runner in tools/linux_stamps_routes).
+check_linux_stamps_routes_c() (
+  if [[ $WINDOWS == 1 ]]; then
+    echo "skipped Linux stamps/routes C23 tests (POSIX pthread harness)"
+    exit 0
+  fi
+  if ! command -v clang >/dev/null 2>&1; then
+    echo "skipped Linux stamps/routes C23 tests (clang not on PATH)"
+    exit 0
+  fi
+  mkdir -p "$ROOT/target"
+  work="$(mktemp -d "$ROOT/target/test-linux-stamps-routes-$$.XXXXXX")"
+  trap 'rm -rf "$work"' EXIT
+  darwin=()
+  if [[ $OSTYPE == darwin* ]]; then
+    darwin=(-D_DARWIN_C_SOURCE -include sys/types.h)
+  fi
+  clang -std=c23 -Wall -Wextra -Werror -Wno-deprecated-builtins \
+    ${darwin[@]+"${darwin[@]}"} -I"$ROOT" \
+    "$ROOT/tools/linux_stamps_routes/stamps_harness.c" "$ROOT/src/linux/stamps.c" \
+    -lm -lpthread -o "$work/stamps_harness"
+  clang -std=c23 -Wall -Wextra -Werror -Wno-unused-function \
+    -I"$ROOT" "$ROOT/tools/linux_stamps_routes/routes_harness.c" \
+    -lm -o "$work/routes_harness"
+  "$work/stamps_harness"
+  "$work/routes_harness"
+  echo "linux stamps/routes C23: 2 harnesses passed"
+)
+
+# Shared size-budget and hygiene gates for `static` and `check`.
+# Pass `step` as the first argument to emit section headers; defaults to a no-op.
+check_sizes_and_hygiene() {
+  local banner="${1:-:}"
+  "$banner" "engine file sizes (< 750 lines outside tests, < 800 in all)"
+  check_engine_sizes
+  "$banner" "Obj-C file sizes (src/mac, at most 750 lines each)"
+  check_objc
+  "$banner" "C file sizes (src/linux and src/win, at most 750 lines each)"
+  check_portable_c
+  "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup)"
+  check_hygiene
+  "$banner" "Linux stamps/routes C23 regression tests (stamps.c, routes.h, isolation.h)"
+  check_linux_stamps_routes_c
+}
+
+# Enforces the lint ratchet: only `unwired_export` up to the cap is allowed, and stray
+# compiler output (without a summary line) fails the gate rather than passing silently.
+check_lint() {
+  local unwired_cap lint_out lint_rules lint_other lint_advice
+  local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
+  # Ceiling for public library APIs not yet called by a shipped example film.
+  unwired_cap=1022
+  lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 || true)"
+  lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
+    -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
+    -e 's/^[^ ]+: (warning|advice|error) lint\[([a-z0-9_]+)\].*/\2/p')"
+  # Enforce every warning, advice, and error rule; only unwired_export (up to unwired_cap) is allowed.
+  lint_other="$(printf '%s\n' "$lint_rules" | grep -v -x -e unwired_export -e '' | sort | uniq -c || true)"
+  lint_advice="$(printf '%s\n' "$lint_out" | sed -nE -e 's/^advice\[([a-z0-9_]+)\].*/\1/p' -e 's/^[^ ]+: advice lint\[([a-z0-9_]+)\].*/\1/p')"
+  advice_count="$(printf '%s\n' "$lint_advice" | grep -c -v -x '' || true)"
+  unwired_count="$(printf '%s\n' "$lint_rules" | grep -c -x unwired_export || true)"
+  empty_catch="$(printf '%s\n' "$lint_rules" | grep -c -x empty_catch_swallow || true)"
+  silent_catch="$(printf '%s\n' "$lint_rules" | grep -c -x silent_catch || true)"
+  unmarked_copy="$(printf '%s\n' "$lint_rules" | grep -c -x unmarked_copy || true)"
+  echo "lint: $unwired_count unwired_export (cap $unwired_cap; public library API no film calls yet)," \
+    "$empty_catch empty_catch_swallow, $silent_catch silent_catch," \
+    "$unmarked_copy unmarked_copy, $advice_count advice"
+  if (( unwired_count > unwired_cap )); then
+    echo "lint: unwired_export ratchet failed: $unwired_count exceeds cap $unwired_cap; wire or remove public library API" >&2
+    return 1
+  fi
+  if (( empty_catch > 0 || silent_catch > 0 || unmarked_copy > 0 )); then
+    printf '%s\n' "$lint_out" | grep -E '\[(empty_catch_swallow|silent_catch|unmarked_copy)\]' >&2
+    echo "bloodshot check: forbidden lint finding (empty_catch_swallow/silent_catch/unmarked_copy)" >&2
+    return 1
+  fi
+  # Newer compilers print one `name: warning lint[rule] ...` line per finding and no summary.
+  lint_stray="$(printf '%s\n' "$lint_out" | grep -v -E '^$|^normalized: |^[^ ]+: (warning|advice|error) lint\[' || true)"
+  if [[ -n "$lint_stray" ]] && ! printf '%s\n' "$lint_out" | grep -q -E '^summary: |no findings|^ok'; then
+    printf '%s\n' "$lint_out" | tail -20 >&2
+    echo "bloodshot check: lint did not run to a summary" >&2
+    return 1
+  fi
+  if [[ -n "$lint_other" ]]; then
+    printf '%s\n' "$lint_out" | grep -E '^(warning|advice|error)\[|: (warning|advice|error) lint\[' | grep -v -F '[unwired_export]' >&2
+    printf '%s\n' "$lint_other" >&2
+    echo "bloodshot check: lint has warning/advice/error findings other than unwired_export" >&2
+    return 1
+  fi
+  if (( advice_count > 0 )); then
+    printf '%s\n' "$lint_out" | grep -E '^advice\[|: advice lint\[' >&2
+    echo "bloodshot check: lint has $advice_count advice finding(s); expected 0" >&2
+    return 1
+  fi
+}
+
+# Strict zero-Python gate. Runs as a lone file, so CI needs only the compiler.
+check_python() {
+  (cd "$ROOT" && "$BLOOD" run tools/python_files.blood)
+}
+
+# Pure-Blood lexicon and folder-shape gate (docs/GLOSSARY.md §7.2).
+# Runs as a lone file, so CI needs only the compiler.
+check_lexicon() {
+  (cd "$ROOT" && "$BLOOD" run tools/lexicon.blood -- --check)
+}
+
+# Stages each proper batch prefix of src/package.blood in a scratch checkout (the package's
+# manifest cut to those batches, plus pkg/) and loads and type-checks it, tests included.
+dag_prefixes() {
+  local manifest="$ROOT/src/package.blood"
+  local stage stage_cache
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-dag.XXXXXX")"
+  # Blood 0.0.23+ requires BLOOD_CACHE_DIR outside the checkout and mode go-w (mktemp -d is 0700);
+  # keeping it in a sibling temp dir ensures rm -rf frees it (no cache auto-eviction yet).
+  stage_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-dag-cache.XXXXXX")"
+  # pkg/ is synced read-only; make the copy removable.
+  trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage" "$stage_cache"; trap - RETURN' RETURN
+  mkdir -p "$stage/src"
+  cp -R "$ROOT/workspace.blood" "$ROOT/tools" "$stage/"
+  cp -cR "$ROOT/pkg" "$stage/pkg" 2>/dev/null || cp -R "$ROOT/pkg" "$stage/pkg"
+
+  if grep -E 'Batch[[:space:]]*\{' "$manifest" | grep -q 'exclude:'; then
+    echo "dag: a batch in src/package.blood has an exclude list, which the prefix check does not stage" >&2
+    return 1
+  fi
+  local names=() specs=()
+  while IFS=$'\t' read -r name spec; do
+    names+=("$name"); specs+=("$spec")
+  done < <(awk '/Batch[[:space:]]*\{[[:space:]]*name:/ {
+      match($0, /name:[[:space:]]*"[^"]+"/)
+      nm = substr($0, RSTART, RLENGTH)
+      sub(/name:[[:space:]]*"/, "", nm)
+      sub(/"$/, "", nm)
+      line = $0; sub(/.*include:/, "", line); out = ""
+      while (match(line, /"[^"]*"/)) { out = out " " substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH) }
+      printf "%s\t%s\n", nm, out
+    }' "$manifest")
+
+  local n=${#names[@]} k order="" bad=0 log="$stage/dag.log" f spec
+  for ((k = 0; k + 1 < n; k++)); do
+    order="${order:+$order < }${names[$k]}"
+    for spec in ${specs[$k]}; do
+      # shellcheck disable=SC2086
+      for f in $ROOT/$spec; do
+        [[ -f "$f" ]] || continue
+        mkdir -p "$stage/$(dirname "${f#"$ROOT"/}")"
+        cp "$f" "$stage/${f#"$ROOT"/}"
+      done
+    done
+    awk -v keep=$((k + 1)) \
+      '/Batch[[:space:]]*\{[[:space:]]*name:/ { if (++seen > keep) next } { print }' \
+      "$manifest" > "$stage/src/package.blood"
+    if (cd "$stage" && BLOOD_CACHE_DIR="$stage_cache" "$BLOOD" check src/) > "$log" 2>&1; then
+      echo "dag: [$order] compiles alone, tests included ($(grep -Eo '[0-9]+ definitions checked' "$log" | tail -1))"
+    else
+      echo "dag: backward edge: [$order] does not compile without a later batch:" >&2
+      if ! grep -E '^\[(load|check)\] rejected' "$log" | sort -u | sed 's/^/  /' | grep -q .; then
+        tail -n 20 "$log" | sed 's/^/  /' >&2
+      else
+        grep -E '^\[(load|check)\] rejected' "$log" | sort -u | sed 's/^/  /' >&2
+      fi
+      bad=1
+    fi
+  done
+  if [[ $bad -ne 0 ]]; then
+    echo "dag: FAILED: src/ has backward edges (tests included)" >&2
+    return 1
+  fi
+  echo "dag: 0 backward edges across src/, tests included"
+}
+
+run_dag() {
+  # The batch DAG in src/package.blood, checked two ways:
+  #  1. Production code: every `src/<dir>` edge from `blood map src --deps` must point at the
+  #     same or an earlier batch.
+  #  2. Everything, tests included: each batch prefix (core; core + scene; ...) is staged alone
+  #     in a scratch checkout and must load and type-check there. A definition or a test that
+  #     names a later batch cannot compile without it, so a clean run is 0 backward edges
+  #     across all of src/.
+  ensure_loaded
+  (cd "$ROOT" && "$BLOOD" map src --deps --limit 100000 2>&1) | awk '
+    FNR == NR && /Batch[[:space:]]*\{[[:space:]]*name:/ {
+      match($0, /name:[[:space:]]*"[^"]+"/)
+      nm = substr($0, RSTART, RLENGTH)
+      sub(/name:[[:space:]]*"/, "", nm)
+      sub(/"$/, "", nm)
+      r = nb++; bname[r] = nm
+      line = $0; sub(/exclude:.*/, "", line)
+      while (match(line, /"src[^"]*"/)) {
+        p = substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH)
+        sub(/\/\*\.blood$/, "", p); if (p ~ /\.blood$/) { sub(/\/[^\/]*$/, "", p) }
+        if (!(p in rank)) rank[p] = r
+      }
+      next
+    }
+    FNR == NR { next }
+    /^src[^ ]* -> src[^ ]* \(/ {
+      a = $1; b = $3; edges++
+      if (!(a in rank) || !(b in rank)) { printf "dag: %s is in no batch (%s)\n", (a in rank) ? b : a, $0; bad++; next }
+      if (rank[a] < rank[b]) { printf "dag: backward edge %s [%s -> %s]\n", $0, bname[rank[a]], bname[rank[b]]; bad++ }
+    }
+    END {
+      order = bname[0]
+      for (r = 1; r < nb; r++) order = order " < " bname[r]
+      printf "dag: %d batches (%s), %d cross-directory edges, %d backward\n", nb, order, edges, bad
+      exit bad > 0
+    }' "$ROOT/src/package.blood" -
+  dag_prefixes
+}

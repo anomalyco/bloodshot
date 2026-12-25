@@ -1,0 +1,517 @@
+/// One private Metal or linear preview player per JSONL request stream.
+namespace bloodshot
+/// Resident preview player matching the locked contract used by preview_cli.blood.
+priv struct ProjPlayer {
+    raw: str, size_w: i64, size_h: i64, max_edge: i64, transparent: bool, proof_pj: PJson,
+    engine: str, root: str, manifest: str, exr: str, video: str, log: str,
+    pid: i64, stdin_fd: i32, stdout_fd: i32, baku_fd: i32, take_fd: i32,
+    baku: ProjBiProvider, takes: ProjTakeChannel, revision: str, inputs: Vec<str>,
+    table: PJson, busy: bool, last_hash: str, last_cache_stats: PJson,
+    out_transparent: bool, out_proof: PJson, has_output: bool, has_live: bool,
+}
+priv fn proj_pv_proof_value(v: Option<PJson>) -> PJson {
+    match v { .Some(inner) => pjson_clone(inner), .None => PJson.Null }
+}
+priv fn proj_pv_out_text(v: Option<str>) -> str {
+    match v { .Some(s) => s.clone(), .None => "" }
+}
+/// `preview.signatures`: stat identity plus size and nanosecond mtimes.
+priv fn proj_pv_signatures(paths: [str]) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    proj_cr_signatures(paths)
+}
+priv fn proj_pv_rstrip_crlf(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '\n' || b == '\r' { end -= 1u64 } else { break }
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+priv fn proj_pv_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+priv fn proj_pv_split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        while i < s.len() && proj_pv_is_ws(s.byte(i)) { i += 1u64 }
+        let start = i
+        while i < s.len() && !proj_pv_is_ws(s.byte(i)) { i += 1u64 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+priv fn proj_pv_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+priv fn proj_pv_join_words(words: [str], start: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..words.len() {
+        if i > start { out.push_byte(' ') }
+        out.push_str(words[i].clone())
+    }
+    out.to_str() ?? ""
+}
+priv fn proj_pv_clip_chars(s: str, keep: u64) -> str {
+    let end: u64 = 0u64
+    let count: u64 = 0u64
+    while end < s.len() && count < keep {
+        let b = s.byte(end)
+        let step: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+        end += step
+        count += 1u64
+    }
+    if end >= s.len() { s.clone() } else { s[0..end].clone() }
+}
+priv fn proj_pv_parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+priv fn proj_pv_round_scaled(n: i64, max_edge: i64, longest: i64) -> i64 {
+    let edge = if max_edge < longest { max_edge } else { longest }
+    let r = proj_round_even_f64(n.to_f64() * edge.to_f64() / longest.to_f64()).to_i64()
+    if r < 1i64 { 1i64 } else { r }
+}
+priv fn proj_pv_read_log(log_path: str) -> str needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(log_path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return "" }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+/// Build the `metal_render` problem after stopping the child and reading its log tail.
+priv fn proj_pv_io_failure(mut player: ProjPlayer, fallback: str) -> ProjError
+    needs { std.sys.Fs, Host } {
+    proj_pv_stop(mut player)
+    let text = proj_metal_strip(proj_pv_read_log(player.log))
+    let tail = proj_typo_tail_chars(text, 1600u64)
+    let msg = if tail.len() > 0u64 { tail } else { fallback.clone() }
+    proj_problem("metal_render", "preview", msg)
+}
+priv fn proj_pv_linear_failure(mut player: ProjPlayer, fallback: str) -> ProjError
+    needs { std.sys.Fs, Host } {
+    player.revision = ""
+    proj_pv_io_failure(mut player, fallback)
+}
+priv fn proj_pv_font_key(v: PJson) -> str {
+    match v {
+        .Int(n) => "${n}", .BigInt(s) => s.clone(), .Str(s) => s.clone(),
+        .Bool(b) => if b { "True" } else { "False" }, _ => "null",
+    }
+}
+priv fn proj_pv_fonts_table(plan: PJson) -> PJson {
+    let values = Map.new<str, PJson>()
+    let clips_v = pjson_get(plan, "clips") ?? PJson.Null
+    if clips_v is .Arr(clips) {
+        for ci in 0..clips.len() {
+            if pjson_get(clips[ci], "generator") is .Some(gen) {
+                if pjson_truthy(gen) && pjson_has(gen, "font_slot") {
+                    let key = proj_pv_font_key(pjson_get(gen, "font_slot") ?? PJson.Null)
+                    let vals: Vec<PJson> = [pjson_get(gen, "font_file") ?? PJson.Null,
+                        pjson_get(gen, "font_postscript") ?? PJson.Null,
+                        pjson_get(gen, "font_sha256") ?? PJson.Null]
+                    let _ = values.insert(key, PJson.Arr(move vals))
+                }
+            }
+        }
+    }
+    let entries: Vec<PJsonEntry> = []
+    let keys = values.keys()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        pjson_obj_push(mut entries, k.clone(), pjson_clone(values.lookup(k.clone()) ?? PJson.Null))
+    }
+    PJson.Obj(move entries)
+}
+priv fn proj_pv_table_metal(plan: PJson, doc: PJson) -> PJson {
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "files", pjson_get(plan, "files") ?? PJson.Null)
+    pjson_obj_push(mut entries, "images", pjson_get(plan, "images") ?? PJson.Null)
+    pjson_obj_push(mut entries, "exr_sequences", pjson_get(plan, "exr_sequences") ?? PJson.Null)
+    pjson_obj_push(mut entries, "luts", pjson_get(plan, "luts") ?? PJson.Null)
+    pjson_obj_push(mut entries, "comps", pjson_get(plan, "comps") ?? PJson.Null)
+    pjson_obj_push(mut entries, "fonts", proj_pv_fonts_table(plan))
+    pjson_obj_push(mut entries, "size", pjson_get(doc, "size") ?? PJson.Null)
+    pjson_obj_push(mut entries, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    PJson.Obj(move entries)
+}
+priv fn proj_pv_table_linear(plan: PJson, doc: PJson, transparent: bool) -> PJson {
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "files", pjson_get(plan, "files") ?? PJson.Null)
+    pjson_obj_push(mut entries, "images", pjson_get(plan, "images") ?? PJson.Null)
+    pjson_obj_push(mut entries, "exr_sequences", pjson_get(plan, "exr_sequences") ?? PJson.Null)
+    pjson_obj_push(mut entries, "size", pjson_get(doc, "size") ?? PJson.Null)
+    pjson_obj_push(mut entries, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    pjson_obj_push(mut entries, "transparent", PJson.Bool(transparent))
+    PJson.Obj(move entries)
+}
+/// Resolve take sources in document media order.
+priv fn proj_pv_take_sources(doc: PJson, media: [ProjMediaMetadata]) -> Vec<ProjLtSource>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let out: Vec<ProjLtSource> = []
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    for i in 0..media.len() {
+        if pjson_has(media[i].json, "take") {
+            let id = media[i].id.clone()
+            let field = "media.$id"
+            let spec = pjson_get(media_obj, id) ?? PJson.Null
+            out.push(proj_lt_source_detail(id, spec, field)?)
+        }
+    }
+    out
+}
+/// Start the preview child, recording its stdio and optional socket descriptors.
+priv fn proj_pv_start_child(mut player: ProjPlayer, want_baku: bool, want_take: bool) -> i64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } {
+    let argv = proj_os_runner_argv(["_project-render", player.manifest.clone(), "--preview"])
+    let env_kv: Vec<str> = []
+    match proj_os_proc_spawn(argv.view_of(), "", env_kv.view_of(), player.log, want_baku, want_take) {
+        .Ok(child) => {
+            player.pid = child.pid
+            player.stdin_fd = child.stdin_fd
+            player.stdout_fd = child.stdout_fd
+            player.baku_fd = child.baku_fd
+            player.take_fd = child.take_fd
+            child.pid
+        }
+        .Err(code) => code
+    }
+}
+priv fn proj_pv_send(fd: i32, text: str) -> i64 needs { Host } {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let data = std.bytes.Bytes.into_vec(move bytes)
+    let sent = proj_os_fd_write(fd, -1i32, data.view_of())
+    if sent == data.len().to_i64() { return 0i64 }
+    if sent < 0i64 { return sent }
+    -2i64
+}
+priv fn proj_pv_wait_ms(deadline: u64) -> i32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0i32 }
+    let ms = ((deadline - now) / 1_000_000u64).to_i64()
+    if ms <= 0i64 { return 1i32 }
+    if ms > 2_147_483_647i64 { return 2_147_483_647i32 }
+    ms.to_i32()
+}
+/// Wait for one reply line while serving Baku and take sockets when readable.
+priv fn proj_pv_wait_reply(mut player: ProjPlayer, timeout_ms: i32, cap: u64)
+    -> Result<str, i64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } {
+    if player.baku_fd < 0i32 && player.take_fd < 0i32 {
+        return proj_os_fd_readline(player.stdout_fd, timeout_ms, cap)
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000u64
+    loop {
+        let wait_ms = proj_pv_wait_ms(deadline)
+        if wait_ms <= 0i32 { return .Err(-1i64) }
+        let (rc, rev) = proj_os_fd_poll([player.stdout_fd, player.baku_fd, player.take_fd], wait_ms)
+        if rc < 0i32 { return .Err(rc.to_i64()) }
+        if rc == 0i32 { return .Err(-1i64) }
+        let sb = rev[0]; let bb = rev[1]; let tb = rev[2]
+        let b_served = false; let t_served = false
+        let bfd = player.baku_fd
+        if bfd >= 0i32 && (bb & 1i32) != 0i32 {
+            if proj_bi_serve_one(mut player.baku, bfd) { b_served = true }
+            else { proj_os_fd_close(bfd); player.baku_fd = -1i32; b_served = true }
+        }
+        let tfd = player.take_fd
+        if tfd >= 0i32 && (tb & 1i32) != 0i32 {
+            if proj_tc_serve_one(mut player.takes, tfd) { t_served = true }
+            else { proj_os_fd_close(tfd); player.take_fd = -1i32; t_served = true }
+        }
+        if (sb & 1i32) != 0i32 {
+            let rem = proj_pv_wait_ms(deadline)
+            if rem <= 0i32 { return .Err(-1i64) }
+            return proj_os_fd_readline(player.stdout_fd, rem, cap)
+        }
+        if (sb & 6i32) != 0i32 {
+            return proj_os_fd_readline(player.stdout_fd, -1i32, cap)
+        }
+        if !b_served && player.baku_fd >= 0i32 && (bb & 6i32) != 0i32 {
+            proj_os_fd_close(player.baku_fd)
+            player.baku_fd = -1i32
+        }
+        if !t_served && player.take_fd >= 0i32 && (tb & 6i32) != 0i32 {
+            proj_os_fd_close(player.take_fd)
+            player.take_fd = -1i32
+        }
+    }
+}
+/// Open a private preview root and initialize the socket providers.
+priv fn proj_pv_open(size_w: i64, size_h: i64, max_edge: i64, transparent: bool,
+    proof_rgb: Option<PJson>, engine: str) -> ProjPlayer
+    needs { std.sys.Fs, std.sys.Env } fails { ProjError } {
+    let root0 = proj_runner_temp_dir("bloodshot-preview")?
+    let root = std.sys.Fs.resolve(root0) ?? root0
+    let manifest = std.path.join(root, "scene.json")
+    let raw = std.path.join(root, "frame.bgra")
+    let exr = std.path.join(root, "frame.exr")
+    let video = std.path.join(root, "piece.mp4")
+    let log = std.path.join(root, "stderr.log")
+    proj_runner_write_text(log, "")?
+    ProjPlayer {
+        raw: move raw, size_w: size_w, size_h: size_h, max_edge: max_edge,
+        transparent: transparent, proof_pj: proj_pv_proof_value(proof_rgb),
+        engine: engine.clone(), root: move root, manifest: move manifest, exr: move exr,
+        video: move video, log: move log, pid: -1i64, stdin_fd: -1i32, stdout_fd: -1i32,
+        baku_fd: -1i32, take_fd: -1i32, baku: proj_bi_provider_new(), takes: proj_tc_new(),
+        revision: "", inputs: [], table: PJson.Null, busy: false,
+        last_hash: "", last_cache_stats: PJson.Obj([]),
+        out_transparent: transparent, out_proof: PJson.Null, has_output: false, has_live: false,
+    }
+}
+priv fn proj_pv_stop(mut player: ProjPlayer) needs { std.sys.Fs, Host } {
+    if player.pid <= 0i64 {
+        player.baku = proj_bi_provider_new()
+        player.has_live = false
+        return
+    }
+    let pid = player.pid
+    player.pid = -1i64
+    if player.stdin_fd >= 0i32 { proj_os_fd_close(player.stdin_fd); player.stdin_fd = -1i32 }
+    let mode: u32 = if player.busy { 2u32 } else { 1u32 }
+    let waited = proj_os_proc_wait(pid, 5000i32, mode)
+    if waited == -1i32 { let _ = proj_os_proc_wait(pid, 5000i32, 2u32) }
+    player.busy = false
+    if player.stdout_fd >= 0i32 { proj_os_fd_close(player.stdout_fd); player.stdout_fd = -1i32 }
+    if player.baku_fd >= 0i32 { proj_os_fd_close(player.baku_fd); player.baku_fd = -1i32 }
+    if player.take_fd >= 0i32 { proj_os_fd_close(player.take_fd); player.take_fd = -1i32 }
+    player.baku = proj_bi_provider_new()
+    player.has_live = false
+    proj_tc_close(mut player.takes)
+    player.takes = proj_tc_new()
+}
+priv fn proj_pv_close(mut player: ProjPlayer) needs { std.sys.Fs, Host } {
+    proj_pv_stop(mut player)
+    proj_tc_close(mut player.takes)
+    if player.root.len() > 0u64 { std.sys.Fs.remove_tree(player.root) ?? () }
+}
+priv fn proj_pv_seek_metal(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64,
+    dst_w: i64, dst_h: i64, crop: Option<(i64, i64, i64, i64)>, piece: Option<(i64, i64)>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let output_same = player.out_transparent == player.transparent
+        && pjson_eq_py(pjson_clone(player.out_proof), pjson_clone(player.proof_pj))
+    if player.pid > 0i64 && player.has_output && !output_same { proj_pv_stop(mut player) }
+    let reload = player.pid > 0i64 && player.revision != rev
+    let spawned = false
+    if player.pid <= 0i64 || reload {
+        let font_slots = Map.new<str, i64>()
+        let plan0 = proj_metal_scene_pins(doc, media, children, pins, 0i64, proj_extent(doc),
+            "png", 17i64, false, mut font_slots)?
+        let plan1 = pjson_with_field(plan0, "transparent", PJson.Bool(player.transparent))
+        let input_items: Vec<PJson> = []
+        for i in 0..player.inputs.len() { input_items.push(PJson.Str(player.inputs[i].clone())) }
+        let plan2 = pjson_with_field(plan1, "inputs", PJson.Arr(move input_items))
+        let plan = if !pjson_is_null(pjson_clone(player.proof_pj)) {
+            pjson_with_field(plan2, "proof_rgb", pjson_clone(player.proof_pj))
+        } else { plan2 }
+        let table = proj_pv_table_metal(plan, doc)
+        if player.pid > 0i64 && !pjson_eq_py(pjson_clone(player.table), pjson_clone(table)) { proj_pv_stop(mut player) }
+        proj_runner_write_text(player.manifest.clone(), proj_metal_scene_dumps(plan)?)?
+        if player.pid <= 0i64 {
+            player.baku = proj_bi_provider_new()
+            proj_runner_write_text(player.log, "")?
+            proj_bi_provider_update(mut player.baku, media)?
+            let want_baku = proj_bi_provider_has_sources(player.baku)
+            player.has_live = want_baku
+            let take_srcs = proj_pv_take_sources(doc, media)?
+            proj_tc_bind(mut player.takes, take_srcs.view_of())?
+            let pid = proj_pv_start_child(mut player, want_baku, take_srcs.len() > 0u64)
+            if pid <= 0i64 {
+                player.baku = proj_bi_provider_new()
+                player.has_live = false
+                proj_tc_close(mut player.takes)
+                player.takes = proj_tc_new()
+                fail proj_failed("cannot start preview renderer")
+            }
+            player.table = pjson_clone(table)
+            player.out_transparent = player.transparent
+            player.out_proof = pjson_clone(player.proof_pj)
+            player.has_output = true
+            spawned = true
+            reload = false
+        }
+    }
+    if !spawned && player.pid > 0i64 {
+        let take_srcs = proj_pv_take_sources(doc, media)?
+        proj_tc_bind(mut player.takes, take_srcs.view_of())?
+        if player.has_live && reload { proj_bi_provider_update(mut player.baku, media)? }
+    }
+    let dims = if dst_w != player.size_w || dst_h != player.size_h || crop.is_some() {
+        " ${dst_w} ${dst_h}"
+    } else { "" }
+    let crop_dims = match crop {
+        .Some(c) => " ${c.0} ${c.1} ${c.2} ${c.3}",
+        .None => "",
+    }
+    let what = match piece {
+        .Some(p) => "piece $frame ${p.0} ${p.1}",
+        .None => "${frame}${dims}${crop_dims}",
+    }
+    let prefix = if reload { "reload " } else { "" }
+    let request = "${prefix}${what}\n"
+    try {
+        player.busy = true
+        if proj_pv_send(player.stdin_fd, request) != 0i64 {
+            fail proj_pv_io_failure(mut player, "[Errno 32] Broken pipe")
+        }
+        let timeout_ms: i32 = if player.takes.sources.len() > 0u64 { 240000i32 } else { 120000i32 }
+        let line = match proj_pv_wait_reply(mut player, timeout_ms, 65536u64) {
+            .Ok(s) => s,
+            .Err(code) => {
+                if code == -1i64 { fail proj_problem("timeout", "preview", "Metal preview timed out") }
+                fail proj_pv_io_failure(mut player, "[Errno 32] Broken pipe")
+            }
+        }
+        player.busy = false
+        if proj_pv_rstrip_crlf(line) != "ok $frame" {
+            if player.takes.has_error {
+                fail proj_problem("take_source", "media", player.takes.error_msg)
+            }
+            fail proj_pv_io_failure(mut player, "no frame acknowledgement")
+        }
+        if piece.is_none() {
+            let expected = (dst_w * dst_h * 4i64).to_u64()
+            let st_opt = proj_sv_stat_follow(player.raw)
+            if st_opt is .Some(st) {
+                if st.len != expected { fail proj_problem("metal_render", "preview", "incomplete BGRA frame") }
+            } else {
+                let missing = "[Errno 2] No such file or directory: '${player.raw}'"
+                fail proj_pv_io_failure(mut player, missing)
+            }
+        }
+    } catch {
+        ProjError { code, field, message, extra } => {
+            proj_pv_stop(mut player)
+            fail ProjError { code: code.clone(), field: field.clone(), message: message.clone(), extra: extra }
+        }
+    }
+    player.revision = rev.clone()
+}
+priv fn proj_pv_seek_linear(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64,
+    dst_w: i64, dst_h: i64, crop: Option<(i64, i64, i64, i64)>, exr: Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let reload = player.pid > 0i64 && player.revision != rev
+    let spawned = false
+    if player.pid <= 0i64 || reload {
+        let font_slots = Map.new<str, i64>()
+        let plan0 = proj_metal_scene_pins(doc, media, children, pins, 0i64, proj_extent(doc),
+            "png", 17i64, true, mut font_slots)?
+        let plan = pjson_with_field(plan0, "transparent", PJson.Bool(player.transparent))
+        let table = proj_pv_table_linear(plan, doc, player.transparent)
+        let manifest_text = proj_metal_scene_dumps(plan)?
+        proj_runner_write_text(player.manifest, manifest_text)?
+        if player.pid > 0i64 && !pjson_eq_py(pjson_clone(player.table), pjson_clone(table)) { proj_pv_stop(mut player) }
+        if player.pid <= 0i64 {
+            player.baku = proj_bi_provider_new()
+            proj_runner_write_text(player.log, "")?
+            proj_bi_provider_update(mut player.baku, media)?
+            let want_baku = proj_bi_provider_has_sources(player.baku)
+            player.has_live = want_baku
+            let pid = proj_pv_start_child(mut player, want_baku, false)
+            if pid <= 0i64 {
+                player.baku = proj_bi_provider_new()
+                player.has_live = false
+                fail proj_failed("cannot start preview renderer")
+            }
+            player.table = pjson_clone(table)
+            spawned = true
+            reload = false
+        }
+    }
+    if !spawned && reload && player.has_live { proj_bi_provider_update(mut player.baku, media)? }
+    let is_exr = exr.is_some()
+    let prefix = if reload { "reload " } else { "" }
+    let request = if is_exr {
+        "${prefix}exr $frame ${proj_sv_as_posix(proj_pv_out_text(exr))}\n"
+    } else {
+        let dims = if dst_w != player.size_w || dst_h != player.size_h || crop.is_some() {
+            " ${dst_w} ${dst_h}"
+        } else { "" }
+        let crop_dims = match crop {
+            .Some(c) => " ${c.0} ${c.1} ${c.2} ${c.3}",
+            .None => "",
+        }
+        "${prefix}${frame}${dims}${crop_dims}\n"
+    }
+    try {
+        if proj_pv_send(player.stdin_fd, request) != 0i64 {
+            fail proj_pv_linear_failure(mut player, "[Errno 32] Broken pipe")
+        }
+        let line = match proj_pv_wait_reply(mut player, 120000i32, 65536u64) {
+            .Ok(s) => s,
+            .Err(code) => {
+                if code == -1i64 { fail proj_problem("timeout", "preview", "Linear preview timed out") }
+                fail proj_pv_linear_failure(mut player, "[Errno 32] Broken pipe")
+            }
+        }
+        if line.len() == 0u64 { fail proj_pv_linear_failure(mut player, "linear preview sent no reply") }
+        let words = proj_pv_split_words(line)
+        if words.len() > 0u64 && words[0] == "err" {
+            let msg0 = proj_pv_clip_chars(proj_pv_join_words(words.view_of(), 1u64), 1600u64)
+            let msg = if msg0.len() > 0u64 { msg0 } else { "linear preview failed" }
+            fail proj_problem("metal_render", "preview", msg)
+        }
+        if words.len() != 9u64 || words[0] != "ok" || !proj_pv_is_hex64(words[2].clone()) {
+            fail proj_pv_linear_failure(mut player, "no linear frame acknowledgement")
+        }
+        let ack = proj_pv_parse_i64_opt(words[1].clone())
+        let cache_vals: Vec<i64> = []
+        let bad_cache = false
+        for wi in 3..9u64 {
+            let parsed = proj_pv_parse_i64_opt(words[wi].clone())
+            if parsed is .Some(v) { cache_vals.push(v) } else { bad_cache = true; cache_vals.push(0i64) }
+        }
+        if ack.is_none() || bad_cache { fail proj_pv_linear_failure(mut player, "no linear frame acknowledgement") }
+        let .Some(acked) = ack else { fail proj_pv_linear_failure(mut player, "no linear frame acknowledgement") }
+        let stats: Vec<PJsonEntry> = []
+        pjson_obj_push(mut stats, "hits", PJson.Int(cache_vals[0]))
+        pjson_obj_push(mut stats, "misses", PJson.Int(cache_vals[1]))
+        pjson_obj_push(mut stats, "dirty_reloads", PJson.Int(cache_vals[2]))
+        pjson_obj_push(mut stats, "evictions", PJson.Int(cache_vals[3]))
+        pjson_obj_push(mut stats, "resident_frames", PJson.Int(cache_vals[4]))
+        pjson_obj_push(mut stats, "resident_bytes", PJson.Int(cache_vals[5]))
+        player.last_hash = words[2].clone()
+        player.last_cache_stats = PJson.Obj(move stats)
+        if acked != frame { fail proj_pv_linear_failure(mut player, "linear preview acknowledged another frame") }
+        if !is_exr {
+            let expected = (dst_w * dst_h * 4i64).to_u64()
+            let st_opt = proj_sv_stat_follow(player.raw)
+            if st_opt is .Some(st) {
+                if st.len != expected { fail proj_problem("metal_render", "preview", "incomplete BGRA frame") }
+            } else {
+                let missing = "[Errno 2] No such file or directory: '${player.raw}'"
+                fail proj_pv_linear_failure(mut player, missing)
+            }
+        }
+    } catch {
+        ProjError { code, field, message, extra } => {
+            if reload || player.revision != rev { player.revision = "" }
+            if code == "timeout" { proj_pv_stop(mut player) }
+            fail ProjError { code: code.clone(), field: field.clone(), message: message.clone(), extra: extra }
+        }
+    }
+    player.revision = rev.clone()
+}
+priv fn proj_pv_seek(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, rev: str, frame: i64,
+    dst_w: i64, dst_h: i64, crop: Option<(i64, i64, i64, i64)>, piece: Option<(i64, i64)>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    if player.engine == "linear" {
+        proj_pv_seek_linear(mut player, doc, media, children, pins, rev, frame, dst_w, dst_h, crop, .None)?
+        return
+    }
+    proj_pv_seek_metal(mut player, doc, media, children, pins, rev, frame, dst_w, dst_h, crop, piece)?
+}

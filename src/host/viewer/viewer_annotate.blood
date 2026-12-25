@@ -1,0 +1,560 @@
+/// Direct-annotation model, JSON + agent-prompt exporter, and overlay renderer for `--preview`.
+/// Stores pins and freehand strokes in normalized `[0, 1]` viewport coordinates for 2D & 3D films.
+namespace bloodshot
+
+priv const VA_NOTE_MAX_BYTES: u64 = 240
+priv const VA_STROKE_MIN_STEP: f32 = 0.0025
+priv const VA_MAX_STROKE_PTS: u64 = 1200
+priv const VA_TOAST_NS: u64 = 2_500_000_000u64
+
+@derive(Copy)
+priv struct NormPt { u: f32, v: f32 }
+priv struct AnnotationPin { id: u32, u: f32, v: f32, label: str }
+priv struct AnnotationStroke { points: Vec<NormPt> }
+@derive(Copy)
+priv enum UndoKind { Pin, Stroke }
+
+priv struct AnnotationSet {
+    pins: Vec<AnnotationPin> = []
+    strokes: Vec<AnnotationStroke> = []
+    history: Vec<UndoKind> = []
+    total_pts: u64 = 0
+    next_pin_id: u32 = 1u32
+    draw_mode: bool = false
+    typing_note: bool = false
+    note_draft: str = ""
+    note: str = ""
+    selected: Option<PickHit> = .None
+    export_seq: u32 = 0u32
+    toast: str = ""
+    toast_until_ns: u64 = 0u64
+}
+
+priv struct ReviewExport { stem: str, png_path: str, json_path: str, txt_path: str }
+
+priv fn ann_new() -> AnnotationSet { AnnotationSet {} }
+
+priv fn ann_add_pin(mut a: AnnotationSet, u: f32, v: f32) {
+    a.pins.push(AnnotationPin { id: a.next_pin_id, u: ui.clamp01(u), v: ui.clamp01(v), label: "" })
+    a.next_pin_id += 1u32
+    a.history.push(.Pin)
+}
+
+priv fn ann_begin_stroke(mut a: AnnotationSet, u: f32, v: f32) {
+    let pts: Vec<NormPt> = [NormPt { u: ui.clamp01(u), v: ui.clamp01(v) }]
+    a.strokes.push(AnnotationStroke { points: move pts })
+    a.total_pts += 1
+}
+
+priv fn ann_extend_stroke(mut a: AnnotationSet, u: f32, v: f32) {
+    if a.strokes.len() == 0 || a.total_pts >= VA_MAX_STROKE_PTS { return }
+    let nu = ui.clamp01(u); let nv = ui.clamp01(v)
+    let li = a.strokes.len() - 1
+    let pn = a.strokes[li].points.len()
+    if pn > 0 {
+        let prev = a.strokes[li].points[pn - 1]
+        let du = nu - prev.u; let dv = nv - prev.v
+        if du * du + dv * dv < VA_STROKE_MIN_STEP * VA_STROKE_MIN_STEP { return }
+    }
+    a.strokes[li].points.push(NormPt { u: nu, v: nv })
+    a.total_pts += 1
+}
+
+priv fn ann_finish_stroke(mut a: AnnotationSet) {
+    if a.strokes.len() == 0 { return }
+    if a.strokes[a.strokes.len() - 1].points.len() < 2 {
+        let _ = try { a.strokes.pop()? } catch { std.NotFound { .. } => return }
+        if a.total_pts > 0 { a.total_pts -= 1 }
+        return
+    }
+    a.history.push(.Stroke)
+}
+
+priv fn ann_start_note(mut a: AnnotationSet) {
+    a.typing_note = true
+    let fresh_pin = a.pins.len() > 0 && a.pins[a.pins.len() - 1].label.len() == 0
+    a.note_draft = if fresh_pin { "" } else { a.note.clone() }
+}
+
+priv fn ann_commit_note(mut a: AnnotationSet) {
+    a.note = a.note_draft.trim().clone()
+    if a.pins.len() > 0 {
+        let li = a.pins.len() - 1
+        a.pins[li].label = a.note.clone()
+    }
+    a.typing_note = false
+}
+
+priv fn ann_cancel_note(mut a: AnnotationSet) {
+    a.note_draft = ""
+    a.typing_note = false
+}
+
+priv fn ann_push_scalar(mut a: AnnotationSet, cp: u32) -> bool {
+    if cp < 32u32 || cp == 127u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+    let b: Vec<u8> = []
+    if cp < 0x80u32 {
+        b.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push((0xC0u32 | (cp >> 6)).to_u8())
+        b.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push((0xE0u32 | (cp >> 12)).to_u8())
+        b.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push((0xF0u32 | (cp >> 18)).to_u8())
+        b.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    if a.note_draft.len() + b.len() > VA_NOTE_MAX_BYTES { return false }
+    let ch = try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => return false }
+    a.note_draft.push(ch)
+    true
+}
+
+priv fn ann_pop_char(mut a: AnnotationSet) -> bool {
+    let n = a.note_draft.len()
+    if n == 0 { return false }
+    let i = n - 1
+    while i > 0 && (a.note_draft.byte(i) & 0xC0u8) == 0x80u8 { i -= 1 }
+    a.note_draft = a.note_draft[0..i].clone()
+    true
+}
+
+priv fn ann_undo(mut a: AnnotationSet) -> bool {
+    if a.history.len() == 0 {
+        if a.note.len() > 0 { a.note = ""; return true }
+        if a.selected.is_some() { a.selected = .None; return true }
+        return false
+    }
+    let kind = try { a.history.pop()? } catch { std.NotFound { .. } => return false }
+    match kind {
+        .Pin => { let _ = try { a.pins.pop()? } catch { std.NotFound { .. } => return false }; true }
+        .Stroke => {
+            let st = try { a.strokes.pop()? } catch { std.NotFound { .. } => return false }
+            let k = st.points.len()
+            a.total_pts = if a.total_pts > k { a.total_pts - k } else { 0 }
+            true
+        }
+    }
+}
+
+priv fn ann_clear(mut a: AnnotationSet) {
+    a.pins.clear(); a.strokes.clear(); a.history.clear()
+    a.total_pts = 0; a.next_pin_id = 1u32
+    a.note = ""
+    a.note_draft = ""
+    a.typing_note = false
+    a.selected = .None
+}
+
+priv fn ann_set_toast(mut a: AnnotationSet, move msg: str, now_ns: u64) {
+    a.toast = move msg
+    a.toast_until_ns = now_ns + VA_TOAST_NS
+}
+
+priv fn ann_tick_toast(mut a: AnnotationSet, now_ns: u64) -> bool {
+    if a.toast.len() == 0 || now_ns < a.toast_until_ns { return false }
+    a.toast = ""
+    true
+}
+
+priv fn va_f(v: f32, dec: u32) -> str { bloodshot.measure.fmt_f(finite_f32(v).to_f64(), dec) }
+priv fn va_s(v: f32, dec: u32) -> str { bloodshot.measure.fmt_signed(finite_f32(v).to_f64(), dec) }
+priv fn va_pad3(n: u32) -> str { if n < 10u32 { "00$n" } else if n < 100u32 { "0$n" } else { "$n" } }
+
+/// Concise ready-to-paste prompt summarizing frame, orbit, selected part, note, and markup.
+priv fn format_review_prompt(title: str, frame: u64, o: OrbitState, a: AnnotationSet, png_name: str) -> str {
+    let out = "In $title (f$frame, yaw ${va_s(o.yaw, 0)}°, elev ${va_s(o.elevation, 0)}°, dist ${va_f(o.distance, 2)}×"
+    if std.f32.abs(o.lift) >= 0.005 { out.push(", lift ${va_s(o.lift, 2)}") }
+    out.push(")")
+    if a.selected is .Some(h) {
+        let wp = h.world_pos
+        out.push(", part #${h.draw_index} (mesh ${h.mesh_id}, ")
+        out.push("world [${va_f(wp.x, 2)}, ${va_f(wp.y, 2)}, ${va_f(wp.z, 2)}])")
+    }
+    if a.note.len() > 0 { out.push(": ${a.note}") } else { out.push(".") }
+    let np = a.pins.len(); let ns = a.strokes.len()
+    if np > 0 || ns > 0 {
+        let pl = if np == 1 { "1 pin" } else { "$np pins" }
+        let sl = if ns == 1 { "1 stroke" } else { "$ns strokes" }
+        out.push(" [$pl, $sl; see $png_name]")
+        for i in 0..np {
+            if a.pins[i].label.len() > 0 && a.pins[i].label != a.note {
+                out.push("\n- pin #${a.pins[i].id} (${va_f(a.pins[i].u, 2)}, ${va_f(a.pins[i].v, 2)}): ${a.pins[i].label}")
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic JSON snapshot of the current preview frame, orbit, selection, and annotations.
+priv fn format_review_json(title: str, frame: u64, t_ns: u64, o: OrbitState, a: AnnotationSet, png_path: str) -> str {
+    let out = "{\"title\":${std.json.encode(title)},\"frame\":$frame,\"t_ns\":$t_ns,\"png\":${std.json.encode(png_path)},"
+    out.push("\"orbit\":{\"yaw\":${va_f(o.yaw, 3)},\"elevation\":${va_f(o.elevation, 3)},")
+    out.push("\"distance\":${va_f(o.distance, 4)},\"lift\":${va_f(o.lift, 4)}},\"selected_part\":")
+    match a.selected {
+        .None => out.push("null")
+        .Some(h) => {
+            let wp = h.world_pos
+            out.push("{\"draw_index\":${h.draw_index},\"mesh_id\":${h.mesh_id},")
+            out.push("\"world_pos\":[${va_f(wp.x, 4)},${va_f(wp.y, 4)},${va_f(wp.z, 4)}],")
+            let al = h.albedo
+            out.push("\"distance\":${va_f(h.distance, 4)},")
+            out.push("\"albedo\":[${va_f(al.x, 4)},${va_f(al.y, 4)},${va_f(al.z, 4)}],")
+            out.push("\"roughness\":${va_f(h.roughness, 4)},\"metallic\":${va_f(h.metallic, 4)},")
+            out.push("\"transmission\":${va_f(h.transmission, 4)},\"ior\":${va_f(h.ior, 4)},")
+            out.push("\"screen_u\":${va_f(h.screen_u, 4)},\"screen_v\":${va_f(h.screen_v, 4)}}")
+        }
+    }
+    out.push(",\"annotations\":[")
+    let first = true
+    for i in 0..a.pins.len() {
+        if !first { out.push(",") }; first = false
+        let pin = a.pins[i]
+        out.push("{\"kind\":\"pin\",\"id\":${pin.id},\"u\":${va_f(pin.u, 4)},")
+        out.push("\"v\":${va_f(pin.v, 4)},\"label\":${std.json.encode(pin.label)}}")
+    }
+    for i in 0..a.strokes.len() {
+        let pts = a.strokes[i].points.view_of()
+        if !first { out.push(",") }; first = false
+        out.push("{\"kind\":\"stroke\",\"points\":[")
+        for j in 0..pts.len {
+            if j > 0 { out.push(",") }
+            out.push("[${va_f(pts[j].u, 4)},${va_f(pts[j].v, 4)}]")
+        }
+        out.push("]}")
+    }
+    out.push("],\"note\":${std.json.encode(a.note)}}")
+    out
+}
+
+priv fn va_review_exists(clean: str, name: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists("$clean/$name.json") ?? false)
+        || (std.sys.Fs.exists("$clean/$name.txt") ?? false)
+        || (std.sys.Fs.exists("$clean/$name.png") ?? false)
+}
+
+/// Write `review_<frame>_<NNN>.{json,txt}` into `dir` and return the matching `.png` path.
+priv fn export_review_files(
+    dir: str, title: str, frame: u64, t_ns: u64, o: OrbitState, mut a: AnnotationSet,
+) -> ReviewExport needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to create annotations directory '$dir'")
+    }
+    let clean = if dir.len() > 1 && dir.ends_with("/") { dir[0..(dir.len() - 1)].clone() } else { dir.clone() }
+    let seq = if a.export_seq < 9999u32 { a.export_seq + 1u32 } else { 10000u32 }
+    let name = "review_${frame}_${va_pad3(seq)}"
+    while seq <= 9999u32 && va_review_exists(clean, name) {
+        seq += 1u32; name = "review_${frame}_${va_pad3(seq)}"
+    }
+    if seq > 9999u32 {
+        fail err(ErrorKind.Io, "review export sequence exhausted (max 9999) in '$clean'")
+    }
+    a.export_seq = seq
+    let stem = "$clean/$name"
+    let png_path = "$stem.png"; let json_path = "$stem.json"; let txt_path = "$stem.txt"
+    write_text_file(json_path, format_review_json(title, frame, t_ns, o, a, png_path))?
+    write_text_file(txt_path, format_review_prompt(title, frame, o, a, "$name.png"))?
+    ReviewExport { stem, png_path, json_path, txt_path }
+}
+
+priv fn va_push_text(
+    mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, r: ui.Rect, clip: ui.Rect,
+    s: str, size_pt: f32, face: u8, align: u8, rgb: u32, alpha: u8,
+) {
+    let off = bytes.len().to_u32()
+    for i in 0..s.len() { bytes.push(s.byte(i)) }
+    fb.runs.push(ui.engine.text_run(r, clip, off, s.len().to_u32(), size_pt, face, 128u8 | align,
+        ((rgb >> 16) & 255u32).to_u8(), ((rgb >> 8) & 255u32).to_u8(), (rgb & 255u32).to_u8(), alpha))
+}
+
+priv fn va_push_line(
+    mut fb: ui.engine.FrameBuffers, x0: f32, y0: f32, x1: f32, y1: f32,
+    half_w: f32, col: ui.Color, alpha: f32, clip_ix: u32,
+) {
+    let dx = x1 - x0; let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.25 { return }
+    fb.strokes.push(ui.engine.stroke_inst(
+        x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5, x1, y1, half_w, len, 0.0, 1.0, 0.0, 0.0,
+        255u32, ui.engine.STROKE_LINE, ui.CAP_ROUND | ui.canvas.STROKE_OVERLAY, col, alpha, clip_ix,
+    ))
+}
+
+priv fn va_push_pill(mut fb: ui.engine.FrameBuffers, theme: ui.tokens.Theme, r: ui.Rect, clip: ui.Rect) {
+    let bg = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Overlay).rgb, 0.88)
+    let rim = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Selected).rgb, 0.85)
+    fb.quads.push(ui.engine.glass_quad(
+        r, clip, ui.engine.QUAD_GLASS_PILL, ui.engine.QUAD_OVERLAY | ui.engine.QUAD_SQUIRCLE, r.h * 0.5, bg, rim, ui.GlassRim {},
+        1.0,
+    ))
+}
+
+priv fn va_draw_selection(
+    mut fb: ui.engine.FrameBuffers, vp: ui.Rect, media: ui.Rect,
+    cam: Option<PickCamera>, h: PickHit, accent: ui.Color, clip_ix: u32,
+) {
+    if !(media.w > 0.0 && media.h > 0.0) { return }
+    let (hx0, hy0) = vu_media_uv_to_screen(media, h.screen_u, h.screen_v)
+    let hx = hx0; let hy = hy0
+    if cam is .Some(c) {
+        if pick_cam_project(c, h.world_pos, media.w, media.h) is .Some(sp) { hx = media.x + sp.x; hy = media.y + sp.y }
+        let pts: [ScreenPt; 8] = [ScreenPt { x: 0.0, y: 0.0 }; 8]
+        let ok: [bool; 8] = [false; 8]
+        let x0 = media.x + media.w
+        let y0 = media.y + media.h
+        let x1 = media.x
+        let y1 = media.y
+        let vis_n: u64 = 0
+        for ci in 0..8 {
+            let cx = if (ci & 1) == 0 { h.world_min.x } else { h.world_max.x }
+            let cy = if (ci & 2) == 0 { h.world_min.y } else { h.world_max.y }
+            let cz = if (ci & 4) == 0 { h.world_min.z } else { h.world_max.z }
+            if pick_cam_project(c, v3(cx, cy, cz), media.w, media.h) is .Some(sp0) {
+                let sp = ScreenPt { x: media.x + sp0.x, y: media.y + sp0.y }
+                pts[ci] = sp; ok[ci] = true
+                if vis_n == 0 || sp.x < x0 { x0 = sp.x }; if vis_n == 0 || sp.y < y0 { y0 = sp.y }
+                if vis_n == 0 || sp.x > x1 { x1 = sp.x }; if vis_n == 0 || sp.y > y1 { y1 = sp.y }
+                vis_n += 1
+            }
+        }
+        let edges: [u64; 24] = [0,1, 2,3, 4,5, 6,7, 0,2, 1,3, 4,6, 5,7, 0,4, 1,5, 2,6, 3,7]
+        for ei in 0..12 {
+            let a = edges[ei * 2]; let b = edges[ei * 2 + 1]
+            if ok[a] && ok[b] { va_push_line(mut fb, pts[a].x, pts[a].y, pts[b].x, pts[b].y, 0.6, accent, 0.42, clip_ix) }
+        }
+        if vis_n >= 2 && x1 > x0 + 4.0 && y1 > y0 + 4.0 {
+            let k = std.num.min<f32>(12.0, std.num.min<f32>(x1 - x0, y1 - y0) * 0.25)
+            va_push_line(mut fb, x0, y0, x0 + k, y0, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x0, y0, x0, y0 + k, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x1, y0, x1 - k, y0, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x1, y0, x1, y0 + k, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x0, y1, x0 + k, y1, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x0, y1, x0, y1 - k, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x1, y1, x1 - k, y1, 1.2, accent, 0.9, clip_ix)
+            va_push_line(mut fb, x1, y1, x1, y1 - k, 1.2, accent, 0.9, clip_ix)
+        }
+    }
+    fb.quads.push(ui.engine.quad(
+        ui.Rect.new(hx - 7.0, hy - 7.0, 14.0, 14.0), vp, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, 7.0, 1.4, ui.Color.clear(),
+        accent, 0.0, 0.0, 0.0, 0.92,
+    ))
+    va_push_line(mut fb, hx - 12.0, hy, hx - 4.0, hy, 0.9, accent, 0.9, clip_ix)
+    va_push_line(mut fb, hx + 4.0, hy, hx + 12.0, hy, 0.9, accent, 0.9, clip_ix)
+    va_push_line(mut fb, hx, hy - 12.0, hx, hy - 4.0, 0.9, accent, 0.9, clip_ix)
+    va_push_line(mut fb, hx, hy + 4.0, hx, hy + 12.0, 0.9, accent, 0.9, clip_ix)
+}
+
+priv fn va_status_label(has_3d: bool, o: OrbitState, a: AnnotationSet) -> str {
+    if a.toast.len() > 0 { return a.toast.clone() }
+    let s = ""
+    if has_3d && (orbit_is_modified(o) || orbit_is_draft(o)) {
+        s.push("ORBIT ${va_s(o.yaw, 0)}° ${va_s(o.elevation, 0)}° ${va_f(o.distance, 2)}×")
+        if orbit_is_draft(o) { s.push(" · DRAFT") }
+    }
+    if a.draw_mode { if s.len() > 0 { s.push(" · ") }; s.push("DRAW") }
+    if a.pins.len() > 0 || a.strokes.len() > 0 { if s.len() > 0 { s.push(" · ") }; s.push("${a.pins.len()}p/${a.strokes.len()}s") }
+    s
+}
+
+priv fn va_draw_markup(
+    vp: ui.Rect, media: ui.Rect, a: AnnotationSet, clip_ix: u32,
+    mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>,
+) {
+    if !(media.w > 0.0 && media.h > 0.0) { return }
+    let coral = ui.Color.srgb(255u8, 122u8, 69u8, 0.95)
+    for si in 0..a.strokes.len() {
+        let pts = a.strokes[si].points.view_of()
+        if pts.len < 2 { continue }
+        for pi in 1..pts.len {
+            let (x0, y0) = vu_media_uv_to_screen(media, pts[pi - 1].u, pts[pi - 1].v)
+            let (x1, y1) = vu_media_uv_to_screen(media, pts[pi].u, pts[pi].v)
+            va_push_line(mut fb, x0, y0, x1, y1, 1.6, coral, 0.95, clip_ix)
+        }
+    }
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 0.95)
+    for pi in 0..a.pins.len() {
+        let (px, py) = vu_media_uv_to_screen(media, a.pins[pi].u, a.pins[pi].v)
+        fb.quads.push(ui.engine.quad(
+            ui.Rect.new(px - 10.0, py - 10.0, 20.0, 20.0), vp, ui.engine.QUAD_RECT, ui.engine.QUAD_OVERLAY, 10.0, 1.2, coral, white,
+            0.0, 0.0, 0.0, 1.0,
+        ))
+        va_push_text(
+            mut fb, mut bytes, ui.Rect.new(px - 10.0, py - 6.0, 20.0, 14.0), vp, "${a.pins[pi].id}", 10.0, ui.FACE_TABULAR_MONO,
+            1u8, 0xFFFFFFu32, 255u8,
+        )
+    }
+}
+
+/// Selection wireframe (when `show_selection`), freehand strokes and pins mapped into `media_a`
+/// (and `media_b` for side-by-side compare) inside stage-local `(0, 0, vw, vh)`. Bloodshot draws
+/// only this; its status, Inspect card and note prompt live in `viewer_hud.blood`.
+priv fn draw_viewer_markup(
+    vw: f32, vh: f32, media_a: ui.Rect, media_b: ui.Rect, show_selection: bool,
+    cam: Option<PickCamera>, a: AnnotationSet, mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>,
+) -> u32 {
+    let vp = ui.Rect.new(0.0, 0.0, vw, vh)
+    let clip_ix = if fb.clips.len() < ui.engine.MAX_CLIPS { fb.clips.push(ui.engine.clip_rect(vp)); (fb.clips.len() - 1).to_u32() } else {
+        ui.engine.NO_CLIP
+    }
+    if show_selection && a.selected is .Some(h) {
+        va_draw_selection(mut fb, vp, media_a, cam, h, ui.Color.srgb(90u8, 200u8, 250u8, 1.0), clip_ix)
+    }
+    va_draw_markup(vp, media_a, a, clip_ix, mut fb, mut bytes)
+    va_draw_markup(vp, media_b, a, clip_ix, mut fb, mut bytes)
+    clip_ix
+}
+
+/// Append selection wireframe/badge, freehand strokes, pins, and optional status/note pills.
+/// `media_a` (and optional `media_b` for side-by-side compare) map normalized `[0, 1]` markup
+/// inside stage-local `(0, 0, vw, vh)` while status/badge/note pills remain anchored to the stage.
+priv fn draw_viewer_overlay(
+    theme: ui.tokens.Theme, vw: f32, vh: f32, media_a: ui.Rect, media_b: ui.Rect,
+    has_3d: bool, cam: Option<PickCamera>, o: OrbitState, a: AnnotationSet,
+    mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>,
+) {
+    let vp = ui.Rect.new(0.0, 0.0, vw, vh)
+    let txt_rgb = theme.ink(ui.tokens.Ink.Text).rgb
+    let _ = draw_viewer_markup(vw, vh, media_a, media_b, has_3d, cam, a, mut fb, mut bytes)
+    if has_3d && a.selected is .Some(h) {
+        let badge = "part #${h.draw_index} (mesh ${h.mesh_id}) · rough ${va_f(h.roughness, 2)} · metal ${va_f(h.metallic, 2)}"
+        if h.transmission > 0.01 { badge.push(" · trans ${va_f(h.transmission, 2)} · ior ${va_f(h.ior, 2)}") }
+        let bw = std.num.min<f32>(vw - 24.0, badge.len().to_f32() * 6.6 + 24.0)
+        let br = ui.Rect.new(12.0, vh - 34.0, bw, 24.0)
+        va_push_pill(mut fb, theme, br, vp)
+        va_push_text(
+            mut fb, mut bytes, ui.Rect.new(br.x + 12.0, br.y + 5.0, bw - 20.0, 14.0), br, badge, 10.5, ui.FACE_TABULAR_MONO, 0u8,
+            txt_rgb, 255u8,
+        )
+    }
+    let status = va_status_label(has_3d, o, a)
+    if status.len() > 0 {
+        let sw = std.num.min<f32>(vw - 24.0, status.len().to_f32() * 6.8 + 24.0)
+        let sr = ui.Rect.new(12.0, 12.0, sw, 24.0)
+        va_push_pill(mut fb, theme, sr, vp)
+        let s_rgb = if a.toast.len() > 0 { theme.ink(ui.tokens.Ink.Ok).rgb } else if a.draw_mode { 0xFF7A45u32 } else { txt_rgb }
+        va_push_text(
+            mut fb, mut bytes, ui.Rect.new(sr.x + 12.0, sr.y + 5.0, sw - 20.0, 14.0), sr, status, 10.5, ui.FACE_TABULAR_MONO, 0u8,
+            s_rgb, 255u8,
+        )
+    }
+    if a.typing_note {
+        let prompt = "Note: ${a.note_draft}_  (Enter save · Esc cancel)"
+        let nw = std.num.min<f32>(vw - 40.0, std.num.max<f32>(260.0, prompt.len().to_f32() * 6.8 + 28.0))
+        let nr = ui.Rect.new((vw - nw) * 0.5, 12.0, nw, 28.0)
+        va_push_pill(mut fb, theme, nr, vp)
+        va_push_text(
+            mut fb, mut bytes, ui.Rect.new(nr.x + 14.0, nr.y + 7.0, nw - 28.0, 15.0), nr, prompt, 11.0, ui.FACE_TABULAR_MONO, 0u8,
+            txt_rgb, 255u8,
+        )
+    }
+}
+
+test "bloodshot.viewer_annotate: pins, strokes, UTF-8 note typing, undo and clear" {
+    let a = ann_new()
+    ann_add_pin(mut a, 0.25, 0.5)
+    ann_begin_stroke(mut a, 0.1, 0.1)
+    ann_extend_stroke(mut a, 0.1001, 0.1001)
+    ann_extend_stroke(mut a, 0.3, 0.4)
+    ann_finish_stroke(mut a)
+    assert a.pins.len() == 1 && a.pins[0].id == 1u32
+    assert a.strokes.len() == 1 && a.strokes[0].points.len() == 2
+    ann_start_note(mut a)
+    assert ann_push_scalar(mut a, 72u32) && ann_push_scalar(mut a, 0x00E9u32) && ann_push_scalar(mut a, 33u32)
+    assert ann_pop_char(mut a) && ann_pop_char(mut a) && ann_push_scalar(mut a, 105u32)
+    ann_commit_note(mut a)
+    assert !a.typing_note && a.note == "Hi" && a.pins[0].label == "Hi"
+    assert ann_undo(mut a) && a.strokes.len() == 0
+    assert ann_undo(mut a) && a.pins.len() == 0
+    assert ann_undo(mut a) && a.note == "" && !ann_undo(mut a)
+    ann_add_pin(mut a, 0.5, 0.5); ann_clear(mut a)
+    assert a.pins.len() == 0 && a.next_pin_id == 1u32
+}
+
+test "bloodshot.viewer_annotate: JSON, agent prompt, and hermetic export files" {
+    let o = orbit_new()
+    let _ = orbit_drag(mut o, -85.0, 30.0, 10u64, false); let _ = orbit_zoom_step(mut o, true, 20u64)
+    let a = ann_new()
+    a.selected = .Some(PickHit {
+        draw_index: 14, mesh_id: 7u32, world_pos: v3(0.12, 1.40, -0.05), distance: 3.5,
+        albedo: v3(0.8, 0.6, 0.2), roughness: 0.32, metallic: 0.85, transmission: 0.0, ior: 1.5,
+        world_min: v3(0.0, 1.0, -0.2), world_max: v3(0.3, 1.8, 0.1), screen_u: 0.5, screen_v: 0.4,
+    })
+    ann_add_pin(mut a, 0.5, 0.4)
+    ann_start_note(mut a)
+    a.note_draft = "make \"brass\" warmer"
+    ann_commit_note(mut a)
+    let prompt = format_review_prompt("Tin Lighthouse", 0, o, a, "review_0_001.png")
+    assert prompt.contains("In Tin Lighthouse (f0, yaw +34°, elev +12°, dist 0.85×)")
+    assert prompt.contains("part #14 (mesh 7, world [0.12, 1.40, -0.05]): make \"brass\" warmer")
+    let js = format_review_json("Tin \"L\"", 0, 0u64, o, a, "target/annotations/review_0_001.png")
+    assert js.contains("\"title\":\"Tin \\\"L\\\"\"") && js.contains("\"draw_index\":14")
+    provide { std.sys.SystemFs } {
+        let r1 = export_review_files("target/viewer_annotate_test", "Tin", 0, 0u64, o, mut a)?
+        let r2 = export_review_files("target/viewer_annotate_test", "Tin", 0, 0u64, o, mut a)?
+        defer {
+            std.sys.Fs.remove(r1.json_path) ?? (); std.sys.Fs.remove(r1.txt_path) ?? ()
+            std.sys.Fs.remove(r2.json_path) ?? (); std.sys.Fs.remove(r2.txt_path) ?? ()
+        }
+        assert r1.json_path != r2.json_path
+        assert (std.sys.Fs.read_text(r1.txt_path) ?? "").contains("part #14")
+        assert (std.sys.Fs.read_text(r1.json_path) ?? "").contains("\"roughness\":0.3200")
+
+        let .Some(cap_dir) = open_test_dir("viewer_annotate_cap") else { assert false; return }
+        defer { let _ = try { std.sys.Fs.remove_tree(cap_dir)?; true } catch { std.sys.IoError { .. } => false } }
+        write_text_file("$cap_dir/review_0_9999.json", "keep")?
+        write_text_file("$cap_dir/review_3_9999.png", "keep")?
+        let ac = ann_new(); ac.export_seq = 9998u32
+        assert (try {
+            let _ = export_review_files(cap_dir, "Tin", 0, 0u64, o, mut ac)?
+            false
+        } catch { Error { kind, .. } => kind == ErrorKind.Io })
+        assert (try {
+            let _ = export_review_files(cap_dir, "Tin", 3, 0u64, o, mut ac)?
+            false
+        } catch { Error { kind, .. } => kind == ErrorKind.Io })
+        assert ac.export_seq == 9998u32 && (std.sys.Fs.read_text("$cap_dir/review_0_9999.json") ?? "") == "keep"
+        assert (export_review_files(cap_dir, "Tin", 1, 0u64, o, mut ac)?).stem == "$cap_dir/review_1_9999" && ac.export_seq == 9999u32
+        assert (try {
+            let _ = export_review_files(cap_dir, "Tin", 2, 0u64, o, mut ac)?
+            false
+        } catch { Error { kind, .. } => kind == ErrorKind.Io })
+    }
+}
+
+test "bloodshot.viewer_annotate: overlay maps selection, strokes, and pins to media rect while keeping pills stage-anchored" {
+    let a = ann_new()
+    ann_add_pin(mut a, 0.25, 0.75)
+    ann_begin_stroke(mut a, 0.1, 0.2); ann_extend_stroke(mut a, 0.9, 0.8); ann_finish_stroke(mut a)
+    a.selected = .Some(PickHit {
+        draw_index: 3, mesh_id: 1u32, world_pos: v3(0.0, 0.0, 0.0), distance: 2.0,
+        albedo: v3(1.0, 1.0, 1.0), roughness: 0.5, metallic: 0.0, transmission: 0.0, ior: 1.5,
+        world_min: v3(-1.0, -1.0, -1.0), world_max: v3(1.0, 1.0, 1.0), screen_u: 0.5, screen_v: 0.25,
+    })
+    let ma = ui.Rect.new(120.0, 60.0, 400.0, 200.0)
+    let fb = ui.engine.FrameBuffers.new(); let bytes: Vec<u8> = []
+    draw_viewer_overlay(ui.tokens.Theme.Dark, 640.0, 400.0, ma, ui.Rect.zero(), true, .None, orbit_new(), a, mut fb, mut bytes)
+    // Quads: [0] crosshair ring, [1] pin circle, [2] selection badge, [3] status pill.
+    let cr = std.simd.f32x4.to_array(fb.quads[0].rect)
+    assert std.f32.abs((cr[0] + 7.0) - (120.0 + 0.5 * 400.0)) < 1.0e-3
+    assert std.f32.abs((cr[1] + 7.0) - (60.0 + 0.25 * 200.0)) < 1.0e-3
+    let pr = std.simd.f32x4.to_array(fb.quads[1].rect)
+    assert std.f32.abs((pr[0] + 10.0) - (120.0 + 0.25 * 400.0)) < 1.0e-3
+    assert std.f32.abs((pr[1] + 10.0) - (60.0 + 0.75 * 200.0)) < 1.0e-3
+    let br = std.simd.f32x4.to_array(fb.quads[2].rect)
+    let sr = std.simd.f32x4.to_array(fb.quads[3].rect)
+    assert std.f32.abs(br[0] - 12.0) < 1.0e-3 && std.f32.abs(br[1] - (400.0 - 34.0)) < 1.0e-3
+    assert std.f32.abs(sr[0] - 12.0) < 1.0e-3 && std.f32.abs(sr[1] - 12.0) < 1.0e-3
+    // Stroke segment (after 4 crosshair lines) spans (0.1, 0.2) -> (0.9, 0.8) in ma.
+    let sc = std.simd.f32x4.to_array(fb.strokes[4].ctrl)
+    let se = std.simd.f32x4.to_array(fb.strokes[4].end_w)
+    assert std.f32.abs(sc[0] - (120.0 + 0.1 * 400.0)) < 1.0e-3 && std.f32.abs(sc[1] - (60.0 + 0.2 * 200.0)) < 1.0e-3
+    assert std.f32.abs(se[0] - (120.0 + 0.9 * 400.0)) < 1.0e-3 && std.f32.abs(se[1] - (60.0 + 0.8 * 200.0)) < 1.0e-3
+    // Bloodshot's markup-only pass hides the selection until Inspect is on: just the pin and stroke.
+    let fb2 = ui.engine.FrameBuffers.new()
+    let _ = draw_viewer_markup(640.0, 400.0, ma, ui.Rect.zero(), false, .None, a, mut fb2, mut bytes)
+    assert fb2.quads.len() == 1 && fb2.strokes.len() == 1
+}

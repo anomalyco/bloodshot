@@ -1,0 +1,608 @@
+/// Resolve named controls once at process startup. Each binding validates every occurrence
+/// in argv order. Ordinary values replace; signed time edits offset the preceding value.
+/// Check relationships on the final values, then `finish` before loading assets.
+namespace bloodshot
+
+/// The first part of a production a value can change. Unannotated
+/// parameters conservatively affect everything. These are edit hints,
+/// not permission to reuse an exposure across a revision.
+@derive(Copy)
+pub enum ParamDomain { All, Geo, Sim, Look, Camera, Edit, Audio }
+
+priv fn param_domain(d:ParamDomain) -> str {
+    match d {
+        .All => "all", .Geo => "geometry", .Sim => "simulation"
+        .Look => "look", .Camera => "camera", .Edit => "edit", .Audio => "audio"
+    }
+}
+
+pub struct ChoiceParam {
+    pub name: str
+    pub initial: str
+    pub choices: Vec<str>
+    pub domain: ParamDomain = .All
+    pub help: str = ""
+}
+
+/// Inclusive bounds on an authored cue. `duration_ms` spans its action, not the wait until
+/// the next beat. Omit it for a marker with no known duration.
+pub struct TimeParam {
+    pub name: str
+    pub domain: ParamDomain = .All
+    pub default_ms: u64
+    pub min_ms: u64
+    pub max_ms: u64
+    pub duration_ms: Option<u64> = .None
+    pub help: str = ""
+}
+
+/// Scalar assignments accept bare numbers or the declared suffix. Signs are part of the
+/// number so negative positions, angles and offsets remain directly addressable.
+pub struct FloatParam {
+    pub name: str
+    pub domain: ParamDomain = .All
+    pub initial: f64
+    pub min: f64
+    pub max: f64
+    pub unit: str = ""
+    pub help: str = ""
+}
+
+pub struct IntParam {
+    pub name: str
+    pub domain: ParamDomain = .All
+    pub initial: i64
+    pub min: i64
+    pub max: i64
+    pub unit: str = ""
+    pub help: str = ""
+}
+
+pub struct BoolParam { pub name: str, pub initial: bool, pub domain: ParamDomain = .All, pub help: str = "" }
+pub struct ColorParam { pub name: str, pub initial: ui.Color, pub domain: ParamDomain = .All, pub help: str = "" }
+
+/// Bound UTF-8 storage without splitting or trimming a label. An empty string is an
+/// explicit replacement unless the author requires a minimum length.
+pub struct TextParam {
+    pub name: str
+    pub domain: ParamDomain = .All
+    pub initial: str
+    pub min_bytes: u64 = 0
+    pub max_bytes: u64
+    pub help: str = ""
+}
+
+/// The heterogeneous fields contain JSON literals produced by `std.json.encode`, never
+/// unquoted CLI input. Keep numbers and booleans typed on the wire.
+@derive(std.Json)
+priv struct BoundParam {
+    name: str
+    domain: str
+    @std.Json(omit_empty: true) choices: Vec<str> = []
+    @std.Json(rename: "type") kind: str
+    unit: str = ""
+    @std.Json(raw: true, rename: "default") initial: str
+    @std.Json(raw: true) value: str
+    @std.Json(raw: true) min: str = "null"
+    @std.Json(raw: true) max: str = "null"
+    @std.Json(omit_empty: true) duration_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) format: str = ""
+    help: str
+}
+
+@derive(std.Json)
+priv struct TakeClock {
+    size: Vec<u64>
+    frames: u64
+    fps: u64
+}
+
+pub struct FilmParams {
+    // Present only while binding a live take. A coverage hint, never
+    // part of the authored controls or the serialized take revision.
+    pub take_frame: Option<u64> = .None
+    priv opts: FilmCli
+    priv bound: Vec<BoundParam> = []
+    priv take_clock: Option<TakeClock> = .None
+    priv cli_overrides_applied: bool = false
+}
+
+pub fn FilmParams.parse(args: Vec<str>) -> FilmParams fails { cli.Usage } {
+    FilmParams { opts: cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", args)? }
+}
+
+priv fn FilmParams.has(p: FilmParams, name: str) -> bool {
+    for b in p.bound {
+        if b.name == name { return true }
+    }
+    false
+}
+
+/// Prefix matching consumes exactly one '='; everything after it, including other '='
+/// characters, belongs to the value. Never collapse assignments into a last-wins map.
+priv fn FilmParams.edits(p: FilmParams, name: str) -> Vec<str> fails { Error } {
+    if name.len == 0 || name.contains("=") || p.has(name) {
+        fail err(ErrorKind.Cli, "invalid or duplicate film parameter ${std.json.encode(name)}")
+    }
+    let prefix = "$name="
+    let values: Vec<str> = []
+    for raw in p.opts.sets {
+        if raw.starts_with(prefix) { values.push(raw[prefix.len..raw.len].clone()) }
+    }
+    values
+}
+
+priv fn film_param_edits(p: FilmParams, name: str) -> Vec<str> fails { Error } { p.edits(name)? }
+
+priv fn bad_set(name: str, value: str, expected: str) -> Error {
+    err(ErrorKind.Cli, "invalid --set $name=${std.json.encode(value)}: expected $expected")
+}
+
+priv fn bad_time_set(value: str, name: str) -> Error {
+    bad_set(name, value, "whole milliseconds, e.g. $name=1500ms, $name=+500ms or $name=-500ms")
+}
+
+/// Unsigned input replaces the value; a sign offsets the preceding value. Check available
+/// headroom before doing arithmetic, even for an offset as large as u64.MAX.
+priv fn edit_time_ms(spec: TimeParam, current: u64, value: str) -> u64 fails { Error } {
+    let add = value.starts_with("+")
+    let sub = value.starts_with("-")
+    let first: u64 = if add || sub { 1 } else { 0 }
+    if value.len <= first + 2 || !value.ends_with("ms") || value.byte(first) == '+' {
+        fail bad_time_set(value, spec.name)
+    }
+    let n = try { cli.read_u64(value[first..(value.len - 2)].clone())? } catch {
+        cli.ValueError { .. } => fail bad_time_set(value, spec.name)
+    }
+    let lo = if add || sub { 0 } else { spec.min_ms }
+    let hi = if add { spec.max_ms - current } else if sub { current - spec.min_ms } else { spec.max_ms }
+    if n < lo || n > hi {
+        fail err(
+            ErrorKind.Cli,
+            "--set ${spec.name}=${std.json.encode(value)} out of range: ${spec.name} must be ${spec.min_ms}..${spec.max_ms}ms (currently ${current}ms)"
+        )
+    }
+    if add { current + n } else if sub { current - n } else { n }
+}
+
+/// Bind --around to the edited action now, but wait for the effective output FPS to pad it.
+pub enum CueTarget {
+    Named { value: str }
+    Action { value: Span }
+}
+
+impl cli.Value for CueTarget {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        .Named(if texts.is_empty() { "" } else { texts[texts.len() - 1].clone() })
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Both output paths consume the same half-open frame bounds. Never move an explicit edge.
+pub fn FilmCli.resolve_around(mut options: FilmCli, fps: Fps, duration_ns: u64) fails { Error } {
+    if options.around is .Some(target) && target is .Action(span) {
+        let pad: u64 = 0
+        if options.pad is .Some(raw) {
+            let s = raw.trim()
+            if s.len == 0 || s.starts_with("-") {
+                fail err(ErrorKind.Cli, "--pad expects a non-negative duration (250ms, 0.25s or f12)")
+            }
+            pad = try { parse_time_ns(s, fps)? } catch {
+                Error { detail, .. } => fail err(ErrorKind.Cli, "invalid --pad: $detail")
+            }
+        }
+        let start = match options.from_at {
+            Option.Some(raw) => parse_time_ns(raw, fps)?
+            Option.None => span.early(pad)
+        }
+        let end = match options.to_at {
+            Option.Some(raw) => parse_time_ns(raw, fps)?
+            Option.None => {
+                if pad > std.u64.MAX - span.end_ns { fail err(ErrorKind.Cli, "--pad overflows the cue end") }
+                span.after(pad)
+            }
+        }
+        // Equal sub-frame timestamps would otherwise round out to one whole frame.
+        let until = std.num.min<u64>(duration_ns, end)
+        if start >= until { fail err(ErrorKind.Cli, "empty frame range for --around") }
+        options.from_at = .Some("f${ns_to_frame(start, fps)}")
+        options.to_at = .Some("f${total_frames_for(until, fps)}")
+    }
+}
+
+/// Declare and resolve a cue in one call, so the film binds it by name, never by array position.
+pub fn FilmParams.time_ms(mut p: FilmParams, move spec: TimeParam) -> u64 fails { Error } {
+    let edits = p.edits(spec.name)?
+    if spec.min_ms > spec.default_ms || spec.default_ms > spec.max_ms || spec.max_ms > std.u64.MAX / NS_PER_MS {
+        fail err(ErrorKind.Cli, "${spec.name}: expected min <= default <= max in milliseconds representable as nanoseconds")
+    }
+    if spec.duration_ms is .Some(d) && (d == 0 || d > std.u64.MAX / NS_PER_MS - spec.max_ms) {
+        fail err(ErrorKind.Cli, "${spec.name}: expected a positive duration_ms with an end representable as nanoseconds")
+    }
+    let current = spec.default_ms
+    for value in edits { current = edit_time_ms(spec, current, value)? }
+    // Consume the selector only after all relative edits have resolved, before frame quantization.
+    if p.opts.around is .Some(target) && target is .Named(cue) && cue == spec.name {
+        if p.opts.render.is_none() && p.opts.strip.is_none() {
+            fail err(ErrorKind.Cli, "--around requires --render or --strip")
+        }
+        if !p.opts.beat.is_none() {
+            fail err(ErrorKind.Cli, "choose either --around or --beat")
+        }
+        if spec.duration_ms is .Some(duration) {
+            p.opts.around = .Some(CueTarget.Action(Span.new(ms(current), ms(current + duration))))
+        }
+    }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "time", unit: "ms", help: spec.help, duration_ms: spec.duration_ms
+        initial: std.json.encode(spec.default_ms), value: std.json.encode(current)
+        min: std.json.encode(spec.min_ms), max: std.json.encode(spec.max_ms)
+    })
+    current
+}
+
+priv fn scalar_part(value: str, unit: str) -> str {
+    if unit.len > 0 && value.ends_with(unit) { value[0..(value.len - unit.len)].clone() } else { value.clone() }
+}
+
+pub fn FilmParams.float(mut p: FilmParams, move spec: FloatParam) -> f64 fails { Error } {
+    let edits = p.edits(spec.name)?
+    if !std.f64.is_finite(spec.min) || !std.f64.is_finite(spec.max) || !std.f64.is_finite(spec.initial)
+        || spec.initial < spec.min || spec.initial > spec.max {
+        fail err(ErrorKind.Cli, "${spec.name}: expected finite min <= default <= max")
+    }
+    let current = spec.initial
+    for value in edits {
+        let expected = "a finite number in ${spec.min}..${spec.max}${spec.unit}"
+        let n = try { std.num.parse_f64(scalar_part(value, spec.unit))? } catch {
+            std.Malformed { .. } => fail bad_set(spec.name, value, expected)
+        }
+        if !std.f64.is_finite(n) || n < spec.min || n > spec.max { fail bad_set(spec.name, value, expected) }
+        current = n
+    }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "float", unit: spec.unit, help: spec.help
+        initial: std.json.encode(spec.initial), value: std.json.encode(current)
+        min: std.json.encode(spec.min), max: std.json.encode(spec.max)
+    })
+    current
+}
+
+pub fn FilmParams.integer(mut p: FilmParams, move spec: IntParam) -> i64 fails { Error } {
+    let edits = p.edits(spec.name)?
+    if spec.initial < spec.min || spec.initial > spec.max {
+        fail err(ErrorKind.Cli, "${spec.name}: expected integer min <= default <= max")
+    }
+    let current = spec.initial
+    for value in edits {
+        let expected = "an integer in ${spec.min}..${spec.max}${spec.unit}"
+        let n = try { std.num.parse_i64(scalar_part(value, spec.unit))? } catch {
+            std.Malformed { .. } => fail bad_set(spec.name, value, expected)
+            std.Overflow => fail bad_set(spec.name, value, expected)
+        }
+        if n < spec.min || n > spec.max { fail bad_set(spec.name, value, expected) }
+        current = n
+    }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "integer", unit: spec.unit, help: spec.help
+        initial: std.json.encode(spec.initial), value: std.json.encode(current)
+        min: std.json.encode(spec.min), max: std.json.encode(spec.max)
+    })
+    current
+}
+
+pub fn FilmParams.boolean(mut p: FilmParams, move spec: BoolParam) -> bool fails { Error } {
+    let edits = p.edits(spec.name)?
+    let current = spec.initial
+    for value in edits {
+        if value == "true" { current = true }
+        else if value == "false" { current = false }
+        else { fail bad_set(spec.name, value, "true or false") }
+    }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "bool", help: spec.help, format: "true or false"
+        initial: std.json.encode(spec.initial), value: std.json.encode(current)
+    })
+    current
+}
+
+priv const PARAM_COLOR_FORMAT: str = "#RRGGBB or #RRGGBBAA"
+
+priv fn param_color_hex(c: ui.Color) -> str {
+    let rgba = color_bytes(c)
+    let hex = if rgba[3] == 255u8 { std.enc.hex_str(rgba[0..3]) } else { std.enc.hex_str(rgba) }
+    "#$hex"
+}
+
+priv fn parse_param_color(name: str, value: str) -> ui.Color fails { Error } {
+    if !value.starts_with("#") || (value.len != 7 && value.len != 9) {
+        fail bad_set(name, value, PARAM_COLOR_FORMAT)
+    }
+    let rgba: [u8; 4] = [0, 0, 0, 255]
+    let _ = try { std.enc.hex_decode(value[1..value.len], mut rgba)? } catch {
+        std.Malformed { .. } => fail bad_set(name, value, PARAM_COLOR_FORMAT)
+    }
+    ui.Color.srgb(rgba[0], rgba[1], rgba[2], rgba[3].to_f32() / 255.0)
+}
+
+/// sRGB hex on the CLI, straight-alpha linear `ui.Color` in the film.
+pub fn FilmParams.color(mut p: FilmParams, move spec: ColorParam) -> ui.Color fails { Error } {
+    let edits = p.edits(spec.name)?
+    let c = spec.initial
+    for channel in [c.r, c.g, c.b, c.a] {
+        if !(channel >= 0.0 && channel <= 1.0) {
+            fail err(ErrorKind.Cli, "${spec.name}: expected finite default color channels in 0..1")
+        }
+    }
+    let current = c
+    for value in edits { current = parse_param_color(spec.name, value)? }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "color", unit: "sRGB", help: spec.help, format: PARAM_COLOR_FORMAT
+        initial: std.json.encode(param_color_hex(c)), value: std.json.encode(param_color_hex(current))
+    })
+    current
+}
+
+pub fn FilmParams.text(mut p: FilmParams, move spec: TextParam) -> str fails { Error } {
+    let edits = p.edits(spec.name)?
+    if spec.initial.len < spec.min_bytes || spec.initial.len > spec.max_bytes {
+        fail err(ErrorKind.Cli, "${spec.name}: expected min_bytes <= default UTF-8 length <= max_bytes")
+    }
+    for value in edits {
+        if value.len < spec.min_bytes || value.len > spec.max_bytes {
+            fail err(ErrorKind.Cli, "--set ${spec.name}: got ${value.len} bytes; expected ${spec.min_bytes}..${spec.max_bytes} UTF-8 bytes")
+        }
+    }
+    let current = if edits.len() == 0 { spec.initial.clone() } else { edits[edits.len() - 1].clone() }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "text", unit: "bytes", help: spec.help
+        initial: std.json.encode(spec.initial), value: std.json.encode(current)
+        min: std.json.encode(spec.min_bytes), max: std.json.encode(spec.max_bytes)
+    })
+    current
+}
+
+/// A variant names an authored option. Reject misspellings even when
+/// a later assignment in the same edit would hide the mistake.
+pub fn FilmParams.choice(mut p: FilmParams, move spec: ChoiceParam) -> str fails { Error } {
+    let edits = p.edits(spec.name)?
+    for i in 0..spec.choices.len() {
+        if spec.choices[i].len == 0 { fail err(ErrorKind.Cli, "${spec.name}: empty choice") }
+        for j in 0..i {
+            if spec.choices[i] == spec.choices[j] { fail err(ErrorKind.Cli, "${spec.name}: duplicate choice") }
+        }
+    }
+    let current = spec.initial.clone()
+    for i in 0..(edits.len()+1) {
+        if i > 0 { current = edits[i-1].clone() }
+        let known = for name in spec.choices { if current == name { break true } } else { false }
+        if !known { fail bad_set(spec.name, current, "one of ${std.json.encode(spec.choices)}") }
+    }
+    p.bound.push(BoundParam {
+        name: spec.name, domain: param_domain(spec.domain), kind: "choice", help: spec.help
+        initial: std.json.encode(spec.initial), value: std.json.encode(current), choices: move spec.choices
+    })
+    current
+}
+
+priv fn FilmParams.check_names(p: FilmParams) fails { Error } {
+    if p.opts.params_json.is_some() && !p.cli_overrides_applied {
+        fail err(ErrorKind.Cli, "--params-json requires calling FilmParams.apply_cli_overrides() before binding parameters")
+    }
+    if p.opts.around is .Some(target) && target is .Named(cue) {
+        fail err(ErrorKind.Cli, "no timed action named ${std.json.encode(cue)}; use --params --json to find controls with duration_ms")
+    }
+    for raw in p.opts.sets {
+        let eq = raw.find("=") ?? raw.len
+        if eq == 0 || eq == raw.len {
+            fail err(ErrorKind.Cli, "invalid --set ${std.json.encode(raw)}: expected NAME=VALUE (see --params)")
+        }
+        let name = raw[0..eq]
+        if !p.has(name) {
+            fail err(ErrorKind.Cli, "unknown --set parameter ${std.json.encode(name)}; use --params to list available names")
+        }
+    }
+}
+
+/// Declare the clock available through --take-source without building the scene.
+/// The application registers eligible producers; a project never names an executable.
+pub fn FilmParams.take_source(mut p: FilmParams, duration_ns: u64, spec: CanvasSpec) {
+    p.take_clock = .Some(TakeClock {
+        size: [spec.width_px.to_u64(), spec.height_px.to_u64()]
+        frames: total_frames_for(duration_ns, spec.fps), fps: spec.fps.to_u64()
+    })
+}
+
+pub fn FilmParams.take_frames(p: FilmParams) -> u64 fails { Error } {
+    if p.take_clock is .Some(clock) { return clock.frames }
+    fail err(ErrorKind.Cli, "the film did not declare a take clock")
+}
+
+priv fn FilmParams.describe(p: FilmParams) -> str {
+    if p.opts.json {
+        let clock = if p.take_clock is .Some(c) { ",\"source\":${std.json.encode(c)}" } else { "" }
+        return "{\"params\":${std.json.encode(p.bound)}$clock}"
+    }
+    if p.bound.len() == 0 { return "No editable parameters." }
+    let text = ""
+    for b in p.bound {
+        if text.len > 0 { text.push("\n") }
+        let suffix = if b.kind == "color" || b.kind == "text" { "" } else { b.unit.clone() }
+        text.push("${b.name}=${b.value}$suffix  (${b.kind}; default ${b.initial}$suffix")
+        if b.min != "null" { text.push("; ${b.min}..${b.max}${b.unit}") }
+        if b.choices.len() > 0 { text.push("; choices ${std.json.encode(b.choices)}") }
+        if b.format.len > 0 { text.push("; ${b.format}") }
+        if b.duration_ms is .Some(d) { text.push("; duration ${d}ms") }
+        text.push(")")
+        if b.help.len > 0 { text.push("  ${b.help}") }
+    }
+    text
+}
+
+/// The resident source returns the same typed values as --params --json.
+pub fn FilmParams.resolved_json(p: FilmParams) -> str fails { Error } {
+    p.check_names()?
+    std.json.encode(p.bound)
+}
+
+/// Reject unbound edits on every path. Discovery exits here, before building a scene;
+/// otherwise pass the already parsed flags to `run_scene_cli`.
+pub fn FilmParams.finish(move p: FilmParams) -> Option<FilmCli> needs { std.sys.Stdio } fails { Error } {
+    p.check_names()?
+    if p.opts.params {
+        let line = "${p.describe()}\n"
+        let _ = try { std.sys.Stdio.write_out_or_broken_pipe(line)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "could not write --params to stdout")
+        }
+        return .None
+    }
+    .Some(p.opts)
+}
+
+test "bloodshot.params: repeated assignments compose in order and a fresh invocation restores defaults" {
+    let spec = TimeParam { name: "CUT", default_ms: 2000, min_ms: 1000, max_ms: 3000 }
+    let p = FilmParams.parse(["--set", "CUT=1500ms", "--params", "--set", "CUT=+750ms", "--json", "--set", "CUT=-100ms"])?
+    assert p.time_ms(spec.clone())? == 2150
+    p.check_names()?
+    let q = FilmParams.parse([])?
+    assert q.time_ms(spec)? == 2000
+}
+
+test "bloodshot.params: malformed, overflowing, unknown and out-of-bounds edits are CLI failures" {
+    for edit in [
+        "CUT", "=1ms", "TUC=1ms", "CUT=", "CUT=ms", "CUT=+ms", "CUT=++1ms", "CUT=-+1ms", "CUT=1.5ms",
+        "CUT=NaNms", "CUT=1", "CUT=1s", "CUT=18446744073709551616ms", "CUT=+18446744073709551615ms",
+        "CUT=-2001ms", "CUT=3001ms"
+    ] {
+        let p = FilmParams.parse(["--set", edit.clone()])?
+        let refused = try {
+            let _ = p.time_ms(TimeParam { name: "CUT", default_ms: 2000, min_ms: 0, max_ms: 3000 })?
+            p.check_names()?
+            false
+        } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+        assert refused
+    }
+}
+
+test "bloodshot.params: repeated typed edits preserve signed numbers, alpha and escaped text in discovery" {
+    let label = "a=b \"line\"\n\\彩"
+    let p = FilmParams.parse([
+        "--params", "--json", "--set", "X=9px", "--set", "K=1", "--set", "ON=true", "--set", "LABEL=old",
+        "--set", "INK=#abcDEF", "--set", "X=-3", "--set", "INK=#0055FF80", "--set", "K=-0.25x",
+        "--set", "LABEL=$label", "--set", "ON=false"
+    ])?
+    assert p.float(FloatParam { name: "K", initial: 0.0, min: -1.0, max: 1.0, unit: "x" })? == -0.25
+    assert p.integer(IntParam { name: "X", initial: 0, min: -10, max: 10, unit: "px" })? == -3
+    assert !p.boolean(BoolParam { name: "ON", initial: true })?
+    let ink = p.color(ColorParam { name: "INK", initial: ui.Color.clear() })?
+    assert ink == ui.Color.srgb(0, 85, 255, 128.0 / 255.0)
+    assert p.text(TextParam { name: "LABEL", initial: "…", max_bytes: 32, help: "a \"quote\"" })? == label
+    p.check_names()?
+    let list = std.json.decode<std.json.Value>(p.describe())?.get("params")?
+    assert list.at(0)?.get("value")? == std.json.decode<std.json.Value>("-0.25")?
+    assert list.at(1)?.get("value")? == std.json.decode<std.json.Value>("-3")?
+    assert list.at(2)?.get("value")? == std.json.Value.Bool { value: false }
+    assert list.at(3)?.get("value")? == std.json.Value.Str { value: "#0055ff80" }
+    assert list.at(4)?.get("value")? == std.json.Value.Str { value: label }
+    assert list.at(4)?.get("help")? == std.json.Value.Str { value: "a \"quote\"" }
+}
+
+test "bloodshot.params: a later replacement cannot mask a bad edit" {
+    for edit in ["K=NaN", "K=1e999", "K=2", "X=2.5", "X=9223372036854775808", "X=11px", "ON=yes", "INK=#zzffff", "INK=#abcd", "LABEL=彩"] {
+        let p = FilmParams.parse([
+            "--set", edit.clone(), "--set", "K=1", "--set", "X=4px", "--set", "ON=false", "--set",
+            "INK=#112233", "--set", "LABEL="
+        ])?
+        let refused = try {
+            let _ = p.float(FloatParam { name: "K", initial: 0.0, min: 0.0, max: 1.0 })?
+            let _ = p.integer(IntParam { name: "X", initial: 0, min: 0, max: 10, unit: "px" })?
+            let _ = p.boolean(BoolParam { name: "ON", initial: true })?
+            let _ = p.color(ColorParam { name: "INK", initial: ui.Color.clear() })?
+            let _ = p.text(TextParam { name: "LABEL", initial: "OK", max_bytes: 2 })?
+            false
+        } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+        assert refused
+    }
+}
+
+test "bloodshot.params: only authored spans report a duration, independent of their start" {
+    let p = FilmParams.parse(["--params", "--json", "--set", "PUSH=+50ms"])?
+    assert p.time_ms(TimeParam { name: "PUSH", default_ms: 50, min_ms: 0, max_ms: 100, duration_ms: .Some(90) })? == 100
+    assert p.time_ms(TimeParam { name: "MARK", default_ms: 0, min_ms: 0, max_ms: 100 })? == 0
+    let list = std.json.decode<std.json.Value>(p.describe())?.get("params")?
+    assert list.at(0)?.get("duration_ms")? == std.json.decode<std.json.Value>("90")?
+    let mark = list.at(1)?
+    let missing = try { let _ = mark.get("duration_ms")?; false } catch { std.NotFound { .. } => true }
+    assert missing
+}
+
+test "bloodshot.params: a take exposes variant IDs and edit domains and rejects a stale option" {
+    let t = ChoiceParam { name:"tank", initial:"dry", choices:["dry","syrup"], domain:.Sim }
+    let p = FilmParams.parse(["--params","--json","--set","tank=syrup","--set","mug/lid.gloss=0.4"])?
+    assert p.choice(t.clone())? == "syrup"
+    assert p.float(FloatParam { name:"mug/lid.gloss", initial:0.2, min:0.0, max:1.0, domain:.Look })? == 0.4
+    p.check_names()?
+    let list = std.json.decode<std.json.Value>(p.describe())?.get("params")?
+    assert list.at(0)?.get("choices")?.at(1)? == std.json.Value.Str { value:"syrup" }
+    assert list.at(0)?.get("domain")? == std.json.Value.Str { value:"simulation" }
+    assert list.at(1)?.get("domain")? == std.json.Value.Str { value:"look" }
+    let bad = FilmParams.parse(["--set","tank=honey","--set","tank=dry"])?
+    let rejected = try { let _ = bad.choice(t)?; false } catch { e => e.kind is .Cli }
+    assert rejected
+}
+
+test "bloodshot.params: resolve_around pads action spans, keeps explicit edges and rejects bad bounds" {
+    let fps = Fps(60u32)
+    // Untouched when --around is absent or still a Named cue.
+    let none_opts = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", [])?
+    none_opts.resolve_around(fps, ms(2000))?
+    assert none_opts.from_at.is_none() && none_opts.to_at.is_none()
+    let named_opts = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT"])?
+    named_opts.resolve_around(fps, ms(2000))?
+    assert named_opts.from_at.is_none() && named_opts.to_at.is_none()
+
+    // Pads around [500ms, 1000ms] by 250ms -> [250ms, 1250ms] = [f15, f75).
+    let padded = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--pad", "250ms"])?
+    padded.around = .Some(CueTarget.Action(Span.new(ms(500), ms(1000))))
+    padded.resolve_around(fps, ms(2000))?
+    assert padded.from_at == .Some("f15") && padded.to_at == .Some("f75")
+
+    // Clamps padded start to 0 and padded end to duration_ns.
+    let clamped = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--pad", "1s"])?
+    clamped.around = .Some(CueTarget.Action(Span.new(ms(200), ms(1500))))
+    clamped.resolve_around(fps, ms(2000))?
+    assert clamped.from_at == .Some("f0") && clamped.to_at == .Some("f120")
+
+    // Explicit --from / --to edges are never moved by --pad.
+    let keep_from = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--pad", "250ms", "--from", "0.4s"])?
+    keep_from.around = .Some(CueTarget.Action(Span.new(ms(500), ms(1000))))
+    keep_from.resolve_around(fps, ms(2000))?
+    assert keep_from.from_at == .Some("f24") && keep_from.to_at == .Some("f75")
+
+    let keep_to = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--pad", "0.25s", "--to", "1.1s"])?
+    keep_to.around = .Some(CueTarget.Action(Span.new(ms(500), ms(1000))))
+    keep_to.resolve_around(fps, ms(2000))?
+    assert keep_to.from_at == .Some("f15") && keep_to.to_at == .Some("f66")
+
+    // Rejects empty/negative/overflowing pad, negative explicit edge, and empty/zero-width span.
+    for bad_pad in ["", "-10ms", "-0.1s", "18446744073709551615ms"] {
+        let o = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--pad", bad_pad.clone()])?
+        o.around = .Some(CueTarget.Action(Span.new(ms(500), ms(1000))))
+        let bad = try { o.resolve_around(fps, ms(2000))?; false } catch {
+            Error { kind, .. } => kind is ErrorKind.Cli
+        }
+        assert bad
+    }
+    let ov = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--pad", "100ms"])?
+    ov.around = .Some(CueTarget.Action(Span.new(std.u64.MAX - ms(50), std.u64.MAX - ms(10))))
+    assert try { ov.resolve_around(fps, std.u64.MAX)?; false } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+
+    let empty_span = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--from", "1.0s", "--to", "1.0s"])?
+    empty_span.around = .Some(CueTarget.Action(Span.new(ms(500), ms(1500))))
+    assert try { empty_span.resolve_around(fps, ms(2000))?; false } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+
+    let neg_from = cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", ["--around", "HIT", "--from", "-0.5s"])?
+    neg_from.around = .Some(CueTarget.Action(Span.new(ms(500), ms(1000))))
+    assert try { neg_from.resolve_around(fps, ms(2000))?; false } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+}

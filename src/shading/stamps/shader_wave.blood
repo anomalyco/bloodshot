@@ -1,0 +1,458 @@
+/// `distortion_wave`: first-class Metal optical post-FX wave shader (`CUSTOM_SHADER_DISTORTION_WAVE = 14u32`).
+///
+/// Reads a race-free frame snapshot from `const device uchar4 *src [[buffer(2)]]` (auto-snapshotted
+/// by `src/mac/shader_custom_mac.m`) and writes refracted, prismatically dispersed, frosted-glass
+/// pixels into `device uchar4 *img [[buffer(0)]]`:
+///
+/// 1. Aspect-corrected radial wave distance `d = length((uv - origin) * aspect) - radius_norm` with
+///    a primary Gaussian crest `exp(-(d / band_width)^2)` and a subtle trailing capillary ring.
+/// 2. Convex-meniscus S-curve radial lens magnification `sin(clamp(d / band_width, -pi/2, pi/2)) * w`.
+/// 3. Bilinear R/G/B chromatic dispersion (`1.0 + 0.42 * dispersion`, `1.0`, `1.0 - 0.42 * dispersion`
+///    plus crest prism split) integrated across a dense `7 x 5` 2D Gaussian frosted-glass kernel
+///    (`blur_px * w`, zero ghosting), with rounded-card SDF total-internal-reflection clamping
+///    (`corner_r_norm`) so background pixels never bleed inward across rounded card corners.
+/// 4. Iridescent / accent-tinted wave-crest & card-perimeter caustic glow calibrated for both Light
+///    Mode (`light_mode = 1.0`, colored-glass transmittance that never washes out white cards) and
+///    Dark Mode (`light_mode = 0.0`, emissive screen-blended optical caustic).
+/// 5. Sparse, razor-crisp sub-pixel twinkling micro-speckles strictly gated by the active wave
+///    envelope (charcoal micro-dust in Light Mode, crystal glints in Dark Mode).
+///
+/// Early-outs bit-for-bit when `strength * alpha <= 0.001`.
+namespace bloodshot.gpu
+
+/// First-class optical distortion wave custom shader id.
+pub const CUSTOM_SHADER_DISTORTION_WAVE: u32 = 14u32
+
+/// Linear-plate (`half4`) optical distortion wave custom shader id.
+pub const CUSTOM_SHADER_DISTORTION_WAVE_LINEAR: u32 = 16u32
+
+/// Typed builder for `CUSTOM_SHADER_DISTORTION_WAVE` (`DistortionWave.params()`).
+@derive(Copy)
+pub struct DistortionWave {
+    pub origin_x_norm: f32 = 0.5
+    pub origin_y_norm: f32 = 0.5
+    pub radius_norm: f32 = 0.45
+    pub band_width: f32 = 0.13
+    pub strength: f32 = 0.0
+    pub refract_px: f32 = 22.0
+    pub dispersion: f32 = 1.15
+    pub blur_px: f32 = 14.0
+    pub tint_r: f32 = 0.96
+    pub tint_g: f32 = 0.95
+    pub tint_b: f32 = 1.0
+    pub tint_strength: f32 = 0.72
+    pub speckle: f32 = 0.80
+    pub light_mode: f32 = 1.0
+    pub corner_r_norm: f32 = 0.08
+    pub seed: f32 = 1.0
+}
+
+/// Packs all 16 `CustomParams` slots (`0..=15`) of `CUSTOM_SHADER_DISTORTION_WAVE`.
+@budget(max_heap_allocs: 0)
+pub fn distortion_wave_params(
+    origin_x_norm: f32,
+    origin_y_norm: f32,
+    radius_norm: f32,
+    band_width: f32,
+    strength: f32,
+    refract_px: f32,
+    dispersion: f32,
+    blur_px: f32,
+    tint_r: f32,
+    tint_g: f32,
+    tint_b: f32,
+    tint_strength: f32,
+    speckle: f32,
+    light_mode: f32,
+    corner_r_norm: f32,
+    seed: f32,
+) -> CustomParams {
+    CustomParams.zero()
+        .set(0, origin_x_norm)
+        .set(1, origin_y_norm)
+        .set(2, radius_norm)
+        .set(3, band_width)
+        .set(4, strength)
+        .set(5, refract_px)
+        .set(6, dispersion)
+        .set(7, blur_px)
+        .set(8, tint_r)
+        .set(9, tint_g)
+        .set(10, tint_b)
+        .set(11, tint_strength)
+        .set(12, speckle)
+        .set(13, light_mode)
+        .set(14, corner_r_norm)
+        .set(15, seed)
+}
+
+/// Packs `w` into the 16-float `CustomParams` uniform of `CUSTOM_SHADER_DISTORTION_WAVE`.
+@budget(max_heap_allocs: 0)
+pub fn DistortionWave.params(w: DistortionWave) -> CustomParams {
+    distortion_wave_params(
+        w.origin_x_norm,
+        w.origin_y_norm,
+        w.radius_norm,
+        w.band_width,
+        w.strength,
+        w.refract_px,
+        w.dispersion,
+        w.blur_px,
+        w.tint_r,
+        w.tint_g,
+        w.tint_b,
+        w.tint_strength,
+        w.speckle,
+        w.light_mode,
+        w.corner_r_norm,
+        w.seed,
+    )
+}
+
+priv const DW_UTIL_MSL: str =
+    "inline float dw_sd_rbox(float2 lo, float2 size_pt, float r_pt) {
+    const float2 hs = size_pt * 0.5f;
+    const float r = clamp(r_pt, 0.0f, min(hs.x, hs.y));
+    const float2 q = abs(lo - hs) - (hs - float2(r));
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+inline float3 dw_spectrum(float phase) {
+    return clamp(0.68f + 0.32f * cos(6.2831853f * (phase + float3(0.00f, 0.33f, 0.67f))), 0.0f, 1.0f);
+}
+"
+
+priv const DW_SAMPLE_MSL: str =
+    "inline float2 dw_clamp_card(float2 spx, constant BmCustomUni &u, float sc, float w_pt, float h_pt, float r_pt, bool has_card) {
+    if (!has_card) return spx;
+    const float2 slo = spx / sc - float2(u.rx, u.ry);
+    const float2 hs = float2(w_pt, h_pt) * 0.5f;
+    const float rc = clamp(r_pt, 0.0f, min(hs.x, hs.y));
+    const float2 d_box = slo - hs;
+    const float2 sgn = select(float2(-1.0f), float2(1.0f), d_box >= 0.0f);
+    const float2 q = abs(d_box) - (hs - float2(rc));
+    const float2 out_q = max(q, 0.0f);
+    const float out_len = length(out_q);
+    const float sd_px = (out_len + min(max(q.x, q.y), 0.0f) - rc) * sc;
+    if (sd_px > -1.5f) {
+        const float2 n_sdf = (out_len > 1.0e-4f)
+            ? (sgn * (out_q / out_len))
+            : ((q.x > q.y) ? float2(sgn.x, 0.0f) : float2(0.0f, sgn.y));
+        spx -= n_sdf * (sd_px + 1.5f);
+    }
+    return spx;
+}
+inline float3 dw_sample_bgra(
+    const device uchar4 *src, float2 spx, constant BmCustomUni &u,
+    float sc, float w_pt, float h_pt, float r_pt, bool has_card
+) {
+    const float2 cpx = dw_clamp_card(spx, u, sc, w_pt, h_pt, r_pt, has_card);
+    const float min_x = float(u.x0);
+    const float min_y = float(u.y0);
+    const float max_x = float(min(u.x0 + max(u.rw, 1u) - 1u, max(u.w, 1u) - 1u));
+    const float max_y = float(min(u.y0 + max(u.rh, 1u) - 1u, max(u.h, 1u) - 1u));
+    const float2 tc = clamp(cpx - 0.5f, float2(min_x, min_y), float2(max_x, max_y));
+    const float2 f = fract(tc);
+    const uint x0 = uint(tc.x);
+    const uint y0 = uint(tc.y);
+    const uint x1 = min(x0 + 1u, uint(max_x));
+    const uint y1 = min(y0 + 1u, uint(max_y));
+    const uchar4 p00 = src[y0 * u.stride + x0];
+    const uchar4 p10 = src[y0 * u.stride + x1];
+    const uchar4 p01 = src[y1 * u.stride + x0];
+    const uchar4 p11 = src[y1 * u.stride + x1];
+    const float3 c00 = float3(float(p00.z), float(p00.y), float(p00.x)) * (1.0f / 255.0f);
+    const float3 c10 = float3(float(p10.z), float(p10.y), float(p10.x)) * (1.0f / 255.0f);
+    const float3 c01 = float3(float(p01.z), float(p01.y), float(p01.x)) * (1.0f / 255.0f);
+    const float3 c11 = float3(float(p11.z), float(p11.y), float(p11.x)) * (1.0f / 255.0f);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+"
+
+priv const DW_KERNEL_MSL: str =
+    "kernel void distortion_wave_pass(
+    device uchar4 *img [[buffer(0)]],
+    constant BmCustomUni &u [[buffer(1)]],
+    const device uchar4 *src [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    const uint gx = u.x0 + gid.x;
+    const uint gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    const float strength = clamp(u.params[4], 0.0f, 1.5f) * clamp(u.alpha, 0.0f, 1.0f);
+    if (strength <= 0.001f) return;
+    const float sc = max(u.scale, 0.001f);
+    // `refract_px` and `blur_px` are calibrated in 1080p device pixels (2x Retina -> px_k = 1.0).
+    const float px_k = max(sc * 0.5f, 0.80f);
+    const float2 px = float2(float(gx) + 0.5f, float(gy) + 0.5f);
+    const float w_pt = max(u.rw_pt, 1.0f);
+    const float h_pt = max(u.rh_pt, 1.0f);
+    const float2 lo = px / sc - float2(u.rx, u.ry);
+    if (lo.x < 0.0f || lo.y < 0.0f || lo.x > w_pt || lo.y > h_pt) return;
+    const float corner_norm = clamp(u.params[14], 0.0f, 0.5f);
+    const bool has_card = corner_norm > 0.0001f;
+    const float r_pt = corner_norm * min(w_pt, h_pt);
+    float edge_in_px = 1.0e5f;
+    float card_cov = 1.0f;
+    if (has_card) {
+        const float sd_px = dw_sd_rbox(lo, float2(w_pt, h_pt), r_pt) * sc;
+        if (sd_px > 0.5f) return;
+        card_cov = smoothstep(0.5f, -1.0f, sd_px);
+        edge_in_px = max(-sd_px, 0.0f);
+    }
+    const float2 uv = float2(lo.x / w_pt, lo.y / h_pt);
+    const float2 origin = float2(u.params[0], u.params[1]);
+    const float norm_dim = max(w_pt, h_pt);
+    const float2 aspect = float2(w_pt / norm_dim, h_pt / norm_dim);
+    const float2 delta = (uv - origin) * aspect;
+    const float r_dist = length(delta);
+    const float2 dir = (r_dist > 1.0e-5f) ? (delta / r_dist) : float2(1.0f, 0.0f);
+    const float2 tang = float2(-dir.y, dir.x);
+    const float radius_norm = u.params[2];
+    const float bw = max(u.params[3], 0.015f);
+    const float d = r_dist - radius_norm;
+    const float u_d = d / bw;
+    const float bell = exp(-u_d * u_d);
+    const float u_d2 = (d + 1.48f * bw) / (bw * 0.72f);
+    const float bell2 = 0.14f * exp(-u_d2 * u_d2) * smoothstep(0.04f, 0.18f, radius_norm);
+    const float w = clamp((bell + bell2) * strength, 0.0f, 1.5f);
+    const float wide_bell = exp(-(d / (bw * 1.55f)) * (d / (bw * 1.55f))) * strength;
+    const float tint_str = clamp(u.params[11], 0.0f, 1.5f);
+    const float rim_mask = has_card ? (1.0f - smoothstep(4.0f * sc, 26.0f * sc, edge_in_px)) : 0.0f;
+    const float rim_in = rim_mask * (0.76f * exp(-edge_in_px / (8.0f * sc)) + 0.24f * exp(-edge_in_px / (17.0f * sc)));
+    const float rim_caustic = rim_in * wide_bell * tint_str;
+    if (w <= 0.0012f && rim_caustic <= 0.0012f) return;
+    const float refract_px = max(u.params[5], 0.0f);
+    const float disp_k = clamp(u.params[6], 0.0f, 3.0f);
+    const float blur_px = max(u.params[7], 0.0f);
+    const float s_curve = sin(clamp(u_d, -1.5707963f, 1.5707963f));
+    const float disp_base = s_curve * w * refract_px * px_k;
+    // Tight jewel-like optical RGB prism split (3..6 px at 1080p) so glyphs stay unified while
+    // developing razor-authentic cyan/amber/magenta fringes across the wave crest.
+    const float prism_px = (0.10f * refract_px + 0.14f * blur_px) * disp_k * w * px_k;
+    const float2 ctr_r = px - dir * (disp_base * (1.0f + 0.42f * disp_k) + prism_px);
+    const float2 ctr_g = px - dir * disp_base;
+    const float2 ctr_b = px - dir * (disp_base * (1.0f - 0.42f * disp_k) - prism_px);
+    const float blur_r_px = blur_px * w * px_k;
+    const float ig = bm_ign(float2(float(gx), float(gy)));
+    const float ig2 = fract(ig + 0.6180339f);
+    const float ctr_disp_px = abs(disp_base) * (1.0f + 0.42f * disp_k) + prism_px;
+    float3 rgb;
+    if (blur_r_px < 0.25f) {
+        const bool clamp_card = has_card && (edge_in_px <= ctr_disp_px + 2.0f);
+        if (disp_k <= 0.0f) {
+            rgb = dw_sample_bgra(src, ctr_g, u, sc, w_pt, h_pt, r_pt, clamp_card);
+        } else {
+            rgb = float3(
+                dw_sample_bgra(src, ctr_r, u, sc, w_pt, h_pt, r_pt, clamp_card).x,
+                dw_sample_bgra(src, ctr_g, u, sc, w_pt, h_pt, r_pt, clamp_card).y,
+                dw_sample_bgra(src, ctr_b, u, sc, w_pt, h_pt, r_pt, clamp_card).z
+            );
+        }
+    } else {
+        // Dense 7 (radial) x 5 (tangential) separable-weighted 2D Gaussian frosted-glass kernel:
+        // neighboring taps sit <= 3 px apart with subtle sub-step IGN dither so text softens into
+        // silky continuous liquid glass with zero discrete ghosting.
+        const float r_offs[7] = { -1.0f, -0.6667f, -0.3333f, 0.0f, 0.3333f, 0.6667f, 1.0f };
+        const float r_ws[7]   = { 0.055f, 0.125f,  0.200f,   0.240f, 0.200f, 0.125f, 0.055f };
+        const float t_offs[5] = { -1.0f, -0.5f, 0.0f, 0.5f, 1.0f };
+        const float t_ws[5]   = { 0.090f, 0.240f, 0.340f, 0.240f, 0.090f };
+        const float rad_r = 1.05f * blur_r_px;
+        const float tan_r = 0.78f * blur_r_px;
+        const float jit_r = (ig - 0.5f) * 0.24f * rad_r;
+        const float jit_t = (ig2 - 0.5f) * 0.30f * tan_r;
+        const float max_disp_px = ctr_disp_px + (1.12f * rad_r + 1.15f * tan_r) * (1.0f + 0.08f * disp_k);
+        const bool clamp_card = has_card && (edge_in_px <= max_disp_px + 2.0f);
+        if (disp_k <= 0.0f) {
+            float3 acc = float3(0.0f);
+            for (int ri = 0; ri < 7; ri++) {
+                const float ro = r_offs[ri] * rad_r + jit_r;
+                const float rw = r_ws[ri];
+                for (int ti = 0; ti < 5; ti++) {
+                    const float to = t_offs[ti] * tan_r + jit_t;
+                    const float kw = rw * t_ws[ti];
+                    const float2 off = dir * ro + tang * to;
+                    acc += kw * dw_sample_bgra(src, ctr_g + off, u, sc, w_pt, h_pt, r_pt, clamp_card);
+                }
+            }
+            rgb = acc;
+        } else {
+            float acc_r = 0.0f;
+            float acc_g = 0.0f;
+            float acc_b = 0.0f;
+            for (int ri = 0; ri < 7; ri++) {
+                const float ro = r_offs[ri] * rad_r + jit_r;
+                const float rw = r_ws[ri];
+                for (int ti = 0; ti < 5; ti++) {
+                    const float to = t_offs[ti] * tan_r + jit_t;
+                    const float kw = rw * t_ws[ti];
+                    const float2 off = dir * ro + tang * to;
+                    acc_r += kw * dw_sample_bgra(src, ctr_r + off * (1.0f + 0.08f * disp_k), u, sc, w_pt, h_pt, r_pt, clamp_card).x;
+                    acc_g += kw * dw_sample_bgra(src, ctr_g + off, u, sc, w_pt, h_pt, r_pt, clamp_card).y;
+                    acc_b += kw * dw_sample_bgra(src, ctr_b + off * (1.0f - 0.08f * disp_k), u, sc, w_pt, h_pt, r_pt, clamp_card).z;
+                }
+            }
+            rgb = float3(acc_r, acc_g, acc_b);
+        }
+    }
+    const float seed_f = u.params[15];
+    const float ang_u = atan2(delta.y, delta.x) * 0.15915494f;
+    const float3 tint_in = clamp(float3(u.params[8], u.params[9], u.params[10]), 0.0f, 1.0f);
+    const float t_max = max(tint_in.x, max(tint_in.y, tint_in.z));
+    const float t_min = min(tint_in.x, min(tint_in.y, tint_in.z));
+    const float t_sat = (t_max > 1.0e-4f) ? ((t_max - t_min) / t_max) : 0.0f;
+    const float3 irid = dw_spectrum(ang_u + 0.26f * u_d + 0.09f * seed_f);
+    const float sat_blend = clamp(t_sat * 1.35f, 0.0f, 0.92f);
+    const float3 caustic_col = mix(irid, mix(tint_in, irid, 0.10f), sat_blend);
+    // Airier pastel weight for neutral iridescence, fuller lush glow for accent emerald/crimson.
+    const float irid_scale = mix(0.54f, 0.92f, sat_blend);
+    const float crest_caustic = w * tint_str * 0.24f * irid_scale;
+    const float caustic_amt = clamp(rim_caustic * 0.62f * irid_scale + crest_caustic, 0.0f, 0.85f);
+    const float ridge_k = 0.40f + 0.60f * min(tint_str, 1.0f);
+    const float ridge_shade = clamp(s_curve, 0.0f, 1.0f) * w * 0.038f * ridge_k;
+    const float ridge_glint = exp(-u_d * u_d * 3.5f) * w * 0.028f * ridge_k;
+    const float lm = clamp(u.params[13], 0.0f, 1.0f);
+    float3 light_rgb = rgb * (1.0f - ridge_shade) + float3(ridge_glint);
+    const float3 glass_filter = mix(float3(1.0f), 0.32f + 0.68f * caustic_col, caustic_amt);
+    light_rgb = clamp(light_rgb * glass_filter, 0.0f, 1.0f);
+    const float bezel_glint = has_card ? (exp(-edge_in_px / (2.0f * sc)) * wide_bell * 0.20f * min(tint_str + 0.25f, 1.0f)) : 0.0f;
+    const float3 emissive = caustic_col * (caustic_amt * 0.70f) + float3(1.0f, 0.97f, 0.98f) * (ridge_glint * 1.30f + bezel_glint);
+    const float3 dark_rgb = 1.0f - (1.0f - rgb) * (1.0f - clamp(emissive, 0.0f, 0.90f));
+    float3 out_rgb = mix(dark_rgb, light_rgb, lm);
+    // Sparse, crisp post-blur twinkling micro-speckles strictly inside the wave & rim envelope.
+    const float speckle_k = clamp(u.params[12], 0.0f, 1.5f);
+    const float sp_env = clamp(w * 1.12f + rim_in * wide_bell * 0.68f, 0.0f, 1.0f) * speckle_k;
+    if (sp_env > 0.008f) {
+        const uint seed_u = uint(max(seed_f, 0.0f) * 313.0f) + 29u;
+        const float cszs[2] = { 19.0f, 31.0f };
+        float sp_a = 0.0f;
+        for (int s = 0; s < 2; s++) {
+            const float csz = cszs[s];
+            const float2 cid = floor(lo / csz);
+            const float2 fuv = lo - cid * csz;
+            const uint h0 = bm_hash(uint(int(cid.x) * 73856093) ^ uint(int(cid.y) * 19349663) ^ (seed_u + uint(s) * 83492791u));
+            if (bm_u01(h0) > 0.22f) continue;
+            const float jx = 2.6f + (csz - 5.2f) * bm_u01(bm_hash(h0 ^ 0x517cc1b7u));
+            const float jy = 2.6f + (csz - 5.2f) * bm_u01(bm_hash(h0 ^ 0x27d4eb2fu));
+            const float d_px = length(fuv - float2(jx, jy)) * sc;
+            const float r_dot = (0.46f + 0.56f * bm_u01(bm_hash(h0 ^ 0x9e3779b9u))) * px_k * 1.15f;
+            if (d_px > r_dot + 0.70f) continue;
+            const float cov = 1.0f - smoothstep(r_dot - 0.48f, r_dot + 0.52f, d_px);
+            const float hf = bm_u01(bm_hash(h0 ^ 0x13579bdfu));
+            const float hp = bm_u01(bm_hash(h0 ^ 0x2468ace1u));
+            const float tw = 0.48f + 0.52f * (0.5f + 0.5f * sin(u.time_s * (4.4f + 3.6f * hf) + hp * 6.2831853f));
+            sp_a = max(sp_a, cov * tw);
+        }
+        if (sp_a > 0.004f) {
+            const float3 sp_light = mix(float3(0.12f, 0.13f, 0.15f), 0.16f * caustic_col, 0.35f);
+            const float3 sp_dark = mix(caustic_col, float3(1.0f, 0.97f, 0.98f), 0.70f);
+            const float3 sp_col = mix(sp_dark, sp_light, lm);
+            const float sp_mix = clamp(sp_a * sp_env * mix(0.84f, 0.62f, lm), 0.0f, 0.90f);
+            out_rgb = mix(out_rgb, sp_col, sp_mix);
+        }
+    }
+    const uint idx = gy * u.stride + gx;
+    const uchar4 d8 = src[idx];
+    const float3 orig = float3(float(d8.z), float(d8.y), float(d8.x)) * (1.0f / 255.0f);
+    const float3 fin = mix(orig, clamp(out_rgb, 0.0f, 1.0f), card_cov);
+    const float dith = (ig - 0.5f) * (0.75f / 255.0f);
+    img[idx] = uchar4(
+        uchar(clamp((fin.z + dith) * 255.0f + 0.5f, 0.0f, 255.0f)),
+        uchar(clamp((fin.y + dith) * 255.0f + 0.5f, 0.0f, 255.0f)),
+        uchar(clamp((fin.x + dith) * 255.0f + 0.5f, 0.0f, 255.0f)),
+        d8.w
+    );
+}
+"
+
+/// Full MSL kernel of `CUSTOM_SHADER_DISTORTION_WAVE` (`distortion_wave_pass`).
+pub const DISTORTION_WAVE_MSL: str = "${DW_UTIL_MSL}${DW_SAMPLE_MSL}${DW_KERNEL_MSL}"
+
+/// The `distortion_wave` spec (`CUSTOM_SHADER_DISTORTION_WAVE = 14u32`).
+pub fn distortion_wave_spec() -> CustomShaderSpec {
+    CustomShaderSpec {
+        id: CUSTOM_SHADER_DISTORTION_WAVE
+        name: "distortion_wave"
+        entry: "distortion_wave_pass"
+        msl: DISTORTION_WAVE_MSL
+    }
+}
+
+/// Full-screen linear plate variant. Same origin, radius, band, strength, refraction
+/// and dispersion slots; no rounded-card frosting or display-referred embellishments.
+pub fn distortion_wave_linear_spec() -> CustomShaderSpec {
+    CustomShaderSpec {
+        id: CUSTOM_SHADER_DISTORTION_WAVE_LINEAR
+        name: "distortion_wave_linear"
+        entry: "wave_linear"
+        msl: "inline float3 waveTap(const device half4 *s, float2 p, constant BmCustomUni &u) {
+    float2 q = clamp(p, float2(0), float2(u.w-1,u.h-1));
+    uint2 i = uint2(q), j = min(i+1, uint2(u.w-1,u.h-1));
+    float2 f = fract(q);
+    return mix(mix(float3(s[i.y*u.stride+i.x].rgb),float3(s[i.y*u.stride+j.x].rgb), f.x),
+               mix(float3(s[j.y*u.stride+i.x].rgb),float3(s[j.y*u.stride+j.x].rgb), f.x), f.y);
+}
+kernel void wave_linear(device half4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]],
+                        const device half4 *src [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint2 i = gid + uint2(u.x0,u.y0);
+    if (i.x >= u.w || i.y >= u.h) return;
+    const float strength = clamp(u.params[4], 0.0f, 1.5f) * clamp(u.alpha, 0.0f, 1.0f);
+    if (strength <= 0.001f) return;
+    float2 px = float2(i);
+    float2 size = float2(u.rw_pt,u.rh_pt)*u.scale;
+    float span = max(size.x,size.y);
+    if (!(span > 0.0f)) return;
+    float2 v = px+.5f-float2(u.rx,u.ry)*u.scale-size*float2(u.params[0],u.params[1]);
+    float r = length(v), d = (r/span-u.params[2])/max(.001f,u.params[3]);
+    if (abs(d)>3 || r==0) return;
+    float crest = strength*exp(-d*d);
+    float2 dir = v/r * (u.params[5]*u.scale*.5f*crest);
+    float2 q = px - dir*sin(d*1.85f);
+    float2 ca = dir*(u.params[6]*.14f);
+    float3 c = float3(waveTap(src,q-ca,u).r,waveTap(src,q,u).g,waveTap(src,q+ca,u).b);
+    img[i.y*u.stride+i.x] = half4(half3(c*(1+.08f*crest)),1);
+}
+"
+    }
+}
+
+// ── Pure registry tests ────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.gpu: distortion_wave_spec registers id 14, packs all 16 slots and declares buffer(2)" {
+    assert CUSTOM_SHADER_DISTORTION_WAVE == 14u32
+    let p = distortion_wave_params(
+        0.5, 0.85, 0.42, 0.14, 0.90, 24.0, 1.15, 16.0,
+        0.14, 0.86, 0.38, 0.88, 0.82, 1.0, 0.08, 7.0,
+    ).raw()
+    assert p[0] == 0.5 && p[1] == 0.85 && p[2] == 0.42 && p[3] == 0.14
+    assert p[4] == 0.90 && p[5] == 24.0 && p[6] == 1.15 && p[7] == 16.0
+    assert p[8] == 0.14 && p[9] == 0.86 && p[10] == 0.38 && p[11] == 0.88
+    assert p[12] == 0.82 && p[13] == 1.0 && p[14] == 0.08 && p[15] == 7.0
+
+    let w = DistortionWave { origin_x_norm: 0.25, origin_y_norm: 0.50, strength: 0.75, light_mode: 0.0 }
+    let wp = w.params().raw()
+    assert wp[0] == 0.25 && wp[1] == 0.50 && wp[4] == 0.75 && wp[13] == 0.0
+
+    let spec = distortion_wave_spec()
+    assert spec.id == CUSTOM_SHADER_DISTORTION_WAVE && spec.name == "distortion_wave"
+    assert spec.entry == "distortion_wave_pass"
+    let src = spec.source()
+    assert src.contains("struct BmCustomUni") && src.contains("buffer(2)") && src.contains("distortion_wave_pass")
+    match custom_shader(CUSTOM_SHADER_DISTORTION_WAVE) {
+        .Some(s) => assert s.entry == "distortion_wave_pass"
+        .None => assert false
+    }
+
+    assert CUSTOM_SHADER_DISTORTION_WAVE_LINEAR != CUSTOM_SHADER_DISTORTION_WAVE
+    let lspec = distortion_wave_linear_spec()
+    assert lspec.id == CUSTOM_SHADER_DISTORTION_WAVE_LINEAR && lspec.name == "distortion_wave_linear"
+    match custom_shader(CUSTOM_SHADER_DISTORTION_WAVE_LINEAR) {
+        .Some(s) => assert s.entry == "wave_linear" && s.id == CUSTOM_SHADER_DISTORTION_WAVE_LINEAR
+        .None => assert false
+    }
+    assert lspec.entry == "wave_linear"
+    let lsrc = lspec.source()
+    assert lsrc.contains("gid.x >= u.rw || gid.y >= u.rh") && lsrc.contains("i.x >= u.w || i.y >= u.h")
+    assert lsrc.contains("strength <= 0.001f") && lsrc.contains("half4") && lsrc.contains("buffer(2)")
+}

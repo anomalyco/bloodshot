@@ -1,0 +1,512 @@
+/// Resident JSONL child-process worker (`--view-worker WxH OUT`) for live native viewing of
+/// any `run_cli` or `run_scene_cli` film without per-film edits.
+///
+/// Protocol (one UTF-8 JSON object per `\n`-terminated stdin line, <= 64 KiB; one reply line
+/// per request on stdout; invalid input or render errors emit `{"ok":false,"error":"..."}`
+/// and keep the worker alive; EOF on stdin exits `0`):
+/// - `info`       — metadata + lazily evaluated frame-0 `has_3d`, the film's default `spp`
+///                  (`0` for 2D films), `progressive` (`true` only for Mac 3D), and named beats.
+/// - `render`     — evaluates one frame with optional orbit `CameraView3D`, `draft` / `spp`
+///                  overrides, progressive accumulation (`accum` off|reset|add, `sample_start`,
+///                  `target_spp`; uniform, unfiltered spatial samples) and optional even
+///                  `w`/`h` resize (`16..=4096`, `EvenPx` bound), renders tight display BGRA8,
+///                  writes `OUT` atomically, and replies. 3D replies add `accum_spp` (actual
+///                  accumulated total, `0` when off) and `min_elev_deg` (the ground guard) when
+///                  the camera starts above the `y = 0` plane.
+///                  Fixed `Scene<Rig>` callers (`run_cli` / `run_scene_cli`) have no live
+///                  `FilmParams` rebuild hook, so non-empty `sets` render cleanly and report
+///                  `"unsupported_sets":[...]` (launch-time `--set` still works via
+///                  `run_scene_cli`; a future `run_cli_with_params` hook can layer on top).
+/// - `pick`       — CPU ray pick against the last rendered frame's `Scene3D` + `Geometry3D`.
+/// - `export_glb` — exports a frame's static `Scene3D` geometry atomically to `.glb`.
+/// - `quit`       — replies `{"ok":true}` and exits `0`.
+namespace bloodshot
+
+priv const VW_LINE_MAX: u64 = 65536
+priv const VW_DIM_MIN: u32 = 16u32
+priv const VW_DIM_MAX: u32 = 4096u32
+priv const VW_SPP_MAX: u32 = 1024u32
+
+@derive(std.Json) priv struct VwEnvelope { op: str }
+@derive(std.Json) priv struct VwPickReq { op: str, u: f32, v: f32, w: u32 = 0u32, h: u32 = 0u32 }
+@derive(std.Json) priv struct VwGlbReq { op: str, path: str, frame: u64 = 0u64 }
+
+@derive(std.Json)
+priv struct VwRenderReq {
+    op: str
+    frame: u64 = 0u64
+    yaw: f32 = 0.0f32
+    elevation: f32 = 0.0f32
+    distance: f32 = 1.0f32
+    lift: f32 = 0.0f32
+    pan_x: f32 = 0.0, pan_y: f32 = 0.0, pan_z: f32 = 0.0
+    free: bool = false
+    selected_part: u32 = VIEWER_NO_PART
+    interruptible: bool = false
+    draft: bool = false
+    spp: u32 = 0u32
+    accum: str = "off"
+    sample_start: u32 = 0u32
+    target_spp: u32 = 0u32
+    w: u32 = 0u32
+    h: u32 = 0u32
+    sets: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct VwPoseKey {
+    frame: u64 = 0u64
+    w: u64 = 0u64
+    h: u64 = 0u64
+    yaw: f32 = 0.0f32
+    elevation: f32 = 0.0f32
+    distance: f32 = 1.0f32
+    lift: f32 = 0.0f32
+    pan_x: f32 = 0.0, pan_y: f32 = 0.0, pan_z: f32 = 0.0
+    free: bool = false
+}
+
+@derive(Copy)
+priv struct VwAccum {
+    active: bool = false
+    spp: u32 = 0u32
+    pose: VwPoseKey = VwPoseKey {}
+}
+
+priv struct ViewWorker {
+    width: EvenPx, height: EvenPx
+    out: str
+    spec: CanvasSpec
+    shell: CaptureShell
+    shell_open: bool = false
+    eval: EvalHarness
+    post: PostScratch
+    pixels: std.bytes.Bytes
+    pick_idx: PickIndex
+    reader: LineReader
+    reply: std.bytes.Bytes
+    has_rendered: bool = false
+    rendered_frame: u64 = 0
+    known_has_3d: Option<bool> = .None
+    known_spp: u32 = 0u32
+    accum_ok: bool = false
+    accum_state: VwAccum = VwAccum {}
+}
+
+priv fn view_worker_requested(args: Vec<str>) -> bool {
+    args.len() > 0 && args[0] == "--view-worker"
+}
+
+priv fn vw_spec(original: CanvasSpec, width: EvenPx, height: EvenPx) -> CanvasSpec {
+    let base = if width == original.width_px && height == original.height_px {
+        original
+    } else {
+        CanvasSpec { scale: BackingScale.OneX, ..original.with_size_px(width, height) }
+    }
+    CanvasSpec { shutter_samples: SubSamples(1u8), ..base }
+}
+
+priv fn vw_clamp_frame(frame: u64, total: u64) -> u64 {
+    if total == 0 { 0u64 } else if frame >= total { total - 1 } else { frame }
+}
+
+priv fn vw_parse_resize(w_in: u32, h_in: u32, cur_w: EvenPx, cur_h: EvenPx) -> (EvenPx, EvenPx) fails { Error } {
+    if w_in == 0u32 && h_in == 0u32 { return (cur_w, cur_h) }
+    if w_in >= VW_DIM_MIN && w_in <= VW_DIM_MAX && w_in % 2u32 == 0u32
+        && h_in >= VW_DIM_MIN && h_in <= VW_DIM_MAX && h_in % 2u32 == 0u32 {
+        (EvenPx(w_in), EvenPx(h_in))
+    } else {
+        fail err(ErrorKind.Cli, "render w/h must be 0 or even integers in 16..=4096 (got ${w_in}x${h_in})")
+    }
+}
+
+priv fn vw_open<Rig: Painter>(scene: Scene<Rig>, size_raw: str, out_path: str) -> ViewWorker fails { Error } {
+    if out_path.len == 0 { fail err(ErrorKind.Cli, "expected --view-worker WxH OUT with non-empty output path") }
+    let (width, height) = parse_size_px(size_raw)?
+    if width.to_u64() > VW_DIM_MAX.to_u64() || height.to_u64() > VW_DIM_MAX.to_u64() {
+        fail err(ErrorKind.Cli, "--view-worker size '$size_raw' must be at most ${VW_DIM_MAX}x${VW_DIM_MAX}")
+    }
+    let spec = vw_spec(scene.spec, width, height)
+    ViewWorker {
+        width, height, out: out_path.clone(), spec
+        shell: CaptureShell { window: ui.Window.headless(spec.theme), target_4x: 0 }
+        eval: EvalHarness.for_spec(scene.tl, spec), post: PostScratch.new()
+        pixels: std.bytes.Bytes.new(), pick_idx: pick_index_new()
+        reader: line_reader_new(), reply: std.bytes.Bytes.new()
+        accum_ok: std.os.target_os() == 1u8
+    }
+}
+
+priv fn vw_close(mut w: ViewWorker) needs { ui.WindowHost, Host } {
+    if w.accum_state.active { let _ = viewer_accum(0u32, 0u32); w.accum_state = VwAccum {} }
+    if w.shell_open {
+        w.shell.close()
+        w.shell_open = false
+    }
+}
+
+priv fn vw_bad_json(at: u64, field: Option<str>, expected: str) -> Error {
+    if field is .Some(f) && f.len() > 0 { err(ErrorKind.Cli, "invalid request at byte $at (field '$f'): expected $expected") }
+    else { err(ErrorKind.Cli, "invalid request at byte $at: expected $expected") }
+}
+
+priv fn vw_bool_str(v: bool) -> str { if v { "true" } else { "false" } }
+
+priv fn vw_set_err(mut reply: std.bytes.Bytes, detail: str) {
+    reply.clear()
+    reply.push_str("{\"ok\":false,\"error\":${std.json.encode(detail)}}\n")
+}
+
+priv fn vw_kv_f32(mut out: std.bytes.Bytes, key: str, value: f32) {
+    out.push_str(",\"$key\":")
+    glbe_f32(mut out, value)
+}
+
+priv fn vw_write_reply(bytes: [u8]) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write viewer worker reply")
+    }
+}
+
+priv fn vw_parse_accum(s: str) -> u32 fails { Error } {
+    if s == "off" { 0u32 }
+    else if s == "reset" { 1u32 }
+    else if s == "add" { 2u32 }
+    else { fail err(ErrorKind.Cli, "render accum must be \"off\", \"reset\", or \"add\" (got ${std.json.encode(s)})") }
+}
+
+/// Request-side flags and starting sample index for progressive accumulation selection.
+@derive(Copy)
+priv struct VwAccumQuery { want: u32, supported: bool, has_3d: bool, start: u32 }
+
+priv fn vw_pose_matches(a: VwPoseKey, b: VwPoseKey) -> bool {
+    a.frame == b.frame && a.w == b.w && a.h == b.h && a.yaw == b.yaw
+        && a.elevation == b.elevation && a.distance == b.distance && a.lift == b.lift
+        && a.pan_x == b.pan_x && a.pan_y == b.pan_y && a.pan_z == b.pan_z && a.free == b.free
+}
+
+priv fn vw_accum_mode(q: VwAccumQuery, pose: VwPoseKey, st: VwAccum) -> u32 {
+    if q.want == 0u32 || !q.supported || !q.has_3d { return 0u32 }
+    if q.want == 2u32 && st.active && st.spp == q.start && vw_pose_matches(st.pose, pose) { 2u32 } else { 1u32 }
+}
+
+priv fn vw_apply_spp_cap(mut s: Scene3D, spp_in: u32) {
+    if s.params.len() < CAM_WORDS || spp_in == 0u32 { return }
+    let spp = (if spp_in > VW_SPP_MAX { VW_SPP_MAX } else { spp_in }).to_f32()
+    s.params[VO_CAM_SPP] = spp
+    s.params[CAM_IN_EDGE_SPP] = vo_cap_spp(s.params[CAM_IN_EDGE_SPP], spp, true)
+    s.params[CAM_EDGE_SPP] = vo_cap_spp(s.params[CAM_EDGE_SPP], spp, true)
+    s.params[VO_CAM_OPAQUE_SPP] = vo_cap_spp(s.params[VO_CAM_OPAQUE_SPP], spp, true)
+    s.params[VO_CAM_MIN_SPP] = vo_cap_spp(s.params[VO_CAM_MIN_SPP], spp, false)
+}
+
+priv fn vw_apply_3d_overrides(orbit: OrbitState, spp: u32, progressive: bool, mut s: Scene3D) {
+    orbit_apply_scene3d(orbit, mut s)
+    if orbit_is_draft(orbit) || s.params.len() < CAM_WORDS { return }
+    vw_apply_spp_cap(mut s, spp)
+    if !progressive { return }
+    // Keep one transport specialization across the entire prefix. Switching
+    // on the filter for just the last sample changes split-glass transport.
+    s.params[CAM_DENOISE_PASSES] = 0.0
+    s.params[VO_CAM_ADAPTIVE_ERROR] = 0.0
+    s.params[CAM_IN_EDGE_SPP] = 0.0
+    s.params[CAM_EDGE_SPP] = 0.0
+    s.params[VO_CAM_OPAQUE_SPP] = 0.0
+    s.temporal = .None
+    s.params[VO_CAM_HIST_COUNT] = 0.0
+    s.params[VO_CAM_HIST_GAMMA] = 0.0
+    s.params[VO_CAM_HIST_EXTRA] = 0.0
+}
+
+/// Control-only call to the existing trace host. With no input or output
+/// slices BmControlViewer carries (mode, first Sobol sample) instead of a size.
+priv fn viewer_accum(mode: u32, start: u32) -> bool needs { Host } {
+    if std.os.target_os() != 1u8 { return false }
+    let out: [f32; 0] = []
+    Host.pathtrace_control([], [], [], [], [], mode, start, 256u32, mut out) != 0
+}
+
+priv fn vw_ensure_shell<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, width: EvenPx, height: EvenPx)
+    needs { ui.WindowHost, Host } fails { Error } {
+    let need_resize = width != w.width || height != w.height
+    if w.shell_open && !need_resize { return }
+    let next_spec = vw_spec(scene.spec, width, height)
+    let bytes = next_spec.frame_bytes()
+    if need_resize {
+        vw_close(mut w)
+        w.has_rendered = false
+    }
+    let next_shell = open_headless_for(next_spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if next_shell.host_handle() == 0 {
+        fail err(ErrorKind.Host, "failed to open headless Metal shell for viewer worker")
+    }
+    if w.pixels.len() < bytes { w.pixels = std.bytes.Bytes.zeroed(bytes) }
+    if need_resize {
+        w.eval = EvalHarness.for_spec(scene.tl, next_spec)
+        w.width = width; w.height = height; w.spec = next_spec
+    }
+    w.shell = move next_shell
+    w.shell_open = true
+}
+
+priv fn vw_scene_spp(s: Scene3D) -> u32 {
+    if s.params.len() < CAM_WORDS || !(s.params[VO_CAM_SPP] >= 1.0) { return 0u32 }
+    std.num.min<f32>(s.params[VO_CAM_SPP], VW_SPP_MAX.to_f32()).to_u32()
+}
+
+priv fn vw_detect_has_3d<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>) -> bool {
+    if w.known_has_3d is .Some(flag) { return flag }
+    let has_3d = if w.has_rendered && w.rendered_frame == 0u64 {
+        w.eval.stage.scene3d.params.len() >= CAM_WORDS
+    } else if !w.has_rendered {
+        eval_scene_frame_into(scene, 0u64, 0u64, SfText {}, mut w.eval.stage, mut w.eval.slab, mut w.eval.scratch, mut w.eval.fb)
+        w.known_spp = vw_scene_spp(w.eval.stage.scene3d)
+        w.eval.stage.scene3d.params.len() >= CAM_WORDS
+    } else {
+        let (stage, slab, scratch, fb) = EvalHarness.for_spec(scene.tl, scene.spec).split()
+        eval_scene_frame_into(scene, 0u64, 0u64, SfText {}, mut stage, mut slab, mut scratch, mut fb)
+        w.known_spp = vw_scene_spp(stage.scene3d)
+        stage.scene3d.params.len() >= CAM_WORDS
+    }
+    w.known_has_3d = .Some(has_3d)
+    has_3d
+}
+
+priv fn vw_handle_info<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>) {
+    let has_3d = vw_detect_has_3d(mut w, scene)
+    let progressive = has_3d && w.accum_ok
+    let fps = scene.spec.fps
+    let total = total_frames_for(scene.duration_ns, fps)
+    w.reply.clear()
+    w.reply.push_str("{\"ok\":true,\"title\":${std.json.encode(scene.title)},")
+    w.reply.push_str("\"fps\":${fps.to_u64()},\"total_frames\":$total,\"duration_ns\":${scene.duration_ns},")
+    w.reply.push_str("\"width\":${scene.spec.width_px.to_u64()},\"height\":${scene.spec.height_px.to_u64()},")
+    w.reply.push_str("\"has_3d\":${vw_bool_str(has_3d)},\"viewer_controls\":true,")
+    w.reply.push_str("\"part_count\":${viewer_part_count(w.eval.stage.scene3d)},")
+    w.reply.push_str("\"progressive\":${vw_bool_str(progressive)},\"spp\":${w.known_spp.to_u64()},\"beats\":[")
+    for i in 0..scene.tl.beats.len() {
+        if i > 0 { w.reply.push_byte(',') }
+        let b = scene.tl.beats[i]
+        w.reply.push_str("{\"name\":${std.json.encode(b.name)},\"frame\":${cut_frame(b.at_ns, fps)},\"at_ns\":${b.at_ns}}")
+    }
+    w.reply.push_str("]}\n")
+}
+
+priv fn vw_handle_render<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, line: [u8])
+    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    let req = try { std.json.decode_bytes<VwRenderReq>(line)? } catch {
+        std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
+    }
+    if !std.f32.is_finite(req.yaw) || !std.f32.is_finite(req.elevation)
+        || !std.f32.is_finite(req.distance) || !std.f32.is_finite(req.lift)
+        || !std.f32.is_finite(req.pan_x) || !std.f32.is_finite(req.pan_y) || !std.f32.is_finite(req.pan_z) {
+        fail err(ErrorKind.Cli, "render camera parameters must be finite")
+    }
+    if !(req.distance > 0.0f32) { fail err(ErrorKind.Cli, "render distance must be positive") }
+    if req.spp > VW_SPP_MAX { fail err(ErrorKind.Cli, "render spp must be in 0..=$VW_SPP_MAX") }
+    if req.sample_start > VW_SPP_MAX { fail err(ErrorKind.Cli, "render sample_start must be in 0..=$VW_SPP_MAX") }
+    if req.target_spp > VW_SPP_MAX { fail err(ErrorKind.Cli, "render target_spp must be in 0..=$VW_SPP_MAX") }
+    let want_accum = vw_parse_accum(req.accum)?
+    let (width, height) = vw_parse_resize(req.w, req.h, w.width, w.height)?
+    vw_ensure_shell(mut w, scene, width, height)?
+    let frame = vw_clamp_frame(req.frame, total_frames_for(scene.duration_ns, w.spec.fps))
+    let t_ns = frame_to_ns(frame, w.spec.fps)
+    let orbit = OrbitState {
+        yaw: req.yaw, elevation: req.elevation, distance: req.distance, lift: req.lift
+        pan_x: req.pan_x, pan_y: req.pan_y, pan_z: req.pan_z, free: req.free
+        quality: if req.draft { .Draft } else { .Settled }
+    }
+    let pose = VwPoseKey {
+        frame: frame, w: width.to_u64(), h: height.to_u64(),
+        yaw: req.yaw, elevation: req.elevation, distance: req.distance, lift: req.lift,
+    }
+    pose.pan_x = req.pan_x
+    pose.pan_y = req.pan_y
+    pose.pan_z = req.pan_z
+    pose.free = req.free
+    w.has_rendered = false
+    w.eval.stage.scene3d.capture_view = orbit_view(orbit)
+    eval_scene_frame_host_into(scene, frame, t_ns, w.shell.window, mut w.eval.stage, mut w.eval.slab, mut w.eval.scratch, mut w.eval.fb)
+    let has_3d = w.eval.stage.scene3d.params.len() >= CAM_WORDS
+    if frame == 0u64 && w.known_has_3d.is_none() { w.known_has_3d = .Some(has_3d) }
+    if has_3d && w.known_spp == 0u32 { w.known_spp = vw_scene_spp(w.eval.stage.scene3d) }
+    let boom_radius = 1.0f32
+    let floor: Option<f32> = if has_3d { scene3d_floor_min_elev(w.eval.stage.scene3d, req.elevation) } else { .None }
+    let accum_mode = if req.draft { 0u32 } else {
+        vw_accum_mode(
+            VwAccumQuery { want: want_accum, supported: w.accum_ok, has_3d: has_3d, start: req.sample_start }, pose, w.accum_state,
+        )
+    }
+    let accum_start = if accum_mode == 2u32 { req.sample_start } else { 0u32 }
+    let accum_total = 0u32
+    if has_3d {
+        boom_radius = scene3d_boom_radius(w.eval.stage.scene3d)
+        vw_apply_3d_overrides(orbit, req.spp, accum_mode != 0u32, mut w.eval.stage.scene3d)
+        if accum_mode != 0u32 {
+            let batch = vw_scene_spp(w.eval.stage.scene3d)
+            if batch > VW_SPP_MAX - accum_start { fail err(ErrorKind.Cli, "viewer sample range exceeds $VW_SPP_MAX") }
+            accum_total = accum_start + batch
+            if req.target_spp != 0u32 && accum_total > req.target_spp {
+                fail err(ErrorKind.Cli, "viewer sample range exceeds target_spp")
+            }
+        }
+    }
+    // Draft is accumulation-off with the interactive quality settings
+    // locked, even when the parent has offline renderer overrides.
+    let control_mode = if req.draft { 4u32 } else { accum_mode }
+    if w.accum_ok && !viewer_accum(control_mode, accum_start) {
+        fail err(ErrorKind.Host, "could not set viewer sample range")
+    }
+    w.accum_state = VwAccum {}
+    let bytes = w.spec.frame_bytes()
+    let dst = w.pixels.slice_mut(0, bytes)
+    // Shared BGRA8 capture path covers both post-processed/3D and plain 2D frames
+    // (matching `SceneReader.read_view` and `render_crop`).
+    let armed = req.interruptible && accum_mode != 0u32
+    if armed { let _ = Host.viewer_slice(1u32) }
+    let problem: Option<Error> = try {
+        capture_scene_bgra(
+            scene, w.spec, t_ns, mut w.shell, mut w.eval.stage, mut w.eval.slab, mut w.eval.scratch, mut w.eval.fb, mut w.post,
+            mut dst,
+        )?
+        .None
+    } catch { e => .Some(e) }
+    if armed && Host.viewer_slice(0u32) != 0u32 {
+        w.reply.clear()
+        w.reply.push_str("{\"ok\":true,\"cancelled\":true}\n")
+        return
+    }
+    if problem is .Some(e) { fail e }
+    vw_publish(w, req.selected_part)?
+    w.has_rendered = true
+    w.rendered_frame = frame
+    if accum_mode != 0u32 { w.accum_state = VwAccum { active: true, spp: accum_total, pose } }
+    let now = std.sys.Clock.now()
+    let render_ms = if now >= t0 { (now - t0) / NS_PER_MS } else { 0u64 }
+    w.reply.clear()
+    w.reply.push_str("{\"ok\":true,\"frame\":$frame,\"t_ns\":$t_ns,")
+    w.reply.push_str("\"w\":${width.to_u64()},\"h\":${height.to_u64()},\"bytes\":$bytes,")
+    w.reply.push_str("\"accum_spp\":${accum_total.to_u64()},\"has_3d\":${vw_bool_str(has_3d)}")
+    if has_3d {
+        let cam_j = orbit_camera_json(orbit_camera(w.eval.stage.scene3d))
+        w.reply.push_str(",\"camera\":$cam_j,\"part_count\":${viewer_part_count(w.eval.stage.scene3d)}")
+    }
+    vw_kv_f32(mut w.reply, "boom_radius", boom_radius)
+    w.reply.push_str(",\"render_ms\":$render_ms")
+    if floor is .Some(m) { vw_kv_f32(mut w.reply, "min_elev_deg", m) }
+    if req.sets.len() > 0 { w.reply.push_str(",\"unsupported_sets\":${std.json.encode(req.sets)}") }
+    w.reply.push_str("}\n")
+}
+
+priv fn vw_handle_pick<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, line: [u8]) fails { Error } {
+    let req = try { std.json.decode_bytes<VwPickReq>(line)? } catch {
+        std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
+    }
+    if !std.f32.is_finite(req.u) || !std.f32.is_finite(req.v) { fail err(ErrorKind.Cli, "pick coordinates must be finite") }
+    if (req.w == 0u32) != (req.h == 0u32) { fail err(ErrorKind.Cli, "pick requires both w and h when specified") }
+    w.reply.clear()
+    if !w.has_rendered { w.reply.push_str("{\"ok\":true,\"hit\":false}\n"); return }
+    let pw = if req.w > 0u32 { req.w.to_f32() } else { w.width.to_f32() }
+    let ph = if req.h > 0u32 { req.h.to_f32() } else { w.height.to_f32() }
+    match pick_scene3d(mut w.pick_idx, scene.geometry, w.eval.stage.scene3d, req.u, req.v, pw, ph) {
+        .None => w.reply.push_str("{\"ok\":true,\"hit\":false}\n")
+        .Some(hit) => {
+            w.reply.push_str("{\"ok\":true,\"hit\":true,\"draw_index\":${hit.draw_index},\"mesh_id\":${hit.mesh_id}")
+            vw_kv_f32(mut w.reply, "wx", hit.world_pos.x)
+            vw_kv_f32(mut w.reply, "wy", hit.world_pos.y)
+            vw_kv_f32(mut w.reply, "wz", hit.world_pos.z)
+            vw_kv_f32(mut w.reply, "dist", hit.distance)
+            w.reply.push_str(",\"albedo\":"); glbe_vec3(mut w.reply, hit.albedo.x, hit.albedo.y, hit.albedo.z)
+            vw_kv_f32(mut w.reply, "rough", hit.roughness)
+            vw_kv_f32(mut w.reply, "metal", hit.metallic)
+            vw_kv_f32(mut w.reply, "trans", hit.transmission)
+            vw_kv_f32(mut w.reply, "ior", hit.ior)
+            vw_kv_f32(mut w.reply, "min_x", hit.world_min.x)
+            vw_kv_f32(mut w.reply, "min_y", hit.world_min.y)
+            vw_kv_f32(mut w.reply, "min_z", hit.world_min.z)
+            vw_kv_f32(mut w.reply, "max_x", hit.world_max.x)
+            vw_kv_f32(mut w.reply, "max_y", hit.world_max.y)
+            vw_kv_f32(mut w.reply, "max_z", hit.world_max.z)
+            w.reply.push_str("}\n")
+        }
+    }
+}
+
+priv fn vw_handle_export_glb<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, line: [u8])
+    needs { std.sys.Fs } fails { Error } {
+    let req = try { std.json.decode_bytes<VwGlbReq>(line)? } catch {
+        std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
+    }
+    if req.path.len == 0 { fail err(ErrorKind.Cli, "export_glb requires a non-empty path") }
+    let frame = vw_clamp_frame(req.frame, total_frames_for(scene.duration_ns, scene.spec.fps))
+    let (glb, stats) = if w.has_rendered && w.rendered_frame == frame {
+        export_scene_glb_stats(scene.geometry, w.eval.stage.scene3d)?
+    } else {
+        let t_ns = frame_to_ns(frame, scene.spec.fps)
+        let (stage, slab, scratch, fb) = EvalHarness.for_spec(scene.tl, scene.spec).split()
+        eval_scene_frame_into(scene, frame, t_ns, SfText {}, mut stage, mut slab, mut scratch, mut fb)
+        export_scene_glb_stats(scene.geometry, stage.scene3d)?
+    }
+    try { std.sys.Fs.write_atomic(req.path, glb.view_of())? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to write GLB to '${req.path}'")
+    }
+    w.reply.clear()
+    w.reply.push_str("{\"ok\":true,\"path\":${std.json.encode(req.path)},")
+    w.reply.push_str("\"nodes\":${stats.nodes},\"meshes\":${stats.meshes},\"tris\":${stats.tris},")
+    w.reply.push_str("\"materials\":${stats.materials},\"textures\":${stats.textures},\"bytes\":${stats.bytes}}\n")
+}
+
+priv fn vw_dispatch_line<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, raw: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } {
+    let line = if raw.len > 0 && raw[raw.len - 1] == '\r' { raw[0..(raw.len - 1)] } else { raw }
+    try {
+        if line.len == 0 { fail err(ErrorKind.Cli, "empty request line") }
+        let env = try { std.json.decode_bytes<VwEnvelope>(line)? } catch {
+            std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
+        }
+        if env.op == "info" { vw_handle_info(mut w, scene); true }
+        else if env.op == "render" { vw_handle_render(mut w, scene, line)?; true }
+        else if env.op == "select" { vw_select(mut w, line)?; true }
+        else if env.op == "pick" { vw_handle_pick(mut w, scene, line)?; true }
+        else if env.op == "export_glb" { vw_handle_export_glb(mut w, scene, line)?; true }
+        else if env.op == "quit" { w.reply.clear(); w.reply.push_str("{\"ok\":true}\n"); false }
+        else { fail err(ErrorKind.Cli, "unknown op ${std.json.encode(env.op)}") }
+    } catch {
+        Error { detail, .. } => { vw_set_err(mut w.reply, detail); true }
+    }
+}
+
+priv fn run_view_worker<Rig: Painter>(scene: Scene<Rig>, size_raw: str, out_path: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let w = vw_open(scene, size_raw, out_path)?
+    defer {
+        vw_close(mut w)
+        // End the immutable-bank lease even when the last exposure was a Draft.
+        if w.accum_ok { let _ = viewer_accum(3u32, 0u32) }
+    }
+    let line = std.bytes.Bytes.new()
+    loop {
+        match read_line(mut w.reader, mut line, VW_LINE_MAX, "cannot read viewer worker request")? {
+            .Eof => break
+            .TooLong => { vw_set_err(mut w.reply, "request line exceeds $VW_LINE_MAX bytes"); vw_write_reply(w.reply.view_of())? }
+            .Unterminated => { vw_set_err(mut w.reply, "unterminated request line"); vw_write_reply(w.reply.view_of())?; break }
+            .Line => {
+                let keep = vw_dispatch_line(mut w, scene, line.view_of())
+                vw_write_reply(w.reply.view_of())?
+                if !keep { break }
+            }
+        }
+    }
+}
+
+priv fn run_view_worker_args<Rig: Painter>(scene: Scene<Rig>, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host } {
+    try {
+        if args.len() != 3 || !view_worker_requested(args) { fail err(ErrorKind.Cli, "expected --view-worker WxH OUT") }
+        run_view_worker(scene, args[1], args[2])?
+        0u8
+    } catch {
+        Error { kind, detail } => { std.sys.Stdio.eprintln("bloodshot error [$kind]: $detail"); 1u8 }
+    }
+}

@@ -1,0 +1,546 @@
+/// Headless, source-frame-indexed anchor analysis. ffmpeg receives argv, never a
+/// shell command, and returns packed greyscale PGM frames. Each image carries its
+/// dimensions, so the clip needs neither a second probing tool nor a guessed FPS.
+namespace bloodshot
+
+@derive(cli.Command)
+priv struct TrackCli {
+    @cli.Command(long: "input", help: "Local video file (first video stream, encoded orientation)")
+    input: str
+    @cli.Command(long: "from", help: "Zero-based first source frame, inclusive", default: "0")
+    start: u64
+    @cli.Command(long: "to", help: "Zero-based end source frame, exclusive (up to 100000 frames per run)")
+    end: u64
+    @cli.Command(long: "reference", help: "Absolute picture at which the ROI is drawn (default --from)")
+    reference: Option<u64>
+    @cli.Command(long: "roi", help: "Source rectangle x,y,w,h for placement; also the initial search area unless --mask is supplied")
+    roi: str
+    @cli.Command(long: "model", help: "translation | similarity | affine | homography | surface | cylinder", default: "similarity")
+    model: str
+    @cli.Command(long: "grid", help: "Surface or cylinder: vertices per axis, 5 or 9 (default 9)")
+    grid: Option<u64>
+    @cli.Command(long: "wall", help: "Cylinder only: top_x,top_y,radius,bottom_x,bottom_y,radius[,degrees,interior,max_gap]")
+    wall: Option<str>
+    @cli.Command(long: "mask", help: "Local v1 JSON file of include and subtract polygons in source pixels")
+    mask: Option<str>
+    @cli.Command(long: "recover", help: "Homography only: verify against the reference and require two consecutive matches to recover")
+    recover: bool
+    @cli.Command(long: "adaptive", help: "Homography only: follow a textured surface with alternate reference frames")
+    adaptive: bool
+}
+
+@derive(Copy)
+priv enum TrackMode {
+    Anchor { model: TrackModel }
+    Surface { axis: u64, wall: Option<[f64; 9]> }
+}
+
+// Two transverse sections bound the texture, independently of the artwork ROI.
+priv fn track_wall(raw: str) -> [f64; 9] fails { Error } {
+    let wall: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.81, 5.0]
+    let start: u64 = 0
+    let n: u64 = 0
+    for i in 0..(raw.len + 1) {
+        if i < raw.len && raw.byte(i) != ',' { continue }
+        if start == i || n >= 9 { fail err(ErrorKind.Cli, "invalid_wall") }
+        let number = raw[start..i].trim().clone()
+        let value = try { std.num.parse_f64(number)? } catch {
+            _ => fail err(ErrorKind.Cli, "invalid_wall")
+        }
+        if !std.f64.is_finite(value) { fail err(ErrorKind.Cli, "invalid_wall") }
+        wall[n] = value
+        start = i + 1
+        n += 1
+    }
+    if n < 6 { fail err(ErrorKind.Cli, "invalid_wall") }
+    wall
+}
+
+priv fn track_mode(opts: TrackCli) -> TrackMode fails { Error } {
+    if opts.adaptive {
+        if opts.model != "homography" { fail err(ErrorKind.Cli, "adaptive_requires_homography") }
+        if opts.recover { fail err(ErrorKind.Cli, "adaptive_incompatible_with_recover") }
+    }
+    if opts.wall.is_some() && opts.model != "cylinder" { fail err(ErrorKind.Cli, "wall_requires_cylinder") }
+    if opts.model == "surface" || opts.model == "cylinder" {
+        if opts.mask.is_some() || opts.recover { fail err(ErrorKind.Cli, "surface_incompatible_with_mask_or_recover") }
+        let count = opts.end - opts.start
+        if count < 2 || count > 10_000 { fail err(ErrorKind.Cli, "invalid_range") }
+        let axis = opts.grid ?? 9
+        if axis != 5 && axis != 9 { fail err(ErrorKind.Cli, "invalid_grid") }
+        if opts.model == "cylinder" {
+            let .Some(raw) = opts.wall else { fail err(ErrorKind.Cli, "cylinder_requires_wall") }
+            return .Surface { axis, wall: .Some(track_wall(raw)?) }
+        }
+        return .Surface { axis, wall: .None }
+    }
+    if opts.grid is .Some(_) { fail err(ErrorKind.Cli, "grid_requires_surface") }
+    let model = track_model(opts.model)?
+    if opts.recover && model != .Homography { fail err(ErrorKind.Cli, "recover_requires_homography") }
+    if opts.recover && opts.mask.is_some() { fail err(ErrorKind.Cli, "recover_incompatible_with_mask") }
+    .Anchor { model }
+}
+
+priv fn track_model(name: str) -> TrackModel fails { Error } {
+    if name == "translation" { return .Translation }
+    if name == "similarity" { return .Similarity }
+    if name == "affine" { return .Affine }
+    if name == "homography" { return .Homography }
+    fail err(ErrorKind.Cli, "invalid_model")
+}
+
+priv fn track_roi(raw: str) -> TrackRegion fails { Error } {
+    if raw.contains("@") { fail err(ErrorKind.Cli, "invalid_roi") }
+    let crop = try { parse_crop_spec(raw, "0", Fps(1u32))? } catch {
+        Error { .. } => fail err(ErrorKind.Cli, "invalid_roi")
+    }
+    TrackRegion { x: crop.x, y: crop.y, w: crop.w, h: crop.h }
+}
+
+priv fn track_local_file(input: str) -> str needs { std.sys.Fs } fails { Error } {
+    if input.len == 0 || input == "-" || input.contains("://") || input.starts_with("pipe:") || input.starts_with("file:") {
+        fail err(ErrorKind.Cli, "local_file_required")
+    }
+    let path = try { std.sys.Fs.resolve(input)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "input_unavailable")
+    }
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "input_unavailable")
+    }
+    if !(stat.kind is .File) { fail err(ErrorKind.Cli, "local_file_required") }
+    path
+}
+
+/// Count decoded pictures rather than seeking by timestamp or resampling to a
+/// nominal rate. Only file input is allowed, including in nested demuxers.
+priv fn track_decode_command(path: str, first: u64, end: u64, writer: i32) -> std.sys.Command {
+    let command = std.sys.command("ffmpeg")
+    command.args = [
+        "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-noautorotate", "-i", path.clone(),
+        "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "trim=start_frame=$first:end_frame=$end,format=gray",
+        "-frames:v", "${end - first}", "-fps_mode", "passthrough", "-c:v", "pgm", "-f", "image2pipe", "pipe:$writer"
+    ]
+    // Only the PGM pipe is drained during tracking. Never let diagnostics fill
+    // a second pipe while we wait for a frame.
+    command.stdout = .Null
+    command.stderr = .Null
+    command
+}
+
+/// PipeChild owns the process group but has no streaming stdout reader. Let
+/// ffmpeg inherit just the write end of our pipe and target it by descriptor.
+priv fn track_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if std.os.target_os() == 2u8 { fail err(ErrorKind.Io, "posix_pipe_unavailable") }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    try {
+        std.sys.ProcSys.pipe(mut pair)?
+        std.sys.close_on_exec(pair.read)?
+        if pair.write < 3 {
+            // F_DUPFD: keep the writer above spawn's stdin/stdout/stderr actions.
+            let high = std.os.Libc.fcntl(pair.write, 0, 3)?
+            std.sys.close_raw(pair.write)
+            pair.write = high
+        }
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail err(ErrorKind.Io, "ffmpeg_unavailable")
+        }
+    }
+    pair
+}
+
+@derive(Copy)
+pub struct TrackReader { pub fd: i32, pub eof: bool = false }
+
+/// A stalled decoder must not leave the command hanging. Bound inactivity,
+/// not the whole run: a long range may legitimately take many minutes.
+priv fn track_read(mut r: TrackReader, mut dst: [u8]) -> u64 needs { std.os.Libc, Host } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let got = Host.track_read(mut dst)
+        if got == -2 { fail err(ErrorKind.Io, "decode_timeout") }
+        if got < 0 { fail err(ErrorKind.Io, "decode_failed") }
+        if got == 0 { r.eof = true }
+        return got.to_u64()
+    }
+    let fds = std.os.poll_batch(r.fd, std.os.POLLIN)
+    loop {
+        let ready = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 120_000)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail err(ErrorKind.Io, "decode_failed")
+            }
+        }
+        if ready == 0 { fail err(ErrorKind.Io, "decode_timeout") }
+        break
+    }
+    let n = try { std.sys.read_raw(r.fd, mut dst)? } catch {
+        std.os.Errno { .. } => fail err(ErrorKind.Io, "decode_failed")
+    }
+    if n == 0 { r.eof = true }
+    n
+}
+
+priv fn track_header_byte(mut r: TrackReader) -> u8 needs { std.os.Libc, Host } fails { Error } {
+    let byte: [u8; 1] = [0]
+    if track_read(mut r, mut byte)? == 0 { fail err(ErrorKind.Io, "invalid_frame") }
+    byte[0]
+}
+
+/// ffmpeg emits exactly "P5\nW H\n255\n". Read no further: the next byte
+/// may be a whitespace-valued pixel. Both dimensions fit in four digits.
+priv fn track_header(mut r: TrackReader) -> (u64, u64) needs { std.os.Libc, Host } fails { Error } {
+    let first: [u8; 1] = [0]
+    if track_read(mut r, mut first)? == 0 { fail err(ErrorKind.Io, "range_out_of_bounds") }
+    if first[0] != 'P' || track_header_byte(mut r)? != '5' || track_header_byte(mut r)? != '\n' {
+        fail err(ErrorKind.Io, "invalid_frame")
+    }
+    let dims: [u64; 2] = [0; 2]
+    for i in 0..2 {
+        let c = track_header_byte(mut r)?
+        for digit in 0..4 {
+            if c < '0' || c > '9' { break }
+            dims[i] = dims[i] * 10 + (c - '0').to_u64()
+            c = track_header_byte(mut r)?
+        }
+        if dims[i] > 8192 || (c >= '0' && c <= '9') { fail err(ErrorKind.Io, "unsupported_dimensions") }
+        let sep = if i == 0 { ' ' } else { '\n' }
+        if dims[i] == 0 || c != sep { fail err(ErrorKind.Io, "invalid_frame") }
+    }
+    for expected in b"255\n" {
+        if track_header_byte(mut r)? != expected { fail err(ErrorKind.Io, "invalid_frame") }
+    }
+    (dims[0], dims[1])
+}
+
+priv fn track_pixels(mut r: TrackReader, mut gray: Vec<u8>) needs { std.os.Libc, Host } fails { Error } {
+    let size = gray.len()
+    let at: u64 = 0
+    while at < size {
+        let tail: [u8] = std.buf.slice_u8_mut(mut gray.items, at, size)
+        let n = track_read(mut r, mut tail)?
+        if n == 0 { fail err(ErrorKind.Io, "short_frame") }
+        at += n
+    }
+}
+
+priv fn track_loss_code(reason: AnchorLoss) -> str {
+    match reason {
+        AnchorLoss.NoFeatures => "no_features"
+        AnchorLoss.TooFewPoints => "too_few_points"
+        AnchorLoss.Degenerate => "degenerate"
+        AnchorLoss.WeakConsensus => "weak_consensus"
+        AnchorLoss.OutsideFrame => "outside_frame"
+    }
+}
+
+priv fn track_append_json(mut out: str, frame: u64, sample: AnchorSample) {
+    out.push("{\"frame\":$frame,\"matches\":${sample.matches},\"inliers\":${sample.inliers},\"confidence\":${sample.confidence},")
+    match sample.state {
+        AnchorState.Tracked { transform: t, center, rms_px } => {
+            out.push("\"status\":\"tracked\",\"reason\":null,\"rms_px\":$rms_px,")
+            out.push("\"motion\":[[${t.a},${t.b},${t.tx}],[${t.c},${t.d},${t.ty}],[${t.p},${t.q},1]],")
+            out.push("\"center\":{\"x\":${center.x},\"y\":${center.y}}}")
+        }
+        AnchorState.Lost { reason } => {
+            out.push("\"status\":\"lost\",\"reason\":\"${track_loss_code(reason)}\",\"rms_px\":null,\"motion\":null,\"center\":null}")
+        }
+    }
+}
+
+/// A pass owns the two rasterized masks bracketing the current step. Keys
+/// always use source picture numbers, including on the reverse walk.
+priv struct TrackPass {
+    tracker: AnchorTracker
+    support: [TrackSupport; 2]
+}
+
+priv fn TrackPass.new(move first: GrayImage, roi: TrackRegion, model: TrackModel, mask: TrackMask, frame: u64)
+    -> TrackPass fails { Error } {
+    let w = first.width
+    let h = first.height
+    let support: [TrackSupport; 2] = [TrackSupport.new(mask, w, h), TrackSupport.new(mask, w, h)]
+    if !support[0].draw(mask, frame) { fail err(ErrorKind.Cli, "invalid_interpolated_mask $frame") }
+    let tracker = try { AnchorTracker.with_support(move first, roi, model, support[0])? } catch {
+        e => fail err(ErrorKind.Io, "invalid_frame")
+    }
+    TrackPass { tracker: move tracker, support: move support }
+}
+
+priv fn track_advance(mut pass: TrackPass, mask: TrackMask, frame: u64, gray: [u8]) -> AnchorSample fails { Error } {
+    if !pass.support[1].draw(mask, frame) { fail err(ErrorKind.Cli, "invalid_interpolated_mask $frame") }
+    let sample = try { pass.tracker.advance_support(gray, pass.support[0], pass.support[1])? } catch {
+        e => fail err(ErrorKind.Io, "invalid_frame")
+    }
+    std.slice.swap<TrackSupport>(mut pass.support, 0, 1)
+    sample
+}
+
+/// Read through the hero in decode order. Only the strictly earlier pictures
+/// need buffering; track_stream checks their pixel budget before allocation.
+pub fn TrackReader.read_hero(mut reader: TrackReader, mut hero: GrayImage, count: u64)
+    -> Vec<Vec<u8>> needs { std.os.Libc, Host } fails { Error } {
+    let w = hero.width
+    let h = hero.height
+    let prefix: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let gray = Vec.filled(w * h, 0u8)
+        track_pixels(mut reader, mut gray)?
+        prefix.push(move gray)
+        let (width, height) = track_header(mut reader)?
+        if width != w || height != h { fail err(ErrorKind.Io, "dimensions_changed") }
+    }
+    track_pixels(mut reader, mut hero.pixels)?
+    prefix
+}
+
+/// Drop the prefix and reverse tracker before building the forward tracker.
+priv fn hero_prefix(mut reader: TrackReader, mut hero: GrayImage, count: u64, reference: u64,
+    roi: TrackRegion, model: TrackModel, mask: TrackMask, opts: TrackCli) -> Vec<AnchorSample> needs {
+        std.os.Libc, Host
+    } fails { Error } {
+    let prefix = reader.read_hero(mut hero, count)?
+    let observations: Vec<AnchorSample> = Vec.with_capacity(count)
+    if count == 0 { return move observations }
+    if opts.adaptive {
+        let plane = TrackPlane.new(hero, roi, mask, reference)?
+        defer plane.close()
+        let _ = plane.advance(reference, hero.pixels.view_of())?
+        for step in 0..count {
+            observations.push(plane.advance(reference - 1 - step, prefix[count - 1 - step].view_of())?)
+        }
+        return move observations
+    }
+    if opts.recover {
+        let (reverse, _) = TrackRecovery.new(hero, roi)
+        for step in 0..count { observations.push(reverse.advance(prefix[count - 1 - step].view_of())) }
+        return move observations
+    }
+    let w = hero.width
+    let h = hero.height
+    let back = GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }
+    back.pixels.items.copy_from_slice(0, hero.pixels.view_of(), 0, w * h)
+    let direction = TrackPass.new(move back, roi, model, mask, reference)?
+    for step in 0..count {
+        let i = count - 1 - step
+        observations.push(track_advance(mut direction, mask, reference - 1 - step, prefix[i].view_of())?)
+    }
+    observations
+}
+
+pub fn TrackReader.next_frame(mut reader: TrackReader, w: u64, h: u64, mut gray: Vec<u8>)
+    needs { std.os.Libc, Host } fails { Error } {
+    let (width, height) = track_header(mut reader)?
+    if width != w || height != h { fail err(ErrorKind.Io, "dimensions_changed") }
+    track_pixels(mut reader, mut gray)?
+}
+
+priv fn track_stream(
+    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, mode: TrackMode
+) -> str needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
+    let (w, h) = track_header(mut reader)?
+    if !roi.fits(w, h) { fail err(ErrorKind.Cli, "roi_out_of_bounds") }
+    if opts.adaptive {
+        if roi.w < 64 || roi.h < 64 { fail err(ErrorKind.Cli, "invalid_roi") }
+        if w < 96 || h < 96 || w * h > 16_777_216 { fail err(ErrorKind.Io, "unsupported_dimensions") }
+    }
+    if mode is .Surface { axis, wall } {
+        if w * h > 16_777_216 { fail err(ErrorKind.Io, "unsupported_dimensions") }
+        // Surface spans end on a pixel center, unlike a half-open search box.
+        let span = if wall.is_some() { axis - 1 } else { 128u64 }
+        if roi.w < span || roi.h < span { fail err(ErrorKind.Cli, "invalid_roi") }
+        if roi.x + roi.w >= w || roi.y + roi.h >= h { fail err(ErrorKind.Cli, "roi_out_of_bounds") }
+    }
+    let hero = opts.reference ?? opts.start
+    let count = hero - opts.start
+    if count != 0 && (w * h > 8_847_360 || count > 536_870_912 / (w * h)) { fail err(ErrorKind.Cli, "reference_budget_exceeded") }
+    let first = GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }
+    let out = match mode {
+        TrackMode.Surface { axis, wall } => track_surface(mut reader, opts.start, opts.end, hero, roi, axis, wall, move first)?
+        TrackMode.Anchor { model } => track_anchors(mut reader, opts, roi, model, move first)?
+    }
+    let extra: [u8; 1] = [0]
+    if track_read(mut reader, mut extra)? != 0 { fail err(ErrorKind.Io, "invalid_frame") }
+    out
+}
+
+/// Reverse and forward directions share a seed, never their running state.
+priv fn track_anchors(mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, model: TrackModel, move first: GrayImage)
+    -> str needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
+    let w = first.width
+    let h = first.height
+    let hero = opts.reference ?? opts.start
+    let count = hero - opts.start
+    let mask = load_track_mask(opts.mask, w, h)?
+    let before = hero_prefix(mut reader, mut first, count, hero, roi, model, mask, opts)?
+    let out = "{\"version\":1,\"from\":${opts.start},\"to\":${opts.end},\"width\":$w,\"height\":$h,\"model\":\"${opts.model}\","
+    if count != 0 { out.push("\"reference\":$hero,") }
+    out.push("\"roi\":{\"x\":${roi.x},\"y\":${roi.y},\"w\":${roi.w},\"h\":${roi.h}},\"frames\":[")
+    for i in 0..count {
+        track_append_json(mut out, opts.start + i, before[count - 1 - i])
+        out.push(",")
+    }
+    if opts.adaptive {
+        let plane = TrackPlane.new(first, roi, mask, hero)?
+        defer plane.close()
+        for frame in hero..opts.end {
+            if frame != hero {
+                reader.next_frame(w, h, mut first.pixels)?
+                out.push(",")
+            }
+            track_append_json(mut out, frame, plane.advance(frame, first.pixels.view_of())?)
+        }
+    } else if opts.recover {
+        let (recovery, seed) = TrackRecovery.new(first, roi)
+        track_append_json(mut out, hero, seed)
+        // The frozen key owns its samples; reuse even the seed raster.
+        for frame in (hero + 1)..opts.end {
+            reader.next_frame(w, h, mut first.pixels)?
+            out.push(",")
+            track_append_json(mut out, frame, recovery.advance(first.pixels.view_of()))
+        }
+    } else {
+        let direction = TrackPass.new(move first, roi, model, mask, hero)?
+        track_append_json(mut out, hero, direction.tracker.sample())
+        let gray: Vec<u8> = Vec.filled(if opts.end - hero > 1 { w * h } else { 0 }, 0u8)
+        for frame in (hero + 1)..opts.end {
+            reader.next_frame(w, h, mut gray)?
+            let sample = track_advance(mut direction, mask, frame, gray.view_of())?
+            out.push(",")
+            track_append_json(mut out, frame, sample)
+        }
+    }
+    out.push("]}\n")
+    out
+}
+
+/// Publish only after EOF and a clean exit. On early rejection, abort and reap
+/// the child even if it is still blocked writing a large frame to the pipe.
+priv fn track_clip(opts: TrackCli) -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if opts.start >= opts.end || opts.end > 2_147_483_647 || opts.end - opts.start > 100_000 {
+        fail err(ErrorKind.Cli, "invalid_range")
+    }
+    let hero = opts.reference ?? opts.start
+    if hero < opts.start || hero >= opts.end { fail err(ErrorKind.Cli, "invalid_reference") }
+    if hero - opts.start > 256 { fail err(ErrorKind.Cli, "reference_budget_exceeded") }
+    let roi = track_roi(opts.roi)?
+    let mode = track_mode(opts)?
+    let path = track_local_file(opts.input)?
+    if std.os.target_os() == 2u8 {
+        let opened = Host.track_open(path, opts.start, opts.end)
+        if opened == 0 { fail err(ErrorKind.Io, "ffmpeg_unavailable") }
+        let stream = TrackReader { fd: -1 }
+        let parsed = try track_stream(mut stream, opts, roi, mode)
+        let complete = Host.track_close(if stream.eof { 1u64 } else { 0u64 })
+        match parsed {
+            Result.Err(e) => fail e
+            Result.Ok(json) => {
+                if complete == 0 { fail err(ErrorKind.Io, "decode_failed") }
+                return json
+            }
+        }
+    }
+    let pair = track_pipe()?
+    let cmd = track_decode_command(path, opts.start, opts.end, pair.write)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail err(ErrorKind.Io, "ffmpeg_unavailable")
+        }
+    }
+    std.sys.close_raw(pair.write)
+    let reader = TrackReader { fd: pair.read }
+    let result = try track_stream(mut reader, opts, roi, mode)
+    std.sys.close_raw(pair.read)
+    if reader.eof {
+        let output = try { child.close()? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "decode_failed")
+        }
+        if !(output.status is std.sys.Exit.Code { code: 0u8 }) { fail err(ErrorKind.Io, "decode_failed") }
+    } else {
+        child.abort()
+    }
+    match result {
+        Result.Ok(json) => json
+        Result.Err(e) => fail e
+    }
+}
+
+pub fn run_track_cli() -> u8 needs { Host, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys } {
+    let parsed = try cli.parse_versioned<TrackCli>("track_points", "1", std.os.args())
+    match parsed {
+        Result.Err(usage) => {
+            let code = usage.code
+            let text = cli.show(usage)
+            if code == 0u8 {
+                if !bloodshot.write_stdout(text) { return 1u8 }
+            } else {
+                let _ = bloodshot.write_stdout("{\"error\":\"invalid_arguments\",\"detail\":${std.json.encode(text)}}\n")
+            }
+            code
+        }
+        Result.Ok(opts) => {
+            let result = try track_clip(opts)
+            match result {
+                Result.Ok(json) => if bloodshot.write_stdout(json) { 0u8 } else { 1u8 }
+                Result.Err(e) => {
+                    let _ = bloodshot.write_stdout("{\"error\":${std.json.encode(e.detail)}}\n")
+                    if e.kind is .Cli { 2u8 } else { 1u8 }
+                }
+            }
+        }
+    }
+}
+
+priv fn track_fixture(bytes: [u8]) -> TrackReader needs { std.os.Libc, std.sys.ProcSys, Host } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let ok = Host.track_fixture(bytes)
+        if ok == 0 { fail err(ErrorKind.Io, "fixture_failed") }
+        return TrackReader { fd: -1 }
+    }
+    let pair = track_pipe()?
+    let sent = try std.os.Libc.write(pair.write, bytes)
+    std.sys.close_raw(pair.write)
+    if !sent.is_ok() {
+        std.sys.close_raw(pair.read)
+        fail err(ErrorKind.Io, "fixture_failed")
+    }
+    TrackReader { fd: pair.read }
+}
+
+priv fn track_fixture_close(fd: i32) needs { std.os.Libc, Host } {
+    if std.os.target_os() == 2u8 {
+        let _ = Host.track_close(0)
+    } else {
+        std.sys.close_raw(fd)
+    }
+}
+
+test "track: greyscale packet boundaries preserve whitespace pixels and reject truncated frames" {
+    provide { std.os.Libc, std.sys.ProcSys, Host } {
+        let reader = track_fixture(b"P5\n2 1\n255\n\n P5\n2 1\n255\nx")?
+        let gray: Vec<u8> = Vec.filled(2, 0u8)
+        let first = try track_header(mut reader)
+        let pixels = try track_pixels(mut reader, mut gray)
+        let preserved = gray[0] == '\n' && gray[1] == ' '
+        let second = try track_header(mut reader)
+        let short = try track_pixels(mut reader, mut gray)
+        let missing = try track_header(mut reader)
+        track_fixture_close(reader.fd)
+        assert first.ok() is .Some((2, 1)) && second.ok() is .Some((2, 1))
+        assert pixels.is_ok() && preserved
+        assert short.err() is .Some(e) && e.detail == "short_frame"
+        assert missing.err() is .Some(e) && e.detail == "range_out_of_bounds"
+    }
+}
+
+test "track: oversized streamed dimensions fail before allocating a raster" {
+    provide { std.os.Libc, std.sys.ProcSys, Host } {
+        let reader = track_fixture(b"P5\n8193 1\n255\n")?
+        let size = try track_header(mut reader)
+        track_fixture_close(reader.fd)
+        assert size.err() is .Some(e) && e.detail == "unsupported_dimensions"
+    }
+}

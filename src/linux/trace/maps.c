@@ -1,0 +1,372 @@
+// Raw RGBA, RG16 slopes, RGBA16 normals, RGBA16F HDR, and encoded glTF views
+// share a one-based namespace. Colour and data roles must not share mip chains.
+// Decode sRGB *before* any filtering, and preserve slope, normal, and HDR
+// precision through the whole pyramid.
+#include "maps.h"
+#include "../../gpu/pathtrace_map_abi.h"
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <png.h>
+static void drop(Mips *p) {
+  for (unsigned j=0;j<p->levels;j++)
+    free(p->pixels[j]);
+  *p=(Mips){0};
+}
+static void dispose(Maps *m) {
+  if (!m) return;
+  for (unsigned i=0;i<m->used;i++)
+    for (int k=0;k<2;k++) {
+    drop(&m->images[i].role[k]);
+  }
+  free(m->images);
+  free(m->bytes);
+  free(m->dome.pixels);
+  free(m->dome.cdf);
+  free(m);
+}
+const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
+  Maps *old=*slot;
+  if (old && n==old->n && (!n || !memcmp(p,old->bytes,4ull*n))) {
+    for (unsigned i=0;i<old->used;i++)
+      old->images[i].wanted=old->images[i].prior=0;
+    return NULL;
+  }
+  unsigned count=0;
+  for (uint64_t i=0;i<n;) {
+    if (++count>BS_MAP_MAX_COUNT || i+2>n || !p[i+1]) return "invalid Scene3D map record";
+    uint32_t raw=p[i];
+    uint32_t flags=raw&BS_MAP_FLAGS_MASK;
+    if (flags&(flags-1u)) return "conflicting Scene3D 16-bit map flags";
+    bool wide=(raw&BS_MAP_WIDE_FLAGS)!=0, r16=(raw&BS_MAP_R16_BIT)!=0, vol3d=(raw&BS_MAP_VOL3D_BIT)!=0;
+    uint64_t w=raw&~(uint32_t)BS_MAP_FLAGS_MASK,h=p[i+1];
+    uint64_t vol_words=0;
+    if (!w) {
+      if (raw || h>INT32_MAX) return "oversized or truncated Scene3D map";
+    } else if (vol3d) {
+      uint64_t ny=h&BS_VOL3D_HEIGHT_MASK, nz=(h>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK;
+      bool vf16=(h&BS_VOL3D_F16_BIT)!=0;
+      if (w>BS_VOL3D_MAX_DIM || !ny || ny>BS_VOL3D_MAX_DIM || !nz || nz>BS_VOL3D_MAX_DIM)
+        return "oversized or truncated Scene3D 3D volume";
+      uint64_t vx=w*ny*nz;
+      if (vx>(vf16 ? (uint64_t)BS_MAP_MAX_WIDE_TEXELS : (uint64_t)BS_MAP_MAX_TEXELS))
+        return "oversized or truncated Scene3D 3D volume";
+      vol_words=vf16 ? 2*vx : vx;
+    } else {
+      if (w>BS_MAP_MAX_DIM || h>BS_MAP_MAX_DIM)
+        return "oversized or truncated Scene3D map";
+      uint64_t px=(uint64_t)w*(uint64_t)h;
+      if (px>(wide ? (uint64_t)BS_MAP_MAX_WIDE_TEXELS : (uint64_t)BS_MAP_MAX_TEXELS))
+        return "oversized or truncated Scene3D map";
+    }
+    uint64_t words=w ? (vol3d ? vol_words : wide ? 2*w*h : r16 ? (w*h+1)/2 : w*h) : (h+3)/4;
+    if (words>n-i-2)
+      return "oversized or truncated Scene3D map";
+    i+=2+words;
+  }
+  Maps *m=calloc(1,sizeof *m);
+  if (!m) return "Scene3D map allocation failed";
+  if (n) {
+    m->bytes=malloc(4ull*n);
+    m->images=calloc(count,sizeof(Image));
+    if (!m->bytes || !m->images) { dispose(m); return "Scene3D image bank allocation failed"; }
+    memcpy(m->bytes,p,4ull*n);
+    for (uint64_t i=0;i<n;) {
+      m->images[m->used++].record=m->bytes+i;
+      uint32_t raw=p[i];
+      bool wide=(raw&BS_MAP_WIDE_FLAGS)!=0, r16=(raw&BS_MAP_R16_BIT)!=0, vol3d=(raw&BS_MAP_VOL3D_BIT)!=0;
+      uint64_t w=raw&~(uint32_t)BS_MAP_FLAGS_MASK,h=p[i+1];
+      uint64_t step;
+      if (!w) step=(h+3)/4;
+      else if (vol3d) {
+        uint64_t vx=w*(h&BS_VOL3D_HEIGHT_MASK)*((h>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK);
+        step=(h&BS_VOL3D_F16_BIT) ? 2*vx : vx;
+      } else step=wide ? 2*w*h : r16 ? (w*h+1)/2 : w*h;
+      i+=2+step;
+    }
+  }
+  m->n=n;
+  m->version=old ? old->version+1 : 1;
+  dispose(old);
+  *slot=m;
+  return NULL;
+}
+static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
+  if (len>=8 && !png_sig_cmp(data,0,8)) {
+    png_image img={.version=PNG_IMAGE_VERSION};
+    if (!png_image_begin_read_from_memory(&img,data,len)) return NULL;
+    img.format=PNG_FORMAT_RGBA;
+    *w=img.width; *h=img.height;
+    uint32_t *p=(*w && *h && *w<=BS_MAP_MAX_DIM && *h<=BS_MAP_MAX_DIM && (uint64_t)(*w)*(*h)<=BS_MAP_MAX_TEXELS)
+      ? malloc(PNG_IMAGE_SIZE(img)) : NULL;
+    if (p && !png_image_finish_read(&img,NULL,p,0,NULL)) { free(p); p=NULL; }
+    png_image_free(&img);
+    return p;
+  }
+  if (len<3 || data[0]!=255 || data[1]!=216 || data[2]!=255) return NULL;
+  // libavcodec expects padding at the end of the bitstream. Never borrow the
+  // following record as padding, even for an aligned JPEG buffer view.
+  const AVCodec *codec=avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+  AVCodecContext *ctx=avcodec_alloc_context3(codec);
+  AVFrame *f=av_frame_alloc();
+  AVPacket *p=av_packet_alloc();
+  struct SwsContext *sws=NULL;
+  uint8_t *dst[4]={0};
+  if (!codec || !ctx || !p || !f) goto done;
+  ctx->max_pixels=BS_MAP_MAX_TEXELS;
+  if (avcodec_open2(ctx,codec,NULL)<0 || av_new_packet(p,len)<0) goto done;
+  memcpy(p->data,data,len);
+  if (avcodec_send_packet(ctx,p)<0 || avcodec_receive_frame(ctx,f)<0 || f->width<=0 || f->height<=0 ||
+  (uint32_t)f->width>BS_MAP_MAX_DIM || (uint32_t)f->height>BS_MAP_MAX_DIM || (uint64_t)f->width*f->height>BS_MAP_MAX_TEXELS)
+    goto done;
+  *w=f->width; *h=f->height;
+  sws=sws_getContext(*w,*h,f->format,*w,*h,AV_PIX_FMT_RGBA,SWS_BILINEAR,NULL,NULL,NULL);
+  if (!sws) goto done;
+  int stride[4]={(int)*w*4};
+  dst[0]=malloc(4ull*(*w)*(*h)+64);
+  if (dst[0] && sws_scale(sws,(const uint8_t *const *)f->data,f->linesize,0,*h,dst,stride)!=f->height) {
+    free(dst[0]); dst[0]=NULL;
+  }
+done:
+  sws_freeContext(sws);
+  av_frame_free(&f);
+  av_packet_free(&p);
+  avcodec_free_context(&ctx);
+  return (uint32_t *)dst[0];
+}
+// Match the *normalised* extent at every level, including the last cell.
+// For n=2m-1 and i in [0,m), the footprint starts at 2i-i/m, so the
+// three overlaps centred on 2i are i, m, m-i-1 in units of 1/m. There
+// is no edge extension or wrap in the restriction operator. A constant
+// (in particular a neutral 16-bit slope) passes through unchanged.
+static inline V restrict_x(const V *row,unsigned x,unsigned w) {
+  const V *p=row+2*x;
+  V result=*p;
+  if ((w&1) && x) result+=(p[-1]-*p)*((float)x/w);
+  if (2*x+1<w) result+=(p[1]-*p)*((w&1) ? (float)(w/2-x)/w : .5f);
+  return result;
+}
+static void reduce(const V *src,V *dst,unsigned w,unsigned h) {
+  unsigned nw=(w+1)/2,nh=(h+1)/2;
+  if (!(w&1) && !(h&1)) {
+    for (unsigned y=0;y<nh;y++)
+      for (unsigned x=0;x<nw;x++) {
+      const V *p=src+2*y*w+2*x;
+      dst[y*nw+x]=.25f*((p[0]+p[1])+(p[w]+p[w+1]));
+    }
+    return;
+  }
+  for (unsigned y=0;y<nh;y++) {
+    const V *row=src+2*y*w;
+    float before=(h&1) ? (float)y/h : 0,after=(h&1) ? (float)(h/2-y)/h : .5f;
+    for (unsigned x=0;x<nw;x++) {
+      V a=restrict_x(row,x,w),q=a;
+      if (before) q+=before*(restrict_x(row-w,x,w)-a);
+      if (after) q+=after*(restrict_x(row+w,x,w)-a);
+      dst[y*nw+x]=q;
+    }
+  }
+}
+static inline bool f16_invalid(uint16_t h) {
+  return (h&0x7c00u)==0x7c00u || ((h&0x8000u) && (h&0x7fffu));
+}
+static float f16_to_f32(uint16_t h) {
+  uint32_t sign=((uint32_t)h&0x8000u)<<16;
+  uint32_t exp=(h>>10)&0x1fu, frac=h&0x03ffu, bits;
+  if (!exp) {
+    if (!frac) bits=sign;
+    else {
+      int32_t e=113;
+      while (!(frac&0x0400u)) { frac<<=1; e--; }
+      bits=sign|((uint32_t)e<<23)|((frac&0x03ffu)<<13);
+    }
+  } else if (exp==0x1fu) {
+    bits=sign|0x7f800000u|(frac<<13);
+  } else {
+    bits=sign|((exp+(127u-15u))<<23)|(frac<<13);
+  }
+  float out;
+  memcpy(&out,&bits,sizeof out);
+  return out;
+}
+static const char *bind(Maps *m,float ref,bool color,bool current) {
+  if (!ref) return NULL;
+  if (!(ref>=1 && ref<BS_MAP_BIND_MAX && floorf(ref)==ref)) return "invalid Scene3D map binding";
+  unsigned id=(unsigned)ref & BS_MAP_BIND_MASK;
+  if (!id || id>m->used) return "unknown Scene3D map";
+  Image *image=m->images+id-1;
+  if (current) image->wanted|=1u<<color;
+  else image->prior|=1u<<color;
+  Mips *dst=image->role+color;
+  if (dst->levels) return NULL;
+  const uint32_t *r=image->record,*src=r+2;
+  uint32_t raw=r[0];
+  bool slope=(raw&BS_MAP_SLOPE_BIT)!=0, norm16=(raw&BS_MAP_NORM16_BIT)!=0, hdr16=(raw&BS_MAP_HDR16_BIT)!=0, r16=(raw&BS_MAP_R16_BIT)!=0;
+  if ((raw&BS_MAP_VOL3D_BIT)!=0) return "3D volume used as 2D Scene3D map";
+  if (slope && color) return "slope image used as Scene3D colour";
+  if (norm16 && color) return "normal16 image used as Scene3D colour";
+  if (r16 && color) return "r16 scalar image used as Scene3D colour";
+  unsigned w=raw&~(uint32_t)BS_MAP_FLAGS_MASK,h=r[1];
+  uint32_t *decoded=NULL;
+  if (!w) {
+    src=decoded=decode_view((const uint8_t *)src,h,&w,&h);
+    if (!src) return "cannot decode Scene3D embedded PNG/JPEG";
+  }
+  Mips p={.width=w,.height=h,.levels=1};
+  size_t count=(size_t)w*h;
+  p.pixels[0]=malloc(sizeof(V)*count);
+  if (!p.pixels[0]) { free(decoded); return "Scene3D image allocation failed"; }
+  if (norm16) {
+    for (size_t j=0;j<count;j++) {
+      uint32_t a=src[2*j], b=src[2*j+1];
+      p.pixels[0][j]=v3((a&65535u)/65535.f,(a>>16)/65535.f,(b&65535u)/65535.f);
+    }
+  } else if (hdr16) {
+    for (size_t j=0;j<count;j++) {
+      uint32_t a=src[2*j], b=src[2*j+1];
+      uint16_t c0=a&65535u, c1=a>>16, c2=b&65535u, c3=b>>16;
+      if (f16_invalid(c0) || f16_invalid(c1) || f16_invalid(c2) || f16_invalid(c3)) {
+        free(p.pixels[0]);
+        return "invalid Scene3D RGBA16F texel";
+      }
+      p.pixels[0][j]=v3(f16_to_f32(c0),f16_to_f32(c1),f16_to_f32(c2));
+    }
+  } else if (r16) {
+    for (size_t j=0;j<count;j++) {
+      uint32_t q=(src[j>>1]>>((j&1u)*16u))&65535u;
+      float v=q/65535.f;
+      p.pixels[0][j]=v3(v,v,v);
+    }
+  } else if (slope) {
+    for (size_t j=0;j<count;j++) {
+      uint32_t a=src[j];
+      p.pixels[0][j]=v3((a&65535u)/65535.f,(a>>16)/65535.f,1);
+    }
+  } else {
+    float table[256];
+    for (unsigned i=0;i<256;i++)
+      table[i]=color ? srgb_decode(i/255.f) : i/255.f;
+    for (size_t j=0;j<count;j++) {
+      uint32_t a=src[j];
+      p.pixels[0][j]=v3(table[a&255u],table[(a>>8)&255u],table[(a>>16)&255u]);
+    }
+  }
+  free(decoded);
+  while (w>1 || h>1) {
+    unsigned nw=(w+1)/2,nh=(h+1)/2;
+    V *from=p.pixels[p.levels-1],*to=malloc(sizeof(V)*nw*nh);
+    if (!to) {
+      for (unsigned k=0;k<p.levels;k++)
+        free(p.pixels[k]);
+      return "Scene3D mip allocation failed";
+    }
+    p.pixels[p.levels++]=to;
+    reduce(from,to,w,h);
+    w=nw; h=nh;
+  }
+  *dst=p;
+  return NULL;
+}
+const char *pt_bind(Maps *maps,const Material *m,bool current) {
+  if (m->finish.w==BS_DRAW_PLUME) return NULL;
+  static const unsigned slots[]={
+    40,45,41,42,44,46,7,77,87,
+    BS_DRAW_AUX_MAPS_OFFSET,BS_DRAW_AUX_MAPS_OFFSET+1,BS_DRAW_AUX_MAPS_OFFSET+2
+  };
+  for (unsigned i=0;i<12;i++) {
+    if (slots[i]==77 && m->finish.w==BS_DRAW_INSTANCE) continue;
+    if (slots[i]>=BS_DRAW_AUX_MAPS_OFFSET && m->finish.w!=BS_DRAW_INSTANCE) continue;
+    const char *e=bind(maps,m->values[slots[i]],i<2,current);
+    if (e) return e;
+  }
+  return NULL;
+}
+// Publish only the validated current bindings. History is validated too,
+// but a different map is a cut (history.c) and will never be traced here.
+// Keep decoded CPU mips for the packet plus a bounded set for undo.
+void pt_retain(Maps *m) {
+  size_t budget=128u<<20;
+  for (unsigned i=0;i<m->used;i++) {
+    Image *image=&m->images[i];
+    if (image->active!=image->wanted) {
+      image->active=image->wanted;
+      m->version++;
+    }
+    for (unsigned j=0;j<2;j++) {
+      if ((image->active|image->prior)&(1u<<j)) continue;
+      Mips *p=image->role+j;
+      unsigned w=p->width,h=p->height;
+      size_t bytes=0;
+      for (unsigned k=0;k<p->levels;k++) {
+        bytes+=sizeof(V)*w*h;
+        w=(w+1)/2; h=(h+1)/2;
+      }
+      if (bytes>budget) drop(p);
+      else budget-=bytes;
+    }
+  }
+}
+static inline unsigned wrap(int i,int n,unsigned mode) {
+  if ((unsigned)i<(unsigned)n) return i;
+  if (mode==1) return i<0 ? 0 : n-1;
+  int period=mode==2 ? 2*n : n;
+  i%=period;
+  if (i<0) i+=period;
+  return i>=n ? period-1-i : i;
+}
+static V sample(const Mips *p,unsigned mode,unsigned level,V2 uv) {
+  int w=(p->width+(1u<<level)-1)>>level,h=(p->height+(1u<<level)-1)>>level;
+  V2 xy=uv*(V2){w,h}-.5f;
+  int x=(int)floorf(xy.x),y=(int)floorf(xy.y);
+  const V *t=p->pixels[level];
+  if ((unsigned)x<(unsigned)(w-1) && (unsigned)y<(unsigned)(h-1)) {
+    t+=y*w+x;
+    return mix(mix(t[0],t[1],xy.x-x),mix(t[w],t[w+1],xy.x-x),xy.y-y);
+  }
+  int u=wrap(x,w,mode%3),a=wrap(x+1,w,mode%3);
+  int v=wrap(y,h,mode/3)*w,b=wrap(y+1,h,mode/3)*w;
+  return mix(mix(t[v+u],t[v+a],xy.x-x),mix(t[b+u],t[b+a],xy.x-x),xy.y-y);
+}
+V2 pt_tex_size(const Maps *m,float ref,bool color) {
+  unsigned id=(unsigned)ref;
+  const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
+  return (V2){(float)p->width,(float)p->height};
+}
+float pt_tex_level(const Maps *m,float ref,V2 uv,float lod) {
+  unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
+  const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[0];
+  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return p->pixels[p->levels-1][0].x;
+  if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
+  if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
+  float clamped=bound(lod,0.f,(float)(p->levels-1));
+  unsigned l=(unsigned)clamped;
+  float a=sample(p,mode,l,uv).x;
+  if (l+1>=p->levels || clamped==(float)l) return a;
+  return lerp(a,sample(p,mode,l+1,uv).x,clamped-(float)l);
+}
+V pt_tex(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
+  unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
+  const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
+  if (p->levels==1) return p->pixels[0][0];
+  V2 size={p->width,p->height},a=dx*size,b=dy*size;
+  // Eigenvectors of J J^T are the two axes of the projected pixel in
+  // texel space. Integrate the long one; only prefilter to the short one.
+  float xx=a.x*a.x+b.x*b.x,xy=a.x*a.y+b.x*b.y,yy=a.y*a.y+b.y*b.y;
+  float d=sqrtf(sq(xx-yy)+4*xy*xy),large=.5f*(xx+yy+d);
+  float major=sqrtf(large),minor=hi(hi(1,major/16),sqrtf(hi(0,.5f*(xx+yy-d))));
+  if (!isfinite(major) || !isfinite(uv.x) || !isfinite(uv.y)) return p->pixels[p->levels-1][0];
+  if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
+  if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
+  if (major<=1) return sample(p,mode,0,uv);
+  float lod=log2f(minor);
+  if (lod>=p->levels-1) return p->pixels[p->levels-1][0];
+  unsigned l=(unsigned)lod,n=(unsigned)bound(ceilf(major/minor-.05f),1,16);
+  V2 axis=xx>yy ? (V2){large-yy,xy} : (V2){xy,large-xx};
+  axis*=major/(hi(1.e-15f,sqrtf(axis.x*axis.x+axis.y*axis.y))*size);
+  V sum=rgb(0);
+  for (unsigned i=0;i<n;i++) {
+    V2 q=uv+axis*((i+.5f)/n-.5f);
+    V a0=sample(p,mode,l,q);
+    sum+=lod==l ? a0 : mix(a0,sample(p,mode,l+1,q),lod-l);
+  }
+  return sum/n;
+}

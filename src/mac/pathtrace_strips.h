@@ -1,0 +1,509 @@
+// Included by pathtrace_exec_mac.m. Oversized path grids span command buffers;
+// a completed buffer and a frame hash cannot establish that its last rows
+// were written. Bracket a tiled dispatch with two negative RGBA16F marks
+// in the actual destination. Read just those two texels before a filter
+// can cover up a missed dispatch. An all-black or unchanged shot is valid.
+#pragma once
+
+#include <time.h>
+#include "../gpu/pathtrace_overrides.h"
+
+enum { StampStride = 256, StripRing = 3 };
+enum { AdaptRing = 2, AdaptMaxWaves = 16, AdaptStateBytes = 176, AdaptMaxPixels = 524288 };
+typedef struct {
+    uint32_t tileW, tileH, waveStart, waveEnd;
+    uint32_t inQ, outQ, inOff, outOff;
+    uint32_t outFlags, pad0;
+    float exposure, fireflyLimit, adaptiveError, pad1, pad2, pad3;
+} BsAdaptParams;
+static_assert(sizeof(BsAdaptParams) == 64);
+
+typedef struct {
+    id<MTLBuffer> stamp;
+    id<MTLDevice> edgesDev;
+    id<MTLBuffer> edges[StripRing];
+    id<MTLDevice> adaptDev;
+    id<MTLComputePipelineState> adaptStepPSO;
+    id<MTLBuffer> adaptState[AdaptRing];
+    id<MTLBuffer> adaptErr[AdaptRing];
+    id<MTLBuffer> adaptTag[AdaptRing];
+    id<MTLBuffer> adaptAlive[AdaptRing];
+    id<MTLBuffer> adaptQueue[AdaptRing];
+    id<MTLBuffer> adaptList[AdaptRing];
+    NSUInteger adaptCap[AdaptRing];
+} BsStripState;
+static BsStripState g_strips;
+
+static const char kAdaptSharedMsl[] = {
+#embed "shaders/pathtrace_adapt_shared.metal.inc"
+};
+static const char kAdaptStepMsl[] = {
+#embed "shaders/pathtrace_adapt_step.metal.inc"
+};
+
+static bool adapt_ensure(id<MTLDevice> dev, NSUInteger slot, NSUInteger n, char *err, size_t cap) {
+    if (g_strips.adaptDev != dev) {
+        g_strips.adaptDev = dev;
+        g_strips.adaptStepPSO = nil;
+        for (NSUInteger i = 0; i < AdaptRing; ++i) {
+            g_strips.adaptState[i] = g_strips.adaptErr[i] = g_strips.adaptTag[i] = nil;
+            g_strips.adaptAlive[i] = g_strips.adaptQueue[i] = g_strips.adaptList[i] = nil;
+            g_strips.adaptCap[i] = 0;
+        }
+    }
+    if (!g_strips.adaptStepPSO) {
+        NSString *src = [@[
+            @"#include <metal_stdlib>\nusing namespace metal;\n#define BS_ADAPT_STANDALONE 1\n",
+            bs_embed_msl(kAdaptSharedMsl, sizeof(kAdaptSharedMsl)),
+            bs_embed_msl(kAdaptStepMsl, sizeof(kAdaptStepMsl)),
+        ] componentsJoinedByString:@"\n"];
+        g_strips.adaptStepPSO = bs_metal_compile_pipeline(src, @"adapt_step", err, cap);
+        if (!g_strips.adaptStepPSO) return false;
+        if (g_strips.adaptStepPSO.threadExecutionWidth != 32)
+            return error(err, cap, "Scene3D adaptive compaction requires 32-wide SIMD groups");
+    }
+    if (!g_strips.adaptQueue[slot]) {
+        g_strips.adaptQueue[slot] = [dev newBufferWithLength:AdaptMaxWaves * 16u options:MTLResourceStorageModeShared];
+        if (!g_strips.adaptQueue[slot]) return error(err, cap, "Scene3D adaptive queue allocation failed");
+    }
+    NSUInteger need = MAX((NSUInteger)1, n);
+    if (g_strips.adaptCap[slot] < need) {
+        const MTLResourceOptions priv = MTLResourceStorageModePrivate;
+        g_strips.adaptState[slot] = [dev newBufferWithLength:need * AdaptStateBytes options:priv];
+        g_strips.adaptErr[slot] = [dev newBufferWithLength:need * sizeof(float) options:priv];
+        g_strips.adaptTag[slot] = [dev newBufferWithLength:need * sizeof(uint32_t) options:priv];
+        g_strips.adaptAlive[slot] = [dev newBufferWithLength:need * sizeof(uint8_t) options:priv];
+        g_strips.adaptList[slot] = [dev newBufferWithLength:2u * need * sizeof(simd_uint2) options:priv];
+        if (!g_strips.adaptState[slot] || !g_strips.adaptErr[slot] || !g_strips.adaptTag[slot] ||
+            !g_strips.adaptAlive[slot] || !g_strips.adaptList[slot]) {
+            g_strips.adaptCap[slot] = 0;
+            return error(err, cap, "Scene3D adaptive state buffer allocation failed");
+        }
+        g_strips.adaptCap[slot] = need;
+    }
+    return true;
+}
+
+static uint32_t adapt_build_waves(uint32_t spp, uint32_t minSpp, uint32_t *starts, uint32_t *ends) {
+    // Default Trace3D.min_spp (8) leaves only 4 samples in the half-buffer.
+    // Floor default (<= 8) budgets to max(16, ceil(sqrt(spp))) while keeping
+    // explicit higher min_spp values rounded up to a 16-sample boundary.
+    uint32_t autoMin = (uint32_t)ceilf(sqrtf((float)spp));
+    if (autoMin < 16u) autoMin = 16u;
+    uint32_t effMin = minSpp <= 8u ? autoMin : minSpp;
+    uint32_t w0 = (effMin + 15u) & ~15u;
+    if (w0 > spp) w0 = spp;
+    uint32_t n = 0, cur = 0, next = w0;
+    while (cur < spp && n < AdaptMaxWaves) {
+        starts[n] = cur;
+        ends[n] = next;
+        ++n;
+        cur = next;
+        uint32_t step = cur < 16u ? 8u : cur < 64u ? 16u : cur < 128u ? 32u : cur < 256u ? 64u : cur < 512u ? 128u : 256u;
+        next = cur + step;
+        if (next > spp || n + 1u == AdaptMaxWaves) next = spp;
+    }
+    return n;
+}
+
+static void adapt_tally_slot(NSUInteger slot, NSUInteger tileN, uint32_t nw,
+                             const uint32_t *ws, const uint32_t *we,
+                             uint64_t *wavePx, uint64_t *totSamples) {
+    const uint32_t *q = (const uint32_t *)g_strips.adaptQueue[slot].contents;
+    wavePx[0] += tileN;
+    *totSamples += (uint64_t)tileN * (we[0] - ws[0]);
+    for (uint32_t k = 1u; k < nw; ++k) {
+        uint32_t cnt = q[k * 4u + 3u];
+        wavePx[k] += cnt;
+        *totSamples += (uint64_t)cnt * (we[k] - ws[k]);
+    }
+}
+
+static const uint64_t unwritten = 0xc400c200c000bc00ull; // -1, -2, -3, -4
+
+static bool strip_mark(id<MTLCommandBuffer> cb, id<MTLTexture> dst, MTLRegion tile,
+                       NSUInteger slot, bool check, char *err, size_t cap) {
+    if (!g_strips.stamp) {
+        g_strips.stamp = [cb.device newBufferWithLength:(1+2*StripRing)*StampStride
+                                            options:MTLResourceStorageModeShared];
+        if (!g_strips.stamp) return error(err,cap,"Scene3D strip receipt unavailable");
+        // Offset 0 holds the immutable unwritten pattern read by all in-flight tiles.
+        memcpy(g_strips.stamp.contents,&unwritten,sizeof(unwritten));
+    }
+    id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb,"Scene3D strip receipt",err,cap);
+    if (!blit) return false;
+    const MTLSize one = MTLSizeMake(1,1,1);
+    for (NSUInteger i=0;i<2;++i) {
+        MTLOrigin p=tile.origin;
+        if (i) { p.x+=tile.size.width-1; p.y+=tile.size.height-1; }
+        NSUInteger offset=StampStride*(1+2*slot+i);
+        if (check) {
+            [blit copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:p sourceSize:one
+                         toBuffer:g_strips.stamp destinationOffset:offset
+           destinationBytesPerRow:StampStride destinationBytesPerImage:0];
+        } else {
+            // Reset the receipt too: a missed copy must never look current.
+            memcpy((uint8_t *)g_strips.stamp.contents+offset,&unwritten,sizeof(unwritten));
+            [blit copyFromBuffer:g_strips.stamp sourceOffset:0 sourceBytesPerRow:StampStride
+             sourceBytesPerImage:0 sourceSize:one toTexture:dst destinationSlice:0
+                destinationLevel:0 destinationOrigin:p];
+        }
+    }
+    [blit endEncoding];
+    return true;
+}
+
+static bool strip_verify(id<MTLCommandBuffer> cb, MTLRegion tile, NSUInteger slot,
+                         char *err, size_t cap) {
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        bs_err_set_ns(err,cap,"Scene3D tiled dispatch",cb.error);
+        return false;
+    }
+    for (NSUInteger i=0;i<2;++i) {
+        uint64_t texel;
+        memcpy(&texel,(const uint8_t *)g_strips.stamp.contents+StampStride*(1+2*slot+i),sizeof(texel));
+        if (texel==unwritten) {
+            snprintf(err,cap,"Scene3D incomplete strip at (%lu,%lu), %lu x %lu",
+                     (unsigned long)tile.origin.x,(unsigned long)tile.origin.y,
+                     (unsigned long)tile.size.width,(unsigned long)tile.size.height);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void strip_drain_wait(id<MTLCommandBuffer> __strong *ringCb, NSUInteger head,
+                             NSUInteger pending, NSUInteger depth) {
+    for (NSUInteger k=0;k<pending;++k) {
+        NSUInteger s=(head+k)%depth;
+        [ringCb[s] waitUntilCompleted];
+        ringCb[s]=nil;
+    }
+}
+
+// Keep long software-BVH traversals below the interactive GPU watchdog.
+// Bound work by potential ray segments, never by clocks or measured speed.
+// Only the grid origin changes between strips. The guide, output, TLAS and
+// absolute Sobol pixel IDs span the whole exposure, including the last row.
+static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame,
+                                        id<MTLTexture> dst, id<MTLTexture> backdrop, bool volume,
+                                        BsTraceRegion roi, char *err, size_t cap) {
+    const float *c = frame->camera;
+    unsigned moving = bs_traversal(frame);
+    BsTraceProgram *program=volume ? nil : bs_trace_pipeline(frame,err,cap);
+    id<MTLComputePipelineState> pipeline=volume ? march[moving] : program.state;
+    if (!pipeline) return nil;
+    unsigned lanes=volume ? 1 : bs_trace_lanes(frame);
+    const char *what = volume ? "Scene3D single scatter" : "Scene3D paths";
+    const uint32_t w = (uint32_t)dst.width, h = (uint32_t)dst.height;
+    uint32_t rx = 0u, ry = 0u, rw = w, rh = h;
+    if (roi.w > 0u && roi.h > 0u && roi.x < w && roi.y < h) {
+        rx = roi.x;
+        ry = roi.y;
+        rw = MIN(roi.w, w - rx);
+        rh = MIN(roi.h, h - ry);
+        // Multi-lane non-adaptive dispatches round thread width up to 32; align rw so
+        // trailing lanes stay inside tile.size.width (and the refine queue capacity).
+        if (!volume && lanes > 1u && lanes <= 32u) {
+            const uint32_t align = 32u / lanes;
+            const uint32_t padded = (rw + align - 1u) & ~(align - 1u);
+            rw = MIN(padded, w - rx);
+        }
+    }
+    const bool cropped = rx > 0u || ry > 0u || rw < w || rh < h;
+    uint64_t rays = volume ? (uint64_t)c[BS_CAM_AIR_STEPS] * MAX(1u,(uint32_t)c[BS_CAM_GPU_LIGHT_COUNT])
+                           : (uint64_t)MAX(c[BS_CAM_SPP],c[BS_CAM_EDGE_BUDGET]) * (uint32_t)c[BS_CAM_BOUNCES];
+    bool hardwareRT = [cb.device supportsFamily:MTLGPUFamilyApple9];
+    // On software traversal the orbital edge costs at least 64 samples
+    // per pixel. Each can trace the primary, the star and a second disk.
+    // Count the shadow queries too, or a grazing strip can monopolise the
+    // GPU even though the rest of the frame is cheap. Never drop a sample.
+    if (!hardwareRT && !volume && !c[BS_CAM_HISTORY_COUNT] && c[BS_CAM_GPU_OCCULTER_AA]>0)
+        rays = MAX(64ull,rays) * (c[BS_CAM_GPU_SUN_INDEX]>0 ? 3u : 2u);
+    // A continuous shutter on a deforming triangle bank can visit both
+    // keyframes' bounds on every ray. On software RT a close crop of the
+    // liquid sheet used to starve the display even at 560 pixels wide.
+    uint64_t budget = hardwareRT ? 512u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
+    // A high-sample thermal exposure can exceed even the software
+    // watchdog budget on one row. A tile never splits a pixel cohort;
+    // use the absolute pixel for all integrator, lens and sensor keys.
+    if (!hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) budget=MIN(budget,512u<<10);
+    // A dense groom adds near-field exit queries in both directions and
+    // overlapping motion bounds. Yield between smaller full-sample tiles.
+    if (frame->groomIndices) budget=hardwareRT ? 4u<<20 : 64u<<10;
+    const bool adaptWave = !volume && lanes == 4u && c[BS_CAM_HISTORY_COUNT] == 0 &&
+                           c[BS_CAM_ADAPTIVE_ERROR] > 0 && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
+    uint32_t waveStart[AdaptMaxWaves] = {}, waveEnd[AdaptMaxWaves] = {}, numWaves = 0;
+    if (adaptWave) numWaves = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], waveStart, waveEnd);
+    uint64_t pixels=MAX(1ull,budget/MAX(rays,1ull));
+    if (adaptWave && numWaves > 1u && pixels > AdaptMaxPixels) pixels = AdaptMaxPixels;
+    const bool interruptible = frame->viewerBatch && viewerInterruptible;
+    if (interruptible) pixels = MIN(pixels, 256u << 10);
+    uint32_t cols=pixels>=rw ? rw : ((uint32_t)MAX(32ull,pixels)&~31u);
+    uint32_t rows=(uint32_t)MAX(1ull,pixels/rw);
+    if (rows >= 8) rows &= ~7u;
+    const bool tiled = cols<rw || rows<rh;
+    const char *syncEnv = getenv("BLOODSHOT_SYNC_STRIPS");
+    float filterGlossy = 0.0f;
+    if (!volume && !bs_trace_filter_glossy_env(&filterGlossy, err, cap)) return nil;
+    const bool gpuInfo = !volume && getenv("BLOODSHOT_GPU_INFO") != NULL;
+    struct timespec infoT0 = {0}, infoT1 = {0};
+    if (gpuInfo) {
+        static __weak id<MTLComputePipelineState> lastLoggedPso;
+        if (pipeline && pipeline != lastLoggedPso) {
+            lastLoggedPso = pipeline;
+            fprintf(stderr, "trace: pso max_threads=%lu simd_width=%lu tg_mem=%lu tier=%s flat=%d\n",
+                    (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+                    (unsigned long)pipeline.threadExecutionWidth,
+                    (unsigned long)pipeline.staticThreadgroupMemoryLength,
+                    program.surfaceOnly ? "surface" : "full",
+                    program.flatLoop ? 1 : 0);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &infoT0);
+    }
+    uint64_t adaptWavePx[AdaptMaxWaves] = {}, adaptTotSamples = 0;
+    NSUInteger depth = (syncEnv && syncEnv[0]!='\0' && strcmp(syncEnv,"0")!=0) ? 1 : StripRing;
+    if (interruptible) depth = MIN(depth, 2u);
+    if (adaptWave && depth > AdaptRing) depth = AdaptRing;
+    id<MTLCommandBuffer> ringCb[StripRing] = {};
+    MTLRegion ringTile[StripRing] = {};
+    NSUInteger head = 0, pending = 0;
+    for (uint32_t y=ry;y<ry+rh;y+=rows)
+        for (uint32_t x=rx;x<rx+rw;x+=cols) {
+        if (tiled && pending==depth) {
+            id<MTLCommandBuffer> doneCb = ringCb[head];
+            MTLRegion doneTile = ringTile[head];
+            NSUInteger doneSlot = head;
+            ringCb[head] = nil;
+            head = (head+1)%depth;
+            --pending;
+            if (!strip_verify(doneCb,doneTile,doneSlot,err,cap)) goto fail;
+            if (adaptWave && gpuInfo)
+                adapt_tally_slot(doneSlot, doneTile.size.width * doneTile.size.height, numWaves, waveStart, waveEnd,
+                    adaptWavePx, &adaptTotSamples);
+        }
+        if (interruptible && tiled && !cb) {
+            struct pollfd input = { .fd = 0, .events = POLLIN };
+            if (poll(&input, 1, 0) > 0 && (input.revents & POLLIN)) {
+                viewerCancelled = true;
+                bs_err_set(err, cap, "viewer exposure interrupted");
+                goto fail;
+            }
+        }
+        if (!cb) {
+            cb = [bs_metal_queue() commandBuffer];
+            if (!cb) { bs_err_set(err,cap,"Scene3D strip command buffer unavailable"); goto fail; }
+        }
+        const NSUInteger slot = (head+pending)%depth;
+        MTLRegion tile = MTLRegionMake2D(x,y,MIN(cols,rx+rw-x),MIN(rows,ry+rh-y));
+        if (tiled && !strip_mark(cb,dst,tile,slot,false,err,cap)) goto fail;
+        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,what,err,cap);
+        if (!ce) goto fail;
+        [ce setComputePipelineState:pipeline];
+        if (!volume) {
+            if (program.order) [ce setIntersectionFunctionTable:program.order atBufferIndex:14];
+            if (frame->spheres.totalCount > 0u) bs_trace_spheres_bind(ce, frame, program);
+        }
+        bind_scene(ce,tree,frame);
+        simd_uint2 start=simd_make_uint2(x,y);
+        [ce setBytes:&start length:sizeof(start) atIndex:8];
+        if (volume) {
+            [ce setTexture:guide atIndex:0];
+            [ce setTexture:dst atIndex:1];
+        } else {
+            [ce setTexture:dst atIndex:0];
+            if (!program.surfaceOnly) bs_fire_bind(ce,frame);
+            if (frame->aovMask & BsAovMedia) bs_trace_aov_bind(ce, frame->aovMask, 28);
+            [ce setBytes:&filterGlossy length:sizeof(filterGlossy) atIndex:13];
+            [ce setBytes:&frame->localLight length:sizeof(frame->localLight) atIndex:15];
+            [ce setTexture:guide atIndex:1];
+            [ce setTexture:albedo atIndex:2];
+            if (frame->primary) [ce setTexture:frame->primary atIndex:16];
+            if (c[BS_CAM_PROBE_ITERS] > 0) [ce setBuffer:probes[(unsigned)c[BS_CAM_PROBE_ITERS]%2] offset:0 atIndex:11];
+            else if (frame->control & BsControlGeneric) {
+                // Only the all-features control retains the unused Probe*.
+                // Metal validates the binding before the zero-grid branch.
+                const simd_float4 black[8] = {};
+                [ce setBytes:black length:sizeof(black) atIndex:11];
+            }
+            if (c[BS_CAM_DI_CANDIDATES] > 0) {
+                [ce setTexture:reservoirs atIndex:7];
+                [ce setTexture:diGuide atIndex:8];
+            }
+            if (c[BS_CAM_DENOISE_PASSES] > 0) {
+                [ce setTexture:glossy[0] atIndex:4];
+                [ce setTexture:features.idPair atIndex:10];
+                [ce setTexture:features.hitDistance atIndex:15];
+                if (frame->studioMIS) [ce setTexture:features.specularAlbedo atIndex:17];
+            } else if (frame->aovMask & BsAovDefault) {
+                [ce setTexture:nil atIndex:4];
+                [ce setTexture:nil atIndex:5];
+                [ce setTexture:features.idPair atIndex:10];
+                [ce setTexture:nil atIndex:15];
+                [ce setTexture:nil atIndex:17];
+            }
+            if (c[BS_CAM_HISTORY_COUNT]>0) [ce setTexture:features.localPoint atIndex:9];
+            if (c[BS_CAM_DENOISE_PASSES] > 0 && (c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0))
+                [ce setTexture:glints atIndex:5];
+            if (backdrop) {
+                if (x == rx && y == ry) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                [ce setTexture:backdrop atIndex:3];
+            } else {
+                [ce setTexture:nil atIndex:3];
+            }
+        }
+        // Each queue holds at most one entry per pixel. Packed 32-wide work
+        // avoids making a whole SIMD group follow one expensive silhouette.
+        // The two grids use the same shader and the same absolute sample IDs.
+        bool refine=!volume && frame->studioMIS && c[BS_CAM_EDGE_BUDGET]>c[BS_CAM_SPP];
+        id<MTLBuffer> edges=nil;
+        if (!volume && frame->studioMIS) {
+            NSUInteger n=refine ? tile.size.width*tile.size.height : 1;
+            NSUInteger need=32+2*n*sizeof(simd_uint2);
+            if (g_strips.edgesDev!=cb.device) {
+                g_strips.edgesDev=cb.device;
+                for (NSUInteger si=0;si<StripRing;++si)
+                    g_strips.edges[si]=nil;
+            }
+            if (!g_strips.edges[slot] || g_strips.edges[slot].length<need) {
+                g_strips.edges[slot]=[cb.device newBufferWithLength:need options:MTLResourceStorageModeShared];
+            }
+            edges=g_strips.edges[slot];
+            if (!edges) { bs_err_set(err,cap,"Scene3D sample queue unavailable"); goto fail; }
+            // MTLDispatchThreadgroupsIndirectArguments followed by pixel count.
+            const uint32_t empty[8]={0,1,1,0,0,1,1,0};
+            memcpy(edges.contents,empty,sizeof(empty));
+            [ce setBuffer:edges offset:0 atIndex:16];
+            [ce setBuffer:edges offset:32 atIndex:17];
+        }
+        if (adaptWave) {
+            const NSUInteger tw = tile.size.width, th = tile.size.height, tn = tw * th;
+            if (!adapt_ensure(cb.device, slot, numWaves > 1u ? tn : 1u, err, cap)) { [ce endEncoding]; goto fail; }
+            uint32_t *qInit = (uint32_t *)g_strips.adaptQueue[slot].contents;
+            for (uint32_t k = 0; k < AdaptMaxWaves; ++k) {
+                qInit[k * 4u + 0u] = 0u;
+                qInit[k * 4u + 1u] = 1u;
+                qInit[k * 4u + 2u] = 1u;
+                qInit[k * 4u + 3u] = 0u;
+            }
+            [ce setBuffer:g_strips.adaptQueue[slot] offset:0 atIndex:16];
+            [ce setBuffer:g_strips.adaptList[slot] offset:0 atIndex:17];
+            [ce setBuffer:g_strips.adaptState[slot] offset:0 atIndex:25];
+            [ce setBuffer:g_strips.adaptErr[slot] offset:0 atIndex:26];
+            [ce setBuffer:g_strips.adaptTag[slot] offset:0 atIndex:27];
+            [ce setBuffer:g_strips.adaptAlive[slot] offset:0 atIndex:29];
+            const bool needFilter = c[BS_CAM_DENOISE_PASSES] > 0;
+            const bool needGlint = needFilter && (c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0);
+            const bool needAov = needFilter || ((frame->aovMask & BsAovDefault) != 0);
+            const bool needGeo = needAov || c[BS_CAM_PHOTONS] > 0 || c[BS_CAM_AIR_SIGMA_S] > 0 || c[BS_CAM_AIR_SIGMA_A] > 0;
+            const uint32_t baseFlags = (needFilter ? 1u : 0u) | (needGlint ? 2u : 0u) | (needAov ? 4u : 0u) |
+                                       (needGeo ? 8u : 0u) | (c[BS_CAM_FIREFLY_LIMIT] > 0 ? 16u : 0u) |
+                                       (waveEnd[0] >= 16u ? 32u : 0u);
+            const NSUInteger width = (tw * 4u + 31u) & ~(NSUInteger)31u;
+            for (uint32_t k = 0; k < numWaves; ++k) {
+                const bool isFirst = (k == 0u), isFinal = (k + 1u == numWaves);
+                BsAdaptParams ap = {
+                    .tileW = (uint32_t)tw, .tileH = (uint32_t)th,
+                    .waveStart = waveStart[k], .waveEnd = waveEnd[k],
+                    .inQ = k, .outQ = k + 1u,
+                    .inOff = (k & 1u) ? 0u : (uint32_t)tn,
+                    .outOff = (k & 1u) ? (uint32_t)tn : 0u,
+                    .outFlags = baseFlags | (isFinal ? 64u : 0u) | (isFirst ? 128u : 0u),
+                    .exposure = c[BS_CAM_EXPOSURE],
+                    .fireflyLimit = c[BS_CAM_FIREFLY_LIMIT],
+                    .adaptiveError = c[BS_CAM_ADAPTIVE_ERROR],
+                };
+                if (!isFirst) [ce setComputePipelineState:pipeline];
+                [ce setBytes:&ap length:sizeof(ap) atIndex:28];
+                if (isFirst) {
+                    [ce dispatchThreads:MTLSizeMake(width, th, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                } else {
+                    [ce dispatchThreadgroupsWithIndirectBuffer:g_strips.adaptQueue[slot] indirectBufferOffset:16u * k
+                                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                if (!isFinal) {
+                    [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [ce setComputePipelineState:g_strips.adaptStepPSO];
+                    [ce dispatchThreadgroups:MTLSizeMake((tw + 15u) / 16u, (th + 7u) / 8u, 1)
+                       threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+                    [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }
+        } else {
+            MTLSize group=lanes==1 ? ((!volume && program.flatLoop) ? MTLSizeMake(8,4,1) : MTLSizeMake(16,8,1))
+                                   : MTLSizeMake(32,2,1);
+            NSUInteger span=tile.size.width;
+            NSUInteger width=lanes==1 ? span : (span*lanes+31)&~(NSUInteger)31;
+            [ce dispatchThreads:MTLSizeMake(width,tile.size.height,1) threadsPerThreadgroup:group];
+            if (refine) {
+                [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                for (uint32_t list=0;list<2;++list) {
+                    simd_uint2 more=simd_make_uint2(list,UINT32_MAX);
+                    [ce setBytes:&more length:sizeof(more) atIndex:8];
+                    [ce dispatchThreadgroupsWithIndirectBuffer:edges indirectBufferOffset:16*list
+                                         threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                }
+            }
+        }
+        [ce endEncoding];
+        if (tiled) {
+            if (!strip_mark(cb,dst,tile,slot,true,err,cap)) goto fail;
+            [cb commit];
+            ringCb[slot] = cb;
+            ringTile[slot] = tile;
+            ++pending;
+            cb = nil;
+        }
+    }
+    if (tiled) {
+        while (pending > 0) {
+            id<MTLCommandBuffer> doneCb = ringCb[head];
+            MTLRegion doneTile = ringTile[head];
+            NSUInteger doneSlot = head;
+            ringCb[head] = nil;
+            head = (head+1)%depth;
+            --pending;
+            if (!strip_verify(doneCb,doneTile,doneSlot,err,cap)) goto fail;
+            if (adaptWave && gpuInfo)
+                adapt_tally_slot(doneSlot, doneTile.size.width * doneTile.size.height, numWaves, waveStart, waveEnd,
+                    adaptWavePx, &adaptTotSamples);
+        }
+        cb = [bs_metal_queue() commandBuffer];
+        if (!cb) { bs_err_set(err,cap,"Scene3D strip command buffer unavailable"); return nil; }
+    } else if (gpuInfo) {
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            bs_err_set_ns(err,cap,"Scene3D trace dispatch",cb.error);
+            return nil;
+        }
+        if (adaptWave) adapt_tally_slot(0, (NSUInteger)rw * (NSUInteger)rh, numWaves, waveStart, waveEnd, adaptWavePx, &adaptTotSamples);
+        cb = [bs_metal_queue() commandBuffer];
+        if (!cb) { bs_err_set(err,cap,"Scene3D command buffer unavailable"); return nil; }
+    }
+    if (gpuInfo) {
+        clock_gettime(CLOCK_MONOTONIC, &infoT1);
+        double ms = (infoT1.tv_sec - infoT0.tv_sec) * 1000.0 + (infoT1.tv_nsec - infoT0.tv_nsec) * 1e-6;
+        char regBuf[64] = "";
+        if (cropped) snprintf(regBuf, sizeof(regBuf), " region=%ux%u+%u+%u", rw, rh, rx, ry);
+        if (adaptWave) {
+            uint64_t totalPx = (uint64_t)rw * (uint64_t)rh;
+            fprintf(stderr, "trace: adaptive %ux%u%s spp=%.0f min=%.0f tol=%.4f avg=%.2f trace_ms=%.1f waves=[",
+                    w, h, regBuf, c[BS_CAM_SPP], c[BS_CAM_MIN_SPP], c[BS_CAM_ADAPTIVE_ERROR],
+                    totalPx ? (double)adaptTotSamples / (double)totalPx : 0.0, ms);
+            for (uint32_t k = 0; k < numWaves; ++k)
+                fprintf(stderr, "%s%u:%llu", k ? " " : "", waveEnd[k], (unsigned long long)adaptWavePx[k]);
+            fprintf(stderr, "]\n");
+        } else {
+            fprintf(stderr, "trace: fixed %ux%u%s spp=%.0f lanes=%u trace_ms=%.1f\n",
+                    w, h, regBuf, c[BS_CAM_SPP], lanes, ms);
+        }
+    }
+    // The final tile has the same completion boundary as all the others.
+    // A one-dispatch frame still shares a buffer with its post passes.
+    return cb;
+fail:
+    strip_drain_wait(ringCb,head,pending,depth);
+    return nil;
+}

@@ -1,0 +1,483 @@
+/// Content-addressed delta sync (CAS), incompressible-extension skipping, and SSH ControlMaster helpers.
+namespace farm
+
+pub const DEFAULT_REMOTE_CAS: str = "~/.cache/bloodshot/cas"
+pub const DEFAULT_CAS_MAX_GB: u64 = 40
+pub const DEFAULT_STALE_WORK_MIN: u64 = 1440
+
+pub const INCOMPRESSIBLE_EXTS: [str; 13] = [
+    ".png", ".jpg", ".jpeg", ".exr", ".hdr", ".mp4", ".mov",
+    ".gz", ".zst", ".zip", ".webp", ".flac", ".ogg",
+]
+
+pub struct CasEntry {
+    pub sha256: str
+    pub size: u64
+    pub relpath: str
+    pub mode: u64
+    pub local_path: str
+}
+
+pub fn cas_entry_clone(e: CasEntry) -> CasEntry {
+    CasEntry {
+        sha256: e.sha256.clone(),
+        size: e.size,
+        relpath: e.relpath.clone(),
+        mode: e.mode,
+        local_path: e.local_path.clone(),
+    }
+}
+
+@derive(Copy)
+pub struct CasSyncStats {
+    pub total_blobs: u64 = 0
+    pub uploaded_blobs: u64 = 0
+    pub reused_blobs: u64 = 0
+    pub uploaded_bytes: u64 = 0
+    pub compressed: bool = false
+}
+
+@derive(Copy)
+pub struct StageResult {
+    pub stage_s: f64
+    pub cas: CasSyncStats = CasSyncStats {}
+}
+
+pub fn is_incompressible_path(path: str) -> bool {
+    let ext = ascii_lower(posix_ext(posix_basename(path)))
+    str_in(ext, INCOMPRESSIBLE_EXTS)
+}
+
+/// Choose whether to wrap a missing-blob CAS tar in fast `gzip -1`.
+/// Skips compression when blobs are already compressed (or predominantly incompressible) or tiny.
+pub fn choose_cas_compression(blobs: [CasEntry]) -> bool {
+    let comp_bytes = 0u64
+    let incomp_bytes = 0u64
+    for i in 0..blobs.len {
+        let b = blobs[i]
+        if is_incompressible_path(b.relpath) {
+            incomp_bytes += b.size
+        } else {
+            comp_bytes += b.size
+        }
+    }
+    comp_bytes >= 4096 && comp_bytes > incomp_bytes
+}
+
+priv fn is_safe_cache_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    let b0 = seg.byte(0)
+    if !is_ascii_alnum(b0) && b0 != '.' { return false }
+    for i in 1..seg.len() {
+        let b = seg.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Validate a remote CAS directory (`~/...` or normalized absolute POSIX path, allowing dot-dirs like `.cache`).
+pub fn validate_remote_cache(raw: str) -> str fails { Error } {
+    if raw.is_empty() {
+        fail usage_err("remote cache must be a non-empty path")
+    }
+    if has_nul(raw) || has_whitespace(raw) {
+        fail usage_err("remote cache must not contain whitespace or NUL: '$raw'")
+    }
+    if raw.ends_with("/") || raw.contains("//") {
+        fail usage_err("remote cache must be normalized with no trailing slash: '$raw'")
+    }
+    if raw.starts_with("~/") {
+        let rest = slice_str(raw, 2, raw.len())
+        let parts = rest.split("/")
+        if parts.is_empty() {
+            fail usage_err("remote cache must be a subdirectory of ~: '$raw'")
+        }
+        for i in 0..parts.len() {
+            if !is_safe_cache_segment(parts[i]) {
+                fail usage_err("remote cache contains unsafe path segment: '$raw'")
+            }
+        }
+        return raw.clone()
+    }
+    if !raw.starts_with("/") {
+        fail usage_err("remote cache must start with '/' or '~/': '$raw'")
+    }
+    if std.path.normalize(raw) != raw {
+        fail usage_err("remote cache must be normalized with no '..': '$raw'")
+    }
+    let body = slice_str(raw, 1, raw.len())
+    let parts = body.split("/")
+    for i in 0..parts.len() {
+        if !is_safe_cache_segment(parts[i]) {
+            fail usage_err("remote cache contains unsafe path segment: '$raw'")
+        }
+    }
+    if is_system_remote_prefix(parts.view_of()) {
+        fail usage_err("remote cache may not point inside system directory: '$raw'")
+    }
+    if remote_tmp_prefix_len(parts.view_of()) is .Some(plen) {
+        if parts.len() < plen + 1 {
+            fail usage_err("remote cache must be a subdirectory of $raw")
+        }
+        return raw.clone()
+    }
+    if parts.len() < 3 {
+        fail usage_err("remote cache outside /tmp must have depth >= 3: '$raw'")
+    }
+    raw.clone()
+}
+
+/// Convert a validated remote cache path into a POSIX-shell expression (expanding leading `~/` safely).
+pub fn remote_cache_shell_expr(cache: str) -> str {
+    if cache.starts_with("~/") {
+        let rest = slice_str(cache, 2, cache.len())
+        return "\"$$HOME\"/${shlex_quote(rest)}"
+    }
+    shlex_quote(cache)
+}
+
+/// Return a short, deterministic SSH ControlPath socket path (< 60 bytes, safe for macOS 104-byte sun_path).
+pub fn ssh_control_path(control_dir: str, worker: WorkerSpec) -> str {
+    let digest = sha256_str(worker_target_key(worker))
+    let short = slice_str(digest, 0, 16)
+    "$control_dir/$short"
+}
+
+/// Ensure a short mode-0700 directory under `/tmp` for SSH `ControlMaster` sockets.
+/// Keyed on `home` so `ControlPersist=60s` survives across consecutive runs by the same user.
+pub fn ensure_ssh_control_dir(home: Option<str>, run_id: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Error }
+{
+    let seed = match home {
+        .Some(h) => if h.is_empty() { run_id.clone() } else { h.clone() },
+        .None => run_id.clone(),
+    }
+    let tag = slice_str(sha256_str(seed), 0, 10)
+    let cand = "/tmp/bsf-$tag"
+    if lstat_opt(cand) is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir { return cand }
+        return mkdtemp_in("/tmp", "bsf-")?
+    }
+    let created = try {
+        std.sys.Fs.create_dir_mode(cand, 0o700u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created { return cand }
+    if lstat_opt(cand) is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir { return cand }
+    }
+    mkdtemp_in("/tmp", "bsf-")?
+}
+
+/// Hash the film binary and all resolved assets into a deterministic CAS manifest.
+pub fn build_cas_manifest(binary: str, safe_bin_name: str, assets: [AssetEntry]) -> Vec<CasEntry>
+    needs { std.sys.Fs } fails { Error }
+{
+    let out: Vec<CasEntry> = Vec.with_capacity(1 + assets.len)
+    let .Some(bst) = stat_follow_opt(binary) else {
+        fail err("binary missing during CAS manifest build: $binary")
+    }
+    out.push(CasEntry {
+        sha256: sha256_file(binary)?,
+        size: bst.len,
+        relpath: "bin/$safe_bin_name",
+        mode: 0o755u64,
+        local_path: binary.clone(),
+    })
+    for i in 0..assets.len {
+        let a = assets[i]
+        let .Some(ast) = stat_follow_opt(a.path) else {
+            fail err("asset missing during CAS manifest build: ${a.rel}")
+        }
+        let mode = if is_executable_file(a.path) { 0o755u64 } else { 0o644u64 }
+        out.push(CasEntry {
+            sha256: sha256_file(a.path)?,
+            size: ast.len,
+            relpath: "work/${a.rel}",
+            mode,
+            local_path: a.path.clone(),
+        })
+    }
+    out
+}
+
+/// Serialize a CAS manifest as tab-separated `sha256\tsize\trelpath\tmode` lines.
+pub fn format_cas_manifest(entries: [CasEntry]) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len {
+        let e = entries[i]
+        if e.sha256.len() != 64 || !is_lower_hex(e.sha256) {
+            fail err("invalid sha256 in CAS manifest for '${e.relpath}'")
+        }
+        if has_nul(e.relpath) || e.relpath.contains("\t") ||
+            e.relpath.contains("\n") || e.relpath.contains("\r") {
+            fail usage_err("asset path contains tab/newline/NUL unsupported by CAS: '${e.relpath}'")
+        }
+        let mode_s = if e.mode == 0o755u64 { "0755" } else { "0644" }
+        out.push_str("${e.sha256}\t${e.size}\t${e.relpath}\t$mode_s\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn count_unique_cas_blobs(entries: [CasEntry]) -> u64 {
+    let seen: Set<str> = Set.new()
+    for i in 0..entries.len { let _ = seen.insert(entries[i].sha256.clone()) }
+    seen.len()
+}
+
+/// Parse remote probe output into deduplicated missing hashes, rejecting unknown/malformed lines.
+pub fn parse_missing_hashes(stdout: str, entries: [CasEntry]) -> Vec<str> fails { Error } {
+    let known: Set<str> = Set.new()
+    for i in 0..entries.len { let _ = known.insert(entries[i].sha256.clone()) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        let h = lines[i].trim()
+        if h.is_empty() { continue }
+        if h.len() != 64 || !is_lower_hex(h) {
+            fail err("remote CAS probe returned invalid hash: '$h'")
+        }
+        if !known.contains(h) {
+            fail err("remote CAS probe requested unknown hash: '$h'")
+        }
+        if seen.insert(h.clone()) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+/// Select one `CasEntry` per unique missing hash (preserving manifest order).
+pub fn select_missing_blobs(entries: [CasEntry], missing_hashes: [str]) -> Vec<CasEntry> {
+    let want: Set<str> = Set.new()
+    for i in 0..missing_hashes.len { let _ = want.insert(missing_hashes[i].clone()) }
+    let picked: Set<str> = Set.new()
+    let out: Vec<CasEntry> = []
+    for i in 0..entries.len {
+        let e = entries[i]
+        if want.contains(e.sha256) && picked.insert(e.sha256.clone()) {
+            out.push(cas_entry_clone(e))
+        }
+    }
+    out
+}
+
+/// Write a ustar archive of unique missing blobs keyed by `<sha256>`, optionally `gzip -1` compressed.
+pub fn create_cas_blob_tar(out_path: str, blobs: [CasEntry], compress: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let raw_tar = if compress { "$out_path.raw.tar" } else { out_path.clone() }
+    let out_fd = try { std.sys.Fs.open(raw_tar, .Truncate)? } catch { e => fail io_err(e) }
+    let wres: Result<(), Error> = try {
+        for i in 0..blobs.len {
+            let b = blobs[i]
+            tar_append_file(out_fd, b.local_path, b.sha256, 0o644u64)?
+        }
+        let trailer = Vec.filled<u8>(1024, 0u8)
+        try { std.sys.Fs.write_all(out_fd, trailer.view_of())? } catch { e => fail io_err(e) }
+        .Ok(())
+    } catch {
+        p => .Err(p),
+    }
+    std.sys.Fs.close_quiet(move out_fd)
+    match wres {
+        .Ok(_) => (),
+        .Err(p) => {
+            if compress { remove_quiet(raw_tar) }
+            fail p
+        },
+    }
+    if !compress { return }
+    defer remove_quiet(raw_tar)
+    let cmd = std.sys.command("gzip")
+    cmd.args = ["-1", "-n", "-c", raw_tar.clone()]
+    cmd.stdout = .File { path: out_path.clone(), append: false }
+    cmd.stderr = .Capture
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail err("failed to run gzip for CAS upload: ${e.kind}"),
+    }
+    if exit_code_i64(out.status) != 0 {
+        fail err("gzip failed (rc=${exit_code_i64(out.status)}): ${tail_bytes(out.stderr.trim(), 1000)}")
+    }
+}
+
+pub const CAS_PROBE_BODY: str = r#"set -eu
+mkdir -p "$cas"
+tab=$(printf '\t')
+while IFS="$tab" read -r h sz rel mode; do
+  [ -n "$h" ] || continue
+  case "$h" in *[!0-9a-f]*) echo "bad hash" >&2; exit 2 ;; esac
+  [ "${#h}" -eq 64 ] || { echo "bad hash len" >&2; exit 2; }
+  p="$cas/$h"
+  if [ -f "$p" ] && [ ! -L "$p" ]; then
+    actual=$(wc -c < "$p" | tr -d ' ')
+    if [ "$actual" = "$sz" ]; then
+      touch "$p" 2>/dev/null || true
+      continue
+    fi
+  fi
+  printf '%s\n' "$h"
+done"#
+
+pub const CAS_UPLOAD_BODY: str = r#"set -eu
+mkdir -p "$cas"
+stage="$cas/.incoming.$$"
+rm -rf -- "$stage"
+mkdir -p "$stage"
+trap 'rm -rf -- "$stage"' EXIT INT TERM
+COPYFILE_DISABLE=1 tar "$tar_flag" - -C "$stage"
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+for f in "$stage"/*; do
+  [ -e "$f" ] || continue
+  h=$(basename "$f")
+  case "$h" in *[!0-9a-f]*) echo "invalid blob name: $h" >&2; exit 2 ;; esac
+  [ "${#h}" -eq 64 ] || { echo "invalid blob len: $h" >&2; exit 2; }
+  if [ ! -f "$f" ] || [ -L "$f" ]; then echo "non-regular blob: $h" >&2; exit 2; fi
+  got=$(hash_file "$f")
+  if [ "$got" != "$h" ]; then
+    echo "sha256 mismatch for $h: got $got" >&2
+    exit 3
+  fi
+  tmp="$cas/$h.tmp.$$"
+  mv -f -- "$f" "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" "$cas/$h"
+done"#
+
+pub const CAS_MATERIALIZE_BODY: str = r#"set -eu
+if [ -L "$root" ]; then echo 'remote root is a symlink' >&2; exit 2; fi
+mkdir -p "$root/bin" "$root/work/assets" "$root/work/target" "$root/out"
+trap 'rm -rf -- "$root"' INT TERM
+ok=0
+cleanup_fail() { if [ "$ok" -eq 0 ]; then rm -rf -- "$root"; fi; }
+trap cleanup_fail EXIT
+tab=$(printf '\t')
+while IFS="$tab" read -r h sz rel mode; do
+  [ -n "$h" ] || continue
+  case "$h" in *[!0-9a-f]*) echo "bad hash" >&2; exit 2 ;; esac
+  [ "${#h}" -eq 64 ] || { echo "bad hash len" >&2; exit 2; }
+  case "$rel" in
+    bin/*|work/*) ;;
+    *) echo "bad relpath: $rel" >&2; exit 2 ;;
+  esac
+  case "/$rel/" in
+    */../*) echo "traversal relpath: $rel" >&2; exit 2 ;;
+  esac
+  src="$cas/$h"
+  if [ ! -f "$src" ] || [ -L "$src" ]; then echo "missing CAS blob: $h" >&2; exit 3; fi
+  dst="$root/$rel"
+  mkdir -p "$(dirname "$dst")"
+  rm -f -- "$dst"
+  if [ "$mode" = "0755" ]; then
+    cp -c -- "$src" "$dst" 2>/dev/null || cp -- "$src" "$dst"
+    chmod 0755 "$dst"
+  else
+    cp -c -- "$src" "$dst" 2>/dev/null || ln -- "$src" "$dst" 2>/dev/null || cp -- "$src" "$dst"
+  fi
+done
+ok=1
+trap - EXIT INT TERM
+find "$cas" -maxdepth 1 \( -name '.incoming.*' -o -name '*.tmp.*' \) -mmin +120 -exec rm -rf -- {} + 2>/dev/null || true
+if [ "$max_kib" -gt 0 ]; then
+  total_kib=$(du -sk "$cas" 2>/dev/null | awk '{print $1}')
+  total_kib=${total_kib:-0}
+  if [ "$total_kib" -gt "$max_kib" ]; then
+    for name in $(ls -1tr "$cas" 2>/dev/null); do
+      [ "$total_kib" -gt "$max_kib" ] || break
+      [ "${#name}" -eq 64 ] || continue
+      case "$name" in *[!0-9a-f]*) continue ;; esac
+      p="$cas/$name"
+      [ -f "$p" ] && [ ! -L "$p" ] || continue
+      sz_kib=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
+      sz_kib=${sz_kib:-0}
+      rm -f -- "$p"
+      if [ "$total_kib" -ge "$sz_kib" ]; then total_kib=$((total_kib - sz_kib)); else total_kib=0; fi
+    done
+  fi
+fi
+rbase=$(basename "$root")
+case "$rbase" in
+  bloodshot-farm-*)
+    rparent=$(dirname "$root")
+    find "$rparent" -maxdepth 1 -type d -name 'bloodshot-farm-*' ! -path "$root" -mmin "+$stale_min" -exec rm -rf -- {} + 2>/dev/null || true
+    ;;
+esac"#
+
+pub fn build_cas_probe_command(remote_cache: str) -> str fails { Error } {
+    let valid = validate_remote_cache(remote_cache)?
+    let expr = remote_cache_shell_expr(valid)
+    "cas=$expr\n$CAS_PROBE_BODY"
+}
+
+pub fn build_cas_upload_command(remote_cache: str, compressed: bool) -> str fails { Error } {
+    let valid = validate_remote_cache(remote_cache)?
+    let expr = remote_cache_shell_expr(valid)
+    let flag = if compressed { "-xzf" } else { "-xf" }
+    "cas=$expr\ntar_flag=$flag\n$CAS_UPLOAD_BODY"
+}
+
+pub fn build_cas_materialize_command(
+    remote_cache: str,
+    remote_root: str,
+    cas_max_gb: u64,
+    stale_min: u64,
+) -> str fails { Error } {
+    let valid_cache = validate_remote_cache(remote_cache)?
+    let valid_root = validate_remote_root(remote_root)?
+    let expr = remote_cache_shell_expr(valid_cache)
+    let max_kib = cas_max_gb * 1048576u64
+    "cas=$expr\nroot=${shlex_quote(valid_root)}\nmax_kib=$max_kib\nstale_min=$stale_min\n$CAS_MATERIALIZE_BODY"
+}
+
+/// Run the 3-step CAS delta sync (probe -> upload missing -> materialize `work/`) on one remote worker.
+pub fn cas_stage_remote(
+    cfg: RealTransportConfig,
+    worker: WorkerSpec,
+    remote_root: str,
+    entries: [CasEntry],
+) -> CasSyncStats needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    let manifest_txt = format_cas_manifest(entries)?
+    let total_blobs = count_unique_cas_blobs(entries)
+
+    // Step 1: 1 SSH RTT to learn missing hashes.
+    let probe_cmd = build_cas_probe_command(cfg.remote_cache)?
+    let probe_out = run_ssh_with_stdin_bytes(cfg, worker, probe_cmd, manifest_txt, cfg.stage_timeout_s, "CAS probe")?
+    let missing_hashes = parse_missing_hashes(probe_out.stdout, entries)?
+    let missing_blobs = select_missing_blobs(entries, missing_hashes.view_of())
+
+    // Step 2: stream only missing blobs (skip gzip for already-compressed payloads).
+    let uploaded_bytes = 0u64
+    let compressed = false
+    if !missing_blobs.is_empty() {
+        compressed = choose_cas_compression(missing_blobs.view_of())
+        let suffix = if compressed { ".tar.gz" } else { ".tar" }
+        let tmp_tar = mkstemp_path(cfg.temp_dir, "bloodshot-farm-cas-", suffix)?
+        defer remove_quiet(tmp_tar)
+        create_cas_blob_tar(tmp_tar, missing_blobs.view_of(), compressed)?
+        if stat_follow_opt(tmp_tar) is .Some(st) { uploaded_bytes = st.len }
+        let up_cmd = build_cas_upload_command(cfg.remote_cache, compressed)?
+        let _ = run_ssh_with_stdin_file(cfg, worker, up_cmd, tmp_tar, cfg.stage_timeout_s, "CAS upload")?
+    }
+
+    // Step 3: materialize per-run `bin/` + `work/` via APFS clone (`cp -c`) or hardlink (`ln`).
+    let mat_cmd = build_cas_materialize_command(
+        cfg.remote_cache,
+        remote_root,
+        cfg.cas_max_gb,
+        DEFAULT_STALE_WORK_MIN,
+    )?
+    let _ = run_ssh_with_stdin_bytes(cfg, worker, mat_cmd, manifest_txt, cfg.stage_timeout_s, "CAS materialize")?
+
+    let uploaded_blobs = missing_blobs.len()
+    let reused_blobs = if total_blobs >= uploaded_blobs { total_blobs - uploaded_blobs } else { 0u64 }
+    CasSyncStats { total_blobs, uploaded_blobs, reused_blobs, uploaded_bytes, compressed }
+}

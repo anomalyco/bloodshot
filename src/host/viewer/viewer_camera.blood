@@ -1,0 +1,459 @@
+/// Reframed 3D orbit camera snapshot, JSON round-trip, 2D screen-space pan, pivot focus,
+/// and pan/dolly-aware ground-plane floor guarding shared by `viewer_orbit`, `viewer_worker`,
+/// `viewer_child`, `viewer_app`, and `viewer_glb`.
+namespace bloodshot
+
+priv const VC_DEFAULT_FOV_DEG: f32 = 45.0
+priv const VC_FOV_MIN_DEG: f32 = 0.5
+priv const VC_FOV_MAX_DEG: f32 = 175.0
+priv const VC_PITCH_MAX_RAD: f32 = 1.51843645
+priv const VC_PITCH_MAX_SIN: f32 = 0.9986295
+priv const VC_FOCUS_ZOOM: f32 = 0.65
+priv const VC_FOCUS_DIST_MIN: f32 = 0.45
+
+/// Snapshot of the worker's (or GLB host's) actual reframed open-shutter pinhole camera.
+/// `valid` is `false` for 2D frames, before the first render, or on older workers that omit
+/// `"camera"` (in which case `boom` still carries `"boom_radius"` when present).
+@derive(Copy)
+priv struct OrbitCamera {
+    valid: bool = false
+    eye: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    target: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    right: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    up: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    fov_y_deg: f32 = VC_DEFAULT_FOV_DEG
+    boom: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct VcBasis {
+    right: V3
+    up: V3
+    boom: f32
+    slope: f32
+}
+
+@inline priv fn vc_v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+/// Extract the actual reframed open-shutter basis, vertical FOV, and boom from `s.params`.
+/// Returns an invalid default `OrbitCamera` when `s` has no valid 3D camera packet.
+priv fn orbit_camera(s: Scene3D) -> OrbitCamera {
+    let p = s.params.view_of()
+    let .Some(pc) = pick_cam_from_params(p) else { return OrbitCamera {} }
+    let target = v3(p[4], p[5], p[6])
+    let boom = pc.eye.sub(target).length()
+    if !std.f32.is_finite(boom) || !(boom > 1.0e-7) { return OrbitCamera {} }
+    let fov_y_deg = std.f32.atan2(pc.slope, 1.0) * (360.0 / std.f32.PI)
+    if !std.f32.is_finite(fov_y_deg) || !(fov_y_deg > 0.0 && fov_y_deg < 180.0) { return OrbitCamera {} }
+    OrbitCamera {
+        valid: true
+        eye: pc.eye
+        target
+        right: pc.right
+        up: pc.up
+        fov_y_deg
+        boom
+    }
+}
+
+/// Serialize `c` as a standalone JSON object (`{...}`); invalid snapshots serialize as `{}`.
+priv fn orbit_camera_json(c: OrbitCamera) -> str {
+    if !c.valid { return "{}" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"eye\":")
+    glbe_vec3(mut out, c.eye.x, c.eye.y, c.eye.z)
+    out.push_str(",\"target\":")
+    glbe_vec3(mut out, c.target.x, c.target.y, c.target.z)
+    out.push_str(",\"right\":")
+    glbe_vec3(mut out, c.right.x, c.right.y, c.right.z)
+    out.push_str(",\"up\":")
+    glbe_vec3(mut out, c.up.x, c.up.y, c.up.z)
+    out.push_str(",\"fov_y_deg\":")
+    glbe_f32(mut out, c.fov_y_deg)
+    out.push_str(",\"boom\":")
+    glbe_f32(mut out, c.boom)
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parse the nested `"camera"` object from a full `--view-worker` `render` reply `v`.
+/// Missing, empty, or malformed `"camera"` yields an invalid `OrbitCamera` whose `boom`
+/// preserves the legacy `"boom_radius"` field when finite and `> 0.05`.
+priv fn orbit_parse_camera(v: std.json.Value) -> OrbitCamera {
+    if !(v is std.json.Value.Object { .. }) { return OrbitCamera {} }
+    let fallback_boom = match vj_f32(v, "boom_radius") {
+        .Some(b) => if std.f32.is_finite(b) && b > 0.05 { b } else { 1.0 }
+        .None => 1.0
+    }
+    let fallback = OrbitCamera { boom: fallback_boom }
+    let .Some(cam) = vj_get(v, "camera") else { return fallback }
+    if !(cam is std.json.Value.Object { .. }) { return fallback }
+    let .Some(eye) = vj_v3(cam, "eye") else { return fallback }
+    let .Some(target) = vj_v3(cam, "target") else { return fallback }
+    let .Some(raw_right) = vj_v3(cam, "right") else { return fallback }
+    let .Some(raw_up) = vj_v3(cam, "up") else { return fallback }
+    let .Some(fov_y_deg) = vj_f32(cam, "fov_y_deg") else { return fallback }
+    let .Some(boom) = vj_f32(cam, "boom") else { return fallback }
+    if !vc_v3_finite(eye) || !vc_v3_finite(target) || !vc_v3_finite(raw_right) || !vc_v3_finite(raw_up) {
+        return fallback
+    }
+    let rlen = raw_right.length()
+    let ulen = raw_up.length()
+    if !std.f32.is_finite(rlen) || !(rlen > 1.0e-5) || !std.f32.is_finite(ulen) || !(ulen > 1.0e-5) {
+        return fallback
+    }
+    if !std.f32.is_finite(fov_y_deg) || !(fov_y_deg > 0.0 && fov_y_deg < 180.0) { return fallback }
+    if !std.f32.is_finite(boom) || !(boom > 1.0e-7) { return fallback }
+    OrbitCamera {
+        valid: true
+        eye
+        target
+        right: raw_right.mul(1.0 / rlen)
+        up: raw_up.mul(1.0 / ulen)
+        fov_y_deg
+        boom
+    }
+}
+
+/// Lowest relative elevation (degrees) keeping `eye.y >= ORBIT_FLOOR_EYE_Y` for the current
+/// reframed target height and boom length, after checking that the recovered authored camera
+/// started above the floor (`authored_tgt_y >= -0.05` and `authored_eye_y > ORBIT_FLOOR_EYE_Y`).
+priv fn vc_floor_min_elev_raw(
+    eye: V3, tgt: V3, elevation: f32, distance: f32, lift: f32, pan_y: f32,
+) -> Option<f32> {
+    if !vc_v3_finite(eye) || !vc_v3_finite(tgt) || !std.f32.is_finite(elevation) { return .None }
+    if !std.f32.is_finite(distance) || !(distance > 1.0e-5) { return .None }
+    let boom = eye.sub(tgt)
+    let r = boom.length()
+    if !std.f32.is_finite(r) || !(r > 0.0001) { return .None }
+    let authored_tgt_y = tgt.y - (finite_f32(lift) + finite_f32(pan_y))
+    let authored_r = r / distance
+    if !std.f32.is_finite(authored_tgt_y) || !std.f32.is_finite(authored_r) || !(authored_tgt_y >= -0.05) {
+        return .None
+    }
+    let deg = 180.0 / std.f32.PI
+    let pitch = std.f32.atan2(boom.y, std.f32.sqrt(boom.x * boom.x + boom.z * boom.z)) * deg
+    let authored = pitch - elevation
+    if !(authored_tgt_y + std.f32.sin(authored / deg) * authored_r > ORBIT_FLOOR_EYE_Y) { return .None }
+    let min_pitch = std.f32.asin(vo_clamp((ORBIT_FLOOR_EYE_Y - tgt.y) / r, -1.0, 1.0)) * deg
+    let m = vo_clamp(min_pitch - authored, -ORBIT_ELEV_MAX_DEG, ORBIT_ELEV_MAX_DEG)
+    if std.f32.is_finite(m) { .Some(m) } else { .None }
+}
+
+priv fn vc_scene_floor_min_elev(s: Scene3D, elevation: f32) -> Option<f32> {
+    if s.params.len() < CAM_WORDS { return .None }
+    let eye = v3(s.params[0], s.params[1], s.params[2])
+    let tgt = v3(s.params[4], s.params[5], s.params[6])
+    let v = s.capture_view
+    vc_floor_min_elev_raw(eye, tgt, elevation, v.distance, v.lift, v.pan_y)
+}
+
+priv fn vc_cam_min_elev(o: OrbitState) -> Option<f32> {
+    if !o.camera.valid { return .None }
+    vc_floor_min_elev_raw(o.camera.eye, o.camera.target, o.elevation, o.distance, o.lift, o.pan_y)
+}
+
+priv fn vc_is_floor_guarded(o: OrbitState) -> bool { vc_cam_min_elev(o).is_some() }
+
+priv fn vc_effective_min_elev(o: OrbitState) -> f32 {
+    if !o.camera.valid { return o.min_elev }
+    match vc_cam_min_elev(o) {
+        .Some(m) => std.num.max<f32>(o.min_elev, m)
+        .None => -ORBIT_ELEV_MAX_DEG
+    }
+}
+
+priv fn vc_sync_min_elev(mut o: OrbitState) {
+    if !o.camera.valid { return }
+    o.min_elev = match vc_cam_min_elev(o) {
+        .Some(m) => m
+        .None => -ORBIT_ELEV_MAX_DEG
+    }
+}
+
+priv fn vc_update_free(mut o: OrbitState, free: bool) {
+    if free {
+        o.free = true
+        return
+    }
+    if !o.free { return }
+    if o.camera.valid {
+        match vc_cam_min_elev(o) {
+            .None => { o.free = false }
+            .Some(m) => {
+                let lo = std.num.max<f32>(std.num.max<f32>(o.min_elev, m), -ORBIT_ELEV_MAX_DEG)
+                if o.camera.eye.y >= ORBIT_FLOOR_EYE_Y - 1.0e-5 && o.elevation >= lo - 1.0e-4 {
+                    o.free = false
+                }
+            }
+        }
+    } else if o.elevation >= std.num.max<f32>(o.min_elev, -ORBIT_ELEV_MAX_DEG) {
+        o.free = false
+    }
+}
+
+priv fn vc_clamp_shift_y(o: OrbitState, dy: f32, free: bool) -> f32 {
+    if !o.camera.valid || free || !(dy < 0.0) || !vc_is_floor_guarded(o) { return dy }
+    let cur_y = o.camera.eye.y
+    let floor_y = if cur_y < ORBIT_FLOOR_EYE_Y { cur_y } else { ORBIT_FLOOR_EYE_Y }
+    if cur_y + dy < floor_y { floor_y - cur_y } else { dy }
+}
+
+priv fn vc_shift_camera(mut o: OrbitState, shift: V3) {
+    o.camera.eye = o.camera.eye.add(shift)
+    o.camera.target = o.camera.target.add(shift)
+    vc_sync_min_elev(mut o)
+}
+
+priv fn vc_rotate_camera(mut c: OrbitCamera, dyaw_deg: f32, delev_deg: f32) {
+    if !c.valid { return }
+    let boom = c.eye.sub(c.target)
+    let r = boom.length()
+    if !std.f32.is_finite(r) || !(r > 1.0e-7) { return }
+    let old_dir = boom.mul(1.0 / r)
+    let old_fwd = old_dir.mul(-1.0)
+    let old_level = vp_lens_right(old_dir)
+    let cos_roll = c.right.dot(old_level)
+    let sin_roll = -c.right.dot(old_level.cross(old_fwd))
+    let h = std.f32.sqrt(boom.x * boom.x + boom.z * boom.z)
+    let d2r = std.f32.PI / 180.0
+    let az = std.f32.atan2(boom.x, boom.z) + dyaw_deg * d2r
+    let pitch = vo_clamp(std.f32.atan2(boom.y, h) + delev_deg * d2r, -VC_PITCH_MAX_RAD, VC_PITCH_MAX_RAD)
+    let ca = std.f32.cos(pitch)
+    let dir = v3(std.f32.sin(az) * ca, std.f32.sin(pitch), std.f32.cos(az) * ca)
+    c.eye = c.target.add(dir.mul(r))
+    c.boom = r
+    let fwd = dir.mul(-1.0)
+    let level = vp_lens_right(dir)
+    let rolled = level.mul(cos_roll).sub(level.cross(fwd).mul(sin_roll))
+    c.right = if rolled.dot(rolled) > 1.0e-12 { rolled.unit() } else { level }
+    c.up = c.right.cross(fwd).unit()
+}
+
+priv fn vc_floor_pitch_lift_deg(boom: V3, tgt_y: f32, floor_y: f32) -> f32 {
+    let r = boom.length()
+    if !std.f32.is_finite(r) || !(r > 1.0e-6) { return 0.0 }
+    let deg = 180.0 / std.f32.PI
+    let cur = std.f32.atan2(boom.y, std.f32.sqrt(boom.x * boom.x + boom.z * boom.z)) * deg
+    let need = std.f32.asin(vo_clamp((floor_y - tgt_y) / r, -1.0, VC_PITCH_MAX_SIN)) * deg
+    if need > cur { need - cur } else { 0.0 }
+}
+
+priv fn vc_apply_zoom(mut o: OrbitState, nd: f32, now_ns: u64) -> bool {
+    if !std.f32.is_finite(nd) || nd == o.distance { return false }
+    let old_d = o.distance
+    let ratio = if std.f32.is_finite(old_d) && old_d > 1.0e-6 { nd / old_d } else { 1.0 }
+    if o.camera.valid {
+        let guarded = !o.free && vc_is_floor_guarded(o)
+        let floor_y = if o.camera.eye.y < ORBIT_FLOOR_EYE_Y { o.camera.eye.y } else { ORBIT_FLOOR_EYE_Y }
+        let boom = o.camera.eye.sub(o.camera.target).mul(ratio)
+        let r1 = boom.length()
+        o.camera.eye = o.camera.target.add(boom)
+        o.camera.boom = r1
+        if guarded && o.camera.eye.y < floor_y && r1 > 1.0e-5 {
+            let dp = vc_floor_pitch_lift_deg(boom, o.camera.target.y, floor_y)
+            let ne = vo_clamp(o.elevation + dp, -ORBIT_ELEV_MAX_DEG, ORBIT_ELEV_MAX_DEG)
+            let applied = ne - o.elevation
+            o.elevation = ne
+            if applied != 0.0 { vc_rotate_camera(mut o.camera, 0.0, applied) }
+        }
+        o.distance = nd
+        vc_sync_min_elev(mut o)
+        if guarded && o.camera.eye.y < floor_y {
+            o.camera.eye = v3(o.camera.eye.x, floor_y, o.camera.eye.z)
+            o.camera.boom = o.camera.eye.sub(o.camera.target).length()
+        }
+    } else {
+        if std.f32.is_finite(o.camera.boom) && o.camera.boom > 0.0 {
+            o.camera.boom = std.num.max<f32>(o.camera.boom * ratio, 1.0e-4)
+        }
+        o.distance = nd
+    }
+    orbit_touch(mut o, now_ns)
+    true
+}
+
+priv fn vc_pan_basis(o: OrbitState) -> VcBasis {
+    if o.camera.valid {
+        let fov = vo_clamp(o.camera.fov_y_deg, VC_FOV_MIN_DEG, VC_FOV_MAX_DEG)
+        let slope = std.f32.tan(fov * (std.f32.PI / 360.0))
+        let boom = if std.f32.is_finite(o.camera.boom) && o.camera.boom > 1.0e-7 { o.camera.boom } else { 1.0 }
+        return VcBasis { right: o.camera.right, up: o.camera.up, boom, slope }
+    }
+    let d2r = std.f32.PI / 180.0
+    let az = finite_f32(o.yaw) * d2r
+    let pitch = vo_clamp(finite_f32(o.elevation) * d2r, -VC_PITCH_MAX_RAD, VC_PITCH_MAX_RAD)
+    let cp = std.f32.cos(pitch)
+    let back = v3(std.f32.sin(az) * cp, std.f32.sin(pitch), std.f32.cos(az) * cp)
+    let right = vp_lens_right(back)
+    let up = right.cross(back.mul(-1.0)).unit()
+    let boom = if std.f32.is_finite(o.camera.boom) && o.camera.boom > 0.05 { o.camera.boom } else { 1.0 }
+    let slope = std.f32.tan(VC_DEFAULT_FOV_DEG * (std.f32.PI / 360.0))
+    VcBasis { right, up, boom, slope }
+}
+
+/// Apply a 2D screen-space pan delta `(dx, dy)` in logical points across a viewport of
+/// height `height_pt`, moving the target and eye along the actual reframed camera basis
+/// (falling back to a yaw/elevation basis and 45 deg FOV before the first `"camera"` reply).
+/// Dragging right/down (`dx > 0`, `dy > 0`) drags the scene right/down with the cursor.
+/// Unless `free` (Option held), downward eye motion stops at `ORBIT_FLOOR_EYE_Y` for guarded
+/// cameras without snapping up if already below it.
+priv fn orbit_pan(mut o: OrbitState, dx: f32, dy: f32, height_pt: f32, now_ns: u64, free: bool) -> bool {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || !std.f32.is_finite(height_pt) || !(height_pt > 0.0) {
+        return false
+    }
+    if dx == 0.0 && dy == 0.0 { return false }
+    let b = vc_pan_basis(o)
+    let h = std.num.max<f32>(height_pt, 1.0)
+    let scale = 2.0 * b.boom * b.slope / h
+    let raw = b.right.mul(-dx * scale).add(b.up.mul(dy * scale))
+    if !vc_v3_finite(raw) { return false }
+    let shift = v3(raw.x, vc_clamp_shift_y(o, raw.y, free), raw.z)
+    let nx = o.pan_x + shift.x
+    let ny = o.pan_y + shift.y
+    let nz = o.pan_z + shift.z
+    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) { return false }
+    if nx == o.pan_x && ny == o.pan_y && nz == o.pan_z { return false }
+    o.pan_x = nx
+    o.pan_y = ny
+    o.pan_z = nz
+    if o.camera.valid { vc_shift_camera(mut o, shift) }
+    vc_update_free(mut o, free)
+    orbit_touch(mut o, now_ns)
+    true
+}
+
+/// Move the orbit pivot to world-space `hit` and apply a modest zoom-in (scaled by `0.65`,
+/// floored at `0.45` without pushing back if already closer). Returns `false` when `hit` is
+/// non-finite, `o.camera` is invalid (older workers), or the pose would not change.
+priv fn orbit_focus(mut o: OrbitState, hit: V3, now_ns: u64) -> bool {
+    if !o.camera.valid || !vc_v3_finite(hit) || !vc_v3_finite(o.camera.eye) || !vc_v3_finite(o.camera.target) {
+        return false
+    }
+    if !std.f32.is_finite(o.camera.boom) || !(o.camera.boom > 1.0e-7) { return false }
+    let delta = hit.sub(o.camera.target)
+    let nx = o.pan_x + delta.x
+    let ny = o.pan_y + delta.y
+    let nz = o.pan_z + delta.z
+    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) { return false }
+    let old_d = if std.f32.is_finite(o.distance) && o.distance > 1.0e-6 { o.distance } else { 1.0 }
+    let cur_d = vo_clamp(old_d, ORBIT_DIST_MIN, ORBIT_DIST_MAX)
+    let zoomed = vo_clamp(cur_d * VC_FOCUS_ZOOM, VC_FOCUS_DIST_MIN, ORBIT_DIST_MAX)
+    let nd = if zoomed < cur_d { zoomed } else { cur_d }
+    let ratio = nd / old_d
+    let boom = o.camera.eye.sub(o.camera.target).mul(ratio)
+    let new_r = boom.length()
+    if !vc_v3_finite(boom) || !std.f32.is_finite(new_r) { return false }
+    let guarded = !o.free && vc_is_floor_guarded(o)
+    let floor_y = if o.camera.eye.y < ORBIT_FLOOR_EYE_Y { o.camera.eye.y } else { ORBIT_FLOOR_EYE_Y }
+    let next_cam = o.camera
+    next_cam.target = hit
+    next_cam.eye = hit.add(boom)
+    next_cam.boom = new_r
+    let ne = o.elevation
+    if guarded && next_cam.eye.y < floor_y && new_r > 1.0e-5 {
+        let dp = vc_floor_pitch_lift_deg(boom, hit.y, floor_y)
+        let clamped = vo_clamp(o.elevation + dp, -ORBIT_ELEV_MAX_DEG, ORBIT_ELEV_MAX_DEG)
+        let applied = clamped - o.elevation
+        ne = clamped
+        if applied != 0.0 { vc_rotate_camera(mut next_cam, 0.0, applied) }
+    }
+    if nx == o.pan_x && ny == o.pan_y && nz == o.pan_z && nd == o.distance && ne == o.elevation { return false }
+    o.pan_x = nx
+    o.pan_y = ny
+    o.pan_z = nz
+    o.distance = nd
+    o.elevation = ne
+    o.camera = next_cam
+    vc_sync_min_elev(mut o)
+    if guarded && o.camera.eye.y < floor_y {
+        o.camera.eye = v3(o.camera.eye.x, floor_y, o.camera.eye.z)
+        o.camera.boom = o.camera.eye.sub(o.camera.target).length()
+    }
+    orbit_touch(mut o, now_ns)
+    true
+}
+
+priv fn vc_clamp_endpoint_floor(mut p: Vec<f32>, ei: u64, ti: u64, fi: u64) {
+    let eye_y = p[ei + 1]
+    if !std.f32.is_finite(eye_y) || eye_y >= ORBIT_FLOOR_EYE_Y { return }
+    let eye = v3(p[ei], eye_y, p[ei + 2])
+    let tgt = v3(p[ti], p[ti + 1], p[ti + 2])
+    if !vc_v3_finite(eye) || !vc_v3_finite(tgt) { return }
+    let boom = eye.sub(tgt)
+    let r = boom.length()
+    if !std.f32.is_finite(r) || !(r > 1.0e-5) {
+        p[ei + 1] = ORBIT_FLOOR_EYE_Y
+        return
+    }
+    if tgt.y + r * VC_PITCH_MAX_SIN >= ORBIT_FLOOR_EYE_Y {
+        let sa = vo_clamp((ORBIT_FLOOR_EYE_Y - tgt.y) / r, -1.0, VC_PITCH_MAX_SIN)
+        let ca = std.f32.sqrt(std.num.max<f32>(0.0, 1.0 - sa * sa))
+        let h = std.f32.sqrt(boom.x * boom.x + boom.z * boom.z)
+        let hx = if h > 1.0e-6 { boom.x / h } else { 0.0 }
+        let hz = if h > 1.0e-6 { boom.z / h } else { 1.0 }
+        p[ei] = tgt.x + hx * ca * r
+        p[ei + 1] = ORBIT_FLOOR_EYE_Y
+        p[ei + 2] = tgt.z + hz * ca * r
+    } else {
+        let new_r = v3(eye.x, ORBIT_FLOOR_EYE_Y, eye.z).sub(tgt).length()
+        p[ei + 1] = ORBIT_FLOOR_EYE_Y
+        if std.f32.is_finite(new_r) && std.f32.is_finite(p[fi]) {
+            p[fi] = p[fi] + (new_r - r)
+        }
+    }
+}
+
+/// Keep both shutter-endpoint eyes at or above `ORBIT_FLOOR_EYE_Y` after pan/dolly/orbit when
+/// the authored camera started above the floor and `o.free` is `false`.
+priv fn vc_guard_scene3d_floor(o: OrbitState, mut s: Scene3D) {
+    if s.params.len() < CAM_WORDS { return }
+    let eye = v3(s.params[0], s.params[1], s.params[2])
+    let tgt = v3(s.params[4], s.params[5], s.params[6])
+    if vc_floor_min_elev_raw(eye, tgt, o.elevation, o.distance, o.lift, o.pan_y).is_none() { return }
+    vc_clamp_endpoint_floor(mut s.params, 0u64, 4u64, VO_CAM_FOCUS)
+    vc_clamp_endpoint_floor(mut s.params, CAM_CLOSE_EYE_X, CAM_CLOSE_TARGET_X, CAM_CLOSE_FOCUS)
+}
+
+
+priv struct FocusMove {
+    start: u64, hit: V3, from: OrbitCamera
+    pan: V3, distance: f32, elevation: f32
+}
+
+/// Interpolate from the original camera on each tick. New input clears the
+/// move through orbit_touch, so a drag always takes over at the displayed pose.
+priv fn orbit_begin_focus(mut o: OrbitState, hit: V3, now: u64) -> bool {
+    let move_to = FocusMove {
+        start: now, hit, from: o.camera, pan: v3(o.pan_x, o.pan_y, o.pan_z)
+        distance: o.distance, elevation: o.elevation
+    }
+    let end = o.clone()
+    if !orbit_focus(mut end, hit, now) { return false }
+    orbit_touch(mut o, now)
+    o.focus_move = .Some(move_to)
+    true
+}
+
+priv fn orbit_tick_focus(mut o: OrbitState, now: u64) -> bool {
+    let .Some(m) = o.focus_move else { return false }
+    let elapsed = if now > m.start { now - m.start } else { 0u64 }
+    o.camera = m.from
+    o.pan_x = m.pan.x; o.pan_y = m.pan.y; o.pan_z = m.pan.z
+    o.elevation = m.elevation; o.distance = m.distance
+    let _ = orbit_focus(mut o, m.hit, now)
+    if elapsed < 180_000_000u64 {
+        let t = 1.0 - elapsed.to_f32() / 180_000_000.0
+        let remain = t * t * t
+        o.pan_x += (m.pan.x - o.pan_x) * remain
+        o.pan_y += (m.pan.y - o.pan_y) * remain
+        o.pan_z += (m.pan.z - o.pan_z) * remain
+        o.elevation += (m.elevation - o.elevation) * remain
+        o.distance += (m.distance - o.distance) * remain
+        // The worker supplies the matching camera basis with this frame.
+        o.focus_move = .Some(m)
+    }
+    true
+}

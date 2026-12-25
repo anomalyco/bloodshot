@@ -1,0 +1,543 @@
+/// Merge two ShapePaths as nonzero-winding fills. Open contours close implicitly. Difference
+/// means A minus B. Union with an empty path cleans a self-intersection. The result contains
+/// closed, linear contours with the filled side on the right (clockwise shells in canvas
+/// coordinates, counterclockwise holes). Vertices shared only at a point split into rings.
+/// Work in pixel space for MERGE_TOLERANCE_PX. Coordinates including handles must fit ±65536.
+/// Cap each input at 32768 contours, the combined flattened and split graph at 32768 edges,
+/// each refinement at 65536 cuts, and all sweeps together at 4M candidate visits. Failure
+/// leaves the destination empty; reuse MergeScratch and the output for zero warm allocations.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub enum MergeMode { Union, Intersection, Difference, Xor }
+
+@derive(Copy)
+priv struct MergeProbe { x: f64, y: f64, edge: u64 }
+
+@derive(Copy)
+priv struct MergeArc {
+    a: ui.canvas.Pt
+    b: ui.canvas.Pt
+    next: u64 = 0
+    node: u64 = 0
+    slot: u64 = 0
+    ready: bool = false
+}
+
+pub struct MergeScratch {
+    pub edges: Vec<MergeEdge>
+    pub cuts: Vec<MergeCut>
+    pub probes: Vec<MergeProbe>
+    pub active: Vec<u64>
+    pub arcs: Vec<MergeArc>
+}
+
+pub fn MergeScratch.new() -> MergeScratch {
+    MergeScratch { edges: [], cuts: [], probes: [], active: [], arcs: [] }
+}
+
+pub fn ShapePath.merge_paths(a: ShapePath, b: ShapePath, mode: MergeMode) -> ShapePath fails { MergeError } {
+    let scratch = MergeScratch.new()
+    let out = ShapePath.new()
+    a.merge_paths_into(b, mode, mut scratch, mut out)?
+    out
+}
+
+pub fn ShapePath.merge_paths_into(
+    a: ShapePath, b: ShapePath, mode: MergeMode, mut scratch: MergeScratch, mut out: ShapePath,
+) fails { MergeError } {
+    out.clear()
+    scratch.edges.clear()
+    let room = MERGE_EDGES
+    let visits = MERGE_VISITS
+    merge_flatten(a, 1, 0, mut room, mut scratch.edges)?
+    merge_flatten(b, 0, 1, mut room, mut scratch.edges)?
+    merge_arrange(mut scratch.edges, mut scratch.cuts, mut visits)?
+    merge_classify(mode, mut scratch, mut visits)?
+    merge_link(mut scratch.arcs, mut visits)?
+    merge_trace(mut scratch.arcs, mut scratch.active, mut out)
+}
+
+@inline
+priv fn merge_inside(a: i64, b: i64, mode: MergeMode) -> bool {
+    match mode {
+        MergeMode.Union => a != 0 || b != 0
+        MergeMode.Intersection => a != 0 && b != 0
+        MergeMode.Difference => a != 0 && b == 0
+        MergeMode.Xor => (a != 0) != (b != 0)
+    }
+}
+
+@inline
+priv fn merge_reached(pt: ui.canvas.Pt, q: MergeProbe) -> bool {
+    pt.x.to_f64() < q.x || (pt.x.to_f64() == q.x && pt.y.to_f64() <= q.y)
+}
+
+/// Sweep in lexicographic (x,y) order, equivalent to an infinitesimal shear of x by y.
+/// Even vertical edges then have distinct start and end events. Each midpoint probes a
+/// half-open active set. Count crossings strictly above it, then add its own signed jump.
+/// No epsilon probes that can land outside a thin wedge, or double-count a vertex.
+priv fn merge_classify(mode: MergeMode, mut s: MergeScratch, mut visits: u64) fails { MergeError } {
+    s.probes.clear()
+    s.active.clear()
+    s.arcs.clear()
+    for i in 0..s.edges.len() {
+        let e = s.edges[i]
+        s.probes.push(MergeProbe {
+            x: 0.5 * (e.a.x.to_f64() + e.b.x.to_f64())
+            y: 0.5 * (e.a.y.to_f64() + e.b.y.to_f64())
+            edge: i
+        })
+    }
+    s.probes.sort_unstable_by(|a: MergeProbe, b: MergeProbe| -> Ordering {
+        if a.x < b.x || (a.x == b.x && a.y < b.y) { Ordering.Less }
+        else if a.x > b.x || (a.x == b.x && a.y > b.y) { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let start: u64 = 0
+    for i in 0..s.probes.len() {
+        let q = s.probes[i]
+        while start < s.edges.len() && merge_reached(s.edges[start].a, q) {
+            s.active.push(start)
+            start += 1
+        }
+        if s.active.len() > visits { fail MergeError.Complexity }
+        visits -= s.active.len()
+        let wa: i64 = 0
+        let wb: i64 = 0
+        let keep: u64 = 0
+        for j in 0..s.active.len() {
+            let k = s.active[j]
+            let e = s.edges[k]
+            if merge_reached(e.b, q) { continue }
+            s.active[keep] = k
+            keep += 1
+            let dx = e.b.x.to_f64() - e.a.x.to_f64()
+            let dy = e.b.y.to_f64() - e.a.y.to_f64()
+            if dx * (q.y - e.a.y.to_f64()) > dy * (q.x - e.a.x.to_f64()) {
+                wa += e.wa
+                wb += e.wb
+            }
+        }
+        s.active.truncate(keep)
+        let e = s.edges[q.edge]
+        let left = merge_inside(wa, wb, mode)
+        let right = merge_inside(wa + e.wa, wb + e.wb, mode)
+        if left == right { continue }
+        if right { s.arcs.push(MergeArc { a: e.a, b: e.b }) }
+        else { s.arcs.push(MergeArc { a: e.b, b: e.a }) }
+    }
+}
+
+/// First outgoing ray counterclockwise from the reversed incoming ray in screen coordinates.
+/// This follows the same filled face through a crossing or a vertex shared by several rings.
+priv fn merge_first_turn(from: ui.canvas.Pt, at: ui.canvas.Pt, best: ui.canvas.Pt, other: ui.canvas.Pt) -> bool {
+    let a = merge_side(at, from, best) < 0.0
+    let b = merge_side(at, from, other) < 0.0
+    if a != b { return b }
+    merge_side(at, best, other) > 0.0
+}
+
+/// Validate a permutation before emitting anything: every boundary arc must have one
+/// successor and one predecessor. The first outgoing arc doubles as a stable vertex ID.
+priv fn merge_link(mut arcs: Vec<MergeArc>, mut visits: u64) fails { MergeError } {
+    arcs.sort_unstable_by(|a: MergeArc, b: MergeArc| -> Ordering {
+        if a.a == b.a { merge_order(a.b, b.b) } else { merge_order(a.a, b.a) }
+    })
+    for i in 0..arcs.len() {
+        let e = arcs[i]
+        let lo: u64 = 0
+        let hi = arcs.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if merge_before(arcs[mid].a, e.b) { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == arcs.len() || arcs[lo].a != e.b { fail MergeError.Topology }
+        let best = lo
+        let j = lo + 1
+        while j < arcs.len() && arcs[j].a == e.b {
+            if visits == 0 { fail MergeError.Complexity }
+            visits -= 1
+            if merge_first_turn(e.a, e.b, arcs[best].b, arcs[j].b) { best = j }
+            j += 1
+        }
+        if arcs[best].ready { fail MergeError.Topology }
+        arcs[best].ready = true
+        arcs[best].node = lo
+        arcs[i].next = best
+    }
+}
+
+priv fn merge_ring(arcs: Vec<MergeArc>, stack: Vec<u64>, first: u64, mut out: ShapePath) {
+    let n = stack.len()
+    if n - first < 3 { return }
+    let count: u64 = 0
+    let before = out.segments.len()
+    for i in first..n {
+        let prev = arcs[stack[if i == first { n - 1 } else { i - 1 }]]
+        let e = arcs[stack[i]]
+        if merge_side(prev.a, e.a, e.b) == 0.0 { continue }
+        if count == 0 { out.move_to(e.a) } else { out.line_to(e.a) }
+        count += 1
+    }
+    if count == 0 { return }
+    out.close()
+    let ci = out.contours.len() - 1
+    if count < 3 || out.contours[ci].area == 0.0 {
+        out.contours.truncate(ci)
+        out.segments.truncate(before)
+    }
+}
+
+/// Consume each arc once. A second arrival at a vertex peels off a simple ring immediately,
+/// including a hole tangent to its shell; a touching figure eight never leaks into the result.
+priv fn merge_trace(mut arcs: Vec<MergeArc>, mut stack: Vec<u64>, mut out: ShapePath) {
+    stack.clear()
+    for first in 0..arcs.len() {
+        let i = first
+        while arcs[i].ready {
+            arcs[i].ready = false
+            let node = arcs[i].node
+            stack.push(i)
+            arcs[node].slot = stack.len()
+            i = arcs[i].next
+            let slot = arcs[arcs[i].node].slot
+            if slot == 0 { continue }
+            merge_ring(arcs, stack, slot - 1, mut out)
+            for j in (slot - 1)..stack.len() {
+                let v = arcs[stack[j]].node
+                arcs[v].slot = 0
+            }
+            stack.truncate(slot - 1)
+        }
+    }
+}
+
+/// Native warm merge benchmarks; input construction and initial buffer growth are untimed.
+priv fn merge_bench(a: ShapePath, b: ShapePath, mode: MergeMode, mut timer: std.perf.Bencher) -> u64 {
+    let scratch = MergeScratch.new()
+    let out = ShapePath.new()
+    if (try a.merge_paths_into(b, mode, mut scratch, mut out)).is_err() { assert false; return 0 }
+    let sum: u64 = 0
+    while timer.step() {
+        if (try a.merge_paths_into(b, mode, mut scratch, mut out)).is_err() { assert false; return 0 }
+        sum += out.segments.len().black_box()
+    }
+    sum
+}
+
+pub fn bench_shape_merge_rect_union(mut timer: std.perf.Bencher) -> u64 {
+    let size = ui.canvas.Pt.new(2000.0, 1200.0)
+    let a = ShapePath.rectangle(ui.canvas.Pt.new(1400.0, 800.0), size, 0.0)
+    let b = ShapePath.rectangle(ui.canvas.Pt.new(2400.0, 1200.0), size, 0.0)
+    merge_bench(a, b, .Union, mut timer)
+}
+
+pub fn bench_shape_merge_ellipse_xor(mut timer: std.perf.Bencher) -> u64 {
+    let size = ui.canvas.Pt.new(2000.0, 1200.0)
+    let a = ShapePath.ellipse(ui.canvas.Pt.new(1400.0, 800.0), size)
+    let b = ShapePath.ellipse(ui.canvas.Pt.new(2400.0, 1200.0), size)
+    merge_bench(a, b, .Xor, mut timer)
+}
+
+pub fn bench_shape_merge_10k_intersection(mut timer: std.perf.Bencher) -> u64 {
+    let spec = PolyStar { kind: .Polygon, points: 5000.0, outer_radius: 1000.0 }
+    let a = ShapePath.polystar(PolyStar { center: ui.canvas.Pt.new(1400.0, 1050.0), ..spec })
+    let b = ShapePath.polystar(PolyStar { center: ui.canvas.Pt.new(2400.0, 1050.0), ..spec })
+    merge_bench(a, b, .Intersection, mut timer)
+}
+
+test "bloodshot.shape.merge: exact rectangle areas and coincident runs vanish" {
+    let a = ShapePath.rectangle(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    let b = ShapePath.rectangle(ui.canvas.Pt.new(11.0, 5.0), ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    let both = a.merge_paths(b, MergeMode.Union)?
+    assert both.signed_area() == 160.0 && both.length() == 52.0
+    assert both.contours.len() == 1 && both.segments.len() == 4
+    let common = a.merge_paths(b, MergeMode.Intersection)?
+    assert common.signed_area() == 40.0 && common.bounds().x == 6.0
+    let diff = a.merge_paths(b, MergeMode.Difference)?
+    assert diff.signed_area() == 60.0 && diff.bounds().w == 6.0
+    let xor = a.merge_paths(b, MergeMode.Xor)?
+    assert xor.signed_area() == 120.0 && xor.contours.len() == 2
+}
+
+/// Independent test oracle: horizontal ray to the right on a linear result. Check the actual
+/// winding (0 or 1), so a double-painted overlap fails even when nonzero coverage looks right.
+priv fn merge_test_winding(p: ShapePath, x: f32, y: f32) -> i64 {
+    let w: i64 = 0
+    for s in p.segments {
+        let a = s.curve.p0
+        let b = s.curve.p1
+        if (a.y > y) == (b.y > y) { continue }
+        if a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y) > x {
+            if a.y < b.y { w += 1 } else { w -= 1 }
+        }
+    }
+    w
+}
+
+priv fn merge_test_clean(p: ShapePath) -> bool {
+    for c in p.contours {
+        if !c.closed || c.count < 3 || c.area == 0.0 { return false }
+        for i in c.first..(c.first + c.count) {
+            let a = p.segments[i].curve
+            if a.p0 == a.p1 { return false }
+            for j in (i + 1)..(c.first + c.count) {
+                if a.p0 == p.segments[j].curve.p0 { return false }
+            }
+        }
+    }
+    true
+}
+
+test "bloodshot.shape.merge: sampled overlapping box coverage, xor crossings and operand order" {
+    let a = ShapePath.rectangle(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    let b = ShapePath.rectangle(ui.canvas.Pt.new(8.5, 8.5), ui.canvas.Pt.new(11.0, 9.0), 0.0)
+    let either = a.merge_paths(b, .Union)?
+    let both = a.merge_paths(b, .Intersection)?
+    let diff = a.merge_paths(b, .Difference)?
+    let xor = a.merge_paths(b, .Xor)?
+    assert either.signed_area() == 157.0 && both.signed_area() == 42.0
+    assert diff.signed_area() == 58.0 && xor.signed_area() == 115.0
+    assert xor.contours.len() == 2 && merge_test_clean(xor)
+    let reverse = b.merge_paths(a, .Xor)?
+    assert xor.segments.len() == reverse.segments.len()
+    for i in 0..xor.segments.len() {
+        assert xor.segments[i].curve.p0 == reverse.segments[i].curve.p0
+    }
+    for i in 0..34 {
+        for j in 0..32 {
+            let x = i.to_f32() * 0.5 - 1.75
+            let y = j.to_f32() * 0.5 - 1.75
+            let in_a = x > 0.0 && x < 10.0 && y > 0.0 && y < 10.0
+            let in_b = x > 3.0 && x < 14.0 && y > 4.0 && y < 13.0
+            assert merge_test_winding(either, x, y) == (if in_a || in_b { 1 } else { 0 })
+            assert merge_test_winding(both, x, y) == (if in_a && in_b { 1 } else { 0 })
+            assert merge_test_winding(diff, x, y) == (if in_a && !in_b { 1 } else { 0 })
+            assert merge_test_winding(xor, x, y) == (if in_a != in_b { 1 } else { 0 })
+        }
+    }
+}
+
+test "bloodshot.shape.merge: holes reverse winding; an island survives inside a hole" {
+    let o = ui.canvas.Pt.new(0.0, 0.0)
+    let shell = ShapePath.rectangle(o, ui.canvas.Pt.new(20.0, 20.0), 0.0)
+    let hole = ShapePath.rectangle(o, ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    let island = ShapePath.rectangle(o, ui.canvas.Pt.new(4.0, 4.0), 0.0)
+    let ring = shell.merge_paths(hole, .Difference)?
+    assert ring.signed_area() == 300.0 && ring.length() == 120.0
+    assert ring.contours[0].area == 400.0 && ring.contours[1].area == -100.0
+    let result = ring.merge_paths(island, .Union)?
+    assert result.signed_area() == 316.0 && result.contours.len() == 3
+    for i in 0..24 {
+        for j in 0..24 {
+            let x = i.to_f32() - 11.5
+            let y = j.to_f32() - 11.5
+            let r = std.num.max<f32>(x.abs(), y.abs())
+            assert merge_test_winding(result, x, y) == (if r < 2.0 || (r > 5.0 && r < 10.0) { 1 } else { 0 })
+        }
+    }
+    let filled = ring.merge_paths(hole, .Union)?
+    assert filled.contours.len() == 1 && filled.signed_area() == 400.0
+    let double = ShapePath.rectangle(o, ui.canvas.Pt.new(20.0, 20.0), 0.0)
+    double.add_rectangle(o, ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    let inside = double.merge_paths(hole, .Intersection)?
+    assert inside.signed_area() == 100.0 && merge_test_winding(inside, 0.0, 0.0) == 1
+}
+
+test "bloodshot.shape.merge: point, edge and T contacts have no sliver or shared internal wall" {
+    let size = ui.canvas.Pt.new(10.0, 10.0)
+    let a = ShapePath.rectangle(ui.canvas.Pt.new(5.0, 5.0), size, 0.0)
+    let b = ShapePath.rectangle(ui.canvas.Pt.new(15.0, 15.0), size, 0.0)
+    let pair = a.merge_paths(b, .Union)?
+    assert pair.signed_area() == 200.0 && pair.contours.len() == 2 && merge_test_clean(pair)
+    let point = a.merge_paths(b, .Intersection)?
+    assert point.segments.is_empty() && point.contours.is_empty()
+    let side = ShapePath.rectangle(ui.canvas.Pt.new(15.0, 5.0), size, 0.0)
+    let shared = a.merge_paths(side, .Xor)?
+    assert shared.length() == 60.0 && shared.segments.len() == 4
+    let small = ShapePath.rectangle(ui.canvas.Pt.new(12.0, 5.0), ui.canvas.Pt.new(4.0, 4.0), 0.0)
+    let tee = a.merge_paths(small, .Union)?
+    assert tee.signed_area() == 116.0 && tee.length() == 48.0
+    assert merge_test_winding(tee, 10.01, 4.0) == 1 && merge_test_winding(tee, 10.01, 2.0) == 0
+    let seam = a.merge_paths(small, .Intersection)?
+    assert seam.contours.is_empty()
+    let diamond = ShapePath.polystar(PolyStar {
+        kind: .Polygon, center: ui.canvas.Pt.new(5.0, 3.0), points: 4.0, outer_radius: 3.0
+    })
+    let tangency = a.merge_paths(diamond, .Difference)?
+    assert merge_test_clean(tangency) && tangency.contours.len() == 2
+    assert tangency.signed_area() == 82.0 && merge_test_winding(tangency, 5.0, 1.0) == 0
+}
+
+test "bloodshot.shape.merge: empty, identical, opposite, open, and backtracking contours" {
+    let empty = ShapePath.new()
+    let a = ShapePath.rectangle(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    let b = ShapePath.new()
+    b.line_to(ui.canvas.Pt.new(0.0, 10.0))
+    b.line_to(ui.canvas.Pt.new(10.0, 10.0))
+    b.line_to(ui.canvas.Pt.new(10.0, 0.0))
+    b.line_to(ui.canvas.Pt.new(10.0, 0.0))
+    let modes: [MergeMode; 4] = [.Union, .Intersection, .Difference, .Xor]
+    for mode in modes {
+        let none = empty.merge_paths(empty, mode)?
+        assert none.contours.is_empty() && none.segments.is_empty()
+        let same = a.merge_paths(a, mode)?
+        let opposite = a.merge_paths(b, mode)?
+        let area: f64 = if mode == .Union || mode == .Intersection { 100.0 } else { 0.0 }
+        assert same.signed_area() == area && opposite.signed_area() == area
+        assert merge_test_clean(same) && merge_test_clean(opposite)
+        let left = a.merge_paths(empty, mode)?
+        let right = empty.merge_paths(a, mode)?
+        assert left.signed_area() == (if mode == .Intersection { 0.0 } else { 100.0 })
+        assert right.signed_area() == (if mode == .Intersection || mode == .Difference { 0.0 } else { 100.0 })
+    }
+    b.close()
+    b.add_rectangle(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(10.0, 10.0), 0.0)
+    b.move_to(ui.canvas.Pt.new(3.0, 3.0))
+    b.move_to(ui.canvas.Pt.new(4.0, 5.0))
+    b.line_to(ui.canvas.Pt.new(500.0, 5.0))
+    b.line_to(ui.canvas.Pt.new(6.0, 5.0))
+    let cancel = b.merge_paths(empty, .Union)?
+    assert cancel.contours.is_empty() && cancel.length() == 0.0
+}
+
+test "bloodshot.shape.merge: normalize bow tie and raw signed offset into simple positive faces" {
+    let p = ShapePath.new()
+    p.line_to(ui.canvas.Pt.new(10.0, 10.0))
+    p.line_to(ui.canvas.Pt.new(0.0, 10.0))
+    p.line_to(ui.canvas.Pt.new(10.0, 0.0))
+    p.close()
+    let empty = ShapePath.new()
+    let clean = p.merge_paths(empty, .Union)?
+    assert p.signed_area() == 0.0 && clean.signed_area() == 50.0
+    assert clean.contours.len() == 2 && merge_test_clean(clean)
+    let expanded = p.offset_path(OffsetPath { amount: 1.0 })
+    let normalized = expanded.merge_paths(empty, .Union)?
+    assert normalized.contours.len() == 2 && merge_test_clean(normalized)
+    // Two right isosceles triangles with altitudes 4 - sqrt(2) and 6 + sqrt(2).
+    assert (normalized.signed_area() - (56.0 + 4.0 * std.f64.sqrt(2.0))).abs() < 0.1
+    for i in 0..40 {
+        for j in 0..32 {
+            let x = i.to_f32() * 0.5 - 4.75
+            let y = j.to_f32() * 0.5 - 2.375
+            let inside = merge_test_winding(expanded, x, y) != 0
+            assert merge_test_winding(normalized, x, y) == (if inside { 1 } else { 0 })
+        }
+    }
+}
+
+test "bloodshot.shape.merge: circle lens, point tangency, and a band between signed offsets" {
+    let size = ui.canvas.Pt.new(80.0, 80.0)
+    let o = ui.canvas.Pt.new(0.0, 0.0)
+    let a = ShapePath.ellipse(o, size)
+    let b = ShapePath.ellipse(ui.canvas.Pt.new(40.0, 0.0), size)
+    let lens = a.merge_paths(b, .Intersection)?
+    let analytic = 1600.0 * (2.0 * std.f64.PI / 3.0 - std.f64.sqrt(3.0) * 0.5)
+    assert (lens.signed_area() - analytic).abs() < 2.0
+    assert merge_test_clean(lens) && lens.bounds().w == 40.0
+    for i in 0..55 {
+        for j in 0..47 {
+            let x = i.to_f32() - 7.25
+            let y = j.to_f32() * 2.0 - 45.75
+            let f = x * x + y * y - 1600.0
+            let g = (x - 40.0) * (x - 40.0) + y * y - 1600.0
+            if f.abs() > 4.0 && g.abs() > 4.0 {
+                assert merge_test_winding(lens, x, y) == (if f < 0.0 && g < 0.0 { 1 } else { 0 })
+            }
+        }
+    }
+    let tangent = ShapePath.ellipse(ui.canvas.Pt.new(80.0, 0.0), size)
+    let contact = a.merge_paths(tangent, .Intersection)?
+    assert contact.segments.is_empty() && contact.contours.is_empty()
+    let pair = a.merge_paths(tangent, .Union)?
+    assert pair.contours.len() == 2 && merge_test_clean(pair)
+    let rect = ShapePath.rectangle(o, ui.canvas.Pt.new(20.0, 10.0), 0.0)
+    let outer = rect.offset_path(OffsetPath { amount: 3.0, join: .Round })
+    let inner = rect.offset_path(OffsetPath { amount: -2.0 })
+    let band = outer.merge_paths(inner, .Difference)?
+    assert (band.signed_area() - (284.0 + 9.0 * std.f64.PI)).abs() < 0.25
+    assert merge_test_winding(band, 0.0, 0.0) == 0 && merge_test_winding(band, 12.0, 6.0) == 1
+    assert merge_test_winding(band, 12.5, 7.5) == 0
+}
+
+test "bloodshot.shape.merge: caps fail closed and the same scratch recovers without warm allocations" {
+    let a = ShapePath.rectangle(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(100.0, 100.0), 0.0)
+    let b = ShapePath.ellipse(ui.canvas.Pt.new(40.0, 10.0), ui.canvas.Pt.new(150.0, 150.0))
+    let out = ShapePath.new()
+    let scratch = MergeScratch.new()
+    a.merge_paths_into(b, .Xor, mut scratch, mut out)?
+    let area = out.signed_area()
+    let alloc = std.perf.heap_allocs()
+    a.merge_paths_into(b, .Xor, mut scratch, mut out)?
+    assert std.perf.heap_allocs() == alloc && out.signed_area() == area
+    let huge = ShapePath.new()
+    huge.move_to(ui.canvas.Pt.new(70000.0, 1.0))
+    assert try { huge.merge_paths_into(a, .Union, mut scratch, mut out)?; false } catch { MergeError.Coordinates => true, _ => ? }
+    assert out.contours.is_empty() && out.segments.is_empty()
+    // Each cubic needs several thousand chords at 1/64 px. Refuse without truncation.
+    huge.clear()
+    let left = ui.canvas.Pt.new(-60000.0, 0.0)
+    let right = ui.canvas.Pt.new(60000.0, 0.0)
+    for i in 0..16 { huge.cubic_to(left, right, left) }
+    assert try { huge.merge_paths_into(b, .Xor, mut scratch, mut out)?; false } catch { MergeError.Complexity => true, _ => ? }
+    assert out.contours.is_empty() && out.segments.is_empty()
+    a.merge_paths_into(b, .Xor, mut scratch, mut out)?
+    assert out.signed_area() == area && merge_test_clean(out)
+}
+
+test "bloodshot.shape.merge: bound overlapping projections and dense crossing cuts without partial output" {
+    let stripe = ShapePath.new()
+    let out = ShapePath.new()
+    let scratch = MergeScratch.new()
+    let empty = ShapePath.new()
+    // Disjoint strips share the same sweep interval, forcing the candidate budget before
+    // any quadratic number of intersections can be materialized.
+    for i in 0..1600 {
+        stripe.add_rectangle(ui.canvas.Pt.new(0.0, i.to_f32()), ui.canvas.Pt.new(10.0, 0.5), 0.0)
+    }
+    assert try { stripe.merge_paths_into(empty, .Union, mut scratch, mut out)?; false } catch { MergeError.Complexity => true, _ => ? }
+    assert out.segments.is_empty() && out.contours.is_empty()
+    stripe.clear()
+    let vertical = ShapePath.new()
+    for i in 0..100 {
+        stripe.add_rectangle(ui.canvas.Pt.new(0.0, i.to_f32()), ui.canvas.Pt.new(240.0, 0.5), 0.0)
+        vertical.add_rectangle(ui.canvas.Pt.new(i.to_f32(), 0.0), ui.canvas.Pt.new(0.5, 240.0), 0.0)
+    }
+    assert try { stripe.merge_paths_into(vertical, .Intersection, mut scratch, mut out)?; false } catch {
+        MergeError.Complexity => true, _ => ?,
+    }
+    assert out.segments.is_empty() && out.contours.is_empty()
+}
+
+test "bloodshot.shape.merge: nonzero winding cleans a multiply wound star and an exactly retraced cubic" {
+    let star = ShapePath.new()
+    let pts: [ui.canvas.Pt; 5] = [
+        ui.canvas.Pt.new(0.0, -20.0), ui.canvas.Pt.new(12.0, 16.0), ui.canvas.Pt.new(-19.0, -6.0),
+        ui.canvas.Pt.new(19.0, -6.0), ui.canvas.Pt.new(-12.0, 16.0),
+    ]
+    star.add_points(pts, true)
+    let empty = ShapePath.new()
+    let clean = star.merge_paths(empty, .Union)?
+    assert merge_test_winding(star, 0.0, 0.0) == 2 && merge_test_winding(clean, 0.0, 0.0) == 1
+    assert clean.contours.len() == 1 && clean.segments.len() == 10 && merge_test_clean(clean)
+    for i in 0..40 {
+        for j in 0..40 {
+            let x = i.to_f32() - 19.85
+            let y = j.to_f32() - 19.63
+            let expected = merge_test_winding(star, x, y) != 0
+            assert merge_test_winding(clean, x, y) == (if expected { 1 } else { 0 })
+        }
+    }
+    let fold = ShapePath.new()
+    let a = ui.canvas.Pt.new(3840.0, 2160.0)
+    let b = ui.canvas.Pt.new(4600.0, 900.0)
+    let c = ui.canvas.Pt.new(7200.0, 1900.0)
+    let d = ui.canvas.Pt.new(7680.0, 4320.0)
+    fold.move_to(a)
+    fold.cubic_to(b, c, d)
+    fold.cubic_to(c, b, a)
+    fold.close()
+    let gone = fold.merge_paths(empty, .Union)?
+    assert gone.segments.is_empty() && gone.contours.is_empty()
+}

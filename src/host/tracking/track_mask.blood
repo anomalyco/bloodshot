@@ -1,0 +1,123 @@
+/// Strict v1 mask sidecar for `bloodshot track`. Coordinates are unsigned integers
+/// in the encoded source, including the outer edges at width and height.
+namespace bloodshot
+
+priv fn mask_bad(c: std.json.Cursor, field: str) -> std.json.Bad {
+    std.json.Bad { at: c.offset(), field: .Some(field.clone()), expected: "valid polygon mask", found: .Other }
+}
+
+/// Require exactly one occurrence of each field, including escaped spellings.
+priv fn mask_fields(c: std.json.Cursor, names: [str]) fails { std.json.Bad } {
+    let scan = c
+    let seen = 0u64
+    while (scan.next_field()?) is .Some(f) {
+        let bit = 0u64
+        for i in 0..names.len {
+            if f.key_eq(names[i]) { bit = 1u64 << i }
+        }
+        if bit == 0 || (seen & bit) != 0 { fail mask_bad(f.value, "unknown or repeated field") }
+        seen |= bit
+    }
+    if seen != (1u64 << names.len) - 1 { fail mask_bad(scan, "missing field") }
+}
+
+priv fn mask_key(entry: std.json.Cursor, w: u64, h: u64, available: u64) -> TrackMaskKey fails { std.json.Bad } {
+    mask_fields(entry, ["at", "value"])?
+    let scan = entry
+    let at = 0u64
+    let points: Vec<TrackPoint> = []
+    while (scan.next_field()?) is .Some(f) {
+        if f.key_eq("at") {
+            at = f.value.as_u64()?
+            continue
+        }
+        let values = f.value
+        while (values.next_elem()?) is .Some(pair) {
+            let coords = pair
+            let .Some(x) = coords.next_elem()? else { fail mask_bad(pair, "missing x") }
+            let px = x.as_u64()?
+            let .Some(y) = coords.next_elem()? else { fail mask_bad(pair, "missing y") }
+            let py = y.as_u64()?
+            if (coords.next_elem()?) is .Some(_) || px > w || py > h { fail mask_bad(pair, "expected in-bounds [x,y]") }
+            if points.len() >= available { fail mask_bad(pair, "vertex limit") }
+            points.push(TrackPoint { x: px.to_f64(), y: py.to_f64() })
+        }
+    }
+    TrackMaskKey { at, points: move points }
+}
+
+priv fn mask_ring(ring: std.json.Cursor, w: u64, h: u64, available: u64, subtract: bool) -> TrackMaskPolygon fails { std.json.Bad } {
+    mask_fields(ring, ["keys"])?
+    let scan = ring
+    let .Some(f) = scan.next_field()? else { fail mask_bad(ring, "keys") }
+    let entries = f.value
+    let keys: Vec<TrackMaskKey> = []
+    let winding = 0.0
+    let vertices = 0u64
+    let last = 0u64
+    while (entries.next_elem()?) is .Some(entry) {
+        if keys.len() >= 256 { fail mask_bad(entry, "key limit") }
+        let key = mask_key(entry, w, h, available)?
+        if key.at >= 2_147_483_647 || (keys.len() > 0 && key.at <= last) { fail mask_bad(entry, "frame order or range") }
+        let area = mask_area(key.points.view_of())
+        if area == 0.0 { fail mask_bad(entry, "expected a simple polygon") }
+        if keys.len() > 0 && (key.points.len() != vertices || winding * area <= 0.0) {
+            fail mask_bad(entry, "vertex count or winding changed")
+        }
+        winding = area
+        vertices = key.points.len()
+        last = key.at
+        keys.push(move key)
+    }
+    if keys.len() == 0 { fail mask_bad(ring, "empty key list") }
+    TrackMaskPolygon { subtract, keys: move keys }
+}
+
+priv fn mask_parse(text: str, w: u64, h: u64) -> TrackMask fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let doc = root
+    doc.skip_value()?
+    if !doc.at_end() { fail mask_bad(doc, "trailing data") }
+    mask_fields(root, ["version", "include", "subtract"])?
+    let polygons: Vec<TrackMaskPolygon> = []
+    let edges = 0u64
+    let total = 0u64
+    let includes = 0u64
+    while (root.next_field()?) is .Some(f) {
+        if f.key_eq("version") {
+            if f.value.as_u64()? != 1 { fail mask_bad(f.value, "version must be 1") }
+            continue
+        }
+        let cut = f.key_eq("subtract")
+        let rings = f.value
+        while (rings.next_elem()?) is .Some(ring) {
+            if polygons.len() >= 8 { fail mask_bad(ring, "polygon limit") }
+            let shape = mask_ring(ring, w, h, TRACK_MASK_MAX_EDGES - edges, cut)?
+            edges += shape.keys[0].points.len()
+            total += shape.keys.len()
+            if total > 256 { fail mask_bad(ring, "key limit") }
+            if !cut { includes += 1 }
+            polygons.push(move shape)
+        }
+    }
+    if includes == 0 { fail mask_bad(root, "empty include") }
+    TrackMask { polygons: move polygons, edges }
+}
+
+pub fn load_track_mask(file: Option<str>, w: u64, h: u64) -> TrackMask needs { std.sys.Fs } fails { Error } {
+    let .Some(path) = file else { return TrackMask { polygons: [], edges: 0 } }
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Cli, "mask_unavailable")
+    }
+    if !(stat.kind is .File) || stat.len == 0 || stat.len > 1_048_576 { fail err(ErrorKind.Cli, "invalid_mask_file") }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Cli, "mask_unavailable")
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "mask_utf8")
+    }
+    try { mask_parse(text, w, h)? } catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let detail = if field is .Some(f) && f.len() > 0 { f } else { expected }
+            fail err(ErrorKind.Cli, "invalid mask at byte $at ($detail)")
+        }
+    }
+}

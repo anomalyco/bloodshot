@@ -1,0 +1,413 @@
+/// Fixed pinhole camera with Brown-Conrady distortion.
+/// Solver coordinates put the origin at the lens, +Y up, and +Z back toward the camera; `up_cv`
+/// is supplied in OpenCV's +Y down, +Z forward axes. Background stabilization lives in
+/// `camera_bg.blood`.
+namespace bloodshot
+
+/// Camera calibration inputs, mirroring `camera.Camera` config keys.
+@derive(Eq, Show)
+pub struct PerfCamConfig {
+    pub size: [u64; 2]
+    pub focal_px: [f64; 2]
+    pub principal_px: [f64; 2]
+    pub height_m: f64
+    pub up_cv: [f64; 3]
+    pub distortion: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Validated pinhole camera. `level` rows are the floor-level solver axes (right, up, back).
+@derive(Eq, Show)
+pub struct PerfCam {
+    pub focal: [f64; 2]
+    pub center: [f64; 2]
+    pub dist: [f64; 5]
+    pub height: f64
+    pub up: PerfVec3
+    pub level: PerfMat3
+}
+
+priv fn perf_cam_config(
+    size: [u64; 2],
+    focal_px: [f64; 2],
+    principal_px: [f64; 2],
+    height_m: f64,
+    up_cv: [f64; 3],
+    distortion: [f64; 5],
+) -> PerfCamConfig {
+    PerfCamConfig { size, focal_px, principal_px, height_m, up_cv, distortion }
+}
+
+/// Validates `config` against `size` and builds the floor-level camera. Matches `Camera.__init__`.
+priv fn perf_cam_new(config: PerfCamConfig, size: [u64; 2]) -> PerfCam fails { PerfError } {
+    if config.size[0] != size[0] || config.size[1] != size[1] {
+        fail PerfError { detail: "camera size must match the upright, cropped capture" }
+    }
+    for i in 0..2 {
+        if !std.f64.is_finite(config.focal_px[i]) || !std.f64.is_finite(config.principal_px[i]) {
+            fail PerfError { detail: "invalid camera vector" }
+        }
+    }
+    for i in 0..5 {
+        if !std.f64.is_finite(config.distortion[i]) {
+            fail PerfError { detail: "invalid camera vector" }
+        }
+    }
+    for i in 0..3 {
+        if !std.f64.is_finite(config.up_cv[i]) {
+            fail PerfError { detail: "invalid camera vector" }
+        }
+    }
+    if !(config.focal_px[0] > 0.0 && config.focal_px[1] > 0.0)
+        || !(config.height_m > 0.1 && config.height_m < 50.0) {
+        fail PerfError { detail: "expected positive focal lengths, camera height and unit up_cv" }
+    }
+    let n = config.up_cv
+    let norm = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if !(norm > 0.0 && (norm - 1.0).abs() < 0.001 && n[1] < -0.1) {
+        fail PerfError { detail: "expected positive focal lengths, camera height and unit up_cv" }
+    }
+    let inv = 1.0 / norm
+    let up = pv3(n[0] * inv, -n[1] * inv, -n[2] * inv)
+    let xraw = pv3_cross(up, pv3(0.0, 0.0, 1.0))
+    let xnorm = pv3_norm(xraw)
+    if !(xnorm > 0.0) {
+        fail PerfError { detail: "expected positive focal lengths, camera height and unit up_cv" }
+    }
+    let x = pv3_scale(xraw, 1.0 / xnorm)
+    let z = pv3_cross(x, up)
+    let level = pm3_from_rows(x, up, z)
+    PerfCam {
+        focal: config.focal_px,
+        center: config.principal_px,
+        dist: config.distortion,
+        height: config.height_m,
+        up,
+        level,
+    }
+}
+
+/// Brown-Conrady distortion of a normalized point using coefficients `[k1, k2, p1, p2, k3]`.
+priv fn perf_cam_distort(cam: PerfCam, x: f64, y: f64) -> (f64, f64) {
+    let k1 = cam.dist[0]
+    let k2 = cam.dist[1]
+    let p1 = cam.dist[2]
+    let p2 = cam.dist[3]
+    let k3 = cam.dist[4]
+    let r = x * x + y * y
+    let factor = 1.0 + r * (k1 + r * (k2 + r * k3))
+    let dx = x * factor + 2.0 * p1 * x * y + p2 * (r + 2.0 * x * x)
+    let dy = y * factor + p1 * (r + 2.0 * y * y) + 2.0 * p2 * x * y
+    (dx, dy)
+}
+
+/// Undistorts pixel rows `uv` (N x 2), returning solver-space rays (N x 2) and a per-row validity
+/// mask. Invalid rows are zeroed, matching `Camera.rays(..., mask_invalid=True)`.
+priv fn perf_cam_rays_masked(cam: PerfCam, uv: Mat) -> (Mat, Vec<bool>) fails { PerfError } {
+    if uv.cols != 2 {
+        fail PerfError { detail: "ray pixel matrix must have two columns" }
+    }
+    let rows = uv.rows
+    let out = mat_zeros(rows, 2)
+    let valid: Vec<bool> = Vec.with_capacity(rows)
+    let has_dist = cam.dist[0] != 0.0 || cam.dist[1] != 0.0 || cam.dist[2] != 0.0
+        || cam.dist[3] != 0.0 || cam.dist[4] != 0.0
+    for i in 0..rows {
+        let mx = (uv.data[i * 2] - cam.center[0]) / cam.focal[0]
+        let my = (uv.data[i * 2 + 1] - cam.center[1]) / cam.focal[1]
+        let x = mx
+        let y = my
+        if has_dist {
+            // A negative radial coefficient can place an extrapolated point outside the
+            // invertible image circle. Isolate that ray rather than moving its neighbours.
+            for it in 0..96 {
+                let (dx, dy) = perf_cam_distort(cam, x, y)
+                let rx = mx - dx
+                let ry = my - dy
+                if it >= 16 && std.f64.max(rx.abs(), ry.abs()) <= 1.0e-5 { break }
+                x = x + rx
+                y = y + ry
+                x = std.f64.clamp(x, -4.0, 4.0)
+                y = std.f64.clamp(y, -4.0, 4.0)
+            }
+        }
+        let (dx, dy) = perf_cam_distort(cam, x, y)
+        let ok = std.f64.is_finite(x) && std.f64.is_finite(y)
+            && std.f64.max((dx - mx).abs(), (dy - my).abs()) <= 1.0e-5
+        valid.push(ok)
+        if ok {
+            out.data[i * 2] = x
+            out.data[i * 2 + 1] = -y
+        }
+    }
+    (out, valid)
+}
+
+/// Undistorts pixel rows `uv` (N x 2), failing if any ray cannot be inverted.
+priv fn perf_cam_rays(cam: PerfCam, uv: Mat) -> Mat fails { PerfError } {
+    let (out, valid) = perf_cam_rays_masked(cam, uv)?
+    for i in 0..valid.len() {
+        if !valid[i] {
+            fail PerfError { detail: "camera distortion could not be inverted for this crop" }
+        }
+    }
+    out
+}
+
+/// Projects world points (N x 3) to source pixels (N x 2), matching `Camera.project`.
+priv fn perf_cam_project(cam: PerfCam, world: Mat) -> Mat fails { PerfError } {
+    if world.cols != 3 {
+        fail PerfError { detail: "world point matrix must have three columns" }
+    }
+    let rows = world.rows
+    let out = mat_zeros(rows, 2)
+    for i in 0..rows {
+        let d = pv3(world.data[i * 3], world.data[i * 3 + 1] - cam.height, world.data[i * 3 + 2])
+        let c = pm3_t_mul_vec(cam.level, d)
+        if c.z >= -0.01 {
+            fail PerfError { detail: "reconstruction crosses the camera plane" }
+        }
+        let (dx, dy) = perf_cam_distort(cam, c.x / -c.z, -c.y / -c.z)
+        out.data[i * 2] = dx * cam.focal[0] + cam.center[0]
+        out.data[i * 2 + 1] = dy * cam.focal[1] + cam.center[1]
+    }
+    out
+}
+
+/// Initializes pelvis seed positions (frames x 3) and floor-contact hits (frames x ankles*3) from
+/// ankle rays, model-relative depths, and a binary contact mask, matching `Camera.initialize`.
+priv fn perf_cam_initialize(
+    cam: PerfCam,
+    rays: Mat,
+    model: Mat,
+    contacts: [bool],
+    ankles: [u64],
+    sole: f64,
+) -> (Mat, Mat) fails { PerfError } {
+    if rays.cols % 2 != 0 {
+        fail PerfError { detail: "ray matrix must hold (x, y) pairs" }
+    }
+    let frames = rays.rows
+    let joints = rays.cols / 2
+    if model.rows != frames || model.cols != joints * 3 {
+        fail PerfError { detail: "model matrix shape must match rays" }
+    }
+    let n_ank = ankles.len()
+    if contacts.len() != frames * n_ank {
+        fail PerfError { detail: "contact mask shape must match frames and ankles" }
+    }
+    for a in 0..n_ank {
+        if ankles[a] >= joints {
+            fail PerfError { detail: "ankle joint index out of range" }
+        }
+    }
+    let slopes = mat_zeros(frames, n_ank)
+    let valid_flags: Vec<bool> = Vec.with_capacity(frames * n_ank)
+    let valid_count: u64 = 0
+    for f in 0..frames {
+        for a in 0..n_ank {
+            let j = ankles[a]
+            let rx = rays.data[f * rays.cols + j * 2]
+            let ry = rays.data[f * rays.cols + j * 2 + 1]
+            let slope = rx * cam.up.x + ry * cam.up.y - cam.up.z
+            let contact = contacts[f * n_ank + a]
+            if contact && !(slope < -0.02) {
+                fail PerfError { detail: "support ray above or too close to the horizon" }
+            }
+            let ok = contact && slope < -0.02
+            if ok { valid_count += 1 }
+            valid_flags.push(ok)
+            slopes.data[f * n_ank + a] = slope
+        }
+    }
+    if valid_count == 0 {
+        fail PerfError { detail: "support ray above or too close to the horizon" }
+    }
+    let depths = vec_zeros(valid_count)
+    let di: u64 = 0
+    for f in 0..frames {
+        for a in 0..n_ank {
+            if valid_flags[f * n_ank + a] {
+                let slope = slopes.data[f * n_ank + a]
+                let dtg = (sole - cam.height) / slope
+                let j = ankles[a]
+                depths[di] = dtg + model.data[f * model.cols + j * 3 + 2]
+                di += 1
+            }
+        }
+    }
+    let distance = perf_median(depths.view_of())
+    if !(distance > 0.5 && distance < 100.0) {
+        fail PerfError { detail: "implausible camera distance; check height and normal" }
+    }
+    let seed = mat_zeros(frames, 3)
+    let hits = mat_zeros(frames, n_ank * 3)
+    for f in 0..frames {
+        seed.data[f * 3] = rays.data[f * rays.cols] * distance
+        seed.data[f * 3 + 1] = rays.data[f * rays.cols + 1] * distance
+        seed.data[f * 3 + 2] = -distance
+        for a in 0..n_ank {
+            if valid_flags[f * n_ank + a] {
+                let j = ankles[a]
+                let ax = rays.data[f * rays.cols + j * 2]
+                let ay = rays.data[f * rays.cols + j * 2 + 1]
+                let slope = slopes.data[f * n_ank + a]
+                let dtg = (sole - cam.height) / slope
+                let base = (f * n_ank + a) * 3
+                hits.data[base] = ax * dtg
+                hits.data[base + 1] = ay * dtg
+                hits.data[base + 2] = -dtg
+            }
+        }
+    }
+    (seed, hits)
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn perf_cam_test_cfg() -> PerfCamConfig {
+    PerfCamConfig {
+        size: [1440, 1080],
+        focal_px: [1250.0, 1230.0],
+        principal_px: [720.0, 540.0],
+        height_m: 1.43,
+        up_cv: [0.0, -1.0, 0.0],
+        distortion: [0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+test "perf camera: validation rejects malformed calibration and vectors" {
+    let cfg = perf_cam_test_cfg()
+    let cam = perf_cam_new(cfg, cfg.size)?
+    assert cam.focal[0] == 1250.0 && cam.height == 1.43
+
+    let bad = perf_cam_test_cfg()
+    bad.up_cv = [0.0, 1.0, 0.0]
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.height_m = -1.0
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.height_m = 50.0
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.focal_px = [300.0, 0.0]
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.size = [720, 540]
+    assert (try perf_cam_new(bad, cfg.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.up_cv = [0.0, -2.0, 0.0]
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.principal_px = [std.f64.NAN, 540.0]
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+    let bad = perf_cam_test_cfg()
+    bad.distortion = [std.f64.INFINITY, 0.0, 0.0, 0.0, 0.0]
+    assert (try perf_cam_new(bad, bad.size)).is_err()
+}
+
+test "perf camera: projection, distortion, tilt, and ray round-trip" {
+    let cfg = perf_cam_test_cfg()
+    cfg.distortion = [-0.2, 0.09, 0.001, -0.001, 0.01]
+    let cam = perf_cam_new(cfg, cfg.size)?
+    let pts = mat_from_slice(2, 3, [-0.7, 0.2, -3.2, 0.5, 0.8, -2.4])?
+    let uv = perf_cam_project(cam, pts)?
+    assert (uv.data[0] - 455.7228524).abs() < 1.0e-6
+    assert (uv.data[1] - 996.76058349).abs() < 1.0e-6
+    assert (uv.data[2] - 974.75437733).abs() < 1.0e-6
+    assert (uv.data[3] - 856.16686382).abs() < 1.0e-6
+    let rays = perf_cam_rays(cam, uv)?
+    let norm: [f64; 6] = [-0.21875, -0.384375, 0.20833333333333334, -0.2625, 0.0, 0.0]
+    assert (rays.data[0] - norm[0]).abs() < 1.0e-6
+    assert (rays.data[1] - norm[1]).abs() < 1.0e-6
+    assert (rays.data[2] - norm[2]).abs() < 1.0e-6
+    assert (rays.data[3] - norm[3]).abs() < 1.0e-6
+    // Direct distortion formula pins p1/p2 tangential terms.
+    let (dx, dy) = perf_cam_distort(cam, 0.2, -0.1)
+    let r = 0.05
+    let f = 1.0 + r * (-0.2 + r * (0.09 + r * 0.01))
+    let ex = 0.2 * f + 2.0 * 0.001 * 0.2 * -0.1 - 0.001 * (r + 2.0 * 0.04)
+    let ey = -0.1 * f + 0.001 * (r + 2.0 * 0.01) - 2.0 * 0.001 * 0.2 * -0.1
+    assert (dx - ex).abs() < 1.0e-15 && (dy - ey).abs() < 1.0e-15
+
+    // Tilted floor normal: level axes roll with the pitch, and projection still round-trips.
+    let tilt = 9.0 * std.f64.PI / 180.0
+    let (s, c) = std.f64.sin_cos(tilt)
+    let tcfg = perf_cam_test_cfg()
+    tcfg.up_cv = [0.0, -c, -s]
+    let tcam = perf_cam_new(tcfg, tcfg.size)?
+    assert (tcam.up.y - c).abs() < 1.0e-12 && (tcam.up.z - s).abs() < 1.0e-12
+    assert (tcam.level.m[4] - c).abs() < 1.0e-12 && (tcam.level.m[5] - s).abs() < 1.0e-12
+    assert (tcam.level.m[7] + s).abs() < 1.0e-12 && (tcam.level.m[8] - c).abs() < 1.0e-12
+    let tuv = perf_cam_project(tcam, pts)?
+    let tr = perf_cam_rays(tcam, tuv)?
+    let c0 = pm3_t_mul_vec(tcam.level, pv3(pts.data[0], pts.data[1] - 1.43, pts.data[2]))
+    assert (tr.data[0] - c0.x / -c0.z).abs() < 1.0e-9
+    assert (tr.data[1] - c0.y / -c0.z).abs() < 1.0e-9
+
+    // Crossing the camera plane is rejected.
+    let behind = mat_from_slice(2, 3, [0.0, 1.0, 0.0, 0.0, 1.0, -2.0])?
+    assert (try perf_cam_project(cam, behind)).is_err()
+}
+
+test "perf camera: non-invertible ray is isolated and masked" {
+    let cfg = perf_cam_config(
+        [720, 1280], [880.0, 880.0], [360.0, 640.0], 1.4, [0.0, -1.0, 0.0],
+        [-0.30, 0.0, 0.0, 0.0, 0.0],
+    )
+    let cam = perf_cam_new(cfg, cfg.size)?
+    let pts = mat_from_slice(3, 2, [0.0, 0.0, 360.0, 640.0, 400.0, 360.0])?
+    assert (try perf_cam_rays(cam, pts)).is_err()
+    let (rays, valid) = perf_cam_rays_masked(cam, pts)?
+    assert !valid[0] && valid[1] && valid[2]
+    assert rays.data[0] == 0.0 && rays.data[1] == 0.0
+    let good = mat_from_slice(2, 2, [360.0, 640.0, 400.0, 360.0])?
+    let direct = perf_cam_rays(cam, good)?
+    for i in 2..6 { assert (rays.data[i] - direct.data[i - 2]).abs() < 1.0e-6 }
+}
+
+test "perf camera: initialize seeds pelvis, floor hits, and rejects bad support" {
+    let cfg = perf_cam_test_cfg()
+    let cam = perf_cam_new(cfg, cfg.size)?
+    let rays = mat_from_slice(3, 6, [
+        0.05, -0.20, 0.10, -0.30, -0.10, -0.25,
+        -0.02, -0.18, 0.05, -0.35, -0.08, -0.28,
+        0.01, -0.22, 0.12, -0.40, -0.03, -0.30,
+    ])?
+    let model = mat_zeros(3, 9)
+    model.data[5] = 0.10
+    model.data[14] = -0.05
+    model.data[17] = 0.03
+    model.data[23] = 0.02
+    let contacts: [bool] = [true, false, true, true, false, true]
+    let (seed, hits) = perf_cam_initialize(cam, rays, model, contacts, [1, 2], 0.0)?
+    assert seed.rows == 3 && seed.cols == 3 && hits.rows == 3 && hits.cols == 6
+    let d = 4.816666666666666
+    assert (seed.data[0] - 0.05 * d).abs() < 1.0e-12
+    assert (seed.data[1] + 0.20 * d).abs() < 1.0e-12
+    assert (seed.data[2] + d).abs() < 1.0e-12
+    assert (seed.data[3] + 0.02 * d).abs() < 1.0e-12
+    assert (seed.data[4] + 0.18 * d).abs() < 1.0e-12
+    assert (hits.data[0] - 0.10 * 4.766666666666667).abs() < 1.0e-12
+    assert (hits.data[1] + 1.43).abs() < 1.0e-12
+    assert (hits.data[2] + 4.766666666666667).abs() < 1.0e-12
+    assert hits.data[3] == 0.0 && hits.data[4] == 0.0 && hits.data[5] == 0.0
+    assert (hits.data[6] - 0.05 * 4.085714285714286).abs() < 1.0e-11
+    assert (hits.data[9] + 0.08 * 5.107142857142857).abs() < 1.0e-12
+    assert (hits.data[10] + 1.43).abs() < 1.0e-12
+    assert (hits.data[11] + 5.107142857142857).abs() < 1.0e-12
+    assert hits.data[12] == 0.0 && hits.data[13] == 0.0 && hits.data[14] == 0.0
+    assert (hits.data[15] + 0.03 * 4.766666666666667).abs() < 1.0e-12
+    assert (hits.data[16] + 1.43).abs() < 1.0e-12
+    assert (hits.data[17] + 4.766666666666667).abs() < 1.0e-12
+
+    let no_contacts: [bool] = [false, false, false, false, false, false]
+    assert (try perf_cam_initialize(cam, rays, model, no_contacts, [1, 2], 0.0)).is_err()
+    let bad_rays = mat_from_slice(1, 6, [0.0, -0.2, 0.0, -0.01, 0.0, -0.3])?
+    let bad_model = mat_zeros(1, 9)
+    assert (try perf_cam_initialize(cam, bad_rays, bad_model, [true, false], [1, 2], 0.0)).is_err()
+    let far_model = mat_zeros(1, 9)
+    far_model.data[5] = 200.0
+    let flat_rays = mat_from_slice(1, 6, [0.0, -0.2, 0.0, -0.5, 0.0, -0.3])?
+    assert (try perf_cam_initialize(cam, flat_rays, far_model, [true, false], [1, 2], 0.0)).is_err()
+}

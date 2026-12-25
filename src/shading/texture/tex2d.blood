@@ -1,0 +1,562 @@
+/// Pure-Blood, deterministic 2D procedural texture buffers (`Field2D`, `Color2D`,
+/// `Slope2D`) stored as planar `f32` in top-left row-major order (`y * w + x`).
+///
+/// Values are linear by default (including `Color2D` RGB and straight alpha).
+/// UVs run `[0, 1]` across `[0, w] x [0, h]` with pixel centres at
+/// `((x + 0.5) / w, (y + 0.5) / h)` and `v` increasing downward (image rows).
+/// `Slope2D` stores image-space height derivatives `(dx = dh/dx, dy = dh/dy)`
+/// with `+x` right and `+y` down; `to_slope16_bytes`, `to_normal`, and
+/// `to_normal16_bytes` map them to tangent-space `(-dx, dy, 1)` (OBJ `+V` up),
+/// matching `swatch3d.blood`, `pbr_swatch3d.blood`, and `Geometry3D`.
+/// Zero disk I/O and zero FFI; upload helpers call `Geometry3D` directly.
+namespace bloodshot
+
+/// Boundary addressing mode for 2D sampling, filtering, and resizing.
+@derive(Copy, Eq)
+pub enum Wrap2D { Clamp, Repeat, Mirror }
+
+/// Resampling filter. In point `sample` / `remap_uv`, `Area` falls back to
+/// `Bilinear`; `resize` evaluates exact separable box-overlap integration.
+@derive(Copy, Eq)
+pub enum Filter2D { Nearest, Bilinear, Bicubic, Area }
+
+/// One linear RGBA texel (unclamped `f32`; supports HDR and signed normals).
+@derive(Copy, Eq)
+pub struct Rgba2D { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 1.0 }
+
+/// Single-channel planar `f32` image (masks, heights, roughness, weights).
+pub struct Field2D { pub w: u32 = 0u32, pub h: u32 = 0u32, pub data: Vec<f32> = [] }
+
+/// Four-channel planar linear `f32` image (straight RGBA, HDR, or signed normals).
+pub struct Color2D {
+    pub w: u32 = 0u32, pub h: u32 = 0u32
+    pub r: Vec<f32> = [], pub g: Vec<f32> = [], pub b: Vec<f32> = [], pub a: Vec<f32> = []
+}
+
+/// Two-channel planar `f32` height-derivative map (`dx = dh/dx`, `dy = dh/dy`).
+pub struct Slope2D { pub w: u32 = 0u32, pub h: u32 = 0u32, pub dx: Vec<f32> = [], pub dy: Vec<f32> = [] }
+
+// ── Shared internal helpers (used by tex2d_filter.blood & tex2d_gen.blood) ───
+
+priv const TEX2D_COORD_MAX: f32 = 134217728.0f32
+
+@inline
+priv fn baked_byte(v: f32) -> u8 {
+    (ui.clamp01(v) * 255.0 + 0.5).to_u8()
+}
+
+@inline
+priv fn baked_srgb_exact(v: f32) -> u8 {
+    if v < 0.0031308 { return baked_byte(12.92 * v) }
+    baked_byte(1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055)
+}
+
+// Degree-6 Chebyshev fit to 255 * (1.055 * t^(5/3) - 0.055) on t = v^(1/4) in
+// [0.236, 1.0] (max error < 5e-4 LSB). Any sample within 0.005 of a rounding
+// half-integer falls back to `baked_srgb_exact`, keeping output bit-identical
+// across all platforms and libm `powf` implementations.
+@inline
+priv fn baked_srgb(v: f32) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v < 0.0031308 { return baked_byte(12.92 * v) }
+    if v >= 1.0 { return 255u8 }
+    let t = std.f32.sqrt(std.f32.sqrt(v))
+    let x = t - 0.618f32
+    let p = (((((16.590410232543945f32 * x - 16.70825958251953f32) * x + 16.506473541259766f32) * x -
+        31.240293502807617f32) * x + 175.480712890625f32) * x + 325.3063659667969f32) * x +
+        106.60069274902344f32
+    let s = p + 0.5f32
+    let q = std.f32.floor(s)
+    let frac = s - q
+    if frac > 0.005f32 && frac < 0.995f32 { return q.to_u8() }
+    baked_srgb_exact(v)
+}
+
+@inline
+priv fn baked_u16(v: f32) -> u32 {
+    let q = (ui.clamp01(v) * 65535.0 + 0.5).to_u32()
+    if q > 65535u32 { 65535u32 } else { q }
+}
+
+@inline
+priv fn tex2d_clamp01_safe(v: f32) -> f32 {
+    if !(v > 0.0f32) { 0.0f32 } else if v >= 1.0f32 { 1.0f32 } else { v }
+}
+
+@inline
+priv fn tex2d_finite_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+@inline
+priv fn tex2d_coord_safe(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { 0.0f32 }
+    else if v > TEX2D_COORD_MAX { TEX2D_COORD_MAX }
+    else if v < -TEX2D_COORD_MAX { -TEX2D_COORD_MAX }
+    else { v }
+}
+
+@inline
+priv fn tex2d_wrap_idx(i: i64, n: u64, wrap: Wrap2D) -> u64 {
+    if n <= 1u64 { return 0u64 }
+    let ni = n.to_i64()
+    match wrap {
+        Wrap2D.Clamp => if i <= 0i64 { 0u64 } else if i >= ni { n - 1u64 } else { i.to_u64() }
+        Wrap2D.Repeat => { let r = i % ni; (if r < 0i64 { r + ni } else { r }).to_u64() }
+        Wrap2D.Mirror => {
+            let p = ni * 2i64
+            let r = i % p
+            let m = if r < 0i64 { r + p } else { r }
+            (if m >= ni { p - 1i64 - m } else { m }).to_u64()
+        }
+    }
+}
+
+/// Catmull-Rom (a = -0.5) weights for fractional offset `t` in `[0, 1]`.
+@inline
+priv fn tex2d_cubic_w(t: f32) -> (f32, f32, f32, f32) {
+    let t2 = t * t; let t3 = t2 * t
+    (-0.5f32 * t + t2 - 0.5f32 * t3, 1.0f32 - 2.5f32 * t2 + 1.5f32 * t3,
+     0.5f32 * t + 2.0f32 * t2 - 1.5f32 * t3, -0.5f32 * t2 + 0.5f32 * t3)
+}
+
+@derive(Copy)
+priv struct Tex2dSampleSpec { w: u64, h: u64, wrap: Wrap2D, filter: Filter2D }
+
+@derive(Copy)
+priv struct Tex2dDimsSpec { w: u32, h: u32, len: u64 }
+
+@inline
+priv fn tex2d_sample_plane(data: [f32], s: Tex2dSampleSpec, u: f32, v: f32) -> f32 {
+    let w = s.w
+    let h = s.h
+    let wrap = s.wrap
+    let filter = s.filter
+    if w == 0u64 || h == 0u64 || data.len < w * h { return 0.0f32 }
+    let su = tex2d_coord_safe(u) * w.to_f32()
+    let sv = tex2d_coord_safe(v) * h.to_f32()
+    match filter {
+        Filter2D.Nearest => {
+            let ix = std.f32.floor(tex2d_coord_safe(su)).to_i64()
+            let iy = std.f32.floor(tex2d_coord_safe(sv)).to_i64()
+            data[tex2d_wrap_idx(iy, h, wrap) * w + tex2d_wrap_idx(ix, w, wrap)]
+        }
+        Filter2D.Bilinear | Filter2D.Area => {
+            let fx = tex2d_coord_safe(su - 0.5f32); let fy = tex2d_coord_safe(sv - 0.5f32)
+            let x0f = std.f32.floor(fx); let y0f = std.f32.floor(fy)
+            let tx = fx - x0f; let ty = fy - y0f
+            let ix = x0f.to_i64(); let iy = y0f.to_i64()
+            let x0 = tex2d_wrap_idx(ix, w, wrap); let x1 = tex2d_wrap_idx(ix + 1i64, w, wrap)
+            let r0 = tex2d_wrap_idx(iy, h, wrap) * w; let r1 = tex2d_wrap_idx(iy + 1i64, h, wrap) * w
+            let a = data[r0 + x0] + (data[r0 + x1] - data[r0 + x0]) * tx
+            let b = data[r1 + x0] + (data[r1 + x1] - data[r1 + x0]) * tx
+            a + (b - a) * ty
+        }
+        Filter2D.Bicubic => {
+            let fx = tex2d_coord_safe(su - 0.5f32); let fy = tex2d_coord_safe(sv - 0.5f32)
+            let x0f = std.f32.floor(fx); let y0f = std.f32.floor(fy)
+            let wx = tex2d_cubic_w(fx - x0f); let wy = tex2d_cubic_w(fy - y0f)
+            let ix = x0f.to_i64(); let iy = y0f.to_i64()
+            let x0 = tex2d_wrap_idx(ix - 1i64, w, wrap); let x1 = tex2d_wrap_idx(ix, w, wrap)
+            let x2 = tex2d_wrap_idx(ix + 1i64, w, wrap); let x3 = tex2d_wrap_idx(ix + 2i64, w, wrap)
+            let wys: [f32; 4] = [wy.0, wy.1, wy.2, wy.3]
+            let acc = 0.0f32
+            for j in 0u64..4u64 {
+                let row = tex2d_wrap_idx(iy + j.to_i64() - 1i64, h, wrap) * w
+                acc += (data[row + x0] * wx.0 + data[row + x1] * wx.1 +
+                        data[row + x2] * wx.2 + data[row + x3] * wx.3) * wys[j]
+            }
+            acc
+        }
+    }
+}
+
+priv fn tex2d_remap_plane(data: [f32], s: Tex2dSampleSpec, u_map: Field2D, v_map: Field2D) -> Vec<f32> {
+    let n = tex2d_count(u_map.w, u_map.h)
+    if n == 0u64 || u_map.data.len() < n || v_map.data.len() < n { return Vec.filled<f32>(n, 0.0f32) }
+    let out = Vec.with_capacity<f32>(n)
+    let us = u_map.data.view_of(); let vs = v_map.data.view_of()
+    for i in 0u64..n { out.push(tex2d_sample_plane(data, s, us[i], vs[i])) }
+    out
+}
+
+@inline
+priv fn tex2d_push_u16_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8()); out.push(((v >> 8u32) & 255u32).to_u8())
+}
+
+@inline priv fn tex2d_push_rgba8(mut out: Vec<u8>, r: u8, g: u8, b: u8, a: u8) {
+    out.push(r); out.push(g)
+    out.push(b); out.push(a)
+}
+
+@inline priv fn tex2d_rgba_views(c: Color2D) -> ([f32], [f32], [f32], [f32]) {
+    (c.r.view_of(), c.g.view_of(), c.b.view_of(), c.a.view_of())
+}
+
+/// IEEE-754 binary16 round-to-nearest-even for finite, non-negative HDR values.
+/// NaN and `<= 0` map to `+0.0`; `>= 65504` (including `+Inf`) clamps to `0x7BFF`.
+@inline
+priv fn tex2d_f32_to_f16_nonneg(x: f32) -> u32 {
+    if !(x > 0.0f32) { return 0u32 }
+    if x >= 65504.0f32 { return 0x7BFFu32 }
+    let b = x.to_bits()
+    let e = ((b >> 23u32) & 255u32).to_i32() - 127i32
+    let m = b & 0x7F_FFFFu32
+    if e < -25i32 { return 0u32 }
+    if e == -25i32 { return if m > 0u32 { 1u32 } else { 0u32 } }
+    if e < -14i32 {
+        let s = (-1i32 - e).to_u32()
+        let sig = 0x80_0000u32 | m
+        let half = 1u32 << (s - 1u32)
+        let rem = sig & ((1u32 << s) - 1u32)
+        let q = sig >> s
+        return if rem > half || (rem == half && (q & 1u32) == 1u32) { q + 1u32 } else { q }
+    }
+    let q = ((e + 15i32).to_u32() << 10u32) | (m >> 13u32)
+    let rem = m & 0x1FFFu32
+    if rem > 0x1000u32 || (rem == 0x1000u32 && (q & 1u32) == 1u32) { q += 1u32 }
+    if q > 0x7BFFu32 { 0x7BFFu32 } else { q }
+}
+
+@inline
+priv fn tex2d_slope_to_unit(dx: f32, dy: f32) -> (f32, f32, f32) {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) { return (0.0f32, 0.0f32, 1.0f32) }
+    let l2 = dx * dx + dy * dy + 1.0f32
+    if std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        (-dx * inv, dy * inv, inv)
+    } else {
+        let x6 = dx.to_f64(); let y6 = dy.to_f64()
+        let inv = 1.0f64 / std.f64.sqrt(x6 * x6 + y6 * y6 + 1.0f64)
+        ((-x6 * inv).to_f32(), (y6 * inv).to_f32(), inv.to_f32())
+    }
+}
+
+@inline
+priv fn tex2d_smoothstep_scalar(e0: f32, e1: f32, x: f32) -> f32 {
+    let span = e1 - e0
+    if !std.f32.is_finite(span) || span == 0.0f32 { return if x >= e1 { 1.0f32 } else { 0.0f32 } }
+    let t = tex2d_clamp01_safe((x - e0) / span)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@inline
+priv fn tex2d_count(w: u32, h: u32) -> u64 { w.to_u64() * h.to_u64() }
+
+@inline
+priv fn tex2d_fdims(f: Field2D) -> Tex2dDimsSpec { Tex2dDimsSpec { w: f.w, h: f.h, len: f.data.len() } }
+
+@inline
+priv fn tex2d_cdims(c: Color2D) -> Tex2dDimsSpec { Tex2dDimsSpec { w: c.w, h: c.h, len: c.r.len() } }
+
+@inline
+priv fn tex2d_check_same(a: Tex2dDimsSpec, b: Tex2dDimsSpec) -> u64 {
+    let n = tex2d_count(a.w, a.h)
+    assert a.w == b.w && a.h == b.h && a.len >= n && b.len >= n
+    n
+}
+
+priv fn tex2d_four_match(r: Field2D, g: Field2D, b: Field2D, a: Field2D) -> bool {
+    let n = tex2d_count(r.w, r.h)
+    r.w == g.w && r.h == g.h && r.w == b.w && r.h == b.h && r.w == a.w && r.h == a.h &&
+        r.data.len() >= n && g.data.len() >= n && b.data.len() >= n && a.data.len() >= n
+}
+
+@derive(Copy)
+priv enum PlaneBinOp {
+    Add
+    Sub
+    Mul
+    Min
+    Max
+}
+
+priv fn tex2d_plane_bin(a: [f32], b: [f32], n: u64, op: PlaneBinOp) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let x = a[i]; let y = b[i]
+        out.push(match op {
+            .Add => x + y
+            .Sub => x - y
+            .Mul => x * y
+            .Min => if x < y { x } else { y }
+            .Max => if x > y { x } else { y }
+        })
+    }
+    out
+}
+
+priv fn tex2d_plane_fma(a: [f32], n: u64, k: f32, b: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(a[i] * k + b) }
+    out
+}
+
+priv fn tex2d_plane_lerp(a: [f32], b: [f32], n: u64, t: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(a[i] + (b[i] - a[i]) * t) }
+    out
+}
+
+priv fn tex2d_plane_lerp_f(a: [f32], b: [f32], t: [f32], n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(a[i] + (b[i] - a[i]) * t[i]) }
+    out
+}
+
+priv fn tex2d_plane_clamp(a: [f32], n: u64, lo: f32, hi: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let x = a[i]
+        out.push(if !(x >= lo) { lo } else if x > hi { hi } else { x })
+    }
+    out
+}
+
+priv fn tex2d_copy_plane(src: [f32], n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(src[i]) }
+    out
+}
+
+priv fn tex2d_field_bin(a: Field2D, b: Field2D, op: PlaneBinOp) -> Field2D {
+    let n = tex2d_check_same(tex2d_fdims(a), tex2d_fdims(b))
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_bin(a.data.view_of(), b.data.view_of(), n, op) }
+}
+
+priv fn tex2d_color_bin(a: Color2D, b: Color2D, op: u8) -> Color2D {
+    let n = tex2d_check_same(tex2d_cdims(a), tex2d_cdims(b))
+    let kind: PlaneBinOp = match op {
+        0u8 => .Add
+        1u8 => .Sub
+        2u8 => .Mul
+        3u8 => .Min
+        _ => .Max
+    }
+    Color2D {
+        w: a.w, h: a.h,
+        r: tex2d_plane_bin(a.r.view_of(), b.r.view_of(), n, kind),
+        g: tex2d_plane_bin(a.g.view_of(), b.g.view_of(), n, kind),
+        b: tex2d_plane_bin(a.b.view_of(), b.b.view_of(), n, kind),
+        a: tex2d_plane_bin(a.a.view_of(), b.a.view_of(), n, kind),
+    }
+}
+
+priv fn tex2d_field_rgba8(f: Field2D, srgb: bool) -> Vec<u8> {
+    let n = tex2d_count(f.w, f.h)
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    let s = f.data.view_of()
+    for i in 0u64..n {
+        let v = tex2d_clamp01_safe(s[i])
+        let b = if srgb { baked_srgb(v) } else { baked_byte(v) }
+        tex2d_push_rgba8(mut out, b, b, b, 255u8)
+    }
+    out
+}
+
+priv fn tex2d_decode_rgba8(w: u32, h: u32, rgba: [u8], srgb: bool) -> Color2D fails { Error } {
+    let n = tex2d_count(w, h)
+    if rgba.len != n * 4u64 { fail err(ErrorKind.Verify, "tex2d: RGBA8 byte length mismatch") }
+    let r = Vec.with_capacity<f32>(n); let g = Vec.with_capacity<f32>(n)
+    let b = Vec.with_capacity<f32>(n); let a = Vec.with_capacity<f32>(n)
+    let inv = 1.0f32 / 255.0f32
+    for i in 0u64..n {
+        let k = i * 4u64
+        if srgb {
+            r.push(ui.srgb_u8_to_linear(rgba[k]))
+            g.push(ui.srgb_u8_to_linear(rgba[k + 1u64]))
+            b.push(ui.srgb_u8_to_linear(rgba[k + 2u64]))
+        } else {
+            r.push(rgba[k].to_f32() * inv)
+            g.push(rgba[k + 1u64].to_f32() * inv)
+            b.push(rgba[k + 2u64].to_f32() * inv)
+        }
+        a.push(rgba[k + 3u64].to_f32() * inv)
+    }
+    Color2D { w, h, r, g, b, a }
+}
+
+priv fn tex2d_encode_rgba8(c: Color2D, srgb: bool) -> Vec<u8> {
+    let n = tex2d_count(c.w, c.h)
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    let (rv, gv, bv, av) = tex2d_rgba_views(c)
+    for i in 0u64..n {
+        let cr = tex2d_clamp01_safe(rv[i]); let cg = tex2d_clamp01_safe(gv[i]); let cb = tex2d_clamp01_safe(bv[i])
+        let ca = baked_byte(tex2d_clamp01_safe(av[i]))
+        if srgb { tex2d_push_rgba8(mut out, baked_srgb(cr), baked_srgb(cg), baked_srgb(cb), ca) }
+        else { tex2d_push_rgba8(mut out, baked_byte(cr), baked_byte(cg), baked_byte(cb), ca) }
+    }
+    out
+}
+
+@inline
+priv fn tex2d_push_normal16(mut out: Vec<u8>, nx: f32, ny: f32, nz: f32) {
+    tex2d_push_u16_le(mut out, baked_u16(nx * 0.5f32 + 0.5f32))
+    tex2d_push_u16_le(mut out, baked_u16(ny * 0.5f32 + 0.5f32))
+    tex2d_push_u16_le(mut out, baked_u16(nz * 0.5f32 + 0.5f32))
+    tex2d_push_u16_le(mut out, 65535u32)
+}
+
+// ── Field2D ──────────────────────────────────────────────────────────────────
+
+/// Allocate a `w x h` single-channel field filled with `0.0`.
+pub fn Field2D.zeros(w: u32, h: u32) -> Field2D { Field2D { w, h, data: Vec.filled<f32>(tex2d_count(w, h), 0.0f32) } }
+/// Allocate a `w x h` single-channel field filled with `val`.
+pub fn Field2D.fill(w: u32, h: u32, val: f32) -> Field2D { Field2D { w, h, data: Vec.filled<f32>(tex2d_count(w, h), val) } }
+
+/// Read pixel `(x, y)`; returns `0.0` when out of bounds.
+@inline
+pub fn Field2D.get(f: Field2D, x: u32, y: u32) -> f32 {
+    if x >= f.w || y >= f.h { return 0.0f32 }
+    let idx = y.to_u64() * f.w.to_u64() + x.to_u64()
+    if idx >= f.data.len() { 0.0f32 } else { f.data[idx] }
+}
+
+/// Write pixel `(x, y)`; no-op when out of bounds.
+@inline
+pub fn Field2D.set(mut f: Field2D, x: u32, y: u32, val: f32) {
+    if x >= f.w || y >= f.h { return }
+    let idx = y.to_u64() * f.w.to_u64() + x.to_u64()
+    if idx < f.data.len() { f.data[idx] = val }
+}
+
+/// Sample at normalized top-left UV `(u, v)`.
+@inline
+pub fn Field2D.sample(f: Field2D, u: f32, v: f32, wrap: Wrap2D, filter: Filter2D) -> f32 {
+    tex2d_sample_plane(f.data.view_of(), Tex2dSampleSpec { w: f.w.to_u64(), h: f.h.to_u64(), wrap, filter }, u, v)
+}
+
+/// Encode as linear greyscale straight RGBA8 (`R = G = B`, `A = 255`).
+pub fn Field2D.to_linear_rgba8(f: Field2D) -> Vec<u8> { tex2d_field_rgba8(f, false) }
+/// Encode as sRGB greyscale straight RGBA8 (`R = G = B`, `A = 255`).
+pub fn Field2D.to_srgb_rgba8(f: Field2D) -> Vec<u8> { tex2d_field_rgba8(f, true) }
+/// Upload as a linear greyscale RGBA8 `Map3D` (roughness, metallic, AO, mask).
+pub fn Field2D.upload_linear(f: Field2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = f.to_linear_rgba8(); g.image(f.w, f.h, bytes.view_of())?
+}
+/// Upload as an sRGB greyscale RGBA8 `Map3D`.
+pub fn Field2D.upload_srgb(f: Field2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = f.to_srgb_rgba8(); g.image(f.w, f.h, bytes.view_of())?
+}
+
+/// Pack four matching-size linear `Field2D` masks into one straight RGBA8 buffer.
+pub fn pack_rgba8(r: Field2D, g: Field2D, b: Field2D, a: Field2D) -> Vec<u8> fails { Error } {
+    if !tex2d_four_match(r, g, b, a) {
+        fail err(ErrorKind.Verify, "tex2d.pack_rgba8: mask dimensions must match")
+    }
+    let n = tex2d_count(r.w, r.h)
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    let rv = r.data.view_of(); let gv = g.data.view_of()
+    let bv = b.data.view_of(); let av = a.data.view_of()
+    for i in 0u64..n {
+        let rb = baked_byte(tex2d_clamp01_safe(rv[i])); let gb = baked_byte(tex2d_clamp01_safe(gv[i]))
+        let bb = baked_byte(tex2d_clamp01_safe(bv[i])); let ab = baked_byte(tex2d_clamp01_safe(av[i]))
+        tex2d_push_rgba8(mut out, rb, gb, bb, ab)
+    }
+    out
+}
+
+/// Pack four linear `Field2D` masks and upload directly as one RGBA8 `Map3D`.
+pub fn upload_rgba_masks(mut g: Geometry3D, r: Field2D, gr: Field2D, b: Field2D, a: Field2D) -> Map3D fails { Error } {
+    let bytes = pack_rgba8(r, gr, b, a)?; g.image(r.w, r.h, bytes.view_of())?
+}
+
+/// Elementwise `a + b` (requires matching dimensions).
+pub fn Field2D.add(a: Field2D, b: Field2D) -> Field2D { tex2d_field_bin(a, b, .Add) }
+/// Elementwise `a - b` (requires matching dimensions).
+pub fn Field2D.sub(a: Field2D, b: Field2D) -> Field2D { tex2d_field_bin(a, b, .Sub) }
+/// Elementwise `a * b` (requires matching dimensions).
+pub fn Field2D.mul(a: Field2D, b: Field2D) -> Field2D { tex2d_field_bin(a, b, .Mul) }
+/// Elementwise `min(a, b)` (requires matching dimensions).
+pub fn Field2D.min(a: Field2D, b: Field2D) -> Field2D { tex2d_field_bin(a, b, .Min) }
+/// Elementwise `max(a, b)` (requires matching dimensions).
+pub fn Field2D.max(a: Field2D, b: Field2D) -> Field2D { tex2d_field_bin(a, b, .Max) }
+
+/// Elementwise `a / b`, yielding `0.0` where `|b| <= eps` or either operand is non-finite.
+pub fn Field2D.div_safe(a: Field2D, b: Field2D, eps: f32) -> Field2D {
+    let n = tex2d_check_same(tex2d_fdims(a), tex2d_fdims(b))
+    let tol = if eps > 0.0f32 { eps } else { 0.0f32 }
+    let out = Vec.with_capacity<f32>(n)
+    let av = a.data.view_of(); let bv = b.data.view_of()
+    for i in 0u64..n {
+        let d = bv[i]
+        out.push(if std.f32.is_finite(av[i]) && std.f32.is_finite(d) && std.f32.abs(d) > tol { av[i] / d } else { 0.0f32 })
+    }
+    Field2D { w: a.w, h: a.h, data: out }
+}
+
+/// Elementwise `a * k`.
+pub fn Field2D.scale(a: Field2D, k: f32) -> Field2D {
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_fma(a.data.view_of(), tex2d_count(a.w, a.h), k, 0.0f32) }
+}
+/// Elementwise `a + b`.
+pub fn Field2D.bias(a: Field2D, b: f32) -> Field2D {
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_fma(a.data.view_of(), tex2d_count(a.w, a.h), 1.0f32, b) }
+}
+/// Elementwise `a * k + b`.
+pub fn Field2D.fma(a: Field2D, k: f32, b: f32) -> Field2D {
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_fma(a.data.view_of(), tex2d_count(a.w, a.h), k, b) }
+}
+/// Elementwise `1.0 - a`.
+pub fn Field2D.invert(a: Field2D) -> Field2D {
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_fma(a.data.view_of(), tex2d_count(a.w, a.h), -1.0f32, 1.0f32) }
+}
+/// Elementwise `a + (b - a) * t` with scalar `t`.
+pub fn Field2D.lerp(a: Field2D, b: Field2D, t: f32) -> Field2D {
+    let n = tex2d_check_same(tex2d_fdims(a), tex2d_fdims(b))
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_lerp(a.data.view_of(), b.data.view_of(), n, t) }
+}
+/// Elementwise `a + (b - a) * t` with per-pixel mask `t`.
+pub fn Field2D.lerp_field(a: Field2D, b: Field2D, t: Field2D) -> Field2D {
+    let n = tex2d_check_same(tex2d_fdims(a), tex2d_fdims(b))
+    let _ = tex2d_check_same(tex2d_fdims(a), tex2d_fdims(t))
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_lerp_f(a.data.view_of(), b.data.view_of(), t.data.view_of(), n) }
+}
+/// Elementwise clamp to `[lo, hi]` (NaN maps to `lo`).
+pub fn Field2D.clamp(a: Field2D, lo: f32, hi: f32) -> Field2D {
+    Field2D { w: a.w, h: a.h, data: tex2d_plane_clamp(a.data.view_of(), tex2d_count(a.w, a.h), lo, hi) }
+}
+
+/// Elementwise Hermite smoothstep between `edge0` and `edge1`.
+pub fn Field2D.smoothstep(a: Field2D, edge0: f32, edge1: f32) -> Field2D {
+    let n = tex2d_count(a.w, a.h); let out = Vec.with_capacity<f32>(n); let av = a.data.view_of()
+    for i in 0u64..n { out.push(tex2d_smoothstep_scalar(edge0, edge1, av[i])) }
+    Field2D { w: a.w, h: a.h, data: out }
+}
+
+/// Elementwise `max(0, a)^exponent` (clamps negative/NaN bases to `0.0`).
+pub fn Field2D.pow(a: Field2D, exponent: f32) -> Field2D {
+    let n = tex2d_count(a.w, a.h); let out = Vec.with_capacity<f32>(n); let av = a.data.view_of()
+    let e = tex2d_finite_or(exponent, 1.0f32)
+    for i in 0u64..n {
+        let x = if av[i] > 0.0f32 { av[i] } else { 0.0f32 }
+        out.push(if x == 0.0f32 && e <= 0.0f32 { if e == 0.0f32 { 1.0f32 } else { 0.0f32 } } else { std.f32.pow(x, e) })
+    }
+    Field2D { w: a.w, h: a.h, data: out }
+}
+
+/// Elementwise `exp(a)` with input saturated to `[-88, 88]` to avoid overflow.
+pub fn Field2D.exp(a: Field2D) -> Field2D {
+    let n = tex2d_count(a.w, a.h); let out = Vec.with_capacity<f32>(n); let av = a.data.view_of()
+    for i in 0u64..n {
+        let x = av[i]
+        out.push(if !std.f32.is_finite(x) { if x > 0.0f32 { std.f32.exp(88.0f32) } else { 0.0f32 } }
+                 else if x < -88.0f32 { 0.0f32 } else if x > 88.0f32 { std.f32.exp(88.0f32) } else { std.f32.exp(x) })
+    }
+    Field2D { w: a.w, h: a.h, data: out }
+}
+
+/// Elementwise `|a|`.
+pub fn Field2D.abs(a: Field2D) -> Field2D {
+    let n = tex2d_count(a.w, a.h); let out = Vec.with_capacity<f32>(n); let av = a.data.view_of()
+    for i in 0u64..n { out.push(std.f32.abs(av[i])) }
+    Field2D { w: a.w, h: a.h, data: out }
+}
+
+/// Gather `a` at per-pixel normalized UV coordinates `(u_map, v_map)`.
+pub fn Field2D.remap_uv(a: Field2D, u_map: Field2D, v_map: Field2D, wrap: Wrap2D, filter: Filter2D) -> Field2D {
+    let _ = tex2d_check_same(tex2d_fdims(u_map), tex2d_fdims(v_map))
+    let s = Tex2dSampleSpec { w: a.w.to_u64(), h: a.h.to_u64(), wrap, filter }
+    Field2D { w: u_map.w, h: u_map.h, data: tex2d_remap_plane(a.data.view_of(), s, u_map, v_map) }
+}

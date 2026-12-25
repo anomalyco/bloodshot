@@ -1,0 +1,241 @@
+/// After Effects-style range selection. A range samples ranks in the requested basis, never
+/// bytes or rendered x coordinates. A moving range can cross either end of the paragraph:
+/// the ramps hold their end values; all other shapes fall to zero outside the range.
+namespace bloodshot
+
+@derive(Copy)
+pub enum RangeUnits { Percent, Index }
+@derive(Copy)
+pub enum RangeBasis { Characters, CharactersExcludingSpaces, Words, Lines }
+
+@derive(Copy, Eq)
+pub enum RangeShape { Square, RampUp, RampDown, Triangle, Round, Smooth }
+
+@derive(Copy)
+pub enum RangeMode { Add, Subtract, Intersect, Min, Max, Difference }
+
+/// `start`, `end` and `offset` are in `units` (indices are zero-based boundaries).
+/// Amount and both ease controls use signed percentages. A seed, including zero, enables
+/// Randomize Order: only the rank changes, never the glyph's position in the output.
+@derive(Copy)
+pub struct RangeSelector {
+    pub start: f32 = 0.0
+    pub end: f32 = 100.0
+    pub offset: f32 = 0.0
+    pub units: RangeUnits = RangeUnits.Percent
+    pub basis: RangeBasis = RangeBasis.Characters
+    pub shape: RangeShape = RangeShape.Square
+    pub ease_high: f32 = 0.0
+    pub ease_low: f32 = 0.0
+    pub mode: RangeMode = RangeMode.Add
+    pub amount: f32 = 100.0
+    pub random_seed: Option<u64> = .None
+    /// Stage-only timeline bindings. When present, replace the static value at sample time.
+    pub offset_track: Option<TrackId> = .None
+    pub amount_track: Option<TrackId> = .None
+}
+
+/// Swap-or-not permutation on exactly `count` ranks. A reflection pairs every rank with
+/// one partner. Both make the same swap decision, so each round is bijective even for odd
+/// counts. Direct lookup, no shuffle table, rejection loop or dependence on sample order.
+@budget(max_heap_allocs: 0)
+priv fn shuffled_rank(index: u64, count: u64, seed: u64) -> u64 {
+    if count < 2 { return index }
+    let rng = std.rand.seeded(seed)
+    let rank = index
+    for _ in 0..16 {
+        let key = rng.next()
+        let pivot = key % count
+        let other = if pivot >= rank { pivot - rank } else { count - (rank - pivot) }
+        let pair = if rank < other { rank } else { other }
+        if (std.hash.mix64(key ^ pair) & 1) != 0 { rank = other }
+    }
+    rank
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn range_signed(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { 0.0 } else { std.f32.max(-1.0, std.f32.min(1.0, v)) }
+}
+
+/// Ease the selection value, not the character index. Positive ease pulls a horizontal
+/// handle out of the low/high end; negative ease pulls a vertical one instead.
+@budget(max_heap_allocs: 0)
+priv fn range_ease(s: RangeSelector, weight: f32) -> f32 {
+    if weight <= 0.0 || weight >= 1.0 || (s.ease_low == 0.0 && s.ease_high == 0.0) {
+        return weight
+    }
+    let low = range_signed(s.ease_low * 0.01)
+    let high = range_signed(s.ease_high * 0.01)
+    ease_at(Ease.Bezier {
+        x1: ui.clamp01(low), y1: ui.clamp01(0.0 - low),
+        x2: 1.0 - ui.clamp01(high), y2: 1.0 - ui.clamp01(0.0 - high),
+    }, weight)
+}
+
+/// Square covers the fractional overlap with a whole cell; the other shapes sample its
+/// centre. Collapsing a ramp produces a step. Round is a semicircle, Smooth a raised cosine.
+@budget(max_heap_allocs: 0)
+priv fn range_shape(shape: RangeShape, index: u64, lo: f64, hi: f64) -> f32 {
+    let x = index.to_f64()
+    if shape == RangeShape.Square {
+        return std.f64.max(0.0, std.f64.min(x + 1.0, hi) - std.f64.max(x, lo)).to_f32()
+    }
+    let mid = x + 0.5
+    let u: f32 = if mid >= hi { 1.0 } else if mid <= lo { 0.0 } else {
+        ((mid - lo) / (hi - lo)).to_f32()
+    }
+    if shape == RangeShape.RampUp { return u }
+    if shape == RangeShape.RampDown { return 1.0 - u }
+    if u <= 0.0 || u >= 1.0 { return 0.0 }
+    if shape == RangeShape.Triangle { return 1.0 - (2.0 * u - 1.0).abs() }
+    if shape == RangeShape.Round { return 2.0 * std.f32.sqrt(u * (1.0 - u)) }
+    0.5 - 0.5 * std.f32.cos(6.283185307 * u)
+}
+
+/// Sample one rank in the already chosen basis. Non-finite boundaries select nothing;
+/// widen before shifting and scaling to keep extreme finite offsets off screen safely.
+@budget(max_heap_allocs: 0)
+pub fn RangeSelector.weight(s: RangeSelector, index: u64, count: u64) -> f32 {
+    if index >= count || !std.f32.is_finite(s.start) || !std.f32.is_finite(s.end)
+        || !std.f32.is_finite(s.offset) { return 0.0 }
+    let rank = match s.random_seed {
+        Option.Some(seed) => shuffled_rank(index, count, seed)
+        Option.None => index
+    }
+    let scale: f64 = match s.units {
+        RangeUnits.Percent => count.to_f64() / 100.0
+        RangeUnits.Index => 1.0
+    }
+    let a = (s.start.to_f64() + s.offset.to_f64()) * scale
+    let b = (s.end.to_f64() + s.offset.to_f64()) * scale
+    let w = range_shape(s.shape, rank, std.f64.min(a, b), std.f64.max(a, b))
+    range_signed(s.amount * 0.01) * range_ease(s, w)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cluster_weight(l: TextAnimatorLayout, i: u64, s: RangeSelector) -> f32 {
+    let c = l.clusters[i]
+    match s.basis {
+        RangeBasis.Characters => s.weight(i, l.clusters.len())
+        RangeBasis.CharactersExcludingSpaces => if c.space { 0.0 } else { s.weight(c.non_space, l.non_spaces) }
+        RangeBasis.Words => if c.space { 0.0 } else { s.weight(c.word, l.words) }
+        RangeBasis.Lines => s.weight(c.line, l.lines)
+    }
+}
+
+/// The first selector seeds the mask. Each subsequent mode combines signed weights in
+/// declaration order, saturating to [-1, 1]. An animator without selectors applies to all.
+@budget(max_heap_allocs: 0)
+pub fn TextAnimatorLayout.weight(l: TextAnimatorLayout, i: u64, selectors: [RangeSelector]) -> f32 {
+    if i >= l.clusters.len() { return 0.0 }
+    if selectors.len == 0 { return 1.0 }
+    let w = cluster_weight(l, i, selectors[0])
+    for j in 1..selectors.len {
+        let next = cluster_weight(l, i, selectors[j])
+        w = match selectors[j].mode {
+            RangeMode.Add => range_signed(w + next)
+            RangeMode.Subtract => range_signed(w - next)
+            RangeMode.Intersect => w * next
+            RangeMode.Min => std.f32.min(w, next)
+            RangeMode.Max => std.f32.max(w, next)
+            RangeMode.Difference => ui.clamp01((w - next).abs())
+        }
+    }
+    w
+}
+
+test "bloodshot.textanim: shape profiles at cell centres, fractional square edges and ramp tails" {
+    let s = RangeSelector { units: RangeUnits.Index, start: 1.0, end: 5.0 }
+    let up = RangeSelector { shape: RangeShape.RampUp, ..s }
+    let down = RangeSelector { shape: RangeShape.RampDown, ..s }
+    let tri = RangeSelector { shape: RangeShape.Triangle, ..s }
+    let round = RangeSelector { shape: RangeShape.Round, ..s }
+    let smooth = RangeSelector { shape: RangeShape.Smooth, ..s }
+    assert s.weight(0, 6) == 0.0 && s.weight(1, 6) == 1.0 && s.weight(5, 6) == 0.0
+    assert up.weight(0, 6) == 0.0 && up.weight(1, 6) == 0.125 && up.weight(5, 6) == 1.0
+    assert down.weight(0, 6) == 1.0 && down.weight(2, 6) == 0.625 && down.weight(5, 6) == 0.0
+    assert tri.weight(1, 6) == 0.25 && tri.weight(3, 6) == 0.75 && tri.weight(5, 6) == 0.0
+    assert (round.weight(1, 6) - 0.66143783).abs() < 0.00001 && round.weight(5, 6) == 0.0
+    assert (smooth.weight(4, 6) - 0.14644661).abs() < 0.00001 && smooth.weight(0, 6) == 0.0
+    let slice = RangeSelector { offset: -0.75, ..s }
+    let pct = RangeSelector { start: 62.5, end: 12.5, offset: -9.375 }
+    for i in 0..8 { assert slice.weight(i, 8) == pct.weight(i, 8) }
+    assert slice.weight(0, 8) == 0.75 && slice.weight(4, 8) == 0.25
+    let narrow = RangeSelector { start: 20.0, end: 30.0 }
+    assert (narrow.weight(0, 1) - 0.1).abs() < 0.00001
+    let step = RangeSelector { start: 5.0, ..up }
+    assert step.weight(4, 6) == 0.0 && step.weight(5, 6) == 1.0
+    let empty = RangeSelector { start: 5.0, ..s }
+    assert empty.weight(5, 6) == 0.0 && empty.weight(0, 0) == 0.0
+}
+
+test "bloodshot.textanim: signed ease handles bend low and high selection values independently" {
+    let ramp = RangeSelector { shape: RangeShape.RampUp }
+    let high = RangeSelector { ease_high: 100.0, ..ramp }
+    let low = RangeSelector { ease_low: 100.0, ..ramp }
+    let quick_high = RangeSelector { ease_high: -100.0, amount: -50.0, ..ramp }
+    let quick_low = RangeSelector { ease_low: -100.0, ..ramp }
+    assert (high.weight(0, 4) - 0.5).abs() < 0.00001
+    assert (low.weight(3, 4) - 0.5).abs() < 0.00001
+    assert (quick_high.weight(0, 1) + 0.0625).abs() < 0.00001
+    assert (quick_low.weight(0, 1) - 0.875).abs() < 0.00001
+}
+
+test "bloodshot.textanim: spaces, words and lines use different ranks without moving source indices" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("ab \tc\n d", TypeStyle { size_pt: 18.0 })?
+        let r = RangeSelector { shape: RangeShape.RampUp }
+        let letters = RangeSelector { basis: RangeBasis.CharactersExcludingSpaces, ..r }
+        let words = RangeSelector { basis: RangeBasis.Words, ..r }
+        let lines = RangeSelector { basis: RangeBasis.Lines, ..r }
+        assert l.clusters.len() == 7 && l.non_spaces == 4 && l.words == 3 && l.lines == 2
+        assert l.weight(3, [r]) == 0.5 && l.weight(3, [letters]) == 0.0
+        assert l.weight(4, [letters]) == 0.625 && l.weight(6, [letters]) == 0.875
+        assert (l.weight(0, [words]) - 1.0 / 6.0).abs() < 0.00001
+        assert l.weight(1, [words]) == l.weight(0, [words]) && l.weight(4, [words]) == 0.5
+        assert l.weight(2, [words]) == 0.0 && l.weight(5, [words]) == 0.0
+        assert l.weight(2, [lines]) == 0.25 && l.weight(5, [lines]) == 0.75
+        assert l.weight(7, [r]) == 0.0
+    }
+}
+
+test "bloodshot.textanim: mode stack combines signed fractions and saturates in order" {
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("a", TypeStyle { size_pt: 20.0 })?
+        let a = RangeSelector { amount: 25.0 }
+        let b = RangeSelector { amount: 50.0 }
+        assert l.weight(0, [a, b]) == 0.75
+        assert l.weight(0, [a, RangeSelector { mode: RangeMode.Subtract, ..b }]) == -0.25
+        assert l.weight(0, [a, RangeSelector { mode: RangeMode.Intersect, ..b }]) == 0.125
+        assert l.weight(0, [a, RangeSelector { mode: RangeMode.Min, ..b }]) == 0.25
+        assert l.weight(0, [a, RangeSelector { mode: RangeMode.Max, ..b }]) == 0.5
+        assert l.weight(0, [a, RangeSelector { mode: RangeMode.Difference, ..b }]) == 0.25
+        assert l.weight(0, [b, b, b, RangeSelector { amount: -25.0 }]) == 0.75
+        assert l.weight(0, [RangeSelector { amount: -100.0 }, RangeSelector { amount: -50.0 }]) == -1.0
+    }
+}
+
+test "bloodshot.textanim: seeded order is a stable permutation, including partial words" {
+    let a = RangeSelector { shape: RangeShape.RampUp, random_seed: .Some(0) }
+    let b = RangeSelector { random_seed: .Some(91), ..a }
+    let seen: [bool; 17] = [false; 17]
+    let differences: u64 = 0
+    for i in 0..17 {
+        let rank = (a.weight(i, 17) * 17.0).to_u64()
+        assert rank < 17 && !seen[rank]
+        seen[rank] = true
+        if a.weight(i, 17) != b.weight(i, 17) { differences += 1 }
+    }
+    assert differences > 8 && a.weight(0, 1) == 0.5
+    provide { TextHost } {
+        let m = SfText {}
+        let l = m.animator_layout("on my way", TypeStyle { size_pt: 20.0 })?
+        let words = RangeSelector { basis: RangeBasis.Words, ..a }
+        assert l.weight(6, [words]) == l.weight(8, [words])
+        assert l.weight(3, [words]) == a.weight(1, 3)
+        assert l.weight(4, [words]) != l.weight(0, [words])
+    }
+}

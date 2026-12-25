@@ -1,0 +1,327 @@
+/// Pure-Blood POSIX ustar tarball writer (with gzip) and verified batch tar extractor.
+namespace farm
+
+priv fn tar_put_str(mut hdr: [u8], off: u64, max_len: u64, s: str) {
+    let n = if s.len() < max_len { s.len() } else { max_len }
+    for i in 0..n { hdr[off + i] = s.byte(i) }
+}
+
+priv fn tar_put_octal(mut hdr: [u8], off: u64, width: u64, val: u64) {
+    // Write `width - 1` zero-padded octal digits followed by NUL.
+    hdr[off + width - 1] = 0u8
+    let v = val
+    let i = width - 1
+    while i > 0 {
+        i -= 1
+        hdr[off + i] = '0' + (v & 7u64).to_u8()
+        v = v >> 3
+    }
+}
+
+pub fn build_ustar_header(name: str, prefix: str, mode: u64, size: u64, typeflag: u8) -> Vec<u8> {
+    let hdr = Vec.filled<u8>(512, 0u8)
+    let sl = hdr.items.slice_mut(0, 512)
+    tar_put_str(mut sl, 0, 100, name)
+    tar_put_octal(mut sl, 100, 8, mode)
+    tar_put_octal(mut sl, 108, 8, 0) // uid
+    tar_put_octal(mut sl, 116, 8, 0) // gid
+    tar_put_octal(mut sl, 124, 12, size)
+    tar_put_octal(mut sl, 136, 12, 0) // mtime
+    for i in 148..156u64 { sl[i] = ' ' } // checksum placeholder
+    sl[156] = typeflag
+    tar_put_str(mut sl, 257, 5, "ustar")
+    sl[262] = 0u8
+    sl[263] = '0'
+    sl[264] = '0'
+    tar_put_str(mut sl, 345, 155, prefix)
+    let sum = 0u64
+    for i in 0..512u64 { sum += sl[i].to_u64() }
+    tar_put_octal(mut sl, 148, 7, sum)
+    sl[155] = ' '
+    hdr
+}
+
+priv fn tar_write_pad(fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rem = size % 512
+    if rem == 0 { return }
+    let pad = Vec.filled<u8>(512 - rem, 0u8)
+    std.sys.Fs.write_all(fd, pad.view_of())?
+}
+
+priv fn format_pax_record(key: str, val: str) -> str {
+    let body = " $key=$val\n"
+    let total = body.len() + 1
+    loop {
+        let cand = "$total$body"
+        if cand.len() == total { return cand }
+        total = cand.len()
+    }
+}
+
+priv fn split_ustar_name(arcname: str) -> Option<(str, str)> {
+    if arcname.len() <= 100 { return .Some((arcname.clone(), "")) }
+    let i = arcname.len()
+    while i > 0 {
+        i -= 1
+        if arcname.byte(i) == '/' {
+            let pref_len = i
+            let name_len = arcname.len() - i - 1
+            if pref_len <= 155 && name_len > 0 && name_len <= 100 {
+                return .Some((slice_str(arcname, i + 1, arcname.len()), slice_str(arcname, 0, i)))
+            }
+        }
+    }
+    .None
+}
+
+pub fn tar_append_file(out_fd: std.os.Fd, src: str, arcname: str, mode: u64)
+    needs { std.sys.Fs } fails { Error }
+{
+    let in_fd = try { std.sys.Fs.open(src, .Read)? } catch { e => fail io_err(e) }
+    let res: Result<(), std.sys.IoError> = try {
+        let size = std.sys.Fs.size(in_fd)?
+        match split_ustar_name(arcname) {
+            .Some((nm, pref)) => {
+                let hdr = build_ustar_header(nm, pref, mode, size, '0')
+                std.sys.Fs.write_all(out_fd, hdr.view_of())?
+            },
+            .None => {
+                let pax = format_pax_record("path", arcname)
+                let phdr = build_ustar_header("PaxHeader/entry", "", 0o644, pax.len(), 'x')
+                std.sys.Fs.write_all(out_fd, phdr.view_of())?
+                std.sys.Fs.write_all(out_fd, pax)?
+                tar_write_pad(out_fd, pax.len())?
+                let short_nm = slice_str(arcname, 0, 100)
+                let hdr = build_ustar_header(short_nm, "", mode, size, '0')
+                std.sys.Fs.write_all(out_fd, hdr.view_of())?
+            },
+        }
+        let chunk = std.bytes.Bytes.with_capacity(262144)
+        let off = 0u64
+        while off < size {
+            chunk.clear()
+            let want = if size - off < 262144 { size - off } else { 262144 }
+            let got = std.sys.Fs.read_at(in_fd, off, want, mut chunk)?
+            if got == 0 {
+                fail std.sys.io(std.sys.IoKind.UnexpectedEof, src)
+            }
+            std.sys.Fs.write_all(out_fd, chunk.view_of())?
+            off += got
+        }
+        tar_write_pad(out_fd, size)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail io_err(e),
+    }
+}
+
+/// Create a deterministic gzip-compressed staging tarball (`bin/<name>` + `work/<rel>`).
+pub fn create_stage_tarball(
+    bundle_path: str,
+    binary: str,
+    safe_bin_name: str,
+    assets: [AssetEntry],
+) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let raw_tar = "$bundle_path.tar"
+    let out_fd = try { std.sys.Fs.open(raw_tar, .Truncate)? } catch { e => fail io_err(e) }
+    let write_res: Result<(), Error> = try {
+        tar_append_file(out_fd, binary, "bin/$safe_bin_name", 0o755)?
+        for i in 0..assets.len {
+            let a = assets[i]
+            let mode = if is_executable_file(a.path) { 0o755u64 } else { 0o644u64 }
+            tar_append_file(out_fd, a.path, "work/${a.rel}", mode)?
+        }
+        let trailer = Vec.filled<u8>(1024, 0u8)
+        try { std.sys.Fs.write_all(out_fd, trailer.view_of())? } catch { e => fail io_err(e) }
+        .Ok(())
+    } catch {
+        p => .Err(p),
+    }
+    std.sys.Fs.close_quiet(move out_fd)
+    defer remove_quiet(raw_tar)
+    match write_res {
+        .Ok(_) => (),
+        .Err(p) => fail p,
+    }
+
+    let cmd = std.sys.command("gzip")
+    cmd.args = ["-5", "-n", "-c", raw_tar.clone()]
+    cmd.stdout = .File { path: bundle_path.clone(), append: false }
+    cmd.stderr = .Capture
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail err("failed to run gzip for staging bundle: ${e.kind}"),
+    }
+    if exit_code_i64(out.status) != 0 {
+        fail err("gzip failed (rc=${exit_code_i64(out.status)}): ${tail_bytes(out.stderr.trim(), 1000)}")
+    }
+}
+
+priv fn tar_is_zero_block(b: [u8]) -> bool {
+    for i in 0..b.len {
+        if b[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn tar_read_cstr(b: [u8], off: u64, max_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_len {
+        let c = b[off + i]
+        if c == 0u8 { break }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tar_parse_octal(b: [u8], off: u64, len: u64) -> u64 fails { Error } {
+    // Reject GNU base-256 negative sizes; support standard ASCII octal.
+    let val = 0u64
+    let seen = false
+    for i in 0..len {
+        let c = b[off + i]
+        if c == 0u8 || c == ' ' {
+            if seen { break }
+            continue
+        }
+        if c < '0' || c > '7' {
+            fail err("invalid octal field in worker tar header")
+        }
+        seen = true
+        val = (val << 3) | (c - '0').to_u64()
+    }
+    val
+}
+
+priv fn parse_pax_overrides(data: [u8]) -> (Option<str>, Option<u64>) fails { Error } {
+    let path_ov: Option<str> = .None
+    let size_ov: Option<u64> = .None
+    let pos = 0u64
+    while pos < data.len {
+        let sp = pos
+        while sp < data.len && data[sp] != ' ' { sp += 1 }
+        if sp >= data.len { fail err("malformed PAX header in worker tar") }
+        let len_s = std.text.from_utf8_slice(data[pos..sp]) ?? fail err("malformed PAX length")
+        let rec_len = std.num.parse_u64(len_s) ?? fail err("malformed PAX length")
+        if rec_len < (sp - pos) + 2 || pos + rec_len > data.len {
+            fail err("truncated PAX record in worker tar")
+        }
+        let body_end = pos + rec_len - 1 // strip trailing '\n'
+        let body = std.text.from_utf8_slice(data[(sp + 1)..body_end]) ?? fail err("invalid UTF-8 in PAX record")
+        if find_byte_opt(body, '=') is .Some(eq) {
+            let k = slice_str(body, 0, eq)
+            let v = slice_str(body, eq + 1, body.len())
+            if k == "path" { path_ov = .Some(v) }
+            else if k == "size" {
+                let sz = std.num.parse_u64(v) ?? fail err("invalid PAX size in worker tar")
+                size_ov = .Some(sz)
+            }
+        }
+        pos += rec_len
+    }
+    (path_ov, size_ov)
+}
+
+/// Extract an uncompressed worker tar, verifying exact expected filenames and strict PNG/EXR integrity.
+pub fn extract_verified_batch_tar(tar_path: str, expected_files: [ExpectedOutput], run_id: str)
+    needs { std.sys.Fs, std.sys.Random } fails { Error }
+{
+    let expected: Map<str, u64> = Map.new()
+    for i in 0..expected_files.len {
+        expected.insert(expected_files[i].remote_name.clone(), i)
+    }
+    let received: Set<u64> = Set.new()
+
+    let fd = try { std.sys.Fs.open(tar_path, .Read)? } catch { e => fail io_err(e) }
+    let res: Result<(), Error> = try {
+        let total = try { std.sys.Fs.size(fd)? } catch { e => fail io_err(e) }
+        let off = 0u64
+        let hdr = std.bytes.Bytes.with_capacity(512)
+        let pax_path: Option<str> = .None
+        let pax_size: Option<u64> = .None
+        while off + 512 <= total {
+            hdr.clear()
+            let got = try { std.sys.Fs.read_at(fd, off, 512, mut hdr)? } catch { e => fail io_err(e) }
+            if got < 512 { fail err("truncated tar header from worker") }
+            let hv = hdr.view_of()
+            if tar_is_zero_block(hv) { break }
+            off += 512
+
+            let raw_name = tar_read_cstr(hv, 0, 100)
+            let magic = tar_read_cstr(hv, 257, 6)
+            let prefix = if magic.starts_with("ustar") { tar_read_cstr(hv, 345, 155) } else { "" }
+            let member_name = if prefix.is_empty() { raw_name } else { "$prefix/$raw_name" }
+            let typeflag = hv[156]
+            let size = tar_parse_octal(hv, 124, 12)?
+            let padded = ((size + 511) / 512) * 512
+            if off + size > total {
+                fail err("truncated tar entry from worker: '$member_name'")
+            }
+
+            if typeflag == 'x' || typeflag == 'g' {
+                let pbuf = std.bytes.Bytes.with_capacity(size)
+                let pg = try { std.sys.Fs.read_at(fd, off, size, mut pbuf)? } catch { e => fail io_err(e) }
+                if pg < size { fail err("truncated PAX header from worker") }
+                if typeflag == 'x' {
+                    let (pp, ps) = parse_pax_overrides(pbuf.view_of())?
+                    pax_path = pp
+                    pax_size = ps
+                }
+                off += padded
+                continue
+            }
+
+            let eff_name = match pax_path { .Some(p) => p.clone(), .None => member_name }
+            let eff_size = match pax_size { .Some(s) => s, .None => size }
+            pax_path = .None
+            pax_size = .None
+            let eff_padded = ((eff_size + 511) / 512) * 512
+            if off + eff_size > total {
+                fail err("truncated tar entry from worker: '$eff_name'")
+            }
+
+            if typeflag != '0' && typeflag != 0u8 {
+                fail err("unexpected non-file tar entry from worker: '$eff_name'")
+            }
+            let base = posix_basename(eff_name)
+            if (eff_name != base && eff_name != "./$base") || !expected.contains(base) {
+                fail err("unexpected tar entry from worker: '$eff_name'")
+            }
+            let data = std.bytes.Bytes.with_capacity(eff_size)
+            let read_off = 0u64
+            while read_off < eff_size {
+                let dg = try {
+                    std.sys.Fs.read_at(fd, off + read_off, eff_size - read_off, mut data)?
+                } catch { e => fail io_err(e) }
+                if dg == 0 { fail err("unreadable tar entry from worker: '$eff_name'") }
+                read_off += dg
+            }
+            let idx = expected.lookup(base) ?? 0u64
+            let spec = expected_files[idx]
+            write_output_atomic(data.view_of(), spec.dest_path, spec.kind, run_id)?
+            let _ = received.insert(idx)
+            off += eff_padded
+        }
+        .Ok(())
+    } catch {
+        p => .Err(p),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(_) => (),
+        .Err(p) => fail p,
+    }
+
+    let missing: Vec<str> = []
+    for i in 0..expected_files.len {
+        if !received.contains(i) { missing.push(expected_files[i].remote_name.clone()) }
+    }
+    if !missing.is_empty() {
+        fail err("worker output missing ${missing.len()} file(s): ${std.text.join(missing, ", ")}")
+    }
+}
+

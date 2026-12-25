@@ -1,0 +1,595 @@
+/// Fit an editable foreground matte from a seed on an ungraded movie plate.
+///
+/// Covers input checks, source pictures,
+/// reduced-result sampling, Metal confirmation, guarded ops, and the CLI verb.
+namespace bloodshot
+
+priv const PROJ_OCC_MAX_EDGE: i64 = 960
+priv const PROJ_OCC_MIN_KEEP: f64 = 0.72
+
+/// `_reject`: mark abstention on the report letters and fail with diagnostics.
+priv fn proj_occ_reject(mut report: PJson, field: str, reason: str) -> ProjError {
+    if pjson_get(report, "letters") is .Some(lv) {
+        let lv2 = pjson_with_field(pjson_clone(lv), "abstained", PJson.Str(reason.clone()))
+        report = pjson_with_field(pjson_clone(report), "letters", move lv2)
+    }
+    let diag = pjson_clone(report)
+    let p1 = proj_problem("occlusion_abstained", field, reason)
+    proj_problem_with(move p1, "diagnostics", move diag)
+}
+
+priv fn proj_occ_failed(report: PJson, message: str) -> ProjError {
+    let p1 = proj_problem("occlusion_failed", "plate", message)
+    proj_problem_with(move p1, "diagnostics", pjson_clone(report))
+}
+
+priv fn proj_occ_io_text(kind: std.sys.IoKind, path: str) -> str {
+    proj_io_errno_message(kind, path, "cannot read file: ${path}")
+}
+
+priv fn proj_occ_num_eq_one(v: PJson) -> bool {
+    let x = pjson_as_f64(v)
+    match x {
+        .Some(n) => n == 1.0
+        .None => false
+    }
+}
+
+priv fn proj_occ_media_json(media: [ProjMediaMetadata], id: str) -> PJson {
+    match proj_media_index(media, id) {
+        .Some(i) => pjson_clone(media[i].json)
+        .None => PJson.Obj([])
+    }
+}
+
+priv fn proj_occ_find_clip(clips: [PJson], id: str) -> Option<PJson> {
+    for i in 0..clips.len() {
+        if (pjson_get_str(clips[i], "id") ?? "") == id { return .Some(pjson_clone(clips[i])) }
+    }
+    .None
+}
+
+priv fn proj_occ_clone_u8(items: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(items.len())
+    for i in 0..items.len() { out.push(items[i]) }
+    out
+}
+
+priv fn proj_occ_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn proj_occ_distinct_lumas(items: [Vec<u8>]) -> u64 {
+    let count: u64 = 0
+    for i in 0..items.len() {
+        let seen = for j in 0..i {
+            if proj_occ_bytes_eq(items[i].view_of(), items[j].view_of()) { break true }
+        } else { false }
+        if !seen { count += 1u64 }
+    }
+    count
+}
+
+priv fn proj_occ_distinct_i64(items: [i64]) -> u64 {
+    let count: u64 = 0
+    for i in 0..items.len() {
+        let seen = for j in 0..i {
+            if items[i] == items[j] { break true }
+        } else { false }
+        if !seen { count += 1u64 }
+    }
+    count
+}
+
+priv fn proj_occ_matte_slot(doc: PJson, t: PJson) -> (str, i64) fails { ProjError } {
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Arr([]))
+    let used: Vec<str> = []
+    let tracks: Vec<i64> = []
+    let max_track: i64 = 0
+    let have = false
+    for i in 0..clips.len() {
+        used.push(pjson_get_str(clips[i], "id") ?? "")
+        let tr = pjson_get_i64(clips[i], "track") ?? 0
+        if !have || tr > max_track { max_track = tr; have = true }
+        if !tracks.contains(tr) { tracks.push(tr) }
+    }
+    let tid = pjson_get_str(t, "id") ?? ""
+    let nlen = if tid.len() > 120u64 { 120u64 } else { tid.len() }
+    let name = "${tid[0u64..nlen]}_holdout"
+    proj_require(!used.contains(name.clone()), "target",
+        "matte clip ID ${proj_ops_py_repr(name)} already exists")?
+    let track0 = max_track + 1i64
+    let track = track0
+    let found = true
+    if track0 > 65535i64 {
+        found = false
+        track = 0
+        let ti = 0i64
+        while ti < 65536i64 {
+            if !tracks.contains(ti) {
+                track = ti
+                found = true
+                break
+            }
+            ti += 1i64
+        }
+    }
+    proj_require(found, "clips", "need an unused track for the matte")?
+    (name, track)
+}
+
+priv struct ProjOccMatteSpec { name: str, track: i64, effects: PJson }
+
+priv fn proj_occ_edits(doc: PJson, p: PJson, t: PJson, spec: ProjOccMatteSpec)
+    -> PJson fails { ProjError } {
+    let rev = proj_revision(pjson_clone(doc))?
+    let p_at = pjson_get_i64(p, "at") ?? 0
+    let t_at = pjson_get_i64(t, "at") ?? 0
+    let t_dur = pjson_get_i64(t, "duration") ?? 0
+    let fields: Vec<PJsonEntry> = []
+    pjson_obj_push(mut fields, "effects", pjson_clone(spec.effects))
+    pjson_obj_push(mut fields, "audio", PJson.Bool(false))
+    if !pjson_has(p, "ramp") {
+        if pjson_has(p, "fade_in") { pjson_obj_push(mut fields, "fade_in", PJson.Int(0)) }
+        if pjson_has(p, "fade_out") { pjson_obj_push(mut fields, "fade_out", PJson.Int(0)) }
+        if pjson_has(p, "gain_db") { pjson_obj_push(mut fields, "gain_db", PJson.Int(0)) }
+    }
+    let guard: Vec<PJsonEntry> = []
+    pjson_obj_push(mut guard, "op", PJson.Str("guard"))
+    pjson_obj_push(mut guard, "revision", PJson.Str(rev))
+    let dup: Vec<PJsonEntry> = []
+    pjson_obj_push(mut dup, "op", PJson.Str("duplicate"))
+    pjson_obj_push(mut dup, "id", PJson.Str(pjson_get_str(p, "id") ?? ""))
+    pjson_obj_push(mut dup, "new_id", PJson.Str(spec.name.clone()))
+    pjson_obj_push(mut dup, "at", PJson.Int(p_at))
+    pjson_obj_push(mut dup, "track", PJson.Int(spec.track))
+    let trim: Vec<PJsonEntry> = []
+    pjson_obj_push(mut trim, "op", PJson.Str("trim"))
+    pjson_obj_push(mut trim, "id", PJson.Str(spec.name.clone()))
+    pjson_obj_push(mut trim, "start", PJson.Int(t_at))
+    pjson_obj_push(mut trim, "end", PJson.Int(t_at + t_dur))
+    let set1: Vec<PJsonEntry> = []
+    pjson_obj_push(mut set1, "op", PJson.Str("set"))
+    pjson_obj_push(mut set1, "id", PJson.Str(spec.name.clone()))
+    pjson_obj_push(mut set1, "fields", PJson.Obj(move fields))
+    let matte_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut matte_e, "clip", PJson.Str(spec.name.clone()))
+    pjson_obj_push(mut matte_e, "mode", PJson.Str("alpha"))
+    pjson_obj_push(mut matte_e, "invert", PJson.Bool(true))
+    let tfields: Vec<PJsonEntry> = []
+    pjson_obj_push(mut tfields, "matte", PJson.Obj(move matte_e))
+    let set2: Vec<PJsonEntry> = []
+    pjson_obj_push(mut set2, "op", PJson.Str("set"))
+    pjson_obj_push(mut set2, "id", PJson.Str(pjson_get_str(t, "id") ?? ""))
+    pjson_obj_push(mut set2, "fields", PJson.Obj(move tfields))
+    let ops: Vec<PJson> = [
+        PJson.Obj(move guard),
+        PJson.Obj(move dup),
+        PJson.Obj(move trim),
+        PJson.Obj(move set1),
+        PJson.Obj(move set2),
+    ]
+    PJson.Arr(move ops)
+}
+
+priv fn proj_occ_pictures(p: PJson, source: ProjMediaMetadata, rate: Rational, frames: [i64],
+    mut report: PJson) -> Vec<i64> needs { std.sys.Fs, Host } fails { ProjError } {
+    if pjson_has(p, "ramp") {
+        let dur = pjson_get_i64(p, "duration") ?? 0
+        let map = proj_ramp_map(pjson_clone(p), dur, rate, "clip")?
+        let at = pjson_get_i64(p, "at") ?? 0
+        let out: Vec<i64> = Vec.with_capacity<i64>(frames.len())
+        for i in 0..frames.len() {
+            let v = proj_ramp_at(map, frames[i] - at)?
+            out.push(rat_trunc(v))
+        }
+        return out
+    }
+    let speed = proj_scalar_speed(pjson_get(p, "speed") ?? PJson.Str("1"), "plate.speed")?
+    if !rat_eq(speed, rat_one()) {
+        fail proj_occ_reject(mut report, "plate.speed", "ordinary movies require 1x playback")
+    }
+    try {
+        proj_pic_select(pjson_clone(p), source, rate, frames, "plate.src")?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message.clone()) }
+            fail proj_occ_reject(mut report, "plate.src", message.clone())
+        }
+    }
+}
+
+priv fn proj_occ_render(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, clips: [PJson], frame: i64,
+    size_w: i64, size_h: i64, probe_tag: Option<str>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    let arr: Vec<PJson> = Vec.with_capacity<PJson>(clips.len())
+    for i in 0..clips.len() { arr.push(pjson_clone(clips[i])) }
+    let scene = pjson_with_field(pjson_clone(doc), "clips", PJson.Arr(move arr))
+    let base_rev = proj_revision(pjson_clone(scene))?
+    let rev = match probe_tag {
+        .Some(tag) => "probe:${base_rev}:${tag}"
+        .None => base_rev.clone()
+    }
+    let raw_path = proj_pv_scaled_raw(mut player, scene, media, children, proj_clone_pins(pins),
+        rev, frame, size_w, size_h, .None)?
+    let raw = try {
+        std.sys.Fs.read(raw_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail proj_problem("occ_io", "plate",
+            proj_occ_io_text(kind, raw_path))
+    }
+    raw
+}
+
+/// Bind each ownership group's shaped cluster probe onto the sampled frames.
+priv fn proj_occ_bind_letters(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, mut prot: ProjOclProtection,
+    samples: [ProjOccSample], size_w: i64, size_h: i64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host }
+    fails { ProjError } {
+    prot.regions = []
+    let nframes = samples.len()
+    for _ in 0..nframes {
+        let empty: Vec<ProjOclRegion> = []
+        prot.regions.push(move empty)
+    }
+    let separate = prot.groups.len() > 1u64
+    let coverage: Vec<Vec<u8>> = []
+    for si in 0..nframes {
+        if separate {
+            coverage.push(Vec.filled<u8>(samples[si].indices.len(), 0u8))
+        } else {
+            let empty: Vec<u8> = []
+            coverage.push(move empty)
+        }
+    }
+    let target_src = pjson_get_str(prot.target, "src") ?? ""
+    let labels_v: Vec<str> = Vec.with_capacity<str>(prot.labels.len())
+    for li in 0..prot.labels.len() { labels_v.push(prot.labels[li].clone()) }
+    for gi in 0..prot.groups.len() {
+        let group_v: Vec<u64> = []
+        for k in 0..prot.groups[gi].len() { group_v.push(prot.groups[gi][k]) }
+        let group = group_v.view_of()
+        let probe = proj_ocl_probe(pjson_clone(prot.generator), group)
+        let probe_media: Vec<ProjMediaMetadata> = Vec.with_capacity<ProjMediaMetadata>(media.len())
+        for mi in 0..media.len() {
+            let m = proj_media_clone(media[mi])
+            if m.id == target_src {
+                let mj = pjson_with_field(pjson_clone(m.json), "generator", pjson_clone(probe))
+                probe_media.push(ProjMediaMetadata {
+                    id: m.id.clone(), video: m.video, audio: m.audio, still: m.still,
+                    is_generator: m.is_generator, is_comp: m.is_comp, is_lut: m.is_lut,
+                    width: m.width, height: m.height, rotation: m.rotation, frames: m.frames,
+                    rate: m.rate.clone(), seconds: m.seconds.clone(), path: m.path.clone(),
+                    sha256: m.sha256.clone(), font_sha256: m.font_sha256.clone(),
+                    needs_layout: m.needs_layout, json: mj,
+                })
+            } else {
+                probe_media.push(m)
+            }
+        }
+        let tag_buf = std.bytes.Bytes.new()
+        for ti in 0..group.len() {
+            if ti > 0u64 { tag_buf.push_byte(',') }
+            tag_buf.push_str("${group[ti]}")
+        }
+        let tag = tag_buf.to_str() ?? ""
+        for j in 0..nframes {
+            let clips: Vec<PJson> = [pjson_clone(prot.target)]
+            let raw = proj_occ_render(mut player, pjson_clone(doc), probe_media.view_of(), children,
+                proj_clone_pins(pins), clips.view_of(), prot.frames[j], size_w, size_h,
+                .Some(tag.clone()))?
+            if prot.source_outline && !separate {
+                let mismatch = for k in 0..samples[j].alpha.len() {
+                    if raw[k * 4u64 + 3u64] != samples[j].alpha[k] { break true }
+                } else { false }
+                if mismatch {
+                    return .Some("frame ${prot.frames[j]}: probe does not match the shaped title")
+                }
+            }
+            let cov_in = proj_occ_clone_u8(coverage[j].view_of())
+            let frame_j = prot.frames[j]
+            let failure = ""
+            try {
+                proj_ocl_regions(samples[j].width, samples[j].alpha.view_of(),
+                    samples[j].indices.view_of(), raw.view_of(), group, labels_v.view_of(),
+                    frame_j, separate, mut cov_in, mut prot.regions[j])?
+            } catch {
+                ProjOclErr { message } => { failure = "frame ${frame_j}: ${message}" }
+            }
+            if failure.len() > 0u64 { return .Some(failure.clone()) }
+            if separate { coverage[j] = move cov_in }
+        }
+    }
+    if separate {
+        for j in 0..nframes {
+            let cov = coverage[j].view_of()
+            if cov.len() == 0u64 {
+                return .Some("frame ${prot.frames[j]}: unassigned overlapping letter ink")
+            }
+            let low = 255u8
+            for k in 0..cov.len() { if cov[k] < low { low = cov[k] } }
+            if low < 236u8 {
+                return .Some("frame ${prot.frames[j]}: unassigned overlapping letter ink")
+            }
+        }
+    }
+    .None
+}
+
+priv fn proj_occ_run(mut player: ProjPlayer, doc: PJson, media: [ProjMediaMetadata],
+    children: [ProjChildComp], pins: Map<str, PJson>, p: PJson, t: PJson, name: str,
+    track: i64, target_id: str, frames: [i64], seed_region: [u32], fit: ProjOcfFitSpec,
+    mut report: PJson, has_letters: bool, mut prot: ProjOclProtection) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host, TextHost }
+    fails { ProjError } {
+    let size_w = fit.sample_w; let size_h = fit.sample_h
+    let lin: Vec<f64> = Vec.with_capacity<f64>(256u64)
+    for i in 0..256u64 {
+        let x = i.to_f64() / 255.0
+        let l = if i <= 10u64 {
+            255.0 * (x / 12.92)
+        } else {
+            255.0 * std.f64.pow((x + 0.055) / 1.055, 2.4)
+        }
+        lin.push(l)
+    }
+    let btab: Vec<f64> = Vec.with_capacity<f64>(256u64)
+    let gtab: Vec<f64> = Vec.with_capacity<f64>(256u64)
+    let rtab: Vec<f64> = Vec.with_capacity<f64>(256u64)
+    for i in 0..256u64 {
+        btab.push(lin[i] * 0.0722)
+        gtab.push(lin[i] * 0.7152)
+        rtab.push(lin[i] * 0.2126)
+    }
+    let npix = size_w.to_u64() * size_h.to_u64()
+    let plate_clip = pjson_with_field(pjson_clone(p), "effects", PJson.Arr([]))
+    let clips_plate: Vec<PJson> = [plate_clip]
+    let lumas: Vec<Vec<u8>> = []
+    for fi in 0..frames.len() {
+        let raw = proj_occ_render(mut player, pjson_clone(doc), media, children,
+            proj_clone_pins(pins), clips_plate.view_of(), frames[fi], size_w, size_h, .None)?
+        let opaque: u64 = 0
+        for k in 0..npix {
+            if raw[k * 4u64 + 3u64] == 255u8 { opaque += 1u64 }
+        }
+        if opaque != npix {
+            fail proj_occ_reject(mut report, "plate", "expected an opaque canvas at every sample")
+        }
+        let luma = Vec.with_capacity<u8>(npix)
+        for k in 0..npix {
+            let b = raw[k * 4u64].to_u64()
+            let g = raw[k * 4u64 + 1u64].to_u64()
+            let r = raw[k * 4u64 + 2u64].to_u64()
+            let val = btab[b] + gtab[g] + rtab[r] + 0.5
+            luma.push(val.to_i64().to_u8())
+        }
+        lumas.push(move luma)
+    }
+    if proj_occ_distinct_lumas(lumas.view_of()) < 5u64 {
+        fail proj_occ_reject(mut report, "plate", "need at least five distinct sampled pictures")
+    }
+    let clips_target: Vec<PJson> = [pjson_clone(t)]
+    let samples: Vec<ProjOccSample> = []
+    for fi in 0..frames.len() {
+        let raw = proj_occ_render(mut player, pjson_clone(doc), media, children,
+            proj_clone_pins(pins), clips_target.view_of(), frames[fi], size_w, size_h, .None)?
+        let alpha = Vec.with_capacity<u8>(npix)
+        for k in 0..npix { alpha.push(raw[k * 4u64 + 3u64]) }
+        let luma_in = proj_occ_clone_u8(lumas[fi].view_of())
+        let s = proj_ocf_sample_new(luma_in, alpha, size_w, seed_region, mut report)?
+        samples.push(move s)
+    }
+    if has_letters {
+        let err = proj_occ_bind_letters(mut player, pjson_clone(doc), media, children,
+            proj_clone_pins(pins), mut prot, samples.view_of(), size_w, size_h)?
+        if err is .Some(msg) {
+            fail proj_occ_reject(mut report, "target", "cannot measure letters: ${msg}")
+        }
+    }
+    let pj_perc: Vec<PJson> = [
+        PJson.Int(10), PJson.Int(25), PJson.Int(50), PJson.Int(75), PJson.Int(90),
+    ]
+    report = pjson_with_field(report, "percentiles", PJson.Arr(move pj_perc))
+    let lq: Vec<PJson> = []
+    for fi in 0..frames.len() {
+        let seed_p: Vec<PJson> = Vec.with_capacity<PJson>(5u64)
+        let bg_p: Vec<PJson> = Vec.with_capacity<PJson>(5u64)
+        for j in 0..5u64 {
+            seed_p.push(PJson.Float(proj_flw_round_nd(samples[fi].seed[j].to_f64() / 255.0, 5u8)))
+            bg_p.push(PJson.Float(proj_flw_round_nd(samples[fi].background[j].to_f64() / 255.0, 5u8)))
+        }
+        let e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut e, "at", PJson.Int(frames[fi]))
+        pjson_obj_push(mut e, "seed", PJson.Arr(move seed_p))
+        pjson_obj_push(mut e, "title_background", PJson.Arr(move bg_p))
+        lq.push(PJson.Obj(move e))
+    }
+    report = pjson_with_field(report, "linear_quantiles", PJson.Arr(move lq))
+    let effects = proj_ocf_fit(samples.view_of(), fit, mut report, has_letters, mut prot)?
+    let matte_spec = ProjOccMatteSpec { name: name.clone(), track: track, effects: move effects }
+    let batch = proj_occ_edits(pjson_clone(doc), pjson_clone(p), pjson_clone(t), matte_spec)?
+    let edited = try {
+        proj_ops_apply(pjson_clone(doc), pjson_clone(batch), false)?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message.clone()) }
+            fail proj_problem("occ_value", "plate", message.clone())
+        }
+    }
+    let edited_clips = pjson_arr_items(pjson_get(edited, "clips") ?? PJson.Arr([]))
+    let clips_confirm: Vec<PJson> = []
+    for i in 0..edited_clips.len() {
+        let c = pjson_clone(edited_clips[i])
+        let cid = pjson_get_str(c, "id") ?? ""
+        if cid == target_id || cid == name {
+            if has_letters && cid == target_id {
+                let te = pjson_get(t, "effects") ?? PJson.Arr([])
+                clips_confirm.push(pjson_with_field(c, "effects", pjson_clone(te)))
+            } else {
+                clips_confirm.push(move c)
+            }
+        }
+    }
+    let losses: Vec<Vec<u8>> = []
+    for fi in 0..frames.len() {
+        let raw = proj_occ_render(mut player, pjson_clone(doc), media, children,
+            proj_clone_pins(pins), clips_confirm.view_of(), frames[fi], size_w, size_h, .None)?
+        let loss = proj_ocf_rendered_loss(samples[fi].indices.view_of(),
+            samples[fi].alpha.view_of(), raw.view_of())
+        losses.push(move loss)
+    }
+    let confirmed = proj_ocf_evaluate(samples.view_of(), losses.view_of(), has_letters, mut prot, true)
+    if has_letters {
+        report = pjson_with_field(report, "letters", pjson_clone(prot.info))
+    }
+    report = pjson_with_field(report, "confirmed", pjson_clone(confirmed))
+    if !pjson_get_bool(confirmed, "viable", false) {
+        let failed_items = pjson_arr_items(pjson_get(confirmed, "failed") ?? PJson.Arr([]))
+        let letter_fail = false
+        for i in 0..failed_items.len() {
+            let fs = pjson_as_str(failed_items[i]) ?? ""
+            if fs == "cluster_visibility" || fs == "edge_visibility" { letter_fail = true }
+        }
+        if has_letters && letter_fail {
+            fail proj_occ_reject(mut report, "target",
+                "rendered matte failed the cluster or outer-fifth floor")
+        }
+        fail proj_occ_reject(mut report, "target",
+            "rendered matte failed the visibility or edge check")
+    }
+    let out_entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out_entries, "ops", pjson_clone(batch))
+    pjson_obj_push(mut out_entries, "diagnostics", pjson_clone(report))
+    PJson.Obj(move out_entries)
+}
+
+/// `occlude.plan`: plan against a validated project and resolved media without editing it.
+priv fn proj_occ_plan(doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp],
+    pins: Map<str, PJson>, plate: str, target: str, seed_in: [i64; 4], protect_letters: bool) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host, TextHost }
+    fails { ProjError } {
+    let (p, t0) = proj_occ_inputs(pjson_clone(doc), media, plate, target)?
+    let t = pjson_clone(t0)
+    let (name, track) = proj_occ_matte_slot(pjson_clone(doc), t)?
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(szv) = size_v else { fail proj_problem("invalid", "size", "expected [width,height]") }
+    let w = pjson_as_i64(szv[0]) ?? 0
+    let h = pjson_as_i64(szv[1]) ?? 0
+    let seed_v = PJson.Arr([PJson.Int(seed_in[0]), PJson.Int(seed_in[1]),
+        PJson.Int(seed_in[2]), PJson.Int(seed_in[3])])
+    let (x, y, sw, sh) = proj_region(seed_v, w, h, "seed")?
+    proj_require(sw >= 8i64 && sh >= 8i64 && sw * sh * 25i64 <= w * h, "seed",
+        "use at least 8 x 8 pixels and at most 4% of the canvas")?
+    let max_dim = if w > h { w } else { h }
+    let sc = PROJ_OCC_MAX_EDGE.to_f64() / max_dim.to_f64()
+    let scale = if sc < 1.0 { sc } else { 1.0 }
+    let size_w = proj_round_even_f64(w.to_f64() * scale).to_i64()
+    let size_h = proj_round_even_f64(h.to_f64() * scale).to_i64()
+    let box: [i64; 4] = [
+        proj_round_even_f64(x.to_f64() * scale).to_i64(),
+        proj_round_even_f64(y.to_f64() * scale).to_i64(),
+        proj_round_even_f64((x + sw).to_f64() * scale).to_i64(),
+        proj_round_even_f64((y + sh).to_f64() * scale).to_i64(),
+    ]
+    let bw = box[2] - box[0]
+    let bh = box[3] - box[1]
+    let min_box = if bw < bh { bw } else { bh }
+    proj_require(min_box >= 3i64, "seed", "seed too small at analysis resolution")?
+    let seed_region: Vec<u32> = []
+    let rj = box[1]
+    while rj < box[3] {
+        let ri = box[0]
+        while ri < box[2] {
+            seed_region.push((rj * size_w + ri).to_u32())
+            ri += 1i64
+        }
+        rj += 1i64
+    }
+    let phases: [f64; 7] = [0.09, 0.20, 0.34, 0.50, 0.62, 0.76, 0.92]
+    let t_at = pjson_get_i64(t, "at") ?? 0
+    let t_dur = pjson_get_i64(t, "duration") ?? 1
+    let frames: Vec<i64> = []
+    for fi in 0..7u64 {
+        let delta = proj_round_even_f64((t_dur - 1i64).to_f64() * phases[fi]).to_i64()
+        frames.push(t_at + delta)
+    }
+    let frames_p: Vec<PJson> = Vec.with_capacity<PJson>(frames.len())
+    for i in 0..frames.len() { frames_p.push(PJson.Int(frames[i])) }
+    let r_entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut r_entries, "plate", PJson.Str(plate.clone()))
+    pjson_obj_push(mut r_entries, "target", PJson.Str(target.clone()))
+    pjson_obj_push(mut r_entries, "seed",
+        PJson.Arr([PJson.Int(x), PJson.Int(y), PJson.Int(sw), PJson.Int(sh)]))
+    pjson_obj_push(mut r_entries, "sample_size",
+        PJson.Arr([PJson.Int(size_w), PJson.Int(size_h)]))
+    pjson_obj_push(mut r_entries, "frames", PJson.Arr(move frames_p))
+    pjson_obj_push(mut r_entries, "min_keep", PJson.Float(PROJ_OCC_MIN_KEEP))
+    let report = PJson.Obj(move r_entries)
+    let p_src_id = pjson_get_str(p, "src") ?? ""
+    let p_idx = proj_media_index(media, p_src_id) ?? 0u64
+    let rate = proj_rate_of(pjson_clone(doc))?
+    let pictures = proj_occ_pictures(pjson_clone(p), proj_media_clone(media[p_idx]),
+        rate, frames.view_of(), mut report)?
+    let pic_j: Vec<PJson> = Vec.with_capacity<PJson>(pictures.len())
+    for i in 0..pictures.len() { pic_j.push(PJson.Int(pictures[i])) }
+    report = pjson_with_field(report, "source_pictures", PJson.Arr(move pic_j))
+    if proj_occ_distinct_i64(pictures.view_of()) < 5u64 {
+        let field = if pjson_has(p, "ramp") { "plate.ramp" } else { "plate" }
+        fail proj_occ_reject(mut report, field, "need at least five distinct source pictures")
+    }
+    let prot = proj_ocl_blank()
+    let t_final = pjson_clone(t)
+    let has_letters = protect_letters
+    if has_letters {
+        let t_src_id = pjson_get_str(t_final, "src") ?? ""
+        let t_src_json = proj_occ_media_json(media, t_src_id)
+        let pr = try {
+            proj_ocl_protection(pjson_clone(t_final), t_src_json, w, h,
+                frames.view_of(), size_w, PROJ_OCC_MIN_KEEP, mut report)?
+        } catch {
+            ProjOclErr { message } => {
+                fail proj_occ_reject(mut report, "target", "cannot measure letters: ${message}")
+            }
+            ProjError { code, field, message, extra } => {
+                if code == "not_implemented" { fail proj_delegate(message.clone()) }
+                fail ProjError { code, field, message, extra }
+            }
+        }
+        prot = pr
+        t_final = pjson_clone(prot.target)
+    }
+    let max_sample = if size_w > size_h { size_w } else { size_h }
+    let player = try {
+        proj_pv_open(w, h, max_sample, true, .None, "metal")?
+    } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message.clone()) }
+            fail proj_occ_failed(pjson_clone(report), message.clone())
+        }
+    }
+    let result = try {
+        let fit = ProjOcfFitSpec { box: box, scale: scale, doc_w: w, doc_h: h,
+            sample_w: size_w, sample_h: size_h }
+        proj_occ_run(mut player, pjson_clone(doc), media, children, proj_clone_pins(pins),
+            pjson_clone(p), pjson_clone(t_final), name, track, target,
+            frames.view_of(), seed_region.view_of(), fit, mut report, has_letters, mut prot)?
+    } catch {
+        ProjError { code, field, message, extra } => {
+            proj_pv_close(mut player)
+            if code == "not_implemented" { fail proj_delegate(message.clone()) }
+            if code == "occ_io" || code == "occ_value" {
+                fail proj_occ_failed(pjson_clone(report), message.clone())
+            }
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    proj_pv_close(mut player)
+    result
+}

@@ -1,0 +1,449 @@
+/// Bake source audio into editable, clip-local project curves.
+///
+/// Computes an asymmetric power envelope, simplifies values against a heap of
+/// linear-interpolation residuals, and emits canonical key ordering and JSON types.
+namespace bloodshot
+
+priv const PROJ_AK_FRAME: i64 = 9007199254740991
+
+@derive(Copy)
+pub struct ProjAkVal { pub value: f64, pub is_int: bool }
+@derive(Copy)
+pub struct ProjAkKey { pub at: i64, pub value: ProjAkVal }
+@derive(Copy)
+pub struct ProjAkSpan { pub key: f64, pub depth: i64, pub a: i64, pub split: i64, pub b: i64 }
+
+// Round to 8 significant decimal digits using exact ties-to-even rounding.
+priv fn proj_ak_big_from_u64(v: u64) -> Vec<u32> {
+    let x: Vec<u32> = []
+    let hi = (v >> 32u64).to_u32()
+    x.push((v & 0xffff_ffffu64).to_u32())
+    if hi != 0u32 { x.push(hi) }
+    x
+}
+priv fn proj_ak_big_mul(mut x: Vec<u32>, mult: u64) {
+    let carry = 0u64; let i = 0u64
+    while i < x.len() {
+        let cur = x[i].to_u64() * mult + carry
+        x[i] = (cur & 0xffff_ffffu64).to_u32()
+        carry = cur >> 32u64
+        i += 1u64
+    }
+    if carry != 0u64 { x.push(carry.to_u32()) }
+}
+priv fn proj_ak_big_pow5(m: u64, s: u64) -> Vec<u32> {
+    let x = proj_ak_big_from_u64(m)
+    let full = s / 13u64; let rem = s % 13u64
+    let i = 0u64
+    while i < full { proj_ak_big_mul(mut x, 1220703125u64); i += 1u64 }
+    let j = 0u64
+    while j < rem { proj_ak_big_mul(mut x, 5u64); j += 1u64 }
+    x
+}
+priv fn proj_ak_big_bit(x: [u32], pos: u64) -> bool {
+    let limb = pos / 32u64
+    if limb >= x.len() { return false }
+    ((x[limb].to_u64() >> (pos % 32u64)) & 1u64) != 0u64
+}
+priv fn proj_ak_big_any_below(x: [u32], limit: u64) -> bool {
+    if limit == 0u64 { return false }
+    let full = limit / 32u64; let rem = limit % 32u64
+    let i = 0u64
+    while i < x.len() && i < full {
+        if x[i] != 0u32 { return true }
+        i += 1u64
+    }
+    if i < x.len() && rem > 0u64 {
+        if (x[i].to_u64() & ((1u64 << rem) - 1u64)) != 0u64 { return true }
+    }
+    false
+}
+priv fn proj_ak_round_sig(mag: u64, e: i64, s: u64) -> u64 {
+    let prod = proj_ak_big_pow5(mag, s)
+    let pv = prod.view_of()
+    let t = e + s.to_i64()
+    let q = 0u64; let bi = 0u64
+    if t >= 0i64 {
+        let base = t.to_u64()
+        while bi < 64u64 {
+            if proj_ak_big_bit(pv, base + bi) { q |= (1u64 << bi) }
+            bi += 1u64
+        }
+        return q
+    }
+    let d = (-t).to_u64()
+    while bi < 64u64 {
+        if proj_ak_big_bit(pv, d + bi) { q |= (1u64 << bi) }
+        bi += 1u64
+    }
+    if proj_ak_big_bit(pv, d - 1u64) {
+        let lower = proj_ak_big_any_below(pv, d - 1u64)
+        let odd = (q & 1u64) != 0u64
+        if lower || odd { return q + 1u64 }
+    }
+    q
+}
+priv fn proj_ak_fmt8g(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let bits = std.f64.to_bits(x)
+    let neg = (bits >> 63u64) != 0u64
+    let mag_bits = bits & 0x7fff_ffff_ffff_ffffu64
+    if mag_bits == 0u64 { return x }
+    let exp_raw = ((mag_bits >> 52u64) & 0x7ffu64).to_i64()
+    let frac = mag_bits & 0x000f_ffff_ffff_ffffu64
+    let m = if exp_raw == 0i64 { frac } else { frac | 0x0010_0000_0000_0000u64 }
+    let e = if exp_raw == 0i64 { -1074i64 } else { exp_raw - 1075i64 }
+    let ax = std.f64.abs(x)
+    let k = std.f64.floor(std.f64.log10(ax)).to_i64()
+    let q = 0u64; let tries = 0u64
+    while tries < 16u64 {
+        let s = 7i64 - k
+        if s < 0i64 { break }
+        q = proj_ak_round_sig(m, e, s.to_u64())
+        if q >= 100_000_000u64 { k = k + 1i64; tries += 1u64; continue }
+        if q < 10_000_000u64 { k = k - 1i64; tries += 1u64; continue }
+        break
+    }
+    let exp10 = k - 7i64
+    let text = if neg { "-${q}e${exp10}" } else { "${q}e${exp10}" }
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => x }
+}
+
+priv fn proj_ak_parse_f64_arg(text: str, flag: str) -> f64 fails { ProjError } {
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail proj_delegate("invalid $flag $text") }
+}
+priv fn proj_ak_clock(rate_s: str) -> PJson {
+    let e: Vec<PJsonEntry> = []; pjson_obj_push(mut e, "rate", PJson.Str(rate_s.clone())); PJson.Obj(move e)
+}
+priv fn proj_ak_val_json(v: ProjAkVal) -> PJson {
+    if v.is_int { PJson.Int(v.value.to_i64()) } else { PJson.Float(v.value) }
+}
+
+// Asymmetric power follower over frames (warmed from the source).
+@derive(Copy)
+priv struct ProjAkOffsetSpec { step: i64, divisor: i64, begin: i64, hz: i64, channels: i64 }
+@derive(Copy)
+priv struct ProjAkEnvSpec { start: i64, end: i64, warm: i64, attack_ms: f64, release_ms: f64, sensitivity: f64 }
+
+priv fn proj_ak_offset(frame: i64, spec: ProjAkOffsetSpec) -> i64 {
+    ((frame * spec.step + spec.divisor - 1i64) / spec.divisor - spec.begin * spec.hz) * spec.channels
+}
+priv fn proj_ak_envelope(path: str, rate: Rational, spec: ProjAkEnvSpec)
+    -> Vec<f64>
+    needs { std.sys.Process } fails { ProjError } {
+    let start = spec.start; let end = spec.end
+    let warm = spec.warm
+    let attack_ms = spec.attack_ms; let release_ms = spec.release_ms
+    let sensitivity = spec.sensitivity
+    let begin = rat_floor(proj_lm_rdiv(rat_from_i64(warm), rate)?)
+    let finish = rat_ceil(proj_lm_rdiv(rat_from_i64(end), rate)?)
+    let (pcm, hz, channels) = proj_lm_decode(path, begin, finish)?
+    let off = ProjAkOffsetSpec { step: hz * rate.den, divisor: rate.num, begin: begin, hz: hz, channels: channels }
+    let rate_f = rat_to_f64(rate)
+    let attack = if attack_ms == 0.0f64 { 0.0f64 } else { std.f64.exp(-1000.0f64 / (attack_ms * rate_f)) }
+    let release = if release_ms == 0.0f64 { 0.0f64 } else { std.f64.exp(-1000.0f64 / (release_ms * rate_f)) }
+    let levels: Vec<f64> = []
+    let state = 0.0f64
+    let left = proj_ak_offset(warm, off)
+    let pcm_len = pcm.len().to_i64()
+    let frame = warm
+    while frame < end {
+        let right = proj_ak_offset(frame + 1i64, off)
+        let l = if left < 0i64 { 0i64 } else { left }
+        let r = if right > pcm_len { pcm_len } else { right }
+        let power = 0.0f64
+        if r > l {
+            let sum = 0i64; let gi = l
+            while gi < r {
+                let s = proj_lm_samp(pcm.view_of(), gi.to_u64())
+                sum += s * s
+                gi += 1i64
+            }
+            let denom = (r - l) * 1073741824i64
+            power = sum.to_f64() / denom.to_f64()
+        }
+        state = power + (if power > state { attack } else { release }) * (state - power)
+        if frame >= start {
+            let y = sensitivity * std.f64.sqrt(state)
+            levels.push(if y < 1.0f64 { y } else { 1.0f64 })
+        }
+        left = right
+        frame += 1i64
+    }
+    levels
+}
+
+@derive(Copy)
+priv struct ProjAkRangeSpec { quiet: f64, loud: f64, is_int: bool }
+@derive(Copy)
+priv struct ProjAkBoundsSpec { low: f64, high: f64, span: f64, tol: f64 }
+
+priv fn proj_ak_value_for(level: f64, range: ProjAkRangeSpec, low: f64, high: f64) -> ProjAkVal {
+    if level == 1.0f64 { return ProjAkVal { value: range.loud, is_int: range.is_int } }
+    let expr = range.quiet + (range.loud - range.quiet) * level
+    if !(expr > low) { return ProjAkVal { value: low, is_int: range.is_int } }
+    if !(expr < high) { return ProjAkVal { value: high, is_int: range.is_int } }
+    ProjAkVal { value: expr, is_int: false }
+}
+priv fn proj_ak_key_val(values: [ProjAkVal], i: u64, bounds: ProjAkBoundsSpec) -> ProjAkVal {
+    let v = values[i].value
+    if bounds.low < v && v < bounds.high {
+        let short = proj_ak_fmt8g(v)
+        let cap = if bounds.tol < 1.0e-7f64 { bounds.tol } else { 1.0e-7f64 }
+        if bounds.low <= short && short <= bounds.high && (std.f64.abs(short - v) / bounds.span) <= cap {
+            return ProjAkVal { value: short, is_int: false }
+        }
+    }
+    values[i]
+}
+priv fn proj_ak_span_less(x: ProjAkSpan, y: ProjAkSpan) -> bool {
+    if x.key != y.key { return x.key < y.key }
+    if x.depth != y.depth { return x.depth < y.depth }
+    if x.a != y.a { return x.a < y.a }
+    if x.split != y.split { return x.split < y.split }
+    x.b < y.b
+}
+priv fn proj_ak_heap_push(mut h: Vec<ProjAkSpan>, s: ProjAkSpan) {
+    h.push(s)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if proj_ak_span_less(h[i], h[p]) {
+            let tmp = h[p]
+            h[p] = h[i]
+            h[i] = tmp
+            i = p
+        } else { break }
+    }
+}
+priv fn proj_ak_heap_pop(mut h: Vec<ProjAkSpan>) -> ProjAkSpan {
+    let top = h[0]
+    let n = h.len()
+    let last = h[n - 1u64]
+    h.truncate(n - 1u64)
+    if n > 1u64 {
+        h[0] = last
+        let i = 0u64; let m = n - 1u64
+        while true {
+            let l = i * 2u64 + 1u64
+            if l >= m { break }
+            let r = l + 1u64
+            let c = if r < m && proj_ak_span_less(h[r], h[l]) { r } else { l }
+            if proj_ak_span_less(h[c], h[i]) {
+                let tmp = h[i]
+                h[i] = h[c]
+                h[c] = tmp
+                i = c
+            } else { break }
+        }
+    }
+    top
+}
+priv fn proj_ak_push_span(
+    values: [ProjAkVal], kept: [ProjAkVal], mut heap: Vec<ProjAkSpan>, a: i64, b: i64, depth: i64, span: f64,
+    max_depth: i64
+) {
+    let base = kept[a.to_u64()].value
+    let delta = kept[b.to_u64()].value - base
+    let worst = 0.0f64; let split = a; let i = a + 1i64
+    while i < b {
+        let interp = base + ((i - a).to_f64() / (b - a).to_f64()) * delta
+        let error = std.f64.abs(values[i.to_u64()].value - interp)
+        if error > worst { worst = error; split = i }
+        i += 1i64
+    }
+    if worst != 0.0f64 {
+        if depth >= max_depth { split = (a + b) / 2i64 }
+        proj_ak_heap_push(mut heap, ProjAkSpan { key: -worst / span, depth: depth, a: a, split: split, b: b })
+    }
+}
+priv fn proj_ak_curve(levels: [f64], at: i64, range: ProjAkRangeSpec, tolerance: f64, limit: i64)
+    -> (Vec<ProjAkKey>, f64) {
+    let low = range.quiet; let high = range.loud
+    if range.quiet > range.loud { low = range.loud; high = range.quiet }
+    let span = high - low
+    let bounds = ProjAkBoundsSpec { low: low, high: high, span: span, tol: tolerance }
+    let values: Vec<ProjAkVal> = []
+    for i in 0..levels.len() {
+        values.push(proj_ak_value_for(levels[i], range, low, high))
+    }
+    let firstv = values[0].value; let same = true; let si = 0u64
+    while si < values.len() {
+        if values[si].value != firstv { same = false; break }
+        si += 1u64
+    }
+    if same {
+        let keys: Vec<ProjAkKey> = []
+        keys.push(ProjAkKey { at: at, value: values[0] })
+        return (keys, 0.0f64)
+    }
+    let n = values.len()
+    let last = n.to_i64() - 1i64
+    let kept: Vec<ProjAkVal> = []; let present: Vec<bool> = []
+    for _ in 0..n {
+        kept.push(ProjAkVal { value: 0.0f64, is_int: false })
+        present.push(false)
+    }
+    kept[0] = proj_ak_key_val(values.view_of(), 0u64, bounds)
+    present[0] = true
+    kept[last.to_u64()] = proj_ak_key_val(values.view_of(), last.to_u64(), bounds)
+    present[last.to_u64()] = true
+    let kept_count = 2i64
+    let heap: Vec<ProjAkSpan> = []
+    let max_depth = 2i64 * (64u64 - n.leading_zeros()).to_i64()
+    proj_ak_push_span(values.view_of(), kept.view_of(), mut heap, 0i64, last, 0i64, span, max_depth)
+    let limit_u = limit.to_u64()
+    while heap.len() > 0u64 && -heap[0u64].key > tolerance && kept_count.to_u64() < limit_u {
+        let sp = proj_ak_heap_pop(mut heap)
+        let kval = proj_ak_key_val(values.view_of(), sp.split.to_u64(), bounds)
+        let sidx = sp.split.to_u64()
+        if !present[sidx] { present[sidx] = true; kept_count += 1i64 }
+        kept[sidx] = kval
+        proj_ak_push_span(values.view_of(), kept.view_of(), mut heap, sp.a, sp.split, sp.depth + 1i64, span, max_depth)
+        proj_ak_push_span(values.view_of(), kept.view_of(), mut heap, sp.split, sp.b, sp.depth + 1i64, span, max_depth)
+    }
+    let worst_round = 0.0f64; let ki = 0u64
+    while ki < n {
+        if present[ki] {
+            let d = std.f64.abs(kept[ki].value - values[ki].value)
+            if d > worst_round { worst_round = d }
+        }
+        ki += 1u64
+    }
+    let rounding = worst_round / span
+    let tail = if heap.len() > 0u64 { -heap[0u64].key } else { 0.0f64 }
+    let max_error = if tail > rounding { tail } else { rounding }
+    let keys: Vec<ProjAkKey> = []
+    for i in 0..n {
+        if present[i] { keys.push(ProjAkKey { at: at + i.to_i64(), value: kept[i] }) }
+    }
+    (keys, max_error)
+}
+
+priv fn proj_dispatch_audio_keys(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let pos: Vec<str> = []
+    let rate_s = "60"; let start_s = "0"; let end_s: Option<str> = .None
+    let at = 0i64; let limit = 512i64
+    let quiet = 0.0f64; let loud = 1.0f64; let range_is_int = true
+    let tag_range = false
+    let attack_ms = 12.0f64; let attack_is_int = true
+    let release_ms = 80.0f64; let release_is_int = true
+    let sensitivity = 3.0f64; let tol = 0.02f64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64; continue
+        } else if a == "--tag-range" {
+            tag_range = true
+        } else if a == "--rate" || a.starts_with("--rate=") {
+            rate_s = proj_take_flag_val(args, mut i, "--rate")?
+        } else if a == "--from" || a.starts_with("--from=") {
+            start_s = proj_take_flag_val(args, mut i, "--from")?
+        } else if a == "--to" || a.starts_with("--to=") {
+            end_s = .Some(proj_take_flag_val(args, mut i, "--to")?)
+        } else if a == "--at" || a.starts_with("--at=") {
+            let v = proj_take_flag_val(args, mut i, "--at")?
+            at = proj_parse_i64_arg(v, "--at")?
+        } else if a == "--range" {
+            if i + 2u64 >= args.len() { fail proj_delegate("missing --range values") }
+            quiet = proj_ak_parse_f64_arg(args[i + 1u64].clone(), "--range")?
+            loud = proj_ak_parse_f64_arg(args[i + 2u64].clone(), "--range")?
+            range_is_int = false
+            i += 2u64
+        } else if a.starts_with("--range=") {
+            fail proj_delegate("--range=")
+        } else if a == "--attack-ms" || a.starts_with("--attack-ms=") {
+            let v = proj_take_flag_val(args, mut i, "--attack-ms")?
+            attack_ms = proj_ak_parse_f64_arg(v, "--attack-ms")?
+            attack_is_int = false
+        } else if a == "--release-ms" || a.starts_with("--release-ms=") {
+            let v = proj_take_flag_val(args, mut i, "--release-ms")?
+            release_ms = proj_ak_parse_f64_arg(v, "--release-ms")?
+            release_is_int = false
+        } else if a == "--sensitivity" || a.starts_with("--sensitivity=") {
+            let v = proj_take_flag_val(args, mut i, "--sensitivity")?
+            sensitivity = proj_ak_parse_f64_arg(v, "--sensitivity")?
+        } else if a == "--error" || a.starts_with("--error=") {
+            let v = proj_take_flag_val(args, mut i, "--error")?
+            tol = proj_ak_parse_f64_arg(v, "--error")?
+        } else if a == "--limit" || a.starts_with("--limit=") {
+            let v = proj_take_flag_val(args, mut i, "--limit")?
+            limit = proj_parse_i64_arg(v, "--limit")?
+        } else if a.starts_with("-") {
+            fail proj_delegate("flag $a")
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1u64
+    }
+    if pos.len() != 1u64 { fail proj_delegate("audio-keys input") }
+    let rate = proj_rate_of(proj_ak_clock(rate_s))?
+    let resolved = std.sys.Fs.resolve(pos[0]) ?? std.path.normalize(pos[0])
+    let src = proj_probe_file_media(resolved, resolved)?
+    let src_path = src.path.clone()
+    let has_audio = src.audio
+    proj_require(has_audio, "input", "choose a source with audio")?
+    let total = proj_full_frames(src, rate)?
+    let start = proj_frame_at(start_s, proj_ak_clock(rate_s))?
+    let end = total
+    if end_s is .Some(es) { end = proj_frame_at(es, proj_ak_clock(rate_s))? }
+    proj_require(start >= 0i64 && start < end && end <= total, "range",
+                 "expected a nonempty range within [0,${total})")?
+    let max_len = proj_lm_rmul(rate, rat_from_i64(300))? 
+    proj_require(rat_le(rat_from_i64(end - start), max_len), "range",
+                 "use --from and --to to analyze at most 300 seconds at a time")?
+    let at_lo = -PROJ_AK_FRAME
+    let at_hi = PROJ_AK_FRAME - (end - start - 1i64)
+    proj_require(at >= at_lo && at <= at_hi, "at", "expected an integer in ${at_lo}..${at_hi}")?
+    proj_require(limit >= 2i64 && limit <= 4096i64, "limit", "expected an integer in 2..4096")?
+    proj_require(quiet >= -1000000.0f64 && quiet <= 1000000.0f64, "range", "expected a finite number in -1000000..1000000")?
+    proj_require(loud >= -1000000.0f64 && loud <= 1000000.0f64, "range", "expected a finite number in -1000000..1000000")?
+    proj_require(attack_ms >= 0.0f64 && attack_ms <= 1000.0f64, "attack_ms", "expected a finite number in 0..1000")?
+    proj_require(release_ms >= 0.0f64 && release_ms <= 1000.0f64, "release_ms", "expected a finite number in 0..1000")?
+    proj_require(sensitivity >= 0.0f64 && sensitivity <= 32.0f64, "sensitivity", "expected a finite number in 0..32")?
+    proj_require(tol >= 0.0f64 && tol <= 1.0f64, "error", "expected a finite number in 0..1")?
+    let max_val = attack_ms; let max_is_int = attack_is_int
+    if release_ms > attack_ms { max_val = release_ms; max_is_int = release_is_int }
+    let warm_gap = 0i64
+    if max_is_int {
+        let m_i = max_val.to_i64()
+        let scaled = proj_lm_rmul(rat_from_i64(40i64 * m_i), rate)?
+        warm_gap = rat_ceil(proj_lm_rdiv(scaled, rat_from_i64(1000))?)
+    } else {
+        warm_gap = std.f64.ceil(((40.0f64 * max_val) * rat_to_f64(rate)) / 1000.0f64).to_i64()
+    }
+    let warm = if start - warm_gap > 0i64 { start - warm_gap } else { 0i64 }
+    let env = ProjAkEnvSpec {
+        start: start, end: end, warm: warm,
+        attack_ms: attack_ms, release_ms: release_ms, sensitivity: sensitivity,
+    }
+    let levels = proj_ak_envelope(src_path, rate, env)?
+    let range = ProjAkRangeSpec { quiet: quiet, loud: loud, is_int: range_is_int }
+    let (keys, max_error) = proj_ak_curve(levels.view_of(), at, range, tol, limit)
+    let out: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out, "input", PJson.Str(src_path.clone()))
+    pjson_obj_push(mut out, "rate", PJson.Str(rat_to_str(rate)))
+    pjson_obj_push(mut out, "start", PJson.Int(start))
+    pjson_obj_push(mut out, "end", PJson.Int(end))
+    let keys_json: Vec<PJson> = []
+    for k in 0..keys.len() {
+        let ke: Vec<PJsonEntry> = []
+        pjson_obj_push(mut ke, "at", PJson.Int(keys[k].at))
+        pjson_obj_push(mut ke, "value", proj_ak_val_json(keys[k].value))
+        if tag_range && k == 0u64 {
+            let re: Vec<PJsonEntry> = []
+            let qv: PJson = if range_is_int { PJson.Int(quiet.to_i64()) } else { PJson.Float(quiet) }
+            let lv: PJson = if range_is_int { PJson.Int(loud.to_i64()) } else { PJson.Float(loud) }
+            pjson_obj_push(mut re, "quiet", move qv)
+            pjson_obj_push(mut re, "loud", move lv)
+            pjson_obj_push(mut ke, "audio_range", PJson.Obj(move re))
+        }
+        keys_json.push(PJson.Obj(move ke))
+    }
+    pjson_obj_push(mut out, "keys", PJson.Arr(move keys_json))
+    pjson_obj_push(mut out, "max_error", PJson.Float(max_error))
+    pjson_obj_push(mut out, "capped", PJson.Bool(max_error > tol))
+    proj_json_encode(proj_wrap_ok(out))?
+}

@@ -1,0 +1,512 @@
+/// Sparse `8^3`-brick, deterministic 3D SDF isosurface mesher (v2).
+///
+/// Replaces the dense `161^3` cap and postfix stack of `sdf3d.blood` (kept
+/// untouched for backward compatibility) with a monomorphized `SdfField` trait,
+/// two-stage Lipschitz brick culling (up to `1024^3`), flat per-brick edge
+/// deduplication, and deterministic `sdf_plan_bricks` / `sdf_mesh_brick_range` /
+/// `sdf_merge_bricks` stages suitable for parallel execution.
+///
+/// Note: `SdfGrid` is used instead of `SdfGridSpec` because `src/gpu/sdf3d.blood`
+/// already declares `priv struct SdfGridSpec` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const SDF_V2_MAX_DIM: u32 = 1024u32
+
+/// Monomorphized 3D signed distance field (negative inside, positive outside).
+/// Zero stored closures; implement on a `copy struct` or borrowed config struct.
+pub trait SdfField {
+    fn dist(f: Self, p: V3) -> f32
+}
+
+/// Uniform Cartesian sampling domain and budgets for `sdf_mesh_field` and
+/// `sdf_plan_bricks`. Supports up to `1024^3` cells via sparse `8^3` bricks.
+/// Set `lipschitz: 0.0` to disable culling (dense evaluation of every brick).
+@derive(Copy)
+pub struct SdfGrid {
+    pub min: V3
+    pub max: V3
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+    pub iso: f32 = 0.0
+    pub lipschitz: f32 = 1.5
+    pub max_active_bricks: u32 = 262_144u32
+    pub max_tris: u32 = 16_777_216u32
+    pub mesher: SdfMesher = SdfMesher.MarchingCubes
+}
+
+/// Culling and output counts returned alongside the extracted `Mesh3D`.
+@derive(Copy, Eq)
+pub struct SdfMeshStats {
+    pub total_bricks: u64
+    pub active_bricks: u64
+    pub verts: u64
+    pub tris: u64
+}
+
+/// Extracted mesh and sparse-brick statistics from `sdf_mesh_field` / `sdf_merge_bricks`.
+pub struct SdfMeshResult {
+    pub mesh: Mesh3D
+    pub stats: SdfMeshStats
+}
+
+/// Integer coordinates of one `8^3`-cell brick inside an `SdfGrid`.
+@derive(Copy, Eq)
+pub struct SdfBrick {
+    pub bx: u32
+    pub by: u32
+    pub bz: u32
+}
+
+/// Validated grid metrics and the ordered list of active `8^3` bricks.
+pub struct SdfBrickPlan {
+    pub grid: SdfGrid
+    pub step: V3
+    pub inv_span: V3
+    pub total_bricks: u64
+    pub bricks: Vec<SdfBrick>
+}
+
+priv fn sdf_v2_validate(grid: SdfGrid) -> (V3, V3) fails { Error } {
+    if !sdf_finite_v3(grid.min) || !sdf_finite_v3(grid.max) || !std.f32.is_finite(grid.iso) {
+        fail err(ErrorKind.Verify, "sdf_v2: grid bounds and iso must be finite")
+    }
+    if !sdf_nonneg(grid.lipschitz) {
+        fail err(ErrorKind.Verify, "sdf_v2: lipschitz must be finite and >= 0")
+    }
+    if grid.min.x >= grid.max.x || grid.min.y >= grid.max.y || grid.min.z >= grid.max.z {
+        fail err(ErrorKind.Verify, "sdf_v2: grid min must be strictly less than max")
+    }
+    let span = grid.max.sub(grid.min)
+    if !sdf_pos(span.x) || !sdf_pos(span.y) || !sdf_pos(span.z) {
+        fail err(ErrorKind.Verify, "sdf_v2: grid span must be finite and positive")
+    }
+    if grid.nx == 0u32 || grid.ny == 0u32 || grid.nz == 0u32 {
+        fail err(ErrorKind.Verify, "sdf_v2: grid dimensions must be > 0")
+    }
+    if grid.nx > SDF_V2_MAX_DIM || grid.ny > SDF_V2_MAX_DIM || grid.nz > SDF_V2_MAX_DIM {
+        fail err(ErrorKind.Verify, "sdf_v2: grid dimension exceeds 1024")
+    }
+    let step = v3(span.x / grid.nx.to_f32(), span.y / grid.ny.to_f32(), span.z / grid.nz.to_f32())
+    let inv_span = v3(1.0 / span.x, 1.0 / span.y, 1.0 / span.z)
+    (step, inv_span)
+}
+
+/// Validates `grid` and collects every `8^3` brick that may cross `grid.iso` in
+/// canonical `(bz, by, bx)` order. When `grid.lipschitz > 0`, a brick is skipped
+/// if `|d_center - iso| > lipschitz * half_diag`, and near-surface bricks are
+/// refined once against their 8 `4^3` sub-octant centers before being scheduled.
+pub fn sdf_plan_bricks<F: SdfField>(field: F, grid: SdfGrid) -> SdfBrickPlan fails { Error } {
+    let (step, inv_span) = sdf_v2_validate(grid)?
+    let nx = grid.nx.to_u64()
+    let ny = grid.ny.to_u64()
+    let nz = grid.nz.to_u64()
+    let nbx = (nx + SDF_BRICK - 1) / SDF_BRICK
+    let nby = (ny + SDF_BRICK - 1) / SDF_BRICK
+    let nbz = (nz + SDF_BRICK - 1) / SDF_BRICK
+    let total_bricks = nbx * nby * nbz
+    let max_active = grid.max_active_bricks.to_u64()
+    let lip = grid.lipschitz
+    let iso = grid.iso
+    let bricks: Vec<SdfBrick> = []
+
+    for bz in 0..nbz {
+        let z0 = bz * SDF_BRICK
+        let z1 = if z0 + SDF_BRICK <= nz { z0 + SDF_BRICK } else { nz }
+        let hz = 0.5 * (z1 - z0).to_f32() * step.z
+        let cz = grid.min.z + 0.5 * (z0 + z1).to_f32() * step.z
+        for by in 0..nby {
+            let y0 = by * SDF_BRICK
+            let y1 = if y0 + SDF_BRICK <= ny { y0 + SDF_BRICK } else { ny }
+            let hy = 0.5 * (y1 - y0).to_f32() * step.y
+            let cy = grid.min.y + 0.5 * (y0 + y1).to_f32() * step.y
+            for bx in 0..nbx {
+                if lip > 0.0 {
+                    let x0 = bx * SDF_BRICK
+                    let x1 = if x0 + SDF_BRICK <= nx { x0 + SDF_BRICK } else { nx }
+                    let hx = 0.5 * (x1 - x0).to_f32() * step.x
+                    let cx = grid.min.x + 0.5 * (x0 + x1).to_f32() * step.x
+                    let half_diag = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+                    let bound = lip * half_diag
+                    let dc = field.dist(v3(cx, cy, cz))
+                    if !std.f32.is_finite(dc) {
+                        fail err(ErrorKind.Verify, "sdf_v2: non-finite field sample")
+                    }
+                    let ad = std.f32.abs(dc - iso)
+                    if ad > bound { continue }
+                    // Second-stage 8-octant cull cuts the active shell in half for <= 8 evals vs 729.
+                    if ad > 0.25 * bound && (x1 - x0) >= 2 && (y1 - y0) >= 2 && (z1 - z0) >= 2 {
+                        let sub_bound = 0.5 * bound
+                        let qx = 0.5 * hx; let qy = 0.5 * hy; let qz = 0.5 * hz
+                        let keep = for o in 0..8 {
+                            let sx = if (o & 1) == 0 { -qx } else { qx }
+                            let sy = if (o & 2) == 0 { -qy } else { qy }
+                            let sz = if (o & 4) == 0 { -qz } else { qz }
+                            let ds = field.dist(v3(cx + sx, cy + sy, cz + sz))
+                            if !std.f32.is_finite(ds) { fail err(ErrorKind.Verify, "sdf_v2: non-finite field sample") }
+                            if std.f32.abs(ds - iso) <= sub_bound { break true }
+                        } else { false }
+                        if !keep { continue }
+                    }
+                }
+                if bricks.len() >= max_active {
+                    fail err(ErrorKind.Verify, "sdf_v2: active bricks exceed max_active_bricks")
+                }
+                bricks.push(SdfBrick { bx: bx.to_u32(), by: by.to_u32(), bz: bz.to_u32() })
+            }
+        }
+    }
+    SdfBrickPlan { grid, step, inv_span, total_bricks, bricks }
+}
+
+/// Meshes the half-open slice `plan.bricks[start..end]` into an independent
+/// `SdfBrickChunk`. Safe to invoke across disjoint ranges in parallel.
+pub fn sdf_mesh_brick_range<F: SdfField>(field: F, plan: SdfBrickPlan, start: u64, end: u64) -> SdfBrickChunk fails { Error } {
+    let n = plan.bricks.len()
+    if start > end || end > n {
+        fail err(ErrorKind.Verify, "sdf_v2: invalid brick range")
+    }
+    let out = SdfBrickChunk {}
+    for i in start..end {
+        let b = plan.bricks[i]
+        match plan.grid.mesher {
+            SdfMesher.MarchingCubes => sdf_extract_brick_mc(field, plan.grid, plan.step, plan.inv_span, b, mut out)?
+            SdfMesher.SurfaceNets => sdf_extract_brick_sn(field, plan.grid, plan.step, plan.inv_span, b, mut out)?
+        }
+    }
+    out
+}
+
+/// Deterministically merges ordered `SdfBrickChunk`s into a single indexed
+/// `Mesh3D`, welding only brick-boundary vertices by canonical edge/cell key.
+/// Output is bit-identical regardless of how `plan.bricks` was partitioned into
+/// contiguous chunks, as long as `chunks` are passed in plan order.
+pub fn sdf_merge_bricks(plan: SdfBrickPlan, chunks: [SdfBrickChunk]) -> SdfMeshResult fails { Error } {
+    let max_tris = plan.grid.max_tris.to_u64()
+    let total_idx: u64 = 0
+    let total_v_est: u64 = 0
+    for c in chunks {
+        let ni = c.indices.len()
+        if ni % 3 != 0 { fail err(ErrorKind.Verify, "sdf_v2: chunk index count not a multiple of 3") }
+        if total_idx / 3 + ni / 3 > max_tris {
+            fail err(ErrorKind.Verify, "sdf_v2: mesh exceeds max_tris")
+        }
+        total_idx += ni
+        total_v_est += c.positions.len()
+    }
+    let mesh = Mesh3D {
+        positions: Vec.with_capacity<V3>(total_v_est),
+        normals: Vec.with_capacity<V3>(total_v_est),
+        uvs: Vec.with_capacity<UV3D>(total_v_est),
+        indices: Vec.with_capacity<u32>(total_idx),
+    }
+    let border: Map<u64, u32> = Map.new()
+    for c in chunks {
+        let nv = c.positions.len()
+        let remap = Vec.with_capacity<u32>(nv)
+        for i in 0..nv {
+            let key = c.keys[i]
+            if key == SDF_NO_KEY {
+                let id = mesh.positions.len().to_u32()
+                mesh.positions.push(c.positions[i])
+                mesh.normals.push(c.normals[i])
+                mesh.uvs.push(c.uvs[i])
+                remap.push(id)
+            } else if border.get_cloned(key) is .Some(existing) {
+                remap.push(existing)
+            } else {
+                let id = mesh.positions.len().to_u32()
+                mesh.positions.push(c.positions[i])
+                mesh.normals.push(c.normals[i])
+                mesh.uvs.push(c.uvs[i])
+                border.insert(key, id)
+                remap.push(id)
+            }
+        }
+        for j in 0..c.indices.len() {
+            mesh.indices.push(remap[c.indices[j].to_u64()])
+        }
+    }
+    let stats = SdfMeshStats {
+        total_bricks: plan.total_bricks,
+        active_bricks: plan.bricks.len(),
+        verts: mesh.positions.len(),
+        tris: mesh.indices.len() / 3,
+    }
+    SdfMeshResult { mesh, stats }
+}
+
+/// Pure, single-threaded sparse-brick SDF mesher (zero extra effects).
+pub fn sdf_mesh_field<F: SdfField>(field: F, grid: SdfGrid) -> SdfMeshResult fails { Error } {
+    let plan = sdf_plan_bricks(field, grid)?
+    let chunk = sdf_mesh_brick_range(field, plan, 0, plan.bricks.len())?
+    let chunks: [SdfBrickChunk; 1] = [move chunk]
+    sdf_merge_bricks(plan, chunks)?
+}
+
+@derive(Copy)
+priv struct SdfBrickRange { start: u64, end: u64 }
+
+priv enum SdfChunkOut {
+    Ok { chunk: SdfBrickChunk }
+    Err { kind: ErrorKind, detail: str }
+}
+
+/// Parallel sparse-brick SDF mesher backed by `std.tasks.par_map`.
+/// Splits active bricks into `workers` (or `Tasks.width()` when `workers == 0`)
+/// contiguous ranges, meshes them concurrently, and merges in exact index order
+/// `0..chunks` so the output is bit-identical to `sdf_mesh_field`.
+pub fn sdf_mesh_field_par<F: SdfField + std.Copy>(
+    field: F, grid: SdfGrid, workers: u32
+) -> SdfMeshResult needs { std.tasks.Tasks } fails { Error } {
+    let plan = sdf_plan_bricks(field, grid)?
+    let n = plan.bricks.len()
+    let want = if workers == 0u32 { std.tasks.Tasks.width() } else { workers.to_u64() }
+    let k = if n == 0 { 1u64 } else if want < 1 { 1u64 } else if want > n { n } else { want }
+    if k <= 1 {
+        let chunk = sdf_mesh_brick_range(field, plan, 0, n)?
+        let chunks: [SdfBrickChunk; 1] = [move chunk]
+        return sdf_merge_bricks(plan, chunks)?
+    }
+    let ranges = Vec.with_capacity<SdfBrickRange>(k)
+    for i in 0..k {
+        let start = (n * i) / k
+        let end = (n * (i + 1)) / k
+        ranges.push(SdfBrickRange { start, end })
+    }
+    let outs = std.tasks.par_map(ranges.view_of(), |r| {
+        try {
+            let c = sdf_mesh_brick_range(field, plan, r.start, r.end)?
+            SdfChunkOut.Ok { chunk: move c }
+        } catch {
+            Error { kind, detail } => SdfChunkOut.Err { kind, detail }
+        }
+    })
+    let chunks = Vec.with_capacity<SdfBrickChunk>(outs.len())
+    for o in move outs {
+        match o {
+            .Ok { chunk } => chunks.push(move chunk)
+            .Err { kind, detail } => fail err(kind, detail)
+        }
+    }
+    sdf_merge_bricks(plan, chunks.view_of())?
+}
+
+/// Recomputes smooth vertex normals in place from a (possibly finer) `SdfField`
+/// using the 4-tap tetrahedron gradient stencil (exact to `O(eps^2)`).
+pub fn sdf_recompute_normals<F: SdfField>(mut m: Mesh3D, fine_field: F, eps: f32) {
+    let h = if std.f32.is_finite(eps) && eps > 1.0e-7 { eps } else { 1.0e-4 }
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let d0 = fine_field.dist(v3(p.x + h, p.y - h, p.z - h))
+        let d1 = fine_field.dist(v3(p.x - h, p.y - h, p.z + h))
+        let d2 = fine_field.dist(v3(p.x - h, p.y + h, p.z - h))
+        let d3 = fine_field.dist(v3(p.x + h, p.y + h, p.z + h))
+        let gx = d0 - d1 - d2 + d3
+        let gy = -d0 - d1 + d2 + d3
+        let gz = -d0 + d1 - d2 + d3
+        m.normals[i] = sdf_unit(v3(gx, gy, gz))
+    }
+}
+
+/// Perturbs every vertex normal in place by `strength * tilt(position)` and
+/// renormalizes (for example `|p| sdf_flake_lean(p.mul(scale), seed)`).
+pub fn sdf_perturb_normals(mut m: Mesh3D, strength: f32, tilt: V3 -> V3) {
+    if !std.f32.is_finite(strength) || strength == 0.0 { return () }
+    for i in 0..m.positions.len() {
+        let t = tilt(m.positions[i])
+        m.normals[i] = sdf_unit(m.normals[i].add(t.mul(strength)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SdfV2Sphere { r: f32 }
+impl SdfField for SdfV2Sphere {
+    fn dist(f: SdfV2Sphere, p: V3) -> f32 { sdf_sphere(p, f.r) }
+}
+
+@derive(Copy)
+priv struct SdfV2RoundBox { half: V3, r: f32 }
+impl SdfField for SdfV2RoundBox {
+    fn dist(f: SdfV2RoundBox, p: V3) -> f32 { sdf_round_box(p, f.half, f.r) }
+}
+
+@derive(Copy)
+priv struct SdfV2Torus { major: f32, minor: f32 }
+impl SdfField for SdfV2Torus {
+    fn dist(f: SdfV2Torus, p: V3) -> f32 { sdf_torus(p, f.major, f.minor) }
+}
+
+@derive(Copy)
+priv struct SdfV2GyroidBall { r: f32, freq: f32, thick: f32 }
+impl SdfField for SdfV2GyroidBall {
+    fn dist(f: SdfV2GyroidBall, p: V3) -> f32 {
+        let q = p.mul(f.freq)
+        let g = std.f32.sin(q.x) * std.f32.cos(q.y)
+            + std.f32.sin(q.y) * std.f32.cos(q.z)
+            + std.f32.sin(q.z) * std.f32.cos(q.x)
+        let gd = (std.f32.abs(g) - f.thick) / (f.freq * 1.5)
+        sdf_max(sdf_sphere(p, f.r), gd)
+    }
+}
+
+@derive(Copy)
+priv struct SdfV2BumpySphere { r: f32, amp: f32, freq: f32 }
+impl SdfField for SdfV2BumpySphere {
+    fn dist(f: SdfV2BumpySphere, p: V3) -> f32 {
+        sdf_sphere(p, f.r) + f.amp * std.f32.sin(p.x * f.freq) * std.f32.sin(p.y * f.freq)
+    }
+}
+
+priv fn sdf_v2_assert_bit_eq(a: Mesh3D, b: Mesh3D) {
+    assert a.positions.len() == b.positions.len()
+    assert a.normals.len() == b.normals.len()
+    assert a.uvs.len() == b.uvs.len()
+    assert a.indices.len() == b.indices.len()
+    for i in 0..a.positions.len() {
+        assert a.positions[i].x.to_bits() == b.positions[i].x.to_bits()
+        assert a.positions[i].y.to_bits() == b.positions[i].y.to_bits()
+        assert a.positions[i].z.to_bits() == b.positions[i].z.to_bits()
+        assert a.normals[i].x.to_bits() == b.normals[i].x.to_bits()
+        assert a.normals[i].y.to_bits() == b.normals[i].y.to_bits()
+        assert a.normals[i].z.to_bits() == b.normals[i].z.to_bits()
+    }
+    for i in 0..a.indices.len() { assert a.indices[i] == b.indices[i] }
+}
+
+priv fn sdf_v2_rejected<F: SdfField>(field: F, grid: SdfGrid) -> bool {
+    try { let _ = sdf_mesh_field(field, grid)?; false } catch { Error { kind, .. } => kind == ErrorKind.Verify }
+}
+
+test "bloodshot.sdf_grid: MC sphere, round-box, torus, and gyroid are watertight outward 2-manifolds" {
+    let g = SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 32u32, ny: 32u32, nz: 32u32 }
+    let sph = sdf_mesh_field(SdfV2Sphere { r: 1.0 }, g)?
+    let st_s = sdf_check_manifold(sph.mesh)
+    assert st_s.boundary == 0 && st_s.non_manifold == 0
+    assert std.f64.abs(st_s.signed_volume - 4.1887902f64) / 4.1887902f64 < 0.02
+    for i in 0..sph.mesh.positions.len() {
+        let p = sph.mesh.positions[i]
+        let n = sph.mesh.normals[i]
+        assert sdf_unit(p).dot(n) > 0.9
+    }
+
+    // Non-multiple-of-8 grid tests partial border bricks too.
+    let gb = SdfGrid { min: v3(-1.2, -1.2, -1.2), max: v3(1.2, 1.2, 1.2), nx: 29u32, ny: 27u32, nz: 31u32 }
+    let bx = sdf_mesh_field(SdfV2RoundBox { half: v3(0.7, 0.6, 0.5), r: 0.12 }, gb)?
+    let st_b = sdf_check_manifold(bx.mesh)
+    assert st_b.boundary == 0 && st_b.non_manifold == 0 && st_b.signed_volume > 0.5
+
+    let gt = SdfGrid { min: v3(-1.5, -0.8, -1.5), max: v3(1.5, 0.8, 1.5), nx: 36u32, ny: 24u32, nz: 36u32 }
+    let tor = sdf_mesh_field(SdfV2Torus { major: 0.85, minor: 0.3 }, gt)?
+    let st_t = sdf_check_manifold(tor.mesh)
+    assert st_t.boundary == 0 && st_t.non_manifold == 0 && st_t.signed_volume > 1.0
+
+    let gg = SdfGrid { min: v3(-1.2, -1.2, -1.2), max: v3(1.2, 1.2, 1.2), nx: 32u32, ny: 32u32, nz: 32u32, lipschitz: 2.0 }
+    let gyr = sdf_mesh_field(SdfV2GyroidBall { r: 0.9, freq: 5.0, thick: 0.35 }, gg)?
+    let st_g = sdf_check_manifold(gyr.mesh)
+    assert st_g.boundary == 0 && st_g.non_manifold == 0 && st_g.signed_volume > 0.0
+}
+
+test "bloodshot.sdf_grid: SurfaceNets sphere is watertight with outward normals" {
+    let g = SdfGrid {
+        min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5),
+        nx: 28u32, ny: 28u32, nz: 28u32,
+        mesher: SdfMesher.SurfaceNets,
+    }
+    let res = sdf_mesh_field(SdfV2Sphere { r: 1.0 }, g)?
+    let st = sdf_check_manifold(res.mesh)
+    assert st.boundary == 0 && st.non_manifold == 0
+    assert std.f64.abs(st.signed_volume - 4.1887902f64) / 4.1887902f64 < 0.03
+    for i in 0..res.mesh.positions.len() {
+        assert sdf_unit(res.mesh.positions[i]).dot(res.mesh.normals[i]) > 0.9
+    }
+}
+
+test "bloodshot.sdf_grid: sparse culling skips >80% of bricks and matches dense identically" {
+    let g64_s = SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 64u32, ny: 64u32, nz: 64u32, lipschitz: 1.5 }
+    let g64_d = SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 64u32, ny: 64u32, nz: 64u32, lipschitz: 0.0 }
+    let s64 = sdf_mesh_field(SdfV2Sphere { r: 0.9 }, g64_s)?
+    let d64 = sdf_mesh_field(SdfV2Sphere { r: 0.9 }, g64_d)?
+    assert s64.stats.verts == d64.stats.verts && s64.stats.tris == d64.stats.tris
+    assert s64.stats.active_bricks < d64.stats.total_bricks
+    sdf_v2_assert_bit_eq(s64.mesh, d64.mesh)
+
+    let g128 = SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 128u32, ny: 128u32, nz: 128u32, lipschitz: 1.5 }
+    let s128 = sdf_mesh_field(SdfV2Sphere { r: 0.9 }, g128)?
+    assert s128.stats.total_bricks == 4096
+    // Active bricks < 20% of total (> 80% skipped).
+    assert s128.stats.active_bricks * 5 < s128.stats.total_bricks
+    assert s128.stats.tris > 0
+}
+
+test "bloodshot.sdf_grid: 1-chunk vs 4-chunk brick-range split is bit-identical" {
+    let field = SdfV2Torus { major: 0.8, minor: 0.3 }
+    let g = SdfGrid { min: v3(-1.5, -0.8, -1.5), max: v3(1.5, 0.8, 1.5), nx: 32u32, ny: 24u32, nz: 32u32 }
+    let one = sdf_mesh_field(field, g)?
+    let plan = sdf_plan_bricks(field, g)?
+    let n = plan.bricks.len()
+    let q1 = n / 4
+    let q2 = n / 2
+    let q3 = (n * 3) / 4
+    let c0 = sdf_mesh_brick_range(field, plan, 0, q1)?
+    let c1 = sdf_mesh_brick_range(field, plan, q1, q2)?
+    let c2 = sdf_mesh_brick_range(field, plan, q2, q3)?
+    let c3 = sdf_mesh_brick_range(field, plan, q3, n)?
+    let parts: [SdfBrickChunk; 4] = [move c0, move c1, move c2, move c3]
+    let four = sdf_merge_bricks(plan, parts)?
+    assert one.stats == four.stats
+    sdf_v2_assert_bit_eq(one.mesh, four.mesh)
+}
+
+test "bloodshot.sdf_grid: sdf_mesh_field_par matches single-threaded bit-identically" {
+    let field = SdfV2Torus { major: 0.8, minor: 0.3 }
+    let g = SdfGrid { min: v3(-1.5, -0.8, -1.5), max: v3(1.5, 0.8, 1.5), nx: 32u32, ny: 24u32, nz: 32u32 }
+    let seq = sdf_mesh_field(field, g)?
+    let par = provide { std.tasks.PoolTasks } { sdf_mesh_field_par(field, g, 4u32)? }
+    assert seq.stats == par.stats
+    sdf_v2_assert_bit_eq(seq.mesh, par.mesh)
+}
+
+test "bloodshot.sdf_grid: recompute_normals on fine field, perturb_normals, and budget errors" {
+    let g = SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 24u32, ny: 24u32, nz: 24u32 }
+    let res = sdf_mesh_field(SdfV2Sphere { r: 1.0 }, g)?
+    let m = move res.mesh
+    sdf_recompute_normals(mut m, SdfV2Sphere { r: 1.0 }, 1.0e-3)
+    for i in 0..m.positions.len() {
+        assert sdf_unit(m.positions[i]).dot(m.normals[i]) > 0.9999
+    }
+    // Separate fine-detail field visibly tilts normals while staying unit length.
+    sdf_recompute_normals(mut m, SdfV2BumpySphere { r: 1.0, amp: 0.04, freq: 12.0 }, 1.0e-3)
+    let moved = false
+    for i in 0..m.positions.len() {
+        assert std.f32.abs(m.normals[i].length() - 1.0) < 1.0e-4
+        if sdf_unit(m.positions[i]).dot(m.normals[i]) < 0.99 { moved = true }
+    }
+    assert moved
+
+    sdf_perturb_normals(mut m, 0.15, |p| sdf_flake_lean(p.mul(4.0), 7u32))
+    for i in 0..m.positions.len() {
+        assert std.f32.abs(m.normals[i].length() - 1.0) < 1.0e-4
+    }
+
+    // Budget and validation errors.
+    let sph = SdfV2Sphere { r: 1.0 }
+    assert sdf_v2_rejected(
+        sph,
+        SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 16u32, ny: 16u32, nz: 16u32, max_tris: 10u32 }
+    )
+    assert sdf_v2_rejected(
+        sph,
+        SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 24u32, ny: 24u32, nz: 24u32, max_active_bricks: 1u32 }
+    )
+    assert sdf_v2_rejected(sph, SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 1025u32, ny: 8u32, nz: 8u32 })
+    assert sdf_v2_rejected(sph, SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 0u32, ny: 8u32, nz: 8u32 })
+    assert sdf_v2_rejected(
+        sph,
+        SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 8u32, ny: 8u32, nz: 8u32, lipschitz: -1.0 }
+    )
+}

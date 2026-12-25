@@ -1,0 +1,607 @@
+/// Explainer widgets that draw: `TokenStream` geometry, caret and `TokenStream.draw`, and
+/// `CodeDiff` stepped syntax-highlighted code transitions using `ui_tokens.Tok`.
+namespace bloodshot
+
+/// Box height of the stream (the head band and every raw row).
+@budget(max_heap_allocs: 0)
+pub fn TokenStream.height(ts: TokenStream) -> f32 {
+    ts.look.head_pt + ts.rows.to_f32() * ts.look.pitch()
+}
+
+/// The live scan beam at `t_ns`, if a pass is running (stream-local x).
+@budget(max_heap_allocs: 0)
+pub fn TokenStream.beam(ts: TokenStream, t_ns: u64) -> Option<Beam> {
+    match ts.scan {
+        Option.Some(s) => s.beam(t_ns)
+        Option.None => .None
+    }
+}
+
+/// Stream-local x extent and top of the bracket under span `span` on raw row `row`.
+@budget(max_heap_allocs: 0)
+pub fn TokenStream.span_row(ts: TokenStream, span: u8, row: u64) -> Option<(f32, f32, f32)> {
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let found = false
+    for i in 0..ts.tokens.len() {
+        let tok = ts.tokens[i]
+        if tok.span == span && tok.row == row {
+            found = true
+            x0 = std.num.min<f32>(x0, tok.raw_x)
+            x1 = std.num.max<f32>(x1, tok.raw_x + tok.raw_gw + tok.chip_pad * 2.0)
+        }
+    }
+    if found {
+        let y = ts.look.head_pt + row.to_f32() * ts.look.pitch() + ts.look.badge_h + ts.look.frame_h + 5.0
+        .Some((x0 + 4.0, x1 - 4.0, y))
+    } else {
+        .None
+    }
+}
+
+/// Stream-local bottom-centre of the bracket under `span` on its last raw row: where a callout
+/// about that span should anchor.
+@budget(max_heap_allocs: 0)
+pub fn TokenStream.span_anchor(ts: TokenStream, span: u8) -> Option<ui.canvas.Pt> {
+    let best: Option<ui.canvas.Pt> = .None
+    for r in 0..ts.rows {
+        if ts.span_row(span, r) is .Some(seg) {
+            best = .Some(ui.canvas.Pt.new((seg.0 + seg.1) * 0.5, seg.2 + 5.5))
+        }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn TokenStream.span_gone(ts: TokenStream, span: u8, row: u64, stage: Stage, sample: Sample) -> f32 {
+    let g: f32 = 0.0
+    for i in 0..ts.tokens.len() {
+        let tok = ts.tokens[i]
+        if tok.span == span && tok.row == row {
+            g = std.num.max<f32>(g, ui.clamp01(stage.at(tok.gone, sample)))
+        }
+    }
+    g
+}
+
+/// Snaps a layout offset to 1/256 pt. A token's text sits at `fx + (pad - slack)` with
+/// `fx = gx - pad`; with every offset on this grid those sums are exact in f32, so an axis that
+/// barely moves never reverses on rounding noise while the other axis travels.
+@budget(max_heap_allocs: 0)
+priv fn q8(x: f32) -> f32 {
+    std.f32.floor(x * 256.0 + 0.5) / 256.0
+}
+
+/// A one-shot hop: 0 at contact, a decisive launch, one rise to 1 and a soft landing back at 0
+/// by `dur_ns` (no second bounce, no oscillation).
+@budget(max_heap_allocs: 0)
+priv fn hop(t_ns: u64, at_ns: u64, dur_ns: u64) -> f32 {
+    if t_ns <= at_ns || t_ns - at_ns >= dur_ns { return 0.0 }
+    let u = ramp(t_ns, at_ns, dur_ns)
+    1.72 * std.f32.sin(3.1415927 * u) * (1.0 - u)
+}
+
+/// A critically damped spring from 0 to 1 launched at `at_ns`, settling in about `dur_s`.
+@budget(max_heap_allocs: 0)
+pub fn spring_step(t_ns: u64, at_ns: u64, dur_s: f32) -> f32 {
+    if t_ns <= at_ns { return 0.0 }
+    let x = 6.2831855 / dur_s * secs(t_ns - at_ns)
+    1.0 - (1.0 + x) * std.f32.exp(0.0 - x)
+}
+
+/// One token's geometry at an instant, stream-local points.
+@derive(Copy)
+pub struct TokenBounds {
+    /// Glyph-box left and width.
+    pub gx: f32
+    pub gw: f32
+    /// Chip padding on either side of the glyphs.
+    pub pad: f32
+    /// Chip frame top.
+    pub fy: f32
+    /// Raw text below its rest in the frame: rising in, dropping out, rolling up (negative).
+    pub raw_dy: f32
+    /// Clean text below its rest (rolling up into place).
+    pub clean_dy: f32
+    /// Top of the micro-label.
+    pub badge_y: f32
+}
+
+/// Geometry of token `i` at `t`: spoken prose -> open chips -> polished prose. Width leads a
+/// rewrite; padding opens with the chips and sheds with the frames; position closes gaps, then
+/// rows merge. A pure function of the clock, so it can be sampled at any instant.
+@budget(max_heap_allocs: 0)
+priv fn TokenStream.geom_at(ts: TokenStream, i: u64, tl: CompiledTimeline, t: u64, shed: f32, need_pad: bool) -> TokenBounds {
+    let tok = ts.tokens[i]
+    let look = ts.look
+    let enter = ui.clamp01(tl.at(tok.enter, t))
+    let gone = ui.clamp01(tl.at(tok.gone, t))
+    let op_x = tl.at(tok.open, t)
+    let tg = ui.clamp01(tl.at(tok.tag_pop, t))
+    let rw = ui.clamp01(tl.at(tok.rewrite, t))
+    let glx = tl.at(tok.glide, t)
+    let gly = tl.at(tok.settle, t)
+    let is_rewrite = tok.tag is TagKind.Rewrite && tok.clean is .Some(_)
+    let rw_w = if is_rewrite { smoother(ui.clamp01(rw * 2.2)) } else { 0.0 }
+    let gw = if is_rewrite { tok.raw_gw + (tok.clean_gw - tok.raw_gw) * rw_w } else { tok.raw_gw }
+    let pad = if need_pad {
+        let slack_raw = q8((tok.raw_bw - tok.raw_gw) * 0.5)
+        let slack_clean = q8((tok.clean_bw - tok.clean_gw) * 0.5)
+        let min_pad = std.num.max<f32>(slack_raw, slack_clean) + 0.5
+        q8(min_pad + ui.nonneg_f32(tok.chip_pad - min_pad) * ui.clamp01(op_x) * (1.0 - shed))
+    } else { 0.0 }
+    let chip_gx = tok.raw_x + tok.chip_pad
+    let open_gx = tok.prose_gx + (chip_gx - tok.prose_gx) * op_x
+    let gx = open_gx + (tok.fin_gx - open_gx) * glx
+    let open_y = tok.prose_y + (tok.raw_y - tok.prose_y) * op_x
+    let row_y = open_y + (tok.fin_y - open_y) * gly
+    let kick = match tok.frame_at {
+        Option.Some(tf) => q8(look.kick_pt * hop(t, tf, ms(320)))
+        Option.None => 0.0
+    }
+    let out_u = if is_rewrite { smoother(ui.clamp01((rw - 0.12) / 0.5)) } else { 0.0 }
+    let in_u = if is_rewrite { smoother(ui.clamp01((rw - 0.3) / 0.7)) } else { 1.0 }
+    TokenBounds {
+        gx
+        gw
+        pad
+        fy: row_y + look.badge_h - kick
+        raw_dy: q8(look.lift_pt * (1.0 - enter) + look.drop_pt * smoother(gone) - look.roll_pt * out_u)
+        clean_dy: q8(look.roll_pt * (1.0 - in_u))
+        badge_y: row_y + 1.0 - 3.0 * (1.0 - tg) - kick
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenStream.geom(ts: TokenStream, i: u64, tl: CompiledTimeline, t: u64) -> TokenBounds {
+    ts.geom_at(i, tl, t, ui.clamp01(tl.at(ts.shed, t)), true)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tok_moved(prev: TokenBounds, cur: TokenBounds) -> bool {
+    let dx = std.num.max<f32>((cur.gx - prev.gx).abs(), (cur.gw - prev.gw).abs())
+    let dr = (cur.fy + cur.raw_dy - prev.fy - prev.raw_dy).abs()
+    let dc = (cur.fy + cur.clean_dy - prev.fy - prev.clean_dy).abs()
+    let db = (cur.badge_y - prev.badge_y).abs()
+    std.num.max<f32>(std.num.max<f32>(dx, dr), std.num.max<f32>(dc, db)) > 0.002
+}
+
+/// Evaluates the 9 glide intervals outward from the center interval (k=4, weight 1.0),
+/// reusing `cur_g` at `cur_t` and skipping duplicate boundary instants; bit-identical to
+/// `loose_of_moves` over all 9 intervals because `1.0 - 0.2 * d` is strictly decreasing.
+@budget(max_heap_allocs: 0)
+priv fn ts_loose_in(ts: TokenStream, i: u64, tl: CompiledTimeline, times: [u64], cur_t: u64, cur_g: TokenBounds) -> f32 {
+    let rt = times[5]
+    let rg = if rt == cur_t { cur_g } else { ts.geom_at(i, tl, rt, 0.0, false) }
+    let lt = times[4]
+    let lg = if lt == rt { rg } else if lt == cur_t { cur_g } else { ts.geom_at(i, tl, lt, 0.0, false) }
+    if lt != rt && tok_moved(lg, rg) { return 1.0 }
+    for d in 1u64..5u64 {
+        let nlt = times[4 - d]
+        if nlt != lt {
+            let nlg = if nlt == cur_t { cur_g } else { ts.geom_at(i, tl, nlt, 0.0, false) }
+            let moved_l = tok_moved(nlg, lg)
+            lt = nlt; lg = nlg
+            if moved_l { return 1.0 - 0.2 * d.to_f32() }
+        }
+        let nrt = times[5 + d]
+        if nrt != rt {
+            let nrg = if nrt == cur_t { cur_g } else { ts.geom_at(i, tl, nrt, 0.0, false) }
+            let moved_r = tok_moved(rg, nrg)
+            rt = nrt; rg = nrg
+            if moved_r { return 1.0 - 0.2 * d.to_f32() }
+        }
+    }
+    0.0
+}
+
+/// The live voice caret over the spoken prose (stream-local): `x` of its centre line, `y` of its
+/// centre, its height and its opacity.
+@derive(Copy)
+pub struct Caret {
+    pub x: f32
+    pub y: f32
+    pub h: f32
+    pub alpha: f32
+}
+
+/// The voice caret leading the spoken prose at `t_ns`: it springs `gap_pt` ahead of each word the
+/// instant it is spoken, hops to the next row between words (dimming through the hop), and
+/// breathes while the voice pauses. `.None` before it first appears.
+@budget(max_heap_allocs: 0)
+pub fn TokenStream.caret(ts: TokenStream, t_ns: u64, gap_pt: f32) -> Option<Caret> {
+    let n = ts.tokens.len()
+    if n == 0 { return .None }
+    let first = ts.tokens[0]
+    let lead_ns = ms(160)
+    let on_ns = if first.appear_ns > lead_ns { first.appear_ns - lead_ns } else { 0 }
+    if t_ns < on_ns { return .None }
+    let x = first.prose_gx - gap_pt
+    let y = first.prose_y
+    let prev_target = x
+    let last_ns = on_ns
+    let dip: f32 = 1.0
+    for i in 0..n {
+        let tok = ts.tokens[i]
+        let start = tok.prose_gx - gap_pt
+        let target = tok.prose_gx + tok.raw_gw + gap_pt
+        // The caret leads: it launches a beat before the word rises in behind it.
+        let go_ns = if tok.appear_ns > ms(40) { tok.appear_ns - ms(40) } else { 0 }
+        let launched = t_ns >= go_ns
+        if i > 0 && tok.row != ts.tokens[i - 1].row {
+            // A new row: the caret leaves the end of the old one and reappears at the new start.
+            if launched {
+                x = x + (start - prev_target)
+                y = tok.prose_y
+            }
+            let away = if t_ns >= go_ns { t_ns - go_ns } else { go_ns - t_ns }
+            dip = std.num.min<f32>(dip, smoother(ui.clamp01(away.to_f32() / 70_000_000.0)))
+            x = x + (target - start) * spring_step(t_ns, go_ns, 0.16)
+        } else {
+            x = x + (target - prev_target) * spring_step(t_ns, go_ns, 0.16)
+        }
+        if launched { last_ns = go_ns }
+        prev_target = target
+    }
+    let idle = secs(t_ns - last_ns)
+    let breathe = if idle > 0.22 { 0.62 + 0.38 * std.f32.cos((idle - 0.22) * 9.0) } else { 1.0 }
+    let born = smoother(ui.clamp01(secs(t_ns - on_ns) / 0.12))
+    let half = ts.look.badge_h + ts.look.frame_h * 0.5
+    .Some(Caret { x, y: y + half, h: ts.look.line_h() * 0.84, alpha: born * dip * breathe })
+}
+
+/// Draws `ts` into `v` as an absolutely positioned stack `look.max_w` wide. Every word's text
+/// rides its own `loose` (exact sub-pixel travel, settling onto the pixel grid at rest) and, with
+/// `look.mask`, is clipped to its chip box while it rises in, drops out or rolls.
+pub fn TokenStream.draw(
+    ts: TokenStream,
+    sample: Sample,
+    mut stage: Stage,
+    inks: TokenInks,
+    mut v: ui.View<PreviewMsg>,
+) {
+    let look = ts.look
+    let t = sample.t_ns
+    let times = stage.glide_clock().times(t)
+    let height = ts.height()
+    let root = v.open_stack(ts.scope_name, ui.Box { w: ui.Sizing.Fixed { pt: look.max_w }, h: ui.Sizing.Fixed { pt: height } })
+    let shed = ui.clamp01(stage.at(ts.shed, sample))
+    let shed_fast = smoother(ui.clamp01(shed * 2.0))
+    let line_h = look.line_h()
+    let text_top = q8((look.frame_h - line_h) * 0.5)
+    let text_font = ui.Font.aligned(look.font_pt, look.face, ui.TextAlign.Center)
+    let badge_font = ui.Font.aligned(look.badge_pt, look.badge_face, ui.TextAlign.Center)
+    let sk = Sketch.new()
+
+    for i in 0..ts.tokens.len() {
+        let tok = ts.tokens[i]
+        let enter = ui.clamp01(stage.at(tok.enter, sample))
+        let gone = ui.clamp01(stage.at(tok.gone, sample))
+        if enter <= 0.004 || gone >= 0.996 { continue }
+        let op = ui.clamp01(stage.at(tok.open, sample))
+        let fr = ui.clamp01(stage.at(tok.frame, sample))
+        let tg = ui.clamp01(stage.at(tok.tag_pop, sample))
+        let skp = ui.clamp01(stage.at(tok.strike, sample))
+        let rw = ui.clamp01(stage.at(tok.rewrite, sample))
+        let g = ts.geom(i, stage.tl, t)
+        let loose = ts_loose_in(ts, i, stage.tl, times, t, g)
+        let is_rewrite = tok.tag is TagKind.Rewrite && tok.clean is .Some(_)
+        let tag_col = inks.for_tag(tok.tag)
+        let slack_raw = q8((tok.raw_bw - tok.raw_gw) * 0.5)
+        let slack_clean = q8((tok.clean_bw - tok.clean_gw) * 0.5)
+        let fw = g.gw + g.pad * 2.0
+        let fx = g.gx - g.pad
+
+        // Frame: a neutral hairline when the forward beam frames it, a flat semantic tint when the
+        // tag commits; its rim catches the beam and the landing, then cools. Frames clear early in
+        // the shed, while the padding is still wide, so chips never crowd.
+        // Dissolve rejected chip frames & badges in lockstep with the word dropping out of mask.
+        let gone_box = smoother(ui.clamp01(gone * 1.85))
+        let frame_a = fr * op * (1.0 - shed_fast) * (1.0 - gone_box)
+        let lit = match tok.frame_at { Option.Some(tf) => flash(t, tf, ms(420)), Option.None => 0.0 }
+        let landed = match tok.tag_at { Option.Some(tt) => flash(t, tt, ms(520)), Option.None => 0.0 }
+        let fill = mix_color(with_alpha(inks.frame, 0.018), with_alpha(tag_col, 0.07), tg)
+        let rim = mix_color(with_alpha(inks.frame, 0.12 + 0.5 * lit), with_alpha(tag_col, 0.42 + 0.45 * landed), tg)
+        let masked = (is_rewrite && rw > 0.0 && rw < 1.0) || (look.mask && (enter < 0.999 || gone > 0.0))
+
+        let wrap = v.open_col(tok.key, ui.Box {
+            w: ui.Sizing.Fixed { pt: ui.nonneg_f32(fx) + fw }
+            h: ui.Sizing.Fixed { pt: g.fy + look.frame_h }
+            gap: 0.0
+            pad: ui.Insets { left: ui.nonneg_f32(fx), top: g.fy, right: 0.0, bottom: 0.0 }
+        })
+        let frame_g_st = v.style(ui.Style {
+            radius: look.radius
+            corners: ui.CornerShape.Squircle
+            border_w: 1.0
+            bg: .Some(with_alpha(fill, fill.a * frame_a))
+            border: .Some(with_alpha(rim, rim.a * frame_a))
+        })
+        let frame_g = v.open_stack("frame", ui.Box {
+            style: frame_g_st
+            w: ui.Sizing.Fixed { pt: fw }
+            h: ui.Sizing.Fixed { pt: look.frame_h }
+        })
+        let mask_bits = if masked { last_node_bits(v) } else { 0 }
+        v.end(move frame_g)
+        v.end(move wrap)
+
+        // Ink: a fresh word arrives ice-white and cools, the forward beam flashes it, tags tint,
+        // struck words dim; prose brightens.
+        let fresh_k = 1.0 - ramp(t, tok.appear_ns, ms(520))
+        let base_ink = mix_color(mix_color(inks.text, inks.fresh, fresh_k), inks.fresh, 0.6 * lit)
+        let tagged_ink = if tok.tag is TagKind.Keep { base_ink } else { mix_color(base_ink, tag_col, tg * 0.85) }
+        let ink = if tok.tag.rejected() { tagged_ink } else { mix_color(tagged_ink, inks.prose, shed) }
+        let enter_k: f32 = if look.mask { 2.5 } else { 1.35 }
+        let enter_a = smoother(ui.clamp01(enter * enter_k))
+        let dim = 1.0 - 0.36 * skp
+
+        // Raw text (rolls up and out during a rewrite).
+        let out_u = if is_rewrite { smoother(ui.clamp01((rw - 0.12) / 0.5)) } else { 0.0 }
+        let raw_a = enter_a * dim * (1.0 - gone) * (1.0 - out_u)
+        if raw_a > 0.004 {
+            let tg_raw = place(mut v, tok.raw_key, fx + g.pad - slack_raw, ui.nonneg_f32(g.fy + text_top + g.raw_dy), tok.raw_bw, line_h)
+            let txt_st = v.style(ui.Style { font: text_font, color: .Some(with_alpha(ink, raw_a)) })
+            v.text_box("t", tok.raw, ui.Sizing.Fixed { pt: tok.raw_bw }, ui.Sizing.Fixed { pt: line_h }, txt_st)
+            stage.glide_last_at(v, loose)
+            stage.mask_last(v, mask_bits)
+            v.end(move tg_raw)
+        }
+
+        // Clean text (rolls up from below during a rewrite).
+        if is_rewrite && rw > 0.3 {
+            let in_u = smoother(ui.clamp01((rw - 0.3) / 0.7))
+            let clean_ink = mix_color(mix_color(inks.text, tag_col, 0.5 * (1.0 - shed)), inks.prose, shed)
+            let clean_a = enter_a * in_u
+            if clean_a > 0.004 {
+                let tg_clean = place(
+                    mut v, tok.clean_key, fx + g.pad - slack_clean, ui.nonneg_f32(g.fy + text_top + g.clean_dy),
+                    tok.clean_bw, line_h,
+                )
+                let clean_st = v.style(ui.Style { font: text_font, color: .Some(with_alpha(clean_ink, clean_a)) })
+                match tok.clean {
+                    Option.Some(c) => v.text_box("t", c, ui.Sizing.Fixed { pt: tok.clean_bw }, ui.Sizing.Fixed { pt: line_h }, clean_st)
+                    Option.None => v.text_box("t", tok.raw, ui.Sizing.Fixed { pt: tok.clean_bw }, ui.Sizing.Fixed { pt: line_h }, clean_st)
+                }
+                stage.glide_last_at(v, loose)
+                stage.mask_last(v, mask_bits)
+                v.end(move tg_clean)
+            }
+        }
+
+        // Micro-label above tagged tokens, settling down as the tag commits.
+        let badge_a = tg * (1.0 - gone_box) * (1.0 - shed_fast) * enter_a
+        if tok.badge.len > 0 && badge_a > 0.02 {
+            let bw = text_w(tok.badge, look.badge_pt, look.badge_face) + 4.0
+            let bx = ui.nonneg_f32(g.gx + g.gw * 0.5 - bw * 0.5)
+            let by = ui.nonneg_f32(g.badge_y)
+            v.col(tok.badge_key, ui.Box {
+                w: ui.Sizing.Fixed { pt: bx + bw }
+                h: ui.Sizing.Fixed { pt: by + look.badge_h }
+                gap: 0.0
+                pad: ui.Insets { left: bx, top: by, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                let txt_st_2 = v.style(ui.Style { font: badge_font, color: .Some(with_alpha(tag_col, 0.95 * badge_a)) })
+                v.text_box("b", tok.badge, ui.Sizing.Fixed { pt: bw }, ui.Sizing.Fixed { pt: look.badge_h - 4.0 }, txt_st_2)
+                stage.glide_last_at(v, loose)
+            }
+        }
+
+        // A crisp editor strike draws left to right across rejected words, inset to the glyphs.
+        if skp > 0.01 && gone < 0.99 {
+            let sy = g.fy + text_top + line_h * 0.56
+            let strike_a = 0.95 * (1.0 - smoother(ui.clamp01(gone * 2.0))) * enter_a
+            let st = ui.canvas.StrokeStyle { width: 1.5, ink: with_alpha(tag_col, strike_a), s0: 0.0, s1: skp }
+            sk.line(ui.canvas.Pt.new(g.gx - 2.0, sy), ui.canvas.Pt.new(g.gx + g.gw + 2.0, sy), st)
+        }
+    }
+
+    // Span brackets: tick, rule, tick beneath each raw line of a span, drawing on in sequence.
+    for bi in 0..ts.brackets.len() {
+        let b = ts.brackets[bi]
+        let p = ui.clamp01(stage.at(b.draw, sample))
+        if p <= 0.01 { continue }
+        let col = inks.for_tag(b.kind)
+        for r in 0..ts.rows {
+            if ts.span_row(b.span, r) is .Some(seg) {
+                let g = ts.span_gone(b.span, r, stage, sample)
+                let a = 0.8 * (1.0 - g) * (1.0 - shed)
+                if a > 0.01 {
+                    let x0 = seg.0
+                    let x1 = seg.1
+                    let y = seg.2
+                    let tick: f32 = 4.0
+                    let total = tick * 2.0 + (x1 - x0)
+                    let p0 = ui.clamp01(p * total / tick)
+                    let p1 = ui.clamp01((p * total - tick) / ui.nonneg_f32(x1 - x0))
+                    let p2 = ui.clamp01((p * total - tick - (x1 - x0)) / tick)
+                    let st = ui.canvas.StrokeStyle { width: 1.0, ink: with_alpha(col, a) }
+                    sk.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x0, y + tick), st.sliced(0.0, p0))
+                    if p1 > 0.0 { sk.line(ui.canvas.Pt.new(x0, y + tick), ui.canvas.Pt.new(x1, y + tick), st.sliced(0.0, p1)) }
+                    if p2 > 0.0 { sk.line(ui.canvas.Pt.new(x1, y + tick), ui.canvas.Pt.new(x1, y), st.sliced(0.0, p2)) }
+                }
+            }
+        }
+    }
+
+    if sk.n > 0 {
+        v.canvas("ink", ui.Size { w: look.max_w, h: height }, { mut c, _ => let _ = paint_sketch(sk, mut c) })
+    }
+    v.end(move root)
+}
+
+// =============================================================================
+// CodeDiff — Stepped Keyed Syntax-Highlighted Code Transitions
+// =============================================================================
+
+/// One syntax-colored span inside a `DiffLine`.
+pub struct DiffSpan {
+    pub text: str
+    pub tok: ui.tokens.Tok
+}
+
+/// Lifecycle of a stable line inside a `CodeDiff`.
+@derive(Copy, Eq, Show)
+pub enum DiffOp {
+    Keep
+    Add { at_step: u32 }
+    Remove { at_step: u32 }
+}
+
+/// Authored stable line specification in a `CodeDiff`.
+pub struct DiffLineSpec {
+    pub key: str
+    pub op: DiffOp
+    pub spans: Vec<DiffSpan>
+}
+
+pub fn DiffLineSpec.keep(key: str, move spans: Vec<DiffSpan>) -> DiffLineSpec {
+    DiffLineSpec { key: key.clone(), op: DiffOp.Keep, spans }
+}
+
+pub fn DiffLineSpec.add(key: str, at_step: u32, move spans: Vec<DiffSpan>) -> DiffLineSpec {
+    DiffLineSpec { key: key.clone(), op: DiffOp.Add { at_step }, spans }
+}
+
+pub fn DiffLineSpec.remove(key: str, at_step: u32, move spans: Vec<DiffSpan>) -> DiffLineSpec {
+    DiffLineSpec { key: key.clone(), op: DiffOp.Remove { at_step }, spans }
+}
+
+pub struct DiffLineEntry {
+    pub key: str
+    pub op: DiffOp
+    pub spans: Vec<DiffSpan>
+    pub height_frac: TrackId
+    pub alpha: TrackId
+    pub wash: TrackId
+}
+
+/// Stepped keyed code diff with room-opening `REFLOW` height animations and semantic washes.
+pub struct CodeDiff {
+    pub scope_name: str
+    pub lines: Vec<DiffLineEntry>
+    pub span_keys: Vec<str>
+}
+
+pub fn CodeDiff.build(mut tl: Timeline, scope_name: str, specs: [DiffLineSpec]) -> CodeDiff {
+    let lines: Vec<DiffLineEntry> = []
+    let span_keys: Vec<str> = []
+    for i in 0..specs.len {
+        let sp = specs[i]
+        let prefix = "$scope_name.${sp.key}"
+        let init_h: f32 = match sp.op {
+            DiffOp.Add { at_step: _ } => 0.0
+            DiffOp.Keep | DiffOp.Remove { at_step: _ } => 1.0
+        }
+        let init_a: f32 = init_h
+        let height_frac = tl.track("$prefix.h", init_h)
+        let alpha = tl.track("$prefix.a", init_a)
+        let wash = tl.track("$prefix.wash", 0.0)
+        let copied_spans: Vec<DiffSpan> = []
+        for si in 0..sp.spans.len() {
+            copied_spans.push(DiffSpan { text: sp.spans[si].text.clone(), tok: sp.spans[si].tok })
+        }
+        while span_keys.len() < sp.spans.len() { span_keys.push("s${span_keys.len()}") }
+        lines.push(DiffLineEntry { key: sp.key.clone(), op: sp.op, spans: copied_spans, height_frac, alpha, wash })
+    }
+    CodeDiff { scope_name: scope_name.clone(), lines, span_keys }
+}
+
+/// Advances `diff` to `step` at `at_ns`: removed lines wash `Danger` -> cool out -> collapse height;
+/// added lines open height (`REFLOW`) -> fade in with an `Ok` wash.
+pub fn CodeDiff.step_to(diff: CodeDiff, mut tl: Timeline, step: u32, at_ns: u64) -> Span {
+    let span = Span.impulse(at_ns)
+    for i in 0..diff.lines.len() {
+        let ln = diff.lines[i]
+        match ln.op {
+            DiffOp.Keep => ()
+            DiffOp.Remove { at_step } => {
+                if at_step == step {
+                    let s1 = tl.ease(ln.wash, at_ns, ms(160), 1.0, Ease.CubicOut)
+                    let s2 = tl.ease(ln.alpha, at_ns + ms(120), ms(180), 0.0, Ease.CubicOut)
+                    let s3 = tl.spring(ln.height_frac, at_ns + ms(260), 0.0, ui.motion.REFLOW.enter, ms(380))
+                    span = Span.join(span, Span.join(Span.join(s1, s2), s3))
+                }
+            }
+            DiffOp.Add { at_step } => {
+                if at_step == step {
+                    let s1 = tl.spring(ln.height_frac, at_ns, 1.0, ui.motion.REFLOW.enter, ms(320))
+                    let s2 = tl.ease(ln.alpha, at_ns + ms(140), ms(220), 1.0, Ease.CubicOut)
+                    let s3 = tl.ease(ln.wash, at_ns + ms(100), ms(200), 1.0, Ease.CubicOut)
+                    let _ = tl.ease(ln.wash, at_ns + ms(700), ms(350), 0.0, Ease.CubicInOut)
+                    span = Span.join(span, Span.join(Span.join(s1, s2), s3))
+                }
+            }
+        }
+    }
+    span
+}
+
+/// Returns the deterministic `ui.Id` for diff line `line_key` under `scope`.
+pub fn CodeDiff.line_id(diff: CodeDiff, scope: ui.Id, line_key: str) -> ui.Id {
+    scope.child(diff.scope_name).child(line_key)
+}
+
+/// Draws `diff` into `v` at `width_pt` with syntax-highlighted `ui_tokens.Tok` spans and animated height.
+/// While any line opens or collapses, every line below it travels, so all spans glide on one
+/// shared `loose` sampled from the height tracks (exact sub-pixel travel, crisp at rest).
+pub fn CodeDiff.draw(
+    diff: CodeDiff,
+    sample: Sample,
+    mut stage: Stage,
+    theme: ui.tokens.Theme,
+    width_pt: f32,
+    line_h_pt: f32,
+    font_pt: f32,
+    mut v: ui.View<PreviewMsg>,
+) {
+    let font = ui.Font.sized(font_pt, ui.FACE_MONO)
+    let danger = ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Danger).rgb, 1.0)
+    let ok = ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Ok).rgb, 1.0)
+    let loose: f32 = 0.0
+    for i in 0..diff.lines.len() {
+        loose = std.num.max<f32>(loose, stage.glide_clock().track_loose(stage.tl, diff.lines[i].height_frac, sample.t_ns, line_h_pt))
+    }
+    v.col(diff.scope_name, ui.Box { w: ui.Sizing.Fixed { pt: width_pt }, h: ui.Sizing.Hug, gap: 2.0 }) { mut v =>
+        for i in 0..diff.lines.len() {
+            let ln = diff.lines[i]
+            let hf = ui.clamp01(stage.at(ln.height_frac, sample))
+            let a = ui.clamp01(stage.at(ln.alpha, sample))
+            let w = ui.clamp01(stage.at(ln.wash, sample))
+            if hf <= 0.004 { continue }
+
+            let h_pt = line_h_pt * hf
+            let wash_col: Option<ui.Color> = if w > 0.01 {
+                match ln.op {
+                    DiffOp.Remove { at_step: _ } => .Some(ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Danger).rgb, 0.09 * w * hf))
+                    DiffOp.Add { at_step: _ } => .Some(ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Ok).rgb, 0.09 * w * hf))
+                    DiffOp.Keep => .None
+                }
+            } else {
+                .None
+            }
+            let row = v.open_row(ln.key, ui.Box {
+                style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0), radius: 4.0, bg: wash_col, clip_children: true })
+                w: ui.Sizing.Fixed { pt: width_pt }, h: ui.Sizing.Fixed { pt: h_pt }, gap: 0.0
+            })
+
+            if a > 0.02 && hf >= 0.85 {
+                for si in 0..ln.spans.len() {
+                    let sp = ln.spans[si]
+                    let tok_c = ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Code { tok: sp.tok }).rgb, 1.0)
+                    // A removed line warms toward Danger as it is struck, an added one toward Ok as it
+                    // lands, so the change reads in the ink itself and stays legible on its wash.
+                    let ink_c = match ln.op {
+                        DiffOp.Remove { at_step: _ } => with_alpha(mix_color(tok_c, danger, w), a)
+                        DiffOp.Add { at_step: _ } => with_alpha(mix_color(tok_c, ok, 0.6 * w), a)
+                        DiffOp.Keep => with_alpha(tok_c, a)
+                    }
+                    let txt_st_3 = v.style(ui.Style { font: font, color: .Some(ink_c) })
+                    v.text(diff.span_keys[si], sp.text, txt_st_3)
+                    stage.glide_last_at(v, loose)
+                }
+            }
+            v.end(move row)
+        }
+    }
+}

@@ -1,0 +1,337 @@
+/// Private request/reply child for the project frontend. One complete BGRA file, or one piece of
+/// video, per acknowledgement; the parent reads it before sending the next request.
+namespace bloodshot
+
+// "reload ", a 20-digit frame, and six space-prefixed pixel values (at most 7680).
+priv const PREVIEW_LINE_MAX: u64 = 57
+
+@derive(Copy)
+priv enum LineRead { Line, TooLong, Unterminated, Eof }
+
+priv struct LineReader {
+    chunk: std.bytes.Bytes
+    cursor: u64 = 0
+}
+
+priv fn line_reader_new() -> LineReader {
+    LineReader { chunk: std.bytes.Bytes.new() }
+}
+
+/// Reads the next `\n`-terminated line into `line`, draining overlong lines through `\n`.
+priv fn read_line(mut r: LineReader, mut line: std.bytes.Bytes, max_len: u64, io_err: str) -> LineRead
+    needs { std.sys.Stdio } fails { Error } {
+    line.clear()
+    let too_long = false
+    loop {
+        if r.cursor == r.chunk.len() {
+            r.chunk.clear()
+            r.cursor = 0
+            let count = try { std.sys.Stdio.read_in(mut r.chunk)? } catch {
+                std.sys.IoError { .. } => fail err(ErrorKind.Io, io_err)
+            }
+            if count == 0 {
+                if line.len() == 0 && !too_long { return .Eof }
+                return if too_long { .TooLong } else { .Unterminated }
+            }
+        }
+        let b = r.chunk.view_of()[r.cursor]
+        r.cursor += 1
+        if b == '\n' { break }
+        if too_long { continue }
+        if line.len() >= max_len { too_long = true; continue }
+        line.push_byte(b)
+    }
+    if too_long { .TooLong } else { .Line }
+}
+
+@derive(Copy)
+priv struct PreviewCrop {
+    x: u32 = 0u32
+    y: u32 = 0u32
+    w: u32
+    h: u32
+}
+
+priv fn preview_pixel(line: [u8], mut at: u64, low: u32, high: u32) -> u32 fails { Error } {
+    if at >= line.len || line[at] != ' ' { fail err(ErrorKind.Cli, "expected W H or W H X Y CROP_W CROP_H") }
+    at += 1
+    let n = try { std.bytes.parse_u64(line, 10, mut at)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "expected an unsigned preview pixel value")
+        std.Overflow {} => fail err(ErrorKind.Cli, "preview pixel value too large")
+    }
+    if n < low.to_u64() || n > high.to_u64() { fail err(ErrorKind.Cli, "preview pixel value $n outside $low..$high") }
+    n.to_u32()
+}
+
+priv fn preview_request(line: [u8], width: u32, height: u32) -> (bool, u64, u32, u32, PreviewCrop) fails { Error } {
+    let reload = line.len >= 7 && std.bytes.eq(line[0..7], b"reload ")
+    let at = if reload { 7u64 } else { 0u64 }
+    let frame = try { std.bytes.parse_u64(line, 10, mut at)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "expected [reload ]FRAME[ W H[ X Y CROP_W CROP_H]]")
+        std.Overflow {} => fail err(ErrorKind.Cli, "preview frame number too large")
+    }
+    let crop = PreviewCrop { w: width, h: height }
+    if at == line.len { return (reload, frame, width, height, crop) }
+    let w = preview_pixel(line, mut at, 1, width)?
+    let h = preview_pixel(line, mut at, 1, height)?
+    if at < line.len {
+        crop.x = preview_pixel(line, mut at, 0, width - 1)?
+        crop.y = preview_pixel(line, mut at, 0, height - 1)?
+        crop.w = preview_pixel(line, mut at, 1, width - crop.x)?
+        crop.h = preview_pixel(line, mut at, 1, height - crop.y)?
+        if w > crop.w || h > crop.h { fail err(ErrorKind.Cli, "preview output cannot exceed the crop") }
+        if at != line.len { fail err(ErrorKind.Cli, "unexpected data after preview crop") }
+    }
+    (reload, frame, w, h, crop)
+}
+
+/// "[reload ]piece FIRST COUNT CRF": a run of frames as one piece of video instead of a picture.
+@derive(Copy)
+priv struct PreviewPiece { reload: bool, first: u64, count: u64, crf: u8 }
+
+/// Ten seconds. A longer piece could miss the front end's reply deadline.
+priv const PREVIEW_PIECE_MAX: u64 = 600
+
+priv fn preview_piece_request(line: [u8]) -> Option<PreviewPiece> fails { Error } {
+    let reload = line.len >= 7 && std.bytes.eq(line[0..7], b"reload ")
+    let body = if reload { line[7..line.len] } else { line }
+    if body.len < 6 || !std.bytes.eq(body[0..6], b"piece ") { return .None }
+    let at = 6u64
+    let first = try { std.bytes.parse_u64(body, 10, mut at)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "expected [reload ]piece FIRST COUNT CRF")
+        std.Overflow {} => fail err(ErrorKind.Cli, "preview frame number too large")
+    }
+    let count = preview_pixel(body, mut at, 1, PREVIEW_PIECE_MAX.to_u32())?
+    let crf = preview_pixel(body, mut at, 0, 51)?
+    if at != body.len { fail err(ErrorKind.Cli, "unexpected data after a preview piece") }
+    .Some(PreviewPiece { reload, first, count: count.to_u64(), crf: crf.to_u8() })
+}
+
+/// The front end keeps the request pipe open for as long as it wants a piece. When it stops or dies
+/// the pipe closes, and the piece ends at the next frame.
+priv service PreviewFront {
+    fn gone(mut r: LineReader) -> bool
+}
+
+priv layer PreviewPipe(fd: i32): PreviewFront needs { std.os.Libc } {
+    fn gone(mut r: LineReader) -> bool {
+        // An early request stays in `chunk` for `read_line`.
+        let count = std.sys.read_fd_within(fd, "stdin", mut r.chunk, 0, false) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false
+            std.sys.IoError { .. } => 0
+        }
+        count == 0
+    }
+}
+
+/// The files behind the picture as they are now, or `.None` for one that is missing.
+priv fn preview_inputs(project: ProjectManifest) -> Vec<Option<std.sys.Stat>> needs { std.sys.Fs } {
+    let out: Vec<Option<std.sys.Stat>> = Vec.with_capacity(project.inputs.len())
+    for path in project.inputs {
+        out.push(try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None })
+    }
+    out
+}
+
+/// What a piece needs beyond a well-formed request.
+priv fn check_preview_piece(project: ProjectManifest, run: PreviewPiece) fails { Error } {
+    if std.os.target_os() != 1u8 { fail err(ErrorKind.Cli, "a preview piece needs macOS") }
+    if project.rate_num % project.rate_den != 0 {
+        fail err(ErrorKind.Cli, "a preview piece needs a whole number of frames per second, not ${project.rate_num}/${project.rate_den}")
+    }
+    if project.transparent { fail err(ErrorKind.Cli, "a preview piece is opaque") }
+    if run.count > project.end - run.first { fail err(ErrorKind.Cli, "preview piece ends after ${project.end}") }
+}
+
+/// Draws the piece into `path` with the open player: the frames and the encoder of a full render,
+/// 10-bit HEVC, starting on a keyframe so that pieces can be made and played in any order.
+priv fn write_preview_piece(
+    scene: Scene<ProjectPlayer>, spec: CanvasSpec, piece: PreviewPiece, path: str, mut reader: LineReader, mut children: ProjectComps,
+    mut sh: CaptureShell, mut eval: EvalHarness, mut lx: PostScratch,
+) needs { PreviewFront, std.sys.Fs, std.sys.Process, ui.WindowHost, Host, TextHost } fails { Error } {
+    let blur = BlurConfig { mode: ShutterMode.Fixed { samples: spec.shutter_samples }, kernel: ShutterKernel.Box, dither: false }
+    let enc = Encoder.open(path, spec, [], RenderOptions { format: .Mp4Hevc, backend: .AvFoundation, crf: piece.crf, piece: true })?
+    let prev: Option<FrameHash> = .None
+    let failed: Option<Error> = try {
+        for f in piece.first..piece.first + piece.count {
+            if PreviewFront.gone(mut reader) { fail err(ErrorKind.Cli, "stopped before the piece was finished") }
+            prepare_comps(mut children, f)?
+            let req = FrameRenderSpec { output: spec, frame: f, n_sub: spec.shutter_samples, blur, av_handle: enc.native_av_handle() }
+            let same = render_frame_gpu(scene, req, mut sh, mut eval, mut lx, mut prev)?
+            if same { enc.repeat_last()? } else { enc.commit_captured()? }
+        }
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        enc.abort()
+        fail e
+    }
+    enc.close()?
+}
+
+priv fn preview_manifest(path: str, outs: [str]) -> ProjectManifest needs { std.sys.Fs } fails { Error } {
+    let p = read_project_manifest(path)?
+    if p.codec != "png" || p.start != 0 {
+        fail err(ErrorKind.Cli, "preview requires a full timeline starting at 0 with codec png")
+    }
+    for out in outs {
+        if out == path { fail err(ErrorKind.Cli, "reserve '$out' for the preview") }
+        check_project_output(p, out)?
+    }
+    p
+}
+
+/// Compare the table opened by the shell, not the clip order. Each entry
+/// points into the original manifest so a reload never clones font paths.
+priv fn preview_font_slots(p: ProjectManifest) -> [u64; 256] {
+    let slots: [u64; 256] = [0; 256]
+    for i in 0..p.clips.len() {
+        if p.clips[i].generator is .Some(g) {
+            if g.face == "file" { slots[g.font_slot.to_u64()] = i+1 }
+        }
+    }
+    slots
+}
+
+priv fn preview_same_fonts(prev: ProjectManifest, next: ProjectManifest) -> bool {
+    let a = preview_font_slots(prev)
+    let b = preview_font_slots(next)
+    for slot in 0..256 {
+        if a[slot] == 0 && b[slot] == 0 { continue }
+        if a[slot] == 0 || b[slot] == 0 { return false }
+        let .Some(x) = prev.clips[a[slot]-1].generator else { return false }
+        let .Some(y) = next.clips[b[slot]-1].generator else { return false }
+        if x.font_file != y.font_file || x.font_postscript != y.font_postscript
+            || x.font_sha256 != y.font_sha256 { return false }
+    }
+    true
+}
+
+pub fn preview_project_manifest(path: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, Host, TextHost } fails { Error } {
+    provide { PreviewPipe(0i32) } { serve_preview(path)? }
+}
+
+priv fn serve_preview(path: str)
+    needs { PreviewFront, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, Host, TextHost } fails { Error } {
+    // A high-depth manifest composes signed linear plates, never a Metal BGRA surface.
+    let manifest = read_project_manifest(path)?
+    if manifest.high_depth { return preview_linear_manifest(path)? }
+    let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch {
+        std.NotFound {} => fail err(ErrorKind.Cli, "expected a preview manifest path")
+    }
+    let out = std.path.join(parent, "frame.bgra")
+    let video = std.path.join(parent, "piece.mp4")
+    let outs: [str; 2] = [out.clone(), video.clone()]
+    let project = preview_manifest(path, outs)?
+    let spec = project_spec(project)?
+    for i in 0..project.comps.len() { check_project_output(child_manifest(project.comps[i], i)?, video)? }
+    let session = new_project_session(project.files.len(), true)
+    defer close_project_session(move session)
+    let scene = load_project_session(mut session, project, spec, out, true)?
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if sh.host_handle() == 0 { fail err(ErrorKind.Host, "failed to open headless Metal preview") }
+    defer sh.close()
+
+    let eval = EvalHarness.new(scene)
+    let lx = PostScratch.new()
+    let pixels = std.bytes.Bytes.new()
+    let alpha_table = std.bytes.Bytes.new()
+    let reader = line_reader_new()
+    let line = std.bytes.Bytes.with_capacity(PREVIEW_LINE_MAX)
+    loop {
+        match read_line(mut reader, mut line, PREVIEW_LINE_MAX, "cannot read preview request")? {
+            .Eof => break
+            .Unterminated => fail err(ErrorKind.Cli, "unterminated preview request")
+            .TooLong => fail err(ErrorKind.Cli, "preview request too long")
+            .Line => ()
+        }
+        let piece = preview_piece_request(line.view_of())?
+        let (reload, frame, w, h, crop) = if piece is .Some(run) {
+            (run.reload, run.first, 0u32, 0u32, PreviewCrop { w: 0u32, h: 0u32 })
+        } else { preview_request(line.view_of(), project.width, project.height)? }
+        if reload {
+            let next = preview_manifest(path, outs)?
+            if next.high_depth != project.high_depth || next.transparent != project.transparent
+                || next.proof_rgb != project.proof_rgb {
+                fail err(ErrorKind.Cli, "restart preview after changing output depth, alpha or proof color")
+            }
+            if !preview_same_fonts(project,next) {
+                fail err(ErrorKind.Cli, "restart preview after changing font slots")
+            }
+            if next.luts != project.luts { fail err(ErrorKind.Cli, "restart preview after changing LUTs") }
+            if next.files != project.files || next.images != project.images || next.comps != project.comps
+                || next.width != project.width || next.height != project.height
+                || next.rate_num != project.rate_num || next.rate_den != project.rate_den {
+                fail err(ErrorKind.Cli, "restart preview after changing media, canvas or rate")
+            }
+            if next.surfaces != project.surfaces { upload_project_surfaces(next.surfaces)? }
+            project = move next
+            spec = project_spec(project)?
+            scene = project_scene(project, spec, mut session.slots, mut session.sources, mut session.exr_sources)?
+            schedule_comps(mut session.children, scene.rig)?
+            eval.stage.tl = scene.tl.clone()
+            eval.stage.output = spec
+        }
+        if frame >= project.end { fail err(ErrorKind.Cli, "preview frame $frame outside [0, ${project.end})") }
+        if piece is .Some(run) {
+            check_preview_piece(project, run)?
+            let before = preview_inputs(project)
+            write_preview_piece(scene, spec, run, video, mut reader, mut session.children, mut sh, mut eval, mut lx)?
+            if preview_inputs(project) != before { fail err(ErrorKind.Cli, "an input changed while the piece was drawn; ask again") }
+            acknowledge_preview(frame)?
+            continue
+        }
+        prepare_comps(mut session.children, frame)?
+        if spec.shutter_samples > 1u8 && spec.shutter_deg > 0u16 {
+            let blur = BlurConfig { mode: ShutterMode.Fixed { samples: spec.shutter_samples }, kernel: ShutterKernel.Box, dither: false }
+            let prev: Option<FrameHash> = .None
+            let req = FrameRenderSpec { output: spec, frame, n_sub: spec.shutter_samples, blur }
+            let _ = render_frame_gpu(scene, req, mut sh, mut eval, mut lx, mut prev)?
+        } else {
+            let t_ns = frame_to_ns(frame, spec.fps)
+            eval_scene_frame_host_into(scene, frame, t_ns, sh.window, mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb)
+            canvas_begin(0, false, 0.0, 0, spec.deep)?
+            if eval.stage.particle_queue.active() { eval.stage.particle_queue.prepare()? }
+            let cap = CanvasCaptureSpec { spec, t_ns }
+            capture_scene_gpu_canvas(scene, cap, mut sh, mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb, mut lx)?
+        }
+        // Keep the largest requested buffer, but publish only this frame's tight rows.
+        let bytes = w.to_u64() * h.to_u64() * 4
+        if bytes > pixels.len() { pixels = std.bytes.Bytes.zeroed(bytes) }
+        let dst = pixels.slice_mut(0, bytes)
+        if w == project.width && h == project.height {
+            canvas_read_into(spec, mut dst)?
+        } else {
+            if Host.canvas_read_preview(mut dst, project.width, project.height, w, h,
+                                              crop.x, crop.y, crop.w, crop.h) == 0 {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas preview readback failed"))
+            }
+        }
+        if project.transparent {
+            straight_bgra(spec.theme, mut alpha_table, mut dst)?
+        }
+        // Atomic replacement publishes a complete frame before the unbuffered pipe reply.
+        try { std.sys.Fs.write_atomic(out, dst)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write preview frame '$out'")
+        }
+        acknowledge_preview(frame)?
+    }
+}
+
+priv fn acknowledge_preview(frame: u64) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out("ok $frame\n")? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot acknowledge preview frame")
+    }
+}
+
+test "project preview: a piece request names its frames and quality, and refuses the rest" {
+    let run = preview_piece_request(b"piece 30 60 23")?
+    assert run is .Some(r) && !r.reload && r.first == 30 && r.count == 60 && r.crf == 23u8
+    assert preview_piece_request(b"reload piece 0 1 0")? is .Some(r) && r.reload && r.count == 1
+    assert preview_piece_request(b"30 640 360")?.is_none()
+    let bad: [[u8]; 6] = [b"piece ", b"piece 0", b"piece 0 0 17", b"piece 0 601 17", b"piece 0 1 52", b"piece 0 1 17 9"]
+    for i in 0..6u64 {
+        assert try { let _ = preview_piece_request(bad[i])?; false } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+    }
+}

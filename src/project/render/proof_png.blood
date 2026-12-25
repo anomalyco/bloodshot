@@ -1,0 +1,262 @@
+/// Deterministic ICC v4 matrix/TRC proof profile and lossless BGRA8 proof PNG writer.
+///
+/// The PNG writer stores its zlib stream with uncompressed deflate blocks (RFC 1950/1951,
+/// 65535-byte blocks, 0x78 0x01 header, big-endian Adler-32 trailer) for deterministic,
+/// lossless output with standard PNG chunk framing, IHDR fields, filter bytes and BGRA->RGBA order.
+namespace bloodshot
+
+priv const PROJ_PNG_MAX_IMAGE_PIXELS: u64 = 64 << 20
+priv const PROJ_PNG_MAX_IMAGE_SIDE: u64 = 16384
+priv const PROJ_PNG_ALPHA: f64 = 1.099296826809442
+priv const PROJ_PNG_BETA: f64 = 0.018053968510807
+priv const PROJ_PNG_TAG_COUNT: u64 = 10
+priv const PROJ_PNG_TAG_BASE: u64 = 132 + 12 * PROJ_PNG_TAG_COUNT
+priv const PROJ_PNG_ADLER_MOD: u64 = 65521
+
+/// zlib/PNG CRC-32 (polynomial 0xEDB88320, reflected), starting from zero.
+priv fn proj_png_crc32(data: [u8]) -> u32 { std.hash.crc32(data) }
+
+/// zlib Adler-32 checksum, starting from one.
+priv fn proj_png_adler32(data: [u8]) -> u32 {
+    let a: u64 = 1u64; let b: u64 = 0u64; let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let end = if i + 5552u64 < n { i + 5552u64 } else { n }
+        while i < end { a += data[i].to_u64(); b += a; i += 1u64 }
+        a = a % PROJ_PNG_ADLER_MOD; b = b % PROJ_PNG_ADLER_MOD
+    }
+    ((b << 16) | a).to_u32()
+}
+
+/// RFC 1950 zlib wrapping RFC 1951 uncompressed stored blocks (0x78 0x01 header).
+priv fn proj_png_zlib_store(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 64u64)
+    out.push_byte(0x78u8); out.push_byte(0x01u8)
+    let n = data.len(); let pos: u64 = 0u64
+    while pos < n {
+        let block = if n - pos > 65535u64 { 65535u64 } else { n - pos }
+        let final = pos + block >= n
+        out.push_byte(if final { 1u8 } else { 0u8 })
+        out.push_u16_le(block.to_u16()); out.push_u16_le((65535u64 - block).to_u16())
+        out.push_bytes(data[pos..pos + block])
+        pos += block
+    }
+    if n == 0 { out.push_byte(1u8); out.push_u16_le(0u16); out.push_u16_le(65535u16) }
+    out.push_u32_be(proj_png_adler32(data))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Append one PNG chunk: big-endian length, 4-byte kind, data, CRC-32 of kind then data.
+priv fn proj_png_chunk(kind: str, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_be(data.len().to_u32())
+    for i in 0..4u64 {
+        out.push_byte(if i < kind.len() { kind.byte(i) } else { 0u8 })
+    }
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32_from(proj_png_crc32(kind), data))
+}
+
+priv fn proj_png_push_i32_be(mut out: std.bytes.Bytes, n: i64) {
+    let u: u64 = if n < 0 { (n + 4294967296i64).to_u64() } else { n.to_u64() }
+    out.push_u32_be(u.to_u32())
+}
+
+/// Encodes `v * 65536` (rounded ties to even) as a signed big-endian s15Fixed16 value.
+priv fn proj_png_fixed_into(mut out: std.bytes.Bytes, v: f64) {
+    let n = std.f64.round_ties_even(v * 65536.0).to_i64()
+    proj_png_push_i32_be(mut out, n)
+}
+
+priv fn proj_png_text(label: str) -> Vec<u8> {
+    let chars = std.bytes.Bytes.new()
+    for i in 0..label.len() { chars.push_byte(0u8); chars.push_byte(label.byte(i)) }
+    let out = std.bytes.Bytes.with_capacity(28u64 + chars.len())
+    out.push_str("mluc")
+    out.push_u32_be(0u32)
+    out.push_u32_be(1u32)
+    out.push_u32_be(12u32)
+    out.push_str("enUS"); out.push_u32_be(chars.len().to_u32()); out.push_u32_be(28u32)
+    out.push_bytes(chars.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn proj_png_xyz(x: i64, y: i64, z: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_str("XYZ "); out.push_u32_be(0u32)
+    proj_png_push_i32_be(mut out, x); proj_png_push_i32_be(mut out, y); proj_png_push_i32_be(mut out, z)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn proj_png_blob_add(mut blob: std.bytes.Bytes, data: [u8]) -> u64 {
+    let at = blob.len(); blob.push_bytes(data)
+    let pad = (4u64 - (data.len() % 4u64)) % 4u64
+    for _ in 0..pad { blob.push_byte(0u8) }
+    at
+}
+
+priv fn proj_png_put_str(mut out: std.bytes.Bytes, at: u64, s: str) {
+    for i in 0..s.len() { out.set(at + i, s.byte(i)) }
+}
+
+priv fn proj_png_tag_entry(mut out: std.bytes.Bytes, key: str, offset: u64, length: u64) {
+    for i in 0..4u64 { out.push_byte(if i < key.len() { key.byte(i) } else { 0u8 }) }
+    out.push_u32_be((PROJ_PNG_TAG_BASE + offset).to_u32()); out.push_u32_be(length.to_u32())
+}
+
+/// ICC v4 matrix/TRC profile for the given Rec.709 OETF constants, matching `profile709.profile`.
+priv fn proj_png_profile(alpha: f64, beta: f64) -> Vec<u8> {
+    let white = std.bytes.Bytes.with_capacity(12u64)
+    proj_png_fixed_into(mut white, 0.9642); proj_png_fixed_into(mut white, 1.0)
+    proj_png_fixed_into(mut white, 0.8249)
+    let desc = proj_png_text("Bloodshot Rec.709"); let cprt = proj_png_text("Public domain")
+    let wtpt = std.bytes.Bytes.with_capacity(20u64)
+    wtpt.push_str("XYZ "); wtpt.push_u32_be(0u32); wtpt.push_bytes(white.view_of())
+    let chad = std.bytes.Bytes.with_capacity(44u64)
+    chad.push_str("sf32"); chad.push_u32_be(0u32)
+    proj_png_fixed_into(mut chad, 1.04788743); proj_png_fixed_into(mut chad, 0.02291966)
+    proj_png_fixed_into(mut chad, -0.05021552); proj_png_fixed_into(mut chad, 0.02958323)
+    proj_png_fixed_into(mut chad, 0.99048203); proj_png_fixed_into(mut chad, -0.01707861)
+    proj_png_fixed_into(mut chad, -0.00925164); proj_png_fixed_into(mut chad, 0.01507213)
+    proj_png_fixed_into(mut chad, 0.75168332)
+    let rxyz = proj_png_xyz(28576, 14581, 912)
+    let gxyz = proj_png_xyz(25239, 46983, 6361)
+    let bxyz = proj_png_xyz(9375, 3972, 46788)
+    let trc = std.bytes.Bytes.with_capacity(32u64)
+    trc.push_str("para")
+    trc.push_u32_be(0u32)
+    trc.push_u16_be(3u16)
+    trc.push_u16_be(0u16)
+    proj_png_fixed_into(mut trc, 1.0 / 0.45); proj_png_fixed_into(mut trc, 1.0 / alpha)
+    proj_png_fixed_into(mut trc, (alpha - 1.0) / alpha); proj_png_fixed_into(mut trc, 1.0 / 4.5)
+    proj_png_fixed_into(mut trc, 4.5 * beta)
+
+    let blob = std.bytes.Bytes.new()
+    let off_desc = proj_png_blob_add(mut blob, desc.view_of())
+    let off_cprt = proj_png_blob_add(mut blob, cprt.view_of())
+    let off_wtpt = proj_png_blob_add(mut blob, wtpt.view_of())
+    let off_chad = proj_png_blob_add(mut blob, chad.view_of())
+    let off_rxyz = proj_png_blob_add(mut blob, rxyz.view_of())
+    let off_gxyz = proj_png_blob_add(mut blob, gxyz.view_of())
+    let off_bxyz = proj_png_blob_add(mut blob, bxyz.view_of())
+    let off_trc = proj_png_blob_add(mut blob, trc.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(132u64)
+    for _ in 0..132u64 { out.push_byte(0u8) }
+    out.put_u32_be(8u64, 0x04300000u32)
+    proj_png_put_str(mut out, 12u64, "mntr"); proj_png_put_str(mut out, 16u64, "RGB ")
+    proj_png_put_str(mut out, 20u64, "XYZ "); proj_png_put_str(mut out, 36u64, "acsp")
+    out.put_u16_be(24u64, 2000u16); out.put_u16_be(26u64, 1u16); out.put_u16_be(28u64, 1u16)
+    out.put_u16_be(30u64, 0u16); out.put_u16_be(32u64, 0u16); out.put_u16_be(34u64, 0u16)
+    let wv = white.view_of()
+    for i in 0..12u64 { out.set(68u64 + i, wv[i]) }
+    out.put_u32_be(128u64, PROJ_PNG_TAG_COUNT.to_u32())
+
+    proj_png_tag_entry(mut out, "desc", off_desc, desc.len())
+    proj_png_tag_entry(mut out, "cprt", off_cprt, cprt.len())
+    proj_png_tag_entry(mut out, "wtpt", off_wtpt, wtpt.len())
+    proj_png_tag_entry(mut out, "chad", off_chad, chad.len())
+    proj_png_tag_entry(mut out, "rXYZ", off_rxyz, rxyz.len())
+    proj_png_tag_entry(mut out, "gXYZ", off_gxyz, gxyz.len())
+    proj_png_tag_entry(mut out, "bXYZ", off_bxyz, bxyz.len())
+    proj_png_tag_entry(mut out, "rTRC", off_trc, trc.len())
+    proj_png_tag_entry(mut out, "gTRC", off_trc, trc.len())
+    proj_png_tag_entry(mut out, "bTRC", off_trc, trc.len())
+    out.push_bytes(blob.view_of())
+    let total = out.len().to_u32(); out.put_u32_be(0u64, total)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The deterministic full-range BT.709 proof ICC profile.
+priv fn proj_png_profile709() -> Vec<u8> { proj_png_profile(PROJ_PNG_ALPHA, PROJ_PNG_BETA) }
+
+/// Sheet geometry for `count` cells of `w` x `h`: up to four columns, validated against limits.
+priv fn proj_png_shape(w: i64, h: i64, count: u64) -> (i64, i64, i64) fails { ProjError } {
+    let columns: i64 = if count < 4u64 { count.to_i64() } else { 4i64 }
+    let width = columns * w
+    let tile_rows: i64 = if columns == 0i64 { 0i64 } else { (count.to_i64() + columns - 1i64) / columns }
+    let height = h * tile_rows
+    let max_dim = if width > height { width } else { height }
+    proj_require(max_dim <= PROJ_PNG_MAX_IMAGE_SIDE.to_i64()
+        && width * height <= PROJ_PNG_MAX_IMAGE_PIXELS.to_i64(),
+        "at", "proof too large; reduce the preview size or request fewer frames")?
+    (width, height, columns)
+}
+
+/// Write a lossless RGBA8 proof PNG from one BGRA8 plate per cell.
+priv fn proj_png_write(path: str, size_w: i64, size_h: i64, plates: [str]) -> PJson
+    needs { std.sys.Fs } fails { ProjError } {
+    let (width, height, columns) = proj_png_shape(size_w, size_h, plates.len())?
+    let w = size_w.to_u64(); let h = size_h.to_u64(); let cells = columns.to_u64()
+    let row = w * 4u64; let need = row * h
+    let plate_data: Vec<Vec<u8>> = []
+    for i in 0..plates.len() {
+        let p = plates[i].clone()
+        let bytes = try { std.sys.Fs.read(p)? } catch {
+            std.sys.IoError { kind, .. } => {
+                fail proj_failed(proj_io_errno_message(kind, p, "cannot read plate: $p"))
+            }
+        }
+        proj_require(bytes.len() >= need, "out", "short BGRA plate")?
+        plate_data.push(move bytes)
+    }
+    for i in 0..plate_data.len() {
+        proj_require(plate_data[i].len() <= need, "out", "long BGRA plate")?
+    }
+
+    let raw = std.bytes.Bytes.with_capacity((width * height).to_u64() * 4u64 + height.to_u64())
+    let tile_rows: u64 = if cells == 0u64 { 0u64 } else { (plates.len() + cells - 1u64) / cells }
+    for tr in 0..tile_rows {
+        let base = tr * cells
+        for y in 0..h {
+            raw.push_byte(0u8)
+            for col in 0..cells {
+                let pi = base + col
+                if pi < plates.len() {
+                    let plate = plate_data[pi].view_of(); let start = y * row
+                    let x: u64 = 0u64
+                    while x < row {
+                        let at = start + x
+                        raw.push_byte(plate[at + 2u64]); raw.push_byte(plate[at + 1u64])
+                        raw.push_byte(plate[at]); raw.push_byte(plate[at + 3u64])
+                        x += 4u64
+                    }
+                } else {
+                    for _ in 0..row { raw.push_byte(0u8) }
+                }
+            }
+        }
+    }
+
+    let png = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
+    png.push_byte(0x89u8)
+    png.push_byte('P')
+    png.push_byte('N')
+    png.push_byte('G')
+    png.push_byte(0x0du8)
+    png.push_byte(0x0au8)
+    png.push_byte(0x1au8)
+    png.push_byte(0x0au8)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width.to_u32()); ihdr.push_u32_be(height.to_u32())
+    ihdr.push_byte(8u8); ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
+    proj_png_chunk("IHDR", ihdr.view_of(), mut png)
+    let z = proj_png_zlib_store(raw.view_of())
+    proj_png_chunk("IDAT", z.view_of(), mut png)
+    let empty = std.bytes.Bytes.new()
+    proj_png_chunk("IEND", empty.view_of(), mut png)
+
+    try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move png))? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, path, "cannot write PNG: $path"))
+        }
+    }
+
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "format", PJson.Str("png"))
+    let sizes: Vec<PJson> = []
+    sizes.push(PJson.Int(width)); sizes.push(PJson.Int(height))
+    pjson_obj_push(mut entries, "size", PJson.Arr(move sizes))
+    pjson_obj_push(mut entries, "columns", PJson.Int(columns))
+    PJson.Obj(move entries)
+}

@@ -1,0 +1,277 @@
+/// Unit tests for CPU frame evaluation, pre-comp pass re-encoding, and camera-projected layers.
+namespace bloodshot
+
+@derive(Copy)
+priv struct LayerCamRig {
+    /// The layer's scale about its anchor (120, 80).
+    scale: f32
+    /// How far the layer is moved across, in world points.
+    tx: f32
+}
+
+/// A card in the base frame at (300, 200), and a pre-comp layer far to the left of it: a
+/// clipping tray at (40, 60, 160, 40) holding a chip that overhangs the tray's right edge.
+impl Painter for LayerCamRig {
+    fn draw(rig: LayerCamRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let bright = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        let _ = draw_panel(mut v, "card", ui.Rect.new(300.0, 200.0, 100.0, 20.0), 0.0, bright, bright, 0.0, 0.0)
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(120.0, 80.0).scaled(rig.scale).moved(rig.tx, 0.0))
+        let g = place(mut v, "tray_p", 40.0, 60.0, 160.0, 40.0)
+        let tray = v.open_stack("tray", ui.Box { style: v.style(ui.Style { clip_children: true }), w: ui.Sizing.Fixed { pt: 160.0 }, h: ui.Sizing.Fixed { pt: 40.0 } })
+        let _ = draw_panel(mut v, "chip", ui.Rect.new(100.0, 8.0, 90.0, 24.0), 0.0, bright, bright, 0.0, 0.0)
+        v.end(move tray)
+        v.end(move g)
+        stage.layer_end(v)
+        let _ = sample
+        v.end(move root)
+    }
+}
+
+/// `LayerCamRig` filmed at `zoom` centred on (340, 220), or with no camera.
+priv fn layer_cam_scene(with_cam: bool, zoom: f32, scale: f32, tx: f32) -> Scene<LayerCamRig> {
+    let spec = CanvasSpec.hd1080p60()
+    let tl = Timeline.new()
+    let cam = CameraRig {
+        x: tl.track("cam.x", 340.0)
+        y: tl.track("cam.y", 220.0)
+        zoom: tl.track("cam.zoom", zoom)
+        vignette: tl.track("cam.vignette", 0.0)
+        shake_trauma: tl.track("cam.shake", 0.0)
+        vw_pt: spec.logical_w()
+        vh_pt: spec.logical_h()
+    }
+    let compiled = try { tl.compile()? } catch {
+        Error { .. } => CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+    }
+    Scene<LayerCamRig> {
+        title: "LayerCamTest"
+        spec
+        duration_ns: ms(100)
+        rig: LayerCamRig { scale, tx }
+        camera: if with_cam { .Some(cam) } else { .None }
+        tl: compiled
+        audio: []
+    }
+}
+
+test "bloodshot.eval: under a 2x CameraRig a layer pivots where its anchor is filmed, and its pass keeps its clip uncut" {
+    let sc = layer_cam_scene(true, 2.0, 0.5, 150.0)
+    assert sc.tl.tracks.len() == 5
+    let h = EvalHarness.new(sc)
+    h.frame(sc, 0)
+    assert h.stage.dropped == 0 && h.stage.layers.len() == 1
+    // World (wx, wy) is filmed at ((wx - 340) * 2 + 480, (wy - 220) * 2 + 270). The anchor
+    // (120, 80) is filmed at (40, -10); the 150 pt move is 300 screen points; scale is untouched.
+    let x = h.stage.layers[0].xform
+    assert x.anchor_x == 40.0 && x.anchor_y == -10.0 && x.tx == 300.0 && x.ty == 0.0 && x.sx == 0.5 && x.sy == 0.5
+    // The flattened frame cuts the tray's clip, filmed at (-120, -50, 320, 80), to the viewport.
+    let flat = h.quad_sized(180.0, 48.0)
+    assert flat is .Some(_)
+    if flat is .Some(q) {
+        let c = std.simd.f32x4.to_array(q.clip)
+        assert c[0] == 0.0 && c[1] == 0.0 && c[2] == 200.0 && c[3] == 30.0
+    }
+
+    // The layer's own pass holds only the layer, with the tray's clip whole: the compositor
+    // moves it 300 points right, where all of it is on screen.
+    h.pass(sc, 0, bloodshot.gpu.LayerPass.Layer { index: 0 })
+    assert h.quad_sized(200.0, 40.0) is .None
+    let chip = h.quad_sized(180.0, 48.0)
+    assert chip is .Some(_)
+    if chip is .Some(q) {
+        let r = std.simd.f32x4.to_array(q.rect)
+        let c = std.simd.f32x4.to_array(q.clip)
+        assert r[0] == 80.0 && r[1] == -34.0
+        assert c[0] == -120.0 && c[1] == -50.0 && c[2] == 320.0 && c[3] == 80.0
+        // Composited: the tray's filmed corner goes where the camera films the transformed
+        // world corner, (40, 60) -> (230, 70) -> (260, -30).
+        let (cx, cy) = x.map_point(c[0], c[1])
+        assert (cx - 260.0).abs() < 0.001 && (cy + 30.0).abs() < 0.001
+    }
+    // Re-encoding passes does not project the layer transform a second time.
+    h.pass(sc, 0, bloodshot.gpu.LayerPass.Base)
+    assert h.stage.layers[0].xform.anchor_x == 40.0 && h.stage.layers[0].xform.tx == 300.0
+    assert h.quad_sized(200.0, 40.0) is .Some(_) && h.quad_sized(180.0, 48.0) is .None
+}
+
+test "bloodshot.eval: a lookahead-free tap encodes the same frame the full evaluator does" {
+    let sc = layer_cam_scene(true, 2.0, 0.5, 150.0)
+    assert !sc.auto_glide
+    let full = EvalHarness.new(sc)
+    full.frame(sc, 0)
+    // The shutter probe's tap path (`eval_scene_frame_single_into`) skips only the auto_glide
+    // lookahead; with no lookahead to skip it must produce the film's frame instance for instance.
+    let tap = EvalHarness.new(sc)
+    eval_scene_frame_single_into(sc, 0, 0, SfText {}, mut tap.stage, mut tap.slab, mut tap.scratch, mut tap.fb)
+    assert full.fb.quads.len() == tap.fb.quads.len() && full.fb.quads.len() > 0
+    assert full.fb.runs.len() == tap.fb.runs.len()
+    assert full.fb.strokes.len() == tap.fb.strokes.len()
+    for i in 0..full.fb.quads.len() {
+        let a = std.simd.f32x4.to_array(full.fb.quads[i].rect)
+        let b = std.simd.f32x4.to_array(tap.fb.quads[i].rect)
+        assert a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+    }
+    // The camera projected the layer transform once, exactly as the flattened frame did.
+    let fa = full.stage.layers[0].xform
+    let ta = tap.stage.layers[0].xform
+    assert fa.anchor_x == ta.anchor_x && fa.anchor_y == ta.anchor_y
+    assert fa.tx == ta.tx && fa.ty == ta.ty && fa.sx == ta.sx && fa.sy == ta.sy
+}
+
+test "bloodshot.eval: with no camera a layer's transform, its pass and its clip are bit-exact as authored" {
+    let sc = layer_cam_scene(false, 1.0, 0.5, 150.0)
+    let h = EvalHarness.new(sc)
+    h.frame(sc, 0)
+    let x = h.stage.layers[0].xform
+    assert x.anchor_x == 120.0 && x.anchor_y == 80.0 && x.tx == 150.0 && x.sx == 0.5
+    h.pass(sc, 0, bloodshot.gpu.LayerPass.Layer { index: 0 })
+    let chip = h.quad_sized(90.0, 24.0)
+    assert chip is .Some(_)
+    if chip is .Some(q) {
+        let r = std.simd.f32x4.to_array(q.rect)
+        let c = std.simd.f32x4.to_array(q.clip)
+        assert r[0] == 140.0 && r[1] == 68.0
+        assert c[0] == 40.0 && c[1] == 60.0 && c[2] == 160.0 && c[3] == 40.0
+    }
+}
+
+@derive(Copy)
+priv struct CanvasOnceRig {
+    seed: u8
+}
+
+impl Painter for CanvasOnceRig {
+    fn draw(rig: CanvasOnceRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let ink = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        let plain = ui.canvas.StrokeStyle.plain(ink)
+        let drift = ui.canvas.StrokeStyle { ink, drift: ui.canvas.Drift.Fill { period_ns: ms(1000) } }
+        let base_sk = Sketch.new()
+        base_sk.line(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(40.0, 0.0), plain)
+        base_sk.line(ui.canvas.Pt.new(0.0, 10.0), ui.canvas.Pt.new(40.0, 10.0), drift)
+        let bg = place(mut v, "base_p", 20.0, 30.0, 100.0, 60.0)
+        v.canvas("base_cv", ui.Size { w: 100.0, h: 60.0 }, { mut c, _ => let _ = paint_sketch(base_sk, mut c) })
+        v.end(move bg)
+
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(0.0, 0.0))
+        let lay_sk = Sketch.new()
+        lay_sk.line(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(25.0, 5.0), plain)
+        let lg = place(mut v, "lay_p", 10.0, 20.0, 80.0, 40.0)
+        v.canvas("lay_cv", ui.Size { w: 80.0, h: 40.0 }, { mut c, _ => let _ = paint_sketch(lay_sk, mut c) })
+        v.end(move lg)
+        stage.layer_end(v)
+        let _ = sample
+        let _ = rig.seed
+        v.end(move root)
+    }
+}
+
+test "bloodshot.eval: View.canvas emits 1x strokes at t_ns across repeated frames and passes" {
+    let sc = Scene<CanvasOnceRig> {
+        title: "CanvasOnceTest"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(1000)
+        rig: CanvasOnceRig { seed: 0u8 }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(1000) }
+        audio: []
+    }
+    let h = EvalHarness.new(sc)
+    h.frame(sc, ms(250))
+    h.frame(sc, ms(250))
+    assert h.slab.shown.lives.len() == 2
+    assert h.slab.shown.live.len() == 3
+    assert h.fb.strokes.len() == 3
+    let s0_c = std.simd.f32x4.to_array(h.fb.strokes[0].ctrl)
+    let s0_e = std.simd.f32x4.to_array(h.fb.strokes[0].end_w)
+    assert s0_c[0] == 20.0 && s0_c[1] == 30.0 && s0_e[0] == 60.0 && s0_e[1] == 30.0
+    let s1_a = std.simd.f16x4.to_array(h.fb.strokes[1].arc)
+    assert s1_a[0].to_f32() == 0.0 && (s1_a[1].to_f32() - 0.25).abs() < 0.01
+    let s2_c = std.simd.f32x4.to_array(h.fb.strokes[2].ctrl)
+    assert s2_c[0] == 15.0 && s2_c[1] == 25.0
+
+    h.pass(sc, ms(250), bloodshot.gpu.LayerPass.Base)
+    assert h.fb.strokes.len() == 2
+    h.pass(sc, ms(250), bloodshot.gpu.LayerPass.Layer { index: 0 })
+    assert h.fb.strokes.len() == 1
+    let lc = std.simd.f32x4.to_array(h.fb.strokes[0].ctrl)
+    assert lc[0] == 15.0 && lc[1] == 25.0
+}
+
+@derive(Copy)
+priv struct ClippedLayerRig { seed: u8 }
+
+impl Painter for ClippedLayerRig {
+    fn draw(rig: ClippedLayerRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let ink = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        let plain = ui.canvas.StrokeStyle.plain(ink)
+        // Base clipped container: one stroke culled (x=400), one visible (x=10), plus culled text.
+        let cg = place(mut v, "clip_p", 20.0, 20.0, 100.0, 40.0)
+        let clip_box = v.open_stack("clip_box", ui.Box { style: v.style(ui.Style { clip_children: true }), w: ui.Sizing.Fixed { pt: 100.0 }, h: ui.Sizing.Fixed { pt: 40.0 } })
+        let base_sk = Sketch.new()
+        base_sk.line(ui.canvas.Pt.new(400.0, 10.0), ui.canvas.Pt.new(430.0, 10.0), plain)
+        base_sk.line(ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(40.0, 10.0), plain)
+        v.canvas("base_cv", ui.Size { w: 100.0, h: 40.0 }, { mut c, _ => let _ = paint_sketch(base_sk, mut c) })
+        let off_g = place(mut v, "off_p", 400.0, 0.0, 60.0, 20.0)
+        v.text_box("off_t", "Culled", ui.Sizing.Fixed { pt: 60.0 }, ui.Sizing.Fixed { pt: 20.0 }, ui.StyleId.none())
+        v.end(move off_g)
+        v.end(move clip_box)
+        v.end(move cg)
+
+        // Pre-comp layer 0: anchored panel for Stage.callout, visible canvas stroke, zero-pt text, and gliding text.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(300.0, 200.0))
+        let _ = draw_panel(mut v, "target", ui.Rect.new(300.0, 200.0, 80.0, 40.0), 0.0, ink, ink, 0.0, 0.0)
+        let target_id = v.decl.id[v.decl.id.len() - 1]
+        let lay_sk = Sketch.new()
+        lay_sk.line(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(35.0, 5.0), plain)
+        let lg = place(mut v, "lay_p", 50.0, 100.0, 80.0, 40.0)
+        v.canvas("lay_cv", ui.Size { w: 80.0, h: 40.0 }, { mut c, _ => let _ = paint_sketch(lay_sk, mut c) })
+        v.end(move lg)
+        let zf = ui.Font { size_pt: 0.0, scale: 0.0, ..ui.Font.body() }
+        v.text_box("zero_t", "Zero", ui.Sizing.Fixed { pt: 40.0 }, ui.Sizing.Fixed { pt: 20.0 }, v.style(ui.Style { font: zf }))
+        let tg = place(mut v, "vis_p", 60.0, 160.0, 80.0, 20.0)
+        v.text_box("vis_t", "Live", ui.Sizing.Fixed { pt: 80.0 }, ui.Sizing.Fixed { pt: 20.0 }, ui.StyleId.none())
+        stage.glide_last_at(v, 0.75)
+        v.end(move tg)
+        stage.layer_end(v)
+
+        // Un-glided visible text on Base to ensure glides never shift onto the wrong run.
+        let bg = place(mut v, "bvis_p", 60.0, 240.0, 80.0, 20.0)
+        v.text_box("bvis_t", "Still", ui.Sizing.Fixed { pt: 80.0 }, ui.Sizing.Fixed { pt: 20.0 }, ui.StyleId.none())
+        v.end(move bg)
+
+        stage.callout(CalloutDraw { key: "pin", anchor: Anchor.Node { id: target_id, edge: Edge.Right }, label: "Hit" })
+        let _ = (rig.seed, sample)
+        v.end(move root)
+    }
+}
+
+test "bloodshot.eval: clipped multi-layer canvas, glides, and node callout stay aligned across passes" {
+    let sc = Scene<ClippedLayerRig> {
+        title: "ClippedLayer", spec: CanvasSpec.hd1080p60(), duration_ns: ms(100)
+        rig: ClippedLayerRig { seed: 0u8 }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }, audio: []
+    }
+    let h = EvalHarness.new(sc)
+    h.frame(sc, 0)
+    // LayerPass.All: 2 visible canvas strokes + 1 callout leader anchored at (380, 220).
+    let all_tip = std.simd.f32x4.to_array(h.fb.strokes[h.fb.strokes.len() - 1].ctrl)
+    assert (all_tip[0] - 380.0).abs() < 0.01 && (all_tip[1] - 220.0).abs() < 0.01
+
+    // LayerPass.Base: keeps only base's visible stroke (x=30) + callout leader at (380, 220), not (0, 0).
+    h.pass(sc, 0, bloodshot.gpu.LayerPass.Base)
+    assert h.fb.strokes.len() == 2
+    let bs = std.simd.f32x4.to_array(h.fb.strokes[0].ctrl)
+    let bt = std.simd.f32x4.to_array(h.fb.strokes[1].ctrl)
+    assert (bs[0] - 30.0).abs() < 0.01
+    assert (bt[0] - 380.0).abs() < 0.01 && (bt[1] - 220.0).abs() < 0.01
+    assert h.fb.runs.len() >= 1 && h.fb.runs[0].loose == 0.0
+
+    // LayerPass.Layer 0: keeps only layer's stroke (x=55) and sets loose=0.75 on "Live".
+    h.pass(sc, 0, bloodshot.gpu.LayerPass.Layer { index: 0 })
+    assert h.fb.strokes.len() == 1
+    let ls = std.simd.f32x4.to_array(h.fb.strokes[0].ctrl)
+    assert (ls[0] - 55.0).abs() < 0.01
+    assert h.fb.runs.len() == 1 && (h.fb.runs[0].loose - 0.75).abs() < 0.001
+}

@@ -1,0 +1,379 @@
+/// Shared helpers, probing, BT.709 picture development, joining and inspection for `tools.rolls`.
+namespace tools.rolls
+
+priv const TAGS: [str; 10] = [
+    "-color_range", "tv", "-color_primaries", "bt709", "-color_trc", "bt709",
+    "-colorspace", "bt709", "-movflags", "+faststart+write_colr",
+]
+
+priv struct Refused { detail: str }
+priv struct Usage { detail: str }
+@derive(Copy, Eq, Show)
+priv struct Frac { num: i64, den: i64 }
+
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+priv fn usage(detail: str) -> Usage { Usage { detail: detail.clone() } }
+priv fn parse_i(s: str) -> Option<i64> {
+    .Some(std.text.parse_i64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+priv fn parse_u(s: str) -> Option<u64> {
+    .Some(std.text.parse_u64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+priv fn fmt_f64(x: f64) -> str { let s = ""; std.text.push_f64_shortest(mut s, if x == 0.0 { 0.0 } else { x }); s }
+priv fn pad6(n: u64) -> str { let s = ""; std.text.push_u64_pad_start(mut s, n, 6, std.text.Char(48)); s }
+priv fn str_slice(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.new(); b.push_str_range(s, from, to - from); std.bytes.Bytes.into_str_lossy(move b)
+}
+priv fn push_all(mut dst: Vec<str>, items: [str]) { for a in items { dst.push(a.clone()) } }
+priv fn frac_fmt(f: Frac) -> str { if f.den == 1 { "${f.num}" } else { "${f.num}/${f.den}" } }
+priv fn parent_or_dot(path: str) -> str { if std.path.parent_view(path) is .Some(p) && p.len() > 0 { p.to_owned() } else { "." } }
+priv fn pretty_json(raw: str) -> str fails { Refused } {
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => fail refused("failed to format JSON") }
+}
+priv fn parse_json_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?; std.json.Value.parse_bytes(b) catch { std.json.Bad { .. } => fail refused("$path: invalid JSON") }
+}
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }).kind == .Dir
+}
+
+priv fn gcd_i64(a: i64, b: i64) -> i64 {
+    let x = a.abs(); let y = b.abs()
+    while y != 0 { let t = x % y; x = y; y = t }
+    if x == 0 { 1 } else { x }
+}
+
+priv fn frac(num: i64, den: i64) -> Frac fails { Refused } {
+    if den == 0 { fail refused("division by zero in rational") }
+    let (n, d) = if den < 0 { (-num, -den) } else { (num, den) }
+    let g = gcd_i64(n, d)
+    Frac { num: n / g, den: d / g }
+}
+
+priv fn parse_frac(s: str) -> Frac fails { Refused } {
+    let t = s.trim()
+    let pair = std.text.split_once(t, "/") catch {
+        NotFound => { let .Some(n) = parse_i(t) else { fail refused("invalid rational: $s") }; return Frac { num: n, den: 1 } }
+    }
+    let .Some(n) = parse_i(pair.before) else { fail refused("invalid rational: $s") }
+    let .Some(d) = parse_i(pair.after) else { fail refused("invalid rational: $s") }
+    frac(n, d)?
+}
+
+/// Exact round-half-to-even of `num / den` for non-negative `num` and `den > 0`.
+priv fn round_div_even(num: u64, den: u64) -> u64 {
+    let q = num / den; let r = num % den
+    if r * 2 > den || (r * 2 == den && (q & 1) == 1) { q + 1 } else { q }
+}
+
+priv fn tail_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let start = s.len() - max_bytes
+    while start < s.len() && (s.byte(start) & 0xc0) == 0x80 { start += 1 }
+    str_slice(s, start, s.len())
+}
+
+/// Matches Python `Path.with_suffix`: a leading dot is part of the stem, not an extension.
+priv fn with_suffix(path: str, suffix: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1 } }
+    let dot = path.len()
+    if start + 1 < path.len() { for i in start + 1..path.len() { if path.byte(i) == '.' { dot = i } } }
+    "${str_slice(path, 0, dot)}$suffix"
+}
+
+priv fn mktemp_dir(base: str, tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let dir = std.path.join(base, ".tmp-$tag-${pid}-${nonce}")
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+
+priv fn hash_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new(); let buf = std.bytes.Bytes.with_capacity(262144)
+    while std.sys.Fs.read_some(fd, mut buf)? > 0 { h.update(buf.view_of()); buf.clear() }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn set_kv(mut pairs: Vec<(str, str)>, move key: str, move val: str) {
+    for i in 0..pairs.len() { if pairs[i].0 == key { pairs[i].1 = val; return } }
+    pairs.push((key, val))
+}
+
+priv fn sort_kvs(pairs: [(str, str)]) -> Vec<(str, str)> {
+    let keys: Vec<str> = []; for p in pairs { keys.push(p.0.clone()) }; keys.sort()
+    let out: Vec<(str, str)> = []
+    for k in keys { for p in pairs { if p.0 == k { out.push((p.0.clone(), p.1.clone())); break } } }
+    out
+}
+
+priv fn is_int_text(t: str) -> bool {
+    let start: u64 = if t.len() > 0 && t.byte(0) == '-' { 1 } else { 0 }
+    if start >= t.len() { return false }
+    for i in start..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return false } }
+    true
+}
+
+/// Matches Python `type(v) is int`, rejecting booleans and floats such as `1.0`.
+priv fn strict_i64(v: view std.json.Value) -> Option<i64> {
+    if v is .Number { value } && is_int_text(value.text) { parse_i(value.text) } else { .None }
+}
+priv fn get_i(obj: view std.json.Value, key: str) -> Option<i64> { if obj.get_view(key) is .Some(v) { strict_i64(v) } else { .None } }
+priv fn get_s(obj: view std.json.Value, key: str) -> Option<str> { if obj.get_view(key) is .Some(v) { v.as_str() } else { .None } }
+
+priv fn run_cmd(program: str, move args: Vec<str>, capture: bool) -> str needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args; cmd.stdout = if capture { .Capture } else { .Inherit }; cmd.stderr = .Inherit
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status != (std.sys.Exit.Code { code: 0 }) { fail refused("Command '$program' returned non-zero exit status") }
+    ran.stdout
+}
+
+// ── Probe & Develop ────────────────────────────────────────────────────────────────────────────
+
+priv fn probe(path: str, stream: str) -> std.json.Value needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let meta = run_cmd("ffprobe",
+        move ["-v", "error", "-select_streams", stream.clone(), "-show_streams", "-show_data_hash", "sha256", "-of", "json",
+        path.clone()], true)?
+    let doc = std.json.Value.parse(meta) catch { std.json.Bad { .. } => fail refused("$path: invalid ffprobe JSON") }
+    let streams = doc.get("streams") catch { NotFound => fail refused("$path: missing $stream stream") }
+    streams.at(0) catch { NotFound => fail refused("$path: missing $stream stream") }
+}
+
+priv fn check_tag(v: view std.json.Value, path: str, k: str, want: str, allow_missing: bool) fails { Refused } {
+    let got_opt = v.get_view(k)
+    let missing = if got_opt is .Some(val) { val.is_null() || val.as_str() == .Some("unknown") } else { true }
+    if allow_missing && missing { return }
+    if got_opt is .Some(val) && val.as_str() == .Some(want.clone()) { return }
+    let got = if got_opt is .Some(val) {
+        if val.as_str() is .Some(s) { s } else if val.is_null() { "None" } else { val.encode() }
+    } else {
+        "unspecified"
+    }
+    fail refused("$path: expected $k=$want, got $got")
+}
+
+priv fn check_picture(path: str, host_bt709: bool) -> std.json.Value needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let v = probe(path, "v:0")?
+    check_tag(v, path, "codec_name", "h264", false)?; check_tag(v, path, "pix_fmt", "yuv420p", false)?
+    if get_i(v, "start_pts") != .Some(0) {
+        let got = if v.get_view("start_pts") is .Some(val) { val.encode() } else { "unspecified" }
+        fail refused("$path: expected start_pts=0, got $got")
+    }
+    check_tag(v, path, "color_range", "tv", false)?; check_tag(v, path, "color_space", "bt709", false)?
+    check_tag(v, path, "color_transfer", "bt709", host_bt709)?; check_tag(v, path, "color_primaries", "bt709", host_bt709)?
+    v
+}
+
+priv fn nb_frames(v: view std.json.Value, path: str) -> u64 fails { Refused } {
+    let .Some(s) = get_s(v, "nb_frames") else { fail refused("$path: missing nb_frames") }
+    let .Some(n) = parse_u(s) else { fail refused("$path: invalid nb_frames") }; n
+}
+
+priv fn stream_fps(v: view std.json.Value, path: str) -> Frac fails { Refused } {
+    let .Some(s) = get_s(v, "avg_frame_rate") else { fail refused("$path: missing avg_frame_rate") }
+    parse_frac(s)?
+}
+
+priv fn picture_args(source: str, out_dir: str, width: i64, sizes: [i64], native: bool) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-i", source.clone()]
+    for h in sizes {
+        let scale =
+            "scale=-2:${h}:in_range=pc:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        let (lvl, rate, buf) = if h > 1080 || (native && width > 1920) { ("5.2", "154M", "200M") } else { ("4.2", "44M", "56M") }
+        push_all(mut args,
+            ["-map", "0:v:0", "-an", "-map_metadata", "-1", "-vf", scale, "-c:v", "libx264", "-profile:v", "high", "-level:v", lvl,
+            "-preset", "slow", "-threads", "6", "-crf", "12", "-g", "120", "-refs", "4", "-maxrate", rate, "-bufsize", buf,
+            "-x264-params", "aq-mode=3:aq-strength=1.06:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-video_track_timescale", "60000"])
+        push_all(mut args, TAGS); args.push(std.path.join(out_dir, "${h}p.mp4"))
+    }
+    args
+}
+
+priv fn hash_args(args: [str]) -> str {
+    let h = std.crypto.Sha256.new(); let sep: [u8; 1] = [0]
+    for a in args { h.update(a); h.update(sep) }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn developer_digest(width: u64, height: u64) -> str {
+    hash_args(picture_args("in", "out", width.to_i64(), [height.to_i64()], true))
+}
+
+priv fn picture(source: str, folder: str, native: bool) needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let v = probe(source, "v:0")?
+    let width = get_i(v, "width") ?? 0; let height = get_i(v, "height") ?? 0; let fps = stream_fps(v, source)?
+    if (get_s(v, "pix_fmt") ?? "") != "gbrp" || fps.num > 60 * fps.den ||
+        (!native && ((height != 1080 && height != 2160) || 9 * width != 16 * height)) {
+        fail refused("expected a lossless RGB negative at up to 60 fps (1080p or 2160p unless native)")
+    }
+    let src_frames = get_s(v, "nb_frames") ?? ""
+    std.sys.Fs.make_dir_all(folder)?
+    let sizes: Vec<i64> = if native { [height] } else if height == 2160 { [1080, 2160] } else { [1080] }
+    let tmp = mktemp_dir(folder, "develop")?; defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let _ = run_cmd("ffmpeg", move picture_args(source, tmp, width, sizes, native), false)?
+    for h in sizes {
+        let part = std.path.join(tmp, "${h}p.mp4"); let st = check_picture(part, false)?
+        if (get_s(st, "nb_frames") ?? "") != src_frames || (get_i(st, "height") ?? 0) != h { fail refused("$part: incomplete picture") }
+    }
+    for h in sizes { std.sys.Fs.rename(std.path.join(tmp, "${h}p.mp4"), std.path.join(folder, "${h}p.mp4"))? }
+}
+
+priv fn join_clips(dest: str, score: str, pictures: [str], host_bt709: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    if pictures.len() == 0 { fail refused("no pictures supplied") }
+    let clips: Vec<std.json.Value> = []; for file in pictures { clips.push(check_picture(file, host_bt709)?) }
+    let first_clip = clips[0]; let fps = stream_fps(first_clip, pictures[0])?
+    let frames: u64 = 0; let max_b: i64 = 0
+    for i in 0..pictures.len() {
+        for k in ["width", "height", "time_base", "avg_frame_rate", "extradata_hash"] {
+            let same = if first_clip.get_view(k) is .Some(a) && clips[i].get_view(k) is .Some(b) { a.encode() == b.encode() } else { false }
+            if !same { fail refused("${pictures[i]}: incompatible picture ($k)") }
+        }
+        frames += nb_frames(clips[i], pictures[i])?; max_b = std.num.max(max_b, get_i(clips[i], "has_b_frames") ?? 0)
+    }
+    let audio = probe(score, "a:0")?
+    if get_i(audio, "channels") != .Some(2) || get_s(audio, "sample_rate") != .Some("48000") ||
+        get_s(audio, "time_base") != .Some("1/48000") || !(get_s(audio, "codec_name") ?? "").starts_with("pcm_") {
+        fail refused("expected a stereo 48 kHz PCM score")
+    }
+    let samples_i = get_i(audio, "duration_ts") ?? 0
+    if samples_i <= 0 || (samples_i * fps.num - frames.to_i64() * 48000 * fps.den).abs() > fps.num {
+        fail refused("sound and picture lengths disagree: $samples_i samples, $frames frames at ${frac_fmt(fps)} fps")
+    }
+    let parent = parent_or_dot(dest); std.sys.Fs.make_dir_all(parent)?
+    let tmp = mktemp_dir(parent, "join")?; defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let listing = ""; let at: u64 = 0; let prev_us: u64 = 0
+    for i in 0..pictures.len() {
+        std.sys.Fs.symlink(std.sys.Fs.resolve(pictures[i])?, std.path.join(tmp, "${i}.mp4"))?
+        at += nb_frames(clips[i], pictures[i])?
+        let end_us = round_div_even(at * 1_000_000 * fps.den.to_u64(), fps.num.to_u64())
+        let delta = end_us - prev_us
+        listing.push("file ${i}.mp4\nduration ${delta / 1_000_000}.${pad6(delta % 1_000_000)}\n")
+        prev_us = end_us
+    }
+    std.sys.write_text(std.path.join(tmp, "parts"), listing)?
+    let tb = parse_frac(get_s(first_clip, "time_base") ?? "0/1")?
+    let step = frac(fps.den * tb.den, fps.num * tb.num)?
+    let filters: Vec<str> = []
+    if host_bt709 {
+        filters.push("h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0")
+    }
+    if step.den == 1 { filters.push("setts=pts=PTS-STARTPTS:dts=(N-${max_b})*${step.num}:duration=${step.num}") }
+    let aac_bsf =
+        "setts=pts=STARTPTS+N*1024:dts=STARTDTS+N*1024:duration='max(0,min(1024,${samples_i}-STARTPTS-N*1024))',noise=drop='gte(pts,${samples_i})'"
+    let movie = std.path.join(tmp, "mux.mp4")
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "concat", "-auto_convert", "0", "-i", std.path.join(tmp, "parts"),
+        "-i", score.clone(), "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1", "-c:v", "copy"]
+    if filters.len() > 0 { args.push("-bsf:v"); args.push(std.text.join(filters, ",")) }
+    push_all(mut args,
+        ["-c:a", if std.os.macos() { "aac_at" } else { "aac" }, "-b:a", "320k", "-bsf:a", aac_bsf, "-movie_timescale", "48000"])
+    push_all(mut args, TAGS); args.push(movie.clone())
+    let _ = run_cmd("ffmpeg", move args, false)?
+    let out_v = check_picture(movie, false)?
+    if nb_frames(out_v, movie)? != frames || stream_fps(out_v, movie)? != fps { fail refused("merged picture changed cadence") }
+    let out_a = probe(movie, "a:0")?; let out_tb = parse_frac(get_s(out_a, "time_base") ?? "0/1")?; let g = gcd_i64(out_tb.den, 48000)
+    if (get_i(out_a, "start_pts") ?? -1) != 0 ||
+        (get_i(out_a, "duration_ts") ?? -1) * out_tb.num * (48000 / g) != samples_i * (out_tb.den / g) {
+        fail refused("merged audio changed start or duration")
+    }
+    std.sys.Fs.rename(movie, dest)?
+}
+
+// ── Inspect ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn fill_bytes(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, need: u64) -> bool fails { Refused } {
+    while buf.len() < need {
+        let got = child.read_stdout_some(mut buf) catch { std.sys.IoError { kind, path } => fail refused("$path: $kind") }
+        if got == 0 { return false }
+    }
+    true
+}
+
+@derive(Copy) priv struct ScanSpec { w: u64, h: u64, height: u64, min_rows: u64 }
+priv fn scan_frame(cur: [u8], ref_b: [u8], spec: ScanSpec) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let stride = spec.w * 3
+    let in_run = false
+    let lo: u64 = 0
+    for y in 0..spec.h {
+        let base = y * stride
+        let cmin: [u8; 3] = [255, 255, 255]
+        let cmax: [u8; 3] = [0, 0, 0]
+        let rmin: [u8; 3] = [255, 255, 255]
+        let rmax: [u8; 3] = [0, 0, 0]
+        let diff: u64 = 0
+        for x in 0..spec.w {
+            for c in 0..3 {
+                let cv = cur[base + x * 3 + c]; let rv = ref_b[base + x * 3 + c]
+                if cv < cmin[c] { cmin[c] = cv }; if cv > cmax[c] { cmax[c] = cv }
+                if rv < rmin[c] { rmin[c] = rv }; if rv > rmax[c] { rmax[c] = rv }
+                diff += (if cv > rv { cv - rv } else { rv - cv }).to_u64()
+            }
+        }
+        let contrast = std.num.max(cmax[0] - cmin[0], std.num.max(cmax[1] - cmin[1], cmax[2] - cmin[2])).to_u64()
+        let original = std.num.max(rmax[0] - rmin[0], std.num.max(rmax[1] - rmin[1], rmax[2] - rmin[2])).to_u64()
+        let lost = original > 70 && contrast * 4 < original && diff > 9 * stride
+        if lost && !in_run { in_run = true; lo = y }
+        if !lost && in_run {
+            if y - lo >= spec.min_rows { ranges.push((round_div_even(lo * spec.height, spec.h), round_div_even(y * spec.height, spec.h))) }; in_run = false
+        }
+    }
+    if in_run && spec.h - lo >= spec.min_rows { ranges.push((round_div_even(lo * spec.height, spec.h), spec.height)) }
+    ranges
+}
+
+priv fn spawn_pipe(path: str, w: u64, h: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin", "-v", "error", "-y", "-xerror", "-threads", "3", "-i", path.clone(), "-map", "0:v:0", "-vf",
+        "scale=${w}:${h}:flags=area", "-pix_fmt", "rgb24", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+}
+
+priv fn inspect_print(movie: str, reference: str) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let a = check_picture(movie, false)?; let b = check_picture(reference, false)?
+    let count = nb_frames(a, movie)?; let fps = stream_fps(a, movie)?
+    let width = (get_i(a, "width") ?? 0).to_u64(); let height = (get_i(a, "height") ?? 0).to_u64()
+    let bw = (get_i(b, "width") ?? 0).to_u64(); let bh = (get_i(b, "height") ?? 0).to_u64()
+    if count == 0 || fps.num <= 0 || width * bh != height * bw { fail refused("inspection needs the same aperture") }
+    timing(movie, width, height, fps, count)?; timing(reference, bw, bh, fps, count)?
+    let s1 = bh.to_f64() / height.to_f64(); let s2 = 400.0 / std.num.max(width, height).to_f64()
+    let scale = if s1 < 1.0 { s1 } else { 1.0 }; if s2 < scale { scale = s2 }
+    let w = std.num.max<u64>(1, std.f64.round_ties_even(width.to_f64() * scale).to_u64())
+    let h = std.num.max<u64>(1, std.f64.round_ties_even(height.to_f64() * scale).to_u64())
+    let rows = std.num.max<u64>(3, std.f64.round_ties_even(h.to_f64() * 0.015).to_u64())
+    let c1 = spawn_pipe(movie, w, h)?
+    let c2 = try { spawn_pipe(reference, w, h)? } catch { e => { c1.abort(); fail e } }
+    let b1 = std.bytes.Bytes.new(); let b2 = std.bytes.Bytes.new(); let need = w * h * 3
+    let outcome: Result<str, Refused> = try {
+        let out = "{\"frames\": $count, \"raster\": [$width, $height], \"suspect\": ["; let hits: u64 = 0
+        for frame in 0..count {
+            if !fill_bytes(mut c1, mut b1, need)? || !fill_bytes(mut c2, mut b2, need)? { fail refused("truncated inspection frame") }
+            let ranges = scan_frame(b1.view_range(0, need), b2.view_range(0, need), ScanSpec { w, h, height, min_rows: rows })
+            if ranges.len() > 0 {
+                if hits > 0 { out.push(", ") }; hits += 1; out.push("{\"frame\": $frame, \"rows\": [")
+                for j in 0..ranges.len() { if j > 0 { out.push(", ") }; out.push("[${ranges[j].0}, ${ranges[j].1}]") }
+                out.push("]}")
+            }
+            b1.consume(need); b2.consume(need)
+        }
+        if fill_bytes(mut c1, mut b1, 1)? || fill_bytes(mut c2, mut b2, 1)? { fail refused("unexpected inspection duration") }
+        out.push("]}\n"); .Ok(if hits > 0 { "1$out" } else { "0$out" })
+    } catch { e => .Err(e) }
+    let tagged = match move outcome {
+        .Ok(s) => {
+            let e1 = c1.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            let e2 = c2.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            if e1 != (std.sys.Exit.Code { code: 0 }) || e2 != (std.sys.Exit.Code { code: 0 }) {
+                fail refused("unexpected inspection duration")
+            }
+            s
+        }
+        .Err(e) => { c1.abort(); c2.abort(); fail e }
+    }
+    std.sys.Stdio.write_out(str_slice(tagged, 1, tagged.len()))?
+    if tagged.byte(0) == '1' { 1 } else { 0 }
+}

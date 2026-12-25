@@ -1,0 +1,235 @@
+// Closed finite panes are delta boundaries, not diffuse bounces. Split
+// proven terminal reflections. Sample the remaining front, ghost, pass or
+// internally reflected tail by the peak of each RGB throughput.
+const paneImage=none-2u;
+fn onFace(m:Object,p:vec3f)->bool {
+    let q=p-m.offset.xyz;
+    return abs(dot(q,m.nx.xyz))<.5 && abs(dot(q,m.ny.xyz))<.5;
+}
+fn clearShare(m:Object,p:vec3f,ci:f32,width:f32)->f32 {
+    var amount=m.lamp.x;
+    if(hasMaps && m.maps.z!=0.) {
+        let q=p-m.offset.xyz;
+        let uv=.5+vec2f(m.cone.w*dot(q,m.nx.xyz),-dot(q,m.ny.xyz));
+        let size=width/max(.054,ci);
+        let area=UV(uv,vec2f(size*length(m.nx.xyz),0),vec2f(0,size*length(m.ny.xyz)));
+        amount*=textureMap(m.maps.z,false,area).x;
+    }
+    return exp(-amount/max(1.e-5,ci));
+}
+fn plate(id:u32,ci:f32)->vec3f {
+    let m=objects[id];
+    let ct=transmitted(ci,m.medium.w);
+    var rho=vec3f(dielectric(ci,1./m.medium.w,ct));
+    if(m.film.x>0.) {rho=reflectance(id,ci);}
+    let beer=exp(-m.medium.xyz*(m.cone.x/max(1.e-6,ct)));
+    return beer*(1.-rho)*(1.-rho)/max(vec3f(1.e-8),1.-rho*rho*beer*beer);
+}
+fn visibility(r:Ray,dist:f32,time:f32)->vec3f {
+    return visibilityFrom(r,dist,time,0.,0u);
+}
+fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
+    let end=dist*(1.-1./262144.);
+    var start=first;var trans=vec3f(1);
+    // A casing or transparent pane may hide a nearer opaque caster.
+    let clearShadow=hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
+    let mask=select(2u,nearestShadow,skip!=0u || clearShadow || (hasPane && cam.panes!=0u));
+    for(var k=0u;k<32u;k++) {
+        let h=traverse(r,time,mask,start,end);
+        if(h.id==none) {return trans;}
+        let m=objects[h.id];
+        if(skip!=0u && m.finish.w==0. && u32(m.offset.w)/2u==skip) {
+            // Step through this source's own casing only.
+        } else if(hasPane && m.finish.w==-6.) {
+            let b=pose(h.id,time).axis;
+            let ci=saturate(abs(dot(r.d,unit(cross(b[0],b[1])))));
+            trans*=sqrt(plate(h.id,ci));
+        } else if(hasPane && m.finish.w==-4.) {
+            let ci=-dot(r.d,m.z.xyz);
+            if(ci>0.) {
+                trans*=plate(h.id,ci);
+                if(m.lamp.x>0.) {trans*=clearShare(m,r.o+h.t*r.d,ci,0.);}
+            }
+        } else if(clearShadow && m.medium.w>1. && m.optic.z==0.) {
+            let f0=sq((m.medium.w-1.)/(m.medium.w+1.));
+            if(m.finish.w==0. && m.media.w>0.) {
+                if(m.lamp.w<=0.) {return vec3f(0);}
+                var R=vec3f(f0);
+                if(m.film.x>0.) {R=reflectance(h.id,1.);}
+                let T=exp(-m.medium.xyz*m.media.w);
+                let omR=vec3f(1.)-R;
+                trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
+            } else {
+                trans*=1.-f0;
+                if(!(dot(face(h,time).normal,r.d)<=0.)) {
+                    if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}
+                    else {trans*=m.base.xyz;}
+                }
+            }
+        } else {break;}
+        start=h.t+max(1./524288.,h.t/262144.);
+        if(start>=end) {return trans;}
+    }
+    return vec3f(0);
+}
+fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
+    var sum=vec3f(0);
+    for(var j=0u;j<cam.lights;j++) {
+        let id=objects[j].light;
+        let m=objects[id];
+        if(m.lamp.x<=0. || m.finish.w==4. || m.finish.w==6.) {continue;}
+        let at=m.offset.xyz+(u.x-.5)*m.x.xyz+(u.y-.5)*m.y.xyz;
+        let start=select(offset(p-thick*n,-n),offset(p,n),dot(at-p,n)>0.);
+        let delta=at-start;
+        let dist=length(delta);
+        if(dist<=1.e-6) {continue;}
+        let d=delta/dist;
+        let omega=min(tau,abs(dot(m.z.xyz,d))*m.nx.w/sq(dist));
+        let light=emitted(id,at,-d);
+        if(peak(light)>0.) {sum+=visibility(Ray(start,d),dist,time)*light*(omega*m.lamp.x);}
+    }
+    return sum*(.25/pi);
+}
+// W records that the segment ends at an emitter or the visible sky. A
+// completely black terminal is distinct from a path needing continuation.
+fn terminal(r:Ray,hit:Hit,time:f32,sky:bool,width:f32)->vec4f {
+    if(hit.id==none) {
+        if(!sky) {return vec4f(0);}
+        return vec4f(escape(r.d,0.,none),1);
+    }
+    let m=objects[hit.id];
+    if(hasMaps && m.finish.w==-3. && m.pbr.y!=0.) {
+        return vec4f(surface(hit,r,time,width,basis(r.d),false,false).emission,1);
+    }
+    if(m.finish.w==4. || !(m.finish.w>0. || (m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.))) {
+        return vec4f(0);
+    }
+    return vec4f(emitted(hit.id,r.o+r.d*hit.t,-r.d),1);
+}
+fn paneLight(r:Ray,time:f32,pitch:f32,walked:f32)->vec4f {
+    if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
+    let hit=intersect(r,time,4u,far);
+    let light=terminal(r,hit,time,true,pitch*(walked+hit.t));
+    let trans=attenuation(r.o,r.d,hit.t,hash32(u32(time*16777216.)));
+    return vec4f(light.xyz*trans,light.w);
+}
+fn ripple(m:Object,incident:vec3f,norm:vec3f,a:f32,b:f32)->vec3f {
+    let k=sqrt(1.-.94*abs(m.optic.x));
+    let slope=disk(b,-2.*log(a))*m.cone.z*select(vec2f(1./k,k),vec2f(k,1./k),m.optic.x<0.);
+    let x=unit(m.x.xyz);
+    var delta=slope.x*x+slope.y*cross(norm,x);
+    delta*=min(1.,-.45*dot(incident,norm)/max(1.e-8,length(delta)));
+    return reflect(incident,unit(norm+delta));
+}
+struct Segment { r:Ray, h:Hit, mask:u32, weight:vec3f, sum:vec3f, pdf:f32, }
+fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:bool)->Segment {
+    var walked=0.;var s=start;
+    for(var i=0u;i<32u;i++) {
+        if(hasLocal && exterior && cam.mists!=0u && (depth==0u || (depth==1u && s.pdf==0.))) {
+            let column=mist(s.r,s.h.t,time,n,i);
+            s.sum+=s.weight*column.light;
+            s.weight*=column.trans;
+        }
+        if(s.h.id==none) {break;}
+        let m=objects[s.h.id];
+        if(m.finish.w!=-4.) {break;}
+        let k=512u+(depth*32u+i)*6u;
+        let d=s.r.d;let p=s.r.o+s.h.t*d;
+        let entry=dot(d,m.z.xyz)<0.;
+        let norm=select(-m.z.xyz,m.z.xyz,entry);
+        let ci=saturate(-dot(norm,d));let inv=1./m.medium.w;
+        let eta=select(m.medium.w,inv,entry);
+        let ct=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
+        var rho=vec3f(dielectric(ci,eta,ct));
+        if(m.film.x!=0. && ct>0.) {rho=reflectance(s.h.id,select(ct,ci,entry));}
+        var mirror=reflect(d,norm);let through=eta*d+(eta*ci-ct)*norm;
+        walked+=s.h.t*select(inv,1.,entry);
+        if(entry && m.lamp.x>0.) {
+            let clean=clearShare(m,p,ci,walked*pitch);
+            if(depth==0u && clean<1.) {
+                let v=dust(p,norm,m.cone.x,time,vec2f(draw(n,k+1u),draw(n,k+2u)));
+                s.sum+=s.weight*(1.-clean)*saturate(m.base.xyz)*v;
+            }
+            s.weight*=clean;
+        }
+        if(!entry) {s.weight*=exp(-m.medium.xyz*s.h.t);}
+        let choose=draw(n,k);let leg=m.cone.x/max(1.e-6,ct);
+        let rear=p+leg*through;let back=rear+leg*reflect(through,norm);
+        if(entry && m.cone.y>0. && onFace(m,rear) && onFace(m,back)) {
+            if(m.cone.z>0.) {mirror=ripple(m,d,norm,draw(n,k+3u),draw(n,k+4u));}
+            let beer=exp(-m.medium.xyz*leg);
+            var front=rho;let transmit=(1.-rho)*(1.-rho)*beer;
+            var ghost=transmit*rho*beer;let tail=(1.-rho)*rho*rho*beer*beer;
+            if(depth==0u) {
+                for(var j=0u;j<2u;j++) {
+                    let light=paneLight(Ray(offset(select(p,back,j==1u),norm),mirror),
+                                          time,pitch,walked+select(0.,2.*leg*inv,j==1u));
+                    if(light.w!=0.) {
+                        s.sum+=s.weight*select(front,ghost,j==1u)*light.xyz;
+                        if(j==1u) {ghost=vec3f(0);} else {front=vec3f(0);}
+                    }
+                }
+            }
+            let a=peak(front);
+            let b=peak(ghost);
+            let c=peak(transmit);
+            let t=peak(tail);
+            let total=a+b+c+t;let pick=choose*total;
+            if(pick<a+b) {
+                let second=pick>=a;
+                s.weight*=select(front,ghost,second)*(total/max(1.e-20,select(a,b,second)));
+                s.r=Ray(offset(select(p,back,second),norm),mirror);
+                if(second) {walked+=2.*leg*inv;}
+                s.mask=4u;s.pdf=0.;
+            } else if(pick<a+b+c || t==0.) {
+                s.weight*=transmit*(total/max(c,1.e-20));
+                s.r.o=offset(rear,-norm);
+                walked+=leg*inv;
+            } else {
+                s.weight*=tail*(total/t);
+                s.r=Ray(offset(back,-norm),through);
+                walked+=2.*leg*inv;
+            }
+        } else {
+            let chance=saturate(luma(rho));
+            let turn=ct<=0. || choose<chance;
+            s.weight*=select((1.-rho)/max(1.-chance,1.e-8),rho/max(chance,1.e-8),turn);
+            s.r=Ray(offset(p,select(-norm,norm,turn)),unit(select(through,mirror,turn)));
+            if(turn) {s.mask=4u;}
+            s.pdf=0.;
+        }
+        s.h=intersect(s.r,time,s.mask,far);
+        if(hasFire) {
+            let v=flame(s.r,s.h.t,time,draw(n,k+5u),select(vec3f(1),share,s.pdf>0.));
+            s.sum+=s.weight*v.xyz;
+            s.weight*=v.w;
+        }
+        if(hasAir && dot(s.r.d,norm)*select(-1.,1.,entry)>0.) {
+            s.weight*=attenuation(s.r.o,s.r.d,s.h.t,hash32(n.seed+k+n.sample*53u));
+        }
+    }
+    if(s.h.id!=none) {
+        if(objects[s.h.id].finish.w==-4.) {
+            s.weight=vec3f(0);
+            s.h.id=none;
+            return s;
+        }
+        s.r.o-=walked*s.r.d;s.h.t+=walked;
+    }
+    return s;
+}
+
+// As in pt_glint, use the next bounce's sample keys for a cover. If the
+// continuation does not terminate on light, discard the probe entirely.
+fn glint(r:Ray,time:f32,n:Net,depth:u32,mask:u32,width:f32,pitch:f32)->vec4f {
+    if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
+    let hit=intersect(r,time,mask,far);
+    let sky=cam.shutter.z>0.;
+    var s=Segment(r,hit,mask,vec3f(1),vec3f(0),0.);
+    if(hasPane && depth==0u && sky && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.) {
+        s=panes(s,time,n,1u,pitch,vec3f(1),true);
+    }
+    let light=terminal(s.r,s.h,time,sky,width+pitch*s.h.t);
+    let trans=attenuation(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+(depth+1u)*12u));
+    return vec4f(light.xyz*s.weight*trans,light.w);
+}

@@ -1,0 +1,638 @@
+/// Loudness metering, safe gain planning, and guarded master bounce.
+///
+/// Performs EBU R128 measurement over the
+/// pre-encode mix, project-wide gain/ceiling planning, and guarded WAV masters.
+namespace bloodshot
+priv const PROJ_LD_BLOCK: i64 = 19200
+@derive(Copy)
+pub struct ProjLdDec { pub neg: bool, pub coeff: i64, pub scale: u32 }
+pub struct ProjLdSig { pub path: str, pub sig: str }
+pub struct ProjLdArgs {
+    pub start: str,
+    pub end: Option<str>,
+    pub target: f64,
+    pub target_json: PJson,
+    pub ceiling: f64,
+    pub ceiling_json: PJson,
+    pub master_out: Option<str>,
+    pub emit_ops: bool
+}
+
+priv fn proj_ld_io_err(kind: std.sys.IoKind, prog: str) -> ProjError {
+    proj_failed(proj_io_errno_message(kind, prog, "cannot run ${prog}"))
+}
+/// Exact `loudness._meter(inputs, mix, samples)`: returns (integrated or None, peak or None).
+priv fn proj_ld_meter(inputs: [str], mix: str, samples: i64) -> (Option<f64>, Option<f64>)
+    needs { std.sys.Process } fails { ProjError } {
+    if mix == "[silence]" { return (.None, .None) }
+    let fc: Option<u64> = .None
+    for i in 0..inputs.len() {
+        if inputs[i] == "-filter_complex" {
+            fc = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = fc else { fail proj_failed("'-filter_complex' is not in list") }
+    let suffix =
+        ";${mix}aformat=sample_fmts=fltp:sample_rates=${PROJ_RF_HZ}:channel_layouts=stereo,ebur128=metadata=1:framelog=quiet,aresample=${4 * PROJ_RF_HZ}:osf=dbl,astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level+Number_of_samples,ametadata=mode=print:file=-[meter]"
+    let cmd = std.sys.command("ffmpeg")
+    let rest: Vec<str> = []
+    proj_rf_push_strs(
+        mut rest,
+        ["-v", "error", "-nostdin", "-xerror", "-copyts", "-start_at_zero", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04"]
+    )
+    for i in 0..inputs.len() { rest.push(if i == idx + 1 { "${inputs[i]}${suffix}" } else { inputs[i].clone() }) }
+    proj_rf_push_strs(mut rest, ["-map", "[meter]", "-f", "null", "-"])
+    cmd.args = rest
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let ran = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail proj_ld_io_err(kind, "ffmpeg") }
+    let integrated_s: Option<str> = .None
+    let peak_s: Option<str> = .None
+    let count_s: Option<str> = .None
+    let errs: Vec<str> = []
+    let text = ran.stdout.clone()
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = text.find_byte_in(pos, n, 0x0au8)
+        let line = text[pos..nl].clone()
+        pos = if nl < n { nl + 1 } else { n }
+        let stripped = line.trim()
+        let eq = stripped.find_byte_in(0, stripped.len(), '=')
+        let has_eq = eq < stripped.len()
+        let key = if has_eq { stripped[0..eq].clone() } else { stripped.clone() }
+        let value = if has_eq { stripped[(eq + 1)..stripped.len()].clone() } else { "" }
+        if key == "lavfi.r128.I" { integrated_s = .Some(value) }
+        else if key == "lavfi.astats.Overall.Peak_level" { peak_s = .Some(value) }
+        else if key == "lavfi.astats.Overall.Number_of_samples" { count_s = .Some(value) }
+        else if !(line.starts_with("frame:") || line.starts_with("lavfi.")) {
+            let msg = stripped.clone()
+            let clipped = if msg.len() > 300 { msg[(msg.len() - 300)..msg.len()].clone() } else { msg }
+            if errs.len() >= 4 {
+                errs[0] = errs[1].clone()
+                errs[1] = errs[2].clone()
+                errs[2] = errs[3].clone()
+                errs[3] = clipped
+            }
+            else { errs.push(clipped) }
+        }
+    }
+    let ok_exit = false
+    if ran.status is std.sys.Exit.Code { code: 0u8 } { ok_exit = true }
+    if !ok_exit {
+        let detail = proj_rf_join(errs.view_of(), "\n")
+        if detail.len() == 0 { fail proj_problem("meter_failed", "audio", "FFmpeg metering failed") }
+        fail proj_problem("meter_failed", "audio", detail)
+    }
+    let count_val = std.f64.NAN
+    if count_s is .Some(cs) { if proj_ld_py_float(cs) is .Some(v) { count_val = v } }
+    if !(count_val == (4 * samples).to_f64()) { fail proj_problem("meter_failed", "audio", "invalid or incomplete FFmpeg loudness data") }
+    let peak_val = std.f64.NAN
+    if peak_s is .Some(ps) { if proj_ld_py_float(ps) is .Some(v) { peak_val = v } }
+    let integrated_val = -70.0
+    if samples >= PROJ_LD_BLOCK {
+        integrated_val = std.f64.NAN
+        if integrated_s is .Some(is) { if proj_ld_py_float(is) is .Some(v) { integrated_val = v } }
+    }
+    if !std.f64.is_finite(integrated_val) || !(std.f64.is_finite(peak_val) || peak_val == std.f64.NEG_INFINITY) {
+        fail proj_problem("meter_failed", "audio", "invalid or incomplete FFmpeg loudness data")
+    }
+    let integ: Option<f64> = if integrated_val > -70.0 { .Some(integrated_val) } else { .None }
+    let peak_out: Option<f64> = if peak_val == std.f64.NEG_INFINITY { .None } else { .Some(peak_val) }
+    (integ, peak_out)
+}
+@derive(Copy)
+priv struct ProjLdMeasureSpec { rate: Rational, start: i64, end: i64 }
+priv fn proj_ld_measure(doc: PJson, media: [ProjMediaMetadata], spec: ProjLdMeasureSpec, bounce: Option<str>)
+    -> (Option<f64>, Option<f64>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let samples = proj_rf_sample(spec.rate, spec.end)? - proj_rf_sample(spec.rate, spec.start)?
+    let mixed = proj_mux_mix(pjson_clone(doc), media, spec.rate, spec.start, spec.end)?
+    let inputs = mixed.0
+    let mix = mixed.1
+    if bounce is .Some(bp) {
+        if inputs.len() == 0 { fail proj_failed("mix has no filter graph") }
+        let last = inputs.len() - 1
+        inputs[last] = "${inputs[last]};${mix}asplit[dry][bounce]"
+        proj_rf_push_strs(mut inputs, ["-map", "[bounce]", "-f", "f32le", bp.clone()])
+        return proj_ld_meter(inputs.view_of(), "[dry]", samples)?
+    }
+    proj_ld_meter(inputs.view_of(), mix, samples)?
+}
+/// Exact `loudness._gain`: one project-wide delta in hundredths and its limit.
+priv fn proj_ld_gain(gains: [ProjLdDec], integrated: f64, peak: f64, target: f64, ceiling: f64)
+    -> (Option<ProjLdDec>, Option<str>) fails { ProjError } {
+    let wanted = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_floatval(target)?, proj_ld_dec_floatval(integrated)?), 0u8)
+    if wanted >= -5 && wanted <= 5 { wanted = 0 }
+    let cap = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_floatval(ceiling)?, proj_ld_dec_floatval(peak)?), 1u8) - 1
+    let min_g = gains[0]
+    let max_g = gains[0]
+    for i in 1..gains.len() {
+        if proj_ld_dec_cmp(gains[i], min_g) < 0 { min_g = gains[i] }
+        if proj_ld_dec_cmp(gains[i], max_g) > 0 { max_g = gains[i] }
+    }
+    let low = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_int(-120), min_g), 2u8)
+    let high = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_int(36), max_g), 1u8)
+    if cap < low { return (.None, .Some("clip_gain")) }
+    let delta = wanted
+    if cap < delta { delta = cap }
+    if high < delta { delta = high }
+    if delta < low { delta = low }
+    let limit: Option<str> = if delta == wanted { .None } else if delta == cap { .Some("true_peak") } else { .Some("clip_gain") }
+    let out = ProjLdDec { neg: delta < 0, coeff: if delta < 0 { -delta } else { delta }, scale: 2 }
+    (.Some(out), limit)
+}
+priv fn proj_ld_unavailable(result: PJson, staged: bool, emit_ops: bool, status: str, reason: str) -> PJson fails { ProjError } {
+    if staged { fail proj_problem(status, "master-out", reason) }
+    if emit_ops { fail proj_problem(status, "emit-ops", reason) }
+    let entries = pjson_obj_entries(result)
+    pjson_obj_push(mut entries, "status", PJson.Str(status.clone()))
+    PJson.Obj(move entries)
+}
+priv fn proj_ld_master_file(staged: str, bounce: str, result: PJson, rate: Rational, peak: f64)
+    -> PJson needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let samples = pjson_get_i64(result, "samples") ?? 0
+    let end_frame = match pjson_get(result, "range") ?? PJson.Null { .Arr(items) => pjson_as_i64(items[1]) ?? 0, _ => 0i64 }
+    let .Some(st) = proj_sv_stat_follow(bounce) else {
+        fail proj_problem("failed", "", "[Errno 2] No such file or directory: '${bounce}'")
+    }
+    proj_require(st.len == (samples * 8).to_u64(), "audio", "incomplete stereo mix")?
+    let length = try {
+        let unit = rat_div(rat_from_i64(PROJ_RF_HZ), rate)?
+        rat_ceil(rat_mul(rat_from_i64(end_frame), unit)?)
+    } catch { RationalError { .. } => fail proj_failed("rational overflow") }
+    let target = pjson_py_num(pjson_get(result, "target_lufs") ?? PJson.Null) ?? 0.0
+    let ceiling = pjson_py_num(pjson_get(result, "ceiling_dbtp") ?? PJson.Null) ?? 0.0
+    let integrated_in = pjson_py_num(pjson_get(result, "integrated_lufs") ?? PJson.Null) ?? 0.0
+    let true_peak_in = pjson_py_num(pjson_get(result, "true_peak_dbtp") ?? PJson.Null) ?? 0.0
+    let gain = target - integrated_in
+    let limit = ceiling - 0.03
+    let int_opt: Option<f64> = .None
+    let peak_opt: Option<f64> = .None
+    for _ in 0..5u64 {
+        let filters: Vec<str> = []
+        let gain_s = std.text.fmt_f64_fixed(gain, 8)
+        filters.push("volume=${gain_s}dB:precision=double")
+        let limited = peak + gain > ceiling
+        if limited {
+            let lim = std.f64.pow(10.0, limit / 20.0)
+            let lim_s = proj_py_float(lim)?
+            filters.push("alimiter=limit=${lim_s}:attack=5:release=50:level=0:latency=1")
+        }
+        if length > samples { filters.push("apad=pad_len=1") }
+        let cmd = std.sys.command("ffmpeg")
+        cmd.args = ["-v", "error", "-nostdin", "-xerror", "-y", "-protocol_whitelist", "file", "-f", "f32le", "-ar", "${PROJ_RF_HZ}",
+            "-ac", "2", "-i", bounce.clone(), "-af", proj_rf_join(
+                filters.view_of(),
+                ","
+            ), "-c:a", "pcm_s24le", "-rf64", "auto", staged.clone()]
+        let ran = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail proj_ld_io_err(kind, "ffmpeg") }
+        let ok = false
+        if ran.status is std.sys.Exit.Code { code: 0u8 } { ok = true }
+        if !ok {
+            let err = ran.stderr.clone()
+            let detail = if err.len() > 1200 { err[(err.len() - 1200)..err.len()].clone() } else { err }
+            fail proj_problem("master_failed", "audio", detail)
+        }
+        let meter_inputs: Vec<str> = ["-protocol_whitelist", "file", "-i", staged.clone(), "-filter_complex", "[1:a:0]anull[wav]"]
+        let measured = proj_ld_meter(meter_inputs.view_of(), "[wav]", length)?
+        int_opt = measured.0
+        peak_opt = measured.1
+        if int_opt.is_none() || peak_opt.is_none() { break }
+        let integ = int_opt ?? 0.0
+        let tpk = peak_opt ?? 0.0
+        if std.f64.abs(integ - target) <= 0.05 && tpk <= ceiling {
+            let entries = pjson_obj_entries(result)
+            pjson_obj_push(mut entries, "status", PJson.Str("ok"))
+            pjson_obj_push(mut entries, "wav_samples", PJson.Int(length))
+            pjson_obj_set(mut entries, "gain_db", PJson.Float(proj_ld_round_nd(gain, 6)))
+            let lim_pj = if limited { PJson.Float(proj_ld_round_nd(limit, 6)) } else { PJson.Null }
+            pjson_obj_push(mut entries, "limiter_db", move lim_pj)
+            pjson_obj_push(mut entries, "input_lufs", PJson.Float(integrated_in))
+            pjson_obj_push(mut entries, "input_dbtp", PJson.Float(true_peak_in))
+            pjson_obj_set(mut entries, "integrated_lufs", PJson.Float(integ))
+            pjson_obj_set(mut entries, "true_peak_dbtp", PJson.Float(tpk))
+            return PJson.Obj(move entries)
+        }
+        gain += target - integ
+        if tpk > ceiling { if limited { limit -= tpk - ceiling + 0.03 } else { gain -= tpk - ceiling + 0.001 } }
+    }
+    let ev_int = if int_opt is .Some(v) { PJson.Float(v) } else { PJson.Null }
+    let ev_peak = if peak_opt is .Some(v) { PJson.Float(v) } else { PJson.Null }
+    let p1 = proj_problem("infeasible", "master-out", "could not meet both loudness and true peak limits")
+    let p2 = proj_problem_with(move p1, "integrated_lufs", move ev_int)
+    fail proj_problem_with(move p2, "true_peak_dbtp", move ev_peak)
+}
+priv fn proj_ld_master_ops(doc: PJson, media: [ProjMediaMetadata], path: str) -> (str, PJson) fails { ProjError } {
+    let used = Set.new<str>()
+    if pjson_get(doc, "media") is .Some(mv) {
+        if mv is .Obj(entries) { for i in 0..entries.len() { let _ = used.insert(entries[i].key.clone()) } }
+    }
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    for i in 0..clips.len() { let _ = used.insert(pjson_get_str(clips[i], "id") ?? "") }
+    let name = "master"
+    let idx = 1i64
+    while used.contains(name.clone()) {
+        idx += 1
+        name = "master${idx}"
+    }
+    let tracks = Set.new<i64>()
+    for i in 0..clips.len() { let _ = tracks.insert(pjson_get_i64(clips[i], "track") ?? 0) }
+    let track: Option<i64> = .None
+    for t in 0..65536i64 {
+        if !tracks.contains(t) {
+            track = .Some(t)
+            break
+        }
+    }
+    let .Some(trk) = track else { fail proj_problem("invalid", "clips", "need an unused track for the master") }
+    let batch: Vec<PJson> = []
+    let ge: Vec<PJsonEntry> = []
+    pjson_obj_push(mut ge, "op", PJson.Str("guard"))
+    pjson_obj_push(mut ge, "revision", PJson.Str(proj_revision(pjson_clone(doc))?))
+    batch.push(PJson.Obj(move ge))
+    let me: Vec<PJsonEntry> = []
+    pjson_obj_push(mut me, "op", PJson.Str("media"))
+    pjson_obj_push(mut me, "id", PJson.Str(name.clone()))
+    pjson_obj_push(mut me, "path", PJson.Str(path.clone()))
+    batch.push(PJson.Obj(move me))
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let src = pjson_get_str(c, "src") ?? ""
+        let .Some(mi) = proj_media_index(media, src) else { fail proj_failed("unknown media: ${src}") }
+        let item = media[mi]
+        let enabled = pjson_truthy(pjson_get(c, "audio") ?? PJson.Bool(true))
+        if !(item.audio && enabled) { continue }
+        let fields: Vec<PJsonEntry> = []
+        pjson_obj_push(mut fields, "audio", PJson.Bool(false))
+        if !item.video { pjson_obj_push(mut fields, "video", PJson.Bool(false)) }
+        if pjson_get(c, "ramp") is .Some(rv) {
+            if rv is .Obj(re) {
+                let filtered: Vec<PJsonEntry> = []
+                for k in 0..re.len() {
+                    if re[k].key != "sound" { pjson_obj_push(mut filtered, re[k].key.clone(), pjson_clone(re[k].value)) }
+                }
+                pjson_obj_push(mut fields, "ramp", PJson.Obj(move filtered))
+            } else { pjson_obj_push(mut fields, "ramp", pjson_clone(rv)) }
+        }
+        let se: Vec<PJsonEntry> = []
+        pjson_obj_push(mut se, "op", PJson.Str("set"))
+        pjson_obj_push(mut se, "id", PJson.Str(pjson_get_str(c, "id") ?? ""))
+        pjson_obj_push(mut se, "fields", PJson.Obj(move fields))
+        batch.push(PJson.Obj(move se))
+    }
+    let ce: Vec<PJsonEntry> = []
+    pjson_obj_push(mut ce, "id", PJson.Str(name.clone()))
+    pjson_obj_push(mut ce, "src", PJson.Str(name.clone()))
+    pjson_obj_push(mut ce, "track", PJson.Int(trk))
+    pjson_obj_push(mut ce, "at", PJson.Int(0))
+    pjson_obj_push(mut ce, "in", PJson.Int(0))
+    pjson_obj_push(mut ce, "duration", PJson.Int(proj_extent(pjson_clone(doc))))
+    pjson_obj_push(mut ce, "audio", PJson.Bool(true))
+    pjson_obj_push(mut ce, "video", PJson.Bool(false))
+    let ae: Vec<PJsonEntry> = []
+    pjson_obj_push(mut ae, "op", PJson.Str("add"))
+    pjson_obj_push(mut ae, "clip", PJson.Obj(move ce))
+    batch.push(PJson.Obj(move ae))
+    (name, PJson.Arr(move batch))
+}
+/// Exact `loudness.loudness`: measure the selection and plan gains or a master.
+priv fn proj_ld_loudness(doc: PJson, media: [ProjMediaMetadata], args: ProjLdArgs, staged: Option<str>) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    proj_require(
+        std.f64.is_finite(args.target) && args.target >= -70.0 && args.target <= -5.0,
+        "target",
+        "expected a finite number in -70..-5"
+    )?
+    proj_require(
+        std.f64.is_finite(args.ceiling) && args.ceiling >= -9.0 && args.ceiling <= 0.0,
+        "ceiling",
+        "expected a finite number in -9..0"
+    )?
+    let total = proj_extent(pjson_clone(doc))
+    let rate = proj_rate_of(pjson_clone(doc))?
+    let start = proj_frame_at(args.start, pjson_clone(doc))?
+    let end = if args.end is .Some(es) { proj_frame_at(es, pjson_clone(doc))? } else { total }
+    proj_require(
+        (start >= 0 && start < end && end <= total) || (start == total && total == 0 && args.end.is_none()),
+        "range",
+        "expected a nonempty range within [0,${total})"
+    )?
+    proj_require(
+        staged.is_none() || (start == 0 && end == total),
+        "range",
+        "--master-out requires the whole project; omit --from and --to"
+    )?
+    let samples = proj_rf_sample(rate, end)? - proj_rf_sample(rate, start)?
+    let rev = proj_revision(pjson_clone(doc))?
+    let result: Vec<PJsonEntry> = []
+    pjson_obj_push(mut result, "revision", PJson.Str(rev.clone()))
+    pjson_obj_push(mut result, "stage", PJson.Str("pre_encode"))
+    pjson_obj_push(mut result, "range", PJson.Arr([PJson.Int(start), PJson.Int(end)]))
+    pjson_obj_push(mut result, "samples", PJson.Int(samples))
+    pjson_obj_push(mut result, "target_lufs", pjson_clone(args.target_json))
+    pjson_obj_push(mut result, "ceiling_dbtp", pjson_clone(args.ceiling_json))
+    pjson_obj_push(mut result, "integrated_lufs", PJson.Null)
+    pjson_obj_push(mut result, "true_peak_dbtp", PJson.Null)
+    pjson_obj_push(mut result, "gain_db", PJson.Null)
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    let gain_ids: Vec<str> = []
+    let gain_vals: Vec<ProjLdDec> = []
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let enabled = pjson_truthy(pjson_get(c, "audio") ?? PJson.Bool(true))
+        let src = pjson_get_str(c, "src") ?? ""
+        let .Some(mi) = proj_media_index(media, src) else { fail proj_failed("unknown media: ${src}") }
+        if !(enabled && media[mi].audio) { continue }
+        gain_ids.push(pjson_get_str(c, "id") ?? "")
+        gain_vals.push(proj_ld_dec_of(pjson_get(c, "gain_db") ?? PJson.Int(0))?)
+    }
+    if gain_ids.len() == 0 {
+        return proj_ld_unavailable(PJson.Obj(move result), staged.is_some(), args.emit_ops, "no_audio", "project has no enabled audio")?
+    }
+    let bounce: Option<str> = if staged is .Some(sp) {
+        let suf = proj_sv_suffix(sp)
+        let base = sp[0..(sp.len() - suf.len())].clone()
+        .Some("${base}.f32")
+    } else { .None }
+    let m1 = proj_ld_measure(pjson_clone(doc), media, ProjLdMeasureSpec { rate, start, end }, bounce)?
+    if m1.1.is_none() {
+        return proj_ld_unavailable(PJson.Obj(move result), staged.is_some(), args.emit_ops, "silence", "the selected mix is silent")?
+    }
+    let peak = m1.1 ?? 0.0
+    pjson_obj_set(mut result, "true_peak_dbtp", PJson.Float(proj_ld_round_nd(peak, 3)))
+    if samples < PROJ_LD_BLOCK {
+        return proj_ld_unavailable(
+            PJson.Obj(move result),
+            staged.is_some(),
+            args.emit_ops,
+            "too_short",
+            "select at least 400 ms to estimate integrated loudness"
+        )?
+    }
+    if m1.0.is_none() {
+        return proj_ld_unavailable(
+            PJson.Obj(move result),
+            staged.is_some(),
+            args.emit_ops,
+            "below_gate",
+            "the selected mix is below the R128 loudness gate"
+        )?
+    }
+    let integrated = m1.0 ?? 0.0
+    pjson_obj_set(mut result, "integrated_lufs", PJson.Float(integrated))
+    if staged is .Some(sp) {
+        return proj_ld_master_file(sp.clone(), bounce ?? "", PJson.Obj(move result), rate, peak)?
+    }
+    let full_peak = peak
+    if !(start == 0 && end == total) {
+        let m2 = proj_ld_measure(pjson_clone(doc), media, ProjLdMeasureSpec { rate, start: 0, end: total }, .None)?
+        if m2.1.is_none() {
+            return proj_ld_unavailable(PJson.Obj(move result), false, args.emit_ops, "silence", "the whole project mix is silent")?
+        }
+        full_peak = m2.1 ?? 0.0
+    }
+    pjson_obj_set(mut result, "project_peak_dbtp", PJson.Float(proj_ld_round_nd(full_peak, 3)))
+    let peak_arg = if peak > full_peak { peak } else { full_peak }
+    let planned = proj_ld_gain(gain_vals.view_of(), integrated, peak_arg, args.target, args.ceiling)?
+    let limit_pj = match planned.1 { .Some(s) => PJson.Str(s.clone()), .None => PJson.Null }
+    pjson_obj_push(mut result, "limited_by", move limit_pj)
+    if planned.0.is_none() {
+        return proj_ld_unavailable(
+            PJson.Obj(move result),
+            false,
+            args.emit_ops,
+            "infeasible",
+            "the peak ceiling requires a clip gain below -120 dB"
+        )?
+    }
+    let gain_d = planned.0 ?? ProjLdDec { neg: false, coeff: 0, scale: 0 }
+    if args.emit_ops {
+        let batch: Vec<PJson> = []
+        let ge: Vec<PJsonEntry> = []
+        pjson_obj_push(mut ge, "op", PJson.Str("guard"))
+        pjson_obj_push(mut ge, "revision", PJson.Str(rev.clone()))
+        batch.push(PJson.Obj(move ge))
+        if gain_d.coeff != 0 {
+            for i in 0..gain_ids.len() {
+                let summed = proj_ld_dec_add(gain_vals[i], gain_d)
+                let fields: Vec<PJsonEntry> = []
+                pjson_obj_push(mut fields, "gain_db", PJson.Float(proj_ld_dec_float(summed)))
+                let se: Vec<PJsonEntry> = []
+                pjson_obj_push(mut se, "op", PJson.Str("set"))
+                pjson_obj_push(mut se, "id", PJson.Str(gain_ids[i].clone()))
+                pjson_obj_push(mut se, "fields", PJson.Obj(move fields))
+                batch.push(PJson.Obj(move se))
+            }
+        }
+        let out: Vec<PJsonEntry> = []
+        pjson_obj_push(mut out, "ops", PJson.Arr(move batch))
+        return PJson.Obj(move out)
+    }
+    let gain_f = proj_ld_dec_float(gain_d)
+    pjson_obj_set(mut result, "gain_db", PJson.Float(gain_f))
+    pjson_obj_push(mut result, "status", PJson.Str("ok"))
+    pjson_obj_push(mut result, "gain_scope", PJson.Str("project"))
+    pjson_obj_push(mut result, "predicted_lufs", PJson.Float(proj_ld_round_nd(integrated + gain_f, 3)))
+    pjson_obj_push(mut result, "predicted_project_dbtp", PJson.Float(proj_ld_round_nd(full_peak + gain_f, 3)))
+    PJson.Obj(move result)
+}
+priv fn proj_ld_resolve_out(path: str) -> str needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? "."
+    let name = std.path.file_name(path) ?? ""
+    std.path.join(std.sys.Fs.resolve(parent) ?? parent, name)
+}
+priv fn proj_ld_stat_sig(path: str) -> str needs { std.sys.Fs } {
+    if proj_sv_stat_follow(path) is .Some(st) {
+        return "${st.dev},${st.inode},${st.inode_hi},${st.len},${st.modified.ns},${st.changed.ns}"
+    }
+    "missing"
+}
+priv fn proj_ld_signatures(paths: [str]) -> Vec<ProjLdSig> needs { std.sys.Fs } {
+    let out: Vec<ProjLdSig> = []
+    for i in 0..paths.len() { out.push(ProjLdSig { path: paths[i].clone(), sig: proj_ld_stat_sig(paths[i].clone()) }) }
+    out
+}
+priv fn proj_ld_same_sigs(before: [ProjLdSig], paths: [str]) -> bool needs { std.sys.Fs } {
+    let after = proj_ld_signatures(paths)
+    if before.len() != after.len() { return false }
+    for i in 0..before.len() {
+        let found = for j in 0..after.len() {
+            if after[j].path == before[i].path && after[j].sig == before[i].sig { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+/// Exact `loudness.master`: guarded whole-project WAV master plus replacement ops.
+priv fn proj_ld_master(path: str, doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp], args: ProjLdArgs) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let raw_out = if args.master_out is .Some(s) { s.clone() } else { fail proj_failed("missing --master-out") }
+    let out = proj_output_path(raw_out)
+    let suffix = proj_sv_suffix(out)
+    proj_require(proj_ascii_lower(suffix) == ".wav", "master-out", "choose a new .wav file")?
+    let inputs: Vec<str> = []
+    let seen = Set.new<str>()
+    let deps = proj_dependencies(media, children)
+    for i in 0..deps.len() { proj_sv_push_unique(mut inputs, mut seen, deps[i].clone()) }
+    proj_sv_push_unique(mut inputs, mut seen, path)
+    let stamps = proj_ld_signatures(inputs.view_of())
+    let resolved_out = proj_ld_resolve_out(out)
+    let hit = proj_sv_is_symlink(out)
+    if !hit {
+        for i in 0..inputs.len() {
+            if resolved_out == inputs[i] {
+                hit = true
+                break
+            }
+        }
+    }
+    if !hit && proj_sv_stat_follow(out).is_some() {
+        for i in 0..inputs.len() {
+            if proj_sv_samefile(out, inputs[i].clone()) {
+                hit = true
+                break
+            }
+        }
+    }
+    if hit { fail proj_problem("protected_output", "out", "refusing to replace an input or symlink: ${out}") }
+    if proj_sv_stat_follow(out).is_some() { fail proj_problem("exists", "out", "use another output or pass --replace explicitly") }
+    let parent = proj_sv_parent(out)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot create output directory: ${parent}")
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("motion")
+    let dir = proj_sv_temp_dir(parent, pid, nonce)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let staged = std.path.join(dir, "output${suffix}")
+    let result = proj_ld_loudness(pjson_clone(doc), media, args, .Some(staged.clone()))?
+    let name_batch = proj_ld_master_ops(pjson_clone(doc), media, proj_portable(proj_ld_resolve_out(out), path))?
+    let name = name_batch.0
+    let batch = name_batch.1
+    let edited0 = proj_ops_apply(pjson_clone(doc), batch, false)?
+    let _ = proj_ops_inverse(pjson_clone(doc), pjson_clone(edited0))?
+    let media_entries = pjson_obj_entries(pjson_get(edited0, "media") ?? PJson.Null)
+    pjson_obj_set(mut media_entries, name, PJson.Str(staged.clone()))
+    let edited = pjson_with_field(edited0, "media", PJson.Obj(move media_entries))
+    let val2 = proj_validate_doc(pjson_clone(edited), proj_sv_parent(path), false)?
+    if (pjson_get_i64(result, "wav_samples") ?? 0) != (pjson_get_i64(result, "samples") ?? 0) {
+        let doc_rate = proj_rate_of(pjson_clone(doc))?
+        let doc_ext = proj_extent(pjson_clone(doc))
+        let mspec = ProjLdMeasureSpec { rate: doc_rate, start: 0, end: doc_ext }
+        let measured = proj_ld_measure(pjson_clone(edited), val2.media.view_of(), mspec, .None)?
+        let ok = false
+        if measured.0 is .Some(level) { if measured.1 is .Some(pk) { ok = std.f64.abs(level - args.target) <= 0.05 && pk <= args.ceiling } }
+        proj_require(ok, "audio", "trimmed master misses loudness or true peak limits")?
+    }
+    let digest = proj_fingerprint_file(staged)?
+    let staged_res = std.sys.Fs.resolve(staged) ?? staged.clone()
+    let deps2 = proj_dependencies(val2.media.view_of(), val2.children.view_of())
+    let current: Vec<str> = []
+    let cseen = Set.new<str>()
+    proj_sv_push_unique(mut current, mut cseen, path)
+    for i in 0..deps2.len() {
+        let d = deps2[i].clone()
+        if d != staged_res && d != staged { proj_sv_push_unique(mut current, mut cseen, d) }
+    }
+    proj_require(proj_ld_same_sigs(stamps.view_of(), current.view_of()), "audio", "input changed during mastering")?
+    let lfd = proj_sv_lock(parent)?
+    defer std.sys.close_quiet(move lfd)
+    let fresh = proj_read_json_file(path)?
+    let _ = proj_check_base(fresh, proj_revision(pjson_clone(doc))?)?
+    proj_sv_publish(staged, out, false)?
+    let entries = pjson_obj_entries(result)
+    pjson_obj_push(mut entries, "ops", batch)
+    pjson_obj_push(mut entries, "master_id", PJson.Str(name.clone()))
+    pjson_obj_push(mut entries, "master_out", PJson.Str(out.clone()))
+    pjson_obj_push(mut entries, "sha256", PJson.Str(digest.clone()))
+    PJson.Obj(move entries)
+}
+priv fn proj_ld_float_flag(args: [str], mut i: u64, flag: str) -> f64 fails { ProjError } {
+    let raw = proj_take_flag_val(args, mut i, flag)?
+    match proj_ld_py_float(raw) {
+        .Some(v) => v
+        .None => fail proj_problem("usage", "command", "argument ${flag}: invalid float value: '${raw}'; see bloodshot project --help")
+    }
+}
+/// Exact `bloodshot project loudness` reply: `ok: true` envelope, or raw ops with `--emit-ops`.
+priv fn proj_dispatch_loudness(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host, TextHost } fails { ProjError } {
+    let k: u64 = if args.len() > 0 && args[0] == "loudness" { 1 } else { 0 }
+    let pos: Vec<str> = []
+    let start_arg = "0"
+    let end_arg: Option<str> = .None
+    let target_f = -16.0
+    let ceiling_f = -1.0
+    let target_given = false
+    let ceiling_given = false
+    let master_out: Option<str> = .None
+    let emit_ops = false
+    let i = k
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1
+            continue
+        }
+        else if a == "--emit-ops" { emit_ops = true }
+        else if a == "--" {
+            i += 1
+            while i < args.len() {
+                pos.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        else if a == "--from" || a.starts_with("--from=") { start_arg = proj_take_flag_val(args, mut i, "--from")? }
+        else if a == "--to" || a.starts_with("--to=") { end_arg = .Some(proj_take_flag_val(args, mut i, "--to")?) }
+        else if a == "--target" || a.starts_with("--target=") {
+            target_f = proj_ld_float_flag(args, mut i, "--target")?
+            target_given = true
+        }
+        else if a == "--ceiling" || a.starts_with("--ceiling=") {
+            ceiling_f = proj_ld_float_flag(args, mut i, "--ceiling")?
+            ceiling_given = true
+        }
+        else if a == "--master-out" || a.starts_with("--master-out=") {
+            master_out = .Some(proj_take_flag_val(args, mut i, "--master-out")?)
+        }
+        else if a.starts_with("-") && a.len() > 1 { fail proj_delegate("flag ${a}") }
+        else { pos.push(a.clone()) }
+        i += 1
+    }
+    if pos.len() == 0 {
+        fail proj_problem("usage", "command", "the following arguments are required: project; see bloodshot project --help")
+    }
+    if pos.len() > 1 {
+        let extra: Vec<str> = []
+        for j in 1..pos.len() { extra.push(pos[j].clone()) }
+        let xtra = proj_rf_join(extra.view_of(), " ")
+        fail proj_problem("usage", "command", "unrecognized arguments: ${xtra}; see bloodshot project --help")
+    }
+    let target_json = if target_given { PJson.Float(target_f) } else { PJson.Int(-16) }
+    let ceiling_json = if ceiling_given { PJson.Float(ceiling_f) } else { PJson.Int(-1) }
+    let la = ProjLdArgs {
+        start: start_arg,
+        end: end_arg,
+        target: target_f,
+        target_json: move target_json,
+        ceiling: ceiling_f,
+        ceiling_json: move ceiling_json,
+        master_out: master_out,
+        emit_ops: emit_ops
+    }
+    let path = std.sys.Fs.resolve(pos[0].clone()) ?? pos[0].clone()
+    let base = std.path.parent(path) ?? "."
+    let doc = proj_read_json_file(path)?
+    let val = proj_validate_doc(pjson_clone(doc), base, false)?
+    let result = if la.master_out.is_some() {
+        proj_ld_master(path, doc, val.media.view_of(), val.children.view_of(), la)?
+    } else { proj_ld_loudness(doc, val.media.view_of(), la, .None)? }
+    let final_v = if emit_ops { pjson_get(result, "ops") ?? PJson.Null } else {
+        let entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut entries, "ok", PJson.Bool(true))
+        let re = pjson_obj_entries(result)
+        for j in 0..re.len() { pjson_obj_push(mut entries, re[j].key.clone(), pjson_clone(re[j].value)) }
+        PJson.Obj(move entries)
+    }
+    proj_json_encode(final_v)?
+}

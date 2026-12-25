@@ -1,0 +1,279 @@
+/// Dry-run plan and execution manifest JSON serialization.
+namespace farm
+
+priv struct PlannedCmdSpec { remote_root: str, safe_bin: str, mode: RenderMode }
+
+priv fn planned_command(
+    worker: WorkerSpec,
+    batch: Batch,
+    extra_args: [str],
+    env: Map<str, str>,
+    spec: PlannedCmdSpec,
+) -> str fails { Error } {
+    let keys = env_sorted_keys(env)
+    if worker.is_local {
+        let argv = build_binary_argv(
+            "<local-stage>/bin/${spec.safe_bin}",
+            "<local-stage>/out/b${batch.batch_id}",
+            batch.frames.view_of(),
+            extra_args,
+            spec.mode,
+        )
+        let q: Vec<str> = Vec.with_capacity(argv.len())
+        for i in 0..argv.len() { q.push(shlex_quote(argv[i])) }
+        let cmd = std.text.join(q, " ")
+        if keys.is_empty() { return cmd }
+        let pref: Vec<str> = Vec.with_capacity(keys.len())
+        for i in 0..keys.len() { pref.push("${keys[i]}=<redacted>") }
+        return "${std.text.join(pref, " ")} $cmd"
+    }
+    let redacted: Map<str, str> = Map.new()
+    for i in 0..keys.len() { redacted.insert(keys[i].clone(), "<redacted>") }
+    build_remote_render_command(spec.remote_root, spec.safe_bin, batch.batch_id, batch.frames.view_of(), extra_args, redacted, 0, spec.mode)?
+}
+
+priv fn resolve_worker_rroot(wk: WorkerSpec, default_remote: str) -> str {
+    match wk.remote_root {
+        .Some(r) => r.clone(),
+        .None => default_remote.clone(),
+    }
+}
+
+priv fn write_batch_summary(mut w: std.json.Writer, b: Batch) {
+    w.begin_object()
+    w.field_u64("batch_id", b.batch_id)
+    w.field_u64("count", b.frames.len())
+    w.field_str("range", format_frame_range(b.frames.view_of()))
+    w.end_object()
+}
+
+pub fn plan_to_dry_run_json(plan: FarmPlan) -> str needs { std.sys.Fs } fails { Error } {
+    let bin_name = posix_basename(plan.binary)
+    let safe_bin = sanitize_binary_name(bin_name)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("run_id", plan.run_id)
+    w.field_bool("dry_run", true)
+    w.field_str("binary", bin_name)
+    match plan.binary_arches {
+        .Some(arches) => j_field_str_slice(mut w, "binary_arches", arches.view_of()),
+        .None => w.field_null("binary_arches"),
+    }
+    w.field_str("schedule", plan.schedule)
+    w.field_u64("batch_size", plan.batch_size)
+    w.field_u64("requested_frames", plan.requested_frames.len())
+    w.field_u64("skipped_frames", plan.skipped_frames.len())
+    w.field_u64("remaining_frames", plan.pending_frames.len())
+    w.field_str("mode", render_mode_name(plan.mode))
+    w.field_str("format", output_format_name(plan.output_format))
+    w.field_str("out_dir", plan.out_dir)
+    w.field_bool("cas", plan.use_cas)
+    w.field_str("remote_cache", plan.remote_cache)
+    w.field_u64("cas_max_gb", plan.cas_max_gb)
+    j_field_str_slice(mut w, "exec_prefix", plan.exec_prefix.view_of())
+    j_field_str_slice(mut w, "extra_args", plan.extra_args.view_of())
+    let gkeys = env_sorted_keys(plan.global_env)
+    j_field_str_slice(mut w, "env_keys", gkeys.view_of())
+
+    let total_bytes = 0u64
+    let asset_paths: Vec<str> = Vec.with_capacity(plan.assets.len())
+    for i in 0..plan.assets.len() {
+        let a = plan.assets[i]
+        if stat_follow_opt(a.path) is .Some(st) { total_bytes += st.len }
+        asset_paths.push(a.rel.clone())
+    }
+    w.key("assets")
+    w.begin_object()
+    w.field_u64("count", plan.assets.len())
+    w.field_u64("total_bytes", total_bytes)
+    j_field_str_slice(mut w, "paths", asset_paths.view_of())
+    w.end_object()
+
+    w.key("queue_batches")
+    w.begin_array()
+    if plan.schedule == "queue" {
+        for i in 0..plan.shared_batches.len() {
+            write_batch_summary(mut w, plan.shared_batches[i])
+        }
+    }
+    w.end_array()
+
+    w.key("workers")
+    w.begin_array()
+    for idx in 0..plan.workers.len() {
+        let wk = plan.workers[idx]
+        let rroot = resolve_worker_rroot(wk, plan.default_remote)
+        let wenv = effective_worker_env(plan.global_env, wk, plan.global_oidn_lib)
+        let wkeys = env_sorted_keys(wenv)
+        let oidn_on = match wenv.get_view("BLOODSHOT_DENOISE") {
+            .Some(v) => v == "oidn",
+            .None => false,
+        }
+        let hb = plan.home_batches[idx]
+        let assigned = 0u64
+        for bi in 0..hb.len() { assigned += hb[bi].frames.len() }
+
+        w.begin_object()
+        w.field_str("name", wk.name)
+        w.field_str("host", wk.host)
+        j_field_opt_str(mut w, "user", wk.user)
+        w.field_u64("port", wk.port)
+        w.field_bool("local", wk.is_local)
+        w.field_f64("weight", wk.weight)
+        if wk.is_local { w.field_null("remote_root") } else { w.field_str("remote_root", rroot) }
+        w.field_bool("oidn_enabled", oidn_on)
+        j_field_str_slice(mut w, "env_keys", wkeys.view_of())
+        let cmd_spec = PlannedCmdSpec { remote_root: rroot.clone(), safe_bin: safe_bin.clone(), mode: render_mode_clone(plan.mode) }
+        if plan.schedule == "weighted" {
+            w.field_u64("assigned_frames", assigned)
+            w.key("batches")
+            w.begin_array()
+            for bi in 0..hb.len() { write_batch_summary(mut w, hb[bi]) }
+            w.end_array()
+            w.key("commands")
+            w.begin_array()
+            for bi in 0..hb.len() {
+                w.str(planned_command(wk, hb[bi], plan.extra_args.view_of(), wenv, cmd_spec)?)
+            }
+            w.end_array()
+        } else {
+            w.field_null("assigned_frames")
+            w.field_str("batches", "dynamic")
+            w.key("commands")
+            w.begin_array()
+            if !plan.shared_batches.is_empty() {
+                w.str(planned_command(wk, plan.shared_batches[0], plan.extra_args.view_of(), wenv, cmd_spec)?)
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    if plan.mux_path is .Some(mp) {
+        if plan.mux_fps is .Some(mf) {
+            let mcmd = build_mux_command("<tmp>/seq_%06d.png", mp, mf, plan.mux_crf, plan.mux_audio)
+            w.key("mux")
+            w.begin_object()
+            w.field_str("out", mp)
+            w.field_str("fps", mf)
+            w.field_u64("crf", plan.mux_crf)
+            j_field_opt_str(mut w, "audio", plan.mux_audio)
+            j_field_str_slice(mut w, "command", mcmd.view_of())
+            w.end_object()
+        } else {
+            w.field_null("mux")
+        }
+    } else {
+        w.field_null("mux")
+    }
+    w.end_object()
+    finish_pretty(move w)
+}
+
+pub struct Manifest {
+    pub version: u64
+    pub run_id: str
+    pub ok: bool
+    pub binary: str
+    pub binary_sha256: str
+    pub schedule: str
+    pub batch_size: u64
+    pub requested_frames: u64
+    pub skipped_frames: u64
+    pub rendered_frames: u64
+    pub failed_frames: u64
+    pub retries: u64
+    pub wall_s: f64
+    pub worker_sum_s: f64
+    pub render_sum_s: f64
+    pub speedup: f64
+    pub out_dir: str
+    pub mux: Option<str>
+    pub extra_args: Vec<str>
+    pub env_keys: Vec<str>
+    pub workers: Vec<WorkerStats>
+    pub errors: Vec<FarmError>
+}
+
+pub fn manifest_to_json(m: Manifest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", m.version)
+    w.field_str("run_id", m.run_id)
+    w.field_bool("ok", m.ok)
+    w.field_str("binary", m.binary)
+    w.field_str("binary_sha256", m.binary_sha256)
+    w.field_str("schedule", m.schedule)
+    w.field_u64("batch_size", m.batch_size)
+    w.field_u64("requested_frames", m.requested_frames)
+    w.field_u64("skipped_frames", m.skipped_frames)
+    w.field_u64("rendered_frames", m.rendered_frames)
+    w.field_u64("failed_frames", m.failed_frames)
+    w.field_u64("retries", m.retries)
+    w.field_f64("wall_s", m.wall_s)
+    w.field_f64("worker_sum_s", m.worker_sum_s)
+    w.field_f64("render_sum_s", m.render_sum_s)
+    w.field_f64("speedup", m.speedup)
+    w.field_str("out_dir", m.out_dir)
+    j_field_opt_str(mut w, "mux", m.mux)
+    j_field_str_slice(mut w, "extra_args", m.extra_args.view_of())
+    j_field_str_slice(mut w, "env_keys", m.env_keys.view_of())
+
+    w.key("workers")
+    w.begin_array()
+    for i in 0..m.workers.len() {
+        let ws = m.workers[i]
+        w.begin_object()
+        w.field_str("name", ws.worker.name)
+        w.field_str("host", ws.worker.host)
+        j_field_opt_str(mut w, "user", ws.worker.user)
+        w.field_u64("port", ws.worker.port)
+        w.field_bool("local", ws.worker.is_local)
+        w.field_f64("weight", ws.worker.weight)
+        match ws.preflight {
+            .Some(pf) => {
+                w.field_str("os", pf.os_name)
+                w.field_str("arch", pf.arch)
+                w.field_str("macos_version", pf.macos_version)
+                w.field_f64("free_disk_gib", pf.free_disk_gib)
+            },
+            .None => {
+                w.field_null("os")
+                w.field_null("arch")
+                w.field_null("macos_version")
+                w.field_null("free_disk_gib")
+            },
+        }
+        w.field_str("status", ws.status)
+        w.field_bool("staged", ws.staged)
+        w.field_u64("batches_completed", ws.batches_completed)
+        w.field_u64("batches_failed", ws.batches_failed)
+        w.field_u64("frames", ws.frames)
+        w.field_f64("stage_s", round_n(ws.stage_s, 3))
+        w.field_f64("render_s", round_n(ws.render_s, 3))
+        w.field_f64("transfer_s", round_n(ws.transfer_s, 3))
+        w.field_f64("elapsed_s", round_n(ws.elapsed_s, 3))
+        w.field_u64("cas_uploaded_blobs", ws.cas.uploaded_blobs)
+        w.field_u64("cas_reused_blobs", ws.cas.reused_blobs)
+        w.field_u64("cas_uploaded_bytes", ws.cas.uploaded_bytes)
+        j_field_opt_str(mut w, "error", ws.error)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("errors")
+    w.begin_array()
+    for i in 0..m.errors.len() {
+        let e = m.errors[i]
+        w.begin_object()
+        if e.worker is .Some(wn) { w.field_str("worker", wn) }
+        w.field_str("phase", e.phase)
+        if e.batch_id is .Some(bid) { w.field_u64("batch_id", bid) }
+        w.field_str("error", e.error)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    finish_pretty(move w)
+}

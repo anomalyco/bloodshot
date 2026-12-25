@@ -1,0 +1,568 @@
+/// Authenticated pure-binary baku.bin-rpc/1 (BKU1) client for running Baku sessions.
+///
+/// Enforces strict session-id and timeout checks,
+/// strict on-disk SessionRecord parsing, Darwin/Linux AF_UNIX endpoint limits,
+/// one fresh stream per RPC, heartbeat skipping, trailing-byte rejection and
+/// exact error codes/messages.
+namespace bloodshot
+
+priv struct ProjBwRecord {
+    session_id: str
+    socket_path: str
+    token: Option<str>
+    protocol: i64
+}
+
+priv fn proj_bw_is_ascii_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn proj_bw_validate_session(session: str) -> str fails { ProjBwError } {
+    if session.len() == 0u64 {
+        fail proj_bw_error("invalid session id: expected a non-empty string", "VALIDATION_ERROR")
+    }
+    if proj_bw_utf8_len(session) > PROJ_BW_SESSION_ID_MAX_LEN {
+        fail proj_bw_error(
+            "invalid session id ${proj_bw_repr_str(session)}: longer than ${PROJ_BW_SESSION_ID_MAX_LEN} bytes",
+            "VALIDATION_ERROR"
+        )
+    }
+    if !proj_bw_is_ascii_alnum(session.byte(0u64)) {
+        fail proj_bw_error("invalid session id ${proj_bw_repr_str(session)}: must start with an ASCII letter or digit", "VALIDATION_ERROR")
+    }
+    for i in 0..session.len() {
+        let b = session.byte(i)
+        if !(proj_bw_is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            fail proj_bw_error(
+                "invalid session id ${proj_bw_repr_str(session)}: only ASCII letters, digits, '.', '_' and '-'",
+                "VALIDATION_ERROR"
+            )
+        }
+    }
+    session.clone()
+}
+
+priv fn proj_bw_validate_timeout(timeout: f64) -> f64 fails { ProjBwError } {
+    if !std.f64.is_finite(timeout) || timeout <= 0.0 {
+        fail proj_bw_error("invalid timeout: expected a positive finite number of seconds", "VALIDATION_ERROR")
+    }
+    timeout
+}
+
+priv fn proj_bw_is_abs(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path)
+}
+
+priv fn proj_bw_abspath(path: str) -> str needs { std.sys.Fs } {
+    let norm = proj_tr_normpath(path)
+    if proj_bw_is_abs(norm) { return norm }
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    if norm == "." { return cwd }
+    proj_tr_normpath(std.path.join(cwd, norm))
+}
+
+priv fn proj_bw_home_dir() -> str needs { std.sys.Env } {
+    let win = std.os.target_os() == 2u8
+    if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
+        if !win || proj_bw_is_abs(h) { return h }
+    }
+    if win {
+        if std.sys.Env.var("USERPROFILE") is .Some(p) && p.len() > 0u64 { return p }
+        if std.sys.Env.var("HOMEDRIVE") is .Some(d) && d.len() > 0u64 {
+            if std.sys.Env.var("HOMEPATH") is .Some(q) && q.len() > 0u64 { return "$d$q" }
+        }
+    }
+    "/"
+}
+
+priv fn proj_bw_runtime_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BAKU_RUNTIME_DIR") is .Some(raw) && raw.len() > 0u64 {
+        return proj_bw_abspath(raw)
+    }
+    std.path.join(proj_bw_home_dir(), ".baku")
+}
+
+priv fn proj_bw_session_error(message: str, code: str, session: str) -> ProjBwError {
+    ProjBwError { message: message.clone(), code: code.clone(), fix_hint: .None, details: .None, session: .Some(session.clone()) }
+}
+
+priv fn proj_bw_record_problem(session: str, path: str, detail: str) -> ProjBwError {
+    proj_bw_session_error("session record $path is malformed: $detail", "PROTOCOL_ERROR", session)
+}
+
+priv fn proj_bw_kind_errno(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.Denied => std.os.EACCES,
+        std.sys.IoKind.Exists => std.os.EEXIST,
+        std.sys.IoKind.NotDir => std.os.ENOTDIR,
+        std.sys.IoKind.IsDir => std.os.EISDIR,
+        std.sys.IoKind.NotEmpty => std.os.ENOTEMPTY,
+        std.sys.IoKind.Invalid => std.os.EINVAL,
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => std.os.EPIPE,
+        std.sys.IoKind.UnexpectedEof => std.os.EIO,
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN,
+        std.sys.IoKind.Other { code } => code,
+    }
+}
+
+priv fn proj_bw_oserror(kind: std.sys.IoKind, name: str) -> str {
+    let code = proj_bw_kind_errno(kind)
+    let msg = kind.message()
+    if name.len() > 0u64 { "[Errno $code] $msg: '$name'" } else { "[Errno $code] $msg" }
+}
+
+priv fn proj_bw_perr_text(code: i64) -> str {
+    if code == PROJ_PERR_NOENT { return "[Errno ${std.os.ENOENT}] No such file or directory" }
+    if code == PROJ_PERR_EXIST { return "[Errno ${std.os.EEXIST}] File exists" }
+    if code == PROJ_PERR_LOOP { return "[Errno ${std.os.ELOOP}] Too many levels of symbolic links" }
+    if code == PROJ_PERR_NOTDIR { return "[Errno ${std.os.ENOTDIR}] Not a directory" }
+    if code == PROJ_PERR_ISDIR { return "[Errno ${std.os.EISDIR}] Is a directory" }
+    if code == PROJ_PERR_ACCES { return "[Errno ${std.os.EACCES}] Permission denied" }
+    if code == PROJ_PERR_NOTEMPTY { return "[Errno ${std.os.ENOTEMPTY}] Directory not empty" }
+    if code == PROJ_PERR_INVAL { return "[Errno ${std.os.EINVAL}] Invalid argument" }
+    if code == PROJ_PERR_PIPE { return "[Errno ${std.os.EPIPE}] Broken pipe" }
+    if code == PROJ_PERR_AGAIN { return "[Errno ${std.os.EAGAIN}] Resource temporarily unavailable" }
+    if code == PROJ_PERR_CONNREFUSED {
+        let e: i32 = if std.os.target_os() == 0u8 { 111i32 } else if std.os.target_os() == 2u8 { 10061i32 } else { 61i32 }
+        return "[Errno $e] Connection refused"
+    }
+    if code <= -2000i64 {
+        let e = (-2000i64 - code).to_i32()
+        let msg = (std.sys.IoKind.Other { code: e }).message()
+        return "[Errno $e] $msg"
+    }
+    "[Errno -1] connection error"
+}
+
+priv fn proj_bw_is_record_key(key: str) -> bool {
+    key == "session_id" || key == "socket_path" || key == "token" || key == "started_at"
+        || key == "log_file" || key == "last_snapshot_path" || key == "protocol"
+}
+
+priv fn proj_bw_join(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(items[i].clone())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn proj_bw_sort_strs(mut items: Vec<str>) {
+    let i: u64 = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && proj_str_cmp(items[j - 1u64].clone(), key) is Ordering.Greater {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn proj_bw_has(entries: [PJsonEntry], key: str) -> bool {
+    pjson_find(entries, key).is_some()
+}
+
+priv fn proj_bw_get(entries: [PJsonEntry], key: str) -> PJson {
+    if pjson_find(entries, key) is .Some(i) { pjson_clone(entries[i].value) } else { PJson.Null }
+}
+
+priv fn proj_bw_has_nonfinite(v: PJson) -> bool {
+    match v {
+        .Float(x) => !std.f64.is_finite(x),
+        .Arr(items) => {
+            for i in 0..items.len() { if proj_bw_has_nonfinite(pjson_clone(items[i])) { return true } }
+            false
+        }
+        .Obj(entries) => {
+            for i in 0..entries.len() { if proj_bw_has_nonfinite(pjson_clone(entries[i].value)) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn proj_bw_is_number(v: PJson) -> bool {
+    match v {
+        .Int(_) => true,
+        .BigInt(_) => true,
+        .Float(x) => std.f64.is_finite(x),
+        _ => false,
+    }
+}
+
+/// Read Baku's local on-disk SessionRecord to discover socket_path and token.
+priv fn proj_bw_read_record(session: str) -> ProjBwRecord
+    needs { std.sys.Fs, std.sys.Env } fails { ProjBwError, ProjError } {
+    let path = std.path.join(std.path.join(proj_bw_runtime_dir(), "sessions"), "$session.json")
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail proj_bw_session_error("session ${proj_bw_repr_str(session)} is not running: no record at $path", "NOT_FOUND", session)
+            }
+            fail proj_bw_session_error(
+                "cannot read session record $path: ${proj_bw_oserror(kind, path)}",
+                "CONNECTION_ERROR",
+                session
+            )
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(65537u64)
+    let n = try { std.sys.Fs.read_at(fd, 0u64, 65537u64, mut buf)? } catch {
+        std.sys.IoError { kind, .. } =>
+            fail proj_bw_session_error(
+                "cannot read session record $path: ${proj_bw_oserror(kind, path)}",
+                "CONNECTION_ERROR",
+                session
+            )
+    }
+    if n > 65536u64 {
+        fail proj_bw_session_error("oversized Baku session record", "PROTOCOL_ERROR", session)
+    }
+    let raw: Vec<u8> = []
+    let view = buf.view_of()
+    for i in 0..n { raw.push(view[i]) }
+    if raw.len() >= 3u64 && raw[0] == 0xefu8 && raw[1] == 0xbbu8 && raw[2] == 0xbfu8 {
+        fail proj_bw_record_problem(session, path, "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)")
+    }
+    match proj_bw_utf8_invalid(raw.view_of()) {
+        .Some(msg) => fail proj_bw_record_problem(session, path, msg),
+        .None => (),
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail proj_bw_record_problem(session, path, "invalid UTF-8")
+    }
+    let record = try { proj_parse_json(text)? } catch {
+        ProjError { code, field, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            let detail = if code == "invalid" && message == "duplicate JSON field" {
+                "duplicate JSON key ${proj_bw_repr_str(field)}"
+            } else if message.starts_with("not a JSON number: ") {
+                "non-finite JSON number ${message[19u64..message.len()]}"
+            } else {
+                message.clone()
+            }
+            fail proj_bw_record_problem(session, path, detail)
+        }
+    }
+    if proj_bw_has_nonfinite(pjson_clone(record)) {
+        fail proj_bw_record_problem(session, path, "outside finite float range")
+    }
+    let .Obj(entries) = record else {
+        fail proj_bw_session_error("session record $path is not an object", "PROTOCOL_ERROR", session)
+    }
+    let unknown: Vec<str> = []
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        if !proj_bw_is_record_key(key) { unknown.push(key.clone()) }
+    }
+    proj_bw_sort_strs(mut unknown)
+    if unknown.len() > 0u64 {
+        fail proj_bw_session_error(
+            "session record $path has unknown keys: ${proj_bw_join(unknown.view_of(), ", ")}",
+            "PROTOCOL_ERROR",
+            session
+        )
+    }
+    let required = ["session_id", "socket_path", "token", "started_at", "log_file"]
+    let missing: Vec<str> = []
+    for i in 0..5u64 {
+        if !proj_bw_has(entries.view_of(), required[i]) { missing.push(required[i].clone()) }
+    }
+    proj_bw_sort_strs(mut missing)
+    if missing.len() > 0u64 {
+        fail proj_bw_session_error(
+            "session record $path is missing keys: ${proj_bw_join(missing.view_of(), ", ")}",
+            "PROTOCOL_ERROR",
+            session
+        )
+    }
+    let sid_v = proj_bw_get(entries.view_of(), "session_id")
+    if !pjson_str_eq(pjson_clone(sid_v), session) {
+        fail proj_bw_session_error(
+            "session record $path names ${proj_bw_py_repr_json(sid_v)}, not ${proj_bw_repr_str(session)}",
+            "PROTOCOL_ERROR",
+            session
+        )
+    }
+    let sp_v = proj_bw_get(entries.view_of(), "socket_path")
+    let sp_s = pjson_as_str(pjson_clone(sp_v)) ?? ""
+    if !pjson_is_str(pjson_clone(sp_v)) || sp_s.len() == 0u64 {
+        fail proj_bw_session_error("session record $path has no socket path", "PROTOCOL_ERROR", session)
+    }
+    if sp_s.find_byte_in(0u64, sp_s.len(), 0u8) < sp_s.len() {
+        fail proj_bw_session_error("session record $path has a socket path with a NUL", "PROTOCOL_ERROR", session)
+    }
+    let tok_v = proj_bw_get(entries.view_of(), "token")
+    if !pjson_is_str(pjson_clone(tok_v)) {
+        fail proj_bw_session_error("session record $path has a non-string token", "PROTOCOL_ERROR", session)
+    }
+    let tok_s = pjson_as_str(tok_v) ?? ""
+    let token: Option<str> = if tok_s.len() > 0u64 { .Some(tok_s) } else { .None }
+    let started_v = proj_bw_get(entries.view_of(), "started_at")
+    if !proj_bw_is_number(pjson_clone(started_v)) {
+        fail proj_bw_session_error("session record $path has a non-finite started_at", "PROTOCOL_ERROR", session)
+    }
+    let log_v = proj_bw_get(entries.view_of(), "log_file")
+    let log_s = pjson_as_str(pjson_clone(log_v)) ?? ""
+    if !pjson_is_str(pjson_clone(log_v)) || log_s.len() == 0u64 {
+        fail proj_bw_session_error("session record $path has no log path", "PROTOCOL_ERROR", session)
+    }
+    if proj_bw_has(entries.view_of(), "last_snapshot_path") {
+        let last_v = proj_bw_get(entries.view_of(), "last_snapshot_path")
+        if !pjson_is_null(pjson_clone(last_v)) && !pjson_is_str(pjson_clone(last_v)) {
+            fail proj_bw_session_error("session record $path has a non-string last_snapshot_path", "PROTOCOL_ERROR", session)
+        }
+    }
+    let proto_v = if proj_bw_has(entries.view_of(), "protocol") {
+        proj_bw_get(entries.view_of(), "protocol")
+    } else {
+        PJson.Int(0)
+    }
+    let proto_valid = false
+    let proto_num: i64 = 0i64
+    let proto_text = ""
+    let proto_json = PJson.Int(0)
+    match proto_v {
+        .Int(n) => {
+            if n >= 0i64 {
+                proto_valid = true
+                proto_num = n
+                proto_text = "$n"
+                proto_json = PJson.Int(n)
+            }
+        }
+        .BigInt(s) => {
+            if s.len() > 0u64 && s.byte(0u64) != 45u8 {
+                proto_valid = true
+                proto_text = s.clone()
+                proto_json = PJson.BigInt(s.clone())
+                if s == "0" { proto_num = 0i64 } else if s == "6" { proto_num = 6i64 } else { proto_num = -1i64 }
+            }
+        }
+        _ => (),
+    }
+    if !proto_valid {
+        fail proj_bw_session_error("session record $path has an invalid protocol", "PROTOCOL_ERROR", session)
+    }
+    if proto_num != 0i64 && proto_num != PROJ_BW_PROTOCOL_VERSION {
+        let details: Vec<PJsonEntry> = []
+        pjson_obj_push(mut details, "session", PJson.Str(session.clone()))
+        pjson_obj_push(mut details, "daemon_protocol", proto_json)
+        pjson_obj_push(mut details, "client_protocol", PJson.Int(PROJ_BW_PROTOCOL_VERSION))
+        let hint = "Restart the session's daemon (ba daemon restart --session $session)."
+        fail ProjBwError {
+            message: "session ${proj_bw_repr_str(session)} runs on wire protocol $proto_text, this client speaks ${PROJ_BW_PROTOCOL_VERSION}; nothing was sent",
+            code: "INVALID_STATE",
+            fix_hint: .Some(hint),
+            details: .Some(PJson.Obj(move details)),
+            session: .Some(session.clone()),
+        }
+    }
+    let socket_path = proj_sv_path_norm(sp_s)
+    if !proj_bw_is_abs(socket_path) {
+        fail proj_bw_session_error("session record $path has a relative socket path $socket_path", "PROTOCOL_ERROR", session)
+    }
+    ProjBwRecord { session_id: session.clone(), socket_path: socket_path, token: token, protocol: proto_num }
+}
+
+priv fn proj_bw_endpoint_problem_for(path: str, windows: bool) -> Option<str> {
+    let limit: u64 = if windows || std.os.target_os() == 0u8 { 107u64 } else { 103u64 }
+    if path.len() == 0u64 || path.len() > limit {
+        return .Some("the socket path $path is ${path.len()} bytes, over the $limit-byte local socket path limit")
+    }
+    .None
+}
+
+priv fn proj_bw_endpoint_problem(path: str) -> Option<str> {
+    proj_bw_endpoint_problem_for(path, std.os.target_os() == 2u8)
+}
+
+priv fn proj_bw_alloc_id() -> u64 needs { std.sys.Clock } {
+    let v = std.sys.Clock.now() & 0xffff_ffffu64
+    if v == 0u64 { 1u64 } else { v }
+}
+
+priv fn proj_bw_deadline_span(seconds: f64) -> u64 {
+    let cap = 9_000_000_000_000_000_000u64
+    if seconds >= 9.0e9 { return cap }
+    (seconds * 1_000_000_000.0).to_u64()
+}
+
+priv fn proj_bw_deadline_ns(started: u64, seconds: f64) -> u64 {
+    let span = proj_bw_deadline_span(seconds)
+    let ceiling = 18_000_000_000_000_000_000u64
+    if span > ceiling || started > ceiling - span { ceiling } else { started + span }
+}
+
+priv fn proj_bw_timeout(session: str) -> ProjBwError {
+    ProjBwError {
+        message: "Baku session ${proj_bw_repr_str(session)} did not answer before the deadline",
+        code: "TIMEOUT", fix_hint: .None, details: .None, session: .Some(session.clone()),
+    }
+}
+
+priv fn proj_bw_remaining_ms(deadline_ns: u64, session: str) -> i32 needs { std.sys.Clock } fails { ProjBwError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail proj_bw_timeout(session) }
+    let rem = deadline_ns - now
+    let ms = (rem + 999_999u64) / 1_000_000u64
+    let clamped = if ms > 2147483647u64 { 2147483647u64 } else if ms == 0u64 { 1u64 } else { ms }
+    clamped.to_i32()
+}
+
+priv fn proj_bw_recv_exact(fd: i32, count: u64, deadline_ns: u64, session: str, what: str) -> Vec<u8>
+    needs { std.sys.Clock, Host } fails { ProjBwError } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let got: u64 = 0u64
+    while got < count {
+        let ms = proj_bw_remaining_ms(deadline_ns, session)?
+        match proj_os_fd_read(fd, ms, count - got) {
+            .Ok(chunk) => {
+                let n = chunk.len()
+                if n == 0u64 {
+                    if got == 0u64 {
+                        fail proj_bw_session_error(
+                            "Baku session ${proj_bw_repr_str(session)} closed the socket without answering",
+                            "CONNECTION_ERROR",
+                            session
+                        )
+                    }
+                    fail proj_bw_session_error(
+                        "Baku session ${proj_bw_repr_str(session)} closed mid-$what: got $got of $count bytes",
+                        "PROTOCOL_ERROR",
+                        session
+                    )
+                }
+                out.push_bytes(chunk.view_of())
+                got += n
+            }
+            .Err(code) => {
+                if code == -1i64 { fail proj_bw_timeout(session) }
+                fail proj_bw_session_error(
+                    "lost the connection to Baku session ${proj_bw_repr_str(session)} while reading $what: ${proj_bw_perr_text(code)}",
+                    "CONNECTION_ERROR",
+                    session
+                )
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn proj_bw_roundtrip(session: str, expect_op: u8, req_id: u64, request: ProjBwRequest, timeout: f64) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } fails { ProjBwError, ProjError } {
+    let started = std.sys.Clock.now()
+    let name = proj_bw_validate_session(session)?
+    let seconds = proj_bw_validate_timeout(timeout)?
+    let deadline = proj_bw_deadline_ns(started, seconds)
+    // Validate arguments before touching the session record or socket.
+    let _ = proj_bw_encode_request(name, req_id, .None, proj_bw_request_clone(request))?
+    let record = proj_bw_read_record(name)?
+    let packet = proj_bw_encode_request(name, req_id, proj_bw_opt_str_clone(record.token), request)?
+    if proj_bw_endpoint_problem(record.socket_path) is .Some(problem) {
+        fail proj_bw_session_error(problem, "CONNECTION_ERROR", name)
+    }
+    let connect_ms = proj_bw_remaining_ms(deadline, name)?
+    let fd64 = proj_os_unix_connect(record.socket_path, connect_ms)
+    if fd64 < 0i64 {
+        if fd64 == -1i64 { fail proj_bw_timeout(name) }
+        fail proj_bw_session_error(
+            "cannot connect to Baku session ${proj_bw_repr_str(name)} at ${record.socket_path}: ${proj_bw_perr_text(fd64)}",
+            "CONNECTION_ERROR",
+            name
+        )
+    }
+    let fd = fd64.to_i32()
+    defer { proj_os_fd_close(fd) }
+    let write_ms = proj_bw_remaining_ms(deadline, name)?
+    let written = proj_os_fd_write(fd, write_ms, packet.view_of())
+    if written != packet.len().to_i64() {
+        if written == -1i64 { fail proj_bw_timeout(name) }
+        fail proj_bw_session_error(
+            "cannot write to Baku session ${proj_bw_repr_str(name)}: ${proj_bw_perr_text(written)}",
+            "CONNECTION_ERROR",
+            name
+        )
+    }
+    while true {
+        let header = proj_bw_recv_exact(fd, PROJ_BW_ENVELOPE_BYTES, deadline, name, "BKU1 envelope")?
+        let op = header[0u64]
+        let flags = header[1u64]
+        let reserved = header[2u64].to_u64() | (header[3u64].to_u64() << 8u64)
+        let rep_id = header[4u64].to_u64() | (header[5u64].to_u64() << 8u64)
+            | (header[6u64].to_u64() << 16u64) | (header[7u64].to_u64() << 24u64)
+        let body_bytes = header[8u64].to_u64() | (header[9u64].to_u64() << 8u64)
+            | (header[10u64].to_u64() << 16u64) | (header[11u64].to_u64() << 24u64)
+        if reserved != 0u64 {
+            fail proj_bw_session_error("BKU1 reply has non-zero reserved bytes", "PROTOCOL_ERROR", name)
+        }
+        if flags != 0u8 {
+            fail proj_bw_session_error("BKU1 reply has non-zero flags $flags", "PROTOCOL_ERROR", name)
+        }
+        if rep_id != req_id {
+            fail proj_bw_session_error("daemon answered request $req_id as $rep_id", "PROTOCOL_ERROR", name)
+        }
+        if body_bytes > PROJ_BW_MAX_FRAME_BYTES {
+            fail proj_bw_session_error(
+                "daemon frame declares $body_bytes bytes, over the ${PROJ_BW_MAX_FRAME_BYTES} byte limit",
+                "PROTOCOL_ERROR",
+                name
+            )
+        }
+        if op == PROJ_BW_REP_HEARTBEAT {
+            if body_bytes != 0u64 {
+                fail proj_bw_session_error("BKU1 heartbeat frame must be empty", "PROTOCOL_ERROR", name)
+            }
+            continue
+        }
+        let body: Vec<u8> = if body_bytes > 0u64 {
+            proj_bw_recv_exact(fd, body_bytes, deadline, name, "BKU1 body")?
+        } else {
+            []
+        }
+        if op == PROJ_BW_REP_ERROR {
+            let _ = proj_bw_decode_reply(op, body.view_of(), .Some(name.clone()))?
+        }
+        if op != expect_op {
+            fail proj_bw_session_error(
+                "unexpected BKU1 reply opcode 0x${proj_bw_hex2(op)} (expected 0x${proj_bw_hex2(expect_op)})",
+                "PROTOCOL_ERROR",
+                name
+            )
+        }
+        return proj_bw_decode_reply(op, body.view_of(), .Some(name.clone()))?
+    }
+    fail proj_bw_session_error("unreachable", "INTERNAL_ERROR", name)
+}
+
+/// Query 0x0f SessionInfo over a fresh BKU1 stream.
+priv fn proj_bw_session_info(session: str, move body: ProjBwSessionInfoBody, timeout: f64) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } fails { ProjBwError, ProjError } {
+    proj_bw_roundtrip(session, PROJ_BW_REP_SESSION_INFO, proj_bw_alloc_id(),
+        ProjBwRequest.SessionInfo(move body), timeout)?
+}
+
+/// Invoke 0x10 RenderFrame over a fresh BKU1 stream.
+priv fn proj_bw_render_frame(session: str, move body: ProjBwRenderFrame, timeout: f64) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } fails { ProjBwError, ProjError } {
+    proj_bw_roundtrip(session, PROJ_BW_REP_RENDER_FRAME, proj_bw_alloc_id(),
+        ProjBwRequest.RenderFrame(move body), timeout)?
+}
+
+/// Invoke 0x1a RenderSequence over a fresh BKU1 stream.
+priv fn proj_bw_render_sequence(session: str, move body: ProjBwRenderSequence, timeout: f64) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } fails { ProjBwError, ProjError } {
+    proj_bw_roundtrip(session, PROJ_BW_REP_RENDER_SEQUENCE, proj_bw_alloc_id(),
+        ProjBwRequest.RenderSequence(move body), timeout)?
+}
+
+/// No-op: BKU1 uses one AF_UNIX stream per request and closes it immediately.
+priv fn proj_bw_close_all() {
+}

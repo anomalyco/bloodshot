@@ -1,0 +1,289 @@
+/// Hermetic Metal GPU tests for:
+/// 1. Zero-race `[[buffer(2)]]` source-frame snapshotting in `src/mac/shader_custom_mac.m`
+///    (across both `shader_dispatch_custom` and `shader_apply_pass` / `bm_custom_encode_buf`).
+/// 2. `CUSTOM_SHADER_DISTORTION_WAVE` (`14u32`, `src/gpu/shader_wave.blood`): bit-exact identity at
+///    `strength == 0.0` and outside `corner_r_norm` rounded card corners, plus measurable radial
+///    displacement, R/G/B chromatic dispersion, frosted wave softening, and non-washout caustic rim
+///    behavior in both Light Mode (`light_mode = 1.0`) and Dark Mode (`light_mode = 0.0`).
+namespace bloodshot.gpu
+
+priv fn wv_set_rgb(mut b: buf<u8>, w: u64, x: u64, y: u64, px: TestBgra) {
+    let i = (y * w + x) * 4
+    std.buf.set(mut b, i, px.b)
+    std.buf.set(mut b, i + 1, px.g)
+    std.buf.set(mut b, i + 2, px.r)
+    std.buf.set(mut b, i + 3, 255u8)
+}
+
+/// Builds a synthetic UI card frame (`w x h`) with crisp vertical & horizontal glyph bars so tests
+/// can measure exact radial pixel shift, R/G/B chromatic split, and rounded-corner masking.
+priv fn wv_card_frame(w: u64, h: u64, bg: u8, card: u8, ink: u8) -> buf<u8> {
+    let img: buf<u8> = std.buf.filled<u8>(w * h * 4, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let in_box = x >= 20 && x < w - 20 && y >= 16 && y < h - 16
+            let c = if in_box { card } else { bg }
+            wv_set_rgb(mut img, w, x, y, TestBgra { b: c, g: c, r: c })
+        }
+    }
+    // Crisp high-contrast vertical glyph stem at x = 136..146 across y = 32..(h - 32), plus a
+    // second stem at x = 176..184 and a horizontal bar at y = 86..94.
+    for y in 32..(h - 32) {
+        for x in 136..146 { wv_set_rgb(mut img, w, x, y, TestBgra { b: ink, g: ink, r: ink }) }
+        for x in 176..184 { wv_set_rgb(mut img, w, x, y, TestBgra { b: ink, g: ink, r: ink }) }
+    }
+    for y in 86..94 {
+        for x in 56..(w - 56) { wv_set_rgb(mut img, w, x, y, TestBgra { b: ink, g: ink, r: ink }) }
+    }
+    img
+}
+
+test "bloodshot.gpu: buffer(2) snapshot enables race-free full-width horizontal mirror across threadgroups" {
+    provide { bloodshot.Host } {
+        // Every pixel reads its mirror across the full 256 px width (16 threadgroups wide).
+        // Without a separate buffer(2) snapshot, threadgroup 0 writing x = 0..15 while threadgroup
+        // 15 reads x = 0..15 would race.
+        let mirror_msl: str = "kernel void test_mirror_pass(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], "
+        mirror_msl.push("const device uchar4 *src [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {\n")
+        mirror_msl.push("    if (gid.x >= u.rw || gid.y >= u.rh) return;\n")
+        mirror_msl.push("    uint gx = u.x0 + gid.x;\n")
+        mirror_msl.push("    uint gy = u.y0 + gid.y;\n")
+        mirror_msl.push("    uint mx = u.x0 + (u.rw - 1u - gid.x);\n    img[gy * u.stride + gx] = src[gy * u.stride + mx];\n}\n")
+        let spec = CustomShaderSpec {
+            id: 914u32
+            name: "test_mirror_src"
+            entry: "test_mirror_pass"
+            msl: move mirror_msl
+        }
+        let handle = bloodshot.Host.shader_compile_msl(spec.source(), spec.entry)
+        assert handle != 0u64
+
+        let w: u64 = 256
+        let h: u64 = 64
+        let a: buf<u8> = std.buf.filled<u8>(w * h * 4, 0u8)
+        for y in 0..h {
+            for x in 0..w {
+                wv_set_rgb(mut a, w, x, y, TestBgra { b: (255 - x).to_u8(), g: y.to_u8(), r: x.to_u8() })
+            }
+        }
+        let b = a.clone()
+
+        // 1. Standalone dispatch_custom path.
+        let ma: [u8] = std.buf.slice_mut<u8>(mut a, 0, w * h * 4)
+        assert bloodshot.Host.shader_dispatch_custom(mut ma, w.to_u32(), h.to_u32(), 1.0, handle, 0.0, 0.0, w.to_f32(),
+            h.to_f32(), 0.0, 1.0, CustomParams.zero().raw()) == 1u64
+        for x in 0..w {
+            let ex_r = 255 - x
+            let ex_b = x
+            assert ly_px(a, w, x, 32, 2) == ex_r && ly_px(a, w, x, 32, 0) == ex_b && ly_px(a, w, x, 32, 1) == 32
+        }
+
+        // 2. Command-buffer encode path (`bm_custom_encode_buf` via `shader_apply_bgra`) with a
+        //    real registered buffer(2) shader (`CUSTOM_SHADER_DISTORTION_WAVE`).
+        let packed: Vec<f32> = []
+        let none: [LayerInst; 0] = []
+        let shaders: Vec<ShaderInst> = []
+        let zero_p = distortion_wave_params(0.5, 0.5, 0.4, 0.14, 0.0, 20.0, 1.0, 12.0, 1.0, 1.0, 1.0, 0.5, 0.5, 1.0, 0.0, 1.0)
+        shaders.push(ShaderInst { rect: ui.Rect.new(0.0, 0.0, w.to_f32(), h.to_f32()),
+            kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, zero_p.raw()), time_s: 0.5, alpha: 1.0 })
+        let mb: [u8] = std.buf.slice_mut<u8>(mut b, 0, w * h * 4)
+        bloodshot.shader_apply_pass(shaders, LayerPass.All, none, mut packed, mut mb, w.to_u32(), h.to_u32(), 1.0)?
+        assert packed.len() == 32 && packed[7] != 0.0
+    }
+}
+
+test "bloodshot.gpu: distortion_wave_spec is bit-exact identity at strength 0 and outside rounded-card corners" {
+    provide { bloodshot.Host } {
+        let w: u64 = 320
+        let h: u64 = 180
+        let orig = wv_card_frame(w, h, 230u8, 255u8, 18u8)
+        let idle = orig.clone()
+        let none: [LayerInst; 0] = []
+        let packed: Vec<f32> = []
+
+        // 1. strength == 0.0: every single byte in the 320x180 BGRA8 frame stays untouched.
+        let p_zero = DistortionWave {
+            origin_x_norm: 0.20, origin_y_norm: 0.50, radius_norm: 0.42, band_width: 0.14
+            strength: 0.0, refract_px: 28.0, dispersion: 1.3, blur_px: 18.0
+            tint_r: 0.14, tint_g: 0.86, tint_b: 0.38, tint_strength: 0.9, speckle: 0.9
+            light_mode: 1.0, corner_r_norm: 0.12, seed: 3.0
+        }.params()
+        let sh0: Vec<ShaderInst> = [ShaderInst {
+            rect: ui.Rect.new(20.0, 16.0, (w - 40).to_f32(), (h - 32).to_f32())
+            kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, p_zero.raw())
+            time_s: 1.72
+            alpha: 1.0
+        }]
+        let m0: [u8] = std.buf.slice_mut<u8>(mut idle, 0, w * h * 4)
+        bloodshot.shader_apply_pass(sh0, LayerPass.All, none, mut packed, mut m0, w.to_u32(), h.to_u32(), 1.0)?
+        for i in 0..(w * h * 4) {
+            assert std.buf.get<u8>(idle, i) == std.buf.get<u8>(orig, i)
+        }
+
+        // 2. Active wave with `corner_r_norm = 0.25` stamped over the card rect `20..300 x 16..164`:
+        //    pixels outside the rounded corners (e.g. `(22, 18)` inside the rect's bbox but outside
+        //    its 37 pt corner radius) remain bit-exact untouched.
+        let masked = orig.clone()
+        let p_card = DistortionWave {
+            origin_x_norm: 0.50, origin_y_norm: 0.50, radius_norm: 0.52, band_width: 0.20
+            strength: 1.0, refract_px: 24.0, dispersion: 1.2, blur_px: 14.0
+            tint_r: 0.14, tint_g: 0.86, tint_b: 0.38, tint_strength: 0.95, speckle: 0.9
+            light_mode: 1.0, corner_r_norm: 0.25, seed: 5.0
+        }.params()
+        let sh1: Vec<ShaderInst> = [ShaderInst {
+            rect: ui.Rect.new(20.0, 16.0, (w - 40).to_f32(), (h - 32).to_f32())
+            kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, p_card.raw())
+            time_s: 1.72
+            alpha: 1.0
+        }]
+        let m1: [u8] = std.buf.slice_mut<u8>(mut masked, 0, w * h * 4)
+        bloodshot.shader_apply_pass(sh1, LayerPass.All, none, mut packed, mut m1, w.to_u32(), h.to_u32(), 1.0)?
+        // Four corner triangles of the card bbox (outside the rounded SDF) stay exact card/bg bytes.
+        assert ly_px(masked, w, 22, 18, 0) == ly_px(orig, w, 22, 18, 0)
+        assert ly_px(masked, w, 22, 18, 1) == ly_px(orig, w, 22, 18, 1)
+        assert ly_px(masked, w, 22, 18, 2) == ly_px(orig, w, 22, 18, 2)
+        assert ly_px(masked, w, 297, 18, 1) == ly_px(orig, w, 297, 18, 1)
+        assert ly_px(masked, w, 22, 161, 1) == ly_px(orig, w, 22, 161, 1)
+        assert ly_px(masked, w, 297, 161, 1) == ly_px(orig, w, 297, 161, 1)
+    }
+}
+
+test "bloodshot.gpu: distortion_wave_spec produces R/G/B chromatic split, radial shift and frosted emerald rim in Light Mode" {
+    provide { bloodshot.Host } {
+        let w: u64 = 320
+        let h: u64 = 180
+        let orig = wv_card_frame(w, h, 230u8, 255u8, 16u8)
+        let live = orig.clone()
+        let none: [LayerInst; 0] = []
+        let packed: Vec<f32> = []
+
+        // Wave expands from left (0.12, 0.50); at radius_norm = 0.34 its crest lands squarely over
+        // the vertical dark glyph stem at x = 136..146 while leaving x > 250 ahead of the wave.
+        let p = distortion_wave_params(
+            0.12, 0.50, 0.34, 0.13, 1.0,
+            24.0, 1.35, 10.0,
+            0.14, 0.86, 0.38, 0.88,
+            0.75, 1.0, 0.10, 7.0,
+        )
+        let sh: Vec<ShaderInst> = [ShaderInst {
+            rect: ui.Rect.new(20.0, 16.0, 280.0, 148.0)
+            kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, p.raw())
+            time_s: 3.95
+            alpha: 1.0
+        }]
+        let m: [u8] = std.buf.slice_mut<u8>(mut live, 0, w * h * 4)
+        bloodshot.shader_apply_pass(sh, LayerPass.All, none, mut packed, mut m, w.to_u32(), h.to_u32(), 1.0)?
+
+        // 1. Prismatic R/G/B chromatic dispersion + frosted blur across the dark glyph stem:
+        //    On a white card, staggered R/G/B refraction creates both warm amber/red fringe pixels
+        //    (R > B + 25) and cool cyan/blue fringe pixels (B > R + 25), plus frosted midtones.
+        let amber_fringe: u64 = 0
+        let cyan_fringe: u64 = 0
+        let frosted_mid: u64 = 0
+        let displaced_px: u64 = 0
+        for y in 44..136 {
+            for x in 110..172 {
+                let b = ly_px(live, w, x, y, 0)
+                let g = ly_px(live, w, x, y, 1)
+                let r = ly_px(live, w, x, y, 2)
+                if r > b + 25 { amber_fringe += 1 }
+                if b > r + 25 { cyan_fringe += 1 }
+                if g > 45 && g < 215 { frosted_mid += 1 }
+                // Pixels outside the original stem (136..146) that now carry dark displaced ink:
+                if (x < 134 || x >= 148) && (r < 210 || b < 210) { displaced_px += 1 }
+            }
+        }
+        assert amber_fringe > 40 && cyan_fringe > 40
+        assert frosted_mid > 120 && displaced_px > 60
+
+        // 2. Emerald inner card-perimeter glow in Light Mode tints white card edges toward emerald
+        //    (G > R + 18 && G > B + 12) without clipping or washing out.
+        let emerald_rim: u64 = 0
+        for x in 60..150 {
+            let b = ly_px(live, w, x, 22, 0)
+            let g = ly_px(live, w, x, 22, 1)
+            let r = ly_px(live, w, x, 22, 2)
+            if g > r + 18 && g > b + 12 && g <= 255 { emerald_rim += 1 }
+        }
+        assert emerald_rim > 20
+
+        // 3. Far ahead of the wavefront in the card interior (x = 256, on the horizontal bar 56..264),
+        //    both w and rim_caustic are below threshold so pixels stay bit-exact tack-sharp.
+        assert ly_px(live, w, 256, 90, 0) == 16 && ly_px(live, w, 256, 90, 1) == 16 && ly_px(live, w, 256, 90, 2) == 16
+        assert ly_px(live, w, 256, 70, 0) == 255 && ly_px(live, w, 256, 70, 1) == 255 && ly_px(live, w, 256, 70, 2) == 255
+    }
+}
+
+test "bloodshot.gpu: distortion_wave_spec produces R/G/B dispersion, radial shift and crimson emissive caustic in Dark Mode" {
+    provide { bloodshot.Host } {
+        let w: u64 = 320
+        let h: u64 = 180
+        // Dark Mode frame: #0A0A0A canvas, #141414 card, #F4F4F4 bright bone-white glyph bars.
+        let orig = wv_card_frame(w, h, 10u8, 20u8, 244u8)
+        let dark = orig.clone()
+        let none: [LayerInst; 0] = []
+        let packed: Vec<f32> = []
+
+        let p = DistortionWave {
+            origin_x_norm: 0.12, origin_y_norm: 0.50, radius_norm: 0.34, band_width: 0.13
+            strength: 1.0, refract_px: 24.0, dispersion: 1.35, blur_px: 10.0
+            tint_r: 0.92, tint_g: 0.12, tint_b: 0.23, tint_strength: 0.92
+            speckle: 0.85, light_mode: 0.0, corner_r_norm: 0.10, seed: 11.0
+        }.params()
+        let sh: Vec<ShaderInst> = [ShaderInst {
+            rect: ui.Rect.new(20.0, 16.0, 280.0, 148.0)
+            kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, p.raw())
+            time_s: 9.75
+            alpha: 1.0
+        }]
+        let m: [u8] = std.buf.slice_mut<u8>(mut dark, 0, w * h * 4)
+        bloodshot.shader_apply_pass(sh, LayerPass.All, none, mut packed, mut m, w.to_u32(), h.to_u32(), 1.0)?
+
+        let red_fringe: u64 = 0
+        let blue_fringe: u64 = 0
+        let crimson_rim: u64 = 0
+        for y in 44..136 {
+            for x in 110..172 {
+                let b = ly_px(dark, w, x, y, 0)
+                let r = ly_px(dark, w, x, y, 2)
+                if r > b + 30 { red_fringe += 1 }
+                if b > r + 20 { blue_fringe += 1 }
+            }
+        }
+        for x in 60..150 {
+            let g = ly_px(dark, w, x, 22, 1)
+            let r = ly_px(dark, w, x, 22, 2)
+            if r > g + 20 && r > 36 { crimson_rim += 1 }
+        }
+        assert red_fringe > 40 && blue_fringe > 25 && crimson_rim > 20
+        // Unreached right-interior side (x = 256, inside 56..264 bar) stays bit-exact sharp.
+        assert ly_px(dark, w, 256, 90, 2) == 244 && ly_px(dark, w, 256, 70, 2) == 20
+    }
+}
+
+test "bloodshot.gpu: pack_shader_pass resolves ShaderKind.custom handles independently of stamp order" {
+    provide { bloodshot.Host } {
+        let rect = ui.Rect.new(0.0, 0.0, 16.0, 16.0)
+        let raw = CustomParams.zero().raw()
+        let bgra_wave = ShaderInst { rect, kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, raw), time_s: 0.0, alpha: 1.0 }
+        let lin_wave = ShaderInst { rect, kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE_LINEAR, raw), time_s: 0.0, alpha: 1.0 }
+        let none: [LayerInst; 0] = []
+        let fields: [FieldSpec; 0] = []
+        let customs: [CustomShaderSpec; 0] = []
+        let ab: Vec<f32> = []
+        let ba: Vec<f32> = []
+        assert bloodshot.pack_shader_pass([bgra_wave.clone(), lin_wave.clone()], LayerPass.All, none, fields, customs, mut ab)? == 4u32
+        assert bloodshot.pack_shader_pass([lin_wave, bgra_wave], LayerPass.All, none, fields, customs, mut ba)? == 4u32
+        let stride = SHADER_STRIDE * 2u64
+        let h_bgra_first = ab[7]
+        let h_lin_second = ab[stride + 7u64]
+        let h_lin_first = ba[7]
+        let h_bgra_second = ba[stride + 7u64]
+        assert h_bgra_first != 0.0 && h_lin_first != 0.0
+        assert h_bgra_first == h_bgra_second
+        assert h_lin_first == h_lin_second
+        assert h_bgra_first != h_lin_first
+        assert bloodshot.Host.shader_is_linear(h_bgra_first.to_u64()) == 0u64
+        assert bloodshot.Host.shader_is_linear(h_lin_first.to_u64()) == 1u64
+    }
+}

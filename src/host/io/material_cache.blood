@@ -1,0 +1,166 @@
+/// Content-addressed disk cache for baked `PbrSwatch3D` tiles stored as
+/// SHA-256-sealed `BMSW` v1 blobs under `target/material-cache/<hash>.bmsw`.
+/// Binary encoding lives in `src/gpu/pbr_swatch3d.blood`; this module owns only
+/// filesystem lookup, atomic writes, and transparent re-bake on corruption.
+namespace bloodshot
+
+priv const MATERIAL_CACHE_DEFAULT_DIR: str = "target/material-cache"
+
+priv fn resolve_cache_dir(cache_dir: str) -> str {
+    if cache_dir.len() == 0 { MATERIAL_CACHE_DEFAULT_DIR } else { cache_dir.clone() }
+}
+
+/// Computes the 64-hex SHA-256 cache key for a recipe string, bake resolution,
+/// and physical repeat size. Includes the `BMSW` format version so layout changes
+/// invalidate stale entries automatically.
+pub fn pbr_cache_key(recipe_key: str, nx: u32, ny: u32, width_m: f32, height_m: f32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(recipe_key.len() + 32)
+    buf.push_bytes(b"bmsw-v")
+    buf.push_u32_le(BMSW_VERSION)
+    buf.push_u32_le(nx)
+    buf.push_u32_le(ny)
+    buf.push_u32_le(width_m.to_bits())
+    buf.push_u32_le(height_m.to_bits())
+    buf.push_u64_le(recipe_key.len())
+    buf.push_str(recipe_key)
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+/// Returns the `.bmsw` path for `key_hex` inside `cache_dir` (defaulting to
+/// `"target/material-cache"` when `cache_dir` is empty).
+pub fn cached_pbr_path(cache_dir: str, key_hex: str) -> str {
+    std.path.join(resolve_cache_dir(cache_dir), "$key_hex.bmsw")
+}
+
+/// Reads raw cached bytes from `path`, returning `.None` when the file is missing
+/// and failing on unexpected filesystem errors.
+pub fn load_cached_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .None }
+            fail err(ErrorKind.Io, "material cache: cannot read '$path'")
+        }
+    }
+}
+
+/// Atomically writes raw `bytes` to `path`, creating missing parent directories
+/// lazily only when the first write reports `NotFound`.
+pub fn save_cached_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let missing = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { true }
+            else { fail err(ErrorKind.Io, "material cache: cannot write '$path'") }
+        }
+    }
+    if !missing { return }
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "material cache: cannot create directory '$parent'")
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "material cache: cannot write '$path'")
+    }
+}
+
+/// Reads and validates a cached `BMSW` tile into `g`. Returns `.None` when the
+/// file is missing or corrupted/truncated; fails on unexpected filesystem errors
+/// or if `g`'s map bank is full.
+pub fn load_cached_pbr(mut g: Geometry3D, path: str) -> Option<PbrSwatch3D> needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = load_cached_bytes(path)? else { return .None }
+    decode_pbr_cache(mut g, bytes.view_of())?
+}
+
+/// Encodes `sw` from `g` and writes it atomically to `path`, creating missing
+/// parent directories lazily on demand.
+pub fn save_cached_pbr(g: Geometry3D, sw: PbrSwatch3D, path: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_pbr_cache(g, sw)?
+    save_cached_bytes(path, bytes.view_of())?
+}
+
+/// Returns a cached `PbrSwatch3D` for `(recipe_key, nx, ny, width_m, height_m)`
+/// without invoking `sample` on a hit. On miss or corrupt file, samples texel
+/// centres `(u, v)` in `[0, 1)`, bakes via `Geometry3D.bake_pbr16`, and writes
+/// the result atomically before returning.
+pub fn load_or_bake_pbr16(
+    mut g: Geometry3D, cache_dir: str, recipe_key: str,
+    nx: u32, ny: u32, width_m: f32, height_m: f32,
+    sample: (f32, f32) -> PbrSample3D,
+) -> PbrSwatch3D needs { std.sys.Fs } fails { Error } {
+    if !pbr_dims_ok(nx, ny, width_m, height_m) {
+        fail err(ErrorKind.Verify, "material cache: expected finite physical tile >= 2x2")
+    }
+    let key = pbr_cache_key(recipe_key, nx, ny, width_m, height_m)
+    let path = cached_pbr_path(cache_dir, key)
+    if load_cached_pbr(mut g, path)? is .Some(cached) {
+        return cached
+    }
+    let w = nx.to_u64()
+    let h = ny.to_u64()
+    let samples = Vec.with_capacity<PbrSample3D>(w * h)
+    for j in 0..h {
+        let v = (j.to_f32() + 0.5) / h.to_f32()
+        for i in 0..w {
+            let u = (i.to_f32() + 0.5) / w.to_f32()
+            samples.push(sample(u, v))
+        }
+    }
+    let sw = g.bake_pbr16(samples.view_of(), nx, ny, width_m, height_m)?
+    save_cached_pbr(g, sw, path)?
+    sw
+}
+
+test "bloodshot.material_cache: miss, hit, corruption recovery, and key separation" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/test-mat-cache"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let k1 = pbr_cache_key("oak-v1:seed=7", 4u32, 4u32, 0.5, 0.5)
+        let k2 = pbr_cache_key("oak-v1:seed=8", 4u32, 4u32, 0.5, 0.5)
+        let k3 = pbr_cache_key("oak-v1:seed=7", 8u32, 4u32, 0.5, 0.5)
+        assert k1.len() == 64 && k1 != k2 && k1 != k3
+
+        let g1 = Geometry3D {}
+        let sw1 = load_or_bake_pbr16(mut g1, dir, "oak-v1:seed=7", 4u32, 4u32, 0.5, 0.5, |u: f32, _v: f32| -> PbrSample3D {
+            PbrSample3D { color: v3(0.8, 0.1, 0.1), height_m: u * 0.01, roughness: 0.4 }
+        })?
+        let p = cached_pbr_path(dir, k1)
+        assert std.sys.Fs.exists(p)?
+
+        // Warm hit returns cached red tile even though the closure returns blue.
+        let g2 = Geometry3D {}
+        let sw2 = load_or_bake_pbr16(mut g2, dir, "oak-v1:seed=7", 4u32, 4u32, 0.5, 0.5, |_u: f32, _v: f32| -> PbrSample3D {
+            PbrSample3D { color: v3(0.1, 0.1, 0.9), height_m: 0.0, roughness: 0.9 }
+        })?
+        assert sw2.albedo.index == sw1.albedo.index && sw2.normal.index == sw1.normal.index
+        assert std.f32.abs(sw2.height_scale_m - sw1.height_scale_m) < 1.0e-7
+        assert g2.maps.len() == g1.maps.len()
+        for i in 0..g1.maps.len() { assert g2.maps[i] == g1.maps[i] }
+
+        // Corrupted file triggers clean re-bake without failing.
+        std.sys.Fs.write(p, b"corrupt-bmsw")?
+        let g3 = Geometry3D {}
+        let sw3 = load_or_bake_pbr16(mut g3, dir, "oak-v1:seed=7", 4u32, 4u32, 0.5, 0.5, |_u: f32, _v: f32| -> PbrSample3D {
+            PbrSample3D { color: v3(0.1, 0.7, 0.2), height_m: 0.0, roughness: 0.5 }
+        })?
+        assert g3.map_count == 2u32 && sw3.height_scale_m == 0.0f32
+        let g4 = Geometry3D {}
+        let .Some(reloaded) = load_cached_pbr(mut g4, p)? else { assert false; return }
+        assert reloaded.albedo.index == 1u32 && g4.maps.len() == g3.maps.len()
+
+        // Raw byte cache helpers create missing parent dirs lazily and overwrite existing dirs cleanly.
+        let nested = "$dir/nested/raw.bin"
+        assert load_cached_bytes(nested)? is .None
+        save_cached_bytes(nested, b"alpha")?
+        let .Some(r1) = load_cached_bytes(nested)? else { assert false; return }
+        assert std.bytes.eq(r1.view_of(), b"alpha")
+        save_cached_bytes(nested, b"beta-2")?
+        let .Some(r2) = load_cached_bytes(nested)? else { assert false; return }
+        assert std.bytes.eq(r2.view_of(), b"beta-2")
+    }
+}

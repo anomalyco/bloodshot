@@ -1,0 +1,481 @@
+/// Harmonic partial tracking and YIN-lite fundamental-frequency estimation for mono PCM:
+/// `estimate_f0_hz` locates the fundamental period of a pitched recording, and `track_partials`
+/// measures each harmonic's frequency, ratio to `f0`, onset amplitude, exponential decay constant
+/// `decay_s` (`tau` in `amp * exp(-t / tau)`), and log-linear fit `r2` for additive resynthesis.
+namespace bloodshot
+
+/// One tracked harmonic partial fitted to `amp * exp(-t / decay_s)` over its active decay.
+/// `decay_s` is the 1/e amplitude time constant `tau` (`T60 = decay_s * ln(1000) ≈ 6.908 * decay_s`).
+@derive(Copy, Eq, Show)
+pub struct Partial {
+    pub harmonic: u32
+    pub freq_hz: f64
+    pub ratio: f64
+    pub amp: f64
+    pub decay_s: f64
+    pub r2: f64
+}
+
+/// Analysis parameters for `track_partials`.
+@derive(Copy)
+pub struct PartialSpec {
+    /// Hann STFT window length, rounded up to a power of two in `256..32768`.
+    pub fft_size: u64 = 4096
+    /// Hop length between consecutive STFT frames in samples (clamped to `1..fft_size`).
+    pub hop_size: u64 = 1024
+    /// Upper stiff-string inharmonicity coefficient `B` in `f_k = k * f0 * sqrt(1 + B * k^2)`.
+    pub inharmonicity_b: f64 = 0.0004
+    /// Symmetric fractional search margin around `k * f0` (expanded upward by `inharmonicity_b`).
+    pub search_tol_frac: f64 = 0.02
+    /// Absolute amplitude floor in dBFS; frames below this are excluded from the decay fit.
+    pub noise_floor_db: f64 = -60.0
+    /// Relative floor in dB below each partial's own peak; stops fitting before the noise floor.
+    pub dynamic_range_db: f64 = 45.0
+    /// Minimum number of active decay frames required to emit a partial.
+    pub min_frames: u64 = 4
+    /// Upper clamp in seconds for sustained or non-decaying partials.
+    pub max_decay_s: f64 = 30.0
+}
+
+pub fn PartialSpec.default() -> PartialSpec { PartialSpec {} }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn pt_sample(x: f32) -> f64 {
+    if std.f32.is_finite(x) { x.to_f64() } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_pow2(req: u64) -> u64 {
+    let n: u64 = 256
+    while n < req && n < 32768 { n = n << 1 }
+    n
+}
+
+/// Normalized periodic-Hann main-lobe magnitude at fractional bin offset `d` in `[-0.5, 0.5]`.
+@budget(max_heap_allocs: 0)
+priv fn pt_hann_lobe(d: f64) -> f64 {
+    let ad = d.abs()
+    if ad < 1.0e-6 { return 1.0 }
+    let pd = std.f64.PI * ad
+    let denom = pd * (1.0 - ad * ad)
+    if denom <= 1.0e-12 { return 1.0 }
+    let v = std.f64.sin(pd) / denom
+    if v > 0.1 { v } else { 0.1 }
+}
+
+/// Estimates the fundamental frequency (Hz) of `mono` within `[min_hz, max_hz]` using YIN-lite
+/// (cumulative mean normalized difference function with parabolic lag interpolation) over the
+/// highest-energy window. Returns `0.0` for silence, unpitched input, or invalid bounds.
+pub fn estimate_f0_hz(mono: [f32], sample_rate: u32, min_hz: f64, max_hz: f64) -> f64 {
+    let sr = audio_rate_or_default(sample_rate).to_f64()
+    if mono.len < 8 || !std.f64.is_finite(min_hz) || !std.f64.is_finite(max_hz) { return 0.0 }
+    let hi_hz = std.num.min<f64>(max_hz, sr * 0.45)
+    if !(min_hz > 0.0) || !(hi_hz > min_hz) { return 0.0 }
+
+    let tau_min_raw = std.f64.floor(sr / hi_hz).to_u64()
+    let tau_min = if tau_min_raw < 2 { 2u64 } else { tau_min_raw }
+    let tau_max_raw = std.f64.floor(sr / min_hz + 0.999999).to_u64()
+    let max_avail = mono.len / 2 - 1
+    let tau_max = std.num.min<u64>(tau_max_raw, max_avail)
+    if tau_max <= tau_min { return 0.0 }
+
+    let max_w = mono.len - tau_max
+    let want_w = std.num.max<u64>(tau_max * 2, 1024)
+    let w = std.num.min<u64>(std.num.min<u64>(want_w, 4096), max_w)
+    if w < 16 { return 0.0 }
+
+    // Pick the highest-energy window so leading silence or a dead tail does not bias f0.
+    let last_start = mono.len - (w + tau_max)
+    let step = std.num.max<u64>(1, w / 4)
+    let best_start: u64 = 0
+    let best_e: f64 = -1.0
+    let pos: u64 = 0
+    while pos <= last_start {
+        let e: f64 = 0.0
+        for j in 0..w {
+            let x = pt_sample(mono[pos + j])
+            e += x * x
+        }
+        if e > best_e {
+            best_e = e
+            best_start = pos
+        }
+        pos += step
+    }
+    if !(best_e > 1.0e-12 * w.to_f64()) { return 0.0 }
+
+    let cmndf: Vec<f64> = Vec.filled(tau_max + 1, 1.0)
+    let running: f64 = 0.0
+    for tau in 1..tau_max + 1 {
+        let d: f64 = 0.0
+        for j in 0..w {
+            let diff = pt_sample(mono[best_start + j]) - pt_sample(mono[best_start + j + tau])
+            d += diff * diff
+        }
+        running += d
+        cmndf[tau] = if running > 1.0e-18 { d * tau.to_f64() / running } else { 1.0 }
+    }
+
+    // First dip below the YIN threshold, walked to its local minimum; otherwise global minimum.
+    let thresh: f64 = 0.15
+    let chosen: u64 = 0
+    let t = tau_min
+    while t <= tau_max {
+        if cmndf[t] < thresh {
+            while t + 1 <= tau_max && cmndf[t + 1] < cmndf[t] { t += 1 }
+            chosen = t
+            break
+        }
+        t += 1
+    }
+    if chosen == 0 {
+        let min_t = tau_min
+        let min_v = cmndf[tau_min]
+        for k in tau_min + 1..tau_max + 1 {
+            if cmndf[k] < min_v {
+                min_v = cmndf[k]
+                min_t = k
+            }
+        }
+        if min_v > 0.65 { return 0.0 }
+        chosen = min_t
+    }
+
+    let delta: f64 = if chosen > 1 && chosen < tau_max {
+        let a = cmndf[chosen - 1]
+        let b = cmndf[chosen]
+        let c = cmndf[chosen + 1]
+        let denom = a - 2.0 * b + c
+        if denom > 1.0e-12 {
+            audio.clamp_f64(0.5 * (a - c) / denom, -0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+    let period = chosen.to_f64() + delta
+    if period > 0.0 { sr / period } else { 0.0 }
+}
+
+@derive(Copy)
+priv struct PartialPeak { freq_hz: f64, amp: f64 }
+
+/// Finds the strongest local spectral peak in `[lo_bin, hi_bin]` and returns its `PartialPeak`
+/// using Grandke's Hann-window ratio estimator and exact main-lobe scalloping correction.
+@budget(max_heap_allocs: 0)
+priv fn pt_pick_peak(mag: [f64], lo_bin: u64, hi_bin: u64, bin_hz: f64, amp_scale: f64) -> PartialPeak {
+    let half = mag.len - 1
+    let lo = std.num.max<u64>(1, lo_bin)
+    let hi = std.num.min<u64>(if half > 1 { half - 1 } else { 0 }, hi_bin)
+    if hi < lo { return PartialPeak { freq_hz: 0.0, amp: 0.0 } }
+
+    let best_k: u64 = 0
+    let best_m: f64 = 0.0
+    for k in lo..hi + 1 {
+        let m = mag[k]
+        if m > best_m && m >= mag[k - 1] && m >= mag[k + 1] {
+            best_m = m
+            best_k = k
+        }
+    }
+    if best_k == 0 || !(best_m > 0.0) { return PartialPeak { freq_hz: 0.0, amp: 0.0 } }
+
+    let ml = mag[best_k - 1]
+    let mr = mag[best_k + 1]
+    let delta = if mr >= ml {
+        let denom = best_m + mr
+        if denom > 0.0 { audio.clamp_f64((2.0 * mr - best_m) / denom, 0.0, 0.5) } else { 0.0 }
+    } else {
+        let denom = best_m + ml
+        if denom > 0.0 { audio.clamp_f64(-(2.0 * ml - best_m) / denom, -0.5, 0.0) } else { 0.0 }
+    }
+    let freq = (best_k.to_f64() + delta) * bin_hz
+    let amp = (best_m * amp_scale) / pt_hann_lobe(delta)
+    PartialPeak { freq_hz: freq, amp }
+}
+
+/// Shared STFT grid and regression thresholds for fitting one harmonic's decay.
+priv struct PartialFitSpec {
+    f0_hz: f64
+    n_frames: u64
+    stride: u64
+    n_fft: u64
+    hop: u64
+    sr_f: f64
+    floor_lin: f64
+    dyn_ratio: f64
+    min_frames: u64
+    max_decay: f64
+}
+
+/// Fits `ln(amp) = intercept + slope * t` over one partial's active decay frames starting at its peak.
+priv fn pt_fit_partial(
+    harmonic: u32,
+    col: u64,
+    freqs: [f64],
+    amps: [f64],
+    fit: PartialFitSpec,
+) -> Option<Partial> {
+    let n_frames = fit.n_frames
+    let stride = fit.stride
+    let peak_fi: u64 = 0
+    let peak_amp: f64 = 0.0
+    for fi in 0..n_frames {
+        let a = amps[fi * stride + col]
+        if a > peak_amp {
+            peak_amp = a
+            peak_fi = fi
+        }
+    }
+    if !(peak_amp > fit.floor_lin) { return .None }
+
+    let thresh = std.num.max<f64>(fit.floor_lin, peak_amp * fit.dyn_ratio)
+    let t_ref = (peak_fi * fit.hop).to_f64() / fit.sr_f
+    let half_s = (0.5 * fit.n_fft.to_f64()) / fit.sr_f
+    let hop_s = fit.hop.to_f64() / fit.sr_f
+
+    // Pass 1: means over active decay frames (stop after 2 consecutive sub-threshold frames
+    // so a single beating notch is tolerated without absorbing a later re-strike or noise tail).
+    let count: u64 = 0
+    let miss: u64 = 0
+    let sum_t: f64 = 0.0
+    let sum_y: f64 = 0.0
+    let sum_fw: f64 = 0.0
+    let sum_w: f64 = 0.0
+    let end_fi = n_frames
+    for fi in peak_fi..n_frames {
+        let a = amps[fi * stride + col]
+        if a >= thresh {
+            miss = 0
+            let t = fi.to_f64() * hop_s + half_s - t_ref
+            sum_t += t
+            sum_y += std.f64.ln(a)
+            sum_fw += freqs[fi * stride + col] * a
+            sum_w += a
+            count += 1
+        } else {
+            miss += 1
+            if miss >= 2 {
+                end_fi = fi
+                break
+            }
+        }
+    }
+    if count < fit.min_frames || !(sum_w > 0.0) { return .None }
+
+    let inv_c = 1.0 / count.to_f64()
+    let mean_t = sum_t * inv_c
+    let mean_y = sum_y * inv_c
+
+    // Pass 2: centered OLS for numerical stability.
+    let s_xx: f64 = 0.0
+    let s_xy: f64 = 0.0
+    let s_yy: f64 = 0.0
+    for fi in peak_fi..end_fi {
+        let a = amps[fi * stride + col]
+        if a >= thresh {
+            let dt = (fi.to_f64() * hop_s + half_s - t_ref) - mean_t
+            let dy = std.f64.ln(a) - mean_y
+            s_xx += dt * dt
+            s_xy += dt * dy
+            s_yy += dy * dy
+        }
+    }
+    if !(s_xx > 1.0e-18) { return .None }
+
+    let slope = s_xy / s_xx
+    let intercept = mean_y - slope * mean_t
+    let r2 = if s_yy > 1.0e-18 {
+        audio.clamp_f64((s_xy * s_xy) / (s_xx * s_yy), 0.0, 1.0)
+    } else {
+        1.0
+    }
+    let decay_s = if slope < -1.0 / fit.max_decay { -1.0 / slope } else { fit.max_decay }
+    let amp = std.f64.exp(intercept)
+    let freq_hz = sum_fw / sum_w
+    .Some(Partial { harmonic, freq_hz, ratio: freq_hz / fit.f0_hz, amp, decay_s, r2 })
+}
+
+/// Tracks up to `max_partials` harmonics (`k = 1..=max_partials`) of a mono decaying note around
+/// `f0_hz` using a Hann-windowed STFT, stiff-string inharmonicity search tolerance, and
+/// log-amplitude linear regression over active decay frames above the noise floor.
+pub fn track_partials(
+    mono: [f32],
+    sample_rate: u32,
+    f0_hz: f64,
+    max_partials: u32,
+    spec: PartialSpec,
+) -> Vec<Partial> {
+    let out: Vec<Partial> = []
+    let sr_f = audio_rate_or_default(sample_rate).to_f64()
+    if max_partials == 0u32 || !std.f64.is_finite(f0_hz) || !(f0_hz > 0.0) { return out }
+
+    let n = pt_pow2(spec.fft_size)
+    if mono.len < n { return out }
+    let hop = std.num.clamp<u64>(spec.hop_size, 1, n)
+    let n_frames = (mono.len - n) / hop + 1
+    let min_frames = std.num.max<u64>(2, spec.min_frames)
+    if n_frames < min_frames { return out }
+
+    let nyq_lim = sr_f * 0.48
+    let bin_hz = sr_f / n.to_f64()
+    let half = n / 2
+    let b_inh = if std.f64.is_finite(spec.inharmonicity_b) && spec.inharmonicity_b > 0.0 {
+        spec.inharmonicity_b
+    } else {
+        0.0
+    }
+    let tol = if std.f64.is_finite(spec.search_tol_frac) && spec.search_tol_frac > 0.0 {
+        spec.search_tol_frac
+    } else {
+        0.02
+    }
+
+    // Precompute per-harmonic search bin ranges capped below Nyquist and within 0.45 * f0.
+    let lo_bins: Vec<u64> = []
+    let hi_bins: Vec<u64> = []
+    let max_shift = 0.45 * f0_hz
+    for ki in 1..max_partials.to_u64() + 1 {
+        let kf = ki.to_f64()
+        let base_hz = kf * f0_hz
+        if base_hz >= nyq_lim { break }
+        let stretch = std.f64.sqrt(1.0 + b_inh * kf * kf) - 1.0
+        let down = std.num.min<f64>(base_hz * tol, max_shift)
+        let up = std.num.min<f64>(base_hz * (tol + stretch), max_shift)
+        let lo_hz = std.num.max<f64>(bin_hz, base_hz - down)
+        let hi_hz = std.num.min<f64>(nyq_lim, base_hz + up)
+        let lb = std.num.max<u64>(1, std.f64.floor(lo_hz / bin_hz).to_u64())
+        let hb = std.num.min<u64>(half - 1, std.f64.floor(hi_hz / bin_hz + 0.999999).to_u64())
+        lo_bins.push(lb)
+        hi_bins.push(std.num.max<u64>(lb, hb))
+    }
+    let n_k = lo_bins.len()
+    if n_k == 0 { return out }
+
+    let win: Vec<f32> = Vec.with_capacity(n)
+    let win_sum: f64 = 0.0
+    for i in 0..n {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / n.to_f64())
+        win.push(w.to_f32())
+        win_sum += w
+    }
+    let amp_scale = 2.0 / win_sum
+
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let mag: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let freqs: Vec<f64> = Vec.filled(n_frames * n_k, 0.0)
+    let amps: Vec<f64> = Vec.filled(n_frames * n_k, 0.0)
+
+    for fi in 0..n_frames {
+        let start = fi * hop
+        for i in 0..n {
+            let x = mono[start + i]
+            re[i] = if std.f32.is_finite(x) { x * win[i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        audio.fft_radix2_inplace(mut re, mut im, n)
+        for k in 0..half + 1 {
+            let rv = re[k].to_f64()
+            let iv = im[k].to_f64()
+            mag[k] = std.f64.sqrt(rv * rv + iv * iv)
+        }
+        let mag_v = mag.view_of()
+        for ci in 0..n_k {
+            let pk = pt_pick_peak(mag_v, lo_bins[ci], hi_bins[ci], bin_hz, amp_scale)
+            freqs[fi * n_k + ci] = pk.freq_hz
+            amps[fi * n_k + ci] = pk.amp
+        }
+    }
+
+    let floor_db = if std.f64.is_finite(spec.noise_floor_db) { spec.noise_floor_db } else { -60.0 }
+    let floor_lin = std.f64.pow(10.0, floor_db / 20.0)
+    let dyn_db = if std.f64.is_finite(spec.dynamic_range_db) && spec.dynamic_range_db > 0.0 {
+        spec.dynamic_range_db
+    } else {
+        45.0
+    }
+    let dyn_ratio = std.f64.pow(10.0, -dyn_db / 20.0)
+    let max_decay = if std.f64.is_finite(spec.max_decay_s) && spec.max_decay_s > 0.01 {
+        spec.max_decay_s
+    } else {
+        30.0
+    }
+
+    let freqs_v = freqs.view_of()
+    let amps_v = amps.view_of()
+    let fit = PartialFitSpec {
+        f0_hz, n_frames, stride: n_k, n_fft: n, hop, sr_f,
+        floor_lin, dyn_ratio, min_frames, max_decay,
+    }
+    for ci in 0..n_k {
+        let fitted = pt_fit_partial((ci + 1).to_u32(), ci, freqs_v, amps_v, fit)
+        if fitted is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "audio.partial_tracker: recovers f0, ratios, amps, and decay taus on 3-partial A4 tone" {
+    let sr = 48000u32
+    let sr_f = sr.to_f64()
+    let frames: u64 = 48000 * 2
+    let mono: Vec<f32> = Vec.with_capacity(frames)
+    let f0 = 440.0
+    let a1 = 0.6
+    let a2 = 0.3
+    let a3 = 0.15
+    for i in 0..frames {
+        let t = i.to_f64() / sr_f
+        let s1 = a1 * std.f64.exp(-t / 1.0) * std.f64.sin(std.f64.TAU * f0 * t)
+        let s2 = a2 * std.f64.exp(-t / 0.5) * std.f64.sin(std.f64.TAU * (2.0 * f0) * t)
+        let s3 = a3 * std.f64.exp(-t / 0.25) * std.f64.sin(std.f64.TAU * (3.0 * f0) * t)
+        mono.push((s1 + s2 + s3).to_f32())
+    }
+
+    let est = estimate_f0_hz(mono.view_of(), sr, 80.0, 1200.0)
+    assert (est - 440.0).abs() / 440.0 < 0.005
+
+    let ps = track_partials(mono.view_of(), sr, est, 4u32, PartialSpec.default())
+    assert ps.len() == 3
+
+    let want_ratio: [f64; 3] = [1.0, 2.0, 3.0]
+    let want_tau: [f64; 3] = [1.0, 0.5, 0.25]
+    let want_amp: [f64; 3] = [a1, a2, a3]
+    for i in 0..3 {
+        let p = ps[i]
+        assert p.harmonic == (i + 1).to_u32()
+        assert (p.ratio - want_ratio[i]).abs() / want_ratio[i] < 0.01
+        assert (p.decay_s - want_tau[i]).abs() / want_tau[i] < 0.05
+        assert (p.amp - want_amp[i]).abs() / want_amp[i] < 0.05
+        assert p.r2 > 0.99
+    }
+}
+
+test "audio.partial_tracker: tracks slightly inharmonic stiff-string partial and skips silence" {
+    let sr = 48000u32
+    let sr_f = sr.to_f64()
+    let frames: u64 = 48000
+    let mono: Vec<f32> = Vec.with_capacity(frames)
+    let f0 = 220.0
+    let b = 0.0004
+    let f4 = 4.0 * f0 * std.f64.sqrt(1.0 + b * 16.0)
+    for i in 0..frames {
+        let t = i.to_f64() / sr_f
+        let s1 = 0.5 * std.f64.exp(-t / 0.8) * std.f64.sin(std.f64.TAU * f0 * t)
+        let s4 = 0.2 * std.f64.exp(-t / 0.3) * std.f64.sin(std.f64.TAU * f4 * t)
+        mono.push((s1 + s4).to_f32())
+    }
+    let ps = track_partials(mono.view_of(), sr, f0, 4u32, PartialSpec.default())
+    assert ps.len() == 2
+    assert ps[0].harmonic == 1u32 && ps[1].harmonic == 4u32
+    assert (ps[1].freq_hz - f4).abs() / f4 < 0.005
+    assert (ps[1].decay_s - 0.3).abs() / 0.3 < 0.05
+
+    let silent: Vec<f32> = Vec.filled(8192, 0.0)
+    assert estimate_f0_hz(silent.view_of(), sr, 80.0, 1000.0) == 0.0
+    assert track_partials(silent.view_of(), sr, 440.0, 4u32, PartialSpec.default()).len() == 0
+    assert track_partials(mono.view_of(), sr, 0.0, 4u32, PartialSpec.default()).len() == 0
+}

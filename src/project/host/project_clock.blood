@@ -1,0 +1,157 @@
+/// Exact source clocks for constant-speed clips and integrated speed ramps.
+/// Compile once, then select the same held video plate on seeks and sequential draws.
+namespace bloodshot
+
+@derive(Copy, std.Json)
+priv struct ProjectRateKey {
+    at: i64
+    num: i32
+    den: u32
+    hold: bool = false
+}
+
+@derive(std.Json)
+priv struct ProjectRampSpec {
+    offset: i64
+    source_frames: u64
+    keys: Vec<ProjectRateKey>
+}
+
+priv struct ProjectRamp {
+    offset: i64
+    map: bloodshot.edit.SpeedRamp
+}
+
+priv fn project_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+/// One tick is 1/speed_den of a project frame. Do not floor the in-point, elapsed
+/// time or speed separately: even a one-nanosecond error can select the previous PTS.
+@derive(Copy)
+priv struct ProjectClock {
+    first: u64
+    step: u64
+    reverse: bool
+    scale: u64
+    ns_num: u64
+    ns_den: u64
+}
+
+priv fn project_clock(p: ProjectManifest, c: ProjectClip, i: u64) -> ProjectClock fails { Error } {
+    if c.speed_den == 0 || (c.reverse && c.speed_num == 0) {
+        fail err(ErrorKind.Cli, "clips[$i]: invalid speed denominator or reversed freeze")
+    }
+    if p.rate_num == 0 || p.rate_den == 0 {
+        fail err(ErrorKind.Cli, "clips[$i]: project rate must have positive num/den")
+    }
+    if (c.reverse || c.speed_num == 0) && (c.image != 0 || c.adjustment || c.generator.is_some()
+        || c.gradient.is_some() || c.particles.is_some() || c.glyph.is_some() || c.path.is_some() || c.ramp.is_some()) {
+        fail err(ErrorKind.Cli, "clips[$i]: freeze and reverse require a movie without a ramp")
+    }
+    if c.ramp.is_some() && c.speed_num != c.speed_den {
+        fail err(ErrorKind.Cli, "clips[$i].ramp: use a movie without a scalar speed")
+    }
+    let rate_gcd = project_gcd(p.rate_num, p.rate_den)
+    let speed_gcd = project_gcd(c.speed_num, c.speed_den)
+    let step = c.speed_num / speed_gcd
+    let scale = c.speed_den / speed_gcd
+    try {
+        let first = c.source_in.checked_mul(scale)?
+        let distance = (c.duration - 1).checked_mul(step)?
+        if c.reverse && distance > first { fail std.Overflow {} }
+        let latest = if c.reverse { first } else { first.checked_add(distance)? }
+        let ns_num = (p.rate_den / rate_gcd).checked_mul(NS_PER_S)?
+        let ns_den = (p.rate_num / rate_gcd).checked_mul(scale)?
+        if latest.mul_wide(ns_num).hi >= ns_den { fail std.Overflow {} }
+        ProjectClock { first, step, reverse: c.reverse, scale, ns_num, ns_den }
+    } catch {
+        std.Overflow {} => fail err(ErrorKind.Cli, "clips[$i]: source time overflow; check source_in, duration, speed and rate")
+    }
+}
+
+/// The entire active interval was checked before opening the decoder.
+@budget(max_heap_allocs: 0)
+priv fn project_ticks(clock: ProjectClock, offset: u64) -> u64 {
+    let distance = offset * clock.step
+    if clock.reverse { clock.first - distance } else { clock.first + distance }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn project_source_ns(clock: ProjectClock, offset: u64) -> u64 {
+    let product = project_ticks(clock, offset).mul_wide(clock.ns_num)
+    div_wide(product.hi, product.lo, clock.ns_den).q
+}
+
+// The project has checked the file's presentation timestamps. Bind that proof to
+// the opened decoder and compile the original curve, not the requested slice.
+priv fn compile_project_ramp(r: ProjectRampSpec, layer: ProjectLayer, info: VideoMetadata)
+    -> ProjectRamp fails { Error } {
+    let i = layer.index
+    let clock = layer.clock
+    if info.variable_rate || info.frame_count != r.source_frames ||
+        info.fps_num != clock.ns_den || info.fps_den != clock.ns_num / NS_PER_S {
+        fail err(ErrorKind.Cli, "clips[$i].ramp: expected matching project-rate CFR footage")
+    }
+    project_ramp_map(r, i, clock, layer.duration, info.frame_count)?
+}
+
+priv fn project_ramp_map(r: ProjectRampSpec, i: u64, clock: ProjectClock, duration: u64, frames: u64)
+    -> ProjectRamp fails { Error } {
+    if clock.scale != 1 || clock.step != 1 || clock.reverse {
+        fail err(ErrorKind.Cli, "clips[$i].ramp: expected a 1x forward source clock")
+    }
+    if clock.first >= frames || frames.mul_wide(clock.ns_num).hi >= clock.ns_den {
+        fail err(ErrorKind.Cli, "clips[$i].ramp: source in or source clock out of range")
+    }
+    if r.keys.len() < 2 || r.keys.len() > 256 || r.offset < 0 {
+        fail err(ErrorKind.Cli, "clips[$i].ramp: expected 2..256 keys and a nonnegative offset")
+    }
+    let end = r.keys[r.keys.len() - 1].at
+    if end <= r.offset || duration > (end - r.offset).to_u64() {
+        fail err(ErrorKind.Cli, "clips[$i].ramp: offset and duration exceed the authored keys")
+    }
+    let keys: Vec<bloodshot.edit.SpeedKey> = Vec.with_capacity(r.keys.len())
+    for k in r.keys {
+        if k.num <= 0 || k.den == 0 || k.den > 1_000_000u32 ||
+            k.num.to_u64() * 16 < k.den.to_u64() || k.num.to_u64() > 16 * k.den.to_u64() {
+            fail err(ErrorKind.Cli, "clips[$i].ramp: expected forward speeds in 1/16..16")
+        }
+        let speed = bloodshot.edit.Speed { num: k.num, den: k.den }
+        keys.push(bloodshot.edit.SpeedKey { at: k.at, speed, hold: k.hold })
+    }
+    let clip = bloodshot.edit.Clip {
+        source: bloodshot.edit.SourceId { raw: 0 }, at: 0
+        source_in: clock.first.to_i64(), source_out: frames.to_i64()
+    }
+    let map = bloodshot.edit.SpeedRamp.compile(clip, keys.view_of()) catch {
+        bloodshot.edit.Error { kind } => fail err(ErrorKind.Cli, "clips[$i].ramp: invalid source clock ($kind)")
+    }
+    ProjectRamp { offset: r.offset, map: move map }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ramp_picture(r: ProjectRamp, whole: u64) -> u64 {
+    // Compilation proves every active frame is before the terminal boundary.
+    let pos = r.map.sample_at(r.offset + whole.to_i64()) catch {
+        bloodshot.edit.Error { .. } => { assert false; return 0 }
+    }
+    pos.ticks.to_u64() / pos.scale.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn project_plate_ns(layer: ProjectLayer, style: ProjectStyle, whole: u64) -> u64 {
+    let clock = layer.clock
+    let .Some(r) = style.ramp else { return project_source_ns(clock, whole) }
+    // Choose the held picture first. Two different rationals can floor to the
+    // same nanosecond on opposite sides of a presentation boundary.
+    let product = ramp_picture(r, whole).mul_wide(clock.ns_num)
+    div_wide(product.hi, product.lo, clock.ns_den).q
+}

@@ -1,0 +1,365 @@
+/// Paths, hashing, JSON receipt checks, imaging, and child-process helpers for `tools.proof_slice`.
+namespace tools.proof_slice
+
+priv const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+// ── Paths, hashing and formatting ──────────────────────────────────────────────────────────────
+
+/// Matches Python's `Path.with_suffix`: replaces the final suffix of the leaf name only.
+priv fn with_suffix(path: str, suffix: str) -> str fails { Fail } {
+    let flavor = std.path.host_flavor()
+    let end = path.len()
+    while end > 1 && std.path.is_sep_in(flavor, path.byte(end - 1)) { end -= 1 }
+    if end == 0 || (end == 1 && std.path.is_sep_in(flavor, path.byte(0))) { fail runtime("'$path' has an empty name") }
+    let base = end
+    while base > 0 && !std.path.is_sep_in(flavor, path.byte(base - 1)) { base -= 1 }
+    let name = path[base..end]
+    if base == end || name == "." || name == ".." { fail runtime("'$path' has an empty name") }
+    let (dot, k) = (end, end)
+    while k > base {
+        k -= 1
+        if path.byte(k) == '.' { dot = k; break }
+    }
+    let cut = if dot > base && dot + 1 < end { dot } else { end }
+    let out = path[0..cut].clone()
+    out.push(suffix)
+    out
+}
+
+priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0..10_000u64 {
+        let dir = std.path.join_in(flavor, base, "$prefix-$pid-$nonce-$attempt")
+        let made = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
+            std.sys.IoError { kind, path } => if kind == .Exists { false } else { fail std.sys.IoError { kind, path } }
+        }
+        if made { return dir }
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(1_048_576)
+    loop () {
+        chunk.clear()
+        if std.sys.Fs.read_some(fd, mut chunk)? == 0 { break }
+        h.update(chunk.view_of())
+        continue()
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn round_1dp(ms: f64) -> f64 {
+    let r = (ms * 10.0).round_ties_even() / 10.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn fmt_1dp(ms: f64) -> str { std.text.fmt_f64_fixed(round_1dp(ms), 1) }
+
+priv fn millis(start_ns: u64) -> f64 needs { std.sys.Clock } {
+    round_1dp((std.sys.Clock.now() - start_ns).to_f64() / 1_000_000.0)
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { Fail } {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { fail runtime("Invalid sheet or crop dimensions") }
+    a * b
+}
+
+/// Matches Python's `platform.machine()` naming on supported hosts.
+priv fn cpu_machine() -> str {
+    match (std.os.target(), std.os.host_cpu()) {
+        (.MacOs, .Aarch64) => "arm64"
+        (.Linux, .Aarch64) => "aarch64"
+        (.Windows, .Aarch64) => "ARM64"
+        (.Windows, .X86_64) => "AMD64"
+        (_, .X86_64) => "x86_64"
+        (_, .Aarch64) => "aarch64"
+    }
+}
+
+priv fn put_raw(mut w: std.json.Writer, key: str, raw: str) fails { Fail } {
+    w.field_raw(key, raw) catch { e => fail runtime("invalid JSON for '$key': ${e.format()}") }
+}
+
+// ── JSON checks ────────────────────────────────────────────────────────────────────────────────
+
+priv fn json_int(v: std.json.Value, what: str) -> i64 fails { Fail } {
+    match v {
+        .Number { value } => std.text.parse_i64(value.text) catch {
+            std.Malformed { .. } => fail runtime("$what: expected integer, got ${value.text}")
+            std.Overflow { .. } => fail runtime("$what: integer out of range: ${value.text}")
+        }
+        _ => fail runtime("$what: expected integer")
+    }
+}
+
+priv fn load_reference(path: str, flags: [str], frames: [u64]) -> Vec<str>
+    needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let raw_bytes = std.sys.Fs.read(path)?
+    let doc = std.json.Value.parse_bytes(raw_bytes) catch {
+        e => fail runtime("$path: invalid JSON: ${e.format()}")
+    }
+    if !doc.is_object() { fail runtime("$path: expected a JSON object") }
+    let .Some(fv) = doc.get_view("flags") else { fail runtime("$path: missing 'flags'") }
+    let ref_flags: Vec<str> = []
+    match fv {
+        .List { items } => for i in 0..items.len() {
+            let .Some(s) = items.get(i).as_str() else { fail runtime("$path: 'flags' entries must be strings") }
+            ref_flags.push(s)
+        }
+        _ => fail runtime("$path: 'flags' must be an array of strings")
+    }
+    let .Some(ov) = doc.get_view("order") else { fail runtime("$path: missing 'order'") }
+    let ref_order: Vec<i64> = []
+    match ov {
+        .List { items } => for i in 0..items.len() { ref_order.push(json_int(items.get(i), "$path: 'order'")?) }
+        _ => fail runtime("$path: 'order' must be an array of integers")
+    }
+    let .Some(hv) = doc.get_view("rgb_sha256") else { fail runtime("$path: missing 'rgb_sha256'") }
+    if !hv.is_object() { fail runtime("$path: 'rgb_sha256' must be an object") }
+    if ref_flags.len() != flags.len() || ref_order.len() != frames.len() {
+        fail runtime("Delivery settings or seek order changed")
+    }
+    for i in 0..flags.len() { if ref_flags[i] != flags[i] { fail runtime("Delivery settings or seek order changed") } }
+    for i in 0..frames.len() {
+        if ref_order[i] < 0 || ref_order[i].to_u64() != frames[i] {
+            fail runtime("Delivery settings or seek order changed")
+        }
+    }
+    let expected: Vec<str> = Vec.with_capacity(frames.len())
+    for n in frames {
+        let .Some(entry) = hv.get_view("$n") else { fail runtime("$path: missing 'rgb_sha256[\"$n\"]'") }
+        let .Some(digest) = entry.as_str() else { fail runtime("$path: 'rgb_sha256[\"$n\"]' must be a string") }
+        expected.push(digest)
+    }
+    expected
+}
+
+priv fn load_profiles(dir: str) -> str needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let has_build = false
+    for verb in ["load", "build"] {
+        let path = std.path.join_in(flavor, dir, verb)
+        if !std.sys.Fs.exists(path)? { continue }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail runtime("$path: invalid UTF-8")
+            std.sys.IoError { kind, path: ep } => fail std.sys.IoError { kind, path: ep }
+        }
+        let found: Vec<str> = []
+        for raw_line in split_byte(text, '\n') {
+            let line = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == '\r' {
+                raw_line[0..raw_line.len() - 1].clone()
+            } else { raw_line.clone() }
+            if line.starts_with("{\"profile\":") {
+                let parsed = std.json.Value.parse(line) catch {
+                    e => fail runtime("$path: invalid profile JSON: ${e.format()}")
+                }
+                found.push(parsed.encode())
+            }
+        }
+        if found.len() != 1 { fail runtime("Expected one compiler profile for $verb") }
+        put_raw(mut w, verb, found[0])?
+        if verb == "build" { has_build = true }
+    }
+    w.field_str("action", if has_build { "built" } else { "reused" })
+    w.end_object()
+    w.finish()
+}
+
+/// Validates a `--stills --json` payload and attaches `outside_reader_ms`, preserving field order.
+priv fn attach_reader_timing(raw: str, frames: [u64], elapsed_ms: f64) -> str fails { Fail } {
+    let doc = std.json.Value.parse(raw) catch { e => fail runtime("invalid reader JSON: ${e.format()}") }
+    let .Some(pv) = doc.get_view("pictures") else { fail runtime("reader JSON missing 'pictures'") }
+    match pv {
+        .List { items } => {
+            if items.len() != frames.len() { fail runtime("Reader timing records do not match requested frames") }
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if !item.is_object() { fail runtime("reader JSON: 'pictures[$i]' must be an object") }
+                let .Some(fv) = item.get_view("frame") else { fail runtime("reader JSON: 'pictures[$i]' missing 'frame'") }
+                let f = json_int(fv, "reader JSON: 'pictures[$i].frame'")?
+                if f < 0 || f.to_u64() != frames[i] { fail runtime("Reader timing records do not match requested frames") }
+            }
+        }
+        _ => fail runtime("reader JSON: 'pictures' must be an array")
+    }
+    let .Some(ev) = doc.get_view("elapsed_ns") else { fail runtime("reader JSON missing 'elapsed_ns'") }
+    let .Some(reader_ns) = ev.as_f64() else { fail runtime("reader JSON: 'elapsed_ns' must be a number") }
+    // Process launch and teardown, argument parsing and scene construction are outside
+    // the reader. This is a residual, not a simulation timer.
+    let outside = fmt_1dp(elapsed_ms - reader_ns / 1_000_000.0)
+    match doc {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let replaced = false
+            for i in 0..n {
+                let key = keys.get(i)
+                if key == "outside_reader_ms" {
+                    if !replaced { put_raw(mut w, "outside_reader_ms", outside)?; replaced = true }
+                } else {
+                    put_raw(mut w, key, values.get(i).encode())?
+                }
+            }
+            if !replaced { put_raw(mut w, "outside_reader_ms", outside)? }
+            w.end_object()
+            w.finish()
+        }
+        _ => fail runtime("reader JSON must be an object")
+    }
+}
+
+// ── Imaging and child processes ────────────────────────────────────────────────────────────────
+
+priv fn probe_png_size(path: str) -> (u64, u64) needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    while buf.len() < 33 {
+        if std.sys.Fs.read_some_max(fd, mut buf, 33 - buf.len())? == 0 { break }
+    }
+    let data = buf.view_of()
+    if data.len() < 33 || !std.slice.eq(data[0..8], PNG_SIGNATURE)
+        || std.bytes.load_u32_be(data, 8) != 13 || !std.slice.eq(data[12..16], b"IHDR")
+        || std.hash.crc32(data[12..29]) != std.bytes.load_u32_be(data, 29) {
+        fail runtime("$path: not a valid PNG")
+    }
+    let (w, h) = (std.bytes.load_u32_be(data, 16).to_u64(), std.bytes.load_u32_be(data, 20).to_u64())
+    if w == 0 || h == 0 { fail runtime("$path: invalid PNG dimensions") }
+    (w, h)
+}
+
+priv fn exit_detail(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unknown exit status"
+    }
+}
+
+priv fn run_ffmpeg(args: [str]) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.to_vec()
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status == (std.sys.Exit.Code { code: 0 }) { return }
+    let said = ran.stderr.trim()
+    if said.len() > 0 { fail runtime("ffmpeg failed (${exit_detail(ran.status)}): $said") }
+    fail runtime("ffmpeg failed (${exit_detail(ran.status)})")
+}
+
+priv struct DecodeSpec { number: u64, w: u64, h: u64, tile_path: Option<str>, crop_vf: str }
+@derive(Copy) priv struct LabelSpec { sheet_w: u64, sheet_h: u64, x0: u64, y0: u64 }
+priv struct InvokeSpec { film_abs: str, folder: str, trace: bool, cwd: str }
+/// Decodes `f<number>.png` to full-size raw RGB24 and returns its SHA-256 hex digest.
+/// When `tile_path` is set, crops and Lanczos-scales a sheet tile in the same pass.
+priv fn decode_frame(folder: str, raw_path: str, spec: DecodeSpec) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let png = std.path.join_in(std.path.host_flavor(), folder, "f${spec.number}.png")
+    let (pw, ph) = probe_png_size(png)?
+    if pw != spec.w || ph != spec.h { fail runtime("f${spec.number}: expected (${spec.w}, ${spec.h}), got ($pw, $ph)") }
+    let args: Vec<str> = [
+        "-hide_banner", "-v", "error", "-xerror", "-err_detect", "+crccheck+explode", "-y",
+        "-f", "png_pipe", "-i", png,
+        "-map", "0:v", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", raw_path.clone(),
+    ]
+    if spec.tile_path is .Some(tp) {
+        for a in ["-map", "0:v", "-vf", spec.crop_vf.clone(), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", tp.clone()] {
+            args.push(a.clone())
+        }
+    }
+    run_ffmpeg(args)?
+    if std.sys.Fs.stat(raw_path)?.len != checked_mul(checked_mul(spec.w, spec.h)?, 3)? {
+        fail runtime("f${spec.number}: decoded RGB size mismatch")
+    }
+    sha256_file(raw_path)?
+}
+
+/// 5x7 bitmap glyphs for `f<N>    <S>.<MMM> s` labels.
+priv fn glyph(ch: u8) -> [u8; 7] {
+    match ch {
+        '0' => [14, 17, 19, 21, 25, 17, 14]
+        '1' => [4, 12, 4, 4, 4, 4, 14]
+        '2' => [14, 17, 1, 2, 4, 8, 31]
+        '3' => [31, 2, 4, 2, 1, 17, 14]
+        '4' => [2, 6, 10, 18, 31, 2, 2]
+        '5' => [31, 16, 30, 1, 1, 17, 14]
+        '6' => [6, 8, 16, 30, 17, 17, 14]
+        '7' => [31, 1, 2, 4, 8, 8, 8]
+        '8' => [14, 17, 17, 14, 17, 17, 14]
+        '9' => [14, 17, 17, 15, 1, 2, 12]
+        'f' => [6, 9, 8, 28, 8, 8, 8]
+        's' => [0, 0, 14, 16, 14, 1, 30]
+        '.' => [0, 0, 0, 0, 0, 12, 12]
+        _ => [0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+priv fn draw_label(mut sheet: Vec<u8>, spec: LabelSpec, text: str) {
+    let cx = spec.x0
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == ' ' { cx += 8; continue }
+        let rows = glyph(ch)
+        for gy in 0..7u64 {
+            for gx in 0..5u64 {
+                if ((rows[gy] >> (4 - gx.to_u8())) & 1) == 0 { continue }
+                for dy in 0..2u64 {
+                    for dx in 0..2u64 {
+                        let (px, py) = (cx + gx * 2 + dx, spec.y0 + gy * 2 + dy)
+                        if px < spec.sheet_w && py < spec.sheet_h {
+                            let at = (py * spec.sheet_w + px) * 3
+                            sheet[at] = 0xDA; sheet[at + 1] = 0xDA; sheet[at + 2] = 0xDE
+                        }
+                    }
+                }
+            }
+        }
+        cx += 12
+    }
+}
+
+priv fn invoke(spec: InvokeSpec, flags: [str], frames: [u64]) -> (f64, Option<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    std.sys.Fs.create_dir(spec.folder)?
+    let at_parts: Vec<str> = Vec.with_capacity(frames.len())
+    for n in frames { at_parts.push("f$n") }
+    let args = flags.to_vec()
+    args.push("--stills"); args.push(spec.folder.clone())
+    args.push("--at"); args.push(std.text.join(at_parts, ","))
+    if spec.trace { args.push("--json") }
+    let cmd = std.sys.command(spec.film_abs)
+    cmd.args = args
+    cmd.cwd = spec.cwd.clone()
+    let start = std.sys.Clock.now()
+    let ran = std.sys.Process.run_status(cmd)?
+    let elapsed = millis(start)
+    if !spec.trace && ran.stdout.len() > 0 { std.sys.Stdio.write_out(ran.stdout)? }
+    if ran.status != (std.sys.Exit.Code { code: 0 }) {
+        let said = ran.stderr.trim()
+        if said.len() > 0 { fail runtime("${spec.film_abs} failed (${exit_detail(ran.status)}): $said") }
+        fail runtime("${spec.film_abs} failed (${exit_detail(ran.status)})")
+    }
+    if ran.stderr.len() > 0 { std.sys.Stdio.write_err_bytes(ran.stderr)? }
+    if spec.trace { (elapsed, .Some(attach_reader_timing(ran.stdout, frames, elapsed)?)) } else { (elapsed, .None) }
+}
+
+priv fn sum_png_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let total: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".png") {
+            let p = std.path.join_in(flavor, dir, entry.name)
+            total += std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.len
+        }
+    }
+    total
+}

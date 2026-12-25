@@ -1,0 +1,545 @@
+/// Compare two bloodshot inspect snapshots or two sets of film controls at one time.
+/// Field pairs are [before, after]. Each set of edits starts from the film defaults.
+/// Layer indices are frame-local. Ambiguous groups list zero-based array positions
+/// instead of claiming individual matches.
+namespace tools.state_diff
+
+priv const HELP: str = """
+usage: bloodshot state-diff [-h] [--film FILM] [--at TIME] [--before-set NAME=VALUE]
+                     [--set NAME=VALUE] [--epsilon FLOAT]
+                     [BEFORE.json] [AFTER.json]
+
+Compare two bloodshot inspect snapshots or two sets of film controls at one time.
+Field pairs are [before, after]. Each set of edits starts from the film
+defaults. Layer indices are frame-local. Ambiguous groups list zero-based
+array positions instead of claiming individual matches.
+
+positional arguments:
+  BEFORE.json
+  AFTER.json
+
+options:
+  -h, --help            show this help message and exit
+  --film FILM           inspect a film instead of reading snapshots
+  --at TIME             shared inspection time, e.g. 4.1s or f246
+  --before-set NAME=VALUE
+                        edit the before state (repeat in order)
+  --set NAME=VALUE      edit the after state (repeat in order)
+  --epsilon FLOAT       absolute numeric tolerance, inclusive (default: 1e-6)
+"""
+
+priv struct Refused { detail: str }
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+priv fn quote(s: str) -> str { if s.contains("'") && !s.contains("\"") { "\"$s\"" } else { "'$s'" } }
+
+// ── Numbers ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn is_int_text(text: str) -> bool {
+    let b: [u8] = text
+    b.len() > 0 && !std.slice.any(b, |c| c == '.' || c == 'e' || c == 'E')
+}
+
+/// Formats a finite `f64` like Python `json.dumps` (fixed for `1e-4 <= |x| < 1e16`, at least two
+/// exponent digits otherwise). `std.json.put_f64` already emits shortest round-trip digits, so
+/// only `1e-5`..`9.99e-5` (plain) and single-digit `e-6`..`e-9` exponents need adjustment.
+priv fn fmt_f64(x: f64) -> str {
+    let scratch: [u8; 32] = [0u8; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, x)
+    let raw = std.bytes.to_str(scratch[0..at]) ?? "0.0"
+    let sign = if raw.starts_with("-") { "-" } else { "" }
+    let body = raw[sign.len()..]
+    if body.len() >= 7 && body.starts_with("0.0000") {
+        let tail = body[7..]
+        return if tail.len() > 0 { "$sign${body[6..7]}.${tail}e-05" } else { "$sign${body[6..7]}e-05" }
+    }
+    if body.len() >= 3 && body[body.len() - 3..body.len() - 2] == "e" {
+        return "$sign${body[0..body.len() - 1]}0${body[body.len() - 1..]}"
+    }
+    raw
+}
+
+priv fn parse_finite(text: str) -> f64 fails { Refused } {
+    let x = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => fail refused("expected a finite number") }
+    if !std.f64.is_finite(x) { fail refused("expected a finite number") }
+    x
+}
+
+/// Exact normalized decimal `(-1)^neg * mant * 10^exp` (zero has `neg = false, digits = 0`).
+priv struct Dec { neg: bool, mant: std.bigint.BigInt, exp: i64, digits: u64 }
+
+priv fn parse_dec(text: str) -> Dec {
+    let neg = text.starts_with("-")
+    let body = if neg || text.starts_with("+") { text[1..] } else { text }
+    let exp: i64 = 0
+    let sig = body
+    let ep = std.text.find_byte_in(body, 0, body.len(), 'e')
+    if ep == body.len() { ep = std.text.find_byte_in(body, 0, body.len(), 'E') }
+    if ep < body.len() {
+        sig = body[0..ep]
+        let es = body[ep + 1..]
+        exp = std.text.parse_i64(if es.starts_with("+") { es[1..] } else { es }) ?? 0
+    }
+    let raw: Vec<u8> = []
+    let seen_dot = false
+    let sb: [u8] = sig
+    for c in sb {
+        if c == '.' {
+            seen_dot = true
+        } else {
+            raw.push(c)
+            if seen_dot {
+                exp -= 1
+            }
+        }
+    }
+    let lo: u64 = 0
+    let hi = raw.len()
+    while lo < hi && raw[lo] == '0' { lo += 1 }
+    while hi > lo && raw[hi - 1] == '0' {
+        hi -= 1
+        exp += 1
+    }
+    if lo == hi { return Dec { neg: false, mant: std.bigint.BigInt.zero(), exp: 0, digits: 0 } }
+    let mant = std.bigint.BigInt.parse(std.bytes.to_str(raw[lo..hi]) ?? "0") ?? std.bigint.BigInt.zero()
+    Dec { neg, mant, exp, digits: hi - lo }
+}
+
+priv fn scale_mag(m: std.bigint.BigInt, shift: i64) -> std.bigint.BigInt {
+    if shift <= 0 || m.is_zero() { return m.clone() }
+    m.mul(std.bigint.BigInt.from_u64(10).pow(shift.to_u32()))
+}
+
+priv fn scale_signed(d: Dec, base: i64) -> std.bigint.BigInt {
+    let v = scale_mag(d.mant, d.exp - base)
+    if d.neg { v.neg() } else { v }
+}
+
+/// Whether `|b - a| > eps` at printed decimal precision (inclusive: `1.1 - 1.0 <= 0.1`).
+priv fn diff_exceeds(a_text: str, b_text: str, eps: Dec) -> bool {
+    let a = parse_dec(a_text)
+    let b = parse_dec(b_text)
+    if a.neg == b.neg && a.exp == b.exp && a.digits == b.digits && a.mant == b.mant { return false }
+    if eps.digits == 0 { return true }
+    // Integers share `exp >= 0`; compute their exact difference before comparing against `eps`.
+    if a.exp >= 0 && b.exp >= 0 {
+        let low = std.num.min(if a.digits > 0 { a.exp } else { b.exp }, if b.digits > 0 { b.exp } else { a.exp })
+        let diff = scale_signed(b, low).sub(scale_signed(a, low)).abs()
+        let base = std.num.min(low, eps.exp)
+        return scale_mag(diff, low - base) > scale_mag(eps.mant, eps.exp - base)
+    }
+    // Every finite float has magnitude <= 1.8e308, so a >= 310-digit integer always exceeds `eps`.
+    if (a.digits > 0 && a.exp + a.digits.to_i64() - 1 >= 310) || (b.digits > 0 && b.exp + b.digits.to_i64() - 1 >= 310) {
+        return true
+    }
+    let base = eps.exp
+    if a.digits > 0 && a.exp < base { base = a.exp }
+    if b.digits > 0 && b.exp < base { base = b.exp }
+    scale_signed(b, base).sub(scale_signed(a, base)).abs() > scale_mag(eps.mant, eps.exp - base)
+}
+
+// ── JSON decoding & validation ─────────────────────────────────────────────────────────────────
+
+/// Rejects duplicate keys and non-finite floats; normalizes `-0` to `0` and floats via `fmt_f64`.
+priv fn normalize(v: std.json.Value) -> std.json.Value fails { Refused } {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Str { value } => .Str { value: value.clone() }
+        .Number { value } => {
+            let text = if is_int_text(value.text) {
+                if value.text == "-0" { "0" } else { value.text.clone() }
+            } else { fmt_f64(parse_finite(value.text)?) }
+            .Number { value: std.json.Number { text } }
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for item in std.buf.view_of(items) { std.buf.push(mut out, move normalize(item)?) }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let seen: Set<str> = Set.new()
+            let out = std.json.object()
+            for i in 0..ks.len() {
+                if !seen.insert_str_view(ks[i]) { fail refused("duplicate JSON field: ${quote(ks[i])}") }
+                out.push(ks[i], normalize(vs[i])?)
+            }
+            out.finish()
+        }
+    }
+}
+
+priv fn decode_json(bytes: [u8]) -> std.json.Value fails { Refused } {
+    let raw = std.json.decode_value_bytes(bytes, std.json.MAX_VALUE_DEPTH) catch { b => fail refused(b.format_in(bytes)) }
+    normalize(raw)?
+}
+
+priv fn obj_get(obj: std.json.Value, key: str) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() { if ks[i] == key { return vs[i].clone() } }
+            .Null
+        }
+        _ => .Null
+    }
+}
+
+priv fn arr_at(arr: std.json.Value, i: u64) -> std.json.Value {
+    arr.at(i) catch { NotFound => std.json.Value.Null }
+}
+
+priv fn require_nonneg_int(obj: std.json.Value, key: str) fails { Refused } {
+    if obj.get_view(key) is .Some(.Number { value }) && is_int_text(value.text) && !value.text.starts_with("-") { return }
+    fail refused("expected nonnegative integer $key")
+}
+
+priv fn validate_state(state: std.json.Value) fails { Refused } {
+    if !state.is_object() { fail refused("expected a bloodshot inspect object") }
+    for key in ["timeline", "camera", "lens"] {
+        if !(state.get_view(key) is .Some(v) && v.is_object()) { fail refused("expected $key object") }
+    }
+    require_nonneg_int(state, "frame")?
+    require_nonneg_int(state, "time_ns")?
+    let tl = obj_get(state, "timeline")
+    for key in ["duration_ns", "total_frames", "fps"] { require_nonneg_int(tl, key)? }
+    for key in ["tracks", "beats", "cuts", "runs", "boxes", "layers"] {
+        let holder = if key == "tracks" || key == "beats" || key == "cuts" { tl } else { state }
+        let .Some(rows) = holder.get_view(key) else { fail refused("expected $key array") }
+        if !rows.is_array() { fail refused("expected $key array") }
+        for i in 0..rows.len() {
+            let row = rows.at(i) catch { NotFound => fail refused("expected $key[$i] object") }
+            if !row.is_object() { fail refused("expected $key[$i] object") }
+            if (key == "beats" || key == "tracks") && !(row.get_view("name") is .Some(n) && n.is_str()) {
+                fail refused("expected $key[$i].name")
+            }
+            if key == "beats" || key == "cuts" {
+                require_nonneg_int(row, "time_ns")?
+                require_nonneg_int(row, "frame")?
+            }
+            if key == "tracks" {
+                for f in ["value", "velocity"] {
+                    if !(row.get_view(f) is .Some(v) && v.is_number()) { fail refused("expected number at tracks[$i].$f") }
+                }
+            }
+            if key == "layers" { require_nonneg_int(row, "index")? }
+            if (key == "runs" || key == "boxes") && row.get_view("id") is .Some(idv) {
+                let ok = match idv { .Null | .Str => true, .Number { value } => is_int_text(value.text), _ => false }
+                if !ok { fail refused("invalid $key[$i].id") }
+            }
+        }
+    }
+}
+
+priv fn parse_state(label: str, bytes: [u8]) -> std.json.Value fails { Refused } {
+    try {
+        let s = decode_json(bytes)?
+        validate_state(s)?
+        s
+    } catch { Refused { detail, .. } => fail refused("$label: $detail") }
+}
+
+priv fn read_state_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { Refused } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, path: p } => fail refused("$p: $kind") }
+    let s = data.view_of()
+    // Match Python's `utf-8-sig` when reading files from disk.
+    let body = if s.len() >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf { s[3..] } else { s }
+    if !std.bytes.is_valid_utf8(body) { fail refused("$path: invalid UTF-8") }
+    parse_state(path, body)?
+}
+
+// ── Diffing ────────────────────────────────────────────────────────────────────────────────────
+
+priv struct Pair { before: std.json.Value, after: std.json.Value }
+
+priv fn visit_changes(path: str, a: std.json.Value, b: std.json.Value, eps: Dec, mut out: Map<str, Pair>) {
+    if a is .Object { keys: ak, values: _ } && b is .Object { keys: bk, values: _ } {
+        let seen: Set<str> = Set.new()
+        let merged: Vec<str> = []
+        for k in std.buf.view_of(ak) { if seen.insert_str_view(k) { merged.push(k.clone()) } }
+        for k in std.buf.view_of(bk) { if seen.insert_str_view(k) { merged.push(k.clone()) } }
+        merged.sort()
+        for k in merged {
+            visit_changes(if path.len() > 0 { "$path.$k" } else { k.clone() }, obj_get(a, k), obj_get(b, k), eps, mut out)
+        }
+        return
+    }
+    if a.is_array() && b.is_array() {
+        for i in 0..std.num.max(a.len(), b.len()) {
+            visit_changes("$path[$i]", if i < a.len() { arr_at(a, i) } else { .Null },
+                if i < b.len() { arr_at(b, i) } else { .Null }, eps, mut out)
+        }
+        return
+    }
+    let differs = if a is .Number { value: an } && b is .Number { value: bn } { diff_exceeds(an.text, bn.text, eps) } else { a != b }
+    if differs { let _ = out.put(path.clone(), Pair { before: a.clone(), after: b.clone() }) }
+}
+
+priv fn changes(a: std.json.Value, b: std.json.Value, eps: Dec) -> Map<str, Pair> {
+    let out: Map<str, Pair> = Map.new()
+    visit_changes("", a, b, eps, mut out)
+    out
+}
+
+priv fn has_row_changes(fields: Map<str, Pair>) -> bool {
+    // An insertion can renumber every subsequent draw index, TrackId or BeatId.
+    std.slice.any(fields.keys_view(), |k| k != "index" && k != "id")
+}
+
+priv fn write_fields(mut w: std.json.Writer, fields: Map<str, Pair>, skip_ids: bool) {
+    let ks = fields.keys_view()
+    let vs = fields.values_view()
+    w.begin_object()
+    for i in 0..ks.len() {
+        if skip_ids && (ks[i] == "index" || ks[i] == "id") { continue }
+        w.key(ks[i])
+        w.begin_array()
+        w.value(vs[i].before)
+        w.value(vs[i].after)
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_picked(mut w: std.json.Writer, obj: std.json.Value, keys: [str]) {
+    w.begin_object()
+    for k in keys {
+        if obj.get_view(k).is_some() {
+            w.key(k)
+            w.value(obj_get(obj, k))
+        }
+    }
+    w.end_object()
+}
+
+/// Half-open beat windows end at the next cue, or the scene end for the last beat.
+priv fn beat_windows(tl: std.json.Value) -> Vec<std.json.Value> {
+    let beats = obj_get(tl, "beats")
+    let out: Vec<std.json.Value> = []
+    for i in 0..beats.len() {
+        let beat = arr_at(beats, i)
+        let stop: std.json.Value = if i + 1 < beats.len() { arr_at(beats, i + 1) } else { .Null }
+        let o = std.json.object()
+        o.push("name", obj_get(beat, "name"))
+        o.push("start_frame", obj_get(beat, "frame"))
+        o.push("end_frame", if i + 1 < beats.len() { obj_get(stop, "frame") } else { obj_get(tl, "total_frames") })
+        o.push("start_ns", obj_get(beat, "time_ns"))
+        o.push("end_ns", if i + 1 < beats.len() { obj_get(stop, "time_ns") } else { obj_get(tl, "duration_ns") })
+        out.push(o.finish())
+    }
+    out
+}
+
+priv fn list_rows(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(arr_at(v, i)) }
+    out
+}
+
+@derive(Eq, Hash)
+priv enum RowId { Missing, Str { value: str }, Int { value: str } }
+
+priv fn row_id(row: std.json.Value, key: str) -> RowId {
+    match row.get_view(key) {
+        .Some(.Str { value }) => .Str { value: value.clone() }
+        .Some(.Number { value }) => .Int { value: value.text.clone() }
+        _ => .Missing
+    }
+}
+
+priv fn write_row_id(mut w: std.json.Writer, id: RowId) {
+    match id {
+        .Missing => w.null()
+        .Str { value } => w.str(value)
+        .Int { value } => w.value(std.json.Value.Number { value: std.json.Number { text: value.clone() } })
+    }
+}
+
+priv struct Ambig { id: RowId, before_pos: Vec<u64>, after_pos: Vec<u64>, same: bool }
+priv struct ChangedRow { id: RowId, fields: Map<str, Pair>, text: Option<std.json.Value> }
+
+/// Only unique non-null keys establish correspondence. Returns whether this section is equal.
+priv fn write_rows_diff(mut w: std.json.Writer, before: [std.json.Value], after: [std.json.Value], key: str, eps: Dec) -> bool {
+    let left: Map<RowId, Vec<u64>> = Map.new()
+    let right: Map<RowId, Vec<u64>> = Map.new()
+    for i in 0..before.len() { left.push_entry(row_id(before[i], key), i) }
+    for i in 0..after.len() { right.push_entry(row_id(after[i], key), i) }
+    let order: Vec<RowId> = []
+    let seen: Set<RowId> = Set.new()
+    for id in left.keys_view() { if seen.insert(id.clone()) { order.push(id.clone()) } }
+    for id in right.keys_view() { if seen.insert(id.clone()) { order.push(id.clone()) } }
+
+    let inserted: Vec<u64> = []
+    let removed: Vec<u64> = []
+    let changed: Vec<ChangedRow> = []
+    let ambiguous: Vec<Ambig> = []
+    let unchanged: u64 = 0
+    let matched: u64 = 0
+    let equal = true
+    for id in order {
+        let old = left.get_cloned(id) ?? []
+        let new = right.get_cloned(id) ?? []
+        if old.is_empty() {
+            for p in new {
+                inserted.push(p)
+            }
+            equal = false
+        }
+        if new.is_empty() {
+            for p in old {
+                removed.push(p)
+            }
+            equal = false
+        }
+        if id is .Missing || old.len() > 1 || new.len() > 1 {
+            let same = old.len() == new.len()
+            for i in 0..old.len() {
+                if !same { break }
+                if has_row_changes(changes(before[old[i]], after[new[i]], eps)) { same = false }
+            }
+            if same { unchanged += old.len() } else { equal = false }
+            ambiguous.push(Ambig { id: id.clone(), before_pos: old, after_pos: new, same })
+        } else if !old.is_empty() && !new.is_empty() {
+            matched += 1
+            let a = before[old[0]]
+            let fields = changes(a, after[new[0]], eps)
+            if has_row_changes(fields) {
+                let text: Option<std.json.Value> = if a.get_view("text").is_some() && !fields.contains_str("text") {
+                    .Some(obj_get(a, "text"))
+                } else { .None }
+                changed.push(ChangedRow { id: id.clone(), fields, text })
+                equal = false
+            } else { unchanged += 1 }
+        }
+    }
+
+    let quality = if !ambiguous.is_empty() { "ambiguous" } else if key == "index" { "positional" } else { "unique" }
+    let brief_keys: [str; 5] = ["id", "index", "text", "kind", "layer"]
+    w.begin_object()
+    w.key("identity")
+    w.begin_object()
+    w.field_str("by", key)
+    w.field_str("quality", quality)
+    w.field_u64("matched", matched)
+    w.end_object()
+    w.key("inserted")
+    w.begin_array()
+    for p in inserted { if key == "id" { write_picked(mut w, after[p], brief_keys) } else { w.value(after[p]) } }
+    w.end_array()
+    w.key("removed")
+    w.begin_array()
+    for p in removed { if key == "id" { write_picked(mut w, before[p], brief_keys) } else { w.value(before[p]) } }
+    w.end_array()
+    w.key("changed")
+    w.begin_array()
+    for e in changed {
+        w.begin_object()
+        w.key(key)
+        write_row_id(mut w, e.id)
+        w.key("fields")
+        write_fields(mut w, e.fields, true)
+        if e.text is .Some(tv) {
+            w.key("text")
+            w.value(tv)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("unchanged", unchanged)
+    w.key("ambiguous")
+    w.begin_array()
+    for a in ambiguous {
+        w.begin_object()
+        w.key(key)
+        write_row_id(mut w, a.id)
+        w.field_str("reason", if a.id is .Missing { "missing" } else { "duplicate" })
+        w.key("before_positions")
+        w.value(a.before_pos)
+        w.key("after_positions")
+        w.value(a.after_pos)
+        w.field_bool("same_values", a.same)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    equal
+}
+
+priv fn timing_obj(tl: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if tl is .Object { keys, values } {
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        for i in 0..ks.len() { if ks[i] != "beats" && ks[i] != "tracks" { out.push(ks[i], vs[i]) } }
+    }
+    out.finish()
+}
+
+priv fn compare_json(before: std.json.Value, after: std.json.Value, eps_str: str, params: Option<(std.json.Value, std.json.Value)>) -> str {
+    let eps = parse_dec(eps_str)
+    let old_tl = obj_get(before, "timeline")
+    let new_tl = obj_get(after, "timeline")
+    let body = std.json.Writer.new()
+    body.begin_object()
+    let eq = true
+    let sections = [
+        ("tracks", "name", list_rows(obj_get(old_tl, "tracks")), list_rows(obj_get(new_tl, "tracks"))),
+        ("runs", "id", list_rows(obj_get(before, "runs")), list_rows(obj_get(after, "runs"))),
+        ("boxes", "id", list_rows(obj_get(before, "boxes")), list_rows(obj_get(after, "boxes"))),
+        ("layers", "index", list_rows(obj_get(before, "layers")), list_rows(obj_get(after, "layers"))),
+        ("beat_windows", "name", beat_windows(old_tl), beat_windows(new_tl)),
+    ]
+    for (name, key, old_rows, new_rows) in sections {
+        body.key(name)
+        eq = write_rows_diff(mut body, old_rows, new_rows, key, eps) && eq
+    }
+    for k in ["camera", "lens", "viewport"] {
+        let f = changes(obj_get(before, k), obj_get(after, k), eps)
+        eq = eq && f.is_empty()
+        body.key(k)
+        write_fields(mut body, f, false)
+    }
+    let tl_f = changes(timing_obj(old_tl), timing_obj(new_tl), eps)
+    eq = eq && tl_f.is_empty()
+    body.key("timeline")
+    write_fields(mut body, tl_f, false)
+    if params is .Some((po, pn)) {
+        let pf = changes(po, pn, eps)
+        eq = eq && pf.is_empty()
+        body.key("params")
+        write_fields(mut body, pf, false)
+    }
+    body.end_object()
+    let body_str = body.finish()
+
+    let meta: [str; 5] = ["title", "frame", "time_ns", "timecode", "beat"]
+    let head = std.json.Writer.new()
+    head.begin_object()
+    head.field_bool("ok", true)
+    head.field_bool("equal", eq)
+    head.key("epsilon")
+    head.value(std.json.Value.Number { value: std.json.Number { text: eps_str.clone() } })
+    head.key("before")
+    write_picked(mut head, before, meta)
+    head.key("after")
+    write_picked(mut head, after, meta)
+    head.end_object()
+    let head_str = head.finish()
+    "${head_str[0..head_str.len() - 1]},${body_str[1..]}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("state-diff: $path: $kind")
+                1
+            }
+        }
+    }
+}

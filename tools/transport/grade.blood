@@ -1,0 +1,558 @@
+/// Matched linear fidelity ladder for real Blood exposures (see `take`).
+namespace transport
+
+pub fn halo(mask: [bool], h: u64, w: u64) -> Vec<bool> {
+    let out = Vec.filled<bool>(h * w, false)
+    for y in 0..h {
+        let y0 = if y == 0 { 0u64 } else { y - 1 }
+        let y1 = if y + 1 < h { y + 1 } else { h - 1 }
+        for x in 0..w {
+            let x0 = if x == 0 { 0u64 } else { x - 1 }
+            let x1 = if x + 1 < w { x + 1 } else { w - 1 }
+            let hit = false
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if mask[yy * w + xx] { hit = true }
+                }
+            }
+            out[y * w + x] = hit
+        }
+    }
+    out
+}
+
+pub fn edge_band(ids: [u32], h: u64, w: u64) -> Vec<bool> {
+    let out = Vec.filled<bool>(h * w, false)
+    for y in 0..h {
+        for x in 0..w {
+            let cur = ids[y * w + x]
+            let diff = (x > 0 && ids[y * w + x - 1] != cur)
+                || (x + 1 < w && ids[y * w + x + 1] != cur)
+                || (y > 0 && ids[(y - 1) * w + x] != cur)
+                || (y + 1 < h && ids[(y + 1) * w + x] != cur)
+            out[y * w + x] = diff
+        }
+    }
+    out
+}
+
+pub fn write_masked(mut jw: std.json.Writer, key: str, count: u64, val: f64) fails { Error } {
+    jw.key(key)
+    jw.begin_array()
+    jw.u64(count)
+    if count > 0 { j_f64(mut jw, val)? } else { jw.null() }
+    jw.end_array()
+}
+
+pub struct GradeRef {
+    pub blocks: u64
+    pub rgb: Vec<f64> // (blocks, h, w, 3)
+    pub expected: Vec<f64> // (h, w, 3)
+    pub ids: Vec<u32>
+    pub transmission: Vec<u32>
+}
+
+pub fn load_grade_ref(path: str, w: u64, h: u64) -> GradeRef needs { std.sys.Fs } fails { Error } {
+    let entries = decode_npz(read_bytes_file(path)?.view_of())?
+    let rgb_arr = npz_get(entries.view_of(), "rgb")?
+    check(rgb_arr.shape.len() == 4 && rgb_arr.shape[1] == h && rgb_arr.shape[2] == w && rgb_arr.shape[3] == 3,
+          "unexpected rgb shape in $path")?
+    let blocks = rgb_arr.shape[0]
+    let rgb_f32 = npy_as_f32(rgb_arr)?
+    let rgb = Vec.with_capacity<f64>(rgb_f32.len())
+    for i in 0..rgb_f32.len() { rgb.push(rgb_f32[i].to_f64()) }
+    let stride = h * w * 3
+    let expected = Vec.filled<f64>(stride, 0.0)
+    for b in 0..blocks {
+        let base = b * stride
+        for i in 0..stride { expected[i] += rgb[base + i] }
+    }
+    let bf = blocks.to_f64()
+    for i in 0..stride { expected[i] /= bf }
+    let ids = npy_as_u32(npz_get(entries.view_of(), "ids")?)?
+    let transmission = if npz_find(entries.view_of(), "transmission")? is .Some(ta) {
+        npy_as_u32(ta)?
+    } else {
+        ids.clone()
+    }
+    check(ids.len() == h * w && transmission.len() == h * w, "unexpected label size in $path")?
+    GradeRef { blocks, rgb: move rgb, expected: move expected, ids: move ids, transmission: move transmission }
+}
+
+pub struct GradeSummary {
+    pub rgb: f64
+    pub proof: f64
+    pub med: f64
+    pub per_key: Vec<f64>
+    pub ms: Vec<f64>
+    pub json: str
+}
+
+pub fn score_grade(
+    stack: [f64], k: u64, h: u64, w: u64, r: GradeRef, packet: [f32], ms: [f64],
+) -> GradeSummary fails { Error } {
+    let npix = h * w
+    let stride = npix * 3
+    let ndraws = packet_draw_count(packet)?
+    let is_glass_draw = Vec.filled<bool>(ndraws, false)
+    let is_map_draw = Vec.filled<bool>(ndraws, false)
+    for d in 0..ndraws {
+        let base = BM_CAM_WORDS + d * BM_DRAW_WORDS
+        is_glass_draw[d] = packet[base + 27] > 1.0f32
+        is_map_draw[d] = packet[base + 40] != 0.0f32
+    }
+    let glass = Vec.filled<bool>(npix, false)
+    let mapped = Vec.filled<bool>(npix, false)
+    let white = Vec.filled<bool>(npix, false)
+    for p in 0..npix {
+        let id = r.ids[p].to_u64()
+        if id < ndraws && is_glass_draw[id] { glass[p] = true }
+        let tid = r.transmission[p].to_u64()
+        if tid < ndraws && is_map_draw[tid] { mapped[p] = true }
+        let e0 = r.expected[p * 3]
+        let e1 = r.expected[p * 3 + 1]
+        let e2 = r.expected[p * 3 + 2]
+        white[p] = std.f64.max(e0, std.f64.max(e1, e2)) > 1.0
+    }
+    let boundary = edge_band(r.ids.view_of(), h, w)
+    let hg = halo(glass.view_of(), h, w)
+    let hb = halo(boundary.view_of(), h, w)
+    let band = Vec.filled<bool>(npix, false)
+    for p in 0..npix { band[p] = hg[p] && hb[p] }
+
+    let residual = Vec.filled<f64>(k * stride, 0.0)
+    let abs_res = Vec.filled<f64>(k * stride, 0.0)
+    let compressed = Vec.filled<f64>(k * stride, 0.0)
+    let pb: [f64; 3] = [0.0, 0.0, 0.0]
+    let smean = Vec.filled<f64>(stride, 0.0)
+    for s in 0..k {
+        let base = s * stride
+        for i in 0..stride {
+            let sv = stack[base + i]
+            let ev = r.expected[i]
+            let d = sv - ev
+            residual[base + i] = d
+            abs_res[base + i] = std.f64.abs(d)
+            let cd = proof_val(sv) - proof_val(ev)
+            compressed[base + i] = cd
+            pb[i % 3] += cd
+            smean[i] += sv
+        }
+    }
+    let kf = k.to_f64()
+    let dense_sq = 0.0
+    let var_sum = 0.0
+    for i in 0..stride {
+        let m = smean[i] / kf
+        let dd = m - r.expected[i]
+        dense_sq += dd * dd
+        let sq = 0.0
+        for s in 0..k {
+            let d = stack[s * stride + i] - m
+            sq += d * d
+        }
+        var_sum += sq / (k - 1).to_f64()
+    }
+    let cmp = compare_stack(stack, k, h, w, r.expected.view_of())
+    let p99 = percentile(abs_res.view_of(), 99.0)
+    let mae = mean(abs_res.view_of())
+    let dense = std.f64.sqrt(dense_sq / stride.to_f64())
+    let proof_rms = rms(compressed.view_of())
+    let stddev = std.f64.sqrt(var_sum / stride.to_f64())
+    let denom = (k * npix).to_f64()
+    let (gc, gv) = masked_stack_rms(residual.view_of(), k, npix, glass.view_of())
+    let (gec, gev) = masked_stack_rms(residual.view_of(), k, npix, band.view_of())
+    let (ptc, ptv) = masked_stack_rms(compressed.view_of(), k, npix, mapped.view_of())
+    let (tc, tv) = masked_stack_rms(residual.view_of(), k, npix, mapped.view_of())
+    let (oc, ov) = masked_stack_rms(residual.view_of(), k, npix, white.view_of())
+    let (bc, bv) = masked_stack_rms(residual.view_of(), k, npix, boundary.view_of())
+    let med = median(ms)
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    write_compare_fields(mut jw, cmp)?
+    j_field_f64(mut jw, "p99", p99)?
+    j_field_f64(mut jw, "mae", mae)?
+    j_field_f64(mut jw, "dense", dense)?
+    j_field_f64(mut jw, "proof", proof_rms)?
+    j_field_f64_slice(mut jw, "proof_bias", [pb[0] / denom, pb[1] / denom, pb[2] / denom])?
+    j_field_f64(mut jw, "stddev", stddev)?
+    write_masked(mut jw, "glass", gc, gv)?
+    write_masked(mut jw, "glass_edge", gec, gev)?
+    write_masked(mut jw, "proof_texture", ptc, ptv)?
+    write_masked(mut jw, "texture", tc, tv)?
+    write_masked(mut jw, "over", oc, ov)?
+    write_masked(mut jw, "boundary", bc, bv)?
+    j_field_f64_slice(mut jw, "ms", ms)?
+    j_field_f64(mut jw, "median", med)?
+    jw.end_object()
+    GradeSummary {
+        rgb: cmp.rgb,
+        proof: proof_rms,
+        med,
+        per_key: cmp.per_key,
+        ms: ms.to_vec(),
+        json: std.json.Writer.finish(move jw),
+    }
+}
+
+pub fn expose_grade(
+    mut eye: Bench, packet: [f32], blocks: u64, white: bool,
+    mesh: Mesh, maps: [u32], w: u64, h: u64, dest: str,
+) -> str needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let p = packet.to_vec()
+    p[12] = 1024.0f32
+    p[14] = 0.0f32
+    p[16] = 0.0f32
+    p[18] = 0.0f32
+    p[22] = 0.0f32
+    let npix = w * h
+    let stride = npix * 3
+    let images = Vec.with_capacity<f32>(blocks * stride)
+    let ms: Vec<f64> = Vec.with_capacity(blocks)
+    let ctrl = if white { 4u64 } else { 0u64 }
+    for j in 0..blocks {
+        p[64] = (8800000 + j * 3119).to_f32()
+        let pixels = bench_read_mesh(mut eye, mesh, maps, p.view_of(), w, h, ctrl)?
+        for k in 0..npix {
+            images.push(pixels[k * 4])
+            images.push(pixels[k * 4 + 1])
+            images.push(pixels[k * 4 + 2])
+        }
+        ms.push(eye.ms)
+    }
+    let ids = bench_labels(eye, w, h, false)?
+    let transmitted = bench_labels(eye, w, h, true)?
+    let entries: [NpzEntry; 3] = [
+        NpzEntry { name: "rgb", bytes: encode_npy_f32([blocks, h, w, 3], images.view_of()) },
+        NpzEntry { name: "ids", bytes: encode_npy_u32([h, w], ids.view_of()) },
+        NpzEntry { name: "transmission", bytes: encode_npy_u32([h, w], transmitted.view_of()) },
+    ]
+    write_bytes_file(dest, encode_npz(entries)?)?
+
+    let bf = blocks.to_f64()
+    let mean_ch: [f64; 3] = [0.0, 0.0, 0.0]
+    let peak = 0.0
+    let var_sum = 0.0
+    for i in 0..stride {
+        let s = 0.0
+        for b in 0..blocks { s += images[b * stride + i].to_f64() }
+        let m = s / bf
+        if i == 0 || m > peak { peak = m }
+        mean_ch[i % 3] += m
+        let sq = 0.0
+        for b in 0..blocks {
+            let d = images[b * stride + i].to_f64() - m
+            sq += d * d
+        }
+        var_sum += sq / (blocks - 1).to_f64()
+    }
+    let se = std.f64.sqrt(var_sum / stride.to_f64()) / std.f64.sqrt(bf)
+    let m0 = mean_ch[0] / npix.to_f64()
+    let m1 = mean_ch[1] / npix.to_f64()
+    let m2 = mean_ch[2] / npix.to_f64()
+    let total_ms = 0.0
+    for j in 0..ms.len() { total_ms += ms[j] }
+    println("se ${fmt_fixed(se, 6)}, mean ${fmt_fixed((m0 + m1 + m2) / 3.0, 5)}, peak ${fmt_fixed(peak, 3)}, ${fmt_fixed(total_ms * 0.001, 2)}s")?
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    j_field_f64_slice(mut jw, "ms", ms.view_of())?
+    j_field_f64(mut jw, "se", se)?
+    j_field_f64_slice(mut jw, "mean", [m0, m1, m2])?
+    j_field_f64(mut jw, "peak", peak)?
+    jw.field_u64("spp", 1024)
+    jw.field_u64("draws", packet_draw_count(packet)?)
+    jw.field_u64("bounces", packet[13].to_f64().to_u64())
+    jw.end_object()
+    std.json.Writer.finish(move jw)
+}
+
+pub struct GradeView {
+    pub label: str
+    pub spp: u64
+    pub grade: bool
+}
+
+pub fn measure_grade(
+    mut eyes: Vec<Bench>, keys: u64, packet: [f32], views: [GradeView],
+    r: GradeRef, mesh: Mesh, maps: [u32], w: u64, h: u64, offset: u64,
+) -> str needs { Native, std.sys.Stdio } fails { Error } {
+    let ne = eyes.len()
+    let npix = w * h
+    let stride = npix * 3
+    let base_key = packet[64].to_f64().to_u64()
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    for vi in 0..views.len {
+        let vw = views[vi]
+        let p = packet.to_vec()
+        if vw.spp != 0 {
+            p[12] = vw.spp.to_f32()
+            if p[18] != 0.0f32 {
+                let scaled = std.f64.round_ties_even(packet[18].to_f64() * vw.spp.to_f64() / packet[12].to_f64())
+                p[18] = (if scaled < 1.0 { 1.0 } else { scaled }).to_f32()
+            }
+        }
+        if !vw.grade {
+            p[14] = 0.0f32
+            p[16] = 0.0f32
+        }
+        let trials: Vec<Vec<Vec<f32>>> = Vec.with_capacity(ne)
+        let timings: Vec<Vec<f64>> = Vec.with_capacity(ne)
+        for _ in 0..ne {
+            trials.push([])
+            timings.push([])
+        }
+        let j = -1i64
+        while j <= keys.to_i64() {
+            let k = py_mod(j, keys)
+            p[64] = ((base_key + (offset + k) * 1601) % (1u64 << 23)).to_f32()
+            let odd = k % 2 == 1
+            for ei in 0..ne {
+                let idx = if odd { ei } else { ne - 1 - ei }
+                let img = bench_read_mesh(mut eyes[idx], mesh, maps, p.view_of(), w, h, 0)?
+                trials[idx].push(move img)
+                timings[idx].push(eyes[idx].ms)
+            }
+            j += 1
+        }
+        let series: Vec<Vec<f64>> = Vec.with_capacity(ne)
+        let stats: Vec<GradeSummary> = Vec.with_capacity(ne)
+        for idx in 0..ne {
+            let nrun = trials[idx].len()
+            check(f32_slice_eq(trials[idx][0].view_of(), trials[idx][nrun - 2].view_of()) &&
+                  f32_slice_eq(trials[idx][1].view_of(), trials[idx][nrun - 1].view_of()),
+                  "grade determinism mismatch on ${vw.label} eye $idx")?
+            let stack = Vec.with_capacity<f64>(keys * stride)
+            for s in 1..(nrun - 1) {
+                let img = trials[idx][s].view_of()
+                for q in 0..npix {
+                    stack.push(img[q * 4].to_f64())
+                    stack.push(img[q * 4 + 1].to_f64())
+                    stack.push(img[q * 4 + 2].to_f64())
+                }
+            }
+            let ms_mid = timings[idx].view_of()[1..(nrun - 1)]
+            stats.push(score_grade(stack.view_of(), keys, h, w, r, packet, ms_mid)?)
+            series.push(move stack)
+        }
+
+        jw.key(vw.label)
+        jw.begin_object()
+        jw.key("data")
+        jw.begin_array()
+        for idx in 0..ne { jw.raw(stats[idx].json) ?? fail err("internal JSON error") }
+        jw.end_array()
+        jw.field_u64("spp", p[12].to_f64().to_u64())
+        jw.field_u64("cap", p[18].to_f64().to_u64())
+        let wins_txt = "-"
+        if ne == 2 {
+            let a = series[0].view_of()
+            let b = series[1].view_of()
+            let dif = Vec.filled<f64>(stride, 0.0)
+            let pair_sum = 0.0
+            let peak = 0.0
+            let mae_sum = 0.0
+            let pix_changed = Vec.filled<bool>(npix, false)
+            for s in 0..keys {
+                let base = s * stride
+                for i in 0..stride {
+                    let av = a[base + i]
+                    let bv = b[base + i]
+                    let d = bv - av
+                    dif[i] += d
+                    pair_sum += bv * bv - av * av
+                    let ad = std.f64.abs(d)
+                    if ad > peak { peak = ad }
+                    mae_sum += ad
+                    if d != 0.0 { pix_changed[i / 3] = true }
+                }
+            }
+            let kf = keys.to_f64()
+            for i in 0..stride { dif[i] /= kf }
+            let pair = pair_sum / (keys * stride).to_f64()
+            let swings = Vec.with_capacity<f64>(r.blocks)
+            for bl in 0..r.blocks {
+                let base = bl * stride
+                let dot = 0.0
+                for i in 0..stride { dot += r.rgb[base + i] * dif[i] }
+                swings.push(pair - 2.0 * (dot / stride.to_f64()))
+            }
+            let changed = 0u64
+            for q in 0..npix { if pix_changed[q] { changed += 1 } }
+            let ratios = Vec.with_capacity<f64>(keys)
+            let wins = 0u64
+            for s in 0..keys {
+                ratios.push(stats[1].ms[s] / stats[0].ms[s])
+                if stats[0].per_key[s] - stats[1].per_key[s] > 0.0 { wins += 1 }
+            }
+            j_field_f64(mut jw, "peak", peak)?
+            j_field_f64(mut jw, "mae", mae_sum / (keys * stride).to_f64())?
+            jw.field_u64("changed", changed)
+            j_field_f64(mut jw, "dmse", mean(swings.view_of()))?
+            j_field_f64(mut jw, "dmse_ref_se", std_dev(swings.view_of(), 1) / std.f64.sqrt(r.blocks.to_f64()))?
+            j_field_f64(mut jw, "paired", median(ratios.view_of()))?
+            jw.field_u64("wins", wins)
+            wins_txt = "$wins"
+        }
+        jw.end_object()
+
+        let line = "${pad_right(vw.label, 8)} "
+        for idx in 0..ne {
+            if idx > 0 { line.push("→") }
+            line.push("${fmt_fixed(stats[idx].rgb, 5)} (${fmt_fixed(stats[idx].proof, 5)}, ${fmt_fixed(stats[idx].med, 1)}ms)")
+        }
+        line.push(" wins $wins_txt")
+        println(line)?
+    }
+    jw.end_object()
+    std.json.Writer.finish(move jw)
+}
+
+pub fn check_reference_json(ref_dir: str, digest: str, frames: [u64]) needs { std.sys.Fs } fails { Error } {
+    let text = read_text_file("$ref_dir/reference.json")?
+    let doc = std.json.Doc.parse(text) ?? fail err("invalid $ref_dir/reference.json")
+    let root = doc.root()
+    let .Some(exp_node) = root.get("exposures") else { fail err("reference.json missing exposures") }
+    let .Some(exp_str) = exp_node.as_str() else { fail err("reference.json exposures not a string") }
+    check(exp_str == digest, "reference.json exposures digest mismatch")?
+    if frames.len > 0 {
+        let .Some(fnodes) = root.get("frames") else { fail err("reference.json missing frames") }
+        for i in 0..frames.len {
+            check(fnodes.get("${frames[i]}").is_some(), "reference.json missing frame ${frames[i]}")?
+        }
+    }
+}
+
+pub fn run_grade(args: [str]) needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = []
+    let ref_dir: Option<str> = .None
+    let control: Option<str> = .None
+    let device = false
+    let expose_n: Option<u64> = .None
+    let white = false
+    let w = 176u64
+    let h = 100u64
+    let keys = 9u64
+    let offset = 0i64
+    let spps: Vec<u64> = [0]
+    let sel_frames: Vec<u64> = []
+    let print_only = false
+    let i = 0u64
+    while i < args.len {
+        let tok = args[i]
+        if tok == "-h" || tok == "--help" {
+            fail help_msg("usage: transport grade take out [--ref DIR | --expose N] [--control DIR] [--device] [--white] [--size W H] [--keys N] [--offset K] [--spp N ...] [--frames F ...] [--print-only]\n")
+        } else if tok == "--ref" {
+            ref_dir = .Some(take_opt_val(args, mut i, tok)?)
+        } else if tok == "--control" {
+            control = .Some(take_opt_val(args, mut i, tok)?)
+        } else if tok == "--device" {
+            device = true
+        } else if tok == "--expose" {
+            expose_n = .Some(parse_u64(take_opt_val(args, mut i, tok)?, tok)?)
+        } else if tok == "--white" {
+            white = true
+        } else if tok == "--size" {
+            w = parse_u64(take_opt_val(args, mut i, tok)?, tok)?
+            h = parse_u64(take_opt_val(args, mut i, tok)?, tok)?
+        } else if tok == "--keys" {
+            keys = parse_u64(take_opt_val(args, mut i, tok)?, tok)?
+        } else if tok == "--offset" {
+            offset = parse_i64(take_opt_val(args, mut i, tok)?, tok)?
+        } else if tok == "--spp" {
+            let raw = take_opt_many(args, mut i, tok)?
+            spps.clear()
+            for k in 0..raw.len() { spps.push(parse_u64(raw[k], tok)?) }
+        } else if tok == "--frames" {
+            let raw = take_opt_many(args, mut i, tok)?
+            for k in 0..raw.len() { sel_frames.push(parse_u64(raw[k], tok)?) }
+        } else if tok == "--print-only" {
+            print_only = true
+        } else if is_flag(tok) {
+            fail usage_err("unrecognized argument: $tok")
+        } else {
+            pos.push(tok.clone())
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_err("usage: transport grade take out [options]") }
+    let take_dir = pos[0].clone()
+    let out_dir = pos[1].clone()
+    check(keys >= 2 && keys <= 256, "--keys must be in 2..=256")?
+    if expose_n is .Some(en) {
+        check(en >= 2 && en <= 256, "--expose must be in 2..=256")?
+    }
+    if offset < 0 || offset >= (1i64 << 23) || (expose_n.is_some() && offset != 0) {
+        fail err("--offset selects a disjoint series of test keys, not reference samples")
+    }
+    if control is .Some(cdir) {
+        if resolve_path(cdir)? == resolve_path(out_dir)? { fail err("separate directories required") }
+    }
+    if expose_n.is_some() && (device || control.is_some() || ref_dir.is_some()) {
+        fail err("expose the CPU reference in a separate run")
+    }
+    if white && expose_n.is_none() { fail err("--white selects reference sampling, not the film") }
+    if expose_n.is_none() && ref_dir.is_none() { fail err("pass --ref or --expose N") }
+
+    let mode = if device { "wgpu" } else { "cpu" }
+    set_trace_mode(mode)?
+    let root = repo_root()?
+    let eyes: Vec<Bench> = []
+    if control is .Some(cdir) { eyes.push(reuse_sensor(root, cdir)?) }
+    eyes.push(build_sensor(root, out_dir, true)?)
+    defer {
+        for k in 0..eyes.len() { bench_close(mut eyes[k]) }
+    }
+
+    let take = load_take(take_dir)?
+    let digest = group_digest(take, w, h)
+    let frames = if sel_frames.is_empty() { take.frames.clone() } else { sel_frames }
+    if ref_dir is .Some(rdir) {
+        check_reference_json(rdir, digest, frames.view_of())?
+    }
+    let views: Vec<GradeView> = []
+    for k in 0..spps.len() {
+        let n = spps[k]
+        let suffix = if n != 0 { "$n" } else { "" }
+        if !print_only { views.push(GradeView { label: "raw$suffix", spp: n, grade: false }) }
+        views.push(GradeView { label: "print$suffix", spp: n, grade: true })
+    }
+    let name = if expose_n.is_some() { "reference" } else { "grade-$mode" }
+    let records: Vec<(u64, str)> = []
+    for fi in 0..frames.len() {
+        let frame = frames[fi]
+        let pi = take_pose_index(take, frame)?
+        let packet = take.poses[pi].view_of()
+        print_str("f$frame ")?
+        let rec = if expose_n is .Some(en) {
+            let last = eyes.len() - 1
+            expose_grade(mut eyes[last], packet, en, white, take.mesh, take.maps.view_of(), w, h, "$out_dir/f$frame.npz")?
+        } else {
+            let .Some(rdir) = ref_dir else { fail err("missing --ref") }
+            let r = load_grade_ref("$rdir/f$frame.npz", w, h)?
+            measure_grade(mut eyes, keys, packet, views.view_of(), r, take.mesh, take.maps.view_of(), w, h, offset.to_u64())?
+        }
+        records.push((frame, rec))
+
+        let jw = std.json.Writer.new()
+        jw.begin_object()
+        jw.field_str("exposures", digest)
+        jw.field_str("mode", mode)
+        j_field_u64_slice(mut jw, "size", [w, h])
+        jw.field_bool("white", white)
+        if expose_n is .Some(en) { jw.field_u64("blocks", en) } else { jw.field_null("blocks") }
+        jw.field_u64("keys", keys)
+        jw.field_u64("offset", offset.to_u64())
+        jw.key("frames")
+        jw.begin_object()
+        for ri in 0..records.len() {
+            let (rf, raw) = records[ri]
+            jw.field_raw("$rf", raw) ?? fail err("internal JSON error")
+        }
+        jw.end_object()
+        jw.end_object()
+        write_text_file("$out_dir/$name.json", "${finish_pretty(move jw)}\n")?
+    }
+}

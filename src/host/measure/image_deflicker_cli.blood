@@ -1,0 +1,316 @@
+/// `bloodshot image deflicker` CLI subcommand: streams a sorted PNG directory through a bounded
+/// `2 * radius + 1` sliding window of decoded RGBA8 frames and writes deflickered RGBA8 PNGs.
+namespace bloodshot
+
+priv const DF_CLI_MAX_RADIUS: u32 = 120u32
+
+/// Parsed options for `image deflicker`.
+priv struct ImgDeflickerOpts {
+    in_dir: str
+    out_dir: str
+    rect: Option<ImgRect>
+    spec: DeflickerSpec
+    cuts: Vec<u64>
+    fmt: CliOutFmt
+}
+
+/// Summary printed after `image deflicker` finishes.
+priv struct ImgDeflickerReport {
+    in_dir: str
+    out_dir: str
+    frames: u64
+    width: u32
+    height: u32
+    rect: Option<ImgRect>
+    spec: DeflickerSpec
+    window_cap: u64
+    cuts: Vec<u64>
+}
+
+priv fn img_deflicker_usage_text() -> str {
+    let s: str = "Usage: image deflicker --in DIR --out DIR [options]\n\n"
+    s.push("Localized, shot-aware temporal deflicker for a sorted directory of PNG frames.\n")
+    s.push("Keeps at most 2*radius + 1 decoded RGBA8 frames in memory and preserves alpha.\n\n")
+    s.push("Options:\n")
+    s.push("  --in DIR           Input directory of .png frames (sorted by filename)\n")
+    s.push("  --out DIR          Output directory for deflickered .png frames (must differ from --in)\n")
+    s.push("  --rect x,y,w,h     Optional pixel ROI (outside pixels stay byte-identical)\n")
+    s.push("  --feather PX       Smoothstep feather width inside --rect edges (default 32)\n")
+    s.push("  --radius N         Temporal half-window in frames, 0..120 (default 3)\n")
+    s.push("  --sigma PX         Low-frequency envelope sigma in pixels, >= 0 (default 16.0)\n")
+    s.push("  --strength F       Envelope-ratio correction strength, 0..1 (default 1.0)\n")
+    s.push("  --blend F          Direct linear-RGB temporal blend, 0..1 (default 0.0)\n")
+    s.push("  --max-gain F       Gain clamp ratio r >= 1 for [1/r, r] (default 2.0)\n")
+    s.push("  --cuts f1,f2,...   0-based first frame index of each new shot (no bleed across cuts)\n")
+    s.push("  --json             Emit a single JSON summary object\n")
+    s.push("  -h, --help         Show this help text\n")
+    s
+}
+
+priv fn img_deflicker_parse_cuts(raw: str) -> Vec<u64> fails { Error } {
+    let parts = split_byte(raw, ',')
+    let parsed: Vec<u64> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let tok = parts[i]
+        let v = try { std.num.parse_u64(tok)? } catch {
+            std.Malformed { .. } => fail err(ErrorKind.Cli, "invalid frame index in --cuts: '$tok'")
+            std.Overflow { .. } => fail err(ErrorKind.Cli, "frame index out of range in --cuts: '$tok'")
+        }
+        parsed.push(v)
+    }
+    parsed.sort()
+    let out: Vec<u64> = Vec.with_capacity(parsed.len())
+    for i in 0..parsed.len() {
+        if i == 0 || parsed[i] != parsed[i - 1] {
+            out.push(parsed[i])
+        }
+    }
+    out
+}
+
+priv fn img_deflicker_parse_args(args: Vec<str>, start: u64) -> Option<ImgDeflickerOpts> fails { Error } {
+    let in_dir: str = ""
+    let out_dir: str = ""
+    let rect: Option<ImgRect> = .None
+    let feather: u32 = 32u32
+    let radius: u32 = 3u32
+    let sigma: f64 = 16.0
+    let strength: f64 = 1.0
+    let blend: f64 = 0.0
+    let max_gain: f64 = 2.0
+    let cuts: Vec<u64> = []
+    let fmt = CliOutFmt.Text
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { return .None }
+        else if a == "--in" { in_dir = need_arg(args, mut i, a)? }
+        else if a == "--out" { out_dir = need_arg(args, mut i, a)? }
+        else if a == "--rect" { rect = .Some(img_parse_rect(need_arg(args, mut i, a)?, "--rect")?) }
+        else if a == "--feather" { feather = parse_u32(need_arg(args, mut i, a)?, "--feather")? }
+        else if a == "--radius" { radius = parse_u32(need_arg(args, mut i, a)?, "--radius")? }
+        else if a == "--sigma" { sigma = parse_f(need_arg(args, mut i, a)?, "--sigma")? }
+        else if a == "--strength" { strength = parse_f(need_arg(args, mut i, a)?, "--strength")? }
+        else if a == "--blend" { blend = parse_f(need_arg(args, mut i, a)?, "--blend")? }
+        else if a == "--max-gain" { max_gain = parse_f(need_arg(args, mut i, a)?, "--max-gain")? }
+        else if a == "--cuts" { cuts = img_deflicker_parse_cuts(need_arg(args, mut i, a)?)? }
+        else if a == "--json" { fmt = .Json }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image deflicker: unknown option '$a'") }
+        else { fail err(ErrorKind.Cli, "image deflicker: unexpected argument '$a'") }
+        i += 1
+    }
+    if in_dir.is_empty() { fail err(ErrorKind.Cli, "image deflicker: missing --in DIR") }
+    if out_dir.is_empty() { fail err(ErrorKind.Cli, "image deflicker: missing --out DIR") }
+    if std.path.normalize(in_dir) == std.path.normalize(out_dir) {
+        fail err(ErrorKind.Cli, "image deflicker: --out must differ from --in")
+    }
+    if radius > DF_CLI_MAX_RADIUS {
+        fail err(ErrorKind.Cli, "image deflicker: --radius must be <= $DF_CLI_MAX_RADIUS, got $radius")
+    }
+    if sigma < 0.0 { fail err(ErrorKind.Cli, "image deflicker: --sigma must be >= 0") }
+    if strength < 0.0 || strength > 1.0 { fail err(ErrorKind.Cli, "image deflicker: --strength must be in 0..1") }
+    if blend < 0.0 || blend > 1.0 { fail err(ErrorKind.Cli, "image deflicker: --blend must be in 0..1") }
+    if max_gain < 1.0 { fail err(ErrorKind.Cli, "image deflicker: --max-gain must be >= 1.0") }
+    let roi: Option<bloodshot.measure.RectI> = match rect {
+        .None => .None
+        .Some(r) => {
+            let x1 = r.x.to_u64() + r.w.to_u64()
+            let y1 = r.y.to_u64() + r.h.to_u64()
+            if x1 > std.u32.MAX.to_u64() || y1 > std.u32.MAX.to_u64() {
+                fail err(ErrorKind.Cli, "image deflicker: --rect coordinates overflow u32")
+            }
+            .Some(bloodshot.measure.RectI { x0: r.x, y0: r.y, x1: x1.to_u32(), y1: y1.to_u32() })
+        }
+    }
+    let spec = DeflickerSpec {
+        radius_frames: radius,
+        sigma_px: sigma.to_f32(),
+        roi,
+        feather_px: feather,
+        strength: strength.to_f32(),
+        blend: blend.to_f32(),
+        max_gain_ratio: max_gain.to_f32(),
+    }
+    .Some(ImgDeflickerOpts {
+        in_dir: move in_dir,
+        out_dir: move out_dir,
+        rect,
+        spec,
+        cuts: move cuts,
+        fmt,
+    })
+}
+
+priv fn img_deflicker_list_pngs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot list input directory '$dir'")
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        let low = std.text.ascii_lower_str(entry.name)
+        if low.ends_with(".png") { names.push(entry.name.clone()) }
+    }
+    if names.is_empty() {
+        fail err(ErrorKind.Cli, "no .png frames found in '$dir'")
+    }
+    names.sort()
+    names
+}
+
+priv fn img_deflicker_json(rep: ImgDeflickerReport) -> str {
+    let o: str = "{"
+    o.push("\"in\":${std.json.encode(rep.in_dir)},\"out\":${std.json.encode(rep.out_dir)},")
+    o.push("\"frames\":${rep.frames},\"width\":${rep.width},\"height\":${rep.height},")
+    match rep.rect {
+        .None => o.push("\"rect\":null,")
+        .Some(r) => o.push("\"rect\":[${r.x},${r.y},${r.w},${r.h}],")
+    }
+    o.push("\"feather\":${rep.spec.feather_px},\"radius\":${rep.spec.radius_frames},")
+    o.push("\"window_cap\":${rep.window_cap},")
+    o.push("\"sigma\":${ff(rep.spec.sigma_px.to_f64(), 3u32)},")
+    o.push("\"strength\":${ff(rep.spec.strength.to_f64(), 4u32)},")
+    o.push("\"blend\":${ff(rep.spec.blend.to_f64(), 4u32)},")
+    o.push("\"max_gain\":${ff(rep.spec.max_gain_ratio.to_f64(), 3u32)},\"cuts\":[")
+    for i in 0..rep.cuts.len() {
+        if i > 0 { o.push(",") }
+        o.push("${rep.cuts[i]}")
+    }
+    o.push("]}\n")
+    o
+}
+
+priv fn img_deflicker_text(rep: ImgDeflickerReport) -> str {
+    let o: str = "deflicker: ${rep.frames} frames (${rep.width}x${rep.height}) -> ${rep.out_dir}"
+    o.push("  radius=${rep.spec.radius_frames} (window<=${rep.window_cap})")
+    o.push(" sigma=${ff(rep.spec.sigma_px.to_f64(), 2u32)}")
+    o.push(" strength=${ff(rep.spec.strength.to_f64(), 3u32)}")
+    o.push(" blend=${ff(rep.spec.blend.to_f64(), 3u32)}")
+    o.push(" max_gain=${ff(rep.spec.max_gain_ratio.to_f64(), 2u32)}")
+    if rep.rect is .Some(r) {
+        o.push(" rect=${r.x},${r.y},${r.w},${r.h} feather=${rep.spec.feather_px}")
+    }
+    o.push(" cuts=${rep.cuts.len()}\n")
+    o
+}
+
+priv fn img_run_deflicker(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, Host } fails { Error } {
+    let .Some(opts) = img_deflicker_parse_args(args, start)? else {
+        measure_stdout(img_deflicker_usage_text())?
+        return 0u8
+    }
+    let names = img_deflicker_list_pngs(opts.in_dir)?
+    try { std.sys.Fs.make_dir_all(opts.out_dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot create output directory '${opts.out_dir}'")
+    }
+
+    let n = names.len()
+    let r = opts.spec.radius_frames.to_u64()
+    let cap = std.num.min(r * 2 + 1, n)
+    let lut = df_srgb_lut()
+    let ring: Vec<DeflickerFrame> = Vec.with_capacity(cap)
+    let next_load: u64 = 0
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+
+    for t in 0..n {
+        let (_, hi) = df_shot_window(t, n, opts.spec.radius_frames, opts.cuts.view_of())
+        while next_load < hi {
+            let in_path = std.path.join(opts.in_dir, names[next_load])
+            let dec = decode_image_rgba(in_path)?
+            if next_load == 0 {
+                if dec.width == 0u32 || dec.height == 0u32 {
+                    fail err(ErrorKind.Cli, "image deflicker: empty frame '$in_path'")
+                }
+                width = dec.width
+                height = dec.height
+                if opts.rect is .Some(rc) {
+                    img_check_rect(rc, width, height, in_path)?
+                }
+            } else if dec.width != width || dec.height != height {
+                fail err(ErrorKind.Cli,
+                    "image deflicker: '$in_path' is ${dec.width}x${dec.height}, expected ${width}x${height}")
+            }
+            let prep = df_make_frame(next_load, move dec.rgba, width, height, opts.spec, lut.view_of())
+            if ring.len() < cap {
+                ring.push(move prep)
+            } else {
+                ring[next_load % cap] = move prep
+            }
+            next_load += 1
+        }
+        let q = DfQuery { frame_idx: t, total_frames: n, width, height }
+        let out_rgba = deflicker_window_rgba8(ring.view_of(), q, opts.spec, opts.cuts.view_of(), lut.view_of())
+        if out_rgba.is_empty() {
+            fail err(ErrorKind.Io, "image deflicker: failed to process frame $t ('${names[t]}')")
+        }
+        let out_path = std.path.join(opts.out_dir, names[t])
+        save_rgba_png(out_path, width, height, out_rgba)?
+    }
+
+    let rep = ImgDeflickerReport {
+        in_dir: opts.in_dir.clone(),
+        out_dir: opts.out_dir.clone(),
+        frames: n,
+        width,
+        height,
+        rect: opts.rect,
+        spec: opts.spec,
+        window_cap: cap,
+        cuts: opts.cuts.clone(),
+    }
+    match opts.fmt {
+        .Json => measure_stdout(img_deflicker_json(rep))?
+        .Text => measure_stdout(img_deflicker_text(rep))?
+    }
+    0u8
+}
+
+test "image.deflicker: parses flags, sorts/dedups cuts, rejects bad inputs, emits valid JSON" {
+    let args: Vec<str> = [
+        "--in", "a/in", "--out", "a/out",
+        "--rect", "10,20,30,40", "--feather", "12", "--radius", "4",
+        "--sigma", "8.5", "--strength", "0.75", "--blend", "0.2",
+        "--max-gain", "1.5", "--cuts", "24, 8, 24, 0", "--json",
+    ]
+    let .Some(opts) = img_deflicker_parse_args(args, 0)? else { assert false; return }
+    assert opts.spec.radius_frames == 4u32
+    assert opts.spec.feather_px == 12u32
+    assert opts.cuts.len() == 3
+    assert opts.cuts[0] == 0 && opts.cuts[1] == 8 && opts.cuts[2] == 24
+    assert opts.fmt is .Json
+
+    let help = img_deflicker_parse_args(["--help"], 0)?
+    assert help.is_none()
+
+    let same_dir = try {
+        let _ = img_deflicker_parse_args(["--in", "frames", "--out", "./frames"], 0)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert same_dir
+
+    let bad_gain = try {
+        let _ = img_deflicker_parse_args(["--in", "a", "--out", "b", "--max-gain", "0.5"], 0)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_gain
+
+    let rep = ImgDeflickerReport {
+        in_dir: opts.in_dir.clone(),
+        out_dir: opts.out_dir.clone(),
+        frames: 30,
+        width: 1920u32,
+        height: 1080u32,
+        rect: opts.rect,
+        spec: opts.spec,
+        window_cap: 9,
+        cuts: opts.cuts.clone(),
+    }
+    let js = img_deflicker_json(rep)
+    let parsed = std.json.decode<std.json.Value>(js)?
+    assert parsed is std.json.Value.Object { .. }
+}

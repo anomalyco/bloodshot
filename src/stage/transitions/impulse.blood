@@ -1,0 +1,272 @@
+/// Flat-matte motion-juice primitives extracted from `bloodshot`'s flagship films:
+/// - Damped windowed impulses (`impulse`, `recoil_dy`) and normalized springs (`spring01`).
+/// - Clipped native-kerning typography reveal (`draw_case_roll`).
+/// - Dictation caret breathing (`caret_pause_breath`).
+namespace bloodshot
+
+priv const FX_TAU: f32 = 6.2831855
+
+/// Damped sine impulse oscillation starting at `at_ns`, smoothly windowed to exact `0.0` at and
+/// past `dur_s`.
+@budget(max_heap_allocs: 0)
+pub fn impulse(t_ns: u64, at_ns: u64, amp: f32, decay: f32, omega: f32, dur_s: f32) -> f32 {
+    if t_ns <= at_ns || !(dur_s > 0.0) { return 0.0 }
+    let s = secs(t_ns - at_ns)
+    if s >= dur_s { return 0.0 }
+    let tail = 1.0 - smoother(ui.clamp01((s - dur_s * 0.62) / (dur_s * 0.38)))
+    amp * std.f32.exp(0.0 - decay * s) * std.f32.sin(omega * s) * tail
+}
+
+/// Snappy vertical recoil dip (`+pt` downward first) when a strike blade slices across a word.
+@budget(max_heap_allocs: 0)
+pub fn recoil_dy(t_ns: u64, at_ns: u64, amp_pt: f32) -> f32 {
+    impulse(t_ns, at_ns, amp_pt, 20.0, 38.0, 0.22)
+}
+
+/// Closed-form rest horizon (seconds) shared by `spring01` and `spring_rest_ns`. Across every
+/// damping regime (`z <= 1` and overdamped slow pole `w / (z + sqrt(z^2 - 1))`), `|dx|` is at most
+/// `(1 + 5*pi) * exp(-5*pi) < 3e-6` here; capped at `ui.motion.MAX_SETTLE`.
+@budget(max_heap_allocs: 0)
+priv fn spring_rest_s(sp: ui.motion.Spring) -> f32 {
+    if !(sp.duration > 0.0) || !std.f32.is_finite(sp.duration) { return 0.0 }
+    let d = if sp.duration > 0.01 { sp.duration } else { 0.01 }
+    let base = d * 2.5
+    if !(base < ui.motion.MAX_SETTLE) { return ui.motion.MAX_SETTLE }
+    let z = ui.motion.zeta(sp)
+    let raw = if z <= 1.0 { base / z } else { base * (z + std.f32.sqrt(z * z - 1.0)) }
+    if raw < ui.motion.MAX_SETTLE { raw } else { ui.motion.MAX_SETTLE }
+}
+
+/// A spring from `0.0` to `1.0` launched at `at_ns`, exact in every damping regime, snapping to
+/// exact `1.0` once its residual tail is far below a hundredth of a pixel.
+@budget(max_heap_allocs: 0)
+pub fn spring01(t_ns: u64, at_ns: u64, sp: ui.motion.Spring) -> f32 {
+    if t_ns <= at_ns { return 0.0 }
+    let rest = spring_rest_s(sp)
+    if !(rest > 0.0) { return 1.0 }
+    let s = secs(t_ns - at_ns)
+    if !(s < rest) { return 1.0 }
+    ui.motion.sample(sp, 0.0, 0.0, 1.0, s).x
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clipped native-kerning typography helpers.
+// ---------------------------------------------------------------------------------------------
+
+@inline @budget(max_heap_allocs: 0)
+priv fn fx_half_pt(v: f32) -> f32 {
+    std.f32.floor(v * 2.0 + 0.5) * 0.5
+}
+
+@derive(Copy)
+priv struct FxLetterEdge {
+    x: f32
+    size_pt: f32
+    face: u8
+    k: u64
+    n: u64
+}
+
+@derive(Copy)
+priv struct FxRun {
+    x: f32
+    y: f32
+    size_pt: f32
+    face: u8
+    ink: ui.Color
+    mask: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fx_letter_edge(s: str, e: FxLetterEdge) -> f32 {
+    if e.k == 0 { return fx_half_pt(e.x - 0.12 * e.size_pt) }
+    if e.k >= e.n { return fx_half_pt(e.x + sf_advance(s, 0, s.len, e.size_pt, e.face) + 0.12 * e.size_pt) }
+    fx_half_pt(e.x + sf_advance(s, 0, utf8_codepoint_byte(s, e.k), e.size_pt, e.face))
+}
+
+priv fn fx_mask_box(mut v: ui.View<PreviewMsg>, key: str, r: ui.Rect) -> u64 {
+    let nw = ui.nonneg_f32(r.w)
+    let nh = ui.nonneg_f32(r.h)
+    let g = place(mut v, key, r.x, r.y, nw, nh)
+    let mb = v.open_col("m", ui.Box { w: ui.Sizing.Fixed { pt: nw }, h: ui.Sizing.Fixed { pt: nh }, gap: 0.0 })
+    let bits = last_node_bits(v)
+    v.end(move mb)
+    v.end(move g)
+    bits
+}
+
+priv fn fx_run(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, r: FxRun) {
+    if s.len == 0 || r.ink.a <= 0.002 || r.size_pt <= 0.0 { return }
+    let w = text_w(s, r.size_pt, r.face) + 2.0
+    let lh = line_height(r.size_pt)
+    fx_fr_run_w(mut v, mut stage, key, s, FxFrRun { x: r.x, y: r.y, w, lh, size_pt: r.size_pt, face: r.face, ink: r.ink, mask: r.mask })
+}
+
+/// Text parts for `draw_case_roll`: leading glyph `from_ch` rolls into `to_ch` before `suffix`.
+pub struct CaseRollText { pub from_ch: str, pub to_ch: str, pub suffix: str }
+
+/// Clean vertical cross-dissolve + micro-roll transforming leading glyph `from_ch` into `to_ch`
+/// while `suffix` slides smoothly by the advance delta (zero detached pixel fragments).
+pub fn draw_case_roll(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    text: CaseRollText,
+    x: f32,
+    y: f32,
+    size_pt: f32,
+    face: u8,
+    ink: ui.Color,
+    u01: f32,
+) {
+    if ink.a <= 0.002 || size_pt <= 0.0 { return }
+    let u = ui.clamp01(u01)
+    let from_word = "${text.from_ch}${text.suffix}"
+    let to_word = "${text.to_ch}${text.suffix}"
+    let base = FxRun { x, y, size_pt, face, ink, mask: 0 }
+    if u <= 0.0 {
+        fx_run(mut v, mut stage, key, from_word, base)
+        return
+    }
+    if u >= 1.0 {
+        fx_run(mut v, mut stage, key, to_word, base)
+        return
+    }
+    let k = smoother(u)
+    let w_from = sf_advance(text.from_ch, 0, text.from_ch.len, size_pt, face)
+    let w_to = sf_advance(text.to_ch, 0, text.to_ch.len, size_pt, face)
+    let w_full = sf_advance(to_word, 0, to_word.len, size_pt, face)
+    let lh = line_height(size_pt)
+    let dx = (w_to - w_from) * (1.0 - k)
+    let suf_l = fx_half_pt(x + w_to - dx)
+    if text.suffix.len > 0 {
+        let suf_w = w_full + 0.22 * size_pt - (suf_l - x)
+        let suf_mask = fx_mask_box(mut v, "${key}_suf", ui.Rect.new(suf_l, y - 4.0, suf_w, lh + 8.0))
+        fx_run(mut v, mut stage, key, to_word, FxRun { x: x - dx, mask: suf_mask, ..base })
+    }
+    let cy = y + lh * 0.5
+    let slot_top = cy - 0.38 * size_pt
+    let slot_h = 0.80 * size_pt
+    let slot_l = x - 0.26 * size_pt
+    let slot = fx_mask_box(mut v, "${key}_slot", ui.Rect.new(slot_l, slot_top, suf_l - slot_l, slot_h))
+
+    let p_out = smoother(ui.clamp01(u / 0.34))
+    let a_out = ink.a * (1.0 - p_out)
+    if text.from_ch.len > 0 && a_out > 0.002 {
+        let out_run = FxRun { y: y - 0.48 * size_pt * p_out, ink: with_alpha(ink, a_out), mask: slot, ..base }
+        fx_run(mut v, mut stage, "${key}_from", text.from_ch, out_run)
+    }
+    let u_in = ui.clamp01((u - 0.24) / 0.76)
+    let inv_in = 1.0 - u_in
+    let lift_in = 1.0 - inv_in * inv_in * inv_in
+    let a_in = ink.a * smoother(ui.clamp01((u - 0.24) / 0.58))
+    if text.to_ch.len > 0 && a_in > 0.002 {
+        let in_run = FxRun { x: x - dx, y: y + 0.40 * size_pt * (1.0 - lift_in), ink: with_alpha(ink, a_in), mask: slot, ..base }
+        fx_run(mut v, mut stage, "${key}_to", text.to_ch, in_run)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Caret state & flight helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Gentle organic breathing alpha multiplier (`1.0 -> 0.51`, `0.80 s` period) after a `115 ms`
+/// stillness lead-in from `idle_since_ns`.
+@budget(max_heap_allocs: 0)
+pub fn caret_pause_breath(t_ns: u64, idle_since_ns: u64) -> f32 {
+    let lead = sat_add_u64(idle_since_ns, ms(115))
+    if t_ns <= lead { return 1.0 }
+    let dt_s = secs(t_ns - lead)
+    let wave = 0.5 - 0.5 * std.f32.cos(FX_TAU * dt_s / 0.80)
+    1.0 - 0.49 * wave
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unit tests.
+// ---------------------------------------------------------------------------------------------
+
+test "bloodshot.fx: impulse is exact zero before at_ns and at/past dur_s" {
+    let at = ms(200)
+    assert impulse(ms(0), at, 4.0, 15.0, 48.0, 0.28) == 0.0
+    assert impulse(at, at, 4.0, 15.0, 48.0, 0.28) == 0.0
+    assert impulse(at + ms(20), at, 4.0, 15.0, 48.0, 0.28) != 0.0
+    assert impulse(at + ms(280), at, 4.0, 15.0, 48.0, 0.28) == 0.0
+    assert impulse(at + ms(500), at, 4.0, 15.0, 48.0, 0.28) == 0.0
+    assert impulse(at + ms(20), at, 4.0, 15.0, 48.0, 0.0) == 0.0
+
+    // recoil_dy hits nonzero right after strike and settles to exact 0.0 by 220 ms.
+    assert recoil_dy(at + ms(25), at, 3.2) > 0.0
+    assert recoil_dy(at + ms(220), at, 3.2) == 0.0
+}
+
+test "bloodshot.fx: spring01 settles exactly and caret_pause_breath dips once" {
+    let sp = ui.motion.Spring { duration: 0.25, bounce: 0.0 }
+    assert spring01(ms(100), ms(100), sp) == 0.0
+    let mid = spring01(ms(200), ms(100), sp)
+    assert mid > 0.5 && mid < 1.0
+    assert spring01(ms(900), ms(100), sp) == 1.0
+
+    assert caret_pause_breath(ms(100), ms(100)) == 1.0
+    let b_dip = caret_pause_breath(ms(100 + 115 + 400), ms(100))
+    assert (b_dip - 0.51).abs() < 0.02
+    assert caret_pause_breath(std.u64.MAX, std.u64.MAX) == 1.0
+    assert caret_pause_breath(std.u64.MAX, std.u64.MAX - 10u64) == 1.0
+
+    // Overdamped, high-bounce, sub-10ms, and NaN springs stay continuous (no early snap) and
+    // settle to exact 1.0 at MAX_SETTLE.
+    let over5 = ui.motion.Spring { duration: 1.0, bounce: -0.5 }
+    let over8 = ui.motion.Spring { duration: 1.0, bounce: -0.8 }
+    assert (spring01(ms(1668), 0, over5) - spring01(ms(1665), 0, over5)).abs() < 0.002
+    assert spring01(ms(1668), 0, over5) < 0.96
+    assert (spring01(ms(1390), 0, over8) - spring01(ms(1387), 0, over8)).abs() < 0.002
+    assert spring01(ms(1390), 0, over8) < 0.65
+    let bouncy = ui.motion.Spring { duration: 0.1, bounce: 0.95 }
+    assert (spring01(ms(1668), 0, bouncy) - spring01(ms(1665), 0, bouncy)).abs() < 0.002
+    assert (spring01(ms(1668), 0, bouncy) - ui.motion.sample(bouncy, 0.0, 0.0, 1.0, 1.668).x).abs() < 1.0e-6
+    let tiny = ui.motion.Spring { duration: 0.005, bounce: 0.0 }
+    assert spring01(ms(13), 0, tiny) < 1.0 && spring01(ms(30), 0, tiny) == 1.0
+    let nan_b = ui.motion.Spring { duration: 0.25, bounce: std.f32.NAN }
+    assert (spring01(ms(100), 0, nan_b) - mid).abs() < 1.0e-6
+    assert spring01(ms(100), 0, ui.motion.Spring { duration: std.f32.NAN, bounce: 0.0 }) == 1.0
+    for s in [over5, over8, bouncy, nan_b, ui.motion.Spring { duration: 0.5, bounce: 1.0 }] {
+        assert spring01(ms(4000), 0, s) == 1.0
+    }
+}
+
+@derive(Copy)
+priv struct FxCaseRollRig {
+    phase_u: f32
+}
+
+impl Painter for FxCaseRollRig {
+    fn draw(rig: FxCaseRollRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let ink = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let txt = CaseRollText { from_ch: "h", to_ch: "H", suffix: "ide" }
+            draw_case_roll(mut v, mut stage, "roll", txt, 80.0, 260.0, 42.0, ui.FACE_SEMIBOLD, ink, rig.phase_u)
+        }
+    }
+}
+
+priv fn fx_case_roll_scene(phase_u: f32) -> Scene<FxCaseRollRig> {
+    Scene<FxCaseRollRig> {
+        title: "FxCaseRoll"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(1200)
+        rig: FxCaseRollRig { phase_u }
+        camera: .None
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(1200) }
+        audio: []
+    }
+}
+
+test "bloodshot.fx: draw_case_roll splits into glyph and suffix runs mid-roll and settles to one" {
+    let slab = ui.engine.Frame.new<PreviewMsg>(128, 960.0, 540.0)
+    let fb = ui.engine.FrameBuffers.new()
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(1200) })
+    let scratch = EvalScratch.new()
+    eval_scene_frame_into(fx_case_roll_scene(0.45), 10, ms(180), SfText {}, mut st, mut slab, mut scratch, mut fb)
+    assert fb.runs.len() >= 2
+    eval_scene_frame_into(fx_case_roll_scene(1.0), 70, ms(1200), SfText {}, mut st, mut slab, mut scratch, mut fb)
+    assert fb.runs.len() == 1
+}

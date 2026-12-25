@@ -1,0 +1,386 @@
+/// Flow strip sampler behind `./scripts/bloodshot flow strip`: reads a movie frame by frame,
+/// samples lines in pixel or survey world coordinates, and stacks them into a space-time sheet.
+namespace tools.flow
+
+// ── Strip ──────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Line { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+@derive(Copy)
+priv struct Pose { cx: f64, cy: f64, width: f64, azimuth: f64, elevation: f64, focal: f64, roll: f64 }
+
+priv enum SampleGrid { Pixels { offsets: Vec<u64> }, World { xs: Vec<f64>, ys: Vec<f64> } }
+priv struct StripSpec { samples: u64, grid: SampleGrid }
+
+priv fn read_survey(path: str) -> Vec<Pose> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let raw_bytes = std.sys.Fs.read(path)?
+    let text = std.bytes.to_str(raw_bytes) catch { std.Malformed { .. } => fail refused("invalid UTF-8 in survey: $path") }
+    let req: [str; 7] = ["frame", "x", "y", "width", "azimuth", "elevation", "focal"]
+    let cols: [u64; 7] = [0; 7]
+    let c_roll: Option<u64> = .None
+    let has_header = false
+    let poses: Vec<Pose> = []
+    let fields: Vec<str> = []
+    for raw_line in text.split("\n") {
+        let line = raw_line.strip_suffix("\r") catch { NotFound => raw_line.clone() }
+        if line.len() == 0 { continue }
+        fields.clear()
+        for f in line.split("\t") { fields.push(f.clone()) }
+        if !has_header {
+            for r in 0..7 {
+                let found: Option<u64> = .None
+                for j in 0..fields.len() {
+                    if fields[j] == req[r] {
+                        found = .Some(j)
+                        break
+                    }
+                }
+                let .Some(ci) = found else { fail refused("missing survey column: ${req[r]}") }
+                cols[r] = ci
+            }
+            for j in 0..fields.len() {
+                if fields[j] == "roll_deg" {
+                    c_roll = .Some(j)
+                    break
+                }
+            }
+            has_header = true
+            continue
+        }
+        let idx = poses.len()
+        for r in 0..7 { if cols[r] >= fields.len() { fail refused("invalid survey at frame $idx") } }
+        let fnum = parse_i64(fields[cols[0]], "frame")?
+        let vals: [f64; 6] = [0.0; 6]
+        let ok = fnum == idx.to_i64()
+        for r in 0..6 {
+            vals[r] = parse_f64(fields[cols[r + 1]], req[r + 1])?
+            if !std.f64.is_finite(vals[r]) { ok = false }
+        }
+        let roll = match c_roll {
+            .Some(cr) => {
+                if cr >= fields.len() { fail refused("invalid survey at frame $idx") }
+                parse_f64(fields[cr], "roll_deg")?
+            }
+            .None => 0.0
+        }
+        if !ok || !std.f64.is_finite(roll) || vals[2] <= 0.0 || vals[5] <= 0.0 {
+            fail refused("invalid survey at frame $idx")
+        }
+        poses.push(Pose { cx: vals[0], cy: vals[1], width: vals[2], azimuth: vals[3], elevation: vals[4], focal: vals[5], roll })
+    }
+    if poses.len() == 0 { fail refused("empty survey") }
+    poses
+}
+
+priv fn probe_size(movie: str) -> (u64, u64) needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", movie.clone()]
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status != (std.sys.Exit.Code { code: 0 }) {
+        let msg = ran.stderr.trim()
+        fail refused(if msg.len() > 0 { msg } else { "ffprobe failed for $movie" })
+    }
+    let doc = std.json.Value.parse(ran.stdout) catch { _ => fail refused("ffprobe returned invalid JSON") }
+    let .Some(streams) = doc.get_view("streams") else { fail refused("no video stream in $movie") }
+    let .Some(stream) = streams.at_view(0) else { fail refused("no video stream in $movie") }
+    let .Some(wv) = stream.get_view("width") else { fail refused("no video stream width in $movie") }
+    let .Some(hv) = stream.get_view("height") else { fail refused("no video stream height in $movie") }
+    let w = wv.as_u64() ?? 0
+    let h = hv.as_u64() ?? 0
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { fail refused("invalid video size ${w}x${h}") }
+    (w, h)
+}
+
+priv fn build_strips(w: u64, h: u64, lines: [Line], width: u64, tracked: bool) -> Vec<StripSpec> fails { Refused } {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let max_x = (w - 1).to_f64()
+    let max_y = (h - 1).to_f64()
+    let half = (width - 1).to_f64() / 2.0
+    let out: Vec<StripSpec> = Vec.with_capacity(lines.len())
+    for ln in lines {
+        let n = std.f64.hypot(ln.x1 - ln.x0, ln.y1 - ln.y0)
+        if !(n >= 2.0 && n <= 65536.0) { fail refused("a line must cover 2–65536 samples") }
+        if !tracked && (ln.x0 < 0.0 || ln.x1 < 0.0 || ln.y0 < 0.0 || ln.y1 < 0.0 ||
+            ln.x0 >= wf || ln.x1 >= wf || ln.y0 >= hf || ln.y1 >= hf) { fail refused("line leaves the frame") }
+        let samples = std.f64.round_ties_even(n).to_u64() + 1
+        let div = (samples - 1).to_f64()
+        let step_x = (ln.x0 - ln.x1) / div
+        let step_y = (ln.y0 - ln.y1) / div
+        let nx = ln.y0 - ln.y1
+        let ny = ln.x1 - ln.x0
+        let xs: Vec<f64> = if tracked { Vec.with_capacity(samples * width) } else { [] }
+        let ys: Vec<f64> = if tracked { Vec.with_capacity(samples * width) } else { [] }
+        let offsets: Vec<u64> = if tracked { [] } else { Vec.with_capacity(samples * width) }
+        for k in 0..samples {
+            let bx = if k + 1 == samples { ln.x0 } else { ln.x1 + k.to_f64() * step_x }
+            let by = if k + 1 == samples { ln.y0 } else { ln.y1 + k.to_f64() * step_y }
+            for s in 0..width {
+                let side = (s.to_f64() - half) / n
+                let px = bx + nx * side
+                let py = by + ny * side
+                if tracked {
+                    xs.push(px)
+                    ys.push(py)
+                } else {
+                    let rx = std.f64.round_ties_even(px)
+                    let ry = std.f64.round_ties_even(py)
+                    let ix = if rx <= 0.0 { 0 } else if rx >= max_x { w - 1 } else { rx.to_u64() }
+                    let iy = if ry <= 0.0 { 0 } else if ry >= max_y { h - 1 } else { ry.to_u64() }
+                    offsets.push((iy * w + ix) * 3)
+                }
+            }
+        }
+        out.push(StripSpec { samples, grid: if tracked { .World { xs, ys } } else { .Pixels { offsets } } })
+    }
+    out
+}
+
+/// Bilinear sample at a chart-plane point `(x, y, z)`, inverting Watershed's chief ray.
+@derive(Copy)
+priv struct ObserveSpec { w: u64, h: u64, x: f64, y: f64, z: f64 }
+
+priv fn observe(frame: [u8], pt: ObserveSpec, pose: Pose, trig: [f64; 6]) -> (f64, f64, f64) {
+    let w = pt.w
+    let h = pt.h
+    let x = pt.x
+    let y = pt.y
+    let z = pt.z
+    let dx = x - pose.cx
+    let dy = y - pose.cy
+    let side = dx * trig[0] + dy * trig[1]
+    let ahead = dx * trig[1] - dy * trig[0]
+    let span = pose.width + (ahead * trig[2] - z * trig[3]) / pose.focal
+    if !(span > 0.0) { return (0.0, 0.0, 0.0) }
+    let max_u = (w - 1).to_f64()
+    let max_v = (h - 1).to_f64()
+    let scale = w.to_f64() / std.f64.max(span, 1e-6)
+    let down = -ahead * trig[3] - z * trig[2]
+    let u = max_u / 2.0 + scale * (side * trig[4] + down * trig[5])
+    let v = max_v / 2.0 + scale * (down * trig[4] - side * trig[5])
+    if !(u >= 0.0 && u <= max_u && v >= 0.0 && v <= max_v) { return (0.0, 0.0, 0.0) }
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let right = if i + 1 < w { i + 1 } else { w - 1 }
+    let below = if j + 1 < h { j + 1 } else { h - 1 }
+    let fx = u - i.to_f64()
+    let fy = v - j.to_f64()
+    let ifx = 1.0 - fx
+    let ify = 1.0 - fy
+    let p00 = (j * w + i) * 3
+    let p01 = (j * w + right) * 3
+    let p10 = (below * w + i) * 3
+    let p11 = (below * w + right) * 3
+    let r = ify * (ifx * frame[p00].to_f64() + fx * frame[p01].to_f64()) + fy * (ifx * frame[p10].to_f64() + fx * frame[p11].to_f64())
+    let g = ify * (ifx * frame[p00 + 1].to_f64() + fx * frame[p01 + 1].to_f64()) +
+        fy * (ifx * frame[p10 + 1].to_f64() + fx * frame[p11 + 1].to_f64())
+    let b = ify * (ifx * frame[p00 + 2].to_f64() + fx * frame[p01 + 2].to_f64()) +
+        fy * (ifx * frame[p10 + 2].to_f64() + fx * frame[p11 + 2].to_f64())
+    (r, g, b)
+}
+
+priv fn round_u8(v: f64) -> u8 {
+    let r = std.f64.round_ties_even(v)
+    if r <= 0.0 { 0 } else if r >= 255.0 { 255 } else { r.to_u8() }
+}
+
+@derive(Copy)
+priv struct SampleFrameSpec { w: u64, h: u64, width: u64, z: f64 }
+
+priv fn sample_frame(frame: [u8], cfg: SampleFrameSpec, spec: StripSpec, pose: Option<Pose>, mut dst: Vec<u8>) {
+    let w = cfg.w
+    let h = cfg.h
+    let width = cfg.width
+    let z = cfg.z
+    let wf = width.to_f64()
+    match spec.grid {
+        .Pixels { offsets } => for k in 0..spec.samples {
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            let base = k * width
+            for s in 0..width {
+                let off = offsets[base + s]
+                sr += frame[off].to_u64()
+                sg += frame[off + 1].to_u64()
+                sb += frame[off + 2].to_u64()
+            }
+            dst.push(round_u8(sr.to_f64() / wf))
+            dst.push(round_u8(sg.to_f64() / wf))
+            dst.push(round_u8(sb.to_f64() / wf))
+        }
+        .World { xs, ys } => {
+            let .Some(p) = pose else { return }
+            let trig: [f64; 6] = [
+                std.f64.cos(p.azimuth * DEG_TO_RAD), std.f64.sin(p.azimuth * DEG_TO_RAD),
+                std.f64.cos(p.elevation * DEG_TO_RAD), std.f64.sin(p.elevation * DEG_TO_RAD),
+                std.f64.cos(p.roll * DEG_TO_RAD), std.f64.sin(p.roll * DEG_TO_RAD),
+            ]
+            for k in 0..spec.samples {
+                let sr = 0.0
+                let sg = 0.0
+                let sb = 0.0
+                let base = k * width
+                for s in 0..width {
+                    let (r, g, b) = observe(frame, ObserveSpec { w: w, h: h, x: xs[base + s], y: ys[base + s], z: z }, p, trig)
+                    sr += r
+                    sg += g
+                    sb += b
+                }
+                dst.push(round_u8(sr / wf))
+                dst.push(round_u8(sg / wf))
+                dst.push(round_u8(sb / wf))
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ExtractSpec { w: u64, h: u64, width: u64, origin: u64, z: f64 }
+
+priv fn extract_strips(
+    movie: str, specs: [StripSpec], survey: Option<Vec<Pose>>, cfg: ExtractSpec,
+) -> (u64, Vec<Vec<u8>>) needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let w = cfg.w
+    let h = cfg.h
+    let width = cfg.width
+    let origin = cfg.origin
+    let z = cfg.z
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-v", "error", "-nostdin", "-xerror", "-i", movie.clone(), "-map", "0:v:0",
+                "-an", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    let frame_bytes = w * h * 3
+    let raw = std.bytes.Bytes.with_capacity(frame_bytes * 2)
+    let cols: Vec<Vec<u8>> = []
+    for _ in 0..specs.len() { cols.push([]) }
+    let frames: u64 = 0
+    let cur = origin
+    let eof = false
+    while !eof {
+        let got = child.read_stdout_some(mut raw) catch {
+            e => {
+                child.abort()
+                fail e
+            }
+        }
+        if got == 0 { eof = true }
+        let off: u64 = 0
+        while raw.len() - off >= frame_bytes {
+            let pose: Option<Pose> = match survey {
+                .Some(poses) => {
+                    if cur >= poses.len() {
+                        child.abort()
+                        fail refused("no survey for film frame $cur")
+                    }
+                    .Some(poses[cur])
+                }
+                .None => .None
+            }
+            let frame = raw.view_range(off, off + frame_bytes)
+            for s in 0..specs.len() {
+                sample_frame(frame, SampleFrameSpec { w: w, h: h, width: width, z: z }, specs[s], pose, mut cols[s])
+            }
+            off += frame_bytes
+            frames += 1
+            cur += 1
+        }
+        if off > 0 { raw.consume(off) }
+    }
+    let trailing = raw.len()
+    let status = child.close_exit()?
+    if status != (std.sys.Exit.Code { code: 0 }) { fail refused("decoder failed") }
+    if trailing != 0 { fail refused("truncated video frame ($trailing trailing bytes)") }
+    if frames == 0 { fail refused("no frames decoded") }
+    (frames, cols)
+}
+
+/// Stacks strips vertically with a 4-pixel `#131313` gap and stretches each frame to `scale` pixels.
+priv fn build_sheet(specs: [StripSpec], cols: [Vec<u8>], frames: u64, scale: u64) -> Picture {
+    let height: u64 = if specs.len() > 1 { 4 * (specs.len() - 1) } else { 0 }
+    for s in 0..specs.len() { height += specs[s].samples }
+    let out_w = frames * scale
+    let rgb: Vec<u8> = Vec.filled(out_w * height * 3, 19)
+    let y_off: u64 = 0
+    for s in 0..specs.len() {
+        let samples = specs[s].samples
+        let src = cols[s]
+        for k in 0..samples {
+            let row_base = (y_off + k) * out_w
+            for f in 0..frames {
+                let si = (f * samples + k) * 3
+                let x_base = row_base + f * scale
+                for dx in 0..scale {
+                    let di = (x_base + dx) * 3
+                    rgb[di] = src[si]
+                    rgb[di + 1] = src[si + 1]
+                    rgb[di + 2] = src[si + 2]
+                }
+            }
+        }
+        y_off += samples + 4
+    }
+    Picture { width: out_w, height, rgb }
+}
+
+priv fn run_strip(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let movie: Option<str> = .None
+    let lines: Vec<Line> = []
+    let width: i64 = 3
+    let scale: i64 = 3
+    let origin: i64 = 0
+    let z = 0.0
+    let survey_path: Option<str> = .None
+    let out: Option<str> = .None
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        i += 1
+        if positional || !raw.starts_with("-") || raw == "-" {
+            if movie.is_some() { fail refused("unexpected argument: $raw") }
+            movie = .Some(raw.clone())
+            continue
+        }
+        if raw == "--" {
+            positional = true
+            continue
+        }
+        let (opt, inline) = split_opt(raw)
+        if opt == "-h" || opt == "--help" {
+            std.sys.Stdio.write_out(STRIP_USAGE)?
+            return 0
+        }
+        if opt == "--line" {
+            no_inline(opt, inline)?
+            if i + 4 > args.len() { fail refused("--line requires X0 Y0 X1 Y1") }
+            lines.push(Line {
+                x0: parse_f64(args[i], "--line")?, y0: parse_f64(args[i + 1], "--line")?,
+                x1: parse_f64(args[i + 2], "--line")?, y1: parse_f64(args[i + 3], "--line")?,
+            })
+            i += 4
+        } else if opt == "--width" { width = parse_i64(opt_val(args, mut i, opt, inline)?, "--width")? }
+        else if opt == "--scale" { scale = parse_i64(opt_val(args, mut i, opt, inline)?, "--scale")? }
+        else if opt == "--origin" { origin = parse_i64(opt_val(args, mut i, opt, inline)?, "--origin")? }
+        else if opt == "--z" { z = parse_f64(opt_val(args, mut i, opt, inline)?, "--z")? }
+        else if opt == "--survey" { survey_path = .Some(opt_val(args, mut i, opt, inline)?) }
+        else if opt == "--out" { out = .Some(opt_val(args, mut i, opt, inline)?) }
+        else { fail refused("unknown option: $raw") }
+    }
+    let .Some(movie_path) = movie else { fail refused("movie path is required") }
+    if lines.len() == 0 { fail refused("--line is required") }
+    let .Some(out_path) = out else { fail refused("--out is required") }
+    if width < 1 || width > 256 || scale < 1 || scale > 32 { fail refused("width must be 1–256 and scale must be 1–32") }
+    if origin < 0 || !std.f64.is_finite(z) { fail refused("origin must be nonnegative and height finite") }
+    if survey_path.is_none() && (origin != 0 || z != 0.0) { fail refused("--origin and --z require --survey") }
+    let survey: Option<Vec<Pose>> = match survey_path { .Some(p) => .Some(read_survey(p)?), .None => .None }
+    let (w, h) = probe_size(movie_path)?
+    let specs = build_strips(w, h, lines, width.to_u64(), survey.is_some())?
+    let cfg = ExtractSpec { w: w, h: h, width: width.to_u64(), origin: origin.to_u64(), z: z }
+    let (frames, cols) = extract_strips(movie_path, specs, survey, cfg)?
+    encode_png(out_path, build_sheet(specs, cols, frames, scale.to_u64()))?
+    0
+}

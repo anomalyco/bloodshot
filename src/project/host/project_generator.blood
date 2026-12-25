@@ -1,0 +1,447 @@
+/// A project source in the caller's layer, in physical pixels on a 1x canvas.
+/// A built-in face includes its weight. A file face names one static font and a user slot.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectGenerator {
+    pub kind: str
+    pub rgb: u32
+    pub alpha: f32
+    pub radius: f32 = 0.0
+    pub text: str = ""
+    pub size: f32 = 64.0
+    pub face: str = "regular"
+    pub font_file: str = ""
+    pub font_postscript: str = ""
+    pub font_sha256: str = ""
+    pub font_slot: u8 = 0u8
+    pub align: str = "center"
+    pub valign: str = "center"
+    @std.Json(omit_empty: true) pub line_height: Option<f32> = .None
+    @std.Json(omit_empty: true) pub glyph_rest: Option<ProjectGlyphRange> = .None
+    @std.Json(omit_empty: true) pub arc_request: Option<ProjectArcRequest> = .None
+}
+
+priv fn project_font_face(g: ProjectGenerator) -> Option<u8> {
+    match g.face {
+        "file" => if g.font_slot >= ui.FACE_USER { .Some(g.font_slot) } else { .None }
+        "regular" => .Some(ui.FACE_REGULAR)
+        "light" => .Some(ui.FACE_LIGHT)
+        "medium" => .Some(ui.FACE_MEDIUM)
+        "semibold" => .Some(ui.FACE_SEMIBOLD)
+        "bold" => .Some(ui.FACE_BOLD)
+        "mono" => .Some(ui.FACE_MONO)
+        "tabular" => .Some(ui.FACE_TABULAR_MONO)
+        _ => .None
+    }
+}
+
+priv fn ProjectGenerator.font(g: ProjectGenerator) -> ui.Font {
+    let face = if project_font_face(g) is .Some(slot) { slot } else { ui.FACE_REGULAR }
+    let align = match g.align {
+        "left" => ui.TextAlign.Left
+        "right" => ui.TextAlign.Right
+        _ => ui.TextAlign.Center
+    }
+    ui.Font.aligned(g.size, face, align)
+}
+
+// One LF-delimited run per line. Eight full blocks fit 512 slab nodes and 16 KiB of text.
+// A zero count rejects the whole block before drawing anything.
+priv struct ProjectTextBlock {
+    ends: [u64; 16] = [0; 16]
+    count: u64 = 0
+    step: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ProjectGenerator.text_block(g: ProjectGenerator) -> ProjectTextBlock {
+    let step = if g.line_height is .Some(px) { px } else { line_height(g.size) }
+    if !(step >= 1.0 && step <= 7680.0) { return ProjectTextBlock {} }
+    let block = ProjectTextBlock { step }
+    let nonblank = false
+    let at: u64 = 0
+    while at < g.text.len {
+        let d = g.text.decode_char(at)
+        if d.c == 10 {
+            if block.count + 1 >= block.ends.len { return ProjectTextBlock {} }
+            block.ends[block.count] = at
+            block.count += 1
+        } else if d.c < 32 || (d.c >= 127 && d.c <= 159) || d.c == 8232 || d.c == 8233 {
+            return ProjectTextBlock {}
+        } else if !nonblank && !std.text.is_whitespace(d.c) { nonblank = true }
+        at += d.len
+    }
+    if !nonblank { return ProjectTextBlock {} }
+    block.ends[block.count] = g.text.len
+    block.count += 1
+    block
+}
+
+/// Bind and check each label before measurement or glyph compilation, once per active
+/// slot for Metal. Only static draws supply a width for the truncation token.
+pub fn ProjectGenerator.prepare_font(g: ProjectGenerator, index: u64, width: f32, mut fonts: Vec<FontSpec>)
+    needs { TextHost } fails { Error } {
+    if g.face != "file" {
+        if g.font_slot != 0u8 || g.font_file.len != 0 || g.font_postscript.len != 0 || g.font_sha256.len != 0 {
+            fail err(ErrorKind.Cli, "generator $index: custom font fields require face 'file'")
+        }
+        if project_font_face(g).is_none() {
+            fail err(ErrorKind.Cli, "generator $index: unknown text face '${g.face}'")
+        }
+        return
+    }
+    if g.kind != "text" || g.font_slot < ui.FACE_USER || !is_absolute_path(g.font_file) {
+        fail err(ErrorKind.Cli, "generator $index: file face requires text, absolute font_file and font_slot 16..255")
+    }
+    if g.text.len == 0 || g.text.len > 2048 || !(g.size >= 6.0 && g.size <= 1024.0) || g.text_block().count == 0 {
+        fail err(ErrorKind.Cli, "generator $index: expected valid text up to 2048 UTF-8 bytes at size 6..1024")
+    }
+    provide { Arena } {
+        let reason = std.slice.new<u8>(512, 0u8)
+        let n = TextHost.project_font(g.font_file, g.font_postscript, g.font_sha256,
+                                            g.font_slot.to_u32(), g.text, g.size, width, mut reason)
+        if n != 0 {
+            let detail = std.text.from_utf8_lossy(reason[0..n])
+            fail err(ErrorKind.Cli, "generator $index: font_slot ${g.font_slot} '${g.font_file}': $detail")
+        }
+    }
+    for f in fonts {
+        if f.slot == g.font_slot { return }
+    }
+    // Metal opens the first face of a path. Only pass a collection name after the
+    // native check has proved that Metal's installed lookup selects this exact member.
+    let spec = if g.font_postscript.len == 0 { g.font_file.clone() } else { g.font_postscript.clone() }
+    fonts.push(FontSpec { slot: g.font_slot, spec: move spec })
+}
+
+@derive(std.Json)
+priv struct ProjectLineMetrics {
+    advance: f32
+    ink: Vec<f32>
+    x: f32
+    baseline: f32
+}
+
+@derive(std.Json)
+priv struct ProjectTextMetrics {
+    @std.Json(omit_empty: true) arc: Option<ProjectArcBounds> = .None
+    advance: f32
+    ink: Vec<f32>
+    ascent: f32
+    descent: f32
+    line_height: f32
+    @std.Json(omit_empty: true) lines: Option<u64> = .None
+    @std.Json(omit_empty: true) line_metrics: Vec<ProjectLineMetrics> = []
+    @std.Json(omit_empty: true) glyph_rest: Option<ProjectGlyphRange> = .None
+}
+
+priv fn ProjectGenerator.measure_text(g: ProjectGenerator, index: u64) -> ProjectTextMetrics
+    needs { TextHost } fails { Error } {
+    if g.kind != "text" || g.text.len == 0 || g.text.len > 2048 || !(g.size >= 6.0 && g.size <= 1024.0) {
+        fail err(ErrorKind.Cli, "generator $index: expected text up to 2048 UTF-8 bytes at size 6..1024")
+    }
+    let block = g.text_block()
+    if block.count == 0 {
+        fail err(
+            ErrorKind.Cli,
+            "generator $index: expected nonblank text, up to 16 LF-separated lines without other controls, line_height 1..7680"
+        )
+    }
+    let face = g.font().face
+    if (g.align != "left" && g.align != "center" && g.align != "right")
+        || (g.valign != "top" && g.valign != "center" && g.valign != "bottom") {
+        fail err(ErrorKind.Cli, "generator $index: invalid text alignment")
+    }
+    if g.rgb > 0xffffffu32 || !(g.alpha >= 0.0 && g.alpha <= 1.0) || g.radius != 0.0 {
+        fail err(ErrorKind.Cli, "generator $index: invalid text paint")
+    }
+    let font = exact_font_metrics(g.size, face)
+    if g.glyph_rest is .Some(range) {
+        if block.count != 1 || !(range.min_em >= -1.0 && range.min_em <= range.max_em && range.max_em <= 1.0) {
+            fail err(ErrorKind.Cli, "generator $index: glyph rest needs one line and -1 <= min_em <= max_em <= 1")
+        }
+        let (width, ink, arc) = measure_project_glyph(g, range)?
+        return ProjectTextMetrics {
+            arc, advance: width, ink: [ink.x, -(ink.y_from_base + ink.h), ink.w, ink.h]
+            ascent: font.ascent, descent: font.descent, line_height: block.step, glyph_rest: .Some(range)
+        }
+    }
+    if g.arc_request.is_some() { fail err(ErrorKind.Cli, "generator $index: text_path needs glyph rest metrics") }
+    let result = ProjectTextMetrics {
+        advance: 0.0, ink: [0.0, 0.0, 0.0, 0.0]
+        ascent: font.ascent, descent: font.descent, line_height: block.step
+    }
+    let start: u64 = 0
+    for i in 0..block.count {
+        let end = block.ends[i]
+        let text = g.text[start..end].clone()
+        let advance = exact_advance(text, g.size, face)
+        let ink = exact_ink(text, g.size, face)
+        let bounds: Vec<f32> = [ink.x, -(ink.y_from_base + ink.h), ink.w, ink.h]
+        result.advance = std.num.max<f32>(result.advance, advance)
+        if block.count == 1 {
+            result.ink = move bounds
+            return result
+        }
+        result.line_metrics.push(ProjectLineMetrics { advance, ink: move bounds, x: 0.0, baseline: i.to_f32() * block.step })
+        start = end + 1
+    }
+    // Each local ink box follows its own aligned pen, including across blank rows.
+    result.lines = .Some(block.count)
+    let union = ui.Rect.zero()
+    for i in 0..block.count {
+        let spare = result.advance - result.line_metrics[i].advance
+        result.line_metrics[i].x = match g.align {
+            "left" => 0.0
+            "right" => spare
+            _ => spare * 0.5
+        }
+        let line = result.line_metrics[i]
+        if line.ink[2] <= 0.0 || line.ink[3] <= 0.0 { continue }
+        let r = ui.Rect.new(line.x + line.ink[0], line.baseline + line.ink[1], line.ink[2], line.ink[3])
+        if union.w == 0.0 { union = r; continue }
+        let x = std.num.min<f32>(union.x, r.x)
+        let y = std.num.min<f32>(union.y, r.y)
+        union = ui.Rect.new(x, y, std.num.max<f32>(union.right(), r.right()) - x,
+            std.num.max<f32>(union.bottom(), r.bottom()) - y)
+    }
+    result.ink = [union.x, union.y, union.w, union.h]
+    result
+}
+
+/// One result per packed text generator, before alignment, clipping or truncation.
+/// Ink is [left, top, width, height] from the block's left edge and first baseline, y down.
+/// Multiline pens (x, baseline) use that origin; each line's ink is local to its pen.
+/// With glyph_rest, advance is the renderer's maximum and ink unites the two aligned rest poses.
+pub fn measure_project_text(path: str) needs { std.sys.Fs, std.sys.Stdio, TextHost } fails { Error } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read project text '$path'")
+    }
+    let generators = try { std.json.decode_bytes<Vec<ProjectGenerator>>(data.view_of())? } catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let f = field ?? ""
+            fail err(ErrorKind.Cli, "$path: invalid project text at byte $at, field '$f': expected $expected")
+        }
+    }
+    let results: Vec<ProjectTextMetrics> = Vec.with_capacity(generators.len())
+    let fonts: Vec<FontSpec> = []
+    for i in 0..generators.len() {
+        generators[i].prepare_font(i, 0.0, mut fonts)?
+        results.push(generators[i].measure_text(i)?)
+    }
+    if !bloodshot.write_stdout("${std.json.encode(results)}\n") {
+        fail err(ErrorKind.Io, "cannot write project text metrics")
+    }
+}
+
+/// The stable id scopes the child. Signed placement keeps the original alignment box
+/// even if only part of it is on the canvas. The caller owns layer boundaries and opacity.
+pub fn draw_project_generator(
+    g: ProjectGenerator,
+    id: str,
+    rect: ui.Rect,
+    opacity: f32,
+    mut stage: Stage,
+    mut v: ui.View<PreviewMsg>,
+) {
+    if !(rect.w > 0.0 && rect.h > 0.0 && g.alpha > 0.0) { return }
+    if !std.f32.is_finite(rect.right()) || !std.f32.is_finite(rect.bottom()) { return }
+    let paint = ui.Color.from_rgb(g.rgb, ui.clamp01(g.alpha * opacity))
+    let w = ui.Sizing.Fixed { pt: rect.w }
+    if g.kind == "solid" {
+        let radius = std.num.min<f32>(ui.nonneg_f32(g.radius), 0.5 * std.num.min<f32>(rect.w, rect.h))
+        let box = stage.place_bleed(mut v, id, rect.x, rect.y, rect.w, rect.h)
+        let body_st = v.style(ui.Style { bg: .Some(paint), radius, corners: ui.CornerShape.Rounded })
+        v.stack("fill", ui.Box { style: body_st, w: w, h: ui.Sizing.Fixed { pt: rect.h } }) { mut _v => () }
+        v.end(move box)
+    } else if g.kind == "text" && g.text.len > 0 && g.text.len <= 2048 && g.size >= 6.0 && g.size <= 1024.0 {
+        let block = g.text_block()
+        if block.count == 0 { return }
+        // Keep the native single-line box even for tight or very loose baseline spacing.
+        let natural = line_height(g.size)
+        let h = if block.count == 1 { std.num.min<f32>(rect.h, natural) } else { natural }
+        let spare = rect.h - (h + (block.count - 1).to_f32() * block.step)
+        let top = match g.valign {
+            "top" => 0.0
+            "bottom" => spare
+            _ => spare * 0.5
+        }
+        let font = g.font()
+        if block.count == 1 {
+            let box = stage.place_bleed(mut v, id, rect.x, rect.y + top, rect.w, h)
+            let txt_st = v.style(ui.Style { font: font, color: .Some(paint) })
+            v.text_box("line", g.text, w, ui.Sizing.Fixed { pt: h }, txt_st)
+            v.end(move box)
+            return
+        }
+        let box = stage.place_bleed(mut v, id, rect.x, rect.y, rect.w, rect.h)
+        let clip_st = v.style(ui.Style { clip_children: true })
+        v.stack("block", ui.Box { style: clip_st, w: w, h: ui.Sizing.Fixed { pt: rect.h } }) { mut v =>
+            let keys = "0123456789abcdef"
+            let start: u64 = 0
+            for i in 0..block.count {
+                let end = block.ends[i]
+                let y = top + i.to_f32() * block.step
+                if start < end && y < rect.h && y + h > 0.0 {
+                    let row = stage.place_signed(mut v, keys[i..i + 1], 0.0, y, rect.w, h)
+                    let txt_st_2 = v.style(ui.Style { font: font, color: .Some(paint) })
+                    v.text_box("line", g.text[start..end], w, ui.Sizing.Fixed { pt: h }, txt_st_2)
+                    v.end(move row)
+                }
+                start = end + 1
+            }
+        }
+        v.end(move box)
+    }
+}
+
+priv struct GeneratorProof { card: ProjectGenerator, title: ProjectGenerator }
+
+impl Painter for GeneratorProof {
+    fn draw(rig: GeneratorProof, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let black = ui.Color.from_rgb(0u32, 1.0)
+            let _ = draw_panel(mut v, "bg", ui.Rect.new(0.0, 0.0, sample.vw_pt, sample.vh_pt), 0.0, black, black, 0.0, 0.0)
+            draw_project_generator(rig.card, "edge", ui.Rect.new(-40.0, 52.0, 56.0, 40.0), 1.0, mut stage, mut v)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().moved(32.0, 0.0))
+            let rect = ui.Rect.new(8.0, 24.0, 320.0, 96.0)
+            draw_project_generator(rig.card, "card", rect, 1.0, mut stage, mut v)
+            draw_project_generator(rig.title, "title", rect, 1.0, mut stage, mut v)
+            stage.layer_end(v)
+        }
+    }
+}
+
+test "project generator: Metal moves a translucent rounded fill and a centered UTF-8 run together at 1x" {
+    provide { ui.WindowHost, Host, TextHost } {
+        let title = std.json.decode<ProjectGenerator>("{\"kind\":\"text\",\"rgb\":16777215,\"alpha\":1.0,\"text\":\"Café 東京\",\"size\":48.0,\"face\":\"bold\",\"align\":\"center\",\"valign\":\"center\"}")?
+        let card = std.json.decode<ProjectGenerator>("{\"kind\":\"solid\",\"rgb\":16724838,\"alpha\":0.5019607843137255,\"radius\":24.0}")?
+        let metrics = title.measure_text(0)?
+        let origin = 200.0 - 0.5 * metrics.advance
+        let baseline = 72.0 + 0.5 * (metrics.ascent - metrics.descent)
+        let spec = CanvasSpec { width_px: EvenPx(400u32), height_px: EvenPx(144u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        let scene = Scene<GeneratorProof> {
+            title: "Project generators", spec, duration_ns: ms(100), rig: GeneratorProof { card, title }
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+            audio: []
+        }
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        eval_scene_frame_host_into(scene, 0, 0, sh.window, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+        assert h.stage.layers.len() == 1 && h.stage.dropped == 0
+        assert h.fb.runs.len() == 1 && h.fb.tris.len() == 0 && (h.fb.runs[0].align & 3u8) == 1u8
+        let lx = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+        // The left sliver ends at 16; the moved card starts at 40 with its corner cut out.
+        assert out[(72 * 400 + 4) * 4 + 2] >= 186u8 && out[(72 * 400 + 18) * 4 + 2] <= 7u8
+        assert out[(72 * 400 + 32) * 4 + 2] <= 7u8 && out[(25 * 400 + 41) * 4 + 2] <= 7u8
+        let red = out[(72 * 400 + 56) * 4 + 2]
+        assert red >= 186u8 && red <= 190u8
+        // White glyphs above the red fill, within raster rounding of CoreText's ink bounds.
+        let left: u64 = 400
+        let right: u64 = 0
+        let top: u64 = 144
+        let bottom: u64 = 0
+        for y in 0..144 {
+            for x in 0..400 {
+                if out[(y * 400 + x) * 4 + 1] > 128u8 {
+                    if x < left { left = x }
+                    if x + 1 > right { right = x + 1 }
+                    if y < top { top = y }
+                    if y + 1 > bottom { bottom = y + 1 }
+                }
+            }
+        }
+        assert (left.to_f32() - origin - metrics.ink[0]).abs() <= 2.0
+        assert (right.to_f32() - origin - metrics.ink[0] - metrics.ink[2]).abs() <= 2.0
+        assert (top.to_f32() - baseline - metrics.ink[1]).abs() <= 2.0
+        assert (bottom.to_f32() - baseline - metrics.ink[1] - metrics.ink[3]).abs() <= 2.0
+    }
+}
+
+test "project generator: eight maximum UTF-8 labels fit the reserved slab and invisible draws consume no nodes" {
+    let stage = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    let v = ui.View.new<PreviewMsg>(FRAME_SLAB_CAP, 3840.0, 2160.0)
+    let s = ""
+    for _ in 0..512 { s.push("𝄞") }
+    let text = ProjectGenerator { kind: "text", rgb: 0xffffffu32, alpha: 0.75, text: move s, size: 1024.0, face: "light", valign: "top" }
+    let clear = ProjectGenerator { kind: "solid", rgb: 0xff00ffu32, alpha: 0.0, radius: 7680.0 }
+    let before = std.perf.heap_allocs()
+    let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    for id in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        let r = ui.Rect.new(-80.0, -60.0, 420.0, 40.0)
+        draw_project_generator(clear, "transparent", r, 1.0, mut stage, mut v)
+        draw_project_generator(text, "zero", ui.Rect.zero(), 1.0, mut stage, mut v)
+        draw_project_generator(text, id, r, 1.0, mut stage, mut v)
+        stage.layer_end(v)
+    }
+    v.end(move root)
+    assert v.decl.bytes.len() == 16384 && v.decl.len() == 17
+    assert stage.layers.len() == 8 && stage.dropped == 0 && stage.tris.len() == 0
+    assert v.decl.font[2].face == ui.FACE_LIGHT && v.decl.text_len[16] == 2048u32
+    let shift = stage.bleed_shift_of(v.decl, 2)
+    assert shift.0 == -80.0 && shift.1 == -60.0
+    assert std.perf.heap_allocs() == before
+}
+
+test "project generator: a blank line advances the baseline and the block clips without shifting the runs" {
+    provide { TextHost } {
+        let title = ProjectGenerator {
+            kind: "text", rgb: 0xffffffu32, alpha: 1.0, text: "A\n\nWWW", size: 39.0
+            align: "right", valign: "bottom", line_height: .Some(32.0)
+        }
+        let m = title.measure_text(0)?
+        assert m.line_metrics.len() == 3 && m.line_metrics[1].advance == 0.0
+        assert m.advance == m.line_metrics[2].advance && m.line_metrics[0].x > 0.0
+        let last = m.line_metrics[2]
+        assert last.baseline == 64.0 && last.x == 0.0
+        assert (m.ink[1] + m.ink[3] - last.baseline - last.ink[1] - last.ink[3]).abs() < 0.001
+
+        let card = ProjectGenerator { kind: "solid", rgb: 0u32, alpha: 0.0 }
+        let scene = Scene<GeneratorProof> {
+            title: "Lines", spec: CanvasSpec.hd1080p60(), duration_ns: ms(100), rig: GeneratorProof { card, title }
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+            audio: []
+        }
+        let h = EvalHarness.new(scene)
+        h.frame(scene, 0)
+        let before = std.perf.heap_allocs()
+        h.frame(scene, ms(50))
+        assert std.perf.heap_allocs() == before
+        assert h.stage.layers.len() == 1 && h.stage.dropped == 0 && h.fb.runs.len() == 2
+        let a = std.simd.f32x4.to_array(h.fb.runs[0].rect)
+        let b = std.simd.f32x4.to_array(h.fb.runs[1].rect)
+        let clip = std.simd.f32x4.to_array(h.fb.runs[0].clip)
+        // A 112px block bottom-aligned in [24,120) starts 16px above its clip.
+        assert a[1] == 8.0 && b[1] == 72.0 && b[3] == 48.0
+        assert clip[1] == 24.0 && clip[3] == 96.0 && (h.fb.runs[0].align & 3u8) == 2u8
+    }
+}
+
+test "project generator: eight full multiline blocks draw in eight layers without growing the frame" {
+    let stage = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    let v = ui.View.new<PreviewMsg>(FRAME_SLAB_CAP, 3840.0, 2160.0)
+    let s = "A"
+    for i in 0..16 {
+        if i != 0 { s.push("\n") }
+        for _ in 0..127 { s.push("a") }
+    }
+    assert s.len == 2048
+    let title = ProjectGenerator { kind: "text", rgb: 0xffffffu32, alpha: 1.0, text: move s, size: 20.0 }
+    let before = std.perf.heap_allocs()
+    let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    for id in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        draw_project_generator(title, id, ui.Rect.new(-8.0, -4.0, 1800.0, 400.0), 1.0, mut stage, mut v)
+        stage.layer_end(v)
+    }
+    v.end(move root)
+    assert stage.layers.len() == 8 && stage.dropped == 0
+    assert v.decl.len() == 273 && v.decl.bytes.len() == 8 * (2048 - 15)
+    assert std.perf.heap_allocs() == before
+}

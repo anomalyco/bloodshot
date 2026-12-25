@@ -1,0 +1,638 @@
+/// Proportion retargeting onto fixed target limb lengths.
+/// `shape` validates a proportion profile and builds world/local target offsets, `transfer` re-solves
+/// floor constraints on the target rig, and `rebind` reshapes a skinned rest mesh with those offsets.
+namespace bloodshot
+
+/// Preset proportions in units of the capture bind: legs, torso, arms, shoulders, hips.
+priv const PERF_RET_TALL: [f64; 5] = [1.16, 1.08, 1.11, 1.05, 1.04]
+priv const PERF_RET_COMPACT: [f64; 5] = [0.82, 0.92, 0.87, 0.90, 0.94]
+priv const PERF_RET_STYLIZED: [f64; 5] = [0.76, 1.05, 1.17, 1.24, 1.08]
+
+/// Parent-before-child world bind accumulation order for proportion shaping.
+priv const PERF_RET_REST_ORDER: [u64; 21] = [
+    0, 1, 2, 19, 20, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 21,
+]
+
+/// Optional proportion overrides; absent fields default to `1.0` (or the bind share).
+pub struct PerfRetProfile {
+    pub legs: Option<f64> = .None, pub torso: Option<f64> = .None, pub arms: Option<f64> = .None,
+    pub shoulders: Option<f64> = .None, pub hips: Option<f64> = .None,
+    pub thigh_share: Option<f64> = .None, pub upper_arm_share: Option<f64> = .None
+}
+
+/// Target world rest skeleton and local offsets (metres), each 22 joints.
+pub struct PerfRetShape { pub rest: Vec<PerfVec3>, pub offset: Vec<PerfVec3> }
+
+/// Per-joint reach residual for one solved limb.
+@derive(Copy)
+pub struct PerfRetReach { pub joint: u64, pub anchored_samples: u64, pub max_error_m: f64 }
+
+/// Measurements written into a transfer report.
+pub struct PerfRetTarget {
+    pub offsets_m: Vec<PerfVec3>, pub leg_scale: f64, pub max_trunk_pitch_deg: f64, pub max_pelvis_drop_m: f64,
+    pub reach: Vec<PerfRetReach>, pub source_measurements: str
+}
+
+/// Inputs and outputs of `transfer`: fps, held palm intervals, and target measurements.
+pub struct PerfRetReport {
+    pub fps: f64, pub left_palm: Vec<PerfRun>, pub right_palm: Vec<PerfRun>, pub target: PerfRetTarget
+}
+
+/// Solved target skeleton and rotations.
+pub struct PerfRetTransfer { pub out: Vec<PerfVec3>, pub rot: Vec<PerfMat3> }
+
+/// One skinned rest mesh (four influences per vertex, optional finger bind entries).
+pub struct PerfRetPart {
+    pub positions: Vec<PerfVec3>, pub normals: Vec<PerfVec3>, pub joints: Vec<u64>,
+    pub weights: Vec<f64>, pub fingers: Vec<PerfVec3>
+}
+
+priv fn perf_ret_report(fps: f64) -> PerfRetReport {
+    let target = PerfRetTarget {
+        offsets_m: [], leg_scale: 0.0, max_trunk_pitch_deg: 0.0, max_pelvis_drop_m: 0.0,
+        reach: [], source_measurements: "",
+    }
+    PerfRetReport { fps, left_palm: [], right_palm: [], target }
+}
+
+priv fn perf_ret_check_field(key: str, v: f64, share: bool) -> f64 fails { PerfError } {
+    let lo: f64 = if share { 0.38 } else { 0.55 }
+    let hi: f64 = if share { 0.62 } else { 1.60 }
+    if !std.f64.is_finite(v) || v < lo || v > hi { fail PerfError { detail: "$key must be $lo..$hi" } }
+    v
+}
+
+priv fn perf_ret_scale_field(key: str, opt: Option<f64>) -> f64 fails { PerfError } {
+    if opt is .Some(v) { perf_ret_check_field(key, v, false)? } else { 1.0 }
+}
+
+priv fn perf_ret_profile_named(vals: [f64; 5]) -> PerfRetProfile {
+    PerfRetProfile {
+        legs: .Some(vals[0]), torso: .Some(vals[1]), arms: .Some(vals[2]),
+        shoulders: .Some(vals[3]), hips: .Some(vals[4]),
+    }
+}
+
+priv fn perf_ret_profile_preset(name: str) -> Option<PerfRetProfile> {
+    if name == "tall" { .Some(perf_ret_profile_named(PERF_RET_TALL)) }
+    else if name == "compact" { .Some(perf_ret_profile_named(PERF_RET_COMPACT)) }
+    else if name == "stylized" { .Some(perf_ret_profile_named(PERF_RET_STYLIZED)) }
+    else { .None }
+}
+
+priv fn perf_ret_profile_json(text: str) -> PerfRetProfile fails { PerfError } {
+    let root = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { .. } => fail PerfError { detail: "invalid proportion JSON" }
+    }
+    let std.json.Value.Object { keys, values } = root else {
+        fail PerfError { detail: "expected proportion fields: arms, hips, legs, shoulders, thigh_share, torso, upper_arm_share" }
+    }
+    if keys.len() == 0 || keys.len() != values.len() { fail PerfError { detail: "expected proportion fields" } }
+    let p = PerfRetProfile {}
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let val = values.get(i)
+        let num: Option<f64> = match val {
+            std.json.Value.Number { value } => {
+                try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+            }
+            _ => .None
+        }
+        let .Some(x) = num else { fail PerfError { detail: "$key must be a number" } }
+        if key == "legs" { p.legs = .Some(perf_ret_check_field(key, x, false)?) }
+        else if key == "torso" { p.torso = .Some(perf_ret_check_field(key, x, false)?) }
+        else if key == "arms" { p.arms = .Some(perf_ret_check_field(key, x, false)?) }
+        else if key == "shoulders" { p.shoulders = .Some(perf_ret_check_field(key, x, false)?) }
+        else if key == "hips" { p.hips = .Some(perf_ret_check_field(key, x, false)?) }
+        else if key == "thigh_share" { p.thigh_share = .Some(perf_ret_check_field(key, x, true)?) }
+        else if key == "upper_arm_share" { p.upper_arm_share = .Some(perf_ret_check_field(key, x, true)?) }
+        else { fail PerfError { detail: "unknown proportion field $key" } }
+    }
+    p
+}
+
+/// Proportions in units of the capture bind; shares split each total chain length.
+priv fn perf_ret_shape(profile: PerfRetProfile) -> PerfRetShape fails { PerfError } {
+    let legs = perf_ret_scale_field("legs", profile.legs)?
+    let torso = perf_ret_scale_field("torso", profile.torso)?
+    let arms = perf_ret_scale_field("arms", profile.arms)?
+    let shoulders = perf_ret_scale_field("shoulders", profile.shoulders)?
+    let hips = perf_ret_scale_field("hips", profile.hips)?
+    if profile.thigh_share is .Some(v) { let _ = perf_ret_check_field("thigh_share", v, true)? }
+    if profile.upper_arm_share is .Some(v) { let _ = perf_ret_check_field("upper_arm_share", v, true)? }
+    let offset = perf_offsets_all()
+    for j in [1u64, 2u64, 3u64] { offset[j] = pv3_scale(offset[j], torso) }
+    for j in [4u64, 7u64, 19u64, 20u64] { offset[j] = pv3_scale(offset[j], shoulders) }
+    for j in [10u64, 14u64] { offset[j] = pv3_scale(offset[j], hips) }
+    for j in [13u64, 17u64] { offset[j] = pv3_scale(offset[j], legs) }
+    offset[0] = pv3_scale(offset[0], legs)
+    let l11 = pv3_norm(perf_offset(11))
+    let l12 = pv3_norm(perf_offset(12))
+    let split_thigh: f64 = if profile.thigh_share is .Some(v) { v } else { l11 / (l11 + l12) }
+    let thigh_upper = legs * (l11 + l12) * split_thigh / l11
+    let thigh_lower = legs * (l11 + l12) * (1.0 - split_thigh) / l12
+    offset[11] = pv3_scale(offset[11], thigh_upper)
+    offset[15] = pv3_scale(offset[15], thigh_upper)
+    offset[12] = pv3_scale(offset[12], thigh_lower)
+    offset[16] = pv3_scale(offset[16], thigh_lower)
+    let l5 = pv3_norm(perf_offset(5))
+    let l6 = pv3_norm(perf_offset(6))
+    let split_arm: f64 = if profile.upper_arm_share is .Some(v) { v } else { l5 / (l5 + l6) }
+    let arm_upper = arms * (l5 + l6) * split_arm / l5
+    let arm_lower = arms * (l5 + l6) * (1.0 - split_arm) / l6
+    offset[5] = pv3_scale(offset[5], arm_upper)
+    offset[8] = pv3_scale(offset[8], arm_upper)
+    offset[6] = pv3_scale(offset[6], arm_lower)
+    offset[9] = pv3_scale(offset[9], arm_lower)
+    let rest = offset.clone()
+    for j in PERF_RET_REST_ORDER {
+        let parent = PERF_PARENTS[j].to_u64()
+        rest[j] = pv3_add(rest[j], rest[parent])
+    }
+    PerfRetShape { rest: move rest, offset: move offset }
+}
+
+priv fn perf_ret_shape_preset(name: str) -> PerfRetShape fails { PerfError } {
+    let .Some(profile) = perf_ret_profile_preset(name) else {
+        fail PerfError { detail: "unknown proportion preset $name" }
+    }
+    perf_ret_shape(profile)?
+}
+
+priv fn perf_ret_shape_json(text: str) -> PerfRetShape fails { PerfError } {
+    perf_ret_shape(perf_ret_profile_json(text)?)?
+}
+
+@derive(Copy)
+priv struct PerfRetReachSpec {
+    a: f64
+    b: f64
+    pole: PerfVec3
+    fallback: PerfVec3
+}
+
+/// Intersects two length spheres in one frame using the source bend half-plane.
+priv fn perf_ret_reach_frame(
+    origin: PerfVec3, target: PerfVec3, spec: PerfRetReachSpec,
+) -> (PerfVec3, PerfVec3) fails { PerfError } {
+    let a = spec.a
+    let b = spec.b
+    let pole = spec.pole
+    let fallback = spec.fallback
+    let raw = pv3_sub(target, origin)
+    let length = pv3_norm(raw)
+    if length < 1.0e-8 { fail PerfError { detail: "target limb folded onto its root" } }
+    let ray = pv3_scale(raw, 1.0 / length)
+    let distance = std.f64.clamp(length, (a - b).abs() + 1.0e-6, a + b)
+    let along = (distance * distance + a * a - b * b) / (2.0 * distance)
+    let tangent_raw = pv3_sub(pole, pv3_scale(ray, pv3_dot(pole, ray)))
+    let backup_raw = pv3_sub(fallback, pv3_scale(ray, pv3_dot(fallback, ray)))
+    let tangent = if pv3_norm(tangent_raw) > 1.0e-6 { tangent_raw } else { backup_raw }
+    if pv3_norm(tangent) < 1.0e-8 { fail PerfError { detail: "target limb has no bend plane" } }
+    let height = std.f64.sqrt(std.f64.max(0.0, a * a - along * along))
+    let middle = pv3_add(pv3_add(origin, pv3_scale(ray, along)), pv3_scale(pv3_unit(tangent), height))
+    (middle, pv3_add(origin, pv3_scale(ray, distance)))
+}
+
+/// Recruit the clavicle when a held palm is beyond the target arm's reach.
+priv fn perf_ret_shoulder(
+    mut out: Vec<PerfVec3>, mut rot: Vec<PerfMat3>, arm: u64,
+    dest: [PerfVec3], anchor: [bool], radius: f64, fps: f64,
+) fails { PerfError } {
+    let n = anchor.len()
+    let clavicle = PERF_PARENTS[arm].to_u64()
+    let turn = mat_zeros(n, 3)
+    for f in 0..n {
+        let origin = out[f * PERF_RIG_JOINTS + clavicle]
+        let link = pv3_sub(out[f * PERF_RIG_JOINTS + arm], origin)
+        let length = pv3_norm(link)
+        let line = pv3_sub(dest[f], origin)
+        let distance = pv3_norm(line)
+        let axis = pv3_unit(line)
+        let angle = std.f64.acos(std.f64.clamp(pv3_dot(pv3_unit(link), axis), -1.0, 1.0))
+        let limit = (distance * distance + length * length - radius * radius)
+            / std.f64.max(2.0 * distance * length, 1.0e-8)
+        let adjust = std.f64.clamp(
+            angle - std.f64.acos(std.f64.clamp(limit, -1.0, 1.0)),
+            0.0, (30.0 * std.f64.PI) / 180.0,
+        )
+        let rv = pv3_scale(pv3_unit(pv3_cross(link, axis)), adjust)
+        turn.data[f * 3] = rv.x
+        turn.data[f * 3 + 1] = rv.y
+        turn.data[f * 3 + 2] = rv.z
+    }
+    let raw = mat_zeros(n, 3)
+    let smooth = try { perf_temporal_constrain(raw, turn, anchor, fps)? } catch {
+        LinalgError { .. } => fail PerfError { detail: "shoulder constrain failed" }
+    }
+    for f in 0..n {
+        let rv = pv3(smooth.data[f * 3], smooth.data[f * 3 + 1], smooth.data[f * 3 + 2])
+        let turn_mat = pm3_from_rotvec(rv)
+        let origin = out[f * PERF_RIG_JOINTS + clavicle]
+        let link = pv3_sub(out[f * PERF_RIG_JOINTS + arm], origin)
+        rot[f * PERF_RIG_JOINTS + clavicle] = pm3_mul(turn_mat, rot[f * PERF_RIG_JOINTS + clavicle])
+        out[f * PERF_RIG_JOINTS + arm] = pv3_add(origin, pm3_mul_vec(turn_mat, link))
+    }
+}
+
+priv struct PerfRetLeanSpec {
+    center: PerfVec3
+    axis: PerfVec3
+    length: f64
+    frame: u64
+    angle: f64
+}
+
+priv fn perf_ret_lean_error(
+    out: [PerfVec3], targets: [PerfVec3], holds: [bool], spec: PerfRetLeanSpec,
+) -> f64 {
+    let f = spec.frame
+    let pitch = pm3_from_rotvec(pv3_scale(spec.axis, spec.angle))
+    let center = spec.center
+    let distance: f64 = 0.0
+    for i in 0..2u64 {
+        let joint = if i == 0 { 4u64 } else { 7u64 }
+        let start = pv3_add(center, pm3_mul_vec(pitch, pv3_sub(out[f * PERF_RIG_JOINTS + joint], center)))
+        let gap = pv3_norm(pv3_sub(start, targets[f * 2 + i])) - spec.length
+        let held: f64 = if holds[f * 2 + i] { 1.0 } else { 0.0 }
+        distance = std.f64.max(distance, gap * held)
+    }
+    distance
+}
+
+/// Recruit trunk pitch around the hip line only after a clavicle cannot span the support.
+priv fn perf_ret_lean(
+    mut out: Vec<PerfVec3>, mut rot: Vec<PerfMat3>, offset: [PerfVec3],
+    targets: [PerfVec3], holds: [bool], fps: f64,
+) -> f64 {
+    let n = out.len() / PERF_RIG_JOINTS
+    let active = false
+    for f in 0..n { if holds[f * 2] || holds[f * 2 + 1] { active = true } }
+    if !active { return 0.0 }
+    let length = pv3_norm(offset[5]) + pv3_norm(offset[6])
+    let centers: Vec<PerfVec3> = Vec.with_capacity(n)
+    let axes: Vec<PerfVec3> = Vec.with_capacity(n)
+    for f in 0..n {
+        centers.push(out[f * PERF_RIG_JOINTS])
+        axes.push(pm3_col(rot[f * PERF_RIG_JOINTS], 0))
+    }
+    let residual = vec_zeros(n)
+    let residual_max: f64 = 0.0
+    for f in 0..n {
+        let r = perf_ret_lean_error(out.view_of(), targets, holds, PerfRetLeanSpec {
+            center: centers[f], axis: axes[f], length, frame: f, angle: 0.0,
+        })
+        residual[f] = r
+        residual_max = std.f64.max(residual_max, r)
+    }
+    if residual_max < 1.0e-5 { return 0.0 }
+    let angle = vec_zeros(n)
+    for f in 0..n {
+        let best_angle: f64 = 0.0
+        let best_residual = residual[f]
+        for deg in 1u64..=22u64 {
+            for s in 0..2u64 {
+                let sign: f64 = if s == 0 { -1.0 } else { 1.0 }
+                let candidate = (deg.to_f64() * sign) * (std.f64.PI / 180.0)
+                let gap = perf_ret_lean_error(out.view_of(), targets, holds, PerfRetLeanSpec {
+                    center: centers[f], axis: axes[f], length, frame: f, angle: candidate,
+                })
+                if gap < best_residual {
+                    best_angle = candidate
+                    best_residual = gap
+                }
+            }
+        }
+        angle[f] = best_angle
+    }
+    let smooth = perf_gaussian_1d(angle.view_of(), 0.07 * fps, PerfPadMode.Reflect)
+    for it in 0..4u64 {
+        for f in 0..n { if smooth[f].abs() > angle[f].abs() { angle[f] = smooth[f] } }
+        if it < 3 { smooth = perf_gaussian_1d(angle.view_of(), 0.055 * fps, PerfPadMode.Reflect) }
+    }
+    let pitches: Vec<PerfMat3> = Vec.with_capacity(n)
+    for f in 0..n { pitches.push(pm3_from_rotvec(pv3_scale(axes[f], angle[f]))) }
+    for j in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 19u64, 20u64] {
+        for f in 0..n { rot[f * PERF_RIG_JOINTS + j] = pm3_mul(pitches[f], rot[f * PERF_RIG_JOINTS + j]) }
+    }
+    for j in [0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 19u64, 20u64] {
+        for f in 0..n {
+            let rel = pv3_sub(out[f * PERF_RIG_JOINTS + j], centers[f])
+            out[f * PERF_RIG_JOINTS + j] = pv3_add(centers[f], pm3_mul_vec(pitches[f], rel))
+        }
+    }
+    let max_abs: f64 = 0.0
+    for f in 0..n { max_abs = std.f64.max(max_abs, angle[f].abs()) }
+    (max_abs * 180.0) / std.f64.PI
+}
+
+/// Keep floor constraints at leg-scaled world locations through a new FK/IK solve.
+priv fn perf_ret_transfer(
+    p: [PerfVec3], g: [PerfMat3], mut report: PerfRetReport, offset: [PerfVec3],
+) -> PerfRetTransfer fails { PerfError } {
+    let n = p.len() / PERF_RIG_JOINTS
+    if p.len() != n * PERF_RIG_JOINTS || g.len() != p.len() || offset.len() != PERF_RIG_JOINTS {
+        fail PerfError { detail: "retarget transfer input shape mismatch" }
+    }
+    let scale = offset[0].y / perf_offset(0).y
+    let out: Vec<PerfVec3> = Vec.with_capacity(p.len())
+    for i in 0..p.len() { out.push(pv3_scale(p[i], scale)) }
+    let rot: Vec<PerfMat3> = Vec.with_capacity(g.len())
+    for i in 0..g.len() { rot.push(g[i].clone()) }
+
+    // A wider pelvis can put a planted foot out of reach; find a common hip drop.
+    let drop = vec_zeros(n)
+    for j in [10u64, 14u64] {
+        for f in 0..n {
+            let hip = pv3_add(out[f * PERF_RIG_JOINTS], pm3_mul_vec(g[f * PERF_RIG_JOINTS], offset[j]))
+            let diff = pv3_sub(hip, out[f * PERF_RIG_JOINTS + j + 2])
+            let length = pv3_norm(offset[j + 1]) + pv3_norm(offset[j + 2])
+            let room = length * length - (diff.x * diff.x + diff.z * diff.z)
+            if room < 0.0 {
+                fail PerfError { detail: "target hip width makes the captured stride infeasible" }
+            }
+            drop[f] = std.f64.max(drop[f], diff.y - std.f64.sqrt(room))
+        }
+    }
+    let fps = report.fps
+    for _ in 0..3u64 {
+        let sm = perf_gaussian_1d(drop.view_of(), 0.055 * fps, PerfPadMode.Reflect)
+        for f in 0..n { drop[f] = std.f64.max(drop[f], sm[f]) }
+    }
+    for f in 0..n {
+        let hips = out[f * PERF_RIG_JOINTS]
+        out[f * PERF_RIG_JOINTS] = pv3(hips.x, hips.y - drop[f], hips.z)
+    }
+    for j in [1u64, 2u64, 3u64, 19u64, 20u64, 4u64, 7u64, 10u64, 14u64] {
+        let parent = PERF_PARENTS[j].to_u64()
+        for f in 0..n {
+            out[f * PERF_RIG_JOINTS + j] = pv3_add(
+                out[f * PERF_RIG_JOINTS + parent],
+                pm3_mul_vec(g[f * PERF_RIG_JOINTS + parent], offset[j]),
+            )
+        }
+    }
+
+    let hands: Vec<PerfVec3> = Vec.with_capacity(n * 2)
+    for f in 0..n {
+        hands.push(pv3_scale(p[f * PERF_RIG_JOINTS + 6], scale))
+        hands.push(pv3_scale(p[f * PERF_RIG_JOINTS + 9], scale))
+    }
+    let holds: Vec<bool> = Vec.with_capacity(n * 2)
+    for _ in 0..(n * 2) { holds.push(false) }
+    for i in 0..2u64 {
+        let intervals = if i == 0 { report.left_palm.view_of() } else { report.right_palm.view_of() }
+        for run in intervals { for f in run.start..run.stop { holds[f * 2 + i] = true } }
+        let any = false
+        for f in 0..n { if holds[f * 2 + i] { any = true } }
+        if any {
+            let j = 4u64 + 3u64 * i
+            let length = pv3_norm(offset[j + 1]) + pv3_norm(offset[j + 2])
+            let side_dest: Vec<PerfVec3> = Vec.with_capacity(n)
+            let side_anchor: Vec<bool> = Vec.with_capacity(n)
+            for f in 0..n {
+                side_dest.push(hands[f * 2 + i])
+                side_anchor.push(holds[f * 2 + i])
+            }
+            perf_ret_shoulder(mut out, mut rot, j, side_dest.view_of(), side_anchor.view_of(), length, fps)?
+        }
+    }
+    let lean = perf_ret_lean(mut out, mut rot, offset, hands.view_of(), holds.view_of(), fps)
+    if lean != 0.0 {
+        let radius = pv3_norm(offset[5]) + pv3_norm(offset[6])
+        let lower = vec_zeros(n)
+        for f in 0..n {
+            let need: f64 = 0.0
+            for i in 0..2u64 {
+                let joint = if i == 0 { 4u64 } else { 7u64 }
+                let delta = pv3_sub(out[f * PERF_RIG_JOINTS + joint], hands[f * 2 + i])
+                let room = std.f64.sqrt(std.f64.max(
+                    0.0, radius * radius - (delta.x * delta.x + delta.z * delta.z),
+                ))
+                let held: f64 = if holds[f * 2 + i] { 1.0 } else { 0.0 }
+                need = std.f64.max(need, (delta.y - room) * held)
+            }
+            lower[f] = std.f64.clamp(need, 0.0, 0.045)
+        }
+        for _ in 0..3u64 {
+            let sm = perf_gaussian_1d(lower.view_of(), 0.065 * fps, PerfPadMode.Reflect)
+            for f in 0..n { lower[f] = std.f64.max(lower[f], sm[f]) }
+        }
+        for f in 0..n {
+            for j in [0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 10u64, 14u64, 19u64, 20u64] {
+                let v = out[f * PERF_RIG_JOINTS + j]
+                out[f * PERF_RIG_JOINTS + j] = pv3(v.x, v.y - lower[f], v.z)
+            }
+            drop[f] += lower[f]
+        }
+    }
+
+    let reach_stats: Vec<PerfRetReach> = []
+    for j in [10u64, 14u64, 4u64, 7u64] {
+        let arm = j == 4 || j == 7
+        let dest: Vec<PerfVec3> = Vec.with_capacity(n)
+        let anchor: Vec<bool> = Vec.with_capacity(n)
+        if arm {
+            let side = if j == 7 { 1u64 } else { 0u64 }
+            let raw = mat_zeros(n, 3)
+            let fixed = mat_zeros(n, 3)
+            for f in 0..n {
+                let free = pv3_add(
+                    pv3_add(
+                        out[f * PERF_RIG_JOINTS + j],
+                        pm3_mul_vec(rot[f * PERF_RIG_JOINTS + j], offset[j + 1]),
+                    ),
+                    pm3_mul_vec(rot[f * PERF_RIG_JOINTS + j + 1], offset[j + 2]),
+                )
+                let target = pv3_scale(p[f * PERF_RIG_JOINTS + j + 2], scale)
+                raw.data[f * 3] = free.x
+                raw.data[f * 3 + 1] = free.y
+                raw.data[f * 3 + 2] = free.z
+                fixed.data[f * 3] = target.x
+                fixed.data[f * 3 + 1] = target.y
+                fixed.data[f * 3 + 2] = target.z
+                anchor.push(holds[f * 2 + side])
+            }
+            let constrained = try {
+                perf_temporal_constrain(raw, fixed, anchor.view_of(), fps)?
+            } catch {
+                LinalgError { .. } => fail PerfError { detail: "arm constrain failed" }
+            }
+            for f in 0..n {
+                dest.push(pv3(constrained.data[f * 3], constrained.data[f * 3 + 1], constrained.data[f * 3 + 2]))
+            }
+        } else {
+            for f in 0..n {
+                dest.push(pv3_scale(p[f * PERF_RIG_JOINTS + j + 2], scale))
+                anchor.push(true)
+            }
+        }
+        let a = pv3_norm(offset[j + 1])
+        let b = pv3_norm(offset[j + 2])
+        let residual = vec_zeros(n)
+        let middles: Vec<PerfVec3> = Vec.with_capacity(n)
+        let ends: Vec<PerfVec3> = Vec.with_capacity(n)
+        let uppers: Vec<PerfVec3> = Vec.with_capacity(n)
+        let lowers: Vec<PerfVec3> = Vec.with_capacity(n)
+        for f in 0..n {
+            let upper = pm3_mul_vec(rot[f * PERF_RIG_JOINTS + j], perf_offset(j + 1))
+            let lower = pm3_mul_vec(rot[f * PERF_RIG_JOINTS + j + 1], perf_offset(j + 2))
+            uppers.push(upper)
+            lowers.push(lower)
+            let line = pv3_unit(pv3_add(upper, lower))
+            let pole = pv3_sub(upper, pv3_scale(line, pv3_dot(upper, line)))
+            let fallback = pm3_col(rot[f * PERF_RIG_JOINTS + j], if arm { 1u64 } else { 2u64 })
+            let (middle, end) = perf_ret_reach_frame(
+                out[f * PERF_RIG_JOINTS + j], dest[f], PerfRetReachSpec { a, b, pole, fallback },
+            )?
+            residual[f] = pv3_norm(pv3_sub(end, dest[f]))
+            middles.push(middle)
+            ends.push(end)
+        }
+        if !arm {
+            for f in 0..n {
+                if residual[f] > 1.0e-5 {
+                    fail PerfError { detail: "target cannot reach the captured foot path" }
+                }
+            }
+        }
+        let anchored_samples: u64 = 0
+        let max_error: f64 = 0.0
+        for f in 0..n {
+            if anchor[f] {
+                anchored_samples += 1
+                max_error = std.f64.max(max_error, residual[f])
+            }
+        }
+        reach_stats.push(PerfRetReach { joint: j + 2, anchored_samples, max_error_m: max_error })
+        for f in 0..n {
+            out[f * PERF_RIG_JOINTS + j + 1] = middles[f]
+            out[f * PERF_RIG_JOINTS + j + 2] = ends[f]
+        }
+        for bone in [j, j + 1] {
+            for f in 0..n {
+                let link = if bone == j { uppers[f] } else { lowers[f] }
+                let direction = pv3_unit(pv3_sub(
+                    out[f * PERF_RIG_JOINTS + bone + 1], out[f * PERF_RIG_JOINTS + bone],
+                ))
+                rot[f * PERF_RIG_JOINTS + bone] = pm3_mul(
+                    perf_swing(pv3_unit(link), direction), rot[f * PERF_RIG_JOINTS + bone],
+                )
+            }
+        }
+        if arm {
+            for f in 0..n {
+                let next = if anchor[f] {
+                    g[f * PERF_RIG_JOINTS + j + 2]
+                } else {
+                    pm3_mul(
+                        pm3_mul(
+                            rot[f * PERF_RIG_JOINTS + j + 1],
+                            pm3_transpose(g[f * PERF_RIG_JOINTS + j + 1]),
+                        ),
+                        g[f * PERF_RIG_JOINTS + j + 2],
+                    )
+                }
+                rot[f * PERF_RIG_JOINTS + j + 2] = next
+            }
+        } else {
+            for f in 0..n {
+                out[f * PERF_RIG_JOINTS + j + 3] = pv3_add(
+                    ends[f], pm3_mul_vec(g[f * PERF_RIG_JOINTS + j + 2], offset[j + 3]),
+                )
+            }
+        }
+    }
+
+    for j in 1u64..=20u64 {
+        if j == 18 { continue }
+        let parent = PERF_PARENTS[j].to_u64()
+        for f in 0..n {
+            let expected = pv3_add(
+                out[f * PERF_RIG_JOINTS + parent],
+                pm3_mul_vec(rot[f * PERF_RIG_JOINTS + parent], offset[j]),
+            )
+            let actual = out[f * PERF_RIG_JOINTS + j]
+            if (actual.x - expected.x).abs() > 1.0e-6
+                || (actual.y - expected.y).abs() > 1.0e-6
+                || (actual.z - expected.z).abs() > 1.0e-6
+            {
+                fail PerfError { detail: "retarget failed at joint $j" }
+            }
+        }
+    }
+    let offsets_m: Vec<PerfVec3> = Vec.with_capacity(21)
+    for j in 0..21u64 { offsets_m.push(offset[j]) }
+    let max_drop: f64 = 0.0
+    for f in 0..n { max_drop = std.f64.max(max_drop, drop[f]) }
+    report.target = PerfRetTarget {
+        offsets_m: move offsets_m, leg_scale: scale, max_trunk_pitch_deg: lean,
+        max_pelvis_drop_m: max_drop, reach: move reach_stats,
+        source_measurements: "projected_px, support and effort refer to the source fit",
+    }
+    PerfRetTransfer { out: move out, rot: move rot }
+}
+
+/// Transform the rest mesh with the same segment scales as the new bind.
+priv fn perf_ret_rebind(mut part: PerfRetPart, rest: [PerfVec3], offset: [PerfVec3]) {
+    let bind = perf_bind_all()
+    let anchors: Vec<PerfVec3> = Vec.with_capacity(21)
+    let target: Vec<PerfVec3> = Vec.with_capacity(21)
+    let scale: Vec<PerfVec3> = Vec.with_capacity(21)
+    for i in 0..21u64 {
+        anchors.push(bind[i])
+        target.push(rest[i])
+        scale.push(pv3(1.0, 1.0, 1.0))
+    }
+    for i in [0u64, 1u64, 2u64, 10u64, 11u64, 14u64, 15u64] {
+        let cur = scale[i]
+        let child = i + 1
+        scale[i] = pv3(cur.x, offset[child].y / perf_offset(child).y, cur.z)
+    }
+    let s0 = scale[0]
+    scale[0] = pv3(offset[10].x / perf_offset(10).x, s0.y, s0.z)
+    let s2 = scale[2]
+    scale[2] = pv3(offset[19].x / perf_offset(19).x, s2.y, s2.z)
+    for i in [4u64, 5u64, 7u64, 8u64] {
+        let cur = scale[i]
+        scale[i] = pv3(offset[i + 1].x / perf_offset(i + 1).x, cur.y, cur.z)
+    }
+    let leg_scale = offset[13].y / perf_offset(13).y
+    for i in [12u64, 13u64, 16u64, 17u64] { scale[i] = pv3(leg_scale, leg_scale, leg_scale) }
+    if part.fingers.len() > 0 {
+        let nf = part.fingers.len()
+        for i in 0..nf {
+            let hand = if i < 15 { 6u64 } else { 9u64 }
+            let delta = pv3_sub(rest[hand], bind[hand])
+            let old_fb = part.fingers[i]
+            let fb = pv3_add(old_fb, delta)
+            part.fingers[i] = fb
+            anchors.push(old_fb)
+            target.push(fb)
+            scale.push(pv3(1.0, 1.0, 1.0))
+        }
+    }
+    let count = part.positions.len()
+    let out_pos: Vec<PerfVec3> = Vec.with_capacity(count)
+    let out_nrm: Vec<PerfVec3> = Vec.with_capacity(count)
+    for v in 0..count {
+        let pos = part.positions[v]
+        let nrm = part.normals[v]
+        let moved_sum = pv3_zero()
+        let nrm_sum = pv3_zero()
+        for k in 0..4u64 {
+            let idx = v * 4 + k
+            let w = part.weights[idx]
+            let j = part.joints[idx]
+            let dp = pv3_sub(pos, anchors[j])
+            let sc = scale[j]
+            let moved = pv3_add(target[j], pv3(dp.x * sc.x, dp.y * sc.y, dp.z * sc.z))
+            moved_sum = pv3_add(moved_sum, pv3_scale(moved, w))
+            nrm_sum = pv3_add(nrm_sum, pv3(w * nrm.x / sc.x, w * nrm.y / sc.y, w * nrm.z / sc.z))
+        }
+        out_pos.push(moved_sum)
+        out_nrm.push(pv3_unit(nrm_sum))
+    }
+    part.positions = move out_pos
+    part.normals = move out_nrm
+}

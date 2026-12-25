@@ -1,0 +1,211 @@
+/// A composition is an ordered layer stack in pixel coordinates. Layer ids are zero-based
+/// slots in that stack; pre-comp ids index a caller-owned slice of comps, never an owning tree.
+/// `span` trims visibility in comp time. `start_ns` instead places source time zero, even
+/// outside the trim or before comp zero. Parenting changes space only (see world.blood).
+namespace bloodshot
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct CompId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct LayerId { pub raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum CompError {
+    InvalidSize
+    InvalidRate
+    InvalidStretch
+    MissingComp { id: CompId }
+    MissingLayer { comp: CompId, layer: LayerId }
+    DuplicateBinding { comp: CompId, layer: LayerId }
+    EmptyBinding { comp: CompId, layer: LayerId }
+    CompCycle { id: CompId }
+    BudgetExceeded { limit: CompLimit }
+    WalkSizeMismatch
+    MissingParent { child: LayerId, parent: LayerId }
+    ParentCycle { id: LayerId }
+    NonFiniteTransform { id: LayerId }
+    WorldSizeMismatch
+}
+
+/// `Null` has a transform and a clock, but no image. A `Precomp` samples another comp.
+@derive(Copy, Eq, Show)
+pub enum LayerKind {
+    Content
+    Null
+    Precomp(CompId)
+}
+
+/// Signed duration multiplier: 2/1 = 200% (half speed), -1/2 = -50% (double speed backwards).
+@derive(Copy)
+pub struct LayerStretch {
+    pub num: i32 = 1
+    pub den: u32 = 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_layer_stretch(s: LayerStretch) fails { CompError } {
+    if s.num == 0 || s.den == 0 { fail CompError.InvalidStretch }
+}
+
+pub struct Layer {
+    pub kind: LayerKind = LayerKind.Content
+    pub span: Span
+    pub start_ns: i64 = 0
+    pub stretch: LayerStretch = LayerStretch {}
+    pub parent: Option<LayerId> = .None
+    /// Suppresses this layer's image, never its spatial influence as a parent.
+    pub hidden: bool = false
+    /// Parent-space Position is anchor + translation. Scale is a factor, rotation clockwise
+    /// in degrees, opacity 0..1. The existing plain-data transform needs no graphics context.
+    pub xform: bloodshot.gpu.LayerTransform = bloodshot.gpu.LayerTransform {}
+}
+
+pub struct Comp {
+    pub width_px: u32
+    pub height_px: u32
+    pub rate: CompRate
+    pub duration_ns: u64
+    /// Hold each frame when nested instead of sampling continuously at the outer clock.
+    pub preserve_fps: bool = false
+    pub layers: Vec<Layer>
+}
+
+/// Unlike the final encoder canvas, a pre-comp can have odd pixel dimensions.
+pub fn Comp.new(width_px: u32, height_px: u32, rate: CompRate, duration_ns: u64) -> Comp fails { CompError } {
+    let c = Comp { width_px, height_px, rate, duration_ns, layers: [] }
+    validate_comp_spec(c)?
+    c
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_comp_spec(c: Comp) fails { CompError } {
+    if c.width_px == 0 || c.height_px == 0 { fail CompError.InvalidSize }
+    validate_comp_rate(c.rate)?
+}
+
+/// Temporal activity only; a null or an inactive parent can still drive a child's transform.
+@budget(max_heap_allocs: 0)
+pub fn Layer.active_at(l: Layer, t_ns: u64) -> bool {
+    t_ns >= l.span.start_ns && t_ns < l.span.end_ns
+}
+
+/// Untrimmed signed source time. Supply a time-remap curve's value at `t_ns` to replace the
+/// linear clock (including start and stretch), or `.None` for ordinary playback. A negative
+/// stretch runs towards source zero at `start_ns`; put zero at the last frame for a reversal.
+@budget(max_heap_allocs: 0)
+pub fn Layer.source_ns(l: Layer, t_ns: u64, remap_ns: Option<i64>) -> i64 fails { CompError, std.Overflow } {
+    if remap_ns is .Some(value) { return value }
+    validate_layer_stretch(l.stretch)?
+    let n = l.stretch.num.to_i64()
+    let d = l.stretch.den.to_i64()
+    if t_ns > std.i64.MAX.to_u64() { fail std.Overflow {} }
+    let dt = t_ns.to_i64().checked_sub(l.start_ns)?
+    // floor(dt*d/n) without overflowing the product. dt >= -i64.MAX, and the remainder
+    // is smaller in magnitude than the i32 numerator, so both division and tail fit.
+    let whole = (dt / n).checked_mul(d)?
+    let tail = ((dt % n) * d).div_floor(n)
+    whole.checked_add(tail)?
+}
+
+/// Cross one pre-comp boundary. Pass the sample's `t_ns` into the next layer, never its frame
+/// index: each child has its own frame grid. Preserve subframes unless that child opts to hold.
+/// An inactive layer, a non-precomp, or a source time off either end has no sample.
+@budget(max_heap_allocs: 0)
+pub fn Layer.precomp_at(l: Layer, comps: [Comp], t_ns: u64, remap_ns: Option<i64>) -> Option<Sample> fails { CompError, std.Overflow } {
+    let LayerKind.Precomp(id) = l.kind else { return .None }
+    if !l.active_at(t_ns) { return .None }
+    let i = id.raw.to_u64()
+    if i >= comps.len { fail CompError.MissingComp { id } }
+    let source = l.source_ns(t_ns, remap_ns)?
+    if source < 0 || source.to_u64() >= comps[i].duration_ns { return .None }
+    let ns = source.to_u64()
+    let rate = comps[i].rate
+    let frame = rate.frame_at(ns)?
+    let sample_ns = if comps[i].preserve_fps { rate.frame_ns(frame)? } else { ns }
+    .Some(Sample {
+        frame
+        t_ns: sample_ns
+        vw_pt: comps[i].width_px.to_f32()
+        vh_pt: comps[i].height_px.to_f32()
+    })
+}
+
+test "comp: cuts land on the first included and first excluded rational frame" {
+    let rate = CompRate.ntsc(Fps(60u32))
+    let start = rate.frame_ns(1)?
+    let end = rate.frame_ns(5_178_821)?
+    let l = Layer { span: Span.new(start, end) }
+    assert !l.active_at(start - 1) && l.active_at(start)
+    assert l.active_at(rate.frame_ns(5_178_820)?) && l.active_at(end - 1)
+    assert !l.active_at(end) && !l.active_at(std.u64.MAX)
+    assert !Layer { span: Span.impulse(0) }.active_at(0)
+    assert !Layer { span: Span { start_ns: 10, end_ns: 5 } }.active_at(7)
+    assert Layer { span: Span.new(0, 1) }.active_at(0)
+}
+
+test "comp: start, trim, rational stretch, reverse and remap are independent" {
+    let l = Layer { span: Span.new(ms(500), ms(2500)), start_ns: -250_000_000, stretch: LayerStretch { num: 2 } }
+    assert l.source_ns(ms(500), .None)? == 375_000_000
+    assert l.source_ns(ms(501), .Some(0))? == 0
+    assert l.source_ns(ms(502), .Some(-123))? == -123
+    let rev = Layer { start_ns: 2_000_000_000, stretch: LayerStretch { num: -1, den: 2 }, ..l }
+    assert rev.source_ns(ms(500), .None)? == 3_000_000_000
+    assert rev.source_ns(ms(1000), .None)? == 2_000_000_000
+    assert rev.source_ns(ms(2000), .None)? == 0
+    assert rev.source_ns(ms(2001), .None)? == -2_000_000
+    let slow = Layer { start_ns: 10, stretch: LayerStretch { num: 3, den: 2 }, ..l }
+    assert slow.source_ns(9, .None)? == -1
+    assert slow.source_ns(15, .None)? == 3
+}
+
+test "comp: nested 120 -> 23.976 -> 59.94 keeps subframes unless the child holds its grid" {
+    let comps: Vec<Comp> = []
+    let day = sec(86400.0)
+    let outer = Comp.new(7680, 4320, CompRate.from_fps(Fps(120u32)), day)?
+    let span = Span.new(0, day)
+    outer.layers.push(Layer { kind: LayerKind.Precomp(CompId { raw: 1 }), span, start_ns: 1_000_000_000 })
+    comps.push(move outer)
+    let inner = Comp.new(123, 77, CompRate.ntsc(Fps(24u32)), day)?
+    inner.layers.push(Layer { kind: LayerKind.Precomp(CompId { raw: 2 }), span, stretch: LayerStretch { num: 1, den: 2 } })
+    comps.push(move inner)
+    comps.push(Comp.new(3840, 2160, CompRate.ntsc(Fps(60u32)), day)?)
+    let t = comps[0].rate.frame_ns(128)?
+    let first = comps[0].layers[0]
+    let second = comps[1].layers[0]
+    let .Some(a) = first.precomp_at(comps, t, .None)? else { assert false; return }
+    assert a.frame == 1 && a.t_ns == 66_666_666 && a.vw_pt == 123.0 && a.vh_pt == 77.0
+    let .Some(b) = second.precomp_at(comps, a.t_ns, .None)? else { assert false; return }
+    assert b.frame == 7 && b.t_ns == 133_333_332
+    comps[1].preserve_fps = true
+    let .Some(held) = first.precomp_at(comps, t, .None)? else { assert false; return }
+    assert held.frame == 1 && held.t_ns == 41_708_333
+    let .Some(c) = second.precomp_at(comps, held.t_ns, .None)? else { assert false; return }
+    // At 59.94, 83_416_666 ns is the floored start of frame 5.
+    assert c.frame == 5 && c.t_ns == 83_416_666
+    assert first.precomp_at(comps, 0, .None)? is .None
+    assert first.precomp_at(comps, t, .Some(day.to_i64()))? is .None
+    assert first.precomp_at(comps, day, .Some(0))? is .None
+    let .Some(zero) = first.precomp_at(comps, t, .Some(0))? else { assert false; return }
+    assert zero.frame == 0 && zero.t_ns == 0
+    comps[1].duration_ns = 0
+    assert first.precomp_at(comps, t, .Some(0))? is .None
+}
+
+test "comp: malformed times, missing sources and degenerate sizes fail without wrapping" {
+    let rate = CompRate.from_fps(Fps(120u32))
+    assert try { let _ = Comp.new(0, 100, rate, 0)?; false } catch { CompError.InvalidSize => true, _ => ? }
+    let span = Span.new(0, ms(100))
+    let l = Layer { kind: LayerKind.Precomp(CompId { raw: 7 }), span }
+    let empty: Vec<Comp> = []
+    assert try { let _ = l.precomp_at(empty, 0, .None)?; false } catch { CompError.MissingComp { id } => id.raw == 7, _ => ? }
+    let bad = Layer { stretch: LayerStretch { num: 0 }, ..l }
+    assert try { let _ = bad.source_ns(0, .None)?; false } catch { CompError.InvalidStretch => true, _ => ? }
+    let zero = Layer { stretch: LayerStretch { den: 0 }, ..l }
+    assert try { let _ = zero.source_ns(0, .None)?; false } catch { CompError.InvalidStretch => true, _ => ? }
+    let early = Layer { start_ns: std.i64.MIN, ..l }
+    assert try { let _ = early.source_ns(0, .None)?; false } catch { std.Overflow {} => true, _ => ? }
+    assert try { let _ = l.source_ns(std.u64.MAX, .None)?; false } catch { std.Overflow {} => true, _ => ? }
+    let fast = Layer { stretch: LayerStretch { den: std.u32.MAX }, ..l }
+    assert try { let _ = fast.source_ns(sec(86400.0), .None)?; false } catch { std.Overflow {} => true, _ => ? }
+}

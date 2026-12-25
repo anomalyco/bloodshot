@@ -1,0 +1,577 @@
+/// Cohesive pipeline stage helpers for `perf_direct_reconstruct` (split from `direct.blood`):
+/// validation/camera setup, contact detection, observed/actor proportion fits, rig grounding,
+/// projection/residual checks, and hand/report assembly.
+///
+/// Functions and structs are `priv` (visible across `namespace bloodshot`).
+namespace bloodshot
+
+/// Flags and scale for `perf_direct_detect_contacts`.
+@derive(Copy)
+priv struct PerfDirectContactSpec {
+    scale: f64
+    fps: f64
+    body: bool
+    rapid: bool
+    patches: bool
+    has_contacts: bool
+}
+
+/// Detected foot contacts, sole directions, and optional patch/release priors.
+priv struct PerfDirectContacts {
+    has_contacts: bool
+    contacts: Vec<bool>
+    score: Vec<f64>
+    air: Vec<f64>
+    directions: PerfGroundDirections
+    regions: PerfSupMasks
+    tucked: Option<PerfForeObservations>
+    release: Option<Vec<f64>>
+}
+
+/// Calibrated source-proportion offsets, bone ratios, and pitch bias.
+priv struct PerfDirectObserved {
+    offsets: Vec<PerfVec3>
+    ratios: Vec<f64>
+    bias: f64
+}
+
+/// Options for the source-proportion actor fit in `perf_direct_fit_actor`.
+priv struct PerfDirectActorSpec {
+    fps: f64
+    scale: f64
+    origin: [f64; 2]
+    camera: Option<PerfCam>
+    steady: bool
+    has_inference: bool
+}
+
+/// Source-proportion fit outputs carried into the main fit and report.
+priv struct PerfDirectActorFit {
+    transfer: Vec<PerfVec3>
+    source_pixels: Mat
+    source_m: Vec<PerfVec3>
+    proj_px: Vec<f64>
+    ratios: Vec<f64>
+}
+
+/// Options for `perf_direct_ground_rig`.
+priv struct PerfDirectGroundSpec {
+    fps: f64
+    scale: f64
+    camera: Option<PerfCam>
+    steady: bool
+    body: bool
+    patches: bool
+    ballistic: bool
+}
+
+/// Outputs of `perf_direct_ground_rig`, returning `regions` for downstream hand bracing.
+priv struct PerfDirectGrounded {
+    shift: f64
+    regions: PerfSupMasks
+    support: Option<PerfDirectSupportReport>
+    flight: Option<PerfFlightReport>
+}
+
+/// Options for `perf_direct_finish_hands`.
+priv struct PerfDirectHandsSpec {
+    fps: f64
+    refine: bool
+    camera: Option<PerfCam>
+}
+
+@inline
+priv fn perf_direct_round_vec3(v: PerfVec3, scale: f64) -> PerfVec3 {
+    pv3(
+        perf_direct_round(v.x, scale),
+        perf_direct_round(v.y, scale),
+        perf_direct_round(v.z, scale),
+    )
+}
+
+/// Validates camera-vs-track exclusivity and builds the optional background stabilizer.
+priv fn perf_direct_build_background(
+    take: PerfDirectTake,
+    opts: PerfDirectOptions,
+) -> Option<PerfBg> fails { PerfError } {
+    let has_cal = opts.calibration is .Some(_)
+    if has_cal && opts.track is .Some(_) {
+        fail PerfError { detail: "choose either a fixed camera or a background track" }
+    }
+    let .Some(tr) = opts.track else { return .None }
+    let bg_take = PerfBgTake {
+        frames: take.frames.frames,
+        size: take.size,
+        fps: take.fps.to_f64(),
+        orientation: take.orientation,
+        source_fps: take.source_fps,
+        pts: take.pts.clone(),
+    }
+    .Some(perf_bg_new(bg_take, tr)?)
+}
+
+/// Validates and splices an optional precomputed neural depth prior into `model` and `target`.
+priv fn perf_direct_apply_depth_prior(
+    opts: PerfDirectOptions,
+    n: u64,
+    mut model: Vec<PerfVec3>,
+    mut target: Vec<PerfVec3>,
+) -> Option<str> fails { PerfError } {
+    let .Some(name) = opts.depth_provider else { return .None }
+    let .Some(prior) = opts.depth_prior else {
+        fail PerfError {
+            detail: "neural depth provider '$name' requires a precomputed depth_prior (onnxruntime lift is not bundled)",
+        }
+    }
+    let total = n * PERF_DIRECT_JOINTS
+    if prior.len() != total {
+        fail PerfError { detail: "depth_prior length does not match [frames, joints]" }
+    }
+    for i in 0u64..total {
+        if !pv3_finite(prior[i]) {
+            fail PerfError { detail: "non-finite value in depth_prior" }
+        }
+    }
+    model = prior.clone()
+    for i in 0u64..total {
+        target[i] = pv3(target[i].x, target[i].y, model[i].z)
+    }
+    .Some(name.clone())
+}
+
+/// Converts weak-perspective `target` points into an `(n * nj) x 2` image-pixel matrix.
+priv fn perf_direct_target_uv(target: [PerfVec3], scale: f64, origin: [f64; 2]) -> Mat {
+    let total = target.len()
+    let uv = mat_zeros(total, 2)
+    for i in 0u64..total {
+        uv.data[i * 2] = target[i].x * scale + origin[0]
+        uv.data[i * 2 + 1] = -(target[i].y * scale + origin[1])
+    }
+    uv
+}
+
+/// Detects foot contacts, sole directions, optional rapid push-off release, and support patches.
+priv fn perf_direct_detect_contacts(
+    landmarks: PerfLandmarks,
+    valid_pixels: [bool],
+    camera: Option<PerfCam>,
+    spec: PerfDirectContactSpec,
+) -> PerfDirectContacts fails { PerfError } {
+    let n = landmarks.frames
+    let has_cam = camera is .Some(_)
+    let empty_axes: Vec<PerfVec3> = []
+    let empty_elev: Vec<f64> = []
+    let regions = perf_sup_masks_new(n)
+    if !spec.has_contacts {
+        return PerfDirectContacts {
+            has_contacts: false,
+            contacts: [],
+            score: [],
+            air: [],
+            directions: PerfGroundDirections { axes: move empty_axes, elevation: move empty_elev },
+            regions: move regions,
+            tucked: .None,
+            release: .None,
+        }
+    }
+    let directions = perf_ground_sole_directions(landmarks, spec.scale, valid_pixels, camera)
+    let det = perf_ground_detect(
+        landmarks, spec.scale, valid_pixels, spec.fps, camera, spec.body, spec.rapid,
+    )?
+    let contacts = move det.contact
+    let score = move det.score
+    let air = move det.air
+    let release: Option<Vec<f64>> = .None
+    if spec.rapid && !spec.patches && !has_cam {
+        let rel = perf_rapid_push_off(
+            landmarks, spec.scale, valid_pixels, contacts.view_of(), spec.fps,
+        )
+        if rel is .Some(rv) {
+            for f in 0..n {
+                if rv[f * 2] != 0.0 || rv[f * 2 + 1] != 0.0 { air[f] = 0.0 }
+            }
+            release = .Some(rv.clone())
+        }
+    }
+    let tucked: Option<PerfForeObservations> = .None
+    if spec.patches {
+        regions = perf_sup_detect(landmarks, spec.scale, valid_pixels, spec.fps)
+        tucked = perf_fore_tucked(landmarks, valid_pixels, spec.scale, spec.fps, regions)
+        perf_direct_reconcile_patches(mut regions, mut contacts, mut air, has_cam)
+    }
+    PerfDirectContacts {
+        has_contacts: true,
+        contacts: move contacts,
+        score: move score,
+        air: move air,
+        directions: move directions,
+        regions: move regions,
+        tucked: move tucked,
+        release: move release,
+    }
+}
+
+/// Levels the depth prior against a calibrated camera and estimates observed bone proportions.
+priv fn perf_direct_apply_observed(
+    cam: PerfCam,
+    uv: Mat,
+    vis: Mat,
+    detector: [PerfVec3],
+    contacts: [bool],
+    fps: f64,
+    mut model: Vec<PerfVec3>,
+    mut target: Vec<PerfVec3>,
+) -> PerfDirectObserved fails { PerfError } {
+    let n = vis.rows
+    let nj = PERF_DIRECT_JOINTS
+    let model_mat = perf_direct_vec3_to_mat(model.view_of(), n, nj)
+    let (leveled, bias) = perf_meas_level_prior(model_mat, cam, contacts, fps)?
+    let avg_mat = mat_zeros(n, nj * 3)
+    for i in 0u64..(n * nj) {
+        let b = i * 3
+        let lv = pv3(leveled.data[b], leveled.data[b + 1], leveled.data[b + 2])
+        model[i] = lv
+        let ti = target[i]
+        target[i] = pv3(ti.x, ti.y, lv.z)
+        let dv = detector[i]
+        avg_mat.data[b] = (lv.x + dv.x) * 0.5
+        avg_mat.data[b + 1] = (lv.y + dv.y) * 0.5
+        avg_mat.data[b + 2] = (lv.z + dv.z) * 0.5
+    }
+    let ratios = perf_meas_estimate(cam, uv, vis, avg_mat, contacts, fps, PERF_DIRECT_BONES)?
+    let (_, offsets) = perf_meas_bind(ratios.view_of())?
+    PerfDirectObserved { offsets: move offsets, ratios: move ratios, bias }
+}
+
+/// Fits source-proportion segment directions and projects the source joints for diagnostics.
+priv fn perf_direct_fit_actor(
+    target: [PerfVec3],
+    vis: Mat,
+    model: [PerfVec3],
+    contacts: [bool],
+    inference: Mat,
+    shape: [f64],
+    background: Option<PerfBg>,
+    spec: PerfDirectActorSpec,
+) -> PerfDirectActorFit fails { PerfError, LinalgError } {
+    let n = vis.rows
+    let nj = PERF_DIRECT_JOINTS
+    let fit_spec = PerfDirectFitSpec {
+        fps: spec.fps,
+        camera: spec.camera.clone(),
+        steady: spec.steady,
+        has_inference: spec.has_inference,
+        shape: .Some(vec_from_slice(shape)),
+    }
+    let source = perf_direct_fit(target, vis, model, contacts, inference, fit_spec)?
+    let transfer: Vec<PerfVec3> = Vec.with_capacity(n * PERF_DIRECT_N_BONES)
+    for f in 0..n {
+        let pb = f * nj
+        for k in 0..PERF_DIRECT_N_BONES {
+            let (i, j) = PERF_DIRECT_BONES[k]
+            transfer.push(pv3_unit(pv3_sub(source[pb + j], source[pb + i])))
+        }
+    }
+    let source_pixels = if spec.camera is .Some(cam) {
+        let world = mat_zeros(n * nj, 3)
+        for i in 0u64..(n * nj) {
+            let w = pm3_mul_vec(cam.level, source[i])
+            world.data[i * 3] = w.x
+            world.data[i * 3 + 1] = w.y + cam.height
+            world.data[i * 3 + 2] = w.z
+        }
+        perf_cam_project(cam, world)?
+    } else {
+        perf_direct_target_uv(source.view_of(), spec.scale, spec.origin)
+    }
+    if background is .Some(bg) {
+        source_pixels = perf_bg_project(bg, source_pixels, nj)?
+    }
+    let proj_px = vec_zeros(n * nj * 2)
+    for i in 0u64..(n * nj * 2) {
+        proj_px[i] = perf_direct_round(source_pixels.data[i], PERF_DIRECT_ROUND_PX)
+    }
+    let source_m: Vec<PerfVec3> = Vec.with_capacity(n * nj)
+    for i in 0u64..(n * nj) {
+        source_m.push(perf_direct_round_vec3(source[i], PERF_DIRECT_ROUND_METRIC))
+    }
+    let ratios = vec_zeros(shape.len())
+    for i in 0..shape.len() { ratios[i] = perf_direct_round(shape[i], PERF_DIRECT_ROUND_RATIO) }
+    PerfDirectActorFit {
+        transfer: move transfer,
+        source_pixels: move source_pixels,
+        source_m: move source_m,
+        proj_px: move proj_px,
+        ratios: move ratios,
+    }
+}
+
+/// Plants feet (or shifts ungrounded ankles onto the floor) and snaps `Root`/`Box` XZ to `y = 0`.
+priv fn perf_direct_ground_rig(
+    mut p: Vec<PerfVec3>,
+    mut g: Vec<PerfMat3>,
+    move cs: PerfDirectContacts,
+    landmarks: PerfLandmarks,
+    valid_pixels: [bool],
+    move flexion: Option<PerfGroundFlexion>,
+    offsets: [PerfVec3],
+    spec: PerfDirectGroundSpec,
+) -> PerfDirectGrounded fails { PerfError, LinalgError } {
+    let rj = PERF_RIG_JOINTS
+    let n = p.len() / rj
+    let has_cam = spec.camera is .Some(_)
+    let contacts = move cs.contacts
+    let regions = move cs.regions
+    let shift: f64 = 0.0
+    let support: Option<PerfDirectSupportReport> = .None
+    let flight: Option<PerfFlightReport> = .None
+    if cs.has_contacts {
+        let offs_vec: Vec<PerfVec3> = Vec.with_capacity(offsets.len())
+        for i in 0..offsets.len() { offs_vec.push(offsets[i]) }
+        let plant_spec = PerfGroundPlantSpec {
+            fps: spec.fps,
+            camera: spec.camera.clone(),
+            steady: spec.steady,
+            anatomical: spec.body && has_cam,
+            tucked: move cs.tucked,
+            release: move cs.release,
+            flexion: move flexion,
+            offsets: .Some(move offs_vec),
+        }
+        let (sh, greport) = perf_ground_plant(
+            mut p, mut g, mut contacts, mut regions,
+            cs.score.view_of(), cs.air.view_of(), cs.directions, plant_spec,
+        )?
+        shift = sh
+        let patch_opt: Option<Vec<PerfSupPatch>> = if spec.patches {
+            .Some(perf_sup_report(p.view_of(), g.view_of(), regions))
+        } else {
+            .None
+        }
+        if spec.ballistic {
+            let fr = perf_direct_apply_ballistic(
+                mut p, g.view_of(), mut greport, patch_opt, landmarks,
+                valid_pixels, spec.scale, spec.fps,
+            )?
+            flight = .Some(move fr)
+        }
+        support = .Some(PerfDirectSupportReport { ground: move greport, patches: move patch_opt })
+    } else {
+        let ay = vec_zeros(n * 2)
+        for f in 0..n {
+            ay[f * 2] = p[f * rj + PERF_GROUND_FEET[0].ankle].y
+            ay[f * 2 + 1] = p[f * rj + PERF_GROUND_FEET[1].ankle].y
+        }
+        shift = perf_percentile(ay.view_of(), PERF_DIRECT_UNGROUNDED_FLOOR_PCT) - PERF_SOLE_M
+        for v in mut p { v = pv3(v.x, v.y - shift, v.z) }
+    }
+    for f in 0..n {
+        let pb = f * rj
+        let root_xz = pv3(p[pb].x, 0.0, p[pb].z)
+        p[pb + PERF_DIRECT_JOINT_ROOT] = root_xz
+        p[pb + PERF_DIRECT_JOINT_BOX] = root_xz
+    }
+    PerfDirectGrounded { shift, regions: move regions, support: move support, flight: move flight }
+}
+
+/// Projects the 18 fitted rig joints into image pixels (calibrated or weak-perspective).
+priv fn perf_direct_project_rig(
+    p: [PerfVec3],
+    n: u64,
+    camera: Option<PerfCam>,
+    scale: f64,
+    origin: [f64; 2],
+    shift: f64,
+) -> Mat fails { PerfError } {
+    let nj = PERF_DIRECT_JOINTS
+    let rj = PERF_RIG_JOINTS
+    if camera is .Some(cam) {
+        let world = mat_zeros(n * nj, 3)
+        for f in 0..n {
+            for j in 0..nj {
+                let v = p[f * rj + j]
+                let b = (f * nj + j) * 3
+                world.data[b] = v.x
+                world.data[b + 1] = v.y
+                world.data[b + 2] = v.z
+            }
+        }
+        return perf_cam_project(cam, world)?
+    }
+    let pr = mat_zeros(n * nj, 2)
+    for f in 0..n {
+        for j in 0..nj {
+            let v = p[f * rj + j]
+            let b = (f * nj + j) * 2
+            pr.data[b] = v.x * scale + origin[0]
+            pr.data[b + 1] = -((v.y + shift) * scale + origin[1])
+        }
+    }
+    pr
+}
+
+/// Re-estimates one median screen translation after grounding moved the rig under a weak camera.
+priv fn perf_direct_recenter_rapid(
+    mut projected: Mat,
+    origin: [f64; 2],
+    uv: Mat,
+    vis: Mat,
+) -> [f64; 2] {
+    let n = vis.rows
+    let nj = PERF_DIRECT_JOINTS
+    let dx: Vec<f64> = []
+    let dy: Vec<f64> = []
+    for f in 0..n {
+        for k in 0..PERF_DIRECT_LANDMARKS.len() {
+            let (j, _) = PERF_DIRECT_LANDMARKS[k]
+            let idx = f * nj + j
+            if vis.data[idx] > PERF_MECH_CONFIDENCE_GOOD {
+                dx.push(uv.data[idx * 2] - projected.data[idx * 2])
+                dy.push(uv.data[idx * 2 + 1] - projected.data[idx * 2 + 1])
+            }
+        }
+    }
+    if dx.len() == 0 { return origin }
+    let tx = perf_median(dx.view_of())
+    let ty = perf_median(dy.view_of())
+    for i in 0u64..(n * nj) {
+        projected.data[i * 2] += tx
+        projected.data[i * 2 + 1] += ty
+    }
+    [origin[0] + tx, origin[1] - ty]
+}
+
+/// Computes visible 2D reprojection residuals and checks every rig rotation determinant.
+priv fn perf_direct_check_residuals(
+    projected: Mat,
+    uv: Mat,
+    source_pixels: Mat,
+    vis: Mat,
+    g: [PerfMat3],
+    has_actor: bool,
+) -> (Vec<f64>, Vec<f64>) fails { PerfError } {
+    let n = vis.rows
+    let nj = PERF_DIRECT_JOINTS
+    let err: Vec<f64> = []
+    let before_err: Vec<f64> = []
+    for f in 0..n {
+        for k in 0..PERF_DIRECT_LANDMARKS.len() {
+            let (j, _) = PERF_DIRECT_LANDMARKS[k]
+            let idx = f * nj + j
+            if !(vis.data[idx] >= PERF_MECH_CONFIDENCE_GOOD) { continue }
+            let b = idx * 2
+            err.push(std.f64.hypot(projected.data[b] - uv.data[b], projected.data[b + 1] - uv.data[b + 1]))
+            if has_actor {
+                before_err.push(std.f64.hypot(
+                    source_pixels.data[b] - uv.data[b],
+                    source_pixels.data[b + 1] - uv.data[b + 1],
+                ))
+            }
+        }
+    }
+    if err.len() == 0 {
+        fail PerfError { detail: "degenerate body axes or insufficient limb observations" }
+    }
+    for i in 0..g.len() {
+        let d = pm3_det(g[i])
+        if !std.f64.is_finite(d) || (d - 1.0).abs() > PERF_DIRECT_DET_TOL {
+            fail PerfError { detail: "degenerate body axes or insufficient limb observations" }
+        }
+    }
+    (err, before_err)
+}
+
+/// Concatenates caller-supplied identity edits with any swaps applied by rapid recovery.
+priv fn perf_direct_collect_swaps(
+    edits: Option<Vec<PerfIdEdit>>,
+    recovery: Option<PerfDirectRapidReport>,
+) -> Vec<PerfIdEdit> {
+    let out: Vec<PerfIdEdit> = if edits is .Some(sw) {
+        perf_direct_clone_edits(sw.view_of())
+    } else {
+        []
+    }
+    if recovery is .Some(rec) {
+        for i in 0..rec.swaps.len() {
+            out.push(PerfIdEdit {
+                group: rec.swaps[i].group.clone(),
+                start: rec.swaps[i].start,
+                stop: rec.swaps[i].stop,
+            })
+        }
+    }
+    out
+}
+
+/// Solves optional fingers, applies support-patch hand bracing, and runs forearm pronation.
+priv fn perf_direct_finish_hands(
+    take: PerfDirectTake,
+    p: [PerfVec3],
+    mut g: Vec<PerfMat3>,
+    regions: PerfSupMasks,
+    applied_swaps: [PerfIdEdit],
+    recovery: Option<PerfDirectRapidReport>,
+    background: Option<PerfBg>,
+    spec: PerfDirectHandsSpec,
+) -> (Option<PerfPronReport>, Option<PerfDirectHandsReport>) fails { PerfError, LinalgError } {
+    let rj = PERF_RIG_JOINTS
+    let n = p.len() / rj
+    let has_bends = false
+    let bends: Vec<PerfVec3> = []
+    let hand_valid: Vec<bool> = []
+    if take.hands is .Some(raw_rows) {
+        let (bv, hv) = perf_direct_solve_hands(
+            raw_rows.view_of(), mut g, spec.fps, applied_swaps, recovery, spec.camera, background,
+        )?
+        bends = move bv
+        hand_valid = move hv
+        has_bends = true
+    }
+    if perf_ground_has_patches(regions) {
+        perf_sup_brace(p, mut g, regions, mut bends, has_bends)?
+    }
+    let pron_opt: Option<PerfPronReport> = if spec.refine && has_bends {
+        let p_copy: Vec<PerfVec3> = Vec.with_capacity(p.len())
+        for i in 0..p.len() { p_copy.push(p[i]) }
+        let pp = PerfPronPositions { frames: n, joints: rj, data: move p_copy }
+        let pg = PerfPronRotations { frames: n, joints: rj, data: g.clone() }
+        let pm = PerfPronMasks { frames: n, data: hand_valid.clone() }
+        let pr = perf_pron_apply(pp, mut pg, .Some(move pm), spec.fps)?
+        g = pg.data.clone()
+        .Some(move pr)
+    } else {
+        .None
+    }
+    let hands_opt: Option<PerfDirectHandsReport> = if has_bends {
+        let rv: Vec<PerfVec3> = Vec.with_capacity(bends.len())
+        for i in 0..bends.len() { rv.push(perf_direct_round_vec3(bends[i], PERF_DIRECT_ROUND_METRIC)) }
+        let jnames: Vec<str> = Vec.with_capacity(PERF_FINGER_NAMES.len())
+        for i in 0..PERF_FINGER_NAMES.len() { jnames.push(PERF_FINGER_NAMES[i].clone()) }
+        .Some(PerfDirectHandsReport { visible: move hand_valid, rotvec: move rv, joints: move jnames })
+    } else {
+        .None
+    }
+    (pron_opt, hands_opt)
+}
+
+/// Builds the serialized `PerfDirectActorReport` from a completed actor-proportion fit.
+priv fn perf_direct_build_actor_report(
+    move fit: PerfDirectActorFit,
+    before_err: [f64],
+) -> PerfDirectActorReport {
+    let bnames: Vec<(str, str)> = Vec.with_capacity(PERF_DIRECT_N_BONES)
+    for k in 0..PERF_DIRECT_N_BONES {
+        let (i, j) = PERF_DIRECT_BONES[k]
+        bnames.push((PERF_RIG_NAMES[i].clone(), PERF_RIG_NAMES[j].clone()))
+    }
+    PerfDirectActorReport {
+        projected_px: move fit.proj_px,
+        source_joints_m: move fit.source_m,
+        length_ratios: move fit.ratios,
+        bones: move bnames,
+        detector_residual_px: PerfDirectResidual {
+            median: perf_median(before_err),
+            p90: perf_percentile(before_err, PERF_DIRECT_RESIDUAL_P90),
+        },
+    }
+}

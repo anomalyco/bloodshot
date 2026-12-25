@@ -1,0 +1,593 @@
+/// The shared Metal post path: one evaluated frame captured as tight BGRA8 through every pass it
+/// asks for (shader stamps, pre-comp layers, MacroLens, film grade), in pipeline order. Video,
+/// stills, beats, strips, crops and the live preview all read frames through `capture_scene_bgra`,
+/// so they show one film.
+namespace bloodshot
+
+/// The one picture a pass draws, if that is all it draws: a movie's `[handle, frame, orientation]`
+/// or a child composition's `[0, 0, slot]`. Zeros for anything else. A resident slot can show a
+/// different picture on every draw, so this names the sample the external-texture binder used.
+@budget(max_heap_allocs: 0)
+priv fn movie_picture(stage: Stage, fb: ui.engine.FrameBuffers) -> [u64; 3] needs { Host } {
+    if fb.images.len() != 1 || fb.quads.len() > 8 || fb.tris.len() != 0 || fb.runs.len() != 0
+        || fb.icons.len() != 0 || fb.strokes.len() != 0 || fb.glyphs.len() != 0 || fb.clips.len() != 0 { return [0; 3] }
+    let raw = fb.images[0].image
+    if raw <= ui.IMAGE_EXTERNAL || (raw - ui.IMAGE_EXTERNAL).to_u64() > stage.videos.len() { return [0; 3] }
+    let sample = stage.videos[(raw - ui.IMAGE_EXTERNAL).to_u64() - 1]
+    if sample.plate.comp != 0u32 || sample.plate.exr != 0u32 {
+        let slot = if sample.plate.exr != 0u32 {
+            (1u64 << 32) | (raw - ui.IMAGE_EXTERNAL).to_u64()
+        } else {
+            sample.plate.comp.to_u64()
+        }
+        return [0, 0, slot]
+    }
+    let handle = sample.plate.handle
+    let ordinal = Host.video_ordinal(handle, sample.t_ns)
+    [handle, ordinal, sample.plate.orientation.to_u64()]
+}
+
+priv fn CaptureShell.flush_pass(mut sh: CaptureShell, bytes: [u8]) needs { ui.WindowHost, Host } {
+    if sh.target_4x == 0 {
+        let _ = sh.window.flush_offscreen(bytes, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+        return
+    }
+    Host.canvas_4x_flush(
+        sh.target_4x,
+        sh.window.core.fb.quads.view_of(),
+        sh.window.core.fb.tris.view_of(),
+        sh.window.core.fb.icons.view_of(),
+        sh.window.core.fb.runs.view_of(),
+        bytes,
+        sh.window.core.fb.strokes.view_of(),
+        sh.window.core.fb.images.view_of(),
+        sh.window.core.fb.clips.view_of(),
+    )
+}
+
+// Only armed canvas passes can be batched. Flat PNGs need the window's own render target.
+priv fn CaptureShell.flush_canvas(mut sh: CaptureShell, bytes: [u8], picture: [u64]) needs { ui.WindowHost, Host } {
+    if sh.target_4x == 0 {
+        let other = sh.window.core.fb.icons.len() + sh.window.core.fb.runs.len() + sh.window.core.fb.glyphs.len()
+            + sh.window.core.fb.strokes.len() + sh.window.core.fb.clips.len()
+        let batched = Host.canvas_try_batch(
+            sh.window.core.fb.quads.view_of(), sh.window.core.fb.tris.view_of(),
+            sh.window.core.fb.images.view_of(), other, picture,
+        )
+        if batched != 0 { return }
+    }
+    sh.flush_pass(bytes)
+    if sh.target_4x == 0 { Host.canvas_ui_done() }
+}
+
+/// `Host.canvas_arm_base` tails: MacroLens, and the film grade on the finished frame.
+pub const CANVAS_TAIL_LENS: u32 = 1u32
+pub const CANVAS_TAIL_GRADE: u32 = 2u32
+/// `Host.canvas_begin` flags of one shutter sub-frame: the first, the last (resolve), and
+/// the motion-masked dither on resolve.
+pub const CANVAS_BLUR_FIRST: u32 = 1u32
+pub const CANVAS_BLUR_LAST: u32 = 2u32
+pub const CANVAS_BLUR_DITHER: u32 = 4u32
+/// Any frame, blurred or not: composite in floats (`CanvasSpec.deep`).
+pub const CANVAS_DEEP: u32 = 8u32
+/// What `Host.canvas_arm_layer` returns: failed, armed (flush it), or nothing to show.
+pub const CANVAS_ARM_FAILED: u64 = 0
+pub const CANVAS_ARM_FLUSH: u64 = 1
+
+@inline @budget(max_heap_allocs: 0)
+priv fn u32_flag(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
+
+/// Begins a frame on the GPU canvas: it goes into `av_handle`'s next pixel buffer, or stays on
+/// the canvas for `canvas_read_bgra` when `av_handle` is 0. `blur` makes it one shutter sub-frame
+/// of weight `weight`, `blur_flags` its `CANVAS_BLUR_*` place in the sum.
+/// `deep` picks the float canvas (`CanvasSpec.deep`).
+priv fn canvas_begin(av_handle: u64, blur: bool, weight: f32, blur_flags: u32, deep: bool = false) needs { Host } fails { Error } {
+    let flags = blur_flags | (if deep { CANVAS_DEEP } else { 0u32 })
+    if Host.canvas_begin(av_handle, u32_flag(blur), weight, flags) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas output staging failed"))
+    }
+}
+
+/// Output canvas and timestamp for one evaluated GPU-canvas capture.
+@derive(Copy)
+priv struct CanvasCaptureSpec {
+    priv spec: CanvasSpec
+    priv t_ns: u64
+}
+
+/// Renders the evaluated frame (`stage`, `slab`, `fb` at `req.t_ns`) on the GPU-resident Metal
+/// canvas (`src/mac/canvas_mac.m`) begun by `canvas_begin`: the base flush with its
+/// `ShaderStamp`s, each visible pre-comp layer's flush laid on through `LayerComp`, the
+/// `MacroLens` HUD flush, then the tails (`MacroLens`, the shutter, `CinemaGrade`, the encoder's
+/// pixel buffer) on the last flush's command buffer. `fb` is left holding the last pass.
+///
+/// `stage` must be the frame `eval_scene_frame_into` just evaluated: that call projected its
+/// shader stamps and layer transforms through the camera (`CameraPose.apply_shaders` /
+/// `apply_layers`) once, and the per-pass re-encodes here read `stage.layers[k].xform` and
+/// `stage.shaders` as they stand, so the layer arm and its `LayerComp` ride the same camera the
+/// base pass was encoded under without projecting a second time.
+priv fn capture_scene_gpu_canvas<Rig: Painter>(
+    scene: Scene<Rig>,
+    req: CanvasCaptureSpec,
+    mut sh: CaptureShell,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+    mut lx: PostScratch,
+) needs { ui.WindowHost, Host } fails { Error } {
+    let spec = req.spec
+    let t_ns = req.t_ns
+    let w = spec.width_px.to_u64().to_u32()
+    let h = spec.height_px.to_u64().to_u32()
+    let hf = h.to_f32()
+    let scale = spec.scale.factor().to_f32()
+    let lens_on = stage.lens.is_active()
+    check_puppets(stage.puppets)?
+    bind_video_samples(mut sh.window, sh.target_4x, stage.videos.view_of())?
+
+    let n_layers = stage.layers.len()
+    let last_vis: u64 = n_layers
+    let first_paint: u64 = n_layers
+    for li in 0..n_layers {
+        if !stage.layers[li].visible() { continue }
+        if first_paint == n_layers && stage.layers[li].xform.matte_route >= 0 { first_paint = li }
+        last_vis = li
+    }
+
+    let base_pass = if n_layers == 0 {
+        bloodshot.gpu.LayerPass.All
+    } else {
+        eval_scene_pass_into(scene, t_ns, bloodshot.gpu.LayerPass.Base, mut stage, mut slab, mut scratch, mut fb)
+        bloodshot.gpu.LayerPass.Base
+    }
+    let _ = project_mesh_count(stage, fb, base_pass, false)?
+    let sh_count = pack_shader_pass(
+        stage.shaders, base_pass, stage.layers, scene.fields.programs, scene.shaders.programs, mut lx.shader_params,
+    )?
+    let has_hud = if lens_on {
+        split_lens_layers(fb, mut sh.window.core.fb, mut lx.hud_fb)
+    } else {
+        copy_fb_into(fb, mut sh.window.core.fb)
+        false
+    }
+    let tails = (if lens_on { CANVAS_TAIL_LENS } else { 0u32 }) | (if stage.cinema.enabled() { CANVAS_TAIL_GRADE } else { 0u32 })
+    let base_final = last_vis == n_layers && !has_hud
+    capture_plate(scene,spec,t_ns,stage.scene3d,stage.exr_plate,mut lx.history)?
+    if stage.cards.params.len() > 4 {
+        if std.os.target_os() != 1u8 { fail err(ErrorKind.Host, "projected lens cards require Metal") }
+        for i in 0..scene.card_sources.len() {
+            if Host.canvas_card_source((i + 1).to_u32(), scene.card_sources[i]) == 0 {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "invalid card source"))
+            }
+        }
+        if Host.canvas_cards(stage.cards.params) == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "lens card setup failed"))
+        }
+    }
+    if Host.canvas_arm_base(
+        sh.host_handle(), w, h, scale, lx.shader_params, sh_count, tails, u32_flag(base_final),
+        stage.lens.gpu_params(hf, has_hud), stage.cinema.gpu_params(hf), stage.cinema.grain_seed,
+    ) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas base arm failed"))
+    }
+    // Hidden matte producers can precede the first picture. Compare the base
+    // and first paint before submitting either; still draw every matte below.
+    let prepared = scale == 1.0 && !lens_on && spec.shutter_samples > 1u8 && spec.shutter_deg > 0u16
+        && w.to_u64() * h.to_u64() <= 3840 * 2160
+        && stage.exr_plate.handle == 0 && stage.scene3d.params.len() == 0 && stage.cards.params.len() <= 4
+        && first_paint < last_vis && last_vis < n_layers
+        && (stage.shutter_background || (stage.videos.len() != 0
+            && stage.layers[first_paint].image_hi == stage.layers[first_paint].image_lo + 1))
+        && stage.layers[first_paint].xform.is_identity()
+        && stage.layers[first_paint].isolation == 0u32 && stage.layers[first_paint].adjustment.is_none()
+        && stage.shaders.len() == 0 && puppet_layer(stage.puppets, first_paint).is_none()
+        && !(stage.particle_queue.active() && (stage.particle_queue.has_layer(0) || stage.particle_queue.has_layer(first_paint + 1)))
+        && fb.tris.len() == 0 && background_geometry(fb)
+    let reused = false
+    if prepared {
+        eval_scene_pass_into(scene, t_ns, bloodshot.gpu.LayerPass.Layer { index: first_paint }, mut stage, mut slab, mut scratch, mut fb)
+        let picture = movie_picture(stage, fb)
+        if picture[1] != 0 || (stage.shutter_background && background_geometry(fb)) {
+            reused = Host.canvas_background(sh.window.core.fb.quads.view_of(), fb.quads.view_of(),
+                fb.tris.view_of(), stage.layers[first_paint].xform.gpu_params(scale, hf), fb.images.view_of(), picture,
+                stage.layers[first_paint].effects.packed()) != 0
+        }
+    }
+    let no_picture: [u64; 3] = [0; 3]
+    if !reused {
+        if stage.particle_queue.active() { stage.particle_queue.arm(0)? }
+        sh.flush_canvas(slab.v.decl.bytes.view_of(), no_picture)
+    }
+
+    for li in 0..n_layers {
+        if reused && li == first_paint { continue }
+        let xform = stage.layers[li].xform
+        if !stage.layers[li].visible() { continue }
+        let is_final = !has_hud && li == last_vis
+        if stage.layers[li].adjustment is .Some(bg) {
+            // The accumulated frame can still be in an unsubmitted shutter batch.
+            let armed = Host.canvas_arm_adjustment(
+                xform.opacity, xform.matte_route, [bg.r, bg.g, bg.b, bg.a],
+                stage.layers[li].effects.packed(), u32_flag(is_final),
+            )
+            if armed == 0 {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas adjustment arm failed"))
+            }
+            sh.window.core.fb.clear()
+            sh.flush_canvas(slab.v.decl.bytes.view_of(), no_picture)
+            continue
+        }
+        let pass = bloodshot.gpu.LayerPass.Layer { index: li }
+        if !prepared || li != 0 || first_paint != 0 {
+            // Earlier matte draws have replaced the pre-encoded first paint.
+            eval_scene_pass_into(scene, t_ns, pass, mut stage, mut slab, mut scratch, mut fb)
+        }
+        let (has_fb, fb_box) = fb_ink_bounds_pt(fb, scale)
+        // Particles can be the only ink; a warp can move it outside its original bounds.
+        let puppet = puppet_layer(stage.puppets, li)
+        let particles = stage.particle_queue.active() && stage.particle_queue.has_layer(li + 1)
+        let l_sh_count = pack_shader_pass(
+            stage.shaders, pass, stage.layers, scene.fields.programs, scene.shaders.programs, mut lx.shader_params,
+        )?
+        if particles || (puppet is .Some(_) && (has_fb || l_sh_count > 0)) {
+            has_fb = true
+            fb_box = [0.0, 0.0, spec.logical_w(), spec.logical_h()]
+        }
+        let mesh_count = project_mesh_count(stage, fb, pass, particles || puppet.is_some() || l_sh_count != 0)?
+        let tris = fb.tris.view_of()
+        let arm = Host.canvas_arm_layer(
+            u32_flag(has_fb), fb_box, lx.shader_params, l_sh_count, xform.gpu_params(scale, hf),
+            stage.layers[li].effects.packed(), tris[0..mesh_count],
+            stage.layers[li].isolation, stage.layers[li].outer.gpu_params(scale, hf), u32_flag(is_final),
+        )
+        if arm == CANVAS_ARM_FAILED {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas layer arm failed"))
+        }
+        if arm != CANVAS_ARM_FLUSH { continue }
+        let picture: [u64; 3] = [0; 3]
+        let can_reuse_pic = (spec.shutter_samples > 1u8 || spec.deep) && scale == 1.0
+            && !particles && puppet.is_none() && l_sh_count == 0 && mesh_count == 0
+        if can_reuse_pic {
+            picture = movie_picture(stage, fb)
+            if stage.layers[li].effects.count != 0 && picture[1] != 0 {
+                let filtered = Host.canvas_filtered(
+                    picture[0], picture[1], picture[2].to_u32(), fb.images.view_of(), fb.quads.view_of(),
+                )
+                if filtered != 0 { continue }
+            }
+        }
+        if particles { stage.particle_queue.arm(li + 1)? }
+        if puppet is .Some(job) { arm_puppet(stage.puppets, job)? }
+        // The empty UI flush clears the target and supplies its command buffer.
+        if mesh_count != 0 { sh.window.core.fb.clear() } else { copy_fb_into(fb, mut sh.window.core.fb) }
+        sh.flush_canvas(slab.v.decl.bytes.view_of(), picture)
+        if mesh_count != 0 && Host.canvas_mesh_complete() == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "oversized project triangle draw failed"))
+        }
+    }
+
+    if has_hud {
+        copy_fb_into(lx.hud_fb, mut sh.window.core.fb)
+        if Host.canvas_arm_hud() == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas HUD arm failed"))
+        }
+        sh.flush_canvas(slab.v.decl.bytes.view_of(), no_picture)
+    }
+
+    if Host.canvas_finish() == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas post-pass failed"))
+    }
+}
+
+/// Reads the frame the GPU canvas just finished into the tight BGRA8 `dst` (`spec` size).
+priv fn canvas_read_into(spec: CanvasSpec, mut dst: [u8]) needs { Host } fails { Error } {
+    if Host.canvas_read_bgra(mut dst, spec.width_px.to_u64().to_u32(), spec.height_px.to_u64().to_u32()) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas BGRA8 readback failed"))
+    }
+}
+
+/// Captures the frame `eval_scene_frame_into` just evaluated as tight BGRA8 into `dst`, finished:
+/// every Metal post-pass (`ShaderStamp`, `LayerComp`, `MacroLens`) plus the frame's film grade
+/// (`Stage.set_cinema_grade`) on the GPU canvas. Stills, crops, strips, beats and the preview
+/// all come through here. `fb` is left holding the last pass.
+priv fn capture_scene_bgra<Rig: Painter>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    mut sh: CaptureShell,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+    mut lx: PostScratch,
+    mut dst: [u8],
+) needs { ui.WindowHost, Host } fails { Error } {
+    canvas_begin(0u64, false, 0.0, 0u32, spec.deep)?
+    if stage.particle_queue.active() { stage.particle_queue.prepare()? }
+    capture_scene_gpu_canvas(scene, CanvasCaptureSpec { spec, t_ns }, mut sh, mut stage, mut slab, mut scratch, mut fb, mut lx)?
+    canvas_read_into(spec, mut dst)?
+}
+
+/// Writes the frame `eval_scene_frame_into` just evaluated (`stage`, `slab`, `fb` at `t_ns`) to a
+/// PNG at `out_path`: through every Metal post-pass when it asks for one, straight off the render
+/// target when it asks for none. `bgra` is the readback buffer, grown on first use.
+priv fn export_scene_png<Rig: Painter>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    out_path: str,
+    mut sh: CaptureShell,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+    mut lx: PostScratch,
+    mut bgra: buf<u8>,
+) needs { ui.WindowHost, Host } fails { Error } {
+    if stage.needs_gpu_post() {
+        let total_bytes = spec.frame_bytes()
+        if std.buf.len<u8>(bgra) < total_bytes { bgra = std.buf.filled<u8>(total_bytes, 0u8) }
+        let out_sl: [u8] = std.buf.slice_mut<u8>(mut bgra, 0, total_bytes)
+        capture_scene_bgra(scene, spec, t_ns, mut sh, mut stage, mut slab, mut scratch, mut fb, mut lx, mut out_sl)?
+        write_bgra_png(spec, std.buf.slice<u8>(bgra, 0, total_bytes), out_path)?
+        return
+    }
+    let _ = project_mesh_count(stage, fb, bloodshot.gpu.LayerPass.All, false)?
+    bind_video_samples(mut sh.window, sh.target_4x, stage.videos.view_of())?
+    copy_fb_into(fb, mut sh.window.core.fb)
+    sh.flush_pass(slab.v.decl.bytes.view_of())
+    let saved = if sh.target_4x != 0 { Host.canvas_4x_png(sh.target_4x, out_path) != 0 } else { sh.window.screenshot(out_path) }
+    if !saved {
+        fail err(ErrorKind.Host, "failed to write PNG to '$out_path'")
+    }
+}
+
+// ── The live preview's post path ───────────────────────────────────────────────────────────────
+
+/// The finished post-pass picture the preview window shows: its readback, its straight-alpha
+/// RGBA8 copy, the window image it is uploaded into, and the frame that image holds.
+pub struct PreviewPost {
+    pub bgra: buf<u8>
+    pub rgba: Vec<u8>
+    pub lut: buf<u8>
+    pub image: ui.ImageId
+    pub frame: u64
+    pub fresh: bool
+}
+
+pub fn PreviewPost.new() -> PreviewPost {
+    PreviewPost {
+        bgra: std.buf.filled<u8>(1, 0u8)
+        rgba: []
+        lut: std.buf.filled<u8>(0, 0u8)
+        image: ui.ImageId.none()
+        frame: 0
+        fresh: false
+    }
+}
+
+/// Swaps premultiplied BGRA8 `bgra` into straight-alpha RGBA8 `rgba` using a lazy 256x256
+/// unpremultiplication LUT when `lut` is non-empty (allocated on the first translucent pixel).
+priv fn bgra_to_rgba_cached(bgra: [u8], mut rgba: Vec<u8>, mut lut: buf<u8>) {
+    let n = if bgra.len < rgba.len() { bgra.len } else { rgba.len() }
+    let o: u64 = 0
+    while o + 3 < n {
+        let a = bgra[o + 3]
+        if a == 255u8 {
+            rgba[o] = bgra[o + 2]
+            rgba[o + 1] = bgra[o + 1]
+            rgba[o + 2] = bgra[o]
+            rgba[o + 3] = 255u8
+        } else if a == 0u8 {
+            rgba[o] = 0u8
+            rgba[o + 1] = 0u8
+            rgba[o + 2] = 0u8
+            rgba[o + 3] = 0u8
+        } else {
+            if std.buf.len<u8>(lut) < 65536 { lut = std.buf.filled<u8>(65536, 0u8) }
+            let tbl = std.buf.slice_mut<u8>(mut lut, 0, 65536)
+            while o + 3 < n {
+                let aa = bgra[o + 3]
+                if aa == 255u8 {
+                    rgba[o] = bgra[o + 2]
+                    rgba[o + 1] = bgra[o + 1]
+                    rgba[o + 2] = bgra[o]
+                    rgba[o + 3] = 255u8
+                } else if aa == 0u8 {
+                    rgba[o] = 0u8
+                    rgba[o + 1] = 0u8
+                    rgba[o + 2] = 0u8
+                    rgba[o + 3] = 0u8
+                } else {
+                    rgba[o] = png_channel(bgra[o + 2], aa, mut tbl)
+                    rgba[o + 1] = png_channel(bgra[o + 1], aa, mut tbl)
+                    rgba[o + 2] = png_channel(bgra[o], aa, mut tbl)
+                    rgba[o + 3] = aa
+                }
+                o += 4
+            }
+            return
+        }
+        o += 4
+    }
+}
+
+/// Swaps premultiplied BGRA8 `bgra` into straight-alpha RGBA8 `rgba` of the same length.
+@budget(max_heap_allocs: 0)
+priv fn bgra_to_rgba_into(bgra: [u8], mut rgba: Vec<u8>) {
+    let n = if bgra.len < rgba.len() { bgra.len } else { rgba.len() }
+    let o: u64 = 0
+    while o + 3 < n {
+        let a = bgra[o + 3]
+        if a == 255u8 {
+            rgba[o] = bgra[o + 2]
+            rgba[o + 1] = bgra[o + 1]
+            rgba[o + 2] = bgra[o]
+            rgba[o + 3] = 255u8
+        } else if a == 0u8 {
+            rgba[o] = 0u8
+            rgba[o + 1] = 0u8
+            rgba[o + 2] = 0u8
+            rgba[o + 3] = 0u8
+        } else {
+            rgba[o] = unpremul_u8(bgra[o + 2], a)
+            rgba[o + 1] = unpremul_u8(bgra[o + 1], a)
+            rgba[o + 2] = unpremul_u8(bgra[o], a)
+            rgba[o + 3] = a
+        }
+        o += 4
+    }
+}
+
+/// Shows the preview window the frame the renderer would write. The frame `eval_scene_frame_into`
+/// just evaluated is captured on the headless `twin` through `capture_scene_bgra`, the same call
+/// video and stills use, uploaded into `win` as one image, and `fb` is left holding only that
+/// image, ready for the scrubber HUD to be drawn over it. A paused frame is captured once.
+priv fn preview_post_frame<Rig: Painter>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    frame: u64,
+    t_ns: u64,
+    mut twin: CaptureShell,
+    mut win: ui.Window,
+    mut stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+    mut fb: ui.engine.FrameBuffers,
+    mut lx: PostScratch,
+    mut post: PreviewPost,
+) needs { ui.WindowHost, Host } fails { Error } {
+    if !(post.fresh && post.frame == frame) {
+        let total_bytes = spec.frame_bytes()
+        if std.buf.len<u8>(post.bgra) < total_bytes {
+            post.bgra = std.buf.filled<u8>(total_bytes, 0u8)
+            post.rgba = Vec.filled(total_bytes, 255u8)
+        }
+        post.fresh = false
+        let out_sl: [u8] = std.buf.slice_mut<u8>(mut post.bgra, 0, total_bytes)
+        capture_scene_bgra(scene, spec, t_ns, mut twin, mut stage, mut slab, mut scratch, mut fb, mut lx, mut out_sl)?
+        bgra_to_rgba_cached(std.buf.slice<u8>(post.bgra, 0, total_bytes), mut post.rgba, mut post.lut)
+        post.image = win.replace_image(post.image, post.rgba.view_of(), spec.width_px.to_u64(), spec.height_px.to_u64())
+        if post.image.is_none() {
+            fail err(ErrorKind.Host, "failed to upload the post-pass frame to the preview window")
+        }
+        post.frame = frame
+        post.fresh = true
+    }
+    fb.clear()
+    fb.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, spec.logical_w(), spec.logical_h()), ui.Rect.zero(), post.image, 0u32, 1.0))
+}
+
+@derive(Copy)
+priv struct FxLayerRig { radius: f32 }
+
+impl Painter for FxLayerRig {
+    fn draw(rig: FxLayerRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let _ = sample
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let black = ui.Color.from_rgb(0u32, 1.0)
+            let red = ui.Color.from_rgb(0xff0000u32, 1.0)
+            let _ = draw_panel(mut v, "base", ui.Rect.new(0.0, 0.0, 160.0, 96.0), 0.0, black, black, 0.0, 0.0)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(32.0, 48.0).scaled(2.0).moved(64.0, 0.0).faded(0.5))
+            stage.layer_effect(bloodshot.gpu.LayerEffect.invert())
+            let _ = draw_panel(mut v, "card", ui.Rect.new(20.0, 36.0, 24.0, 24.0), 0.0, red, red, 0.0, 0.0)
+            stage.layer_effect(bloodshot.gpu.LayerEffect.gaussian_blur(rig.radius, .Transparent))
+            stage.layer_end(v)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+            let _ = draw_panel(mut v, "plain", ui.Rect.new(8.0, 8.0, 12.0, 12.0), 0.0, red, red, 0.0, 0.0)
+            stage.layer_end(v)
+        }
+    }
+}
+
+test "bloodshot: Metal canvas applies layer effects before scaling and opacity without leaking to the next layer" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(160u32), height_px: EvenPx(96u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        let scene = Scene<FxLayerRig> {
+            title: "Layer effects", spec, duration_ns: ms(100), rig: FxLayerRig { radius: 4.0 }
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+            audio: []
+        }
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        h.frame(scene, 0)
+        let lx = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+        // The red card is now half-strength cyan over black, with no ink left at its old centre.
+        let centre: u64 = (48 * 160 + 96) * 4
+        assert out[centre] >= 187u8 && out[centre] <= 189u8
+        // The UI quads dither by +/-0.5/255 in linear light (up to 7 sRGB codes at black).
+        assert out[centre + 1] == out[centre] && out[centre + 2] <= 7u8
+        assert out[(48 * 160 + 32) * 4] <= 7u8
+        // 4.5 output px outside the new left edge: a sigma-2 layer blur scaled to sigma 4.
+        let halo = out[(48 * 160 + 67) * 4]
+        assert halo > 50u8 && halo < 100u8
+        let plain: u64 = (14 * 160 + 14) * 4
+        assert out[plain] <= 7u8 && out[plain + 2] >= 254u8
+    }
+}
+
+priv struct BlendLayerRig { first: bloodshot.gpu.LayerTransform, second: bloodshot.gpu.LayerTransform }
+
+impl Painter for BlendLayerRig {
+    fn draw(rig: BlendLayerRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let _ = sample
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let grey = ui.Color.from_rgb(0x808080u32, 1.0)
+            let rect = ui.Rect.new(0.0, 0.0, 64.0, 48.0)
+            let _ = draw_panel(mut v, "base", rect, 0.0, grey, grey, 0.0, 0.0)
+            stage.layer_begin(v, rig.first)
+            let _ = draw_panel(mut v, "lower", rect, 0.0, grey, grey, 0.0, 0.0)
+            stage.layer_end(v)
+            stage.layer_begin(v, rig.second)
+            let _ = draw_panel(mut v, "upper", rect, 0.0, grey, grey, 0.0, 0.0)
+            stage.layer_end(v)
+        }
+    }
+}
+
+test "bloodshot: Metal canvas and frame hash agree on default, blend-only changes and layer order" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        let sh = open_headless_for(spec, "Blends", [], [])?
+        defer sh.close()
+        let rest = bloodshot.gpu.LayerTransform.identity()
+        let mul = rest.blended(.Multiply)
+        let screen = rest.blended(.Screen)
+        let rigs: [BlendLayerRig; 5] = [
+            BlendLayerRig { first: rest, second: rest },
+            BlendLayerRig { first: rest, second: rest.blended(.Normal) },
+            BlendLayerRig { first: rest, second: mul },
+            BlendLayerRig { first: screen, second: mul },
+            BlendLayerRig { first: mul, second: screen }
+        ]
+        // Each pass encodes to BGRA8. Allow the UI's half-code linear dither.
+        let grey: [f32; 5] = [128.0, 128.0, 61.0, 82.0, 138.0]
+        let hashes: Vec<FrameHash> = []
+        let original = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        for i in 0..5 {
+            let scene = Scene<BlendLayerRig> {
+                title: "Blends", spec, duration_ns: ms(100), rig: rigs[i]
+                tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+                audio: []
+            }
+            let h = EvalHarness.new(scene)
+            h.frame(scene, 0)
+            let lx = PostScratch.new()
+            let base = hash_frame_buffers(spec, h.fb, h.slab.v.decl.bytes.view_of())
+            hashes.push(hash_post_state(base, h.stage.shaders, h.stage.layers, h.stage.lens, h.stage.cinema, mut lx.shader_params))
+            let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+            let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+            capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+            assert (out[(24 * 64 + 32) * 4].to_f32() - grey[i]).abs() <= 2.0
+            if i == 0 { for j in 0..spec.frame_bytes() { std.buf.set(mut original, j, out[j]) } }
+            if i == 1 { for j in 0..spec.frame_bytes() { assert out[j] == std.buf.get<u8>(original, j) } }
+        }
+        assert hashes[0] == hashes[1] && hashes[1] != hashes[2]
+        assert hashes[3] != hashes[4]
+    }
+}

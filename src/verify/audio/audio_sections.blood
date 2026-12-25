@@ -1,0 +1,504 @@
+/// Windowed audio analysis v2: per-section and per-stem BS.1770-4 loudness, 10-band IEC octave
+/// energy, L/R correlation, and click-step QA (`analyze_sections`, `analyze_stems`); and 12-bin
+/// pitch-class chroma and chord-fit checks (`chroma_profile`, `check_chord_fit`).
+/// Cyclic loop-seam and onset-sync checks live in `src/verify/audio_sync.blood`.
+namespace bloodshot
+
+/// Nominal IEC 61260 octave-band center frequencies in Hz (31.5 Hz .. 16 kHz).
+pub const OCTAVE_BAND_HZ: [f64; 10] = [
+    31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+]
+
+priv const SEC_FFT_N: u64 = 8192
+priv const SEC_INIT_SLOPE_SQ: f64 = 0.0025
+
+/// One named time span `[start_s, end_s)` in seconds.
+@derive(Eq, Show)
+pub struct SectionMark {
+    pub name: str
+    pub start_s: f64
+    pub end_s: f64
+}
+
+/// Loudness, stereo, click-step, and 10-octave-band report for one named stereo section.
+pub struct SectionReport {
+    pub name: str
+    pub start_s: f64
+    pub end_s: f64
+    pub frames: u64
+    pub integrated_lufs: f32
+    pub peak_dbfs: f32
+    pub rms_dbfs: f32
+    pub crest_db: f32
+    pub stereo_correlation: f32
+    /// Mean-square energy in dBFS for the 10 octave bands (`OCTAVE_BAND_HZ`).
+    pub octave_db: [f32; 10]
+    pub click_count: u64
+    pub max_step: f32
+}
+
+/// One named interleaved-stereo stem passed to `analyze_stems`.
+pub struct StemInput {
+    pub name: str
+    pub samples: Vec<f32>
+}
+
+/// One stem's report for a single section, plus its level share and masking against the mix sum.
+pub struct StemSectionReport {
+    pub report: SectionReport
+    /// `stem_rms_dbfs - sum_rms_dbfs` (`0.0` when both are silent or the stem is the entire sum).
+    pub stem_share_db: f32
+    /// `other_power / (stem_power + other_power)` in `[0, 1]` where `other = sum - stem`.
+    pub masking_ratio: f32
+}
+
+/// Per-section analysis for one named stem.
+pub struct StemReport {
+    pub name: str
+    pub sections: Vec<StemSectionReport>
+}
+
+/// Fit of a 12-bin chroma profile (`0 = C .. 11 = B`) against an expected pitch-class set.
+@derive(Copy, Eq, Show)
+pub struct ChordFit {
+    pub in_chord_energy: f32
+    pub out_of_chord_energy: f32
+    pub fit_ratio: f32
+    pub strongest_pc: u32
+    /// Strongest pitch class outside `expected_pcs`, or `12` when none has energy.
+    pub worst_rogue_pc: u32
+}
+
+/// Cyclic loop-seam QA report for an interleaved stereo buffer.
+@derive(Copy, Eq, Show)
+pub struct AudioLoopReport {
+    pub wrap_delta_l: f32
+    pub wrap_delta_r: f32
+    pub wrap_slope_delta: f32
+    pub rms_start_db: f32
+    pub rms_end_db: f32
+    pub best_xfade_samples: u64
+    pub ok: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sec_rate(sample_rate: u32) -> u32 {
+    if sample_rate == 0u32 { audio.SR } else { std.num.min<u32>(sample_rate, 768000u32) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sec_span_frames(total: u64, sr: u32, start_s: f64, end_s: f64) -> (u64, u64) {
+    if total == 0 || !std.f64.is_finite(start_s) || !std.f64.is_finite(end_s) { return (0, 0) }
+    let sr_f = sr.to_f64()
+    let lo_f = if start_s <= 0.0 { 0.0 } else { std.f64.floor(start_s * sr_f + 0.5) }
+    let hi_f = if end_s <= 0.0 { 0.0 } else { std.f64.floor(end_s * sr_f + 0.5) }
+    let max_f = total.to_f64()
+    let lo = if lo_f >= max_f { total } else { lo_f.to_u64() }
+    let hi = if hi_f >= max_f { total } else { hi_f.to_u64() }
+    if hi <= lo { (lo, lo) } else { (lo, hi) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sec_click(step: f32, mut slope_sq: f64) -> bool {
+    let slope = step.to_f64()
+    let hit = step > 0.42 && slope * slope > 14.0 * 14.0 * slope_sq
+    slope_sq = slope_sq * 0.985 + slope * slope * 0.015
+    hit
+}
+
+/// Computes the Welch-averaged one-sided stereo mean-square power spectrum `0.5 * (|L|^2 + |R|^2)`
+/// over `samples[start_f*2 .. end_f*2]` using `L + iR` packing into a single complex FFT of size `n`.
+priv fn sec_welch_power(samples: [f32], start_f: u64, end_f: u64, n: u64) -> Vec<f64> {
+    let half = n / 2
+    let avg: Vec<f64> = Vec.filled(half + 1, 0.0)
+    if end_f <= start_f { return avg }
+    let frames = end_f - start_f
+    let width = if frames < n { frames } else { n }
+    let offset = if width < n { 0.5 } else { 0.0 }
+
+    let win: Vec<f32> = Vec.with_capacity(width)
+    let win_power: f64 = 0.0
+    for i in 0..width {
+        let u = (i.to_f64() + offset) / width.to_f64()
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * u)
+        win.push(w.to_f32())
+        win_power += w * w
+    }
+    if !(win_power > 0.0) { return avg }
+
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let hop = half
+    let w_start: u64 = 0
+    let n_win: u64 = 0
+    while w_start + width <= frames {
+        let base = start_f + w_start
+        for i in 0..width {
+            let ix = (base + i) * 2
+            let l = samples[ix]
+            let r = samples[ix + 1]
+            let w = win[i]
+            re[i] = if std.f32.is_finite(l) { l * w } else { 0.0 }
+            im[i] = if std.f32.is_finite(r) { r * w } else { 0.0 }
+        }
+        for i in width..n { re[i] = 0.0; im[i] = 0.0 }
+        audio.fft_radix2_inplace(mut re, mut im, n)
+        for k in 0..half + 1 {
+            let (rv, iv) = (re[k].to_f64(), im[k].to_f64())
+            let e = rv * rv + iv * iv
+            if k > 0 && k < half {
+                let (rj, ij) = (re[n - k].to_f64(), im[n - k].to_f64())
+                e += rj * rj + ij * ij
+            }
+            avg[k] += e
+        }
+        n_win += 1
+        if width < n { break }
+        w_start += hop
+    }
+    if n_win > 0 {
+        let scale = 1.0 / (2.0 * n.to_f64() * win_power * n_win.to_f64())
+        for k in 0..half + 1 { avg[k] *= scale }
+    }
+    avg
+}
+
+/// Maps a one-sided power spectrum onto the 10 exact base-2 octave bands anchored at 1 kHz
+/// (`1000 * 2^(b - 5)` Hz, edges `fc / sqrt(2) .. fc * sqrt(2)`) with fractional bin overlap.
+@budget(max_heap_allocs: 0)
+priv fn sec_octave_bands(power: [f64], bin_hz: f64) -> [f32; 10] {
+    let out: [f32; 10] = [-120.0; 10]
+    if power.len < 2 || !(bin_hz > 0.0) { return out }
+    let half = power.len - 1
+    let inv_sqrt2 = 0.7071067811865476
+    let sqrt2 = 1.4142135623730951
+    let fc: f64 = 31.25
+    for b in 0..10 {
+        let lo_bin = (fc * inv_sqrt2) / bin_hz
+        let hi_bin = (fc * sqrt2) / bin_hz
+        let k0 = std.num.max<u64>(1, std.f64.floor(lo_bin).to_u64())
+        let k1 = std.num.min<u64>(half, std.f64.floor(hi_bin + 1.0).to_u64())
+        let sum: f64 = 0.0
+        if k0 <= k1 {
+            for k in k0..k1 + 1 {
+                let left = k.to_f64() - 0.5
+                let right = if k == half { k.to_f64() } else { k.to_f64() + 0.5 }
+                let ov = std.num.min<f64>(right, hi_bin) - std.num.max<f64>(left, lo_bin)
+                if ov > 0.0 {
+                    let frac = if k == half { ov * 2.0 } else { ov }
+                    sum += power[k] * frac
+                }
+            }
+        }
+        out[b] = linear_to_db(std.f64.sqrt(sum))
+        fc *= 2.0
+    }
+    out
+}
+
+priv fn sec_empty_report(mark: SectionMark, frames: u64, finite: bool) -> SectionReport {
+    let lv: f32 = if finite { -120.0 } else { std.f32.from_bits(0x7FC0_0000) }
+    let zv: f32 = if finite { 0.0 } else { lv }
+    SectionReport {
+        name: mark.name.clone(), start_s: mark.start_s, end_s: mark.end_s, frames,
+        integrated_lufs: lv, peak_dbfs: lv, rms_dbfs: lv, crest_db: zv,
+        stereo_correlation: zv, octave_db: [lv; 10], click_count: 0, max_step: zv,
+    }
+}
+
+priv fn sec_analyze_one(samples: [f32], sr: u32, mark: SectionMark) -> SectionReport {
+    let total = samples.len / 2
+    let (lo, hi) = sec_span_frames(total, sr, mark.start_s, mark.end_s)
+    if hi <= lo { return sec_empty_report(mark, 0, true) }
+    let frames = hi - lo
+
+    let (sum_l, sum_r, sum_sq, peak): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for fi in lo..hi {
+        let (l, r) = (samples[fi * 2].to_f64(), samples[fi * 2 + 1].to_f64())
+        if !std.f64.is_finite(l) || !std.f64.is_finite(r) { return sec_empty_report(mark, frames, false) }
+        sum_l += l; sum_r += r; sum_sq += 0.5 * (l * l + r * r)
+        if l.abs() > peak { peak = l.abs() }
+        if r.abs() > peak { peak = r.abs() }
+    }
+
+    let inv_n = 1.0 / frames.to_f64()
+    let mean_l = sum_l * inv_n
+    let mean_r = sum_r * inv_n
+    let rms_db = linear_to_db(std.f64.sqrt(sum_sq * inv_n))
+    let peak_db = linear_to_db(peak)
+    let crest_db = if rms_db <= -119.0 { 0.0 } else { peak_db - rms_db }
+
+    let (cov, var_l, var_r): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let clicks: u64 = 0
+    let max_step: f32 = 0.0
+    let slope_sq = SEC_INIT_SLOPE_SQ
+    for fi in lo..hi {
+        let (l, r) = (samples[fi * 2].to_f64() - mean_l, samples[fi * 2 + 1].to_f64() - mean_r)
+        cov += l * r; var_l += l * l; var_r += r * r
+        if fi > lo {
+            let sl = (samples[fi * 2] - samples[(fi - 1) * 2]).abs()
+            let sr_d = (samples[fi * 2 + 1] - samples[(fi - 1) * 2 + 1]).abs()
+            let step = if sl > sr_d { sl } else { sr_d }
+            if step > max_step { max_step = step }
+            if sec_click(step, mut slope_sq) { clicks += 1 }
+        }
+    }
+    let denom = std.f64.sqrt(var_l * var_r)
+    let corr = if denom > 1.0e-12 { audio.clamp_f64(cov / denom, -1.0, 1.0).to_f32() } else { 0.0 }
+
+    let lufs = audio.measure_lufs(samples[lo * 2 .. hi * 2], sr)
+    let power = sec_welch_power(samples, lo, hi, SEC_FFT_N)
+    let octave_db = sec_octave_bands(power.view_of(), sr.to_f64() / SEC_FFT_N.to_f64())
+
+    SectionReport {
+        name: mark.name.clone(), start_s: mark.start_s, end_s: mark.end_s, frames,
+        integrated_lufs: lufs.integrated_lufs, peak_dbfs: peak_db, rms_dbfs: rms_db,
+        crest_db, stereo_correlation: corr, octave_db, click_count: clicks, max_step,
+    }
+}
+
+/// Analyzes interleaved stereo `samples_stereo` over each named span in `marks`.
+pub fn analyze_sections(samples_stereo: [f32], sample_rate: u32, marks: [SectionMark]) -> Vec<SectionReport> {
+    let sr = sec_rate(sample_rate)
+    let out: Vec<SectionReport> = Vec.with_capacity(marks.len)
+    for i in 0..marks.len {
+        out.push(sec_analyze_one(samples_stereo, sr, marks[i]))
+    }
+    out
+}
+
+/// Analyzes each named stereo stem across `marks`, computing `stem_share_db` and `masking_ratio`
+/// relative to the summed mix of all provided stems (shorter stems are zero-padded at the tail).
+pub fn analyze_stems(stems: [StemInput], sample_rate: u32, marks: [SectionMark]) -> Vec<StemReport> {
+    let sr = sec_rate(sample_rate)
+    let max_frames: u64 = 0
+    for si in 0..stems.len {
+        let f = stems[si].samples.len() / 2
+        if f > max_frames { max_frames = f }
+    }
+    let mix: Vec<f32> = Vec.filled(max_frames * 2, 0.0)
+    for si in 0..stems.len {
+        let s = stems[si].samples.view_of()
+        let f = s.len / 2
+        for i in 0..f * 2 {
+            let v = s[i]
+            if std.f32.is_finite(v) { mix[i] += v }
+        }
+    }
+
+    let out: Vec<StemReport> = Vec.with_capacity(stems.len)
+    for si in 0..stems.len {
+        let sv = stems[si].samples.view_of()
+        let sf = sv.len / 2
+        let secs: Vec<StemSectionReport> = Vec.with_capacity(marks.len)
+        for mi in 0..marks.len {
+            let rep = sec_analyze_one(sv, sr, marks[mi])
+            let (lo, hi) = sec_span_frames(max_frames, sr, marks[mi].start_s, marks[mi].end_s)
+            let (stem_p, sum_p, other_p): (f64, f64, f64) = (0.0, 0.0, 0.0)
+            for fi in lo..hi {
+                let (ml, mr) = (mix[fi * 2].to_f64(), mix[fi * 2 + 1].to_f64())
+                let sl = if fi < sf && std.f32.is_finite(sv[fi * 2]) { sv[fi * 2].to_f64() } else { 0.0 }
+                let sr_v = if fi < sf && std.f32.is_finite(sv[fi * 2 + 1]) { sv[fi * 2 + 1].to_f64() } else { 0.0 }
+                let (ol, or_v) = (ml - sl, mr - sr_v)
+                stem_p += 0.5 * (sl * sl + sr_v * sr_v)
+                sum_p += 0.5 * (ml * ml + mr * mr)
+                other_p += 0.5 * (ol * ol + or_v * or_v)
+            }
+            let n_f = if hi > lo { (hi - lo).to_f64() } else { 1.0 }
+            let stem_rms = std.f64.sqrt(stem_p / n_f)
+            let sum_rms = std.f64.sqrt(sum_p / n_f)
+            let share_db: f32 = if sum_rms <= 1.0e-6 {
+                0.0
+            } else if stem_rms <= 1.0e-6 {
+                -120.0
+            } else {
+                linear_to_db(stem_rms) - linear_to_db(sum_rms)
+            }
+            let tot = stem_p + other_p
+            let mask: f32 = if tot > 1.0e-18 { (other_p / tot).to_f32() } else { 0.0 }
+            secs.push(StemSectionReport { report: move rep, stem_share_db: share_db, masking_ratio: mask })
+        }
+        out.push(StemReport { name: stems[si].name.clone(), sections: move secs })
+    }
+    out
+}
+
+/// Computes a normalized 12-bin pitch-class energy profile (`0 = C, 1 = C#, ..., 11 = B`,
+/// summing to `1.0`, or all `0.0` for silence) over interleaved stereo `samples` in `[start_s, end_s)`.
+/// Bins in `55..4200 Hz` are folded modulo 12 around `A4 = 440 Hz`.
+pub fn chroma_profile(samples: [f32], sample_rate: u32, start_s: f64, end_s: f64) -> [f32; 12] {
+    let out: [f32; 12] = [0.0; 12]
+    let sr = sec_rate(sample_rate)
+    let (lo, hi) = sec_span_frames(samples.len / 2, sr, start_s, end_s)
+    if hi <= lo { return out }
+
+    let n: u64 = if hi - lo >= 16384 { 16384 } else { SEC_FFT_N }
+    let power = sec_welch_power(samples, lo, hi, n)
+    let bin_hz = sr.to_f64() / n.to_f64()
+    let acc: [f64; 12] = [0.0; 12]
+    let total: f64 = 0.0
+    for k in 1..power.len() {
+        let f = k.to_f64() * bin_hz
+        if f < 55.0 { continue }
+        if f > 4200.0 { break }
+        let p = power[k]
+        if !(p > 0.0) { continue }
+        let midi = 69.0 + 12.0 * std.f64.log2(f / 440.0)
+        let m_i = std.f64.floor(midi + 0.5).to_i64()
+        let pc = (((m_i % 12) + 12) % 12).to_u64()
+        acc[pc] += p
+        total += p
+    }
+    if total > 1.0e-18 {
+        for i in 0..12 { out[i] = (acc[i] / total).to_f32() }
+    }
+    out
+}
+
+/// Scores a 12-bin `chroma` profile against `expected_pcs` (pitch classes `0..11`, reduced mod 12).
+@budget(max_heap_allocs: 0)
+pub fn check_chord_fit(chroma: [f32; 12], expected_pcs: [u32]) -> ChordFit {
+    let in_set: [bool; 12] = [false; 12]
+    for i in 0..expected_pcs.len {
+        in_set[(expected_pcs[i] % 12u32).to_u64()] = true
+    }
+    let in_e: f64 = 0.0
+    let out_e: f64 = 0.0
+    let strongest_pc: u32 = 0u32
+    let strongest_v: f64 = -1.0
+    let rogue_pc: u32 = 12u32
+    let rogue_v: f64 = 0.0
+    for i in 0..12 {
+        let raw = chroma[i]
+        let v = if std.f32.is_finite(raw) && raw > 0.0 { raw.to_f64() } else { 0.0 }
+        if v > strongest_v { strongest_v = v; strongest_pc = i.to_u32() }
+        if in_set[i] {
+            in_e += v
+        } else {
+            out_e += v
+            if v > rogue_v { rogue_v = v; rogue_pc = i.to_u32() }
+        }
+    }
+    let tot = in_e + out_e
+    let fit = if tot > 1.0e-18 { (in_e / tot).to_f32() } else { 0.0 }
+    ChordFit {
+        in_chord_energy: in_e.to_f32(), out_of_chord_energy: out_e.to_f32(),
+        fit_ratio: fit, strongest_pc, worst_rogue_pc: rogue_pc,
+    }
+}
+
+priv fn sec_num(v: f32, decimals: u32) -> str {
+    if std.f32.is_finite(v) { bloodshot.measure.fmt_f(v.to_f64(), decimals) } else { "null" }
+}
+
+priv fn sec_num64(v: f64, decimals: u32) -> str {
+    if std.f64.is_finite(v) { bloodshot.measure.fmt_f(v, decimals) } else { "null" }
+}
+
+/// Formats `r` as a compact single-line RFC 8259 JSON object.
+pub fn SectionReport.to_json(r: SectionReport) -> str {
+    let s: str = "{\"name\":${std.json.encode(r.name)}"
+    s.push(",\"start_s\":${sec_num64(r.start_s, 3u32)}")
+    s.push(",\"end_s\":${sec_num64(r.end_s, 3u32)}")
+    s.push(",\"frames\":${r.frames}")
+    s.push(",\"integrated_lufs\":${sec_num(r.integrated_lufs, 2u32)}")
+    s.push(",\"peak_dbfs\":${sec_num(r.peak_dbfs, 2u32)}")
+    s.push(",\"rms_dbfs\":${sec_num(r.rms_dbfs, 2u32)}")
+    s.push(",\"crest_db\":${sec_num(r.crest_db, 2u32)}")
+    s.push(",\"stereo_correlation\":${sec_num(r.stereo_correlation, 4u32)}")
+    s.push(",\"click_count\":${r.click_count}")
+    s.push(",\"max_step\":${sec_num(r.max_step, 4u32)}")
+    s.push(",\"octave_db\":[")
+    for i in 0..10 {
+        if i > 0 { s.push(",") }
+        s.push(sec_num(r.octave_db[i], 2u32))
+    }
+    s.push("]}")
+    s
+}
+
+/// Formats `r` as a compact single-line RFC 8259 JSON object.
+pub fn StemReport.to_json(r: StemReport) -> str {
+    let s: str = "{\"name\":${std.json.encode(r.name)},\"sections\":["
+    for i in 0..r.sections.len() {
+        if i > 0 { s.push(",") }
+        let ss = r.sections[i]
+        s.push("{\"report\":${ss.report.to_json()}")
+        s.push(",\"stem_share_db\":${sec_num(ss.stem_share_db, 2u32)}")
+        s.push(",\"masking_ratio\":${sec_num(ss.masking_ratio, 4u32)}}")
+    }
+    s.push("]}")
+    s
+}
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "audio.sections: separates quiet 100 Hz and loud 1 kHz sections and measures stems" {
+    let sr = 48000u32
+    let a = synthesize_sine_stereo(sr, 1.0, 100.0, db_to_linear(-26.0))
+    let b = synthesize_sine_stereo(sr, 1.0, 1000.0, db_to_linear(-10.0))
+    let combined: Vec<f32> = Vec.with_capacity(a.samples.len() + b.samples.len())
+    for i in 0..a.samples.len() { combined.push(a.samples[i]) }
+    for i in 0..b.samples.len() { combined.push(b.samples[i]) }
+
+    let marks: [SectionMark; 2] = [
+        SectionMark { name: "low", start_s: 0.0, end_s: 1.0 },
+        SectionMark { name: "high", start_s: 1.0, end_s: 2.0 },
+    ]
+    let reps = analyze_sections(combined.view_of(), sr, marks)
+    assert reps.len() == 2
+
+    // 100 Hz sits in octave band 2 (125 Hz: 88.4..176.8 Hz); 1 kHz sits in band 5 (1000 Hz).
+    assert reps[1].integrated_lufs - reps[0].integrated_lufs > 15.0
+    assert (reps[1].integrated_lufs - (-10.0)).abs() < 0.5
+    assert reps[0].octave_db[2] > reps[0].octave_db[5] + 40.0
+    assert reps[1].octave_db[5] > reps[1].octave_db[2] + 40.0
+    assert (reps[1].octave_db[5] - reps[1].rms_dbfs).abs() < 0.5
+    assert reps[0].stereo_correlation > 0.999 && reps[1].stereo_correlation > 0.999
+    assert reps[0].click_count == 0 && reps[1].click_count == 0
+    assert (reps[1].crest_db - 3.01).abs() < 0.2
+
+    // Two orthogonal-frequency stems: loud 1 kHz dominates quiet 100 Hz.
+    let stems: Vec<StemInput> = [
+        StemInput { name: "bass", samples: a.samples.clone() },
+        StemInput { name: "lead", samples: b.samples.clone() },
+    ]
+    let full: [SectionMark; 1] = [SectionMark { name: "all", start_s: 0.0, end_s: 1.0 }]
+    let sreps = analyze_stems(stems.view_of(), sr, full)
+    assert sreps.len() == 2
+    assert sreps[0].sections[0].stem_share_db < -14.0
+    assert sreps[0].sections[0].masking_ratio > 0.95
+    assert sreps[1].sections[0].stem_share_db > -0.5
+    assert sreps[1].sections[0].masking_ratio < 0.05
+    let j = std.json.decode<std.json.Value>(sreps[0].to_json())?
+    assert j is std.json.Value.Object { .. }
+}
+
+test "audio.sections: chroma_profile and check_chord_fit score C major and catch F# rogue" {
+    let sr = 48000u32
+    let sr_f = sr.to_f64()
+    let frames: u64 = 24000
+    let c_maj: Vec<f32> = Vec.with_capacity(frames * 2)
+    let c_rogue: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let t = i.to_f64() / sr_f
+        let c4 = std.f64.sin(std.f64.TAU * 261.6256 * t)
+        let e4 = std.f64.sin(std.f64.TAU * 329.6276 * t)
+        let g4 = std.f64.sin(std.f64.TAU * 391.9954 * t)
+        let base = 0.25 * (c4 + e4 + g4)
+        let fs = 0.25 * std.f64.sin(std.f64.TAU * 369.9944 * t)
+        c_maj.push(base.to_f32()); c_maj.push(base.to_f32())
+        c_rogue.push((base + fs).to_f32()); c_rogue.push((base + fs).to_f32())
+    }
+
+    let ch = chroma_profile(c_maj.view_of(), sr, 0.0, 0.5)
+    assert ch[0] > 0.25 && ch[4] > 0.25 && ch[7] > 0.25
+    let expected: [u32; 3] = [0u32, 4u32, 7u32]
+    let fit = check_chord_fit(ch, expected)
+    assert fit.fit_ratio > 0.95
+    assert fit.strongest_pc == 0u32 || fit.strongest_pc == 4u32 || fit.strongest_pc == 7u32
+
+    let ch_bad = chroma_profile(c_rogue.view_of(), sr, 0.0, 0.5)
+    let fit_bad = check_chord_fit(ch_bad, expected)
+    assert fit_bad.fit_ratio < 0.80
+    assert fit_bad.worst_rogue_pc == 6u32
+}

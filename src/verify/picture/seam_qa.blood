@@ -1,0 +1,356 @@
+/// Pure-Blood picture loop-seam and cut/join-step QA (`seam_qa`).
+///
+/// Compares two rendered frames (`N-1` vs `0` for loops, or `head:last` vs `tail:first` for joins)
+/// in either straight RGBA8 (`0..255` code-value units, peak `255`) or linear `f32` RGB/RGBA EXR
+/// buffers (peak `1.0`). Computes MAE, max channel diff, PSNR (capped at `120 dB`), separable
+/// box-blurred signed-difference MAE (`blur3_mae` and `blur12_mae`, which cancel zero-mean grain
+/// while keeping low-frequency lighting/pose seams), and an amplified `x amp` RGBA8 diff image.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap` until wired into the CLI.
+namespace bloodshot
+
+priv const SQ_DEFAULT_AMP: f32 = 12.0f32
+priv const SQ_PSNR_CAP_DB: f32 = 120.0f32
+priv const SQ_JOIN_RATIO_MAX: f32 = 2.0f32
+priv const SQ_LN10: f64 = 2.302585092994046
+
+/// Pairwise seam comparison metrics and amplified RGBA8 difference image (`w * h * 4` bytes).
+pub struct SeamReport {
+    pub mae: f32
+    pub max_diff: f32
+    pub psnr_db: f32
+    pub blur3_mae: f32
+    pub blur12_mae: f32
+    pub diff_rgba8: Vec<u8>
+}
+
+/// Comparison of a join step `|b - a|` against its neighboring steps `|a - before_a|` and `|after_b - b|`.
+@derive(Copy)
+pub struct JoinStepReport {
+    pub prev_mae: f32
+    pub join_mae: f32
+    pub next_mae: f32
+    pub neighbor_mae: f32
+    pub step_ratio: f32
+    pub join_max_diff: f32
+    pub ok: bool
+}
+
+/// O(w * h) separable sliding-window box blur with edge-clamped padding over a single `f32` plane.
+/// Shared across `src/verify/` (`seam_qa` and `flicker_qa`).
+priv fn qa_box_blur_f32(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
+    let n = w * h
+    if n == 0 || src.len() != n { return [] }
+    if radius == 0 {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n { out.push(src[i]) }
+        return out
+    }
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let win = (2 * radius + 1).to_f64()
+    let inv_win = 1.0 / win
+    let ri = radius.to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    // Horizontal pass.
+    for y in 0..h {
+        let row = y * w
+        let sum: f64 = 0.0
+        for k in 0..(2 * radius + 1) {
+            let sx = k.to_i64() - ri
+            let cx = if sx < 0 { 0u64 } else if sx >= wi { w - 1 } else { sx.to_u64() }
+            sum += src[row + cx].to_f64()
+        }
+        for x in 0..w {
+            tmp[row + x] = (sum * inv_win).to_f32()
+            if x + 1 < w {
+                let out_x = x.to_i64() - ri
+                let in_x = x.to_i64() + ri + 1
+                let co = if out_x < 0 { 0u64 } else if out_x >= wi { w - 1 } else { out_x.to_u64() }
+                let ci = if in_x < 0 { 0u64 } else if in_x >= wi { w - 1 } else { in_x.to_u64() }
+                sum += src[row + ci].to_f64() - src[row + co].to_f64()
+            }
+        }
+    }
+
+    // Vertical pass.
+    for x in 0..w {
+        let sum: f64 = 0.0
+        for k in 0..(2 * radius + 1) {
+            let sy = k.to_i64() - ri
+            let cy = if sy < 0 { 0u64 } else if sy >= hi { h - 1 } else { sy.to_u64() }
+            sum += tmp[cy * w + x].to_f64()
+        }
+        for y in 0..h {
+            out[y * w + x] = (sum * inv_win).to_f32()
+            if y + 1 < h {
+                let out_y = y.to_i64() - ri
+                let in_y = y.to_i64() + ri + 1
+                let co = if out_y < 0 { 0u64 } else if out_y >= hi { h - 1 } else { out_y.to_u64() }
+                let ci = if in_y < 0 { 0u64 } else if in_y >= hi { h - 1 } else { in_y.to_u64() }
+                sum += tmp[ci * w + x].to_f64() - tmp[co * w + x].to_f64()
+            }
+        }
+    }
+    out
+}
+
+priv fn sq_plane_abs_mean(r: [f32], g: [f32], b: [f32]) -> f32 {
+    let n = r.len()
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += r[i].to_f64().abs() + g[i].to_f64().abs() + b[i].to_f64().abs()
+    }
+    (sum / (n * 3).to_f64()).to_f32()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sq_clamp_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) { return 255u8 }
+    let r = std.f64.floor(v + 0.5)
+    if r <= 0.0 { 0u8 } else if r >= 255.0 { 255u8 } else { r.to_u64().to_u8() }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn sq_psnr(mse: f64, peak: f64) -> f32 {
+    if !std.f64.is_finite(mse) { return 0.0 }
+    let p2 = peak * peak
+    if mse <= p2 * 1.0e-12 { return SQ_PSNR_CAP_DB }
+    let db = 10.0 * (std.f64.ln(p2 / mse) / SQ_LN10)
+    if db > SQ_PSNR_CAP_DB.to_f64() { SQ_PSNR_CAP_DB } else { db.to_f32() }
+}
+
+@derive(Copy)
+priv struct SeamStats { w: u64, h: u64, sum_abs: f64, sum_sq: f64, max_d: f64, peak: f64 }
+
+priv fn sq_finish_seam(dr: [f32], dg: [f32], db: [f32], st: SeamStats, move diff_rgba8: Vec<u8>) -> SeamReport {
+    let w = st.w
+    let h = st.h
+    let max_d = st.max_d
+    let peak = st.peak
+    let denom = (w * h * 3).to_f64()
+    let mae = (st.sum_abs / denom).to_f32()
+    let mse = st.sum_sq / denom
+    // Linearity of box blur: blur(b) - blur(a) == blur(b - a).
+    let r3 = qa_box_blur_f32(dr, w, h, 1)
+    let g3 = qa_box_blur_f32(dg, w, h, 1)
+    let b3 = qa_box_blur_f32(db, w, h, 1)
+    let blur3_mae = sq_plane_abs_mean(r3.view_of(), g3.view_of(), b3.view_of())
+
+    let r12 = qa_box_blur_f32(dr, w, h, 6)
+    let g12 = qa_box_blur_f32(dg, w, h, 6)
+    let b12 = qa_box_blur_f32(db, w, h, 6)
+    let blur12_mae = sq_plane_abs_mean(r12.view_of(), g12.view_of(), b12.view_of())
+
+    SeamReport {
+        mae,
+        max_diff: max_d.to_f32(),
+        psnr_db: sq_psnr(mse, peak),
+        blur3_mae,
+        blur12_mae,
+        diff_rgba8,
+    }
+}
+
+priv fn sq_empty_report() -> SeamReport {
+    SeamReport { mae: 0.0, max_diff: 0.0, psnr_db: SQ_PSNR_CAP_DB, blur3_mae: 0.0, blur12_mae: 0.0, diff_rgba8: [] }
+}
+
+/// Compares two tightly packed RGBA8 frames (`w * h * 4` bytes) in `0..255` RGB units.
+/// `amp <= 0` or non-finite defaults to `12.0`. Returns an empty report on mismatched/zero sizes.
+priv fn check_seam_rgba8(a: [u8], b: [u8], w: u32, h: u32, amp: f32) -> SeamReport {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0 || a.len() != n * 4 || b.len() != n * 4 { return sq_empty_report() }
+    let gain = if std.f32.is_finite(amp) && amp > 0.0 { amp.to_f64() } else { SQ_DEFAULT_AMP.to_f64() }
+
+    let dr: Vec<f32> = Vec.with_capacity(n)
+    let dg: Vec<f32> = Vec.with_capacity(n)
+    let db: Vec<f32> = Vec.with_capacity(n)
+    let diff: Vec<u8> = Vec.with_capacity(n * 4)
+    let sum_abs: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    let max_d: f64 = 0.0
+
+    for i in 0..n {
+        let off = i * 4
+        let er = b[off].to_f64() - a[off].to_f64()
+        let eg = b[off + 1].to_f64() - a[off + 1].to_f64()
+        let eb = b[off + 2].to_f64() - a[off + 2].to_f64()
+        dr.push(er.to_f32())
+        dg.push(eg.to_f32())
+        db.push(eb.to_f32())
+        let ar = er.abs(); let ag = eg.abs(); let ab = eb.abs()
+        sum_abs += ar + ag + ab
+        sum_sq += er * er + eg * eg + eb * eb
+        if ar > max_d { max_d = ar }
+        if ag > max_d { max_d = ag }
+        if ab > max_d { max_d = ab }
+        diff.push(sq_clamp_u8(ar * gain))
+        diff.push(sq_clamp_u8(ag * gain))
+        diff.push(sq_clamp_u8(ab * gain))
+        diff.push(255u8)
+    }
+
+    sq_finish_seam(dr.view_of(), dg.view_of(), db.view_of(), SeamStats { w: wu, h: hu, sum_abs, sum_sq, max_d, peak: 255.0 }, move diff)
+}
+
+/// Compares two linear `f32` RGB (`w * h * 3`) or RGBA (`w * h * 4`) EXR buffers (PSNR peak `1.0`).
+/// `amp <= 0` or non-finite defaults to `12.0`. `diff_rgba8` visualizes `|b - a| * amp * 255`.
+priv fn check_seam_f32(a: [f32], b: [f32], w: u32, h: u32, amp: f32) -> SeamReport {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0 || a.len() != b.len() { return sq_empty_report() }
+    let stride: u64 = if a.len() == n * 4 { 4 } else if a.len() == n * 3 { 3 } else { return sq_empty_report() }
+    let gain = (if std.f32.is_finite(amp) && amp > 0.0 { amp.to_f64() } else { SQ_DEFAULT_AMP.to_f64() }) * 255.0
+
+    let dr: Vec<f32> = Vec.with_capacity(n)
+    let dg: Vec<f32> = Vec.with_capacity(n)
+    let db: Vec<f32> = Vec.with_capacity(n)
+    let diff: Vec<u8> = Vec.with_capacity(n * 4)
+    let sum_abs: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    let max_d: f64 = 0.0
+
+    for i in 0..n {
+        let off = i * stride
+        let er = b[off].to_f64() - a[off].to_f64()
+        let eg = b[off + 1].to_f64() - a[off + 1].to_f64()
+        let eb = b[off + 2].to_f64() - a[off + 2].to_f64()
+        dr.push(er.to_f32())
+        dg.push(eg.to_f32())
+        db.push(eb.to_f32())
+        let ar = er.abs(); let ag = eg.abs(); let ab = eb.abs()
+        sum_abs += ar + ag + ab
+        sum_sq += er * er + eg * eg + eb * eb
+        if ar > max_d { max_d = ar }
+        if ag > max_d { max_d = ag }
+        if ab > max_d { max_d = ab }
+        diff.push(sq_clamp_u8(ar * gain))
+        diff.push(sq_clamp_u8(ag * gain))
+        diff.push(sq_clamp_u8(ab * gain))
+        diff.push(255u8)
+    }
+
+    sq_finish_seam(dr.view_of(), dg.view_of(), db.view_of(), SeamStats { w: wu, h: hu, sum_abs, sum_sq, max_d, peak: 1.0 }, move diff)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sq_pair_mae_max(a: [u8], b: [u8], n: u64) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let max_d: f64 = 0.0
+    for i in 0..n {
+        let off = i * 4
+        let ar = (b[off].to_f64() - a[off].to_f64()).abs()
+        let ag = (b[off + 1].to_f64() - a[off + 1].to_f64()).abs()
+        let ab = (b[off + 2].to_f64() - a[off + 2].to_f64()).abs()
+        sum += ar + ag + ab
+        if ar > max_d { max_d = ar }
+        if ag > max_d { max_d = ag }
+        if ab > max_d { max_d = ab }
+    }
+    (sum / (n * 3).to_f64(), max_d)
+}
+
+/// Compares the join step `|b - a|` against the mean of neighboring steps `|a - before_a|` and
+/// `|after_b - b|` across four RGBA8 frames (`w * h * 4` bytes each). `ok` holds when
+/// `step_ratio <= 2.0` (or when both join and neighbors are silent/identical).
+priv fn check_join_step(before_a: [u8], a: [u8], b: [u8], after_b: [u8], dims: (u32, u32)) -> JoinStepReport {
+    let n = dims.0.to_u64() * dims.1.to_u64()
+    let need = n * 4
+    if n == 0 || before_a.len() != need || a.len() != need || b.len() != need || after_b.len() != need {
+        return JoinStepReport {
+            prev_mae: 0.0, join_mae: 0.0, next_mae: 0.0,
+            neighbor_mae: 0.0, step_ratio: 0.0, join_max_diff: 0.0, ok: false,
+        }
+    }
+    let (prev_m, _) = sq_pair_mae_max(before_a, a, n)
+    let (join_m, join_max) = sq_pair_mae_max(a, b, n)
+    let (next_m, _) = sq_pair_mae_max(b, after_b, n)
+    let nbr = 0.5 * (prev_m + next_m)
+    let ratio: f32 = if nbr > 1.0e-6 {
+        (join_m / nbr).to_f32()
+    } else if join_m > 1.0e-6 {
+        std.f32.INFINITY
+    } else {
+        1.0
+    }
+    JoinStepReport {
+        prev_mae: prev_m.to_f32(),
+        join_mae: join_m.to_f32(),
+        next_mae: next_m.to_f32(),
+        neighbor_mae: nbr.to_f32(),
+        step_ratio: ratio,
+        join_max_diff: join_max.to_f32(),
+        ok: ratio <= SQ_JOIN_RATIO_MAX,
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn sq_solid_rgba(w: u32, h: u32, v: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4)
+    for _ in 0..n {
+        out.push(v)
+        out.push(v)
+        out.push(v)
+        out.push(255u8)
+    }
+    out
+}
+
+test "seam_qa: identical RGBA8 and f32 frames yield zero MAE and capped PSNR" {
+    let a = sq_solid_rgba(16u32, 12u32, 100u8)
+    let rep = check_seam_rgba8(a.view_of(), a.view_of(), 16u32, 12u32, 0.0)
+    assert rep.mae == 0.0 && rep.max_diff == 0.0
+    assert rep.blur3_mae == 0.0 && rep.blur12_mae == 0.0
+    assert rep.psnr_db == 120.0
+    assert rep.diff_rgba8.len() == 16 * 12 * 4
+    assert rep.diff_rgba8[0] == 0u8 && rep.diff_rgba8[3] == 255u8
+
+    let fa: Vec<f32> = Vec.filled(8 * 8 * 4, 0.5)
+    let fb: Vec<f32> = Vec.filled(8 * 8 * 4, 0.55)
+    let rf = check_seam_f32(fa.view_of(), fb.view_of(), 8u32, 8u32, 10.0)
+    assert std.f32.abs(rf.mae - 0.05) < 1.0e-5
+    assert std.f32.abs(rf.psnr_db - 26.0206) < 0.01
+    // 0.05 * 10 * 255 = 127.5 -> 128.
+    assert rf.diff_rgba8[0] == 127u8 || rf.diff_rgba8[0] == 128u8
+}
+
+test "seam_qa: 1-px shift and amplified diff plus join_step ratio" {
+    let w: u32 = 16u32; let h: u32 = 16u32
+    let a = sq_solid_rgba(w, h, 20u8)
+    let b = sq_solid_rgba(w, h, 20u8)
+    // Vertical bright stripe at x=7 in a, shifted 1 px to x=8 in b.
+    for y in 0..16u64 {
+        let oa = (y * 16 + 7) * 4
+        let ob = (y * 16 + 8) * 4
+        a[oa] = 30u8; a[oa + 1] = 30u8; a[oa + 2] = 30u8
+        b[ob] = 30u8; b[ob + 1] = 30u8; b[ob + 2] = 30u8
+    }
+    let rep = check_seam_rgba8(a.view_of(), b.view_of(), w, h, 12.0)
+    // 2 of 16 columns differ by 10 -> MAE = 20 / 16 = 1.25, max_diff = 10, diff byte = 120.
+    assert std.f32.abs(rep.mae - 1.25) < 1.0e-5
+    assert rep.max_diff == 10.0
+    assert rep.diff_rgba8[7 * 4] == 120u8 && rep.diff_rgba8[8 * 4] == 120u8
+    // Signed opposite-polarity stripe cancels substantially under wider blur.
+    assert rep.blur12_mae < rep.blur3_mae && rep.blur3_mae < rep.mae
+
+    // Join step: smooth +4, jump +20, smooth +4 -> step_ratio = 5.0.
+    let f0 = sq_solid_rgba(8u32, 8u32, 10u8)
+    let f1 = sq_solid_rgba(8u32, 8u32, 14u8)
+    let f2 = sq_solid_rgba(8u32, 8u32, 34u8)
+    let f3 = sq_solid_rgba(8u32, 8u32, 38u8)
+    let js = check_join_step(f0.view_of(), f1.view_of(), f2.view_of(), f3.view_of(), (8u32, 8u32))
+    assert !js.ok && std.f32.abs(js.step_ratio - 5.0) < 1.0e-4
+    let f2_ok = sq_solid_rgba(8u32, 8u32, 18u8)
+    let f3_ok = sq_solid_rgba(8u32, 8u32, 22u8)
+    let js_ok = check_join_step(f0.view_of(), f1.view_of(), f2_ok.view_of(), f3_ok.view_of(), (8u32, 8u32))
+    assert js_ok.ok && std.f32.abs(js_ok.step_ratio - 1.0) < 1.0e-4
+}

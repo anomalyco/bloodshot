@@ -1,0 +1,623 @@
+/// Mask contiguous limb tracks in saved takes and score the hidden image joints.
+/// Pure Blood with no system imports.
+///
+/// The schedule is frozen from observation speed and coverage, not fit error.
+/// Functions and constants are `priv` (visible across `namespace bloodshot`).
+namespace bloodshot
+
+/// Capture name, limb group, side (0 left), first hidden frame.
+priv const PERF_OCC_SCHEDULE: [(str, str, u64, u64); 5] = [
+    ("dance", "arms", 0, 29),
+    ("rope", "arms", 1, 39),
+    ("pivot", "legs", 1, 111),
+    ("balance", "arms", 1, 10),
+    ("reach", "arms", 0, 110),
+]
+
+/// One occlusion benchmark case: a take plus the limb window to hide.
+pub struct PerfOccCase { pub name: str, pub take: PerfDirectTake, pub group: str, pub side: u64, pub start: u64, pub length: u64 }
+
+/// Count and rounded pixel-error percentiles (empty rows omit both percentiles).
+@derive(Copy)
+pub struct PerfOccStats { pub count: u64, pub median_px: Option<f64>, pub p90_px: Option<f64> }
+
+/// Private reconstruction input with the hidden limb zeroed, plus ground truth and speed flags.
+/// `truth` is frame-major `length * joints.len()` detector pixel pairs.
+pub struct PerfOccHidden { pub take: PerfDirectTake, pub joints: Vec<u64>, pub truth: Vec<[f64; 2]>, pub fast: Vec<bool> }
+
+/// Per-clip steady and rapid reconstruction errors over the hidden window.
+pub struct PerfOccRow {
+    pub clip: str
+    pub group: str
+    pub side: u64
+    pub start: u64
+    pub stop: u64
+    pub steady: PerfOccStats
+    pub rapid: PerfOccStats
+}
+
+/// Pooled errors over all clips, split by the fast-motion mask.
+pub struct PerfOccPool { pub all: PerfOccStats, pub fast: PerfOccStats, pub slow: PerfOccStats }
+
+/// Full evaluation result serialized by `perf_occ_eval_json`.
+pub struct PerfOccEval { pub clips: Vec<PerfOccRow>, pub steady: PerfOccPool, pub rapid: PerfOccPool }
+
+priv fn perf_occ_round2(x: f64) -> f64 {
+    let r = std.f64.round_ties_even(x * 100.0) / 100.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// Deep-clones a take, including landmarks, points and hand crops.
+priv fn perf_occ_clone_take(t: PerfDirectTake) -> PerfDirectTake {
+    perf_occ_clone_take_crop(t, "", 0, 0, 0)
+}
+
+/// Deep-clones a take and clears the hidden side's hand crop when `group == "arms"`.
+priv fn perf_occ_clone_take_crop(
+    t: PerfDirectTake, group: str, side: u64, start: u64, end: u64,
+) -> PerfDirectTake {
+    let hands: Option<Vec<PerfFingerRow>> = if t.hands is .Some(rows) {
+        let out: Vec<PerfFingerRow> = Vec.with_capacity(rows.len())
+        for f in 0..rows.len() {
+            let row = rows[f]
+            if group == "arms" && f >= start && f < end {
+                if side == 0 {
+                    out.push(PerfFingerRow { left: .None, right: row.right })
+                } else {
+                    out.push(PerfFingerRow { left: row.left, right: .None })
+                }
+            } else {
+                out.push(row)
+            }
+        }
+        .Some(move out)
+    } else {
+        .None
+    }
+    PerfDirectTake {
+        version: t.version,
+        size: t.size,
+        fps: t.fps,
+        frames: perf_landmarks_clone(t.frames),
+        has_root_m: t.has_root_m,
+        source_start_s: t.source_start_s,
+        orientation: t.orientation,
+        source_fps: t.source_fps,
+        pts: t.pts.clone(),
+        hands: move hands,
+    }
+}
+
+/// Builds a private input without the held samples, including the hand crop.
+priv fn perf_occ_occlude(
+    take: PerfDirectTake, group: str, side: u64, start: u64, length: u64,
+) -> PerfOccHidden fails { PerfError } {
+    let base_opt = perf_id_group_joints(group)
+    let .Some(base) = base_opt else {
+        fail PerfError { detail: "expected wrists, arms, ankles or legs" }
+    }
+    let ids: Vec<u64> = Vec.with_capacity(base.len())
+    for k in 0..base.len() { ids.push(base[k] + side) }
+
+    let n = take.frames.frames
+    let end = start + length
+    if length == 0 || start < 1 || end >= n {
+        fail PerfError { detail: "need a complete interior gap" }
+    }
+
+    let width = take.size[0].to_f64()
+    let height = take.size[1].to_f64()
+    for f in start..end {
+        for k in 0..ids.len() {
+            let j = ids[k]
+            if perf_lm_get(take.frames, f, j, 5) < 0.9 {
+                fail PerfError { detail: "expected visible in-frame reference samples" }
+            }
+            let x = perf_lm_get(take.frames, f, j, 0)
+            let y = perf_lm_get(take.frames, f, j, 1)
+            if x < 0.0 || x >= width || y < 0.0 || y >= height {
+                fail PerfError { detail: "expected visible in-frame reference samples" }
+            }
+        }
+    }
+
+    let hidden = if group == "arms" {
+        perf_occ_clone_take_crop(take, group, side, start, end)
+    } else {
+        perf_occ_clone_take(take)
+    }
+    for f in start..end {
+        for k in 0..ids.len() {
+            let j = ids[k]
+            for c in 0..6u64 { perf_lm_set(mut hidden.frames, f, j, c, 0.0) }
+        }
+    }
+
+    let joints: Vec<u64> = Vec.with_capacity(PERF_DIRECT_LANDMARKS.len())
+    let lms: Vec<u64> = Vec.with_capacity(PERF_DIRECT_LANDMARKS.len())
+    for k in 0..PERF_DIRECT_LANDMARKS.len() {
+        let (rig, lm) = PERF_DIRECT_LANDMARKS[k]
+        let hit = false
+        for q in 0..ids.len() {
+            if ids[q] == lm { hit = true }
+        }
+        if hit {
+            joints.push(rig)
+            lms.push(lm)
+        }
+    }
+    let jn = joints.len()
+
+    let truth: Vec<[f64; 2]> = Vec.with_capacity(length * jn)
+    for f in 0..length {
+        let frame = start + f
+        for k in 0..jn {
+            let lm = lms[k]
+            let p: [f64; 2] = [
+                perf_lm_get(take.frames, frame, lm, 0),
+                perf_lm_get(take.frames, frame, lm, 1),
+            ]
+            truth.push(p)
+        }
+    }
+
+    let fast: Vec<bool> = Vec.with_capacity(length)
+    let fps = take.fps.to_f64()
+    for f in 0..length {
+        let f0 = start - 1 + f
+        let f1 = f0 + 1
+        let acc = 0.0
+        for k in 0..jn {
+            let lm = lms[k]
+            let dx = perf_lm_get(take.frames, f1, lm, 0) - perf_lm_get(take.frames, f0, lm, 0)
+            let dy = perf_lm_get(take.frames, f1, lm, 1) - perf_lm_get(take.frames, f0, lm, 1)
+            acc += std.f64.hypot(dx, dy)
+        }
+        let mean = if jn == 0 { 0.0 } else { acc / jn.to_f64() }
+        fast.push(mean * fps >= 150.0)
+    }
+
+    PerfOccHidden { take: move hidden, joints: move joints, truth: move truth, fast: move fast }
+}
+
+/// Count and rounded 50th/90th-percentile pixel errors.
+priv fn perf_occ_stats(rows: [f64]) -> PerfOccStats {
+    if rows.len() == 0 {
+        return PerfOccStats { count: 0, median_px: .None, p90_px: .None }
+    }
+    let median = perf_median(rows)
+    let p90 = perf_percentile(rows, 90.0)
+    PerfOccStats {
+        count: rows.len(),
+        median_px: .Some(perf_occ_round2(median)),
+        p90_px: .Some(perf_occ_round2(p90)),
+    }
+}
+
+/// Selects windows near fixed relative times, independent of fit or residual.
+priv fn perf_occ_additional_for_take(
+    stem: str, take: PerfDirectTake, has_null_frame: bool, seconds: f64,
+) -> Vec<PerfOccCase> {
+    let cases: Vec<PerfOccCase> = []
+    if has_null_frame { return cases }
+    let n = take.frames.frames
+    let length = std.f64.round_ties_even(seconds * take.fps.to_f64()).to_u64()
+    let width = take.size[0].to_f64()
+    let height = take.size[1].to_f64()
+    for r in 0..4u64 {
+        let group: str = if r < 2 { "arms" } else { "legs" }
+        let side: u64 = if r == 0 || r == 2 { 0u64 } else { 1u64 }
+        let where: f64 = if r == 0 { 0.25 } else if r == 1 { 0.75 } else if r == 2 { 0.50 } else { 0.35 }
+        let base_opt = perf_id_group_joints(group)
+        let .Some(base) = base_opt else { continue }
+        let ids: Vec<u64> = Vec.with_capacity(base.len())
+        for k in 0..base.len() { ids.push(base[k] + side) }
+
+        let good: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n {
+            let ok = for k in 0..ids.len() {
+                let j = ids[k]
+                let vis = perf_lm_get(take.frames, f, j, 5)
+                let x = perf_lm_get(take.frames, f, j, 0)
+                let y = perf_lm_get(take.frames, f, j, 1)
+                if !(vis >= 0.9) || !(x >= 0.0) || !(x < width) || !(y >= 0.0) || !(y < height) {
+                    break false
+                }
+            } else { true }
+            good.push(ok)
+        }
+
+        let starts: Vec<u64> = []
+        if n > length + 10 {
+            let upper = n - length - 5
+            for i in 5..upper {
+                let ok = for q in (i - 3)..(i + length + 3) {
+                    if !good[q] { break false }
+                } else { true }
+                if ok { starts.push(i) }
+            }
+        }
+        if starts.len() > 0 {
+            let target = where * n.to_f64()
+            let start = starts[0]
+            let best = (start.to_f64() - target).abs()
+            for q in 1..starts.len() {
+                let d = (starts[q].to_f64() - target).abs()
+                if d < best {
+                    best = d
+                    start = starts[q]
+                }
+            }
+            cases.push(PerfOccCase {
+                name: stem.clone(),
+                take: perf_occ_clone_take(take),
+                group: group.clone(),
+                side,
+                start,
+                length,
+            })
+        }
+    }
+    cases
+}
+
+priv fn perf_occ_errors(
+    projected: [f64], truth: [f64], start: u64, length: u64, joints: [u64],
+) -> Vec<f64> {
+    let nj = joints.len()
+    let out: Vec<f64> = Vec.with_capacity(length * nj)
+    for f in 0..length {
+        let frame = start + f
+        for k in 0..nj {
+            let base = (frame * PERF_DIRECT_JOINTS + joints[k]) * 2
+            let tb = (f * nj + k) * 2
+            out.push(std.f64.hypot(
+                projected[base] - truth[tb],
+                projected[base + 1] - truth[tb + 1],
+            ))
+        }
+    }
+    out
+}
+
+priv fn perf_occ_extend_pool(
+    errors: [f64], fast_flags: [bool], mut all: Vec<f64>, mut fast: Vec<f64>, mut slow: Vec<f64>,
+) {
+    let nj = if fast_flags.len() == 0 { 0u64 } else { errors.len() / fast_flags.len() }
+    for f in 0..fast_flags.len() {
+        let is_fast = fast_flags[f]
+        for k in 0..nj {
+            let e = errors[f * nj + k]
+            all.push(e)
+            if is_fast { fast.push(e) } else { slow.push(e) }
+        }
+    }
+}
+
+/// Evaluates steady and rapid reconstructions over every occlusion case.
+priv fn perf_occ_evaluate(
+    cases: [PerfOccCase],
+) -> PerfOccEval fails { PerfError, LinalgError } {
+    let clips: Vec<PerfOccRow> = Vec.with_capacity(cases.len())
+    let s_all: Vec<f64> = []
+    let s_fast: Vec<f64> = []
+    let s_slow: Vec<f64> = []
+    let r_all: Vec<f64> = []
+    let r_fast: Vec<f64> = []
+    let r_slow: Vec<f64> = []
+    for i in 0..cases.len() {
+        let start = cases[i].start
+        let length = cases[i].length
+        let occ = perf_occ_occlude(cases[i].take, cases[i].group, cases[i].side, start, length)?
+        let nj = occ.joints.len()
+        let truth_xy = vec_zeros(length * nj * 2)
+        for f in 0..length {
+            for k in 0..nj {
+                let t = occ.truth[f * nj + k]
+                let b = (f * nj + k) * 2
+                truth_xy[b] = t[0]
+                truth_xy[b + 1] = t[1]
+            }
+        }
+
+        let steady_res = perf_direct_reconstruct(occ.take, PerfDirectOptions { steady: true })?
+        let err_s = perf_occ_errors(
+            steady_res.report.projected_px.view_of(), truth_xy.view_of(),
+            start, length, occ.joints.view_of(),
+        )
+        let rapid_res = perf_direct_reconstruct(
+            occ.take, PerfDirectOptions { steady: true, rapid: true },
+        )?
+        let err_r = perf_occ_errors(
+            rapid_res.report.projected_px.view_of(), truth_xy.view_of(),
+            start, length, occ.joints.view_of(),
+        )
+
+        let steady_stats = perf_occ_stats(err_s.view_of())
+        let rapid_stats = perf_occ_stats(err_r.view_of())
+        perf_occ_extend_pool(
+            err_s.view_of(), occ.fast.view_of(),
+            mut s_all, mut s_fast, mut s_slow,
+        )
+        perf_occ_extend_pool(
+            err_r.view_of(), occ.fast.view_of(),
+            mut r_all, mut r_fast, mut r_slow,
+        )
+        clips.push(PerfOccRow {
+            clip: cases[i].name.clone(),
+            group: cases[i].group.clone(),
+            side: cases[i].side,
+            start,
+            stop: start + length,
+            steady: steady_stats,
+            rapid: rapid_stats,
+        })
+    }
+    PerfOccEval {
+        clips: move clips,
+        steady: PerfOccPool {
+            all: perf_occ_stats(s_all.view_of()),
+            fast: perf_occ_stats(s_fast.view_of()),
+            slow: perf_occ_stats(s_slow.view_of()),
+        },
+        rapid: PerfOccPool {
+            all: perf_occ_stats(r_all.view_of()),
+            fast: perf_occ_stats(r_fast.view_of()),
+            slow: perf_occ_stats(r_slow.view_of()),
+        },
+    }
+}
+
+priv fn perf_occ_push_stats(mut out: str, s: PerfOccStats) {
+    out.push("{\"count\":${s.count}")
+    if s.median_px is .Some(median) {
+        out.push(",\"median_px\":")
+        out.push(perf_bench_json_f64(median))
+        out.push(",\"p90_px\":")
+        out.push(perf_bench_json_f64(s.p90_px ?? 0.0))
+    }
+    out.push("}")
+}
+
+priv fn perf_occ_push_pool(mut out: str, p: PerfOccPool) {
+    out.push("{\"all\":")
+    perf_occ_push_stats(mut out, p.all)
+    out.push(",\"fast\":")
+    perf_occ_push_stats(mut out, p.fast)
+    out.push(",\"slow\":")
+    perf_occ_push_stats(mut out, p.slow)
+    out.push("}")
+}
+
+/// Compact JSON matching `occlusion_bench.evaluate` (`clips` and `summary`).
+priv fn perf_occ_eval_json(ev: PerfOccEval) -> str {
+    let out: str = "{\"clips\":["
+    for i in 0..ev.clips.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"clip\":")
+        out.push(std.json.encode(ev.clips[i].clip))
+        out.push(",\"group\":")
+        out.push(std.json.encode(ev.clips[i].group))
+        out.push(",\"side\":${ev.clips[i].side},\"start\":${ev.clips[i].start},\"stop\":${ev.clips[i].stop},\"steady\":")
+        perf_occ_push_stats(mut out, ev.clips[i].steady)
+        out.push(",\"rapid\":")
+        perf_occ_push_stats(mut out, ev.clips[i].rapid)
+        out.push("}")
+    }
+    out.push("],\"summary\":{\"steady\":")
+    perf_occ_push_pool(mut out, ev.steady)
+    out.push(",\"rapid\":")
+    perf_occ_push_pool(mut out, ev.rapid)
+    out.push("}}")
+    out
+}
+
+priv fn perf_occ_test_take(frames_count: u64, fps: u64, move_px: f64) -> PerfDirectTake {
+    let frames = perf_landmarks_zeros(frames_count, 33)
+    for f in 0..frames_count {
+        for j in 0..33u64 {
+            let x = 100.0 + j.to_f64() * 10.0 + f.to_f64() * move_px
+            let y = 100.0 + j.to_f64() * 8.0
+            perf_lm_set(mut frames, f, j, 0, x)
+            perf_lm_set(mut frames, f, j, 1, y)
+            perf_lm_set(mut frames, f, j, 2, 0.0)
+            perf_lm_set(mut frames, f, j, 3, 0.0)
+            perf_lm_set(mut frames, f, j, 4, 0.0)
+            perf_lm_set(mut frames, f, j, 5, 1.0)
+        }
+    }
+    let size: [u64; 2] = [900, 720]
+    perf_direct_take_new(1, size, fps, frames)
+}
+
+priv fn perf_occ_test_occlude_msg(
+    take: PerfDirectTake, group: str, side: u64, start: u64, length: u64,
+) -> str {
+    try {
+        let _ = perf_occ_occlude(take, group, side, start, length)?
+        "ok"
+    } catch {
+        PerfError { detail } => detail.clone(),
+    }
+}
+
+test "perf occ: occlude requires a complete interior gap" {
+    let take = perf_occ_test_take(20, 25, 1.0)
+    assert perf_occ_test_occlude_msg(take, "arms", 0, 5, 0).contains("complete interior gap")
+    assert perf_occ_test_occlude_msg(take, "arms", 0, 0, 4).contains("complete interior gap")
+    assert perf_occ_test_occlude_msg(take, "arms", 0, 15, 5).contains("complete interior gap")
+    assert perf_occ_test_occlude_msg(take, "arms", 0, 5, 4) == "ok"
+    assert PERF_OCC_SCHEDULE.len() == 5
+    assert PERF_OCC_SCHEDULE[0].0 == "dance" && PERF_OCC_SCHEDULE[0].3 == 29
+    assert PERF_OCC_SCHEDULE[4].2 == 0 && PERF_OCC_SCHEDULE[4].3 == 110
+}
+
+test "perf occ: occlude checks visibility and frame bounds" {
+    let bad_vis = perf_occ_test_take(20, 25, 1.0)
+    perf_lm_set(mut bad_vis.frames, 6, 13, 5, 0.5)
+    assert perf_occ_test_occlude_msg(bad_vis, "arms", 0, 5, 4).contains("visible in-frame")
+    let bad_x = perf_occ_test_take(20, 25, 1.0)
+    perf_lm_set(mut bad_x.frames, 7, 15, 0, 900.0)
+    assert perf_occ_test_occlude_msg(bad_x, "arms", 0, 5, 4).contains("visible in-frame")
+    let bad_y = perf_occ_test_take(20, 25, 1.0)
+    perf_lm_set(mut bad_y.frames, 5, 21, 1, -1.0)
+    assert perf_occ_test_occlude_msg(bad_y, "arms", 0, 5, 4).contains("visible in-frame")
+    let edge = perf_occ_test_take(20, 25, 1.0)
+    perf_lm_set(mut edge.frames, 6, 13, 5, 0.9)
+    assert perf_occ_test_occlude_msg(edge, "arms", 0, 5, 4) == "ok"
+}
+
+test "perf occ: occlude zeroes hidden landmarks and crops hands without mutating input" {
+    let take = perf_occ_test_take(20, 25, 2.0)
+    let data: [f64; 105] = [1.0; 105]
+    let hand = PerfFingerHand { data }
+    let rows: Vec<PerfFingerRow> = Vec.with_capacity(20)
+    for _ in 0..20 {
+        rows.push(PerfFingerRow { left: .Some(hand.clone()), right: .Some(hand.clone()) })
+    }
+    take.hands = .Some(move rows)
+    let before_x = perf_lm_get(take.frames, 6, 13, 0)
+    let hidden = perf_occ_occlude(take, "arms", 0, 5, 4)?
+    let arm_ids: [u64; 5] = [13, 15, 17, 19, 21]
+    let right_ids: [u64; 5] = [14, 16, 18, 20, 22]
+    for f in 5..9 {
+        for k in 0..5 {
+            for c in 0..6u64 {
+                assert perf_lm_get(hidden.take.frames, f, arm_ids[k], c) == 0.0
+            }
+            assert perf_lm_get(hidden.take.frames, f, right_ids[k], 0)
+                == perf_lm_get(take.frames, f, right_ids[k], 0)
+        }
+    }
+    for k in 0..5 {
+        assert perf_lm_get(hidden.take.frames, 4, arm_ids[k], 0)
+            == perf_lm_get(take.frames, 4, arm_ids[k], 0)
+        assert perf_lm_get(hidden.take.frames, 9, arm_ids[k], 5) == 1.0
+    }
+    assert perf_lm_get(take.frames, 6, 13, 0) == before_x && before_x > 0.0
+    if hidden.take.hands is .Some(hrows) {
+        assert hrows.len() == 20
+        assert hrows[6].left is .None && hrows[6].right is .Some(_)
+        assert hrows[4].left is .Some(_) && hrows[8].right is .Some(_)
+        assert hrows[9].left is .Some(_)
+    } else {
+        assert false
+    }
+    let legs_hidden = perf_occ_occlude(take, "legs", 1, 5, 4)?
+    let leg_ids: [u64; 4] = [26, 28, 30, 32]
+    for f in 5..9 {
+        for k in 0..4 {
+            assert perf_lm_get(legs_hidden.take.frames, f, leg_ids[k], 5) == 0.0
+        }
+    }
+    if legs_hidden.take.hands is .Some(hrows) {
+        assert hrows[6].left is .Some(_) && hrows[6].right is .Some(_)
+    } else {
+        assert false
+    }
+    if take.hands is .Some(trows) {
+        assert trows[6].left is .Some(_)
+    } else {
+        assert false
+    }
+}
+
+test "perf occ: occlude exposes joints, truth and speed flag" {
+    let take = perf_occ_test_take(20, 25, 10.0)
+    let hidden = perf_occ_occlude(take, "arms", 0, 5, 4)?
+    assert hidden.joints.len() == 2
+    assert hidden.joints[0] == 5 && hidden.joints[1] == 6
+    assert hidden.truth.len() == 8
+    let t0 = hidden.truth[0]
+    assert (t0[0] - perf_lm_get(take.frames, 5, 13, 0)).abs() < 1.0e-12
+    assert (t0[1] - perf_lm_get(take.frames, 5, 13, 1)).abs() < 1.0e-12
+    let t7 = hidden.truth[7]
+    assert (t7[0] - perf_lm_get(take.frames, 8, 15, 0)).abs() < 1.0e-12
+    assert hidden.fast.len() == 4
+    for k in 0..4u64 { assert hidden.fast[k] }
+    let slow = perf_occ_test_take(20, 25, 5.0)
+    let hs = perf_occ_occlude(slow, "arms", 0, 5, 4)?
+    for k in 0..4u64 { assert !hs.fast[k] }
+    let legs = perf_occ_test_take(20, 25, 1.0)
+    let hl = perf_occ_occlude(legs, "legs", 1, 5, 4)?
+    assert hl.joints.len() == 3
+    assert hl.joints[0] == 15 && hl.joints[1] == 16 && hl.joints[2] == 17
+}
+
+test "perf occ: stats handles empty rows and rounds percentiles" {
+    let empty: [f64; 0] = []
+    let es = perf_occ_stats(empty)
+    assert es.count == 0
+    assert es.median_px is .None && es.p90_px is .None
+    let xs: [f64; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let s = perf_occ_stats(xs)
+    assert s.count == 5
+    let med = s.median_px ?? -1.0
+    let p90 = s.p90_px ?? -1.0
+    assert (med - 3.0).abs() < 1.0e-12
+    assert (p90 - 4.6).abs() < 1.0e-12
+    let two: [f64; 2] = [1.0, 2.0]
+    let s2 = perf_occ_stats(two)
+    assert s2.count == 2
+    let med2 = s2.median_px ?? -1.0
+    let p902 = s2.p90_px ?? -1.0
+    assert (med2 - 1.5).abs() < 1.0e-12
+    assert (p902 - 1.9).abs() < 1.0e-12
+}
+
+test "perf occ: additional selects relative windows and skips bad takes" {
+    let take = perf_occ_test_take(100, 25, 0.25)
+    let cases = perf_occ_additional_for_take("clip", take, false, 0.24)
+    assert cases.len() == 4
+    assert cases[0].name == "clip"
+    assert cases[0].group == "arms" && cases[0].side == 0
+    assert cases[0].start == 25 && cases[0].length == 6
+    assert cases[1].group == "arms" && cases[1].side == 1 && cases[1].start == 75
+    assert cases[2].group == "legs" && cases[2].side == 0 && cases[2].start == 50
+    assert cases[3].group == "legs" && cases[3].side == 1 && cases[3].start == 35
+    assert cases[0].take.frames.frames == 100
+    let longer = perf_occ_additional_for_take("clip", perf_occ_test_take(100, 25, 0.25), false, 0.64)
+    assert longer.len() == 4 && longer[0].length == 16
+    let skipped = perf_occ_additional_for_take("clip", perf_occ_test_take(20, 25, 0.25), true, 0.24)
+    assert skipped.len() == 0
+    let bad = perf_occ_test_take(100, 25, 0.25)
+    perf_lm_set(mut bad.frames, 25, 13, 5, 0.5)
+    let shifted = perf_occ_additional_for_take("clip", bad, false, 0.24)
+    assert shifted.len() == 4 && shifted[0].start == 29
+    let hidden_leg = perf_occ_test_take(100, 25, 0.25)
+    for f in 0..100u64 { perf_lm_set(mut hidden_leg.frames, f, 25, 5, 0.0) }
+    let fewer = perf_occ_additional_for_take("clip", hidden_leg, false, 0.24)
+    assert fewer.len() == 3
+    let has_legs0 = false
+    for i in 0..fewer.len() {
+        if fewer[i].group == "legs" && fewer[i].side == 0 { has_legs0 = true }
+    }
+    assert !has_legs0
+}
+
+test "perf occ: eval json serializes clips and summary" {
+    let empty = PerfOccStats { count: 0, median_px: .None, p90_px: .None }
+    let one = PerfOccStats { count: 2, median_px: .Some(1.25), p90_px: .Some(2.5) }
+    let three = PerfOccStats { count: 1, median_px: .Some(3.0), p90_px: .Some(3.0) }
+    let clips: Vec<PerfOccRow> = []
+    clips.push(PerfOccRow {
+        clip: "dance", group: "arms", side: 0, start: 29, stop: 33,
+        steady: one, rapid: empty,
+    })
+    let ev = PerfOccEval {
+        clips: move clips,
+        steady: PerfOccPool { all: one, fast: empty, slow: three },
+        rapid: PerfOccPool { all: empty, fast: empty, slow: empty },
+    }
+    let text = perf_occ_eval_json(ev)
+    assert text.starts_with("{\"clips\":[{\"clip\":\"dance\",\"group\":\"arms\",\"side\":0,\"start\":29,\"stop\":33,\"steady\":")
+    assert text.contains("\"count\":2,\"median_px\":1.25,\"p90_px\":2.5")
+    assert text.contains("\"rapid\":{\"count\":0}")
+    assert text.contains("\"summary\":{\"steady\":{\"all\":{\"count\":2,")
+    assert text.contains("\"fast\":{\"count\":0}")
+    assert text.contains("\"slow\":{\"count\":1,")
+    assert text.contains("\"rapid\":{\"all\":{\"count\":0},\"fast\":{\"count\":0},\"slow\":{\"count\":0}}}}")
+    let decoded = std.json.decode<std.json.Value>(text)?
+    assert perf_bench_opt(decoded, "clips") is .Some(_)
+    assert perf_bench_opt(decoded, "summary") is .Some(_)
+}

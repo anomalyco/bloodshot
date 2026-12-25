@@ -1,0 +1,98 @@
+# Verify the scene, then inspect the delivery
+
+A layout check, a shuttered picture and the decoded movie answer different questions. Keep the approved cut and write each new proof to a fresh path.
+
+## Find the first broken frame
+
+```sh
+./scripts/bloodshot verify copper_relay --json
+./target/copper_relay --lint --fail-fast --json
+./target/copper_relay --dump-layout f90 --json
+```
+
+The wrapper builds as needed. `--lint` runs the CPU verifier. `--fail-fast` can stop before audio. For a final result run without it and look for `CLEAN` or `"clean":true`. Keep the actual delivery dimensions, cadence, shutter and control values.
+
+| [Report field](../../../src/verify/rules.blood) | How to use it |
+|---|---|
+| `frames`, `elapsed_ms`, `findings` | Check coverage and the failing rule. Inspect f−1, f and f+1. A deliberate editorial cut belongs in `Scene.cuts`. |
+| `first_defect` | When present, read `frame`, `rule`, `detail` and `bbox`. A box is numeric `{x,y,w,h}` in logical points or `null`. Multiply by the backing scale for pixels. |
+| `audit.word_collision_details` | Check the two strings, `bbox_a`, `bbox_b`, `first_frame`, `span_frames` and `gap_pt`. `VerifyConfig.max_word_collision_details` caps JSON detail at 64 by default; 0 uncaps it. Use the count for the total. |
+| `audit.peak_quads`, `peak_tris`, `peak_strokes`, `peak_shader_rects` | Check [drawing budgets](graphics.md#panels-glass-and-light). A dropped instance or `gpu_cap_exceeded` means the picture is incomplete. |
+| `max_frame_step_px`, `max_shutter_step_px` | A readable pose can still strobe. Inspect the fastest interval and [shutter coverage](camera.md#one-exposure). |
+| `findings.audio`, `audio_qa` | The standard loudness gate can fail verification. Extended checks are advisory here unless `VerifyConfig.strict_audio_qa` is true. A missing report is no evidence of a pass. |
+
+Fix the source: a clipped exit needs a declared bleed, a jumping title may be changing font size, a closing slot can catch a still-visible line. Keep thresholds intact. Inspect the actual grade, tiny type, contrast, reflections and edges in [stills](iteration.md#batch-the-pictures) before committing to a full run.
+
+## Choose the output
+
+After approving the stills and a short moving section, render the whole relay and run the [offline QA tool](../../../src/cli/qa.blood) (the wrapper builds on demand):
+
+```sh
+./scripts/bloodshot render copper_relay target/relay.mp4 --backend ffmpeg
+./scripts/bloodshot qa --audio target/copper_relay.wav --json
+```
+
+- **Format:** [filename selection](../../../src/host/encode/encoder.blood) includes `.mp4` (H.264), `.hevc.mp4`, `.10bit.mp4` (HEVC), `.av1.mp4`, `.mov` (ProRes 4444), `.rgb.mov` and `.rgb16.mov` (lossless RGB), `.webm` (VP9) and `.gif`. `--transparent` supports ProRes 4444 and VP9. Inspect alpha over black and white.
+- **Presets:** [master, master-10bit and prores](../../../src/host/commands/cli.blood) set 1920×1080, 60 fps, 2×, eight taps and 180°. `--preset print` selects FFmpeg H.264 CRF 14 while keeping the authored canvas and shutter. Check the resolved settings, especially for portrait and 3D.
+- **Throughput:** on macOS the [FFmpeg pipe](../../../src/host/encode/encode_ffmpeg.blood) can take GPU-converted limited-range BT.709 `yuv420p` directly for `libx264` and 8-bit `libx265`. It needs even dimensions, an opaque non-deep canvas and no `--frame-hashes`. That flag hashes raw BGRA frames and changes the timing path. A hash of raw pixels cannot verify compressed output.
+- **Long takes:** use disjoint absolute `[from,to)` intervals, GOP-aligned `--chunk k/N` (k starts at 1), or the [remote farm](rendering.md#render-across-remote-macs). Keep solver and shutter history across boundaries. Keep the binary and input versions with the section list. Confirm the intervals cover the cut exactly once and check timestamps on both sides of each join. Assemble audio from the continuous master once to avoid repeated AAC priming. Budget setup and storage with `skills/bloodshot/scripts/shot roll 120 --window 12 --per-frame 1.6 --setup 3.5 --bytes-px 8`.
+
+## Inspect the decode
+
+For constant-rate SDR H.264 MP4/MOV, check the hit and neighboring audio peaks. The [native reader](../../../docs/editing.md#inspect-an-encoded-movie) can include AAC peaks. For other formats inspect presentation timestamps and decode with FFmpeg.
+
+```sh
+./scripts/bloodshot frames target/relay.mp4 --around f90 --out target/contact.png --json
+ffprobe -v error -count_frames -show_entries \
+  stream=index,codec_name,codec_type,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries,avg_frame_rate,nb_read_frames,sample_rate,channels,duration \
+  -of json target/relay.mp4
+```
+
+Expect 150 video frames at 60 fps, 2.5 seconds. Check the stream count, rate, dimensions, range and BT.709 tags. Compare the decoded contact against a matching lossless exposure. Label the **source** frame and any clip offset.
+
+For this constant-rate delivery, use a **new empty directory**. Decode all pictures in presentation order. Preserve the original sample rate and channels when extracting the stereo soundtrack.
+
+```sh
+mkdir target/relay-qa
+ffmpeg -v error -xerror -nostdin -i target/relay.mp4 -map 0:v:0 \
+  -fps_mode passthrough -start_number 0 'target/relay-qa/%06d.png'
+ffmpeg -v error -xerror -nostdin -i target/relay.mp4 -map 0:a:0 \
+  -c:a pcm_s16le target/relay-qa/mix.wav
+./scripts/bloodshot qa --frames target/relay-qa --fps 60 --audio target/relay-qa/mix.wav \
+  --strict-small-patch --json
+```
+
+`--frames` sorts PNG/JPEG filenames **lexically**. Use zero padding, consecutive frames of one size and the actual frame rate. The unpadded `fN.png` names from sparse stills are unsafe for this scan. A single fps cannot describe a variable-rate edit; check its presentation clock and scan the constant-rate delivery. For silent work omit audio extraction and `--audio`. Check `picture.frames` against the decode. Compare picture and sound durations yourself: the two scans can pass at different lengths. For long cuts plan disk space or use [PictureQaScanner](../../../src/verify/picture/picture_qa.blood) as a stream.
+
+- **Seams and flicker:** pass `--seam` (last frame vs first frame, needs ≥2 frames) or `--join A.png:B.png` (two explicit frames across a cut or join) to measure continuity; add `--seam-out FILE.png` to write an amplified diff PNG (for `--seam`, or for `--join` when `--seam` is omitted). Pass `--flicker` (needs ≥2 frames) for pairwise temporal flicker and single-frame patch pops. To smooth localized flicker on a sorted PNG sequence without bleeding across cuts, run `./scripts/bloodshot image deflicker` (see [Batch the pictures](iteration.md#batch-the-pictures)).
+- **A/V cue sync:** pass `--cues SPEC` (`'t1,t2,...'` or `'name:sec,...'`, mixed allowed; needs both frames and `--audio`) to match the nearest video luma-step peak and audio onset peak within ±150 ms (`delta_ms` is `audio_ms - video_ms`, positive when audio lags video). `--seam`, `--join`, `--flicker` and `--cues` report in text and JSON without changing `passed` (which combines picture, audio and `--loop-audio`).
+- **Contour and corner fit:** run `./scripts/measure contour <image>` ([measure_cli_geom](../../../src/host/measure/measure_cli_geom.blood)) to extract the primary contour (or recessed interior well) and fit a superellipse `|dx/rx|^n + |dy/ry|^n = 1` plus an equivalent circular corner radius. Flags: `--roi X,Y,W,H`, `--threshold F` (`0..255`, default Otsu), `--interior` (enclosed well, excludes border), `--invert`, `--exr-mode agx|srgb|linear` (default `agx`) and `--json` (`bbox`, `center`, `half_extents`, `exponent`, `corner_radius_px`, `rms_err_px`, `max_err_px`, `threshold`, `border_luma`, `edge_points`, `area_px`).
+- **Pixel stats and dominant hue:** run `./scripts/bloodshot image probe <image>` (`--rect`, `--json`, [image_probe](../../../src/host/measure/image_probe.blood)) for `p10`/`p50`/`p90`/`p99`, NaN/Inf/clipping counts (keeping unclamped linear EXR floats), and a dominant-hue summary. Hue is computed from a chroma-weighted 36-bin (10°) circular hue histogram smoothed with a `[1, 2, 1]` kernel, taking the circular mean over pixels within ±20° of the peak bin (HDR value weight capped at `1.0`; returns `neutral` when fewer than 5% of pixels have `sat >= 0.12`), so bimodal scenes such as warm-gold + cool-blue report the true mode instead of averaging across the wheel.
+
+## Flash safety
+
+Design for **at most two flashes in any sliding second**. Keep to three or fewer for WCAG 2.3.1. Include the cut, the loop seam, saturated red, localized glints and the combined effect of separate layers. Retime, reduce contrast or sustain the light when in doubt.
+
+The scanner counts opposing general-luminance and saturated-red transitions separately. It flags more than `--max-flashes N` qualifying pairs in one second (default `3`, unsigned integer) covering at least 25% of the frame or a local window scaled from 341×256 at 1024×768. Read `picture.flash_spans`: kind, scope, start and end frame, peak rate and `bbox` in **pixels**.
+
+Small patches warn at 2% of a local window by default. `--strict-small-patch` makes them fail. `--strict-health` also fails long black heads or tails, crushed low-luma spans and frozen spans. Review intentional holds and fades. The [analysis grid](../../../src/verify/picture/flash_qa.blood) is at most 64×48 by default. Inspect fine patterns manually. A passing scan alone cannot certify safety. For a loop, scan an extra wrap of consecutive pictures across the join.
+
+## Sound checks
+
+[Audio QA](../../../src/verify/audio/audio_qa.blood) reads a WAV. The [default gate](../../../src/audio/meter.blood) accepts −24 to −12 integrated LUFS, ≤ −1 dBTP and zero clipped samples. Those are limits. Choose a [mix target](sound.md#master-once) with headroom.
+
+- Compare master and decoded WAV: `frames` counts sample pairs. Check loudness, true peak, `checks`, DC per channel, clicks, stereo correlation, low-frequency side energy and quiet-window `hf_floor_steps`.
+- Inspect the first and last 20 ms for hot edges (default −45 dBFS). Restore the attack or decay. `--allow-sof-cut` and `--allow-eof-cut` exempt intentional hard cuts at the selected edge. `--loop` checks the audio seam and skips both edge tests.
+- For deeper [audio analysis](sound.md#read-loudness-without-changing-it), pass `--sections 'name:start_s:end_s,...'`, repeatable `--stem NAME=FILE.wav` (per-stem share and masking), `--chroma` (12-bin C–B profile), `--loop-audio` (cyclic step, slope, RMS and crossfade hint), `--spec-out FILE.png` (spectrogram + waveform PNG) and `--seam-wave-out FILE` (zoomed 1024×256 loop-seam waveform PNG over ±20 ms; requires `--audio` and `--loop-audio`). `--chroma`, `--loop-audio` and `--spec-out` require `--audio`.
+- Play the movie at delivery speed. Check synchronization, speech, silence, tails, motion and any join. Record what you **watched**, what you **heard**, what the tools measured and what remains unwatched or unlistened.
+
+## In-namespace QA helpers
+
+These pure-Blood helpers are `priv fn` in `namespace bloodshot` (callable from engine/verify/host code and tests in that namespace, not exported to `bloodshot.<film>`). [qa_cli_extra](../../../src/host/measure/qa_cli_extra.blood) wires `seam_qa`, `flicker_qa` and `audio_spec` into `./scripts/bloodshot qa`; `clearance3d` (along with `check_seam_f32` and `check_join_step`) remains in-namespace only:
+
+| Module | Functions (`priv fn`) | `qa` CLI flag |
+|---|---|---|
+| [clearance3d](../../../src/verify/scene/clearance3d.blood) | `TriBvh3D.{build,distance_sq,signed_distance}`, `check_mesh_clearance`, `check_vertex_motion` | None (in-namespace only) |
+| [seam_qa](../../../src/verify/picture/seam_qa.blood) | `check_seam_rgba8`, `check_seam_f32`, `check_join_step` | `--seam`, `--join`, `--seam-out` (`check_seam_rgba8`) |
+| [flicker_qa](../../../src/verify/picture/flicker_qa.blood) | `check_pops_rgba8`, `check_flicker_pair` (optional motion vectors or built-in block matching) | `--flicker` |
+| [audio_spec](../../../src/verify/audio/audio_spec.blood) | `render_spectrogram_rgba8` (`SpecStyle`), `render_seam_waveform_rgba8` | `--spec-out`, `--seam-wave-out` |

@@ -1,0 +1,461 @@
+/// Relax a tailored, row-major Mesh3D once, before Geometry3D.add. The
+/// pattern supplies rest lengths and yarn crossing angles; UVs need not
+/// be metric. Supply one DrapePoint3D per physical vertex, or [] for free
+/// cloth. Only positions and shading normals change, and only on success.
+/// No integration state, even the set of a crease, survives this bake.
+/// Contacts act at vertices only. Use a complete rectangular chart with
+/// modest ease; there is no cloth/cloth or swept collision pass.
+namespace bloodshot
+
+/// U runs along a row. Wrap closes the last edge to column zero. UVSeam
+/// does the same with one extra *render* vertex per row: two UVs, one
+/// particle, one strain field and one smooth shading normal.
+@derive(Copy)
+pub enum DrapeEdge3D { Open, Wrap, UVSeam }
+
+@derive(Copy)
+pub struct Drape3D {
+    pub columns: u64
+    pub u: DrapeEdge3D = .Open
+
+    /// XPBD compliances divided by the squared relaxation timestep, in
+    /// units of one interior particle's inverse mass. Smaller is stiffer.
+    /// Warp runs down the piece (V); weft crosses it (U).
+    pub warp_compliance: f32 = 0.004
+    pub weft_compliance: f32 = 0.015
+    pub shear_compliance: f32 = 0.55
+    pub bend_compliance: f32 = 10.0
+    /// Elastic turn per yarn joint. PI disables permanent set.
+    pub yield_rad: f32 = 0.9
+
+    /// Acceleration times timestep squared, in mean cell pitches. The
+    /// same cloth can be cut in metres or millimetres.
+    pub gravity: V3 = V3 { x: 0.0, y: -0.003, z: 0.0 }
+    pub steps: u64 = 120
+    pub passes: u64 = 8
+    pub seed: u32 = 0
+}
+
+/// Frictionless unilateral contact at a particle. Plane is the tangent
+/// support of an arbitrary mannequin at this pattern point: signed distance
+/// along its outward normal must be >= clearance, in scene units. For a
+/// sphere use a capsule with a == b. Radius includes any desired clearance.
+@derive(Copy)
+pub enum DrapeSupport3D {
+    Free
+    Plane { point: V3, normal: V3, clearance: f32 }
+    Capsule { a: V3, b: V3, radius: f32 }
+}
+
+@derive(Copy)
+pub struct DrapePoint3D {
+    /// Absolute attachment. Use .Some(p) to keep a vertex at its original
+    /// position, or move the attachment to gather an edge. Pins win contact.
+    pub pin: Option<V3> = .None
+    pub support: DrapeSupport3D = .Free
+    /// Soft interfacing: fraction of each prediction pulled back toward
+    /// the tailored pose. Zero hangs free. Try 0.009 with ease_u = 0.075
+    /// over a torso; an unrestrained tube can just expand its circumference.
+    pub stay: f32 = 0.0
+    /// Additional cut length, as a fraction of each incident edge. A
+    /// 0.06 weft allowance means six percent more cloth around the body.
+    pub ease_u: f32 = 0.0
+    pub ease_v: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct DrapeYarn {
+    a: u64, b: u64
+    length: f32, extra: f32, alpha: f32
+    lambda: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct DrapeBias {
+    a: u64, b: u64, c: u64, d: u64
+    cosine: f32, scale: f32
+    lambda: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct DrapeHinge {
+    a: u64, b: u64, c: u64
+    scale: f32
+    rest: f32 = 0.0
+    lambda: f32 = 0.0
+}
+
+priv struct DrapeNet {
+    weights: Vec<f32>
+    yarns: Vec<DrapeYarn>
+    cells: Vec<DrapeBias>
+    hinges: Vec<DrapeHinge>
+}
+
+priv fn drape_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn drape_controls(d: Drape3D) fails { Error } {
+    if d.steps == 0 || d.steps > 4096 || d.passes == 0 || d.passes > 64 ||
+       !drape_finite(d.gravity) || d.yield_rad < 0.0 || d.yield_rad > std.f32.PI ||
+       d.warp_compliance < 0.0 || d.weft_compliance < 0.0 ||
+       d.shear_compliance < 0.0 || d.bend_compliance <= 0.0 ||
+       !std.f32.is_finite(d.warp_compliance+d.weft_compliance+d.shear_compliance+d.bend_compliance+d.yield_rad) {
+        fail err(ErrorKind.Verify,"drape: invalid load, compliance, yield or solve budget")
+    }
+}
+
+priv fn drape_point(p: DrapePoint3D) -> DrapePoint3D fails { Error } {
+    if !std.f32.is_finite(p.ease_u+p.ease_v) || p.ease_u <= -1.0 || p.ease_v <= -1.0 {
+        fail err(ErrorKind.Verify,"drape: yarns must have positive rest length")
+    }
+    if !std.f32.is_finite(p.stay) || p.stay < 0.0 || p.stay > 1.0 {
+        fail err(ErrorKind.Verify,"drape: stay must be in 0..1")
+    }
+    if p.pin is .Some(target) {
+        if !drape_finite(target) { fail err(ErrorKind.Verify,"drape: non-finite pin") }
+    }
+    if p.support is .Plane { point, normal, clearance } {
+        let size = normal.length()
+        if !drape_finite(point) || !std.f32.is_finite(clearance) || !std.f32.is_finite(size) || size < 1.0e-8 {
+            fail err(ErrorKind.Verify,"drape: expected a finite support plane with an outward normal")
+        }
+        let n = normal.mul(1.0/size)
+        return DrapePoint3D { support: .Plane { point, normal: n, clearance }, ..p }
+    }
+    if p.support is .Capsule { a, b, radius } {
+        if !drape_finite(a) || !drape_finite(b) || !std.f32.is_finite(radius) || radius <= 0.0 {
+            fail err(ErrorKind.Verify,"drape: invalid capsule")
+        }
+    }
+    p
+}
+
+priv fn drape_contact(p: V3, s: DrapeSupport3D) -> V3 {
+    if s is .Plane { point, normal, clearance } {
+        let depth = clearance - p.sub(point).dot(normal)
+        if depth > 0.0 { return p.add(normal.mul(depth)) }
+    }
+    if s is .Capsule { a, b, radius } {
+        let axis = b.sub(a)
+        let size = axis.dot(axis)
+        let t = if size > 0.0 { std.num.clamp<f32>(p.sub(a).dot(axis)/size,0.0,1.0) } else { 0.0f32 }
+        let center = a.add(axis.mul(t))
+        let radial = p.sub(center)
+        let r2 = radial.dot(radial)
+        if r2 < radius*radius {
+            if r2 > 0.0 { return center.add(radial.mul(radius/std.f32.sqrt(r2))) }
+            // At the medial axis no unique closest point exists.
+            let side = if size == 0.0 { v3(1.0,0.0,0.0) }
+                else if axis.x*axis.x < 0.5*size { v3(0.0,axis.z,-axis.y).unit() }
+                else { v3(axis.y,-axis.x,0.0).unit() }
+            return center.add(side.mul(radius))
+        }
+    }
+    p
+}
+
+// Make the rest metric once. A hinge spans the two adjacent yarns.
+// Its harmonic pitch keeps the angular compliance well scaled on a taper.
+priv fn drape_yarn(mut net: DrapeNet, p: [V3], a: u64, b: u64, c: u64, ease: f32, alpha: f32) fails { Error } {
+    let length = p[b].sub(p[a]).length()
+    if !std.f32.is_finite(length) || length < 1.0e-8 {
+        fail err(ErrorKind.Verify,"drape: coincident or non-finite yarn endpoints")
+    }
+    net.yarns.push(DrapeYarn { a, b, length, extra: length*ease, alpha })
+    if c != b {
+        let next = p[c].sub(p[b]).length()
+        net.hinges.push(DrapeHinge { a, b, c, scale: 2.0*length*next/(length+next) })
+    }
+}
+
+priv fn drape_cell(mut net: DrapeNet, p: [V3], a: u64, b: u64, row: u64) -> f32 fails { Error } {
+    let c = a+row
+    let d = b+row
+    let u = p[b].sub(p[a]).add(p[d].sub(p[c])).mul(0.5)
+    let v = p[c].sub(p[a]).add(p[d].sub(p[b])).mul(0.5)
+    let area = u.cross(v).length()
+    let product = u.length()*v.length()
+    if !std.f32.is_finite(area) || area <= 0.0001*product {
+        fail err(ErrorKind.Verify,"drape: collapsed cell in the pattern")
+    }
+    net.cells.push(DrapeBias { a, b, c, d, cosine: u.dot(v)/product,
+                               scale: product/std.f32.sqrt(u.dot(u)+v.dot(v)) })
+    for i in [a,b,c,d] { net.weights[i] += area*0.25 }
+    area
+}
+
+priv fn drape_cut(mut net: DrapeNet, p: [V3], guides: [DrapePoint3D], d: Drape3D) -> f32 fails { Error } {
+    let cols = d.columns
+    let open = d.u is .Open
+    let total = 0.0f32
+    for i in 0..p.len {
+        let u = i%cols
+        let row = i-u
+        if !open || u+1 < cols {
+            let b = row+(u+1)%cols
+            let c = if open && u+2 == cols { b } else { row+(u+2)%cols }
+            drape_yarn(mut net,p,i,b,c,(guides[i].ease_u+guides[b].ease_u)*0.5,d.weft_compliance)?
+            if i+cols < p.len { total += drape_cell(mut net,p,i,b,cols)? }
+        }
+        if i+cols < p.len {
+            let b = i+cols
+            let c = if b+cols < p.len { b+cols } else { b }
+            drape_yarn(mut net,p,i,b,c,(guides[i].ease_v+guides[b].ease_v)*0.5,d.warp_compliance)?
+        }
+    }
+    // Lump each cell's mass to its four corners, including the wrap cell.
+    let area = total/net.cells.len().to_f32()
+    if !std.f32.is_finite(area) || area <= 0.0 {
+        fail err(ErrorKind.Verify,"drape: invalid pattern area")
+    }
+    for i in 0..p.len {
+        let mass = net.weights[i]
+        net.weights[i] = if guides[i].pin.is_some() { 0.0 } else { area/mass }
+    }
+    std.f32.sqrt(area)
+}
+
+// Extended position-based dynamics. Accumulate multipliers across the
+// alternating Gauss-Seidel sweeps of one prediction, never across steps.
+priv fn drape_stretch(mut e: DrapeYarn, mut p: Vec<V3>, w: [f32], load: f32, first: bool) {
+    if first { e.lambda = 0.0 }
+    let wa = w[e.a]
+    let wb = w[e.b]
+    if wa+wb == 0.0 { return }
+    let v = p[e.b].sub(p[e.a])
+    let len = v.length()
+    if len < 1.0e-9 { return }
+    let change = (e.length+load*e.extra-len-e.alpha*e.lambda)/(wa+wb+e.alpha)
+    e.lambda += change
+    let dp = v.mul(change/len)
+    p[e.a] = p[e.a].sub(dp.mul(wa))
+    p[e.b] = p[e.b].add(dp.mul(wb))
+}
+
+// Project the angle between the mid-edge tangents. A pair of diagonal
+// springs would also resist pure warp or weft extension and bias a fold
+// toward the triangulation. These gradients are perpendicular to each yarn.
+priv fn drape_shear(mut cell: DrapeBias, mut p: Vec<V3>, w: [f32], alpha: f32, first: bool) {
+    if first { cell.lambda = 0.0 }
+    let a = cell.a
+    let b = cell.b
+    let c = cell.c
+    let d = cell.d
+    let u = p[b].sub(p[a]).add(p[d].sub(p[c])).mul(0.5)
+    let v = p[c].sub(p[a]).add(p[d].sub(p[b])).mul(0.5)
+    let x = u.length()
+    let y = v.length()
+    if x < 1.0e-9 || y < 1.0e-9 { return }
+    let t = u.mul(1.0/x)
+    let r = v.mul(1.0/y)
+    let cosine = t.dot(r)
+    let du = r.sub(t.mul(cosine)).mul(0.5*cell.scale/x)
+    let dv = t.sub(r.mul(cosine)).mul(0.5*cell.scale/y)
+    let sum = du.add(dv)
+    let diff = du.sub(dv)
+    let mass = (w[a]+w[d])*sum.dot(sum)+(w[b]+w[c])*diff.dot(diff)
+    if mass <= 1.0e-12 { return }
+    let change = (cell.scale*(cell.cosine-cosine)-alpha*cell.lambda)/(mass+alpha)
+    cell.lambda += change
+    p[a] = p[a].sub(sum.mul(change*w[a]))
+    p[b] = p[b].add(diff.mul(change*w[b]))
+    p[c] = p[c].sub(diff.mul(change*w[c]))
+    p[d] = p[d].add(sum.mul(change*w[d]))
+}
+
+@derive(Copy)
+priv struct DrapeBendStep {
+    alpha: f32
+    elastic: f32
+    first: bool
+    last: bool
+}
+
+// The chord of the turn, |t1-t0| = 2 sin(angle/2), is well conditioned
+// through straight. It depends only on directions, even on a stretched yarn.
+// Bound the moment, then return the excess turn to the plastic rest angle
+// once per step. A turned piece can acquire a crease without becoming rigid.
+priv fn drape_bend(mut h: DrapeHinge, mut p: Vec<V3>, w: [f32], bend: DrapeBendStep) {
+    let alpha = bend.alpha
+    let elastic = bend.elastic
+    if bend.first { h.lambda = 0.0 }
+    let a = h.a
+    let b = h.b
+    let c = h.c
+    let left = p[b].sub(p[a])
+    let right = p[c].sub(p[b])
+    let x = left.length()
+    let y = right.length()
+    if x < 1.0e-9 || y < 1.0e-9 { return }
+    let u = left.mul(1.0/x)
+    let v = right.mul(1.0/y)
+    let diff = v.sub(u)
+    let turn = diff.length()
+    if turn < 1.0e-7 { return }
+    let n = diff.mul(1.0/turn)
+    let da = n.sub(u.mul(u.dot(n))).mul(h.scale/x)
+    let dc = n.sub(v.mul(v.dot(n))).mul(h.scale/y)
+    let middle = da.add(dc)
+    let mass = w[a]*da.dot(da)+w[b]*middle.dot(middle)+w[c]*dc.dot(dc)
+    let delta = (h.scale*(h.rest-turn)-alpha*h.lambda)/(mass+alpha)
+    let limit = h.scale*elastic/alpha
+    let next = std.num.clamp<f32>(h.lambda+delta,-limit,limit)
+    let change = next-h.lambda
+    h.lambda = next
+    p[a] = p[a].add(da.mul(change*w[a]))
+    p[b] = p[b].sub(middle.mul(change*w[b]))
+    p[c] = p[c].add(dc.mul(change*w[c]))
+    if bend.last {
+        let solved = std.num.clamp<f32>(turn+mass*change,0.0,2.0)
+        h.rest = std.num.clamp<f32>(h.rest,solved-elastic,solved+elastic)
+    }
+}
+
+priv fn drape_relax(mut net: DrapeNet, mut p: Vec<V3>, pattern: [V3], guides: [DrapePoint3D],
+                       pitch: f32, d: Drape3D) {
+    let previous = p.clone()
+    let elastic = 2.0*std.f32.sin(d.yield_rad*0.5)
+    let gravity = d.gravity.mul(pitch)
+    let w = net.weights.view_of()
+    for step in 0..d.steps {
+        // Introduce gathers progressively. Sudden end shortening traps
+        // one-cell corrugations before a long fold can take the load.
+        let load = std.num.min<f32>(1.0,4.0*(step+1).to_f32()/d.steps.to_f32())
+        for i in 0..p.len() {
+            if guides[i].pin is .Some(target) {
+                p[i] = if load == 1.0 { target } else { pattern[i].add(target.sub(pattern[i]).mul(load)) }
+            } else {
+                let at = p[i]
+                let drift = at.sub(previous[i]).mul(0.93)
+                previous[i] = at
+                let trial = at.add(drift).add(gravity)
+                p[i] = trial.add(pattern[i].sub(trial).mul(guides[i].stay))
+            }
+        }
+        for pass in 0..d.passes {
+            let back = (step+pass)%2 == 1
+            let first = pass == 0
+            let last = pass+1 == d.passes
+            let bend = DrapeBendStep { alpha: d.bend_compliance, elastic, first, last }
+            let turns = net.hinges.len()
+            let cells = net.cells.len()
+            let edges = net.yarns.len()
+            for k in 0..turns {
+                let j = if back { turns-1-k } else { k }
+                drape_bend(mut net.hinges[j],mut p,w,bend)
+            }
+            for k in 0..cells {
+                let j = if back { cells-1-k } else { k }
+                drape_shear(mut net.cells[j],mut p,w,d.shear_compliance,first)
+            }
+            for k in 0..edges {
+                let j = if back { edges-1-k } else { k }
+                drape_stretch(mut net.yarns[j],mut p,w,load,first)
+            }
+            for i in 0..p.len() {
+                if w[i] > 0.0 { p[i] = drape_contact(p[i],guides[i].support) }
+            }
+        }
+    }
+}
+
+// Accumulate the actual faces on physical vertices. The two copies at a
+// texture seam receive contributions from both sides, including at the hem.
+priv fn drape_normals(m: Mesh3D, p: [V3], ids: [u64]) -> Vec<V3> fails { Error } {
+    let normals = Vec.filled<V3>(p.len,v3(0.0,0.0,0.0))
+    for k in 0..m.indices.len()/3 {
+        let a = ids[m.indices[k*3].to_u64()]
+        let b = ids[m.indices[k*3+1].to_u64()]
+        let c = ids[m.indices[k*3+2].to_u64()]
+        let n = p[b].sub(p[a]).cross(p[c].sub(p[a]))
+        if n.dot(n) <= 0.0 {
+            fail err(ErrorKind.Verify,"drape: collapsed triangle")
+        }
+        for i in [a,b,c] { normals[i] = normals[i].add(n) }
+    }
+    for i in 0..p.len {
+        let len = normals[i].length()
+        if !std.f32.is_finite(len) || len <= 0.0 {
+            fail err(ErrorKind.Verify,"drape: degenerate or unreferenced surface vertex")
+        }
+        normals[i] = normals[i].mul(1.0/len)
+    }
+    normals
+}
+
+/// `columns` counts physical vertices. For .UVSeam write columns+1 vertices
+/// to each mesh row but just columns guides, omitting the repeated endpoint.
+/// The complete triangle list supplies the winding for the final normals.
+pub fn Mesh3D.drape(mut m: Mesh3D, d: Drape3D, points: [DrapePoint3D]) fails { Error } {
+    drape_controls(d)?
+    let n = m.positions.len()
+    let cols = d.columns
+    if cols < 2 || cols > n/2 || (cols == 2 && !(d.u is .Open)) {
+        fail err(ErrorKind.Verify,"drape: expected at least two rows and two columns (three for a loop)")
+    }
+    let split = d.u is .UVSeam
+    let stride = if split { cols+1 } else { cols }
+    let count = cols*(n/stride)
+    if n%stride != 0 || n/stride < 2 || m.normals.len() != n || m.uvs.len() != n ||
+       m.indices.len() == 0 || m.indices.len()%3 != 0 || (points.len != 0 && points.len != count) {
+        fail err(ErrorKind.Verify,"drape: incomplete grid, triangle list or guide field")
+    }
+    for index in m.indices {
+        if index.to_u64() >= n { fail err(ErrorKind.Verify,"drape: index outside the pattern") }
+    }
+    let ids = Vec.with_capacity<u64>(n)
+    let guides = Vec.with_capacity<DrapePoint3D>(count)
+    let pattern = Vec.with_capacity<V3>(count)
+    let compressed = false
+    for j in 0..n {
+        let index = j/stride*cols+(j%stride)%cols
+        ids.push(index)
+        if !drape_finite(m.positions[j]) || !drape_finite(m.normals[j]) ||
+           !std.f32.is_finite(m.uvs[j].u) || !std.f32.is_finite(m.uvs[j].v) {
+            fail err(ErrorKind.Verify,"drape: non-finite pattern vertex")
+        }
+        if j%stride == cols { continue }
+        let guide = if points.len == 0 { DrapePoint3D {} } else { drape_point(points[index])? }
+        if guide.pin is .Some(target) {
+            if target.sub(m.positions[j]).length() > 0.0 { compressed = true }
+        }
+        if guide.ease_u > 0.0 || guide.ease_v > 0.0 { compressed = true }
+        guides.push(guide)
+        pattern.push(m.positions[j])
+    }
+    let net = DrapeNet {
+        weights: Vec.filled(count,0.0)
+        yarns: Vec.with_capacity(2*count)
+        cells: Vec.with_capacity(count)
+        hinges: Vec.with_capacity(2*count)
+    }
+    let pitch = drape_cut(mut net,pattern,guides,d)?
+    if split {
+        for row in 0..n/stride {
+            let first = row*stride
+            if m.positions[first].sub(m.positions[first+cols]).length() > pitch*0.001 {
+                fail err(ErrorKind.Verify,"drape: UV seam endpoints must coincide")
+            }
+        }
+    }
+    let p = pattern.clone()
+    if compressed {
+        // A perfectly planar compressed sheet needs a symmetry break.
+        // This is an initial condition, never a force or a rest offset.
+        let noise = Noise { seed: d.seed }
+        let normal = drape_normals(m,pattern,ids)?
+        for i in 0..count {
+            if net.weights[i] == 0.0 { continue }
+            let imperfection = noise.signed((i%cols).to_i32(),(i/cols).to_i32(),0,0)
+            p[i] = p[i].add(normal[i].mul(0.01*pitch*imperfection))
+        }
+    }
+    drape_relax(mut net,mut p,pattern,guides,pitch,d)
+    let normals = drape_normals(m,p,ids)?
+    for i in 0..n {
+        m.positions[i] = p[ids[i]]
+        m.normals[i] = normals[ids[i]]
+    }
+}

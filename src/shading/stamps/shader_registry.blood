@@ -1,0 +1,422 @@
+/// Custom Metal shader registry: composable shader effects defined as MSL text + typed parameters
+/// in Blood, instead of a new `ShaderKind` enum case and another arm of the native kernel.
+///
+/// A `CustomShaderSpec` is a kernel source and its entry point. `CustomShaderSpec.source()`
+/// prepends `CUSTOM_MSL_PREAMBLE`, the one uniform every custom kernel sees — the same struct as
+/// `BmCustomUni` in `src/mac/shader_custom_internal.h`, field for field:
+///
+///     kernel void entry(device uchar4 *img [[buffer(0)]],
+///                       constant BmCustomUni &u [[buffer(1)]],
+///                       uint2 gid [[thread_position_in_grid]])
+///
+/// `gid` is local to the stamp's rect (pixel `u.x0 + gid.x, u.y0 + gid.y`, index
+/// `gy * u.stride + gx`). `u.params[16]` is the stamp's `CustomParams`; `u.time_s`, `u.alpha` and
+/// the point-space rect `u.rx, u.ry, u.rw_pt, u.rh_pt` come from the `ShaderInst`, and `u.zoom` is
+/// the camera zoom it was drawn under. Bytes are BGRA in memory: `uchar4(B, G, R, A)`.
+///
+/// For an HDR background use `device half4 *img [[buffer(0)]]` instead. Metal reflects the
+/// selected entry; its plate starts at zero and holds scene-linear RGBA, one half per channel.
+/// Stamp on the base, before any linear filters. Optional buffer(2) is a read-only snapshot
+/// of the same format. The shutter integrates this plate separately. AgX and the lens run
+/// once per output frame, then premultiplied Stage ink and pre-comps go over it in linear light.
+///
+/// On Metal, a base `half4` entry reading `texture2d<float, access::read> rays [[texture(10)]]`
+/// runs after Scene3D, before cards, shutter integration and grading. Requires a traced scene.
+/// `rays.read(uint2(gx, gy)).rg` gives nearest primary surface distance along the ray (world
+/// units, `1e30` if all samples miss) and mean camera-to-surface volume transmittance
+/// (air, mist and plume; 1 clear, 0 opaque). `const device half4 *src [[buffer(2)]]`
+/// snapshots the current linear plate before each such stamp, in stamp order.
+///
+/// A volumetric half4 stamp reads two 3D textures at slots 0 and 1. Its
+/// `<entry>_density` and `<entry>_light` kernels run before the stamp.
+/// Overlay kernels may declare a sampled texture(1) to read the scene-linear
+/// exposure underneath the ink, including Scene3D. Requires a linear plate.
+///
+/// Register a built-in shader once here (`custom_shader(id)`), give it typed parameters
+/// (`CustomParams` / `ink_trail_params`), and stamp it with `ShaderKind.custom(id, params)`. The
+/// host compiles and caches each spec by source + entry on first use
+/// (`shader_mac.m` / `shader_custom_mac.m`), so a film pays the compile once.
+namespace bloodshot.gpu
+
+/// The MSL every custom kernel is compiled with: the standard library, the namespace, and the
+/// uniform. Keep it field for field in step with `BmCustomUni` in `src/mac/shader_custom_mac.m`.
+pub const CUSTOM_MSL_PREAMBLE: str = "
+#include <metal_stdlib>
+using namespace metal;
+struct BmCustomUni {
+    uint w; uint h;
+    uint x0; uint y0;
+    uint rw; uint rh;
+    uint stride;
+    float scale;
+    float time_s; float alpha;
+    float rx; float ry;
+    float rw_pt; float rh_pt;
+    float params[16];
+    float zoom; float change[5];
+};
+inline float3 bm_to_lin(float3 c) {
+    return select(pow((c + 0.055f) / 1.055f, float3(2.4f)), c / 12.92f, c <= float3(0.04045f));
+}
+inline float3 bm_to_srgb(float3 c) {
+    c = clamp(c, 0.0f, 1.0f);
+    return select(1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f, c * 12.92f, c <= float3(0.0031308f));
+}
+inline uint bm_hash(uint x) {
+    x = (x ^ 61u) ^ (x >> 16u);
+    x *= 9u;
+    x = x ^ (x >> 4u);
+    x *= 668265261u;
+    return x ^ (x >> 15u);
+}
+inline uint bm_hash32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+inline float bm_u01(uint h) { return float(h >> 8u) * (1.0f / 16777216.0f); }
+inline float bm_ign(float2 c) { return fract(52.9829189f * fract(0.06711056f * c.x + 0.00583715f * c.y)); }
+"
+
+/// One custom shader: an id the film stamps, a name for diagnostics, its MSL kernel and its entry.
+pub struct CustomShaderSpec {
+    pub id: u32
+    pub name: str
+    pub entry: str
+    pub msl: str
+    /// Optional immutable data map at texture(0): unorm code values, mipmapped, origin top-left.
+    pub data_map: str = ""
+}
+
+/// The full MSL source to compile: the shared preamble followed by the kernel.
+pub fn CustomShaderSpec.source(spec: CustomShaderSpec) -> str {
+    "${CUSTOM_MSL_PREAMBLE}${spec.msl}"
+}
+
+/// Sixteen floats a custom kernel reads as `u.params`; builders never write past the end.
+@derive(Copy)
+pub struct CustomParams {
+    pub p: [f32; 16]
+}
+
+pub fn CustomParams.zero() -> CustomParams {
+    CustomParams { p: [0.0; 16] }
+}
+
+/// `c` with slot `ix` set to `v` (ignored past slot 15).
+@budget(max_heap_allocs: 0)
+pub fn CustomParams.set(c: CustomParams, ix: u64, v: f32) -> CustomParams {
+    let out = c
+    if ix < 16 { out.p[ix] = v }
+    out
+}
+
+/// `c` with four consecutive slots from `ix` set to `rgba` (r, g, b, a).
+@budget(max_heap_allocs: 0)
+pub fn CustomParams.color(c: CustomParams, ix: u64, rgba: ui.Color) -> CustomParams {
+    let out = c.set(ix, rgba.r).set(ix + 1, rgba.g).set(ix + 2, rgba.b).set(ix + 3, rgba.a)
+    out
+}
+
+/// `c` with slots `ix` and `ix + 1` set to `x` and `y`.
+@budget(max_heap_allocs: 0)
+pub fn CustomParams.vec2(c: CustomParams, ix: u64, x: f32, y: f32) -> CustomParams {
+    let out = c.set(ix, x).set(ix + 1, y)
+    out
+}
+
+/// `c` with four consecutive slots from `ix` set to `a, b, c, d`.
+@budget(max_heap_allocs: 0)
+pub fn CustomParams.vec4(c: CustomParams, ix: u64, a: f32, b: f32, cx: f32, d: f32) -> CustomParams {
+    let out = c.set(ix, a).set(ix + 1, b).set(ix + 2, cx).set(ix + 3, d)
+    out
+}
+
+/// The raw 16 floats to hand `ShaderKind.Custom`.
+@budget(max_heap_allocs: 0)
+pub fn CustomParams.raw(c: CustomParams) -> [f32; 16] {
+    c.p
+}
+
+// ── Built-in composable shaders ───────────────────────────────────────────────────────────────
+
+/// `ink_trail`: a crimson stipple/mist wake that follows a quadratic Bézier.
+pub const CUSTOM_SHADER_INK_TRAIL: u32 = 1u32
+
+/// Parameters of `ink_trail` (`ink_trail_params`): the curve, then its look.
+///
+/// - slots 0..5: `p0.x, p0.y, p1.x, p1.y, p2.x, p2.y` (points, rect-local);
+/// - slot 6: trail width in points;
+/// - slot 7: cool-off exponent — 0 keeps the wake to the end, 2 fades it hard into the tail;
+/// - slot 8: stipple seed;
+/// - slots 9..12: straight ink `r, g, b, a`.
+@budget(max_heap_allocs: 0)
+pub fn ink_trail_params(
+    p0_x: f32,
+    p0_y: f32,
+    p1_x: f32,
+    p1_y: f32,
+    p2_x: f32,
+    p2_y: f32,
+    width_pt: f32,
+    cool_alpha: f32,
+    seed: f32,
+    rgba: ui.Color,
+) -> CustomParams {
+    let base = CustomParams.zero()
+        .vec2(0, p0_x, p0_y)
+        .vec2(2, p1_x, p1_y)
+        .vec2(4, p2_x, p2_y)
+        .set(6, width_pt)
+        .set(7, cool_alpha)
+        .set(8, seed)
+    base.color(9, rgba)
+}
+
+/// The `ink_trail` kernel. A 24-segment quadratic Bézier polyline gives every pixel its distance to
+/// the curve and its parameter `t`; inside `half_w` a drifting 3 pt hash cell makes the stipple,
+/// `t` fades the wake (toward the end when `cool_alpha` is larger) and the ink is mixed over the
+/// pixel. A pixel past the rect or outside the width is left bit for bit alone.
+pub const INK_TRAIL_MSL: str = "
+kernel void ink_trail_pass(
+    device uchar4 *img [[buffer(0)]],
+    constant BmCustomUni &u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x;
+    uint gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    float2 lo = float2((float(gx) + 0.5) / u.scale - u.rx, (float(gy) + 0.5) / u.scale - u.ry);
+    if (lo.x < 0.0 || lo.y < 0.0 || lo.x > u.rw_pt || lo.y > u.rh_pt) return;
+    float half_w = max(u.params[6], 0.0) * 0.5;
+    if (half_w <= 0.0) return;
+    float2 p0 = float2(u.params[0], u.params[1]);
+    float2 p1 = float2(u.params[2], u.params[3]);
+    float2 p2 = float2(u.params[4], u.params[5]);
+    float cool = clamp(u.params[7], 0.0, 4.0);
+    float3 ink = clamp(float3(u.params[9], u.params[10], u.params[11]), 0.0, 1.0);
+    float best = 1.0e9;
+    float bt = 0.0;
+    for (int i = 0; i <= 24; i++) {
+        float t = float(i) / 24.0;
+        float2 q = mix(mix(p0, p1, t), mix(p1, p2, t), t);
+        float d = length(lo - q);
+        if (d < best) { best = d; bt = t; }
+    }
+    if (best > half_w) return;
+    float2 cell = floor((lo + float2(u.time_s * 2.0, u.time_s * 1.3)) / 3.0) + u.params[8];
+    float h = fract(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
+    float mist = 0.55 + 0.45 * h;
+    float core = 1.0 - smoothstep(half_w * 0.35, half_w, best);
+    float u_fade = 1.0f - clamp(bt, 0.0f, 1.0f);
+    float fade = (cool <= 0.0f) ? 1.0f : ((u_fade <= 0.0f) ? 0.0f : pow(u_fade, cool));
+    float a = clamp(u.alpha, 0.0f, 1.0f) * core * mist * (0.35f + 0.65f * fade);
+    if (!(a > 0.004f)) return;
+    uint idx = gy * u.stride + gx;
+    uchar4 d8 = img[idx];
+    float3 dst = float3(float(d8.z), float(d8.y), float(d8.x)) / 255.0;
+    float3 out = mix(dst, ink, a);
+    img[idx] = uchar4(
+        uchar(clamp(out.z, 0.0, 1.0) * 255.0 + 0.5),
+        uchar(clamp(out.y, 0.0, 1.0) * 255.0 + 0.5),
+        uchar(clamp(out.x, 0.0, 1.0) * 255.0 + 0.5),
+        d8.w
+    );
+}
+"
+
+/// The `ink_trail` spec: the built-in example of a shader defined entirely in Blood.
+pub fn ink_trail_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_INK_TRAIL, name: "ink_trail", entry: "ink_trail_pass", msl: INK_TRAIL_MSL }
+}
+
+/// The spec of shader `id`, or `.None` when no built-in carries it.
+pub fn custom_shader(id: u32) -> Option<CustomShaderSpec> {
+    if id == CUSTOM_SHADER_ORB { return .Some(orb_spec()) }
+    if id == CUSTOM_SHADER_COMET_TRAIL { return .Some(comet_trail_spec()) }
+    if id == CUSTOM_SHADER_SHOCKWAVE { return .Some(shockwave_spec()) }
+    if id == CUSTOM_SHADER_ANAMORPHIC_FLARE { return .Some(anamorphic_flare_spec()) }
+    if id == CUSTOM_SHADER_CODEC_CRUNCH { return .Some(codec_crunch_spec()) }
+    if id == CUSTOM_SHADER_CUMULUS { return .Some(cumulus_spec()) }
+    if id == CUSTOM_SHADER_INK_TRAIL { return .Some(ink_trail_spec()) }
+    if id == CUSTOM_SHADER_LINEAR_MASK { return .Some(linear_mask_spec()) }
+    if id == CUSTOM_SHADER_BLOOD_RAIN { return .Some(blood_rain_spec()) }
+    if id == CUSTOM_SHADER_DISTORTION_WAVE { return .Some(distortion_wave_spec()) }
+    if id == CUSTOM_SHADER_DISTORTION_WAVE_LINEAR { return .Some(distortion_wave_linear_spec()) }
+    if id == CUSTOM_SHADER_LIGHTNING { return .Some(crimson_lightning_spec()) }
+    .None
+}
+
+// ── linear_mask: a per-pixel vertical linear window (a mechanical odometer drum) ───────────────
+
+/// `linear_mask`: the compositor's `mask-image: linear-gradient(to bottom, ...)` as a kernel.
+///
+/// Every pixel of the stamp's rect keeps `m` of its ink, where `m` is 0 at the top edge, ramps
+/// linearly up between the top two stops, holds 1 between the inner stops, ramps back down
+/// between the bottom two and is 0 at the bottom edge. A rolling figure inside a window on those
+/// stops dissolves into the ground pixel by pixel at its top and bottom while its middle stays
+/// at full ink, which is what makes a wheel read as a drum instead of a fading glyph.
+pub const CUSTOM_SHADER_LINEAR_MASK: u32 = 2u32
+
+/// The CSS stops of the sheet's roll window (`.bs-roll`): ink is whole over `[0.34, 0.66]` of the
+/// window and gone at `[0.04, 0.96]`, so it never flashes on at a hard edge.
+pub const LINEAR_MASK_S0: f32 = 0.04
+pub const LINEAR_MASK_S1: f32 = 0.34
+pub const LINEAR_MASK_S2: f32 = 0.66
+pub const LINEAR_MASK_S3: f32 = 0.96
+
+/// Parameters of `linear_mask`: the four stops, the ground the mask fades into, and whether the
+/// pixels are premultiplied (a transparent pre-comp layer) or straight over an opaque ground.
+///
+/// - slots 0..3: `s0, s1, s2, s3` — the gradient's stops as fractions of the rect's height;
+/// - slots 4..7: the ground's linear `r, g, b, a` (packed for caller inspection; the kernel blends `slots 9..11` in sRGB bytes);
+/// - slot 8: 1 when the pixels carry premultiplied alpha, 0 for straight-over-ground;
+/// - slots 9..11: that ground as its exact sRGB bytes, so `m = 0` writes it back bit for bit.
+@budget(max_heap_allocs: 0)
+pub fn linear_mask_params(s0: f32, s1: f32, s2: f32, s3: f32, bg: ui.Color, premul_alpha: bool) -> CustomParams {
+    let flag: f32 = if premul_alpha { 1.0 } else { 0.0 }
+    CustomParams.zero()
+        .set(0, s0)
+        .set(1, s1)
+        .set(2, s2)
+        .set(3, s3)
+        .color(4, bg)
+        .set(8, flag)
+        .set(9, ui.linear_to_srgb_u8(bg.r).to_f32())
+        .set(10, ui.linear_to_srgb_u8(bg.g).to_f32())
+        .set(11, ui.linear_to_srgb_u8(bg.b).to_f32())
+}
+
+/// The sheet's own roll window (`.bs-roll`'s `mask-image`) over `bg`: whole ink over the middle
+/// 32% of the slot (`[0.34, 0.66]`), gone at 4% and 96%, opaque-ground mode.
+@budget(max_heap_allocs: 0)
+pub fn odometer_mask_params(bg: ui.Color) -> CustomParams {
+    linear_mask_params(LINEAR_MASK_S0, LINEAR_MASK_S1, LINEAR_MASK_S2, LINEAR_MASK_S3, bg, false)
+}
+
+/// The `linear_mask` kernel. `v` is the pixel's own fraction of the rect's height, so the ramp is
+/// exact per device row whatever the camera's scale. In opaque-ground mode it mixes sRGB bytes
+/// directly toward `params[9..11]` with a 1-LSB TPDF dither so a dark fade never bands. `m >= 0.9999`
+/// returns before touching the pixel, keeping the crisp middle bit for bit identical, and `m <= 0.0001`
+/// writes the ground's own bytes back so nothing of the masked figure can survive.
+pub const LINEAR_MASK_MSL: str = "
+inline uint lm_pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+inline float lm_tpdf(uint2 g) {
+    float white = bm_u01(lm_pcg(lm_pcg(g.x) + g.y));
+    return bm_ign(float2(float(g.x), float(g.y))) - white;
+}
+kernel void linear_mask_pass(
+    device uchar4 *img [[buffer(0)]],
+    constant BmCustomUni &u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    const uint gx = u.x0 + gid.x;
+    const uint gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    const float y_pt = (float(gy) + 0.5f) / max(u.scale, 0.0001f);
+    const float v = (y_pt - u.ry) / max(u.rh_pt, 0.001f);
+    const float s0 = u.params[0]; const float s1 = u.params[1];
+    const float s2 = u.params[2]; const float s3 = u.params[3];
+    const float top_m = clamp((v - s0) / max(s1 - s0, 0.0001f), 0.0f, 1.0f);
+    const float bot_m = clamp((s3 - v) / max(s3 - s2, 0.0001f), 0.0f, 1.0f);
+    const float m = top_m * bot_m * clamp(u.alpha, 0.0f, 1.0f);
+    if (m >= 0.9999f) return;
+    const uint idx = gy * u.stride + gx;
+    const uchar4 d8 = img[idx];
+    if (u.params[8] > 0.5f) {
+        const float3 c = float3(float(d8.z), float(d8.y), float(d8.x)) * m;
+        const float a = float(d8.w) * m;
+        img[idx] = uchar4(
+            uchar(clamp(c.z, 0.0f, 255.0f) + 0.5f),
+            uchar(clamp(c.y, 0.0f, 255.0f) + 0.5f),
+            uchar(clamp(c.x, 0.0f, 255.0f) + 0.5f),
+            uchar(clamp(a, 0.0f, 255.0f) + 0.5f)
+        );
+        return;
+    }
+    if (m <= 0.0001f) {
+        img[idx] = uchar4(uchar(u.params[11]), uchar(u.params[10]), uchar(u.params[9]), d8.w);
+        return;
+    }
+    const float3 g_srgb = float3(u.params[9], u.params[10], u.params[11]);
+    const float3 d_srgb = float3(float(d8.z), float(d8.y), float(d8.x));
+    if (all(abs(d_srgb - g_srgb) <= 0.5f)) return;
+    const float3 enc = mix(g_srgb, d_srgb, m);
+    const float dith = lm_tpdf(uint2(gx, gy));
+    img[idx] = uchar4(
+        uchar(clamp(enc.z + dith + 0.5f, 0.0f, 255.0f)),
+        uchar(clamp(enc.y + dith + 0.5f, 0.0f, 255.0f)),
+        uchar(clamp(enc.x + dith + 0.5f, 0.0f, 255.0f)),
+        d8.w
+    );
+}
+"
+
+/// The `linear_mask` spec: a film's odometer window, defined in Blood like any other shader.
+pub fn linear_mask_spec() -> CustomShaderSpec {
+    CustomShaderSpec { id: CUSTOM_SHADER_LINEAR_MASK, name: "linear_mask", entry: "linear_mask_pass", msl: LINEAR_MASK_MSL }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.gpu: CustomParams builders fill typed slots and never write past 16" {
+    let c = CustomParams.zero()
+        .set(0, 3.5)
+        .vec2(1, 10.0, 20.0)
+        .vec4(3, 1.0, 2.0, 3.0, 4.0)
+        .color(7, ui.Color { r: 0.1, g: 0.2, b: 0.3, a: 0.4 })
+    let p = c.raw()
+    assert p[0] == 3.5 && p[1] == 10.0 && p[2] == 20.0 && p[3] == 1.0 && p[4] == 2.0 && p[5] == 3.0 && p[6] == 4.0
+    assert p[7] == 0.1 && p[8] == 0.2 && p[9] == 0.3 && p[10] == 0.4
+    let past = CustomParams.zero().set(15, 9.0).set(16, 5.0).set(99, 1.0)
+    assert past.raw()[15] == 9.0 && past.raw()[0] == 0.0
+}
+
+test "bloodshot.gpu: ink_trail_params packs the curve, its look and its ink, and the spec has the shared uniform" {
+    let c = ink_trail_params(20.0, 140.0, 160.0, 20.0, 300.0, 140.0, 10.0, 2.0, 7.0, ui.Color { r: 0.86, g: 0.12, b: 0.23, a: 1.0 })
+    let p = c.raw()
+    assert p[0] == 20.0 && p[1] == 140.0 && p[2] == 160.0 && p[3] == 20.0 && p[4] == 300.0 && p[5] == 140.0
+    assert p[6] == 10.0 && p[7] == 2.0 && p[8] == 7.0 && p[9] == 0.86 && p[10] == 0.12 && p[11] == 0.23 && p[12] == 1.0
+    let spec = ink_trail_spec()
+    assert spec.id == CUSTOM_SHADER_INK_TRAIL && spec.entry == "ink_trail_pass" && spec.name == "ink_trail"
+    let src = spec.source()
+    assert src.contains("struct BmCustomUni") && src.contains("ink_trail_pass") && src.contains("params[16]")
+    assert custom_shader(CUSTOM_SHADER_INK_TRAIL) is .Some(_) && custom_shader(999u32) is .None
+}
+test "bloodshot.gpu: odometer_mask_params carries the sheet's four stops, its ground and opaque mode" {
+    let bg = ui.Color.srgb(10u8, 10u8, 10u8, 1.0)
+    let p = odometer_mask_params(bg).raw()
+    assert p[0] == 0.04 && p[1] == 0.34 && p[2] == 0.66 && p[3] == 0.96
+    assert absf_bits(p[4] - bg.r) && absf_bits(p[5] - bg.g) && absf_bits(p[6] - bg.b) && p[7] == 1.0
+    assert p[8] == 0.0
+    // The ground's own sRGB bytes ride along, so m = 0 can write it back exactly.
+    assert p[9] == 10.0 && p[10] == 10.0 && p[11] == 10.0
+    // Premultiplied mode is the same stops with the flag raised: a pre-comp layer's alpha rides m.
+    let pre = linear_mask_params(0.1, 0.2, 0.8, 0.9, bg, true).raw()
+    assert pre[8] == 1.0 && pre[0] == 0.1 && pre[1] == 0.2 && pre[2] == 0.8 && pre[3] == 0.9
+    assert pre[4] == p[4] && pre[9] == 10.0
+}
+
+test "bloodshot.gpu: linear_mask_spec is a first-class registered shader over the shared uniform" {
+    let spec = linear_mask_spec()
+    assert spec.id == CUSTOM_SHADER_LINEAR_MASK && spec.name == "linear_mask" && spec.entry == "linear_mask_pass"
+    assert CUSTOM_SHADER_LINEAR_MASK == 2u32 && CUSTOM_SHADER_LINEAR_MASK != CUSTOM_SHADER_INK_TRAIL
+    let src = spec.source()
+    assert src.contains("struct BmCustomUni") && src.contains("linear_mask_pass") && src.contains("params[16]")
+    // The kernel holds the crisp middle out of the pixel and writes the ground back at zero.
+    assert src.contains("m >= 0.9999f") && src.contains("m <= 0.0001f") && src.contains("lm_tpdf") && src.contains("bm_hash32")
+    assert !src.contains("lm_to_lin") && !src.contains("lm_to_srgb") && !src.contains("lm_ign")
+    assert src.contains("u.params[8] > 0.5f")
+    assert custom_shader(CUSTOM_SHADER_LINEAR_MASK) is .Some(_)
+    assert custom_shader(CUSTOM_SHADER_INK_TRAIL) is .Some(_) && custom_shader(999u32) is .None
+}
+
+priv fn absf_bits(d: f32) -> bool { if d < 0.0 { 0.0 - d < 0.00001 } else { d < 0.00001 } }

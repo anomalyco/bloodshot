@@ -1,0 +1,456 @@
+/// Internal per-style painters and shared run/mask helpers for `src/text/reveal.blood`.
+namespace bloodshot
+
+/// Resolved line geometry, style, and evaluation time shared across `rv_*` painters.
+priv struct RevealCtx {
+    x: f32
+    y: f32
+    w: f32
+    full_w: f32
+    tb: TypeBox
+    ink: ui.Color
+    t_ns: u64
+}
+
+/// Geometry, style, and clip mask for a single emitted gliding text run.
+priv struct RevealRun {
+    x: f32
+    y: f32
+    w: f32
+    tb: TypeBox
+    ink: ui.Color
+    mask: u64
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_full_run(ctx: RevealCtx, y: f32, ink: ui.Color, mask: u64) -> RevealRun {
+    RevealRun { x: ctx.x, y, w: ctx.full_w, tb: ctx.tb, ink, mask }
+}
+
+/// Vertical feather veil parameters for `rv_veil`.
+@derive(Copy)
+priv struct RevealVeil {
+    x: f32
+    floor_y: f32
+    w: f32
+    fh: f32
+    bg: ui.Color
+    strength: f32
+}
+
+/// Byte span and optical-size parameters for incremental milli-em measurement.
+@derive(Copy)
+priv struct RvSpan { b0: u64, b1: u64, face: u8, opt: f32 }
+
+/// Running milli-em advance and codepoint index for a single forward grapheme scan.
+@derive(Copy)
+priv struct RvCursor { milli: f32, cp: u64 }
+
+priv struct RvRollUp { ctx: RevealCtx, at_ns: u64, sp: ui.motion.Spring, lift_em: f32 }
+priv struct RvInkSweep { ctx: RevealCtx, at_ns: u64, dur_ns: u64, hot: ui.Color }
+priv struct RvLetterRise { ctx: RevealCtx, at_ns: u64, lag_ms: u64, sp: ui.motion.Spring, bg: ui.Color }
+priv struct RvKerningSnap { ctx: RevealCtx, at_ns: u64, dur_ns: u64, spread_em: f32, hot: ui.Color }
+priv struct RvSpringPop { ctx: RevealCtx, at_ns: u64, sp: ui.motion.Spring, lift_pt: f32, hot: ui.Color }
+priv struct RvOdometer { ctx: RevealCtx, at_ns: u64, dur_ns: u64, stagger_ms: u64 }
+
+// ── Shared run + mask primitives ───────────────────────────────────────────────────────────────
+
+/// One gliding (`loose = 1`) run of `s` with precomputed box width `run.w`, clipped to `run.mask` (`0` = none).
+priv fn rv_run_w(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, run: RevealRun) {
+    if s.len == 0 || run.ink.a <= 0.002 { return }
+    let g = stage.place_at(mut v, key, run.x, run.y, run.w, run.tb.lh)
+    let font = ui.Font.sized(run.tb.pt, run.tb.face)
+    let txt_st = v.style(ui.Style { font: font, color: .Some(run.ink) })
+    v.text_box("t", s, ui.Sizing.Fixed { pt: run.w }, ui.Sizing.Fixed { pt: run.tb.lh }, txt_st)
+    stage.glide_last(v)
+    if run.mask != 0 { stage.mask_last(v, run.mask) }
+    v.end(move g)
+}
+
+/// One gliding (`loose = 1`) run of `s`, measuring its box width from `s` and `run.tb`.
+priv fn rv_run(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, run: RevealRun) {
+    if s.len == 0 || run.ink.a <= 0.002 { return }
+    let w = text_w(s, run.tb.pt, run.tb.face) + 2.0
+    rv_run_w(mut v, mut stage, key, s, RevealRun { w, ..run })
+}
+
+/// An unfilled box at `r` whose bits mask text (`Stage.mask_last`).
+/// Routed through `Stage.place_at` so negative coordinates stay signed inside a bleed scope.
+priv fn rv_mask(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, r: ui.Rect) -> u64 {
+    let nw = ui.nonneg_f32(r.w)
+    let nh = ui.nonneg_f32(r.h)
+    let g = stage.place_at(mut v, key, r.x, r.y, nw, nh)
+    let mb = v.open_col("m", ui.Box { w: ui.Sizing.Fixed { pt: nw }, h: ui.Sizing.Fixed { pt: nh }, gap: 0.0 })
+    let bits = last_node_bits(v)
+    v.end(move mb)
+    v.end(move g)
+    bits
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_offset_at(offsets: [f32], cp: u64, fallback: f32) -> f32 {
+    if cp < offsets.len && std.f32.is_finite(offsets[cp]) { offsets[cp] } else { fallback }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_has_span(offsets: [f32], cp0: u64, cp1: u64) -> bool {
+    cp0 < offsets.len && cp1 < offsets.len && std.f32.is_finite(offsets[cp0]) && std.f32.is_finite(offsets[cp1])
+}
+
+/// Half-point-snapped boundary at byte offset `b` in a line of length `s_len` set at `x` with
+/// cumulative advance `adv` pt, adding a `0.12 em` overhang at both ends for side bearings.
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_edge_at(x: f32, tb: TypeBox, b: u64, s_len: u64, adv: f32) -> f32 {
+    if b == 0 { return rv_half_pt(x - 0.12 * tb.pt) }
+    if b >= s_len { return rv_half_pt(x + adv + 0.12 * tb.pt) }
+    rv_half_pt(x + adv)
+}
+
+/// Advances both `cur.milli` and `cur.cp` across `s[span.b0..span.b1]`, matching `sf_advance`
+/// in a single forward pass.
+@budget(max_heap_allocs: 0)
+priv fn rv_step_milli(s: str, span: RvSpan, mut cur: RvCursor) {
+    let i = span.b0
+    while i < span.b1 {
+        let (cp, n) = utf8_decode(s, i, span.b1)
+        cur.milli = cur.milli + sf_glyph_adv(span.face, cp, span.opt)
+        cur.cp += 1
+        i += n
+    }
+}
+
+/// True when grapheme `s[b0..b1]` is a single Unicode whitespace scalar (preserving combining marks).
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_is_space(s: str, b0: u64, b1: u64) -> bool {
+    b1 == b0 + std.text.scalar_len(s.byte(b0)) && std.text.is_whitespace(s.decode_char(b0).c)
+}
+
+/// The hand-over at `lock_ns`: the whole-word run's alpha (fading in first) and the per-glyph
+/// parts' alpha (holding, then fading out once the word is opaque).
+@budget(max_heap_allocs: 0)
+priv fn rv_merge(t_ns: u64, lock_ns: u64) -> (f32, f32) {
+    let word = smoother(ramp(t_ns, lock_ns, ms(RV_XFADE_MS)))
+    let parts = 1.0 - smoother(ramp(t_ns, lock_ns + ms(RV_XFADE_MS), ms(RV_MERGE_MS)))
+    (word, parts)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn rv_quart_out(u: f32) -> f32 {
+    let k = 1.0 - ui.clamp01(u)
+    1.0 - k * k * k * k
+}
+
+// ── RollUp ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn rv_roll_up(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, p: RvRollUp) {
+    let ctx = p.ctx
+    if ctx.t_ns <= p.at_ns { return }
+    let u = spring01(ctx.t_ns, p.at_ns, p.sp)
+    let a = smoother(ramp(ctx.t_ns, p.at_ns, ms(RV_FADE_IN_MS + 50)))
+    let rest = p.at_ns + spring_rest_ns(p.sp)
+    let slot = if ctx.t_ns < rest {
+        let pad = 0.12 * ctx.tb.pt + 2.0
+        rv_mask(mut v, mut stage, "${key}_slot", ui.Rect.new(ctx.x - pad, ctx.y - 2.0, ctx.w + 2.0 * pad, ctx.tb.lh + 4.0))
+    } else {
+        0
+    }
+    let ry = ctx.y + (1.0 - u) * p.lift_em * ctx.tb.lh
+    rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ry, with_alpha(ctx.ink, ctx.ink.a * a), slot))
+}
+
+// ── InkSweep ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn rv_ink_sweep(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, p: RvInkSweep) {
+    let ctx = p.ctx
+    if ctx.t_ns <= p.at_ns { return }
+    let r = ramp(ctx.t_ns, p.at_ns, p.dur_ns)
+    let prog = 1.0 - (1.0 - r) * (1.0 - r) * (1.0 - r)
+    let x_l = rv_half_pt(ctx.x - 0.12 * ctx.tb.pt - 1.0)
+    let x_r = ctx.x + ctx.w + 0.12 * ctx.tb.pt + 1.0
+    let x_e = x_l + (x_r - x_l) * prog
+    let top = ctx.y - 2.0
+    let h = ctx.tb.lh + 4.0
+    let a_in = smoother(ramp(ctx.t_ns, p.at_ns, ms(RV_FADE_IN_MS)))
+    let base_clip = if r < 1.0 {
+        rv_mask(mut v, mut stage, "${key}_wm", ui.Rect.new(x_l, top, x_e - x_l, h))
+    } else {
+        0
+    }
+    rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y, with_alpha(ctx.ink, ctx.ink.a * a_in), base_clip))
+    // The specular leading edge: a bright core with a softer trailing halo, riding the wipe
+    // front and cooling away once it reaches the end of the line.
+    let env = smoother(ramp(ctx.t_ns, p.at_ns, ms(60))) *
+        (1.0 - smoother(ramp(ctx.t_ns, p.at_ns + p.dur_ns, ms(RV_SWEEP_COOL_MS))))
+    if env <= 0.002 { return }
+    let band = 0.55 * ctx.tb.pt
+    let core_l = std.num.max<f32>(x_l, x_e - band)
+    let halo_l = std.num.max<f32>(x_l, x_e - band * 2.6)
+    let halo = rv_mask(mut v, mut stage, "${key}_hm", ui.Rect.new(halo_l, top, core_l - halo_l, h))
+    let halo_ink = with_alpha(mix_color(ctx.ink, p.hot, 0.55), ctx.ink.a * env)
+    rv_run_w(mut v, mut stage, "${key}_halo", s, rv_full_run(ctx, ctx.y, halo_ink, halo))
+    let core = rv_mask(mut v, mut stage, "${key}_cm", ui.Rect.new(core_l, top, x_e - core_l, h))
+    rv_run_w(mut v, mut stage, "${key}_core", s, rv_full_run(ctx, ctx.y, with_alpha(p.hot, ctx.ink.a * env), core))
+}
+
+// ── LetterRise ─────────────────────────────────────────────────────────────────────────────────
+
+/// Vertical feather veil in `veil.bg` (transparent -> `veil.strength`) whose bottom edge sits on `veil.floor_y`.
+/// Routed through `Stage.place_at` so negative coordinates stay signed inside a bleed scope.
+priv fn rv_veil(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, veil: RevealVeil) {
+    if veil.strength <= 0.008 || veil.w <= 0.2 || veil.fh <= 0.2 { return }
+    let ww = ui.nonneg_f32(veil.w + 1.0)
+    let g = stage.place_at(mut v, key, veil.x - 0.5, veil.floor_y - veil.fh, ww, ui.nonneg_f32(veil.fh))
+    let grad = ui.Gradient {
+        from: with_alpha(veil.bg, 0.0)
+        to: with_alpha(veil.bg, ui.clamp01(veil.strength))
+        vertical: true
+    }
+    v.stack("fv", ui.Box {
+        style: v.style(ui.Style { overlay: true, gradient: .Some(grad) })
+        w: ui.Sizing.Fixed { pt: ww }, h: ui.Sizing.Fixed { pt: veil.fh }
+    }) { mut _v => () }
+    v.end(move g)
+}
+
+priv fn rv_letter_rise(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    s: str,
+    p: RvLetterRise,
+    offsets: [f32],
+) {
+    let ctx = p.ctx
+    let tb = ctx.tb
+    if ctx.t_ns <= p.at_ns || s.len == 0 { return }
+    let lag = ms(p.lag_ms)
+    let seat = spring_rest_ns(p.sp)
+    let m_raw: u64 = if ctx.t_ns < p.at_ns + seat { 0 } else if lag == 0 { s.len } else { (ctx.t_ns - p.at_ns - seat) / lag + 1 }
+    let n: u64 = 0
+    let scan: u64 = 0
+    let m_byte: u64 = s.len
+    while scan < s.len {
+        if n == m_raw { m_byte = scan }
+        scan = s.next_grapheme(scan)
+        n += 1
+    }
+    if n == 0 { return }
+    if ctx.t_ns >= p.at_ns + lag * (n - 1) + seat + ms(RV_MERGE_MS) {
+        rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y, ctx.ink, 0))
+        return
+    }
+    let lift = 0.26 * tb.pt + 1.5
+    let base_y = ctx.y + tb.base_rel
+    let desc = 0.33 * tb.pt + 1.0
+    let floor_top = ctx.y - 0.30 * tb.pt - 2.0
+    let full_h = base_y + desc - floor_top
+    let fh = 0.23 * tb.pt + 2.0
+    // Leading run of seated clusters, owned by cluster 0's run (keyed `key`) from here on.
+    let m: u64 = if m_raw < n { m_raw } else { n }
+    let m_adv: f32 = if m >= 1 && m < n {
+        let m_cp = if offsets.len > 0 { utf8_codepoint_count(s[0..m_byte]) } else { 0u64 }
+        rv_offset_at(offsets, m_cp, sf_advance(s, 0, m_byte, tb.pt, tb.face))
+    } else { 0.0 }
+    let opt = sf_optical(tb.pt)
+    let cur = RvCursor { milli: 0.0, cp: 0 }
+    let b0: u64 = 0
+    let k: u64 = 0
+    while b0 < s.len {
+        let kon = p.at_ns + lag * k
+        if ctx.t_ns <= kon { break }
+        let b1 = s.next_grapheme(b0)
+        let adv0 = rv_offset_at(offsets, cur.cp, cur.milli * tb.pt / 1000.0)
+        let l = rv_edge_at(ctx.x, tb, b0, s.len, adv0)
+        rv_step_milli(s, RvSpan { b0, b1, face: tb.face, opt }, mut cur)
+        if k > 0 && k < m {
+            // Seated and merged into cluster 0: fade this column's run behind a zero-width mask.
+            let fade = 1.0 - ramp(ctx.t_ns, kon + seat, ms(RV_MERGE_MS))
+            if fade > 0.002 {
+                let z = rv_mask(mut v, mut stage, "${key}_m${k}", ui.Rect.new(l, floor_top, 0.0, full_h))
+                let run = rv_full_run(ctx, ctx.y, with_alpha(ctx.ink, ctx.ink.a * fade), z)
+                rv_run_w(mut v, mut stage, "${key}_${k}", s, run)
+            }
+        } else if k == 0 && m >= 1 {
+            let clip = if m >= n {
+                0
+            } else {
+                rv_mask(mut v, mut stage, "${key}_m0", ui.Rect.new(l, floor_top, rv_half_pt(ctx.x + m_adv) - l, full_h))
+            }
+            rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y, ctx.ink, clip))
+        } else {
+            let adv1 = rv_offset_at(offsets, cur.cp, cur.milli * tb.pt / 1000.0)
+            let r = rv_edge_at(ctx.x, tb, b1, s.len, adv1)
+            let u = spring01(ctx.t_ns, kon, p.sp)
+            let el = ramp(ctx.t_ns, kon, seat)
+            let floor_y = base_y + desc * smoother(ui.clamp01((el - 0.36) / 0.44))
+            let mh = floor_y - floor_top - 0.5
+            let mask_r = ui.Rect.new(l, floor_top, ui.nonneg_f32(r - l), if mh > 0.5 { mh } else { 0.5 })
+            let clip = rv_mask(mut v, mut stage, "${key}_m${k}", mask_r)
+            let a = smoother(ramp(ctx.t_ns, kon, ms(48)))
+            let run = rv_full_run(ctx, ctx.y + (1.0 - u) * lift, with_alpha(ctx.ink, ctx.ink.a * a), clip)
+            if k == 0 {
+                rv_run_w(mut v, mut stage, key, s, run)
+            } else {
+                rv_run_w(mut v, mut stage, "${key}_${k}", s, run)
+            }
+            if el < 0.99 {
+                let va = 1.0 - smoother(ui.clamp01((el - 0.66) / 0.32))
+                let veil = RevealVeil { x: l, floor_y, w: r - l, fh, bg: p.bg, strength: va * ctx.ink.a }
+                rv_veil(mut v, mut stage, "${key}_fv${k}", veil)
+            }
+        }
+        b0 = b1
+        k += 1
+    }
+}
+
+// ── KerningSnap ────────────────────────────────────────────────────────────────────────────────
+
+priv fn rv_kerning_snap(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    s: str,
+    p: RvKerningSnap,
+    offsets: [f32],
+) {
+    let ctx = p.ctx
+    let tb = ctx.tb
+    if ctx.t_ns <= p.at_ns || s.len == 0 { return }
+    let lock = p.at_ns + p.dur_ns
+    let glint = 0.6 * flash_decay(ctx.t_ns, lock, ms(30), ms(320))
+    let r = ramp(ctx.t_ns, p.at_ns, p.dur_ns)
+    let cool = mix_color(with_alpha(p.hot, ctx.ink.a), ctx.ink, smoother(r))
+    let c = mix_color(cool, with_alpha(p.hot, ctx.ink.a), glint)
+    let (word_a, parts_a) = rv_merge(ctx.t_ns, lock)
+    if word_a > 0.0 {
+        rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y, with_alpha(c, c.a * word_a), 0))
+    }
+    if parts_a <= 0.002 { return }
+    let n = rv_grapheme_count(s)
+    if n == 0 { return }
+    // Each grapheme is its own run (no clip, so no neighbour's overhang ever rides along), spread
+    // about the line's centre and snapping taut on a quartic ease.
+    let a = smoother(ui.clamp01(r / 0.28)) * parts_a
+    let spread = p.spread_em * tb.pt * (1.0 - rv_quart_out(r))
+    let mid = (n - 1).to_f32() * 0.5
+    let opt = sf_optical(tb.pt)
+    let cur = RvCursor { milli: 0.0, cp: 0 }
+    let b0: u64 = 0
+    let k: u64 = 0
+    while b0 < s.len {
+        let b1 = s.next_grapheme(b0)
+        let cp0 = cur.cp
+        let adv0 = rv_offset_at(offsets, cp0, cur.milli * tb.pt / 1000.0)
+        rv_step_milli(s, RvSpan { b0, b1, face: tb.face, opt }, mut cur)
+        if !rv_is_space(s, b0, b1) {
+            let xk = ctx.x + adv0 + (k.to_f32() - mid) * spread
+            let gk = with_alpha(c, c.a * a)
+            if rv_has_span(offsets, cp0, cur.cp) {
+                let gw = std.num.max<f32>(
+                    text_w(s[b0..b1], tb.pt, tb.face),
+                    ui.nonneg_f32(offsets[cur.cp] - offsets[cp0]),
+                ) + 2.0
+                rv_run_w(mut v, mut stage, "${key}_${k}", s[b0..b1], RevealRun { x: xk, y: ctx.y, w: gw, tb, ink: gk, mask: 0 })
+            } else {
+                rv_run(mut v, mut stage, "${key}_${k}", s[b0..b1], RevealRun { x: xk, y: ctx.y, w: 0.0, tb, ink: gk, mask: 0 })
+            }
+        }
+        b0 = b1
+        k += 1
+    }
+}
+
+// ── SpringPop ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn rv_spring_pop(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, p: RvSpringPop) {
+    let ctx = p.ctx
+    if ctx.t_ns <= p.at_ns { return }
+    let u = spring01(ctx.t_ns, p.at_ns, p.sp)
+    let a = smoother(ramp(ctx.t_ns, p.at_ns, ms(RV_FADE_IN_MS)))
+    let k = flash_decay(ctx.t_ns, p.at_ns + ms(RV_FADE_IN_MS / 2), ms(40), ms(RV_POP_GLINT_MS - RV_FADE_IN_MS / 2 - 40))
+    let c = with_alpha(mix_color(ctx.ink, p.hot, k * 0.85), ctx.ink.a * a)
+    rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y + (1.0 - u) * p.lift_pt, c, 0))
+}
+
+// ── Odometer ───────────────────────────────────────────────────────────────────────────────────
+
+@budget(max_heap_allocs: 0)
+priv fn rv_digit_str(k: u64) -> str {
+    match k % 10 { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9" }
+}
+
+priv fn rv_odometer(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    s: str,
+    p: RvOdometer,
+    offsets: [f32],
+) {
+    let ctx = p.ctx
+    let tb = ctx.tb
+    if ctx.t_ns <= p.at_ns || s.len == 0 { return }
+    let n = rv_grapheme_count(s)
+    let last = if n > 0 { n - 1 } else { 0 }
+    let (word_a, parts_a) = rv_merge(ctx.t_ns, p.at_ns + ms(p.stagger_ms) * last + p.dur_ns)
+    if word_a > 0.0 {
+        rv_run_w(mut v, mut stage, key, s, rv_full_run(ctx, ctx.y, with_alpha(ctx.ink, ctx.ink.a * word_a), 0))
+    }
+    if parts_a <= 0.002 { return }
+    let win_y = ctx.y + tb.cap_mid_rel - tb.cap * 0.5 - 0.18 * tb.pt
+    let win_h = tb.cap + 0.36 * tb.pt
+    let step = tb.cap + 0.30 * tb.pt
+    let opt = sf_optical(tb.pt)
+    let cur = RvCursor { milli: 0.0, cp: 0 }
+    let b0: u64 = 0
+    let i: u64 = 0
+    while b0 < s.len {
+        let ci = p.at_ns + ms(p.stagger_ms) * i
+        if ctx.t_ns <= ci { break }
+        let b1 = s.next_grapheme(b0)
+        let cp0 = cur.cp
+        let adv0 = rv_offset_at(offsets, cp0, cur.milli * tb.pt / 1000.0)
+        rv_step_milli(s, RvSpan { b0, b1, face: tb.face, opt }, mut cur)
+        if !rv_is_space(s, b0, b1) {
+            let xi = ctx.x + adv0
+            let wi = if rv_has_span(offsets, cp0, cur.cp) {
+                ui.nonneg_f32(offsets[cur.cp] - offsets[cp0])
+            } else {
+                sf_advance(s, b0, b1 - b0, tb.pt, tb.face)
+            }
+            let u = rv_quart_out(ramp(ctx.t_ns, ci, p.dur_ns))
+            let a_in = smoother(ramp(ctx.t_ns, ci, ms(RV_FADE_IN_MS)))
+            let spinning = ctx.t_ns < ci + p.dur_ns
+            let clip = if spinning {
+                let mr = ui.Rect.new(rv_half_pt(xi - 0.06 * tb.pt), win_y, wi + 0.12 * tb.pt, win_h)
+                rv_mask(mut v, mut stage, "${key}_w${i}", mr)
+            } else {
+                0
+            }
+            let ch = s.byte(b0)
+            if b1 - b0 == 1 && ch >= '0' && ch <= '9' {
+                let d = (ch - '0').to_u64()
+                // A reel of `RV_ODO_REEL` digits ending on `d`; a +-2 window stays alive at a hair of alpha
+                // while it spins, so digits leave by fading, never by vanishing mid-clip.
+                let pos = RV_ODO_REEL.to_f32() * u
+                let k0 = std.f32.floor(pos).to_u64()
+                let k_lo: u64 = if spinning { if k0 >= 2 { k0 - 2 } else { 0 } } else { RV_ODO_REEL }
+                let k_hi: u64 = if spinning { std.num.min<u64>(k0 + 3, RV_ODO_REEL + 1) } else { RV_ODO_REEL + 1 }
+                for j in k_lo..k_hi {
+                    let o = j.to_f32() - pos
+                    let vis = ui.clamp01(1.0 - o.abs())
+                    let al = if spinning { std.num.max<f32>(vis * vis * a_in * ctx.ink.a, 0.006) } else { ctx.ink.a * parts_a }
+                    let run = RevealRun { x: xi, y: ctx.y + o * step, w: 0.0, tb, ink: with_alpha(ctx.ink, al), mask: clip }
+                    rv_run(mut v, mut stage, "${key}_${i}_${j}", rv_digit_str(d + 10 + j - RV_ODO_REEL), run)
+                }
+            } else {
+                let ink_i = with_alpha(ctx.ink, ctx.ink.a * a_in * parts_a)
+                let run = RevealRun { x: xi, y: ctx.y + (1.0 - u) * step, w: 0.0, tb, ink: ink_i, mask: clip }
+                rv_run(mut v, mut stage, "${key}_${i}", s[b0..b1], run)
+            }
+        }
+        b0 = b1
+        i += 1
+    }
+}

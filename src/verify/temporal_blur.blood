@@ -1,0 +1,241 @@
+/// Shutter verification over the 4-frame sliding ring (`temporal.blood`): how a frame's fastest
+/// element reads through the shutter (`blur_strobe_risk`) and whether moving type will smear
+/// cleanly (`blur_snap_ghost`).
+namespace bloodshot
+
+/// Per-frame shutter timing and editorial-cut context for `lint_shutter_frame`.
+@derive(Copy)
+priv struct ShutterFrame {
+    f: u64
+    total_frames: u64
+    scale: f32
+    samples: SubSamples
+    deg: ShutterDeg
+    cut: CutWindow
+}
+
+/// Accumulated shutter-motion peaks and defect counts updated by `lint_shutter_frame`.
+@derive(Copy)
+priv struct ShutterTally {
+    max_step_px: f32 = 0.0
+    max_frame_px: f32 = 0.0
+    strobe_risk: u64 = 0
+    snap_ghost: u64 = 0
+}
+
+/// Checks how each frame's fastest element will read through the shutter:
+/// 1. `blur_strobe_risk`. With motion blur (`shutter_samples > 1`) the gap between neighbouring
+///    shutter samples (travel per frame x open fraction / samples, device px) must stay within
+///    `cfg.max_shutter_step_px`: 24 px of travel per frame at 2x / 180°, 96 px at 8x Hann, so a
+///    25..45 px After Effects whip under 8x passes and the same whip at 2x does not. Without blur
+///    the travel itself must stay within `cfg.max_unblurred_step_px` per frame.
+/// 2. `blur_snap_ghost` (blurred only): flags any moving visible text run with `loose < 0.99`.
+/// The frame pair across a declared editorial cut (`cut`) is not motion and is skipped.
+priv fn lint_shutter_frame(
+    ring: FrameRing,
+    sf: ShutterFrame,
+    cfg: VerifyConfig,
+    mut out: ShutterTally,
+    mut first_defect: Option<DefectHit>,
+) {
+    if !cfg.check_shutter { return }
+    let f = sf.f
+    let total_frames = sf.total_frames
+    let scale = sf.scale
+    let shutter_samples = sf.samples
+    let shutter_deg = sf.deg
+    let cut = sf.cut
+    let blurred = shutter_samples > 1u8 && shutter_deg > 0u16
+    let has_prev = f > 0 && !cut.here
+    let has_next = f + 1 < total_frames && !cut.ahead
+    // Per-frame travel -> the gap between two shutter samples (the whole frame step when unblurred).
+    let shutter_frac = if blurred { shutter_deg.to_f32() / 360.0 } else { 1.0 }
+    let inv_n = if blurred { 1.0 / shutter_samples.to_f32() } else { 1.0 }
+
+    if has_next {
+        let frame_max_step: f32 = 0.0
+        let frame_max_key: u64 = 0
+        for i in 0..ring.cur.len() {
+            let m = ring.cur[i]
+            if m.alpha <= 0.05 || m.r.w <= 0.0 || m.r.h <= 0.0 { continue }
+            if lookup_node(ring.next, ring.idx_next, m.key) is .Some(nxi) {
+                let nx = ring.next[nxi]
+                if nx.alpha <= 0.05 { continue }
+                let dx = nx.r.x - m.r.x
+                let dy = nx.r.y - m.r.y
+                let step = std.f32.sqrt(dx * dx + dy * dy) * shutter_frac * scale * inv_n
+                if step > frame_max_step {
+                    frame_max_step = step
+                    frame_max_key = m.key
+                }
+            }
+        }
+        for i in 0..ring.runs_cur.len() {
+            let r = ring.runs_cur[i]
+            if r.alpha <= 0.05 { continue }
+            if lookup_run(ring.runs_next, ring.ridx_next, r.key) is .Some(nxi) {
+                let nx = ring.runs_next[nxi]
+                if nx.alpha <= 0.05 { continue }
+                let dx = nx.x - r.x
+                let dy = nx.y - r.y
+                let step = std.f32.sqrt(dx * dx + dy * dy) * shutter_frac * scale * inv_n
+                if step > frame_max_step {
+                    frame_max_step = step
+                    frame_max_key = r.key
+                }
+            }
+        }
+        let frame_px = frame_max_step / (shutter_frac * inv_n)
+        if frame_px > out.max_frame_px { out.max_frame_px = frame_px }
+        if blurred {
+            if frame_max_step > out.max_step_px { out.max_step_px = frame_max_step }
+            if frame_max_step > cfg.max_shutter_step_px {
+                out.strobe_risk += 1
+                if first_defect is .None {
+                    first_defect = .Some(DefectHit {
+                        frame: f
+                        key: frame_max_key
+                        rule: ExtraRule.BlurStrobeRisk.slug()
+                        detail: {
+                            let d = "shutter sample step $frame_max_step px > ${cfg.max_shutter_step_px} px"
+                            d.push(" at ${shutter_samples.to_u64()}x ($frame_px px per frame;")
+                            d.push(" increase shutter_samples or reduce speed)")
+                            d
+                        }
+                    })
+                }
+            }
+        } else if frame_px > cfg.max_unblurred_step_px {
+            out.strobe_risk += 1
+            if first_defect is .None {
+                first_defect = .Some(DefectHit {
+                    frame: f
+                    key: frame_max_key
+                    rule: ExtraRule.BlurStrobeRisk.slug()
+                    detail: {
+                        let d = "$frame_px px per frame with no motion blur > ${cfg.max_unblurred_step_px} px"
+                        d.push(" (set shutter_samples >= 8 or reduce speed)")
+                        d
+                    }
+                })
+            }
+        }
+    }
+    if !blurred { return }
+
+    for i in 0..ring.runs_cur.len() {
+        let cur = ring.runs_cur[i]
+        if cur.alpha <= 0.05 || cur.loose >= 0.99 { continue }
+        let moved_prev = if has_prev {
+            match lookup_run(ring.runs_prev, ring.ridx_prev, cur.key) {
+                Option.Some(pi) => {
+                    let prev = ring.runs_prev[pi]
+                    prev.alpha > 0.05 && (((cur.x - prev.x) * scale).abs() > 0.02 || ((cur.y - prev.y) * scale).abs() > 0.02)
+                }
+                Option.None => false
+            }
+        } else {
+            false
+        }
+        let moved_next = if has_next {
+            match lookup_run(ring.runs_next, ring.ridx_next, cur.key) {
+                Option.Some(nxi) => {
+                    let nx = ring.runs_next[nxi]
+                    nx.alpha > 0.05 && (((nx.x - cur.x) * scale).abs() > 0.02 || ((nx.y - cur.y) * scale).abs() > 0.02)
+                }
+                Option.None => false
+            }
+        } else {
+            false
+        }
+        if moved_prev || moved_next {
+            out.snap_ghost += 1
+            if first_defect is .None {
+                first_defect = .Some(DefectHit {
+                    frame: f
+                    key: cur.key
+                    rule: ExtraRule.BlurSnapGhost.slug()
+                    detail: {
+                        let d = "moving TextRun under ${shutter_samples.to_u64()}x shutter has loose=${cur.loose}"
+                        d.push(" (< 0.99; causes double-edge snap ghost)")
+                        d
+                    }
+                    bbox: .Some(ui.Rect.new(cur.x, cur.y, cur.w, cur.h))
+                })
+            }
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn blur_test_run(key: u64, x: f32, y: f32, loose: f32, alpha: f32) -> TrackedRun {
+    TrackedRun {
+        key, x, y, w: 20.0, h: 12.0, has_clip: false, clip_w: 0.0, clip_h: 0.0,
+        vis_w: 20.0, vis_h: 12.0, size_milli: 16000u16, loose, alpha, align: 0u8,
+    }
+}
+
+priv fn blur_test_node(key: u64, x: f32, alpha: f32) -> TrackedNode {
+    TrackedNode { key, parent: 0u32, r: ui.Rect.new(x, 0.0, 12.0, 12.0), alpha, is_leaf: true, is_text: false, has_fill: true }
+}
+
+test "bloodshot.verify: lint_shutter_frame indexed lookup matches linear fallback on 500-node frame" {
+    let n: u64 = 500
+    let ring = FrameRing.new(n + 8)
+    for i in 0..n {
+        let k = i * 7 + 1
+        let a: f32 = if i == 3 { 0.02 } else { 1.0 }
+        let jump: f32 = if i == 420 { 60.0 } else { 1.0 }
+        ring.prev.push(blur_test_node(k, i.to_f32(), a))
+        ring.cur.push(blur_test_node(k, i.to_f32() + 1.0, a))
+        if i != 17 { ring.next.push(blur_test_node(k, i.to_f32() + 1.0 + jump, a)) }
+        let loose: f32 = if i == 250 { 0.5 } else { 1.0 }
+        let rdx: f32 = if i == 300 { 0.0 } else { 1.0 }
+        ring.runs_prev.push(blur_test_run(k + 10000, i.to_f32(), 0.0, loose, a))
+        ring.runs_cur.push(blur_test_run(k + 10000, i.to_f32() + rdx, 0.0, loose, a))
+        if i != 29 { ring.runs_next.push(blur_test_run(k + 10000, i.to_f32() + rdx * 2.0, 0.0, loose, a)) }
+    }
+    let cfg = VerifyConfig.default()
+    let cut = CutWindow {}
+    let sf8 = ShutterFrame { f: 1, total_frames: 10, scale: 2.0, samples: SubSamples(8u8), deg: ShutterDeg(180u16), cut }
+    // Unindexed: lookup_node / lookup_run fall back to linear scan.
+    let u_out = ShutterTally {}
+    let u_hit: Option<DefectHit> = .None
+    lint_shutter_frame(ring, sf8, cfg, mut u_out, mut u_hit)
+    // Indexed: O(1) KeyIndex lookups must produce identical results.
+    ring.idx_prev.build_nodes(ring.prev)
+    ring.idx_cur.build_nodes(ring.cur)
+    ring.idx_next.build_nodes(ring.next)
+    ring.ridx_prev.build_runs(ring.runs_prev)
+    ring.ridx_cur.build_runs(ring.runs_cur)
+    ring.ridx_next.build_runs(ring.runs_next)
+    let i_out = ShutterTally {}
+    let i_hit: Option<DefectHit> = .None
+    lint_shutter_frame(ring, sf8, cfg, mut i_out, mut i_hit)
+    assert i_out.max_step_px == u_out.max_step_px && i_out.max_frame_px == u_out.max_frame_px
+    assert i_out.strobe_risk == u_out.strobe_risk && i_out.snap_ghost == u_out.snap_ghost
+    assert (i_out.max_frame_px - 120.0).abs() < 0.001 && (i_out.max_step_px - 7.5).abs() < 0.001
+    assert i_out.strobe_risk == 1 && i_out.snap_ghost == 1
+    match (u_hit, i_hit) {
+        (Option.Some(a), Option.Some(b)) => assert a.key == b.key && a.key == 420 * 7 + 1 && a.rule == b.rule
+        _ => assert false
+    }
+    // Cuts suppress motion across the cut boundary; unblurred skips snap-ghost checks.
+    let c_out = ShutterTally {}
+    let c_hit: Option<DefectHit> = .None
+    let sf_cut = ShutterFrame { cut: CutWindow { here: true, ahead: true }, ..sf8 }
+    lint_shutter_frame(ring, sf_cut, cfg, mut c_out, mut c_hit)
+    assert c_out.strobe_risk == 0 && c_out.snap_ghost == 0 && c_out.max_frame_px == 0.0
+    let nb_out = ShutterTally {}
+    let nb_hit: Option<DefectHit> = .None
+    let sf_nb = ShutterFrame { samples: SubSamples(1u8), deg: ShutterDeg(0u16), ..sf8 }
+    lint_shutter_frame(ring, sf_nb, cfg, mut nb_out, mut nb_hit)
+    assert nb_out.strobe_risk == 1 && nb_out.snap_ghost == 0
+    // Clean (no-defect) 500-node pass allocates zero heap memory.
+    let clean_cfg = VerifyConfig { max_shutter_step_px: 500.0, ..cfg }
+    ring.runs_cur[250] = TrackedRun { loose: 1.0, ..ring.runs_cur[250] }
+    let a0 = std.perf.heap_allocs()
+    lint_shutter_frame(ring, sf8, clean_cfg, mut c_out, mut c_hit)
+    assert std.perf.heap_allocs() == a0 && c_out.strobe_risk == 0 && c_out.snap_ghost == 0
+}

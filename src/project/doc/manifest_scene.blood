@@ -1,0 +1,383 @@
+/// GPU scene assembly and serialization for project manifests.
+/// Companion to `src/project/manifest.blood`.
+namespace bloodshot
+
+/// Look up or register one LUT source path for the current render window.
+priv fn proj_scene_lut_index(mut lut_paths: Vec<str>, mut lut_map: Map<str, i64>,
+    lpath: str) -> i64 {
+    if lut_map.lookup(lpath.clone()) is .Some(existing) { return existing }
+    let lidx = lut_paths.len().to_i64()
+    lut_paths.push(lpath.clone())
+    let _ = lut_map.insert(lpath.clone(), lidx)
+    lidx
+}
+
+priv fn proj_metal_scene(
+    doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp], start: i64, end: i64, codec: str,
+    quality: i64, is_linear: bool, mut font_slots: Map<str, i64>
+) -> PJson needs { std.sys.Process } fails { ProjError } {
+    let pins = Map.new<str, PJson>()
+    proj_metal_scene_pins(doc, media, children, pins, start, end, codec, quality, is_linear, mut font_slots)?
+}
+priv fn proj_metal_scene_pins(
+    doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp], pins: Map<str, PJson>, start: i64,
+    end: i64, codec: str, quality: i64, is_linear: bool, mut font_slots: Map<str, i64>
+) -> PJson needs { std.sys.Process } fails { ProjError } {
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(size_items) = size_v else { fail proj_problem("invalid", "size", "expected [width,height]") }
+    proj_require(size_items.len() == 2, "size", "expected [width,height]")?
+    let w = pjson_as_i64(size_items[0]) ?? 0; let h = pjson_as_i64(size_items[1]) ?? 0
+    let rate = proj_rate_of(doc)?
+    proj_require(is_linear || !pjson_has(doc, "optical_glow"), "optical_glow", "optical glow requires --engine linear")?
+    let groups: Vec<PJson> = []; let group_index = Map.new<str, i64>()
+    let order_opt: Option<Map<str, u64>> = .None
+    let routing = Map.new<str, Option<i64>>(); let guides = Map.new<str, PJson>()
+    let media_obj = pjson_get(doc, "media") ?? PJson.Null
+    let clips_v = pjson_get(doc, "clips") ?? PJson.Null
+    let .Arr(clips_raw) = clips_v else { fail proj_problem("invalid", "clips", "expected an array") }
+    if is_linear {
+        proj_require(
+            codec == "prores" || codec == "exr" || codec == "exr_sequence" || codec == "png",
+            "codec",
+            "linear requires ProRes, EXR, an EXR sequence or PNG"
+        )?
+        proj_require(codec != "exr" || end == start + 1, "range", "an EXR still requires exactly one frame")?
+        let maxd = if w > h { w } else { h }
+        proj_require(maxd <= 4096 && w * h <= 4096 * 2160, "size", "linear supports at most 4096 per axis and 4096x2160 total pixels")?
+        proj_require(!pjson_truthy(pjson_get(doc, "groups") ?? PJson.Null), "groups", "linear does not support groups")?
+        proj_require(!proj_uses_shutter(doc), "shutter", "linear does not support shutter sampling")?
+    } else {
+        let (g_rows, g_index, g_order) = proj_compile_layers(doc, media)?
+        groups = move g_rows; group_index = move g_index; order_opt = move g_order
+        routing = proj_matte_routes(clips_raw.view_of(), start, end)?
+        guides = proj_pack_text_paths_json(media_obj)?
+    }
+    let take_ids: Vec<str> = []
+    for mi in 0..media.len() {
+        if pjson_has(media[mi].json, "take") { take_ids.push(media[mi].id.clone()) }
+    }
+    if take_ids.len() > 0 {
+        proj_require(!is_linear, "engine", "live takes require the native BGRA compositor")?
+        proj_require(take_ids.len() <= 32u64, "media", "at most 32 procedural sources")?
+    }
+    let rows: Vec<PJson> = []
+    let row_at: Vec<i64> = []
+    let row_dur: Vec<i64> = []
+    let row_child: Vec<str> = []
+    let row_id: Vec<str> = []
+    let masks: Vec<u64> = []; let clips_idx: Vec<u64> = []
+    let image_paths: Vec<str> = []
+    let image_map = Map.new<str, i64>()
+    let file_paths: Vec<str> = []
+    let file_map = Map.new<str, i64>()
+    let lut_paths: Vec<str> = []; let lut_map = Map.new<str, i64>(); let lut_slots = Map.new<str, i64>()
+    let surfaces: Vec<PJson> = []; let grids = Map.new<str, i64>()
+    let exr_sequences: Vec<PJson> = []; let sequence_slots = Map.new<str, i64>()
+    let edges: Vec<ProjSceneEdge> = []
+    let bi_layers = proj_bi_layers(pjson_get(doc, "clips") ?? PJson.Arr([]), media)?
+    for oi in 0..bi_layers.len() {
+        let i = bi_layers[oi].index
+        let c = pjson_clone(bi_layers[oi].clip)
+        let first = pjson_get_i64(c, "at") ?? 0; let dur = pjson_get_i64(c, "duration") ?? 0
+        let last = first + dur; let cin = pjson_get_i64(c, "in") ?? 0
+        let src_id = pjson_get_str(c, "src") ?? ""
+        let mi = proj_media_index(media, src_id) ?? 0
+        let src = proj_media_clone(media[mi])
+        if pjson_has(bi_layers[oi].source, "live_index") { src.json = pjson_clone(bi_layers[oi].source) }
+        if !src.video || !pjson_get_bool(c, "video", true) { continue }
+        let field = "clips[$i]"
+        let exr_seq_true = pjson_get_bool(src.json, "exr_sequence", false)
+        let is_exr_seq = pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null)
+        let curves_j: PJson = PJson.Arr([]); let effects_j: PJson = PJson.Arr([])
+        if is_linear {
+            proj_require(
+                (pjson_get_str(c, "clock") ?? "time") != "pictures" || exr_seq_true,
+                "$field.clock",
+                "picture clock requires --engine metal"
+            )?
+            proj_require(!pjson_has(src.json, "comp"), "$field.src", "child compositions require --engine metal")?
+            let (lc, le) = proj_scene_linear_clip(c, src, w, h, field)?
+            curves_j = move lc; effects_j = move le
+        } else {
+            let vcodec = pjson_get_str(src.json, "video_codec") ?? ""
+            proj_require(is_exr_seq || vcodec != "exr", "$field.src", "EXR stills require --engine linear (or wrap as exr_sequence)")?
+            let blend_nl = pjson_get_str(c, "blend") ?? "normal"
+            proj_require(blend_nl != "matte", "$field.blend", "matte blend requires --engine linear")?
+        }
+        let cid = pjson_get_str(c, "id") ?? ""
+        let route_is_none = false; let route_val: i64 = 0
+        if routing.lookup(cid) is .Some(inner) {
+            if inner is .Some(rv) { route_val = rv } else { route_is_none = true }
+        }
+        let opacity_v = pjson_get(c, "opacity") ?? PJson.Int(1)
+        let matte_visible = pjson_truthy(pjson_get(c, "matte_visible") ?? PJson.Null)
+        if !pjson_truthy(opacity_v) || (route_is_none && !matte_visible) { continue }
+        let in_range = first < end && last > start
+        if is_linear || in_range {
+            edges.push(ProjSceneEdge { frame: first, delta: 1 }); edges.push(ProjSceneEdge { frame: last, delta: -1 })
+        }
+        if !in_range { continue }
+        let (fitted_j, crop_j, visible_j, visible_f64) = proj_placement(c, src, w, h, .None)?
+        let art_entries: Vec<PJsonEntry> = []
+        let pan_opt = proj_scene_pan_keys(c, src, w, h)?
+        if pan_opt is .Some(pan_v) { pjson_obj_push(mut art_entries, "pan", move pan_v) }
+        let child_path = ""
+        let image_slot: i64 = 0
+        let file_slot: i64 = 0
+        let exr_seq: i64 = 0
+        if src.is_comp {
+            child_path = src.path.clone()
+        } else if pjson_has(src.json, "generator") {
+            let gen_orig = pjson_get(src.json, "generator") ?? PJson.Null
+            let packed = proj_metal_pack_generator(gen_orig, "media.$src_id")?
+            let .Obj(packed_entries) = packed else { fail proj_failed("generator pack is not an object") }
+            art_entries = move packed_entries
+            if pjson_has(gen_orig, "text_path") {
+                let ref_id = pjson_get_str(gen_orig, "text_path") ?? ""
+                let .Some(guide) = guides.lookup(ref_id) else {
+                    fail proj_problem("invalid", "media.$src_id.text_path", "expected a path media source, got '$ref_id'")
+                }
+                if pjson_find(art_entries.view_of(), "glyph") is .Some(gi) {
+                    let gv = pjson_clone(art_entries[gi].value)
+                    if gv is .Obj(glyph_entries) {
+                        pjson_obj_set(mut glyph_entries, "rail", pjson_clone(guide))
+                        art_entries[gi].value = PJson.Obj(move glyph_entries)
+                    }
+                }
+            }
+            if pjson_has(src.json, "font") && pjson_find(art_entries.view_of(), "generator") is .Some(gi) {
+                let gv = pjson_clone(art_entries[gi].value)
+                if gv is .Obj(gen_entries) {
+                    let face = pjson_get(src.json, "font") ?? PJson.Null
+                    proj_fonts_bind(mut gen_entries, face, mut font_slots, "media.$src_id")?
+                    art_entries[gi].value = PJson.Obj(move gen_entries)
+                }
+            }
+        } else if is_exr_seq {
+            exr_seq = proj_metal_exr_register(mut exr_sequences, mut sequence_slots, src, "$field.src")?
+        } else if src.still {
+            let path = src.path.clone()
+            if image_map.lookup(path) is .Some(existing) {
+                image_slot = existing
+            } else {
+                image_slot = image_paths.len().to_i64() + 1
+                image_paths.push(path.clone()); image_map.insert(path, image_slot)
+            }
+            if is_linear {
+                proj_require(image_slot <= 16, "$field.src", "linear accepts up to 16 EXR plates per render window")?
+            }
+        } else {
+            proj_require(src.rotation % 90 == 0, "$field.src", "Metal accepts quarter-turn display rotations")?
+            let name = if pjson_has(src.json, "take") {
+                let tslot: u64 = 0
+                for ti in 0..take_ids.len() { if take_ids[ti] == src_id { tslot = ti; break } }
+                proj_lt_binding(src, tslot)
+            } else { src.path.clone() }
+            if file_map.lookup(name) is .Some(existing) {
+                file_slot = existing
+            } else {
+                file_slot = file_paths.len().to_i64()
+                file_paths.push(name.clone()); file_map.insert(name, file_slot)
+            }
+            if is_linear {
+                proj_require(file_slot < 2, "$field.src", "linear accepts up to 2 camera files per render window")?
+            } else {
+                proj_require(file_slot < 32, "$field.src", "Metal accepts up to 32 video sources per render window")?
+            }
+        }
+        if pjson_has(c, "ramp") {
+            let ramp_v = proj_ramp_pack(c, src, rate, field)?
+            pjson_obj_push(mut art_entries, "ramp", move ramp_v)
+        }
+        if (pjson_get_str(c, "clock") ?? "time") == "pictures" {
+            pjson_obj_push(mut art_entries, "picture_clock", PJson.Bool(true))
+        }
+        let speed = proj_scalar_speed(pjson_get(c, "speed") ?? PJson.Str("1"), "$field.speed")?
+        if !is_linear {
+            if pjson_get(c, "effects") is .Some(fxv) && fxv is .Arr(fxitems) {
+                for fi in 0..fxitems.len() {
+                    let fx = fxitems[fi]
+                    if (pjson_get_str(fx, "type") ?? "") == "lut" {
+                        let lname = pjson_get_str(fx, "src") ?? ""
+                        let lmi = proj_media_index(media, lname) ?? 0
+                        let lpath = media[lmi].path.clone()
+                        let lidx = proj_scene_lut_index(mut lut_paths, mut lut_map, lpath)
+                        proj_require(lut_paths.len() <= 4u64, "$field.effects", "use at most four distinct LUTs per render window")?
+                        lut_slots.insert(lname, lidx)
+                    }
+                }
+            }
+            let transform = pjson_get(c, "transform") ?? PJson.Obj([])
+            let rect_f = proj_clip_rect(c, w, h)
+            curves_j = proj_pack_transform_json(transform, "$field.transform", rect_f, dur)?
+            let is_adj = pjson_find(art_entries.view_of(), "adjustment") is .Some(ai) && pjson_truthy(art_entries[ai].value)
+            if is_adj {
+                let filtered: Vec<PJson> = []
+                if curves_j is .Arr(citems) {
+                    for ci in 0..citems.len() {
+                        let nm = pjson_get_str(citems[ci], "name") ?? ""
+                        if pjson_has(transform, nm) { filtered.push(pjson_clone(citems[ci])) }
+                    }
+                }
+                curves_j = PJson.Arr(move filtered)
+            }
+            let fxv = pjson_get(c, "effects") ?? PJson.Arr([])
+            effects_j = proj_pack_effects_json(proj_scene_fx_fill(fxv, visible_j), "$field.effects", .Some(visible_f64), lut_slots)?
+            if proj_uses_shutter(doc) && pjson_has(c, "curve_handles") {
+                let (head, tail) = proj_curve_handles(c, field)?
+                pjson_obj_push(mut art_entries, "curve_in", PJson.Int(head))
+                pjson_obj_push(mut art_entries, "curve_duration", PJson.Int(head + dur + tail))
+                if head != 0 {
+                    curves_j = proj_scene_shift_curves(curves_j, head)
+                    effects_j = proj_scene_shift_effects(effects_j, head)
+                }
+            }
+        }
+        let parent_idx = proj_scene_clip_parent(c, group_index, field)?
+        let pin_json = PJson.Null
+        if pjson_truthy(pjson_get(c, "pin") ?? PJson.Null) {
+            let binding = pins.lookup(cid.clone()) ?? PJson.Null
+            pin_json = proj_srf_bind(binding, mut surfaces, mut grids)?
+        }
+        let row_entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut row_entries, "id", PJson.Str(cid.clone()))
+        for ai in 0..art_entries.len() {
+            pjson_obj_push(mut row_entries, art_entries[ai].key, pjson_clone(art_entries[ai].value))
+        }
+        pjson_obj_push(mut row_entries, "image", PJson.Int(image_slot)); pjson_obj_push(mut row_entries, "exr_seq", PJson.Int(exr_seq))
+        pjson_obj_push(mut row_entries, "parent", PJson.Int(parent_idx)); pjson_obj_push(mut row_entries, "pin", move pin_json)
+        pjson_obj_push(mut row_entries, "file", PJson.Int(file_slot)); pjson_obj_push(mut row_entries, "at", PJson.Int(first))
+        pjson_obj_push(mut row_entries, "duration", PJson.Int(dur)); pjson_obj_push(mut row_entries, "source_in", PJson.Int(cin))
+        let speed_num = if speed.num < 0 { -speed.num } else { speed.num }
+        pjson_obj_push(mut row_entries, "speed_num", PJson.Int(speed_num))
+        pjson_obj_push(mut row_entries, "speed_den", PJson.Int(speed.den))
+        if speed.num < 0 { pjson_obj_push(mut row_entries, "reverse", PJson.Bool(true)) }
+        pjson_obj_push(mut row_entries, "rect", move fitted_j); pjson_obj_push(mut row_entries, "crop", move crop_j)
+        pjson_obj_push(mut row_entries, "opacity", pjson_clone(opacity_v))
+        pjson_obj_push(mut row_entries, "blend", PJson.Str(pjson_get_str(c, "blend") ?? "normal"))
+        pjson_obj_push(mut row_entries, "effects", move effects_j); pjson_obj_push(mut row_entries, "curves", move curves_j)
+        let route_truthy = !route_is_none && route_val != 0
+        if route_truthy && route_val < 0 {
+            let mask_entries = proj_scene_clone_entries(row_entries.view_of())
+            if pjson_find(mask_entries.view_of(), "id") is .Some(ii) {
+                mask_entries[ii].value = PJson.Str("#mask:$cid")
+            }
+            pjson_obj_push(mut mask_entries, "matte_route", PJson.Int(route_val))
+            let midx = proj_scene_rows_add(
+                mut rows, mut row_at, mut row_dur, mut row_child, mut row_id, PJson.Obj(move mask_entries),
+                first, dur, child_path, "#mask:$cid"
+            )
+            masks.push(midx)
+            if matte_visible {
+                edges.push(ProjSceneEdge { frame: first, delta: 1 }); edges.push(ProjSceneEdge { frame: last, delta: -1 })
+                let cidx = proj_scene_rows_add(
+                    mut rows, mut row_at, mut row_dur, mut row_child, mut row_id, PJson.Obj(move row_entries),
+                    first, dur, child_path, cid
+                )
+                clips_idx.push(cidx)
+            }
+        } else {
+            if route_truthy { pjson_obj_push(mut row_entries, "matte_route", PJson.Int(route_val)) }
+            let ridx = proj_scene_rows_add(
+                mut rows, mut row_at, mut row_dur, mut row_child, mut row_id, PJson.Obj(move row_entries),
+                first, dur, child_path, cid
+            )
+            clips_idx.push(ridx)
+        }
+    }
+    if is_linear {
+        proj_require(
+            image_paths.len().to_i64() + exr_sequences.len().to_i64() <= 16,
+            "clips",
+            "linear accepts up to 16 EXR plates and sequences per render window"
+        )?
+    }
+    if order_opt is .Some(rank_map) {
+        clips_idx.sort_by(|a: u64, b: u64| -> Ordering {
+            let ra = rank_map.lookup(row_id[a]) ?? 0; let rb = rank_map.lookup(row_id[b]) ?? 0
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater }
+            else if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+        })
+    }
+    if !is_linear {
+        let ordered: Vec<u64> = []
+        for i in 0..masks.len() { ordered.push(masks[i]) }
+        for i in 0..clips_idx.len() { ordered.push(clips_idx[i]) }
+        let split_rows: Vec<PJson> = []
+        for i in 0..ordered.len() { split_rows.push(pjson_clone(rows[ordered[i]])) }
+        let timeline = proj_scene_path_timeline(doc)?
+        proj_bind_path_splits(mut split_rows, timeline)?
+        let clip_pos = Map.new<str, u64>(); for j in 0..clips_idx.len() { clip_pos.insert(row_id[clips_idx[j]].clone(), masks.len() + j) }
+        for mi in 0..masks.len() {
+            let mid = row_id[masks[mi]].clone(); let cid = if mid.starts_with("#mask:") { mid[6..mid.len()].clone() } else { mid.clone() }
+            if clip_pos.lookup(cid) is .Some(ci) {
+                if pjson_has(split_rows[ci], "path") {
+                    split_rows[mi] = pjson_with_field(split_rows[mi], "path", pjson_clone(pjson_get(split_rows[ci], "path") ?? PJson.Null))
+                }
+                if pjson_has(split_rows[ci], "glyph") {
+                    split_rows[mi] = pjson_with_field(
+                        split_rows[mi],
+                        "glyph",
+                        pjson_clone(pjson_get(split_rows[ci], "glyph") ?? PJson.Null)
+                    )
+                }
+            }
+        }
+        for i in 0..ordered.len() { rows[ordered[i]] = pjson_clone(split_rows[i]) }
+        let still_sources: Vec<ProjMediaMetadata> = []
+        for mi in 0..media.len() {
+            if image_map.contains(media[mi].path) { still_sources.push(proj_media_clone(media[mi])) }
+        }
+        proj_check_texture_budget(still_sources.view_of())?
+    }
+    edges.sort_by(|a: ProjSceneEdge, b: ProjSceneEdge| -> Ordering {
+        if a.frame < b.frame { Ordering.Less } else if a.frame > b.frame { Ordering.Greater }
+        else if a.delta < b.delta { Ordering.Less } else if a.delta > b.delta { Ordering.Greater } else { Ordering.Equal }
+    })
+    let depth: i64 = 0
+    for i in 0..edges.len() {
+        depth += edges[i].delta
+        let fl = if is_linear { edges[i].frame } else if edges[i].frame > start { edges[i].frame } else { start }
+        let engine = if is_linear { "linear" } else { "Metal" }
+        let limit: i64 = if is_linear { 8 } else { 64 }
+        if depth > limit { fail proj_problem("invalid", "clips", "$engine allows $limit simultaneous video layers; exceeded at f$fl") }
+    }
+    let child_manifests = proj_scene_assign(mut rows, row_at.view_of(), row_dur.view_of(),
+        row_child.view_of(), masks.view_of(), clips_idx.view_of(), children, mut font_slots)?
+    let payload: Vec<PJsonEntry> = []
+    pjson_obj_push(mut payload, "width", PJson.Int(w)); pjson_obj_push(mut payload, "height", PJson.Int(h))
+    pjson_obj_push(mut payload, "rate_num", PJson.Int(rate.num)); pjson_obj_push(mut payload, "rate_den", PJson.Int(rate.den))
+    if child_manifests.len() > 0 { pjson_obj_push(mut payload, "comps", PJson.Arr(move child_manifests)) }
+    pjson_obj_push(mut payload, "start", PJson.Int(start)); pjson_obj_push(mut payload, "end", PJson.Int(end))
+    pjson_obj_push(mut payload, "codec", PJson.Str(codec.clone())); pjson_obj_push(mut payload, "quality", PJson.Int(quality))
+    pjson_obj_push(mut payload, "shutter_deg", pjson_get(doc, "shutter_deg") ?? PJson.Int(0))
+    pjson_obj_push(mut payload, "shutter_samples", pjson_get(doc, "shutter_samples") ?? PJson.Int(1))
+    let files_json: Vec<PJson> = []
+    for i in 0..file_paths.len() { files_json.push(PJson.Str(file_paths[i].clone())) }
+    pjson_obj_push(mut payload, "files", PJson.Arr(move files_json))
+    let images_json: Vec<PJson> = []
+    for i in 0..image_paths.len() { images_json.push(PJson.Str(image_paths[i].clone())) }
+    pjson_obj_push(mut payload, "images", PJson.Arr(move images_json))
+    pjson_obj_push(mut payload, "groups", PJson.Arr(move groups))
+    let final_order: Vec<u64> = []
+    for i in 0..masks.len() { final_order.push(masks[i]) }
+    for i in 0..clips_idx.len() { final_order.push(clips_idx[i]) }
+    let clip_json: Vec<PJson> = []
+    for i in 0..final_order.len() { clip_json.push(pjson_clone(rows[final_order[i]])) }
+    pjson_obj_push(mut payload, "clips", PJson.Arr(move clip_json))
+    if exr_sequences.len() > 0 { pjson_obj_push(mut payload, "exr_sequences", PJson.Arr(move exr_sequences)) }
+    if is_linear { pjson_obj_push(mut payload, "linear", PJson.Bool(true)) }
+    if pjson_get(doc, "optical_glow") is .Some(og) {
+        pjson_obj_push(mut payload, "optical_glow", proj_optical_glow(og)?)
+    }
+    if surfaces.len() > 0 { pjson_obj_push(mut payload, "surfaces", PJson.Arr(move surfaces)) }
+    if lut_paths.len() > 0 {
+        let luts_json: Vec<PJson> = []
+        for i in 0..lut_paths.len() { luts_json.push(PJson.Str(lut_paths[i].clone())) }
+        pjson_obj_push(mut payload, "luts", PJson.Arr(move luts_json))
+    }
+    PJson.Obj(move payload)
+}
+priv fn proj_metal_scene_dumps(payload: PJson) -> str fails { ProjError } {
+    proj_json_dumps(payload, ProjJsonOptions { sort_keys: false, ensure_ascii: false, indent: 0, item_sep: ", ", key_sep: ": " })?
+}

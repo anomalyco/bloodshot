@@ -1,0 +1,356 @@
+/// Signed EXR sequence export and sample-aligned audio mix.
+namespace bloodshot
+
+priv fn proj_exrs_frame_name(frame: i64) -> str {
+    let digits = "${frame}"
+    let n = digits.len()
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    if n < 10u64 {
+        for _ in 0..(10u64 - n) { out.push_byte('0') }
+    }
+    out.push_str(digits)
+    out.to_str() ?? digits
+}
+
+priv fn proj_exrs_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn proj_exrs_identity_eq(a: ProjOsStat, b: ProjOsStat) -> bool {
+    a.dev == b.dev && a.ino == b.ino && a.size == b.size
+        && a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns
+}
+
+priv fn proj_exrs_names_match(actual: [str], expected: [str]) -> bool {
+    let ok = actual.len() == expected.len()
+    if ok {
+        for i in 0..actual.len() {
+            let found = for j in 0..expected.len() {
+                if actual[i] == expected[j] { break true }
+            } else { false }
+            if !found { ok = false; break }
+        }
+    }
+    ok
+}
+
+priv fn proj_exrs_links(media: [ProjMediaMetadata], children: [ProjChildComp], pin_paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let deps = proj_dependencies(media, children)
+    for i in 0..deps.len() { proj_sv_push_unique(mut out, mut seen, deps[i].clone()) }
+    for i in 0..pin_paths.len() { proj_sv_push_unique(mut out, mut seen, pin_paths[i].clone()) }
+    out
+}
+
+/// Exact `exr_sequence._sound`: reserve input zero, mix, encode PCM s24le WAV and probe it.
+priv fn proj_exrs_sound(doc: PJson, media: [ProjMediaMetadata], rate: Rational, start: i64, end: i64,
+    path: str, samples: i64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { ProjError } {
+    let mixed = proj_mux_mix_stems(doc, media, rate, start, end)?
+    let mix_args = mixed.0
+    let mix_label = mixed.1
+    let dirs = mixed.2
+    defer { for i in 0..dirs.len() { std.sys.Fs.remove_tree(dirs[i].clone()) ?? () } }
+    let argv: Vec<str> = []
+    proj_rf_push_strs(mut argv, ["-v", "error", "-nostdin", "-n", "-xerror", "-copyts", "-start_at_zero",
+        "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04"])
+    for i in 0..mix_args.len() { argv.push(mix_args[i].clone()) }
+    proj_rf_push_strs(mut argv, ["-map", mix_label.clone(), "-map_metadata", "-1", "-map_chapters", "-1",
+        "-c:a", "pcm_s24le", path.clone()])
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = move argv
+    cmd.timeout_ns = 0u64
+    let ran = try { std.sys.run_bytes(cmd, 67_108_864u64)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_ld_io_err(kind, "ffmpeg")
+    }
+    let ok = !ran.timed_out && (ran.status is std.sys.Exit.Code { code: 0u8 })
+    if !ok {
+        let err = ran.stderr.view_of()
+        let n = err.len()
+        let first = if n > 1200u64 { n - 1200u64 } else { 0u64 }
+        fail proj_problem("audio_mix", "audio", std.text.from_utf8_lossy(err[first..n]))
+    }
+    let pcmd = std.sys.command("ffprobe")
+    pcmd.args = ["-v", "error", "-show_entries", "stream=codec_name,channels,duration_ts,time_base",
+        "-of", "json", path.clone()]
+    pcmd.timeout_ns = 0u64
+    let probe = try { std.sys.run_bytes(pcmd, 16_777_216u64)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_ld_io_err(kind, "ffprobe")
+    }
+    let streams: Vec<PJson> = []
+    let probed = !probe.timed_out && (probe.status is std.sys.Exit.Code { code: 0u8 })
+    if probed {
+        let ptext = std.text.from_utf8_lossy(probe.stdout.view_of())
+        let pdoc = proj_parse_json(ptext)?
+        let sv = match pjson_get(pdoc, "streams") {
+            .Some(v) => v,
+            .None => fail proj_failed("'streams'"),
+        }
+        if pjson_is_arr(sv) {
+            let items = pjson_arr_items(sv)
+            for i in 0..items.len() { streams.push(items[i].clone()) }
+        }
+    }
+    let mix_ok = streams.len() == 1u64
+    if mix_ok {
+        let codec = pjson_get_str(streams[0], "codec_name") ?? ""
+        let channels = pjson_get_i64(streams[0], "channels") ?? -1
+        let time_base = pjson_get_str(streams[0], "time_base") ?? ""
+        let duration_ts = pjson_get_i64(streams[0], "duration_ts") ?? -1
+        mix_ok = codec == "pcm_s24le" && channels == 2 && time_base == "1/${PROJ_RF_HZ}"
+            && duration_ts == samples
+    }
+    proj_require(mix_ok, "audio", "incomplete EXR sequence mix")?
+}
+
+/// Publish one signed EXR sequence with its sample-aligned mix or nothing.
+priv fn proj_exrs_render(path: str, doc: PJson, val: ProjValidated, out: str, base_rev: str, start: i64,
+    end: i64, audio: bool, transparent: bool, want_hash: bool, progress: bool) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, Host }
+    fails { ProjError } {
+    let count = end - start
+    proj_require(count >= 1 && count <= 10000, "range", "use 1..10000 frames per EXR sequence")?
+    let out_name = proj_fld_basename(out)
+    proj_require(out_name != "" && out_name != "." && out_name != "..", "out",
+        "expected a new directory name")?
+    let w = val.size_w
+    let h = val.size_h
+    let max_side = if w > h { w } else { h }
+    proj_require(max_side <= 4096 && w * h <= 4096 * 2160, "size",
+        "linear sequence exceeds the canvas limit")?
+    let header = proj_ls_header(w, h)
+    let frame_bytes = header.len().to_i64() + h * (16 + 8 * w)
+    let rate = proj_rate_of(pjson_clone(doc))?
+    let samples = if audio { proj_rf_sample(rate, end)? - proj_rf_sample(rate, start)? } else { 0 }
+    let names: Vec<str> = []
+    for frame in start..end {
+        let pad = proj_exrs_frame_name(frame)
+        names.push("frame-${pad}.exr")
+    }
+    let pins = proj_clone_pins(val.pins)
+    let pin_paths: Vec<str> = []
+    let pkeys = pins.keys()
+    for i in 0..pkeys.len() {
+        let pv = pins.lookup(pkeys[i].clone()) ?? PJson.Null
+        if pjson_get_str(pv, "path") is .Some(p) { pin_paths.push(p.clone()) }
+    }
+    let links = proj_exrs_links(val.media.view_of(), val.children.view_of(), pin_paths.view_of())
+    let stamp_paths: Vec<str> = []
+    let stamps: Vec<ProjOsStat> = []
+    let seen = Set.new<str>()
+    if seen.insert(path.clone()) {
+        stamp_paths.push(path.clone())
+        stamps.push(proj_fld_stamp(proj_fld_lstat(path)?)?)
+    }
+    for i in 0..links.len() {
+        let link = links[i].clone()
+        if seen.insert(link.clone()) {
+            stamp_paths.push(link.clone())
+            stamps.push(proj_fld_stamp(proj_fld_lstat(link)?)?)
+        }
+    }
+    let meta: Vec<PJsonEntry> = []
+    pjson_obj_push(mut meta, "version", PJson.Int(1))
+    pjson_obj_push(mut meta, "revision", PJson.Str(base_rev.clone()))
+    pjson_obj_push(mut meta, "range", PJson.Arr([PJson.Int(start), PJson.Int(end)]))
+    pjson_obj_push(mut meta, "frames", PJson.Int(count))
+    pjson_obj_push(mut meta, "size", PJson.Arr([PJson.Int(w), PJson.Int(h)]))
+    pjson_obj_push(mut meta, "rate", pjson_get(doc, "rate") ?? PJson.Null)
+    pjson_obj_push(mut meta, "pattern", PJson.Str("frame-%010d.exr"))
+    pjson_obj_push(mut meta, "frame_bytes", PJson.Int(frame_bytes))
+    pjson_obj_push(mut meta, "working_space", PJson.Str("lin_rec709_scene"))
+    pjson_obj_push(mut meta, "working_format", PJson.Str("rgba16f"))
+    pjson_obj_push(mut meta, "output_alpha", PJson.Str("associated"))
+    pjson_obj_push(mut meta, "transparent", PJson.Bool(transparent))
+    pjson_obj_push(mut meta, "audio", PJson.Bool(audio))
+    pjson_obj_push(mut meta, "output_range", PJson.Str("signed_half"))
+    pjson_obj_push(mut meta, "clips_to_unit_range", PJson.Bool(false))
+    if pjson_has(doc, "optical_glow") {
+        let og = pjson_get(doc, "optical_glow") ?? PJson.Null
+        pjson_obj_push(mut meta, "optical_glow", proj_optical_glow(og)?)
+    }
+    if audio {
+        pjson_obj_push(mut meta, "sound", PJson.Str("audio.wav"))
+        pjson_obj_push(mut meta, "audio_samples", PJson.Int(samples))
+        pjson_obj_push(mut meta, "sample_rate", PJson.Int(PROJ_RF_HZ))
+        pjson_obj_push(mut meta, "audio_codec", PJson.Str("pcm_s24le"))
+    }
+    let started_ns = std.sys.Clock.now()
+    let out_parent = proj_sv_parent(out)
+    let parent_fd = proj_fld_directory(out_parent, -1i32)?
+    defer { proj_os_fd_close(parent_fd) }
+    let parent_stat0 = proj_fld_stat(parent_fd, "")?
+    proj_fld_target(out, parent_fd, parent_stat0, stamps.view_of())?
+    let space = proj_dlv_disk_free(out_parent)?
+    let required = count * frame_bytes + samples * 6
+    if required > space {
+        let p1 = proj_problem("space", "out", "not enough room for uncompressed HALF frames and audio")
+        let p2 = proj_problem_with(move p1, "minimum_bytes", PJson.Int(required))
+        let p3 = proj_problem_with(move p2, "free_bytes", PJson.Int(space))
+        fail p3
+    }
+    let stage = proj_fld_stage_open(parent_fd, out)?
+    let private_fd = stage.private_fd
+    let stage_path = stage.stage.clone()
+    let stage_name = stage.name.clone()
+    let stage_parent = stage.parent_fd
+    defer {
+        proj_fld_stage_cleanup(ProjFldStage { parent_fd: stage_parent, private_fd: private_fd,
+            name: stage_name.clone(), stage: stage_path.clone() })
+    }
+    let directory = proj_fld_lstat(stage_path)?
+    let opts = ProjMetalRenderOptions {
+        start: start, end: end, codec: "exr_sequence", audio: false, quality: 17,
+        progress: progress, draft: false, transparent: transparent, video_bitrate_kbps: 0,
+        proof_rgb: .None, linear: true, frame_hashes: false, keyframes: 0,
+    }
+    let render_stats = proj_metal_render_pins(pjson_clone(doc), val.media.view_of(),
+        val.children.view_of(), pins, stage_path, opts)?
+    if audio {
+        let audio_path = proj_fld_join(stage_path, "audio.wav")
+        proj_exrs_sound(pjson_clone(doc), val.media.view_of(), rate, start, end, audio_path, samples)?
+        names.push("audio.wav")
+    }
+    let after_dir = proj_fld_lstat(stage_path)?
+    let actual_names = proj_pkg_listdir(stage_path)?
+    let contents_ok = proj_os_same_file(directory, after_dir)
+        && proj_exrs_names_match(actual_names.view_of(), names.view_of())
+    proj_require(contents_ok, "out", "unexpected sequence contents")?
+    let sealed_names: Vec<str> = []
+    let sealed_stats: Vec<ProjOsStat> = []
+    let digest_names: Vec<str> = []
+    let digest_vals: Vec<str> = []
+    for ni in 0..names.len() {
+        let name = names[ni].clone()
+        let file = proj_fld_join(stage_path, name)
+        let info = proj_fld_lstat(file)?
+        let valid_file = info.kind == 1i64 && info.nlink == 1i64
+        proj_require(valid_file, "out", "invalid file: ${name}")?
+        if name.ends_with(".exr") {
+            let size_ok = info.size == frame_bytes
+            let head_ok = false
+            if size_ok {
+                let fd64 = proj_os_dir_open_file(-1i32, file, false)
+                if fd64 < 0i64 { fail proj_failed(proj_fld_oserror(fd64, file)) }
+                let fd = fd64.to_i32()
+                let got = match proj_os_fd_read(fd, -1i32, header.len()) {
+                    .Ok(v) => v,
+                    .Err(code) => {
+                        proj_os_fd_close(fd)
+                        fail proj_failed(proj_fld_oserror(code, file))
+                    }
+                }
+                proj_os_fd_close(fd)
+                head_ok = proj_exrs_bytes_eq(got.view_of(), header.view_of())
+            }
+            proj_require(size_ok && head_ok, "out", "invalid signed EXR: ${name}")?
+        }
+        sealed_names.push(name.clone())
+        sealed_stats.push(info)
+        if want_hash {
+            let sha = proj_fld_stream(file, info, -1i32, -1i32)?
+            digest_names.push(name.clone())
+            digest_vals.push(sha)
+        }
+    }
+    let manifest_entries = proj_scene_clone_entries(meta.view_of())
+    if want_hash {
+        let digests: Vec<PJsonEntry> = []
+        for i in 0..digest_names.len() {
+            pjson_obj_push(mut digests, digest_names[i].clone(), PJson.Str(digest_vals[i].clone()))
+        }
+        pjson_obj_push(mut manifest_entries, "sha256", PJson.Obj(move digests))
+    }
+    let manifest_encoded = proj_json_encode(PJson.Obj(move manifest_entries))?
+    let manifest_text = "${manifest_encoded}\n"
+    let manifest_bytes = std.bytes.of_str(manifest_text)
+    proj_fld_create(private_fd, "manifest.json", manifest_bytes.view_of())?
+    let manifest_sha = if want_hash { proj_sha256_bytes(manifest_bytes.view_of()) } else { "" }
+    let manifest_stat = proj_fld_stamp(proj_fld_lstat(proj_fld_join(stage_path,
+        "manifest.json"))?)?
+    sealed_names.push("manifest.json")
+    sealed_stats.push(manifest_stat)
+    let total: i64 = 0
+    for i in 0..sealed_stats.len() { total += sealed_stats[i].size }
+    let lfd = proj_fld_lock(proj_sv_parent(path), false)?
+    defer std.sys.close_quiet(move lfd)
+    let current_doc = proj_read_json_file(path)?
+    let _ = proj_check_base(current_doc, base_rev)?
+    let fresh = proj_validate_doc(pjson_clone(doc), proj_sv_parent(path), false)?
+    let fresh_pin_paths: Vec<str> = []
+    let fkeys = fresh.pins.keys()
+    for i in 0..fkeys.len() {
+        let pv = fresh.pins.lookup(fkeys[i].clone()) ?? PJson.Null
+        if pjson_get_str(pv, "path") is .Some(p) { fresh_pin_paths.push(p.clone()) }
+    }
+    let fresh_links = proj_exrs_links(fresh.media.view_of(), fresh.children.view_of(),
+        fresh_pin_paths.view_of())
+    proj_require(proj_exrs_names_match(links.view_of(), fresh_links.view_of()), "project",
+        "input reference changed during export")?
+    for i in 0..stamp_paths.len() {
+        let p = stamp_paths[i].clone()
+        let now = proj_fld_stamp(proj_fld_lstat(p)?)?
+        if !proj_exrs_identity_eq(now, stamps[i]) {
+            fail proj_problem("source_changed", "project", "input changed during export: ${p}")
+        }
+    }
+    let parent_stat1 = proj_fld_stat(parent_fd, "")?
+    proj_fld_target(out, parent_fd, parent_stat1, stamps.view_of())?
+    let folder_fd = proj_fld_directory("bundle", private_fd)?
+    let folder_names = match proj_os_dir_list(folder_fd) {
+        .Ok(v) => v,
+        .Err(code) => {
+            proj_os_fd_close(folder_fd)
+            fail proj_failed(proj_fld_oserror(code, "bundle"))
+        }
+    }
+    let folder_stat = match proj_os_dir_stat(folder_fd, "") {
+        .Ok(st) => st,
+        .Err(code) => {
+            proj_os_fd_close(folder_fd)
+            fail proj_failed(proj_fld_oserror(code, "bundle"))
+        }
+    }
+    proj_os_fd_close(folder_fd)
+    let staged_ok = proj_os_same_file(directory, folder_stat)
+        && proj_exrs_names_match(folder_names.view_of(), sealed_names.view_of())
+    proj_require(staged_ok, "out", "staged sequence changed")?
+    for i in 0..sealed_names.len() {
+        let name = sealed_names[i].clone()
+        let rel = "bundle/${name}"
+        let cur = proj_fld_stat(private_fd, rel)?
+        if cur.kind == 3i64 {
+            fail proj_failed("[Errno ${std.os.ELOOP}] expected a real file, not a link or a junction: '${rel}'")
+        }
+        proj_require(proj_exrs_identity_eq(cur, sealed_stats[i]), "out", "staged file changed: ${name}")?
+    }
+    proj_fld_rename(private_fd, parent_fd, out_name)?
+    let elapsed_ns = std.sys.Clock.now() - started_ns
+    let elapsed_s = elapsed_ns.to_f64() / 1_000_000_000.0
+    if elapsed_s == 0.0 { fail proj_failed("float division by zero") }
+    let elapsed_ms = proj_round_even_f64(elapsed_s * 1000.0).to_i64()
+    let fps = proj_ld_round_nd(count.to_f64() / elapsed_s, 2u32)
+    let result = proj_scene_clone_entries(meta.view_of())
+    pjson_obj_push(mut result, "out", PJson.Str(out.clone()))
+    pjson_obj_push(mut result, "manifest", PJson.Str(proj_fld_join(out, "manifest.json")))
+    pjson_obj_push(mut result, "engine", PJson.Str("linear"))
+    pjson_obj_push(mut result, "codec", PJson.Str("exr"))
+    pjson_obj_push(mut result, "bytes", PJson.Int(total))
+    pjson_obj_push(mut result, "elapsed_ms", PJson.Int(elapsed_ms))
+    pjson_obj_push(mut result, "render_fps", PJson.Float(fps))
+    if want_hash { pjson_obj_push(mut result, "manifest_sha256", PJson.Str(manifest_sha.clone())) }
+    let rs_json = render_stats ?? PJson.Null
+    if pjson_is_obj(rs_json) {
+        for key in ["baku_renders", "baku_cached", "baku_sources"] {
+            if pjson_has(rs_json, key) {
+                pjson_obj_push(mut result, key.clone(), pjson_get(rs_json, key) ?? PJson.Null)
+            }
+        }
+    }
+    PJson.Obj(move result)
+}

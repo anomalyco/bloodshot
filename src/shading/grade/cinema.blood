@@ -1,0 +1,668 @@
+/// `CinemaGrade`: the last Metal post-pass, the look of the camera the film was shot on.
+///
+/// A scene sets one with `Stage.set_cinema_grade(grade)` (`src/stage/stage.blood`). The runner
+/// (`src/host/capture_post.blood`) applies it to the finished frame, after the shader stamps, the
+/// pre-comp layers, MacroLens and the shutter, and `src/mac/cinema_mac.m` does the optics in
+/// linear light on the GPU:
+///
+/// - **Bloom.** Ink brighter than `bloom_threshold` (by its brightest channel, so saturated
+///   #FF2A2A glows like white) is spread by a lens-like point spread, a Gaussian core
+///   (`bloom_radius_px`) with a tail twice as wide, and added back at `bloom_intensity`.
+/// - **Halation.** That wide tail again, tinted warm red and added at `halation_intensity`:
+///   light scattered back through the film base.
+/// - **Pyramid bloom.** Opt in with `pyramid_bloom` or positive `anamorphic_stretch`. Retains
+///   pin lights by thresholding before reduction. A linear RGBA16F Dual-Kawase chain carries
+///   coloured light and a separate, broader red-sensitive film response.
+/// - **Chromatic dispersion.** Red lands up to `ca_px` farther out and blue as much closer in,
+///   growing with `(r / r_max)^2`: nothing at the centre, a fringe at the corners.
+/// - **65 mm print.** On linear plates, turn dispersion tangential in the outer 12% of
+///   the field and weight grain toward the midtones. A cool toe and warm shoulder follow
+///   AgX. Veiling glare and coated reflections use the exposed light's centroid and spread.
+///   Titles composite over the print, outside the lens.
+/// - **Vignette.** Cosine-fourth falloff, `1 - vignette` of the light left at the corners.
+/// - **Grain.** Monochrome film grain of strength `grain`, strongest in shadows and midtones and
+///   gone at white, a pure function of the pixel and `grain_seed`.
+/// - **Ambient key light.** A soft radial pool centred on (`ambient_u`, `ambient_v`) and
+///   screened over the frame: at its centre a #000000 void becomes `ambient_rgb` (times
+///   `ambient_strength`), a lit stage, and highlights are left alone.
+/// - **Print tooth.** blood-lang.org's printed sheet (`landing.css`'s `.bs-ink-grain` and
+///   `.bs-ink-paper`): specks of worn ink, a fine two-octave fractal noise pushed to high
+///   contrast, multiplied over the frame at `0.24 * print_tooth`, and the paper's tooth, its
+///   inverse, screened over it at `0.025 * print_tooth`. Both are pinned to the frame and never
+///   move: a flat crimson reads as ink on stock, not as a lit pixel. Unlike `grain` they are not
+///   redrawn per frame.
+///
+/// `CinemaGrade.none()` is not a pass at all: the frame keeps its bytes and its fast paths.
+namespace bloodshot.gpu
+
+/// Largest `CinemaGrade.bloom_radius_px` (output px at 1080p); larger values are clamped.
+pub const CINEMA_BLOOM_RADIUS_MAX: f32 = 96.0
+/// Largest `CinemaGrade.ca_px` (output px at 1080p); larger values are clamped.
+pub const CINEMA_CA_MAX: f32 = 8.0
+/// GPU time a warm 1080p grade may take (ns): 0.6 ms. The frame's trip to the GPU and back (an
+/// 8 MB upload and an 8 MB copy out) costs about 0.5 ms more on the CPU side.
+pub const CINEMA_GPU_BUDGET_NS: u64 = 600_000
+
+// Layout and clamp limits mirrored in src/gpu/cinema_abi.h (checked by tools/layouts/constants.blood).
+priv const CINEMA_SLOTS: u64 = 42
+priv const CINEMA_THRESHOLD_MAX: f32 = 65504.0
+priv const CINEMA_VIGNETTE_MAX: f32 = 0.9
+priv const CINEMA_OPTICAL_WING_MIN: f32 = 1.01
+priv const CINEMA_OPTICAL_WING_MAX: f32 = 6.0
+priv const CINEMA_OPTICAL_EV_MAX: f32 = 16.0
+priv const CINEMA_BLOOM: u64 = 2
+priv const CINEMA_HALATION: u64 = 3
+priv const CINEMA_VEIL: u64 = 17
+priv const CINEMA_COATING: u64 = 18
+priv const CINEMA_OPTICAL_ENABLED: u64 = 36
+priv const CINEMA_OPTICAL_VEILING: u64 = 37
+priv const CINEMA_OPTICAL_WING_POWER: u64 = 38
+priv const CINEMA_OPTICAL_CORE_WEIGHT: u64 = 39
+priv const CINEMA_OPTICAL_EXPOSURE_EV: u64 = 40
+priv const CINEMA_OPTICAL_SENSOR_CURVE: u64 = 41
+
+/// One film look. Lengths are output px at 1080p and scale with the frame height.
+@derive(Eq)
+/// Post-render grading parameters. Camera EV applies to the combined negative;
+/// `Trace3D.exposure` applies at the individual renderer.
+pub struct CinemaGrade {
+    /// Scene-linear camera model. Setting any of veiling_fraction, exposure_ev
+    /// or sensor_curve selects this model in place of additive bloom, halation,
+    /// ghosts and aperture spikes. Display ink and titles stay outside the lens.
+    /// Fraction of light redistributed by the normalized PSF (0..1).
+    pub veiling_fraction: f32 = 0.0
+    /// Share of scattered light in the narrow Gaussian core (0..1).
+    pub core_weight: f32 = 0.4
+    /// Moffat exponent β for (1 + r²/α²)^−β. β must exceed one for finite flux.
+    pub wing_power: f32 = 1.2
+    /// Stops of uniform exposure on the integrated negative, before AgX (−16..16).
+    pub exposure_ev: f32 = 0.0
+    /// Mix in a soft sensor shoulder with equal full wells at 4.0 linear (0..1).
+    pub sensor_curve: f32 = 0.0
+    /// Brightness (sRGB 0..1, of the brightest channel) above which ink blooms (e.g. 0.55).
+    /// On a linear plate, values above one specify the scene radiance where
+    /// the highlight knee starts, before the display transform.
+    pub bloom_threshold: f32 = 0.55
+    /// Radius of the bloom's core in output px at 1080p (e.g. 18..36; sigma is half of it). Its
+    /// tail and the halation spread twice as wide.
+    pub bloom_radius_px: f32 = 24.0
+    /// Bloom added back in linear light (0 = off, e.g. 0.1..0.5).
+    /// On linear 3D plates, `bloom_intensity` also scales aperture diffraction star spikes
+    /// unless `star_intensity` is set to a non-negative value (e.g. `0.0` for spike-free bloom).
+    pub bloom_intensity: f32 = 0.0
+    /// Warm-red film halation added around highlights (0 = off, e.g. 0.05..0.5).
+    pub halation_intensity: f32 = 0.0
+    /// Dedicated threshold for warm film halation (`<= 0` inherits `bloom_threshold`).
+    /// On linear plates, positive values use a smooth continuous soft knee across `1.0`
+    /// so practical lamps above ~1.3 halate warmly without pulling in matte plaster.
+    pub halation_threshold: f32 = 0.0
+    /// Diffraction aperture star-spike intensity on linear plates (`< 0` inherits
+    /// `bloom_intensity`, `0.0` disables star spikes while keeping soft bloom).
+    pub star_intensity: f32 = -1.0
+    /// Use the HDR pyramid instead of the Gaussian lens on 2D plates (inert when all glow fields
+    /// are 0). On linear 3D plates, the Metal pass enables the pyramid automatically whenever
+    /// `bloom_intensity`, `halation_intensity`, `veiling_glare`, or `coating` is positive.
+    pub pyramid_bloom: bool = false
+    /// Additional horizontal spread (0..6); positive values select the pyramid too.
+    pub anamorphic_stretch: f32 = 0.0
+    /// Radial chromatic dispersion at the frame corners, in output px at 1080p (0.0..2.5).
+    pub ca_px: f32 = 0.0
+    /// Cosine-fourth vignette: the share of light lost at the corners (0.0..0.6).
+    pub vignette: f32 = 0.0
+    /// Film grain strength (0.0..0.06).
+    pub grain: f32 = 0.0
+    /// Grain pattern. The same seed prints the same grain, so a frame renders the same twice and
+    /// a loop can repeat its grain exactly (`with_grain_frame`).
+    pub grain_seed: u32 = 0u32
+    /// The colour a black void takes at the centre of the ambient pool (e.g. a dark #161A22).
+    pub ambient_rgb: ui.Color = ui.Color.srgb(22u8, 26u8, 34u8, 1.0)
+    /// How much of `ambient_rgb` the key light gives (0 = off, 1 = all of it).
+    pub ambient_strength: f32 = 0.0
+    /// Centre of the ambient pool in frame UV.
+    pub ambient_u: f32 = 0.5
+    pub ambient_v: f32 = 0.5
+    /// Radius of the ambient pool in frame heights: the light is `1 / e` of its centre there.
+    pub ambient_radius: f32 = 0.7
+    /// How much of the site's printed ink speckle and paper tooth lies over the frame (0 = off,
+    /// 1 = the site's own 0.24 multiply and 0.025 screen).
+    pub print_tooth: f32 = 0.0
+    /// Linear plates only: print density, cool toe and ivory shoulder, 0..1.
+    pub print_65mm: f32 = 0.0
+    /// Contrast slope in log exposure around an 18% grey card, before
+    /// the display shoulder. Linear negatives only. One preserves AgX.
+    pub log_contrast: f32 = 1.0
+    /// Wide-field lens scatter and coated pupil reflections from measured
+    /// superwhite energy. Both precede the print and never process titles.
+    pub veiling_glare: f32 = 0.0
+    pub coating: f32 = 0.0
+    /// Fraction of the negative exposed through the subpixel diffusion core.
+    pub diffusion: f32 = 0.0
+    /// Linear plates only: select the exact Blender 5.2 OCIO `AgX Base Rec.1886`
+    /// display transform (`agx_ocio()`) instead of the legacy polynomial `agx()`.
+    pub agx_ocio: bool = false
+    /// Dye-cloud grain cell size in px at 1080p, gate-scaled by `width / 1920` (0 = legacy 1-px).
+    pub grain_size_px: f32 = 0.0
+    /// Blend between luma-correlated (0) and independent RGB dye-cloud grain (1).
+    pub grain_chroma: f32 = 0.0
+    /// Linear plates only: radial lens MTF micro-softness sigma in px at 1080p (`width / 1920`).
+    pub mtf_softness_px: f32 = 0.0
+    /// Linear plates only: additional MTF softness sigma at the frame corners (scales with `r^2`).
+    pub corner_softness_px: f32 = 0.0
+    /// Linear plates only: Brown-Conrady radial distortion (`< 0` barrel with auto-overscan).
+    pub distortion_k1: f32 = 0.0
+    /// Linear plates only: perceptual sRGB shadow-toe lift above black (0..0.15, e.g. 0.015..0.035).
+    pub toe_lift: f32 = 0.0
+    /// Linear plates only: toe tint axis (`+` warm olive-amber, `-` cool teal, -1..1).
+    pub toe_warmth: f32 = 0.0
+    /// Linear plates only: subtractive dye-density darkening on saturated hues before AgX (0..0.6).
+    pub subtractive_sat: f32 = 0.0
+    /// Linear plates only: mid-to-highlight printer-light tint (`+` warm ivory, `-` cool slate, -1..1).
+    pub print_warmth: f32 = 0.0
+    /// Wide-tail emulsion halation spread multiplier (0 = default pyramid depth, 0..1 widens tail).
+    pub halation_spread: f32 = 0.0
+    /// Linear plates only: deterministic 24 fps gate-weave amplitude in px at 1080p (`grain_seed != 0`).
+    pub gate_weave_px: f32 = 0.0
+    /// Linear plates only: deterministic per-frame exposure jitter fraction (0..0.05, `grain_seed != 0`).
+    pub exposure_flicker: f32 = 0.0
+}
+
+/// No grade: the frame is left byte for byte as it was rendered, at no cost.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.none() -> CinemaGrade { CinemaGrade {} }
+
+/// A restrained keynote look for dark UI: a soft bloom on bright type, a whisper of halation
+/// and dispersion, a gentle vignette, fine grain and a cool blue ambient pool `(20, 24, 32)`
+/// just above centre. For color-calibrated 3D tabletop/product scenes without a blue shadow
+/// floor or diffraction star spikes, start from `CinemaGrade.studio_neutral()`.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.apple_dark() -> CinemaGrade {
+    CinemaGrade {
+        bloom_threshold: 0.62
+        bloom_radius_px: 30.0
+        bloom_intensity: 0.12
+        halation_intensity: 0.04
+        ca_px: 0.4
+        vignette: 0.22
+        grain: 0.012
+        ambient_rgb: ui.Color.srgb(20u8, 24u8, 32u8, 1.0)
+        ambient_strength: 1.0
+        ambient_v: 0.38
+        ambient_radius: 0.85
+    }
+}
+
+/// A hot macro shot of crimson ink on black: wide bloom, strong warm halation, visible
+/// dispersion, a deep vignette, 35mm grain and a faint red wash in the void.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.crimson_halation() -> CinemaGrade {
+    CinemaGrade {
+        bloom_threshold: 0.5
+        bloom_radius_px: 36.0
+        bloom_intensity: 0.22
+        halation_intensity: 0.42
+        ca_px: 0.9
+        vignette: 0.34
+        grain: 0.028
+        ambient_rgb: ui.Color.srgb(38u8, 6u8, 8u8, 1.0)
+        ambient_strength: 1.0
+        ambient_radius: 0.9
+    }
+}
+
+/// Electric highlights over cool black, with wide horizontal streaks and a tight luminous core.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.neon_dark() -> CinemaGrade {
+    CinemaGrade {
+        pyramid_bloom: true
+        anamorphic_stretch: 3.5
+        bloom_threshold: 0.64
+        bloom_radius_px: 52.0
+        bloom_intensity: 0.72
+        halation_intensity: 0.07
+        ca_px: 0.6
+        vignette: 0.32
+        grain: 0.008
+        ambient_rgb: ui.Color.srgb(9u8, 14u8, 27u8, 1.0)
+        ambient_strength: 1.0
+    }
+}
+
+/// Red-sensitive stock, a long crimson shoulder and restrained horizontal flare.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.crimson_cinema() -> CinemaGrade {
+    CinemaGrade {
+        pyramid_bloom: true
+        anamorphic_stretch: 1.5
+        bloom_threshold: 0.58
+        bloom_radius_px: 64.0
+        bloom_intensity: 0.38
+        halation_intensity: 0.64
+        grain: 0.016
+        ..CinemaGrade.crimson_halation()
+    }
+}
+
+/// A neutral starting grade for calibrated 3D product/tabletop plates: zero bloom, halation,
+/// dispersion, or star spikes, a faint neutral charcoal ambient floor `(14, 14, 14)` at 12%,
+/// gentle vignette, fine grain, and unity `log_contrast`. Leaves `star_intensity` at the `-1.0`
+/// inherit sentinel (set `star_intensity: 0.0` when overriding `bloom_intensity > 0` without
+/// spikes) and `agx_ocio: false` (legacy AgX fit; use `agx_ocio: true` or `clean_digital()` for
+/// exact OCIO AgX).
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.studio_neutral() -> CinemaGrade {
+    CinemaGrade {
+        bloom_threshold: 4.0
+        bloom_radius_px: 12.0
+        bloom_intensity: 0.0
+        halation_intensity: 0.0
+        ca_px: 0.0
+        vignette: 0.18
+        grain: 0.005
+        ambient_rgb: ui.Color.srgb(14u8, 14u8, 14u8, 1.0)
+        ambient_strength: 0.12
+        ambient_u: 0.5
+        ambient_v: 0.5
+        ambient_radius: 1.25
+        log_contrast: 1.0
+    }
+}
+
+/// Calibrated 35mm theatrical look for linear 3D plates: exact OCIO AgX tone mapping,
+/// subtle 65mm print density, pyramid bloom above 2.2 with star spikes disabled, warm halation
+/// kicking in cleanly above 1.35 for practical lamps, gentle negative diffusion, restrained
+/// corner dispersion, vignette, fine silver grain, and zero synthetic ambient lift.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.film_35mm() -> CinemaGrade {
+    CinemaGrade {
+        agx_ocio: true
+        print_65mm: 0.12
+        pyramid_bloom: true
+        bloom_threshold: 2.2
+        bloom_intensity: 0.03
+        star_intensity: 0.0
+        halation_threshold: 1.35
+        halation_intensity: 0.10
+        diffusion: 0.08
+        ca_px: 0.25
+        vignette: 0.14
+        grain: 0.008
+        ambient_strength: 0.0
+        log_contrast: 1.06
+    }
+}
+
+/// A printed page: almost no glow, no dispersion, an even field, heavy paper grain and a warm
+/// matte lift across the sheet.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.editorial_print() -> CinemaGrade {
+    CinemaGrade {
+        bloom_threshold: 0.7
+        bloom_radius_px: 16.0
+        bloom_intensity: 0.06
+        halation_intensity: 0.05
+        vignette: 0.12
+        grain: 0.045
+        ambient_rgb: ui.Color.srgb(30u8, 27u8, 23u8, 1.0)
+        ambient_strength: 1.0
+        ambient_v: 0.45
+        ambient_radius: 1.3
+    }
+}
+
+/// True when the grade changes any pixel (bloom, halation, dispersion, vignette, grain, light or
+/// print tooth).
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.enabled(g: CinemaGrade) -> bool {
+    g.optical_camera() || g.bloom_intensity > 0.0 || g.halation_intensity > 0.0 || g.ca_px > 0.0 || g.vignette > 0.0
+        || g.grain > 0.0 || g.ambient_strength > 0.0 || g.print_tooth > 0.001
+        || g.print_65mm > 0.0 || g.veiling_glare > 0.0 || g.coating > 0.0 || g.diffusion > 0.0
+        || g.log_contrast < 1.0 || g.log_contrast > 1.0 || g.agx_ocio || g.star_intensity > 0.0
+        || g.mtf_softness_px > 0.0 || g.corner_softness_px > 0.0 || g.distortion_k1 < 0.0 || g.distortion_k1 > 0.0
+        || g.toe_lift > 0.0 || g.subtractive_sat > 0.0 || g.print_warmth < 0.0 || g.print_warmth > 0.0
+        || (g.grain_seed != 0u32 && (g.gate_weave_px > 0.0 || g.exposure_flicker > 0.0))
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn CinemaGrade.optical_camera(g: CinemaGrade) -> bool {
+    g.veiling_fraction > 0.0 || g.sensor_curve > 0.0 || g.exposure_ev < 0.0 || g.exposure_ev > 0.0
+}
+
+/// `g` with its grain re-drawn for `frame`, repeating every `loop_frames` (0 = never): grain
+/// that boils like film and still matches across a loop's seam.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.with_grain_frame(g: CinemaGrade, frame: u64, loop_frames: u64) -> CinemaGrade {
+    let f = if loop_frames > 0 { frame % loop_frames } else { frame }
+    CinemaGrade { grain_seed: (f % 4_294_967_296).to_u32(), ..g.clone() }
+}
+
+/// `g` lit by `rgb` at `strength`, the pool centred on frame UV (`u`, `v`).
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.with_ambient(g: CinemaGrade, rgb: ui.Color, strength: f32, u: f32, v: f32) -> CinemaGrade {
+    CinemaGrade { ambient_rgb: rgb, ambient_strength: strength, ambient_u: u, ambient_v: v, ..g.clone() }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cnmix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+/// Field-wise interpolation from `a` (`u = 0`) to `b` (`u = 1`); `u` is clamped and both ends
+/// are returned exactly. The grain seed and discrete flags switch at the midpoint; sentinel
+/// inherit values (`halation_threshold <= 0`, `star_intensity < 0`) resolve against their
+/// paired `bloom_*` field whenever only one endpoint sets an explicit override.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.lerp(a: CinemaGrade, b: CinemaGrade, u: f32) -> CinemaGrade {
+    let k = ui.clamp01(u)
+    if k <= 0.0 { return a.clone() }
+    if k >= 1.0 { return b.clone() }
+    let hal_th = if a.halation_threshold <= 0.0 && b.halation_threshold <= 0.0 {
+        0.0
+    } else {
+        let ah = if a.halation_threshold > 0.0 { a.halation_threshold } else { a.bloom_threshold }
+        let bh = if b.halation_threshold > 0.0 { b.halation_threshold } else { b.bloom_threshold }
+        cnmix(ah, bh, k)
+    }
+    let star = if a.star_intensity < 0.0 && b.star_intensity < 0.0 {
+        -1.0
+    } else {
+        let as_ = if a.star_intensity >= 0.0 { a.star_intensity } else { a.bloom_intensity }
+        let bs_ = if b.star_intensity >= 0.0 { b.star_intensity } else { b.bloom_intensity }
+        cnmix(as_, bs_, k)
+    }
+    CinemaGrade {
+        veiling_fraction: cnmix(a.veiling_fraction, b.veiling_fraction, k)
+        core_weight: cnmix(a.core_weight, b.core_weight, k)
+        wing_power: cnmix(a.wing_power, b.wing_power, k)
+        exposure_ev: cnmix(a.exposure_ev, b.exposure_ev, k)
+        sensor_curve: cnmix(a.sensor_curve, b.sensor_curve, k)
+        bloom_threshold: cnmix(a.bloom_threshold, b.bloom_threshold, k)
+        bloom_radius_px: cnmix(a.bloom_radius_px, b.bloom_radius_px, k)
+        bloom_intensity: cnmix(a.bloom_intensity, b.bloom_intensity, k)
+        halation_intensity: cnmix(a.halation_intensity, b.halation_intensity, k)
+        halation_threshold: hal_th
+        star_intensity: star
+        pyramid_bloom: if k < 0.5 { a.pyramid_bloom } else { b.pyramid_bloom }
+        anamorphic_stretch: cnmix(a.anamorphic_stretch, b.anamorphic_stretch, k)
+        ca_px: cnmix(a.ca_px, b.ca_px, k)
+        vignette: cnmix(a.vignette, b.vignette, k)
+        grain: cnmix(a.grain, b.grain, k)
+        grain_seed: if k < 0.5 { a.grain_seed } else { b.grain_seed }
+        ambient_rgb: ui.Color {
+            r: cnmix(a.ambient_rgb.r, b.ambient_rgb.r, k)
+            g: cnmix(a.ambient_rgb.g, b.ambient_rgb.g, k)
+            b: cnmix(a.ambient_rgb.b, b.ambient_rgb.b, k)
+            a: cnmix(a.ambient_rgb.a, b.ambient_rgb.a, k)
+        }
+        ambient_strength: cnmix(a.ambient_strength, b.ambient_strength, k)
+        ambient_u: cnmix(a.ambient_u, b.ambient_u, k)
+        ambient_v: cnmix(a.ambient_v, b.ambient_v, k)
+        ambient_radius: cnmix(a.ambient_radius, b.ambient_radius, k)
+        print_tooth: cnmix(a.print_tooth, b.print_tooth, k)
+        print_65mm: cnmix(a.print_65mm, b.print_65mm, k)
+        veiling_glare: cnmix(a.veiling_glare, b.veiling_glare, k)
+        coating: cnmix(a.coating, b.coating, k)
+        diffusion: cnmix(a.diffusion, b.diffusion, k)
+        log_contrast: cnmix(a.log_contrast,b.log_contrast,k)
+        agx_ocio: if k < 0.5 { a.agx_ocio } else { b.agx_ocio }
+        grain_size_px: cnmix(a.grain_size_px, b.grain_size_px, k)
+        grain_chroma: cnmix(a.grain_chroma, b.grain_chroma, k)
+        mtf_softness_px: cnmix(a.mtf_softness_px, b.mtf_softness_px, k)
+        corner_softness_px: cnmix(a.corner_softness_px, b.corner_softness_px, k)
+        distortion_k1: cnmix(a.distortion_k1, b.distortion_k1, k)
+        toe_lift: cnmix(a.toe_lift, b.toe_lift, k)
+        toe_warmth: cnmix(a.toe_warmth, b.toe_warmth, k)
+        subtractive_sat: cnmix(a.subtractive_sat, b.subtractive_sat, k)
+        print_warmth: cnmix(a.print_warmth, b.print_warmth, k)
+        halation_spread: cnmix(a.halation_spread, b.halation_spread, k)
+        gate_weave_px: cnmix(a.gate_weave_px, b.gate_weave_px, k)
+        exposure_flicker: cnmix(a.exposure_flicker, b.exposure_flicker, k)
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cnclamp(x: f32, lo: f32, hi: f32) -> f32 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cnclamp_s(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x >= lo) { if x < lo { lo } else { 0.0 } } else if x > hi { hi } else { x }
+}
+
+/// The 42-float block defined by `src/gpu/cinema_abi.h` (read by `src/mac/cinema_mac.m`,
+/// `src/linux/optics.h`, `src/linux/negative.c`, and the platform canvases), in device pixels:
+/// the bloom radius halved into a Gaussian sigma, and it and the dispersion scaled from 1080p to
+/// `height_px`. Blocks: 0–15 base, 16–19 linear-plate stock, 20–23 look, 24–35 optional 35mm
+/// finishing (default 0.0), and 36–41 physical optical camera (enabled, veiling_fraction,
+/// wing_power, core_weight, exposure_ev, sensor_curve; all default 0.0).
+/// When `optical_camera()` is active, slots 36–41 carry the optical controls without overloading
+/// slots 0–35; additive bloom/halation and ghost strengths (slots 2, 3, 17, 18) are zeroed while
+/// the look and 35mm finishing blocks (20–35) stay intact.
+@budget(max_heap_allocs: 0)
+pub fn CinemaGrade.gpu_params(g: CinemaGrade, height_px: f32) -> [f32; 42] {
+    let k = height_px / 1080.0
+    let stretch = cnclamp(g.anamorphic_stretch, 0.0, 6.0)
+    let use_pyramid = g.pyramid_bloom || stretch > 0.0 || g.veiling_glare > 0.0 || g.coating > 0.0
+    let hal_thresh = if g.halation_threshold > 0.0 { cnclamp(g.halation_threshold, 0.0, CINEMA_THRESHOLD_MAX) } else { 0.0 }
+    let p: [f32; 42] = [
+        cnclamp(g.bloom_threshold, 0.0, CINEMA_THRESHOLD_MAX), // 0 BS_CINEMA_THRESHOLD
+        cnclamp(g.bloom_radius_px, 0.0, CINEMA_BLOOM_RADIUS_MAX) * 0.5 * k, // 1 BS_CINEMA_SIGMA
+        cnclamp(g.bloom_intensity, 0.0, 4.0), // 2 BS_CINEMA_BLOOM
+        cnclamp(g.halation_intensity, 0.0, 4.0), // 3 BS_CINEMA_HALATION
+        cnclamp(g.ca_px, 0.0, CINEMA_CA_MAX) * k, // 4 BS_CINEMA_CA
+        cnclamp(g.vignette, 0.0, CINEMA_VIGNETTE_MAX), // 5 BS_CINEMA_VIGNETTE
+        cnclamp(g.grain, 0.0, 1.0), // 6 BS_CINEMA_GRAIN
+        cnclamp(g.ambient_rgb.r, 0.0, 4.0), // 7 BS_CINEMA_AMB_R
+        cnclamp(g.ambient_rgb.g, 0.0, 4.0), // 8 BS_CINEMA_AMB_G
+        cnclamp(g.ambient_rgb.b, 0.0, 4.0), // 9 BS_CINEMA_AMB_B
+        cnclamp(g.ambient_strength, 0.0, 4.0), // 10 BS_CINEMA_AMB_STRENGTH
+        cnclamp(g.ambient_u, -4.0, 4.0), // 11 BS_CINEMA_AMB_U
+        cnclamp(g.ambient_v, -4.0, 4.0), // 12 BS_CINEMA_AMB_V
+        cnclamp(g.ambient_radius, 0.02, 16.0), // 13 BS_CINEMA_AMB_RADIUS
+        if g.print_tooth > 0.001 { cnclamp(g.print_tooth, 0.0, 2.0) } else { 0.0 }, // 14 BS_CINEMA_TOOTH
+        if use_pyramid { 1.0 + stretch } else { 0.0 }, // 15 BS_CINEMA_PYRAMID
+        ui.clamp01(g.print_65mm), // 16 BS_CINEMA_STOCK
+        ui.clamp01(g.veiling_glare), // 17 BS_CINEMA_VEIL
+        ui.clamp01(g.coating), // 18 BS_CINEMA_COATING
+        ui.clamp01(g.diffusion), // 19 BS_CINEMA_DIFFUSION
+        if g.log_contrast == g.log_contrast { cnclamp(g.log_contrast, 0.25, 4.0) } else { 1.0 }, // 20 BS_CINEMA_CONTRAST
+        if g.agx_ocio { 1.0 } else { 0.0 }, // 21 BS_CINEMA_AGX_OCIO
+        hal_thresh, // 22 BS_CINEMA_HAL_THRESHOLD
+        if !(g.star_intensity >= 0.0) { -1.0 } else { cnclamp(g.star_intensity, 0.0, 4.0) }, // 23 BS_CINEMA_STAR
+        cnclamp(g.grain_size_px, 0.0, 12.0), // 24 BS_CINEMA_GRAIN_SIZE
+        cnclamp(g.grain_chroma, 0.0, 1.0), // 25 BS_CINEMA_GRAIN_CHROMA
+        cnclamp(g.mtf_softness_px, 0.0, 4.0), // 26 BS_CINEMA_MTF_SOFT
+        cnclamp(g.corner_softness_px, 0.0, 6.0), // 27 BS_CINEMA_CORNER_SOFT
+        cnclamp_s(g.distortion_k1, -0.25, 0.25), // 28 BS_CINEMA_DISTORT_K1
+        cnclamp(g.toe_lift, 0.0, 0.15), // 29 BS_CINEMA_TOE_LIFT
+        cnclamp_s(g.toe_warmth, -1.0, 1.0), // 30 BS_CINEMA_TOE_WARMTH
+        cnclamp(g.subtractive_sat, 0.0, 0.6), // 31 BS_CINEMA_SUB_SAT
+        cnclamp_s(g.print_warmth, -1.0, 1.0), // 32 BS_CINEMA_PRINT_WARMTH
+        cnclamp(g.halation_spread, 0.0, 1.0), // 33 BS_CINEMA_HAL_SPREAD
+        cnclamp(g.gate_weave_px, 0.0, 4.0), // 34 BS_CINEMA_GATE_WEAVE
+        cnclamp(g.exposure_flicker, 0.0, 0.05), // 35 BS_CINEMA_FLICKER
+        0.0, // 36 BS_CINEMA_OPTICAL_ENABLED
+        0.0, // 37 BS_CINEMA_OPTICAL_VEILING
+        0.0, // 38 BS_CINEMA_OPTICAL_WING_POWER
+        0.0, // 39 BS_CINEMA_OPTICAL_CORE_WEIGHT
+        0.0, // 40 BS_CINEMA_OPTICAL_EXPOSURE_EV
+        0.0, // 41 BS_CINEMA_OPTICAL_SENSOR_CURVE
+    ]
+    if g.optical_camera() {
+        p[CINEMA_BLOOM] = 0.0
+        p[CINEMA_HALATION] = 0.0
+        p[CINEMA_VEIL] = 0.0
+        p[CINEMA_COATING] = 0.0
+        p[CINEMA_OPTICAL_ENABLED] = 1.0
+        p[CINEMA_OPTICAL_VEILING] = cnclamp(g.veiling_fraction, 0.0, 1.0)
+        p[CINEMA_OPTICAL_WING_POWER] = if g.veiling_fraction > 0.0 {
+            cnclamp(g.wing_power, CINEMA_OPTICAL_WING_MIN, CINEMA_OPTICAL_WING_MAX)
+        } else {
+            0.0
+        }
+        p[CINEMA_OPTICAL_CORE_WEIGHT] = cnclamp(g.core_weight, 0.0, 1.0)
+        p[CINEMA_OPTICAL_EXPOSURE_EV] = cnclamp_s(g.exposure_ev, -CINEMA_OPTICAL_EV_MAX, CINEMA_OPTICAL_EV_MAX)
+        p[CINEMA_OPTICAL_SENSOR_CURVE] = cnclamp(g.sensor_curve, 0.0, 1.0)
+    }
+    p
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.gpu: CinemaGrade.none is off, every preset is on, lerp lands on both ends, params pack" {
+    let none = CinemaGrade.none()
+    assert !none.enabled()
+    let a = CinemaGrade.apple_dark()
+    let c = CinemaGrade.crimson_halation()
+    let e = CinemaGrade.editorial_print()
+    let sn = CinemaGrade.studio_neutral()
+    assert a.enabled() && c.enabled() && e.enabled() && sn.enabled()
+    assert sn.bloom_intensity == 0.0 && sn.halation_intensity == 0.0 && sn.ca_px == 0.0 && sn.log_contrast == 1.0
+    assert c.halation_intensity > a.halation_intensity && c.bloom_intensity > a.bloom_intensity
+    assert e.grain > c.grain && e.ca_px == 0.0
+    // One strength is enough to switch the pass on.
+    assert CinemaGrade { grain: 0.01 }.enabled() && CinemaGrade { ambient_strength: 0.02 }.enabled()
+    assert CinemaGrade { vignette: 0.1 }.enabled() && CinemaGrade { ca_px: 0.5 }.enabled()
+    // Lerp returns both ends exactly and mixes in between.
+    assert CinemaGrade.lerp(none, c, 0.0) == none && CinemaGrade.lerp(none, c, 1.0) == c
+    assert CinemaGrade.lerp(none, c, -3.0) == none && CinemaGrade.lerp(none, c, 9.0) == c
+    let h = CinemaGrade.lerp(none, c, 0.5)
+    assert (h.bloom_intensity - 0.11).abs() < 0.0001 && (h.vignette - 0.17).abs() < 0.0001 && h.enabled()
+    // Grain frames wrap on the loop, so frame N of every pass prints the same grain.
+    let g0 = c.with_grain_frame(7, 600)
+    assert g0.grain_seed == 7u32 && c.with_grain_frame(607, 600) == g0 && c.with_grain_frame(8, 600) != g0
+    assert c.with_grain_frame(607, 0).grain_seed == 607u32
+    let lit = none.with_ambient(ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.08, 0.3, 0.6)
+    assert lit.enabled() && lit.ambient_u == 0.3 && lit.ambient_v == 0.6
+    // The parameter block: sigma = radius / 2 and dispersion, both scaled to the frame height.
+    let p = CinemaGrade {
+        bloom_threshold: 0.55, bloom_radius_px: 24.0, bloom_intensity: 0.3, halation_intensity: 0.2
+        ca_px: 1.5, vignette: 0.25, grain: 0.03, ambient_rgb: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        ambient_strength: 0.05, ambient_u: 0.4, ambient_v: 0.6, ambient_radius: 0.8
+    }.gpu_params(2160.0)
+    assert p[0] == 0.55 && p[1] == 24.0 && p[2] == 0.3 && p[3] == 0.2 && p[4] == 3.0 && p[5] == 0.25 && p[6] == 0.03
+    assert p[7] == 1.0 && p[8] == 1.0 && p[9] == 1.0 && p[10] == 0.05 && p[11] == 0.4 && p[12] == 0.6 && p[13] == 0.8 && p[15] == 0.0
+    assert CinemaGrade { bloom_radius_px: 500.0, ca_px: 99.0, vignette: 4.0 }.gpu_params(1080.0)[1] == 48.0
+    assert CinemaGrade { ca_px: 99.0 }.gpu_params(1080.0)[4] == 8.0
+    assert CinemaGrade { vignette: 4.0 }.gpu_params(1080.0)[5] == CINEMA_VIGNETTE_MAX
+    assert !CinemaGrade { exposure_ev: std.f32.NAN }.enabled()
+    assert !CinemaGrade { log_contrast: std.f32.NAN, distortion_k1: std.f32.NAN, print_warmth: std.f32.NAN }.enabled()
+    assert CinemaGrade { log_contrast: std.f32.NAN }.gpu_params(1080.0)[20] == 1.0
+    assert CinemaGrade { log_contrast: 0.0 }.gpu_params(1080.0)[20] == 0.25 && CinemaGrade { log_contrast: 0.0 }.enabled()
+    for i in CINEMA_OPTICAL_ENABLED..CINEMA_SLOTS { assert p[i] == 0.0 }
+}
+
+test "bloodshot.gpu: print_tooth is off by default, switches the pass on alone, packs into slot 14 and lerps" {
+    let none = CinemaGrade.none()
+    assert none.print_tooth == 0.0 && none.gpu_params(1080.0)[14] == 0.0
+    // Every preset keeps its block exactly: the tooth is a new slot, not a new meaning.
+    assert CinemaGrade.apple_dark().gpu_params(1080.0)[14] == 0.0 && CinemaGrade.crimson_halation().print_tooth == 0.0
+    let t = CinemaGrade { print_tooth: 0.85 }
+    assert t.enabled() && t.gpu_params(1080.0)[14] == 0.85 && t.gpu_params(2160.0)[14] == 0.85
+    assert !CinemaGrade { print_tooth: 0.0005 }.enabled() && CinemaGrade { print_tooth: 0.0005 }.gpu_params(1080.0)[14] == 0.0
+    assert CinemaGrade { print_tooth: 9.0 }.gpu_params(1080.0)[14] == 2.0
+    let h = CinemaGrade.lerp(none, t, 0.5)
+    assert (h.print_tooth - 0.425).abs() < 0.0001 && CinemaGrade.lerp(none, t, 1.0) == t
+}
+
+test "bloodshot.gpu: pyramid optics share the grade block and never wake an unlit grade" {
+    let neon = CinemaGrade.neon_dark()
+    let red = CinemaGrade.crimson_cinema()
+    assert neon.enabled() && red.enabled() && neon.bloom_intensity > red.bloom_intensity
+    assert CinemaGrade.apple_dark().gpu_params(1080.0)[15] == 0.0
+    assert CinemaGrade { pyramid_bloom: true }.gpu_params(1080.0)[15] == 1.0
+    assert !CinemaGrade { anamorphic_stretch: 3.0 }.enabled()
+    assert CinemaGrade { anamorphic_stretch: 80.0 }.gpu_params(1080.0)[15] == 7.0
+    assert CinemaGrade.lerp(neon, red, 0.5).gpu_params(720.0)[15] == 3.5
+}
+
+test "bloodshot.gpu: gpu_params clamps out-of-range ambient RGB, center and radius to match ambient_at" {
+    let hi = CinemaGrade {
+        ambient_rgb: ui.Color { r: 9.0, g: 4.5, b: 12.0, a: 1.0 }
+        ambient_strength: 8.0
+        ambient_u: 10.0
+        ambient_v: -9.5
+        ambient_radius: 40.0
+    }.gpu_params(1080.0)
+    let hi_clamped = CinemaGrade {
+        ambient_rgb: ui.Color { r: 4.0, g: 4.0, b: 4.0, a: 1.0 }
+        ambient_strength: 4.0
+        ambient_u: 4.0
+        ambient_v: -4.0
+        ambient_radius: 16.0
+    }.gpu_params(1080.0)
+    for i in 7..14 { assert hi[i] == hi_clamped[i] }
+    assert hi[7] == 4.0 && hi[8] == 4.0 && hi[9] == 4.0 && hi[10] == 4.0
+    assert hi[11] == 4.0 && hi[12] == -4.0 && hi[13] == 16.0
+
+    let lo = CinemaGrade {
+        ambient_rgb: ui.Color { r: -2.0, g: -0.5, b: -9.0, a: 1.0 }
+        ambient_strength: -3.0
+        ambient_u: -12.0
+        ambient_v: 12.0
+        ambient_radius: 0.001
+    }.gpu_params(1080.0)
+    let lo_clamped = CinemaGrade {
+        ambient_rgb: ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        ambient_strength: 0.0
+        ambient_u: -4.0
+        ambient_v: 4.0
+        ambient_radius: 0.02
+    }.gpu_params(1080.0)
+    for i in 7..14 { assert lo[i] == lo_clamped[i] }
+    assert lo[7] == 0.0 && lo[8] == 0.0 && lo[9] == 0.0 && lo[10] == 0.0
+    assert lo[11] == -4.0 && lo[12] == 4.0 && lo[13] == 0.02
+
+    let nan = std.f32.NAN
+    let bad = CinemaGrade {
+        ambient_rgb: ui.Color { r: nan, g: nan, b: nan, a: 1.0 }
+        ambient_strength: nan
+        ambient_u: nan
+        ambient_v: nan
+        ambient_radius: nan
+    }.gpu_params(1080.0)
+    assert bad[7] == 0.0 && bad[8] == 0.0 && bad[9] == 0.0 && bad[10] == 0.0
+    assert bad[11] == -4.0 && bad[12] == -4.0 && bad[13] == 0.02
+}
+
+test "bloodshot.gpu: CinemaGrade look slots 21..23 preserve defaults and film_35mm packs calibrated values" {
+    let none = CinemaGrade.none()
+    let pn = none.gpu_params(1080.0)
+    assert pn[20] == 1.0 && pn[21] == 0.0 && pn[22] == 0.0 && pn[23] == -1.0
+    let sn = CinemaGrade.studio_neutral().gpu_params(1080.0)
+    assert sn[21] == 0.0 && sn[22] == 0.0 && sn[23] == -1.0
+    // agx_ocio and positive star_intensity enable the grade; halation_threshold alone and star_intensity = 0 do not.
+    assert CinemaGrade { agx_ocio: true }.enabled()
+    assert CinemaGrade { star_intensity: 0.25 }.enabled()
+    assert !CinemaGrade { star_intensity: 0.0 }.enabled()
+    assert !CinemaGrade { halation_threshold: 1.35 }.enabled()
+    // Clamping and NaN handling for slots 21..23.
+    let nan = std.f32.NAN
+    let p_bad = CinemaGrade { halation_threshold: nan, star_intensity: nan }.gpu_params(1080.0)
+    assert p_bad[22] == 0.0 && p_bad[23] == -1.0
+    let p_hi = CinemaGrade { agx_ocio: true, halation_threshold: 99999.0, star_intensity: 12.0 }.gpu_params(1080.0)
+    assert p_hi[21] == 1.0 && p_hi[22] == 65504.0 && p_hi[23] == 4.0
+    let p_lo = CinemaGrade { halation_threshold: -2.0, star_intensity: -5.0 }.gpu_params(1080.0)
+    assert p_lo[22] == 0.0 && p_lo[23] == -1.0
+    // film_35mm preset matches the calibrated 35mm theatrical look.
+    let f = CinemaGrade.film_35mm()
+    assert f.enabled() && f.agx_ocio && f.pyramid_bloom
+    assert f.print_65mm == 0.12 && f.bloom_threshold == 2.2 && f.bloom_intensity == 0.03
+    assert f.star_intensity == 0.0 && f.halation_threshold == 1.35 && f.halation_intensity == 0.10
+    assert f.diffusion == 0.08 && f.ca_px == 0.25 && f.vignette == 0.14 && f.grain == 0.008
+    assert f.ambient_strength == 0.0 && f.log_contrast == 1.06
+    let pf = f.gpu_params(1080.0)
+    assert pf[0] == 2.2 && pf[2] == 0.03 && pf[3] == 0.10 && pf[15] == 1.0 && pf[16] == 0.12 && pf[19] == 0.08
+    assert pf[20] == 1.06 && pf[21] == 1.0 && pf[22] == 1.35 && pf[23] == 0.0
+    // Lerping two defaults keeps inherit sentinels; lerping against film_35mm resolves against bloom_*.
+    let mid_def = CinemaGrade.lerp(none, CinemaGrade.apple_dark(), 0.5)
+    assert mid_def.halation_threshold == 0.0 && mid_def.star_intensity == -1.0 && !mid_def.agx_ocio
+    let mid_35 = CinemaGrade.lerp(CinemaGrade.apple_dark(), f, 0.5)
+    assert (mid_35.star_intensity - 0.06).abs() < 0.0001 && (mid_35.halation_threshold - 0.985).abs() < 0.0001
+    assert mid_35.agx_ocio
+}
+
+test "bloodshot.gpu: CinemaGrade.lerp interpolates ambient_rgb.a across endpoints" {
+    let a = CinemaGrade { ambient_rgb: ui.Color { r: 0.2, g: 0.4, b: 0.6, a: 0.25 } }
+    let b = CinemaGrade { ambient_rgb: ui.Color { r: 0.8, g: 0.6, b: 0.2, a: 0.75 } }
+    assert CinemaGrade.lerp(a, b, 0.0).ambient_rgb.a == 0.25f32
+    assert (CinemaGrade.lerp(a, b, 0.5).ambient_rgb.a - 0.5f32).abs() < 1.0e-6f32
+    assert CinemaGrade.lerp(a, b, 1.0).ambient_rgb.a == 0.75f32
+    assert CinemaGrade.lerp(a, a, 0.5) == a
+}

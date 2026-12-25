@@ -1,0 +1,382 @@
+/// Media probing and metadata access for conform.
+///
+/// Shared metadata accessors, rational and byte helpers, and ffprobe/ffmpeg runners.
+namespace bloodshot
+
+priv const PROJ_CF_MAX: i64 = 16384
+priv const PROJ_CF_NS: u64 = 1_000_000_000u64
+priv const PROJ_CF_TAG: str = "motion_source_clock"
+priv const PROJ_CF_FIELDS: str =
+    "stream=codec_type,codec_name,codec_tag_string,time_base,start_pts,duration_ts,width,height,pix_fmt,field_order,sample_aspect_ratio,color_transfer,color_range,avg_frame_rate,r_frame_rate,channels,sample_rate:stream_disposition=attached_pic:stream_tags=duration,rotate:stream_side_data=displaymatrix,rotation:format=format_name:format_tags=motion_source_clock"
+
+@derive(Copy)
+pub struct ProjCfAudio {
+    pub has: bool,
+    pub rate: i64,
+    pub channels: i64,
+    pub first_ms: i64,
+    pub lo: i64,
+    pub hi: i64,
+    pub delay: i64,
+    pub decoded: i64,
+}
+
+priv fn proj_cf_bad(key: str) -> ProjError {
+    proj_problem("invalid_media", "input", "Missing or inconsistent metadata: ${key}")
+}
+
+priv fn proj_cf_need(ok: bool, code: str, field: str, msg: str) fails { ProjError } {
+    if !ok { fail proj_problem(code, field, msg) }
+}
+
+priv fn proj_cf_key(v: PJson, key: str) -> PJson fails { ProjError } {
+    match pjson_get(v, key) {
+        .Some(x) => x,
+        .None => fail proj_cf_bad("'${key}'"),
+    }
+}
+
+priv fn proj_cf_str(v: PJson, key: str) -> str fails { ProjError } {
+    match proj_cf_key(v, key)? {
+        .Str(s) => s,
+        _ => fail proj_cf_bad("'${key}'"),
+    }
+}
+
+priv fn proj_cf_int(v: PJson, key: str) -> i64 fails { ProjError } {
+    match proj_cf_key(v, key)? {
+        .Int(n) => n,
+        .BigInt(s) => match proj_pm_py_int_str(s) {
+            .Some(n) => n,
+            .None => fail proj_cf_bad("'${key}'"),
+        },
+        .Float(x) => x.to_i64(),
+        .Str(s) => match proj_pm_py_int_str(s) {
+            .Some(n) => n,
+            .None => fail proj_cf_bad("'${key}'"),
+        },
+        _ => fail proj_cf_bad("'${key}'"),
+    }
+}
+
+priv fn proj_cf_str_in(v: PJson, key: str, def: str, allowed: [str]) -> bool {
+    match pjson_get(v, key) {
+        .None => proj_slice_has(allowed, def),
+        .Some(x) => match x {
+            .Str(s) => proj_slice_has(allowed, s),
+            _ => false,
+        },
+    }
+}
+
+priv fn proj_cf_frac_try(s: str) -> Option<Rational> {
+    try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_cf_frac_json(v: PJson) -> Option<Rational> fails { ProjError } {
+    match v {
+        .Str(s) => proj_cf_frac_try(s),
+        .Int(n) => .Some(rat_from_i64(n)),
+        .BigInt(s) => proj_cf_frac_try(s),
+        _ => fail proj_problem(
+            "invalid_media",
+            "input",
+            "Missing or inconsistent metadata: argument should be a string or a Rational instance",
+        ),
+    }
+}
+
+priv fn proj_cf_frac_value(v: PJson) -> Rational fails { ProjError } {
+    match v {
+        .Str(s) => match proj_cf_frac_try(s) {
+            .Some(r) => r,
+            .None => fail proj_failed("Invalid literal for Fraction: '${s}'"),
+        },
+        .Int(n) => rat_from_i64(n),
+        .BigInt(s) => match proj_cf_frac_try(s) {
+            .Some(r) => r,
+            .None => fail proj_failed("Invalid literal for Fraction: '${s}'"),
+        },
+        _ => fail proj_failed("Invalid literal for Fraction"),
+    }
+}
+
+priv fn proj_cf_rmul(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_mul(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_rdiv(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_div(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_radd(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_add(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_rsub(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    try { rat_sub(a, b)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_rabs(a: Rational) -> Rational fails { ProjError } {
+    try { rat_abs(a)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_rrecip(a: Rational) -> Rational fails { ProjError } {
+    try { rat_recip(a)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_rnew(n: i64, d: i64) -> Rational fails { ProjError } {
+    try { rat_new(n, d)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_rlimit(a: Rational, d: i64) -> Rational fails { ProjError } {
+    try { rat_limit_denominator(a, d)? } catch { RationalError { .. } => fail proj_failed("time arithmetic overflow") }
+}
+
+priv fn proj_cf_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn proj_cf_io_msg(kind: std.sys.IoKind, target: str) -> str {
+    if kind is std.sys.IoKind.Exists { return "[Errno 17] File exists: '${target}'" }
+    proj_io_errno_message(kind, target, "cannot access ${target}")
+}
+
+priv fn proj_cf_strip_us(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '_' { start += 1 }
+    while end > start && s.byte(end - 1) == '_' { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn proj_cf_sec_tag_ok(s: str) -> bool {
+    if s.len() < 2 || !proj_all_digits(s, 0, 2u64) { return false }
+    if s.len() == 2 { return true }
+    s.byte(2) == '.' && s.len() >= 4 && proj_all_digits(s, 3, s.len())
+}
+
+priv fn proj_cf_tail700(s: str) -> str {
+    if s.len() <= 700 { return s.clone() }
+    let count: u64 = 0
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            count += 1
+            if count == 700 { return s[i..s.len()].clone() }
+        }
+    }
+    s.clone()
+}
+
+priv fn proj_cf_audio_disc(n: i64) fails { ProjError } {
+    let p = proj_problem("audio_discontinuity", "input", "No continuous sample clock fits all timestamps")
+    fail proj_problem_with(move p, "at_sample", PJson.Int(n))
+}
+
+priv fn proj_cf_frame_ns(i: i64, rate: Rational) -> u64 fails { ProjError } {
+    let w = (i.to_u64() * PROJ_CF_NS).mul_wide(rate.den.to_u64())
+    let q: u64 = 0
+    try {
+        let (qq, _) = std.u64.div_rem_wide(w, rate.num.to_u64())?
+        q = qq
+    } catch {
+        std.DivByZero { .. } => fail proj_failed("time arithmetic overflow")
+        std.Overflow { .. } => fail proj_failed("time arithmetic overflow")
+    }
+    q
+}
+
+priv fn proj_cf_mul_div(a: i64, b: u64, d: u64) -> u64 fails { ProjError } {
+    let w = a.to_u64().mul_wide(b)
+    let q: u64 = 0
+    try {
+        let (qq, _) = std.u64.div_rem_wide(w, d)?
+        q = qq
+    } catch {
+        std.DivByZero { .. } => fail proj_failed("time arithmetic overflow")
+        std.Overflow { .. } => fail proj_failed("time arithmetic overflow")
+    }
+    q
+}
+
+priv fn proj_cf_bisect_right(starts: [u64], target: u64) -> i64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo.to_i64()
+}
+
+priv fn proj_cf_lcm(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { 0 } else { (a / gcd_i64(a, b).to_i64()) * b }
+}
+
+priv fn proj_cf_run(args: [str], code: str) -> str needs { std.sys.Process } fails { ProjError } {
+    let program = args[0].clone()
+    let cmd = std.sys.command(program)
+    let rest: Vec<str> = Vec.with_capacity(args.len() - 1u64)
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    cmd.args = rest
+    cmd.timeout_ns = 180_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_failed(proj_cf_io_msg(kind, program))
+    }
+    let ok_status = false
+    if ran.status is std.sys.Exit.Code { code: 0u8 } { ok_status = true }
+    if ok_status && ran.stderr.len() == 0u64 { return ran.stdout }
+    let err = ran.stderr
+    let detail = if err.len() == 0u64 { "tool failed" } else { proj_cf_tail700(err) }
+    fail proj_problem(code, "input", detail)
+}
+
+priv fn proj_cf_probe(path: str, extra: [str], output: bool) -> PJson
+    needs { std.sys.Process } fails { ProjError } {
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, ["ffprobe", "-v", "error"])
+    if output {
+        proj_rf_push_strs(mut args, ["-protocol_whitelist", "file"])
+    } else {
+        proj_rf_push_strs(mut args, ["-protocol_whitelist", "file", "-format_whitelist", "matroska,webm"])
+    }
+    for i in 0..extra.len() { args.push(extra[i].clone()) }
+    proj_rf_push_strs(mut args, ["-of", "json"])
+    args.push(path.clone())
+    proj_parse_json(proj_cf_run(args.view_of(), "probe_failed")?)?
+}
+
+priv fn proj_cf_streams(path: str, output: bool) -> (PJson, Option<PJson>, PJson)
+    needs { std.sys.Process } fails { ProjError } {
+    let extra: Vec<str> = []
+    proj_rf_push_strs(mut extra, ["-show_entries", PROJ_CF_FIELDS.clone()])
+    let d = proj_cf_probe(path, extra.view_of(), output)?
+    let sv = proj_cf_key(d, "streams")?
+    let .Arr(items) = sv else { fail proj_cf_bad("'streams'") }
+    let video: Vec<PJson> = []
+    let audio: Vec<PJson> = []
+    for i in 0..items.len() {
+        let ct = proj_cf_str(items[i].clone(), "codec_type")?
+        if ct == "video" {
+            video.push(pjson_clone(items[i]))
+        } else if ct == "audio" {
+            audio.push(pjson_clone(items[i]))
+        }
+    }
+    let ok = video.len() == 1u64 && audio.len() <= 1u64 && items.len() == 1u64 + audio.len()
+    if ok &&
+        pjson_truthy(pjson_get(proj_cf_key(video[0].clone(), "disposition")?, "attached_pic") ?? PJson.Null) {
+        ok = false
+    }
+    proj_cf_need(
+        ok, "unsupported_streams", "input",
+        "Expected one video, at most one audio track, no auxiliary tracks")?
+    let fmt = proj_cf_key(d, "format")?
+    let aud: Option<PJson> = if audio.len() == 1u64 {
+        .Some(pjson_clone(audio[0]))
+    } else {
+        .None
+    }
+    (pjson_clone(video[0]), aud, fmt)
+}
+
+priv fn proj_cf_orientation(v: PJson) -> i64 fails { ProjError } {
+    let mats: Vec<PJson> = []
+    if pjson_get(v, "side_data_list") is .Some(sdv) {
+        if sdv is .Arr(sds) {
+            for i in 0..sds.len() {
+                if pjson_is_obj(sds[i].clone()) && pjson_has(sds[i].clone(), "displaymatrix") {
+                    mats.push(pjson_clone(sds[i]))
+                }
+            }
+        }
+    }
+    proj_cf_need(mats.len() <= 1u64, "unsupported_transform", "input", "Multiple display matrices")?
+    let turn: i64 = 0
+    if mats.len() == 1u64 {
+        let mat = mats[0].clone()
+        let dm = proj_cf_str(mat, "displaymatrix")?
+        let lines = dm.lines()
+        let matrix: Vec<i64> = []
+        for li in 0..lines.len() {
+            let line = lines[li].clone()
+            if line.contains(":") {
+                let parts = line.split(":")
+                if parts.len() < 2u64 { fail proj_cf_bad("list index out of range") }
+                let toks = std.text.split_whitespace(parts[1].clone())
+                for ti in 0..toks.len() {
+                    let tok = toks[ti].clone()
+                    match proj_pm_py_int_str(tok) {
+                        .Some(n) => matrix.push(n),
+                        .None => fail proj_failed("invalid literal for int() with base 10: '${tok}'"),
+                    }
+                }
+            }
+        }
+        let raw_turn: i64 = 0
+        if pjson_get(mat, "rotation") is .Some(rv) {
+            raw_turn = match rv {
+                .Int(n) => n,
+                .BigInt(s) => proj_pm_py_int_str(s) ?? 0,
+                .Float(x) => x.to_i64(),
+                .Str(s) => proj_pm_py_int_str(s) ?? 0,
+                _ => 0,
+            }
+        }
+        let rem = raw_turn % 360
+        turn = if rem < 0 { rem + 360 } else { rem }
+        let c: i64 = 0
+        let s: i64 = 0
+        let pair_ok = true
+        if turn == 0 {
+            c = 65536
+        } else if turn == 90 {
+            s = 65536
+        } else if turn == 180 {
+            c = -65536
+        } else if turn == 270 {
+            s = -65536
+        } else {
+            pair_ok = false
+        }
+        if !pair_ok {
+            fail proj_problem("unsupported_transform", "input", "Only pure quarter turns can be passed through")
+        }
+        let want: [i64; 9] = [c, -s, 0, s, c, 0, 0, 0, 1073741824]
+        let mat_ok = matrix.len() == 9u64
+        if mat_ok {
+            for i in 0..9u64 {
+                if matrix[i] != want[i] {
+                    mat_ok = false
+                    break
+                }
+            }
+        }
+        if !mat_ok {
+            fail proj_problem("unsupported_transform", "input", "Refusing mirror, scale, shear or translation")
+        }
+    }
+    if pjson_get(v, "tags") is .Some(tv) {
+        if tv is .Obj(entries) {
+            for i in 0..entries.len() {
+                if proj_ascii_lower(entries[i].key.clone()) == "rotate" {
+                    let r = proj_cf_frac_value(pjson_clone(entries[i].value))?
+                    let rem = proj_cf_rsub(
+                        r, rat_from_i64(rat_floor(proj_cf_rdiv(r, rat_from_i64(360))?) * 360))?
+                    proj_cf_need(
+                        rat_eq(rem, rat_from_i64(turn)),
+                        "unsupported_transform", "input", "Ambiguous rotation tag")?
+                }
+            }
+        }
+    }
+    turn
+}

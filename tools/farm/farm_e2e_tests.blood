@@ -1,0 +1,633 @@
+/// Hermetic scheduling, failover, CLI, local end-to-end, and mocked-SSH tests for `tools/farm`.
+namespace farm
+
+test "farm: queue work stealing favors fast worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("queue")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let frames = range_u64(14)
+        let plan = build_plan(PlanInput {
+            run_id: "test-queue",
+            binary,
+            workers: [
+                WorkerSpec { name: "fast", host: "mac-01.example" },
+                WorkerSpec { name: "slow", host: "mac-02.example" },
+            ],
+            requested_frames: frames.clone(),
+            schedule: "queue",
+            batch_size: 1,
+            out_dir: out_dir.clone(),
+            default_remote: "/tmp/bloodshot-farm-test-queue",
+        })?
+        let delays: Map<str, u64> = Map.new()
+        delays.insert("fast", 2)
+        delays.insert("slow", 80)
+        let mock = MockTransportState { out_dir, delays_ms: delays }
+        let opts = ExecuteOptions { retries: 1, retry_backoff_s: 0.0, quiet: true, temp_dir: root.clone() }
+        let (manifest, ms) = execute_plan_mock(plan, move mock, opts)?
+        assert manifest.ok && manifest.rendered_frames == 14 && manifest.failed_frames == 0
+        let fast_f = ms.rendered_by.lookup("fast") ?? []
+        let slow_f = ms.rendered_by.lookup("slow") ?? []
+        assert fast_f.len() > slow_f.len()
+        let all: Vec<u64> = []
+        for i in 0..fast_f.len() { all.push(fast_f[i]) }
+        for i in 0..slow_f.len() { all.push(slow_f[i]) }
+        all.sort()
+        assert u64_vec_eq(all.view_of(), frames.view_of())
+        assert sorted_eq_strs(ms.staged.view_of(), ["fast", "slow"])
+        assert sorted_eq_strs(ms.cleaned.view_of(), ["fast", "slow"])
+    }
+}
+
+test "farm: weighted failover to healthy worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("failover")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let frames = range_u64(8)
+        let genv: Map<str, str> = Map.new()
+        genv.insert("FOO", "1,2")
+        let plan = build_plan(PlanInput {
+            run_id: "test-failover",
+            binary,
+            workers: [
+                WorkerSpec { name: "flaky", host: "mac-01.example", weight: 3.0 },
+                WorkerSpec { name: "steady", host: "mac-02.example", weight: 1.0 },
+            ],
+            requested_frames: frames.clone(),
+            schedule: "weighted",
+            batch_size: 0,
+            global_env: genv,
+            global_oidn_lib: .Some("/opt/oidn/lib/libOpenImageDenoise.dylib"),
+            out_dir: out_dir.clone(),
+            default_remote: "/tmp/bloodshot-farm-test-failover",
+        })?
+        let fails: Map<str, u64> = Map.new()
+        fails.insert("flaky", 1)
+        let mock = MockTransportState { out_dir, fail_batch_calls: fails }
+        let opts = ExecuteOptions { retries: 1, retry_backoff_s: 0.0, quiet: true, temp_dir: root.clone() }
+        let (manifest, ms) = execute_plan_mock(plan, move mock, opts)?
+        assert manifest.ok && manifest.retries == 1 && manifest.rendered_frames == 8
+        let steady_f = ms.rendered_by.lookup("steady") ?? []
+        steady_f.sort()
+        assert u64_vec_eq(steady_f.view_of(), frames.view_of())
+        let b0_calls = ms.calls_by_batch.lookup(0) ?? []
+        assert str_vec_eq(b0_calls.view_of(), ["flaky", "steady"])
+        let senv = ms.envs_seen.lookup("steady") ?? Map.new()
+        assert (senv.lookup("BLOODSHOT_DENOISE") ?? "") == "oidn"
+        assert (senv.lookup("BLOODSHOT_OIDN_LIB") ?? "") == "/opt/oidn/lib/libOpenImageDenoise.dylib"
+        assert (senv.lookup("FOO") ?? "") == "1,2"
+        assert sorted_eq_strs(ms.cleaned.view_of(), ["flaky", "steady"])
+    }
+}
+
+test "farm: single worker retries and exhaustion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("exhaust")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let plan = build_plan(PlanInput {
+            run_id: "test-exhaust",
+            binary,
+            workers: [WorkerSpec { name: "solo", host: "mac-01.example" }],
+            requested_frames: [0, 1],
+            out_dir: out_dir.clone(),
+            default_remote: "/tmp/bloodshot-farm-test-exhaust",
+        })?
+        let mock = MockTransportState { out_dir, always_fail: true }
+        let opts = ExecuteOptions { retries: 2, retry_backoff_s: 0.0, quiet: true, temp_dir: root.clone() }
+        let (manifest, ms) = execute_plan_mock(plan, move mock, opts)?
+        assert !manifest.ok && manifest.retries == 2 && manifest.failed_frames == 2
+        let calls = ms.calls_by_batch.lookup(0) ?? []
+        assert calls.len() == 3
+        assert str_vec_eq(ms.cleaned.view_of(), ["solo"])
+    }
+}
+
+test "farm: setup failure hands off without consuming retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("setup-fail")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let plan = build_plan(PlanInput {
+            run_id: "test-setup-fail",
+            binary,
+            workers: [
+                WorkerSpec { name: "dead", host: "mac-01.example", weight: 1.0 },
+                WorkerSpec { name: "alive", host: "mac-02.example", weight: 1.0 },
+            ],
+            requested_frames: [0, 1, 2, 3],
+            batch_size: 1,
+            out_dir: out_dir.clone(),
+            default_remote: "/tmp/bloodshot-farm-test-setup-fail",
+        })?
+        let fs: Set<str> = Set.new()
+        let _ = fs.insert("dead")
+        let mock = MockTransportState { out_dir, fail_setup: fs }
+        let opts = ExecuteOptions { retries: 0, retry_backoff_s: 0.0, quiet: true, temp_dir: root.clone() }
+        let (manifest, ms) = execute_plan_mock(plan, move mock, opts)?
+        assert manifest.ok && manifest.retries == 0
+        let alive_f = ms.rendered_by.lookup("alive") ?? []
+        alive_f.sort()
+        assert u64_vec_eq(alive_f.view_of(), [0, 1, 2, 3])
+        assert str_vec_eq(ms.cleaned.view_of(), ["alive"])
+    }
+}
+
+test "farm: dry run does not touch network or create out" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.SystemStdio, DenyProcess, std.sys.Signals.Live, std.tasks.PoolTasks,
+    } {
+        let root = make_test_dir("dry-run")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let (rc, raw_out) = run_cli([
+            "--binary", binary,
+            "--frames", "0..19",
+            "--worker", "render@mac-01.example:3",
+            "--worker", "render@mac-02.example:1",
+            "--out", out_dir.clone(),
+            "--extra-args", "--fps 24",
+            "--env", "SECRET_TOKEN=do-not-print",
+            "--dry-run",
+        ], true)?
+        assert rc == 0u8
+        assert lstat_opt(out_dir).is_none()
+        assert !raw_out.contains("do-not-print")
+        let doc = std.json.Doc.parse(raw_out)?
+        let r = doc.root()
+        assert (r.get("dry_run").unwrap_or(r).as_bool() ?? false)
+        assert (r.get("requested_frames").unwrap_or(r).as_u64() ?? 0) == 20
+        let ws = r.get("workers") ?? fail err("missing workers")
+        assert ws.len() == 2
+        let w0 = ws.at(0) ?? fail err("missing w0")
+        let w1 = ws.at(1) ?? fail err("missing w1")
+        assert (w0.get("assigned_frames").unwrap_or(r).as_u64() ?? 0) == 15
+        assert (w1.get("assigned_frames").unwrap_or(r).as_u64() ?? 0) == 5
+    }
+}
+
+test "farm: local end-to-end resume and cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("local-e2e")?
+        defer remove_tree_quiet(root)
+        mkdir_all("$root/assets/props")?
+        std.sys.write_text("$root/assets/props/mesh.bin", "mesh")?
+        let binary = make_fake_binary("$root/demo_film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let stage_log = "$root/stage.log"
+
+        let (rc1, out1) = run_cli([
+            "--binary", binary.clone(),
+            "--frames", "f0..f6:2",
+            "--worker", "local",
+            "--root", root.clone(),
+            "--asset", "assets/props/mesh.bin",
+            "--env", "CHECK_ASSET=assets/props/mesh.bin",
+            "--env", "STAGE_LOG=$stage_log",
+            "--env", "TEST_VAL=a,b,c",
+            "--oidn-lib", "/opt/oidn/lib/libOpenImageDenoise.dylib",
+            "--min-disk-gib", "0",
+            "--out", out_dir.clone(),
+        ], true)?
+        assert rc1 == 0u8
+        let d1 = std.json.Doc.parse(out1)?
+        let m1 = d1.root()
+        assert (m1.get("ok").unwrap_or(m1).as_bool() ?? false)
+        assert (m1.get("rendered_frames").unwrap_or(m1).as_u64() ?? 0) == 4
+        assert (m1.get("skipped_frames").unwrap_or(m1).as_u64() ?? 99) == 0
+        assert is_regular_file_follow("$out_dir/manifest.json")
+        let expected: [u64; 4] = [0, 2, 4, 6]
+        for i in 0..expected.len {
+            let f = expected[i]
+            let p = std.path.join(out_dir, frame_output_name(f))
+            assert is_valid_png_file(p)
+            let raw = std.sys.Fs.read(p)?
+            assert bytes_contains_str(raw.view_of(), "frame=$f")
+        }
+
+        let lines1 = std.sys.Fs.read_text(stage_log)?.trim().lines()
+        assert lines1.len() == 1
+        assert lines1[0].contains("val=a,b,c")
+        assert lines1[0].contains("oidn=oidn:/opt/oidn/lib/libOpenImageDenoise.dylib")
+        let staged_work = extract_cwd_field(lines1[0])?
+        let staged_parent = std.path.parent(staged_work)?
+        assert lstat_opt(staged_parent).is_none()
+
+        // Corrupt frame 2 and re-run with --resume: only frame 2 is re-rendered.
+        std.sys.write_text("$out_dir/frame_000002.png", "bad")?
+        let (rc2, out2) = run_cli([
+            "--binary", binary.clone(),
+            "--frames", "f0..f6:2",
+            "--worker", "local",
+            "--root", root.clone(),
+            "--asset", "assets/props/mesh.bin",
+            "--env", "CHECK_ASSET=assets/props/mesh.bin",
+            "--env", "STAGE_LOG=$stage_log",
+            "--min-disk-gib", "0",
+            "--resume",
+            "--out", out_dir.clone(),
+        ], true)?
+        assert rc2 == 0u8
+        let d2 = std.json.Doc.parse(out2)?
+        let m2 = d2.root()
+        assert (m2.get("ok").unwrap_or(m2).as_bool() ?? false)
+        assert (m2.get("skipped_frames").unwrap_or(m2).as_u64() ?? 0) == 3
+        assert (m2.get("rendered_frames").unwrap_or(m2).as_u64() ?? 0) == 1
+        assert is_valid_png_file("$out_dir/frame_000002.png")
+        let lines2 = std.sys.Fs.read_text(stage_log)?.trim().lines()
+        assert lines2.len() == 2
+        assert lines2[1].contains("at=f2 ")
+
+        // Third run with --resume: everything skipped, no binary invocation.
+        let (rc3, out3) = run_cli([
+            "--binary", binary,
+            "--frames", "f0..f6:2",
+            "--worker", "local",
+            "--resume",
+            "--out", out_dir,
+        ], true)?
+        assert rc3 == 0u8
+        let d3 = std.json.Doc.parse(out3)?
+        let m3 = d3.root()
+        assert (m3.get("skipped_frames").unwrap_or(m3).as_u64() ?? 0) == 4
+        assert (m3.get("rendered_frames").unwrap_or(m3).as_u64() ?? 99) == 0
+        assert std.sys.Fs.read_text(stage_log)?.trim().lines().len() == 2
+    }
+}
+
+test "farm: CLI validation and queue dry run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("cli-val")?
+        defer remove_tree_quiet(root)
+        let non_exec = "$root/noexec"
+        std.sys.write_text(non_exec, "#!/bin/sh\n")?
+        chmod_file(non_exec, 0o644u32)?
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+
+        let bad: Vec<Vec<str>> = [
+            ["--binary", non_exec, "--frames", "0", "--worker", "local", "--out", out_dir.clone()],
+            ["--binary", binary.clone(), "--frames", "0", "--worker", "local", "--schedule", "queue", "--out", out_dir.clone()],
+            ["--binary", binary.clone(), "--frames", "0", "--worker", "local", "--mux", "$root/a.mp4", "--out", out_dir.clone()],
+            ["--binary", binary.clone(), "--frames", "0", "--worker", "local", "--crf", "99", "--out", out_dir.clone()],
+            ["--binary", binary.clone(), "--frames", "0", "--worker", "local", "--retries", "-1", "--out", out_dir.clone()],
+        ]
+        for i in 0..bad.len() {
+            let code: u8 = try { let _ = run_cli(bad[i].view_of(), true)?; 99u8 } catch { Error { code, .. } => code }
+            assert code == 2u8
+        }
+
+        let (rc, raw) = run_cli([
+            "--binary", binary,
+            "--frames", "0..9",
+            "--worker", "render@mac-01.example:2",
+            "--worker", "render@mac-02.example:1",
+            "--schedule", "queue",
+            "--batch-size", "4",
+            "--mux", "$root/out.mp4",
+            "--fps", "24000/1001",
+            "--out", out_dir,
+            "--dry-run",
+        ], true)?
+        assert rc == 0u8
+        let doc = std.json.Doc.parse(raw)?
+        let r = doc.root()
+        let qb = r.get("queue_batches") ?? fail err("missing queue_batches")
+        assert qb.len() == 3
+        assert (qb.at(0).unwrap_or(r).get("count").unwrap_or(r).as_u64() ?? 0) == 4
+        assert (qb.at(1).unwrap_or(r).get("count").unwrap_or(r).as_u64() ?? 0) == 4
+        assert (qb.at(2).unwrap_or(r).get("count").unwrap_or(r).as_u64() ?? 0) == 2
+        let mux = r.get("mux") ?? fail err("missing mux")
+        assert !mux.is_null()
+        assert (mux.get("fps").unwrap_or(r).as_str() ?? "") == "24000/1001"
+    }
+}
+
+test "farm: local failure exits nonzero and cleans up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("local-fail")?
+        defer remove_tree_quiet(root)
+        let cwd_file = "$root/cwd.txt"
+        let script = "#!/bin/sh\npwd > ${shlex_quote(cwd_file)}\necho boom >&2\nexit 7\n"
+        let failing = make_fake_binary("$root/fail_film", script)?
+        let out_dir = "$root/out"
+        let (rc, raw) = run_cli([
+            "--binary", failing,
+            "--frames", "0..1",
+            "--worker", "local",
+            "--retries", "0",
+            "--min-disk-gib", "0",
+            "--out", out_dir,
+        ], true)?
+        assert rc == 1u8
+        let doc = std.json.Doc.parse(raw)?
+        let m = doc.root()
+        assert !(m.get("ok").unwrap_or(m).as_bool() ?? true)
+        assert (m.get("failed_frames").unwrap_or(m).as_u64() ?? 0) == 2
+        let staged_work = std.sys.Fs.read_text(cwd_file)?.trim()
+        let staged_parent = std.path.parent(staged_work)?
+        assert lstat_opt(staged_parent).is_none()
+    }
+}
+
+test "farm: keep_remote skips cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("keep")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let plan = build_plan(PlanInput {
+            run_id: "keep-test",
+            binary,
+            workers: [WorkerSpec { name: "n1", host: "mac-01.example" }],
+            requested_frames: [0],
+            out_dir: out_dir.clone(),
+            default_remote: "/tmp/bloodshot-farm-keep-test",
+        })?
+        let mock = MockTransportState { out_dir }
+        let opts = ExecuteOptions { keep_remote: true, quiet: true, temp_dir: root.clone() }
+        let (manifest, ms) = execute_plan_mock(plan, move mock, opts)?
+        assert manifest.ok
+        assert str_vec_eq(ms.staged.view_of(), ["n1"])
+        assert ms.cleaned.is_empty()
+    }
+}
+
+test "farm: remote RealTransport end-to-end with mocked ssh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("mock-ssh")?
+        defer remove_tree_quiet(root)
+        mkdir_all("$root/assets/tex")?
+        std.sys.write_text("$root/assets/tex/albedo.bin", "texdata")?
+        let binary = make_fake_binary("$root/remote_film", FAKE_FILM_SH)?
+        let out_dir = "$root/out"
+        let fake_remote_base = "$root/remote-fs"
+        mkdir_all(fake_remote_base)?
+        let ssh_log = "$root/ssh.log"
+        let remote_root = "/tmp/bloodshot-farm-mockssh"
+
+        // Fake ssh: strips options up to `-- <dest> <cmd>`, mocks preflight as Darwin/arm64,
+        // and rewrites the validated remote_root prefix into our hermetic dir under target/.
+        let fake_ssh_body =
+            "#!/bin/sh\nset -eu\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\ndest=\"$$1\"\ncmd=\"$$2\"\nprintf '%s | %s\\n' \"$$dest\" \"$$cmd\" >> ${shlex_quote(ssh_log)}\ncase \"$$cmd\" in\n  \"uname -s && uname -m\"*)\n    printf 'Darwin\\narm64\\n15.4.0\\n10485760\\n'\n    exit 0\n    ;;\nesac\nrewritten=$$(printf '%s' \"$$cmd\" | sed \"s|${remote_root}|${fake_remote_base}/stage|g\")\nexec /bin/sh -c \"$$rewritten\"\n"
+        let fake_ssh = make_fake_binary("$root/fake_ssh", fake_ssh_body)?
+
+        let assets = resolve_assets(root, ["assets/tex/albedo.bin"], false)?
+        let genv: Map<str, str> = Map.new()
+        genv.insert("CHECK_ASSET", "assets/tex/albedo.bin")
+        let plan = build_plan(PlanInput {
+            run_id: "mockssh-1",
+            binary: binary.clone(),
+            workers: [WorkerSpec { name: "r1", host: "mac-01.example", user: .Some("render") }],
+            assets,
+            requested_frames: [0, 3, 5],
+            global_env: genv,
+            out_dir: out_dir.clone(),
+            default_remote: remote_root.clone(),
+        })?
+        let cfg_assets: Vec<AssetEntry> = []
+        for i in 0..plan.assets.len() { cfg_assets.push(asset_clone(plan.assets[i])) }
+        let cfg = RealTransportConfig {
+            run_id: plan.run_id.clone(),
+            binary: plan.binary.clone(),
+            safe_bin_name: sanitize_binary_name(posix_basename(plan.binary)),
+            binary_arches: plan.binary_arches.clone(),
+            assets: cfg_assets,
+            out_dir: out_dir.clone(),
+            extra_args: plan.extra_args.clone(),
+            default_remote: remote_root,
+            default_ssh_key: .None,
+            connect_timeout: 5,
+            strict_host_key: "accept-new",
+            timeout_s: 30,
+            stage_timeout_s: 30,
+            min_disk_gib: 5.0,
+            home_dir: .None,
+            temp_dir: root.clone(),
+            base_env: snapshot_environ(),
+            ssh_program: fake_ssh,
+            use_cas: false,
+        }
+        let opts = ExecuteOptions { retries: 0, quiet: true, temp_dir: root.clone() }
+        let manifest = execute_plan_real(plan, move cfg, opts)?
+        assert manifest.ok && manifest.rendered_frames == 3 && manifest.failed_frames == 0
+        let want: [u64; 3] = [0, 3, 5]
+        for i in 0..want.len {
+            let f = want[i]
+            let p = std.path.join(out_dir, frame_output_name(f))
+            assert is_valid_png_file(p)
+            let raw = std.sys.Fs.read(p)?
+            assert bytes_contains_str(raw.view_of(), "frame=$f")
+        }
+        // Remote staging directory was removed by cleanup, and fake ssh recorded every phase.
+        assert lstat_opt("$fake_remote_base/stage").is_none()
+        let log_txt = std.sys.Fs.read_text(ssh_log)?
+        assert log_txt.contains("render@mac-01.example | uname -s")
+        assert log_txt.contains("tar -xzf -")
+        assert log_txt.contains("tar -cf -")
+        assert log_txt.contains("rm -rf --")
+    }
+}
+
+priv struct CasCfgSpec {
+    fake_ssh: str
+    remote_root: str
+    remote_cache: str
+    ctl_dir: str
+    exec_prefix: Vec<str>
+    temp_dir: str
+}
+
+priv fn make_cas_cfg(plan: FarmPlan, spec: CasCfgSpec) -> RealTransportConfig needs { std.sys.Env } {
+    let cfg_assets: Vec<AssetEntry> = []
+    for i in 0..plan.assets.len() { cfg_assets.push(asset_clone(plan.assets[i])) }
+    RealTransportConfig {
+        run_id: plan.run_id.clone(),
+        binary: plan.binary.clone(),
+        safe_bin_name: sanitize_binary_name(posix_basename(plan.binary)),
+        binary_arches: plan.binary_arches.clone(),
+        assets: cfg_assets,
+        out_dir: plan.out_dir.clone(),
+        extra_args: plan.extra_args.clone(),
+        default_remote: spec.remote_root.clone(),
+        default_ssh_key: .None,
+        connect_timeout: 5,
+        strict_host_key: "accept-new",
+        timeout_s: 30,
+        stage_timeout_s: 30,
+        min_disk_gib: 5.0,
+        home_dir: .None,
+        temp_dir: spec.temp_dir.clone(),
+        base_env: snapshot_environ(),
+        ssh_program: spec.fake_ssh.clone(),
+        ssh_control_dir: .Some(spec.ctl_dir.clone()),
+        use_cas: true,
+        remote_cache: spec.remote_cache.clone(),
+        cas_max_gb: 40,
+        exec_prefix: spec.exec_prefix.clone(),
+        mode: render_mode_clone(plan.mode),
+        output_format: plan.output_format,
+    }
+}
+
+test "farm: CAS delta sync, exec-prefix isolation, and EXR over mocked ssh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("cas-ssh")?
+        defer remove_tree_quiet(root)
+        mkdir_all("$root/assets/tex")?
+        std.sys.Fs.write("$root/assets/tex/a.png", sample_png_bytes())?
+        std.sys.write_text("$root/assets/tex/b.png", "png-blob-v1")?
+        let binary = make_fake_binary("$root/cas_film", FAKE_FILM_SH)?
+        let fake_remote_base = "$root/remote-fs"
+        let fake_cas = "$fake_remote_base/cas"
+        let ctl_dir = "$root/ctl"
+        mkdir_all(fake_remote_base)?
+        mkdir_all(ctl_dir)?
+        let ssh_log = "$root/ssh.log"
+        let lease_log = "$root/lease.log"
+        let remote_root = "/tmp/bloodshot-farm-cas-test"
+        let remote_cache = "/tmp/bloodshot-cas-test"
+
+        let fake_ssh_body =
+            "#!/bin/sh\nset -eu\nopts=\"\"\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"--\" ]; then shift; break; fi\n  opts=\"$$opts $$1\"\n  shift\ndone\ndest=\"$$1\"\ncmd=\"$$2\"\nfirst=$$(printf '%s' \"$$cmd\" | head -n 1)\nprintf '%s |%s | %s\\n' \"$$dest\" \"$$opts\" \"$$first\" >> ${shlex_quote(ssh_log)}\ncase \"$$cmd\" in\n  \"uname -s && uname -m\"*)\n    printf 'Darwin\\narm64\\n15.4.0\\n10485760\\n'\n    exit 0\n    ;;\nesac\nrewritten=$$(printf '%s' \"$$cmd\" | sed -e \"s|${remote_root}|${fake_remote_base}/stage|g\" -e \"s|${remote_cache}|${fake_cas}|g\")\nexec /bin/sh -c \"$$rewritten\"\n"
+        let fake_ssh = make_fake_binary("$root/fake_ssh", fake_ssh_body)?
+
+        let fake_lease_body =
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" >> ${shlex_quote(lease_log)}\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$$@\"\n"
+        let fake_lease = make_fake_binary("$root/fake_lease", fake_lease_body)?
+        let lease_prefix: Vec<str> = [fake_lease, "--gpu", "--"]
+        let cas_spec = CasCfgSpec {
+            fake_ssh: fake_ssh.clone(),
+            remote_root: remote_root.clone(),
+            remote_cache: remote_cache.clone(),
+            ctl_dir: ctl_dir.clone(),
+            exec_prefix: lease_prefix.clone(),
+            temp_dir: root.clone(),
+        }
+
+        // Run 1: cold CAS uploads all 3 blobs (binary + a.png + b.png) and renders PNG+EXR (--negative).
+        let out1 = "$root/out1"
+        let assets1 = resolve_assets(root, ["assets/tex"], false)?
+        let genv: Map<str, str> = Map.new()
+        genv.insert("CHECK_ASSET", "assets/tex/a.png")
+        let p1 = build_plan(PlanInput {
+            run_id: "cas-1",
+            binary: binary.clone(),
+            workers: [WorkerSpec { name: "r1", host: "mac-01.example", user: .Some("render") }],
+            assets: assets1,
+            requested_frames: [0, 1],
+            global_env: env_clone(genv),
+            extra_args: ["--no-audio", "--negative"],
+            out_dir: out1.clone(),
+            default_remote: remote_root.clone(),
+            output_format: .PngAndExr,
+        })?
+        let c1 = make_cas_cfg(p1, cas_spec)
+        let m1 = execute_plan_real(p1, move c1, ExecuteOptions { retries: 0, quiet: true, temp_dir: root.clone() })?
+        assert m1.ok && m1.rendered_frames == 2
+        assert m1.workers[0].cas.uploaded_blobs == 3
+        assert m1.workers[0].cas.reused_blobs == 0
+        assert !m1.workers[0].cas.compressed
+        assert is_valid_png_file("$out1/frame_000000.png")
+        assert is_valid_exr_file("$out1/frame_000000.exr")
+        assert is_valid_exr_file("$out1/frame_000001.exr")
+        // Per-run stage removed, persistent CAS kept.
+        assert lstat_opt("$fake_remote_base/stage").is_none()
+        assert is_dir_follow(fake_cas)
+
+        // --exec-prefix wrapped ONLY the single Phase B render call (not preflight, CAS, fetch, or cleanup).
+        let lease_lines1 = std.sys.Fs.read_text(lease_log)?.trim().lines()
+        assert lease_lines1.len() == 1
+        assert lease_lines1[0].contains("--stills")
+        assert !lease_lines1[0].contains("tar -cf")
+        assert !lease_lines1[0].contains("rm -rf")
+        let ssh_txt = std.sys.Fs.read_text(ssh_log)?
+        assert ssh_txt.contains("ControlMaster=auto")
+        assert ssh_txt.contains("ControlPersist=60s")
+
+        // Run 2: change ONLY b.png -> uploads 1 blob, reuses 2 unchanged blobs, skips gzip.
+        std.sys.write_text("$root/assets/tex/b.png", "png-blob-v2-changed")?
+        let out2 = "$root/out2"
+        let assets2 = resolve_assets(root, ["assets/tex"], false)?
+        let p2 = build_plan(PlanInput {
+            run_id: "cas-2",
+            binary: binary.clone(),
+            workers: [WorkerSpec { name: "r1", host: "mac-01.example", user: .Some("render") }],
+            assets: assets2,
+            requested_frames: [2],
+            global_env: env_clone(genv),
+            out_dir: out2.clone(),
+            default_remote: remote_root.clone(),
+        })?
+        let c2 = make_cas_cfg(p2, cas_spec)
+        let m2 = execute_plan_real(p2, move c2, ExecuteOptions { retries: 0, quiet: true, temp_dir: root.clone() })?
+        assert m2.ok && m2.workers[0].cas.uploaded_blobs == 1 && m2.workers[0].cas.reused_blobs == 2
+        assert !m2.workers[0].cas.compressed
+
+        // Run 3: nothing changed -> 0 blobs uploaded, 0 bytes uploaded!
+        let out3 = "$root/out3"
+        let assets3 = resolve_assets(root, ["assets/tex"], false)?
+        let p3 = build_plan(PlanInput {
+            run_id: "cas-3",
+            binary,
+            workers: [WorkerSpec { name: "r1", host: "mac-01.example", user: .Some("render") }],
+            assets: assets3,
+            requested_frames: [3],
+            global_env: genv,
+            out_dir: out3,
+            default_remote: remote_root.clone(),
+        })?
+        let c3 = make_cas_cfg(p3, cas_spec)
+        let m3 = execute_plan_real(p3, move c3, ExecuteOptions { retries: 0, quiet: true, temp_dir: root.clone() })?
+        assert m3.ok && m3.workers[0].cas.uploaded_blobs == 0 && m3.workers[0].cas.reused_blobs == 3
+        assert m3.workers[0].cas.uploaded_bytes == 0
+        assert std.sys.Fs.read_text(lease_log)?.trim().lines().len() == 3
+    }
+}
+
+test "farm: local single-output still, crop, pick, and truncated-PNG resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("single-shot")?
+        defer remove_tree_quiet(root)
+        let binary = make_fake_binary("$root/film", FAKE_FILM_SH)?
+
+        let (rc_s, _) = run_cli([
+            "--binary", binary.clone(), "--still", "f12", "--set", "EXPOSURE=1.0",
+            "--worker", "local", "--min-disk-gib", "0", "--out", "$root/s",
+        ], true)?
+        assert rc_s == 0u8 && is_valid_png_file("$root/s/still.png")
+
+        let (rc_c, _) = run_cli([
+            "--binary", binary.clone(), "--crop", "0,0,32,32@f1",
+            "--worker", "local", "--min-disk-gib", "0", "--out", "$root/c",
+        ], true)?
+        assert rc_c == 0u8 && is_valid_png_file("$root/c/crop.png")
+
+        let (rc_p, _) = run_cli([
+            "--binary", binary.clone(), "--pick", "16,16@f0",
+            "--worker", "local", "--min-disk-gib", "0", "--out", "$root/p",
+        ], true)?
+        assert rc_p == 0u8 && std.sys.Fs.read_text("$root/p/pick.json")?.contains("16,16@f0")
+
+        // Truncate still.png after IHDR (valid 8-byte magic, missing IEND): --resume must re-render it!
+        let trunc = sample_png_bytes().slice(0, 33)
+        std.sys.Fs.write("$root/s/still.png", trunc)?
+        let (rc_r, raw_r) = run_cli([
+            "--binary", binary, "--still", "f12", "--resume",
+            "--worker", "local", "--min-disk-gib", "0", "--out", "$root/s",
+        ], true)?
+        assert rc_r == 0u8 && is_valid_png_file("$root/s/still.png")
+        let doc = std.json.Doc.parse(raw_r)?
+        let mr = doc.root()
+        assert (mr.get("rendered_frames").unwrap_or(mr).as_u64() ?? 0) == 1
+        assert (mr.get("skipped_frames").unwrap_or(mr).as_u64() ?? 99) == 0
+    }
+}

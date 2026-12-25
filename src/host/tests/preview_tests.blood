@@ -1,0 +1,131 @@
+/// Tests for preview layout dumping, key-event deduplication, and scrubber geometry (`preview.blood`).
+namespace bloodshot
+
+test "bloodshot.runner: stateless adaptive probe and pure CPU dump_layout_json" {
+    let spec = CanvasSpec.hd1080p60()
+    let tb = Timeline.new()
+    let trk = tb.track("x", 100.0)
+    // Static [0..500ms], fast linear sweep [500ms..1000ms] of 600 pt in 0.5s (10 pt/frame = 10 px/shutter at 2x).
+    let _ = tb.beat("sweep", ms(500))
+    let _ = tb.ease(trk, ms(500), ms(500), 700.0, Ease.Linear)
+    let ok_scene = try {
+        let tl = tb.compile()?
+        let scene = Scene {
+            title: "Probe Test"
+            spec
+            duration_ns: ms(1500)
+            rig: TestMovingRig { move_track: trk }
+            camera: .None
+            tl
+            audio: []
+            auto_glide: false
+        }
+        let total_f = total_frames_for(scene.duration_ns, spec.fps)
+        let probe_seq = AdaptiveProbe.new(scene.tl, spec)
+        let probe_iso = AdaptiveProbe.new(scene.tl, spec)
+
+        // Deep inside static region (frame 10) -> N = 1.
+        let n_static = choose_adaptive_samples(scene, spec, 10, total_f, SfText {}, mut probe_seq)
+        assert n_static.to_u64() == 1
+
+        // Deep inside fast sweep (frame 45) -> N = 8 (10 px/shutter at 180 deg, Retina 2x).
+        let n_fast_seq = choose_adaptive_samples(scene, spec, 45, total_f, SfText {}, mut probe_seq)
+        let n_fast_iso = choose_adaptive_samples(scene, spec, 45, total_f, SfText {}, mut probe_iso)
+        assert n_fast_seq == n_fast_iso
+        assert n_fast_seq.to_u64() >= 8
+
+        // Pure CPU dump_layout_json contains viewport, escaped text, rect, margins, and boxes.
+        let js = dump_layout_json(scene, spec, ms(500), SfText {})
+        assert js.starts_with("{") && js.ends_with("}")
+        assert js.contains("\"beat\":\"sweep\"")
+        assert js.contains("\"runs\":[")
+        assert js.contains("\"boxes\":[")
+        assert js.contains("Hello \\\"JSON\\\"")
+        assert js.contains("\"margins\":{")
+        true
+    } catch { Error { .. } => false }
+    assert ok_scene
+}
+
+priv fn pv_test_send(mut st: PreviewKeyState, e: ui.engine.HostEvent) -> PreviewKeyAction {
+    let beats: Vec<Beat> = []
+    let ctx = PreviewKeyCtx { fps: CanvasSpec.hd1080p60().fps, total_frames: 120, has_3d: true, now_ev: 100u64 }
+    pv_handle_key(e, beats.view_of(), ctx, mut st)
+}
+
+test "bloodshot.preview: paired EV_KEY and EV_TEXT printable events do not double-fire" {
+    let st = PreviewKeyState { cur_frame: 10, playing: true }
+    // (EV_KEY 'a', EV_TEXT 'a') toggles draw_mode once, not twice.
+    assert pv_test_send(mut st, pc_key_ev(97, 0u32)) is .Idle
+    assert !st.ann.draw_mode
+    assert pv_test_send(mut st, pc_text_ev(97, 0u32)) is .Idle
+    assert st.ann.draw_mode
+
+    // (EV_KEY 't', EV_TEXT 't') enters note mode without inserting a literal 't'.
+    assert pv_test_send(mut st, pc_key_ev(116, 0u32)) is .Idle
+    assert !st.ann.typing_note
+    assert pv_test_send(mut st, pc_text_ev(116, 0u32)) is .Idle
+    assert st.ann.typing_note && !st.playing && st.ann.note_draft == ""
+
+    // Paired printable + space events while typing insert each character once.
+    for ev in [
+        pc_key_ev(104, 0u32), pc_text_ev(104, 0u32), pc_key_ev(ui.engine.HOST_KEY_SPACE, 0u32),
+        pc_text_ev(32, 0u32), pc_text_ev(105, 0u32),
+    ] {
+        assert pv_test_send(mut st, ev) is .Idle
+    }
+    assert st.ann.note_draft == "h i"
+    assert pv_test_send(mut st, pc_key_ev(ui.engine.HOST_KEY_ENTER, 0u32)) is .Idle
+    assert !st.ann.typing_note && st.ann.note == "h i"
+
+    // (EV_KEY 'x', EV_TEXT 'x') undoes once; (EV_KEY 's'/'p', EV_TEXT 's'/'p') trigger once.
+    ann_add_pin(mut st.ann, 0.2, 0.2)
+    ann_add_pin(mut st.ann, 0.8, 0.8)
+    assert pv_test_send(mut st, pc_key_ev(120, 0u32)) is .Idle
+    assert st.ann.pins.len() == 2
+    assert pv_test_send(mut st, pc_text_ev(120, 0u32)) is .Idle
+    assert st.ann.pins.len() == 1
+    assert pv_test_send(mut st, pc_key_ev(115, 0u32)) is .Idle
+    assert pv_test_send(mut st, pc_text_ev(115, 0u32)) is .SaveStill
+    assert pv_test_send(mut st, pc_key_ev(112, 0u32)) is .Idle
+    assert pv_test_send(mut st, pc_text_ev(112, 0u32)) is .ExportReview
+
+    // Cmd/Ctrl-modified text is ignored; named Space/Esc still fire on EV_KEY.
+    assert pv_test_send(mut st, pc_text_ev(97, 1u32)) is .Idle
+    assert st.ann.draw_mode
+    assert pv_test_send(mut st, pc_key_ev(ui.engine.HOST_KEY_SPACE, 0u32)) is .Idle
+    assert st.playing
+    assert pv_test_send(mut st, pc_key_ev(ui.engine.HOST_KEY_ESCAPE, 0u32)) is .Quit
+    assert pv_still_toast("still_f1.png", true) == "Saved still_f1.png"
+    assert pv_still_toast("still_f1.png", false) == "Save failed: still_f1.png"
+}
+
+test "bloodshot.preview: pv_scrub_frame matches pv_draw_scrubber across widths and bounds" {
+    let widths: [f32; 4] = [325.0, 640.0, 1280.0, 3840.0]
+    let counts: [u64; 3] = [2, 100, 121]
+    for wi in 0..4 {
+        let vw = widths[wi]
+        let g = pv_scrub_geom(vw, 400.0, 44.0)
+        for ci in 0..3 {
+            let n = counts[ci]
+            let probes: [u64; 5] = [0, 1, (n - 1) / 2, n - 1, n / 2]
+            for pi in 0..5 {
+                let f = probes[pi]
+                let fb = ui.engine.FrameBuffers.new(); let bytes: Vec<u8> = []
+                let sc = PvScrubber {
+                    vw, vh: 400.0, hud_h: 44.0, playing: false, lint_clean: true, cur_frame: f, total_frames: n, t_ns: 0u64
+                }
+                pv_draw_scrubber(ui.tokens.Theme.Dark, sc, mut fb, mut bytes)
+                let bg = std.simd.f32x4.to_array(fb.quads[1].rect)
+                let fg = std.simd.f32x4.to_array(fb.quads[2].rect)
+                assert std.f32.abs(bg[0] - g.track_x) < 1.0e-4 && std.f32.abs(bg[2] - g.track_w) < 1.0e-4
+                assert pv_scrub_frame(fg[0] + fg[2], vw, n) == f
+            }
+            assert pv_scrub_frame(-100.0, vw, n) == 0 && pv_scrub_frame(g.track_x - 1.0, vw, n) == 0
+            assert pv_scrub_frame(g.track_x + g.track_w + 1.0, vw, n) == n - 1 && pv_scrub_frame(vw + 500.0, vw, n) == n - 1
+            let z: f32 = 0.0; assert pv_scrub_frame(z / z, vw, n) == 0
+        }
+    }
+    assert pv_scrub_frame(180.0, 324.0, 100) == 0 && pv_scrub_frame(180.0, 200.0, 100) == 0
+    assert pv_scrub_frame(5.0, 10.0, 100) == 0 && pv_scrub_frame(500.0, 1280.0, 1) == 0 && pv_scrub_frame(500.0, 1280.0, 0) == 0
+}

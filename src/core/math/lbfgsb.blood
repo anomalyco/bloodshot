@@ -1,0 +1,651 @@
+/// Bounded limited-memory BFGS optimizer (`L-BFGS-B`, Byrd-Lu-Nocedal-Zhu 1995), matching
+/// `scipy.optimize.minimize(..., method="L-BFGS-B", jac=True)` conventions:
+/// generalized Cauchy point along the piecewise-linear projected gradient path, compact
+/// `B = theta * I - W M W^T` representation, direct primal subspace minimization over the
+/// free variables, and a safeguarded strong-Wolfe line search capped at the box boundary.
+///
+/// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap`.
+namespace bloodshot
+
+/// Smooth objective with analytic gradient for `lbfgsb_minimize`.
+/// `grad` is pre-sized to `x.len()`; implementations overwrite every entry `0..x.len()`.
+priv trait LbfgsbObjective {
+    fn eval(obj: Self, x: [f64], mut grad: Vec<f64>) -> f64
+}
+
+/// Stopping tolerances and memory budget for `lbfgsb_minimize`.
+@derive(Copy, Eq, Show)
+pub struct LbfgsbOptions {
+    pub maxcor: u64 = 10
+    pub ftol: f64 = 2.220446049250313e-9
+    pub gtol: f64 = 1.0e-5
+    pub maxiter: u64 = 15000
+    pub maxfun: u64 = 15000
+    pub maxls: u64 = 20
+}
+
+/// Outcome of `lbfgsb_minimize`.
+pub struct LbfgsbResult {
+    pub x: Vec<f64>
+    pub fun: f64
+    pub grad: Vec<f64>
+    pub nit: u64
+    pub nfev: u64
+    pub success: bool
+    pub message: str
+}
+
+priv const LBFGSB_EPS: f64 = 2.220446049250313e-16
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lbfgsb_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn lbfgsb_dot(a: [f64], b: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..a.len() { s += a[i] * b[i] }
+    s
+}
+
+/// Infinity norm of the projected gradient `P(x - g, l, u) - x`.
+priv fn lbfgsb_proj_grad_inf(x: [f64], g: [f64], lo: [f64], hi: [f64]) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..x.len() {
+        let gi = g[i]
+        let pg = if gi < 0.0 {
+            if hi[i] < std.f64.INFINITY { std.f64.max(x[i] - hi[i], gi) } else { gi }
+        } else if lo[i] > -std.f64.INFINITY {
+            std.f64.min(x[i] - lo[i], gi)
+        } else {
+            gi
+        }
+        let a = pg.abs()
+        if a > best { best = a }
+    }
+    best
+}
+
+/// Compact L-BFGS model `B = theta * I - W M W^T` with `k` stored pairs (`W` is `n x 2k`).
+priv struct LbfgsbModel {
+    n: u64
+    k: u64
+    theta: f64
+    /// Row-major `n x 2k`: columns `0..k` are `Y`, columns `k..2k` are `theta * S`.
+    w: Vec<f64>
+    /// `2k x 2k` middle matrix `M`.
+    m: Mat
+}
+
+priv fn lbfgsb_model_empty(n: u64) -> LbfgsbModel {
+    LbfgsbModel { n, k: 0, theta: 1.0, w: [], m: mat_zeros(0, 0) }
+}
+
+/// Builds `W` and `M = [-D, L^T; L, theta * S^T S]^{-1}` from stored `(s, y)` history.
+priv fn lbfgsb_build_model(n: u64, s_hist: [Vec<f64>], y_hist: [Vec<f64>], sy_hist: [f64]) -> LbfgsbModel {
+    let k = s_hist.len()
+    if k == 0 { return lbfgsb_model_empty(n) }
+    let last = k - 1
+    let yy = lbfgsb_dot(y_hist[last].view_of(), y_hist[last].view_of())
+    let sy = sy_hist[last]
+    if sy <= 0.0 || yy <= 0.0 || !std.f64.is_finite(yy / sy) {
+        return lbfgsb_model_empty(n)
+    }
+    let theta = yy / sy
+    let m2 = 2 * k
+    let minv = mat_zeros(m2, m2)
+    for i in 0..k {
+        mat_set(mut minv, i, i, -sy_hist[i])
+        for j in 0..i {
+            let lij = lbfgsb_dot(s_hist[i].view_of(), y_hist[j].view_of())
+            mat_set(mut minv, k + i, j, lij)
+            mat_set(mut minv, j, k + i, lij)
+        }
+        for j in 0..=i {
+            let ss = theta * lbfgsb_dot(s_hist[i].view_of(), s_hist[j].view_of())
+            mat_set(mut minv, k + i, k + j, ss)
+            mat_set(mut minv, k + j, k + i, ss)
+        }
+    }
+    let m = try { mat_inv(minv)? } catch {
+        LinalgError { .. } => return lbfgsb_model_empty(n)
+    }
+    if !mat_is_finite(m) { return lbfgsb_model_empty(n) }
+    let w = vec_zeros(n * m2)
+    for i in 0..n {
+        let base = i * m2
+        for j in 0..k {
+            w[base + j] = y_hist[j][i]
+            w[base + k + j] = theta * s_hist[j][i]
+        }
+    }
+    LbfgsbModel { n, k, theta, w, m }
+}
+
+priv fn lbfgsb_m_mul(model: LbfgsbModel, v: [f64]) -> Vec<f64> {
+    let m2 = 2 * model.k
+    let out = vec_zeros(m2)
+    for r in 0..m2 {
+        let s: f64 = 0.0
+        let base = r * m2
+        for c in 0..m2 { s += model.m.data[base + c] * v[c] }
+        out[r] = s
+    }
+    out
+}
+
+priv fn lbfgsb_wt_mul(model: LbfgsbModel, v: [f64]) -> Vec<f64> {
+    let m2 = 2 * model.k
+    let out = vec_zeros(m2)
+    if m2 == 0 { return out }
+    for i in 0..model.n {
+        let vi = v[i]
+        if vi == 0.0 { continue }
+        let base = i * m2
+        for c in 0..m2 { out[c] += model.w[base + c] * vi }
+    }
+    out
+}
+
+/// Shell sort of breakpoint indices by ascending `t[idx]`, breaking ties by index.
+priv fn lbfgsb_sort_breaks(mut order: Vec<u64>, t: [f64]) {
+    let n = order.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let key = order[i]
+            let tk = t[key]
+            let j = i
+            while j >= gap {
+                let prev = order[j - gap]
+                let tp = t[prev]
+                if tp > tk || (tp == tk && prev > key) {
+                    order[j] = prev
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            order[j] = key
+        }
+        gap /= 2
+    }
+}
+
+/// Generalized Cauchy point (BLNZ 1995, Algorithm CP). Returns `(x_c, c = W^T (x_c - x))`.
+priv fn lbfgsb_cauchy(
+    x: [f64], g: [f64], lo: [f64], hi: [f64], model: LbfgsbModel,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = x.len()
+    let m2 = 2 * model.k
+    let t = vec_zeros(n)
+    let d = vec_zeros(n)
+    let order: Vec<u64> = []
+    let xc = vec_from_slice(x)
+    for i in 0..n {
+        let gi = g[i]
+        let ti = if gi < 0.0 && hi[i] < std.f64.INFINITY {
+            (x[i] - hi[i]) / gi
+        } else if gi > 0.0 && lo[i] > -std.f64.INFINITY {
+            (x[i] - lo[i]) / gi
+        } else {
+            std.f64.INFINITY
+        }
+        t[i] = if ti < 0.0 { 0.0 } else { ti }
+        if t[i] == 0.0 {
+            d[i] = 0.0
+        } else {
+            d[i] = -gi
+            if t[i] < std.f64.INFINITY { order.push(i) }
+        }
+    }
+    lbfgsb_sort_breaks(mut order, t.view_of())
+    let p = lbfgsb_wt_mul(model, d.view_of())
+    let c = vec_zeros(m2)
+    let fp = -lbfgsb_dot(d.view_of(), d.view_of())
+    let mp = lbfgsb_m_mul(model, p.view_of())
+    let fpp0 = std.f64.max(-model.theta * fp - lbfgsb_dot(p.view_of(), mp.view_of()), 0.0)
+    let fpp = fpp0
+    let fpp_floor = LBFGSB_EPS * std.f64.max(fpp0, 1.0e-30)
+    let dt_min = if fpp > 0.0 { -fp / fpp } else { 0.0 }
+    let t_old: f64 = 0.0
+    let idx: u64 = 0
+    while idx < order.len() {
+        let b = order[idx]
+        let tb = t[b]
+        let dt = tb - t_old
+        if dt_min < dt { break }
+        xc[b] = if d[b] > 0.0 { hi[b] } else { lo[b] }
+        let zb = xc[b] - x[b]
+        for j in 0..m2 { c[j] += dt * p[j] }
+        let gb = g[b]
+        let base = b * m2
+        let mc = lbfgsb_m_mul(model, c.view_of())
+        let mp_cur = lbfgsb_m_mul(model, p.view_of())
+        let wmc: f64 = 0.0
+        let wmp: f64 = 0.0
+        let wmw: f64 = 0.0
+        for r in 0..m2 {
+            let wr = model.w[base + r]
+            wmc += wr * mc[r]
+            wmp += wr * mp_cur[r]
+            let mr = r * m2
+            let row_w: f64 = 0.0
+            for col in 0..m2 { row_w += model.m.data[mr + col] * model.w[base + col] }
+            wmw += wr * row_w
+        }
+        fp = fp + dt * fpp + gb * gb + model.theta * gb * zb - gb * wmc
+        fpp = fpp - model.theta * gb * gb - 2.0 * gb * wmp - gb * gb * wmw
+        if fpp < fpp_floor { fpp = fpp_floor }
+        for j in 0..m2 { p[j] += gb * model.w[base + j] }
+        d[b] = 0.0
+        dt_min = if fpp > 0.0 { -fp / fpp } else { 0.0 }
+        t_old = tb
+        idx += 1
+    }
+    if dt_min < 0.0 { dt_min = 0.0 }
+    t_old += dt_min
+    for i in 0..n {
+        if d[i] != 0.0 {
+            xc[i] = lbfgsb_clamp(x[i] + t_old * d[i], lo[i], hi[i])
+        }
+    }
+    for j in 0..m2 { c[j] += dt_min * p[j] }
+    (xc, c)
+}
+
+/// Lower and upper variable box bounds for L-BFGS-B subproblems.
+@derive(Copy)
+priv struct LbfgsbBounds {
+    lo: [f64]
+    hi: [f64]
+}
+
+/// Generalized Cauchy point `xc` and accumulated `c = W^T (xc - x)`.
+@derive(Copy)
+priv struct LbfgsbCauchy {
+    xc: [f64]
+    c: [f64]
+}
+
+/// Direct primal subspace minimization (BLNZ 1995, Section 5.1) over variables strictly free at `cauchy.xc`.
+priv fn lbfgsb_subspace(
+    x: [f64], g: [f64], bounds: LbfgsbBounds, cauchy: LbfgsbCauchy, model: LbfgsbModel,
+) -> Vec<f64> {
+    let lo = bounds.lo
+    let hi = bounds.hi
+    let xc = cauchy.xc
+    let c = cauchy.c
+    let n = x.len()
+    let xbar = vec_from_slice(xc)
+    if model.k == 0 { return xbar }
+    let free: Vec<u64> = []
+    for i in 0..n {
+        if xc[i] > lo[i] && xc[i] < hi[i] { free.push(i) }
+    }
+    let nf = free.len()
+    if nf == 0 { return xbar }
+    let m2 = 2 * model.k
+    let mc = lbfgsb_m_mul(model, c)
+    let rc = vec_zeros(nf)
+    let wtr = vec_zeros(m2)
+    let wtw = mat_zeros(m2, m2)
+    for fi in 0..nf {
+        let i = free[fi]
+        let base = i * m2
+        let wmc: f64 = 0.0
+        for j in 0..m2 { wmc += model.w[base + j] * mc[j] }
+        let rci = g[i] + model.theta * (xc[i] - x[i]) - wmc
+        rc[fi] = rci
+        for r in 0..m2 {
+            let wr = model.w[base + r]
+            wtr[r] += wr * rci
+            let rb = r * m2
+            for col in r..m2 { wtw.data[rb + col] += wr * model.w[base + col] }
+        }
+    }
+    for r in 0..m2 {
+        for col in 0..r { wtw.data[r * m2 + col] = wtw.data[col * m2 + r] }
+    }
+    let inv_theta = 1.0 / model.theta
+    let rhs = lbfgsb_m_mul(model, wtr.view_of())
+    let nmat = mat_eye(m2)
+    for r in 0..m2 {
+        for col in 0..m2 {
+            let s: f64 = 0.0
+            for t in 0..m2 { s += model.m.data[r * m2 + t] * wtw.data[t * m2 + col] }
+            nmat.data[r * m2 + col] -= inv_theta * s
+        }
+    }
+    let v = try { mat_solve(nmat, rhs.view_of())? } catch {
+        LinalgError { .. } => return xbar
+    }
+    if !vec_is_finite(v.view_of()) { return xbar }
+    let du = vec_zeros(nf)
+    for fi in 0..nf {
+        let i = free[fi]
+        let base = i * m2
+        let wv: f64 = 0.0
+        for j in 0..m2 { wv += model.w[base + j] * v[j] }
+        let di = -inv_theta * (rc[fi] + inv_theta * wv)
+        if !std.f64.is_finite(di) { return xbar }
+        du[fi] = di
+    }
+    // Morales & Nocedal (2011) L-BFGS-B v3.0 (matching scipy): project `xc + du` directly onto
+    // the box instead of truncating the entire step at the first blocking bound.
+    for fi in 0..nf {
+        let i = free[fi]
+        xbar[i] = lbfgsb_clamp(xc[i] + du[fi], lo[i], hi[i])
+    }
+    xbar
+}
+
+/// Minimizes `obj` subject to `lower[i] <= x[i] <= upper[i]`.
+/// Pass empty `lower` and/or `upper` for unbounded variables, or `±std.f64.INFINITY` per entry.
+priv fn lbfgsb_minimize<F: LbfgsbObjective>(
+    obj: F, x0: [f64], lower: [f64], upper: [f64], opts: LbfgsbOptions,
+) -> LbfgsbResult fails { LinalgError } {
+    let n = x0.len()
+    if (lower.len() != 0 && lower.len() != n) || (upper.len() != 0 && upper.len() != n) {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    let lo = vec_zeros(n)
+    let hi = vec_zeros(n)
+    let x = vec_zeros(n)
+    let bounded = false
+    for i in 0..n {
+        let li = if lower.len() == 0 { -std.f64.INFINITY } else { lower[i] }
+        let ui = if upper.len() == 0 { std.f64.INFINITY } else { upper[i] }
+        if std.f64.is_nan(li) || std.f64.is_nan(ui) || li > ui {
+            fail LinalgError { kind: LinalgErrorKind.Shape }
+        }
+        if li > -std.f64.INFINITY || ui < std.f64.INFINITY { bounded = true }
+        lo[i] = li
+        hi[i] = ui
+        x[i] = lbfgsb_clamp(x0[i], li, ui)
+    }
+    let g = vec_zeros(n)
+    if n == 0 {
+        let f0 = obj.eval(x.view_of(), mut g)
+        return LbfgsbResult { x, fun: f0, grad: g, nit: 0, nfev: 1, success: true, message: "CONVERGENCE: EMPTY" }
+    }
+    let f = obj.eval(x.view_of(), mut g)
+    let nfev: u64 = 1
+    if !std.f64.is_finite(f) || !vec_is_finite(g.view_of()) {
+        return LbfgsbResult { x, fun: f, grad: g, nit: 0, nfev, success: false, message: "ABNORMAL: NONFINITE_INIT" }
+    }
+    let maxcor = std.num.max(opts.maxcor, 1u64)
+    let s_hist: Vec<Vec<f64>> = []
+    let y_hist: Vec<Vec<f64>> = []
+    let sy_hist: Vec<f64> = []
+    let nit: u64 = 0
+    let reset_used = false
+    let d = vec_zeros(n)
+
+    while nit < opts.maxiter {
+        let pgnorm = lbfgsb_proj_grad_inf(x.view_of(), g.view_of(), lo.view_of(), hi.view_of())
+        if pgnorm <= opts.gtol {
+            return LbfgsbResult {
+                x, fun: f, grad: g, nit, nfev, success: true,
+                message: "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_PGTOL",
+            }
+        }
+        if nfev >= opts.maxfun {
+            return LbfgsbResult {
+                x, fun: f, grad: g, nit, nfev, success: false,
+                message: "STOP: TOTAL NO. of f AND g EVALUATIONS EXCEEDS LIMIT",
+            }
+        }
+        let model = lbfgsb_build_model(n, s_hist.view_of(), y_hist.view_of(), sy_hist.view_of())
+        let (xc, c) = lbfgsb_cauchy(x.view_of(), g.view_of(), lo.view_of(), hi.view_of(), model)
+        let bounds = LbfgsbBounds { lo: lo.view_of(), hi: hi.view_of() }
+        let cauchy = LbfgsbCauchy { xc: xc.view_of(), c: c.view_of() }
+        let xbar = lbfgsb_subspace(x.view_of(), g.view_of(), bounds, cauchy, model)
+        for i in 0..n { d[i] = xbar[i] - x[i] }
+        let dg0 = lbfgsb_dot(g.view_of(), d.view_of())
+        if dg0 >= 0.0 || !std.f64.is_finite(dg0) {
+            for i in 0..n { d[i] = xc[i] - x[i] }
+            dg0 = lbfgsb_dot(g.view_of(), d.view_of())
+        }
+        if dg0 >= 0.0 || !std.f64.is_finite(dg0) {
+            if s_hist.len() > 0 {
+                s_hist.clear(); y_hist.clear(); sy_hist.clear()
+                continue
+            }
+            return LbfgsbResult { x, fun: f, grad: g, nit, nfev, success: true, message: "CONVERGENCE: REL_REDUCTION_OF_F_<=_FACTR*EPSMCH" }
+        }
+        let stpmax: f64 = 1.0e10
+        let dnorm = vec_norm(d.view_of())
+        if bounded {
+            for i in 0..n {
+                if d[i] > 0.0 && hi[i] < std.f64.INFINITY {
+                    let a = (hi[i] - x[i]) / d[i]
+                    if a < stpmax { stpmax = a }
+                } else if d[i] < 0.0 && lo[i] > -std.f64.INFINITY {
+                    let a = (lo[i] - x[i]) / d[i]
+                    if a < stpmax { stpmax = a }
+                }
+            }
+        }
+        if stpmax <= 0.0 || dnorm <= 0.0 {
+            return LbfgsbResult { x, fun: f, grad: g, nit, nfev, success: true, message: "CONVERGENCE: REL_REDUCTION_OF_F_<=_FACTR*EPSMCH" }
+        }
+        let stp_init = if model.k == 0 && !bounded {
+            std.f64.min(1.0 / dnorm, stpmax)
+        } else if model.k == 0 {
+            std.f64.min(std.f64.min(1.0, 1.0 / dnorm), stpmax)
+        } else {
+            std.f64.min(1.0, stpmax)
+        }
+        let budget = std.num.min(opts.maxls, opts.maxfun - nfev)
+        let ls_spec = LbfgsbLsSpec { f0: f, dg0, stp_init, stpmax, maxls: budget }
+        let ls = lbfgsb_line_search(obj, x.view_of(), d.view_of(), bounds, ls_spec)
+        nfev += ls.evals
+        if !ls.ok {
+            if s_hist.len() > 0 && !reset_used {
+                s_hist.clear(); y_hist.clear(); sy_hist.clear()
+                reset_used = true
+                continue
+            }
+            let scale = std.f64.max(f.abs(), 1.0)
+            if (-dg0 * stp_init) <= opts.ftol * scale || pgnorm <= 10.0 * opts.gtol {
+                return LbfgsbResult {
+                    x, fun: f, grad: g, nit, nfev, success: true,
+                    message: "CONVERGENCE: REL_REDUCTION_OF_F_<=_FACTR*EPSMCH",
+                }
+            }
+            return LbfgsbResult { x, fun: f, grad: g, nit, nfev, success: false, message: "ABNORMAL_TERMINATION_IN_LNSRCH" }
+        }
+        reset_used = false
+        let f_old = f
+        let sk = vec_zeros(n)
+        let yk = vec_zeros(n)
+        for i in 0..n {
+            sk[i] = ls.x[i] - x[i]
+            yk[i] = ls.g[i] - g[i]
+        }
+        let sy = lbfgsb_dot(sk.view_of(), yk.view_of())
+        let yy = lbfgsb_dot(yk.view_of(), yk.view_of())
+        x = ls.x
+        g = ls.g
+        f = ls.f
+        nit += 1
+        if sy > LBFGSB_EPS * yy && std.f64.is_finite(sy) && std.f64.is_finite(yy) {
+            if s_hist.len() == maxcor {
+                for j in 1..maxcor {
+                    s_hist[j - 1] = s_hist[j].clone()
+                    y_hist[j - 1] = y_hist[j].clone()
+                    sy_hist[j - 1] = sy_hist[j]
+                }
+                s_hist[maxcor - 1] = move sk
+                y_hist[maxcor - 1] = move yk
+                sy_hist[maxcor - 1] = sy
+            } else {
+                s_hist.push(move sk)
+                y_hist.push(move yk)
+                sy_hist.push(sy)
+            }
+        }
+        let denom = std.f64.max(std.f64.max(f_old.abs(), f.abs()), 1.0)
+        if f_old - f <= opts.ftol * denom {
+            return LbfgsbResult { x, fun: f, grad: g, nit, nfev, success: true, message: "CONVERGENCE: REL_REDUCTION_OF_F_<=_FACTR*EPSMCH" }
+        }
+    }
+    LbfgsbResult { x, fun: f, grad: g, nit, nfev, success: false, message: "STOP: TOTAL NO. of ITERATIONS REACHED LIMIT" }
+}
+
+// ── Tests (hardcoded scipy 1.18.1 L-BFGS-B golden references) ───────────────────────────────────
+
+@derive(Copy)
+priv struct LbfgsbRosenbrock {}
+
+impl LbfgsbObjective for LbfgsbRosenbrock {
+    fn eval(obj: LbfgsbRosenbrock, x: [f64], mut grad: Vec<f64>) -> f64 {
+        let _ = obj
+        let n = x.len()
+        for i in 0..n { grad[i] = 0.0 }
+        let f: f64 = 0.0
+        for i in 0..(n - 1) {
+            let t1 = x[i + 1] - x[i] * x[i]
+            let t2 = 1.0 - x[i]
+            f += 100.0 * t1 * t1 + t2 * t2
+            grad[i] += -400.0 * x[i] * t1 - 2.0 * t2
+            grad[i + 1] += 200.0 * t1
+        }
+        f
+    }
+}
+
+priv struct LbfgsbQuad { a: [f64; 16], b: [f64; 4] }
+
+impl LbfgsbObjective for LbfgsbQuad {
+    fn eval(obj: LbfgsbQuad, x: [f64], mut grad: Vec<f64>) -> f64 {
+        let f: f64 = 0.0
+        for r in 0..4 {
+            let ax: f64 = 0.0
+            for c in 0..4 { ax += obj.a[r * 4 + c] * x[c] }
+            grad[r] = ax - obj.b[r]
+            f += 0.5 * x[r] * ax - obj.b[r] * x[r]
+        }
+        f
+    }
+}
+
+priv struct LbfgsbChain { tgt: Vec<f64>, w: f64 }
+
+impl LbfgsbObjective for LbfgsbChain {
+    fn eval(obj: LbfgsbChain, x: [f64], mut grad: Vec<f64>) -> f64 {
+        let n = x.len()
+        let f: f64 = 0.0
+        for i in 0..n {
+            let r = x[i] - obj.tgt[i]
+            f += r * r
+            grad[i] = 2.0 * r
+        }
+        for i in 0..(n - 2) {
+            let d2 = x[i] - 2.0 * x[i + 1] + x[i + 2]
+            f += obj.w * d2 * d2
+            let s = 2.0 * obj.w * d2
+            grad[i] += s
+            grad[i + 1] -= 2.0 * s
+            grad[i + 2] += s
+        }
+        f
+    }
+}
+
+test "lbfgsb: unbounded 2D and 10D Rosenbrock match scipy" {
+    let empty: [f64; 0] = []
+    let opts = LbfgsbOptions { ftol: 1.0e-12, gtol: 1.0e-8 }
+    let r2 = lbfgsb_minimize(LbfgsbRosenbrock {}, [-1.2, 1.0], empty, empty, opts)?
+    assert r2.success
+    assert (r2.x[0] - 1.0).abs() < 1.0e-6 && (r2.x[1] - 1.0).abs() < 1.0e-6
+    assert r2.fun < 1.0e-10
+
+    let x10: [f64; 10] = [-1.2, 1.0, -1.2, 1.0, -1.2, 1.0, -1.2, 1.0, -1.2, 1.0]
+    let r10 = lbfgsb_minimize(LbfgsbRosenbrock {}, x10, empty, empty, LbfgsbOptions { ftol: 1.0e-12, gtol: 1.0e-7 })?
+    assert r10.success
+    for i in 0..10 { assert (r10.x[i] - 1.0).abs() < 1.0e-5 }
+    assert r10.fun < 1.0e-9
+}
+
+test "lbfgsb: bounded Rosenbrock hits active box bounds matching scipy" {
+    let opts = LbfgsbOptions { ftol: 1.0e-12, gtol: 1.0e-8 }
+    let r1 = lbfgsb_minimize(LbfgsbRosenbrock {}, [0.0, 0.0], [-2.0, -std.f64.INFINITY], [0.5, std.f64.INFINITY], opts)?
+    assert r1.success
+    assert (r1.x[0] - 0.5).abs() < 1.0e-9 && (r1.x[1] - 0.25).abs() < 1.0e-9
+    assert (r1.fun - 0.25).abs() < 1.0e-12
+
+    // Both bounds active on the positive branch: x0 = 0.5, x1 = 0.3 -> f = 0.5.
+    let r2 = lbfgsb_minimize(LbfgsbRosenbrock {}, [0.2, 0.5], [-2.0, 0.3], [0.5, 2.0], opts)?
+    assert r2.success
+    assert (r2.x[0] - 0.5).abs() < 1.0e-9 && (r2.x[1] - 0.3).abs() < 1.0e-9
+    assert (r2.fun - 0.5).abs() < 1.0e-12
+
+    // Left-branch local minimum from [-1.2, 1.0] (scipy: [-0.5344574047675686, 0.3], f = 2.3751669405802516).
+    let r3 = lbfgsb_minimize(LbfgsbRosenbrock {}, [-1.2, 1.0], [-2.0, 0.3], [0.5, 2.0], opts)?
+    assert r3.success
+    assert (r3.x[0] - (-0.5344574047675686)).abs() < 1.0e-6
+    assert (r3.x[1] - 0.3).abs() < 1.0e-9
+    assert (r3.fun - 2.3751669405802516).abs() < 1.0e-10
+}
+
+test "lbfgsb: ill-conditioned 4D quadratic with active and fixed bounds matches scipy" {
+    let q = LbfgsbQuad {
+        a: [
+            1000.0, -300.0, 50.0, 10.0,
+            -300.0, 200.0, -40.0, 5.0,
+            50.0, -40.0, 20.0, -3.0,
+            10.0, 5.0, -3.0, 1.0,
+        ],
+        b: [100.0, -50.0, 30.0, -4.0],
+    }
+    let r = lbfgsb_minimize(
+        q, [0.0, 0.0, 0.0, 0.0], [0.0, -0.5, 0.0, -2.0], [0.2, 0.5, 1.0, -2.0],
+        LbfgsbOptions { ftol: 1.0e-14, gtol: 1.0e-9 },
+    )?
+    assert r.success
+    let want: [f64; 4] = [0.12727272727017902, 0.1909090909022463, 1.0, -2.0]
+    for i in 0..4 { assert (r.x[i] - want[i]).abs() < 1.0e-7 }
+    assert (r.fun - (-24.45454545454546)).abs() < 1.0e-10
+}
+
+test "lbfgsb: 12-var smooth bounded chain with pinned entry matches scipy" {
+    let n: u64 = 12
+    let tgt = vec_zeros(n)
+    let lo = vec_zeros(n)
+    let hi = vec_zeros(n)
+    let pi2 = 2.0 * 3.141592653589793
+    for i in 0..n {
+        tgt[i] = 0.5 * std.f64.sin(pi2 * i.to_f64() / 11.0)
+        lo[i] = -0.2
+        hi[i] = 0.3
+    }
+    lo[3] = 0.05
+    hi[3] = 0.05
+    let x0 = tgt.clone()
+    let r = lbfgsb_minimize(
+        LbfgsbChain { tgt, w: 25.0 }, x0.view_of(), lo.view_of(), hi.view_of(),
+        LbfgsbOptions { ftol: 1.0e-12, gtol: 1.0e-8 },
+    )?
+    assert r.success
+    let want: [f64; 12] = [
+        0.177164547, 0.1425211363, 0.100791154, 0.05,
+        0.0023340611, -0.0529345929, -0.1115122943, -0.1613533313,
+        -0.1915861316, -0.2, -0.1965171974, -0.1856099954,
+    ]
+    for i in 0..n { assert (r.x[i] - want[i]).abs() < 1.0e-5 }
+    assert (r.fun - 0.8277761882303464).abs() < 1.0e-9
+}
+
+test "lbfgsb: rejects mismatched and infeasible bounds" {
+    let bad_len = try {
+        let _ = lbfgsb_minimize(LbfgsbRosenbrock {}, [0.0, 0.0], [0.0], [1.0, 1.0], LbfgsbOptions {})?
+        false
+    } catch { LinalgError { .. } => true }
+    let bad_box = try {
+        let _ = lbfgsb_minimize(LbfgsbRosenbrock {}, [0.0, 0.0], [2.0, 0.0], [1.0, 1.0], LbfgsbOptions {})?
+        false
+    } catch { LinalgError { .. } => true }
+    assert bad_len && bad_box
+}

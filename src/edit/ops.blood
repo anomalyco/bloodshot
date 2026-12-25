@@ -1,0 +1,453 @@
+/// Sequence cut, trim, slip, slide and move operations.
+namespace bloodshot.edit
+
+priv fn Clip.window(c: Clip, head: i64, tail: i64) -> Clip fails { Error } {
+    let step = c.speed.num.to_i64()
+    let low = product(if step > 0 { head } else { tail }, step)?
+    let high = product(if step > 0 { tail } else { head }, step)?
+    Clip { source_in: plus(c.source_in, low)?, source_out: plus(c.source_out, high)?, ..c }
+}
+
+priv struct Splice {
+    track: bloodshot.TrackId
+    first: i64
+    last: i64
+    shift: i64
+    put: Option<Clip> = .None
+}
+
+/// For each track emit, in order, the left survivor, replacement, right survivor and tail.
+/// first == last splits through a clip without dropping a frame. No sorting or second copy.
+priv fn Sequence.splice(s: Sequence, cut: Splice) -> Sequence fails { Error } {
+    let ti = track_index(s, cut.track)?
+    if cut.first < 0 { fail Error { kind: Issue.BeforeStart } }
+    if cut.last < cut.first { fail Error { kind: Issue.Empty } }
+    let pair: Option<bloodshot.TrackId> = .None
+    if cut.put is .Some(c) {
+        pair = c.link
+        if pair is .Some(other) {
+            let oi = track_index(s, other)?
+            if s.lanes[oi].kind == s.lanes[ti].kind { fail Error { kind: Issue.Link } }
+        }
+    }
+    let tracks: Vec<Track> = Vec.with_capacity(s.lanes.len())
+    for i in 0..s.lanes.len() {
+        let here = bloodshot.TrackId { raw: i.to_u32() }
+        let target = ti == i || pair == .Some(here)
+        let pending: Option<Clip> = .None
+        if cut.put is .Some(added) {
+            if i == ti { pending = .Some(added) }
+            else if target { pending = .Some(Clip { link: .Some(cut.track), ..added }) }
+        }
+        let clips: Vec<Clip> = Vec.with_capacity(s.lanes[i].clips.len() + 2)
+        for c in s.lanes[i].clips {
+            let selected = target || c.link == .Some(cut.track) || (pair.is_some() && c.link == pair)
+            if !selected || clip_end(c) <= cut.first {
+                clips.push(c)
+                continue
+            }
+            if c.at < cut.first {
+                clips.push(c.window(0, cut.first - clip_end(c))?)
+            }
+            if pending is .Some(p) {
+                clips.push(p)
+                pending = .None
+            }
+            if c.at >= cut.last {
+                clips.push(Clip { at: plus(c.at, cut.shift)?, ..c })
+            } else if clip_end(c) > cut.last {
+                let right = c.window(cut.last - c.at, 0)?
+                clips.push(Clip { at: plus(cut.last, cut.shift)?, ..right })
+            }
+        }
+        if pending is .Some(p) { clips.push(p) }
+        tracks.push(Track { kind: s.lanes[i].kind, clips })
+    }
+    Sequence.new(s.base, s.lengths.clone(), move tracks)?
+}
+
+/// Open a gap of exactly `c.duration()` at `c.at`, cutting a straddling clip if necessary.
+pub fn Sequence.insert(s: Sequence, track: bloodshot.TrackId, c: Clip) -> Sequence fails { Error } {
+    s.splice(Splice { track, first: c.at, last: c.at, shift: c.duration()?, put: .Some(c) })?
+}
+
+/// Replace the new clip's footprint, preserving both surviving source windows.
+pub fn Sequence.overwrite(s: Sequence, track: bloodshot.TrackId, c: Clip) -> Sequence fails { Error } {
+    s.splice(Splice { track, first: c.at, last: c.at + c.duration()?, shift: 0, put: .Some(c) })?
+}
+
+/// Remove [first,last) without moving the tail.
+pub fn Sequence.lift(s: Sequence, track: bloodshot.TrackId, first: i64, last: i64) -> Sequence fails { Error } {
+    if first >= last { fail Error { kind: Issue.Empty } }
+    s.splice(Splice { track, first, last, shift: 0 })?
+}
+
+/// Remove [first,last), including any gaps, and pull the tail left.
+pub fn Sequence.ripple_delete(s: Sequence, track: bloodshot.TrackId, first: i64, last: i64) -> Sequence fails { Error } {
+    if first < 0 { fail Error { kind: Issue.BeforeStart } }
+    if first >= last { fail Error { kind: Issue.Empty } }
+    s.splice(Splice { track, first, last, shift: first - last })?
+}
+
+/// Razor strictly inside the clip covering `at`. A gap or existing boundary has no cut to make.
+pub fn Sequence.split(s: Sequence, track: bloodshot.TrackId, at: i64) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let after = track_upper(s.lanes[ti], at)
+    if after == 0 { fail Error { kind: Issue.NoCut } }
+    let c = s.lanes[ti].clips[after - 1]
+    if at <= c.at || at >= clip_end(c) { fail Error { kind: Issue.NoCut } }
+    s.splice(Splice { track, first: at, last: at, shift: 0 })?
+}
+
+/// Close the entire gap containing `at`, including a leading gap. No gap beyond the last clip.
+pub fn Sequence.close_gap(s: Sequence, track: bloodshot.TrackId, at: i64) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let after = track_upper(s.lanes[ti], at)
+    if after == s.lanes[ti].clips.len() { fail Error { kind: Issue.NoGap } }
+    let first = if after == 0 { 0i64 } else { clip_end(s.lanes[ti].clips[after - 1]) }
+    if at < first { fail Error { kind: Issue.NoGap } }
+    s.ripple_delete(track, first, s.lanes[ti].clips[after].at)?
+}
+
+/// An edit identifies clips by their indexes in the immutable input. Resolve the mate there,
+/// too: the output may be temporarily unsorted while a ripple or a roll is in progress.
+priv fn Sequence.replace(mut dst: Sequence, src: Sequence, ti: u64, ci: u64, updated: Clip) {
+    dst.lanes[ti].clips[ci] = updated
+    if src.lanes[ti].clips[ci].link is .Some(other) {
+        let oi = other.raw.to_u64()
+        let index = track_link_upper(src.lanes[oi], src.lanes[ti].clips[ci].at, ci) - 1
+        let mate = src.lanes[oi].clips[index]
+        dst.lanes[oi].clips[index] = if updated.link.is_none() {
+            Clip { link: .None, ..mate }
+        } else {
+            Clip { source: mate.source, enabled: mate.enabled, link: mate.link, ..updated }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trim { Ripple, Roll }
+
+@derive(Copy)
+priv struct ResizeSpec {
+    ti: u64
+    ci: u64
+    ripple: bool
+    links: Links
+}
+
+/// Apply one replacement and shift the tail only by the change in its exclusive end.
+/// Detach affects just the pairs whose selected half is being edited or shifted.
+priv fn Sequence.resize(s: Sequence, spec: ResizeSpec, c: Clip) -> Sequence fails { Error } {
+    let ti = spec.ti
+    let ci = spec.ci
+    let ripple = spec.ripple
+    let links = spec.links
+    let shift = c.at + c.duration()? - clip_end(s.lanes[ti].clips[ci])
+    let limit = if ripple && shift != 0 { s.lanes[ti].clips.len() } else { ci + 1 }
+    let next = s.clone()
+    for i in ci..limit {
+        let old = s.lanes[ti].clips[i]
+        let updated = if i == ci { c } else { Clip { at: plus(old.at, shift)?, ..old } }
+        let link: Option<bloodshot.TrackId> = if links == Links.Follow { old.link } else { .None }
+        next.replace(s, ti, i, Clip { link, ..updated })
+    }
+    next.validate()?
+    next
+}
+
+pub fn Sequence.retime(s: Sequence, track: bloodshot.TrackId, clip: bloodshot.ClipId, change: Retime) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let ci = clip_index(s, ti, clip)?
+    let c = s.lanes[ti].clips[ci]
+    let available = s.lengths[c.source.raw.to_u64()]
+    if change.links == Links.Follow && c.link is .Some(other) {
+        let oi = other.raw.to_u64()
+        let mate = s.lanes[oi].clips[track_link_upper(s.lanes[oi], c.at, ci) - 1]
+        available = std.num.min<i64>(available, s.lengths[mate.source.raw.to_u64()])
+    }
+    s.resize(ResizeSpec { ti, ci, ripple: change.ripple, links: change.links }, c.retimed(change, available)?)?
+}
+
+/// Balance the two outside source handles. For a slide the middle clip travels intact.
+priv fn Sequence.balance(s: Sequence, ti: u64, left: u64, right: u64, delta: i64) -> Sequence fails { Error } {
+    if right >= s.lanes[ti].clips.len() { fail Error { kind: Issue.NoCut } }
+    for i in left..right {
+        if clip_end(s.lanes[ti].clips[i]) != s.lanes[ti].clips[i + 1].at {
+            fail Error { kind: Issue.NoCut }
+        }
+    }
+    let prev = s.lanes[ti].clips[left]
+    let following = s.lanes[ti].clips[right]
+    let next = s.clone()
+    next.replace(s, ti, left, prev.window(0, delta)?)
+    if right == left + 2 {
+        let middle = s.lanes[ti].clips[left + 1]
+        next.replace(s, ti, left + 1, Clip { at: plus(middle.at, delta)?, ..middle })
+    }
+    let trimmed = following.window(delta, 0)?
+    next.replace(s, ti, right, Clip { at: plus(following.at, delta)?, ..trimmed })
+    next.validate()?
+    next
+}
+
+/// Roll the incoming cut against the previous clip, or ripple the in point.
+pub fn Sequence.trim_in(s: Sequence, track: bloodshot.TrackId, clip: bloodshot.ClipId, delta: i64,
+    mode: Trim) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let ci = clip_index(s, ti, clip)?
+    if mode == Trim.Ripple {
+        return s.resize(ResizeSpec { ti, ci, ripple: true, links: Links.Follow }, s.lanes[ti].clips[ci].window(delta, 0)?)?
+    }
+    if ci == 0 { fail Error { kind: Issue.NoCut } }
+    s.balance(ti, ci - 1, ci, delta)?
+}
+
+/// Roll the outgoing cut against the next clip, or ripple the out point.
+pub fn Sequence.trim_out(
+    s: Sequence, track: bloodshot.TrackId, clip: bloodshot.ClipId, delta: i64, mode: Trim,
+) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let ci = clip_index(s, ti, clip)?
+    if mode == Trim.Ripple {
+        return s.resize(ResizeSpec { ti, ci, ripple: true, links: Links.Follow }, s.lanes[ti].clips[ci].window(0, delta)?)?
+    }
+    s.balance(ti, ci, ci + 1, delta)?
+}
+
+/// Shift the source window by whole *source* frames, independent of direction and speed.
+pub fn Sequence.slip(s: Sequence, track: bloodshot.TrackId, clip: bloodshot.ClipId, frames: i64) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let ci = clip_index(s, ti, clip)?
+    let c = s.lanes[ti].clips[ci]
+    let ticks = product(frames, c.speed.den.to_i64())?
+    let slipped = Clip { source_in: plus(c.source_in, ticks)?, source_out: plus(c.source_out, ticks)?, ..c }
+    let next = s.clone()
+    next.replace(s, ti, ci, slipped)
+    next.validate()?
+    next
+}
+
+/// Travel between two adjacent clips by rolling both cuts without changing their outer endpoints.
+pub fn Sequence.slide(s: Sequence, track: bloodshot.TrackId, clip: bloodshot.ClipId, delta: i64) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let ci = clip_index(s, ti, clip)?
+    if ci == 0 { fail Error { kind: Issue.NoCut } }
+    s.balance(ti, ci - 1, ci + 1, delta)?
+}
+
+priv fn Sequence.relocate(mut dst: Sequence, ti: u64, ci: u64, to: u64, c: Clip) fails { Error } {
+    try {
+        let _ = dst.lanes[ti].clips.remove(ci)?
+        let index = track_upper(dst.lanes[to], c.at)
+        dst.lanes[to].clips.insert(index, c)?
+    } catch {
+        NotFound {} => fail Error { kind: Issue.Clip }
+    }
+}
+
+/// Non-destructive move to the same or another track of the same kind. The partner follows
+/// in time on its own track, including when the move jumps past other clips. No implicit overwrite.
+pub fn Sequence.move_clip(
+    s: Sequence, track: bloodshot.TrackId, clip: bloodshot.ClipId, to: bloodshot.TrackId, at: i64,
+) -> Sequence fails { Error } {
+    let ti = track_index(s, track)?
+    let ci = clip_index(s, ti, clip)?
+    let dest = track_index(s, to)?
+    if s.lanes[ti].kind != s.lanes[dest].kind { fail Error { kind: Issue.Track } }
+    let c = s.lanes[ti].clips[ci]
+    let next = s.clone()
+    next.relocate(ti, ci, dest, Clip { at, ..c })?
+    if c.link is .Some(other) {
+        let oi = other.raw.to_u64()
+        let index = track_link_upper(s.lanes[oi], c.at, ci) - 1
+        let mate = s.lanes[oi].clips[index]
+        next.relocate(oi, index, oi, Clip { at, link: .Some(to), ..mate })?
+    }
+    next.validate()?
+    next
+}
+
+priv fn three_cuts() -> Sequence fails { Error } {
+    let source = SourceId { raw: 0 }
+    Sequence.new(Timebase { num: 30 }, [60], [
+        Track { kind: TrackKind.Video, clips: [
+            Clip { source, at: 0, source_in: 10, source_out: 20 },
+            Clip { source, at: 10, source_in: 20, source_out: 30 },
+            Clip { source, at: 20, source_in: 45, source_out: 55 }
+        ] }
+    ])?
+}
+
+test "edit: ripple both edges anchors the start and shifts the tail by changed duration" {
+    let s = three_cuts()?
+    let v = bloodshot.TrackId { raw: 0 }
+    let middle = bloodshot.ClipId { raw: 1 }
+    let head = s.trim_in(v, middle, 2, Trim.Ripple)?
+    assert head.lanes[0].clips[1] == Clip { source_in: 22, ..s.lanes[0].clips[1] }
+    assert head.lanes[0].clips[2] == Clip { at: 18, ..s.lanes[0].clips[2] }
+    assert head.trim_in(v, middle, -2, Trim.Ripple)? == s
+    let tail = s.trim_out(v, middle, 3, Trim.Ripple)?
+    assert tail.lanes[0].clips[1] == Clip { source_out: 33, ..s.lanes[0].clips[1] }
+    assert tail.lanes[0].clips[2] == Clip { at: 23, ..s.lanes[0].clips[2] }
+    assert tail.trim_out(v, middle, -3, Trim.Ripple)? == s
+}
+
+test "edit: rolling either cut preserves both outer endpoints" {
+    let s = three_cuts()?
+    let v = bloodshot.TrackId { raw: 0 }
+    let middle = bloodshot.ClipId { raw: 1 }
+    let incoming = s.trim_in(v, middle, 2, Trim.Roll)?
+    assert incoming.lanes[0].clips[0].source_out == 22
+    assert incoming.lanes[0].clips[1] == Clip { at: 12, source_in: 22, ..s.lanes[0].clips[1] }
+    assert incoming.lanes[0].clips[2] == s.lanes[0].clips[2]
+    assert incoming.trim_out(v, bloodshot.ClipId { raw: 0 }, -2, Trim.Roll)? == s
+    let outgoing = s.trim_out(v, middle, -2, Trim.Roll)?
+    assert outgoing.lanes[0].clips[1].source_out == 28
+    assert outgoing.lanes[0].clips[2] == Clip { at: 18, source_in: 43, ..s.lanes[0].clips[2] }
+    assert outgoing.trim_in(v, bloodshot.ClipId { raw: 2 }, 2, Trim.Roll)? == s
+}
+
+test "edit: slip changes only source; slide rolls both neighbours but keeps the source" {
+    let s = three_cuts()?
+    let v = bloodshot.TrackId { raw: 0 }
+    let middle = bloodshot.ClipId { raw: 1 }
+    let slipped = s.slip(v, middle, 3)?
+    let original = s.lanes[0].clips[1]
+    assert slipped.lanes[0].clips[1] == Clip { source_in: 23, source_out: 33, ..original }
+    assert slipped.slip(v, middle, -3)? == s
+    let slid = s.slide(v, middle, 2)?
+    assert slid.lanes[0].clips[0].source_out == 22
+    assert slid.lanes[0].clips[1] == Clip { at: 12, ..original }
+    assert slid.lanes[0].clips[2] == Clip { at: 22, source_in: 47, ..s.lanes[0].clips[2] }
+    assert slid.slide(v, middle, -2)? == s
+}
+
+test "edit: moving a linked clip across tracks and past a neighbour preserves both identities" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = bloodshot.TrackId { raw: 1 }
+    let dest = bloodshot.TrackId { raw: 2 }
+    let first = bloodshot.ClipId { raw: 0 }
+    let video = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 0, source_out: 4, link: .Some(a) }
+    let audio = Clip { source: SourceId { raw: 1 }, link: .Some(v), enabled: false, ..video }
+    let next = Clip { at: 6, link: .None, ..video }
+    let s = Sequence.new(Timebase { num: 24 }, [12, 8], [
+        Track { kind: TrackKind.Video, clips: [video, next] },
+        Track { kind: TrackKind.Audio, clips: [audio, next] },
+        Track { kind: TrackKind.Video, clips: [] }
+    ])?
+    let jumped = s.move_clip(v, first, v, 11)?
+    assert jumped.lanes[0].clips == [next, Clip { at: 11, ..video }]
+    assert jumped.lanes[1].clips == [next, Clip { at: 11, ..audio }]
+    let moved = jumped.move_clip(v, bloodshot.ClipId { raw: 1 }, dest, 1)?
+    assert moved.lanes[0].clips == [next]
+    assert moved.lanes[2].clips == [Clip { at: 1, ..video }]
+    assert moved.lanes[1].clips == [Clip { at: 1, link: .Some(dest), ..audio }, next]
+    assert moved.move_clip(dest, first, v, 0)? == s
+    let collision = try { let _ = s.move_clip(v, first, dest, 4)?; false } catch {
+        Error { kind } => kind == Issue.Overlap
+    }
+    assert collision && s.lanes[0].clips[0] == video
+}
+
+test "edit: reject zero trims, missing cuts, wrong tracks and insufficient source handles" {
+    let s = three_cuts()?
+    let v = bloodshot.TrackId { raw: 0 }
+    let first = bloodshot.ClipId { raw: 0 }
+    let zero_head = try { let _ = s.trim_in(v, first, 10, Trim.Ripple)?; false } catch {
+        Error { kind } => kind == Issue.Empty
+    }
+    let zero_tail = try { let _ = s.trim_out(v, first, -10, Trim.Roll)?; false } catch {
+        Error { kind } => kind == Issue.Empty
+    }
+    let too_far = try { let _ = s.slip(v, first, -11)?; false } catch {
+        Error { kind } => kind == Issue.Source
+    }
+    let no_neighbor = try { let _ = s.trim_in(v, first, -1, Trim.Roll)?; false } catch {
+        Error { kind } => kind == Issue.NoCut
+    }
+    let missing = try { let _ = s.move_clip(v, first, bloodshot.TrackId { raw: 17 }, 5)?; false } catch {
+        Error { kind } => kind == Issue.Track
+    }
+    assert zero_head && zero_tail && too_far && no_neighbor && missing
+}
+
+test "edit: reject invalid timebases, speeds, subframe durations, bounds and integer overflow" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 1, source_out: 4 }
+    let s = Sequence.new(Timebase { num: 24 }, [4], [Track { kind: TrackKind.Video, clips: [c] }])?
+    let rate = try { let _ = Sequence.new(Timebase { num: 30, den: 0 }, [], [])?; false } catch {
+        Error { kind } => kind == Issue.Timebase
+    }
+    for speed in [Speed { num: 0 }, Speed { den: 0 }] {
+        let invalid = try { let _ = s.overwrite(v, Clip { speed, ..c })?; false } catch {
+            Error { kind } => kind == Issue.Speed
+        }
+        assert invalid
+    }
+    let grid = try { let _ = s.insert(v, Clip { speed: Speed { num: 2 }, ..c })?; false } catch {
+        Error { kind } => kind == Issue.OffGrid
+    }
+    let bad_range = try { let _ = s.insert(v, Clip { source_out: 5, ..c })?; false } catch {
+        Error { kind } => kind == Issue.Source
+    }
+    let negative = try { let _ = s.insert(v, Clip { at: -1, ..c })?; false } catch {
+        Error { kind } => kind == Issue.BeforeStart
+    }
+    let backwards = try { let _ = s.lift(v, 9, 8)?; false } catch {
+        Error { kind } => kind == Issue.Empty
+    }
+    let far = try { let _ = s.insert(v, Clip { at: std.i64.MAX, ..c })?; false } catch {
+        Error { kind } => kind == Issue.Overflow
+    }
+    let large = try { let _ = Clip.new(c.source, 0, 1, std.i64.MAX, Speed { den: 2 })?; false } catch {
+        Error { kind } => kind == Issue.Overflow
+    }
+    let moved = s.move_clip(v, bloodshot.ClipId { raw: 0 }, v, std.i64.MAX - 3)?
+    let ripple = try { let _ = moved.insert(v, c)?; false } catch { Error { kind } => kind == Issue.Overflow }
+    assert rate && grid && bad_range && negative && backwards && far && large && ripple
+}
+
+test "edit: a broken reciprocal link, offset window and overlapping import are typed failures" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = bloodshot.TrackId { raw: 1 }
+    let base = Timebase { num: 24 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 1, source_out: 4 }
+    let linked = Clip { link: .Some(a), ..c }
+    let mate = Clip { link: .Some(v), ..c }
+    for bad in [c, Clip { at: 1, ..mate }, Clip { source_in: 0, source_out: 3, ..mate }] {
+        let rejected = try {
+            let _ = Sequence.new(base, [4], [
+                Track { kind: TrackKind.Video, clips: [linked] }, Track { kind: TrackKind.Audio, clips: [bad] }
+            ])?
+            false
+        } catch { Error { kind } => kind == Issue.Link }
+        assert rejected
+    }
+    let overlap = try {
+        let _ = Sequence.new(base, [4], [Track { kind: TrackKind.Video, clips: [c, Clip { at: 2, ..c }] }])?
+        false
+    } catch { Error { kind } => kind == Issue.Overlap }
+    assert overlap
+}
+
+test "edit: linked insert, one-sided overwrite, slip and ripple trim preserve sync" {
+    let v = bloodshot.TrackId { raw: 0 }
+    let a = bloodshot.TrackId { raw: 1 }
+    let first = bloodshot.ClipId { raw: 0 }
+    let c = Clip { source: SourceId { raw: 0 }, at: 0, source_in: 2, source_out: 12, link: .Some(a) }
+    let s = Sequence.new(Timebase { num: 24 }, [20], [
+        Track { kind: TrackKind.Video, clips: [] }, Track { kind: TrackKind.Audio, clips: [] }
+    ])?
+    let pair = s.insert(v, c)?
+    let slipped = pair.slip(a, first, 2)?
+    assert slipped.lanes[0].clips[0].source_in == 4 && slipped.lanes[1].clips[0].source_out == 14
+    let added = slipped.insert(v, Clip { at: 5, link: .None, source_out: 5, ..c })?
+    assert added.lanes[0].clips.len() == 3 && added.lanes[1].clips.len() == 2
+    assert added.lanes[1].clips[1].at == 8 && added.lanes[1].clips[1].source_in == 9
+    let trimmed = added.trim_out(v, first, -1, Trim.Ripple)?
+    assert trimmed.lanes[0].clips[2].at == 7 && trimmed.lanes[1].clips[1].at == 7
+    let written = trimmed.overwrite(a, Clip { at: 1, link: .None, source_out: 5, ..c })?
+    assert written.lanes[0].clips[0].source_out == 5
+    assert written.resolve_on(v, 1).is_none() && written.resolve_on(a, 1).is_some()
+}

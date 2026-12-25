@@ -1,0 +1,539 @@
+/// Solver-neutral SI physical gates, two-dial dimensionless scaling, resolution checks, and
+/// layer audit from the "Blood gates and reference card (draft 3.1)" specification.
+///
+/// Every gate takes SI units (m, kg, s, Pa, N/m) at life scale (rule 5) and reports every
+/// measured point beside its target, never a bare pass/fail (rule 3). Missing reports count
+/// as failed (rule 4); bulk grids coarser than a gate's smallest feature report `NotResolved`
+/// (section 9), which stays open until another layer passes it.
+namespace bloodshot.fluid_gates
+
+/// Standard gravitational acceleration (m/s^2).
+pub const GRAVITY_M_S2: f64 = 9.80665
+
+/// Reference fluid parameters in SI units (Carreau shear-thinning viscosity law).
+@derive(Copy)
+pub struct LiquidSpec {
+    pub density_kg_m3: f64
+    pub surface_tension_n_m: f64
+    pub mu0_pa_s: f64
+    pub mu_inf_pa_s: f64
+    pub lambda_s: f64
+    pub carreau_n: f64
+    pub ior: f64
+}
+
+/// Fresh whole blood at 21 C (draft 3 section 1). Measured: density [Attinger13], surface
+/// tension [Benabdelhalim21], IOR at 633 nm [Lazareva18].
+/// Note: the Carreau constants (mu0, mu_inf, lambda_s, n) are the 37 C Cho & Kensey (1991)
+/// fit (recalled, not re-read) kept as a placeholder until a room-temperature fit is found.
+pub const BLOOD_REF_21C: LiquidSpec = LiquidSpec {
+    density_kg_m3: 1060.0
+    surface_tension_n_m: 0.060
+    mu0_pa_s: 0.056
+    mu_inf_pa_s: 0.0035
+    lambda_s: 3.31
+    carreau_n: 0.357
+    ior: 1.37
+}
+
+/// Newtonian test liquid at 21 C: same density, tension, and IOR as `BLOOD_REF_21C` with
+/// viscosity fixed at 5 mPa*s (Measured high-shear range [Attinger13]) for exact analytic gates.
+pub const NEWTONIAN_TEST_21C: LiquidSpec = LiquidSpec {
+    density_kg_m3: 1060.0
+    surface_tension_n_m: 0.060
+    mu0_pa_s: 0.005
+    mu_inf_pa_s: 0.005
+    lambda_s: 0.0
+    carreau_n: 1.0
+    ior: 1.37
+}
+
+/// Advancing and receding contact angles (degrees) for blood on a solid substrate.
+@derive(Copy)
+pub struct SurfaceContact { pub advancing_deg: f64, pub receding_deg: f64 }
+
+/// Clean glass: 15 deg (Measured [Sobac14]); receding 0 deg is assumed.
+pub const CONTACT_CLEAN_GLASS: SurfaceContact = SurfaceContact { advancing_deg: 15.0, receding_deg: 0.0 }
+/// Linoleum lower/upper bounds: pools back-calculate to 30..65 deg (Measured [Laan16]).
+pub const CONTACT_LINOLEUM_MIN: SurfaceContact = SurfaceContact { advancing_deg: 30.0, receding_deg: 0.0 }
+pub const CONTACT_LINOLEUM_MAX: SurfaceContact = SurfaceContact { advancing_deg: 65.0, receding_deg: 0.0 }
+/// R1 test settings (no hysteresis: receding = advancing). These are NOT material properties
+/// of glazed tile or damp screed, both of which remain unknown (draft 3 sections 1, 2, 10).
+pub const R1_TEST_CONTACT_30: SurfaceContact = SurfaceContact { advancing_deg: 30.0, receding_deg: 30.0 }
+pub const R1_TEST_CONTACT_45: SurfaceContact = SurfaceContact { advancing_deg: 45.0, receding_deg: 45.0 }
+
+/// Default A4 hanging-bar geometry and modulus (draft 3 section 3).
+pub const A4_DEFAULT_LENGTH_M: f64 = 0.33
+pub const A4_DEFAULT_WIDTH_M: f64 = 0.055
+pub const A4_DEFAULT_MODULUS_PA: f64 = 40_000.0
+
+priv const A2_RADIUS_M: f64 = 0.001
+priv const A2_EXPECTED_MAIN_DROPS: u32 = 5u32
+
+/// Solver layer answering a gate (draft 3 section 7).
+@derive(Copy)
+pub enum SolverLayer { Bulk, Strand, SurfaceFilm }
+
+/// Elastic constitutive model reported on A4 (draft 3 section 3; finite strain shifts tip ~6%).
+@derive(Copy)
+pub enum ElasticModel { Rigid, SmallStrain, NeoHookean, Corotated, Other }
+
+/// All draft 3 solver gates (sections 2 to 4).
+@derive(Copy)
+pub enum GateId { R1, R2, R3, R4, R5, A1, A2, A3, A4, N1, N2, N3, N4, N5, N6, N7, N8 }
+
+/// Four-state report outcome. `NotAttempted` counts as a fail (rule 4); `NotResolved` is
+/// neither pass nor fail and stays open until another layer passes the gate (section 9).
+@derive(Copy)
+pub enum GateStatus { Pass, Fail, NotResolved, NotAttempted }
+
+/// The two declared artistic scale parameters (draft 3 section 8; density stays unchanged).
+/// `time_scale` (`s`) plays `s` times slower; `length_scale` (`l`) scales the model `l`x life.
+@derive(Copy)
+pub struct ScaleParams { pub time_scale: f64 = 1.0, pub length_scale: f64 = 1.0 }
+
+/// Whole `LiquidSpec` plus gravity, elastic modulus, and a rate threshold (e.g. critical
+/// stretch rate) rescaled to preserve Froude, Weber, Reynolds, and elastic numbers.
+pub struct ScaledLiquid {
+    pub liquid: LiquidSpec
+    pub gravity: f64
+    pub elastic_modulus: f64
+    pub rate_threshold: f64
+    pub valid: bool
+}
+
+/// Run metadata recorded beside every gate report (draft 3.1 rules 3 and 5).
+/// `cell_size_m` and `dt_s` default to 0.0 and must be explicitly supplied (> 0).
+@derive(Copy)
+pub struct GateRun {
+    pub layer: SolverLayer = .Bulk
+    pub cell_size_m: f64 = 0.0
+    pub dt_s: f64 = 0.0
+    pub wall_s: f64 = 0.0
+    pub scale: ScaleParams = ScaleParams {}
+    pub elastic_model: ElasticModel = .Rigid
+}
+
+/// One measured readout inside a gate report (multi-point gates emit every point).
+pub struct GatePoint {
+    pub label: str
+    pub measured: f64
+    pub expected: f64
+    pub tol_rel: f64
+    pub passed: bool
+    pub unit: str
+}
+
+/// Outcome of one physical gate check.
+pub struct GateReport {
+    pub gate: GateId
+    pub status: GateStatus
+    pub points: Vec<GatePoint>
+    pub run: GateRun
+    pub detail: str
+}
+
+/// Resolution check for whether a layer at `cell_size_m` can attempt a gate (section 9).
+pub struct ResolutionCheck {
+    pub resolved: bool
+    pub max_cell_m: f64
+    pub fallback: str
+}
+
+/// Typed solver-neutral gate inputs (draft 3 sections 2 to 4, all in SI at life scale).
+@derive(Copy)
+pub enum FluidGate {
+    /// A1 (Derived, 5% band): Nusselt vertical falling film at 0.1 mm and 0.3 mm (Newtonian).
+    A1FallingFilm { h_01_speed_m_s: f64, h_03_speed_m_s: f64 }
+    /// R1 (Derived, 25% band): resting pool mean thickness at 30 deg and 45 deg, no hysteresis.
+    R1RestingPool { mean_h_30_m: f64, mean_h_45_m: f64 }
+    /// A2 (Derived, 30% band): Rayleigh-Plateau growth time (Newtonian test liquid, r = 1 mm,
+    /// L = 45 mm) and count of main drops (satellites under 10% of a main drop excluded).
+    /// Carreau thread breakup is reported separately under comparison C1.
+    A2ThreadBreakup { growth_time_s: f64, main_drop_count: u32 }
+    /// A4 (Derived, 10% band): hanging elastic bar tip extension (small-strain reference).
+    /// Provide `length_m`, `modulus_pa`, and `width_m` (used for the >= 5 cells check).
+    A4HangingBar { tip_ext_m: f64, length_m: f64, modulus_pa: f64, width_m: f64 }
+    /// N1 (Proposed): raw linear/angular momentum drift and starting magnitude yardsticks
+    /// (`sum m*|v|` and `sum m*|r x v|`), since net momentum of equal opposite halves is zero.
+    N1Momentum { lin_drift: f64, lin_yardstick: f64, ang_drift: f64, ang_yardstick: f64, is_f64: bool }
+    /// N2 (Proposed, 1% band): largest deviation of the *rendered* liquid volume (summed grid
+    /// fraction, `sum V0 * det F`, or meshed volume — NOT constant particle rest volume).
+    N2Volume { max_vol_dev_m3: f64, initial_vol_m3: f64 }
+    /// N6 (Proposed, 1e-6 band): mass ledger [bulk, strand, film, airborne, spray, out] (kg).
+    /// Every bucket must be finite and non-negative.
+    N6MassLedger { buckets: [f64; 6], initial_mass: f64 }
+}
+
+priv fn ok_pos(x: f64) -> bool { std.f64.is_finite(x) && x > 0.0 }
+priv fn ok_nonneg(x: f64) -> bool { std.f64.is_finite(x) && x >= 0.0 }
+
+/// Rescale a whole `LiquidSpec` plus gravity, elastic modulus, and a rate threshold for the
+/// declared `(time_scale, length_scale)` parameters (draft 3 section 8).
+pub fn scale_liquid(scale: ScaleParams, liq: LiquidSpec, gravity: f64, modulus: f64, rate: f64) -> ScaledLiquid {
+    let s = scale.time_scale
+    let l = scale.length_scale
+    let valid = ok_pos(s) && ok_pos(l) && ok_pos(liq.density_kg_m3) && ok_nonneg(liq.surface_tension_n_m)
+        && ok_nonneg(liq.mu0_pa_s) && ok_nonneg(liq.mu_inf_pa_s) && ok_nonneg(liq.lambda_s)
+        && std.f64.is_finite(gravity) && ok_nonneg(modulus) && std.f64.is_finite(rate)
+    if !valid {
+        return ScaledLiquid { liquid: liq, gravity: std.f64.NAN, elastic_modulus: std.f64.NAN, rate_threshold: std.f64.NAN, valid: false }
+    }
+    let s2 = s * s
+    let l2 = l * l
+    let l3 = l2 * l
+    let scaled = LiquidSpec {
+        density_kg_m3: liq.density_kg_m3
+        surface_tension_n_m: liq.surface_tension_n_m * l3 / s2
+        mu0_pa_s: liq.mu0_pa_s * l2 / s
+        mu_inf_pa_s: liq.mu_inf_pa_s * l2 / s
+        lambda_s: liq.lambda_s * s
+        carreau_n: liq.carreau_n
+        ior: liq.ior
+    }
+    ScaledLiquid {
+        liquid: scaled
+        gravity: gravity * l / s2
+        elastic_modulus: modulus * l2 / s2
+        rate_threshold: rate / s
+        valid: true
+    }
+}
+
+priv fn gate_id_tag(g: GateId) -> u32 {
+    match g {
+        .R1 => 0u32, .R2 => 1u32, .R3 => 2u32, .R4 => 3u32, .R5 => 4u32
+        .A1 => 5u32, .A2 => 6u32, .A3 => 7u32, .A4 => 8u32
+        .N1 => 9u32, .N2 => 10u32, .N3 => 11u32, .N4 => 12u32
+        .N5 => 13u32, .N6 => 14u32, .N7 => 15u32, .N8 => 16u32
+    }
+}
+
+priv fn gate_id_eq(a: GateId, b: GateId) -> bool { gate_id_tag(a) == gate_id_tag(b) }
+
+/// Check whether `layer` at `cell_size_m` resolves `gate`'s smallest feature (draft 3 section 9).
+/// For A4 and N1..N8 pass the test body's cross-section in `feature_m` (or 0.0 if unspecified).
+pub fn check_resolution(gate: GateId, layer: SolverLayer, cell_size_m: f64, feature_m: f64) -> ResolutionCheck {
+    if !ok_pos(cell_size_m) || !ok_nonneg(feature_m) {
+        return ResolutionCheck { resolved: false, max_cell_m: 0.0, fallback: "invalid cell size" }
+    }
+    match layer {
+        .SurfaceFilm => match gate {
+            .R1 => ResolutionCheck { resolved: cell_size_m <= 0.0006, max_cell_m: 0.0006, fallback: "surface film <= 0.6 mm across" }
+            .R3 => ResolutionCheck { resolved: cell_size_m <= 0.001, max_cell_m: 0.001, fallback: "surface film <= 1 mm across" }
+            .R4 => ResolutionCheck { resolved: cell_size_m <= 0.0006, max_cell_m: 0.0006, fallback: "surface film <= 0.6 mm across" }
+            _ => ResolutionCheck { resolved: true, max_cell_m: std.f64.INFINITY, fallback: "" }
+        }
+        .Strand => match gate {
+            .A2 => ResolutionCheck { resolved: cell_size_m <= 0.001, max_cell_m: 0.001, fallback: "strand segment <= 1 mm" }
+            _ => ResolutionCheck { resolved: true, max_cell_m: std.f64.INFINITY, fallback: "" }
+        }
+        .Bulk => match gate {
+            .R1 => ResolutionCheck { resolved: cell_size_m <= 0.0004, max_cell_m: 0.0004, fallback: "surface film" }
+            .R2 => ResolutionCheck { resolved: cell_size_m <= 0.00075, max_cell_m: 0.00075, fallback: "bulk in flight, film on landing" }
+            .R3 => ResolutionCheck { resolved: false, max_cell_m: 0.0, fallback: "surface film <= 1 mm across" }
+            .R4 => ResolutionCheck { resolved: false, max_cell_m: 0.0, fallback: "surface film or droplet model" }
+            .R5 => ResolutionCheck { resolved: false, max_cell_m: 0.0, fallback: "spray model, debited" }
+            .A1 => ResolutionCheck { resolved: true, max_cell_m: std.f64.INFINITY, fallback: "" }
+            .A2 => ResolutionCheck { resolved: cell_size_m <= 0.0005, max_cell_m: 0.0005, fallback: "strand layer" }
+            .A3 => ResolutionCheck { resolved: cell_size_m <= 0.0007, max_cell_m: 0.0007, fallback: "strand or film layer" }
+            _ => {
+                if feature_m > 0.0 {
+                    let lim = feature_m / 5.0
+                    ResolutionCheck { resolved: cell_size_m <= lim, max_cell_m: lim, fallback: "refine to >= 5 cells across" }
+                } else {
+                    ResolutionCheck { resolved: true, max_cell_m: std.f64.INFINITY, fallback: "" }
+                }
+            }
+        }
+    }
+}
+
+priv fn capillary_length(liq: LiquidSpec) -> f64 {
+    std.f64.sqrt(liq.surface_tension_n_m / (liq.density_kg_m3 * GRAVITY_M_S2))
+}
+
+priv fn nusselt_speed(liq: LiquidSpec, thickness_m: f64) -> f64 {
+    liq.density_kg_m3 * GRAVITY_M_S2 * thickness_m * thickness_m / (3.0 * liq.mu0_pa_s)
+}
+
+priv fn rel_point(move label: str, measured: f64, expected: f64, tol_rel: f64, move unit: str) -> GatePoint {
+    let ok = std.f64.is_finite(measured) && ok_pos(expected)
+        && std.f64.abs(measured - expected) / expected <= tol_rel
+    GatePoint { label: move label, measured, expected, tol_rel, passed: ok, unit: move unit }
+}
+
+priv fn ratio_point(move label: str, drift: f64, yardstick: f64, tol: f64) -> GatePoint {
+    if !std.f64.is_finite(drift) || !ok_pos(yardstick) {
+        return GatePoint { label: move label, measured: std.f64.NAN, expected: 0.0, tol_rel: tol, passed: false, unit: "ratio" }
+    }
+    let r = std.f64.abs(drift) / yardstick
+    GatePoint { label: move label, measured: r, expected: 0.0, tol_rel: tol, passed: std.f64.is_finite(r) && r <= tol, unit: "ratio" }
+}
+
+priv fn run_meta_valid(run: GateRun) -> bool {
+    ok_pos(run.cell_size_m) && ok_pos(run.dt_s) && ok_nonneg(run.wall_s)
+        && ok_pos(run.scale.time_scale) && ok_pos(run.scale.length_scale)
+}
+
+priv fn finalize(gate: GateId, move points: Vec<GatePoint>, run: GateRun, feature_m: f64, move note: str) -> GateReport {
+    if !run_meta_valid(run) {
+        return GateReport { gate, status: .Fail, points: move points, run, detail: "invalid run metadata" }
+    }
+    let res = check_resolution(gate, run.layer, run.cell_size_m, feature_m)
+    if !res.resolved {
+        return GateReport { gate, status: .NotResolved, points: move points, run, detail: move res.fallback }
+    }
+    let all_ok = points.len() > 0
+    for p in points {
+        if !p.passed { all_ok = false }
+    }
+    GateReport { gate, status: if all_ok { .Pass } else { .Fail }, points: move points, run, detail: move note }
+}
+
+priv fn elastic_label(m: ElasticModel) -> str {
+    match m {
+        .Rigid => "model: none"
+        .SmallStrain => "model: small-strain"
+        .NeoHookean => "model: neo-Hookean"
+        .Corotated => "model: corotated"
+        .Other => "model: other"
+    }
+}
+
+/// Evaluate one solver-neutral gate at life scale (draft 3 rules 1 to 5, section 9).
+pub fn evaluate(g: FluidGate, run: GateRun) -> GateReport {
+    match g {
+        .A1FallingFilm { h_01_speed_m_s, h_03_speed_m_s } => {
+            let e1 = nusselt_speed(NEWTONIAN_TEST_21C, 0.0001)
+            let e3 = nusselt_speed(NEWTONIAN_TEST_21C, 0.0003)
+            let pts: Vec<GatePoint> = [
+                rel_point("0.1 mm", h_01_speed_m_s, e1, 0.05, "m/s")
+                rel_point("0.3 mm", h_03_speed_m_s, e3, 0.05, "m/s")
+            ]
+            finalize(.A1, move pts, run, 0.0, "Newtonian test liquid")
+        }
+        .R1RestingPool { mean_h_30_m, mean_h_45_m } => {
+            let lc = capillary_length(BLOOD_REF_21C)
+            let rad = std.f64.PI / 180.0
+            let e30 = 2.0 * lc * std.f64.sin(0.5 * R1_TEST_CONTACT_30.advancing_deg * rad)
+            let e45 = 2.0 * lc * std.f64.sin(0.5 * R1_TEST_CONTACT_45.advancing_deg * rad)
+            let pts: Vec<GatePoint> = [
+                rel_point("30 deg", mean_h_30_m, e30, 0.25, "m")
+                rel_point("45 deg", mean_h_45_m, e45, 0.25, "m")
+            ]
+            finalize(.R1, move pts, run, 0.00125, "no hysteresis")
+        }
+        .A2ThreadBreakup { growth_time_s, main_drop_count } => {
+            // Inviscid Rayleigh-Plateau e-fold: 2.91 * sqrt(rho * r^3 / sigma) (Newtonian liquid).
+            let r3 = A2_RADIUS_M * A2_RADIUS_M * A2_RADIUS_M
+            let tau = 2.91 * std.f64.sqrt(NEWTONIAN_TEST_21C.density_kg_m3 * r3 / NEWTONIAN_TEST_21C.surface_tension_n_m)
+            let pts: Vec<GatePoint> = [
+                rel_point("e-fold", growth_time_s, tau, 0.30, "s")
+                GatePoint {
+                    label: "main drops"
+                    measured: main_drop_count.to_f64()
+                    expected: A2_EXPECTED_MAIN_DROPS.to_f64()
+                    tol_rel: 0.0
+                    passed: main_drop_count == A2_EXPECTED_MAIN_DROPS
+                    unit: "count"
+                }
+            ]
+            finalize(.A2, move pts, run, 0.002, "Newtonian test liquid")
+        }
+        .A4HangingBar { tip_ext_m, length_m, modulus_pa, width_m } => {
+            if !ok_pos(length_m) || !ok_pos(modulus_pa) || !ok_pos(width_m) || (run.elastic_model is .Rigid) {
+                let pts: Vec<GatePoint> = [GatePoint {
+                    label: "tip extension", measured: tip_ext_m, expected: std.f64.NAN, tol_rel: 0.10, passed: false,
+                    unit: "m",
+                }]
+                return GateReport {
+                    gate: .A4, status: .Fail, points: move pts, run,
+                    detail: "invalid bar dimensions, modulus, or missing elastic model",
+                }
+            }
+            let ext = BLOOD_REF_21C.density_kg_m3 * GRAVITY_M_S2 * length_m * length_m / (2.0 * modulus_pa)
+            let pts: Vec<GatePoint> = [rel_point("tip extension", tip_ext_m, ext, 0.10, "m")]
+            finalize(.A4, move pts, run, width_m, elastic_label(run.elastic_model))
+        }
+        .N1Momentum { lin_drift, lin_yardstick, ang_drift, ang_yardstick, is_f64 } => {
+            let tol = if is_f64 { 1.0e-10 } else { 1.0e-4 }
+            let pts: Vec<GatePoint> = [
+                ratio_point("linear", lin_drift, lin_yardstick, tol)
+                ratio_point("angular", ang_drift, ang_yardstick, tol)
+            ]
+            finalize(.N1, move pts, run, 0.0, if is_f64 { "f64" } else { "f32" })
+        }
+        .N2Volume { max_vol_dev_m3, initial_vol_m3 } => {
+            let p = if !ok_nonneg(max_vol_dev_m3) {
+                GatePoint { label: "max deviation", measured: max_vol_dev_m3, expected: 0.0, tol_rel: 0.01, passed: false, unit: "ratio" }
+            } else {
+                ratio_point("max deviation", max_vol_dev_m3, initial_vol_m3, 0.01)
+            }
+            let pts: Vec<GatePoint> = [move p]
+            finalize(.N2, move pts, run, 0.0, "rendered volume")
+        }
+        .N6MassLedger { buckets, initial_mass } => {
+            let sum = 0.0
+            let all_nonneg = ok_pos(initial_mass)
+            for b in buckets {
+                if !ok_nonneg(b) { all_nonneg = false }
+                sum += b
+            }
+            let p = if all_nonneg {
+                ratio_point("ledger sum drift", sum - initial_mass, initial_mass, 1.0e-6)
+            } else {
+                GatePoint { label: "ledger sum drift", measured: std.f64.NAN, expected: 0.0, tol_rel: 1.0e-6, passed: false, unit: "ratio" }
+            }
+            let note = if all_nonneg { "6 buckets >= 0" } else { "negative or non-finite bucket/mass" }
+            let pts: Vec<GatePoint> = [move p]
+            finalize(.N6, move pts, run, 0.0, move note)
+        }
+    }
+}
+
+priv fn required_for_layer(layer: SolverLayer) -> Vec<GateId> {
+    match layer {
+        .Bulk => [.R1, .R2, .R5, .A2, .A3, .N1, .N2, .N3, .N6, .N7, .N8]
+        .Strand => [.A2, .A4, .N1, .N3, .N4, .N5, .N6, .N7]
+        .SurfaceFilm => [.R1, .R3, .R4, .A1, .N6, .N7]
+    }
+}
+
+/// Audit a slice of reports against the required gates of `layer` (draft 3.1 §7, rules 4 & 6).
+/// Missing gates return `NotAttempted`. Duplicate reports for the same `(layer, gate)` return
+/// `Fail` regardless of order (one configuration per layer). For `.Bulk`, a single passing
+/// `.SurfaceFilm` `R1` report satisfies `R1` when bulk is absent or `NotResolved`.
+pub fn audit_layer(layer: SolverLayer, reports: [GateReport]) -> Vec<(GateId, GateStatus)> {
+    let req = required_for_layer(layer)
+    let out: Vec<(GateId, GateStatus)> = []
+    for gid in req {
+        let same_count = 0u64
+        let same_status = GateStatus.NotAttempted
+        let film_r1_count = 0u64
+        let film_r1_pass = false
+        for r in reports {
+            if !gate_id_eq(r.gate, gid) { continue }
+            let same_layer = match (layer, r.run.layer) {
+                (.Bulk, .Bulk) => true, (.Strand, .Strand) => true, (.SurfaceFilm, .SurfaceFilm) => true, _ => false
+            }
+            if same_layer {
+                same_count += 1
+                same_status = r.status
+            } else if (layer is .Bulk) && (gid is .R1) && (r.run.layer is .SurfaceFilm) {
+                film_r1_count += 1
+                film_r1_pass = r.status is .Pass
+            }
+        }
+        let status = if same_count > 1 {
+            GateStatus.Fail
+        } else if same_count == 1 && !((layer is .Bulk) && (gid is .R1) && (same_status is .NotResolved) && film_r1_count > 0) {
+            same_status
+        } else if (layer is .Bulk) && (gid is .R1) && film_r1_count > 0 {
+            if film_r1_count == 1 && film_r1_pass { GateStatus.Pass } else { GateStatus.Fail }
+        } else {
+            same_status
+        }
+        out.push((gid, status))
+    }
+    out
+}
+
+priv fn is_pass(s: GateStatus) -> bool { s is .Pass }
+priv fn is_fail(s: GateStatus) -> bool { s is .Fail }
+priv fn is_unresolved(s: GateStatus) -> bool { s is .NotResolved }
+priv fn is_missing(s: GateStatus) -> bool { s is .NotAttempted }
+
+test "fluid_gates: scale_liquid rescales full Carreau spec and preserves dimensionless groups" {
+    let d = ScaleParams { time_scale: 3.0, length_scale: 0.6 }
+    let sc = scale_liquid(d, BLOOD_REF_21C, GRAVITY_M_S2, 40_000.0, 12.0)
+    assert sc.valid
+    assert std.f64.abs(sc.liquid.density_kg_m3 - 1060.0) < 1.0e-12
+    assert std.f64.abs(sc.liquid.mu0_pa_s - 0.056 * 0.36 / 3.0) < 1.0e-12
+    assert std.f64.abs(sc.liquid.mu_inf_pa_s - 0.0035 * 0.36 / 3.0) < 1.0e-12
+    assert std.f64.abs(sc.liquid.lambda_s - 3.31 * 3.0) < 1.0e-12
+    assert std.f64.abs(sc.liquid.surface_tension_n_m - 0.060 * 0.216 / 9.0) < 1.0e-12
+    assert std.f64.abs(sc.gravity - GRAVITY_M_S2 * 0.6 / 9.0) < 1.0e-12
+    assert std.f64.abs(sc.elastic_modulus - 40_000.0 * 0.36 / 9.0) < 1.0e-9
+    assert std.f64.abs(sc.rate_threshold - 4.0) < 1.0e-12
+    let l0 = 0.05
+    let u0 = 1.2
+    let l1 = l0 * d.length_scale
+    let u1 = u0 * d.length_scale / d.time_scale
+    let rho = BLOOD_REF_21C.density_kg_m3
+    assert std.f64.abs(u1 / std.f64.sqrt(sc.gravity * l1) - u0 / std.f64.sqrt(GRAVITY_M_S2 * l0)) < 1.0e-12
+    let we1 = rho * u1 * u1 * l1 / sc.liquid.surface_tension_n_m
+    let we0 = rho * u0 * u0 * l0 / BLOOD_REF_21C.surface_tension_n_m
+    assert std.f64.abs(we1 - we0) < 1.0e-9
+    assert std.f64.abs((rho * u1 * l1 / sc.liquid.mu0_pa_s) - (rho * u0 * l0 / BLOOD_REF_21C.mu0_pa_s)) < 1.0e-9
+    assert std.f64.abs((sc.elastic_modulus / (rho * u1 * u1)) - (40_000.0 / (rho * u0 * u0))) < 1.0e-9
+    let bad = scale_liquid(ScaleParams { time_scale: 0.0, length_scale: 1.0 }, BLOOD_REF_21C, GRAVITY_M_S2, 0.0, 0.0)
+    assert !bad.valid
+}
+
+test "fluid_gates: multi-point reports, resolution states, and N1/N2/N6/A4 draft 3 rules" {
+    let fine = GateRun { layer: .Bulk, cell_size_m: 0.0002, dt_s: 1.0e-4, wall_s: 1.2, elastic_model: .SmallStrain }
+    let r1 = evaluate(.R1RestingPool { mean_h_30_m: 0.001244, mean_h_45_m: 0.001839 }, fine)
+    assert is_pass(r1.status) && r1.points.len() == 2
+    let r1_bad = evaluate(.R1RestingPool { mean_h_30_m: 0.001244, mean_h_45_m: 0.0002 }, fine)
+    assert is_fail(r1_bad.status) && r1_bad.points[0].passed && !r1_bad.points[1].passed
+
+    // 2.7 mm bulk cell cannot resolve R1 (0.4 mm) or A2 (0.5 mm), can resolve A4 (55/5 = 11 mm).
+    let coarse = GateRun { layer: .Bulk, cell_size_m: 0.0027, dt_s: 1.0e-4, wall_s: 0.5, elastic_model: .NeoHookean }
+    assert is_unresolved(evaluate(.R1RestingPool { mean_h_30_m: 0.00125, mean_h_45_m: 0.00184 }, coarse).status)
+    assert is_unresolved(evaluate(.A2ThreadBreakup { growth_time_s: 0.01223, main_drop_count: 5u32 }, coarse).status)
+    let a4 = evaluate(
+        .A4HangingBar { tip_ext_m: 0.01415, length_m: A4_DEFAULT_LENGTH_M, modulus_pa: A4_DEFAULT_MODULUS_PA, width_m: A4_DEFAULT_WIDTH_M },
+        coarse,
+    )
+    assert is_pass(a4.status) && a4.points.len() == 1
+    // Scaled A4 bar (2x length -> 4x extension).
+    let a4s = evaluate(.A4HangingBar { tip_ext_m: 0.0566, length_m: 0.66, modulus_pa: 40_000.0, width_m: 0.11 }, coarse)
+    assert is_pass(a4s.status)
+
+    // N1 raw drift & yardstick; N6 rejects negative bucket canceling a positive one.
+    assert is_pass(evaluate(
+        .N1Momentum { lin_drift: 1.0e-12, lin_yardstick: 2.0, ang_drift: 5.0e-12, ang_yardstick: 1.0, is_f64: true }, fine,
+    ).status)
+    assert is_fail(evaluate(
+        .N1Momentum { lin_drift: 0.0, lin_yardstick: 0.0, ang_drift: 0.0, ang_yardstick: 1.0, is_f64: true }, fine,
+    ).status)
+    assert is_pass(evaluate(.N2Volume { max_vol_dev_m3: 0.00004, initial_vol_m3: 0.005 }, fine).status)
+    assert is_fail(evaluate(.N2Volume { max_vol_dev_m3: 0.00006, initial_vol_m3: 0.005 }, fine).status)
+    assert is_fail(evaluate(.N6MassLedger { buckets: [1.1, -0.1, 0.0, 0.0, 0.0, 0.0], initial_mass: 1.0 }, fine).status)
+    assert is_pass(evaluate(.N6MassLedger { buckets: [0.5, 0.1, 0.2, 0.1, 0.05, 0.05], initial_mass: 1.0 }, fine).status)
+}
+
+test "fluid_gates: defaults fail, in-plane limits apply, duplicates fail, and film R1 handoff works" {
+    // Omitted cell_size_m / dt_s default to 0 and must fail; A4 rejects ElasticModel.Rigid.
+    assert is_fail(evaluate(.A1FallingFilm { h_01_speed_m_s: 0.00693, h_03_speed_m_s: 0.06237 }, GateRun {}).status)
+    let no_model = GateRun { layer: .Bulk, cell_size_m: 0.001, dt_s: 1.0e-4 }
+    assert is_fail(evaluate(
+        .A4HangingBar { tip_ext_m: 0.01415, length_m: A4_DEFAULT_LENGTH_M, modulus_pa: A4_DEFAULT_MODULUS_PA, width_m: A4_DEFAULT_WIDTH_M },
+        no_model,
+    ).status)
+
+    // Draft 3.1 in-plane limits: film 0.6 mm (R1/R4), 1 mm (R3); strand 1 mm (A2).
+    assert !check_resolution(.R4, .SurfaceFilm, 0.005, 0.0).resolved
+    assert !check_resolution(.R1, .SurfaceFilm, 0.0008, 0.0).resolved
+    assert check_resolution(.R3, .SurfaceFilm, 0.001, 0.0).resolved
+    assert !check_resolution(.A2, .Strand, 0.0015, 0.0).resolved
+    assert check_resolution(.A2, .Strand, 0.001, 0.0).resolved
+
+    let film_run = GateRun { layer: .SurfaceFilm, cell_size_m: 0.0005, dt_s: 1.0e-4, wall_s: 0.2 }
+    let r1_film = evaluate(.R1RestingPool { mean_h_30_m: 0.00125, mean_h_45_m: 0.00184 }, film_run)
+    let a1_ok = evaluate(.A1FallingFilm { h_01_speed_m_s: 0.00693, h_03_speed_m_s: 0.06237 }, film_run)
+    let a1_bad = evaluate(.A1FallingFilm { h_01_speed_m_s: 0.001, h_03_speed_m_s: 0.001 }, film_run)
+    let a1_ok2 = evaluate(.A1FallingFilm { h_01_speed_m_s: 0.00693, h_03_speed_m_s: 0.06237 }, film_run)
+    let a1_bad2 = evaluate(.A1FallingFilm { h_01_speed_m_s: 0.001, h_03_speed_m_s: 0.001 }, film_run)
+    assert is_pass(a1_ok.status) && a1_ok.points.len() == 2
+
+    // Bulk R1 handoff works when bulk R1 is absent; duplicate (layer, gate) fails in either order.
+    let reps: Vec<GateReport> = [move r1_film]
+    let bulk_audit = audit_layer(.Bulk, reps.view_of())
+    assert bulk_audit.len() == 11 && is_pass(bulk_audit[0].1) && is_missing(bulk_audit[1].1)
+    let dup_fp: Vec<GateReport> = [move a1_bad, move a1_ok]
+    let dup_pf: Vec<GateReport> = [move a1_ok2, move a1_bad2]
+    assert is_fail(audit_layer(.SurfaceFilm, dup_fp.view_of())[3].1)
+    assert is_fail(audit_layer(.SurfaceFilm, dup_pf.view_of())[3].1)
+}

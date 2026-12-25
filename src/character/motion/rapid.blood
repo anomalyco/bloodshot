@@ -1,0 +1,436 @@
+/// Source-time recovery for short occlusions and fast limb crossings. Tracks the two limb chains
+/// by velocity continuity, bridges
+/// short losses, rejects impossible poses and brief label reversals, and keeps fast motion.
+/// Rapid foot-contact passes live in `rapid_foot.blood`.
+namespace bloodshot
+
+priv const PERF_RAPID_PRIOR_IDLE: f64 = 0.0
+priv const PERF_RAPID_PRIOR_SWAP: f64 = 0.035
+priv const PERF_RAPID_CHANGE_COST: f64 = 0.10
+priv const PERF_RAPID_ARM_BASE: u64 = 13
+priv const PERF_RAPID_LEG_BASE: u64 = 25
+priv const PERF_RAPID_ARM_END: u64 = 23
+priv const PERF_RAPID_LEG_END: u64 = 33
+
+/// Rejected merged-chain frames for each limb group.
+pub struct PerfRapidMerged {
+    pub legs: Vec<u64>
+    pub arms: Vec<u64>
+}
+
+/// Clean-pass report: applied swaps, rejected frames, and merged chain frames.
+pub struct PerfRapidCleanReport {
+    pub swaps: Vec<PerfIdEdit>
+    pub rejected_frames: Vec<u64>
+    pub merged_chains: PerfRapidMerged
+}
+
+priv fn perf_rapid_bools_false(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(false) }
+    out
+}
+priv fn perf_rapid_u64_zeros(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u64) }
+    out
+}
+priv fn perf_rapid_median_range(xs: [f64], lo: u64, hi: u64) -> f64 {
+    let vals: Vec<f64> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { vals.push(xs[i]) }
+    perf_median(vals.view_of())
+}
+
+/// Minimum-acceleration assignment of the two sides over visible frames (matches `_path`).
+/// `points` is frame-major `[m, 2 pairs, 2 sides, 2 xy]`.
+priv fn perf_rapid_path(points: [f64], frames: [u64], fps: f64) -> Vec<bool> {
+    let n = frames.len()
+    let out = perf_rapid_bools_false(n)
+    if n < 3 { return out }
+    let dt = vec_zeros(n - 1)
+    for i in 0..(n - 1) { dt[i] = (frames[i + 1] - frames[i]).to_f64() * 25.0 / fps }
+    let pair = vec_zeros(n * 16)
+    for f in 0..n { for p in 0..2u64 { for a in 0..2u64 { for s in 0..2u64 {
+        let ss = if p == 0 { s } else { 1u64 - s }
+        for c in 0..2u64 {
+            pair[f * 16 + p * 8 + a * 4 + s * 2 + c] = points[f * 8 + a * 4 + ss * 2 + c]
+        }
+    } } } }
+    let step = vec_zeros((n - 1) * 32)
+    for f in 0..(n - 1) {
+        let inv = 1.0 / dt[f]
+        for p0 in 0..2u64 { for p1 in 0..2u64 { for a in 0..2u64 {
+            for s in 0..2u64 { for c in 0..2u64 {
+                let o = f * 32 + p0 * 16 + p1 * 8 + a * 4 + s * 2 + c
+                let cur = (f + 1) * 16 + p1 * 8 + a * 4 + s * 2 + c
+                let prev = f * 16 + p0 * 8 + a * 4 + s * 2 + c
+                step[o] = (pair[cur] - pair[prev]) * inv
+            } }
+        } } }
+    }
+    let table = vec_zeros(4)
+    table[0] = 0.0
+    table[1] = PERF_RAPID_PRIOR_SWAP + PERF_RAPID_CHANGE_COST
+    table[2] = PERF_RAPID_PRIOR_SWAP + PERF_RAPID_CHANGE_COST
+    table[3] = 2.0 * PERF_RAPID_PRIOR_SWAP
+    let back = perf_rapid_u64_zeros(n * 4)
+    for i in 2..n {
+        let t = i - 2
+        let denom = std.f64.max(1.0, (dt[t + 1] + dt[t]) * 0.5)
+        let paths = vec_zeros(8)
+        for x0 in 0..2u64 { for x1 in 0..2u64 { for x2 in 0..2u64 {
+            let sum: f64 = 0.0
+            for a in 0..2u64 { for s in 0..2u64 {
+                let i2 = (t + 1) * 32 + x1 * 16 + x2 * 8 + a * 4 + s * 2
+                let i0 = t * 32 + x0 * 16 + x1 * 8 + a * 4 + s * 2
+                sum += std.f64.hypot(step[i2] - step[i0], step[i2 + 1] - step[i0 + 1])
+            } }
+            paths[x0 * 4 + x1 * 2 + x2] = table[x0 * 2 + x1] + std.f64.min(sum / 4.0, 1.0) / denom
+        } } }
+        let next = vec_zeros(4)
+        for x1 in 0..2u64 { for x2 in 0..2u64 {
+            let b0 = paths[x1 * 2 + x2]
+            let b1 = paths[4 + x1 * 2 + x2]
+            back[i * 4 + x1 * 2 + x2] = if b1 < b0 { 1u64 } else { 0u64 }
+            let prior = if x2 == 0 { PERF_RAPID_PRIOR_IDLE } else { PERF_RAPID_PRIOR_SWAP }
+            let change = if x1 == x2 { 0.0 } else { PERF_RAPID_CHANGE_COST }
+            next[x1 * 2 + x2] = std.f64.min(b0, b1) + prior + change
+        } }
+        table[0] = next[0]
+        table[1] = next[1]
+        table[2] = next[2]
+        table[3] = next[3]
+    }
+    let best_idx: u64 = 0
+    for k in 1..4u64 { if table[k] < table[best_idx] { best_idx = k } }
+    let side = perf_rapid_u64_zeros(n)
+    side[n - 2] = best_idx / 2
+    side[n - 1] = best_idx % 2
+    let k: u64 = n - 1
+    while k > 1 {
+        side[k - 2] = back[k * 4 + side[k - 1] * 2 + side[k]]
+        k -= 1
+    }
+    for i in 0..n { out[i] = side[i] == 1u64 }
+    out
+}
+
+/// Reject brief impossible poses and split merged limb detections from swaps (matches `clean`).
+priv fn perf_rapid_clean(
+    raw: PerfLandmarks,
+    fps: f64,
+    manual: bool,
+) -> (PerfLandmarks, PerfRapidCleanReport) fails { PerfError } {
+    let n = raw.frames
+    let a = perf_landmarks_clone(raw)
+    let size = vec_zeros(n)
+    let visible = perf_rapid_bools_false(n)
+    let any_visible: bool = false
+    let visible_sizes: Vec<f64> = []
+    for f in 0..n {
+        let sx = (perf_lm_get(a, f, 11, 0) + perf_lm_get(a, f, 12, 0)) * 0.5
+        let sy = (perf_lm_get(a, f, 11, 1) + perf_lm_get(a, f, 12, 1)) * 0.5
+        let hx = (perf_lm_get(a, f, 23, 0) + perf_lm_get(a, f, 24, 0)) * 0.5
+        let hy = (perf_lm_get(a, f, 23, 1) + perf_lm_get(a, f, 24, 1)) * 0.5
+        size[f] = std.f64.hypot(sx - hx, sy - hy)
+        let v0 = std.f64.min(perf_lm_get(a, f, 11, 5), perf_lm_get(a, f, 12, 5))
+        let v1 = std.f64.min(perf_lm_get(a, f, 23, 5), perf_lm_get(a, f, 24, 5))
+        visible[f] = std.f64.min(v0, v1) > 0.35
+        if visible[f] { any_visible = true }
+        if visible[f] { visible_sizes.push(size[f]) }
+    }
+    if !any_visible { fail PerfError { detail: "torso too small for rapid recovery" } }
+    let scale = perf_median(visible_sizes.view_of())
+    if scale < 5.0 { fail PerfError { detail: "torso too small for rapid recovery" } }
+    let tx = vec_zeros(n)
+    let ty = vec_zeros(n)
+    for f in 0..n {
+        for j in 11u64..13u64 {
+            tx[f] += perf_lm_get(a, f, j, 0) * 0.25
+            ty[f] += perf_lm_get(a, f, j, 1) * 0.25
+        }
+        for j in 23u64..25u64 {
+            tx[f] += perf_lm_get(a, f, j, 0) * 0.25
+            ty[f] += perf_lm_get(a, f, j, 1) * 0.25
+        }
+    }
+    let bad_frames: Vec<u64> = []
+    if n >= 3 { for f in 1..(n - 1) {
+        let jump = std.f64.hypot(tx[f + 1] - 2.0 * tx[f] + tx[f - 1],
+            ty[f + 1] - 2.0 * ty[f] + ty[f - 1]) / scale
+        if jump > 1.0 && visible[f] && visible[f - 1] && visible[f + 1]
+            && (size[f] / scale - 1.0).abs() > 0.22 { bad_frames.push(f) }
+    } }
+    for k in 0..bad_frames.len() {
+        let f = bad_frames[k]
+        for j in 0..a.count { for c in 0..6 { perf_lm_set(mut a, f, j, c, 0.0) } }
+    }
+    let swaps: Vec<PerfIdEdit> = []
+    let merged_legs: Vec<u64> = []
+    let merged_arms: Vec<u64> = []
+    for gi in 0..2u64 {
+        let base = if gi == 0 { PERF_RAPID_LEG_BASE } else { PERF_RAPID_ARM_BASE }
+        let end = if gi == 0 { PERF_RAPID_LEG_END } else { PERF_RAPID_ARM_END }
+        let dist0 = vec_zeros(n)
+        let dist1 = vec_zeros(n)
+        let complete = perf_rapid_bools_false(n)
+        let ends = perf_rapid_bools_false(n)
+        for f in 0..n {
+            for p in 0..2u64 {
+                let j0 = base + p * 2
+                let du = perf_lm_get(a, f, j0, 0) - perf_lm_get(a, f, j0 + 1, 0)
+                let dv = perf_lm_get(a, f, j0, 1) - perf_lm_get(a, f, j0 + 1, 1)
+                let d = std.f64.hypot(du, dv) / scale
+                if p == 0 { dist0[f] = d } else { dist1[f] = d }
+            }
+            let m01 = std.f64.min(perf_lm_get(a, f, base, 5), perf_lm_get(a, f, base + 1, 5))
+            let m23 = std.f64.min(perf_lm_get(a, f, base + 2, 5), perf_lm_get(a, f, base + 3, 5))
+            complete[f] = std.f64.min(m01, m23) > 0.18
+            ends[f] = m23 > 0.18
+        }
+        let separation = vec_zeros(n)
+        for f in 0..n {
+            separation[f] = if complete[f] { (dist0[f] + dist1[f]) * 0.5 } else { dist1[f] }
+        }
+        let collapse: Vec<u64> = []
+        if n >= 3 { for f in 1..(n - 1) {
+            let nb_base = std.f64.min(separation[f - 1], separation[f + 1])
+            let nb = if complete[f] { nb_base } else { std.f64.min(dist1[f - 1], dist1[f + 1]) }
+            if nb > 0.67 && separation[f] < 0.35 * nb && ends[f]
+                && complete[f - 1] && complete[f + 1] { collapse.push(f) }
+        } }
+        for k in 0..collapse.len() {
+            let f = collapse[k]
+            for j in base..end { for c in 0..6 { perf_lm_set(mut a, f, j, c, 0.0) } }
+            if gi == 0 { merged_legs.push(f) } else { merged_arms.push(f) }
+        }
+        if manual { continue }
+        let seen = perf_rapid_bools_false(n)
+        let pair_full = vec_zeros(n * 8)
+        for f in 0..n {
+            let m01 = std.f64.min(perf_lm_get(a, f, base, 5), perf_lm_get(a, f, base + 1, 5))
+            let m23 = std.f64.min(perf_lm_get(a, f, base + 2, 5), perf_lm_get(a, f, base + 3, 5))
+            let hips = std.f64.min(perf_lm_get(a, f, 23, 5), perf_lm_get(a, f, 24, 5))
+            seen[f] = std.f64.min(m01, m23) > 0.18 && hips > 0.35
+            for p in 0..2u64 { for s in 0..2u64 {
+                let j = base + p * 2 + s
+                for c in 0..2u64 {
+                    pair_full[f * 8 + p * 4 + s * 2 + c] = perf_lm_get(a, f, j, c) / scale
+                }
+            } }
+        }
+        let frames: Vec<u64> = []
+        for f in 0..n { if seen[f] { frames.push(f) } }
+        let gap = std.f64.max(2.0, 0.16 * fps)
+        let seg_start: u64 = 0
+        let step_k: u64 = 0
+        let group = if gi == 0 { "legs" } else { "arms" }
+        while step_k <= frames.len() {
+            let is_cut = if step_k == frames.len() {
+                true
+            } else if step_k > seg_start {
+                (frames[step_k] - frames[step_k - 1]).to_f64() > gap
+            } else { false }
+            if is_cut {
+                let m = step_k - seg_start
+                if m >= 3 {
+                    perf_rapid_collect_swaps(
+                        frames.view_of(), seg_start, m, pair_full.view_of(),
+                        separation.view_of(), fps, group, mut swaps,
+                    )
+                }
+                seg_start = step_k
+            }
+            step_k += 1
+        }
+    }
+    let report = PerfRapidCleanReport { swaps, rejected_frames: bad_frames,
+        merged_chains: PerfRapidMerged { legs: merged_legs, arms: merged_arms } }
+    if report.swaps.len() > 0 {
+        let corrected = perf_id_apply_edits(a, report.swaps.view_of())?
+        return (corrected, report)
+    }
+    (a, report)
+}
+
+/// Appends contiguous frame-index swap edits for one visible segment of `frames`.
+priv fn perf_rapid_collect_swaps(
+    frames: [u64],
+    seg_start: u64,
+    m: u64,
+    pair_full: [f64],
+    separation: [f64],
+    fps: f64,
+    group: str,
+    mut swaps: Vec<PerfIdEdit>,
+) {
+    let part_points = vec_zeros(m * 8)
+    let part_frames = perf_rapid_u64_zeros(m)
+    for q in 0..m {
+        let f = frames[seg_start + q]
+        part_frames[q] = f
+        for c in 0..8u64 { part_points[q * 8 + c] = pair_full[f * 8 + c] }
+    }
+    let order = perf_rapid_path(part_points.view_of(), part_frames.view_of(), fps)
+    for run in perf_runs(order.view_of()) {
+        let first_f = frames[seg_start + run.start]
+        let last_f = frames[seg_start + run.stop - 1]
+        if (last_f - first_f + 1).to_f64() > 0.32 * fps { continue }
+        let sep_max: f64 = 0.0
+        for q in run.start..run.stop {
+            let sv = separation[frames[seg_start + q]]
+            if sv > sep_max { sep_max = sv }
+        }
+        if sep_max < 0.38 { continue }
+        let block_start: u64 = run.start
+        for q in run.start..run.stop {
+            let broken = q + 1 == run.stop || frames[seg_start + q + 1] - frames[seg_start + q] > 1
+            if !broken { continue }
+            let start_i = frames[seg_start + block_start].to_i64()
+            let stop_i = (frames[seg_start + q] + 1).to_i64()
+            swaps.push(PerfIdEdit { group: group.clone(), start: start_i, stop: stop_i })
+            block_start = q + 1
+        }
+    }
+}
+
+/// Endpoint-velocity corrections to a linear fill on interior gaps (matches `bridge`).
+/// Visibility stays untouched; `trust` is a separate decaying prior per frame.
+priv fn perf_rapid_bridge(values: Mat, valid: [bool], fps: f64, torso_px: f64) -> (Mat, Vec<f64>) {
+    let n = values.rows
+    let cols = values.cols
+    let out = mat_clone(values)
+    let trust = vec_zeros(n)
+    if n == 0 || valid.len() != n { return (out, trust) }
+    let w_raw = std.f64.round_ties_even(0.07 * fps).to_u64()
+    let width = if w_raw > 1 { w_raw } else { 1u64 }
+    let invalid = perf_rapid_bools_false(n)
+    for f in 0..n { invalid[f] = !valid[f] }
+    for run in perf_runs(invalid.view_of()) {
+        let lo = run.start
+        let hi = run.stop
+        if lo <= width || hi + width >= n || (hi - lo).to_f64() > 0.85 * fps { continue }
+        let ok_before: bool = true
+        let k: u64 = 0
+        while k <= width {
+            if !valid[lo - 1 - k] { ok_before = false }
+            k += 1
+        }
+        let ok_after: bool = true
+        for j in 0..=width { if !valid[hi + j] { ok_after = false } }
+        if !ok_before || !ok_after { continue }
+        let span_f = (hi - lo + 1).to_f64()
+        let width_f = width.to_f64()
+        let rows = hi - lo
+        let delta = vec_zeros(rows * cols)
+        for k in 0..rows {
+            let t = (k + 1).to_f64() / span_f
+            for c in 0..cols {
+                let start = values.data[(lo - 1) * cols + c]
+                let end = values.data[hi * cols + c]
+                let incoming = (start - values.data[(lo - 1 - width) * cols + c]) * span_f / width_f
+                let outgoing = (values.data[(hi + width) * cols + c] - end) * span_f / width_f
+                let chord = end - start
+                delta[k * cols + c] = t * (1.0 - t)
+                    * ((1.0 - t) * (incoming - chord) - t * (outgoing - chord))
+            }
+        }
+        for grp in 0..2u64 {
+            let c0 = if grp == 0 { 0u64 } else { 2u64 }
+            let raw_c1 = if grp == 0 { 2u64 } else { 5u64 }
+            let c1 = if raw_c1 < cols { raw_c1 } else { cols }
+            if c0 >= c1 { continue }
+            let limit = if grp == 0 { torso_px } else { 0.5 }
+            let peak: f64 = 0.0
+            for k in 0..rows {
+                let ss: f64 = 0.0
+                for c in c0..c1 { ss += delta[k * cols + c] * delta[k * cols + c] }
+                let norm = std.f64.sqrt(ss)
+                if norm > peak { peak = norm }
+            }
+            if peak > limit && peak > 0.0 {
+                let gscale = limit / peak
+                for k in 0..rows { for c in c0..c1 { delta[k * cols + c] *= gscale } }
+            }
+        }
+        for k in 0..rows { for c in 0..cols { out.data[(lo + k) * cols + c] += delta[k * cols + c] } }
+        let tv = 0.65 * (1.0 - (hi - lo).to_f64() / (1.6 * fps))
+        for f in lo..hi { trust[f] = tv }
+    }
+    (out, trust)
+}
+
+/// Retain rapid coherent motion instead of low-passing every joint equally (matches `settle`).
+priv fn perf_rapid_settle(
+    u: [PerfVec3], n_frames: u64, n_dirs: u64, root: [PerfVec3], fps: f64,
+) -> (Vec<PerfVec3>, Vec<PerfVec3>) fails { LinalgError } {
+    if u.len() != n_frames * n_dirs || root.len() != n_frames {
+        fail LinalgError { kind: LinalgErrorKind.Shape }
+    }
+    if n_frames == 0 { return (Vec.with_capacity(0), Vec.with_capacity(0)) }
+    let n_trunk = if n_dirs < 4 { n_dirs } else { 4u64 }
+    let n_limb = n_dirs - n_trunk
+    let all_m = mat_zeros(n_frames, n_dirs * 3)
+    let trunk_m = mat_zeros(n_frames, n_trunk * 3)
+    let limb_m = mat_zeros(n_frames, n_limb * 3)
+    let root_m = mat_zeros(n_frames, 3)
+    for f in 0..n_frames {
+        for d in 0..n_dirs {
+            let v = u[f * n_dirs + d]
+            let b = (f * n_dirs + d) * 3
+            all_m.data[b] = v.x
+            all_m.data[b + 1] = v.y
+            all_m.data[b + 2] = v.z
+            if d < n_trunk {
+                let tb = (f * n_trunk + d) * 3
+                trunk_m.data[tb] = v.x
+                trunk_m.data[tb + 1] = v.y
+                trunk_m.data[tb + 2] = v.z
+            } else {
+                let lb = (f * n_limb + d - n_trunk) * 3
+                limb_m.data[lb] = v.x
+                limb_m.data[lb + 1] = v.y
+                limb_m.data[lb + 2] = v.z
+            }
+        }
+        root_m.data[f * 3] = root[f].x
+        root_m.data[f * 3 + 1] = root[f].y
+        root_m.data[f * 3 + 2] = root[f].z
+    }
+    let width = n_dirs * 3
+    let smoothed = perf_gaussian_cols(all_m, 0.04 * fps, PerfPadMode.Reflect)
+    let grad = mat_zeros(n_frames, width)
+    for c in 0..width {
+        let col = vec_zeros(n_frames)
+        for f in 0..n_frames { col[f] = smoothed.data[f * width + c] }
+        let g = perf_gradient_1d(col.view_of(), 1.0)
+        for f in 0..n_frames { grad.data[f * width + c] = g[f] * fps }
+    }
+    let clipped = mat_zeros(n_frames, n_dirs)
+    for f in 0..n_frames { for d in 0..n_dirs {
+        let b = (f * n_dirs + d) * 3
+        let sp = std.f64.hypot(grad.data[b], std.f64.hypot(grad.data[b + 1], grad.data[b + 2]))
+        clipped.data[f * n_dirs + d] = std.f64.clamp((sp - 1.5) / 3.0, 0.0, 1.0)
+    } }
+    let motion = perf_gaussian_cols(clipped, 0.06 * fps, PerfPadMode.Reflect)
+    let slow_trunk = perf_temporal_smooth(trunk_m, fps, 0.135)?
+    let slow_limb = if n_limb > 0 { perf_temporal_smooth(limb_m, fps, 0.090)? } else { limb_m }
+    let fast = perf_temporal_smooth(all_m, fps, 0.045)?
+    let out_u: Vec<PerfVec3> = Vec.with_capacity(n_frames * n_dirs)
+    for f in 0..n_frames { for d in 0..n_dirs {
+        let sb = if d < n_trunk { (f * n_trunk + d) * 3 } else { (f * n_limb + d - n_trunk) * 3 }
+        let s = if d < n_trunk {
+            pv3(slow_trunk.data[sb], slow_trunk.data[sb + 1], slow_trunk.data[sb + 2])
+        } else { pv3(slow_limb.data[sb], slow_limb.data[sb + 1], slow_limb.data[sb + 2]) }
+        let fb = (f * n_dirs + d) * 3
+        let q = pv3(fast.data[fb], fast.data[fb + 1], fast.data[fb + 2])
+        let m = motion.data[f * n_dirs + d]
+        out_u.push(pv3_unit(pv3_add(s, pv3_scale(pv3_sub(q, s), m))))
+    } }
+    let root_sm = perf_temporal_smooth(root_m, fps, 0.065)?
+    let out_r: Vec<PerfVec3> = Vec.with_capacity(n_frames)
+    for f in 0..n_frames {
+        out_r.push(pv3(root_sm.data[f * 3], root_sm.data[f * 3 + 1], root_sm.data[f * 3 + 2]))
+    }
+    (out_u, out_r)
+}

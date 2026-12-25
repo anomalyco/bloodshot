@@ -1,0 +1,152 @@
+# Give the surface a scale
+
+A nick on the outline needs geometry. A dent bends a reflected stripe. A pore below a pixel changes its width. Check a neutral model, then color, then relief under the same moving light. If the highlight stays painted in place, inspect the color map.
+
+## Start with a recipe
+
+The 20 OpenPBR recipes live in `pkg/materials/` after [setup](../../../docs/setup.md). `materials.all_slugs()` lists names, `materials.catalog()` returns specs and `materials.find` returns an option. Choose the physical family first:
+
+| Surface | Recipe slugs |
+|---|---|
+| Metal and coating | `brass_brushed`, `steel_brushed`, `cast_iron_painted`, `enamel_rolled_crimson`, `clearcoat_piano_black` |
+| Fabric and hide | `linen_natural`, `tweed_herringbone`, `wool_kilim`, `velvet_crimson`, `leather_oxblood` |
+| Timber and plaster | `oak_quartersawn`, `walnut_dark`, `timber_weathered`, `plaster_lime`, `terrazzo_waxed` |
+| Mineral and other | `stoneware_urn`, `marble_carrara`, `glass_clear`, `snow_powder`, `rubber_matte` |
+
+Pass **metres per scene unit** to the [adapter](../../../src/shading/materials/adapter.blood): `0.1` for Celadon. `to_material3d` converts the scalar finish. Bake detail in the constructor:
+
+```blood
+priv fn finish(mut g: bloodshot.Geometry3D, spec: materials.MatSpec)
+    -> bloodshot.Material3D fails { bloodshot.Error } {
+    let (surface, _) = bloodshot.materials.bake_material(mut g, spec, 256, 256, 0.1, 7u32)?
+    surface
+}
+```
+
+The second result is a `PbrSwatch3D`. Keep it for `project_m` on a planar mesh before insertion. Flat recipes skip the map bake. For repeated launches [bake_material_cached](../../../src/host/io/cache_adapter.blood) takes a cache directory after the bank. An empty directory string selects `target/material-cache`. This [disk cache](../../../src/host/io/material_cache.blood) stores **PbrSwatch3D tiles only**.
+
+## Choose the response
+
+- **Ceramic:** start with [Celadon's](../examples/celadon.blood) `roughness: 0.4`, `clearcoat: 0.36`, `coat_roughness: 0.215`. A fired lip carries a narrower stripe than a raw foot. Test one lobe at a time.
+- **Brushed metal:** shape the reflected room, bevel the edge, then align signed `anisotropy` to the tangent (+) or bitangent (−). Break polished bands where hands touch.
+- **Fabric:** [Grain3D](../../../src/shading/materials/material3d.blood) has `Knit`, `WeavePlain`, `WeaveTwill`, **`WeaveSatin`** and `WeaveKilim`. These follow UVs. `texture_scale` counts loops or threads per UV unit. `texture_strength` defaults to **zero**. Try `grain: .WeaveSatin`, `texture_scale: 96.0`, `texture_strength: 0.6`. Check grazing light and seams as the cloth turns. Other grains: `Standard`, `Paper`, `Enamel`, `Pigment`, `Bark`, `Tarnish`, `Agate`.
+- **Skin and wax:** isolate the lit ear or a thin rim. For opaque diffusion compare `subsurface_radius` in world units with the local response. With positive `subsurface`, the explicit radii are scaled by it. `subsurface_random_walk` opts into random walks on MetalRT. On a thin leaf use `diffuse_transmission`.
+- **Glass:** use `ior > 1` for a closed solid. Keep `ior > 1` and set `thin_thickness` above zero for a thin wall. For a static closed shell aligned along local Z, [optical_shell](../../../src/scene/scene3d.blood) traces both faces. `base_ior` controls the dielectric substrate. Check a bright line through the thickest and thinnest sections.
+- **Minimum roughness (MetalRT):** [GGX lobes](../../../src/mac/shaders/pathtrace_surface_lobes.metal.inc) clamp `alpha` to
+  `>= 0.005`, giving an effective isotropic floor of `sqrt(0.005) ≈ 0.0707` on `roughness` and `coat_roughness` (except
+  `roughness: 0` with `metallic: 0`, `clearcoat: 0`, `base_ior: 1`, which disables specular for pure Lambert).
+- **Emission (MetalRT):** an opaque surface (`ior <= 1`) with `emission > 0` and no `emissive_map` acts as a pure emitter and
+  stops the path without shading `albedo` (since `Material3D.albedo` defaults to `0.5`). Bind an `emissive_map` (even a `1×1`
+  white texel) to combine emission with BSDF shading; set `albedo: 0, base_ior: 1` for a mapped pure emitter.
+
+**Tint by distance.** On `Material3D`, absorption is `sigma_a` and scattering is `sigma_s`, both RGB per scene unit. [Extinction](../../../src/mac/shaders/pathtrace_msl_transport.metal.inc) is their sum. For pure absorption, a path of length d transmits `T = exp(−sigma_a × d)` per channel. To pass half the green through two units, set the green component to `−ln(0.5)/2 ≈ 0.347`. Account separately for reflections at the interfaces.
+
+**Heterogeneous 3D media (MetalRT).** Allocate a [`Vol3D`](../../../src/shading/materials/tex3d.blood) with `Vol3D.new(nx, ny, nz)?` (`u32`, `1..=512` per axis, `((z * ny + y) * nx + x) * 4` order) and populate it with `vol.fill(r, g, b, a)` or `vol.set(x, y, z, r, g, b, a)` (`u32` coords, `f32` channels). Upload with `g.volume(v, VolFormat3D.{Rgba8Unorm,Rgba16Float})?` (returns `VolId`, `fails { Error }`; 256 MiB cap, up to 64 active volumes per bank) and bind it on a **dielectric/transmissive** host `Material3D` (`ior > 1`, `transmission > 0`) via `Material3D.medium` (a direct `Medium3D` struct, not `Option`, with `volume: VolId`). Object-space `p` maps to `uvw = (p − center) / (2 × half_extent) + 0.5` (trilinear, clamped; `center`, `half_extent: V3`). Voxel **A** in `[0,1]` masks the other channels (store `1.0` when unmasked): **R** gives `sigma_s = R × A × sigma_s_scale` (`f32`), **G** gives `sigma_a = sigma_a_base + G × A × sigma_a_scale` (both `V3`), and **B** gives `emit = B × A × emit_scale × emit_color` (`emit_scale: f32`, `emit_color: V3`). Set `majorant: f32 >= max(sigma_s + max_c(sigma_a))` for unbiased Woodcock delta tracking; tune `phase_g: f32` (`[-0.99, 0.99]`), `max_steps: u32` (`1..=4096`), `max_scatters: u32` (`0..=256`) and `skin_frost: f32` (`[0, 1]`).
+
+**Ripple a window.** [Scene3D.pane](../../../src/scene/scene3d.blood) takes a panel mesh and `Pane3D` with `center`, full edge vectors `u`, `v` and `thickness`. `Pane3D.slope_rms_deg` is RMS tilt per axis in **degrees**, 0–5, default 0. It spreads the reflection while the view through the pane stays sharp. Compare 0° and 1°. For smooth glass, try `Trace3D.split_glass: true`: the [front split](../../../src/mac/shaders/pathtrace_light.metal.inc) requires slope ≤0.002 radians (about 0.115°).
+
+### Cover glass and watch crystals
+
+For a static closed clear cap (watch crystal, dial cover, dome), prefer [`Scene3D.optical_shell(mesh, pose, mat, thickness)`](../../../src/scene/scene3d.blood) over a solid `ior > 1` `Scene3D.instance`. Eye and bounce rays trace both faces, while panel lights trace through the interfaces to illuminate objects underneath (falling back to mean `thickness`). It requires `ior > 1`, `thickness > 0` and `transmission == 1.0`, and stores only scalar scattering. Pair it with `Trace3D.split_glass: true` to deterministically split the front specular and transmitted branches instead of stochastic Fresnel roulette, removing speckle on clear glass.
+
+- **Local `+Z` axis in a `+Y`-up engine:** `optical_shell` expects the shell's axis along local `+Z`, whereas `Scene3D` and `Mesh3D.lathe` are `+Y`-up. Rotate a lathed mesh before upload with `mesh_transform(mut m, Transform3D {}.pitch(std.f32.PI * 0.5))` (maps `+Y` to `+Z`) and counter-rotate the instance pose with `.pitch(-std.f32.PI * 0.5)`.
+- **`dispersion` tradeoff:** `Material3D.dispersion` (Cauchy B in µm², `0..0.1`) above zero switches refractive paths to 3-band spectral sampling (one band per sample on stills; a 3-lane packet under `Temporal3D`), disables the static studio MIS fast path, disables the non-dispersive caustic-path rejection and clear-shadow optimization, and disables adaptive early-stop on `split_glass`. Keep `dispersion: 0.0` on thin clear cover glass at low or medium spp; reserve `dispersion > 0` for thick prisms or crystals with a higher sample budget.
+
+### Wet stone and puddles
+
+`Material3D.wetness` and `wetness_map` add a standing-water film directly on a surface in [MetalRT](../../../src/mac/shaders/pathtrace_procedural.metal.inc) without a second mesh. With `wetness_map` bound, coverage is `wetness × wetness_map.r` (linear R in mesh UVs). Without a map, it fills low areas of a continuous world-space noise field on upward-facing surfaces (`n.y > 0.85`, smoothstepped over `0.85..0.98`).
+
+- **Substrate and optics:** the film darkens base color (`base *= 1 − 0.60 × film`, including a damp seam halo) and pulls substrate roughness toward `0.39` while keeping the substrate's normal and pores. Paths split between an **exact delta Fresnel reflection at IOR 1.333** (bypassing the `≈ 0.0707` GGX roughness floor) and a transmitted `1 − water` branch onto the wet bed, so direct light hits the substrate unoccluded.
+- **Ripples and `coat_normal_map`:** when `coat_normal_map` is bound (with `wetness > 0`), the water-film Fresnel and mirror reflection **honor `coat_normal_map`** across MetalRT, Linux CPU and Linux WGSL — preserving `coat_normal_strength`, `flip_normal_y` and reflection-normal clamping, and skipping the built-in procedural ripple taps (so custom patterns such as concentric rings need no extra mesh). When `coat_normal_map` is unbound, behavior is unchanged: MetalRT starts from the **interpolated vertex normal** (not `normal_map`) plus the built-in world-space procedural ripple and swell tilt (`0.006` ripple, `0.011` swell) whose spatial frequency scales with `texture_scale` (Linux CPU and WGSL use the geometric normal).
+
+## Paint a tile in Blood
+
+Keep color, relief and polish registered. Blend before differentiating height so the edge of an inlay catches light. This little fluted tile repeats four times across a width of 0.2 scene units.
+
+```blood
+priv fn flutes(mut g: bloodshot.Geometry3D) -> bloodshot.Swatch3D fails { bloodshot.Error } {
+    let low = bloodshot.Finish3D { color: bloodshot.v3(0.12, 0.06, 0.02), height: 0.0, roughness: 0.6 }
+    let high = bloodshot.Finish3D { color: bloodshot.v3(0.4, 0.2, 0.06), height: 0.002, roughness: 0.3 }
+    let tile = Vec.with_capacity<bloodshot.Finish3D>(4096)
+    for i in 0..4096 {
+        let u = ((i % 64).to_f32() + 0.5) / 64.0
+        let mask = 0.5 + 0.5 * std.f32.cos(4.0 * std.f32.TAU * u)
+        tile.push(low.blend(high, mask))
+    }
+    g.bake_swatch16(tile.view_of(), 64u32, 64u32, 0.2, 0.2)?
+}
+```
+
+[Swatch3D](../../../src/shading/materials/swatch3d.blood) takes top-down linear color and object-unit heights. `project` aligns tiles to one origin and two axes; on a table use +X and −Z. `apply` binds maps onto a finish. Start with white albedo and roughness 1 to see the unscaled maps. `bake_swatch` gives 8-bit normals, `bake_swatch16` preserves gentle gradients. For separate metal, AO and coat inputs, [bake_pbr16](../../../src/shading/materials/pbr_swatch3d.blood) takes `PbrSample3D` and physical **metres**.
+
+**2D procedural texture painting (Tex2D).** For arbitrary texel maps, work in planar linear `f32` (top-left, row-major) and upload straight to `Geometry3D` with no intermediate PNG. (For per-vertex tinting, see [`Paint3D`](geometry.md#cut-a-hole-and-paint-the-result).)
+
+| Layer | Primitives |
+|---|---|
+| Buffers & math ([tex2d](../../../src/shading/texture/tex2d.blood)) | `Field2D`, `Color2D`, `Slope2D`, `Wrap2D`, `Filter2D`, arithmetic/blend/clamp, `sample`, `remap_uv`, `pack_rgba8` |
+| Filters ([tex2d_filter](../../../src/shading/texture/tex2d_filter.blood)) | `blur_gaussian` (exact separable to `sigma <= 8`, area-pyramid above), `blur_bilateral` (radius ≤16 px), `convolve_2d` + `line_kernel`, `unsharp_ratio`, `resize`, `inpaint_pyramid`, `to_slope`, `to_normal` |
+| Generators ([tex2d_gen](../../../src/shading/texture/tex2d_gen.blood)) | `fbm_tile`, `worley_tile`, `curl_warp`, `glitter_voronoi`, `weave_satin`/`weave_plain`/`weave_twill` (`WeaveSpec`), `draw_hem`, `draw_stitch`, `draw_disc`, `draw_ellipse`, `draw_rect`, `vignette` |
+| Zero-PNG upload | `Field2D.upload_linear`/`upload_srgb`, `upload_rgba_masks`, `Color2D.upload_srgb`/`upload_linear`/`upload_normal16`/`upload_hdr16`/`upload_env_hdr` (plus [`to_rgbe_bytes`](../../../src/shading/texture/tex2d_color.blood)), `Slope2D.upload_slope16`/`upload_normal16` |
+
+Key signatures: `Field2D.zeros(w, h)` and `Field2D.fill(w, h, val)` (`u32` dims, `f32` value), `fbm_tile(w, h, freq, octaves, seed) -> Field2D` (all `u32`), `field.upload_linear(mut g)?` / `upload_srgb(mut g)?` (returns `Map3D`, `fails { Error }`), and `upload_rgba_masks(mut g, r, gr, b, a)?`.
+
+## Make a field without an image file
+
+`bloodshot.Noise { seed: 17u32 }` is random-access. Sample in rest space to keep a vein attached during motion. Scale coordinates by the reciprocal of the desired feature size.
+
+| Need | Field |
+|---|---|
+| Signed texture and analytic gradient | [perlin3](../../../src/core/noise/perlin.blood) returns `value` and `gradient` in lattice units. |
+| Several scales | [fractal3](../../../src/core/noise/fractal.blood) takes `NoiseFractal`. Stop adding octaves when the projected wavelength falls below two pixels. |
+| Bent grain or flow | Sample at `warp3(...).point`, then use `NoiseWarp.pullback` for the gradient in the original domain. `curl3` gives a vector field. |
+| Cells and fracture lines | [worley3](../../../src/core/noise/cellular.blood) gives the nearest two distances. `f2_minus_f1.value` approaches zero at their boundary. |
+| Seamless 2D tiles (`pkg/noise`) | `noise.periodic_value2(x, y, px, py, seed)`, `noise.periodic_perlin2(x, y, px, py, seed)`, `noise.periodic_fbm2(x, y, px, py, octaves, gain, seed)` and `noise.periodic_worley2(x, y, px, py, jitter, seed)` (returns `WorleyHit`). Integer periods `px, py` are `i32` (`seed: u32`); useful for seamless `bake_pbr16` and cylindrical `Tex2D` maps. |
+
+## Images and HDR textures
+
+Upload bytes directly to the [Geometry3D bank](../../../src/geometry/mesh/mesh3d.blood) in the constructor. `image`, `scalar_image16`, `hdr_image16`, `slope_image16` and `normal_image16` all take width, height and a byte slice. No intermediate PNG is needed. Rows start at the top; mesh UVs start at bottom left. `Map3D` repeats by default. Clamp at a decal edge. Carry all channels through the same UV transform.
+
+| Input | Upload | Interpretation |
+|---|---|---|
+| PNG/JPEG bytes or straight RGBA8 | [encoded_image](../../../src/geometry/io/mesh3d_io.blood) or `image` | RGB8 albedo and emission decode sRGB and multiply their linear factors. Enter a swatch with `V3.srgb(r, g, b)`. Set a nonzero `emission` for an emitter. |
+| 16-bit scalar mask or height | [`scalar_image16`](../../../src/geometry/io/mesh3d_io.blood) | Linear `R16Unorm`, little-endian `u16`, 2 bytes/texel, sampled as `(R, R, R, 1)` with 16× anisotropic mips (up to 67,108,864 texels). Cannot supply sRGB color. |
+| Highlights above 1 | `hdr_image16` | Linear finite nonnegative little-endian RGBA binary16, 8 bytes/texel (also emitted by `Color2D.upload_hdr16`). Surface HDR textures only; **incompatible** with `Environment3D.image`, which requires Radiance RGBE via [`Geometry3D.hdr`](lighting.md#light-from-a-sky) or [`Color2D.upload_env_hdr`](../../../src/shading/texture/tex2d_color.blood). |
+| Procedural HDR sky | `Color2D.upload_env_hdr` / `to_rgbe_bytes` | Encodes linear RGB `Color2D` as uncompressed 32-bit Radiance RGBE (`.hdr`, top-left origin, alpha ignored; negatives/`NaN` clamp to `0`, values above the RGBE ceiling/`+Inf` saturate at exponent `255`). `upload_env_hdr(mut g)` returns `Map3D` (`fails { Error }`) via `Geometry3D.hdr` for `Environment3D.image`. |
+| Tangent slopes | `slope_image16` | Little-endian RG16 UNorm, 4 bytes/texel. Normal direction `(2R−1, 2G−1, 1)`. |
+| Tangent normals | `normal_image16` | Little-endian RGBA16 UNorm, 8 bytes/texel. `flip_normal_y` adapts downward Y. |
+
+For example, this repeating strip has two texels: a hot amber `(12, 2, 0.25, 1)` and opaque black. The material's white emission leaves the input radiance intact. Use it on a narrow panel; turn the camera far enough to see whether the strip survives minification.
+
+```blood
+priv fn filament(mut g: bloodshot.Geometry3D) -> bloodshot.Material3D fails { bloodshot.Error } {
+    let strip = g.hdr_image16(2u32, 1u32, [
+        0u8, 0x4Au8, 0u8, 0x40u8, 0u8, 0x34u8, 0u8, 0x3Cu8
+        0u8, 0u8,    0u8, 0u8,    0u8, 0u8,    0u8, 0x3Cu8
+    ])?
+    bloodshot.Material3D {
+        albedo: bloodshot.v3(0.0, 0.0, 0.0), base_ior: 1.0
+        emission: bloodshot.v3(1.0, 1.0, 1.0), emissive_map: strip
+    }
+}
+```
+
+**Check the budget.** The bank holds up to 2,048 images. Raw uploads must satisfy both [limits](../../../src/geometry/mesh/mesh3d.blood): `MAP_MAX_DIM` is **16,384** per side and the pixel budget is **256 MiB** per image: 67,108,864 four-byte texels or 33,554,432 eight-byte texels. Count the visible fraction of a wrap. Only half of a full cylinder's texture can face you at once. Match texel density at the closest approach.
+
+## Pack the maps
+
+The [12 map slots](../../../src/shading/materials/material3d.blood) have distinct meanings. Use `albedo_map` and `emissive_map` for color. `normal_map` perturbs the base; `coat_normal_map` can give the coat a separate reflection. Vary `normal_strength` and `coat_normal_strength` independently. `height_scale` is in scene units and defaults to zero.
+
+| Linear data | [MetalRT reads](../../../src/mac/shaders/pathtrace_surface_facet.metal.inc) |
+|---|---|
+| `roughness_map` | R multiplies roughness. *(Deprecated: G/B are still read as legacy dermis/thin-region tissue coverage when `masks.subsurface` is unbound; bind `masks.subsurface` instead, or pack `(r, 1, 0)` to keep default tissue values.)* |
+| `metallic_roughness_map` | glTF packing: **G multiplies roughness, B multiplies metalness**. Bind occlusion separately with `ao_map` (R). |
+| `metallic_map`, `coat_roughness_map` | R multiplies metalness or coat roughness. Mask `clearcoat` coverage itself via `masks.clearcoat` below. |
+| `height_map`, `wetness_map`, `alpha_map` | R carries height, wetness (multiplied by `wetness`; see [Wet stone and puddles](#wet-stone-and-puddles)) or opacity respectively. |
+
+**Per-parameter masks (`MatExt`).** Bind [`MaterialMasks3D`](../../../src/shading/materials/material_masks.blood) on `Material3D.masks` (a direct struct, not `Option`) for **23** extra `Mask3D` slots (zero-cost side table when empty): `clearcoat`, `coat_ior`, `coat_normal_strength`, `coat_color`, `specular_weight`, `specular_tint`, `base_ior`, `normal_strength`, `diffuse_roughness`, `fuzz_weight`, `fuzz_roughness`, `fuzz_color`, `anisotropy`, `film_thickness_nm`, `subsurface`, `diffuse_transmission`, `transmission`, `transmission_roughness`, `ior`, `wear`, `weathering`, `ao_strength` and `height_scale`. Pick a channel with `Map3D.{r,g,b,a}` (pack four scalar masks into one RGBA map) or `Map3D.rgb()` (sRGB, for `coat_color`, `specular_tint`, `fuzz_color`). Chain `.invert()`, `.replace()` (default multiplies the scalar/color), `.srgb()` or `.triplanar()` (object-space, tiled by `uv_scale`). `MaterialMasks3D` is the single recommended path for per-parameter masking: bind `masks.subsurface` for subsurface coverage (it overrides the deprecated `roughness_map.g/.b` tissue channels and zeroes thin-region B).
+
+Multipliers **stack**. To see the packed finish alone, set `roughness: 1.0`, `metallic: 1.0` and leave the two standalone multipliers unbound. At the default `metallic: 0.0`, the metalness channel has no effect.
+
+On MetalRT `alpha_map` uses linear R as a hit probability at zero cutoff. A positive `alpha_cutoff` makes a hard edge. Set `Material3D.matte_group: u8` (`0u8` none, `1u8` R, `2u8` G, `3u8` B) to write antialiased RGB coverage into [`BLOODSHOT_AOV=matte`](rendering.md#inspect-the-light-passes). Inspect silhouettes against both black and white.
+
+> **Deprecated compatibility paths:** Avoid packing dermis/thin-region tissue weights into `roughness_map.g/.b` (use `MaterialMasks3D` / `masks.subsurface` instead) and avoid `Material3D.holdout` (retained only for legacy scenes to stop the camera at the object while keeping foreground media and the linear backdrop; prefer `Material3D.matte_group` with `BLOODSHOT_AOV=matte` for compositing mattes).

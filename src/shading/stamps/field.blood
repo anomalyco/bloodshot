@@ -1,0 +1,146 @@
+/// Immutable inputs for a Metal stamp. Bake the model once. A material,
+/// camera, time or entry point edit only changes the view over the model.
+///
+/// `field_seed` writes the base (0). Optional `field_cover` reads that
+/// pyramid and writes a separate full-resolution surface (7), e.g. the
+/// hulls of objects above a landscape. `field_derive` reads both and
+/// writes (2). An optional `field_gather` after derive writes (6) at a
+/// quarter of each axis (floor, minimum 1). Each static texture is
+/// RGBA16F with a complete mip chain before the next pass. Every kernel
+/// receives the model data as device const float* at buffer(3).
+/// The view and its scatter can also read view_input as device const
+/// float* at buffer(7). The bake and its index never see presentation data.
+namespace bloodshot.gpu
+
+/// Optional fixed-step history. field_step reads float4 state at texture(4)
+/// and writes the next state at (5); tick zero initializes it without reading.
+/// The uint4 at buffer(4) gives tick, steps per sample, sample count, and
+/// output slice (0xffffffff on an intermediate tick). At a sample the kernel
+/// also records its observables on the RGBA16F array at texture(3).
+/// A field_step that binds texture(8) also gets a same-size R16F array for
+/// a tracer. Write every texel on each observation including slice zero;
+/// read only earlier slices. Views see both arrays as immutable history
+/// and never see the scratch state or a previous draw.
+///
+/// An optional second recurrence, field_detail, has its own clock, grid
+/// and pair of work planes. It can read the entire primary history at
+/// (3) and its tracer at (8). It writes two half channels at texture(9).
+/// The same tick and output-slice conventions apply on both clocks.
+@derive(Copy)
+pub struct FieldHistory {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub steps: u32
+}
+
+/// At the end of a bake the optional field_index kernel sees all
+/// completed planes and one 1D thread per input float. It writes a
+/// private table at buffer(6), two 32-bit words per input float. The
+/// model defines the layout and must initialize every word a view or
+/// scatter reads. All views of the same bake share this read-only index.
+///
+/// A view reading buffer(5) requests a per-exposure scatter. The optional
+/// field_scatter kernel runs once per cell of the detail grid (else the
+/// primary grid, else the static map), with the view uniforms, model data
+/// and recorded textures. At buffer(5) it gets one zeroed atomic_uint per
+/// static map texel, row-major. Accumulate bounded integer contributions
+/// for order-independent deposits. The view reads the finished plane as
+/// device const uint*. Nothing survives into another shutter sample.
+pub struct FieldSpec {
+    pub width: u32
+    pub height: u32
+    /// Exact bytes seen by the model AND the view. Together with bake,
+    /// width, height and both clocks these identify the recorded planes.
+    pub input: Vec<f32>
+    /// Optional static presentation data. Changes select another view
+    /// handle over the same planes. Per-exposure values belong in stamp().
+    pub view_input: Vec<f32> = []
+    pub bake: str
+    pub view: str
+    pub entry: str
+    pub history: Option<FieldHistory> = .None
+    pub detail: Option<FieldHistory> = .None
+}
+
+pub fn FieldSpec.layout(s: FieldSpec) -> [u32; 8] {
+    let layout: [u32; 8] = [0u32; 8]
+    if s.history is .Some(h) {
+        layout[0]=h.width
+        layout[1]=h.height
+        layout[2]=h.samples
+        layout[3]=h.steps
+    }
+    if s.detail is .Some(h) {
+        layout[4]=h.width
+        layout[5]=h.height
+        layout[6]=h.samples
+        layout[7]=h.steps
+    }
+    layout
+}
+
+pub struct FieldTable {
+    pub programs: Vec<FieldSpec> = []
+}
+
+/// Index into this scene's immutable bank, independent of Metal handles.
+@derive(Copy)
+pub struct FieldId { priv index: u32 }
+
+priv fn FieldId.at(index: u64) -> FieldId { FieldId { index: index.to_u32() } }
+
+priv fn check_history(h: FieldHistory) fails { bloodshot.Error } {
+    // Two float4 work planes (256 MiB combined), up to 2 GiB of half4
+    // observations, at most 512 MiB for an optional scalar tracer.
+    // A second clock gets new scratch and up to 1 GiB of half2.
+    // Check axes before forming the three-dimensional product.
+    if h.width == 0 || h.height == 0 || h.width > 8192 || h.height > 8192
+        || h.samples < 2 || h.samples > 2048 || h.steps == 0 || h.steps > 4096 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid field history dimensions or step clock")
+    }
+    let pixels = h.width.to_u64()*h.height.to_u64()
+    if pixels > 8_388_608 || pixels*h.samples.to_u64() > 268_435_456
+        || (h.samples-1)*h.steps > 65536 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"oversized field history")
+    }
+}
+
+pub fn FieldTable.add(mut bank: FieldTable, move field: FieldSpec) -> FieldId fails { bloodshot.Error } {
+    let id = FieldId.at(bank.programs.len())
+    if field.input.len() == 0 || field.entry.len == 0 || field.bake.len == 0 || field.view.len == 0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"a field needs input, model, view and an entry point")
+    }
+    if field.input.len() > 16_777_216 || field.view_input.len() > 16_777_216-field.input.len()
+        || field.width.to_u64()*field.height.to_u64() > 33_554_432 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"oversized field ${field.entry}")
+    }
+    if field.width == 0 || field.height == 0 || field.width > 16384 || field.height > 16384 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid field dimensions for ${field.entry}")
+    }
+    if field.history is .Some(h) {
+        check_history(h)?
+        if field.detail is .Some(d) { check_history(d)? }
+    } else if field.detail is .Some(_) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"field detail needs a primary history")
+    }
+    let built = move field
+    built.bake = "${CUSTOM_MSL_PREAMBLE}${built.bake}"
+    bank.programs.push(move built)
+    id
+}
+
+pub fn FieldId.index(id: FieldId) -> u64 { id.index.to_u64() }
+
+/// Five optional per-frame differences (`u.change`) travel in the spare
+/// payload lanes. Like the lens itself they affect the stamped frame hash,
+/// never the bake. A single still or an untracked view defaults to zero.
+@budget(max_heap_allocs: 0)
+pub fn FieldId.stamp(id: FieldId, uniforms: CustomParams) -> ShaderKind {
+    id.moving_stamp(uniforms,[0.0f32; 5])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FieldId.moving_stamp(id: FieldId, uniforms: CustomParams, change: [f32; 5]) -> ShaderKind {
+    ShaderKind.Field { field: id, params: uniforms.raw(), change }
+}

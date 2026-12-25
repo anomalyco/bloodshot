@@ -1,0 +1,595 @@
+/// Native Metal pre-comp layers: a group of scene elements rendered alone, then transformed,
+/// defocused and faded as one rigid object, the way After Effects treats a pre-composition.
+///
+/// A scene brackets any run of its draw calls with `Stage.layer_begin(v, xform)` and
+/// `Stage.layer_end(v)` (`src/stage/stage.blood`). Everything declared in between (slab nodes and
+/// their text, strokes, icons and images, `Stage.light`, `Stage.tri`, `Stage.image` and
+/// `Stage.shader` stamps) becomes one layer. The runner (`src/host/capture_post.blood`) renders the
+/// frame without it, renders the layer alone on a transparent clear, runs its `Stage.layer_effect`
+/// stack in order (`src/effects/effects.blood`), and `src/mac/layer_mac.m`
+/// lays it back over the frame through its `LayerTransform`:
+///
+/// - `sx`, `sy`, `rotate_deg` about (`anchor_x`, `anchor_y`), then `tx`, `ty`: a hardware
+///   Catmull-Rom resample of the layer's pixels. The layout never moves and no text is re-shaped,
+///   so a layer scaling 0.90 -> 1.0 never crosses a CoreText size bucket (`text_size_step`).
+/// - `opacity`: one group opacity for the flattened layer; a card's border never shows through
+///   its own children while it fades.
+/// - `blur_px`: a separable Gaussian focus pull (`0..=LAYER_BLUR_MAX` px at 1080p).
+/// - `blend`: combine the transformed layer with the previously composited frame.
+///
+/// Up to `LAYER_MAX` layers composite per frame, in declaration order, above everything that is
+/// not in a layer and beneath MacroLens and its upright HUD. At the identity transform a layer is
+/// pixel-identical to drawing its content directly.
+namespace bloodshot.gpu
+
+/// Pre-comp layers one frame may declare; more are recorded as dropped (`Stage.dropped`).
+pub const LAYER_MAX: u64 = 64
+/// Largest `LayerTransform.blur_px` (output px at 1080p); larger values are clamped.
+pub const LAYER_BLUR_MAX: f32 = 32.0
+/// Radians per degree for layer rotation math.
+priv const DEG_TO_RAD: f32 = std.f32.PI / 180.0
+
+/// How the flattened source blends with the backdrop where both have coverage.
+/// All modes use linear light and source-over alpha. Normal keeps the original
+/// [0,1] clamp before opacity. Other modes retain positive HDR light until the
+/// BGRA8 store; Screen, Overlay and SoftLight use unit-range straight colours
+/// in the overlap only. Add sums light without adding alpha.
+@derive(Copy, Eq, Show)
+pub enum LayerBlend {
+    Normal
+    Multiply
+    Screen
+    Overlay
+    Add
+    Difference
+    SoftLight
+    Darken
+    Lighten
+}
+
+/// Stable slot 9 codes for LayerComp and the frame digest. Zero is the original wire block.
+@budget(max_heap_allocs: 0)
+priv fn LayerBlend.code(mode: LayerBlend) -> f32 {
+    match mode {
+        LayerBlend.Normal => 0.0
+        LayerBlend.Multiply => 1.0
+        LayerBlend.Screen => 2.0
+        LayerBlend.Overlay => 3.0
+        LayerBlend.Add => 4.0
+        LayerBlend.Difference => 5.0
+        LayerBlend.SoftLight => 6.0
+        LayerBlend.Darken => 7.0
+        LayerBlend.Lighten => 8.0
+    }
+}
+
+/// Row-major linear part of a layer transform. A rotated child of a nonuniform
+/// scale can have non-orthogonal columns, so keep the basis instead of decomposing it.
+@derive(Copy)
+pub struct LayerBasis {
+    pub xx: f32 = 1.0
+    pub xy: f32 = 0.0
+    pub yx: f32 = 0.0
+    pub yy: f32 = 1.0
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn LayerBasis.times(a: LayerBasis, b: LayerBasis) -> LayerBasis {
+    LayerBasis {
+        xx: a.xx * b.xx + a.xy * b.yx, xy: a.xx * b.xy + a.xy * b.yy
+        yx: a.yx * b.xx + a.yy * b.yx, yy: a.yx * b.xy + a.yy * b.yy
+    }
+}
+
+/// Widen before multiplying: small nonsingular scales and reflections are valid.
+@inline @budget(max_heap_allocs: 0)
+pub fn LayerBasis.det(m: LayerBasis) -> f64 {
+    m.xx.to_f64() * m.yy.to_f64() - m.xy.to_f64() * m.yx.to_f64()
+}
+
+/// Smallest singular value, |det| / largest stretch. Avoid subtracting nearly
+/// equal singular values for a thin, strongly sheared layer.
+@budget(max_heap_allocs: 0)
+pub fn LayerBasis.min_scale(m: LayerBasis) -> f32 {
+    let a = m.xx.to_f64() + m.yy.to_f64()
+    let b = m.xy.to_f64() - m.yx.to_f64()
+    let c = m.xx.to_f64() - m.yy.to_f64()
+    let d = m.xy.to_f64() + m.yx.to_f64()
+    let sum = std.f64.sqrt(a * a + b * b) + std.f64.sqrt(c * c + d * d)
+    if sum > 0.0 { (2.0 * m.det().abs() / sum).to_f32() } else { 0.0 }
+}
+
+/// How one pre-comp layer is laid back over the frame. Lengths are logical points; the layout the
+/// layer was drawn with is its rest pose, and `identity()` reproduces it exactly.
+@derive(Copy)
+pub struct LayerTransform {
+    /// Translation, applied after scale and rotation.
+    pub tx: f32 = 0.0
+    pub ty: f32 = 0.0
+    /// Scale about the anchor (1.0 = the size it was drawn at).
+    pub sx: f32 = 1.0
+    pub sy: f32 = 1.0
+    /// Clockwise rotation about the anchor, in degrees.
+    pub rotate_deg: f32 = 0.0
+    /// The point scale and rotation pivot on (canvas points).
+    pub anchor_x: f32 = 0.0
+    pub anchor_y: f32 = 0.0
+    /// Group opacity of the flattened layer (0..1).
+    pub opacity: f32 = 1.0
+    /// Gaussian defocus, as a blur radius in output px at 1080p (sigma is half of it).
+    pub blur_px: f32 = 0.0
+    pub blend: LayerBlend = LayerBlend.Normal
+    /// 0 draws normally. -tag saves a hidden matte; (tag << 2) | (invert << 1) | luma reads it.
+    pub matte_route: i32 = 0
+    /// Optional local basis before scale and turn. None is the original TRS.
+    pub basis: Option<LayerBasis> = .None
+}
+
+/// The rest pose: the layer exactly as it was drawn.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.identity() -> LayerTransform { LayerTransform {} }
+
+/// Replace geometry by the two rows [xx xy tx; yx yy ty] in logical points.
+/// Keep opacity, blend and blur. Subsequent scale and turn act on the basis;
+/// translation remains last. A singular or invalid affine draws nothing.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.with_affine(x: LayerTransform, xx: f32, xy: f32, tx: f32, yx: f32, yy: f32, ty: f32) -> LayerTransform {
+    LayerTransform {
+        basis: .Some(LayerBasis { xx, xy, yx, yy }), tx, ty
+        opacity: x.opacity, blend: x.blend, blur_px: x.blur_px, matte_route: x.matte_route
+    }
+}
+
+/// None keeps the original TRS path. Fold optional subsequent modifiers once
+/// into the matrix sent to LayerComp. Camera projection still moves A and T.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.affine_basis(x: LayerTransform) -> Option<LayerBasis> {
+    let .Some(m) = x.basis else { return .None }
+    if x.sx == 1.0 && x.sy == 1.0 && x.rotate_deg == 0.0 { return .Some(m) }
+    // A rank-one product can acquire a nonzero determinant by f32 rounding.
+    if x.sx == 0.0 || x.sy == 0.0 || m.det() == 0.0 {
+        return .Some(LayerBasis { xx: 0.0, yy: 0.0 })
+    }
+    let r = x.rotate_deg * DEG_TO_RAD
+    let c = std.f32.cos(r)
+    let s = std.f32.sin(r)
+    let trs = LayerBasis { xx: c * x.sx, xy: -s * x.sy, yx: s * x.sx, yy: c * x.sy }
+    .Some(trs.times(m))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn LayerTransform.valid_affine(x: LayerTransform, m: LayerBasis) -> bool {
+    let det = m.det().abs()
+    let largest = std.num.max<f32>(std.num.max<f32>(m.xx.abs(), m.xy.abs()), std.num.max<f32>(m.yx.abs(), m.yy.abs()))
+    // Bound the forward and inverse coefficients before doing f32 point math.
+    std.f64.is_finite(det) && det > 0.0 && largest <= ui.MAX_LAYOUT_F32
+        && largest.to_f64() <= det * ui.MAX_LAYOUT_F32.to_f64()
+        && x.tx.abs() <= ui.MAX_LAYOUT_F32 && x.ty.abs() <= ui.MAX_LAYOUT_F32
+        && x.anchor_x.abs() <= ui.MAX_LAYOUT_F32 && x.anchor_y.abs() <= ui.MAX_LAYOUT_F32
+}
+
+/// An oriented box must be intersected with its clip before mapping its corners.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.oriented(x: LayerTransform) -> bool {
+    if x.affine_basis() is .Some(m) { m.xy != 0.0 || m.yx != 0.0 } else { x.rotate_deg.abs() > 0.01 }
+}
+
+/// The rest pose pivoting on (`x`, `y`).
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.about(x: f32, y: f32) -> LayerTransform { LayerTransform { anchor_x: x, anchor_y: y } }
+
+/// `x` scaled uniformly by `s` about its anchor.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.scaled(x: LayerTransform, s: f32) -> LayerTransform { LayerTransform { sx: x.sx * s, sy: x.sy * s, ..x } }
+
+/// `x` turned a further `deg` degrees clockwise about its anchor.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.rotated(x: LayerTransform, deg: f32) -> LayerTransform { LayerTransform { rotate_deg: x.rotate_deg + deg, ..x } }
+
+/// `x` moved a further (`dx`, `dy`) points.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.moved(x: LayerTransform, dx: f32, dy: f32) -> LayerTransform { LayerTransform { tx: x.tx + dx, ty: x.ty + dy, ..x } }
+
+/// `x` with its group opacity multiplied by `a` (clamped to 0..1).
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.faded(x: LayerTransform, a: f32) -> LayerTransform { LayerTransform { opacity: x.opacity * ui.clamp01(a), ..x } }
+
+/// `x` defocused by `px` (output px at 1080p).
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.blurred(x: LayerTransform, px: f32) -> LayerTransform { LayerTransform { blur_px: px, ..x } }
+
+/// Change the blend mode without changing the layer's geometry or opacity.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.blended(x: LayerTransform, mode: LayerBlend) -> LayerTransform { LayerTransform { blend: mode, ..x } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lymix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+/// Field-wise interpolation from `a` (`u = 0`) to `b` (`u = 1`); `u` is clamped, and both ends
+/// are returned exactly, so an entrance that eases to 1 lands on its rest pose bit for bit.
+/// The discrete blend mode and matte route switch at the midpoint.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.lerp(a: LayerTransform, b: LayerTransform, u: f32) -> LayerTransform {
+    let k = ui.clamp01(u)
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    let basis: Option<LayerBasis> = .None
+    if a.basis.is_some() || b.basis.is_some() {
+        let l = if a.basis is .Some(m) { m } else { LayerBasis {} }
+        let r = if b.basis is .Some(m) { m } else { LayerBasis {} }
+        basis = .Some(LayerBasis {
+            xx: lymix(l.xx, r.xx, k), xy: lymix(l.xy, r.xy, k)
+            yx: lymix(l.yx, r.yx, k), yy: lymix(l.yy, r.yy, k)
+        })
+    }
+    LayerTransform {
+        basis
+        tx: lymix(a.tx, b.tx, k)
+        ty: lymix(a.ty, b.ty, k)
+        sx: lymix(a.sx, b.sx, k)
+        sy: lymix(a.sy, b.sy, k)
+        rotate_deg: lymix(a.rotate_deg, b.rotate_deg, k)
+        anchor_x: lymix(a.anchor_x, b.anchor_x, k)
+        anchor_y: lymix(a.anchor_y, b.anchor_y, k)
+        opacity: lymix(a.opacity, b.opacity, k)
+        blur_px: lymix(a.blur_px, b.blur_px, k)
+        blend: if k < 0.5 { a.blend } else { b.blend }
+        matte_route: if k < 0.5 { a.matte_route } else { b.matte_route }
+    }
+}
+
+/// True for normal compositing with no move, scale, turn, fade or blur.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.is_identity(x: LayerTransform) -> bool {
+    if x.matte_route != 0 || x.blend != LayerBlend.Normal || x.tx != 0.0 || x.ty != 0.0 ||
+        !(x.opacity >= 1.0 && x.blur_px < 0.01) { return false }
+    if x.affine_basis() is .Some(m) {
+        return x.valid_affine(m) && m.xx == 1.0 && m.yy == 1.0 && m.xy == 0.0 && m.yx == 0.0
+    }
+    x.sx == 1.0 && x.sy == 1.0 && x.rotate_deg == 0.0
+}
+
+/// True when the layer leaves any pixel on the frame.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.visible(x: LayerTransform) -> bool {
+    if !(x.opacity > 0.002) { return false }
+    if x.affine_basis() is .Some(m) { return x.valid_affine(m) }
+    true
+}
+
+/// Where the layer shows the rest-pose point: A + T + R S B (p - A).
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.map_point(x: LayerTransform, px: f32, py: f32) -> (f32, f32) {
+    if x.affine_basis() is .Some(m) {
+        if !x.valid_affine(m) { return (0.0, 0.0) }
+        let dx = px - x.anchor_x
+        let dy = py - x.anchor_y
+        return (m.xx * dx + m.xy * dy + (x.anchor_x + x.tx), m.yx * dx + m.yy * dy + (x.anchor_y + x.ty))
+    }
+    let r = x.rotate_deg * DEG_TO_RAD
+    let c = std.f32.cos(r)
+    let s = std.f32.sin(r)
+    let dx = (px - x.anchor_x) * x.sx
+    let dy = (py - x.anchor_y) * x.sy
+    (x.anchor_x + x.tx + c * dx - s * dy, x.anchor_y + x.ty + s * dx + c * dy)
+}
+
+/// Inverse of `LayerTransform.map_point`, including the full affine basis. Returns `(sx, sy)`
+/// unchanged when the affine basis is invisible/degenerate or either axis scales below `min_scale`.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.unmap_point(x: LayerTransform, sx: f32, sy: f32, min_scale: f32) -> (f32, f32) {
+    if x.affine_basis() is .Some(m) {
+        if !x.visible() || m.min_scale() < min_scale { return (sx, sy) }
+        let u = (sx - x.anchor_x - x.tx).to_f64()
+        let v = (sy - x.anchor_y - x.ty).to_f64()
+        let d = m.det()
+        let dx = (m.yy.to_f64() * u - m.xy.to_f64() * v) / d
+        let dy = (m.xx.to_f64() * v - m.yx.to_f64() * u) / d
+        return (x.anchor_x + dx.to_f32(), x.anchor_y + dy.to_f32())
+    }
+    if x.sx.abs() < min_scale || x.sy.abs() < min_scale { return (sx, sy) }
+    let ux = sx - x.anchor_x - x.tx
+    let uy = sy - x.anchor_y - x.ty
+    let rad = x.rotate_deg * DEG_TO_RAD
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let dx = (c * ux + s * uy) / x.sx
+    let dy = (0.0 - s * ux + c * uy) / x.sy
+    (x.anchor_x + dx, x.anchor_y + dy)
+}
+
+/// The axis-aligned bounds of the rest-pose rect `r` once the layer is transformed.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.map_rect(x: LayerTransform, r: ui.Rect) -> ui.Rect {
+    let (ax, ay) = x.map_point(r.x, r.y)
+    let (bx, by) = x.map_point(r.x + r.w, r.y)
+    let (cx, cy) = x.map_point(r.x, r.y + r.h)
+    let (dx, dy) = x.map_point(r.x + r.w, r.y + r.h)
+    let x0 = std.num.min<f32>(std.num.min<f32>(ax, bx), std.num.min<f32>(cx, dx))
+    let y0 = std.num.min<f32>(std.num.min<f32>(ay, by), std.num.min<f32>(cy, dy))
+    let x1 = std.num.max<f32>(std.num.max<f32>(ax, bx), std.num.max<f32>(cx, dx))
+    let y1 = std.num.max<f32>(std.num.max<f32>(ay, by), std.num.max<f32>(cy, dy))
+    ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The 16-float block `src/mac/layer_mac.m` reads, in device pixels: lengths scaled by `scale`
+/// (px per point) and the blur by `height_px / 1080`, halved into a Gaussian sigma.
+/// Slot 9 is blend. A 1 in slot 14 replaces scale/turn by the row-major basis
+/// in 10..13. Slot 15 is the signed matte route, exact for tags 1..4194303 inclusive.
+@budget(max_heap_allocs: 0)
+pub fn LayerTransform.gpu_params(x: LayerTransform, scale: f32, height_px: f32) -> [f32; 16] {
+    let blur = if x.blur_px < 0.0 { 0.0 } else if x.blur_px > LAYER_BLUR_MAX { LAYER_BLUR_MAX } else { x.blur_px }
+    let p: [f32; 16] = [
+        x.tx * scale, x.ty * scale, x.sx, x.sy,
+        x.rotate_deg, x.anchor_x * scale, x.anchor_y * scale, ui.clamp01(x.opacity),
+        blur * 0.5 * height_px / 1080.0, x.blend.code(), 0.0, 0.0,
+        0.0, 0.0, 0.0, x.matte_route.to_f32(),
+    ]
+    if x.affine_basis() is .Some(m) {
+        if !x.valid_affine(m) { return [0.0; 16] }
+        p[10] = m.xx
+        p[11] = m.xy
+        p[12] = m.yx
+        p[13] = m.yy
+        p[14] = 1.0
+    }
+    p
+}
+
+/// The wire data common to every effect. Builders and the extension contract: `src/effects/`.
+pub struct LayerEffect {
+    pub mix: f32 = 1.0
+    pub words: [f32; 16] = [0.0; 16]
+}
+
+/// Sixteen ordered records per layer. Only the live prefix crosses the FFI or enters the hash.
+pub struct EffectStack {
+    pub count: u64 = 0
+    pub weighted: bool = false
+    // Only stacks with a partial mix append one weight per live record, after all the records.
+    pub words: [f32; 272] = [0.0; 272]
+}
+
+/// False on overflow, without displacing a previous effect.
+@budget(max_heap_allocs: 0)
+pub fn EffectStack.push(mut s: EffectStack, fx: LayerEffect) -> bool {
+    if fx.mix == 0.0 { return true }
+    if s.count >= 16 { return false }
+    let at = s.count * fx.words.len
+    if s.weighted || fx.mix != 1.0 {
+        let tail = at + fx.words.len
+        // Move the weight suffix past the incoming record before writing its parameters.
+        for i in 0..s.count {
+            s.words[tail + i] = if s.weighted { s.words[at + i] } else { 1.0 }
+        }
+        s.words[tail + s.count] = fx.mix
+        s.weighted = true
+    }
+    for i in 0..fx.words.len { s.words[at + i] = fx.words[i] }
+    s.count += 1
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EffectStack.packed(s: EffectStack) -> [f32] {
+    let n = std.num.min<u64>(s.count, 16) * (if s.weighted { 17 } else { 16 })
+    s.words[0..n]
+}
+
+/// One declared layer: its effects, transform and the half-open ranges of what it owns this frame (slab
+/// node indices and the `Stage`'s light, triangle, image and shader lists).
+pub struct LayerInst {
+    // Adjacent layers with the same nonzero ID share a clear canvas and one outer composite.
+    pub isolation: u32 = 0u32
+    pub outer: LayerTransform = LayerTransform {}
+    // A source-free stack on the composite so far. The color is the canvas clear for holes.
+    pub adjustment: Option<ui.Color> = .None
+    pub xform: LayerTransform
+    pub effects: EffectStack = EffectStack {}
+    pub node_lo: u64
+    pub node_hi: u64
+    pub light_lo: u64
+    pub light_hi: u64
+    pub tri_lo: u64
+    pub tri_hi: u64
+    pub image_lo: u64
+    pub image_hi: u64
+    pub shader_lo: u64
+    pub shader_hi: u64
+}
+
+/// Adjustment strength has no raster culling threshold: even a tiny mix can change a dark pixel.
+@budget(max_heap_allocs: 0)
+pub fn LayerInst.visible(l: LayerInst) -> bool {
+    // A fully bypassed adjustment has no source to composite or stack to arm.
+    if l.adjustment.is_some() { l.xform.opacity > 0.0 && l.effects.count > 0 } else { l.xform.visible() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LayerInst.zero() -> LayerInst {
+    LayerInst {
+        xform: LayerTransform {}, node_lo: 0, node_hi: 0, light_lo: 0, light_hi: 0, tri_lo: 0, tri_hi: 0, image_lo: 0,
+        image_hi: 0, shader_lo: 0, shader_hi: 0
+    }
+}
+
+/// Which part of a frame one evaluation encodes.
+@derive(Copy, Eq, Show)
+pub enum LayerPass {
+    /// Everything, every layer flattened at its rest pose (the verifier, the scrubber, hashing).
+    All
+    /// Everything that is in no layer.
+    Base
+    /// Only what layer `index` owns.
+    Layer { index: u64 }
+}
+
+/// The layer that owns slab node `i`, if any.
+@budget(max_heap_allocs: 0)
+pub fn layer_of_node(layers: [LayerInst], i: u64) -> Option<u64> {
+    for k in 0..layers.len {
+        if i >= layers[k].node_lo && i < layers[k].node_hi { return .Some(k) }
+    }
+    .None
+}
+
+/// The pre-comp layer that owns shader stamp `i`, if any.
+@budget(max_heap_allocs: 0)
+pub fn layer_of_shader(layers: [LayerInst], i: u64) -> Option<u64> {
+    for k in 0..layers.len {
+        if i >= layers[k].shader_lo && i < layers[k].shader_hi { return .Some(k) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn in_any(layers: [LayerInst], i: u64, which: u64) -> bool {
+    for k in 0..layers.len {
+        let l = layers[k]
+        let (lo, hi) = if which == 0 {
+            (l.light_lo, l.light_hi)
+        } else if which == 1 { (l.tri_lo, l.tri_hi) } else if which == 2 { (l.image_lo, l.image_hi) } else { (l.shader_lo, l.shader_hi) }
+        if i >= lo && i < hi { return true }
+    }
+    false
+}
+
+/// True when `pass` draws slab node `i`.
+@budget(max_heap_allocs: 0)
+pub fn LayerPass.draws_node(pass: LayerPass, layers: [LayerInst], i: u64) -> bool {
+    match pass {
+        LayerPass.All => true
+        LayerPass.Base => layer_of_node(layers, i) is .None
+        LayerPass.Layer { index } => index < layers.len && i >= layers[index].node_lo && i < layers[index].node_hi
+    }
+}
+
+/// True when `pass` draws item `i` of the `Stage`'s light (`which = 0`), triangle (`1`), image
+/// (`2`) or shader (`3`) list.
+@budget(max_heap_allocs: 0)
+pub fn LayerPass.draws_item(pass: LayerPass, layers: [LayerInst], i: u64, which: u64) -> bool {
+    match pass {
+        LayerPass.All => true
+        LayerPass.Base => !in_any(layers, i, which)
+        LayerPass.Layer { index } => {
+            if index >= layers.len { return false }
+            let l = layers[index]
+            let (lo, hi) = if which == 0 {
+                (l.light_lo, l.light_hi)
+            } else if which == 1 {
+                (l.tri_lo, l.tri_hi)
+            } else if which == 2 { (l.image_lo, l.image_hi) } else { (l.shader_lo, l.shader_hi) }
+            i >= lo && i < hi
+        }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "bloodshot.gpu: LayerTransform builders compose, lerp lands on both ends, and points map about the anchor" {
+    let id = LayerTransform.identity()
+    assert id.is_identity() && id.visible()
+    let screen = id.blended(.Screen)
+    assert id.blend == LayerBlend.Normal && id.gpu_params(1.0, 1080.0)[9] == 0.0
+    assert !screen.is_identity() && screen.blended(.Normal).is_identity()
+    assert screen.scaled(2.0).moved(1.0, 3.0).faded(0.75).blurred(4.0).blend == LayerBlend.Screen
+    assert LayerTransform.lerp(id, screen, 0.49).blend == LayerBlend.Normal
+    assert LayerTransform.lerp(id, screen, 0.5).blend == LayerBlend.Screen
+    let a = LayerTransform.about(100.0, 50.0).scaled(0.9).rotated(-2.5).faded(0.0).blurred(16.0)
+    assert !a.is_identity() && !a.visible()
+    assert a.sx == 0.9 && a.sy == 0.9 && a.rotate_deg == -2.5 && a.opacity == 0.0 && a.blur_px == 16.0
+    let rest = LayerTransform.about(100.0, 50.0)
+    assert LayerTransform.lerp(a, rest, 1.0).is_identity()
+    assert LayerTransform.lerp(a, rest, 0.0).sx == 0.9
+    let h = LayerTransform.lerp(a, rest, 0.5)
+    assert (h.sx - 0.95).abs() < 0.0001 && (h.blur_px - 8.0).abs() < 0.0001 && (h.opacity - 0.5).abs() < 0.0001
+    // The anchor is a fixed point of scale and rotation; translation moves it.
+    let (px, py) = a.map_point(100.0, 50.0)
+    assert (px - 100.0).abs() < 0.0001 && (py - 50.0).abs() < 0.0001
+    let (mx, my) = a.moved(7.0, -3.0).map_point(100.0, 50.0)
+    assert (mx - 107.0).abs() < 0.0001 && (my - 47.0).abs() < 0.0001
+    // A 90 degree clockwise turn (y points down) sends +x to +y.
+    let (qx, qy) = LayerTransform.about(0.0, 0.0).rotated(90.0).map_point(10.0, 0.0)
+    assert qx.abs() < 0.0001 && (qy - 10.0).abs() < 0.0001
+    // A half-scale about a rect's centre halves its bounds in place.
+    let r = LayerTransform.about(50.0, 50.0).scaled(0.5).map_rect(ui.Rect.new(0.0, 0.0, 100.0, 100.0))
+    assert (r.x - 25.0).abs() < 0.001 && (r.y - 25.0).abs() < 0.001 && (r.w - 50.0).abs() < 0.001 && (r.h - 50.0).abs() < 0.001
+    // The parameter block: device px, sigma = blur / 2 scaled to the frame height, clamped blur.
+    let gp = LayerTransform {
+        tx: 3.0, ty: 4.0, sx: 0.94, sy: 0.96, rotate_deg: -2.5, anchor_x: 10.0, anchor_y: 20.0, opacity: 0.5,
+        blur_px: 14.0
+    }.gpu_params(2.0, 1080.0)
+    assert gp[0] == 6.0 && gp[1] == 8.0 && gp[2] == 0.94 && gp[3] == 0.96 && gp[4] == -2.5
+    assert gp[5] == 20.0 && gp[6] == 40.0 && gp[7] == 0.5 && gp[8] == 7.0 && gp[15] == 0.0
+    assert LayerTransform { blur_px: 90.0 }.gpu_params(2.0, 2160.0)[8] == 32.0
+}
+
+test "bloodshot.gpu: affine layer maps signed bounds, preserves styling and culls only degenerate geometry" {
+    let style = LayerTransform.about(100.0, 50.0).rotated(18.0).faded(0.75).blurred(4.0).blended(.Screen)
+    let x = style.with_affine(-1.0, 2.0, 12.0, 0.0, 1.0, -10.0)
+    let r = x.map_rect(ui.Rect.new(38.0, 8.0, 30.0, 20.0))
+    assert r == ui.Rect.new(-40.0, -2.0, 70.0, 20.0)
+    assert x.visible() && !x.is_identity() && x.blend == LayerBlend.Screen
+    let p = x.gpu_params(2.0, 2160.0)
+    assert p[0] == 24.0 && p[1] == -20.0 && p[7] == 0.75 && p[8] == 4.0 && p[9] == 2.0
+    let (px, py) = x.scaled(2.0).rotated(90.0).map_point(5.0, 6.0)
+    assert px.abs() < 0.001 && (py - 4.0).abs() < 0.001
+    let id = LayerTransform.identity()
+    let flip = id.with_affine(-1.0, 0.0, 32.0, 0.0, 1.0, 0.0)
+    assert !LayerTransform.lerp(id, flip, 0.5).visible()
+    let tiny = id.with_affine(1.0e-24, 0.0, 0.0, 0.0, -1.0e-24, 0.0)
+    assert tiny.visible()
+    let bad: [LayerTransform; 3] = [
+        id.with_affine(1.0, -2.0, 0.0, 3.0, -6.0, 0.0),
+        id.with_affine(std.f32.NAN, 0.0, 0.0, 0.0, 1.0, 0.0),
+        id.with_affine(1.0, 0.0, std.f32.INFINITY, 0.0, 1.0, 0.0)
+    ]
+    for b in bad {
+        assert !b.visible() && !b.rotated(16.0).visible() && b.map_rect(r) == ui.Rect.zero()
+        assert b.gpu_params(1.0, 1080.0)[7] == 0.0
+    }
+}
+
+test "bloodshot.gpu: LayerPass routes nodes and stage items to exactly one of base or their layer" {
+    let layers: Vec<LayerInst> = []
+    layers.push(LayerInst {
+        xform: LayerTransform {}, node_lo: 3, node_hi: 6, light_lo: 1, light_hi: 2, tri_lo: 0, tri_hi: 0, image_lo: 0,
+        image_hi: 1, shader_lo: 2, shader_hi: 4
+    })
+    layers.push(LayerInst {
+        xform: LayerTransform {}, node_lo: 8, node_hi: 9, light_lo: 2, light_hi: 2, tri_lo: 0, tri_hi: 5, image_lo: 1,
+        image_hi: 1, shader_lo: 4, shader_hi: 4
+    })
+    assert layer_of_node(layers, 2) is .None && layer_of_node(layers, 6) is .None
+    assert layer_of_node(layers, 3) == .Some(0) && layer_of_node(layers, 8) == .Some(1)
+    let l0 = LayerPass.Layer { index: 0 }
+    let l1 = LayerPass.Layer { index: 1 }
+    for i in 0..10 {
+        let owners: u64 =
+            (if LayerPass.Base.draws_node(layers, i) { 1 } else { 0 }) + (if l0.draws_node(layers, i) { 1 } else { 0 }) +
+                (if l1.draws_node(layers, i) { 1 } else { 0 })
+        assert owners == 1 && LayerPass.All.draws_node(layers, i)
+        for which in 0..4 {
+            let n: u64 =
+                (if LayerPass.Base.draws_item(layers, i, which) { 1 } else { 0 }) + (if l0.draws_item(layers, i, which) { 1 } else { 0 }) +
+                    (if l1.draws_item(layers, i, which) { 1 } else { 0 })
+            assert n == 1
+        }
+    }
+    assert l0.draws_item(layers, 3, 3) && !l0.draws_item(layers, 4, 3) && l1.draws_item(layers, 4, 1)
+    assert !LayerPass.Layer { index: 7 }.draws_node(layers, 3)
+}
+
+test "bloodshot.gpu: LayerTransform.unmap_point inverts TRS and affine transforms and skips degenerate ones" {
+    let trs = LayerTransform { tx: 14.0, ty: -9.0, sx: 1.5, sy: -0.75, rotate_deg: 37.0, anchor_x: 120.0, anchor_y: 80.0 }
+    let (sx, sy) = trs.map_point(165.0, 42.0)
+    let (ux, uy) = trs.unmap_point(sx, sy, 0.001)
+    assert (ux - 165.0).abs() < 0.001 && (uy - 42.0).abs() < 0.001
+    let aff = LayerTransform.about(50.0, 30.0).with_affine(1.25, -0.5, 18.0, 0.4, 0.8, -12.0)
+    let (asx, asy) = aff.map_point(77.0, 19.0)
+    let (aux, auy) = aff.unmap_point(asx, asy, 0.001)
+    assert (aux - 77.0).abs() < 0.001 && (auy - 19.0).abs() < 0.001
+    assert LayerTransform { sx: 0.0001, sy: 1.0 }.unmap_point(9.0, 4.0, 0.001) == (9.0, 4.0)
+    assert aff.faded(0.0).unmap_point(9.0, 4.0, 0.001) == (9.0, 4.0)
+    assert LayerTransform.identity().with_affine(1.0, 0.0, 0.0, 0.0, 0.0, 0.0).unmap_point(9.0, 4.0, 0.001) == (9.0, 4.0)
+}

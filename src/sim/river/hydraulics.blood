@@ -1,0 +1,288 @@
+/// Depth-averaged flow over a height field. The outer film supplies the
+/// head at an inlet and a downhill direction. Transport between cells is
+/// entirely local; no cell sees an arrival time or an animation mask.
+///
+/// x = depth, yz = discharge per unit width, w = fixed bed height. Store
+/// momentum even on the thin nose of the wave. Lengths in drawing units,
+/// time in seconds. The integration step is independent of exposure rate.
+namespace bloodshot.flow
+
+/// A second lift in the supply. The peak and e-folding time are measured
+/// from the start of the simulation. The crest can hold before falling.
+@derive(Copy)
+pub struct Surge {
+    pub peak_s: f64
+    pub sustain_s: f32 = 0.0
+    pub width_s: f32
+    pub head: f32
+}
+
+/// Steep channel to nearly level plain. The transition is measured
+/// downstream from the inlet gate, along each tributary. Only the
+/// gravitational forcing changes; the friction law stays the same.
+@derive(Copy)
+pub struct Runout {
+    pub from: f32
+    pub to: f32
+    pub grade: f32
+}
+
+/// A column behind this mark is initially wet. The head in the upstream
+/// reservoir is held at `level`. `speed` sets the discharge and the slope
+/// needed to maintain it against the bed drag in a full reach.
+pub struct Inflow {
+    pub gate: motion.Mark
+    pub level: f32 = 0.4
+    pub speed: f32 = 205.0
+    pub gravity: f32 = 5020.0
+    pub friction: f32 = 0.034
+    pub runout: Option<Runout> = .None
+    pub surge: Option<Surge> = .None
+}
+
+pub fn Inflow.write(i: Inflow, r: Recording, extent: f32, mut data: Vec<f32>) fails { bloodshot.Error } {
+    if !std.f32.is_finite(i.gate.distance+i.level+i.speed+i.gravity+i.friction)
+        || !(i.speed>0.0) || !(i.gravity>0.0) || !(i.friction>0.0) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid reservoir or flow coefficients")
+    }
+    // The chart header reserves the last word for application data.
+    data[7] = data.len().to_f32()
+    data.push(i.gate.distance)
+    data.push(i.level)
+    data.push(i.speed)
+    data.push(i.gravity)
+    data.push(i.friction)
+    data.push(r.fps.to_f32())
+    let s = i.surge ?? Surge { peak_s: 0.0, width_s: 1.0, head: 0.0 }
+    if !std.f32.is_finite(s.peak_s.to_f32()+s.width_s+s.head+s.sustain_s)
+        || !(s.width_s>0.0) || s.head<0.0 || s.sustain_s<0.0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid inlet surge")
+    }
+    data.push(s.peak_s.to_f32())
+    data.push(s.width_s)
+    data.push(s.head)
+    let plain = i.runout ?? Runout { from: 0.0, to: 1.0, grade: 1.0 }
+    if !std.f32.is_finite(plain.from+plain.to+plain.grade)
+        || !(plain.from>=0.0 && plain.to>plain.from && plain.grade>=0.0) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid channel runout")
+    }
+    data.push(plain.from)
+    data.push(plain.to)
+    data.push(plain.grade)
+    data.push(s.sustain_s)
+    data.push(extent)
+}
+
+/// Record one physical flood; a pulse can subsequently play it at any
+/// speed. The recording rate controls sampling, the grid controls spatial
+/// resolution, and the inner solver clock follows both from the cell size.
+@derive(Copy)
+pub struct Recording {
+    pub cells: u32 = 768u32
+    pub fps: bloodshot.Fps
+    pub seconds: u32 = 9u32
+}
+
+pub fn Recording.history(r: Recording, domain: Domain, flow: Inflow) -> bloodshot.gpu.FieldHistory fails { bloodshot.Error } {
+    if r.cells < 2 || r.cells > 8192 || r.seconds<1 || r.seconds>2047 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"invalid flood recording")
+    }
+    // Target a per-axis Courant number <= .26 with twice the imposed
+    // inlet speed and a headroom of 16 drawing units over the lowest bed.
+    let dx = domain.extent/r.cells.to_f32()
+    let characteristic = 2.0*flow.speed+std.f32.sqrt(flow.gravity*16.0)
+    let steps = std.f32.ceil(characteristic/(0.26*dx*r.fps.to_f32()))
+    if !(steps>=1.0) || steps>4096.0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host,"flood time step outside the recording budget")
+    }
+    bloodshot.gpu.FieldHistory {
+        width: r.cells, height: r.cells, samples: 1u32+r.seconds*r.fps.to_u64().to_u32()
+        steps: steps.to_u32()
+    }
+}
+
+pub const SHALLOW_MSL: str = "
+float2 current(float4 q) {
+    return q.yz/max(q.x,.018f);
+}
+
+// Outward HLL flux. Reconstruct both water columns above the higher bed.
+// Subtract the local hydrostatic pressure before summing: at rest on
+// uneven ground every face contributes exactly zero, even at a dry step.
+float3 water_flux(float4 a,float4 b,float2 axis,float gravity) {
+    float sill=max(a.w,b.w);
+    float l=max(0.f,a.x+(a.w-sill)), r=max(0.f,b.x+(b.w-sill));
+    float2 left=current(a), right=current(b);
+    float u=dot(left,axis), v=dot(right,axis);
+    if (l+r<=0) {
+        // An exposed bank returns the normal momentum, not the volume.
+        float wall=a.x*u*(u+abs(u)+sqrt(gravity*a.x));
+        return float3(0,axis*wall);
+    }
+    float c=sqrt(gravity*l), d=sqrt(gravity*r);
+    float plus=max(0.f,max(u+c,v+d)), minus=max(0.f,max(c-u,d-v));
+    if (r==0) plus=max(plus,u+2*c);
+    if (l==0) minus=max(minus,2*d-v);
+    float inv=1.f/max(.00001f,plus+minus);
+    float f=plus*(u+minus)*l*inv, g=minus*(v-plus)*r*inv;
+    float correction=.5f*gravity*minus*inv*(r-l)*(r+l);
+    return float3(f+g,f*left+g*right+correction*axis);
+}
+
+typedef texture2d<float,access::read> Columns;
+float3 advance_water(Columns prev,uint2 p,float4 q,float gravity,float dt_dx) {
+    uint2 hi=uint2(prev.get_width()-1,prev.get_height()-1);
+    uint2 x=uint2(1,0), y=x.yx;
+    float4 l=p.x ? prev.read(p-x):float4(q.x,-q.y,q.zw);
+    float4 r=p.x<hi.x ? prev.read(p+x):float4(q.x,-q.y,q.zw);
+    float4 t=p.y ? prev.read(p-y):float4(q.xy,-q.z,q.w);
+    float4 b=p.y<hi.y ? prev.read(p+y):float4(q.xy,-q.z,q.w);
+    if (q.x+l.x+r.x+t.x+b.x<=0) return float3(0);
+    float3 dx=water_flux(q,l,float2(-1,0),gravity)+water_flux(q,r,float2(1,0),gravity);
+    float3 dy=water_flux(q,t,float2(0,-1),gravity)+water_flux(q,b,float2(0,1),gravity);
+    return q.xyz-dt_dx*(dx+dy);
+}
+
+// Persistence of entrained air, on the observation clock. A negative
+// divergence across a fast film, shear around an obstacle or a shallow
+// breaking tip injects air. A quiet pool cannot continuously self-foam.
+// Backtrace through a midpoint velocity, then dissipate exponentially.
+// Only an earlier completed slice is ever read by this dispatch.
+typedef texture2d_array<half,access::read_write> Tracer;
+
+float old_foam(Tracer trail,uint k,float2 at) {
+    float2 p=clamp(at,float2(0),float2(trail.get_width()-1,trail.get_height()-1));
+    uint2 q=uint2(p);
+    uint2 hi=uint2(trail.get_width()-1,trail.get_height()-1);
+    uint2 x=uint2(1,0),y=x.yx;
+    float l=trail.read(q,k).x, r=trail.read(min(q+x,hi),k).x;
+    float b=trail.read(min(q+y,hi),k).x, c=trail.read(min(q+1,hi),k).x;
+    return mix(mix(l,r,fract(p.x)),mix(b,c,fract(p.x)),fract(p.y));
+}
+float4 column(Columns prev,float2 p,uint2 hi) {
+    float2 at=clamp(p,float2(0),float2(hi));
+    uint2 q=uint2(at);
+    uint2 x=uint2(1,0);
+    float4 l=mix(prev.read(q),prev.read(min(hi,q+x)),fract(at.x));
+    float4 r=mix(prev.read(min(hi,q+x.yx)),prev.read(min(hi,q+1)),fract(at.x));
+    return mix(l,r,fract(at.y));
+}
+
+// Limit each step to about a cell. A single long extrapolation hops
+// over exposed bars and leaves foam on the wrong side of the river.
+float carry_air(Tracer trail,Columns prev,float2 p,float2 v,float dt_dx,uint2 hi,uint frame) {
+    int count=int(clamp(ceil(length(v)*dt_dx),1.f,10.f));
+    float step=dt_dx/count;
+    float2 at=p;
+    for (int i=0;i<count;++i) {
+        float4 mid=column(prev,at-v*(.5f*step),hi);
+        if (mid.x<.019f) return 0;
+        v=current(mid);
+        at-=step*v;
+    }
+    return old_foam(trail,frame-1,at);
+}
+void aerate(Tracer trail,Columns prev,uint2 p,float4 q,uint frame,float dt,float dx,float gravity) {
+    float aerated=0;
+    if (frame>0 && q.x>.017f) {
+        uint2 hi=uint2(prev.get_width()-1,prev.get_height()-1);
+        uint2 x=uint2(1,0),y=x.yx;
+        float2 v=current(q);
+        float2 l=current(prev.read(p.x?p-x:p)),r=current(prev.read(min(hi,p+x)));
+        float2 t=current(prev.read(p.y?p-y:p)),b=current(prev.read(min(hi,p+y)));
+        float wave=sqrt(max(.001f,gravity*q.x));
+        float compression=(l.x-r.x+t.y-b.y)/wave;
+        float eddy=abs(l.y-r.y-t.x+b.x)/wave;
+        float speed=length(v)/wave;
+        float jump=smoothstep(.153f,.81f,compression+.143f*eddy);
+        float turn=.21f*smoothstep(.47f,1.25f,eddy);
+        float jet=smoothstep(.47f,1.37f,speed);
+        float2 axis=v/max(length(v),1.f);
+        float4 down=column(prev,float2(p)+1.26f*axis,hi);
+        float nose=(1-smoothstep(.022f,.18f,down.x))*smoothstep(.02f,.58f,q.w+q.x-down.w);
+        float burst=nose*(1-smoothstep(.27f,1.33f,q.x))*smoothstep(.75f,1.99f,speed);
+        float born=saturate((jump+turn)*jet+.29f*burst);
+        float feed=carry_air(trail,prev,float2(p),v,dt/dx,hi,frame);
+        // A breaking crest sheds into slower pools. The tail can
+        // outlive its source, but new air still needs a local breaker.
+        float old=feed*exp(-dt*(1.84f+1.13f*(1-jet)));
+        aerated=mix(old,1.f,1-exp(-dt*13.8f*born))*smoothstep(.021f,.29f,q.x);
+    }
+    trail.write(half4(aerated),p,frame);
+}
+"
+
+pub const FLOOD_MSL: str = "
+// A padded chart leaves the solve and its gauges on the inner square.
+// Both coordinate systems meet at the centre. The outer land is dry.
+float wet_extent(device const float *a) { return a[uint(a[7])+13]; }
+float2 bed_uv(device const float *a,float2 cell) {
+    return (cell-.5f)*(wet_extent(a)/a[2])+.5f;
+}
+float2 cell_uv(device const float *a,float2 ground) {
+    return (ground-.5f)*(a[2]/wet_extent(a))+.5f;
+}
+kernel void field_step(texture2d<half> bed [[texture(0)]],
+                       texture2d<half> cover [[texture(7)]],
+                       texture2d<half> slope [[texture(2)]],
+                       texture2d_array<half,access::write> history [[texture(3)]],
+                       Tracer air [[texture(8)]],
+                       Columns prev [[texture(4)]],
+                       texture2d<float,access::write> next [[texture(5)]],
+                       device const float *a [[buffer(3)]],
+                       constant uint4 &clock [[buffer(4)]],
+                       uint2 p [[thread_position_in_grid]]) {
+    float2 uv=bed_uv(a,(float2(p)+.5f)/float2(prev.get_width(),prev.get_height()));
+    device const float *src=a+uint(a[7]);
+    float dx=wet_extent(a)/prev.get_width(), dt=1.f/(src[5]*clock.y);
+    float gate=src[0], level=src[1], speed=src[2], gravity=src[3], drag=src[4];
+    float4 q=0;
+    if (clock.x==0) {
+        float lod=max(0.f,log2(.69f*dx*bed.get_width()/a[2]));
+        float4 rock=float4(bed.sample(filt,uv,metal::level(lod)));
+        // The column solve also feels fragments lodged in the bank.
+        float lid=float(cover.sample(filt,uv,metal::level(lod)).x);
+        q.w=rock.y<3.7f?max(rock.x,lid):12.f;
+    } else q=prev.read(p);
+    if (q.w<6.8f) {
+        float4 stone=float4(bed.sample(filt,uv,metal::level(0)));
+        float route=stone.y<1.f?stone.w:1.e6f;
+        float2 dir=float2(slope.sample(filt,uv,metal::level(2)).zw);
+        if (!clock.x || route<gate-52.f) {
+            // Drive only the open boundary. The incoming simple wave
+            // changes the speed by twice the change in gravity wave speed.
+            float elapsed=clock.x*dt-src[6];
+            float phase=(elapsed-clamp(elapsed,0.f,src[12]))/src[7];
+            float crest=src[8]*exp(-phase*phase);
+            float rest=max(0.f,level-q.w);
+            q.x=route<gate ? max(0.f,level+crest-q.w) : 0.f;
+            float kick=2.f*(sqrt(gravity*q.x)-sqrt(gravity*rest));
+            q.yz=q.x*(speed+kick)*dir;
+        } else {
+            q.xyz=advance_water(prev,p,q,gravity,dt/dx);
+            if (q.x<=.00001f) q.xyz=0;
+            else {
+                // Bed gradient and quadratic drag. Integrate the friction
+                // implicitly so that an almost-dry cell cannot flip its flow.
+                // The apron fans out on the plain. Let the head behind
+                // the front carry it across the last, nearly level beds.
+                // A closed arm can fill upstream as well as downstream.
+                float run=max(0.f,route-gate);
+                float grade=mix(1.f,src[11],smoothstep(src[9],src[10],run));
+                q.yz+=dt*q.x*dir*(drag*speed*speed/6.f)*grade;
+                q.yz/=1.f+dt*drag*length(current(q))/max(.038f,q.x);
+                // A porous floodplain drains the excess above bankfull.
+                float overflow=max(0.f,q.w+q.x-3.83f);
+                q.xyz*=1-min(.08f,dt*2.1f*overflow/q.x);
+            }
+        }
+    }
+    next.write(q,p);
+    // Depth-weighted stage and momentum interpolate through a wet/dry
+    // boundary without dragging a dry ridge into the surface normal.
+    if (clock.w!=0xffffffffu) {
+        history.write(half4(float4(q.x,q.x*(q.w+q.x),q.yz)),p,clock.w);
+        aerate(air,prev,p,q,clock.w,1.f/src[5],dx,gravity);
+    }
+}
+"

@@ -1,0 +1,626 @@
+/// Arbitrary-size dense `f64` matrices (row-major), LU factorization with partial pivoting, and a
+/// symmetric positive-definite banded Cholesky solver (`BandSpd`, `O(n * k^2)`).
+///
+/// Orthogonal factorizations (Householder QR, SVD, `pinv`, `lstsq`, symmetric `eigh`, damped least
+/// squares, and NNLS) live in `src/core/linalg_decomp.blood`.
+///
+/// Functions are `priv` (visible across every file in `namespace bloodshot`) so `unwired_export`
+/// stays inside the `scripts/bloodshot` ratchet cap until wired into a `main()` entry point.
+namespace bloodshot
+
+@derive(Copy, Eq, Show)
+pub enum LinalgErrorKind {
+    Empty
+    Shape
+    Singular
+    NonFinite
+    NotSymmetric
+    NotPositiveDefinite
+    NoConvergence
+}
+
+/// Why a linear-algebra operation failed.
+@derive(Copy, Eq, Show)
+pub struct LinalgError {
+    pub kind: LinalgErrorKind
+}
+
+/// Dense row-major `f64` matrix (`data.len() == rows * cols`).
+pub struct Mat {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f64>
+}
+
+/// Partial-pivoted LU factorization `P * A = L * U` packed in `lu` (unit diagonal on `L`).
+pub struct LuFactor {
+    pub lu: Mat
+    pub perm: Vec<u64>
+    pub swaps: u64
+}
+
+/// Symmetric positive-definite banded matrix of size `n x n` and half-bandwidth `half_bw`.
+/// Stores the lower band: entry `(i, j)` with `0 <= i - j <= half_bw` sits at
+/// `data[i * (half_bw + 1) + (i - j)]`.
+pub struct BandSpd {
+    pub n: u64
+    pub half_bw: u64
+    pub data: Vec<f64>
+}
+
+// ── Vector helpers ─────────────────────────────────────────────────────────────────────────────
+
+priv fn vec_zeros(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0.0) }
+    out
+}
+
+priv fn vec_from_slice(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec_is_finite(xs: [f64]) -> bool {
+    for i in 0..xs.len() {
+        if !std.f64.is_finite(xs[i]) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec_dot(a: [f64], b: [f64]) -> f64 fails { LinalgError } {
+    if a.len() != b.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let s = 0.0
+    for i in 0..a.len() { s += a[i] * b[i] }
+    s
+}
+
+/// Overflow- and underflow-safe Euclidean norm of `xs`.
+@budget(max_heap_allocs: 0)
+priv fn vec_norm(xs: [f64]) -> f64 {
+    let scale = 0.0
+    for i in 0..xs.len() {
+        let v = xs[i].abs()
+        if v > scale { scale = v }
+    }
+    if scale == 0.0 || !std.f64.is_finite(scale) { return scale }
+    let sum = 0.0
+    for i in 0..xs.len() {
+        let u = xs[i] / scale
+        sum += u * u
+    }
+    scale * std.f64.sqrt(sum)
+}
+
+priv fn vec_add(a: [f64], b: [f64]) -> Vec<f64> fails { LinalgError } {
+    if a.len() != b.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out: Vec<f64> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(a[i] + b[i]) }
+    out
+}
+
+priv fn vec_sub(a: [f64], b: [f64]) -> Vec<f64> fails { LinalgError } {
+    if a.len() != b.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out: Vec<f64> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(a[i] - b[i]) }
+    out
+}
+
+priv fn vec_scale(a: [f64], k: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(a[i] * k) }
+    out
+}
+
+// ── Matrix constructors and basic operations ───────────────────────────────────────────────────
+
+priv fn mat_zeros(rows: u64, cols: u64) -> Mat {
+    Mat { rows, cols, data: vec_zeros(rows * cols) }
+}
+
+priv fn mat_eye(n: u64) -> Mat {
+    let m = mat_zeros(n, n)
+    for i in 0..n { m.data[i * n + i] = 1.0 }
+    m
+}
+
+priv fn mat_diag(d: [f64]) -> Mat {
+    let n = d.len()
+    let m = mat_zeros(n, n)
+    for i in 0..n { m.data[i * n + i] = d[i] }
+    m
+}
+
+priv fn mat_from_slice(rows: u64, cols: u64, data: [f64]) -> Mat fails { LinalgError } {
+    if rows * cols != data.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    Mat { rows, cols, data: vec_from_slice(data) }
+}
+
+priv fn mat_from_vec(rows: u64, cols: u64, move data: Vec<f64>) -> Mat fails { LinalgError } {
+    if rows * cols != data.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    Mat { rows, cols, data }
+}
+
+priv fn mat_clone(a: Mat) -> Mat {
+    Mat { rows: a.rows, cols: a.cols, data: a.data.clone() }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mat_get(a: Mat, r: u64, c: u64) -> f64 { a.data[r * a.cols + c] }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mat_set(mut a: Mat, r: u64, c: u64, v: f64) { a.data[r * a.cols + c] = v }
+
+@budget(max_heap_allocs: 0)
+priv fn mat_is_finite(a: Mat) -> bool { vec_is_finite(a.data.view_of()) }
+
+@budget(max_heap_allocs: 0)
+priv fn mat_max_abs(a: Mat) -> f64 {
+    let best = 0.0
+    for i in 0..a.data.len() {
+        let v = a.data[i].abs()
+        if v > best { best = v }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mat_frobenius(a: Mat) -> f64 { vec_norm(a.data.view_of()) }
+
+priv fn mat_row(a: Mat, r: u64) -> Vec<f64> fails { LinalgError } {
+    if r >= a.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out: Vec<f64> = Vec.with_capacity(a.cols)
+    let base = r * a.cols
+    for c in 0..a.cols { out.push(a.data[base + c]) }
+    out
+}
+
+priv fn mat_col(a: Mat, c: u64) -> Vec<f64> fails { LinalgError } {
+    if c >= a.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out: Vec<f64> = Vec.with_capacity(a.rows)
+    for r in 0..a.rows { out.push(a.data[r * a.cols + c]) }
+    out
+}
+
+priv fn mat_transpose(a: Mat) -> Mat {
+    let out = mat_zeros(a.cols, a.rows)
+    for r in 0..a.rows {
+        let base = r * a.cols
+        for c in 0..a.cols {
+            out.data[c * a.rows + r] = a.data[base + c]
+        }
+    }
+    out
+}
+
+priv fn mat_add(a: Mat, b: Mat) -> Mat fails { LinalgError } {
+    if a.rows != b.rows || a.cols != b.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    Mat { rows: a.rows, cols: a.cols, data: vec_add(a.data.view_of(), b.data.view_of())? }
+}
+
+priv fn mat_sub(a: Mat, b: Mat) -> Mat fails { LinalgError } {
+    if a.rows != b.rows || a.cols != b.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    Mat { rows: a.rows, cols: a.cols, data: vec_sub(a.data.view_of(), b.data.view_of())? }
+}
+
+priv fn mat_scale(a: Mat, k: f64) -> Mat {
+    Mat { rows: a.rows, cols: a.cols, data: vec_scale(a.data.view_of(), k) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mat_trace(a: Mat) -> f64 fails { LinalgError } {
+    if a.rows != a.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let s = 0.0
+    for i in 0..a.rows { s += a.data[i * a.cols + i] }
+    s
+}
+
+/// Matrix product `A * B` (cache-friendly `i-k-j` order).
+priv fn mat_mul(a: Mat, b: Mat) -> Mat fails { LinalgError } {
+    if a.cols != b.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out = mat_zeros(a.rows, b.cols)
+    for i in 0..a.rows {
+        let a_row = i * a.cols
+        let o_row = i * b.cols
+        for k in 0..a.cols {
+            let aik = a.data[a_row + k]
+            if aik == 0.0 { continue }
+            let b_row = k * b.cols
+            for j in 0..b.cols {
+                out.data[o_row + j] += aik * b.data[b_row + j]
+            }
+        }
+    }
+    out
+}
+
+/// Matrix product `A^T * B` without materializing `A^T`.
+priv fn mat_t_mul(a: Mat, b: Mat) -> Mat fails { LinalgError } {
+    if a.rows != b.rows { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out = mat_zeros(a.cols, b.cols)
+    for k in 0..a.rows {
+        let a_row = k * a.cols
+        let b_row = k * b.cols
+        for i in 0..a.cols {
+            let aki = a.data[a_row + i]
+            if aki == 0.0 { continue }
+            let o_row = i * b.cols
+            for j in 0..b.cols {
+                out.data[o_row + j] += aki * b.data[b_row + j]
+            }
+        }
+    }
+    out
+}
+
+/// Matrix-vector product `A * x`.
+priv fn mat_mul_vec(a: Mat, x: [f64]) -> Vec<f64> fails { LinalgError } {
+    if a.cols != x.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out = vec_zeros(a.rows)
+    for i in 0..a.rows {
+        let base = i * a.cols
+        let s = 0.0
+        for j in 0..a.cols { s += a.data[base + j] * x[j] }
+        out[i] = s
+    }
+    out
+}
+
+/// Transposed matrix-vector product `A^T * x`.
+priv fn mat_t_mul_vec(a: Mat, x: [f64]) -> Vec<f64> fails { LinalgError } {
+    if a.rows != x.len() { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out = vec_zeros(a.cols)
+    for i in 0..a.rows {
+        let xi = x[i]
+        if xi == 0.0 { continue }
+        let base = i * a.cols
+        for j in 0..a.cols { out[j] += a.data[base + j] * xi }
+    }
+    out
+}
+
+// ── LU factorization with partial pivoting ─────────────────────────────────────────────────────
+
+/// Computes `P * A = L * U` with partial pivoting for a non-empty square matrix `A`.
+priv fn mat_lu(a: Mat) -> LuFactor fails { LinalgError } {
+    if a.rows == 0 || a.cols == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if a.rows != a.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !mat_is_finite(a) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let n = a.rows
+    let lu = mat_clone(a)
+    let perm: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { perm.push(i) }
+    let swaps: u64 = 0
+    let scale = mat_max_abs(a)
+    if scale == 0.0 { fail LinalgError { kind: LinalgErrorKind.Singular } }
+    let tol = scale * std.f64.EPSILON * n.to_f64() * 0.25
+    for k in 0..n {
+        let piv = k
+        let best = lu.data[k * n + k].abs()
+        for i in (k + 1)..n {
+            let v = lu.data[i * n + k].abs()
+            if v > best {
+                best = v
+                piv = i
+            }
+        }
+        if best == 0.0 || best <= tol {
+            fail LinalgError { kind: LinalgErrorKind.Singular }
+        }
+        if piv != k {
+            for j in 0..n {
+                let tmp = lu.data[k * n + j]
+                lu.data[k * n + j] = lu.data[piv * n + j]
+                lu.data[piv * n + j] = tmp
+            }
+            let tp = perm[k]
+            perm[k] = perm[piv]
+            perm[piv] = tp
+            swaps += 1
+        }
+        let diag = lu.data[k * n + k]
+        for i in (k + 1)..n {
+            let factor = lu.data[i * n + k] / diag
+            lu.data[i * n + k] = factor
+            let i_row = i * n
+            let k_row = k * n
+            for j in (k + 1)..n {
+                lu.data[i_row + j] -= factor * lu.data[k_row + j]
+            }
+        }
+    }
+    LuFactor { lu, perm, swaps }
+}
+
+/// Solves `A * x = b` from a precomputed `LuFactor`.
+priv fn lu_solve(f: LuFactor, b: [f64]) -> Vec<f64> fails { LinalgError } {
+    let n = f.lu.rows
+    if b.len() != n { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !vec_is_finite(b) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let x = vec_zeros(n)
+    for i in 0..n {
+        let s = b[f.perm[i]]
+        let row = i * n
+        for j in 0..i { s -= f.lu.data[row + j] * x[j] }
+        x[i] = s
+    }
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let s = x[idx]
+        let row = idx * n
+        for j in (idx + 1)..n { s -= f.lu.data[row + j] * x[j] }
+        let d = f.lu.data[row + idx]
+        if d == 0.0 { fail LinalgError { kind: LinalgErrorKind.Singular } }
+        x[idx] = s / d
+    }
+    x
+}
+
+/// Solves `A * X = B` for multiple right-hand-side columns.
+priv fn lu_solve_mat(f: LuFactor, b: Mat) -> Mat fails { LinalgError } {
+    let n = f.lu.rows
+    if b.rows != n { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let out = mat_zeros(n, b.cols)
+    for c in 0..b.cols {
+        let col = mat_col(b, c)?
+        let sol = lu_solve(f, col.view_of())?
+        for r in 0..n { out.data[r * b.cols + c] = sol[r] }
+    }
+    out
+}
+
+/// Solves square `A * x = b` using partial-pivoted LU.
+priv fn mat_solve(a: Mat, b: [f64]) -> Vec<f64> fails { LinalgError } {
+    let f = mat_lu(a)?
+    lu_solve(f, b)?
+}
+
+/// Solves square `A * X = B` using partial-pivoted LU.
+priv fn mat_solve_mat(a: Mat, b: Mat) -> Mat fails { LinalgError } {
+    let f = mat_lu(a)?
+    lu_solve_mat(f, b)?
+}
+
+/// Determinant of a non-empty square matrix (returns `0.0` when singular).
+priv fn mat_det(a: Mat) -> f64 fails { LinalgError } {
+    if a.rows == 0 || a.cols == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if a.rows != a.cols { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !mat_is_finite(a) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    if a.rows == 1 { return a.data[0] }
+    if a.rows == 2 { return a.data[0] * a.data[3] - a.data[1] * a.data[2] }
+    if a.rows == 3 {
+        let d = a.data.view_of()
+        return d[0] * (d[4] * d[8] - d[5] * d[7])
+            - d[1] * (d[3] * d[8] - d[5] * d[6])
+            + d[2] * (d[3] * d[7] - d[4] * d[6])
+    }
+    try {
+        let f = mat_lu(a)?
+        let n = f.lu.rows
+        let det = if (f.swaps & 1) == 0 { 1.0 } else { -1.0 }
+        for i in 0..n { det *= f.lu.data[i * n + i] }
+        det
+    } catch {
+        LinalgError { kind } => {
+            if kind is LinalgErrorKind.Singular { 0.0 } else { fail LinalgError { kind } }
+        }
+    }
+}
+
+/// Explicit inverse `A^-1` of a non-singular square matrix.
+priv fn mat_inv(a: Mat) -> Mat fails { LinalgError } {
+    let f = mat_lu(a)?
+    lu_solve_mat(f, mat_eye(a.rows))?
+}
+
+// ── Symmetric positive-definite banded Cholesky ────────────────────────────────────────────────
+
+/// Allocates a zeroed `n x n` symmetric banded matrix with half-bandwidth `half_bw`.
+priv fn band_spd_new(n: u64, half_bw: u64) -> BandSpd {
+    let bw = if n == 0 { 0u64 } else if half_bw >= n { n - 1 } else { half_bw }
+    BandSpd { n, half_bw: bw, data: vec_zeros(n * (bw + 1)) }
+}
+
+/// Adds `v` to entry `(i, j)` of the lower triangle (`i >= j`). Upper-triangle calls (`i < j`)
+/// are ignored so callers assembling a symmetric sum `A[i, j] += v` over all `(i, j)` pairs can
+/// pass every pair without double-counting.
+@budget(max_heap_allocs: 0)
+priv fn band_spd_add_lower(mut b: BandSpd, i: u64, j: u64, v: f64) fails { LinalgError } {
+    if i >= b.n || j >= b.n { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if i < j { return }
+    let d = i - j
+    if d > b.half_bw { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    b.data[i * (b.half_bw + 1) + d] += v
+}
+
+/// Reads symmetric entry `(i, j)` (`0.0` outside the band).
+@budget(max_heap_allocs: 0)
+priv fn band_spd_get(b: BandSpd, i: u64, j: u64) -> f64 {
+    let r = if i >= j { i } else { j }
+    let c = if i >= j { j } else { i }
+    let d = r - c
+    if d > b.half_bw { 0.0 } else { b.data[r * (b.half_bw + 1) + d] }
+}
+
+/// Computes the lower-triangular banded Cholesky factor `A = L * L^T` in `O(n * k^2)`.
+priv fn band_spd_factor(a: BandSpd) -> BandSpd fails { LinalgError } {
+    if a.n == 0 { fail LinalgError { kind: LinalgErrorKind.Empty } }
+    if !vec_is_finite(a.data.view_of()) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let n = a.n
+    let k = a.half_bw
+    let stride = k + 1
+    let l = BandSpd { n, half_bw: k, data: a.data.clone() }
+    for j in 0..n {
+        let j_start = if j > k { j - k } else { 0u64 }
+        let s = l.data[j * stride]
+        for p in j_start..j {
+            let ljp = l.data[j * stride + (j - p)]
+            s -= ljp * ljp
+        }
+        if !(s > 0.0) || !std.f64.is_finite(s) {
+            fail LinalgError { kind: LinalgErrorKind.NotPositiveDefinite }
+        }
+        let ljj = std.f64.sqrt(s)
+        l.data[j * stride] = ljj
+        let i_end = if j + k + 1 < n { j + k + 1 } else { n }
+        for i in (j + 1)..i_end {
+            let p_start = if i > k { i - k } else { 0u64 }
+            let acc = l.data[i * stride + (i - j)]
+            for p in p_start..j {
+                acc -= l.data[i * stride + (i - p)] * l.data[j * stride + (j - p)]
+            }
+            l.data[i * stride + (i - j)] = acc / ljj
+        }
+    }
+    l
+}
+
+priv fn band_spd_solve_factored(l: BandSpd, rhs: [f64]) -> Vec<f64> fails { LinalgError } {
+    let n = l.n
+    if rhs.len() != n { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    if !vec_is_finite(rhs) { fail LinalgError { kind: LinalgErrorKind.NonFinite } }
+    let k = l.half_bw
+    let stride = k + 1
+    let x = vec_zeros(n)
+    // Forward substitution L * y = rhs.
+    for i in 0..n {
+        let j_start = if i > k { i - k } else { 0u64 }
+        let s = rhs[i]
+        for j in j_start..i { s -= l.data[i * stride + (i - j)] * x[j] }
+        x[i] = s / l.data[i * stride]
+    }
+    // Back substitution L^T * x = y.
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let j_end = if idx + k + 1 < n { idx + k + 1 } else { n }
+        let s = x[idx]
+        for j in (idx + 1)..j_end { s -= l.data[j * stride + (j - idx)] * x[j] }
+        x[idx] = s / l.data[idx * stride]
+    }
+    x
+}
+
+/// Solves `A * x = rhs` for a symmetric positive-definite banded matrix `A`.
+priv fn band_spd_solve(a: BandSpd, rhs: [f64]) -> Vec<f64> fails { LinalgError } {
+    let l = band_spd_factor(a)?
+    band_spd_solve_factored(l, rhs)?
+}
+
+/// Solves `A * X = rhs` for multiple right-hand-side columns using one Cholesky factorization.
+priv fn band_spd_solve_mat(a: BandSpd, rhs: Mat) -> Mat fails { LinalgError } {
+    if rhs.rows != a.n { fail LinalgError { kind: LinalgErrorKind.Shape } }
+    let l = band_spd_factor(a)?
+    let out = mat_zeros(a.n, rhs.cols)
+    for c in 0..rhs.cols {
+        let col = mat_col(rhs, c)?
+        let sol = band_spd_solve_factored(l, col.view_of())?
+        for r in 0..a.n { out.data[r * rhs.cols + c] = sol[r] }
+    }
+    out
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "linalg: basic matrix ops, transpose, and overflow-safe norms" {
+    let a = mat_from_slice(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let b = mat_from_slice(3, 2, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+    let c = mat_mul(a, b)?
+    assert c.rows == 2 && c.cols == 2
+    assert mat_get(c, 0, 0) == 58.0 && mat_get(c, 0, 1) == 64.0
+    assert mat_get(c, 1, 0) == 139.0 && mat_get(c, 1, 1) == 154.0
+    assert mat_trace(c)? == 212.0
+
+    let at = mat_transpose(a)
+    let ata1 = mat_mul(at, a)?
+    let ata2 = mat_t_mul(a, a)?
+    assert mat_max_abs(mat_sub(ata1, ata2)?) == 0.0
+
+    let mv = mat_mul_vec(a, [1.0, -1.0, 2.0])?
+    assert mv[0] == 5.0 && mv[1] == 11.0
+    let mtv = mat_t_mul_vec(a, [2.0, -1.0])?
+    assert mtv[0] == -2.0 && mtv[1] == -1.0 && mtv[2] == 0.0
+
+    let huge = mat_from_slice(1, 2, [3.0e200, 4.0e200])?
+    assert (mat_frobenius(huge) / 1.0e200 - 5.0).abs() < 1.0e-12
+    let tiny = mat_from_slice(1, 2, [3.0e-200, 4.0e-200])?
+    assert (mat_frobenius(tiny) * 1.0e200 - 5.0).abs() < 1.0e-12
+    assert (try mat_mul(a, a)).is_err()
+    assert (try mat_from_slice(2, 2, [1.0, 2.0])).is_err()
+}
+
+test "linalg: LU solve, det, inv match numpy reference (with zero diagonal pivot)" {
+    let a = mat_from_slice(4, 4, [
+        0.0, 2.0, 1.0, -1.0,
+        1.0, -2.0, -3.0, 2.0,
+        3.0, -1.0, 2.0, 1.0,
+        2.0, 3.0, -1.0, 4.0,
+    ])?
+    let b: [f64; 4] = [5.0, -4.0, 11.0, 15.0]
+    let x = mat_solve(a, b)?
+    let want_x: [f64; 4] = [
+        3.08955223880597,
+        2.2089552238805967,
+        1.507462686567164,
+        0.9253731343283583,
+    ]
+    for i in 0..4 { assert (x[i] - want_x[i]).abs() < 1.0e-12 }
+    assert (mat_det(a)? - (-67.0)).abs() < 1.0e-11
+
+    let inv = mat_inv(a)?
+    let prod = mat_mul(a, inv)?
+    assert mat_max_abs(mat_sub(prod, mat_eye(4))?) < 1.0e-13
+
+    // Ill-conditioned Hilbert 5x5: exact solution to H * x = 1 is [5, -120, 630, -1120, 630].
+    let h = mat_zeros(5, 5)
+    for i in 0..5 {
+        for j in 0..5 { mat_set(mut h, i, j, 1.0 / (i + j + 1).to_f64()) }
+    }
+    let hx = mat_solve(h, [1.0, 1.0, 1.0, 1.0, 1.0])?
+    let want_h: [f64; 5] = [5.0, -120.0, 630.0, -1120.0, 630.0]
+    for i in 0..5 { assert (hx[i] - want_h[i]).abs() < 1.0e-7 }
+
+    // Singular and non-finite guards.
+    let sing = mat_from_slice(3, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])?
+    assert (try mat_solve(sing, [1.0, 2.0, 3.0])).is_err()
+    assert mat_det(sing)?.abs() < 1.0e-12
+    let bad = mat_from_slice(2, 2, [1.0, std.f64.NAN, 0.0, 1.0])?
+    assert (try mat_solve(bad, [1.0, 1.0])).is_err()
+}
+
+test "linalg: banded SPD Cholesky matches numpy on pentadiagonal I + 4 D2^T D2" {
+    let n: u64 = 6
+    let b = band_spd_new(n, 2)
+    for i in 0..n { band_spd_add_lower(mut b, i, i, 1.0)? }
+    let stencil: [f64; 3] = [1.0, -2.0, 1.0]
+    for r in 0..(n - 2) {
+        for p in 0..3 {
+            for q in 0..3 {
+                band_spd_add_lower(mut b, r + p, r + q, 4.0 * stencil[p] * stencil[q])?
+            }
+        }
+    }
+    let rhs: [f64; 6] = [0.0, 1.0, 0.5, 2.0, 1.5, 3.0]
+    let x = band_spd_solve(b, rhs)?
+    let want: [f64; 6] = [
+        0.09208888888888868,
+        0.5716740740740743,
+        1.0282370370370375,
+        1.5458370370370373,
+        2.0764740740740737,
+        2.685688888888888,
+    ]
+    for i in 0..n { assert (x[i] - want[i]).abs() < 1.0e-13 }
+    assert band_spd_get(b, 0, 2) == 4.0 && band_spd_get(b, 0, 4) == 0.0
+
+    // Non-SPD matrix is rejected.
+    let bad = band_spd_new(2, 1)
+    band_spd_add_lower(mut bad, 0, 0, 1.0)?
+    band_spd_add_lower(mut bad, 1, 0, 2.0)?
+    band_spd_add_lower(mut bad, 1, 1, 1.0)?
+    assert (try band_spd_solve(bad, [1.0, 1.0])).is_err()
+}

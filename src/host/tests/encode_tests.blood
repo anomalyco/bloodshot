@@ -1,0 +1,455 @@
+/// Tests for the streaming encoders (`src/host/encode.blood`): the ffmpeg argument builder and the
+/// AVAssetWriter round trip.
+namespace bloodshot
+
+priv fn args_contains(args: [str], needle: str) -> bool {
+    for a in args {
+        if a == needle { return true }
+    }
+    false
+}
+
+priv fn args_has_pair(args: [str], key: str, val: str) -> bool {
+    if args.len < 2 { return false }
+    for i in 0..(args.len - 1) {
+        if args[i] == key && args[i + 1] == val { return true }
+    }
+    false
+}
+
+test "bloodshot.time-encode-blur: ffmpeg args drop -shortest, tag bt709+colr, mix multi-audio, honor audio_skip_ns" {
+    let spec = CanvasSpec.hd1080p60()
+    let clips: Vec<AudioClip> = [
+        AudioClip { id: ClipId { raw: 0u32 }, path: "voice.wav", start_ns: 0, gain_db: 0.0 },
+        AudioClip { id: ClipId { raw: 1u32 }, path: "sfx.wav", start_ns: ms(2000), gain_db: -6.0 },
+    ]
+    let opts = RenderOptions {
+        format: Format.Mp4H264
+        backend: Backend.Ffmpeg
+        audio_skip_ns: ms(1500)
+        ..RenderOptions {}
+    }
+    let cmd = build_ffmpeg_cmd("out.mp4", spec, clips.view_of(), opts)
+    let av = cmd.args.view_of()
+
+    // -shortest must be deleted.
+    assert !args_contains(av, "-shortest")
+
+    // Unified BT.709 matrix + transfer + range + write_colr on MP4 (matches AVFoundation).
+    // x264 can take its VUI from the filtered frame, overriding the stream options.
+    let matrix = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    let tags = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    assert args_has_pair(av, "-vf", "$matrix+error_diffusion,format=yuv420p,$tags")
+    assert args_has_pair(av, "-color_range", "tv")
+    assert args_has_pair(av, "-color_primaries", "bt709")
+    assert args_has_pair(av, "-color_trc", "bt709")
+    assert args_has_pair(av, "-colorspace", "bt709")
+    assert args_has_pair(av, "-movflags", "+faststart+write_colr")
+
+    // Both audio inputs present, voice seeked by 1.5s, sfx delayed by 500ms with -6.00dB and amix.
+    assert args_has_pair(av, "-i", "voice.wav")
+    assert args_has_pair(av, "-i", "sfx.wav")
+    assert args_has_pair(av, "-ss", "1.500000000")
+    assert args_contains(av, "-filter_complex")
+    let found_amix = false
+    for a in av {
+        if a.contains("amix=inputs=2") && a.contains("normalize=0") && a.contains("adelay=24000S:all=1") && a.contains("volume=-6.00dB") {
+            found_amix = true
+        }
+    }
+    assert found_amix
+
+    // A delay of a single 48 kHz sample survives the cut. One frame at
+    // 60 fps is exactly 800 stereo pairs, not a delay rounded to 17 ms.
+    clips[1].start_ns = opts.audio_skip_ns + 20_833
+    let just_after = build_ffmpeg_cmd("one.mp4", spec, clips.view_of(), opts)
+    let aligned = false
+    for a in just_after.args.view_of() {
+        if a.contains("adelay=1S:all=1") { aligned = true }
+    }
+    assert aligned
+    clips[1].start_ns = opts.audio_skip_ns + frame_to_ns(1,spec.fps)
+    let one_frame = build_ffmpeg_cmd("frame.mp4", spec, clips.view_of(), opts)
+    aligned = false
+    for a in one_frame.args.view_of() {
+        if a.contains("adelay=800S:all=1") { aligned = true }
+    }
+    assert aligned
+
+    // HEVC MP4 also gets unified BT.709 matrix + transfer + range + write_colr tags.
+    let hevc_cmd = build_ffmpeg_cmd("out.hevc.mp4", spec, [], RenderOptions { format: Format.Mp4Hevc })
+    let hv = hevc_cmd.args.view_of()
+    assert args_has_pair(hv, "-color_range", "tv")
+    assert args_has_pair(hv, "-color_primaries", "bt709")
+    assert args_has_pair(hv, "-color_trc", "bt709")
+    assert args_has_pair(hv, "-colorspace", "bt709")
+    assert args_has_pair(hv, "-movflags", "+faststart+write_colr")
+    // Transparent WebM unpremultiplies Metal premultiplied BGRA before straight-alpha yuva420p encode.
+    let webm_cmd = build_ffmpeg_cmd("out.webm", spec, [], RenderOptions { format: Format.WebmVp9, transparent: true })
+    let alpha_filter = if std.os.target_os() == 0u8 {
+        let f: str = "format=gbrap16le,zscale=transferin=iec61966-2-1:transfer=linear,unpremultiply=inplace=1,"
+        f.push("zscale=transferin=linear:transfer=iec61966-2-1,format=gbrap16le,")
+        f.push("scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int")
+        move f
+    } else {
+        "unpremultiply=inplace=1,scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    }
+    assert args_has_pair(webm_cmd.args.view_of(), "-vf", alpha_filter)
+    // Exact video_dur_ns trims ffmpeg audio to match AVFoundation duration (A1 parity).
+    let trim_cmd = build_ffmpeg_cmd("out.mp4", spec, clips.view_of(),
+        RenderOptions { format: Format.Mp4H264, backend: Backend.Ffmpeg, video_dur_ns: ms(9400) })
+    let found_trim = false
+    for a in trim_cmd.args.view_of() {
+        if a.contains("apad,atrim=end=9.400000000") { found_trim = true }
+    }
+    assert found_trim
+}
+
+test "bloodshot.time-encode-blur: av_last_error reports failure detail on invalid open" {
+    provide { Host } {
+        let empty = std.bytes.Bytes.with_capacity(0)
+        let h = Host.av_open_ex(empty.view_of(), 0, 0, 0, 0, 0, 17, 0, empty.view_of())
+        assert h == 0
+        let msg = c_last_error_str(HostErrorChannel.Av)
+        assert msg.len > 0
+    }
+}
+
+priv struct EncClipJob {
+    spec: CanvasSpec
+    opts: RenderOptions
+    frames: u64
+}
+
+priv fn encode_test_clip(
+    out_path: str,
+    clips: [AudioClip],
+    fsl: [u8],
+    job: EncClipJob,
+) -> bool needs { std.sys.Fs, std.sys.Process, Host } {
+    let open_res: Option<Encoder> = try { .Some(Encoder.open(out_path, job.spec, clips, job.opts)?) } catch {
+        Error { .. } => .None
+    }
+    let Option.Some(enc) = open_res else { return false }
+    let write_failed = false
+    for _ in 0..job.frames {
+        let ok = try { enc.write_frame(fsl)?; true } catch { Error { .. } => false }
+        if !ok {
+            write_failed = true
+            break
+        }
+    }
+    if write_failed {
+        enc.abort()
+        return false
+    }
+    try { enc.close()?; true } catch { Error { .. } => false }
+}
+
+test "bloodshot.time-encode-blur: platform encoder encodes H264/HEVC/ProRes4444 with multi-WAV mix and audio_skip_ns" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target") ?? ()
+        let base = "target/bloodshot_encode_roundtrip_test"
+        let wav_a = "$base.a.wav"
+        let wav_b = "$base.b.wav"
+        let mp4_h264 = "$base.h264.mp4"
+        let mp4_hevc = "$base.hevc.mp4"
+        let mov_pr = "$base.prores.mov"
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32)
+            height_px: EvenPx(64u32)
+            fps: Fps(30u32)
+            scale: BackingScale.OneX
+            theme: ui.tokens.Theme.Dark
+            shutter_samples: SubSamples(1u8)
+            shutter_deg: ShutterDeg(180u16)
+        }
+        let tone_a = synthesize_sine_stereo(48000u32, 0.35, 440.0, 0.25)
+        let tone_b = synthesize_sine_stereo(48000u32, 0.15, 880.0, 0.25)
+        let wrote_ok = try {
+            write_wav_i16(wav_a, tone_a)?
+            write_wav_i16(wav_b, tone_b)?
+            true
+        } catch { Error { .. } => false }
+        assert wrote_ok
+
+        let frame_buf: buf<u8> = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let total_px: u64 = 4096
+        for i in 0..total_px {
+            std.buf.set(mut frame_buf, i * 4 + 0, 12u8)
+            std.buf.set(mut frame_buf, i * 4 + 1, 10u8)
+            std.buf.set(mut frame_buf, i * 4 + 2, 10u8)
+            std.buf.set(mut frame_buf, i * 4 + 3, 255u8)
+        }
+        let fsl = std.buf.slice<u8>(frame_buf, 0, spec.frame_bytes())
+
+        let clips: Vec<AudioClip> = [
+            AudioClip { id: ClipId { raw: 0u32 }, path: wav_a.clone(), start_ns: 0, gain_db: 0.0 },
+            AudioClip { id: ClipId { raw: 1u32 }, path: wav_b.clone(), start_ns: ms(100), gain_db: -3.0 },
+        ]
+
+        let backend = if std.os.target_os() != 1u8 { Backend.Ffmpeg } else { Backend.AvFoundation }
+        // H.264 with multi-clip WAV mix + 100ms audio_skip_ns + CRF 20.
+        assert encode_test_clip(mp4_h264, clips.view_of(), fsl, EncClipJob {
+            spec
+            opts: RenderOptions { format: Format.Mp4H264, backend, crf: 20u8, audio_skip_ns: ms(100) }
+            frames: 6
+        })
+
+        // HEVC with CRF 22.
+        assert encode_test_clip(mp4_hevc, [], fsl, EncClipJob {
+            spec
+            opts: RenderOptions { format: Format.Mp4Hevc, backend, crf: 22u8 }
+            frames: 4
+        })
+
+        // ProRes 4444 transparent MOV (PremultipliedAlpha).
+        assert encode_test_clip(mov_pr, [], fsl, EncClipJob {
+            spec
+            opts: RenderOptions { format: Format.MovProRes4444, backend, transparent: true }
+            frames: 4
+        })
+
+        // Verify all outputs exist and temp .mix.wav was cleaned up.
+        assert std.sys.Fs.exists(mp4_h264) ?? false
+        assert std.sys.Fs.exists(mp4_hevc) ?? false
+        assert std.sys.Fs.exists(mov_pr) ?? false
+        assert !(std.sys.Fs.exists("$mp4_h264.bloodshot-tmp.mp4.mix.wav") ?? true)
+
+        std.sys.Fs.remove(wav_a) ?? ()
+        std.sys.Fs.remove(wav_b) ?? ()
+        std.sys.Fs.remove(mp4_h264) ?? ()
+        std.sys.Fs.remove(mp4_hevc) ?? ()
+        std.sys.Fs.remove(mov_pr) ?? ()
+    }
+}
+
+test "bloodshot.encode: 10-bit HEVC and AV1 formats infer from paths and emit bt709 10-bit ffmpeg args" {
+    assert format_from_path("a.10bit.mp4") is Format.Mp4Hevc10
+    assert format_from_path("a.hevc10.mp4") is Format.Mp4Hevc10
+    assert format_from_path("a.av1.mp4") is Format.Mp4Av1
+    let spec = CanvasSpec.hd1080p60()
+    let none: Vec<AudioClip> = []
+    let hv = build_ffmpeg_cmd("o.mp4", spec, none.view_of(),
+        RenderOptions { format: Format.Mp4Hevc10, backend: Backend.Ffmpeg, ..RenderOptions {} })
+    assert args_has_pair(hv.args.view_of(), "-pix_fmt", "yuv420p10le")
+    assert args_has_pair(hv.args.view_of(), "-c:v", "libx265")
+    assert args_has_pair(hv.args.view_of(), "-tag:v", "hvc1")
+    assert args_has_pair(hv.args.view_of(), "-colorspace", "bt709")
+    let av = build_ffmpeg_cmd("o.mp4", spec, none.view_of(),
+        RenderOptions { format: Format.Mp4Av1, backend: Backend.Ffmpeg, film_grain: 8u8, ..RenderOptions {} })
+    assert args_has_pair(av.args.view_of(), "-c:v", "libsvtav1")
+    assert args_has_pair(av.args.view_of(), "-pix_fmt", "yuv420p10le")
+    assert args_has_pair(av.args.view_of(), "-svtav1-params", "film-grain=8:film-grain-denoise=0:enable-overlays=1:tune=0:aq-mode=2")
+    assert args_has_pair(av.args.view_of(), "-color_trc", "bt709")
+}
+
+priv shareable extern service AvTestProbeHost {
+    fn gui_available() -> u64 = "bloodshot_av_gui_available"
+    fn set_headless(force: u64) = "bloodshot_av_set_headless_for_test"
+}
+
+priv fn run_p0_m1_clip(
+    out_path: str,
+    clips: [AudioClip],
+    fsl: [u8],
+    job: EncClipJob,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Process, Host } {
+    let open_res: Option<Encoder> = try { .Some(Encoder.open(out_path, job.spec, clips, job.opts)?) } catch {
+        Error { .. } => .None
+    }
+    let Option.Some(enc) = open_res else { return .None }
+    let h = if encoder_is_ffmpeg(enc) { 0u64 } else { enc.native_av_handle() }
+    let write_failed = false
+    for _ in 0..job.frames {
+        let ok = try { enc.write_frame(fsl)?; true } catch { Error { .. } => false }
+        if !ok { write_failed = true; break }
+    }
+    if write_failed {
+        enc.abort()
+        return .None
+    }
+    if (try { enc.close()?; true } catch { Error { .. } => false }) { .Some(h) } else { .None }
+}
+
+test "bloodshot.encode.p0_m1: headless non-Aqua Backend.Auto falls back to FfmpegPipe and direct C WAV feeder rejects bad RIFF" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host, AvTestProbeHost } {
+        std.sys.Fs.make_dir_all("target") ?? ()
+        let base = "target/bloodshot_p0_m1_headless_test"
+        let wav_ok = "$base.ok.wav"
+        let wav_bad = "$base.bad.wav"
+        let mp4_headless = "$base.headless.mp4"
+        let mp4_single = "$base.single.mp4"
+        let mp4_bad = "$base.bad.mp4"
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32)
+            height_px: EvenPx(64u32)
+            fps: Fps(30u32)
+            scale: BackingScale.OneX
+            theme: ui.tokens.Theme.Dark
+            shutter_samples: SubSamples(1u8)
+            shutter_deg: ShutterDeg(180u16)
+        }
+        let tone = synthesize_sine_stereo(48000u32, 0.30, 440.0, 0.25)
+        let wrote_wav = try { write_wav_i16(wav_ok, tone)?; true } catch { Error { .. } => false }
+        assert wrote_wav
+
+        let frame_buf: buf<u8> = std.buf.filled<u8>(spec.frame_bytes(), 32u8)
+        let fsl = std.buf.slice<u8>(frame_buf, 0, spec.frame_bytes())
+        let clips: Vec<AudioClip> = [
+            AudioClip { id: ClipId { raw: 0u32 }, path: wav_ok.clone(), start_ns: 0, gain_db: 0.0 },
+        ]
+
+        // 1. Simulated headless non-Aqua session: gui_available() == 0, Backend.Auto routes to ffmpeg (av_handle == 0).
+        AvTestProbeHost.set_headless(1)
+        let gui_forced = AvTestProbeHost.gui_available()
+        let hl_res = run_p0_m1_clip(mp4_headless, clips.view_of(), fsl, EncClipJob {
+            spec
+            opts: RenderOptions { format: Format.Mp4H264, backend: Backend.Auto }
+            frames: 4
+        })
+        AvTestProbeHost.set_headless(0)
+
+        assert gui_forced == 0 && hl_res == .Some(0u64)
+        assert std.sys.Fs.exists(mp4_headless) ?? false
+
+        // 2. Single-clip WAV (start_ns == 0, gain_db == 0) + audio_skip_ns feeds direct C RIFF/WAVE PCM -> AAC.
+        let backend = if std.os.target_os() != 1u8 { Backend.Ffmpeg } else { Backend.AvFoundation }
+        let sg_res = run_p0_m1_clip(mp4_single, clips.view_of(), fsl, EncClipJob {
+            spec
+            opts: RenderOptions { format: Format.Mp4H264, backend, audio_skip_ns: ms(50) }
+            frames: 6
+        })
+        assert sg_res is .Some(sh) && ((sh == 0) == (backend is Backend.Ffmpeg))
+        assert std.sys.Fs.exists(mp4_single) ?? false
+
+        // 3. Corrupt RIFF/WAVE header fails Backend.AvFoundation open cleanly with diagnostic and leaves no temp file.
+        let bad_wav_bytes: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 16u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8,
+            32u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let _ = std.sys.Fs.write(wav_bad, bad_wav_bytes) ?? ()
+        let bad_clips: Vec<AudioClip> = [
+            AudioClip { id: ClipId { raw: 0u32 }, path: wav_bad.clone(), start_ns: 0, gain_db: 0.0 },
+        ]
+        assert run_p0_m1_clip(mp4_bad, bad_clips.view_of(), fsl, EncClipJob {
+            spec
+            opts: RenderOptions { format: Format.Mp4H264, backend }
+            frames: 2
+        }) is .None
+        if backend is Backend.AvFoundation { assert c_last_error_str(HostErrorChannel.Av).contains("RIFF/WAVE") }
+        assert !(std.sys.Fs.exists("$mp4_bad.bloodshot-tmp.mp4") ?? true)
+
+        std.sys.Fs.remove(wav_ok) ?? ()
+        std.sys.Fs.remove(wav_bad) ?? ()
+        std.sys.Fs.remove(mp4_headless) ?? ()
+        std.sys.Fs.remove(mp4_single) ?? ()
+        std.sys.Fs.remove(mp4_bad) ?? ()
+    }
+}
+
+test "bloodshot.encode: GPU yuv420p eligibility and ffmpeg args skip CPU swscale" {
+    let spec = CanvasSpec.hd1080p60()
+    let deep_spec = CanvasSpec { deep: true, ..spec }
+    let none: Vec<AudioClip> = []
+    let h264 = RenderOptions { format: Format.Mp4H264, backend: Backend.Ffmpeg, crf: 18u8, ..RenderOptions {} }
+    let hevc = RenderOptions { format: Format.Mp4Hevc, backend: Backend.Ffmpeg, crf: 18u8, ..RenderOptions {} }
+    let is_mac = std.os.target_os() == 1u8
+
+    assert yuv420_capture(spec, h264) == is_mac
+    assert yuv420_capture(spec, hevc) == is_mac
+    assert yuv420_capture(spec, RenderOptions { backend: Backend.Auto, ..h264 }) == is_mac
+    // Fallbacks stay on BGRA/RGB48.
+    assert !yuv420_capture(deep_spec, h264)
+    assert !yuv420_capture(spec, RenderOptions { transparent: true, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { frame_hashes: true, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.Mp4Hevc10, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.Mp4Av1, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.MovProRes4444, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.MovLosslessRgb, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.MovLosslessRgb16, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.WebmVp9, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { format: Format.Gif, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { backend: Backend.Vaapi, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { backend: Backend.Nvenc, ..h264 })
+    assert !yuv420_capture(spec, RenderOptions { backend: Backend.MediaFoundation, ..h264 })
+
+    let tags = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    let cmd = build_ffmpeg_cmd_for("out.mp4", spec, none.view_of(), h264, true)
+    let av = cmd.args.view_of()
+    assert args_has_pair(av, "-pixel_format", "yuv420p")
+    assert args_has_pair(av, "-vf", tags)
+    assert args_has_pair(av, "-c:v", "libx264")
+    assert args_has_pair(av, "-preset", "medium")
+    assert args_has_pair(av, "-x264-params", "threads=12:rc-lookahead=20:sync-lookahead=4:lookahead-threads=3")
+    assert args_has_pair(av, "-crf", "18")
+    assert args_has_pair(av, "-pix_fmt", "yuv420p")
+    assert args_has_pair(av, "-color_range", "tv")
+    assert args_has_pair(av, "-color_primaries", "bt709")
+    assert args_has_pair(av, "-color_trc", "bt709")
+    assert args_has_pair(av, "-colorspace", "bt709")
+    assert args_has_pair(av, "-movflags", "+faststart+write_colr")
+    for a in av {
+        assert !a.contains("error_diffusion")
+        assert !a.contains("scale=")
+    }
+
+    // Hardware-pipe backends (Vaapi / Nvenc) stay on their existing nv12 filter graph.
+    let va = build_ffmpeg_cmd("out.mp4", spec, none.view_of(), RenderOptions { backend: Backend.Vaapi, ..h264 })
+    assert args_has_pair(va.args.view_of(), "-c:v", "h264_vaapi")
+    assert args_has_pair(va.args.view_of(), "-pixel_format", "bgra")
+    let nv = build_ffmpeg_cmd("out.mp4", spec, none.view_of(), RenderOptions { backend: Backend.Nvenc, ..h264 })
+    assert args_has_pair(nv.args.view_of(), "-c:v", "h264_nvenc")
+    assert args_has_pair(nv.args.view_of(), "-pixel_format", "bgra")
+}
+
+test "bloodshot.encode: AV_CAPTURE_YUV420P rejects odd dims and converts BT.709 TV-range deterministically" {
+    provide { Host } {
+        if std.os.target_os() != 1u8 {
+            assert Host.av_open_ex([], 64, 64, 60, AV_CAPTURE_YUV420P, 0, 0, 0, []) == 0
+            return
+        }
+        assert Host.av_open_ex([], 0, 0, 60, AV_CAPTURE_YUV420P, 0, 0, 0, []) == 0
+        assert Host.av_open_ex([], 65, 64, 60, AV_CAPTURE_YUV420P, 0, 0, 0, []) == 0
+        assert Host.av_open_ex([], 64, 65, 60, AV_CAPTURE_YUV420P, 0, 0, 0, []) == 0
+        assert Host.av_open_ex([], 16386, 64, 60, AV_CAPTURE_YUV420P, 0, 0, 0, []) == 0
+
+        let w = 8u64
+        let h = 4u64
+        let yuv_len = w * h * 3 / 2
+        let out_a: Vec<u8> = Vec.filled(yuv_len, 0u8)
+        let out_b: Vec<u8> = Vec.filled(yuv_len, 0u8)
+        let bgra: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+
+        let ha = Host.av_open_ex([], w, h, 60, AV_CAPTURE_YUV420P, 0, 0, 0, [])
+        assert ha != 0
+        // Reading before a canvas capture with no BGRA slice fails cleanly.
+        assert Host.av_read_captured(ha, [], mut out_a) == 0
+
+        // Pure black -> exact Y=16, U=128, V=128.
+        for i in 0..(w * h) { bgra[i * 4 + 3] = 255u8 }
+        assert Host.av_read_captured(ha, bgra.view_of(), mut out_a) == 1
+        assert out_a[0] == 16u8 && out_a[w * h] == 128u8 && out_a[w * h + (w * h) / 4] == 128u8
+
+        // Pure white -> exact Y=235, U=128, V=128.
+        for i in 0..(w * h) { bgra[i * 4] = 255u8; bgra[i * 4 + 1] = 255u8; bgra[i * 4 + 2] = 255u8 }
+        assert Host.av_read_captured(ha, bgra.view_of(), mut out_a) == 1
+        assert out_a[0] == 235u8 && out_a[w * h] == 128u8 && out_a[w * h + (w * h) / 4] == 128u8
+
+        // Saturated red (BGRA = 0, 0, 255, 255) -> BT.709 TV: Y=62.56 (62..63), Cb=102.34 (102..103), Cr=240.
+        for i in 0..(w * h) { bgra[i * 4] = 0u8; bgra[i * 4 + 1] = 0u8; bgra[i * 4 + 2] = 255u8 }
+        assert Host.av_read_captured(ha, bgra.view_of(), mut out_a) == 1
+        assert out_a[0] >= 62u8 && out_a[0] <= 63u8
+        assert out_a[w * h] >= 102u8 && out_a[w * h] <= 103u8
+        assert out_a[w * h + (w * h) / 4] == 240u8
+        assert Host.av_finish(ha) == 1
+
+        // Determinism across two fresh handles on the same frame index.
+        let h1 = Host.av_open_ex([], w, h, 60, AV_CAPTURE_YUV420P, 0, 0, 0, [])
+        let h2 = Host.av_open_ex([], w, h, 60, AV_CAPTURE_YUV420P, 0, 0, 0, [])
+        assert h1 != 0 && h2 != 0
+        assert Host.av_read_captured(h1, bgra.view_of(), mut out_a) == 1
+        assert Host.av_read_captured(h2, bgra.view_of(), mut out_b) == 1
+        for i in 0..yuv_len { assert out_a[i] == out_b[i] }
+        assert Host.av_finish(h1) == 1
+        assert Host.av_finish(h2) == 1
+    }
+}

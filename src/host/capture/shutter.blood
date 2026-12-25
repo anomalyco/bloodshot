@@ -1,0 +1,352 @@
+/// Linear-light motion-blur shutter configuration (`ShutterMode`, `BlurConfig`) and stateless
+/// 3-frame adaptive shutter sampling: probe snapshots measure per-frame displacement so static
+/// frames take one sample and fast motion takes up to the full Hann-weighted count.
+namespace bloodshot
+
+/// Shutter sampling strategy for `render_video_with` and `render_frame_gpu`.
+@derive(Copy, Eq, Show)
+pub enum ShutterMode {
+    /// Fixed sub-frame sample count (`1..=16`).
+    Fixed { samples: SubSamples }
+    /// Measure visible motion over three frames, within the current shot. A varying
+    /// custom shader or field gets at least four taps (`--shutter-samples auto`).
+    Auto
+}
+
+priv fn default_shutter_mode() -> ShutterMode { ShutterMode.Fixed { samples: SubSamples(1u8) } }
+
+/// Linear-light motion blur configuration (defaults to Hann kernel + motion-masked static IGN dither).
+@derive(Copy, Eq, Show)
+pub struct BlurConfig {
+    pub mode: ShutterMode = default_shutter_mode()
+    pub kernel: ShutterKernel = ShutterKernel.Hann
+    pub dither: bool = true
+}
+
+// ── Stateless 3-frame adaptive shutter sampling ──────────────────────────────────────────────────
+
+/// Effective 3-frame displacement (`L_eff = max(L(f), 0.88 * L(f-1), 0.88 * L(f+1))`) preventing
+/// harsh sample-count chatter across consecutive frames while staying strictly stateless.
+@inline @budget(max_heap_allocs: 0)
+pub fn effective_disp_3frame(l_prev: f32, l_cur: f32, l_next: f32) -> f32 {
+    let a = l_prev * 0.88
+    let b = l_next * 0.88
+    let m0 = if l_cur > a { l_cur } else { a }
+    if m0 > b { m0 } else { b }
+}
+
+/// Maps peak physical-pixel shutter displacement `l_eff_px` to `N in {1, 2, 4, 8, 16}`
+/// (strictly `1` when `l_eff_px < 0.35 px`).
+@inline @budget(max_heap_allocs: 0)
+pub fn adaptive_samples_for_disp(l_eff_px: f32) -> SubSamples {
+    if !(l_eff_px >= 0.35) {
+        SubSamples(1u8)
+    } else if l_eff_px < 2.0 {
+        SubSamples(2u8)
+    } else if l_eff_px < 6.0 {
+        SubSamples(4u8)
+    } else if l_eff_px < 14.0 {
+        SubSamples(8u8)
+    } else {
+        SubSamples(16u8)
+    }
+}
+
+@derive(Copy)
+priv struct ProbeMotion {
+    pixels: f32 = 0.0
+    animated: bool = false
+}
+
+/// Reusable scratch state for stateless 5-tap shutter displacement probing.
+/// Four slots span the three-frame window. Cache the measured distance and
+/// the shader flag together so a seek gives the same result as a warm pass.
+pub struct AdaptiveProbe {
+    pub stage: Stage
+    pub slab: ui.engine.Frame<PreviewMsg>
+    pub scratch: EvalScratch
+    pub fb: ui.engine.FrameBuffers
+    pub snap_base: ProbeSnap
+    pub snap_prev: ProbeSnap
+    pub snap_cur: ProbeSnap
+    pub cache_valid: [bool; 4]
+    pub cache_frame: [u64; 4]
+    pub cache_motion: [ProbeMotion; 4]
+}
+
+/// A probe for `tl` on `spec`'s canvas: the same eval harness the renderer evaluates taps on
+/// (`EvalHarness.for_spec`), plus the three snapshots and the 3-frame displacement cache.
+pub fn AdaptiveProbe.new(tl: CompiledTimeline, spec: CanvasSpec) -> AdaptiveProbe {
+    let (stage, slab, scratch, fb) = EvalHarness.for_spec(tl, spec).split()
+    AdaptiveProbe {
+        stage
+        slab
+        scratch
+        fb
+        snap_base: probe_snap_new()
+        snap_prev: probe_snap_new()
+        snap_cur: probe_snap_new()
+        cache_valid: [false; 4]
+        cache_frame: [0u64; 4]
+        cache_motion: [ProbeMotion {}; 4]
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn combine_adaptive_samples(l_prev: ProbeMotion, l_cur: ProbeMotion, l_next: ProbeMotion) -> SubSamples {
+    let n = adaptive_samples_for_disp(effective_disp_3frame(l_prev.pixels, l_cur.pixels, l_next.pixels))
+    // A custom kernel has no geometric velocity contract. Integrate a
+    // changing program at least four times, but trust a faster measured move.
+    if n < 4u8 && (l_cur.animated || l_prev.animated || l_next.animated) { SubSamples(4u8) } else { n }
+}
+
+/// Probes peak 4-corner physical-pixel displacement centered on `center_ns` using 5 evenly-spaced
+/// taps across `ShotWindow.at(scene.cuts, center_ns).span(center_ns, spec)`. Leaves the frame-keyed
+/// cache on `probe` untouched so sub-frame calls never alias frame-aligned entries.
+priv fn probe_motion_at_ns<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    frame: u64,
+    center_ns: u64,
+    text: T,
+    mut probe: AdaptiveProbe,
+) -> ProbeMotion needs { EvalPlace } {
+    if spec.shutter_deg == 0u16 { return ProbeMotion {} }
+    let step = frame_step_ns(spec.fps)
+    let open_ns = step * spec.shutter_deg.to_u64() / 360
+    if open_ns == 0 { return ProbeMotion {} }
+    let (t_open, t_close) = ShotWindow.at(scene.cuts, center_ns).span(center_ns, spec)
+    let span = t_close - t_open
+
+    let animated = false
+    let max_chord: f32 = 0.0
+    let sum_step: f32 = 0.0
+    for k in 0u64..5u64 {
+        let tk = t_open + (span * k) / 4
+        eval_scene_frame_single_with(
+            scene, frame, tk, text,
+            mut probe.stage, mut probe.slab, mut probe.scratch, mut probe.fb,
+        )
+        if k == 0 {
+            record_probe_snap(probe.slab.shown, probe.fb, probe.stage, mut probe.snap_base)
+            copy_probe_snap(probe.snap_base, mut probe.snap_prev)
+        } else {
+            record_probe_snap(probe.slab.shown, probe.fb, probe.stage, mut probe.snap_cur)
+            if shader_changed(probe.snap_base, probe.snap_cur) { animated = true }
+            let dc = max_snap_disp_pt(probe.snap_base, probe.snap_cur)
+            let ds = max_snap_disp_pt(probe.snap_prev, probe.snap_cur)
+            if dc > max_chord { max_chord = dc }
+            sum_step += ds
+            copy_probe_snap(probe.snap_cur, mut probe.snap_prev)
+        }
+    }
+    let disp_pt = if sum_step > max_chord { sum_step } else { max_chord }
+    ProbeMotion { pixels: disp_pt * spec.scale.factor().to_f32(), animated }
+}
+
+/// Probes peak 4-corner physical-pixel displacement `L(frame)` across `[t_open, t_close]` using
+/// 5 evenly-spaced taps (`k = 0..5`), each one `eval_scene_frame_single_into`: the renderer's
+/// own frame without the `auto_glide` lookahead, camera and layer transforms included. Strictly
+/// pure function of `(scene, spec, frame)`.
+priv fn probe_motion<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    frame: u64,
+    text: T,
+    mut probe: AdaptiveProbe,
+) -> ProbeMotion needs { EvalPlace } {
+    if spec.shutter_deg == 0u16 { return ProbeMotion {} }
+    let slot = frame & 3u64
+    if probe.cache_valid[slot] && probe.cache_frame[slot] == frame {
+        return probe.cache_motion[slot]
+    }
+    let pm = probe_motion_at_ns(scene, spec, frame, frame_to_ns(frame, spec.fps), text, mut probe)
+    probe.cache_valid[slot] = true
+    probe.cache_frame[slot] = frame
+    probe.cache_motion[slot] = pm
+    pm
+}
+
+/// Geometric motion only. The adaptive chooser also sees changes to
+/// shader inputs whose units the renderer cannot interpret as distances.
+priv fn probe_frame_displacement_px<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, frame: u64, text: T, mut probe: AdaptiveProbe,
+) -> f32 {
+    provide { NoHostPlace } { probe_motion(scene, spec, frame, text, mut probe).pixels }
+}
+
+/// Adaptive sample count in {1, 2, 4, 8, 16}, independent of seek order.
+priv fn choose_adaptive_samples_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, frame: u64, total_frames: u64, text: T, mut probe: AdaptiveProbe,
+) -> SubSamples needs { EvalPlace } {
+    if spec.shutter_deg == 0u16 {
+        return SubSamples(1u8)
+    }
+    let l_cur = probe_motion(scene, spec, frame, text, mut probe)
+    let shot = ShotWindow.at(scene.cuts, frame_to_ns(frame, spec.fps))
+    let l_prev = if frame > 0 && frame_to_ns(frame - 1, spec.fps) >= shot.first_ns {
+        probe_motion(scene, spec, frame - 1, text, mut probe)
+    } else {
+        ProbeMotion {}
+    }
+    let l_next = if frame + 1 < total_frames && frame_to_ns(frame + 1, spec.fps) <= shot.last_ns {
+        probe_motion(scene, spec, frame + 1, text, mut probe)
+    } else {
+        ProbeMotion {}
+    }
+    combine_adaptive_samples(l_prev, l_cur, l_next)
+}
+
+/// Adaptive sample count centered on an exact nanosecond timestamp `center_ns`.
+/// Delegates to `choose_adaptive_samples` on exact frame timestamps for bit-exact parity.
+pub fn choose_adaptive_samples<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, frame: u64, total_frames: u64, text: T, mut probe: AdaptiveProbe,
+) -> SubSamples {
+    provide { NoHostPlace } { choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe) }
+}
+
+pub fn choose_adaptive_samples_host<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, frame: u64, total_frames: u64, win: ui.Window, mut probe: AdaptiveProbe,
+) -> SubSamples needs { ui.WindowHost } {
+    provide { LiveHostPlace(win) } { choose_adaptive_samples_with(scene, spec, frame, total_frames, ui.OutlineText {}, mut probe) }
+}
+
+priv fn choose_adaptive_samples_at_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, center_ns: u64, total_frames: u64, text: T, mut probe: AdaptiveProbe,
+) -> SubSamples needs { EvalPlace } {
+    let frame = ns_to_frame(center_ns, spec.fps)
+    if center_ns == frame_to_ns(frame, spec.fps) {
+        return choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe)
+    }
+    if spec.shutter_deg == 0u16 {
+        return SubSamples(1u8)
+    }
+    let step = frame_step_ns(spec.fps)
+    let shot = ShotWindow.at(scene.cuts, center_ns)
+    let l_cur = probe_motion_at_ns(scene, spec, frame, center_ns, text, mut probe)
+    let l_prev = if center_ns >= step && center_ns - step >= shot.first_ns {
+        let t_prev = center_ns - step
+        probe_motion_at_ns(scene, spec, ns_to_frame(t_prev, spec.fps), t_prev, text, mut probe)
+    } else {
+        ProbeMotion {}
+    }
+    let l_next = if step <= std.u64.MAX - center_ns {
+        let t_next = center_ns + step
+        let f_next = ns_to_frame(t_next, spec.fps)
+        if f_next < total_frames && t_next <= shot.last_ns {
+            probe_motion_at_ns(scene, spec, f_next, t_next, text, mut probe)
+        } else {
+            ProbeMotion {}
+        }
+    } else {
+        ProbeMotion {}
+    }
+    combine_adaptive_samples(l_prev, l_cur, l_next)
+}
+
+priv fn choose_adaptive_samples_at<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, center_ns: u64, total_frames: u64, text: T, mut probe: AdaptiveProbe,
+) -> SubSamples {
+    provide { NoHostPlace } { choose_adaptive_samples_at_with(scene, spec, center_ns, total_frames, text, mut probe) }
+}
+
+priv fn choose_adaptive_samples_at_host<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, center_ns: u64, total_frames: u64, win: ui.Window, mut probe: AdaptiveProbe,
+) -> SubSamples needs { ui.WindowHost } {
+    provide { LiveHostPlace(win) } { choose_adaptive_samples_at_with(scene, spec, center_ns, total_frames, ui.OutlineText {}, mut probe) }
+}
+
+// ── Unit tests ──────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct TestMovingRig {
+    move_track: TrackId
+}
+
+impl Painter for TestMovingRig {
+    fn draw(rig: TestMovingRig, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let x = st.at(rig.move_track, s)
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.tone(ui.tokens.Tone.Base).rgb, 1.0)), pad: ui.Insets.all(24.0) })
+        v.col("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 0.0 }) { mut v =>
+            v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: 220.0 }, h: ui.Sizing.Fixed { pt: 48.0 }, gap: 0.0 }) { mut v =>
+                let txt_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(ui.tokens.Theme.Dark.ink(ui.tokens.Ink.Title).rgb, 1.0)) })
+                v.text("lbl", "Hello \"JSON\"", txt_st)
+            }
+        }
+        st.under.push(ui.engine.quad(
+            ui.Rect.new(x, 120.0, 80.0, 40.0),
+            ui.Rect.zero(),
+            ui.engine.QUAD_RECT,
+            0u32,
+            8.0,
+            0.0,
+            ui.Color.from_rgb(0xFF8800u32, 1.0),
+            ui.Color.clear(),
+            0.0, 0.0, 0.0, 1.0,
+        ))
+    }
+}
+
+test "bloodshot.runner: adaptive displacement bands, 3-frame filter, and 4-corner distance" {
+    assert adaptive_samples_for_disp(0.0).to_u64() == 1
+    assert adaptive_samples_for_disp(0.349).to_u64() == 1
+    assert adaptive_samples_for_disp(0.35).to_u64() == 2
+    assert adaptive_samples_for_disp(1.99).to_u64() == 2
+    assert adaptive_samples_for_disp(2.0).to_u64() == 4
+    assert adaptive_samples_for_disp(5.99).to_u64() == 4
+    assert adaptive_samples_for_disp(6.0).to_u64() == 8
+    assert adaptive_samples_for_disp(13.99).to_u64() == 8
+    assert adaptive_samples_for_disp(14.0).to_u64() == 16
+
+    let eff = effective_disp_3frame(10.0, 2.0, 4.0)
+    assert (eff - 8.8).abs() < 0.001
+
+    // Pure translation (3, 4) -> 5.0
+    assert (rect_max_corner_disp(ui.Rect.new(10.0, 20.0, 50.0, 30.0), ui.Rect.new(13.0, 24.0, 50.0, 30.0)) - 5.0).abs() < 0.001
+    // Right-edge expansion by 12, bottom-edge expansion by 5 -> 13.0
+    assert (rect_max_corner_disp(ui.Rect.new(0.0, 0.0, 10.0, 10.0), ui.Rect.new(0.0, 0.0, 22.0, 15.0)) - 13.0).abs() < 0.001
+}
+
+@derive(Copy)
+priv struct TestCutRig { move_after: bool }
+impl Painter for TestCutRig {
+    fn draw(rig: TestCutRig, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let after = s.t_ns >= ms(105)
+        let moving = if rig.move_after { after } else { !after }
+        let x = if moving { 10.0f32 + secs(s.t_ns) * 1800.0 } else { 40.0f32 }
+        st.under.push(ui.engine.quad(
+            ui.Rect.new(x, 12.0, 16.0, 16.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+            0.0, 0.0, ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+        ))
+    }
+}
+
+test "bloodshot.shutter: choose_adaptive_samples_at centers on sub-frame time across a cut" {
+    let spec = CanvasSpec { width_px: EvenPx(128u32), height_px: EvenPx(64u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+    let stop_after = Scene<TestCutRig> {
+        title: "stop", spec, duration_ns: NS_PER_S, rig: TestCutRig { move_after: false }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [], cuts: [ms(105)]
+    }
+    let go_after = Scene<TestCutRig> {
+        title: "go", spec, duration_ns: NS_PER_S, rig: TestCutRig { move_after: true }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [], cuts: [ms(105)]
+    }
+    let probe = AdaptiveProbe.new(stop_after.tl, spec)
+    let fresh = AdaptiveProbe.new(stop_after.tl, spec)
+    // Frame 6 starts at 100ms (before the 105ms cut); 106ms is still frame 6, just after the cut.
+    assert choose_adaptive_samples(stop_after, spec, 6, 60, SfText {}, mut probe) > 1u8
+    assert choose_adaptive_samples_at(stop_after, spec, ms(106), 60, SfText {}, mut probe) == 1u8
+    // Sub-frame query must not poison the cached frame-6 result or diverge on frame-aligned times.
+    for f in [0u64, 5, 6, 7, 10] {
+        let t = frame_to_ns(f, spec.fps)
+        assert choose_adaptive_samples_at(stop_after, spec, t, 60, SfText {}, mut probe)
+            == choose_adaptive_samples(stop_after, spec, f, 60, SfText {}, mut fresh)
+    }
+    let probe_go = AdaptiveProbe.new(go_after.tl, spec)
+    assert choose_adaptive_samples(go_after, spec, 6, 60, SfText {}, mut probe_go) == 1u8
+    assert choose_adaptive_samples_at(go_after, spec, ms(106), 60, SfText {}, mut probe_go) > 1u8
+    // Near u64.MAX and start-of-film sub-frame queries stay bounded without overflow.
+    assert choose_adaptive_samples_at(go_after, spec, ms(1), 60, SfText {}, mut probe_go) == 1u8
+    let _ = choose_adaptive_samples_at(stop_after, spec, std.u64.MAX - 10, 60, SfText {}, mut probe)
+}

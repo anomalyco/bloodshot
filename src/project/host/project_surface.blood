@@ -1,0 +1,122 @@
+/// A mesh stores absolute offsets into the immutable scene bank. Resolve loss
+/// before drawing so backward seeks, trimmed starts and shutter taps agree.
+namespace bloodshot
+
+@derive(std.Json)
+pub struct ProjectMeshSpec {
+    pub first: u64
+    pub offsets: Vec<i64>
+    pub finish: u32 = 0
+    pub strength: f32 = 0.0
+    pub light: f32 = 0.0
+    pub scale: f32 = 0.0
+}
+
+pub enum ProjectBinding {
+    Planar { pin: ProjectPin }
+    Surface { clock: ProjectPinClock, first: u64, keys: Vec<GridSample>, material: bloodshot.gpu.PrintMaterial }
+}
+
+@derive(Copy)
+pub struct GridSample { pub a: i64, pub b: i64 }
+
+pub fn compile_project_binding(spec: ProjectPinSpec, num: u64, den: u64, duration: u64, words: u64)
+    -> ProjectBinding needs { std.sys.Fs } fails { Error } {
+    let .Some(mesh) = spec.mesh else {
+        return .Planar { pin: compile_project_pin(spec, num, den, duration)? }
+    }
+    if spec.surface.is_some() || spec.clone_patch.is_some() || mesh.first > 2_147_483_645 || mesh.offsets.len() < 2
+        || mesh.offsets.len() > 10000 || mesh.first + mesh.offsets.len() > 2_147_483_647 {
+        fail err(ErrorKind.Timeline, "pin: expected a single mesh with 2..10000 observations")
+    }
+    let clock = project_pin_clock(spec, num, den, duration)?
+    let (start, _) = clock.position(0.0)
+    let (last, fraction) = clock.position(duration.to_f64())
+    let end = if fraction > 0.0 { last + 1 } else { last }
+    let strict_span = clock.policy == .Error && clock.pictures.is_empty()
+    if strict_span && (start < mesh.first.to_i64() || end > (mesh.first + mesh.offsets.len()).to_i64()) {
+        fail err(ErrorKind.Timeline, "pin: visible clip needs mesh frames [$start, $end)")
+    }
+    if clock.policy == .Error {
+        for picture in clock.pictures {
+            let at = picture.to_u64()
+            if at < mesh.first || at - mesh.first >= mesh.offsets.len() {
+                fail err(ErrorKind.Timeline, "pin: missing mesh frame $at")
+            }
+            if mesh.offsets[at - mesh.first] < 0 { fail err(ErrorKind.Timeline, "pin: lost or weak mesh at frame $at") }
+        }
+    }
+    let keys: Vec<GridSample> = Vec.with_capacity(mesh.offsets.len())
+    let previous: i64 = -1
+    for i in 0..mesh.offsets.len() {
+        let at = (mesh.first + i).to_i64()
+        let a = mesh.offsets[i]
+        if a < -1 || a >= words.to_i64() {
+            fail err(ErrorKind.Timeline, "pin: grid offset outside the surface bank at frame $at")
+        }
+        if a < 0 {
+            if strict_span && at >= start && at < end {
+                fail err(ErrorKind.Timeline, "pin: lost or weak mesh at frame $at")
+            }
+            let held = if clock.policy == .Hold { previous } else { -1 }
+            keys.push(GridSample { a: held, b: held })
+            continue
+        }
+        previous = a
+        let b = if i + 1 < mesh.offsets.len() && mesh.offsets[i + 1] >= 0 { mesh.offsets[i + 1] } else { a }
+        keys.push(GridSample { a, b })
+    }
+    let material = bloodshot.gpu.PrintMaterial {
+        finish: mesh.finish, strength: mesh.strength, light: mesh.light, scale: mesh.scale
+    }
+    .Surface { clock: move clock, first: mesh.first, keys: move keys, material }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ProjectBinding.sample_tap(pin: ProjectBinding, whole: u64, phase: f64, src: ui.Rect) -> Option<bloodshot.gpu.LayerEffect> {
+    match pin {
+        .Planar { pin: plane } => plane.sample_tap(whole, phase, src)
+        .Surface { clock, first, keys, material } => {
+            let .Some((at, t)) = clock.tap(whole, phase, first, first + keys.len()) else { return .None }
+            let key = keys[at - first]
+            // Equal offsets mean the pair cannot interpolate across this gap.
+            // A negative tap must then use the center's own loss policy.
+            if clock.picture_blur > 0.0 && phase < 0.0 && t > 0.0 && key.a == key.b && at + 1 < first + keys.len() {
+                key = keys[at + 1 - first]
+                key.b = key.a
+            }
+            if key.a < 0 { return .None }
+            let fx = bloodshot.gpu.LayerEffect.surface_grid(src, key.a.to_f32(), key.b.to_f32(), t.to_f32())
+            .Some(fx.with_print(material))
+        }
+    }
+}
+
+test "bloodshot.host: surface tap on the final mesh frame never reads past the keys" {
+    let pictures: Vec<u32> = []
+    let keys: Vec<GridSample> = []
+    keys.push(GridSample { a: 0, b: 4 })
+    keys.push(GridSample { a: 4, b: 4 })
+    let binding = ProjectBinding.Surface {
+        clock: ProjectPinClock {
+            pictures: move pictures, picture_blur: 1.0, policy: .Hold, duration: 2u64,
+            first: 0, tick: 0u64, phase: 0.4, step: 1u64, scale: 1u64
+        }
+        first: 0u64, keys: move keys
+        material: bloodshot.gpu.PrintMaterial { finish: 0u32, strength: 0.0, light: 0.0, scale: 0.0 }
+    }
+    let fx = binding.sample_tap(1u64, -0.2, ui.Rect.new(0.0, 0.0, 10.0, 10.0))
+    let .Some(effect) = fx else { assert false; return }
+    assert effect.words[0] == 18.0 && effect.words[1] == 4.0 && effect.words[2] == 4.0 && effect.words[3] > 0.0
+}
+
+priv fn upload_project_surfaces(words: Vec<f32>) needs { Host } fails { Error } {
+    if words.len() > 16_777_216 { fail err(ErrorKind.Cli, "surface grids exceed 16777216 words") }
+    if Host.canvas_surfaces(words.view_of()) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "cannot upload surface tracks"))
+    }
+}
+
+priv fn close_project_surfaces() needs { Host } {
+    let _ = Host.canvas_surfaces([])
+}

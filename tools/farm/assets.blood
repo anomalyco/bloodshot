@@ -1,0 +1,504 @@
+/// Asset policy & resolution, Mach-O arch parsing, atomic PNG/JSON writes, and pure-Blood ustar I/O.
+namespace farm
+
+pub const FORBIDDEN_AUDIO_EXTS: [str; 8] = [
+    ".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".aif", ".aiff",
+]
+pub const FORBIDDEN_AUDIO_DIRS: [str; 4] = ["sfx", "voice", "voices", "audio"]
+pub const FORBIDDEN_TOP_DIRS: [str; 7] = [
+    ".git", ".blood", "target", "__pycache__", ".ssh", ".aws", ".gnupg",
+]
+pub const FORBIDDEN_SECRET_DIRS: [str; 3] = ["private", "secrets", "credentials"]
+pub const FORBIDDEN_SECRET_EXTS: [str; 6] = [".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"]
+pub const FORBIDDEN_SECRET_NAMES: [str; 11] = [
+    ".env", ".netrc", ".npmrc", ".pypirc",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials.json", "secrets.json", "secrets.toml",
+]
+
+pub struct AssetEntry {
+    pub rel: str
+    pub path: str
+}
+
+pub fn asset_clone(a: AssetEntry) -> AssetEntry {
+    AssetEntry { rel: a.rel.clone(), path: a.path.clone() }
+}
+
+pub fn is_target_narration_wav(low_parts: [str]) -> bool {
+    low_parts.len == 2 && low_parts[0] == "target" && posix_ext(low_parts[1]) == ".wav"
+}
+
+pub fn is_audio_asset_path(rel_posix: str) -> bool {
+    let parts = rel_posix.split("/")
+    if parts.is_empty() { return false }
+    let low_parts: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { low_parts.push(ascii_lower(parts[i])) }
+    if is_target_narration_wav(low_parts.view_of()) { return true }
+    let base = low_parts[low_parts.len() - 1]
+    if str_in(posix_ext(base), FORBIDDEN_AUDIO_EXTS) { return true }
+    if low_parts[0] == "assets" {
+        for i in 1..low_parts.len() {
+            if str_in(low_parts[i], FORBIDDEN_AUDIO_DIRS) { return true }
+        }
+    }
+    false
+}
+
+pub fn check_asset_policy(rel_posix: str, allow_audio: bool) fails { Error } {
+    let parts = rel_posix.split("/")
+    let low_parts: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { low_parts.push(ascii_lower(parts[i])) }
+    if low_parts.is_empty() {
+        fail usage_err("invalid --asset path: '$rel_posix'")
+    }
+    let is_narration_wav = is_target_narration_wav(low_parts.view_of())
+    if is_narration_wav {
+        if !allow_audio {
+            fail usage_err("refusing to stage audio file '$rel_posix' (pass --allow-audio to override)")
+        }
+    } else {
+        if str_in(low_parts[0], FORBIDDEN_TOP_DIRS) {
+            fail usage_err("refusing to stage forbidden directory path: '$rel_posix'")
+        }
+        for i in 0..low_parts.len() {
+            let seg = low_parts[i]
+            if str_in(seg, FORBIDDEN_TOP_DIRS) || str_in(seg, FORBIDDEN_SECRET_DIRS) {
+                fail usage_err("refusing to stage secret/internal path: '$rel_posix'")
+            }
+        }
+    }
+    let base = low_parts[low_parts.len() - 1]
+    if str_in(base, FORBIDDEN_SECRET_NAMES) || base.starts_with(".env.") {
+        fail usage_err("refusing to stage secret/credential file: '$rel_posix'")
+    }
+    if (base.starts_with("id_rsa") || base.starts_with("id_ed25519") ||
+        base.starts_with("id_ecdsa") || base.starts_with("id_dsa")) && !base.ends_with(".pub") {
+        fail usage_err("refusing to stage private SSH key: '$rel_posix'")
+    }
+    let ext = posix_ext(base)
+    if str_in(ext, FORBIDDEN_SECRET_EXTS) {
+        fail usage_err("refusing to stage key/certificate file: '$rel_posix'")
+    }
+    if !allow_audio {
+        if str_in(ext, FORBIDDEN_AUDIO_EXTS) {
+            fail usage_err("refusing to stage audio file '$rel_posix' (pass --allow-audio to override)")
+        }
+        if low_parts[0] == "assets" {
+            for i in 1..low_parts.len() {
+                if str_in(low_parts[i], FORBIDDEN_AUDIO_DIRS) {
+                    fail usage_err("refusing to stage audio directory path '$rel_posix' (pass --allow-audio to override)")
+                }
+            }
+        }
+    }
+}
+
+priv fn has_dotdot_part(p: str) -> bool {
+    let parts = p.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." { return true }
+    }
+    false
+}
+
+priv fn rel_from_root(root_resolved: str, abs_path: str) -> str {
+    if abs_path == root_resolved { return "." }
+    if root_resolved == "/" { return trim_slashes_both(abs_path) }
+    trim_slashes_both(slice_str(abs_path, root_resolved.len(), abs_path.len()))
+}
+
+priv fn register_asset_file(
+    root_resolved: str,
+    rel_posix: str,
+    candidate: str,
+    allow_audio: bool,
+    mut collected: Map<str, str>,
+) needs { std.sys.Fs } fails { Error } {
+    let resolved = resolve_path(candidate)?
+    if !is_path_under(resolved, root_resolved) {
+        fail usage_err("asset symlink escapes root: '$rel_posix'")
+    }
+    check_asset_policy(rel_posix, allow_audio)?
+    collected.insert(rel_posix.clone(), move resolved)
+}
+
+priv fn walk_asset_dir(
+    root_resolved: str,
+    dir_abs: str,
+    allow_audio: bool,
+    mut collected: Map<str, str>,
+) needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir_abs)? } catch {
+        e => fail io_err(e),
+    }
+    let rel_dir = rel_from_root(root_resolved, dir_abs)
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+    names.sort()
+
+    let subdirs: Vec<str> = []
+    let files: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        let full = std.path.join(dir_abs, name)
+        let sub_rel = if rel_dir == "." { name.clone() } else { "$rel_dir/$name" }
+        let .Some(lst) = lstat_opt(full) else { continue }
+        if lst.kind == std.sys.FileKind.Symlink {
+            let target = resolve_path(full)?
+            if !is_path_under(target, root_resolved) {
+                fail usage_err("asset symlink escapes root: '$sub_rel'")
+            }
+            if is_dir_follow(full) {
+                // Match os.walk(followlinks=False): skip symlinked directories after escape check.
+                continue
+            }
+            if is_regular_file_follow(full) {
+                files.push(name.clone())
+            }
+        } else if lst.kind == std.sys.FileKind.Dir {
+            check_asset_policy(sub_rel, allow_audio)?
+            subdirs.push(name.clone())
+        } else if lst.kind == std.sys.FileKind.File {
+            files.push(name.clone())
+        }
+    }
+    for i in 0..files.len() {
+        let fname = files[i]
+        let fpath = std.path.join(dir_abs, fname)
+        let f_rel = if rel_dir == "." { fname.clone() } else { "$rel_dir/$fname" }
+        register_asset_file(root_resolved, f_rel, fpath, allow_audio, mut collected)?
+    }
+    for i in 0..subdirs.len() {
+        let dpath = std.path.join(dir_abs, subdirs[i])
+        walk_asset_dir(root_resolved, dpath, allow_audio, mut collected)?
+    }
+}
+
+/// Resolve repo-relative asset files/directories into sorted unique `(rel, path)` entries.
+pub fn resolve_assets(root: str, asset_specs: [str], allow_audio: bool) -> Vec<AssetEntry>
+    needs { std.sys.Fs } fails { Error }
+{
+    let root_resolved = resolve_path(root)?
+    let collected: Map<str, str> = Map.new()
+
+    for i in 0..asset_specs.len {
+        let raw = asset_specs[i]
+        if raw.trim().is_empty() || has_nul(raw) {
+            fail usage_err("invalid --asset path: '$raw'")
+        }
+        let candidate = ""
+        let resolved = ""
+        let rel_posix = ""
+        if raw.starts_with("/") {
+            if has_dotdot_part(raw) {
+                fail usage_err("asset path must not contain '..': '$raw'")
+            }
+            resolved = resolve_path(raw)?
+            if !is_path_under(resolved, root_resolved) {
+                fail usage_err("absolute asset path is outside root $root_resolved: '$raw'")
+            }
+            rel_posix = rel_from_root(root_resolved, resolved)
+            candidate = raw.clone()
+        } else {
+            if has_dotdot_part(raw) {
+                fail usage_err("asset path traversal '..' is forbidden: '$raw'")
+            }
+            candidate = std.path.join(root_resolved, raw)
+            resolved = resolve_path(candidate)?
+            if !is_path_under(resolved, root_resolved) {
+                fail usage_err("asset path escapes root $root_resolved: '$raw'")
+            }
+            rel_posix = trim_slashes_both(std.path.normalize(raw))
+        }
+
+        if rel_posix.is_empty() || rel_posix == "." {
+            fail usage_err("refusing to stage the entire repository root: '$raw'")
+        }
+        let .Some(fst) = stat_follow_opt(candidate) else {
+            fail usage_err("asset path not found: '$raw'")
+        }
+        if fst.kind == std.sys.FileKind.File {
+            register_asset_file(root_resolved, rel_posix, candidate, allow_audio, mut collected)?
+        } else if fst.kind == std.sys.FileKind.Dir {
+            check_asset_policy(rel_posix, allow_audio)?
+            walk_asset_dir(root_resolved, resolved, allow_audio, mut collected)?
+        } else {
+            fail usage_err("asset path must be a regular file or directory: '$raw'")
+        }
+    }
+
+    let keys = env_sorted_keys(collected)
+    let out: Vec<AssetEntry> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if collected.lookup(k) is .Some(v) {
+            out.push(AssetEntry { rel: k.clone(), path: v })
+        }
+    }
+    out
+}
+
+priv fn u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) |
+        (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) |
+        (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+priv fn macho_cpu_name(cputype: u32) -> str {
+    if cputype == 0x0100000cu32 { return "arm64" }
+    if cputype == 0x01000007u32 { return "x86_64" }
+    if cputype == 0x00000007u32 { return "i386" }
+    "0x${hex_u32(cputype)}"
+}
+
+/// Return sorted unique Mach-O CPU architecture names if `binary` is Mach-O, else `None`.
+pub fn parse_macho_arches(binary: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(binary, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(fd) = move opened else { return .None }
+    let head = std.bytes.Bytes.with_capacity(8)
+    let got_head = try { std.sys.Fs.read_at(fd, 0, 8, mut head)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if got_head < 8 {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let hv = head.view_of()
+    let magic_be = u32_be(hv, 0)
+    let second_be = u32_be(hv, 4)
+    let magic_le = u32_le(hv, 0)
+    let second_le = u32_le(hv, 4)
+
+    if magic_le == 0xfeedfacfu32 || magic_le == 0xfeedfaceu32 {
+        std.sys.Fs.close_quiet(move fd)
+        return .Some([macho_cpu_name(second_le)])
+    }
+    if magic_be == 0xfeedfacfu32 || magic_be == 0xfeedfaceu32 {
+        std.sys.Fs.close_quiet(move fd)
+        return .Some([macho_cpu_name(second_be)])
+    }
+    let is_fat_be = magic_be == 0xcafebabeu32 || magic_be == 0xcafebabfu32
+    let is_fat_le = magic_le == 0xcafebabeu32 || magic_le == 0xcafebabfu32
+    if !is_fat_be && !is_fat_le {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let nfat = if is_fat_be { second_be.to_u64() } else { second_le.to_u64() }
+    let is_64 = if is_fat_be { magic_be == 0xcafebabfu32 } else { magic_le == 0xcafebabfu32 }
+    let entry_size = if is_64 { 32u64 } else { 20u64 }
+    if nfat == 0 || nfat > 32 {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let seen: Set<str> = Set.new()
+    let rec = std.bytes.Bytes.with_capacity(32)
+    let ok = for i in 0..nfat {
+        rec.clear()
+        let got = try { std.sys.Fs.read_at(fd, 8 + i * entry_size, entry_size, mut rec)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got < 4 {
+            break false
+        }
+        let cpu = if is_fat_be { u32_be(rec.view_of(), 0) } else { u32_le(rec.view_of(), 0) }
+        let _ = seen.insert(macho_cpu_name(cpu))
+    } else { true }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return .None }
+    let items = seen.items_view()
+    let out: Vec<str> = Vec.with_capacity(items.len)
+    for i in 0..items.len { out.push(items[i].clone()) }
+    out.sort()
+    .Some(out)
+}
+
+/// Validate that each `--asset-dir` entry refers to an existing directory (resolved against `root`).
+pub fn validate_asset_dirs(root: str, dirs: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = Vec.with_capacity(dirs.len)
+    for i in 0..dirs.len {
+        let raw = dirs[i]
+        if raw.trim().is_empty() || has_nul(raw) {
+            fail usage_err("invalid --asset-dir path: '$raw'")
+        }
+        let cand = if raw.starts_with("/") { raw.clone() } else { std.path.join(root, raw) }
+        if !is_dir_follow(cand) {
+            fail usage_err("--asset-dir is not a directory: '$raw'")
+        }
+        out.push(raw.clone())
+    }
+    out
+}
+
+/// Load asset paths from a manifest file: either a JSON array of strings or one path per line (`#` comments).
+pub fn load_asset_manifest(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail usage_err("failed to read --manifest $p: $kind"),
+        std.Malformed { .. } => fail usage_err("failed to read --manifest $path: invalid UTF-8"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return [] }
+    if trimmed.starts_with("[") {
+        let doc = try { std.json.Doc.parse(trimmed)? } catch {
+            e => fail usage_err("invalid JSON in --manifest $path: ${e.format()}"),
+        }
+        let root = doc.root()
+        if !root.is_array() {
+            fail usage_err("--manifest $path JSON must be an array of strings")
+        }
+        let out: Vec<str> = Vec.with_capacity(root.len())
+        for i in 0..root.len() {
+            let .Some(item) = root.at(i) else { continue }
+            let .Some(s) = item.as_str() else {
+                fail usage_err("--manifest $path entry [$i] must be a string")
+            }
+            if s.trim().is_empty() || has_nul(s) {
+                fail usage_err("--manifest $path entry [$i] is empty or contains NUL")
+            }
+            out.push(s)
+        }
+        return out
+    }
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if has_nul(line) {
+            fail usage_err("--manifest $path line ${i + 1} contains NUL")
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn is_candidate_asset_literal(lit: str) -> bool {
+    if lit.len() < 8 || has_nul(lit) || has_whitespace(lit) { return false }
+    if lit.contains("$$") || lit.contains("*") || lit.contains("?") || has_dotdot_part(lit) {
+        return false
+    }
+    if lit.starts_with("assets/") && lit.len() > 7 { return true }
+    if lit.starts_with("target/") && ascii_lower(lit).ends_with(".wav") && count_byte(lit, '/') == 1 {
+        return true
+    }
+    false
+}
+
+/// Scan a `.blood` source file for quoted `assets/...` and `target/*.wav` string literals.
+pub fn scan_source_asset_literals(src: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let n = src.len()
+    let i = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '"' {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let clean = true
+            let closed = false
+            while i < n {
+                let c = src.byte(i)
+                if c == '"' { closed = true; i += 1; break }
+                if c == '\n' || c == '\r' { clean = false; break }
+                if c == '\\' {
+                    clean = false
+                    i += if i + 1 < n { 2u64 } else { 1u64 }
+                    continue
+                }
+                buf.push_byte(c)
+                i += 1
+            }
+            if closed && clean {
+                let lit = std.bytes.Bytes.into_str_lossy(move buf)
+                if is_candidate_asset_literal(lit) && seen.insert(lit.clone()) {
+                    out.push(lit)
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+/// Locate `src/examples/<group>/<bin_name>.blood` under `root` when `--auto-assets` omits `--source`.
+pub fn find_film_source(root: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    let examples = std.path.join(root, "src/examples")
+    if !is_dir_follow(examples) { return .None }
+    let entries = try { std.sys.Fs.list(examples)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+    names.sort()
+    for i in 0..names.len() {
+        let cand = std.path.join(examples, "${names[i]}/$bin_name.blood")
+        if is_regular_file_follow(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+/// Discover existing asset paths referenced by `source_path`.
+/// Secret/credential paths always fail `check_asset_policy`; audio paths are skipped unless `allow_audio`.
+pub fn discover_auto_assets(root: str, source_path: str, allow_audio: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { Error }
+{
+    let src = try { std.sys.Fs.read_text(source_path)? } catch {
+        std.sys.IoError { kind, path: p } => fail usage_err("failed to read --source $p: $kind"),
+        std.Malformed { .. } => fail usage_err("failed to read --source $source_path: invalid UTF-8"),
+    }
+    let lits = scan_source_asset_literals(src)
+    let out: Vec<str> = []
+    for i in 0..lits.len() {
+        let rel = trim_slashes_both(std.path.normalize(lits[i]))
+        // Always enforce the secret/internal deny-list (even if the file is missing or audio is off).
+        if !allow_audio && is_audio_asset_path(rel) {
+            check_asset_policy(rel, true)?
+            continue
+        }
+        check_asset_policy(rel, allow_audio)?
+        let full = std.path.join(root, rel)
+        if stat_follow_opt(full).is_some() {
+            out.push(rel)
+        }
+    }
+    out
+}
+
+pub fn write_json_atomic(path: str, json_text: str, run_id: str)
+    needs { std.sys.Fs } fails { Error }
+{
+    let parent = std.path.parent(path) ?? "."
+    mkdir_all(parent)?
+    let name = posix_basename(path)
+    let tmp = std.path.join(parent, ".$name.$run_id.tmp")
+    let body = "$json_text\n"
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.write_text(tmp, body)?
+        std.sys.Fs.rename(tmp, path)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => {
+            remove_quiet(tmp)
+            fail io_err(e)
+        },
+    }
+}

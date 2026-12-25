@@ -1,0 +1,649 @@
+/// Make a four-by-four contact print from sixteen full-resolution bloodshot stills.
+///
+/// Run `FILM --stills target/frames --at f0,f12,... --size 704x880 --scale 1`.
+/// Then `blood run tools/contact_print.blood -- 'Short Film' target/frames target/short 0 12 ...`.
+/// The image keeps the full 4:5 frame. For wider rolls, `--matte` preserves the
+/// frame inside the same aperture. Times always refer to the native roll.
+namespace tools.contact_print
+
+priv const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+priv const PAGE_W: u64 = 2900
+priv const PAGE_H: u64 = 3818
+priv const TILE_W: u64 = 704
+priv const TILE_H: u64 = 880
+priv const CELL_W: u64 = 716
+priv const CELL_H: u64 = 923
+priv const MARGIN_X: u64 = 24
+priv const MARGIN_Y: u64 = 102
+priv const MAX_JPG_BYTES: u64 = 5_000_000
+/// FFmpeg mjpeg `-q:v` steps matching Pillow's `(96, 93, 90, 87, 84)` size ladder.
+priv const JPG_QUALITIES: [str; 5] = ["1", "2", "3", "4", "5"]
+
+/// The first font that exists is used. The repository's own comes last.
+priv const TITLE_FONTS: [str; 3] = [
+    "/System/Library/Fonts/SFNS.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "assets/fonts/ibm-plex-mono-400.ttf",
+]
+priv const MONO_FONTS: [str; 3] = [
+    "/System/Library/Fonts/SFNSMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "assets/fonts/ibm-plex-mono-400.ttf",
+]
+
+priv enum Fail {
+    Usage { detail: str }
+    Run { detail: str }
+}
+
+priv fn usage(detail: str) -> Fail { Fail.Usage { detail: detail.clone() } }
+priv fn runtime(detail: str) -> Fail { Fail.Run { detail: detail.clone() } }
+
+priv struct Config {
+    title: str
+    frames: str
+    base: str
+    numbers: Vec<u64>
+    fps: u64
+    matte: bool
+}
+
+priv const HELP: str = """
+usage: contact_print [-h] [--fps FPS] [--matte]
+                     title frames base numbers [numbers ...]
+
+Make a four-by-four contact print from sixteen full-resolution bloodshot stills.
+
+Run `FILM --stills target/frames --at f0,f12,... --size 704x880 --scale 1`.
+Then `blood run tools/contact_print.blood -- 'Short Film' target/frames target/short 0 12 ...`.
+The image keeps the full 4:5 frame. For wider rolls, --matte preserves the
+frame inside the same aperture. Times always refer to the native roll.
+
+positional arguments:
+  title       print heading
+  frames      directory containing f<N>.png stills
+  base        output stem for .png and .jpg
+  numbers     sixteen strictly increasing, non-negative frame numbers
+
+options:
+  -h, --help  show this help message and exit
+  --fps FPS   native frame rate (default: 60)
+  --matte     fit any native aspect without cropping
+"""
+
+// ── Parsing ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn parse_i64_usage(label: str, raw: str) -> i64 fails { Fail } {
+    std.text.parse_i64(raw) catch {
+        std.Malformed { .. } => fail usage("argument $label: invalid int value: '$raw'")
+        std.Overflow { .. } => fail usage("argument $label: integer out of range: '$raw'")
+    }
+}
+
+priv fn is_negative_number(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '-' { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn split_opt(arg: str) -> (str, Option<str>) {
+    for i in 0..arg.len() {
+        if arg.byte(i) == '=' {
+            return (arg[0..i].clone(), .Some(arg[i + 1..].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn parse_args(args: [str]) -> Option<Config> fails { Fail } {
+    let fps_i: i64 = 60
+    let matte = false
+    let pos: Vec<str> = []
+    let stop = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if stop {
+            pos.push(arg.clone())
+        } else if arg == "--" {
+            stop = true
+        } else if arg.starts_with("--") {
+            let (flag, inline) = split_opt(arg)
+            if flag == "--help" {
+                if inline is .Some(v) { fail usage("argument $flag: ignored explicit argument '$v'") }
+                return .None
+            } else if flag == "--matte" {
+                if inline is .Some(v) { fail usage("argument $flag: ignored explicit argument '$v'") }
+                matte = true
+            } else if flag == "--fps" {
+                let raw = if inline is .Some(v) {
+                    v
+                } else {
+                    if i + 1 >= args.len() { fail usage("argument --fps: expected one argument") }
+                    i += 1
+                    args[i].clone()
+                }
+                fps_i = parse_i64_usage("--fps", raw)?
+            } else {
+                fail usage("unrecognized arguments: $arg")
+            }
+        } else if arg.len() > 1 && arg.byte(0) == '-' && !is_negative_number(arg) {
+            let (flag, inline) = split_opt(arg)
+            if flag == "-h" {
+                if inline is .Some(v) { fail usage("argument $flag: ignored explicit argument '$v'") }
+                return .None
+            }
+            fail usage("unrecognized arguments: $arg")
+        } else {
+            pos.push(arg.clone())
+        }
+        i += 1
+    }
+    if pos.len() < 19 {
+        let missing: Vec<str> = []
+        if pos.len() < 1 { missing.push("title") }
+        if pos.len() < 2 { missing.push("frames") }
+        if pos.len() < 3 { missing.push("base") }
+        if pos.len() < 19 { missing.push("numbers") }
+        fail usage("the following arguments are required: ${std.text.join(missing, ", ")}")
+    }
+    if pos.len() > 19 {
+        let extra = pos[19..].to_vec()
+        fail usage("unrecognized arguments: ${std.text.join(extra, " ")}")
+    }
+    let numbers: Vec<u64> = Vec.with_capacity(16)
+    let bad_order = fps_i < 1
+    let prev: i64 = -1
+    for k in 3..19u64 {
+        let v = parse_i64_usage("numbers", pos[k])?
+        if v < 0 || v <= prev { bad_order = true }
+        prev = v
+        numbers.push(if v < 0 { 0 } else { v.to_u64() })
+    }
+    if bad_order {
+        fail usage("expected sixteen increasing, non-negative frames and positive fps")
+    }
+    .Some(Config {
+        title: pos[0].clone(),
+        frames: pos[1].clone(),
+        base: pos[2].clone(),
+        numbers,
+        fps: fps_i.to_u64(),
+        matte,
+    })
+}
+
+// ── Paths, PNG probing and imaging ─────────────────────────────────────────────────────────────
+
+priv fn with_suffix(path: str, suffix: str) -> str fails { Fail } {
+    let flavor = std.path.host_flavor()
+    let end = path.len()
+    while end > 1 && std.path.is_sep_in(flavor, path.byte(end - 1)) { end -= 1 }
+    if end == 0 || (end == 1 && std.path.is_sep_in(flavor, path.byte(0))) {
+        fail runtime("'$path' has an empty name")
+    }
+    let base = end
+    while base > 0 && !std.path.is_sep_in(flavor, path.byte(base - 1)) { base -= 1 }
+    let name = path[base..end]
+    if base == end || name == "." || name == ".." {
+        fail runtime("'$path' has an empty name")
+    }
+    let dot = end
+    let k = end
+    while k > base {
+        k -= 1
+        if path.byte(k) == '.' {
+            dot = k
+            break
+        }
+    }
+    let cut = if dot > base && dot + 1 < end { dot } else { end }
+    let out = path[0..cut].clone()
+    out.push(suffix)
+    out
+}
+
+priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let attempt: u64 = 0
+    while attempt < 10_000 {
+        let dir = std.path.join_in(flavor, base, "$prefix-$pid-$nonce-$attempt")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => if kind == .Exists { false } else { fail std.sys.IoError { kind, path } }
+        }
+        if made { return dir }
+        attempt += 1
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+priv fn probe_png_size(path: str) -> (u64, u64) needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    while buf.len() < 33 {
+        let n = std.sys.Fs.read_some_max(fd, mut buf, 33 - buf.len())?
+        if n == 0 { break }
+    }
+    let data = buf.view_of()
+    if data.len() < 33
+        || !std.slice.eq(data[0..8], PNG_SIGNATURE)
+        || std.bytes.load_u32_be(data, 8) != 13
+        || !std.slice.eq(data[12..16], b"IHDR")
+        || std.hash.crc32(data[12..29]) != std.bytes.load_u32_be(data, 29) {
+        fail runtime("$path: not a valid PNG")
+    }
+    let w = std.bytes.load_u32_be(data, 16).to_u64()
+    let h = std.bytes.load_u32_be(data, 20).to_u64()
+    if w == 0 || h == 0 { fail runtime("$path: invalid PNG dimensions") }
+    (w, h)
+}
+
+priv fn check_exposures(cfg: Config) -> Vec<str> needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let paths: Vec<str> = Vec.with_capacity(16)
+    let raster: Option<(u64, u64)> = .None
+    for n in cfg.numbers {
+        let path = std.path.join_in(flavor, cfg.frames, "f$n.png")
+        let (w, h) = probe_png_size(path)?
+        if raster is .Some((rw, rh)) {
+            if w != rw || h != rh {
+                fail usage("$path: all sixteen pictures must have the same native resolution")
+            }
+        } else {
+            raster = .Some((w, h))
+        }
+        if !cfg.matte && w * 5 != h * 4 {
+            fail usage("$path: expected a native 4:5 exposure; use --matte for other formats")
+        }
+        if w < TILE_W && h < TILE_H {
+            fail usage("$path: expected an exposure at least 704 wide or 880 high")
+        }
+        paths.push(path)
+    }
+    paths
+}
+
+priv fn run_ffmpeg(args: [str]) needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.to_vec()
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status == (std.sys.Exit.Code { code: 0 }) { return }
+    let status = match ran.status {
+        .Code { code } => "exit status $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unknown exit status"
+    }
+    let said = ran.stderr.trim()
+    if said.len() > 0 { fail runtime("ffmpeg failed ($status): $said") }
+    fail runtime("ffmpeg failed ($status)")
+}
+
+/// A TrueType font: the file, and where its tables start.
+priv struct Font {
+    data: Vec<u8>
+    cmap: u64
+    glyf: u64
+    loca: u64
+    hmtx: u64
+    metrics: u64
+    units: f64
+    long_loca: bool
+}
+
+@derive(Copy)
+priv struct Point { x: f64, y: f64, on: bool }
+
+priv fn be16(d: [u8], at: u64) -> u64 { std.bytes.load_u16_be(d, at).to_u64() }
+priv fn be32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+priv fn signed16(d: [u8], at: u64) -> f64 {
+    let v = be16(d, at).to_f64()
+    if v >= 32768.0 { v - 65536.0 } else { v }
+}
+
+priv fn table_at(d: [u8], tag: str) -> u64 {
+    if d.len() < 12 { return 0 }
+    for i in 0..be16(d, 4) {
+        let at = 12 + i * 16
+        if at + 16 <= d.len() && std.slice.eq(d[at..at + 4], std.bytes.of_str(tag)) { return be32(d, at + 8) }
+    }
+    0
+}
+
+priv fn parse_font(path: str, move data: Vec<u8>) -> Font fails { Fail } {
+    let (head, hhea, cmap_table) = (table_at(data, "head"), table_at(data, "hhea"), table_at(data, "cmap"))
+    let (glyf, loca, hmtx) = (table_at(data, "glyf"), table_at(data, "loca"), table_at(data, "hmtx"))
+    if head == 0 || hhea == 0 || cmap_table == 0 || glyf == 0 || loca == 0 || hmtx == 0 {
+        fail runtime("$path: not a TrueType font")
+    }
+    let cmap: u64 = 0
+    for i in 0..be16(data, cmap_table + 2) {
+        let sub = cmap_table + be32(data, cmap_table + 4 + i * 8 + 4)
+        let format = be16(data, sub)
+        if format == 12 || (format == 4 && cmap == 0) { cmap = sub }
+    }
+    if cmap == 0 { fail runtime("$path: no Unicode character map") }
+    let (metrics, units, long_loca) = (be16(data, hhea + 34), be16(data, head + 18).to_f64(), be16(data, head + 50) == 1)
+    Font { data, cmap, glyf, loca, hmtx, metrics, units, long_loca }
+}
+
+priv fn load_font(names: [str]) -> Font needs { std.sys.Fs, std.sys.Env } fails { Fail, std.sys.IoError } {
+    for name in names {
+        let path = if name.starts_with("/") { name.clone() } else { std.path.join(std.sys.Env.var("BLOODSHOT_ROOT") ?? ".", name) }
+        if std.sys.Fs.exists(path)? { return parse_font(path, std.sys.Fs.read(path)?)? }
+    }
+    fail runtime("install one of: ${std.text.join(names.to_vec(), ", ")}")
+}
+
+priv fn glyph_of(font: Font, code: u64) -> u64 {
+    let d = font.data
+    let at = font.cmap
+    if be16(d, at) == 12 {
+        for i in 0..be32(d, at + 12) {
+            let g = at + 16 + i * 12
+            if code >= be32(d, g) && code <= be32(d, g + 4) { return be32(d, g + 8) + code - be32(d, g) }
+        }
+        return 0
+    }
+    let twice = be16(d, at + 6)
+    for i in 0..twice / 2 {
+        let end = at + 14 + i * 2
+        if code > be16(d, end) { continue }
+        let start = end + twice + 2
+        if code < be16(d, start) { return 0 }
+        let (delta, range) = (be16(d, start + twice), be16(d, start + twice * 2))
+        if range == 0 { return (code + delta) % 65536 }
+        let g = be16(d, start + twice * 2 + range + (code - be16(d, start)) * 2)
+        return if g == 0 { 0 } else { (g + delta) % 65536 }
+    }
+    0
+}
+
+priv fn advance_of(font: Font, glyph: u64) -> f64 {
+    be16(font.data, font.hmtx + std.num.min<u64>(glyph, font.metrics - 1) * 4).to_f64()
+}
+
+/// One coordinate of every point. Each is stored as the step from the point before.
+priv fn axis(d: [u8], mut p: u64, flags: [u8], short: u8, same: u8) -> Vec<f64> {
+    let at = 0.0f64
+    let all: Vec<f64> = Vec.with_capacity(flags.len())
+    for f in flags {
+        if (f & short) != 0 {
+            at += if (f & same) != 0 { d[p].to_f64() } else { -d[p].to_f64() }
+            p += 1
+        } else if (f & same) == 0 { at += signed16(d, p); p += 2 }
+        all.push(at)
+    }
+    all
+}
+
+/// The glyph's closed contours in font units, y up.
+priv fn outline(font: Font, glyph: u64, depth: u64) -> Vec<Vec<Point>> {
+    let d = font.data
+    let out: Vec<Vec<Point>> = []
+    let (from, to) = if font.long_loca { (be32(d, font.loca + glyph * 4), be32(d, font.loca + glyph * 4 + 4)) }
+        else { (be16(d, font.loca + glyph * 2) * 2, be16(d, font.loca + glyph * 2 + 2) * 2) }
+    if from == to || depth > 4 { return out }
+    let base = font.glyf + from
+    let contours = be16(d, base)
+    let p = base + 10
+    if contours >= 32768 {
+        let more = true
+        while more {
+            let (flags, part) = (be16(d, p), be16(d, p + 2))
+            p += 4
+            let (dx, dy) = (0.0f64, 0.0f64)
+            let words = (flags & 1) != 0
+            if (flags & 2) != 0 {
+                if words { dx = signed16(d, p); dy = signed16(d, p + 2) }
+                else {
+                    dx = d[p].to_f64(); dy = d[p + 1].to_f64()
+                    if dx >= 128.0 { dx -= 256.0 }
+                    if dy >= 128.0 { dy -= 256.0 }
+                }
+            }
+            p += if words { 4u64 } else { 2u64 }
+            let (a, b, c, e) = (1.0f64, 0.0f64, 0.0f64, 1.0f64)
+            if (flags & 8) != 0 { a = signed16(d, p) / 16384.0; e = a; p += 2 }
+            else if (flags & 64) != 0 { a = signed16(d, p) / 16384.0; e = signed16(d, p + 2) / 16384.0; p += 4 }
+            else if (flags & 128) != 0 {
+                a = signed16(d, p) / 16384.0; b = signed16(d, p + 2) / 16384.0
+                c = signed16(d, p + 4) / 16384.0; e = signed16(d, p + 6) / 16384.0
+                p += 8
+            }
+            for ring in outline(font, part, depth + 1) {
+                let moved: Vec<Point> = []
+                for q in ring { moved.push(Point { x: q.x * a + q.y * c + dx, y: q.x * b + q.y * e + dy, on: q.on }) }
+                out.push(moved)
+            }
+            more = (flags & 32) != 0
+        }
+        return out
+    }
+    let count = be16(d, p + contours * 2 - 2) + 1
+    let ends = p
+    p += contours * 2
+    p += 2 + be16(d, p)
+    let flags: Vec<u8> = []
+    while flags.len() < count {
+        let f = d[p]
+        p += 1
+        flags.push(f)
+        if (f & 8) != 0 {
+            for _ in 0..d[p] { flags.push(f) }
+            p += 1
+        }
+    }
+    let xs = axis(d, mut p, flags, 2, 16)
+    let ys = axis(d, mut p, flags, 4, 32)
+    let k: u64 = 0
+    for i in 0..contours {
+        let end = be16(d, ends + i * 2)
+        let ring: Vec<Point> = []
+        while k <= end { ring.push(Point { x: xs[k], y: ys[k], on: (flags[k] & 1) != 0 }); k += 1 }
+        out.push(ring)
+    }
+    out
+}
+
+@derive(Copy) priv struct EdgeSpec { ax: f64, ay: f64, bx: f64, by: f64 }
+@derive(Copy) priv struct TextSpec { size: f64, x0: u64, baseline: u64, color: [u8; 3], right: bool }
+/// Adds one edge to a signed-area buffer. Summing a row from the left gives the exact coverage.
+priv fn edge(mut acc: Vec<f64>, w: u64, h: u64, spec: EdgeSpec) {
+    if spec.ay == spec.by { return }
+    let (dir, x, y0, x_end, y1) = if spec.ay < spec.by { (1.0f64, spec.ax, spec.ay, spec.bx, spec.by) } else { (-1.0f64, spec.bx, spec.by, spec.ax, spec.ay) }
+    let slope = (x_end - x) / (y1 - y0)
+    for y in std.f64.floor(y0).to_u64()..std.num.min<u64>(h, std.f64.ceil(y1).to_u64()) {
+        let dy = std.f64.min(y.to_f64() + 1.0, y1) - std.f64.max(y.to_f64(), y0)
+        let next = x + slope * dy
+        let (lo, hi) = (std.f64.min(x, next), std.f64.max(x, next))
+        let (area, cover) = (0.0f64, 0.0f64)
+        let first = std.f64.floor(lo).to_u64()
+        for col in first..std.num.min<u64>(w, std.f64.ceil(hi).to_u64() + 1) {
+            let right = col.to_f64() + 1.0
+            // The area right of the edge, up to the end of this column. Its growth is this column's coverage.
+            let upto = if hi <= right { right - (lo + hi) * 0.5 }
+                else { (right - lo) * (right - lo) * 0.5 / (hi - lo) }
+            acc[y * w + col] += dir * dy * (upto - area - cover)
+            cover = upto - area
+            area = upto
+        }
+        x = next
+    }
+}
+
+priv fn code_points(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..text.len() {
+        let b = text.byte(i).to_u64()
+        if b < 128 { out.push(b) }
+        else if b >= 240 { out.push(b & 7) }
+        else if b >= 224 { out.push(b & 15) }
+        else if b >= 192 { out.push(b & 31) }
+        else { let last = out.len() - 1; out[last] = out[last] * 64 + (b & 63) }
+    }
+    out
+}
+
+priv fn draw_text(mut page: Vec<u8>, font: Font, spec: TextSpec, text: str) {
+    let glyphs: Vec<u64> = []
+    let scale = spec.size / font.units
+    let length = 0.0f64
+    for code in code_points(text) {
+        let g = glyph_of(font, code)
+        glyphs.push(g)
+        length += advance_of(font, g) * scale
+    }
+    let pad: u64 = spec.size.to_u64()
+    let (w, h) = (length.to_u64() + pad * 2, pad * 3)
+    let (pen, base) = (pad.to_f64(), pad.to_f64() * 2.0)
+    let acc: Vec<f64> = Vec.with_capacity(w * h)
+    for _ in 0..w * h { acc.push(0.0) }
+    for g in glyphs {
+        for ring in outline(font, g, 0) {
+            let n = ring.len()
+            if n < 2 { continue }
+            let (px, py): (Vec<f64>, Vec<f64>) = ([], [])
+            for q in ring {
+                px.push(std.f64.clamp(pen + q.x * scale, 0.0, w.to_f64() - 1.0))
+                py.push(std.f64.clamp(base - q.y * scale, 0.0, h.to_f64()))
+            }
+            for i in 0..n {
+                let (prev, next) = ((i + n - 1) % n, (i + 1) % n)
+                if ring[i].on {
+                    if ring[next].on { edge(mut acc, w, h, EdgeSpec { ax: px[i], ay: py[i], bx: px[next], by: py[next] }) }
+                    continue
+                }
+                // A curve runs through the midpoint between two off-curve points.
+                let (sx, sy) = if ring[prev].on { (px[prev], py[prev]) } else { ((px[prev] + px[i]) / 2.0, (py[prev] + py[i]) / 2.0) }
+                let (ex, ey) = if ring[next].on { (px[next], py[next]) } else { ((px[i] + px[next]) / 2.0, (py[i] + py[next]) / 2.0) }
+                let (lx, ly) = (sx, sy)
+                for step in 1..9u64 {
+                    let t = step.to_f64() / 8.0
+                    let u = 1.0 - t
+                    let (qx, qy) = (sx * u * u + px[i] * 2.0 * u * t + ex * t * t, sy * u * u + py[i] * 2.0 * u * t + ey * t * t)
+                    edge(mut acc, w, h, EdgeSpec { ax: lx, ay: ly, bx: qx, by: qy })
+                    lx = qx
+                    ly = qy
+                }
+            }
+        }
+        pen += advance_of(font, g) * scale
+    }
+    let left = spec.x0.to_i64() - pad.to_i64() - (if spec.right { std.f64.round_ties_even(length).to_i64() } else { 0i64 })
+    let top = spec.baseline.to_i64() - pad.to_i64() * 2
+    for y in 0..h {
+        let sum = 0.0f64
+        for x in 0..w {
+            sum += acc[y * w + x]
+            let cover = std.f64.min(std.f64.abs(sum), 1.0)
+            let (qx, qy) = (left + x.to_i64(), top + y.to_i64())
+            if cover < 0.002 || qx < 0 || qy < 0 || qx >= PAGE_W.to_i64() || qy >= PAGE_H.to_i64() { continue }
+            let at = (qy.to_u64() * PAGE_W + qx.to_u64()) * 3
+            for k in 0..3u64 {
+                let under = page[at + k].to_f64()
+                page[at + k] = std.f64.round_ties_even(under + (spec.color[k].to_f64() - under) * cover).to_u8()
+            }
+        }
+    }
+}
+priv fn fmt_frame3(n: u64) -> str {
+    let s = "$n"
+    if s.len() >= 3 { s } else { "${"0".repeat(3 - s.len())}$s" }
+}
+
+// ── Command ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let .Some(cfg) = parse_args(args)? else {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    let paths = check_exposures(cfg)?
+    let png_path = with_suffix(cfg.base, ".png")?
+    let jpg_path = with_suffix(cfg.base, ".jpg")?
+    let flavor = std.path.host_flavor()
+    if std.path.parent_view_in(flavor, png_path) is .Some(parent) && parent.len() > 0 && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+
+    let tmp = make_temp_dir("contact-print")?
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let page_rgb = std.path.join_in(flavor, tmp, "page.rgb")
+    let page_png = std.path.join_in(flavor, tmp, "page.png")
+    let page_jpg = std.path.join_in(flavor, tmp, "page.jpg")
+
+    let tile_args: Vec<str> = [
+        "-hide_banner", "-v", "error", "-xerror", "-err_detect", "+crccheck+explode", "-y",
+    ]
+    let graph = ""
+    let concat_in = ""
+    for i in 0..16u64 {
+        tile_args.push("-f"); tile_args.push("png_pipe")
+        tile_args.push("-i"); tile_args.push(paths[i].clone())
+        graph.push("[$i:v]format=rgb24,scale=$TILE_W:$TILE_H:force_original_aspect_ratio=decrease:flags=lanczos,pad=$TILE_W:$TILE_H:(ow-iw)/2:(oh-ih)/2:0x090909,setsar=1,pad=$CELL_W:$CELL_H:0:0:0x090909[t$i];")
+        concat_in.push("[t$i]")
+    }
+    graph.push("${concat_in}concat=n=16:v=1:a=0,tile=layout=4x4:color=0x090909,pad=$PAGE_W:$PAGE_H:$MARGIN_X:$MARGIN_Y:0x090909[out]")
+    tile_args.push("-filter_complex"); tile_args.push(graph)
+    tile_args.push("-map"); tile_args.push("[out]")
+    tile_args.push("-frames:v"); tile_args.push("1")
+    tile_args.push("-f"); tile_args.push("rawvideo")
+    tile_args.push("-pix_fmt"); tile_args.push("rgb24")
+    tile_args.push(page_rgb.clone())
+    run_ffmpeg(tile_args)?
+
+    let page = std.sys.Fs.read(page_rgb)?
+    if page.len() != PAGE_W * PAGE_H * 3 {
+        fail runtime("tiled page size mismatch")
+    }
+    let (title, mono) = (load_font(TITLE_FONTS)?, load_font(MONO_FONTS)?)
+    draw_text(mut page, title, TextSpec { size: 40.0, x0: 24, baseline: 71, color: [0xE4, 0xE4, 0xE1], right: false }, cfg.title)
+    draw_text(mut page, mono, TextSpec { size: 22.0, x0: 2876, baseline: 64, color: [0xAA, 0xA8, 0xA3], right: true }, "16 FRAMES     ${cfg.fps} FPS")
+    for i in 0..16u64 {
+        let n = cfg.numbers[i]
+        let x = MARGIN_X + (i % 4) * CELL_W
+        let y = MARGIN_Y + (i / 4) * CELL_H
+        draw_text(mut page, mono, TextSpec { size: 20.0, x0: x, baseline: y + 904, color: [0xC3, 0xBE, 0xB1], right: false }, fmt_frame3(n))
+        let secs = std.text.fmt_f64_fixed(n.to_f64() / cfg.fps.to_f64(), 3)
+        draw_text(mut page, mono, TextSpec { size: 20.0, x0: x + TILE_W, baseline: y + 904, color: [0x91, 0x91, 0x8B], right: true }, "$secs s")
+    }
+    std.sys.Fs.write_atomic(page_rgb, page)?
+
+    run_ffmpeg([
+        "-hide_banner", "-v", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "${PAGE_W}x${PAGE_H}", "-i", page_rgb.clone(),
+        "-c:v", "png", "-compression_level", "6", "-frames:v", "1", "-f", "image2pipe", page_png.clone(),
+    ])?
+    std.sys.Fs.write_atomic(png_path, std.sys.Fs.read(page_png)?)?
+
+    let jpg: Vec<u8> = []
+    for q in JPG_QUALITIES {
+        run_ffmpeg([
+            "-hide_banner", "-v", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "${PAGE_W}x${PAGE_H}", "-i", page_rgb.clone(),
+            "-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-qmin", "1", "-q:v", q.clone(),
+            "-huffman", "optimal", "-frames:v", "1", "-f", "mjpeg", page_jpg.clone(),
+        ])?
+        jpg = std.sys.Fs.read(page_jpg)?
+        if jpg.len() < MAX_JPG_BYTES { break }
+    }
+    std.sys.Fs.write_atomic(jpg_path, jpg)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            Fail.Usage { detail } => { std.sys.Stdio.eprintln("contact_print: error: $detail"); 2 }
+            Fail.Run { detail } => { std.sys.Stdio.eprintln("contact_print: $detail"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("contact_print: $path: $kind"); 1 }
+        }
+    }
+}

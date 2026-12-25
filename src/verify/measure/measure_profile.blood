@@ -1,0 +1,206 @@
+/// 1D bilinear line profiling and two-light relight-diff detection for `bloodshot.measure`.
+namespace bloodshot.measure
+
+/// 1D line-profile segment in normalized (`0..1`) or pixel (`px: true`) coords.
+@derive(Copy)
+pub struct ProfileSpec {
+    pub enabled: bool
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub samples: u32
+    pub px: bool
+}
+
+/// One bilinearly sampled point along a line profile.
+pub struct ProfilePoint {
+    pub t: f64
+    pub x: f64
+    pub y: f64
+    pub ref_r: f64
+    pub ref_g: f64
+    pub ref_b: f64
+    pub ren_r: f64
+    pub ren_g: f64
+    pub ren_b: f64
+}
+
+/// Foreground sensitivity between two differently lit renders of the same pose.
+pub struct RelightReport {
+    pub width: u32
+    pub height: u32
+    pub resized: bool
+    pub bg_r: u8
+    pub bg_g: u8
+    pub bg_b: u8
+    pub fg_px: u64
+    pub fg_mae: f64
+    pub fg_p90: f64
+    pub frozen_frac: f64
+    pub hi_a_x: f64
+    pub hi_a_y: f64
+    pub hi_b_x: f64
+    pub hi_b_y: f64
+    pub highlight_shift_px: f64
+}
+
+@derive(Copy)
+priv struct BilerpQuad { i00: u64, i10: u64, i01: u64, i11: u64, wx: f64, wy: f64 }
+
+@inline
+priv fn bilerp_ch(rgb: Vec<u8>, q: BilerpQuad, c: u64) -> f64 {
+    let t0 = rgb[q.i00 + c].to_f64() + (rgb[q.i10 + c].to_f64() - rgb[q.i00 + c].to_f64()) * q.wx
+    let t1 = rgb[q.i01 + c].to_f64() + (rgb[q.i11 + c].to_f64() - rgb[q.i01 + c].to_f64()) * q.wx
+    t0 + (t1 - t0) * q.wy
+}
+
+priv fn sample_bilinear(img: RgbImage, fx: f64, fy: f64) -> (f64, f64, f64) {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let xi = std.f64.floor(fx).to_i64()
+    let yi = std.f64.floor(fy).to_i64()
+    let wx = fx - xi.to_f64()
+    let wy = fy - yi.to_f64()
+    let x0 = clamp_u32_i64(xi, 0i64, (w - 1).to_i64()).to_u64()
+    let x1 = clamp_u32_i64(xi + 1i64, 0i64, (w - 1).to_i64()).to_u64()
+    let y0 = clamp_u32_i64(yi, 0i64, (h - 1).to_i64()).to_u64()
+    let y1 = clamp_u32_i64(yi + 1i64, 0i64, (h - 1).to_i64()).to_u64()
+    let q = BilerpQuad {
+        i00: y0.wrapping_mul(w).wrapping_add(x0).wrapping_mul(3)
+        i10: y0.wrapping_mul(w).wrapping_add(x1).wrapping_mul(3)
+        i01: y1.wrapping_mul(w).wrapping_add(x0).wrapping_mul(3)
+        i11: y1.wrapping_mul(w).wrapping_add(x1).wrapping_mul(3)
+        wx, wy
+    }
+    (bilerp_ch(img.rgb, q, 0), bilerp_ch(img.rgb, q, 1), bilerp_ch(img.rgb, q, 2))
+}
+
+/// Bilinearly samples `spec.samples` evenly spaced points along a segment in both images.
+pub fn sample_profile(ref_img: RgbImage, ren_img: RgbImage, spec: ProfileSpec) -> Vec<ProfilePoint> {
+    let out: Vec<ProfilePoint> = []
+    if !spec.enabled || ref_img.width == 0u32 || ref_img.height == 0u32 { return out }
+    let n: u64 = if spec.samples >= 2u32 { spec.samples.to_u64() } else { 2 }
+    let wf = (ref_img.width - 1u32).to_f64()
+    let hf = (ref_img.height - 1u32).to_f64()
+    let ax = if spec.px { spec.x0 } else { spec.x0 * wf }
+    let ay = if spec.px { spec.y0 } else { spec.y0 * hf }
+    let bx = if spec.px { spec.x1 } else { spec.x1 * wf }
+    let by = if spec.px { spec.y1 } else { spec.y1 * hf }
+    for i in 0..n {
+        let t = i.to_f64() / (n - 1).to_f64()
+        let x = ax + (bx - ax) * t
+        let y = ay + (by - ay) * t
+        let p = sample_bilinear(ref_img, x, y)
+        let q = sample_bilinear(ren_img, x, y)
+        out.push(ProfilePoint { t, x, y, ref_r: p.0, ref_g: p.1, ref_b: p.2, ren_r: q.0, ren_g: q.1, ren_b: q.2 })
+    }
+    out
+}
+
+/// Compares two differently lit renders of the same pose over the foreground union mask to detect
+/// baked lighting in albedo (`frozen_frac` = fraction moving `< 4/255`).
+pub fn relight_diff(a: RgbImage, b_in: RgbImage, bg_auto: bool, bgr_in: u8, bgg_in: u8, bgb_in: u8, bg_tol: u32) -> RelightReport {
+    let resized = a.width != b_in.width || a.height != b_in.height
+    let b = resize_rgb(b_in, a.width, a.height)
+    let bg = if bg_auto { auto_border_bg(a) } else { [bgr_in, bgg_in, bgb_in] }
+    let w = a.width.to_u64()
+    let h = a.height.to_u64()
+    let hist_d: [u64; 256] = [0u64; 256]
+    let hist_la: [u64; 256] = [0u64; 256]
+    let hist_lb: [u64; 256] = [0u64; 256]
+    let fg_px: u64 = 0
+    let frozen: u64 = 0
+    let sum_d: u64 = 0
+    for y in 0..h {
+        let row = y.wrapping_mul(w)
+        for x in 0..w {
+            let o = row.wrapping_add(x).wrapping_mul(3)
+            let ar = a.rgb[o]
+            let ag = a.rgb[o + 1]
+            let ab = a.rgb[o + 2]
+            let br = b.rgb[o]
+            let bgc = b.rgb[o + 1]
+            let bb = b.rgb[o + 2]
+            if !is_fg(ar, ag, ab, bg[0], bg[1], bg[2], bg_tol) && !is_fg(br, bgc, bb, bg[0], bg[1], bg[2], bg_tol) {
+                continue
+            }
+            fg_px += 1
+            let dr = (ar.to_i64() - br.to_i64()).abs().to_u64()
+            let dg = (ag.to_i64() - bgc.to_i64()).abs().to_u64()
+            let db = (ab.to_i64() - bb.to_i64()).abs().to_u64()
+            sum_d = sum_d.wrapping_add(dr + dg + db)
+            let mean_d = (dr + dg + db + 1) / 3
+            hist_d[mean_d] = hist_d[mean_d] + 1
+            let mx = if dr >= dg { if dr >= db { dr } else { db } } else { if dg >= db { dg } else { db } }
+            if mx < 4 { frozen += 1 }
+            let ila = clamp_u8_f64(luma_u8(ar, ag, ab)).to_u64()
+            let ilb = clamp_u8_f64(luma_u8(br, bgc, bb)).to_u64()
+            hist_la[ila] = hist_la[ila] + 1
+            hist_lb[ilb] = hist_lb[ilb] + 1
+        }
+    }
+    if fg_px == 0 {
+        return RelightReport {
+            width: a.width, height: a.height, resized, bg_r: bg[0], bg_g: bg[1], bg_b: bg[2],
+            fg_px: 0, fg_mae: 0.0, fg_p90: 0.0, frozen_frac: 0.0,
+            hi_a_x: 0.0, hi_a_y: 0.0, hi_b_x: 0.0, hi_b_y: 0.0, highlight_shift_px: 0.0,
+        }
+    }
+    let max_la: u8 = 0u8
+    let max_lb: u8 = 0u8
+    for i in 0..256 {
+        if hist_la[i] > 0 { max_la = i.to_u8() }
+        if hist_lb[i] > 0 { max_lb = i.to_u8() }
+    }
+    let ta_raw = hist_quantile(hist_la, fg_px, 95, 100)
+    let tb_raw = hist_quantile(hist_lb, fg_px, 95, 100)
+    let ta = if hist_la[ta_raw.to_u64()].wrapping_mul(5) > fg_px && ta_raw < max_la { ta_raw + 1u8 } else { ta_raw }
+    let tb = if hist_lb[tb_raw.to_u64()].wrapping_mul(5) > fg_px && tb_raw < max_lb { tb_raw + 1u8 } else { tb_raw }
+    let ax_s: f64 = 0.0
+    let ay_s: f64 = 0.0
+    let ac: u64 = 0
+    let bx_s: f64 = 0.0
+    let by_s: f64 = 0.0
+    let bc: u64 = 0
+    for y in 0..h {
+        let row = y.wrapping_mul(w)
+        let yf = y.to_f64()
+        for x in 0..w {
+            let o = row.wrapping_add(x).wrapping_mul(3)
+            let ar = a.rgb[o]
+            let ag = a.rgb[o + 1]
+            let ab = a.rgb[o + 2]
+            let br = b.rgb[o]
+            let bgc = b.rgb[o + 1]
+            let bb = b.rgb[o + 2]
+            if !is_fg(ar, ag, ab, bg[0], bg[1], bg[2], bg_tol) && !is_fg(br, bgc, bb, bg[0], bg[1], bg[2], bg_tol) {
+                continue
+            }
+            if clamp_u8_f64(luma_u8(ar, ag, ab)) >= ta {
+                ax_s += x.to_f64()
+                ay_s += yf
+                ac += 1
+            }
+            if clamp_u8_f64(luma_u8(br, bgc, bb)) >= tb {
+                bx_s += x.to_f64()
+                by_s += yf
+                bc += 1
+            }
+        }
+    }
+    let hax = if ac > 0 { ax_s / ac.to_f64() } else { 0.0 }
+    let hay = if ac > 0 { ay_s / ac.to_f64() } else { 0.0 }
+    let hbx = if bc > 0 { bx_s / bc.to_f64() } else { 0.0 }
+    let hby = if bc > 0 { by_s / bc.to_f64() } else { 0.0 }
+    let shift = std.f64.sqrt((hbx - hax) * (hbx - hax) + (hby - hay) * (hby - hay))
+    RelightReport {
+        width: a.width, height: a.height, resized, bg_r: bg[0], bg_g: bg[1], bg_b: bg[2],
+        fg_px,
+        fg_mae: sum_d.to_f64() / (fg_px.to_f64() * 3.0),
+        fg_p90: hist_pct(hist_d, fg_px, 90, 100),
+        frozen_frac: frozen.to_f64() / fg_px.to_f64(),
+        hi_a_x: hax, hi_a_y: hay, hi_b_x: hbx, hi_b_y: hby,
+        highlight_shift_px: shift,
+    }
+}

@@ -1,0 +1,468 @@
+/// Sharding, resume filtering, preflight parsing, and render-farm plan construction.
+namespace farm
+
+/// Neumaier compensated sum (matches `math.fsum` accuracy for positive worker weights).
+priv fn compensated_sum(xs: [f64]) -> f64 {
+    let sum = 0.0
+    let c = 0.0
+    for i in 0..xs.len {
+        let x = xs[i]
+        let t = sum + x
+        if std.f64.abs(sum) >= std.f64.abs(x) {
+            c += (sum - t) + x
+        } else {
+            c += (x - t) + sum
+        }
+        sum = t
+    }
+    sum + c
+}
+
+/// Partition `frames` into contiguous shards proportional to positive `weights`.
+/// Uses largest-remainder apportionment with deterministic tie-breaking
+/// (higher weight, then earlier index).
+pub fn shard_frames_weighted(frames: [u64], weights: [f64]) -> Vec<Vec<u64>> fails { Error } {
+    if weights.len == 0 {
+        fail usage_err("weights must be non-empty")
+    }
+    for i in 0..weights.len {
+        let w = weights[i]
+        if !std.f64.is_finite(w) || w <= 0.0 {
+            fail usage_err("all weights must be finite and > 0 (got $w)")
+        }
+    }
+    let k = weights.len
+    let n = frames.len
+    if n == 0 {
+        let empty: Vec<Vec<u64>> = Vec.with_capacity(k)
+        for _ in 0..k { empty.push([]) }
+        return empty
+    }
+    if k == 1 {
+        let single: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { single.push(frames[i]) }
+        return [single]
+    }
+
+    let total_w = compensated_sum(weights)
+    let quotas: Vec<f64> = Vec.with_capacity(k)
+    let counts: Vec<u64> = Vec.with_capacity(k)
+    let sum_counts = 0u64
+    let nf = n.to_f64()
+    for i in 0..k {
+        let q = (nf * weights[i]) / total_w
+        let c = std.f64.floor(q).to_u64()
+        quotas.push(q)
+        counts.push(c)
+        sum_counts += c
+    }
+
+    let order: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..k { order.push(i) }
+
+    if n > sum_counts {
+        let rem = n - sum_counts
+        // Sort by (-(quota - count), -weight, index).
+        for i in 1..k {
+            let key = order[i]
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                let rk = quotas[key] - counts[key].to_f64()
+                let rp = quotas[prev] - counts[prev].to_f64()
+                let before = if rk != rp {
+                    rk > rp
+                } else if weights[key] != weights[prev] {
+                    weights[key] > weights[prev]
+                } else {
+                    key < prev
+                }
+                if !before { break }
+                order[j] = prev
+                j -= 1
+            }
+            order[j] = key
+        }
+        for r in 0..rem {
+            let idx = order[r]
+            counts[idx] = counts[idx] + 1
+        }
+    } else if sum_counts > n {
+        let excess = sum_counts - n
+        // Sort by (quota - count, weight, -index).
+        for i in 1..k {
+            let key = order[i]
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                let rk = quotas[key] - counts[key].to_f64()
+                let rp = quotas[prev] - counts[prev].to_f64()
+                let before = if rk != rp {
+                    rk < rp
+                } else if weights[key] != weights[prev] {
+                    weights[key] < weights[prev]
+                } else {
+                    key > prev
+                }
+                if !before { break }
+                order[j] = prev
+                j -= 1
+            }
+            order[j] = key
+        }
+        for r in 0..excess {
+            let idx = order[r]
+            if counts[idx] > 0 { counts[idx] = counts[idx] - 1 }
+        }
+    }
+
+    let shards: Vec<Vec<u64>> = Vec.with_capacity(k)
+    let pos = 0u64
+    for i in 0..k {
+        let c = counts[i]
+        let shard: Vec<u64> = Vec.with_capacity(c)
+        for j in 0..c { shard.push(frames[pos + j]) }
+        shards.push(move shard)
+        pos += c
+    }
+    shards
+}
+
+pub fn chunk_list(items: [u64], batch_size: u64) -> Vec<Vec<u64>> {
+    if items.len == 0 { return [] }
+    if batch_size == 0 {
+        let all: Vec<u64> = Vec.with_capacity(items.len)
+        for i in 0..items.len { all.push(items[i]) }
+        return [all]
+    }
+    let out: Vec<Vec<u64>> = []
+    let i = 0u64
+    while i < items.len {
+        let hi = if i + batch_size < items.len { i + batch_size } else { items.len }
+        let c: Vec<u64> = Vec.with_capacity(hi - i)
+        for j in i..hi { c.push(items[j]) }
+        out.push(move c)
+        i = hi
+    }
+    out
+}
+
+/// Compute expected `(remote_name, dest_path, kind)` outputs for a batch under `mode` and `fmt`.
+pub fn expected_batch_outputs(
+    frames: [u64],
+    out_dir: str,
+    mode: RenderMode,
+    fmt: OutputFormat,
+) -> Vec<ExpectedOutput> {
+    match mode {
+        .Stills => {
+            let out: Vec<ExpectedOutput> = Vec.with_capacity(frames.len * 2)
+            for i in 0..frames.len {
+                let f = frames[i]
+                if output_format_has_png(fmt) {
+                    out.push(ExpectedOutput {
+                        remote_name: still_filename(f),
+                        dest_path: std.path.join(out_dir, frame_output_name(f)),
+                        kind: .Png,
+                    })
+                }
+                if output_format_has_exr(fmt) {
+                    out.push(ExpectedOutput {
+                        remote_name: still_filename_ext(f, "exr"),
+                        dest_path: std.path.join(out_dir, frame_output_name_ext(f, "exr")),
+                        kind: .Exr,
+                    })
+                }
+            }
+            out
+        },
+        .Still { out_name, .. } => {
+            let kind: OutputKind = if ascii_lower(out_name).ends_with(".exr") { .Exr } else { .Png }
+            [ExpectedOutput {
+                remote_name: out_name.clone(),
+                dest_path: std.path.join(out_dir, out_name),
+                kind,
+            }]
+        },
+        .Crop { out_name, .. } => [ExpectedOutput {
+            remote_name: out_name.clone(),
+            dest_path: std.path.join(out_dir, out_name),
+            kind: .Png,
+        }],
+        .Pick { out_name, .. } => [ExpectedOutput {
+            remote_name: out_name.clone(),
+            dest_path: std.path.join(out_dir, out_name),
+            kind: .Raw,
+        }],
+    }
+}
+
+/// Split requested frames into `(pending, skipped)` using strict PNG/EXR validation (+ optional `.sha256` sidecar).
+pub fn filter_resumed_frames(
+    frames: [u64],
+    out_dir: str,
+    resume: bool,
+    mode: RenderMode,
+    fmt: OutputFormat,
+) -> (Vec<u64>, Vec<u64>) needs { std.sys.Fs } {
+    if !resume || !is_dir_follow(out_dir) {
+        let all: Vec<u64> = Vec.with_capacity(frames.len)
+        for i in 0..frames.len { all.push(frames[i]) }
+        return (all, [])
+    }
+    let pending: Vec<u64> = []
+    let skipped: Vec<u64> = []
+    for i in 0..frames.len {
+        let f = frames[i]
+        let one: [u64; 1] = [f]
+        let outs = expected_batch_outputs(one, out_dir, mode, fmt)
+        let ok = !outs.is_empty()
+        for j in 0..outs.len() {
+            if !is_valid_output_file(outs[j].dest_path, outs[j].kind) {
+                ok = false
+                break
+            }
+        }
+        if ok { skipped.push(f) } else { pending.push(f) }
+    }
+    (pending, skipped)
+}
+
+pub struct PreflightReport {
+    pub os_name: str
+    pub arch: str
+    pub macos_version: str
+    pub free_disk_gib: f64
+}
+
+pub fn parse_preflight_output(
+    stdout: str,
+    min_disk_gib: f64,
+    binary_arches: Option<Vec<str>>,
+) -> PreflightReport fails { Error } {
+    let raw_lines = stdout.lines()
+    if raw_lines.len() < 4 {
+        fail err("unexpected preflight output: '$stdout'")
+    }
+    let os_name = raw_lines[0].trim()
+    let arch = raw_lines[1].trim()
+    let macos_ver = raw_lines[2].trim()
+    let avail_kib_s = raw_lines[3].trim()
+    if os_name != "Darwin" {
+        fail err("remote worker is not macOS (uname -s='$os_name')")
+    }
+    if macos_ver.is_empty() {
+        fail err("remote worker returned empty sw_vers -productVersion")
+    }
+    if arch != "arm64" {
+        fail err("remote worker architecture must be arm64 (got '$arch')")
+    }
+    if binary_arches is .Some(arches) {
+        if !str_in(arch, arches.view_of()) {
+            fail err("binary arch mismatch: worker is '$arch', binary supports [${std.text.join(arches, ", ")}]")
+        }
+    }
+    let avail_kib = std.num.parse_i64(avail_kib_s) ?? fail err("could not parse remote free disk space: '$avail_kib_s'")
+    let free_gib = avail_kib.to_f64() / (1024.0 * 1024.0)
+    if free_gib < min_disk_gib {
+        fail err("insufficient remote disk space: ${fmt_fixed(free_gib, 2)} GiB free < ${fmt_fixed(min_disk_gib, 2)} GiB")
+    }
+    PreflightReport {
+        os_name,
+        arch,
+        macos_version: macos_ver,
+        free_disk_gib: round_n(free_gib, 2),
+    }
+}
+
+pub struct Batch {
+    pub batch_id: u64
+    pub frames: Vec<u64>
+    pub attempts: u64 = 0
+    pub failed_workers: Vec<u64> = []
+}
+
+pub fn batch_clone(b: Batch) -> Batch {
+    Batch {
+        batch_id: b.batch_id,
+        frames: b.frames.clone(),
+        attempts: b.attempts,
+        failed_workers: b.failed_workers.clone(),
+    }
+}
+
+pub fn batch_has_failed_worker(b: Batch, wi: u64) -> bool {
+    for i in 0..b.failed_workers.len() {
+        if b.failed_workers[i] == wi { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct BatchTiming {
+    pub render_s: f64
+    pub transfer_s: f64
+}
+
+pub struct WorkerStats {
+    pub worker: WorkerSpec
+    pub status: str = "idle"
+    pub staged: bool = false
+    pub preflight: Option<PreflightReport> = .None
+    pub batches_completed: u64 = 0
+    pub batches_failed: u64 = 0
+    pub frames: u64 = 0
+    pub stage_s: f64 = 0.0
+    pub render_s: f64 = 0.0
+    pub transfer_s: f64 = 0.0
+    pub elapsed_s: f64 = 0.0
+    pub cas: CasSyncStats = CasSyncStats {}
+    pub error: Option<str> = .None
+}
+
+pub struct FarmError {
+    pub worker: Option<str> = .None
+    pub phase: str
+    pub batch_id: Option<u64> = .None
+    pub error: str
+}
+
+pub struct PermanentFailure {
+    pub batch_id: u64
+    pub frames: str
+    pub frame_count: u64
+    pub attempts: u64
+    pub error: str
+}
+
+pub struct FarmPlan {
+    pub run_id: str
+    pub binary: str
+    pub binary_arches: Option<Vec<str>>
+    pub workers: Vec<WorkerSpec>
+    pub assets: Vec<AssetEntry>
+    pub requested_frames: Vec<u64>
+    pub skipped_frames: Vec<u64>
+    pub pending_frames: Vec<u64>
+    pub schedule: str
+    pub batch_size: u64
+    pub home_batches: Vec<Vec<Batch>>
+    pub shared_batches: Vec<Batch>
+    pub global_env: Map<str, str>
+    pub global_oidn_lib: Option<str>
+    pub extra_args: Vec<str>
+    pub out_dir: str
+    pub default_remote: str
+    pub mux_path: Option<str>
+    pub mux_fps: Option<str>
+    pub mux_crf: u64
+    pub mux_audio: Option<str> = .None
+    pub mode: RenderMode = .Stills
+    pub output_format: OutputFormat = .Png
+    pub exec_prefix: Vec<str> = []
+    pub use_cas: bool = true
+    pub remote_cache: str = DEFAULT_REMOTE_CAS
+    pub cas_max_gb: u64 = DEFAULT_CAS_MAX_GB
+}
+
+pub struct PlanInput {
+    pub run_id: str
+    pub binary: str
+    pub workers: Vec<WorkerSpec>
+    pub assets: Vec<AssetEntry> = []
+    pub requested_frames: Vec<u64>
+    pub schedule: str = "weighted"
+    pub batch_size: i64 = 0
+    pub resume: bool = false
+    pub global_env: Map<str, str> = Map.new()
+    pub global_oidn_lib: Option<str> = .None
+    pub extra_args: Vec<str> = ["--no-audio"]
+    pub out_dir: str
+    pub default_remote: str
+    pub mux_path: Option<str> = .None
+    pub mux_fps: Option<str> = .None
+    pub mux_crf: u64 = 17
+    pub mux_audio: Option<str> = .None
+    pub mode: RenderMode = .Stills
+    pub output_format: OutputFormat = .Png
+    pub exec_prefix: Vec<str> = []
+    pub use_cas: bool = true
+    pub remote_cache: str = DEFAULT_REMOTE_CAS
+    pub cas_max_gb: u64 = DEFAULT_CAS_MAX_GB
+}
+
+pub fn build_plan(move inp: PlanInput) -> FarmPlan needs { std.sys.Fs } fails { Error } {
+    if inp.batch_size < 0 {
+        fail usage_err("--batch-size must be >= 0")
+    }
+    if inp.schedule != "weighted" && inp.schedule != "queue" {
+        fail usage_err("unsupported --schedule '${inp.schedule}'")
+    }
+    let bs = inp.batch_size.to_u64()
+    if inp.schedule == "queue" && bs == 0 {
+        fail usage_err("--schedule queue requires --batch-size N (N >= 1)")
+    }
+
+    let (pending, skipped) = filter_resumed_frames(
+        inp.requested_frames.view_of(),
+        inp.out_dir,
+        inp.resume,
+        inp.mode,
+        inp.output_format,
+    )
+    let home_batches: Vec<Vec<Batch>> = Vec.with_capacity(inp.workers.len())
+    for _ in 0..inp.workers.len() { home_batches.push([]) }
+    let shared_batches: Vec<Batch> = []
+    let next_id = 0u64
+    if !pending.is_empty() {
+        if inp.schedule == "weighted" {
+            let weights: Vec<f64> = Vec.with_capacity(inp.workers.len())
+            for i in 0..inp.workers.len() { weights.push(inp.workers[i].weight) }
+            let shards = shard_frames_weighted(pending.view_of(), weights.view_of())?
+            for wi in 0..shards.len() {
+                let chunks = chunk_list(shards[wi].view_of(), bs)
+                for ci in 0..chunks.len() {
+                    home_batches[wi].push(Batch { batch_id: next_id, frames: chunks[ci].clone() })
+                    next_id += 1
+                }
+            }
+        } else {
+            let chunks = chunk_list(pending.view_of(), bs)
+            for ci in 0..chunks.len() {
+                shared_batches.push(Batch { batch_id: next_id, frames: chunks[ci].clone() })
+                next_id += 1
+            }
+        }
+    }
+
+    let arches = parse_macho_arches(inp.binary)
+    FarmPlan {
+        run_id: inp.run_id,
+        binary: inp.binary,
+        binary_arches: arches,
+        workers: inp.workers,
+        assets: inp.assets,
+        requested_frames: inp.requested_frames,
+        skipped_frames: skipped,
+        pending_frames: pending,
+        schedule: inp.schedule,
+        batch_size: bs,
+        home_batches,
+        shared_batches,
+        global_env: inp.global_env,
+        global_oidn_lib: inp.global_oidn_lib,
+        extra_args: inp.extra_args,
+        out_dir: inp.out_dir,
+        default_remote: inp.default_remote,
+        mux_path: inp.mux_path,
+        mux_fps: inp.mux_fps,
+        mux_crf: inp.mux_crf,
+        mux_audio: inp.mux_audio,
+        mode: inp.mode,
+        output_format: inp.output_format,
+        exec_prefix: inp.exec_prefix,
+        use_cas: inp.use_cas,
+        remote_cache: inp.remote_cache,
+        cas_max_gb: inp.cas_max_gb,
+    }
+}

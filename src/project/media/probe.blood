@@ -1,0 +1,502 @@
+/// Pure-Blood probing for PNG stills, standalone `.ttf`/`.otf` fonts, and child compositions.
+///
+/// Handles pure-file probing for images, fonts, and child compositions. Sources that still
+/// require external probes (movies via `ffprobe`, JPEG/EXR stills, `.cube` LUTs, and
+/// installed PostScript font lookup) return `proj_delegate(...)` (`not_implemented`)
+/// instead of silently skipping a check.
+namespace bloodshot
+
+priv const PROJ_MAX_IMAGE_FILE_BYTES: u64 = 128 << 20
+priv const PROJ_MAX_IMAGE_PIXELS: u64 = 64 << 20
+priv const PROJ_MAX_IMAGE_SIDE: u64 = 16384
+priv const PROJ_MAX_PNG_INFLATE_BYTES: u64 = 256 << 20
+priv const PROJ_MAX_FONT_BYTES: u64 = 128 << 20
+priv const PROJ_COMP_MAX_BYTES: u64 = 16 << 20
+priv const PROJ_COMP_MAX_CANVASES: u64 = 4
+priv const PROJ_COMP_MAX_PIXELS: i64 = 3840 * 2160
+
+/// Resolved metadata for one entry in `doc.media`, plus its `inspect`-compatible JSON view.
+pub struct ProjMediaMetadata {
+    pub id: str
+    pub video: bool
+    pub audio: bool
+    pub still: bool
+    pub is_generator: bool
+    pub is_comp: bool
+    pub is_lut: bool
+    pub width: i64
+    pub height: i64
+    pub rotation: i64
+    pub frames: Option<i64>
+    pub rate: str
+    pub seconds: str
+    pub path: str
+    pub sha256: str
+    pub font_sha256: str
+    pub needs_layout: bool
+    pub json: PJson
+}
+
+priv fn proj_media_clone(m: ProjMediaMetadata) -> ProjMediaMetadata {
+    ProjMediaMetadata {
+        id: m.id.clone(),
+        video: m.video,
+        audio: m.audio,
+        still: m.still,
+        is_generator: m.is_generator,
+        is_comp: m.is_comp,
+        is_lut: m.is_lut,
+        width: m.width,
+        height: m.height,
+        rotation: m.rotation,
+        frames: m.frames,
+        rate: m.rate.clone(),
+        seconds: m.seconds.clone(),
+        path: m.path.clone(),
+        sha256: m.sha256.clone(),
+        font_sha256: m.font_sha256.clone(),
+        needs_layout: m.needs_layout,
+        json: pjson_clone(m.json),
+    }
+}
+
+priv fn proj_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn proj_be_u16(d: [u8], at: u64) -> u16 {
+    ((d[at].to_u16()) << 8) | d[at + 1].to_u16()
+}
+
+priv fn proj_be_u32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+priv fn proj_le_u16(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1].to_u16() << 8)
+}
+
+priv fn proj_le_u32(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+
+priv fn proj_tag_eq(d: [u8], at: u64, tag: str) -> bool {
+    d[at] == tag.byte(0) && d[at + 1] == tag.byte(1) && d[at + 2] == tag.byte(2) && d[at + 3] == tag.byte(3)
+}
+
+priv fn proj_join_and_resolve(base: str, rel: str) -> str needs { std.sys.Fs } {
+    let joined = if std.path.is_abs_in(std.path.host_flavor(), rel) {
+        rel.clone()
+    } else {
+        std.path.join(base, rel)
+    }
+    std.sys.Fs.resolve(joined) ?? std.path.normalize(joined)
+}
+
+// ---------------------------------------------------------------------------
+// PNG still probe
+// ---------------------------------------------------------------------------
+
+priv fn proj_exif_orientation(tiff: [u8], path: str) -> i64 fails { ProjError } {
+    if tiff.len() < 8 { fail proj_problem("probe_failed", path, "invalid EXIF header") }
+    let le = tiff[0] == 'I' && tiff[1] == 'I'
+    let be = tiff[0] == 'M' && tiff[1] == 'M'
+    if !le && !be { fail proj_problem("probe_failed", path, "invalid EXIF header") }
+    let magic = if le { proj_le_u16(tiff, 2) } else { proj_be_u16(tiff, 2) }
+    if magic != 42u16 { fail proj_problem("probe_failed", path, "invalid EXIF header") }
+    let offset = (if le { proj_le_u32(tiff, 4) } else { proj_be_u32(tiff, 4) }).to_u64()
+    if offset < 8 || offset + 2 > tiff.len() {
+        fail proj_problem("probe_failed", path, "invalid EXIF directory")
+    }
+    let count = (if le { proj_le_u16(tiff, offset) } else { proj_be_u16(tiff, offset) }).to_u64()
+    if offset + 2 + count * 12 > tiff.len() {
+        fail proj_problem("probe_failed", path, "invalid EXIF directory")
+    }
+    for i in 0..count {
+        let at = offset + 2 + i * 12
+        let tag = if le { proj_le_u16(tiff, at) } else { proj_be_u16(tiff, at) }
+        if tag == 0x0112u16 {
+            let kind = if le { proj_le_u16(tiff, at + 2) } else { proj_be_u16(tiff, at + 2) }
+            let n = if le { proj_le_u32(tiff, at + 4) } else { proj_be_u32(tiff, at + 4) }
+            let val = if le { proj_le_u16(tiff, at + 8) } else { proj_be_u16(tiff, at + 8) }
+            if kind != 3u16 || n != 1u32 || val < 1u16 || val > 8u16 {
+                fail proj_problem("probe_failed", path, "invalid EXIF orientation")
+            }
+            return val.to_i64()
+        }
+    }
+    1
+}
+
+priv fn proj_png_channels(color: u8, depth: u8) -> Option<u64> {
+    if color == 0u8 && (depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || depth == 16u8) { return .Some(1) }
+    if color == 2u8 && (depth == 8u8 || depth == 16u8) { return .Some(3) }
+    if color == 3u8 && (depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8) { return .Some(1) }
+    if color == 4u8 && (depth == 8u8 || depth == 16u8) { return .Some(2) }
+    if color == 6u8 && (depth == 8u8 || depth == 16u8) { return .Some(4) }
+    .None
+}
+
+priv fn proj_png_pass_count(start: u64, limit: u64, step: u64) -> u64 {
+    if start >= limit { 0 } else { (limit - 1 - start) / step + 1 }
+}
+
+priv fn proj_probe_png_bytes(data: [u8], path: str) -> (i64, i64, i64) fails { ProjError } {
+    let n = data.len()
+    let hdr_ok = n >= 33
+        && data[0] == 0x89u8 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
+        && data[4] == '\r' && data[5] == '\n' && data[6] == 0x1au8 && data[7] == '\n'
+        && proj_be_u32(data, 8) == 13u32 && proj_tag_eq(data, 12, "IHDR")
+    if !hdr_ok { fail proj_problem("probe_failed", path, "invalid PNG header") }
+    let w = proj_be_u32(data, 16).to_u64()
+    let h = proj_be_u32(data, 20).to_u64()
+    if w == 0 || h == 0 || w > PROJ_MAX_IMAGE_SIDE || h > PROJ_MAX_IMAGE_SIDE || w * h > PROJ_MAX_IMAGE_PIXELS {
+        fail proj_problem("probe_failed", path,
+                          "unsupported image size ${w}x${h}: maximum $PROJ_MAX_IMAGE_SIDE per side and $PROJ_MAX_IMAGE_PIXELS pixels")
+    }
+    let depth = data[24]
+    let color = data[25]
+    let comp = data[26]
+    let filt = data[27]
+    let interlace = data[28]
+    let .Some(ch) = proj_png_channels(color, depth) else {
+        fail proj_problem("probe_failed", path, "invalid PNG format")
+    }
+    if comp != 0u8 || filt != 0u8 || interlace > 1u8 {
+        fail proj_problem("probe_failed", path, "invalid PNG format")
+    }
+    let bits = depth.to_u64() * ch
+    let pos: u64 = 8
+    let orientation: Option<i64> = .None
+    let palette = false
+    let started = false
+    let prev_idat = false
+    let idat = std.bytes.Bytes.new()
+    let saw_iend = false
+    while pos < n {
+        if pos + 12 > n { fail proj_problem("probe_failed", path, "invalid or truncated still image") }
+        let size = proj_be_u32(data, pos).to_u64()
+        let start = pos + 8
+        if start + size + 4 > n { fail proj_problem("probe_failed", path, "invalid or truncated still image") }
+        let end = start + size
+        let crc = proj_be_u32(data, end)
+        if crc != std.hash.crc32(data[pos + 4..end]) {
+            fail proj_problem("probe_failed", path, "invalid PNG checksum")
+        }
+        if proj_tag_eq(data, pos + 4, "acTL") || proj_tag_eq(data, pos + 4, "fcTL") || proj_tag_eq(data, pos + 4, "fdAT") {
+            fail proj_problem("probe_failed", path, "animated PNG is not a still")
+        }
+        let is_idat = proj_tag_eq(data, pos + 4, "IDAT")
+        if proj_tag_eq(data, pos + 4, "eXIf") {
+            if orientation.is_some() { fail proj_problem("probe_failed", path, "multiple PNG EXIF chunks") }
+            orientation = .Some(proj_exif_orientation(data[start..end], path)?)
+        } else if proj_tag_eq(data, pos + 4, "PLTE") {
+            if palette || started || color == 0u8 || color == 4u8 || size == 0 || size > 768 || size % 3 != 0 {
+                fail proj_problem("probe_failed", path, "invalid PNG palette")
+            }
+            palette = true
+        } else if is_idat {
+            if (started && !prev_idat) || (color == 3u8 && !palette) {
+                fail proj_problem("probe_failed", path, "invalid PNG data order")
+            }
+            started = true
+            idat.push_bytes(data[start..end])
+        } else if proj_tag_eq(data, pos + 4, "IEND") {
+            if size != 0 || end + 4 != n || !started {
+                fail proj_problem("probe_failed", path, "expected one complete PNG image")
+            }
+            saw_iend = true
+            break
+        } else {
+            if pos != 8 && (data[pos + 4] & 32u8) == 0u8 {
+                fail proj_problem("probe_failed", path, "unexpected critical PNG chunk")
+            }
+        }
+        prev_idat = is_idat
+        pos = end + 4
+    }
+    if !saw_iend { fail proj_problem("probe_failed", path, "missing PNG end marker") }
+
+    // Compute exact expected scanline strides (Adam7 or progressive).
+    let px_arr: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let py_arr: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let dx_arr: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let dy_arr: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let pass_strides: Vec<u64> = []
+    let pass_rows: Vec<u64> = []
+    let expected: u64 = 0
+    if interlace == 1u8 {
+        for p in 0..7 {
+            let pw = proj_png_pass_count(px_arr[p], w, dx_arr[p])
+            let ph = proj_png_pass_count(py_arr[p], h, dy_arr[p])
+            if pw > 0 && ph > 0 {
+                let stride = 1 + (pw * bits + 7) / 8
+                pass_strides.push(stride)
+                pass_rows.push(ph)
+                expected += stride * ph
+            }
+        }
+    } else {
+        let stride = 1 + (w * bits + 7) / 8
+        pass_strides.push(stride)
+        pass_rows.push(h)
+        expected = stride * h
+    }
+    if expected > PROJ_MAX_PNG_INFLATE_BYTES {
+        fail proj_delegate("PNG decoded scanline stream exceeds 256 MiB")
+    }
+    let raw: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: expected, max_blocks: 1_000_000, size_hint: expected }
+    let info_res = try std.compress.deflate.inflate_zlib_consumed_into(idat.view_of(), opts, mut raw)
+    let .Ok(info) = info_res else {
+        fail proj_problem("probe_failed", path, "invalid or truncated still image")
+    }
+    if info.consumed != idat.len() {
+        fail proj_problem("probe_failed", path, "excess PNG data")
+    }
+    if info.written != expected {
+        fail proj_problem("probe_failed", path, "expected one complete PNG image")
+    }
+    let off: u64 = 0
+    for p in 0..pass_strides.len() {
+        let stride = pass_strides[p]
+        let rows = pass_rows[p]
+        for _ in 0..rows {
+            if raw[off] > 4u8 {
+                fail proj_problem("probe_failed", path, "invalid PNG scanline")
+            }
+            off += stride
+        }
+    }
+    (w.to_i64(), h.to_i64(), orientation ?? 1)
+}
+
+priv fn proj_probe_file_media(id: str, path: str) -> ProjMediaMetadata
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let lower = proj_ascii_lower(path)
+    if lower.ends_with(".cube") {
+        return proj_probe_lut(id, path)?
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("source_missing", path, "expected a local media file")
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail proj_problem("source_missing", path, "expected a local media file")
+    }
+    let head = std.bytes.Bytes.new()
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("probe_failed", path, "cannot read media file")
+    }
+    let hn = try { std.sys.Fs.read_at(fd, 0, 8, mut head)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_quiet(move fd)
+            fail proj_problem("probe_failed", path, "cannot read media file")
+        }
+    }
+    std.sys.close_quiet(move fd)
+    let hv = head.view_of()
+    if (hn >= 4 && hv[0] == 0x76u8 && hv[1] == 0x2fu8 && hv[2] == 0x31u8 && hv[3] == 0x01u8)
+        || lower.ends_with(".exr") {
+        return proj_probe_exr(id, path, "")?
+    }
+    if hn == 0 {
+        fail proj_problem("probe_failed", path, "empty media file")
+    }
+    let is_png = hn >= 8 && hv[0] == 0x89u8 && hv[1] == 'P' && hv[2] == 'N' && hv[3] == 'G'
+        && hv[4] == 0x0du8 && hv[5] == 0x0au8 && hv[6] == 0x1au8 && hv[7] == 0x0au8
+    let is_jpg = hn >= 2 && hv[0] == 0xffu8 && hv[1] == 0xd8u8
+    if !is_png && !is_jpg {
+        return proj_probe_ffprobe(id, path)?
+    }
+    if st.len > PROJ_MAX_IMAGE_FILE_BYTES {
+        fail proj_problem("probe_failed", path, "image file exceeds 128 MiB")
+    }
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("probe_failed", path, "cannot read media file")
+    }
+    if data.len() != st.len {
+        fail proj_problem("probe_failed", path, "image changed during probe")
+    }
+    let d = data.view_of()
+    if is_png {
+        let (rw, rh, orient) = proj_probe_png_bytes(d, path)?
+        return proj_make_still_info(id, path, "png", ProjStillGeomSpec { rw: rw, rh: rh, orient: orient }, [])
+    }
+    proj_probe_jpeg_bytes(id, path, d, st)?
+}
+
+// ---------------------------------------------------------------------------
+// Standalone .ttf / .otf font probe
+// ---------------------------------------------------------------------------
+
+priv fn proj_is_postscript_name(s: str) -> bool {
+    let n = s.len()
+    if n < 1 || n > 63 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+        if b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}'
+            || b == '<' || b == '>' || b == '/' || b == '%' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `(font_json, sha256)` for a custom font face, or `.None` for built-in fonts.
+priv fn proj_source_face(source: PJson, base: str, field: str) -> Option<(PJson, str)>
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    if (pjson_get_str(source, "type") ?? "") != "text" { return .None }
+    let font = pjson_get_str(source, "font") ?? "system"
+    if proj_is_builtin_font(font) { return .None }
+    let face = proj_font_resolve(font, base, "$field.font")?
+    let sha = pjson_get_str(face, "sha256") ?? ""
+    if pjson_get_str(source, "font_sha256") is .Some(want) {
+        if want != sha {
+            let ps = pjson_get_str(face, "postscript") ?? ""
+            fail proj_problem("font_mismatch", "$field.font_sha256",
+                              "expected $want, found $sha for $ps")
+        }
+    }
+    .Some((face, sha))
+}
+
+// ---------------------------------------------------------------------------
+// Child compositions
+// ---------------------------------------------------------------------------
+
+priv fn proj_file_source(v: PJson) -> Option<str> {
+    if !pjson_is_obj(v) || (pjson_get_str(v, "type") ?? "") != "text" { return .None }
+    let .Some(f) = pjson_get_str(v, "font") else { return .None }
+    let fl = proj_ascii_lower(f)
+    if fl.ends_with(".ttf") || fl.ends_with(".otf") { .Some(f) } else { .None }
+}
+
+priv fn proj_is_comp(v: PJson) -> bool {
+    pjson_is_obj(v) && (pjson_get_str(v, "type") ?? "") == "comp"
+}
+
+/// Exact `comps.picture(source, seconds)`: inverse of `floor(frame * 1e9 / rate)`.
+priv fn proj_comp_picture(rate_s: str, seconds: Rational) -> i64 fails { ProjError } {
+    let rate = try { rat_from_str(rate_s)? } catch {
+        RationalError { .. } => fail proj_failed("invalid child comp rate")
+    }
+    let ns_r = try { rat_mul(seconds, rat_from_i64(1_000_000_000))? } catch {
+        RationalError { .. } => fail proj_failed("comp timestamp overflow")
+    }
+    let ns = rat_trunc(ns_r)
+    let r = try {
+        let num = rat_mul(rat_from_i64(ns + 1), rat_from_i64(rate.num))?
+        let num_m1 = rat_sub(num, rat_one())?
+        let den = rat_mul(rat_from_i64(1_000_000_000), rat_from_i64(rate.den))?
+        rat_div(num_m1, den)?
+    } catch {
+        RationalError { .. } => fail proj_failed("comp frame index overflow")
+    }
+    rat_floor(r)
+}
+
+priv fn proj_resolve_comp(
+    id: str, value: PJson, base: str, field: str, mut children: Map<str, ProjMediaMetadata>,
+    mut child_comps: Vec<ProjChildComp>
+) -> ProjMediaMetadata
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    proj_fields(value, field, ["type", "path"], [])?
+    let nv = pjson_get(value, "path") ?? PJson.Null
+    let name = pjson_as_str(nv) ?? ""
+    proj_require(pjson_is_str(nv) && proj_str_nonblank(name) && !proj_str_has_nul(name),
+                 "$field.path", "expected a child JSON path")?
+    let path = proj_join_and_resolve(base, name)
+    if children.lookup(path) is .Some(cached) {
+        let out = proj_media_clone(cached)
+        out.id = id.clone()
+        return out
+    }
+    proj_require(children.len() < PROJ_COMP_MAX_CANVASES, field, "use at most four distinct child projects")?
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("invalid", field, "expected a child project: $path")
+    }
+    proj_require(st.kind is std.sys.FileKind.File, field, "expected a child project: $path")?
+    proj_require(st.len <= PROJ_COMP_MAX_BYTES, field, "child project exceeds 16 MiB")?
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("invalid_comp", field, "$path: cannot read file")
+    }
+    proj_require(data.len() <= PROJ_COMP_MAX_BYTES, field, "child project exceeds 16 MiB")?
+    let text = try { std.text.from_utf8_slice(data.view_of())? } catch {
+        std.Malformed { .. } => fail proj_problem("invalid_comp", field, "$path: invalid UTF-8")
+    }
+    let parent_dir = std.path.parent(path) ?? "."
+    let child_doc = try { proj_parse_json(text)? } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail proj_problem("invalid_comp", field, "$path: $message")
+        }
+    }
+    let child_val = try { proj_validate_doc(child_doc, parent_dir, true)? } catch {
+        ProjError { code, message, .. } => {
+            if code == "not_implemented" { fail proj_delegate(message) }
+            fail proj_problem("invalid_comp", field, "$path: $message")
+        }
+    }
+    let w = child_val.size_w
+    let h = child_val.size_h
+    let frames = proj_extent(child_doc)
+    proj_require(w * h <= PROJ_COMP_MAX_PIXELS, field, "child canvas exceeds the 4K pixel budget")?
+    let has_vis = false
+    if frames > 0 {
+        let vid_map = Map.new<str, bool>()
+        for i in 0..child_val.media.len() {
+            vid_map.insert(child_val.media[i].id.clone(), child_val.media[i].video)
+        }
+        if pjson_get(child_doc, "clips") is .Some(cv) {
+            if cv is .Arr(clips) {
+                for i in 0..clips.len() {
+                    let src = pjson_get_str(clips[i], "src") ?? ""
+                    if pjson_get_bool(clips[i], "video", true) && (vid_map.lookup(src) ?? false) {
+                        has_vis = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    proj_require(frames > 0 && has_vis, field, "child project needs a visual clip")?
+    proj_require(!pjson_has(child_doc, "optical_glow"), field, "child project must use the Metal renderer")?
+    let rate_s = pjson_get_str(child_doc, "rate") ?? "60"
+    let secs_r = try { rat_div(rat_from_i64(frames), child_val.rate)? } catch {
+        RationalError { .. } => fail proj_failed("child comp duration overflow")
+    }
+    let secs_s = rat_to_str(secs_r)
+    let digest = proj_sha256_bytes(data.view_of())
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "comp", PJson.Str(path.clone()))
+    pjson_obj_push(mut e, "video", PJson.Bool(true))
+    pjson_obj_push(mut e, "audio", PJson.Bool(false))
+    pjson_obj_push(mut e, "alpha_capable", PJson.Bool(true))
+    pjson_obj_push(mut e, "rotation", PJson.Int(0))
+    pjson_obj_push(mut e, "width", PJson.Int(w))
+    pjson_obj_push(mut e, "height", PJson.Int(h))
+    pjson_obj_push(mut e, "frames", PJson.Int(frames))
+    pjson_obj_push(mut e, "rate", PJson.Str(rate_s.clone()))
+    pjson_obj_push(mut e, "seconds", PJson.Str(secs_s.clone()))
+    pjson_obj_push(mut e, "sha256", PJson.Str(digest.clone()))
+    let info = ProjMediaMetadata {
+        id: id.clone(), video: true, audio: false, still: false,
+        is_generator: false, is_comp: true, is_lut: false,
+        width: w, height: h, rotation: 0, frames: .Some(frames),
+        rate: rate_s, seconds: secs_s, path: path.clone(),
+        sha256: digest, font_sha256: "", needs_layout: child_val.needs_layout,
+        json: PJson.Obj(move e),
+    }
+    child_comps.push(ProjChildComp {
+        path: path.clone(), doc: move child_doc, media: move child_val.media,
+        rate: child_val.rate, size_w: w, size_h: h,
+    })
+    children.insert(path, proj_media_clone(info))
+    info
+}

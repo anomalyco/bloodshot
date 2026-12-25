@@ -1,0 +1,646 @@
+/// Exact `f64` CPU mirror of `CinemaGrade` (`src/mac/shaders/hdr_film.metal.inc` and
+/// `src/mac/shaders/cinema.metal.inc`, packed in `src/mac/cinema_mac.m`). Covers the local
+/// pixel chain: exposure, screened ambient pool, cosine-fourth vignette, AgX (with `log_contrast`
+/// pivoted at `10 / 16.5`), optional 65 mm `release_print`, and the sRGB OETF/EOTF.
+namespace bloodshot.gpu
+
+/// Three-channel floating-point RGB tuple in `f64` (linear radiance or sRGB `0..1`).
+@derive(Copy)
+pub struct RgbF {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+/// Output of `grade_inverse_pixel`, including round-trip residual and gamut/floor diagnostics.
+pub struct GradeSolve {
+    pub scene_radiance: RgbF
+    pub exposed_radiance: RgbF
+    pub floor_srgb: RgbF
+    pub lambert_albedo: RgbF
+    pub has_lambert: bool
+    pub in_gamut: bool
+    pub clipped_high: bool
+    pub clipped_low: bool
+    pub clamped_below_ambient: bool
+    pub roundtrip_err_255: f64
+}
+
+priv struct Mat3 {
+    c0: RgbF
+    c1: RgbF
+    c2: RgbF
+}
+
+@derive(Copy)
+priv struct AgxInv {
+    linear: RgbF
+    in_gamut: bool
+    clipped_high: bool
+    clipped_low: bool
+}
+
+@derive(Copy)
+priv struct PrintSeed {
+    z: RgbF
+    err: f64
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cm_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+@inline priv fn cm_clamp01(x: f64) -> f64 { cm_clamp(x, 0.0, 1.0) }
+@inline priv fn cm_mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+@inline priv fn cm_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = cm_clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline priv fn cm_max3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+@inline priv fn rgb_add(a: RgbF, b: RgbF) -> RgbF { RgbF { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b } }
+@inline priv fn rgb_scale(a: RgbF, s: f64) -> RgbF { RgbF { r: a.r * s, g: a.g * s, b: a.b * s } }
+@inline priv fn rgb_clamp01(a: RgbF) -> RgbF { RgbF { r: cm_clamp01(a.r), g: cm_clamp01(a.g), b: cm_clamp01(a.b) } }
+
+@inline priv fn rgb_mix(a: RgbF, b: RgbF, t: f64) -> RgbF {
+    RgbF { r: cm_mix(a.r, b.r, t), g: cm_mix(a.g, b.g, t), b: cm_mix(a.b, b.b, t) }
+}
+
+@inline priv fn rgb_max_diff(a: RgbF, b: RgbF) -> f64 {
+    cm_max3((a.r - b.r).abs(), (a.g - b.g).abs(), (a.b - b.b).abs())
+}
+
+/// Column-major matrix-vector product matching Metal `float3x3(c0, c1, c2) * x`.
+@inline priv fn mat3_mul(m: Mat3, x: RgbF) -> RgbF {
+    rgb_add(rgb_add(rgb_scale(m.c0, x.r), rgb_scale(m.c1, x.g)), rgb_scale(m.c2, x.b))
+}
+
+priv fn mat3_solve(m: Mat3, rhs: RgbF, eps: f64) -> Option<RgbF> {
+    let a = m.c0.r; let b = m.c1.r; let c = m.c2.r
+    let d = m.c0.g; let e = m.c1.g; let f = m.c2.g
+    let g = m.c0.b; let h = m.c1.b; let k = m.c2.b
+    let c00 = e * k - f * h
+    let c01 = -(d * k - f * g)
+    let c02 = d * h - e * g
+    let det = a * c00 + b * c01 + c * c02
+    if det.abs() <= eps { return .None }
+    let inv = 1.0 / det
+    let c10 = -(b * k - c * h)
+    let c11 = a * k - c * g
+    let c12 = -(a * h - b * g)
+    let c20 = b * f - c * e
+    let c21 = -(a * f - c * d)
+    let c22 = a * e - b * d
+    .Some(RgbF {
+        r: (c00 * rhs.r + c10 * rhs.g + c20 * rhs.b) * inv
+        g: (c01 * rhs.r + c11 * rhs.g + c21 * rhs.b) * inv
+        b: (c02 * rhs.r + c12 * rhs.g + c22 * rhs.b) * inv
+    })
+}
+
+// AgX constants mirrored in src/gpu/color_transfer_abi.h (checked by tools/layouts/constants.blood).
+priv const AGX_LOG2_FLOOR: f64 = 1.0e-7
+priv const AGX_LOG2_OFFSET: f64 = 12.47393
+priv const AGX_LOG2_RANGE: f64 = 16.5
+priv const AGX_LOG2_PIVOT_NUM: f64 = 10.0
+priv const AGX_GAMMA: f64 = 2.2
+priv const AGX_POLY_C0: f64 = -0.00232
+priv const AGX_OCIO_LOG2_FLOOR: f64 = 1.0e-10
+priv const AGX_OCIO_LOG2_OFFSET: f64 = 12.473931188332412
+priv const AGX_OCIO_LOG2_CLAMP: f64 = 10.0
+priv const AGX_OCIO_GAMMA: f64 = 2.4
+priv const AGX_OCIO_HUE_KEEP: f64 = 0.4
+priv const AGX_OCIO_GUARD_POWER: f64 = 0.08
+
+priv fn agx_inset() -> Mat3 {
+    Mat3 {
+        c0: RgbF { r: 0.84247906, g: 0.04232824, b: 0.04237565 }
+        c1: RgbF { r: 0.07843360, g: 0.87846864, b: 0.07843360 }
+        c2: RgbF { r: 0.07922375, g: 0.07916613, b: 0.87914297 }
+    }
+}
+
+priv fn agx_outset() -> Mat3 {
+    Mat3 {
+        c0: RgbF { r: 1.196879, g: -0.05289685, b: -0.05297164 }
+        c1: RgbF { r: -0.09802088, g: 1.151903, b: -0.09804345 }
+        c2: RgbF { r: -0.09902974, g: -0.09896118, b: 1.151074 }
+    }
+}
+
+@inline
+priv fn agx_sigmoid(x: f64) -> f64 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x + AGX_POLY_C0
+}
+
+@inline priv fn agx_inset_inv() -> Mat3 {
+    Mat3 {
+        c0: RgbF { r: 1.1968790077971005, g: -0.052896848987579223, b: -0.052971629440436756 }
+        c1: RgbF { r: -0.098020880354710987, g: 1.1519031253223930, b: -0.098043450716193928 }
+        c2: RgbF { r: -0.099029751141717054, g: -0.098961180144225155, b: 1.1510736776896804 }
+    }
+}
+
+@inline priv fn agx_outset_inv() -> Mat3 {
+    Mat3 {
+        c0: RgbF { r: 0.84247906522656835, g: 0.042328245281955987, b: 0.042375646527162879 }
+        c1: RgbF { r: 0.078433606169709638, g: 0.87846873476216736, b: 0.078433586566234198 }
+        c2: RgbF { r: 0.079223720632244199, g: 0.079166115914441143, b: 0.87914272195892140 }
+    }
+}
+
+priv fn agx_sigmoid_inv(y: f64) -> (f64, bool, bool) {
+    let y0 = AGX_POLY_C0
+    let y1 = 0.99857999999999991
+    if y <= y0 { return (0.0, true, false) }
+    if y >= y1 { return (1.0, false, true) }
+    let lut: [f64; 17] = [
+        0.0, 0.30163261022592114, 0.37963644140817776, 0.43184698271435196,
+        0.47396828208675446, 0.51074168384325991, 0.54435289907643836, 0.57606424491777752,
+        0.60674067979929824, 0.63707925200294935, 0.66774605219051697, 0.69950194491157003,
+        0.73338811365559131, 0.77112422012467796, 0.81628134031604827, 0.87957993339602325,
+        1.0,
+    ]
+    let t = (y - y0) * (16.0 / (y1 - y0))
+    let idx = std.num.min<u64>(15, t.to_u64())
+    let k0 = lut[idx]
+    let k1 = lut[idx + 1]
+    let x = k0 + (k1 - k0) * (t - idx.to_f64())
+    let lo = if k0 > 1.0e-12 { k0 - 1.0e-12 } else { 0.0 }
+    let hi = if k1 < 1.0 - 1.0e-12 { k1 + 1.0e-12 } else { 1.0 }
+    for _ in 0..20 {
+        let diff = agx_sigmoid(x) - y
+        if diff < 0.0 { lo = x } else { hi = x }
+        let df = ((((93.0 * x - 200.7) * x + 127.84) * x - 20.604) * x + 0.8596) * x + 0.1191
+        let step = diff / df
+        let xn = x - step
+        if step.abs() <= 1.0e-15 || hi - lo <= 1.0e-15 { return (cm_clamp(xn, lo, hi), false, false) }
+        x = if xn > lo && xn < hi { xn } else { 0.5 * (lo + hi) }
+    }
+    (0.5 * (lo + hi), false, false)
+}
+
+@inline
+priv fn agx_log_enc(v: f64, slope: f64) -> f64 {
+    let safe = if v > AGX_LOG2_FLOOR { v } else { AGX_LOG2_FLOOR }
+    let x = cm_clamp01((std.f64.log2(safe) + AGX_LOG2_OFFSET) / AGX_LOG2_RANGE)
+    if slope != 1.0 {
+        let pivot = AGX_LOG2_PIVOT_NUM / AGX_LOG2_RANGE
+        cm_clamp01((x - pivot) * slope + pivot)
+    } else {
+        x
+    }
+}
+
+/// Forward AgX view transform matching `hdr_film.metal.inc:agx`.
+pub fn agx_forward(x: RgbF, slope: f64) -> RgbF {
+    let ins = mat3_mul(agx_inset(), x)
+    let s = RgbF {
+        r: agx_sigmoid(agx_log_enc(ins.r, slope))
+        g: agx_sigmoid(agx_log_enc(ins.g, slope))
+        b: agx_sigmoid(agx_log_enc(ins.b, slope))
+    }
+    let out = rgb_clamp01(mat3_mul(agx_outset(), s))
+    RgbF {
+        r: std.f64.pow(out.r, AGX_GAMMA)
+        g: std.f64.pow(out.g, AGX_GAMMA)
+        b: std.f64.pow(out.b, AGX_GAMMA)
+    }
+}
+
+@inline
+priv fn cm_min3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+priv fn agx_ocio_hue(c: RgbF) -> f64 {
+    let mx = cm_max3(c.r, c.g, c.b)
+    let mn = cm_min3(c.r, c.g, c.b)
+    let d = mx - mn
+    if d <= 0.0 { return 0.0 }
+    let raw = if mx == c.r { (c.g - c.b) / d } else if mx == c.g { (c.b - c.r) / d + 2.0 } else { (c.r - c.g) / d + 4.0 }
+    let h = raw / 6.0
+    if h < 0.0 { h + 1.0 } else { h }
+}
+
+@inline
+priv fn agx_ocio_curve(x: f64) -> f64 {
+    let xp = 0.6060606060606061
+    let yp = 0.4894370895738783
+    let s = if x < xp { -0.5656756066543746 } else { 0.7151982862790444 }
+    let t = cm_clamp(2.4 * (x - xp) / s, 0.0, 1.0e12)
+    s * (t / std.f64.pow(1.0 + t * std.f64.sqrt(t), 2.0 / 3.0)) + yp
+}
+
+@inline
+priv fn agx_ocio_ch(v: f64, slope: f64) -> f64 {
+    let safe = if v > AGX_OCIO_LOG2_FLOOR { v } else { AGX_OCIO_LOG2_FLOOR }
+    let l0 = (std.f64.log2(safe) + AGX_OCIO_LOG2_OFFSET) / AGX_LOG2_RANGE
+    let pivot = AGX_LOG2_PIVOT_NUM / AGX_LOG2_RANGE
+    let l = cm_clamp(if slope != 1.0 { (l0 - pivot) * slope + pivot } else { l0 }, -AGX_OCIO_LOG2_CLAMP, AGX_OCIO_LOG2_CLAMP)
+    let s = agx_ocio_curve(l)
+    if s > 0.0 { std.f64.pow(s, AGX_OCIO_GAMMA) } else { 0.0 }
+}
+
+@inline priv fn agx_ocio_lum(c: RgbF) -> f64 { c.r * 0.210351141 + c.g * 0.649797770 + c.b * 0.139851089 }
+
+@inline
+priv fn agx_ocio_tri(h6: f64, off: f64) -> f64 {
+    let m = (h6 + off) - std.f64.floor((h6 + off) / 6.0) * 6.0
+    cm_clamp01((m - 3.0).abs() - 1.0)
+}
+
+/// Forward Blender 5.2.2 LTS OCIO `AgX Base Rec.1886` -> display-linear Rec.709 view transform,
+/// matching `hdr_film.metal.inc:agx_ocio` (and `AgX_Base_sRGB.cube` lattice nodes to <= 0.001/255).
+pub fn agx_ocio_forward(x: RgbF, slope: f64) -> RgbF {
+    let inset = Mat3 {
+        c0: RgbF { r: 0.544812996, g: 0.140415538, b: 0.088811903 }
+        c1: RgbF { r: 0.373796137, g: 0.754143246, b: 0.178885106 }
+        c2: RgbF { r: 0.081390866, g: 0.105441215, b: 0.732302991 }
+    }
+    let outset = Mat3 {
+        c0: RgbF { r: 1.964894029, g: -0.299309079, b: -0.164356444 }
+        c1: RgbF { r: -0.856007909, g: 1.326391892, b: -0.238207402 }
+        c2: RgbF { r: -0.108886120, g: -0.027082813, b: 1.402563846 }
+    }
+    let pos = RgbF { r: if x.r > 0.0 { x.r } else { 0.0 }, g: if x.g > 0.0 { x.g } else { 0.0 }, b: if x.b > 0.0 { x.b } else { 0.0 } }
+    let c = mat3_mul(inset, pos)
+    let pre_h = agx_ocio_hue(c)
+    let y = RgbF { r: agx_ocio_ch(c.r, slope), g: agx_ocio_ch(c.g, slope), b: agx_ocio_ch(c.b, slope) }
+    let mx = cm_max3(y.r, y.g, y.b)
+    let mn = cm_min3(y.r, y.g, y.b)
+    let d = mx - mn
+    if d > 1.0e-12 && mx > 0.0 {
+        let post_h = agx_ocio_hue(y)
+        let dh = post_h - pre_h
+        if dh > 0.5 { post_h = post_h - 1.0 } else if dh < -0.5 { post_h = post_h + 1.0 }
+        let hm = pre_h + AGX_OCIO_HUE_KEEP * (post_h - pre_h)
+        let h6 = (hm - std.f64.floor(hm)) * 6.0
+        y = RgbF { r: mn + agx_ocio_tri(h6, 0.0) * d, g: mn + agx_ocio_tri(h6, 4.0) * d, b: mn + agx_ocio_tri(h6, 2.0) * d }
+    }
+    y = mat3_mul(outset, y)
+    let y_mn = cm_min3(y.r, y.g, y.b)
+    if y_mn < 0.0 {
+        let yy = agx_ocio_lum(y)
+        let a = if yy > 0.0 { cm_clamp01(std.f64.pow(yy, AGX_OCIO_GUARD_POWER)) } else { 0.0 }
+        yy = cm_mix(2.0 * yy - y_mn, yy, a)
+        let yo = RgbF { r: y.r - y_mn, g: y.g - y_mn, b: y.b - y_mn }
+        let yn = agx_ocio_lum(yo)
+        let ao = if yn > 0.0 { cm_clamp01(std.f64.pow(yn, AGX_OCIO_GUARD_POWER)) } else { 0.0 }
+        yn = cm_mix(2.0 * yn, yn, ao)
+        let ratio = if yn > yy { yy / (if yn > 1.0e-12 { yn } else { 1.0e-12 }) } else { 1.0 }
+        y = rgb_scale(yo, ratio)
+    }
+    rgb_clamp01(y)
+}
+
+priv fn agx_unlog(t_in: f64, slope: f64) -> (f64, bool, bool) {
+    let t = t_in
+    let cl: bool = false
+    let ch: bool = false
+    if slope != 1.0 {
+        let pivot = AGX_LOG2_PIVOT_NUM / AGX_LOG2_RANGE
+        let raw = (t - pivot) / slope + pivot
+        if raw < 0.0 {
+            cl = true
+            t = 0.0
+        } else if raw > 1.0 {
+            ch = true
+            t = 1.0
+        } else {
+            t = raw
+        }
+    }
+    (std.f64.exp2(t * AGX_LOG2_RANGE - AGX_LOG2_OFFSET), cl, ch)
+}
+
+/// Exact `f64` inverse of `agx_forward` using cofactor 3x3 solves and 60-step bisection.
+priv fn agx_inverse(y_in: RgbF, slope: f64) -> AgxInv {
+    let y = rgb_clamp01(y_in)
+    let inv_g = 1.0 / AGX_GAMMA
+    let u = RgbF {
+        r: std.f64.pow(y.r, inv_g)
+        g: std.f64.pow(y.g, inv_g)
+        b: std.f64.pow(y.b, inv_g)
+    }
+    let w = mat3_mul(agx_outset_inv(), u)
+    let sr = agx_sigmoid_inv(w.r)
+    let sg = agx_sigmoid_inv(w.g)
+    let sb = agx_sigmoid_inv(w.b)
+    let ur = agx_unlog(sr.0, slope)
+    let ug = agx_unlog(sg.0, slope)
+    let ub = agx_unlog(sb.0, slope)
+    let cl = sr.1 || sg.1 || sb.1 || ur.1 || ug.1 || ub.1
+    let ch = sr.2 || sg.2 || sb.2 || ur.2 || ug.2 || ub.2
+    let ins_v = RgbF { r: ur.0, g: ug.0, b: ub.0 }
+    let raw = mat3_mul(agx_inset_inv(), ins_v)
+    let in_gamut = raw.r >= -1.0e-7 && raw.g >= -1.0e-7 && raw.b >= -1.0e-7
+    let lin = RgbF {
+        r: if raw.r > 0.0 { raw.r } else { 0.0 }
+        g: if raw.g > 0.0 { raw.g } else { 0.0 }
+        b: if raw.b > 0.0 { raw.b } else { 0.0 }
+    }
+    AgxInv { linear: lin, in_gamut, clipped_high: ch, clipped_low: cl }
+}
+
+/// Forward 65 mm release print curve matching `hdr_film.metal.inc:release_print`.
+priv fn release_print_forward(view: RgbF) -> RgbF {
+    let y = 0.2126 * view.r + 0.7152 * view.g + 0.0722 * view.b
+    let sat = 1.04 + 0.10 * (1.0 - y)
+    let cs = 0.86 + 0.18 * cm_smoothstep(0.024, 0.405, y)
+    let xr0 = (y + (view.r - y) * sat) * cs
+    let xg0 = (y + (view.g - y) * sat) * cs
+    let xb0 = (y + (view.b - y) * sat) * cs
+    let mgb = if xb0 > xg0 { xb0 } else { xg0 }
+    let red = cm_clamp01(2.7 * (xr0 - mgb))
+    let xr1 = xr0 * cm_mix(1.0, 1.05, red)
+    let xg1 = xg0 * cm_mix(1.0, 0.78, red)
+    let xb1 = xb0 * cm_mix(1.0, 0.86, red)
+    let toe = std.f64.exp(-y * 13.0)
+    let sx = rgb_clamp01(RgbF {
+        r: xr1 * cm_mix(1.0, 0.83, toe) + 0.00118 * toe
+        g: xg1 * cm_mix(1.0, 0.965, toe) + 0.00171 * toe
+        b: xb1 * cm_mix(1.0, 1.12, toe) + 0.00370 * toe
+    })
+    let sh = cm_smoothstep(0.47, 0.995, y)
+    RgbF {
+        r: sx.r
+        g: sx.g * cm_mix(1.0, 0.976, sh)
+        b: sx.b * cm_mix(1.0, 0.903, sh)
+    }
+}
+
+@inline
+priv fn print_mix(z: RgbF, w: f64) -> RgbF { rgb_mix(z, release_print_forward(z), w) }
+
+@inline
+priv fn rgb_err2(a: RgbF, b: RgbF) -> f64 {
+    let dr = a.r - b.r
+    let dg = a.g - b.g
+    let db = a.b - b.b
+    dr * dr + dg * dg + db * db
+}
+
+@inline
+priv fn rgb_dot(a: RgbF, b: RgbF) -> f64 { a.r * b.r + a.g * b.g + a.b * b.b }
+
+priv fn print_inv_seed(target: RgbF, w: f64, seed: RgbF) -> PrintSeed {
+    let z = rgb_clamp01(seed)
+    // Fixed-point warmup escapes flat `saturate(x)` regions on bright saturated reds.
+    for _ in 0..10 {
+        let fz = print_mix(z, w)
+        z = RgbF {
+            r: cm_clamp01(z.r + 0.65 * (target.r - fz.r))
+            g: cm_clamp01(z.g + 0.65 * (target.g - fz.g))
+            b: cm_clamp01(z.b + 0.65 * (target.b - fz.b))
+        }
+    }
+    let eps = 1.0e-6
+    let lam = 1.0e-9
+    let fz = print_mix(z, w)
+    for _ in 0..36 {
+        let res = RgbF { r: fz.r - target.r, g: fz.g - target.g, b: fz.b - target.b }
+        let e2 = rgb_dot(res, res)
+        if e2 < 1.0e-24 { break }
+        let hr = if z.r + eps <= 1.0 { eps } else { -eps }
+        let hg = if z.g + eps <= 1.0 { eps } else { -eps }
+        let hb = if z.b + eps <= 1.0 { eps } else { -eps }
+        let fr = print_mix(RgbF { r: z.r + hr, g: z.g, b: z.b }, w)
+        let fg = print_mix(RgbF { r: z.r, g: z.g + hg, b: z.b }, w)
+        let fb = print_mix(RgbF { r: z.r, g: z.g, b: z.b + hb }, w)
+        let j0 = RgbF { r: (fr.r - fz.r) / hr, g: (fr.g - fz.g) / hr, b: (fr.b - fz.b) / hr }
+        let j1 = RgbF { r: (fg.r - fz.r) / hg, g: (fg.g - fz.g) / hg, b: (fg.b - fz.b) / hg }
+        let j2 = RgbF { r: (fb.r - fz.r) / hb, g: (fb.g - fz.g) / hb, b: (fb.b - fz.b) / hb }
+        let a = Mat3 {
+            c0: RgbF { r: rgb_dot(j0, j0) + lam, g: rgb_dot(j1, j0), b: rgb_dot(j2, j0) }
+            c1: RgbF { r: rgb_dot(j0, j1), g: rgb_dot(j1, j1) + lam, b: rgb_dot(j2, j1) }
+            c2: RgbF { r: rgb_dot(j0, j2), g: rgb_dot(j1, j2), b: rgb_dot(j2, j2) + lam }
+        }
+        let rhs = RgbF { r: -rgb_dot(j0, res), g: -rgb_dot(j1, res), b: -rgb_dot(j2, res) }
+        let accepted = false
+        if mat3_solve(a, rhs, 1.0e-24) is .Some(dz) {
+            let alpha = 1.0
+            for _ in 0..8 {
+                let zn = RgbF {
+                    r: cm_clamp01(z.r + alpha * dz.r)
+                    g: cm_clamp01(z.g + alpha * dz.g)
+                    b: cm_clamp01(z.b + alpha * dz.b)
+                }
+                let fzn = print_mix(zn, w)
+                if rgb_err2(fzn, target) < e2 {
+                    z = zn
+                    fz = fzn
+                    accepted = true
+                    lam = if lam * 0.25 > 1.0e-12 { lam * 0.25 } else { 1.0e-12 }
+                    break
+                }
+                alpha *= 0.5
+            }
+        }
+        if !accepted {
+            let zn = RgbF { r: cm_clamp01(z.r - 0.5 * res.r), g: cm_clamp01(z.g - 0.5 * res.g), b: cm_clamp01(z.b - 0.5 * res.b) }
+            let fzn = print_mix(zn, w)
+            if rgb_err2(fzn, target) < e2 {
+                z = zn
+                fz = fzn
+            } else {
+                lam *= 10.0
+                if lam > 1.0e6 { break }
+            }
+        }
+    }
+    PrintSeed { z, err: rgb_max_diff(fz, target) }
+}
+
+priv fn release_print_mix_inverse(target: RgbF, w: f64) -> RgbF {
+    let a = print_inv_seed(target, w, rgb_scale(target, 0.85))
+    if a.err < 1.0e-9 { return a.z }
+    let b = print_inv_seed(target, w, RgbF { r: 0.5, g: 0.5, b: 0.5 })
+    if b.err < a.err { b.z } else { a.z }
+}
+
+/// sRGB OETF via `bloodshot.color.Transfer.Srgb` (exact C0 knee; within 2.85e-8 of IEC cutoff).
+@inline
+priv fn ch_to_srgb(c: f64) -> f64 { bloodshot.color.Transfer.Srgb.encode(cm_clamp01(c)) }
+
+/// sRGB EOTF via `bloodshot.color.Transfer.Srgb` (exact C0 knee; within 2.33e-9 of IEC cutoff).
+@inline
+priv fn ch_to_linear(c: f64) -> f64 { bloodshot.color.Transfer.Srgb.decode(cm_clamp01(c)) }
+
+/// Converts display sRGB (`0..1`) to linear light (`0..1`).
+pub fn srgb_to_linear(c: RgbF) -> RgbF {
+    RgbF { r: ch_to_linear(c.r), g: ch_to_linear(c.g), b: ch_to_linear(c.b) }
+}
+
+/// Converts linear light (`0..1`) to display sRGB (`0..1`).
+pub fn cn_to_srgb(c: RgbF) -> RgbF {
+    RgbF { r: ch_to_srgb(c.r), g: ch_to_srgb(c.g), b: ch_to_srgb(c.b) }
+}
+
+/// Evaluates `CinemaGrade`'s radial ambient key-light contribution at normalised `(u, v)`.
+@budget(max_heap_allocs: 0)
+pub fn ambient_at(g: CinemaGrade, u: f64, v: f64, aspect: f64) -> RgbF {
+    let amb = cm_clamp(g.ambient_strength.to_f64(), 0.0, 4.0)
+    if amb <= 0.0 { return RgbF { r: 0.0, g: 0.0, b: 0.0 } }
+    let ar = cm_clamp(g.ambient_rgb.r.to_f64(), 0.0, 4.0) * amb
+    let ag = cm_clamp(g.ambient_rgb.g.to_f64(), 0.0, 4.0) * amb
+    let ab = cm_clamp(g.ambient_rgb.b.to_f64(), 0.0, 4.0) * amb
+    if ar <= 0.0 && ag <= 0.0 && ab <= 0.0 { return RgbF { r: 0.0, g: 0.0, b: 0.0 } }
+    let au = cm_clamp(g.ambient_u.to_f64(), -4.0, 4.0)
+    let av = cm_clamp(g.ambient_v.to_f64(), -4.0, 4.0)
+    let rad = cm_clamp(g.ambient_radius.to_f64(), 0.02, 16.0)
+    let dx = (u - au) * aspect
+    let dy = v - av
+    let f = std.f64.exp(-(dx * dx + dy * dy) / (rad * rad))
+    RgbF { r: ar * f, g: ag * f, b: ab * f }
+}
+
+priv fn vignette_gain(g: CinemaGrade, u: f64, v: f64, aspect: f64) -> f64 {
+    let vig = cm_clamp(g.vignette.to_f64(), 0.0, 0.9)
+    if vig <= 0.0 { return 1.0 }
+    let k2 = 1.0 / std.f64.sqrt(1.0 - vig) - 1.0
+    let dx = (u - 0.5) * aspect
+    let dy = v - 0.5
+    let r2 = (dx * dx + dy * dy) / (0.25 * (aspect * aspect + 1.0))
+    let vf = 1.0 / (1.0 + k2 * r2)
+    vf * vf
+}
+
+/// Evaluates the local `CinemaGrade` chain at `(u, v)` and returns display sRGB (`0..1`).
+pub fn grade_forward_pixel(g: CinemaGrade, scene: RgbF, exposure: f64, u: f64, v: f64, aspect: f64, linear_plate: bool) -> RgbF {
+    let asp = if aspect > 1.0e-4 { aspect } else { 1.0 }
+    let exp_v = if exposure > 0.0 { exposure } else { 0.0 }
+    let cr = if scene.r * exp_v > 0.0 { scene.r * exp_v } else { 0.0 }
+    let cg = if scene.g * exp_v > 0.0 { scene.g * exp_v } else { 0.0 }
+    let cb = if scene.b * exp_v > 0.0 { scene.b * exp_v } else { 0.0 }
+    let a = ambient_at(g, u, v, asp)
+    let sr = cr + a.r * (1.0 - cm_clamp01(cr))
+    let sg = cg + a.g * (1.0 - cm_clamp01(cg))
+    let sb = cb + a.b * (1.0 - cm_clamp01(cb))
+    let vg = vignette_gain(g, u, v, asp)
+    let col = RgbF { r: sr * vg, g: sg * vg, b: sb * vg }
+    if linear_plate {
+        let slope = if g.log_contrast == g.log_contrast { cm_clamp(g.log_contrast.to_f64(), 0.25, 4.0) } else { 1.0 }
+        let neg = if g.agx_ocio { agx_ocio_forward(col, slope) } else { agx_forward(col, slope) }
+        let pw = cm_clamp01(g.print_65mm.to_f64())
+        col = if pw > 0.0 { print_mix(neg, pw) } else { neg }
+    }
+    cn_to_srgb(col)
+}
+
+@inline
+priv fn unscreen_ch(target: f64, a: f64) -> (f64, bool) {
+    if a <= 0.0 { return (if target > 0.0 { target } else { 0.0 }, false) }
+    if target <= a + 1.0e-12 { return (0.0, true) }
+    if target >= 1.0 { return (target, false) }
+    if a >= 1.0 - 1.0e-12 { return (0.0, true) }
+    ((target - a) / (1.0 - a), false)
+}
+
+/// Inverts the local `CinemaGrade` chain for a target sRGB (`0..1`) pixel at `(u, v)`.
+pub fn grade_inverse_pixel(
+    g: CinemaGrade,
+    target_srgb: RgbF,
+    exposure: f64,
+    u: f64,
+    v: f64,
+    aspect: f64,
+    linear_plate: bool,
+    irradiance: f64
+) -> GradeSolve {
+    let asp = if aspect > 1.0e-4 { aspect } else { 1.0 }
+    let tgt = rgb_clamp01(target_srgb)
+    let zero = RgbF { r: 0.0, g: 0.0, b: 0.0 }
+    let floor_srgb = grade_forward_pixel(g, zero, exposure, u, v, asp, linear_plate)
+    let disp_lin = srgb_to_linear(tgt)
+    let in_gamut = true
+    let clipped_high = false
+    let clipped_low = false
+    let after_vig = disp_lin
+    if linear_plate {
+        let pw = cm_clamp01(g.print_65mm.to_f64())
+        let neg = if pw > 0.0 {
+            let solved = release_print_mix_inverse(disp_lin, pw)
+            let p_lo = print_mix(zero, pw)
+            let p_hi = print_mix(RgbF { r: 1.0, g: 1.0, b: 1.0 }, pw)
+            if disp_lin.r < p_lo.r - 1.0e-7 || disp_lin.g < p_lo.g - 1.0e-7 || disp_lin.b < p_lo.b - 1.0e-7 {
+                clipped_low = true
+            }
+            if disp_lin.r > p_hi.r + 1.0e-7 || disp_lin.g > p_hi.g + 1.0e-7 || disp_lin.b > p_hi.b + 1.0e-7 {
+                clipped_high = true
+            }
+            solved
+        } else {
+            disp_lin
+        }
+        let slope = if g.log_contrast == g.log_contrast { cm_clamp(g.log_contrast.to_f64(), 0.25, 4.0) } else { 1.0 }
+        let ai = if g.agx_ocio { agx_ocio_inverse(neg, slope) } else { agx_inverse(neg, slope) }
+        after_vig = ai.linear
+        in_gamut = ai.in_gamut
+        clipped_high = clipped_high || ai.clipped_high
+        clipped_low = clipped_low || ai.clipped_low
+    }
+    let vg = vignette_gain(g, u, v, asp)
+    let before_vig = rgb_scale(after_vig, if vg > 1.0e-12 { 1.0 / vg } else { 1.0 })
+    let a = ambient_at(g, u, v, asp)
+    let ur = unscreen_ch(before_vig.r, a.r)
+    let ug = unscreen_ch(before_vig.g, a.g)
+    let ub = unscreen_ch(before_vig.b, a.b)
+    let clamped_below_ambient = ur.1 || ug.1 || ub.1
+    let exposed = RgbF { r: ur.0, g: ug.0, b: ub.0 }
+    let inv_exp = if exposure > 1.0e-12 { 1.0 / exposure } else { 0.0 }
+    let scene = rgb_scale(exposed, inv_exp)
+    let fwd = grade_forward_pixel(g, scene, exposure, u, v, asp, linear_plate)
+    let rt_err = rgb_max_diff(fwd, tgt) * 255.0
+    let has_lambert = irradiance > 0.0
+    let lambert = if has_lambert { rgb_scale(scene, std.f64.PI / irradiance) } else { zero }
+    GradeSolve {
+        scene_radiance: scene
+        exposed_radiance: exposed
+        floor_srgb
+        lambert_albedo: lambert
+        has_lambert
+        in_gamut
+        clipped_high
+        clipped_low
+        clamped_below_ambient
+        roundtrip_err_255: rt_err
+    }
+}
+
+/// Looks up one of the seven built-in `CinemaGrade` presets by name.
+pub fn cinema_grade_preset(name: str) -> Option<CinemaGrade> {
+    if name == "none" { return .Some(CinemaGrade.none()) }
+    if name == "apple_dark" { return .Some(CinemaGrade.apple_dark()) }
+    if name == "studio_neutral" { return .Some(CinemaGrade.studio_neutral()) }
+    if name == "crimson_halation" { return .Some(CinemaGrade.crimson_halation()) }
+    if name == "neon_dark" { return .Some(CinemaGrade.neon_dark()) }
+    if name == "crimson_cinema" { return .Some(CinemaGrade.crimson_cinema()) }
+    if name == "editorial_print" { return .Some(CinemaGrade.editorial_print()) }
+    cinema_stock_preset(name)
+}
+
+/// Human-readable note naming any spatially non-local effects active on `g` (assumed 0 by the
+/// per-pixel solver), or `""` when all non-local effects are off.
+pub fn grade_nonlocal_note(g: CinemaGrade) -> str {
+    let parts: str = ""
+    let names: [str; 8] = ["bloom", "halation", "ca_px", "grain", "print_tooth", "veiling_glare", "coating", "diffusion"]
+    let vals: [f32; 8] = [g.bloom_intensity, g.halation_intensity, g.ca_px, g.grain, g.print_tooth, g.veiling_glare, g.coating, g.diffusion]
+    for i in 0..8 {
+        if vals[i] > 0.0 {
+            if parts.len() > 0 { parts.push(", ") }
+            parts.push(names[i])
+        }
+    }
+    if parts.len() == 0 { return "" }
+    "non-local effects ignored (assumed 0): $parts"
+}

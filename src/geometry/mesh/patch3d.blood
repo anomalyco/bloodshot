@@ -1,0 +1,331 @@
+/// Immutable rest-topology assets, pure author callbacks, and per-exposure
+/// deforming vertex poses on Scene3D. Local xyz and shading normals vary;
+/// topology and UVs live in Geometry3D.
+///
+/// `Patch3D` (`add_patch` / `sampled_instance`) keeps the single final-mesh
+/// 1-pose contract, lifted to 2,097,152 vertices and 4,194,304 triangles.
+/// `DynamicMesh3D` (`add_dynamic_mesh` / `dynamic_instance` /
+/// `dynamic_shutter_instance`) supports multiple 1-pose and 2-pose deforming
+/// meshes per frame at any slot in `Geometry3D`, packed into `PatchPose` with
+/// sentinel `mesh = PATCH_MULTI_TAG` so the host ABI stays unchanged.
+namespace bloodshot
+
+priv const DYN_MESH_MAX_VERTS: u64 = 2_097_152
+priv const DYN_MESH_MAX_TRIS: u64 = 4_194_304
+priv const DYN_MESH_MAX_INDICES: u64 = 12_582_912
+priv const DYN_MESH_MAX_PER_FRAME: u64 = 256
+// Mirrors BmPatchMultiTag / BmPatchMultiMagic in src/mac/pathtrace_internal.h.
+priv const PATCH_MULTI_TAG: u32 = 0xFFFF_FFFEu32
+priv const PATCH_MULTI_MAGIC: u32 = 0x424D_4431u32
+
+@derive(Copy)
+pub struct Patch3D { pub mesh: MeshId, pub count: u64 }
+@derive(Copy)
+pub struct DynamicMesh3D { pub mesh: MeshId, pub count: u64, pub two_pose: bool }
+@derive(Copy)
+pub struct PatchVertex { pub point: V3, pub normal: V3 }
+/// Compute a vertex directly at t_ns. Sample a recording or an analytic
+/// surface; never advance a simulation from the preceding draw.
+pub trait PatchSource {
+    fn sample_vertex(source: Self, index: u64, t_ns: u64) -> PatchVertex
+}
+
+priv fn validate_dyn_rest(bank: Geometry3D, rest: Mesh3D, two_pose: bool) -> u64 fails { Error } {
+    let count = rest.positions.len()
+    let ni = rest.indices.len()
+    if count == 0 || count > DYN_MESH_MAX_VERTS || rest.normals.len() != count || rest.uvs.len() != count ||
+       ni == 0 || ni > DYN_MESH_MAX_INDICES || ni % 3 != 0 {
+        fail err(ErrorKind.Verify, "patch requires 1..2097152 vertices and 1..4194304 triangles")
+    }
+    for i in 0..ni {
+        if rest.indices[i].to_u64() >= count { fail err(ErrorKind.Verify, "nonlocal patch index") }
+    }
+    if !mesh3d_valid(bank, rest) || (two_pose && bank.vertices.len() > MESH_BANK_MAX - count * 16) {
+        fail err(ErrorKind.Verify, "patch mesh has non-finite attributes or exceeds geometry bank limits")
+    }
+    count
+}
+
+/// Register the one fixed-topology patch last, after the static meshes.
+/// The rest mesh supplies indices, UVs and the pose for an ordinary instance.
+pub fn Geometry3D.add_patch(mut bank: Geometry3D, move rest: Mesh3D) -> Patch3D fails { Error } {
+    let count = validate_dyn_rest(bank, rest, false)?
+    let mesh = bank.add(move rest)
+    if mesh.index == MESH_INVALID_ID {
+        fail err(ErrorKind.Verify, "patch mesh has non-finite attributes or exceeds geometry bank limits")
+    }
+    Patch3D { mesh, count }
+}
+
+/// Register a fixed-topology deforming mesh anywhere in `Geometry3D`.
+/// Pass `two_pose = true` to reserve shutter-open and shutter-close poses for
+/// `Scene3D.dynamic_shutter_instance`; `false` for 1-pose `dynamic_instance`.
+pub fn Geometry3D.add_dynamic_mesh(mut bank: Geometry3D, move rest: Mesh3D, two_pose: bool) -> DynamicMesh3D fails { Error } {
+    let count = validate_dyn_rest(bank, rest, two_pose)?
+    let offset = bank.vertices.len()
+    if two_pose { bank.vertices.reserve(count * 16) }
+    let mesh = bank.add(move rest)
+    if mesh.index == MESH_INVALID_ID {
+        fail err(ErrorKind.Verify, "patch mesh has non-finite attributes or exceeds geometry bank limits")
+    }
+    if two_pose {
+        bank.spans[mesh.index.to_u64() * 4 + 1] = count.to_u32() | SPAN_MOVING
+        let words = count * 8
+        for i in 0..words {
+            let w = bank.vertices[offset + i]
+            bank.vertices.push(w)
+        }
+    }
+    DynamicMesh3D { mesh, count, two_pose }
+}
+
+@derive(Copy)
+pub enum PatchState { Idle, Pending, Ready, BeforeCamera, Duplicate, Temporal, Endpoints, Layout, BadVertex }
+pub struct PatchPose {
+    pub data: Vec<f32> = []
+    /// Per-record `(mesh_index, payload_word_offset)` pairs when `multi` is true.
+    pub entries: Vec<u64> = []
+    pub mesh: u32 = 0u32
+    pub multi: bool = false
+    pub state: PatchState = .Idle
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PatchPose.reset(mut pose: PatchPose) {
+    if pose.state is .Idle { return }
+    pose.data.clear()
+    pose.entries.clear()
+    pose.mesh = 0u32
+    pose.multi = false
+    pose.state = .Idle
+}
+
+priv fn push_sampled_pose<S: PatchSource>(mut out: Vec<f32>, source: S, count: u64, t_ns: u64) -> bool {
+    for i in 0..count {
+        let v = PatchSource.sample_vertex(source, i, t_ns)
+        let p = v.point
+        let d = v.normal.length()
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) ||
+           !std.f32.is_finite(d) || d <= 0.000000001 {
+            return false
+        }
+        let n = v.normal.mul(1.0 / d)
+        out.push(p.x); out.push(p.y); out.push(p.z)
+        out.push(n.x); out.push(n.y); out.push(n.z)
+        out.push(0.0); out.push(0.0)
+    }
+    true
+}
+
+/// One local pose for all instances of this mesh. Use sample.t_ns and
+/// ordinary .begin, .instance and spatial Trace3D for every shutter tap.
+pub fn Scene3D.sampled_instance<S: PatchSource>(
+    mut s: Scene3D, patch: Patch3D, source: S, t_ns: u64, m: Transform3D, mat: Material3D,
+) {
+    if !(s.patch.state is .Idle) {
+        if s.patch.state is .Pending || s.patch.state is .Ready { s.patch.state = .Duplicate }
+        return
+    }
+    if s.params.len() == 0 { s.patch.state = .BeforeCamera; return }
+    if s.temporal is .Some(_) { s.patch.state = .Temporal; return }
+    if patch.count == 0 || patch.count > DYN_MESH_MAX_VERTS { s.patch.state = .Layout; return }
+    s.patch.mesh = patch.mesh.index
+    s.patch.multi = false
+    s.patch.data.reserve(8 * patch.count)
+    if !push_sampled_pose(mut s.patch.data, source, patch.count, t_ns) {
+        s.patch.state = .BadVertex
+        return
+    }
+    s.patch.state = .Pending
+    s.instance(patch.mesh, m, mat)
+}
+
+priv fn begin_dynamic_record(mut s: Scene3D, dyn: DynamicMesh3D, poses: u32) -> bool {
+    if !(s.patch.state is .Idle) && !(s.patch.state is .Pending) {
+        if s.patch.state is .Ready { s.patch.state = .Duplicate }
+        return false
+    }
+    if s.patch.state is .Pending && !s.patch.multi { s.patch.state = .Duplicate; return false }
+    if s.params.len() == 0 { s.patch.state = .BeforeCamera; return false }
+    if s.temporal is .Some(_) { s.patch.state = .Temporal; return false }
+    let want_two = poses == 2u32
+    if dyn.two_pose != want_two || dyn.count == 0 || dyn.count > DYN_MESH_MAX_VERTS ||
+       dyn.mesh.index >= PATCH_MULTI_TAG {
+        s.patch.state = .Layout
+        return false
+    }
+    let n_rec = s.patch.entries.len() / 2
+    if n_rec >= DYN_MESH_MAX_PER_FRAME { s.patch.state = .Layout; return false }
+    let mid = dyn.mesh.index.to_u64()
+    for i in 0..n_rec {
+        if s.patch.entries[i * 2] == mid { s.patch.state = .Duplicate; return false }
+    }
+    if s.patch.state is .Idle {
+        s.patch.data.clear()
+        s.patch.entries.clear()
+        s.patch.mesh = PATCH_MULTI_TAG
+        s.patch.multi = true
+        s.patch.data.push(std.f32.from_bits(PATCH_MULTI_MAGIC))
+        s.patch.data.push(std.f32.from_bits(0u32))
+        s.patch.data.push(std.f32.from_bits(1u32))
+        s.patch.data.push(std.f32.from_bits(0u32))
+    }
+    let payload_words = poses.to_u64() * dyn.count * 8
+    s.patch.data.reserve(4 + payload_words)
+    s.patch.data.push(std.f32.from_bits(dyn.mesh.index))
+    s.patch.data.push(std.f32.from_bits(dyn.count.to_u32()))
+    s.patch.data.push(std.f32.from_bits(poses))
+    s.patch.data.push(std.f32.from_bits(0u32))
+    let payload_off = s.patch.data.len()
+    s.patch.entries.push(mid)
+    s.patch.entries.push(payload_off)
+    s.patch.data[1] = std.f32.from_bits((n_rec + 1).to_u32())
+    if want_two {
+        let flags = s.patch.data[2].to_bits() | 2u32
+        s.patch.data[2] = std.f32.from_bits(flags)
+    }
+    true
+}
+
+/// Sample one 1-pose `DynamicMesh3D` for this exposure and place an instance.
+/// Multiple distinct dynamic meshes may be posed per frame; reuse the posed
+/// mesh for extra copies with `Scene3D.instance(dyn.mesh, ...)`.
+pub fn Scene3D.dynamic_instance<S: PatchSource>(
+    mut s: Scene3D, dyn: DynamicMesh3D, source: S, t_ns: u64, m: Transform3D, mat: Material3D,
+) {
+    if !begin_dynamic_record(mut s, dyn, 1u32) { return }
+    if !push_sampled_pose(mut s.patch.data, source, dyn.count, t_ns) {
+        s.patch.state = .BadVertex
+        return
+    }
+    s.patch.state = .Pending
+    s.instance(dyn.mesh, m, mat)
+}
+
+/// Sample a 2-pose `DynamicMesh3D` at shutter open and close for continuous
+/// deformation motion blur alongside optional rigid transform motion.
+pub fn Scene3D.dynamic_shutter_instance<S: PatchSource>(
+    mut s: Scene3D, dyn: DynamicMesh3D, source: S, t_open_ns: u64, t_close_ns: u64,
+    m_open: Transform3D, m_close: Transform3D, mat: Material3D,
+) {
+    if !begin_dynamic_record(mut s, dyn, 2u32) { return }
+    if !push_sampled_pose(mut s.patch.data, source, dyn.count, t_open_ns) ||
+       !push_sampled_pose(mut s.patch.data, source, dyn.count, t_close_ns) {
+        s.patch.state = .BadVertex
+        return
+    }
+    s.patch.state = .Pending
+    s.moving_instance(dyn.mesh, m_open, m_close, mat)
+}
+
+priv fn copy_rest_uvs(mut dst: Vec<f32>, dst_base: u64, verts: [f32], src_base: u64, vcount: u64) {
+    for i in 0..vcount {
+        let uv = i * 8 + 6
+        dst[dst_base + uv] = verts[src_base + uv]
+        dst[dst_base + uv + 1] = verts[src_base + uv + 1]
+    }
+}
+
+priv fn seal_multi(mut pose: PatchPose, bank: Geometry3D) {
+    let n_rec = pose.entries.len() / 2
+    if n_rec == 0 || pose.data.len() < 4 || bank.spans.len() % 4 != 0 {
+        pose.state = .Layout
+        return
+    }
+    let verts = bank.vertices.view_of()
+    for r in 0..n_rec {
+        let mid = pose.entries[r * 2]
+        let payload = pose.entries[r * 2 + 1]
+        if payload < 8 || payload > pose.data.len() { pose.state = .Layout; return }
+        let vcount = pose.data[payload - 3].to_bits().to_u64()
+        let poses = pose.data[payload - 2].to_bits().to_u64()
+        let k = 4 * mid
+        if k + 4 > bank.spans.len() || (poses != 1 && poses != 2) { pose.state = .Layout; return }
+        let tag = bank.spans[k + 1]
+        if (tag & (SPAN_GROOM | SPAN_PAINT)) != 0u32 { pose.state = .Layout; return }
+        let bank_two = (tag & SPAN_MOVING) != 0u32
+        let bank_n = (tag & SPAN_COUNT_MASK).to_u64()
+        let icount = bank.spans[k + 3].to_u64()
+        if bank_n != vcount || bank_two != (poses == 2) ||
+           vcount == 0 || vcount > DYN_MESH_MAX_VERTS ||
+           icount == 0 || icount > DYN_MESH_MAX_INDICES || icount % 3 != 0 {
+            pose.state = .Layout
+            return
+        }
+        let words = poses * vcount * 8
+        let offset = 8 * bank.spans[k].to_u64()
+        if payload + words > pose.data.len() || offset + words > bank.vertices.len() {
+            pose.state = .Layout
+            return
+        }
+        for p in 0..poses {
+            copy_rest_uvs(mut pose.data, payload + p * vcount * 8, verts, offset, vcount)
+        }
+    }
+    pose.state = .Ready
+}
+
+/// The shared evaluator has the immutable bank; Painter.draw doesn't.
+/// Legacy `Patch3D` replaces the disjoint last span; `DynamicMesh3D` records
+/// may target any non-overlapping unpainted mesh slots in `bank`.
+pub fn PatchPose.seal(mut pose: PatchPose, bank: Geometry3D) {
+    if !(pose.state is .Pending) { return }
+    if pose.multi {
+        seal_multi(mut pose, bank)
+        return
+    }
+    let k = 4 * pose.mesh.to_u64()
+    if k + 4 != bank.spans.len() { pose.state = .Layout; return }
+    let offset = 8 * bank.spans[k].to_u64()
+    if pose.data.len() != 8 * bank.spans[k + 1].to_u64() || offset + pose.data.len() != bank.vertices.len() {
+        pose.state = .Layout
+        return
+    }
+    let vcount = pose.data.len() / 8
+    copy_rest_uvs(mut pose.data, 0, bank.vertices.view_of(), offset, vcount)
+    pose.state = .Ready
+}
+
+/// A draw is infallible. Report the first bad pose before a later draw
+/// clears the Stage, both in the CPU verifier and for each shutter tap.
+pub fn PatchPose.check(pose: PatchPose) fails { Error } {
+    if pose.state is .Idle || pose.state is .Ready { return }
+    let cause = match pose.state {
+        .BeforeCamera => "call Scene3D.begin before sampled_instance"
+        .Duplicate => "a sampled mesh has one writer per exposure"
+        .Temporal => "sampled meshes require spatial tracing, without temporal history"
+        .Endpoints => "use the outer shutter to sample mesh, camera and transforms together"
+        .Layout => "the sampled mesh must match its Scene.geometry slot and vertex limits"
+        .BadVertex => "the sampled vertex must have a finite position and nonzero finite normal"
+        _ => "the sampled mesh was not sealed by the evaluator"
+    }
+    fail err(ErrorKind.Verify, cause)
+}
+
+pub fn Scene3D.seal_patch(mut s: Scene3D, bank: Geometry3D) {
+    if !(s.patch.state is .Pending) { return }
+    if s.temporal is .Some(_) { s.patch.state = .Temporal; return }
+    if !s.patch.multi && s.endpoint_motion { s.patch.state = .Endpoints; return }
+    s.patch.seal(bank)
+}
+
+test "bloodshot.3d: add_patch rejects non-finite attributes and misaligned banks without mutating bank" {
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let bad_p = Mesh3D.panel(); bad_p.positions[0] = v3(std.f32.NAN, 0.0, 0.0)
+    let bad_n = Mesh3D.panel(); bad_n.normals[1] = v3(0.0, std.f32.INFINITY, 0.0)
+    let bad_uv = Mesh3D.panel(); bad_uv.uvs[2] = UV3D { u: 0.0, v: std.f32.NAN }
+    let rp = try { let _ = g.add_patch(move bad_p)?; false } catch { Error { kind: ErrorKind.Verify, .. } => true, other => fail other }
+    let rn = try { let _ = g.add_patch(move bad_n)?; false } catch { Error { kind: ErrorKind.Verify, .. } => true, other => fail other }
+    let ruv = try { let _ = g.add_patch(move bad_uv)?; false } catch { Error { kind: ErrorKind.Verify, .. } => true, other => fail other }
+    assert rp && rn && ruv && g.vertices.len() == 32 && g.indices.len() == 6 && g.spans.len() == 4
+    let mis = Geometry3D {}
+    mis.spans.push(0u32)
+    let rm = try {
+        let _ = mis.add_patch(Mesh3D.panel())?
+        false
+    } catch { Error { kind: ErrorKind.Verify, .. } => true, other => fail other }
+    assert rm && mis.spans.len() == 1 && mis.vertices.len() == 0
+    let ok = g.add_patch(Mesh3D.panel())?
+    assert ok.mesh.index == 1u32 && ok.count == 4
+}

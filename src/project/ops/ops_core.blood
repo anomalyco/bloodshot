@@ -1,0 +1,485 @@
+/// Core pure-edit helpers for project operations.
+///
+/// Mirrors ops keys/values/index checks, trim/curve advance, split/roll/slide/splice,
+/// and undo delta structure restoration. Unported pin/ramp validation delegates silently.
+namespace bloodshot
+
+priv fn proj_ops_err(msg: str) -> ProjError {
+    proj_problem("ops_value_error", "", msg)
+}
+
+priv fn proj_ops_push_hex2(mut out: std.bytes.Bytes, x: u32) {
+    out.push_byte(PROJ_HEX_LOWER.byte(((x >> 4) & 0xfu32).to_u64()))
+    out.push_byte(PROJ_HEX_LOWER.byte((x & 0xfu32).to_u64()))
+}
+
+priv fn proj_ops_printable(cp: u32) -> bool {
+    if cp < 0x20u32 || cp == 0x7fu32 { return false }
+    if cp < 0x7fu32 { return true }
+    if cp < 0xa0u32 { return false }
+    if cp == 0xa0u32 || cp == 0xadu32 || cp == 0xfeffu32 { return false }
+    if cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200bu32) { return false }
+    if cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x2060u32 || cp == 0x3000u32 {
+        return false
+    }
+    if cp >= 0xd800u32 && cp <= 0xdfffu32 { return false }
+    if cp >= 0xe000u32 && cp <= 0xf8ffu32 { return false }
+    if cp >= 0xf0000u32 { return false }
+    true
+}
+
+/// Quoted, escaped string literal for error messages.
+priv fn proj_ops_py_repr(s: str) -> str {
+    let has_single = false
+    let has_double = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' { has_single = true } else if b == '"' { has_double = true }
+    }
+    let quote: u8 = if has_single && !has_double { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            if b == quote {
+                out.push_byte('\\')
+                out.push_byte(quote)
+            } else if b == '\\' {
+                out.push_str("\\\\")
+            } else if b == '\t' {
+                out.push_str("\\t")
+            } else if b == '\n' {
+                out.push_str("\\n")
+            } else if b == '\r' {
+                out.push_str("\\r")
+            } else if b >= 0x20u8 && b < 0x7fu8 {
+                out.push_byte(b)
+            } else {
+                out.push_str("\\x")
+                proj_ops_push_hex2(mut out, b.to_u32())
+            }
+            i += 1
+        } else {
+            let (cp, step) = proj_decode_utf8_at(s, i)
+            if proj_ops_printable(cp) {
+                for j in i..i + step { out.push_byte(s.byte(j)) }
+            } else if cp <= 0xffu32 {
+                out.push_str("\\x")
+                proj_ops_push_hex2(mut out, cp)
+            } else if cp <= 0xffffu32 {
+                pj_push_u_escape(mut out, cp)
+            } else {
+                out.push_str("\\U")
+                let k: u32 = 0u32
+                while k < 8u32 {
+                    let sh = 28u32 - k * 4u32
+                    out.push_byte(PROJ_HEX_LOWER.byte(((cp >> sh) & 0xfu32).to_u64()))
+                    k += 1u32
+                }
+            }
+            i += step
+        }
+    }
+    out.push_byte(quote)
+    out.to_str() ?? "''"
+}
+
+priv fn proj_ops_repr_into(mut out: std.bytes.Bytes, v: PJson) {
+    match v {
+        .Null => out.push_str("None")
+        .Bool(b) => out.push_str(if b { "True" } else { "False" })
+        .Int(n) => out.push_i64(n)
+        .BigInt(s) => out.push_str(s)
+        .Float(x) => {
+            if !std.f64.is_finite(x) {
+                if x != x { out.push_str("nan") }
+                else if x < 0.0 { out.push_str("-inf") }
+                else { out.push_str("inf") }
+            } else {
+                out.push_str(proj_py_float(x) ?? std.text.show(x))
+            }
+        }
+        .Str(s) => out.push_str(proj_ops_py_repr(s))
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                proj_ops_repr_into(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Obj(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(proj_ops_py_repr(entries[i].key))
+                out.push_str(": ")
+                proj_ops_repr_into(mut out, entries[i].value)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn proj_ops_py_repr_val(v: PJson) -> str {
+    let out = std.bytes.Bytes.new()
+    proj_ops_repr_into(mut out, v)
+    out.to_str() ?? "None"
+}
+
+priv fn proj_ops_vec(items: [str]) -> Vec<str> {
+    let v: Vec<str> = []
+    for i in 0..items.len() { v.push(items[i].clone()) }
+    v
+}
+
+priv fn proj_ops_keys(obj: PJson, label: str, allowed: [str], required: [str]) fails { ProjError } {
+    if !pjson_is_obj(obj) { fail proj_ops_err("$label must be an object") }
+    let entries = pjson_obj_entries(obj)
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        if !proj_slice_has(allowed, key) { fail proj_ops_err("unknown $label key ${proj_ops_py_repr(key)}") }
+    }
+    let missing: Vec<str> = []
+    for i in 0..required.len() {
+        let rq = required[i]
+        if pjson_find(entries.view_of(), rq).is_none() && !proj_slice_has(missing.view_of(), rq) {
+            missing.push(rq.clone())
+        }
+    }
+    if missing.len() > 0 {
+        let order = Vec.with_capacity<u64>(missing.len())
+        for i in 0..missing.len() { order.push(i) }
+        order.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(missing[a], missing[b]) })
+        let joined = std.bytes.Bytes.new()
+        for k in 0..order.len() {
+            if k > 0 { joined.push_str(", ") }
+            joined.push_str(missing[order[k]])
+        }
+        let text = joined.to_str() ?? ""
+        fail proj_ops_err("$label missing $text")
+    }
+}
+
+priv fn proj_ops_op_spec(kind: str) -> Option<(Vec<str>, Vec<str>)> {
+    match kind {
+        "shutter" => .Some((proj_ops_vec([]), proj_ops_vec(["degrees", "samples"]))),
+        "optical_glow" => .Some((
+            proj_ops_vec([]),
+            proj_ops_vec(["strength", "radius", "threshold", "knee", "tint"])
+        )),
+        "add" => .Some((proj_ops_vec(["clip"]), proj_ops_vec([]))),
+        "duplicate" => .Some((proj_ops_vec(["id", "new_id", "at", "track"]), proj_ops_vec([]))),
+        "insert" => .Some((proj_ops_vec(["clip"]), proj_ops_vec(["right_id"]))),
+        "lift" => .Some((proj_ops_vec(["track", "start", "end"]), proj_ops_vec(["right_id", "ripple"]))),
+        "set" => .Some((proj_ops_vec(["id", "fields"]), proj_ops_vec([]))),
+        "patch" => .Some((proj_ops_vec(["props"]), proj_ops_vec([]))),
+        "remove" => .Some((proj_ops_vec(["id"]), proj_ops_vec(["ripple"]))),
+        "split" => .Some((proj_ops_vec(["id", "at", "new_id"]), proj_ops_vec([]))),
+        "trim" => .Some((proj_ops_vec(["id"]), proj_ops_vec(["start", "end", "ripple"]))),
+        "roll" => .Some((proj_ops_vec(["left", "right", "delta"]), proj_ops_vec([]))),
+        "slide" => .Some((proj_ops_vec(["id", "delta"]), proj_ops_vec([]))),
+        "slip" => .Some((proj_ops_vec(["id", "delta"]), proj_ops_vec(["rejoin"]))),
+        "shift_keys" => .Some((proj_ops_vec(["delta"]), proj_ops_vec(["props", "from", "to"]))),
+        "scale_keys" => .Some((proj_ops_vec(["pivot", "factor"]), proj_ops_vec(["props", "from", "to"]))),
+        "scale_values" => .Some((
+            proj_ops_vec(["props", "factor"]),
+            proj_ops_vec(["anchor", "from", "to"])
+        )),
+        "group" => .Some((proj_ops_vec(["id", "group"]), proj_ops_vec([]))),
+        "ungroup" => .Some((proj_ops_vec(["id"]), proj_ops_vec([]))),
+        "media" => .Some((proj_ops_vec(["id"]), proj_ops_vec(["path", "type", "source"]))),
+        "generate" => .Some((proj_ops_vec(["id", "source"]), proj_ops_vec([]))),
+        "unmedia" => .Some((proj_ops_vec(["id"]), proj_ops_vec([]))),
+        "marker" => .Some((proj_ops_vec(["name"]), proj_ops_vec(["at", "clip", "edge", "offset"]))),
+        "unmarker" => .Some((proj_ops_vec(["name"]), proj_ops_vec([]))),
+        _ => .None,
+    }
+}
+
+priv fn proj_ops_required_clip_keys() -> Vec<str> {
+    proj_ops_vec(["id", "src", "at", "in", "duration", "track"])
+}
+
+priv fn proj_ops_optional_clip_keys() -> Vec<str> {
+    proj_ops_vec([
+        "clock", "ramp", "speed", "video", "audio", "audio_offset_samples", "opacity", "gain_db",
+        "fade_in", "fade_out", "fit", "fit_align", "rect", "effects", "transform", "blend", "pin",
+        "parent", "matte", "matte_visible", "curve_handles"
+    ])
+}
+
+priv fn proj_ops_clip_keys() -> Vec<str> {
+    let v = proj_ops_required_clip_keys()
+    let ex = proj_ops_optional_clip_keys()
+    for i in 0..ex.len() { v.push(ex[i].clone()) }
+    v
+}
+
+priv fn proj_ops_positive_part(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let nonzero = false
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        if b != '0' { nonzero = true }
+    }
+    nonzero
+}
+
+priv fn proj_ops_positive_ratio(value: PJson, field: str) -> Rational fails { ProjError } {
+    let err = "$field must be a positive rational string, e.g. '1' or '3/2'"
+    let .Str(s) = value else { fail proj_ops_err(err) }
+    let n = s.len()
+    let slash: Option<u64> = .None
+    for i in 0..n {
+        if s.byte(i) == '/' {
+            if slash.is_some() { fail proj_ops_err(err) }
+            slash = .Some(i)
+        }
+    }
+    let ok = false
+    match slash {
+        .None => { ok = proj_ops_positive_part(s, 0, n) }
+        .Some(k) => { ok = proj_ops_positive_part(s, 0, k) && proj_ops_positive_part(s, k + 1, n) }
+    }
+    if !ok { fail proj_ops_err(err) }
+    try { rat_from_str(s)? } catch { RationalError { .. } => fail proj_ops_err(err) }
+}
+
+priv fn proj_ops_speed(value: PJson) -> Rational fails { ProjError } {
+    proj_scalar_speed(value, "speed")?
+}
+
+priv fn proj_ops_is_number(value: PJson) -> bool {
+    match value {
+        .Int(_) => true,
+        .BigInt(_) => true,
+        .Float(x) => std.f64.is_finite(x),
+        _ => false
+    }
+}
+
+priv fn proj_ops_is_int(value: PJson) -> bool {
+    match value {
+        .Int(_) => true,
+        .BigInt(_) => true,
+        _ => false
+    }
+}
+
+priv fn proj_ops_int_value(value: PJson) -> Option<i64> {
+    match value {
+        .Int(n) => .Some(n)
+        .BigInt(s) => try { .Some(std.num.parse_i64(s)?) } catch {
+            std.Overflow { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn proj_ops_int_negative(value: PJson) -> bool {
+    match value {
+        .Int(n) => n < 0,
+        .BigInt(s) => s.len() > 0 && s.byte(0) == '-',
+        _ => false
+    }
+}
+
+priv fn proj_ops_int_nonpositive(value: PJson) -> bool {
+    match value {
+        .Int(n) => n <= 0,
+        .BigInt(s) => s == "0" || (s.len() > 0 && s.byte(0) == '-'),
+        _ => false
+    }
+}
+
+priv fn proj_ops_opacity_ok(value: PJson) -> bool {
+    match value {
+        .Int(n) => n >= 0 && n <= 1,
+        .Float(x) => x >= 0.0 && x <= 1.0,
+        _ => false
+    }
+}
+
+priv fn proj_ops_values(obj: PJson) fails { ProjError } {
+    if !pjson_is_obj(obj) { return }
+    let entries = pjson_obj_entries(obj)
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        let value = entries[i].value
+        if proj_slice_has(
+            ["id", "src", "new_id", "right_id", "left", "right", "rejoin", "name", "path", "fit"],
+            key
+        ) {
+            let .Str(s) = value else { fail proj_ops_err("$key must be a nonempty string") }
+            if !proj_str_nonblank(s) { fail proj_ops_err("$key must be a nonempty string") }
+        } else if proj_slice_has(
+            ["at", "in", "track", "start", "end", "duration", "delta", "fade_in", "fade_out"],
+            key
+        ) {
+            if !proj_ops_is_int(value) { fail proj_ops_err("$key must be an integer") }
+            if key == "duration" && proj_ops_int_nonpositive(value) {
+                fail proj_ops_err("duration must be positive")
+            }
+            if key != "delta" && proj_ops_int_negative(value) {
+                fail proj_ops_err("$key cannot be negative")
+            }
+        } else if key == "audio_offset_samples" {
+            let _ = proj_integer(value, key, PROJ_AUDIO_OFFSET_MIN, PROJ_AUDIO_OFFSET_MAX)?
+        } else if proj_slice_has(["ripple", "video", "audio", "matte_visible"], key) {
+            if !pjson_is_bool(value) { fail proj_ops_err("$key must be a boolean") }
+        } else if key == "speed" {
+            let _ = proj_ops_speed(value)?
+        } else if key == "pin" && !pjson_is_null(value) {
+            let _ = proj_ops_pin_offset(value, 0, .None)?
+        } else if key == "opacity" {
+            let bad = !proj_ops_is_number(value) || !proj_ops_opacity_ok(value)
+            if bad { fail proj_ops_err("opacity must be a number from 0 to 1") }
+        } else if key == "gain_db" {
+            if !proj_ops_is_number(value) { fail proj_ops_err("gain_db must be a finite number") }
+        } else if key == "rect" {
+            let .Arr(items) = value else { fail proj_ops_err("rect must be an array of four integers") }
+            if items.len() != 4 { fail proj_ops_err("rect must be an array of four integers") }
+            for j in 0..items.len() {
+                if !proj_ops_is_int(items[j]) {
+                    fail proj_ops_err("rect must be an array of four integers")
+                }
+            }
+        }
+    }
+}
+
+priv fn proj_ops_validate_index(doc: PJson) fails { ProjError } {
+    let clips_v = pjson_get(doc, "clips") ?? PJson.Null
+    let .Arr(clips) = clips_v else { fail proj_ops_err("project.clips must be an array") }
+    if !pjson_is_obj(pjson_get(doc, "media") ?? PJson.Null) {
+        fail proj_ops_err("project.media must be an object")
+    }
+    if pjson_get(doc, "markers") is .Some(v) {
+        if !pjson_is_obj(v) { fail proj_ops_err("project.markers must be an object") }
+    }
+    if pjson_get(doc, "groups") is .Some(v) {
+        if !pjson_is_obj(v) { fail proj_ops_err("project.groups must be an object") }
+    }
+    if pjson_get(doc, "events") is .Some(v) {
+        if !pjson_is_obj(v) { fail proj_ops_err("project.events must be an object") }
+    }
+    let seen = Set.new<str>()
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        if !pjson_is_obj(clip) { fail proj_ops_err("each clip needs id, src, at, in, duration and track") }
+        for rk in ["id", "src", "at", "in", "duration", "track"] {
+            if !pjson_has(clip, rk) {
+                fail proj_ops_err("each clip needs id, src, at, in, duration and track")
+            }
+        }
+        let req: Vec<PJsonEntry> = []
+        for rk in ["id", "src", "at", "in", "duration", "track"] {
+            pjson_obj_push(mut req, rk, pjson_get(clip, rk) ?? PJson.Null)
+        }
+        proj_ops_values(PJson.Obj(move req))?
+        let cid = pjson_get_str(clip, "id") ?? ""
+        if seen.contains(cid) { fail proj_ops_err("duplicate clip id ${proj_ops_py_repr(cid)}") }
+        let _ = seen.insert(cid)
+    }
+}
+
+priv fn proj_ops_find_clip(clips: [PJson], id: str) -> Option<u64> {
+    for i in 0..clips.len() {
+        if pjson_get_str(clips[i], "id") is .Some(cid) && cid == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn proj_ops_end(clip: PJson) -> i64 {
+    (pjson_get_i64(clip, "at") ?? 0) + (pjson_get_i64(clip, "duration") ?? 0)
+}
+
+priv fn proj_ops_binding(value: PJson) -> Option<(str, str, i64)> fails { ProjError } {
+    let .Str(cid) = pjson_get(value, "clip") ?? PJson.Null else {
+        fail proj_ops_err("marker clip must be a nonempty clip ID")
+    }
+    if !proj_str_nonblank(cid) { fail proj_ops_err("marker clip must be a nonempty clip ID") }
+    let .Str(edge) = pjson_get(value, "edge") ?? PJson.Str("start") else {
+        fail proj_ops_err("marker edge must be 'start' or 'end'")
+    }
+    if edge != "start" && edge != "end" { fail proj_ops_err("marker edge must be 'start' or 'end'") }
+    let .Some(offset) = proj_ops_int_value(pjson_get(value, "offset") ?? PJson.Int(0)) else {
+        fail proj_ops_err("marker offset must be a signed integer frame count")
+    }
+    .Some((cid, edge, offset))
+}
+
+priv fn proj_ops_marker(op: PJson) -> PJson fails { ProjError } {
+    let has_at = pjson_has(op, "at")
+    let has_clip = pjson_has(op, "clip")
+    if has_at == has_clip { fail proj_ops_err("marker requires exactly one of at or clip") }
+    if has_clip {
+        let .Some((cid, edge, offset)) = proj_ops_binding(op)? else {
+            fail proj_ops_err("marker clip must be a nonempty clip ID")
+        }
+        let out: Vec<PJsonEntry> = []
+        pjson_obj_push(mut out, "clip", PJson.Str(cid.clone()))
+        pjson_obj_push(mut out, "edge", PJson.Str(edge.clone()))
+        pjson_obj_push(mut out, "offset", PJson.Int(offset))
+        return PJson.Obj(move out)
+    }
+    if pjson_has(op, "edge") || pjson_has(op, "offset") {
+        fail proj_ops_err("marker edge and offset require clip instead of at")
+    }
+    pjson_get(op, "at") ?? PJson.Null
+}
+
+priv fn proj_ops_advance(clip: PJson, delta: i64) -> i64 fails { ProjError } {
+    if pjson_has(clip, "ramp") { return pjson_get_i64(clip, "in") ?? 0 }
+    let id = pjson_get_str(clip, "id") ?? ""
+    let speed = proj_ops_speed(pjson_get(clip, "speed") ?? PJson.Str("1"))?
+    let offset = try { rat_mul(speed, rat_from_i64(delta))? } catch {
+        RationalError { .. } => fail proj_ops_err("clip ${proj_ops_py_repr(id)}: speed overflow")
+    }
+    if offset.den != 1 {
+        fail proj_ops_err(
+            "clip ${proj_ops_py_repr(id)}: fractional 'in' at speed ${rat_to_str(speed)}; move by a multiple of ${speed.den} timeline frames"
+        )
+    }
+    (pjson_get_i64(clip, "in") ?? 0) + offset.num
+}
+
+priv fn proj_ops_pin_offset(
+    binding: PJson,
+    delta: i64,
+    project_rate: Option<PJson>
+) -> Option<PJson> fails { ProjError } {
+    let clock = try { proj_pin_clock(binding, "pin")? } catch {
+        ProjError { code, field, message, extra } => fail proj_ops_err("${field}: ${message}")
+    }
+    let .Some(pair) = clock else { return .None }
+    let rate = pair.0
+    let start = pair.1
+    if delta != 0 {
+        let pr = try {
+            proj_ratio(project_rate ?? PJson.Null, "project.rate", rat_from_i64(1), rat_from_i64(240))?
+        } catch {
+            ProjError { code, field, message, extra } => fail proj_ops_err("${field}: ${message}")
+        }
+        let next = try {
+            let moved = rat_mul(rat_from_i64(delta), rate)?
+            let scaled = rat_div(moved, pr)?
+            rat_add(start, scaled)?
+        } catch {
+            RationalError { .. } => fail proj_ops_err(
+                "pin.in after trim requires |numerator| <= ${PROJ_PIN_MAX_NUM}, denominator <= 1000000"
+            )
+        }
+        start = next
+    }
+    if start.num > PROJ_PIN_MAX_NUM || start.num < -PROJ_PIN_MAX_NUM || start.den > 1_000_000 {
+        fail proj_ops_err("pin.in after trim requires |numerator| <= ${PROJ_PIN_MAX_NUM}, denominator <= 1000000")
+    }
+    if start.den == 1 { .Some(PJson.Int(start.num)) } else { .Some(PJson.Str(rat_to_str(start))) }
+}
