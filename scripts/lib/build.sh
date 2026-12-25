@@ -17,18 +17,18 @@ resolve_example() {
     file="$ROOT/$raw"
     hits=1
   else
-    for f in "$ROOT"/src/examples/*/"$base".blood; do
+    for f in "$ROOT"/examples/*/"$base".blood; do
       [[ -f "$f" ]] || continue
       file="$f"
       hits=$((hits + 1))
     done
   fi
   if [[ $hits -eq 0 ]]; then
-    echo "bloodshot: unknown example '$raw' (no src/examples/*/${base}.blood; run '$0 list')" >&2
+    echo "bloodshot: unknown example '$raw' (no examples/*/${base}.blood; run '$0 list')" >&2
     exit 1
   fi
   if [[ $hits -gt 1 ]]; then
-    echo "bloodshot: '$base' names $hits films under src/examples/; short names must be unique" >&2
+    echo "bloodshot: '$base' names $hits films under examples/; short names must be unique" >&2
     exit 1
   fi
   local ns
@@ -57,16 +57,16 @@ inputs_changed() {
   [[ -n "$hit" ]]
 }
 
-bloodshot_inputs=("$ROOT/workspace.blood" "$ROOT/src" "$ROOT/pkg")
-# Films under src/examples/ never import sibling films, and standalone tools in
-# src/cli/ never import src/examples/, so editing a film only invalidates its
-# own binary while engine, pkg/, and workspace.blood edits still invalidate all
-# targets (golden keeps watching all of bloodshot_inputs).
+bloodshot_inputs=("$ROOT/workspace.blood" "$ROOT/package.blood" "$ROOT/package.lock" "$ROOT/src" "$ROOT/cli" "$ROOT/examples")
+# Films under examples/ never import sibling films, so editing a film only
+# invalidates its own binary while engine, manifest, and lockfile edits
+# invalidate all targets (cli/bloodshot.blood embeds the demo films; golden
+# watches all of bloodshot_inputs).
 example_inputs() {
-  if [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/examples/"* ]]; then
-    EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}" "$EXAMPLE_FILE")
-  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/cli/"* ]]; then
-    EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}")
+  if [[ "${EXAMPLE_FILE:-}" == "$ROOT/examples/"* ]]; then
+    EXAMPLE_INPUTS=("$ROOT/workspace.blood" "$ROOT/package.blood" "$ROOT/package.lock" "$ROOT/src" "$ROOT/examples/package.blood" "$EXAMPLE_FILE")
+  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/cli/"* && "${EXAMPLE_FILE:-}" != "$ROOT/cli/bloodshot.blood" ]]; then
+    EXAMPLE_INPUTS=(--prune "$ROOT/examples" "${bloodshot_inputs[@]}")
   else
     EXAMPLE_INPUTS=("${bloodshot_inputs[@]}")
   fi
@@ -233,7 +233,7 @@ warmup() {
     if [[ "$host" == project_varispeed ]]; then
       status="$(set -e; build_varispeed 3>&1)"
     else
-      status="$(set -e; build_if_needed "src/cli/$host.blood" 3>&1)"
+      status="$(set -e; build_if_needed "cli/$host.blood" 3>&1)"
     fi
     end="$(now_ms)"
     elapsed=$((end - start))
@@ -297,15 +297,15 @@ run_test() {
       fi
       test_operands+=("$rel")
     done < <({
-      find "$ROOT/src" -type f -name '*.blood' -exec grep -l -E '^test "' {} +
+      find "$ROOT/src" "$ROOT/cli" "$ROOT/examples" -type f -name '*.blood' -exec grep -l -E '^test "' {} +
       find "$ROOT/tools" -mindepth 1 -type d -exec test -e '{}/workspace.blood' ';' -prune \
         -o -type f -name '*.blood' -exec grep -l -E '^test "' {} +
     } | LC_ALL=C sort)
     if [[ ${#test_operands[@]} -eq 0 ]]; then
-      echo "bloodshot test: no src/ or tools/ files with test blocks matched${test_only[*]:+ --only ${test_only[*]}}" >&2
+      echo "bloodshot test: no workspace files with test blocks matched${test_only[*]:+ --only ${test_only[*]}}" >&2
       exit 1
     fi
-    echo "bloodshot test: discovered ${#test_operands[@]} test files under src/ and tools/" >&2
+    echo "bloodshot test: discovered ${#test_operands[@]} test files under src/, cli/, examples/, and tools/" >&2
   fi
   (cd "$ROOT" && "$BLOOD" test ${test_flags[@]+"${test_flags[@]}"} "${test_operands[@]}")
 }

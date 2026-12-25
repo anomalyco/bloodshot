@@ -12,7 +12,7 @@ run_performance() {
   case "${1:-}" in
     sample)
       shift
-      build_if_needed src/cli/performance_sample.blood
+      build_if_needed cli/performance_sample.blood
       exec "$EXAMPLE_BIN" "$@"
       ;;
     verify)
@@ -20,7 +20,7 @@ run_performance() {
       exec node "$ROOT/scripts/performance/verify.mjs" "$@"
       ;;
     *)
-      build_if_needed src/cli/performance.blood
+      build_if_needed cli/performance.blood
       BLOODSHOT_ROOT="$ROOT" exec "$EXAMPLE_BIN" "$@"
       ;;
   esac
@@ -48,7 +48,7 @@ EOF
     echo "bloodshot pictures: the approved pictures come from Metal; run this on a Mac" >&2
     exit 2
   fi
-  build_if_needed src/cli/picture_host.blood
+  build_if_needed cli/picture_host.blood
   cd "$ROOT"
   export BLOODSHOT_PROJECT_HOST="$EXAMPLE_BIN"
   exec "$BLOOD" run tools/picture_check.blood -- "$@"
@@ -115,7 +115,7 @@ Use pin.plate for variable frame rate footage and retimed plate clips.
 EOF
     exit 0
   fi
-  build_if_needed src/cli/track_points.blood
+  build_if_needed cli/track_points.blood
   exec "$EXAMPLE_BIN" "$@"
 }
 
@@ -264,12 +264,12 @@ run_golden() {
   trap cleanup_golden EXIT
   if needs_rebuild "$runner" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"; then
     : > "$scratch/started"
-    cp -cR workspace.blood src tools pkg "$scratch/" || cp -R workspace.blood src tools pkg "$scratch/"
-    driver="$scratch/src/examples/flagship/golden_driver.blood"
+    cp -cR workspace.blood package.blood package.lock src cli examples tools "$scratch/" || cp -R workspace.blood package.blood package.lock src cli examples tools "$scratch/"
+    driver="$scratch/examples/flagship/golden_driver.blood"
     mkdir -p "$(dirname "$driver")"
     cat > "$driver" <<'BLOOD'
 namespace bloodshot.golden_driver
-fn main() -> u8 {
+pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } {
         let args = std.os.args()
         if args.len() != 3 { return 2u8 }

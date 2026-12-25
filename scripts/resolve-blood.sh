@@ -39,15 +39,12 @@ bs_resolve_blood() {
     BLOOD=""
     local host
     host="$(uname -sm 2>/dev/null || true)"
-    if [[ $is_win -eq 0 && -n "$root" && -f "$root/scripts/BLOOD_SHA" &&
-          ( "$host" == "Darwin arm64" || "$host" == "Linux x86_64" ) ]]; then
-      pin="$(tr -d '[:space:]' < "$root/scripts/BLOOD_SHA")"
-      if [[ "$pin" =~ ^[0-9a-f]{9,40}$ ]]; then
-        tc="$root/.toolchain/blood-0.0.23-${pin:0:9}"
-        if [[ -x "$tc/bin/blood" ]]; then
-          BLOOD="$tc/bin/blood"
-          from_toolchain=1
-        fi
+    if [[ $is_win -eq 0 && -n "$root" &&
+          ( "$host" == "Darwin arm64" || "$host" == "Linux x86_64" || "$host" == "Linux aarch64" ) ]]; then
+      tc="$root/.toolchain/blood-0.0.23"
+      if [[ -x "$tc/bin/blood" ]]; then
+        BLOOD="$tc/bin/blood"
+        from_toolchain=1
       fi
     fi
     if [[ -n "$BLOOD" ]]; then
