@@ -76,8 +76,12 @@ static Pixel load(const uint8_t *b) {
   return (Pixel){k_srgb_lin[b[2]], k_srgb_lin[b[1]], k_srgb_lin[b[0]],
                  b[3] / 255.f};
 }
+static inline Pixel clamp01_px(Pixel v) {
+  return (Pixel){fminf(fmaxf(v[0], 0.f), 1.f), fminf(fmaxf(v[1], 0.f), 1.f),
+                 fminf(fmaxf(v[2], 0.f), 1.f), fminf(fmaxf(v[3], 0.f), 1.f)};
+}
 static void store(uint8_t *b, Pixel v) {
-  Pixel c = __builtin_elementwise_min(__builtin_elementwise_max(v, (Pixel)0.f), (Pixel)1.f);
+  Pixel c = clamp01_px(v);
   Pixel s = __builtin_elementwise_sqrt(__builtin_elementwise_sqrt(c));
   Pixel p = ((((((-0.0719658426f * s + 0.376334839f) * s - 0.865389785f) * s + 1.17733616f) * s - 1.13820809f) * s +
       1.45586885f) * s + 0.124537033f) * s - 0.0585134138f;
@@ -85,7 +89,7 @@ static void store(uint8_t *b, Pixel v) {
              c.g < .0031308f ? 12.92f * c.g : p.g,
              c.r < .0031308f ? 12.92f * c.r : p.r,
              c.a};
-  e = __builtin_elementwise_min(__builtin_elementwise_max(e, (Pixel)0.f), (Pixel)1.f) * 255.f + .5f;
+  e = clamp01_px(e) * 255.f + .5f;
   b[0] = (uint8_t)e[0];
   b[1] = (uint8_t)e[1];
   b[2] = (uint8_t)e[2];

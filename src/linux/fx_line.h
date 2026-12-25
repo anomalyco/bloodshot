@@ -57,7 +57,7 @@ static bool directional(Plane a,Pixel *tmp,const float *p) {
   double angle=remainder(p[2],360),bias=clamp_value(p[3],-1,1);
   if (angle>=90) {angle-=180; bias=-bias;}
   else if (angle < -90) {angle+=180; bias=-bias;}
-  double dx=angle==-90 ? 0 : cos(angle*(M_PI/180)),dy=sin(angle*(M_PI/180));
+  double dx=angle==-90 ? 0 : cos(angle*(3.14159265358979323846/180)),dy=sin(angle*(3.14159265358979323846/180));
   double begin=-.5*length*(1+bias),end=.5*length*(1-bias);
   // At most length*(abs(dx)+abs(dy)) + 2 interior events. No more
   // than 231 spans and four possibly new weights per span.
