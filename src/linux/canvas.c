@@ -9,7 +9,7 @@
 #include <string.h>
 #include <webgpu/webgpu.h>
 
-#include "../../pkg/ui/linux/ui_linux.h"
+#include "../vendor/ui/linux/ui_linux.h"
 #include <math.h>
 #include "routes.h"
 #include "compute.h"

@@ -7,7 +7,7 @@
 
 #import "media_shared.h"
 #import "canvas_internal.h"
-#import "../../pkg/ui/mac/ui_abi.h"
+#import "../vendor/ui/mac/ui_abi.h"
 
 #include <pthread.h>
 #include <stdlib.h>

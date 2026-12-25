@@ -5,7 +5,7 @@
 
 #import "canvas_internal.h"
 #import "canvas_raster.h"
-#import "../../pkg/ui/ui_host_table.h"
+#import "../vendor/ui/ui_host_table.h"
 
 #include <pthread.h>
 #include <string.h>

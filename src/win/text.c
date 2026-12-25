@@ -33,8 +33,8 @@
 #include <string.h>
 #include <wchar.h>
 
-// The ui package's pure-C DirectWrite COM declarations (pkg/ is the synced read-only tree).
-#include "../../pkg/ui/win/dwrite_c.h"
+// The ui package's pure-C DirectWrite COM declarations (vendored in src/vendor/ui/).
+#include "../vendor/ui/win/dwrite_c.h"
 
 #ifndef BS_TEXT_MAX_BYTES
 #define BS_TEXT_MAX_BYTES 1048576u
