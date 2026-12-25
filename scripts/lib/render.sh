@@ -2,14 +2,8 @@
 # Film, project, tracking, performance, inspection, golden, and render subcommands.
 # Sourced by scripts/bloodshot.
 
-# Keep caller-relative take paths and let the film parse every edit.
+# Run the compiled film from the repo root and let it parse every edit.
 run_film() (
-  for arg in "$@"; do
-    if [[ "$arg" == --take ]]; then
-      echo "bloodshot: --take was removed with the legacy Python helpers; not yet ported to Blood (use --set NAME=VALUE)" >&2
-      exit 1
-    fi
-  done
   cd "$ROOT"
   exec "$EXAMPLE_BIN" "$@"
 )
@@ -24,24 +18,6 @@ run_performance() {
     verify)
       shift
       exec node "$ROOT/scripts/performance/verify.mjs" "$@"
-      ;;
-    capture)
-      perf_is_bvh=0
-      for perf_arg in "${@:2}"; do
-        case "$perf_arg" in
-          *.bvh|*.BVH) perf_is_bvh=1; break ;;
-        esac
-      done
-      if [[ $perf_is_bvh -eq 1 ]]; then
-        build_if_needed src/cli/performance.blood
-        BLOODSHOT_ROOT="$ROOT" exec "$EXAMPLE_BIN" "$@"
-      fi
-      echo "bloodshot performance capture: movie capture was removed with the legacy Python helpers; not yet ported to Blood (BVH input runs natively)" >&2
-      exit 1
-      ;;
-    live)
-      echo "bloodshot performance live: removed with the legacy Python helpers; not yet ported to Blood" >&2
-      exit 1
       ;;
     *)
       build_if_needed src/cli/performance.blood
@@ -344,7 +320,6 @@ usage: bloodshot render <film> [out.mp4] [options]
   --from 500ms --to 2.5s        Or use timestamps; bare numbers are milliseconds
   --fps 60 --size 1920x1080     Output rate and dimensions
   --shutter-samples auto        Or 1..16; --shutter-deg 0..360
-  --take FILE                   Apply a saved take before any --set overrides.
   --set SPOT_IN=+500ms          Adjust a named cue. See bloodshot params <film>.
   --around SPOT_IN              Render the revised action. --from or --to overrides that edge.
   --pad 250ms                   Add pre/post-roll to the cue (or f12 for twelve frames on each side)
@@ -378,7 +353,7 @@ USAGE
           case "$1" in
             --still|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|--beat|--around|--pad|\
             --from|--to|--preset|--chunk|--shutter-samples|--shutter-deg|--shutter-kernel|--dump-layout|--crop|\
-            --out|-o|--render|--set|--take)
+            --out|-o|--render|--set)
               render_flags+=("$2")
               shift
               ;;

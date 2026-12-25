@@ -73,12 +73,10 @@ Signed time edits shift a cue relative to its previous value in whole millisecon
 `--set` passed to `render` lasts for that render only. Named material controls survive
 changes to mesh fragment count or order.
 
-> **Not yet ported to Blood:** The standalone `bloodshot take` subcommand (including
-> `--preview` and `--apply`) and the `--take` wrapper flag were removed with the legacy
-> Python helpers and currently exit `1`. Use `--set` and `--params-json` from the CLI.
-> Native `motion.take/1` overlay resolution (`src/project/schema/overlay.blood`), the resident
-> `TakeSource` / `TakeFilm<Pose>` pipe (`src/host/io/take_source.blood`), and inline
-> `motion.take/1` timeline playback (`src/project/media/live_take.blood`, below) remain in Blood.
+Use `--set` and `--params-json` to pass overrides from the CLI. Native `motion.take/1`
+overlay resolution (`src/project/schema/overlay.blood`), the resident `TakeSource` /
+`TakeFilm<Pose>` pipe (`src/host/io/take_source.blood`), and inline `motion.take/1` timeline
+playback (`src/project/media/live_take.blood`, below) run in Blood.
 
 ## Cut a live shot into a timeline
 
@@ -183,5 +181,4 @@ preflights the exact needed frames and batches them through `RenderSequence`.
 Replies include `cache_stats`, `baku_renders`, `baku_cached` and `frame_hash`.
 
 The `BKU1` wire codec and IPC helpers live in `src/project/media/baku_wire*.blood` and
-`src/project/media/baku_ipc.blood`; the legacy Python `baku_live_e2e` and `test_baku_wire`
-scripts were removed with the zero-Python cleanup and are not yet ported to Blood.
+`src/project/media/baku_ipc.blood`.
