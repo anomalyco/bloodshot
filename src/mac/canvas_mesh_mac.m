@@ -2,8 +2,8 @@
 // matte routing and LayerComp. Use the UI shaders verbatim, including their
 // edge rules, dithering and premultiplied sRGB blending.
 #import "canvas_internal.h"
-#import "../../pkg/ui/mac/ui_types.h"
-#import "../../pkg/ui/mac/shaders_msl.h"
+#import "../vendor/ui/mac/ui_types.h"
+#import "../vendor/ui/mac/shaders_msl.h"
 
 #pragma GCC visibility push(hidden)
 

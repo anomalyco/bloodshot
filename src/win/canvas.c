@@ -11,7 +11,7 @@
 #include <string.h>
 #include <webgpu/webgpu.h>
 
-#include "../../pkg/ui/win/ui_win.h"
+#include "../vendor/ui/win/ui_win.h"
 
 static const char shader[] = {
 #embed "shutter.wgsl.inc"

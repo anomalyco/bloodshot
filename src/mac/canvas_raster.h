@@ -3,7 +3,7 @@
 #define BLOODSHOT_CANVAS_RASTER_H
 
 #import "canvas_internal.h"
-#import "../../pkg/ui/mac/ui_abi.h"
+#import "../vendor/ui/mac/ui_abi.h"
 #include <string.h>
 
 typedef struct {

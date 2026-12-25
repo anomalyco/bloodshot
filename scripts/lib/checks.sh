@@ -251,6 +251,36 @@ check_linux_stamps_routes_c() (
   echo "linux stamps/routes C23: 2 harnesses passed"
 )
 
+# Vendored pkg/ui headers stay byte-identical to the pinned pkg/ui snapshot when present.
+check_vendor_ui() {
+  if [[ ! -d "$ROOT/pkg/ui" ]]; then
+    echo "vendor ui: skipped (pkg/ui not present)"
+    return 0
+  fi
+  local bad=0 f
+  local files=(
+    ui_host_table.h
+    ui_host_abi.h
+    ui_host_abi_gen.h
+    mac/ui_abi.h
+    mac/ui_types.h
+    mac/shaders_msl.h
+    mac/ui_types.metal.inc
+    mac/shaders.metal.inc
+    linux/ui_linux.h
+    win/ui_win.h
+    win/dwrite_c.h
+  )
+  for f in "${files[@]}"; do
+    if ! cmp -s "$ROOT/pkg/ui/$f" "$ROOT/src/vendor/ui/$f"; then
+      echo "vendor ui: src/vendor/ui/$f differs from pkg/ui/$f (or is missing)" >&2
+      bad=1
+    fi
+  done
+  [[ $bad -eq 0 ]] || return 1
+  echo "vendor ui: ${#files[@]} headers match pkg/ui byte-for-byte"
+}
+
 # Shared size-budget and hygiene gates for `static` and `check`.
 # Pass `step` as the first argument to emit section headers; defaults to a no-op.
 check_sizes_and_hygiene() {
@@ -261,6 +291,8 @@ check_sizes_and_hygiene() {
   check_objc
   "$banner" "C file sizes (src/linux and src/win, at most 750 lines each)"
   check_portable_c
+  "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
+  check_vendor_ui
   "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup)"
   check_hygiene
   "$banner" "Linux stamps/routes C23 regression tests (stamps.c, routes.h, isolation.h)"
