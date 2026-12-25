@@ -1,0 +1,528 @@
+/// Film project workflow commands for the standalone `bloodshot` CLI:
+/// `new`, `init`, `build`, `still`, `render`, `verify`, `dev`, and `doctor`.
+/// Each compile command is a thin, transparent wrapper over plain `blood`.
+namespace bloodshot.cli
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    // Follow symlinks (e.g. ~/.blood/bin/blood and Homebrew shims like /opt/homebrew/bin/ffmpeg).
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != std.sys.FileKind.File { return false }
+    // Virtual filesystems (such as MemFs) report mode 0.
+    st.mode == 0u16 || (st.mode & MODE_EXEC_ANY) != 0u16 || ends_with_ascii_ci(path, ".exe")
+}
+
+priv fn find_on_path(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || path_var.is_empty() { return .None }
+    let sep = if std.os.target_os() == 2u8 { ";" } else { ":" }
+    let parts = path_var.split(sep)
+    for i in 0..parts.len() {
+        let dir = parts[i]
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if is_executable_file(candidate) { return .Some(candidate) }
+        if std.os.target_os() == 2u8 && !ends_with_ascii_ci(name, ".exe") {
+            let exe = "${candidate}.exe"
+            if is_executable_file(exe) { return .Some(exe) }
+        }
+    }
+    .None
+}
+
+/// Locate the `blood` compiler: `BLOOD_BIN`, then `PATH`, then `~/.blood/bin/blood`.
+/// When `BLOOD_BIN` is explicitly set to a non-empty path, it does not fall through.
+priv fn locate_blood_with(blood_bin: Option<str>, path_var: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if blood_bin is .Some(explicit) && !explicit.is_empty() {
+        return if is_executable_file(explicit) { .Some(explicit.clone()) } else { .None }
+    }
+    if find_on_path("blood", path_var) is .Some(found) {
+        return .Some(found)
+    }
+    if !home.is_empty() {
+        let fallback = std.path.join(home, ".blood/bin/blood")
+        if is_executable_file(fallback) { return .Some(fallback) }
+    }
+    .None
+}
+
+priv fn locate_blood() -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Env } {
+    let env_bin = std.sys.Env.var("BLOOD_BIN")
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let found = locate_blood_with(env_bin, path_var, home)
+    let bad_env: Option<str> = if found.is_none() {
+        match env_bin {
+            .Some(b) if !b.is_empty() => .Some(b)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    (found, bad_env)
+}
+
+priv fn missing_blood_message(command: str, bad_env: Option<str>) -> str {
+    let s: str = match bad_env {
+        .Some(path) => "bloodshot $command: BLOOD_BIN='$path' is not an executable file.\n\n"
+        .None => "bloodshot $command: Blood $BLOOD_TOOLCHAIN_VERSION compiler not found (checked BLOOD_BIN, PATH, and ~/.blood/bin/blood).\n\n"
+    }
+    s.push("Blood $BLOOD_TOOLCHAIN_VERSION is needed to compile .blood films. Install it with:\n\n")
+    s.push("  curl -fsSLO $BLOOD_INSTALL_URL && sh install.sh\n")
+    s.push(r#"  export PATH="$HOME/.blood/bin:$PATH""#)
+    s.push("\n\n")
+    s.push("See $BLOOD_REPO_URL for details.\n")
+    s.push("Without a compiler, 'bloodshot demo', 'view', 'project', and 'qa' still work.")
+    s
+}
+
+priv fn exit_to_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => if number < 128u8 { 128u8 + number } else { 1u8 }
+        .Unknown => 1u8
+    }
+}
+
+priv fn format_command(prog: str, args: Vec<str>) -> str {
+    let s = prog.clone()
+    for i in 0..args.len() {
+        s.push(" ")
+        s.push(args[i])
+    }
+    s
+}
+
+/// Run a child process inheriting stdout, stderr, and the full process environment.
+priv fn run_inherited(prog: str, args: Vec<str>, echo_label: Option<str>) -> u8
+    needs { std.sys.Process, std.sys.Stdio } {
+    if echo_label is .Some(label) {
+        std.sys.Stdio.eprintln("> ${format_command(label, args)}")
+    }
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot: failed to run '$prog'")
+            return 1u8
+        }
+    }
+    exit_to_u8(ran.status)
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { return "" }
+    lines[0].trim()
+}
+
+priv fn probe_version_line(prog: str, flag: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = [flag.clone()]
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let line = first_line(if !ran.stdout.is_empty() { ran.stdout } else { ran.stderr })
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+priv fn default_bin_path(pkg_name: str) -> str {
+    if std.os.target_os() == 2u8 {
+        "target/${pkg_name}.exe"
+    } else {
+        "target/$pkg_name"
+    }
+}
+
+priv fn runnable_path(path: str) -> str {
+    if path.contains("/") || path.contains("\\") {
+        if path.starts_with("/") || path.starts_with("./") || path.starts_with("../") {
+            path.clone()
+        } else {
+            "./$path"
+        }
+    } else {
+        "./$path"
+    }
+}
+
+priv fn write_project_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot: cannot write '$path'")
+            false
+        }
+    }
+}
+
+priv fn new_usage_text() -> str {
+    let s: str = "Usage:\n"
+    s.push("  bloodshot new <dir> [--example celadon|copper_relay|blank] [--tag TAG | --branch NAME | --rev SHA] [--repo URL]\n\n")
+    s.push("Create a standalone Bloodshot film project (works offline, no compiler required).\n")
+    s
+}
+
+priv fn init_usage_text() -> str {
+    let s: str = "Usage:\n"
+    s.push("  bloodshot init [file.blood] [--name PKG] [--tag TAG | --branch NAME | --rev SHA] [--repo URL]\n\n")
+    s.push("Create package.blood (and .gitignore if absent) around an existing .blood file.\n")
+    s
+}
+
+priv fn build_usage_text() -> str {
+    "Usage:\n  bloodshot build [entry] [-o <bin>]\n\nCompile the current project's film binary with `blood build` (runs `blood pkg lock` if needed).\n"
+}
+
+priv fn film_cmd_usage_text(cmd: str, summary: str, tail: str) -> str {
+    "Usage:\n  bloodshot $cmd [entry] $tail\n\n$summary\nPass '-- --help' to print the compiled film's own flags.\n"
+}
+
+priv fn run_new(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = match parse_new_args(args, BLOODSHOT_VERSION) {
+        .Help => return if bloodshot.write_stdout(new_usage_text()) { 0u8 } else { 1u8 }
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("bloodshot new: $message\n${trim_trailing_newlines(new_usage_text())}")
+            return 2u8
+        }
+        .Run { value } => value
+    }
+    let pkg = match sanitize_dir_name(opts.dir) {
+        .Ok(name) => name
+        .Err(msg) => { std.sys.Stdio.eprintln("bloodshot new: $msg"); return 2u8 }
+    }
+    if std.sys.Fs.exists(opts.dir) ?? false {
+        let st = try { std.sys.Fs.stat(opts.dir)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodshot new: cannot inspect '${opts.dir}'")
+                return 2u8
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            std.sys.Stdio.eprintln("bloodshot new: '${opts.dir}' already exists and is not a directory")
+            return 2u8
+        }
+        let entries = try { std.sys.Fs.list(opts.dir)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodshot new: cannot read directory '${opts.dir}'")
+                return 2u8
+            }
+        }
+        if !entries.is_empty() {
+            std.sys.Stdio.eprintln("bloodshot new: directory '${opts.dir}' already exists and is not empty")
+            return 2u8
+        }
+    }
+    let assets_dir = std.path.join(opts.dir, "assets")
+    let made = try { std.sys.Fs.make_dir_all(assets_dir)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !made {
+        std.sys.Stdio.eprintln("bloodshot new: cannot create directory '${opts.dir}'")
+        return 1u8
+    }
+    let manifest = render_manifest(pkg, "${pkg}.main", opts.source, example_uses_audio_sfx(opts.example))
+    let main_src = render_example_source(opts.example, pkg)
+    let frame = example_default_frame(opts.example)
+    if !write_project_file(std.path.join(opts.dir, "package.blood"), manifest) { return 1u8 }
+    if !write_project_file(std.path.join(opts.dir, "main.blood"), main_src) { return 1u8 }
+    if !write_project_file(std.path.join(opts.dir, ".gitignore"), render_gitignore()) { return 1u8 }
+    if !write_project_file(std.path.join(opts.dir, "AGENTS.md"), render_agents_md(pkg, frame)) { return 1u8 }
+
+    let msg: str = "Created ${opts.dir}/ ($pkg, example: ${example_label(opts.example)})\n\n"
+    msg.push("Next steps:\n")
+    msg.push("  cd ${opts.dir}\n")
+    msg.push("  bloodshot still --at $frame\n")
+    msg.push("  bloodshot render -o ${pkg}.mp4\n")
+    if bloodshot.write_stdout(msg) { 0u8 } else { 1u8 }
+}
+
+priv fn run_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = match parse_init_args(args, BLOODSHOT_VERSION) {
+        .Help => return if bloodshot.write_stdout(init_usage_text()) { 0u8 } else { 1u8 }
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("bloodshot init: $message\n${trim_trailing_newlines(init_usage_text())}")
+            return 2u8
+        }
+        .Run { value } => value
+    }
+    if std.sys.Fs.exists("package.blood") ?? false {
+        std.sys.Stdio.eprintln("bloodshot init: package.blood already exists (refusing to overwrite)")
+        return 2u8
+    }
+    let target = match opts.file {
+        .Some(f) => {
+            if !(std.sys.Fs.exists(f) ?? false) {
+                std.sys.Stdio.eprintln("bloodshot init: file '$f' not found")
+                return 2u8
+            }
+            f
+        }
+        .None => {
+            if !(std.sys.Fs.exists("main.blood") ?? false) {
+                std.sys.Stdio.eprintln("bloodshot init: no main.blood found; pass a .blood file or run 'bloodshot new <dir>'")
+                return 2u8
+            }
+            "main.blood"
+        }
+    }
+    let source_text = try { std.sys.Fs.read_text(target)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodshot init: cannot read '$target'"); return 1u8 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodshot init: '$target' is not valid UTF-8"); return 1u8 }
+    }
+    let declared_ns = parse_file_namespace(source_text)
+    let pkg = match opts.name {
+        .Some(raw) => match sanitize_ident(raw) {
+            .Ok(n) => n
+            .Err(msg) => { std.sys.Stdio.eprintln("bloodshot init: $msg"); return 2u8 }
+        }
+        .None => {
+            let from_ns: Option<str> = match declared_ns {
+                .Some(ns) if !ns.contains(".") => match sanitize_ident(ns) {
+                    .Ok(n) => .Some(n)
+                    .Err(_) => .None
+                }
+                _ => .None
+            }
+            match from_ns {
+                .Some(n) => n
+                .None => {
+                    let cwd = std.sys.Fs.resolve(".") ?? ""
+                    match sanitize_dir_name(cwd) {
+                        .Ok(n) => n
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("bloodshot init: cannot derive a package name from the current directory; pass --name <pkg>")
+                            return 2u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let entry = match declared_ns {
+        .Some(ns) => "${ns}.main"
+        .None => "${pkg}.main"
+    }
+    let uses_sfx = source_text.contains("audio.sfx.")
+    let manifest = render_manifest(pkg, entry, opts.source, uses_sfx)
+    if !write_project_file("package.blood", manifest) { return 1u8 }
+    let wrote_gitignore = if !(std.sys.Fs.exists(".gitignore") ?? false) {
+        if !write_project_file(".gitignore", render_gitignore()) { return 1u8 }
+        true
+    } else {
+        false
+    }
+    let msg: str = "Initialized package.blood (name: $pkg, entry: $entry)\n"
+    if wrote_gitignore { msg.push("Created .gitignore\n") }
+    msg.push("\nNext steps:\n  bloodshot verify\n  bloodshot still\n  bloodshot render -o ${pkg}.mp4\n")
+    if bloodshot.write_stdout(msg) { 0u8 } else { 1u8 }
+}
+
+priv fn run_doctor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let usage = "Usage:\n  bloodshot doctor\n\nCheck bloodshot, the Blood compiler, ffmpeg, and the current directory's project files.\n"
+        return if bloodshot.write_stdout(usage) { 0u8 } else { 1u8 }
+    }
+    if !args.is_empty() {
+        std.sys.Stdio.eprintln("bloodshot doctor: unexpected argument '${args[0]}'")
+        return 2u8
+    }
+    let out: str = "bloodshot: $BLOODSHOT_VERSION ($BLOODSHOT_CHANNEL)\n"
+    let (blood_path, bad_env) = locate_blood()
+    match blood_path {
+        .Some(path) => {
+            let ver = probe_version_line(path, "--version") ?? "unknown version"
+            out.push("blood:     $ver ($path)\n")
+        }
+        .None => match bad_env {
+            .Some(bad) => out.push("blood:     not found (BLOOD_BIN='$bad' is not executable)\n")
+            .None => out.push("blood:     not found (optional for demo/view/project/qa; install Blood $BLOOD_TOOLCHAIN_VERSION from $BLOOD_REPO_URL)\n")
+        }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    match find_on_path("ffmpeg", path_var) {
+        .Some(path) => {
+            let ver = probe_version_line(path, "-version") ?? "found"
+            out.push("ffmpeg:    $ver ($path)\n")
+        }
+        .None => out.push("ffmpeg:    not found (optional on macOS; used on Linux and for FFmpeg video presets)\n")
+    }
+    if std.sys.Fs.exists("package.blood") ?? false {
+        let read_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text("package.blood")?) } catch {
+            std.sys.IoError { .. } => .Err("unreadable")
+            std.Malformed { .. } => .Err("invalid UTF-8")
+        }
+        match read_res {
+            .Ok(text) => match parse_manifest_text(text) {
+                .Ok(m) => out.push("project:   package.blood (name: ${m.name}, entry: ${m.entry})\n")
+                .Err(reason) => out.push("project:   package.blood ($reason)\n")
+            }
+            .Err(reason) => out.push("project:   package.blood ($reason)\n")
+        }
+    } else {
+        out.push("project:   no package.blood in current directory\n")
+    }
+    if std.sys.Fs.exists("package.lock") ?? false {
+        out.push("lockfile:  package.lock found\n")
+    } else {
+        out.push("lockfile:  no package.lock (created automatically on first build)\n")
+    }
+    if bloodshot.write_stdout(out) { 0u8 } else { 1u8 }
+}
+
+/// Read `package.blood`, lock if needed, and build the film binary.
+/// Returns `.Ok((manifest, out_bin))` or `.Err(exit_code)`.
+priv fn build_project(cmd: str, entry_override: Option<str>, out_override: Option<str>)
+    -> Result<(ProjectManifest, str), u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !(std.sys.Fs.exists("package.blood") ?? false) {
+        if entry_override is .Some(e) && e.ends_with(".blood") {
+            std.sys.Stdio.eprintln("bloodshot $cmd: no package.blood in current directory; run 'bloodshot init $e' first")
+        } else {
+            std.sys.Stdio.eprintln("bloodshot $cmd: no package.blood in current directory; run 'bloodshot new <dir>' or 'bloodshot init' first")
+        }
+        return .Err(2u8)
+    }
+    let text = try { std.sys.Fs.read_text("package.blood")? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodshot $cmd: cannot read package.blood"); return .Err(1u8) }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodshot $cmd: package.blood is not valid UTF-8"); return .Err(1u8) }
+    }
+    let manifest = match parse_manifest_text(text) {
+        .Ok(m) => m
+        .Err(reason) => { std.sys.Stdio.eprintln("bloodshot $cmd: $reason"); return .Err(2u8) }
+    }
+    let entry = match entry_override {
+        .Some(raw) if raw.ends_with(".blood") => {
+            let src = try { std.sys.Fs.read_text(raw)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodshot $cmd: cannot read '$raw'"); return .Err(2u8) }
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodshot $cmd: '$raw' is not valid UTF-8"); return .Err(2u8) }
+            }
+            let .Some(ns) = parse_file_namespace(src) else {
+                std.sys.Stdio.eprintln("bloodshot $cmd: '$raw' has no `namespace` declaration; pass an entry like '${manifest.entry}'")
+                return .Err(2u8)
+            }
+            "${ns}.main"
+        }
+        .Some(raw) => raw.clone()
+        .None => manifest.entry.clone()
+    }
+    let (blood_path, bad_env) = locate_blood()
+    let .Some(blood) = blood_path else {
+        std.sys.Stdio.eprintln(missing_blood_message(cmd, bad_env))
+        return .Err(1u8)
+    }
+    if !(std.sys.Fs.exists("package.lock") ?? false) {
+        let lock_rc = run_inherited(blood, ["pkg", "lock"], .Some("blood"))
+        if lock_rc != 0u8 { return .Err(lock_rc) }
+    }
+    let out_bin = match out_override {
+        .Some(p) => p.clone()
+        .None => default_bin_path(manifest.name)
+    }
+    let parent = std.path.parent(out_bin) ?? ""
+    if !parent.is_empty() {
+        let ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("bloodshot $cmd: cannot create output directory '$parent'")
+            return .Err(1u8)
+        }
+    }
+    let build_rc = run_inherited(blood, ["build", entry, "-o", out_bin.clone()], .Some("blood"))
+    if build_rc != 0u8 { return .Err(build_rc) }
+    .Ok((manifest, out_bin))
+}
+
+priv fn run_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let opts = match parse_build_args(args) {
+        .Help => return if bloodshot.write_stdout(build_usage_text()) { 0u8 } else { 1u8 }
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("bloodshot build: $message\n${trim_trailing_newlines(build_usage_text())}")
+            return 2u8
+        }
+        .Run { value } => value
+    }
+    match build_project("build", opts.entry, opts.out) {
+        .Ok(_) => 0u8
+        .Err(rc) => rc
+    }
+}
+
+priv fn run_still(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = match parse_film_command(args) {
+        .Help => {
+            let u = film_cmd_usage_text("still", "Build the film and render a PNG still (defaults to --still target/<name>.png).", "[FILM_ARGS...]")
+            return if bloodshot.write_stdout(u) { 0u8 } else { 1u8 }
+        }
+        .Invalid { message } => { std.sys.Stdio.eprintln("bloodshot still: $message"); return 2u8 }
+        .Run { value } => value
+    }
+    let (manifest, out_bin) = match build_project("still", cmd.entry, .None) {
+        .Ok(pair) => pair
+        .Err(rc) => return rc
+    }
+    let exe = runnable_path(out_bin)
+    run_inherited(exe, still_film_args(manifest.name, cmd.args), .Some(exe.clone()))
+}
+
+priv fn run_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = match parse_film_command(args) {
+        .Help => {
+            let u = film_cmd_usage_text("render", "Build the film and render a video (defaults to -o <name>.mp4).", "[FILM_ARGS...]")
+            return if bloodshot.write_stdout(u) { 0u8 } else { 1u8 }
+        }
+        .Invalid { message } => { std.sys.Stdio.eprintln("bloodshot render: $message"); return 2u8 }
+        .Run { value } => value
+    }
+    let (manifest, out_bin) = match build_project("render", cmd.entry, .None) {
+        .Ok(pair) => pair
+        .Err(rc) => return rc
+    }
+    let exe = runnable_path(out_bin)
+    run_inherited(exe, render_film_args(manifest.name, cmd.args), .Some(exe.clone()))
+}
+
+priv fn run_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = match parse_film_command(args) {
+        .Help => {
+            let u = film_cmd_usage_text("verify", "Build the film and run its CPU pre-render verifier (--lint).", "[FILM_ARGS...]")
+            return if bloodshot.write_stdout(u) { 0u8 } else { 1u8 }
+        }
+        .Invalid { message } => { std.sys.Stdio.eprintln("bloodshot verify: $message"); return 2u8 }
+        .Run { value } => value
+    }
+    let (_, out_bin) = match build_project("verify", cmd.entry, .None) {
+        .Ok(pair) => pair
+        .Err(rc) => return rc
+    }
+    let exe = runnable_path(out_bin)
+    run_inherited(exe, verify_film_args(cmd.args), .Some(exe.clone()))
+}
+
+priv fn run_dev(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    std.os.Libc, std.sys.ProcSys, ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let cmd = match parse_film_command(args) {
+        .Help => {
+            let u = film_cmd_usage_text("dev", "Build the film and open it in the native Bloodshot viewer.", "[VIEWER_ARGS...]")
+            return if bloodshot.write_stdout(u) { 0u8 } else { 1u8 }
+        }
+        .Invalid { message } => { std.sys.Stdio.eprintln("bloodshot dev: $message"); return 2u8 }
+        .Run { value } => value
+    }
+    let (_, out_bin) = match build_project("dev", cmd.entry, .None) {
+        .Ok(pair) => pair
+        .Err(rc) => return rc
+    }
+    let viewer_args: Vec<str> = Vec.with_capacity(cmd.args.len() + 2)
+    viewer_args.push("--open")
+    viewer_args.push(out_bin)
+    for i in 0..cmd.args.len() { viewer_args.push(cmd.args[i].clone()) }
+    bloodshot.run_viewer_cli_args(viewer_args)
+}

@@ -1,7 +1,41 @@
 # Setup
 
-Use the repository launcher, `./scripts/bloodshot`, to build and render films. The
-[standalone CLI](#standalone-cli-macos-arm64) runs the viewer and manages its own updates.
+Install the [standalone CLI](#standalone-cli-macos-arm64-and-linux-x86_64) to run built-in
+demos, inspect media, open the viewer, and scaffold or build standalone film projects.
+Use the repository launcher, `./scripts/bloodshot`, when working inside a Bloodshot
+checkout.
+
+## Standalone film projects
+
+You do not need a Bloodshot checkout to write a film. Bloodshot is a standard root
+`blood pkg` library ([package.blood](../package.blood), no `.Net` capability).
+
+1. Install `bloodshot` (see [Standalone CLI](#standalone-cli-macos-arm64-and-linux-x86_64))
+   and try `bloodshot demo` (no compiler required).
+2. Install [Blood `0.0.23`](https://github.com/anomalyco/blood) to compile `.blood` films:
+
+   ```sh
+   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+   export PATH="$HOME/.blood/bin:$PATH"
+   ```
+
+3. Check your environment and scaffold a project:
+
+   ```sh
+   bloodshot doctor
+   bloodshot new cup && cd cup && bloodshot still --at f57
+   ```
+
+`bloodshot new` works offline and writes `package.blood`, `main.blood`, `.gitignore`,
+`AGENTS.md`, and `assets/`. Pass `--example celadon` (default), `copper_relay`, or
+`blank`, and optionally `--tag`, `--branch`, `--rev`, or `--repo`. To wrap an existing
+file instead, run `bloodshot init [file.blood]` (for example after
+`bloodshot demo celadon --source > main.blood`).
+
+`bloodshot build`, `still`, `render`, `verify`, and `dev` locate `blood` via `BLOOD_BIN`,
+`PATH`, then `~/.blood/bin/blood`, run `blood pkg lock` automatically when `package.lock`
+is absent, and invoke plain `blood build <entry> -o target/<name>`. You can also run
+`blood build` and `blood run` directly.
 
 ## Install from source
 
@@ -17,37 +51,33 @@ install Xcode Command Line Tools with C23 `#embed` support, then run:
 Expect `CLEAN` across 150 frames. The first `verify` compiles the film.
 [Render a movie, open the preview or export a still](films.md#build-and-render).
 
-For Bloodshot 0.1.0, [add your film](../skills/bloodshot/references/first-film.md) to
-the checkout. A Git dependency on `src/` alone leaves out the local packages listed
-in [workspace.blood](../workspace.blood). Blood looks for `pkg/abi` before it can
-lock the dependency.
+The repository [workspace.blood](../workspace.blood) groups the root library (`.`), the
+standalone CLI (`cli`), the example films (`examples`), and repo tools (`tools`). See the
+[first-film guide](../skills/bloodshot/references/first-film.md) for authoring details.
 
 ## What setup installs
 
-`setup` runs [install-toolchain.sh](../scripts/install-toolchain.sh). It downloads the official
+`setup` runs [ci-install-blood.sh](../scripts/ci-install-blood.sh). It downloads the official
 [Blood 0.0.23 release](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
-for `macos-arm64`, `linux-x86_64` or `linux-arm64` (plus the pinned `pkg/` source archive at
-[scripts/BLOOD_SHA](../scripts/BLOOD_SHA)), checks the compiler archive's SHA-256 before extraction
-and caches it under `.toolchain/blood-0.0.23-<sha9>/`, where `<sha9>` is `$(cut -c1-9 scripts/BLOOD_SHA)`. The launcher finds `bin/blood` and `bin/std-store` there.
-The installer uses `curl` over HTTPS and falls back to `gh` if needed. Private mirrors
-can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth login` or `GH_TOKEN`.
+for `macos-arm64`, `linux-x86_64` or `linux-arm64`, checks the compiler archive's SHA-256
+before extraction, and caches it under `.toolchain/blood-0.0.23/`. The launcher finds
+`bin/blood` and `bin/std-store` there. The installer uses `curl` over HTTPS and falls back
+to `gh` if needed. Private mirrors can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and
+authenticate with `gh auth login` or `GH_TOKEN`.
 
-- **Packages.** If `pkg/` is absent, setup copies the 15 workspace packages
-  from the bundle. Native sources also include
-  headers from `pkg/ui/`. Treat the copy as read-only. Setup checks existing packages
-  for manifests and native headers, leaves them in place and rejects symlinks to package
-  directories. If your copy is incomplete or from a different revision, move it aside
-  and rerun setup. `setup --no-pkg` installs only the toolchain.
+- **Packages.** First-party Blood dependencies use `source: .Blood` and are pinned in
+  [package.lock](../package.lock). `setup` runs `blood pkg fetch` to populate the package
+  cache (`BLOOD_PKG_CACHE`, default `~/.cache/blood/v1/pkgs`); pass `setup --no-fetch` to
+  install only the compiler. Native C/Obj-C sources include the vendored `ui` headers in
+  `src/vendor/ui/`, which `./scripts/bloodshot static` checks byte-for-byte against the
+  locked `ui` package.
 - **Overrides.** `BLOOD_BIN` and `BLOOD_STD_STORE` take precedence over automatic
-  discovery. Keep the compiler and standard library together. See
-  [linked worktrees](../AGENTS.md#worktrees-builds-and-renders) to reuse a local installation.
-- **Upstream development.** `./scripts/bloodshot sync` replaces the packages and resets the
-  stores from a matching Blood checkout (`../blood` or `BLOOD_REPO`) at the revision in
-  [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (`v0.0.23`).
+  discovery. Keep the compiler and standard library together. Set `BLOOD_CACHE_DIR` (mode
+  `0700`, outside the checkout) to relocate Blood's workspace cache.
 
 Compiled films, project tools, performance tools, and `./scripts/bloodshot check`
 all run natively in Blood (plus minimal POSIX/bash glue).
-Install rsync for `sync`. See the [command guides](README.md) for additional dependencies.
+See the [command guides](README.md) for additional dependencies.
 
 ## Linux (headless)
 
@@ -99,22 +129,24 @@ blood run tools/linux_proof.blood
 
 Windows support is experimental. There is no Windows toolchain bundle.
 Use Git for Windows, LLVM 19+ with compiler-rt and lld, Visual Studio C++ Build
-Tools and the Windows SDK. Supply a compatible x64 Blood 0.0.23 compiler, its sealed
-standard-library store and synced 15-package `pkg/` snapshot. The host uses
-`pkg/ui/win` for DirectWrite and D3D12 and wgpu-native v29 for WGSL post passes.
+Tools and the Windows SDK. Supply a compatible x64 Blood 0.0.23 compiler and its sealed
+standard-library store; first-party dependencies are pinned in [package.lock](../package.lock)
+and fetched with `blood pkg fetch`. The host uses Blood's `ui` package (with vendored
+headers under `src/vendor/ui/win/`) for DirectWrite and D3D12 and wgpu-native v29 for WGSL
+post passes.
 
 Example from the checkout in PowerShell (replace the prefixes with yours):
 
 ```powershell
 .\scripts\windows-setup.ps1 -BloodSource C:\tools\blood.exe `
-  -StdStore C:\tools\std-store -Packages C:\tools\bloodshot-pkg `
+  -StdStore C:\tools\std-store `
   -FfmpegRoot C:\deps\ffmpeg -ZlibRoot C:\deps\zlib
 .\scripts\bloodshot.cmd warmup
 .\scripts\bloodshot.cmd check
 ```
 
-`-Packages` is only needed if the read-only packages are absent. Match the compiler and
-packages to the pinned Blood `0.0.23` toolchain snapshot (`scripts/BLOOD_SHA`).
+Match the compiler and standard library to the pinned Blood `0.0.23` release in
+[workspace.blood](../workspace.blood).
 Use an MSVC zlib prefix with `include`
 and `lib`, and shared FFmpeg 8.1 with headers, import libraries, DLLs,
 `ffmpeg.exe` and `ffprobe.exe`. Include any extra codec DLLs on PATH. Custom
@@ -169,7 +201,12 @@ bash scripts/package-cli.sh --target macos-arm64 --version 0.0.0-local --channel
 ./target/bloodshot
 ```
 
-* `bloodshot --version` prints the stamped CLI version.
+* `bloodshot --version` prints the stamped CLI version; `bloodshot doctor` checks `blood`,
+  `ffmpeg`, and the current directory's `package.blood` and `package.lock`.
+* `bloodshot demo [celadon | copper_relay]` renders a built-in procedural film without a
+  compiler; add `--source` to print its standalone editable `.blood` source.
+* `bloodshot new`, `init`, `build`, `still`, `render`, `verify`, and `dev` manage
+  standalone film projects (see [Standalone film projects](#standalone-film-projects)).
 * `bloodshot` or `bloodshot view` (optionally passing `--open PATH`, `--compare A B`,
   `--playlist FILE`, `--size WxH`, `--headless`) launches the native desktop viewer from a
   trusted directory.

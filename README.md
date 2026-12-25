@@ -80,9 +80,45 @@ yay -S bloodshot-bin
 
 Or use any other AUR helper; the package is `bloodshot-bin`.
 
-### Build from source
+## Quick start
 
-For development, custom builds, or Windows x64 (experimental):
+Render a built-in procedural film right away (no compiler or assets required):
+
+```sh
+bloodshot demo
+```
+
+To create and edit your own standalone `.blood` film, install
+[Blood `0.0.23`](https://github.com/anomalyco/blood) (check your setup with
+`bloodshot doctor`), then scaffold a project and render a frame:
+
+```sh
+bloodshot new cup && cd cup && bloodshot still --at f57
+```
+
+From inside `cup/`, verify every frame on the CPU, open the native viewer, or render the
+full 1080p60 video:
+
+```sh
+bloodshot verify
+bloodshot dev
+bloodshot render -o cup.mp4
+```
+
+Every compile command is a thin wrapper over plain `blood` (your project's `package.blood`
+depends directly on `anomalyco/bloodshot` with no `.Net` capability):
+
+```sh
+blood build cup.main -o target/cup
+blood run -- --still target/cup.png --at f57
+```
+
+Pass `--example copper_relay` or `--example blank` to `bloodshot new`, or start from a
+single file with `bloodshot demo celadon --source > main.blood && bloodshot init`.
+
+## Build from source
+
+For engine development, custom builds, or Windows x64 (experimental):
 
 - **macOS 15+ with Apple Silicon:** install the latest Xcode Command Line Tools.
 - **Linux x86_64:** install the packages listed in [Setup](docs/setup.md#linux-headless).
@@ -96,22 +132,23 @@ Then run:
 ./target/celadon --still target/cup.png --at f57
 ```
 
-This builds [Celadon](src/examples/flagship/celadon.blood) — a 160-line 3D path-traced
+This builds [Celadon](examples/flagship/celadon.blood) — a 168-line 3D path-traced
 study of a turned ceramic cup with depth of field, live `--set` parameters, and GLB
 export — and renders a single 1080p frame to `target/cup.png`. Run
 `./scripts/bloodshot render celadon` for the full 2-second 1080p60 film, or
 `./scripts/bloodshot render copper_relay` for a minimal 2.5-second 2D-and-audio starter
-([Copper Relay](src/examples/flagship/copper_relay.blood)). See the
+([Copper Relay](examples/flagship/copper_relay.blood)). See the
 [first-film guide](skills/bloodshot/references/first-film.md) to write your own.
 
-[Setup](docs/setup.md) installs the pinned Blood toolchain ([scripts/BLOOD_SHA](scripts/BLOOD_SHA))
-locally via [install-toolchain.sh](scripts/install-toolchain.sh) for `macos-arm64`,
-`linux-x86_64`, and `linux-arm64`. To build the standalone CLI locally, see the
+[Setup](docs/setup.md) installs the pinned Blood `0.0.23` toolchain locally via
+[ci-install-blood.sh](scripts/ci-install-blood.sh) for `macos-arm64`, `linux-x86_64`, and
+`linux-arm64`, and fetches the locked dependencies in [package.lock](package.lock). To
+build the standalone CLI locally, see the
 [standalone CLI section](docs/setup.md#standalone-cli-macos-arm64-and-linux-x86_64).
 
 ## Model and light in 3D
 
-From [Celadon](src/examples/flagship/celadon.blood), assign an OpenPBR ceramic glaze
+From [Celadon](examples/flagship/celadon.blood), assign an OpenPBR ceramic glaze
 to a revolved cup mesh and place it in the scene:
 
 ```blood
