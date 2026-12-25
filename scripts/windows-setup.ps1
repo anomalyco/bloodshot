@@ -186,6 +186,10 @@ Copy-File (Join-Path $ZlibRoot 'include\zlib.h')  (Join-Path $Inc 'zlib.h')
 Copy-File (Join-Path $ZlibRoot 'include\zconf.h') (Join-Path $Inc 'zconf.h')
 $zlibLib = Find-First @((Join-Path $ZlibRoot 'lib\libz_st.lib'), (Join-Path $ZlibRoot 'lib\zlib.lib'), (Join-Path $ZlibRoot 'lib\zlibstatic.lib'))
 Copy-File $zlibLib (Join-Path $Lib 'zlib.lib')
+foreach ($dll in @('zlib.dll', 'zlib1.dll')) {
+    $src = Join-Path $ZlibRoot "bin\$dll"
+    if (Test-Path $src) { Copy-File $src (Join-Path $Bin $dll) }
+}
 # --------------------------------------------------------------------- blood
 Step 'Installing the Blood compiler'
 $bloodSrc = Find-First @($BloodSource, (Join-Path $Bin 'blood.exe'), 'blood.exe', 'blood-s53.exe')
@@ -196,11 +200,11 @@ if ($LASTEXITCODE -ne 0) { throw 'windows-setup: blood.exe --version failed' }
 
 # ------------------------------------------------------------ sealed std store
 Step 'Installing the sealed Blood std store'
-if (-not (Test-Path (Join-Path $Store 'heads\main'))) {
+if (-not (Test-Path (Join-Path $Store 'sysroot.k2'))) {
     if (-not $StdStore) { throw 'windows-setup: pass a sealed std store with -StdStore' }
     Copy-Dir $StdStore $Store
 }
-if (-not (Test-Path (Join-Path $Store 'heads\main'))) { throw "invalid store: $Store" }
+if (-not (Test-Path (Join-Path $Store 'sysroot.k2'))) { throw "invalid store: $Store" }
 foreach ($name in @('abi','ui','audio')) {
     $dst = Join-Path $Root "pkg\$name"
     if (-not (Test-Path $dst) -and $Packages) { Copy-Dir (Join-Path $Packages $name) $dst }

@@ -55,7 +55,7 @@ static void cut_row(void *context,unsigned y) {
   }
 }
 static bool shape_mask(Plane a,const float *p) {
-  double angle=remainder(p[6],360)*(M_PI/180);
+  double angle=remainder(p[6],360)*(3.14159265358979323846/180);
   float w=clamp_value(p[4],0,65536),h=clamp_value(p[5],0,65536);
   Window u={.a=a,.x=clamp_value(p[2],-65536,65536),.y=clamp_value(p[3],-65536,65536),
             .w=w,.h=h,.r=clamp_value(p[7],0,fminf(w,h)),.cs=cos(angle),.sn=sin(angle),
