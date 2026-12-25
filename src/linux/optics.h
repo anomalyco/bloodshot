@@ -86,11 +86,10 @@ uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
                                         uint32_t w, uint32_t h, const float *p,
                                         uint64_t np, uint32_t seed) {
   if (!w || !h || w > 8192 || h > 8192 || !dst || bytes < 4ull * w * h ||
-      np < (uint64_t)BS_CINEMA_BASE_SLOTS || !p)
+      np != (uint64_t)BS_CINEMA_SLOTS || !p)
     return reject("invalid cinema parameters");
-  float gp[BS_CINEMA_SLOTS] = {0};
-  gp[BS_CINEMA_STAR] = BS_CINEMA_STAR_INHERIT;
-  memcpy(gp, p, (np < BS_CINEMA_SLOTS ? np : BS_CINEMA_SLOTS) * sizeof(float));
+  float gp[BS_CINEMA_SLOTS];
+  memcpy(gp, p, sizeof gp);
   bool sep_hal = isfinite(gp[BS_CINEMA_HAL_THRESHOLD]) && gp[BS_CINEMA_HAL_THRESHOLD] > 0.f;
   bool glow = gp[BS_CINEMA_BLOOM] > 0 || gp[BS_CINEMA_HALATION] > 0;
   if (!glow && !gp[BS_CINEMA_CA] && !gp[BS_CINEMA_VIGNETTE] && !gp[BS_CINEMA_GRAIN] &&

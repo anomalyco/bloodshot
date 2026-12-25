@@ -148,8 +148,9 @@ static inline void bs_canvas_copy_output(WGPUCommandEncoder encoder,
   wgpuCommandEncoderCopyBufferToTexture(encoder, &src, &dst, &extent);
 }
 
+// `grade` holds the first 16 cinema slots (0..15) copied into the WGSL Params uniform.
 static inline bool bs_canvas_has_grade(
-    bool grade_flag, const float grade[BS_CINEMA_BASE_SLOTS]) {
+    bool grade_flag, const float grade[16]) {
   return grade_flag || grade[BS_CINEMA_VIGNETTE] != 0.f ||
          grade[BS_CINEMA_GRAIN] != 0.f ||
          grade[BS_CINEMA_AMB_STRENGTH] != 0.f;
@@ -158,14 +159,13 @@ static inline bool bs_canvas_has_grade(
 static inline const char *bs_canvas_parse_grade(
     const float *grade, uint64_t ng, float cinema[BS_CINEMA_SLOTS],
     bool *want_grade) {
-  if (!grade || ng < (uint64_t)BS_CINEMA_BASE_SLOTS)
+  if (!grade || ng != (uint64_t)BS_CINEMA_SLOTS)
     return "invalid grade";
-  const uint64_t gn = ng < BS_CINEMA_SLOTS ? ng : BS_CINEMA_SLOTS;
-  for (uint64_t j = 0; j < gn; j++) {
+  for (uint64_t j = 0; j < (uint64_t)BS_CINEMA_SLOTS; j++) {
     if (!isfinite(grade[j]))
       return "non-finite grade";
   }
-  memcpy(cinema, grade, gn * sizeof(float));
+  memcpy(cinema, grade, (size_t)BS_CINEMA_SLOTS * sizeof(float));
   bool rgb_g = grade[BS_CINEMA_GRAIN] > 0 &&
                (cinema[BS_CINEMA_GRAIN_SIZE] > 0 ||
                 cinema[BS_CINEMA_GRAIN_CHROMA] > 0);
