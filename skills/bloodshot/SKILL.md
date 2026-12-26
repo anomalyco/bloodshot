@@ -27,9 +27,9 @@ Run `./scripts/bloodshot setup` at the repository root after checking [platform 
 | Set kinetic type, UI or a diagram | [TextReveal, `.ttc`/`.otc` faces, PanelSpec/TextSpec, ShapePath, Stage.surface, LayerTransform, InkWater, OpticalBeam](references/graphics.md) |
 | Frame or focus a move | [CameraRig, MacroLens, Camera3D, roll and shutter](references/camera.md) · [CPU scout](references/iteration.md#give-a-film-controls) · [shot calculator](scripts/shot) |
 | Model a hero prop | [Mesh3D builders, hard-surface ops, QuadMesh, splines, ribbons, KdTree3D, SdfGrid, DynamicMesh3D, Paint3D and glTF](references/geometry.md) · [grooms, growth and sphere clouds](references/geometry.md#hair-foliage-and-particles) |
-| Paint a surface | [20 OpenPBR recipes, Tex2D painting, swatches, noise and Vol3D/Medium3D](references/materials.md) · [direct, HDR and R16 textures](references/materials.md#images-and-hdr-textures) · [23 MaterialMasks3D slots](references/materials.md#pack-the-maps) |
-| Shape a reflection | [Soft-edged lights (diffuser, silk, `aimed_silk`), `aim_highlight`, scrim, reflection sets, HDR skies and IES](references/lighting.md) |
-| Simulate cloth, breakage, fire or water | [All 31 study files](references/simulation.md#the-study-shelf) · [jets, wet films and splash crowns](references/liquid.md) |
+| Paint a surface | [20 OpenPBR recipes, shader-time Weathering/AO/triplanar, Tex2D & text-to-texture, swatches, noise and Vol3D/Medium3D](references/materials.md) · [direct, HDR and R16 textures](references/materials.md#images-and-hdr-textures) · [23 MaterialMasks3D slots](references/materials.md#pack-the-maps) |
+| Shape a reflection | [Soft-edged lights, `specular_scale`, soft `PointLight3D.radius`, `bake_physical_sky`, `Trace3D.fog`, scrims and IES](references/lighting.md) |
+| Simulate cloth, breakage, fire or water | [Rigid bodies, vehicles, crumple, ground marks, Voronoi glass, 3D debris, plumes and study files](references/simulation.md#the-study-shelf) · [jets, wet films and splash crowns](references/liquid.md) |
 | Edit, track or composite | [Blood project CLI, KLT tracking, masks, pins and clone search](references/footage.md) |
 | Score and mix | [Score, SfxTrack, MixGraph and mastering](references/sound.md) · [loudness, sections, chroma and partials](references/sound.md#read-loudness-without-changing-it) |
 | Grade or match a reference | [CinemaGrade, AgX and linear outputs](references/grade.md#which-output-is-linear) · [read EXR floats](references/grade.md#keep-a-negative) · [measure (SSIM, ΔE), relight-diff and audit](references/rendering.md#measure-two-pictures) |
@@ -55,4 +55,4 @@ In [Copper Relay](examples/copper_relay.blood) the 120 BPM clock puts beat 3 at 
 - **Sound:** silence stays silent. No hiss or room bed unless requested. Master once. Listen to the compressed result.
 - **Safety:** aim for ≤2 flashes in any sliding second, never more than 3. [Check red, local patches and the loop seam](references/qa.md#flash-safety).
 
-Check the map before writing a generator. If a capability is missing, [add it at the source](references/engine.md). The [repository rules](../../AGENTS.md) enforce **only Blood, no Python**: every engine module, tool, generator, measurement, and test is written in Blood (zero Python files, inline Python, or runtime `python3` subprocesses). Runtime shader lowering on Linux and Windows needs only `glslc`.
+Check the map before writing a generator. If a capability is missing, [add it at the source](references/engine.md). The [repository rules](../../AGENTS.md) keep the repo strictly in Blood: every engine module, tool, generator, measurement, and test is written in Blood. Runtime shader lowering on Linux and Windows needs only `glslc`.

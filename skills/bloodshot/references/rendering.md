@@ -31,7 +31,7 @@ The compacted adaptive path refines groups of pixels in waves, using nearby erro
 | Symptom | Compare | If confirmed |
 |---|---|---|
 | Random grain on a matte shadow | Same shot at 4× spp | Spend samples where the variance lives. Check emitter size and indirect depth. |
-| Isolated bright specks behind glass | Remove one light, then try a [split pane](materials.md#choose-the-response) | Check shell normals, overlaps and caustics. `firefly_limit` softens outliers (default 18, zero disables); compare highlight energy. |
+| Isolated bright specks behind glass | Remove one light, then try a [split pane](materials.md#choose-the-response) | Check shell normals, overlaps and caustics. `firefly_limit` softens outliers (default 18, zero disables); set `filter_glossy` separately (`0..10`, default `0`) to regularize noisy indirect glossy bounces. For noisy/fine-bump OIDN guides, try `BLOODSHOT_DENOISE_AUX=prefilter`. |
 | A line crawls as the camera moves | Remove the fine normal map; inspect the uncompressed sequence | Filter the relief, check UV density and choose enough samples for coverage. |
 | A stripe stays put after relighting | Compare albedo, normals and specular below | Remove baked lighting from color; inspect tangent seams or face normals. |
 | Doubled contour | Compare one instantaneous pose, one exposure and temporal history | Check [who owns the shutter](camera.md#one-exposure) and reset history at cuts. |
