@@ -1,0 +1,380 @@
+/// Input for Bloodshot Studio. A press looks up the topmost `StudioHit` of the frame on screen; a
+/// drag keeps acting on the control it started on until release. Keys mirror the buttons.
+namespace bloodshot
+
+/// The gesture in progress.
+priv struct StudioPointer {
+    act: StudioAct = .Noop
+    /// Hit rect of the control being dragged.
+    r: ui.Rect = ui.Rect.zero()
+    down_x: f32 = 0.0
+    down_y: f32 = 0.0
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    moved: f32 = 0.0
+    mods: u32 = 0u32
+    /// Value of a timed control, or height of the timeline, when the drag began.
+    start: f64 = 0.0
+}
+
+priv const STUDIO_MOD_CMD: u32 = 1u32
+priv const STUDIO_MOD_SHIFT: u32 = 2u32
+priv const STUDIO_MOD_FREE: u32 = 4u32
+
+priv fn studio_holding(p: StudioPointer) -> bool { !(p.act is .Noop) }
+
+/// Moves the playhead. The picture follows on the next render.
+priv fn studio_seek(mut s: StudioState, mut rt: StudioRuntime, frame: u64, now: u64) {
+    let f = std.num.min<u64>(frame, studio_last_frame(s))
+    if f == s.view.frame { return }
+    s.view.frame = f
+    viewer_abort_progressive(mut s.view, rt.view, now)
+    viewer_mark_dirty(mut rt.view, true)
+}
+
+/// Sends the current edits to the worker and asks the verifier for a new verdict.
+priv fn studio_edited(mut s: StudioState, mut rt: StudioRuntime, now: u64) {
+    rt.view.worker.sets = studio_sets(s)
+    if !(s.report.verdict is .Unchecked) { s.report.stale = true }
+    rt.verify_due = now + STUDIO_VERIFY_WAIT
+    if s.view.has_3d { orbit_poke_draft(mut s.view.orbit, now) }
+    viewer_mark_dirty(mut rt.view, true)
+}
+
+priv fn studio_step_mark(mut s: StudioState, mut rt: StudioRuntime, forward: bool, now: u64) {
+    let marks = studio_marks(s)
+    let to: Option<u64> = .None
+    for m in marks {
+        if forward && m.frame > s.view.frame && to.is_none() { to = .Some(m.frame) }
+        if !forward && m.frame < s.view.frame { to = .Some(m.frame) }
+    }
+    s.view.playing = false
+    studio_seek(mut s, mut rt, to ?? (if forward { studio_last_frame(s) } else { 0 }), now)
+}
+
+/// Runs one button, row or key.
+priv fn studio_apply(mut s: StudioState, mut rt: StudioRuntime, act: StudioAct, now: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    rt.view.ui_dirty = true
+    match act {
+        .TogglePlay => {
+            s.view.playing = !s.view.playing && s.view.total_frames > 1
+            s.direction = 1
+            if s.view.playing { viewer_abort_progressive(mut s.view, rt.view, now) }
+        }
+        .ToggleLoop => s.looping = !s.looping
+        .PrevBeat => studio_step_mark(mut s, mut rt, false, now)
+        .NextBeat => studio_step_mark(mut s, mut rt, true, now)
+        .MarkIn => studio_mark(mut s, false, s.view.frame)
+        .MarkOut => studio_mark(mut s, true, s.view.frame)
+        .ClearMarks => { s.mark_in = 0; s.mark_out = studio_last_frame(s) }
+        .SetSpeed { speed } => s.speed = speed
+        .Jump { frame } => { s.view.playing = false; studio_seek(mut s, mut rt, frame, now) }
+        .ToggleSide => { s.side_open = !s.side_open; rt.view.content_dirty = true }
+        .ToggleRight => { s.right_open = !s.right_open; rt.view.content_dirty = true }
+        .ToggleTime => { s.time_open = !s.time_open; rt.view.content_dirty = true }
+        .SetSide { side } => s.side = side
+        .SetTab { tab } => {
+            let was = studio_layout(s).right.w
+            s.tab = tab
+            s.right_open = true
+            if studio_layout(s).right.w != was { rt.view.content_dirty = true }
+        }
+        .SetDoc { doc } => s.doc = doc
+        .OpenFilm { index } => studio_open(mut s, mut rt, index)
+        .SelectPart { index } => studio_select_part(mut s, index)
+        .Flip { param } => {
+            s.params[param].value = if s.params[param].value == "true" { "false" } else { "true" }
+            studio_edited(mut s, mut rt, now)
+        }
+        .Choose { param, choice } => { s.params[param].value = s.params[param].choices[choice].clone(); studio_edited(mut s, mut rt, now) }
+        .ResetParam { param } => {
+            s.params[param].value = s.params[param].initial.clone()
+            studio_curve_load(mut s)
+            studio_edited(mut s, mut rt, now)
+        }
+        .ResetAll => {
+            for p in mut s.params { p.value = p.initial.clone() }
+            studio_curve_load(mut s)
+            studio_edited(mut s, mut rt, now)
+        }
+        .CurveKind { spring } => s.curve.spring = spring
+        .CurvePreset { index } => {
+            let picked = studio_presets(s.curve.spring)[index].curve
+            if s.curve.spring { s.curve.duration = picked.duration; s.curve.bounce = picked.bounce } else { s.curve.ease = picked.ease }
+            if studio_curve_store(mut s) { studio_edited(mut s, mut rt, now) }
+        }
+        .CopyCurve => studio_copy(mut s, mut rt, sc_source(s.curve), "Copied the curve", now)
+        .CopyFlags => studio_copy(mut s, mut rt, studio_flags(s), "Copied the flags", now)
+        .CopyDoc => studio_copy(mut s, mut rt, studio_doc_text(s), "Copied", now)
+        .CopyAgent => studio_copy(mut s, mut rt, studio_brief(s), "Copied a brief for your agent", now)
+        .SaveParams => studio_save(mut s, rt, "${s.film}.params.json", studio_params_json(s), now)
+        .WritePatch => {
+            let patch = studio_source_patch(s)
+            if patch.diff.len == 0 { studio_toast(mut s, "No edits to write", true, now) }
+            else { studio_save(mut s, rt, "${s.film}.patch", patch.diff, now) }
+        }
+        .ZoomFit => { s.zoom = 0.0; s.pan_x = 0.0; s.pan_y = 0.0; rt.view.content_dirty = true }
+        .ZoomFull => { s.zoom = 1.0; s.pan_x = 0.0; s.pan_y = 0.0; rt.view.content_dirty = true }
+        .ToggleCompare => { s.compare = !s.compare; s.split = 0.5 }
+        .ToggleGuides => s.guides = !s.guides
+        .ToggleAnnotate => s.view.ann.draw_mode = !s.view.ann.draw_mode
+        .ResetView => if orbit_reset(mut s.view.orbit, now) { viewer_abort_progressive(mut s.view, rt.view, now); rt.view.content_dirty = true }
+        .Verify => studio_run(mut s, mut rt, .Verify, now)
+        .Still => studio_run(mut s, mut rt, .Still, now)
+        .Render => studio_run(mut s, mut rt, .Render, now)
+        .Noop | .Consume | .Scrub | .DragTime { .. } | .ResizeTime | .Slide { .. } | .SlideHue { .. }
+            | .SlideShade { .. } | .CurveHandle { .. } | .CurveSlide { .. } | .DragSplit | .Stage => ()
+    }
+}
+
+/// Selects a 3D part from the Layers list, as a click on the picture would.
+priv fn studio_select_part(mut s: StudioState, index: u64) {
+    if index >= s.parts.len() { return }
+    let p = s.parts[index]
+    s.view.ann.selected = .Some(PickHit {
+        draw_index: p.index, mesh_id: p.mesh.to_u32(), world_pos: v3(0.0, 0.0, 0.0), distance: 0.0, albedo: p.albedo
+        roughness: p.rough, metallic: p.metal, transmission: 0.0, ior: 1.5, world_min: v3(0.0, 0.0, 0.0)
+        world_max: v3(0.0, 0.0, 0.0), screen_u: 0.5, screen_v: 0.5
+    })
+    s.tab = .Inspect
+}
+
+/// True for actions that follow the pointer until release.
+priv fn studio_drags(act: StudioAct) -> bool {
+    match act {
+        .Scrub | .DragTime { .. } | .ResizeTime | .Slide { .. } | .SlideHue { .. } | .SlideShade { .. } | .CurveHandle { .. }
+            | .CurveSlide { .. } | .DragSplit | .Stage => true
+        _ => false
+    }
+}
+
+/// Applies the pointer at `(x, y)` to the control being held.
+priv fn studio_drag(mut s: StudioState, mut rt: StudioRuntime, p: StudioPointer, x: f32, y: f32, now: u64) {
+    let lay = studio_layout(s)
+    // Slider hit rects are 8 pt wider than their track on both sides.
+    let track = ui.Rect.new(p.r.x + 8.0, p.r.y, p.r.w - 16.0, p.r.h)
+    let u = studio_u(track, x)
+    match p.act {
+        .Scrub => { s.view.playing = false; studio_seek(mut s, mut rt, studio_x_frame(s, lay, x), now) }
+        .Slide { param } => if sp_slide(mut s.params[param], u) { studio_edited(mut s, mut rt, now) }
+        .SlideHue { param } | .SlideShade { param } => {
+            let (h, c, v) = studio_hsv(studio_rgb(s.params[param].value) ?? [128u8, 128u8, 128u8])
+            let next = if p.act is .SlideHue { .. } { studio_from_hsv(u, std.num.max<f32>(c, 0.05), v) } else { studio_from_hsv(h, c, std.num.max<f32>(u, 0.02)) }
+            if next != s.params[param].value { s.params[param].value = move next; studio_edited(mut s, mut rt, now) }
+        }
+        .DragTime { param } => {
+            let per_pt = (s.view.duration_ns.to_f64() / 1.0e6) / std.num.max<f64>(1.0, lay.ruler.w.to_f64())
+            let to = std.f64.floor(p.start + (x - p.down_x).to_f64() * per_pt + 0.5)
+            let lo = s.params[param].lo; let hi = s.params[param].hi
+            if sp_store(mut s.params[param], std.num.min<f64>(hi, std.num.max<f64>(lo, to))) { studio_edited(mut s, mut rt, now) }
+        }
+        .CurveHandle { which } => {
+            let (px, py) = studio_plot_at(studio_curve_geom(lay).plot, x, y)
+            if sc_drag(mut s.curve, which, px, py) {
+                rt.view.ui_dirty = true
+                if studio_curve_store(mut s) { studio_edited(mut s, mut rt, now) }
+            }
+        }
+        .CurveSlide { bounce } => {
+            let cell = std.f32.floor(u * 100.0 + 0.5) / 100.0
+            if bounce { s.curve.bounce = cell * SC_MAX_BOUNCE } else { s.curve.duration = std.num.max<f32>(0.05, cell * SC_MAX_DURATION) }
+            rt.view.ui_dirty = true
+        }
+        .DragSplit => { s.split = ui.clamp01((x - lay.canvas.x) / std.num.max<f32>(1.0, lay.canvas.w)); rt.view.ui_dirty = true }
+        .ResizeTime => {
+            s.time_open = true
+            s.time_h = vo_clamp(p.start.to_f32() - (y - p.down_y), ST_TIME_MIN_H, ST_TIME_MAX_H)
+            rt.view.content_dirty = true
+            rt.view.ui_dirty = true
+        }
+        _ => ()
+    }
+}
+
+/// Orbits, pans or dollies the camera of a 3D film; pans a zoomed 2D one.
+priv fn studio_drag_stage(mut s: StudioState, mut rt: StudioRuntime, p: StudioPointer, dx: f32, dy: f32, mods: u32, now: u64) {
+    if s.view.ann.draw_mode { return }
+    if !s.view.has_3d {
+        if s.zoom > 0.0 { s.pan_x += dx; s.pan_y += dy; rt.view.ui_dirty = true }
+        return
+    }
+    s.view.playing = false
+    let free = (mods & STUDIO_MOD_FREE) != 0u32
+    let changed = if (mods & (16u32 | STUDIO_MOD_SHIFT)) != 0u32 { orbit_pan(mut s.view.orbit, dx, dy, studio_layout(s).canvas.h, now, free) }
+        else if (mods & STUDIO_MOD_CMD) != 0u32 { orbit_zoom_scroll(mut s.view.orbit, -dy, now) }
+        else { orbit_drag(mut s.view.orbit, dx, dy, now, free) }
+    if changed { viewer_mark_dirty(mut rt.view, true) }
+}
+
+priv fn studio_press(mut s: StudioState, mut rt: StudioRuntime, mut p: StudioPointer, x: f32, y: f32, mods: u32, now: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if s.view.ann.typing_note { ann_commit_note(mut s.view.ann) }
+    let hit = studio_hit(rt.ink.hits, x, y)
+    p = StudioPointer { act: hit.act, r: hit.r, down_x: x, down_y: y, last_x: x, last_y: y, mods }
+    rt.view.ui_dirty = true
+    if !studio_drags(hit.act) { p.act = .Noop; studio_apply(mut s, mut rt, hit.act, now); return }
+    if hit.act is .DragTime { param } { p.start = studio_num(s.params[param].value); return }
+    if hit.act is .ResizeTime { p.start = studio_layout(s).time.h.to_f64(); return }
+    // Handles keep their offset from the pointer until it moves; sliders and the ruler jump to it.
+    if !(hit.act is .CurveHandle { .. }) { studio_drag(mut s, mut rt, p, x, y, now) }
+}
+
+priv fn studio_move(mut s: StudioState, mut rt: StudioRuntime, mut p: StudioPointer, x: f32, y: f32, mods: u32, now: u64) {
+    let dx = x - p.last_x; let dy = y - p.last_y
+    p.last_x = x; p.last_y = y
+    if p.act is .Noop {
+        let was = studio_hit(rt.ink.hits, s.hover_x, s.hover_y)
+        let is = studio_hit(rt.ink.hits, x, y)
+        s.hover_x = x; s.hover_y = y
+        if was.act != is.act || was.r != is.r { rt.view.ui_dirty = true }
+        return
+    }
+    let far = std.f32.sqrt((x - p.down_x) * (x - p.down_x) + (y - p.down_y) * (y - p.down_y))
+    let started = p.moved >= 3.0
+    p.moved = std.num.max<f32>(p.moved, far)
+    s.hover_x = x; s.hover_y = y
+    if !(p.act is .Stage) { studio_drag(mut s, mut rt, p, x, y, now); return }
+    if p.moved < 3.0 { return }
+    if started { studio_drag_stage(mut s, mut rt, p, dx, dy, p.mods | mods, now) }
+    else { studio_drag_stage(mut s, mut rt, p, x - p.down_x, y - p.down_y, p.mods | mods, now) }
+}
+
+priv fn studio_release(mut s: StudioState, mut rt: StudioRuntime, mut p: StudioPointer, now: u64)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if p.act is .Stage && p.moved < 3.0 {
+        let c = studio_layout(s).canvas
+        if vu_screen_to_media_uv(c, p.down_x, p.down_y) is .Some(uv) {
+            if s.view.ann.draw_mode { studio_pin(mut s, uv.u, uv.v, "") }
+            else if s.view.has_3d {
+                viewer_pick_at(mut s.view, mut rt.view, vu_compute_layout(s.view), uv.u, uv.v)
+                if s.view.ann.selected.is_some() { s.tab = .Inspect; s.right_open = true }
+            }
+        }
+    }
+    p.act = .Noop
+    rt.view.ui_dirty = true
+    orbit_keep_alive(mut s.view.orbit, now)
+}
+
+/// Drops a pin on the current frame; with an empty note the next keys type one.
+priv fn studio_pin(mut s: StudioState, u: f32, v: f32, note: str) {
+    s.view.playing = false
+    ann_add_pin(mut s.view.ann, u, v)
+    s.pin_frames.push(s.view.frame)
+    if note.len > 0 { s.view.ann.pins[s.view.ann.pins.len() - 1].label = note.clone(); return }
+    ann_start_note(mut s.view.ann)
+    s.view.ann.note_draft = ""
+}
+
+priv fn studio_scroll(mut s: StudioState, mut rt: StudioRuntime, p: StudioPointer, dx: f32, dy: f32, mods: u32, now: u64) {
+    let lay = studio_layout(s)
+    let x = p.last_x; let y = p.last_y
+    if vu_contains(lay.side, x, y) && s.side is .Films {
+        s.film_scroll = viewer_step_scroll(s.film_scroll, s.films.len(), studio_list_fits(lay), dy, mut rt.view.ui_dirty)
+    } else if vu_contains(lay.right, x, y) && s.tab is .Params {
+        let next = vo_clamp(s.param_scroll - dy, 0.0, studio_params_reach(s, lay))
+        if next != s.param_scroll { s.param_scroll = next; rt.view.ui_dirty = true }
+    } else if vu_contains(lay.well, x, y) {
+        if (mods & STUDIO_MOD_CMD) != 0u32 { studio_zoom_by(mut s, mut rt, std.f32.exp(dy * 0.01)) }
+        else if s.zoom > 0.0 { s.pan_x += dx; s.pan_y += dy; rt.view.ui_dirty = true }
+        else if s.view.has_3d && orbit_zoom_scroll(mut s.view.orbit, dy, now) { s.view.playing = false; viewer_mark_dirty(mut rt.view, true) }
+    }
+}
+
+priv fn studio_zoom_by(mut s: StudioState, mut rt: StudioRuntime, factor: f32) {
+    let now = studio_zoom_scale(s, studio_layout(s).well) * s.scale
+    s.zoom = vo_clamp(now * factor, 0.1, 4.0)
+    viewer_mark_dirty(mut rt.view, true)
+}
+
+/// The action a key stands for. Text keys arrive as characters, chords as key codes.
+priv fn studio_key(s: StudioState, e: ui.engine.HostEvent) -> StudioAct {
+    let ch = if e.kind == ui.engine.EV_TEXT { e.b } else { e.a }
+    let low = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    if (e.mods & STUDIO_MOD_CMD) != 0u32 {
+        return if low == 101 { .Render } else if low == 99 { .CopyAgent } else if low == 115 { .SaveParams } else { .Noop }
+    }
+    if e.kind == ui.engine.EV_KEY {
+        return if e.a == ui.engine.HOST_KEY_SPACE { .TogglePlay } else { .Noop }
+    }
+    if e.kind != ui.engine.EV_TEXT { return .Noop }
+    if low == 91 { .PrevBeat } else if low == 93 { .NextBeat }
+    else if low == 105 { .MarkIn } else if low == 111 { .MarkOut } else if low == 120 { .ClearMarks }
+    else if low == 102 { .ZoomFit } else if low == 122 { .ZoomFull }
+    else if low == 49 { .ToggleSide } else if low == 50 { .ToggleTime } else if low == 51 { .ToggleRight }
+    else if low == 99 { .ToggleCompare } else if low == 103 { .ToggleGuides } else if low == 97 { .ToggleAnnotate }
+    else if low == 118 { .Verify } else if low == 115 { .Still } else if low == 48 { .ResetView }
+    else { .Noop }
+}
+
+priv fn studio_handle_key(mut s: StudioState, mut rt: StudioRuntime, e: ui.engine.HostEvent, now: u64, mut open: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if s.view.ann.typing_note {
+        if !(player_handle_note_key(e, mut s.view.ann) is .Unchanged) { rt.view.ui_dirty = true }
+        return
+    }
+    if e.kind == ui.engine.EV_KEY {
+        let step: u64 = if (e.mods & STUDIO_MOD_SHIFT) != 0u32 { 10 } else { 1 }
+        if e.a == ui.engine.HOST_KEY_LEFT || e.a == ui.engine.HOST_KEY_RIGHT {
+            s.view.playing = false
+            studio_seek(mut s, mut rt, player_step_frame(s.view.frame, step, e.a == ui.engine.HOST_KEY_RIGHT, s.view.total_frames), now)
+            rt.view.ui_dirty = true
+            return
+        }
+        if e.a == ui.engine.HOST_KEY_HOME { studio_apply(mut s, mut rt, .Jump { frame: s.mark_in }, now); return }
+        if e.a == ui.engine.HOST_KEY_END { studio_apply(mut s, mut rt, .Jump { frame: s.mark_out }, now); return }
+        if e.a == ui.engine.HOST_KEY_TAB { studio_apply(mut s, mut rt, .SetTab { tab: studio_next_tab(s.tab) }, now); return }
+        if e.a == ui.engine.HOST_KEY_ESCAPE { studio_escape(mut s); rt.view.ui_dirty = true; return }
+        if (e.mods & STUDIO_MOD_CMD) != 0u32 && e.a == 113 { open = false; return }
+    }
+    if e.kind == ui.engine.EV_TEXT && (e.mods & STUDIO_MOD_CMD) == 0u32 {
+        let low = if e.b >= 65 && e.b <= 90 { e.b + 32 } else { e.b }
+        if low == 106 || low == 107 || low == 108 {
+            s.view.playing = low != 107 && s.view.total_frames > 1
+            s.direction = if low == 106 { -1 } else { 1 }
+            if s.view.playing { viewer_abort_progressive(mut s.view, rt.view, now) }
+            rt.view.ui_dirty = true
+            return
+        }
+        if low == 114 { studio_rebuild(mut s, mut rt, now); return }
+        if low == 61 || low == 43 { studio_zoom_by(mut s, mut rt, 1.25); return }
+        if low == 45 { studio_zoom_by(mut s, mut rt, 0.8); return }
+    }
+    let act = studio_key(s, e)
+    if !(act is .Noop) { studio_apply(mut s, mut rt, act, now) }
+}
+
+priv fn studio_next_tab(t: StudioTab) -> StudioTab {
+    match t { .Params => .Curves, .Curves => .Inspect, .Inspect => .Source, .Source => .Params }
+}
+
+/// Steps out of whatever is most temporary. Never closes the window.
+priv fn studio_escape(mut s: StudioState) {
+    if s.view.ann.draw_mode { s.view.ann.draw_mode = false }
+    else if s.view.ann.selected.is_some() { s.view.ann.selected = .None }
+    else if s.compare { s.compare = false }
+    else if s.guides { s.guides = false }
+}
+
+/// Applies one `HostEvent`.
+priv fn studio_handle_event(mut s: StudioState, mut rt: StudioRuntime, mut p: StudioPointer, e: ui.engine.HostEvent, now: u64, mut open: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    let x = e.a.to_f32() / 16.0; let y = e.b.to_f32() / 16.0
+    if e.kind == ui.engine.EV_QUIT { open = false }
+    else if e.kind == ui.engine.EV_RESIZE {
+        s.win_w = std.num.max<f32>(480.0, x); s.win_h = std.num.max<f32>(320.0, y)
+        viewer_mark_dirty(mut rt.view, true)
+        if s.view.has_3d { orbit_poke_draft(mut s.view.orbit, now) }
+    }
+    else if e.kind == ui.engine.EV_FOCUS { rt.view.ui_dirty = true }
+    else if e.kind == ui.engine.EV_MODS { p.mods = (p.mods & 48u32) | e.mods }
+    else if e.kind == ui.engine.EV_DOWN { studio_press(mut s, mut rt, mut p, x, y, e.mods, now) }
+    else if e.kind == ui.engine.EV_MOVE { studio_move(mut s, mut rt, mut p, x, y, e.mods, now) }
+    else if e.kind == ui.engine.EV_UP {
+        if studio_holding(p) && (x != p.last_x || y != p.last_y) { studio_move(mut s, mut rt, mut p, x, y, e.mods, now) }
+        studio_release(mut s, mut rt, mut p, now)
+    }
+    else if e.kind == ui.engine.EV_SCROLL { studio_scroll(mut s, mut rt, p, x, y, e.mods, now) }
+    else if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT { studio_handle_key(mut s, mut rt, e, now, mut open) }
+}

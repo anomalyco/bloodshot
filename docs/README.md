@@ -6,6 +6,7 @@
 | Write your first scene | [Copper Relay and Celadon](../skills/bloodshot/references/first-film.md) |
 | Choose a film, inspect frames or resume a render | [Example films and rendering](films.md) |
 | Edit a take, assemble a timeline or use a live Blender scene | [Editing and playback](editing.md) |
+| Drag a film's controls and copy the edits back as Blood | [Bloodshot Studio](studio.md) |
 | Track a surface, apply a foreground matte or print on fabric | [Cloth tracking and compositing](cloth.md) |
 | Direct a shot, light a set or mix a score | [Filmmaking guide](../skills/bloodshot/SKILL.md) |
 | Work on the engine | [Architecture](../ARCHITECTURE.md), [style & DSL guide](style.md), [glossary](GLOSSARY.md), [contributor guide](../AGENTS.md) |
