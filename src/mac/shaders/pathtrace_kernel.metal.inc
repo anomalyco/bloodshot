@@ -131,7 +131,10 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
 #else
     World scene={tree,objects,{vertices,indices,&bank,seed}};
 #endif
-    uint first=temporal ? uint(anchor.read(p).w)-1u : extraPass ? pane_image : ~0u;
+    // Keep the first hit in per-thread storage across the path loop. On M5 an
+    // entire SIMD group can otherwise publish instance zero even when every
+    // sample hit the same nonzero instance, splitting the spatial filter.
+    volatile uint first=temporal ? uint(anchor.read(p).w)-1u : extraPass ? pane_image : ~0u;
     bool mixed=false, multiple=false, seen=false;
     uint other=~0u, outside=0, paneImages=0;
     float2 size=float2(dst.get_width(),dst.get_height());
