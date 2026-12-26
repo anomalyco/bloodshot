@@ -52,9 +52,10 @@ to compare test movies with `review`.
 ## Edit a take without rebuilding
 
 A film that declares `FilmParams` (`src/host/commands/params.blood`) owns its editable controls.
-`src/examples/` currently ships only `copper_relay`, which declares no `FilmParams`; the
-commands below use `<film>` as a placeholder for a parameterized film (for example, one
-exposing a `take` choice, a `return_hit` cue, a material roughness, and `camera.azimuth`).
+`src/examples/flagship/` ships `celadon` (which declares `FilmParams` such as `key_width` and
+`glaze`) and `copper_relay` (which declares none). The commands below use `<film>` as a
+placeholder for a parameterized film (for example, one exposing a `take` choice, a `return_hit`
+cue, a material roughness, and `camera.azimuth`).
 
 `params` lists control names, types, limits and current values. Pass edits on the command
 line with `--set` (or load a JSON object with `--params-json` / `BLOODSHOT_PARAMS`, where

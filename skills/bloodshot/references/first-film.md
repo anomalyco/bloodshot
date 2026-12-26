@@ -1,6 +1,6 @@
 # Two shots you can change
 
-Use the repository root after [setup](../../../docs/setup.md). The [launcher](../../../scripts/bloodshot) finds films by short name. Only **Copper Relay** ships in the film list. Both lessons generate all their inputs.
+Use the repository root after [setup](../../../docs/setup.md). The [launcher](../../../scripts/bloodshot) finds films by short name. Both **Copper Relay** and **Celadon** ship in the film list, and both lessons generate all their inputs.
 
 ## Lesson 1: hear the contact
 
@@ -29,10 +29,9 @@ The clip covers `[60,120)`. Contact is **clip frame 30**. Check the tick there a
 
 ## Lesson 2: turn a rim into a volume · Scene3D
 
-Use a MetalRT-capable Mac. Install [Celadon](../examples/celadon.blood) as a film once; `cp -n` preserves an existing edit. If the destination already exists, check its controls before following the lesson.
+Use a MetalRT-capable Mac. [Celadon](../../../src/examples/flagship/celadon.blood) already ships in `src/examples/flagship/` (a reference copy also lives at [examples/celadon.blood](../examples/celadon.blood)).
 
 ```sh
-cp -n skills/bloodshot/examples/celadon.blood src/examples/flagship/celadon.blood
 ./scripts/bloodshot params celadon
 ./scripts/bloodshot verify celadon
 ./scripts/bloodshot scout celadon

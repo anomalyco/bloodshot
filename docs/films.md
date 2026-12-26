@@ -7,10 +7,11 @@ scene, start with [the first film tutorial](../skills/bloodshot/references/first
 
 | Film | What it is | Length |
 |---|---|---|
+| [`celadon`](../src/examples/flagship/celadon.blood) | Silent 3D path-traced study of a turned ceramic cup (with `FilmParams`) | 2.0 s |
 | [`copper_relay`](../src/examples/flagship/copper_relay.blood) | Pin meets socket at 120 BPM; one contact drives lamp and sound | 2.5 s |
 
-For a minimal 3D path-traced lesson, see [`celadon.blood`](../skills/bloodshot/examples/celadon.blood)
-and [Lesson 2](../skills/bloodshot/references/first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d).
+For the guided 3D walkthrough of `celadon`, see
+[Lesson 2](../skills/bloodshot/references/first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d).
 
 `./scripts/bloodshot list` shows every film under `src/examples/` grouped by folder.
 Only `flagship/` is populated today; the launcher also accepts `bgrep/`, `hex/` and `studies/`.
