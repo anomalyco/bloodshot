@@ -1,0 +1,376 @@
+/// Seed generators, multi-impact merging, and stateless ballistic helpers for
+/// `voronoi_shell.blood`. Units: SI metres, seconds, radians; right-handed Y-up.
+namespace bloodshot
+
+/// Parameters for radial + concentric stress-ring seed placement.
+@derive(Copy)
+pub struct RadialRingSpec {
+    pub point: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rays: u64 = 12
+    pub rings: u64 = 5
+    pub jitter: f32 = 0.25
+    pub seed: u64 = 1
+}
+
+/// One seed-generation pass for `voronoi_shell_seeds`.
+@derive(Copy)
+pub enum ShellSeedSpec {
+    Impact { point: V3, count: u64, focus: f32, seed: u64 }
+    RadialRing { spec: RadialRingSpec }
+    Uniform { count: u64, seed: u64 }
+}
+
+/// Merging, jitter, and anisotropy options for `voronoi_shell_seeds`.
+@derive(Copy)
+pub struct ShellSeedOptions {
+    /// Minimum Euclidean spacing (m) when merging multi-impact seed lists.
+    pub min_spacing: f32 = 0.0005
+    /// Optional deterministic 3D jitter amplitude (m) applied before deduplication.
+    pub jitter: f32 = 0.0
+    /// Per-axis metric scale used for spacing checks (positive components).
+    pub anisotropy: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub seed: u64 = 1
+}
+
+/// Impulse and bounce settings for `build_ballistic_shards`.
+pub struct BallisticShardOptions {
+    pub impact_point: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub impact_dir: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub speed: f32 = 6.0
+    pub outward_speed: f32 = 2.5
+    pub falloff_radius: f32 = 0.5
+    pub spin_rad_s: f32 = 14.0
+    pub curl_speed: f32 = 0.6
+    pub gravity: f32 = 9.81
+    pub drag: f32 = 0.15
+    pub ground_y: Option<f32> = .Some(0.0)
+    pub restitution: f32 = 0.35
+    pub friction: f32 = 0.45
+    pub release_s: f32 = 0.0
+    pub seed: u64 = 1
+}
+
+/// Initial ballistic state for one `ShellShard`.
+@derive(Copy)
+pub struct BallisticShard {
+    pub origin: V3
+    pub velocity: V3
+    pub omega: V3
+    pub radius: f32
+    pub release_s: f32
+    pub cell_id: u32
+}
+
+/// Stateless, deterministic ballistic launcher for a set of `ShellShard`s.
+pub struct BallisticShards {
+    pub items: Vec<BallisticShard>
+    pub gravity: f32
+    pub drag: f32
+    pub ground_y: Option<f32>
+    pub restitution: f32
+    pub friction: f32
+}
+
+priv fn ShellTriRef.closest_point(p: V3, a: V3, b: V3, c: V3) -> V3 {
+    let ab = b.sub(a); let ac = c.sub(a); let ap = p.sub(a)
+    let d1 = ab.dot(ap); let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp); let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let den = d1 - d3
+        return if den > 1.0e-12 { a.add(ab.mul(d1 / den)) } else { a }
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp); let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let den = d2 - d6
+        return if den > 1.0e-12 { a.add(ac.mul(d2 / den)) } else { a }
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let den = (d4 - d3) + (d5 - d6)
+        return if den > 1.0e-12 { b.add(c.sub(b).mul((d4 - d3) / den)) } else { b }
+    }
+    let sum = va + vb + vc
+    if !(sum > 1.0e-18) { return a }
+    let inv = 1.0 / sum
+    a.add(ab.mul(vb * inv)).add(ac.mul(vc * inv))
+}
+
+priv fn ShellTriRef.cdf_pick(cdf: [f64], target: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = cdf.len - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cdf[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline
+priv fn ShellTriRef.sample_uniform(a: V3, b: V3, c: V3, u1: f32, u2: f32) -> V3 {
+    let r1 = std.f32.sqrt(u1)
+    a.mul(1.0 - r1).add(b.mul(r1 * (1.0 - u2))).add(c.mul(r1 * u2))
+}
+
+/// Sample `count` Voronoi seeds uniformly by surface area (tempered-glass dicing).
+priv fn uniform_seeds(mesh: Mesh3D, count: u64, seed: u64) -> Vec<V3> {
+    if count == 0 { return [] }
+    let (tris, _, _) = voronoi_collect_tris(mesh, false)
+    if tris.is_empty() { return [] }
+    let cdf = Vec.with_capacity<f64>(tris.len())
+    let total = 0.0f64
+    for tr in tris.view_of() {
+        total += tr.area.to_f64()
+        cdf.push(total)
+    }
+    if !(total > 0.0) { return [] }
+    let out = Vec.with_capacity<V3>(count)
+    for i in 0..count {
+        let u0 = voronoi_rand01(seed, i * 3).to_f64() * total
+        let u1 = voronoi_rand01(seed, i * 3 + 1)
+        let u2 = voronoi_rand01(seed, i * 3 + 2)
+        let tr = tris[ShellTriRef.cdf_pick(cdf.view_of(), u0)]
+        out.push(ShellTriRef.sample_uniform(
+            mesh.positions[tr.i0], mesh.positions[tr.i1], mesh.positions[tr.i2], u1, u2,
+        ))
+    }
+    out
+}
+
+/// Sample `count` Voronoi seeds clustered near `impact_pt` (`focus` >= 0 controls
+/// clustering sharpness), transitioning smoothly to larger outer shards.
+priv fn impact_seeds(mesh: Mesh3D, impact_pt: V3, count: u64, focus: f32, seed: u64) -> Vec<V3> {
+    if count == 0 || !voronoi_finite_v3(impact_pt) { return [] }
+    let (tris, lo, hi) = voronoi_collect_tris(mesh, false)
+    if tris.is_empty() { return [] }
+    let diag = std.num.max<f32>(hi.sub(lo).length(), 1.0e-5)
+    let f = if std.f32.is_finite(focus) { std.num.clamp<f32>(focus, 0.0, 8.0) } else { 2.0 }
+    let cdf = Vec.with_capacity<f64>(tris.len())
+    let total = 0.0f64
+    for tr in tris.view_of() {
+        let a = mesh.positions[tr.i0]; let b = mesh.positions[tr.i1]; let c = mesh.positions[tr.i2]
+        let cp = ShellTriRef.closest_point(impact_pt, a, b, c)
+        let dn = cp.sub(impact_pt).length() / diag + 0.04
+        let w = tr.area.to_f64() * std.f32.pow(1.0 / dn, f).to_f64()
+        total += if std.f64.is_finite(w) && w > 0.0 { w } else { 0.0 }
+        cdf.push(total)
+    }
+    if !(total > 0.0) { return uniform_seeds(mesh, count, seed) }
+    let out = Vec.with_capacity<V3>(count)
+    for i in 0..count {
+        let u0 = voronoi_rand01(seed, i * 4).to_f64() * total
+        let u1 = voronoi_rand01(seed, i * 4 + 1)
+        let u2 = voronoi_rand01(seed, i * 4 + 2)
+        let u3 = voronoi_rand01(seed, i * 4 + 3)
+        let tr = tris[ShellTriRef.cdf_pick(cdf.view_of(), u0)]
+        let a = mesh.positions[tr.i0]; let b = mesh.positions[tr.i1]; let c = mesh.positions[tr.i2]
+        let p = ShellTriRef.sample_uniform(a, b, c, u1, u2)
+        // Pull inside coarse triangles so even a 2-triangle quad clusters cleanly.
+        let tri_span = std.num.max<f32>(b.sub(a).length(), c.sub(a).length())
+        if f > 0.05 && tri_span > 0.08 * diag {
+            let cp = ShellTriRef.closest_point(impact_pt, a, b, c)
+            let pull = std.f32.pow(u3, 1.0 + 0.55 * f)
+            out.push(cp.add(p.sub(cp).mul(pull)))
+        } else {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Sample classic spiderweb radial + concentric stress-ring seeds projected onto `mesh`.
+priv fn radial_ring_seeds(mesh: Mesh3D, spec: RadialRingSpec) -> Vec<V3> {
+    if spec.rays == 0 || spec.rings == 0 || !voronoi_finite_v3(spec.point) { return [] }
+    let (tris, lo, hi) = voronoi_collect_tris(mesh, false)
+    if tris.is_empty() { return [] }
+    let centroids = Vec.with_capacity<V3>(tris.len())
+    let best_d = std.f32.INFINITY
+    let origin = mesh.positions[tris[0].i0]
+    let origin_n = v3(0.0, 0.0, 1.0)
+    for tr in tris.view_of() {
+        let a = mesh.positions[tr.i0]; let b = mesh.positions[tr.i1]; let c = mesh.positions[tr.i2]
+        centroids.push(a.add(b).add(c).mul(1.0 / 3.0))
+        let cp = ShellTriRef.closest_point(spec.point, a, b, c)
+        let d = cp.sub(spec.point).length()
+        if d < best_d {
+            best_d = d
+            origin = cp
+            origin_n = voronoi_safe_unit(b.sub(a).cross(c.sub(a)), v3(0.0, 1.0, 0.0))
+        }
+    }
+    let tree = KdTree3D.build(centroids.view_of())
+    let ref_axis = if std.f32.abs(origin_n.y) < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let tx = voronoi_safe_unit(ref_axis.cross(origin_n), v3(1.0, 0.0, 0.0))
+    let ty = voronoi_safe_unit(origin_n.cross(tx), v3(0.0, 0.0, 1.0))
+    let max_r = std.num.max<f32>(hi.sub(lo).length() * 0.55, 1.0e-4)
+    let jit = if std.f32.is_finite(spec.jitter) { std.num.clamp<f32>(spec.jitter, 0.0, 1.0) } else { 0.25 }
+    let out = Vec.with_capacity<V3>(1 + spec.rays * spec.rings)
+    out.push(origin)
+    let two_pi = 2.0 * std.f32.PI
+    let k_near = std.num.min<u64>(12, tris.len())
+    for ring in 0..spec.rings {
+        let frac = (ring.to_f32() + 0.55) / spec.rings.to_f32()
+        let base_r = max_r * std.f32.pow(frac, 1.45)
+        let stagger = if (ring & 1) == 1 { 0.5 } else { 0.0 }
+        for ray in 0..spec.rays {
+            let lane = (ring * spec.rays + ray) * 2
+            let ja = jit * 0.38 * voronoi_rand_signed(spec.seed, lane)
+            let jr = 1.0 + jit * 0.25 * voronoi_rand_signed(spec.seed, lane + 1)
+            let ang = (ray.to_f32() + stagger + ja) * two_pi / spec.rays.to_f32()
+            let r = std.num.max<f32>(base_r * jr, max_r * 0.005)
+            let probe = origin.add(tx.mul(r * std.f32.cos(ang))).add(ty.mul(r * std.f32.sin(ang)))
+            let hits = tree.nearest_k(probe, k_near)
+            let proj = origin
+            let pd = std.f32.INFINITY
+            for (ti, _) in hits.view_of() {
+                let tr = tris[ti.to_u64()]
+                let cp = ShellTriRef.closest_point(
+                    probe, mesh.positions[tr.i0], mesh.positions[tr.i1], mesh.positions[tr.i2],
+                )
+                let d = cp.sub(probe).length()
+                if d < pd { pd = d; proj = cp }
+            }
+            out.push(proj)
+        }
+    }
+    out
+}
+
+/// Generate and merge one or more seed passes (multi-impact) with deduplication and jitter.
+pub fn voronoi_shell_seeds(mesh: Mesh3D, specs: [ShellSeedSpec], options: ShellSeedOptions) -> Vec<V3> {
+    let raw: Vec<V3> = []
+    for sp in specs {
+        let part = match sp {
+            .Impact { point, count, focus, seed } => impact_seeds(mesh, point, count, focus, seed)
+            .RadialRing { spec } => radial_ring_seeds(mesh, spec)
+            .Uniform { count, seed } => uniform_seeds(mesh, count, seed)
+        }
+        for p in part.view_of() { raw.push(p) }
+    }
+    let aniso = voronoi_safe_aniso(options.anisotropy)
+    let min_d = if std.f32.is_finite(options.min_spacing) && options.min_spacing > 0.0 {
+        options.min_spacing
+    } else { 1.0e-6 }
+    let min_d2 = min_d * min_d
+    let jit = if std.f32.is_finite(options.jitter) && options.jitter > 0.0 { options.jitter } else { 0.0 }
+    let kept = Vec.with_capacity<V3>(raw.len())
+    for i in 0..raw.len() {
+        let p = raw[i]
+        if !voronoi_finite_v3(p) { continue }
+        let pj = if jit > 0.0 {
+            v3(
+                p.x + jit * voronoi_rand_signed(options.seed, i * 3),
+                p.y + jit * voronoi_rand_signed(options.seed, i * 3 + 1),
+                p.z + jit * voronoi_rand_signed(options.seed, i * 3 + 2),
+            )
+        } else { p }
+        let mp = voronoi_scale_v3(pj, aniso)
+        let dup = for q in kept.view_of() {
+            let d = mp.sub(voronoi_scale_v3(q, aniso))
+            if d.dot(d) < min_d2 { break true }
+        } else { false }
+        if !dup { kept.push(pj) }
+    }
+    kept
+}
+
+/// Build deterministic ballistic launch states (impact + outward + curl + spin + ground bounce).
+pub fn build_ballistic_shards(shards: [ShellShard], options: BallisticShardOptions) -> BallisticShards {
+    let dir = voronoi_safe_unit(options.impact_dir, v3(0.0, 0.0, 1.0))
+    let falloff = if std.f32.is_finite(options.falloff_radius) && options.falloff_radius > 1.0e-4 {
+        options.falloff_radius
+    } else { 0.5 }
+    let items = Vec.with_capacity<BallisticShard>(shards.len)
+    for i in 0..shards.len {
+        let sh = shards[i]
+        let key = options.seed ^ std.rand.splitmix_word(sh.cell_id.to_u64(), i)
+        let rel = sh.centroid.sub(options.impact_point)
+        let atten = 1.0 / (1.0 + rel.length() / falloff)
+        let radial = voronoi_safe_unit(rel, sh.normal)
+        let curl = voronoi_safe_unit(dir.cross(radial), v3(0.0, 1.0, 0.0))
+        let jitter_v = v3(
+            voronoi_rand_signed(key, 0),
+            voronoi_rand_signed(key, 1),
+            voronoi_rand_signed(key, 2),
+        ).mul(0.28 * options.speed * atten)
+        let vel = dir.mul(options.speed * atten * (0.75 + 0.5 * voronoi_rand01(key, 3)))
+            .add(radial.mul(0.45 * options.speed * atten))
+            .add(sh.normal.mul(options.outward_speed * (0.6 + 0.8 * voronoi_rand01(key, 4)) * atten))
+            .add(curl.mul(options.curl_speed * atten * voronoi_rand_signed(key, 5)))
+            .add(jitter_v)
+        let axis = voronoi_safe_unit(
+            v3(voronoi_rand_signed(key, 6), voronoi_rand_signed(key, 7), voronoi_rand_signed(key, 8)),
+            v3(0.0, 1.0, 0.0),
+        )
+        let spin = options.spin_rad_s * (0.35 + 0.65 * voronoi_rand01(key, 9)) * (0.4 + 0.6 * atten)
+        items.push(BallisticShard {
+            origin: sh.centroid, velocity: vel, omega: axis.mul(spin),
+            radius: std.num.max<f32>(sh.bounds_radius * 0.35, 0.001),
+            release_s: options.release_s, cell_id: sh.cell_id,
+        })
+    }
+    BallisticShards {
+        items,
+        gravity: if std.f32.is_finite(options.gravity) { options.gravity } else { 9.81 },
+        drag: if std.f32.is_finite(options.drag) && options.drag >= 0.0 { options.drag } else { 0.0 },
+        ground_y: options.ground_y,
+        restitution: std.num.clamp<f32>(options.restitution, 0.0, 0.95),
+        friction: std.num.clamp<f32>(options.friction, 0.0, 1.0),
+    }
+}
+
+/// Evaluate shard `index`'s world-space `Transform3D` at time `t_s` (pure function of `t_s`).
+/// Returns the exact rest pose `Transform3D.at(origin)` for `t_s <= release_s`.
+pub fn BallisticShards.pose_at(bs: BallisticShards, index: u64, t_s: f32) -> Transform3D {
+    if index >= bs.items.len() { return Transform3D {} }
+    let it = bs.items[index]
+    if !std.f32.is_finite(t_s) || t_s <= it.release_s { return Transform3D.at(it.origin) }
+    let rem = std.num.min<f32>(t_s - it.release_s, 12.0)
+    let pos = it.origin
+    let vel = it.velocity
+    let omega = it.omega
+    let qv = v3(0.0, 0.0, 0.0)
+    let qw = 1.0f32
+    let step = 1.0f32 / 120.0f32
+    while rem > 1.0e-6 {
+        let dt = if rem < step { rem } else { step }
+        vel.y -= bs.gravity * dt
+        if bs.drag > 0.0 { vel = vel.mul(1.0 / (1.0 + bs.drag * dt)) }
+        pos = pos.add(vel.mul(dt))
+        let wlen = omega.length()
+        if wlen > 1.0e-5 {
+            let half = 0.5 * wlen * dt
+            let dv = omega.mul(std.f32.sin(half) / wlen)
+            let dw = std.f32.cos(half)
+            let nv = qv.mul(dw).add(dv.mul(qw)).add(dv.cross(qv))
+            let nw = qw * dw - dv.dot(qv)
+            let inv = 1.0 / std.f32.sqrt(nv.dot(nv) + nw * nw)
+            qv = nv.mul(inv); qw = nw * inv
+        }
+        if bs.ground_y is .Some(gy) {
+            let floor_y = gy + it.radius
+            if pos.y < floor_y {
+                pos.y = floor_y
+                if vel.y < 0.0 {
+                    vel.y = -vel.y * bs.restitution
+                    if vel.y < 0.15 { vel.y = 0.0 }
+                    let slide = 1.0 - bs.friction
+                    vel.x *= slide; vel.z *= slide
+                    omega = omega.mul(0.55)
+                }
+                if vel.y == 0.0 && vel.x * vel.x + vel.z * vel.z < 0.0025 {
+                    break
+                }
+            }
+        }
+        rem -= dt
+    }
+    let rot = Transform3D.quaternion(qv, qw)
+    Transform3D { origin: pos, ..rot }
+}
