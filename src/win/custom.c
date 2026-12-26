@@ -6,14 +6,25 @@
 #include <wchar.h>
 #include <windows.h>
 
-extern bool bs_win_wgpu(WGPUDevice *device, WGPUQueue *queue);
+extern bool bs_win_wgpu_borrow(WGPUInstance *instance, WGPUDevice *device,
+                               WGPUQueue *queue, bool *software, char *adapter,
+                               size_t adapter_cap, char *error,
+                               size_t error_cap);
 
 Compute *bs_compute(void) {
   static _Thread_local Compute g;
-  g.error[0] = 0;
-  if (!g.device && (!bs_win_wgpu(&g.device, &g.queue) || !g.device || !g.queue)) {
-    g.device = NULL;
-    snprintf(g.error, sizeof g.error, "custom shader: cannot borrow the Windows canvas device");
+  if (g.device && g.queue) {
+    g.error[0] = 0;
+    return &g;
+  }
+  g = (Compute){.software = true};
+  char reason[1024] = {0};
+  if (!bs_win_wgpu_borrow(&g.instance, &g.device, &g.queue, &g.software,
+                          g.adapter, sizeof g.adapter, reason, sizeof reason) ||
+      !g.device || !g.queue) {
+    g = (Compute){.software = true};
+    snprintf(g.error, sizeof g.error, "%s",
+             reason[0] ? reason : "cannot borrow the Windows canvas device");
   }
   return &g;
 }
@@ -23,7 +34,7 @@ Compute *bs_compute(void) {
 static bool temp_path(WCHAR *path) {
   WCHAR dir[MAX_PATH];
   DWORD n = GetTempPathW(MAX_PATH, dir);
-  return n && n < MAX_PATH && GetTempFileNameW(dir, L"bms", 0, path);
+  return n && n <= MAX_PATH - 14 && GetTempFileNameW(dir, L"bms", 0, path);
 }
 FILE *bs_win_scratch(void) {
   WCHAR path[MAX_PATH];
@@ -46,15 +57,31 @@ FILE *bs_win_scratch(void) {
   return file;
 }
 
+static HANDLE stream_handle(FILE *file) {
+  if (!file) return INVALID_HANDLE_VALUE;
+  int fd = _fileno(file);
+  if (fd < 0) return INVALID_HANDLE_VALUE;
+  intptr_t raw = _get_osfhandle(fd);
+  return raw == -1 ? INVALID_HANDLE_VALUE : (HANDLE)raw;
+}
+
 bool bs_win_glslc(const char *name, FILE *in, FILE *out, FILE *err) {
+  HANDLE h_in = stream_handle(in);
+  HANDLE h_out = stream_handle(out);
+  HANDLE h_err = stream_handle(err);
+  if (h_in == INVALID_HANDLE_VALUE || h_out == INVALID_HANDLE_VALUE ||
+      h_err == INVALID_HANDLE_VALUE)
+    return stamp_error("stamp: invalid compiler stream handle");
+  if (fflush(in) != 0)
+    return stamp_error("stamp: compiler input");
   STARTUPINFOW si = {0};
   si.cb = sizeof si;
   si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = (HANDLE)_get_osfhandle(_fileno(in));
-  si.hStdOutput = (HANDLE)_get_osfhandle(_fileno(out));
-  si.hStdError = (HANDLE)_get_osfhandle(_fileno(err));
+  si.hStdInput = h_in;
+  si.hStdOutput = h_out;
+  si.hStdError = h_err;
   WCHAR cmd[] = L"glslc -x hlsl -fshader-stage=compute -fentry-point=main -O -o - -";
-  PROCESS_INFORMATION pi;
+  PROCESS_INFORMATION pi = {0};
   if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
     return stamp_error("stamp: cannot start glslc for the Windows shader compiler");
   DWORD status = 1;
@@ -76,8 +103,18 @@ bool bs_win_glslc(const char *name, FILE *in, FILE *out, FILE *err) {
   char detail[1601];
   size_t read = fread(detail, 1, sizeof detail - 1, err);
   detail[read] = 0;
-  if (!read) return stamp_error("stamp: Windows shader compiler needs glslc");
   char msg[2048];
-  snprintf(msg, sizeof msg, "shader compile error: %s: %s", name, detail);
+  if (!read) {
+    if (finished)
+      snprintf(msg, sizeof msg, "stamp: glslc exited with status %lu",
+               (unsigned long)status);
+    else
+      snprintf(msg, sizeof msg, "stamp: glslc failed to report an exit status");
+    return stamp_error(msg);
+  }
+  if (name && *name)
+    snprintf(msg, sizeof msg, "shader compile error: %s: %s", name, detail);
+  else
+    snprintf(msg, sizeof msg, "shader compile error: %s", detail);
   return stamp_error(msg);
 }
