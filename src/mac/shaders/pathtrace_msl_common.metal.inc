@@ -209,3 +209,16 @@ static inline int medium_after_remove(thread const MediumStack &st, int obj) {
 static inline float obj_ior(device const Object &o, bool disp, float lambda) {
     return disp && o.optic.z>0 && lambda>0 ? cauchy(o.medium.w,o.optic.z,lambda) : o.medium.w;
 }
+static inline float medium_eta(device const Object *objects, thread const MediumStack &media,
+                               int inside, int hitId, float ior, bool entering, bool disp, float lambda) {
+    if (entering) {
+        if (inside<0) return 1.f/ior;
+        float n_from=obj_ior(objects[inside],disp,lambda);
+        return n_from==ior ? 1.f : n_from/ior;
+    }
+    int outer=medium_after_remove(media,hitId);
+    if (outer<0) return ior;
+    if (inside>=0 && inside==outer && inside!=hitId) return 1.f;
+    float n_to=obj_ior(objects[outer],disp,lambda);
+    return ior==n_to ? 1.f : ior/n_to;
+}

@@ -132,22 +132,7 @@
                 ? (has_dispersion && o.optic.z>0 && lambda>0 ? cauchy(effIor,o.optic.z,lambda) : effIor)
                 : obj_ior(o,has_dispersion,lambda);
             int hitId=int(hit.instance_id);
-            float eta;
-            if (surf.entering) {
-                if (inside<0) eta=1/ior;
-                else {
-                    float n_from=obj_ior(objects[inside],has_dispersion,lambda);
-                    eta=n_from==ior ? 1.f : n_from/ior;
-                }
-            } else {
-                int outer=medium_after_remove(media,hitId);
-                if (outer<0) eta=ior;
-                else if (inside>=0 && inside==outer && inside!=hitId) eta=1.f;
-                else {
-                    float n_to=obj_ior(objects[outer],has_dispersion,lambda);
-                    eta=ior==n_to ? 1.f : ior/n_to;
-                }
-            }
+            float eta=medium_eta(objects,media,inside,hitId,ior,surf.entering,has_dispersion,lambda);
             // The eta factors in radiance cancel across the closed solid.
             float ci=saturate(dot(v,n));
             float trRough=o.finish.w==0 ? o.lamp.y : 0.f;
@@ -202,7 +187,7 @@
                 // the remaining path for transmission. Otherwise sample both
                 // branches in proportion to power, with a floor for thin glints.
                 float p=depth<4 && !split_glass(cam) ? max(fr,.15f) : fr;
-                if (eta==1.f && fr<=1e-6f) p=0.f;
+                if (abs(eta-1.f)<1e-4f && fr<=1e-6f) p=0.f;
 #if BS_SURFACE_ONLY
                 bool tryGlassNee=inside<0 && depth<4 && depth+1<uint(cam.quality.y);
 #else
@@ -330,6 +315,9 @@
                 if (surf.entering) medium_push(media,hitId);
                 else medium_remove(media,hitId);
                 inside=medium_top(media);
+                // Index-matched and overlapped nested-dielectric transitions do not bend
+                // the ray; grant a bounded free crossing like thin-wall glass and Vol3D.
+                if (abs(eta-1.f)<1e-4f && thinCrossings<16u) { ++thinCrossings; ++limit; }
             } else {
                 mask=reflection_mask;
                 reflectedPane|=eyeChain;

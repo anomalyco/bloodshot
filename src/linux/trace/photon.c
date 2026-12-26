@@ -71,7 +71,7 @@ static void photon(Focus *f,unsigned id) {
   float u=uniform(key+19);
   float lambda=band==0 ? .600f+.070f*u : band==1 ? .510f+.090f*u : .425f+.085f*u;
   for (unsigned depth=0;depth<12 && peak(flux)>0;depth++) {
-    Hit h=pt_hit(w,ray,time,Indirect,0,FLT_MAX);
+    Hit h=pt_hit(w,ray,time,Shadow,0,FLT_MAX);
     if (!found(h)) return;
     const Material *m=&w->objects[h.id].m;
     if (m->finish.w>0) return;

@@ -189,6 +189,23 @@ inline bool has_transparent_shadows(device const Object &o) {
     return o.finish.w==0 && (uint(o.origin.w)&transparent_shadows_bit)!=0u;
 }
 
+inline float3 shadow_segment_tau(device const Object &o,device const MapBank &bank,World scene,
+                                 float3 p,float3 d,float t0,float t1,float time,uint step) {
+    float seg=max(0.f,t1-t0);
+    if (seg<=0.f) return float3(1.f);
+#if !BS_SURFACE_ONLY
+    device const HeteroMedium *hm=(has_hetero_medium && o.finish.w==0) ? medium_lookup(bank,o.label.x) : nullptr;
+    if (hm) {
+        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
+            (step*0x27d4eb2fu)^scene.coverage.key);
+        return hetero_transmittance(bank,*hm,o,time,p+t0*d,d,seg,skey);
+    }
+#else
+    (void)bank; (void)scene; (void)p; (void)d; (void)time; (void)step;
+#endif
+    return any(o.medium.rgb>0.f) ? exp(-o.medium.rgb*seg) : float3(1.f);
+}
+
 float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                   float time,float start=0,uint ignore=0,bool clear_shadow=false) {
     if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
@@ -197,8 +214,9 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
     test.assume_geometry_type(geometry_type::triangle);
     float3 tau=1;
     float end=before_light(dist);
-    uint solidInst=~0u, transHits=0u;
-    float solidEntry=0.f;
+    MediumStack media={{-1,-1,-1,-1},0};
+    float segStart=start;
+    uint transHits=0u;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         auto h=visible_hit(test,ray(p,d,start,end),scene,2u,time);
         uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
@@ -246,56 +264,53 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
 #if !BS_SURFACE_ONLY
         } else if (has_hetero_medium && o.finish.w==0 && o.medium.w==1.f && medium_lookup(bank,o.label.x)!=nullptr) {
             // Index-matched open-air Vol3D: zero Fresnel loss, attenuate strictly by voxel transmittance.
-            if (front) {
-                solidInst=inst;
-                solidEntry=hdist;
-            } else {
-                device const HeteroMedium *hm=medium_lookup(bank,o.label.x);
-                float seg=(solidInst==inst) ? max(0.f,hdist-solidEntry) : max(0.f,hdist-start);
-                if (solidInst==inst) solidInst=~0u;
-                uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
-                    (i*0x27d4eb2fu)^scene.coverage.key);
-                tau*=hetero_transmittance(bank,*hm,o,time,p+(hdist-seg)*d,d,seg,skey);
-            }
+            int cur=medium_top(media);
+            if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
+            else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
+            if (front) medium_push(media,int(inst));
+            else medium_remove(media,int(inst));
+            segStart=hdist;
 #endif
         } else if (has_transparent_shadows(o) && o.medium.w>1.f && o.lamp.w>0.f) {
-            if (++transHits>8u) return 0;
             if (o.media.w>0.f) {
+                if (++transHits>8u) return 0;
                 DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
                 float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
                 float3 T=exp(-o.medium.rgb*o.media.w);
                 float3 omR=1.f-R;
                 tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
             } else {
-                float f0=sq((o.medium.w-1.f)/(o.medium.w+1.f));
-                float ci=1.f;
-                if (isSphere) ci=abs(dot(d,sphereN));
-                else if (scene.coverage.vertices && scene.coverage.indices) {
-                    Facet sf=surface_facet(o,scene.coverage.vertices+o.span.x,
-                                           scene.coverage.indices+o.span.z+3*h.primitive_id,
-                                           h.triangle_barycentric_coord,time);
-                    ci=abs(dot(d,sf.geometric));
+                int cur=medium_top(media), hitId=int(inst);
+                float eta=medium_eta(objects,media,cur,hitId,o.medium.w,front,false,0.f);
+                if (abs(eta-1.f)>=1e-4f) {
+                    if (++transHits>8u) return 0;
+                    float f0=sq((eta-1.f)/(eta+1.f));
+                    float ci=1.f;
+                    if (isSphere) ci=abs(dot(d,sphereN));
+                    else if (scene.coverage.vertices && scene.coverage.indices) {
+                        Facet sf=surface_facet(o,scene.coverage.vertices+o.span.x,
+                                               scene.coverage.indices+o.span.z+3*h.primitive_id,
+                                               h.triangle_barycentric_coord,time);
+                        ci=abs(dot(d,sf.geometric));
+                    }
+                    float F=min(f0+(1.f-f0)*pow5(1.f-saturate(ci)),0.92f);
+                    tau*=1.f-F;
                 }
-                float F=min(f0+(1.f-f0)*pow5(1.f-saturate(ci)),0.92f);
-                tau*=1.f-F;
+                if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
+                else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
                 if (front) {
-                    solidInst=inst;
-                    solidEntry=hdist;
+                    medium_push(media,hitId);
                 } else {
-                    float seg=(solidInst==inst) ? max(0.f,hdist-solidEntry) : max(0.f,hdist-start);
-                    if (solidInst==inst) solidInst=~0u;
+                    medium_remove(media,hitId);
                     tau*=o.lamp.w;
 #if !BS_SURFACE_ONLY
-                    device const HeteroMedium *hm=has_hetero_medium ? medium_lookup(bank,o.label.x) : nullptr;
-                    if (hm) {
-                        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
-                            (i*0x27d4eb2fu)^scene.coverage.key);
-                        tau*=hetero_transmittance(bank,*hm,o,time,p+(hdist-seg)*d,d,seg,skey);
-                    } else
+                    bool hasHm=has_hetero_medium && medium_lookup(bank,o.label.x)!=nullptr;
+#else
+                    bool hasHm=false;
 #endif
-                    if (any(o.medium.rgb>0.f)) tau*=exp(-o.medium.rgb*seg);
-                    else tau*=o.base.rgb;
+                    if (!hasHm && !any(o.medium.rgb>0.f)) tau*=o.base.rgb;
                 }
+                segStart=hdist;
             }
         } else if (clear_shadow && o.medium.w>1 && o.optic.z==0) {
             if (o.finish.w==0 && o.media.w>0) {
