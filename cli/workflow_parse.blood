@@ -1,0 +1,456 @@
+/// Pure parsing, name sanitization, and argument routing for the `bloodshot`
+/// film project workflow commands (`new`, `init`, `build`, `still`, `render`, `verify`, `dev`).
+namespace bloodshot.cli
+
+@derive(std.Eq)
+priv struct ProjectManifest {
+    priv name: str
+    priv entry: str
+}
+
+@derive(std.Eq)
+priv struct NewOptions {
+    priv dir: str
+    priv example: ExampleKind
+    priv source: RepoSource
+}
+
+@derive(std.Eq)
+priv struct InitOptions {
+    priv file: Option<str>
+    priv name: Option<str>
+    priv source: RepoSource
+}
+
+@derive(std.Eq)
+priv struct BuildOptions {
+    priv entry: Option<str>
+    priv out: Option<str>
+}
+
+@derive(std.Eq)
+priv struct FilmCommand {
+    priv entry: Option<str>
+    priv args: Vec<str>
+}
+
+@derive(std.Eq)
+priv enum ParsedCommand<T> {
+    Help
+    Run { value: T }
+    Invalid { message: str }
+}
+
+@derive(std.Eq)
+priv struct SourceFlags {
+    priv repo: Option<str>
+    priv git_ref: Option<GitRef>
+}
+
+priv fn SourceFlags.into_source(f: SourceFlags, version: str) -> RepoSource {
+    let url = match f.repo {
+        .Some(u) => u.clone()
+        .None => DEFAULT_BLOODSHOT_REPO
+    }
+    let git_ref = match f.git_ref {
+        .Some(r) => match r {
+            .Tag { value } => GitRef.Tag { value: value.clone() }
+            .Branch { value } => GitRef.Branch { value: value.clone() }
+            .Rev { value } => GitRef.Rev { value: value.clone() }
+        }
+        .None => default_git_ref(version)
+    }
+    RepoSource { url, git_ref }
+}
+
+priv fn is_reserved_name(name: str) -> bool {
+    for kw in [
+        "bloodshot", "std", "ui", "audio", "cli",
+        "as", "assert", "break", "buf", "catch", "const", "continue", "defer",
+        "else", "enum", "errdefer", "fail", "fails", "false", "fn", "for",
+        "if", "impl", "in", "is", "layer", "let", "linear", "loop", "match",
+        "move", "mut", "namespace", "needs", "priv", "provide", "pub", "return",
+        "self", "service", "struct", "test", "trait", "true", "try", "type",
+        "view", "where", "while",
+    ] {
+        if name == kw { return true }
+    }
+    false
+}
+
+/// Sanitize a single package/namespace identifier (e.g. `my-cup` -> `my_cup`).
+priv fn sanitize_ident(raw: str) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("package name cannot be empty")
+    }
+    if raw.len() > 128 {
+        return .Err("package name '$raw' exceeds 128 bytes")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let has_alnum = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            has_alnum = true
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+            has_alnum = true
+        } else if b == 95u8 || b == 45u8 {
+            out.push_byte(95u8)
+        } else {
+            return .Err("invalid package name '$raw' (use ASCII letters, digits, '-' or '_')")
+        }
+    }
+    if !has_alnum {
+        return .Err("invalid package name '$raw' (must contain at least one letter or digit)")
+    }
+    let first = out.view_of()[0]
+    if first >= 48u8 && first <= 57u8 {
+        return .Err("invalid package name '$raw' (must start with a letter or '_')")
+    }
+    let name = out.to_str() ?? ""
+    if is_reserved_name(name) {
+        return .Err("package name '$name' is reserved; choose another name")
+    }
+    .Ok(name)
+}
+
+/// Sanitize the basename of a project directory path into a valid Blood package/namespace name.
+priv fn sanitize_dir_name(dir: str) -> Result<str, str> {
+    let leaf = try { std.path.file_name(dir)? } catch {
+        std.NotFound { .. } => return .Err("invalid project directory '$dir' (expected a folder name)")
+    }
+    sanitize_ident(leaf)
+}
+
+priv fn is_valid_namespace(ns: str) -> bool {
+    if ns.is_empty() { return false }
+    let parts = ns.split(".")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return false }
+        let first = part.byte(0)
+        let ok_first = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8) || first == 95u8
+        if !ok_first { return false }
+        for j in 1..part.len() {
+            let b = part.byte(j)
+            let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+                || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Read a quoted string literal starting at `quote_idx` (`"`), returning `(value, next_idx)`.
+priv fn scan_quoted_string(text: str, quote_idx: u64) -> Option<(str, u64)> {
+    let out = std.bytes.Bytes.new()
+    let i = quote_idx + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92u8 && i + 1 < text.len() {
+            let next = text.byte(i + 1)
+            if next == 34u8 || next == 92u8 {
+                out.push_byte(next)
+            } else {
+                out.push_byte(b)
+                out.push_byte(next)
+            }
+            i += 2
+        } else if b == 34u8 {
+            let decoded: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+            let .Some(val) = decoded else {
+                return .None
+            }
+            return .Some((val, i + 1))
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Parse top-level `name` and optional `entry` from a `package.blood` manifest.
+/// Tracks brace depth so nested `Dep { name: ... }` fields are ignored.
+priv fn parse_manifest_text(text: str) -> Result<ProjectManifest, str> {
+    let name: Option<str> = .None
+    let entry: Option<str> = .None
+    let depth: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1 < n && text.byte(i + 1) == 47u8 {
+            while i < n && text.byte(i) != 10u8 { i += 1 }
+            continue
+        }
+        if b == 34u8 {
+            let .Some((_, next)) = scan_quoted_string(text, i) else {
+                return .Err("unterminated string literal in package.blood")
+            }
+            i = next
+            continue
+        }
+        if b == 123u8 { depth += 1; i += 1; continue }
+        if b == 125u8 {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 1 && is_ident_byte(b) {
+            let start = i
+            while i < n && is_ident_byte(text.byte(i)) { i += 1 }
+            let key = text[start..i].clone()
+            while i < n && is_ws_byte(text.byte(i)) { i += 1 }
+            if i < n && text.byte(i) == 58u8 {
+                i += 1
+                while i < n && is_ws_byte(text.byte(i)) { i += 1 }
+                if i < n && text.byte(i) == 34u8 && (key == "name" || key == "entry") {
+                    let .Some((val, next)) = scan_quoted_string(text, i) else {
+                        return .Err("unterminated '$key' string in package.blood")
+                    }
+                    if key == "name" { name = .Some(val) } else { entry = .Some(val) }
+                    i = next
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    let .Some(pkg_name) = name else {
+        return .Err("package.blood is missing a top-level `name` field")
+    }
+    if pkg_name.is_empty() {
+        return .Err("package.blood has an empty `name` field")
+    }
+    let resolved_entry = match entry {
+        .Some(e) => {
+            if e.is_empty() { return .Err("package.blood has an empty `entry` field") }
+            e
+        }
+        .None => "${pkg_name}.main"
+    }
+    .Ok(ProjectManifest { name: pkg_name, entry: resolved_entry })
+}
+
+/// Extract the declared `namespace <ident>` from a `.blood` source file, if present.
+priv fn parse_file_namespace(text: str) -> Option<str> {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        if !line.starts_with("namespace ") { return .None }
+        let rest = line[10..line.len()].trim()
+        let comment_pos: Option<u64> = try { .Some(rest.find("//")?) } catch { std.NotFound { .. } => .None }
+        let no_comment = match comment_pos {
+            .Some(pos) => rest[0..pos].trim()
+            .None => rest
+        }
+        let cleaned = if no_comment.ends_with(";") {
+            no_comment[0..no_comment.len() - 1].trim()
+        } else {
+            no_comment
+        }
+        if is_valid_namespace(cleaned) { return .Some(cleaned) }
+        return .None
+    }
+    .None
+}
+
+priv fn has_quote_or_newline(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 0u8 { return true }
+    }
+    false
+}
+
+/// Consume `--repo`, `--tag`, `--branch`, or `--rev` at `args[i]`.
+/// Returns `.Ok(.Some(next_i))` when handled, `.Ok(.None)` when not a source flag.
+priv fn take_source_flag(args: Vec<str>, i: u64, mut flags: SourceFlags) -> Result<Option<u64>, str> {
+    let a = args[i]
+    if a != "--repo" && a != "--tag" && a != "--branch" && a != "--rev" {
+        return .Ok(.None)
+    }
+    if i + 1 >= args.len() {
+        return .Err("option '$a' requires a value")
+    }
+    let val = args[i + 1].clone()
+    if val.is_empty() || has_quote_or_newline(val) {
+        return .Err("invalid value for '$a'")
+    }
+    if a == "--repo" {
+        flags.repo = .Some(val)
+        return .Ok(.Some(i + 2))
+    }
+    if flags.git_ref.is_some() {
+        return .Err("pass only one of --tag, --branch, or --rev")
+    }
+    flags.git_ref = .Some(if a == "--tag" {
+        GitRef.Tag { value: val }
+    } else if a == "--branch" {
+        GitRef.Branch { value: val }
+    } else {
+        GitRef.Rev { value: val }
+    })
+    .Ok(.Some(i + 2))
+}
+
+priv fn parse_new_args(args: Vec<str>, version: str) -> ParsedCommand<NewOptions> {
+    let dir: Option<str> = .None
+    let example: ExampleKind = .Celadon
+    let src = SourceFlags { repo: .None, git_ref: .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { return .Help }
+        if a == "--example" {
+            if i + 1 >= args.len() { return .Invalid { message: "option '--example' requires a value" } }
+            let raw = args[i + 1]
+            let .Some(kind) = parse_example_kind(raw) else {
+                return .Invalid { message: "unknown example '$raw' (expected celadon, copper_relay, or blank)" }
+            }
+            example = kind
+            i += 2
+            continue
+        }
+        match take_source_flag(args, i, mut src) {
+            .Ok(.Some(next)) => { i = next; continue }
+            .Err(msg) => return .Invalid { message: msg.clone() }
+            .Ok(.None) => ()
+        }
+        if a.starts_with("-") {
+            return .Invalid { message: "unknown option '$a'" }
+        }
+        if dir.is_some() {
+            return .Invalid { message: "unexpected argument '$a'" }
+        }
+        dir = .Some(a.clone())
+        i += 1
+    }
+    let .Some(target_dir) = dir else {
+        return .Invalid { message: "missing <dir> argument" }
+    }
+    .Run { value: NewOptions { dir: target_dir, example, source: src.into_source(version) } }
+}
+
+priv fn parse_init_args(args: Vec<str>, version: str) -> ParsedCommand<InitOptions> {
+    let file: Option<str> = .None
+    let name: Option<str> = .None
+    let src = SourceFlags { repo: .None, git_ref: .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { return .Help }
+        if a == "--name" {
+            if i + 1 >= args.len() { return .Invalid { message: "option '--name' requires a value" } }
+            name = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        match take_source_flag(args, i, mut src) {
+            .Ok(.Some(next)) => { i = next; continue }
+            .Err(msg) => return .Invalid { message: msg.clone() }
+            .Ok(.None) => ()
+        }
+        if a.starts_with("-") {
+            return .Invalid { message: "unknown option '$a'" }
+        }
+        if file.is_some() {
+            return .Invalid { message: "unexpected argument '$a'" }
+        }
+        file = .Some(a.clone())
+        i += 1
+    }
+    .Run { value: InitOptions { file, name, source: src.into_source(version) } }
+}
+
+priv fn parse_build_args(args: Vec<str>) -> ParsedCommand<BuildOptions> {
+    let entry: Option<str> = .None
+    let out: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { return .Help }
+        if a == "-o" || a == "--out" {
+            if i + 1 >= args.len() { return .Invalid { message: "option '$a' requires a path" } }
+            out = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("-") {
+            return .Invalid { message: "unknown option '$a'" }
+        }
+        if entry.is_some() {
+            return .Invalid { message: "unexpected argument '$a'" }
+        }
+        entry = .Some(a.clone())
+        i += 1
+    }
+    .Run { value: BuildOptions { entry, out } }
+}
+
+priv fn parse_film_command(args: Vec<str>) -> ParsedCommand<FilmCommand> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return .Help
+    }
+    let entry: Option<str> = .None
+    let start: u64 = 0
+    if args.len() > 0 && !args[0].starts_with("-") {
+        entry = .Some(args[0].clone())
+        start = 1
+    }
+    if start < args.len() && args[start] == "--" {
+        start += 1
+    }
+    .Run { value: FilmCommand { entry, args: slice_args_from(args, start) } }
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let prefix = "$flag="
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == flag || a.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn still_film_args(pkg_name: str, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(extra.len() + 2)
+    if !has_flag(extra, "--still") && !has_flag(extra, "--stills") {
+        out.push("--still")
+        out.push("target/${pkg_name}.png")
+    }
+    for i in 0..extra.len() { out.push(extra[i].clone()) }
+    out
+}
+
+priv fn render_film_args(pkg_name: str, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(extra.len() + 2)
+    if !has_flag(extra, "-o") && !has_flag(extra, "--render") {
+        out.push("-o")
+        out.push("${pkg_name}.mp4")
+    }
+    for i in 0..extra.len() { out.push(extra[i].clone()) }
+    out
+}
+
+priv fn verify_film_args(extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(extra.len() + 1)
+    if !has_flag(extra, "--lint") {
+        out.push("--lint")
+    }
+    for i in 0..extra.len() { out.push(extra[i].clone()) }
+    out
+}
