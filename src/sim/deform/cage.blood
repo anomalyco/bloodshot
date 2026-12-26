@@ -1,0 +1,446 @@
+/// Plastic-yield 3D sheet-metal crumple cage (`CrumpleCage`).
+///
+/// A structured `nx x ny x nz` lattice fitted to an object's local AABB with
+/// per-node stiffness, yield impulse, mass, and buckling ratio. Driven by real
+/// `ContactEvent` impulses (or explicit `ImpactSpec`s), it models elastic-plastic
+/// yield, strain hardening, perpendicular accordion buckling, and strict
+/// per-axis non-inversion so any number of nested meshes (outer shell, interior
+/// headliner, pillars, trim, glass frame) deform through one shared snapshot
+/// with zero poke-through.
+namespace bloodshot
+
+/// Rectangular sub-region overriding lattice material weights (e.g. soft hood/trunk
+/// crush zone, stiff passenger-cell pillars, or rigid engine block).
+@derive(Copy)
+pub struct CrumpleZone {
+    pub min: V3
+    pub max: V3
+    pub stiffness: f32 = 1.0
+    pub yield_impulse: f32 = 400.0
+    pub mass: f32 = 1.0
+    pub buckle: f32 = 0.45
+}
+
+/// Configuration for a `CrumpleCage` lattice (60 bytes).
+@derive(Copy)
+pub struct CrumpleConfig {
+    pub min: V3
+    pub max: V3
+    pub nx: u32 = 10
+    pub ny: u32 = 6
+    pub nz: u32 = 16
+    /// Default node yield threshold (N*s equivalent).
+    pub default_yield: f32 = 400.0
+    /// Default node stiffness multiplier (higher = less crush per N*s).
+    pub default_stiffness: f32 = 1.0
+    /// Linear strain-hardening factor: `yield * (1 + hardening * strain)`.
+    pub hardening: f32 = 1.4
+    /// Perpendicular outward/upward buckling per unit axial compression.
+    pub buckle_ratio: f32 = 0.45
+    /// Maximum permanent displacement magnitude per node (m).
+    pub max_crush: f32 = 0.65
+    pub seed: u32 = 1337
+}
+
+/// One local-space impact applied to a `CrumpleCage` (40 bytes).
+@derive(Copy)
+pub struct ImpactSpec {
+    pub local_point: V3
+    /// Direction the impact pushes into the body (normalized internally).
+    pub local_dir: V3
+    /// Normal impulse magnitude (N*s).
+    pub impulse: f32
+    /// Influence radius (m).
+    pub radius: f32 = 0.65
+    /// Tangential slip speed (m/s) for bare-metal scrape and dirt transfer.
+    pub slip_speed: f32 = 0.0
+    pub surface: SurfaceKind = .Steel
+}
+
+/// Immutable per-node damage state at timestamp `t` (s).
+pub struct CrumpleSnapshot {
+    pub t: f32
+    pub disp: Vec<V3>
+    pub strain: Vec<f32>
+    pub crease: Vec<f32>
+    pub scrape: Vec<f32>
+    pub dirt: Vec<f32>
+    pub crush_dir: Vec<V3>
+}
+
+/// Shared 3D elastic-plastic deformation lattice with keyframed damage history.
+pub struct CrumpleCage {
+    pub config: CrumpleConfig
+    pub keyframes: Vec<CrumpleSnapshot>
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    priv stiffness: Vec<f32>
+    priv yield_imp: Vec<f32>
+    priv mass: Vec<f32>
+    priv buckle: Vec<f32>
+    priv current: CrumpleSnapshot
+}
+
+priv fn CrumpleSnapshot.zeros(count: u64, t: f32) -> CrumpleSnapshot {
+    CrumpleSnapshot {
+        t
+        disp: Vec.filled<V3>(count, v3(0.0, 0.0, 0.0))
+        strain: Vec.filled<f32>(count, 0.0f32)
+        crease: Vec.filled<f32>(count, 0.0f32)
+        scrape: Vec.filled<f32>(count, 0.0f32)
+        dirt: Vec.filled<f32>(count, 0.0f32)
+        crush_dir: Vec.filled<V3>(count, v3(0.0, 0.0, 0.0))
+    }
+}
+
+/// Construct an undamaged `CrumpleCage` covering `[config.min, config.max]`.
+pub fn CrumpleCage.new(config: CrumpleConfig) -> CrumpleCage {
+    let nx = std.num.clamp<u32>(config.nx, 2u32, 48u32).to_u64()
+    let ny = std.num.clamp<u32>(config.ny, 2u32, 48u32).to_u64()
+    let nz = std.num.clamp<u32>(config.nz, 2u32, 64u32).to_u64()
+    let count = nx * ny * nz
+    let cfg = CrumpleConfig { nx: nx.to_u32(), ny: ny.to_u32(), nz: nz.to_u32(), ..config }
+    CrumpleCage {
+        config: cfg
+        keyframes: []
+        nx
+        ny
+        nz
+        stiffness: Vec.filled<f32>(count, std.num.max<f32>(cfg.default_stiffness, 0.05f32))
+        yield_imp: Vec.filled<f32>(count, std.num.max<f32>(cfg.default_yield, 1.0f32))
+        mass: Vec.filled<f32>(count, 1.0f32)
+        buckle: Vec.filled<f32>(count, std.num.max<f32>(cfg.buckle_ratio, 0.0f32))
+        current: CrumpleSnapshot.zeros(count, 0.0f32)
+    }
+}
+
+@inline
+priv fn crumple_node_index(cage: CrumpleCage, ix: u64, iy: u64, iz: u64) -> u64 {
+    (iz * cage.ny + iy) * cage.nx + ix
+}
+
+@inline
+priv fn CrumpleCage.node_rest(cage: CrumpleCage, ix: u64, iy: u64, iz: u64) -> V3 {
+    let lo = cage.config.min
+    let hi = cage.config.max
+    let fx = ix.to_f32() / (cage.nx - 1).to_f32()
+    let fy = iy.to_f32() / (cage.ny - 1).to_f32()
+    let fz = iz.to_f32() / (cage.nz - 1).to_f32()
+    v3(lo.x + (hi.x - lo.x) * fx, lo.y + (hi.y - lo.y) * fy, lo.z + (hi.z - lo.z) * fz)
+}
+
+/// Override stiffness, yield threshold, mass, and buckling ratio for all lattice
+/// nodes inside `[zone.min, zone.max]`.
+pub fn CrumpleCage.set_zone(mut cage: CrumpleCage, zone: CrumpleZone) {
+    for iz in 0..cage.nz {
+        for iy in 0..cage.ny {
+            for ix in 0..cage.nx {
+                let p = cage.node_rest(ix, iy, iz)
+                if p.x >= zone.min.x && p.x <= zone.max.x &&
+                    p.y >= zone.min.y && p.y <= zone.max.y &&
+                    p.z >= zone.min.z && p.z <= zone.max.z {
+                    let idx = crumple_node_index(cage, ix, iy, iz)
+                    cage.stiffness[idx] = std.num.max<f32>(zone.stiffness, 0.05f32)
+                    cage.yield_imp[idx] = std.num.max<f32>(zone.yield_impulse, 1.0f32)
+                    cage.mass[idx] = std.num.max<f32>(zone.mass, 0.05f32)
+                    cage.buckle[idx] = std.num.max<f32>(zone.buckle, 0.0f32)
+                }
+            }
+        }
+    }
+}
+
+/// Sharp triangle wave in `[-1, 1]` with period 1 (produces crisp accordion ridges).
+@inline
+priv fn triangle_wave(u: f32) -> f32 {
+    let f = u - std.f32.floor(u)
+    1.0f32 - 4.0f32 * std.f32.abs(f - 0.5f32)
+}
+
+/// Enforce monotonic lattice ordering along X, Y, and Z so trilinear shared-cage
+/// deformation never inverts a cell (guaranteeing zero inner-liner poke-through).
+priv fn CrumpleCage.enforce_monotonic(mut cage: CrumpleCage) {
+    let lo = cage.config.min
+    let hi = cage.config.max
+    let min_frac = 0.18f32
+    let dx = std.num.max<f32>((hi.x - lo.x) / (cage.nx - 1).to_f32(), 1.0e-4f32)
+    let dy = std.num.max<f32>((hi.y - lo.y) / (cage.ny - 1).to_f32(), 1.0e-4f32)
+    let dz = std.num.max<f32>((hi.z - lo.z) / (cage.nz - 1).to_f32(), 1.0e-4f32)
+    let gap_x = dx * min_frac
+    let gap_y = dy * min_frac
+    let gap_z = dz * min_frac
+
+    for _ in 0u64..3u64 {
+        // Y axis (roof/headliner/floor ordering): sweep top-down so roof crush pushes inner layers down!
+        for iz in 0..cage.nz {
+            for ix in 0..cage.nx {
+                let iy = cage.ny - 1
+                while iy > 0 {
+                    let i_hi = crumple_node_index(cage, ix, iy, iz)
+                    let i_lo = crumple_node_index(cage, ix, iy - 1, iz)
+                    let y_hi = lo.y + iy.to_f32() * dy + cage.current.disp[i_hi].y
+                    let y_lo = lo.y + (iy - 1).to_f32() * dy + cage.current.disp[i_lo].y
+                    if y_hi - y_lo < gap_y {
+                        let push = gap_y - (y_hi - y_lo)
+                        let w_lo = 1.0f32 / cage.stiffness[i_lo]
+                        let w_hi = 1.0f32 / cage.stiffness[i_hi]
+                        let ws = w_lo + w_hi
+                        let d_lo = cage.current.disp[i_lo]
+                        let d_hi = cage.current.disp[i_hi]
+                        cage.current.disp[i_lo] = v3(d_lo.x, d_lo.y - push * (w_lo / ws), d_lo.z)
+                        cage.current.disp[i_hi] = v3(d_hi.x, d_hi.y + push * (w_hi / ws), d_hi.z)
+                    }
+                    iy -= 1
+                }
+            }
+        }
+        // X axis.
+        for iz in 0..cage.nz {
+            for iy in 0..cage.ny {
+                for ix in 0..(cage.nx - 1) {
+                    let i0 = crumple_node_index(cage, ix, iy, iz)
+                    let i1 = crumple_node_index(cage, ix + 1, iy, iz)
+                    let x0 = lo.x + ix.to_f32() * dx + cage.current.disp[i0].x
+                    let x1 = lo.x + (ix + 1).to_f32() * dx + cage.current.disp[i1].x
+                    if x1 - x0 < gap_x {
+                        let push = gap_x - (x1 - x0)
+                        let w0 = 1.0f32 / cage.stiffness[i0]
+                        let w1 = 1.0f32 / cage.stiffness[i1]
+                        let ws = w0 + w1
+                        let d0 = cage.current.disp[i0]
+                        let d1 = cage.current.disp[i1]
+                        cage.current.disp[i0] = v3(d0.x - push * (w0 / ws), d0.y, d0.z)
+                        cage.current.disp[i1] = v3(d1.x + push * (w1 / ws), d1.y, d1.z)
+                    }
+                }
+            }
+        }
+        // Z axis.
+        for iy in 0..cage.ny {
+            for ix in 0..cage.nx {
+                for iz in 0..(cage.nz - 1) {
+                    let i0 = crumple_node_index(cage, ix, iy, iz)
+                    let i1 = crumple_node_index(cage, ix, iy, iz + 1)
+                    let z0 = lo.z + iz.to_f32() * dz + cage.current.disp[i0].z
+                    let z1 = lo.z + (iz + 1).to_f32() * dz + cage.current.disp[i1].z
+                    if z1 - z0 < gap_z {
+                        let push = gap_z - (z1 - z0)
+                        let w0 = 1.0f32 / cage.stiffness[i0]
+                        let w1 = 1.0f32 / cage.stiffness[i1]
+                        let ws = w0 + w1
+                        let d0 = cage.current.disp[i0]
+                        let d1 = cage.current.disp[i1]
+                        cage.current.disp[i0] = v3(d0.x, d0.y, d0.z - push * (w0 / ws))
+                        cage.current.disp[i1] = v3(d1.x, d1.y, d1.z + push * (w1 / ws))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Apply one local-space impact with elastic-plastic yield, strain hardening,
+/// perpendicular accordion buckling, and scrape/dirt transfer.
+/// Returns `true` if permanent plastic deformation or surface damage changed.
+pub fn CrumpleCage.apply_impact(mut cage: CrumpleCage, impact: ImpactSpec) -> bool {
+    if !(impact.impulse > 0.0f32) || !std.f32.is_finite(impact.impulse) { return false }
+    if !vector_finite(impact.local_point) || !vector_finite(impact.local_dir) { return false }
+    let r = std.num.max<f32>(impact.radius, 0.05f32)
+    let outer_r = r * 1.45f32
+    let dir = vector_unit_or(impact.local_dir, v3(0.0, -1.0, 0.0))
+    let center = cage.config.min.add(cage.config.max).mul(0.5f32)
+    // Compliance converts excess impulse (N*s) into metres of sheet-metal crush.
+    let compliance = 0.00014f32
+    let max_c = std.num.max<f32>(cage.config.max_crush, 0.01f32)
+    let changed = false
+    let phase = hash_unit_f32(cage.config.seed ^ 0x2c1b_3c6du32)
+
+    // Surface abrasion / dirt weights.
+    let scrape_gain = if surface_is_abrasive(impact.surface) && impact.slip_speed > 0.4f32 {
+        let base = if impact.surface == .Asphalt || impact.surface == .Concrete { 1.0f32 } else { 0.75f32 }
+        clamp_f32(base * (impact.slip_speed / 12.0f32) * (impact.impulse / 350.0f32), 0.0f32, 1.0f32)
+    } else if impact.surface == .Sand && impact.slip_speed > 3.0f32 {
+        clamp_f32(0.08f32 * (impact.slip_speed / 15.0f32) * (impact.impulse / 600.0f32), 0.0f32, 0.15f32)
+    } else {
+        0.0f32
+    }
+    let dirt_gain = match impact.surface {
+        .Sand => clamp_f32((impact.impulse / 280.0f32) * (0.45f32 + 0.12f32 * impact.slip_speed), 0.0f32, 1.0f32)
+        .Dirt => clamp_f32((impact.impulse / 320.0f32) * (0.40f32 + 0.10f32 * impact.slip_speed), 0.0f32, 1.0f32)
+        .Gravel => clamp_f32((impact.impulse / 500.0f32) * (0.20f32 + 0.06f32 * impact.slip_speed), 0.0f32, 0.6f32)
+        _ => 0.0f32
+    }
+
+    let any_plastic = false
+    let peak_crush = 0.0f32
+    for iz in 0..cage.nz {
+        for iy in 0..cage.ny {
+            for ix in 0..cage.nx {
+                let idx = crumple_node_index(cage, ix, iy, iz)
+                let p = cage.node_rest(ix, iy, iz)
+                let rel = p.sub(impact.local_point)
+                let dist = rel.length()
+                if dist >= outer_r { continue }
+
+                if dist < r {
+                    let u = 1.0f32 - dist / r
+                    // Crisp quadratic-tent falloff (sharper dent rim than a wide Gaussian).
+                    let w = u * u * (1.5f32 - 0.5f32 * u)
+                    if scrape_gain > 0.0f32 {
+                        let ns = clamp_f32(cage.current.scrape[idx] + scrape_gain * w, 0.0f32, 1.0f32)
+                        if ns > cage.current.scrape[idx] + 1.0e-5f32 { cage.current.scrape[idx] = ns; changed = true }
+                    }
+                    if dirt_gain > 0.0f32 {
+                        let nd = clamp_f32(cage.current.dirt[idx] + dirt_gain * w, 0.0f32, 1.0f32)
+                        if nd > cage.current.dirt[idx] + 1.0e-5f32 { cage.current.dirt[idx] = nd; changed = true }
+                    }
+
+                    let j_eff = impact.impulse * w / cage.mass[idx]
+                    let prev_strain = cage.current.strain[idx]
+                    let y_cur = cage.yield_imp[idx] * (1.0f32 + cage.config.hardening * prev_strain)
+                    if j_eff > y_cur {
+                        let excess = (j_eff - y_cur) / cage.stiffness[idx]
+                        let raw_delta = excess * compliance
+                        let cur_d = cage.current.disp[idx]
+                        let rem = std.num.max<f32>(max_c - cur_d.length(), 0.0f32)
+                        let delta = std.num.min<f32>(raw_delta, rem)
+                        if delta > 1.0e-5f32 {
+                            // Axial crush + alternating perpendicular accordion fold.
+                            let axial = rel.dot(dir)
+                            let outward_raw = p.sub(center)
+                            let perp_raw = outward_raw.sub(dir.mul(outward_raw.dot(dir)))
+                            // Bias horizontal impacts (hood/trunk) slightly upward (+Y) for realistic hood tenting.
+                            let up_perp = v3(0.0, 1.0, 0.0).sub(dir.mul(dir.y))
+                            let buckle_dir = vector_unit_or(perp_raw.add(up_perp.mul(0.65f32)), tangent_basis(dir).0)
+                            let wave = triangle_wave(axial * 2.6f32 + phase)
+                            let ridge = 0.55f32 + 0.45f32 * wave
+                            let b_amp = delta * cage.buckle[idx] * ridge
+                            let step_d = dir.mul(delta).add(buckle_dir.mul(b_amp))
+                            cage.current.disp[idx] = vector_clamp_len(cur_d.add(step_d), max_c)
+                            let d_strain = delta / std.num.max<f32>(max_c * 0.55f32, 0.05f32)
+                            cage.current.strain[idx] = clamp_f32(prev_strain + d_strain, 0.0f32, 1.0f32)
+                            let c_add = d_strain * (0.4f32 + 0.6f32 * std.f32.abs(wave))
+                            cage.current.crease[idx] = clamp_f32(cage.current.crease[idx] + c_add, 0.0f32, 1.0f32)
+                            let prev_cd = cage.current.crush_dir[idx]
+                            cage.current.crush_dir[idx] = vector_unit_or(prev_cd.mul(prev_strain).add(dir.mul(d_strain)), dir)
+                            if delta > peak_crush { peak_crush = delta }
+                            any_plastic = true
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Outer buckling rim (0.55*r .. 1.45*r): volume-coupled sharp outward ridge around the dent.
+    if any_plastic && peak_crush > 1.0e-4f32 {
+        for iz in 0..cage.nz {
+            for iy in 0..cage.ny {
+                for ix in 0..cage.nx {
+                    let idx = crumple_node_index(cage, ix, iy, iz)
+                    let p = cage.node_rest(ix, iy, iz)
+                    let rel = p.sub(impact.local_point)
+                    let dist = rel.length()
+                    if dist < r * 0.55f32 || dist >= outer_r { continue }
+                    let t_ring = (dist - r * 0.55f32) / (outer_r - r * 0.55f32)
+                    // Sharp tent peaking at t_ring = 0.45.
+                    let ring_w = std.num.max<f32>(1.0f32 - std.f32.abs(t_ring - 0.45f32) / 0.55f32, 0.0f32)
+                    let outward_raw = p.sub(center)
+                    let perp_raw = outward_raw.sub(dir.mul(outward_raw.dot(dir)))
+                    let up_perp = v3(0.0, 1.0, 0.0).sub(dir.mul(dir.y))
+                    let buckle_dir = vector_unit_or(perp_raw.add(up_perp.mul(0.55f32)), tangent_basis(dir).0)
+                    let b_mag = peak_crush * cage.buckle[idx] * 0.35f32 * ring_w / cage.stiffness[idx]
+                    if b_mag > 1.0e-5f32 {
+                        let cur_d = cage.current.disp[idx]
+                        cage.current.disp[idx] = vector_clamp_len(cur_d.add(buckle_dir.mul(b_mag)), max_c)
+                        cage.current.crease[idx] = clamp_f32(cage.current.crease[idx] + ring_w * 0.45f32 * (peak_crush / max_c), 0.0f32, 1.0f32)
+                    }
+                }
+            }
+        }
+        cage.enforce_monotonic()
+    }
+    changed
+}
+
+/// Snapshot the current damage state at timestamp `t` (s).
+pub fn CrumpleCage.record_keyframe(mut cage: CrumpleCage, t: f32) {
+    let snap = CrumpleSnapshot { t, ..cage.current.clone() }
+    cage.keyframes.push(move snap)
+}
+
+/// Replay all `ContactEvent`s in `track` involving `body` in body-local space,
+/// recording a keyframe at `t = track.start_t` and after each damaging contact.
+pub fn CrumpleCage.apply_contacts(mut cage: CrumpleCage, body: u32, track: RigidTrack, radius: f32) {
+    if cage.keyframes.is_empty() {
+        cage.record_keyframe(track.start_t)
+    }
+    for i in 0..track.contacts.len() {
+        let ev = track.contacts[i].clone()
+        let is_a = ev.body_a == body
+        let is_b = match ev.body_b { .Some(b) => b == body, .None => false }
+        if !is_a && !is_b { continue }
+        let pose = track.sample(body, ev.t)
+        let local_pt = pose.rotation.inv_rotate(ev.point.sub(pose.position))
+        // ev.normal points B -> A (pushing A along +normal, B along -normal).
+        let world_dir = if is_a { ev.normal } else { ev.normal.mul(-1.0f32) }
+        let local_dir = pose.rotation.inv_rotate(world_dir)
+        let before = cage.current.clone()
+        let did = cage.apply_impact(ImpactSpec {
+            local_point: local_pt
+            local_dir
+            impulse: ev.normal_impulse
+            radius
+            slip_speed: ev.slip_speed
+            surface: ev.surface
+        })
+        if did {
+            let n = cage.keyframes.len()
+            if n > 0 && ev.t - cage.keyframes[n - 1].t < 0.008f32 {
+                cage.keyframes[n - 1] = CrumpleSnapshot { t: ev.t, ..cage.current.clone() }
+            } else {
+                // Hold the pre-impact shape until just before contact so damage never anticipates the hit.
+                if n > 0 && ev.t - cage.keyframes[n - 1].t > 0.024f32 {
+                    cage.keyframes.push(CrumpleSnapshot { t: ev.t - 0.016f32, ..before })
+                }
+                cage.record_keyframe(ev.t)
+            }
+        }
+    }
+}
+
+/// Sample a smoothly interpolated `CrumpleSnapshot` at time `t` (s).
+/// Returns the live `current` state when no keyframes have been recorded.
+pub fn CrumpleCage.sample(cage: CrumpleCage, t: f32) -> CrumpleSnapshot {
+    let nk = cage.keyframes.len()
+    if nk == 0 { return cage.current.clone() }
+    if t <= cage.keyframes[0].t { return cage.keyframes[0].clone() }
+    if t >= cage.keyframes[nk - 1].t { return cage.keyframes[nk - 1].clone() }
+    let k0: u64 = 0
+    for i in 0..(nk - 1) {
+        if t >= cage.keyframes[i].t && t <= cage.keyframes[i + 1].t {
+            k0 = i
+            break
+        }
+    }
+    let a = cage.keyframes[k0].clone()
+    let b = cage.keyframes[k0 + 1].clone()
+    let span = b.t - a.t
+    let raw_u = if span > 1.0e-6f32 { clamp_f32((t - a.t) / span, 0.0f32, 1.0f32) } else { 1.0f32 }
+    // Fast-onset, crisp-settle cubic ease-out (sheet metal crushes quickly on impact).
+    let inv = 1.0f32 - raw_u
+    let u = 1.0f32 - inv * inv * inv
+    let n = a.disp.len()
+    let out = CrumpleSnapshot.zeros(n, t)
+    for i in 0..n {
+        out.disp[i] = vector_lerp(a.disp[i], b.disp[i], u)
+        out.strain[i] = a.strain[i] + (b.strain[i] - a.strain[i]) * u
+        out.crease[i] = a.crease[i] + (b.crease[i] - a.crease[i]) * u
+        out.scrape[i] = a.scrape[i] + (b.scrape[i] - a.scrape[i]) * u
+        out.dirt[i] = a.dirt[i] + (b.dirt[i] - a.dirt[i]) * u
+        out.crush_dir[i] = vector_unit_or(vector_lerp(a.crush_dir[i], b.crush_dir[i], u), b.crush_dir[i])
+    }
+    out
+}

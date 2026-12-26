@@ -1,0 +1,595 @@
+/// Narrowphase collision for spheres, capsules, static BVH triangle meshes,
+/// and heightfields, plus ray/sphere casts for vehicle wheel suspension.
+/// Convention: `RawContact.normal` points from B toward A.
+namespace bloodshot
+
+/// World-space capsule defined by segment `[a, b]` and `radius` (28 bytes).
+@derive(Copy)
+priv struct WorldCapsule {
+    priv a: V3
+    priv b: V3
+    priv radius: f32
+}
+
+priv fn world_capsule_from_pose(pos: V3, rot: RigidQuat, col: Collider, radius: f32, half_h: f32) -> WorldCapsule {
+    let q = rot.mul(col.rotation).normalized()
+    let c = pos.add(rot.rotate(col.offset))
+    let up = q.rotate(v3(0.0, std.num.max<f32>(half_h, 0.0f32), 0.0))
+    WorldCapsule { a: c.sub(up), b: c.add(up), radius: std.num.max<f32>(radius, 1.0e-4f32) }
+}
+
+priv fn world_capsule_aabb(cap: WorldCapsule) -> RigidAabb {
+    let r = v3(cap.radius, cap.radius, cap.radius)
+    let lo = v3(std.num.min<f32>(cap.a.x, cap.b.x), std.num.min<f32>(cap.a.y, cap.b.y), std.num.min<f32>(cap.a.z, cap.b.z))
+    let hi = v3(std.num.max<f32>(cap.a.x, cap.b.x), std.num.max<f32>(cap.a.y, cap.b.y), std.num.max<f32>(cap.a.z, cap.b.z))
+    RigidAabb { min: lo.sub(r), max: hi.add(r) }
+}
+
+@inline
+priv fn closest_point_segment(p: V3, a: V3, b: V3) -> V3 {
+    let ab = b.sub(a)
+    let l2 = ab.dot(ab)
+    if l2 <= 1.0e-12f32 { return a }
+    let t = clamp_f32(p.sub(a).dot(ab) / l2, 0.0f32, 1.0f32)
+    a.add(ab.mul(t))
+}
+
+/// Exact Voronoi-region closest point on triangle `(a, b, c)` to `p`.
+priv fn closest_point_triangle(p: V3, a: V3, b: V3, c: V3) -> V3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return a }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return b }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / (d1 - d3)
+        return a.add(ab.mul(v))
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return c }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / (d2 - d6)
+        return a.add(ac.mul(w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).mul(w))
+    }
+
+    let denom = 1.0f32 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add(ab.mul(v)).add(ac.mul(w))
+}
+
+priv fn collide_sphere_sphere(ca: V3, ra: f32, cb: V3, rb: f32, surface_b: SurfaceKind, mut out: Vec<RawContact>) {
+    let d = ca.sub(cb)
+    let r = ra + rb
+    let d2 = d.dot(d)
+    if d2 >= r * r { return }
+    let dist = std.f32.sqrt(d2)
+    let n = if dist > 1.0e-6f32 { d.mul(1.0f32 / dist) } else { v3(0.0, 1.0, 0.0) }
+    let pt = cb.add(n.mul(rb - 0.5f32 * (r - dist)))
+    out.push(RawContact { point: pt, normal: n, penetration: r - dist, feature: 0u32, surface_b })
+}
+
+/// Sphere A vs. OBB B. Normal points B -> A.
+priv fn collide_sphere_obb(ca: V3, ra: f32, b: WorldObb, surface_b: SurfaceKind, feat: u32, mut out: Vec<RawContact>) {
+    let lp = world_obb_to_local(b, ca)
+    let cp = v3(
+        clamp_f32(lp.x, -b.half.x, b.half.x),
+        clamp_f32(lp.y, -b.half.y, b.half.y),
+        clamp_f32(lp.z, -b.half.z, b.half.z),
+    )
+    let diff = lp.sub(cp)
+    let d2 = diff.dot(diff)
+    if d2 > ra * ra { return }
+    if d2 > 1.0e-10f32 {
+        let dist = std.f32.sqrt(d2)
+        let ln = diff.mul(1.0f32 / dist)
+        let wn = b.axes[0].mul(ln.x).add(b.axes[1].mul(ln.y)).add(b.axes[2].mul(ln.z))
+        let wp = world_obb_to_world(b, cp)
+        out.push(RawContact { point: wp, normal: wn, penetration: ra - dist, feature: feat, surface_b })
+        return
+    }
+    // Sphere center is inside the OBB: push out along the shallowest face.
+    let dx = b.half.x - std.f32.abs(lp.x)
+    let dy = b.half.y - std.f32.abs(lp.y)
+    let dz = b.half.z - std.f32.abs(lp.z)
+    let (axis, s, pen) = if dx <= dy && dx <= dz {
+        (0u64, if lp.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }, dx)
+    } else if dy <= dz {
+        (1u64, if lp.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }, dy)
+    } else {
+        (2u64, if lp.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }, dz)
+    }
+    let wn = b.axes[axis].mul(s)
+    out.push(RawContact { point: ca.sub(wn.mul(ra * 0.5f32)), normal: wn, penetration: pen + ra, feature: feat | 8u32, surface_b })
+}
+
+priv fn collide_sphere_plane(ca: V3, ra: f32, plane: StaticPlane, feat: u32, mut out: Vec<RawContact>) {
+    let n = vector_unit_or(plane.normal, v3(0.0, 1.0, 0.0))
+    let dist = n.dot(ca) - plane.offset
+    if dist >= ra { return }
+    out.push(RawContact {
+        point: ca.sub(n.mul(dist))
+        normal: n
+        penetration: ra - dist
+        feature: feat
+        surface_b: plane.surface
+    })
+}
+
+priv fn collide_capsule_sphere(cap: WorldCapsule, cb: V3, rb: f32, surface_b: SurfaceKind, mut out: Vec<RawContact>) {
+    let pa = closest_point_segment(cb, cap.a, cap.b)
+    collide_sphere_sphere(pa, cap.radius, cb, rb, surface_b, mut out)
+}
+
+priv fn collide_capsule_capsule(a: WorldCapsule, b: WorldCapsule, surface_b: SurfaceKind, mut out: Vec<RawContact>) {
+    let (pa, pb) = closest_points_segments(a.a, a.b, b.a, b.b)
+    collide_sphere_sphere(pa, a.radius, pb, b.radius, surface_b, mut out)
+}
+
+priv fn collide_capsule_plane(cap: WorldCapsule, plane: StaticPlane, mut out: Vec<RawContact>) {
+    collide_sphere_plane(cap.a, cap.radius, plane, 1u32, mut out)
+    collide_sphere_plane(cap.b, cap.radius, plane, 2u32, mut out)
+}
+
+/// Capsule A vs. OBB B (tests both endpoints plus closest segment-to-OBB point).
+priv fn collide_capsule_obb(cap: WorldCapsule, b: WorldObb, surface_b: SurfaceKind, mut out: Vec<RawContact>) {
+    let raw: Vec<RawContact> = []
+    collide_sphere_obb(cap.a, cap.radius, b, surface_b, 1u32, mut raw)
+    collide_sphere_obb(cap.b, cap.radius, b, surface_b, 2u32, mut raw)
+    // Iterative closest point between segment [a, b] and OBB.
+    let seg_p = cap.a.add(cap.b).mul(0.5f32)
+    for _ in 0u64..4u64 {
+        let bp = world_obb_closest_point(b, seg_p)
+        seg_p = closest_point_segment(bp, cap.a, cap.b)
+    }
+    collide_sphere_obb(seg_p, cap.radius, b, surface_b, 3u32, mut raw)
+    // Also check 12 OBB edges against capsule segment for sharp edge hits.
+    let best_d2 = (cap.radius + 1.0e-4f32) * (cap.radius + 1.0e-4f32)
+    let best_p = seg_p
+    let found_edge = false
+    for axis in 0u64..3u64 {
+        let u = (axis + 1) % 3
+        let v = (axis + 2) % 3
+        let ea = b.axes[axis].mul(vector_axis(b.half, axis))
+        for su in 0u64..2u64 {
+            let ou = b.axes[u].mul((if su == 0 { -1.0f32 } else { 1.0f32 }) * vector_axis(b.half, u))
+            for sv in 0u64..2u64 {
+                let ov = b.axes[v].mul((if sv == 0 { -1.0f32 } else { 1.0f32 }) * vector_axis(b.half, v))
+                let ec = b.center.add(ou).add(ov)
+                let (pa, pb) = closest_points_segments(cap.a, cap.b, ec.sub(ea), ec.add(ea))
+                let d2 = pa.sub(pb).dot(pa.sub(pb))
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_p = pa
+                    found_edge = true
+                }
+            }
+        }
+    }
+    if found_edge {
+        collide_sphere_obb(best_p, cap.radius, b, surface_b, 4u32, mut raw)
+    }
+    let reduced = reduce_manifold(raw, 2)
+    for c in reduced { out.push(c) }
+}
+
+priv fn collide_sphere_triangle(
+    ca: V3,
+    ra: f32,
+    t0: V3,
+    t1: V3,
+    t2: V3,
+    tri_n: V3,
+    feat: u32,
+    surface_b: SurfaceKind,
+    mut out: Vec<RawContact>,
+) {
+    let cp = closest_point_triangle(ca, t0, t1, t2)
+    let d = ca.sub(cp)
+    let d2 = d.dot(d)
+    if d2 >= ra * ra { return }
+    let dist = std.f32.sqrt(d2)
+    let n = if dist > 1.0e-5f32 { d.mul(1.0f32 / dist) } else { tri_n }
+    // Keep one-sided upward bias when deeply embedded on the front side.
+    if n.dot(tri_n) < -0.2f32 && ca.sub(t0).dot(tri_n) < 0.0f32 {
+        return
+    }
+    out.push(RawContact { point: cp, normal: n, penetration: ra - dist, feature: feat, surface_b })
+}
+
+/// 13-axis SAT OBB-vs-triangle (1 tri normal + 3 OBB faces + 9 edge-edge)
+/// with clipped/sampled contact points. Normal points from triangle toward OBB.
+priv fn collide_obb_triangle(
+    box_a: WorldObb,
+    t0: V3,
+    t1: V3,
+    t2: V3,
+    tri_n: V3,
+    tri_id: u32,
+    surface_b: SurfaceKind,
+    mut out: Vec<RawContact>,
+) {
+    let v0 = t0.sub(box_a.center)
+    let v1 = t1.sub(box_a.center)
+    let v2 = t2.sub(box_a.center)
+    let edges: [V3; 3] = [t1.sub(t0), t2.sub(t1), t0.sub(t2)]
+
+    // 1. Triangle face normal (preferred for smooth ramp/terrain sliding).
+    let d_tri = tri_n.dot(v0) // signed distance from box center to plane along tri_n (negative if box is on +tri_n side)
+    let r_tri = world_obb_project_radius(box_a, tri_n)
+    if std.f32.abs(d_tri) > r_tri { return }
+    // Ignore back-facing triangles when the box center is strictly behind the plane by more than half-extent.
+    let center_side = -d_tri
+    if center_side < -r_tri * 0.65f32 { return }
+    let tri_pen = r_tri - center_side
+    if tri_pen < 0.0f32 { return }
+
+    let best_pen = tri_pen
+    let best_n = tri_n
+
+    // 2. 3 OBB face axes.
+    for i in 0u64..3u64 {
+        let axis = box_a.axes[i]
+        let p0 = v0.dot(axis)
+        let p1 = v1.dot(axis)
+        let p2 = v2.dot(axis)
+        let tmin = std.num.min<f32>(p0, std.num.min<f32>(p1, p2))
+        let tmax = std.num.max<f32>(p0, std.num.max<f32>(p1, p2))
+        let r = vector_axis(box_a.half, i)
+        if tmin > r || tmax < -r { return }
+        let pen_pos = r - tmin // push box in -axis
+        let pen_neg = tmax + r // push box in +axis
+        let (pen, n) = if pen_pos < pen_neg { (pen_pos, axis.mul(-1.0f32)) } else { (pen_neg, axis) }
+        if pen + 0.004f32 < best_pen * 0.85f32 && n.dot(tri_n) >= -0.1f32 {
+            best_pen = pen
+            best_n = n
+        }
+    }
+
+    // 3. 9 edge-edge axes.
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let cr = box_a.axes[i].cross(edges[j])
+            let len = cr.length()
+            if len < 1.0e-4f32 { continue }
+            let axis = cr.mul(1.0f32 / len)
+            let p0 = v0.dot(axis)
+            let p1 = v1.dot(axis)
+            let p2 = v2.dot(axis)
+            let tmin = std.num.min<f32>(p0, std.num.min<f32>(p1, p2))
+            let tmax = std.num.max<f32>(p0, std.num.max<f32>(p1, p2))
+            let r = world_obb_project_radius(box_a, axis)
+            if tmin > r || tmax < -r { return }
+            let pen_pos = r - tmin
+            let pen_neg = tmax + r
+            let (pen, n) = if pen_pos < pen_neg { (pen_pos, axis.mul(-1.0f32)) } else { (pen_neg, axis) }
+            if pen + 0.006f32 < best_pen * 0.80f32 && n.dot(tri_n) >= 0.0f32 {
+                best_pen = pen
+                best_n = n
+            }
+        }
+    }
+
+    // Generate contact points by clipping the triangle against the OBB's 6 planes.
+    let base_id = tri_id << 6u32
+    let poly: Vec<ClipVertex> = [
+        ClipVertex { p: t0, id: base_id | 1u32 },
+        ClipVertex { p: t1, id: base_id | 2u32 },
+        ClipVertex { p: t2, id: base_id | 3u32 },
+    ]
+    let pad = 0.002f32
+    for i in 0u64..3u64 {
+        let ax = box_a.axes[i]
+        let c = ax.dot(box_a.center)
+        let h = vector_axis(box_a.half, i) + pad
+        poly = clip_polygon_plane(poly, ax, c + h, (i * 2 + 1).to_u32())
+        poly = clip_polygon_plane(poly, ax.mul(-1.0f32), -c + h, (i * 2 + 2).to_u32())
+        if poly.is_empty() { break }
+    }
+
+    // Also include OBB corners that sit below the triangle plane and project inside the triangle.
+    let e0n = edges[0].cross(tri_n)
+    let e1n = edges[1].cross(tri_n)
+    let e2n = edges[2].cross(tri_n)
+    let added: u64 = 0
+    for k in 0u64..8u64 {
+        let ck = world_obb_corner(box_a, k)
+        let sep = ck.sub(t0).dot(tri_n)
+        if sep <= 0.001f32 && sep >= -r_tri * 1.5f32 {
+            let proj = ck.sub(tri_n.mul(sep))
+            if proj.sub(t0).dot(e0n) <= 0.002f32 &&
+                proj.sub(t1).dot(e1n) <= 0.002f32 &&
+                proj.sub(t2).dot(e2n) <= 0.002f32 {
+                out.push(RawContact {
+                    point: proj
+                    normal: tri_n
+                    penetration: std.num.max<f32>(-sep, 0.0f32)
+                    feature: base_id | (16u32 + k.to_u32())
+                    surface_b
+                })
+                added += 1
+            }
+        }
+    }
+    if added == 0 && !poly.is_empty() {
+        for i in 0..poly.len() {
+            out.push(RawContact {
+                point: poly[i].p
+                normal: best_n
+                penetration: best_pen
+                feature: poly[i].id
+                surface_b
+            })
+        }
+    } else if added == 0 {
+        let cp = closest_point_triangle(box_a.center, t0, t1, t2)
+        out.push(RawContact { point: cp, normal: best_n, penetration: best_pen, feature: base_id | 63u32, surface_b })
+    }
+}
+
+priv fn collide_sphere_trimesh(ca: V3, ra: f32, tm: StaticTriMesh, mut out: Vec<RawContact>) {
+    let r = v3(ra, ra, ra)
+    let hits: Vec<u32> = []
+    trimesh_query_aabb(tm, RigidAabb { min: ca.sub(r), max: ca.add(r) }, mut hits)
+    let raw: Vec<RawContact> = []
+    for ti in hits {
+        let o = ti.to_u64() * 3
+        let t0 = tm.positions[tm.indices[o].to_u64()]
+        let t1 = tm.positions[tm.indices[o + 1].to_u64()]
+        let t2 = tm.positions[tm.indices[o + 2].to_u64()]
+        collide_sphere_triangle(ca, ra, t0, t1, t2, tm.tri_normals[ti.to_u64()], ti, tm.surface, mut raw)
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}
+
+priv fn collide_capsule_trimesh(cap: WorldCapsule, tm: StaticTriMesh, mut out: Vec<RawContact>) {
+    let hits: Vec<u32> = []
+    trimesh_query_aabb(tm, world_capsule_aabb(cap), mut hits)
+    let raw: Vec<RawContact> = []
+    for ti in hits {
+        let o = ti.to_u64() * 3
+        let t0 = tm.positions[tm.indices[o].to_u64()]
+        let t1 = tm.positions[tm.indices[o + 1].to_u64()]
+        let t2 = tm.positions[tm.indices[o + 2].to_u64()]
+        let tn = tm.tri_normals[ti.to_u64()]
+        collide_sphere_triangle(cap.a, cap.radius, t0, t1, t2, tn, (ti << 2u32) | 1u32, tm.surface, mut raw)
+        collide_sphere_triangle(cap.b, cap.radius, t0, t1, t2, tn, (ti << 2u32) | 2u32, tm.surface, mut raw)
+        let mid = cap.a.add(cap.b).mul(0.5f32)
+        let cp = closest_point_triangle(mid, t0, t1, t2)
+        let sp = closest_point_segment(cp, cap.a, cap.b)
+        collide_sphere_triangle(sp, cap.radius, t0, t1, t2, tn, (ti << 2u32) | 3u32, tm.surface, mut raw)
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}
+
+priv fn collide_obb_trimesh(box_a: WorldObb, tm: StaticTriMesh, mut out: Vec<RawContact>) {
+    let hits: Vec<u32> = []
+    trimesh_query_aabb(tm, bounds_expanded(world_obb_aabb(box_a), 0.005f32), mut hits)
+    let raw: Vec<RawContact> = []
+    for ti in hits {
+        let o = ti.to_u64() * 3
+        let t0 = tm.positions[tm.indices[o].to_u64()]
+        let t1 = tm.positions[tm.indices[o + 1].to_u64()]
+        let t2 = tm.positions[tm.indices[o + 2].to_u64()]
+        collide_obb_triangle(box_a, t0, t1, t2, tm.tri_normals[ti.to_u64()], ti, tm.surface, mut raw)
+    }
+    let reduced = reduce_manifold(raw, 6)
+    for c in reduced { out.push(c) }
+}
+
+priv fn heightfield_cell_range(hf: Heightfield, bounds: RigidAabb) -> Option<(u64, u64, u64, u64)> {
+    let nx = hf.nx.to_u64()
+    let nz = hf.nz.to_u64()
+    if nx < 2 || nz < 2 || hf.heights.len() < nx * nz { return .None }
+    if bounds.max.x < hf.min_x || bounds.min.x > hf.max_x || bounds.max.z < hf.min_z || bounds.min.z > hf.max_z {
+        return .None
+    }
+    let sx = hf.max_x - hf.min_x
+    let sz = hf.max_z - hf.min_z
+    if !(sx > 1.0e-6f32) || !(sz > 1.0e-6f32) { return .None }
+    let cx = (nx - 1).to_f32() / sx
+    let cz = (nz - 1).to_f32() / sz
+    let ix0 = std.num.min<u64>(std.f32.floor(clamp_f32((bounds.min.x - hf.min_x) * cx, 0.0f32, (nx - 2).to_f32())).to_u64(), nx - 2)
+    let ix1 = std.num.min<u64>(std.f32.floor(clamp_f32((bounds.max.x - hf.min_x) * cx, 0.0f32, (nx - 2).to_f32())).to_u64(), nx - 2)
+    let iz0 = std.num.min<u64>(std.f32.floor(clamp_f32((bounds.min.z - hf.min_z) * cz, 0.0f32, (nz - 2).to_f32())).to_u64(), nz - 2)
+    let iz1 = std.num.min<u64>(std.f32.floor(clamp_f32((bounds.max.z - hf.min_z) * cz, 0.0f32, (nz - 2).to_f32())).to_u64(), nz - 2)
+    .Some((ix0, ix1, iz0, iz1))
+}
+
+@inline
+priv fn heightfield_vertex(hf: Heightfield, ix: u64, iz: u64) -> V3 {
+    let nx = hf.nx.to_u64()
+    let nz = hf.nz.to_u64()
+    let x = hf.min_x + (hf.max_x - hf.min_x) * (ix.to_f32() / (nx - 1).to_f32())
+    let z = hf.min_z + (hf.max_z - hf.min_z) * (iz.to_f32() / (nz - 1).to_f32())
+    v3(x, hf.heights[iz * nx + ix], z)
+}
+
+priv fn collide_sphere_heightfield(ca: V3, ra: f32, hf: Heightfield, feat: u32, mut out: Vec<RawContact>) {
+    if ca.x < hf.min_x - ra || ca.x > hf.max_x + ra || ca.z < hf.min_z - ra || ca.z > hf.max_z + ra { return }
+    let (h, n, surf) = hf.sample(ca.x, ca.z)
+    let signed_d = (ca.y - h) * n.y
+    if signed_d < ra {
+        out.push(RawContact {
+            point: v3(ca.x, h, ca.z)
+            normal: n
+            penetration: ra - signed_d
+            feature: feat
+            surface_b: surf
+        })
+    }
+}
+
+priv fn collide_capsule_heightfield(cap: WorldCapsule, hf: Heightfield, mut out: Vec<RawContact>) {
+    collide_sphere_heightfield(cap.a, cap.radius, hf, 1u32, mut out)
+    collide_sphere_heightfield(cap.b, cap.radius, hf, 2u32, mut out)
+    let mid = cap.a.add(cap.b).mul(0.5f32)
+    collide_sphere_heightfield(mid, cap.radius, hf, 3u32, mut out)
+}
+
+priv fn collide_obb_heightfield(box_a: WorldObb, hf: Heightfield, mut out: Vec<RawContact>) {
+    let ab = world_obb_aabb(box_a)
+    let .Some((ix0, ix1, iz0, iz1)) = heightfield_cell_range(hf, ab) else { return }
+    let raw: Vec<RawContact> = []
+    let nx = hf.nx.to_u64()
+    // Cap fine-grid cell traversal so huge heightfields stay fast; corners always guard against tunneling.
+    let cell_count = (ix1 - ix0 + 1) * (iz1 - iz0 + 1)
+    if cell_count <= 64 {
+        for iz in iz0..=iz1 {
+            for ix in ix0..=ix1 {
+                let p00 = heightfield_vertex(hf, ix, iz)
+                let p10 = heightfield_vertex(hf, ix + 1, iz)
+                let p01 = heightfield_vertex(hf, ix, iz + 1)
+                let p11 = heightfield_vertex(hf, ix + 1, iz + 1)
+                let hmax = std.num.max<f32>(std.num.max<f32>(p00.y, p10.y), std.num.max<f32>(p01.y, p11.y))
+                if ab.min.y > hmax { continue }
+                let surf = heightfield_cell_surface(hf, ix, iz)
+                let cid = ((iz * nx + ix) * 2).to_u32()
+                let n0 = vector_unit_or(p01.sub(p00).cross(p10.sub(p00)), v3(0.0, 1.0, 0.0))
+                let n1 = vector_unit_or(p01.sub(p11).cross(p10.sub(p11)).mul(-1.0f32), v3(0.0, 1.0, 0.0))
+                collide_obb_triangle(box_a, p00, p01, p10, n0, cid, surf, mut raw)
+                collide_obb_triangle(box_a, p10, p01, p11, n1, cid + 1u32, surf, mut raw)
+            }
+        }
+    }
+    // Anti-tunnel corner fallback against the continuous heightfield surface.
+    for k in 0u64..8u64 {
+        let c = world_obb_corner(box_a, k)
+        if c.x < hf.min_x || c.x > hf.max_x || c.z < hf.min_z || c.z > hf.max_z { continue }
+        let (h, n, surf) = hf.sample(c.x, c.z)
+        if c.y <= h {
+            raw.push(RawContact {
+                point: v3(c.x, h, c.z)
+                normal: n
+                penetration: (h - c.y) * std.num.max<f32>(n.y, 0.25f32)
+                feature: (1u32 << 28u32) | k.to_u32()
+                surface_b: surf
+            })
+        }
+    }
+    let reduced = reduce_manifold(raw, 6)
+    for c in reduced { out.push(c) }
+}
+
+/// Möller-Trumbore ray-triangle intersection (front-facing only). Returns `t` in `[0, max_dist]`.
+priv fn raycast_triangle(origin: V3, dir: V3, max_dist: f32, a: V3, b: V3, c: V3) -> Option<f32> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if det < 1.0e-7f32 { return .None }
+    let inv = 1.0f32 / det
+    let tvec = origin.sub(a)
+    let u = tvec.dot(pvec) * inv
+    if u < 0.0f32 || u > 1.0f32 { return .None }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv
+    if v < 0.0f32 || u + v > 1.0f32 { return .None }
+    let t = e2.dot(qvec) * inv
+    if t >= 0.0f32 && t <= max_dist { .Some(t) } else { .None }
+}
+
+/// Swept sphere of `radius` along unit `dir` over `[0, max_dist]` against a `StaticTriMesh`.
+priv fn sphere_cast_trimesh(origin: V3, dir: V3, max_dist: f32, radius: f32, tm: StaticTriMesh) -> Option<(f32, V3, V3)> {
+    let end = origin.add(dir.mul(max_dist))
+    let lo = v3(std.num.min<f32>(origin.x, end.x), std.num.min<f32>(origin.y, end.y), std.num.min<f32>(origin.z, end.z))
+    let hi = v3(std.num.max<f32>(origin.x, end.x), std.num.max<f32>(origin.y, end.y), std.num.max<f32>(origin.z, end.z))
+    let hits: Vec<u32> = []
+    trimesh_query_aabb(tm, bounds_expanded(RigidAabb { min: lo, max: hi }, radius + 0.01f32), mut hits)
+    let best_t = max_dist + 1.0f32
+    let best_p = v3(0.0, 0.0, 0.0)
+    let best_n = v3(0.0, 1.0, 0.0)
+    for ti in hits {
+        let o = ti.to_u64() * 3
+        let a = tm.positions[tm.indices[o].to_u64()]
+        let b = tm.positions[tm.indices[o + 1].to_u64()]
+        let c = tm.positions[tm.indices[o + 2].to_u64()]
+        let n = tm.tri_normals[ti.to_u64()]
+        let nd = dir.dot(n)
+        if nd >= -1.0e-5f32 { continue }
+        // Shift triangle along +n by radius for exact face contact of the swept sphere.
+        let shift = n.mul(radius)
+        if raycast_triangle(origin, dir, max_dist, a.add(shift), b.add(shift), c.add(shift)) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                best_p = origin.add(dir.mul(t)).sub(shift)
+                best_n = n
+            }
+        }
+        // Also test the center ray directly (for slightly embedded starts) and edge/vertex proximity.
+        let dist0 = origin.sub(a).dot(n)
+        if dist0 >= -radius * 0.5f32 && dist0 <= radius {
+            let cp = closest_point_triangle(origin, a, b, c)
+            let d = origin.sub(cp)
+            if d.dot(d) <= radius * radius && 0.0f32 < best_t {
+                best_t = 0.0f32
+                best_p = cp
+                best_n = n
+            }
+        }
+    }
+    if best_t <= max_dist { .Some((best_t, best_p, best_n)) } else { .None }
+}
+
+/// Swept sphere of `radius` along unit `dir` over `[0, max_dist]` against a `Heightfield`.
+priv fn sphere_cast_heightfield(origin: V3, dir: V3, max_dist: f32, radius: f32, hf: Heightfield) -> Option<(f32, V3, V3, SurfaceKind)> {
+    let steps: u64 = 12
+    let dt = max_dist / steps.to_f32()
+    let prev_t = 0.0f32
+    let prev_s = 1.0e30f32
+    for i in 0..=steps {
+        let t = i.to_f32() * dt
+        let p = origin.add(dir.mul(t))
+        if p.x < hf.min_x || p.x > hf.max_x || p.z < hf.min_z || p.z > hf.max_z {
+            prev_t = t
+            prev_s = 1.0e30f32
+            continue
+        }
+        let (h, n, surf) = hf.sample(p.x, p.z)
+        let s = (p.y - h) * n.y - radius
+        if s <= 0.0f32 {
+            let hit_t = if i > 0 && prev_s > 0.0f32 && prev_s < 1.0e20f32 {
+                // Refine crossing with 5 bisection steps.
+                let lo = prev_t
+                let hi = t
+                for _ in 0u64..5u64 {
+                    let mid = 0.5f32 * (lo + hi)
+                    let mp = origin.add(dir.mul(mid))
+                    let (mh, mn, _) = hf.sample(mp.x, mp.z)
+                    if (mp.y - mh) * mn.y - radius <= 0.0f32 { hi = mid } else { lo = mid }
+                }
+                hi
+            } else {
+                t
+            }
+            let hp = origin.add(dir.mul(hit_t))
+            let (fh, fn_, fsurf) = hf.sample(hp.x, hp.z)
+            let _ = surf
+            return .Some((hit_t, v3(hp.x, fh, hp.z), fn_, fsurf))
+        }
+        prev_t = t
+        prev_s = s
+    }
+    .None
+}

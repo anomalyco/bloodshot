@@ -1,0 +1,486 @@
+/// Shared-cage mesh deformation, multi-scale sharp sheet-metal crease/fold
+/// field, boundary seam-peel flare, creased normal recomputation, and UV
+/// damage-mask baking (`Color2D`).
+namespace bloodshot
+
+/// Per-vertex damage channels in `[0, 1]` produced by `CrumpleCage.deform_mesh`.
+@derive(Copy)
+pub struct VertexDamage {
+    pub strain: f32 = 0.0
+    pub crease: f32 = 0.0
+    pub scrape: f32 = 0.0
+    pub dirt: f32 = 0.0
+}
+
+/// Options controlling `CrumpleCage.deform_mesh` (24 bytes).
+@derive(Copy)
+pub struct DeformOptions {
+    /// Peak amplitude (m) of the multi-scale sharp ridged/sawtooth fold field at `strain = 1`.
+    pub fold_amp: f32 = 0.024
+    /// Base spatial frequency (cycles/m) of sheet-metal creases.
+    pub fold_freq: f32 = 6.5
+    /// Optional outward seam-peel / panel-gap flare (m) on open boundary edges at `strain = 1`.
+    pub seam_flare: f32 = 0.0
+    /// Dihedral angle threshold (degrees) for `recompute_normals_creased` when `split_creases` is true.
+    pub crease_deg: f32 = 32.0
+    /// When `true`, splits vertices across sharp crease edges for hard specular breaks.
+    /// Leave `false` to preserve exact vertex count and topology for `DynamicMesh3D`.
+    pub split_creases: bool = false
+    /// When `true`, evaluates the fold field purely from rest position (not vertex normal)
+    /// so nested outer/inner meshes (e.g. roof and headliner) stay strictly ordered.
+    pub shared_fold: bool = true
+}
+
+/// Deformed mesh paired with 1:1 per-vertex damage attributes.
+pub struct DeformResult {
+    pub mesh: Mesh3D
+    pub damage: Vec<VertexDamage>
+}
+
+@derive(Copy)
+priv struct CageSample {
+    priv disp: V3
+    priv strain: f32
+    priv crease: f32
+    priv scrape: f32
+    priv dirt: f32
+    priv crush_dir: V3
+}
+
+@inline
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn CrumpleCage.sample_point(cage: CrumpleCage, snap: CrumpleSnapshot, p: V3) -> CageSample {
+    let lo = cage.config.min
+    let hi = cage.config.max
+    let sx = std.num.max<f32>(hi.x - lo.x, 1.0e-4f32)
+    let sy = std.num.max<f32>(hi.y - lo.y, 1.0e-4f32)
+    let sz = std.num.max<f32>(hi.z - lo.z, 1.0e-4f32)
+    let ux = clamp_f32((p.x - lo.x) / sx, 0.0f32, 1.0f32) * (cage.nx - 1).to_f32()
+    let uy = clamp_f32((p.y - lo.y) / sy, 0.0f32, 1.0f32) * (cage.ny - 1).to_f32()
+    let uz = clamp_f32((p.z - lo.z) / sz, 0.0f32, 1.0f32) * (cage.nz - 1).to_f32()
+    let x0 = std.num.min<u64>(std.f32.floor(ux).to_u64(), cage.nx - 2)
+    let y0 = std.num.min<u64>(std.f32.floor(uy).to_u64(), cage.ny - 2)
+    let z0 = std.num.min<u64>(std.f32.floor(uz).to_u64(), cage.nz - 2)
+    let fx = ux - x0.to_f32()
+    let fy = uy - y0.to_f32()
+    let fz = uz - z0.to_f32()
+
+    let disp = v3(0.0, 0.0, 0.0)
+    let cdir = v3(0.0, 0.0, 0.0)
+    let strain = 0.0f32
+    let crease = 0.0f32
+    let scrape = 0.0f32
+    let dirt = 0.0f32
+    for dz in 0u64..2u64 {
+        let wz = if dz == 0 { 1.0f32 - fz } else { fz }
+        for dy in 0u64..2u64 {
+            let wy = if dy == 0 { 1.0f32 - fy } else { fy }
+            for dx in 0u64..2u64 {
+                let wx = if dx == 0 { 1.0f32 - fx } else { fx }
+                let w = wx * wy * wz
+                if w <= 0.0f32 { continue }
+                let idx = crumple_node_index(cage, x0 + dx, y0 + dy, z0 + dz)
+                disp = disp.add(snap.disp[idx].mul(w))
+                cdir = cdir.add(snap.crush_dir[idx].mul(w))
+                strain += snap.strain[idx] * w
+                crease += snap.crease[idx] * w
+                scrape += snap.scrape[idx] * w
+                dirt += snap.dirt[idx] * w
+            }
+        }
+    }
+    CageSample {
+        disp
+        strain: clamp_f32(strain, 0.0f32, 1.0f32)
+        crease: clamp_f32(crease, 0.0f32, 1.0f32)
+        scrape: clamp_f32(scrape, 0.0f32, 1.0f32)
+        dirt: clamp_f32(dirt, 0.0f32, 1.0f32)
+        crush_dir: cdir
+    }
+}
+
+/// Asymmetric sharp sawtooth-ridge wave in `[-1, 1]` for stamped-steel creases.
+@inline
+priv fn ridge_fold_wave(u: f32) -> f32 {
+    let f = u - std.f32.floor(u)
+    // Peak at f = 0.32 gives crisp asymmetric kink rather than a smooth sine.
+    let v = if f < 0.32f32 { f / 0.32f32 } else { (1.0f32 - f) / 0.68f32 }
+    2.0f32 * v - 1.0f32
+}
+
+/// Multi-scale anisotropic sharp crease/fold field evaluated in the plane
+/// perpendicular to `fold_normal` (so moving inward along `fold_normal` between
+/// an outer roof shell and an inner headliner evaluates the exact same fold
+/// offset and cannot invert their ordering!).
+priv fn evaluate_sheet_fold(p: V3, crush_dir: V3, fold_normal: V3, freq: f32, seed: u32) -> (f32, f32) {
+    // Project p onto the tangent plane of fold_normal so thin nested layers move together.
+    let pt = p.sub(fold_normal.mul(p.dot(fold_normal)))
+    let cd_t = crush_dir.sub(fold_normal.mul(crush_dir.dot(fold_normal)))
+    let (tb1, tb2) = tangent_basis(fold_normal)
+    let ax1 = vector_unit_or(cd_t, tb1)
+    let ax2 = vector_unit_or(fold_normal.cross(ax1), tb2)
+    let u = pt.dot(ax1)
+    let v = pt.dot(ax2)
+    let ph0 = hash_unit_f32(seed ^ 0x1357_9bdfu32)
+    let ph1 = hash_unit_f32(seed ^ 0x2468_ace0u32)
+    let ph2 = hash_unit_f32(seed ^ 0xdead_beefu32)
+
+    // 3 anisotropic octaves: primary accordion ridge + diagonal kink + fine crinkle.
+    let w0 = ridge_fold_wave(u * freq + 0.18f32 * triangle_wave(v * freq * 0.35f32 + ph1) + ph0)
+    let w1 = ridge_fold_wave((u * 0.78f32 + v * 0.62f32) * freq * 1.9f32 + ph1)
+    let w2 = triangle_wave((u * 0.45f32 - v * 0.89f32) * freq * 3.7f32 + ph2)
+    let h = 0.62f32 * w0 + 0.26f32 * w1 + 0.12f32 * w2
+    // Sharpness peaks right on the ridge crests (|w| near 1).
+    let sharp = clamp_f32(0.65f32 * std.f32.abs(w0) + 0.35f32 * std.f32.abs(w1), 0.0f32, 1.0f32)
+    (h, sharp * sharp)
+}
+
+/// Detect vertices lying on at least one open boundary edge (referenced by 1 triangle).
+priv fn find_boundary_vertices(nv: u64, indices: Vec<u32>) -> Vec<bool> {
+    let counts = Map.new<u64, u32>()
+    let tris = indices.len() / 3
+    for t in 0..tris {
+        let i0 = indices[3 * t]
+        let i1 = indices[3 * t + 1]
+        let i2 = indices[3 * t + 2]
+        if i0.to_u64() >= nv || i1.to_u64() >= nv || i2.to_u64() >= nv { continue }
+        let pairs: [(u32, u32); 3] = [(i0, i1), (i1, i2), (i2, i0)]
+        for (a, b) in pairs {
+            let lo = if a < b { a.to_u64() } else { b.to_u64() }
+            let hi = if a < b { b.to_u64() } else { a.to_u64() }
+            let key = (lo << 32u64) | hi
+            let prev = counts.lookup(key) ?? 0u32
+            counts.insert(key, prev + 1u32)
+        }
+    }
+    let is_bnd = Vec.filled<bool>(nv, false)
+    for t in 0..tris {
+        let i0 = indices[3 * t]
+        let i1 = indices[3 * t + 1]
+        let i2 = indices[3 * t + 2]
+        if i0.to_u64() >= nv || i1.to_u64() >= nv || i2.to_u64() >= nv { continue }
+        let pairs: [(u32, u32); 3] = [(i0, i1), (i1, i2), (i2, i0)]
+        for (a, b) in pairs {
+            let lo = if a < b { a.to_u64() } else { b.to_u64() }
+            let hi = if a < b { b.to_u64() } else { a.to_u64() }
+            let key = (lo << 32u64) | hi
+            if (counts.lookup(key) ?? 0u32) == 1u32 {
+                is_bnd[a.to_u64()] = true
+                is_bnd[b.to_u64()] = true
+            }
+        }
+    }
+    is_bnd
+}
+
+/// Deform `rest` through a shared `CrumpleSnapshot`, returning the deformed
+/// `Mesh3D` and 1:1 `VertexDamage` attributes.
+pub fn CrumpleCage.deform_mesh(
+    cage: CrumpleCage,
+    snap: CrumpleSnapshot,
+    rest: Mesh3D,
+    options: DeformOptions,
+) -> DeformResult {
+    let nv = rest.positions.len()
+    let expected = cage.nx * cage.ny * cage.nz
+    if nv == 0 || snap.disp.len() < expected {
+        return DeformResult {
+            mesh: Mesh3D {
+                positions: rest.positions.clone()
+                normals: rest.normals.clone()
+                uvs: rest.uvs.clone()
+                indices: rest.indices.clone()
+            }
+            damage: Vec.filled<VertexDamage>(nv, VertexDamage {})
+        }
+    }
+    let center = cage.config.min.add(cage.config.max).mul(0.5f32)
+    let half = cage.config.max.sub(cage.config.min).mul(0.5f32)
+    let hx = std.num.max<f32>(half.x, 1.0e-3f32)
+    let hy = std.num.max<f32>(half.y, 1.0e-3f32)
+    let hz = std.num.max<f32>(half.z, 1.0e-3f32)
+    let use_flare = options.seam_flare > 1.0e-5f32
+    let is_bnd = if use_flare { find_boundary_vertices(nv, rest.indices) } else { [] }
+    let has_n = rest.normals.len() == nv
+    let positions = Vec.with_capacity<V3>(nv)
+    let damage = Vec.with_capacity<VertexDamage>(nv)
+    let any_moved = false
+
+    for i in 0..nv {
+        let p = rest.positions[i]
+        let s = cage.sample_point(snap, p)
+        let out_p = p.add(s.disp)
+        let crease_v = s.crease
+        if s.disp.dot(s.disp) > 0.0f32 { any_moved = true }
+
+        if s.strain > 1.0e-4f32 && (options.fold_amp > 1.0e-6f32 || use_flare) {
+            // Dominant normalized cage-box outward axis keeps paired outer/inner shells aligned.
+            let rel = p.sub(center)
+            let nx = rel.x / hx
+            let ny = rel.y / hy
+            let nz = rel.z / hz
+            let ax = std.f32.abs(nx)
+            let ay = std.f32.abs(ny)
+            let az = std.f32.abs(nz)
+            let cage_out = if ay >= ax && ay >= az {
+                v3(0.0, if ny >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0)
+            } else if ax >= az {
+                v3(if nx >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0, 0.0)
+            } else {
+                v3(0.0, 0.0, if nz >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+            }
+            let fold_n = if options.shared_fold || !has_n {
+                cage_out
+            } else {
+                vector_unit_or(rest.normals[i], cage_out)
+            }
+            if options.fold_amp > 1.0e-6f32 {
+                // In shared_fold mode, also sample strain at the outer face projection so
+                // outer shell and inner headliner get the exact same fold amplitude.
+                let fold_strain = if options.shared_fold {
+                    let face_p = v3(
+                        if cage_out.x != 0.0f32 { center.x + cage_out.x * hx } else { p.x },
+                        if cage_out.y != 0.0f32 { center.y + cage_out.y * hy } else { p.y },
+                        if cage_out.z != 0.0f32 { center.z + cage_out.z * hz } else { p.z },
+                    )
+                    cage.sample_point(snap, face_p).strain
+                } else {
+                    s.strain
+                }
+                let (fh, fsharp) = evaluate_sheet_fold(p, s.crush_dir, fold_n, options.fold_freq, cage.config.seed)
+                out_p = out_p.add(fold_n.mul(fh * options.fold_amp * fold_strain))
+                crease_v = clamp_f32(std.num.max<f32>(crease_v, fsharp * s.strain), 0.0f32, 1.0f32)
+                any_moved = true
+            }
+            if use_flare && is_bnd[i] {
+                let flare = options.seam_flare * s.strain * (0.5f32 + 0.5f32 * crease_v)
+                out_p = out_p.add(fold_n.mul(flare))
+                any_moved = true
+            }
+        }
+        positions.push(out_p)
+        damage.push(VertexDamage { strain: s.strain, crease: crease_v, scrape: s.scrape, dirt: s.dirt })
+    }
+
+    let mesh = Mesh3D {
+        positions
+        normals: rest.normals.clone()
+        uvs: rest.uvs.clone()
+        indices: rest.indices.clone()
+    }
+    if !any_moved && !options.split_creases {
+        return DeformResult { mesh, damage }
+    }
+    if options.split_creases {
+        let (split_m, split_d) = recompute_creased_with_damage(mesh, damage, options.crease_deg)
+        DeformResult { mesh: split_m, damage: split_d }
+    } else {
+        mesh_recompute_normals(mut mesh)
+        DeformResult { mesh, damage }
+    }
+}
+
+/// Recompute vertex normals, keeping smooth area-weighted shading across edges
+/// whose dihedral angle is `<= crease_deg` and splitting vertices across sharper
+/// buckling creases for crisp specular-catching hard edges.
+pub fn recompute_normals_creased(mesh: Mesh3D, crease_deg: f32) -> Mesh3D {
+    let empty: Vec<VertexDamage> = []
+    let (out, _) = recompute_creased_with_damage(mesh, empty, crease_deg)
+    out
+}
+
+priv fn recompute_creased_with_damage(
+    mesh: Mesh3D,
+    damage: Vec<VertexDamage>,
+    crease_deg: f32,
+) -> (Mesh3D, Vec<VertexDamage>) {
+    let nv = mesh.positions.len()
+    let tris = mesh.indices.len() / 3
+    let has_uv = mesh.uvs.len() == nv
+    let has_dmg = damage.len() == nv
+    if nv == 0 || tris == 0 {
+        return (
+            Mesh3D {
+                positions: mesh.positions.clone()
+                normals: mesh.normals.clone()
+                uvs: mesh.uvs.clone()
+                indices: mesh.indices.clone()
+            },
+            damage.clone(),
+        )
+    }
+    let cos_thresh = std.f32.cos(clamp_f32(crease_deg, 0.0f32, 180.0f32) * (std.f32.PI / 180.0f32))
+
+    // Face normals (area-weighted and unit).
+    let fn_area = Vec.with_capacity<V3>(tris)
+    let fn_unit = Vec.with_capacity<V3>(tris)
+    let deg = Vec.filled<u64>(nv, 0u64)
+    for t in 0..tris {
+        let i0 = mesh.indices[3 * t].to_u64()
+        let i1 = mesh.indices[3 * t + 1].to_u64()
+        let i2 = mesh.indices[3 * t + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            fn_area.push(v3(0.0, 0.0, 0.0))
+            fn_unit.push(v3(0.0, 1.0, 0.0))
+            continue
+        }
+        let cr = mesh.positions[i1].sub(mesh.positions[i0]).cross(mesh.positions[i2].sub(mesh.positions[i0]))
+        fn_area.push(cr)
+        fn_unit.push(vector_unit_or(cr, v3(0.0, 1.0, 0.0)))
+        deg[i0] += 1
+        deg[i1] += 1
+        deg[i2] += 1
+    }
+
+    // CSR adjacency: vertex -> incident triangles.
+    let offsets = Vec.filled<u64>(nv + 1, 0u64)
+    for v in 0..nv { offsets[v + 1] = offsets[v] + deg[v] }
+    let cursor = offsets.clone()
+    let adj = Vec.filled<u32>(offsets[nv], 0u32)
+    for t in 0..tris {
+        for k in 0u64..3u64 {
+            let vi = mesh.indices[3 * t + k].to_u64()
+            if vi < nv {
+                adj[cursor[vi]] = t.to_u32()
+                cursor[vi] += 1
+            }
+        }
+    }
+
+    // Emit one smooth-group vertex per distinct corner normal.
+    let out_pos = Vec.with_capacity<V3>(nv)
+    let out_nrm = Vec.with_capacity<V3>(nv)
+    let out_uv = Vec.with_capacity<UV3D>(nv)
+    let out_dmg = Vec.with_capacity<VertexDamage>(if has_dmg { nv } else { 0 })
+    let out_idx = Vec.with_capacity<u32>(tris * 3)
+    // Track emitted output vertices per original vertex (first + linked list).
+    let head = Vec.filled<Option<u32>>(nv, .None)
+    let next_emit: Vec<Option<u32>> = []
+
+    for t in 0..tris {
+        let tn = fn_unit[t]
+        for k in 0u64..3u64 {
+            let vi = mesh.indices[3 * t + k].to_u64()
+            if vi >= nv {
+                out_idx.push(0u32)
+                continue
+            }
+            let acc = v3(0.0, 0.0, 0.0)
+            for a in offsets[vi]..offsets[vi + 1] {
+                let ot = adj[a].to_u64()
+                if fn_unit[ot].dot(tn) >= cos_thresh {
+                    acc = acc.add(fn_area[ot])
+                }
+            }
+            let cn = vector_unit_or(acc, tn)
+            // Reuse an already-emitted vertex for `vi` if its normal matches closely.
+            let found: Option<u32> = .None
+            let cur = head[vi]
+            while cur is .Some(ei) {
+                if out_nrm[ei.to_u64()].dot(cn) > 0.99995f32 {
+                    found = .Some(ei)
+                    break
+                }
+                cur = next_emit[ei.to_u64()]
+            }
+            match found {
+                .Some(ei) => out_idx.push(ei)
+                .None => {
+                    let ni = out_pos.len().to_u32()
+                    out_pos.push(mesh.positions[vi])
+                    out_nrm.push(cn)
+                    out_uv.push(if has_uv { mesh.uvs[vi] } else { UV3D { u: 0.0, v: 0.0 } })
+                    if has_dmg { out_dmg.push(damage[vi]) }
+                    next_emit.push(head[vi])
+                    head[vi] = .Some(ni)
+                    out_idx.push(ni)
+                }
+            }
+        }
+    }
+
+    (Mesh3D { positions: out_pos, normals: out_nrm, uvs: out_uv, indices: out_idx }, out_dmg)
+}
+
+/// Rasterize per-vertex `VertexDamage` into a linear `Color2D` UV mask
+/// (`R = strain`, `G = crease`, `B = scrape`, `A = dirt`), using OBJ bottom-left
+/// UVs mapped to top-left image rows, with a 1-texel seam gutter dilation.
+pub fn bake_damage_mask(mesh: Mesh3D, damage: [VertexDamage], width: u32, height: u32) -> Color2D {
+    let out = Color2D.zeros(width, height)
+    let nv = mesh.positions.len()
+    if width == 0u32 || height == 0u32 || mesh.uvs.len() != nv || damage.len != nv {
+        return out
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let covered = Vec.filled<bool>(w * h, false)
+    let tris = mesh.indices.len() / 3
+    for t in 0..tris {
+        let i0 = mesh.indices[3 * t].to_u64()
+        let i1 = mesh.indices[3 * t + 1].to_u64()
+        let i2 = mesh.indices[3 * t + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let x0 = mesh.uvs[i0].u * wf
+        let y0 = (1.0f32 - mesh.uvs[i0].v) * hf
+        let x1 = mesh.uvs[i1].u * wf
+        let y1 = (1.0f32 - mesh.uvs[i1].v) * hf
+        let x2 = mesh.uvs[i2].u * wf
+        let y2 = (1.0f32 - mesh.uvs[i2].v) * hf
+        let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if std.f32.abs(area) < 1.0e-6f32 { continue }
+        let inv_a = 1.0f32 / area
+        let min_x = std.num.max<i64>(std.f32.floor(std.num.min<f32>(x0, std.num.min<f32>(x1, x2))).to_i64(), 0i64)
+        let max_x = std.num.min<i64>(std.f32.ceil(std.num.max<f32>(x0, std.num.max<f32>(x1, x2))).to_i64(), w.to_i64() - 1i64)
+        let min_y = std.num.max<i64>(std.f32.floor(std.num.min<f32>(y0, std.num.min<f32>(y1, y2))).to_i64(), 0i64)
+        let max_y = std.num.min<i64>(std.f32.ceil(std.num.max<f32>(y0, std.num.max<f32>(y1, y2))).to_i64(), h.to_i64() - 1i64)
+        if min_x > max_x || min_y > max_y { continue }
+        let d0 = damage[i0]
+        let d1 = damage[i1]
+        let d2 = damage[i2]
+        for py in min_y..=max_y {
+            let cy = py.to_f32() + 0.5f32
+            for px in min_x..=max_x {
+                let cx = px.to_f32() + 0.5f32
+                let b0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_a
+                let b1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_a
+                let b2 = 1.0f32 - b0 - b1
+                if b0 >= -0.001f32 && b1 >= -0.001f32 && b2 >= -0.001f32 {
+                    let idx = py.to_u64() * w + px.to_u64()
+                    out.r[idx] = clamp_f32(b0 * d0.strain + b1 * d1.strain + b2 * d2.strain, 0.0f32, 1.0f32)
+                    out.g[idx] = clamp_f32(b0 * d0.crease + b1 * d1.crease + b2 * d2.crease, 0.0f32, 1.0f32)
+                    out.b[idx] = clamp_f32(b0 * d0.scrape + b1 * d1.scrape + b2 * d2.scrape, 0.0f32, 1.0f32)
+                    out.a[idx] = clamp_f32(b0 * d0.dirt + b1 * d1.dirt + b2 * d2.dirt, 0.0f32, 1.0f32)
+                    covered[idx] = true
+                }
+            }
+        }
+    }
+    // 1-texel gutter dilation for clean mip filtering across UV island borders.
+    let src_r = out.r.clone()
+    let src_g = out.g.clone()
+    let src_b = out.b.clone()
+    let src_a = out.a.clone()
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x
+            if covered[idx] { continue }
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let sa = 0.0f32
+            let cnt = 0u32
+            if x > 0 && covered[idx - 1] { sr += src_r[idx - 1]; sg += src_g[idx - 1]; sb += src_b[idx - 1]; sa += src_a[idx - 1]; cnt += 1u32 }
+            if x + 1 < w && covered[idx + 1] { sr += src_r[idx + 1]; sg += src_g[idx + 1]; sb += src_b[idx + 1]; sa += src_a[idx + 1]; cnt += 1u32 }
+            if y > 0 && covered[idx - w] { sr += src_r[idx - w]; sg += src_g[idx - w]; sb += src_b[idx - w]; sa += src_a[idx - w]; cnt += 1u32 }
+            if y + 1 < h && covered[idx + w] { sr += src_r[idx + w]; sg += src_g[idx + w]; sb += src_b[idx + w]; sa += src_a[idx + w]; cnt += 1u32 }
+            if cnt > 0u32 {
+                let inv = 1.0f32 / cnt.to_f32()
+                out.r[idx] = sr * inv
+                out.g[idx] = sg * inv
+                out.b[idx] = sb * inv
+                out.a[idx] = sa * inv
+            }
+        }
+    }
+    out
+}

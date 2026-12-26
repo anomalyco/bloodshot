@@ -1,0 +1,513 @@
+/// N-wheel swept-sphere vehicle suspension and Pacejka-lite combined-slip tire
+/// solver. Wheels cast against static planes, heightfields, static BVH triangle
+/// meshes (ramps), and other dynamic bodies' OBBs with equal-and-opposite
+/// reaction forces so one vehicle can ride across another's trunk or roof.
+namespace bloodshot
+
+/// One wheel/corner suspension specification in the chassis body's local frame.
+pub struct WheelSpec {
+    /// Suspension top mount point in chassis-local space (m).
+    pub mount_local: V3
+    /// Suspension travel direction in chassis-local space (typically `(0, -1, 0)`).
+    pub down_local: V3 = V3 { x: 0.0, y: -1.0, z: 0.0 }
+    /// Unsteered wheel rolling forward direction in chassis-local space.
+    pub forward_local: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub radius: f32 = 0.34
+    pub width: f32 = 0.22
+    /// Unloaded suspension length from mount to wheel hub (m).
+    pub rest_length: f32 = 0.32
+    /// Maximum compression before hitting the hard bump-stop (m).
+    pub max_compression: f32 = 0.24
+    /// Linear spring rate (N/m).
+    pub spring_k: f32 = 34000.0
+    /// Cubic progressive spring rate (N/m^3).
+    pub progressive_k: f32 = 220000.0
+    /// Compression (bump) damping (N*s/m).
+    pub damper_bump: f32 = 3800.0
+    /// Extension (rebound) damping (N*s/m).
+    pub damper_rebound: f32 = 4600.0
+    /// Hard bump-stop stiffness engaged in the last 15% of travel (N/m).
+    pub bump_stop_k: f32 = 180000.0
+    /// Wheel rotational inertia about its spin axle (kg*m^2).
+    pub inertia: f32 = 1.4
+    pub driven: bool = true
+    pub steerable: bool = false
+    pub brake_bias: f32 = 1.0
+    pub grip: f32 = 1.0
+    /// Optional `RigidJoint` index; when that joint breaks, the wheel detaches.
+    pub joint: Option<u32> = .None
+    /// Optional sibling wheel index on the same axle for anti-roll bar coupling.
+    pub anti_roll_pair: Option<u32> = .None
+    /// Anti-roll bar stiffness (N/m of differential compression).
+    pub anti_roll_k: f32 = 8000.0
+}
+
+/// Instantaneous driver controls for a `VehicleRig`.
+@derive(Copy)
+pub struct VehicleInput {
+    /// Drive throttle in `[-1, 1]`.
+    pub throttle: f32 = 0.0
+    /// Service brake in `[0, 1]`.
+    pub brake: f32 = 0.0
+    /// Handbrake (applied to non-steerable wheels) in `[0, 1]`.
+    pub handbrake: f32 = 0.0
+    /// Steering angle (rad, positive turns left about `+Y`).
+    pub steer_rad: f32 = 0.0
+}
+
+/// Time-keyed driver control entry for deterministic `RigidWorld.bake` runs.
+@derive(Copy)
+pub struct VehicleInputKey {
+    pub t: f32
+    pub input: VehicleInput
+}
+
+/// N-wheel vehicle attached to a chassis rigid body.
+pub struct VehicleRig {
+    pub chassis: u32
+    pub wheels: Vec<WheelSpec>
+    /// Total peak drive torque (N*m) split evenly across attached driven wheels.
+    pub max_drive_torque: f32 = 2800.0
+    /// Peak brake torque (N*m) per wheel (multiplied by `WheelSpec.brake_bias`).
+    pub max_brake_torque: f32 = 4500.0
+    pub input: VehicleInput = VehicleInput {}
+    /// Optional sorted input schedule; when non-empty, overrides `input` during stepping.
+    pub input_keys: Vec<VehicleInputKey> = []
+}
+
+/// Per-wheel telemetry sample recorded in `RigidTrack`.
+pub struct WheelSample {
+    pub t: f32 = 0.0
+    pub vehicle: u32 = 0
+    pub wheel: u32 = 0
+    pub grounded: bool = false
+    pub detached: bool = false
+    pub compression: f32 = 0.0
+    pub contact_point: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub contact_normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub surface: SurfaceKind = .Asphalt
+    pub normal_load: f32 = 0.0
+    pub long_slip: f32 = 0.0
+    pub lat_slip: f32 = 0.0
+    pub slip_speed: f32 = 0.0
+    pub spin_angle: f32 = 0.0
+    pub omega: f32 = 0.0
+    pub steer_rad: f32 = 0.0
+    pub width: f32 = 0.22
+    pub forward: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub hit_body: Option<u32> = .None
+}
+
+priv struct WheelRuntime {
+    priv prev_compression: f32 = 0.0
+    priv omega: f32 = 0.0
+    priv spin_angle: f32 = 0.0
+    priv detached: bool = false
+    priv last: WheelSample = WheelSample {}
+}
+
+priv struct VehicleState {
+    priv rig: VehicleRig
+    priv runtime: Vec<WheelRuntime>
+}
+
+@derive(Copy)
+priv struct WheelHit {
+    priv hit: bool = false
+    priv length: f32 = 0.0
+    priv point: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv surface: SurfaceKind = .Asphalt
+    priv body: Option<u32> = .None
+}
+
+priv fn vehicle_state_new(move rig: VehicleRig, vehicle_idx: u32) -> VehicleState {
+    let n = rig.wheels.len()
+    let runtime = Vec.with_capacity<WheelRuntime>(n)
+    for i in 0..n {
+        let w = rig.wheels[i].width
+        runtime.push(WheelRuntime {
+            last: WheelSample { vehicle: vehicle_idx, wheel: i.to_u32(), width: w }
+        })
+    }
+    VehicleState { rig, runtime }
+}
+
+priv fn sample_vehicle_input(rig: VehicleRig, t: f32) -> VehicleInput {
+    let n = rig.input_keys.len()
+    if n == 0 { return rig.input }
+    if t <= rig.input_keys[0].t { return rig.input_keys[0].input }
+    if t >= rig.input_keys[n - 1].t { return rig.input_keys[n - 1].input }
+    for i in 0..(n - 1) {
+        let k0 = rig.input_keys[i]
+        let k1 = rig.input_keys[i + 1]
+        if t >= k0.t && t <= k1.t {
+            let span = k1.t - k0.t
+            let u = if span > 1.0e-6f32 { (t - k0.t) / span } else { 0.0f32 }
+            return VehicleInput {
+                throttle: k0.input.throttle + (k1.input.throttle - k0.input.throttle) * u
+                brake: k0.input.brake + (k1.input.brake - k0.input.brake) * u
+                handbrake: k0.input.handbrake + (k1.input.handbrake - k0.input.handbrake) * u
+                steer_rad: k0.input.steer_rad + (k1.input.steer_rad - k0.input.steer_rad) * u
+            }
+        }
+    }
+    rig.input_keys[n - 1].input
+}
+
+/// Pacejka-lite normalized tire force curve (peaks near slip ~ 0.18, gentle falloff at lockup).
+@inline
+priv fn pacejka_lite(slip: f32) -> f32 {
+    let s = std.num.max<f32>(slip, 0.0f32)
+    std.f32.sin(1.35f32 * std.f32.atan(8.0f32 * s))
+}
+
+priv fn cast_wheel(
+    world: RigidWorld,
+    chassis: u32,
+    mount: V3,
+    down: V3,
+    rest_len: f32,
+    radius: f32,
+) -> WheelHit {
+    // Start slightly above the mount so a deeply compressed wheel never begins inside a ramp/roof.
+    let margin = std.num.max<f32>(radius * 0.45f32, 0.12f32)
+    let origin = mount.sub(down.mul(margin))
+    let max_dist = rest_len + margin
+    let best = WheelHit { length: max_dist + 1.0f32 }
+
+    // 1. Static planes.
+    for p in world.planes {
+        let n = vector_unit_or(p.normal, v3(0.0, 1.0, 0.0))
+        let nd = down.dot(n)
+        if nd < -1.0e-5f32 {
+            let d0 = origin.dot(n) - p.offset - radius
+            let t = if d0 <= 0.0f32 { 0.0f32 } else { -d0 / nd }
+            if t >= 0.0f32 && t <= max_dist && t < best.length {
+                let c = origin.add(down.mul(t))
+                best = WheelHit {
+                    hit: true
+                    length: t
+                    point: c.sub(n.mul(radius))
+                    normal: n
+                    surface: p.surface
+                    body: .None
+                }
+            }
+        }
+    }
+
+    // 2. Heightfield.
+    if world.heightfield is .Some(hf) {
+        if sphere_cast_heightfield(origin, down, max_dist, radius, hf) is .Some((t, pt, n, surf)) {
+            if t < best.length && down.dot(n) < -0.05f32 {
+                best = WheelHit { hit: true, length: t, point: pt, normal: n, surface: surf, body: .None }
+            }
+        }
+    }
+
+    // 3. Static triangle meshes (ramps, curbs, barriers).
+    for i in 0..world.trimeshes.len() {
+        if sphere_cast_trimesh(origin, down, max_dist, radius, world.trimeshes[i]) is .Some((t, pt, n)) {
+            if t < best.length && down.dot(n) < -0.05f32 {
+                best = WheelHit {
+                    hit: true
+                    length: t
+                    point: pt
+                    normal: n
+                    surface: world.trimeshes[i].surface
+                    body: .None
+                }
+            }
+        }
+    }
+
+    // 4. Other bodies' OBBs (e.g. riding across a parked cruiser's trunk/roof!).
+    let end = origin.add(down.mul(max_dist))
+    let ray_box = bounds_expanded(RigidAabb {
+        min: v3(std.num.min<f32>(origin.x, end.x), std.num.min<f32>(origin.y, end.y), std.num.min<f32>(origin.z, end.z))
+        max: v3(std.num.max<f32>(origin.x, end.x), std.num.max<f32>(origin.y, end.y), std.num.max<f32>(origin.z, end.z))
+    }, radius + 0.02f32)
+
+    for bi in 0..world.bodies.len() {
+        let bid = bi.to_u32()
+        if bid == chassis { continue }
+        if !bounds_overlaps(world.bodies[bi].aabb, ray_box) { continue }
+        if world_pair_ignored(world, chassis, bid) { continue }
+        let bp = world.bodies[bi].pos
+        let bq = world.bodies[bi].rot
+        for col in world.bodies[bi].colliders {
+            if col.shape is .Obb { half } {
+                let obb = world_obb_from_pose(bp, bq, col, half)
+                if sphere_cast_obb(origin, down, max_dist, radius, obb) is .Some((t, pt, n)) {
+                    if t < best.length && down.dot(n) < -0.1f32 {
+                        best = WheelHit {
+                            hit: true
+                            length: t
+                            point: pt
+                            normal: n
+                            surface: col.surface
+                            body: .Some(bid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best.hit {
+        best.length = best.length - margin
+    }
+    best
+}
+
+priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
+    let nv = world.vehicles.len()
+    if nv == 0 { return }
+    let t = world.time
+    for vi in 0..nv {
+        let ci = world.vehicles[vi].rig.chassis.to_u64()
+        if ci >= world.bodies.len() || world.bodies[ci].is_static { continue }
+        let inp = sample_vehicle_input(world.vehicles[vi].rig, t)
+        let active_input = std.f32.abs(inp.throttle) > 1.0e-3f32 || std.f32.abs(inp.steer_rad) > 1.0e-3f32
+        if active_input {
+            world.bodies[ci].sleeping = false
+            world.bodies[ci].sleep_timer = 0.0f32
+        }
+        let nw = world.vehicles[vi].rig.wheels.len()
+        let c_pos = world.bodies[ci].pos
+        let c_rot = world.bodies[ci].rot
+        let c_id = world.vehicles[vi].rig.chassis
+
+        // Pass 1: cast all wheels and collect compressions (needed for anti-roll bar).
+        let hits = Vec.with_capacity<WheelHit>(nw)
+        let comps = Vec.filled<f32>(nw, 0.0f32)
+        let downs = Vec.with_capacity<V3>(nw)
+        let driven_count: u64 = 0
+        for wi in 0..nw {
+            let ws = world.vehicles[vi].rig.wheels[wi].clone()
+            let is_det = world.vehicles[vi].runtime[wi].detached || (match ws.joint {
+                .Some(ji) => ji.to_u64() < world.joints.len() && world.joints[ji.to_u64()].broken
+                .None => false
+            })
+            world.vehicles[vi].runtime[wi].detached = is_det
+            let down = vector_unit_or(c_rot.rotate(ws.down_local), v3(0.0, -1.0, 0.0))
+            downs.push(down)
+            if is_det {
+                hits.push(WheelHit {})
+                continue
+            }
+            if ws.driven { driven_count += 1 }
+            let mount = c_pos.add(c_rot.rotate(ws.mount_local))
+            let hit = cast_wheel(world, c_id, mount, down, ws.rest_length, ws.radius)
+            if hit.hit {
+                comps[wi] = std.num.max<f32>(ws.rest_length - hit.length, 0.0f32)
+            }
+            hits.push(hit)
+        }
+
+        let drive_per_wheel = if driven_count > 0 {
+            clamp_f32(inp.throttle, -1.0f32, 1.0f32) * world.vehicles[vi].rig.max_drive_torque / driven_count.to_f32()
+        } else {
+            0.0f32
+        }
+        let max_brake = world.vehicles[vi].rig.max_brake_torque
+
+        // Pass 2: suspension, anti-roll, bump-stop, and Pacejka-lite tire forces.
+        for wi in 0..nw {
+            let ws = world.vehicles[vi].rig.wheels[wi].clone()
+            let steer = if ws.steerable { inp.steer_rad } else { 0.0f32 }
+            let down = downs[wi]
+            let up = down.mul(-1.0f32)
+            let fwd_base = vector_unit_or(c_rot.rotate(ws.forward_local), v3(0.0, 0.0, 1.0))
+            let fwd_steer = RigidQuat.from_axis_angle(up, steer).rotate(fwd_base)
+
+            if world.vehicles[vi].runtime[wi].detached {
+                world.vehicles[vi].runtime[wi].last = WheelSample {
+                    t
+                    vehicle: vi.to_u32()
+                    wheel: wi.to_u32()
+                    detached: true
+                    width: ws.width
+                    forward: fwd_steer
+                }
+                continue
+            }
+
+            let omega = world.vehicles[vi].runtime[wi].omega
+            let spin = world.vehicles[vi].runtime[wi].spin_angle
+            let w_inertia = std.num.max<f32>(ws.inertia, 0.05f32)
+            let t_drive = if ws.driven { drive_per_wheel } else { 0.0f32 }
+            let brake_frac = clamp_f32(
+                inp.brake * ws.brake_bias + (if !ws.steerable { inp.handbrake } else { 0.0f32 }),
+                0.0f32,
+                1.0f32,
+            )
+            let t_brake = brake_frac * max_brake
+            let hit = hits[wi]
+
+            if !hit.hit {
+                // Airborne wheel: spin freely under drive/brake torque.
+                omega += (t_drive / w_inertia) * dt
+                let max_dw = (t_brake / w_inertia) * dt
+                if std.f32.abs(omega) <= max_dw { omega = 0.0f32 }
+                else if omega > 0.0f32 { omega -= max_dw }
+                else { omega += max_dw }
+                omega = clamp_f32(omega, -250.0f32, 250.0f32)
+                spin += omega * dt
+                world.vehicles[vi].runtime[wi].omega = omega
+                world.vehicles[vi].runtime[wi].spin_angle = spin
+                world.vehicles[vi].runtime[wi].prev_compression = 0.0f32
+                world.vehicles[vi].runtime[wi].last = WheelSample {
+                    t
+                    vehicle: vi.to_u32()
+                    wheel: wi.to_u32()
+                    spin_angle: spin
+                    omega
+                    steer_rad: steer
+                    width: ws.width
+                    forward: fwd_steer
+                }
+                continue
+            }
+
+            let comp = comps[wi]
+            let prev_c = world.vehicles[vi].runtime[wi].prev_compression
+            let c_vel = clamp_f32((comp - prev_c) / dt, -25.0f32, 25.0f32)
+            let f_spring = ws.spring_k * comp + ws.progressive_k * comp * comp * comp
+            let f_damp = (if c_vel >= 0.0f32 { ws.damper_bump } else { ws.damper_rebound }) * c_vel
+            let f_arb = match ws.anti_roll_pair {
+                .Some(pi) => if pi.to_u64() < nw { ws.anti_roll_k * (comp - comps[pi.to_u64()]) } else { 0.0f32 }
+                .None => 0.0f32
+            }
+            let stop_start = ws.max_compression * 0.85f32
+            let f_stop = if comp > stop_start {
+                ws.bump_stop_k * (comp - stop_start)
+            } else {
+                0.0f32
+            }
+            let f_susp = std.num.max<f32>(f_spring + f_damp + f_arb + f_stop, 0.0f32)
+
+            // Relative velocity at contact patch.
+            let n = hit.normal
+            let vc = rigid_body_vel_at(world.bodies[ci], hit.point)
+            let vb = match hit.body {
+                .Some(bi) => rigid_body_vel_at(world.bodies[bi.to_u64()], hit.point)
+                .None => v3(0.0, 0.0, 0.0)
+            }
+            let rv = vc.sub(vb)
+
+            // Hard bump-stop bottom-out impulse when fully compressed and still closing.
+            let bump_imp = 0.0f32
+            if comp >= ws.max_compression {
+                let vn = rv.dot(n)
+                if vn < -0.2f32 {
+                    let im_b = match hit.body { .Some(bi) => world.bodies[bi.to_u64()].inv_mass, .None => 0.0f32 }
+                    let eff_m = 1.0f32 / std.num.max<f32>(world.bodies[ci].inv_mass + im_b, 1.0e-6f32)
+                    bump_imp = (-vn) * eff_m * 0.22f32
+                }
+            }
+
+            let normal_load = f_susp * std.num.max<f32>(up.dot(n), 0.25f32) + bump_imp / dt
+
+            // Project steered forward/right onto the contact plane.
+            let fwd_p = fwd_steer.sub(n.mul(fwd_steer.dot(n)))
+            let fwd = vector_unit_or(fwd_p, tangent_basis(n).0)
+            let right = vector_unit_or(fwd.cross(n), tangent_basis(n).1)
+
+            let v_long = rv.dot(fwd)
+            let v_lat = rv.dot(right)
+            let r = std.num.max<f32>(ws.radius, 0.05f32)
+            let v_sx = omega * r - v_long
+            let v_sy = -v_lat
+            let slip_speed = std.f32.sqrt(v_sx * v_sx + v_sy * v_sy)
+
+            let denom_x = std.num.max<f32>(std.f32.abs(v_long), std.num.max<f32>(std.f32.abs(omega * r), 0.75f32))
+            let denom_y = std.num.max<f32>(std.f32.abs(v_long), 0.75f32)
+            let kappa = clamp_f32(v_sx / denom_x, -4.0f32, 4.0f32)
+            let alpha = clamp_f32(v_sy / denom_y, -4.0f32, 4.0f32)
+            let s_comb = std.f32.sqrt(kappa * kappa + alpha * alpha)
+
+            let sp = hit.surface.params()
+            let mu = sp.static_friction * std.num.max<f32>(ws.grip, 0.0f32)
+            let f_mag = mu * normal_load * pacejka_lite(s_comb)
+            let (f_long, f_lat) = if s_comb > 1.0e-5f32 {
+                (f_mag * (kappa / s_comb), f_mag * (alpha / s_comb))
+            } else {
+                (0.0f32, 0.0f32)
+            }
+
+            // Clamp low-speed tire impulse to prevent parked-car oscillation.
+            let corner_mass = world.bodies[ci].mass / std.num.max<f32>(nw.to_f32(), 1.0f32)
+            let max_lat_f = std.f32.abs(v_lat) * corner_mass / dt
+            if std.f32.abs(f_lat) > max_lat_f && std.f32.abs(v_lat) < 0.8f32 {
+                f_lat = clamp_f32(f_lat, -max_lat_f, max_lat_f)
+            }
+            if std.f32.abs(t_drive) < 1.0e-2f32 && std.f32.abs(v_long) < 0.8f32 {
+                let max_long_f = std.f32.abs(v_long) * corner_mass / dt
+                f_long = clamp_f32(f_long, -max_long_f, max_long_f)
+            }
+
+            // Soft-ground rolling resistance (sand/dirt/gravel sinkage).
+            let f_roll = if sp.sinkage > 0.0f32 && std.f32.abs(v_long) > 0.05f32 {
+                let dir_s = if v_long > 0.0f32 { -1.0f32 } else { 1.0f32 }
+                dir_s * normal_load * sp.sinkage * 0.65f32
+            } else {
+                0.0f32
+            }
+
+            // Update wheel spin with drive, tire reaction, and non-reversing brake torque.
+            omega += ((t_drive - f_long * r) / w_inertia) * dt
+            let max_dw = (t_brake / w_inertia) * dt
+            if std.f32.abs(omega) <= max_dw { omega = 0.0f32 }
+            else if omega > 0.0f32 { omega -= max_dw }
+            else { omega += max_dw }
+            omega = clamp_f32(omega, -250.0f32, 250.0f32)
+            spin += omega * dt
+
+            // Apply equal-and-opposite impulse to chassis and any hit dynamic body.
+            let total_force = n.mul(f_susp).add(fwd.mul(f_long + f_roll)).add(right.mul(f_lat))
+            let total_imp = total_force.mul(dt).add(n.mul(bump_imp))
+            if vector_finite(total_imp) && !world.bodies[ci].sleeping {
+                let ra = hit.point.sub(world.bodies[ci].pos)
+                let rb = match hit.body {
+                    .Some(bi) => {
+                        let k = bi.to_u64()
+                        if !world.bodies[k].is_static {
+                            world.bodies[k].sleeping = false
+                            world.bodies[k].sleep_timer = 0.0f32
+                        }
+                        hit.point.sub(world.bodies[k].pos)
+                    }
+                    .None => v3(0.0, 0.0, 0.0)
+                }
+                apply_pair_impulse(mut world.bodies, ci, hit.body, ra, rb, total_imp, v3(0.0, 0.0, 0.0))
+            }
+
+            world.vehicles[vi].runtime[wi].omega = omega
+            world.vehicles[vi].runtime[wi].spin_angle = spin
+            world.vehicles[vi].runtime[wi].prev_compression = comp
+            world.vehicles[vi].runtime[wi].last = WheelSample {
+                t
+                vehicle: vi.to_u32()
+                wheel: wi.to_u32()
+                grounded: true
+                detached: false
+                compression: std.num.min<f32>(comp, ws.max_compression)
+                contact_point: hit.point
+                contact_normal: n
+                surface: hit.surface
+                normal_load
+                long_slip: kappa
+                lat_slip: alpha
+                slip_speed
+                spin_angle: spin
+                omega
+                steer_rad: steer
+                width: ws.width
+                forward: fwd
+                hit_body: hit.body
+            }
+        }
+    }
+}
