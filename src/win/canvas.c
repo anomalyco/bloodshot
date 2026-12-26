@@ -612,10 +612,3 @@ uint64_t bloodshot_canvas_exr_plate(uint64_t handle, uint64_t picture, float sto
   return 1;
 }
 #include "canvas_scene3d.h"
-
-uint32_t bloodshot_viewer_mouse(uint32_t op, int32_t *out, size_t count) {
-  (void)op;
-  (void)out;
-  (void)count;
-  return 0;
-}
