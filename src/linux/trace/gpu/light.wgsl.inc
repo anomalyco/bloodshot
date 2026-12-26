@@ -94,8 +94,8 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
         if(z<=m.cone.y) {return vec3f(0);}
         var k=smoothstep(m.cone.y,m.cone.x,z);
         let x=dot(unit(m.x.xyz),dir)/z;let y=dot(unit(m.y.xyz),dir)/z;
-        if(m.cone.z>0.) {k*=1.-smoothstep(m.cone.z-.012,m.cone.z,abs(x));}
-        if(m.cone.w>0.) {k*=1.-smoothstep(m.cone.w-.012,m.cone.w,abs(y));}
+        if(m.cone.z>0.) {let e=min(.012,m.cone.z*.1);k*=1.-smoothstep(m.cone.z-e,m.cone.z,abs(x));}
+        if(m.cone.w>0.) {let e=min(.012,m.cone.w*.1);k*=1.-smoothstep(m.cone.w-e,m.cone.w,abs(y));}
         if(hasMaps && m.lamp.y!=0.) {
             let radius=sqrt(1.-sq(m.cone.y))/m.cone.y;
             let uv=.5+vec2f(x,-y)*(.5/radius);

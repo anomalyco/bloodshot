@@ -422,20 +422,33 @@
 #endif
         float3 world=origin+basis*local;
         float3 q=world*float3(.39f,.8f,.63f)*o.detail.x;
-        float seam=plasma_noise(q*5+plasma_noise(11*q));
-        bool needExtent=o.y.w<=0 && n.y>.85f;
-        float grit=(needExtent || seam>.42f) ? plasma_noise(q*57) : 0.f;
-        float mask=0.f;
-        if (o.y.w>0) mask=o.x.w*(useTri ? triplanar_map(bank,o.y.w,world,n,triScale,pitch,false).r
-                                         : image_map(bank,o.y.w,tex,false).r);
-        else if (needExtent) {
-            float extent=.65f*plasma_noise(q+.12f*seam)+.21f*seam+.10f*plasma_noise(q*19)+.04f*grit;
-            mask=smoothstep(extent-.021f,extent+.021f,o.x.w)*smoothstep(.85f,.98f,n.y);
+        bool mapped=o.y.w>0;
+        float seam=0.f, grit=0.f, mask=0.f;
+        if (mapped) {
+            bool wetMeshUv=has_mat_ext && ext && (ext->weather_flags & kWeatherWetnessMeshUv)!=0u;
+            if (useTri && !wetMeshUv) {
+                mask=o.x.w*triplanar_map(bank,o.y.w,world,n,triScale,pitch,false).r;
+            } else {
+                MapUV wtex=(wetMeshUv && o.maps.w!=1.f) ? map_uv(a,b,c,basis,uv,1.f,-view,foot) : tex;
+                mask=o.x.w*image_map(bank,o.y.w,wtex,false).r;
+            }
+        } else {
+            seam=plasma_noise(q*5+plasma_noise(11*q));
+            bool needExtent=n.y>.85f;
+            grit=(needExtent || seam>.42f) ? plasma_noise(q*57) : 0.f;
+            if (needExtent) {
+                float extent=.65f*plasma_noise(q+.12f*seam)+.21f*seam+.10f*plasma_noise(q*19)+.04f*grit;
+                mask=smoothstep(extent-.021f,extent+.021f,o.x.w)*smoothstep(.85f,.98f,n.y);
+            }
         }
         water=mask;
-        float film=saturate(mask+.4f*smoothstep(.42f,.71f,seam));
-        base*=1-.60f*film;
-        rough=mix(rough,.39f,film);
+        // A bound wetness_map owns its shoreline; skip the procedural seam halo
+        // and branching fissures so wetness_map == 0 stays strictly dry.
+        float film=mapped ? saturate(mask) : saturate(mask+.4f*smoothstep(.42f,.71f,seam));
+        if (film>0.f) {
+            base*=1-.60f*film;
+            rough=mix(rough,.39f,film);
+        }
         if (water>0.f) {
             if (has_maps && o.scatter.w>0) {
                 level=coatFrame.n;
@@ -446,8 +459,8 @@
                 level=normalize(n+tilt);
             }
         }
-        // Abrade the arris, with granular pits and branching fissures.
-        if (seam>.42f) {
+        // Abrade the arris, with granular pits and branching fissures (unbound wetness only).
+        if (!mapped && seam>.42f) {
             float fault=abs(plasma_noise(2.3f*world+.18f*seam+.057f*grit)-.51f);
             float split=(1-smoothstep(.001f,.010f,fault))*smoothstep(.42f,.64f,seam);
             delta+=(f.t-f.b)*split*.083f;

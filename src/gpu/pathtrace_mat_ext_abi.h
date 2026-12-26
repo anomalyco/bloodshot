@@ -18,7 +18,8 @@
 //   bit  19:     replace (0 = multiply scalar, 1 = direct/replace)
 //   bit  20:     srgb (sample sRGB-decoded view for RGB color masks)
 //   bit  21:     triplanar (object-space projection, no UV unwrap required)
-//   bits 22..31: reserved (must be 0)
+//   bit  22:     mesh_uv (sample unscaled 1.0 mesh UVs; mutually exclusive with bit 21)
+//   bits 23..31: reserved (must be 0)
 enum {
     BS_MASK_INDEX_MASK    = BS_MAP_BIND_MASK,
     BS_MASK_WRAP_SHIFT    = BS_MAP_BIND_SHIFT,
@@ -30,9 +31,11 @@ enum {
     BS_MASK_REPLACE_BIT   = (1u << 19),
     BS_MASK_SRGB_BIT      = (1u << 20),
     BS_MASK_TRIPLANAR_BIT = (1u << 21),
+    BS_MASK_MESH_UV_BIT   = (1u << 22),
     BS_MASK_VALID_MASK    = (BS_MASK_BIND_MASK | BS_MASK_CHAN_MASK |
                              BS_MASK_INVERT_BIT | BS_MASK_REPLACE_BIT |
-                             BS_MASK_SRGB_BIT | BS_MASK_TRIPLANAR_BIT),
+                             BS_MASK_SRGB_BIT | BS_MASK_TRIPLANAR_BIT |
+                             BS_MASK_MESH_UV_BIT),
 };
 
 // Slot indices in `BsMatExt.slots[]` (and bit positions in `present_bits`).
@@ -69,9 +72,10 @@ enum {
     BS_WEATHER_MOTTLE       = (1u << 1), // 3-octave 3D noise albedo/roughness/micro-bump
     BS_WEATHER_TOP          = (1u << 2), // up-normal dust/moss/snow deposit
     BS_WEATHER_GRIME        = (1u << 3), // world-height base grime and vertical rain streaks
-    BS_WEATHER_TRIPLANAR    = (1u << 4), // world-space triplanar PBR map sampling
-    BS_WEATHER_SURFACE_MASK = (BS_WEATHER_AO | BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME),
-    BS_WEATHER_VALID_MASK   = (BS_WEATHER_SURFACE_MASK | BS_WEATHER_TRIPLANAR),
+    BS_WEATHER_TRIPLANAR       = (1u << 4), // world-space triplanar PBR map sampling
+    BS_WEATHER_WETNESS_MESH_UV = (1u << 5), // keep wetness_map in unscaled 1.0 mesh UVs
+    BS_WEATHER_SURFACE_MASK    = (BS_WEATHER_AO | BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME),
+    BS_WEATHER_VALID_MASK      = (BS_WEATHER_SURFACE_MASK | BS_WEATHER_TRIPLANAR | BS_WEATHER_WETNESS_MESH_UV),
 };
 
 enum {
@@ -141,12 +145,13 @@ typedef struct {
 static inline bool bs_mask_ref_valid(uint32_t ref) {
     if (ref == 0u) return true;
     if ((ref & ~(uint32_t)BS_MASK_VALID_MASK) != 0u) return false;
+    if ((ref & BS_MASK_TRIPLANAR_BIT) && (ref & BS_MASK_MESH_UV_BIT)) return false;
     const uint32_t idx = ref & BS_MASK_INDEX_MASK;
     const uint32_t wrap = (ref & BS_MASK_WRAP_MASK) >> BS_MASK_WRAP_SHIFT;
     return idx >= 1u && idx <= BS_MAP_MAX_COUNT && wrap < BS_MAP_BIND_MODES;
 }
 
-_Static_assert(BS_MASK_VALID_MASK == 0x003fffffu, "BS_MASK_VALID_MASK must cover bits 0..21");
+_Static_assert(BS_MASK_VALID_MASK == 0x007fffffu, "BS_MASK_VALID_MASK must cover bits 0..22");
 _Static_assert(BS_MAT_EXT_SLOTS == 23, "BS_MAT_EXT_SLOTS must be 23");
 _Static_assert(BS_MAT_EXT_WORDS == 52u, "BS_MAT_EXT_WORDS must be 52");
 _Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 208 bytes");

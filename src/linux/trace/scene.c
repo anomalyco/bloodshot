@@ -569,7 +569,17 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (kind>0 && peak(m->emit.xyz)>0) {
       o->area=norm(cross(m->x.xyz,m->y.xyz))*(kind==BS_DRAW_STAR ? PI : 1);
       float pmf=(float)sqrt((double)o->area*peak(m->emit.xyz));
-      if (kind==BS_DRAW_SPOT) pmf*=sqrtf(hi(.0001f,2*(1-m->cone.y)));
+      if (kind==BS_DRAW_SPOT) {
+        float omega=2.f*(1.f-m->cone.y);
+        if ((m->cone.z>0.f || m->cone.w>0.f) && m->cone.y>0.f) {
+          float r=sqrtf(hi(0.f,1.f-m->cone.y*m->cone.y))/m->cone.y;
+          float dx=m->cone.z>0.f ? lo(m->cone.z,r) : r;
+          float dy=m->cone.w>0.f ? lo(m->cone.w,r) : r;
+          float rect=(4.f/PI)*atanf((dx*dy)/sqrtf(1.f+dx*dx+dy*dy));
+          omega=lo(omega,rect);
+        }
+        pmf*=sqrtf(hi(.0001f,omega));
+      }
       if (kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK) pmf*=0.5f;
       if (pmf>0 && w->stellar && kind!=BS_DRAW_DIRECTIONAL)
         pmf/=hi(sqrtf(o->area),norm(m->origin.xyz-load3(c+BS_CAM_TARGET_X)));
