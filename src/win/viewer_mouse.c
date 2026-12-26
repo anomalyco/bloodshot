@@ -170,7 +170,7 @@ static void bm_handle_up(MSG *msg, uint32_t bit) {
     bm_last_x = fx;
     bm_last_y = fy;
     bm_push(BS_MOUSE_UP, (int32_t)bit | bm_key_mods(msg->wParam), fx, fy);
-    if (bm_held == 0u) bm_release_capture(true);
+    if (bm_held == 0u) bm_release_capture((msg->wParam & MK_LBUTTON) == 0u);
     bm_swallow(msg);
 }
 
@@ -189,7 +189,7 @@ static void bm_handle_move(MSG *msg) {
     if ((lost & BS_BTN_RIGHT) != 0u) bm_push(BS_MOUSE_UP, (int32_t)BS_BTN_RIGHT | km, fx, fy);
     if ((lost & BS_BTN_MIDDLE) != 0u) bm_push(BS_MOUSE_UP, (int32_t)BS_BTN_MIDDLE | km, fx, fy);
     if (still == 0u) {
-        bm_release_capture(true);
+        bm_release_capture((msg->wParam & MK_LBUTTON) == 0u);
         return;
     }
     bm_push(BS_MOUSE_MOVE, (int32_t)still | km, fx, fy);
@@ -283,9 +283,14 @@ uint32_t bloodshot_viewer_mouse(uint32_t op, int32_t *out, size_t count) {
         bm_get_hook = SetWindowsHookExW(WH_GETMESSAGE, bm_get_msg_proc, NULL, tid);
         if (bm_get_hook) {
             bm_call_hook = SetWindowsHookExW(WH_CALLWNDPROC, bm_call_wnd_proc, NULL, tid);
-            bm_thread_id = tid;
-            if (!bm_atexit_registered) {
-                if (atexit(bm_shutdown) == 0) bm_atexit_registered = true;
+            if (!bm_call_hook) {
+                (void)UnhookWindowsHookEx(bm_get_hook);
+                bm_get_hook = NULL;
+            } else {
+                bm_thread_id = tid;
+                if (!bm_atexit_registered) {
+                    if (atexit(bm_shutdown) == 0) bm_atexit_registered = true;
+                }
             }
         }
     } else if (op == BS_VIEWER_MOUSE_POP && out && bm_count > 0u && count >= 4u) {
