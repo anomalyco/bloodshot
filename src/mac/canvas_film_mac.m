@@ -4,7 +4,7 @@
 // layer, which erases fine grain and leaves steps in dark ramps.
 //
 // `BsCanvas.deep` turns it on, per frame. It carries layers, groups, mattes, effects, adjustments,
-// the shutter and CinemaGrade. MacroLens and scene-linear plates keep the canvas they were made for.
+// scene-linear plates (Scene3D/EXR), the shutter and CinemaGrade. MacroLens keeps the 8-bit canvas.
 //
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
@@ -117,8 +117,23 @@ static bool film_output(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> sr
 
 bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, char *err, size_t cap) {
     if (cv->linear) {
-        bs_err_set(err, cap, "the float canvas does not carry a scene-linear plate");
-        return false;
+        id<MTLTexture> plate = cv->exposure.plate.tex;
+        id<MTLTexture> ink = cv->film;
+        if (cv->blur_on) {
+            if (!bs_exposure_add(cb, &cv->exposure, ink, cv->blur_accum, cv->blur_weight,
+                                 (cv->blur_flags & BS_BLUR_FIRST) != 0u, err, cap)) return false;
+            if (!(cv->blur_flags & BS_BLUR_LAST)) return true;
+            plate = cv->blur_accum;
+            ink = cv->exposure.ink_sum;
+        }
+        const bool separated = cv->trace.count && !cv->trace.camera[65] && cv->trace.camera[66] > 0;
+        // All layers are done, so film_layer is free to hold the linear RGBA16Float graded frame.
+        if (!bs_cinema_encode_tex(cb, plate, ink, cv->film_layer, cv->width, cv->height,
+                                  cv->cinema_params, cv->cinema_seed, separated, NULL, err, cap)) {
+            return false;
+        }
+        cv->film_graded = true;
+        return film_output(cv, cb, cv->film_layer, err, cap);
     }
     id<MTLTexture> src = cv->film;
     if (cv->blur_on) {

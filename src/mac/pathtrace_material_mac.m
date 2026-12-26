@@ -259,6 +259,7 @@ void bs_trace_mat_ext_clear(BsTrace *frame) {
     frame->matExt.presentUnion = 0;
     frame->matExt.weatherUnion = 0;
     frame->matExt.maxMediumId = 0;
+    frame->matExt.hasPriority = false;
 }
 
 void bs_trace_mediums_clear(BsTrace *frame) {
@@ -356,6 +357,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
 
     const BsMatExt *recs = (const BsMatExt *)exts;
     uint32_t presentUnion = 0, weatherUnion = 0, maxMediumId = 0;
+    bool hasPriority = false;
     for (uint32_t i = 0; i < extCount; ++i) {
         const BsMatExt *e = &recs[i];
         if ((e->present_bits & ~(uint32_t)BS_MAT_EXT_PRESENT_MASK) != 0u)
@@ -364,8 +366,9 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "Scene3D MatExt medium_id out of range");
         if (e->matte_group > BS_MATTE_GROUP_MAX)
             return bs_trace_err(err, cap, "Scene3D MatExt matte_group out of range (expected 0..3)");
-        if (e->reserved != 0u)
-            return bs_trace_err(err, cap, "Scene3D MatExt reserved word nonzero");
+        if (e->dielectric_priority > BS_DIELECTRIC_PRIORITY_MAX)
+            return bs_trace_err(err, cap, "Scene3D MatExt dielectric_priority out of range (expected 0..255)");
+        if (e->dielectric_priority > 0u) hasPriority = true;
         if ((e->weather_flags & ~(uint32_t)BS_WEATHER_VALID_MASK) != 0u)
             return bs_trace_err(err, cap, "Scene3D MatExt reserved weather_flags set");
         if (!bs_ge0(e->triplanar_scale))
@@ -450,6 +453,8 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     frame->matExt.presentUnion = presentUnion;
     frame->matExt.weatherUnion = weatherUnion;
     frame->matExt.maxMediumId = maxMediumId;
+    frame->matExt.hasPriority = hasPriority;
+    if (hasPriority) frame->studioMIS = false;
     return true;
 }
 
