@@ -2,7 +2,30 @@
 // successors allow divergent rays to descend without private stacks.
 // Bits 2..7 are scrim sets. Keep the nearest-hit flag out of their way.
 const nearestShadow=2u|256u;
+const holdoutBit=65536u;
+var<private> covKey:u32=0u;
 fn reflectionMask(link:f32)->u32 {return 4u|(4u<<u32(link));}
+fn isHoldout(m:Object)->bool {return abs(m.pbr.w)>f32(holdoutBit);}
+fn alphaBinding(m:Object)->u32 {return (u32(abs(m.pbr.w))-1u)&(holdoutBit-1u);}
+fn scatterRate(m:Object)->f32 {
+    if(hasAlpha && alphaBinding(m)!=0u) {return peak(m.scatter.xyz);}
+    return m.optic.w;
+}
+fn rayCoverageKey(key:u32,r:Ray)->u32 {
+    let p=bitcast<vec3u>(r.o);let d=bitcast<vec3u>(r.d);
+    let v=(p*vec3u(0x9e3779b9u,0x85ebca6bu,0xc2b2ae35u))^(d*vec3u(0x27d4eb2du,0x94d049bbu,0x369dea0fu));
+    return key^hash32(v.x^v.y^v.z);
+}
+fn alphaCovered(id:u32,ix:u32,bc:vec2f,binding:u32,rkey:u32)->bool {
+    let m=objects[id];
+    let a=vertexAt(indexAt(ix)).b.zw;
+    let uv=a+(vertexAt(indexAt(ix+1u)).b.zw-a)*bc.x+(vertexAt(indexAt(ix+2u)).b.zw-a)*bc.y;
+    let st=clamp(uv*vec2f(m.maps.w,-m.maps.w)+vec2f(0.,1.),vec2f(-1.e30),vec2f(1.e30));
+    let alpha=saturate(textureLevelR(f32(binding),st,0.));
+    if(m.optic.w>0.) {return alpha>=m.optic.w;}
+    let tri=indexAt(ix+3u);
+    return alpha>number(hash32(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u)));
+}
 struct Hit { t:f32, uv:vec2f, id:u32, index:u32, }
 struct Pose { axis:mat3x3f, dual:mat3x3f, origin:vec3f, }
 fn pose(id:u32,t:f32)->Pose {
@@ -40,6 +63,8 @@ fn normal(id:u32,delta:u32,t:f32)->vec3f {
 fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var h=Hit(end,vec2f(0),none,none);
     let inv=inverseDirection(r.d);
+    var rkey=0u;
+    if(hasAlpha) {rkey=rayCoverageKey(covKey,r);}
     var i=cam.top;
     while (i!=none) {
         let a=nodeAt(i);
@@ -50,6 +75,8 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
         for(var j=1u;j<=n;j++) {
             let id=indexAt(a.list+j);
             if((objects[id].mask&mask)==0u) {continue;}
+            var abind=0u;
+            if(hasAlpha) {abind=alphaBinding(objects[id]);}
             let delta=closeOffset(objects[id].span);
             let m=pose(id,t);
             let o=(r.o-m.origin)*m.dual;
@@ -80,6 +107,7 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
                     let dist=dot(ac,q)*invDet;
                     if(!(dist>start && dist<=h.t)) {continue;}
                     if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
+                    if(hasAlpha && abind!=0u && !alphaCovered(id,ix,vec2f(x,y),abind,rkey)) {continue;}
                     h=Hit(dist,vec2f(x,y),id,ix);
                     if(mask==2u) {return h;}
                 }

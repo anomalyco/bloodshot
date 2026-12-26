@@ -3,6 +3,7 @@
 // Decode sRGB *before* any filtering, and preserve slope, normal, and HDR
 // precision through the whole pyramid.
 #include "maps.h"
+#include "../image.h"
 #include "../../gpu/pathtrace_map_abi.h"
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
@@ -90,17 +91,23 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
   *slot=m;
   return NULL;
 }
-static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
+static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h,BsPng16 *out16) {
+  *out16=(BsPng16){0};
   if (len>=8 && !png_sig_cmp(data,0,8)) {
-    png_image img={.version=PNG_IMAGE_VERSION};
-    if (!png_image_begin_read_from_memory(&img,data,len)) return NULL;
-    img.format=PNG_FORMAT_RGBA;
-    *w=img.width; *h=img.height;
-    uint32_t *p=(*w && *h && *w<=BS_MAP_MAX_DIM && *h<=BS_MAP_MAX_DIM && (uint64_t)(*w)*(*h)<=BS_MAP_MAX_TEXELS)
-      ? malloc(PNG_IMAGE_SIZE(img)) : NULL;
-    if (p && !png_image_finish_read(&img,NULL,p,0,NULL)) { free(p); p=NULL; }
-    png_image_free(&img);
-    return p;
+    // Decode 16-bit PNGs without libpng's simplified PNG_FORMAT_RGBA gamma
+    // encoding (which turns linear 32768 -> 186) and without dropping the low
+    // 8 bits; bind() applies sRGB decoding strictly when color == true.
+    if (len>=29 && data[24]==16u) {
+      if (!bs_png_decode_u16(data,(size_t)len,0u,BS_MAP_MAX_DIM,BS_MAP_MAX_WIDE_TEXELS,out16,NULL,0))
+        return NULL;
+      *w=out16->width; *h=out16->height;
+      return NULL;
+    }
+    uint8_t *p=NULL; uint32_t pw=0,ph=0;
+    if (!bs_png_decode_rgba8_raw(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS,&p,&pw,&ph,NULL,0))
+      return NULL;
+    *w=pw; *h=ph;
+    return (uint32_t *)p;
   }
   if (len<3 || data[0]!=255 || data[1]!=216 || data[2]!=255) return NULL;
   // libavcodec expects padding at the end of the bitstream. Never borrow the
@@ -207,15 +214,33 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
   if (r16 && color) return "r16 scalar image used as Scene3D colour";
   unsigned w=raw&~(uint32_t)BS_MAP_FLAGS_MASK,h=r[1];
   uint32_t *decoded=NULL;
+  BsPng16 decoded16={0};
   if (!w) {
-    src=decoded=decode_view((const uint8_t *)src,h,&w,&h);
-    if (!src) return "cannot decode Scene3D embedded PNG/JPEG";
+    src=decoded=decode_view((const uint8_t *)src,(int)h,&w,&h,&decoded16);
+    if (!src && !decoded16.pixels) return "cannot decode Scene3D embedded PNG/JPEG";
   }
   Mips p={.width=w,.height=h,.levels=1};
   size_t count=(size_t)w*h;
   p.pixels[0]=malloc(sizeof(V)*count);
-  if (!p.pixels[0]) { free(decoded); return "Scene3D image allocation failed"; }
-  if (norm16) {
+  if (!p.pixels[0]) { free(decoded); free(decoded16.pixels); return "Scene3D image allocation failed"; }
+  if (decoded16.pixels) {
+    // Non-colour data passes (alpha, depth, normals, ORM, roughness, metallic)
+    // stay strictly raw linear u16/65535 regardless of sRGB/gAMA chunks.
+    // Colour passes decode 16-bit sRGB -> linear unless explicitly gAMA=1.0.
+    bool apply_srgb=color && !bs_png16_is_explicit_linear(&decoded16);
+    if (decoded16.channels==1u) {
+      for (size_t j=0;j<count;j++) {
+        float c=decoded16.pixels[j]/65535.f;
+        p.pixels[0][j]=rgb(apply_srgb ? srgb_decode(c) : c);
+      }
+    } else {
+      for (size_t j=0;j<count;j++) {
+        const uint16_t *q=decoded16.pixels+4u*j;
+        float cr=q[0]/65535.f,cg=q[1]/65535.f,cb=q[2]/65535.f;
+        p.pixels[0][j]=apply_srgb ? v3(srgb_decode(cr),srgb_decode(cg),srgb_decode(cb)) : v3(cr,cg,cb);
+      }
+    }
+  } else if (norm16) {
     for (size_t j=0;j<count;j++) {
       uint32_t a=src[2*j], b=src[2*j+1];
       p.pixels[0][j]=v3((a&65535u)/65535.f,(a>>16)/65535.f,(b&65535u)/65535.f);
@@ -226,6 +251,8 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
       uint16_t c0=a&65535u, c1=a>>16, c2=b&65535u, c3=b>>16;
       if (f16_invalid(c0) || f16_invalid(c1) || f16_invalid(c2) || f16_invalid(c3)) {
         free(p.pixels[0]);
+        free(decoded);
+        free(decoded16.pixels);
         return "invalid Scene3D RGBA16F texel";
       }
       p.pixels[0][j]=v3(f16_to_f32(c0),f16_to_f32(c1),f16_to_f32(c2));
@@ -251,6 +278,7 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
     }
   }
   free(decoded);
+  free(decoded16.pixels);
   while (w>1 || h>1) {
     unsigned nw=(w+1)/2,nh=(h+1)/2;
     V *from=p.pixels[p.levels-1],*to=malloc(sizeof(V)*nw*nh);
@@ -278,7 +306,7 @@ const char *pt_bind(Maps *maps,const Material *m,bool current) {
     const char *e=bind(maps,m->values[slots[i]],i<2,current);
     if (e) return e;
   }
-  return NULL;
+  return bind(maps, alpha_binding(m), false, current);
 }
 // Publish only the validated current bindings. History is validated too,
 // but a different map is a cut (history.c) and will never be traced here.

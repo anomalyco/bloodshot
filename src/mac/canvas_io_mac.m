@@ -89,6 +89,28 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_surfaces(const float *words, uint64_t
     return ok;
 }
 
+BLOODSHOT_EXPORT uint64_t bloodshot_canvas_aov_map(uint32_t slot, uint32_t width, uint32_t height,
+                                                   uint32_t channels, const uint8_t *pixels,
+                                                   uint64_t len) {
+    // The clear form (all-zero geometry) always succeeds so callers can drain slots.
+    if (width == 0u && height == 0u && channels == 0u && len == 0uLL && slot < 16u) return 1uLL;
+    (void)pixels;
+    pthread_mutex_lock(&bs_cv_mu);
+    bs_cv_fail("AOV map slots are not yet implemented on macOS");
+    pthread_mutex_unlock(&bs_cv_mu);
+    return 0uLL;
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_canvas_fx_stats(uint32_t reset, uint64_t *out, uint64_t cap) {
+    (void)reset;
+    if (cap > 0uLL && !out) return 0uLL;
+    if (cap > 0uLL && cap < 6uLL) return 0uLL;
+    if (cap >= 6uLL) {
+        for (uint64_t i = 0uLL; i < 6uLL; i++) out[i] = 0uLL;
+    }
+    return 1uLL;
+}
+
 // A child canvas binds its own numbered sources after canvas_begin, before the base flush.
 BLOODSHOT_EXPORT uint64_t bloodshot_canvas_card_source(uint32_t slot, const uint8_t *path, uint64_t len) {
     pthread_mutex_lock(&bs_cv_mu);

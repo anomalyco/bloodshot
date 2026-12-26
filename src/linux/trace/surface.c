@@ -129,6 +129,18 @@ static Face face(const World *w,Hit h,float time) {
   V n=shading(o->moves ? dual(pose.b) : o->dual,normal,t.g);
   return (Face){t,n,pose,span,a,b,c,norm(normal)};
 }
+V pt_albedo_map(const World *w,Hit h,Ray r,float time,float width,Axes frame) {
+  const Object *o=w->objects+h.id;
+  const Material *m=&o->m;
+  Face hit=face(w,h,time);
+  Triangle t=hit.t;
+  if (o->canopy) t.st.y=.5f;
+  V2 st=t.st+h.u*t.u+h.v*t.v;
+  float map_width=width;
+  if (w->map_pitch) map_width*=lo(1,w->map_pitch*hi(0,dot(r.d,frame.z)));
+  UV uv=footprint(st,t.u,t.v,t.edge,t.other,r.d,m->maps.w,map_width,frame);
+  return read_map(w,m->maps.x,true,uv);
+}
 // A tube resolves the chord intercepted by the ray. A ribbon represents
 // a bed of parallel fibres. Both have the same root-to-tip (+V) axis.
 static void strand(Surface *s,Face f,V view,float time) {

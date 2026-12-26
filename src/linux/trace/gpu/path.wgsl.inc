@@ -15,6 +15,7 @@ fn validReflection(ng:vec3f,v:vec3f,n:vec3f)->vec3f {
     return select(ng,unit(h),dot(h,h)>1.e-8);
 }
 fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
+    if(hasAlpha) {covKey=hash32(n.seed+n.sample*0x85ebca6bu);}
     var sample=Sample(vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.);
     var r=primary(lens0,p,n);
     var weight=vec3f(1);
@@ -106,7 +107,8 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                     }
                 }
             } else {
-                if(medium.optic.w>0.) {flight=min(flight,-log(draw(n,key+4u))/medium.optic.w);}
+                let srate=scatterRate(medium);
+                if(srate>0.) {flight=min(flight,-log(draw(n,key+4u))/srate);}
                 let att=exp(-sigmaA*flight);
                 let integral=select(vec3f(flight),(1.-att)/max(sigmaA,vec3f(1.e-6)),
                                     sigmaA>vec3f(1.e-6));
@@ -125,6 +127,23 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                 receiver=false;
                 continue;
             }
+        }
+        if(hasHoldout && depth==0u && mask==1u && isHoldout(m)) {
+            var sky=vec3f(0);
+            if(cam.backdrop!=none) {
+                sky=aux[cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x].xyz;
+            }
+            let pmix=select(0.,m.lamp.x,m.finish.w==0.);
+            var backing=sky*(1.-pmix);
+            if(pmix>0.) {
+                var ink=m.cone.xyz;
+                if(hasMaps && m.maps.x!=0.) {
+                    ink*=albedoMap(hit,r,time,width+spread*hit.t,lens0.axes);
+                }
+                backing+=negative(ink)*(pmix/max(1.e-5,cam.quality.w));
+            }
+            sample.light+=weight*backing;
+            break;
         }
         if(m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
             // The forward pass owns E→opaque→glass→tagged spot.
@@ -381,6 +400,7 @@ fn budget(p:vec2u)->u32 {
     let count=u32(cam.quality.x);
     let cap=u32(cam.limits.z);
     if(cap==0u || cap>=count) {return count;}
+    if(hasAlpha) {covKey=0u;}
     if(hasGlass || hasPane) {
         for(var i=0u;i<cam.pilots;i++) {
             let t=select(.125+.75*f32(i),.5,cam.pilots==1u);

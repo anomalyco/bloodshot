@@ -4,6 +4,122 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool aov_range(float v, float lo, float hi) {
+  return isfinite(v) && v >= lo && v <= hi;
+}
+static bool aov_int(float v, float lo, float hi) {
+  return aov_range(v, lo, hi) && v == floorf(v);
+}
+static const BsAovMap *aov_required(const BsAovMaps *aov, float slot) {
+  if (!aov_int(slot, 0, BS_AOV_SLOTS - 1) || !aov) return NULL;
+  const BsAovMap *m = &aov->slot[(unsigned)slot];
+  return m->data ? m : NULL;
+}
+static bool aov_optional(const BsAovMaps *aov, float slot) {
+  return aov_int(slot, 0, BS_AOV_SLOTS) &&
+         (!slot || aov_required(aov, slot - 1));
+}
+
+const char *bs_set_aov_map(BsAovMaps *dst, uint32_t slot, uint32_t w, uint32_t h,
+                           uint32_t ch, const uint8_t *pixels, uint64_t len) {
+  if (!dst || slot >= BS_AOV_SLOTS) return "invalid AOV map slot";
+  BsAovMap *old = &dst->slot[slot];
+  if (!w && !h && !ch && !len) {
+    dst->total_bytes -= old->bytes;
+    free(old->data);
+    *old = (BsAovMap){0};
+    return NULL;
+  }
+  if (!w || !h || w > BS_AOV_MAX_DIM || h > BS_AOV_MAX_DIM ||
+      (ch != 1 && ch != 4) || !pixels)
+    return "invalid AOV map dimensions or pixels";
+  uint64_t bytes = w;
+  if (bytes > UINT64_MAX / h) return "AOV map size overflow";
+  bytes *= h;
+  if (bytes > UINT64_MAX / ch) return "AOV map size overflow";
+  bytes *= ch;
+  if (bytes > UINT64_MAX / 2) return "AOV map size overflow";
+  bytes *= 2;
+  if (len != bytes || bytes > BS_AOV_MAX_SLOT_BYTES || bytes > SIZE_MAX - 3)
+    return "invalid AOV map byte length";
+  uint64_t retained = dst->total_bytes - old->bytes;
+  if (bytes > BS_AOV_MAX_TOTAL_BYTES - retained)
+    return "AOV map total byte limit exceeded";
+  if (dst->next_version == UINT64_MAX) return "AOV map version exhausted";
+  size_t padded = ((size_t)bytes + 3u) & ~(size_t)3u;
+  uint16_t *data = malloc(padded);
+  if (!data) return "AOV map allocation failed";
+  memcpy(data, pixels, (size_t)bytes);
+  if (bytes & 2u) memset((uint8_t *)data + bytes, 0, 2);
+  BsAovMap next = {data, w, h, ch, (size_t)bytes, padded,
+                   dst->next_version + 1};
+  free(old->data);
+  *old = next;
+  dst->total_bytes = retained + bytes;
+  dst->next_version++;
+  return NULL;
+}
+
+void bs_clear_aov_maps(BsAovMaps *dst) {
+  if (!dst) return;
+  for (unsigned i = 0; i < BS_AOV_SLOTS; ++i) free(dst->slot[i].data);
+  *dst = (BsAovMaps){0};
+}
+
+const char *bs_validate_aov_effect(const BsAovMaps *aov, const float *p) {
+  if (!p || !aov_int(p[0], 20, 23)) return "invalid AOV effect tag";
+  unsigned tag = (unsigned)p[0];
+  if (tag == 20) {
+    const BsAovMap *normal = aov_required(aov, p[1]);
+    if (!normal) return "unbound or invalid normal AOV slot";
+    if (normal->ch != 4) return "normal AOV map must be RGBA16";
+    if (!aov_optional(aov, p[2])) return "unbound or invalid depth AOV slot";
+    for (unsigned i = 3; i <= 5; ++i)
+      if (!aov_range(p[i], -16, 16)) return "invalid relight direction";
+    if (!aov_int(p[15], 0, 15)) return "invalid relight flags";
+    if (((unsigned)p[15] & 2u) && !aov_range(p[5], .02f, 16))
+      return "invalid point light distance";
+    for (unsigned i = 6; i <= 9; ++i)
+      if (!aov_range(p[i], 0, 16)) return "invalid relight color or intensity";
+    if (!aov_range(p[10], 0, 4) || !aov_range(p[11], .04f, 1) ||
+        !aov_range(p[12], 0, 4) || !aov_range(p[13], 0, 4) ||
+        !aov_range(p[14], 0, .25f)) return "invalid relight material";
+    return NULL;
+  }
+  if (tag == 21) {
+    if (!aov_required(aov, p[1])) return "unbound or invalid depth AOV slot";
+    if (!aov_range(p[2], 0, 1) || !aov_range(p[3], 0, 1) ||
+        !aov_range(p[4], 0, 48) || !aov_range(p[5], 0, 2) ||
+        !aov_range(p[6], 0, 2) || !aov_int(p[7], 8, 48) ||
+        !aov_range(p[8], 0, 1) || !aov_range(p[9], 0, .25f) ||
+        !aov_int(p[10], 0, 7) || !aov_range(p[11], 0, 4))
+      return "invalid depth of field parameters";
+  } else if (tag == 22) {
+    if (!aov_required(aov, p[1]) || !aov_optional(aov, p[2]))
+      return "unbound or invalid displacement AOV slot";
+    if (!aov_range(p[3], -256, 256) || !aov_range(p[4], -256, 256) ||
+        !aov_range(p[5], -.5f, .5f) || !aov_range(p[6], 0, 1) ||
+        !aov_range(p[7], 0, 256) || !aov_int(p[8], 1, 16) ||
+        !aov_range(p[9], 0, 1) || !aov_range(p[10], 0, .25f) ||
+        !aov_int(p[11], 0, 7)) return "invalid depth displacement parameters";
+  } else {
+    if (!aov_optional(aov, p[1]) || !aov_optional(aov, p[2]))
+      return "unbound or invalid contact shadow AOV slot";
+    if (!aov_int(p[12], 0, 1) || (!p[12] && p[1] < 1) ||
+        !aov_range(p[3], -1, 1) || !aov_range(p[4], -1, 1) ||
+        !aov_range(p[5], .05f, 4) || !aov_range(p[6], 0, 128) ||
+        !aov_range(p[7], 0, 1) || !aov_range(p[8], 0, 1) ||
+        !aov_range(p[9], .001f, 1) || !aov_range(p[10], 0, .2f) ||
+        !aov_range(p[11], 0, .25f) || !aov_int(p[13], 4, 32) ||
+        !aov_int(p[14], 0, 3) || p[15] != 0)
+      return "invalid contact shadow parameters";
+    return NULL;
+  }
+  for (unsigned i = 12; i < 16; ++i)
+    if (p[i] != 0) return "reserved AOV effect words must be zero";
+  return NULL;
+}
+
 const char *bs_install_luts(Cubes *dst, const float *words, uint64_t n) {
   Cubes bank = {0};
   uint64_t off = 0;

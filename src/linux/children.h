@@ -21,6 +21,7 @@ void bloodshot_canvas_release_children(void) {
     free(frame.snapshot);
     free(frame.cubes.data);
     bs_install_grids(&frame.grids,NULL,0);
+    bs_clear_aov_maps(&frame.aov);
     frame = (Frame){0};
   }
 }

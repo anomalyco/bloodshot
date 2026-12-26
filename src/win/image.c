@@ -263,6 +263,17 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   return store(pixels, turn < 5 ? w : h, turn < 5 ? h : w, meta);
 }
 
+uint64_t bloodshot_image_open16_slice(const uint8_t *path, uint64_t len,
+                                       uint32_t want_channels, uint64_t *meta,
+                                       uint64_t cap) {
+  (void)path;
+  (void)len;
+  (void)want_channels;
+  (void)meta;
+  (void)cap;
+  return bs_media_error("16-bit PNG decode is not yet implemented on Windows");
+}
+
 // ── SF Symbol stand-ins from the native icon fonts ────────────────────────────────────────
 typedef struct BsIconGlyph {
   const WCHAR *family;

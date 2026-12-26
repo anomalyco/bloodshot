@@ -16,7 +16,8 @@ static bool upload_filtered(WGPUQueue queue, void *linear, const uint8_t *source
   uint64_t bytes = 16ull * frame.w * frame.h;
   if (wgpuBufferGetSize(gpu.filtered) < bytes) {
     WGPUBuffer next = buffer(gpu.device, bytes,
-                             WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+                             WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc |
+                             WGPUBufferUsage_CopyDst);
     if (!next) return fail("cannot allocate linear layer");
     wgpuBufferRelease(gpu.filtered);
     gpu.filtered = next;

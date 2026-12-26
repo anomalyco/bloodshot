@@ -138,6 +138,8 @@ static int start(LinearMovie *m, int width, int height, int num, int den) {
   v->height = height;
   v->pix_fmt = AV_PIX_FMT_YUVA444P10;
   v->profile = AV_PROFILE_PRORES_4444;
+  v->codec_tag = MKTAG('a', 'p', '4', 'h');
+  v->field_order = AV_FIELD_PROGRESSIVE;
   v->color_range = AVCOL_RANGE_MPEG;
   v->color_primaries = AVCOL_PRI_BT709;
   v->colorspace = AVCOL_SPC_BT709;
@@ -150,8 +152,15 @@ static int start(LinearMovie *m, int width, int height, int num, int den) {
   v->thread_type = FF_THREAD_SLICE;
   if (m->out->oformat->flags & AVFMT_GLOBALHEADER) v->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   if ((rc = av_opt_set_int(v->priv_data, "profile", v->profile, 0)) < 0 ||
+      (rc = av_opt_set_int(v->priv_data, "alpha_bits", 16, 0)) < 0 ||
       (rc = avcodec_open2(v, encoder, NULL)) < 0 ||
       (rc = avcodec_parameters_from_context(s->codecpar, v)) < 0) return rc;
+  s->codecpar->color_range = AVCOL_RANGE_MPEG;
+  s->codecpar->color_primaries = AVCOL_PRI_BT709;
+  s->codecpar->color_trc = AVCOL_TRC_BT709;
+  s->codecpar->color_space = AVCOL_SPC_BT709;
+  s->codecpar->field_order = AV_FIELD_PROGRESSIVE;
+  s->codecpar->alpha_mode = AVALPHA_MODE_STRAIGHT;
   s->time_base = v->time_base;
   s->avg_frame_rate = v->framerate;
   s->sample_aspect_ratio = v->sample_aspect_ratio;

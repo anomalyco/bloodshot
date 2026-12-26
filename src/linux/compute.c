@@ -54,25 +54,71 @@ Compute *bs_compute(void) {
   WGPUInstanceDescriptor desc=WGPU_INSTANCE_DESCRIPTOR_INIT;
   g.instance=wgpuCreateInstance(&desc);
   if (!g.instance) { strcpy(g.error,"cannot initialize wgpu"); return &g; }
-  WGPURequestAdapterOptions options=WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-  options.backendType=WGPUBackendType_Vulkan;
+  const bool show_info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+  const char *idx_env=getenv("BLOODSHOT_VK_ADAPTER_INDEX");
+  const char *req_gpu_env=getenv("BLOODSHOT_REQUIRE_GPU");
+  const bool req_gpu=req_gpu_env && req_gpu_env[0]=='1' && req_gpu_env[1]=='\0';
   Wait w={.gpu=&g};
-  WGPURequestAdapterCallbackInfo acb=WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-  acb.mode=WGPUCallbackMode_AllowSpontaneous;
-  acb.callback=adapter; acb.userdata1=&w;
-  wgpuInstanceRequestAdapter(g.instance,&options,acb);
-  if (!wait(&w)) goto done;
+  if (idx_env && idx_env[0]) {
+    char *endp=NULL;
+    long want=strtol(idx_env,&endp,10);
+    if (!endp || *endp!='\0' || want<0 || want>1024) {
+      snprintf(g.error,sizeof g.error,"invalid BLOODSHOT_VK_ADAPTER_INDEX='%s'",idx_env);
+      goto done;
+    }
+    WGPUInstanceEnumerateAdapterOptions eopts={.nextInChain=NULL,.backends=WGPUInstanceBackend_Vulkan};
+    size_t count=wgpuInstanceEnumerateAdapters(g.instance,&eopts,NULL);
+    if (!count) { strcpy(g.error,"no Vulkan adapters enumerated"); goto done; }
+    WGPUAdapter *list=calloc(count,sizeof *list);
+    if (!list) { strcpy(g.error,"cannot allocate Vulkan adapter list"); goto done; }
+    size_t got=wgpuInstanceEnumerateAdapters(g.instance,&eopts,list);
+    if (show_info) {
+      for (size_t i=0;i<got;i++) {
+        WGPUAdapterInfo ai=WGPU_ADAPTER_INFO_INIT;
+        if (wgpuAdapterGetInfo(list[i],&ai)==WGPUStatus_Success) {
+          fprintf(stderr,"compute: adapter[%zu] %.*s (%.*s) type=%u%s\n",i,
+                  (int)ai.device.length,ai.device.data ? ai.device.data : "",
+                  (int)ai.description.length,ai.description.data ? ai.description.data : "",
+                  ai.adapterType,ai.adapterType==WGPUAdapterType_CPU ? " CPU" : "");
+          wgpuAdapterInfoFreeMembers(ai);
+        }
+      }
+    }
+    if ((size_t)want<got) {
+      w.adapter=list[want];
+      list[want]=NULL;
+    } else {
+      snprintf(g.error,sizeof g.error,"BLOODSHOT_VK_ADAPTER_INDEX=%ld out of range (found %zu Vulkan adapter(s))",want,got);
+    }
+    for (size_t i=0;i<got;i++) if (list[i]) wgpuAdapterRelease(list[i]);
+    free(list);
+    if (!w.adapter) goto done;
+  } else {
+    WGPURequestAdapterOptions options=WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+    options.backendType=WGPUBackendType_Vulkan;
+    options.powerPreference=WGPUPowerPreference_HighPerformance;
+    WGPURequestAdapterCallbackInfo acb=WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    acb.mode=WGPUCallbackMode_AllowSpontaneous;
+    acb.callback=adapter; acb.userdata1=&w;
+    wgpuInstanceRequestAdapter(g.instance,&options,acb);
+    if (!wait(&w)) goto done;
+  }
   WGPUAdapterInfo info=WGPU_ADAPTER_INFO_INIT;
   if (wgpuAdapterGetInfo(w.adapter,&info)==WGPUStatus_Success) {
     g.software=info.adapterType==WGPUAdapterType_CPU;
-    snprintf(g.adapter,sizeof g.adapter,"%s %.*s (%.*s), type=%u%s",
+    bool rq=wgpuAdapterHasFeature(w.adapter,(WGPUFeatureName)WGPUNativeFeature_RayQuery)!=0;
+    snprintf(g.adapter,sizeof g.adapter,"%s %.*s (%.*s), type=%u%s, ray_query=%d",
              info.backendType==WGPUBackendType_Vulkan ? "Vulkan" : "wgpu",
              (int)info.device.length,info.device.data ? info.device.data : "",
              (int)info.description.length,info.description.data ? info.description.data : "",
-             info.adapterType,g.software ? " CPU" : "");
+             info.adapterType,g.software ? " CPU" : "",rq ? 1 : 0);
     wgpuAdapterInfoFreeMembers(info);
-    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: %s\n",g.adapter);
+    if (show_info) fprintf(stderr,"compute: %s\n",g.adapter);
   } else g.software=true;
+  if (req_gpu && g.software) {
+    snprintf(g.error,sizeof g.error,"BLOODSHOT_REQUIRE_GPU=1 refused CPU/software Vulkan adapter: %s",g.adapter);
+    goto done;
+  }
   WGPUDeviceDescriptor dd=WGPU_DEVICE_DESCRIPTOR_INIT;
   dd.uncapturedErrorCallbackInfo.callback=uncaptured;
   WGPURequestDeviceCallbackInfo dcb=WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;

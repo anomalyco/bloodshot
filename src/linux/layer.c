@@ -282,7 +282,9 @@ static void project(Plane a, Pixel *tmp, const float *p) {
 #include "fx_glow.h"
 #include "fx_wrap.h"
 #include "fx_surface.h"
+#include "fx_aov.h"
 static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInputs *inputs) {
+  if (p[0] >= 20 && p[0] <= 23) return aov_effect(a, tmp, p, inputs);
   if (p[0]==18) return surface_warp(a,tmp,p,inputs);
   if (p[0]==10) return layer_glow(a,tmp,p,amount);
   if (p[0]==17) return light_wrap(a,tmp,p,inputs);

@@ -90,6 +90,7 @@ static inline float fresnel(float ci,float eta,float *ct) {
 #pragma GCC visibility push(hidden)
 void pt_specialize(World *w);
 float pt_noise(V p);
+V pt_albedo_map(const World *w,Hit hit,Ray ray,float time,float width,Axes frame);
 Surface pt_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom);
 float pt_fiber_exit(const World *w,const Surface *s,const Material *m,Ray r,float time,
                     float end,unsigned mask);

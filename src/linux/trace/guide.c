@@ -70,6 +70,7 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
   Surface s=pt_surface(w,h,r,.5f,2*l.slope*h.t/e->height,(Axes){l.right,l.up,l.fwd},false,true);
   Guide g={.id=h.id,.z=h.t*dot(l.fwd,r.d),.normal=s.frame.z,.local=s.local,
            .tint=rgb(1),.rough=s.rough};
+  if (w->holdout && is_holdout(m)) { g.rough=-1; return g; }
   if (m->medium.w>1 && m->lamp.w>.5f) {
     b->kind=Transmit;
     g.rough=0;
@@ -97,6 +98,7 @@ void pt_guide_row(void *ctx,unsigned y) {
   const Exposure *e=m->e;
   Slot *slot=m->current;
   Lens l=slot->lens;
+  if (e->world->alpha) pt_coverage_key(0u);
   for (unsigned x=0;x<e->width;x++) {
     unsigned p=y*e->width+x;
     Echo b={.target=Gap};

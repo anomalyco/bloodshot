@@ -14,6 +14,9 @@
 #include "routes.h"
 #include "compute.h"
 #include "effects.h"
+#include "fx_gpu.h"
+#include <stdatomic.h>
+#include <stdio.h>
 
 static const char shader[] = {
 #embed "shutter.wgsl.inc"
@@ -22,6 +25,10 @@ static const char shader[] = {
     , 0};
 enum { ChildMax = 4 };
 static _Thread_local unsigned selected;
+static _Atomic uint64_t fx_gpu_layers, fx_cpu_layers, fx_read_ink_calls;
+static _Atomic uint64_t fx_read_backdrop_calls, fx_gpu_dispatches, fx_aov_uploads;
+static void fx_stats_arm(void);
+static void fx_stat_add(_Atomic uint64_t *counter, uint64_t amount);
 typedef struct {
   WGPUTexture image;
   uint32_t w, h;
@@ -34,6 +41,7 @@ typedef struct {
   WGPUBuffer sum, output, params, canvas, plate, filtered, staging;
   uint32_t w, h;
   Routes routes;
+  BsFxGpu fx;
 } Resources;
 static _Thread_local Resources devices[ChildMax+1];
 #define gpu (devices[selected])
@@ -63,6 +71,7 @@ typedef struct {
   FxInputs inputs;
   Cubes cubes;
   Grids grids;
+  BsAovMaps aov;
   float fx[EffectWords];
   char error[BS_ERROR_CAP];
   bool armed, aborted;
@@ -89,6 +98,7 @@ static void drop_pictures(void) {
   }
 }
 static void reset(void) {
+  bs_fx_gpu_release(&gpu.fx);
   drop_pictures();
   clear_pipelines();
   release_routes(&gpu.routes);
@@ -117,7 +127,8 @@ static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
     return false;
   gpu.plate = buffer(d, frame.film.active ? 16ull * w * h : 16,
                      WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-  gpu.filtered = buffer(d, 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+  gpu.filtered = buffer(d, 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc |
+                         WGPUBufferUsage_CopyDst);
   gpu.routes.empty = buffer(d, 16, WGPUBufferUsage_Storage);
   gpu.routes.isolated = buffer(d, 16, WGPUBufferUsage_Storage);
   gpu.canvas = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
@@ -140,6 +151,7 @@ static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
 static void draw(void *ctx, void *device, void *encoder, void *target,
                  uint32_t w, uint32_t h) {
   (void)ctx;
+  fx_stats_arm();
   frame.armed = false;
   if (frame.aborted) return;
   if (w != frame.w || h != frame.h ||
@@ -173,9 +185,44 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
   }
   if (!render_source(encoder, target)) return;
   if (frame.stamps || frame.count || frame.params.layer[BS_LAYER_BLUR]) {
-    wgpuTextureAddRef(target);
-    frame.pending = target;
-    return;
+    float sigma = frame.params.layer[BS_LAYER_BLUR];
+    const FxPlan *plan = frame.count ? &frame.plan : NULL;
+    if (!bs_fx_gpu_can_run(frame.fx, frame.count, plan, frame.stamps,
+                           geometry.indices != NULL)) {
+      wgpuTextureAddRef(target);
+      frame.pending = target;
+      return;
+    }
+    bool adjust = (frame.params.flags & Adjustment) != 0;
+    if (adjust && !frame.count && !sigma) {
+      fail("adjustment layer requires an effect");
+      return;
+    }
+    FxInputs inputs = frame.inputs;
+    inputs.cubes = &frame.cubes;
+    inputs.grids = &frame.grids;
+    inputs.aov = &frame.aov;
+    WGPUBuffer back = (frame.params.flags & InGroup) ? gpu.routes.isolated : gpu.canvas;
+    uint64_t dispatches = 0, aov_uploads = 0;
+    BsFxGpuSpec spec = {
+        .device = gpu.device, .encoder = encoder, .target = target,
+        .filtered = &gpu.filtered, .backdrop = back, .w = w, .h = h,
+        .adjust = adjust, .backdrop_zero = (frame.params.flags & StartGroup) != 0,
+        .source_in_filtered = false, .fx = frame.fx, .fx_len = frame.count,
+        .plan = plan, .sigma = sigma, .inputs = &inputs,
+        .out_dispatches = &dispatches, .out_aov_uploads = &aov_uploads,
+        .err = frame.error, .err_cap = sizeof frame.error};
+    if (!bs_fx_gpu_encode(&gpu.fx, &spec)) {
+      if (!frame.error[0]) fail("GPU layer prefilter failed");
+      return;
+    }
+    frame.params.flags |= Filtered;
+    if (sigma >= .3f) frame.params.flags |= 8192u;
+    frame.count = 0;
+    frame.params.layer[BS_LAYER_BLUR] = 0;
+    fx_stat_add(&fx_gpu_layers, 1);
+    fx_stat_add(&fx_gpu_dispatches, dispatches);
+    fx_stat_add(&fx_aov_uploads, aov_uploads);
   }
   if ((frame.params.flags & InGroup) && !frame.surface) {
     wgpuTextureAddRef(target);

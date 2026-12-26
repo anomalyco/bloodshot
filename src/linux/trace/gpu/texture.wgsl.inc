@@ -191,6 +191,16 @@ fn faceAxes(f:Face,n:vec3f)->mat3x3f {
     let det=f.u.x*f.v.y-f.u.y*f.v.x;
     return tangent(n,(f.edge*f.v.y-f.other*f.u.y)*select(1.,-1.,det<0.),(f.other*f.u.x-f.edge*f.v.x)*det);
 }
+fn albedoMap(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f)->vec3f {
+    let m=objects[h.id];
+    let surf=face(h,time);
+    let leaf=hasFire && m.closeX.w==4. && m.finish.w==0.;
+    let coord=select(surf.st,vec2f(surf.st.x,.5),leaf)+h.uv.x*surf.u+h.uv.y*surf.v;
+    var pitch=width;
+    if(cam.mapPitch!=0.) {pitch*=min(1.,cam.mapPitch*max(0.,dot(r.d,frame[2])));}
+    let uv=footprint(coord,surf.u,surf.v,surf.edge,surf.other,r.d,m.maps.w,pitch,frame);
+    return textureMap(m.maps.x,true,uv);
+}
 fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:bool)->Surface {
     let m=objects[h.id];
     let surf=face(h,time);

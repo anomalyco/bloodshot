@@ -22,6 +22,18 @@ static_assert(sizeof(Material) == 4*DrawWords);
 // selects a traversal mode, so its extra bit must be outside that byte.
 static inline uint32_t scrim_bit(const Material *m) { return Indirect<<(uint32_t)m->close_y.w; }
 static inline uint32_t reflection_mask(const Material *m) { return Indirect|scrim_bit(m); }
+// The sign of pbr.w flips normal Y. Its magnitude packs the alpha_map binding
+// and optional holdout bit; a mapped draw borrows optic.w for alpha_cutoff.
+static inline float alpha_binding(const Material *m) {
+  float tag=fabsf(m->pbr.w)-1.f;
+  return tag>=(float)BS_DRAW_HOLDOUT_BIT ? tag-(float)BS_DRAW_HOLDOUT_BIT : tag;
+}
+static inline bool is_holdout(const Material *m) {
+  return fabsf(m->pbr.w)>(float)BS_DRAW_HOLDOUT_BIT;
+}
+static inline float scatter_rate(const Material *m) {
+  return alpha_binding(m)!=0.f ? peak(m->scatter.xyz) : m->optic.w;
+}
 typedef struct {
   float x[3];
   uint32_t start;
@@ -102,7 +114,7 @@ typedef struct {
   uint32_t count,*lights,light_count,mists;
   float contact_range,contact_loss;
   Tree tree;
-  bool panes,glass,dispersion,stellar,softboxes;
+  bool panes,glass,dispersion,stellar,softboxes,alpha,holdout;
   unsigned pilots;
   const Object *orbit;
   const Material *pilot;
@@ -141,6 +153,7 @@ void pt_packs(World *world);
 void pt_free_tree(Tree *tree);
 bool pt_build(Tree *tree,const Box *boxes,uint32_t count);
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices);
+void pt_coverage_key(uint32_t key);
 Hit pt_hit(const World *w, Ray r,float time,uint32_t mask,float start,float end);
 const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n);
 const char *pt_camera(const float *p);

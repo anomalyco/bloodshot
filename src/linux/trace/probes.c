@@ -88,6 +88,7 @@ static void cell(void *ptr,unsigned index) {
     V2 radial=disk(.618033989f*i+uniform(index),1-y*y);
     Ray r={origin,v3(radial.x,y,radial.y)};
     unsigned seed=hash32(64*index+i);
+    if (w->alpha) pt_coverage_key(seed);
     float time=uniform(seed);
     Hit h=pt_hit(w,r,time,Indirect,0,FLT_MAX);
     float dist=lo(h.t,2.5f*c[BS_CAM_PROBE_SPACING]);

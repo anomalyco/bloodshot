@@ -52,8 +52,8 @@ static const char kernels[]={
 ,0};
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
-       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, Cache=12 };
+       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
+       AlphaOn=65536, HoldoutOn=131072, Paged=262144, FireOn=524288, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -113,6 +113,8 @@ static unsigned capability(const Exposure *e) {
     const Material *m=&w->objects[j].m;
     if (w->bank->meshes[w->objects[j].mesh].span.count&PaintBit) key|=PaintOn;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
+    if (alpha_binding(m)!=0.f) key|=AlphaOn|MapsOn;
+    if (is_holdout(m)) key|=HoldoutOn;
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
     if (m->finish.w==BS_DRAW_OPTICAL_SHELL) key|=PaneOn;
     if (m->finish.w==BS_DRAW_PANE) {
@@ -156,12 +158,12 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   p->used=++sc->stamp;
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
     static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-        "Skin","Fiber","Fuzz","Pom"};
-    char source[sizeof kernels+sizeof tables+sizeof pages+sizeof hearth+512];
+        "Skin","Fiber","Fuzz","Pom","Alpha","Holdout"};
+    char source[sizeof kernels+sizeof tables+sizeof pages+sizeof hearth+768];
     int n=0;
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
-      int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
-      if (written<0 || n+written>=512) return NULL;
+      int written=snprintf(source+n,768-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
+      if (written<0 || n+written>=768) return NULL;
       n+=written;
     }
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";

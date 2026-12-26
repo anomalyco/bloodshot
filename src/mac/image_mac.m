@@ -373,6 +373,24 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
     }
 }
 
+// 16-bit R16/RGBA16 decode is not yet implemented on macOS; keep the C ABI slot bound so the
+// Host failure path reports a clean media error instead of an unresolved symbol.
+BLOODSHOT_EXPORT uint64_t bloodshot_image_open16_slice(
+    const uint8_t *path_ptr,
+    uint64_t path_len,
+    uint32_t want_channels,
+    uint64_t *meta_ptr,
+    uint64_t meta_len
+) {
+    (void)path_ptr;
+    (void)path_len;
+    (void)want_channels;
+    (void)meta_ptr;
+    (void)meta_len;
+    bs_media_set_error("16-bit PNG decode is not yet implemented on macOS");
+    return 0uLL;
+}
+
 // Renders the Apple SF Symbol `name` into a decoded-image slot (straight-alpha sRGB RGBA8, the
 // same handle `bloodshot_image_copy_slice` / `bloodshot_image_close` serve for PNGs).
 // `params`: 0 point size, 1 weight (0 ultralight .. 3 regular .. 5 semibold .. 8 black),

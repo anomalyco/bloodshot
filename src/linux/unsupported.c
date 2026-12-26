@@ -52,6 +52,22 @@ void bloodshot_canvas_release_children(void) {}
 uint64_t bloodshot_canvas_bind_child(uint32_t, uint64_t, uint64_t) { return 0; }
 uint64_t bloodshot_canvas_luts(const float *, uint64_t len) { return len == 0; }
 uint64_t bloodshot_canvas_surfaces(const float *, uint64_t len) { return len == 0; }
+uint64_t bloodshot_canvas_aov_map(
+    uint32_t slot, uint32_t width, uint32_t height, uint32_t channels,
+    const uint8_t *pixels, uint64_t len) {
+  (void)pixels;
+  // The clear form (all-zero geometry) always succeeds so callers can drain slots.
+  return (slot < 16u && !width && !height && !channels && !len) ? 1u : 0u;
+}
+uint64_t bloodshot_canvas_fx_stats(uint32_t reset, uint64_t *out, uint64_t cap) {
+  (void)reset;
+  if (cap > 0uLL && !out) return 0u;
+  if (cap > 0uLL && cap < 6uLL) return 0u;
+  if (cap >= 6uLL) {
+    for (uint64_t i = 0uLL; i < 6uLL; i++) out[i] = 0uLL;
+  }
+  return 1u;
+}
 uint64_t bloodshot_canvas_arm_adjustment(
     float, int32_t, const float *, uint64_t, const float *, uint64_t, uint32_t) {
   return 0;
