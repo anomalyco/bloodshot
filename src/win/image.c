@@ -1,13 +1,15 @@
 // Windows image and SF Symbol decode for bloodshot (src/win/image.c).
 //
 // Native WIC replaces the Linux host's libpng/libexif path and ImageIO's system symbols:
-//   - image_open_slice decodes any WIC codec still (PNG, JPEG, BMP, GIF, TIFF, HEIF/WebP when the
-//     OS codec is installed) into straight-alpha sRGB RGBA8, applies the PNG eXIf orientation, and
-//     caps the file at 128 MiB / 32 Mpx exactly as the Linux host does.
-//   - sfsymbol_open_slice rasterises the two names the films use ("checkmark", "bolt.fill") from
-//     Segoe Fluent Icons / Segoe MDL2 Assets, falling back to Segoe UI Symbol, into the same
-//     straight-alpha, flat-tinted square bitmap (side = pt * px_per_pt), with the weight index
-//     widening the ink by the Linux host's stroke rule.
+//   - image_open_slice reads a file once (FILE_SHARE_DELETE, extended-length paths via
+//     bs_media_path_wide) and decodes any WIC codec still (PNG, JPEG, BMP, GIF, TIFF, HEIF/WebP
+//     when the OS codec is installed) from an in-memory IWICStream into straight-alpha sRGB RGBA8,
+//     applying PNG eXIf and JPEG/TIFF EXIF orientation (1..8) via IWICBitmapFlipRotator, capped at
+//     128 MiB / 32 Mpx exactly as the Linux host does.
+//   - sfsymbol_open_slice rasterises common SF Symbol names from Segoe Fluent Icons / Segoe MDL2
+//     Assets, falling back to Segoe UI Symbol / Segoe UI, into the same straight-alpha,
+//     flat-tinted square bitmap (side = pt * px_per_pt), widening the ink for weights above
+//     Regular while preserving cutouts in filled glyphs at Regular and lighter weights.
 //   - media_last_error carries the module's last error text back to Blood.
 //   - encoder_sha256 is the frame-hash digest, shared with the linear sequence cache.
 //
@@ -18,7 +20,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#define INITGUID
 #include <windows.h>
 #include <wincodec.h>
 #include <math.h>
@@ -36,7 +37,17 @@ _Thread_local BsMediaErrorSlot bs_media_error_slot;
 #define BS_IMAGE_SLOTS 64u
 #define BS_IMAGE_MAX_BYTES (128ull * 1024ull * 1024ull)
 #define BS_IMAGE_MAX_PIXELS 33554432ull
-#define BS_PATH_CAP 4096u
+
+// Local GUID constants avoid INITGUID emitting hundreds of external GUID symbols.
+static const GUID bs_clsid_wic_factory = {
+    0x317D06E8u, 0x5F24u, 0x433Du,
+    {0xBD, 0xF7, 0x79, 0xCE, 0x68, 0xD8, 0xAB, 0xC2}};
+static const GUID bs_iid_wic_factory = {
+    0xEC5EC8A9u, 0xC395u, 0x4314u,
+    {0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70}};
+static const GUID bs_wic_fmt_rgba = {
+    0xF5C7AD2Du, 0x6A8Du, 0x43DDu,
+    {0xA7, 0xA8, 0xA2, 0x99, 0x35, 0x26, 0x1A, 0xE9}};
 
 static _Thread_local struct {
   uint8_t *data;
@@ -88,7 +99,7 @@ static unsigned bs_tiff_orientation(const uint8_t *t, size_t n) {
     return 0;
   if (bs_tiff16(t + 2, le) != 42u) return 0;
   uint32_t ifd = bs_tiff32(t + 4, le);
-  if ((size_t)ifd + 2u > n) return 0;
+  if ((size_t)ifd > n || n - (size_t)ifd < 2u) return 0;
   uint16_t count = bs_tiff16(t + ifd, le);
   size_t at = (size_t)ifd + 2u;
   for (uint16_t i = 0; i < count && at + 12u <= n; i++, at += 12u) {
@@ -102,10 +113,12 @@ static unsigned bs_tiff_orientation(const uint8_t *t, size_t n) {
   }
   return 0;
 }
-static unsigned bs_png_orientation(const uint8_t *d, size_t n) {
+static bool bs_is_png(const uint8_t *d, size_t n) {
   static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-  if (n < 8 || memcmp(d, sig, 8)) return 1; // not PNG: let WIC identify it
-  if (n < 20) return 0;                     // truncated header, as libpng rejects
+  return n >= 8 && !memcmp(d, sig, 8);
+}
+static unsigned bs_png_orientation(const uint8_t *d, size_t n) {
+  if (n < 20) return 0; // truncated header, as libpng rejects
   unsigned result = 1;
   for (size_t pos = 8; pos + 12 <= n;) {
     uint32_t len = bs_be32(d + pos);
@@ -130,8 +143,8 @@ static IWICImagingFactory *bs_wic(void) {
   HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   if (FAILED(hr) && hr != (HRESULT)0x80010106L /* RPC_E_CHANGED_MODE */)
     return NULL;
-  hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
-                        &IID_IWICImagingFactory, (void **)&bs_wic_factory);
+  hr = CoCreateInstance(&bs_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER,
+                        &bs_iid_wic_factory, (void **)&bs_wic_factory);
   if (FAILED(hr) || !bs_wic_factory) {
     bs_wic_factory = NULL;
     return NULL;
@@ -146,15 +159,14 @@ static void bs_com_release(void *p) {
 static bool bs_read_file(const WCHAR *path, uint8_t **data, size_t *size) {
   *data = NULL;
   *size = 0;
-  DWORD attrs = GetFileAttributesW(path);
-  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
-    return false;
-  HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  HANDLE h = CreateFileW(
+      path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+      NULL);
   if (h == INVALID_HANDLE_VALUE) return false;
   LARGE_INTEGER sz;
-  bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 &&
-            (uint64_t)sz.QuadPart <= BS_IMAGE_MAX_BYTES;
+  bool ok = GetFileType(h) == FILE_TYPE_DISK && GetFileSizeEx(h, &sz) &&
+            sz.QuadPart > 0 && (uint64_t)sz.QuadPart <= BS_IMAGE_MAX_BYTES;
   uint8_t *buf = ok ? malloc((size_t)sz.QuadPart) : NULL;
   if (!buf) {
     CloseHandle(h);
@@ -180,14 +192,63 @@ static bool bs_read_file(const WCHAR *path, uint8_t **data, size_t *size) {
   return true;
 }
 
-static uint8_t *bs_wic_pixels(IWICImagingFactory *f, const WCHAR *path,
-                              uint32_t *out_w, uint32_t *out_h) {
+static unsigned bs_wic_orientation(IWICBitmapFrameDecode *frame) {
+  static const WCHAR *const queries[] = {
+      L"/app1/ifd/{ushort=274}",
+      L"/ifd/{ushort=274}",
+      L"System.Photo.Orientation",
+  };
+  IWICMetadataQueryReader *reader = NULL;
+  if (FAILED(frame->lpVtbl->GetMetadataQueryReader(frame, &reader)) || !reader)
+    return 1;
+  unsigned turn = 1;
+  for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++) {
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    HRESULT hr = reader->lpVtbl->GetMetadataByName(reader, queries[i], &v);
+    if (SUCCEEDED(hr) && v.vt == VT_UI2 && v.uiVal >= 1u && v.uiVal <= 8u) {
+      turn = v.uiVal;
+      PropVariantClear(&v);
+      break;
+    }
+    PropVariantClear(&v);
+  }
+  bs_com_release(reader);
+  return turn;
+}
+
+// IWICBitmapFlipRotator applies the flip before the clockwise rotation.
+static WICBitmapTransformOptions bs_exif_transform(unsigned turn) {
+  switch (turn) {
+  case 2: return WICBitmapTransformFlipHorizontal;
+  case 3: return WICBitmapTransformRotate180;
+  case 4: return WICBitmapTransformFlipVertical;
+  case 5: return (WICBitmapTransformOptions)(WICBitmapTransformRotate270 |
+                                             WICBitmapTransformFlipHorizontal);
+  case 6: return WICBitmapTransformRotate90;
+  case 7: return (WICBitmapTransformOptions)(WICBitmapTransformRotate90 |
+                                             WICBitmapTransformFlipHorizontal);
+  case 8: return WICBitmapTransformRotate270;
+  default: return WICBitmapTransformRotate0;
+  }
+}
+
+static uint8_t *bs_wic_pixels(IWICImagingFactory *f, uint8_t *data, size_t size,
+                              unsigned png_turn, uint32_t *out_w,
+                              uint32_t *out_h) {
+  IWICStream *stream = NULL;
   IWICBitmapDecoder *decoder = NULL;
   IWICBitmapFrameDecode *frame = NULL;
   IWICFormatConverter *conv = NULL;
+  IWICBitmapFlipRotator *rot = NULL;
   uint8_t *pixels = NULL;
-  if (FAILED(f->lpVtbl->CreateDecoderFromFilename(
-          f, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+  if (size > (size_t)MAXDWORD) goto done;
+  if (FAILED(f->lpVtbl->CreateStream(f, &stream)) || !stream) goto done;
+  if (FAILED(stream->lpVtbl->InitializeFromMemory(stream, data, (DWORD)size)))
+    goto done;
+  if (FAILED(f->lpVtbl->CreateDecoderFromStream(
+          f, (IStream *)stream, NULL, WICDecodeMetadataCacheOnDemand,
+          &decoder)) ||
       !decoder)
     goto done;
   if (FAILED(decoder->lpVtbl->GetFrame(decoder, 0, &frame)) || !frame)
@@ -196,16 +257,27 @@ static uint8_t *bs_wic_pixels(IWICImagingFactory *f, const WCHAR *path,
   if (FAILED(frame->lpVtbl->GetSize(frame, &w, &h)) || !w || !h ||
       (uint64_t)w * h > BS_IMAGE_MAX_PIXELS)
     goto done;
+  unsigned turn = png_turn ? png_turn : bs_wic_orientation(frame);
   if (FAILED(f->lpVtbl->CreateFormatConverter(f, &conv)) || !conv)
     goto done;
   if (FAILED(conv->lpVtbl->Initialize(conv, (IWICBitmapSource *)frame,
-                                      &GUID_WICPixelFormat32bppRGBA,
+                                      &bs_wic_fmt_rgba,
                                       WICBitmapDitherTypeNone, NULL, 0.0,
                                       WICBitmapPaletteTypeCustom)))
     goto done;
+  IWICBitmapSource *src = (IWICBitmapSource *)conv;
+  if (turn != 1u) {
+    if (FAILED(f->lpVtbl->CreateBitmapFlipRotator(f, &rot)) || !rot) goto done;
+    if (FAILED(rot->lpVtbl->Initialize(rot, src, bs_exif_transform(turn))))
+      goto done;
+    src = (IWICBitmapSource *)rot;
+    if (FAILED(src->lpVtbl->GetSize(src, &w, &h)) || !w || !h ||
+        (uint64_t)w * h > BS_IMAGE_MAX_PIXELS)
+      goto done;
+  }
   pixels = malloc(4ull * w * h);
   if (!pixels) goto done;
-  if (FAILED(conv->lpVtbl->CopyPixels(conv, NULL, 4u * w, 4u * w * h, pixels))) {
+  if (FAILED(src->lpVtbl->CopyPixels(src, NULL, 4u * w, 4u * w * h, pixels))) {
     free(pixels);
     pixels = NULL;
     goto done;
@@ -213,54 +285,48 @@ static uint8_t *bs_wic_pixels(IWICImagingFactory *f, const WCHAR *path,
   *out_w = w;
   *out_h = h;
 done:
+  // Release all WIC objects before the caller frees the backing memory buffer.
+  bs_com_release(rot);
   bs_com_release(conv);
   bs_com_release(frame);
   bs_com_release(decoder);
+  bs_com_release(stream);
   return pixels;
 }
 
 uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
                                        uint64_t *meta, uint64_t cap) {
-  if (!path || !len || len >= BS_PATH_CAP || memchr(path, 0, (size_t)len) ||
-      !meta || cap < 3)
-    return 0;
-  WCHAR wpath[BS_PATH_CAP];
-  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path,
-                              (int)len, wpath, BS_PATH_CAP - 1);
-  if (n <= 0) return 0;
-  wpath[n] = 0;
+  if (!path || !len || len >= BS_MEDIA_PATH_MAX ||
+      memchr(path, 0, (size_t)len) || !meta || cap < 3)
+    return bs_media_error("invalid image path or metadata slice");
+  char utf8[BS_MEDIA_PATH_MAX];
+  memcpy(utf8, path, (size_t)len);
+  utf8[len] = '\0';
+  wchar_t wpath[BS_MEDIA_WIDE_MAX];
+  if (!bs_media_path_wide(utf8, wpath))
+    return bs_media_error("invalid UTF-8 image path");
   uint8_t *file = NULL;
   size_t size = 0;
   if (!bs_read_file(wpath, &file, &size))
     return bs_media_error("expected a regular image up to 128 MiB");
-  unsigned turn = bs_png_orientation(file, size);
-  free(file);
-  if (!turn || turn > 8) return bs_media_error("invalid, truncated or oversized PNG");
-  IWICImagingFactory *f = bs_wic();
-  if (!f) return bs_media_error("cannot start the Windows Imaging Component");
-  uint32_t w = 0, h = 0;
-  uint8_t *pixels = bs_wic_pixels(f, wpath, &w, &h);
-  if (!pixels) return bs_media_error("invalid, truncated or oversized image");
-  uint8_t *rot = NULL;
-  if (turn != 1) {
-    rot = malloc(4ull * w * h);
-    if (!rot) {
-      free(pixels);
-      return bs_media_error("out of memory rotating image");
+  unsigned png_turn = 0;
+  if (bs_is_png(file, size)) {
+    png_turn = bs_png_orientation(file, size);
+    if (!png_turn || png_turn > 8) {
+      free(file);
+      return bs_media_error("invalid, truncated or oversized PNG");
     }
-    for (uint32_t y = 0; y < h; y++)
-      for (uint32_t x = 0; x < w; x++) {
-        uint32_t a =
-            turn == 2 || turn == 3 || turn == 7 || turn == 8 ? w - 1 - x : x;
-        uint32_t b =
-            turn == 3 || turn == 4 || turn == 6 || turn == 7 ? h - 1 - y : y;
-        size_t i = turn < 5 ? (size_t)b * w + a : (size_t)a * h + b;
-        memcpy(rot + 4 * i, pixels + 4 * ((size_t)y * w + x), 4);
-      }
-    free(pixels);
-    pixels = rot;
   }
-  return store(pixels, turn < 5 ? w : h, turn < 5 ? h : w, meta);
+  IWICImagingFactory *f = bs_wic();
+  if (!f) {
+    free(file);
+    return bs_media_error("cannot start the Windows Imaging Component");
+  }
+  uint32_t w = 0, h = 0;
+  uint8_t *pixels = bs_wic_pixels(f, file, size, png_turn, &w, &h);
+  free(file);
+  if (!pixels) return bs_media_error("invalid, truncated or oversized image");
+  return store(pixels, w, h, meta);
 }
 
 // ── SF Symbol stand-ins from the native icon fonts ────────────────────────────────────────
@@ -269,16 +335,129 @@ typedef struct BsIconGlyph {
   WCHAR ch;
 } BsIconGlyph;
 
-static const BsIconGlyph bs_checkmark[] = {
-    {L"Segoe Fluent Icons", 0xE73Eu},
-    {L"Segoe MDL2 Assets", 0xE73Eu},
-    {L"Segoe UI Symbol", 0x2713u},
-    {L"Segoe UI", 0x2713u},
-};
-static const BsIconGlyph bs_bolt[] = {
-    {L"Segoe Fluent Icons", 0xE945u},
-    {L"Segoe MDL2 Assets", 0xE945u},
-    {L"Segoe UI Symbol", 0x26A1u},
+typedef struct BsSymbolEntry {
+  const char *name;
+  WCHAR pua;      // Segoe Fluent Icons / Segoe MDL2 Assets codepoint
+  WCHAR fallback; // Optional Unicode fallback in Segoe UI Symbol / Segoe UI
+} BsSymbolEntry;
+
+// Every PUA codepoint is present in Segoe Fluent Icons (SegoeIcons.ttf).
+static const BsSymbolEntry bs_symbols[] = {
+    {"checkmark", 0xE73Eu, 0x2713u},
+    {"checkmark.circle", 0xE930u, 0x2713u},
+    {"checkmark.circle.fill", 0xEC61u, 0x2713u},
+    {"bolt", 0xE945u, 0x26A1u},
+    {"bolt.fill", 0xE945u, 0x26A1u},
+    {"star", 0xE734u, 0x2606u},
+    {"star.fill", 0xE735u, 0x2605u},
+    {"drop", 0xEB42u, 0},
+    {"drop.fill", 0xEB42u, 0},
+    {"heart", 0xEB51u, 0x2661u},
+    {"heart.fill", 0xEB52u, 0x2665u},
+    {"play", 0xE768u, 0x25B7u},
+    {"play.fill", 0xF5B0u, 0x25B6u},
+    {"pause", 0xE769u, 0},
+    {"pause.fill", 0xF8AEu, 0},
+    {"stop", 0xE71Au, 0x25A1u},
+    {"stop.fill", 0xE73Bu, 0x25A0u},
+    {"backward.fill", 0xE892u, 0},
+    {"forward.fill", 0xE893u, 0},
+    {"repeat", 0xE8EEu, 0},
+    {"shuffle", 0xE8B1u, 0},
+    {"xmark", 0xE711u, 0x00D7u},
+    {"xmark.circle", 0xEA39u, 0x00D7u},
+    {"xmark.circle.fill", 0xEB90u, 0x00D7u},
+    {"plus", 0xE710u, L'+'},
+    {"plus.circle", 0xECC8u, L'+'},
+    {"minus", 0xE738u, 0x2212u},
+    {"minus.circle", 0xECC9u, 0x2212u},
+    {"circle", 0xEA3Au, 0x25CBu},
+    {"circle.fill", 0xEA3Bu, 0x25CFu},
+    {"arrow.up", 0xE74Au, 0x2191u},
+    {"arrow.down", 0xE74Bu, 0x2193u},
+    {"arrow.left", 0xE72Bu, 0x2190u},
+    {"arrow.right", 0xE72Au, 0x2192u},
+    {"arrow.clockwise", 0xE72Cu, 0x21BBu},
+    {"arrow.counterclockwise", 0xE7A7u, 0x21BAu},
+    {"arrow.down.circle", 0xE896u, 0x2193u},
+    {"square.and.arrow.up", 0xE72Du, 0x2191u},
+    {"square.and.arrow.down", 0xE896u, 0x2193u},
+    {"chevron.up", 0xE70Eu, 0x25B4u},
+    {"chevron.down", 0xE70Du, 0x25BEu},
+    {"chevron.left", 0xE76Bu, 0x25C2u},
+    {"chevron.right", 0xE76Cu, 0x25B8u},
+    {"curlybraces", 0xE943u, 0},
+    {"terminal", 0xE756u, 0},
+    {"terminal.fill", 0xE756u, 0},
+    {"scope", 0xE81Du, 0},
+    {"magnifyingglass", 0xE721u, 0},
+    {"gear", 0xE713u, 0x2699u},
+    {"gearshape", 0xE713u, 0x2699u},
+    {"gearshape.fill", 0xF8B0u, 0x2699u},
+    {"slider.horizontal.3", 0xE9E9u, 0},
+    {"trash", 0xE74Du, 0},
+    {"trash.fill", 0xE74Du, 0},
+    {"pencil", 0xE70Fu, 0x270Eu},
+    {"square.and.pencil", 0xE70Fu, 0x270Eu},
+    {"folder", 0xE8B7u, 0},
+    {"folder.fill", 0xE8D5u, 0},
+    {"doc", 0xE8A5u, 0},
+    {"doc.fill", 0xE8A5u, 0},
+    {"doc.text", 0xE8A5u, 0},
+    {"doc.on.doc", 0xE8C8u, 0},
+    {"paperplane", 0xE724u, 0},
+    {"paperplane.fill", 0xE725u, 0},
+    {"envelope", 0xE715u, 0x2709u},
+    {"envelope.fill", 0xE715u, 0x2709u},
+    {"message", 0xE8BDu, 0},
+    {"message.fill", 0xE8BDu, 0},
+    {"bell", 0xEA8Fu, 0},
+    {"bell.fill", 0xEA8Fu, 0},
+    {"pin", 0xE718u, 0},
+    {"pin.fill", 0xE841u, 0},
+    {"info.circle", 0xE946u, 0x2139u},
+    {"info.circle.fill", 0xF167u, 0x2139u},
+    {"questionmark", 0xE897u, L'?'},
+    {"questionmark.circle", 0xE9CEu, L'?'},
+    {"exclamationmark.triangle", 0xE7BAu, 0x26A0u},
+    {"exclamationmark.triangle.fill", 0xE814u, 0x26A0u},
+    {"ellipsis", 0xE712u, 0x2026u},
+    {"line.3.horizontal", 0xE700u, 0x2261u},
+    {"lock", 0xE72Eu, 0},
+    {"lock.fill", 0xE72Eu, 0},
+    {"lock.open", 0xE785u, 0},
+    {"shield", 0xEA18u, 0},
+    {"eye", 0xE7B3u, 0},
+    {"eye.slash", 0xED1Au, 0},
+    {"link", 0xE71Bu, 0},
+    {"paperclip", 0xE723u, 0},
+    {"globe", 0xE774u, 0},
+    {"clock", 0xE823u, 0},
+    {"calendar", 0xE787u, 0},
+    {"person", 0xE77Bu, 0},
+    {"person.fill", 0xEA8Cu, 0},
+    {"house", 0xE80Fu, 0},
+    {"house.fill", 0xEA8Au, 0},
+    {"tray", 0xE8F1u, 0},
+    {"mic", 0xE720u, 0},
+    {"mic.fill", 0xE720u, 0},
+    {"speaker.wave.2", 0xE767u, 0},
+    {"speaker.slash", 0xE74Fu, 0},
+    {"camera", 0xE722u, 0},
+    {"video", 0xE714u, 0},
+    {"video.fill", 0xEA0Cu, 0},
+    {"photo", 0xEB9Fu, 0},
+    {"film", 0xE8B2u, 0},
+    {"music.note", 0xE8D6u, 0x266Au},
+    {"sun.max", 0xE706u, 0x2600u},
+    {"moon", 0xE708u, 0x263Eu},
+    {"cloud", 0xE753u, 0x2601u},
+    {"wifi", 0xE701u, 0},
+    {"cpu", 0xE950u, 0},
+    {"keyboard", 0xE765u, 0x2328u},
+    {"flag", 0xE7C1u, 0x2691u},
+    {"tag", 0xE8ECu, 0},
+    {"square.stack.3d.up", 0xE81Eu, 0},
 };
 
 static void bs_dilate_alpha(uint8_t *a, int side, int r) {
@@ -339,6 +518,7 @@ static uint8_t *bs_icon_alpha(const BsIconGlyph *list, size_t list_len, int side
   int height = (int)lroundf((float)side * 0.96f);
   if (height < 1) height = 1;
   HFONT font = NULL;
+  HGDIOBJ prev_font = NULL;
   WCHAR ch = 0;
   for (size_t i = 0; i < list_len; i++) {
     HFONT f = CreateFontW(-height, 0, 0, 0, lf_weight, FALSE, FALSE, FALSE,
@@ -349,11 +529,11 @@ static uint8_t *bs_icon_alpha(const BsIconGlyph *list, size_t list_len, int side
     WORD gid = 0;
     bool has = GetGlyphIndicesW(dc, &list[i].ch, 1, &gid,
                                 GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR &&
-               gid != 0xFFFFu;
+               gid != 0xFFFFu && gid != 0u;
     if (has) {
       font = f;
+      prev_font = prev;
       ch = list[i].ch;
-      (void)prev;
       break;
     }
     SelectObject(dc, prev);
@@ -369,9 +549,10 @@ static uint8_t *bs_icon_alpha(const BsIconGlyph *list, size_t list_len, int side
     int y = (side - (int)ext.cy) / 2;
     TextOutW(dc, x < 0 ? 0 : x, y < 0 ? 0 : y, &ch, 1);
     GdiFlush();
-    SelectObject(dc, old);
+    SelectObject(dc, prev_font);
     DeleteObject(font);
   }
+  SelectObject(dc, old);
   uint8_t *alpha = malloc((size_t)side * side);
   if (alpha) {
     const uint8_t *px = bits;
@@ -381,7 +562,10 @@ static uint8_t *bs_icon_alpha(const BsIconGlyph *list, size_t list_len, int side
       uint8_t m = r > g ? r : g;
       alpha[i] = m > b ? m : b;
     }
-    bs_dilate_alpha(alpha, side, (int)lroundf((float)side * 0.007f * weight));
+    // Segoe Fluent Icons is drawn at Regular (weight 3); dilate only heavier
+    // weights so negative-space cutouts in filled badges stay crisp at Regular.
+    int extra = weight > 3 ? weight - 3 : 0;
+    bs_dilate_alpha(alpha, side, (int)lroundf((float)side * 0.011f * extra));
   }
   DeleteDC(dc);
   DeleteObject(bmp);
@@ -391,20 +575,27 @@ static uint8_t *bs_icon_alpha(const BsIconGlyph *list, size_t list_len, int side
 uint64_t bloodshot_sfsymbol_open_slice(const uint8_t *name, uint64_t len,
                                           const float *p, uint64_t n,
                                           uint64_t *meta, uint64_t cap) {
-  if (!name || !p || n < 7 || !meta || cap < 3) return 0;
-  const BsIconGlyph *list = NULL;
-  size_t list_len = 0;
-  if (len == 9 && !memcmp(name, "checkmark", 9)) {
-    list = bs_checkmark;
-    list_len = sizeof bs_checkmark / sizeof bs_checkmark[0];
-  } else if (len == 9 && !memcmp(name, "bolt.fill", 9)) {
-    list = bs_bolt;
-    list_len = sizeof bs_bolt / sizeof bs_bolt[0];
-  } else {
-    return bs_media_error("symbol has no Windows equivalent");
+  if (!name || !len || !p || n < 7 || !meta || cap < 3)
+    return bs_media_error("invalid SF Symbol name, parameter or metadata slice");
+  const BsSymbolEntry *entry = NULL;
+  for (size_t i = 0; i < sizeof bs_symbols / sizeof bs_symbols[0]; i++) {
+    size_t slen = strlen(bs_symbols[i].name);
+    if (slen == len && !memcmp(name, bs_symbols[i].name, slen)) {
+      entry = &bs_symbols[i];
+      break;
+    }
   }
+  if (!entry) return bs_media_error("symbol has no Windows equivalent");
   for (int i = 0; i < 7; i++)
-    if (!isfinite(p[i])) return 0;
+    if (!isfinite(p[i])) return bs_media_error("non-finite SF Symbol parameter");
+  BsIconGlyph list[4];
+  size_t list_len = 0;
+  list[list_len++] = (BsIconGlyph){L"Segoe Fluent Icons", entry->pua};
+  list[list_len++] = (BsIconGlyph){L"Segoe MDL2 Assets", entry->pua};
+  if (entry->fallback) {
+    list[list_len++] = (BsIconGlyph){L"Segoe UI Symbol", entry->fallback};
+    list[list_len++] = (BsIconGlyph){L"Segoe UI", entry->fallback};
+  }
   int side = (int)lroundf(fminf(512.0f, fmaxf(4.0f, p[0])) *
                           fminf(8.0f, fmaxf(1.0f, p[2])));
   if (side < 1) side = 1;

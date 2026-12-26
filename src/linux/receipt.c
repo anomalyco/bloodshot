@@ -57,7 +57,21 @@ static void sha256_block(uint32_t s[8], const uint8_t b[64]) {
   s[7] += h;
 }
 
-#if defined(__x86_64__) && !defined(_WIN32)
+#if defined(__x86_64__) && (!defined(_WIN32) || defined(__clang__))
+#if defined(_WIN32)
+#include <intrin.h>
+#include <immintrin.h>
+
+static bool has_sha_ni(void) {
+  int r[4] = {0};
+  __cpuidex(r, 0, 0);
+  if ((unsigned)r[0] < 7u) return false;
+  __cpuidex(r, 1, 0);
+  if (!((unsigned)r[2] & (1u << 9))) return false; // SSSE3
+  __cpuidex(r, 7, 0);
+  return ((unsigned)r[1] & (1u << 29)) != 0; // SHA-NI
+}
+#else
 #include <cpuid.h>
 #include <immintrin.h>
 
@@ -66,6 +80,7 @@ static bool has_sha_ni(void) {
   return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) &&
          __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_SHA);
 }
+#endif
 
 // Hash the *same* canonical bytes as the portable path. SHA256RNDS2 takes
 // ABEF and CDGH in descending lane order. After two rounds the old ABEF
@@ -117,7 +132,7 @@ void bs_linux_sha256_hex(const void *data, size_t len, char hex[65]) {
                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
   const uint8_t *p = (const uint8_t *)data;
   size_t full = len & ~(size_t)63;
-#if defined(__x86_64__) && !defined(_WIN32)
+#if defined(__x86_64__) && (!defined(_WIN32) || defined(__clang__))
   if (has_sha_ni())
     sha_blocks(s, p, full);
   else
