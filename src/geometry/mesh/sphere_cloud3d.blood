@@ -1,10 +1,15 @@
-/// Compact hardware-ray-traced sphere cloud primitive for dense particle,
-/// droplet, bubble and snowflake sets.
+/// Compact hardware-ray-traced sphere and ellipsoid cloud primitive for dense
+/// particle, droplet, spray, bubble, rain, sand-grain and snowflake sets.
 ///
 /// Each sphere is stored as 4 packed `f32` words `(cx, cy, cz, radius)` (16
 /// bytes), replacing 20-triangle icospheres (624 bytes/sphere + BLAS overhead)
 /// with a direct MetalRT bounding-box primitive acceleration structure and
 /// precision-safe analytic ray-sphere intersection with exact smooth normals.
+///
+/// Optional extended records (`ext`, 8 `u32` words = 32 bytes per sphere) are
+/// allocated only when a `Droplet` supplies non-zero shutter displacement
+/// `vel`, `stretch != 1.0`, or a non-white linear `tint`. Static uniform
+/// clouds leave `ext` empty with zero extra memory or GPU overhead.
 ///
 /// Currently traced on the Metal backend; Linux and Windows validate slice
 /// framing and skip sphere clouds cleanly. Uses scalar `Material3D` PBR
@@ -13,24 +18,152 @@
 /// not sampled. Transforms must be orthogonal with uniform positive scale.
 namespace bloodshot
 
+priv const SPHERE_STRETCH_MIN: f32 = 1.0e-4
+priv const SPHERE_STRETCH_MAX: f32 = 1.0e4
+priv const SPHERE_TINT_WHITE: u32 = 0xFFFF_FFFFu32
+
 priv fn sphere_entry_valid(cx: f32, cy: f32, cz: f32, r: f32) -> bool {
     std.f32.is_finite(cx) && std.f32.is_finite(cy) && std.f32.is_finite(cz)
         && std.f32.is_finite(r) && r > 0.0f32
 }
 
-/// Flat-packed `(cx, cy, cz, radius)` sphere cloud (16 bytes per sphere).
-/// Builders skip non-finite coordinates and radii `<= 0.0`.
-pub struct SphereCloud3D {
-    pub data: Vec<f32> = []
+priv fn sphere_v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
 }
 
-/// Append one sphere if its center and radius are finite and `radius > 0.0`.
+@inline
+priv fn sphere_canon_bits(v: f32) -> u32 {
+    let b = std.f32.to_bits(v)
+    if b == 0x8000_0000u32 { 0u32 } else { b }
+}
+
+@inline
+priv fn sphere_tint_byte(v: f32) -> u8 {
+    let c = std.num.clamp(v, 0.0f32, 1.0f32)
+    (c * 255.0f32 + 0.5f32).to_u8()
+}
+
+@inline
+priv fn sphere_pack_tint(t: V3) -> u32 {
+    pack_rgba_u32(sphere_tint_byte(t.x), sphere_tint_byte(t.y), sphere_tint_byte(t.z), 255u8)
+}
+
+priv fn sphere_ext_push_words(mut out: Vec<u32>, vel: V3, stretch: f32, axis: V3, tint_rgba8: u32) {
+    out.push(sphere_canon_bits(vel.x))
+    out.push(sphere_canon_bits(vel.y))
+    out.push(sphere_canon_bits(vel.z))
+    out.push(sphere_canon_bits(stretch))
+    out.push(sphere_canon_bits(axis.x))
+    out.push(sphere_canon_bits(axis.y))
+    out.push(sphere_canon_bits(axis.z))
+    out.push(tint_rgba8)
+}
+
+priv fn sphere_ext_push_identity(mut out: Vec<u32>, count: u64) {
+    let one = std.f32.to_bits(1.0f32)
+    out.reserve(out.len() + count * SPHERE_EXT_WORDS)
+    for _ in 0..count {
+        out.push(0u32)
+        out.push(0u32)
+        out.push(0u32)
+        out.push(one)
+        out.push(0u32)
+        out.push(one)
+        out.push(0u32)
+        out.push(SPHERE_TINT_WHITE)
+    }
+}
+
+priv fn sphere_resolve_axis(axis: Option<V3>, vel: V3) -> V3 {
+    if axis is .Some(a) {
+        let l2 = a.x.to_f64() * a.x.to_f64() + a.y.to_f64() * a.y.to_f64() + a.z.to_f64() * a.z.to_f64()
+        if l2 > 1.0e-12 {
+            let inv = 1.0 / std.f64.sqrt(l2)
+            return v3((a.x.to_f64() * inv).to_f32(), (a.y.to_f64() * inv).to_f32(), (a.z.to_f64() * inv).to_f32())
+        }
+    }
+    let vl2 = vel.x.to_f64() * vel.x.to_f64() + vel.y.to_f64() * vel.y.to_f64() + vel.z.to_f64() * vel.z.to_f64()
+    if vl2 > 1.0e-10 {
+        let inv = 1.0 / std.f64.sqrt(vl2)
+        return v3((vel.x.to_f64() * inv).to_f32(), (vel.y.to_f64() * inv).to_f32(), (vel.z.to_f64() * inv).to_f32())
+    }
+    v3(0.0, 1.0, 0.0)
+}
+
+/// Extended analytic droplet, bubble, or grain for `SphereCloud3D`.
+///
+/// Motion blur uses `Scene3D`'s normalized shutter interval `t` in `[0, 1]`:
+/// `vel` is the cloud-local displacement across the full shutter
+/// (`velocity_mps * shutter_s`), centered on `pos` at mid-shutter (`t = 0.5`),
+/// so `pos(t) = pos + vel * (t - 0.5)`.
+///
+/// `stretch` scales the semi-axis along `axis` (`(radius, radius * stretch, radius)`):
+/// `stretch > 1.0` is prolate (elongated raindrop or splash streak), and
+/// `0.0 < stretch < 1.0` is oblate (flattened condensation droplet). Finite
+/// positive values are clamped to `[1e-4, 1e4]`.
+///
+/// When `axis` is `.None` (or near-zero), it defaults to normalized `vel` if
+/// `|vel| > 1e-5`, otherwise `(0, 1, 0)`.
+///
+/// `tint` is a scene-linear RGB multiplier clamped to `[0, 1]` and packed as
+/// linear RGBA8 (little-endian `0xFFBBGGRR`) on the GPU, multiplying the
+/// cloud's `Material3D.albedo`.
+@derive(Copy)
+pub struct Droplet {
+    pub pos: V3
+    pub radius: f32
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub stretch: f32 = 1.0
+    pub axis: Option<V3> = .None
+    pub tint: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+/// Flat-packed `(cx, cy, cz, radius)` sphere cloud (16 bytes per sphere), with
+/// an optional 32-byte-per-sphere `ext` sidecar storing
+/// `[vel.xyz, stretch, axis.xyz, tint_rgba8]` as raw `u32` words.
+/// Builders skip non-finite entries and radii or stretches `<= 0.0`.
+pub struct SphereCloud3D {
+    pub data: Vec<f32> = []
+    pub ext: Vec<u32> = []
+}
+
+/// Append one static, untinted sphere if its center and radius are finite and `radius > 0.0`.
 pub fn SphereCloud3D.push(mut c: SphereCloud3D, center: V3, radius: f32) {
     if !sphere_entry_valid(center.x, center.y, center.z, radius) { return }
     c.data.push(center.x)
     c.data.push(center.y)
     c.data.push(center.z)
     c.data.push(radius)
+    if c.ext.len() > 0 {
+        sphere_ext_push_identity(mut c.ext, 1)
+    }
+}
+
+/// Append one extended droplet, bubble, or grain. Skips entries with any
+/// non-finite field, `radius <= 0.0`, or `stretch <= 0.0`. Leaves `ext` empty
+/// while every pushed entry is a static, unit-stretch, untinted sphere.
+pub fn SphereCloud3D.push_droplet(mut c: SphereCloud3D, d: Droplet) {
+    if !sphere_entry_valid(d.pos.x, d.pos.y, d.pos.z, d.radius) { return }
+    if !sphere_v3_finite(d.vel) || !sphere_v3_finite(d.tint) { return }
+    if !std.f32.is_finite(d.stretch) || d.stretch <= 0.0f32 { return }
+    if d.axis is .Some(a) {
+        if !sphere_v3_finite(a) { return }
+    }
+    let stretch = std.num.clamp(d.stretch, SPHERE_STRETCH_MIN, SPHERE_STRETCH_MAX)
+    let tint_u32 = sphere_pack_tint(d.tint)
+    let is_trivial = d.vel.x == 0.0f32 && d.vel.y == 0.0f32 && d.vel.z == 0.0f32
+        && stretch == 1.0f32 && tint_u32 == SPHERE_TINT_WHITE
+    let prev = c.data.len() / SPHERE_WORDS
+    c.data.push(d.pos.x)
+    c.data.push(d.pos.y)
+    c.data.push(d.pos.z)
+    c.data.push(d.radius)
+    if is_trivial && c.ext.len() == 0 { return }
+    if c.ext.len() == 0 && prev > 0 {
+        sphere_ext_push_identity(mut c.ext, prev)
+    }
+    let axis = sphere_resolve_axis(d.axis, d.vel)
+    sphere_ext_push_words(mut c.ext, d.vel, stretch, axis, tint_u32)
 }
 
 /// Build a cloud from a flat `[cx, cy, cz, r, ...]` slice, skipping invalid
@@ -55,15 +188,94 @@ pub fn SphereCloud3D.from_packed(raw: [f32]) -> SphereCloud3D {
     out
 }
 
+/// Build a cloud from a slice of `Droplet` records, skipping invalid entries.
+/// Keeps `ext` empty when all valid droplets are static, unit-stretch, and untinted.
+pub fn SphereCloud3D.from_droplets(items: [Droplet]) -> SphereCloud3D {
+    let out = SphereCloud3D {}
+    out.data.reserve(items.len * SPHERE_WORDS)
+    for i in 0..items.len {
+        out.push_droplet(items[i])
+    }
+    out
+}
+
 /// Per-exposure sphere cloud side-channel accumulated on `Scene3D`.
 pub struct SceneSpheres3D {
     pub data: Vec<f32> = []
+    pub ext: Vec<u32> = []
     pub spans: Vec<u32> = []
     pub materials: Vec<f32> = []
 }
 
 pub fn SceneSpheres3D.clear(mut s: SceneSpheres3D) {
     s.data.clear()
+    s.ext.clear()
     s.spans.clear()
     s.materials.clear()
+}
+
+test "bloodshot.spheres: Droplet sidecar stays lazy, resolves axis, and packs linear RGBA8" {
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let c = SphereCloud3D {}
+    // Static push and trivial droplet keep ext empty (zero overhead).
+    c.push(v3(0.0, 0.0, 0.0), 0.5)
+    c.push_droplet(Droplet { pos: v3(1.0, 0.0, 0.0), radius: 0.25 })
+    assert c.data.len() == 8 && c.ext.len() == 0
+
+    // Invalid droplets are skipped without allocating ext.
+    c.push_droplet(Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.2, stretch: 0.0 })
+    c.push_droplet(Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.2, stretch: -1.0 })
+    c.push_droplet(Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.2, vel: v3(nan, 0.0, 0.0) })
+    c.push_droplet(Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.2, axis: .Some(v3(0.0, nan, 0.0)) })
+    c.push_droplet(Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.2, tint: v3(1.0, nan, 0.0) })
+    assert c.data.len() == 8 && c.ext.len() == 0
+
+    // First non-trivial droplet backfills identity ext for the 2 prior spheres
+    // and defaults axis to normalized vel.
+    c.push_droplet(Droplet {
+        pos: v3(2.0, 0.0, 0.0), radius: 0.1,
+        vel: v3(3.0, 4.0, -0.0), stretch: 2.5,
+        tint: v3(1.0, 0.0, 0.5),
+    })
+    assert c.data.len() == 12 && c.ext.len() == 24
+    assert std.f32.from_bits(c.ext[3]) == 1.0 && c.ext[7] == 0xFFFF_FFFFu32
+    assert std.f32.from_bits(c.ext[11]) == 1.0 && c.ext[15] == 0xFFFF_FFFFu32
+    // -0.0 canonicalized to +0.0.
+    assert c.ext[18] == 0u32
+    assert std.f32.from_bits(c.ext[19]) == 2.5
+    assert std.f32.abs(std.f32.from_bits(c.ext[20]) - 0.6) < 1.0e-5
+    assert std.f32.abs(std.f32.from_bits(c.ext[21]) - 0.8) < 1.0e-5
+    assert (c.ext[23] & 0xFFu32) == 255u32
+    assert ((c.ext[23] >> 8u32) & 0xFFu32) == 0u32
+    assert ((c.ext[23] >> 16u32) & 0xFFu32) == 128u32
+    assert ((c.ext[23] >> 24u32) & 0xFFu32) == 255u32
+
+    // Subsequent static push stays aligned with ext; explicit axis overrides vel.
+    c.push(v3(3.0, 0.0, 0.0), 0.2)
+    assert c.ext.len() == 32 && c.ext[31] == 0xFFFF_FFFFu32
+
+    let items: [Droplet; 2] = [
+        Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.3, vel: v3(1.0, 0.0, 0.0), stretch: 0.4, axis: .Some(v3(0.0, 2.0, 0.0)) },
+        Droplet { pos: v3(0.0, 0.0, 0.0), radius: 0.0 },
+    ]
+    let d = SphereCloud3D.from_droplets(items)
+    assert d.data.len() == 4 && d.ext.len() == 8
+    assert std.f32.abs(std.f32.from_bits(d.ext[3]) - 0.4) < 1.0e-6
+    assert std.f32.from_bits(d.ext[4]) == 0.0 && std.f32.from_bits(d.ext[5]) == 1.0
+
+    // Mixing static and extended clouds in Scene3D preserves exact alignment.
+    let s = Scene3D {}
+    let st = SphereCloud3D {}
+    st.push(v3(0.0, 0.0, 0.0), 0.5)
+    s.sphere_cloud(st, Transform3D {}, Material3D {})
+    assert s.spheres.ext.len() == 0
+    s.sphere_cloud(d, Transform3D {}, Material3D {})
+    assert s.spheres.data.len() == 8 && s.spheres.ext.len() == 16
+    assert std.f32.from_bits(s.spheres.ext[3]) == 1.0
+    assert std.f32.abs(std.f32.from_bits(s.spheres.ext[11]) - 0.4) < 1.0e-6
+    s.sphere_cloud(st, Transform3D {}, Material3D {})
+    assert s.spheres.data.len() == 12 && s.spheres.ext.len() == 24
+    assert std.f32.from_bits(s.spheres.ext[19]) == 1.0
+    s.spheres.clear()
+    assert s.spheres.ext.len() == 0
 }

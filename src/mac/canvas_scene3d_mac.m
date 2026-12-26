@@ -97,13 +97,14 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t 
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_canvas_spheres(const float *spheres, uint64_t ns,
+                                                   const uint32_t *ext, uint64_t ne,
                                                    const uint32_t *spans, uint64_t nsp,
                                                    const float *materials, uint64_t nm) {
     pthread_mutex_lock(&bs_cv_mu);
     bool ok = false;
     @autoreleasepool {
         bs_cv_err[0] = '\0';
-        ok = bs_trace_spheres_parse(spheres, ns, spans, nsp, materials, nm, &g_cv.trace, bs_cv_err, sizeof(bs_cv_err));
+        ok = bs_trace_spheres_parse(spheres, ns, ext, ne, spans, nsp, materials, nm, &g_cv.trace, bs_cv_err, sizeof(bs_cv_err));
     }
     pthread_mutex_unlock(&bs_cv_mu);
     return ok;
@@ -149,6 +150,8 @@ typedef struct {
     uint64_t nr;
     const float *spheres;
     uint64_t nsp_f;
+    const uint32_t *sp_ext;
+    uint64_t nsp_e;
     const uint32_t *sp_spans;
     uint64_t nsp_s;
     const float *sp_mats;
@@ -189,8 +192,9 @@ static uint64_t cv_pathtrace_readback(const BsCanvasReadbackSpec *spec) {
             bool prep = bs_trace_apply_env_overrides(spec->p, spec->np, &ep, &owned, bs_cv_err, sizeof(bs_cv_err)) &&
                         bs_trace_prepare(&frame, spec->v, spec->nv, spec->i, spec->ni, spec->s, spec->ns,
                                          spec->maps, spec->nm, ep, spec->np, NULL, bs_cv_err, sizeof(bs_cv_err)) &&
-                        bs_trace_spheres_parse(spec->spheres, spec->nsp_f, spec->sp_spans, spec->nsp_s,
-                                               spec->sp_mats, spec->nsp_m, &frame, bs_cv_err, sizeof(bs_cv_err)) &&
+                        bs_trace_spheres_parse(spec->spheres, spec->nsp_f, spec->sp_ext, spec->nsp_e,
+                                               spec->sp_spans, spec->nsp_s, spec->sp_mats, spec->nsp_m,
+                                               &frame, bs_cv_err, sizeof(bs_cv_err)) &&
                         bs_trace_mediums_parse(spec->mediums, spec->nmed, &frame, bs_cv_err, sizeof(bs_cv_err)) &&
                         bs_trace_mat_ext_parse(spec->mat_exts, spec->nme, spec->ext_of_draw, spec->neod,
                                                &frame, bs_cv_err, sizeof(bs_cv_err));
@@ -264,12 +268,14 @@ BLOODSHOT_EXPORT uint64_t bloodshot_pathtrace_linear_spheres(const float *v, uin
                                                              const uint32_t *s, uint64_t ns,
                                                              const uint32_t *maps, uint64_t nm, const float *p, uint64_t np,
                                                              const float *spheres, uint64_t nsp_f,
+                                                             const uint32_t *sp_ext, uint64_t nsp_e,
                                                              const uint32_t *sp_spans, uint64_t nsp_s,
                                                              const float *sp_mats, uint64_t nsp_m,
                                                              uint32_t w, uint32_t h, float *out, uint64_t len) {
     return cv_pathtrace_readback(&(BsCanvasReadbackSpec){
         .v = v, .nv = nv, .i = i, .ni = ni, .s = s, .ns = ns, .maps = maps, .nm = nm, .p = p, .np = np,
-        .spheres = spheres, .nsp_f = nsp_f, .sp_spans = sp_spans, .nsp_s = nsp_s, .sp_mats = sp_mats, .nsp_m = nsp_m,
+        .spheres = spheres, .nsp_f = nsp_f, .sp_ext = sp_ext, .nsp_e = nsp_e,
+        .sp_spans = sp_spans, .nsp_s = nsp_s, .sp_mats = sp_mats, .nsp_m = nsp_m,
         .w = w, .h = h, .out = out, .len = len,
     });
 }

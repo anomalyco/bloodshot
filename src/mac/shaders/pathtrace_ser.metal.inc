@@ -143,7 +143,7 @@ PathHit first_hit(World world,device const Object *objects,TieTable order,ray r,
 #if SPECIALIZE
     if (has_spheres) {
         float max_t=out.instance_id==~0u ? r.max_distance : out.distance;
-        SphereQueryHit sh=sphere_query_closest(world.spheres,r,mask,max_t);
+        SphereQueryHit sh=sphere_query_closest(world.spheres,r,mask,max_t,time);
         if (sh.hit) out=PathHit{sh.instance_id,sh.primitive_id,sh.distance,float2(0)};
     }
 #endif

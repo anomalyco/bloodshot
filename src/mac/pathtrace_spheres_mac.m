@@ -85,6 +85,7 @@ typedef struct {
     BsAccel blas;
     NSData *xforms;
     NSUInteger count;
+    bool hasExt;
 } BsSphereBlasCache;
 
 // Resident single-entry parse and prepared-table caches (byte-compared against
@@ -92,12 +93,12 @@ typedef struct {
 // and freshly allocated on every miss so in-flight command buffers stay safe).
 typedef struct {
     id<MTLDevice> dev;
-    uint64_t ns, nsp, nm;
+    uint64_t ns, ne, nsp, nm;
     NSData *spans, *mats;
     id<MTLBuffer> rawBuf;
     NSData *objs, *clouds, *xforms;
     uint32_t total, cloudCount, unionMask;
-    bool tight, mixedMask, anyTransform;
+    bool tight, mixedMask, anyTransform, hasExt;
 } BsSphereParseCache;
 
 typedef struct {
@@ -123,11 +124,16 @@ static BsSphereState g_spheres;
 static void sp_clear_parse_cache(void) { g_spheres.parse = (BsSphereParseCache){0}; }
 static void sp_clear_prep_tables(void) { g_spheres.prep = (BsSpherePrepCache){0}; }
 
-static bool sp_parse_spheres_match(const float *spheres, const uint32_t *spans, uint64_t rawClouds) {
-    if (g_spheres.parse.rawBuf.length < (NSUInteger)g_spheres.parse.total * 16u) return false;
+static bool sp_parse_spheres_match(const float *spheres, const uint32_t *ext,
+                                   const uint32_t *spans, uint64_t rawClouds) {
+    const size_t baseBytes = (size_t)g_spheres.parse.total * 16u;
+    const size_t extBytes = g_spheres.parse.hasExt ? (size_t)g_spheres.parse.total * 32u : 0u;
+    if (g_spheres.parse.rawBuf.length < baseBytes + extBytes) return false;
     const uint8_t *raw = (const uint8_t *)g_spheres.parse.rawBuf.contents;
+    const uint8_t *rawExt = raw + baseBytes;
     if (g_spheres.parse.tight) {
-        return memcmp(raw, spheres, (size_t)g_spheres.parse.total * 16u) == 0;
+        if (memcmp(raw, spheres, baseBytes) != 0) return false;
+        return !g_spheres.parse.hasExt || memcmp(rawExt, ext, extBytes) == 0;
     }
     uint32_t outCursor = 0u;
     for (uint64_t c = 0; c < rawClouds; ++c) {
@@ -135,6 +141,9 @@ static bool sp_parse_spheres_match(const float *spheres, const uint32_t *spans, 
         const uint32_t cnt = spans[c * 2u + 1u];
         if (cnt == 0u) continue;
         if (memcmp(raw + (size_t)outCursor * 16u, spheres + (uint64_t)first * 4u, (size_t)cnt * 16u) != 0)
+            return false;
+        if (g_spheres.parse.hasExt &&
+            memcmp(rawExt + (size_t)outCursor * 32u, ext + (uint64_t)first * 8u, (size_t)cnt * 32u) != 0)
             return false;
         outCursor += cnt;
     }
@@ -180,23 +189,27 @@ static bool sp_check_xform(const BsObject *o, BsSphereXform *out, bool *isIdent,
 }
 
 bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
+                            const uint32_t *ext, uint64_t ne,
                             const uint32_t *spans, uint64_t nsp,
                             const float *materials, uint64_t nm,
                             BsTrace *frame, char *err, size_t cap) {
     bs_trace_spheres_clear(frame);
-    if (ns == 0u && nsp == 0u && nm == 0u) return true;
-    if ((ns > 0u && !spheres) || (nsp > 0u && !spans) || (nm > 0u && !materials))
+    if (ns == 0u && ne == 0u && nsp == 0u && nm == 0u) return true;
+    if ((ns > 0u && !spheres) || (ne > 0u && !ext) || (nsp > 0u && !spans) || (nm > 0u && !materials))
         return sp_err(err, cap, "invalid SphereCloud3D slice");
     if ((ns % 4u) != 0u || (nsp % 2u) != 0u)
         return sp_err(err, cap, "SphereCloud3D expects 4 floats per sphere and 2 u32s per span");
     const uint64_t rawSpheres = ns / 4u;
     const uint64_t rawClouds = nsp / 2u;
+    if (rawSpheres > (uint64_t)UINT32_MAX / 12u)
+        return sp_err(err, cap, "SphereCloud3D sphere count overflow");
+    if (ne != 0u && ne != rawSpheres * 8u)
+        return sp_err(err, cap, "SphereCloud3D ext expects 0 or 8 u32s per sphere");
+    const bool hasExt = (ne > 0u);
     if (nm != rawClouds * (uint64_t)BsInstanceFloats)
         return sp_err(err, cap, "SphereCloud3D material count does not match span count");
     if (rawClouds > BsSphereMaxClouds)
         return sp_err(err, cap, "SphereCloud3D exceeds maximum cloud count");
-    if (rawSpheres > (uint64_t)UINT32_MAX / 4u)
-        return sp_err(err, cap, "SphereCloud3D sphere count overflow");
     if (rawClouds == 0u || rawSpheres == 0u) {
         for (uint64_t c = 0; c < rawClouds; ++c) {
             if (spans[c * 2u] != 0u || spans[c * 2u + 1u] != 0u)
@@ -209,12 +222,14 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
     const size_t spansBytes = (size_t)nsp * sizeof(uint32_t);
     const size_t matsBytes = (size_t)nm * sizeof(float);
     if (dev && g_spheres.parse.rawBuf && g_spheres.parse.dev == dev &&
-        g_spheres.parse.ns == ns && g_spheres.parse.nsp == nsp && g_spheres.parse.nm == nm &&
+        g_spheres.parse.ns == ns && g_spheres.parse.ne == ne &&
+        g_spheres.parse.nsp == nsp && g_spheres.parse.nm == nm &&
+        g_spheres.parse.hasExt == hasExt &&
         g_spheres.parse.spans && g_spheres.parse.spans.length == spansBytes &&
         g_spheres.parse.mats && g_spheres.parse.mats.length == matsBytes &&
         memcmp(g_spheres.parse.spans.bytes, spans, spansBytes) == 0 &&
         memcmp(g_spheres.parse.mats.bytes, materials, matsBytes) == 0 &&
-        sp_parse_spheres_match(spheres, spans, rawClouds)) {
+        sp_parse_spheres_match(spheres, ext, spans, rawClouds)) {
         frame->spheres.rawBuf = g_spheres.parse.rawBuf;
         frame->spheres.objectsData = g_spheres.parse.objs;
         frame->spheres.cloudsData = g_spheres.parse.clouds;
@@ -224,6 +239,7 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
         frame->spheres.unionMask = g_spheres.parse.unionMask;
         frame->spheres.mixedMask = g_spheres.parse.mixedMask;
         frame->spheres.anyTransform = g_spheres.parse.anyTransform;
+        frame->spheres.hasExt = g_spheres.parse.hasExt;
         return true;
     }
 
@@ -313,8 +329,24 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
                 break;
             }
         }
+        if (ok && hasExt) {
+            const uint32_t *es = ext + (uint64_t)first * 8u;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const uint32_t *e = es + (uint64_t)i * 8u;
+                bool fin = true;
+                for (uint32_t k = 0; k < 7u; ++k) fin &= f32_finite_bits(e[k]);
+                const float stretch = u32_as_f32(e[3]);
+                const float ax = u32_as_f32(e[4]), ay = u32_as_f32(e[5]), az = u32_as_f32(e[6]);
+                const double al2 = (double)ax * ax + (double)ay * ay + (double)az * az;
+                if (!fin || !(stretch >= 1e-4f && stretch <= 1e4f) || !(al2 > 1e-12) || !isfinite(al2)) {
+                    ok = sp_err(err, cap, "SphereCloud3D ext has non-finite field, invalid stretch, or zero axis");
+                    break;
+                }
+                if (fabs(al2 - 1.0) > 1e-4) anyTransform = true;
+            }
+        }
         if (!ok) break;
-        if ((uint64_t)totalPacked + (uint64_t)cnt > (uint64_t)UINT32_MAX / 4u) {
+        if ((uint64_t)totalPacked + (uint64_t)cnt > (uint64_t)UINT32_MAX / 12u) {
             ok = sp_err(err, cap, "SphereCloud3D packed sphere count overflow");
             break;
         }
@@ -371,21 +403,30 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
         }
     }
 
-    id<MTLBuffer> rawBuf = bs_trace_shared(tight ? spheres : NULL, (NSUInteger)totalPacked * 16u);
+    const NSUInteger baseBytes = (NSUInteger)totalPacked * 16u;
+    const NSUInteger extBytes = hasExt ? (NSUInteger)totalPacked * 32u : 0u;
+    id<MTLBuffer> rawBuf = bs_trace_shared((tight && !hasExt) ? spheres : NULL, baseBytes + extBytes);
     if (!rawBuf) {
         free(tmpObjs);
         free(tmpClouds);
         free(tmpXforms);
         return sp_err(err, cap, "SphereCloud3D buffer allocation failed");
     }
-    if (!tight) {
+    if (tight && hasExt) {
         uint8_t *dst = (uint8_t *)rawBuf.contents;
+        memcpy(dst, spheres, baseBytes);
+        memcpy(dst + baseBytes, ext, extBytes);
+    } else if (!tight) {
+        uint8_t *dst = (uint8_t *)rawBuf.contents;
+        uint8_t *dstExt = dst + baseBytes;
         uint32_t outCursor = 0;
         for (uint64_t c = 0; c < rawClouds; ++c) {
             const uint32_t first = spans[c * 2u];
             const uint32_t cnt = spans[c * 2u + 1u];
             if (cnt == 0u) continue;
             memcpy(dst + (size_t)outCursor * 16u, spheres + (uint64_t)first * 4u, (size_t)cnt * 16u);
+            if (hasExt)
+                memcpy(dstExt + (size_t)outCursor * 32u, ext + (uint64_t)first * 8u, (size_t)cnt * 32u);
             outCursor += cnt;
         }
     }
@@ -408,17 +449,19 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
     frame->spheres.unionMask = unionMask;
     frame->spheres.mixedMask = mixedMask;
     frame->spheres.anyTransform = anyTransform;
+    frame->spheres.hasExt = hasExt;
 
     if (!anyMap && dev) {
         NSData *spansCopy = [NSData dataWithBytes:spans length:spansBytes];
         NSData *matsCopy = [NSData dataWithBytes:materials length:matsBytes];
         if (spansCopy && matsCopy) {
             g_spheres.parse = (BsSphereParseCache){
-                .dev = dev, .ns = ns, .nsp = nsp, .nm = nm,
+                .dev = dev, .ns = ns, .ne = ne, .nsp = nsp, .nm = nm,
                 .spans = spansCopy, .mats = matsCopy, .rawBuf = rawBuf,
                 .objs = objsData, .clouds = cloudsData, .xforms = xformsData,
                 .total = totalPacked, .cloudCount = outClouds, .unionMask = unionMask,
                 .tight = tight, .mixedMask = mixedMask, .anyTransform = anyTransform,
+                .hasExt = hasExt,
             };
         } else {
             sp_clear_parse_cache();
@@ -442,7 +485,8 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
 
     const uint32_t total = frame->spheres.totalCount;
     const uint32_t cloudCount = frame->spheres.cloudCount;
-    const NSUInteger rawBytes = (NSUInteger)total * 16u;
+    const bool hasExt = frame->spheres.hasExt;
+    const NSUInteger rawBytes = (NSUInteger)total * (hasExt ? 48u : 16u);
 
     // 1. Build or reuse combined objects buffer: [0..frame->count-1] triangles/lights,
     //    [frame->count..frame->count+cloudCount-1] sphere cloud materials.
@@ -500,7 +544,7 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
         .cloudCount = cloudCount,
         .unionMask = frame->spheres.unionMask,
         .objectBase = (uint32_t)baseObjs,
-        .flags = frame->spheres.mixedMask ? 1u : 0u,
+        .flags = (frame->spheres.mixedMask ? 1u : 0u) | (hasExt ? 2u : 0u),
     };
     if (g_spheres.prep.hdrBuf && memcmp(&g_spheres.prep.hdr, &hdr, sizeof(hdr)) == 0) {
         frame->spheres.headerBuf = g_spheres.prep.hdrBuf;
@@ -515,6 +559,7 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
 
     // 3. Reuse cached bounding-box BLAS when sphere bytes and transforms are identical.
     const bool cacheHit = g_spheres.blas.blas && g_spheres.blas.count == total &&
+                          g_spheres.blas.hasExt == hasExt &&
                           g_spheres.blas.raw && g_spheres.blas.raw.length >= rawBytes &&
                           g_spheres.blas.xforms &&
                           (g_spheres.blas.xforms == frame->spheres.xformsData ||
@@ -555,10 +600,10 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
 
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D sphere AABBs", err, cap);
     if (!ce) return false;
-    const simd_uint4 meta = simd_make_uint4(total, cloudCount, writeWorld ? 1u : 0u, 0u);
+    const simd_uint4 meta = simd_make_uint4(total, cloudCount, writeWorld ? 1u : 0u, hasExt ? 1u : 0u);
     [ce setComputePipelineState:g_spheres.blas.genAabbPSO];
     [ce setBuffer:frame->spheres.rawBuf offset:0 atIndex:0];
-    [ce setBuffer:writeWorld ? worldBuf : nil offset:0 atIndex:1];
+    [ce setBuffer:worldBuf offset:0 atIndex:1];
     [ce setBuffer:g_spheres.blas.aabb offset:0 atIndex:2];
     [ce setBuffer:xfBuf offset:0 atIndex:3];
     [ce setBytes:&meta length:sizeof(meta) atIndex:4];
@@ -586,6 +631,7 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
     g_spheres.blas.blas = blas;
     g_spheres.blas.xforms = [frame->spheres.xformsData copy];
     g_spheres.blas.count = total;
+    g_spheres.blas.hasExt = hasExt;
 
     frame->spheres.worldBuf = worldBuf;
     frame->spheres.blas = blas;

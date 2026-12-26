@@ -79,7 +79,7 @@ bool occluded(World scene, float3 origin, float3 d, float distance, float time, 
     ray shadow(origin,d,start,before_light(distance));
     if (visible_hit(test,shadow,scene,2u,time).type != intersection_type::none) return true;
 #if SPECIALIZE
-    if (has_spheres && sphere_occluded(scene.spheres,shadow,2u)) return true;
+    if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
 #endif
     return false;
 }
@@ -230,15 +230,14 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
         float3 sphereN=float3(0.f);
 #if SPECIALIZE
         if (has_spheres) {
-            SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,start,hdist),2u,hdist);
+            SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,start,hdist),2u,hdist,time);
             if (sh.hit) {
                 inst=sh.instance_id;
                 hdist=sh.distance;
-                float4 sp=scene.spheres.spheres[sh.primitive_id];
-                float3 rel=p+hdist*d-sp.xyz;
-                front=dot(rel,d)<0.f;
+                float3 hp=p+hdist*d;
+                sphereN=sphere_hit_frame(scene.spheres,sh.primitive_id,time,-d,hp);
+                front=dot(sphereN,d)<0.f;
                 isSphere=true;
-                sphereN=rel*rsqrt(max(dot(rel,rel),1e-24f));
             }
         }
 #endif
