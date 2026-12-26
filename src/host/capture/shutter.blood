@@ -10,12 +10,24 @@ pub enum ShutterMode {
     Fixed { samples: SubSamples }
     /// Measure visible motion over three frames, within the current shot. A varying
     /// custom shader or field gets at least four taps (`--shutter-samples auto`).
+    /// Frames with an active `Scene3D` stay at one outer tap so in-path `begin_shutter`
+    /// keeps `Stage.shutter_s` and path-tracing cost does not multiply.
     Auto
 }
 
-priv fn default_shutter_mode() -> ShutterMode { ShutterMode.Fixed { samples: SubSamples(1u8) } }
+priv fn default_shutter_mode() -> ShutterMode { ShutterMode.Auto }
 
-/// Linear-light motion blur configuration (defaults to Hann kernel + motion-masked static IGN dither).
+/// Default shutter mode when `--shutter-samples` is omitted: honor an explicit
+/// multi-tap `shutter_samples > 1` or `shutter_deg == 0`, otherwise adapt.
+priv fn default_scene_shutter_mode(spec: CanvasSpec) -> ShutterMode {
+    if spec.shutter_deg == 0u16 || spec.shutter_samples > 1u8 {
+        ShutterMode.Fixed { samples: spec.shutter_samples }
+    } else {
+        ShutterMode.Auto
+    }
+}
+
+/// Linear-light motion blur configuration (defaults to adaptive `ShutterMode.Auto`, Hann kernel, and motion-masked static IGN dither).
 @derive(Copy, Eq, Show)
 pub struct BlurConfig {
     pub mode: ShutterMode = default_shutter_mode()
@@ -56,6 +68,7 @@ pub fn adaptive_samples_for_disp(l_eff_px: f32) -> SubSamples {
 priv struct ProbeMotion {
     pixels: f32 = 0.0
     animated: bool = false
+    has_3d: bool = false
 }
 
 /// Reusable scratch state for stateless 5-tap shutter displacement probing.
@@ -94,6 +107,7 @@ pub fn AdaptiveProbe.new(tl: CompiledTimeline, spec: CanvasSpec) -> AdaptiveProb
 
 @inline @budget(max_heap_allocs: 0)
 priv fn combine_adaptive_samples(l_prev: ProbeMotion, l_cur: ProbeMotion, l_next: ProbeMotion) -> SubSamples {
+    if l_cur.has_3d { return SubSamples(1u8) }
     let n = adaptive_samples_for_disp(effective_disp_3frame(l_prev.pixels, l_cur.pixels, l_next.pixels))
     // A custom kernel has no geometric velocity contract. Integrate a
     // changing program at least four times, but trust a faster measured move.
@@ -127,6 +141,11 @@ priv fn probe_motion_at_ns<Rig: Painter, T: ui.engine.TextSystem>(
             scene, frame, tk, text,
             mut probe.stage, mut probe.slab, mut probe.scratch, mut probe.fb,
         )
+        // Scene3D integrates motion inside the path tracer via Stage.shutter_s;
+        // keep one outer tap so Auto never zeroes shutter_s or multiplies trace cost.
+        if probe.stage.scene3d.params.len() > 0 {
+            return ProbeMotion { has_3d: true }
+        }
         if k == 0 {
             record_probe_snap(probe.slab.shown, probe.fb, probe.stage, mut probe.snap_base)
             copy_probe_snap(probe.snap_base, mut probe.snap_prev)
@@ -183,6 +202,7 @@ priv fn choose_adaptive_samples_with<Rig: Painter, T: ui.engine.TextSystem>(
         return SubSamples(1u8)
     }
     let l_cur = probe_motion(scene, spec, frame, text, mut probe)
+    if l_cur.has_3d { return SubSamples(1u8) }
     let shot = ShotWindow.at(scene.cuts, frame_to_ns(frame, spec.fps))
     let l_prev = if frame > 0 && frame_to_ns(frame - 1, spec.fps) >= shot.first_ns {
         probe_motion(scene, spec, frame - 1, text, mut probe)
@@ -224,6 +244,7 @@ priv fn choose_adaptive_samples_at_with<Rig: Painter, T: ui.engine.TextSystem>(
     let step = frame_step_ns(spec.fps)
     let shot = ShotWindow.at(scene.cuts, center_ns)
     let l_cur = probe_motion_at_ns(scene, spec, frame, center_ns, text, mut probe)
+    if l_cur.has_3d { return SubSamples(1u8) }
     let l_prev = if center_ns >= step && center_ns - step >= shot.first_ns {
         let t_prev = center_ns - step
         probe_motion_at_ns(scene, spec, ns_to_frame(t_prev, spec.fps), t_prev, text, mut probe)
@@ -349,4 +370,62 @@ test "bloodshot.shutter: choose_adaptive_samples_at centers on sub-frame time ac
     // Near u64.MAX and start-of-film sub-frame queries stay bounded without overflow.
     assert choose_adaptive_samples_at(go_after, spec, ms(1), 60, SfText {}, mut probe_go) == 1u8
     let _ = choose_adaptive_samples_at(stop_after, spec, std.u64.MAX - 10, 60, SfText {}, mut probe)
+}
+
+@derive(Copy)
+priv struct TestScene3DOverlayRig { speed_px_s: f32, with_3d: bool }
+impl Painter for TestScene3DOverlayRig {
+    fn draw(rig: TestScene3DOverlayRig, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        if rig.with_3d {
+            let open = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 4.0 }
+            let close = Camera3D { eye: v3(st.shutter_s * 2.0, 0.0, 4.0), ..open }
+            st.scene3d.begin_shutter(open, close, Trace3D { spp: 4u32, bounces: 1u32 })
+        }
+        let x = 10.0f32 + secs(s.t_ns) * rig.speed_px_s
+        st.under.push(ui.engine.quad(
+            ui.Rect.new(x, 12.0, 16.0, 16.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+            0.0, 0.0, ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+        ))
+    }
+}
+
+test "bloodshot.shutter: Auto defaults, static and Scene3D stay at 1 tap, fast 2D ramps up" {
+    let def = BlurConfig {}
+    assert def.mode is ShutterMode.Auto
+    assert def.kernel is ShutterKernel.Hann
+    assert def.dither
+
+    let hd = CanvasSpec.hd1080p60()
+    assert default_scene_shutter_mode(hd) is ShutterMode.Auto
+    assert default_scene_shutter_mode(CanvasSpec { shutter_samples: SubSamples(8u8), ..hd })
+        == ShutterMode.Fixed { samples: SubSamples(8u8) }
+    assert default_scene_shutter_mode(CanvasSpec { shutter_deg: ShutterDeg(0u16), ..hd })
+        == ShutterMode.Fixed { samples: SubSamples(1u8) }
+
+    let spec = CanvasSpec { width_px: EvenPx(256u32), height_px: EvenPx(64u32), scale: .OneX, ..hd }
+    let still_2d = Scene<TestScene3DOverlayRig> {
+        title: "still2d", spec, duration_ns: NS_PER_S, rig: TestScene3DOverlayRig { speed_px_s: 0.0, with_3d: false }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+    let fast_2d = Scene<TestScene3DOverlayRig> {
+        title: "fast2d", spec, duration_ns: NS_PER_S, rig: TestScene3DOverlayRig { speed_px_s: 2400.0, with_3d: false }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+    let fast_3d = Scene<TestScene3DOverlayRig> {
+        title: "fast3d", spec, duration_ns: NS_PER_S, rig: TestScene3DOverlayRig { speed_px_s: 2400.0, with_3d: true }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+    let p_still = AdaptiveProbe.new(still_2d.tl, spec)
+    let p_fast = AdaptiveProbe.new(fast_2d.tl, spec)
+    let p_3d = AdaptiveProbe.new(fast_3d.tl, spec)
+    assert choose_adaptive_samples(still_2d, spec, 3, 60, SfText {}, mut p_still) == 1u8
+    // 2400 px/s * (180/360)/60 s = 20 px across the shutter -> 16 taps.
+    assert choose_adaptive_samples(fast_2d, spec, 3, 60, SfText {}, mut p_fast) == 16u8
+    // Zero shutter angle stays at 1 tap even on fast 2D motion.
+    let zero_spec = CanvasSpec { shutter_deg: ShutterDeg(0u16), ..spec }
+    assert choose_adaptive_samples(fast_2d, zero_spec, 3, 60, SfText {}, mut p_fast) == 1u8
+    // Active Scene3D stays at 1 outer tap (even with a fast 2D overlay) on aligned and sub-frame queries.
+    assert choose_adaptive_samples(fast_3d, spec, 3, 60, SfText {}, mut p_3d) == 1u8
+    assert choose_adaptive_samples_at(fast_3d, spec, ms(55), 60, SfText {}, mut p_3d) == 1u8
 }

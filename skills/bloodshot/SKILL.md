@@ -14,7 +14,7 @@ description: Direct, write, render and check Bloodshot films in Blood. Use for m
 Run `./scripts/bloodshot setup` at the repository root after checking [platform requirements](../../docs/setup.md).
 
 1. **Discover.** `./scripts/bloodshot catalog "Scene3D.diffuser" --limit 3 --json` finds the soft-edged light. Read `signature` and the `///` contract at `source`. Try a type name if the phrase misses. `./scripts/bloodshot list --names` lists runnable films; [`./scripts/bloodshot probe --json`](references/engine.md#find-the-owner) dumps live limits and env vars.
-2. **Write and verify.** Copy a [lesson](references/first-film.md#start-your-own-film) into `src/examples/flagship/`. Block approach, contact and result. `./scripts/bloodshot verify <film>` builds as needed, then checks the scene on the CPU. Fix the first defect. Reach `CLEAN`.
+2. **Write and verify.** Copy a [lesson](references/first-film.md#start-your-own-film) into `src/examples/flagship/`. Block approach, contact and result. `./scripts/bloodshot verify <film>` builds as needed, then checks the scene on the CPU; run `./target/<film> --lint --json` (with optional `--from`/`--to`) to collect up to 64 defects in one pass. Reach `CLEAN`.
 3. **Check the look.** [Bind controls](references/iteration.md#give-a-film-controls) with `FilmParams`. On the built film, inspect `--params --json`, vary one `--set name=value` (or `--params-json` / `BLOODSHOT_PARAMS`) and request `--stills target/pass --at f0,f30,f60`. Use a [region `--crop` or `--pick x,y`](references/iteration.md#inspect-a-detail) to check details and reflections, and [`./scripts/bloodshot sheet` or `image`](references/iteration.md#batch-the-pictures) for contact strips and image ops. Approve stills before a 60 fps run.
 4. **Render and check.** Watch a short range at delivery speed. Then `./scripts/bloodshot render <film> target/cut.mp4`. Run [`./scripts/bloodshot qa`](references/qa.md#choose-the-output) and [check the decode](references/qa.md#inspect-the-decode). Say what you watched and heard. Flag any unreviewed picture or sound.
 
@@ -50,9 +50,10 @@ In [Copper Relay](examples/copper_relay.blood) the 120 BPM clock puts beat 3 at 
 ## Keep these promises
 
 - **Layout:** HD is 960×540 points → 1920×1080 pixels at 2×. `--size 960x540 --scale 1` keeps that layout. 1920×1080 at 1× doubles the room in points. Measure type at rest. Zoom vectors with `CameraRig`; `MacroLens` resamples pixels.
-- **Motion:** choose spacing for the force. Never use `Smoothstep` or `smoother` for position, scale or a camera glide. Declare real cuts.
+- **Motion & blur:** choose spacing for the force; keep `Smoothstep` and `smoother` off position, scale and camera glides. 2D renders default to `ShutterMode.Auto` (180°, `ShutterKernel.Hann`, 1–16 taps); bridge fast moves (`> ~1.5–2 px/tap`) with `DirectionalBlur.bridge_taps` (or `from_velocity` on 1-tap passes) for copy-free streaks. 3D `Scene3D` stays at 1 outer tap and blurs in-path via `Scene3D.begin_shutter` and `moving_instance_trs`. Declare `Scene.cuts`, `Scene.whips` and `Scene.holds`.
+- **Color & delivery:** for dark or saturated gradients, set `CanvasSpec { deep: true, .. }` (16-bit float compositing) with `CinemaGrade`, and encode with `--preset print` to prevent H.264 banding.
 - **Budget:** 4,096 each of UI triangles, quads and strokes per frame; 256 shader rects per pass. [Check the counters](references/qa.md#find-the-first-broken-frame).
-- **Sound:** silence stays silent. No hiss or room bed unless requested. Master once. Listen to the compressed result.
+- **Sound:** silence stays silent. No hiss or room bed unless requested. Master once. Bounce loops with `Score.bounce_loop` and verify a doubled (`loop + loop`) WAV with `./scripts/bloodshot qa --audio <file.wav> --loop`. Listen to the compressed result.
 - **Safety:** aim for ≤2 flashes in any sliding second, never more than 3. [Check red, local patches and the loop seam](references/qa.md#flash-safety).
 
 Check the map before writing a generator. If a capability is missing, [add it at the source](references/engine.md). The [repository rules](../../AGENTS.md) keep the repo strictly in Blood: every engine module, tool, generator, measurement, and test is written in Blood. Runtime shader lowering on Linux and Windows needs only `glslc`.
