@@ -152,7 +152,44 @@ static float filament(V p,float roll,float seed) {
                .91f*exp2f(-8230*sq(wisp+.093f*group))+.24f*exp2f(-115*sq(wisp));
   return core*(.001f+body+fringe)*exp2f(-2.26f*sq(p.z));
 }
-static float mist_column(const Object *o,Ray r,float end,float time,float phase) {
+V pt_fog(const World *w,V origin,V dir,float t_hit,float prior_dist,float prior_op,float *step_op) {
+  *step_op=0.f;
+  float density=w->fog0.x,falloff=w->fog0.y,base_y=w->fog0.z,t0=hi(0.f,w->fog0.w-prior_dist);
+  float max_op=w->fog1.w;
+  if (density<=0.f || max_op<=0.f || prior_op>=max_op || t_hit<=t0) return rgb(0);
+  float len=t_hit-t0,tau;
+  if (falloff<=0.f) {
+    tau=density*len;
+  } else {
+    float u0=-falloff*(origin.y+t0*dir.y-base_y);
+    float u1=-falloff*(origin.y+t_hit*dir.y-base_y);
+    float um=hi(u0,u1);
+    if (um<-80.f) return rgb(0);
+    float du=fabsf(u0-u1);
+    float phi=du<1.e-4f ? (1.f-.5f*du+du*du*(1.f/6.f)) : ((1.f-expf(-lo(du,80.f)))/du);
+    tau=um>80.f ? 1.e30f : (density*len*expf(um)*phi);
+  }
+  float raw=tau>80.f ? 1.f : (1.f-expf(-hi(0.f,tau)));
+  float rem=1.f-prior_op;
+  float total_op=lo(max_op,prior_op+rem*raw);
+  float op=rem>1.e-6f ? hi(0.f,(total_op-prior_op)/rem) : 0.f;
+  *step_op=op;
+  if (op<=0.f) return rgb(0);
+  V inscatter=w->fog1.xyz;
+  if (w->fog_sun_inscatter>0.f) {
+    float g=w->fog_anisotropy,g2=g*g;
+    for (unsigned j=0;j<w->light_count;j++) {
+      const Material *lm=&w->objects[w->lights[j]].m;
+      if (lm->finish.w!=BS_DRAW_DIRECTIONAL) continue;
+      float mu=dot(dir,unit(-lm->z.xyz));
+      float denom=hi(1.e-4f,1.f+g2-2.f*g*mu);
+      float hg=(1.f-g2)/(4.f*PI*denom*sqrtf(denom));
+      inscatter+=lm->emit.xyz*(w->fog_sun_inscatter*hg);
+    }
+  }
+  return inscatter;
+}
+static float mist_column(const Object *o,Ray r,float end,float time,float phase,float *t_mid) {
   const Material *m=&o->m;
   V p=project(o->dual,r.o-at_time(o,time).o),d=project(o->dual,r.d);
   float inv=1/sqrtf(hi(dot(d,d),1.e-24f));
@@ -165,6 +202,7 @@ static float mist_column(const Object *o,Ray r,float end,float time,float phase)
   if (k<=0) return 0;
   float a=hi(-sqrtf(k),t),b=lo(sqrtf(k),t+end/inv);
   if (b<=a) return 0;
+  if (t_mid) *t_mid=hi(0.f,(.5f*(a+b)-t)*inv);
   float mid=sq(.5f*(a+b)),v=sq(.5f*(b-a));
   float mass=sq(k-mid)+(2*mid-2*k/3)*v+.2f*v*v;
   float span=(b-a)*inv;
@@ -176,16 +214,34 @@ static float mist_column(const Object *o,Ray r,float end,float time,float phase)
     sum+=filament(h+d*lerp(a,b,(j+phase)/24),m->cone.x,seed);
   return span*lerp(mass,sum/24,m->cone.y);
 }
-void pt_mist(const World *w,Ray r,float end,float time,Net n,unsigned turn,V *weight,V *sum) {
+V pt_mist_trans(const World *w,Ray r,float end,float time,float phase) {
+  V tau=rgb(0);
+  for (unsigned j=0;j<w->mists;j++) {
+    const Object *o=w->objects+w->lights[w->count-1-j];
+    float u=phase+.618034f*j;
+    tau+=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),NULL);
+  }
+  return exp3(-tau);
+}
+void pt_mist(const World *w,Ray r,float end,float time,Net n,unsigned turn,
+             float fog_dist,float fog_op,V *weight,V *sum) {
   V tau=rgb(0),source=rgb(0);
   n.seed+=0x391b31u+7177u*turn;
   float phase=draw(n,0);
   for (unsigned j=0;j<w->mists;j++) {
     const Object *o=w->objects+w->lights[w->count-1-j];
-    float u=phase+.618034f*j;
-    V optical=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u));
+    float u=phase+.618034f*j,t_mid=0.f;
+    V optical=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),&t_mid);
+    V src=o->m.base.xyz;
+    // (1-T_m)*mix(S_m, L_f, f_m) + T_m*mix(L_bg, L_f, f_hit) equals exact
+    // front-fog, mist, and back-fog compositing without double-counting fog.
+    if (w->fog0.x>0.f && peak(optical)>0.f) {
+      float fop=0.f;
+      V fin=pt_fog(w,r.o,r.d,t_mid,fog_dist,fog_op,&fop);
+      if (fop>0.f) src=mix(src,fin,fop);
+    }
     tau+=optical;
-    source+=optical*o->m.base.xyz;
+    source+=optical*src;
   }
   V trans=exp3(-tau);
   *sum+=*weight*(1-trans)*source/vmax(tau,rgb(1.e-10f));

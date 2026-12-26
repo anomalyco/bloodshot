@@ -3,6 +3,7 @@
 #include "stellar.h"
 #include "fire.h"
 #include "reservoir.h"
+#include "probes.h"
 
 V pt_escaped_direct(const World *w,V d,float pdf) {
   V sky=rgb(0);
@@ -277,13 +278,14 @@ static inline __attribute__((always_inline)) Candidate select_light(
   if (l->fiber) p=pt_fiber_origin(s,light.direction);
   Response f=pt_eval(l,light.direction);
   f.spec*=light.specular_scale;
-  // The grid replaces diffuse continuation and owns diffuse environment
-  // light; only the glossy component competes with a BSDF path.
-  if (w->c[BS_CAM_PROBE_ITERS] && u.z<w->env_p) f.diffuse=rgb(0);
+  // Inside the grid, probes replace diffuse continuation and own diffuse
+  // environment light; outside, blend smoothly back to path-traced MIS.
+  float probe_w=w->c[BS_CAM_PROBE_ITERS] ? pt_probe_weight(w->c,s->p,s->frame.z) : 0.f;
+  if (probe_w>0.f && u.z<w->env_p) f.diffuse*=1.f-probe_w;
   float balance=last || light.delta ? 1 : mis(light.pdf,f.pdf);
   V fcos=(balance/light.pdf)*(f.diffuse+f.spec);
-  if (w->c[BS_CAM_PROBE_ITERS] && !last && !light.delta)
-    fcos=(f.diffuse+balance*f.spec)/light.pdf;
+  if (probe_w>0.f && u.z>=w->env_p && !last && !light.delta)
+    fcos=(lerp(balance,1.f,probe_w)*f.diffuse+balance*f.spec)/light.pdf;
   V flux=light.radiance*fcos;
   return (Candidate){p,light.direction,flux,light.length,light.star,light.ignore};
 }

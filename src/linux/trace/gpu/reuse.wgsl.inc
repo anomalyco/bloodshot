@@ -28,7 +28,7 @@ fn seed(@builtin(global_invocation_id) id:vec3u) {
     if(m.medium.w>1. || m.finish.w>0. || (m.pbr.y==0. && peak(m.emit.xyz)>0.)) {return;}
     let s=surface(hit,r,.5,2.*hit.t*l.slope/f32(cam.size.y),l.axes,false,true);
     var bx=finish(hit.id,s,-r.d);
-    if(cam.cells>0u && bx.ps>0.) {bx.ps=1.-bx.pc;}
+    if(hasGrid && cam.cells>0u && bx.ps>0.) {bx.ps=mix(bx.ps,1.-bx.pc,probeWeight(s.point,s.axes[2]));}
     let z=bitcast<f32>((bitcast<u32>(hit.t)&~supportMask)|support(s,bx));
     for(var i=0u;i<cam.diFields;i++) {
         let key=hash32(pixel+0x87e15badu+i*0xb84615cbu+u32(cam.history.x)*0x9e3779b9u);

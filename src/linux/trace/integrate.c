@@ -31,40 +31,7 @@ static inline V valid_reflection(V ng,V v,V n) {
   V h=v+rn;
   return dot(h,h)>1.e-8f ? unit(h) : ng;
 }
-static inline V analytic_fog(const World *w,V origin,V dir,float t_hit,float *opacity) {
-  *opacity=0.f;
-  float density=w->fog0.x,falloff=w->fog0.y,base_y=w->fog0.z,t0=hi(0.f,w->fog0.w);
-  float max_op=w->fog1.w;
-  if (density<=0.f || max_op<=0.f || t_hit<=t0) return rgb(0);
-  float len=t_hit-t0,tau;
-  if (falloff<=0.f) {
-    tau=density*len;
-  } else {
-    float u0=-falloff*(origin.y+t0*dir.y-base_y);
-    float u1=-falloff*(origin.y+t_hit*dir.y-base_y);
-    float um=hi(u0,u1);
-    if (um<-80.f) return rgb(0);
-    float du=fabsf(u0-u1);
-    float phi=du<1.e-4f ? (1.f-.5f*du+du*du*(1.f/6.f)) : ((1.f-expf(-lo(du,80.f)))/du);
-    tau=um>80.f ? 1.e30f : (density*len*expf(um)*phi);
-  }
-  float op=tau>80.f ? max_op : lo(max_op,1.f-expf(-hi(0.f,tau)));
-  *opacity=op;
-  if (op<=0.f) return rgb(0);
-  V inscatter=w->fog1.xyz;
-  if (w->fog_sun_inscatter>0.f) {
-    float g=w->fog_anisotropy,g2=g*g;
-    for (unsigned j=0;j<w->light_count;j++) {
-      const Material *lm=&w->objects[w->lights[j]].m;
-      if (lm->finish.w!=BS_DRAW_DIRECTIONAL) continue;
-      float mu=dot(dir,unit(-lm->z.xyz));
-      float denom=hi(1.e-4f,1.f+g2-2.f*g*mu);
-      float hg=(1.f-g2)/(4.f*PI*denom*sqrtf(denom));
-      inscatter+=lm->emit.xyz*(w->fog_sun_inscatter*hg);
-    }
-  }
-  return inscatter;
-}
+
 static inline __attribute__((always_inline)) V path(
     bool simple,const Exposure *e,unsigned pixel,Ray r,Lens lens,float time,
     Net n,const float *bg,Guide *g,unsigned count,float *meter) {
@@ -76,8 +43,9 @@ static inline __attribute__((always_inline)) V path(
   float start=0;
   const float fg=c[BS_CAM_IN_FILTER_GLOSSY];
   float pdf=0,lambda=0,spread=2*lens.slope/e->height,width=0,min_alpha=0;
+  float fog_dist=0.f,fog_op=0.f;
   const Material *inside=NULL;
-  bool receiver=false,caustic=false;
+  bool receiver=false,caustic=false,fog_path=true;
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
   for (unsigned depth=0;depth<=limit;depth++) {
     bool terminal=depth==limit;
@@ -91,7 +59,8 @@ static inline __attribute__((always_inline)) V path(
     if (!simple && !inside && w->fire)
       pt_flame(w,r,h.t,time,draw(n,key+BounceDims),pdf ? fire_share : rgb(1),&weight,&sum);
     if (!simple && !inside && haze(c)) weight*=pt_air(c,r.o,r.d,h.t,hash32(n.seed+n.sample*53+key));
-    if (w->panes || w->mists) h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside);
+    if (w->panes || w->mists)
+      h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,fog_dist,fog_op);
     if (!depth && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
     if (!found(h)) {
       sum+=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,depth ? NULL : bg));
@@ -102,12 +71,17 @@ static inline __attribute__((always_inline)) V path(
     if (!depth) {
       if (g->id!=PaneImage) g->id=h.id;
       g->z=h.t*dot(r.d,lens.fwd);
-      if (!inside && w->fog0.x>0.f) {
-        float fog_op=0.f;
-        V fog_in=analytic_fog(w,r.o,r.d,h.t,&fog_op);
-        if (fog_op>0.f) { sum+=weight*(fog_op*fog_in); weight*=1.f-fog_op; }
-      }
     } else if (depth==1) g->second=h.t;
+    if (!terminal && fog_path && !inside && w->fog0.x>0.f) {
+      float step_op=0.f;
+      V fog_in=pt_fog(w,r.o,r.d,h.t,fog_dist,fog_op,&step_op);
+      if (step_op>0.f) {
+        sum+=weight*(step_op*fog_in);
+        weight*=1.f-step_op;
+        fog_op=lo(w->fog1.w,fog_op+(1.f-fog_op)*step_op);
+      }
+      fog_dist+=h.t;
+    }
     if (inside) {
       float flight=h.t;
       V sigma_a=inside->medium.xyz,sigma_s=inside->scatter.xyz;
@@ -156,6 +130,7 @@ static inline __attribute__((always_inline)) V path(
         if (fg>0.f) min_alpha=pt_filter_glossy_alpha(min_alpha,.35f,fg);
         last_gloss=rgb(0);
         receiver=false;
+        fog_path=false;
         pdf=0; mask=Indirect;
         continue;
       }
@@ -337,12 +312,13 @@ static inline __attribute__((always_inline)) V path(
       water=s.water*fresnel(-dot(r.d,water_n),1/1.333f,&ct);
     }
     V cached=rgb(0);
-    if (!simple && e->grid) {
-      if (l.ps>0) l.ps=1-l.pc;
-      cached=pt_probe_albedo(&l)*pt_indirect(e->grid,c,s.p,s.frame.z,l.through);
+    float probe_w=(!simple && e->grid) ? pt_probe_weight(c,s.p,s.frame.z) : 0.f;
+    if (probe_w>0.f) {
+      if (l.ps>0) l.ps=lerp(l.ps,1-l.pc,probe_w);
+      cached=pt_probe_albedo(&l)*pt_indirect(e->grid,c,s.p,s.frame.z,l.through)*probe_w;
     }
     bool has_direct=w->light_count>0 || w->env_p>0;
-    bool final_mis=depth>0 && depth+1==limit && has_direct && (l.ps+l.pc)>0 && !e->grid && !w->fire;
+    bool final_mis=depth>0 && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire;
     bool last=simple || (depth+1==limit && !final_mis);
     bool reuse=!simple && e->di && !depth && (!c[BS_CAM_HISTORY_COUNT] || s.metal<.75f);
     V direct=reuse ? pt_reuse(e,pixel,&s,&l,h.t,time,n,last) : pt_direct(w,&s,&l,time,n,depth,last);
@@ -361,7 +337,7 @@ static inline __attribute__((always_inline)) V path(
       residual=(residual-p)/(1-p);
       weight*=(1-water)/(1-p);
     }
-    if (e->grid && !l.ps) break;
+    if (probe_w>=1.f && !l.ps) break;
     receiver=!depth;
     float z=draw(n,key+10);
     V d=pt_scatter(&l,draw(n,key+8),draw(n,key+9),z);
@@ -371,7 +347,7 @@ static inline __attribute__((always_inline)) V path(
     Response f=pt_eval(&l,d);
     pdf=f.pdf;
     if (!(pdf>1.e-9f)) break;
-    if (e->grid) f.diffuse=rgb(0);
+    if (probe_w>0.f) f.diffuse*=1.f-probe_w;
     if (w->fire) fire_share=pt_cone(&l,-r.d,d)*f.spec/vmax(rgb(1.e-12f),f.diffuse+f.spec);
     V total=f.diffuse+f.spec;
     last_gloss=f.spec/vmax(rgb(1.e-10f),total);
@@ -383,6 +359,7 @@ static inline __attribute__((always_inline)) V path(
       weight/=survive;
     }
     float br=z<l.pc ? l.gloss : z<l.ps+l.pc ? sq(s.rough) : 1;
+    fog_path=fog_path && z<l.ps+l.pc && br<.25f;
     spread=hi(spread,.32f*br);
     if (fg>0.f) min_alpha=pt_filter_glossy_alpha(min_alpha,br,fg);
     if (l.fiber) {
@@ -428,6 +405,7 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     float mean=0,m2=0,third=0;
     V worst=rgb(0),next=rgb(0);
     Guide guide={.id=PaneImage};
+    unsigned guide_n=0,second_n=0;
     bool mixed=false;
     for (;n.sample<count;n.sample++) {
       float t=draw(n,c[BS_CAM_LENS_RADIUS] || c[BS_CAM_CLOSE_LENS_RADIUS] ? 4 : 2);
@@ -437,15 +415,22 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       Ray r=pt_primary(l,c,x+u,y+v,e->width,e->height,n);
       Guide g={.tint=rgb(1),.rough=-1,.id=UINT32_MAX,.z=60000};
       V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter);
-      if (guide.id==PaneImage) guide=g;
-      else if (g.id!=PaneImage) {
+      if (guide.id==PaneImage) {
+        guide=g;
+        if (g.id!=PaneImage) { guide_n=1; if (g.second>0) second_n=1; }
+      } else if (g.id!=PaneImage) {
         mixed|=g.id!=guide.id;
-        // Demodulate by the pigment integrated over this footprint,
-        // not a single random point on the moving subject. A reflected
-        // pane sample retains the current estimate for its slot. Mixed
-        // coverage and temporal correspondence use separate guides.
-        if (e->guide && !e->budget)
-          guide.tint+=(g.tint-guide.tint)*(1.f/(n.sample+1));
+        // Average primary surface guides over all transmitted samples of the
+        // pixel, lens and shutter footprint (matching MetalRT) so DOF and
+        // motion blur do not freeze depth/normal/roughness at sample zero.
+        if (e->guide && !e->budget) {
+          float inv=1.f/(float)++guide_n;
+          guide.tint+=(g.tint-guide.tint)*inv;
+          guide.normal+=(g.normal-guide.normal)*inv;
+          guide.z+=(g.z-guide.z)*inv;
+          guide.rough+=(g.rough-guide.rough)*inv;
+          if (g.second>0) guide.second+=(g.second-guide.second)*(1.f/(float)++second_n);
+        }
       }
       if (c[BS_CAM_FIREFLY_LIMIT] && peak(value)>third) {
         V v=value;

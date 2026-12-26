@@ -606,6 +606,42 @@ const char *pt_world(World *w,Scene *s,const float *c) {
   }
   if (!pt_build(&w->tree,boxes,count)) goto oom;
   free(boxes);
+  if (total>0 && !w->stellar && w->light_count>1) {
+    unsigned sun=w->light_count,n_sun=0;
+    bool has_dir=false;
+    for (unsigned j=0;j<w->light_count;j++) {
+      const Object *o=w->objects+w->lights[j];
+      if (o->m.finish.w==BS_DRAW_DIRECTIONAL && o->pmf>0) {
+        has_dir=true;
+        if (o->m.cone.x>0.9995f) { sun=j; n_sun++; }
+      }
+    }
+    // Put finite emitters in the same sqrt(irradiance) units as a directional
+    // light so a large, dim, distant panel does not starve the sun (unbiased).
+    if (has_dir) {
+      V target=load3(c+BS_CAM_TARGET_X);
+      double scaled=0;
+      for (unsigned j=0;j<w->light_count;j++) {
+        Object *o=w->objects+w->lights[j];
+        if (o->m.finish.w!=BS_DRAW_DIRECTIONAL) {
+          float dist=hi(1.e-6f,hi(sqrtf(o->area),norm(o->m.origin.xyz-target)));
+          o->pmf/=dist;
+        }
+        scaled+=o->pmf;
+      }
+      total=scaled;
+    }
+    // Keep a single small directional sun from being starved by intense local
+    // lights (matches MetalRT; unbiased because sampling and MIS read o->pmf).
+    if (n_sun==1 && total>0) {
+      Object *so=w->objects+w->lights[sun];
+      double rest=total-so->pmf,floor_w=rest*(0.35/0.65);
+      if (rest>0 && so->pmf<floor_w) {
+        so->pmf=(float)floor_w;
+        total=rest+so->pmf;
+      }
+    }
+  }
   if (total>0) {
     float sum=0;
     for (unsigned j=0;j<w->light_count;j++) {

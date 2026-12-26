@@ -58,6 +58,7 @@ static bool pane_light(const World *w,V p,V d,float time,float pitch,float walke
   if (w->fire || w->mists) return false;
   Ray r={p,d};
   Hit h=pt_hit(w,r,time,Indirect,0,FLT_MAX);
+  if (found(h) && w->fog0.x>0.f) return false;
   if (!terminal(w,r,h,time,true,pitch*(walked+h.t),value)) return false;
   if (haze(w->c)) *value*=pt_air(w->c,p,d,h.t,hash32(time*16777216));
   return true;
@@ -71,10 +72,12 @@ static V ripple(const Material *m,V incident,V normal,float a,float b) {
   return reflect(incident,unit(normal+delta));
 }
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
-             uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior) {
+             uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
+             float fog_dist,float fog_op) {
   float walked=0;
   for (unsigned i=0;i<32;i++) {
-    if (w->mists && exterior && (!depth || (depth==1 && !*pdf))) pt_mist(w,*r,h.t,time,n,i,weight,sum);
+    if (w->mists && exterior && (!depth || (depth==1 && !*pdf)))
+      pt_mist(w,*r,h.t,time,n,i,fog_dist+walked,fog_op,weight,sum);
     if (!found(h)) break;
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
@@ -162,8 +165,9 @@ bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask
   if (!depth && sky && w->panes && found(h) && w->objects[h.id].m.finish.w==-4) {
     V unused=rgb(0);
     float pdf=0;
-    h=pt_panes(w,h,&r,time,n,1,pitch,&mask,&cover,&unused,&pdf,rgb(1),true);
+    h=pt_panes(w,h,&r,time,n,1,pitch,&mask,&cover,&unused,&pdf,rgb(1),true,0.f,0.f);
   }
+  if (found(h) && w->fog0.x>0.f) return false;
   if (!terminal(w,r,h,time,sky,width+pitch*h.t,value)) return false;
   if (haze(w->c)) cover*=pt_air(w->c,start.o,start.d,reach,hash32(n.seed+n.sample*53+(depth+1)*BounceDims));
   *value*=cover;

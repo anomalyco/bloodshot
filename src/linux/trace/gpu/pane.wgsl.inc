@@ -139,6 +139,7 @@ fn terminal(r:Ray,hit:Hit,time:f32,sky:bool,width:f32)->vec4f {
 fn paneLight(r:Ray,time:f32,pitch:f32,walked:f32)->vec4f {
     if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
     let hit=intersect(r,time,4u,far);
+    if(hasLocal && hit.id!=none && cam.fog0.x>0.) {return vec4f(0);}
     let light=terminal(r,hit,time,true,pitch*(walked+hit.t));
     let trans=attenuation(r.o,r.d,hit.t,hash32(u32(time*16777216.)));
     return vec4f(light.xyz*trans,light.w);
@@ -152,11 +153,11 @@ fn ripple(m:Object,incident:vec3f,norm:vec3f,a:f32,b:f32)->vec3f {
     return reflect(incident,unit(norm+delta));
 }
 struct Segment { r:Ray, h:Hit, mask:u32, weight:vec3f, sum:vec3f, pdf:f32, }
-fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:bool)->Segment {
+fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:bool,fogDist:f32,fogOp:f32)->Segment {
     var walked=0.;var s=start;
     for(var i=0u;i<32u;i++) {
         if(hasLocal && exterior && cam.mists!=0u && (depth==0u || (depth==1u && s.pdf==0.))) {
-            let column=mist(s.r,s.h.t,time,n,i);
+            let column=mist(s.r,s.h.t,time,n,i,fogDist+walked,fogOp);
             s.sum+=s.weight*column.light;
             s.weight*=column.trans;
         }
@@ -257,8 +258,9 @@ fn glint(r:Ray,time:f32,n:Net,depth:u32,mask:u32,width:f32,pitch:f32)->vec4f {
     let sky=cam.shutter.z>0.;
     var s=Segment(r,hit,mask,vec3f(1),vec3f(0),0.);
     if(hasPane && depth==0u && sky && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.) {
-        s=panes(s,time,n,1u,pitch,vec3f(1),true);
+        s=panes(s,time,n,1u,pitch,vec3f(1),true,0.,0.);
     }
+    if(hasLocal && s.h.id!=none && cam.fog0.x>0.) {return vec4f(0);}
     let light=terminal(s.r,s.h,time,sky,width+pitch*s.h.t);
     let trans=attenuation(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+(depth+1u)*12u));
     return vec4f(light.xyz*s.weight*trans,light.w);
