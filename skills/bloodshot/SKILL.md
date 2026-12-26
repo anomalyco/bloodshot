@@ -26,7 +26,7 @@ Run `./scripts/bloodshot setup` at the repository root after checking [platform 
 | Stage an action or a loop | [BeatGrid, Seq, spacing and springs](references/direction.md) · [acting, rigs and lip sync](references/acting.md) |
 | Set kinetic type, UI or a diagram | [TextReveal, `.ttc`/`.otc` faces, PanelSpec/TextSpec, ShapePath, Stage.surface, LayerTransform, InkWater, OpticalBeam](references/graphics.md) |
 | Frame or focus a move | [CameraRig, MacroLens, Camera3D, roll and shutter](references/camera.md) · [CPU scout](references/iteration.md#give-a-film-controls) · [shot calculator](scripts/shot) |
-| Model a hero prop | [Mesh3D, splines, ribbons, mesh ops, KdTree3D, SdfGrid, DynamicMesh3D, Paint3D and glTF](references/geometry.md) · [grooms, growth and sphere clouds](references/geometry.md#hair-foliage-and-particles) |
+| Model a hero prop | [Mesh3D builders, hard-surface ops, QuadMesh, splines, ribbons, KdTree3D, SdfGrid, DynamicMesh3D, Paint3D and glTF](references/geometry.md) · [grooms, growth and sphere clouds](references/geometry.md#hair-foliage-and-particles) |
 | Paint a surface | [20 OpenPBR recipes, Tex2D painting, swatches, noise and Vol3D/Medium3D](references/materials.md) · [direct, HDR and R16 textures](references/materials.md#images-and-hdr-textures) · [23 MaterialMasks3D slots](references/materials.md#pack-the-maps) |
 | Shape a reflection | [Soft-edged lights (diffuser, silk, `aimed_silk`), `aim_highlight`, scrim, reflection sets, HDR skies and IES](references/lighting.md) |
 | Simulate cloth, breakage, fire or water | [All 31 study files](references/simulation.md#the-study-shelf) · [jets, wet films and splash crowns](references/liquid.md) |

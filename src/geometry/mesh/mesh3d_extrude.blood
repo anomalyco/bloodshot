@@ -1,0 +1,452 @@
+/// 2D polygon extrusion with arbitrary holes and optional chamfer bevel
+/// (`Mesh3D.extrude_polygon`). Uses deterministic `f64` Eberly hole-bridging and
+/// ear-clipping triangulation, emitting watertight CCW outward caps, side walls,
+/// and chamfer strips with metric UVs.
+namespace bloodshot
+
+/// A 2D point in the XY plane for polygon extrusion.
+@derive(Copy)
+pub struct Point2 { pub x: f32, pub y: f32 }
+
+/// Construct a 2D point `(x, y)`.
+@inline
+pub fn pt2(x: f32, y: f32) -> Point2 { Point2 { x, y } }
+
+/// Options for `Mesh3D.extrude_polygon`.
+@derive(Copy)
+pub struct ExtrudeOptions {
+    /// Extrusion thickness along Z (values `<= 0` return an empty mesh).
+    pub depth: f32 = 1.0
+    /// Optional 45-degree inset chamfer width on both front and back caps
+    /// (clamped to `< 0.49 * depth` and safe ring edge lengths).
+    pub bevel: f32 = 0.0
+    /// UV multiplier per scene unit for caps and side walls.
+    pub uv_scale: f32 = 1.0
+    /// When `true`, span `[-depth/2, +depth/2]`; otherwise `[0, depth]`.
+    pub centered: bool = true
+}
+
+@derive(Copy)
+priv struct PolyPt { priv x: f64, priv y: f64 }
+
+@inline
+priv fn PolyPt.cross(a: PolyPt, b: PolyPt, c: PolyPt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+@inline
+priv fn PolyPt.dist_sq(a: PolyPt, b: PolyPt) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+@inline
+priv fn PolyPt.same(a: PolyPt, b: PolyPt) -> bool {
+    a.dist_sq(b) <= 1.0e-18
+}
+
+priv fn PolyPt.signed_area(ring: [PolyPt]) -> f64 {
+    let n = ring.len
+    if n < 3 { return 0.0 }
+    let s = 0.0f64
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        s += a.x * b.y - b.x * a.y
+    }
+    0.5 * s
+}
+
+priv fn PolyPt.in_tri_ccw(p: PolyPt, a: PolyPt, b: PolyPt, c: PolyPt) -> bool {
+    let eps = -1.0e-12
+    PolyPt.cross(a, b, p) >= eps && PolyPt.cross(b, c, p) >= eps && PolyPt.cross(c, a, p) >= eps
+}
+
+priv fn PolyPt.in_tri_any(p: PolyPt, a: PolyPt, b: PolyPt, c: PolyPt) -> bool {
+    if PolyPt.cross(a, b, c) >= 0.0 {
+        PolyPt.in_tri_ccw(p, a, b, c)
+    } else {
+        PolyPt.in_tri_ccw(p, a, c, b)
+    }
+}
+
+/// True when `q` lies inside (or on the boundary of) the interior CCW cone at `b`.
+priv fn PolyPt.in_cone(a: PolyPt, b: PolyPt, c: PolyPt, q: PolyPt) -> bool {
+    if PolyPt.cross(a, b, c) >= 0.0 {
+        PolyPt.cross(a, b, q) >= -1.0e-12 && PolyPt.cross(b, c, q) >= -1.0e-12
+    } else {
+        !(PolyPt.cross(b, a, q) > 1.0e-12 && PolyPt.cross(c, b, q) > 1.0e-12)
+    }
+}
+
+priv fn PolyPt.sanitize(src: [Point2], want_ccw: bool) -> Vec<PolyPt> {
+    let out: Vec<PolyPt> = Vec.with_capacity(src.len)
+    for i in 0..src.len {
+        let p = src[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { return [] }
+        let q = PolyPt { x: p.x.to_f64(), y: p.y.to_f64() }
+        if out.is_empty() || out[out.len() - 1].dist_sq(q) > 1.0e-12 {
+            out.push(q)
+        }
+    }
+    while out.len() > 1 && out[0].dist_sq(out[out.len() - 1]) <= 1.0e-12 {
+        let _ = out.pop() ?? PolyPt { x: 0.0, y: 0.0 }
+    }
+    if out.len() < 3 { return [] }
+    let area = PolyPt.signed_area(out)
+    if std.f64.abs(area) <= 1.0e-12 { return [] }
+    if (area > 0.0) != want_ccw {
+        let lo = 0u64
+        let hi = out.len() - 1
+        while lo < hi { out.swap(lo, hi); lo += 1; hi -= 1 }
+    }
+    out
+}
+
+priv fn PolyPt.min_edge_len(ring: [PolyPt]) -> f64 {
+    let n = ring.len
+    let best = std.f64.INFINITY
+    for i in 0..n {
+        let d = std.f64.sqrt(ring[i].dist_sq(ring[(i + 1) % n]))
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Shift every edge to its left (into the solid for both CCW outer and CW hole).
+priv fn PolyPt.inset(ring: [PolyPt], dist: f64) -> Vec<PolyPt> {
+    let n = ring.len
+    let out = Vec.with_capacity<PolyPt>(n)
+    for i in 0..n {
+        let prev = ring[(i + n - 1) % n]
+        let cur = ring[i]
+        let next = ring[(i + 1) % n]
+        let d0x = cur.x - prev.x; let d0y = cur.y - prev.y
+        let l0 = std.f64.sqrt(d0x * d0x + d0y * d0y)
+        let d1x = next.x - cur.x; let d1y = next.y - cur.y
+        let l1 = std.f64.sqrt(d1x * d1x + d1y * d1y)
+        let n0x = if l0 > 1.0e-12 { -d0y / l0 } else { 0.0 }
+        let n0y = if l0 > 1.0e-12 { d0x / l0 } else { 0.0 }
+        let n1x = if l1 > 1.0e-12 { -d1y / l1 } else { 0.0 }
+        let n1y = if l1 > 1.0e-12 { d1x / l1 } else { 0.0 }
+        let bx = n0x + n1x; let by = n0y + n1y
+        let bl = std.f64.sqrt(bx * bx + by * by)
+        if bl > 1.0e-9 {
+            let ux = bx / bl; let uy = by / bl
+            let denom = std.f64.max(ux * n0x + uy * n0y, 0.5)
+            let s = dist / denom
+            out.push(PolyPt { x: cur.x + ux * s, y: cur.y + uy * s })
+        } else {
+            out.push(PolyPt { x: cur.x + n0x * dist, y: cur.y + n0y * dist })
+        }
+    }
+    out
+}
+
+/// Find a vertex on `outer` (CCW) mutually visible from hole's rightmost vertex `m`.
+priv fn find_bridge_vertex(outer: [PolyPt], m: PolyPt) -> u64 {
+    let n = outer.len
+    let best_x = std.f64.INFINITY
+    let best_idx = 0u64
+    let found = false
+    for i in 0..n {
+        let j = (i + 1) % n
+        let a = outer[i]
+        let b = outer[j]
+        if a.y <= m.y && b.y >= m.y && b.y > a.y {
+            let t = (m.y - a.y) / (b.y - a.y)
+            let ix = a.x + t * (b.x - a.x)
+            if ix >= m.x - 1.0e-12 && ix < best_x {
+                best_x = ix
+                best_idx = if std.f64.abs(a.y - m.y) <= 1.0e-12 { i }
+                    else if std.f64.abs(b.y - m.y) <= 1.0e-12 { j }
+                    else if a.x >= b.x { i } else { j }
+                found = true
+            }
+        } else if std.f64.abs(a.y - m.y) <= 1.0e-12 && a.x >= m.x - 1.0e-12 && a.x < best_x {
+            best_x = a.x
+            best_idx = i
+            found = true
+        }
+    }
+    if !found { return 0 }
+    let hit = PolyPt { x: best_x, y: m.y }
+    let p = outer[best_idx]
+    let chosen = best_idx
+    if !p.same(hit) {
+        let min_tan = std.f64.INFINITY
+        let min_d2 = std.f64.INFINITY
+        for i in 0..n {
+            let r = outer[i]
+            if r.x < m.x - 1.0e-12 || r.x > p.x + 1.0e-12 { continue }
+            if r.same(p) || r.same(m) { continue }
+            let prev = outer[(i + n - 1) % n]
+            let next = outer[(i + 1) % n]
+            if PolyPt.cross(prev, r, next) > 1.0e-12 { continue }
+            if !PolyPt.in_tri_any(r, m, hit, p) { continue }
+            let dx = r.x - m.x
+            let dy = std.f64.abs(r.y - m.y)
+            let tan_a = if dx > 1.0e-15 { dy / dx } else { std.f64.INFINITY }
+            let d2 = m.dist_sq(r)
+            if tan_a < min_tan - 1.0e-12 || (std.f64.abs(tan_a - min_tan) <= 1.0e-12 && d2 < min_d2) {
+                min_tan = tan_a
+                min_d2 = d2
+                chosen = i
+            }
+        }
+    }
+    // If the chosen position is duplicated by an earlier bridge, pick the copy
+    // whose interior cone contains `m`.
+    let cp = outer[chosen]
+    for i in 0..n {
+        if outer[i].same(cp) {
+            let prev = outer[(i + n - 1) % n]
+            let next = outer[(i + 1) % n]
+            if PolyPt.in_cone(prev, outer[i], next, m) { return i }
+        }
+    }
+    chosen
+}
+
+priv fn bridge_holes(outer: [PolyPt], holes: [Vec<PolyPt>]) -> Vec<PolyPt> {
+    let merged = Vec.with_capacity<PolyPt>(outer.len)
+    for i in 0..outer.len { merged.push(outer[i]) }
+    let nh = holes.len
+    if nh == 0 { return merged }
+    // Sort hole indices by descending rightmost x (deterministic insertion sort).
+    let order = Vec.with_capacity<u64>(nh)
+    let right_idx = Vec.with_capacity<u64>(nh)
+    for h in 0..nh {
+        let ring = holes[h]
+        let ri = 0u64
+        for i in 1..ring.len() {
+            if ring[i].x > ring[ri].x || (ring[i].x == ring[ri].x && ring[i].y < ring[ri].y) {
+                ri = i
+            }
+        }
+        right_idx.push(ri)
+        order.push(h)
+    }
+    for i in 1..nh {
+        let k = i
+        while k > 0 {
+            let ha = order[k - 1]; let hb = order[k]
+            let pa = holes[ha][right_idx[ha]]
+            let pb = holes[hb][right_idx[hb]]
+            let swap_it = pb.x > pa.x || (pb.x == pa.x && pb.y < pa.y)
+            if !swap_it { break }
+            order.swap(k - 1, k)
+            k -= 1
+        }
+    }
+    for oi in 0..nh {
+        let h = order[oi]
+        let ring = holes[h]
+        let hm = right_idx[h]
+        let b = find_bridge_vertex(merged, ring[hm])
+        let next = Vec.with_capacity<PolyPt>(merged.len() + ring.len() + 2)
+        for i in 0..=b { next.push(merged[i]) }
+        for k in 0..ring.len() { next.push(ring[(hm + k) % ring.len()]) }
+        next.push(ring[hm])
+        for i in b..merged.len() { next.push(merged[i]) }
+        merged = move next
+    }
+    merged
+}
+
+priv fn is_ear(poly: [PolyPt], active: [u64], pos: u64, eps: f64) -> bool {
+    let m = active.len
+    let ia = active[(pos + m - 1) % m]
+    let ib = active[pos]
+    let ic = active[(pos + 1) % m]
+    let a = poly[ia]; let b = poly[ib]; let c = poly[ic]
+    if PolyPt.cross(a, b, c) <= eps { return false }
+    for k in 0..m {
+        let ip = active[k]
+        let p = poly[ip]
+        if p.same(a) || p.same(b) || p.same(c) { continue }
+        let prev = poly[active[(k + m - 1) % m]]
+        let next = poly[active[(k + 1) % m]]
+        if PolyPt.cross(prev, p, next) > 1.0e-12 { continue }
+        if PolyPt.in_tri_ccw(p, a, b, c) { return false }
+    }
+    true
+}
+
+priv fn triangulate_ear_clip(poly: [PolyPt]) -> Vec<(u64, u64, u64)> {
+    let n = poly.len
+    let tris: Vec<(u64, u64, u64)> = Vec.with_capacity(if n > 2 { n - 2 } else { 0 })
+    if n < 3 { return tris }
+    let active = Vec.with_capacity<u64>(n)
+    for i in 0..n { active.push(i) }
+    while active.len() > 3 {
+        let m = active.len()
+        let picked: Option<u64> = .None
+        for i in 0..m {
+            if is_ear(poly, active, i, 1.0e-12) { picked = .Some(i); break }
+        }
+        // Fallback 1: remove degenerate/collinear bridge spike (zero-area ear).
+        if picked is .None {
+            for i in 0..m {
+                let a = poly[active[(i + m - 1) % m]]
+                let b = poly[active[i]]
+                let c = poly[active[(i + 1) % m]]
+                if std.f64.abs(PolyPt.cross(a, b, c)) <= 1.0e-12 {
+                    let dot = (a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y)
+                    if dot <= 0.0 || a.same(b) || b.same(c) || a.same(c) {
+                        picked = .Some(i)
+                        break
+                    }
+                }
+            }
+        }
+        // Fallback 2: pick the most convex remaining corner so we always terminate.
+        if picked is .None {
+            let best_i = 0u64
+            let best_c = -std.f64.INFINITY
+            for i in 0..m {
+                let a = poly[active[(i + m - 1) % m]]
+                let b = poly[active[i]]
+                let c = poly[active[(i + 1) % m]]
+                let cr = PolyPt.cross(a, b, c)
+                if cr > best_c { best_c = cr; best_i = i }
+            }
+            picked = .Some(best_i)
+        }
+        let idx = picked ?? 0u64
+        let ia = active[(idx + m - 1) % m]
+        let ib = active[idx]
+        let ic = active[(idx + 1) % m]
+        if PolyPt.cross(poly[ia], poly[ib], poly[ic]) > 1.0e-12 {
+            tris.push((ia, ib, ic))
+        }
+        for k in idx..(m - 1) { active[k] = active[k + 1] }
+        let _ = active.pop() ?? 0u64
+    }
+    if active.len() == 3 {
+        let ia = active[0]; let ib = active[1]; let ic = active[2]
+        if PolyPt.cross(poly[ia], poly[ib], poly[ic]) > 1.0e-12 {
+            tris.push((ia, ib, ic))
+        }
+    }
+    tris
+}
+
+priv fn Mesh3D.push_ring_strip(mut m: Mesh3D, lo_ring: [PolyPt], z_lo: f32, hi_ring: [PolyPt], z_hi: f32, uv_scale: f32, v0: f32, v1: f32) {
+    let n = lo_ring.len
+    let u = 0.0f32
+    for i in 0..n {
+        let j = (i + 1) % n
+        let a0 = v3(lo_ring[i].x.to_f32(), lo_ring[i].y.to_f32(), z_lo)
+        let a1 = v3(lo_ring[j].x.to_f32(), lo_ring[j].y.to_f32(), z_lo)
+        let b1 = v3(hi_ring[j].x.to_f32(), hi_ring[j].y.to_f32(), z_hi)
+        let b0 = v3(hi_ring[i].x.to_f32(), hi_ring[i].y.to_f32(), z_hi)
+        let du = std.f32.max(a0.distance(a1), b0.distance(b1)) * uv_scale
+        m.push_quad([a0, a1, b1, b0], UV3D { u, v: v0 }, UV3D { u: u + du, v: v1 })
+        u += du
+    }
+}
+
+/// Extrude a 2D `outer` polygon (with zero or more disjoint `holes`) along Z.
+/// Input winding is normalized automatically (outer CCW, holes CW). Returns an
+/// empty `Mesh3D` on degenerate or non-finite input.
+pub fn Mesh3D.extrude_polygon(outer: [Point2], holes: [Vec<Point2>], options: ExtrudeOptions) -> Mesh3D {
+    let m = Mesh3D {}
+    if !(options.depth > 0.0) || !std.f32.is_finite(options.depth) { return m }
+    let uv_s = if std.f32.is_finite(options.uv_scale) { options.uv_scale } else { 1.0 }
+    let outer_ring = PolyPt.sanitize(outer, true)
+    if outer_ring.is_empty() { return m }
+    let hole_rings: Vec<Vec<PolyPt>> = Vec.with_capacity(holes.len)
+    for h in 0..holes.len {
+        let hr = PolyPt.sanitize(holes[h], false)
+        if !hr.is_empty() { hole_rings.push(move hr) }
+    }
+
+    let z_back = if options.centered { -0.5 * options.depth } else { 0.0 }
+    let z_front = if options.centered { 0.5 * options.depth } else { options.depth }
+
+    let raw_bev = if std.f32.is_finite(options.bevel) && options.bevel > 0.0 {
+        std.f32.min(options.bevel, options.depth * 0.49)
+    } else {
+        0.0
+    }
+    let min_e = PolyPt.min_edge_len(outer_ring)
+    for h in 0..hole_rings.len() {
+        min_e = std.f64.min(min_e, PolyPt.min_edge_len(hole_rings[h]))
+    }
+    let bev = std.f32.min(raw_bev, (min_e * 0.45).to_f32())
+    let use_bev = bev > 1.0e-6
+
+    let cap_outer = if use_bev { PolyPt.inset(outer_ring, bev.to_f64()) } else { outer_ring.clone() }
+    if use_bev && PolyPt.signed_area(cap_outer) <= 1.0e-12 {
+        use_bev = false
+        cap_outer = outer_ring.clone()
+    }
+    let cap_holes: Vec<Vec<PolyPt>> = Vec.with_capacity(hole_rings.len())
+    for h in 0..hole_rings.len() {
+        if use_bev {
+            let ih = PolyPt.inset(hole_rings[h], bev.to_f64())
+            if PolyPt.signed_area(ih) >= -1.0e-12 {
+                use_bev = false
+                break
+            }
+            cap_holes.push(move ih)
+        } else {
+            cap_holes.push(hole_rings[h].clone())
+        }
+    }
+    if !use_bev && cap_holes.len() != hole_rings.len() {
+        cap_outer = outer_ring.clone()
+        cap_holes.clear()
+        for h in 0..hole_rings.len() { cap_holes.push(hole_rings[h].clone()) }
+    }
+
+    let merged = bridge_holes(cap_outer, cap_holes)
+    let cap_tris = triangulate_ear_clip(merged)
+    if cap_tris.is_empty() { return m }
+
+    // Front (+Z) and back (-Z) caps.
+    let f_base = m.positions.len()
+    let nf = v3(0.0, 0.0, 1.0)
+    for i in 0..merged.len() {
+        let x = merged[i].x.to_f32(); let y = merged[i].y.to_f32()
+        m.vertex(v3(x, y, z_front), nf, x * uv_s, y * uv_s)
+    }
+    for t in 0..cap_tris.len() {
+        let (a, b, c) = cap_tris[t]
+        m.triangle(f_base + a, f_base + b, f_base + c)
+    }
+    let b_base = m.positions.len()
+    let nb = v3(0.0, 0.0, -1.0)
+    for i in 0..merged.len() {
+        let x = merged[i].x.to_f32(); let y = merged[i].y.to_f32()
+        m.vertex(v3(x, y, z_back), nb, x * uv_s, y * uv_s)
+    }
+    for t in 0..cap_tris.len() {
+        let (a, b, c) = cap_tris[t]
+        m.triangle(b_base + a, b_base + c, b_base + b)
+    }
+
+    // Side walls and optional front/back chamfer strips.
+    let zb_in = if use_bev { z_back + bev } else { z_back }
+    let zf_in = if use_bev { z_front - bev } else { z_front }
+    let b_slant = bev * 1.41421356 * uv_s
+    let wall_v = (zf_in - zb_in) * uv_s
+    if use_bev {
+        m.push_ring_strip(cap_outer, z_back, outer_ring, zb_in, uv_s, 0.0, b_slant)
+        m.push_ring_strip(outer_ring, zb_in, outer_ring, zf_in, uv_s, b_slant, b_slant + wall_v)
+        m.push_ring_strip(outer_ring, zf_in, cap_outer, z_front, uv_s, b_slant + wall_v, 2.0 * b_slant + wall_v)
+        for h in 0..hole_rings.len() {
+            m.push_ring_strip(cap_holes[h], z_back, hole_rings[h], zb_in, uv_s, 0.0, b_slant)
+            m.push_ring_strip(hole_rings[h], zb_in, hole_rings[h], zf_in, uv_s, b_slant, b_slant + wall_v)
+            m.push_ring_strip(hole_rings[h], zf_in, cap_holes[h], z_front, uv_s, b_slant + wall_v, 2.0 * b_slant + wall_v)
+        }
+    } else {
+        m.push_ring_strip(outer_ring, z_back, outer_ring, z_front, uv_s, 0.0, wall_v)
+        for h in 0..hole_rings.len() {
+            m.push_ring_strip(hole_rings[h], z_back, hole_rings[h], z_front, uv_s, 0.0, wall_v)
+        }
+    }
+    m
+}

@@ -1,0 +1,439 @@
+/// Hard-surface `Mesh3D` topology operations: deterministic spatial-hash vertex
+/// welding (`Mesh3D.welded`), dihedral-angle creased normal splitting
+/// (`Mesh3D.creased_normals`), and watertight open-shell thickening
+/// (`Mesh3D.solidified`).
+namespace bloodshot
+
+priv const WELD_TOPO_EPS: f32 = 1.0e-6
+
+/// Deterministic position-only spatial-hash vertex clustering.
+priv struct PositionWeld {
+    priv remap: Vec<u32>
+    priv reps: Vec<V3>
+}
+
+@inline @overflow(wrap)
+priv fn PositionWeld.cell_hash(cx: i64, cy: i64, cz: i64) -> u64 {
+    let x = cx.to_u64() * 0x9e37_79b9_7f4a_7c15u64
+    let y = cy.to_u64() * 0xbf58_476d_1ce4_e5b9u64
+    let z = cz.to_u64() * 0x94d0_49bb_1331_11ebu64
+    let h = x ^ y ^ z
+    let m = (h ^ (h >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    m ^ (m >> 27u64)
+}
+
+@inline
+priv fn PositionWeld.cell_coord(v: f32, inv_cell: f64) -> i64 {
+    if !std.f32.is_finite(v) { return 0i64 }
+    let s = std.f64.floor(v.to_f64() * inv_cell)
+    if s > 1.0e12 { 1_000_000_000_000i64 }
+    else if s < -1.0e12 { -1_000_000_000_000i64 }
+    else { s.to_i64() }
+}
+
+@inline
+priv fn PositionWeld.within(a: V3, b: V3, eps2: f64, exact: bool) -> bool {
+    if exact { return a.x == b.x && a.y == b.y && a.z == b.z }
+    let dx = a.x.to_f64() - b.x.to_f64()
+    let dy = a.y.to_f64() - b.y.to_f64()
+    let dz = a.z.to_f64() - b.z.to_f64()
+    dx * dx + dy * dy + dz * dz <= eps2
+}
+
+/// Cluster `positions` within Euclidean distance `eps`, always choosing the
+/// lowest-index existing representative for deterministic, hash-order-free output.
+priv fn PositionWeld.build(positions: [V3], eps: f32) -> PositionWeld {
+    let n = positions.len
+    let tol = if std.f32.is_finite(eps) && eps > 0.0 { eps.to_f64() } else { 0.0 }
+    let exact = tol == 0.0
+    let eps2 = tol * tol
+    let cell = if tol > 1.0e-9 { tol } else { 1.0e-6 }
+    let inv_cell = 1.0 / cell
+    let span: i64 = if exact { 0i64 } else { 1i64 }
+    let head: Map<u64, u32> = Map.with_capacity(n)
+    let next: Vec<Option<u32>> = Vec.with_capacity(n)
+    let reps: Vec<V3> = Vec.with_capacity(n)
+    let remap: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = positions[i]
+        let cx = PositionWeld.cell_coord(p.x, inv_cell)
+        let cy = PositionWeld.cell_coord(p.y, inv_cell)
+        let cz = PositionWeld.cell_coord(p.z, inv_cell)
+        let best: Option<u32> = .None
+        let dz = -span
+        while dz <= span {
+            let dy = -span
+            while dy <= span {
+                let dx = -span
+                while dx <= span {
+                    let key = PositionWeld.cell_hash(cx + dx, cy + dy, cz + dz)
+                    let cur = head.lookup(key)
+                    while cur is .Some(idx) {
+                        let better = match best { .Some(b) => idx < b, .None => true }
+                        if better && PositionWeld.within(p, reps[idx.to_u64()], eps2, exact) {
+                            best = .Some(idx)
+                        }
+                        cur = next[idx.to_u64()]
+                    }
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            dz += 1i64
+        }
+        if best is .Some(idx) {
+            remap.push(idx)
+        } else {
+            let id = reps.len().to_u32()
+            let key = PositionWeld.cell_hash(cx, cy, cz)
+            let prev = head.lookup(key)
+            head.insert(key, id)
+            next.push(prev)
+            reps.push(p)
+            remap.push(id)
+        }
+    }
+    PositionWeld { remap, reps }
+}
+
+priv fn build_position_weld(positions: [V3], eps: f32) -> PositionWeld {
+    PositionWeld.build(positions, eps)
+}
+
+@inline
+priv fn directed_edge_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+priv fn mesh_has_valid_layout(m: Mesh3D) -> bool {
+    let nv = m.positions.len()
+    let ni = m.indices.len()
+    if nv == 0 || ni < 3 || ni % 3 != 0 { return false }
+    if m.normals.len() != nv || m.uvs.len() != nv { return false }
+    for i in 0..ni {
+        if m.indices[i].to_u64() >= nv { return false }
+    }
+    true
+}
+
+priv fn triangle_cross_f64(p0: V3, p1: V3, p2: V3) -> (f64, f64, f64) {
+    let e1x = p1.x.to_f64() - p0.x.to_f64()
+    let e1y = p1.y.to_f64() - p0.y.to_f64()
+    let e1z = p1.z.to_f64() - p0.z.to_f64()
+    let e2x = p2.x.to_f64() - p0.x.to_f64()
+    let e2y = p2.y.to_f64() - p0.y.to_f64()
+    let e2z = p2.z.to_f64() - p0.z.to_f64()
+    (e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x)
+}
+
+/// Return a copy of `m` with vertices whose positions lie within Euclidean
+/// distance `eps` merged via a deterministic 3x3x3 spatial hash. Each merged
+/// vertex keeps the lowest-index representative's position and UV and averages
+/// its cluster's normals (renormalized). Degenerate zero-area or repeated-index
+/// triangles are dropped.
+pub fn Mesh3D.welded(m: Mesh3D, eps: f32) -> Mesh3D {
+    let nv = m.positions.len()
+    if nv == 0 || m.normals.len() != nv || m.uvs.len() != nv || m.indices.len() % 3 != 0 {
+        return mops_clone(m)
+    }
+    for i in 0..m.indices.len() {
+        if m.indices[i].to_u64() >= nv { return mops_clone(m) }
+    }
+    let pw = PositionWeld.build(m.positions, eps)
+    let nr = pw.reps.len()
+    let nx = Vec.filled<f64>(nr, 0.0)
+    let ny = Vec.filled<f64>(nr, 0.0)
+    let nz = Vec.filled<f64>(nr, 0.0)
+    let uvs = Vec.filled<UV3D>(nr, UV3D { u: 0.0, v: 0.0 })
+    let seen = Vec.filled<bool>(nr, false)
+    let first_n = Vec.filled<V3>(nr, v3(0.0, 1.0, 0.0))
+    for i in 0..nv {
+        let r = pw.remap[i].to_u64()
+        let nm = m.normals[i]
+        if !seen[r] {
+            seen[r] = true
+            uvs[r] = m.uvs[i]
+            first_n[r] = nm
+        }
+        if is_finite_v3(nm) {
+            nx[r] += nm.x.to_f64()
+            ny[r] += nm.y.to_f64()
+            nz[r] += nm.z.to_f64()
+        }
+    }
+    let out = Mesh3D {}
+    out.positions.reserve(nr)
+    out.normals.reserve(nr)
+    out.uvs.reserve(nr)
+    for r in 0..nr {
+        let len = std.f64.sqrt(nx[r] * nx[r] + ny[r] * ny[r] + nz[r] * nz[r])
+        let nm = if len > 1.0e-12 && std.f64.is_finite(len) {
+            v3((nx[r] / len).to_f32(), (ny[r] / len).to_f32(), (nz[r] / len).to_f32())
+        } else {
+            mops_unit_or(first_n[r], v3(0.0, 1.0, 0.0))
+        }
+        let uv = uvs[r]
+        out.vertex(pw.reps[r], nm, uv.u, uv.v)
+    }
+    let tris = m.indices.len() / 3
+    out.indices.reserve(tris * 3)
+    for t in 0..tris {
+        let a = pw.remap[m.indices[3 * t].to_u64()]
+        let b = pw.remap[m.indices[3 * t + 1].to_u64()]
+        let c = pw.remap[m.indices[3 * t + 2].to_u64()]
+        if a == b || b == c || c == a { continue }
+        let (cx, cy, cz) = triangle_cross_f64(pw.reps[a.to_u64()], pw.reps[b.to_u64()], pw.reps[c.to_u64()])
+        let area2 = cx * cx + cy * cy + cz * cz
+        if !(area2 > 1.0e-30) || !std.f64.is_finite(area2) { continue }
+        out.indices.push(a)
+        out.indices.push(b)
+        out.indices.push(c)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct CreaseCorner {
+    priv tri: u32
+    priv slot: u32
+    priv prev_gv: u32
+    priv next_gv: u32
+}
+
+/// Recompute area-weighted shading normals, smoothing across edges (including
+/// coincident UV seams) whose dihedral angle is at most `crease_deg` and
+/// splitting vertices only across sharper edges. Original per-corner UVs and
+/// positions are preserved.
+pub fn Mesh3D.creased_normals(m: Mesh3D, crease_deg: f32) -> Mesh3D {
+    if !mesh_has_valid_layout(m) { return mops_clone(m) }
+    let deg = if std.f32.is_finite(crease_deg) { std.f32.clamp(crease_deg, 0.0, 180.0) } else { 0.0 }
+    let cos_crease = std.f32.cos(deg * (std.f32.PI / 180.0)) - 1.0e-6
+    let tris = m.indices.len() / 3
+    let pw = PositionWeld.build(m.positions, WELD_TOPO_EPS)
+    let ng = pw.reps.len()
+
+    let area_x = Vec.with_capacity<f64>(tris)
+    let area_y = Vec.with_capacity<f64>(tris)
+    let area_z = Vec.with_capacity<f64>(tris)
+    let unit_n = Vec.with_capacity<V3>(tris)
+    let ok = Vec.with_capacity<bool>(tris)
+    let counts = Vec.filled<u64>(ng, 0)
+    for t in 0..tris {
+        let i0 = m.indices[3 * t].to_u64()
+        let i1 = m.indices[3 * t + 1].to_u64()
+        let i2 = m.indices[3 * t + 2].to_u64()
+        let (cx, cy, cz) = triangle_cross_f64(m.positions[i0], m.positions[i1], m.positions[i2])
+        let len = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+        if len > 1.0e-20 && std.f64.is_finite(len) {
+            area_x.push(cx); area_y.push(cy); area_z.push(cz)
+            unit_n.push(v3((cx / len).to_f32(), (cy / len).to_f32(), (cz / len).to_f32()))
+            ok.push(true)
+        } else {
+            area_x.push(0.0); area_y.push(0.0); area_z.push(0.0)
+            unit_n.push(v3(0.0, 1.0, 0.0))
+            ok.push(false)
+        }
+        counts[pw.remap[i0].to_u64()] += 1
+        counts[pw.remap[i1].to_u64()] += 1
+        counts[pw.remap[i2].to_u64()] += 1
+    }
+
+    let offsets = Vec.with_capacity<u64>(ng + 1)
+    let acc = 0u64
+    for g in 0..ng { offsets.push(acc); acc += counts[g] }
+    offsets.push(acc)
+    let cursor = offsets.clone()
+    let dummy = CreaseCorner { tri: 0u32, slot: 0u32, prev_gv: 0u32, next_gv: 0u32 }
+    let corners = Vec.filled<CreaseCorner>(tris * 3, dummy)
+    for t in 0..tris {
+        let g0 = pw.remap[m.indices[3 * t].to_u64()]
+        let g1 = pw.remap[m.indices[3 * t + 1].to_u64()]
+        let g2 = pw.remap[m.indices[3 * t + 2].to_u64()]
+        let gs = [g0, g1, g2]
+        for k in 0..3 {
+            let gv = gs[k].to_u64()
+            let pos = cursor[gv]
+            cursor[gv] = pos + 1
+            corners[pos] = CreaseCorner {
+                tri: t.to_u32(), slot: k.to_u32(),
+                prev_gv: gs[(k + 2) % 3], next_gv: gs[(k + 1) % 3],
+            }
+        }
+    }
+
+    let out = Mesh3D {}
+    out.positions.reserve(m.positions.len())
+    out.normals.reserve(m.positions.len())
+    out.uvs.reserve(m.positions.len())
+    let out_idx = Vec.filled<u32>(tris * 3, 0u32)
+    let visited: Vec<bool> = []
+    let queue: Vec<u64> = []
+    let emitted: Vec<(u32, u32)> = []
+
+    for g in 0..ng {
+        let start = offsets[g]
+        let count = offsets[g + 1] - start
+        if count == 0 { continue }
+        visited.clear()
+        for _ in 0..count { visited.push(false) }
+        for seed in 0..count {
+            if visited[seed] { continue }
+            visited[seed] = true
+            queue.clear()
+            queue.push(seed)
+            let qh = 0u64
+            let sx = 0.0f64; let sy = 0.0f64; let sz = 0.0f64
+            while qh < queue.len() {
+                let ci = queue[qh]
+                qh += 1
+                let ca = corners[start + ci]
+                let ta = ca.tri.to_u64()
+                if !ok[ta] { continue }
+                sx += area_x[ta]; sy += area_y[ta]; sz += area_z[ta]
+                let na = unit_n[ta]
+                for cj in 0..count {
+                    if visited[cj] { continue }
+                    let cb = corners[start + cj]
+                    let tb = cb.tri.to_u64()
+                    if !ok[tb] { continue }
+                    let shares = ca.prev_gv == cb.prev_gv || ca.prev_gv == cb.next_gv ||
+                                 ca.next_gv == cb.prev_gv || ca.next_gv == cb.next_gv
+                    if shares && na.dot(unit_n[tb]) >= cos_crease {
+                        visited[cj] = true
+                        queue.push(cj)
+                    }
+                }
+            }
+            let len = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+            let has_gn = len > 1.0e-20 && std.f64.is_finite(len)
+            let gn = if has_gn {
+                v3((sx / len).to_f32(), (sy / len).to_f32(), (sz / len).to_f32())
+            } else {
+                v3(0.0, 1.0, 0.0)
+            }
+            emitted.clear()
+            for q in 0..queue.len() {
+                let c = corners[start + queue[q]]
+                let idx_pos = c.tri.to_u64() * 3 + c.slot.to_u64()
+                let orig = m.indices[idx_pos]
+                let found: Option<u32> = .None
+                for e in 0..emitted.len() {
+                    if emitted[e].0 == orig { found = .Some(emitted[e].1); break }
+                }
+                let dst = match found {
+                    .Some(id) => id
+                    .None => {
+                        let id = out.positions.len().to_u32()
+                        let oi = orig.to_u64()
+                        let nm = if has_gn { gn } else { mops_unit_or(m.normals[oi], v3(0.0, 1.0, 0.0)) }
+                        let uv = m.uvs[oi]
+                        out.vertex(m.positions[oi], nm, uv.u, uv.v)
+                        emitted.push((orig, id))
+                        id
+                    }
+                }
+                out_idx[idx_pos] = dst
+            }
+        }
+    }
+    out.indices = move out_idx
+    out
+}
+
+/// Thicken an open (or closed) shell along position-welded smooth vertex normals
+/// by `thickness` and stitch every open boundary edge into a watertight flat-shaded
+/// rim. `offset` in `[-1, 1]` places the shell relative to the input surface:
+/// `-1` extrudes strictly inward, `0` centers, and `+1` extrudes strictly outward.
+pub fn Mesh3D.solidified(m: Mesh3D, thickness: f32, offset: f32) -> Mesh3D {
+    if !mesh_has_valid_layout(m) || !std.f32.is_finite(thickness) || !std.f32.is_finite(offset) {
+        return mops_clone(m)
+    }
+    let thick = std.f32.abs(thickness)
+    if !(thick > 0.0) { return mops_clone(m) }
+    let off = std.f32.clamp(offset, -1.0, 1.0)
+    let d_out = 0.5 * (off + 1.0) * thick
+    let d_in = 0.5 * (off - 1.0) * thick
+
+    let nv = m.positions.len()
+    let tris = m.indices.len() / 3
+    let pw = PositionWeld.build(m.positions, WELD_TOPO_EPS)
+    let ng = pw.reps.len()
+    let ax = Vec.filled<f64>(ng, 0.0)
+    let ay = Vec.filled<f64>(ng, 0.0)
+    let az = Vec.filled<f64>(ng, 0.0)
+    let directed: Set<u64> = Set.new()
+    for t in 0..tris {
+        let i0 = m.indices[3 * t].to_u64()
+        let i1 = m.indices[3 * t + 1].to_u64()
+        let i2 = m.indices[3 * t + 2].to_u64()
+        let g0 = pw.remap[i0]; let g1 = pw.remap[i1]; let g2 = pw.remap[i2]
+        if g0 == g1 || g1 == g2 || g2 == g0 { continue }
+        let _ = directed.insert(directed_edge_key(g0, g1))
+        let _ = directed.insert(directed_edge_key(g1, g2))
+        let _ = directed.insert(directed_edge_key(g2, g0))
+        let (cx, cy, cz) = triangle_cross_f64(m.positions[i0], m.positions[i1], m.positions[i2])
+        if std.f64.is_finite(cx) && std.f64.is_finite(cy) && std.f64.is_finite(cz) {
+            ax[g0.to_u64()] += cx; ay[g0.to_u64()] += cy; az[g0.to_u64()] += cz
+            ax[g1.to_u64()] += cx; ay[g1.to_u64()] += cy; az[g1.to_u64()] += cz
+            ax[g2.to_u64()] += cx; ay[g2.to_u64()] += cy; az[g2.to_u64()] += cz
+        }
+    }
+    let gn = Vec.with_capacity<V3>(ng)
+    for g in 0..ng {
+        let len = std.f64.sqrt(ax[g] * ax[g] + ay[g] * ay[g] + az[g] * az[g])
+        if len > 1.0e-20 && std.f64.is_finite(len) {
+            gn.push(v3((ax[g] / len).to_f32(), (ay[g] / len).to_f32(), (az[g] / len).to_f32()))
+        } else {
+            gn.push(v3(0.0, 1.0, 0.0))
+        }
+    }
+
+    let out = Mesh3D {}
+    out.positions.reserve(nv * 2)
+    out.normals.reserve(nv * 2)
+    out.uvs.reserve(nv * 2)
+    out.indices.reserve(tris * 6)
+    // Outer shell (0..nv) and inner shell (nv..2*nv).
+    for i in 0..nv {
+        let g = pw.remap[i].to_u64()
+        let p = pw.reps[g].add(gn[g].mul(d_out))
+        let nm = mops_unit_or(m.normals[i], gn[g])
+        let uv = m.uvs[i]
+        out.vertex(p, nm, uv.u, uv.v)
+    }
+    for i in 0..nv {
+        let g = pw.remap[i].to_u64()
+        let p = pw.reps[g].add(gn[g].mul(d_in))
+        let nm = mops_unit_or(m.normals[i], gn[g]).mul(-1.0)
+        let uv = m.uvs[i]
+        out.vertex(p, nm, uv.u, uv.v)
+    }
+    for t in 0..tris {
+        let i0 = m.indices[3 * t].to_u64()
+        let i1 = m.indices[3 * t + 1].to_u64()
+        let i2 = m.indices[3 * t + 2].to_u64()
+        let g0 = pw.remap[i0]; let g1 = pw.remap[i1]; let g2 = pw.remap[i2]
+        if g0 == g1 || g1 == g2 || g2 == g0 { continue }
+        out.triangle(i0, i1, i2)
+        out.triangle(nv + i0, nv + i2, nv + i1)
+    }
+    // Stitch every open boundary edge (no matching reverse geometric edge).
+    let z0 = UV3D { u: 0.0, v: 0.0 }
+    for t in 0..tris {
+        let is = [m.indices[3 * t].to_u64(), m.indices[3 * t + 1].to_u64(), m.indices[3 * t + 2].to_u64()]
+        let gs = [pw.remap[is[0]], pw.remap[is[1]], pw.remap[is[2]]]
+        if gs[0] == gs[1] || gs[1] == gs[2] || gs[2] == gs[0] { continue }
+        for k in 0..3 {
+            let ga = gs[k]
+            let gb = gs[(k + 1) % 3]
+            if directed.contains(directed_edge_key(gb, ga)) { continue }
+            let a_out = pw.reps[ga.to_u64()].add(gn[ga.to_u64()].mul(d_out))
+            let b_out = pw.reps[gb.to_u64()].add(gn[gb.to_u64()].mul(d_out))
+            let a_in = pw.reps[ga.to_u64()].add(gn[ga.to_u64()].mul(d_in))
+            let b_in = pw.reps[gb.to_u64()].add(gn[gb.to_u64()].mul(d_in))
+            let edge_len = a_out.distance(b_out)
+            out.push_quad([b_out, a_out, a_in, b_in], z0, UV3D { u: edge_len, v: thick })
+        }
+    }
+    out
+}

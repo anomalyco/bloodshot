@@ -7,8 +7,10 @@ Start at the nearest view. Mark a known length, the outline, the support and the
 | Shape | Build once in Blood |
 |---|---|
 | Cup, spool, bottle | [Mesh3D.lathe](../../../src/geometry/mesh/mesh3d.blood) revolves `profile3d(radius, height)` around Y. Start on the lower axis, travel out, up the outside, over the lip and down the inside. Repeat the first point to close an annulus. On `Mesh3D.lathe`, adjacent segment normals are always smooth-averaged (no crease-angle split; duplicating a point emits degenerate zero-area triangles), and V advances by **point index** (`i / (path.len - 1)`), not arc length. For crisp chamfers or uniform texel density, call `Mesh3D.lathe_profile(path, options)` with `LatheOptions` (`segments: u32 = 32u32`, `crease_deg: f32 = 35.0`, `arclen_uv: bool = true`; `LatheOptions.default()`): it splits normals into separate vertex rings wherever adjacent profile segments exceed `crease_deg` (`>= 180.0` keeps all smooth) without emitting degenerate zero-area bridge triangles, skips duplicate consecutive points and on-axis zero-radius segments, returns an empty mesh if `path.len < 2` or `segments < 3`, and maps V by normalized cumulative arc length in `[0, 1]` when `arclen_uv` is `true` (or point index when `false`). (For `Scene3D.optical_shell`, rotate from `+Y` to local `+Z`; see [cover glass](materials.md#cover-glass-and-watch-crystals).) |
-| Bezel, case, tabletop | `Mesh3D.ring`, `slab`, `panel`, `cyclorama`. Choose `slab_arclen` or `cyclorama_arclen` for even texture spacing over bends. A rounded slab costs 3,468 triangles; a square one costs 12. |
-| Handle, piping, cable | Append [Mesh3D.sweep](../../../src/geometry/mesh/sweep3d.blood) sections along a cubic spine. Width and depth are **radii**. Separate adjacent centers and give the first section a broad axis across the path. |
+| Bezel, case, tabletop | `Mesh3D.ring`, `slab`, `slab_segs`, `cylinder`, `panel`, `cyclorama`. Use `Mesh3D.slab_segs(size, radius, segments)` for lightweight rounded boxes with uniform arc-length UVs (`0` → 12, `1` → 108, `2` → 300, `3` → 588, `4` → 972, `8` → 3,468 tris, matching `slab_arclen`). `slab` keeps fixed 8-segment grid-index UVs (3,468 tris). |
+| Quads, boxes, tubes, struts, cables | Append in place via [mesh3d_build](../../../src/geometry/mesh/mesh3d_build.blood): `push_quad`, `push_quad_uv`, `push_box`, `push_box_unit_uv`, `push_box_xform`, `push_beveled_box`, `push_tube` (`TubeOptions`), `push_strut`, `push_cable` (`CableOptions`). See [the builder cheat-sheet](#math-builders-and-hard-surface-ops) below. |
+| Facades, brackets, cutouts, bevels, shells | [Hard-surface ops](#math-builders-and-hard-surface-ops): `Mesh3D.extrude_polygon` (0+ holes, optional chamfer), `Mesh3D.beveled` (convex/concave, `segments >= 1`), `Mesh3D.solidified` (watertight rim), `Mesh3D.welded`, `Mesh3D.creased_normals`, and `QuadMesh` Catmull-Clark with semi-sharp edge creases. |
+| Handle, piping, custom spine | Append [Mesh3D.sweep](../../../src/geometry/mesh/sweep3d.blood) sections along a cubic spine. Width and depth are **radii**. Separate adjacent centers and give the first section a broad axis across the path. |
 | Smooth curve or wrap path | [Spline3D](../../../src/geometry/mesh/spline3d.blood) (`centripetal`, `closed`, `eval`, `tangent`, `length`, `sample_arclen`), plus `smooth_curve_gaussian`, `path_rounded_rect_loop` and `path_wrap_arch`. |
 | Ribbon, tape, bow, peel | [ribbon_mesh](../../../src/geometry/mesh/ribbon3d.blood) takes `RibbonStation` and `RibbonSpec` (odd `cols` centers a notch apex; `thickness > 0` stitches a 4-side rim). `ribbon_unwrap_curl` curls stations statelessly. |
 | Torus, fluted lathe, loft, join, subdiv | [mesh3d_ops](../../../src/geometry/mesh/mesh3d_ops.blood): `mesh_torus`, `mesh_lathe_fluted`, `mesh_loft` (`LoftSpec`), `mesh_grid`, `mesh_join`, `mesh_append`, `mesh_transform`, `mesh_flip_winding`, `mesh_bounds`, `mesh_recompute_normals`, `mesh_subdiv_loop` (caps at 4,000,000 tris) and `transform_axis_angle`. |
@@ -20,6 +22,31 @@ Start at the nearest view. Mark a known length, the outline, the support and the
 | Fur, branches, cloth, fracture, water | [Simulation index](simulation.md). Pick the model by what moves and what must stay attached. |
 
 For a circular edge of projected radius R pixels, the maximum chord error with n sides is `R × (1 − cos(π/n))`. Choose n at the closest approach. If only the highlight facets, inspect the normals first.
+
+## Math, builders and hard-surface ops
+
+Do not rewrite scalar math, `V3` helpers, or `push_box`/`push_tube` boilerplate inside a film. Everything below is already in scope.
+
+**Scalar and `V3` math.**
+- Standard library & UI: `std.f32.{min, max, clamp, lerp, smoothstep, acos, hypot, sin_cos, rem_euclid}`, `ui.clamp01(x)`, `bloodshot.{smoother, mm, deg}`. Note `std.f32.fract` uses `trunc` (`-2.75 -> -0.75`).
+- [scalar.blood](../../../src/core/math/scalar.blood): `fract01(x)` (`x - floor(x)` in `[0, 1)`), `remap(x, in_lo, in_hi, out_lo, out_hi)`, `remap_clamped(x, in_lo, in_hi, out_lo, out_hi)`.
+- [V3](../../../src/geometry/mesh/transform3d.blood): `add`, `sub`, `mul`, `dot`, `cross`, `length`, `unit`, `srgb`, plus `lerp(b, t)`, `distance(b)`, `distance_sq(b)`, `min(b)`, `max(b)`, `clamp(lo, hi)`, `abs()`, `reflect(unit_n)`.
+
+**Append-in-place `Mesh3D` builders** ([mesh3d_build.blood](../../../src/geometry/mesh/mesh3d_build.blood); CCW outward, OBJ bottom-left UV, degenerate/non-finite inputs skipped):
+- `m.push_quad([p0, p1, p2, p3], uv_min, uv_max)` and `m.push_quad_uv(corners, uvs, normal)`
+- `m.push_box(lo, hi, uv_per_m)` (orders `lo`/`hi` per axis), `m.push_box_unit_uv(lo, hi)`, `m.push_box_xform(size, xf, uv_per_m)` (reflection-safe), `m.push_beveled_box(size, radius, segments, xf)`
+- `m.push_tube(a, b, TubeOptions { r0, r1, segments, cap })` (cylinder, frustum, or cone with sloped barrel normals and dedicated flat cap normals) and `Mesh3D.cylinder(radius, height, segments, cap)`
+- `m.push_strut(a, b, half_w, half_h)` (oriented rectangular beam, metric UVs)
+- `m.push_cable(a, b, CableOptions { sag, radius, steps, segments })` (continuous parallel-transported parabolic cable with arc-length `v` and flat caps)
+- Reuse existing `mesh_torus(major_r, minor_r, seg_u, seg_v)` and `Mesh3D.ring(inner, outer, height, bevel, segments)` with `mesh_transform` + `mesh_append` for rings, gaskets, and rims.
+
+**Hard-surface `Mesh3D` and `QuadMesh` ops:**
+- `m.welded(eps)` ([mesh3d_hardsurface.blood](../../../src/geometry/mesh/mesh3d_hardsurface.blood)): deterministic 3×3×3 spatial-hash position weld; keeps lowest-index position/UV, averages normals, drops degenerate triangles.
+- `m.creased_normals(crease_deg)`: area-weighted normals smoothed across edges (including coincident UV seams) `<= crease_deg`, split only across sharper edges; preserves original UVs.
+- `m.solidified(thickness, offset)`: thickens an open shell along welded smooth normals (`offset`: `-1` inward, `0` centered, `+1` outward) and stitches open boundary edges into a watertight rim.
+- `Mesh3D.extrude_polygon(outer, holes, ExtrudeOptions { depth, bevel, uv_scale, centered })` ([mesh3d_extrude.blood](../../../src/geometry/mesh/mesh3d_extrude.blood)): takes `Point2` (`pt2(x, y)`), auto-normalizes winding (outer CCW, holes CW), bridges 0+ holes in `f64` with ear-clipping, and emits watertight caps, walls, and optional 45° inset chamfers.
+- `m.beveled(BevelOptions { width, segments, angle_deg })` ([mesh3d_bevel.blood](../../../src/geometry/mesh/mesh3d_bevel.blood)): watertight chamfer (`segments: 1`) or rounded fillet (`2..=16`) on closed manifold meshes across edges sharper than `angle_deg`; handles convex and concave corners, 3+-edge vertices, and chained 2-edge rims (returns a clone if open/non-manifold).
+- `QuadMesh` ([quad_mesh.blood](../../../src/geometry/mesh/quad_mesh.blood)): `QuadMesh.box(size)`, `push_vertex(p, uv) -> u32`, `push_quad(a, b, c, d)`, `crease(a, b, sharpness)` (`0` smooth, `1` one level, `>= 10` hard), `subdivide(levels)` (Catmull-Clark, capped at 1,000,000 quads), and `to_mesh(crease_deg)` (shorter-diagonal triangulation + `creased_normals`).
 
 ## Cut a hole and paint the result
 

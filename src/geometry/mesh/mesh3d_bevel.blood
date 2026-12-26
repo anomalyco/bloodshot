@@ -1,0 +1,374 @@
+/// Watertight sharp-edge chamfer and fillet beveling (`Mesh3D.beveled`) for
+/// closed manifold triangle meshes. Handles coplanar triangulated faces, convex
+/// and concave (reflex) corners (such as L-brackets), 3+-edge vertex corners,
+/// 2-edge chained rims, and 1-edge darts, with `segments >= 1`.
+namespace bloodshot
+
+/// Options for `Mesh3D.beveled`.
+@derive(Copy)
+pub struct BevelOptions {
+    /// Inset width along each adjacent face perpendicular to a sharp edge.
+    /// Automatically clamped to `0.45 * min_sharp_edge_length` to avoid inversion.
+    pub width: f32 = 0.01
+    /// Number of bevel strip segments (`1` = flat chamfer, `2..=16` = rounded fillet).
+    pub segments: u32 = 1u32
+    /// Dihedral angle threshold in degrees; edges sharper than this are beveled.
+    pub angle_deg: f32 = 30.0
+}
+
+@derive(Copy)
+priv struct BevelEdge {
+    priv u: u32
+    priv v: u32
+    priv t_left: u32
+    priv t_right: u32
+    priv count: u32
+    priv sharp: bool
+}
+
+@derive(Copy)
+priv struct FanStep {
+    priv tri: u32
+    priv slot: u32
+    priv edge_start: u32
+    priv next_v: u32
+    priv prev_v: u32
+}
+
+priv struct BevelVertex {
+    priv sharp_edges: Vec<u32>
+    priv sector_corners: Vec<V3>
+    /// Flat array of `sharp_edges.len() * (segs + 1)` profile points.
+    /// For `sharp_edges[i]`, runs CCW around `v` from `sector[(i + k - 1) % k]`
+    /// to `sector[i]`.
+    priv profiles: Vec<V3>
+}
+
+priv fn BevelVertex.profile_at(bv: BevelVertex, edge_id: u32, segs: u64, s: u64, fallback: V3) -> V3 {
+    let k = bv.sharp_edges.len()
+    if k < 2 { return fallback }
+    let stride = segs + 1
+    for i in 0..k {
+        if bv.sharp_edges[i] == edge_id {
+            return bv.profiles[i * stride + s]
+        }
+    }
+    fallback
+}
+
+priv fn bevel_arc_point(p0: V3, p1: V3, origin: V3, edge_dir: V3, t: f32) -> V3 {
+    if t <= 0.0 { return p0 }
+    if t >= 1.0 { return p1 }
+    let along = 0.5 * (p0.sub(origin).dot(edge_dir) + p1.sub(origin).dot(edge_dir))
+    let q = origin.add(edge_dir.mul(along))
+    let center = p0.add(p1).sub(q)
+    let ang = t * (std.f32.PI * 0.5)
+    let ca = std.f32.cos(ang)
+    let sa = std.f32.sin(ang)
+    center.add(p0.sub(center).mul(ca)).add(p1.sub(center).mul(sa))
+}
+
+priv fn bevel_sector_corner(pv: V3, n: V3, d0: V3, d1: V3, width: f32, max_shift: f32) -> V3 {
+    let in0 = n.cross(d0).unit()
+    let in1 = d1.cross(n).unit()
+    let bis = in0.add(in1)
+    let bl = bis.length()
+    let delta = if bl > 1.0e-5 {
+        let u = bis.mul(1.0 / bl)
+        let denom = std.f32.max(u.dot(in0), 0.25)
+        u.mul(width / denom)
+    } else {
+        in0.mul(width)
+    }
+    let dl = delta.length()
+    if dl > max_shift && dl > 1.0e-9 {
+        pv.add(delta.mul(max_shift / dl))
+    } else {
+        pv.add(delta)
+    }
+}
+
+priv fn bevel_emit_tri(mut out: Mesh3D, a: V3, b: V3, c: V3, n: V3, ua: UV3D, ub: UV3D, uc: UV3D) {
+    let (cx, cy, cz) = triangle_cross_f64(a, b, c)
+    let area2 = cx * cx + cy * cy + cz * cz
+    if !(area2 > 1.0e-28) || !std.f64.is_finite(area2) { return }
+    let base = out.positions.len()
+    out.vertex(a, n, ua.u, ua.v)
+    out.vertex(b, n, ub.u, ub.v)
+    out.vertex(c, n, uc.u, uc.v)
+    out.triangle(base, base + 1, base + 2)
+}
+
+priv fn bevel_order_fan(raw: [FanStep]) -> Option<Vec<FanStep>> {
+    let n = raw.len
+    if n < 3 { return .None }
+    let ordered = Vec.with_capacity<FanStep>(n)
+    let used = Vec.filled<bool>(n, false)
+    ordered.push(raw[0])
+    used[0] = true
+    for _ in 1..n {
+        let want = ordered[ordered.len() - 1].prev_v
+        let found: Option<u64> = .None
+        for j in 0..n {
+            if !used[j] && raw[j].next_v == want { found = .Some(j); break }
+        }
+        let .Some(idx) = found else { return .None }
+        used[idx] = true
+        ordered.push(raw[idx])
+    }
+    if ordered[n - 1].prev_v != ordered[0].next_v { return .None }
+    .Some(ordered)
+}
+
+/// Bevel all edges of a closed manifold mesh whose dihedral angle exceeds
+/// `options.angle_deg`. Coincident vertices (such as split UV/normal seams) are
+/// welded internally for topology while keeping per-face UVs on the inset
+/// original faces. Returns a clone unchanged when no edges are sharp, `width <= 0`,
+/// or the mesh is non-manifold/open at a vertex.
+pub fn Mesh3D.beveled(m: Mesh3D, options: BevelOptions) -> Mesh3D {
+    if !mesh_has_valid_layout(m) || !std.f32.is_finite(options.width) || !(options.width > 0.0) {
+        return mops_clone(m)
+    }
+    let segs = std.num.clamp<u32>(if options.segments == 0u32 { 1u32 } else { options.segments }, 1u32, 16u32).to_u64()
+    let deg = if std.f32.is_finite(options.angle_deg) { std.f32.clamp(options.angle_deg, 0.0, 180.0) } else { 30.0 }
+    let cos_thresh = std.f32.cos(deg * (std.f32.PI / 180.0)) - 1.0e-6
+
+    let pw = build_position_weld(m.positions, WELD_TOPO_EPS)
+    let nv = pw.reps.len()
+    let raw_tris = m.indices.len() / 3
+    let tri_g: Vec<[u32; 3]> = Vec.with_capacity(raw_tris)
+    let tri_orig: Vec<[u32; 3]> = Vec.with_capacity(raw_tris)
+    let tri_n: Vec<V3> = Vec.with_capacity(raw_tris)
+    let tri_area_n: Vec<V3> = Vec.with_capacity(raw_tris)
+    for t in 0..raw_tris {
+        let o0 = m.indices[3 * t]; let o1 = m.indices[3 * t + 1]; let o2 = m.indices[3 * t + 2]
+        let g0 = pw.remap[o0.to_u64()]; let g1 = pw.remap[o1.to_u64()]; let g2 = pw.remap[o2.to_u64()]
+        if g0 == g1 || g1 == g2 || g2 == g0 { continue }
+        let (cx, cy, cz) = triangle_cross_f64(pw.reps[g0.to_u64()], pw.reps[g1.to_u64()], pw.reps[g2.to_u64()])
+        let len = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+        if !(len > 1.0e-20) || !std.f64.is_finite(len) { continue }
+        tri_g.push([g0, g1, g2])
+        tri_orig.push([o0, o1, o2])
+        tri_n.push(v3((cx / len).to_f32(), (cy / len).to_f32(), (cz / len).to_f32()))
+        tri_area_n.push(v3(cx.to_f32(), cy.to_f32(), cz.to_f32()))
+    }
+    let nt = tri_g.len()
+    if nt < 4 { return mops_clone(m) }
+
+    // Build undirected edge table; `t_left` owns directed `u -> v`, `t_right` owns `v -> u`.
+    let edge_map: Map<u64, u32> = Map.with_capacity(nt * 2)
+    let edges: Vec<BevelEdge> = Vec.with_capacity(nt * 2)
+    let tri_e: Vec<[u32; 3]> = Vec.with_capacity(nt)
+    for t in 0..nt {
+        let gs = tri_g[t]
+        let es: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0..3 {
+            let a = gs[k]
+            let b = gs[(k + 1) % 3]
+            let key = mops_edge_key(a, b)
+            let eid = match edge_map.lookup(key) {
+                .Some(id) => {
+                    let e = edges[id.to_u64()]
+                    if e.count >= 2u32 || e.u != b || e.v != a { return mops_clone(m) }
+                    edges[id.to_u64()] = BevelEdge { t_right: t.to_u32(), count: 2u32, ..e }
+                    id
+                }
+                .None => {
+                    let id = edges.len().to_u32()
+                    edge_map.insert(key, id)
+                    edges.push(BevelEdge { u: a, v: b, t_left: t.to_u32(), t_right: 0u32, count: 1u32, sharp: false })
+                    id
+                }
+            }
+            es[k] = eid
+        }
+        tri_e.push(es)
+    }
+
+    let sharp_count = 0u64
+    let min_sharp_len = std.f32.INFINITY
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.count != 2u32 { return mops_clone(m) }
+        let is_sharp = tri_n[e.t_left.to_u64()].dot(tri_n[e.t_right.to_u64()]) < cos_thresh
+        if is_sharp {
+            edges[i] = BevelEdge { sharp: true, ..e }
+            sharp_count += 1
+            let el = pw.reps[e.u.to_u64()].distance(pw.reps[e.v.to_u64()])
+            if el < min_sharp_len { min_sharp_len = el }
+        }
+    }
+    if sharp_count == 0 { return mops_clone(m) }
+    let width = std.f32.min(options.width, min_sharp_len * 0.45)
+    if !(width > 1.0e-7) { return mops_clone(m) }
+
+    // Gather incident triangle corners per welded vertex.
+    let inc: Vec<Vec<FanStep>> = Vec.with_capacity(nv)
+    for _ in 0..nv { inc.push([]) }
+    for t in 0..nt {
+        let gs = tri_g[t]
+        let es = tri_e[t]
+        for k in 0..3 {
+            let v = gs[k].to_u64()
+            inc[v].push(FanStep {
+                tri: t.to_u32(), slot: k.to_u32(),
+                edge_start: es[k],
+                next_v: gs[(k + 1) % 3],
+                prev_v: gs[(k + 2) % 3],
+            })
+        }
+    }
+
+    // Solve per-vertex CCW sectors, inset corners, and sharp-edge profiles.
+    let corner_pos = Vec.filled<V3>(nt * 3, v3(0.0, 0.0, 0.0))
+    let bverts: Vec<BevelVertex> = Vec.with_capacity(nv)
+    let stride = segs + 1
+    for v in 0..nv {
+        let pv = pw.reps[v]
+        if inc[v].is_empty() {
+            bverts.push(BevelVertex { sharp_edges: [], sector_corners: [], profiles: [] })
+            continue
+        }
+        let .Some(fan) = bevel_order_fan(inc[v]) else { return mops_clone(m) }
+        let fl = fan.len()
+        let sharp_pos: Vec<u64> = []
+        let min_inc = std.f32.INFINITY
+        for i in 0..fl {
+            let el = pv.distance(pw.reps[fan[i].next_v.to_u64()])
+            if el < min_inc { min_inc = el }
+            if edges[fan[i].edge_start.to_u64()].sharp { sharp_pos.push(i) }
+        }
+        let k = sharp_pos.len()
+        if k < 2 {
+            for i in 0..fl {
+                corner_pos[fan[i].tri.to_u64() * 3 + fan[i].slot.to_u64()] = pv
+            }
+            let se: Vec<u32> = if k == 1 { [fan[sharp_pos[0]].edge_start] } else { [] }
+            bverts.push(BevelVertex { sharp_edges: se, sector_corners: [], profiles: [] })
+            continue
+        }
+        let max_shift = min_inc * 0.45
+        let sharp_edges = Vec.with_capacity<u32>(k)
+        let sharp_dirs = Vec.with_capacity<V3>(k)
+        for si in 0..k {
+            let step = fan[sharp_pos[si]]
+            sharp_edges.push(step.edge_start)
+            sharp_dirs.push(pw.reps[step.next_v.to_u64()].sub(pv).unit())
+        }
+        let sector_corners = Vec.with_capacity<V3>(k)
+        for si in 0..k {
+            let start = sharp_pos[si]
+            let stop = sharp_pos[(si + 1) % k]
+            let n_acc = v3(0.0, 0.0, 0.0)
+            let cur = start
+            loop {
+                n_acc = n_acc.add(tri_area_n[fan[cur].tri.to_u64()])
+                cur = (cur + 1) % fl
+                if cur == stop { break }
+            }
+            let sn = mops_unit_or(n_acc, tri_n[fan[start].tri.to_u64()])
+            let sc = bevel_sector_corner(pv, sn, sharp_dirs[si], sharp_dirs[(si + 1) % k], width, max_shift)
+            sector_corners.push(sc)
+            let cur2 = start
+            loop {
+                corner_pos[fan[cur2].tri.to_u64() * 3 + fan[cur2].slot.to_u64()] = sc
+                cur2 = (cur2 + 1) % fl
+                if cur2 == stop { break }
+            }
+        }
+        let profiles = Vec.filled<V3>(k * stride, pv)
+        if k == 2 {
+            // Two chained sharp edges share one canonical profile so there is no gap.
+            let c0 = sector_corners[0]
+            let c1 = sector_corners[1]
+            for s in 0..stride {
+                let t = s.to_f32() / segs.to_f32()
+                let pa = bevel_arc_point(c1, c0, pv, sharp_dirs[0], t)
+                let pb = bevel_arc_point(c0, c1, pv, sharp_dirs[1], 1.0 - t)
+                let pm = if s == 0 { c1 } else if s == segs { c0 } else { pa.lerp(pb, 0.5) }
+                profiles[s] = pm
+                profiles[stride + (segs - s)] = pm
+            }
+        } else {
+            for si in 0..k {
+                let p_right = sector_corners[(si + k - 1) % k]
+                let p_left = sector_corners[si]
+                let dir = sharp_dirs[si]
+                for s in 0..stride {
+                    let t = s.to_f32() / segs.to_f32()
+                    profiles[si * stride + s] = bevel_arc_point(p_right, p_left, pv, dir, t)
+                }
+            }
+        }
+        bverts.push(BevelVertex { sharp_edges, sector_corners, profiles })
+    }
+
+    // 1. Emit inset original triangles (preserving original UVs).
+    let out = Mesh3D {}
+    for t in 0..nt {
+        let os = tri_orig[t]
+        let a = corner_pos[t * 3]
+        let b = corner_pos[t * 3 + 1]
+        let c = corner_pos[t * 3 + 2]
+        let n = tri_n[t]
+        bevel_emit_tri(mut out, a, b, c, n, m.uvs[os[0].to_u64()], m.uvs[os[1].to_u64()], m.uvs[os[2].to_u64()])
+    }
+
+    // 2. Emit sharp-edge bevel strips.
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        if !e.sharp { continue }
+        let eid = ei.to_u32()
+        let pu = pw.reps[e.u.to_u64()]
+        let pv = pw.reps[e.v.to_u64()]
+        let elen = pu.distance(pv)
+        let eu = e.u.to_u64()
+        let ev = e.v.to_u64()
+        for s in 0..segs {
+            let u0 = bverts[eu].profile_at(eid, segs, s, pu)
+            let u1 = bverts[eu].profile_at(eid, segs, s + 1, pu)
+            let v0 = bverts[ev].profile_at(eid, segs, segs - s, pv)
+            let v1 = bverts[ev].profile_at(eid, segs, segs - s - 1, pv)
+            let tv0 = s.to_f32() / segs.to_f32() * width
+            let tv1 = (s + 1).to_f32() / segs.to_f32() * width
+            let g0 = v0.sub(u0).cross(v1.sub(u0))
+            let g1 = v1.sub(u0).cross(u1.sub(u0))
+            let n = mops_unit_or(g0.add(g1), tri_n[e.t_left.to_u64()])
+            bevel_emit_tri(mut out, u0, v0, v1, n, UV3D { u: 0.0, v: tv0 }, UV3D { u: elen, v: tv0 }, UV3D { u: elen, v: tv1 })
+            bevel_emit_tri(mut out, u0, v1, u1, n, UV3D { u: 0.0, v: tv0 }, UV3D { u: elen, v: tv1 }, UV3D { u: 0.0, v: tv1 })
+        }
+    }
+
+    // 3. Emit vertex corner patches for `k >= 3` (CCW loop of edge profiles).
+    let z0 = UV3D { u: 0.0, v: 0.0 }
+    for v in 0..nv {
+        let bv = bverts[v]
+        let k = bv.sharp_edges.len()
+        if k < 3 { continue }
+        let ring: Vec<V3> = Vec.with_capacity(k * segs)
+        for si in 0..k {
+            for s in 0..segs {
+                ring.push(bv.profiles[si * stride + s])
+            }
+        }
+        let rl = ring.len()
+        if rl == 3 {
+            let n = mops_unit_or(ring[1].sub(ring[0]).cross(ring[2].sub(ring[0])), v3(0.0, 1.0, 0.0))
+            bevel_emit_tri(mut out, ring[0], ring[1], ring[2], n, z0, UV3D { u: width, v: 0.0 }, UV3D { u: 0.0, v: width })
+        } else {
+            let sum = v3(0.0, 0.0, 0.0)
+            for i in 0..rl { sum = sum.add(ring[i]) }
+            let avg = sum.mul(1.0 / rl.to_f32())
+            let apex = if segs > 1 { avg.lerp(pw.reps[v], 0.25) } else { avg }
+            for i in 0..rl {
+                let a = ring[i]
+                let b = ring[(i + 1) % rl]
+                let n = mops_unit_or(a.sub(apex).cross(b.sub(apex)), v3(0.0, 1.0, 0.0))
+                bevel_emit_tri(mut out, apex, a, b, n, UV3D { u: 0.5, v: 0.5 }, z0, UV3D { u: 1.0, v: 0.0 })
+            }
+        }
+    }
+
+    let smooth_deg = if segs > 1 { std.f32.max(60.0, 100.0 / segs.to_f32()) } else { 25.0 }
+    out.creased_normals(smooth_deg)
+}
