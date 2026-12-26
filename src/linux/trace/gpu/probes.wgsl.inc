@@ -74,7 +74,7 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
         l.pc=0.;
         l.coat=0.;
         let u=vec3f(random01(key+1u),random01(key+2u),cam.envP+(1.-cam.envP)*random01(key+3u));
-        value+=connect(candidate(s,l,u,true),1.-cam.envP,time,key+331u,s,l);
+        value+=connect(candidate(s,l,u,true,time),1.-cam.envP,time,key+331u,s,l);
     }
     if(cam.iteration>0u) {value+=kd*indirect(s,l,cam.iteration-1u);}
     return value;

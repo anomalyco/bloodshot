@@ -39,7 +39,7 @@ fn seed(@builtin(global_invocation_id) id:vec3u) {
         for(var j=0u;j<u32(cam.reuse.x);j++) {
             let k=key+4u*j;
             let u=vec3f(random01(k),random01(k+1u),(f32(j)+random01(k+2u))/cam.reuse.x);
-            let t=max(1.e-14,importance(evaluateCandidate(s,bx,u,cam.quality.y==1.,true).flux));
+            let t=max(1.e-14,importance(evaluateCandidate(s,bx,u,cam.quality.y==1.,true,.5).flux));
             sum+=t;
             if(j==0u || random01(k+3u)*sum<t) {point=u;selected=t;}
         }
@@ -81,7 +81,7 @@ fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)
             normal=geo.xyz;
             if(!l.fiber && l.through==0. && dot(normal,independent.d)<=0.) {extra+=mass;}
         }
-        let item=candidate(s,l,u,last);
+        let item=candidate(s,l,u,last,time);
         if(!reuse) {pick=item;break;}
         if(j==0u) {independent=item;}
         else if(!l.fiber && l.through==0. && dot(normal,item.d)<=0.) {factor=0.;}

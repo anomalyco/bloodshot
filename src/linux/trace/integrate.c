@@ -1,5 +1,6 @@
 // Deterministic reference path. One worker owns a pixel through all of its
 // samples, including the adaptive decision and the variance reduction.
+#include "oidn.h"
 #include "history.h"
 #include "print.h"
 #include "air.h"
@@ -39,7 +40,7 @@ static inline __attribute__((always_inline)) V path(
   float start=0;
   float pdf=0,lambda=0,spread=2*lens.slope/e->height,width=0,min_rough=0;
   const Material *inside=NULL;
-  bool receiver=false,caustic=false;
+  bool receiver=false,caustic=false,through_glass=false;
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
   for (unsigned depth=0;depth<=limit;depth++) {
     bool terminal=depth==limit;
@@ -132,13 +133,14 @@ static inline __attribute__((always_inline)) V path(
       sum+=weight*backing;
       break;
     }
-    if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
+    if (m->finish.w>0 || ((!terminal || o->pmf>0) && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
       if (receiver && caustic && !inside && ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) ||
           (w->glass && !w->dispersion && c[BS_CAM_DENOISE_PASSES]>0 && c[BS_CAM_HISTORY_COUNT]==0 &&
           c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_PHOTONS]==0 && c[BS_CAM_BOUNCES]>=4))) break;
       float ratio=1;
-      if (pdf>0 && m->finish.w>0 && m->finish.w!=4) ratio=mis(pdf,pt_light_pdf(w,o,r,h.t));
+      if (pdf>0 && ((m->finish.w>0 && m->finish.w!=4) || (!m->finish.w && o->pmf>0)))
+        ratio=mis(pdf,pt_light_pdf(w,o,r,h.t,h.tri,time));
       if (m->finish.w==4) {
         float omega=TAU*cap_height(m,m->origin.xyz-r.o);
         if (pdf>0) ratio=mis(pdf,(1-w->env_p)*o->pmf/hi(1.e-20f,omega));
@@ -178,7 +180,7 @@ static inline __attribute__((always_inline)) V path(
     bool glass=!simple && m->medium.w>1 && (inside || residual<clear);
     if (!depth) {
       g->normal=s.frame.z; g->local=s.local;
-      if (glass) g->tint=rgb(1);
+      if (glass) { g->tint=rgb(1); through_glass=e->oidn_guide && s.rough<.05f; }
       else {
         V ga=s.base;
         if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
@@ -195,6 +197,18 @@ static inline __attribute__((always_inline)) V path(
         sum+=negative(ink)*(m->lamp.x/hi(1.e-5f,c[BS_CAM_EXPOSURE]));
         if (m->lamp.x>=1) break;
         weight*=1-m->lamp.x;
+      }
+    } else if (through_glass) {
+      // Forward the first non-glass surface behind smooth transmitted glass into OIDN's
+      // albedo/normal guides (keeps dial/micro-text sharp while leaving g->id on the glass).
+      if (glass) {
+        if (s.rough>=.05f) through_glass=false;
+      } else {
+        V ga=s.base;
+        if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
+        g->tint=vmax(ga,rgb(.015f));
+        g->normal=s.frame.z;
+        through_glass=false;
       }
     }
     // A transmission keeps the incoming mask, including on the way out.
@@ -218,6 +232,7 @@ static inline __attribute__((always_inline)) V path(
           d=reflect(r.d,s.frame.z);
           mask=bounce;
           receiver=false;
+          if (through_glass) { through_glass=false; if (n.sample) g->id=PaneImage; }
         }
         r=(Ray){offset(s.p,transmit ? -s.geometric : s.geometric),d};
         pdf=0;
@@ -262,7 +277,7 @@ static inline __attribute__((always_inline)) V path(
           spread*=eta;
         }
       }
-      if (!transmit) { mask=bounce; if (spectral) lambda=0; }
+      if (!transmit) { mask=bounce; if (spectral) lambda=0; if (through_glass) { through_glass=false; if (n.sample) g->id=PaneImage; } }
       if (!transmit && ct>0) receiver=false;
       r=(Ray){offset(s.p,transmit ? -s.geometric : s.geometric),d};
       pdf=0;
@@ -523,7 +538,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   PlateScratch *ps=NULL;
   bool owned=true;
   if (error) goto done;
-  bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0,need_guide=need_denoise && !c[BS_CAM_HISTORY_COUNT];
+  bool use_oidn=pt_oidn_enabled(),need_denoise=c[BS_CAM_DENOISE_PASSES]!=0 || use_oidn,need_guide=need_denoise && !c[BS_CAM_HISTORY_COUNT];
+  e.oidn_guide=use_oidn && need_guide;
   if ((ps=plate_acquire(n))) {
     owned=false;
     void *po=plate_grow(ps->output,&ps->out_cap,sizeof(V4)*n);
@@ -552,11 +568,14 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z!=0)) { pt_init_ggx(); break; }
   }
   pt_init_samples();
-  s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
+  s->stellar=world.stellar && !need_denoise;
   e.lens=pt_lens(c,0);
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
-  if (need_guide) pt_filter(&e,tmp);
+  if (need_guide) {
+    if (use_oidn) { if ((error=pt_oidn_denoise(&e))) goto done; }
+    else pt_filter(&e,tmp);
+  }
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
   for (size_t j=0;j<n;j++) {

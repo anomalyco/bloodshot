@@ -77,7 +77,7 @@ fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
     for(var j=0u;j<cam.lights;j++) {
         let id=objects[j].light;
         let m=objects[id];
-        if(m.lamp.x<=0. || m.finish.w==4. || m.finish.w==6.) {continue;}
+        if(m.finish.w==0. || m.lamp.x<=0. || m.finish.w==4. || m.finish.w==6.) {continue;}
         let at=m.offset.xyz+(u.x-.5)*m.x.xyz+(u.y-.5)*m.y.xyz;
         let start=select(offset(p-thick*n,-n),offset(p,n),dot(at-p,n)>0.);
         let delta=at-start;

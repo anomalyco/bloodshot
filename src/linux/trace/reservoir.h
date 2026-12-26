@@ -17,8 +17,8 @@ static inline unsigned pt_fields(const Exposure *e) {
 // Resample for scene-linear RGB error; don't suppress red and blue gels.
 static inline float importance(V flux) { return (flux.x+flux.y+flux.z)*(1.f/3.f); }
 #pragma GCC visibility push(hidden)
-Candidate pt_proposal(const World *w,const Surface *s,const Lobes *l,V u,bool last);
-float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool last);
+Candidate pt_proposal(const World *w,const Surface *s,const Lobes *l,V u,bool last,float time);
+float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool last,float time);
 V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
              const Surface *s,const Lobes *l);
 const char *pt_seed_di(Exposure *e);

@@ -51,6 +51,30 @@ fn panelPdf(id:u32,d:vec3f,dist:f32)->f32 {
     let m=objects[id];
     return (1.-cam.envP)*m.ny.w*sq(dist)/max(1.e-15,abs(dot(d,m.z.xyz))*m.nx.w);
 }
+struct MeshFace { a:vec3f, b:vec3f, c:vec3f, n:vec3f, area:f32, }
+fn meshFace(id:u32,tri:u32,time:f32)->MeshFace {
+    let m=objects[id];
+    let base=m.triInfo.x+4u*tri;
+    let delta=closeOffset(m.span);
+    let at=pose(id,time);
+    let a=at.origin+at.axis*position(indexAt(base),delta,time);
+    let b=at.origin+at.axis*position(indexAt(base+1u),delta,time);
+    let c=at.origin+at.axis*position(indexAt(base+2u),delta,time);
+    let cr=cross(b-a,c-a);
+    let area=.5*length(cr);
+    return MeshFace(a,b,c,cr/max(1.e-30,2.*area),area);
+}
+fn meshPdf(id:u32,tri:u32,d:vec3f,dist:f32,time:f32)->f32 {
+    let m=objects[id];
+    if(m.finish.w!=0. || m.ny.w<=0. || tri>=m.triInfo.y) {return 0.;}
+    let base=m.triInfo.x+4u*tri;
+    let c0=select(bitcast<f32>(indexAt(base-1u)),0.,tri==0u);
+    let weight=bitcast<f32>(indexAt(base+3u))-c0;
+    let f=meshFace(id,tri,time);
+    let cosine=abs(dot(d,f.n));
+    if(weight<=0. || f.area<=1.e-20 || cosine<=1.e-6) {return 0.;}
+    return (1.-cam.envP)*m.ny.w*(weight/f.area)*sq(dist)/cosine;
+}
 fn pointFlux(m:Object,outgoing:vec3f,d2:f32)->vec3f {
     var cone=1.;
     if(m.cone.y>=0.) {cone=smoothstep(m.cone.y,m.cone.x,dot(outgoing,m.z.xyz));}
@@ -94,7 +118,32 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
     }
     return m.emit.xyz;
 }
-fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
+fn meshLight(id:u32,p:vec3f,a:f32,b:f32,time:f32)->Light {
+    let m=objects[id];
+    var low=0u;var high=m.triInfo.y-1u;
+    while(low<high) {
+        let mid=(low+high)>>1u;
+        if(bitcast<f32>(indexAt(m.triInfo.x+4u*mid+3u))<=a) {low=mid+1u;} else {high=mid;}
+    }
+    let base=m.triInfo.x+4u*low;
+    let c0=select(bitcast<f32>(indexAt(base-1u)),0.,low==0u);
+    let weight=bitcast<f32>(indexAt(base+3u))-c0;
+    if(weight<=0.) {return Light();}
+    let r=clamp((a-c0)/weight,0.,0.99999994);
+    let sr=sqrt(r);
+    let f=meshFace(id,low,time);
+    if(f.area<=1.e-20) {return Light();}
+    let q=(1.-sr)*f.a+sr*(1.-b)*f.b+sr*b*f.c;
+    let to=q-p;
+    let dist=length(to);
+    if(dist<1.e-7) {return Light();}
+    let d=to/dist;
+    let cosine=abs(dot(f.n,d));
+    if(cosine<=1.e-6) {return Light();}
+    let pdf=(1.-cam.envP)*m.ny.w*(weight/f.area)*sq(dist)/cosine;
+    return Light(d,dist,emitted(id,q,-d),pdf,false,none,0u,1.);
+}
+fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool,time:f32)->Light {
     var low=0u;
     if(u<cam.envP || cam.envP==1.) {
         var end=cam.skySize.x*cam.skySize.y;
@@ -118,6 +167,7 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     }
     let id=objects[low].light;
     let m=objects[id];
+    if(m.finish.w==0.) {return meshLight(id,p,a,b,time);}
     if(hasStar && m.finish.w==4.) {
         let to=m.offset.xyz-p;
         var height=cap(m,to);
@@ -158,13 +208,13 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
 }
 struct Candidate { p:vec3f, d:vec3f, flux:vec3f, distance:f32, star:u32, skip:u32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
-fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
+fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool,time:f32)->Candidate {
     var p=offset(s.point,s.geometric);
     if(hasFiber && l.fiber) {p=s.point;}
-    var light=propose(p,u.x,u.y,u.z,last,pilot);
+    var light=propose(p,u.x,u.y,u.z,last,pilot,time);
     if(l.through>0. && dot(light.d,s.axes[2])<0.) {
         p=offset(s.point,-s.geometric);
-        light=propose(p,u.x,u.y,u.z,last,pilot);
+        light=propose(p,u.x,u.y,u.z,last,pilot,time);
     }
     if(light.pdf<=0. || peak(light.power)<=0.) {return Candidate();}
     if(hasFiber && l.fiber) {p=fiberOrigin(s,light.d);}
@@ -178,8 +228,8 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
     }
     return Candidate(p,light.d,flux,light.length,light.star,light.skip);
 }
-fn candidate(s:Surface,l:Closure,u:vec3f,last:bool)->Candidate {
-    return evaluateCandidate(s,l,u,last,false);
+fn candidate(s:Surface,l:Closure,u:vec3f,last:bool,time:f32)->Candidate {
+    return evaluateCandidate(s,l,u,last,false,time);
 }
 fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->vec3f {
     if(peak(pick.flux)<=0.) {return vec3f(0);}

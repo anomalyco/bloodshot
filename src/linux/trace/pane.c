@@ -22,7 +22,7 @@ static V dust(const World *w,V p,V n,float thick,float time,float a,float b) {
   for (unsigned j=0;j<w->light_count;j++) {
     const Object *o=w->objects+w->lights[j];
     const Material *m=&o->m;
-    if (m->lamp.x<=0 || m->finish.w==4 || m->finish.w==6) continue;
+    if (!m->finish.w || m->lamp.x<=0 || m->finish.w==4 || m->finish.w==6) continue;
     V at=m->origin.xyz+(a-.5f)*m->x.xyz+(b-.5f)*m->y.xyz;
     V start=dot(at-p,n)>0 ? offset(p,n) : offset(p-thick*n,-n);
     V delta=at-start;

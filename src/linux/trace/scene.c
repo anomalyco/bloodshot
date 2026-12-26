@@ -497,9 +497,15 @@ const char *pt_world(World *w,Scene *s,const float *c) {
   Box *boxes=malloc(count*sizeof(Box));
   if (!w->objects || !w->lights || !boxes) goto oom;
   bool sweep=c[BS_CAM_CLOSE_TAN_HALF_FOV] || s->bank.deform;
+  const char *mesh_nee=getenv("BLOODSHOT_TRACE_MESH_NEE");
+  bool sample_meshes=!mesh_nee || strcmp(mesh_nee,"0")!=0;
   double total=0;
-  for (uint32_t j=0;j<count;j++)
-    w->stellar|=c[CameraWords+j*DrawWords+BS_DRAW_KIND_SLOT]==BS_DRAW_STAR;
+  bool fire=false;
+  for (uint32_t j=0;j<count;j++) {
+    int kind=c[CameraWords+j*DrawWords+BS_DRAW_KIND_SLOT];
+    w->stellar|=kind==BS_DRAW_STAR;
+    fire|=kind==BS_DRAW_PLUME;
+  }
   for (uint32_t j=0;j<count;j++) {
     Object *o=w->objects+j;
     Material *m=&o->m;
@@ -532,7 +538,51 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     w->dispersion|=m->optic.z>0;
     w->alpha|=alpha_binding(m)!=0.f;
     w->holdout|=is_holdout(m);
-    if (kind>0 && peak(m->emit.xyz)>0) {
+    Span span=w->bank->meshes[o->mesh].span;
+    uint32_t ntri=span.length/3;
+    bool mesh=sample_meshes && kind==BS_DRAW_INSTANCE && m->medium.w<=1 && !m->pbr.y &&
+              peak(m->emit.xyz)>0 && alpha_binding(m)==0.f && !is_holdout(m) && !o->canopy &&
+              !(fire && m->close_x.w==4) && ntri;
+    if (mesh) {
+      const Mesh *ms=&w->bank->meshes[o->mesh];
+      const float *v=ms->posed ? ms->posed : w->bank->vertices+8*span.start;
+      double sum_area=0;
+      for (uint32_t tri=0;tri<ntri;tri++) {
+        const uint32_t *ix=w->bank->indices+span.index+3*tri;
+        V a=point(o->open,vertex(v+8*ix[0],span.count,0));
+        V b=point(o->open,vertex(v+8*ix[1],span.count,0));
+        V d=point(o->open,vertex(v+8*ix[2],span.count,0));
+        sum_area+=.5*norm(cross(b-a,d-a));
+      }
+      if (sum_area>1.e-20 && isfinite(sum_area)) {
+        o->tri_cdf=malloc(4ull*ntri);
+        if (!o->tri_cdf) goto oom;
+        double acc=0;
+        for (uint32_t tri=0;tri<ntri;tri++) {
+          const uint32_t *ix=w->bank->indices+span.index+3*tri;
+          V a=point(o->open,vertex(v+8*ix[0],span.count,0));
+          V b=point(o->open,vertex(v+8*ix[1],span.count,0));
+          V d=point(o->open,vertex(v+8*ix[2],span.count,0));
+          acc+=.5*norm(cross(b-a,d-a));
+          o->tri_cdf[tri]=(float)(acc/sum_area);
+        }
+        o->tri_cdf[ntri-1]=1.f;
+        o->area=(float)sum_area;
+        o->tri_count=ntri;
+      }
+    }
+    if ((kind>0 || o->tri_count) && peak(m->emit.xyz)>0) {
+      if (!kind) {
+        float pmf=(float)sqrt((double)o->area*peak(m->emit.xyz));
+        if (pmf>0 && w->stellar)
+          pmf/=hi(sqrtf(o->area),norm(m->origin.xyz-load3(c+BS_CAM_TARGET_X)));
+        if (pmf>0 && isfinite(pmf)) {
+          o->pmf=pmf;
+          total+=pmf;
+          w->lights[w->light_count++]=j;
+        }
+        continue;
+      }
       o->area=norm(cross(m->x.xyz,m->y.xyz))*(kind==BS_DRAW_STAR ? PI : 1);
       float pmf=(float)sqrt((double)o->area*peak(m->emit.xyz));
       if (kind==BS_DRAW_SPOT) pmf*=sqrtf(hi(.0001f,2*(1-m->cone.y)));
@@ -578,6 +628,7 @@ oom:
   free(boxes); return "cannot build Scene3D instance hierarchy";
 }
 void pt_release(World *w) {
+  if (w->objects) for (unsigned j=0;j<w->count;j++) free(w->objects[j].tri_cdf);
   if (w->pilot && w->objects) for (unsigned j=0;j<w->count;j++) {
     Mesh *m=w->objects[j].canopy;
     if (m) {

@@ -55,7 +55,7 @@ static void seed_row(void *ptr,unsigned y) {
       for (unsigned j=0;j<count;j++) {
         unsigned key=seed+4*j;
         V u=v3(uniform(key),uniform(key+1),(j+uniform(key+2))/count);
-        float t=pt_seed_target(w,&s,&l,u,w->c[BS_CAM_BOUNCES]==1);
+        float t=pt_seed_target(w,&s,&l,u,w->c[BS_CAM_BOUNCES]==1,.5f);
         t=isnan(t) ? 1.e-14f : bound(t,1.e-14f,1.e30f);
         sum+=t;
         if (!j || uniform(key+3)*sum<t) { entry->uvw.xyz=u; selected=t; }
@@ -122,7 +122,7 @@ V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,floa
       // a fresh sample because the selected pilot itself has zero flux.
       if (!l->fiber && !l->through && dot(normal,fresh.dir)<=0) extra+=reuse;
     }
-    Candidate item=pt_proposal(w,s,l,u,last);
+    Candidate item=pt_proposal(w,s,l,u,last,time);
     if (!j) fresh=item;
     else if (!l->fiber && !l->through && dot(normal,item.dir)<=0) factor=0;
     float t=importance(item.flux),weight=factor*t;
