@@ -1,4 +1,4 @@
-// Shared POSIX C23 EXR / stream-plate source bank for both:
+// Shared C23 EXR / stream-plate source bank for both:
 //   1. `edit.json` `--engine metal` / `vulkan` (`exr_sequence` and `type: "stream_plate"` over BLOODSHOT_PLATE_FD),
 //   2. `.blood` film programs (`ExrPlateSource` / `StreamPlate`, including direct pure-binary BKU1).
 //
@@ -7,23 +7,26 @@
 #ifndef BLOODSHOT_EXR_PLATE_CORE_H
 #define BLOODSHOT_EXR_PLATE_CORE_H
 
-#if !defined(_WIN32)
 #include "plate_wire.h"
 #include "plate_ipc.h"
 #include "mac/linear_exr.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "win/media_shared.h"
+#else
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 enum {
     BS_EP_STILL = 0,
@@ -32,11 +35,20 @@ enum {
     BS_EP_STREAM_FD = 3,
     BS_EP_STREAM_DIRECT = 4,
     BS_EP_LAYER_CAP = 129,
+#if defined(_WIN32)
+    BS_EP_PATH_MAX = BS_MEDIA_PATH_MAX,
+#else
+    BS_EP_PATH_MAX = PATH_MAX,
+#endif
 };
 
+#if defined(_WIN32)
+typedef BsMediaFileId BsEpStat;
+#else
 typedef struct {
     int64_t dev, ino, size, mtime_s, mtime_ns, ctime_s, ctime_ns;
 } BsEpStat;
+#endif
 
 typedef struct {
     bool alive;
@@ -82,7 +94,15 @@ typedef struct {
     uint64_t version; // bumped whenever STREAM_DIRECT / STREAM_FD content changes
 } BsEpSlot;
 
+#if defined(_WIN32)
+static SRWLOCK g_ep_mu = SRWLOCK_INIT;
+static inline void bs_ep_lock(void) { AcquireSRWLockExclusive(&g_ep_mu); }
+static inline void bs_ep_unlock(void) { ReleaseSRWLockExclusive(&g_ep_mu); }
+#else
 static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline void bs_ep_lock(void) { pthread_mutex_lock(&g_ep_mu); }
+static inline void bs_ep_unlock(void) { pthread_mutex_unlock(&g_ep_mu); }
+#endif
 static BsEpSlot *g_ep_slots = NULL;
 static size_t g_ep_cap = 0;
 static uint64_t g_ep_next_gen = 1;
@@ -109,6 +129,32 @@ static inline char *bs_ep_dup_n(const uint8_t *p, uint64_t n) {
     return s;
 }
 
+#if defined(_WIN32)
+static inline bool bs_ep_is_sep(char c) { return c == '/' || c == '\\'; }
+
+static inline bool bs_ep_has_dotdot_n(const char *p, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        while (i < n && bs_ep_is_sep(p[i])) i++;
+        size_t st = i;
+        while (i < n && !bs_ep_is_sep(p[i])) i++;
+        if (i - st == 2 && p[st] == '.' && p[st + 1] == '.') return true;
+    }
+    return false;
+}
+
+static inline bool bs_ep_path_ok_n(const char *p, size_t n) {
+    return bs_plate_win_path_ok_n(p, n, BS_EP_PATH_MAX) && bs_pw_utf8_ok((const uint8_t *)p, n);
+}
+
+static inline bool bs_ep_path_ok(const char *p) {
+    return p && bs_ep_path_ok_n(p, strlen(p));
+}
+
+static inline bool bs_ep_stat_of(const char *path, BsEpStat *out) {
+    memset(out, 0, sizeof *out);
+    return bs_ep_path_ok(path) && bs_media_identity(path, out);
+}
+#else
 static inline bool bs_ep_stat_of(const char *path, BsEpStat *out) {
     struct stat st;
     if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
@@ -123,6 +169,7 @@ static inline bool bs_ep_stat_of(const char *path, BsEpStat *out) {
 #endif
     return true;
 }
+#endif
 
 static inline bool bs_ep_color_ok(const BsLinearExrInfo *info, char *err, size_t cap) {
     static const float rec709[8] = {.64f, .33f, .30f, .60f, .15f, .06f, .3127f, .3290f};
@@ -258,11 +305,11 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
     }
     char *text = bs_ep_dup_n(spec, spec_n);
     if (!text) { bs_ep_fail(err, cap, "invalid EXR plate spec"); return 0; }
-    pthread_mutex_lock(&g_ep_mu);
+    bs_ep_lock();
     BsEpSlot *s = NULL;
     uint64_t h = bs_ep_alloc_locked(&s, err, cap);
     if (!h) {
-        pthread_mutex_unlock(&g_ep_mu);
+        bs_ep_unlock();
         free(text);
         return 0;
     }
@@ -272,11 +319,21 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
     if (layer_n) memcpy(s->layer, layer, (size_t)layer_n);
     bool ok = false;
     if (kind == BS_EP_STILL) {
+#if defined(_WIN32)
+        ok = bs_ep_path_ok(text);
+#else
         ok = text[0] == '/';
+#endif
         if (ok) { s->head = text; text = NULL; }
         else bs_ep_fail(err, cap, "EXR still path must be absolute");
     } else if (kind == BS_EP_PATTERN) {
+#if defined(_WIN32)
+        if (!count) ok = bs_ep_fail(err, cap, "EXR pattern count must be positive");
+        else if (!bs_ep_path_ok(text)) ok = bs_ep_fail(err, cap, "EXR pattern path must be absolute");
+        else ok = bs_ep_parse_pattern(s, text, err, cap);
+#else
         ok = count > 0 && text[0] == '/' && bs_ep_parse_pattern(s, text, err, cap);
+#endif
         if (ok && s->unsigned_conv && origin < 0)
             ok = bs_ep_fail(err, cap, "unsigned EXR pattern requires non-negative frame_origin");
     } else if (kind == BS_EP_LIST) {
@@ -292,7 +349,11 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
                 ok = bs_ep_fail(err, cap, "empty EXR list path");
                 break;
             }
+#if defined(_WIN32)
+            if (!bs_ep_path_ok_n(text + st, plen)) { ok = bs_ep_fail(err, cap, "EXR list path must be absolute"); break; }
+#else
             if (text[st] != '/') { ok = bs_ep_fail(err, cap, "EXR list path must be absolute"); break; }
+#endif
             char **grown = realloc(s->list_paths, (s->list_count + 1) * sizeof(char *));
             char *cp = bs_ep_dup_n((const uint8_t *)(text + st), plen);
             if (!grown || !cp) {
@@ -318,7 +379,7 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
         else s->stream_index = idx;
     }
     if (!ok) { bs_ep_free_slot(s); h = 0; }
-    pthread_mutex_unlock(&g_ep_mu);
+    bs_ep_unlock();
     free(text);
     return h;
 }
@@ -344,10 +405,10 @@ static inline uint64_t bs_ep_open_stream(
             return 0;
         }
     }
-    pthread_mutex_lock(&g_ep_mu);
+    bs_ep_lock();
     BsEpSlot *s = NULL;
     uint64_t h = bs_ep_alloc_locked(&s, err, cap);
-    if (!h) { pthread_mutex_unlock(&g_ep_mu); return 0; }
+    if (!h) { bs_ep_unlock(); return 0; }
     s->kind = BS_EP_STREAM_DIRECT;
     s->origin = origin;
     s->count = count;
@@ -392,32 +453,32 @@ static inline uint64_t bs_ep_open_stream(
         bs_ep_fail(err, cap, "cannot allocate StreamPlateSpec");
         h = 0;
     }
-    pthread_mutex_unlock(&g_ep_mu);
+    bs_ep_unlock();
     return h;
 }
 
 static inline void bs_ep_close(uint64_t handle) {
-    pthread_mutex_lock(&g_ep_mu);
+    bs_ep_lock();
     BsEpSlot *s = bs_ep_get_locked(handle, NULL, 0);
     if (s) bs_ep_free_slot(s);
-    pthread_mutex_unlock(&g_ep_mu);
+    bs_ep_unlock();
 }
 
 #include "exr_plate_stream.h"
 
 static inline bool bs_ep_prefetch(uint64_t handle, uint64_t first, uint64_t count,
                                   uint32_t hint_w, uint32_t hint_h, char *err, size_t cap) {
-    pthread_mutex_lock(&g_ep_mu);
+    bs_ep_lock();
     if (handle == 0) {
         g_ep_batch_mode = count != 0;
-        pthread_mutex_unlock(&g_ep_mu);
+        bs_ep_unlock();
         return true;
     }
     BsEpSlot *s = bs_ep_get_locked(handle, err, cap);
     bool ok = s != NULL;
     if (ok && s->kind == BS_EP_STREAM_DIRECT)
         ok = bs_ep_stream_materialize_locked(s, first, count ? count : s->count - first, hint_w, hint_h, err, cap);
-    pthread_mutex_unlock(&g_ep_mu);
+    bs_ep_unlock();
     return ok;
 }
 
@@ -433,7 +494,7 @@ static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture
                    (unsigned long long)picture, (unsigned long long)s->count);
         return NULL;
     }
-    char path[PATH_MAX] = {0};
+    char path[BS_EP_PATH_MAX] = {0};
     BsEpStat st = {0};
     uint64_t gen = s->version;
     if (s->kind == BS_EP_STREAM_FD) {
@@ -539,6 +600,5 @@ static inline void bs_ep_sample_f32(const BsHalf *src, uint32_t sw, uint32_t sh,
         out[c] = isfinite(v) ? (c < 3 ? v * gain : v) : 0.0f;
     }
 }
-#endif
 
 #endif

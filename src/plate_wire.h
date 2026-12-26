@@ -23,7 +23,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/un.h>
 #endif
@@ -356,6 +367,279 @@ static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, 
             free(body);
             return bs_pw_fail(err, cap, "unexpected BKU1 reply opcode 0x%02x (expected 0x%02x)",
                                 env.op, expect_op);
+        }
+        *body_out = body;
+        *len_out = env.body_bytes;
+        return true;
+    }
+}
+#else
+static inline BOOL CALLBACK bs_pw_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0 ? TRUE : FALSE;
+}
+
+static inline bool bs_pw_wsa_ready(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    return InitOnceExecuteOnce(&once, bs_pw_wsa_init, NULL, NULL) != 0;
+}
+
+static inline uint64_t bs_pw_deadline(uint64_t timeout_ms) {
+    uint64_t now = (uint64_t)GetTickCount64();
+    return now > UINT64_MAX - timeout_ms ? UINT64_MAX : now + timeout_ms;
+}
+
+static inline bool bs_pw_is_sep(char c) { return c == '/' || c == '\\'; }
+static inline bool bs_pw_is_alpha(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+// Strips only \\?\<A-Za-z>:\ (to <A-Za-z>:\) and \\?\UNC\ (to \\), rejects all other
+// \\?\, \\.\, and \??\ prefixes, normalizes '/' to '\', and validates the AF_UNIX sun_path.
+static inline bool bs_pw_sock_path_norm(const char *p, char *out, size_t cap) {
+    if (!p || !out || !cap) return false;
+    size_t len = strlen(p);
+    if (!len) return false;
+    if (len >= 3 && bs_pw_is_sep(p[0]) && p[1] == '?' && p[2] == '?' &&
+        (len == 3 || bs_pw_is_sep(p[3])))
+        return false;
+    const char *src = p;
+    size_t src_len = len, prefix = 0;
+    if (len >= 3 && bs_pw_is_sep(p[0]) && bs_pw_is_sep(p[1]) &&
+        (p[2] == '.' || p[2] == '?') && (len == 3 || bs_pw_is_sep(p[3]))) {
+        if (p[2] == '.') return false;
+        if (len >= 7 && bs_pw_is_alpha(p[4]) && p[5] == ':' && bs_pw_is_sep(p[6])) {
+            src = p + 4;
+            src_len = len - 4;
+        } else if (len >= 8 && (p[4] == 'U' || p[4] == 'u') && (p[5] == 'N' || p[5] == 'n') &&
+                   (p[6] == 'C' || p[6] == 'c') && bs_pw_is_sep(p[7])) {
+            src = p + 8;
+            src_len = len - 8;
+            prefix = 2;
+        } else {
+            return false;
+        }
+    }
+    if (src_len > cap - 1 || prefix > cap - 1 - src_len) return false;
+    size_t slen = prefix + src_len;
+    if (!slen || slen >= cap) return false;
+    if (prefix == 2) { out[0] = '\\'; out[1] = '\\'; }
+    for (size_t i = 0; i < src_len; i++)
+        out[prefix + i] = src[i] == '/' ? '\\' : src[i];
+    out[slen] = '\0';
+    if (slen >= 3 && out[0] == '\\' && out[1] == '\\' && (out[2] == '.' || out[2] == '?') &&
+        (slen == 3 || out[3] == '\\'))
+        return false;
+    if (slen >= 3 && out[0] == '\\' && out[1] == '?' && out[2] == '?' &&
+        (slen == 3 || out[3] == '\\'))
+        return false;
+    bool drive = slen >= 3 && bs_pw_is_alpha(out[0]) && out[1] == ':' && out[2] == '\\';
+    bool unc = slen >= 2 && out[0] == '\\' && out[1] == '\\';
+    if (!drive && out[0] != '\\') return false;
+    if (unc && (slen < 3 || out[2] == '\\')) return false;
+    size_t colon = drive ? 1u : SIZE_MAX;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)out[i];
+        if (c < 0x20 || c == 0x7f || (c == ':' && i != colon)) return false;
+    }
+    size_t comps = 0;
+    for (size_t i = drive ? 3u : (unc ? 2u : 1u); i < slen; ) {
+        while (i < slen && out[i] == '\\') i++;
+        size_t st = i;
+        while (i < slen && out[i] != '\\') i++;
+        size_t clen = i - st;
+        if (!clen) break;
+        if (clen == 2 && out[st] == '.' && out[st + 1] == '.') return false;
+        if (unc && comps < 2 && clen == 1 && out[st] == '.') return false;
+        comps++;
+    }
+    if (comps < (unc ? 3u : 1u)) return false;
+    return bs_pw_utf8_ok((const uint8_t *)out, slen);
+}
+
+// 1 when ready (or exceptfds fired on failed connect), 0 on timeout, -1 on Winsock error.
+// Winsock fd_set stores an array of SOCKET values, so a 1-socket select has no fd-number cap
+// and reliably wakes on failed non-blocking AF_UNIX connects across Windows 10/11 builds.
+static inline int bs_pw_wait(SOCKET s, bool for_write, bool for_connect, uint64_t deadline,
+                             bool *ex_only, int *wsa_err) {
+    if (ex_only) *ex_only = false;
+    for (;;) {
+        uint64_t now = (uint64_t)GetTickCount64();
+        if (now >= deadline) return 0;
+        uint64_t left = deadline - now;
+        if (left > 0x7FFFFFFFu) left = 0x7FFFFFFFu;
+        struct timeval tv;
+        tv.tv_sec = (long)(left / 1000u);
+        tv.tv_usec = (long)((left % 1000u) * 1000u);
+        fd_set io, ex;
+        FD_ZERO(&io);
+        FD_SET(s, &io);
+        if (for_connect) {
+            FD_ZERO(&ex);
+            FD_SET(s, &ex);
+        }
+        int rc = select(0, for_write ? NULL : &io, for_write ? &io : NULL,
+                        for_connect ? &ex : NULL, &tv);
+        if (rc > 0) {
+            if (ex_only && for_connect)
+                *ex_only = FD_ISSET(s, &ex) && !FD_ISSET(s, &io);
+            return 1;
+        }
+        if (rc == 0) {
+            if ((uint64_t)GetTickCount64() >= deadline) return 0;
+            continue;
+        }
+        int code = WSAGetLastError();
+        if (code == WSAEINTR) continue;
+        if (wsa_err) *wsa_err = code;
+        return -1;
+    }
+}
+
+static inline bool bs_pw_send_all(SOCKET s, const uint8_t *buf, size_t len, uint64_t deadline,
+                                  char *err, size_t cap) {
+    size_t sent = 0;
+    while (sent < len) {
+        int code = 0;
+        int ready = bs_pw_wait(s, true, false, deadline, NULL, &code);
+        if (ready <= 0)
+            return bs_pw_fail(err, cap, ready == 0 ? "BKU1 write timed out"
+                                                   : "BKU1 write wait failed: Winsock error %d", code);
+        size_t rem = len - sent;
+        int chunk = rem > (1u << 20) ? (1 << 20) : (int)rem;
+        int n = send(s, (const char *)(buf + sent), chunk, 0);
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n == 0) return bs_pw_fail(err, cap, "BKU1 write failed: peer closed");
+        code = WSAGetLastError();
+        if (code == WSAEINTR || code == WSAEWOULDBLOCK) continue;
+        return bs_pw_fail(err, cap, "BKU1 write failed: Winsock error %d", code);
+    }
+    return true;
+}
+
+static inline bool bs_pw_recv_exact(SOCKET s, uint8_t *buf, size_t len, uint64_t deadline,
+                                    char *err, size_t cap) {
+    size_t got = 0;
+    while (got < len) {
+        int code = 0;
+        int ready = bs_pw_wait(s, false, false, deadline, NULL, &code);
+        if (ready <= 0)
+            return bs_pw_fail(err, cap, ready == 0 ? "BKU1 read timed out"
+                                                   : "BKU1 read wait failed: Winsock error %d", code);
+        size_t rem = len - got;
+        int chunk = rem > (1u << 20) ? (1 << 20) : (int)rem;
+        int n = recv(s, (char *)(buf + got), chunk, 0);
+        if (n > 0) { got += (size_t)n; continue; }
+        if (n == 0)
+            return bs_pw_fail(err, cap, got == 0 ? "BKU1 peer closed without answering"
+                                                 : "BKU1 peer closed mid-frame");
+        code = WSAGetLastError();
+        if (code == WSAEINTR || code == WSAEWOULDBLOCK) continue;
+        return bs_pw_fail(err, cap, "BKU1 read failed: Winsock error %d", code);
+    }
+    return true;
+}
+
+// Send one encoded BKU1 request on a fresh AF_UNIX stream, skip 0x81 heartbeats, and return
+// the terminal reply body (caller frees *body_out) when its opcode equals expect_op.
+static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, uint32_t id,
+                                   uint8_t expect_op, uint64_t timeout_ms, uint8_t **body_out,
+                                   size_t *len_out, char *err, size_t cap) {
+    *body_out = NULL;
+    *len_out = 0;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    if (!req || (req->len && !req->data) ||
+        !bs_pw_sock_path_norm(socket_path, addr.sun_path, sizeof addr.sun_path))
+        return bs_pw_fail(err, cap, "invalid BKU1 socket path");
+    if (!bs_pw_wsa_ready())
+        return bs_pw_fail(err, cap, "cannot initialize Winsock for BKU1 socket");
+    addr.sun_family = AF_UNIX;
+    SOCKET s = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == INVALID_SOCKET)
+        return bs_pw_fail(err, cap, "cannot create BKU1 socket: Winsock error %d", WSAGetLastError());
+    uint64_t deadline = bs_pw_deadline(timeout_ms);
+    u_long nb = 1;
+    if (ioctlsocket(s, (long)FIONBIO, &nb) != 0) {
+        int code = WSAGetLastError();
+        closesocket(s);
+        return bs_pw_fail(err, cap, "cannot configure BKU1 socket: Winsock error %d", code);
+    }
+    if (connect(s, (const struct sockaddr *)&addr, (int)sizeof addr) == SOCKET_ERROR) {
+        int code = WSAGetLastError();
+        if (code != WSAEWOULDBLOCK && code != WSAEINPROGRESS) {
+            closesocket(s);
+            return bs_pw_fail(err, cap, "cannot connect to BKU1 socket %s: Winsock error %d",
+                              socket_path, code);
+        }
+        int wait_err = 0;
+        bool ex_only = false;
+        int ready = bs_pw_wait(s, true, true, deadline, &ex_only, &wait_err);
+        int so_err = 0;
+        int so_len = (int)sizeof so_err;
+        bool opt_ok = ready > 0 &&
+                      getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len) == 0;
+        if (ready <= 0 || !opt_ok || so_err != 0 || ex_only) {
+            int why = so_err ? so_err
+                             : (ex_only ? WSAECONNREFUSED
+                                        : (wait_err ? wait_err : WSAGetLastError()));
+            if (!why) why = WSAECONNREFUSED;
+            closesocket(s);
+            return bs_pw_fail(err, cap, ready == 0 ? "BKU1 connect timed out"
+                                                   : "cannot connect to BKU1 socket: Winsock error %d",
+                              why);
+        }
+    }
+    if (!bs_pw_send_all(s, req->data, req->len, deadline, err, cap)) {
+        closesocket(s);
+        return false;
+    }
+    for (;;) {
+        uint8_t raw[BS_PW_ENVELOPE_BYTES];
+        BsPwEnvelope env = {0};
+        if (!bs_pw_recv_exact(s, raw, sizeof raw, deadline, err, cap) ||
+            !bs_pw_decode_envelope(raw, &env, err, cap)) {
+            closesocket(s);
+            return false;
+        }
+        if (env.flags != 0 || env.id != id) {
+            closesocket(s);
+            return bs_pw_fail(err, cap, "BKU1 reply has unexpected flags %u or id %u (expected %u)",
+                              env.flags, env.id, id);
+        }
+        if (env.op == BS_PW_REP_HEARTBEAT) {
+            if (env.body_bytes != 0) {
+                closesocket(s);
+                return bs_pw_fail(err, cap, "BKU1 heartbeat must have an empty body");
+            }
+            continue;
+        }
+        uint8_t *body = env.body_bytes ? malloc(env.body_bytes) : NULL;
+        if (env.body_bytes && !body) {
+            closesocket(s);
+            return bs_pw_fail(err, cap, "out of memory reading BKU1 reply");
+        }
+        if (env.body_bytes && !bs_pw_recv_exact(s, body, env.body_bytes, deadline, err, cap)) {
+            free(body);
+            closesocket(s);
+            return false;
+        }
+        closesocket(s);
+        if (env.op == BS_PW_REP_ERROR) {
+            BsPwErrorRep rep = {0};
+            if (bs_pw_decode_error(body, env.body_bytes, &rep, err, cap)) {
+                bs_pw_fail(err, cap, "%s: %s", rep.code, rep.message);
+                bs_pw_error_free(&rep);
+            }
+            free(body);
+            return false;
+        }
+        if (env.op != expect_op) {
+            free(body);
+            return bs_pw_fail(err, cap, "unexpected BKU1 reply opcode 0x%02x (expected 0x%02x)",
+                              env.op, expect_op);
         }
         *body_out = body;
         *len_out = env.body_bytes;

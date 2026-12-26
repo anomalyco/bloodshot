@@ -40,17 +40,6 @@ uint64_t bloodshot_canvas_filtered(
 }
 uint64_t bloodshot_cinema_last_gpu_ns(void) { return 0; } // CPU reference pass, no GPU timestamp
 
-#if defined(_WIN32)
-uint64_t bloodshot_exr_plate_open_seq(uint32_t, int64_t, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t) { return 0; }
-uint64_t bloodshot_exr_plate_open_stream(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
-  const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, int64_t, uint64_t, const uint32_t *,
-  uint64_t) { return 0; }
-void bloodshot_exr_plate_close(uint64_t) {}
-uint64_t bloodshot_exr_plate_prefetch(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t) { return 0; }
-uint64_t bloodshot_exr_plate_bind(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return 0; }
-uint64_t bloodshot_canvas_exr_plate(uint64_t, uint64_t, float) { return 0; }
-#endif
-
 // The projected PNG card bank currently uses Metal texture arrays.
 uint64_t bloodshot_canvas_card_source(uint32_t, const uint8_t *, uint64_t) { return 0; }
 uint64_t bloodshot_canvas_cards(const float *, uint64_t) { return 0; }
