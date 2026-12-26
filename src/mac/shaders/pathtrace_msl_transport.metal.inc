@@ -576,7 +576,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 float u1=uniform01(rk), u2=uniform01(hash32(rk+0x85ebca6bu));
                 float rad=sqrt(u1), phi=2.f*pi*u2;
                 float3 ad=aoT*(rad*cos(phi))+aoB*(rad*sin(phi))+surf.geometric*sqrt(max(0.f,1.f-u1));
-                if (occluded(scene,aoOrg,ad,aoRad,time)) aoHits+=1.f;
+                float3 aoVis=visibility(scene,objects,bank,aoOrg,ad,aoRad,time,0.f,0u,has_glass);
+                if (any(aoVis<1.f)) aoHits+=1.f-saturate(dot(aoVis,float3(0.2126f,0.7152f,0.0722f)));
             }
             float occ=(aoHits/float(aoRays))*aoStr;
             if (occ>0.f) {

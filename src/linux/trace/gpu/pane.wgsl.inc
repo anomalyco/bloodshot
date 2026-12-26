@@ -58,6 +58,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
             if(m.media.w>0.) {
                 var R=vec3f(f0);
                 if(m.film.x>0.) {R=reflectance(h.id,1.);}
+                R*=saturate(m.surface.z);
                 let T=exp(-m.medium.xyz*m.media.w);
                 let omR=vec3f(1.)-R;
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
@@ -83,6 +84,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
                 if(m.lamp.w<=0.) {return vec3f(0);}
                 var R=vec3f(f0);
                 if(m.film.x>0.) {R=reflectance(h.id,1.);}
+                R*=saturate(m.surface.z);
                 let T=exp(-m.medium.xyz*m.media.w);
                 let omR=vec3f(1.)-R;
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;

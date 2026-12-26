@@ -64,7 +64,7 @@ kernel void photons(Tree tree [[buffer(0)]],device const Vertex *vertices [[buff
             if (o.finish.w==0 && o.media.w>0) {
                 float ci=saturate(dot(n,-d));
                 DielectricBoundary boundary=dielectric_boundary(ci,1.f/o.medium.w);
-                float R=boundary.reflectance, ct=max(boundary.cos_t,.1f);
+                float R=boundary.reflectance*saturate(o.surface.z), ct=max(boundary.cos_t,.1f);
                 float3 T=exp(-o.medium.rgb*(o.media.w/ct));
                 float3 denom=max(float3(1.f)-(R*R)*(T*T),float3(1e-6f));
                 flux*=sq(1.f-R)*T/denom;
