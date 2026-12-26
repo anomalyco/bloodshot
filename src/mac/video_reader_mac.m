@@ -26,6 +26,7 @@
     }
     CVPixelBufferRelease(rotated);
     CVPixelBufferPoolRelease(pool);
+    CVPixelBufferPoolRelease(gbr_pool);
     if (rotation) {
         VTPixelRotationSessionInvalidate(rotation);
         CFRelease(rotation);
@@ -127,11 +128,65 @@ static BsVideoBackstep *video_back_step(BsVideoReader *r, uint64_t handle, uint3
     return b->slots ? b : NULL;
 }
 
+// Pack a full-range 8-bit bi-planar 4:4:4 H.264 GBR buffer (plane 0: Y=G, plane 1: Cb=B, Cr=R)
+// into a pooled IOSurface-backed 32BGRA buffer with zero color-matrix conversion.
+static CVPixelBufferRef video_gbr_to_bgra(BsVideoReader *r, CVPixelBufferRef src) {
+    size_t w = r->width, h = r->height;
+    if (CVPixelBufferGetPixelFormatType(src) != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange ||
+        CVPixelBufferGetPlaneCount(src) != 2 ||
+        CVPixelBufferGetWidth(src) != w || CVPixelBufferGetHeight(src) != h ||
+        CVPixelBufferGetWidthOfPlane(src, 0) != w || CVPixelBufferGetHeightOfPlane(src, 0) != h ||
+        CVPixelBufferGetWidthOfPlane(src, 1) != w || CVPixelBufferGetHeightOfPlane(src, 1) != h)
+        return NULL;
+    CVPixelBufferRef dst = NULL;
+    os_unfair_lock_lock(&r->gbr_lock);
+    CVReturn created = CVPixelBufferPoolCreatePixelBuffer(NULL, r->gbr_pool, &dst);
+    os_unfair_lock_unlock(&r->gbr_lock);
+    if (created != kCVReturnSuccess || !dst) return NULL;
+    if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CVPixelBufferRelease(dst);
+        return NULL;
+    }
+    if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(dst);
+        return NULL;
+    }
+    const uint8_t *g_base = CVPixelBufferGetBaseAddressOfPlane(src, 0);
+    const uint8_t *br_base = CVPixelBufferGetBaseAddressOfPlane(src, 1);
+    uint8_t *d_base = CVPixelBufferGetBaseAddress(dst);
+    size_t g_stride = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
+    size_t br_stride = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
+    size_t d_stride = CVPixelBufferGetBytesPerRow(dst);
+    bool ok = g_base && br_base && d_base && g_stride >= w && br_stride >= w * 2 && d_stride >= w * 4;
+    if (ok) {
+        for (size_t y = 0; y < h; ++y) {
+            const uint8_t *g = g_base + y * g_stride;
+            const uint8_t *br = br_base + y * br_stride;
+            uint8_t *d = d_base + y * d_stride;
+            for (size_t x = 0; x < w; ++x) {
+                d[x * 4 + 0] = br[x * 2 + 0];
+                d[x * 4 + 1] = g[x];
+                d[x * 4 + 2] = br[x * 2 + 1];
+                d[x * 4 + 3] = 255;
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    if (!ok) {
+        CVPixelBufferRelease(dst);
+        return NULL;
+    }
+    return dst;
+}
+
 // VT can complete in any order. Each submitted picture owns one slot until the batch drains;
 // reference-only preroll has no slot. No callbacks outlive a frame request.
 static void video_output(void *context, void *picture, OSStatus status, VTDecodeInfoFlags flags,
                          CVImageBufferRef pixels, CMTime pts, CMTime duration) {
     (void)duration;
+    BsVideoReader *r = (__bridge BsVideoReader *)context;
     BsVideoImage *image = picture;
     // After a jump to an HEVC CRA, VT can discard leading pictures from the previous
     // GOP. Only ignore that notification for preroll we explicitly did not request.
@@ -139,9 +194,21 @@ static void video_output(void *context, void *picture, OSStatus status, VTDecode
         status == kVTVideoDecoderReferenceMissingErr) return;
     if (status || (image && (!pixels || (flags & kVTDecodeInfo_FrameDropped) ||
                              !CMTIME_IS_NUMERIC(pts) || pts.value != image->pts))) {
-        atomic_store((atomic_int *)context, status ? status : kVTVideoDecoderBadDataErr);
-    } else if (image && (!image->allowance || video_surface_bytes(pixels) <= image->allowance)) {
-        image->pixels = CVPixelBufferRetain(pixels);
+        atomic_store(&r->decode_error, status ? status : kVTVideoDecoderBadDataErr);
+    } else if (image) {
+        CVPixelBufferRef converted = NULL;
+        if (r->gbr_444) {
+            converted = video_gbr_to_bgra(r, pixels);
+            if (!converted) {
+                atomic_store(&r->decode_error, kVTVideoDecoderBadDataErr);
+                return;
+            }
+            pixels = converted;
+        }
+        if (!image->allowance || video_surface_bytes(pixels) <= image->allowance) {
+            image->pixels = CVPixelBufferRetain(pixels);
+        }
+        CVPixelBufferRelease(converted);
     }
 }
 

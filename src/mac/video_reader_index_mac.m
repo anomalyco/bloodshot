@@ -142,6 +142,198 @@ static bool video_index(BsVideoReader *r, AVAssetTrack *track, AVSampleCursor *f
     return true;
 }
 
+// Bounded RBSP bit reader that strips H.264 emulation-prevention bytes (00 00 03 00..03)
+// in place without allocating.
+typedef struct {
+    const uint8_t *data;
+    size_t size, pos;
+    uint8_t byte, left, zeros;
+    bool eof;
+} RbspBits;
+
+static uint32_t rbsp_bit(RbspBits *b) {
+    if (!b->left) {
+        if (b->pos < b->size && b->zeros >= 2 && b->data[b->pos] == 3 &&
+            b->pos + 1 < b->size && b->data[b->pos + 1] <= 3) {
+            b->pos++;
+            b->zeros = 0;
+        }
+        if (b->pos >= b->size) {
+            b->eof = true;
+            return 0;
+        }
+        b->byte = b->data[b->pos++];
+        b->zeros = b->byte == 0 ? (uint8_t)(b->zeros < 2 ? b->zeros + 1 : 2) : 0;
+        b->left = 8;
+    }
+    return (b->byte >> --b->left) & 1u;
+}
+
+static uint32_t rbsp_u(RbspBits *b, uint32_t n) {
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < n; ++i) v = (v << 1) | rbsp_bit(b);
+    return v;
+}
+
+static uint32_t rbsp_ue(RbspBits *b) {
+    uint32_t zeros = 0;
+    while (!b->eof && !rbsp_bit(b)) {
+        if (++zeros >= 31) {
+            b->eof = true;
+            return 0;
+        }
+    }
+    if (b->eof) return 0;
+    return zeros ? ((1u << zeros) - 1u + rbsp_u(b, zeros)) : 0;
+}
+
+static int32_t rbsp_se(RbspBits *b) {
+    uint32_t code = rbsp_ue(b);
+    return (code & 1u) ? (int32_t)((code + 1u) >> 1) : -(int32_t)(code >> 1);
+}
+
+static bool h264_profile_has_chroma(uint32_t p) {
+    return p == 100 || p == 110 || p == 122 || p == 244 || p == 44 || p == 83 ||
+           p == 86 || p == 118 || p == 128 || p == 138 || p == 139 || p == 134 || p == 135;
+}
+
+// Parse an H.264 SPS (ITU-T H.264 7.3.2.1.1 / Annex E.1.1) for 8-bit joint-plane 4:4:4
+// and return its VUI matrix_coefficients and video_full_range_flag (-1 when omitted).
+static bool h264_sps_444_8bit(const uint8_t *nal, size_t size, int *matrix, int *full_range) {
+    if (size < 4) return false;
+    RbspBits b = { .data = nal + 1, .size = size - 1 };
+    uint32_t profile = rbsp_u(&b, 8);
+    (void)rbsp_u(&b, 16); // constraint flags + level_idc
+    (void)rbsp_ue(&b);    // seq_parameter_set_id
+    if (!h264_profile_has_chroma(profile)) return false;
+    if (rbsp_ue(&b) != 3) return false; // chroma_format_idc == 3 (4:4:4)
+    if (rbsp_bit(&b) != 0) return false; // separate_colour_plane_flag
+    if (rbsp_ue(&b) != 0 || rbsp_ue(&b) != 0) return false; // 8-bit luma and chroma
+    (void)rbsp_bit(&b); // qpprime_y_zero_transform_bypass_flag
+    if (rbsp_bit(&b)) { // seq_scaling_matrix_present_flag (12 lists for 4:4:4)
+        for (uint32_t i = 0; i < 12; ++i) {
+            if (!rbsp_bit(&b)) continue;
+            uint32_t count = i < 6 ? 16u : 64u;
+            int32_t last = 8, next = 8;
+            for (uint32_t j = 0; j < count; ++j) {
+                if (next != 0) {
+                    int32_t delta = rbsp_se(&b);
+                    if (delta < -128 || delta > 127) return false;
+                    next = (last + delta + 256) & 255;
+                }
+                last = next ? next : last;
+            }
+        }
+    }
+    (void)rbsp_ue(&b); // log2_max_frame_num_minus4
+    uint32_t poc_type = rbsp_ue(&b);
+    if (poc_type == 0) {
+        (void)rbsp_ue(&b); // log2_max_pic_order_cnt_lsb_minus4
+    } else if (poc_type == 1) {
+        (void)rbsp_bit(&b); // delta_pic_order_always_zero_flag
+        (void)rbsp_se(&b);  // offset_for_non_ref_pic
+        (void)rbsp_se(&b);  // offset_for_top_to_bottom_field
+        uint32_t cycle = rbsp_ue(&b);
+        if (cycle > 255) return false;
+        for (uint32_t i = 0; i < cycle; ++i) (void)rbsp_se(&b);
+    } else if (poc_type > 2) {
+        return false;
+    }
+    (void)rbsp_ue(&b);  // max_num_ref_frames
+    (void)rbsp_bit(&b); // gaps_in_frame_num_value_allowed_flag
+    (void)rbsp_ue(&b);  // pic_width_in_mbs_minus1
+    (void)rbsp_ue(&b);  // pic_height_in_map_units_minus1
+    if (!rbsp_bit(&b)) (void)rbsp_bit(&b); // frame_mbs_only_flag / mb_adaptive_frame_field_flag
+    (void)rbsp_bit(&b); // direct_8x8_inference_flag
+    if (rbsp_bit(&b)) { // frame_cropping_flag
+        for (uint32_t i = 0; i < 4; ++i) (void)rbsp_ue(&b);
+    }
+    *matrix = -1;
+    *full_range = -1;
+    if (rbsp_bit(&b)) { // vui_parameters_present_flag
+        if (rbsp_bit(&b) && rbsp_u(&b, 8) == 255) (void)rbsp_u(&b, 32); // Extended_SAR
+        if (rbsp_bit(&b)) (void)rbsp_bit(&b); // overscan_appropriate_flag
+        if (rbsp_bit(&b)) { // video_signal_type_present_flag
+            (void)rbsp_u(&b, 3); // video_format
+            *full_range = (int)rbsp_bit(&b);
+            if (rbsp_bit(&b)) { // colour_description_present_flag
+                (void)rbsp_u(&b, 16); // colour_primaries + transfer_characteristics
+                *matrix = (int)rbsp_u(&b, 8);
+            }
+        }
+    }
+    return !b.eof;
+}
+
+// Read an explicit nclc/nclx `colr` box from the 86-byte VisualSampleEntry /
+// QuickTime ImageDescription, leaving outputs at -1 when absent or unspecified (2).
+static void sample_entry_colr(CMVideoFormatDescriptionRef format, int *matrix, int *full_range) {
+    *matrix = -1;
+    *full_range = -1;
+    CFPropertyListRef raw = CMFormatDescriptionGetExtension(
+        format, kCMFormatDescriptionExtension_VerbatimSampleDescription);
+    if (!raw) raw = CMFormatDescriptionGetExtension(
+        format, kCMFormatDescriptionExtension_VerbatimISOSampleEntry);
+    if (!raw || CFGetTypeID(raw) != CFDataGetTypeID()) return;
+    CFDataRef data = (CFDataRef)raw;
+    size_t len = (size_t)CFDataGetLength(data);
+    const uint8_t *p = CFDataGetBytePtr(data);
+    if (!p || len < 86) return;
+    for (size_t off = 86; off + 8 <= len;) {
+        uint32_t box = ((uint32_t)p[off] << 24) | ((uint32_t)p[off + 1] << 16) |
+                       ((uint32_t)p[off + 2] << 8) | p[off + 3];
+        size_t size = box ? box : (len - off);
+        if (size < 8 || size > len - off) break;
+        if (memcmp(p + off + 4, "colr", 4) == 0 && size >= 18) {
+            const uint8_t *c = p + off + 8;
+            bool nclc = memcmp(c, "nclc", 4) == 0;
+            bool nclx = memcmp(c, "nclx", 4) == 0 && size >= 19;
+            if (nclc || nclx) {
+                uint16_t m = (uint16_t)(((uint16_t)c[8] << 8) | c[9]);
+                if (m != 2) *matrix = (int)m;
+                if (nclx) *full_range = (c[10] & 0x80u) ? 1 : 0;
+                return;
+            }
+        }
+        off += size;
+    }
+}
+
+// CoreMedia has no identity YCbCrMatrix value, so VideoToolbox guesses BT.601/BT.709 for
+// H.264 gbrp (matrix_coefficients == 0, e.g. libx264rgb) and corrupts 32BGRA output.
+// Detect 8-bit full-range 4:4:4 identity-matrix H.264 so we can decode raw `444f` planes
+// (Y=G, Cb=B, Cr=R) and pack BGRA without any YCbCr matrix conversion.
+static bool video_is_h264_gbr8(CMVideoFormatDescriptionRef format) {
+    if (CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_H264) return false;
+    if (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_YCbCrMatrix))
+        return false;
+    int colr_matrix = -1, colr_full = -1;
+    sample_entry_colr(format, &colr_matrix, &colr_full);
+    if (colr_matrix > 0) return false;
+    CFPropertyListRef ext_full = CMFormatDescriptionGetExtension(
+        format, kCMFormatDescriptionExtension_FullRangeVideo);
+    bool cm_full = ext_full && CFEqual(ext_full, kCFBooleanTrue);
+
+    size_t count = 0;
+    const uint8_t *nal = NULL;
+    size_t nal_size = 0;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, &nal, &nal_size, &count, NULL))
+        return false;
+    bool saw_sps = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (i && CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &nal, &nal_size, NULL, NULL))
+            return false;
+        if (!nal || !nal_size || (nal[0] & 0x1fu) != 7u) continue;
+        int sps_matrix = -1, sps_full = -1;
+        if (!h264_sps_444_8bit(nal, nal_size, &sps_matrix, &sps_full)) return false;
+        int matrix = colr_matrix >= 0 ? colr_matrix : sps_matrix;
+        bool full = colr_full >= 0 ? colr_full != 0 : (sps_full >= 0 ? sps_full != 0 : cm_full);
+        if (matrix != 0 || !full) return false;
+        saw_sps = true;
+    }
+    return saw_sps;
+}
+
 bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t *meta,
                    bool probe, VTDecompressionOutputCallback output_cb) {
     if (!path || !len || len > UINT32_MAX || memchr(path, 0, len))
@@ -197,14 +389,28 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
     r->request = [[AVSampleBufferRequest alloc] initWithStartCursor:first];
     if (!r->generator || !r->request) return bs_video_fail("could not create video sample reader");
 
+    r->gbr_444 = video_is_h264_gbr8(format);
+    r->gbr_lock = OS_UNFAIR_LOCK_INIT;
+    if (r->gbr_444) {
+        NSDictionary *bgra_attrs = @{
+            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (NSString *)kCVPixelBufferWidthKey: @(r->width),
+            (NSString *)kCVPixelBufferHeightKey: @(r->height),
+            (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+        };
+        CVReturn pool_status = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)bgra_attrs, &r->gbr_pool);
+        if (pool_status) return bs_video_status("could not create RGB video buffer pool", pool_status);
+    }
+    OSType decode_format = r->gbr_444 ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA;
     NSDictionary *spec = @{ (NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES };
     NSDictionary *output = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(decode_format),
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
     };
     atomic_init(&r->decode_error, noErr);
-    VTDecompressionOutputCallbackRecord callback = { output_cb, &r->decode_error };
+    VTDecompressionOutputCallbackRecord callback = { output_cb, (__bridge void *)r };
     OSStatus status = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec,
         (__bridge CFDictionaryRef)output, &callback, &r->decoder);
     if (status) return bs_video_status("could not create video decoder", status);
