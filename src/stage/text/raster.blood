@@ -1,0 +1,348 @@
+/// Pure-Blood 4x4 supersampled text-to-texture rasterizer into linear `Color2D`.
+///
+/// Reuses `SfText.animator_layout_bounded` and `TextHost`'s cross-platform shaped
+/// glyph-outline triangles (CoreText on macOS, FreeType/HarfBuzz on Linux,
+/// DirectWrite on Windows) with zero new FFI. Supports built-in `ui.FACE_*`
+/// weights/mono slots and custom fonts registered via `register_font_file` or
+/// `register_font_face`, kerning, tracking, Unicode/RTL, multi-line alignment,
+/// and straight-alpha Porter-Duff `over` compositing.
+///
+/// Subpixel coverage is accumulated into a 16-bit-per-pixel mask over 128-row
+/// bands, so shared triangle edges never crack and overlapping glyphs/marks
+/// never double-blend.
+namespace bloodshot
+
+priv const TEXT_RASTER_BAND_ROWS: u64 = 128
+
+/// Measured pixel dimensions of a shaped multi-line text block.
+@derive(Copy, Eq)
+pub struct TextMeasure {
+    pub width_px: f32 = 0.0
+    pub height_px: f32 = 0.0
+    pub ascent_px: f32 = 0.0
+    pub line_height_px: f32 = 0.0
+    pub lines: u64 = 0
+}
+
+/// Styling and placement for `rasterize_text`, `Color2D.draw_text`, and `measure_raster_text`.
+///
+/// `face` selects a built-in `ui.FACE_*` slot (`FACE_LIGHT`, `FACE_REGULAR`,
+/// `FACE_MEDIUM`, `FACE_SEMIBOLD`, `FACE_BOLD`, `FACE_MONO`, `FACE_TABULAR_MONO`)
+/// or a user font slot (`16..=255`) registered with `register_font_file` / `register_font_face`.
+@derive(Copy)
+pub struct TextRasterOptions {
+    /// Font size in pixels (`> 0`, up to `4095.9375`).
+    pub size_px: f32 = 32.0
+    /// Font face slot (`ui.FACE_*` or registered user slot `>= 16`).
+    pub face: u8 = ui.FACE_REGULAR
+    /// Horizontal alignment of each line relative to `x_px`.
+    pub align: ui.TextAlign = .Left
+    /// Extra letter-spacing in em added between neighbouring grapheme clusters.
+    pub tracking_em: f32 = 0.0
+    /// Line-height multiplier in em (`> 0`).
+    pub line_height_em: f32 = 1.2
+    /// Horizontal anchor in pixels (left, center, or right edge per `align`).
+    pub x_px: f32 = 0.0
+    /// Top of the first line box in pixels (first baseline sits at `y_px + ascent_px`).
+    pub y_px: f32 = 0.0
+    /// Linear straight-alpha ink color.
+    pub color: Rgba2D = Rgba2D { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    /// Linear straight-alpha background fill for `rasterize_text` (ignored by `Color2D.draw_text`).
+    pub bg: Rgba2D = Rgba2D { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+priv struct ShapedTextBlock {
+    priv layout: TextAnimatorLayout
+    priv line_min: Vec<f32>
+    priv line_width: Vec<f32>
+    priv max_width: f32
+    priv ascent_px: f32
+    priv line_height_px: f32
+}
+
+priv fn ShapedTextBlock.build(text: str, options: TextRasterOptions) -> ShapedTextBlock
+    needs { TextHost } fails { TextAnimatorError } {
+    if !(options.size_px > 0.0 && options.size_px <= 4095.9375
+        && options.line_height_em > 0.0 && options.line_height_em <= 1024.0
+        && options.tracking_em.abs() <= 1024.0) {
+        fail TextAnimatorError.InvalidMetrics
+    }
+    if !(std.f32.is_finite(options.x_px) && std.f32.is_finite(options.y_px)
+        && options.x_px.abs() <= 1.0e7 && options.y_px.abs() <= 1.0e7) {
+        fail TextAnimatorError.InvalidProperty
+    }
+    if options.face >= ui.FACE_USER && !face_registered(options.face) {
+        fail TextAnimatorError.InvalidMetrics
+    }
+    let fm = exact_font_metrics(options.size_px, options.face)
+    let fallback_ascent = SfText {}.ascent
+    let ascent_em = if fm.ascent > 0.0 && std.f32.is_finite(fm.ascent) {
+        std.f32.min(1024.0, fm.ascent / options.size_px)
+    } else {
+        fallback_ascent
+    }
+    let metrics = SfText { line: options.line_height_em, ascent: ascent_em }
+    let style = TypeStyle {
+        size_pt: options.size_px,
+        face: options.face,
+        tracking_em: options.tracking_em,
+    }
+    let layout = metrics.animator_layout_bounded(text, style, TEXT_MESH_MAX_TRIS)?
+    let nl = layout.lines
+    let line_min = Vec.filled<f32>(nl, 0.0)
+    let line_max = Vec.filled<f32>(nl, 0.0)
+    let line_has = Vec.filled<bool>(nl, false)
+    for c in layout.clusters {
+        let li = c.line
+        if li >= nl { continue }
+        let x0 = c.x
+        let x1 = c.x + c.advance
+        if !line_has[li] {
+            line_min[li] = x0
+            line_max[li] = x1
+            line_has[li] = true
+        } else {
+            if x0 < line_min[li] { line_min[li] = x0 }
+            if x1 > line_max[li] { line_max[li] = x1 }
+        }
+    }
+    let line_width = Vec.filled<f32>(nl, 0.0)
+    let max_width: f32 = 0.0
+    for li in 0..nl {
+        let w = if line_has[li] { std.f32.max(0.0, line_max[li] - line_min[li]) } else { 0.0 }
+        line_width[li] = w
+        if w > max_width { max_width = w }
+    }
+    ShapedTextBlock {
+        layout: move layout,
+        line_min: move line_min,
+        line_width: move line_width,
+        max_width,
+        ascent_px: ascent_em * options.size_px,
+        line_height_px: options.line_height_em * options.size_px,
+    }
+}
+
+@inline
+priv fn ShapedTextBlock.line_shift_x(b: ShapedTextBlock, li: u64, x_px: f32, align: ui.TextAlign) -> f32 {
+    if li >= b.line_width.len() { return x_px }
+    let lo = b.line_min[li]
+    let w = b.line_width[li]
+    match align {
+        ui.TextAlign.Left => x_px - lo
+        ui.TextAlign.Center => x_px - (lo + w * 0.5)
+        ui.TextAlign.Right => x_px - (lo + w)
+    }
+}
+
+@inline
+priv fn popcount_u16(bits: u16) -> u32 {
+    let v = bits.to_u32()
+    v = v - ((v >> 1u32) & 0x5555u32)
+    v = (v & 0x3333u32) + ((v >> 2u32) & 0x3333u32)
+    v = (v + (v >> 4u32)) & 0x0f0fu32
+    (v + (v >> 8u32)) & 0x1fu32
+}
+
+@derive(Copy)
+priv struct RasterTri {
+    priv ax: f32
+    priv ay: f32
+    priv bx: f32
+    priv by: f32
+    priv cx: f32
+    priv cy: f32
+    priv min_x: f32
+    priv min_y: f32
+    priv max_x: f32
+    priv max_y: f32
+}
+
+@inline
+priv fn RasterTri.stamp_band(
+    t: RasterTri,
+    mut mask: Vec<u16>,
+    bx0: u64,
+    bx1: u64,
+    by0: u64,
+    by1: u64,
+) {
+    let fx0 = std.f32.max(bx0.to_f32(), std.f32.floor(t.min_x))
+    let fy0 = std.f32.max(by0.to_f32(), std.f32.floor(t.min_y))
+    let fx1 = std.f32.min(bx1.to_f32(), std.f32.floor(t.max_x) + 1.0)
+    let fy1 = std.f32.min(by1.to_f32(), std.f32.floor(t.max_y) + 1.0)
+    if !(fx0 < fx1 && fy0 < fy1) { return }
+    let x0 = fx0.to_u64()
+    let y0 = fy0.to_u64()
+    let x1 = fx1.to_u64()
+    let y1 = fy1.to_u64()
+    let bw = bx1 - bx0
+
+    let e0x = t.bx - t.ax
+    let e0y = t.by - t.ay
+    let e1x = t.cx - t.bx
+    let e1y = t.cy - t.by
+    let e2x = t.ax - t.cx
+    let e2y = t.ay - t.cy
+
+    for py in y0..y1 {
+        let row = (py - by0) * bw
+        let pyf = py.to_f32()
+        for px in x0..x1 {
+            let pxf = px.to_f32()
+            let bits: u32 = 0u32
+            for sy in 0u32..4u32 {
+                let qy = pyf + (sy.to_f32() + 0.5) * 0.25
+                let d0y = e0x * (qy - t.ay)
+                let d1y = e1x * (qy - t.by)
+                let d2y = e2x * (qy - t.cy)
+                let row_bit = sy * 4u32
+                for sx in 0u32..4u32 {
+                    let qx = pxf + (sx.to_f32() + 0.5) * 0.25
+                    if d0y - e0y * (qx - t.ax) >= 0.0
+                        && d1y - e1y * (qx - t.bx) >= 0.0
+                        && d2y - e2y * (qx - t.cx) >= 0.0 {
+                        bits = bits | (1u32 << (row_bit + sx))
+                    }
+                }
+            }
+            if bits != 0u32 {
+                let idx = row + (px - bx0)
+                mask[idx] = mask[idx] | bits.to_u16()
+            }
+        }
+    }
+}
+
+/// Measure a shaped single- or multi-line text block in pixels without allocating a `Color2D`.
+pub fn measure_raster_text(text: str, options: TextRasterOptions) -> TextMeasure
+    needs { TextHost } fails { TextAnimatorError } {
+    let block = ShapedTextBlock.build(text, options)?
+    let lines = block.layout.lines
+    TextMeasure {
+        width_px: block.max_width,
+        height_px: lines.to_f32() * block.line_height_px,
+        ascent_px: block.ascent_px,
+        line_height_px: block.line_height_px,
+        lines,
+    }
+}
+
+/// Stamp anti-aliased shaped text onto `dst` using 4x4 supersampling and straight-alpha `over`.
+pub fn Color2D.draw_text(mut dst: Color2D, text: str, options: TextRasterOptions)
+    needs { TextHost } fails { TextAnimatorError } {
+    let block = ShapedTextBlock.build(text, options)?
+    if block.layout.draw_error is .Some(reason) { fail reason }
+    if dst.w == 0u32 || dst.h == 0u32 || block.layout.triangles.len() == 0 { return }
+    let ink_a = tex2d_clamp01_safe(options.color.a)
+    if ink_a <= 0.0 { return }
+    let ink_r = tex2d_finite_or(options.color.r, 0.0)
+    let ink_g = tex2d_finite_or(options.color.g, 0.0)
+    let ink_b = tex2d_finite_or(options.color.b, 0.0)
+
+    let dw = dst.w.to_u64()
+    let dh = dst.h.to_u64()
+    let dwf = dw.to_f32()
+    let dhf = dh.to_f32()
+
+    let tris = Vec.with_capacity<RasterTri>(block.layout.triangles.len())
+    let g_min_x = dwf
+    let g_min_y = dhf
+    let g_max_x: f32 = 0.0
+    let g_max_y: f32 = 0.0
+
+    for raw in block.layout.triangles {
+        let ci = raw.cluster.to_u64()
+        if ci >= block.layout.clusters.len() { continue }
+        let cl = block.layout.clusters[ci]
+        let ox = block.line_shift_x(cl.line, options.x_px, options.align) + cl.x
+        let oy = options.y_px + cl.y
+        let ax = ox + raw.ax
+        let ay = oy + raw.ay
+        let bx = ox + raw.bx
+        let by = oy + raw.by
+        let cx = ox + raw.cx
+        let cy = oy + raw.cy
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if !std.f32.is_finite(area) || area.abs() < 1.0e-9 { continue }
+        if area < 0.0 {
+            let tx = bx
+            let ty = by
+            bx = cx
+            by = cy
+            cx = tx
+            cy = ty
+        }
+        let min_x = std.f32.min(ax, std.f32.min(bx, cx))
+        let min_y = std.f32.min(ay, std.f32.min(by, cy))
+        let max_x = std.f32.max(ax, std.f32.max(bx, cx))
+        let max_y = std.f32.max(ay, std.f32.max(by, cy))
+        if max_x <= 0.0 || max_y <= 0.0 || min_x >= dwf || min_y >= dhf { continue }
+        if min_x < g_min_x { g_min_x = min_x }
+        if min_y < g_min_y { g_min_y = min_y }
+        if max_x > g_max_x { g_max_x = max_x }
+        if max_y > g_max_y { g_max_y = max_y }
+        tris.push(RasterTri { ax, ay, bx, by, cx, cy, min_x, min_y, max_x, max_y })
+    }
+    if tris.len() == 0 { return }
+
+    let bx0 = std.f32.max(0.0, std.f32.floor(g_min_x)).to_u64()
+    let by0 = std.f32.max(0.0, std.f32.floor(g_min_y)).to_u64()
+    let bx1 = std.f32.min(dwf, std.f32.floor(g_max_x) + 1.0).to_u64()
+    let by1 = std.f32.min(dhf, std.f32.floor(g_max_y) + 1.0).to_u64()
+    if bx0 >= bx1 || by0 >= by1 { return }
+    let bw = bx1 - bx0
+    let band_h = std.num.min<u64>(TEXT_RASTER_BAND_ROWS, by1 - by0)
+    let mask = Vec.filled<u16>(bw * band_h, 0u16)
+
+    let sy0 = by0
+    while sy0 < by1 {
+        let sy1 = std.num.min<u64>(by1, sy0 + TEXT_RASTER_BAND_ROWS)
+        let used = bw * (sy1 - sy0)
+        if sy0 > by0 {
+            for i in 0..used { mask[i] = 0u16 }
+        }
+        let sy0f = sy0.to_f32()
+        let sy1f = sy1.to_f32()
+        for t in tris {
+            if t.max_y <= sy0f || t.min_y >= sy1f { continue }
+            t.stamp_band(mut mask, bx0, bx1, sy0, sy1)
+        }
+        for py in sy0..sy1 {
+            let mrow = (py - sy0) * bw
+            let drow = py * dw
+            for px in bx0..bx1 {
+                let bits = mask[mrow + (px - bx0)]
+                if bits == 0u16 { continue }
+                let cov = popcount_u16(bits).to_f32() * 0.0625
+                let sa = ink_a * cov
+                let di = drow + px
+                let da = tex2d_clamp01_safe(dst.a[di])
+                let rem = da * (1.0 - sa)
+                let oa = sa + rem
+                if oa > 1.0e-7 {
+                    let inv = 1.0 / oa
+                    dst.r[di] = (ink_r * sa + tex2d_finite_or(dst.r[di], 0.0) * rem) * inv
+                    dst.g[di] = (ink_g * sa + tex2d_finite_or(dst.g[di], 0.0) * rem) * inv
+                    dst.b[di] = (ink_b * sa + tex2d_finite_or(dst.b[di], 0.0) * rem) * inv
+                    dst.a[di] = oa
+                }
+            }
+        }
+        sy0 = sy1
+    }
+}
+
+/// Allocate a `width x height` linear `Color2D` filled with `options.bg` and rasterize `text` into it.
+pub fn rasterize_text(width: u32, height: u32, text: str, options: TextRasterOptions) -> Color2D
+    needs { TextHost } fails { TextAnimatorError } {
+    let bg = Rgba2D {
+        r: tex2d_finite_or(options.bg.r, 0.0),
+        g: tex2d_finite_or(options.bg.g, 0.0),
+        b: tex2d_finite_or(options.bg.b, 0.0),
+        a: tex2d_clamp01_safe(options.bg.a),
+    }
+    let img = Color2D.fill(width, height, bg)
+    img.draw_text(text, options)?
+    img
+}

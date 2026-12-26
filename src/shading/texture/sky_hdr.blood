@@ -1,0 +1,725 @@
+/// Parameterized physical sky and procedural cumulus/cirrus HDR baker.
+///
+/// Evaluates deterministic Nishita/Hillaire-style single-scattering Rayleigh,
+/// Mie, and Chappuis-band ozone absorption on a spherical atmosphere using a
+/// precomputed transmittance table, plus a lightweight multi-scattering term,
+/// ground-bounce lower hemisphere, optional limb-darkened solar disc, and
+/// optional self-shadowed cumulus/stratocumulus and wispy cirrus layers.
+///
+/// Output is a linear `f32` equirectangular `Color2D` matching `Environment3D`
+/// and `Geometry3D.daylight` (`u = 0.5` looks along `+Z`, `v = 0` is zenith,
+/// `v = 1` is nadir), ready for `Color2D.upload_env_hdr`. Because every term is
+/// evaluated from the 3D unit ray direction, `u = 0` and `u = 1` wrap with zero
+/// seam. Pure Blood, zero FFI, zero disk I/O.
+namespace bloodshot
+
+priv const SKY_EARTH_RADIUS_M: f32 = 6360000.0
+priv const SKY_ATMO_RADIUS_M: f32 = 6460000.0
+priv const SKY_ATMO_HEIGHT_M: f32 = 100000.0
+priv const SKY_RAYLEIGH_SCALE_M: f32 = 8000.0
+priv const SKY_MIE_SCALE_M: f32 = 1200.0
+priv const SKY_OZONE_CENTER_M: f32 = 25000.0
+priv const SKY_OZONE_HALF_WIDTH_M: f32 = 15000.0
+priv const SKY_LUT_W: u64 = 128
+priv const SKY_LUT_H: u64 = 64
+priv const SKY_LUT_MU_MIN: f32 = -0.25
+priv const SKY_LUT_MU_SPAN: f32 = 1.25
+priv const SKY_SOLAR_IRRADIANCE: f32 = 14.0
+priv const SKY_DEG_TO_RAD: f32 = 0.0174532925
+
+/// Optional procedural cumulus/stratocumulus and high cirrus cloud layer.
+@derive(Copy)
+pub struct CloudLayerOptions {
+    /// Cumulus/stratocumulus sky fraction in `0..=1` (`0` disables cumulus).
+    pub coverage: f32 = 0.0
+    /// Optical density multiplier for cumulus opacity and self-shadowing.
+    pub density: f32 = 1.0
+    /// Horizontal feature frequency multiplier (`1.0` = broad fair-weather cells).
+    pub scale: f32 = 1.0
+    /// Cloud-base altitude above the observer in metres.
+    pub altitude_m: f32 = 1800.0
+    /// Number of fBm detail octaves (`1..=6`).
+    pub detail_octaves: u32 = 4u32
+    /// Horizontal wind drift offset along `+X` (in cloud-noise units).
+    pub wind_x: f32 = 0.0
+    /// Horizontal wind drift offset along `+Z` (in cloud-noise units).
+    pub wind_z: f32 = 0.0
+    /// High wispy cirrus coverage in `0..=1` (`0` disables cirrus).
+    pub cirrus: f32 = 0.0
+    /// Deterministic noise seed.
+    pub seed: u32 = 1u32
+}
+
+/// Parameters for `bake_physical_sky`.
+pub struct PhysicalSkyOptions {
+    /// Optional explicit direction toward the sun (normalized; overrides elevation/azimuth).
+    pub sun_dir: Option<V3> = .None
+    /// Solar elevation above the horizon in degrees (`-90..=90`).
+    pub sun_elevation_deg: f32 = 45.0
+    /// Solar azimuth in degrees (`0` = `+Z` / `u = 0.5`, `90` = `+X`).
+    pub sun_azimuth_deg: f32 = 35.0
+    /// Atmospheric turbidity (`1.5` crisp alpine/desert .. `10.0` heavy haze).
+    pub turbidity: f32 = 2.5
+    /// Rayleigh (air molecule) scattering density multiplier.
+    pub air_density: f32 = 1.0
+    /// Mie (aerosol/dust) scattering density multiplier.
+    pub dust_density: f32 = 1.0
+    /// Ozone (Chappuis-band) absorption multiplier (deepens zenith and blue-hour twilight).
+    pub ozone_density: f32 = 1.0
+    /// Observer altitude above sea level in metres (`0..=20000`).
+    pub altitude_m: f32 = 0.0
+    /// Linear RGB ground reflectance for the lower hemisphere and bounce fill.
+    pub ground_albedo: V3 = V3 { x: 0.25, y: 0.22, z: 0.18 }
+    /// Bake the solar disc into the HDR (leave `false` when pairing with a directional `Light3D`).
+    pub sun_disc: bool = false
+    /// Solar disc angular diameter in degrees (Earth mean `0.53`).
+    pub sun_angular_deg: f32 = 0.53
+    /// Solar disc radiance multiplier when `sun_disc` is `true`.
+    pub sun_intensity: f32 = 1.0
+    /// Final linear exposure multiplier.
+    pub exposure: f32 = 1.0
+    /// Optional procedural cumulus and cirrus cloud layer.
+    pub clouds: CloudLayerOptions = CloudLayerOptions {}
+}
+
+/// Crisp high-desert midday sky with deep ozone-rich zenith and warm sand bounce.
+pub fn PhysicalSkyOptions.desert_noon() -> PhysicalSkyOptions {
+    PhysicalSkyOptions {
+        sun_elevation_deg: 68.0
+        sun_azimuth_deg: 25.0
+        turbidity: 2.0
+        air_density: 1.0
+        dust_density: 0.85
+        ozone_density: 1.35
+        altitude_m: 1200.0
+        ground_albedo: v3(0.42, 0.31, 0.20)
+        exposure: 1.0
+    }
+}
+
+/// Low warm sun with elevated aerosol scattering along the horizon.
+pub fn PhysicalSkyOptions.golden_hour() -> PhysicalSkyOptions {
+    PhysicalSkyOptions {
+        sun_elevation_deg: 6.5
+        sun_azimuth_deg: 60.0
+        turbidity: 3.4
+        air_density: 1.0
+        dust_density: 1.35
+        ozone_density: 1.2
+        altitude_m: 0.0
+        ground_albedo: v3(0.24, 0.20, 0.15)
+        exposure: 1.15
+    }
+}
+
+/// Civil-twilight sky with the sun below the horizon and strong ozone-blue zenith.
+pub fn PhysicalSkyOptions.blue_hour() -> PhysicalSkyOptions {
+    PhysicalSkyOptions {
+        sun_elevation_deg: -4.0
+        sun_azimuth_deg: 60.0
+        turbidity: 2.2
+        air_density: 1.0
+        dust_density: 0.7
+        ozone_density: 2.2
+        altitude_m: 0.0
+        ground_albedo: v3(0.14, 0.15, 0.18)
+        exposure: 2.5
+    }
+}
+
+/// Soft diffused overcast deck with heavy stratocumulus and high cirrus cover.
+pub fn PhysicalSkyOptions.overcast() -> PhysicalSkyOptions {
+    PhysicalSkyOptions {
+        sun_elevation_deg: 40.0
+        sun_azimuth_deg: 0.0
+        turbidity: 6.5
+        air_density: 1.0
+        dust_density: 2.2
+        ozone_density: 0.9
+        altitude_m: 0.0
+        ground_albedo: v3(0.22, 0.22, 0.22)
+        exposure: 0.95
+        clouds: CloudLayerOptions {
+            coverage: 0.88
+            density: 1.4
+            scale: 0.75
+            altitude_m: 1400.0
+            detail_octaves: 4u32
+            cirrus: 0.35
+            seed: 7u32
+        }
+    }
+}
+
+@inline
+priv fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) { return fallback }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn smooth_ramp(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if denom.abs() < 1.0e-12 { return if x >= edge1 { 1.0 } else { 0.0 } }
+    let t = tex2d_clamp01_safe((x - edge0) / denom)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn mul_rgb(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+@inline
+priv fn lerp_rgb(a: V3, b: V3, t: f32) -> V3 {
+    v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+@inline
+priv fn exp_neg_rgb(tau: V3) -> V3 {
+    v3(std.f32.exp(-tau.x), std.f32.exp(-tau.y), std.f32.exp(-tau.z))
+}
+
+@inline
+priv fn sanitize_radiance(c: V3) -> V3 {
+    let r = if c.x > 0.0 && std.f32.is_finite(c.x) { std.f32.min(c.x, 65504.0) } else { 0.0 }
+    let g = if c.y > 0.0 && std.f32.is_finite(c.y) { std.f32.min(c.y, 65504.0) } else { 0.0 }
+    let b = if c.z > 0.0 && std.f32.is_finite(c.z) { std.f32.min(c.z, 65504.0) } else { 0.0 }
+    v3(r, g, b)
+}
+
+/// Distance from radius `r` along zenith cosine `mu` to outer sphere `radius` (`r <= radius`).
+@inline
+priv fn sphere_exit_dist(r: f32, mu: f32, radius: f32) -> f32 {
+    let disc = r * r * (mu * mu - 1.0) + radius * radius
+    if disc <= 0.0 { return 0.0 }
+    std.f32.max(0.0, -r * mu + std.f32.sqrt(disc))
+}
+
+@inline
+priv fn ray_hits_earth(r: f32, mu: f32) -> bool {
+    if mu >= 0.0 { return false }
+    let disc = r * r * (mu * mu - 1.0) + SKY_EARTH_RADIUS_M * SKY_EARTH_RADIUS_M
+    disc >= 0.0
+}
+
+@inline
+priv fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let denom = std.f32.max(1.0e-4, 1.0 + g2 - 2.0 * g * cos_theta)
+    (1.0 - g2) / (4.0 * std.f32.PI * denom * std.f32.sqrt(denom))
+}
+
+@inline
+priv fn rayleigh_phase(cos_theta: f32) -> f32 {
+    (3.0 / (16.0 * std.f32.PI)) * (1.0 + cos_theta * cos_theta)
+}
+
+/// Precomputed spherical-atmosphere scattering state and transmittance LUT.
+priv struct SkyAtmosphere {
+    priv beta_r: V3
+    priv beta_m_s: f32
+    priv beta_m_e: f32
+    priv beta_o: V3
+    priv mie_g: f32
+    priv obs_r: f32
+    priv sun_dir: V3
+    priv ground_albedo: V3
+    priv multi_scatter: V3
+    priv lut_r: Vec<f32>
+    priv lut_g: Vec<f32>
+    priv lut_b: Vec<f32>
+}
+
+priv fn SkyAtmosphere.resolve_sun(options: PhysicalSkyOptions) -> V3 {
+    if options.sun_dir is .Some(d) {
+        let len = d.length()
+        if std.f32.is_finite(len) && len > 1.0e-6 {
+            return d.mul(1.0 / len)
+        }
+    }
+    let elev = clamp_finite(options.sun_elevation_deg, -90.0, 90.0, 45.0) * SKY_DEG_TO_RAD
+    let azim = clamp_finite(options.sun_azimuth_deg, -3600.0, 3600.0, 35.0) * SKY_DEG_TO_RAD
+    let ce = std.f32.cos(elev)
+    v3(ce * std.f32.sin(azim), std.f32.sin(elev), ce * std.f32.cos(azim))
+}
+
+@inline
+priv fn SkyAtmosphere.densities(h: f32) -> (f32, f32, f32) {
+    let hc = std.f32.max(0.0, h)
+    let dr = std.f32.exp(-hc / SKY_RAYLEIGH_SCALE_M)
+    let dm = std.f32.exp(-hc / SKY_MIE_SCALE_M)
+    let oz_d = (hc - SKY_OZONE_CENTER_M).abs() / SKY_OZONE_HALF_WIDTH_M
+    let do_ = if oz_d < 1.0 { 1.0 - oz_d } else { 0.0 }
+    (dr, dm, do_)
+}
+
+priv fn SkyAtmosphere.build(options: PhysicalSkyOptions) -> SkyAtmosphere {
+    let turb = clamp_finite(options.turbidity, 1.5, 10.0, 2.5)
+    let air = clamp_finite(options.air_density, 0.0, 10.0, 1.0)
+    let dust = clamp_finite(options.dust_density, 0.0, 10.0, 1.0)
+    let ozone = clamp_finite(options.ozone_density, 0.0, 10.0, 1.0)
+    let alt = clamp_finite(options.altitude_m, 0.0, 20000.0, 0.0)
+    let mie_scale = dust * (0.35 + 0.45 * (turb - 1.5))
+    let beta_r = v3(5.802e-6 * air, 13.558e-6 * air, 33.1e-6 * air)
+    let beta_m_s = 3.996e-6 * mie_scale
+    let beta_m_e = beta_m_s * 1.11
+    let beta_o = v3(0.650e-6 * ozone, 1.881e-6 * ozone, 0.085e-6 * ozone)
+    let mie_g = clamp_finite(0.76 + 0.012 * (turb - 2.0), 0.65, 0.86, 0.78)
+    let ga = v3(
+        clamp_finite(options.ground_albedo.x, 0.0, 1.0, 0.25),
+        clamp_finite(options.ground_albedo.y, 0.0, 1.0, 0.22),
+        clamp_finite(options.ground_albedo.z, 0.0, 1.0, 0.18),
+    )
+    let n = SKY_LUT_W * SKY_LUT_H
+    let atmo = SkyAtmosphere {
+        beta_r, beta_m_s, beta_m_e, beta_o, mie_g,
+        obs_r: SKY_EARTH_RADIUS_M + alt + 1.0,
+        sun_dir: SkyAtmosphere.resolve_sun(options),
+        ground_albedo: ga,
+        multi_scatter: v3(0.0, 0.0, 0.0),
+        lut_r: Vec.filled<f32>(n, 0.0),
+        lut_g: Vec.filled<f32>(n, 0.0),
+        lut_b: Vec.filled<f32>(n, 0.0),
+    }
+    let steps: u64 = 16
+    let inv_steps = 1.0 / steps.to_f32()
+    for iy in 0..SKY_LUT_H {
+        let v = (iy.to_f32() + 0.5) / SKY_LUT_H.to_f32()
+        let h = v * v * SKY_ATMO_HEIGHT_M
+        let r = SKY_EARTH_RADIUS_M + h
+        let row = iy * SKY_LUT_W
+        for ix in 0..SKY_LUT_W {
+            let u = (ix.to_f32() + 0.5) / SKY_LUT_W.to_f32()
+            let mu = SKY_LUT_MU_MIN + u * SKY_LUT_MU_SPAN
+            if ray_hits_earth(r, mu) { continue }
+            let t_max = sphere_exit_dist(r, mu, SKY_ATMO_RADIUS_M)
+            let od_r: f32 = 0.0
+            let od_m: f32 = 0.0
+            let od_o: f32 = 0.0
+            let prev_t: f32 = 0.0
+            for s in 0..steps {
+                let s1 = (s + 1).to_f32() * inv_steps
+                let next_t = s1 * s1 * t_max
+                let dt = next_t - prev_t
+                let tm = 0.5 * (prev_t + next_t)
+                prev_t = next_t
+                let rs = std.f32.sqrt(std.f32.max(0.0, r * r + tm * tm + 2.0 * r * mu * tm))
+                let (dr, dm, do_) = SkyAtmosphere.densities(rs - SKY_EARTH_RADIUS_M)
+                od_r += dr * dt
+                od_m += dm * dt
+                od_o += do_ * dt
+            }
+            let tau = v3(
+                beta_r.x * od_r + beta_m_e * od_m + beta_o.x * od_o,
+                beta_r.y * od_r + beta_m_e * od_m + beta_o.y * od_o,
+                beta_r.z * od_r + beta_m_e * od_m + beta_o.z * od_o,
+            )
+            let tr = exp_neg_rgb(tau)
+            atmo.lut_r[row + ix] = tr.x
+            atmo.lut_g[row + ix] = tr.y
+            atmo.lut_b[row + ix] = tr.z
+        }
+    }
+    // Approximate isotropic multi-scattering + ground-bounce term (keeps hazy and twilight skies luminous).
+    let sun_y = atmo.sun_dir.y
+    let sun_tr = atmo.transmittance(atmo.obs_r, std.f32.max(sun_y, 0.02))
+    let day_w = smooth_ramp(-0.14, 0.18, sun_y)
+    let bounce = v3(0.08 + 0.16 * ga.x, 0.09 + 0.16 * ga.y, 0.13 + 0.16 * ga.z)
+    let ms_scale = (0.045 + 0.022 * (turb - 1.5)) * day_w * SKY_SOLAR_IRRADIANCE
+    let ms_tint = lerp_rgb(v3(0.22, 0.34, 0.72), sun_tr, smooth_ramp(-0.04, 0.25, sun_y))
+    atmo.multi_scatter = mul_rgb(ms_tint, bounce).mul(ms_scale)
+    atmo
+}
+
+@inline
+priv fn SkyAtmosphere.transmittance(a: SkyAtmosphere, r: f32, mu: f32) -> V3 {
+    if mu < SKY_LUT_MU_MIN || ray_hits_earth(r, mu) { return v3(0.0, 0.0, 0.0) }
+    let h = std.f32.max(0.0, r - SKY_EARTH_RADIUS_M)
+    let v = tex2d_clamp01_safe(std.f32.sqrt(h / SKY_ATMO_HEIGHT_M))
+    let u = tex2d_clamp01_safe((mu - SKY_LUT_MU_MIN) / SKY_LUT_MU_SPAN)
+    let fx = u * SKY_LUT_W.to_f32() - 0.5
+    let fy = v * SKY_LUT_H.to_f32() - 0.5
+    let x0 = std.f32.max(0.0, std.f32.floor(fx)).to_u64()
+    let y0 = std.f32.max(0.0, std.f32.floor(fy)).to_u64()
+    let x0c = if x0 >= SKY_LUT_W { SKY_LUT_W - 1 } else { x0 }
+    let y0c = if y0 >= SKY_LUT_H { SKY_LUT_H - 1 } else { y0 }
+    let x1c = if x0c + 1 < SKY_LUT_W { x0c + 1 } else { x0c }
+    let y1c = if y0c + 1 < SKY_LUT_H { y0c + 1 } else { y0c }
+    let tx = tex2d_clamp01_safe(fx - x0c.to_f32())
+    let ty = tex2d_clamp01_safe(fy - y0c.to_f32())
+    let i00 = y0c * SKY_LUT_W + x0c
+    let i10 = y0c * SKY_LUT_W + x1c
+    let i01 = y1c * SKY_LUT_W + x0c
+    let i11 = y1c * SKY_LUT_W + x1c
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    v3(
+        a.lut_r[i00] * w00 + a.lut_r[i10] * w10 + a.lut_r[i01] * w01 + a.lut_r[i11] * w11,
+        a.lut_g[i00] * w00 + a.lut_g[i10] * w10 + a.lut_g[i01] * w01 + a.lut_g[i11] * w11,
+        a.lut_b[i00] * w00 + a.lut_b[i10] * w10 + a.lut_b[i01] * w01 + a.lut_b[i11] * w11,
+    )
+}
+
+/// Integrate in-scattered sky radiance and view-ray transmittance along unit ray `dir` (`dir.y >= 0`).
+priv fn SkyAtmosphere.scatter_sky(a: SkyAtmosphere, dir: V3) -> (V3, V3) {
+    let r0 = a.obs_r
+    let mu = std.f32.max(0.0, dir.y)
+    let t_max = sphere_exit_dist(r0, mu, SKY_ATMO_RADIUS_M)
+    let cos_sun = dir.dot(a.sun_dir)
+    let pr = rayleigh_phase(cos_sun)
+    let pm = henyey_greenstein(cos_sun, a.mie_g)
+    let steps: u64 = 10
+    let inv_steps: f32 = 0.1
+    let od_r: f32 = 0.0
+    let od_m: f32 = 0.0
+    let od_o: f32 = 0.0
+    let sum_r = v3(0.0, 0.0, 0.0)
+    let sum_m = v3(0.0, 0.0, 0.0)
+    let sum_ms = v3(0.0, 0.0, 0.0)
+    let prev_t: f32 = 0.0
+    let sun_y = a.sun_dir.y
+    for s in 0..steps {
+        let s1 = (s + 1).to_f32() * inv_steps
+        let next_t = s1 * s1 * t_max
+        let dt = next_t - prev_t
+        let tm = 0.5 * (prev_t + next_t)
+        prev_t = next_t
+        let rs = std.f32.sqrt(r0 * r0 + tm * tm + 2.0 * r0 * mu * tm)
+        let (dr, dm, do_) = SkyAtmosphere.densities(rs - SKY_EARTH_RADIUS_M)
+        let seg_r = dr * dt
+        let seg_m = dm * dt
+        let seg_o = do_ * dt
+        let mid_r = od_r + 0.5 * seg_r
+        let mid_m = od_m + 0.5 * seg_m
+        let mid_o = od_o + 0.5 * seg_o
+        od_r += seg_r
+        od_m += seg_m
+        od_o += seg_o
+        let view_tr = exp_neg_rgb(v3(
+            a.beta_r.x * mid_r + a.beta_m_e * mid_m + a.beta_o.x * mid_o,
+            a.beta_r.y * mid_r + a.beta_m_e * mid_m + a.beta_o.y * mid_o,
+            a.beta_r.z * mid_r + a.beta_m_e * mid_m + a.beta_o.z * mid_o,
+        ))
+        // Local zenith cosine of the sun at sample point P = (0, r0, 0) + tm * dir.
+        let mu_s = (r0 * sun_y + tm * cos_sun) / rs
+        let sun_tr = a.transmittance(rs, mu_s)
+        let att = mul_rgb(view_tr, sun_tr)
+        sum_r = sum_r.add(att.mul(seg_r))
+        sum_m = sum_m.add(att.mul(seg_m))
+        let ms_w = v3(
+            a.beta_r.x * seg_r + a.beta_m_s * seg_m,
+            a.beta_r.y * seg_r + a.beta_m_s * seg_m,
+            a.beta_r.z * seg_r + a.beta_m_s * seg_m,
+        )
+        sum_ms = sum_ms.add(mul_rgb(view_tr, ms_w))
+    }
+    let ray_col = mul_rgb(sum_r, a.beta_r).mul(pr)
+    let mie_col = sum_m.mul(a.beta_m_s * pm)
+    let single = ray_col.add(mie_col).mul(SKY_SOLAR_IRRADIANCE)
+    let multi = mul_rgb(sum_ms, a.multi_scatter)
+    let total_tr = exp_neg_rgb(v3(
+        a.beta_r.x * od_r + a.beta_m_e * od_m + a.beta_o.x * od_o,
+        a.beta_r.y * od_r + a.beta_m_e * od_m + a.beta_o.y * od_o,
+        a.beta_r.z * od_r + a.beta_m_e * od_m + a.beta_o.z * od_o,
+    ))
+    (single.add(multi), total_tr)
+}
+
+/// Fast deterministic 2D/slab cloud noise and self-shadowed shading state.
+@derive(Copy)
+priv struct CloudField {
+    priv coverage: f32
+    priv density: f32
+    priv inv_scale: f32
+    priv altitude_m: f32
+    priv thickness_m: f32
+    priv octaves: u32
+    priv wind_x: f32
+    priv wind_z: f32
+    priv cirrus: f32
+    priv seed: u32
+}
+
+priv fn CloudField.from_options(o: CloudLayerOptions) -> CloudField {
+    let alt = clamp_finite(o.altitude_m, 300.0, 12000.0, 1800.0)
+    let scale = clamp_finite(o.scale, 0.05, 20.0, 1.0)
+    let oct = if o.detail_octaves == 0u32 { 1u32 } else if o.detail_octaves > 6u32 { 6u32 } else { o.detail_octaves }
+    CloudField {
+        coverage: clamp_finite(o.coverage, 0.0, 1.0, 0.0),
+        density: clamp_finite(o.density, 0.0, 8.0, 1.0),
+        inv_scale: scale / 3200.0,
+        altitude_m: alt,
+        thickness_m: clamp_finite(alt * 0.45, 400.0, 1800.0, 800.0),
+        octaves: oct,
+        wind_x: clamp_finite(o.wind_x, -1.0e5, 1.0e5, 0.0),
+        wind_z: clamp_finite(o.wind_z, -1.0e5, 1.0e5, 0.0),
+        cirrus: clamp_finite(o.cirrus, 0.0, 1.0, 0.0),
+        seed: o.seed,
+    }
+}
+
+@inline
+priv fn CloudField.hash2(ix: i32, iz: i32, seed: u32) -> f32 {
+    let ux = ix.to_u32()
+    let uz = iz.to_u32()
+    let h = seed ^ ux.wrapping_mul(0x9e3779b1u32).wrapping_add(uz.wrapping_mul(0x85ebca77u32))
+    let s = h.wrapping_mul(747796405u32).wrapping_add(2891336453u32)
+    let m = ((s >> ((s >> 28u32) + 4u32)) ^ s).wrapping_mul(277803737u32)
+    let r = (m >> 22u32) ^ m
+    (r >> 8u32).to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn CloudField.value2(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let tx = x - fx
+    let tz = z - fz
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uz = tz * tz * (3.0 - 2.0 * tz)
+    let a = CloudField.hash2(ix, iz, seed)
+    let b = CloudField.hash2(ix.wrapping_add(1i32), iz, seed)
+    let c = CloudField.hash2(ix, iz.wrapping_add(1i32), seed)
+    let d = CloudField.hash2(ix.wrapping_add(1i32), iz.wrapping_add(1i32), seed)
+    let ab = a + (b - a) * ux
+    let cd = c + (d - c) * ux
+    ab + (cd - ab) * uz
+}
+
+@inline
+priv fn CloudField.fbm(x: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let px = x
+    let pz = z
+    let s = seed
+    for _ in 0u32..octaves {
+        sum += amp * CloudField.value2(px, pz, s)
+        norm += amp
+        // Rotate each octave slightly (cos/sin ~ 0.8, 0.6) to eliminate axis-aligned lattice drift.
+        let nx = (px * 0.8 - pz * 0.6) * 2.07 + 13.7
+        let nz = (px * 0.6 + pz * 0.8) * 2.07 - 9.3
+        px = nx
+        pz = nz
+        amp *= 0.5
+        s = s.wrapping_add(0x6d2b79f5u32)
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Sculpted cumulus density at normalized slab height `h_frac` in `[0, 1]`.
+@inline
+priv fn CloudField.sample_cumulus(cf: CloudField, wx: f32, wz: f32, h_frac: f32, octaves: u32) -> f32 {
+    if h_frac <= 0.0 || h_frac >= 1.0 { return 0.0 }
+    let u = wx * cf.inv_scale + cf.wind_x
+    let v = wz * cf.inv_scale + cf.wind_z
+    let base = CloudField.fbm(u, v, octaves, cf.seed)
+    // Billowy cauliflower crest: fold a shifted octave so tops puff rather than blur.
+    let puff = 1.0 - (CloudField.value2(u * 2.3 + h_frac * 0.45, v * 2.3 - h_frac * 0.3, cf.seed ^ 0x51f15eu32) * 2.0 - 1.0).abs()
+    let shape = base * 0.78 + puff * 0.22
+    // Rounded vertical profile: crisp flat-ish base, tapered billowing crown.
+    let profile = smooth_ramp(0.0, 0.22, h_frac) * (1.0 - smooth_ramp(0.55, 1.0, h_frac))
+    let thresh = 1.0 - cf.coverage * 0.85
+    let raw = (shape - thresh) / std.f32.max(0.14, 1.0 - thresh)
+    if raw <= 0.0 { return 0.0 }
+    let crisp = smooth_ramp(0.0, 0.38, raw)
+    crisp * profile * cf.density
+}
+
+/// Composite high cirrus and self-shadowed cumulus over `sky_col`, returning `(color, cloud_transmittance)`.
+priv fn CloudField.shade(
+    cf: CloudField,
+    dir: V3,
+    sun_dir: V3,
+    sky_col: V3,
+    sun_light: V3,
+    zenith_col: V3,
+    ground_col: V3,
+) -> (V3, f32) {
+    if dir.y <= 0.015 { return (sky_col, 1.0) }
+    let col = sky_col
+    let total_tr: f32 = 1.0
+    let cos_sun = dir.dot(sun_dir)
+    let horizon_fade = smooth_ramp(0.015, 0.14, dir.y)
+
+    // 1. High wispy cirrus layer (behind cumulus).
+    if cf.cirrus > 0.001 {
+        let c_alt = cf.altitude_m * 3.5 + 3200.0
+        let t_c = sphere_exit_dist(SKY_EARTH_RADIUS_M, dir.y, SKY_EARTH_RADIUS_M + c_alt)
+        let cx = dir.x * t_c * (cf.inv_scale * 0.35) + cf.wind_x * 0.5
+        let cz = dir.z * t_c * (cf.inv_scale * 0.35) + cf.wind_z * 0.5
+        let warp = CloudField.value2(cx * 0.9, cz * 0.9, cf.seed ^ 0x13579bdfu32) * 1.4
+        let wisp = CloudField.fbm(cx * 0.55 + warp, cz * 2.4 - warp * 0.4, 3u32, cf.seed ^ 0x2468ace0u32)
+        let c_alpha = smooth_ramp(1.0 - cf.cirrus * 0.65, 1.0, wisp) * 0.55 * horizon_fade
+        if c_alpha > 0.001 {
+            let phase = 0.65 + 2.2 * henyey_greenstein(cos_sun, 0.65)
+            let c_lit = sun_light.mul(phase * 0.45).add(zenith_col.mul(0.55))
+            let aerial = std.f32.exp(-t_c / 95000.0)
+            let c_col = lerp_rgb(sky_col, c_lit, aerial)
+            col = lerp_rgb(col, c_col, c_alpha)
+            total_tr *= 1.0 - c_alpha * 0.65
+        }
+    }
+
+    // 2. Sculpted, self-shadowed cumulus/stratocumulus slab.
+    if cf.coverage > 0.001 && cf.density > 0.001 {
+        let t_base = sphere_exit_dist(SKY_EARTH_RADIUS_M, dir.y, SKY_EARTH_RADIUS_M + cf.altitude_m)
+        let t_top = sphere_exit_dist(SKY_EARTH_RADIUS_M, dir.y, SKY_EARTH_RADIUS_M + cf.altitude_m + cf.thickness_m)
+        let slab_len = std.f32.min(t_top - t_base, cf.thickness_m * 6.0)
+        // Quick coarse probe at mid-slab to skip empty sky cheaply.
+        let t_mid = t_base + slab_len * 0.38
+        let mx = dir.x * t_mid
+        let mz = dir.z * t_mid
+        let d_mid = cf.sample_cumulus(mx, mz, 0.38, cf.octaves)
+        if d_mid > 0.002 {
+            // Refine with a lower and upper tap so edges and underbellies have real volume.
+            let t_lo = t_base + slab_len * 0.18
+            let t_hi = t_base + slab_len * 0.68
+            let d_lo = cf.sample_cumulus(dir.x * t_lo, dir.z * t_lo, 0.18, cf.octaves)
+            let d_hi = cf.sample_cumulus(dir.x * t_hi, dir.z * t_hi, 0.68, cf.octaves)
+            let d_sum = d_lo * 0.32 + d_mid * 0.42 + d_hi * 0.26
+            let h_hit = (0.18 * d_lo + 0.38 * d_mid + 0.68 * d_hi) / std.f32.max(1.0e-4, d_lo + d_mid + d_hi)
+            let alpha = (1.0 - std.f32.exp(-d_sum * 4.2)) * horizon_fade
+            if alpha > 0.001 {
+                // March 4 short steps toward the sun for bright tops and cool shadowed underbellies.
+                let shadow_oct = if cf.octaves > 2u32 { 2u32 } else { cf.octaves }
+                let step_m = cf.thickness_m * 0.34
+                let sy = std.f32.max(sun_dir.y, 0.06)
+                let tau_sun: f32 = 0.0
+                for k in 1u64..=4u64 {
+                    let dist = k.to_f32() * step_m
+                    let sx = mx + sun_dir.x * dist
+                    let sz = mz + sun_dir.z * dist
+                    let sh = h_hit + (sy * dist) / cf.thickness_m
+                    if sh >= 1.0 { break }
+                    tau_sun += cf.sample_cumulus(sx, sz, sh, shadow_oct) * 0.95
+                }
+                // Dual-lobe Beer-Lambert (direct + in-cloud multiple scattering) + subtle powder lift.
+                let beer = std.f32.max(std.f32.exp(-tau_sun * 2.1), 0.26 * std.f32.exp(-tau_sun * 0.42))
+                let powder = 1.0 - 0.35 * std.f32.exp(-d_sum * 3.0)
+                let phase = 0.72 * henyey_greenstein(cos_sun, 0.68) + 0.28 * henyey_greenstein(cos_sun, -0.25)
+                let silver = 0.35 + 3.4 * phase
+                let direct = sun_light.mul(beer * powder * silver)
+                // Cool sky-lit grey-blue underbelly, brighter toward the crown.
+                let sky_luma = 0.2126 * zenith_col.x + 0.7152 * zenith_col.y + 0.0722 * zenith_col.z
+                let cool_sky = lerp_rgb(v3(sky_luma, sky_luma, sky_luma), zenith_col, 0.55)
+                let belly = lerp_rgb(ground_col.mul(0.55), cool_sky.mul(0.48), 0.65)
+                let crown = cool_sky.mul(0.95)
+                let ambient = lerp_rgb(belly, crown, smooth_ramp(0.12, 0.78, h_hit))
+                let lit = direct.add(ambient)
+                let aerial = std.f32.exp(-t_mid / 55000.0)
+                let c_col = lerp_rgb(sky_col, lit, aerial)
+                col = lerp_rgb(col, c_col, alpha)
+                total_tr *= 1.0 - alpha
+            }
+        }
+    }
+    (col, total_tr)
+}
+
+/// Bake a deterministic linear `f32` equirectangular HDR sky (`width x height`)
+/// ready to upload with `Color2D.upload_env_hdr`.
+pub fn bake_physical_sky(width: u32, height: u32, options: PhysicalSkyOptions) -> Color2D {
+    let out = Color2D.zeros(width, height)
+    if width == 0u32 || height == 0u32 { return out }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let atmo = SkyAtmosphere.build(options)
+    let clouds = CloudField.from_options(options.clouds)
+    let has_clouds = (clouds.coverage > 0.001 && clouds.density > 0.001) || clouds.cirrus > 0.001
+    let exposure = clamp_finite(options.exposure, 0.0, 1000.0, 1.0)
+
+    // Precompute column yaw trig once so u=0 and u=1 share exact 3D-ray symmetry.
+    let sin_yaw = Vec.with_capacity<f32>(w)
+    let cos_yaw = Vec.with_capacity<f32>(w)
+    for x in 0..w {
+        let yaw = ((x.to_f64() + 0.5) / w.to_f64() - 0.5) * std.f64.TAU
+        sin_yaw.push(std.f64.sin(yaw).to_f32())
+        cos_yaw.push(std.f64.cos(yaw).to_f32())
+    }
+
+    // Reference zenith, horizon, and ground irradiance for cloud ambient & lower hemisphere.
+    let (zenith_col, _) = atmo.scatter_sky(v3(0.0, 1.0, 0.0))
+    let (mid_a, _) = atmo.scatter_sky(v3(0.7071, 0.7071, 0.0))
+    let (mid_b, _) = atmo.scatter_sky(v3(-0.7071, 0.7071, 0.0))
+    let (mid_c, _) = atmo.scatter_sky(v3(0.0, 0.7071, 0.7071))
+    let (mid_d, _) = atmo.scatter_sky(v3(0.0, 0.7071, -0.7071))
+    let sky_avg = zenith_col.mul(0.32).add(mid_a.add(mid_b).add(mid_c).add(mid_d).mul(0.17))
+    let sun_tr_ground = atmo.transmittance(atmo.obs_r, atmo.sun_dir.y)
+    let sun_cos_g = std.f32.max(0.0, atmo.sun_dir.y)
+    let direct_g = sun_tr_ground.mul(SKY_SOLAR_IRRADIANCE * sun_cos_g / std.f32.PI)
+    let ground_lit = mul_rgb(atmo.ground_albedo, direct_g.add(sky_avg))
+    let cloud_sun_tr = atmo.transmittance(atmo.obs_r + clouds.altitude_m, atmo.sun_dir.y)
+    let cloud_sun_light = cloud_sun_tr.mul(SKY_SOLAR_IRRADIANCE * 0.28)
+
+    // Solar disc angular radius + sub-texel anti-aliasing feather.
+    let sun_half_rad = clamp_finite(options.sun_angular_deg, 0.05, 15.0, 0.53) * 0.5 * SKY_DEG_TO_RAD
+    let texel_rad = std.f32.PI / std.num.max<u64>(w, h).to_f32()
+    let feather_rad = std.f32.max(sun_half_rad * 0.08, texel_rad * 0.75)
+    let cos_inner = std.f32.cos(std.f32.max(0.0, sun_half_rad - feather_rad * 0.5))
+    let cos_outer = std.f32.cos(sun_half_rad + feather_rad * 0.5)
+    let sun_disc_gain = clamp_finite(options.sun_intensity, 0.0, 1000.0, 1.0) * SKY_SOLAR_IRRADIANCE * 24.0
+
+    // Cache horizon ring for smooth aerial-perspective blending of the ground hemisphere.
+    let horiz_r = Vec.with_capacity<f32>(w)
+    let horiz_g = Vec.with_capacity<f32>(w)
+    let horiz_b = Vec.with_capacity<f32>(w)
+    for x in 0..w {
+        let (hc, _) = atmo.scatter_sky(v3(sin_yaw[x], 0.0, cos_yaw[x]))
+        horiz_r.push(hc.x)
+        horiz_g.push(hc.y)
+        horiz_b.push(hc.z)
+    }
+
+    for y in 0..h {
+        let theta = (y.to_f64() + 0.5) * std.f64.PI / h.to_f64()
+        let side = std.f64.sin(theta).to_f32()
+        let dy = std.f64.cos(theta).to_f32()
+        let row = y * w
+        if dy >= 0.0 {
+            for x in 0..w {
+                let dir = v3(side * sin_yaw[x], dy, side * cos_yaw[x])
+                let (sky_col, view_tr) = atmo.scatter_sky(dir)
+                let col = sky_col
+                let cloud_tr: f32 = 1.0
+                if has_clouds {
+                    let (cc, ct) = clouds.shade(dir, atmo.sun_dir, sky_col, cloud_sun_light, zenith_col, ground_lit)
+                    col = cc
+                    cloud_tr = ct
+                }
+                if options.sun_disc {
+                    let cs = dir.dot(atmo.sun_dir)
+                    if cs > cos_outer {
+                        let edge = smooth_ramp(cos_outer, cos_inner, cs)
+                        let u_disc = tex2d_clamp01_safe((cs - cos_outer) / std.f32.max(1.0e-7, 1.0 - cos_outer))
+                        let limb = 0.6 + 0.4 * std.f32.sqrt(u_disc)
+                        col = col.add(view_tr.mul(edge * limb * cloud_tr * sun_disc_gain))
+                    }
+                }
+                let final_c = sanitize_radiance(col.mul(exposure))
+                let idx = row + x
+                out.r[idx] = final_c.x
+                out.g[idx] = final_c.y
+                out.b[idx] = final_c.z
+                out.a[idx] = 1.0
+            }
+        } else {
+            let haze = std.f32.exp(dy * 10.0)
+            for x in 0..w {
+                let hc = v3(horiz_r[x], horiz_g[x], horiz_b[x])
+                let col = lerp_rgb(ground_lit, hc, haze)
+                let final_c = sanitize_radiance(col.mul(exposure))
+                let idx = row + x
+                out.r[idx] = final_c.x
+                out.g[idx] = final_c.y
+                out.b[idx] = final_c.z
+                out.a[idx] = 1.0
+            }
+        }
+    }
+    out
+}
