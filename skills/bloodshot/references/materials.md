@@ -100,7 +100,8 @@ Key signatures: `Field2D.zeros(w, h)` and `Field2D.fill(w, h, val)` (`u32` dims,
 | Several scales | [fractal3](../../../src/core/noise/fractal.blood) takes `NoiseFractal`. Stop adding octaves when the projected wavelength falls below two pixels. |
 | Bent grain or flow | Sample at `warp3(...).point`, then use `NoiseWarp.pullback` for the gradient in the original domain. `curl3` gives a vector field. |
 | Cells and fracture lines | [worley3](../../../src/core/noise/cellular.blood) gives the nearest two distances. `f2_minus_f1.value` approaches zero at their boundary. |
-| Seamless 2D tiles (`pkg/noise`) | `noise.periodic_value2(x, y, px, py, seed)`, `noise.periodic_perlin2(x, y, px, py, seed)`, `noise.periodic_fbm2(x, y, px, py, octaves, gain, seed)` and `noise.periodic_worley2(x, y, px, py, jitter, seed)` (returns `WorleyHit`). Integer periods `px, py` are `i32` (`seed: u32`); useful for seamless `bake_pbr16` and cylindrical `Tex2D` maps. |
+| Uniform hashes & scalar fBm | [periodic.blood](../../../src/core/noise/periodic.blood): `n.hash1(i: u32)` and `n.hash2(x: i32, y: i32)` in `[0, 1)`; `n.fbm2(x, y, octaves)` and `n.fbm3(x, y, z, octaves)` in `[-1, 1]`; `n.ridged2(x, y, octaves)` in `[0, 1]`. |
+| Seamless 2D UV tiles | [periodic.blood](../../../src/core/noise/periodic.blood): `n.value2_tile(u, v, px, py)` in `[0, 1]`, `n.fbm2_tile(u, v, TileNoiseOptions { period_x, period_y, octaves, gain })` in `[0, 1]`, and `n.worley2_tile(u, v, px, py) -> (f1, f2_minus_f1)` in cell units (`px, py: u32`). Normalized `u, v` wrap in `f64` so `0.0` and `1.0` match bit-for-bit. For whole-buffer `Field2D` bakes, use `fbm_tile` and `worley_tile` in [tex2d_gen](../../../src/shading/texture/tex2d_gen.blood). |
 
 ## Images and HDR textures
 

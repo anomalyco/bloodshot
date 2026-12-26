@@ -1,0 +1,290 @@
+/// Pure-quad control cage with Catmull-Clark subdivision and DeRose-Kass-Truong
+/// semi-sharp per-edge crease weights (`QuadMesh`). Ideal for smooth automotive
+/// and product-design shells with crisp feature lines.
+namespace bloodshot
+
+priv const QUAD_SUBDIV_MAX: u64 = 1_000_000
+priv const BOUNDARY_SHARPNESS: f32 = 100.0
+
+/// Indexed CCW quad mesh with optional per-edge semi-sharp crease weights.
+/// A crease sharpness of `0.0` is smooth, `1.0` stays sharp for one subdivision
+/// level, `2.0` for two levels, and `>= 10.0` is effectively infinitely sharp.
+pub struct QuadMesh {
+    pub positions: Vec<V3> = []
+    pub uvs: Vec<UV3D> = []
+    pub quads: Vec<[u32; 4]> = []
+    pub creases: Vec<(u32, u32, f32)> = []
+}
+
+/// Append a vertex and return its `u32` index.
+pub fn QuadMesh.push_vertex(mut q: QuadMesh, p: V3, uv: UV3D) -> u32 {
+    let id = q.positions.len().to_u32()
+    q.positions.push(p)
+    q.uvs.push(uv)
+    id
+}
+
+/// Append a CCW quad `(a, b, c, d)`.
+pub fn QuadMesh.push_quad(mut q: QuadMesh, a: u32, b: u32, c: u32, d: u32) {
+    q.quads.push([a, b, c, d])
+}
+
+/// Assign a semi-sharp crease weight (`sharpness > 0`) to undirected edge `(a, b)`.
+/// If the same edge is added twice, the larger sharpness wins.
+pub fn QuadMesh.crease(mut q: QuadMesh, a: u32, b: u32, sharpness: f32) {
+    if a == b || !std.f32.is_finite(sharpness) || !(sharpness > 0.0) { return }
+    q.creases.push((a, b, sharpness))
+}
+
+/// Build an 8-vertex, 6-quad closed box centered at the origin with extents `size`.
+pub fn QuadMesh.box(size: V3) -> QuadMesh {
+    let q = QuadMesh {}
+    let hx = size.x * 0.5; let hy = size.y * 0.5; let hz = size.z * 0.5
+    let z0 = UV3D { u: 0.0, v: 0.0 }
+    let _ = q.push_vertex(v3(-hx, -hy, -hz), z0)
+    let _ = q.push_vertex(v3( hx, -hy, -hz), UV3D { u: 1.0, v: 0.0 })
+    let _ = q.push_vertex(v3( hx,  hy, -hz), UV3D { u: 1.0, v: 1.0 })
+    let _ = q.push_vertex(v3(-hx,  hy, -hz), UV3D { u: 0.0, v: 1.0 })
+    let _ = q.push_vertex(v3(-hx, -hy,  hz), z0)
+    let _ = q.push_vertex(v3( hx, -hy,  hz), UV3D { u: 1.0, v: 0.0 })
+    let _ = q.push_vertex(v3( hx,  hy,  hz), UV3D { u: 1.0, v: 1.0 })
+    let _ = q.push_vertex(v3(-hx,  hy,  hz), UV3D { u: 0.0, v: 1.0 })
+    q.push_quad(4u32, 5u32, 6u32, 7u32) // +Z
+    q.push_quad(1u32, 0u32, 3u32, 2u32) // -Z
+    q.push_quad(5u32, 1u32, 2u32, 6u32) // +X
+    q.push_quad(0u32, 4u32, 7u32, 3u32) // -X
+    q.push_quad(7u32, 6u32, 2u32, 3u32) // +Y
+    q.push_quad(0u32, 1u32, 5u32, 4u32) // -Y
+    q
+}
+
+@derive(Copy)
+priv struct QuadEdge {
+    priv a: u32
+    priv b: u32
+    priv f0: u32
+    priv f1: u32
+    priv count: u32
+    priv sharp: f32
+}
+
+priv fn QuadMesh.cloned(q: QuadMesh) -> QuadMesh {
+    let nv = q.positions.len()
+    let uvs = if q.uvs.len() == nv { q.uvs.clone() } else { Vec.filled<UV3D>(nv, UV3D { u: 0.0, v: 0.0 }) }
+    QuadMesh {
+        positions: q.positions.clone(),
+        uvs,
+        quads: q.quads.clone(),
+        creases: q.creases.clone(),
+    }
+}
+
+priv fn QuadMesh.subdivide_once(q: QuadMesh) -> QuadMesh {
+    let nv = q.positions.len()
+    let nf = q.quads.len()
+    let crease_map: Map<u64, f32> = Map.with_capacity(q.creases.len())
+    for i in 0..q.creases.len() {
+        let (a, b, s) = q.creases[i]
+        if a == b || a.to_u64() >= nv || b.to_u64() >= nv || !(s > 0.0) || !std.f32.is_finite(s) { continue }
+        let key = mops_edge_key(a, b)
+        let prev = crease_map.lookup(key) ?? 0.0
+        if s > prev { crease_map.insert(key, s) }
+    }
+
+    // 1. Face points and edge table.
+    let face_p = Vec.with_capacity<V3>(nf)
+    let face_uv = Vec.with_capacity<UV3D>(nf)
+    let edge_map: Map<u64, u32> = Map.with_capacity(nf * 2 + 4)
+    let edges: Vec<QuadEdge> = Vec.with_capacity(nf * 2 + 4)
+    let quad_e: Vec<[u32; 4]> = Vec.with_capacity(nf)
+    let zero = v3(0.0, 0.0, 0.0)
+    let vf_sum = Vec.filled<V3>(nv, zero)
+    let vf_cnt = Vec.filled<u32>(nv, 0u32)
+
+    for f in 0..nf {
+        let qv = q.quads[f]
+        let p0 = q.positions[qv[0].to_u64()]
+        let p1 = q.positions[qv[1].to_u64()]
+        let p2 = q.positions[qv[2].to_u64()]
+        let p3 = q.positions[qv[3].to_u64()]
+        let fp = p0.add(p1).add(p2).add(p3).mul(0.25)
+        face_p.push(fp)
+        let u0 = q.uvs[qv[0].to_u64()]; let u1 = q.uvs[qv[1].to_u64()]
+        let u2 = q.uvs[qv[2].to_u64()]; let u3 = q.uvs[qv[3].to_u64()]
+        face_uv.push(UV3D { u: 0.25 * (u0.u + u1.u + u2.u + u3.u), v: 0.25 * (u0.v + u1.v + u2.v + u3.v) })
+        let es: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        for k in 0..4 {
+            let a = qv[k]
+            let b = qv[(k + 1) % 4]
+            vf_sum[a.to_u64()] = vf_sum[a.to_u64()].add(fp)
+            vf_cnt[a.to_u64()] += 1u32
+            let key = mops_edge_key(a, b)
+            let eid = match edge_map.lookup(key) {
+                .Some(id) => {
+                    let e = edges[id.to_u64()]
+                    let f1 = if e.count == 1u32 { f.to_u32() } else { e.f1 }
+                    edges[id.to_u64()] = QuadEdge { f1, count: e.count + 1u32, ..e }
+                    id
+                }
+                .None => {
+                    let id = edges.len().to_u32()
+                    let s = crease_map.lookup(key) ?? 0.0
+                    edge_map.insert(key, id)
+                    edges.push(QuadEdge { a, b, f0: f.to_u32(), f1: 0u32, count: 1u32, sharp: s })
+                    id
+                }
+            }
+            es[k] = eid
+        }
+        quad_e.push(es)
+    }
+
+    // 2. Accumulate vertex edge-midpoint and crease-neighbor stats.
+    let ne = edges.len()
+    let ve_sum = Vec.filled<V3>(nv, zero)
+    let ve_cnt = Vec.filled<u32>(nv, 0u32)
+    let cs_cnt = Vec.filled<u32>(nv, 0u32)
+    let cs_sum = Vec.filled<V3>(nv, zero)
+    let cs_w = Vec.filled<f32>(nv, 0.0)
+    let on_bnd = Vec.filled<bool>(nv, false)
+    for ei in 0..ne {
+        let e = edges[ei]
+        let a = e.a.to_u64(); let b = e.b.to_u64()
+        let pa = q.positions[a]; let pb = q.positions[b]
+        let mid = pa.add(pb).mul(0.5)
+        ve_sum[a] = ve_sum[a].add(mid); ve_cnt[a] += 1u32
+        ve_sum[b] = ve_sum[b].add(mid); ve_cnt[b] += 1u32
+        let is_bnd = e.count == 1u32
+        let w = if is_bnd { BOUNDARY_SHARPNESS } else { e.sharp }
+        if is_bnd { on_bnd[a] = true; on_bnd[b] = true }
+        if w > 0.0 {
+            cs_cnt[a] += 1u32; cs_sum[a] = cs_sum[a].add(pb); cs_w[a] += w
+            cs_cnt[b] += 1u32; cs_sum[b] = cs_sum[b].add(pa); cs_w[b] += w
+        }
+    }
+
+    let out = QuadMesh {}
+    out.positions.reserve(nv + ne + nf)
+    out.uvs.reserve(nv + ne + nf)
+    out.quads.reserve(nf * 4)
+
+    // 3. Updated original vertices (0..nv).
+    for i in 0..nv {
+        let p = q.positions[i]
+        let fc = vf_cnt[i]
+        let ec = ve_cnt[i]
+        let np = if fc == 0u32 || ec == 0u32 {
+            p
+        } else {
+            let n = fc.to_f32()
+            let f_avg = vf_sum[i].mul(1.0 / n)
+            let r_avg = ve_sum[i].mul(1.0 / ec.to_f32())
+            let smooth = f_avg.add(r_avg.mul(2.0)).add(p.mul(n - 3.0)).mul(1.0 / n)
+            let sc = cs_cnt[i]
+            if sc == 2u32 {
+                let crease_p = p.mul(0.75).add(cs_sum[i].mul(0.125))
+                if on_bnd[i] { crease_p } else { smooth.lerp(crease_p, std.f32.min(0.5 * cs_w[i], 1.0)) }
+            } else if sc >= 3u32 {
+                if on_bnd[i] { p } else { smooth.lerp(p, std.f32.min(cs_w[i] / sc.to_f32(), 1.0)) }
+            } else {
+                smooth
+            }
+        }
+        let _ = out.push_vertex(np, q.uvs[i])
+    }
+
+    // 4. Edge points (nv..nv+ne) and propagated child creases.
+    let e_base = nv.to_u32()
+    for ei in 0..ne {
+        let e = edges[ei]
+        let pa = q.positions[e.a.to_u64()]
+        let pb = q.positions[e.b.to_u64()]
+        let sharp_p = pa.add(pb).mul(0.5)
+        let ep = if e.count == 2u32 {
+            let smooth_p = pa.add(pb).add(face_p[e.f0.to_u64()]).add(face_p[e.f1.to_u64()]).mul(0.25)
+            smooth_p.lerp(sharp_p, std.f32.min(e.sharp, 1.0))
+        } else {
+            sharp_p
+        }
+        let ua = q.uvs[e.a.to_u64()]; let ub = q.uvs[e.b.to_u64()]
+        let eid = out.push_vertex(ep, UV3D { u: 0.5 * (ua.u + ub.u), v: 0.5 * (ua.v + ub.v) })
+        if e.sharp > 1.0 {
+            let rem = e.sharp - 1.0
+            out.creases.push((e.a, eid, rem))
+            out.creases.push((eid, e.b, rem))
+        }
+    }
+
+    // 5. Face points (nv+ne..nv+ne+nf) and 1-to-4 CCW quad split.
+    let f_base = (nv + ne).to_u32()
+    for f in 0..nf {
+        let _ = out.push_vertex(face_p[f], face_uv[f])
+    }
+    for f in 0..nf {
+        let qv = q.quads[f]
+        let es = quad_e[f]
+        let fp = f_base + f.to_u32()
+        let e0 = e_base + es[0]; let e1 = e_base + es[1]
+        let e2 = e_base + es[2]; let e3 = e_base + es[3]
+        out.push_quad(qv[0], e0, fp, e3)
+        out.push_quad(e0, qv[1], e1, fp)
+        out.push_quad(fp, e1, qv[2], e2)
+        out.push_quad(e3, fp, e2, qv[3])
+    }
+    out
+}
+
+/// Apply `levels` passes of Catmull-Clark subdivision with semi-sharp edge
+/// creases and boundary crease rules. Stops early if the next pass would exceed
+/// `1_000_000` quads.
+pub fn QuadMesh.subdivide(q: QuadMesh, levels: u32) -> QuadMesh {
+    let nv = q.positions.len()
+    let cur = q.cloned()
+    if levels == 0u32 || nv == 0 || cur.quads.is_empty() { return cur }
+    for f in 0..cur.quads.len() {
+        let qv = cur.quads[f]
+        if qv[0].to_u64() >= nv || qv[1].to_u64() >= nv || qv[2].to_u64() >= nv || qv[3].to_u64() >= nv {
+            return cur
+        }
+    }
+    for _ in 0..levels {
+        if cur.quads.len() > QUAD_SUBDIV_MAX / 4 { break }
+        cur = cur.subdivide_once()
+    }
+    cur
+}
+
+/// Convert a `QuadMesh` into a triangle `Mesh3D`, splitting each quad along its
+/// shorter diagonal (preserving CCW winding) and computing normals with
+/// `Mesh3D.creased_normals(crease_deg)` (`180.0` for all-smooth shading).
+pub fn QuadMesh.to_mesh(q: QuadMesh, crease_deg: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let nv = q.positions.len()
+    if nv == 0 || q.quads.is_empty() { return m }
+    let has_uv = q.uvs.len() == nv
+    m.positions.reserve(nv)
+    m.normals.reserve(nv)
+    m.uvs.reserve(nv)
+    m.indices.reserve(q.quads.len() * 6)
+    let up = v3(0.0, 1.0, 0.0)
+    for i in 0..nv {
+        let uv = if has_uv { q.uvs[i] } else { UV3D { u: 0.0, v: 0.0 } }
+        m.vertex(q.positions[i], up, uv.u, uv.v)
+    }
+    for f in 0..q.quads.len() {
+        let qv = q.quads[f]
+        let i0 = qv[0].to_u64(); let i1 = qv[1].to_u64()
+        let i2 = qv[2].to_u64(); let i3 = qv[3].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv || i3 >= nv { continue }
+        let d02 = q.positions[i0].distance_sq(q.positions[i2])
+        let d13 = q.positions[i1].distance_sq(q.positions[i3])
+        if d02 <= d13 {
+            m.triangle(i0, i1, i2)
+            m.triangle(i0, i2, i3)
+        } else {
+            m.triangle(i0, i1, i3)
+            m.triangle(i1, i2, i3)
+        }
+    }
+    m.creased_normals(crease_deg)
+}
