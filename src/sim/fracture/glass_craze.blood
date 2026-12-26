@@ -1,0 +1,510 @@
+/// Deterministic procedural PBR maps for laminated spiderweb and tempered
+/// micro-diced shattered glass.
+///
+/// Outputs four planar linear `Color2D` maps in `tex2d.blood`'s top-left
+/// row-major convention (`u = (x + 0.5) / w`, `v = (y + 0.5) / h`, `v` down):
+/// - `albedo`: linear RGB frost-scatter tint (upload with `upload_srgb`).
+/// - `roughness`: linear RGB roughness in `[0, 1]` (upload with `upload_linear`).
+/// - `normal`: unit signed tangent-space normal `normalize(-dx, dy, 1)` in `[-1, 1]`
+///   matching `Slope2D.to_normal` and `Color2D.upload_normal16`.
+/// - `transmission`: linear RGB transmission in `[0, 1]` (reduced along frosted
+///   cracks and `0` in punched-out holes); alpha `a` is the cutout mask (`1` intact,
+///   `0` inside a jagged punched-out hole).
+///
+/// Uses bounded-box segment splatting for laminated spiderwebs and a cached 3x3
+/// spatial-hash exact-edge Voronoi for tempered micro-dicing (no `O(W*H*N)` scan).
+namespace bloodshot
+
+/// Glass cracking pattern for `bake_glass_craze`.
+@derive(Copy, Eq)
+pub enum CrazeMode {
+    /// Sharp jagged radial cracks with branching and concentric stress rings.
+    Laminated
+    /// Dense Voronoi micro-dicing with per-granule tilted tangent-space facets.
+    Tempered
+    /// Primary laminated spiderweb combined with tempered micro-dicing.
+    Hybrid
+}
+
+/// One impact site in normalized top-left UV coordinates (`[0, 1] x [0, 1]`).
+@derive(Copy)
+pub struct CrazeImpact {
+    pub u: f32 = 0.5
+    pub v: f32 = 0.5
+    /// Crack reach in UV units (measured along `v`; `u` is scaled by `aspect`).
+    pub radius: f32 = 0.45
+    /// Relative crack/frost intensity multiplier (`0..=2`).
+    pub strength: f32 = 1.0
+    /// Optional jagged punched-out hole radius in UV units (`0.0` = no hole).
+    pub hole_radius: f32 = 0.0
+}
+
+/// Baking options for `bake_glass_craze`.
+@derive(Copy)
+pub struct CrazeOptions {
+    pub mode: CrazeMode = .Tempered
+    /// Crack propagation progress in `0..=1` (`0.0` returns clean uncracked glass).
+    pub progress: f32 = 1.0
+    /// Physical `width / height` aspect ratio so rings and dice stay isotropic.
+    pub aspect: f32 = 1.0
+    /// Voronoi granule count across `v = 0..1` (e.g. 48..90 for 5..12 mm auto glass).
+    pub dice_cells: f32 = 48.0
+    /// Primary radial spiderweb cracks per impact.
+    pub rays: u32 = 18u32
+    /// Concentric stress rings per impact.
+    pub rings: u32 = 7u32
+    /// Half-width of the sharp V-groove crack in UV units.
+    pub crack_width: f32 = 0.0018
+    /// Width of the frosted internal-reflection halo outside the crack groove.
+    pub halo_width: f32 = 0.007
+    /// Maximum per-granule tangent-space slope tilt in tempered/hybrid mode.
+    pub facet_tilt: f32 = 0.14
+    /// Normal-map V-groove slope strength along crack edges.
+    pub groove_depth: f32 = 1.4
+    /// Roughness of intact glass.
+    pub base_roughness: f32 = 0.02
+    /// Roughness at frosted crack cores.
+    pub frost_roughness: f32 = 0.78
+    pub seed: u64 = 1
+}
+
+/// Baked linear PBR texture set returned by `bake_glass_craze`.
+pub struct CrazeMaps {
+    pub albedo: Color2D
+    pub roughness: Color2D
+    pub normal: Color2D
+    pub transmission: Color2D
+}
+
+@derive(Copy)
+priv struct CrazeVoronoiHit {
+    priv edge_dist: f32
+    priv gx: f32
+    priv gy: f32
+    priv cell_x: f32
+    priv cell_y: f32
+    priv cell_hash: u32
+}
+
+priv struct CrazeField {
+    priv w: u32
+    priv h: u32
+    priv aspect: f32
+    priv dist: Vec<f32>
+    priv gx: Vec<f32>
+    priv gy: Vec<f32>
+    priv weight: Vec<f32>
+}
+
+@inline @overflow(wrap)
+priv fn CrazeVoronoiHit.hash2(ix: i32, iy: i32, seed: u32) -> u32 {
+    let h = (ix.to_u32() * 0x27d4eb2du32) ^ (iy.to_u32() * 0x165667b1u32) ^ (seed * 0x9e3779b9u32)
+    let h1 = (h ^ (h >> 15)) * 0x85ebca6bu32
+    let h2 = (h1 ^ (h1 >> 13)) * 0xc2b2ae35u32
+    h2 ^ (h2 >> 16)
+}
+
+@inline
+priv fn CrazeVoronoiHit.u01_lo(h: u32) -> f32 {
+    ((h & 0xffffu32).to_f32() + 0.5) * (1.0 / 65536.0)
+}
+
+@inline
+priv fn CrazeVoronoiHit.u01_hi(h: u32) -> f32 {
+    ((h >> 16).to_f32() + 0.5) * (1.0 / 65536.0)
+}
+
+@inline
+priv fn CrazeVoronoiHit.smooth01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 { return if x >= edge1 { 1.0 } else { 0.0 } }
+    let t = std.num.clamp<f32>((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Exact perpendicular Voronoi edge distance in metric UV space using a single
+/// cached 3x3 lattice hash pass (9 hashes per pixel, zero allocations).
+@inline
+priv fn CrazeVoronoiHit.sample(px: f32, py: f32, cells: f32, seed: u32) -> CrazeVoronoiHit {
+    let sx = px * cells
+    let sy = py * cells
+    let fx = std.f32.floor(sx)
+    let fy = std.f32.floor(sy)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let lx = sx - fx
+    let ly = sy - fy
+    let rx: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ry: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let best_k: u64 = 0
+    let best_d2 = 1.0e9f32
+    let best_h = 0u32
+    let k: u64 = 0
+    for dy in -1i32..=1i32 {
+        let dyf = dy.to_f32() - ly
+        for dx in -1i32..=1i32 {
+            let h = CrazeVoronoiHit.hash2(ix + dx, iy + dy, seed)
+            // Keep sites slightly inside [0.08, 0.92] for compact tempered-glass dice.
+            let ox = 0.08 + 0.84 * CrazeVoronoiHit.u01_lo(h)
+            let oy = 0.08 + 0.84 * CrazeVoronoiHit.u01_hi(h)
+            let vx = dx.to_f32() - lx + ox
+            let vy = dyf + oy
+            rx[k] = vx
+            ry[k] = vy
+            let d2 = vx * vx + vy * vy
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_k = k
+                best_h = h
+            }
+            k += 1
+        }
+    }
+    let mrx = rx[best_k]
+    let mry = ry[best_k]
+    let md = 8.0f32
+    let bgx = 0.0f32
+    let bgy = 0.0f32
+    for j in 0u64..9u64 {
+        if j == best_k { continue }
+        let dx = rx[j] - mrx
+        let dy = ry[j] - mry
+        let len2 = dx * dx + dy * dy
+        if len2 <= 1.0e-10 { continue }
+        let inv = 1.0 / std.f32.sqrt(len2)
+        let nx = dx * inv
+        let ny = dy * inv
+        let ed = 0.5 * ((mrx + rx[j]) * nx + (mry + ry[j]) * ny)
+        if ed < md {
+            md = ed
+            // Gradient pointing away from the bisector edge into the cell interior.
+            bgx = -nx
+            bgy = -ny
+        }
+    }
+    let inv_cells = 1.0 / cells
+    CrazeVoronoiHit {
+        edge_dist: std.num.max<f32>(md, 0.0) * inv_cells
+        gx: bgx
+        gy: bgy
+        cell_x: (sx + mrx) * inv_cells
+        cell_y: (sy + mry) * inv_cells
+        cell_hash: best_h
+    }
+}
+
+priv fn CrazeField.new(w: u32, h: u32, aspect: f32) -> CrazeField {
+    let n = w.to_u64() * h.to_u64()
+    CrazeField {
+        w, h, aspect,
+        dist: Vec.filled<f32>(n, 1.0e6),
+        gx: Vec.filled<f32>(n, 0.0),
+        gy: Vec.filled<f32>(n, 0.0),
+        weight: Vec.filled<f32>(n, 0.0),
+    }
+}
+
+@derive(Copy)
+priv struct CrazeSeg {
+    priv ax: f32
+    priv ay: f32
+    priv bx: f32
+    priv by: f32
+    priv strength: f32
+    priv reach: f32
+}
+
+/// Splat exact segment distance into `field` over only the segment's padded pixel bbox.
+priv fn CrazeField.splat(mut f: CrazeField, seg: CrazeSeg) {
+    let wf = f.w.to_f32()
+    let hf = f.h.to_f32()
+    let inv_a = 1.0 / f.aspect
+    let min_x = (std.num.min<f32>(seg.ax, seg.bx) - seg.reach) * inv_a * wf - 1.0
+    let max_x = (std.num.max<f32>(seg.ax, seg.bx) + seg.reach) * inv_a * wf + 1.0
+    let min_y = (std.num.min<f32>(seg.ay, seg.by) - seg.reach) * hf - 1.0
+    let max_y = (std.num.max<f32>(seg.ay, seg.by) + seg.reach) * hf + 1.0
+    if max_x < 0.0 || max_y < 0.0 || min_x >= wf || min_y >= hf { return }
+    let x0 = std.num.clamp<f32>(std.f32.floor(min_x), 0.0, wf - 1.0).to_u64()
+    let x1 = std.num.clamp<f32>(std.f32.floor(max_x), 0.0, wf - 1.0).to_u64()
+    let y0 = std.num.clamp<f32>(std.f32.floor(min_y), 0.0, hf - 1.0).to_u64()
+    let y1 = std.num.clamp<f32>(std.f32.floor(max_y), 0.0, hf - 1.0).to_u64()
+    let abx = seg.bx - seg.ax
+    let aby = seg.by - seg.ay
+    let ab2 = abx * abx + aby * aby
+    if ab2 <= 1.0e-12 { return }
+    let inv_ab2 = 1.0 / ab2
+    let r2 = seg.reach * seg.reach
+    let stride = f.w.to_u64()
+    let step_x = f.aspect / wf
+    let step_y = 1.0 / hf
+    for y in y0..=y1 {
+        let py = (y.to_f32() + 0.5) * step_y
+        let row = y * stride
+        for x in x0..=x1 {
+            let px = (x.to_f32() + 0.5) * step_x
+            let t = std.num.clamp<f32>(((px - seg.ax) * abx + (py - seg.ay) * aby) * inv_ab2, 0.0, 1.0)
+            let dx = px - (seg.ax + abx * t)
+            let dy = py - (seg.ay + aby * t)
+            let d2 = dx * dx + dy * dy
+            if d2 >= r2 { continue }
+            let d = std.f32.sqrt(d2)
+            let idx = row + x
+            if d < f.dist[idx] {
+                f.dist[idx] = d
+                if d > 1.0e-7 {
+                    let inv = 1.0 / d
+                    f.gx[idx] = dx * inv
+                    f.gy[idx] = dy * inv
+                } else {
+                    f.gx[idx] = 0.0
+                    f.gy[idx] = 0.0
+                }
+                f.weight[idx] = seg.strength
+            }
+        }
+    }
+}
+
+priv fn CrazeField.build_spiderweb(
+    mut f: CrazeField, imp: CrazeImpact, imp_idx: u64, options: CrazeOptions, reach: f32,
+) {
+    let prog = std.num.clamp<f32>(options.progress, 0.0, 1.0)
+    let rad = imp.radius * prog
+    if !(rad > 1.0e-4) || !(imp.strength > 0.0) { return }
+    let str_ = std.num.clamp<f32>(imp.strength, 0.0, 2.0)
+    let cx = imp.u * f.aspect
+    let cy = imp.v
+    let rays = std.num.clamp<u64>(options.rays.to_u64(), 3, 64)
+    let rings = std.num.clamp<u64>(options.rings.to_u64(), 1, 24)
+    let steps = rings + 3
+    let key = options.seed ^ std.rand.splitmix_word(imp_idx, 0x51f15eu64)
+    let two_pi = 2.0 * std.f32.PI
+    // Store ray node coordinates so concentric stress rings connect between adjacent rays.
+    let node_x = Vec.filled<f32>(rays * (steps + 1), cx)
+    let node_y = Vec.filled<f32>(rays * (steps + 1), cy)
+    for r in 0..rays {
+        let base_ang = (r.to_f32() + 0.35 * voronoi_rand_signed(key, r * 31)) * two_pi / rays.to_f32()
+        let ray_len = rad * (0.68 + 0.52 * voronoi_rand01(key, r * 31 + 1))
+        let ang = base_ang
+        let px = cx; let py = cy
+        for s in 1..=steps {
+            let frac = s.to_f32() / steps.to_f32()
+            let dist = ray_len * std.f32.pow(frac, 1.25)
+            ang += 0.09 * voronoi_rand_signed(key, r * 31 + s * 2 + 3)
+            let nx = cx + std.f32.cos(ang) * dist
+            let ny = cy + std.f32.sin(ang) * dist
+            node_x[r * (steps + 1) + s] = nx
+            node_y[r * (steps + 1) + s] = ny
+            let taper = str_ * (1.0 - 0.35 * frac)
+            f.splat(CrazeSeg { ax: px, ay: py, bx: nx, by: ny, strength: taper, reach })
+            // Occasional sharp secondary fork branch.
+            if s >= 2 && s + 1 < steps && voronoi_rand01(key, r * 97 + s) > 0.62 {
+                let side = if voronoi_rand01(key, r * 97 + s + 500) > 0.5 { 1.0 } else { -1.0 }
+                let bang = ang + side * (0.28 + 0.32 * voronoi_rand01(key, r * 97 + s + 900))
+                let blen = ray_len * (0.12 + 0.14 * voronoi_rand01(key, r * 97 + s + 1300)) * (1.0 - 0.5 * frac)
+                let mx = nx + std.f32.cos(bang) * blen * 0.55
+                let my = ny + std.f32.sin(bang) * blen * 0.55
+                let ex = mx + std.f32.cos(bang + side * 0.18) * blen * 0.45
+                let ey = my + std.f32.sin(bang + side * 0.18) * blen * 0.45
+                f.splat(CrazeSeg { ax: nx, ay: ny, bx: mx, by: my, strength: taper * 0.72, reach })
+                f.splat(CrazeSeg { ax: mx, ay: my, bx: ex, by: ey, strength: taper * 0.5, reach })
+            }
+            px = nx; py = ny
+        }
+    }
+    // Concentric curved stress rings bowed slightly between adjacent rays.
+    for ring in 1..=rings {
+        let s = ring
+        let ring_w = str_ * (0.85 - 0.4 * (ring.to_f32() / rings.to_f32()))
+        for r in 0..rays {
+            if voronoi_rand01(key, 4000 + ring * 131 + r) < 0.12 { continue }
+            let r_next = (r + 1) % rays
+            let ax = node_x[r * (steps + 1) + s]
+            let ay = node_y[r * (steps + 1) + s]
+            let bx = node_x[r_next * (steps + 1) + s]
+            let by = node_y[r_next * (steps + 1) + s]
+            let mx = 0.5 * (ax + bx)
+            let my = 0.5 * (ay + by)
+            let rdx = mx - cx; let rdy = my - cy
+            let bow = 0.08 + 0.10 * voronoi_rand_signed(key, 8000 + ring * 131 + r)
+            let qx = mx + rdx * bow
+            let qy = my + rdy * bow
+            f.splat(CrazeSeg { ax, ay, bx: qx, by: qy, strength: ring_w, reach })
+            f.splat(CrazeSeg { ax: qx, ay: qy, bx, by, strength: ring_w, reach })
+        }
+    }
+}
+
+priv fn CrazeMaps.clean(w: u32, h: u32, base_rough: f32) -> CrazeMaps {
+    CrazeMaps {
+        albedo: Color2D.fill(w, h, Rgba2D { r: 0.90, g: 0.94, b: 0.93, a: 1.0 })
+        roughness: Color2D.fill(w, h, Rgba2D { r: base_rough, g: base_rough, b: base_rough, a: 1.0 })
+        normal: Color2D.fill(w, h, Rgba2D { r: 0.0, g: 0.0, b: 1.0, a: 1.0 })
+        transmission: Color2D.fill(w, h, Rgba2D { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    }
+}
+
+@inline
+priv fn CrazeImpact.jagged_hole_factor(dx: f32, dy: f32, phase: f32) -> f32 {
+    let ang = std.f32.atan2(dy, dx)
+    1.0 + 0.18 * std.f32.sin(ang * 5.0 + phase) + 0.11 * std.f32.cos(ang * 9.0 - phase * 1.7)
+}
+
+/// Bake deterministic laminated, tempered, or hybrid shattered-glass PBR maps.
+pub fn bake_glass_craze(
+    width: u32, height: u32, impacts: [CrazeImpact], options: CrazeOptions,
+) -> CrazeMaps {
+    let base_r = if std.f32.is_finite(options.base_roughness) {
+        std.num.clamp<f32>(options.base_roughness, 0.0, 1.0)
+    } else { 0.02 }
+    if width == 0u32 || height == 0u32 { return CrazeMaps.clean(0u32, 0u32, base_r) }
+    let prog = if std.f32.is_finite(options.progress) {
+        std.num.clamp<f32>(options.progress, 0.0, 1.0)
+    } else { 0.0 }
+    if prog <= 0.0 || impacts.len == 0 { return CrazeMaps.clean(width, height, base_r) }
+
+    let frost_r = if std.f32.is_finite(options.frost_roughness) {
+        std.num.clamp<f32>(options.frost_roughness, base_r, 1.0)
+    } else { 0.78 }
+    let aspect = if std.f32.is_finite(options.aspect) && options.aspect > 0.05 { options.aspect } else { 1.0 }
+    let cells = if std.f32.is_finite(options.dice_cells) {
+        std.num.clamp<f32>(options.dice_cells, 4.0, 512.0)
+    } else { 48.0 }
+    let cw = if std.f32.is_finite(options.crack_width) && options.crack_width > 1.0e-5 {
+        options.crack_width
+    } else { 0.0018 }
+    let hw = if std.f32.is_finite(options.halo_width) && options.halo_width >= 0.0 {
+        options.halo_width
+    } else { 0.007 }
+    let tilt_max = if std.f32.is_finite(options.facet_tilt) {
+        std.num.clamp<f32>(options.facet_tilt, 0.0, 1.0)
+    } else { 0.14 }
+    let groove = if std.f32.is_finite(options.groove_depth) {
+        std.num.clamp<f32>(options.groove_depth, 0.0, 8.0)
+    } else { 1.4 }
+    let use_web = options.mode == .Laminated || options.mode == .Hybrid
+    let use_dice = options.mode == .Tempered || options.mode == .Hybrid
+    let reach = cw + hw
+    let web = if use_web {
+        let f = CrazeField.new(width, height, aspect)
+        for i in 0..impacts.len {
+            let imp = impacts[i]
+            if std.f32.is_finite(imp.u + imp.v + imp.radius + imp.strength) {
+                f.build_spiderweb(imp, i, options, reach)
+            }
+        }
+        f
+    } else {
+        CrazeField { w: 0u32, h: 0u32, aspect, dist: [], gx: [], gy: [], weight: [] }
+    }
+
+    let maps = CrazeMaps.clean(width, height, base_r)
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let step_x = aspect / wf
+    let step_y = 1.0 / hf
+    let stride = width.to_u64()
+    let seed32 = (options.seed ^ (options.seed >> 32)).to_u32()
+    let seed_tilt = seed32 ^ 0x6d2b79f5u32
+
+    for y in 0u64..height.to_u64() {
+        let py = (y.to_f32() + 0.5) * step_y
+        let row = y * stride
+        for x in 0u64..stride {
+            let px = (x.to_f32() + 0.5) * step_x
+            let idx = row + x
+            let env = 0.0f32
+            let hole = false
+            for i in 0..impacts.len {
+                let imp = impacts[i]
+                let rad = imp.radius * prog
+                if !(rad > 1.0e-5) || !(imp.strength > 0.0) { continue }
+                let dx = px - imp.u * aspect
+                let dy = py - imp.v
+                let d2 = dx * dx + dy * dy
+                if d2 < rad * rad {
+                    let d = std.f32.sqrt(d2)
+                    let fall = 1.0 - CrazeVoronoiHit.smooth01(rad * 0.72, rad, d)
+                    let w = std.num.clamp<f32>(imp.strength, 0.0, 2.0) * fall
+                    if w > env { env = w }
+                }
+                if !use_dice && imp.hole_radius > 0.0 {
+                    let hr = imp.hole_radius * prog
+                    if d2 < hr * hr * 1.9 {
+                        let d = std.f32.sqrt(d2)
+                        let phase = (i.to_f32() + 1.0) * 2.17 + (seed32 & 255u32).to_f32() * 0.03
+                        if d < hr * CrazeImpact.jagged_hole_factor(dx, dy, phase) { hole = true }
+                    }
+                }
+            }
+            let best_d = 1.0e6f32
+            let bgx = 0.0f32; let bgy = 0.0f32
+            let crack_str = 0.0f32
+            let tx = 0.0f32; let ty = 0.0f32
+            if use_dice && env > 0.001 {
+                let vh = CrazeVoronoiHit.sample(px, py, cells, seed32)
+                best_d = vh.edge_dist
+                bgx = vh.gx; bgy = vh.gy
+                crack_str = std.num.min<f32>(env, 1.0)
+                let th = CrazeVoronoiHit.hash2(vh.cell_hash.to_i32(), 17i32, seed_tilt)
+                let tilt_amp = tilt_max * crack_str
+                tx = (CrazeVoronoiHit.u01_lo(th) * 2.0 - 1.0) * tilt_amp
+                ty = (CrazeVoronoiHit.u01_hi(th) * 2.0 - 1.0) * tilt_amp
+                // Punch out whole Voronoi granules near impact for a crisp jagged hole.
+                for i in 0..impacts.len {
+                    let imp = impacts[i]
+                    if imp.hole_radius <= 0.0 { continue }
+                    let hr = imp.hole_radius * prog
+                    let cdx = vh.cell_x - imp.u * aspect
+                    let cdy = vh.cell_y - imp.v
+                    let jitter = 0.78 + 0.44 * CrazeVoronoiHit.u01_lo(vh.cell_hash)
+                    let lim = hr * jitter
+                    if cdx * cdx + cdy * cdy < lim * lim { hole = true }
+                }
+            }
+            if use_web {
+                let wd = web.dist[idx]
+                if wd < best_d {
+                    best_d = wd
+                    bgx = web.gx[idx]; bgy = web.gy[idx]
+                    crack_str = std.num.min<f32>(web.weight[idx], 1.0)
+                }
+            }
+            if hole {
+                maps.albedo.a[idx] = 0.0
+                maps.transmission.r[idx] = 0.0
+                maps.transmission.g[idx] = 0.0
+                maps.transmission.b[idx] = 0.0
+                maps.transmission.a[idx] = 0.0
+                continue
+            }
+            if crack_str <= 0.0005 && tx == 0.0 && ty == 0.0 { continue }
+            let cm = (1.0 - CrazeVoronoiHit.smooth01(0.0, cw, best_d)) * crack_str
+            let hm = (1.0 - CrazeVoronoiHit.smooth01(cw * 0.4, reach, best_d)) * crack_str
+            // V-groove slope points down into the crack (height rises along +bgx, +bgy).
+            let g_amp = if best_d < cw { groove * (1.0 - best_d / cw) * crack_str } else { 0.0 }
+            let sx = tx + bgx * g_amp
+            let sy = ty + bgy * g_amp
+            let nx = -sx; let ny = sy; let nz = 1.0f32
+            let inv_n = 1.0 / std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            maps.normal.r[idx] = nx * inv_n
+            maps.normal.g[idx] = ny * inv_n
+            maps.normal.b[idx] = nz * inv_n
+
+            let frost = std.num.clamp<f32>(std.num.max<f32>(cm, hm * 0.72), 0.0, 1.0)
+            maps.albedo.r[idx] = 0.90 + (0.97 - 0.90) * frost
+            maps.albedo.g[idx] = 0.94 + (0.99 - 0.94) * frost
+            maps.albedo.b[idx] = 0.93 + (1.00 - 0.93) * frost
+
+            let rough = base_r + (frost_r - base_r) * frost
+            maps.roughness.r[idx] = rough
+            maps.roughness.g[idx] = rough
+            maps.roughness.b[idx] = rough
+
+            let tr = std.num.clamp<f32>(1.0 - 0.86 * cm - 0.48 * hm * (1.0 - cm), 0.0, 1.0)
+            maps.transmission.r[idx] = tr
+            maps.transmission.g[idx] = tr
+            maps.transmission.b[idx] = tr
+        }
+    }
+    maps
+}

@@ -1,0 +1,279 @@
+/// Geometry templates and quaternion helpers for `debris3d.blood`.
+/// Every shape has a strictly fixed vertex and triangle count so `DebrisCloud3D`
+/// emits constant-topology batches suitable for `DynamicMesh3D` BLAS refit.
+namespace bloodshot
+
+/// 3D particle geometry template for `DebrisEmitter`.
+@derive(Copy, Eq)
+pub enum DebrisShape {
+    /// Crisp thin asymmetric 6-tri bipyramid shard (18 flat-shaded verts).
+    /// Catches specular glints from every angle and never vanishes edge-on.
+    GlassFlake
+    /// Slightly irregular 12-tri tempered-glass dice granule (24 flat-shaded verts).
+    GlassCube
+    /// Velocity-aligned tapered 8-tri closed needle (6 verts, visible from all angles).
+    SparkStreak
+    /// Irregular faceted 8-tri rock/sand clump (24 flat-shaded verts).
+    DirtClod
+}
+
+@derive(Copy)
+priv struct DebrisQuat {
+    priv v: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv w: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct DebrisEmitSpec {
+    priv pos: V3
+    priv vel: V3
+    priv rot: DebrisQuat
+    priv size: f32
+    priv streak_time: f32
+    priv seed: u64
+    priv shape: DebrisShape
+}
+
+@inline
+priv fn debris_quat_unit(q: DebrisQuat) -> DebrisQuat {
+    let l2 = q.v.dot(q.v) + q.w * q.w
+    if std.f32.is_finite(l2) && l2 > 1.0e-12 {
+        let inv = 1.0 / std.f32.sqrt(l2)
+        DebrisQuat { v: q.v.mul(inv), w: q.w * inv }
+    } else {
+        DebrisQuat {}
+    }
+}
+
+@inline
+priv fn DebrisQuat.mul(a: DebrisQuat, b: DebrisQuat) -> DebrisQuat {
+    DebrisQuat {
+        v: b.v.mul(a.w).add(a.v.mul(b.w)).add(a.v.cross(b.v))
+        w: a.w * b.w - a.v.dot(b.v)
+    }
+}
+
+@inline
+priv fn debris_quat_integrate(q: DebrisQuat, omega: V3, dt: f32) -> DebrisQuat {
+    let wlen = omega.length()
+    if !std.f32.is_finite(wlen) || wlen <= 1.0e-5 { return q }
+    let half = 0.5 * wlen * dt
+    let dq = DebrisQuat { v: omega.mul(std.f32.sin(half) / wlen), w: std.f32.cos(half) }
+    debris_quat_unit(DebrisQuat.mul(dq, q))
+}
+
+/// Clamp the shortest-arc rotation from `q_open` to `q_close` to at most `max_rad`
+/// so linear 2-pose vertex interpolation never shrinks or inverts fast-spinning flakes.
+priv fn debris_quat_clamp_delta(q_open: DebrisQuat, q_close: DebrisQuat, max_rad: f32) -> DebrisQuat {
+    if !std.f32.is_finite(max_rad) || max_rad < 0.0 { return q_open }
+    let conj = DebrisQuat { v: q_open.v.mul(-1.0), w: q_open.w }
+    let dq = debris_quat_unit(DebrisQuat.mul(q_close, conj))
+    let sv = if dq.w < 0.0 { dq.v.mul(-1.0) } else { dq.v }
+    let sw = if dq.w < 0.0 { -dq.w } else { dq.w }
+    let vlen = sv.length()
+    let angle = 2.0 * std.f32.atan2(vlen, sw)
+    if angle <= max_rad || vlen <= 1.0e-7 { return q_close }
+    let half = 0.5 * max_rad
+    let clamped = DebrisQuat { v: sv.mul(std.f32.sin(half) / vlen), w: std.f32.cos(half) }
+    debris_quat_unit(DebrisQuat.mul(clamped, q_open))
+}
+
+@inline
+priv fn debris_shape_verts(shape: DebrisShape) -> u64 {
+    match shape {
+        .GlassFlake => 18
+        .GlassCube => 24
+        .SparkStreak => 6
+        .DirtClod => 24
+    }
+}
+
+@inline
+priv fn debris_shape_tris(shape: DebrisShape) -> u64 {
+    match shape {
+        .GlassFlake => 6
+        .GlassCube => 12
+        .SparkStreak => 8
+        .DirtClod => 8
+    }
+}
+
+@inline
+priv fn DebrisShape.push_flat_tri(mut m: Mesh3D, a: V3, b: V3, c: V3, write_idx: bool) {
+    let cr = b.sub(a).cross(c.sub(a))
+    let n = voronoi_safe_unit(cr, v3(0.0, 1.0, 0.0))
+    let base = m.positions.len()
+    m.vertex(a, n, 0.0, 0.0)
+    m.vertex(b, n, 1.0, 0.0)
+    m.vertex(c, n, 0.5, 1.0)
+    if write_idx { m.triangle(base, base + 1, base + 2) }
+}
+
+@inline
+priv fn DebrisShape.push_flat_quad(mut m: Mesh3D, a: V3, b: V3, c: V3, d: V3, write_idx: bool) {
+    let n0 = b.sub(a).cross(c.sub(a))
+    let n1 = c.sub(a).cross(d.sub(a))
+    let n = voronoi_safe_unit(n0.add(n1), v3(0.0, 1.0, 0.0))
+    let base = m.positions.len()
+    m.vertex(a, n, 0.0, 0.0)
+    m.vertex(b, n, 1.0, 0.0)
+    m.vertex(c, n, 1.0, 1.0)
+    m.vertex(d, n, 0.0, 1.0)
+    if write_idx {
+        m.triangle(base, base + 1, base + 2)
+        m.triangle(base, base + 2, base + 3)
+    }
+}
+
+/// Emit fixed-topology indices for one particle starting at vertex `base`.
+priv fn DebrisShape.push_indices(shape: DebrisShape, mut m: Mesh3D, base: u64) {
+    match shape {
+        .GlassFlake => {
+            for t in 0u64..6u64 {
+                let k = base + t * 3
+                m.triangle(k, k + 1, k + 2)
+            }
+        }
+        .GlassCube => {
+            for f in 0u64..6u64 {
+                let k = base + f * 4
+                m.triangle(k, k + 1, k + 2)
+                m.triangle(k, k + 2, k + 3)
+            }
+        }
+        .SparkStreak => {
+            // 0=head, 1=tail, 2..5=ring (right, up, -right, -up).
+            m.triangle(base, base + 2, base + 3)
+            m.triangle(base, base + 3, base + 4)
+            m.triangle(base, base + 4, base + 5)
+            m.triangle(base, base + 5, base + 2)
+            m.triangle(base + 1, base + 3, base + 2)
+            m.triangle(base + 1, base + 4, base + 3)
+            m.triangle(base + 1, base + 5, base + 4)
+            m.triangle(base + 1, base + 2, base + 5)
+        }
+        .DirtClod => {
+            for t in 0u64..8u64 {
+                let k = base + t * 3
+                m.triangle(k, k + 1, k + 2)
+            }
+        }
+    }
+}
+
+/// Collapse a dead or unborn particle to a degenerate zero-area point with a
+/// valid unit normal (required by `DynamicMesh3D`'s `PatchSource` check).
+priv fn debris_emit_collapsed(shape: DebrisShape, mut m: Mesh3D, at: V3, write_idx: bool) {
+    let base = m.positions.len()
+    let up = v3(0.0, 1.0, 0.0)
+    let nv = debris_shape_verts(shape)
+    for _ in 0..nv { m.vertex(at, up, 0.0, 0.0) }
+    if write_idx { shape.push_indices(mut m, base) }
+}
+
+priv fn DebrisShape.emit_flake(mut m: Mesh3D, s: DebrisEmitSpec, xf: Transform3D, write_idx: bool) {
+    let r = s.size
+    let k = s.seed
+    let r0 = r * (0.75 + 0.55 * voronoi_rand01(k, 20))
+    let r1 = r * (0.65 + 0.55 * voronoi_rand01(k, 21))
+    let r2 = r * (0.55 + 0.65 * voronoi_rand01(k, 22))
+    let a1 = 2.094 + 0.42 * voronoi_rand_signed(k, 23)
+    let a2 = 4.188 + 0.42 * voronoi_rand_signed(k, 24)
+    // CCW in XZ when viewed from +Y (x = cos, z = -sin).
+    let c0 = xf.point(v3(r0, 0.0, 0.0))
+    let c1 = xf.point(v3(r1 * std.f32.cos(a1), 0.0, -r1 * std.f32.sin(a1)))
+    let c2 = xf.point(v3(r2 * std.f32.cos(a2), 0.0, -r2 * std.f32.sin(a2)))
+    let ox = r * 0.12 * voronoi_rand_signed(k, 25)
+    let oz = r * 0.12 * voronoi_rand_signed(k, 26)
+    let top = xf.point(v3(ox, r * 0.17, oz))
+    let bot = xf.point(v3(-ox, -r * 0.15, -oz))
+    DebrisShape.push_flat_tri(mut m, top, c0, c1, write_idx)
+    DebrisShape.push_flat_tri(mut m, top, c1, c2, write_idx)
+    DebrisShape.push_flat_tri(mut m, top, c2, c0, write_idx)
+    DebrisShape.push_flat_tri(mut m, bot, c1, c0, write_idx)
+    DebrisShape.push_flat_tri(mut m, bot, c2, c1, write_idx)
+    DebrisShape.push_flat_tri(mut m, bot, c0, c2, write_idx)
+}
+
+priv fn DebrisShape.emit_cube(mut m: Mesh3D, s: DebrisEmitSpec, xf: Transform3D, write_idx: bool) {
+    let k = s.seed
+    let sx = s.size * (0.45 + 0.25 * voronoi_rand01(k, 30))
+    let sy = s.size * (0.35 + 0.25 * voronoi_rand01(k, 31))
+    let sz = s.size * (0.45 + 0.25 * voronoi_rand01(k, 32))
+    let p: [V3; 8] = [
+        v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0),
+    ]
+    for i in 0u64..8u64 {
+        let bx = if (i & 1) == 1 { 1.0 } else { -1.0 }
+        let by = if (i & 2) == 2 { 1.0 } else { -1.0 }
+        let bz = if (i & 4) == 4 { 1.0 } else { -1.0 }
+        let jx = 0.14 * voronoi_rand_signed(k, 40 + i * 3)
+        let jy = 0.14 * voronoi_rand_signed(k, 41 + i * 3)
+        let jz = 0.14 * voronoi_rand_signed(k, 42 + i * 3)
+        p[i] = xf.point(v3((bx + jx) * sx, (by + jy) * sy, (bz + jz) * sz))
+    }
+    // Outward CCW faces: +Z, -Z, +X, -X, +Y, -Y.
+    DebrisShape.push_flat_quad(mut m, p[4], p[5], p[7], p[6], write_idx)
+    DebrisShape.push_flat_quad(mut m, p[1], p[0], p[2], p[3], write_idx)
+    DebrisShape.push_flat_quad(mut m, p[5], p[1], p[3], p[7], write_idx)
+    DebrisShape.push_flat_quad(mut m, p[0], p[4], p[6], p[2], write_idx)
+    DebrisShape.push_flat_quad(mut m, p[6], p[7], p[3], p[2], write_idx)
+    DebrisShape.push_flat_quad(mut m, p[0], p[1], p[5], p[4], write_idx)
+}
+
+priv fn DebrisShape.emit_spark(mut m: Mesh3D, s: DebrisEmitSpec, xf: Transform3D, write_idx: bool) {
+    let speed = s.vel.length()
+    let fwd = if std.f32.is_finite(speed) && speed > 1.0e-4 {
+        s.vel.mul(1.0 / speed)
+    } else {
+        voronoi_safe_unit(xf.z, v3(0.0, 1.0, 0.0))
+    }
+    let ref_a = if std.f32.abs(fwd.y) < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let right = voronoi_safe_unit(ref_a.cross(fwd), v3(1.0, 0.0, 0.0))
+    let up = voronoi_safe_unit(fwd.cross(right), v3(0.0, 1.0, 0.0))
+    let st = if std.f32.is_finite(s.streak_time) && s.streak_time > 0.0 { s.streak_time } else { 0.01 }
+    let len = std.num.max<f32>(s.size * 2.5, speed * st)
+    let w = s.size * 0.45
+    let head = s.pos.add(fwd.mul(len * 0.30))
+    let tail = s.pos.sub(fwd.mul(len * 0.70))
+    let rc = s.pos.add(fwd.mul(len * 0.08))
+    let base = m.positions.len()
+    m.vertex(head, fwd, 0.5, 1.0)
+    m.vertex(tail, fwd.mul(-1.0), 0.5, 0.0)
+    m.vertex(rc.add(right.mul(w)), right, 1.0, 0.7)
+    m.vertex(rc.add(up.mul(w)), up, 0.5, 0.7)
+    m.vertex(rc.sub(right.mul(w)), right.mul(-1.0), 0.0, 0.7)
+    m.vertex(rc.sub(up.mul(w)), up.mul(-1.0), 0.5, 0.7)
+    if write_idx { DebrisShape.SparkStreak.push_indices(mut m, base) }
+}
+
+priv fn DebrisShape.emit_clod(mut m: Mesh3D, s: DebrisEmitSpec, xf: Transform3D, write_idx: bool) {
+    let r = s.size
+    let k = s.seed
+    let px = xf.point(v3(r * (0.65 + 0.45 * voronoi_rand01(k, 70)), r * 0.15 * voronoi_rand_signed(k, 71), 0.0))
+    let nx = xf.point(v3(-r * (0.65 + 0.45 * voronoi_rand01(k, 72)), r * 0.15 * voronoi_rand_signed(k, 73), 0.0))
+    let pz = xf.point(v3(0.0, r * 0.15 * voronoi_rand_signed(k, 74), r * (0.65 + 0.45 * voronoi_rand01(k, 75))))
+    let nz = xf.point(v3(0.0, r * 0.15 * voronoi_rand_signed(k, 76), -r * (0.65 + 0.45 * voronoi_rand01(k, 77))))
+    let py = xf.point(v3(r * 0.14 * voronoi_rand_signed(k, 78), r * (0.50 + 0.38 * voronoi_rand01(k, 79)), 0.0))
+    let ny = xf.point(v3(0.0, -r * (0.48 + 0.36 * voronoi_rand01(k, 80)), r * 0.14 * voronoi_rand_signed(k, 81)))
+    DebrisShape.push_flat_tri(mut m, py, px, nz, write_idx)
+    DebrisShape.push_flat_tri(mut m, py, nz, nx, write_idx)
+    DebrisShape.push_flat_tri(mut m, py, nx, pz, write_idx)
+    DebrisShape.push_flat_tri(mut m, py, pz, px, write_idx)
+    DebrisShape.push_flat_tri(mut m, ny, nz, px, write_idx)
+    DebrisShape.push_flat_tri(mut m, ny, nx, nz, write_idx)
+    DebrisShape.push_flat_tri(mut m, ny, pz, nx, write_idx)
+    DebrisShape.push_flat_tri(mut m, ny, px, pz, write_idx)
+}
+
+priv fn debris_emit_shape(mut m: Mesh3D, s: DebrisEmitSpec, write_idx: bool) {
+    let rot = Transform3D.quaternion(s.rot.v, s.rot.w)
+    let xf = Transform3D { origin: s.pos, ..rot }
+    match s.shape {
+        .GlassFlake => DebrisShape.emit_flake(mut m, s, xf, write_idx)
+        .GlassCube => DebrisShape.emit_cube(mut m, s, xf, write_idx)
+        .SparkStreak => DebrisShape.emit_spark(mut m, s, xf, write_idx)
+        .DirtClod => DebrisShape.emit_clod(mut m, s, xf, write_idx)
+    }
+}

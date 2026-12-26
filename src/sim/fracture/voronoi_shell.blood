@@ -1,0 +1,532 @@
+/// Deterministic curved-shell 3D Voronoi fracture for open or thin triangle meshes.
+///
+/// Clips any `Mesh3D` (polycarbonate lightbar dome, curved windshield, side window,
+/// headlight lens, ceramic or fiberglass panel) against exact 3D Voronoi bisector
+/// half-spaces with `KdTree3D` bounding-sphere pruning. Preserves smooth surface
+/// normals and original UVs on front and back faces, solidifies inward along vertex
+/// normals to `thickness`, and stitches only true outer boundary edges with a
+/// flat-shaded chamfered (optionally rough-faceted) rim so path-traced dielectrics
+/// catch crisp specular and internal-reflection edge glints.
+///
+/// Seed generators and ballistic shard helpers live in `voronoi_shell_seeds.blood`.
+/// Units: SI metres, kilograms, seconds, radians; right-handed Y-up.
+namespace bloodshot
+
+/// One solidified, beveled shard produced by `fracture_voronoi_shell`.
+/// `mesh` vertices are centered at `centroid` for clean rigid-body spinning.
+pub struct ShellShard {
+    pub mesh: Mesh3D
+    pub centroid: V3
+    pub normal: V3
+    pub area: f32
+    pub volume: f32
+    pub mass: f32
+    pub dist_from_impact: f32
+    pub bounds_radius: f32
+    pub cell_id: u32
+}
+
+/// Solidification, bevel, and metric options for `fracture_voronoi_shell`.
+@derive(Copy)
+pub struct VoronoiShellOptions {
+    /// Wall thickness in metres, extruded inward along `-normal`.
+    pub thickness: f32 = 0.004
+    /// Chamfer width/depth in metres on cut rims (clamped to `0..=0.4 * thickness`).
+    pub bevel: f32 = 0.0006
+    /// Deterministic mid-rim facet wobble in `0..=1` for rough broken edges.
+    pub rim_roughness: f32 = 0.0
+    /// Material density in kg/m^3 (1200 polycarbonate, 2500 soda-lime glass).
+    pub density: f32 = 1200.0
+    /// Per-axis Voronoi distance scale (smaller axis stretches cells along it).
+    pub anisotropy: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Optional impact point for populating `ShellShard.dist_from_impact`.
+    pub impact_point: Option<V3> = .None
+    pub seed: u64 = 1
+}
+
+/// Partition of fractured shards into still-attached and detached subsets,
+/// plus a pre-merged world-space rest-pose mesh of all `attached` shards.
+pub struct ShellSplit {
+    pub attached: Vec<ShellShard>
+    pub detached: Vec<ShellShard>
+    pub attached_rest: Mesh3D
+}
+
+// ── Shared internal geometry & quantization types ────────────────────────────
+
+@derive(Copy)
+priv struct ShellClipVert {
+    priv pos: V3
+    priv norm: V3
+    priv uv: UV3D
+    priv mpos: V3
+    /// True when the outgoing edge `(this -> next)` lies on a cell boundary
+    /// (either a Voronoi bisector cut or an open boundary of the input mesh).
+    priv edge_boundary: bool
+}
+
+priv struct ShellCellPoly {
+    priv verts: Vec<ShellClipVert>
+}
+
+@derive(Copy)
+priv struct ShellTriRef {
+    priv i0: u64
+    priv i1: u64
+    priv i2: u64
+    priv area: f32
+    priv b0: bool
+    priv b1: bool
+    priv b2: bool
+}
+
+@derive(Copy)
+priv struct ShellQuantizer {
+    priv lo: V3
+    priv inv_span: f32
+}
+
+@derive(Copy)
+priv struct ShellRimSpec {
+    priv centroid: V3
+    priv thickness: f32
+    priv bevel: f32
+    priv rough: f32
+    priv seed: u64
+    priv quant: ShellQuantizer
+}
+
+priv fn ShellQuantizer.from_bounds(lo: V3, hi: V3) -> ShellQuantizer {
+    let span = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    let safe = if std.f32.is_finite(span) && span > 1.0e-7 { span } else { 1.0 }
+    ShellQuantizer { lo, inv_span: 1000000.0 / safe }
+}
+
+@inline
+priv fn ShellQuantizer.axis_key(v: f32, lo: f32, inv_span: f32) -> u64 {
+    let q = std.f32.floor((v - lo) * inv_span + 0.5)
+    if !(q > 0.0) { 0u64 } else if q >= 2097150.0 { 2097150u64 } else { q.to_u64() }
+}
+
+@inline
+priv fn ShellQuantizer.key(q: ShellQuantizer, p: V3) -> u64 {
+    let qx = ShellQuantizer.axis_key(p.x, q.lo.x, q.inv_span)
+    let qy = ShellQuantizer.axis_key(p.y, q.lo.y, q.inv_span)
+    let qz = ShellQuantizer.axis_key(p.z, q.lo.z, q.inv_span)
+    qx | (qy << 21) | (qz << 42)
+}
+
+@inline
+priv fn ShellQuantizer.edge_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+@inline
+priv fn voronoi_finite_v3(p: V3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+@inline
+priv fn voronoi_safe_aniso(a: V3) -> V3 {
+    let x = if std.f32.is_finite(a.x) && a.x > 1.0e-4 { a.x } else { 1.0 }
+    let y = if std.f32.is_finite(a.y) && a.y > 1.0e-4 { a.y } else { 1.0 }
+    let z = if std.f32.is_finite(a.z) && a.z > 1.0e-4 { a.z } else { 1.0 }
+    v3(x, y, z)
+}
+
+@inline
+priv fn voronoi_scale_v3(p: V3, s: V3) -> V3 {
+    v3(p.x * s.x, p.y * s.y, p.z * s.z)
+}
+
+@inline
+priv fn voronoi_safe_unit(v: V3, fallback: V3) -> V3 {
+    let d = v.length()
+    if std.f32.is_finite(d) && d > 1.0e-8 { v.mul(1.0 / d) } else { fallback }
+}
+
+@inline
+priv fn voronoi_rand01(seed: u64, lane: u64) -> f32 {
+    let w = std.rand.splitmix_word(seed, lane)
+    ((w >> 40).to_f32() + 0.5) * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn voronoi_rand_signed(seed: u64, lane: u64) -> f32 {
+    voronoi_rand01(seed, lane) * 2.0 - 1.0
+}
+
+priv fn voronoi_collect_tris(mesh: Mesh3D, mark_bounds: bool) -> (Vec<ShellTriRef>, V3, V3) {
+    let nv = mesh.positions.len()
+    let nt = mesh.indices.len() / 3
+    let tris = Vec.with_capacity<ShellTriRef>(nt)
+    if nv < 3 || nt == 0 || mesh.normals.len() != nv || mesh.uvs.len() != nv {
+        return (tris, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+    }
+    let lo = v3(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let hi = v3(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = mesh.positions[i0]; let p1 = mesh.positions[i1]; let p2 = mesh.positions[i2]
+        if !voronoi_finite_v3(p0) || !voronoi_finite_v3(p1) || !voronoi_finite_v3(p2) { continue }
+        let area = 0.5 * p1.sub(p0).cross(p2.sub(p0)).length()
+        if !std.f32.is_finite(area) || area <= 1.0e-12 { continue }
+        for p in [p0, p1, p2] {
+            lo = v3(std.num.min<f32>(lo.x, p.x), std.num.min<f32>(lo.y, p.y), std.num.min<f32>(lo.z, p.z))
+            hi = v3(std.num.max<f32>(hi.x, p.x), std.num.max<f32>(hi.y, p.y), std.num.max<f32>(hi.z, p.z))
+        }
+        tris.push(ShellTriRef { i0, i1, i2, area, b0: false, b1: false, b2: false })
+    }
+    if tris.is_empty() || !mark_bounds { return (tris, lo, hi) }
+    // Weld coincident vertices by quantized position so UV seams stay interior.
+    let q = ShellQuantizer.from_bounds(lo, hi)
+    let vmap: Map<u64, u32> = Map.new()
+    let canon = Vec.filled<u32>(nv, 0u32)
+    let next_id: u32 = 0u32
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        if !voronoi_finite_v3(p) { continue }
+        let k = q.key(p)
+        if vmap.lookup(k) is .Some(id) {
+            canon[i] = id
+        } else {
+            vmap.insert(k, next_id)
+            canon[i] = next_id
+            next_id += 1u32
+        }
+    }
+    let edges: Map<u64, u32> = Map.new()
+    for tr in tris.view_of() {
+        let c0 = canon[tr.i0]; let c1 = canon[tr.i1]; let c2 = canon[tr.i2]
+        let keys = [ShellQuantizer.edge_key(c0, c1), ShellQuantizer.edge_key(c1, c2), ShellQuantizer.edge_key(c2, c0)]
+        for ek in keys {
+            let prev = edges.lookup(ek) ?? 0u32
+            edges.insert(ek, prev + 1u32)
+        }
+    }
+    for tr in mut tris {
+        let c0 = canon[tr.i0]; let c1 = canon[tr.i1]; let c2 = canon[tr.i2]
+        tr.b0 = (edges.lookup(ShellQuantizer.edge_key(c1, c0)) ?? 0u32) == 0u32
+        tr.b1 = (edges.lookup(ShellQuantizer.edge_key(c2, c1)) ?? 0u32) == 0u32
+        tr.b2 = (edges.lookup(ShellQuantizer.edge_key(c0, c2)) ?? 0u32) == 0u32
+    }
+    (tris, lo, hi)
+}
+
+// ── Exact 3D Voronoi clipping & beveled solidification ───────────────────────
+
+@inline
+priv fn ShellClipVert.bisector_dist(p: V3, si: V3, sj: V3) -> f64 {
+    let nx = sj.x.to_f64() - si.x.to_f64()
+    let ny = sj.y.to_f64() - si.y.to_f64()
+    let nz = sj.z.to_f64() - si.z.to_f64()
+    let mx = 0.5 * (si.x.to_f64() + sj.x.to_f64())
+    let my = 0.5 * (si.y.to_f64() + sj.y.to_f64())
+    let mz = 0.5 * (si.z.to_f64() + sj.z.to_f64())
+    (p.x.to_f64() - mx) * nx + (p.y.to_f64() - my) * ny + (p.z.to_f64() - mz) * nz
+}
+
+@inline
+priv fn ShellClipVert.lerp(a: ShellClipVert, b: ShellClipVert, t: f32, edge_boundary: bool) -> ShellClipVert {
+    ShellClipVert {
+        pos: a.pos.add(b.pos.sub(a.pos).mul(t))
+        norm: a.norm.add(b.norm.sub(a.norm).mul(t))
+        uv: UV3D { u: a.uv.u + (b.uv.u - a.uv.u) * t, v: a.uv.v + (b.uv.v - a.uv.v) * t }
+        mpos: a.mpos.add(b.mpos.sub(a.mpos).mul(t))
+        edge_boundary
+    }
+}
+
+/// Clip a convex CCW polygon to the half-space nearer `si` than `sj` (`d <= 0`).
+/// Newly created bisector edges are marked `edge_boundary = true`.
+priv fn ShellClipVert.clip_halfspace(
+    poly: [ShellClipVert], si: V3, sj: V3, mut out: Vec<ShellClipVert>,
+) {
+    out.clear()
+    let n = poly.len
+    if n < 3 { return }
+    let eps = 1.0e-12f64
+    let any_out = false
+    let any_in = false
+    for v in poly {
+        if ShellClipVert.bisector_dist(v.mpos, si, sj) > eps { any_out = true } else { any_in = true }
+    }
+    if !any_out {
+        for v in poly { out.push(v) }
+        return
+    }
+    if !any_in { return }
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        let da = ShellClipVert.bisector_dist(a.mpos, si, sj)
+        let db = ShellClipVert.bisector_dist(b.mpos, si, sj)
+        let in_a = da <= eps
+        let in_b = db <= eps
+        if in_a && in_b {
+            let on_plane = da >= -eps && db >= -eps
+            out.push(ShellClipVert { edge_boundary: a.edge_boundary || on_plane, ..a })
+        } else if in_a && !in_b {
+            out.push(a)
+            let den = da - db
+            let t = if std.f64.abs(den) > 1.0e-24 { std.num.clamp<f64>(da / den, 0.0, 1.0).to_f32() } else { 0.0 }
+            out.push(ShellClipVert.lerp(a, b, t, true))
+        } else if !in_a && in_b {
+            let den = da - db
+            let t = if std.f64.abs(den) > 1.0e-24 { std.num.clamp<f64>(da / den, 0.0, 1.0).to_f32() } else { 1.0 }
+            out.push(ShellClipVert.lerp(a, b, t, a.edge_boundary))
+        }
+    }
+}
+
+priv fn ShellRimSpec.push_quad(mut m: Mesh3D, t0: V3, t1: V3, b0: V3, b1: V3, uv_a: UV3D, uv_b: UV3D) {
+    let n0 = b0.sub(t0).cross(b1.sub(t0))
+    let n1 = b1.sub(t0).cross(t1.sub(t0))
+    let sum = n0.add(n1)
+    let len = sum.length()
+    if !std.f32.is_finite(len) || len <= 1.0e-12 { return }
+    let n = sum.mul(1.0 / len)
+    let base = m.positions.len()
+    m.vertex(t0, n, uv_a.u, uv_a.v)
+    m.vertex(b0, n, uv_a.u, uv_a.v)
+    m.vertex(b1, n, uv_b.u, uv_b.v)
+    m.vertex(t1, n, uv_b.u, uv_b.v)
+    m.triangle(base, base + 1, base + 2)
+    m.triangle(base, base + 2, base + 3)
+}
+
+priv fn ShellRimSpec.emit_edge(spec: ShellRimSpec, mut m: Mesh3D, a: ShellClipVert, b: ShellClipVert) {
+    let edge = b.pos.sub(a.pos)
+    let elen = edge.length()
+    if !std.f32.is_finite(elen) || elen <= 1.0e-6 { return }
+    let na = voronoi_safe_unit(a.norm, v3(0.0, 1.0, 0.0))
+    let nb = voronoi_safe_unit(b.norm, na)
+    let navg = voronoi_safe_unit(na.add(nb), na)
+    let out = voronoi_safe_unit(edge.cross(navg), v3(0.0, 0.0, 0.0))
+    if out.length() < 0.5 { return }
+    let fa = a.pos.sub(spec.centroid)
+    let fb = b.pos.sub(spec.centroid)
+    let ba = fa.sub(na.mul(spec.thickness))
+    let bb = fb.sub(nb.mul(spec.thickness))
+    if spec.bevel <= 1.0e-7 {
+        ShellRimSpec.push_quad(mut m, fa, fb, ba, bb, a.uv, b.uv)
+        return
+    }
+    let bev = spec.bevel
+    let flare = bev * 0.45
+    let wa = if spec.rough > 0.0 {
+        spec.rough * 0.22 * spec.thickness * voronoi_rand_signed(spec.seed, spec.quant.key(a.pos))
+    } else { 0.0 }
+    let wb = if spec.rough > 0.0 {
+        spec.rough * 0.22 * spec.thickness * voronoi_rand_signed(spec.seed, spec.quant.key(b.pos))
+    } else { 0.0 }
+    let oa = out.mul(flare + wa)
+    let ob = out.mul(flare + wb)
+    let ua = fa.sub(na.mul(bev)).add(oa)
+    let ub = fb.sub(nb.mul(bev)).add(ob)
+    let la = fa.sub(na.mul(spec.thickness - bev)).add(oa)
+    let lb = fb.sub(nb.mul(spec.thickness - bev)).add(ob)
+    ShellRimSpec.push_quad(mut m, fa, fb, ua, ub, a.uv, b.uv)
+    ShellRimSpec.push_quad(mut m, ua, ub, la, lb, a.uv, b.uv)
+    ShellRimSpec.push_quad(mut m, la, lb, ba, bb, a.uv, b.uv)
+}
+
+priv fn ShellShard.build(
+    polys: [ShellCellPoly], cell_id: u32, options: VoronoiShellOptions,
+    thickness: f32, bevel: f32, quant: ShellQuantizer,
+) -> Option<ShellShard> {
+    let area = 0.0f64
+    let cx = 0.0f64; let cy = 0.0f64; let cz = 0.0f64
+    let nx = 0.0f64; let ny = 0.0f64; let nz = 0.0f64
+    for poly in polys {
+        let vs = poly.verts.view_of()
+        if vs.len < 3 { continue }
+        let p0 = vs[0].pos
+        for k in 1..(vs.len - 1) {
+            let p1 = vs[k].pos; let p2 = vs[k + 1].pos
+            let cr = p1.sub(p0).cross(p2.sub(p0))
+            let a = 0.5 * cr.length().to_f64()
+            if !std.f64.is_finite(a) || a <= 1.0e-12 { continue }
+            area += a
+            let tc = p0.add(p1).add(p2).mul(1.0 / 3.0)
+            cx += tc.x.to_f64() * a; cy += tc.y.to_f64() * a; cz += tc.z.to_f64() * a
+            nx += cr.x.to_f64(); ny += cr.y.to_f64(); nz += cr.z.to_f64()
+        }
+    }
+    if !(area > 1.0e-11) { return .None }
+    let inv_a = 1.0 / area
+    let avg_n = voronoi_safe_unit(v3(nx.to_f32(), ny.to_f32(), nz.to_f32()), v3(0.0, 1.0, 0.0))
+    let surf_c = v3((cx * inv_a).to_f32(), (cy * inv_a).to_f32(), (cz * inv_a).to_f32())
+    let centroid = surf_c.sub(avg_n.mul(0.5 * thickness))
+    let rough = if std.f32.is_finite(options.rim_roughness) {
+        std.num.clamp<f32>(options.rim_roughness, 0.0, 1.0)
+    } else { 0.0 }
+    let rim = ShellRimSpec { centroid, thickness, bevel, rough, seed: options.seed, quant }
+    let out = Mesh3D {}
+    for poly in polys {
+        let vs = poly.verts.view_of()
+        let n = vs.len
+        if n < 3 { continue }
+        let f_base = out.positions.len()
+        for v in vs {
+            let vn = voronoi_safe_unit(v.norm, avg_n)
+            out.vertex(v.pos.sub(centroid), vn, v.uv.u, v.uv.v)
+        }
+        let b_base = out.positions.len()
+        for v in vs {
+            let vn = voronoi_safe_unit(v.norm, avg_n)
+            out.vertex(v.pos.sub(vn.mul(thickness)).sub(centroid), vn.mul(-1.0), v.uv.u, v.uv.v)
+        }
+        for k in 1..(n - 1) {
+            let p0 = vs[0].pos; let p1 = vs[k].pos; let p2 = vs[k + 1].pos
+            if p1.sub(p0).cross(p2.sub(p0)).length() <= 1.0e-12 { continue }
+            out.triangle(f_base, f_base + k, f_base + k + 1)
+            out.triangle(b_base, b_base + k + 1, b_base + k)
+        }
+        for i in 0..n {
+            let a = vs[i]
+            if a.edge_boundary { rim.emit_edge(mut out, a, vs[(i + 1) % n]) }
+        }
+    }
+    if out.indices.is_empty() { return .None }
+    let br = 0.0f32
+    for p in out.positions.view_of() {
+        let d = p.length()
+        if d > br { br = d }
+    }
+    let area_f = area.to_f32()
+    let volume = area_f * thickness
+    let density = if std.f32.is_finite(options.density) && options.density > 0.0 { options.density } else { 1200.0 }
+    let dist = match options.impact_point {
+        .Some(ip) => if voronoi_finite_v3(ip) { surf_c.sub(ip).length() } else { 0.0 }
+        .None => 0.0
+    }
+    .Some(ShellShard {
+        mesh: move out, centroid, normal: avg_n, area: area_f, volume,
+        mass: volume * density, dist_from_impact: dist, bounds_radius: br, cell_id,
+    })
+}
+
+/// Fracture an open or thin curved triangle `Mesh3D` into solidified, beveled
+/// Voronoi `ShellShard`s centered at their own centroids.
+pub fn fracture_voronoi_shell(
+    mesh: Mesh3D, seeds: [V3], options: VoronoiShellOptions,
+) -> Vec<ShellShard> {
+    let (tris, lo, hi) = voronoi_collect_tris(mesh, true)
+    if tris.is_empty() || seeds.len == 0 { return [] }
+    let aniso = voronoi_safe_aniso(options.anisotropy)
+    let scaled = Vec.with_capacity<V3>(seeds.len)
+    let orig_ids = Vec.with_capacity<u32>(seeds.len)
+    for i in 0..seeds.len {
+        let s = seeds[i]
+        if !voronoi_finite_v3(s) { continue }
+        let ms = voronoi_scale_v3(s, aniso)
+        let dup = for prev in scaled.view_of() {
+            let d = ms.sub(prev)
+            if d.dot(d) <= 1.0e-14 { break true }
+        } else { false }
+        if !dup { scaled.push(ms); orig_ids.push(i.to_u32()) }
+    }
+    if scaled.is_empty() { return [] }
+    let thickness = if std.f32.is_finite(options.thickness) && options.thickness > 1.0e-6 {
+        options.thickness
+    } else { 0.004 }
+    let bevel = if std.f32.is_finite(options.bevel) {
+        std.num.clamp<f32>(options.bevel, 0.0, 0.4 * thickness)
+    } else { 0.0 }
+    let tree = KdTree3D.build(scaled.view_of())
+    let buckets = Vec.with_capacity<Vec<ShellCellPoly>>(scaled.len())
+    for _ in 0..scaled.len() { buckets.push([]) }
+    let poly_a = Vec.with_capacity<ShellClipVert>(16)
+    let poly_b = Vec.with_capacity<ShellClipVert>(16)
+    let m_diag = std.num.max<f32>(voronoi_scale_v3(hi.sub(lo), aniso).length(), 1.0e-5)
+    let pad = m_diag * 1.0e-5 + 1.0e-6
+    for tr in tris.view_of() {
+        let p0 = mesh.positions[tr.i0]; let p1 = mesh.positions[tr.i1]; let p2 = mesh.positions[tr.i2]
+        let fn_ = voronoi_safe_unit(p1.sub(p0).cross(p2.sub(p0)), v3(0.0, 1.0, 0.0))
+        let n0 = voronoi_safe_unit(mesh.normals[tr.i0], fn_)
+        let n1 = voronoi_safe_unit(mesh.normals[tr.i1], fn_)
+        let n2 = voronoi_safe_unit(mesh.normals[tr.i2], fn_)
+        let uv0 = mesh.uvs[tr.i0]; let uv1 = mesh.uvs[tr.i1]; let uv2 = mesh.uvs[tr.i2]
+        if !std.f32.is_finite(uv0.u + uv0.v + uv1.u + uv1.v + uv2.u + uv2.v) { continue }
+        let m0 = voronoi_scale_v3(p0, aniso)
+        let m1 = voronoi_scale_v3(p1, aniso)
+        let m2 = voronoi_scale_v3(p2, aniso)
+        let mc = m0.add(m1).add(m2).mul(1.0 / 3.0)
+        let r = std.num.max<f32>(m0.sub(mc).length(), std.num.max<f32>(m1.sub(mc).length(), m2.sub(mc).length()))
+        let (_, d_min) = tree.nearest(mc)
+        if !std.f32.is_finite(d_min) { continue }
+        // Exact bound: any site owning a point in B(mc, r) lies within d_min + 2*r of mc.
+        let cands = tree.within_radius(mc, d_min + 2.0 * r + pad)
+        let v0 = ShellClipVert { pos: p0, norm: n0, uv: uv0, mpos: m0, edge_boundary: tr.b0 }
+        let v1 = ShellClipVert { pos: p1, norm: n1, uv: uv1, mpos: m1, edge_boundary: tr.b1 }
+        let v2 = ShellClipVert { pos: p2, norm: n2, uv: uv2, mpos: m2, edge_boundary: tr.b2 }
+        if cands.len() == 1 {
+            let (ci, _) = cands[0]
+            buckets[ci.to_u64()].push(ShellCellPoly { verts: [v0, v1, v2] })
+            continue
+        }
+        for a_idx in 0..cands.len() {
+            let (ci, _) = cands[a_idx]
+            let si = scaled[ci.to_u64()]
+            poly_a.clear()
+            poly_a.push(v0); poly_a.push(v1); poly_a.push(v2)
+            for b_idx in 0..cands.len() {
+                if a_idx == b_idx { continue }
+                let (cj, _) = cands[b_idx]
+                ShellClipVert.clip_halfspace(poly_a.view_of(), si, scaled[cj.to_u64()], mut poly_b)
+                poly_a.clear()
+                for v in poly_b.view_of() { poly_a.push(v) }
+                if poly_a.len() < 3 { break }
+            }
+            if poly_a.len() >= 3 {
+                buckets[ci.to_u64()].push(ShellCellPoly { verts: poly_a.clone() })
+            }
+        }
+    }
+    let quant = ShellQuantizer.from_bounds(lo, hi)
+    let shards = Vec.with_capacity<ShellShard>(scaled.len())
+    for ci in 0..scaled.len() {
+        if buckets[ci].is_empty() { continue }
+        if ShellShard.build(buckets[ci].view_of(), orig_ids[ci], options, thickness, bevel, quant) is .Some(sh) {
+            shards.push(move sh)
+        }
+    }
+    shards
+}
+
+/// Partition shards into `detached` (`dist_from_impact <= hole_radius`) and `attached`,
+/// and pre-merge `attached` into `attached_rest` in world-space rest pose
+/// (pass `hole_radius < 0.0` to merge all shards for a full rest-pose check).
+pub fn split_shell_shards(move shards: Vec<ShellShard>, hole_radius: f32) -> ShellSplit {
+    let attached: Vec<ShellShard> = []
+    let detached: Vec<ShellShard> = []
+    let r = if std.f32.is_finite(hole_radius) { hole_radius } else { 0.0 }
+    for sh in move shards {
+        if sh.dist_from_impact <= r { detached.push(move sh) }
+        else { attached.push(move sh) }
+    }
+    let attached_rest = merge_shell_rest(attached.view_of())
+    ShellSplit { attached, detached, attached_rest }
+}
+
+/// Reassemble shards into one world-space rest-pose `Mesh3D`.
+priv fn merge_shell_rest(shards: [ShellShard]) -> Mesh3D {
+    let out = Mesh3D {}
+    for sh in shards {
+        let base = out.positions.len()
+        for i in 0..sh.mesh.positions.len() {
+            let p = sh.mesh.positions[i].add(sh.centroid)
+            let n = sh.mesh.normals[i]
+            let uv = sh.mesh.uvs[i]
+            out.vertex(p, n, uv.u, uv.v)
+        }
+        for ix in sh.mesh.indices.view_of() {
+            out.indices.push((base + ix.to_u64()).to_u32())
+        }
+    }
+    out
+}

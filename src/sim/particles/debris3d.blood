@@ -1,0 +1,588 @@
+/// Deterministic, high-count 3D ballistic micro-debris, glass-glitter,
+/// spark-streak, and dirt-clod batcher for `DynamicMesh3D`.
+///
+/// Every pose is a pure function of `t` (zero frame-to-frame mutable state).
+/// Supports 5,000-25,000+ particles across burst and continuous emitters, with
+/// gravity, quadratic aerodynamic drag, flake flutter, wind, divergence-free
+/// curl turbulence, flat-ground or bilinear heightfield bounce + settle-to-rest,
+/// oriented-box (OBB/AABB) deflectors, power-law size distributions, optional
+/// camera-aware minimum angular size (sub-pixel glint floor), and fixed-topology
+/// 2-pose shutter batching with automatic chunking and spin-delta clamping.
+///
+/// Default chunk caps match MetalRT's fast BLAS refit ceiling in
+/// `src/mac/pathtrace_dyn.h` (`524,288` verts, `1,048,576` tris); callers may
+/// raise them up to `DynamicMesh3D`'s hard cap (`2,097,152` verts, `4,194,304` tris).
+/// Units: SI metres, seconds, radians; right-handed Y-up.
+namespace bloodshot
+
+priv const DEBRIS_REFIT_MAX_VERTS: u64 = 524_288
+priv const DEBRIS_REFIT_MAX_TRIS: u64 = 1_048_576
+priv const DEBRIS_HARD_MAX_VERTS: u64 = 2_097_152
+priv const DEBRIS_HARD_MAX_TRIS: u64 = 4_194_304
+
+/// Oriented bounding-box deflector (identity `pose` = axis-aligned box).
+@derive(Copy)
+pub struct DebrisBox {
+    /// Center in `pose.origin`; columns `x, y, z` are normalized as box axes.
+    pub pose: Transform3D = Transform3D {}
+    pub half: V3 = V3 { x: 0.5, y: 0.5, z: 0.5 }
+    pub restitution: f32 = 0.35
+}
+
+/// Regular row-major (`iz * nx + ix`) terrain heightfield for debris bounce.
+pub struct DebrisHeightfield {
+    pub origin_x: f32 = 0.0
+    pub origin_z: f32 = 0.0
+    pub size_x: f32 = 10.0
+    pub size_z: f32 = 10.0
+    pub nx: u32 = 0u32
+    pub nz: u32 = 0u32
+    pub heights: Vec<f32> = []
+    pub fallback_y: f32 = 0.0
+}
+
+/// Burst (`emit_duration == 0`) or continuous (`emit_duration > 0`) debris emitter.
+pub struct DebrisEmitter {
+    pub shape: DebrisShape = .GlassFlake
+    pub count: u64 = 1000
+    pub origin: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub box_half: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub direction: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub spread_rad: f32 = 0.8
+    pub speed_min: f32 = 1.0
+    pub speed_max: f32 = 8.0
+    pub inherit_velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub born_t: f32 = 0.0
+    pub emit_duration: f32 = 0.0
+    pub life_min: f32 = 2.0
+    pub life_max: f32 = 4.0
+    pub size_min: f32 = 0.0015
+    pub size_max: f32 = 0.018
+    /// Power-law exponent (`> 1` biases heavily toward tiny glittering specks).
+    pub size_power: f32 = 3.0
+    pub spin_max: f32 = 28.0
+    /// Quadratic aerodynamic drag coefficient (1/m).
+    pub drag_quad: f32 = 0.35
+    /// Aerodynamic flutter amplitude for tumbling thin flakes.
+    pub flutter: f32 = 0.25
+    /// Streak exposure time (s) for `DebrisShape.SparkStreak`.
+    pub streak_time: f32 = 0.012
+    /// Keep settled particles resting on the ground after `born_t + life`.
+    pub stay_settled: bool = true
+    pub seed: u64 = 1
+}
+
+/// Shared physical environment for a `DebrisCloud3D`.
+pub struct DebrisWorld {
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    pub wind: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub curl_strength: f32 = 0.0
+    pub curl_freq: f32 = 1.5
+    pub ground_y: Option<f32> = .Some(0.0)
+    pub heightfield: Option<DebrisHeightfield> = .None
+    pub deflectors: Vec<DebrisBox> = []
+    pub restitution: f32 = 0.32
+    pub friction: f32 = 0.45
+    /// Fraction of angular velocity retained on each bounce (`0..=1`).
+    pub spin_damping: f32 = 0.55
+    /// Speed threshold (m/s) below which a grounded particle locks to rest.
+    pub settle_speed: f32 = 0.18
+    /// Fixed deterministic integration step (s), clamped to `0.002..=0.05`.
+    pub step_s: f32 = 0.016666668
+    /// Maximum simulated age per particle (s) so arbitrarily large `t` stays bounded.
+    pub max_duration_s: f32 = 8.0
+}
+
+/// Per-bake chunking, spin-clamp, and sub-pixel glint options.
+@derive(Copy)
+pub struct DebrisBakeOptions {
+    /// Optional camera eye position for `min_angular_rad` sub-pixel glint clamping.
+    pub camera_pos: Option<V3> = .None
+    /// Minimum apparent angular radius (rad) when `camera_pos` is set (`0` = off).
+    pub min_angular_rad: f32 = 0.0
+    /// Maximum local rotation delta (rad) across `[t_open, t_close]` during 2-pose lerp.
+    pub max_shutter_spin_rad: f32 = 0.45
+    /// Per-batch vertex cap (default = BLAS refit cap `524,288`; max `2,097,152`).
+    pub max_verts: u64 = DEBRIS_REFIT_MAX_VERTS
+    /// Per-batch triangle cap (default = BLAS refit cap `1,048,576`; max `4,194,304`).
+    pub max_tris: u64 = DEBRIS_REFIT_MAX_TRIS
+    /// Zero-area collapse point for particles inactive at both shutter endpoints.
+    pub collapse_at: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Sampled kinematic state of one debris particle at time `t`.
+@derive(Copy)
+pub struct DebrisState {
+    pub pos: V3
+    pub vel: V3
+    pub size: f32
+    pub alive: bool
+    pub settled: bool
+}
+
+/// One fixed-topology 2-pose shutter chunk. Implements `PatchSource` so callers
+/// can pass it directly to `Scene3D.dynamic_shutter_instance` (and `dynamic_instance`).
+pub struct DebrisShutterBatch {
+    pub open: Mesh3D
+    pub close: Mesh3D
+    pub t_open_ns: u64
+    pub t_close_ns: u64
+    pub first_particle: u64
+    pub particle_count: u64
+    pub alive_count: u64
+    pub settled_count: u64
+}
+
+impl PatchSource for DebrisShutterBatch {
+    fn sample_vertex(src: DebrisShutterBatch, index: u64, t_ns: u64) -> PatchVertex {
+        if t_ns <= src.t_open_ns {
+            if index < src.open.positions.len() {
+                return PatchVertex { point: src.open.positions[index], normal: src.open.normals[index] }
+            }
+        } else if index < src.close.positions.len() {
+            return PatchVertex { point: src.close.positions[index], normal: src.close.normals[index] }
+        }
+        PatchVertex { point: v3(0.0, 0.0, 0.0), normal: v3(0.0, 1.0, 0.0) }
+    }
+}
+
+priv struct DebrisSeed {
+    priv pos0: V3
+    priv vel0: V3
+    priv omega0: V3
+    priv rot0: DebrisQuat
+    priv born_t: f32
+    priv life: f32
+    priv size: f32
+    priv drag_quad: f32
+    priv flutter: f32
+    priv streak_time: f32
+    priv seed: u64
+    priv shape: DebrisShape
+    priv stay_settled: bool
+}
+
+@derive(Copy)
+priv struct DebrisBody {
+    priv pos: V3
+    priv vel: V3
+    priv omega: V3
+    priv rot: DebrisQuat
+    priv settled: bool
+}
+
+@derive(Copy)
+priv struct DebrisChunkRange {
+    priv first: u64
+    priv end: u64
+    priv verts: u64
+    priv tris: u64
+}
+
+/// Immutable, deterministic 3D debris cloud built from one or more emitters.
+pub struct DebrisCloud3D {
+    pub count: u64
+    priv particles: Vec<DebrisSeed>
+    priv world: DebrisWorld
+}
+
+// ── Terrain & physics stepping ───────────────────────────────────────────────
+
+priv fn DebrisHeightfield.sample(hf: DebrisHeightfield, x: f32, z: f32) -> (f32, V3) {
+    let nx = hf.nx.to_u64()
+    let nz = hf.nz.to_u64()
+    if nx < 2 || nz < 2 || hf.heights.len() < nx * nz || !(hf.size_x > 1.0e-5) || !(hf.size_z > 1.0e-5) {
+        return (hf.fallback_y, v3(0.0, 1.0, 0.0))
+    }
+    let u = std.num.clamp<f32>((x - hf.origin_x) / hf.size_x, 0.0, 1.0) * (nx - 1).to_f32()
+    let v = std.num.clamp<f32>((z - hf.origin_z) / hf.size_z, 0.0, 1.0) * (nz - 1).to_f32()
+    let ix = std.num.min<u64>(std.f32.floor(u).to_u64(), nx - 2)
+    let iz = std.num.min<u64>(std.f32.floor(v).to_u64(), nz - 2)
+    let fx = u - ix.to_f32()
+    let fz = v - iz.to_f32()
+    let h00 = hf.heights[iz * nx + ix]
+    let h10 = hf.heights[iz * nx + ix + 1]
+    let h01 = hf.heights[(iz + 1) * nx + ix]
+    let h11 = hf.heights[(iz + 1) * nx + ix + 1]
+    let hx0 = h00 + (h10 - h00) * fx
+    let hx1 = h01 + (h11 - h01) * fx
+    let h = hx0 + (hx1 - hx0) * fz
+    let cell_x = hf.size_x / (nx - 1).to_f32()
+    let cell_z = hf.size_z / (nz - 1).to_f32()
+    let dhdx = ((h10 - h00) * (1.0 - fz) + (h11 - h01) * fz) / cell_x
+    let dhdz = (hx1 - hx0) / cell_z
+    let n = voronoi_safe_unit(v3(-dhdx, 1.0, -dhdz), v3(0.0, 1.0, 0.0))
+    (if std.f32.is_finite(h) { h } else { hf.fallback_y }, n)
+}
+
+@inline
+priv fn DebrisWorld.curl_accel(w: DebrisWorld, p: V3, age: f32) -> V3 {
+    if !(w.curl_strength > 0.0) { return v3(0.0, 0.0, 0.0) }
+    let f = w.curl_freq
+    let x = p.x * f + age * 0.7
+    let y = p.y * f - age * 0.5
+    let z = p.z * f + age * 0.6
+    // Divergence-free trigonometric curl field (each component excludes its own axis).
+    v3(
+        std.f32.sin(y) * std.f32.cos(z),
+        std.f32.sin(z) * std.f32.cos(x),
+        std.f32.sin(x) * std.f32.cos(y),
+    ).mul(w.curl_strength)
+}
+
+priv fn DebrisWorld.collide_boxes(w: DebrisWorld, mut b: DebrisBody, radius: f32, slide: f32, sdamp: f32) {
+    for box in w.deflectors.view_of() {
+        let ax = voronoi_safe_unit(box.pose.x, v3(1.0, 0.0, 0.0))
+        let ay = voronoi_safe_unit(box.pose.y, v3(0.0, 1.0, 0.0))
+        let az = voronoi_safe_unit(box.pose.z, v3(0.0, 0.0, 1.0))
+        let rel = b.pos.sub(box.pose.origin)
+        let lx = rel.dot(ax); let ly = rel.dot(ay); let lz = rel.dot(az)
+        let hx = std.num.max<f32>(box.half.x, 0.0) + radius
+        let hy = std.num.max<f32>(box.half.y, 0.0) + radius
+        let hz = std.num.max<f32>(box.half.z, 0.0) + radius
+        let px = hx - std.f32.abs(lx)
+        let py = hy - std.f32.abs(ly)
+        let pz = hz - std.f32.abs(lz)
+        if px <= 0.0 || py <= 0.0 || pz <= 0.0 { continue }
+        let (pen, n) = if px <= py && px <= pz {
+            (px, if lx >= 0.0 { ax } else { ax.mul(-1.0) })
+        } else if py <= pz {
+            (py, if ly >= 0.0 { ay } else { ay.mul(-1.0) })
+        } else {
+            (pz, if lz >= 0.0 { az } else { az.mul(-1.0) })
+        }
+        b.pos = b.pos.add(n.mul(pen))
+        let vn = b.vel.dot(n)
+        if vn < 0.0 {
+            let rest = std.num.clamp<f32>(box.restitution, 0.0, 0.95)
+            let vt = b.vel.sub(n.mul(vn)).mul(slide)
+            b.vel = vt.add(n.mul(-vn * rest))
+            b.omega = b.omega.mul(sdamp)
+        }
+    }
+}
+
+priv fn DebrisWorld.advance(w: DebrisWorld, p: DebrisSeed, mut b: DebrisBody, age0: f32, span: f32) {
+    if b.settled || !(span > 1.0e-6) { return }
+    let step = std.num.clamp<f32>(w.step_s, 0.002, 0.05)
+    let rest = std.num.clamp<f32>(w.restitution, 0.0, 0.95)
+    let slide = 1.0 - std.num.clamp<f32>(w.friction, 0.0, 1.0)
+    let sdamp = std.num.clamp<f32>(w.spin_damping, 0.0, 1.0)
+    let settle2 = w.settle_speed * w.settle_speed
+    let radius = std.num.max<f32>(p.size * 0.25, 0.0004)
+    let phase = (p.seed & 1023u64).to_f32() * 0.0061359
+    let has_boxes = !w.deflectors.is_empty()
+    let rem = span
+    let age = age0
+    while rem > 1.0e-6 {
+        let dt = if rem < step { rem } else { step }
+        let acc = w.gravity.add(w.curl_accel(b.pos, age))
+        b.vel = b.vel.add(acc.mul(dt))
+        if p.drag_quad > 0.0 || p.flutter > 0.0 {
+            let rel = b.vel.sub(w.wind)
+            let spd = rel.length()
+            if p.drag_quad > 0.0 && spd > 1.0e-5 {
+                // Implicit damping prevents overshoot at high speeds or larger dt.
+                let k = 1.0 / (1.0 + p.drag_quad * spd * dt)
+                b.vel = w.wind.add(rel.mul(k))
+            }
+            if p.flutter > 0.0 && spd > 0.05 {
+                let fl = p.flutter * std.num.min<f32>(spd, 10.0) * dt
+                let ang = age * 9.5 + phase
+                b.vel.x += std.f32.sin(ang) * fl
+                b.vel.z += std.f32.cos(ang * 1.31) * fl
+            }
+        }
+        b.pos = b.pos.add(b.vel.mul(dt))
+        b.rot = debris_quat_integrate(b.rot, b.omega, dt)
+        if has_boxes { w.collide_boxes(mut b, radius, slide, sdamp) }
+        let (has_g, gy, gn) = match w.heightfield {
+            .Some(hf) => { let (h, n) = hf.sample(b.pos.x, b.pos.z); (true, h, n) }
+            .None => match w.ground_y {
+                .Some(y) => (true, y, v3(0.0, 1.0, 0.0))
+                .None => (false, 0.0f32, v3(0.0, 1.0, 0.0))
+            }
+        }
+        if has_g {
+            let floor_y = gy + radius
+            if b.pos.y < floor_y {
+                b.pos.y = floor_y
+                let vn = b.vel.dot(gn)
+                if vn < 0.0 {
+                    let vt = b.vel.sub(gn.mul(vn)).mul(slide)
+                    let bounce = -vn * rest
+                    let out_vn = if bounce < w.settle_speed { 0.0 } else { bounce }
+                    b.vel = vt.add(gn.mul(out_vn))
+                    b.omega = b.omega.mul(sdamp)
+                }
+                if b.vel.dot(b.vel) <= settle2 && gn.y > 0.72 {
+                    b.vel = v3(0.0, 0.0, 0.0)
+                    b.omega = v3(0.0, 0.0, 0.0)
+                    b.settled = true
+                    break
+                }
+            }
+        }
+        age += dt
+        rem -= dt
+    }
+}
+
+@inline
+priv fn DebrisSeed.initial_body(p: DebrisSeed) -> DebrisBody {
+    DebrisBody { pos: p.pos0, vel: p.vel0, omega: p.omega0, rot: p.rot0, settled: false }
+}
+
+@inline
+priv fn DebrisSeed.is_alive(p: DebrisSeed, t: f32, settled: bool) -> bool {
+    if t < p.born_t { return false }
+    if t < p.born_t + p.life { return true }
+    p.stay_settled && settled
+}
+
+@inline
+priv fn DebrisBakeOptions.effective_size(opts: DebrisBakeOptions, pos: V3, base_size: f32) -> f32 {
+    if opts.min_angular_rad <= 0.0 || !std.f32.is_finite(opts.min_angular_rad) { return base_size }
+    if opts.camera_pos is .Some(cam) {
+        let d = pos.sub(cam).length()
+        if std.f32.is_finite(d) && d > 0.0 {
+            return std.num.max<f32>(base_size, d * opts.min_angular_rad)
+        }
+    }
+    base_size
+}
+
+@inline
+priv fn DebrisBakeOptions.secs_to_ns(t: f32) -> u64 {
+    if !std.f32.is_finite(t) || t <= 0.0 { return 0u64 }
+    let ns = t.to_f64() * NS_PER_S.to_f64()
+    if ns >= 1.8e19 { std.u64.MAX } else { ns.to_u64() }
+}
+
+priv fn DebrisCloud3D.plan_chunks(cloud: DebrisCloud3D, opts: DebrisBakeOptions) -> Vec<DebrisChunkRange> {
+    if cloud.particles.is_empty() { return [] }
+    let mv = std.num.clamp<u64>(opts.max_verts, 24, DEBRIS_HARD_MAX_VERTS)
+    let mt = std.num.clamp<u64>(opts.max_tris, 12, DEBRIS_HARD_MAX_TRIS)
+    let out: Vec<DebrisChunkRange> = []
+    let first: u64 = 0
+    let cv: u64 = 0
+    let ct: u64 = 0
+    for i in 0..cloud.particles.len() {
+        let sh = cloud.particles[i].shape
+        let pv = debris_shape_verts(sh)
+        let pt = debris_shape_tris(sh)
+        if i > first && (cv + pv > mv || ct + pt > mt) {
+            out.push(DebrisChunkRange { first, end: i, verts: cv, tris: ct })
+            first = i; cv = 0; ct = 0
+        }
+        cv += pv; ct += pt
+    }
+    if cloud.particles.len() > first {
+        out.push(DebrisChunkRange { first, end: cloud.particles.len(), verts: cv, tris: ct })
+    }
+    out
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+
+/// Construct a deterministic `DebrisCloud3D` from one or more emitters and a `DebrisWorld`.
+pub fn DebrisCloud3D.new(emitters: [DebrisEmitter], move world: DebrisWorld) -> DebrisCloud3D {
+    let total: u64 = 0
+    for em in emitters { total += em.count }
+    let particles = Vec.with_capacity<DebrisSeed>(total)
+    let two_pi = 2.0 * std.f32.PI
+    for ei in 0..emitters.len {
+        let em = emitters[ei]
+        if em.count == 0 { continue }
+        let dir = voronoi_safe_unit(em.direction, v3(0.0, 1.0, 0.0))
+        let ref_a = if std.f32.abs(dir.y) < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+        let tx = voronoi_safe_unit(ref_a.cross(dir), v3(1.0, 0.0, 0.0))
+        let ty = voronoi_safe_unit(dir.cross(tx), v3(0.0, 0.0, 1.0))
+        let spread = std.num.clamp<f32>(if std.f32.is_finite(em.spread_rad) { em.spread_rad } else { 0.8 }, 0.0, std.f32.PI)
+        let cos_max = std.f32.cos(spread)
+        let s_lo = std.num.max<f32>(if std.f32.is_finite(em.size_min) { em.size_min } else { 0.001 }, 1.0e-5)
+        let s_hi = std.num.max<f32>(if std.f32.is_finite(em.size_max) { em.size_max } else { s_lo }, s_lo)
+        let s_pow = std.num.clamp<f32>(if std.f32.is_finite(em.size_power) { em.size_power } else { 3.0 }, 0.25, 12.0)
+        let v_lo = if std.f32.is_finite(em.speed_min) { em.speed_min } else { 0.0 }
+        let v_hi = std.num.max<f32>(if std.f32.is_finite(em.speed_max) { em.speed_max } else { v_lo }, v_lo)
+        let l_lo = std.num.max<f32>(if std.f32.is_finite(em.life_min) { em.life_min } else { 1.0 }, 0.001)
+        let l_hi = std.num.max<f32>(if std.f32.is_finite(em.life_max) { em.life_max } else { l_lo }, l_lo)
+        let dur = if std.f32.is_finite(em.emit_duration) && em.emit_duration > 0.0 { em.emit_duration } else { 0.0 }
+        let drag = if std.f32.is_finite(em.drag_quad) && em.drag_quad > 0.0 { em.drag_quad } else { 0.0 }
+        let flut = if std.f32.is_finite(em.flutter) && em.flutter > 0.0 { em.flutter } else { 0.0 }
+        let spin_m = if std.f32.is_finite(em.spin_max) && em.spin_max > 0.0 { em.spin_max } else { 0.0 }
+        for i in 0..em.count {
+            let key = std.rand.splitmix_word(em.seed ^ ei, i)
+            let pos0 = em.origin.add(v3(
+                em.box_half.x * voronoi_rand_signed(key, 0),
+                em.box_half.y * voronoi_rand_signed(key, 1),
+                em.box_half.z * voronoi_rand_signed(key, 2),
+            ))
+            let cos_t = 1.0 - (1.0 - cos_max) * voronoi_rand01(key, 3)
+            let sin_t = std.f32.sqrt(std.num.max<f32>(0.0, 1.0 - cos_t * cos_t))
+            let phi = two_pi * voronoi_rand01(key, 4)
+            let d = dir.mul(cos_t).add(tx.mul(sin_t * std.f32.cos(phi))).add(ty.mul(sin_t * std.f32.sin(phi)))
+            let spd = v_lo + (v_hi - v_lo) * voronoi_rand01(key, 5)
+            let vel0 = em.inherit_velocity.add(d.mul(spd))
+            let size = s_lo + (s_hi - s_lo) * std.f32.pow(voronoi_rand01(key, 6), s_pow)
+            let born_t = em.born_t + (if dur > 0.0 { dur * (i.to_f32() / em.count.to_f32()) } else { 0.0 })
+            let life = l_lo + (l_hi - l_lo) * voronoi_rand01(key, 7)
+            let axis = voronoi_safe_unit(
+                v3(voronoi_rand_signed(key, 8), voronoi_rand_signed(key, 9), voronoi_rand_signed(key, 10)),
+                v3(0.0, 1.0, 0.0),
+            )
+            let omega0 = axis.mul(spin_m * (0.2 + 0.8 * voronoi_rand01(key, 11)))
+            let r_axis = voronoi_safe_unit(
+                v3(voronoi_rand_signed(key, 12), voronoi_rand_signed(key, 13), voronoi_rand_signed(key, 14)),
+                v3(0.0, 1.0, 0.0),
+            )
+            let half_a = std.f32.PI * voronoi_rand01(key, 15)
+            let rot0 = debris_quat_unit(DebrisQuat { v: r_axis.mul(std.f32.sin(half_a)), w: std.f32.cos(half_a) })
+            particles.push(DebrisSeed {
+                pos0, vel0, omega0, rot0, born_t, life, size,
+                drag_quad: drag, flutter: flut, streak_time: em.streak_time,
+                seed: key, shape: em.shape, stay_settled: em.stay_settled,
+            })
+        }
+    }
+    let count = particles.len()
+    DebrisCloud3D { count, particles, world }
+}
+
+/// Evaluate the deterministic kinematic state of particle `index` at time `t` (seconds).
+pub fn DebrisCloud3D.sample_state(cloud: DebrisCloud3D, index: u64, t: f32) -> DebrisState {
+    if index >= cloud.particles.len() || !std.f32.is_finite(t) {
+        return DebrisState { pos: v3(0.0, 0.0, 0.0), vel: v3(0.0, 0.0, 0.0), size: 0.0, alive: false, settled: false }
+    }
+    let p = cloud.particles[index]
+    let b = p.initial_body()
+    if t < p.born_t {
+        return DebrisState { pos: b.pos, vel: b.vel, size: p.size, alive: false, settled: false }
+    }
+    let horizon = std.num.max<f32>(cloud.world.max_duration_s, 0.0)
+    let age = std.num.min<f32>(t - p.born_t, horizon)
+    cloud.world.advance(p, mut b, 0.0, age)
+    DebrisState { pos: b.pos, vel: b.vel, size: p.size, alive: p.is_alive(t, b.settled), settled: b.settled }
+}
+
+/// Bake fixed-topology 2-pose shutter batches across `[t_open, t_close]` (seconds),
+/// auto-chunked to `options.max_verts` / `options.max_tris`.
+pub fn DebrisCloud3D.bake_shutter(
+    cloud: DebrisCloud3D, t_open: f32, t_close: f32, options: DebrisBakeOptions,
+) -> Vec<DebrisShutterBatch> {
+    let chunks = cloud.plan_chunks(options)
+    if chunks.is_empty() { return [] }
+    let t0 = if std.f32.is_finite(t_open) { t_open } else { 0.0 }
+    let t1 = if std.f32.is_finite(t_close) && t_close >= t0 { t_close } else { t0 }
+    let t0_ns = DebrisBakeOptions.secs_to_ns(t0)
+    let t1_ns = DebrisBakeOptions.secs_to_ns(t1)
+    let horizon = std.num.max<f32>(cloud.world.max_duration_s, 0.0)
+    let collapse = if voronoi_finite_v3(options.collapse_at) { options.collapse_at } else { v3(0.0, 0.0, 0.0) }
+    let out = Vec.with_capacity<DebrisShutterBatch>(chunks.len())
+    for ch in chunks.view_of() {
+        let open = Mesh3D {
+            positions: Vec.with_capacity<V3>(ch.verts), normals: Vec.with_capacity<V3>(ch.verts),
+            uvs: Vec.with_capacity<UV3D>(ch.verts), indices: Vec.with_capacity<u32>(ch.tris * 3),
+        }
+        let close = Mesh3D {
+            positions: Vec.with_capacity<V3>(ch.verts), normals: Vec.with_capacity<V3>(ch.verts),
+            uvs: Vec.with_capacity<UV3D>(ch.verts), indices: Vec.with_capacity<u32>(ch.tris * 3),
+        }
+        let alive_n: u64 = 0
+        let settled_n: u64 = 0
+        for i in ch.first..ch.end {
+            let p = cloud.particles[i]
+            if t1 < p.born_t {
+                debris_emit_collapsed(p.shape, mut open, collapse, true)
+                debris_emit_collapsed(p.shape, mut close, collapse, true)
+                continue
+            }
+            let b0 = p.initial_body()
+            let age0 = if t0 > p.born_t { std.num.min<f32>(t0 - p.born_t, horizon) } else { 0.0 }
+            if age0 > 0.0 { cloud.world.advance(p, mut b0, 0.0, age0) }
+            let b1 = b0
+            let age1 = std.num.min<f32>(t1 - p.born_t, horizon)
+            if age1 > age0 { cloud.world.advance(p, mut b1, age0, age1 - age0) }
+            let a0 = p.is_alive(t0, b0.settled)
+            let a1 = p.is_alive(t1, b1.settled)
+            if !a0 && !a1 {
+                debris_emit_collapsed(p.shape, mut open, collapse, true)
+                debris_emit_collapsed(p.shape, mut close, collapse, true)
+                continue
+            }
+            alive_n += 1
+            if b1.settled { settled_n += 1 }
+            if a0 && a1 {
+                let s0 = options.effective_size(b0.pos, p.size)
+                let s1 = options.effective_size(b1.pos, p.size)
+                let q1 = debris_quat_clamp_delta(b0.rot, b1.rot, options.max_shutter_spin_rad)
+                debris_emit_shape(mut open, DebrisEmitSpec {
+                    pos: b0.pos, vel: b0.vel, rot: b0.rot, size: s0,
+                    streak_time: p.streak_time, seed: p.seed, shape: p.shape,
+                }, true)
+                debris_emit_shape(mut close, DebrisEmitSpec {
+                    pos: b1.pos, vel: b1.vel, rot: q1, size: s1,
+                    streak_time: p.streak_time, seed: p.seed, shape: p.shape,
+                }, true)
+            } else if a1 {
+                // Collapse open at close's own center to avoid streaking from `collapse_at`.
+                let s1 = options.effective_size(b1.pos, p.size)
+                debris_emit_collapsed(p.shape, mut open, b1.pos, true)
+                debris_emit_shape(mut close, DebrisEmitSpec {
+                    pos: b1.pos, vel: b1.vel, rot: b1.rot, size: s1,
+                    streak_time: p.streak_time, seed: p.seed, shape: p.shape,
+                }, true)
+            } else {
+                let s0 = options.effective_size(b0.pos, p.size)
+                debris_emit_shape(mut open, DebrisEmitSpec {
+                    pos: b0.pos, vel: b0.vel, rot: b0.rot, size: s0,
+                    streak_time: p.streak_time, seed: p.seed, shape: p.shape,
+                }, true)
+                debris_emit_collapsed(p.shape, mut close, b0.pos, true)
+            }
+        }
+        out.push(DebrisShutterBatch {
+            open: move open, close: move close, t_open_ns: t0_ns, t_close_ns: t1_ns,
+            first_particle: ch.first, particle_count: ch.end - ch.first,
+            alive_count: alive_n, settled_count: settled_n,
+        })
+    }
+    out
+}
+
+/// Bake fixed-topology single-pose `Mesh3D` batches at time `t` (seconds).
+pub fn DebrisCloud3D.bake_pose(cloud: DebrisCloud3D, t: f32, options: DebrisBakeOptions) -> Vec<Mesh3D> {
+    let chunks = cloud.plan_chunks(options)
+    if chunks.is_empty() { return [] }
+    let t0 = if std.f32.is_finite(t) { t } else { 0.0 }
+    let horizon = std.num.max<f32>(cloud.world.max_duration_s, 0.0)
+    let collapse = if voronoi_finite_v3(options.collapse_at) { options.collapse_at } else { v3(0.0, 0.0, 0.0) }
+    let out = Vec.with_capacity<Mesh3D>(chunks.len())
+    for ch in chunks.view_of() {
+        let m = Mesh3D {
+            positions: Vec.with_capacity<V3>(ch.verts), normals: Vec.with_capacity<V3>(ch.verts),
+            uvs: Vec.with_capacity<UV3D>(ch.verts), indices: Vec.with_capacity<u32>(ch.tris * 3),
+        }
+        for i in ch.first..ch.end {
+            let p = cloud.particles[i]
+            if t0 < p.born_t {
+                debris_emit_collapsed(p.shape, mut m, collapse, true)
+                continue
+            }
+            let b = p.initial_body()
+            let age = std.num.min<f32>(t0 - p.born_t, horizon)
+            if age > 0.0 { cloud.world.advance(p, mut b, 0.0, age) }
+            if !p.is_alive(t0, b.settled) {
+                debris_emit_collapsed(p.shape, mut m, collapse, true)
+                continue
+            }
+            let sz = options.effective_size(b.pos, p.size)
+            debris_emit_shape(mut m, DebrisEmitSpec {
+                pos: b.pos, vel: b.vel, rot: b.rot, size: sz,
+                streak_time: p.streak_time, seed: p.seed, shape: p.shape,
+            }, true)
+        }
+        out.push(move m)
+    }
+    out
+}
