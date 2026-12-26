@@ -231,12 +231,28 @@ group_blurb() {
 }
 
 group_names() {
-  local f
-  for f in "$ROOT"/src/examples/"$1"/*.blood; do
-    [[ -f "$f" ]] || continue
-    f="${f##*/}"
-    echo "${f%.blood}"
-  done
+  local f d
+  {
+    for f in "$ROOT"/src/examples/"$1"/*.blood; do
+      [[ -f "$f" ]] || continue
+      f="${f##*/}"
+      echo "${f%.blood}"
+    done
+    for f in "$ROOT"/src/examples/"$1"/*/main.blood; do
+      [[ -f "$f" ]] || continue
+      d="${f%/main.blood}"
+      echo "${d##*/}"
+    done
+  } | LC_ALL=C sort
+}
+
+film_entry_path() {
+  local g="$1" n="$2"
+  if [[ -f "$ROOT/src/examples/$g/$n.blood" ]]; then
+    echo "$ROOT/src/examples/$g/$n.blood"
+  else
+    echo "$ROOT/src/examples/$g/$n/main.blood"
+  fi
 }
 
 # The first sentence of a film's leading `///` block, cut at a word boundary.
@@ -291,7 +307,7 @@ list_examples() {
     printf '%s/  %s\n' "$g" "$(group_blurb "$g")"
     while IFS= read -r n; do
       [[ -n "$n" ]] || continue
-      printf '  %-24s%s\n' "$n" "$(film_blurb "$ROOT/src/examples/$g/$n.blood")"
+      printf '  %-24s%s\n' "$n" "$(film_blurb "$(film_entry_path "$g" "$n")")"
       total=$((total + 1))
     done <<< "$entries"
   done

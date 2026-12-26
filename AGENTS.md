@@ -45,9 +45,11 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   shebangs, zero inline Python (`-c` / heredoc), and zero runtime `python3` subprocesses; PRs
   adding Python are rejected in review and by `tools/python_files.blood` (across `src/`, `tools/`,
   `scripts/`, and `.github/workflows/`).
-- **Films keep their place.** One file per film in `src/examples/{flagship,bgrep,hex,studies}/`,
-  `namespace bloodshot.<short_name>`, unique short name. A new or newly non-empty folder joins the `leaf` batch in
-  `src/package.blood` (Blood rejects batch globs that match no files) and `EXAMPLE_GROUPS` in `scripts/bloodshot`.
+- **Films keep their place.** Each film in `src/examples/{flagship,bgrep,hex,studies}/` is either a
+  single file `<short_name>.blood` or a folder `<short_name>/main.blood` with sibling `*.blood`
+  helpers, using `namespace bloodshot.<short_name>` and a unique short name. The `leaf` batch in
+  `src/package.blood` includes `src/examples/**/*.blood` (covering empty groups and multi-file
+  subfolders without manifest edits); a new top-level group joins `EXAMPLE_GROUPS` in `scripts/bloodshot`.
 - **Pure frames.** No wall clock, unseeded randomness, or cross-frame state in `draw`.
 - **`pkg/` is read-only.** Its 15 packages match `scripts/BLOOD_SHA`. Make library changes
   upstream. Reserve `./scripts/bloodshot sync` for a matching Blood checkout: it replaces

@@ -8,28 +8,36 @@ resolve_example() {
     echo "usage: $0 <subcommand> <example> [...]" >&2
     exit 1
   fi
-  # A film is named by its short name (`celadon`), whichever folder holds it; `flagship/celadon`
-  # and a path from the repo root work too.
+  # A film is named by its short name (`celadon`), whichever folder holds it; `flagship/celadon`,
+  # a multi-file film folder (`src/examples/studies/foo`), and a path from the repo root work too.
+  raw="${raw%/}"
   local base="${raw##*/}"
   base="${base%.blood}"
-  local file="" hits=0 f
+  local file="" dir="" hits=0 f
   if [[ -f "$ROOT/$raw" ]]; then
     file="$ROOT/$raw"
     hits=1
+  elif [[ -f "$ROOT/$raw/main.blood" ]]; then
+    file="$ROOT/$raw/main.blood"
+    hits=1
   else
-    for f in "$ROOT"/src/examples/*/"$base".blood; do
+    for f in "$ROOT"/src/examples/*/"$base".blood "$ROOT"/src/examples/*/"$base"/main.blood; do
       [[ -f "$f" ]] || continue
       file="$f"
       hits=$((hits + 1))
     done
   fi
   if [[ $hits -eq 0 ]]; then
-    echo "bloodshot: unknown example '$raw' (no src/examples/*/${base}.blood; run '$0 list')" >&2
+    echo "bloodshot: unknown example '$raw' (no src/examples/*/${base}.blood or src/examples/*/${base}/main.blood; run '$0 list')" >&2
     exit 1
   fi
   if [[ $hits -gt 1 ]]; then
     echo "bloodshot: '$base' names $hits films under src/examples/; short names must be unique" >&2
     exit 1
+  fi
+  if [[ "$file" == "$ROOT"/src/examples/*/*/main.blood ]]; then
+    dir="${file%/main.blood}"
+    base="${dir##*/}"
   fi
   local ns
   ns="$(awk '/^namespace[[:space:]]+/ { sub(/;$/, "", $2); print $2; exit }' "$file")"
@@ -38,6 +46,7 @@ resolve_example() {
   fi
   EXAMPLE_NAME="$base"
   EXAMPLE_FILE="$file"
+  EXAMPLE_DIR="$dir"
   EXAMPLE_ENTRY="${ns}.main"
   EXAMPLE_BIN="$ROOT/target/${base}${BIN_SUFFIX}"
 }
@@ -63,7 +72,9 @@ bloodshot_inputs=("$ROOT/workspace.blood" "$ROOT/src" "$ROOT/pkg")
 # own binary while engine, pkg/, and workspace.blood edits still invalidate all
 # targets (golden keeps watching all of bloodshot_inputs).
 example_inputs() {
-  if [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/examples/"* ]]; then
+  if [[ -n "${EXAMPLE_DIR:-}" ]]; then
+    EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}" "$EXAMPLE_DIR")
+  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/examples/"* ]]; then
     EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}" "$EXAMPLE_FILE")
   elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/cli/"* ]]; then
     EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}")
