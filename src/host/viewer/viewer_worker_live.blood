@@ -1,0 +1,183 @@
+/// The live half of the `--view-worker` protocol (`viewer_worker.blood`), used by Bloodshot Studio:
+/// - `render` with new `sets` rebuilds a `LiveFilm` scene in place before drawing. A rejected value
+///   answers `{"ok":false,...}` and leaves the previous scene on screen.
+/// - `describe` answers what the timeline and inspector draw: the bound controls, declared cuts,
+///   named tracks, the 3D parts of the last frame, and the peaks of the film's delivery mix.
+namespace bloodshot
+
+/// Bins in the `describe` audio envelope.
+priv const VWL_PEAK_BINS: u64 = 480
+
+/// The `--set` state of a live worker: `base` came from the command line, `sets` from the last render.
+priv struct LiveSets { base: Vec<str>, sets: Vec<str>, params: str }
+
+@derive(std.Json) priv struct VwSetsReq { op: str, sets: Vec<str> = [] }
+
+priv fn vwl_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Binds `base` then `sets` and builds the scene they describe, with the resolved control list.
+priv fn vwl_build<Rig: Painter, F: LiveFilm<Rig>>(mut film: F, base: Vec<str>, sets: Vec<str>) -> (Scene<Rig>, str) fails { Error } {
+    let argv: Vec<str> = []
+    for s in base { argv.push("--set"); argv.push(s.clone()) }
+    for s in sets { argv.push("--set"); argv.push(s.clone()) }
+    let p = try { FilmParams.parse(argv)? } catch {
+        cli.Usage { message, .. } => fail err(ErrorKind.Cli, message)
+    }
+    film.bind(mut p)?
+    let bound = p.resolved_json()?
+    (film.scene()?, bound)
+}
+
+/// Rebuilds `scene` when a `render` line asks for different values. Anything the worker already
+/// knows about the old scene is dropped with it.
+priv fn vwl_sync<Rig: Painter, F: LiveFilm<Rig>>(
+    mut w: ViewWorker, mut film: F, mut scene: Scene<Rig>, mut live: LiveSets, line: [u8],
+) needs { Host } fails { Error } {
+    let req = try { std.json.decode_bytes<VwSetsReq>(line)? } catch { std.json.Bad { .. } => return }
+    if req.op != "render" || vwl_same(req.sets, live.sets) { return }
+    let (next, bound) = vwl_build<Rig, F>(mut film, live.base, req.sets)?
+    // End the trace host's immutable-bank lease: the geometry behind it is about to be replaced.
+    if w.accum_ok { let _ = viewer_accum(3u32, 0u32) }
+    scene = move next
+    live.sets = move req.sets
+    live.params = move bound
+    w.accum_state = VwAccum {}
+    w.known_has_3d = .None
+    w.known_spp = 0u32
+    w.has_rendered = false
+    w.pick_idx = pick_index_new()
+    w.eval = EvalHarness.for_spec(scene.tl, w.spec)
+}
+
+priv fn vwl_part_kind(kind: f32) -> str {
+    if kind == DRAW_KIND_INSTANCE { "mesh" }
+    else if kind == DRAW_KIND_SOFTBOX || kind == DRAW_KIND_STUDIO_LIGHT || kind == DRAW_KIND_DIFFUSER
+        || kind == DRAW_KIND_SPOT || kind == DRAW_KIND_DIRECTIONAL || kind == DRAW_KIND_POINT_LIGHT { "light" }
+    else if kind == DRAW_KIND_TERRAIN || kind == DRAW_KIND_REGOLITH { "terrain" }
+    else { "effect" }
+}
+
+priv fn vwl_push_parts(mut out: std.bytes.Bytes, g: Geometry3D, s: Scene3D) {
+    let p = s.params.view_of()
+    if p.len < CAM_WORDS { return }
+    let extra = if p[VO_CAM_HIST_EXTRA] >= 1.0 && p[VO_CAM_HIST_EXTRA] <= 12.0 { p[VO_CAM_HIST_EXTRA].to_u64() } else { 0u64 }
+    let words = p.len / (extra + 1)
+    if words < CAM_WORDS { return }
+    let first = true
+    for i in 0..((words - CAM_WORDS) / INST_WORDS) {
+        let b = CAM_WORDS + i * INST_WORDS
+        let kind = vwl_part_kind(p[b + INST_KIND])
+        let mesh = if p[b + INST_MESH] >= 0.0 { p[b + INST_MESH].to_u64() } else { 0u64 }
+        let tris = if mesh * 4 + 3 < g.spans.len() { g.spans[mesh * 4 + 3].to_u64() / 3 } else { 0u64 }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"index\":$i,\"kind\":\"$kind\",\"mesh\":$mesh,\"tris\":$tris,")
+        out.push_str("\"pickable\":${vw_bool_str(vp_pickable(p[b + INST_KIND], p[b + VP_INST_VIS]))},\"albedo\":")
+        glbe_vec3(mut out, p[b + INST_ALBEDO], p[b + INST_ALBEDO + 1], p[b + INST_ALBEDO + 2])
+        vw_kv_f32(mut out, "rough", p[b + INST_ROUGHNESS])
+        vw_kv_f32(mut out, "metal", p[b + INST_METALLIC])
+        vw_kv_f32(mut out, "coat", p[b + INST_CLEARCOAT])
+        out.push_byte('}')
+    }
+}
+
+/// Every eased or sprung stretch of each named track, as `[start_ns, end_ns]`.
+priv fn vwl_push_tracks(mut out: std.bytes.Bytes, tl: CompiledTimeline, duration_ns: u64) {
+    for i in 0..tl.tracks.len() {
+        if i > 0 { out.push_byte(',') }
+        let name = if i < tl.track_names.len() { tl.track_names[i].clone() } else { "track $i" }
+        out.push_str("{\"name\":${std.json.encode(name)},\"spans\":[")
+        let ts = tl.tracks[i]
+        let first = true
+        for k in ts.from.to_u64()..(ts.from.to_u64() + ts.len.to_u64()) {
+            let seg = tl.segs[k]
+            let end = match seg.curve {
+                .Hold { .. } => continue
+                .Ease { dur_ns, .. } => seg.start_ns + dur_ns
+                .Spring { seg: sp } => seg.start_ns + (ui.motion.settle_after(sp, 0.01) * 1.0e9).to_u64()
+            }
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("[${seg.start_ns},${std.num.min<u64>(end, duration_ns)}]")
+        }
+        out.push_str("]}")
+    }
+}
+
+/// Peak level of `bins` equal slices of an interleaved stereo mix.
+priv fn vwl_peaks(samples: [f32], bins: u64) -> Vec<f32> {
+    let frames = samples.len / 2
+    let out: Vec<f32> = Vec.filled(bins, 0.0)
+    if frames == 0 || bins == 0 { return out }
+    for b in 0..bins {
+        let peak: f32 = 0.0
+        for f in (b * frames / bins)..((b + 1) * frames / bins) {
+            peak = std.num.max<f32>(peak, std.num.max<f32>(std.f32.abs(samples[f * 2]), std.f32.abs(samples[f * 2 + 1])))
+        }
+        out[b] = peak
+    }
+    out
+}
+
+priv fn vw_describe<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, live: bool, params: str) needs { std.sys.Fs } fails { Error } {
+    let _ = vw_detect_has_3d(mut w, scene)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"live\":${vw_bool_str(live)},\"params\":$params,\"cuts\":[")
+    for i in 0..scene.cuts.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("${cut_frame(scene.cuts[i], scene.spec.fps)}")
+    }
+    out.push_str("],\"tracks\":[")
+    vwl_push_tracks(mut out, scene.tl, scene.duration_ns)
+    out.push_str("],\"parts\":[")
+    vwl_push_parts(mut out, scene.geometry, w.eval.stage.scene3d)
+    out.push_str("],\"clips\":${scene.audio.len()},\"peaks\":[")
+    if scene.audio.len() > 0 {
+        let frames = audio.ns_to_frame(scene.duration_ns, audio.SR)
+        let mix = mix_delivery(scene.audio.view_of(), .Some(frames))?
+        let peaks = vwl_peaks(mix.samples.view_of(), VWL_PEAK_BINS)
+        for i in 0..peaks.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(va_f(peaks[i], 4u32))
+        }
+    }
+    out.push_str("]}\n")
+    w.reply = move out
+}
+
+/// `run_view_worker` for a film that can rebuild itself.
+priv fn run_live_worker<Rig: Painter, F: LiveFilm<Rig>>(move film: F, move live: LiveSets, size_raw: str, out_path: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let scene = film.scene()?
+    let w = vw_open(scene, size_raw, out_path)?
+    w.live = true
+    defer {
+        vw_close(mut w)
+        if w.accum_ok { let _ = viewer_accum(3u32, 0u32) }
+    }
+    let line = std.bytes.Bytes.new()
+    loop {
+        match vw_next_line(mut w, mut line)? {
+            .Stop => break
+            .Skip => ()
+            .Line => {
+                let keep = try {
+                    vwl_sync<Rig, F>(mut w, mut film, mut scene, mut live, line.view_of())?
+                    if vwl_is_describe(line.view_of()) { vw_describe(mut w, scene, true, live.params)?; true }
+                    else { vw_dispatch_line(mut w, scene, line.view_of()) }
+                } catch { Error { detail, .. } => { vw_set_err(mut w.reply, detail); true } }
+                vw_write_reply(w.reply.view_of())?
+                if !keep { break }
+            }
+        }
+    }
+}
+
+priv fn vwl_is_describe(line: [u8]) -> bool {
+    let env = try { std.json.decode_bytes<VwEnvelope>(line)? } catch { std.json.Bad { .. } => return false }
+    env.op == "describe"
+}
