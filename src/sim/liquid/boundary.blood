@@ -1,0 +1,605 @@
+/// Batty, Bertails & Bridson (2007) variational cut-cell solids, moving-solid
+/// face velocities, two-way pressure-impulse integration, and continuous
+/// sub-grid thin-wall collision clamping for `LiquidWorld`.
+namespace bloodshot
+
+/// Signed distance to `shape` in its local frame (`< 0` inside solid).
+priv fn LiquidShape.sdf(shape: LiquidShape, p: V3) -> f32 {
+    match shape {
+        .Box { half } => {
+            let qx = std.f32.abs(p.x) - std.num.max<f32>(half.x, 1.0e-6)
+            let qy = std.f32.abs(p.y) - std.num.max<f32>(half.y, 1.0e-6)
+            let qz = std.f32.abs(p.z) - std.num.max<f32>(half.z, 1.0e-6)
+            let ox = std.num.max<f32>(qx, 0.0)
+            let oy = std.num.max<f32>(qy, 0.0)
+            let oz = std.num.max<f32>(qz, 0.0)
+            let inside = std.num.min<f32>(std.num.max<f32>(qx, std.num.max<f32>(qy, qz)), 0.0)
+            std.f32.sqrt(ox * ox + oy * oy + oz * oz) + inside
+        }
+        .Sphere { radius } => p.length() - std.num.max<f32>(radius, 1.0e-6)
+        .Cylinder { radius, half_height } => {
+            let qx = std.f32.sqrt(p.x * p.x + p.z * p.z) - std.num.max<f32>(radius, 1.0e-6)
+            let qy = std.f32.abs(p.y) - std.num.max<f32>(half_height, 1.0e-6)
+            let ox = std.num.max<f32>(qx, 0.0)
+            let oy = std.num.max<f32>(qy, 0.0)
+            std.num.min<f32>(std.num.max<f32>(qx, qy), 0.0) + std.f32.sqrt(ox * ox + oy * oy)
+        }
+        .HollowCylinder { inner_radius, wall, height, floor_thickness } => {
+            let r_in = std.num.max<f32>(inner_radius, 1.0e-5)
+            let h = std.num.max<f32>(height, 1.0e-5)
+            let ft = clamp_f32(floor_thickness, 1.0e-5, h)
+            let r = std.f32.sqrt(p.x * p.x + p.z * p.z)
+            let half_h = 0.5 * h
+            let qx = r - (r_in + std.num.max<f32>(wall, 1.0e-5))
+            let qy = std.f32.abs(p.y - half_h) - half_h
+            let ox = std.num.max<f32>(qx, 0.0)
+            let oy = std.num.max<f32>(qy, 0.0)
+            let d_outer = std.num.min<f32>(std.num.max<f32>(qx, qy), 0.0) + std.f32.sqrt(ox * ox + oy * oy)
+            let cx = r - r_in
+            let cy = ft - p.y
+            let cox = std.num.max<f32>(cx, 0.0)
+            let coy = std.num.max<f32>(cy, 0.0)
+            let d_cav = std.num.min<f32>(std.num.max<f32>(cx, cy), 0.0) + std.f32.sqrt(cox * cox + coy * coy)
+            std.num.max<f32>(d_outer, -d_cav)
+        }
+        .Plane { normal, offset } => vector_unit_or(normal, v3(0.0, 1.0, 0.0)).dot(p) - offset
+        .Sdf { sample } => {
+            let d = sample(p)
+            if std.f32.is_finite(d) { d } else { 1.0 }
+        }
+    }
+}
+
+/// Outward unit normal of `shape` in local space.
+priv fn LiquidShape.normal(shape: LiquidShape, p: V3, eps: f32) -> V3 {
+    match shape {
+        .Sphere { .. } => vector_unit_or(p, v3(0.0, 1.0, 0.0))
+        .Plane { normal, .. } => vector_unit_or(normal, v3(0.0, 1.0, 0.0))
+        _ => {
+            let e = std.num.max<f32>(eps, 1.0e-5)
+            let gx = shape.sdf(v3(p.x + e, p.y, p.z)) - shape.sdf(v3(p.x - e, p.y, p.z))
+            let gy = shape.sdf(v3(p.x, p.y + e, p.z)) - shape.sdf(v3(p.x, p.y - e, p.z))
+            let gz = shape.sdf(v3(p.x, p.y, p.z + e)) - shape.sdf(v3(p.x, p.y, p.z - e))
+            vector_unit_or(v3(gx, gy, gz), v3(0.0, 1.0, 0.0))
+        }
+    }
+}
+
+@inline
+priv fn LiquidCollider.to_local(c: LiquidCollider, p_world: V3) -> V3 {
+    c.rot.normalized().inv_rotate(p_world.sub(c.pos))
+}
+
+@inline
+priv fn LiquidCollider.sdf_world(c: LiquidCollider, p_world: V3) -> f32 {
+    c.shape.sdf(c.to_local(p_world))
+}
+
+@inline
+priv fn LiquidCollider.velocity_at(c: LiquidCollider, p_world: V3) -> V3 {
+    c.linear_vel.add(c.angular_vel.cross(p_world.sub(c.pos)))
+}
+
+/// True when `a_world -> b_world` crosses the thin wall or floor of a `HollowCylinder`.
+priv fn LiquidCollider.blocks_segment(c: LiquidCollider, a_world: V3, b_world: V3) -> bool {
+    let .HollowCylinder { inner_radius, wall, height, floor_thickness } = c.shape else {
+        return false
+    }
+    let r_in = std.num.max<f32>(inner_radius, 1.0e-5)
+    let r_out = r_in + std.num.max<f32>(wall, 1.0e-5)
+    let h = std.num.max<f32>(height, 1.0e-5)
+    let ft = clamp_f32(floor_thickness, 1.0e-5, h)
+    let la = c.to_local(a_world)
+    let lb = c.to_local(b_world)
+    if (la.y > h && lb.y > h) || (la.y < 0.0 && lb.y < 0.0) { return false }
+    let in_a = la.x * la.x + la.z * la.z < r_in * r_in && la.y > ft && la.y <= h
+    let in_b = lb.x * lb.x + lb.z * lb.z < r_in * r_in && lb.y > ft && lb.y <= h
+    if in_a != in_b {
+        let dy = lb.y - la.y
+        if (la.y > h || lb.y > h) && std.f32.abs(dy) > 1.0e-9 {
+            let t = (h - la.y) / dy
+            if t >= 0.0 && t <= 1.0 {
+                let px = la.x + (lb.x - la.x) * t
+                let pz = la.z + (lb.z - la.z) * t
+                if px * px + pz * pz < r_in * r_in { return false }
+            }
+        }
+        return true
+    }
+    if !in_a {
+        if c.shape.sdf(la.add(lb).mul(0.5)) < 0.0 { return true }
+        if (la.y < 0.0 && lb.y >= 0.0) || (lb.y < 0.0 && la.y >= 0.0) {
+            let t = -la.y / (lb.y - la.y)
+            let px = la.x + (lb.x - la.x) * t
+            let pz = la.z + (lb.z - la.z) * t
+            if px * px + pz * pz <= r_out * r_out { return true }
+        }
+    }
+    false
+}
+
+/// 1D fraction of segment `[a, b]` lying inside `phi < 0` (Bridson).
+@inline
+priv fn fraction_inside_1d(phi_a: f32, phi_b: f32) -> f32 {
+    if phi_a < 0.0 && phi_b < 0.0 { return 1.0 }
+    if phi_a < 0.0 {
+        let d = phi_a - phi_b
+        return if d < -1.0e-12 { phi_a / d } else { 0.0 }
+    }
+    if phi_b < 0.0 {
+        let d = phi_b - phi_a
+        return if d < -1.0e-12 { phi_b / d } else { 0.0 }
+    }
+    0.0
+}
+
+@inline
+priv fn cycle_four(a: f32, b: f32, c: f32, d: f32) -> (f32, f32, f32, f32) {
+    (b, c, d, a)
+}
+
+/// Exact 2D fraction of a unit square lying inside `phi < 0` (Bridson).
+priv fn fraction_inside_2d(phi_bl: f32, phi_br: f32, phi_tl: f32, phi_tr: f32) -> f32 {
+    let count: u32 =
+        (if phi_bl < 0.0 { 1u32 } else { 0u32 }) +
+        (if phi_br < 0.0 { 1u32 } else { 0u32 }) +
+        (if phi_tr < 0.0 { 1u32 } else { 0u32 }) +
+        (if phi_tl < 0.0 { 1u32 } else { 0u32 })
+    if count == 4 { return 1.0 }
+    if count == 0 { return 0.0 }
+    let c0 = phi_bl
+    let c1 = phi_br
+    let c2 = phi_tr
+    let c3 = phi_tl
+    if count == 3 {
+        let r: u64 = 0
+        while c0 < 0.0 && r < 4 {
+            let (n0, n1, n2, n3) = cycle_four(c0, c1, c2, c3)
+            c0 = n0; c1 = n1; c2 = n2; c3 = n3
+            r += 1
+        }
+        let s0 = 1.0 - fraction_inside_1d(c0, c3)
+        let s1 = 1.0 - fraction_inside_1d(c0, c1)
+        return clamp_f32(1.0 - 0.5 * s0 * s1, 0.0, 1.0)
+    }
+    let r: u64 = 0
+    while c0 >= 0.0 && r < 4 {
+        let (n0, n1, n2, n3) = cycle_four(c0, c1, c2, c3)
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3
+        r += 1
+    }
+    if count == 1 {
+        return clamp_f32(0.5 * fraction_inside_1d(c0, c3) * fraction_inside_1d(c0, c1), 0.0, 1.0)
+    }
+    if c1 < 0.0 {
+        return clamp_f32(0.5 * (fraction_inside_1d(c0, c3) + fraction_inside_1d(c1, c2)), 0.0, 1.0)
+    }
+    if c2 < 0.0 {
+        if 0.25 * (c0 + c1 + c2 + c3) < 0.0 {
+            let a = (1.0 - fraction_inside_1d(c1, c0)) * (1.0 - fraction_inside_1d(c1, c2))
+            let b = (1.0 - fraction_inside_1d(c3, c2)) * (1.0 - fraction_inside_1d(c3, c0))
+            return clamp_f32(1.0 - 0.5 * (a + b), 0.0, 1.0)
+        }
+        let a = fraction_inside_1d(c0, c1) * fraction_inside_1d(c0, c3)
+        let b = fraction_inside_1d(c2, c1) * fraction_inside_1d(c2, c3)
+        return clamp_f32(0.5 * (a + b), 0.0, 1.0)
+    }
+    clamp_f32(0.5 * (fraction_inside_1d(c0, c1) + fraction_inside_1d(c3, c2)), 0.0, 1.0)
+}
+
+priv fn liquid_closest_collider(world: LiquidWorld, p_world: V3) -> (f32, u32) {
+    let best_d = liquid_max_phi(world)
+    let best_owner: u32 = 0
+    for ci in 0..world.colliders.len() {
+        let d = world.colliders[ci].sdf_world(p_world)
+        if d < best_d {
+            best_d = d
+            best_owner = (ci + 1).to_u32()
+        }
+    }
+    (best_d, best_owner)
+}
+
+priv fn liquid_segment_blocker(world: LiquidWorld, a: V3, b: V3) -> u32 {
+    for ci in 0..world.colliders.len() {
+        if world.colliders[ci].blocks_segment(a, b) {
+            return (ci + 1).to_u32()
+        }
+    }
+    0
+}
+
+priv fn liquid_point_in_solid(world: LiquidWorld, p_world: V3) -> bool {
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let walls = world.cfg.walls
+    if (walls.neg_x && p_world.x < o.x) || (walls.pos_x && p_world.x > hi.x) { return true }
+    if (walls.neg_y && p_world.y < o.y) || (walls.pos_y && p_world.y > hi.y) { return true }
+    if (walls.neg_z && p_world.z < o.z) || (walls.pos_z && p_world.z > hi.z) { return true }
+    let (d, _) = liquid_closest_collider(world, p_world)
+    d < 0.0
+}
+
+/// Evaluate `(open_area, solid_vel_vec, owner)` for one interior or open-boundary MAC face.
+priv fn liquid_eval_face_solid(
+    world: LiquidWorld,
+    area_in: f32,
+    fp: V3,
+    half_step: V3,
+    interior: bool,
+) -> (f32, V3, u32) {
+    let area = area_in
+    let owner: u32 = 0
+    if interior {
+        let blk = liquid_segment_blocker(world, fp.sub(half_step), fp.add(half_step))
+        if blk > 0 {
+            area = 0.0
+            owner = blk
+        }
+    }
+    if area >= 1.0 {
+        return (1.0, v3(0.0, 0.0, 0.0), 0)
+    }
+    if owner == 0 {
+        let (_, ow) = liquid_closest_collider(world, fp)
+        owner = ow
+    }
+    let vs = if owner > 0 { world.colliders[(owner - 1).to_u64()].velocity_at(fp) } else { v3(0.0, 0.0, 0.0) }
+    (area, vs, owner)
+}
+
+/// Sample nodal `phi_solid`, cell `phi_solid_cell`, Batty (2007) face open-area
+/// fractions `w_f`, solid face velocities, and face collider owners.
+priv fn liquid_update_solids(mut world: LiquidWorld) {
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let dx = world.dx
+    let hdx = 0.5 * dx
+    let o = world.cfg.origin
+    let far = liquid_max_phi(world)
+    let walls = world.cfg.walls
+    let has_col = !world.colliders.is_empty()
+
+    if !has_col {
+        for elem in mut world.phi_solid { elem = far }
+        for elem in mut world.phi_solid_cell { elem = far }
+    } else {
+        for k in 0..=nz {
+            let pz = o.z + k.to_f32() * dx
+            for j in 0..=ny {
+                let py = o.y + j.to_f32() * dx
+                for i in 0..=nx {
+                    let (d, _) = liquid_closest_collider(world, v3(o.x + i.to_f32() * dx, py, pz))
+                    world.phi_solid[liquid_node_idx(world, i, j, k)] = d
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (d, _) = liquid_closest_collider(world, liquid_cell_center(world, i, j, k))
+                    world.phi_solid_cell[liquid_cell_idx(world, i, j, k)] = d
+                }
+            }
+        }
+    }
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..=nx {
+                let idx = liquid_u_idx(world, i, j, k)
+                if (i == 0 && walls.neg_x) || (i == nx && walls.pos_x) {
+                    world.u_area[idx] = 0.0; world.u_solid[idx] = 0.0; world.u_owner[idx] = 0
+                } else if !has_col {
+                    world.u_area[idx] = 1.0; world.u_solid[idx] = 0.0; world.u_owner[idx] = 0
+                } else {
+                    let a0 = 1.0 - fraction_inside_2d(
+                        world.phi_solid[liquid_node_idx(world, i, j, k)],
+                        world.phi_solid[liquid_node_idx(world, i, j + 1, k)],
+                        world.phi_solid[liquid_node_idx(world, i, j, k + 1)],
+                        world.phi_solid[liquid_node_idx(world, i, j + 1, k + 1)],
+                    )
+                    let fp = v3(o.x + i.to_f32() * dx, o.y + (j.to_f32() + 0.5) * dx, o.z + (k.to_f32() + 0.5) * dx)
+                    let (a, vs, ow) = liquid_eval_face_solid(world, a0, fp, v3(hdx, 0.0, 0.0), i > 0 && i < nx)
+                    world.u_area[idx] = a; world.u_solid[idx] = vs.x; world.u_owner[idx] = ow
+                }
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..=ny {
+            for i in 0..nx {
+                let idx = liquid_v_idx(world, i, j, k)
+                if (j == 0 && walls.neg_y) || (j == ny && walls.pos_y) {
+                    world.v_area[idx] = 0.0; world.v_solid[idx] = 0.0; world.v_owner[idx] = 0
+                } else if !has_col {
+                    world.v_area[idx] = 1.0; world.v_solid[idx] = 0.0; world.v_owner[idx] = 0
+                } else {
+                    let a0 = 1.0 - fraction_inside_2d(
+                        world.phi_solid[liquid_node_idx(world, i, j, k)],
+                        world.phi_solid[liquid_node_idx(world, i + 1, j, k)],
+                        world.phi_solid[liquid_node_idx(world, i, j, k + 1)],
+                        world.phi_solid[liquid_node_idx(world, i + 1, j, k + 1)],
+                    )
+                    let fp = v3(o.x + (i.to_f32() + 0.5) * dx, o.y + j.to_f32() * dx, o.z + (k.to_f32() + 0.5) * dx)
+                    let (a, vs, ow) = liquid_eval_face_solid(world, a0, fp, v3(0.0, hdx, 0.0), j > 0 && j < ny)
+                    world.v_area[idx] = a; world.v_solid[idx] = vs.y; world.v_owner[idx] = ow
+                }
+            }
+        }
+    }
+    for k in 0..=nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = liquid_w_idx(world, i, j, k)
+                if (k == 0 && walls.neg_z) || (k == nz && walls.pos_z) {
+                    world.w_area[idx] = 0.0; world.w_solid[idx] = 0.0; world.w_owner[idx] = 0
+                } else if !has_col {
+                    world.w_area[idx] = 1.0; world.w_solid[idx] = 0.0; world.w_owner[idx] = 0
+                } else {
+                    let a0 = 1.0 - fraction_inside_2d(
+                        world.phi_solid[liquid_node_idx(world, i, j, k)],
+                        world.phi_solid[liquid_node_idx(world, i + 1, j, k)],
+                        world.phi_solid[liquid_node_idx(world, i, j + 1, k)],
+                        world.phi_solid[liquid_node_idx(world, i + 1, j + 1, k)],
+                    )
+                    let fp = v3(o.x + (i.to_f32() + 0.5) * dx, o.y + (j.to_f32() + 0.5) * dx, o.z + k.to_f32() * dx)
+                    let (a, vs, ow) = liquid_eval_face_solid(world, a0, fp, v3(0.0, 0.0, hdx), k > 0 && k < nz)
+                    world.w_area[idx] = a; world.w_solid[idx] = vs.z; world.w_owner[idx] = ow
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn liquid_record_face_impulse(mut world: LiquidWorld, owner: u32, fp: V3, imp: V3) {
+    let ci = (owner - 1).to_u64()
+    let r = fp.sub(world.colliders[ci].pos)
+    let cur = world.impulse_log[ci]
+    world.impulse_log[ci] = LiquidImpulse {
+        collider_id: cur.collider_id
+        linear_impulse: cur.linear_impulse.add(imp)
+        angular_impulse: cur.angular_impulse.add(r.cross(imp))
+    }
+}
+
+@inline
+priv fn liquid_wet_pressure(world: LiquidWorld, i: u64, j: u64, k: u64) -> f32 {
+    let c = liquid_cell_idx(world, i, j, k)
+    if world.phi_liquid[c] < 0.0 { world.p[c] } else { 0.0 }
+}
+
+/// Integrate `p * (1 - w_f) * A * dt * n` over wet solid faces into `impulse_log`.
+priv fn liquid_accumulate_impulses(mut world: LiquidWorld, dt: f32) {
+    if world.colliders.is_empty() { return }
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let dx = world.dx
+    let o = world.cfg.origin
+    let area_dt = dx * dx * dt
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..=nx {
+                let idx = liquid_u_idx(world, i, j, k)
+                let ow = world.u_owner[idx]
+                let sf = 1.0 - world.u_area[idx]
+                if ow == 0 || sf <= 0.0 { continue }
+                let dp = (if i > 0 { liquid_wet_pressure(world, i - 1, j, k) } else { 0.0 })
+                       - (if i < nx { liquid_wet_pressure(world, i, j, k) } else { 0.0 })
+                if dp != 0.0 {
+                    let fp = v3(o.x + i.to_f32() * dx, o.y + (j.to_f32() + 0.5) * dx, o.z + (k.to_f32() + 0.5) * dx)
+                    liquid_record_face_impulse(mut world, ow, fp, v3(dp * sf * area_dt, 0.0, 0.0))
+                }
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..=ny {
+            for i in 0..nx {
+                let idx = liquid_v_idx(world, i, j, k)
+                let ow = world.v_owner[idx]
+                let sf = 1.0 - world.v_area[idx]
+                if ow == 0 || sf <= 0.0 { continue }
+                let dp = (if j > 0 { liquid_wet_pressure(world, i, j - 1, k) } else { 0.0 })
+                       - (if j < ny { liquid_wet_pressure(world, i, j, k) } else { 0.0 })
+                if dp != 0.0 {
+                    let fp = v3(o.x + (i.to_f32() + 0.5) * dx, o.y + j.to_f32() * dx, o.z + (k.to_f32() + 0.5) * dx)
+                    liquid_record_face_impulse(mut world, ow, fp, v3(0.0, dp * sf * area_dt, 0.0))
+                }
+            }
+        }
+    }
+    for k in 0..=nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = liquid_w_idx(world, i, j, k)
+                let ow = world.w_owner[idx]
+                let sf = 1.0 - world.w_area[idx]
+                if ow == 0 || sf <= 0.0 { continue }
+                let dp = (if k > 0 { liquid_wet_pressure(world, i, j, k - 1) } else { 0.0 })
+                       - (if k < nz { liquid_wet_pressure(world, i, j, k) } else { 0.0 })
+                if dp != 0.0 {
+                    let fp = v3(o.x + (i.to_f32() + 0.5) * dx, o.y + (j.to_f32() + 0.5) * dx, o.z + k.to_f32() * dx)
+                    liquid_record_face_impulse(mut world, ow, fp, v3(0.0, 0.0, dp * sf * area_dt))
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn LiquidCollider.project_velocity(c: LiquidCollider, p_world: V3, n_world: V3, vel: V3) -> V3 {
+    let vs = c.velocity_at(p_world)
+    let rel = vel.sub(vs)
+    let vn = rel.dot(n_world)
+    if vn >= 0.0 { return vel }
+    let keep = 1.0 - clamp_f32(c.friction, 0.0, 1.0)
+    vs.add(rel.sub(n_world.mul(vn)).mul(keep))
+}
+
+/// Continuous segment clamp for a `HollowCylinder` so particles never tunnel
+/// through walls or floors thinner than `dx`.
+priv fn LiquidCollider.clamp_hollow_cylinder(
+    c: LiquidCollider,
+    prev_world: V3,
+    pos_world: V3,
+    vel_world: V3,
+    dx: f32,
+) -> (V3, V3) {
+    let .HollowCylinder { inner_radius, wall, height, floor_thickness } = c.shape else {
+        return (pos_world, vel_world)
+    }
+    let r_in = std.num.max<f32>(inner_radius, 1.0e-5)
+    let wt = std.num.max<f32>(wall, 1.0e-5)
+    let r_out = r_in + wt
+    let h = std.num.max<f32>(height, 1.0e-5)
+    let ft = clamp_f32(floor_thickness, 1.0e-5, h)
+    let margin = std.num.max<f32>(
+        std.num.min<f32>(0.02 * dx, 0.2 * std.num.min<f32>(wt, std.num.min<f32>(ft, r_in))),
+        1.0e-5,
+    )
+    let q = c.rot.normalized()
+    let la = q.inv_rotate(prev_world.sub(c.pos))
+    let lb = q.inv_rotate(pos_world.sub(c.pos))
+    let vel = vel_world
+
+    if la.y > h && lb.y <= h {
+        let pr = la.add(lb.sub(la).mul((la.y - h) / (la.y - lb.y)))
+        let rr = std.f32.sqrt(pr.x * pr.x + pr.z * pr.z)
+        if rr >= r_in && rr <= r_out {
+            let pw = c.pos.add(q.rotate(v3(pr.x, h + margin, pr.z)))
+            return (pw, c.project_velocity(pw, q.rotate(v3(0.0, 1.0, 0.0)), vel))
+        }
+        la = pr
+    }
+
+    let ra = std.f32.sqrt(la.x * la.x + la.z * la.z)
+    let rb = std.f32.sqrt(lb.x * lb.x + lb.z * lb.z)
+    if ra < r_in && la.y >= ft && la.y <= h + 1.0e-6 {
+        let r_lim = std.num.max<f32>(r_in - margin, 0.0)
+        let hit = false
+        if rb > r_lim {
+            let over_rim = lb.y > h && rb - ra > 1.0e-9 &&
+                la.y + (lb.y - la.y) * clamp_f32((r_in - ra) / (rb - ra), 0.0, 1.0) > h
+            if !over_rim {
+                let rx = if rb > 1.0e-9 { lb.x / rb } else { 1.0 }
+                let rz = if rb > 1.0e-9 { lb.z / rb } else { 0.0 }
+                lb = v3(rx * r_lim, lb.y, rz * r_lim)
+                let pw = c.pos.add(q.rotate(lb))
+                vel = c.project_velocity(pw, q.rotate(v3(-rx, 0.0, -rz)), vel)
+                hit = true
+            }
+        }
+        if lb.y < ft + margin {
+            lb = v3(lb.x, ft + margin, lb.z)
+            let pw = c.pos.add(q.rotate(lb))
+            vel = c.project_velocity(pw, q.rotate(v3(0.0, 1.0, 0.0)), vel)
+            hit = true
+        }
+        return if hit { (c.pos.add(q.rotate(lb)), vel) } else { (pos_world, vel_world) }
+    }
+
+    let hit_n = v3(0.0, 0.0, 0.0)
+    let hit = false
+    let r_lim = r_out + margin
+    if la.y <= 0.0 && lb.y > -margin && rb < r_lim {
+        lb = v3(lb.x, -margin, lb.z)
+        hit_n = v3(0.0, -1.0, 0.0)
+        hit = true
+    } else if ra >= r_out && lb.y >= -margin && lb.y <= h {
+        if rb < r_lim {
+            let rx = if rb > 1.0e-9 { lb.x / rb } else { la.x / std.num.max<f32>(ra, 1.0e-9) }
+            let rz = if rb > 1.0e-9 { lb.z / rb } else { la.z / std.num.max<f32>(ra, 1.0e-9) }
+            lb = v3(rx * r_lim, lb.y, rz * r_lim)
+            hit_n = v3(rx, 0.0, rz)
+            hit = true
+        } else {
+            let dxz_x = lb.x - la.x
+            let dxz_z = lb.z - la.z
+            let a_q = dxz_x * dxz_x + dxz_z * dxz_z
+            if a_q > 1.0e-12 {
+                let b_q = 2.0 * (la.x * dxz_x + la.z * dxz_z)
+                let disc = b_q * b_q - 4.0 * a_q * (la.x * la.x + la.z * la.z - r_lim * r_lim)
+                if disc >= 0.0 {
+                    let t_hit = (-b_q - std.f32.sqrt(disc)) / (2.0 * a_q)
+                    if t_hit >= 0.0 && t_hit <= 1.0 {
+                        let ph = la.add(lb.sub(la).mul(t_hit))
+                        if ph.y >= 0.0 && ph.y <= h {
+                            let rh = std.num.max<f32>(std.f32.sqrt(ph.x * ph.x + ph.z * ph.z), 1.0e-9)
+                            lb = v3(ph.x / rh * r_lim, ph.y, ph.z / rh * r_lim)
+                            hit_n = v3(ph.x / rh, 0.0, ph.z / rh)
+                            hit = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if hit {
+        let pw = c.pos.add(q.rotate(lb))
+        return (pw, c.project_velocity(pw, q.rotate(hit_n), vel))
+    }
+    let d = c.shape.sdf(lb)
+    if d < margin {
+        let nl = c.shape.normal(lb, 0.25 * margin)
+        let pw = c.pos.add(q.rotate(lb.add(nl.mul(margin - d))))
+        return (pw, c.project_velocity(pw, q.rotate(nl), vel))
+    }
+    (pos_world, vel_world)
+}
+
+/// Push a particle moving `prev_pos -> pos_in` out of all colliders and closed walls.
+priv fn liquid_resolve_particle_collision(
+    world: LiquidWorld,
+    prev_pos: V3,
+    pos_in: V3,
+    vel_in: V3,
+) -> (V3, V3) {
+    let pos = pos_in
+    let vel = vel_in
+    let dx = world.dx
+    let margin = 1.0e-3 * dx
+    for ci in 0..world.colliders.len() {
+        let c = world.colliders[ci]
+        if c.shape is .HollowCylinder { .. } {
+            let (np, nv) = c.clamp_hollow_cylinder(prev_pos, pos, vel, dx)
+            pos = np; vel = nv
+            continue
+        }
+        let q = c.rot.normalized()
+        let la = q.inv_rotate(prev_pos.sub(c.pos))
+        let lb = q.inv_rotate(pos.sub(c.pos))
+        let seg_len = la.distance(lb)
+        let hit_local = lb
+        let hit_d = c.shape.sdf(lb)
+        if seg_len > 0.25 * dx {
+            let samples = std.num.min<u64>(std.f32.ceil(seg_len / (0.25 * dx)).to_u64(), 8)
+            for s in 1..=samples {
+                let lp = la.add(lb.sub(la).mul(s.to_f32() / samples.to_f32()))
+                let d = c.shape.sdf(lp)
+                if d < margin { hit_local = lp; hit_d = d; break }
+            }
+        }
+        if hit_d < margin {
+            let nl = c.shape.normal(hit_local, std.num.min<f32>(1.0e-4, 0.05 * dx))
+            pos = c.pos.add(q.rotate(hit_local.add(nl.mul(margin - hit_d))))
+            vel = c.project_velocity(pos, q.rotate(nl), vel)
+        }
+    }
+
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let walls = world.cfg.walls
+    let eps = 1.0e-3 * dx
+    if walls.neg_x && pos.x < o.x + eps { pos = v3(o.x + eps, pos.y, pos.z); if vel.x < 0.0 { vel = v3(0.0, vel.y, vel.z) } }
+    if walls.pos_x && pos.x > hi.x - eps { pos = v3(hi.x - eps, pos.y, pos.z); if vel.x > 0.0 { vel = v3(0.0, vel.y, vel.z) } }
+    if walls.neg_y && pos.y < o.y + eps { pos = v3(pos.x, o.y + eps, pos.z); if vel.y < 0.0 { vel = v3(vel.x, 0.0, vel.z) } }
+    if walls.pos_y && pos.y > hi.y - eps { pos = v3(pos.x, hi.y - eps, pos.z); if vel.y > 0.0 { vel = v3(vel.x, 0.0, vel.z) } }
+    if walls.neg_z && pos.z < o.z + eps { pos = v3(pos.x, pos.y, o.z + eps); if vel.z < 0.0 { vel = v3(vel.x, vel.y, 0.0) } }
+    if walls.pos_z && pos.z > hi.z - eps { pos = v3(pos.x, pos.y, hi.z - eps); if vel.z > 0.0 { vel = v3(vel.x, vel.y, 0.0) } }
+    (pos, vel)
+}

@@ -1,0 +1,399 @@
+/// Deterministic physics and regression tests for `src/sim/liquid/`:
+/// hydrostatic equilibrium & volume drift, APIC vs. PIC angular-momentum
+/// conservation, zero leak through a sub-grid 2 mm curved glass, moving-solid
+/// two-way impulse, GFM surface tension, Ando-Tsuruno thin-sheet preservation,
+/// Ferstl narrow-band particle reduction, emitters/export, and bit determinism.
+namespace bloodshot
+
+priv fn custom_sphere_sdf(p: V3) -> f32 {
+    p.length() - 0.02
+}
+
+priv fn total_angular_momentum_y(world: LiquidWorld, center: V3) -> f64 {
+    let ps = world.particles()
+    let ly: f64 = 0.0
+    for i in 0..ps.len() {
+        let p = ps[i]
+        let rx = (p.pos.x - center.x).to_f64()
+        let rz = (p.pos.z - center.z).to_f64()
+        let vx = p.vel.x.to_f64()
+        let vz = p.vel.z.to_f64()
+        ly += p.mass.to_f64() * (rx * vz - rz * vx)
+    }
+    ly
+}
+
+priv fn droplet_aspect_xz(world: LiquidWorld) -> f32 {
+    let ps = world.particles()
+    if ps.is_empty() { return 1.0 }
+    let mx: f64 = 0.0; let my: f64 = 0.0; let mz: f64 = 0.0
+    let n = ps.len().to_f64()
+    for i in 0..ps.len() {
+        mx += ps[i].pos.x.to_f64()
+        my += ps[i].pos.y.to_f64()
+        mz += ps[i].pos.z.to_f64()
+    }
+    mx /= n; my /= n; mz /= n
+    let vx: f64 = 0.0; let vy: f64 = 0.0; let vz: f64 = 0.0
+    for i in 0..ps.len() {
+        let dx = ps[i].pos.x.to_f64() - mx
+        let dy = ps[i].pos.y.to_f64() - my
+        let dz = ps[i].pos.z.to_f64() - mz
+        vx += dx * dx; vy += dy * dy; vz += dz * dz
+    }
+    let rx = std.f64.sqrt(vx / n)
+    let ryz = std.f64.sqrt(0.5 * (vy + vz) / n)
+    if ryz > 1.0e-12 { (rx / ryz).to_f32() } else { 1.0 }
+}
+
+priv fn stats_bit_equal(a: LiquidStats, b: LiquidStats) -> bool {
+    a.particle_count == b.particle_count &&
+        a.liquid_cells == b.liquid_cells &&
+        a.substeps == b.substeps &&
+        a.pressure_iters == b.pressure_iters &&
+        a.sheet_splits == b.sheet_splits &&
+        a.sheet_merges == b.sheet_merges &&
+        a.band_seeded == b.band_seeded &&
+        a.band_pruned == b.band_pruned &&
+        a.used_jacobi_fallback == b.used_jacobi_fallback &&
+        std.f32.to_bits(a.liquid_volume) == std.f32.to_bits(b.liquid_volume) &&
+        std.f32.to_bits(a.max_div) == std.f32.to_bits(b.max_div) &&
+        std.f32.to_bits(a.max_speed) == std.f32.to_bits(b.max_speed) &&
+        std.f32.to_bits(a.time) == std.f32.to_bits(b.time)
+}
+
+test "bloodshot.liquid: hydrostatic box pressure, divergence, and volume drift" {
+    let dx: f32 = 0.01
+    let h_water: f32 = 0.10 // 10 cells deep in a 12x16x12 tank
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 12, ny: 16, nz: 12, dx,
+        gravity: v3(0.0, -9.81, 0.0),
+        density: 1000.0,
+        surface_tension: 0.0,
+        narrow_band_cells: 0.0,
+        pressure_tol: 1.0e-5,
+        max_pressure_iters: 200,
+        preserve_sheets: false,
+    })
+    w.push_box(v3(0.0, 0.0, 0.0), v3(0.12, h_water, 0.12), v3(0.0, 0.0, 0.0))
+
+    let first = w.step(0.005)
+    let v0 = first.liquid_volume
+    let worst_div = first.max_div
+    let peak_iters = first.pressure_iters
+    assert first.max_div < 1.0e-4
+    assert !first.used_jacobi_fallback
+
+    // Check hydrostatic pressure p = rho * g * h at bottom cell center (y = 0.5 * dx).
+    let y_probe = 0.5 * dx
+    let p_meas = w.pressure_at(v3(0.06, y_probe, 0.06))
+    let p_exact = 1000.0 * 9.81 * (h_water - y_probe)
+    let p_err = std.f32.abs(p_meas - p_exact) / p_exact
+    assert p_err < 0.03
+
+    let last = first
+    for _s in 1..120 {
+        last = w.step(0.005)
+        if last.max_div > worst_div { worst_div = last.max_div }
+        if last.pressure_iters > peak_iters { peak_iters = last.pressure_iters }
+    }
+    let drift = std.f32.abs(last.liquid_volume - v0) / v0
+    assert worst_div < 1.0e-4
+    assert drift < 0.01
+}
+
+priv fn run_rotating_vortex(use_apic: bool) -> (f64, f64) {
+    let dx: f32 = 0.05
+    let center = v3(0.40, 0.30, 0.40)
+    let omega: f32 = 2.0
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 16, ny: 12, nz: 16, dx,
+        gravity: v3(0.0, 0.0, 0.0),
+        surface_tension: 0.0,
+        use_apic,
+        flip_blend: 0.0,
+        narrow_band_cells: 0.0,
+        preserve_sheets: false,
+        reseed_density: false,
+        walls: LiquidWalls { neg_x: true, pos_x: true, neg_y: true, pos_y: true, neg_z: true, pos_z: true },
+    })
+    let step = 0.5 * dx
+    let radius: f32 = 0.16
+    let half_h: f32 = 0.12
+    for k in 0..32 {
+        let pz = (k.to_f32() + 0.5) * step
+        let rz = pz - center.z
+        for j in 0..24 {
+            let py = (j.to_f32() + 0.5) * step
+            if std.f32.abs(py - center.y) > half_h { continue }
+            for i in 0..32 {
+                let px = (i.to_f32() + 0.5) * step
+                let rx = px - center.x
+                if rx * rx + rz * rz > radius * radius { continue }
+                let vel = v3(-omega * rz, 0.0, omega * rx)
+                let cx = if use_apic { v3(0.0, 0.0, -omega) } else { v3(0.0, 0.0, 0.0) }
+                let cz = if use_apic { v3(omega, 0.0, 0.0) } else { v3(0.0, 0.0, 0.0) }
+                w.push_particle(ApicParticle { pos: v3(px, py, pz), vel, c_x: cx, c_z: cz })
+            }
+        }
+    }
+    let l0 = total_angular_momentum_y(w, center)
+    for _s in 0..25 {
+        let _st = w.step(0.01)
+    }
+    let l1 = total_angular_momentum_y(w, center)
+    (l0, l1)
+}
+
+test "bloodshot.liquid: APIC preserves > 90% angular momentum vs. PIC" {
+    let (l0_a, l1_a) = run_rotating_vortex(true)
+    let (l0_p, l1_p) = run_rotating_vortex(false)
+    let ratio_apic = l1_a / l0_a
+    let ratio_pic = l1_p / l0_p
+    assert ratio_apic > 0.90 && ratio_apic < 1.05
+    assert ratio_apic > ratio_pic + 0.10
+}
+
+test "bloodshot.liquid: zero leak through 2 mm curved HollowCylinder (dx = 5 mm)" {
+    let dx: f32 = 0.005
+    let cup_pos = v3(0.04, 0.005, 0.04)
+    let r_in: f32 = 0.022
+    let wall: f32 = 0.002 // strictly thinner than dx = 0.005 m!
+    let cup_h: f32 = 0.065
+    let floor_t: f32 = 0.003
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 16, ny: 18, nz: 16, dx,
+        gravity: v3(0.0, -9.81, 0.0),
+        surface_tension: 0.0728,
+        narrow_band_cells: 0.0,
+        preserve_sheets: true,
+        reseed_density: false,
+        max_substeps: 16,
+    })
+    let _slot = w.push_collider(LiquidCollider {
+        id: 7,
+        shape: .HollowCylinder { inner_radius: r_in, wall, height: cup_h, floor_thickness: floor_t },
+        pos: cup_pos,
+    })
+    // Drop a cylinder of water inside the glass (well below the rim).
+    w.push_cylinder(v3(cup_pos.x, cup_pos.y + floor_t + 0.015, cup_pos.z), 0.014, 0.020, v3(0.0, -0.4, 0.0))
+    let initial = w.particles().len()
+    assert initial > 100
+
+    for _s in 0..30 {
+        let _st = w.step(0.004)
+    }
+
+    let escaped: u64 = 0
+    let ps = w.particles()
+    for i in 0..ps.len() {
+        let p = ps[i].pos
+        assert vector_finite(p)
+        let rx = p.x - cup_pos.x
+        let rz = p.z - cup_pos.z
+        let r = std.f32.sqrt(rx * rx + rz * rz)
+        let ly = p.y - cup_pos.y
+        if ly <= cup_h && (r >= r_in || ly < floor_t) {
+            escaped += 1
+        }
+    }
+    assert escaped == 0
+    assert ps.len() > 0
+}
+
+test "bloodshot.liquid: plunging sphere pushes liquid and logs upward 2-way impulse" {
+    let dx: f32 = 0.01
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 14, ny: 14, nz: 14, dx,
+        gravity: v3(0.0, -9.81, 0.0),
+        surface_tension: 0.0,
+        narrow_band_cells: 0.0,
+        preserve_sheets: false,
+    })
+    let cx: f32 = 0.07
+    let cz: f32 = 0.07
+    let sy: f32 = 0.085
+    let vy: f32 = -1.0
+    let slot = w.push_collider(LiquidCollider {
+        id: 42,
+        shape: .Sphere { radius: 0.025 },
+        pos: v3(cx, sy, cz),
+        linear_vel: v3(0.0, vy, 0.0),
+    })
+    w.push_box(v3(0.0, 0.0, 0.0), v3(0.14, 0.08, 0.14), v3(0.0, 0.0, 0.0))
+
+    let total_iy: f32 = 0.0
+    let dt: f32 = 0.004
+    for _s in 0..6 {
+        let _st = w.step(dt)
+        let imps = w.impulses()
+        assert imps.len() == 1
+        assert imps[0].collider_id == 42
+        total_iy += imps[0].linear_impulse.y
+        sy += vy * dt
+        w.set_collider(slot, LiquidCollider {
+            id: 42,
+            shape: .Sphere { radius: 0.025 },
+            pos: v3(cx, sy, cz),
+            linear_vel: v3(0.0, vy, 0.0),
+        })
+    }
+    let outward_sum: f64 = 0.0
+    let ps = w.particles()
+    for i in 0..ps.len() {
+        let p = ps[i]
+        let rx = p.pos.x - cx
+        let rz = p.pos.z - cz
+        let r = std.f32.sqrt(rx * rx + rz * rz)
+        if r > 0.005 {
+            outward_sum += ((p.vel.x * rx + p.vel.z * rz) / r).to_f64()
+        }
+    }
+    assert total_iy > 0.0
+    assert outward_sum > 0.0
+}
+
+test "bloodshot.liquid: GFM surface tension rounds an elongated zero-g droplet" {
+    let dx: f32 = 0.01
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 18, ny: 14, nz: 14, dx,
+        gravity: v3(0.0, 0.0, 0.0),
+        density: 1000.0,
+        surface_tension: 1.0,
+        narrow_band_cells: 0.0,
+        preserve_sheets: false,
+        reseed_density: false,
+        walls: LiquidWalls { neg_x: true, pos_x: true, neg_y: true, pos_y: true, neg_z: true, pos_z: true },
+    })
+    // Elongated 10x4x4-cell droplet suspended in the center.
+    w.push_box(v3(0.04, 0.05, 0.05), v3(0.14, 0.09, 0.09), v3(0.0, 0.0, 0.0))
+    let a0 = droplet_aspect_xz(w)
+    let peak_speed: f32 = 0.0
+    for _s in 0..30 {
+        let st = w.step(0.005)
+        if st.max_speed > peak_speed { peak_speed = st.max_speed }
+    }
+    let a1 = droplet_aspect_xz(w)
+    let ps = w.particles()
+    for i in 0..ps.len() {
+        assert vector_finite(ps[i].pos)
+        assert vector_finite(ps[i].vel)
+    }
+    assert a1 < a0 * 0.90
+    assert peak_speed < 5.0
+}
+
+priv fn run_expanding_sheet(preserve: bool, cap: u64) -> (u64, u64, u32) {
+    let dx: f32 = 0.02
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 16, ny: 8, nz: 16, dx,
+        gravity: v3(0.0, 0.0, 0.0),
+        surface_tension: 0.0,
+        narrow_band_cells: 0.0,
+        preserve_sheets: preserve,
+        sheet_split_dist: 0.70,
+        sheet_merge_dist: 0.15,
+        reseed_density: false,
+        max_particles: cap,
+    })
+    let center = v3(0.16, 0.08, 0.16)
+    let spacing = 0.85 * dx
+    for iz in 0..7 {
+        for ix in 0..7 {
+            let rx = (ix.to_f32() - 3.0) * spacing
+            let rz = (iz.to_f32() - 3.0) * spacing
+            let pos = v3(center.x + rx, center.y, center.z + rz)
+            let vel = v3(rx * 3.0, 0.0, rz * 3.0)
+            w.push_particle(ApicParticle { pos, vel })
+        }
+    }
+    let n0 = w.particles().len()
+    let splits: u32 = 0
+    for _s in 0..5 {
+        let st = w.step(0.01)
+        splits += st.sheet_splits
+    }
+    (n0, w.particles().len(), splits)
+}
+
+test "bloodshot.liquid: Ando-Tsuruno thin-sheet preservation splits and respects cap" {
+    let (n0_off, n1_off, sp_off) = run_expanding_sheet(false, 500)
+    let (n0_on, n1_on, sp_on) = run_expanding_sheet(true, 120)
+    assert n0_off == 49 && n1_off == 49 && sp_off == 0
+    assert sp_on > 0
+    assert n1_on > n0_on
+    assert n1_on <= 120
+}
+
+test "bloodshot.liquid: narrow-band uses strictly fewer particles with accurate surface" {
+    let dx: f32 = 0.01
+    let h_water: f32 = 0.12
+    let full = LiquidWorld.new(LiquidConfig {
+        nx: 12, ny: 16, nz: 12, dx,
+        surface_tension: 0.0,
+        narrow_band_cells: 0.0,
+        preserve_sheets: false,
+    })
+    let nb = LiquidWorld.new(LiquidConfig {
+        nx: 12, ny: 16, nz: 12, dx,
+        surface_tension: 0.0,
+        narrow_band_cells: 2.5,
+        preserve_sheets: false,
+    })
+    full.push_box(v3(0.0, 0.0, 0.0), v3(0.12, h_water, 0.12), v3(0.0, 0.0, 0.0))
+    nb.push_box(v3(0.0, 0.0, 0.0), v3(0.12, h_water, 0.12), v3(0.0, 0.0, 0.0))
+
+    let sf = LiquidStats {}
+    let sn = LiquidStats {}
+    for _s in 0..15 {
+        sf = full.step(0.005)
+        sn = nb.step(0.005)
+    }
+    let phi_below = nb.phi_liquid_at(v3(0.06, h_water - 0.5 * dx, 0.06))
+    let phi_above = nb.phi_liquid_at(v3(0.06, h_water + 0.5 * dx, 0.06))
+    let phi_deep = nb.phi_liquid_at(v3(0.06, 0.02, 0.06))
+    let vol_diff = std.f32.abs(sn.liquid_volume - sf.liquid_volume) / sf.liquid_volume
+    assert sn.particle_count < sf.particle_count / 2
+    assert phi_below < 0.0 && phi_above > 0.0 && phi_deep < -2.0 * dx
+    assert vol_diff < 0.02
+}
+
+priv fn run_determinism_scene() -> (LiquidStats, Vec<V3>, Vec<V3>) {
+    let w = LiquidWorld.new(LiquidConfig {
+        nx: 10, ny: 12, nz: 10, dx: 0.01,
+        surface_tension: 0.0728,
+        flip_blend: 0.05,
+        narrow_band_cells: 2.5,
+        preserve_sheets: true,
+        seed: 12345,
+    })
+    let _c = w.push_collider(LiquidCollider {
+        id: 1,
+        shape: .Sdf { sample: { p => custom_sphere_sdf(p) } },
+        pos: v3(0.05, 0.03, 0.05),
+    })
+    w.push_sphere(v3(0.05, 0.08, 0.05), 0.02, v3(0.1, -0.5, 0.0))
+    let jet = LiquidJet { origin: v3(0.03, 0.10, 0.05), direction: v3(0.2, -1.0, 0.0), radius: 0.012, speed: 0.8 }
+    let st = LiquidStats {}
+    for _s in 0..8 {
+        w.emit_jet(jet, 0.005)
+        st = w.step(0.005)
+    }
+    let (pos, vel) = w.export_positions_velocities()
+    (st, pos, vel)
+}
+
+test "bloodshot.liquid: two identical runs are bit-identical" {
+    let (sa, pa, va) = run_determinism_scene()
+    let (sb, pb, vb) = run_determinism_scene()
+    assert stats_bit_equal(sa, sb)
+    assert pa.len() == pb.len() && va.len() == vb.len() && pa.len() > 0
+    for i in 0..pa.len() {
+        assert std.f32.to_bits(pa[i].x) == std.f32.to_bits(pb[i].x)
+        assert std.f32.to_bits(pa[i].y) == std.f32.to_bits(pb[i].y)
+        assert std.f32.to_bits(pa[i].z) == std.f32.to_bits(pb[i].z)
+        assert std.f32.to_bits(va[i].x) == std.f32.to_bits(vb[i].x)
+        assert std.f32.to_bits(va[i].y) == std.f32.to_bits(vb[i].y)
+        assert std.f32.to_bits(va[i].z) == std.f32.to_bits(vb[i].z)
+    }
+}
