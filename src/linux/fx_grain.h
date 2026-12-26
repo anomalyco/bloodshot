@@ -111,8 +111,10 @@ static void apply_grain(void *ctx, unsigned row) {
     Pixel c=out[i];
     if (c.a<=0) {out[i]=(Pixel){0}; continue;}
     RGB rgb=c.rgb/c.a;
-    float room=fminf(minimum(rgb),1-maximum(rgb));
-    if (room<=0) continue;
+    float lo=minimum(rgb), hi=maximum(rgb);
+    if (lo<0 || hi>1) continue;
+    RGB room={fminf(rgb.x,1-rgb.x),fminf(rgb.y,1-rgb.y),fminf(rgb.z,1-rgb.z)};
+    if (maximum(room)<=0) continue;
     float u=(i+.5f)*g->size,v=(row+.5f)*g->size;
     float x=.92387953f*u-.38268343f*v, z=.92387953f*v+.38268343f*u;
     RGB n=g->fine*emulsion(x,z,g->seed);
@@ -121,13 +123,15 @@ static void apply_grain(void *ctx, unsigned row) {
       z=(.79335334f*v-.60876143f*u)/2.4f;
       n+=g->coarse*emulsion(x,z,g->seed^0xb5297a4du);
     }
-    float y=dot(rgb,Y709), t=y/(y+.18f);
+    float y=hi, t=y/(y+.18f);
     float w=sqrtf(y/.18f)*(1-p[8]+p[8]*4*t*(1-t));
     w*=(1-p[6]*(1-smooth(y,.18f)))*(1-p[7]*smooth(y-.18f,.82f));
     RGB dye={n.y,-(.2126f*n.y+.0722f*n.z)/.7152f,n.z};
     RGB delta=(p[2]*n.x+p[3]*dye)*(p[1]*w);
-    float peak=maximum(__builtin_elementwise_abs(delta));
-    out[i].rgb+=delta*(c.a*fminf(1,room/fmaxf(peak,1e-20f)));
+    RGB lim={clamp_value(delta.x,-room.x,room.x),
+             clamp_value(delta.y,-room.y,room.y),
+             clamp_value(delta.z,-room.z,room.z)};
+    out[i].rgb+=lim*c.a;
   }
 }
 static bool film_grain(Plane a,const float *p) {

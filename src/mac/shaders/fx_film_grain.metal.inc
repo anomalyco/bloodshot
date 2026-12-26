@@ -27,10 +27,14 @@ kernel void fx_film_grain(texture2d<float, access::read> src [[texture(0)]],
     float4 p = src.read(q);
     if (p.a <= 0.0f) { dst.write(float4(0),q); return; }
     float3 rgb = p.rgb / p.a;
-    float room = min(min3(rgb.r,rgb.g,rgb.b), 1.0f-max3(rgb.r,rgb.g,rgb.b));
-    // Leave extended-range samples and exact gamut boundaries intact.
-    if (room <= 0.0f) { dst.write(p,q); return; }
-    float y = dot(rgb, float3(0.2126f,0.7152f,0.0722f));
+    float lo = min3(rgb.r,rgb.g,rgb.b), hi = max3(rgb.r,rgb.g,rgb.b);
+    // Leave extended-range samples and exact gamut corners intact.
+    if (lo < 0.0f || hi > 1.0f) { dst.write(p,q); return; }
+    float3 room = min(rgb, 1.0f - rgb);
+    if (max3(room.r,room.g,room.b) <= 0.0f) { dst.write(p,q); return; }
+    // Weight by the largest channel so dark saturated colours keep grain
+    // while neutral greys match Rec.709 luma identically.
+    float y = hi;
     float2 pos = (float2(q)+0.5f) * g.invSize;
     float2 f = pos * 0.92387953f + float2(-pos.y,pos.x) * 0.38268343f;
     float2 b = pos * 0.79335334f + float2(pos.y,-pos.x) * 0.60876143f;
@@ -40,11 +44,11 @@ kernel void fx_film_grain(texture2d<float, access::read> src [[texture(0)]],
     float w = sqrt(y / 0.18f) * mix(1.0f, 4.0f*t*(1.0f-t), g.response);
     w *= 1.0f - g.shadow * (1.0f - smoothstep(0.0f,0.18f,y));
     w *= 1.0f - g.highlight * smoothstep(0.18f,1.0f,y);
-    // Two opponent dyes with exactly zero Rec.709 luma. A shared symmetric
-    // gamut limiter preserves hue direction and cannot bias a patch brighter.
+    // Two opponent dyes with exactly zero Rec.709 luma. Per-channel symmetric
+    // limiting stays zero-mean without letting a near-zero channel choke grain
+    // on a saturated channel.
     float3 dye = float3(n.y, -dot(n.yz,float2(0.2126f,0.0722f))/0.7152f, n.z);
     float3 delta = (g.y*n.x + g.c*dye) * w;
-    float peak = max3(abs(delta.r),abs(delta.g),abs(delta.b));
-    p.rgb += delta * (p.a * min(1.0f,room/max(1e-20f,peak)));
+    p.rgb += clamp(delta, -room, room) * p.a;
     dst.write(p,q);
 }

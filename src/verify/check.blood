@@ -57,6 +57,11 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
     move tables: FaceTables,
 ) -> VerifyReport fails { Error } {
     let total = total_frames_for(scene.duration_ns, spec.fps)
+    let end_f = match cfg.to_frame {
+        .Some(e) => std.num.min<u64>(e, total)
+        .None => total
+    }
+    let start_f = std.num.min<u64>(cfg.from_frame, end_f)
     let vw = spec.logical_w()
     let vh = spec.logical_h()
     let page = ui.Rect.new(0.0, 0.0, vw, vh)
@@ -77,13 +82,13 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         audit_warns: []
         word_hits: []
         tally: VisualTally { gpu_peak: bloodshot.gpu.Budget.zero() }
-        first_defect: .None
+        defects: DefectLog { items: [], cap: std.num.max<u64>(cfg.max_defects, 1) }
         audit_cfg: ui.AuditConfig { viewport: page, check_all_text_runs: true }
         tables: move tables
     }
     let ring = FrameRing.new(VERIFY_NODE_CAP)
     let verdict = Verdict.blank()
-    verdict.frames = total
+    verdict.frames = end_f - start_f
 
     let frames_evaluated: u64 = 0
     let frames_checked: u64 = 0
@@ -93,21 +98,22 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
     let tj = TextJitterCounts {}
     let scale_f: f32 = spec.scale.factor().to_f32()
 
-    if total > 0 {
-        slot_cur.f = 0
-        slot_cur.t_ns = frame_to_ns(0, spec.fps)
+    if start_f < end_f {
+        slot_cur.f = start_f
+        slot_cur.t_ns = frame_to_ns(start_f, spec.fps)
         eval_into_slot(scene, text, mut slot_cur, mut st, mut ring)?
         frames_evaluated += 1
     }
 
-    for f in 0..total {
-        frames_checked = f + 1
+    for f in start_f..end_f {
+        let idx = f - start_f
+        frames_checked = idx + 1
         ring.shift_left()
 
-        if f % 2 == 0 {
+        if idx % 2 == 0 {
             audit_scene_frame(scene, text, cfg, mut slot_cur, mut st)
-            if cfg.fail_fast && st.first_defect is .Some(_) { break }
-            if f + 1 < total {
+            if cfg.fail_fast && !st.defects.items.is_empty() { break }
+            if f + 1 < end_f {
                 slot_next.f = f + 1
                 slot_next.t_ns = frame_to_ns(f + 1, spec.fps)
                 eval_into_slot(scene, text, mut slot_next, mut st, mut ring)?
@@ -119,8 +125,8 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
             }
         } else {
             audit_scene_frame(scene, text, cfg, mut slot_next, mut st)
-            if cfg.fail_fast && st.first_defect is .Some(_) { break }
-            if f + 1 < total {
+            if cfg.fail_fast && !st.defects.items.is_empty() { break }
+            if f + 1 < end_f {
                 slot_cur.f = f + 1
                 slot_cur.t_ns = frame_to_ns(f + 1, spec.fps)
                 eval_into_slot(scene, text, mut slot_cur, mut st, mut ring)?
@@ -132,57 +138,63 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
             }
         }
 
-        let cut = if cfg.honor_cuts { CutWindow.at(scene.cuts, f, spec.fps) } else { CutWindow {} }
-        lint_ring_frame(ring, f, total, page, cfg, cut, mut verdict)
+        let raw_cut = if cfg.honor_cuts { CutWindow.at(scene.cuts, f, spec.fps) } else { CutWindow {} }
+        // Treat the edges of a sub-range like cuts so unevaluated neighbours never trigger false pops.
+        let cut = CutWindow {
+            back: raw_cut.back || idx == 1,
+            here: raw_cut.here || idx == 0,
+            ahead: raw_cut.ahead || f + 1 >= end_f,
+        }
+        lint_ring_frame(ring, f, end_f, page, cfg, cut, mut verdict)
         if cfg.check_text_jitter {
-            lint_text_runs(ring, f, scale_f, cut, mut tj, mut st.first_defect)
+            lint_text_runs(ring, f, scale_f, cut, mut tj, mut st.defects)
         }
         if cfg.check_clip_close_race && !cut.here && !cut.back {
-            lint_clip_close_race(ring, f, mut clip_close_races, mut st.first_defect)
+            lint_clip_close_race(ring, f, mut clip_close_races, mut st.defects)
         }
-        lint_reversals_frame(ring, f, total, scale_f, cfg, cut, mut verdict, mut tj, mut oscillations, mut st.first_defect)
+        lint_reversals_frame(ring, f, end_f, scale_f, cfg, cut, mut verdict, mut tj, mut oscillations, mut st.defects)
         if cfg.check_shutter {
             let sf = ShutterFrame {
-                f, total_frames: total, scale: scale_f, samples: spec.shutter_samples, deg: spec.shutter_deg, cut,
+                f, total_frames: end_f, scale: scale_f, samples: spec.shutter_samples, deg: spec.shutter_deg, cut,
             }
-            lint_shutter_frame(ring, sf, cfg, mut shutter, mut st.first_defect)
+            lint_shutter_frame(ring, sf, cfg, mut shutter, mut st.defects)
         }
         let has_motion = Verdict.findings(verdict) > 0 || Verdict.pads_total(verdict) > 0
-        if cfg.fail_fast && (st.first_defect is .Some(_) || has_motion) {
+        if cfg.fail_fast && (!st.defects.items.is_empty() || has_motion) {
             break
         }
     }
     verdict.frames = frames_checked
-    let first_defect = move st.first_defect
+    let defects = move st.defects
     let tally = st.tally
     let word_hits = move st.word_hits
 
-    if first_defect is .None {
-        for r in 0..LINT_RULE_COUNT {
-            if verdict.counts[r] > 0 {
-                first_defect = .Some(DefectHit {
-                    frame: verdict.at[r]
-                    key: verdict.key[r]
-                    rule: lint_rule_name(r)
-                    detail: "motion rule broken (${verdict.counts[r]}x)"
-                })
-                break
-            }
+    for r in 0..LINT_RULE_COUNT {
+        if verdict.counts[r] > 0 && defects.has_room() {
+            defects.push(DefectHit {
+                frame: verdict.at[r]
+                key: verdict.key[r]
+                rule: lint_rule_name(r)
+                detail: "motion rule broken (${verdict.counts[r]}x)"
+            })
         }
     }
-    if first_defect is .None {
-        for p in 0..PAD_RULE_COUNT {
-            if verdict.pads[p] > 0 {
-                first_defect = .Some(DefectHit {
-                    frame: verdict.pad_at[p]
-                    key: verdict.pad_a[p]
-                    rule: pad_rule_name(p)
-                    detail: "pad rule broken (${verdict.pads[p]}x)"
-                })
-                break
-            }
+    for p in 0..PAD_RULE_COUNT {
+        if verdict.pads[p] > 0 && defects.has_room() {
+            defects.push(DefectHit {
+                frame: verdict.pad_at[p]
+                key: verdict.pad_a[p]
+                rule: pad_rule_name(p)
+                detail: "pad rule broken (${verdict.pads[p]}x)"
+            })
         }
     }
+    let first_defect: Option<DefectHit> = match defects.items.get_view(0) {
+        .Some(d0) => .Some(DefectHit { frame: d0.frame, key: d0.key, rule: d0.rule.clone(), detail: d0.detail.clone(), bbox: d0.bbox })
+        .None => .None
+    }
+    let defect_items = move defects.items
+    if cfg.max_defects == 0 { defect_items.clear() }
 
     let dlog = ""
     for r in 0..LINT_RULE_COUNT {
@@ -245,9 +257,21 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         audio_failures: 0
         audio_report: .None
         audio_qa: .None
+        max_defects: cfg.max_defects
         first_defect: move first_defect
+        defects: move defect_items
         detail_log: dlog
         elapsed_ms: 0
+    }
+}
+
+priv fn VerifyReport.push_audio_defect(mut r: VerifyReport, move detail: str) {
+    let rule = ExtraRule.AudioGate.slug()
+    if r.first_defect is .None {
+        r.first_defect = .Some(DefectHit { frame: 0, key: 0, rule: rule.clone(), detail: detail.clone() })
+    }
+    if r.defects.len() < r.max_defects {
+        r.defects.push(DefectHit { frame: 0, key: 0, rule, detail })
     }
 }
 
@@ -256,14 +280,7 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
 pub fn VerifyReport.include_audio(mut r: VerifyReport, report: Option<AudioReport>) {
     if report is .Some(rep) && !rep.passed {
         r.audio_failures = 1
-        if r.first_defect is .None {
-            r.first_defect = .Some(DefectHit {
-                frame: 0
-                key: 0
-                rule: ExtraRule.AudioGate.slug()
-                detail: "BS.1770-4 gate failed (LUFS=${rep.integrated_lufs}, dBTP=${rep.true_peak_dbtp}, clips=${rep.clipped_samples})"
-            })
-        }
+        r.push_audio_defect("BS.1770-4 gate failed (LUFS=${rep.integrated_lufs}, dBTP=${rep.true_peak_dbtp}, clips=${rep.clipped_samples})")
     }
     r.audio_report = report
 }
@@ -274,14 +291,7 @@ pub fn VerifyReport.include_audio_qa(mut r: VerifyReport, move qa: Option<AudioQ
     if strict {
         if qa is .Some(rep) && !rep.passed {
             r.audio_failures = 1
-            if r.first_defect is .None {
-                r.first_defect = .Some(DefectHit {
-                    frame: 0
-                    key: 0
-                    rule: ExtraRule.AudioGate.slug()
-                    detail: rep.summary()
-                })
-            }
+            r.push_audio_defect(rep.summary())
         }
     }
     r.audio_qa = move qa
