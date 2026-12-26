@@ -78,6 +78,7 @@ static void shoot(void *ptr,unsigned y) {
   const World *w=f->e->world;
   for (unsigned x=0;x<f->w;x++) {
     unsigned i=y*f->w+x;
+    if (w->alpha) pt_coverage_key(hash32(i+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
     Ray r={f->lens.eye,unit(axis_ray(f->lens,x*2+.5f,y*2+.5f,f->e->width,f->e->height))};
     Hit h=pt_hit(w,r,.5f,Primary,0,w->c[BS_CAM_AIR_DISTANCE]);
     Chord chord=pt_chord(w->c,r,h.t);
@@ -96,6 +97,7 @@ static void composite(void *ptr,unsigned y) {
     float mass=0;
     if (!c[BS_CAM_AIR_BILATERAL]) sum=f->fog[f->w*(y/2)+x/2].xyz;
     else {
+      if (e->world->alpha) pt_coverage_key(hash32(y*e->width+x+(uint32_t)c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
       Ray ray={f->lens.eye,unit(axis_ray(f->lens,x+.5f,y+.5f,e->width,e->height))};
       Hit h=pt_hit(e->world,ray,.5f,Primary,0,c[BS_CAM_AIR_DISTANCE]);
       for (int j=-2;j<=2;j++)

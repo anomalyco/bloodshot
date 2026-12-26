@@ -128,7 +128,7 @@ static const char *check_label(FT_Face face,const uint8_t *text,int len,float wi
         else if (width>0) {
           if (FT_Load_Glyph(face,g[k].codepoint,FT_LOAD_DEFAULT|FT_LOAD_TARGET_LIGHT) ||
               FT_Render_Glyph(face->glyph,FT_RENDER_MODE_NORMAL)) err="cannot rasterize glyph";
-          else if (face->glyph->bitmap.width>255 || face->glyph->bitmap.rows>256)
+          else if (face->glyph->bitmap.width>1023 || face->glyph->bitmap.rows>1024)
             err="glyph exceeds the Linux text atlas cell; use a vector text animator";
         }
         advance+=pos[k].x_advance/64.;

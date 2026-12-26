@@ -38,11 +38,12 @@ static void seed_row(void *ptr,unsigned y) {
   unsigned count=w->c[BS_CAM_DI_CANDIDATES];
   Lens lens=ctx->lens;
   for (unsigned x=0;x<e->width;x++) {
+    if (w->alpha) pt_coverage_key(hash32(y*e->width+x+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
     Ray r={lens.eye,unit(axis_ray(lens,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);
     if (!found(h)) continue;
     const Material *m=&w->objects[h.id].m;
-    if (m->medium.w>1 || m->finish.w>0 || (!m->pbr.y && peak(m->emit.xyz)>0)) continue;
+    if (m->medium.w>1 || m->finish.w>0 || (w->holdout && is_holdout(m)) || (!m->pbr.y && peak(m->emit.xyz)>0)) continue;
     Surface s=pt_surface(w,h,r,.5f,2*h.t*lens.slope/e->height,(Axes){lens.right,lens.up,lens.fwd},false,true);
     Lobes l=pt_finish(m,&s,-r.d);
     if (w->c[BS_CAM_PROBE_ITERS] && l.ps>0) l.ps=1-l.pc;

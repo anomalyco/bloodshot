@@ -19,13 +19,14 @@ fn seed(@builtin(global_invocation_id) id:vec3u) {
     let p=vec2u(id.x,id.y+cam.diOrigin);
     let pixel=p.y*cam.size.x+p.x;
     let l=lens(.5);
+    if(hasAlpha) {covKey=hash32(pixel+u32(cam.history.x)*0x9e3779b9u);}
     let r=pinhole(l,p);
     let hit=intersect(r,.5,1u,far);
     // Empty slots must not retain a previous frame's candidate.
     for(var i=0u;i<cam.diFields;i++) {aux[fieldIndex(p,i)]=vec4f(0);}
     if(hit.id==none) {return;}
     let m=objects[hit.id];
-    if(m.medium.w>1. || m.finish.w>0. || (m.pbr.y==0. && peak(m.emit.xyz)>0.)) {return;}
+    if(m.medium.w>1. || m.finish.w>0. || (hasHoldout && isHoldout(m)) || (m.pbr.y==0. && peak(m.emit.xyz)>0.)) {return;}
     let s=surface(hit,r,.5,2.*hit.t*l.slope/f32(cam.size.y),l.axes,false,true);
     var bx=finish(hit.id,s,-r.d);
     if(cam.cells>0u && bx.ps>0.) {bx.ps=1.-bx.pc;}

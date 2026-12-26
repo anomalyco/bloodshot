@@ -1,6 +1,36 @@
 // Binned SAH with adjacent siblings. Nodes are storage-buffer ready (two
 // vec3/u32 pairs); both implementations use the same bounds and tie order.
 #include "packet4.h"
+#include "sampling.h"
+#include <string.h>
+
+// Per-sample deterministic key for stochastic alpha_map coverage (mirrors
+// MetalRT's Coverage.key in pathtrace_ser.metal.inc). One worker owns a sample.
+static _Thread_local uint32_t pt_cov_key;
+void pt_coverage_key(uint32_t key) { pt_cov_key=key; }
+static inline uint32_t f32_bits(float x) {
+  uint32_t u;
+  memcpy(&u,&x,sizeof u);
+  return u;
+}
+static inline uint32_t ray_coverage_key(uint32_t key,Ray r) {
+  uint32_t vx=(f32_bits(r.o.x)*0x9e3779b9u)^(f32_bits(r.d.x)*0x27d4eb2du);
+  uint32_t vy=(f32_bits(r.o.y)*0x85ebca6bu)^(f32_bits(r.d.y)*0x94d049bbu);
+  uint32_t vz=(f32_bits(r.o.z)*0xc2b2ae35u)^(f32_bits(r.d.z)*0x369dea0fu);
+  return key^hash32(vx^vy^vz);
+}
+static inline bool alpha_covered(const World *w,const Object *o,const float *v,
+                                 const uint32_t *ix,uint32_t id,uint32_t tri,
+                                 float u,float b,float binding,uint32_t rkey) {
+  const float *va=v+8*ix[0],*vb=v+8*ix[1],*vc=v+8*ix[2];
+  V2 a={va[6],va[7]};
+  V2 uv=a+((V2){vb[6],vb[7]}-a)*u+((V2){vc[6],vc[7]}-a)*b;
+  float scale=o->m.maps.w;
+  V2 st={bound(uv.x*scale,-1.e30f,1.e30f),bound(1.f-uv.y*scale,-1.e30f,1.e30f)};
+  float alpha=sat(pt_tex_level(w->maps,binding,st,0.f));
+  if (o->m.optic.w>0.f) return alpha>=o->m.optic.w;
+  return alpha>uniform(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u));
+}
 
 enum { Bins=12 };
 typedef struct {
@@ -142,8 +172,10 @@ static inline void descend(const Tree *tree,Slabs r,unsigned i,float t,Visit *st
   if (a<=t) stack[(*top)++]=(Visit){i,a};
   if (b<=t) stack[(*top)++]=(Visit){i+(i&1 ? 1 : -1),b};
 }
-static inline void triangles(const Bank *bank,const Mesh *m,uint32_t id,const Packed *packed,Ray r,float time,
+static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32_t id,
+                             const Packed *packed,float binding,uint32_t rkey,Ray r,float time,
                              float start,Hit *h,bool any) {
+  const Bank *bank=w->bank;
   const Span span=m->span;
   const Tree *tree=&m->tree;
   Slabs s=slabs(r,start);
@@ -176,6 +208,7 @@ static inline void triangles(const Bank *bank,const Mesh *m,uint32_t id,const Pa
       float t=dot(ac,k)*inv;
       if (!(t>start && t<=h->t)) continue;
       if (t==h->t && (id>h->id || (id==h->id && tri>=h->tri))) continue;
+      if (binding!=0.f && !alpha_covered(w,o,v,ix,id,tri,u,b,binding,rkey)) continue;
       *h=(Hit){t,u,b,id,tri};
       if (any) return;
     }
@@ -183,7 +216,7 @@ static inline void triangles(const Bank *bank,const Mesh *m,uint32_t id,const Pa
 }
 
 static inline bool instances(const World *w,Ray r,float time,float start,uint32_t mask,
-                             Hit *h,bool any,unsigned first,unsigned count) {
+                             uint32_t rkey,Hit *h,bool any,unsigned first,unsigned count) {
   for (unsigned j=0;j<count;j++) {
     unsigned id=w->tree.order[first+j];
     const Object *o=w->objects+id;
@@ -191,7 +224,9 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
     Pose pose=at_time(o,time);
     Axes inv=o->moves ? dual(pose.b) : o->dual;
     Ray local={project(inv,r.o-pose.o),project(inv,r.d)};
-    triangles(w->bank,o->canopy ? o->canopy : w->bank->meshes+o->mesh,id,o->packed,local,time,start,h,any);
+    float binding=w->alpha ? alpha_binding(&o->m) : 0.f;
+    const Packed *packed=binding!=0.f ? NULL : o->packed;
+    triangles(w,o,o->canopy ? o->canopy : w->bank->meshes+o->mesh,id,packed,binding,rkey,local,time,start,h,any);
     if (any && found(*h)) return true;
   }
   return false;
@@ -204,6 +239,7 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
   float root=entry(s,tree->nodes,end);
   if (!(root<=end)) return h;
   bool any=mask==Shadow && !w->panes;
+  uint32_t rkey=w->alpha ? ray_coverage_key(pt_cov_key,r) : 0u;
   const Packed *p=tree->packed;
   if (p) {
     Job jobs[QuadDepth];
@@ -214,7 +250,7 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
       if (job.entry>h.t) continue;
       Child l=job.link;
       if (!l.count) n=push4(tree,p->nodes+l.first,jobs,n,s,h.t);
-      else if (instances(w,r,time,start,mask,&h,any,l.first,l.count)) break;
+      else if (instances(w,r,time,start,mask,rkey,&h,any,l.first,l.count)) break;
     }
     return h;
   }
@@ -226,7 +262,7 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
     if (job.t>h.t) continue;
     const Node *n=tree->nodes+job.node;
     if (!n->count) { descend(tree,s,n->start,h.t,stack,&top); continue; }
-    if (instances(w,r,time,start,mask,&h,any,n->start,n->count)) return h;
+    if (instances(w,r,time,start,mask,rkey,&h,any,n->start,n->count)) return h;
   }
   return h;
 }

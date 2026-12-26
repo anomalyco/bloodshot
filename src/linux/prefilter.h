@@ -4,6 +4,49 @@
 #include "filter_upload.h"
 extern uint64_t bloodshot_shader_last_error(uint8_t *, uint64_t);
 
+static atomic_flag fx_stats_once = ATOMIC_FLAG_INIT;
+static void fx_stat_add(_Atomic uint64_t *counter, uint64_t amount) {
+  atomic_fetch_add_explicit(counter, amount, memory_order_relaxed);
+}
+static uint64_t fx_stat_get(const _Atomic uint64_t *counter) {
+  return atomic_load_explicit(counter, memory_order_relaxed);
+}
+static void fx_stats_print(void) {
+  fprintf(stderr,
+          "fx_stats: gpu_layers=%llu cpu_layers=%llu read_ink=%llu read_backdrop=%llu dispatches=%llu aov_uploads=%llu\n",
+          (unsigned long long)fx_stat_get(&fx_gpu_layers),
+          (unsigned long long)fx_stat_get(&fx_cpu_layers),
+          (unsigned long long)fx_stat_get(&fx_read_ink_calls),
+          (unsigned long long)fx_stat_get(&fx_read_backdrop_calls),
+          (unsigned long long)fx_stat_get(&fx_gpu_dispatches),
+          (unsigned long long)fx_stat_get(&fx_aov_uploads));
+}
+static void fx_stats_arm(void) {
+  const char *enabled = getenv("BLOODSHOT_FX_STATS");
+  if (!enabled || !strcmp(enabled, "0") ||
+      atomic_flag_test_and_set_explicit(&fx_stats_once, memory_order_relaxed)) return;
+  (void)atexit(fx_stats_print);
+}
+uint64_t bloodshot_canvas_aov_map(uint32_t slot, uint32_t width, uint32_t height,
+                                  uint32_t channels, const uint8_t *pixels, uint64_t len) {
+  if (frame.armed || frame.pending) return fail("cannot rebind AOV maps during a draw");
+  const char *error = bs_set_aov_map(&frame.aov, slot, width, height, channels, pixels, len);
+  return error ? fail(error) : 1;
+}
+uint64_t bloodshot_canvas_fx_stats(uint32_t reset, uint64_t *out, uint64_t cap) {
+  fx_stats_arm();
+  if ((cap && !out) || (cap && cap < 6)) return 0;
+  _Atomic uint64_t *counters[] = {
+      &fx_gpu_layers, &fx_cpu_layers, &fx_read_ink_calls,
+      &fx_read_backdrop_calls, &fx_gpu_dispatches, &fx_aov_uploads};
+  if (cap >= 6)
+    for (unsigned i = 0; i < 6; ++i) out[i] = fx_stat_get(counters[i]);
+  if (reset)
+    for (unsigned i = 0; i < 6; ++i)
+      atomic_store_explicit(counters[i], 0, memory_order_relaxed);
+  return 1;
+}
+
 uint64_t bloodshot_canvas_luts(const float *words, uint64_t n) {
   if (frame.armed || frame.pending) return fail("cannot rebind LUTs during a draw");
   const char *error = bs_install_luts(&frame.cubes, words, n);
@@ -19,8 +62,11 @@ static bool set_effects(const float *words, uint64_t n, const float *pose) {
   if (e) return fail(e);
   if (frame.plan.backdrop && !pose) return fail("light_wrap requires a painter layer");
   for (unsigned i=0;i<frame.plan.count;++i) {
-    if (words[16*i]!=18) continue;
-    e=bs_bind_patch(&frame.grids,words+16*i,NULL);
+    float tag = words[16*i];
+    if (tag == 18) e = bs_bind_patch(&frame.grids, words + 16*i, NULL);
+    else if (tag >= 20 && tag <= 23)
+      e = bs_validate_aov_effect(&frame.aov, words + 16*i);
+    else continue;
     if (e) return fail(e);
   }
   if (pose) memcpy(frame.inputs.forward, pose, sizeof frame.inputs.forward);
@@ -60,11 +106,13 @@ static bool read_backdrop(WGPUQueue q, void *result, size_t n) {
   Compute loan = {.device=gpu.device, .queue=q};
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu.device, NULL);
   if (!enc) return fail("cannot submit adjustment readback");
+  fx_stat_add(&fx_read_backdrop_calls, 1);
   bool ok = bs_read(&loan, enc, (Storage){from,n}, (Storage){gpu.staging,n}, result, n);
   wgpuCommandEncoderRelease(enc);
   return ok || fail(loan.error[0] ? loan.error : "adjustment readback failed");
 }
 static bool read_ink(uint8_t *data, size_t size) {
+  fx_stat_add(&fx_read_ink_calls, 1);
   size_t got = frame.high ? ui_gpu_read_pixels(high, data, size)
                           : blood_linux_read_pixels(frame.host, data, size);
   if (got != size) return fail("cannot read back layer for Linux prefilter");
@@ -107,6 +155,7 @@ static bool prefilter(WGPUTexture texture, WGPUQueue q) {
   // to a separate defocus pass. Otherwise fold the blur into this stack.
   float sigma = geometry.indices ? 0 : frame.params.layer[8];
   bool filter = frame.count || sigma;
+  if (filter) fx_stat_add(&fx_cpu_layers, 1);
   if (adjust && !filter) return fail("adjustment layer requires an effect");
   bool need_back = frame.plan.backdrop && frame.count;
   uint8_t *ink = adjust ? NULL : prefilter_buf(&prefilter_scratch.ink, &prefilter_scratch.ink_cap, size);
@@ -121,6 +170,7 @@ static bool prefilter(WGPUTexture texture, WGPUQueue q) {
     inputs.backdrop = back;
     inputs.cubes = &frame.cubes;
     inputs.grids = &frame.grids;
+    inputs.aov = &frame.aov;
     if (!upload_filtered(q, linear, ink, sigma, &inputs)) return false;
   } else {
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;

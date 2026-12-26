@@ -70,19 +70,20 @@ static void photon(Focus *f,unsigned id) {
   bool through=false,spectral=false;
   float u=uniform(key+19);
   float lambda=band==0 ? .600f+.070f*u : band==1 ? .510f+.090f*u : .425f+.085f*u;
+  if (w->alpha) pt_coverage_key(key);
   for (unsigned depth=0;depth<12 && peak(flux)>0;depth++) {
     Hit h=pt_hit(w,ray,time,Indirect,0,FLT_MAX);
     if (!found(h)) return;
     const Material *m=&w->objects[h.id].m;
     if (m->finish.w>0) return;
     if (inside) {
-      V ss=(inside->scatter.x==inside->scatter.y && inside->scatter.y==inside->scatter.z) ? rgb(inside->optic.w) : inside->scatter.xyz;
+      V ss=(inside->scatter.x==inside->scatter.y && inside->scatter.y==inside->scatter.z) ? rgb(scatter_rate(inside)) : inside->scatter.xyz;
       flux*=exp3(-(inside->medium.xyz+ss)*h.t);
     }
     else if (haze(w->c)) flux*=pt_air(w->c,ray.o,ray.d,h.t,key+541*depth);
     Surface s=pt_surface(w,h,ray,time,h.t*sqrtf(solid/count),basis(ray.d),false,false);
     if (m->medium.w<=1 || m->lamp.w<=0) {
-      if (through && !inside) connect(f,h,&s,-ray.d,time,key,flux);
+      if (through && !inside && !(w->holdout && is_holdout(m))) connect(f,h,&s,-ray.d,time,key,flux);
       return;
     }
     if (!spectral && m->optic.z>0) {
@@ -113,6 +114,7 @@ static void guide(void *ptr,unsigned y) {
   Focus *f=ptr;
   Exposure *e=f->e;
   Lens l=pt_lens(e->world->c,.5f);
+  if (e->world->alpha) pt_coverage_key(0u);
   for (unsigned x=0;x<e->width;x++) {
     Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(e->world,r,.5f,Primary,0,FLT_MAX);

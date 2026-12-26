@@ -32,6 +32,7 @@ static inline __attribute__((always_inline)) V path(
     Net n,const float *bg,Guide *g,unsigned count,float *meter) {
   const World *w=e->world;
   const float *c=w->c;
+  if (w->alpha) pt_coverage_key(hash32(n.seed+n.sample*0x85ebca6bu));
   V sum=rgb(0),weight=rgb(1);
   V fire_share=rgb(1);
   unsigned mask=Primary;
@@ -95,7 +96,8 @@ static inline __attribute__((always_inline)) V path(
           }
         }
       } else {
-        if (inside->optic.w>0) flight=lo(flight,-logf(draw(n,key+4))/inside->optic.w);
+        float srate=scatter_rate(inside);
+        if (srate>0) flight=lo(flight,-logf(draw(n,key+4))/srate);
         V beer=exp3(-sigma_a*flight);
         if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
           V integral=(sigma_a>1.e-6f) ? (1-beer)/vmax(sigma_a,rgb(1.e-6f)) : rgb(flight);
@@ -113,6 +115,22 @@ static inline __attribute__((always_inline)) V path(
         pdf=0; mask=Indirect;
         continue;
       }
+    }
+    if (w->holdout && !depth && mask==Primary && is_holdout(m)) {
+      // Retain depth, identity and foreground media; only the supplied linear
+      // backdrop (black if absent) and optional straight print plate show.
+      float pmix=m->finish.w==BS_DRAW_INSTANCE ? m->lamp.x : 0.f;
+      V backing=(bg ? load3(bg) : rgb(0))*(1.f-pmix);
+      if (pmix>0.f) {
+        V ink=m->cone.xyz;
+        if (m->maps.x) {
+          Axes frame={lens.right,lens.up,lens.fwd};
+          ink*=pt_albedo_map(w,h,r,time,width+spread*h.t,frame);
+        }
+        backing+=negative(ink)*(pmix/hi(1.e-5f,c[BS_CAM_EXPOSURE]));
+      }
+      sum+=weight*backing;
+      break;
     }
     if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
@@ -335,6 +353,7 @@ static unsigned budget(const Exposure *e,unsigned x,unsigned y) {
   const World *w=e->world;
   unsigned full=w->c[BS_CAM_SPP],cap=w->c[BS_CAM_OPAQUE_SPP];
   if (!cap || cap>=full) return full;
+  if (w->alpha) pt_coverage_key(0u);
   for (unsigned i=0;i<w->pilots;i++) {
     float t=w->pilots==1 ? .5f : .125f+i*.75f;
     Lens l=w->c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(w->c,t) : e->lens;
