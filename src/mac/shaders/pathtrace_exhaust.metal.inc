@@ -73,7 +73,7 @@ inline float4 ae_incident(constant FireBox &s,constant AetherUni &au,device cons
             ae_add_beam(sky*(tr*4*pi/float(count)),d,E,M);
         }
     }
-    for (uint i=0;i<(column ? uint(au.micro.x) : 0u);++i) {
+    for (uint i=0;i<(column ? min(uint(au.micro.x),4u) : 0u);++i) {
         AeExhaust e=ae_pose(obj[uint(au.pt0Pos[i])],s.solver.z);
         constexpr uint count=64;
         for (uint k=0;k<count;++k) {
@@ -130,7 +130,7 @@ kernel void ae_coupled_init(constant FireBox &s [[buffer(0)]],constant AetherUni
     float3 pitch=ae_density_unit(au)*s.span.xyz/float3(n);
     solid=solid || (rho.x-rho.y)*min(pitch.x,min(pitch.y,pitch.z))>=log(1024.f);
     float absorber=0;
-    for (uint k=0;k<uint(au.micro.x);++k)
+    for (uint k=0;k<min(uint(au.micro.x),4u);++k)
         absorber+=ae_ex_at(ae_pose(obj[uint(au.pt0Pos[k])],s.solver.z),p).a;
     medium.write(half4(rho.x,rho.y,solid ? 1.f : 0.f,absorber/ae_density_unit(au)),i);
     uint3 offset=uint3(0,0,n.z*uint(au.pt1Flux.y));
@@ -148,7 +148,7 @@ kernel void ae_coupled_init(constant FireBox &s [[buffer(0)]],constant AetherUni
 // source. Smooth collision *counts* and optical mass together. Dividing
 // by a nearly dry cell before interpolation creates a halo around spray.
 inline void ae_packet_moments(constant FireBox &s,constant AetherUni &au,Grid medium,
-                              device const float *packets,uint3 i,uint3 n,bool eye,
+                              device const uint *packets,uint3 i,uint3 n,bool eye,
                               thread float3 &E,thread float3 &M) {
     float sigma=0;
     // Reconstruct the diffuse incident field one cell farther out in
@@ -169,10 +169,10 @@ inline void ae_packet_moments(constant FireBox &s,constant AetherUni &au,Grid me
         if (m.z>0) continue;
         float3 weight=select(select(float3(edge),float3(side),abs(int3(x,y,z))==1),float3(1),int3(x,y,z)==0);
         float w=weight.x*weight.y*weight.z;
-        uint base=9*(k.x+n.x*(k.y+n.y*k.z));
+        uint base=12*(k.x+n.x*(k.y+n.y*k.z));
         for (uint j=0;j<3;j++) {
-            E[j]+=w*packets[base+(eye ? 6 : 0)+j];
-            if (!eye) M[j]+=w*packets[base+3+j];
+            E[j]+=w*(float(packets[base+(eye ? 9 : 0)+j])*0x1p-16f);
+            if (!eye) M[j]+=w*((float(packets[base+3+j])-float(packets[base+6+j]))*0x1p-16f);
         }
         sigma+=w*m.y;
     }
@@ -184,7 +184,7 @@ inline void ae_packet_moments(constant FireBox &s,constant AetherUni &au,Grid me
 // cone and a uniform tail, divide by the actual proposal, then use the
 // incoming *voxel's* normalized phase, not the receiver's visibility.
 kernel void ae_coupled_gather(constant FireBox &s [[buffer(0)]],constant AetherUni &au [[buffer(1)]],
-                              device const float *packets [[buffer(2)]],
+                              device const uint *packets [[buffer(2)]],
                               Grid medium [[texture(0)]],Grid prev [[texture(1)]],
                               Output dst [[texture(2)]],uint3 i [[thread_position_in_grid]]) {
     uint3 n=uint3(medium.get_width(),medium.get_height(),medium.get_depth());

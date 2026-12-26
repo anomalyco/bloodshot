@@ -1,4 +1,4 @@
-// A closed fluid box, clocked by the authored event rather than the
+// Closed fluid boxes, clocked by each authored event rather than the
 // playback rate. All state is under the canvas lock. Checkpoints accelerate
 // random access; the canonical input is still geometry + recipe + time.
 #import "plume_internal.h"
@@ -10,23 +10,57 @@
 enum { Clear, Predict, React, Diverge, Poisson, Project, Refine, Cluster, Prefix, Gather, Illuminate, Pipelines };
 enum { TickHz=60, Sweeps=12, Anchors=8, Period=48 };
 static id<MTLComputePipelineState> kernel[Pipelines];
-static id<MTLTexture> shape, advection, movingGas, spin, provisional, pressure[2], rhs;
-static id<MTLTexture> volume, scatter;
-static id<MTLBuffer> lights;
-static NSData *identity;
 static id<MTLLibrary> g_fireLib;
-static int solved=-1;
-static unsigned g_solverFlags=0, g_renderMode=0;
-static BsAetherUni g_aetherUni;
+// Shared single-solve scratch textures (plumes integrate sequentially and finish
+// before the next slot begins; only single-plume ae36 retains spin..movingGas).
+static id<MTLTexture> g_advection, g_movingGas, g_spin, g_provisional, g_pressure[2], g_rhs;
+static id<MTLBuffer> g_plumeTableBuf, g_plumeEmbersBuf;
+
 typedef struct { id<MTLTexture> flow, gas, skin, restA, restB, ash; } State;
-static State state[2], anchor[Anchors];
-static int keyTick[Anchors];
+typedef struct {
+    id<MTLTexture> shape, volume, scatter;
+    id<MTLBuffer> lights;
+    NSData *identity;
+    int solved;
+    unsigned solverFlags, renderMode;
+    BsAetherUni aetherUni;
+    State state[2], anchor[Anchors];
+    int keyTick[Anchors];
+    uint64_t lastUsed;
+    bool usedThisFrame;
+} BsPlumeSlot;
+
+static BsPlumeSlot g_slots[BS_PLUME_MAX];
+static uint64_t g_slotClock = 0;
+static bool g_slotsInit = false;
+
+static void init_slots_once(void) {
+    if (g_slotsInit) return;
+    for (unsigned s=0;s<BS_PLUME_MAX;++s) {
+        g_slots[s].solved=-1;
+        for (int i=0;i<Anchors;++i) g_slots[s].keyTick[i]=-1;
+    }
+    g_slotsInit=true;
+}
+
+static void slot_forget(unsigned idx) {
+    if (idx>=BS_PLUME_MAX) return;
+    BsPlumeSlot *sl=&g_slots[idx];
+    sl->identity=nil;
+    sl->solved=-1;
+    for (int i=0;i<Anchors;++i) sl->keyTick[i]=-1;
+    bs_aether_forget_slot(idx);
+}
 
 void bs_fire_forget(void) {
-    identity=nil;
-    solved=-1;
-    for (int i=0;i<Anchors;++i)
-        keyTick[i]=-1;
+    bs_maps_clear_plumes();
+    for (unsigned s=0;s<BS_PLUME_MAX;++s) {
+        g_slots[s].identity=nil;
+        g_slots[s].solved=-1;
+        g_slots[s].usedThisFrame=false;
+        for (int i=0;i<Anchors;++i) g_slots[s].keyTick[i]=-1;
+    }
+    g_slotsInit=true;
     bs_aether_forget();
 }
 
@@ -78,7 +112,20 @@ static MTLSize cell_count(const BsFireBox *s) {
     return MTLSizeMake(s->grid.x,s->grid.y,s->grid.z);
 }
 
-static bool storage(const BsFireBox *s,char *err,size_t cap) {
+static bool ensure_scratch(MTLSize n,char *err,size_t cap) {
+    if (image(&g_advection,n,MTLPixelFormatRGBA16Float) &&
+        image(&g_movingGas,n,MTLPixelFormatRGBA16Float) &&
+        image(&g_spin,n,MTLPixelFormatRGBA16Float) &&
+        image(&g_provisional,n,MTLPixelFormatRGBA16Float) &&
+        image(&g_rhs,n,MTLPixelFormatR16Float) &&
+        image(&g_pressure[0],n,MTLPixelFormatR16Float) &&
+        image(&g_pressure[1],n,MTLPixelFormatR16Float))
+        return true;
+    bs_err_set(err,cap,"Scene3D fluid scratch allocation failed");
+    return false;
+}
+
+static bool storage(BsPlumeSlot *sl,const BsFireBox *s,char *err,size_t cap) {
     MTLSize n=cell_count(s);
     MTLSize both=MTLSizeMake(2*n.width,2*n.height,4*n.depth);
     // Surface shadows sample the fine table. The second table holds
@@ -86,36 +133,33 @@ static bool storage(const BsFireBox *s,char *err,size_t cap) {
     NSUInteger fine=(n.width/4)*(n.height/4)*(n.depth/4);
     NSUInteger coarse=((n.width+23)/24)*((n.height+23)/24)*((n.depth+23)/24);
     NSUInteger bytes=2*sizeof(simd_float4)*(fine+coarse);
-    if (!lights || lights.length<bytes)
-        lights=[bs_metal_device() newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!sl->lights || sl->lights.length<bytes)
+        sl->lights=[bs_metal_device() newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
     // A D3 replay already contains both optical endpoints. The combustion
     // step, velocity buffers, pressure sweeps and rest maps never run.
     // Keep one cleared, inert fuel/ash field for the shared receiver pass.
-    if ((g_solverFlags & BsPlumeImpact) && lights) {
-        if (image(&shape,n,MTLPixelFormatRGBA32Float) && image(&scatter,n,MTLPixelFormatRGBA16Float) &&
-            image(&volume,both,MTLPixelFormatRGBA16Float) && image(&state[0].skin,n,MTLPixelFormatRGBA16Float))
+    if ((sl->solverFlags & BsPlumeImpact) && sl->lights) {
+        if (image(&sl->shape,n,MTLPixelFormatRGBA32Float) && image(&sl->scatter,n,MTLPixelFormatRGBA16Float) &&
+            image(&sl->volume,both,MTLPixelFormatRGBA16Float) && image(&sl->state[0].skin,n,MTLPixelFormatRGBA16Float))
             return true;
         bs_err_set(err,cap,"Scene3D D3 optical allocation failed");
         return false;
     }
-    if (lights && allocate_state(&state[0],n) && allocate_state(&state[1],n) &&
-        image(&shape,n,MTLPixelFormatRGBA32Float) && image(&scatter,n,MTLPixelFormatRGBA16Float) &&
-        image(&volume,both,MTLPixelFormatRGBA16Float) && image(&advection,n,MTLPixelFormatRGBA16Float) &&
-        image(&movingGas,n,MTLPixelFormatRGBA16Float) && image(&spin,n,MTLPixelFormatRGBA16Float) &&
-        image(&provisional,n,MTLPixelFormatRGBA16Float) && image(&rhs,n,MTLPixelFormatR16Float) &&
-        image(&pressure[0],n,MTLPixelFormatR16Float) && image(&pressure[1],n,MTLPixelFormatR16Float))
+    if (sl->lights && allocate_state(&sl->state[0],n) && allocate_state(&sl->state[1],n) &&
+        image(&sl->shape,n,MTLPixelFormatRGBA32Float) && image(&sl->scatter,n,MTLPixelFormatRGBA16Float) &&
+        image(&sl->volume,both,MTLPixelFormatRGBA16Float) && ensure_scratch(n,err,cap))
         return true;
     bs_err_set(err,cap,"Scene3D fluid field allocation failed");
     return false;
 }
 
-static bool run(id<MTLCommandBuffer> cb,int pass,const BsFireBox *s,NSArray<id<MTLTexture>> *args,
-                char *err,size_t cap) {
+static bool run(id<MTLCommandBuffer> cb,BsPlumeSlot *sl,int pass,const BsFireBox *s,
+                NSArray<id<MTLTexture>> *args,char *err,size_t cap) {
     id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D fluid step",err,cap);
     if (!ce) return false;
     [ce setComputePipelineState:kernel[pass]];
     if (pass!=Clear) [ce setBytes:s length:sizeof(*s) atIndex:0];
-    if (pass>=Cluster) [ce setBuffer:lights offset:0 atIndex:1];
+    if (pass>=Cluster) [ce setBuffer:sl->lights offset:0 atIndex:1];
     for (NSUInteger j=0;j<args.count;++j)
         [ce setTexture:args[j] atIndex:j];
     MTLSize n=cell_count(s), group=MTLSizeMake(4,4,4);
@@ -142,29 +186,29 @@ static bool snapshot(id<MTLCommandBuffer> cb,const BsFireBox *s,State *a,State *
     return true;
 }
 
-static bool advance(BsFireBox box,int target,char *err,size_t cap) {
-    if (solved==target) return true;
+static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,char *err,size_t cap) {
+    if (sl->solved==target) return true;
     // Reconstruct both endpoints of the containing interval. A snapshot
     // of the upper endpoint alone is insufficient for fractional times.
-    int from=solved<target ? solved : -1;
+    int from=sl->solved<target ? sl->solved : -1;
     int best=-1;
-    if (!(g_solverFlags & BsPlumeFlowMap)) {
+    if (!(sl->solverFlags & BsPlumeFlowMap)) {
         for (int j=0;j<Anchors;++j) {
-            if (keyTick[j]>from && keyTick[j]<target) { from=keyTick[j]; best=j; }
+            if (sl->keyTick[j]>from && sl->keyTick[j]<target) { from=sl->keyTick[j]; best=j; }
         }
     }
     if (best>=0 || from<0) {
         id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
         if (best>=0) {
-            if (!snapshot(cb,&box,&anchor[best],&state[from&1],err,cap)) return false;
+            if (!snapshot(cb,&box,&sl->anchor[best],&sl->state[from&1],err,cap)) return false;
         } else {
             from=0;
             for (int j=0;j<2;++j) {
-                State *a=state+j;
-                if (!run(cb,Clear,&box,@[a->flow,a->gas,a->skin,a->restA,a->restB,a->ash],err,cap)) return false;
+                State *a=sl->state+j;
+                if (!run(cb,sl,Clear,&box,@[a->flow,a->gas,a->skin,a->restA,a->restB,a->ash],err,cap)) return false;
             }
         }
-        solved=-1;
+        sl->solved=-1;
         if (!bs_metal_finish(cb,"Scene3D fluid restore",err,cap)) return false;
     }
     // Bound submissions on a long cold seek. History is published only
@@ -173,142 +217,370 @@ static bool advance(BsFireBox box,int target,char *err,size_t cap) {
     while (from<target) @autoreleasepool {
         int stop=MIN(from+8,target);
         int pending[Anchors];
-        for (int j=0;j<Anchors;++j)
-            pending[j]=-1;
+        for (int j=0;j<Anchors;++j) pending[j]=-1;
         id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
         for (int step=from+1;step<=stop;++step) {
-            State *a=state+((step-1)&1), *b=state+(step&1);
+            State *a=sl->state+((step-1)&1), *b=sl->state+(step&1);
             box.clock.x=step*box.grid.w;
             if (box.streams.x>0) sweep_streams(&box,recipe.jets);
-            if (g_solverFlags & (BsPlumeOpenBounds | BsPlumeMultigrid | BsPlumeFlowMap | BsPlumeScaleInvariant | BsPlumeSteamOnly)) {
+            if (sl->solverFlags & (BsPlumeOpenBounds | BsPlumeMultigrid | BsPlumeFlowMap | BsPlumeScaleInvariant | BsPlumeSteamOnly)) {
                 BsFireBox simBox = box;
-                if ((g_solverFlags & BsPlumeSteamOnly) && simd_reduce_max(simBox.power.xyz) <= 0.f) {
+                if ((sl->solverFlags & BsPlumeSteamOnly) && simd_reduce_max(simBox.power.xyz) <= 0.f) {
                     simBox.power.xyz = simd_make_float3(1.f, 1.f, 1.f);
                 }
-                if (!(g_solverFlags & BsPlumeFlowMap)) {
-                    if (!run(cb,Predict,&simBox,@[a->flow,a->gas,advection,movingGas,spin,
-                                                  a->restA,a->restB,b->restA,b->restB],err,cap)) return false;
+                if (!(sl->solverFlags & BsPlumeFlowMap)) {
+                    if (!run(cb,sl,Predict,&simBox,@[a->flow,a->gas,g_advection,g_movingGas,g_spin,
+                                                     a->restA,a->restB,b->restA,b->restB],err,cap)) return false;
                 }
                 if (!bs_aether_step(cb, &(BsAetherStepSpec){
-                        .box = &simBox, .step = step, .flags = g_solverFlags,
+                        .box = &simBox, .step = step, .flags = sl->solverFlags,
                         .flowA = a->flow, .gasA = a->gas, .restA0 = a->restA, .restB0 = a->restB,
                         .flowB = b->flow, .gasB = b->gas, .restA1 = b->restA, .restB1 = b->restB,
-                        .shape = shape, .adv = advection, .movGas = movingGas, .spin = spin,
-                        .prov = provisional, .p1 = pressure[1], .reactPipe = kernel[React],
+                        .shape = sl->shape, .adv = g_advection, .movGas = g_movingGas, .spin = g_spin,
+                        .prov = g_provisional, .p1 = g_pressure[1], .reactPipe = kernel[React],
                         .skinA = a->skin, .skinB = b->skin, .ashA = a->ash, .ashB = b->ash,
                     }, err, cap)) return false;
             } else {
-                if (!run(cb,Predict,&box,@[a->flow,a->gas,advection,movingGas,spin,
-                                            a->restA,a->restB,b->restA,b->restB],err,cap) ||
-                    !run(cb,React,&box,@[a->flow,a->gas,a->skin,advection,movingGas,spin,shape,
-                                          provisional,b->gas,b->skin,a->ash,b->ash,pressure[1]],err,cap) ||
-                    !run(cb,Diverge,&box,@[provisional,b->gas,shape,rhs,pressure[0],pressure[1]],err,cap)) return false;
+                if (!run(cb,sl,Predict,&box,@[a->flow,a->gas,g_advection,g_movingGas,g_spin,
+                                              a->restA,a->restB,b->restA,b->restB],err,cap) ||
+                    !run(cb,sl,React,&box,@[a->flow,a->gas,a->skin,g_advection,g_movingGas,g_spin,sl->shape,
+                                            g_provisional,b->gas,b->skin,a->ash,b->ash,g_pressure[1]],err,cap) ||
+                    !run(cb,sl,Diverge,&box,@[g_provisional,b->gas,sl->shape,g_rhs,g_pressure[0],g_pressure[1]],err,cap)) return false;
                 for (int p=0;p<Sweeps;++p)
-                    if (!run(cb,Poisson,&box,@[pressure[p&1],rhs,shape,pressure[1-(p&1)]],err,cap)) return false;
-                if (!run(cb,Project,&box,@[provisional,pressure[Sweeps&1],shape,b->flow],err,cap)) return false;
+                    if (!run(cb,sl,Poisson,&box,@[g_pressure[p&1],g_rhs,sl->shape,g_pressure[1-(p&1)]],err,cap)) return false;
+                if (!run(cb,sl,Project,&box,@[g_provisional,g_pressure[Sweeps&1],sl->shape,b->flow],err,cap)) return false;
             }
-            if (!(step%Period) && !(g_solverFlags & BsPlumeFlowMap) &&
-                (!(g_solverFlags & BsPlumeCoupled) || simd_reduce_max(box.grid.xyz)<=176.f)) {
+            if (!(step%Period) && !(sl->solverFlags & BsPlumeFlowMap) &&
+                (!(sl->solverFlags & BsPlumeCoupled) || simd_reduce_max(box.grid.xyz)<=176.f)) {
                 int j=(step/Period)%Anchors;
-                if (!snapshot(cb,&box,b,anchor+j,err,cap)) return false;
+                if (!snapshot(cb,&box,b,sl->anchor+j,err,cap)) return false;
                 pending[j]=step;
             }
         }
         // Invalidate destinations before committing so a mid-buffer GPU error
         // cannot leave stale state or anchor ticks pointing at partial writes.
-        solved=-1;
+        sl->solved=-1;
         for (int j=0;j<Anchors;++j)
-            if (pending[j]>=0) keyTick[j]=-1;
+            if (pending[j]>=0) sl->keyTick[j]=-1;
         if (!bs_metal_finish(cb,"Scene3D fluid integration",err,cap)) return false;
         for (int j=0;j<Anchors;++j)
-            if (pending[j]>=0) keyTick[j]=pending[j];
+            if (pending[j]>=0) sl->keyTick[j]=pending[j];
         from=stop;
-        solved=stop;
+        sl->solved=stop;
     }
-    solved=target;
+    sl->solved=target;
     return true;
 }
 
-static bool expose(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indices,BsFireBox box,float age,float shutter,char *err,size_t cap) {
-    bool impact=(g_solverFlags & BsPlumeImpact)!=0;
+static bool expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuffer> vertices,id<MTLBuffer> indices,
+                   BsFireBox box,float age,float shutter,char *err,size_t cap) {
+    bool impact=(sl->solverFlags & BsPlumeImpact)!=0;
     for (int t=impact ? 1 : 0;t<2;++t) {
         float when=fmaxf(0.f,age+t*shutter);
         // A cold optical-only vent samples an analytic field. Keep a
         // clear state for refinement without advancing a dummy fire.
-        bool ventOnly=box.streams.w>0 && !box.chemistry.y && !simd_reduce_max(box.power) && !(g_solverFlags & BsPlumeSteamOnly);
-        float tick=(impact || ventOnly || (g_aetherUni.micro.y>0 && (g_solverFlags & BsPlumeCoupled))) ? 0.f
+        bool ventOnly=box.streams.w>0 && !box.chemistry.y && !simd_reduce_max(box.power) && !(sl->solverFlags & BsPlumeSteamOnly);
+        float tick=(impact || ventOnly || (sl->aetherUni.micro.y>0 && (sl->solverFlags & BsPlumeCoupled))) ? 0.f
             : when*(box.streams.x>0 ? 2*TickHz : TickHz);
         int end=(int)ceilf(tick);
-        if (!impact && !advance(box,end,err,cap)) return false;
+        if (!impact && !advance(sl,box,end,err,cap)) return false;
         box.clock=simd_make_float4(when,1.f+tick-end,t,box.streams.w>0 ? ventDrag : 0);
-        State *b=state+(end&1), *a=state+(1-(end&1));
+        State *b=sl->state+(end&1), *a=sl->state+(1-(end&1));
         id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
         if (impact) {
             a=b;
             if (!bs_aether_clear_fuel(cb,b->skin,err,cap)) return false;
-            if (g_aetherUni.micro.x>0 && g_renderMode!=2) {
+            if (sl->aetherUni.micro.x>0 && sl->renderMode!=2) {
                 frame->plumeWalls=bs_plume_walls(cb,frame,&box,vertices.contents,indices.contents);
                 if (!frame->plumeWalls) { bs_err_set(err,cap,"D3 optical geometry allocation failed"); return false; }
             }
-            if (!bs_impact_light_field(cb,&box,age,g_aetherUni.optics.x,volume,err,cap)) return false;
-        } else if (g_renderMode > 0) {
+            if (!bs_impact_light_field(cb,&box,age,sl->aetherUni.optics.x,sl->volume,err,cap)) return false;
+        } else if (sl->renderMode > 0) {
             if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
-                    .frame = frame, .box = &box, .au = &g_aetherUni, .shape = shape,
+                    .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
                     .flowA = a->flow, .flowB = b->flow, .gasA = a->gas, .gasB = b->gas,
                     .restA0 = a->restA, .restB0 = a->restB, .restA1 = b->restA, .restB1 = b->restB,
-                    .bodyA = a->skin, .bodyB = b->skin, .volume = volume, .scatter = scatter,
-                    .lights = lights, .halfIdx = t, .doLight = false,
+                    .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
+                    .lights = sl->lights, .halfIdx = t, .doLight = false,
                 }, err, cap)) return false;
         } else {
-            if (!run(cb,Refine,&box,@[a->flow,b->flow,a->gas,b->gas,volume,
-                                      a->restA,a->restB,b->restA,b->restB],err,cap)) return false;
+            if (!run(cb,sl,Refine,&box,@[a->flow,b->flow,a->gas,b->gas,sl->volume,
+                                         a->restA,a->restB,b->restA,b->restB],err,cap)) return false;
         }
-        if (!bs_fire_leaves(cb,frame,vertices,&box,a->skin,b->skin,impact?a->skin:a->ash,impact?b->skin:b->ash,err,cap)) return false;
+        if (updateLeaves && !bs_fire_leaves(cb,frame,vertices,&box,a->skin,b->skin,
+                                            impact?a->skin:a->ash,impact?b->skin:b->ash,err,cap)) return false;
         if (t) {
-            bool steamOnly = (g_renderMode > 0) && ((g_solverFlags & BsPlumeSteamOnly) != 0);
+            bool steamOnly = (sl->renderMode > 0) && ((sl->solverFlags & BsPlumeSteamOnly) != 0);
             if (!steamOnly) {
-                if (!run(cb,Cluster,&box,@[volume],err,cap) ||
-                    !run(cb,Prefix,&box,@[],err,cap) ||
-                    !run(cb,Gather,&box,@[],err,cap)) return false;
+                if (!run(cb,sl,Cluster,&box,@[sl->volume],err,cap) ||
+                    !run(cb,sl,Prefix,&box,@[],err,cap) ||
+                    !run(cb,sl,Gather,&box,@[],err,cap)) return false;
             }
-            if (g_renderMode > 0) {
+            if (sl->renderMode > 0) {
                 if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
-                        .frame = frame, .box = &box, .au = &g_aetherUni, .shape = shape,
-                        .bodyA = a->skin, .bodyB = b->skin, .volume = volume, .scatter = scatter,
-                        .lights = lights, .halfIdx = t, .doLight = true,
+                        .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
+                        .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
+                        .lights = sl->lights, .halfIdx = t, .doLight = true,
                     }, err, cap)) return false;
-                if (steamOnly && (g_renderMode == 2 || g_renderMode == BS_PLUME_RENDER_NEUMANN_P1 ||
-                                  (g_solverFlags & BsPlumeCoupled))) {
-                    if (!run(cb,Prefix,&box,@[],err,cap) || !run(cb,Gather,&box,@[],err,cap)) return false;
+                if (steamOnly && (sl->renderMode == 2 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1 ||
+                                  (sl->solverFlags & BsPlumeCoupled))) {
+                    if (!run(cb,sl,Prefix,&box,@[],err,cap) || !run(cb,sl,Gather,&box,@[],err,cap)) return false;
                 }
             } else {
-                if (!run(cb,Illuminate,&box,@[a->gas,b->gas,a->skin,b->skin,scatter,volume],err,cap)) return false;
+                if (!run(cb,sl,Illuminate,&box,@[a->gas,b->gas,a->skin,b->skin,sl->scatter,sl->volume],err,cap)) return false;
             }
         }
         if (!bs_metal_finish(cb,"Scene3D fire radiance",err,cap)) return false;
-        if (getenv("BLOODSHOT_GPU_INFO") && (impact || g_renderMode==BS_PLUME_RENDER_NEUMANN_P1))
+        if (getenv("BLOODSHOT_GPU_INFO") && (impact || sl->renderMode==BS_PLUME_RENDER_NEUMANN_P1))
             fprintf(stderr,"Aether endpoint %d GPU %.3f ms, Metal %llu bytes\n",t,
                     1000.*(cb.GPUEndTime-cb.GPUStartTime),(unsigned long long)bs_metal_device().currentAllocatedSize);
     }
     return true;
 }
 
+static unsigned acquire_slot(NSData *key,unsigned sflags,bool *hit) {
+    for (unsigned s=0;s<BS_PLUME_MAX;++s) {
+        if (!g_slots[s].usedThisFrame && g_slots[s].identity &&
+            g_slots[s].solverFlags==sflags && [g_slots[s].identity isEqualToData:key]) {
+            g_slots[s].usedThisFrame=true;
+            g_slots[s].lastUsed=++g_slotClock;
+            *hit=true;
+            return s;
+        }
+    }
+    unsigned pick=0;
+    uint64_t oldest=UINT64_MAX;
+    for (unsigned s=0;s<BS_PLUME_MAX;++s) {
+        if (g_slots[s].usedThisFrame) continue;
+        if (!g_slots[s].identity) { pick=s; break; }
+        if (g_slots[s].lastUsed<oldest) { oldest=g_slots[s].lastUsed; pick=s; }
+    }
+    slot_forget(pick);
+    g_slots[pick].usedThisFrame=true;
+    g_slots[pick].lastUsed=++g_slotClock;
+    *hit=false;
+    return pick;
+}
+
+typedef struct {
+    id<MTLTexture> hot, soot, sootDir, maj, r5Ord, r5Lut;
+    id<MTLBuffer> embers;
+    simd_float3 center, extent;
+    BsAetherUni uni;
+    uint32_t emberCount;
+    bool hasEmbers;
+} BsPlumeResult;
+
+static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,NSUInteger nextSrcIdx,
+                        uint32_t sourceCount,uint32_t pi,bool hasAirBox,const BsAetherUni *fields,
+                        unsigned sflags,unsigned rmode,bool coupled,
+                        id<MTLBuffer> vertices,id<MTLBuffer> indices,BsPlumeResult *out,char *err,size_t cap) {
+    float *c=frame->camera;
+    const BsObject *objects=frame->objects.contents;
+    float age=source->cone.y, shutter=source->optic.y, resolution=source->detail.x;
+    float pitch=source->finish.y, curlDetail=source->scatter.z;
+    bool impact=(sflags & BsPlumeImpact)!=0;
+    simd_float3 center, half;
+    if (hasAirBox) {
+        center=simd_make_float3(c[BS_CAM_AIR_BOX_X],c[BS_CAM_AIR_BOX_Y],c[BS_CAM_AIR_BOX_Z]);
+        half=simd_make_float3(c[BS_CAM_AIR_BOX_HX],c[BS_CAM_AIR_BOX_HY],c[BS_CAM_AIR_BOX_HZ]);
+    } else {
+        vent_domain_box(source,&center,&half);
+        if (sourceCount==1u || pi==0u) vent_domain(c,source);
+    }
+    BsFireBox box={0};
+    box.span=simd_make_float4(2*half.x,2*half.y,2*half.z,source->detail.y);
+    box.lo=simd_make_float4(center.x-half.x,center.y-half.y,center.z-half.z,0);
+    float scale=resolution/simd_reduce_max(box.span.xyz);
+    box.grid=simd_make_float4(cells(box.span.x,scale),cells(box.span.y,scale),cells(box.span.z,scale),1.f/TickHz);
+    if ((resolution>320.f || coupled) && !dense_safe(&box,sflags,Anchors,err,cap)) return false;
+    box.tip=simd_make_float4(source->origin.xyz,source->x.x*.5f);
+    box.jet=source->base;
+    box.chemistry=simd_make_float4(source->cone.x,source->cone.z,source->lamp.x,source->cone.w);
+    box.power=simd_make_float4(source->emit.xyz,source->optic.w);
+    box.solver=simd_make_float4((float)sflags,(float)rmode,0.f,0.f);
+    // In single-plume scenes attach all burst jets as before; in multi-plume scenes
+    // attach burst jets emitted between this plume and the next (matching Scene3D.burst).
+    NSUInteger j0=(sourceCount==1u) ? 0 : srcIdx+1;
+    NSUInteger j1=(sourceCount==1u) ? frame->count : nextSrcIdx;
+    for (NSUInteger i=j0;i<j1;++i) {
+        const BsObject *o=objects+i;
+        if (o->finish.w!=BS_DRAW_BURST_JET) continue;
+        if (box.streams.x>=BS_BURST_STREAMS || source->optic.w<=0 || o->cone.x<=0 || o->cone.y<0 ||
+            o->cone.z<=o->cone.y || o->cone.w<=0 || o->cone.w>8 ||
+            o->base.w<0 || o->base.w>1 || simd_length_squared(o->base.xyz)<1e-8f) {
+            bs_err_set(err,cap,"Scene3D burst needs 1-32 nonempty streams, positive width and gain, taper 0-1 and ordered times");
+            return false;
+        }
+        int slot=(int)box.streams.x;
+        box.jets[slot]=(BsFireJet){o->base,o->origin,o->cone};
+        box.streams.x+=1;
+    }
+    if (box.streams.x>0) box.grid.w=1.f/(TickHz*2);
+    // Camera, shutter, extrinsic lighting and soot tint do not change the velocity solve.
+    BsFireBox dynamics=box;
+    dynamics.chemistry.y=0;
+    NSMutableData *key=[NSMutableData dataWithBytes:&dynamics length:sizeof(dynamics)];
+    collect_plume_key_and_lights(frame,objects,&box,key);
+    bool hit=false;
+    unsigned slotIdx=acquire_slot(key,sflags,&hit);
+    BsPlumeSlot *sl=&g_slots[slotIdx];
+    sl->solverFlags=sflags;
+    sl->renderMode=rmode;
+    bs_aether_select_slot(slotIdx);
+    if (!hit) {
+        if (!storage(sl,&box,err,cap) ||
+            !bs_fire_surface(sl->shape,&box,objects,frame->count,vertices.contents,indices.contents,err,cap)) {
+            slot_forget(slotIdx);
+            return false;
+        }
+        sl->identity=[key copy];
+    } else if (!impact && !ensure_scratch(cell_count(&box),err,cap)) {
+        return false;
+    }
+    // The optical trail does not push the gas; keep it outside the checkpoint key.
+    box.streams.w=pitch;
+    box.trail=simd_make_float4(source->medium.xyz,source->detail.w);
+    if (box.trail.w<0 || (box.trail.w>0 && (box.trail.y<=0 || box.trail.z<=0))) {
+        bs_err_set(err,cap,"Scene3D smoke trail needs positive duration and radius, nonnegative extinction");
+        return false;
+    }
+    box.sky=simd_make_float4(c[BS_CAM_SKY_R],c[BS_CAM_SKY_G],c[BS_CAM_SKY_B],0);
+    fill_aether_uni(&sl->aetherUni,frame,source,&box,fields,sflags,rmode,coupled);
+    if ((sflags || rmode) && !bs_aether_init(g_fireLib,&box,sflags,rmode,err,cap)) {
+        slot_forget(slotIdx);
+        return false;
+    }
+    // Coupled/D3 plumes store exhaust, steam-box and light counts in `micro` and
+    // skip allocating fluid scratch grids, so never enable ae36 micro-rest capture
+    // on coupled/impact plumes (or when multiple plumes share scratch).
+    const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli |
+                            BsPlumeScaleInvariant | BsPlumeSteamOnly;
+    if (sourceCount==1u && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
+        frame->steam[0]=g_spin; frame->steam[1]=g_provisional;
+        frame->steam[2]=g_advection; frame->steam[3]=g_movingGas;
+        sl->aetherUni.micro=simd_make_float4(fmaxf(0.f,age)/box.grid.w,
+            fmaxf(0.f,age+shutter)/box.grid.w, fmaxf(box.tip.w,4.f*box.span.y/box.grid.y),
+            (float)((unsigned)box.chemistry.w % 257u)*.137f);
+    }
+    if (!expose(frame,sl,pi==0u,vertices,indices,box,age,shutter,err,cap)) {
+        slot_forget(slotIdx);
+        return false;
+    }
+    *out=(BsPlumeResult){
+        .hot=sl->volume, .soot=(sourceCount==1u && frame->soot) ? frame->soot : sl->scatter,
+        .embers=sl->lights, .center=center, .extent=half,
+    };
+    if (rmode>0) {
+        id<MTLTexture> sDir=nil, maj=nil; float mm=1.0f;
+        bs_aether_get_textures(&sDir,&maj,&mm);
+        out->sootDir=(sourceCount==1u && frame->sootDir) ? frame->sootDir : sDir;
+        out->maj=maj;
+        if (rmode==BS_PLUME_RENDER_NEUMANN_P1 && !coupled) {
+            id<MTLTexture> rOrd=nil, rLut=nil;
+            bs_aether_r5_get_textures(&rOrd,&rLut);
+            out->r5Ord=rOrd; out->r5Lut=rLut;
+        }
+        sl->aetherUni.mode.w=mm;
+        out->uni=sl->aetherUni;
+        if (coupled) out->uni.mode.y=(float)(sflags & ~BsPlumeSteamOnly);
+    } else {
+        out->uni=sl->aetherUni;
+        out->uni.mode=simd_make_float4(0.f,(float)sflags,0.f,1.f);
+    }
+    bool steamOnly=(sflags & BsPlumeSteamOnly)!=0;
+    out->hasEmbers=!(steamOnly && rmode>0 && rmode!=2 && rmode!=BS_PLUME_RENDER_NEUMANN_P1 && !coupled);
+    MTLSize n=cell_count(&box);
+    out->emberCount=(uint32_t)((n.width/4)*(n.height/4)*(n.depth/4));
+    return true;
+}
+
+static bool publish_multi_plumes(const BsPlumeResult *res,uint32_t count,char *err,size_t cap) {
+    if (!bs_shared_buf_ensure(&g_plumeTableBuf,sizeof(BsPlumeTable))) {
+        bs_err_set(err,cap,"Scene3D multi-plume table allocation failed");
+        return false;
+    }
+    uint32_t totalEmbers=0, emitCount=0;
+    for (uint32_t i=0;i<count;++i) {
+        if (res[i].hasEmbers && res[i].embers && res[i].emberCount>0) {
+            totalEmbers+=res[i].emberCount;
+            emitCount++;
+        }
+    }
+    const NSUInteger coalBytes=2*sizeof(simd_float4);
+    id<MTLBuffer> packedEmbers=nil;
+    if (totalEmbers>0) {
+        NSUInteger need=(NSUInteger)totalEmbers*coalBytes;
+        if (!g_plumeEmbersBuf || g_plumeEmbersBuf.length<need)
+            g_plumeEmbersBuf=[bs_metal_device() newBufferWithLength:need options:MTLResourceStorageModePrivate];
+        if (!g_plumeEmbersBuf) { bs_err_set(err,cap,"Scene3D multi-plume ember allocation failed"); return false; }
+        id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
+        id<MTLBlitCommandEncoder> bl=bs_metal_blit(cb,"Scene3D pack plume embers",err,cap);
+        if (!bl) return false;
+        uint32_t off=0;
+        for (uint32_t i=0;i<count;++i) {
+            if (!res[i].hasEmbers || !res[i].embers || !res[i].emberCount) continue;
+            [bl copyFromBuffer:res[i].embers sourceOffset:0 toBuffer:g_plumeEmbersBuf
+             destinationOffset:(NSUInteger)off*coalBytes size:(NSUInteger)res[i].emberCount*coalBytes];
+            off+=res[i].emberCount;
+        }
+        [bl endEncoding];
+        if (!bs_metal_finish(cb,"Scene3D pack plume embers",err,cap)) return false;
+        packedEmbers=g_plumeEmbersBuf;
+    }
+    BsPlumeTable *tbl=(BsPlumeTable *)g_plumeTableBuf.contents;
+    memset(tbl,0,sizeof(*tbl));
+    tbl->header=simd_make_uint4(count,emitCount,0,0);
+    id<MTLTexture> __unsafe_unretained tex3d[BS_PLUME_MAX*BsPlumeTexPerSlot]={0};
+    id<MTLTexture> __unsafe_unretained lut1d[BS_PLUME_MAX]={0};
+    uint32_t off=0;
+    for (uint32_t i=0;i<count;++i) {
+        const BsPlumeResult *r=&res[i];
+        uint32_t flags=0, eOff=0, eCnt=0;
+        uint32_t b=i*BsPlumeTexPerSlot;
+        tex3d[b+BsPlumeTexHot]=r->hot;
+        tex3d[b+BsPlumeTexSoot]=r->soot;
+        if (r->sootDir) { tex3d[b+BsPlumeTexSootDir]=r->sootDir; flags|=BsPlumeFlagSootDir; }
+        if (r->maj)     { tex3d[b+BsPlumeTexMaj]=r->maj;         flags|=BsPlumeFlagMaj; }
+        if (r->r5Ord)   { tex3d[b+BsPlumeTexR5Ord]=r->r5Ord;     flags|=BsPlumeFlagR5Ord; }
+        if (r->r5Lut)   { lut1d[i]=r->r5Lut;                     flags|=BsPlumeFlagR5Lut; }
+        if (r->hasEmbers && r->embers && r->emberCount>0) {
+            flags|=BsPlumeFlagEmbers; eOff=off; eCnt=r->emberCount; off+=eCnt;
+        }
+        tbl->slot[i]=(BsPlumeGpuDesc){
+            .center=simd_make_float4(r->center,1.f), .extent=simd_make_float4(r->extent,0.f),
+            .mode=r->uni.mode, .albedo=r->uni.albedo, .optics=r->uni.optics,
+            .sunDir=r->uni.sunDir, .sunRad=r->uni.sunRad, .skyRad=r->uni.skyRad, .gndRad=r->uni.gndRad,
+            .pt0Pos=r->uni.pt0Pos, .pt0Flux=r->uni.pt0Flux, .pt1Pos=r->uni.pt1Pos, .pt1Flux=r->uni.pt1Flux,
+            .meta=simd_make_uint4(flags,eOff,eCnt,0),
+        };
+    }
+    bs_maps_set_plumes(g_plumeTableBuf,packedEmbers,count,tex3d,lut1d);
+    return true;
+}
+
 bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indices,char *err,size_t cap) {
+    init_slots_once();
+    bs_maps_clear_plumes();
+    for (unsigned s=0;s<BS_PLUME_MAX;++s) g_slots[s].usedThisFrame=false;
     frame->plumeWalls=nil;
     frame->burnVertices=nil;
     frame->burnMeshes=nil;
     frame->plume=nil;
-    for (NSUInteger k=0; k<6; ++k)
-        frame->steam[k]=nil;
+    frame->plumeCount=0;
+    for (NSUInteger k=0;k<6;++k) frame->steam[k]=nil;
     frame->embers=nil;
     frame->soot=nil;
     frame->sootDir=nil;
     frame->majorant=nil;
     frame->r5Ord=nil;
     frame->r5Lut=nil;
-    memset(&frame->aether, 0, sizeof(frame->aether));
-    float *c=frame->camera;
-    const BsObject *objects=frame->objects.contents, *source=NULL;
+    memset(&frame->aether,0,sizeof(frame->aether));
+    const float *c=frame->camera;
+    const BsObject *objects=frame->objects.contents;
+    const BsObject *sources[BS_PLUME_MAX]={0};
+    NSUInteger srcIdx[BS_PLUME_MAX]={0};
+    uint32_t sourceCount=0;
     frame->cryo.lo.w=0;
     BsAetherUni fields={0};
     fields.pt1Flux=simd_make_float4(1,1,0,0);
@@ -323,11 +595,16 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
             if (!add_exclude_box(&fields,objects+i,err,cap)) return false;
             continue;
         }
-        if (source) { bs_err_set(err,cap,"Scene3D expects one plume per bounded domain"); return false; }
-        source=objects+i;
+        if (sourceCount>=BS_PLUME_MAX) {
+            bs_err_set(err,cap,"Scene3D expects at most 16 plumes per frame");
+            return false;
+        }
+        sources[sourceCount]=objects+i;
+        srcIdx[sourceCount]=i;
+        sourceCount++;
     }
     bool attached=fields.micro.x>0 || fields.micro.y>0;
-    if (!source) {
+    if (sourceCount==0) {
         if (attached) { bs_err_set(err,cap,"Scene3D exhaust and steam boxes require a plume"); return false; }
         if (fields.gndRad.w>0.f) {
             frame->aether.gndRad.w=fields.gndRad.w;
@@ -335,157 +612,43 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         }
         return true;
     }
-    float age=source->cone.y, shutter=source->optic.y, resolution=source->detail.x;
-    float pitch=source->finish.y;
-    if (pitch<0 || pitch>1 || (pitch>0 && simd_length_squared(source->base.xz)<1e-8f)) {
-        bs_err_set(err,cap,"Scene3D vent needs drop/run in 0-1 and a horizontal launch velocity");
-        return false;
-    }
-    if (pitch>0 && !c[BS_CAM_AIR_BOX_ENABLED]) vent_domain(c,source);
-    float rawFlags = source->scatter.x, rawMode = source->scatter.y;
-    float curlDetail = source->scatter.z, dropletUm = source->scatter.w;
-    if (!isfinite(rawFlags) || floorf(rawFlags) != rawFlags || rawFlags < 0.f || rawFlags > (float)BS_PLUME_SOLVER_MASK) {
-        bs_err_set(err, cap, "Scene3D plume solver flags contain unknown bits");
-        return false;
-    }
-    if (!isfinite(rawMode) || floorf(rawMode) != rawMode || rawMode < 0.f || rawMode > (float)BS_PLUME_RENDER_MAX) {
-        bs_err_set(err, cap, "Scene3D plume render mode out of range");
-        return false;
-    }
-    unsigned sflags = (unsigned)rawFlags, rmode = (unsigned)rawMode;
-    bool impact=(sflags & BsPlumeImpact)!=0;
-    if (impact && (!(sflags & BsPlumeVapor) || fields.micro.y || !isfinite(age) || age<0 ||
-                   !isfinite(shutter) || fabsf(shutter-1.f/120)>1.e-6f)) {
-        bs_err_set(err,cap,"D3 needs vapor, film time, a 1/120 s shutter and no steam boxes");
-        return false;
-    }
-    bool coupled=attached || (sflags & (BsPlumeCoupled|BsPlumeVapor));
-    if (coupled) {
-        if (rmode<(impact ? 2u : 3u) || rmode>5) {
-            bs_err_set(err,cap,"Scene3D coupled transport requires NullScatter, Hybrid or NeumannP1");
+    bool hasAirBox=c[BS_CAM_AIR_BOX_ENABLED]!=0.f;
+    unsigned sflags[BS_PLUME_MAX]={0}, rmodes[BS_PLUME_MAX]={0};
+    bool coupled[BS_PLUME_MAX]={0}, anyCoupled=attached;
+    for (uint32_t pi=0;pi<sourceCount;++pi) {
+        if (!validate_plume(sources[pi],&fields,attached,hasAirBox,&sflags[pi],&rmodes[pi],&coupled[pi],err,cap))
             return false;
-        }
-        sflags |= BsPlumeCoupled|BsPlumeSteamOnly;
+        anyCoupled=anyCoupled || coupled[pi];
     }
-    if (!isfinite(curlDetail) || curlDetail < 0.f || curlDetail > 3.f || (curlDetail > 0.f && !(sflags & BS_PLUME_WORLEY_CAULI))) {
-        bs_err_set(err, cap, "Scene3D plume curl_detail must be in [0, 3] and requires solver.worley_cauli");
-        return false;
-    }
-    if (rmode == BS_PLUME_RENDER_LEGACY && (sflags & (BS_PLUME_WORLEY_CAULI | BS_PLUME_STEAM_ONLY))) {
-        bs_err_set(err, cap, "Scene3D plume worley_cauli and steam_only require a non-legacy render mode");
-        return false;
-    }
-    if (!isfinite(dropletUm) || (dropletUm != 0.f && (dropletUm < 2.f || dropletUm > 200.f))) {
-        bs_err_set(err, cap, "Scene3D plume droplet_um must be 0 or in [2, 200]");
-        return false;
-    }
-    if (!isfinite(source->media.x) || !isfinite(source->media.y) || !isfinite(source->media.z) || !isfinite(source->media.w) ||
-        simd_reduce_min(source->media.xyz) < 0.f || simd_reduce_max(source->media.xyz) > 0.999f ||
-        source->media.w < -0.95f || source->media.w > 0.95f) {
-        bs_err_set(err, cap, "Scene3D plume albedo must be in [0, 0.999] and anisotropy in [-0.95, 0.95]");
-        return false;
-    }
-    if (!isfinite(source->fuzz.x) || !isfinite(source->fuzz.y) || !isfinite(source->fuzz.z) ||
-        simd_reduce_min(source->fuzz.xyz) < 0.f || simd_reduce_max(source->fuzz.xyz) > 1.f) {
-        bs_err_set(err, cap, "Scene3D plume ground_albedo must be in [0, 1]");
-        return false;
-    }
-    float maxRes = (sflags || rmode != BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
-    if (!c[BS_CAM_AIR_BOX_ENABLED] || source->x.x<=0 || source->cone.x<=0 || source->cone.z<0 ||
-        source->optic.w<0 || source->optic.w>9 || source->base.y<=0 || resolution<24 || resolution>maxRes || age+shutter>240) {
-        bs_err_set(err,cap,
-            "Scene3D plume needs a box, positive radius, height and rise, burst 0–9, "
-            "24–176 legacy / 24–485 Metal AetherVol cells and age at most 240 s");
+    if (sourceCount>1u && anyCoupled) {
+        bs_err_set(err,cap,"Scene3D coupled transport (exhaust, steam box, vapor, or D3 impact) supports one plume per frame");
         return false;
     }
     if (!ready(err,cap)) return false;
-    if (sflags != g_solverFlags) { bs_fire_forget(); }
-    g_solverFlags = sflags;
-    g_renderMode = rmode;
-
-    BsFireBox box={0};
-    box.span=simd_make_float4(2*c[BS_CAM_AIR_BOX_HX],2*c[BS_CAM_AIR_BOX_HY],2*c[BS_CAM_AIR_BOX_HZ],source->detail.y);
-    box.lo=simd_make_float4(c[BS_CAM_AIR_BOX_X]-c[BS_CAM_AIR_BOX_HX],c[BS_CAM_AIR_BOX_Y]-c[BS_CAM_AIR_BOX_HY],
-        c[BS_CAM_AIR_BOX_Z]-c[BS_CAM_AIR_BOX_HZ],0);
-    float scale=resolution/simd_reduce_max(box.span.xyz);
-    box.grid=simd_make_float4(cells(box.span.x,scale),cells(box.span.y,scale),cells(box.span.z,scale),1.f/TickHz);
-    if ((resolution>320.f || coupled) && !dense_safe(&box,sflags,Anchors,err,cap)) return false;
-    box.tip=simd_make_float4(source->origin.xyz,source->x.x*.5f);
-    box.jet=source->base;
-    box.chemistry=simd_make_float4(source->cone.x,source->cone.z,source->lamp.x,source->cone.w);
-    box.power=simd_make_float4(source->emit.xyz,source->optic.w);
-    box.solver=simd_make_float4((float)sflags,(float)rmode,0.f,0.f);
-    for (NSUInteger i=0;i<frame->count;++i) {
-        const BsObject *o=objects+i;
-        if (o->finish.w!=BS_DRAW_BURST_JET) continue;
-        if (box.streams.x>=BS_BURST_STREAMS || source->optic.w<=0 || o->cone.x<=0 || o->cone.y<0 ||
-            o->cone.z<=o->cone.y || o->cone.w<=0 || o->cone.w>8 ||
-            o->base.w<0 || o->base.w>1 || simd_length_squared(o->base.xyz)<1e-8f) {
-            bs_err_set(err,cap,"Scene3D burst needs 1-32 nonempty streams, positive width and gain, taper 0-1 and ordered times");
+    BsPlumeResult res[BS_PLUME_MAX]={0};
+    for (uint32_t pi=0;pi<sourceCount;++pi) {
+        NSUInteger nextIdx=(pi+1u<sourceCount) ? srcIdx[pi+1u] : frame->count;
+        if (!distill_one(frame,sources[pi],srcIdx[pi],nextIdx,sourceCount,pi,hasAirBox,&fields,
+                         sflags[pi],rmodes[pi],coupled[pi],vertices,indices,&res[pi],err,cap))
             return false;
-        }
-        int slot=(int)box.streams.x;
-        box.jets[slot]=(BsFireJet){o->base,o->origin,o->cone};
-        box.streams.x+=1;
     }
-    if (box.streams.x>0) box.grid.w=1.f/(TickHz*2);
-    // Camera, shutter and extrinsic lighting never change a simulation.
-    // Mesh bytes are invalidated by the same transaction as the BLAS.
-    // Soot tint is an optical property, only read by the refinement and
-    // illumination passes. Editing it need not replay the velocity solve.
-    BsFireBox dynamics=box;
-    dynamics.chemistry.y=0;
-    NSMutableData *key=[NSMutableData dataWithBytes:&dynamics length:sizeof(dynamics)];
-    collect_plume_key_and_lights(frame,objects,&box,key);
-    if (!identity || ![identity isEqualToData:key]) {
-        bs_fire_forget();
-        if (!storage(&box,err,cap) ||
-            !bs_fire_surface(shape,&box,objects,frame->count,vertices.contents,indices.contents,err,cap)) return false;
-        identity=[key copy];
+    frame->plumeCount=sourceCount;
+    frame->plume=res[0].hot;
+    frame->soot=res[0].soot;
+    frame->sootDir=res[0].sootDir;
+    frame->majorant=res[0].maj;
+    if (!coupled[0]) {
+        frame->r5Ord=res[0].r5Ord;
+        frame->r5Lut=res[0].r5Lut;
     }
-    // The optical trail does not push the gas. Changing it must not
-    // invalidate the fluid checkpoints above.
-    box.streams.w=pitch;
-    box.trail=simd_make_float4(source->medium.xyz,source->detail.w);
-    if (box.trail.w<0 || (box.trail.w>0 && (box.trail.y<=0 || box.trail.z<=0))) {
-        bs_err_set(err,cap,"Scene3D smoke trail needs positive duration and radius, nonnegative extinction");
-        return false;
+    frame->embers=res[0].embers;
+    if (rmodes[0]>0) {
+        frame->aether=res[0].uni;
+    } else if (fields.gndRad.w>0.f) {
+        frame->aether.gndRad.w=fields.gndRad.w;
+        memcpy(frame->aether.excl,fields.excl,sizeof(fields.excl));
     }
-    box.sky=simd_make_float4(c[BS_CAM_SKY_R],c[BS_CAM_SKY_G],c[BS_CAM_SKY_B],0);
-    fill_aether_uni(&g_aetherUni,frame,source,&box,&fields,sflags,rmode,coupled);
-    if ((g_solverFlags || g_renderMode) && !bs_aether_init(g_fireLib, &box, g_solverFlags, g_renderMode, err, cap)) return false;
-    const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli |
-                            BsPlumeScaleInvariant | BsPlumeSteamOnly;
-    if (rmode == 2 && (sflags & need36) == need36 && curlDetail > 0.55f) {
-        // The final solve releases these four grids before tracing starts.
-        frame->steam[0]=spin; frame->steam[1]=provisional;
-        frame->steam[2]=advection; frame->steam[3]=movingGas;
-        g_aetherUni.micro = simd_make_float4(fmaxf(0.f,age)/box.grid.w,
-            fmaxf(0.f,age+shutter)/box.grid.w, fmaxf(box.tip.w,4.f*box.span.y/box.grid.y),
-            (float)((unsigned)box.chemistry.w % 257u)*.137f);
-    }
-    if (!expose(frame,vertices,indices,box,age,shutter,err,cap)) { bs_fire_forget(); return false; }
-    frame->plume=volume; frame->embers=lights;
-    if (!frame->soot) frame->soot=scatter;
-    if (g_renderMode > 0) {
-        id<MTLTexture> sDir=nil, maj=nil; float mm=1.0f;
-        bs_aether_get_textures(&sDir, &maj, &mm);
-        if (!frame->sootDir) frame->sootDir = sDir;
-        frame->majorant = maj;
-        if (g_renderMode == BS_PLUME_RENDER_NEUMANN_P1 && !coupled) {
-            id<MTLTexture> rOrd=nil, rLut=nil;
-            bs_aether_r5_get_textures(&rOrd, &rLut);
-            frame->r5Ord = rOrd; frame->r5Lut = rLut;
-        }
-        g_aetherUni.mode.w = mm;
-        frame->aether = g_aetherUni;
-        // Bit 32 suppresses empty fire tables in legacy Hybrid/NullScatter.
-        // Their coupled tables are populated. Keep bit 64 for the eye march.
-        if (coupled) frame->aether.mode.y=(float)(sflags & ~BsPlumeSteamOnly);
-    } else if (g_aetherUni.gndRad.w > 0.f) {
-        frame->aether.gndRad.w = g_aetherUni.gndRad.w;
-        memcpy(frame->aether.excl, g_aetherUni.excl, sizeof(g_aetherUni.excl));
-    }
+    if (sourceCount>1u && !publish_multi_plumes(res,sourceCount,err,cap)) return false;
     return true;
 }
 
@@ -493,8 +656,11 @@ void bs_fire_bind(id<MTLComputeCommandEncoder> ce,const BsTrace *frame) {
     [ce setBytes:&frame->aether length:sizeof(frame->aether) atIndex:18];
     if (frame->cryo.lo.w>0 || (frame->control & BsControlGeneric))
         [ce setBytes:&frame->cryo length:sizeof(frame->cryo) atIndex:19];
-    bool fields=frame->aether.micro.z>0 || ((unsigned)frame->aether.mode.y & BsPlumeCoupled);
-    for (NSUInteger k=0; k<6; ++k)
+    bool coupled=((unsigned)frame->aether.mode.y & BsPlumeCoupled)!=0;
+    unsigned rmode=(unsigned)(frame->aether.mode.x+0.5f);
+    bool fields=(!coupled && frame->plumeCount==1u && frame->aether.micro.z>0) ||
+                (coupled && rmode>=3u);
+    for (NSUInteger k=0;k<6;++k)
         [ce setTexture:fields ? frame->steam[k] : nil atIndex:22+k];
     if (frame->plume) {
         [ce setTexture:frame->soot atIndex:11];

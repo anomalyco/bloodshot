@@ -66,6 +66,8 @@ bool bs_impact_light_field(id<MTLCommandBuffer> cb, const BsFireBox *box, float 
                            id<MTLTexture> field, char *err, size_t cap);
 NSString *bs_aether_vol_msl(void);
 void bs_aether_forget(void);
+void bs_aether_forget_slot(unsigned slot);
+void bs_aether_select_slot(unsigned slot);
 bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode, char *err, size_t cap);
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box);
 typedef struct {
@@ -105,6 +107,8 @@ void bs_aether_get_textures(id<MTLTexture> __strong *outDir, id<MTLTexture> __st
 NSString *bs_aether_r5_msl(void);
 bool bs_aether_r5_init(id<MTLLibrary> lib, const BsFireBox *box, char *err, size_t cap);
 bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *spec, char *err, size_t cap);
+void bs_aether_r5_select_slot(unsigned slot);
+void bs_aether_r5_forget_slot(unsigned slot);
 void bs_aether_r5_get_textures(id<MTLTexture> __strong *outOrd, id<MTLTexture> __strong *outLut);
 
 bool bs_fire_leaves(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> bank,

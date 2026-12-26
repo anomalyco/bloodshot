@@ -67,7 +67,7 @@ inline float2 ae_ex_span(AeExhaust e,float3 p,float3 d,float limit) {
 }
 inline float ae_ex_tau(device const Object *obj,AetherUni au,float3 p,float3 d,float limit,float time) {
     float tau=0;
-    for (uint i=0;i<uint(au.micro.x);++i) {
+    for (uint i=0;i<min(uint(au.micro.x),4u);++i) {
         AeExhaust e=ae_pose(obj[uint(au.pt0Pos[i])],time);
         if (e.sigma>0) {
             float2 t=ae_ex_span(e,p,d,limit);

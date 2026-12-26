@@ -146,7 +146,7 @@ float3 ae_cold_column(World scene,device const Object *obj,device const MapBank 
                       constant CryoSet &set,ThermalGrid map,AetherUni au,float3 p,float3 rd,float time,float g) {
     float3 L=0;
     constexpr uint count=8;
-    for (uint i=0;i<uint(au.micro.x);++i) {
+    for (uint i=0;i<min(uint(au.micro.x),4u);++i) {
         AeExhaust e=ae_pose(obj[uint(au.pt0Pos[i])],time);
         for (uint j=0;j<count;++j) {
             float3 u=float3((float(j)+.5f)/count,fract(.618034f*(j+.5f)),fract(.414214f*j));
@@ -214,7 +214,7 @@ inline float3 ae_reference_nee(World scene,device const Object *obj,device const
         if (image) sky+=env_L(env,cam,env_uv(d,cam));
         L+=sky*ae_connection(scene,obj,bank,map,maj,cam,au,q,p,d,INFINITY,time,0,rng);
     }
-    for (uint i=0;i<uint(au.micro.x);++i) {
+    for (uint i=0;i<min(uint(au.micro.x),4u);++i) {
         AeExhaust e=ae_pose(obj[uint(au.pt0Pos[i])],time);
         // Balance profile-weighted volume samples against a phase ray, uniform along the
         // clipped emitter chord. This cancels the 1/r^2 variance singularity
@@ -379,7 +379,7 @@ inline void ae_coupled_segment(World scene,device const Object *obj,device const
     if (cold) { t=min(t,q.span.x); finish=max(finish,q.span.y); }
     float2 support[4];
     uint mask=0;
-    for (uint i=0;i<uint(au.micro.x);++i) {
+    for (uint i=0;i<min(uint(au.micro.x),4u);++i) {
         AeExhaust e=ae_pose(obj[uint(au.pt0Pos[i])],time);
         float2 span=ae_ex_span(e,r.origin,r.direction,end);
         support[i]=span;

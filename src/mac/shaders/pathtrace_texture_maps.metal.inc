@@ -7,6 +7,10 @@ struct MapBank {
     device const uint *matExt [[id(4106)]];
     device const uint *mediums [[id(4107)]];
     array<texture3d<half>,64> volumes [[id(4108)]];
+    device const uint *plumes [[id(4172)]];
+    device const uint *plumeEmbers [[id(4173)]];
+    array<texture3d<half>,80> plumeTex [[id(4174)]];
+    array<texture1d<float>,16> plumeLut [[id(4254)]];
 };
 
 // Shared by the ray and volume lighting passes. Match IesProfile.to_map:

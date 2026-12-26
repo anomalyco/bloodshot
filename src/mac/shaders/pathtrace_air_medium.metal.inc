@@ -175,7 +175,8 @@ float mist_density(float3 q,float roll,float seed) {
 // closest approach to avoid subtracting tiny chords from a long eye ray.
 inline float volume_exclude_mask(constant float4 *excl,uint count,float3 p) {
     float m=1.f;
-    for (uint k=0u;k<count;++k) {
+    uint n=min(count,16u);
+    for (uint k=0u;k<n;++k) {
         uint b=k*4u;
         float3 q=float3(dot(excl[b].xyz,p)+excl[b].w,
                         dot(excl[b+1u].xyz,p)+excl[b+1u].w,

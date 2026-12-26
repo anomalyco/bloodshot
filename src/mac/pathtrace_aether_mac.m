@@ -21,7 +21,7 @@ typedef struct {
     simd_uint4 dim, coarse;
     simd_float4 meta;
 } MgLevel;
-static_assert(sizeof(BsAetherUni) == 448 && alignof(BsAetherUni) == 16 &&
+static_assert(sizeof(BsAetherUni) == 1216 && alignof(BsAetherUni) == 16 &&
               offsetof(BsAetherUni, mode) == 0 && offsetof(BsAetherUni, albedo) == 16 &&
               offsetof(BsAetherUni, optics) == 32 && offsetof(BsAetherUni, sunDir) == 48 &&
               offsetof(BsAetherUni, sunRad) == 64 && offsetof(BsAetherUni, skyRad) == 80 &&
@@ -35,18 +35,34 @@ static_assert(sizeof(MgLevel) == 48 && alignof(MgLevel) == 16 &&
               offsetof(MgLevel, meta) == 32,
               "MgLevel must match MSL MgLevel");
 
+// Shared pipelines and single-solve scratch (plumes integrate sequentially).
 typedef struct {
     id<MTLComputePipelineState> pipes[AePipeCount];
     id<MTLTexture> mgP[MgLevels][2], mgRhs[MgLevels], mgSol[MgLevels];
-    id<MTLTexture> snapF[2], snapG[2], dGas[2][2], dFlow[2][2], texA[2], texB[2];
     id<MTLTexture> curlTmp;
-    id<MTLTexture> dMip, maj, shL0, shDir, outDir, worley;
+    id<MTLTexture> dMip, shL0, shDir, worley;
+    int solidSlot;
+    bool worleyBuilt;
+} BsAetherState;
+static BsAetherState g_ae = { .solidSlot = -1 };
+
+// Per-plume persistent flow-map registers and ray-traced output grids.
+typedef struct {
+    id<MTLTexture> snapF[2], snapG[2], dGas[2][2], dFlow[2][2], texA[2], texB[2];
+    id<MTLTexture> maj, outDir;
     float majMax;
-    bool solidBuilt, fmDirty, worleyBuilt;
+    bool fmDirty, init;
     uint32_t fmFlip;
     int texStep;
-} BsAetherState;
-static BsAetherState g_ae = { .majMax = 1.0f, .fmDirty = true, .texStep = -1 };
+} BsAetherSlot;
+static BsAetherSlot g_aeSlots[BS_PLUME_MAX];
+static unsigned g_aeActive = 0;
+
+static inline BsAetherSlot *ae_slot(void) {
+    BsAetherSlot *s = &g_aeSlots[g_aeActive];
+    if (!s->init) { s->majMax = 1.0f; s->fmDirty = true; s->texStep = -1; s->init = true; }
+    return s;
+}
 
 typedef struct {
     int pass;
@@ -85,30 +101,32 @@ NSString *bs_aether_vol_msl(void) {
 void bs_aether_r5_forget(void);
 static void ae_coupled_forget(void);
 
+void bs_aether_select_slot(unsigned slot) {
+    g_aeActive = slot < BS_PLUME_MAX ? slot : 0u;
+    bs_aether_r5_select_slot(g_aeActive);
+}
+
+void bs_aether_forget_slot(unsigned slot) {
+    if (slot >= BS_PLUME_MAX) return;
+    g_aeSlots[slot] = (BsAetherSlot){ .majMax = 1.0f, .fmDirty = true, .init = true, .texStep = -1 };
+    if (g_ae.solidSlot == (int)slot) g_ae.solidSlot = -1;
+    bs_aether_r5_forget_slot(slot);
+}
+
 void bs_aether_forget(void) {
     for (int l = 0; l < MgLevels; ++l) {
         g_ae.mgP[l][0] = nil; g_ae.mgP[l][1] = nil;
         g_ae.mgRhs[l] = nil; g_ae.mgSol[l] = nil;
     }
-    for (int k = 0; k < 2; ++k) {
-        g_ae.snapF[k] = nil; g_ae.snapG[k] = nil;
-        g_ae.dGas[k][0] = nil; g_ae.dGas[k][1] = nil;
-        g_ae.dFlow[k][0] = nil; g_ae.dFlow[k][1] = nil;
-        g_ae.texA[k] = nil; g_ae.texB[k] = nil;
-    }
+    for (unsigned s = 0; s < BS_PLUME_MAX; ++s)
+        g_aeSlots[s] = (BsAetherSlot){ .majMax = 1.0f, .fmDirty = true, .init = true, .texStep = -1 };
     g_ae.curlTmp = nil;
     g_ae.dMip = nil;
-    g_ae.maj = nil;
     g_ae.shL0 = nil;
     g_ae.shDir = nil;
-    g_ae.outDir = nil;
     g_ae.worley = nil;
-    g_ae.majMax = 1.0f;
-    g_ae.solidBuilt = false;
-    g_ae.fmDirty = true;
+    g_ae.solidSlot = -1;
     g_ae.worleyBuilt = false;
-    g_ae.fmFlip = 0;
-    g_ae.texStep = -1;
     ae_coupled_forget();
     bs_aether_r5_forget();
 }
@@ -243,44 +261,45 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             ld = (ld + 1) >> 1;
         }
         if (solChanged) {
-            g_ae.solidBuilt = false;
+            g_ae.solidSlot = -1;
             for (int l = levels; l < MgLevels; ++l)
                 g_ae.mgSol[l] = nil;
         }
     }
-    if (flags & BsPlumeFlowMap) {
+    BsAetherSlot *sl = ae_slot();
+    if (!(flags & BsPlumeImpact) && (flags & BsPlumeFlowMap)) {
         for (int k = 0; k < 2; ++k) {
-            if (!ae_tex_r(&g_ae.snapF[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.snapG[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.dGas[k][0], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.dGas[k][1], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.dFlow[k][0], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.dFlow[k][1], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.texA[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
-                !ae_tex_r(&g_ae.texB[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged))
+            if (!ae_tex_r(&sl->snapF[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->snapG[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->dGas[k][0], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->dGas[k][1], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->dFlow[k][0], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->dFlow[k][1], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->texA[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
+                !ae_tex_r(&sl->texB[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged))
                 goto oom;
         }
         if (fmChanged) {
-            g_ae.fmDirty = true;
-            g_ae.fmFlip = 0;
-            g_ae.texStep = -1;
+            sl->fmDirty = true;
+            sl->fmFlip = 0;
+            sl->texStep = -1;
         }
     }
-    if (flags & BsPlumeScaleInvariant) {
+    if (!(flags & BsPlumeImpact) && (flags & BsPlumeScaleInvariant)) {
         if (!ae_tex(&g_ae.curlTmp, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
     }
     if (mode > 0) {
         NSUInteger mips = ae_mips_for(w, h, d);
         if (!ae_tex(&g_ae.dMip, w, h, d, MTLPixelFormatRGBA16Float, mips) ||
-            !ae_tex_r(&g_ae.maj, (w + 3) / 4, (h + 3) / 4, (d + 3) / 4,
+            !ae_tex_r(&sl->maj, (w + 3) / 4, (h + 3) / 4, (d + 3) / 4,
                       (flags & BsPlumeCoupled) ? MTLPixelFormatRG16Float : MTLPixelFormatR16Float, 1, &majChanged) ||
             ((!(flags & BsPlumeCoupled) || mode == 2) &&
              (!ae_tex(&g_ae.shL0, w, h, d, MTLPixelFormatRGBA16Float, mips) ||
               !ae_tex(&g_ae.shDir, w, h, d, MTLPixelFormatRGBA16Float, mips))) ||
-            !ae_tex(&g_ae.outDir, w, h, d, MTLPixelFormatRGBA16Float, 1) ||
+            !ae_tex(&sl->outDir, w, h, d, MTLPixelFormatRGBA16Float, 1) ||
             (!(flags & BsPlumeCoupled) && !ae_tex_r(&g_ae.worley, 64, 64, 64, MTLPixelFormatRG8Unorm, 1, &worleyChanged)))
             goto oom;
-        if (majChanged) g_ae.majMax = 1.0f;
+        if (majChanged) sl->majMax = 1.0f;
         if (worleyChanged) g_ae.worleyBuilt = false;
     }
     if (!(flags & BsPlumeCoupled) && mode == BS_PLUME_RENDER_NEUMANN_P1 && !bs_aether_r5_init(lib, box, err, cap)) {
@@ -296,13 +315,14 @@ oom:
 
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box) {
     (void)cb; (void)box;
-    g_ae.fmDirty = true;
-    g_ae.fmFlip = 0;
-    g_ae.texStep = -1;
+    BsAetherSlot *sl = ae_slot();
+    sl->fmDirty = true;
+    sl->fmFlip = 0;
+    sl->texStep = -1;
 }
 
 static bool ae_ensure_solids(id<MTLCommandBuffer> cb, id<MTLTexture> shape, char *err, size_t cap) {
-    if (g_ae.solidBuilt) return true;
+    if (g_ae.solidSlot == (int)g_aeActive) return true;
     id<MTLTexture> s0 = g_ae.mgSol[0];
     if (!ae_dispatch(cb, &(BsAeDispatchSpec){
             .pass = AeSolidInit, .w = s0.width, .h = s0.height, .d = s0.depth,
@@ -315,7 +335,7 @@ static bool ae_ensure_solids(id<MTLCommandBuffer> cb, id<MTLTexture> shape, char
                 .texList = @[g_ae.mgSol[l - 1], sl],
             }, err, cap)) return false;
     }
-    g_ae.solidBuilt = true;
+    g_ae.solidSlot = (int)g_aeActive;
     return true;
 }
 
@@ -389,45 +409,46 @@ bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp, char *e
         simd_make_uint4(0, 0, 0, 0),
         simd_make_float4(open ? 1.0f : 0.0f, 0.80f, (flags & BsPlumeSteamOnly) ? 1.0f : 0.0f, 0.0f)
     };
+    BsAetherSlot *sl = ae_slot();
     uint32_t tk = (uint32_t)step % 24u;
     if (flags & BsPlumeFlowMap) {
-        bool resetFm = g_ae.fmDirty || step == 1;
+        bool resetFm = sl->fmDirty || step == 1;
         if (resetFm) {
             for (int k = 0; k < 2; ++k) {
-                if (!bs_aether_clear_fuel(cb, g_ae.texA[k], err, cap) ||
-                    !bs_aether_clear_fuel(cb, g_ae.texB[k], err, cap)) return false;
+                if (!bs_aether_clear_fuel(cb, sl->texA[k], err, cap) ||
+                    !bs_aether_clear_fuel(cb, sl->texB[k], err, cap)) return false;
                 for (int p = 0; p < 2; ++p) {
-                    if (!bs_aether_clear_fuel(cb, g_ae.dGas[k][p], err, cap) ||
-                        !bs_aether_clear_fuel(cb, g_ae.dFlow[k][p], err, cap)) return false;
+                    if (!bs_aether_clear_fuel(cb, sl->dGas[k][p], err, cap) ||
+                        !bs_aether_clear_fuel(cb, sl->dFlow[k][p], err, cap)) return false;
                 }
             }
-            g_ae.fmDirty = false;
-            g_ae.fmFlip = 0;
-            g_ae.texStep = -1;
+            sl->fmDirty = false;
+            sl->fmFlip = 0;
+            sl->texStep = -1;
         }
         if (resetFm || tk == 0u) {
-            if (!ae_copy3(cb, sp->flowA, g_ae.snapF[0], err, cap) ||
-                !ae_copy3(cb, sp->gasA, g_ae.snapG[0], err, cap)) return false;
+            if (!ae_copy3(cb, sp->flowA, sl->snapF[0], err, cap) ||
+                !ae_copy3(cb, sp->gasA, sl->snapG[0], err, cap)) return false;
         }
         if (resetFm || tk == 12u) {
-            if (!ae_copy3(cb, sp->flowA, g_ae.snapF[1], err, cap) ||
-                !ae_copy3(cb, sp->gasA, g_ae.snapG[1], err, cap)) return false;
+            if (!ae_copy3(cb, sp->flowA, sl->snapF[1], err, cap) ||
+                !ae_copy3(cb, sp->gasA, sl->snapG[1], err, cap)) return false;
         }
-        uint32_t r = g_ae.fmFlip & 1u;
+        uint32_t r = sl->fmFlip & 1u;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeFmPredict, .w = w, .h = h, .d = d,
                 .b0 = box, .l0 = sizeof(*box), .b1 = &ml, .l1 = sizeof(ml),
                 .texList = @[sp->flowA, sp->gasA, sp->adv, sp->movGas, sp->spin, sp->restA0, sp->restB0, sp->restA1, sp->restB1,
-                             g_ae.snapF[0], g_ae.snapG[0], g_ae.snapF[1], g_ae.snapG[1],
-                             g_ae.dGas[0][r], g_ae.dGas[1][r], g_ae.dFlow[0][r], g_ae.dFlow[1][r]],
+                             sl->snapF[0], sl->snapG[0], sl->snapF[1], sl->snapG[1],
+                             sl->dGas[0][r], sl->dGas[1][r], sl->dFlow[0][r], sl->dFlow[1][r]],
             }, err, cap)) return false;
         int tr = (step - 1) & 1, tw = step & 1;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeTexRest, .w = w, .h = h, .d = d,
                 .b0 = box, .l0 = sizeof(*box), .b1 = &ml, .l1 = sizeof(ml),
-                .texList = @[sp->flowA, g_ae.texA[tr], g_ae.texB[tr], g_ae.texA[tw], g_ae.texB[tw]],
+                .texList = @[sp->flowA, sl->texA[tr], sl->texB[tr], sl->texA[tw], sl->texB[tw]],
             }, err, cap)) return false;
-        g_ae.texStep = step;
+        sl->texStep = step;
     }
     // Run legacy react_fire kernel for buoyancy, jet injection, combustion, and fuel/smoke emission
     {
@@ -476,15 +497,15 @@ bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp, char *e
             .texList = @[uProv, g_ae.mgP[0][0], sp->shape, sp->flowB],
         }, err, cap)) return false;
     if (flags & BsPlumeFlowMap) {
-        uint32_t r = g_ae.fmFlip & 1u, wn = 1u - r;
+        uint32_t r = sl->fmFlip & 1u, wn = 1u - r;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeFmAccum, .w = w, .h = h, .d = d,
                 .b0 = box, .l0 = sizeof(*box), .b1 = &ml, .l1 = sizeof(ml),
                 .texList = @[sp->flowA, sp->adv, sp->flowB, sp->movGas, sp->gasB,
-                             g_ae.dGas[0][r], g_ae.dGas[1][r], g_ae.dGas[0][wn], g_ae.dGas[1][wn],
-                             g_ae.dFlow[0][r], g_ae.dFlow[1][r], g_ae.dFlow[0][wn], g_ae.dFlow[1][wn]],
+                             sl->dGas[0][r], sl->dGas[1][r], sl->dGas[0][wn], sl->dGas[1][wn],
+                             sl->dFlow[0][r], sl->dFlow[1][r], sl->dFlow[0][wn], sl->dFlow[1][wn]],
             }, err, cap)) return false;
-        g_ae.fmFlip ^= 1u;
+        sl->fmFlip ^= 1u;
     }
     return true;
 }
@@ -496,7 +517,11 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
     const BsFireBox *box = sp->box;
     BsAetherUni *au = sp->au;
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
+    BsAetherSlot *sl = ae_slot();
     bool coupled = ((unsigned)au->mode.y & BsPlumeCoupled) != 0;
+    // Coupled/impact plumes reuse micro.x/y/w for exhaust/steam-box/light counts
+    // and never run ae36 micro-rest capture; keep micro.z strictly zero.
+    if (coupled) au->micro.z = 0.f;
     if (!coupled && !g_ae.worleyBuilt && g_ae.worley) {
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeBakeWorley, .w = 64, .h = 64, .d = 64, .texList = @[g_ae.worley],
@@ -506,11 +531,11 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
     if (sp->flowA && sp->gasA) {
         unsigned rf = (unsigned)(au->mode.y + 0.5f);
         int end = (box->grid.w > 0.f) ? (int)lroundf(box->clock.x / box->grid.w - box->clock.y + 1.0f) : 0;
-        bool useTex = (rf & BsPlumeFlowMap) && g_ae.texA[0] && g_ae.texStep == end && end >= 1;
+        bool useTex = (rf & BsPlumeFlowMap) && sl->texA[0] && sl->texStep == end && end >= 1;
         if (!useTex || !g_ae.curlTmp || !g_ae.worley) au->micro.z = 0.f;
         int i0 = 1 - (end & 1), i1 = end & 1;
-        id<MTLTexture> ta0 = useTex ? g_ae.texA[i0] : sp->restA0, tb0 = useTex ? g_ae.texB[i0] : sp->restB0;
-        id<MTLTexture> ta1 = useTex ? g_ae.texA[i1] : sp->restA1, tb1 = useTex ? g_ae.texB[i1] : sp->restB1;
+        id<MTLTexture> ta0 = useTex ? sl->texA[i0] : sp->restA0, tb0 = useTex ? sl->texB[i0] : sp->restB0;
+        id<MTLTexture> ta1 = useTex ? sl->texA[i1] : sp->restA1, tb1 = useTex ? sl->texB[i1] : sp->restB1;
         if (coupled) {
             return ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeCoupledRefine, .w = 2 * w, .h = 2 * h, .d = 2 * d,
@@ -556,8 +581,8 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
         }, err, cap)) return false;
     if (!ae_gen_mips(cb, g_ae.dMip, err, cap)) return false;
     if (!ae_dispatch(cb, &(BsAeDispatchSpec){
-            .pass = AeBuildMaj, .w = g_ae.maj.width, .h = g_ae.maj.height, .d = g_ae.maj.depth,
-            .b0 = &hz, .l0 = sizeof(hz), .texList = @[g_ae.dMip, g_ae.maj],
+            .pass = AeBuildMaj, .w = sl->maj.width, .h = sl->maj.height, .d = sl->maj.depth,
+            .b0 = &hz, .l0 = sizeof(hz), .texList = @[g_ae.dMip, sl->maj],
         }, err, cap)) return false;
     unsigned mode = (unsigned)(au->mode.x + 0.5f);
     if (coupled) {
@@ -565,7 +590,7 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
     } else if (mode == BS_PLUME_RENDER_NEUMANN_P1) {
         if (!bs_aether_r5_solve(cb, &(BsAetherR5Spec){
                 .box = box, .au = au, .dMip = g_ae.dMip, .shape = sp->shape, .lights = sp->lights,
-                .bodyA = sp->bodyA, .bodyB = sp->bodyB, .scatter = sp->scatter, .outDir = g_ae.outDir,
+                .bodyA = sp->bodyA, .bodyB = sp->bodyB, .scatter = sp->scatter, .outDir = sl->outDir,
             }, err, cap)) return false;
     } else if (mode == 1 || mode == 2 || mode == 4) {
         NSArray<id<MTLTexture>> *ins = au->micro.z > 0.f
@@ -578,7 +603,7 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeMultiCascade, .w = w, .h = h, .d = d,
                 .b0 = box, .l0 = sizeof(*box), .b1 = au, .l1 = sizeof(*au),
-                .texList = @[g_ae.dMip, g_ae.shL0, g_ae.shDir, sp->bodyA, sp->bodyB, sp->scatter, g_ae.outDir],
+                .texList = @[g_ae.dMip, g_ae.shL0, g_ae.shDir, sp->bodyA, sp->bodyB, sp->scatter, sl->outDir],
             }, err, cap)) return false;
     }
     unsigned sflags = (unsigned)(au->mode.y + 0.5f);
@@ -587,26 +612,27 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
                 .pass = AeClusterSteam, .w = w / 4, .h = h / 4, .d = d / 4,
                 .b0 = box, .l0 = sizeof(*box), .b1 = au, .l1 = sizeof(*au),
                 .b2 = sp->lights, .b3 = frame->objects,
-                .texList = @[g_ae.dMip, sp->scatter, g_ae.outDir],
+                .texList = @[g_ae.dMip, sp->scatter, sl->outDir],
             }, err, cap)) return false;
     }
-    if (au->micro.z > 0.f) {
+    if (!coupled && au->micro.z > 0.f) {
         // Cluster the original light first, then reuse mip zero for tracing.
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = Ae36Prefilter, .w = w, .h = h, .d = d,
-                .texList = @[sp->scatter, g_ae.outDir, g_ae.maj, g_ae.shL0, g_ae.shDir],
+                .texList = @[sp->scatter, sl->outDir, sl->maj, g_ae.shL0, g_ae.shDir],
             }, err, cap)) return false;
         frame->soot = g_ae.shL0;
         frame->sootDir = g_ae.shDir;
     }
-    g_ae.majMax = fmaxf(au->optics.z, 1.0f);
+    sl->majMax = fmaxf(au->optics.z, 1.0f);
     return true;
 }
 
 void bs_aether_get_textures(id<MTLTexture> __strong *outDir, id<MTLTexture> __strong *outMaj, float *outMajMax) {
-    if (outDir) *outDir = g_ae.outDir;
-    if (outMaj) *outMaj = g_ae.maj;
-    if (outMajMax) *outMajMax = g_ae.majMax;
+    BsAetherSlot *sl = ae_slot();
+    if (outDir) *outDir = sl->outDir;
+    if (outMaj) *outMaj = sl->maj;
+    if (outMajMax) *outMajMax = sl->majMax;
 }
 
 #pragma GCC visibility pop

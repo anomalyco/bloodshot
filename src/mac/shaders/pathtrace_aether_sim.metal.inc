@@ -11,9 +11,9 @@
 struct AetherUni {
     float4 mode, albedo, optics, sunDir, sunRad, skyRad, gndRad, pt0Pos, pt0Flux, pt1Pos, pt1Flux;
     float4 micro;
-    float4 excl[16];
+    float4 excl[64];
 };
-static_assert(sizeof(AetherUni) == 448 && alignof(AetherUni) == 16 &&
+static_assert(sizeof(AetherUni) == 1216 && alignof(AetherUni) == 16 &&
               __builtin_offsetof(AetherUni, mode) == 0 && __builtin_offsetof(AetherUni, albedo) == 16 &&
               __builtin_offsetof(AetherUni, optics) == 32 && __builtin_offsetof(AetherUni, sunDir) == 48 &&
               __builtin_offsetof(AetherUni, sunRad) == 64 && __builtin_offsetof(AetherUni, skyRad) == 80 &&
@@ -25,7 +25,8 @@ static_assert(sizeof(AetherUni) == 448 && alignof(AetherUni) == 16 &&
 
 inline float ae_exclude_mask(constant float4 *excl, uint count, float3 p) {
     float m = 1.0f;
-    for (uint k = 0u; k < count; ++k) {
+    uint n = min(count, 16u);
+    for (uint k = 0u; k < n; ++k) {
         uint b = k * 4u;
         float3 q = float3(dot(excl[b].xyz, p) + excl[b].w,
                           dot(excl[b + 1u].xyz, p) + excl[b + 1u].w,

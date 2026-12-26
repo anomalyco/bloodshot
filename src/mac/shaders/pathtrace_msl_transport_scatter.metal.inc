@@ -55,7 +55,7 @@
                                    +distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp);
 #if !BS_SURFACE_ONLY
                         if (has_thermal && !is_null_texture(hot))
-                            flux*=thermal_shadow(hot,cam,start,toward,INFINITY,time,vars.y);
+                            flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
 #endif
                         float3 mirror=weight*cover*(r_slab*transmittance(cam,start,toward,cam.air.w,airKey+1))*flux;
                         if (!depth && protect) glint+=mirror;
@@ -74,7 +74,7 @@
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
-                                tr*=thermal_shadow(hot,cam,start,toward,reach,time,vars.y);
+                                tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y);
 #endif
                             float3 mirror=weight*cover*(r_slab*tr)*flux;
                             if (!depth && protect) glint+=mirror;
@@ -239,7 +239,7 @@
                                    +distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp);
 #if !BS_SURFACE_ONLY
                         if (has_thermal && !is_null_texture(hot))
-                            flux*=thermal_shadow(hot,cam,start,toward,INFINITY,time,vars.y);
+                            flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
 #endif
                         float3 mirror=weight*cover*(rho*transmittance(cam,start,toward,cam.air.w,airKey+1))*flux;
                         if (!depth && protect) glint+=mirror;
@@ -259,7 +259,7 @@
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
-                                tr*=thermal_shadow(hot,cam,start,toward,reach,time,vars.y);
+                                tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y);
 #endif
                             float3 mirror=weight*cover*(rho*tr)*flux;
                             if (!depth && protect) glint+=mirror;
@@ -442,7 +442,7 @@
 #if !BS_SURFACE_ONLY
             if ((has_thermal && !is_null_texture(hot)) || (has_cryo && cold.lo.w>0)) {
                 float3 toSun=normalize(-objects[uint(cam.tuning.w)-1].z.xyz);
-                if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow(hot,cam,origin,toSun,1e5f,time,uniform01(airKey.x));
+                if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,origin,toSun,1e5f,time,uniform01(airKey.x));
                 if (has_cryo) smoke*=exp(-cryo_tau(cold,origin,toSun,1e5f));
             }
 #endif
@@ -477,15 +477,38 @@
             } else add_light(result,weight*(1-water)*(kd+a.diffuse+a.gloss),diffuse_part);
         } else add_light(result,weight*(1-water)*kd,diffuse_part);
 #if !BS_SURFACE_ONLY
-        if (has_thermal && !is_null_texture(hot) &&
-            !((uint(aether.mode.y) & 32u) != 0u && aether.mode.x > 0.5f && int(aether.mode.x + 0.5f) != 2 &&
-            int(aether.mode.x + 0.5f) != 5)) {
-            float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
-            Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,(uint(aether.mode.y)&64u)!=0);
-            if (!depth) {
-                result.diffuse+=weight*f.diffuse*(1-water);
-                result.glossy+=weight*f.gloss*(1-water);
-            } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
+        if (has_thermal && !is_null_texture(hot)) {
+            uint pc = plume_count(bank);
+            if (pc > 1u) {
+                device const PlumeTable *pt = plume_table(bank);
+                uint nEmit = pt->header.y;
+                if (nEmit > 0u && bank.plumeEmbers) {
+                    float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
+                    uint want = min(uint(z.x * float(nEmit)), nEmit - 1u);
+                    z.x = fract(z.x * float(nEmit));
+                    uint seen = 0u, pick = 0u;
+                    for (uint pi = 0u; pi < pc; ++pi) {
+                        if ((pt->slot[pi].meta.x & kPlumeFlagEmbers) == 0u) continue;
+                        if (seen == want) { pick = pi; break; }
+                        seen++;
+                    }
+                    device const CoalLight *pe = reinterpret_cast<device const CoalLight *>(bank.plumeEmbers) + pt->slot[pick].meta.y;
+                    Response f=fire_incident(scene,objects,bank,cam,bank.plumeTex[pick*kPlumeTexPerSlot],cold,pe,origin,v,m,z,time,airKey+43,last,false);
+                    float scale = float(nEmit) * (1 - water);
+                    if (!depth) {
+                        result.diffuse+=weight*f.diffuse*scale;
+                        result.glossy+=weight*f.gloss*scale;
+                    } else add_light(result,weight*scale*(f.diffuse+f.gloss),diffuse_part);
+                }
+            } else if (!((uint(aether.mode.y) & 32u) != 0u && aether.mode.x > 0.5f && int(aether.mode.x + 0.5f) != 2 &&
+                         int(aether.mode.x + 0.5f) != 5)) {
+                float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
+                Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,(uint(aether.mode.y)&64u)!=0);
+                if (!depth) {
+                    result.diffuse+=weight*f.diffuse*(1-water);
+                    result.glossy+=weight*f.gloss*(1-water);
+                } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
+            }
         }
 #endif
         if (last) break;

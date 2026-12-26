@@ -532,7 +532,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
-            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && aether.micro.z>0.f && !atPane) {
+            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && aether.micro.z>0.f && !atPane) {
                 float2 chord = air_chord(cam,r.origin,r.direction,INFINITY);
                 float stop = min(end,chord.y);
                 if (stop>chord.x) {
@@ -559,7 +559,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
                                 weight,reflected,mx,pitch);
                 volume+=mirrorShare*reflected;
-            } else weight*=thermal_shadow(hot,cam,r.origin,r.direction,end,time,u);
+            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
         }
         if (has_cryo && !scatter) weight*=exp(-cryo_tau(cold,r.origin,r.direction,end));
 #endif

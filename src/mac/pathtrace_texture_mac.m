@@ -13,6 +13,11 @@ enum {
     MatExtSlot=FirstImage+MapSlots,
     MediumSlot=MatExtSlot+1,
     FirstVolume=MediumSlot+1,
+    PlumeTableSlot=FirstVolume+BS_VOL3D_MAX_COUNT,
+    PlumeEmbersSlot=PlumeTableSlot+1,
+    FirstPlumeTex=PlumeEmbersSlot+1,
+    PlumeTexSlots=BS_PLUME_MAX*BsPlumeTexPerSlot,
+    FirstPlumeLut=FirstPlumeTex+PlumeTexSlots,
 };
 static const size_t kMaxPendingBytes = 128u << 20;
 static NSData *source;
@@ -20,7 +25,10 @@ static uint64_t mapsGen;
 static uint32_t offsets[BS_MAP_MAX_COUNT], count;
 static id<MTLArgumentEncoder> layout;
 static id<MTLBuffer> table;
-static id<MTLBuffer> matExtBuf, mediumBuf;
+static id<MTLBuffer> matExtBuf, mediumBuf, plumeTableBuf, plumeEmbersBuf;
+static id<MTLTexture> plumeStrong[PlumeTexSlots + BS_PLUME_MAX];
+static id<MTLResource> __unsafe_unretained plumeResident[PlumeTexSlots + BS_PLUME_MAX];
+static NSUInteger plumeResidentCount;
 static id<MTLSamplerState> samplers[BS_MAP_BIND_MODES];
 static id<MTLTexture> energy, textures[MapSlots], volTextures[BS_VOL3D_MAX_COUNT];
 static uint32_t volMapIndex[BS_VOL3D_MAX_COUNT], volCount;
@@ -106,7 +114,23 @@ static bool setup(char *err,size_t cap) {
     vt.dataType=MTLDataTypeTexture;
     vt.textureType=MTLTextureType3D;
     vt.arrayLength=BS_VOL3D_MAX_COUNT;
-    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt]];
+    MTLArgumentDescriptor *pt=[MTLArgumentDescriptor argumentDescriptor];
+    pt.index=PlumeTableSlot;
+    pt.dataType=MTLDataTypePointer;
+    MTLArgumentDescriptor *pe=[MTLArgumentDescriptor argumentDescriptor];
+    pe.index=PlumeEmbersSlot;
+    pe.dataType=MTLDataTypePointer;
+    MTLArgumentDescriptor *px=[MTLArgumentDescriptor argumentDescriptor];
+    px.index=FirstPlumeTex;
+    px.dataType=MTLDataTypeTexture;
+    px.textureType=MTLTextureType3D;
+    px.arrayLength=PlumeTexSlots;
+    MTLArgumentDescriptor *pl=[MTLArgumentDescriptor argumentDescriptor];
+    pl.index=FirstPlumeLut;
+    pl.dataType=MTLDataTypeTexture;
+    pl.textureType=MTLTextureType1D;
+    pl.arrayLength=BS_PLUME_MAX;
+    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl]];
     MTLSamplerDescriptor *desc=[MTLSamplerDescriptor new];
     desc.supportArgumentBuffers=YES;
     desc.minFilter=desc.magFilter=MTLSamplerMinMagFilterLinear;
@@ -411,12 +435,59 @@ void bs_maps_set_mediums(id<MTLBuffer> buf) {
     if (layout && table) [layout setBuffer:buf offset:0 atIndex:MediumSlot];
 }
 
+void bs_maps_clear_plumes(void) {
+    plumeTableBuf=nil;
+    plumeEmbersBuf=nil;
+    for (NSUInteger i=0;i<plumeResidentCount;++i) {
+        plumeStrong[i]=nil;
+        plumeResident[i]=nil;
+    }
+    plumeResidentCount=0;
+    if (layout && table) {
+        [layout setBuffer:nil offset:0 atIndex:PlumeTableSlot];
+        [layout setBuffer:nil offset:0 atIndex:PlumeEmbersSlot];
+        for (NSUInteger i=0;i<PlumeTexSlots;++i)
+            [layout setTexture:nil atIndex:FirstPlumeTex+i];
+        for (NSUInteger i=0;i<BS_PLUME_MAX;++i)
+            [layout setTexture:nil atIndex:FirstPlumeLut+i];
+    }
+}
+
+void bs_maps_set_plumes(id<MTLBuffer> tableBuf, id<MTLBuffer> embersBuf, uint32_t n,
+                        id<MTLTexture> __unsafe_unretained const *tex3d,
+                        id<MTLTexture> __unsafe_unretained const *lut1d) {
+    bs_maps_clear_plumes();
+    if (!tableBuf || n == 0u || !layout || !table) return;
+    if (n > BS_PLUME_MAX) n = BS_PLUME_MAX;
+    plumeTableBuf=tableBuf;
+    plumeEmbersBuf=embersBuf;
+    [layout setBuffer:tableBuf offset:0 atIndex:PlumeTableSlot];
+    [layout setBuffer:embersBuf offset:0 atIndex:PlumeEmbersSlot];
+    for (uint32_t i=0;i<n*BsPlumeTexPerSlot;++i) {
+        id<MTLTexture> tx=tex3d[i];
+        if (!tx) continue;
+        [layout setTexture:tx atIndex:FirstPlumeTex+i];
+        plumeStrong[plumeResidentCount]=tx;
+        plumeResident[plumeResidentCount++]=tx;
+    }
+    for (uint32_t i=0;i<n;++i) {
+        id<MTLTexture> tx=lut1d[i];
+        if (!tx) continue;
+        [layout setTexture:tx atIndex:FirstPlumeLut+i];
+        plumeStrong[plumeResidentCount]=tx;
+        plumeResident[plumeResidentCount++]=tx;
+    }
+}
+
 void bs_maps_bind(id<MTLComputeCommandEncoder> ce) {
     NSCAssert(pendingCount == 0 && !pendingCb, @"bs_maps_bind called with unflushed textures");
     [ce setBuffer:table offset:0 atIndex:6];
     if (residentCount > 0) [ce useResources:residentRaw count:residentCount usage:MTLResourceUsageRead];
     if (matExtBuf) [ce useResource:matExtBuf usage:MTLResourceUsageRead];
     if (mediumBuf) [ce useResource:mediumBuf usage:MTLResourceUsageRead];
+    if (plumeTableBuf) [ce useResource:plumeTableBuf usage:MTLResourceUsageRead];
+    if (plumeEmbersBuf) [ce useResource:plumeEmbersBuf usage:MTLResourceUsageRead];
+    if (plumeResidentCount > 0) [ce useResources:plumeResident count:plumeResidentCount usage:MTLResourceUsageRead];
 }
 
 NSString *bs_trace_maps(void) {

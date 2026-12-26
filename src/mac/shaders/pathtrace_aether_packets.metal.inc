@@ -23,9 +23,29 @@ inline float3 ae_launch(AeExhaust e,float3 u,thread float3 &p) {
 // even on intervals the sampled packet crosses without a hit. In tenuous
 // spray this reduces the all-or-nothing variance of a collision counter.
 // Combine adjacent intervals in one lighting voxel at their mean distance.
-inline void ae_score(device atomic_float *sum,device const Object *obj,constant AetherUni &au,
+// Saturating Q16.16 unsigned deposit (matching pathtrace_photon.metal.inc).
+// Non-negative saturating integer addition is associative and commutative, so
+// accumulation stays bit-identical across GPU thread schedules; deterministic
+// per-packet jitter in [0, 1) provides unbiased stochastic rounding for dim hits.
+inline void ae_deposit_q16(device atomic_uint *dst, float value, float jitter) {
+    if (!(value > 0.f)) return;
+    uint step = uint(min(value, 65000.f) * 65536.f + jitter);
+    if (!step) return;
+    uint old = atomic_load_explicit(dst, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(dst, &old, old + min(~old, step),
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+inline float ae_score_jitter(uint key) {
+    key = (key ^ (key >> 16)) * 0x7feb352du;
+    key = (key ^ (key >> 15)) * 0x846ca68bu;
+    key ^= key >> 16;
+    return float(key >> 8) * 0x1p-24f;
+}
+
+inline void ae_score(device atomic_uint *sum,device const Object *obj,constant AetherUni &au,
                      float3 W,float3 p,float3 d,float3 eye,float3 lobes,float time,
-                     uint base,float probability,float moment) {
+                     uint base,float probability,float moment,uint tag) {
     if (probability==0) return;
     float t=moment/probability;
     W*=probability*exp(-ae_ex_tau(obj,au,p,d,t,time));
@@ -36,10 +56,14 @@ inline void ae_score(device atomic_float *sum,device const Object *obj,constant 
     float f=ae_spike(lobes);
     float g=f>0 ? lobes.x/(1+lobes.x) : lobes.x;
     float phase=mix((1-f)*ae_hg(mu,g),ae_hg(mu,lobes.y),lobes.z);
+    // Split signed luminance moment M into M+ (3..5) and M- (6..8) so every
+    // lane uses strictly associative non-negative saturating Q16.16 addition.
     for (uint j=0;j<3;j++) {
-        atomic_fetch_add_explicit(sum+base+j,W[j],memory_order_relaxed);
-        atomic_fetch_add_explicit(sum+base+3+j,M[j],memory_order_relaxed);
-        atomic_fetch_add_explicit(sum+base+6+j,W[j]*phase,memory_order_relaxed);
+        uint h = tag ^ (base * 0x9e3779b1u) ^ (j * 0x85ebca77u);
+        ae_deposit_q16(sum+base+j, W[j], ae_score_jitter(h));
+        if (M[j] >= 0.f) ae_deposit_q16(sum+base+3+j, M[j], ae_score_jitter(h ^ 0x27d4eb2fu));
+        else             ae_deposit_q16(sum+base+6+j, -M[j], ae_score_jitter(h ^ 0x27d4eb2fu));
+        ae_deposit_q16(sum+base+9+j, W[j]*phase, ae_score_jitter(h ^ 0x165667b1u));
     }
 }
 
@@ -49,7 +73,7 @@ inline void ae_score(device atomic_float *sum,device const Object *obj,constant 
 // after direct scattering. Unlike a local diffusion step,
 // these flights cross dry gaps and keep the two droplet lobes separate.
 kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni &au [[buffer(1)]],
-                            device const Object *obj [[buffer(2)]],device atomic_float *sum [[buffer(3)]],
+                            device const Object *obj [[buffer(2)]],device atomic_uint *sum [[buffer(3)]],
                             primitive_acceleration_structure walls [[buffer(4)]],
                             Grid volume [[texture(0)]],Grid maj [[texture(1)]],
                             uint3 i [[thread_position_in_grid]],uint3 size [[threads_per_grid]]) {
@@ -62,7 +86,8 @@ kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni
     rng=(rng^(rng>>15))*0x846ca68bu;
     rng=(rng^(rng>>16))|1u;
     float time=s.solver.z;
-    uint columns=uint(au.micro.x);
+    uint columns=min(uint(au.micro.x),4u);
+    if (columns==0u) return;
     AeExhaust e=ae_pose(obj[uint(au.pt0Pos[id%columns])],time);
     float3 p;
     uint count=(n+columns-1-id%columns)/columns;
@@ -125,9 +150,10 @@ kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni
             float tau=ae_density_unit(au)*h*float(volume.sample(ae_lin,tex,level(0.f)).x);
             if (order>=2 && tau>0) {
                 uint3 k=min(uint3(mid*float3(cells)),cells-1);
-                uint base=9*(k.x+cells.x*(k.y+cells.y*k.z));
+                uint base=12*(k.x+cells.x*(k.y+cells.y*k.z));
                 if (base!=voxel) {
-                    ae_score(sum,obj,au,W,p,d,eye,lobes,time,voxel,probability,moment);
+                    ae_score(sum,obj,au,W,p,d,eye,lobes,time,voxel,probability,moment,
+                             id ^ (uint(order) * 0xc2b2ae35u) ^ (uint(s.solver.z) * 0x27d4eb2du));
                     voxel=base;
                     probability=0; moment=0;
                 }
@@ -147,7 +173,8 @@ kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni
             t+=h;
             flight-=tau;
         }
-        ae_score(sum,obj,au,W,p,d,eye,lobes,time,voxel,probability,moment);
+        ae_score(sum,obj,au,W,p,d,eye,lobes,time,voxel,probability,moment,
+                 id ^ (uint(order) * 0xc2b2ae35u) ^ (uint(s.solver.z) * 0x27d4eb2du));
         if (t>=end) return;
         W*=exp(-ae_ex_tau(obj,au,p,d,t,time));
         p+=d*t;

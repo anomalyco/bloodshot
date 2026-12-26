@@ -117,7 +117,8 @@ static bool ae_coupled_solve(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *s
     if (!levels) { bs_err_set(err, cap, "AetherVol: coupled lighting allocation failed"); return false; }
     BsAeDiffusion *g = &g_aeCoupled.diff[0];
     bool walk = ((unsigned)au->mode.y & BsPlumeImpact) && au->micro.x > 0 && au->mode.x != 2;
-    NSUInteger bytes = walk ? w * h * d * 9 * sizeof(float) : 4;
+    // 12 Q16.16 atomic_uint lanes per voxel: W.rgb, M+.xyz, M-.xyz, (W*phase).rgb.
+    NSUInteger bytes = walk ? w * h * d * 12 * sizeof(uint32_t) : 4;
     id<MTLDevice> dev = bs_metal_device();
     if (g_aeCoupled.pktDev != dev || !g_aeCoupled.pktBuf || g_aeCoupled.pktBuf.length < bytes) {
         g_aeCoupled.pktDev = dev;
@@ -138,13 +139,13 @@ static bool ae_coupled_solve(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *s
             if (!bl) return false;
             [bl fillBuffer:packets range:NSMakeRange(0, bytes) value:0];
             [bl endEncoding];
-            // 2^26 paths per endpoint. The nine channels store incident
-            // RGB, its luminance moment, and RGB toward the camera.
+            // 2^26 paths per endpoint. Twelve Q16.16 unsigned channels store
+            // incident RGB, split positive/negative luminance moment, and eye RGB.
             if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                     .pass = AeExhaustWalk, .w = 256, .h = 512, .d = 512,
                     .b0 = &box, .l0 = sizeof(box), .b1 = au, .l1 = sizeof(*au),
                     .b2 = frame->objects, .b3 = packets, .walls = frame->plumeWalls,
-                    .texList = @[sp->volume, g_ae.maj],
+                    .texList = @[sp->volume, ae_slot()->maj],
                 }, err, cap)) return false;
         }
         for (int k = 1; k <= 4; ++k) {
@@ -178,7 +179,7 @@ static bool ae_coupled_solve(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *s
                ae_dispatch(cb, &(BsAeDispatchSpec){
                    .pass = AeMultiCascade, .w = 2 * w, .h = 2 * h, .d = 2 * d,
                    .b0 = &box, .l0 = sizeof(box), .b1 = au, .l1 = sizeof(*au),
-                   .texList = @[g_ae.dMip, g_ae.shL0, g_ae.shDir, sp->bodyA, sp->bodyB, sp->scatter, g_ae.outDir],
+                   .texList = @[g_ae.dMip, g_ae.shL0, g_ae.shDir, sp->bodyA, sp->bodyB, sp->scatter, ae_slot()->outDir],
                }, err, cap);
     }
     if (!ae_dispatch(cb, &(BsAeDispatchSpec){
@@ -186,7 +187,7 @@ static bool ae_coupled_solve(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *s
             .b0 = &box, .l0 = sizeof(box), .b1 = au, .l1 = sizeof(*au),
             .texList = @[g_aeCoupled.orders[0], g_aeCoupled.orders[1], g_aeCoupled.orders[2],
                          g_aeCoupled.orders[3], g_aeCoupled.fluence, sp->bodyA, sp->bodyB,
-                         sp->scatter, g_ae.outDir],
+                         sp->scatter, ae_slot()->outDir],
         }, err, cap)) return false;
     for (int i = 0; i < 4; ++i)
         frame->steam[i] = g_aeCoupled.orders[i];

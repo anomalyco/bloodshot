@@ -402,7 +402,7 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
     float3 filter=visibility(scene,objects,bank,start,l,d,time,fiber_exit(scene,objects,m,start,l,d,time,2u),0u,
         has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u);
     if (peak(filter)<=0) return none;
-    float through=thermal_shadow(hot,cam,start,l,d,time,uniform01(seed.x));
+    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x));
     if (has_cryo) through*=exp(-cryo_tau(cold,start,l,d));
     float3 flux=filter*glow.power.xyz*through*transmittance(cam,start,l,d,seed)/(d2+radius2);
     Response f=evaluate(m,v,l);
@@ -490,7 +490,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     if (peak(filter)==0) return none;
 #if !BS_SURFACE_ONLY
     if (has_thermal && !is_null_texture(hot))
-        filter*=thermal_shadow(hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
+        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
     if (has_cryo) filter*=exp(-cryo_tau(cold,pos,pick.dir,pick.distance));
 #endif
     float3 scale=filter*((W*corona)*transmittance(cam,pos,pick.dir,pick.distance,airKey));

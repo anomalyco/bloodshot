@@ -21,15 +21,56 @@ typedef struct {
     simd_float4 sunDir;  // to-sun unit xyz, sun_enabled (1/0)
     simd_float4 sunRad;  // directional sun irradiance rgb, pad
     simd_float4 skyRad;  // upper sky ambient rgb, pad
-    simd_float4 gndRad;  // lower ground bounce rgb, w = active exclusion box count (0..4)
+    simd_float4 gndRad;  // lower ground bounce rgb, w = active exclusion box count (0..16)
     simd_float4 pt0Pos;  // primary point/fire light pos xyz, softening2 (0 = off)
     simd_float4 pt0Flux; // primary point/fire light flux rgb, pad
     simd_float4 pt1Pos;  // secondary point/fire light pos xyz, softening2 (0 = off)
     simd_float4 pt1Flux; // secondary point/fire light flux rgb, pad
     simd_float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
-    simd_float4 excl[BS_EXCLUDE_BOX_MAX * 4]; // 4 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
+    simd_float4 excl[BS_EXCLUDE_BOX_MAX * 4]; // 16 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
 } BsAetherUni;
-static_assert(sizeof(BsAetherUni) == 448, "BsAetherUni must match both Metal libraries");
+static_assert(sizeof(BsAetherUni) == 1216 && sizeof(BsAetherUni) < 4096,
+              "BsAetherUni must match both Metal libraries");
+
+// Per-plume GPU descriptor bound via MapBank when a frame contains 2..BS_PLUME_MAX plumes.
+// Scene-wide exclusion boxes stay once in BsAetherUni.excl (buffer 18).
+enum {
+    BsPlumeTexHot = 0,
+    BsPlumeTexSoot = 1,
+    BsPlumeTexSootDir = 2,
+    BsPlumeTexMaj = 3,
+    BsPlumeTexR5Ord = 4,
+    BsPlumeTexPerSlot = 5,
+    BsPlumeFlagSootDir = 1u << 0,
+    BsPlumeFlagMaj = 1u << 1,
+    BsPlumeFlagR5Ord = 1u << 2,
+    BsPlumeFlagR5Lut = 1u << 3,
+    BsPlumeFlagEmbers = 1u << 4,
+};
+typedef struct {
+    simd_float4 center;   // world box center xyz, 1
+    simd_float4 extent;   // world box half-size xyz, 0
+    simd_float4 mode;     // render_mode, solver_flags, max_bounces, majorant_max
+    simd_float4 albedo;   // spectral omega0 rgb, hg anisotropy g
+    simd_float4 optics;   // droplet_um, curl_detail, extinction_scale, time_s
+    simd_float4 sunDir;   // to-sun unit xyz, sun_enabled
+    simd_float4 sunRad;   // directional sun irradiance rgb, staticVol (1/0)
+    simd_float4 skyRad;   // upper sky ambient rgb, r5 g1
+    simd_float4 gndRad;   // lower ground bounce rgb, exclCount
+    simd_float4 pt0Pos;   // primary point light xyz, softening2
+    simd_float4 pt0Flux;  // primary point light flux rgb, pad
+    simd_float4 pt1Pos;   // secondary point light xyz, softening2
+    simd_float4 pt1Flux;  // secondary point light flux rgb, pad
+    simd_uint4 meta;      // x = texFlags, y = emberOffset (CoalLight), z = emberCount, w = pad
+} BsPlumeGpuDesc;
+static_assert(sizeof(BsPlumeGpuDesc) == 224 && alignof(BsPlumeGpuDesc) == 16,
+              "BsPlumeGpuDesc must match MSL PlumeGpuDesc");
+typedef struct {
+    simd_uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
+    BsPlumeGpuDesc slot[BS_PLUME_MAX];
+} BsPlumeTable;
+static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 224,
+              "BsPlumeTable must match MSL PlumeTable");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.
 enum { BsCryoMax = 32 };
@@ -67,6 +108,7 @@ typedef struct {
     id<MTLTexture> steam[6];  // rest A/B at open and close, Worley LUT, local light direction
     id<MTLTexture> primary; // optional first surface distance + volume transmittance
     BsAetherUni aether;
+    uint32_t plumeCount;
     BsAccel plumeWalls;
     BsCryoSet cryo;
     id<MTLBuffer> embers, burnVertices, groomIndices;
@@ -374,6 +416,10 @@ bool bs_maps_mat_ext(const BsMatExt *ext,char *err,size_t cap);
 bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap);
 void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);
+void bs_maps_set_plumes(id<MTLBuffer> tableBuf, id<MTLBuffer> embersBuf, uint32_t count,
+                        id<MTLTexture> __unsafe_unretained const *tex3d,
+                        id<MTLTexture> __unsafe_unretained const *lut1d);
+void bs_maps_clear_plumes(void);
 bool bs_maps_flush(char *err,size_t cap);
 void bs_maps_discard(void);
 void bs_maps_bind(id<MTLComputeCommandEncoder> ce);

@@ -131,7 +131,8 @@ enum BsDrawPlumeSlot {
 // Exclude box: affine pose 0..15, local half sizes 16..18, outer feather 72.
 enum {
     BS_PLUME_EXHAUST = -1, BS_PLUME_STEAM_BOX = -2, BS_PLUME_EXCLUDE_BOX = -3,
-    BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8, BS_EXCLUDE_BOX_MAX = 4,
+    BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8, BS_EXCLUDE_BOX_MAX = 16,
+    BS_PLUME_MAX = 16,
 };
 
 enum BsPlumeSolverFlag {

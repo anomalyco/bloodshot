@@ -18,9 +18,24 @@ static_assert(sizeof(R5DiffUni) == 112 && alignof(R5DiffUni) == 16 &&
               "R5DiffUni must match MSL R5DiffUni");
 
 static id<MTLComputePipelineState> g_r5[R5Count];
-static id<MTLTexture> g_sigL, g_ptsE1, g_e2, g_e3, g_e4, g_sky, g_outOrd, g_lut;
+typedef struct {
+    id<MTLTexture> outOrd, lut;
+    float lutDroplet, lutG, lutG1;
+    bool lutValid;
+} BsR5Slot;
+static id<MTLTexture> g_sigL, g_ptsE1, g_e2, g_e3, g_e4, g_sky;
 static id<MTLTexture> g_phi[R5Levels][2], g_rhs[R5Levels], g_coef[R5Levels];
-static float g_lutDroplet = -99.0f, g_lutG = -99.0f, g_lutG1 = 0.0f;
+static BsR5Slot g_r5Slots[BS_PLUME_MAX];
+static unsigned g_r5Active = 0;
+
+void bs_aether_r5_select_slot(unsigned slot) {
+    g_r5Active = slot < BS_PLUME_MAX ? slot : 0u;
+}
+
+void bs_aether_r5_forget_slot(unsigned slot) {
+    if (slot >= BS_PLUME_MAX) return;
+    g_r5Slots[slot] = (BsR5Slot){0};
+}
 
 void bs_aether_r5_forget(void) {
     g_sigL = nil;
@@ -29,15 +44,12 @@ void bs_aether_r5_forget(void) {
     g_e3 = nil;
     g_e4 = nil;
     g_sky = nil;
-    g_outOrd = nil;
-    g_lut = nil;
+    for (unsigned s = 0; s < BS_PLUME_MAX; ++s)
+        g_r5Slots[s] = (BsR5Slot){0};
     for (int l = 0; l < R5Levels; ++l) {
         g_phi[l][0] = nil; g_phi[l][1] = nil;
         g_rhs[l] = nil; g_coef[l] = nil;
     }
-    g_lutDroplet = -99.0f;
-    g_lutG = -99.0f;
-    g_lutG1 = 0.0f;
 }
 
 NSString *bs_aether_r5_msl(void) {
@@ -89,8 +101,9 @@ static double r5_draine_d(double u, double g, double a) {
 }
 
 static bool r5_ensure_lut(float dropletUm, float gIn, float *outG1, char *err, size_t cap) {
-    if (g_lut && fabsf(dropletUm - g_lutDroplet) < 1e-4f && fabsf(gIn - g_lutG) < 1e-4f) {
-        *outG1 = g_lutG1;
+    BsR5Slot *sl = &g_r5Slots[g_r5Active];
+    if (sl->lut && sl->lutValid && fabsf(dropletUm - sl->lutDroplet) < 1e-4f && fabsf(gIn - sl->lutG) < 1e-4f) {
+        *outG1 = sl->lutG1;
         return true;
     }
     double aL[R5LMax + 1] = {0};
@@ -138,20 +151,21 @@ static bool r5_ensure_lut(float dropletUm, float gIn, float *outG1, char *err, s
         for (int j = 0; j < 4; ++j)
             lut[4 * k + j] = (float)fmax(0.0, s[j] / (4.0 * M_PI));
     }
-    if (!g_lut) {
+    if (!sl->lut) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
         td.textureType = MTLTextureType1D;
         td.width = R5LutW;
         td.pixelFormat = MTLPixelFormatRGBA32Float;
         td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageShaderRead;
-        g_lut = [bs_metal_device() newTextureWithDescriptor:td];
-        if (!g_lut) { bs_err_set(err, cap, "AetherVol R5: phase LUT allocation failed"); return false; }
+        sl->lut = [bs_metal_device() newTextureWithDescriptor:td];
+        if (!sl->lut) { bs_err_set(err, cap, "AetherVol R5: phase LUT allocation failed"); return false; }
     }
-    [g_lut replaceRegion:MTLRegionMake1D(0, R5LutW) mipmapLevel:0 withBytes:lut bytesPerRow:R5LutW * 16];
-    g_lutDroplet = dropletUm;
-    g_lutG = gIn;
-    g_lutG1 = (float)aL[1];
-    *outG1 = g_lutG1;
+    [sl->lut replaceRegion:MTLRegionMake1D(0, R5LutW) mipmapLevel:0 withBytes:lut bytesPerRow:R5LutW * 16];
+    sl->lutDroplet = dropletUm;
+    sl->lutG = gIn;
+    sl->lutG1 = (float)aL[1];
+    sl->lutValid = true;
+    *outG1 = sl->lutG1;
     return true;
 }
 
@@ -178,7 +192,7 @@ bool bs_aether_r5_init(id<MTLLibrary> lib, const BsFireBox *box, char *err, size
         !r5_tex(&g_e3, lw, lh, ld, MTLPixelFormatR16Float) ||
         !r5_tex(&g_e4, lw, lh, ld, MTLPixelFormatR16Float) ||
         !r5_tex(&g_sky, lw, lh, ld, MTLPixelFormatR16Float) ||
-        !r5_tex(&g_outOrd, lw, lh, ld, MTLPixelFormatRGBA16Float)) goto oom;
+        !r5_tex(&g_r5Slots[g_r5Active].outOrd, lw, lh, ld, MTLPixelFormatRGBA16Float)) goto oom;
     NSUInteger cw = lw, ch = lh, cd = ld;
     for (int l = 0; l < R5Levels; ++l) {
         if (!r5_tex(&g_phi[l][0], cw, ch, cd, MTLPixelFormatRGBA16Float) ||
@@ -256,7 +270,7 @@ bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *sp, char 
                        R5_TEX(g_phi[l][s&1], g_rhs[l], g_coef[l], g_phi[l][1-(s&1)]));
         }
     }
-    r5_enc(ce, R5PackOrd, lw, lh, ld, NULL, 0, NULL, 0, nil, NULL, 0, R5_TEX(g_sigL, g_e2, g_e3, g_e4, g_outOrd));
+    r5_enc(ce, R5PackOrd, lw, lh, ld, NULL, 0, NULL, 0, nil, NULL, 0, R5_TEX(g_sigL, g_e2, g_e3, g_e4, g_r5Slots[g_r5Active].outOrd));
     NSUInteger fw = (NSUInteger)box->grid.x, fh = (NSUInteger)box->grid.y, fd = (NSUInteger)box->grid.z;
     r5_enc(ce, R5PackFull, fw, fh, fd, box, sizeof(*box), au, sizeof(*au), nil, NULL, 0,
            R5_TEX(g_sigL, g_phi[0][0], g_ptsE1, g_sky, sp->bodyA, sp->bodyB, sp->scatter, sp->outDir));
@@ -265,8 +279,8 @@ bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *sp, char 
 }
 
 void bs_aether_r5_get_textures(id<MTLTexture> __strong *outOrd, id<MTLTexture> __strong *outLut) {
-    if (outOrd) *outOrd = g_outOrd;
-    if (outLut) *outLut = g_lut;
+    if (outOrd) *outOrd = g_r5Slots[g_r5Active].outOrd;
+    if (outLut) *outLut = g_r5Slots[g_r5Active].lut;
 }
 
 #pragma GCC visibility pop

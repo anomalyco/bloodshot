@@ -24,7 +24,7 @@ kernel void ae_coupled_refine(constant FireBox &s [[buffer(0)]],constant AetherU
     float3 p=s.lo.xyz+uv*s.span.xyz;
     float medium=0, absorber=0;
     if (au.micro.y>0) {
-        for (uint j=0;j<uint(au.micro.y);++j) {
+        for (uint j=0;j<min(uint(au.micro.y),8u);++j) {
             uint slot=uint(j<4 ? au.pt0Flux[j] : au.pt1Pos[j-4]);
             device const Object &box=obj[slot];
             // Cell-average each box analytically. A moving subcell sheet
@@ -438,7 +438,7 @@ kernel void ae_cluster_steam(constant FireBox &s [[buffer(0)]], constant AetherU
     if (any(group >= n)) return;
     if (uint(au.mode.y)&64u) {
         uint id=(group.z*n.y+group.y)*n.x+group.x;
-        uint columns=uint(au.micro.x);
+        uint columns=min(uint(au.micro.x),4u);
         uint strata=columns ? min(16u,(n.x*n.y*n.z)/(2u*columns)) : 0;
         uint reserve=strata*columns;
         lights[id]=id<reserve ? ae_column_cluster(objects,au,id,strata) :

@@ -38,19 +38,19 @@ inline float3 ae_density_grad(ThermalGrid map, float3 uvp, float3 uvH, float3 in
 }
 
 // Fast 3D Amanatides-Woo DDA ratio tracking through the 8^3 super-voxel majorant grid!
-inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
-                         float3 p, float3 d, float maxDist, float time, thread uint &rng, bool staticVol = false) {
-    float2 rngT = air_chord(cam, p, d, maxDist);
+inline float ae_ratio_tr_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE,
+                             float3 p, float3 d, float maxDist, float time, thread uint &rng, bool staticVol = false) {
+    float2 rngT = ae_box_chord(boxC, boxE, p, d, maxDist);
     if (rngT.y <= rngT.x) return 1.0f;
-    float3 span = 2.0f * cam.extent.xyz;
+    float3 span = 2.0f * boxE;
     int3 md = int3(maj.get_width(), maj.get_height(), maj.get_depth());
-    float3 u0 = clamp(grid_uv(cam, p + d * rngT.x), 1e-5f, 1.0f - 1e-5f);
+    float3 u0 = clamp(ae_box_uv(boxC, boxE, p + d * rngT.x), 1e-5f, 1.0f - 1e-5f);
     int3 cell = clamp(int3(u0 * float3(md)), int3(0), md - 1);
     int3 step = select(int3(-1), int3(1), d >= 0.0f);
     float3 invD = select(float3(-1e9f), float3(1e9f), d >= 0.0f);
     invD = select(invD, 1.0f / d, abs(d) > 1e-8f);
     float3 csz = span / float3(md);
-    float3 nextB = (float3(cell) + select(float3(0.0f), float3(1.0f), d >= 0.0f)) * csz - span * 0.5f + cam.aerosol.xyz;
+    float3 nextB = (float3(cell) + select(float3(0.0f), float3(1.0f), d >= 0.0f)) * csz - span * 0.5f + boxC;
     float3 tMax = (nextB - p) * invD;
     float3 tDelta = abs(csz * invD);
 
@@ -65,7 +65,7 @@ inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
             for (int k = 0; k < 24; ++k) {
                 tc -= log(max(1e-6f, 1.0f - ae_u01(rng))) / smaj;
                 if (tc >= tNext) break;
-                float sig = ae_thermal_at(map, grid_uv(cam, p + d * tc), time, staticVol).a;
+                float sig = ae_thermal_at(map, ae_box_uv(boxC, boxE, p + d * tc), time, staticVol).a;
                 T *= clamp(1.0f - sig / smaj, 0.0f, 1.0f);
                 if (T < 0.002f) return 0.0f;
             }
@@ -79,15 +79,20 @@ inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
     return T;
 }
 
+inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
+                         float3 p, float3 d, float maxDist, float time, thread uint &rng, bool staticVol = false) {
+    return ae_ratio_tr_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, p, d, maxDist, time, rng, staticVol);
+}
+
 // Next-Event Estimation at a volume scatter vertex (directional sun + sky + top-2 point lights).
-inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, AetherUni au,
-                     AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol) {
+inline float3 ae_nee_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
+                         AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol) {
     float3 sum = float3(0.0f);
     if (au.sunDir.w > 0.5f) {
         float3 sd = au.sunDir.xyz;
         float ph = ae_phase_eval_p(dot(rd, sd), phase, relax);
         if (ph > 1e-6f) {
-            float tr = ae_ratio_tr(map, maj, cam, p, sd, INFINITY, time, rng, staticVol);
+            float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, sd, INFINITY, time, rng, staticVol);
             sum += au.sunRad.rgb * (ph * tr);
         }
     }
@@ -97,7 +102,7 @@ inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, Aet
         float invD = rsqrt(max(d2, 1e-6f));
         float3 ld = dl * invD;
         float dist = max(d2, 1e-6f) * invD;
-        float tr = ae_ratio_tr(map, maj, cam, p, ld, dist, time, rng, staticVol);
+        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol);
         sum += au.pt0Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt0Pos.w, 0.25f)));
     }
     if (au.pt1Pos.w > 0.0f) {
@@ -106,32 +111,37 @@ inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, Aet
         float invD = rsqrt(max(d2, 1e-6f));
         float3 ld = dl * invD;
         float dist = max(d2, 1e-6f) * invD;
-        float tr = ae_ratio_tr(map, maj, cam, p, ld, dist, time, rng, staticVol);
+        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol);
         sum += au.pt1Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt1Pos.w, 0.25f)));
     }
     // Single unbiased phase-weighted / uniform-sphere sky + ground sample (exact 1/(4*pi) pdf, zero pole bias!)
     float3 ambD = ae_scatter_dir(float3(0, 1, 0), 2.0f * ae_u01(rng) - 1.0f, 2.0f * pi * ae_u01(rng));
-    float trA = ae_ratio_tr(map, maj, cam, p, ambD, INFINITY, time, rng, staticVol);
+    float trA = ae_ratio_tr_box(map, maj, boxC, boxE, p, ambD, INFINITY, time, rng, staticVol);
     float3 ambC = (ambD.y >= 0.0f) ? au.skyRad.rgb : au.gndRad.rgb;
     sum += ambC * (ae_phase_eval_p(dot(rd, ambD), phase, relax) * trA * 4.0f * pi);
     return sum;
 }
+inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, constant AetherUni &au,
+                     AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol) {
+    return ae_nee_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, ae_light_from_uni(au),
+                      phase, p, rd, time, relax, rng, staticVol);
+}
 
 // Delta tracking through the 8^3 super-voxel majorant grid; returns true if real scatter occurred at tHit.
-inline bool ae_delta_track(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
-                           float3 p, float3 d, float end, float time, thread uint &rng,
-                           thread float &tHit, thread float4 &cellHit, bool staticVol = false) {
-    float2 rngT = air_chord(cam, p, d, end);
+inline bool ae_delta_track_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE,
+                               float3 p, float3 d, float end, float time, thread uint &rng,
+                               thread float &tHit, thread float4 &cellHit, bool staticVol = false) {
+    float2 rngT = ae_box_chord(boxC, boxE, p, d, end);
     if (rngT.y <= rngT.x) return false;
-    float3 span = 2.0f * cam.extent.xyz;
+    float3 span = 2.0f * boxE;
     int3 md = int3(maj.get_width(), maj.get_height(), maj.get_depth());
-    float3 u0 = clamp(grid_uv(cam, p + d * rngT.x), 1e-5f, 1.0f - 1e-5f);
+    float3 u0 = clamp(ae_box_uv(boxC, boxE, p + d * rngT.x), 1e-5f, 1.0f - 1e-5f);
     int3 cell = clamp(int3(u0 * float3(md)), int3(0), md - 1);
     int3 step = select(int3(-1), int3(1), d >= 0.0f);
     float3 invD = select(float3(-1e9f), float3(1e9f), d >= 0.0f);
     invD = select(invD, 1.0f / d, abs(d) > 1e-8f);
     float3 csz = span / float3(md);
-    float3 nextB = (float3(cell) + select(float3(0.0f), float3(1.0f), d >= 0.0f)) * csz - span * 0.5f + cam.aerosol.xyz;
+    float3 nextB = (float3(cell) + select(float3(0.0f), float3(1.0f), d >= 0.0f)) * csz - span * 0.5f + boxC;
     float3 tMax = (nextB - p) * invD;
     float3 tDelta = abs(csz * invD);
 
@@ -145,7 +155,7 @@ inline bool ae_delta_track(ThermalGrid map, ThermalGrid maj, constant Camera &ca
             for (int k = 0; k < 32; ++k) {
                 tc -= log(max(1e-6f, 1.0f - ae_u01(rng))) / smaj;
                 if (tc >= tNext) break;
-                float4 c = ae_thermal_at(map, grid_uv(cam, p + d * tc), time, staticVol);
+                float4 c = ae_thermal_at(map, ae_box_uv(boxC, boxE, p + d * tc), time, staticVol);
                 if (ae_u01(rng) * smaj < c.a) {
                     tHit = tc;
                     cellHit = c;
@@ -160,6 +170,12 @@ inline bool ae_delta_track(ThermalGrid map, ThermalGrid maj, constant Camera &ca
         if (any(cell < 0) || any(cell >= md)) break;
     }
     return false;
+}
+
+inline bool ae_delta_track(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
+                           float3 p, float3 d, float end, float time, thread uint &rng,
+                           thread float &tHit, thread float4 &cellHit, bool staticVol = false) {
+    return ae_delta_track_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, p, d, end, time, rng, tHit, cellHit, staticVol);
 }
 
 inline float ae_fine_g3(float3 p) {
@@ -182,9 +198,9 @@ inline float ae_fine_g3(float3 p) {
     float2 rw = mix(pl.xz, pl.yw, f.x);
     return mix(rw.x, rw.y, f.y);
 }
-inline float ae_fine_dtau(ThermalGrid map, constant Camera &cam, float3 p, float3 dir, float sig0, float cell2, float time,
+inline float ae_fine_dtau_box(ThermalGrid map, float3 boxC, float3 boxE, float3 p, float3 dir, float sig0, float cell2, float time,
     bool staticVol = false) {
-    float2 ch = air_chord(cam, p, dir, cell2 * 10.5f);
+    float2 ch = ae_box_chord(boxC, boxE, p, dir, cell2 * 10.5f);
     float L = max(0.0f, ch.y - max(0.0f, ch.x));
     if (L < cell2 * 0.25f) return 0.0f;
     const float edges[5] = { 0.0f, 1.0f, 3.0f, 6.0f, 10.5f };
@@ -193,12 +209,16 @@ inline float ae_fine_dtau(ThermalGrid map, constant Camera &cam, float3 p, float
         float e0 = min(edges[k] * cell2, L), e1 = min(edges[k + 1] * cell2, L);
         float w = e1 - e0;
         if (w <= 1e-6f) break;
-        float s = ae_thermal_at(map, clamp(grid_uv(cam, p + dir * (0.5f * (e0 + e1))), 0.0f, 1.0f), time, staticVol).a;
+        float s = ae_thermal_at(map, clamp(ae_box_uv(boxC, boxE, p + dir * (0.5f * (e0 + e1))), 0.0f, 1.0f), time, staticVol).a;
         tauF += s * w;
         sigEnd = s;
     }
     float tauC = 0.5f * (sig0 + sigEnd) * L;
     return clamp(tauF - tauC, -0.7f, 1.6f);
+}
+inline float ae_fine_dtau(ThermalGrid map, constant Camera &cam, float3 p, float3 dir, float sig0, float cell2, float time,
+    bool staticVol = false) {
+    return ae_fine_dtau_box(map, cam.aerosol.xyz, cam.extent.xyz, p, dir, sig0, cell2, time, staticVol);
 }
 
 // Evaluate each advected register before blending. A/B share a seed and a
@@ -295,16 +315,16 @@ inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float t
 
 // Pure R3 starts with free flight at the eye. On a shared chord the
 // first scatter is a quadrature node; continue that path at bounce one.
-inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, AetherUni au,
-                    AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
-                    bool staticVol, thread float3 &power, thread float3 &radiance) {
+inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
+                        AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
+                        bool staticVol, thread float3 &power, thread float3 &radiance) {
     int maxB = clamp(int(au.mode.z + 0.5f), 1, 256);
     float3 rp = r.origin, rd = r.direction;
     float rEnd = end;
     float3 thru = power;
     for (int b = first; b < maxB; ++b) {
         float tHit; float4 cell;
-        if (!ae_delta_track(map, maj, cam, rp, rd, rEnd, time, rng, tHit, cell, staticVol)) {
+        if (!ae_delta_track_box(map, maj, boxC, boxE, rp, rd, rEnd, time, rng, tHit, cell, staticVol)) {
             if (b == 0) return; // Primary escape: continue to geometry or sky.
             // Subsequent escapes already contributed through next-event estimation.
             power = float3(0.0f);
@@ -314,7 +334,7 @@ inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, Aeth
         if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) radiance += thru * (cell.rgb / cell.a);
         // Relax the phase anisotropy after four scatters.
         float relax = clamp(float(max(b - 3, 0)) / 6.0f, 0.0f, 0.85f);
-        float3 nee = ae_nee(map, maj, cam, au, phase, xp, rd, time, relax, rng, staticVol);
+        float3 nee = ae_nee_box(map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol);
         radiance += thru * w0 * nee;
         thru *= w0;
         // Russian roulette after bounce 4
@@ -328,6 +348,13 @@ inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, Aeth
         rEnd = INFINITY;
     }
     power = float3(0.0f);
+}
+
+inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, constant AetherUni &au,
+                    AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
+                    bool staticVol, thread float3 &power, thread float3 &radiance) {
+    ae_walk_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, ae_light_from_uni(au),
+                phase, w0, r, end, time, rng, first, staticVol, power, radiance);
 }
 
 inline float3 ae_hybrid_residual(ThermalGrid soot, ThermalGrid sootDir, float3 uvp, float3 rd) {

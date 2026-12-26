@@ -50,14 +50,18 @@ static void sweep_streams(BsFireBox *step,const BsFireJet *jets) {
 // air. Mark the crop as thermal-only; shafts and transmittance still see
 // the original infinite medium. An authored air box takes precedence.
 static const float ventDrag=.216f;
-static void vent_domain(float *c,const BsObject *source) {
+static void vent_domain_box(const BsObject *source,simd_float3 *outCenter,simd_float3 *outHalf) {
     simd_float3 d=source->base.xyz*ventDrag;
     float h=source->cone.x,r=source->medium.z;
     float side=.336f*h+9*r;
     float bottom=.58f*simd_length(d.xz)*source->finish.y+9*r;
     float top=h+3*r;
-    simd_float3 center=source->origin.xyz+simd_make_float3(.58f*d.x,.5f*(top-bottom),.58f*d.z);
-    simd_float3 half=simd_make_float3(side+.58f*fabsf(d.x),.5f*(top+bottom),side+.58f*fabsf(d.z));
+    *outCenter=source->origin.xyz+simd_make_float3(.58f*d.x,.5f*(top-bottom),.58f*d.z);
+    *outHalf=simd_make_float3(side+.58f*fabsf(d.x),.5f*(top+bottom),side+.58f*fabsf(d.z));
+}
+static void vent_domain(float *c,const BsObject *source) {
+    simd_float3 center, half;
+    vent_domain_box(source,&center,&half);
     for (int j=0;j<3;++j) {
         c[BS_CAM_AIR_BOX_X+j]=center[j];
         c[BS_CAM_AIR_BOX_HX+j]=half[j];
@@ -119,7 +123,7 @@ static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t ca
     if (idx>=BS_EXCLUDE_BOX_MAX || !isfinite(o->cone.x) || o->cone.x<0.f ||
         !isfinite(o->base.x) || !isfinite(o->base.y) || !isfinite(o->base.z) ||
         simd_reduce_min(o->base.xyz)<=0.f) {
-        bs_err_set(err,cap,"Scene3D expects up to four volume exclusion boxes with positive half sizes and nonnegative feather");
+        bs_err_set(err,cap,"Scene3D expects up to 16 volume exclusion boxes with positive half sizes and nonnegative feather");
         return false;
     }
     simd_float3 cx=o->x.xyz, cy=o->y.xyz, cz=o->z.xyz;
@@ -281,8 +285,12 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
             u->pt1Pos=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ?
                 simd_make_float4(c[BS_CAM_CLOSE_EYE_X],c[BS_CAM_CLOSE_EYE_Y],c[BS_CAM_CLOSE_EYE_Z],0) : u->pt0Flux;
         }
-        u->micro=fields->micro;
-        u->micro.w=c[BS_CAM_GPU_LIGHT_COUNT];
+        float lightCount=isfinite(c[BS_CAM_GPU_LIGHT_COUNT]) ? c[BS_CAM_GPU_LIGHT_COUNT] : 0.f;
+        u->micro=simd_make_float4(
+            fmaxf(0.f,fminf(fields->micro.x,(float)BS_EXHAUST_MAX)),
+            fmaxf(0.f,fminf(fields->micro.y,(float)BS_STEAM_BOX_MAX)),
+            0.f,
+            fmaxf(0.f,fminf(lightCount,(float)frame->count)));
         bool other=u->micro.w>0 || simd_reduce_max(zen)>0;
         u->pt1Flux.z=(fields->micro.x>0 && other) ? 2 : 1;
         u->skyRad=simd_make_float4(horiz+(impact ? frame->domeUpper : frame->domeMean),dp);
@@ -292,3 +300,74 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
         u->sunRad.w = 1.0f;
     }
 }
+
+static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool attached,
+                           bool hasAirBox,unsigned *outFlags,unsigned *outMode,bool *outCoupled,
+                           char *err,size_t cap) {
+    float age=source->cone.y, shutter=source->optic.y, resolution=source->detail.x;
+    float pitch=source->finish.y;
+    if (pitch<0 || pitch>1 || (pitch>0 && simd_length_squared(source->base.xz)<1e-8f)) {
+        bs_err_set(err,cap,"Scene3D vent needs drop/run in 0-1 and a horizontal launch velocity");
+        return false;
+    }
+    float rawFlags=source->scatter.x, rawMode=source->scatter.y;
+    float curlDetail=source->scatter.z, dropletUm=source->scatter.w;
+    if (!isfinite(rawFlags) || floorf(rawFlags)!=rawFlags || rawFlags<0.f || rawFlags>(float)BS_PLUME_SOLVER_MASK) {
+        bs_err_set(err,cap,"Scene3D plume solver flags contain unknown bits");
+        return false;
+    }
+    if (!isfinite(rawMode) || floorf(rawMode)!=rawMode || rawMode<0.f || rawMode>(float)BS_PLUME_RENDER_MAX) {
+        bs_err_set(err,cap,"Scene3D plume render mode out of range");
+        return false;
+    }
+    unsigned sflags=(unsigned)rawFlags, rmode=(unsigned)rawMode;
+    bool impact=(sflags & BsPlumeImpact)!=0;
+    if (impact && (!(sflags & BsPlumeVapor) || fields->micro.y || !isfinite(age) || age<0 ||
+                   !isfinite(shutter) || fabsf(shutter-1.f/120)>1.e-6f)) {
+        bs_err_set(err,cap,"D3 needs vapor, film time, a 1/120 s shutter and no steam boxes");
+        return false;
+    }
+    bool coupled=attached || (sflags & (BsPlumeCoupled|BsPlumeVapor));
+    if (coupled) {
+        if (rmode<(impact ? 2u : 3u) || rmode>5) {
+            bs_err_set(err,cap,"Scene3D coupled transport requires NullScatter, Hybrid or NeumannP1");
+            return false;
+        }
+        sflags |= BsPlumeCoupled|BsPlumeSteamOnly;
+    }
+    if (!isfinite(curlDetail) || curlDetail<0.f || curlDetail>3.f || (curlDetail>0.f && !(sflags & BS_PLUME_WORLEY_CAULI))) {
+        bs_err_set(err,cap,"Scene3D plume curl_detail must be in [0, 3] and requires solver.worley_cauli");
+        return false;
+    }
+    if (rmode==BS_PLUME_RENDER_LEGACY && (sflags & (BS_PLUME_WORLEY_CAULI | BS_PLUME_STEAM_ONLY))) {
+        bs_err_set(err,cap,"Scene3D plume worley_cauli and steam_only require a non-legacy render mode");
+        return false;
+    }
+    if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {
+        bs_err_set(err,cap,"Scene3D plume droplet_um must be 0 or in [2, 200]");
+        return false;
+    }
+    if (!isfinite(source->media.x) || !isfinite(source->media.y) || !isfinite(source->media.z) || !isfinite(source->media.w) ||
+        simd_reduce_min(source->media.xyz)<0.f || simd_reduce_max(source->media.xyz)>0.999f ||
+        source->media.w<-0.95f || source->media.w>0.95f) {
+        bs_err_set(err,cap,"Scene3D plume albedo must be in [0, 0.999] and anisotropy in [-0.95, 0.95]");
+        return false;
+    }
+    if (!isfinite(source->fuzz.x) || !isfinite(source->fuzz.y) || !isfinite(source->fuzz.z) ||
+        simd_reduce_min(source->fuzz.xyz)<0.f || simd_reduce_max(source->fuzz.xyz)>1.f) {
+        bs_err_set(err,cap,"Scene3D plume ground_albedo must be in [0, 1]");
+        return false;
+    }
+    float maxRes=(sflags || rmode!=BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
+    bool bounded=hasAirBox || pitch>0;
+    if (!bounded || source->x.x<=0 || source->cone.x<=0 || source->cone.z<0 ||
+        source->optic.w<0 || source->optic.w>9 || source->base.y<=0 || resolution<24 || resolution>maxRes || age+shutter>240) {
+        bs_err_set(err,cap,
+            "Scene3D plume needs a box, positive radius, height and rise, burst 0–9, "
+            "24–176 legacy / 24–485 Metal AetherVol cells and age at most 240 s");
+        return false;
+    }
+    *outFlags=sflags; *outMode=rmode; *outCoupled=coupled;
+    return true;
+}
+

@@ -82,6 +82,7 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
     [ce setBytes:frame->camera length:sizeof(frame->camera) atIndex:4];
     bs_maps_set_mat_ext(frame->matExt.buf);
     bs_maps_set_mediums(nil);
+    bs_maps_clear_plumes();
     bs_maps_bind(ce);
     const simd_uint4 req = simd_make_uint4(px, py, w, h);
     [ce setBytes:&req length:sizeof(req) atIndex:8];
