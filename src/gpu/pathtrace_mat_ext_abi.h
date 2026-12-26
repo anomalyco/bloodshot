@@ -84,6 +84,7 @@ enum {
     BS_MAT_EXT_HEADER_WORDS = 4u,  // drawCount, extCount, extOffsetWords, reserved
     BS_MAT_EXT_MAX_COUNT    = 65536u,
     BS_MATTE_GROUP_MAX      = 3u,  // 0 = none, 1 = R, 2 = G, 3 = B
+    BS_DIELECTRIC_PRIORITY_MAX = 255u, // 0 = default (LIFO ties), 1..255 = higher wins
     BS_MEDIUM_WORDS         = 24u, // 6 x 16-byte rows (96 bytes)
     BS_MEDIUM_HEADER_WORDS  = 4u,  // count, 0, 0, 0
     BS_MEDIUM_MAX_COUNT     = 1024u,
@@ -117,7 +118,7 @@ typedef struct {
     float grime_base_y;       // world-space Y floor elevation for base grime
     float top_threshold;      // upward normal n.y threshold in [-1, 1]
     float streak_scale;       // vertical rain-streak spatial frequency multiplier
-    uint32_t reserved;        // must be 0
+    uint32_t dielectric_priority; // 0..255 nested-dielectric priority (higher wins); bits 8..31 must be 0
 } BsMatExt;
 
 // Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
@@ -162,7 +163,7 @@ _Static_assert(offsetof(BsMatExt, matte_group) == 100u, "BsMatExt.matte_group of
 _Static_assert(offsetof(BsMatExt, triplanar_scale) == 104u, "BsMatExt.triplanar_scale offset");
 _Static_assert(offsetof(BsMatExt, weather_flags) == 108u, "BsMatExt.weather_flags offset");
 _Static_assert(offsetof(BsMatExt, ao) == 112u, "BsMatExt.ao offset");
-_Static_assert(offsetof(BsMatExt, reserved) == 204u, "BsMatExt.reserved offset");
+_Static_assert(offsetof(BsMatExt, dielectric_priority) == 204u, "BsMatExt.dielectric_priority offset");
 _Static_assert(sizeof(BsMedium3D) == BS_MEDIUM_WORDS * sizeof(uint32_t), "BsMedium3D must be 96 bytes");
 _Static_assert(sizeof(BsMedium3D) % 16u == 0u, "BsMedium3D must be 16-byte aligned");
 _Static_assert(offsetof(BsMedium3D, vol_slot) == 80u, "BsMedium3D.vol_slot offset");

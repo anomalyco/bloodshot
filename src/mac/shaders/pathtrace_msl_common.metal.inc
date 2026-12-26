@@ -177,25 +177,57 @@ float hero_wavelength(uint band, uint seed) {
 float cauchy(float nd, float b, float lambda) {
     return nd+b*(1/sq(lambda)-1/sq(.5876f));
 }
+// 8-slot priority-sorted nested dielectric stack (Schmidt & Budge 2002).
+// Entries stay sorted ascending by priority; equal priorities keep LIFO order
+// (most-recently-entered at the top), so default priority 0 preserves LIFO.
+constant int kMediumStackCap = 8;
 struct MediumStack {
-    int id[4];
+    int id[8];
+    uchar prio[8];
     int n;
 };
+static inline MediumStack medium_empty() {
+    return MediumStack{{-1,-1,-1,-1,-1,-1,-1,-1},{0,0,0,0,0,0,0,0},0};
+}
 static inline int medium_top(thread const MediumStack &st) { return st.n>0 ? st.id[st.n-1] : -1; }
+static inline uchar medium_top_prio(thread const MediumStack &st) { return st.n>0 ? st.prio[st.n-1] : uchar(0); }
 static inline bool medium_has(thread const MediumStack &st, int obj) {
     for (int i=st.n-1;i>=0;--i)
         if (st.id[i]==obj) return true;
     return false;
 }
-static inline void medium_push(thread MediumStack &st, int obj) {
+static inline void medium_push(thread MediumStack &st, int obj, uchar prio=0) {
     if (medium_has(st,obj)) return;
-    if (st.n<4) st.id[st.n++]=obj;
-    else st.id[3]=obj;
+    int pos=st.n;
+    while (pos>0 && st.prio[pos-1]>prio) --pos;
+    if (st.n<kMediumStackCap) {
+        for (int j=st.n;j>pos;--j) {
+            st.id[j]=st.id[j-1];
+            st.prio[j]=st.prio[j-1];
+        }
+        st.id[pos]=obj;
+        st.prio[pos]=prio;
+        ++st.n;
+    } else if (pos==0) {
+        return; // strictly lower priority than all 8 active media
+    } else if (prio>st.prio[0]) {
+        for (int j=0;j+1<pos;++j) {
+            st.id[j]=st.id[j+1];
+            st.prio[j]=st.prio[j+1];
+        }
+        st.id[pos-1]=obj;
+        st.prio[pos-1]=prio;
+    } else {
+        st.id[kMediumStackCap-1]=obj;
+        st.prio[kMediumStackCap-1]=prio;
+    }
 }
 static inline int medium_remove(thread MediumStack &st, int obj) {
     for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj) {
-        for (int j=i;j+1<st.n;++j)
+        for (int j=i;j+1<st.n;++j) {
             st.id[j]=st.id[j+1];
+            st.prio[j]=st.prio[j+1];
+        }
         --st.n;
         return medium_top(st);
     }
@@ -206,13 +238,21 @@ static inline int medium_after_remove(thread const MediumStack &st, int obj) {
         return i==st.n-1 ? (st.n>=2 ? st.id[st.n-2] : -1) : st.id[st.n-1];
     return medium_top(st);
 }
+// True when crossing an interior boundary occluded by a higher-priority (or,
+// on exit, currently active) enclosing dielectric. Callers still push/remove
+// the entry so the stack stays accurate once the outer medium is exited.
+static inline bool medium_false_boundary(thread const MediumStack &st, int hitId, uchar hitPrio, bool entering) {
+    if (st.n<=0) return false;
+    return entering ? (hitPrio<st.prio[st.n-1]) : (st.id[st.n-1]!=hitId);
+}
 static inline float obj_ior(device const Object &o, bool disp, float lambda) {
     return disp && o.optic.z>0 && lambda>0 ? cauchy(o.medium.w,o.optic.z,lambda) : o.medium.w;
 }
 static inline float medium_eta(device const Object *objects, thread const MediumStack &media,
-                               int inside, int hitId, float ior, bool entering, bool disp, float lambda) {
+                               int inside, int hitId, uchar hitPrio, float ior, bool entering, bool disp, float lambda) {
     if (entering) {
         if (inside<0) return 1.f/ior;
+        if (hitPrio<medium_top_prio(media)) return 1.f;
         float n_from=obj_ior(objects[inside],disp,lambda);
         return n_from==ior ? 1.f : n_from/ior;
     }

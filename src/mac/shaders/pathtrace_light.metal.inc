@@ -218,7 +218,7 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
     test.assume_geometry_type(geometry_type::triangle);
     float3 tau=1;
     float end=before_light(dist);
-    MediumStack media={{-1,-1,-1,-1},0};
+    MediumStack media=medium_empty();
     float segStart=start;
     uint transHits=0u;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
@@ -243,6 +243,7 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
 #endif
         if (inst==~0u) return tau;
         device const Object &o=objects[inst];
+        uchar hitPrio=obj_dielectric_priority(bank,o);
         if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
             start=past_pane(hdist);
             if (start>=end) return tau;
@@ -270,11 +271,11 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
             int cur=medium_top(media);
             if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
             else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
-            if (front) medium_push(media,int(inst));
+            if (front) medium_push(media,int(inst),hitPrio);
             else medium_remove(media,int(inst));
             segStart=hdist;
 #endif
-        } else if (has_transparent_shadows(o) && o.medium.w>1.f && o.lamp.w>0.f) {
+        } else if (has_transparent_shadows(o) && obj_is_dielectric(o,hitPrio) && o.lamp.w>0.f) {
             if (o.media.w>0.f) {
                 if (++transHits>8u) return 0;
                 DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
@@ -284,7 +285,8 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
                 tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
             } else {
                 int cur=medium_top(media), hitId=int(inst);
-                float eta=medium_eta(objects,media,cur,hitId,o.medium.w,front,false,0.f);
+                bool falseB=medium_false_boundary(media,hitId,hitPrio,front);
+                float eta=falseB ? 1.f : medium_eta(objects,media,cur,hitId,hitPrio,o.medium.w,front,false,0.f);
                 if (abs(eta-1.f)>=1e-4f) {
                     if (++transHits>8u) return 0;
                     float f0=sq((eta-1.f)/(eta+1.f));
@@ -302,20 +304,22 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
                 if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
                 else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
                 if (front) {
-                    medium_push(media,hitId);
+                    medium_push(media,hitId,hitPrio);
                 } else {
                     medium_remove(media,hitId);
-                    tau*=o.lamp.w;
+                    if (!falseB) {
+                        tau*=o.lamp.w;
 #if !BS_SURFACE_ONLY
-                    bool hasHm=has_hetero_medium && medium_lookup(bank,o.label.x)!=nullptr;
+                        bool hasHm=has_hetero_medium && medium_lookup(bank,o.label.x)!=nullptr;
 #else
-                    bool hasHm=false;
+                        bool hasHm=false;
 #endif
-                    if (!hasHm && !any(o.medium.rgb>0.f)) tau*=o.base.rgb;
+                        if (!hasHm && !any(o.medium.rgb>0.f)) tau*=o.base.rgb;
+                    }
                 }
                 segStart=hdist;
             }
-        } else if (clear_shadow && o.medium.w>1 && o.optic.z==0) {
+        } else if (clear_shadow && obj_is_dielectric(o,hitPrio) && o.optic.z==0) {
             if (o.finish.w==0 && o.media.w>0) {
                 if (o.lamp.w<=0) return 0;
                 // For clear shadows evaluate the two-interface

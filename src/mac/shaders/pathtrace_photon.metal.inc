@@ -163,7 +163,7 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
     float lambda = hero_wavelength(band, key + 19u);
     float time = uniform01(key + 3u);
     float jitter = uniform01(key + 41u);
-    MediumStack media = {{-1, -1, -1, -1}, 0};
+    MediumStack media = medium_empty();
     int inside = -1;
     bool spectral = false, through = false;
     Query test;
@@ -192,7 +192,8 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
         Surface s = filtered_surface(o, mesh, tri, bank, hit.triangle_barycentric_coord,
                                      -d, time, diameter, cone_footprint(d, diameter), false);
         float3 n = s.frame.n;
-        if (o.medium.w > 1.f && o.lamp.w > 0.f) {
+        uchar hitPrio = obj_dielectric_priority(bank, o);
+        if (obj_is_dielectric(o, hitPrio) && o.lamp.w > 0.f) {
             float choice = uniform01(key + depth * 0x27d4eb2du + 31u);
             if (o.finish.w == 0.f && o.media.w > 0.f) {
                 float ci = saturate(dot(n, -d));
@@ -218,18 +219,25 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
                 }
                 continue;
             }
-            if (!spectral && o.optic.z > 0.f) {
-                flux *= select(float3(0.f), float3(3.f), uint3(0, 1, 2) == band);
-                spectral = true;
-            }
             int hitId = int(hit.instance_id);
             if (!s.entering && o.finish.w == -4.f) {
                 // Pane3D emits each face as a separate instance; pop the entered pane face.
                 for (int k = media.n - 1; k >= 0; --k)
                     if (objects[media.id[k]].finish.w == -4.f) { hitId = media.id[k]; break; }
             }
+            if (medium_false_boundary(media, hitId, hitPrio, s.entering)) {
+                if (s.entering) medium_push(media, hitId, hitPrio);
+                else medium_remove(media, hitId);
+                inside = medium_top(media);
+                pos = ray_origin(pos, -s.geometric);
+                continue;
+            }
+            if (!spectral && o.optic.z > 0.f) {
+                flux *= select(float3(0.f), float3(3.f), uint3(0, 1, 2) == band);
+                spectral = true;
+            }
             float ior = obj_ior(o, true, lambda);
-            float eta = medium_eta(objects, media, inside, hitId, ior, s.entering, true, lambda);
+            float eta = medium_eta(objects, media, inside, hitId, hitPrio, ior, s.entering, true, lambda);
             float ci = saturate(dot(n, -d));
             DielectricBoundary boundary = dielectric_boundary(ci, eta);
             bool isCover = o.finish.w == -4.f || o.finish.w == -6.f;
@@ -249,7 +257,7 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
                 if (s.entering) flux *= o.lamp.w;
                 d = normalize(eta * d + (eta * ci - boundary.cos_t) * n);
                 pos = ray_origin(pos, -s.geometric);
-                if (s.entering) medium_push(media, hitId);
+                if (s.entering) medium_push(media, hitId, hitPrio);
                 else medium_remove(media, hitId);
                 inside = medium_top(media);
                 // visibility() already transmits panes (-4), optical shells (-6),

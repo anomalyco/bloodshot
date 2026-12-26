@@ -92,7 +92,7 @@ struct MatExt {
     float4 grime;          // rgb = grime_color, w = grime_amount
     float4 weather_params; // x = ao_radius, y = top_roughness, z = grime_height, w = streak_amount
     float grime_base_y, top_threshold, streak_scale;
-    uint reserved;
+    uint dielectric_priority;
 };
 static_assert(sizeof(MatExt) == 208, "MatExt ABI");
 
@@ -153,6 +153,17 @@ inline device const MatExt *mat_ext_lookup(device const MapBank &bank, uint draw
     uint extId = tbl[4u + drawId];
     if (extId == 0u || extId > tbl[1]) return nullptr;
     return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 52u);
+}
+
+inline uchar obj_dielectric_priority(device const MapBank &bank, device const Object &o) {
+    if (!has_mat_ext || o.finish.w != 0.f) return 0;
+    device const MatExt *ext = mat_ext_lookup(bank, o.label.x);
+    return ext ? uchar(ext->dielectric_priority & 0xffu) : 0;
+}
+
+// Closed-solid dielectric (ior > 1), or a priority-tagged air cavity/bubble (ior == 1, prio > 0).
+inline bool obj_is_dielectric(device const Object &o, uchar prio) {
+    return o.medium.w > 1.f || (prio > 0 && o.finish.w == 0.f && o.medium.w == 1.f && o.media.w == 0.f);
 }
 
 inline device const HeteroMedium *medium_by_id(device const MapBank &bank, uint medId) {

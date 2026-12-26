@@ -136,7 +136,7 @@
                 ? (has_dispersion && o.optic.z>0 && lambda>0 ? cauchy(effIor,o.optic.z,lambda) : effIor)
                 : obj_ior(o,has_dispersion,lambda);
             int hitId=int(hit.instance_id);
-            float eta=medium_eta(objects,media,inside,hitId,ior,surf.entering,has_dispersion,lambda);
+            float eta=medium_eta(objects,media,inside,hitId,hitPrio,ior,surf.entering,has_dispersion,lambda);
             // The eta factors in radiance cancel across the closed solid.
             float ci=saturate(dot(v,n));
             float trRough=o.finish.w==0 ? o.lamp.y : 0.f;
@@ -145,6 +145,7 @@
             if (depth && filterGlossy>0.f && minAlpha>0.f && !eyeChain)
                 trRough=max(trRough,sqrt(minAlpha));
             float3 out;
+            bool isTir=false;
             if (trRough>0.f) {
                 float alpha=max(1e-4f,trRough*trRough);
                 float2 a=float2(alpha);
@@ -163,7 +164,7 @@
                 float fr=clamp((rho.x+rho.y+rho.z)*(1.f/3.f),0.f,1.f);
                 float p=depth<4u ? max(fr,.15f) : fr;
                 if (fr<=1e-6f) p=0.f;
-                else if (fr>=1.f-1e-6f || boundary.cos_t<=0.f) p=1.f;
+                else if (fr>=1.f-1e-6f || boundary.cos_t<=0.f) { p=1.f; isTir=boundary.cos_t<=0.f; }
                 bool doReflect=p>=1.f || (p>0.f && vars.w<p);
                 if (doReflect) {
                     out=normalize(reflect(r.direction,h));
@@ -178,9 +179,10 @@
                 }
                 if (!(peak(weight)>0.f)) break;
                 eyeChain=false;
-                guideChain=false;
+                if (trRough>0.06f) guideChain=false;
             } else {
             DielectricBoundary boundary=dielectric_boundary(ci,eta);
+            isTir=boundary.cos_t<=0.f;
             out=reflect(r.direction,n);
             if (boundary.cos_t>0) {
                 float ct=boundary.cos_t, fr=boundary.reflectance;
@@ -319,7 +321,7 @@
                 if (split) weight*=select(float3(0),float3(3),uint3(0,1,2)==band);
                 caustic=receiver;
                 spread*=eta;
-                if (surf.entering) medium_push(media,hitId);
+                if (surf.entering) medium_push(media,hitId,hitPrio);
                 else medium_remove(media,hitId);
                 inside=medium_top(media);
                 // Index-matched and overlapped nested-dielectric transitions do not bend
@@ -328,7 +330,7 @@
             } else {
                 mask=reflection_mask;
                 reflectedPane|=eyeChain;
-                if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
+                if (guideChain && !isTir && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
                 if (has_photons && o.finish.w!=-4 && o.finish.w!=-6) caustic=caustic || receiver;
                 eyeChain=false;
                 guideChain=false;
@@ -616,13 +618,14 @@
               minAlpha=0;
               last_pdf=0; last_dist=0;
               mask=1u;
-              media={{-1,-1,-1,-1},0};
+              media=medium_empty();
               inside=-1;
               reflectedPane=false;
               eyeChain=studio_mis && split_glass(cam);
               guideChain=eyeChain || (!spatial_filter(cam) && !temporal_filter(cam));
               guideSkip=false;
               keepGlassNormal=false;
+              guideTint=1.f;
               apparent=0;
               followGloss=false;
               lambda=0;

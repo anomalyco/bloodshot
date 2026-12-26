@@ -133,7 +133,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     // Visibility follows the optical path, not the number of intersections.
     // Refraction alone must not reveal a camera-flagged softbox.
     uint mask=1u;
-    MediumStack media={{-1,-1,-1,-1},0};
+    MediumStack media=medium_empty();
     int inside=-1;
     // Preserve the continuous, analytically connected front reflection
     // outside the stochastic transmitted-light reconstruction.
@@ -143,6 +143,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     bool guideChain=eyeChain || (!spatial_filter(cam) && !temporal_filter(cam));
     bool guideSkip=false;
     bool keepGlassNormal=false;
+    float3 guideTint=1.f;
     float apparent=0;
     bool followGloss=false;
     float lambda=0;
@@ -176,7 +177,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             last_dist=0;
             launch={float3(0),float3(0),0};
             mask=7u;
-            media={{-1,-1,-1,-1},0};
+            media=medium_empty();
             inside=-1;
             apparent=sp.walked;
             reflectedPane=false;
@@ -184,6 +185,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             guideChain=false;
             guideSkip=false;
             keepGlassNormal=false;
+            guideTint=1.f;
             followGloss=false;
             lambda=0;
             receiver=false;
@@ -363,9 +365,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 r=ray(r.origin+length*r.direction,d,0.f,INFINITY);
                 last_gloss=0;
                 last_pdf=0; last_dist=0;
+                guideChain=false;
                 receiver=false; caustic=false;
                 BS_PATH_CONTINUE;
             }
+            if (guideChain && any(sigma_a>0.f)) guideTint*=exp(-sigma_a*hit.distance);
         } else if (depth) weight*=transmittance(cam,r.origin,r.direction,hit.distance,airKey);
         device const Object &o=objects[hit.instance_id];
         float3 pos=r.origin+hit.distance*r.direction;
@@ -423,7 +427,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                                              hit.triangle_barycentric_coord,time);
                 width+=spread*hit.distance;
                 if (last_pdf>0.f) last_dist+=hit.distance;
-                if (vEnter) medium_push(media,int(hit.instance_id));
+                if (vEnter) medium_push(media,int(hit.instance_id),uchar(vExt->dielectric_priority&0xffu));
                 else medium_remove(media,int(hit.instance_id));
                 inside=medium_top(media);
                 if (thinCrossings<16u) { ++thinCrossings; ++limit; }
@@ -488,8 +492,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // scattering actually selects a rough lobe.
         float3 v=-r.direction;
         width+=spread*hit.distance;
-        Footprint foot=(!depth || guideChain) ?
-            camera_footprint(lens_at(cam,time),r.direction,depth ? width : hit.distance*pitch) :
+        Lens footLens=(!depth || guideChain) ? lens_at(cam,time) : Lens{};
+        Footprint foot=(!depth || (guideChain && dot(r.direction,footLens.fwd)>0.5f)) ?
+            camera_footprint(footLens,r.direction,depth ? width : hit.distance*pitch) :
             cone_footprint(r.direction,width);
         bool allowPom=depth<2 || guideChain;
 #if SPECIALIZE
@@ -522,7 +527,20 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             if (subject && studio_mis && protect) glint+=weight*surf.emission;
             else add_light(result,weight*surf.emission,diffuse_part);
         }
-        if (o.medium.w<=1 && (!has_fiber || surf.strand.y==0)) {
+        device const MatExt *hitExt=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
+        uint hitEb=(has_mat_ext && hitExt) ? hitExt->present_bits : 0u;
+        uchar hitPrio=(has_mat_ext && hitExt) ? uchar(hitExt->dielectric_priority&0xffu) : uchar(0);
+        bool solid=has_glass && obj_is_dielectric(o,hitPrio);
+        if (solid && o.media.w==0.f && medium_false_boundary(media,int(hit.instance_id),hitPrio,surf.entering)) {
+            if (surf.entering) medium_push(media,int(hit.instance_id),hitPrio);
+            else medium_remove(media,int(hit.instance_id));
+            inside=medium_top(media);
+            if (last_pdf>0.f) last_dist+=hit.distance;
+            if (thinCrossings<16u) { ++thinCrossings; ++limit; }
+            r=ray(ray_origin(pos,-surf.geometric),r.direction,0.f,INFINITY);
+            BS_PATH_CONTINUE;
+        }
+        if (!solid && o.medium.w<=1 && (!has_fiber || surf.strand.y==0)) {
             surf.frame=reframe(surf.frame,valid_reflection(surf.geometric,v,surf.frame.n));
             if (has_maps && o.scatter.w>0) {
                 surf.coatFrame=reframe(surf.coatFrame,valid_reflection(surf.geometric,v,surf.coatFrame.n));
@@ -530,9 +548,6 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             } else surf.coatFrame=surf.frame;
         }
         float3 n=surf.frame.n;
-        device const MatExt *hitExt=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
-        uint hitEb=(has_mat_ext && hitExt) ? hitExt->present_bits : 0u;
-        bool solid=has_glass && o.medium.w>1;
         float effTrans=o.lamp.w;
         float effIor=o.medium.w;
         if (has_mat_ext && solid && hitEb!=0u) {
@@ -585,11 +600,17 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             }
         }
         bool clear=solid && effTrans>=1;
+        float guideTrRough=o.finish.w==0 ? o.lamp.y : 0.f;
+        if (has_mat_ext && clear && (hitEb & kExtTransRough))
+            guideTrRough=saturate(mask_apply1(bank,hitExt->transmission_roughness,guideTrRough,surf.mask));
+        // Propagate OIDN guides through smooth clear solid dielectrics (transmission_roughness <= 0.06)
+        // as well as thin-wall glass and optical shells; bumped or frosted glass keeps its own guide.
+        // guideChain is already false when spatial_filter (a-trous) or temporal_filter is active.
         bool glassBumped=clear && ((has_maps && o.maps.y>0 && (o.detail.y>0.f || (has_mat_ext && (hitEb & kExtNormStr)))) ||
             (has_procedural && o.finish.y>0.f) || (has_weather && o.z.w>0.f) ||
             (has_mat_ext && hitExt && (hitExt->weather_flags & kWeatherMottle) && hitExt->mottle.z>0.f) ||
-            (o.finish.w==0 && o.lamp.y>0.f));
-        bool smoothCover=clear && !glassBumped && (o.finish.w==-6 || (o.finish.w==0 && o.media.w>0.f));
+            guideTrRough>0.06f);
+        bool smoothCover=clear && !glassBumped && (o.finish.w==-6 || o.finish.w==0);
         bool writeGuide=subject || (guideChain && !smoothCover);
         // Skip writing hard opaque guide discontinuities for faint stochastic alpha_map
         // hits (alpha_cutoff == 0, alpha < 0.35, e.g. steam/mist cards) so OIDN aux=clean
@@ -642,10 +663,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     }
                 }
             }
+            if (!clear && depth>0u && guideChain && !spatial_filter(cam) && !temporal_filter(cam)) ga*=guideTint;
             guide.albedo=ga;
             guide.depth=(eyeChain || guideChain) ? apparent : hit.distance;
             guide.rough=clear ? -.5f : surf.rough;
-            guide.spectral=has_dispersion && glass && o.optic.z>0;
+            guide.spectral=guide.spectral || (has_dispersion && glass && o.optic.z>0);
             guide.instance=hit.instance_id;
             guide.metal=surf.metallic;
             if (clear) guide.specular=shell_reflectance(o,saturate(dot(v,n)),normal_R(effIor));

@@ -256,7 +256,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         weather|=m->z.w>0;
         procedural|=(m->finish.w==BS_DRAW_INSTANCE || m->finish.w==BS_DRAW_TERRAIN) && (m->finish.y>0 || m->detail.w>0);
     }
-    if (frame->mediums.count>0u) glass=true;
+    if (frame->mediums.count>0u || frame->matExt.hasPriority) glass=true;
     const bool matExt=frame->matExt.extCount>0u;
     if (matExt) {
         const uint32_t pb=frame->matExt.presentUnion;
