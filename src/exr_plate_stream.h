@@ -36,8 +36,102 @@ static inline char *bs_ep_record_field(const char *raw, const char *key) {
     return NULL;
 }
 
+#if defined(_WIN32)
+static inline bool bs_ep_env_utf8(const wchar_t *name, char *out, size_t cap, bool *overlong) {
+    if (overlong) *overlong = false;
+    wchar_t wide[BS_MEDIA_WIDE_MAX];
+    DWORD n = GetEnvironmentVariableW(name, wide, BS_MEDIA_WIDE_MAX);
+    if (!n) return false;
+    if (n >= BS_MEDIA_WIDE_MAX || !bs_media_utf8_from_wide(wide, out, cap)) {
+        if (overlong) *overlong = true;
+        return false;
+    }
+    return out[0] != '\0';
+}
+
+static inline void bs_ep_trim_trailing_sep(char *s) {
+    size_t l = strlen(s);
+    size_t min_len = (l >= 2 && bs_ep_is_sep(s[0]) && bs_ep_is_sep(s[1])) ? 2u : 0u;
+    while (l > min_len && bs_ep_is_sep(s[l - 1])) s[--l] = '\0';
+}
+
+static inline bool bs_ep_full_path_wide(const char *path, wchar_t out[BS_MEDIA_WIDE_MAX]) {
+    wchar_t in[BS_MEDIA_WIDE_MAX];
+    if (!path || !*path || !bs_media_utf8_to_wide(path, in, BS_MEDIA_WIDE_MAX)) return false;
+    DWORD n = GetFullPathNameW(in, BS_MEDIA_WIDE_MAX, out, NULL);
+    if (!n || n >= BS_MEDIA_WIDE_MAX) return false;
+    for (DWORD i = 0; i < n; i++)
+        if (out[i] == L'/') out[i] = L'\\';
+    return true;
+}
+
+static inline const wchar_t *bs_ep_strip_ext_wide(wchar_t *p) {
+    if (wcsncmp(p, L"\\\\?\\", 4) != 0) return p;
+    if (((p[4] >= L'A' && p[4] <= L'Z') || (p[4] >= L'a' && p[4] <= L'z')) &&
+        p[5] == L':' && p[6] == L'\\')
+        return p + 4;
+    if (wcslen(p) >= 8 && CompareStringOrdinal(p + 4, 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL) {
+        p[6] = L'\\';
+        return p + 6;
+    }
+    return p;
+}
+#endif
+
 static inline bool bs_ep_read_record(const char *session, char **sock_out, char **tok_out,
                                      char *err, size_t cap) {
+#if defined(_WIN32)
+    char rt[BS_EP_PATH_MAX], home[BS_EP_PATH_MAX], path[BS_EP_PATH_MAX];
+    int n = -1;
+    bool rt_overlong = false;
+    if (bs_ep_env_utf8(L"BLOODSHOT_PLATE_RUNTIME_DIR", rt, sizeof rt, &rt_overlong)) {
+        if (bs_ep_has_dotdot_n(rt, strlen(rt)))
+            return bs_ep_fail(err, cap, "invalid BLOODSHOT_PLATE_RUNTIME_DIR");
+        bs_ep_trim_trailing_sep(rt);
+        n = snprintf(path, sizeof path, "%s\\sessions\\%s.json", rt, session);
+    } else if (rt_overlong) {
+        return bs_ep_fail(err, cap, "BLOODSHOT_PLATE_RUNTIME_DIR is too long");
+    } else {
+        bool have_home = bs_ep_env_utf8(L"HOME", home, sizeof home, NULL) &&
+                         bs_media_path_is_absolute(home);
+        if (!have_home)
+            have_home = bs_ep_env_utf8(L"USERPROFILE", home, sizeof home, NULL);
+        if (!have_home) {
+            char drv[64], hp[BS_EP_PATH_MAX];
+            if (bs_ep_env_utf8(L"HOMEDRIVE", drv, sizeof drv, NULL) &&
+                bs_ep_env_utf8(L"HOMEPATH", hp, sizeof hp, NULL)) {
+                int hn = snprintf(home, sizeof home, "%s%s", drv, hp);
+                have_home = hn > 0 && (size_t)hn < sizeof home;
+            }
+        }
+        if (!have_home)
+            return bs_ep_fail(err, cap, "cannot locate home directory for stream-plate session '%s'", session);
+        if (bs_ep_has_dotdot_n(home, strlen(home)))
+            return bs_ep_fail(err, cap, "invalid home directory for stream-plate session '%s'", session);
+        bs_ep_trim_trailing_sep(home);
+        n = snprintf(path, sizeof path, "%s\\.stream-plate\\sessions\\%s.json", home, session);
+    }
+    if (n <= 0 || (size_t)n >= sizeof path)
+        return bs_ep_fail(err, cap, "stream-plate session record path too long");
+    if (bs_media_path_is_absolute_n(path, (size_t)n) ? !bs_ep_path_ok_n(path, (size_t)n)
+                                                     : (strchr(path, ':') != NULL))
+        return bs_ep_fail(err, cap, "invalid stream-plate session record path");
+    int fd = bs_media_open_read_nofollow(path);
+    if (fd < 0) return bs_ep_fail(err, cap, "stream-plate session '%s' is not running (%s)", session, path);
+    char *buf = malloc(65537);
+    if (!buf) { bs_media_close(fd); return bs_ep_fail(err, cap, "out of memory"); }
+    int got = _read(fd, buf, 65536);
+    bs_media_close(fd);
+    if (got <= 0 || got >= 65536) { free(buf); return bs_ep_fail(err, cap, "invalid stream-plate session record %s", path); }
+    buf[got] = '\0';
+    char *sock = bs_ep_record_field(buf, "socket_path");
+    char *tok = bs_ep_record_field(buf, "token");
+    free(buf);
+    if (!sock || !bs_ep_path_ok(sock)) {
+        free(sock); free(tok);
+        return bs_ep_fail(err, cap, "stream-plate session record %s missing socket_path", path);
+    }
+#else
     const char *rt = getenv("BLOODSHOT_PLATE_RUNTIME_DIR");
     const char *home = getenv("HOME");
     char path[PATH_MAX];
@@ -60,6 +154,7 @@ static inline bool bs_ep_read_record(const char *session, char **sock_out, char 
         free(sock); free(tok);
         return bs_ep_fail(err, cap, "stream-plate session record %s missing socket_path", path);
     }
+#endif
     if (tok && !*tok) { free(tok); tok = NULL; }
     *sock_out = sock;
     *tok_out = tok;
@@ -68,8 +163,19 @@ static inline bool bs_ep_read_record(const char *session, char **sock_out, char 
 
 static inline bool bs_ep_same_blend(const char *opened, const char *want) {
     if (!want || !*want || strcmp(opened, want) == 0) return true;
+#if defined(_WIN32)
+    wchar_t ra[BS_MEDIA_WIDE_MAX], rb[BS_MEDIA_WIDE_MAX];
+    if (!bs_ep_full_path_wide(opened, ra) || !bs_ep_full_path_wide(want, rb)) return false;
+    const wchar_t *pa = bs_ep_strip_ext_wide(ra);
+    const wchar_t *pb = bs_ep_strip_ext_wide(rb);
+    if (CompareStringOrdinal(pa, -1, pb, -1, TRUE) == CSTR_EQUAL) return true;
+    BsMediaFileId ia, ib;
+    return bs_media_identity(opened, &ia) && bs_media_identity(want, &ib) &&
+           ia.inode != 0 && ia.device == ib.device && ia.inode == ib.inode;
+#else
     char ra[PATH_MAX], rb[PATH_MAX];
     return realpath(opened, ra) && realpath(want, rb) && strcmp(ra, rb) == 0;
+#endif
 }
 
 static inline bool bs_ep_stream_info(const char *sock, const char *tok, const BsEpSlot *s,
@@ -113,7 +219,11 @@ static inline bool bs_ep_stream_sync_locked(BsEpSlot *s, const char *sock, const
         s->version++;
     }
     free(s->cam_digest);
+#if defined(_WIN32)
+    s->cam_digest = dinfo.sequence_digest ? _strdup(dinfo.sequence_digest) : NULL;
+#else
     s->cam_digest = dinfo.sequence_digest ? strdup(dinfo.sequence_digest) : NULL;
+#endif
     s->fence_pid = dinfo.pid;
     s->fence_gen = dinfo.producer_generation;
     s->has_fence = true;
@@ -195,8 +305,22 @@ static inline bool bs_ep_stream_materialize_locked(BsEpSlot *s, uint64_t first, 
     for (size_t i = 0; i < rep.frame_count; i++) {
         int64_t pic = (int64_t)rep.frames[i].frame - s->origin;
         if (pic >= 0 && (uint64_t)pic < s->count) {
+#if defined(_WIN32)
+            if (!bs_ep_path_ok(rep.frames[i].path)) {
+                bs_pw_render_seq_free(&rep);
+                return bs_ep_fail(err, cap, "stream-plate returned invalid frame path");
+            }
+            char *cp = _strdup(rep.frames[i].path);
+            if (!cp) {
+                bs_pw_render_seq_free(&rep);
+                return bs_ep_fail(err, cap, "out of memory");
+            }
+            free(s->stream_paths[pic]);
+            s->stream_paths[pic] = cp;
+#else
             free(s->stream_paths[pic]);
             s->stream_paths[pic] = strdup(rep.frames[i].path);
+#endif
         }
     }
     s->rendered_total += rep.rendered_count;

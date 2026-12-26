@@ -5,24 +5,36 @@
 #include "linear_writer.h"
 #include "rows.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/opt.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "../win/media_shared.h"
+#include "../win/compat.h"
+#else
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 struct LinearMovie {
+#if defined(_WIN32)
+  BsMediaDir dir;
+  int fd;
+  uint64_t device, inode;
+  char folder[BS_MEDIA_PATH_MAX], name[1024], partial[48];
+#else
   int dir, fd;
   dev_t device;
   ino_t inode;
   char folder[PATH_MAX], name[NAME_MAX+1], partial[48];
+#endif
   AVFormatContext *out;
   AVCodecContext *codec;
   AVFrame *frame;
@@ -36,11 +48,115 @@ static bool failed(char *err, size_t cap, const char *what, int code) {
   return false;
 }
 
+#if defined(_WIN32)
+static bool failed_win(char *err, size_t cap, const char *what) {
+  char why[256];
+  snprintf(err, cap, "linear ProRes: %s: %s", what, bs_media_win32_error(why, sizeof why));
+  return false;
+}
+
+static bool win_is_sep(char c) { return c == '/' || c == '\\'; }
+static bool win_is_alpha(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+// Validates and trims trailing separators on a Windows staging directory.
+// Permits only X:\, \, \\server\share\..., \\?\X:\..., and \\?\UNC\server\share\...;
+// rejects \\.\, \??\, other \\?\ namespaces, non-drive ':' (ADS), control bytes,
+// '..', drive/UNC-share roots, and a leaf ending in '.' or space.
+bool bs_win_stage_dir_ok(char *dir, size_t *len_io) {
+  if (!dir || !len_io) return false;
+  size_t n = *len_io;
+  if (!n) return false;
+  if (n >= 3 && win_is_sep(dir[0]) && dir[1] == '?' && dir[2] == '?' && (n == 3 || win_is_sep(dir[3])))
+    return false;
+  size_t root = 0, colon = SIZE_MAX;
+  bool unc = false;
+  if (n >= 3 && win_is_sep(dir[0]) && win_is_sep(dir[1]) &&
+      (dir[2] == '.' || dir[2] == '?') && (n == 3 || win_is_sep(dir[3]))) {
+    if (dir[2] == '.') return false;
+    if (n >= 7 && win_is_alpha(dir[4]) && dir[5] == ':' && win_is_sep(dir[6])) {
+      root = 7;
+      colon = 5;
+    } else if (n >= 8 && (dir[4] == 'U' || dir[4] == 'u') && (dir[5] == 'N' || dir[5] == 'n') &&
+               (dir[6] == 'C' || dir[6] == 'c') && win_is_sep(dir[7])) {
+      root = 8;
+      unc = true;
+    } else {
+      return false;
+    }
+  } else if (n >= 2 && win_is_sep(dir[0]) && win_is_sep(dir[1])) {
+    root = 2;
+    unc = true;
+  } else if (n >= 3 && win_is_alpha(dir[0]) && dir[1] == ':' && win_is_sep(dir[2])) {
+    root = 3;
+    colon = 1;
+  } else if (win_is_sep(dir[0])) {
+    root = 1;
+  } else {
+    return false;
+  }
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)dir[i];
+    if (c < 0x20 || c == 0x7f || (c == ':' && i != colon)) return false;
+  }
+  if (unc && (n <= root || win_is_sep(dir[root]))) return false;
+  while (n > root && win_is_sep(dir[n - 1])) dir[--n] = '\0';
+  size_t comps = 0, last_st = 0, last_len = 0;
+  for (size_t i = root; i < n;) {
+    while (i < n && win_is_sep(dir[i])) i++;
+    size_t st = i;
+    while (i < n && !win_is_sep(dir[i])) i++;
+    size_t clen = i - st;
+    if (!clen) break;
+    if (clen == 2 && dir[st] == '.' && dir[st + 1] == '.') return false;
+    if (unc && comps < 2 && clen == 1 && (dir[st] == '.' || (comps == 0 && dir[st] == '?')))
+      return false;
+    last_st = st;
+    last_len = clen;
+    comps++;
+  }
+  if (comps < (unc ? 3u : 1u) || !last_len) return false;
+  char tail = dir[last_st + last_len - 1];
+  if (tail == '.' || tail == ' ') return false;
+  *len_io = n;
+  return true;
+}
+
+static bool still_ours(const LinearMovie *m) {
+  if (!*m->partial || !m->dir.handle || !m->inode) return false;
+  char full[BS_MEDIA_PATH_MAX];
+  BsMediaFileId id;
+  return bs_media_dir_join(&m->dir, m->partial, full, sizeof full) &&
+         bs_media_identity(full, &id) &&
+         id.device == m->device && id.inode == m->inode;
+}
+
+static bool same_stage_win(const BsMediaDir *dir, const char *path) {
+  if (!dir || !dir->handle || dir->handle == INVALID_HANDLE_VALUE || !bs_media_dir_private(dir))
+    return false;
+  BY_HANDLE_FILE_INFORMATION a, b;
+  wchar_t wide[BS_MEDIA_WIDE_MAX];
+  if (!GetFileInformationByHandle(dir->handle, &a) || !bs_media_path_wide(path, wide))
+    return false;
+  HANDLE h = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                         NULL);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = GetFileInformationByHandle(h, &b) != 0;
+  CloseHandle(h);
+  return ok && (b.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+         !(b.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+         (a.nFileIndexHigh != 0 || a.nFileIndexLow != 0) &&
+         a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+         a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+}
+#else
 static bool still_ours(const LinearMovie *m) {
   struct stat st;
   return *m->partial && !fstatat(m->dir, m->partial, &st, AT_SYMLINK_NOFOLLOW) &&
          S_ISREG(st.st_mode) && st.st_dev == m->device && st.st_ino == m->inode;
 }
+#endif
 
 void bs_master_close(LinearMovie *m) {
   if (!m) return;
@@ -52,11 +168,19 @@ void bs_master_close(LinearMovie *m) {
     avio_context_free(&m->out->pb);
   }
   avformat_free_context(m->out);
+#if defined(_WIN32)
+  if (m->fd >= 0) bs_media_close(m->fd);
+  if (m->dir.handle) {
+    if (still_ours(m)) bs_media_dir_unlink(&m->dir, m->partial);
+    bs_media_dir_close(&m->dir);
+  }
+#else
   if (m->fd >= 0) close(m->fd);
   if (m->dir >= 0) {
     if (still_ours(m)) unlinkat(m->dir, m->partial, 0);
     close(m->dir);
   }
+#endif
   free(m);
 }
 
@@ -65,24 +189,92 @@ void bs_master_close(LinearMovie *m) {
 static int send_bytes(void *opaque, const uint8_t *data, int len) {
   LinearMovie *m = opaque;
   for (int at = 0; at < len;) {
+#if defined(_WIN32)
+    int n = _write(m->fd, data + at, (unsigned)(len - at));
+    if (n <= 0) return AVERROR(n < 0 ? errno : EIO);
+    at += n;
+#else
     ssize_t n = write(m->fd, data+at, len-at);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return AVERROR(n < 0 ? errno : EIO);
     at += n;
+#endif
   }
   return len;
 }
 
 static int64_t seek_bytes(void *opaque, int64_t offset, int whence) {
   LinearMovie *m = opaque;
+#if defined(_WIN32)
+  whence &= ~AVSEEK_FORCE;
+  if (whence == AVSEEK_SIZE) {
+    int64_t sz = _filelengthi64(m->fd);
+    return sz < 0 ? AVERROR(errno) : sz;
+  }
+  if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+    return AVERROR(EINVAL);
+  int64_t at = _lseeki64(m->fd, offset, whence);
+  return at < 0 ? AVERROR(errno) : at;
+#else
   if (whence == AVSEEK_SIZE) {
     struct stat st;
     return fstat(m->fd, &st) ? AVERROR(errno) : st.st_size;
   }
   off_t at = lseek(m->fd, offset, whence);
   return at < 0 ? AVERROR(errno) : at;
+#endif
 }
 
+#if defined(_WIN32)
+static bool stage(LinearMovie *m, const char *path, char *err, size_t cap) {
+  size_t plen = strlen(path);
+  wchar_t wname[260];
+  if (!bs_media_path_is_absolute_n(path, plen) || plen >= BS_MEDIA_PATH_MAX ||
+      !bs_media_split(path, m->folder, sizeof m->folder, m->name, sizeof m->name))
+    return failed(err, cap, "expected an absolute .mov stage path", 0);
+  size_t nlen = strlen(m->name);
+  for (size_t i = 0; i < nlen; i++) {
+    unsigned char c = (unsigned char)m->name[i];
+    if (c < 0x20 || c == 0x7f || c == ':')
+      return failed(err, cap, "expected an absolute .mov stage path", 0);
+  }
+  if (nlen <= 4 || _stricmp(m->name + nlen - 4, ".mov") != 0 ||
+      !bs_media_utf8_to_wide(m->name, wname, sizeof wname / sizeof wname[0]) || wcslen(wname) > 255)
+    return failed(err, cap, "expected an absolute .mov stage path", 0);
+  size_t len = strlen(m->folder);
+  if (!bs_win_stage_dir_ok(m->folder, &len))
+    return failed(err, cap, "invalid staging directory", 0);
+  if (!bs_media_dir_open(m->folder, &m->dir) || !same_stage_win(&m->dir, m->folder))
+    return failed(err, cap, "expected a private staging directory", 0);
+  char dst[BS_MEDIA_PATH_MAX];
+  wchar_t wdst[BS_MEDIA_WIDE_MAX];
+  if (!bs_media_dir_join(&m->dir, m->name, dst, sizeof dst) || !bs_media_path_wide(dst, wdst))
+    return failed(err, cap, "stage exists or is inaccessible", 0);
+  if (GetFileAttributesW(wdst) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+    return failed(err, cap, "stage exists or is inaccessible", 0);
+  char tmp[48];
+  snprintf(tmp, sizeof tmp, ".bm-4444-%08x%08x.tmp",
+           (unsigned)bs_media_random32(), (unsigned)bs_media_random32());
+  SetLastError(ERROR_FILENAME_EXCED_RANGE);
+  m->fd = bs_media_dir_create_exclusive(&m->dir, tmp);
+  if (m->fd < 0) return failed_win(err, cap, "create stage");
+  intptr_t raw = _get_osfhandle(m->fd);
+  BY_HANDLE_FILE_INFORMATION info;
+  bool got_info = raw != -1 && GetFileInformationByHandle((HANDLE)raw, &info);
+  if (!got_info || (!info.nFileIndexHigh && !info.nFileIndexLow)) {
+    DWORD code = got_info ? ERROR_NOT_SUPPORTED : GetLastError();
+    bs_media_close(m->fd);
+    m->fd = -1;
+    bs_media_dir_unlink(&m->dir, tmp);
+    SetLastError(code);
+    return failed_win(err, cap, "identify stage");
+  }
+  m->device = info.dwVolumeSerialNumber;
+  m->inode = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+  strcpy(m->partial, tmp);
+  return true;
+}
+#else
 bool bs_same_stage(int dir, const char *path) {
   struct stat a, b;
   return dir >= 0 && !fstat(dir, &a) && !lstat(path, &b) &&
@@ -122,6 +314,7 @@ static bool stage(LinearMovie *m, const char *path, char *err, size_t cap) {
   strcpy(m->partial, tmp);
   return true;
 }
+#endif
 
 static int start(LinearMovie *m, int width, int height, int num, int den) {
   const AVCodec *encoder = avcodec_find_encoder_by_name("prores_ks");
@@ -183,7 +376,11 @@ LinearMovie *bs_master_open(const char *path, unsigned width, unsigned height,
     failed(err, cap, "writer allocation", AVERROR(ENOMEM));
     return NULL;
   }
+#if defined(_WIN32)
+  m->fd = -1;
+#else
   m->dir = m->fd = -1;
+#endif
   int n, d;
   if (!path || !width || !height || width > (unsigned)INT_MAX || height > (unsigned)INT_MAX) {
     failed(err, cap, "invalid path or dimensions", 0);
@@ -312,6 +509,16 @@ bool bs_master_finish(LinearMovie *m, char *err, size_t cap) {
   rc = av_write_trailer(m->out);
   avio_flush(m->out->pb);
   if (rc < 0 || (rc = m->out->pb->error) < 0) return failed(err, cap, "trailer", rc);
+#if defined(_WIN32)
+  if (!bs_media_fsync(m->fd)) return failed(err, cap, "flush", AVERROR(errno));
+  bool closed = bs_media_close(m->fd);
+  m->fd = -1;
+  if (!closed) return failed(err, cap, "close", AVERROR(errno));
+  if (!same_stage_win(&m->dir, m->folder) || !still_ours(m))
+    return failed(err, cap, "stage changed", 0);
+  if (!bs_media_dir_publish_exclusive(&m->dir, m->partial, m->name))
+    return failed_win(err, cap, "publish");
+#else
   if (fsync(m->fd)) return failed(err, cap, "flush", AVERROR(errno));
   rc = close(m->fd);
   m->fd = -1;
@@ -320,6 +527,7 @@ bool bs_master_finish(LinearMovie *m, char *err, size_t cap) {
     return failed(err, cap, "stage changed", 0);
   if (renameat2(m->dir, m->partial, m->dir, m->name, RENAME_NOREPLACE))
     return failed(err, cap, "publish", AVERROR(errno));
+#endif
   m->partial[0] = 0;
   return true;
 }

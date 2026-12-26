@@ -231,7 +231,7 @@ static uint64_t pixels(uint8_t *out, uint64_t n) {
   // (sprites, mesh, puppet, or precomp) makes the wgpu texture a newer source.
   if (frame.read_layer)
     return win_read(out, n, frame.w, frame.h) ? n : 0;
-  if (!win.ui || win.ui_len < n || n > (uint64_t)SIZE_MAX)
+  if (!win.ui || win.owner != selected || win.ui_len < n || n > (uint64_t)SIZE_MAX)
     return 0;
   memcpy(out, win.ui, (size_t)n);
   return n;
@@ -439,8 +439,18 @@ uint64_t bloodshot_canvas_arm_base(uint64_t host, uint32_t w, uint32_t h,
                    (final ? BS_CANVAS_FINAL : 0u);
   float *backdrop = NULL;
   const char *error = bs_backplate(staged_rects, &staged_count, w, h, scale, &backdrop);
-  if (!error && frame.exr_handle)
-    error = "EXR plate backdrop is unavailable on Windows";
+  if (!error && frame.exr_handle) {
+    extern bool bs_exr_plate_backdrop(uint64_t, uint64_t, float, uint32_t,
+                                      uint32_t, float **, char *, size_t);
+    char ep_err[256] = {0};
+    if (!bs_exr_plate_backdrop(frame.exr_handle, frame.exr_picture,
+                               frame.exr_gain, w, h, &backdrop,
+                               ep_err, sizeof ep_err)) {
+      free(backdrop);
+      free(staged_rects);
+      return fail(ep_err[0] ? ep_err : "EXR plate load failed");
+    }
+  }
   if (error) {
     free(backdrop);
     free(staged_rects);
@@ -592,6 +602,14 @@ uint64_t bloodshot_canvas_read_preview(uint8_t *out, uint64_t n, uint32_t w,
       .ready = frame.finished, .fw = frame.w, .fh = frame.h,
       .read_bgra = bloodshot_canvas_read_bgra, .out = out, .n = n,
       .w = w, .h = h, .dw = dw, .dh = dh, .left = left, .top = top, .cw = cw, .ch = ch});
+}
+uint64_t bloodshot_canvas_exr_plate(uint64_t handle, uint64_t picture, float stops) {
+  if (!handle || !isfinite(stops) || stops < -32.f || stops > 32.f)
+    return fail("invalid EXR plate handle or exposure_stops");
+  frame.exr_handle = handle;
+  frame.exr_picture = picture;
+  frame.exr_gain = exp2f(stops);
+  return 1;
 }
 #include "canvas_scene3d.h"
 

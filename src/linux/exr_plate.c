@@ -1,25 +1,37 @@
-// Linux host for ExrPlateSource / StreamPlate:
+// Linux and Windows host for ExrPlateSource / StreamPlate:
 //   - Feeds scene-linear RGBA32F backdrops into `bs_expose` (`src/linux/negative.c`) for `.blood`
 //     films (AgX + bloom + halation + transparent Stage overlay composited in display-linear light).
 //   - Binds scene-linear associated RGBA16F plates as straight sRGB RGBA8 external images for
-//     `edit.json --engine vulkan` (no double-gamma, no dark alpha fringes).
+//     `edit.json` (no double-gamma, no dark alpha fringes).
 #define _GNU_SOURCE
 #include "../exr_plate_core.h"
 #include "../gpu/color_transfer_abi.h"
 
+#if defined(_WIN32)
+#define bs_linux_error bs_media_error
+// D3D12 keeps external image slots separate from the static image table.
+extern uint64_t blood_ui_upload_external_pixels(uint64_t, uint64_t, const uint8_t *,
+                                               uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t bs_host_image(uint64_t host, uint32_t image, const uint8_t *rgba,
+                              uint64_t len, uint64_t w, uint64_t h) {
+    return blood_ui_upload_external_pixels(host, image & 0x7fffffffu, rgba, len, w, h, w * 4, 0);
+}
+#else
 extern uint64_t bs_linux_error(const char *);
 extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t, uint64_t, uint64_t);
-extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint64_t, const uint8_t *, uint64_t, uint32_t, uint32_t);
+#define bs_host_image blood_linux_image
+#endif
+extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t, const uint8_t *, uint64_t, uint32_t, uint32_t);
 
 #pragma GCC visibility push(hidden)
 bool bs_exr_plate_backdrop(uint64_t handle, uint64_t picture, float gain,
                            uint32_t w, uint32_t h, float **out, char *err, size_t cap) {
-    pthread_mutex_lock(&g_ep_mu);
+    bs_ep_lock();
     uint32_t sw = 0, sh = 0;
     const BsHalf *src = bs_ep_fetch_locked(handle, picture, w, h, &sw, &sh, NULL, err, cap);
-    if (!src) { pthread_mutex_unlock(&g_ep_mu); return false; }
+    if (!src) { bs_ep_unlock(); return false; }
     float *buf = *out ? *out : malloc((size_t)w * (size_t)h * 4u * sizeof(float));
-    if (!buf) { pthread_mutex_unlock(&g_ep_mu); return bs_ep_fail(err, cap, "out of memory"); }
+    if (!buf) { bs_ep_unlock(); return bs_ep_fail(err, cap, "out of memory"); }
     for (uint32_t y = 0; y < h; y++) {
         for (uint32_t x = 0; x < w; x++) {
             float v[4];
@@ -31,7 +43,7 @@ bool bs_exr_plate_backdrop(uint64_t handle, uint64_t picture, float gain,
             dst[3] = v[3];
         }
     }
-    pthread_mutex_unlock(&g_ep_mu);
+    bs_ep_unlock();
     *out = buf;
     return true;
 }
@@ -78,12 +90,12 @@ uint64_t bloodshot_exr_plate_bind(
     if ((!host && !high) || !slot || slot > 64)
         return bs_linux_error("invalid EXR plate external slot or host");
     char err[256] = {0};
-    pthread_mutex_lock(&g_ep_mu);
+    bs_ep_lock();
     uint32_t w = 0, h = 0;
     const BsHalf *src = bs_ep_fetch_locked(handle, picture, 0, 0, &w, &h, NULL, err, sizeof err);
-    if (!src) { pthread_mutex_unlock(&g_ep_mu); return bs_linux_error(err); }
+    if (!src) { bs_ep_unlock(); return bs_linux_error(err); }
     uint8_t *rgba = malloc((size_t)w * (size_t)h * 4u);
-    if (!rgba) { pthread_mutex_unlock(&g_ep_mu); return bs_linux_error("out of memory"); }
+    if (!rgba) { bs_ep_unlock(); return bs_linux_error("out of memory"); }
     size_t n = (size_t)w * (size_t)h;
     for (size_t i = 0; i < n; i++) {
         float r = bs_float_from_half(src[4 * i + 0]);
@@ -106,9 +118,9 @@ uint64_t bloodshot_exr_plate_bind(
         rgba[4 * i + 2] = ep_u8(bs_lin_to_srgb(b));
         rgba[4 * i + 3] = ep_u8(a);
     }
-    pthread_mutex_unlock(&g_ep_mu);
-    uint64_t ok = high ? bloodshot_canvas_4x_image(high, 0x80000000u | slot, rgba, n * 4u, w, h)
-                       : blood_linux_image(host, 0x80000000u | slot, rgba, n * 4u, w, h);
+    bs_ep_unlock();
+    uint64_t ok = high ? bloodshot_canvas_4x_image(high, 0x80000000u | (uint32_t)slot, rgba, n * 4u, w, h)
+                       : bs_host_image(host, 0x80000000u | (uint32_t)slot, rgba, n * 4u, w, h);
     free(rgba);
     return ok;
 }

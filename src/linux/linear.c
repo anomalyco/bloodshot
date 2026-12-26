@@ -1,6 +1,6 @@
 // Reference signed compositing path. Camera pictures are decoded in
 // presentation order, never tone mapped. Supports EXR stills, EXR sequences
-// with dirty reload, resident preview, optical glow and (on Linux) ProRes 4444.
+// with dirty reload, resident preview, optical glow and ProRes 4444.
 // The same source runs on Linux and on Windows with clang-cl: paths, Unicode,
 // positional IO, file identity and the private output directory come from
 // src/win/media_shared.h there; libav* and zlib are the same libraries.
@@ -19,8 +19,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
 #include "linear_writer.h"
+#if !defined(_WIN32)
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +38,9 @@ enum { PROBE_META_CAP = 4, PROBE_LAYER_META_CAP = 6 };
 
 typedef struct {
   AVFormatContext *input;
+#if defined(_WIN32)
+  AVIOContext *io;
+#endif
   AVCodecContext *decoder;
   AVFrame *frame;
   AVPacket *packet;
@@ -66,10 +69,10 @@ typedef struct {
   OpticalGlow glow;
   ScatterField *field;
   char output[BS_LINEAR_PATH_MAX];
+  LinearMovie *master;
 #if defined(_WIN32)
   BsMediaDir dir;
 #else
-  LinearMovie *master;
   int dir;
 #endif
 } Scene;
@@ -214,8 +217,36 @@ static void camera_close(Camera *c) {
   av_packet_free(&c->packet);
   avcodec_free_context(&c->decoder);
   avformat_close_input(&c->input);
+#if defined(_WIN32)
+  if (c->io) {
+    bs_media_close((int)(intptr_t)c->io->opaque);
+    av_freep(&c->io->buffer);
+    avio_context_free(&c->io);
+  }
+#endif
   *c = (Camera){0};
 }
+
+#if defined(_WIN32)
+// FFmpeg's file protocol opens without FILE_SHARE_DELETE; pin a share-delete UTF-16 handle.
+static int camera_read(void *opaque, uint8_t *dst, int size) {
+  int n = _read((int)(intptr_t)opaque, dst, (unsigned)size);
+  return n > 0 ? n : n == 0 ? AVERROR_EOF : AVERROR(errno);
+}
+
+static int64_t camera_seek(void *opaque, int64_t offset, int whence) {
+  int fd = (int)(intptr_t)opaque;
+  whence &= ~AVSEEK_FORCE;
+  if (whence == AVSEEK_SIZE) {
+    int64_t sz = _filelengthi64(fd);
+    return sz < 0 ? AVERROR(errno) : sz;
+  }
+  if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+    return AVERROR(EINVAL);
+  int64_t at = _lseeki64(fd, offset, whence);
+  return at < 0 ? AVERROR(errno) : at;
+}
+#endif
 
 void bloodshot_linear_close(uint64_t id) {
   if (!id || sc.id != id)
@@ -231,9 +262,7 @@ void bloodshot_linear_close(uint64_t id) {
     close(sc.dir);
 #endif
   bs_scatter_free(sc.field);
-#if !defined(_WIN32)
   bs_master_close(sc.master);
-#endif
   free(sc.pixels);
   sc = (Scene){0};
 }
@@ -242,8 +271,26 @@ static uint64_t camera_open(Camera *c, const char *name) {
   if (c->input)
     return 0;
 #if defined(_WIN32)
-  if (!bs_media_regular_file(name, NULL))
+  int fd = bs_media_open_read(name);
+  if (fd < 0)
     return 0;
+  if (_filelengthi64(fd) <= 0) {
+    bs_media_close(fd);
+    return 0;
+  }
+  uint8_t *buf = av_malloc(65536);
+  if (buf)
+    c->io = avio_alloc_context(buf, 65536, 0, (void *)(intptr_t)fd, camera_read, NULL, camera_seek);
+  if (!c->io) {
+    av_free(buf);
+    bs_media_close(fd);
+    return 0;
+  }
+  c->input = avformat_alloc_context();
+  if (!c->input)
+    goto fail;
+  c->input->pb = c->io;
+  c->input->flags |= AVFMT_FLAG_CUSTOM_IO;
 #else
   struct stat st;
   if (stat(name, &st) || !S_ISREG(st.st_mode))
@@ -408,7 +455,6 @@ uint64_t bloodshot_linear_output(uint64_t id, uint32_t mode,
                                     const uint8_t *path, uint64_t n) {
   if (!id || id != sc.id || sc.end || sc.preview)
     return 0;
-#if !defined(_WIN32)
   if (mode == 0 && path_copy(sc.output, path, n)) {
     char err[256] = {0};
     sc.master = bs_master_open(sc.output, sc.w, sc.h, sc.num, sc.den, err, sizeof err);
@@ -416,7 +462,6 @@ uint64_t bloodshot_linear_output(uint64_t id, uint32_t mode,
     sc.end = UINT64_MAX;
     return 1;
   }
-#endif
   if (mode == 1 && path_copy(sc.output, path, n)) {
     sc.end = 1;
     return 1;
@@ -429,8 +474,17 @@ uint64_t bloodshot_linear_output(uint64_t id, uint32_t mode,
   if (start >= end || end - start > 10000)
     return bs_media_error("invalid EXR frame range");
 #if defined(_WIN32)
+  size_t len = (size_t)(n - 16);
+  int suffix = snprintf(NULL, 0, "/frame-%010llu.exr", (unsigned long long)(end - 1));
+  if (!bs_win_stage_dir_ok(sc.output, &len) || suffix < 0 ||
+      len + (size_t)suffix >= BS_LINEAR_PATH_MAX)
+    return bs_media_error("invalid EXR staging path");
   if (!bs_media_dir_open(sc.output, &sc.dir))
     return bs_media_error("linear output requires a private EXR directory");
+  if (strlen(sc.dir.path) + (size_t)suffix >= BS_LINEAR_PATH_MAX) {
+    bs_media_dir_close(&sc.dir);
+    return bs_media_error("invalid EXR staging path");
+  }
   if (!bs_media_dir_private(&sc.dir)) {
     bs_media_dir_close(&sc.dir);
     return bs_media_error("linear output requires a private EXR directory");
@@ -526,11 +580,8 @@ static uint64_t emit_common(uint64_t id, uint8_t *sha_hex, uint64_t sha_len) {
   info.width = sc.w;
   info.height = sc.h;
   bool ok;
-#if !defined(_WIN32)
   if (sc.master) ok = bs_master_write(sc.master, dst, err, sizeof err);
-  else
-#endif
-    ok = bs_linear_exr_write(path, &info, dst, (size_t)sc.w * 8, bytes, err, sizeof err);
+  else ok = bs_linear_exr_write(path, &info, dst, (size_t)sc.w * 8, bytes, err, sizeof err);
   if (!ok)
     return bs_media_error(err);
   sc.at++;
@@ -607,12 +658,15 @@ uint64_t bloodshot_linear_cache_stats(uint64_t id, uint64_t *stats, uint64_t len
 uint64_t bloodshot_linear_finish(uint64_t id) {
   if (!id || id != sc.id || sc.count || !sc.end)
     return bs_media_error("unfinished linear frame");
-#if !defined(_WIN32)
   if (sc.master) {
     char err[256] = {0};
     if (!bs_master_finish(sc.master, err, sizeof err)) return bs_media_error(err);
     sc.end = sc.at;
   }
+#if defined(_WIN32)
+  if (sc.dir.handle && !bs_media_dir_private(&sc.dir))
+    return bs_media_error("EXR staging directory changed");
+#else
   if (sc.dir >= 0 && !bs_same_stage(sc.dir, sc.output))
     return bs_media_error("EXR staging directory changed");
 #endif
