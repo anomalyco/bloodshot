@@ -33,8 +33,14 @@ static Picture *storage(unsigned frame) {
   return p->pixels ? p : NULL;
 }
 static bool associated(const Movie *m) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(60, 11, 100)
   return m->decoder->codec_id==AV_CODEC_ID_PRORES &&
          m->frame->alpha_mode==AVALPHA_MODE_PREMULTIPLIED;
+#else
+  // AVFrame.alpha_mode was added in libavutil 60.11.100 (FFmpeg 8.1).
+  (void)m;
+  return false;
+#endif
 }
 static const Picture *back_step(Movie *m,unsigned i) {
   if (!allow_back || m->seen<0 || !m->inter) return NULL;

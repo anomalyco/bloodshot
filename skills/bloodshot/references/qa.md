@@ -15,7 +15,7 @@ The wrapper builds as needed. `--lint` runs the CPU verifier. `--fail-fast` can 
 | [Report field](../../../src/verify/rules.blood) | How to use it |
 |---|---|
 | `frames`, `elapsed_ms`, `findings` | Check coverage and the failing rule. Inspect f−1, f and f+1. A deliberate editorial cut belongs in `Scene.cuts`. |
-| `first_defect` | When present, read `frame`, `rule`, `detail` and `bbox`. A box is numeric `{x,y,w,h}` in logical points or `null`. Multiply by the backing scale for pixels. |
+| `first_defect`, `defects` | Read `frame`, `rule`, `detail` and `bbox` (`{x,y,w,h}` in logical points or `null`; multiply by backing scale for pixels). `defects` lists up to `VerifyConfig.max_defects` hits (64 by default) across the checked `--from`/`--to` range. |
 | `audit.word_collision_details` | Check the two strings, `bbox_a`, `bbox_b`, `first_frame`, `span_frames` and `gap_pt`. `VerifyConfig.max_word_collision_details` caps JSON detail at 64 by default; 0 uncaps it. Use the count for the total. |
 | `audit.peak_quads`, `peak_tris`, `peak_strokes`, `peak_shader_rects` | Check [drawing budgets](graphics.md#panels-glass-and-light). A dropped instance or `gpu_cap_exceeded` means the picture is incomplete. |
 | `max_frame_step_px`, `max_shutter_step_px` | A readable pose can still strobe. Inspect the fastest interval and [shutter coverage](camera.md#one-exposure). |

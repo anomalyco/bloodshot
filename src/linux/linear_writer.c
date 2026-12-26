@@ -335,7 +335,10 @@ static int start(LinearMovie *m, int width, int height, int num, int den) {
   v->color_primaries = AVCOL_PRI_BT709;
   v->colorspace = AVCOL_SPC_BT709;
   v->color_trc = AVCOL_TRC_BT709;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(62, 15, 100)
+  // AVCodecContext.alpha_mode was added in libavcodec 62.15.100 (FFmpeg 8.1).
   v->alpha_mode = AVALPHA_MODE_STRAIGHT;
+#endif
   v->time_base = (AVRational){den, num};
   v->framerate = av_inv_q(v->time_base);
   v->sample_aspect_ratio = (AVRational){1,1};
@@ -357,7 +360,9 @@ static int start(LinearMovie *m, int width, int height, int num, int den) {
   m->frame->colorspace = v->colorspace;
   m->frame->color_trc = v->color_trc;
   m->frame->color_primaries = v->color_primaries;
-  m->frame->alpha_mode = v->alpha_mode;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(60, 11, 100)
+  m->frame->alpha_mode = AVALPHA_MODE_STRAIGHT;
+#endif
   if ((rc = av_frame_get_buffer(m->frame, 32)) < 0) return rc;
   uint8_t *buffer = av_malloc(65536);
   if (!buffer) return AVERROR(ENOMEM);
