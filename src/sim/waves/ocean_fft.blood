@@ -467,7 +467,7 @@ pub fn Ocean.cascade_count(o: Ocean) -> u64 { o.cascades.len() }
 
 // ── Evaluation & sampling ───────────────────────────────────────────────────
 
-priv fn evaluate_cascade(cs: CascadeSpectrum, n: u64, t_s: f64) -> CascadeSlice {
+priv fn evaluate_cascade(cs: CascadeSpectrum, n: u64, t_s: f64, k_nyq: f64) -> CascadeSlice {
     let total = n * n
     let half = n / 2
     let dk = std.f64.TAU / cs.length_m
@@ -490,7 +490,18 @@ priv fn evaluate_cascade(cs: CascadeSpectrum, n: u64, t_s: f64) -> CascadeSlice 
             let hr = (a.re * cp - a.im * sp) + (b.re * cp + b.im * sp)
             let hi = (a.re * sp + a.im * cp) + (b.im * cp - b.re * sp)
             let kx = (if ix < half { ix.to_f64() } else { ix.to_f64() - n.to_f64() }) * dk
-            let inv_k = 1.0 / std.f64.sqrt(kx * kx + kz * kz)
+            let k = std.f64.sqrt(kx * kx + kz * kz)
+            if k_nyq > 0.0 {
+                if k >= k_nyq { continue }
+                let k_lo = 0.5 * k_nyq
+                if k > k_lo {
+                    let u = (k - k_lo) / (k_nyq - k_lo)
+                    let w = 1.0 - u * u * (3.0 - 2.0 * u)
+                    hr *= w
+                    hi *= w
+                }
+            }
+            let inv_k = 1.0 / k
             let (nkx, nkz) = (kx * inv_k, kz * inv_k)
             let (fxx, fzz, fxz) = (-kx * nkx * lam, -kz * nkz * lam, -kx * nkz * lam)
             // Positive lam sharpens crests: d = +i*(k/|k|)*h*lam, s = +i*k*h, d_ij = -(k_i*k_j/|k|)*h*lam.
@@ -525,12 +536,16 @@ priv fn evaluate_cascade(cs: CascadeSpectrum, n: u64, t_s: f64) -> CascadeSlice 
     CascadeSlice { length_m: cs.length_m, n, dy, dx, dz, sx, sz, dxx, dzz, dxz }
 }
 
-/// Evaluate all cascades at timestamp `t_s` (seconds). Pure function of `t_s`.
-pub fn Ocean.evaluate(o: Ocean, t_s: f32) -> OceanFrame {
+priv fn evaluate_ocean(o: Ocean, t_s: f32, k_nyq: f64) -> OceanFrame {
     let t = if std.f32.is_finite(t_s) { t_s.to_f64() } else { 0.0 }
     let slices = Vec.with_capacity<CascadeSlice>(o.cascades.len())
-    for i in 0..o.cascades.len() { slices.push(evaluate_cascade(o.cascades[i], o.n, t)) }
+    for i in 0..o.cascades.len() { slices.push(evaluate_cascade(o.cascades[i], o.n, t, k_nyq)) }
     OceanFrame { foam_bias: o.foam_bias, foam_gain: o.foam_gain, slices }
+}
+
+/// Evaluate all cascades at timestamp `t_s` (seconds). Pure function of `t_s`.
+pub fn Ocean.evaluate(o: Ocean, t_s: f32) -> OceanFrame {
+    evaluate_ocean(o, t_s, 0.0)
 }
 
 @inline
@@ -569,10 +584,17 @@ priv fn accumulate_slice(mut acc: OceanAccum, s: CascadeSlice, x: f64, z: f64) {
 priv fn finish_ocean_sample(acc: OceanAccum, foam_bias: f32, foam_gain: f32) -> OceanSample {
     let (jxx, jzz, jxz) = (1.0 + acc.dxx, 1.0 + acc.dzz, acc.dxz)
     let jac = jxx * jzz - jxz * jxz
-    // Exact displaced-surface normal dP/dz x dP/dx, clamping Ny > 0 on folded crests.
-    let nx = acc.sz * jxz - jzz * acc.sx
-    let ny = std.f64.max(jac, OCEAN_NORMAL_MIN_Y)
-    let nz = jxz * acc.sx - acc.sz * jxx
+    // Keep the normal's horizontal Jacobian I + D positive definite on folded crests
+    // so nx/nz never invert when jxx or jzz turns negative; report raw jac and foam.
+    let tr = acc.dxx + acc.dzz
+    let diff = acc.dxx - acc.dzz
+    let lam_min = 0.5 * (tr - std.f64.sqrt(diff * diff + 4.0 * acc.dxz * acc.dxz))
+    let min_eig = 0.15
+    let ds = if 1.0 + lam_min < min_eig { (1.0 - min_eig) / (-lam_min) } else { 1.0 }
+    let (njxx, njzz, njxz) = (1.0 + acc.dxx * ds, 1.0 + acc.dzz * ds, acc.dxz * ds)
+    let nx = acc.sz * njxz - njzz * acc.sx
+    let ny = std.f64.max(njxx * njzz - njxz * njxz, OCEAN_NORMAL_MIN_Y)
+    let nz = njxz * acc.sx - acc.sz * njxx
     let inv = 1.0 / std.f64.sqrt(nx * nx + ny * ny + nz * nz)
     let jf = jac.to_f32()
     OceanSample {
@@ -612,16 +634,25 @@ priv fn validate_bake_options(opts: OceanBakeOptions, min_grid: u32) fails { Err
 }
 
 /// Bake a displaced Y-up XZ ocean `Mesh3D` and 1:1 per-vertex whitecap foam at `t_s`.
+///
+/// Modes above the mesh Nyquist wavenumber `pi / max(dx, dz)` are smoothly tapered
+/// out and vertex normals are clamped toward the displaced area-weighted geometric
+/// normal so sub-grid cascades do not alias into black grazing facets (keep fine
+/// detail in `bake_maps().normal`). UVs are bottom-up (`v = 1` at row 0, `origin_z`).
 pub fn Ocean.bake_mesh(o: Ocean, t_s: f32, options: OceanBakeOptions) -> OceanMesh fails { Error } {
     validate_bake_options(options, 2u32)?
-    let frame = o.evaluate(t_s)
     let (gx, gz) = (options.grid_x.to_u64(), options.grid_z.to_u64())
     let (inv_x, inv_z) = (1.0 / (gx - 1).to_f32(), 1.0 / (gz - 1).to_f32())
+    let mesh_dx = std.f64.max((options.width_m * inv_x).to_f64(), (options.depth_m * inv_z).to_f64())
+    let k_nyq = std.f64.PI / std.f64.max(mesh_dx, 1.0e-6)
+    let frame = evaluate_ocean(o, t_s, k_nyq)
     let mesh = Mesh3D {}
-    let foam = Vec.with_capacity<f32>(gx * gz)
+    let count = gx * gz
+    let foam = Vec.with_capacity<f32>(count)
     for iz in 0..gz {
-        let v = iz.to_f32() * inv_z
-        let wz = options.origin_z + v * options.depth_m
+        let tz = iz.to_f32() * inv_z
+        let v = 1.0 - tz
+        let wz = options.origin_z + tz * options.depth_m
         for ix in 0..gx {
             let u = ix.to_f32() * inv_x
             let wx = options.origin_x + u * options.width_m
@@ -630,12 +661,45 @@ pub fn Ocean.bake_mesh(o: Ocean, t_s: f32, options: OceanBakeOptions) -> OceanMe
             foam.push(s.foam)
         }
     }
+    let geom = Vec.filled<V3>(count, v3(0.0, 0.0, 0.0))
     for iz in 0..(gz - 1) {
         for ix in 0..(gx - 1) {
             let a = iz * gx + ix
-            mesh.triangle(a, a + gx, a + 1)
-            mesh.triangle(a + 1, a + gx, a + gx + 1)
+            let (b, c, d) = (a + 1, a + gx, a + gx + 1)
+            mesh.triangle(a, c, b)
+            mesh.triangle(b, c, d)
+            let (pa, pb, pc, pd) = (mesh.positions[a], mesh.positions[b], mesh.positions[c], mesh.positions[d])
+            let n0 = pc.sub(pa).cross(pb.sub(pa))
+            if n0.y > 0.0 {
+                geom[a] = geom[a].add(n0)
+                geom[c] = geom[c].add(n0)
+                geom[b] = geom[b].add(n0)
+            }
+            let n1 = pc.sub(pb).cross(pd.sub(pb))
+            if n1.y > 0.0 {
+                geom[b] = geom[b].add(n1)
+                geom[c] = geom[c].add(n1)
+                geom[d] = geom[d].add(n1)
+            }
         }
+    }
+    let min_y = OCEAN_NORMAL_MIN_Y.to_f32()
+    let min_dot: f32 = 0.96
+    let sin_max = std.f32.sqrt(1.0 - min_dot * min_dot)
+    for i in 0..count {
+        let g = geom[i]
+        let gl = g.length()
+        let ng = if gl > 1.0e-9 { g.mul(1.0 / gl) } else { v3(0.0, 1.0, 0.0) }
+        if ng.y < min_y { ng = v3(ng.x, min_y, ng.z).unit() }
+        let ns = mesh.normals[i]
+        let dot = ns.dot(ng)
+        if dot < min_dot {
+            let perp = ns.sub(ng.mul(dot))
+            let pl = perp.length()
+            ns = if pl > 1.0e-6 { ng.mul(min_dot).add(perp.mul(sin_max / pl)).unit() } else { ng }
+        }
+        if ns.y < min_y { ns = v3(ns.x, min_y, ns.z).unit() }
+        mesh.normals[i] = ns
     }
     OceanMesh { mesh, foam }
 }
