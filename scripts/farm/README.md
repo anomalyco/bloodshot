@@ -108,9 +108,13 @@ opening any SSH connection:
   --dry-run
 ```
 
-Re-run an interrupted job with `--resume` to skip frames whose target PNG already
-exists and starts with a valid PNG header (truncated or corrupt files are
-re-rendered automatically).
+Re-run an interrupted job with `--resume` to skip outputs that pass strict
+PNG/EXR validation (plus any `.sha256` sidecar) and carry a matching `.job`
+fingerprint sidecar for the film binary, render mode, output format, and
+forwarded arguments. Missing, corrupt, or mismatched outputs (including frames
+from an older render) are re-rendered automatically; `--env`, `--oidn-lib`, and
+staged assets are excluded from the fingerprint so callers can resume without
+repeating them.
 
 ## Preflight and asset safety
 
