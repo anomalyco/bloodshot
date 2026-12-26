@@ -130,12 +130,13 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
 
         AVVideoCodecType codec = AVVideoCodecTypeH264;
         NSMutableDictionary *comp = [NSMutableDictionary dictionary];
-        comp[AVVideoExpectedSourceFrameRateKey] = @(spec->fps);
         if (is_prores) {
             codec = AVVideoCodecTypeAppleProRes4444;
+            // ProRes rejects AVVideoExpectedSourceFrameRateKey; only alpha mode applies.
             comp[(NSString *)kVTCompressionPropertyKey_AlphaChannelMode] =
                 (NSString *)(spec->transparent ? kVTAlphaChannelMode_StraightAlpha : kVTAlphaChannelMode_PremultipliedAlpha);
         } else {
+            comp[AVVideoExpectedSourceFrameRateKey] = @(spec->fps);
             if (bitrate) {
                 comp[AVVideoAverageBitRateKey] = bitrate;
             } else {
