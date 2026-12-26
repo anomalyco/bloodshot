@@ -64,7 +64,7 @@ static pthread_mutex_t g_cn_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_cn_err[BS_ERR_CAP];
 static id<MTLComputePipelineState> g_cn_extract = nil;
 static id<MTLComputePipelineState> g_cn_blur = nil;
-static id<MTLComputePipelineState> g_cn_resolve[4];
+static id<MTLComputePipelineState> g_cn_resolve[8];
 static id<MTLComputePipelineState> g_cn_tooth_pso = nil;
 static BsSharedTex g_cn_src;
 static BsSharedTex g_cn_dst;
@@ -97,11 +97,11 @@ static bool cn_ensure_pipelines(bool gaussian, unsigned key) {
     // spectrally tinted lens ghosts. They do not apply to display ink.
     // Specialize these branches and the expensive print-tooth lattice so a
     // flat frame doesn't inherit their register or instruction footprint.
-    static NSString *source[4];
+    static NSString *source[8];
     if (!source[key]) {
         NSString *m = [bs_msl_cinema() stringByReplacingOccurrencesOfString:@"// FILM" withString:bs_film_msl()];
-        source[key] = [NSString stringWithFormat:@"#define CN_LINEAR %u\n#define CN_TOOTH %u\n%@%@",
-            key >> 1, key & 1u, bs_metal_msl_common(), m];
+        source[key] = [NSString stringWithFormat:@"#define CN_FLOAT_OUT %u\n#define CN_LINEAR %u\n#define CN_TOOTH %u\n%@%@",
+            (key >> 2) & 1u, (key >> 1) & 1u, key & 1u, bs_metal_msl_common(), m];
     }
     NSString *program = source[key];
     if (!g_cn_resolve[key]) g_cn_resolve[key] = bs_metal_compile_pipeline(program, @"cinema_resolve", g_cn_err, sizeof(g_cn_err));
@@ -325,7 +325,9 @@ static bool cn_encode_locked(
     const bool eighth_tail = gaussian && tail_sigma > kBsCinemaMaxSigmaQ;
     const uint32_t ew = (qw + 1u) / 2u, eh = (qh + 1u) / 2u;
     const bool use_tooth = g->optics[3] > 0.0f;
-    const unsigned variant = (ink ? 2u : 0u) | (use_tooth ? 1u : 0u);
+    const bool float_out = dst_unorm.pixelFormat == MTLPixelFormatRGBA16Float
+                        || dst_unorm.pixelFormat == MTLPixelFormatRGBA32Float;
+    const unsigned variant = (float_out ? 4u : 0u) | (ink ? 2u : 0u) | (use_tooth ? 1u : 0u);
     if (!cn_ensure_pipelines(gaussian, variant) || (gaussian && !cn_ensure_quarter(qw, qh))
         || (eighth_tail && !cn_ensure_eighth(ew, eh))) {
         if (err_buf != g_cn_err) bs_err_set(err_buf, err_cap, g_cn_err);

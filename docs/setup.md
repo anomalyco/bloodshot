@@ -38,6 +38,13 @@ can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth log
   for manifests and native headers, leaves them in place and rejects symlinks to package
   directories. If your copy is incomplete or from a different revision, move it aside
   and rerun setup. `setup --no-pkg` installs only the toolchain.
+- **Open Image Denoise (macOS arm64).** After installing the toolchain, `setup` runs
+  [install-oidn.sh](../scripts/install-oidn.sh) to download and SHA-256-verify the official
+  Metal-enabled [OIDN 2.5.1 release](https://github.com/RenderKit/oidn/releases/tag/v2.5.1)
+  into `~/.local/opt/oidn-2.5.1` (symlinked at `~/.local/opt/oidn`), because Homebrew's
+  `open-image-denoise` formula omits `libOpenImageDenoise_device_metal`. Skip it with
+  `./scripts/bloodshot setup --no-oidn` or `BLOODSHOT_SKIP_OIDN=1`, override the parent
+  directory with `BLOODSHOT_OIDN_PREFIX`, or point `BLOODSHOT_OIDN_LIB` at a specific dylib.
 - **Overrides.** `BLOOD_BIN` and `BLOOD_STD_STORE` take precedence over automatic
   discovery. Keep the compiler and standard library together. See
   [linked worktrees](../AGENTS.md#worktrees-builds-and-renders) to reuse a local installation.

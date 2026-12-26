@@ -1,7 +1,9 @@
 // Spatial reconstruction of two lighting lobes, depth-aware air and optional OIDN.
 #import "pathtrace_internal.h"
 #import "pathtrace_oidn.h"
+#include <dirent.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <stdio.h>
@@ -290,12 +292,34 @@ static bool oidn_ensure_prefilters(int auxQuality, char *err, size_t cap) {
     return true;
 }
 
+// Checks whether the directory holding a loaded OIDN dylib also ships the Metal device plugin.
+static bool oidn_has_metal_plugin(void *lib) {
+    void *sym = lib ? dlsym(lib, "oidnNewDevice") : NULL;
+    Dl_info info;
+    if (!sym || !dladdr(sym, &info) || !info.dli_fname) return false;
+    const char *slash = strrchr(info.dli_fname, '/');
+    if (!slash) return false;
+    const size_t dir_len = (size_t)(slash - info.dli_fname);
+    if (dir_len == 0 || dir_len >= PATH_MAX) return false;
+    char dir[PATH_MAX];
+    memcpy(dir, info.dli_fname, dir_len);
+    dir[dir_len] = '\0';
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "libOpenImageDenoise_device_metal", 32) == 0 &&
+            strstr(ent->d_name, ".dylib") != NULL) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static bool oidn_load_lib(char *err, size_t cap) {
-    static const char *const k_paths[] = {
-        "/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib",
-        "/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib",
-        "libOpenImageDenoise.dylib",
-    };
     const char *env = getenv("BLOODSHOT_OIDN_LIB");
     void *lib = NULL;
     if (env && env[0] != '\0') {
@@ -307,15 +331,43 @@ static bool oidn_load_lib(char *err, size_t cap) {
             return false;
         }
     } else {
-        for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); ++i) {
-            lib = dlopen(k_paths[i], RTLD_NOW | RTLD_LOCAL);
-            if (lib) break;
+        char home_link[PATH_MAX], home_ver[PATH_MAX];
+        const char *paths[5];
+        size_t n_paths = 0;
+        const char *home = getenv("HOME");
+        if (home && home[0] != '\0') {
+            int n1 = snprintf(home_link, sizeof(home_link), "%s/.local/opt/oidn/lib/libOpenImageDenoise.dylib", home);
+            if (n1 > 0 && (size_t)n1 < sizeof(home_link)) paths[n_paths++] = home_link;
+            int n2 = snprintf(home_ver, sizeof(home_ver), "%s/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise.dylib", home);
+            if (n2 > 0 && (size_t)n2 < sizeof(home_ver)) paths[n_paths++] = home_ver;
+        }
+        paths[n_paths++] = "/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib";
+        paths[n_paths++] = "/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib";
+        paths[n_paths++] = "libOpenImageDenoise.dylib";
+        const char *cpu_only = NULL;
+        for (size_t i = 0; i < n_paths; ++i) {
+            void *cand = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+            if (!cand) continue;
+            if (!dlsym(cand, "oidnNewMetalDevice") || !oidn_has_metal_plugin(cand)) {
+                if (!cpu_only) cpu_only = paths[i];
+                dlclose(cand);
+                continue;
+            }
+            lib = cand;
+            break;
         }
         if (!lib) {
-            snprintf(err, cap,
-                     "BLOODSHOT_DENOISE=oidn could not find libOpenImageDenoise.dylib "
-                     "(searched %s, %s, %s); set BLOODSHOT_OIDN_LIB to its path",
-                     k_paths[0], k_paths[1], k_paths[2]);
+            if (cpu_only) {
+                snprintf(err, cap,
+                         "BLOODSHOT_DENOISE=oidn found only a CPU-only OIDN at '%s' "
+                         "(missing libOpenImageDenoise_device_metal*.dylib); "
+                         "run ./scripts/bloodshot setup to install Metal-enabled OIDN or set BLOODSHOT_OIDN_LIB",
+                         cpu_only);
+            } else {
+                snprintf(err, cap,
+                         "BLOODSHOT_DENOISE=oidn could not find libOpenImageDenoise.dylib "
+                         "(run ./scripts/bloodshot setup on macOS arm64 or set BLOODSHOT_OIDN_LIB)");
+            }
             return false;
         }
     }
@@ -388,8 +440,11 @@ bool bs_trace_oidn_ready(char *err, size_t cap) {
     }
     if (!oidn_ensure_pipelines(f32, err, cap)) return false;
     if (!oidn_load_lib(err, cap)) return false;
+    const char *cpu_hint = (!g_oidn.newMetalDevice || !oidn_has_metal_plugin(g_oidn.lib))
+        ? " (missing libOpenImageDenoise_device_metal*.dylib — CPU-only build; run ./scripts/bloodshot setup)"
+        : "";
     if (g_oidn.isMetalSupported && !g_oidn.isMetalSupported((__bridge void *)mtlDev)) {
-        bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: Metal device is not supported by OIDN");
+        snprintf(err, cap, "BLOODSHOT_DENOISE=oidn: Metal device is not supported by OIDN%s", cpu_hint);
         goto fail;
     }
     g_oidn.sharedQueue = false;
@@ -405,8 +460,8 @@ bool bs_trace_oidn_ready(char *err, size_t cap) {
     if (!g_oidn.dev) {
         const char *msg = NULL;
         int code = g_oidn.getDeviceError(NULL, &msg);
-        snprintf(err, cap, "BLOODSHOT_DENOISE=oidn: failed to create Metal device (code %d): %s",
-                 code, msg ? msg : "unknown error");
+        snprintf(err, cap, "BLOODSHOT_DENOISE=oidn: failed to create Metal device (code %d): %s%s",
+                 code, msg ? msg : "unknown error", cpu_hint);
         goto fail;
     }
     g_oidn.commitDevice(g_oidn.dev);

@@ -350,6 +350,11 @@ texture2d<float, access::read> ink [[texture(4)]],
         col = title.rgb + negative * (1.0f - title.a);
         c0.a = 1.0f;
     }
+    if (CN_FLOAT_OUT && !CN_TOOTH && p.optics.z <= 0.0f) {
+        // Stay in linear light for the float canvas; film_output encodes and dithers once.
+        dst.write(float4(saturate(cn_fin3(col)), saturate(c0.a)), gid);
+        return;
+    }
     float3 e = wide ? cn_to_709(col) : cn_to_srgb(col);
     if (CN_TOOTH) {
         // Specks of worn ink multiplied over everything, then the paper's tooth screened on top.
@@ -372,6 +377,11 @@ texture2d<float, access::read> ink [[texture(4)]],
             wgt = mix(wgt,dye,stock.x)*(1-titleMask);
             e += cn_grain(gid, p.d.z) * p.optics.z * wgt;
         }
+    }
+    if (CN_FLOAT_OUT) {
+        // Tooth and grain are shaped in sRGB; return to linear without 8-bit quantization.
+        dst.write(float4(sf_to_lin(saturate(e)), saturate(c0.a)), gid);
+        return;
     }
     if (wide) {
         // Quantize only at 16 bits, after the look and grain. FFmpeg

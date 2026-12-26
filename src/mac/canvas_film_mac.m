@@ -3,8 +3,8 @@
 // code, straight into the layout its reader takes (`BsOutput`). An 8-bit canvas rounds after every
 // layer, which erases fine grain and leaves steps in dark ramps.
 //
-// `BsCanvas.deep` turns it on, per frame. It carries layers, groups, mattes, effects, adjustments and
-// the shutter. MacroLens, CinemaGrade and scene-linear plates keep the canvas they were made for.
+// `BsCanvas.deep` turns it on, per frame. It carries layers, groups, mattes, effects, adjustments,
+// the shutter and CinemaGrade. MacroLens and scene-linear plates keep the canvas they were made for.
 //
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
@@ -44,10 +44,11 @@ static bool film_pass(id<MTLCommandBuffer> cb, unsigned kernel, id<MTLTexture> s
 }
 
 bool bs_film_prepare(BsCanvas *cv, char *err, size_t cap) {
-    if (cv->tails) {
-        bs_err_set(err, cap, "the float canvas does not carry a lens or a film grade");
+    if (cv->tails & ~BS_TAIL_CINEMA) {
+        bs_err_set(err, cap, "the float canvas does not carry a lens");
         return false;
     }
+    cv->film_graded = false;
     // The 8-bit shutter keeps a second texture beside the same sum: never leave it at another size.
     if (cv->blur_on) cv->blur_minmax = nil;
     if (bs_canvas_texture_ensure(cv, &cv->film, BS_CANVAS_GROUP) &&
@@ -88,7 +89,9 @@ bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, ch
 }
 
 id<MTLTexture> bs_film_finished(const BsCanvas *cv) {
-    return !cv->film_ready ? nil : cv->blur_on ? cv->blur_accum : cv->film;
+    if (!cv->film_ready) return nil;
+    if (cv->film_graded) return cv->film_layer;
+    return cv->blur_on ? cv->blur_accum : cv->film;
 }
 
 static bool film_output(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap) {
@@ -117,11 +120,28 @@ bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, char *err, size_t cap)
         bs_err_set(err, cap, "the float canvas does not carry a scene-linear plate");
         return false;
     }
-    if (!cv->blur_on) return film_output(cv, cb, cv->film, err, cap);
-    const struct {
-        float weight;
-        uint32_t first;
-    } u = { cv->blur_weight, (cv->blur_flags & BS_BLUR_FIRST) != 0u };
-    if (!film_pass(cb, FILM_SUM, cv->film, cv->blur_accum, nil, &u, sizeof(u), cv->width, cv->height, err, cap)) return false;
-    return !(cv->blur_flags & BS_BLUR_LAST) || film_output(cv, cb, cv->blur_accum, err, cap);
+    id<MTLTexture> src = cv->film;
+    if (cv->blur_on) {
+        const struct {
+            float weight;
+            uint32_t first;
+        } u = { cv->blur_weight, (cv->blur_flags & BS_BLUR_FIRST) != 0u };
+        if (!film_pass(cb, FILM_SUM, cv->film, cv->blur_accum, nil, &u, sizeof(u), cv->width, cv->height, err, cap)) return false;
+        if (!(cv->blur_flags & BS_BLUR_LAST)) return true;
+        src = cv->blur_accum;
+    }
+    cv->film_graded = false;
+    if ((cv->tails & BS_TAIL_CINEMA) != 0u) {
+        bool noop = false;
+        // All layers are done, so film_layer is free to hold the linear RGBA16Float graded frame.
+        if (!bs_cinema_encode_tex(cb, src, nil, cv->film_layer, cv->width, cv->height,
+                                  cv->cinema_params, cv->cinema_seed, false, &noop, err, cap)) {
+            return false;
+        }
+        if (!noop) {
+            src = cv->film_layer;
+            cv->film_graded = true;
+        }
+    }
+    return film_output(cv, cb, src, err, cap);
 }

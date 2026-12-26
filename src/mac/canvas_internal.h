@@ -270,7 +270,7 @@ typedef struct {
     BsExposure exposure;           // optional scene-linear background and title integral
     BsExposure backdrop;           // camera misses behind Scene3D, independent of indirect light
     id<MTLTexture> primary;        // RG32F, only for post-Scene3D stamps
-    bool linear, linear_receipt, negative_ready, film_ready;
+    bool linear, linear_receipt, negative_ready, film_ready, film_graded;
     BsDualTex frame;               // the picture so far
     BsDualTex alt;                 // the next pass's output, swapped with `frame`
     BsDualTex layer;               // a layer with its own ShaderStamps
@@ -380,8 +380,9 @@ bool bs_lens_encode_tex(
     size_t err_cap
 );
 
-// Encodes `CinemaGrade` onto `cb`, writing BGRA8 texels directly into `dst_unorm` (either a
-// `BsDualTex` view or an `AVAssetWriter` IOSurface texture). Sets `*out_noop` to true without
+// Encodes `CinemaGrade` onto `cb`, writing sRGB BGRA8 texels into `dst_unorm` (or unquantized
+// linear premultiplied RGBA when `dst_unorm` is RGBA16Float/RGBA32Float, for the float canvas).
+// Sets `*out_noop` to true without
 // encoding when all grade strengths are zero.
 // With non-nil ink, src is scene-linear and ink is premultiplied display-linear.
 // With separated_star, src.a is the exposure of direct stellar hits.

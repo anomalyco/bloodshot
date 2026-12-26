@@ -43,9 +43,13 @@ The compacted adaptive path refines groups of pixels in waves, using nearby erro
 
 For [Open Image Denoise](../../../src/mac/pathtrace_resolve_mac.m) on supported Metal hardware, set `BLOODSHOT_DENOISE=oidn`. OIDN **replaces** the spatial à-trous passes (`Trace3D.denoise_passes`) rather than stacking after them, so frames are not double-filtered (it is skipped only on viewer batch/draft and temporal warmup). When `denoise_passes > 0`, OIDN recombines `albedo × diffuse + specular` (using `Temporal3D`'s resolved buffers when active) together with the `split_glass` / key-light front-reflection buffer before denoising, so `split_glass` reflections are retained; at `denoise_passes == 0`, it denoises the combined plate and enables the albedo and normal guides automatically. A nonempty `BLOODSHOT_OIDN_LIB` must point to the **library file**. A failed override stops the load. Otherwise the loader tries `libOpenImageDenoise.dylib` in the following order:
 
-1. `/Applications/Blender.app/Contents/Resources/lib/`
-2. `/opt/homebrew/opt/open-image-denoise/lib/`
-3. The dynamic loader's search path, using the bare filename.
+1. `~/.local/opt/oidn/lib/` (installed by `./scripts/bloodshot setup` on macOS arm64)
+2. `~/.local/opt/oidn-2.5.1/lib/`
+3. `/opt/homebrew/opt/open-image-denoise/lib/` (skipped if it lacks `libOpenImageDenoise_device_metal*.dylib`)
+4. `/Applications/Blender.app/Contents/Resources/lib/` (fallback if already present)
+5. The dynamic loader's search path, using the bare filename.
+
+If only a CPU-only build is found, the loader fails with a hint to run `./scripts/bloodshot setup` (or set `BLOODSHOT_OIDN_LIB`).
 
 ```sh
 BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_QUALITY=balanced \

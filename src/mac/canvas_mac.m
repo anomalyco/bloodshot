@@ -434,6 +434,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_begin(uint64_t av_handle, uint32_t bl
         g_cv.tails_done = false;
         g_cv.negative_ready = false;
         g_cv.film_ready = false;
+        g_cv.film_graded = false;
         const bool deep = (blur_flags & BS_CANVAS_DEEP) != 0u;
         const bool torn = blur_on && !(blur_flags & BS_BLUR_FIRST) && deep != g_cv.deep;
         if (torn) bs_cv_fail("a shutter cannot change canvas between its samples");
