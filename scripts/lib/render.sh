@@ -401,7 +401,7 @@ USAGE
         kill -KILL "$render_pid" 2>/dev/null || true
         # MSYS kill can miss a native Windows child; taskkill requires the Windows PID.
         if [[ "$win_pid" =~ ^[0-9]+$ ]] && kill -0 "$render_pid" 2>/dev/null && command -v taskkill >/dev/null 2>&1; then
-          taskkill //F //T //PID "$win_pid" >/dev/null 2>&1 || true
+          MSYS_NO_PATHCONV=1 taskkill /F /T /PID "$win_pid" >/dev/null 2>&1 || true
         fi
       fi
     ) &

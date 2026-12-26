@@ -85,9 +85,14 @@ LOCK_HELD=""
 LOCK_TOKEN=""
 win_pid_alive() {
   local pid="$1" out=""
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
   if command -v tasklist >/dev/null 2>&1; then
-    out="$(tasklist //FO CSV //NH //FI "PID eq $pid" 2>/dev/null || true)"
+    # Fail closed (treat as alive) on any tasklist error; MSYS_NO_PATHCONV=1 keeps
+    # single-slash flags intact even when MSYS2_ARG_CONV_EXCL=* is set.
+    if ! out="$(MSYS_NO_PATHCONV=1 tasklist /FO CSV /NH /FI "PID eq $pid" 2>/dev/null)"; then
+      return 0
+    fi
+    [[ -n "$out" ]] || return 0
     [[ "$out" == *"\",\"$pid\",\""* ]]
     return $?
   fi
@@ -96,23 +101,24 @@ win_pid_alive() {
 release_compiler_lock() {
   [[ -n "$LOCK_HELD" ]] || return 0
   local cur=""
-  if [[ -n "$LOCK_TOKEN" && -f "$COMPILER_LOCK/pid" ]]; then
-    read -r cur < "$COMPILER_LOCK/pid" 2>/dev/null || cur=""
-    cur="${cur%$'\r'}"
-    if [[ "$cur" == "$LOCK_TOKEN" ]]; then
-      rm -f "$COMPILER_LOCK/pid" 2>/dev/null || true
+  if [[ -n "$LOCK_TOKEN" ]]; then
+    if [[ -f "$COMPILER_LOCK/pid" ]]; then
+      read -r cur < "$COMPILER_LOCK/pid" 2>/dev/null || cur=""
+      cur="${cur%$'\r'}"
+      if [[ "$cur" == "$LOCK_TOKEN" ]]; then
+        rm -f "$COMPILER_LOCK/pid" 2>/dev/null || true
+        rmdir "$COMPILER_LOCK" 2>/dev/null || true
+      fi
     fi
-  else
-    rm -f "$COMPILER_LOCK/pid" 2>/dev/null || true
   fi
-  rmdir "$COMPILER_LOCK" 2>/dev/null || true
   LOCK_HELD=""
   LOCK_TOKEN=""
 }
 lock_compiler() {
   mkdir -p "$ROOT/target"
   if [[ $WINDOWS == 1 ]]; then
-    local waited=0 missing_pid=0 owner="" owner_winpid="" stale_dir="" self_msys="" self_win=""
+    local waited=0 missing_pid=0 owner="" cur_owner="" owner_winpid=""
+    local reclaim_lock="$COMPILER_LOCK.reclaim.d" reclaimed=0 stale_dir="" self_msys="" self_win=""
     while ! mkdir "$COMPILER_LOCK" 2>/dev/null; do
       if (( waited > 0 && waited % 5 == 0 )); then
         if [[ -f "$COMPILER_LOCK/pid" ]]; then
@@ -122,21 +128,44 @@ lock_compiler() {
           owner="${owner%$'\r'}"
           owner_winpid="${owner%% *}"
           if [[ "$owner_winpid" =~ ^[0-9]+$ ]] && ! win_pid_alive "$owner_winpid"; then
-            stale_dir="$COMPILER_LOCK.stale.${BASHPID:-$$}.$RANDOM"
-            if mv "$COMPILER_LOCK" "$stale_dir" 2>/dev/null; then
-              rm -rf "$stale_dir" 2>/dev/null || true
-              continue
+            if mkdir "$reclaim_lock" 2>/dev/null; then
+              reclaimed=0
+              cur_owner=""
+              if [[ -f "$COMPILER_LOCK/pid" ]]; then
+                read -r cur_owner < "$COMPILER_LOCK/pid" 2>/dev/null || cur_owner=""
+                cur_owner="${cur_owner%$'\r'}"
+              fi
+              if [[ -n "$owner" && "$cur_owner" == "$owner" ]]; then
+                stale_dir="$COMPILER_LOCK.stale.${BASHPID:-$$}.$RANDOM"
+                if mv "$COMPILER_LOCK" "$stale_dir" 2>/dev/null; then
+                  rm -rf "$stale_dir" 2>/dev/null || true
+                  reclaimed=1
+                fi
+              fi
+              rmdir "$reclaim_lock" 2>/dev/null || true
+              if (( reclaimed == 1 )); then
+                continue
+              fi
             fi
           fi
         else
           # Give a concurrent winner a moment to write pid before reclaiming an empty lock dir.
           missing_pid=$((missing_pid + 1))
           if (( missing_pid >= 3 )); then
-            stale_dir="$COMPILER_LOCK.stale.${BASHPID:-$$}.$RANDOM"
-            if mv "$COMPILER_LOCK" "$stale_dir" 2>/dev/null; then
-              rm -rf "$stale_dir" 2>/dev/null || true
-              missing_pid=0
-              continue
+            if mkdir "$reclaim_lock" 2>/dev/null; then
+              reclaimed=0
+              if [[ -d "$COMPILER_LOCK" && ! -f "$COMPILER_LOCK/pid" ]]; then
+                stale_dir="$COMPILER_LOCK.stale.${BASHPID:-$$}.$RANDOM"
+                if mv "$COMPILER_LOCK" "$stale_dir" 2>/dev/null; then
+                  rm -rf "$stale_dir" 2>/dev/null || true
+                  reclaimed=1
+                fi
+              fi
+              rmdir "$reclaim_lock" 2>/dev/null || true
+              if (( reclaimed == 1 )); then
+                missing_pid=0
+                continue
+              fi
             fi
           fi
         fi
@@ -154,7 +183,8 @@ lock_compiler() {
       read -r self_win < "/proc/$self_msys/winpid" 2>/dev/null || self_win=""
       self_win="${self_win%$'\r'}"
     fi
-    LOCK_TOKEN="${self_win:-$self_msys} $self_msys $RANDOM"
+    [[ "$self_win" =~ ^[0-9]+$ ]] || self_win=""
+    LOCK_TOKEN="${self_win:-unknown} $self_msys $RANDOM"
     printf '%s\n' "$LOCK_TOKEN" > "$COMPILER_LOCK/pid"
     LOCK_HELD=1
     trap release_compiler_lock EXIT

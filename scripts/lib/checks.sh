@@ -44,7 +44,7 @@ check_examples_layout() {
 
 # src/mac stays in small files: each at most 750 lines, each .m compiled, warnings fatal.
 check_objc() {
-  local bad=0 stats="" count=0 largest=0 c l
+  local bad=0 stats="" count=0 largest=0 c l tag rest
   stats="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
@@ -55,7 +55,7 @@ check_objc() {
         if (cur == "") return
         if (lines > largest) largest = lines
         if (lines > 750) {
-          printf "objc: %s has %d lines (budget 750); split it along a seam, as avwriter_*_mac.m share avwriter_internal.h\n", relpath(cur), lines > "/dev/stderr"
+          printf "ERR\tobjc: %s has %d lines (budget 750); split it along a seam, as avwriter_*_mac.m share avwriter_internal.h\n", relpath(cur), lines
           bad = 1
         }
       }
@@ -74,7 +74,7 @@ check_objc() {
             b = f
             sub(/.*\//, "", b)
             if (index(pkg, "\"mac/" b "\"") == 0) {
-              printf "objc: %s is not in c_sources in src/package.blood, so it is never compiled\n", relpath(f) > "/dev/stderr"
+              printf "ERR\tobjc: %s is not in c_sources in src/package.blood, so it is never compiled\n", relpath(f)
               bad = 1
             }
           }
@@ -84,7 +84,7 @@ check_objc() {
       {
         lines++
         if (is_h && !hdr_exp && $0 ~ /^BLOODSHOT_EXPORT([^A-Za-z0-9_]|$)/) {
-          printf "objc: %s defines BLOODSHOT_EXPORT inside header; promote implementation to a *_mac.m file in c_sources\n", relpath(cur) > "/dev/stderr"
+          printf "ERR\tobjc: %s defines BLOODSHOT_EXPORT inside header; promote implementation to a *_mac.m file in c_sources\n", relpath(cur)
           hdr_exp = 1
           bad = 1
         }
@@ -92,14 +92,19 @@ check_objc() {
       END {
         if (ARGC <= 1) exit 0
         flush()
-        printf "%d %d\n", count, largest
+        printf "STAT\t%d\t%d\n", count, largest
         exit bad
       }
     ')" || bad=1
-  while read -r c l; do
-    [[ -n "$c" ]] || continue
-    count=$((count + c))
-    if (( l > largest )); then largest=$l; fi
+  while IFS=$'\t' read -r tag rest; do
+    case "$tag" in
+      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
+      STAT)
+        IFS=$'\t' read -r c l <<< "$rest"
+        count=$((count + c))
+        if (( l > largest )); then largest=$l; fi
+        ;;
+    esac
   done <<< "$stats"
   if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/src/package.blood"; then
     echo "objc: c_flags in src/package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
@@ -162,7 +167,7 @@ check_objc() {
 
 # Shared Linux and Windows C stays in small files too: each at most 750 lines.
 check_portable_c() {
-  local bad=0 stats="" count=0 largest=0 c l
+  local bad=0 stats="" count=0 largest=0 c l tag rest
   stats="$(find "$ROOT/src/linux" "$ROOT/src/win" -type f \( -name '*.c' -o -name '*.h' \) -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
@@ -173,7 +178,7 @@ check_portable_c() {
         if (cur == "") return
         if (lines > largest) largest = lines
         if (lines > 750) {
-          printf "c: %s has %d lines (budget 750); split it along a seam\n", relpath(cur), lines > "/dev/stderr"
+          printf "ERR\tc: %s has %d lines (budget 750); split it along a seam\n", relpath(cur), lines
           bad = 1
         }
       }
@@ -192,7 +197,7 @@ check_portable_c() {
           if (index(rel, "src/win/") == 1 && rel ~ /\.c$/) {
             wrel = substr(rel, 5)
             if (index(pkg, "\"" wrel "\"") == 0) {
-              printf "c: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel > "/dev/stderr"
+              printf "ERR\tc: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel
               bad = 1
             }
           }
@@ -203,14 +208,19 @@ check_portable_c() {
       END {
         if (ARGC <= 1) exit 0
         flush()
-        printf "%d %d\n", count, largest
+        printf "STAT\t%d\t%d\n", count, largest
         exit bad
       }
     ')" || bad=1
-  while read -r c l; do
-    [[ -n "$c" ]] || continue
-    count=$((count + c))
-    if (( l > largest )); then largest=$l; fi
+  while IFS=$'\t' read -r tag rest; do
+    case "$tag" in
+      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
+      STAT)
+        IFS=$'\t' read -r c l <<< "$rest"
+        count=$((count + c))
+        if (( l > largest )); then largest=$l; fi
+        ;;
+    esac
   done <<< "$stats"
   [[ $bad -eq 0 ]] || return 1
   echo "c: $count files under src/linux and src/win, largest $largest lines"
@@ -218,7 +228,7 @@ check_portable_c() {
 
 # Every batch entry in src/package.blood points at a folder the architecture doc names.
 check_batch_docs() {
-  local out
+  local out="" bad=0 tag rest
   [[ -s "$ROOT/ARCHITECTURE.md" ]] || { echo "docs: ARCHITECTURE.md is missing or empty" >&2; return 1; }
   out="$(LC_ALL=C awk '
     FNR == NR {
@@ -250,15 +260,21 @@ check_batch_docs() {
           if (index(arch[j], d) > 0) { found = 1; break }
         }
         if (!found) {
-          printf "docs: batch entry %s in src/package.blood is not named in ARCHITECTURE.md\n", d > "/dev/stderr"
+          printf "ERR\tdocs: batch entry %s in src/package.blood is not named in ARCHITECTURE.md\n", d
           bad = 1
         }
       }
       if (bad) exit 1
-      printf "docs: %d batch entries in src/package.blood are named in ARCHITECTURE.md\n", n
+      printf "OK\tdocs: %d batch entries in src/package.blood are named in ARCHITECTURE.md\n", n
     }
-  ' "$ROOT/ARCHITECTURE.md" "$ROOT/src/package.blood")" || return 1
-  printf '%s\n' "$out"
+  ' "$ROOT/ARCHITECTURE.md" "$ROOT/src/package.blood")" || bad=1
+  while IFS=$'\t' read -r tag rest; do
+    case "$tag" in
+      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
+      OK) printf '%s\n' "$rest" ;;
+    esac
+  done <<< "$out"
+  [[ $bad -eq 0 ]] || return 1
 }
 
 # Zero-token hygiene guards for bug patterns that must never return.
@@ -307,7 +323,7 @@ check_engine_sizes() {
         if (cur == "") return
         if (total >= 800 || prod >= 750) {
           rel = (index(cur, prefix) == 1) ? substr(cur, length(prefix) + 1) : cur
-          printf "size: %s has %d lines outside its tests, %d in all\n", rel, prod, total > "/dev/stderr"
+          printf "size: %s has %d lines outside its tests, %d in all\n", rel, prod, total
           bad = 1
         }
       }
@@ -328,7 +344,7 @@ check_engine_sizes() {
         flush()
         exit bad
       }
-    ' || size_bad=1
+    ' >&2 || size_bad=1
   [[ $size_bad -eq 0 ]] || return 1
   echo "size: every engine file is inside its budget"
 }

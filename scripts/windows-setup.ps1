@@ -103,6 +103,49 @@ function Find-First([string[]]$candidates) {
     return $null
 }
 
+# PowerShell 5.1 turns redirected native stderr (2>&1 / 2>$null) into a terminating
+# RemoteException when $ErrorActionPreference is 'Stop', even on exit code 0.
+function Invoke-NativeCapture([string]$exe, [string[]]$arguments = @()) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = @(& $exe @arguments 2>&1)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $raw) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            $lines.Add($item.Exception.Message)
+        } else {
+            $lines.Add([string]$item)
+        }
+    }
+    return @{
+        ExitCode = $code
+        Lines    = $lines.ToArray()
+        Text     = ($lines -join "`n")
+    }
+}
+
+function Invoke-NativeQuiet([string]$exe, [string[]]$arguments = @()) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = @(& $exe @arguments 2>$null)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $raw) { $lines.Add([string]$item) }
+    return @{
+        ExitCode = $code
+        Lines    = $lines.ToArray()
+        Text     = ($lines -join "`n")
+    }
+}
 $cygpathCandidates = @(
     'C:\Program Files\Git\usr\bin\cygpath.exe',
     'C:\Program Files (x86)\Git\usr\bin\cygpath.exe'
@@ -117,12 +160,30 @@ function ConvertTo-NativePath([string]$p) {
     if ([string]::IsNullOrWhiteSpace($p)) { return '' }
     if ((Test-Path -LiteralPath $p) -or -not $p.StartsWith('/')) { return $p }
     if ($Cygpath) {
-        $converted = (& $Cygpath -w $p 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($converted)) {
+        $res = Invoke-NativeQuiet $Cygpath @('-w', $p)
+        $converted = $res.Text.Trim()
+        if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($converted)) {
             return $converted
         }
     }
     return $p
+}
+
+function ConvertTo-PosixPath([string]$p) {
+    if ([string]::IsNullOrWhiteSpace($p)) { return '' }
+    if ($Cygpath) {
+        $res = Invoke-NativeQuiet $Cygpath @('-u', $p)
+        $converted = $res.Text.Trim()
+        if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($converted)) {
+            return $converted
+        }
+    }
+    # Without cygpath, rewrite C:/... to /c/... so env.sh PATH never splits on ':'.
+    $slash = $p.Replace('\', '/')
+    if ($slash -match '^([A-Za-z]):(.*)$') {
+        return '/' + $Matches[1].ToLowerInvariant() + $Matches[2]
+    }
+    return $slash
 }
 
 $TarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
@@ -161,18 +222,19 @@ function Get-Sha256Hex([string]$path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
 }
 
-function Assert-Sha256([string]$path, [string]$expected, [string]$label) {
+function Assert-Sha256([string]$path, [string]$expected, [string]$label, [string]$hint = '') {
     $want = $expected.Trim().ToLowerInvariant()
     if ($want -notmatch '^[0-9a-f]{64}$') {
         throw "windows-setup: invalid expected SHA-256 for ${label}: '$expected'"
     }
     $got = Get-Sha256Hex $path
     if ($got -ne $want) {
-        throw "windows-setup: SHA-256 mismatch for $label ($path): expected $want, got $got"
+        $suffix = if ([string]::IsNullOrWhiteSpace($hint)) { '' } else { " ($hint)" }
+        throw "windows-setup: SHA-256 mismatch for $label ($path): expected $want, got $got$suffix"
     }
 }
 
-function Get-VerifiedArchive([string]$url, [string]$dest, [string]$sha256, [string]$label, [string]$ghTag = '', [string]$ghPattern = '') {
+function Get-VerifiedArchive([string]$url, [string]$dest, [string]$sha256, [string]$label, [string]$ghTag = '', [string]$ghPattern = '', [string]$hint = '') {
     if (-not (Test-Path -LiteralPath $dest)) {
         $part = "$dest.part.$PID"
         if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
@@ -205,14 +267,14 @@ function Get-VerifiedArchive([string]$url, [string]$dest, [string]$sha256, [stri
             throw "windows-setup: failed to download $label from $url"
         }
         try {
-            Assert-Sha256 $part $sha256 $label
+            Assert-Sha256 $part $sha256 $label $hint
         } catch {
             Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
             throw
         }
         Move-Item -LiteralPath $part -Destination $dest -Force
     } else {
-        Assert-Sha256 $dest $sha256 $label
+        Assert-Sha256 $dest $sha256 $label $hint
     }
 }
 
@@ -395,7 +457,7 @@ if (-not $clang) {
 if (-not $clang) { $clang = Find-First @('clang.exe') }
 if (-not $clang) { throw 'windows-setup: clang.exe not found (install LLVM 19+ or set BLOOD_CC)' }
 $clangBin = Split-Path -Parent $clang
-$verText = (& $clang --version 2>&1 | Out-String)
+$verText = (Invoke-NativeCapture $clang @('--version')).Text
 if ($verText -notmatch 'clang version (\d+)\.(\d+)') { throw "windows-setup: cannot read clang version: $verText" }
 $clangMajor = [int]$Matches[1]
 if ($clangMajor -lt 19) { throw "windows-setup: clang $clangMajor is too old (Blood needs 19+)" }
@@ -406,7 +468,7 @@ $llvmAr      = Find-First @((Join-Path $clangBin 'llvm-ar.exe'), 'llvm-ar.exe')
 $llvmDlltool = Find-First @((Join-Path $clangBin 'llvm-dlltool.exe'), 'llvm-dlltool.exe')
 $llvmReadobj = Find-First @((Join-Path $clangBin 'llvm-readobj.exe'), 'llvm-readobj.exe')
 
-$rtLib = (& $clang --target=x86_64-pc-windows-msvc --rtlib=compiler-rt --print-libgcc-file-name 2>$null | Out-String).Trim()
+$rtLib = (Invoke-NativeQuiet $clang @('--target=x86_64-pc-windows-msvc', '--rtlib=compiler-rt', '--print-libgcc-file-name')).Text.Trim()
 if ([string]::IsNullOrWhiteSpace($rtLib) -or -not (Test-Path -LiteralPath $rtLib)) {
     throw "windows-setup: compiler-rt builtins library not found for $clang (expected clang_rt.builtins-x86_64.lib)"
 }
@@ -415,7 +477,10 @@ Ok "clang $clangMajor -> $clang (lld-link, compiler-rt ok)"
 $vswhere = Find-First @('C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe')
 $vsRoot = $null
 if ($vswhere) {
-    $vsRoot = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1)
+    $vsRes = Invoke-NativeQuiet $vswhere @('-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
+    if ($vsRes.ExitCode -eq 0 -and $vsRes.Lines.Count -gt 0) {
+        $vsRoot = ($vsRes.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+    }
 }
 if (-not $vsRoot) {
     $vsRoot = @(
@@ -747,6 +812,21 @@ $tcValid = (Test-Path -LiteralPath $tcBlood) -and
     (Test-Path -LiteralPath $tcShaFile) -and
     (([System.IO.File]::ReadAllText($tcShaFile, $Utf8NoBom)).Trim().ToLowerInvariant() -eq $BloodZipSha256)
 
+# Ignore BLOOD_BIN pointing at our own staged target\win\bin\blood.exe (for example after
+# sourcing env.ps1/env.sh) so -Force and version bumps are not blocked by a self-copy.
+$stagedBloodFull = [System.IO.Path]::GetFullPath((Join-Path $Bin 'blood.exe'))
+if (-not [string]::IsNullOrWhiteSpace($BloodSource)) {
+    $candBlood = Find-First @($BloodSource)
+    $candFull = ''
+    if ($candBlood) {
+        $candFull = [System.IO.Path]::GetFullPath($candBlood)
+    } elseif ($BloodSource -match '[/\\]' -or $BloodSource -match '^[A-Za-z]:') {
+        $candFull = [System.IO.Path]::GetFullPath($BloodSource)
+    }
+    if ($candFull -and ($candFull -ieq $stagedBloodFull)) {
+        $BloodSource = ''
+    }
+}
 $customBlood = -not [string]::IsNullOrWhiteSpace($BloodSource)
 if ($customBlood) {
     $bloodSrc = Find-First @($BloodSource)
@@ -758,12 +838,20 @@ if ($customBlood) {
     $bloodSrc = Join-Path $bx 'bin\blood.exe'
 }
 Copy-File $bloodSrc (Join-Path $Bin 'blood.exe')
-$bloodVerOut = (& (Join-Path $Bin 'blood.exe') --version 2>&1 | Out-String).Trim()
-if ($LASTEXITCODE -ne 0) { throw "windows-setup: blood.exe --version failed: $bloodVerOut" }
+$bloodVerRes = Invoke-NativeCapture (Join-Path $Bin 'blood.exe') @('--version')
+$bloodVerOut = $bloodVerRes.Text.Trim()
+if ($bloodVerRes.ExitCode -ne 0) { throw "windows-setup: blood.exe --version failed: $bloodVerOut" }
 Ok "$bloodVerOut -> $(Join-Path $Bin 'blood.exe')"
 
 # ------------------------------------------------------------ sealed std store
 Step 'Installing the sealed Blood std store'
+$stagedStoreFull = [System.IO.Path]::GetFullPath($Store).TrimEnd('\')
+if (-not $customBlood -and -not [string]::IsNullOrWhiteSpace($StdStore)) {
+    if ($StdStore -match '[/\\]' -or $StdStore -match '^[A-Za-z]:') {
+        $candStoreFull = [System.IO.Path]::GetFullPath($StdStore).TrimEnd('\')
+        if ($candStoreFull -ieq $stagedStoreFull) { $StdStore = '' }
+    }
+}
 $stdSrc = $null
 if (-not [string]::IsNullOrWhiteSpace($StdStore)) {
     if (-not (Test-Path -LiteralPath (Join-Path $StdStore 'sysroot.k2'))) {
@@ -861,7 +949,7 @@ if ($NoPkg) {
             $srcTarName = "blood-$BloodSha.tar.gz"
             $srcTar = Join-Path $Dl $srcTarName
             $srcUrl = "https://github.com/$BloodRepo/archive/$BloodSha.tar.gz"
-            Get-VerifiedArchive $srcUrl $srcTar $BloodSrcSha256 $srcTarName
+            Get-VerifiedArchive $srcUrl $srcTar $BloodSrcSha256 $srcTarName '' '' 'update $BloodSrcSha256 in scripts/windows-setup.ps1 alongside scripts/BLOOD_SHA'
             $srcX = Join-Path $Dl "blood-src-$BloodSha9"
             $prefix = "blood-$BloodSha"
             $extractMembers = @()
@@ -944,20 +1032,14 @@ if (-not `$env:BLOOD_CC)        { `$env:BLOOD_CC        = $qClangPs }
 "@
 Write-Utf8Lf (Join-Path $Win 'env.ps1') $ps1
 
-$posixClang = $clang
-if ($Cygpath) { $posixClang = (& $Cygpath -u $clang 2>$null | Out-String).Trim() }
-if ([string]::IsNullOrWhiteSpace($posixClang)) { $posixClang = $clang.Replace('\', '/') }
+$posixClang = ConvertTo-PosixPath $clang
 $posixCxx = $posixClang -replace 'clang\.exe$', 'clang++.exe'
 $posixClangDir = $posixClang -replace '/[^/]+$', ''
-if (-not $posixClangDir) { $posixClangDir = $clangBin.Replace('\', '/') }
+if (-not $posixClangDir) { $posixClangDir = ConvertTo-PosixPath $clangBin }
 
 $shGlslcLine = ''
 if ($glslcExtraBin) {
-    $posixGlslcDir = $glslcExtraBin.Replace('\', '/')
-    if ($Cygpath) {
-        $gConv = (& $Cygpath -u $glslcExtraBin 2>$null | Out-String).Trim()
-        if ($gConv) { $posixGlslcDir = $gConv }
-    }
+    $posixGlslcDir = ConvertTo-PosixPath $glslcExtraBin
     $qGlslcSh = Quote-Sh $posixGlslcDir
     $shGlslcLine = "`n_blood_glslc_bin=$qGlslcSh`ncase `":`$PATH:`" in *`":`${_blood_glslc_bin}:`"*) ;; *) export PATH=`"`${_blood_glslc_bin}:`$PATH`" ;; esac`nunset _blood_glslc_bin"
 }
@@ -1043,13 +1125,16 @@ int main(void) {
     $oldLib  = $env:LIB
     $hadPath = Test-Path -LiteralPath 'Env:PATH'
     $oldPath = $env:PATH
-    $hadLink = Test-Path -LiteralPath 'Env:LINK'
-    $oldLink = $env:LINK
+    $hadLink  = Test-Path -LiteralPath 'Env:LINK'
+    $oldLink  = $env:LINK
+    $hadULink = Test-Path -LiteralPath 'Env:_LINK_'
+    $oldULink = $env:_LINK_
     try {
         $env:INCLUDE = $IncludeList
         $env:LIB = $LibList
         $env:PATH = "$Bin;$clangBin;$oldPath"
-        if ($hadLink) { Remove-Item -LiteralPath 'Env:LINK' -ErrorAction SilentlyContinue }
+        if ($hadLink)  { Remove-Item -LiteralPath 'Env:LINK'   -ErrorAction SilentlyContinue }
+        if ($hadULink) { Remove-Item -LiteralPath 'Env:_LINK_' -ErrorAction SilentlyContinue }
 
         & $clang --target=x86_64-pc-windows-msvc -std=c23 -O1 -fuse-ld=lld -fms-runtime-lib=dll `
             -I $Inc $probe -L $Lib -lwgpu_native -lzlib -lavcodec -lavformat -lavutil -lswscale `
@@ -1057,8 +1142,9 @@ int main(void) {
         if ($LASTEXITCODE -ne 0) { throw 'windows-setup: dependency probe failed to compile/link' }
 
         if ($llvmReadobj) {
-            $impLines = @(& $llvmReadobj --coff-imports $probeExe 2>&1)
-            if ($LASTEXITCODE -ne 0) { throw 'windows-setup: llvm-readobj --coff-imports failed on deps_check.exe' }
+            $impRes = Invoke-NativeCapture $llvmReadobj @('--coff-imports', $probeExe)
+            if ($impRes.ExitCode -ne 0) { throw "windows-setup: llvm-readobj --coff-imports failed on deps_check.exe: $($impRes.Text)" }
+            $impLines = $impRes.Lines
             $eager = New-Object System.Collections.Generic.List[string]
             $delayed = New-Object System.Collections.Generic.List[string]
             $section = ''
@@ -1092,18 +1178,20 @@ int main(void) {
             Warn 'llvm-readobj.exe not found; skipped DelayImport table inspection'
         }
 
-        $out = (& $probeExe 2>&1 | Out-String)
-        if ($LASTEXITCODE -ne 0) { throw "windows-setup: dependency probe failed to run: $out" }
-        Ok ($out.Trim() -replace "`r?`n", ' | ')
+        $probeRes = Invoke-NativeCapture $probeExe
+        if ($probeRes.ExitCode -ne 0) { throw "windows-setup: dependency probe failed to run: $($probeRes.Text)" }
+        Ok ($probeRes.Text.Trim() -replace "`r?`n", ' | ')
 
-        $bv = (& (Join-Path $Bin 'blood.exe') --version 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { throw "windows-setup: blood.exe --version failed: $bv" }
+        $bvRes = Invoke-NativeCapture (Join-Path $Bin 'blood.exe') @('--version')
+        $bv = $bvRes.Text.Trim()
+        if ($bvRes.ExitCode -ne 0) { throw "windows-setup: blood.exe --version failed: $bv" }
         Ok $bv
     } finally {
-        Set-OrRemoveEnv 'INCLUDE' $oldInc  $hadInc
-        Set-OrRemoveEnv 'LIB'     $oldLib  $hadLib
-        Set-OrRemoveEnv 'PATH'    $oldPath $hadPath
-        Set-OrRemoveEnv 'LINK'    $oldLink $hadLink
+        Set-OrRemoveEnv 'INCLUDE' $oldInc   $hadInc
+        Set-OrRemoveEnv 'LIB'     $oldLib   $hadLib
+        Set-OrRemoveEnv 'PATH'    $oldPath  $hadPath
+        Set-OrRemoveEnv 'LINK'    $oldLink  $hadLink
+        Set-OrRemoveEnv '_LINK_'  $oldULink $hadULink
     }
 }
 

@@ -124,7 +124,8 @@ trap 'exit 143' TERM
 STAMP_CHANNEL="$CHANNEL"
 [[ "$STAMP_CHANNEL" == "check" ]] && STAMP_CHANNEL="dev"
 STAMP_TMP="$(mktemp "${TMPDIR:-/tmp}/bloodshot-cli-stamp.XXXXXX")"
-if ! VERSION="$VERSION" STAMP_CHANNEL="$STAMP_CHANNEL" awk '
+stamp_rc=0
+VERSION="$VERSION" STAMP_CHANNEL="$STAMP_CHANNEL" awk '
   BEGIN {
     ver_pat = "BLOODSHOT_VERSION: str = \"0.0.0-local\""
     ch_pat  = "BLOODSHOT_CHANNEL: str = \"dev\""
@@ -146,11 +147,16 @@ if ! VERSION="$VERSION" STAMP_CHANNEL="$STAMP_CHANNEL" awk '
     print line
   }
   END {
-    if (!got_ver) { print "missing BLOODSHOT_VERSION marker" > "/dev/stderr"; exit 1 }
-    if (!got_ch)  { print "missing BLOODSHOT_CHANNEL marker" > "/dev/stderr"; exit 1 }
+    if (!got_ver) exit 11
+    if (!got_ch)  exit 12
   }
-' "$CLI_SRC" > "$STAMP_TMP"; then
+' "$CLI_SRC" > "$STAMP_TMP" || stamp_rc=$?
+if [[ $stamp_rc -ne 0 ]]; then
   rm -f "$STAMP_TMP"
+  case "$stamp_rc" in
+    11) echo "missing BLOODSHOT_VERSION marker" >&2 ;;
+    12) echo "missing BLOODSHOT_CHANNEL marker" >&2 ;;
+  esac
   exit 1
 fi
 mv -f "$STAMP_TMP" "$CLI_SRC"
@@ -270,6 +276,8 @@ if [[ "$TARGET" == "windows-x64" ]]; then
               exit 1
             fi
           fi
+          ;;
+        msvcp140_*d.dll)
           ;;
         vcruntime140.dll|vcruntime140_1.dll|vcruntime140_threads.dll|msvcp140.dll|msvcp140_*.dll|concrt140.dll|vccorlib140.dll)
           NEEDED_CRT+=("$imp")
