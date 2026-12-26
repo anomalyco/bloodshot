@@ -35,32 +35,59 @@ static bool win_be32(FILE *f, uint32_t v) {
 static bool win_chunk(FILE *f, const char *type, const uint8_t *data,
                       uint32_t n) {
   uint32_t crc = win_crc((const uint8_t *)type, 4, 0);
-  crc = win_crc(data, n, crc);
+  if (n)
+    crc = win_crc(data, n, crc);
   return win_be32(f, n) && win_put(f, type, 4) && win_put(f, data, n) &&
          win_be32(f, crc);
 }
 // A straight-alpha 8-bit RGBA PNG with stored (uncompressed) deflate blocks, so
-// saving a still needs no zlib on Windows. Rows come from the resolved texture.
+// saving a still needs no zlib header on Windows (matching windows-c-syntax).
+// Rows come from the resolved texture.
 static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
                     uint32_t h) {
+  // PNG limits both IHDR dimensions and single-chunk lengths to 2^31 - 1.
+  // Validate all sizes before opening the file so bad inputs never truncate it.
+  const uint32_t png_max = 0x7FFFFFFFu;
+  if (!path || !bgra || !w || !h || w > png_max || h > png_max)
+    return false;
+  if ((size_t)w > (SIZE_MAX - 1u) / 4u)
+    return false;
+  size_t row_bytes = (size_t)w * 4u;
+  size_t row_size = row_bytes + 1u;
+  if ((size_t)h > SIZE_MAX / row_size)
+    return false;
+  size_t total = row_size * (size_t)h;
+  size_t blocks = (total - 1u) / 65535u + 1u;
+  // 2-byte zlib header + 5-byte header per stored block + 4-byte Adler-32.
+  if (blocks > ((size_t)png_max - 6u) / 5u)
+    return false;
+  size_t overhead = 6u + 5u * blocks;
+  if (total > (size_t)png_max - overhead)
+    return false;
+  uint32_t idat = (uint32_t)(total + overhead);
   // The target paths Blood hands us are UTF-8; open through UTF-16 so a name or
   // a non-ASCII folder still saves.
   wchar_t wpath[BS_MEDIA_WIDE_MAX];
-  FILE *f = NULL;
-  if (!bs_media_path_wide(path, wpath) || _wfopen_s(&f, wpath, L"wb") != 0 || !f)
+  if (!bs_media_path_wide(path, wpath))
     return false;
+  uint8_t *row = malloc(row_size);
+  uint8_t *block = malloc(65535);
+  if (!row || !block) {
+    free(block);
+    free(row);
+    return false;
+  }
+  FILE *f = NULL;
+  if (_wfopen_s(&f, wpath, L"wb") != 0 || !f) {
+    free(block);
+    free(row);
+    return false;
+  }
   static const uint8_t signature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
   uint8_t ihdr[13] = {w >> 24, w >> 16, w >> 8, w,
                       h >> 24, h >> 16, h >> 8, h, 8, 6, 0, 0, 0};
-  uint32_t row_size = 4u * w + 1u;
-  uint64_t total = (uint64_t)row_size * h;
-  uint32_t blocks =
-      (uint32_t)((total + 65534u) / 65535u);
-  uint32_t idat = 2u + 5u * blocks + (uint32_t)total + 4u;
-  uint8_t *row = malloc(row_size);
-  uint8_t *block = malloc(65535);
   static const uint8_t srgb[1] = {0};
-  bool ok = row && block && win_put(f, signature, 8) &&
+  bool ok = win_put(f, signature, 8) &&
             win_chunk(f, "IHDR", ihdr, 13) &&
             win_chunk(f, "sRGB", srgb, 1);
   uint32_t crc = win_crc((const uint8_t *)"IDAT", 4, 0);
@@ -69,22 +96,26 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
          win_put(f, "\x78\x01", 2);
   crc = win_crc((const uint8_t *)"\x78\x01", 2, crc);
   uint32_t adler = win_adler((const uint8_t *)"", 0, 1);
-  uint32_t y = 0, at = 0;
-  for (uint64_t left = total; ok && left;) {
+  uint32_t y = 0;
+  size_t at = 0;
+  for (size_t left = total; ok && left;) {
     uint32_t take = left < 65535u ? (uint32_t)left : 65535u;
     for (uint32_t filled = 0; filled < take;) {
       if (at == 0) {
         row[0] = 0;
+        const uint8_t *src_row = bgra + (size_t)y * row_bytes;
         for (uint32_t x = 0; x < w; x++) {
-          const uint8_t *p = bgra + 4ull * ((uint64_t)y * w + x);
-          row[1 + 4u * x] = p[2];
-          row[2 + 4u * x] = p[1];
-          row[3 + 4u * x] = p[0];
-          row[4 + 4u * x] = p[3];
+          size_t off = (size_t)x * 4u;
+          const uint8_t *p = src_row + off;
+          row[1u + off] = p[2];
+          row[2u + off] = p[1];
+          row[3u + off] = p[0];
+          row[4u + off] = p[3];
         }
       }
-      uint32_t chunk = take - filled < row_size - at ? take - filled
-                                                     : row_size - at;
+      size_t rem = row_size - at;
+      uint32_t chunk = (size_t)(take - filled) < rem ? take - filled
+                                                     : (uint32_t)rem;
       memcpy(block + filled, row + at, chunk);
       filled += chunk;
       at += chunk;
@@ -112,7 +143,10 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
     ok = win_chunk(f, "IEND", NULL, 0);
   free(block);
   free(row);
-  fclose(f);
+  if (fclose(f) != 0)
+    ok = false;
+  if (!ok)
+    DeleteFileW(wpath);
   return ok;
 }
 #endif
