@@ -1,10 +1,11 @@
 // Instrument the actual extinction estimator and cubic interpolation weights.
 // Only the dense and iid controls and the test pattern are chart-specific.
 #include "air.h"
+#include "../../mac/linear_exr.h"
 typedef struct {
   const float *c;
   float *output;
-  _Float16 bars[32][32];
+  BsHalf bars[32][32];
 } Instrument;
 static void measure(void *ptr,unsigned i) {
   Instrument *chart=ptr;
@@ -26,12 +27,12 @@ static void measure(void *ptr,unsigned i) {
   float a=uniform(2*i),b=uniform(2*i+1);
   V4 u=catmull(a),v=catmull(b);
   out[4]=.5f+.47f*cosf(PI*.25f*(x+a))*cosf(PI*.25f*(y+b));
-  out[5]=lerp(lerp(chart->bars[y][x],chart->bars[y][x+1],a),
-              lerp(chart->bars[y+1][x],chart->bars[y+1][x+1],a),b);
+  out[5]=lerp(lerp(bs_float_from_half(chart->bars[y][x]),bs_float_from_half(chart->bars[y][x+1]),a),
+              lerp(bs_float_from_half(chart->bars[y+1][x]),bs_float_from_half(chart->bars[y+1][x+1]),a),b);
   float sum=0;
   for (int j=0;j<4;j++)
     for (int k=0;k<4;k++)
-      sum+=u[k]*v[j]*chart->bars[y+j-1][x+k-1];
+      sum+=u[k]*v[j]*bs_float_from_half(chart->bars[y+j-1][x+k-1]);
   out[6]=sum; out[7]=0;
 }
 const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n) {
@@ -43,7 +44,7 @@ const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n) {
   Instrument chart={.c=c,.output=out};
   for (int j=0;j<32;j++)
     for (int i=0;i<32;i++)
-    chart.bars[j][i]=.5+.47*cos(.78539816339744831*i)*cos(.78539816339744831*j);
+      chart.bars[j][i]=bs_half_from_double(.5+.47*cos(.78539816339744831*i)*cos(.78539816339744831*j));
   bs_rows(n/8,measure,&chart);
   return NULL;
 }

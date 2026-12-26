@@ -1,5 +1,9 @@
 #include "sampling.h"
+#ifdef _WIN32
+#include "../../win/compat.h"
+#else
 #include <pthread.h>
+#endif
 
 uint16_t pt_sobol[1024][NetAxes];
 static pthread_once_t once=PTHREAD_ONCE_INIT;
