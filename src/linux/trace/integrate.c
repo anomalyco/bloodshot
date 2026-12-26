@@ -31,16 +31,51 @@ static inline V valid_reflection(V ng,V v,V n) {
   V h=v+rn;
   return dot(h,h)>1.e-8f ? unit(h) : ng;
 }
+static inline V analytic_fog(const World *w,V origin,V dir,float t_hit,float *opacity) {
+  *opacity=0.f;
+  float density=w->fog0.x,falloff=w->fog0.y,base_y=w->fog0.z,t0=hi(0.f,w->fog0.w);
+  float max_op=w->fog1.w;
+  if (density<=0.f || max_op<=0.f || t_hit<=t0) return rgb(0);
+  float len=t_hit-t0,tau;
+  if (falloff<=0.f) {
+    tau=density*len;
+  } else {
+    float u0=-falloff*(origin.y+t0*dir.y-base_y);
+    float u1=-falloff*(origin.y+t_hit*dir.y-base_y);
+    float um=hi(u0,u1);
+    if (um<-80.f) return rgb(0);
+    float du=fabsf(u0-u1);
+    float phi=du<1.e-4f ? (1.f-.5f*du+du*du*(1.f/6.f)) : ((1.f-expf(-lo(du,80.f)))/du);
+    tau=um>80.f ? 1.e30f : (density*len*expf(um)*phi);
+  }
+  float op=tau>80.f ? max_op : lo(max_op,1.f-expf(-hi(0.f,tau)));
+  *opacity=op;
+  if (op<=0.f) return rgb(0);
+  V inscatter=w->fog1.xyz;
+  if (w->fog_sun_inscatter>0.f) {
+    float g=w->fog_anisotropy,g2=g*g;
+    for (unsigned j=0;j<w->light_count;j++) {
+      const Material *lm=&w->objects[w->lights[j]].m;
+      if (lm->finish.w!=BS_DRAW_DIRECTIONAL) continue;
+      float mu=dot(dir,unit(-lm->z.xyz));
+      float denom=hi(1.e-4f,1.f+g2-2.f*g*mu);
+      float hg=(1.f-g2)/(4.f*PI*denom*sqrtf(denom));
+      inscatter+=lm->emit.xyz*(w->fog_sun_inscatter*hg);
+    }
+  }
+  return inscatter;
+}
 static inline __attribute__((always_inline)) V path(
     bool simple,const Exposure *e,unsigned pixel,Ray r,Lens lens,float time,
     Net n,const float *bg,Guide *g,unsigned count,float *meter) {
   const World *w=e->world;
   const float *c=w->c;
-  V sum=rgb(0),weight=rgb(1);
+  V sum=rgb(0),weight=rgb(1),last_gloss=rgb(0);
   V fire_share=rgb(1);
   unsigned mask=Primary;
   float start=0;
-  float pdf=0,lambda=0,spread=2*lens.slope/e->height,width=0,min_rough=0;
+  const float fg=c[BS_CAM_IN_FILTER_GLOSSY];
+  float pdf=0,lambda=0,spread=2*lens.slope/e->height,width=0,min_alpha=0;
   const Material *inside=NULL;
   bool receiver=false,caustic=false;
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
@@ -57,7 +92,7 @@ static inline __attribute__((always_inline)) V path(
       pt_flame(w,r,h.t,time,draw(n,key+BounceDims),pdf ? fire_share : rgb(1),&weight,&sum);
     if (!simple && !inside && haze(c)) weight*=pt_air(c,r.o,r.d,h.t,hash32(n.seed+n.sample*53+key));
     if (w->panes || w->mists) h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside);
-    if (!depth && mask==Indirect) g->id=PaneImage;
+    if (!depth && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
     if (!found(h)) {
       sum+=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,depth ? NULL : bg));
       break;
@@ -67,6 +102,11 @@ static inline __attribute__((always_inline)) V path(
     if (!depth) {
       if (g->id!=PaneImage) g->id=h.id;
       g->z=h.t*dot(r.d,lens.fwd);
+      if (!inside && w->fog0.x>0.f) {
+        float fog_op=0.f;
+        V fog_in=analytic_fog(w,r.o,r.d,h.t,&fog_op);
+        if (fog_op>0.f) { sum+=weight*(fog_op*fog_in); weight*=1.f-fog_op; }
+      }
     } else if (depth==1) g->second=h.t;
     if (inside) {
       float flight=h.t;
@@ -113,6 +153,8 @@ static inline __attribute__((always_inline)) V path(
         V2 p=disk(draw(n,key+9),sat(1-mu*mu));
         r=(Ray){r.o+flight*r.d,mul(basis(r.d),v3(p.x,p.y,mu))};
         width+=flight*spread; spread=hi(spread,.35f);
+        if (fg>0.f) min_alpha=pt_filter_glossy_alpha(min_alpha,.35f,fg);
+        last_gloss=rgb(0);
         receiver=false;
         pdf=0; mask=Indirect;
         continue;
@@ -131,7 +173,10 @@ static inline __attribute__((always_inline)) V path(
         if (!depth) ratio*=m->base.x;
         ratio*=pt_coronal_T(m,r,h.t,hash32(n.seed+n.sample*53+key)+4);
       }
-      V emitted=weight*pt_emitted(w,o,r.o+h.t*r.d,-r.d)*ratio;
+      V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
+      float ss=pt_lamp_specular_scale(m);
+      if (ss<1.f) flux*=rgb(1)+(ss-1.f)*last_gloss;
+      V emitted=weight*flux*ratio;
       if (!depth && m->finish.w==4 && g->id!=PaneImage) *meter+=dot(emitted,v3(.6f,.32f,.08f));
       sum+=emitted;
       break;
@@ -154,7 +199,14 @@ static inline __attribute__((always_inline)) V path(
         s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
       } else s.coat_frame=s.frame;
     }
-    if (m->pbr.y || o->canopy) sum+=weight*s.emission;
+    if (m->pbr.y || o->canopy) {
+      V em=s.emission;
+      if (m->finish.w==-3) {
+        if (pt_studio_backface(m,-r.d)) em=rgb(0);
+        else if (m->lamp.w<1.f) em*=rgb(1)+(m->lamp.w-1.f)*last_gloss;
+      }
+      sum+=weight*em;
+    }
     if (m->finish.w==-3 && m->pbr.y) break;
     // One stratified ordinate partitions the continuation budget. Each
     // time we take the residual branch we must renormalise its interval
@@ -203,6 +255,7 @@ static inline __attribute__((always_inline)) V path(
           weight*=r_slab/p;
           d=reflect(r.d,s.frame.z);
           mask=bounce;
+          last_gloss=rgb(1);
           receiver=false;
         }
         r=(Ray){offset(s.p,transmit ? -s.geometric : s.geometric),d};
@@ -248,7 +301,7 @@ static inline __attribute__((always_inline)) V path(
           spread*=eta;
         }
       }
-      if (!transmit) { mask=bounce; if (spectral) lambda=0; }
+      if (!transmit) { mask=bounce; last_gloss=rgb(1); if (spectral) lambda=0; }
       if (!transmit && ct>0) receiver=false;
       r=(Ray){offset(s.p,transmit ? -s.geometric : s.geometric),d};
       pdf=0;
@@ -256,8 +309,11 @@ static inline __attribute__((always_inline)) V path(
     }
     if (clear>0) residual=(residual-clear)/(1-clear);
     mask=bounce;
-    if (depth && c[BS_CAM_FIREFLY_LIMIT]>0 && min_rough>0 && m->medium.w<=1 && (s.metal>0 || m->film.w>1.001f))
-      s.rough=hi(s.rough,min_rough);
+    if (depth && fg>0.f && min_alpha>0.f && m->medium.w<=1) {
+      float fg_rough=sqrtf(min_alpha);
+      s.rough=hi(s.rough,fg_rough);
+      s.coat_rough=hi(s.coat_rough,fg_rough);
+    }
     Lobes l=pt_finish(m,&s,-r.d);
     if (!depth && w->contact_range && m->cone.w!=6 && peak(l.kd)>0) {
       // Cosine visibility is local to the incoming diffuse field. Keep
@@ -295,6 +351,7 @@ static inline __attribute__((always_inline)) V path(
       if (residual<p) {
         weight*=water/p;
         r=(Ray){offset(s.p,s.geometric),reflect(r.d,water_n)};
+        last_gloss=rgb(1);
         pdf=0;
         continue;
       }
@@ -313,7 +370,9 @@ static inline __attribute__((always_inline)) V path(
     if (!(pdf>1.e-9f)) break;
     if (e->grid) f.diffuse=rgb(0);
     if (w->fire) fire_share=pt_cone(&l,-r.d,d)*f.spec/vmax(rgb(1.e-12f),f.diffuse+f.spec);
-    weight*=(f.diffuse+f.spec)/pdf;
+    V total=f.diffuse+f.spec;
+    last_gloss=f.spec/vmax(rgb(1.e-10f),total);
+    weight*=total/pdf;
     if (!(peak(weight)>0)) break;
     if (depth>=2) {
       float survive=lo(.96f,sqrtf(peak(weight)));
@@ -322,7 +381,7 @@ static inline __attribute__((always_inline)) V path(
     }
     float br=z<l.pc ? l.gloss : z<l.ps+l.pc ? sq(s.rough) : 1;
     spread=hi(spread,.32f*br);
-    if (c[BS_CAM_FIREFLY_LIMIT]>0) min_rough=hi(min_rough,lo(.85f,sqrtf(br)));
+    if (fg>0.f) min_alpha=pt_filter_glossy_alpha(min_alpha,br,fg);
     if (l.fiber) {
       r=(Ray){pt_fiber_origin(&s,d),d};
       start=pt_fiber_exit(w,&s,m,r,time,FLT_MAX,mask);

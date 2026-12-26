@@ -46,7 +46,8 @@ typedef struct {
   float map_pitch;
   uint32_t pilots,mists;
   float contact_range,contact_loss;
-  uint32_t pad[11];
+  float fog_sun_inscatter,fog_anisotropy,fog_pad;
+  V4 fog0,fog1;
 } Batch;
 typedef struct {
   Material m;
@@ -59,7 +60,7 @@ typedef struct {
   float second,third;
   V4 worst,next;
 } Pixel;
-static_assert(sizeof(Batch)==512 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432);
+static_assert(sizeof(Batch)==512 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,fog0)==480);
 static_assert(sizeof(DrawPacket)==4*DrawWords+64 && sizeof(DrawPacket)==480 && sizeof(Pixel)==96);
 #pragma GCC visibility push(hidden)
 bool pt_reserve(Compute *g,Table *table,bool paged,size_t bytes);

@@ -335,7 +335,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         p[BS_CAM_IN_EDGE_SPP] < 0 || p[BS_CAM_IN_EDGE_SPP] > 1024 || floorf(p[BS_CAM_IN_EDGE_SPP]) != p[BS_CAM_IN_EDGE_SPP] ||
         p[BS_CAM_OPAQUE_SPP] < 0 || p[BS_CAM_OPAQUE_SPP] > 1024 || p[BS_CAM_OPAQUE_SPP] != floorf(p[BS_CAM_OPAQUE_SPP]) ||
         p[BS_CAM_MIN_SPP] < 1 || p[BS_CAM_MIN_SPP] > 1024 || p[BS_CAM_PHI_N] <= 0 || p[BS_CAM_PHI_Z] <= 0 ||
-        p[BS_CAM_ADAPTIVE_ERROR] < 0 || p[BS_CAM_DOME_POWER] <= 0 ||
+        p[BS_CAM_ADAPTIVE_ERROR] < 0 || p[BS_CAM_IN_FILTER_GLOSSY] < 0 || p[BS_CAM_IN_FILTER_GLOSSY] > 10 || p[BS_CAM_DOME_POWER] <= 0 ||
         p[BS_CAM_AIR_SIGMA_S] < 0 || p[BS_CAM_AIR_SIGMA_A] < 0 || fabsf(p[BS_CAM_AIR_G]) >= 1 || p[BS_CAM_AIR_DISTANCE] <= 0 ||
         p[BS_CAM_AIR_STEPS] < 1 || p[BS_CAM_AIR_STEPS] > 256 || p[BS_CAM_AIR_VARIATION] < 0 ||
             p[BS_CAM_AIR_VARIATION] > 1 || p[BS_CAM_AIR_FREQUENCY] <= 0 ||
@@ -376,9 +376,13 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     bool pyro=false,leaf=false;
     NSUInteger pockets=0, solids=0;
     frame->localLight=(simd_float4){0};
+    frame->extra.fog0=(simd_float4){0};
+    frame->extra.fog1=(simd_float4){0};
+    frame->extra.fog2=simd_make_float4(0.f,0.f,p[BS_CAM_IN_FILTER_GLOSSY],0.f);
+    bool hasFog=false;
     for (NSUInteger k=0;k<count;++k) {
         const float *q=p+BsCameraFloats+k*BsInstanceFloats;
-        if (q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsGroom)) {
+        if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsGroom)) {
             if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BsCloseOffset+3]!=0)
                 return error(err,cap,"Scene3D groom requires a non-burning surface");
             frame->deforming=true;
@@ -388,6 +392,17 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             if (frame->localLight.x!=0 || q[BS_DRAW_CTL_OFFSET]<=0 || q[BS_DRAW_CTL_OFFSET+1]<0 || q[BS_DRAW_CTL_OFFSET+1]>1)
                 return error(err,cap,"Scene3D needs one positive contact range and strength in 0..1");
             frame->localLight.xy=simd_make_float2(q[BS_DRAW_CTL_OFFSET],q[BS_DRAW_CTL_OFFSET+1]);
+        }
+        if (q[BS_DRAW_KIND_SLOT]==BS_DRAW_FOG) {
+            const float *ctl=q+BS_DRAW_CTL_OFFSET;
+            if (hasFog || ctl[0]<0 || ctl[1]<0 || ctl[3]<0 || ctl[4]<0 || ctl[7]<0 || ctl[7]>1 ||
+                fabsf(q[38])>=1 || q[20]<0 || q[21]<0 || q[22]<0)
+                return error(err,cap,"invalid Scene3D fog settings");
+            hasFog=true;
+            frame->extra.fog0=simd_make_float4(ctl[0],ctl[1],ctl[2],ctl[3]);
+            frame->extra.fog1=simd_make_float4(q[20],q[21],q[22],ctl[7]);
+            frame->extra.fog2.x=ctl[4];
+            frame->extra.fog2.y=q[38];
         }
         pyro |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME && q[BS_PLUME_RESOLUTION]>0;
         leaf |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_INSTANCE && q[BsCloseOffset+3]==4;

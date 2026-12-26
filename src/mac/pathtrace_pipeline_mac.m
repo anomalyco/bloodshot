@@ -230,7 +230,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     const NSUInteger totalObjs=frame->count+frame->spheres.cloudCount;
     for (NSUInteger i=0;i<totalObjs;++i) {
         const BsObject *m=i<frame->count ? list+i : spList+(i-frame->count);
-        if (m->finish.w==BS_DRAW_CRYO) continue;
+        if (m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
         stars|=m->finish.w==BS_DRAW_STAR;
         corona|=m->finish.w==BS_DRAW_STAR && (simd_reduce_max(m->cone)>0 || m->optic.w>0);
         standard|=m->finish.w==BS_DRAW_INSTANCE;
@@ -274,7 +274,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         stars,c[BS_CAM_GPU_SUN_INDEX]>0,c[BS_CAM_HDRI_PROB]>0,c[BS_CAM_DI_CANDIDATES]>0,c[BS_CAM_HISTORY_COUNT]>0,
         c[BS_CAM_DENOISE_PASSES]>0,c[BS_CAM_ADAPTIVE_ERROR]>0 && c[BS_CAM_MIN_SPP]<c[BS_CAM_SPP],c[BS_CAM_FIREFLY_LIMIT]>0,procedural,
         c[BS_CAM_GPU_LIGHT_COUNT]>0,c[BS_CAM_SPLIT_GLASS]>0,c[BS_CAM_BOUNCES]>1,standard,panes,frame->plume!=nil,subsurface,fiber,
-        frame->localLight.x>0 || frame->localLight.w>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.count>0u
+        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.count>0u
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;

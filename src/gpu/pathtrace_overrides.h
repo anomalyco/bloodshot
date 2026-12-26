@@ -125,10 +125,9 @@ static inline bool bs_trace_apply_env_overrides(const float *p, uint64_t np,
     return true;
 }
 
-// Parses optional BLOODSHOT_FILTER_GLOSSY in [0, 10] without altering the 80-float
-// Camera ABI. Defaults to 0.0 (crisp, unbiased, bit-identical to existing frames).
+// Parses optional BLOODSHOT_FILTER_GLOSSY in [0, 10], leaving *out untouched
+// (preserving Trace3D.filter_glossy) when the environment variable is unset or empty.
 static inline bool bs_trace_filter_glossy_env(float *out, char *err, size_t cap) {
-    *out = 0.0f;
     const char *raw = getenv("BLOODSHOT_FILTER_GLOSSY");
     if (!raw || raw[0] == '\0') return true;
     return bs_trace_parse_f32_env("BLOODSHOT_FILTER_GLOSSY", raw, 0.0f, 10.0f, out, err, cap);

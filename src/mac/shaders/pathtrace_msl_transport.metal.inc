@@ -48,7 +48,7 @@ inline bool glass_nee_may_hit(device const Object *objects, uint lightCount, flo
     for (uint li=0; li<lightCount; ++li) {
         device const Object &lp=objects[li];
         float kw=lp.finish.w;
-        if (kw==4.f || kw==6.f || kw==8.f || (kw==5.f && lp.lamp.w==2.f)) continue;
+        if (kw==4.f || kw==6.f || kw==8.f || lamp_is_hidden_field(lp)) continue;
         float3 toO=lp.origin.xyz-start;
         float denom=dot(dir,lp.nz.xyz);
         float num=dot(toO,lp.nz.xyz);
@@ -107,7 +107,7 @@ inline Light path(World scene,TieTable order,device const Vertex *vertices,
            bool backdrop, thread EyeSample &eye, thread Guide &guide,thread PrimaryRay &eyeRay,thread float3 &glint,
                device const Probe *probes,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,
-           float4 localLight,float filterGlossy,
+           float4 localLight,constant TraceExtra &extra,
            device const uint4 *sobol0,uint4 lowKey,float2 imgSize,float eyeCos,uint sEnd,thread FlatAcc &flatAcc) {
 #else
 #define BS_PATH_CONTINUE continue
@@ -122,11 +122,12 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                device const Probe *probes,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,ThermalGrid hot,ThermalGrid soot,ThermalGrid sootDir,
                ThermalGrid majorant,ThermalGrid r5Ord,texture1d<float,access::sample> r5Lut,constant AetherUni &aether,
-           AeMaps mx,thread AeMemo *memo,device const CoalLight *embers,float4 localLight,constant CryoSet &cold,float filterGlossy) {
+           AeMaps mx,thread AeMemo *memo,device const CoalLight *embers,float4 localLight,constant CryoSet &cold,constant TraceExtra &extra) {
 #endif
+    const float filterGlossy=extra.fog2.z;
     Light result = {float3(0),float3(0)};
-    float3 weight=1, diffuse_part=0, fireMirror=0;
-    float width=0, spread=pitch, minRough=0, minAlpha=0;
+    float3 weight=1, diffuse_part=0, last_gloss=0, fireMirror=0;
+    float width=0, spread=pitch, minAlpha=0;
     float last_pdf=0, last_dist=0;
     PanelRay launch={float3(0),float3(0),0};
     // Visibility follows the optical path, not the number of intersections.
@@ -163,10 +164,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             r=ray(sp.origin,sp.dir,0.f,INFINITY);
             weight=sp.weight;
             diffuse_part=0;
+            last_gloss=float3(1.f);
             fireMirror=0;
             width=sp.walked*pitch;
             spread=pitch;
-            minRough=0;
             minAlpha=0;
             last_pdf=0;
             last_dist=0;
@@ -215,6 +216,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         }
         float4 volHit = float4(0.0f);
         if (has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) {
+            bool wasRefl=reflectedPane;
             pass_panes(scene,objects,order,r,hit,primary ? depth : depth+1,mask,time,net,bseed,s,weight,last_pdf,
                 bank,cam,
 #if !BS_SURFACE_ONLY
@@ -229,6 +231,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
                 (write_volume && primary && !depth) ? &eye.volume : nullptr,
                 write_primary && primary && !depth ? &eyeRay.transmission : nullptr);
+            if (!wasRefl && reflectedPane) last_gloss=float3(1.f);
             if (primary && !depth && volHit.w > 0.0f && hit.instance_id == ~0u) {
                 guide.normal = volHit.xyz;
                 guide.depth = volHit.w;
@@ -298,6 +301,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     mask=7u;
                     float3 d=phase_direction(r.direction,clamp(hm->sigma_a_base_g.w,-0.99f,0.99f),bs.xy);
                     r=ray(r.origin+t*r.direction,d,0.f,INFINITY);
+                    last_gloss=0;
                     last_pdf=0; last_dist=0;
                     receiver=false; caustic=false;
                     if (heteroScatters<hm->meta.z) { ++heteroScatters; ++limit; }
@@ -349,6 +353,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 mask=7u;
                 float3 d=phase_direction(r.direction,medium.detail.z,bs.xy);
                 r=ray(r.origin+length*r.direction,d,0.f,INFINITY);
+                last_gloss=0;
                 last_pdf=0; last_dist=0;
                 receiver=false; caustic=false;
                 BS_PATH_CONTINUE;
@@ -398,6 +403,18 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             result.glossy+=weight*backing;
             break;
         }
+        if (has_local_light && extra.fog0.x>0.f && primary && !depth && inside<0) {
+            float fogOp=0.f;
+            float3 fogIn=analytic_fog(extra,objects,uint(cam.limits.y),r.origin,r.direction,hit.distance,fogOp);
+            if (fogOp>0.f) {
+                float3 addFog=weight*(fogOp*fogIn);
+                result.glossy+=addFog;
+                if (write_volume && mask==1u) eye.volume+=addFog;
+                weight*=1.f-fogOp;
+                if (write_primary) eyeRay.transmission*=1.f-fogOp;
+                if (write_transmittance && mask==1u) eye.transmittance*=1.f-fogOp;
+            }
+        }
         bool screen=screen_hit(o);
         // A terminal query only completes the last direct estimate. It
         // can see a sampled screen via MIS, but cannot buy another glass
@@ -425,7 +442,13 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 flux=screen ? screen_flux(o,hit,vertices,indices,bank,r.direction,width+spread*hit.distance,time) :
                               emitted(o,pos,-r.direction,bank,spread);
             }
-            add_light(result,weight*flux*balance,diffuse_part);
+            float ss=lamp_specular_scale(o);
+            float3 dp=diffuse_part;
+            if (ss<1.f) {
+                flux*=mix(float3(1.f),float3(ss),last_gloss);
+                if (depth==1u && primary) dp=diffuse_part/max(diffuse_part+(1.f-diffuse_part)*ss,1e-10f);
+            }
+            add_light(result,weight*flux*balance,dp);
             if (!depth) guide.depth=hit.distance;
             break;
         }

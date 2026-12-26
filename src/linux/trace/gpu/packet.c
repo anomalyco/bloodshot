@@ -278,6 +278,11 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->mists=w->mists;
   batch->contact_range=w->contact_range;
   batch->contact_loss=w->contact_loss;
+  batch->fog_sun_inscatter=w->fog_sun_inscatter;
+  batch->fog_anisotropy=w->fog_anisotropy;
+  batch->fog_pad=0.f;
+  batch->fog0=w->fog0;
+  batch->fog1=w->fog1;
   batch->lights=w->light_count;
   batch->sky=plan->sky; batch->env_p=w->env_p;
   batch->sw=w->dome ? w->dome->width : 1;

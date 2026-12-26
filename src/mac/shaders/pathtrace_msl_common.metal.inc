@@ -30,6 +30,8 @@ static_assert(__builtin_offsetof(Camera, target) == 16 && __builtin_offsetof(Cam
               __builtin_offsetof(Camera, grid) == 240 && __builtin_offsetof(Camera, temporal) == 256 &&
               __builtin_offsetof(Camera, bank) == 272 && __builtin_offsetof(Camera, aerosol) == 288 &&
               __builtin_offsetof(Camera, extent) == 304, "Camera ABI offsets");
+struct TraceExtra { float4 fog0, fog1, fog2; };
+static_assert(sizeof(TraceExtra) == 48, "TraceExtra ABI");
 struct Net { uint4 a,b,c; };
 // Active as well as inactive branches are constant in the trace PSO.
 // The control pipeline and non-trace entry points inspect the packet.

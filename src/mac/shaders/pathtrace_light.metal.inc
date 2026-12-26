@@ -44,10 +44,19 @@ float panel_density(device const Object &o, float2 uv) {
     float2 q = max(0.f,2-4*abs(uv));
     return q.x*q.y;
 }
-// One-sided studio_light (finish.w == 2, cone.x > 0) emits only into its +z (+u x v) hemisphere.
-// `outgoing` points from the lamp toward the receiver (the negation of an incoming shadow/trace ray).
+// One-sided studio_light (finish.w == 2) or scrim (finish.w == -3) with cone.x > 0 emits
+// only into its +z (+u x v) hemisphere. `outgoing` points from the lamp toward the receiver.
 bool studio_backface(device const Object &lamp, float3 outgoing) {
-    return lamp.finish.w == 2 && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
+    return (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
+}
+float lamp_specular_scale(device const Object &lamp) {
+    float k = lamp.finish.w;
+    return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8 || k == -3) ? lamp.lamp.w : 1.f;
+}
+// Emitters omitted from the TLAS (mask 0) have no competing BSDF hit in MIS.
+bool lamp_is_hidden_field(device const Object &lamp) {
+    float k = lamp.finish.w;
+    return (k == 5 && lamp.lamp.w == 2) || ((k == 2 || k == 7) && lamp.lamp.w == 0);
 }
 float light_pdf(device const Object &lamp, float3 point, float3 dir, float dist2) {
     if (studio_backface(lamp, -dir)) return 0.f;
@@ -335,7 +344,7 @@ void pane_aperture(World scene,device const Object *objects,TieTable order,devic
     if (lamp.finish.w==4 || !(lamp.finish.w>0 ||
         (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) return;
     float angle=pitch*(1+travel/max(h.distance,1e-6f));
-    light+=mass*emitted(lamp,p+mirror*h.distance,-mirror,bank,angle);
+    light+=mass*emitted(lamp,p+mirror*h.distance,-mirror,bank,angle)*lamp_specular_scale(lamp);
     mass=0;
 }
 
@@ -604,6 +613,75 @@ float3 cone_direction(float3 axis, float height, float2 u) {
     float2 xy = polar(u.y)*sqrt(h*(2-h));
     float3 x = basis_x(axis);
     return axis*(1-h)+x*xy.x+cross(axis,x)*xy.y;
+}
+// Sample a spherical PointLight3D (radius = lamp.lamp.z > 0) uniformly over its visible
+// solid-angle cap when outside, or uniformly over its surface when inside. Returns false
+// only on a degenerate zero-length segment. `gain` preserves exact unoccluded irradiance.
+bool sample_point_sphere(device const Object &lamp, float3 origin, float2 u,
+                         thread float3 &l, thread float &dist, thread float &d2, thread float &gain) {
+    float3 to = lamp.origin.xyz - origin;
+    d2 = dot(to, to);
+    float r = lamp.lamp.z;
+    float r2 = r * r;
+    if (d2 > r2) {
+        float s2 = saturate(r2 / d2);
+        float h = s2 / (1.f + sqrt(max(0.f, 1.f - s2)));
+        l = cone_direction(to * rsqrt(d2), h, u);
+        float along = dot(to, l);
+        float3 lateral = to - along * l;
+        dist = max(0.f, along - sqrt(max(0.f, r2 - dot(lateral, lateral))));
+        gain = 2.f / (2.f - h);
+        return true;
+    }
+    float z = 1.f - 2.f * u.x;
+    float2 xy = polar(u.y) * sqrt(max(0.f, 1.f - z * z));
+    float3 delta = to + r * float3(xy.x, xy.y, z);
+    float sd2 = dot(delta, delta);
+    if (sd2 <= 1e-12f) return false;
+    dist = sqrt(sd2);
+    l = delta / dist;
+    gain = 1.f;
+    return true;
+}
+// Closed-form exponential + height-falloff distance fog along [start_m, tHit].
+// Uses max(u0, u1) and du = |u0 - u1| >= 0 so exp(-du) never overflows in either direction.
+float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, uint lightCount,
+                    float3 origin, float3 dir, float tHit, thread float &opacity) {
+    opacity = 0.f;
+    float density = extra.fog0.x, falloff = extra.fog0.y, baseY = extra.fog0.z, t0 = max(0.f, extra.fog0.w);
+    float maxOp = extra.fog1.w;
+    if (density <= 0.f || maxOp <= 0.f || tHit <= t0) return float3(0.f);
+    float len = tHit - t0;
+    float tau;
+    if (falloff <= 0.f) {
+        tau = density * len;
+    } else {
+        float y0 = origin.y + t0 * dir.y;
+        float y1 = origin.y + tHit * dir.y;
+        float u0 = -falloff * (y0 - baseY);
+        float u1 = -falloff * (y1 - baseY);
+        float um = max(u0, u1);
+        if (um < -80.f) return float3(0.f);
+        float du = abs(u0 - u1);
+        float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
+        tau = um > 80.f ? 1e30f : (density * len * exp(um) * phi);
+    }
+    opacity = tau > 80.f ? maxOp : min(maxOp, 1.f - exp(-max(0.f, tau)));
+    if (opacity <= 0.f) return float3(0.f);
+    float3 inscatter = extra.fog1.rgb;
+    float sunScale = extra.fog2.x;
+    if (sunScale > 0.f && has_lights) {
+        float g = extra.fog2.y, g2 = g * g;
+        for (uint j = 0u; j < lightCount; ++j) {
+            device const Object &lamp = objects[j];
+            if (lamp.finish.w != 6) continue;
+            float mu = dot(dir, normalize(-lamp.z.xyz));
+            float denom = max(1e-4f, 1.f + g2 - 2.f * g * mu);
+            float hg = (1.f - g2) / (4.f * pi * denom * sqrt(denom));
+            inscatter += lamp.emit.rgb * (sunScale * hg);
+        }
+    }
+    return inscatter;
 }
 float3 sky_radiance(constant Camera &cam, float3 dir) {
     return cam.sky.rgb+cam.dome.rgb*pow(saturate(dir.y),cam.dome.w);

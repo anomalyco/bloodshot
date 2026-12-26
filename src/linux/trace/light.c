@@ -43,6 +43,7 @@ V pt_escaped(const World *w,V d,float pdf,const float *bg) {
 }
 V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
   const Material *m=&o->m;
+  if (pt_studio_backface(m,outgoing)) return rgb(0);
   if (m->finish.w==5) {
     float z=dot(m->z.xyz,outgoing);
     if (z<=m->cone.y) return rgb(0);
@@ -68,6 +69,7 @@ static float uniform_pdf(const World *w,const Object *o,V d,float dist) {
   return (1-w->env_p)*o->pmf*sq(dist)/hi(1.e-15f,fabsf(dot(d,o->m.z.xyz))*o->area);
 }
 float pt_light_pdf(const World *w,const Object *o,Ray r,float dist) {
+  if (pt_studio_backface(&o->m,-r.d)) return 0;
   return uniform_pdf(w,o,r.d,dist)*portal_density(o,r.o,r.d*dist);
 }
 static const Object *emitter(const World *w,float select) {
@@ -79,13 +81,14 @@ static const Object *emitter(const World *w,float select) {
   return w->objects+w->lights[left];
 }
 static Source panel(const World *w,const Object *o,V p,float a,float b,V *at) {
-  Source light={.specular_scale=1};
+  Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m)};
   float density=1;
   *at=portal_draw(o,p,a,b,&density);
   V d=*at-p;
   light.length=norm(d);
   if (light.length<1.e-8f) return light;
   light.direction=d/light.length;
+  if (pt_studio_backface(&o->m,-light.direction)) return light;
   light.pdf=uniform_pdf(w,o,light.direction,light.length)*density;
   light.radiance=o->m.emit.xyz;
   return light;
@@ -101,12 +104,33 @@ static Source propose(const World *w,V p,float a,float b,float select,bool last,
   const Material *m=&o->m;
   float pick=o->pmf*(1-w->env_p);
   if (m->finish.w==8) {
-    V d=m->origin.xyz-p;
-    float d2=dot(d,d);
-    if (d2<=0) return light;
-    light.length=sqrtf(d2);
-    light.direction=d/light.length;
-    light.radiance=pt_point_flux(w->maps,m,-light.direction,d2);
+    V to=m->origin.xyz-p;
+    float d2=dot(to,to),r=m->lamp.z,gain=1.f;
+    if (r>0.f) {
+      float r2=r*r;
+      if (d2>r2) {
+        float s2=sat(r2/d2),h=s2/(1.f+sqrtf(hi(0.f,1.f-s2))),k=a*h;
+        V2 ring=disk(b,hi(0.f,k*(2.f-k)));
+        light.direction=mul(basis(to/sqrtf(d2)),v3(ring.x,ring.y,1.f-k));
+        float along=dot(to,light.direction);
+        V lateral=to-along*light.direction;
+        light.length=hi(0.f,along-sqrtf(hi(0.f,r2-dot(lateral,lateral))));
+        gain=2.f/(2.f-h);
+      } else {
+        float z=1.f-2.f*a;
+        V2 ring=disk(b,hi(0.f,1.f-z*z));
+        V delta=to+r*v3(ring.x,ring.y,z);
+        float sd2=dot(delta,delta);
+        if (sd2<=1.e-12f) return light;
+        light.length=sqrtf(sd2);
+        light.direction=delta/light.length;
+      }
+    } else {
+      if (d2<=0) return light;
+      light.length=sqrtf(d2);
+      light.direction=to/light.length;
+    }
+    light.radiance=pt_point_flux(w->maps,m,-light.direction,d2)*gain;
     light.specular_scale=m->lamp.w;
     light.pdf=pick;
     light.delta=true;
@@ -137,7 +161,6 @@ static Source propose(const World *w,V p,float a,float b,float select,bool last,
     light=panel(w,o,p,a,b,&at);
     if (light.length<1.e-8f) return light;
     light.radiance=pt_emitted(w,o,at,-light.direction);
-    light.delta=m->finish.w==5 && m->lamp.w==2;
     // Partly open the beam when seeding. No change to actual radiance.
     if (seed && m->finish.w==5) light.radiance=mix(light.radiance,m->emit.xyz,.5f);
   }

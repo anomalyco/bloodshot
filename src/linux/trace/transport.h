@@ -80,6 +80,23 @@ typedef struct {
   unsigned fields;
   struct Probe *grid;
 } Exposure;
+static inline bool pt_studio_backface(const Material *m,V outgoing) {
+  return (m->finish.w==BS_DRAW_STUDIO_LIGHT || m->finish.w==BS_DRAW_BOUNCE_CARD) &&
+         m->cone.x>0 && dot(m->z.xyz,outgoing)<=0;
+}
+static inline float pt_lamp_specular_scale(const Material *m) {
+  float k=m->finish.w;
+  return (k==1 || k==2 || k==3 || k==7 || k==8 || k==-3) ? m->lamp.w : 1.f;
+}
+static inline bool pt_lamp_hidden_field(const Material *m) {
+  float k=m->finish.w;
+  return (k==5 && m->lamp.w==2) || ((k==2 || k==7) && m->lamp.w==0);
+}
+static inline float pt_filter_glossy_alpha(float prev,float lobe_alpha,float fg) {
+  if (fg<=0.f) return prev;
+  float k=fg/(fg+1.f);
+  return hi(prev,bound(lobe_alpha*k,0.f,1.f));
+}
 static inline float mis(float a,float b) { return 1/(1+sq(b/hi(1.e-30f,a))); }
 static inline float fresnel(float ci,float eta,float *ct) {
   ci=sat(ci);

@@ -43,10 +43,11 @@ enum BsCamSlot {
     BS_CAM_GPU_LIGHT_COUNT = 17,
     BS_CAM_OPAQUE_SPP = 18,
     BS_CAM_MIN_SPP = 19,
-    // Row 5: tuning (phi_n, phi_z, adaptive_error, unused / gpu_sun_index)
+    // Row 5: tuning (phi_n, phi_z, adaptive_error, in_filter_glossy / gpu_sun_index)
     BS_CAM_PHI_N = 20,
     BS_CAM_PHI_Z = 21,
     BS_CAM_ADAPTIVE_ERROR = 22,
+    BS_CAM_IN_FILTER_GLOSSY = 23,
     BS_CAM_GPU_SUN_INDEX = 23,
     // Row 6: dome (zenith.rgb, dome_power)
     BS_CAM_ZENITH_R = 24,

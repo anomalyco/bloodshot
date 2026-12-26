@@ -111,11 +111,12 @@ static unsigned capability(const Exposure *e) {
   unsigned key=0;
   if (c[BS_CAM_DI_CANDIDATES]) key|=DiOn;
   if (c[BS_CAM_PROBE_ITERS]) key|=GridOn;
-  if (w->mists || w->contact_range) key|=LocalOn;
+  if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
   if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
   for (unsigned j=0;j<w->count;j++) {
     const Material *m=&w->objects[j].m;
     if (w->bank->meshes[w->objects[j].mesh].span.count&PaintBit) key|=PaintOn;
+    if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
     if (m->finish.w==BS_DRAW_OPTICAL_SHELL) key|=PaneOn;

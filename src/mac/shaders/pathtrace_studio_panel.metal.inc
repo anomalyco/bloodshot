@@ -6,6 +6,7 @@ bool screen_hit(device const Object &o) {
 float3 screen_flux(device const Object &o,PathHit h,device const Vertex *vertices,
                    device const uint *indices,device const MapBank &bank,
                    float3 direction,float width,float time) {
+    if (studio_backface(o,-direction)) return 0;
     if (o.pbr.y<=0 || peak(o.emit.rgb)==0) return o.emit.rgb;
     device const uint *ix=indices+o.span.z+3*h.primitive_id;
     Facet f=surface_facet(o,vertices+o.span.x,ix,h.triangle_barycentric_coord,time);
@@ -103,7 +104,7 @@ Response studio_light(World scene,TieTable order,device const Object *objects,
             Response f=evaluate(m,v,l);
             float balance=competes ? mis(pl,f.pdf) : 1.f;
             float3 scale=flux*tau*(balance/pl);
-            return Response{f.diffuse*scale,f.gloss*scale,pl};
+            return Response{f.diffuse*scale,f.gloss*(scale*lamp_specular_scale(lamp)),pl};
         }
         device const Object &o=objects[h.instance_id];
         // Studio lamps still illuminate through camera flags. If a flag
@@ -167,6 +168,7 @@ bool rear_light(World scene,TieTable order,device const Object *objects,device c
         } else if (light.finish.w>0 || (light.medium.w<=1 && !light.pbr.y && any(light.emit.rgb>0))) {
             source=emitted(light,start+t*spec.distance,-t,bank,spread*o.medium.w);
         } else return false;
+        source*=lamp_specular_scale(light);
     }
     float3 fresnel=shell_reflectance(o,boundary.cos_t,boundary.reflectance);
     float3 D=exp(-o.medium.rgb*front.distance);

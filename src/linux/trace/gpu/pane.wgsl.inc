@@ -99,12 +99,13 @@ fn terminal(r:Ray,hit:Hit,time:f32,sky:bool,width:f32)->vec4f {
     }
     let m=objects[hit.id];
     if(hasMaps && m.finish.w==-3. && m.pbr.y!=0.) {
-        return vec4f(surface(hit,r,time,width,basis(r.d),false,false).emission,1);
+        if(studioBackface(m,-r.d)) {return vec4f(0,0,0,1);}
+        return vec4f(surface(hit,r,time,width,basis(r.d),false,false).emission*lampSpecScale(m),1);
     }
     if(m.finish.w==4. || !(m.finish.w>0. || (m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.))) {
         return vec4f(0);
     }
-    return vec4f(emitted(hit.id,r.o+r.d*hit.t,-r.d),1);
+    return vec4f(emitted(hit.id,r.o+r.d*hit.t,-r.d)*lampSpecScale(m),1);
 }
 fn paneLight(r:Ray,time:f32,pitch:f32,walked:f32)->vec4f {
     if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
