@@ -464,7 +464,12 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             uint visible=ballot32(!image)&peers;
             if (first==pane_image && visible) first=simd_shuffle(g.instance,ushort(ctz(visible)));
         } else if (!temporal && !image && (sample_lanes>1 ? (!slice && !seen) : s==paneImages)) {
-            first=g.instance;
+            // Keep the first surface label across scalar path samples. On M5 a
+            // SIMD group can otherwise publish zero for a uniform nonzero ID.
+            if (spatial_filter(cam)) {
+                thread volatile uint &surfaceID=first;
+                surfaceID=g.instance;
+            } else first=g.instance;
             seen=true;
         }
         if (image) ++paneImages;
