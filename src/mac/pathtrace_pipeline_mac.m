@@ -240,7 +240,8 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         pom|=m->finish.w==BS_DRAW_INSTANCE && m->aux_maps.z>0 && m->aux_maps.w>0;
         regolith|=m->finish.w==BS_DRAW_REGOLITH;
         glass|=m->medium.w>1 && m->finish.w!=BS_DRAW_PANE;
-        panes|=m->finish.w==BS_DRAW_PANE || m->finish.w==BS_DRAW_OPTICAL_SHELL;
+        panes|=m->finish.w==BS_DRAW_PANE || m->finish.w==BS_DRAW_OPTICAL_SHELL ||
+            (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w & BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u);
         dispersion|=m->medium.w>1 && m->optic.z>0;
         alpha|=bs_alpha_binding(m)!=0;
         holdout|=fabsf(m->pbr.w)>BS_DRAW_HOLDOUT_BIT;
@@ -255,6 +256,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         weather|=m->z.w>0;
         procedural|=(m->finish.w==BS_DRAW_INSTANCE || m->finish.w==BS_DRAW_TERRAIN) && (m->finish.y>0 || m->detail.w>0);
     }
+    if (frame->mediums.count>0u) glass=true;
     const bool matExt=frame->matExt.extCount>0u;
     if (matExt) {
         const uint32_t pb=frame->matExt.presentUnion;

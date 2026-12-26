@@ -422,7 +422,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                 if (needGlint) glint+=itemGlint;
                 if (needAov || needGeo || adaptWave) {
                     uint id=simd_shuffle_xor(g.instance,j);
-                    if (has_panes && id==pane_image) ++paneImages;
+                    if ((has_panes || has_glass || has_alpha) && id==pane_image) ++paneImages;
                     else {
                         if (s+j==paneImages) first=id;
                         mixed=mixed || id!=first;
@@ -456,7 +456,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             ++covered;
             window+=g.window;
         }
-        bool image=has_panes && g.instance==pane_image;
+        bool image=(has_panes || has_glass || has_alpha) && g.instance==pane_image;
         if (extraPass) {
             // Every lane uses the same earliest transmitted material, even
             // if the first batch contained only Fresnel reflections.

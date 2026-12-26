@@ -500,6 +500,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         uint32_t link = (uint32_t)o->closeY.w;
         uint32_t mask = kind == BS_DRAW_BOUNCE_CARD ? 4u<<link : field ? 0 : (flagged ? 0xfe : 0xff);
         if (kind == BS_DRAW_INSTANCE && !((uint32_t)o->origin.w & 1u)) mask &= ~1u;
+        bool panelLight = kind == BS_DRAW_SOFTBOX || kind == BS_DRAW_STUDIO_LIGHT ||
+                          kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK;
+        if (panelLight && o->cone.y > 0.f) mask &= ~2u;
         if (!moving) {
             MTLAccelerationStructureInstanceDescriptor *descs = frame->descriptors.contents;
             MTLAccelerationStructureInstanceDescriptor *d = &descs[slot];
