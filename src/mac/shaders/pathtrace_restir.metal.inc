@@ -48,12 +48,18 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             flux=stellar_flux(lamp,normalize(l*dist-to),l);
             star=int(j);
         } else if (lamp.finish.w==8) {
-            float3 d=lamp.origin.xyz-light_origin(m,pos,lamp.origin.xyz-pos);
-            float d2=dot(d,d);
-            if (d2<=0) return dark;
-            dist=sqrt(d2);
-            l=d/dist;
-            flux=point_flux(lamp,-l,d2,bank);
+            float3 src=light_origin(m,pos,lamp.origin.xyz-pos);
+            float d2=0, gain=1.f;
+            if (lamp.lamp.z>0.f) {
+                if (!sample_point_sphere(lamp,src,u.xy,l,dist,d2,gain)) return dark;
+            } else {
+                float3 d=lamp.origin.xyz-src;
+                d2=dot(d,d);
+                if (d2<=0) return dark;
+                dist=sqrt(d2);
+                l=d/dist;
+            }
+            flux=point_flux(lamp,-l,d2,bank)*gain;
             specularScale=lamp.lamp.w;
             pl=lamp.ny.w;
             ignore=uint(lamp.cone.w);
@@ -82,7 +88,8 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             if (!receives(m,l)) return dark;
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
             pl=light_pdf(lamp,point,l,d2);
-            if (lamp.finish.w==5 && lamp.lamp.w==2) last=true; // no competing aperture
+            specularScale=lamp_specular_scale(lamp);
+            if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
         }
     }
     if (pl<=0 || !receives(m,l) || peak(flux)<=0) return dark;

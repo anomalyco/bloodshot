@@ -46,11 +46,12 @@ static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,
   // A scrim's transmission is a texture on the actual, possibly curved
   // mesh. Other mapped materials can scatter; leave them on the full path.
   if (m->finish.w==-3 && m->pbr.y) {
-    *value=pt_surface(w,h,r,time,width,basis(r.d),false,false).emission;
+    *value=pt_studio_backface(m,-r.d) ? rgb(0) :
+           pt_surface(w,h,r,time,width,basis(r.d),false,false).emission*pt_lamp_specular_scale(m);
     return true;
   }
   if (m->finish.w==4 || !(m->finish.w>0 || (m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0))) return false;
-  *value=pt_emitted(w,o,r.o+r.d*h.t,-r.d);
+  *value=pt_emitted(w,o,r.o+r.d*h.t,-r.d)*pt_lamp_specular_scale(m);
   return true;
 }
 static bool pane_light(const World *w,V p,V d,float time,float pitch,float walked,V *value) {

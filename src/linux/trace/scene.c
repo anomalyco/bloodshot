@@ -118,7 +118,8 @@ const char *pt_camera(const float *p) {
   if (!lens_valid(p) || !integer(p[BS_CAM_SPP],1,1024) || !integer(p[BS_CAM_BOUNCES],1,32) || !integer(p[BS_CAM_DENOISE_PASSES],0,6) ||
       p[BS_CAM_EXPOSURE]<0 || p[BS_CAM_FIREFLY_LIMIT]<0 || !integer(p[BS_CAM_IN_EDGE_SPP],0,1024) ||
       !integer(p[BS_CAM_OPAQUE_SPP],0,1024) || !integer(p[BS_CAM_MIN_SPP],1,1024) ||
-      p[BS_CAM_PHI_N]<=0 || p[BS_CAM_PHI_Z]<=0 || p[BS_CAM_ADAPTIVE_ERROR]<0 || p[BS_CAM_DOME_POWER]<=0 ||
+      p[BS_CAM_PHI_N]<=0 || p[BS_CAM_PHI_Z]<=0 || p[BS_CAM_ADAPTIVE_ERROR]<0 ||
+      p[BS_CAM_IN_FILTER_GLOSSY]<0 || p[BS_CAM_IN_FILTER_GLOSSY]>10 || p[BS_CAM_DOME_POWER]<=0 ||
       p[BS_CAM_AIR_SIGMA_S]<0 || p[BS_CAM_AIR_SIGMA_A]<0 || fabsf(p[BS_CAM_AIR_G])>=1 ||
       p[BS_CAM_AIR_DISTANCE]<=0 || !integer(p[BS_CAM_AIR_STEPS],1,256) ||
       p[BS_CAM_AIR_VARIATION]<0 || p[BS_CAM_AIR_VARIATION]>1 || p[BS_CAM_AIR_FREQUENCY]<=0 ||
@@ -277,6 +278,8 @@ static bool material_validate(const Material *m, char *reason, size_t cap) {
   if (kind==BS_DRAW_POINT_LIGHT) {
     if (!(m->cone.z>0))
       return mat_fail(reason,cap,"point_light softening2=%g must be > 0",m->cone.z);
+    if (!(m->lamp.z>=0))
+      return mat_fail(reason,cap,"point_light radius=%g must be >= 0",m->lamp.z);
     if (!integer(m->cone.w,0,255))
       return mat_fail(reason,cap,"point_light ignore=%g out of integer [0, 255]",m->cone.w);
     if (m->cone.y>=0 && !(m->cone.y<m->cone.x && m->cone.x<=1))
@@ -329,12 +332,13 @@ static bool material_validate(const Material *m, char *reason, size_t cap) {
     return mat_fail(reason,cap,"%s=%g must be >= 0",
         kind==BS_DRAW_INSTANCE ? "print_mix" : (kind==BS_DRAW_PANE ? "pane residue optical_depth" : "scatter"),m->lamp.x);
   if (!(m->lamp.w>=0) || !(m->lamp.w<=1 || (kind==BS_DRAW_SPOT && m->lamp.w==2))) {
-    if (kind==BS_DRAW_POINT_LIGHT)
-      return mat_fail(reason,cap,"point_light specular_scale=%g out of [0, 1]",m->lamp.w);
+    if (kind==BS_DRAW_POINT_LIGHT || kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
+        kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK || kind==BS_DRAW_BOUNCE_CARD)
+      return mat_fail(reason,cap,"specular_scale=%g out of [0, 1]",m->lamp.w);
     return mat_fail(reason,cap,kind==BS_DRAW_SPOT ? "spot visibility mode=%g must be in [0, 1] or 2" :
         "transmission=%g out of [0, 1]",m->lamp.w);
   }
-  if (m->lamp.z && kind!=BS_DRAW_SPOT) {
+  if (m->lamp.z && kind!=BS_DRAW_SPOT && kind!=BS_DRAW_POINT_LIGHT) {
     if (kind!=BS_DRAW_INSTANCE)
       return mat_fail(reason,cap,"diffuse_transmission=%g requires ordinary instance (kind=%g)",m->lamp.z,kind);
     if (m->lamp.z<0) {
@@ -403,12 +407,12 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       return "expected consecutive raw Scene3D history";
     if (s->bank.deform && (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES]))
       return "shutter meshes require spatial paths without guide reuse";
-    bool plume=false,contact=false,burst=false;
+    bool plume=false,contact=false,fog=false,burst=false;
     unsigned jets=0;
     for (unsigned k=CameraWords;k<stride;k+=DrawWords) {
       const float *q=c+k;
       if (!integer(q[BS_DRAW_MESH_SLOT],0,s->bank.ns/4-1)) return "invalid Scene3D mesh id";
-      if (s->bank.spans[4*(unsigned)q[BS_DRAW_MESH_SLOT]+1]&GroomBit) {
+      if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && (s->bank.spans[4*(unsigned)q[BS_DRAW_MESH_SLOT]+1]&GroomBit)) {
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BS_DRAW_FIRE_SLOT]) return "Scene3D groom requires a non-burning surface";
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
@@ -430,6 +434,12 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       if (m.finish.w==BS_DRAW_CONTACT_SHADOWS) {
         if (contact || m.cone.x<=0 || m.cone.y!=sat(m.cone.y)) return "invalid Scene3D contact shadow";
         contact=true;
+      }
+      if (m.finish.w==BS_DRAW_FOG) {
+        if (fog || m.cone.x<0 || m.cone.y<0 || m.cone.w<0 || m.lamp.x<0 ||
+            m.lamp.w!=sat(m.lamp.w) || !(fabsf(m.detail.z)<1) || !nonnegative(m.emit.xyz))
+          return "invalid Scene3D fog settings";
+        fog=true;
       }
       if (m.finish.w==BS_DRAW_BURST_JET) {
         if (++jets>BS_BURST_STREAMS || m.cone.x<=0 || m.cone.y<0 || m.cone.z<=m.cone.y ||
@@ -519,11 +529,18 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     o->dual=dual(o->open.b);
     o->mesh=(uint32_t)m->finish.z;
     bool hidden=kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK || (kind==BS_DRAW_SPOT && m->lamp.w>0);
-    bool field=kind==BS_DRAW_POINT_LIGHT || kind==BS_DRAW_DIRECTIONAL || kind==BS_DRAW_PLUME ||
+    bool field=kind==BS_DRAW_FOG || kind==BS_DRAW_POINT_LIGHT || kind==BS_DRAW_DIRECTIONAL || kind==BS_DRAW_PLUME ||
                kind==BS_DRAW_BURST_JET || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
-               (kind==BS_DRAW_SPOT && m->lamp.w==2);
+               (kind==BS_DRAW_SPOT && m->lamp.w==2) ||
+               ((kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK) && m->lamp.w==0);
     if (kind==BS_DRAW_MIST) w->lights[count-1-w->mists++]=j;
     if (kind==BS_DRAW_CONTACT_SHADOWS) { w->contact_range=m->cone.x; w->contact_loss=m->cone.y; }
+    if (kind==BS_DRAW_FOG) {
+      w->fog0=m->cone;
+      w->fog1=(V4){m->emit.x,m->emit.y,m->emit.z,m->lamp.w};
+      w->fog_sun_inscatter=m->lamp.x;
+      w->fog_anisotropy=m->detail.z;
+    }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;
     Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);

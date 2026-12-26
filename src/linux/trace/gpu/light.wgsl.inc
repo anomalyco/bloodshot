@@ -47,8 +47,20 @@ fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
     }
     return sky;
 }
+fn studioBackface(m:Object,outgoing:vec3f)->bool {
+    return (m.finish.w==2. || m.finish.w==-3.) && m.cone.x>0. && dot(m.z.xyz,outgoing)<=0.;
+}
+fn lampSpecScale(m:Object)->f32 {
+    let k=m.finish.w;
+    return select(1.,m.lamp.w,k==1. || k==2. || k==3. || k==7. || k==8. || k==-3.);
+}
+fn lampHiddenField(m:Object)->bool {
+    let k=m.finish.w;
+    return (k==5. && m.lamp.w==2.) || ((k==2. || k==7.) && m.lamp.w==0.);
+}
 fn panelPdf(id:u32,d:vec3f,dist:f32)->f32 {
     let m=objects[id];
+    if(studioBackface(m,-d)) {return 0.;}
     return (1.-cam.envP)*m.ny.w*sq(dist)/max(1.e-15,abs(dot(d,m.z.xyz))*m.nx.w);
 }
 fn pointFlux(m:Object,outgoing:vec3f,d2:f32)->vec3f {
@@ -71,6 +83,7 @@ fn pointFlux(m:Object,outgoing:vec3f,d2:f32)->vec3f {
 }
 fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
     let m=objects[id];
+    if(studioBackface(m,dir)) {return vec3f(0);}
     if(hasStar && m.finish.w==4.) {return continuum(m,unit(p-m.offset.xyz),dir);}
     if(m.finish.w==3. || m.finish.w==7.) {
         let q=p-m.offset.xyz;
@@ -132,10 +145,32 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     if(m.finish.w==8.) {
         let to=m.offset.xyz-p;
         let d2=dot(to,to);
-        if(d2<=0.) {return Light();}
-        let dist=sqrt(d2);
-        let d=to/dist;
-        return Light(d,dist,pointFlux(m,-d,d2),(1.-cam.envP)*m.ny.w,true,none,u32(m.cone.w),m.lamp.w);
+        let r=m.lamp.z;
+        var d=vec3f(0);var dist=0.;var gain=1.;
+        if(r>0.) {
+            let r2=r*r;
+            if(d2>r2) {
+                let s2=saturate(r2/d2);
+                let h=s2/(1.+sqrt(max(0.,1.-s2)));
+                let k=a*h;
+                d=basis(to*inverseSqrt(d2))*vec3f(disk(b,max(0.,k*(2.-k))),1.-k);
+                let along=dot(to,d);let lateral=to-along*d;
+                dist=max(0.,along-sqrt(max(0.,r2-dot(lateral,lateral))));
+                gain=2./(2.-h);
+            } else {
+                let z=1.-2.*a;
+                let delta=to+r*vec3f(disk(b,max(0.,1.-z*z)),z);
+                let sd2=dot(delta,delta);
+                if(sd2<=1.e-12) {return Light();}
+                dist=sqrt(sd2);
+                d=delta/dist;
+            }
+        } else {
+            if(d2<=0.) {return Light();}
+            dist=sqrt(d2);
+            d=to/dist;
+        }
+        return Light(d,dist,pointFlux(m,-d,d2)*gain,(1.-cam.envP)*m.ny.w,true,none,u32(m.cone.w),m.lamp.w);
     }
     if(m.finish.w==6.) {
         let pick=(1.-cam.envP)*m.ny.w;
@@ -154,7 +189,7 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     // Keep a partly closed projector selectable for neighbours.
     var power=emitted(id,q,-d);
     if(pilot && m.finish.w==5.) {power=mix(power,m.emit.xyz,.5);}
-    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,m.finish.w==5. && m.lamp.w==2.,none,0u,1.);
+    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,0u,lampSpecScale(m));
 }
 struct Candidate { p:vec3f, d:vec3f, flux:vec3f, distance:f32, star:u32, skip:u32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}

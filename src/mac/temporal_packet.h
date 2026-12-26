@@ -19,12 +19,13 @@ static inline bool bs_history_compatible(const float *now, const float *old,
         memcmp(now+BS_CAM_ZENITH_R,old+BS_CAM_ZENITH_R,20*sizeof(float)) ||
         memcmp(now+BS_CAM_PROBE_X,old+BS_CAM_PROBE_X,8*sizeof(float)) ||
         memcmp(now+BS_CAM_AIR_BOX_X,old+BS_CAM_AIR_BOX_X,8*sizeof(float)) ||
-        now[BS_CAM_SPLIT_GLASS]!=old[BS_CAM_SPLIT_GLASS]) return false;
+        now[BS_CAM_SPLIT_GLASS]!=old[BS_CAM_SPLIT_GLASS] ||
+        now[BS_CAM_IN_FILTER_GLOSSY]!=old[BS_CAM_IN_FILTER_GLOSSY]) return false;
     for (size_t j=0; j<count; ++j) {
         const float *a=now+BsHistoryCameraWords+j*BsHistoryDrawWords;
         const float *b=old+BsHistoryCameraWords+j*BsHistoryDrawWords;
         float kind=a[BS_DRAW_KIND_SLOT];
-        if (kind>0 || kind==BS_DRAW_CRYO || kind==BS_DRAW_PLUME || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
+        if (kind>0 || kind==BS_DRAW_FOG || kind==BS_DRAW_CRYO || kind==BS_DRAW_PLUME || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
             (fire && a[BS_DRAW_FIRE_SLOT])) {
             if (memcmp(a,b,BsHistoryDrawWords*sizeof(float))) return false;
             continue;

@@ -195,12 +195,12 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
         bool inRefl = false;
         if (kind == 6u) {
             inRefl = !rHit && lamp.cone.x < 1.f && dot(refl, -lamp.z.xyz) >= lamp.cone.x;
-        } else if (kind != 8u && !(kind == 5u && lamp.lamp.w == 2.f)) {
+        } else if (kind != 8u && !lamp_is_hidden_field(lamp)) {
             inRefl = rHit && rh.instance_id == j;
         }
 
         const bool isDelta = (kind == 8u) || (kind == 6u && lamp.cone.x >= 1.f) ||
-                             (kind == 5u && lamp.lamp.w == 2.f);
+                             lamp_is_hidden_field(lamp);
         const uint ns = (kind == 8u || (kind == 6u && lamp.cone.x >= 1.f)) ? 1u : kPickLightSamples;
 
         float3 accDiff = 0.f, accSpec = 0.f, accCoat = 0.f;
@@ -259,6 +259,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                     l = dd / dist;
                     if (!receives(m, l)) continue;
                     flux = emitted(lamp, pt, -l, bank, m.footprint / dist);
+                    specScale = lamp_specular_scale(lamp);
                     pl = pick_panel_pdf(lamp, pt, l, d2);
                 }
                 if (pl <= 0.f || !receives(m, l) || peak(flux) <= 0.f) continue;
@@ -406,15 +407,16 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                             pl = 1.f / solid;
                             Le = stellar_flux(ho, normalize(hp - ho.origin.xyz), wi);
                         }
-                    } else if (kind != 8u && !(kind == 5u && ho.lamp.w == 2.f)) {
+                    } else if (kind != 8u && !lamp_is_hidden_field(ho)) {
                         Le = emitted(ho, hp, -wi, bank, m.footprint / max(bh.distance, 1e-6f));
                         pl = pick_panel_pdf(ho, hp, wi, bh.distance * bh.distance);
                     }
                     if (pl > 0.f && peak(Le) > 0.f) {
                         float wMis = mis(float(kPickBsdfSamples) * fpdf, float(kPickLightSamples) * pl);
                         float3 lk = Le * (wMis * invN * gain / fpdf);
+                        float ss = lamp_specular_scale(ho);
                         device float *slot = out + kPickHeaderFloats + bh.instance_id * kPickLightFloats;
-                        float3 ad = pick_fin3(fd * lk), as = pick_fin3(fs * lk), ac = pick_fin3(fc * lk);
+                        float3 ad = pick_fin3(fd * lk), as = pick_fin3(fs * (lk * ss)), ac = pick_fin3(fc * (lk * ss));
                         slot[5] += ad.x;
                         slot[6] += ad.y;
                         slot[7] += ad.z;

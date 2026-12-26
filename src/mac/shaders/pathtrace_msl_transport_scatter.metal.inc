@@ -63,8 +63,9 @@
                         bool card=screen_hit(lamp);
                         if (lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
                             (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) {
-                            float3 flux=card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
-                                              emitted(lamp,start+toward*reach,-toward,bank,spread+width/max(reach,1e-6f));
+                            float3 flux=(card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
+                                              emitted(lamp,start+toward*reach,-toward,bank,spread+width/max(reach,1e-6f)))
+                                        *lamp_specular_scale(lamp);
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
@@ -106,6 +107,7 @@
                     mask=reflection_mask;
                     reflectedPane|=eyeChain;
                     eyeChain=false;
+                    last_gloss=float3(1.f);
                     last_pdf=0; last_dist=0;
                 }
                 r=ray(ray_origin(pos,transmit ? -surf.geometric : surf.geometric),out,0.f,INFINITY);
@@ -253,8 +255,9 @@
                         bool card=screen_hit(lamp);
                         if (lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
                             (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) {
-                            float3 flux=card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
-                                              emitted(lamp,start+toward*reach,-toward,bank,spread+width/reach);
+                            float3 flux=(card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
+                                              emitted(lamp,start+toward*reach,-toward,bank,spread+width/reach))
+                                        *lamp_specular_scale(lamp);
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
@@ -323,6 +326,7 @@
                 mask=reflection_mask;
                 reflectedPane|=eyeChain;
                 eyeChain=false;
+                last_gloss=float3(1.f);
                 if (split) lambda=0;
             }
             if (trRough>0.f) {
@@ -341,8 +345,6 @@
         receiver=depth==0;
         caustic=false;
         if (depth && o.medium.w<=1) {
-            if (winsorize(cam) && minRough>0 && (surf.metallic>0 || o.film.w>1.001f))
-                surf.rough=max(surf.rough,minRough);
             if (filterGlossy>0.f && minAlpha>0.f) {
                 float fgRough=sqrt(minAlpha);
                 surf.rough=max(surf.rough,fgRough);
@@ -486,6 +488,7 @@
             if (vars.w<prob) {
                 weight*=water/prob;
                 r=ray(origin,reflect(-v,surf.level),0.f,INFINITY);
+                last_gloss=float3(1.f);
                 last_pdf=0; last_dist=0;
                 BS_PATH_CONTINUE;
             }
@@ -494,7 +497,6 @@
         if (cached && m.ps==0) break;
 
         spread=max(spread,.32f*rough);
-        if (winsorize(cam)) minRough=max(minRough,min(.85f,sqrt(rough)));
         if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,rough,filterGlossy);
         float3 l=scatter(m,v,bs.xyz);
         float3 refN=(m.coat>0 && bs.z<m.pc) ? m.coatFrame.n : n;
@@ -504,6 +506,7 @@
         if (last_pdf<1e-9f) break;
         if (cached) f.diffuse=0;
         float3 total=f.diffuse+f.gloss;
+        last_gloss=f.gloss/max(total,1e-10f);
 #if !BS_SURFACE_ONLY
         if ((has_thermal && !is_null_texture(hot)) || (has_cryo && cold.lo.w>0))
             fireMirror=thermal_cone(m,v,l)*f.gloss/max(total,1e-10f);
@@ -573,10 +576,10 @@
               guide=Guide{float3(0),float3(1),60000.f,-1.f,false,~0u,0,0,float4(0),0,float3(0),float3(0)};
               weight=1;
               diffuse_part=0;
+              last_gloss=0;
               fireMirror=0;
               width=0;
               spread=pitch;
-              minRough=0;
               minAlpha=0;
               last_pdf=0; last_dist=0;
               mask=1u;

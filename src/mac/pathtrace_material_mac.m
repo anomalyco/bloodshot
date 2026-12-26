@@ -154,6 +154,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     if (kind == 8) {
         if (!bs_gt(o->cone.z, 0))
             return bs_mat_fail(reason, cap, "point_light softening2=%g must be > 0", o->cone.z);
+        if (!bs_ge0(o->lamp.z))
+            return bs_mat_fail(reason, cap, "point_light radius=%g must be >= 0", o->lamp.z);
         if (!bs_integer(o->cone.w, 0, 255))
             return bs_mat_fail(reason, cap, "point_light ignore=%g out of integer [0, 255]", o->cone.w);
         if (!isfinite(o->cone.y) || (o->cone.y >= 0 && !(o->cone.y < o->cone.x && o->cone.x <= 1)))
@@ -196,12 +198,13 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
         return bs_mat_fail(reason, cap, "%s=%g must be >= 0",
             kind == 0 ? "print_mix" : (kind == -4 ? "pane residue optical_depth" : "scatter"), o->lamp.x);
     if (!(o->lamp.w >= 0) || !(o->lamp.w <= 1 || (kind == 5 && o->lamp.w == 2))) {
-        if (kind == BS_DRAW_POINT_LIGHT)
-            return bs_mat_fail(reason, cap, "point_light specular_scale=%g out of [0, 1]", o->lamp.w);
+        if (kind == BS_DRAW_POINT_LIGHT || kind == BS_DRAW_SOFTBOX || kind == BS_DRAW_STUDIO_LIGHT ||
+            kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK || kind == BS_DRAW_BOUNCE_CARD)
+            return bs_mat_fail(reason, cap, "specular_scale=%g out of [0, 1]", o->lamp.w);
         return bs_mat_fail(reason, cap,
             kind == 5 ? "spot visibility mode=%g must be in [0, 1] or 2" : "transmission=%g out of [0, 1]", o->lamp.w);
     }
-    if (o->lamp.z && kind != 5) {
+    if (o->lamp.z && kind != 5 && kind != BS_DRAW_POINT_LIGHT) {
         if (kind != 0)
             return bs_mat_fail(reason, cap, "diffuse_transmission=%g requires ordinary instance (kind=%g)", o->lamp.z, kind);
         if (o->lamp.z < 0) {

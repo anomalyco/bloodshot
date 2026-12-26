@@ -269,8 +269,10 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
     if (rows >= 8) rows &= ~7u;
     const bool tiled = cols<rw || rows<rh;
     const char *syncEnv = getenv("BLOODSHOT_SYNC_STRIPS");
-    float filterGlossy = 0.0f;
+    simd_float4 traceExtra[3] = { frame->extra.fog0, frame->extra.fog1, frame->extra.fog2 };
+    float filterGlossy = frame->extra.fog2.z;
     if (!volume && !bs_trace_filter_glossy_env(&filterGlossy, err, cap)) return nil;
+    traceExtra[2].z = filterGlossy;
     const bool gpuInfo = !volume && getenv("BLOODSHOT_GPU_INFO") != NULL;
     struct timespec infoT0 = {0}, infoT1 = {0};
     if (gpuInfo) {
@@ -342,7 +344,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             [ce setTexture:dst atIndex:0];
             if (!program.surfaceOnly) bs_fire_bind(ce,frame);
             if (frame->aovMask & BsAovMedia) bs_trace_aov_bind(ce, frame->aovMask, 28);
-            [ce setBytes:&filterGlossy length:sizeof(filterGlossy) atIndex:13];
+            [ce setBytes:traceExtra length:sizeof(traceExtra) atIndex:13];
             [ce setBytes:&frame->localLight length:sizeof(frame->localLight) atIndex:15];
             [ce setTexture:guide atIndex:1];
             [ce setTexture:albedo atIndex:2];

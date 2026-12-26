@@ -77,7 +77,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         AeLut lut [[texture(26)]], ThermalGrid flux36 [[texture(27)]],
                         constant AetherUni &aether [[buffer(18)]], constant CryoSet &cold [[buffer(19)]],
 #endif
-                        constant float &filterGlossy [[buffer(13)]], constant float4 &localLight [[buffer(15)]],
+                        constant TraceExtra &traceExtra [[buffer(13)]], constant float4 &localLight [[buffer(15)]],
                         texture2d<half,access::write> volumeOut [[texture(28)]],
                         texture2d<half,access::write> skyOut [[texture(29)]],
                         texture2d<half,access::write> transmissionOut [[texture(30)]],
@@ -342,7 +342,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             FlatAcc flatAcc={a,b,normal,base,worst,second,third,brightest,runner,first,paneImages,mixed};
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
-                         eye,g,eyeRay,mirror,probes,time,p,env,cdf,samples,guides,localLight,filterGlossy,
+                         eye,g,eyeRay,mirror,probes,time,p,env,cdf,samples,guides,localLight,traceExtra,
                          sobol,low,size,dot(dir,lens.fwd),count,flatAcc);
             if (flat_loop) {
                 a=flatAcc.a;
@@ -362,7 +362,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
                          eye,g,eyeRay,mirror,probes,time,p,env,cdf,samples,guides,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,
-                             useMemo ? &eyeMemo : nullptr,embers,localLight,cold,filterGlossy);
+                             useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra);
 #endif
             if (!lane) {
                 if (write_volume) eyeSum.volume+=finite3(eye.volume);
