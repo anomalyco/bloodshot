@@ -1,0 +1,502 @@
+/// Semi-implicit surface tension (Schroeder, Zheng & Fedkiw 2012 / Hysing 2006
+/// Laplace-Beltrami linearization) and contact-angle wall conditioning plus
+/// Young-Dupre wall adhesion for `LiquidWorld`.
+///
+/// Linearizes `kappa^{n+1} n = kappa^n n - dt * Delta_Gamma u^{n+1}` in a
+/// smoothed Dirac-delta band `|phi_liquid| < 1.5 * dx`, yielding three
+/// decoupled SPD narrow-band solves in `f64` (reusing `ViscSystem` Jacobi-PCG)
+/// that stay unconditionally stable well beyond `10x` the explicit Brackbill
+/// capillary-CFL step `sqrt(rho * dx^3 / (2 * pi * sigma))` while conserving
+/// translational momentum (`Delta_Gamma const = 0`).
+namespace bloodshot
+
+priv const LIQUID_NEUTRAL_ANGLE_RAD: f32 = 1.5707963
+
+@inline
+priv fn liquid_has_contact_angle(world: LiquidWorld) -> bool {
+    std.f32.abs(world.cfg.contact_angle_rad - LIQUID_NEUTRAL_ANGLE_RAD) > 1.0e-4
+}
+
+/// Smoothed cosine Dirac delta (1/m) supported on `|phi| < eps`.
+@inline
+priv fn liquid_dirac_delta(phi: f64, eps: f64) -> f64 {
+    if std.f64.abs(phi) >= eps { return 0.0 }
+    0.5 / eps * (1.0 + std.f64.cos(std.f64.PI * phi / eps))
+}
+
+/// Query nearest solid distance (m) and inward-to-fluid unit normal `n_w` at
+/// world position `pos`, considering closed `LiquidWalls` and `LiquidCollider`s.
+priv fn liquid_nearest_wall(world: LiquidWorld, pos: V3) -> (f32, V3) {
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let walls = world.cfg.walls
+    let best_d = liquid_max_phi(world)
+    let best_n = v3(0.0, 1.0, 0.0)
+
+    if walls.neg_x {
+        let d = pos.x - o.x
+        if d < best_d { best_d = d; best_n = v3(1.0, 0.0, 0.0) }
+    }
+    if walls.pos_x {
+        let d = hi.x - pos.x
+        if d < best_d { best_d = d; best_n = v3(-1.0, 0.0, 0.0) }
+    }
+    if walls.neg_y {
+        let d = pos.y - o.y
+        if d < best_d { best_d = d; best_n = v3(0.0, 1.0, 0.0) }
+    }
+    if walls.pos_y {
+        let d = hi.y - pos.y
+        if d < best_d { best_d = d; best_n = v3(0.0, -1.0, 0.0) }
+    }
+    if walls.neg_z {
+        let d = pos.z - o.z
+        if d < best_d { best_d = d; best_n = v3(0.0, 0.0, 1.0) }
+    }
+    if walls.pos_z {
+        let d = hi.z - pos.z
+        if d < best_d { best_d = d; best_n = v3(0.0, 0.0, -1.0) }
+    }
+    if !world.colliders.is_empty() {
+        let (dc, ow) = liquid_closest_collider(world, pos)
+        if ow > 0 && dc < best_d {
+            let e = std.num.max<f32>(0.05 * world.dx, 1.0e-5)
+            let (xp, _) = liquid_closest_collider(world, v3(pos.x + e, pos.y, pos.z))
+            let (xm, _) = liquid_closest_collider(world, v3(pos.x - e, pos.y, pos.z))
+            let (yp, _) = liquid_closest_collider(world, v3(pos.x, pos.y + e, pos.z))
+            let (ym, _) = liquid_closest_collider(world, v3(pos.x, pos.y - e, pos.z))
+            let (zp, _) = liquid_closest_collider(world, v3(pos.x, pos.y, pos.z + e))
+            let (zm, _) = liquid_closest_collider(world, v3(pos.x, pos.y, pos.z - e))
+            best_d = dc
+            best_n = vector_unit_or(v3(xp - xm, yp - ym, zp - zm), best_n)
+        }
+    }
+    (best_d, best_n)
+}
+
+/// Condition an outward liquid normal `n_l` toward equilibrium contact angle
+/// `theta_c` against a wall whose normal `n_w` points into the fluid:
+/// `n_target = cos(theta_c) * n_w + sin(theta_c) * t_w`.
+@inline
+priv fn liquid_condition_normal(n_l: V3, n_w: V3, cos_t: f32, sin_t: f32, blend: f32) -> V3 {
+    let dn = n_l.dot(n_w)
+    let tang = n_l.sub(n_w.mul(dn))
+    let tl = tang.length()
+    if tl < 1.0e-5 { return n_l }
+    let tw = tang.mul(1.0 / tl)
+    let target = n_w.mul(cos_t).add(tw.mul(sin_t))
+    vector_unit_or(n_l.mul(1.0 - blend).add(target.mul(blend)), n_l)
+}
+
+/// Smooth `phi_liquid` (2 light 7-point passes) with optional contact-angle
+/// ghost offsets `phi_ghost = phi_fluid - dx * cos(theta_c)` at closed walls
+/// and inside solid-centered collider cells.
+priv fn liquid_smooth_phi_for_tension(world: LiquidWorld, use_ca: bool) -> Vec<f32> {
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let n = nx * ny * nz
+    let dx = world.dx
+    let walls = world.cfg.walls
+    let shift = if use_ca { dx * std.f32.cos(world.cfg.contact_angle_rad) } else { 0.0 }
+    let has_col = !world.colliders.is_empty()
+
+    let s0 = world.phi_liquid.clone()
+    if use_ca && has_col {
+        let nxy = nx * ny
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = liquid_cell_idx(world, i, j, k)
+                    if world.phi_solid_cell[c] >= 0.0 { continue }
+                    let sum: f32 = 0.0
+                    let cnt: u32 = 0
+                    if i > 0 && world.phi_solid_cell[c - 1] >= 0.0 { sum += world.phi_liquid[c - 1]; cnt += 1 }
+                    if i + 1 < nx && world.phi_solid_cell[c + 1] >= 0.0 { sum += world.phi_liquid[c + 1]; cnt += 1 }
+                    if j > 0 && world.phi_solid_cell[c - nx] >= 0.0 { sum += world.phi_liquid[c - nx]; cnt += 1 }
+                    if j + 1 < ny && world.phi_solid_cell[c + nx] >= 0.0 { sum += world.phi_liquid[c + nx]; cnt += 1 }
+                    if k > 0 && world.phi_solid_cell[c - nxy] >= 0.0 { sum += world.phi_liquid[c - nxy]; cnt += 1 }
+                    if k + 1 < nz && world.phi_solid_cell[c + nxy] >= 0.0 { sum += world.phi_liquid[c + nxy]; cnt += 1 }
+                    if cnt > 0 { s0[c] = sum / cnt.to_f32() - shift }
+                }
+            }
+        }
+    }
+
+    let s1 = Vec.filled<f32>(n, 0.0)
+    for _pass in 0..2 {
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = liquid_cell_idx(world, i, j, k)
+                    let fc = s0[c]
+                    let xm = if i > 0 { s0[c - 1] } else if walls.neg_x { fc - shift } else { fc }
+                    let xp = if i + 1 < nx { s0[c + 1] } else if walls.pos_x { fc - shift } else { fc }
+                    let ym = if j > 0 { s0[c - nx] } else if walls.neg_y { fc - shift } else { fc }
+                    let yp = if j + 1 < ny { s0[c + nx] } else if walls.pos_y { fc - shift } else { fc }
+                    let nxy = nx * ny
+                    let zm = if k > 0 { s0[c - nxy] } else if walls.neg_z { fc - shift } else { fc }
+                    let zp = if k + 1 < nz { s0[c + nxy] } else if walls.pos_z { fc - shift } else { fc }
+                    s1[c] = (6.0 * fc + xm + xp + ym + yp + zm + zp) * (1.0 / 12.0)
+                }
+            }
+        }
+        for c in 0..n { s0[c] = s1[c] }
+    }
+    s0
+}
+
+/// Compute smoothed cell-centered `(phi_smooth, unit_normals, curvature)` with
+/// contact-angle boundary conditioning near closed walls and colliders.
+priv fn liquid_compute_surface_geom(world: LiquidWorld, use_ca: bool) -> (Vec<f32>, Vec<V3>, Vec<f32>) {
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let nxy = nx * ny
+    let n = nxy * nz
+    let dx = world.dx
+    let inv_2dx = 0.5 / dx
+    let walls = world.cfg.walls
+    let cos_t = std.f32.cos(world.cfg.contact_angle_rad)
+    let sin_t = std.f32.sin(world.cfg.contact_angle_rad)
+    let shift = if use_ca { dx * cos_t } else { 0.0 }
+
+    let s0 = liquid_smooth_phi_for_tension(world, use_ca)
+    let normals = Vec.filled<V3>(n, v3(0.0, 0.0, 0.0))
+    let band = 3.0 * dx
+    let wall_band = 1.5 * dx
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = liquid_cell_idx(world, i, j, k)
+                if std.f32.abs(world.phi_liquid[c]) > band { continue }
+                let fc = s0[c]
+                let xm = if i > 0 { s0[c - 1] } else if walls.neg_x { fc - shift } else { fc }
+                let xp = if i + 1 < nx { s0[c + 1] } else if walls.pos_x { fc - shift } else { fc }
+                let ym = if j > 0 { s0[c - nx] } else if walls.neg_y { fc - shift } else { fc }
+                let yp = if j + 1 < ny { s0[c + nx] } else if walls.pos_y { fc - shift } else { fc }
+                let zm = if k > 0 { s0[c - nxy] } else if walls.neg_z { fc - shift } else { fc }
+                let zp = if k + 1 < nz { s0[c + nxy] } else if walls.pos_z { fc - shift } else { fc }
+                let g = v3((xp - xm) * inv_2dx, (yp - ym) * inv_2dx, (zp - zm) * inv_2dx)
+                let gl = g.length()
+                if gl < 1.0e-4 { continue }
+                let nl = g.mul(1.0 / gl)
+                if use_ca {
+                    let (dw, nw) = liquid_nearest_wall(world, liquid_cell_center(world, i, j, k))
+                    if dw < wall_band {
+                        let blend = clamp_f32(1.0 - std.num.max<f32>(dw, 0.0) / wall_band, 0.0, 1.0)
+                        nl = liquid_condition_normal(nl, nw, cos_t, sin_t, blend)
+                    }
+                }
+                normals[c] = nl
+            }
+        }
+    }
+
+    let kappa = Vec.filled<f32>(n, 0.0)
+    let kappa_cap = 2.0 / dx
+    let k_band = 2.5 * dx
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = liquid_cell_idx(world, i, j, k)
+                if std.f32.abs(world.phi_liquid[c]) > k_band { continue }
+                let nc = normals[c]
+                if nc.dot(nc) < 0.25 { continue }
+                let nxm = if i > 0 { normals[c - 1] } else if use_ca && walls.neg_x { liquid_condition_normal(nc, v3(1.0, 0.0, 0.0), cos_t, sin_t, 1.0) } else { nc }
+                let nxp = if i + 1 < nx { normals[c + 1] } else if use_ca && walls.pos_x { liquid_condition_normal(nc, v3(-1.0, 0.0, 0.0), cos_t, sin_t, 1.0) } else { nc }
+                let nym = if j > 0 { normals[c - nx] } else if use_ca && walls.neg_y { liquid_condition_normal(nc, v3(0.0, 1.0, 0.0), cos_t, sin_t, 1.0) } else { nc }
+                let nyp = if j + 1 < ny { normals[c + nx] } else if use_ca && walls.pos_y { liquid_condition_normal(nc, v3(0.0, -1.0, 0.0), cos_t, sin_t, 1.0) } else { nc }
+                let nzm = if k > 0 { normals[c - nxy] } else if use_ca && walls.neg_z { liquid_condition_normal(nc, v3(0.0, 0.0, 1.0), cos_t, sin_t, 1.0) } else { nc }
+                let nzp = if k + 1 < nz { normals[c + nxy] } else if use_ca && walls.pos_z { liquid_condition_normal(nc, v3(0.0, 0.0, -1.0), cos_t, sin_t, 1.0) } else { nc }
+                let xm = if nxm.dot(nxm) > 0.25 { nxm.x } else { nc.x }
+                let xp = if nxp.dot(nxp) > 0.25 { nxp.x } else { nc.x }
+                let ym = if nym.dot(nym) > 0.25 { nym.y } else { nc.y }
+                let yp = if nyp.dot(nyp) > 0.25 { nyp.y } else { nc.y }
+                let zm = if nzm.dot(nzm) > 0.25 { nzm.z } else { nc.z }
+                let zp = if nzp.dot(nzp) > 0.25 { nzp.z } else { nc.z }
+                let kv = ((xp - xm) + (yp - ym) + (zp - zm)) * inv_2dx
+                if std.f32.is_finite(kv) {
+                    kappa[c] = clamp_f32(kv, -kappa_cap, kappa_cap)
+                }
+            }
+        }
+    }
+    (s0, normals, kappa)
+}
+
+/// Contact-angle-conditioned curvature for the explicit GFM path in `pressure.blood`.
+priv fn liquid_compute_curvature_contact(world: LiquidWorld) -> Vec<f32> {
+    let (_, _, kappa) = liquid_compute_surface_geom(world, true)
+    kappa
+}
+
+/// Solve one decoupled staggered velocity component for the semi-implicit
+/// Laplace-Beltrami surface-tension step:
+/// `(I + (sigma * dt^2 / (rho * dx^2)) * L_Gamma) u = u* - (dt / rho) * sigma * kappa * delta * n_axis`.
+priv fn liquid_solve_tension_axis(
+    mut field: Vec<f32>,
+    area: [f32],
+    valid: [u8],
+    sx: u64,
+    sy: u64,
+    sz: u64,
+    axis: u32,
+    world_nx: u64,
+    world_ny: u64,
+    world_nz: u64,
+    phi_raw: [f32],
+    phi_s: [f32],
+    normals: [V3],
+    kappa: [f32],
+    dx: f64,
+    sigma: f64,
+    rho: f64,
+    dt: f64,
+    tol: f64,
+    max_iters: u32,
+) {
+    let eps = 1.5 * dx
+    let active_band = eps + dx
+    let nf = sx * sy * sz
+    let air = ViscFaceRef { kind: VISC_AIR, dof: 0, solid_vel: 0.0 }
+    let refs = Vec.filled<ViscFaceRef>(nf, air)
+    let f_delta = Vec.filled<f64>(nf, 0.0)
+    let f_norm = Vec.filled<V3>(nf, v3(0.0, 0.0, 0.0))
+    let sys = liquid_visc_new()
+    let force_scale = dt * sigma / rho
+    let diff_scale = sigma * dt * dt / (rho * dx * dx)
+    let sxy = sx * sy
+    let cxy = world_nx * world_ny
+
+    for k in 0..sz {
+        for j in 0..sy {
+            for i in 0..sx {
+                let idx = k * sxy + j * sx + i
+                if area[idx] <= 0.0 { continue }
+                let (has_l, has_r, cl, cr) = if axis == 0 {
+                    let hl = i > 0
+                    let hr = i < world_nx
+                    (hl, hr, if hl { k * cxy + j * world_nx + (i - 1) } else { 0 }, if hr { k * cxy + j * world_nx + i } else { 0 })
+                } else if axis == 1 {
+                    let hl = j > 0
+                    let hr = j < world_ny
+                    (hl, hr, if hl { k * cxy + (j - 1) * world_nx + i } else { 0 }, if hr { k * cxy + j * world_nx + i } else { 0 })
+                } else {
+                    let hl = k > 0
+                    let hr = k < world_nz
+                    (hl, hr, if hl { (k - 1) * cxy + j * world_nx + i } else { 0 }, if hr { k * cxy + j * world_nx + i } else { 0 })
+                }
+                let pl_s = if has_l { phi_s[cl].to_f64() } else { phi_s[cr].to_f64() }
+                let pr_s = if has_r { phi_s[cr].to_f64() } else { phi_s[cl].to_f64() }
+                let pf = 0.5 * (pl_s + pr_s)
+                if std.f64.abs(pf) >= active_band { continue }
+                let wet_neg = (has_l && phi_raw[cl] < 0.0) || (has_r && phi_raw[cr] < 0.0)
+                if valid[idx] == 0 && !wet_neg { continue }
+
+                let nl = if has_l { normals[cl] } else { normals[cr] }
+                let nr = if has_r { normals[cr] } else { normals[cl] }
+                let nf_v = vector_unit_or(nl.add(nr), v3(0.0, 0.0, 0.0))
+                let kl = if has_l { kappa[cl].to_f64() } else { kappa[cr].to_f64() }
+                let kr = if has_r { kappa[cr].to_f64() } else { kappa[cl].to_f64() }
+                let kf = 0.5 * (kl + kr)
+                let del = liquid_dirac_delta(pf, eps)
+                let n_comp = if axis == 0 { nf_v.x } else if axis == 1 { nf_v.y } else { nf_v.z }
+                let u_star = field[idx].to_f64()
+                let dof = liquid_visc_alloc(mut sys, 1.0, u_star)
+                sys.rhs[dof.to_u64()] -= force_scale * kf * del * n_comp.to_f64()
+                refs[idx] = ViscFaceRef { kind: VISC_ACTIVE, dof, solid_vel: 0.0 }
+                f_delta[idx] = del
+                f_norm[idx] = nf_v
+            }
+        }
+    }
+    if sys.n_dof == 0 { return }
+
+    // Anisotropic 7-point SPD Laplace-Beltrami coupling: `1 - 0.5 * n_d^2` gives
+    // exact tangential weight `1.0` on axis-aligned interfaces and `>= 0.75` on
+    // diagonals (strictly above the `0.5` unconditional-stability threshold).
+    for k in 0..sz {
+        for j in 0..sy {
+            for i in 0..sx {
+                let idx = k * sxy + j * sx + i
+                let fa = refs[idx]
+                if fa.kind != VISC_ACTIVE { continue }
+                let da = f_delta[idx]
+                let na = f_norm[idx]
+                if i + 1 < sx {
+                    let nb = idx + 1
+                    let fb = refs[nb]
+                    if fb.kind == VISC_ACTIVE {
+                        let dm = 0.5 * (da + f_delta[nb])
+                        let nxm = 0.5 * (na.x + f_norm[nb].x).to_f64()
+                        liquid_visc_push_pair(mut sys, fa, fb, diff_scale * dm * (1.0 - 0.5 * nxm * nxm))
+                    }
+                }
+                if j + 1 < sy {
+                    let nb = idx + sx
+                    let fb = refs[nb]
+                    if fb.kind == VISC_ACTIVE {
+                        let dm = 0.5 * (da + f_delta[nb])
+                        let nym = 0.5 * (na.y + f_norm[nb].y).to_f64()
+                        liquid_visc_push_pair(mut sys, fa, fb, diff_scale * dm * (1.0 - 0.5 * nym * nym))
+                    }
+                }
+                if k + 1 < sz {
+                    let nb = idx + sxy
+                    let fb = refs[nb]
+                    if fb.kind == VISC_ACTIVE {
+                        let dm = 0.5 * (da + f_delta[nb])
+                        let nzm = 0.5 * (na.z + f_norm[nb].z).to_f64()
+                        liquid_visc_push_pair(mut sys, fa, fb, diff_scale * dm * (1.0 - 0.5 * nzm * nzm))
+                    }
+                }
+            }
+        }
+    }
+
+    let (sol, _) = liquid_visc_solve(sys, tol, max_iters)
+    for idx in 0..nf {
+        let r = refs[idx]
+        if r.kind == VISC_ACTIVE {
+            let val = sol[r.dof.to_u64()]
+            if std.f64.is_finite(val) { field[idx] = val.to_f32() }
+        }
+    }
+}
+
+/// Apply semi-implicit surface tension before pressure projection when
+/// `cfg.implicit_tension` is enabled and `cfg.surface_tension > 0`.
+priv fn liquid_apply_implicit_tension(mut world: LiquidWorld, dt: f32) {
+    if !world.cfg.implicit_tension || !(world.cfg.surface_tension > 0.0) || !(dt > 0.0) {
+        return
+    }
+    let use_ca = liquid_has_contact_angle(world)
+    let (phi_s, normals, kappa) = liquid_compute_surface_geom(world, use_ca)
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let dx = world.dx.to_f64()
+    let sigma = world.cfg.surface_tension.to_f64()
+    let rho = world.cfg.density.to_f64()
+    let dt64 = dt.to_f64()
+    let tol = std.f64.max(world.cfg.viscosity_tol.to_f64(), 1.0e-7)
+    let max_it = std.num.max<u32>(world.cfg.max_viscosity_iters, 100)
+
+    liquid_solve_tension_axis(
+        mut world.u, world.u_area.view_of(), world.u_valid.view_of(),
+        nx + 1, ny, nz, 0, nx, ny, nz,
+        world.phi_liquid.view_of(), phi_s.view_of(), normals.view_of(), kappa.view_of(),
+        dx, sigma, rho, dt64, tol, max_it,
+    )
+    liquid_solve_tension_axis(
+        mut world.v, world.v_area.view_of(), world.v_valid.view_of(),
+        nx, ny + 1, nz, 1, nx, ny, nz,
+        world.phi_liquid.view_of(), phi_s.view_of(), normals.view_of(), kappa.view_of(),
+        dx, sigma, rho, dt64, tol, max_it,
+    )
+    liquid_solve_tension_axis(
+        mut world.w, world.w_area.view_of(), world.w_valid.view_of(),
+        nx, ny, nz + 1, 2, nx, ny, nz,
+        world.phi_liquid.view_of(), phi_s.view_of(), normals.view_of(), kappa.view_of(),
+        dx, sigma, rho, dt64, tol, max_it,
+    )
+}
+
+/// Apply Young-Dupre normal wall adhesion and unbalanced Young contact-line
+/// tangential acceleration within `1.5 * dx` of closed walls and colliders.
+/// Zero cost (bit-identical) when `cfg.adhesion <= 0.0`.
+priv fn liquid_apply_adhesion(mut world: LiquidWorld, dt: f32) {
+    let adh = world.cfg.adhesion
+    if !(adh > 0.0) || !std.f32.is_finite(adh) || !(dt > 0.0) { return }
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let nxy = nx * ny
+    let dx = world.dx
+    let inv_2dx = 0.5 / dx
+    let band = 1.5 * dx
+    let cos_t = std.f32.cos(world.cfg.contact_angle_rad)
+    // Young-Dupre work-of-adhesion factor in [0, 1]: 1 at 0 deg, 0.5 at 90 deg, 0 at 180 deg.
+    let wet_factor = 0.5 * (1.0 + cos_t)
+
+    let acc = Vec.filled<V3>(nxy * nz, v3(0.0, 0.0, 0.0))
+    let any = false
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = liquid_cell_idx(world, i, j, k)
+                let pl = world.phi_liquid[c]
+                if pl > band { continue }
+                let (dw, nw) = liquid_nearest_wall(world, liquid_cell_center(world, i, j, k))
+                if dw >= band || dw < -0.5 * dx { continue }
+                let wf = clamp_f32(1.0 - std.num.max<f32>(dw, 0.0) / band, 0.0, 1.0)
+                // Normal attraction toward the solid (scaled by Young-Dupre wetting).
+                let a = nw.mul(-adh * wet_factor * wf)
+                // Unbalanced Young tangential force along the contact line.
+                if std.f32.abs(pl) < band {
+                    let xm = if i > 0 { world.phi_liquid[c - 1] } else { pl }
+                    let xp = if i + 1 < nx { world.phi_liquid[c + 1] } else { pl }
+                    let ym = if j > 0 { world.phi_liquid[c - nx] } else { pl }
+                    let yp = if j + 1 < ny { world.phi_liquid[c + nx] } else { pl }
+                    let zm = if k > 0 { world.phi_liquid[c - nxy] } else { pl }
+                    let zp = if k + 1 < nz { world.phi_liquid[c + nxy] } else { pl }
+                    let g = v3((xp - xm) * inv_2dx, (yp - ym) * inv_2dx, (zp - zm) * inv_2dx)
+                    let gl = g.length()
+                    if gl > 1.0e-4 {
+                        let nl = g.mul(1.0 / gl)
+                        let cos_cur = nl.dot(nw)
+                        let tang = nl.sub(nw.mul(cos_cur))
+                        let tl = tang.length()
+                        if tl > 1.0e-4 {
+                            let tw = tang.mul(1.0 / tl)
+                            let sf = 1.0 - std.f32.abs(pl) / band
+                            a = a.add(tw.mul(adh * wf * sf * (cos_t - cos_cur)))
+                        }
+                    }
+                }
+                acc[c] = a
+                any = true
+            }
+        }
+    }
+    if !any { return }
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..=nx {
+                let idx = liquid_u_idx(world, i, j, k)
+                if world.u_area[idx] <= 0.0 { continue }
+                let al = if i > 0 { acc[liquid_cell_idx(world, i - 1, j, k)].x } else { 0.0 }
+                let ar = if i < nx { acc[liquid_cell_idx(world, i, j, k)].x } else { 0.0 }
+                let ax = if i > 0 && i < nx { 0.5 * (al + ar) } else { al + ar }
+                if ax != 0.0 { world.u[idx] += ax * dt }
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..=ny {
+            for i in 0..nx {
+                let idx = liquid_v_idx(world, i, j, k)
+                if world.v_area[idx] <= 0.0 { continue }
+                let al = if j > 0 { acc[liquid_cell_idx(world, i, j - 1, k)].y } else { 0.0 }
+                let ar = if j < ny { acc[liquid_cell_idx(world, i, j, k)].y } else { 0.0 }
+                let ay = if j > 0 && j < ny { 0.5 * (al + ar) } else { al + ar }
+                if ay != 0.0 { world.v[idx] += ay * dt }
+            }
+        }
+    }
+    for k in 0..=nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = liquid_w_idx(world, i, j, k)
+                if world.w_area[idx] <= 0.0 { continue }
+                let al = if k > 0 { acc[liquid_cell_idx(world, i, j, k - 1)].z } else { 0.0 }
+                let ar = if k < nz { acc[liquid_cell_idx(world, i, j, k)].z } else { 0.0 }
+                let az = if k > 0 && k < nz { 0.5 * (al + ar) } else { al + ar }
+                if az != 0.0 { world.w[idx] += az * dt }
+            }
+        }
+    }
+}

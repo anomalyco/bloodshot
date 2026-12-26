@@ -68,6 +68,14 @@ let mat = water.material()
 
 [LiquidPreset](../../../src/sim/fluid/liquid_presets.blood) provides SI physical and optical constants for `water`, `seawater`, `blood`, `honey`, `whiskey`, `milk`, `olive_oil`, and `mercury`. At the bake or host edge (`needs { std.sys.Fs }`), seal and reload deterministic per-frame solver snapshots with [SimCache](../../../src/sim/fluid/sim_cache.blood) (`SimCache.new(dir, recipe)`, `write_frame`, `read_frame`); keep `surface_liquid` itself pure inside `build` and `draw`.
 
+## Viscous liquids, semi-implicit tension, and `LiquidWorld` surfacing
+
+[LiquidWorld](../../../src/sim/liquid/types.blood) pairs with [viscosity.blood](../../../src/sim/liquid/viscosity.blood) and [tension.blood](../../../src/sim/liquid/tension.blood) in pure Blood (SI units, deterministic, zero cost when inactive):
+
+- **Variational implicit viscosity:** Set `viscosity` (Pa·s) or `viscosity_model` (`ViscosityModel.Newtonian`, `.CarreauYasuda`, `.Casson`, or `ViscosityModel.blood()`), or copy a preset with `LiquidConfig.with_preset(config, LiquidPreset.honey())`. Solves the coupled 3D Batty & Bridson (2008) SPD system in `f64` (Jacobi-PCG, peak count in `LiquidStats.viscosity_iters`) with natural zero-traction free surfaces and configurable `wall_no_slip` (`0` free-slip to `1` no-slip). Skipped bit-identically when `viscosity <= 0` and `viscosity_model` is `.Newtonian`.
+- **Semi-implicit surface tension & wetting:** Set `implicit_tension: true` for the Schroeder et al. (2012) Laplace-Beltrami narrow-band SPD solve (stable well past `10x` the explicit Brackbill capillary-CFL step without clamping `surface_tension`). Tune `contact_angle_rad` (`pi/2` neutral, `< pi/2` hydrophilic, `> pi/2` hydrophobic) and `adhesion` (m/s²) for Young-Dupré wall clinging and contact-line spreading/beading.
+- **Direct surfacing bridge:** Call `world.to_surface_particles(radius)` (pass `0.0` for the nominal solver radius; split/merged particles scale by `mass^(1/3)`) and feed the slice straight to `surface_liquid`. Pack routed `surf.droplets` with `SphereCloud3D.push_droplet(Droplet { pos: d.pos, radius: d.radius, vel: d.vel.mul(shutter_s) })` for motion-blurred spray.
+
 ## Ocean, dispersive ripples, and condensation rivulets
 
 All three solvers in `src/sim/waves/` are pure-Blood, deterministic, SI-unit (`m`, `s`, `kg`, `N/m`, `rad`), and require no capabilities:

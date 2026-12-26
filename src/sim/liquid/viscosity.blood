@@ -1,0 +1,622 @@
+/// Batty & Bridson (2008) variational SPD implicit viscosity for `LiquidWorld`,
+/// including non-Newtonian Carreau-Yasuda and regularized Casson-Papanastasiou
+/// shear-thinning rheology.
+///
+/// Minimizes `0.5 * int rho |u - u*|^2 dV + dt * int mu ||D(u)||_F^2 dV` over
+/// coupled staggered MAC `(u, v, w)` faces using cell-centered normal-stress
+/// and edge-centered shear-stress control volumes weighted by liquid volume
+/// fractions. Free surfaces receive exact natural zero-traction boundary
+/// conditions (preserving rigid rotation and enabling viscous buckling/coiling),
+/// while closed walls and `LiquidCollider`s enforce no-slip (or scaled slip via
+/// `LiquidConfig.wall_no_slip`). Solved in `f64` with deterministic Jacobi-PCG.
+namespace bloodshot
+
+/// Rheology model for `LiquidWorld`'s variational implicit viscosity solve.
+@derive(Copy)
+pub enum ViscosityModel {
+    /// Constant dynamic viscosity `LiquidConfig.viscosity` (Pa*s).
+    Newtonian
+    /// Carreau-Yasuda generalized Newtonian fluid (Pa*s):
+    /// `mu(g) = mu_inf + (mu_zero - mu_inf) * (1 + (lambda_s * g)^a)^((n - 1) / a)`.
+    CarreauYasuda { mu_zero: f32, mu_inf: f32, lambda_s: f32, n: f32, a: f32 }
+    /// Regularized Casson-Papanastasiou yield-stress fluid (Pa*s):
+    /// `sqrt(mu(g)) = sqrt(mu_inf) + sqrt(yield_stress) * (1 - exp(-sqrt(g / reg_rate))) / sqrt(g)`.
+    Casson { yield_stress: f32, mu_inf: f32, reg_rate: f32 }
+}
+
+/// Whole human blood at 37 C (Cho & Kensey 1991 Carreau-Yasuda fit).
+pub fn ViscosityModel.blood() -> ViscosityModel {
+    .CarreauYasuda { mu_zero: 0.056, mu_inf: 0.00345, lambda_s: 3.313, n: 0.3568, a: 2.0 }
+}
+
+/// Evaluate effective dynamic viscosity (Pa*s) at scalar shear rate
+/// `shear_rate = sqrt(2 D : D)` (1/s). Always returns a finite value `>= 0.0`.
+pub fn ViscosityModel.evaluate(model: ViscosityModel, base_mu: f32, shear_rate: f32) -> f32 {
+    let g = if shear_rate > 0.0 && std.f32.is_finite(shear_rate) { shear_rate.to_f64() } else { 0.0 }
+    let out: f64 = match model {
+        .Newtonian => if base_mu > 0.0 && std.f32.is_finite(base_mu) { base_mu.to_f64() } else { 0.0 }
+        .CarreauYasuda { mu_zero, mu_inf, lambda_s, n, a } => {
+            let m0 = if mu_zero > 0.0 && std.f32.is_finite(mu_zero) { mu_zero.to_f64() } else { 0.0 }
+            let mi = if mu_inf > 0.0 && std.f32.is_finite(mu_inf) { mu_inf.to_f64() } else { 0.0 }
+            let lam = if lambda_s > 0.0 && std.f32.is_finite(lambda_s) { lambda_s.to_f64() } else { 0.0 }
+            let aa = if a > 1.0e-3 && std.f32.is_finite(a) { a.to_f64() } else { 2.0 }
+            let nn = if std.f32.is_finite(n) { n.to_f64() } else { 1.0 }
+            let lg = lam * g
+            if lg <= 0.0 { m0 } else { mi + (m0 - mi) * std.f64.pow(1.0 + std.f64.pow(lg, aa), (nn - 1.0) / aa) }
+        }
+        .Casson { yield_stress, mu_inf, reg_rate } => {
+            let ty = if yield_stress > 0.0 && std.f32.is_finite(yield_stress) { yield_stress.to_f64() } else { 0.0 }
+            let mi = if mu_inf > 0.0 && std.f32.is_finite(mu_inf) { mu_inf.to_f64() } else { 0.0 }
+            let rr = if reg_rate > 1.0e-6 && std.f32.is_finite(reg_rate) { reg_rate.to_f64() } else { 1.0e-3 }
+            let x = std.f64.sqrt(g / rr)
+            let factor = if x < 1.0e-4 {
+                (1.0 - 0.5 * x + x * x * (1.0 / 6.0)) / std.f64.sqrt(rr)
+            } else {
+                (1.0 - std.f64.exp(-x)) / std.f64.sqrt(g)
+            }
+            let s = std.f64.sqrt(mi) + std.f64.sqrt(ty) * factor
+            s * s
+        }
+    }
+    if out > 0.0 && std.f64.is_finite(out) { out.to_f32() } else { 0.0 }
+}
+
+@inline
+priv fn ViscosityModel.is_active(model: ViscosityModel, base_mu: f32) -> bool {
+    match model {
+        .Newtonian => base_mu > 0.0 && std.f32.is_finite(base_mu)
+        .CarreauYasuda { mu_zero, mu_inf, .. } =>
+            (mu_zero > 0.0 && std.f32.is_finite(mu_zero)) || (mu_inf > 0.0 && std.f32.is_finite(mu_inf))
+        .Casson { yield_stress, mu_inf, .. } =>
+            (yield_stress > 0.0 && std.f32.is_finite(yield_stress)) || (mu_inf > 0.0 && std.f32.is_finite(mu_inf))
+    }
+}
+
+priv const VISC_AIR: u8 = 0
+priv const VISC_ACTIVE: u8 = 1
+priv const VISC_SOLID: u8 = 2
+
+@derive(Copy)
+priv struct ViscFaceRef {
+    priv kind: u8
+    priv dof: u32
+    priv solid_vel: f64
+}
+
+@derive(Copy)
+priv struct ViscPair {
+    priv a: u32
+    priv b: u32
+    priv w: f64
+}
+
+@derive(Copy)
+priv struct ViscQuad {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+    priv d: u32
+    priv w: f64
+}
+
+/// Compact element-by-element SPD system `A = M + D^T W D`.
+/// `base_diag` holds mass plus single-DOF Dirichlet/wall terms; `diag` holds
+/// the full diagonal of `A` for Jacobi preconditioning.
+priv struct ViscSystem {
+    priv n_dof: u64
+    priv base_diag: Vec<f64>
+    priv diag: Vec<f64>
+    priv rhs: Vec<f64>
+    priv x0: Vec<f64>
+    priv pairs: Vec<ViscPair>
+    priv quads: Vec<ViscQuad>
+}
+
+priv fn ViscSystem.new() -> ViscSystem {
+    ViscSystem { n_dof: 0, base_diag: [], diag: [], rhs: [], x0: [], pairs: [], quads: [] }
+}
+
+priv fn liquid_visc_new() -> ViscSystem { ViscSystem.new() }
+
+@inline
+priv fn liquid_visc_alloc(mut sys: ViscSystem, mass: f64, u_star: f64) -> u32 {
+    sys.alloc_dof(mass, u_star)
+}
+
+@inline
+priv fn liquid_visc_push_pair(mut sys: ViscSystem, fa: ViscFaceRef, fb: ViscFaceRef, w: f64) {
+    sys.push_pair(fa, fb, w)
+}
+
+priv fn liquid_visc_solve(sys: ViscSystem, rel_tol: f64, max_iters: u32) -> (Vec<f64>, u32) {
+    sys.solve_pcg(rel_tol, max_iters)
+}
+
+@inline
+priv fn ViscSystem.alloc_dof(mut sys: ViscSystem, mass: f64, u_star: f64) -> u32 {
+    let id = sys.n_dof.to_u32()
+    sys.n_dof += 1
+    sys.base_diag.push(mass)
+    sys.diag.push(mass)
+    sys.rhs.push(mass * u_star)
+    sys.x0.push(u_star)
+    id
+}
+
+@inline
+priv fn ViscSystem.push_pin(mut sys: ViscSystem, f: ViscFaceRef, target: f64, w: f64) {
+    if w <= 0.0 || f.kind != VISC_ACTIVE { return }
+    let idx = f.dof.to_u64()
+    sys.base_diag[idx] += w
+    sys.diag[idx] += w
+    sys.rhs[idx] += w * target
+}
+
+@inline
+priv fn ViscSystem.push_pair(mut sys: ViscSystem, fa: ViscFaceRef, fb: ViscFaceRef, w: f64) {
+    if w <= 0.0 || fa.kind == VISC_AIR || fb.kind == VISC_AIR { return }
+    if fa.kind == VISC_ACTIVE && fb.kind == VISC_ACTIVE {
+        sys.pairs.push(ViscPair { a: fa.dof, b: fb.dof, w })
+        sys.diag[fa.dof.to_u64()] += w
+        sys.diag[fb.dof.to_u64()] += w
+    } else if fa.kind == VISC_ACTIVE {
+        sys.push_pin(fa, fb.solid_vel, w)
+    } else if fb.kind == VISC_ACTIVE {
+        sys.push_pin(fb, fa.solid_vel, w)
+    }
+}
+
+@inline
+priv fn ViscSystem.accum_quad_dof(mut sys: ViscSystem, f: ViscFaceRef, we: f64, signed_solid: f64) {
+    if f.kind != VISC_ACTIVE { return }
+    let k = f.dof.to_u64()
+    sys.diag[k] += we
+    sys.rhs[k] -= we * signed_solid
+}
+
+/// Append `0.5 * w * (x_a - x_b + x_c - x_d)^2`. Skips any edge touching an
+/// inactive air face (exact natural zero-traction free-surface BC).
+priv fn ViscSystem.push_quad(
+    mut sys: ViscSystem,
+    fa: ViscFaceRef, fb: ViscFaceRef, fc: ViscFaceRef, fd: ViscFaceRef,
+    w: f64, no_slip: f64,
+) {
+    if w <= 0.0 { return }
+    if fa.kind == VISC_AIR || fb.kind == VISC_AIR || fc.kind == VISC_AIR || fd.kind == VISC_AIR { return }
+    let has_solid = fa.kind == VISC_SOLID || fb.kind == VISC_SOLID || fc.kind == VISC_SOLID || fd.kind == VISC_SOLID
+    let we = if has_solid { w * no_slip } else { w }
+    if we <= 0.0 { return }
+
+    let solid_sum: f64 = 0.0
+    let active_n: u32 = 0
+    let only_dof: u32 = 0
+    let dummy = sys.n_dof.to_u32()
+    let ia = if fa.kind == VISC_ACTIVE { active_n += 1; only_dof = fa.dof; fa.dof } else { solid_sum += fa.solid_vel; dummy }
+    let ib = if fb.kind == VISC_ACTIVE { active_n += 1; only_dof = fb.dof; fb.dof } else { solid_sum -= fb.solid_vel; dummy }
+    let ic = if fc.kind == VISC_ACTIVE { active_n += 1; only_dof = fc.dof; fc.dof } else { solid_sum += fc.solid_vel; dummy }
+    let id = if fd.kind == VISC_ACTIVE { active_n += 1; only_dof = fd.dof; fd.dof } else { solid_sum -= fd.solid_vel; dummy }
+    if active_n == 0 { return }
+
+    sys.accum_quad_dof(fa, we, solid_sum)
+    sys.accum_quad_dof(fb, we, -solid_sum)
+    sys.accum_quad_dof(fc, we, solid_sum)
+    sys.accum_quad_dof(fd, we, -solid_sum)
+    if active_n == 1 {
+        sys.base_diag[only_dof.to_u64()] += we
+    } else {
+        sys.quads.push(ViscQuad { a: ia, b: ib, c: ic, d: id, w: we })
+    }
+}
+
+/// Evaluate `out = A * s` where `s` and `out` have length `n_dof + 1` and `s[n_dof] == 0`.
+priv fn ViscSystem.apply(sys: ViscSystem, s: [f64], mut out: Vec<f64>) {
+    let n = sys.n_dof
+    for i in 0..n { out[i] = sys.base_diag[i] * s[i] }
+    out[n] = 0.0
+    for pi in 0..sys.pairs.len() {
+        let p = sys.pairs[pi]
+        let a = p.a.to_u64()
+        let b = p.b.to_u64()
+        let t = p.w * (s[a] - s[b])
+        out[a] += t
+        out[b] -= t
+    }
+    for qi in 0..sys.quads.len() {
+        let e = sys.quads[qi]
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        let c = e.c.to_u64()
+        let d = e.d.to_u64()
+        let t = e.w * ((s[a] - s[b]) + (s[c] - s[d]))
+        out[a] += t
+        out[b] -= t
+        out[c] += t
+        out[d] -= t
+    }
+}
+
+/// Deterministic Jacobi-preconditioned Conjugate Gradient solve in `f64`.
+priv fn ViscSystem.solve_pcg(sys: ViscSystem, rel_tol: f64, max_iters: u32) -> (Vec<f64>, u32) {
+    let n = sys.n_dof
+    let x = Vec.filled<f64>(n + 1, 0.0)
+    if n == 0 { return (x, 0) }
+    let inv_d = Vec.filled<f64>(n, 0.0)
+    let b_max: f64 = 0.0
+    for i in 0..n {
+        x[i] = sys.x0[i]
+        let d = sys.diag[i]
+        inv_d[i] = if d > 1.0e-30 && std.f64.is_finite(d) { 1.0 / d } else { 0.0 }
+        let ab = std.f64.abs(sys.rhs[i])
+        if ab > b_max { b_max = ab }
+    }
+    let q = Vec.filled<f64>(n + 1, 0.0)
+    sys.apply(x.view_of(), mut q)
+
+    let r = Vec.filled<f64>(n, 0.0)
+    let p = Vec.filled<f64>(n + 1, 0.0)
+    let r_max: f64 = 0.0
+    let rho: f64 = 0.0
+    for i in 0..n {
+        let rv = sys.rhs[i] - q[i]
+        r[i] = rv
+        let ar = std.f64.abs(rv)
+        if ar > r_max { r_max = ar }
+        let zv = rv * inv_d[i]
+        p[i] = zv
+        rho += rv * zv
+    }
+    let tol = std.f64.max(rel_tol * std.f64.max(b_max, 1.0e-12), 1.0e-15)
+    if r_max <= tol || !(rho > 0.0) || !std.f64.is_finite(rho) { return (x, 0) }
+
+    let it: u32 = 0
+    while it < max_iters {
+        it += 1
+        p[n] = 0.0
+        sys.apply(p.view_of(), mut q)
+        let pq: f64 = 0.0
+        for i in 0..n { pq += p[i] * q[i] }
+        if !(pq > 1.0e-60) || !std.f64.is_finite(pq) { break }
+        let alpha = rho / pq
+        let max_err: f64 = 0.0
+        let rho_new: f64 = 0.0
+        for i in 0..n {
+            x[i] += alpha * p[i]
+            let nr = r[i] - alpha * q[i]
+            r[i] = nr
+            let ar = std.f64.abs(nr)
+            if ar > max_err { max_err = ar }
+            rho_new += nr * (nr * inv_d[i])
+        }
+        if !std.f64.is_finite(max_err) || max_err <= tol { break }
+        if !(rho_new > 0.0) || !std.f64.is_finite(rho_new) { break }
+        let beta = rho_new / rho
+        for i in 0..n { p[i] = r[i] * inv_d[i] + beta * p[i] }
+        rho = rho_new
+    }
+    (x, it)
+}
+
+@inline
+priv fn liquid_edge_mu2(fl: [f64], mu: [f64], c0: u64, c1: u64, fallback: f64) -> f64 {
+    let ws = fl[c0] + fl[c1]
+    if ws > 1.0e-12 { (fl[c0] * mu[c0] + fl[c1] * mu[c1]) / ws } else { fallback }
+}
+
+@inline
+priv fn liquid_edge_mu4(fl: [f64], mu: [f64], c0: u64, c1: u64, c2: u64, c3: u64, fallback: f64) -> f64 {
+    let ws = fl[c0] + fl[c1] + fl[c2] + fl[c3]
+    if ws > 1.0e-12 { (fl[c0] * mu[c0] + fl[c1] * mu[c1] + fl[c2] * mu[c2] + fl[c3] * mu[c3]) / ws } else { fallback }
+}
+
+/// Central difference `0.5 * (f[pos+1] - f[pos-1])` (unscaled by `1/dx`) with
+/// ghost-cell no-slip reflection on closed walls and zero-gradient on open faces.
+@inline
+priv fn liquid_tangential_diff(
+    field: [f32], idx: u64, stride: u64, pos: u64, len: u64,
+    wall_lo: bool, wall_hi: bool, no_slip: f64,
+) -> f64 {
+    let fc = field[idx].to_f64()
+    let refl = (1.0 - 2.0 * no_slip) * fc
+    let fm = if pos > 0 { field[idx - stride].to_f64() } else if wall_lo { refl } else { fc }
+    let fp = if pos + 1 < len { field[idx + stride].to_f64() } else if wall_hi { refl } else { fc }
+    0.5 * (fp - fm)
+}
+
+/// Compute cell-centered effective viscosity `mu(gamma_dot)` from lagged `u*`.
+priv fn liquid_compute_cell_viscosity(world: LiquidWorld, fl: [f64], no_slip: f64) -> Vec<f64> {
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let n = nx * ny * nz
+    let model = world.cfg.viscosity_model
+    let base_mu = world.cfg.viscosity
+    if model is .Newtonian {
+        return Vec.filled<f64>(n, model.evaluate(base_mu, 0.0).to_f64())
+    }
+    let inv_dx = 1.0 / world.dx.to_f64()
+    let walls = world.cfg.walls
+    let u_sy = nx + 1
+    let u_sz = (nx + 1) * ny
+    let v_sz = nx * (ny + 1)
+    let w_sy = nx
+    let uv = world.u.view_of()
+    let vv = world.v.view_of()
+    let wv = world.w.view_of()
+    let mu = Vec.filled<f64>(n, 0.0)
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = liquid_cell_idx(world, i, j, k)
+                if fl[c] <= 0.0 { continue }
+                let ui0 = liquid_u_idx(world, i, j, k)
+                let ui1 = ui0 + 1
+                let vi0 = liquid_v_idx(world, i, j, k)
+                let vi1 = vi0 + nx
+                let wi0 = liquid_w_idx(world, i, j, k)
+                let wi1 = wi0 + nx * ny
+                let dxx = (uv[ui1].to_f64() - uv[ui0].to_f64()) * inv_dx
+                let dyy = (vv[vi1].to_f64() - vv[vi0].to_f64()) * inv_dx
+                let dzz = (wv[wi1].to_f64() - wv[wi0].to_f64()) * inv_dx
+                let du_dy = 0.5 * (liquid_tangential_diff(uv, ui0, u_sy, j, ny, walls.neg_y, walls.pos_y, no_slip)
+                                 + liquid_tangential_diff(uv, ui1, u_sy, j, ny, walls.neg_y, walls.pos_y, no_slip)) * inv_dx
+                let dv_dx = 0.5 * (liquid_tangential_diff(vv, vi0, 1, i, nx, walls.neg_x, walls.pos_x, no_slip)
+                                 + liquid_tangential_diff(vv, vi1, 1, i, nx, walls.neg_x, walls.pos_x, no_slip)) * inv_dx
+                let du_dz = 0.5 * (liquid_tangential_diff(uv, ui0, u_sz, k, nz, walls.neg_z, walls.pos_z, no_slip)
+                                 + liquid_tangential_diff(uv, ui1, u_sz, k, nz, walls.neg_z, walls.pos_z, no_slip)) * inv_dx
+                let dw_dx = 0.5 * (liquid_tangential_diff(wv, wi0, 1, i, nx, walls.neg_x, walls.pos_x, no_slip)
+                                 + liquid_tangential_diff(wv, wi1, 1, i, nx, walls.neg_x, walls.pos_x, no_slip)) * inv_dx
+                let dv_dz = 0.5 * (liquid_tangential_diff(vv, vi0, v_sz, k, nz, walls.neg_z, walls.pos_z, no_slip)
+                                 + liquid_tangential_diff(vv, vi1, v_sz, k, nz, walls.neg_z, walls.pos_z, no_slip)) * inv_dx
+                let dw_dy = 0.5 * (liquid_tangential_diff(wv, wi0, w_sy, j, ny, walls.neg_y, walls.pos_y, no_slip)
+                                 + liquid_tangential_diff(wv, wi1, w_sy, j, ny, walls.neg_y, walls.pos_y, no_slip)) * inv_dx
+                let dxy = 0.5 * (du_dy + dv_dx)
+                let dxz = 0.5 * (du_dz + dw_dx)
+                let dyz = 0.5 * (dv_dz + dw_dy)
+                let d2 = dxx * dxx + dyy * dyy + dzz * dzz + 2.0 * (dxy * dxy + dxz * dxz + dyz * dyz)
+                mu[c] = model.evaluate(base_mu, std.f64.sqrt(2.0 * d2).to_f32()).to_f64()
+            }
+        }
+    }
+    mu
+}
+
+/// Stride descriptor for assembling one shear plane `(a, b)` across slices `s`.
+/// Component `fa` is staggered on `a` (size `na+1, nb, ns`); `fb` is staggered on `b`.
+priv struct ShearPlane {
+    priv na: u64
+    priv nb: u64
+    priv ns: u64
+    priv c_sa: u64
+    priv c_sb: u64
+    priv c_ss: u64
+    priv fa_sa: u64
+    priv fa_sb: u64
+    priv fa_ss: u64
+    priv fb_sa: u64
+    priv fb_sb: u64
+    priv fb_ss: u64
+    priv wall_a0: bool
+    priv wall_a1: bool
+    priv wall_b0: bool
+    priv wall_b1: bool
+}
+
+/// Assemble all edge-centered shear-stress control volumes for one plane
+/// (`xy`, `xz`, or `yz`), including ghost-cell no-slip walls and open-face
+/// half-volume tangential coupling.
+priv fn liquid_assemble_shear_plane(
+    pl: ShearPlane,
+    mut sys: ViscSystem,
+    fa_ref: [ViscFaceRef],
+    fb_ref: [ViscFaceRef],
+    fl: [f64],
+    mu: [f64],
+    alpha: f64,
+    no_slip: f64,
+    mu_fb: f64,
+) {
+    for s in 0..pl.ns {
+        let cs = s * pl.c_ss
+        let fas = s * pl.fa_ss
+        let fbs = s * pl.fb_ss
+        for b in 0..=pl.nb {
+            for a in 0..=pl.na {
+                if a > 0 && a < pl.na && b > 0 && b < pl.nb {
+                    let c00 = cs + (b - 1) * pl.c_sb + (a - 1) * pl.c_sa
+                    let c10 = c00 + pl.c_sa
+                    let c01 = c00 + pl.c_sb
+                    let c11 = c01 + pl.c_sa
+                    let vol = 0.25 * (fl[c00] + fl[c10] + fl[c01] + fl[c11])
+                    if vol <= 0.0 { continue }
+                    let me = liquid_edge_mu4(fl, mu, c00, c10, c01, c11, mu_fb)
+                    let ia = fas + b * pl.fa_sb + a * pl.fa_sa
+                    let ib = fbs + b * pl.fb_sb + a * pl.fb_sa
+                    sys.push_quad(fa_ref[ia], fa_ref[ia - pl.fa_sb], fb_ref[ib], fb_ref[ib - pl.fb_sa], alpha * vol * me, no_slip)
+                } else if (b == 0 && pl.wall_b0) || (b == pl.nb && pl.wall_b1) {
+                    if no_slip <= 0.0 { continue }
+                    let bf = if b == 0 { 0 } else { pl.nb - 1 }
+                    let (vol, me) = if a > 0 && a < pl.na {
+                        let c0 = cs + bf * pl.c_sb + (a - 1) * pl.c_sa
+                        let c1 = c0 + pl.c_sa
+                        (0.5 * (fl[c0] + fl[c1]), liquid_edge_mu2(fl, mu, c0, c1, mu_fb))
+                    } else if a == 0 && !pl.wall_a0 {
+                        let c0 = cs + bf * pl.c_sb
+                        (0.5 * fl[c0], mu[c0])
+                    } else if a == pl.na && !pl.wall_a1 {
+                        let c0 = cs + bf * pl.c_sb + (pl.na - 1) * pl.c_sa
+                        (0.5 * fl[c0], mu[c0])
+                    } else { (0.0f64, 0.0f64) }
+                    if vol > 0.0 {
+                        sys.push_pin(fa_ref[fas + bf * pl.fa_sb + a * pl.fa_sa], 0.0, 2.0 * no_slip * alpha * vol * me)
+                    }
+                } else if b > 0 && b < pl.nb && (a == 0 || a == pl.na) {
+                    let ac = if a == 0 { 0 } else { pl.na - 1 }
+                    let c0 = cs + (b - 1) * pl.c_sb + ac * pl.c_sa
+                    let c1 = c0 + pl.c_sb
+                    let me = liquid_edge_mu2(fl, mu, c0, c1, mu_fb)
+                    if (a == 0 && pl.wall_a0) || (a == pl.na && pl.wall_a1) {
+                        let vol = 0.5 * (fl[c0] + fl[c1])
+                        if vol > 0.0 && no_slip > 0.0 {
+                            sys.push_pin(fb_ref[fbs + b * pl.fb_sb + ac * pl.fb_sa], 0.0, 2.0 * no_slip * alpha * vol * me)
+                        }
+                    } else {
+                        let vol = 0.25 * (fl[c0] + fl[c1])
+                        if vol > 0.0 {
+                            let ia = fas + b * pl.fa_sb + a * pl.fa_sa
+                            let r0 = fa_ref[ia]
+                            let r1 = fa_ref[ia - pl.fa_sb]
+                            let sc = if r0.kind == VISC_SOLID || r1.kind == VISC_SOLID { no_slip } else { 1.0 }
+                            sys.push_pair(r0, r1, sc * alpha * vol * me)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Classify all staggered faces along `axis` (`0=u, 1=v, 2=w`) and allocate active DOFs.
+priv fn liquid_classify_visc_faces(
+    world: LiquidWorld,
+    mut sys: ViscSystem,
+    axis: u32,
+    vel: [f32], area: [f32], solid_v: [f32], valid: [u8], fl: [f64],
+) -> Vec<ViscFaceRef> {
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let sx = if axis == 0 { nx + 1 } else { nx }
+    let sy = if axis == 1 { ny + 1 } else { ny }
+    let sz = if axis == 2 { nz + 1 } else { nz }
+    let has_col = !world.colliders.is_empty()
+    let refs = Vec.filled<ViscFaceRef>(sx * sy * sz, ViscFaceRef { kind: VISC_AIR, dof: 0, solid_vel: 0.0 })
+    let nxy = nx * ny
+    let nsx = nx + 1
+    let nsxy = (nx + 1) * (ny + 1)
+    let (d1, d2) = if axis == 0 { (nsx, nsxy) } else if axis == 1 { (1u64, nsxy) } else { (1u64, nsx) }
+    for k in 0..sz {
+        for j in 0..sy {
+            for i in 0..sx {
+                let idx = (k * sy + j) * sx + i
+                let af = area[idx]
+                let phi_s = if has_col && af < 1.0 {
+                    let n0 = k * nsxy + j * nsx + i
+                    0.25 * (world.phi_solid[n0] + world.phi_solid[n0 + d1] + world.phi_solid[n0 + d2] + world.phi_solid[n0 + d1 + d2])
+                } else { 1.0 }
+                if af <= 0.0 || (has_col && af < 0.5 && phi_s < 0.0) {
+                    refs[idx] = ViscFaceRef { kind: VISC_SOLID, dof: 0, solid_vel: solid_v[idx].to_f64() }
+                    continue
+                }
+                let (has_l, has_r, cl, cr) = if axis == 0 {
+                    let c = k * nxy + j * nx + i
+                    (i > 0, i < nx, if i > 0 { c - 1 } else { 0 }, c)
+                } else if axis == 1 {
+                    let c = k * nxy + j * nx + i
+                    (j > 0, j < ny, if j > 0 { c - nx } else { 0 }, c)
+                } else {
+                    let c = k * nxy + j * nx + i
+                    (k > 0, k < nz, if k > 0 { c - nxy } else { 0 }, c)
+                }
+                let vol = 0.5 * ((if has_l { fl[cl] } else { 0.0 }) + (if has_r { fl[cr] } else { 0.0 }))
+                let wet_neg = (has_l && world.phi_liquid[cl] < 0.0) || (has_r && world.phi_liquid[cr] < 0.0)
+                if vol > 1.0e-4 && (valid[idx] != 0 || wet_neg) {
+                    let dof = sys.alloc_dof(vol, vel[idx].to_f64())
+                    refs[idx] = ViscFaceRef { kind: VISC_ACTIVE, dof, solid_vel: 0.0 }
+                }
+            }
+        }
+    }
+    refs
+}
+
+priv fn liquid_write_visc_faces(mut field: Vec<f32>, solid_v: [f32], refs: [ViscFaceRef], sol: [f64]) {
+    for i in 0..field.len() {
+        let r = refs[i]
+        if r.kind == VISC_ACTIVE {
+            let val = sol[r.dof.to_u64()]
+            if std.f64.is_finite(val) { field[i] = val.to_f32() }
+        } else if r.kind == VISC_SOLID {
+            field[i] = solid_v[i]
+        }
+    }
+}
+
+/// Solve the coupled 3D variational implicit viscosity step in place.
+/// Returns `0` immediately (zero allocations, bit-identical) when inactive.
+priv fn liquid_solve_viscosity(mut world: LiquidWorld, dt: f32) -> u32 {
+    if !world.cfg.viscosity_model.is_active(world.cfg.viscosity) || !(dt > 0.0) { return 0 }
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let nxy = nx * ny
+    let nc = nxy * nz
+    let inv_dx = world.inv_dx
+    let no_slip = clamp_f32(world.cfg.wall_no_slip, 0.0, 1.0).to_f64()
+
+    let fl = Vec.filled<f64>(nc, 0.0)
+    let any_wet = false
+    for c in 0..nc {
+        let f = clamp_f32(0.5 - world.phi_liquid[c] * inv_dx, 0.0, 1.0).to_f64()
+        fl[c] = f
+        if f > 1.0e-4 { any_wet = true }
+    }
+    if !any_wet { return 0 }
+
+    let mu = liquid_compute_cell_viscosity(world, fl.view_of(), no_slip)
+    let mu_fb = world.cfg.viscosity_model.evaluate(world.cfg.viscosity, 0.0).to_f64()
+    let sys = ViscSystem.new()
+    let u_ref = liquid_classify_visc_faces(world, mut sys, 0, world.u.view_of(), world.u_area.view_of(), world.u_solid.view_of(), world.u_valid.view_of(), fl.view_of())
+    let v_ref = liquid_classify_visc_faces(world, mut sys, 1, world.v.view_of(), world.v_area.view_of(), world.v_solid.view_of(), world.v_valid.view_of(), fl.view_of())
+    let w_ref = liquid_classify_visc_faces(world, mut sys, 2, world.w.view_of(), world.w_area.view_of(), world.w_solid.view_of(), world.w_valid.view_of(), fl.view_of())
+    if sys.n_dof == 0 { return 0 }
+
+    let dx64 = world.dx.to_f64()
+    let alpha = dt.to_f64() / (world.cfg.density.to_f64() * dx64 * dx64)
+
+    // Cell-centered normal-stress control volumes (tau_xx, tau_yy, tau_zz).
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = liquid_cell_idx(world, i, j, k)
+                if fl[c] <= 0.0 { continue }
+                let wn = 2.0 * alpha * fl[c] * mu[c]
+                let ui = liquid_u_idx(world, i, j, k)
+                let vi = liquid_v_idx(world, i, j, k)
+                let wi = liquid_w_idx(world, i, j, k)
+                sys.push_pair(u_ref[ui + 1], u_ref[ui], wn)
+                sys.push_pair(v_ref[vi + nx], v_ref[vi], wn)
+                sys.push_pair(w_ref[wi + nxy], w_ref[wi], wn)
+            }
+        }
+    }
+
+    // Edge-centered shear-stress control volumes (tau_xy, tau_xz, tau_yz).
+    let walls = world.cfg.walls
+    let u_sy = nx + 1
+    let u_sz = (nx + 1) * ny
+    let v_sz = nx * (ny + 1)
+    let xy = ShearPlane {
+        na: nx, nb: ny, ns: nz, c_sa: 1, c_sb: nx, c_ss: nxy,
+        fa_sa: 1, fa_sb: u_sy, fa_ss: u_sz, fb_sa: 1, fb_sb: nx, fb_ss: v_sz,
+        wall_a0: walls.neg_x, wall_a1: walls.pos_x, wall_b0: walls.neg_y, wall_b1: walls.pos_y,
+    }
+    let xz = ShearPlane {
+        na: nx, nb: nz, ns: ny, c_sa: 1, c_sb: nxy, c_ss: nx,
+        fa_sa: 1, fa_sb: u_sz, fa_ss: u_sy, fb_sa: 1, fb_sb: nxy, fb_ss: nx,
+        wall_a0: walls.neg_x, wall_a1: walls.pos_x, wall_b0: walls.neg_z, wall_b1: walls.pos_z,
+    }
+    let yz = ShearPlane {
+        na: ny, nb: nz, ns: nx, c_sa: nx, c_sb: nxy, c_ss: 1,
+        fa_sa: nx, fa_sb: v_sz, fa_ss: 1, fb_sa: nx, fb_sb: nxy, fb_ss: 1,
+        wall_a0: walls.neg_y, wall_a1: walls.pos_y, wall_b0: walls.neg_z, wall_b1: walls.pos_z,
+    }
+    liquid_assemble_shear_plane(xy, mut sys, u_ref.view_of(), v_ref.view_of(), fl.view_of(), mu.view_of(), alpha, no_slip, mu_fb)
+    liquid_assemble_shear_plane(xz, mut sys, u_ref.view_of(), w_ref.view_of(), fl.view_of(), mu.view_of(), alpha, no_slip, mu_fb)
+    liquid_assemble_shear_plane(yz, mut sys, v_ref.view_of(), w_ref.view_of(), fl.view_of(), mu.view_of(), alpha, no_slip, mu_fb)
+
+    let (sol, iters) = sys.solve_pcg(world.cfg.viscosity_tol.to_f64(), world.cfg.max_viscosity_iters)
+    liquid_write_visc_faces(mut world.u, world.u_solid.view_of(), u_ref.view_of(), sol.view_of())
+    liquid_write_visc_faces(mut world.v, world.v_solid.view_of(), v_ref.view_of(), sol.view_of())
+    liquid_write_visc_faces(mut world.w, world.w_solid.view_of(), w_ref.view_of(), sol.view_of())
+    iters
+}
