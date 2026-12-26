@@ -41,6 +41,9 @@ pub struct VoronoiShellOptions {
     pub anisotropy: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
     /// Optional impact point for populating `ShellShard.dist_from_impact`.
     pub impact_point: Option<V3> = .None
+    /// Optional midpoint-subdivision jitter in `0..=1` along Voronoi fracture cut edges
+    /// (`0.0` keeps exact straight convex-polygon cuts; outer mesh borders stay intact).
+    pub edge_jitter: f32 = 0.0
     pub seed: u64 = 1
 }
 
@@ -63,6 +66,8 @@ priv struct ShellClipVert {
     /// True when the outgoing edge `(this -> next)` lies on a cell boundary
     /// (either a Voronoi bisector cut or an open boundary of the input mesh).
     priv edge_boundary: bool
+    /// True when the outgoing edge `(this -> next)` was created by a Voronoi bisector cut.
+    priv edge_cut: bool
 }
 
 priv struct ShellCellPoly {
@@ -230,13 +235,16 @@ priv fn ShellClipVert.bisector_dist(p: V3, si: V3, sj: V3) -> f64 {
 }
 
 @inline
-priv fn ShellClipVert.lerp(a: ShellClipVert, b: ShellClipVert, t: f32, edge_boundary: bool) -> ShellClipVert {
+priv fn ShellClipVert.lerp(
+    a: ShellClipVert, b: ShellClipVert, t: f32, edge_boundary: bool, edge_cut: bool,
+) -> ShellClipVert {
     ShellClipVert {
         pos: a.pos.add(b.pos.sub(a.pos).mul(t))
         norm: a.norm.add(b.norm.sub(a.norm).mul(t))
         uv: UV3D { u: a.uv.u + (b.uv.u - a.uv.u) * t, v: a.uv.v + (b.uv.v - a.uv.v) * t }
         mpos: a.mpos.add(b.mpos.sub(a.mpos).mul(t))
         edge_boundary
+        edge_cut
     }
 }
 
@@ -268,16 +276,16 @@ priv fn ShellClipVert.clip_halfspace(
         let in_b = db <= eps
         if in_a && in_b {
             let on_plane = da >= -eps && db >= -eps
-            out.push(ShellClipVert { edge_boundary: a.edge_boundary || on_plane, ..a })
+            out.push(ShellClipVert { edge_boundary: a.edge_boundary || on_plane, edge_cut: a.edge_cut || on_plane, ..a })
         } else if in_a && !in_b {
             out.push(a)
             let den = da - db
             let t = if std.f64.abs(den) > 1.0e-24 { std.num.clamp<f64>(da / den, 0.0, 1.0).to_f32() } else { 0.0 }
-            out.push(ShellClipVert.lerp(a, b, t, true))
+            out.push(ShellClipVert.lerp(a, b, t, true, true))
         } else if !in_a && in_b {
             let den = da - db
             let t = if std.f64.abs(den) > 1.0e-24 { std.num.clamp<f64>(da / den, 0.0, 1.0).to_f32() } else { 1.0 }
-            out.push(ShellClipVert.lerp(a, b, t, a.edge_boundary))
+            out.push(ShellClipVert.lerp(a, b, t, a.edge_boundary, a.edge_cut))
         }
     }
 }
@@ -334,6 +342,64 @@ priv fn ShellRimSpec.emit_edge(spec: ShellRimSpec, mut m: Mesh3D, a: ShellClipVe
     ShellRimSpec.push_quad(mut m, la, lb, ba, bb, a.uv, b.uv)
 }
 
+/// Subdivide Voronoi cut edges at a deterministically displaced midpoint in the
+/// polygon plane, clamped so the polygon remains strictly star-shaped around its
+/// centroid (guaranteeing outward CCW centroid-fan triangles and watertight rims).
+priv fn ShellCellPoly.jitter_cuts(
+    vs: [ShellClipVert], jitter: f32, seed: u64, quant: ShellQuantizer,
+) -> (Vec<ShellClipVert>, ShellClipVert, bool) {
+    let n = vs.len
+    let inv_n = 1.0 / n.to_f32()
+    let cp = v3(0.0, 0.0, 0.0)
+    let cn = v3(0.0, 0.0, 0.0)
+    let cu = 0.0f32; let cv = 0.0f32
+    for v in vs {
+        cp = cp.add(v.pos)
+        cn = cn.add(v.norm)
+        cu += v.uv.u; cv += v.uv.v
+    }
+    cp = cp.mul(inv_n)
+    let nsum = v3(0.0, 0.0, 0.0)
+    for k in 1..(n - 1) {
+        nsum = nsum.add(vs[k].pos.sub(vs[0].pos).cross(vs[k + 1].pos.sub(vs[0].pos)))
+    }
+    let pn = voronoi_safe_unit(nsum, voronoi_safe_unit(cn, v3(0.0, 1.0, 0.0)))
+    let center = ShellClipVert {
+        pos: cp, norm: voronoi_safe_unit(cn, pn),
+        uv: UV3D { u: cu * inv_n, v: cv * inv_n },
+        mpos: cp, edge_boundary: false, edge_cut: false,
+    }
+    let out = Vec.with_capacity<ShellClipVert>(n * 2)
+    let changed = false
+    for i in 0..n {
+        let a = vs[i]
+        let b = vs[(i + 1) % n]
+        out.push(a)
+        if !a.edge_cut { continue }
+        let edge = b.pos.sub(a.pos)
+        let elen = edge.length()
+        if !std.f32.is_finite(elen) || elen <= 1.0e-5 { continue }
+        let out_dir = voronoi_safe_unit(edge.cross(pn), v3(0.0, 0.0, 0.0))
+        if out_dir.length() < 0.5 { continue }
+        let mid = ShellClipVert.lerp(a, b, 0.5, true, true)
+        let in_dist = mid.pos.sub(cp).dot(out_dir)
+        if !(in_dist > 1.0e-5) { continue }
+        // Canonical undirected edge key & orientation so adjacent shards push the same way.
+        let ka = quant.key(a.pos)
+        let kb = quant.key(b.pos)
+        let (lo_k, hi_k, sign) = if ka <= kb { (ka, kb, 1.0f32) } else { (kb, ka, -1.0f32) }
+        let lane = std.rand.splitmix_word(lo_k, hi_k)
+        let raw = jitter * 0.16 * elen * voronoi_rand_signed(seed, lane) * sign
+        let lim = 0.35 * in_dist
+        let off = std.num.clamp<f32>(raw, -lim, lim)
+        if std.f32.abs(off) <= 1.0e-6 { continue }
+        let mp = mid.pos.add(out_dir.mul(off))
+        out.push(ShellClipVert { pos: mp, ..mid })
+        changed = true
+    }
+    (out, center, changed)
+}
+
 priv fn ShellShard.build(
     polys: [ShellCellPoly], cell_id: u32, options: VoronoiShellOptions,
     thickness: f32, bevel: f32, quant: ShellQuantizer,
@@ -364,33 +430,74 @@ priv fn ShellShard.build(
     let rough = if std.f32.is_finite(options.rim_roughness) {
         std.num.clamp<f32>(options.rim_roughness, 0.0, 1.0)
     } else { 0.0 }
+    let jitter = if std.f32.is_finite(options.edge_jitter) {
+        std.num.clamp<f32>(options.edge_jitter, 0.0, 1.0)
+    } else { 0.0 }
     let rim = ShellRimSpec { centroid, thickness, bevel, rough, seed: options.seed, quant }
     let out = Mesh3D {}
+    let emit_area = 0.0f64
     for poly in polys {
-        let vs = poly.verts.view_of()
-        let n = vs.len
-        if n < 3 { continue }
+        let raw_vs = poly.verts.view_of()
+        if raw_vs.len < 3 { continue }
+        if jitter > 0.0 {
+            let (jverts, pc, did_jit) = ShellCellPoly.jitter_cuts(raw_vs, jitter, options.seed, quant)
+            if did_jit {
+                let jv = jverts.view_of()
+                let m = jv.len
+                let f_base = out.positions.len()
+                for v in jv {
+                    let vn = voronoi_safe_unit(v.norm, avg_n)
+                    out.vertex(v.pos.sub(centroid), vn, v.uv.u, v.uv.v)
+                }
+                let fc = out.positions.len()
+                let pcn = voronoi_safe_unit(pc.norm, avg_n)
+                out.vertex(pc.pos.sub(centroid), pcn, pc.uv.u, pc.uv.v)
+                let b_base = out.positions.len()
+                for v in jv {
+                    let vn = voronoi_safe_unit(v.norm, avg_n)
+                    out.vertex(v.pos.sub(vn.mul(thickness)).sub(centroid), vn.mul(-1.0), v.uv.u, v.uv.v)
+                }
+                let bc = out.positions.len()
+                out.vertex(pc.pos.sub(pcn.mul(thickness)).sub(centroid), pcn.mul(-1.0), pc.uv.u, pc.uv.v)
+                for i in 0..m {
+                    let j = (i + 1) % m
+                    let cr = jv[i].pos.sub(pc.pos).cross(jv[j].pos.sub(pc.pos))
+                    let cl = cr.length()
+                    if cl > 1.0e-12 && cr.dot(pcn) > 0.0 {
+                        out.triangle(fc, f_base + i, f_base + j)
+                        out.triangle(bc, b_base + j, b_base + i)
+                        emit_area += 0.5 * cl.to_f64()
+                    }
+                    if jv[i].edge_boundary { rim.emit_edge(mut out, jv[i], jv[j]) }
+                }
+                continue
+            }
+        }
+        let n = raw_vs.len
         let f_base = out.positions.len()
-        for v in vs {
+        for v in raw_vs {
             let vn = voronoi_safe_unit(v.norm, avg_n)
             out.vertex(v.pos.sub(centroid), vn, v.uv.u, v.uv.v)
         }
         let b_base = out.positions.len()
-        for v in vs {
+        for v in raw_vs {
             let vn = voronoi_safe_unit(v.norm, avg_n)
             out.vertex(v.pos.sub(vn.mul(thickness)).sub(centroid), vn.mul(-1.0), v.uv.u, v.uv.v)
         }
         for k in 1..(n - 1) {
-            let p0 = vs[0].pos; let p1 = vs[k].pos; let p2 = vs[k + 1].pos
-            if p1.sub(p0).cross(p2.sub(p0)).length() <= 1.0e-12 { continue }
+            let p0 = raw_vs[0].pos; let p1 = raw_vs[k].pos; let p2 = raw_vs[k + 1].pos
+            let cl = p1.sub(p0).cross(p2.sub(p0)).length()
+            if cl <= 1.0e-12 { continue }
             out.triangle(f_base, f_base + k, f_base + k + 1)
             out.triangle(b_base, b_base + k + 1, b_base + k)
+            emit_area += 0.5 * cl.to_f64()
         }
         for i in 0..n {
-            let a = vs[i]
-            if a.edge_boundary { rim.emit_edge(mut out, a, vs[(i + 1) % n]) }
+            let a = raw_vs[i]
+            if a.edge_boundary { rim.emit_edge(mut out, a, raw_vs[(i + 1) % n]) }
         }
     }
+    if jitter > 0.0 && emit_area > 1.0e-11 { area = emit_area }
     if out.indices.is_empty() { return .None }
     let br = 0.0f32
     for p in out.positions.view_of() {
@@ -461,9 +568,9 @@ pub fn fracture_voronoi_shell(
         if !std.f32.is_finite(d_min) { continue }
         // Exact bound: any site owning a point in B(mc, r) lies within d_min + 2*r of mc.
         let cands = tree.within_radius(mc, d_min + 2.0 * r + pad)
-        let v0 = ShellClipVert { pos: p0, norm: n0, uv: uv0, mpos: m0, edge_boundary: tr.b0 }
-        let v1 = ShellClipVert { pos: p1, norm: n1, uv: uv1, mpos: m1, edge_boundary: tr.b1 }
-        let v2 = ShellClipVert { pos: p2, norm: n2, uv: uv2, mpos: m2, edge_boundary: tr.b2 }
+        let v0 = ShellClipVert { pos: p0, norm: n0, uv: uv0, mpos: m0, edge_boundary: tr.b0, edge_cut: false }
+        let v1 = ShellClipVert { pos: p1, norm: n1, uv: uv1, mpos: m1, edge_boundary: tr.b1, edge_cut: false }
+        let v2 = ShellClipVert { pos: p2, norm: n2, uv: uv2, mpos: m2, edge_boundary: tr.b2, edge_cut: false }
         if cands.len() == 1 {
             let (ci, _) = cands[0]
             buckets[ci.to_u64()].push(ShellCellPoly { verts: [v0, v1, v2] })

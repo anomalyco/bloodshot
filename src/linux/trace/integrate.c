@@ -174,8 +174,8 @@ static inline __attribute__((always_inline)) V path(
         ratio*=pt_coronal_T(m,r,h.t,hash32(n.seed+n.sample*53+key)+4);
       }
       V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
-      float ss=pt_lamp_specular_scale(m);
-      if (ss<1.f) flux*=rgb(1)+(ss-1.f)*last_gloss;
+      float ss=pt_lamp_specular_scale(m),ds=pt_lamp_diffuse_scale(m);
+      if (ss<1.f || ds<1.f) flux*=rgb(ds)+(ss-ds)*last_gloss;
       V emitted=weight*flux*ratio;
       if (!depth && m->finish.w==4 && g->id!=PaneImage) *meter+=dot(emitted,v3(.6f,.32f,.08f));
       sum+=emitted;
@@ -203,7 +203,10 @@ static inline __attribute__((always_inline)) V path(
       V em=s.emission;
       if (m->finish.w==-3) {
         if (pt_studio_backface(m,-r.d)) em=rgb(0);
-        else if (m->lamp.w<1.f) em*=rgb(1)+(m->lamp.w-1.f)*last_gloss;
+        else {
+          float ds=pt_lamp_diffuse_scale(m);
+          if (m->lamp.w<1.f || ds<1.f) em*=rgb(ds)+(m->lamp.w-ds)*last_gloss;
+        }
       }
       sum+=weight*em;
     }

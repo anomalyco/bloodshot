@@ -104,7 +104,7 @@ Response studio_light(World scene,TieTable order,device const Object *objects,
             Response f=evaluate(m,v,l);
             float balance=competes ? mis(pl,f.pdf) : 1.f;
             float3 scale=flux*tau*(balance/pl);
-            return Response{f.diffuse*scale,f.gloss*(scale*lamp_specular_scale(lamp)),pl};
+            return Response{f.diffuse*(scale*lamp_diffuse_scale(lamp)),f.gloss*(scale*lamp_specular_scale(lamp)),pl};
         }
         device const Object &o=objects[h.instance_id];
         // Studio lamps still illuminate through camera flags. If a flag

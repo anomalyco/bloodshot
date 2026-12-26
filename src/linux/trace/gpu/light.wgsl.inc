@@ -54,6 +54,9 @@ fn lampSpecScale(m:Object)->f32 {
     let k=m.finish.w;
     return select(1.,m.lamp.w,k==1. || k==2. || k==3. || k==7. || k==8. || k==-3.);
 }
+fn lampDiffScale(m:Object)->f32 {
+    return select(1.,0.,m.finish.w==-3. && m.cone.y>0.);
+}
 fn lampHiddenField(m:Object)->bool {
     let k=m.finish.w;
     return (k==5. && m.lamp.w==2.) || ((k==2. || k==7.) && m.lamp.w==0.);

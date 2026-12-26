@@ -90,7 +90,7 @@ priv fn flutes(mut g: bloodshot.Geometry3D) -> bloodshot.Swatch3D fails { bloods
 | `Color2D` AA vector draw ([tex2d_color](../../../src/shading/texture/tex2d_color.blood)) | `draw_line(a, b, width_px, color)` (rounded-cap SDF capsule), `draw_arc(ArcDrawOptions { center, radius_px, width_px, start_rad, end_rad, color })` (full ring by default `0..TAU`, or rounded-cap partial arc), `draw_disc(center, radius_px, color)` — bbox-clipped, linear straight-alpha `over`, `Point2` pixel coords |
 | Zero-PNG upload | `Field2D.upload_linear`/`upload_srgb`, `upload_rgba_masks`, `Color2D.upload_srgb`/`upload_linear`/`upload_normal16`/`upload_hdr16`/`upload_env_hdr` (plus [`to_rgbe_bytes`](../../../src/shading/texture/tex2d_color.blood)), `Slope2D.upload_slope16`/`upload_normal16` |
 
-Key signatures: `Field2D.zeros(w, h)` and `Field2D.fill(w, h, val)` (`u32` dims, `f32` value), `fbm_tile(w, h, freq, octaves, seed) -> Field2D` (all `u32`), `field.upload_linear(mut g)?` / `upload_srgb(mut g)?` (returns `Map3D`, `fails { Error }`), and `upload_rgba_masks(mut g, r, gr, b, a)?`.
+Key signatures: `Field2D.zeros(w, h)` and `Field2D.fill(w, h, val)` (`u32` dims, `f32` value), `fbm_tile(w, h, freq, octaves, seed) -> Field2D` (all `u32`), `field.upload_linear(mut g)?` / `upload_srgb(mut g)?` (returns `Map3D`, `fails { Error }`), and `upload_rgba_masks(mut g, r, gr, b, a)?`. For multi-core CPU baking inside `provide { std.tasks.PoolTasks }` (`needs { std.tasks.Tasks }`), use bit-identical row-chunked `fbm_tile_par(w, h, freq, octaves, seed)`, `Field2D.bake_par(w, h, kernel)`, and `Color2D.bake_par(w, h, kernel)` with `PixelKernel<T>` implemented on any `std.Shareable` struct.
 
 ## Make a field without an image file
 
