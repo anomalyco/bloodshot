@@ -1,0 +1,532 @@
+/// Tessendorf (2004) `iWave` interactive dispersive capillary-gravity ripples.
+///
+/// Precomputes a circularly-symmetric 2D convolution kernel `G(r)` from the
+/// exact Hankel/Bessel `J_0` integral of the capillary-gravity dispersion
+/// relation `omega^2(k) = (g * k + (sigma / rho) * k^3) * tanh(k * depth)`,
+/// producing true dispersive concentric ripples rather than a non-dispersive
+/// 5-point wave equation. Supports solid obstruction masks with zero-normal-flux
+/// (Neumann) reflection, ambient-wave coupling, point-drop and moving-wake
+/// impulses, absorbing sponge or periodic boundaries, and deterministic
+/// CFL-substepped integration in SI units.
+namespace bloodshot
+
+priv const RIPPLE_MAX_DIM: u32 = 1024u32
+priv const RIPPLE_MAX_RADIUS: u32 = 12u32
+priv const RIPPLE_KERNEL_SAMPLES: u64 = 512u64
+priv const RIPPLE_MAX_SUBSTEPS: u64 = 256u64
+
+/// Outer boundary policy for `RippleField`.
+@derive(Copy, Eq)
+pub enum RippleBoundary {
+    /// Clamped zero-flux border with a smooth quadratic absorbing sponge band.
+    Absorb
+    /// Toroidal wrap in both X and Z.
+    Periodic
+}
+
+/// SI-unit configuration for `RippleField.new` (48 bytes, `Copy`).
+@derive(Copy)
+pub struct RippleConfig {
+    pub width: u32 = 128u32
+    pub height: u32 = 128u32
+    pub dx_m: f32 = 0.02
+    pub depth_m: f32 = 1.0
+    pub gravity: f32 = 9.80665
+    pub surface_tension: f32 = 0.0728
+    pub density: f32 = 998.0
+    /// Exponential velocity damping `alpha` in `s^-1`.
+    pub damping: f32 = 0.35
+    /// Half-width `P` of the `(2P + 1) x (2P + 1)` convolution kernel (`2..=12`).
+    pub kernel_radius: u32 = 6u32
+    /// Gaussian wavenumber window `sigma_k` (default `0.5`, positive-definite at `P >= 4`).
+    pub kernel_sigma: f32 = 0.5
+    pub boundary: RippleBoundary = .Absorb
+    /// Width of the absorbing sponge border in cells (used in `.Absorb` mode).
+    pub sponge_cells: u32 = 8u32
+}
+
+/// Moving-body wake impulse for `RippleField.push_wake` (24 bytes, `Copy`).
+@derive(Copy)
+pub struct RippleWake {
+    pub x: f32
+    pub z: f32
+    pub vx: f32
+    pub vz: f32
+    pub radius: f32
+    pub strength: f32
+}
+
+/// Deterministic 2D dispersive ripple heightfield in SI metres.
+pub struct RippleField {
+    priv cfg: RippleConfig
+    priv kernel: Vec<f32>
+    priv kernel_side: u64
+    priv omega_max: f64
+    priv h: Vec<f32>
+    priv h_prev: Vec<f32>
+    priv h_next: Vec<f32>
+    priv obstruction: Vec<f32>
+    priv ambient: Vec<f32>
+    priv has_ambient: bool
+    priv sponge: Vec<f32>
+}
+
+/// Bessel function of the first kind `J_0(x)` (Abramowitz & Stegun / rational fit, `< 1e-8`).
+priv fn bessel_j0(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 8.0 {
+        let y = ax * ax
+        let num = 57568490574.0 + y * (-13362590354.0 + y * (651619640.7
+            + y * (-11214424.18 + y * (77392.33017 + y * (-184.9052456)))))
+        let den = 57568490411.0 + y * (1029532985.0 + y * (9494680.718
+            + y * (59272.64853 + y * (267.8532712 + y))))
+        num / den
+    } else {
+        let z = 8.0 / ax
+        let y = z * z
+        let xx = ax - 0.7853981633974483
+        let p = 1.0 + y * (-0.1098628627e-2 + y * (0.2734510407e-4
+            + y * (-0.2073370639e-5 + y * 0.2093887211e-6)))
+        let q = -0.1562499995e-1 + y * (0.1430488765e-3 + y * (-0.6911147651e-5
+            + y * (0.7621095161e-6 + y * (-0.934945152e-7))))
+        std.f64.sqrt(0.6366197723675814 / ax) * (std.f64.cos(xx) * p - z * std.f64.sin(xx) * q)
+    }
+}
+
+priv fn build_iwave_kernel(cfg: RippleConfig) -> (Vec<f32>, f64) {
+    let p = cfg.kernel_radius.to_u64()
+    let side = 2 * p + 1
+    let dx = cfg.dx_m.to_f64()
+    let g = cfg.gravity.to_f64()
+    let sor = cfg.surface_tension.to_f64() / cfg.density.to_f64()
+    let depth = cfg.depth_m.to_f64()
+    let sig = cfg.kernel_sigma.to_f64()
+    let q_max = std.f64.max(std.f64.PI, 4.5 / std.f64.sqrt(sig))
+    let dq = q_max / RIPPLE_KERNEL_SAMPLES.to_f64()
+
+    // Precompute radial integrand weights q * omega^2(q / dx) * exp(-sig * q^2) * dq / (2*pi).
+    let weights = Vec.with_capacity<f64>(RIPPLE_KERNEL_SAMPLES)
+    let qs = Vec.with_capacity<f64>(RIPPLE_KERNEL_SAMPLES)
+    let w2_max = 1.0e-6
+    for m in 0..RIPPLE_KERNEL_SAMPLES {
+        let q = (m.to_f64() + 0.5) * dq
+        let k = q / dx
+        let (w, _) = dispersion_and_deriv(k, g, sor, depth)
+        let w2_eff = w * w * std.f64.exp(-sig * q * q)
+        if w2_eff > w2_max { w2_max = w2_eff }
+        qs.push(q)
+        weights.push(q * w2_eff * dq / std.f64.TAU)
+    }
+
+    // Evaluate the full circularly-symmetric Hankel kernel including r = 0 (J_0(0) = 1).
+    let raw = Vec.filled<f64>(side * side, 0.0)
+    let p_f = p.to_f64()
+    for kz in 0..side {
+        let dz = kz.to_f64() - p_f
+        for kx in 0..side {
+            let dx_c = kx.to_f64() - p_f
+            let r = std.f64.sqrt(dx_c * dx_c + dz * dz)
+            let acc = 0.0
+            for m in 0..RIPPLE_KERNEL_SAMPLES {
+                acc += weights[m] * bessel_j0(qs[m] * r)
+            }
+            raw[kz * side + kx] = acc
+        }
+    }
+    // Guard against negative DTFT eigenvalues from finite-radius truncation ringing
+    // so every wavenumber stays strictly oscillatory (never exponentially growing).
+    let min_eig = 0.0
+    let max_eig = w2_max
+    let probes: u64 = 24
+    for iz in 0..=probes {
+        let qz = std.f64.PI * iz.to_f64() / probes.to_f64()
+        for ix in 0..=probes {
+            let qx = std.f64.PI * ix.to_f64() / probes.to_f64()
+            let s = 0.0
+            for kz in 0..side {
+                let dz = kz.to_f64() - p_f
+                for kx in 0..side {
+                    let dx_c = kx.to_f64() - p_f
+                    s += raw[kz * side + kx] * std.f64.cos(qx * dx_c + qz * dz)
+                }
+            }
+            if s < min_eig { min_eig = s }
+            if s > max_eig { max_eig = s }
+        }
+    }
+    if min_eig < 0.0 {
+        let shift = -min_eig * 1.05
+        raw[p * side + p] += shift
+        max_eig += shift
+    }
+    let kernel = Vec.with_capacity<f32>(side * side)
+    let l1 = 0.0
+    for i in 0..(side * side) {
+        l1 += std.f64.abs(raw[i])
+        kernel.push(raw[i].to_f32())
+    }
+    let bound = std.f64.max(max_eig, l1)
+    (kernel, std.f64.sqrt(bound))
+}
+
+priv fn build_sponge(cfg: RippleConfig) -> Vec<f32> {
+    let w = cfg.width.to_u64()
+    let h = cfg.height.to_u64()
+    let out = Vec.filled<f32>(w * h, 0.0)
+    if cfg.boundary == .Periodic || cfg.sponge_cells == 0u32 { return out }
+    let band = cfg.sponge_cells.to_f32()
+    for z in 0..h {
+        let dz = std.f32.min(z.to_f32(), (h - 1 - z).to_f32())
+        for x in 0..w {
+            let dx = std.f32.min(x.to_f32(), (w - 1 - x).to_f32())
+            let d = std.f32.min(dx, dz)
+            if d < band {
+                let t = (band - d) / band
+                out[z * w + x] = t * t
+            }
+        }
+    }
+    out
+}
+
+/// Create a flat `RippleField` with a precomputed dispersive `iWave` kernel.
+pub fn RippleField.new(config: RippleConfig) -> RippleField fails { Error } {
+    if config.width < 8u32 || config.height < 8u32
+        || config.width > RIPPLE_MAX_DIM || config.height > RIPPLE_MAX_DIM {
+        fail err(ErrorKind.Verify, "RippleField.new: width and height must be in 8..=1024")
+    }
+    if !std.f32.is_finite(config.dx_m) || config.dx_m <= 0.0
+        || !std.f32.is_finite(config.depth_m) || config.depth_m <= 0.0 {
+        fail err(ErrorKind.Verify, "RippleField.new: dx_m and depth_m must be finite and > 0")
+    }
+    if !std.f32.is_finite(config.gravity) || config.gravity <= 0.0
+        || !std.f32.is_finite(config.surface_tension) || config.surface_tension < 0.0
+        || !std.f32.is_finite(config.density) || config.density <= 0.0 {
+        fail err(ErrorKind.Verify, "RippleField.new: gravity/density must be > 0 and surface_tension >= 0")
+    }
+    if !std.f32.is_finite(config.damping) || config.damping < 0.0
+        || !std.f32.is_finite(config.kernel_sigma) || config.kernel_sigma <= 0.0 {
+        fail err(ErrorKind.Verify, "RippleField.new: damping must be >= 0 and kernel_sigma > 0")
+    }
+    if config.kernel_radius < 2u32 || config.kernel_radius > RIPPLE_MAX_RADIUS {
+        fail err(ErrorKind.Verify, "RippleField.new: kernel_radius must be in 2..=12")
+    }
+    let count = config.width.to_u64() * config.height.to_u64()
+    let (kernel, omega_max) = build_iwave_kernel(config)
+    let side = 2 * config.kernel_radius.to_u64() + 1
+    let sponge = build_sponge(config)
+    RippleField {
+        cfg: config,
+        kernel,
+        kernel_side: side,
+        omega_max,
+        h: Vec.filled<f32>(count, 0.0),
+        h_prev: Vec.filled<f32>(count, 0.0),
+        h_next: Vec.filled<f32>(count, 0.0),
+        obstruction: Vec.filled<f32>(count, 1.0),
+        ambient: Vec.filled<f32>(count, 0.0),
+        has_ambient: false,
+        sponge,
+    }
+}
+
+/// Set one cell's openness (`0.0` = solid obstacle, `1.0` = open water).
+pub fn RippleField.set_obstruction(mut f: RippleField, x: u32, z: u32, open: f32) {
+    if x >= f.cfg.width || z >= f.cfg.height || !std.f32.is_finite(open) { return }
+    let idx = z.to_u64() * f.cfg.width.to_u64() + x.to_u64()
+    let v = ui.clamp01(open)
+    f.obstruction[idx] = v
+    f.h[idx] *= v
+    f.h_prev[idx] *= v
+}
+
+/// Paint a circular obstruction (in SI metres) with openness `open` in `[0, 1]`.
+pub fn RippleField.set_obstruction_disc(mut f: RippleField, cx: f32, cz: f32, radius: f32, open: f32) {
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cz)
+        || !std.f32.is_finite(radius) || radius <= 0.0 || !std.f32.is_finite(open) { return }
+    let w = f.cfg.width.to_u64()
+    let h = f.cfg.height.to_u64()
+    let dx = f.cfg.dx_m
+    let r2 = radius * radius
+    let v = ui.clamp01(open)
+    for iz in 0..h {
+        let wz = (iz.to_f32() + 0.5) * dx - cz
+        for ix in 0..w {
+            let wx = (ix.to_f32() + 0.5) * dx - cx
+            if wx * wx + wz * wz <= r2 {
+                let idx = iz * w + ix
+                f.obstruction[idx] = v
+                f.h[idx] *= v
+                f.h_prev[idx] *= v
+            }
+        }
+    }
+}
+
+/// Supply an ambient wave heightfield (row-major `width * height`, metres) that
+/// couples against solid obstructions and sums into sampled/baked outputs.
+pub fn RippleField.set_ambient(mut f: RippleField, ambient: [f32]) fails { Error } {
+    if ambient.len() != f.h.len() {
+        fail err(ErrorKind.Verify, "RippleField.set_ambient: slice length must equal width * height")
+    }
+    for i in 0..ambient.len() {
+        let v = ambient[i]
+        f.ambient[i] = if std.f32.is_finite(v) { v } else { 0.0 }
+    }
+    f.has_ambient = true
+}
+
+/// Inject a symmetric Gaussian drop/raindrop displacement impulse (SI metres).
+pub fn RippleField.push_drop(mut f: RippleField, x: f32, z: f32, radius: f32, amplitude: f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z)
+        || !std.f32.is_finite(radius) || radius <= 0.0
+        || !std.f32.is_finite(amplitude) || amplitude == 0.0 { return }
+    let w = f.cfg.width.to_u64()
+    let h = f.cfg.height.to_u64()
+    let dx = f.cfg.dx_m
+    let sigma = std.f32.max(0.5 * radius, 0.5 * dx)
+    let inv_2s2 = 0.5 / (sigma * sigma)
+    let cutoff = 3.5 * sigma
+    let cut2 = cutoff * cutoff
+    for iz in 0..h {
+        let dz = (iz.to_f32() + 0.5) * dx - z
+        if std.f32.abs(dz) > cutoff { continue }
+        for ix in 0..w {
+            let dx_p = (ix.to_f32() + 0.5) * dx - x
+            let r2 = dx_p * dx_p + dz * dz
+            if r2 > cut2 { continue }
+            let idx = iz * w + ix
+            let obs = f.obstruction[idx]
+            if obs <= 0.0 { continue }
+            let dh = amplitude * std.f32.exp(-r2 * inv_2s2) * obs
+            f.h[idx] += dh
+            f.h_prev[idx] += dh
+        }
+    }
+}
+
+/// Inject a moving-body dipole wake impulse (bow crest ahead, trough behind).
+pub fn RippleField.push_wake(mut f: RippleField, wake: RippleWake) {
+    if !std.f32.is_finite(wake.vx) || !std.f32.is_finite(wake.vz)
+        || !std.f32.is_finite(wake.radius) || wake.radius <= 0.0
+        || !std.f32.is_finite(wake.strength) { return }
+    let speed = std.f32.sqrt(wake.vx * wake.vx + wake.vz * wake.vz)
+    if speed <= 1.0e-6 {
+        f.push_drop(wake.x, wake.z, wake.radius, -wake.strength)
+        return
+    }
+    let ux = wake.vx / speed
+    let uz = wake.vz / speed
+    let off = 0.5 * wake.radius
+    let amp = wake.strength * std.f32.min(speed, 20.0)
+    f.push_drop(wake.x + ux * off, wake.z + uz * off, wake.radius, amp)
+    f.push_drop(wake.x - ux * off, wake.z - uz * off, wake.radius, -0.75 * amp)
+}
+
+@inline
+priv fn wrap_or_clamp(coord: i64, limit: i64, periodic: bool) -> u64 {
+    if periodic {
+        let m = coord % limit
+        (if m < 0 { m + limit } else { m }).to_u64()
+    } else if coord < 0 {
+        0u64
+    } else if coord >= limit {
+        (limit - 1).to_u64()
+    } else {
+        coord.to_u64()
+    }
+}
+
+priv fn step_once(mut f: RippleField, dt: f32) {
+    let w = f.cfg.width.to_u64()
+    let h = f.cfg.height.to_u64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let p = f.cfg.kernel_radius.to_i64()
+    let side = f.kernel_side
+    let periodic = f.cfg.boundary == .Periodic
+    let dt2 = dt * dt
+    let base_alpha = f.cfg.damping
+    let sponge_alpha = 18.0f32
+
+    // Couple ambient waves at obstructions by mirroring total height against solids.
+    for iz in 0..h {
+        let izi = iz.to_i64()
+        for ix in 0..w {
+            let idx = iz * w + ix
+            let obs = f.obstruction[idx]
+            if obs <= 0.0 {
+                f.h_next[idx] = 0.0
+                continue
+            }
+            let hc = f.h[idx]
+            let ac = if f.has_ambient { f.ambient[idx] } else { 0.0 }
+            let ixi = ix.to_i64()
+            let conv = 0.0f32
+            for kz in 0..side {
+                let nz = wrap_or_clamp(izi + kz.to_i64() - p, hi, periodic)
+                let krow = kz * side
+                let nrow = nz * w
+                for kx in 0..side {
+                    let nx = wrap_or_clamp(ixi + kx.to_i64() - p, wi, periodic)
+                    let nidx = nrow + nx
+                    let nobs = f.obstruction[nidx]
+                    // Zero-normal-flux (Neumann) reflection off solid cells;
+                    // ambient waves scatter off obstructed neighbors.
+                    let h_nb = if nobs >= 1.0 {
+                        f.h[nidx]
+                    } else {
+                        let amb_reflect = if f.has_ambient { ac - f.ambient[nidx] } else { 0.0 }
+                        nobs * f.h[nidx] + (1.0 - nobs) * (hc + amb_reflect)
+                    }
+                    conv += f.kernel[krow + kx] * h_nb
+                }
+            }
+            let adt = (base_alpha + sponge_alpha * f.sponge[idx]) * dt
+            let next = ((2.0 + adt) * hc - f.h_prev[idx] - dt2 * conv) / (1.0 + adt)
+            let sp_decay = if f.sponge[idx] > 0.0 {
+                1.0 / (1.0 + 4.0 * f.sponge[idx] * dt)
+            } else {
+                1.0
+            }
+            f.h_next[idx] = next * sp_decay * obs
+        }
+    }
+    for i in 0..(w * h) {
+        f.h_prev[i] = f.h[i] * f.obstruction[i]
+        f.h[i] = f.h_next[i]
+    }
+}
+
+/// Advance the ripple field by `dt` seconds using deterministic CFL substeps.
+pub fn RippleField.step(mut f: RippleField, dt: f32) fails { Error } {
+    if !std.f32.is_finite(dt) || dt < 0.0 {
+        fail err(ErrorKind.Verify, "RippleField.step: dt must be finite and >= 0")
+    }
+    if dt == 0.0 { return }
+    let dt_max = 1.2 / f.omega_max
+    let needed = std.f64.ceil(dt.to_f64() / dt_max)
+    let substeps = if needed < 1.0 {
+        1u64
+    } else if needed > RIPPLE_MAX_SUBSTEPS.to_f64() {
+        fail err(ErrorKind.Verify, "RippleField.step: dt exceeds 256 CFL substeps; use a smaller dt")
+    } else {
+        needed.to_u64()
+    }
+    let sub_dt = (dt.to_f64() / substeps.to_f64()).to_f32()
+    for _ in 0..substeps {
+        step_once(mut f, sub_dt)
+    }
+}
+
+@inline
+priv fn total_cell_height(f: RippleField, idx: u64) -> f32 {
+    let obs = f.obstruction[idx]
+    if obs <= 0.0 { return 0.0 }
+    if f.has_ambient { f.h[idx] + obs * f.ambient[idx] } else { f.h[idx] }
+}
+
+/// Bilinearly sample total surface height (metres) at world `(x, z)` in `[0, W*dx] x [0, H*dx]`.
+pub fn RippleField.sample_height(f: RippleField, x: f32, z: f32) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return 0.0 }
+    let w = f.cfg.width.to_u64()
+    let h = f.cfg.height.to_u64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let periodic = f.cfg.boundary == .Periodic
+    let gx = x / f.cfg.dx_m - 0.5
+    let gz = z / f.cfg.dx_m - 0.5
+    let fx0 = std.f32.floor(gx)
+    let fz0 = std.f32.floor(gz)
+    let tx = gx - fx0
+    let tz = gz - fz0
+    let ix0 = wrap_or_clamp(fx0.to_i64(), wi, periodic)
+    let ix1 = wrap_or_clamp(fx0.to_i64() + 1, wi, periodic)
+    let iz0 = wrap_or_clamp(fz0.to_i64(), hi, periodic)
+    let iz1 = wrap_or_clamp(fz0.to_i64() + 1, hi, periodic)
+    let a = total_cell_height(f, iz0 * w + ix0)
+    let b = total_cell_height(f, iz0 * w + ix1)
+    let c = total_cell_height(f, iz1 * w + ix0)
+    let d = total_cell_height(f, iz1 * w + ix1)
+    let top = a + (b - a) * tx
+    let bot = c + (d - c) * tx
+    top + (bot - top) * tz
+}
+
+/// Return a `Field2D` snapshot of the current total surface height in metres.
+pub fn RippleField.to_height_field(f: RippleField) -> Field2D {
+    let out = Field2D.zeros(f.cfg.width, f.cfg.height)
+    for i in 0..f.h.len() {
+        out.data[i] = total_cell_height(f, i)
+    }
+    out
+}
+
+/// Bake a signed tangent-space unit normal map in `[-1, 1]` (`A = 1.0`,
+/// flat = `(0, 0, 1, 1)`, ready for `Color2D.upload_normal16`).
+pub fn RippleField.to_normal_map(f: RippleField) -> Color2D {
+    let w = f.cfg.width.to_u64()
+    let h = f.cfg.height.to_u64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let periodic = f.cfg.boundary == .Periodic
+    let inv_2dx = 0.5 / f.cfg.dx_m
+    let out = Color2D.zeros(f.cfg.width, f.cfg.height)
+    for iz in 0..h {
+        let izi = iz.to_i64()
+        let zu = wrap_or_clamp(izi - 1, hi, periodic)
+        let zd = wrap_or_clamp(izi + 1, hi, periodic)
+        for ix in 0..w {
+            let ixi = ix.to_i64()
+            let xl = wrap_or_clamp(ixi - 1, wi, periodic)
+            let xr = wrap_or_clamp(ixi + 1, wi, periodic)
+            let dhdx = (total_cell_height(f, iz * w + xr) - total_cell_height(f, iz * w + xl)) * inv_2dx
+            let dhdz = (total_cell_height(f, zd * w + ix) - total_cell_height(f, zu * w + ix)) * inv_2dx
+            let n = v3(-dhdx, dhdz, 1.0).unit()
+            out.set(ix.to_u32(), iz.to_u32(), Rgba2D { r: n.x, g: n.y, b: n.z, a: 1.0 })
+        }
+    }
+    out
+}
+
+/// Bake a Y-up XZ heightfield `Mesh3D` covering `[0, (W-1)*dx] x [0, (H-1)*dx]`.
+pub fn RippleField.to_mesh(f: RippleField) -> Mesh3D {
+    let w = f.cfg.width.to_u64()
+    let h = f.cfg.height.to_u64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let periodic = f.cfg.boundary == .Periodic
+    let dx = f.cfg.dx_m
+    let inv_2dx = 0.5 / dx
+    let inv_u = 1.0 / (w - 1).to_f32()
+    let inv_v = 1.0 / (h - 1).to_f32()
+    let mesh = Mesh3D {}
+    for iz in 0..h {
+        let izi = iz.to_i64()
+        let zu = wrap_or_clamp(izi - 1, hi, periodic)
+        let zd = wrap_or_clamp(izi + 1, hi, periodic)
+        let wz = iz.to_f32() * dx
+        let v = iz.to_f32() * inv_v
+        for ix in 0..w {
+            let ixi = ix.to_i64()
+            let xl = wrap_or_clamp(ixi - 1, wi, periodic)
+            let xr = wrap_or_clamp(ixi + 1, wi, periodic)
+            let y = total_cell_height(f, iz * w + ix)
+            let dhdx = (total_cell_height(f, iz * w + xr) - total_cell_height(f, iz * w + xl)) * inv_2dx
+            let dhdz = (total_cell_height(f, zd * w + ix) - total_cell_height(f, zu * w + ix)) * inv_2dx
+            let n = v3(-dhdx, 1.0, -dhdz).unit()
+            mesh.vertex(v3(ix.to_f32() * dx, y, wz), n, ix.to_f32() * inv_u, v)
+        }
+    }
+    for iz in 0..(h - 1) {
+        for ix in 0..(w - 1) {
+            let a = iz * w + ix
+            let b = a + 1
+            let c = a + w
+            let d = c + 1
+            mesh.triangle(a, c, b)
+            mesh.triangle(b, c, d)
+        }
+    }
+    mesh
+}

@@ -1,0 +1,721 @@
+/// Physically-based condensation droplets and running rivulets on a 2D pane.
+///
+/// Pure-Blood, deterministic, SI-unit (`m`, `s`, `kg`, `N/m`, `Pa*s`, `rad`)
+/// simulator for window glass, terrariums, and cold bottles. Coordinates run
+/// `[0, width_m] x [0, height_m]` with `+x` right and `+y` down-slope (matching
+/// `Field2D` top-left row-major order). Features:
+/// - Seeded condensation nucleation and film-thickness-rate growth, plus `push_drop`.
+/// - Furmidge (1962) contact-angle hysteresis: droplets remain strictly pinned
+///   until `m * g * sin(tilt) > gamma * w * (cos(theta_r) - cos(theta_a))`.
+/// - Gravity-driven sliding with viscous lubrication drag, deterministic
+///   micro-roughness meandering, and wet-trail attraction.
+/// - Persistent `Field2D` wetness streaks with exponential evaporation and
+///   optional volume-conserving micro-satellite bead shedding.
+/// - Exact `f64` volume- and momentum-conserving coalescence.
+/// - `bake_maps` (`wetness`, spherical-cap `height`, tangent-space `normal`) and
+///   `to_mesh` (3D spherical-cap droplets on `z = 0` facing `+Z`, `+Y` up).
+namespace bloodshot
+
+priv const RIVULET_MAX_MAP: u32 = 2048u32
+priv const RIVULET_MIN_ANGLE: f32 = 0.05
+priv const RIVULET_MAX_ANGLE: f32 = 2.95
+
+/// SI-unit configuration for `RivuletSim.new`.
+pub struct RivuletConfig {
+    pub width_m: f32 = 0.30
+    pub height_m: f32 = 0.40
+    pub map_width: u32 = 128u32
+    pub map_height: u32 = 160u32
+    /// Pane tilt from horizontal in radians (`pi / 2` = vertical glass).
+    pub tilt_rad: f32 = 1.5707963
+    /// Advancing contact angle `theta_a` in radians (`theta_a >= theta_r`).
+    pub advancing_angle_rad: f32 = 1.05
+    /// Receding contact angle `theta_r` in radians.
+    pub receding_angle_rad: f32 = 0.52
+    pub density: f32 = 998.0
+    pub viscosity: f32 = 0.001
+    pub surface_tension: f32 = 0.0728
+    pub gravity: f32 = 9.80665
+    /// Dimensionless lubrication-drag multiplier on `viscosity * radius * speed`.
+    pub drag_coeff: f32 = 25.0
+    /// Fractional reduction of Furmidge pinning on a fully wet (`1.0`) trail.
+    pub wet_pin_reduction: f32 = 0.35
+    /// Equivalent condensation film growth rate in `m/s` (`dV = rate * pi * r^2 * dt`).
+    pub condensation_rate: f32 = 0.0
+    /// Stochastic nucleation rate in `drops / (m^2 * s)`.
+    pub nucleation_rate: f32 = 0.0
+    /// Initial base radius of newly nucleated micro-droplets in metres.
+    pub nucleation_radius_m: f32 = 0.00025
+    /// Lateral micro-roughness meandering strength (fraction of gravity force).
+    pub meander_strength: f32 = 0.08
+    /// Spatial wavelength of surface micro-roughness in metres.
+    pub meander_scale_m: f32 = 0.015
+    /// Lateral attraction toward existing wet trails (fraction of gravity force).
+    pub trail_attraction: f32 = 0.25
+    /// Wet-streak half-width relative to droplet base radius.
+    pub trail_width_scale: f32 = 0.75
+    /// Peak wetness deposited along a sliding droplet's track (`[0, 1]`).
+    pub trail_wetness: f32 = 0.9
+    /// Physical film thickness (metres) of a `wetness = 1.0` streak in `bake_maps`.
+    pub streak_thickness_m: f32 = 0.00008
+    /// Exponential drying rate in `s^-1` (`wetness *= exp(-rate * dt)`).
+    pub evaporation_rate: f32 = 0.02
+    /// Travel distance (metres) between shed micro-satellite beads (`0` disables).
+    pub shed_interval_m: f32 = 0.012
+    /// Fraction of droplet volume shed per satellite bead (`0` disables).
+    pub shed_fraction: f32 = 0.015
+    /// Minimum base radius (metres) required to shed satellite beads.
+    pub min_shed_radius_m: f32 = 0.0025
+    /// Elongation gain per `m/s` of sliding speed.
+    pub stretch_gain: f32 = 3.0
+    /// Hard cap on simultaneously active droplets.
+    pub max_drops: u32 = 1024u32
+    /// Deterministic RNG seed for nucleation and surface roughness.
+    pub seed: u64 = 1
+}
+
+/// One active condensation or rain droplet on the pane (48 bytes, `Copy`).
+@derive(Copy)
+pub struct RivuletDrop {
+    /// Pane-space center `(x, y)` in metres (`+y` down-slope).
+    pub pos: Point2
+    /// Pane-space velocity `(vx, vy)` in `m/s`.
+    pub vel: Point2
+    /// Spherical-cap contact (base) radius in metres.
+    pub radius: f32
+    /// Equilibrium contact angle in radians.
+    pub contact_angle_rad: f32
+    /// Aspect elongation (`>= 1.0`) along the travel direction.
+    pub stretch: f32
+    /// `true` while held stationary by Furmidge contact-angle hysteresis.
+    pub pinned: bool
+    /// Exact droplet volume in `m^3` (canonical for coalescence conservation).
+    pub volume_m3: f64
+    priv shed_accum_m: f32 = 0.0
+}
+
+/// Baked 2D pane maps from `RivuletSim.bake_maps`.
+///
+/// `wetness` is in `[0, 1]` (ready for `Material3D.wetness_map` with
+/// `wetness_mesh_uv: true`); `height` is in metres; `normal` stores signed
+/// tangent-space unit normals in `[-1, 1]` (`A = 1`, flat = `(0, 0, 1, 1)`).
+pub struct RivuletMaps {
+    pub wetness: Field2D
+    pub height: Field2D
+    pub normal: Color2D
+}
+
+/// Deterministic 2D condensation droplet and running rivulet simulator.
+pub struct RivuletSim {
+    priv cfg: RivuletConfig
+    priv theta_eq: f64
+    priv rng_state: u64
+    priv nucleation_accum: f64
+    /// Active droplets in deterministic index order.
+    pub drops: Vec<RivuletDrop>
+    /// Persistent trailing wetness map in `[0, 1]`.
+    pub wetness: Field2D
+}
+
+// ── Spherical-cap geometry (singularity-free via t = tan(theta / 2)) ─────────
+
+@inline
+priv fn cap_volume_from_radius(radius: f64, theta: f64) -> f64 {
+    let t = std.f64.tan(0.5 * theta)
+    (std.f64.PI / 6.0) * radius * radius * radius * t * (3.0 + t * t)
+}
+
+@inline
+priv fn cap_radius_from_volume(volume: f64, theta: f64) -> f64 {
+    if volume <= 0.0 { return 0.0 }
+    let t = std.f64.tan(0.5 * theta)
+    let denom = std.f64.PI * t * (3.0 + t * t)
+    std.f64.cbrt(6.0 * volume / denom)
+}
+
+/// Exact Furmidge critical base radius (metres) on dry glass for `c`.
+/// Returns `.None` when the pane is flat (`sin(tilt_rad) <= 0`) or inputs are invalid.
+pub fn RivuletConfig.critical_radius(c: RivuletConfig) -> Option<f32> {
+    let sin_t = std.f64.sin(c.tilt_rad.to_f64())
+    if !std.f64.is_finite(sin_t) || sin_t <= 1.0e-9 { return .None }
+    let dcos = std.f64.cos(c.receding_angle_rad.to_f64()) - std.f64.cos(c.advancing_angle_rad.to_f64())
+    if dcos <= 0.0 { return .Some(0.0) }
+    let theta_eq = 0.5 * (c.advancing_angle_rad.to_f64() + c.receding_angle_rad.to_f64())
+    let t = std.f64.tan(0.5 * theta_eq)
+    let shape = (std.f64.PI / 6.0) * t * (3.0 + t * t)
+    let denom = c.density.to_f64() * c.gravity.to_f64() * sin_t * shape
+    if denom <= 0.0 { return .None }
+    let r2 = (2.0 * c.surface_tension.to_f64() * dcos) / denom
+    .Some(std.f64.sqrt(r2).to_f32())
+}
+
+// ── Deterministic RNG & surface micro-roughness ─────────────────────────────
+
+@overflow(wrap)
+priv fn next_unit_f64(mut state: u64) -> f64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let h = splitmix64(state)
+    ((h >> 11).to_f64() + 0.5) / 9007199254740992.0
+}
+
+@overflow(wrap)
+priv fn lattice_hash(seed: u64, ix: i64, iy: i64) -> f64 {
+    let ux = ix.to_u64() * 0x9e3779b97f4a7c15u64
+    let uy = iy.to_u64() * 0xbf58476d1ce4e5b9u64
+    let h = splitmix64(seed ^ ux ^ uy)
+    ((h >> 11).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+}
+
+priv fn roughness_noise(seed: u64, x: f64, y: f64, scale: f64) -> f64 {
+    let gx = x / scale
+    let gy = y / scale
+    let fx0 = std.f64.floor(gx)
+    let fy0 = std.f64.floor(gy)
+    let ix = fx0.to_i64()
+    let iy = fy0.to_i64()
+    let tx = gx - fx0
+    let ty = gy - fy0
+    let sx = tx * tx * (3.0 - 2.0 * tx)
+    let sy = ty * ty * (3.0 - 2.0 * ty)
+    let a = lattice_hash(seed, ix, iy)
+    let b = lattice_hash(seed, ix + 1, iy)
+    let c = lattice_hash(seed, ix, iy + 1)
+    let d = lattice_hash(seed, ix + 1, iy + 1)
+    let top = a + (b - a) * sx
+    let bot = c + (d - c) * sx
+    top + (bot - top) * sy
+}
+
+// ── Validation & construction ───────────────────────────────────────────────
+
+priv fn validate_rivulet_config(c: RivuletConfig) fails { Error } {
+    if !std.f32.is_finite(c.width_m) || c.width_m <= 0.0
+        || !std.f32.is_finite(c.height_m) || c.height_m <= 0.0 {
+        fail err(ErrorKind.Verify, "RivuletSim.new: width_m and height_m must be finite and > 0")
+    }
+    if c.map_width < 2u32 || c.map_height < 2u32
+        || c.map_width > RIVULET_MAX_MAP || c.map_height > RIVULET_MAX_MAP {
+        fail err(ErrorKind.Verify, "RivuletSim.new: map dimensions must be in 2..=2048")
+    }
+    if !std.f32.is_finite(c.tilt_rad) || c.tilt_rad < 0.0 || c.tilt_rad > std.f32.PI {
+        fail err(ErrorKind.Verify, "RivuletSim.new: tilt_rad must be in [0, pi]")
+    }
+    if !std.f32.is_finite(c.advancing_angle_rad) || !std.f32.is_finite(c.receding_angle_rad)
+        || c.receding_angle_rad < RIVULET_MIN_ANGLE
+        || c.advancing_angle_rad > RIVULET_MAX_ANGLE
+        || c.advancing_angle_rad < c.receding_angle_rad {
+        fail err(ErrorKind.Verify, "RivuletSim.new: contact angles must satisfy 0.05 <= theta_r <= theta_a <= 2.95")
+    }
+    if !std.f32.is_finite(c.density) || c.density <= 0.0
+        || !std.f32.is_finite(c.viscosity) || c.viscosity < 0.0
+        || !std.f32.is_finite(c.surface_tension) || c.surface_tension < 0.0
+        || !std.f32.is_finite(c.gravity) || c.gravity < 0.0
+        || !std.f32.is_finite(c.drag_coeff) || c.drag_coeff < 0.0 {
+        fail err(ErrorKind.Verify, "RivuletSim.new: invalid fluid/gravity constants")
+    }
+    if !std.f32.is_finite(c.wet_pin_reduction) || c.wet_pin_reduction < 0.0 || c.wet_pin_reduction > 1.0
+        || !std.f32.is_finite(c.trail_wetness) || c.trail_wetness < 0.0 || c.trail_wetness > 1.0
+        || !std.f32.is_finite(c.shed_fraction) || c.shed_fraction < 0.0 || c.shed_fraction >= 0.5 {
+        fail err(ErrorKind.Verify, "RivuletSim.new: wet_pin_reduction/trail_wetness/shed_fraction out of range")
+    }
+    if !std.f32.is_finite(c.condensation_rate) || c.condensation_rate < 0.0
+        || !std.f32.is_finite(c.nucleation_rate) || c.nucleation_rate < 0.0
+        || !std.f32.is_finite(c.nucleation_radius_m) || c.nucleation_radius_m <= 0.0
+        || !std.f32.is_finite(c.evaporation_rate) || c.evaporation_rate < 0.0
+        || !std.f32.is_finite(c.meander_scale_m) || c.meander_scale_m <= 0.0
+        || !std.f32.is_finite(c.meander_strength) || c.meander_strength < 0.0
+        || !std.f32.is_finite(c.trail_attraction) || c.trail_attraction < 0.0
+        || !std.f32.is_finite(c.trail_width_scale) || c.trail_width_scale < 0.0
+        || !std.f32.is_finite(c.streak_thickness_m) || c.streak_thickness_m < 0.0
+        || !std.f32.is_finite(c.shed_interval_m) || c.shed_interval_m < 0.0
+        || !std.f32.is_finite(c.min_shed_radius_m) || c.min_shed_radius_m <= 0.0
+        || !std.f32.is_finite(c.stretch_gain) || c.stretch_gain < 0.0 {
+        fail err(ErrorKind.Verify, "RivuletSim.new: rates, scales, and thicknesses must be finite and non-negative")
+    }
+}
+
+/// Create an empty, dry `RivuletSim` from `config`.
+pub fn RivuletSim.new(move config: RivuletConfig) -> RivuletSim fails { Error } {
+    validate_rivulet_config(config)?
+    let theta_eq = 0.5 * (config.advancing_angle_rad.to_f64() + config.receding_angle_rad.to_f64())
+    let wetness = Field2D.zeros(config.map_width, config.map_height)
+    let seed = splitmix64(config.seed ^ 0x243f6a8885a308d3u64)
+    RivuletSim {
+        cfg: move config,
+        theta_eq,
+        rng_state: seed,
+        nucleation_accum: 0.0,
+        drops: [],
+        wetness,
+    }
+}
+
+/// Insert a stationary droplet at pane position `(x, y)` with base `radius` (metres).
+/// Ignores non-finite values, `radius <= 0`, or inserts beyond `max_drops`.
+pub fn RivuletSim.push_drop(mut s: RivuletSim, x: f32, y: f32, radius: f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y)
+        || !std.f32.is_finite(radius) || radius <= 0.0 { return }
+    if s.drops.len() >= s.cfg.max_drops.to_u64() { return }
+    let vol = cap_volume_from_radius(radius.to_f64(), s.theta_eq)
+    s.drops.push(RivuletDrop {
+        pos: Point2 { x, y },
+        vel: Point2 { x: 0.0, y: 0.0 },
+        radius,
+        contact_angle_rad: s.theta_eq.to_f32(),
+        stretch: 1.0,
+        pinned: true,
+        volume_m3: vol,
+        shed_accum_m: 0.0,
+    })
+}
+
+/// Sum of exact `volume_m3` across all currently active droplets.
+pub fn RivuletSim.total_volume(s: RivuletSim) -> f64 {
+    let sum = 0.0
+    for i in 0..s.drops.len() {
+        sum += s.drops[i].volume_m3
+    }
+    sum
+}
+
+// ── Wetness sampling, stamping & coalescence ────────────────────────────────
+
+priv fn sample_wetness_at(s: RivuletSim, x: f32, y: f32) -> f64 {
+    let u = std.f32.clamp(x / s.cfg.width_m, 0.0, 1.0)
+    let v = std.f32.clamp(y / s.cfg.height_m, 0.0, 1.0)
+    s.wetness.sample(u, v, .Clamp, .Bilinear).to_f64()
+}
+
+priv fn stamp_wet_segment(
+    mut wetness: Field2D, width_m: f32, height_m: f32,
+    x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32, peak: f32,
+) {
+    if half_w <= 0.0 || peak <= 0.0 { return }
+    let mw = wetness.w.to_u64()
+    let mh = wetness.h.to_u64()
+    let dx = width_m / mw.to_f32()
+    let dy = height_m / mh.to_f32()
+    let min_x = std.f32.min(x0, x1) - half_w
+    let max_x = std.f32.max(x0, x1) + half_w
+    let min_y = std.f32.min(y0, y1) - half_w
+    let max_y = std.f32.max(y0, y1) + half_w
+    let ix0 = std.f32.clamp(std.f32.floor(min_x / dx), 0.0, (mw - 1).to_f32()).to_u64()
+    let ix1 = std.f32.clamp(std.f32.ceil(max_x / dx), 0.0, (mw - 1).to_f32()).to_u64()
+    let iy0 = std.f32.clamp(std.f32.floor(min_y / dy), 0.0, (mh - 1).to_f32()).to_u64()
+    let iy1 = std.f32.clamp(std.f32.ceil(max_y / dy), 0.0, (mh - 1).to_f32()).to_u64()
+    let sx = x1 - x0
+    let sy = y1 - y0
+    let slen2 = sx * sx + sy * sy
+    let hw2 = half_w * half_w
+    for iy in iy0..=iy1 {
+        let py = (iy.to_f32() + 0.5) * dy
+        let row = iy * mw
+        for ix in ix0..=ix1 {
+            let px = (ix.to_f32() + 0.5) * dx
+            let t = if slen2 > 1.0e-18 {
+                ui.clamp01(((px - x0) * sx + (py - y0) * sy) / slen2)
+            } else {
+                0.0
+            }
+            let cx = x0 + sx * t
+            let cy = y0 + sy * t
+            let ex = px - cx
+            let ey = py - cy
+            let d2 = ex * ex + ey * ey
+            if d2 >= hw2 { continue }
+            let q = 1.0 - std.f32.sqrt(d2) / half_w
+            let val = peak * (q * q * (3.0 - 2.0 * q))
+            let idx = row + ix
+            if val > wetness.data[idx] { wetness.data[idx] = val }
+        }
+    }
+}
+
+priv fn coalesce_drops(mut drops: Vec<RivuletDrop>, theta_eq: f64) {
+    let n = drops.len()
+    if n < 2 { return }
+    let alive = Vec.filled<bool>(n, true)
+    let any_merged = false
+    loop (pass: u64 = 0) {
+        if pass >= n { break }
+        let merged_this_pass = false
+        for i in 0..n {
+            if !alive[i] { continue }
+            for j in (i + 1)..n {
+                if !alive[j] { continue }
+                let a = drops[i]
+                let b = drops[j]
+                let dx = b.pos.x.to_f64() - a.pos.x.to_f64()
+                let dy = b.pos.y.to_f64() - a.pos.y.to_f64()
+                let rsum = a.radius.to_f64() + b.radius.to_f64()
+                if dx * dx + dy * dy <= rsum * rsum {
+                    let va = a.volume_m3
+                    let vb = b.volume_m3
+                    let vnew = va + vb
+                    let inv = 1.0 / vnew
+                    let px = (a.pos.x.to_f64() * va + b.pos.x.to_f64() * vb) * inv
+                    let py = (a.pos.y.to_f64() * va + b.pos.y.to_f64() * vb) * inv
+                    let vx = (a.vel.x.to_f64() * va + b.vel.x.to_f64() * vb) * inv
+                    let vy = (a.vel.y.to_f64() * va + b.vel.y.to_f64() * vb) * inv
+                    let rnew = cap_radius_from_volume(vnew, theta_eq).to_f32()
+                    drops[i] = RivuletDrop {
+                        pos: Point2 { x: px.to_f32(), y: py.to_f32() },
+                        vel: Point2 { x: vx.to_f32(), y: vy.to_f32() },
+                        radius: rnew,
+                        contact_angle_rad: theta_eq.to_f32(),
+                        stretch: std.f32.max(a.stretch, b.stretch),
+                        pinned: false,
+                        volume_m3: vnew,
+                        shed_accum_m: std.f32.max(a.shed_accum_m, b.shed_accum_m),
+                    }
+                    alive[j] = false
+                    merged_this_pass = true
+                    any_merged = true
+                }
+            }
+        }
+        if !merged_this_pass { break }
+        continue(pass + 1)
+    }
+    if !any_merged { return }
+    let kept = Vec.with_capacity<RivuletDrop>(n)
+    for i in 0..n {
+        if alive[i] { kept.push(drops[i]) }
+    }
+    drops = move kept
+}
+
+/// Advance condensation, hysteresis, sliding, streaks, shedding, coalescence,
+/// and evaporation by `dt` seconds.
+pub fn RivuletSim.step(mut s: RivuletSim, dt: f32) fails { Error } {
+    if !std.f32.is_finite(dt) || dt < 0.0 {
+        fail err(ErrorKind.Verify, "RivuletSim.step: dt must be finite and >= 0")
+    }
+    if dt == 0.0 { return }
+    let dtd = dt.to_f64()
+
+    // 1. Exponential evaporation of the persistent wetness trail.
+    if s.cfg.evaporation_rate > 0.0 {
+        let decay = std.f32.exp(-s.cfg.evaporation_rate * dt)
+        for w in mut s.wetness.data {
+            w *= decay
+        }
+    }
+
+    // 2. Condensation growth on existing droplets.
+    if s.cfg.condensation_rate > 0.0 {
+        let rate = s.cfg.condensation_rate.to_f64()
+        let theta_eq = s.theta_eq
+        for d in mut s.drops {
+            let r = d.radius.to_f64()
+            let vnew = d.volume_m3 + rate * std.f64.PI * r * r * dtd
+            d.volume_m3 = vnew
+            d.radius = cap_radius_from_volume(vnew, theta_eq).to_f32()
+        }
+    }
+
+    // 3. Deterministic nucleation of new micro-droplets.
+    if s.cfg.nucleation_rate > 0.0 {
+        let area = s.cfg.width_m.to_f64() * s.cfg.height_m.to_f64()
+        s.nucleation_accum += s.cfg.nucleation_rate.to_f64() * area * dtd
+        let max_d = s.cfg.max_drops.to_u64()
+        while s.nucleation_accum >= 1.0 && s.drops.len() < max_d {
+            s.nucleation_accum -= 1.0
+            let rx = (next_unit_f64(mut s.rng_state) * s.cfg.width_m.to_f64()).to_f32()
+            let ry = (next_unit_f64(mut s.rng_state) * s.cfg.height_m.to_f64()).to_f32()
+            s.push_drop(rx, ry, s.cfg.nucleation_radius_m)
+        }
+        if s.drops.len() >= max_d { s.nucleation_accum = 0.0 }
+    }
+
+    // 4. Pre-integration coalescence so overlapping drops immediately merge and accelerate.
+    coalesce_drops(mut s.drops, s.theta_eq)
+
+    // 5. Furmidge hysteresis, sliding, meandering, wet-trail stamping, and bead shedding.
+    let rho = s.cfg.density.to_f64()
+    let g_sin = s.cfg.gravity.to_f64() * std.f64.sin(s.cfg.tilt_rad.to_f64())
+    let gamma = s.cfg.surface_tension.to_f64()
+    let dcos = std.f64.max(
+        0.0,
+        std.f64.cos(s.cfg.receding_angle_rad.to_f64()) - std.f64.cos(s.cfg.advancing_angle_rad.to_f64()),
+    )
+    let mu = s.cfg.viscosity.to_f64()
+    let drag_k = s.cfg.drag_coeff.to_f64()
+    let wet_red = s.cfg.wet_pin_reduction.to_f64()
+    let meander = s.cfg.meander_strength.to_f64()
+    let mscale = s.cfg.meander_scale_m.to_f64()
+    let attract = s.cfg.trail_attraction.to_f64()
+    let width_m = s.cfg.width_m
+    let height_m = s.cfg.height_m
+    let shed_beads: Vec<RivuletDrop> = []
+    let survivors = Vec.with_capacity<RivuletDrop>(s.drops.len())
+    let max_d = s.cfg.max_drops.to_u64()
+
+    for i in 0..s.drops.len() {
+        let d = s.drops[i]
+        let r = d.radius.to_f64()
+        let mass = rho * d.volume_m3
+        if mass <= 0.0 { continue }
+        let f_grav = mass * g_sin
+        let wet_here = sample_wetness_at(s, d.pos.x, d.pos.y)
+        let f_pin = gamma * (2.0 * r) * dcos * (1.0 - wet_red * wet_here)
+        let vx = d.vel.x.to_f64()
+        let vy = d.vel.y.to_f64()
+        let speed0 = std.f64.sqrt(vx * vx + vy * vy)
+
+        if f_grav <= f_pin && speed0 <= 1.0e-6 {
+            d.vel = Point2 { x: 0.0, y: 0.0 }
+            d.stretch = 1.0
+            d.pinned = true
+            survivors.push(d)
+            continue
+        }
+
+        // Lateral steering: micro-roughness noise + attraction toward wetter tracks ahead.
+        let fx_rough = if meander > 0.0 {
+            meander * f_grav * roughness_noise(s.cfg.seed, d.pos.x.to_f64(), d.pos.y.to_f64(), mscale)
+        } else {
+            0.0
+        }
+        let fx_wet = if attract > 0.0 {
+            let probe = d.radius * 1.25
+            let wl = sample_wetness_at(s, d.pos.x - probe, d.pos.y + probe)
+            let wr = sample_wetness_at(s, d.pos.x + probe, d.pos.y + probe)
+            attract * f_grav * (wr - wl)
+        } else {
+            0.0
+        }
+        let fy_drive = f_grav - f_pin
+        // Implicit linear viscous drag keeps large dt unconditionally stable.
+        let c_drag = drag_k * mu * r
+        let inv_damp = 1.0 / (1.0 + (c_drag / mass) * dtd)
+        let nvx = (vx + ((fx_rough + fx_wet) / mass) * dtd) * inv_damp
+        let nvy = (vy + (fy_drive / mass) * dtd) * inv_damp
+        if nvy <= 0.0 && f_grav <= f_pin {
+            d.vel = Point2 { x: 0.0, y: 0.0 }
+            d.stretch = 1.0
+            d.pinned = true
+            survivors.push(d)
+            continue
+        }
+        let nvy_clamped = std.f64.max(0.0, nvy)
+        let x0 = d.pos.x
+        let y0 = d.pos.y
+        let x1 = std.f32.clamp((x0.to_f64() + nvx * dtd).to_f32(), 0.0, width_m)
+        let y1 = (y0.to_f64() + nvy_clamped * dtd).to_f32()
+        let move_dx = x1 - x0
+        let move_dy = y1 - y0
+        let dist = std.f32.sqrt(move_dx * move_dx + move_dy * move_dy)
+
+        if dist > 0.0 {
+            stamp_wet_segment(
+                mut s.wetness, width_m, height_m,
+                x0, y0, x1, y1,
+                d.radius * s.cfg.trail_width_scale, s.cfg.trail_wetness,
+            )
+        }
+
+        // Drop exited the bottom edge of the pane.
+        if y1 - d.radius > height_m { continue }
+
+        let speed1 = std.f64.sqrt(nvx * nvx + nvy_clamped * nvy_clamped).to_f32()
+        d.pos = Point2 { x: x1, y: y1 }
+        d.vel = Point2 { x: nvx.to_f32(), y: nvy_clamped.to_f32() }
+        d.stretch = std.f32.clamp(1.0 + s.cfg.stretch_gain * speed1, 1.0, 2.5)
+        d.pinned = false
+        d.shed_accum_m += dist
+
+        // Optional volume-conserving micro-satellite bead shedding.
+        if s.cfg.shed_interval_m > 0.0 && s.cfg.shed_fraction > 0.0
+            && d.radius >= s.cfg.min_shed_radius_m
+            && d.shed_accum_m >= s.cfg.shed_interval_m
+            && dist > 1.0e-6
+            && survivors.len() + shed_beads.len() + 1 < max_d {
+            d.shed_accum_m -= s.cfg.shed_interval_m
+            let v_bead = d.volume_m3 * s.cfg.shed_fraction.to_f64()
+            let v_rem = d.volume_m3 - v_bead
+            let r_bead = cap_radius_from_volume(v_bead, s.theta_eq).to_f32()
+            let r_rem = cap_radius_from_volume(v_rem, s.theta_eq).to_f32()
+            let ux = move_dx / dist
+            let uy = move_dy / dist
+            let sep = (r_rem + r_bead) * 1.15
+            let bx = x1 - ux * sep
+            let by = y1 - uy * sep
+            if bx >= 0.0 && bx <= width_m && by >= 0.0 && by <= height_m {
+                d.volume_m3 = v_rem
+                d.radius = r_rem
+                shed_beads.push(RivuletDrop {
+                    pos: Point2 { x: bx, y: by },
+                    vel: Point2 { x: 0.0, y: 0.0 },
+                    radius: r_bead,
+                    contact_angle_rad: s.theta_eq.to_f32(),
+                    stretch: 1.0,
+                    pinned: true,
+                    volume_m3: v_bead,
+                    shed_accum_m: 0.0,
+                })
+            }
+        }
+        survivors.push(d)
+    }
+    for i in 0..shed_beads.len() {
+        survivors.push(shed_beads[i])
+    }
+    s.drops = move survivors
+
+    // 6. Post-integration coalescence for newly colliding droplets.
+    coalesce_drops(mut s.drops, s.theta_eq)
+}
+
+// ── Map & mesh baking ───────────────────────────────────────────────────────
+
+priv fn drop_axis(d: RivuletDrop) -> (f32, f32) {
+    let sp = std.f32.sqrt(d.vel.x * d.vel.x + d.vel.y * d.vel.y)
+    if sp > 1.0e-5 { (d.vel.x / sp, d.vel.y / sp) } else { (0.0, 1.0) }
+}
+
+/// Bake `wetness`, spherical-cap + streak `height` (metres), and signed
+/// tangent-space `normal` maps for the current pane state.
+pub fn RivuletSim.bake_maps(s: RivuletSim) -> RivuletMaps {
+    let mw = s.cfg.map_width
+    let mh = s.cfg.map_height
+    let mwu = mw.to_u64()
+    let mhu = mh.to_u64()
+    let dx = s.cfg.width_m / mw.to_f32()
+    let dy = s.cfg.height_m / mh.to_f32()
+    let wetness = s.wetness.clone()
+    let height = Field2D.zeros(mw, mh)
+    let streak_h = s.cfg.streak_thickness_m
+    for i in 0..height.data.len() {
+        height.data[i] = wetness.data[i] * streak_h
+    }
+    for i in 0..s.drops.len() {
+        let d = s.drops[i]
+        let a = d.radius
+        if a <= 0.0 { continue }
+        let th = d.contact_angle_rad.to_f64()
+        let h_cap = (a.to_f64() * std.f64.tan(0.5 * th)).to_f32()
+        let r_sph = (a * a + h_cap * h_cap) / (2.0 * std.f32.max(h_cap, 1.0e-9))
+        let z_off = r_sph - h_cap
+        let st = std.f32.max(d.stretch, 1.0)
+        let inv_st = 1.0 / st
+        let (ux, uy) = drop_axis(d)
+        let bound = a * st
+        let ix0 = std.f32.clamp(std.f32.floor((d.pos.x - bound) / dx), 0.0, (mwu - 1).to_f32()).to_u64()
+        let ix1 = std.f32.clamp(std.f32.ceil((d.pos.x + bound) / dx), 0.0, (mwu - 1).to_f32()).to_u64()
+        let iy0 = std.f32.clamp(std.f32.floor((d.pos.y - bound) / dy), 0.0, (mhu - 1).to_f32()).to_u64()
+        let iy1 = std.f32.clamp(std.f32.ceil((d.pos.y + bound) / dy), 0.0, (mhu - 1).to_f32()).to_u64()
+        let a2 = a * a
+        let rs2 = r_sph * r_sph
+        for iy in iy0..=iy1 {
+            let py = (iy.to_f32() + 0.5) * dy - d.pos.y
+            let row = iy * mwu
+            for ix in ix0..=ix1 {
+                let px = (ix.to_f32() + 0.5) * dx - d.pos.x
+                let along = (px * ux + py * uy) * inv_st
+                let across = -px * uy + py * ux
+                let d2 = along * along + across * across
+                if d2 >= a2 { continue }
+                let z = std.f32.sqrt(std.f32.max(0.0, rs2 - d2)) - z_off
+                let idx = row + ix
+                if z > height.data[idx] { height.data[idx] = z }
+                if 1.0 > wetness.data[idx] { wetness.data[idx] = 1.0 }
+            }
+        }
+    }
+    let normal = Color2D.zeros(mw, mh)
+    let inv_2dx = 0.5 / dx
+    let inv_2dy = 0.5 / dy
+    for iy in 0..mhu {
+        let yu = if iy > 0 { iy - 1 } else { 0 }
+        let yd = if iy + 1 < mhu { iy + 1 } else { mhu - 1 }
+        for ix in 0..mwu {
+            let xl = if ix > 0 { ix - 1 } else { 0 }
+            let xr = if ix + 1 < mwu { ix + 1 } else { mwu - 1 }
+            let dhdx = (height.data[iy * mwu + xr] - height.data[iy * mwu + xl]) * inv_2dx
+            let dhdy = (height.data[yd * mwu + ix] - height.data[yu * mwu + ix]) * inv_2dy
+            let n = v3(-dhdx, dhdy, 1.0).unit()
+            normal.set(ix.to_u32(), iy.to_u32(), Rgba2D { r: n.x, g: n.y, b: n.z, a: 1.0 })
+        }
+    }
+    RivuletMaps { wetness, height, normal }
+}
+
+/// Build a 3D spherical-cap droplet `Mesh3D` for macro shots.
+///
+/// The pane lies on `z = 0` facing `+Z`, with `x` in `[0, width_m]` and
+/// `y_3d = height_m - pos.y` (so gravity points along `-Y`).
+pub fn RivuletSim.to_mesh(s: RivuletSim, rings: u32, segments: u32) -> Mesh3D {
+    let nr = std.num.clamp(rings.to_u64(), 2u64, 32u64)
+    let ns = std.num.clamp(segments.to_u64(), 6u64, 64u64)
+    let mesh = Mesh3D {}
+    let h_pane = s.cfg.height_m
+    let w_pane = s.cfg.width_m
+    for i in 0..s.drops.len() {
+        let d = s.drops[i]
+        let a = d.radius
+        if a <= 0.0 { continue }
+        let th = d.contact_angle_rad
+        let sin_th = std.f32.sin(th)
+        if sin_th <= 1.0e-4 { continue }
+        let r_sph = a / sin_th
+        let cos_th = std.f32.cos(th)
+        let h_cap = r_sph * (1.0 - cos_th)
+        let st = std.f32.max(d.stretch, 1.0)
+        let inv_st = 1.0 / st
+        let (ux, uy) = drop_axis(d)
+        // Apex vertex at +Z
+        let base = mesh.positions.len()
+        mesh.vertex(
+            v3(d.pos.x, h_pane - d.pos.y, h_cap),
+            v3(0.0, 0.0, 1.0),
+            d.pos.x / w_pane,
+            d.pos.y / h_pane,
+        )
+        for ir in 1..=nr {
+            let phi = th * (ir.to_f32() / nr.to_f32())
+            let sp = std.f32.sin(phi)
+            let cp = std.f32.cos(phi)
+            let rad = r_sph * sp
+            let z = std.f32.max(0.0, r_sph * (cp - cos_th))
+            for iseg in 0..ns {
+                let ang = std.f32.TAU * (iseg.to_f32() / ns.to_f32())
+                let ca = std.f32.cos(ang)
+                let sa = std.f32.sin(ang)
+                // Local pane offset: across = ca, along = sa (stretched by st)
+                let across = rad * ca
+                let along = rad * sa * st
+                let px = d.pos.x + ux * along - uy * across
+                let py = d.pos.y + uy * along + ux * across
+                // Inverse-transpose normal for the along-axis stretch.
+                let n_across = sp * ca
+                let n_along = sp * sa * inv_st
+                let nx = ux * n_along - uy * n_across
+                let ny_pane = uy * n_along + ux * n_across
+                let n = v3(nx, -ny_pane, cp).unit()
+                mesh.vertex(v3(px, h_pane - py, z), n, px / w_pane, py / h_pane)
+            }
+        }
+        // Note: y_3d = h_pane - py flips handedness of (across, along), so wind CCW for +Z.
+        for iseg in 0..ns {
+            let next = (iseg + 1) % ns
+            let v0 = base + 1 + iseg
+            let v1 = base + 1 + next
+            mesh.triangle(base, v1, v0)
+        }
+        for ir in 1..nr {
+            let r0 = base + 1 + (ir - 1) * ns
+            let r1 = base + 1 + ir * ns
+            for iseg in 0..ns {
+                let next = (iseg + 1) % ns
+                let a0 = r0 + iseg
+                let a1 = r0 + next
+                let b0 = r1 + iseg
+                let b1 = r1 + next
+                mesh.triangle(a0, a1, b0)
+                mesh.triangle(a1, b1, b0)
+            }
+        }
+    }
+    mesh
+}

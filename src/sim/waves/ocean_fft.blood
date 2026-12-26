@@ -1,0 +1,666 @@
+/// Multi-cascade Tessendorf (2001) FFT ocean and reusable radix-2 inverse FFT.
+///
+/// Pure-Blood, deterministic, SI-unit (`m`, `s`, `kg`, `N/m`, `rad`), closed-form
+/// function of `t_s` with zero frame-to-frame state and zero capabilities.
+/// Supports JONSWAP, finite-depth TMA (Kitaigorodskii factor), and Phillips
+/// spectra, Donelan-Banner and `cos^2` directional spreading with swell
+/// tightening, exact capillary-gravity dispersion with optional seamless loop
+/// quantization, band-pass non-harmonic cascades, choppy 3D displacement,
+/// analytic displaced-surface normals, and 2D horizontal Jacobian whitecap foam.
+namespace bloodshot
+
+priv const OCEAN_MIN_RES: u32 = 16u32
+priv const OCEAN_MAX_RES: u32 = 512u32
+priv const OCEAN_FFT_MAX: u64 = 4096u64
+priv const OCEAN_NORMAL_MIN_Y: f64 = 0.05
+
+/// Double-precision complex scalar used by `ifft_1d` and `ifft_2d`.
+@derive(Copy, Eq)
+pub struct Complex { pub re: f64 = 0.0, pub im: f64 = 0.0 }
+
+/// Wave energy spectrum model for `OceanConfig`.
+@derive(Copy, Eq)
+pub enum OceanSpectrum { Jonswap, Tma, Phillips }
+
+/// Directional spreading distribution for `OceanConfig`.
+@derive(Copy, Eq)
+pub enum OceanSpread { DonelanBanner, CosSquared }
+
+/// One spatial cascade tile in a multi-cascade `Ocean` (16 bytes, `Copy`).
+/// When `k_max <= k_min`, `Ocean.new` assigns a contiguous, non-overlapping
+/// band-pass cutoff across cascades so energy is never double-counted.
+@derive(Copy)
+pub struct OceanCascade {
+    pub length_m: f32
+    pub k_min: f32 = 0.0
+    pub k_max: f32 = 0.0
+    pub choppiness: f32 = 1.0
+}
+
+/// Long-lived SI-unit configuration for `Ocean.new`.
+/// Leave `cascades` empty for four non-harmonic cascades (`250`, `47`, `9.3`, `1.7` m).
+pub struct OceanConfig {
+    pub resolution: u32 = 64u32
+    pub spectrum: OceanSpectrum = .Tma
+    pub spread: OceanSpread = .DonelanBanner
+    pub wind_speed: f32 = 10.0
+    pub wind_dir_rad: f32 = 0.0
+    pub fetch_m: f32 = 100000.0
+    pub depth_m: f32 = 200.0
+    pub peak_enhancement: f32 = 3.3
+    pub swell: f32 = 0.2
+    pub spread_blend: f32 = 1.0
+    pub short_wave_cutoff_m: f32 = 0.01
+    pub amplitude_scale: f32 = 1.0
+    pub choppiness: f32 = 1.0
+    pub gravity: f32 = 9.80665
+    pub surface_tension: f32 = 0.0728
+    pub density: f32 = 1025.0
+    pub foam_bias: f32 = 0.5
+    pub foam_gain: f32 = 2.0
+    pub loop_period_s: Option<f32> = .None
+    pub seed: u64 = 1
+    pub cascades: Vec<OceanCascade> = []
+}
+
+/// Sampled ocean surface state at one horizontal world position (32 bytes, `Copy`).
+@derive(Copy)
+pub struct OceanSample {
+    pub disp: V3, pub normal: V3, pub jacobian: f32, pub foam: f32
+}
+
+/// World-space XZ patch options for `Ocean.bake_mesh` and `Ocean.bake_maps` (24 bytes, `Copy`).
+@derive(Copy)
+pub struct OceanBakeOptions {
+    pub width_m: f32 = 100.0, pub depth_m: f32 = 100.0
+    pub origin_x: f32 = 0.0, pub origin_z: f32 = 0.0
+    pub grid_x: u32 = 64u32, pub grid_z: u32 = 64u32
+}
+
+/// Baked Y-up displaced ocean mesh paired with 1:1 per-vertex whitecap foam.
+pub struct OceanMesh { pub mesh: Mesh3D, pub foam: Vec<f32> }
+
+/// Baked planar 2D ocean maps over an XZ patch (`displacement` in metres;
+/// `normal` is signed tangent-space in `[-1, 1]`, `A = 1`, flat = `(0, 0, 1, 1)`).
+pub struct OceanMaps {
+    pub displacement: Color2D, pub normal: Color2D, pub foam: Field2D, pub jacobian: Field2D
+}
+
+priv struct CascadeSpectrum {
+    priv length_m: f64, priv choppiness: f64
+    priv h0: Vec<Complex>, priv h0_conj: Vec<Complex>, priv omega: Vec<f64>
+}
+
+priv struct CascadeSlice {
+    priv length_m: f64, priv n: u64
+    priv dy: Vec<f32>, priv dx: Vec<f32>, priv dz: Vec<f32>
+    priv sx: Vec<f32>, priv sz: Vec<f32>
+    priv dxx: Vec<f32>, priv dzz: Vec<f32>, priv dxz: Vec<f32>
+}
+
+/// Precomputed multi-cascade ocean spectrum. Immutable and safe to evaluate at any `t_s`.
+pub struct Ocean {
+    priv n: u64, priv foam_bias: f32, priv foam_gain: f32, priv cascades: Vec<CascadeSpectrum>
+}
+
+/// Evaluated spatial ocean cascades at a single timestamp `t_s`.
+pub struct OceanFrame {
+    priv foam_bias: f32, priv foam_gain: f32, priv slices: Vec<CascadeSlice>
+}
+
+// ── Radix-2 Cooley-Tukey FFT ────────────────────────────────────────────────
+
+priv fn ocean_is_pow2(n: u64) -> bool { n >= 1 && (n & (n - 1)) == 0 }
+
+priv fn radix2_1d_unscaled(mut data: Vec<Complex>, inverse: bool) {
+    let n = data.len()
+    if n <= 1 { return }
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let angle = sign * std.f64.TAU / len.to_f64()
+        let (wlen_re, wlen_im) = (std.f64.cos(angle), std.f64.sin(angle))
+        let start: u64 = 0
+        while start < n {
+            let w_re = 1.0
+            let w_im = 0.0
+            for k in 0..half {
+                let even = data[start + k]
+                let odd = data[start + k + half]
+                let t_re = w_re * odd.re - w_im * odd.im
+                let t_im = w_re * odd.im + w_im * odd.re
+                data[start + k] = Complex { re: even.re + t_re, im: even.im + t_im }
+                data[start + k + half] = Complex { re: even.re - t_re, im: even.im - t_im }
+                let next_re = w_re * wlen_re - w_im * wlen_im
+                w_im = w_re * wlen_im + w_im * wlen_re
+                w_re = next_re
+            }
+            start += len
+        }
+        len = len << 1
+    }
+}
+
+priv fn radix2_2d_unscaled(mut data: Vec<Complex>, n: u64, inverse: bool) {
+    let line = Vec.filled<Complex>(n, Complex {})
+    for row in 0..n {
+        let base = row * n
+        for col in 0..n { line[col] = data[base + col] }
+        radix2_1d_unscaled(mut line, inverse)
+        for col in 0..n { data[base + col] = line[col] }
+    }
+    for col in 0..n {
+        for row in 0..n { line[row] = data[row * n + col] }
+        radix2_1d_unscaled(mut line, inverse)
+        for row in 0..n { data[row * n + col] = line[row] }
+    }
+}
+
+/// In-place normalized 1D radix-2 inverse FFT:
+/// `x[m] = (1 / N) * sum_k X[k] * exp(+i * 2*pi * k * m / N)`.
+pub fn ifft_1d(mut data: Vec<Complex>) fails { Error } {
+    let n = data.len()
+    if !ocean_is_pow2(n) || n > OCEAN_FFT_MAX {
+        fail err(ErrorKind.Verify, "ifft_1d: length must be a power of two in 1..=4096")
+    }
+    radix2_1d_unscaled(mut data, true)
+    let inv = 1.0 / n.to_f64()
+    for i in 0..n {
+        let c = data[i]
+        data[i] = Complex { re: c.re * inv, im: c.im * inv }
+    }
+}
+
+/// In-place normalized 2D radix-2 inverse FFT over a row-major `n x n` buffer:
+/// `x[r, c] = (1 / N^2) * sum_{u,v} X[u, v] * exp(+i * 2*pi * (u*r + v*c) / N)`.
+pub fn ifft_2d(mut data: Vec<Complex>, n: u32) fails { Error } {
+    let nu = n.to_u64()
+    if !ocean_is_pow2(nu) || nu > OCEAN_FFT_MAX {
+        fail err(ErrorKind.Verify, "ifft_2d: n must be a power of two in 1..=4096")
+    }
+    if data.len() != nu * nu {
+        fail err(ErrorKind.Verify, "ifft_2d: data length must equal n * n")
+    }
+    radix2_2d_unscaled(mut data, nu, true)
+    let inv = 1.0 / (nu * nu).to_f64()
+    for i in 0..(nu * nu) {
+        let c = data[i]
+        data[i] = Complex { re: c.re * inv, im: c.im * inv }
+    }
+}
+
+// ── Dispersion & deterministic hashing ──────────────────────────────────────
+
+priv fn dispersion_and_deriv(k: f64, g: f64, sigma_over_rho: f64, depth: f64) -> (f64, f64) {
+    if k <= 0.0 { return (0.0, 0.0) }
+    let k2 = k * k
+    let a = g * k + sigma_over_rho * k2 * k
+    let da = g + 3.0 * sigma_over_rho * k2
+    let kd = k * depth
+    let th = if kd > 20.0 { 1.0 } else { std.f64.tanh(kd) }
+    let sech2 = if kd > 20.0 { 0.0 } else { 1.0 - th * th }
+    let w2 = a * th
+    if w2 <= 0.0 { return (0.0, 0.0) }
+    let w = std.f64.sqrt(w2)
+    (w, (da * th + a * depth * sech2) / (2.0 * w))
+}
+
+/// Exact capillary-gravity angular frequency `omega(k)` in rad/s:
+/// `omega^2 = (g * k + (sigma / rho) * k^3) * tanh(k * depth)`.
+pub fn wave_dispersion(k: f32, gravity: f32, surface_tension: f32, density: f32, depth: f32) -> f32 {
+    if !std.f32.is_finite(k) || !std.f32.is_finite(gravity) || !std.f32.is_finite(surface_tension)
+        || !std.f32.is_finite(density) || !std.f32.is_finite(depth) { return 0.0 }
+    if k <= 0.0 || gravity <= 0.0 || surface_tension < 0.0 || density <= 0.0 || depth <= 0.0 { return 0.0 }
+    let (w, _) = dispersion_and_deriv(
+        k.to_f64(), gravity.to_f64(), surface_tension.to_f64() / density.to_f64(), depth.to_f64(),
+    )
+    w.to_f32()
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn gaussian_pair(seed: u64, cascade: u64, ix: u64, iz: u64) -> (f64, f64) {
+    let h0 = splitmix64(seed ^ (cascade * 0x517cc1b727220a95u64))
+    let h1 = splitmix64(h0 ^ (ix * 0x9e3779b97f4a7c15u64) ^ (iz * 0xbf58476d1ce4e5b9u64))
+    let h2 = splitmix64(h1 + 0x94d049bb133111ebu64)
+    let scale = 1.0 / 9007199254740992.0
+    let u1 = std.f64.max(((h1 >> 11).to_f64() + 0.5) * scale, 1.0e-12)
+    let u2 = ((h2 >> 11).to_f64() + 0.5) * scale
+    let r = std.f64.sqrt(-2.0 * std.f64.ln(u1))
+    let ang = std.f64.TAU * u2
+    (r * std.f64.cos(ang), r * std.f64.sin(ang))
+}
+
+// ── Spectra & directional spreading ─────────────────────────────────────────
+
+priv fn kitaigorodskii_phi(omega: f64, depth: f64, g: f64) -> f64 {
+    let wh = omega * std.f64.sqrt(depth / g)
+    if wh <= 1.0 { return 0.5 * wh * wh }
+    if wh >= 2.0 { return 1.0 }
+    let d = 2.0 - wh
+    1.0 - 0.5 * d * d
+}
+
+priv fn jonswap_energy(omega: f64, omega_p: f64, alpha: f64, g: f64, gamma: f64) -> f64 {
+    if omega <= 1.0e-9 || omega_p <= 1.0e-9 { return 0.0 }
+    let sigma = if omega <= omega_p { 0.07 } else { 0.09 }
+    let r2 = (omega_p / omega) * (omega_p / omega)
+    let dw = (omega - omega_p) / (sigma * omega_p)
+    let w5 = omega * omega * omega * omega * omega
+    (alpha * g * g / w5) * std.f64.exp(-1.25 * r2 * r2) * std.f64.pow(gamma, std.f64.exp(-0.5 * dw * dw))
+}
+
+priv fn donelan_banner_beta(ratio: f64) -> f64 {
+    if ratio < 0.95 { return 2.61 * std.f64.pow(std.f64.max(ratio, 1.0e-4), 1.3) }
+    if ratio < 1.6 { return 2.28 * std.f64.pow(ratio, -1.3) }
+    std.f64.pow(10.0, -0.4 + 0.8393 * std.f64.exp(-0.567 * std.f64.ln(ratio * ratio)))
+}
+
+priv fn sech_sq(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax > 20.0 { return 0.0 }
+    let e = std.f64.exp(-ax)
+    let s = 2.0 * e / (1.0 + e * e)
+    s * s
+}
+
+priv fn cosine_2s_norm(s: f64) -> f64 {
+    if s <= 1.0e-6 { return 1.0 / std.f64.TAU }
+    if s < 0.4 { return 0.5 / std.f64.PI + s * (0.220636 + s * (-0.0989 + s * 0.045)) }
+    (std.f64.sqrt(s + 0.25) / (2.0 * std.f64.sqrt(std.f64.PI))) * (1.0 - 0.03125 / (s + 0.5))
+}
+
+priv fn directional_spread(mode: OceanSpread, omega: f64, omega_p: f64, theta: f64, swell: f64, blend: f64) -> f64 {
+    let dtheta = theta - std.f64.TAU * std.f64.floor((theta + std.f64.PI) / std.f64.TAU)
+    let base = match mode {
+        .DonelanBanner => {
+            let ratio = if omega_p > 1.0e-9 { omega / omega_p } else { 1.0 }
+            let beta = std.f64.max(donelan_banner_beta(ratio), 1.0e-3)
+            let denom = 2.0 * std.f64.tanh(beta * std.f64.PI)
+            if denom > 1.0e-12 { (beta / denom) * sech_sq(beta * dtheta) } else { 1.0 / std.f64.TAU }
+        }
+        .CosSquared => {
+            let c = std.f64.cos(dtheta)
+            if c > 0.0 { (2.0 / std.f64.PI) * c * c } else { 0.0 }
+        }
+    }
+    let s_swell = if swell > 0.0 && omega > 1.0e-9 && omega_p > 1.0e-9 {
+        16.0 * std.f64.tanh(omega_p / omega) * swell * swell
+    } else { 0.0 }
+    let dir = if s_swell > 1.0e-6 {
+        let half_c = std.f64.abs(std.f64.cos(0.5 * dtheta))
+        let lobe = cosine_2s_norm(s_swell) * std.f64.pow(half_c, 2.0 * s_swell)
+        base * (1.0 - swell) + lobe * swell
+    } else { base }
+    (1.0 / std.f64.TAU) * (1.0 - blend) + dir * blend
+}
+
+priv fn resolve_cascades(cfg: OceanConfig) -> Vec<OceanCascade> fails { Error } {
+    let raw: Vec<OceanCascade> = if cfg.cascades.is_empty() {
+        [OceanCascade { length_m: 250.0 }, OceanCascade { length_m: 47.0 },
+         OceanCascade { length_m: 9.3 }, OceanCascade { length_m: 1.7 }]
+    } else { cfg.cascades.clone() }
+    let count = raw.len()
+    let n_f = cfg.resolution.to_f64()
+    let out = Vec.with_capacity<OceanCascade>(count)
+    for i in 0..count {
+        let c = raw[i]
+        if !std.f32.is_finite(c.length_m) || c.length_m <= 0.0
+            || !std.f32.is_finite(c.k_min) || !std.f32.is_finite(c.k_max)
+            || c.k_min < 0.0 || c.k_max < 0.0
+            || !std.f32.is_finite(c.choppiness) || c.choppiness < 0.0 {
+            fail err(ErrorKind.Verify, "Ocean.new: invalid cascade length_m, k_min/k_max, or choppiness")
+        }
+        if c.k_max > c.k_min {
+            out.push(c)
+            continue
+        }
+        let len_i = c.length_m.to_f64()
+        let nyq_i = std.f64.PI * n_f / len_i
+        let k_lo = if i == 0 { std.f64.PI / len_i } else {
+            let prev_nyq = std.f64.PI * n_f / raw[i - 1].length_m.to_f64()
+            std.f64.max(std.f64.PI / len_i, std.f64.min(prev_nyq * 0.5, nyq_i * 0.5))
+        }
+        let k_hi = if i + 1 < count {
+            let next_len = raw[i + 1].length_m.to_f64()
+            let next_nyq = std.f64.PI * n_f / next_len
+            std.f64.max(std.f64.PI / next_len, std.f64.min(nyq_i * 0.5, next_nyq * 0.5))
+        } else { nyq_i }
+        out.push(OceanCascade {
+            length_m: c.length_m,
+            k_min: std.f64.min(k_lo, nyq_i).to_f32(),
+            k_max: std.f64.max(k_lo, k_hi).to_f32(),
+            choppiness: c.choppiness,
+        })
+    }
+    out
+}
+
+priv fn validate_ocean_config(cfg: OceanConfig) fails { Error } {
+    if cfg.resolution < OCEAN_MIN_RES || cfg.resolution > OCEAN_MAX_RES || !ocean_is_pow2(cfg.resolution.to_u64()) {
+        fail err(ErrorKind.Verify, "Ocean.new: resolution must be a power of two in 16..=512")
+    }
+    if !std.f32.is_finite(cfg.wind_speed) || cfg.wind_speed < 0.0 || !std.f32.is_finite(cfg.wind_dir_rad)
+        || !std.f32.is_finite(cfg.fetch_m) || cfg.fetch_m <= 0.0
+        || !std.f32.is_finite(cfg.depth_m) || cfg.depth_m <= 0.0 {
+        fail err(ErrorKind.Verify, "Ocean.new: invalid wind, fetch_m, or depth_m")
+    }
+    if !std.f32.is_finite(cfg.peak_enhancement) || cfg.peak_enhancement <= 0.0
+        || !std.f32.is_finite(cfg.swell) || cfg.swell < 0.0 || cfg.swell > 1.0
+        || !std.f32.is_finite(cfg.spread_blend) || cfg.spread_blend < 0.0 || cfg.spread_blend > 1.0 {
+        fail err(ErrorKind.Verify, "Ocean.new: invalid peak_enhancement, swell, or spread_blend")
+    }
+    if !std.f32.is_finite(cfg.short_wave_cutoff_m) || cfg.short_wave_cutoff_m < 0.0
+        || !std.f32.is_finite(cfg.amplitude_scale) || cfg.amplitude_scale < 0.0
+        || !std.f32.is_finite(cfg.choppiness) || cfg.choppiness < 0.0
+        || !std.f32.is_finite(cfg.gravity) || cfg.gravity <= 0.0
+        || !std.f32.is_finite(cfg.surface_tension) || cfg.surface_tension < 0.0
+        || !std.f32.is_finite(cfg.density) || cfg.density <= 0.0
+        || !std.f32.is_finite(cfg.foam_bias) || !std.f32.is_finite(cfg.foam_gain) || cfg.foam_gain < 0.0 {
+        fail err(ErrorKind.Verify, "Ocean.new: invalid physical, choppiness, or foam constants")
+    }
+    if cfg.loop_period_s is .Some(p) {
+        if !std.f32.is_finite(p) || p <= 0.0 {
+            fail err(ErrorKind.Verify, "Ocean.new: loop_period_s must be finite and > 0")
+        }
+    }
+}
+
+priv fn build_cascade_spectrum(cfg: OceanConfig, c: OceanCascade, c_idx: u64) -> CascadeSpectrum {
+    let n = cfg.resolution.to_u64()
+    let half = n / 2
+    let total = n * n
+    let len = c.length_m.to_f64()
+    let dk = std.f64.TAU / len
+    let g = cfg.gravity.to_f64()
+    let sor = cfg.surface_tension.to_f64() / cfg.density.to_f64()
+    let depth = cfg.depth_m.to_f64()
+    let u = cfg.wind_speed.to_f64()
+    let fetch = cfg.fetch_m.to_f64()
+    let l_cut = cfg.short_wave_cutoff_m.to_f64()
+    let amp_scale = cfg.amplitude_scale.to_f64()
+    let (k_min, k_max) = (c.k_min.to_f64(), c.k_max.to_f64())
+    let alpha = if u > 1.0e-6 { 0.076 * std.f64.pow(u * u / (fetch * g), 0.22) } else { 0.0 }
+    let omega_p = if u > 1.0e-6 { 22.0 * std.f64.pow(g * g / (u * fetch), 1.0 / 3.0) } else { 0.0 }
+    let l_wind = u * u / g
+    let h0 = Vec.filled<Complex>(total, Complex {})
+    let omega = Vec.filled<f64>(total, 0.0)
+    for iz in 0..n {
+        let kz = (if iz < half { iz.to_f64() } else { iz.to_f64() - n.to_f64() }) * dk
+        for ix in 0..n {
+            // Zero DC and Nyquist lines so Hermitian symmetry is exact.
+            if (ix == 0 && iz == 0) || ix == half || iz == half { continue }
+            let idx = iz * n + ix
+            let kx = (if ix < half { ix.to_f64() } else { ix.to_f64() - n.to_f64() }) * dk
+            let k = std.f64.sqrt(kx * kx + kz * kz)
+            let (w_raw, dw_dk) = dispersion_and_deriv(k, g, sor, depth)
+            omega[idx] = match cfg.loop_period_s {
+                .Some(period) => {
+                    let w0 = std.f64.TAU / period.to_f64()
+                    std.f64.max(1.0, std.f64.round(w_raw / w0)) * w0
+                }
+                .None => w_raw
+            }
+            if u <= 1.0e-6 || amp_scale <= 0.0 || k < k_min || k >= k_max { continue }
+            let theta = std.f64.atan2(kz, kx) - cfg.wind_dir_rad.to_f64()
+            let dir = directional_spread(cfg.spread, w_raw, omega_p, theta, cfg.swell.to_f64(), cfg.spread_blend.to_f64())
+            let damp = std.f64.exp(-k * k * l_cut * l_cut)
+            let gamma = cfg.peak_enhancement.to_f64()
+            let s2d = match cfg.spectrum {
+                .Jonswap => jonswap_energy(w_raw, omega_p, alpha, g, gamma) * dir * (dw_dk / k) * damp
+                .Tma => jonswap_energy(w_raw, omega_p, alpha, g, gamma) * kitaigorodskii_phi(w_raw, depth, g) * dir * (dw_dk / k) * damp
+                .Phillips => {
+                    let kl = k * l_wind
+                    if kl <= 1.0e-6 { 0.0 } else { 0.0081 * std.f64.exp(-1.0 / (kl * kl)) / (k * k * k * k) * dir * damp }
+                }
+            }
+            if s2d <= 0.0 || !std.f64.is_finite(s2d) { continue }
+            let scale = 0.5 * amp_scale * std.f64.sqrt(s2d) * dk
+            let (gr, gi) = gaussian_pair(cfg.seed, c_idx, ix, iz)
+            h0[idx] = Complex { re: gr * scale, im: gi * scale }
+        }
+    }
+    let h0_conj = Vec.filled<Complex>(total, Complex {})
+    for iz in 0..n {
+        let nz = (n - iz) % n
+        for ix in 0..n {
+            let neg = h0[nz * n + ((n - ix) % n)]
+            h0_conj[iz * n + ix] = Complex { re: neg.re, im: -neg.im }
+        }
+    }
+    CascadeSpectrum { length_m: len, choppiness: (cfg.choppiness * c.choppiness).to_f64(), h0, h0_conj, omega }
+}
+
+/// Build a precomputed multi-cascade Tessendorf FFT ocean from `config`.
+pub fn Ocean.new(config: OceanConfig) -> Ocean fails { Error } {
+    validate_ocean_config(config)?
+    let specs = resolve_cascades(config)?
+    let cascades = Vec.with_capacity<CascadeSpectrum>(specs.len())
+    for i in 0..specs.len() { cascades.push(build_cascade_spectrum(config, specs[i], i)) }
+    Ocean { n: config.resolution.to_u64(), foam_bias: config.foam_bias, foam_gain: config.foam_gain, cascades }
+}
+
+/// Number of active cascades in this ocean.
+pub fn Ocean.cascade_count(o: Ocean) -> u64 { o.cascades.len() }
+
+// ── Evaluation & sampling ───────────────────────────────────────────────────
+
+priv fn evaluate_cascade(cs: CascadeSpectrum, n: u64, t_s: f64) -> CascadeSlice {
+    let total = n * n
+    let half = n / 2
+    let dk = std.f64.TAU / cs.length_m
+    let lam = cs.choppiness
+    // Pack 8 Hermitian-symmetric real fields into 4 complex 2D IFFTs:
+    // b0 = dy + i*dxz, b1 = dx + i*dz, b2 = sx + i*sz, b3 = dxx + i*dzz.
+    let b0 = Vec.filled<Complex>(total, Complex {})
+    let b1 = Vec.filled<Complex>(total, Complex {})
+    let b2 = Vec.filled<Complex>(total, Complex {})
+    let b3 = Vec.filled<Complex>(total, Complex {})
+    for iz in 0..n {
+        let kz = (if iz < half { iz.to_f64() } else { iz.to_f64() - n.to_f64() }) * dk
+        for ix in 0..n {
+            if (ix == 0 && iz == 0) || ix == half || iz == half { continue }
+            let idx = iz * n + ix
+            let (a, b) = (cs.h0[idx], cs.h0_conj[idx])
+            if a.re == 0.0 && a.im == 0.0 && b.re == 0.0 && b.im == 0.0 { continue }
+            let phase = cs.omega[idx] * t_s
+            let (cp, sp) = (std.f64.cos(phase), std.f64.sin(phase))
+            let hr = (a.re * cp - a.im * sp) + (b.re * cp + b.im * sp)
+            let hi = (a.re * sp + a.im * cp) + (b.im * cp - b.re * sp)
+            let kx = (if ix < half { ix.to_f64() } else { ix.to_f64() - n.to_f64() }) * dk
+            let inv_k = 1.0 / std.f64.sqrt(kx * kx + kz * kz)
+            let (nkx, nkz) = (kx * inv_k, kz * inv_k)
+            let (fxx, fzz, fxz) = (-kx * nkx * lam, -kz * nkz * lam, -kx * nkz * lam)
+            // Positive lam sharpens crests: d = +i*(k/|k|)*h*lam, s = +i*k*h, d_ij = -(k_i*k_j/|k|)*h*lam.
+            b0[idx] = Complex { re: hr - hi * fxz, im: hi + hr * fxz }
+            b1[idx] = Complex { re: (-hi * nkx - hr * nkz) * lam, im: (hr * nkx - hi * nkz) * lam }
+            b2[idx] = Complex { re: -hi * kx - hr * kz, im: hr * kx - hi * kz }
+            b3[idx] = Complex { re: hr * fxx - hi * fzz, im: hi * fxx + hr * fzz }
+        }
+    }
+    radix2_2d_unscaled(mut b0, n, true)
+    radix2_2d_unscaled(mut b1, n, true)
+    radix2_2d_unscaled(mut b2, n, true)
+    radix2_2d_unscaled(mut b3, n, true)
+    let dy = Vec.with_capacity<f32>(total)
+    let dx = Vec.with_capacity<f32>(total)
+    let dz = Vec.with_capacity<f32>(total)
+    let sx = Vec.with_capacity<f32>(total)
+    let sz = Vec.with_capacity<f32>(total)
+    let dxx = Vec.with_capacity<f32>(total)
+    let dzz = Vec.with_capacity<f32>(total)
+    let dxz = Vec.with_capacity<f32>(total)
+    for i in 0..total {
+        dy.push(b0[i].re.to_f32())
+        dxz.push(b0[i].im.to_f32())
+        dx.push(b1[i].re.to_f32())
+        dz.push(b1[i].im.to_f32())
+        sx.push(b2[i].re.to_f32())
+        sz.push(b2[i].im.to_f32())
+        dxx.push(b3[i].re.to_f32())
+        dzz.push(b3[i].im.to_f32())
+    }
+    CascadeSlice { length_m: cs.length_m, n, dy, dx, dz, sx, sz, dxx, dzz, dxz }
+}
+
+/// Evaluate all cascades at timestamp `t_s` (seconds). Pure function of `t_s`.
+pub fn Ocean.evaluate(o: Ocean, t_s: f32) -> OceanFrame {
+    let t = if std.f32.is_finite(t_s) { t_s.to_f64() } else { 0.0 }
+    let slices = Vec.with_capacity<CascadeSlice>(o.cascades.len())
+    for i in 0..o.cascades.len() { slices.push(evaluate_cascade(o.cascades[i], o.n, t)) }
+    OceanFrame { foam_bias: o.foam_bias, foam_gain: o.foam_gain, slices }
+}
+
+@inline
+priv fn bilerp_periodic(buf: [f32], i00: u64, i10: u64, i01: u64, i11: u64, fx: f64, fz: f64) -> f64 {
+    let top = buf[i00].to_f64() + (buf[i10].to_f64() - buf[i00].to_f64()) * fx
+    let bot = buf[i01].to_f64() + (buf[i11].to_f64() - buf[i01].to_f64()) * fx
+    top + (bot - top) * fz
+}
+
+@derive(Copy)
+priv struct OceanAccum {
+    priv dx: f64 = 0.0, priv dy: f64 = 0.0, priv dz: f64 = 0.0
+    priv sx: f64 = 0.0, priv sz: f64 = 0.0
+    priv dxx: f64 = 0.0, priv dzz: f64 = 0.0, priv dxz: f64 = 0.0
+}
+
+priv fn accumulate_slice(mut acc: OceanAccum, s: CascadeSlice, x: f64, z: f64) {
+    let n = s.n
+    let nf = n.to_f64()
+    let (ux, uz) = (x / s.length_m, z / s.length_m)
+    let (gx, gz) = ((ux - std.f64.floor(ux)) * nf, (uz - std.f64.floor(uz)) * nf)
+    let (ix0, iz0) = (gx.to_u64() % n, gz.to_u64() % n)
+    let (ix1, iz1) = ((ix0 + 1) % n, (iz0 + 1) % n)
+    let (fx, fz) = (gx - std.f64.floor(gx), gz - std.f64.floor(gz))
+    let (i00, i10, i01, i11) = (iz0 * n + ix0, iz0 * n + ix1, iz1 * n + ix0, iz1 * n + ix1)
+    acc.dx += bilerp_periodic(s.dx.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.dy += bilerp_periodic(s.dy.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.dz += bilerp_periodic(s.dz.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.sx += bilerp_periodic(s.sx.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.sz += bilerp_periodic(s.sz.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.dxx += bilerp_periodic(s.dxx.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.dzz += bilerp_periodic(s.dzz.view_of(), i00, i10, i01, i11, fx, fz)
+    acc.dxz += bilerp_periodic(s.dxz.view_of(), i00, i10, i01, i11, fx, fz)
+}
+
+priv fn finish_ocean_sample(acc: OceanAccum, foam_bias: f32, foam_gain: f32) -> OceanSample {
+    let (jxx, jzz, jxz) = (1.0 + acc.dxx, 1.0 + acc.dzz, acc.dxz)
+    let jac = jxx * jzz - jxz * jxz
+    // Exact displaced-surface normal dP/dz x dP/dx, clamping Ny > 0 on folded crests.
+    let nx = acc.sz * jxz - jzz * acc.sx
+    let ny = std.f64.max(jac, OCEAN_NORMAL_MIN_Y)
+    let nz = jxz * acc.sx - acc.sz * jxx
+    let inv = 1.0 / std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    let jf = jac.to_f32()
+    OceanSample {
+        disp: v3(acc.dx.to_f32(), acc.dy.to_f32(), acc.dz.to_f32()),
+        normal: v3((nx * inv).to_f32(), (ny * inv).to_f32(), (nz * inv).to_f32()),
+        jacobian: jf,
+        foam: ui.clamp01((foam_bias - jf) * foam_gain),
+    }
+}
+
+/// Sample the combined multi-cascade ocean at horizontal world coordinates `(x, z)` (metres).
+pub fn OceanFrame.sample(f: OceanFrame, x: f32, z: f32) -> OceanSample {
+    let xd = if std.f32.is_finite(x) { x.to_f64() } else { 0.0 }
+    let zd = if std.f32.is_finite(z) { z.to_f64() } else { 0.0 }
+    let acc = OceanAccum {}
+    for i in 0..f.slices.len() { accumulate_slice(mut acc, f.slices[i], xd, zd) }
+    finish_ocean_sample(acc, f.foam_bias, f.foam_gain)
+}
+
+/// Sample a single cascade by index at `(x, z)` (metres). Out-of-range returns flat water.
+pub fn OceanFrame.sample_cascade(f: OceanFrame, cascade: u64, x: f32, z: f32) -> OceanSample {
+    let acc = OceanAccum {}
+    if cascade < f.slices.len() && std.f32.is_finite(x) && std.f32.is_finite(z) {
+        accumulate_slice(mut acc, f.slices[cascade], x.to_f64(), z.to_f64())
+    }
+    finish_ocean_sample(acc, f.foam_bias, f.foam_gain)
+}
+
+priv fn validate_bake_options(opts: OceanBakeOptions, min_grid: u32) fails { Error } {
+    if !std.f32.is_finite(opts.width_m) || opts.width_m <= 0.0
+        || !std.f32.is_finite(opts.depth_m) || opts.depth_m <= 0.0
+        || !std.f32.is_finite(opts.origin_x) || !std.f32.is_finite(opts.origin_z)
+        || opts.grid_x < min_grid || opts.grid_z < min_grid
+        || opts.grid_x > 2048u32 || opts.grid_z > 2048u32 {
+        fail err(ErrorKind.Verify, "Ocean.bake: invalid patch dimensions, origin, or grid size")
+    }
+}
+
+/// Bake a displaced Y-up XZ ocean `Mesh3D` and 1:1 per-vertex whitecap foam at `t_s`.
+pub fn Ocean.bake_mesh(o: Ocean, t_s: f32, options: OceanBakeOptions) -> OceanMesh fails { Error } {
+    validate_bake_options(options, 2u32)?
+    let frame = o.evaluate(t_s)
+    let (gx, gz) = (options.grid_x.to_u64(), options.grid_z.to_u64())
+    let (inv_x, inv_z) = (1.0 / (gx - 1).to_f32(), 1.0 / (gz - 1).to_f32())
+    let mesh = Mesh3D {}
+    let foam = Vec.with_capacity<f32>(gx * gz)
+    for iz in 0..gz {
+        let v = iz.to_f32() * inv_z
+        let wz = options.origin_z + v * options.depth_m
+        for ix in 0..gx {
+            let u = ix.to_f32() * inv_x
+            let wx = options.origin_x + u * options.width_m
+            let s = frame.sample(wx, wz)
+            mesh.vertex(v3(wx + s.disp.x, s.disp.y, wz + s.disp.z), s.normal, u, v)
+            foam.push(s.foam)
+        }
+    }
+    for iz in 0..(gz - 1) {
+        for ix in 0..(gx - 1) {
+            let a = iz * gx + ix
+            mesh.triangle(a, a + gx, a + 1)
+            mesh.triangle(a + 1, a + gx, a + gx + 1)
+        }
+    }
+    OceanMesh { mesh, foam }
+}
+
+/// Bake displacement, signed tangent-space normal, foam, and Jacobian maps at `t_s`.
+pub fn Ocean.bake_maps(o: Ocean, t_s: f32, options: OceanBakeOptions) -> OceanMaps fails { Error } {
+    validate_bake_options(options, 1u32)?
+    let frame = o.evaluate(t_s)
+    let (w, h) = (options.grid_x, options.grid_z)
+    let disp = Color2D.zeros(w, h)
+    let norm = Color2D.zeros(w, h)
+    let foam = Field2D.zeros(w, h)
+    let jac = Field2D.zeros(w, h)
+    let (inv_w, inv_h) = (1.0 / w.to_f32(), 1.0 / h.to_f32())
+    for iz in 0..h.to_u64() {
+        let wz = options.origin_z + (iz.to_f32() + 0.5) * inv_h * options.depth_m
+        for ix in 0..w.to_u64() {
+            let wx = options.origin_x + (ix.to_f32() + 0.5) * inv_w * options.width_m
+            let s = frame.sample(wx, wz)
+            let (xu, zu) = (ix.to_u32(), iz.to_u32())
+            disp.set(xu, zu, Rgba2D { r: s.disp.x, g: s.disp.y, b: s.disp.z, a: 1.0 })
+            norm.set(xu, zu, Rgba2D { r: s.normal.x, g: -s.normal.z, b: s.normal.y, a: 1.0 })
+            foam.set(xu, zu, s.foam)
+            jac.set(xu, zu, s.jacobian)
+        }
+    }
+    OceanMaps { displacement: disp, normal: norm, foam, jacobian: jac }
+}
