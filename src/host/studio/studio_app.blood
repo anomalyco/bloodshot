@@ -1,0 +1,359 @@
+/// `bloodshot studio`: the window, the loop and the film's lifecycle. Studio never runs film code
+/// itself. The film is a child process answering `--view-worker` (`viewer_worker.blood`), so a
+/// crash or a failed build leaves the window, the playhead and the edits where they were. Arguments
+/// and headless snapshots live in `studio_cli.blood`.
+namespace bloodshot
+
+/// Quiet time after an edit before the verifier runs again.
+priv const STUDIO_VERIFY_WAIT: u64 = 220_000_000u64
+priv const STUDIO_WATCH_EVERY: u64 = 250_000_000u64
+
+priv struct StudioRuntime {
+    /// Workers, images and builds, driven by the same code as `bloodshot view`.
+    view: ViewerRuntime = ViewerRuntime {}
+    /// Stills, renders, patches and logs land here.
+    dir: str = "target/studio"
+    self_bin: str = ""
+    ink: StudioInk
+    seen_pid: i32 = -1
+    /// Second worker drawing the authored defaults for A/B, so comparing never disturbs refinement.
+    base: WorkerChild = WorkerChild {}
+    original: ui.ImageId = ui.ImageId.none()
+    original_key: str = ""
+    /// The original and the edited frame at rest, while they gather samples.
+    first: StudioExposure = StudioExposure {}
+    sharp: StudioExposure = StudioExposure {}
+    exposing: bool = false
+    check: StudioJob = StudioJob {}
+    task: StudioJob = StudioJob {}
+    /// When to run the verifier next; `0` for not at all.
+    verify_due: u64 = 0u64
+    watch_due: u64 = 0u64
+    source_ns: i64 = 0
+    build_began: u64 = 0u64
+    /// Text waiting for the clipboard, which only the loop can reach.
+    clip: str = ""
+    /// Edits from the command line, applied once the film has said what its controls are.
+    asked: Vec<str> = []
+    /// The last edits the film accepted.
+    good: Vec<str> = []
+}
+
+priv fn studio_copy(mut s: StudioState, mut rt: StudioRuntime, move text: str, note: str, now: u64) {
+    rt.clip = move text
+    studio_toast(mut s, note.clone(), false, now)
+}
+
+priv fn studio_save(mut s: StudioState, rt: StudioRuntime, name: str, text: str, now: u64) needs { std.sys.Fs } {
+    let path = std.path.join(rt.dir, name)
+    try {
+        ipc_write_atomic_text(path, text)?
+        studio_toast(mut s, "Saved $path", false, now)
+    } catch { Error { detail, .. } => studio_toast(mut s, detail, true, now) }
+}
+
+/// The films Studio can open: the ones built into this binary, then the checkout's.
+priv fn studio_films(catalog: Vec<CatalogEntry>) -> Vec<StudioFilm> {
+    let out: Vec<StudioFilm> = [
+        StudioFilm { name: "celadon", group: "built in", note: "", builtin: true, built: true }
+        StudioFilm { name: "copper_relay", group: "built in", note: "", builtin: true, built: true }
+    ]
+    for ready in [true, false] {
+        for c in catalog {
+            if c.has_binary != ready || c.name == "celadon" || c.name == "copper_relay" { continue }
+            out.push(StudioFilm { name: c.name.clone(), group: c.group.clone(), note: c.doc.clone(), builtin: false, built: c.has_binary })
+        }
+    }
+    out
+}
+
+priv fn studio_find_film(s: StudioState, name: str) -> Option<u64> {
+    for i in 0..s.films.len() { if s.films[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Rereads the film's source for the Diff tab and remembers when it last changed.
+priv fn studio_read_source(mut s: StudioState, mut rt: StudioRuntime) needs { std.sys.Fs } {
+    s.source_text = ""
+    rt.source_ns = 0
+    if s.source_path.len == 0 { return }
+    s.source_text = studio_read(s.source_path) ?? ""
+    rt.source_ns = studio_stamp(s.source_path)
+}
+
+priv fn studio_stamp(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+priv fn studio_open(mut s: StudioState, mut rt: StudioRuntime, index: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if index >= s.films.len() { return }
+    s.film = s.films[index].name.clone()
+    s.params = []; s.cuts = []; s.tracks = []; s.parts = []; s.peaks = []; s.pin_frames = []
+    s.report = StudioReport {}
+    s.link = .Fixed
+    s.zoom = 0.0; s.pan_x = 0.0; s.pan_y = 0.0; s.param_scroll = 0.0
+    s.mark_in = 0; s.mark_out = 0
+    ann_clear(mut s.view.ann)
+    s.source_path = ""
+    for c in s.view.catalog { if c.name == s.film { s.source_path = c.path.clone() } }
+    studio_read_source(mut s, mut rt)
+    studio_start(mut s, mut rt, false)
+}
+
+/// Points the worker at the open film and starts it. `keep` holds the playhead, orbit and edits.
+priv fn studio_start(mut s: StudioState, mut rt: StudioRuntime, keep: bool)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    let .Some(i) = studio_find_film(s, s.film) else { return }
+    let builtin = s.films[i].builtin
+    let item = ViewerItem {
+        kind: if builtin { "binary" } else { "film" }, target: if builtin { rt.self_bin.clone() } else { s.film.clone() }, frame: s.view.frame
+    }
+    rt.view.worker.args = if builtin { ["demo", s.film.clone()] } else { [] }
+    rt.view.worker.sets = []
+    rt.good = []
+    rt.seen_pid = -1
+    worker_stop(mut rt.base)
+    rt.original_key = ""
+    s.base_ready = false
+    s.view.playlist = [move item]
+    viewer_select_item(mut s.view, mut rt.view, 0, keep)
+}
+
+/// Rebuilds the open film from the checkout. The old picture stays up until the new one is ready.
+priv fn studio_rebuild(mut s: StudioState, mut rt: StudioRuntime, now: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if s.film.len == 0 { return }
+    if s.source_path.len == 0 || !is_repo_checkout(".") { studio_toast(mut s, "Rebuilding needs the film's source; open Studio from a checkout", true, now); return }
+    try {
+        build_job_start(mut rt.view.build, s.film, "", rt.dir)?
+        s.view.build_status = "building"
+        s.view.build_detail = s.film.clone()
+        rt.build_began = now
+    } catch { Error { detail, .. } => studio_toast(mut s, detail, true, now) }
+    rt.view.ui_dirty = true
+}
+
+priv fn studio_poll_build(mut s: StudioState, mut rt: StudioRuntime, now: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    match build_job_poll(mut rt.view.build) {
+        .Pending => ()
+        .Ok { film } => {
+            if studio_find_film(s, film) is .Some(i) { s.films[i].builtin = false; s.films[i].built = true; s.films[i].group = "rebuilt" }
+            let first = !s.view.has_img_a
+            studio_start(mut s, mut rt, !first)
+            let secs = va_f(((now - rt.build_began).to_f64() / 1.0e9).to_f32(), 1u32)
+            studio_toast(mut s, if rt.build_began > 0u64 { "Rebuilt $film in $secs s" } else { "Built $film" }, false, now)
+        }
+        .Err { film, .. } => {
+            s.view.build_status = if s.view.has_img_a { "ready" } else { "error" }
+            let why = studio_blame(studio_log(std.path.join(rt.dir, "build.log")))
+            s.view.build_detail = why.clone()
+            studio_toast(mut s, "Did not build. $why", true, now)
+            rt.view.ui_dirty = true
+        }
+    }
+}
+
+/// Rebuilds when the film's source changes on disk.
+priv fn studio_watch(mut s: StudioState, mut rt: StudioRuntime, now: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    if now < rt.watch_due || s.source_path.len == 0 { return }
+    rt.watch_due = now + STUDIO_WATCH_EVERY
+    let stamp = studio_stamp(s.source_path)
+    if stamp == 0 || stamp == rt.source_ns { return }
+    studio_read_source(mut s, mut rt)
+    studio_rebuild(mut s, mut rt, now)
+}
+
+/// Renders the current frame and, for a worker seen for the first time, asks what it holds.
+priv fn studio_load(mut s: StudioState, mut rt: StudioRuntime, mut sh: ui.Window, now: u64)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    studio_size_view(mut s)
+    viewer_load_active(mut s.view, mut rt.view, mut sh)
+    if s.view.build_status == "error" && rt.view.worker.active && rt.view.worker.sets != rt.good {
+        // The film refused the edit; go back to the last one it took.
+        studio_toast(mut s, s.view.build_detail.clone(), true, now)
+        for p in mut s.params { p.value = p.initial.clone() }
+        for raw in rt.good { let _ = studio_assign(mut s, raw) }
+        studio_curve_load(mut s)
+        rt.view.worker.sets = rt.good.clone()
+        rt.view.content_dirty = true
+        rt.verify_due = now
+        return
+    }
+    if s.view.build_status == "error" && !rt.view.worker.active && rt.seen_pid >= 0 {
+        // The film's process died under us. Start it again once, with the same edits.
+        studio_toast(mut s, "${s.film} crashed and was restarted", true, now)
+        rt.seen_pid = -1
+        rt.view.content_dirty = true
+        return
+    }
+    if s.view.build_status != "error" { rt.good = rt.view.worker.sets.clone() }
+    if !rt.view.worker.active || rt.view.worker.pid == rt.seen_pid { return }
+    rt.seen_pid = rt.view.worker.pid
+    let last = s.mark_out
+    try {
+        let info = wc_parse_info(wc_parse_reply(worker_rpc(mut rt.view.worker, "{\"op\":\"info\"}", 15_000)?)?)?
+        s.film_w = info.width
+        s.film_h = info.height
+        let drawn = (s.view.win_w, s.view.win_h)
+        studio_size_view(mut s)
+        if drawn.0 != s.view.win_w || drawn.1 != s.view.win_h { rt.view.content_dirty = true }
+        studio_apply_describe(mut s, wc_parse_reply(worker_rpc(mut rt.view.worker, "{\"op\":\"describe\"}", 60_000)?)?)
+    } catch {
+        // A film built before `describe` existed still plays; it just has nothing to list.
+        Error { detail, .. } => studio_toast(mut s, "This build of ${s.film} predates Studio; press R to rebuild it ($detail)", true, now)
+    }
+    s.mark_out = if last == 0 || last >= studio_last_frame(s) { studio_last_frame(s) } else { last }
+    s.mark_in = std.num.min<u64>(s.mark_in, s.mark_out)
+    for raw in rt.asked { if !studio_assign(mut s, raw) { studio_toast(mut s, "${s.film} has no control for '$raw'", true, now) } }
+    rt.asked = []
+    studio_curve_load(mut s)
+    if studio_curve_now(s) is .Some(u) { s.probe_u = if u > 0.0 { u } else { 0.5 } }
+    let sets = studio_sets(s)
+    if sets.len() > 0 {
+        rt.view.worker.sets = move sets
+        rt.view.content_dirty = true
+    }
+    rt.verify_due = now
+}
+
+priv fn studio_run(mut s: StudioState, mut rt: StudioRuntime, task: StudioTask, now: u64)
+    needs { std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    if s.film.len == 0 || s.view.build_status == "building" { return }
+    let (program, lead) = studio_program(s, rt.self_bin)
+    try {
+        if task is .Verify {
+            studio_job_start(s, StudioCommand { program, lead, dir: rt.dir.clone() }, mut rt.check, task)?
+            rt.verify_due = 0
+            if s.report.verdict is .Unchecked { s.report.verdict = .Running }
+        } else {
+            if rt.task.active { studio_toast(mut s, "Still busy with the last one", true, now); return }
+            studio_job_start(s, StudioCommand { program, lead, dir: rt.dir.clone() }, mut rt.task, task)?
+            s.task = if task is .Render { "Rendering" } else { "Saving a still" }
+        }
+    } catch { Error { detail, .. } => studio_toast(mut s, detail, true, now) }
+    rt.view.ui_dirty = true
+}
+
+priv fn studio_poll_jobs(mut s: StudioState, mut rt: StudioRuntime, now: u64) needs { std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    if rt.verify_due > 0u64 && now >= rt.verify_due && !rt.check.active { studio_run(mut s, mut rt, .Verify, now) }
+    if studio_job_poll(mut rt.check) is .Some(_) {
+        s.report = studio_parse_report(studio_log(rt.check.log))
+        s.report.stale = rt.verify_due > 0u64
+        rt.view.ui_dirty = true
+    }
+    if studio_job_poll(mut rt.task) is .Some(done) {
+        s.task = ""
+        if done.ok { studio_toast(mut s, "Saved ${rt.task.out}", false, now) }
+        else { studio_toast(mut s, studio_blame(studio_log(rt.task.log)), true, now) }
+        rt.view.ui_dirty = true
+    } else if rt.task.active && rt.task.task is .Render {
+        let pct = studio_percent(studio_log(rt.task.log))
+        let label = if pct.len > 0 { "Rendering $pct%" } else { "Rendering" }
+        if label != s.task { s.task = move label; rt.view.ui_dirty = true }
+    }
+}
+
+/// Paints and presents one frame.
+priv fn studio_present(s: StudioState, mut rt: StudioRuntime, mut sh: ui.Window, headless: bool) needs { ui.WindowHost } {
+    studio_paint(s, StudioMedia { edited: rt.view.img_a, original: rt.original }, mut rt.ink)
+    sh.core.fb.clear()
+    for q in rt.ink.fb.quads { sh.core.fb.quads.push(q) }
+    for im in rt.ink.fb.images { sh.core.fb.images.push(im) }
+    for l in rt.ink.fb.strokes { sh.core.fb.strokes.push(l) }
+    for r in rt.ink.fb.runs { sh.core.fb.runs.push(r) }
+    for i in rt.ink.fb.icons { sh.core.fb.icons.push(i) }
+    let kind = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+    let bytes = rt.ink.bytes.view_of()
+    if headless { let _ = sh.flush_offscreen(bytes, kind, false) } else { let _ = sh.flush(bytes, kind, s.view.playing) }
+    rt.view.ui_dirty = false
+}
+
+/// Advances playback by wall time, skipping frames the film cannot keep up with.
+priv fn studio_play(mut s: StudioState, mut rt: StudioRuntime, elapsed: u64, mut owed: f64, now: u64) {
+    if !s.view.playing || s.view.total_frames < 2 { owed = 0.0; return }
+    let step = frame_step_ns(studio_fps(s)).to_f64()
+    owed += elapsed.to_f64() * s.speed.to_f64()
+    while owed >= step {
+        owed -= step
+        let .Some(f) = studio_next_frame(s, s.view.frame) else { s.view.playing = false; owed = 0.0; rt.view.ui_dirty = true; break }
+        s.view.frame = f
+        viewer_abort_progressive(mut s.view, rt.view, now)
+        viewer_mark_dirty(mut rt.view, true)
+    }
+}
+
+/// One turn of the loop after input: builds, jobs, playback, refinement, then pixels.
+priv fn studio_step(mut s: StudioState, mut rt: StudioRuntime, mut sh: ui.Window, held: bool, elapsed: u64, mut owed: f64)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    let now = std.sys.Clock.now()
+    studio_poll_build(mut s, mut rt, now)
+    studio_watch(mut s, mut rt, now)
+    studio_poll_jobs(mut s, mut rt, now)
+    studio_play(mut s, mut rt, elapsed, mut owed, now)
+    if s.view.has_3d && !s.view.playing && viewer_tick_orbit(mut s.view, rt.view, now, held) { viewer_mark_dirty(mut rt.view, true) }
+    if s.toast.len > 0 && now >= s.toast_until_ns { s.toast = ""; rt.view.ui_dirty = true }
+    // The probe under the curve only runs while someone is looking at it.
+    if s.tab is .Curves && s.right_open && s.hover_x > studio_layout(s).right.x {
+        s.probe_u += (elapsed.to_f64() / 1.0e9).to_f32() / (sc_window_s(s.curve) + 0.35)
+        if s.probe_u > 1.25 { s.probe_u = 0.0 }
+        rt.view.ui_dirty = true
+    }
+    if rt.view.content_dirty { studio_load(mut s, mut rt, mut sh, now) }
+    try {
+        rt.exposing = false
+        viewer_refresh_selection(s.view, mut rt.view, mut sh)?
+        studio_draw_original(mut s, mut rt, mut sh, now)?
+        if !held { studio_sharpen(mut s, mut rt, mut sh, now)? }
+    } catch { Error { detail, .. } => { s.compare = false; studio_toast(mut s, detail, true, now); rt.view.ui_dirty = true } }
+}
+
+/// Runs the interactive window until it closes.
+priv fn studio_loop(mut s: StudioState, mut rt: StudioRuntime, mut sh: ui.Window)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys, std.sys.Clock, ui.WindowHost, Host } {
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        VA_EV_BATCH, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let open = true
+    let p = StudioPointer {}
+    let last = std.sys.Clock.now()
+    let owed = 0.0f64
+    while open {
+        let held = ViewerPointer { drag: if studio_holding(p) { .Orbit } else { .Idle }, moved: p.moved }
+        let n = va_poll(mut sh, if rt.exposing { 0u64 } else { va_poll_wait_ms(s.view, rt.view, held, std.sys.Clock.now()) }, mut ev_buf)
+        let now = std.sys.Clock.now()
+        let drained: u64 = 0
+        while n > 0 && open {
+            for i in 0..n { studio_handle_event(mut s, mut rt, mut p, ev_buf.get(i), now, mut open) }
+            drained += n
+            if drained >= VA_DRAIN_MAX { break }
+            n = va_poll(mut sh, 0u64, mut ev_buf)
+        }
+        if !open { break }
+        let px = sh.pixel_size()
+        if px.w > 0u32 {
+            let k = px.w.to_f32() / std.num.max<f32>(1.0, s.win_w)
+            if std.f32.abs(k - s.scale) > 0.05 { s.scale = vo_clamp(k, 1.0, 3.0); viewer_mark_dirty(mut rt.view, true) }
+        }
+        let holding_view = p.act is .Stage && p.moved >= 3.0
+        studio_step(mut s, mut rt, mut sh, holding_view, now - last, mut owed)
+        last = now
+        if rt.clip.len > 0 {
+            if !sh.clipboard_write(rt.clip) { studio_toast(mut s, "The clipboard refused it", true, now) }
+            rt.clip = ""
+        }
+        let act = studio_hit(rt.ink.hits, s.hover_x, s.hover_y).act
+        let _ = sh.set_cursor(if act is .ResizeTime { .ResizeNS } else if act is .DragSplit { .ResizeEW } else { .Default })
+        if rt.view.ui_dirty { studio_present(s, mut rt, mut sh, false) }
+    }
+}
+
+priv fn studio_close(mut rt: StudioRuntime) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    worker_stop(mut rt.view.worker)
+    worker_stop(mut rt.base)
+    build_job_cancel(mut rt.view.build)
+    if rt.check.active { wc_reap(rt.check.pid, 0) }
+    if rt.task.active { wc_reap(rt.task.pid, 0) }
+}

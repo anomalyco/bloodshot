@@ -1,0 +1,338 @@
+/// What Bloodshot Studio hands back: `--set` flags, a `params.json`, a patch that moves the edited
+/// values into the film's own source, and a brief an agent can act on. The film's `.blood` file is
+/// the only project file, so a patch touches one literal per edited control and nothing else, and a
+/// control it cannot find exactly once is reported instead of guessed at.
+namespace bloodshot
+
+/// Replacement of source bytes `from..to` with `text`.
+priv struct StudioEdit { from: u64, to: u64, text: str }
+
+priv struct StudioSourcePatch {
+    /// Unified diff against `source_path`, ready for `git apply`.
+    diff: str = ""
+    /// Controls whose default was not found exactly once.
+    missing: Vec<str> = []
+}
+
+priv fn studio_command(s: StudioState) -> str {
+    for f in s.films { if f.name == s.film && f.builtin { return "bloodshot demo ${s.film}" } }
+    "./target/${s.film}"
+}
+
+/// `s` quoted for a POSIX shell when it needs to be.
+priv fn studio_shell(s: str) -> str {
+    for i in 0..s.len {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '=' || c == '.' || c == '-' || c == '+' || c == '/'
+        if !plain { return "'${s.replace("'", "'\\''")}'" }
+    }
+    s.clone()
+}
+
+/// `--set a=1 --set b=2`, or an empty string when nothing is edited.
+priv fn studio_flags(s: StudioState) -> str {
+    let out = ""
+    for a in studio_sets(s) {
+        if out.len > 0 { out.push(" ") }
+        out.push("--set ${studio_shell(a)}")
+    }
+    out
+}
+
+/// The edited controls as a `--params-json` file.
+priv fn studio_params_json(s: StudioState) -> str {
+    let out = "{"
+    let first = true
+    for p in s.params {
+        if !sp_edited(p) { continue }
+        let bare = p.kind == "float" || p.kind == "integer" || p.kind == "bool"
+        let v = if bare { p.value.clone() } else if p.kind == "time" { std.json.encode("${p.value}ms") } else { std.json.encode(p.value) }
+        out.push(if first { "\n" } else { ",\n" })
+        first = false
+        out.push("  ${std.json.encode(p.name)}: $v")
+    }
+    out.push(if first { "}\n" } else { "\n}\n" })
+    out
+}
+
+// ── Source patch ───────────────────────────────────────────────────────────────────────────────
+
+/// Index just past the comment or string literal starting at `i`, or `i` when there is none.
+priv fn studio_skip(src: str, i: u64) -> u64 {
+    let n = src.len
+    if src.byte(i) == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+        let j = i
+        while j < n && src.byte(j) != '\n' { j += 1 }
+        return j
+    }
+    if src.byte(i) != '"' { return i }
+    let j = i + 1
+    while j < n && src.byte(j) != '"' { j += if src.byte(j) == '\\' { 2 } else { 1 } }
+    std.num.min<u64>(n, j + 1)
+}
+
+/// True when the code just before `i` is the field label `key:`.
+priv fn studio_after_key(src: str, i: u64, key: str) -> bool {
+    let e = i
+    while e > 0 && src.byte(e - 1) == ' ' { e -= 1 }
+    if e < key.len + 1 || src.byte(e - 1) != ':' || src[(e - 1 - key.len)..(e - 1)] != key { return false }
+    let b = if e > key.len + 1 { src.byte(e - key.len - 2) } else { ' ' }
+    b == ' ' || b == '\n' || b == '{' || b == ','
+}
+
+/// The byte ranges `(open, close)` of every `...Param { name: "<name>" ... }` in `src`.
+priv fn studio_param_blocks(src: str, name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let opens: Vec<u64> = []
+    let mine: Vec<bool> = []
+    let want = "\"$name\""
+    let i: u64 = 0
+    while i < src.len {
+        let j = studio_skip(src, i)
+        if j > i {
+            if opens.len() > 0 && src[i..j] == want && studio_after_key(src, i, "name") { mine[mine.len() - 1] = true }
+            i = j
+            continue
+        }
+        let c = src.byte(i)
+        if c == '{' {
+            opens.push(i)
+            mine.push(false)
+        } else if c == '}' && opens.len() > 0 {
+            let open = opens[opens.len() - 1]
+            let hit = mine[mine.len() - 1]
+            opens.truncate(opens.len() - 1)
+            mine.truncate(mine.len() - 1)
+            if hit && src[0..open].trim().ends_with("Param") { out.push((open, i)) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The value of field `key` directly inside the braces `open..close`.
+priv fn studio_field_range(src: str, open: u64, close: u64, key: str) -> Option<(u64, u64)> {
+    let depth: u64 = 0
+    let i = open + 1
+    let from: Option<u64> = .None
+    while i < close {
+        let j = studio_skip(src, i)
+        if j > i {
+            if from.is_none() || src.byte(i) == '"' { i = j; continue }
+        }
+        let c = src.byte(i)
+        if from is .Some(start) && depth == 0 && (c == ',' || c == '\n' || c == '/') {
+            return .Some((start, start + src[start..i].trim().len))
+        }
+        if c == '{' || c == '(' || c == '[' { depth += 1 }
+        else if (c == '}' || c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        else if from.is_none() && depth == 0 && c != ' ' && c != '\n' && studio_after_key(src, i, key) { from = .Some(i) }
+        i += 1
+    }
+    if from is .Some(start) { return .Some((start, start + src[start..close].trim().len)) }
+    .None
+}
+
+/// The Blood literal for a control's value, or `.None` when it has no safe spelling.
+priv fn studio_literal(p: StudioParam) -> Option<str> {
+    if p.kind == "time" || p.kind == "integer" || p.kind == "bool" { return .Some(p.value.clone()) }
+    if p.kind == "float" { return .Some(if p.value.contains(".") { p.value.clone() } else { "${p.value}.0" }) }
+    if p.kind == "ease" { return if parse_ease(p.value) is .Some(e) { .Some(ease_source(e)) } else { .None } }
+    if p.kind == "color" {
+        let .Some(rgb) = studio_rgb(p.value) else { return .None }
+        return .Some("ui.Color.srgb(${rgb[0]}u8, ${rgb[1]}u8, ${rgb[2]}u8, 1.0)")
+    }
+    if p.kind == "vec3" || p.value.contains("$") || p.value.contains("\\") { return .None }
+    .Some(std.json.encode(p.value))
+}
+
+/// Builds the patch that makes every edited value the film's new default.
+priv fn studio_source_patch(s: StudioState) -> StudioSourcePatch {
+    let out = StudioSourcePatch {}
+    let edits: Vec<StudioEdit> = []
+    for p in s.params {
+        if !sp_edited(p) { continue }
+        let blocks = studio_param_blocks(s.source_text, p.name)
+        let key = if p.kind == "time" { "default_ms" } else { "initial" }
+        let lit = studio_literal(p)
+        if blocks.len() != 1 || lit.is_none() { out.missing.push(p.name.clone()); continue }
+        let (open, close) = blocks[0]
+        let .Some(at) = studio_field_range(s.source_text, open, close, key) else { out.missing.push(p.name.clone()); continue }
+        if s.source_text[at.0..at.1].contains("\n") { out.missing.push(p.name.clone()); continue }
+        edits.push(StudioEdit { from: at.0, to: at.1, text: lit ?? "" })
+    }
+    if edits.len() > 0 { out.diff = studio_diff(s.source_path, s.source_text, edits) }
+    out
+}
+
+/// Unified diff of single-line `edits` with two lines of context.
+priv fn studio_diff(path: str, src: str, edits: Vec<StudioEdit>) -> str {
+    let olds: Vec<str> = []
+    let news: Vec<str> = []
+    let dirty: Vec<bool> = []
+    let start: u64 = 0
+    while start < src.len {
+        let end = start
+        while end < src.len && src.byte(end) != '\n' { end += 1 }
+        let line = src[start..end].clone()
+        let fresh = line.clone()
+        // Rightmost edit first, so earlier columns stay valid.
+        let limit = std.u64.MAX
+        loop {
+            let pick: Option<u64> = .None
+            for k in 0..edits.len() {
+                let e = edits[k]
+                if e.from < start || e.from >= end || e.from >= limit { continue }
+                if pick is .Some(b) && edits[b].from > e.from { continue }
+                pick = .Some(k)
+            }
+            let .Some(k) = pick else { break }
+            let e = edits[k]
+            fresh = "${fresh[0..(e.from - start)]}${e.text}${fresh[(e.to - start)..fresh.len]}"
+            limit = e.from
+        }
+        dirty.push(fresh != line)
+        olds.push(move line)
+        news.push(move fresh)
+        start = end + 1
+    }
+    let out = "--- a/$path\n+++ b/$path\n"
+    let n = olds.len()
+    let i: u64 = 0
+    while i < n {
+        if !dirty[i] { i += 1; continue }
+        let from = if i > 2 { i - 2 } else { 0 }
+        let to = i + 1
+        let gap: u64 = 0
+        while to < n && gap < 5 { if dirty[to] { gap = 0 } else { gap += 1 }; to += 1 }
+        to = std.num.min<u64>(n, to - gap + std.num.min<u64>(gap, 2))
+        out.push("@@ -${from + 1},${to - from} +${from + 1},${to - from} @@\n")
+        let k = from
+        while k < to {
+            if !dirty[k] { out.push(" ${olds[k]}\n"); k += 1; continue }
+            let end = k
+            while end < to && dirty[end] { end += 1 }
+            for q in k..end { out.push("-${olds[q]}\n") }
+            for q in k..end { out.push("+${news[q]}\n") }
+            k = end
+        }
+        i = to
+    }
+    out
+}
+
+// ── Colour controls ────────────────────────────────────────────────────────────────────────────
+
+/// `#RRGGBB` (alpha ignored) as bytes.
+priv fn studio_rgb(hex: str) -> Option<[u8; 3]> {
+    if !hex.starts_with("#") || hex.len < 7 { return .None }
+    let out: [u8; 3] = [0, 0, 0]
+    let _ = try { std.enc.hex_decode(hex[1..7], mut out)? } catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+/// Hue `0..1`, saturation and value of sRGB bytes.
+priv fn studio_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = rgb[0].to_f32() / 255.0; let g = rgb[1].to_f32() / 255.0; let b = rgb[2].to_f32() / 255.0
+    let hi = std.num.max<f32>(r, std.num.max<f32>(g, b))
+    let d = hi - std.num.min<f32>(r, std.num.min<f32>(g, b))
+    if !(d > 0.0) { return (0.0, 0.0, hi) }
+    let h = if hi == r { (g - b) / d + (if g < b { 6.0 } else { 0.0 }) } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    (h / 6.0, d / hi, hi)
+}
+
+priv fn studio_from_hsv(h: f32, s: f32, v: f32) -> str {
+    let out: [u8; 3] = [0, 0, 0]
+    for i in 0..3 {
+        let k = (5.0 - i.to_f32() * 2.0) + ui.clamp01(h) * 6.0
+        let m = k - std.f32.floor(k / 6.0) * 6.0
+        let f = vo_clamp(std.num.min<f32>(m, 4.0 - m), 0.0, 1.0)
+        out[i] = std.f32.floor((v - v * s * f) * 255.0 + 0.5).to_u8()
+    }
+    "#${std.enc.hex_str(out)}"
+}
+
+// ── Agent brief ────────────────────────────────────────────────────────────────────────────────
+
+priv fn studio_beat_at(s: StudioState, frame: u64) -> str {
+    let t = frame_to_ns(frame, studio_fps(s))
+    let out = ""
+    for b in s.view.beats { if b.at_ns <= t { out = b.name.clone() } }
+    out
+}
+
+/// Everything someone else needs to see this frame and change it: what is edited, what is pinned,
+/// the exact command that reproduces it, and the patch that keeps it.
+priv fn studio_brief(s: StudioState) -> str {
+    let f = s.view.frame
+    let t = frame_to_ns(f, studio_fps(s))
+    let title = if s.view.worker_title.len > 0 { s.view.worker_title.clone() } else { s.film.clone() }
+    let beat = studio_beat_at(s, f)
+    let out = "# $title: frame $f of ${s.view.total_frames} (${vh_timecode(t)}${if beat.len > 0 { ", beat $beat" } else { "" }})\n\n"
+    out.push("Film: ${s.film}${if s.source_path.len > 0 { " in ${s.source_path}" } else { "" }}\n")
+    out.push("Picture: ${s.film_w}x${s.film_h} at ${s.view.fps} fps, ${s.view.total_frames} frames\n")
+    let sets = studio_sets(s)
+    if sets.len() > 0 {
+        out.push("\n## Edited controls\n")
+        for p in s.params { if sp_edited(p) { out.push("- ${p.name}: ${p.initial} -> ${p.value}${if p.help.len > 0 { " (${p.help})" } else { "" }}\n") } }
+    }
+    if s.view.ann.pins.len() > 0 {
+        out.push("\n## Pins (x, y as fractions of the frame, origin top left)\n")
+        for pin in s.view.ann.pins {
+            out.push("${pin.id}. (${va_f(pin.u, 3u32)}, ${va_f(pin.v, 3u32)}) ${if pin.label.len > 0 { pin.label.clone() } else { "no note" }}\n")
+        }
+    }
+    if s.view.ann.selected is .Some(h) {
+        out.push("\n## Selected part\n")
+        out.push("draw ${h.draw_index}, mesh ${h.mesh_id}: albedo (${va_f(h.albedo.x, 3u32)}, ${va_f(h.albedo.y, 3u32)}, ${va_f(h.albedo.z, 3u32)}), ")
+        out.push("roughness ${va_f(h.roughness, 3u32)}, metallic ${va_f(h.metallic, 3u32)}\n")
+    }
+    if s.view.has_3d && orbit_is_modified(s.view.orbit) {
+        let o = s.view.orbit
+        out.push("\n## View\nOrbited for inspection only: yaw ${va_f(o.yaw, 1u32)}, elevation ${va_f(o.elevation, 1u32)}, distance ${va_f(o.distance, 2u32)}\n")
+    }
+    out.push("\n## Verifier\n${studio_verdict_line(s.report)}\n")
+    let flags = studio_flags(s)
+    let gap = if flags.len > 0 { " " } else { "" }
+    out.push("\n## Reproduce\n${studio_command(s)}$gap$flags --still ${s.film}_f$f.png --at f$f\n")
+    if s.source_text.len > 0 && sets.len() > 0 {
+        let patch = studio_source_patch(s)
+        if patch.diff.len > 0 { out.push("\n## Keep the edits\n```diff\n${patch.diff}```\n") }
+        for name in patch.missing { out.push("Set the default of $name by hand.\n") }
+    }
+    out
+}
+
+priv fn studio_verdict_line(r: StudioReport) -> str {
+    match r.verdict {
+        .Unchecked => "not run"
+        .Running => "running"
+        .Clean => if r.stale { "CLEAN before the latest edits" } else { "CLEAN" }
+        .Broken => "did not finish: ${r.first_detail}"
+        .Findings => {
+            let at = if r.first_frame is .Some(f) { " at frame $f" } else { "" }
+            "${r.total} findings, first$at: ${r.first_rule} ${r.first_detail}"
+        }
+    }
+}
+
+/// The text of the Source tab.
+priv fn studio_doc_text(s: StudioState) -> str {
+    match s.doc {
+        .Flags => {
+            let flags = studio_flags(s)
+            "${studio_command(s)}${if flags.len > 0 { " $flags" } else { "" }}"
+        }
+        .Json => studio_params_json(s)
+        .Agent => studio_brief(s)
+        .Diff => {
+            if s.source_text.len == 0 { return "The film's source is not next to this binary.\nOpen Studio from a checkout to see the edit in place." }
+            let patch = studio_source_patch(s)
+            if patch.diff.len == 0 && patch.missing.len() == 0 { return "No edits yet.\nChange a control and its new default appears here." }
+            let out = patch.diff
+            for name in patch.missing { out.push("Set the default of $name by hand.\n") }
+            out
+        }
+    }
+}
