@@ -27,7 +27,51 @@ priv fn movie_picture(stage: Stage, fb: ui.engine.FrameBuffers) -> [u64; 3] need
     [handle, ordinal, sample.plate.orientation.to_u64()]
 }
 
-priv fn CaptureShell.flush_pass(mut sh: CaptureShell, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
+/// Returns true when `q` is an unclipped, square-cornered, band-0 `QUAD_VIBRANCY` covering
+/// `[0, 0, w, h]` in logical points (matching `bloodshot_canvas_try_batch` in `src/linux/canvas.c`).
+priv fn covers_transparent_clear(q: ui.engine.QuadInst, w: f32, h: f32) -> bool {
+    if q.kind != ui.engine.QUAD_VIBRANCY || q.flags != 0u32 { return false }
+    let r = std.simd.f32x4.to_array(q.rect)
+    if !(r[0] <= 0.0 && r[1] <= 0.0 && r[0] + r[2] >= w && r[1] + r[3] >= h) { return false }
+    let c = std.simd.f32x4.to_array(q.clip)
+    if c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 || c[3] != 0.0 { return false }
+    let rad = std.simd.f16x4.to_array(q.radii)
+    rad[0].to_f32() == 0.0 && rad[1].to_f32() == 0.0 && rad[2].to_f32() == 0.0 && rad[3].to_f32() == 0.0
+}
+
+/// Prepends a full-surface band-0 `QUAD_VIBRANCY` in place so Windows headless D3D12 targets
+/// (which clear to opaque `srgb(22, 22, 24)`) punch to `(0, 0, 0, 0)` before any pass ink draws.
+/// Caps at `GPU_MAX_QUADS` so a full buffer never reallocates past the renderer limit.
+priv fn prepend_transparent_clear(mut quads: Vec<ui.engine.QuadInst>, w: f32, h: f32) {
+    if !(w > 0.0 && h > 0.0) { return }
+    let n = quads.len()
+    if n > 0 && covers_transparent_clear(quads[0], w, h) { return }
+    let clear = ui.engine.quad(
+        ui.Rect.new(0.0, 0.0, w, h), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
+        0u32, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+    )
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    let keep = std.num.min<u64>(n, cap - 1)
+    if n < cap {
+        quads.push(clear)
+    } else if n > cap {
+        quads.truncate(cap)
+    }
+    let i = keep
+    while i > 0 {
+        i -= 1
+        let prev = quads[i]
+        quads[i + 1] = prev
+    }
+    quads[0] = clear
+}
+
+priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
+    // Windows headless D3D12 has no post-pass clear hook and clears to opaque dark gray.
+    // Use `spec` logical points rather than the window size because 4x keeps a 1x1 host window.
+    if std.os.target_os() == 2u8 {
+        prepend_transparent_clear(mut sh.window.core.fb.quads, spec.logical_w(), spec.logical_h())
+    }
     if sh.target_4x == 0 {
         return sh.window.flush_offscreen(bytes, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
     }
@@ -46,7 +90,8 @@ priv fn CaptureShell.flush_pass(mut sh: CaptureShell, bytes: [u8]) -> u64 needs 
 }
 
 // Only armed canvas passes can be batched. Flat PNGs need the window's own render target.
-priv fn CaptureShell.flush_canvas(mut sh: CaptureShell, bytes: [u8], picture: [u64]) needs { ui.WindowHost, Host } {
+// Run `canvas_try_batch` before `flush_pass` so any caller-supplied replacement tint stays at index 0.
+priv fn CaptureShell.flush_canvas(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8], picture: [u64]) needs { ui.WindowHost, Host } {
     if sh.target_4x == 0 {
         let other = sh.window.core.fb.icons.len() + sh.window.core.fb.runs.len() + sh.window.core.fb.glyphs.len()
             + sh.window.core.fb.strokes.len() + sh.window.core.fb.clips.len()
@@ -56,7 +101,7 @@ priv fn CaptureShell.flush_canvas(mut sh: CaptureShell, bytes: [u8], picture: [u
         )
         if batched != 0 { return }
     }
-    let us = sh.flush_pass(bytes)
+    let us = sh.flush_pass(spec, bytes)
     if sh.target_4x == 0 {
         if std.os.target_os() == 1u8 && (us == 0u64 || ui.WindowHost.gpu_fence(sh.window.host_handle(), 0u64) != 0u64) {
             sh.late_flush = true
@@ -202,7 +247,7 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
     let no_picture: [u64; 3] = [0; 3]
     if !reused {
         if stage.particle_queue.active() { stage.particle_queue.arm(0)? }
-        sh.flush_canvas(slab.v.decl.bytes.view_of(), no_picture)
+        sh.flush_canvas(spec, slab.v.decl.bytes.view_of(), no_picture)
     }
 
     for li in 0..n_layers {
@@ -220,7 +265,7 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
                 fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas adjustment arm failed"))
             }
             sh.window.core.fb.clear()
-            sh.flush_canvas(slab.v.decl.bytes.view_of(), no_picture)
+            sh.flush_canvas(spec, slab.v.decl.bytes.view_of(), no_picture)
             continue
         }
         let pass = bloodshot.gpu.LayerPass.Layer { index: li }
@@ -266,7 +311,7 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
         if puppet is .Some(job) { arm_puppet(stage.puppets, job)? }
         // The empty UI flush clears the target and supplies its command buffer.
         if mesh_count != 0 { sh.window.core.fb.clear() } else { copy_fb_into(fb, mut sh.window.core.fb) }
-        sh.flush_canvas(slab.v.decl.bytes.view_of(), picture)
+        sh.flush_canvas(spec, slab.v.decl.bytes.view_of(), picture)
         if mesh_count != 0 && Host.canvas_mesh_complete() == 0 {
             fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "oversized project triangle draw failed"))
         }
@@ -277,7 +322,7 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
         if Host.canvas_arm_hud() == 0 {
             fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas HUD arm failed"))
         }
-        sh.flush_canvas(slab.v.decl.bytes.view_of(), no_picture)
+        sh.flush_canvas(spec, slab.v.decl.bytes.view_of(), no_picture)
     }
 
     if Host.canvas_finish() == 0 {
@@ -341,7 +386,7 @@ priv fn export_scene_png<Rig: Painter>(
     let _ = project_mesh_count(stage, fb, bloodshot.gpu.LayerPass.All, false)?
     bind_video_samples(mut sh.window, sh.target_4x, stage.videos.view_of())?
     copy_fb_into(fb, mut sh.window.core.fb)
-    let _ = sh.flush_pass(slab.v.decl.bytes.view_of())
+    let _ = sh.flush_pass(spec, slab.v.decl.bytes.view_of())
     let tmp = staged_png_path(out_path, "PNG")?
     let saved = if sh.target_4x != 0 { Host.canvas_4x_png(sh.target_4x, tmp) != 0 } else { sh.window.screenshot(tmp) }
     publish_staged_png(saved, tmp, out_path, "PNG")?
@@ -594,4 +639,64 @@ test "bloodshot: Metal canvas and frame hash agree on default, blend-only change
         assert hashes[0] == hashes[1] && hashes[1] != hashes[2]
         assert hashes[3] != hashes[4]
     }
+}
+
+test "bloodshot.capture: prepend_transparent_clear inserts once, preserves order, and respects cap" {
+    let red = ui.Color.from_rgb(0xff0000u32, 1.0)
+    let black = ui.Color.from_rgb(0u32, 1.0)
+    let clear = ui.Color.clear()
+    let quads: Vec<ui.engine.QuadInst> = []
+    prepend_transparent_clear(mut quads, 160.0, 96.0)
+    assert quads.len() == 1 && covers_transparent_clear(quads[0], 160.0, 96.0)
+    // Idempotent when index 0 already punches the full surface.
+    prepend_transparent_clear(mut quads, 160.0, 96.0)
+    assert quads.len() == 1
+
+    // Preserves a caller-supplied full-surface tinted replacement quad without duplicating it.
+    quads.clear()
+    quads.push(ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
+        0u32, 0.0, 0.0, black, clear, 0.0, 0.0, 0.0, 1.0))
+    prepend_transparent_clear(mut quads, 160.0, 96.0)
+    assert quads.len() == 1
+    assert std.simd.f16x4.to_array(quads[0].fill)[3].to_f32() == 1.0
+
+    // Partial, clipped, rounded, or non-zero-band vibrancy quads still get a leading clear.
+    let partial = ui.engine.quad(ui.Rect.new(0.0, 0.0, 80.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
+        0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
+    let clipped = ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.new(0.0, 0.0, 10.0, 10.0),
+        ui.engine.QUAD_VIBRANCY, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
+    let rounded = ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
+        0u32, 4.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
+    let banded = ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
+        1u32 << ui.engine.QUAD_OVERLAY_BAND_SHIFT, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
+    assert !covers_transparent_clear(partial, 160.0, 96.0)
+    assert !covers_transparent_clear(clipped, 160.0, 96.0)
+    assert !covers_transparent_clear(rounded, 160.0, 96.0)
+    assert !covers_transparent_clear(banded, 160.0, 96.0)
+
+    // Shifts existing quads right in order without disturbing their geometry.
+    quads.clear()
+    quads.push(ui.engine.quad(ui.Rect.new(10.0, 0.0, 5.0, 5.0), ui.Rect.zero(), ui.engine.QUAD_RECT,
+        0u32, 0.0, 0.0, red, clear, 0.0, 0.0, 0.0, 1.0))
+    quads.push(ui.engine.quad(ui.Rect.new(20.0, 0.0, 5.0, 5.0), ui.Rect.zero(), ui.engine.QUAD_RECT,
+        0u32, 0.0, 0.0, black, clear, 0.0, 0.0, 0.0, 1.0))
+    prepend_transparent_clear(mut quads, 160.0, 96.0)
+    assert quads.len() == 3 && covers_transparent_clear(quads[0], 160.0, 96.0)
+    assert std.simd.f32x4.to_array(quads[1].rect)[0] == 10.0
+    assert std.simd.f32x4.to_array(quads[2].rect)[0] == 20.0
+
+    // Caps at GPU_MAX_QUADS when the buffer is already full.
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    quads.clear()
+    quads.reserve(cap)
+    for i in 0..cap {
+        quads.push(ui.engine.quad(ui.Rect.new(i.to_f32(), 0.0, 1.0, 1.0), ui.Rect.zero(), ui.engine.QUAD_RECT,
+            0u32, 0.0, 0.0, red, clear, 0.0, 0.0, 0.0, 1.0))
+    }
+    let before = std.perf.heap_allocs()
+    prepend_transparent_clear(mut quads, 160.0, 96.0)
+    assert std.perf.heap_allocs() == before
+    assert quads.len() == cap && covers_transparent_clear(quads[0], 160.0, 96.0)
+    assert std.simd.f32x4.to_array(quads[1].rect)[0] == 0.0
+    assert std.simd.f32x4.to_array(quads[cap - 1].rect)[0] == (cap - 2).to_f32()
 }
