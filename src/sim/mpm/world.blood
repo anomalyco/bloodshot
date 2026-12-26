@@ -1,0 +1,597 @@
+/// Unified 3D Moving Least Squares Material Point Method (MLS-MPM, Hu et al.
+/// 2018, *ACM TOG* 37(4)) solver in pure Blood.
+///
+/// Uses quadratic B-spline APIC P2G/G2P transfers, fused affine-momentum stress
+/// `-(4 * dt / dx^2) * V_p0 * P * F_E^T`, CFL-adaptive substepping, active-AABB
+/// grid updates, Coulomb-friction domain and moving-solid SDF colliders (reusing
+/// `LiquidShape` and `RigidQuat`), and direct export to tinted motion-blurred
+/// `SphereCloud3D` (`Droplet`) and `LiquidParticle` (for `surface_liquid`).
+///
+/// All quantities use SI units in right-handed Y-up space (m, kg, s, Pa, rad).
+/// Completely deterministic with zero I/O or wall-clock entropy.
+namespace bloodshot
+
+/// Long-lived configuration for `MpmWorld` (sanitized on construction).
+pub struct MpmConfig {
+    /// World-space minimum corner of the Eulerian grid (m).
+    pub origin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Grid node counts along X, Y, Z (each clamped to `>= 8`).
+    pub nx: u32 = 32
+    pub ny: u32 = 32
+    pub nz: u32 = 32
+    /// Uniform grid spacing (m, clamped to `>= 1e-4`).
+    pub dx: f32 = 0.02
+    /// Body acceleration (m/s^2).
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Target CFL number for adaptive substepping (clamped to `[0.05, 0.5]`).
+    pub cfl: f32 = 0.35
+    /// Maximum substeps taken in a single `MpmWorld.step` call.
+    pub max_substeps: u32 = 256
+    /// Upper cap on a single substep duration (s).
+    pub max_dt: f32 = 2.0e-3
+    /// Seeded particles per cell axis (`1..=4`; `2` gives 8 particles/cell).
+    pub particles_per_axis: u32 = 2
+    /// Hard cap on live particles.
+    pub max_particles: u64 = 500_000
+    /// Coulomb friction coefficient on domain walls and floor (`>= 0`).
+    pub boundary_friction: f32 = 0.6
+    /// If `true`, the `-Y` floor enforces zero velocity (no-slip sticky).
+    pub floor_sticky: bool = false
+    /// Thickness of the domain boundary-condition band in grid nodes (`2..=6`).
+    pub boundary_pad: u32 = 3
+    /// `to_sphere_cloud` grain radius as a fraction of sub-cell spacing `dx / ppa`.
+    pub grain_radius_scale: f32 = 0.55
+    /// Deterministic per-grain linear-RGB tint variation amplitude (`0..=0.5`).
+    pub grain_tint_jitter: f32 = 0.16
+    /// Deterministic SplitMix64 PRNG seed.
+    pub seed: u64 = 0x6a09_e667_f3bc_c909
+}
+
+/// Static or moving rigid obstacle coupled via SDF and Coulomb friction.
+pub struct MpmCollider {
+    /// Caller-chosen identifier.
+    pub id: u32 = 0
+    pub shape: LiquidShape = .Sphere { radius: 0.05 }
+    pub pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rot: RigidQuat = RigidQuat {}
+    pub linear_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Coulomb friction coefficient (`>= 0`; `0` is free-slip).
+    pub friction: f32 = 0.5
+    /// If `true`, contacting material matches the collider's surface velocity.
+    pub sticky: bool = false
+}
+
+/// One Lagrangian MPM material point (SI units).
+/// `fe` and `c` are row-major `f64` 3x3 matrices for the elastic deformation
+/// gradient `F_E` and APIC affine velocity-gradient `C_p` (1/s).
+pub struct MpmParticle {
+    pub pos: V3
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Particle mass (kg). Values `<= 0` are derived from `vol0 * density` on push.
+    pub mass: f32 = 0.0
+    /// Rest volume `V_p^0` (m^3). Values `<= 0` default to `(dx / ppa)^3` on push.
+    pub vol0: f32 = 0.0
+    /// Plastic volume ratio `J_p = det(F_P)` (`1.0` at rest).
+    pub jp: f32 = 1.0
+    pub material: MpmMaterial = .Sand {
+        youngs_pa: 3.0e5,
+        poisson: 0.2,
+        density: 1600.0,
+        friction_angle_rad: 0.57595865,
+        cohesion_pa: 0.0,
+        tint: V3 { x: 0.76, y: 0.62, z: 0.40 },
+    }
+    /// Scene-linear RGB grain tint multiplier in `[0, 1]` for `to_sphere_cloud`.
+    pub tint: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub fe: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    pub c: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Per-step solver diagnostics returned by `MpmWorld.step` (40 bytes, `Copy`).
+@derive(Copy)
+pub struct MpmStats {
+    pub particle_count: u64 = 0
+    pub active_nodes: u64 = 0
+    pub substeps: u32 = 0
+    pub max_speed: f32 = 0.0
+    pub kinetic_energy: f32 = 0.0
+    pub mean_jp: f32 = 1.0
+    pub substep_dt: f32 = 0.0
+    pub time: f32 = 0.0
+}
+
+/// Inclusive active grid-node bounding box touched during the latest P2G pass.
+@derive(Copy)
+priv struct MpmGridBounds {
+    priv min_i: u64
+    priv min_j: u64
+    priv min_k: u64
+    priv max_i: u64
+    priv max_j: u64
+    priv max_k: u64
+}
+
+/// Deterministic 3D MLS-MPM continuum solver.
+pub struct MpmWorld {
+    priv cfg: MpmConfig
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    priv pad: u64
+    priv dx: f64
+    priv inv_dx: f64
+    priv time: f64
+    priv rng: u64
+    priv parts: Vec<MpmParticle>
+    priv colliders: Vec<MpmCollider>
+    priv grid_m: Vec<f64>
+    priv grid_vx: Vec<f64>
+    priv grid_vy: Vec<f64>
+    priv grid_vz: Vec<f64>
+}
+
+/// Signed distance to a `LiquidShape` in its local frame (`< 0` inside solid).
+priv fn continuum_shape_sdf(shape: LiquidShape, p: V3) -> f32 {
+    match shape {
+        .Box { half } => {
+            let qx = std.f32.abs(p.x) - std.num.max<f32>(half.x, 1.0e-6)
+            let qy = std.f32.abs(p.y) - std.num.max<f32>(half.y, 1.0e-6)
+            let qz = std.f32.abs(p.z) - std.num.max<f32>(half.z, 1.0e-6)
+            let ox = std.num.max<f32>(qx, 0.0)
+            let oy = std.num.max<f32>(qy, 0.0)
+            let oz = std.num.max<f32>(qz, 0.0)
+            let inside = std.num.min<f32>(std.num.max<f32>(qx, std.num.max<f32>(qy, qz)), 0.0)
+            std.f32.sqrt(ox * ox + oy * oy + oz * oz) + inside
+        }
+        .Sphere { radius } => p.length() - std.num.max<f32>(radius, 1.0e-6)
+        .Cylinder { radius, half_height } => {
+            let qx = std.f32.sqrt(p.x * p.x + p.z * p.z) - std.num.max<f32>(radius, 1.0e-6)
+            let qy = std.f32.abs(p.y) - std.num.max<f32>(half_height, 1.0e-6)
+            let ox = std.num.max<f32>(qx, 0.0)
+            let oy = std.num.max<f32>(qy, 0.0)
+            std.num.min<f32>(std.num.max<f32>(qx, qy), 0.0) + std.f32.sqrt(ox * ox + oy * oy)
+        }
+        .HollowCylinder { inner_radius, wall, height, floor_thickness } => {
+            let r_in = std.num.max<f32>(inner_radius, 1.0e-5)
+            let h = std.num.max<f32>(height, 1.0e-5)
+            let ft = clamp_f32(floor_thickness, 1.0e-5, h)
+            let r = std.f32.sqrt(p.x * p.x + p.z * p.z)
+            let half_h = 0.5 * h
+            let qx = r - (r_in + std.num.max<f32>(wall, 1.0e-5))
+            let qy = std.f32.abs(p.y - half_h) - half_h
+            let ox = std.num.max<f32>(qx, 0.0)
+            let oy = std.num.max<f32>(qy, 0.0)
+            let d_outer = std.num.min<f32>(std.num.max<f32>(qx, qy), 0.0) + std.f32.sqrt(ox * ox + oy * oy)
+            let cx = r - r_in
+            let cy = ft - p.y
+            let cox = std.num.max<f32>(cx, 0.0)
+            let coy = std.num.max<f32>(cy, 0.0)
+            let d_cav = std.num.min<f32>(std.num.max<f32>(cx, cy), 0.0) + std.f32.sqrt(cox * cox + coy * coy)
+            std.num.max<f32>(d_outer, -d_cav)
+        }
+        .Plane { normal, offset } => vector_unit_or(normal, v3(0.0, 1.0, 0.0)).dot(p) - offset
+        .Sdf { sample } => {
+            let d = sample(p)
+            if std.f32.is_finite(d) { d } else { 1.0 }
+        }
+    }
+}
+
+/// Outward unit normal of a `LiquidShape` in local space.
+priv fn continuum_shape_normal(shape: LiquidShape, p: V3, eps: f32) -> V3 {
+    match shape {
+        .Sphere { .. } => vector_unit_or(p, v3(0.0, 1.0, 0.0))
+        .Plane { normal, .. } => vector_unit_or(normal, v3(0.0, 1.0, 0.0))
+        _ => {
+            let e = std.num.max<f32>(eps, 1.0e-5)
+            let gx = continuum_shape_sdf(shape, v3(p.x + e, p.y, p.z)) - continuum_shape_sdf(shape, v3(p.x - e, p.y, p.z))
+            let gy = continuum_shape_sdf(shape, v3(p.x, p.y + e, p.z)) - continuum_shape_sdf(shape, v3(p.x, p.y - e, p.z))
+            let gz = continuum_shape_sdf(shape, v3(p.x, p.y, p.z + e)) - continuum_shape_sdf(shape, v3(p.x, p.y, p.z - e))
+            vector_unit_or(v3(gx, gy, gz), v3(0.0, 1.0, 0.0))
+        }
+    }
+}
+
+@inline
+priv fn continuum_collider_sdf(c: MpmCollider, p_world: V3) -> f32 {
+    let p_local = c.rot.normalized().inv_rotate(p_world.sub(c.pos))
+    continuum_shape_sdf(c.shape, p_local)
+}
+
+@inline
+priv fn continuum_collider_normal(c: MpmCollider, p_world: V3, eps: f32) -> V3 {
+    let q = c.rot.normalized()
+    let p_local = q.inv_rotate(p_world.sub(c.pos))
+    q.rotate(continuum_shape_normal(c.shape, p_local, eps))
+}
+
+@inline
+priv fn continuum_collider_vel(c: MpmCollider, p_world: V3) -> V3 {
+    c.linear_vel.add(c.angular_vel.cross(p_world.sub(c.pos)))
+}
+
+/// Conservative upper bound on a collider's surface speed for CFL sizing.
+priv fn continuum_collider_max_speed(c: MpmCollider) -> f64 {
+    let v_lin = c.linear_vel.length().to_f64()
+    let w = c.angular_vel.length().to_f64()
+    let r = match c.shape {
+        .Box { half } => half.length().to_f64()
+        .Sphere { radius } => std.f64.max(radius.to_f64(), 0.0)
+        .Cylinder { radius, half_height } => {
+            let rr = radius.to_f64()
+            let hh = half_height.to_f64()
+            std.f64.sqrt(rr * rr + hh * hh)
+        }
+        .HollowCylinder { inner_radius, wall, height, .. } => {
+            let rr = (inner_radius + wall).to_f64()
+            let hh = height.to_f64()
+            std.f64.sqrt(rr * rr + hh * hh)
+        }
+        .Plane { .. } => 0.0
+        .Sdf { .. } => 0.5
+    }
+    let s = v_lin + w * r
+    if std.f64.is_finite(s) { s } else { 0.0 }
+}
+
+/// Apply sticky or Coulomb-friction contact response (Stomakhin et al. 2013 §4.2).
+@inline
+priv fn continuum_resolve_velocity(
+    v: MpmVec3d,
+    v_co: MpmVec3d,
+    n: MpmVec3d,
+    mu: f64,
+    sticky: bool,
+) -> MpmVec3d {
+    if sticky { return v_co }
+    let rx = v.x - v_co.x
+    let ry = v.y - v_co.y
+    let rz = v.z - v_co.z
+    let vn = rx * n.x + ry * n.y + rz * n.z
+    if vn >= 0.0 { return v }
+    let tx = rx - vn * n.x
+    let ty = ry - vn * n.y
+    let tz = rz - vn * n.z
+    let vt_len = std.f64.sqrt(tx * tx + ty * ty + tz * tz)
+    let limit = -mu * vn
+    if vt_len <= limit || vt_len <= 1.0e-15 {
+        v_co
+    } else {
+        let scale = 1.0 - limit / vt_len
+        vec3d_new(v_co.x + tx * scale, v_co.y + ty * scale, v_co.z + tz * scale)
+    }
+}
+
+/// Create a new empty `MpmWorld` from `config` (sanitizing invalid parameters).
+pub fn MpmWorld.new(config: MpmConfig) -> MpmWorld {
+    let cfg = config.clone()
+    cfg.boundary_pad = std.num.clamp<u32>(cfg.boundary_pad, 2, 6)
+    let min_n = std.num.max<u32>(8, cfg.boundary_pad * 2 + 4)
+    cfg.nx = std.num.max<u32>(cfg.nx, min_n)
+    cfg.ny = std.num.max<u32>(cfg.ny, min_n)
+    cfg.nz = std.num.max<u32>(cfg.nz, min_n)
+    if !(cfg.dx >= 1.0e-4) || !std.f32.is_finite(cfg.dx) { cfg.dx = 0.02 }
+    if !sphere_v3_finite(cfg.origin) { cfg.origin = v3(0.0, 0.0, 0.0) }
+    if !sphere_v3_finite(cfg.gravity) { cfg.gravity = v3(0.0, -9.81, 0.0) }
+    cfg.cfl = if std.f32.is_finite(cfg.cfl) { clamp_f32(cfg.cfl, 0.05, 0.5) } else { 0.35 }
+    cfg.max_substeps = std.num.max<u32>(cfg.max_substeps, 1)
+    if !(cfg.max_dt > 1.0e-7) || !std.f32.is_finite(cfg.max_dt) { cfg.max_dt = 2.0e-3 }
+    cfg.particles_per_axis = std.num.clamp<u32>(cfg.particles_per_axis, 1, 4)
+    if !(cfg.boundary_friction >= 0.0) || !std.f32.is_finite(cfg.boundary_friction) {
+        cfg.boundary_friction = 0.6
+    }
+    if !(cfg.grain_radius_scale > 0.01) || !std.f32.is_finite(cfg.grain_radius_scale) {
+        cfg.grain_radius_scale = 0.55
+    }
+    cfg.grain_tint_jitter = if std.f32.is_finite(cfg.grain_tint_jitter) {
+        clamp_f32(cfg.grain_tint_jitter, 0.0, 0.5)
+    } else {
+        0.16
+    }
+    let seed = if cfg.seed == 0 { 0x6a09_e667_f3bc_c909u64 } else { cfg.seed }
+    let nx = cfg.nx.to_u64()
+    let ny = cfg.ny.to_u64()
+    let nz = cfg.nz.to_u64()
+    let nn = nx * ny * nz
+    let dx = cfg.dx.to_f64()
+    let pad = cfg.boundary_pad.to_u64()
+    MpmWorld {
+        cfg, nx, ny, nz, pad, dx, inv_dx: 1.0 / dx,
+        time: 0.0, rng: seed,
+        parts: [], colliders: [],
+        grid_m: Vec.filled<f64>(nn, 0.0),
+        grid_vx: Vec.filled<f64>(nn, 0.0),
+        grid_vy: Vec.filled<f64>(nn, 0.0),
+        grid_vz: Vec.filled<f64>(nn, 0.0),
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn MpmWorld.mix_u64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+@inline
+priv fn MpmWorld.next_u64(mut world: MpmWorld) -> u64 {
+    world.rng = world.rng + 0x9e37_79b9_7f4a_7c15u64
+    let z = world.rng
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+@inline
+priv fn MpmWorld.next_f32(mut world: MpmWorld) -> f32 {
+    let bits = (world.next_u64() >> 40u64).to_u32()
+    bits.to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn MpmWorld.sub_spacing(world: MpmWorld) -> f32 {
+    world.cfg.dx / world.cfg.particles_per_axis.to_f32()
+}
+
+@inline
+priv fn MpmWorld.nominal_vol(world: MpmWorld) -> f32 {
+    let h = world.sub_spacing()
+    h * h * h
+}
+
+priv fn MpmWorld.inside_any_collider(world: MpmWorld, p: V3) -> bool {
+    for c in world.colliders {
+        if continuum_collider_sdf(c, p) < 0.0 { return true }
+    }
+    false
+}
+
+priv fn MpmWorld.in_interior(world: MpmWorld, p: V3) -> bool {
+    let lo = (world.pad.to_f64() - 0.5) * world.dx
+    let hix = ((world.nx - 1 - world.pad).to_f64() + 0.5) * world.dx
+    let hiy = ((world.ny - 1 - world.pad).to_f64() + 0.5) * world.dx
+    let hiz = ((world.nz - 1 - world.pad).to_f64() + 0.5) * world.dx
+    let rx = (p.x - world.cfg.origin.x).to_f64()
+    let ry = (p.y - world.cfg.origin.y).to_f64()
+    let rz = (p.z - world.cfg.origin.z).to_f64()
+    rx >= lo && rx <= hix && ry >= lo && ry <= hiy && rz >= lo && rz <= hiz
+}
+
+priv fn MpmWorld.sample_grain_tint(mut world: MpmWorld, mat: MpmMaterial) -> V3 {
+    let base = continuum_base_tint(mat)
+    let j = world.cfg.grain_tint_jitter
+    if j <= 0.0 { return base }
+    let u0 = world.next_f32() * 2.0 - 1.0
+    let u1 = world.next_f32() * 2.0 - 1.0
+    let u2 = world.next_f32()
+    let val = 1.0 + u0 * j
+    let hue = u1 * j * 0.35
+    let fleck = if continuum_is_sand(mat) && u2 > 0.94 { 0.14 * (j / 0.16) } else { 0.0 }
+    v3(
+        clamp_f32(base.x * (val + hue) + fleck, 0.0, 1.0),
+        clamp_f32(base.y * val + fleck * 0.92, 0.0, 1.0),
+        clamp_f32(base.z * (val - hue) + fleck * 0.78, 0.0, 1.0),
+    )
+}
+
+/// Append a static or moving collider and return its slot index for `set_collider`.
+pub fn MpmWorld.push_collider(mut world: MpmWorld, collider: MpmCollider) -> u32 {
+    let slot = world.colliders.len().to_u32()
+    let c = collider.clone()
+    if !std.f32.is_finite(c.friction) || c.friction < 0.0 { c.friction = 0.0 }
+    if !sphere_v3_finite(c.pos) { c.pos = v3(0.0, 0.0, 0.0) }
+    if !sphere_v3_finite(c.linear_vel) { c.linear_vel = v3(0.0, 0.0, 0.0) }
+    if !sphere_v3_finite(c.angular_vel) { c.angular_vel = v3(0.0, 0.0, 0.0) }
+    c.rot = c.rot.normalized()
+    world.colliders.push(move c)
+    slot
+}
+
+/// Replace the collider at `slot` (e.g. updated pose/velocity each frame).
+pub fn MpmWorld.set_collider(mut world: MpmWorld, slot: u32, collider: MpmCollider) {
+    let idx = slot.to_u64()
+    if idx >= world.colliders.len() { return }
+    let c = collider.clone()
+    if !std.f32.is_finite(c.friction) || c.friction < 0.0 { c.friction = 0.0 }
+    if !sphere_v3_finite(c.pos) { c.pos = v3(0.0, 0.0, 0.0) }
+    if !sphere_v3_finite(c.linear_vel) { c.linear_vel = v3(0.0, 0.0, 0.0) }
+    if !sphere_v3_finite(c.angular_vel) { c.angular_vel = v3(0.0, 0.0, 0.0) }
+    c.rot = c.rot.normalized()
+    world.colliders[idx] = move c
+}
+
+/// Append a single `MpmParticle` if finite, inside the interior domain, outside
+/// existing colliders, and below `max_particles`.
+pub fn MpmWorld.push_particle(mut world: MpmWorld, p: MpmParticle) {
+    if world.parts.len() >= world.cfg.max_particles { return }
+    if !sphere_v3_finite(p.pos) || !sphere_v3_finite(p.vel) { return }
+    if !world.in_interior(p.pos) || world.inside_any_collider(p.pos) { return }
+    let out = p.clone()
+    let v_nom = world.nominal_vol()
+    if !(out.vol0 > 0.0) || !std.f32.is_finite(out.vol0) { out.vol0 = v_nom }
+    if !(out.mass > 0.0) || !std.f32.is_finite(out.mass) {
+        out.mass = out.vol0 * continuum_density(out.material)
+    }
+    if !(out.jp > 0.0) || !std.f32.is_finite(out.jp) { out.jp = 1.0 }
+    if !sphere_v3_finite(out.tint) { out.tint = continuum_base_tint(out.material) }
+    if !tensor3_is_finite(tensor3_from_array(out.fe)) {
+        out.fe = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    if !tensor3_is_finite(tensor3_from_array(out.c)) {
+        out.c = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+    world.parts.push(move out)
+}
+
+priv fn MpmWorld.seed_point(mut world: MpmWorld, pos: V3, material: MpmMaterial, vel: V3) {
+    if world.parts.len() >= world.cfg.max_particles { return }
+    if !world.in_interior(pos) || world.inside_any_collider(pos) { return }
+    let vol0 = world.nominal_vol()
+    let mass = vol0 * continuum_density(material)
+    let tint = world.sample_grain_tint(material)
+    world.parts.push(MpmParticle { pos, vel, mass, vol0, jp: 1.0, material, tint })
+}
+
+/// Seed a jittered axis-aligned box `[min, max]` of `material` with initial velocity `vel`.
+pub fn MpmWorld.push_box(mut world: MpmWorld, min: V3, max: V3, material: MpmMaterial, vel: V3) {
+    if !sphere_v3_finite(min) || !sphere_v3_finite(max) || !sphere_v3_finite(vel) { return }
+    if max.x <= min.x || max.y <= min.y || max.z <= min.z { return }
+    let h = world.sub_spacing()
+    let cx = std.num.max<u64>(1, std.f64.ceil(((max.x - min.x) / h).to_f64()).to_u64())
+    let cy = std.num.max<u64>(1, std.f64.ceil(((max.y - min.y) / h).to_f64()).to_u64())
+    let cz = std.num.max<u64>(1, std.f64.ceil(((max.z - min.z) / h).to_f64()).to_u64())
+    for k in 0..cz {
+        for j in 0..cy {
+            for i in 0..cx {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let jx = (world.next_f32() - 0.5) * 0.85
+                let jy = (world.next_f32() - 0.5) * 0.85
+                let jz = (world.next_f32() - 0.5) * 0.85
+                let p = v3(
+                    min.x + (i.to_f32() + 0.5 + jx) * h,
+                    min.y + (j.to_f32() + 0.5 + jy) * h,
+                    min.z + (k.to_f32() + 0.5 + jz) * h,
+                )
+                if p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y && p.z >= min.z && p.z <= max.z {
+                    world.seed_point(p, material, vel)
+                }
+            }
+        }
+    }
+}
+
+/// Seed a jittered sphere of `material` centered at `center` with initial velocity `vel`.
+pub fn MpmWorld.push_sphere(mut world: MpmWorld, center: V3, radius: f32, material: MpmMaterial, vel: V3) {
+    if !sphere_v3_finite(center) || !sphere_v3_finite(vel) { return }
+    if !(radius > 0.0) || !std.f32.is_finite(radius) { return }
+    let h = world.sub_spacing()
+    let r2 = radius * radius
+    let span = 2.0 * radius
+    let n = std.num.max<u64>(1, std.f64.ceil((span / h).to_f64()).to_u64())
+    let x0 = center.x - radius
+    let y0 = center.y - radius
+    let z0 = center.z - radius
+    for k in 0..n {
+        for j in 0..n {
+            for i in 0..n {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let jx = (world.next_f32() - 0.5) * 0.85
+                let jy = (world.next_f32() - 0.5) * 0.85
+                let jz = (world.next_f32() - 0.5) * 0.85
+                let p = v3(
+                    x0 + (i.to_f32() + 0.5 + jx) * h,
+                    y0 + (j.to_f32() + 0.5 + jy) * h,
+                    z0 + (k.to_f32() + 0.5 + jz) * h,
+                )
+                let dx = p.x - center.x
+                let dy = p.y - center.y
+                let dz = p.z - center.z
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    world.seed_point(p, material, vel)
+                }
+            }
+        }
+    }
+}
+
+/// Seed a jittered vertical (`+Y`) cylinder of `material` at rest, with bottom center `base`.
+pub fn MpmWorld.push_cylinder(mut world: MpmWorld, base: V3, radius: f32, height: f32, material: MpmMaterial) {
+    if !sphere_v3_finite(base) { return }
+    if !(radius > 0.0) || !std.f32.is_finite(radius) { return }
+    if !(height > 0.0) || !std.f32.is_finite(height) { return }
+    let h = world.sub_spacing()
+    let r2 = radius * radius
+    let nr = std.num.max<u64>(1, std.f64.ceil((2.0 * radius / h).to_f64()).to_u64())
+    let ny = std.num.max<u64>(1, std.f64.ceil((height / h).to_f64()).to_u64())
+    let x0 = base.x - radius
+    let z0 = base.z - radius
+    let zero = v3(0.0, 0.0, 0.0)
+    for k in 0..nr {
+        for j in 0..ny {
+            for i in 0..nr {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let jx = (world.next_f32() - 0.5) * 0.85
+                let jy = (world.next_f32() - 0.5) * 0.85
+                let jz = (world.next_f32() - 0.5) * 0.85
+                let p = v3(
+                    x0 + (i.to_f32() + 0.5 + jx) * h,
+                    base.y + (j.to_f32() + 0.5 + jy) * h,
+                    z0 + (k.to_f32() + 0.5 + jz) * h,
+                )
+                let dx = p.x - base.x
+                let dz = p.z - base.z
+                if p.y >= base.y && p.y <= base.y + height && dx * dx + dz * dz <= r2 {
+                    world.seed_point(p, material, zero)
+                }
+            }
+        }
+    }
+}
+
+/// Borrow the live particle slice (read-only).
+pub fn MpmWorld.particles(world: MpmWorld) -> [MpmParticle] {
+    world.parts.view_of()
+}
+
+/// Export all particles as a tinted, motion-blurred `SphereCloud3D` of analytic
+/// `Droplet` grains. `shutter_s` scales each particle's velocity into the
+/// full-shutter displacement `vel * shutter_s` (pass `0.0` for sharp stills).
+pub fn MpmWorld.to_sphere_cloud(world: MpmWorld, shutter_s: f32) -> SphereCloud3D {
+    let sh = if std.f32.is_finite(shutter_s) && shutter_s > 0.0 { shutter_s } else { 0.0 }
+    let r_base = world.sub_spacing() * world.cfg.grain_radius_scale
+    let v_nom = world.nominal_vol().to_f64()
+    let np = world.parts.len()
+    let cloud = SphereCloud3D {}
+    cloud.data.reserve(np * 4)
+    for i in 0..np {
+        let h = MpmWorld.mix_u64(world.cfg.seed ^ (i * 0x9e37_79b1u64))
+        let u = ((h >> 40u64).to_u32().to_f32()) * (1.0 / 16777216.0)
+        let jitter = 0.86 + 0.28 * u
+        let v_ratio = std.f64.clamp(world.parts[i].vol0.to_f64() / v_nom, 0.015, 64.0)
+        let r = r_base * jitter * std.f64.cbrt(v_ratio).to_f32()
+        cloud.push_droplet(Droplet {
+            pos: world.parts[i].pos,
+            radius: r,
+            vel: world.parts[i].vel.mul(sh),
+            tint: world.parts[i].tint,
+        })
+    }
+    cloud
+}
+
+/// Export all particles as `LiquidParticle` records for `surface_liquid`
+/// (snow, mud, jelly). Pass `radius <= 0.0` to use the grid-matched default.
+pub fn MpmWorld.to_surface_particles(world: MpmWorld, radius: f32) -> Vec<LiquidParticle> {
+    let ppa = world.cfg.particles_per_axis
+    let r_def = if ppa <= 1 {
+        0.58 * world.cfg.dx
+    } else if ppa == 2 {
+        0.63 * world.cfg.dx
+    } else if ppa == 3 {
+        0.52 * world.cfg.dx
+    } else {
+        0.45 * world.cfg.dx
+    }
+    let r = if radius > 0.0 && std.f32.is_finite(radius) { radius } else { r_def }
+    let v_nom = world.nominal_vol().to_f64()
+    let np = world.parts.len()
+    let out = Vec.with_capacity<LiquidParticle>(np)
+    for i in 0..np {
+        let v_ratio = std.f64.clamp(world.parts[i].vol0.to_f64() / v_nom, 0.015, 64.0)
+        let rp = if std.f64.abs(v_ratio - 1.0) < 1.0e-5 {
+            r
+        } else {
+            r * std.f64.cbrt(v_ratio).to_f32()
+        }
+        out.push(LiquidParticle {
+            pos: world.parts[i].pos,
+            vel: world.parts[i].vel,
+            radius: rp,
+        })
+    }
+    out
+}
