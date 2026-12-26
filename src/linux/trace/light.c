@@ -187,12 +187,15 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
   bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
       w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
   V tau=rgb(1);
+  uint32_t solid_inst=UINT32_MAX;
+  float solid_entry=0;
+  unsigned trans_hits=0;
   for (unsigned k=0;k<32;k++) {
     Hit h=pt_hit(w,(Ray){p,d},time,(ignore || clear_shadow) ? NearestShadow : Shadow,start,end);
     if (!found(h)) return tau;
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
-    if (ignore && !m->finish.w && (unsigned)m->origin.w/2==ignore) {
+    if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
       // A source inside its own housing still sees every other caster.
     } else if (m->finish.w==-6) {
       // Both broad faces share one instance. Pay half the optical
@@ -205,6 +208,30 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
       if (ci>0) {
         tau*=plate(m,ci);
         if (m->lamp.x) tau*=pt_clean(w,o,p+h.t*d,ci,0);
+      }
+    } else if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
+               m->medium.w>1 && m->lamp.w>0) {
+      if (++trans_hits>8) return rgb(0);
+      float f0=sq((m->medium.w-1)/(m->medium.w+1));
+      if (m->media.w>0) {
+        V T=exp3(-m->medium.xyz*m->media.w);
+        float omR=1-f0;
+        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(f0*f0)*(T*T),rgb(1.e-6f)))*m->lamp.w;
+      } else {
+        Surface sf=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false);
+        float omc=1-sat(fabsf(dot(d,sf.geometric)));
+        float F=lo(f0+(1-f0)*sq(sq(omc))*omc,.92f);
+        tau*=1-F;
+        if (sf.front) {
+          solid_inst=h.id;
+          solid_entry=h.t;
+        } else {
+          float seg=solid_inst==h.id ? hi(0,h.t-solid_entry) : hi(0,h.t-start);
+          if (solid_inst==h.id) solid_inst=UINT32_MAX;
+          tau*=m->lamp.w;
+          if (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*seg);
+          else tau*=m->base.xyz;
+        }
       }
     } else if (clear_shadow && m->medium.w>1 && m->optic.z==0) {
       float f0=sq((m->medium.w-1)/(m->medium.w+1));

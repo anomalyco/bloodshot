@@ -75,9 +75,9 @@ Frame tangent_frame(float3x3 basis, float3 n, Vertex a, Vertex b, Vertex c) {
     float3 ab = float3(b.p)-float3(a.p), ac = float3(c.p)-float3(a.p);
     float3 t = (basis*(ab*v.y-ac*u.y))*sign(d);
     t -= n*dot(t,n);
-    t = dot(t,t)>1e-16f ? normalize(t) : basis_x(n);
+    t = dot(t,t)>1e-24f ? normalize(t) : basis_x(n);
     float3 y = cross(n,t);
-    if (dot(y,basis*(ac*u.x-ab*v.x))*d < 0) y = -y;
+    if (dot(y,basis*(ac*u.x-ab*v.x))*sign(d) < 0) y = -y;
     return Frame{n,t,y};
 }
 Frame reframe(Frame f, float3 n) {

@@ -35,6 +35,8 @@ bool bs_trace_studio(BsTrace *frame,const float *v,const uint32_t *ix,float powe
         if (!(o->closeY.w>=0 && o->closeY.w<=5 && floorf(o->closeY.w)==o->closeY.w)) return false;
         if (kind>0 && ((kind>BS_DRAW_DIFFUSER && kind!=BS_DRAW_SILK) || !unit_panel(o,v,ix))) return false;
         if ((kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK) && o->lamp.w==0.f) return false;
+        if ((kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK) &&
+            o->cone.y>0.f) return false;
         if (kind==BS_DRAW_FOG || kind==BS_DRAW_CRYO || kind==BS_DRAW_PANE || kind==BS_DRAW_PLUME || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
             o->x.w || o->lamp.z || o->closeZ.w>0 || simd_reduce_max(o->media.xyz)>0 || o->media.w>0 || o->scatter.w>0 ||
                 o->cone.w==6 || o->optic.z || bs_scatter_rate(o)) return false;

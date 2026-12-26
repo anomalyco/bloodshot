@@ -183,18 +183,29 @@ inline float3 hetero_transmittance(device const MapBank &bank, device const Hete
 }
 #endif
 
+// BS_DRAW_TRANSPARENT_SHADOWS_BIT (origin.w bit 9) on ordinary instances.
+constant uint transparent_shadows_bit=1u<<9;
+inline bool has_transparent_shadows(device const Object &o) {
+    return o.finish.w==0 && (uint(o.origin.w)&transparent_shadows_bit)!=0u;
+}
+
 float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                   float time,float start=0,uint ignore=0,bool clear_shadow=false) {
-    if (!has_panes && !ignore && !clear_shadow) return occluded(scene,p,d,dist,time,start) ? float3(0) : float3(1);
+    if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
+        return occluded(scene,p,d,dist,time,start) ? float3(0) : float3(1);
     Query test;
     test.assume_geometry_type(geometry_type::triangle);
     float3 tau=1;
     float end=before_light(dist);
+    uint solidInst=~0u, transHits=0u;
+    float solidEntry=0.f;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         auto h=visible_hit(test,ray(p,d,start,end),scene,2u,time);
         uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
         float hdist=h.type==intersection_type::none ? end : h.distance;
         bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;
+        bool isSphere=false;
+        float3 sphereN=float3(0.f);
 #if SPECIALIZE
         if (has_spheres) {
             SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,start,hdist),2u,hdist);
@@ -202,13 +213,16 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
                 inst=sh.instance_id;
                 hdist=sh.distance;
                 float4 sp=scene.spheres.spheres[sh.primitive_id];
-                front=dot(p+hdist*d-sp.xyz,d)<0.f;
+                float3 rel=p+hdist*d-sp.xyz;
+                front=dot(rel,d)<0.f;
+                isSphere=true;
+                sphereN=rel*rsqrt(max(dot(rel,rel),1e-24f));
             }
         }
 #endif
         if (inst==~0u) return tau;
         device const Object &o=objects[inst];
-        if (ignore && o.finish.w==0 && uint(o.origin.w*.5f)==ignore) {
+        if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
             start=past_pane(hdist);
             if (start>=end) return tau;
             continue;
@@ -228,6 +242,60 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
             if (ci>0) {
                 tau*=plate_response(o,ci).tau;
                 if (o.lamp.x>0) tau*=pane_clean(o,bank,p+hdist*d,ci,hdist*.0015f);
+            }
+#if !BS_SURFACE_ONLY
+        } else if (has_hetero_medium && o.finish.w==0 && o.medium.w==1.f && medium_lookup(bank,o.label.x)!=nullptr) {
+            // Index-matched open-air Vol3D: zero Fresnel loss, attenuate strictly by voxel transmittance.
+            if (front) {
+                solidInst=inst;
+                solidEntry=hdist;
+            } else {
+                device const HeteroMedium *hm=medium_lookup(bank,o.label.x);
+                float seg=(solidInst==inst) ? max(0.f,hdist-solidEntry) : max(0.f,hdist-start);
+                if (solidInst==inst) solidInst=~0u;
+                uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
+                    (i*0x27d4eb2fu)^scene.coverage.key);
+                tau*=hetero_transmittance(bank,*hm,o,time,p+(hdist-seg)*d,d,seg,skey);
+            }
+#endif
+        } else if (has_transparent_shadows(o) && o.medium.w>1.f && o.lamp.w>0.f) {
+            if (++transHits>8u) return 0;
+            if (o.media.w>0.f) {
+                DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
+                float3 R=has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance);
+                float3 T=exp(-o.medium.rgb*o.media.w);
+                float3 omR=1.f-R;
+                tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
+            } else {
+                float f0=sq((o.medium.w-1.f)/(o.medium.w+1.f));
+                float ci=1.f;
+                if (isSphere) ci=abs(dot(d,sphereN));
+                else if (scene.coverage.vertices && scene.coverage.indices) {
+                    Facet sf=surface_facet(o,scene.coverage.vertices+o.span.x,
+                                           scene.coverage.indices+o.span.z+3*h.primitive_id,
+                                           h.triangle_barycentric_coord,time);
+                    ci=abs(dot(d,sf.geometric));
+                }
+                float F=min(f0+(1.f-f0)*pow5(1.f-saturate(ci)),0.92f);
+                tau*=1.f-F;
+                if (front) {
+                    solidInst=inst;
+                    solidEntry=hdist;
+                } else {
+                    float seg=(solidInst==inst) ? max(0.f,hdist-solidEntry) : max(0.f,hdist-start);
+                    if (solidInst==inst) solidInst=~0u;
+                    tau*=o.lamp.w;
+#if !BS_SURFACE_ONLY
+                    device const HeteroMedium *hm=has_hetero_medium ? medium_lookup(bank,o.label.x) : nullptr;
+                    if (hm) {
+                        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
+                            (i*0x27d4eb2fu)^scene.coverage.key);
+                        tau*=hetero_transmittance(bank,*hm,o,time,p+(hdist-seg)*d,d,seg,skey);
+                    } else
+#endif
+                    if (any(o.medium.rgb>0.f)) tau*=exp(-o.medium.rgb*seg);
+                    else tau*=o.base.rgb;
+                }
             }
         } else if (clear_shadow && o.medium.w>1 && o.optic.z==0) {
             if (o.finish.w==0 && o.media.w>0) {

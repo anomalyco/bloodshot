@@ -120,6 +120,7 @@ static unsigned capability(const Exposure *e) {
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
     if (m->finish.w==BS_DRAW_OPTICAL_SHELL) key|=PaneOn;
+    if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) key|=PaneOn;
     if (m->finish.w==BS_DRAW_PANE) {
       key|=PaneOn;
       if (m->maps.z) key|=MapsOn;

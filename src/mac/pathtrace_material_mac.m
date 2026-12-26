@@ -90,8 +90,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     if (!bs_ge0(o->film.z))
         return bs_mat_fail(reason, cap, "film_sigma_nm=%g must be >= 0", o->film.z);
     if (kind == 0) {
-        if (!bs_integer(o->origin.w, 0, 511))
-            return bs_mat_fail(reason, cap, "shadow_group/camera_visible tag=%g out of integer [0, 511]", o->origin.w);
+        if (!bs_integer(o->origin.w, 0, 1023))
+            return bs_mat_fail(reason, cap, "shadow_group/camera_visible/transparent_shadows tag=%g out of integer [0, 1023]", o->origin.w);
         if (!bs_in(o->lamp.x, 0, 1))
             return bs_mat_fail(reason, cap, "print_mix=%g out of [0, 1]", o->lamp.x);
         if (!bs_in(o->lamp.y, 0, 1))
@@ -328,6 +328,8 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
     }
     frame->mediums.buf = buf;
     frame->mediums.count = mcount;
+    // Studio MIS assumes empty air between panels and optical shells (no open-air Vol3D).
+    frame->studioMIS = false;
     return true;
 }
 

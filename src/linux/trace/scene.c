@@ -217,8 +217,8 @@ static bool material_validate(const Material *m, char *reason, size_t cap) {
   if (m->film.z<0)
     return mat_fail(reason,cap,"film_sigma_nm=%g must be >= 0",m->film.z);
   if (kind==BS_DRAW_INSTANCE) {
-    if (!integer(m->origin.w,0,511))
-      return mat_fail(reason,cap,"shadow_group/camera_visible tag=%g out of integer [0, 511]",m->origin.w);
+    if (!integer(m->origin.w,0,1023))
+      return mat_fail(reason,cap,"shadow_group/camera_visible/transparent_shadows tag=%g out of integer [0, 1023]",m->origin.w);
     if (m->lamp.x>1)
       return mat_fail(reason,cap,"print_mix=%g out of [0, 1]",m->lamp.x);
     if (!isfinite(m->lamp.y) || !(m->lamp.y>=0 && m->lamp.y<=1))
@@ -544,6 +544,9 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;
+    bool panel_light=kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
+                     kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK;
+    if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;
     Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
     boxes[j]=box_transform(local,o->open);
     if (o->moves) {
@@ -560,7 +563,8 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
     if (kind==BS_DRAW_PLUME) w->pilot=m;
     w->glass|=m->medium.w>1;
-    w->panes|=kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL;
+    w->panes|=kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL ||
+              (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT));
     w->dispersion|=m->optic.z>0;
     if (kind>0 && peak(m->emit.xyz)>0) {
       o->area=norm(cross(m->x.xyz,m->y.xyz))*(kind==BS_DRAW_STAR ? PI : 1);

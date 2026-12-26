@@ -91,9 +91,10 @@
                 float3 out=r.direction;
                 if (transmit) {
                     weight*=(t_slab/tt)*sum;
-                    bool clearShadow=!studio_mis && has_glass && has_filter && spatial_filter(cam) &&
+                    bool clearShadow=!studio_mis && has_glass && !key_light(cam) &&
+                        (has_transparent_shadows(o) || (has_filter && spatial_filter(cam) &&
                         winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u &&
-                        o.optic.z==0 && !key_light(cam);
+                        o.optic.z==0));
                     if (clearShadow && last_pdf>0) last_dist+=hit.distance;
                     else {
                         if (!clearShadow) caustic=caustic || receiver;
@@ -106,7 +107,9 @@
                     out=refl;
                     mask=reflection_mask;
                     reflectedPane|=eyeChain;
+                    if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
                     eyeChain=false;
+                    guideChain=false;
                     last_gloss=float3(1.f);
                     last_pdf=0; last_dist=0;
                 }
@@ -184,6 +187,7 @@
                 }
                 if (!(peak(weight)>0.f)) break;
                 eyeChain=false;
+                guideChain=false;
             } else {
             DielectricBoundary boundary=dielectric_boundary(ci,eta);
             out=reflect(r.direction,n);
@@ -303,7 +307,9 @@
                             last_pdf=0; last_dist=0;
                             ++depth;
                             reflectedPane=true;
+                            if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
                             eyeChain=false;
+                            guideChain=false;
                             BS_PATH_CONTINUE;
                         }
                     }
@@ -325,7 +331,9 @@
             } else {
                 mask=reflection_mask;
                 reflectedPane|=eyeChain;
+                if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
                 eyeChain=false;
+                guideChain=false;
                 last_gloss=float3(1.f);
                 if (split) lambda=0;
             }
@@ -536,6 +544,8 @@
       } else if (!flat_loop) {
           break;
       } else {
+          if (guideSkip)
+              guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
           flat_deposit(cam,result,guide,eyeCos,s,flatAcc);
           ++s;
           laneActive=false;
@@ -586,6 +596,10 @@
               media={{-1,-1,-1,-1},0};
               inside=-1;
               reflectedPane=false;
+              eyeChain=studio_mis && split_glass(cam);
+              guideChain=eyeChain || (!spatial_filter(cam) && !temporal_filter(cam));
+              guideSkip=false;
+              keepGlassNormal=false;
               apparent=0;
               followGloss=false;
               lambda=0;
@@ -613,6 +627,8 @@
                 // Demodulating by the material behind it leaves bright pinholes.
                 result.glossy+=result.diffuse;
                 result.diffuse=0;
+                guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
+            } else if (guideSkip) {
                 guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
             }
             if (!(has_panes || has_glass) || splitCount==0) break;
