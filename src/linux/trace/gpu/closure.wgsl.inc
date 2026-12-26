@@ -31,9 +31,9 @@ fn energy(v:vec3f,rough:f32,aniso:f32)->vec2f {
     return mix(a,b,s-f32(i));
 }
 struct Closure {
-    f0:vec3f, kd:vec3f, remaining:vec3f, boost:vec3f, view:vec3f,
+    f0:vec3f, f0Diel:vec3f, kd:vec3f, remaining:vec3f, boost:vec3f, view:vec3f,
     fuzzColor:vec3f, fuzzLtc:vec3f,
-    alpha:vec2f, ps:f32, tail:f32, diffuseRough:f32, fuzzWeight:f32, pf:f32, through:f32, kind:f32,
+    alpha:vec2f, ps:f32, tail:f32, tailDiel:f32, diffuseRough:f32, fuzzWeight:f32, pf:f32, through:f32, kind:f32,
     coatAxes:mat3x3f, coatView:vec3f, coatBoost:vec3f, coatReturn:vec3f, coat:f32, gloss:f32, pc:f32, id:u32,
     fiber:bool, strand:Fiber,
 }
@@ -54,7 +54,7 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
     if(l.kind<0.) {
         let aniso=m.optic.x;
         let a=sqrt(1.-.92*abs(aniso));
-        let axis=max(vec2f(.005),sq(s.rough)*vec2f(1./a,a));
+        let axis=max(vec2f(.0004),sq(s.rough)*vec2f(1./a,a));
         l.alpha=select(axis,axis.yx,aniso<0.);
         return l;
     }
@@ -89,19 +89,29 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
         let sw=select(1.,max(0.,m.surface.z),inst);
         let st=select(vec3f(1),saturate(m.spec_tint.xyz),inst);
         let dielectric=min(1.,f0*sw);
-        l.tail=mix(min(1.,sw*saturate(25.*f0)),1.,s.metal);
-        l.f0=mix(min(vec3f(1),dielectric*st),s.base,s.metal)*(1.-.94*s.water);
+        let wetScale=1.-.94*s.water;
+        let dielF0=min(vec3f(1),dielectric*st);
+        l.tailDiel=min(1.,sw*saturate(25.*f0));
+        l.f0Diel=dielF0*wetScale;
+        l.tail=mix(l.tailDiel,1.,s.metal);
+        l.f0=mix(dielF0,s.base,s.metal)*wetScale;
         l.kd*=1.-s.metal;
         under=peak(l.kd);
         if(peak(l.f0)>0. || l.tail>0. || l.coat>0.) {
             let aniso=m.optic.x;
             let a=sqrt(1.-.92*abs(aniso));
-            let axis=max(vec2f(.005),alpha*vec2f(1./a,a));
+            let axis=max(vec2f(.0004),alpha*vec2f(1./a,a));
             l.alpha=select(axis,axis.yx,aniso<0.);
             let e=energy(l.view,rough,aniso);
             l.boost=1.+l.f0*((1.-e.x)/max(.0001,e.x));
             let albedo=l.boost*(l.f0*e.x+(1.-l.f0)*(l.tail*e.y));
-            l.remaining=saturate(1.-albedo);
+            // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
+            let dielBoost=1.+l.f0Diel*((1.-e.x)/max(.0001,e.x));
+            let dielAlbedo=dielBoost*(l.f0Diel*e.x+(1.-l.f0Diel)*(l.tailDiel*e.y));
+            l.remaining=saturate(1.-dielAlbedo);
+            if(s.metal>0. && s.metal<1.) {
+                l.remaining=min(l.remaining,saturate((1.-albedo)/(1.-s.metal)));
+            }
             var coatR=vec3f(0);
             var trans=vec3f(1);
             if(hasCoat && l.coat>0.) {
@@ -216,12 +226,15 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
             let h=unit(l.view+d);
             let pdf=density(l.view,h,l.alpha);
             let vh=saturate(dot(l.view,h));let cosI=1.-vh;
-            let f=mix(l.f0,vec3f(1),l.tail*sq(sq(cosI))*cosI);
+            let p5=sq(sq(cosI))*cosI;
+            let f=mix(l.f0,vec3f(1),l.tail*p5);
+            let fd=mix(l.f0Diel,vec3f(1),l.tailDiel*p5);
+            let diffScale=min(1.-fd,l.remaining);
             e.pdf+=l.ps*pdf;
             if(l.diffuseRough>0.) {
-                e.matte=eonDiffuse(l.kd,l.diffuseRough,d,l.view,d.z,l.view.z)*min(1.-f,l.remaining)*(1.-l.through)*coat;
+                e.matte=eonDiffuse(l.kd,l.diffuseRough,d,l.view,d.z,l.view.z)*diffScale*(1.-l.through)*coat;
             } else {
-                e.matte=l.kd*min(1.-f,l.remaining)*diffuse*coat;
+                e.matte=l.kd*diffScale*diffuse*coat;
             }
             e.spec=pdf*f*smith(d,l.alpha)*l.boost*coat;
             if(hasDetail && l.kind==0. && objects[l.id].cone.w==8. && !(hasFuzz && l.fuzzWeight>0.)) {

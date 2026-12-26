@@ -213,6 +213,7 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     let painted=hasPaint && (m.span&BS_SPAN_PAINT)!=0u;
     var domain:Domain;
     var source:vec3f;
+    var paintDelta=vec2f(0);
     if(painted) {
         let shift=(m.span&BS_SPAN_COUNT_MASK)+delta;
         let x=vertexAt(a+shift);
@@ -224,6 +225,7 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
         domain.du=vec3f(y.a.w,y.b.xy)-source;
         domain.dv=vec3f(z.a.w,z.b.xy)-source;
         source+=q.x*domain.du+q.y*domain.dv;
+        paintDelta=x.b.zw+q.x*(y.b.zw-x.b.zw)+q.y*(z.b.zw-x.b.zw);
     }
     let leaf=hasFire && m.closeX.w==4. && m.finish.w==0.;
     let coord=select(st,vec2f(st.x,.5),leaf)+q.x*u+q.y*v;
@@ -314,7 +316,12 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
             }
         }
     }
+    if(painted && (paintDelta.x!=0. || paintDelta.y!=0.)) {
+        s.rough=saturate(s.rough+paintDelta.x);
+        s.metal=saturate(s.metal+paintDelta.y);
+    }
     if(hasFiber && m.finish.w==0. && m.cone.w==6.) {return strand(s,surf,-r.d,time);}
+    let baseCoatRough=s.coatRough;
     if(hasMaps && hasRoughVar) {
         s.rough=sqrt(saturate(s.rough*s.rough+roughVar));
     }
@@ -358,6 +365,11 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
             bump+=stain*(t.x*f[0]+t.y*f[1])*.24;
             if(m.y.w==0.) {s.water=m.x.w*(1.-smoothstep(-.15,.28,t.w));}
             s.base*=1.-.35*s.water;
+            if(s.water>.45) {
+                let pool=smoothstep(.45,.95,s.water);
+                bump*=1.-pool;
+                if(!(m.scatter.w>0.)) {s.coatRough=mix(s.coatRough,baseCoatRough,pool);}
+            }
         }
     }
     if((hasMaps || hasDetail) && dot(bump,bump)>0.) {

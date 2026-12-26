@@ -38,7 +38,7 @@ fn internalReturn(id:u32,mu:f32,albedo:vec3f,fraction:vec3f)->vec3f {
 }
 fn coatFinish(l:ptr<function,Closure>,alpha:f32,coatRough:f32,albedo:vec3f)->vec3f {
     let id=(*l).id;
-    (*l).gloss=max(.005,sq(coatRough));
+    (*l).gloss=max(.0004,sq(coatRough));
     let e=energy((*l).coatView,coatRough,0.);
     let fc=reflectance(id,1.);
     (*l).coatBoost=1.+fc*((1.-e.x)/max(.0001,e.x));

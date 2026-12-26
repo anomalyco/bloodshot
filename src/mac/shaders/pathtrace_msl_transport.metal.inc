@@ -140,6 +140,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     bool protect=split_glass(cam) && spatial_filter(cam);
     bool reflectedPane=false;
     bool eyeChain=studio_mis && split_glass(cam);
+    bool keepGlassNormal=false;
     float apparent=0;
     bool followGloss=false;
     float lambda=0;
@@ -178,6 +179,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             apparent=sp.walked;
             reflectedPane=false;
             eyeChain=false;
+            keepGlassNormal=false;
             followGloss=false;
             lambda=0;
             receiver=false;
@@ -530,6 +532,27 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         }
         // A transmission lottery is not a change of pigment. Guide the
         // diffuse term by the real substrate, even on a transmitted ray.
+        if (has_mat_ext && has_weather && hitExt && (hitExt->weather_flags & kWeatherAo) &&
+            depth<2u && !solid && (!has_fiber || surf.strand.y==0.f)) {
+            float aoStr=hitExt->ao.w, aoRad=hitExt->weather_params.x;
+            uint aoRays=depth==0u ? 2u : 1u;
+            float3 aoOrg=ray_origin(pos,surf.geometric);
+            float3 aoT=basis_x(surf.geometric), aoB=cross(surf.geometric,aoT);
+            float aoHits=0.f;
+            for (uint k=0u;k<aoRays;++k) {
+                uint rk=hash32(randomKey^(0x3c6ef372u+k*0x9e3779b9u));
+                float u1=uniform01(rk), u2=uniform01(hash32(rk+0x85ebca6bu));
+                float rad=sqrt(u1), phi=2.f*pi*u2;
+                float3 ad=aoT*(rad*cos(phi))+aoB*(rad*sin(phi))+surf.geometric*sqrt(max(0.f,1.f-u1));
+                if (occluded(scene,aoOrg,ad,aoRad,time)) aoHits+=1.f;
+            }
+            float occ=(aoHits/float(aoRays))*aoStr;
+            if (occ>0.f) {
+                surf.base=mix(surf.base,surf.base*hitExt->ao.xyz,occ);
+                surf.rough=mix(surf.rough,max(surf.rough,.92f),occ*.75f);
+                surf.metallic*=1.f-.65f*occ;
+            }
+        }
         bool clear=solid && effTrans>=1;
         if (subject) {
             // The refracted path owns the substrate. Keep the covering
@@ -548,7 +571,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 float cl2=dot(cn,cn);
                 if (cl2>1.0e-8f) gn=cn*rsqrt(cl2);
             }
-            guide.normal=gn;
+            if (!keepGlassNormal) guide.normal=gn;
+            if (!depth && clear && ((has_maps && o.maps.y>0 && (o.detail.y>0.f || (has_mat_ext && (hitEb & kExtNormStr)))) ||
+                (has_procedural && o.finish.y>0.f) || (has_weather && o.z.w>0.f) ||
+                (has_mat_ext && hitExt && (hitExt->weather_flags & kWeatherMottle) && hitExt->mottle.z>0.f) ||
+                (o.finish.w==0 && o.lamp.y>0.f))) keepGlassNormal=true;
             float3 ga=clear ? float3(1) : surf.base;
             if (!clear) {
                 if (surf.ao<1.f) ga*=mix(surf.ao,1.f,surf.metallic);

@@ -101,7 +101,7 @@ typedef struct {
     BsSpheres spheres;
     struct {
         id<MTLBuffer> buf;
-        uint32_t extCount, drawCount, presentUnion, maxMediumId;
+        uint32_t extCount, drawCount, presentUnion, weatherUnion, maxMediumId;
     } matExt;
     struct {
         id<MTLBuffer> buf;

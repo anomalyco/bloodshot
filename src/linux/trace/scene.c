@@ -15,8 +15,9 @@ static bool all_finite(const float *p,size_t n) {
 }
 static bool paint_valid(const float *paint,uint32_t n) {
   for (uint32_t j=0;j<n;j++) {
-    V c=load3(paint+8*j);
-    if (peak(c)>1 || peak(-c)>0) return false;
+    const float *p=paint+8*j;
+    if (!(p[0]>=0.f && p[0]<=1.f && p[1]>=0.f && p[1]<=1.f && p[2]>=0.f && p[2]<=1.f)) return false;
+    if (!(p[6]>=-1.f && p[6]<=1.f && p[7]>=-1.f && p[7]<=1.f)) return false;
   }
   return true;
 }

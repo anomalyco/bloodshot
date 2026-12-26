@@ -80,9 +80,24 @@ struct MatExt {
     uint wear, weathering, ao_strength, height_scale;
     uint medium_id;
     uint matte_group;
-    uint reserved[2];
+    float triplanar_scale;
+    uint weather_flags;
+    float4 ao;             // rgb = ao_color, w = ao_strength
+    float4 mottle;         // x = mottle, y = roughness_breakup, z = micro_bump, w = scale
+    float4 top;            // rgb = top_color, w = top_amount
+    float4 grime;          // rgb = grime_color, w = grime_amount
+    float4 weather_params; // x = ao_radius, y = top_roughness, z = grime_height, w = streak_amount
+    float grime_base_y, top_threshold, streak_scale;
+    uint reserved;
 };
-static_assert(sizeof(MatExt) == 112, "MatExt ABI");
+static_assert(sizeof(MatExt) == 208, "MatExt ABI");
+
+constant uint kWeatherAo          = 1u << 0;
+constant uint kWeatherMottle      = 1u << 1;
+constant uint kWeatherTop         = 1u << 2;
+constant uint kWeatherGrime       = 1u << 3;
+constant uint kWeatherTriplanar   = 1u << 4;
+constant uint kWeatherLayerMask   = kWeatherMottle | kWeatherTop | kWeatherGrime;
 
 // Heterogeneous 3D solid medium record (mirrors BsMedium3D in src/gpu/pathtrace_mat_ext_abi.h).
 struct HeteroMedium {
@@ -132,7 +147,7 @@ inline device const MatExt *mat_ext_lookup(device const MapBank &bank, uint draw
     if (drawId >= tbl[0]) return nullptr;
     uint extId = tbl[4u + drawId];
     if (extId == 0u || extId > tbl[1]) return nullptr;
-    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 28u);
+    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 52u);
 }
 
 inline device const HeteroMedium *medium_by_id(device const MapBank &bank, uint medId) {
@@ -186,6 +201,66 @@ inline float3 mask_apply3(device const MapBank &bank, uint ref, float3 base, Mas
     if (ref & (1u << 18u)) v = 1.f - v;
     return (ref & (1u << 19u)) ? v : (base * v);
 }
+// World-space triplanar PBR sampling with right-handed per-axis projections
+// and tangent-projected UDN/Whiteout normal reorientation (zero UV stretching).
+inline float3 triplanar_weights(float3 n) {
+    float3 w = abs(n);
+    w = w * w;
+    w = w * w;
+    float ws = w.x + w.y + w.z;
+    return ws > 1e-12f ? (w / ws) : float3(0.f, 0.f, 1.f);
+}
+
+inline float3 triplanar_map(device const MapBank &bank, float id, float3 wp, float3 n,
+                            float scale, float pitch, bool srgb) {
+    uint reference = uint(id), slot = 2u * ((reference & 4095u) - 1u) + uint(srgb);
+    sampler smp = bank.linear[reference >> 12];
+    texture2d<float> img = bank.images[slot];
+    float3 w = triplanar_weights(n);
+    float3 sg = float3(n.x < 0.f ? -1.f : 1.f, n.y < 0.f ? -1.f : 1.f, n.z < 0.f ? -1.f : 1.f);
+    float maxDim = float(max(img.get_width(), img.get_height()));
+    float lod = max(0.f, log2(max(pitch * scale * maxDim, 1e-6f)));
+    float3 acc = float3(0.f);
+    if (w.x > 1e-4f) acc += w.x * img.sample(smp, image_uv(float2(-sg.x * wp.z, wp.y), scale), level(lod)).rgb;
+    if (w.y > 1e-4f) acc += w.y * img.sample(smp, image_uv(float2(wp.x, -sg.y * wp.z), scale), level(lod)).rgb;
+    if (w.z > 1e-4f) acc += w.z * img.sample(smp, image_uv(float2(sg.z * wp.x, wp.y), scale), level(lod)).rgb;
+    return acc;
+}
+
+inline float3 triplanar_normal_delta(device const MapBank &bank, float id, float3 wp, float3 n,
+                                     float scale, float pitch, float flipY, float strength,
+                                     thread float &outNlen) {
+    uint reference = uint(id), slot = 2u * ((reference & 4095u) - 1u);
+    sampler smp = bank.linear[reference >> 12];
+    texture2d<float> img = bank.images[slot];
+    float3 w = triplanar_weights(n);
+    float3 sg = float3(n.x < 0.f ? -1.f : 1.f, n.y < 0.f ? -1.f : 1.f, n.z < 0.f ? -1.f : 1.f);
+    float maxDim = float(max(img.get_width(), img.get_height()));
+    float lod = max(0.f, log2(max(pitch * scale * maxDim, 1e-6f)));
+    float3 d = float3(0.f);
+    float lenAcc = 0.f;
+    if (w.x > 1e-4f) {
+        float3 tn = img.sample(smp, image_uv(float2(-sg.x * wp.z, wp.y), scale), level(lod)).rgb * 2.f - 1.f;
+        lenAcc += w.x * length(tn);
+        float2 sl = float2(tn.x, tn.y * flipY) * (strength / max(.1f, tn.z));
+        d += w.x * float3(0.f, sl.y, -sg.x * sl.x);
+    }
+    if (w.y > 1e-4f) {
+        float3 tn = img.sample(smp, image_uv(float2(wp.x, -sg.y * wp.z), scale), level(lod)).rgb * 2.f - 1.f;
+        lenAcc += w.y * length(tn);
+        float2 sl = float2(tn.x, tn.y * flipY) * (strength / max(.1f, tn.z));
+        d += w.y * float3(sl.x, 0.f, -sg.y * sl.y);
+    }
+    if (w.z > 1e-4f) {
+        float3 tn = img.sample(smp, image_uv(float2(sg.z * wp.x, wp.y), scale), level(lod)).rgb * 2.f - 1.f;
+        lenAcc += w.z * length(tn);
+        float2 sl = float2(tn.x, tn.y * flipY) * (strength / max(.1f, tn.z));
+        d += w.z * float3(sg.z * sl.x, sl.y, 0.f);
+    }
+    outNlen = lenAcc;
+    return d - n * dot(n, d);
+}
+
 // Adaptive Parallax Occlusion Mapping in texture space (linear height_map.r,
 // 1 = outer plane, 0 = deepest pit at depth height_scale in scene units).
 // Retains original tex.dx/dy for downstream filtered map lookups.

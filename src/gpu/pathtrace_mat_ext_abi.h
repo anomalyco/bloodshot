@@ -63,9 +63,20 @@ enum BsMatExtSlot {
     BS_MAT_EXT_SLOTS                  = 23,
 };
 
+// Bit flags stored in `BsMatExt.weather_flags` (0 = no procedural weathering/triplanar).
+enum {
+    BS_WEATHER_AO           = (1u << 0), // short-range ray-traced crevice AO
+    BS_WEATHER_MOTTLE       = (1u << 1), // 3-octave 3D noise albedo/roughness/micro-bump
+    BS_WEATHER_TOP          = (1u << 2), // up-normal dust/moss/snow deposit
+    BS_WEATHER_GRIME        = (1u << 3), // world-height base grime and vertical rain streaks
+    BS_WEATHER_TRIPLANAR    = (1u << 4), // world-space triplanar PBR map sampling
+    BS_WEATHER_SURFACE_MASK = (BS_WEATHER_AO | BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME),
+    BS_WEATHER_VALID_MASK   = (BS_WEATHER_SURFACE_MASK | BS_WEATHER_TRIPLANAR),
+};
+
 enum {
     BS_MAT_EXT_PRESENT_MASK = ((1u << BS_MAT_EXT_SLOTS) - 1u),
-    BS_MAT_EXT_WORDS        = 28u, // present_bits + 23 slots + medium_id + matte_group + 2 reserved
+    BS_MAT_EXT_WORDS        = 52u, // 208 bytes (13 x 16B): masks + medium/matte + triplanar/weathering
     BS_MAT_EXT_HEADER_WORDS = 4u,  // drawCount, extCount, extOffsetWords, reserved
     BS_MAT_EXT_MAX_COUNT    = 65536u,
     BS_MATTE_GROUP_MAX      = 3u,  // 0 = none, 1 = R, 2 = G, 3 = B
@@ -90,9 +101,19 @@ enum {
 typedef struct {
     uint32_t present_bits;
     uint32_t slots[BS_MAT_EXT_SLOTS];
-    uint32_t medium_id;   // 1-based index into Medium3D side-table (0 = none)
-    uint32_t matte_group; // 0 = none, 1 = R, 2 = G, 3 = B (BLOODSHOT_AOV=matte)
-    uint32_t reserved[2];
+    uint32_t medium_id;       // 1-based index into Medium3D side-table (0 = none)
+    uint32_t matte_group;     // 0 = none, 1 = R, 2 = G, 3 = B (BLOODSHOT_AOV=matte)
+    float triplanar_scale;    // tiles per world-space scene unit (0 = UV sampling)
+    uint32_t weather_flags;   // BS_WEATHER_* bitmask (0 = inactive)
+    float ao[4];              // rgb = ao_color, w = ao_strength
+    float mottle[4];          // x = mottle, y = roughness_breakup, z = micro_bump, w = scale
+    float top[4];             // rgb = top_color, w = top_amount
+    float grime[4];           // rgb = grime_color, w = grime_amount
+    float weather_params[4];  // x = ao_radius, y = top_roughness, z = grime_height, w = streak_amount
+    float grime_base_y;       // world-space Y floor elevation for base grime
+    float top_threshold;      // upward normal n.y threshold in [-1, 1]
+    float streak_scale;       // vertical rain-streak spatial frequency multiplier
+    uint32_t reserved;        // must be 0
 } BsMatExt;
 
 // Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
@@ -127,12 +148,16 @@ static inline bool bs_mask_ref_valid(uint32_t ref) {
 
 _Static_assert(BS_MASK_VALID_MASK == 0x003fffffu, "BS_MASK_VALID_MASK must cover bits 0..21");
 _Static_assert(BS_MAT_EXT_SLOTS == 23, "BS_MAT_EXT_SLOTS must be 23");
-_Static_assert(BS_MAT_EXT_WORDS == 28u, "BS_MAT_EXT_WORDS must be 28");
-_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 112 bytes");
+_Static_assert(BS_MAT_EXT_WORDS == 52u, "BS_MAT_EXT_WORDS must be 52");
+_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 208 bytes");
 _Static_assert(sizeof(BsMatExt) % 16u == 0u, "BsMatExt must be 16-byte aligned");
 _Static_assert(offsetof(BsMatExt, slots) == 4u, "BsMatExt.slots offset");
 _Static_assert(offsetof(BsMatExt, medium_id) == 96u, "BsMatExt.medium_id offset");
 _Static_assert(offsetof(BsMatExt, matte_group) == 100u, "BsMatExt.matte_group offset");
+_Static_assert(offsetof(BsMatExt, triplanar_scale) == 104u, "BsMatExt.triplanar_scale offset");
+_Static_assert(offsetof(BsMatExt, weather_flags) == 108u, "BsMatExt.weather_flags offset");
+_Static_assert(offsetof(BsMatExt, ao) == 112u, "BsMatExt.ao offset");
+_Static_assert(offsetof(BsMatExt, reserved) == 204u, "BsMatExt.reserved offset");
 _Static_assert(sizeof(BsMedium3D) == BS_MEDIUM_WORDS * sizeof(uint32_t), "BsMedium3D must be 96 bytes");
 _Static_assert(sizeof(BsMedium3D) % 16u == 0u, "BsMedium3D must be 16-byte aligned");
 _Static_assert(offsetof(BsMedium3D, vol_slot) == 80u, "BsMedium3D.vol_slot offset");

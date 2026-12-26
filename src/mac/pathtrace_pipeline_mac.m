@@ -263,7 +263,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         film|=(pb&BS_MAT_EXT_BIT_FILM_THICKNESS_NM)!=0u;
         fuzz|=(pb&BS_MAT_EXT_BIT_FUZZ_WEIGHT)!=0u;
         pom|=(pb&BS_MAT_EXT_BIT_HEIGHT_SCALE)!=0u;
-        weather|=(pb&BS_MAT_EXT_BIT_WEATHERING)!=0u;
+        weather|=(pb&BS_MAT_EXT_BIT_WEATHERING)!=0u || (frame->matExt.weatherUnion&BS_WEATHER_SURFACE_MASK)!=0u;
         procedural|=(pb&BS_MAT_EXT_BIT_WEAR)!=0u;
         subsurface|=(pb&BS_MAT_EXT_BIT_SUBSURFACE)!=0u;
     }

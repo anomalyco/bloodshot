@@ -2,6 +2,7 @@
 // points, mirroring src/linux/canvas.c. Snapshot the pose and all borrowed
 // geometry before returning to Blood.
 #pragma once
+#include "../gpu/pathtrace_mat_ext_abi.h"
 
 static uint64_t stage_plate(Input in, const Patch *patch) {
   if (selected) return fail("a project precomp cannot stage Scene3D geometry");
@@ -81,7 +82,7 @@ uint64_t bloodshot_pathtrace_linear_mat_ext(
     const float *p, uint64_t np, const uint32_t *exts, uint64_t nexts,
     const uint32_t *ext_of_draw, uint64_t ndraws,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % 28u) != 0u)
+  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % BS_MAT_EXT_WORDS) != 0u)
     return fail("invalid Scene3D MatExt slices");
   return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
 }
@@ -92,7 +93,7 @@ uint64_t bloodshot_pathtrace_linear_mediums(
     const uint32_t *ext_of_draw, uint64_t ndraws,
     const uint32_t *mediums, uint64_t nmed,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % 28u) != 0u ||
+  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % BS_MAT_EXT_WORDS) != 0u ||
       (nmed > 0u && !mediums) || (nmed % 24u) != 0u)
     return fail("invalid Scene3D MatExt/Medium3D slices");
   return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);

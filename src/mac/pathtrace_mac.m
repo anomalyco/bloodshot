@@ -86,9 +86,12 @@ static void drop_bank_and_stamp(uint64_t stamp) {
 }
 
 static bool paint_ok(const float *paint, NSUInteger n) {
-    for (NSUInteger j = 0; j < n; ++j)
+    for (NSUInteger j = 0; j < n; ++j) {
         for (NSUInteger c = 0; c < 3; ++c)
-        if (paint[8*j + c] < 0 || paint[8*j + c] > 1) return false;
+            if (!(paint[8*j + c] >= 0.f && paint[8*j + c] <= 1.f)) return false;
+        if (!(paint[8*j + 6] >= -1.f && paint[8*j + 6] <= 1.f) ||
+            !(paint[8*j + 7] >= -1.f && paint[8*j + 7] <= 1.f)) return false;
+    }
     return true;
 }
 

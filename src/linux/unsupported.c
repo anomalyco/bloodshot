@@ -2,6 +2,7 @@
 // frames.
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
+#include "../gpu/pathtrace_mat_ext_abi.h"
 void bloodshot_av_set_audio_duration(uint64_t, uint64_t) {}
 uint64_t bloodshot_av_commit_captured(uint64_t) { return 0; }
 uint64_t bloodshot_av_read_captured(uint64_t, const uint8_t *, uint64_t, uint8_t *, uint64_t) { return 0; }
@@ -63,8 +64,8 @@ uint64_t bloodshot_canvas_spheres(const float *spheres, uint64_t ns,
 uint64_t bloodshot_canvas_mat_ext(const uint32_t *exts, uint64_t nexts,
                                   const uint32_t *ext_of_draw, uint64_t ndraws) {
   if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw)) return 0u;
-  if ((nexts % 28u) != 0u) return 0u;
-  const uint64_t count = nexts / 28u;
+  if ((nexts % BS_MAT_EXT_WORDS) != 0u) return 0u;
+  const uint64_t count = nexts / BS_MAT_EXT_WORDS;
   for (uint64_t d = 0u; d < ndraws; ++d) {
     if ((uint64_t)ext_of_draw[d] > count) return 0u;
   }
