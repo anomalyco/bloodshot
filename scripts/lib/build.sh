@@ -319,7 +319,18 @@ run_test() {
   elif [[ $WINDOWS == 1 ]]; then
     mkdir -p "$ROOT/target"
     local win_dir="${WINDIR:-${windir:-C:\\Windows}}"
-    cp "$(cygpath -u "$win_dir")/Fonts/arial.ttf" "$ROOT/target/windows-face-test.ttf"
+    local font_src font_dst font_tmp
+    font_src="$(cygpath -u "$win_dir")/Fonts/arial.ttf"
+    font_dst="$ROOT/target/windows-face-test.ttf"
+    # Skip rewriting an unchanged fixture: DirectWrite can briefly keep a
+    # prior test process's mapping open, making an in-place cp fail.
+    if [[ ! -f "$font_dst" ]] || ! cmp -s "$font_src" "$font_dst"; then
+      font_tmp="$font_dst.tmp.$$"
+      if ! cp -f "$font_src" "$font_tmp" || ! mv -f "$font_tmp" "$font_dst"; then
+        rm -f "$font_tmp"
+        return 1
+      fi
+    fi
     # Cacheable Blood workers inherit only System32 on PATH. They share
     # a PE with effectful tests but never enter the GPU or FFmpeg code.
     win_delayload_env
