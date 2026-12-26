@@ -621,7 +621,7 @@ test "farm: local single-output still, crop, pick, and truncated-PNG resume" {
         let trunc = sample_png_bytes().slice(0, 33)
         std.sys.Fs.write("$root/s/still.png", trunc)?
         let (rc_r, raw_r) = run_cli([
-            "--binary", binary, "--still", "f12", "--resume",
+            "--binary", binary, "--still", "f12", "--set", "EXPOSURE=1.0", "--resume",
             "--worker", "local", "--min-disk-gib", "0", "--out", "$root/s",
         ], true)?
         assert rc_r == 0u8 && is_valid_png_file("$root/s/still.png")
@@ -629,5 +629,112 @@ test "farm: local single-output still, crop, pick, and truncated-PNG resume" {
         let mr = doc.root()
         assert (mr.get("rendered_frames").unwrap_or(mr).as_u64() ?? 0) == 1
         assert (mr.get("skipped_frames").unwrap_or(mr).as_u64() ?? 99) == 0
+    }
+}
+
+test "farm: resume rerenders stale frames after interrupted job change or rebuild" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = make_test_dir("resume-stale")?
+        defer remove_tree_quiet(root)
+        let script = r#"#!/bin/sh
+set -eu
+dir=""; at=""; ss="0"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --stills) dir="$2"; shift 2 ;;
+    --at) at="$2"; shift 2 ;;
+    --shutter-samples) ss="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$dir"
+IFS=","; for tok in $at; do
+  n="${tok#f}"
+  if [ "${FAIL_FRAME:-}" = "$n" ]; then echo "boom $n" >&2; exit 7; fi
+  tag="f=$n,ss=$ss"; oct=$(printf '%03o' "${#tag}")
+  {
+    printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\000\001\000\000\000\001\010\006\000\000\000\037\025\304\211'
+    printf '\000\000\000'"\\$oct"'tEXt%s\000\000\000\000\000\000\000\000IEND\256\102\140\202' "$tag"
+  } > "$dir/f${n}.png"
+done
+"#
+        let binary = make_fake_binary("$root/film", script)?
+        let out_dir = "$root/out"
+        // 1. Draft render (ss=1) completes all 4 frames.
+        let (rc1, _) = run_cli([
+            "--binary", binary.clone(), "--frames", "0..3", "--batch-size", "2",
+            "--worker", "local", "--min-disk-gib", "0", "--extra-args", "--shutter-samples 1",
+            "--out", out_dir.clone(),
+        ], true)?
+        assert rc1 == 0u8
+        // 2. Real render (ss=8) finishes batch 0 (f0,f1) and fails on batch 1 (f2,f3).
+        let (rc2, _) = run_cli([
+            "--binary", binary.clone(), "--frames", "0..3", "--batch-size", "2", "--retries", "0",
+            "--worker", "local", "--min-disk-gib", "0", "--env", "FAIL_FRAME=2",
+            "--extra-args", "--shutter-samples 8", "--out", out_dir.clone(),
+        ], true)?
+        assert rc2 != 0u8
+        // 3. Resume (ss=8) must keep f0,f1 and re-render stale f2,f3 from the draft.
+        let (rc3, raw3) = run_cli([
+            "--binary", binary.clone(), "--frames", "0..3", "--batch-size", "2",
+            "--worker", "local", "--min-disk-gib", "0", "--extra-args", "--shutter-samples 8",
+            "--resume", "--out", out_dir.clone(),
+        ], true)?
+        assert rc3 == 0u8
+        let d3 = std.json.Doc.parse(raw3)?
+        let m3 = d3.root()
+        assert (m3.get("skipped_frames").unwrap_or(m3).as_u64() ?? 99) == 2
+        assert (m3.get("rendered_frames").unwrap_or(m3).as_u64() ?? 99) == 2
+        for f in 0u64..4u64 {
+            let raw = std.sys.Fs.read(std.path.join(out_dir, frame_output_name(f)))?
+            assert bytes_contains_str(raw.view_of(), "f=$f,ss=8")
+        }
+        // 4. Rebuilding the binary invalidates all prior .job sidecars on --resume.
+        let _ = make_fake_binary(binary, "$script# rebuilt\n")?
+        let (rc4, raw4) = run_cli([
+            "--binary", binary, "--frames", "0..3", "--worker", "local", "--min-disk-gib", "0",
+            "--extra-args", "--shutter-samples 8", "--resume", "--out", out_dir,
+        ], true)?
+        assert rc4 == 0u8
+        let d4 = std.json.Doc.parse(raw4)?
+        let m4 = d4.root()
+        assert (m4.get("skipped_frames").unwrap_or(m4).as_u64() ?? 99) == 0
+        assert (m4.get("rendered_frames").unwrap_or(m4).as_u64() ?? 99) == 4
+    }
+}
+
+test "farm: mux writes sibling temp atomically and preserves prior movie on failure" {
+    provide { std.sys.Host } {
+        let root = make_test_dir("mux-atomic")?
+        defer remove_tree_quiet(root)
+        let (frames_dir, dest_dir, bin_dir, tmp_dir) = ("$root/frames", "$root/dest", "$root/bin", "$root/tmp")
+        mkdir_all(frames_dir)?; mkdir_all(dest_dir)?; mkdir_all(bin_dir)?
+        std.sys.Fs.write("$frames_dir/frame_000000.png", sample_png_bytes())?
+        let (fail_flag, log_path) = ("$root/fail", "$root/ff.log")
+        let ff_body = r#"set -eu; for last; do :; done; printf '%s\n' "$last" > "$FF_LOG"; printf '%s\n' "$*" > "$FF_LOG.args"; printf 'partial' > "$last"; if [ -f "$FF_FAIL" ]; then echo 'disk full' >&2; exit 1; fi; printf 'new-movie' > "$last""#
+        let fake_ff = "#!/bin/sh\nFF_LOG='$log_path'\nFF_FAIL='$fail_flag'\n$ff_body\n"
+        let _ = make_fake_binary("$bin_dir/ffmpeg", fake_ff)?
+        let movie = "$dest_dir/movie.mp4"
+        std.sys.write_text(movie, "good-movie")?
+        std.sys.write_text(fail_flag, "1")?
+        let failed = try {
+            mux_frames([0], frames_dir, movie, "60", 17, .None, bin_dir, tmp_dir)?
+            false
+        } catch { Error { .. } => true }
+        assert failed
+        assert std.sys.Fs.read_text(movie)? == "good-movie"
+        let staged = std.sys.Fs.read_text(log_path)?.trim()
+        assert staged != movie && staged.starts_with("$dest_dir/.") && staged.ends_with(".mp4")
+        assert std.sys.Fs.list(dest_dir)?.len() == 1
+
+        std.sys.Fs.remove(fail_flag)?
+        let wav = "$root/short.wav"
+        std.sys.write_text(wav, "RIFF")?
+        let mov = "$dest_dir/movie.mov"
+        mux_frames([0], frames_dir, mov, "60", 17, .Some(wav), bin_dir, tmp_dir)?
+        assert std.sys.Fs.read_text(mov)? == "new-movie"
+        assert std.sys.Fs.read_text(log_path)?.trim().ends_with(".mov")
+        assert std.sys.Fs.read_text("$log_path.args")?.contains("-af apad -shortest")
+        assert std.sys.Fs.list(dest_dir)?.len() == 2
     }
 }
