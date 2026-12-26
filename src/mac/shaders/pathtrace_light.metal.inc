@@ -53,6 +53,10 @@ float lamp_specular_scale(device const Object &lamp) {
     float k = lamp.finish.w;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8 || k == -3) ? lamp.lamp.w : 1.f;
 }
+// ScrimOptions.glossy_only (cone.y > 0 on finish.w == -3) suppresses diffuse emission.
+float lamp_diffuse_scale(device const Object &lamp) {
+    return (lamp.finish.w == -3 && lamp.cone.y > 0) ? 0.f : 1.f;
+}
 // Emitters omitted from the TLAS (mask 0) have no competing BSDF hit in MIS.
 bool lamp_is_hidden_field(device const Object &lamp) {
     float k = lamp.finish.w;

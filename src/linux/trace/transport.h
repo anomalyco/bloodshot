@@ -88,6 +88,9 @@ static inline float pt_lamp_specular_scale(const Material *m) {
   float k=m->finish.w;
   return (k==1 || k==2 || k==3 || k==7 || k==8 || k==-3) ? m->lamp.w : 1.f;
 }
+static inline float pt_lamp_diffuse_scale(const Material *m) {
+  return (m->finish.w==BS_DRAW_BOUNCE_CARD && m->cone.y>0) ? 0.f : 1.f;
+}
 static inline bool pt_lamp_hidden_field(const Material *m) {
   float k=m->finish.w;
   return (k==5 && m->lamp.w==2) || ((k==2 || k==7) && m->lamp.w==0);

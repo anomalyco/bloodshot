@@ -145,9 +145,31 @@ priv fn layout_sources(decl: ui.engine.Decl, mut shown: ui.engine.Shown, theme: 
     sources
 }
 
+/// Resolves a `TextRun`'s clip rectangle, unpacking `RUN_CLIP_INDEX` and `RUN_BANDED` (`NO_CLIP`
+/// means unclipped) identically to `pkg/ui/inspect/audit.blood`. Returns `.None` on an invalid slot.
+@budget(max_heap_allocs: 0)
+priv fn resolve_run_clip(tr: ui.engine.TextRun, clips: [ui.engine.ClipRect]) -> Option<[f32; 4]> {
+    let raw = std.simd.f32x4.to_array(tr.clip)
+    if (tr.align & ui.engine.RUN_CLIP_INDEX) == 0u8 { return .Some(raw) }
+    let cix = raw[0].to_bits().to_u64()
+    let banded = (tr.align & ui.engine.RUN_BANDED) != 0u8
+    if banded && cix == ui.engine.NO_CLIP.to_u64() { return .Some([0.0, 0.0, 0.0, 0.0]) }
+    if cix < clips.len { .Some(std.simd.f32x4.to_array(clips[cix].rect)) } else { .None }
+}
+
+/// Resolves a `QuadInst`'s clip rectangle, unpacking `QUAD_CLIP_INDEX` from `flags >> 16`.
+@budget(max_heap_allocs: 0)
+priv fn resolve_quad_clip(q: ui.engine.QuadInst, clips: [ui.engine.ClipRect]) -> Option<[f32; 4]> {
+    if (q.flags & ui.engine.QUAD_CLIP_INDEX) == 0u32 { return .Some(std.simd.f32x4.to_array(q.clip)) }
+    let cix = (q.flags >> 16u32).to_u64()
+    if cix < clips.len { .Some(std.simd.f32x4.to_array(clips[cix].rect)) } else { .None }
+}
+
 /// Keep all 64 bits of a real ui.Id in JSON readers that parse numbers as doubles.
-priv fn layout_source_json(clip: simd<f32, 4>, shown: ui.engine.Shown, layers: [bloodshot.gpu.LayerInst]) -> str {
-    let tag = std.simd.f32x4.to_array(clip)[0].to_u64()
+priv fn layout_source_json(clip: Option<[f32; 4]>, shown: ui.engine.Shown, layers: [bloodshot.gpu.LayerInst]) -> str {
+    let .Some(ca) = clip else { return "\"id\":null" }
+    if !std.f32.is_finite(ca[0]) || ca[0] <= 0.0 { return "\"id\":null" }
+    let tag = ca[0].to_u64()
     if tag == 0 || tag > shown.id.len() { return "\"id\":null" }
     let node = tag - 1
     let id = shown.id[node]
@@ -162,7 +184,8 @@ priv fn layout_box_source_json(i: u64, sources: ui.engine.FrameBuffers, shown: u
     if i < stage.under.len() { return "\"id\":null" }
     let q = i - stage.under.len()
     if q < sources.quads.len() {
-        return layout_source_json(sources.quads[q].clip, shown, stage.layers)
+        let rc = resolve_quad_clip(sources.quads[q], sources.clips.view_of())
+        return layout_source_json(rc, shown, stage.layers)
     }
     // World lights have no slab identity, but can still be part of a pre-comp.
     let light = q - sources.quads.len()
@@ -173,6 +196,91 @@ priv fn layout_box_source_json(i: u64, sources: ui.engine.FrameBuffers, shown: u
         }
     }
     "\"id\":null"
+}
+
+/// `TextSystem` adapter that measures registered user faces with their exact `FaceTable` advances
+/// and kerning, falling back to `SfText` for built-in faces, unbound slots, or uncovered glyphs.
+priv struct MeasuredText {
+    base: SfText
+    tables: FaceTables
+}
+
+priv fn MeasuredText.exact_slice_w(t: MeasuredText, si: u64, view: [u8], from: u64, to: u64, pt: f32) -> Option<f32> {
+    if to <= from || to > view.len { return .None }
+    let s = std.text.from_utf8_lossy(view[from..to])
+    if t.tables.tables[si].covers(s) { .Some(t.tables.tables[si].advance(s, pt)) } else { .None }
+}
+
+impl ui.engine.TextSystem for MeasuredText {
+    fn line(t: MeasuredText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        if len > 0u32 {
+            if t.tables.slot(font.face) is .Some(si) {
+                let pt = font.effective_pt()
+                let from = at.to_u64()
+                let to = from + len.to_u64()
+                if t.exact_slice_w(si, bytes.view_of(), from, to, pt) is .Some(w) {
+                    return ui.engine.GlyphMetrics { w, h: t.base.line * pt, base: t.base.ascent * pt }
+                }
+            }
+        }
+        ui.engine.TextSystem.line(t.base, font, bytes, at, len)
+    }
+
+    fn wrap(t: MeasuredText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        if len > 0u32 {
+            if t.tables.slot(font.face) is .Some(si) {
+                let pt = font.effective_pt()
+                let view = bytes.view_of()
+                let from = at.to_u64()
+                let to = from + len.to_u64()
+                if to <= view.len && t.tables.tables[si].covers(std.text.from_utf8_lossy(view[from..to])) {
+                    let space = t.tables.tables[si].advance(" ", pt)
+                    let lines: u64 = 1
+                    let cur: f32 = 0.0
+                    let widest: f32 = 0.0
+                    let word_at = from
+                    for i in from..(to + 1) {
+                        if i == to || view[i] == ' ' {
+                            if i > word_at {
+                                let ww = t.tables.tables[si].advance(std.text.from_utf8_lossy(view[word_at..i]), pt)
+                                if cur > 0.0 && cur + space + ww > width {
+                                    if cur > widest { widest = cur }
+                                    lines += 1
+                                    cur = ww
+                                } else if cur > 0.0 {
+                                    cur = cur + space + ww
+                                } else {
+                                    cur = ww
+                                }
+                            }
+                            word_at = i + 1
+                        }
+                    }
+                    if cur > widest { widest = cur }
+                    return ui.engine.GlyphMetrics { w: widest, h: t.base.line * pt * lines.to_f32(), base: t.base.ascent * pt }
+                }
+            }
+        }
+        ui.engine.TextSystem.wrap(t.base, font, bytes, at, len, width)
+    }
+
+    fn empty(t: MeasuredText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.empty(t.base, font)
+    }
+}
+
+/// Registers any not-yet-loaded font files from `fonts` into `TextHost` and captures their
+/// `FaceTable` metrics for `--dump-layout`.
+priv fn scene_dump_text(fonts: [FontSpec]) -> MeasuredText needs { TextHost } {
+    let slots: Vec<u8> = []
+    for i in 0..fonts.len {
+        let f = fonts[i]
+        if f.slot >= ui.FACE_USER && !face_registered(f.slot) {
+            let _ = register_font_file(f.spec, f.slot)
+        }
+        slots.push(f.slot)
+    }
+    MeasuredText { base: SfText {}, tables: FaceTables.measure(slots.view_of()) }
 }
 
 /// Evaluates `scene` at `t_ns` on CPU. Run and box rects remain the original layout stream
@@ -214,7 +322,7 @@ pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
         let rw = ra[2]
         let rh = ra[3]
         if !(rw > 0.0 && rh > 0.0) { continue }
-        let ca = std.simd.f32x4.to_array(tr.clip)
+        let .Some(ca) = resolve_run_clip(tr, fb.clips.view_of()) else { continue }
         let has_clip = !(ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0)
         let vx0 = if has_clip { std.num.max<f32>(rx, ca[0]) } else { rx }
         let vy0 = if has_clip { std.num.max<f32>(ry, ca[1]) } else { ry }
@@ -231,7 +339,7 @@ pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
         let overlay_s = if (tr.align & 128u8) != 0u8 { "true" } else { "false" }
         let align_val = (tr.align & 3u8).to_u64()
         let source = if i < sources.runs.len() {
-            layout_source_json(sources.runs[i].clip, slab.shown, stage.layers)
+            layout_source_json(resolve_run_clip(sources.runs[i], sources.clips.view_of()), slab.shown, stage.layers)
         } else { "\"id\":null" }
         out.push("{\"index\":$i,$source,\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
         out.push("\"visible_rect\":${fmt_rect_json(vx0, vy0, vw_vis, vh_vis)},")
@@ -258,7 +366,7 @@ pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
         if sa > alpha { alpha = sa }
         if !(alpha > 0.001) { continue }
 
-        let ca = std.simd.f32x4.to_array(q.clip)
+        let .Some(ca) = resolve_quad_clip(q, fb.clips.view_of()) else { continue }
         let has_clip = !(ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0)
         let vx0 = if has_clip { std.num.max<f32>(qx, ca[0]) } else { qx }
         let vy0 = if has_clip { std.num.max<f32>(qy, ca[1]) } else { qy }

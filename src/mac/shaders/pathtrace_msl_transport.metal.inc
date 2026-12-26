@@ -475,10 +475,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                               emitted(o,pos,-r.direction,bank,spread);
             }
             float ss=lamp_specular_scale(o);
+            float ds=lamp_diffuse_scale(o);
             float3 dp=diffuse_part;
-            if (ss<1.f) {
-                flux*=mix(float3(1.f),float3(ss),last_gloss);
-                if (depth==1u && primary) dp=diffuse_part/max(diffuse_part+(1.f-diffuse_part)*ss,1e-10f);
+            if (ss<1.f || ds<1.f) {
+                flux*=mix(float3(ds),float3(ss),last_gloss);
+                if (depth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
             }
             add_light(result,weight*flux*balance,dp);
             if (!depth) guide.depth=hit.distance;

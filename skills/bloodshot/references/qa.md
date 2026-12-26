@@ -14,7 +14,8 @@ The wrapper builds as needed. `--lint` runs the CPU verifier. `--fail-fast` can 
 
 | [Report field](../../../src/verify/rules.blood) | How to use it |
 |---|---|
-| `frames`, `elapsed_ms`, `findings` | Check coverage and the failing rule. Inspect f−1, f and f+1. A deliberate editorial cut belongs in `Scene.cuts`. |
+| `frames`, `elapsed_ms`, `findings` | Check coverage and the failing rule. Inspect f−1, f and f+1. A deliberate editorial cut belongs in `Scene.cuts`; an intentional fast slide or whip pan belongs in `Scene.whips` (per-frame contrast, overflow and clip checks stay active). |
+| `warnings` | Non-fatal advisories, including MetalRT-only `Scene3D` features (`SphereCloud3D`, `Medium3D`, `Material3D.masks`, `Material3D.weather`/triplanar/`matte_group`) skipped on Linux and Windows. |
 | `first_defect`, `defects` | Read `frame`, `rule`, `detail` and `bbox` (`{x,y,w,h}` in logical points or `null`; multiply by backing scale for pixels). `defects` lists up to `VerifyConfig.max_defects` hits (64 by default) across the checked `--from`/`--to` range. |
 | `audit.word_collision_details` | Check the two strings, `bbox_a`, `bbox_b`, `first_frame`, `span_frames` and `gap_pt`. `VerifyConfig.max_word_collision_details` caps JSON detail at 64 by default; 0 uncaps it. Use the count for the total. |
 | `audit.peak_quads`, `peak_tris`, `peak_strokes`, `peak_shader_rects` | Check [drawing budgets](graphics.md#panels-glass-and-light). A dropped instance or `gpu_cap_exceeded` means the picture is incomplete. |
@@ -75,13 +76,13 @@ Design for **at most two flashes in any sliding second**. Keep to three or fewer
 
 The scanner counts opposing general-luminance and saturated-red transitions separately. It flags more than `--max-flashes N` qualifying pairs in one second (default `3`, unsigned integer) covering at least 25% of the frame or a local window scaled from 341×256 at 1024×768. Read `picture.flash_spans`: kind, scope, start and end frame, peak rate and `bbox` in **pixels**.
 
-Small patches warn at 2% of a local window by default. `--strict-small-patch` makes them fail. `--strict-health` also fails long black heads or tails, crushed low-luma spans and frozen spans. Review intentional holds and fades. The [analysis grid](../../../src/verify/picture/flash_qa.blood) is at most 64×48 by default. Inspect fine patterns manually. A passing scan alone cannot certify safety. For a loop, scan an extra wrap of consecutive pictures across the join.
+Small patches warn at 2% of a local window by default. `--strict-small-patch` makes them fail. `--strict-health` also fails long black heads or tails, crushed low-luma spans and frozen spans. Declare intentional still holds with repeatable `--hold FROM..TO` (seconds, e.g. `--hold 27..30` or `--hold 27s..30s`) or `PictureQaConfig.holds` / `Scene.holds`; any portion of a freeze outside a hold is still checked against `min_freeze_frames`, and all other health checks stay active. The [analysis grid](../../../src/verify/picture/flash_qa.blood) is at most 64×48 by default. Inspect fine patterns manually. A passing scan alone cannot certify safety. For a loop, scan an extra wrap of consecutive pictures across the join.
 
 ## Sound checks
 
 [Audio QA](../../../src/verify/audio/audio_qa.blood) reads a WAV. The [default gate](../../../src/audio/meter.blood) accepts −24 to −12 integrated LUFS, ≤ −1 dBTP and zero clipped samples. Those are limits. Choose a [mix target](sound.md#master-once) with headroom.
 
-- Compare master and decoded WAV: `frames` counts sample pairs. Check loudness, true peak, `checks`, DC per channel, clicks, stereo correlation, low-frequency side energy and quiet-window `hf_floor_steps`.
+- Compare master and decoded WAV: `frames` counts sample pairs. Check loudness, true peak, `checks` (`lufs`, `true_peak`, `clipping`, `dc`, `clicks`, `stereo_corr`, `sub_side`, `seam`, `sof_chop`, `eof_chop`, `hf_floor`), DC per channel, `click_count` and `click_times_ms` (up to 64 timestamps), stereo correlation, low-frequency side energy and quiet-window `hf_floor_steps`.
 - Inspect the first and last 20 ms for hot edges (default −45 dBFS). Restore the attack or decay. `--allow-sof-cut` and `--allow-eof-cut` exempt intentional hard cuts at the selected edge. `--loop` checks the audio seam and skips both edge tests.
 - For deeper [audio analysis](sound.md#read-loudness-without-changing-it), pass `--sections 'name:start_s:end_s,...'`, repeatable `--stem NAME=FILE.wav` (per-stem share and masking), `--chroma` (12-bin C–B profile), `--loop-audio` (cyclic step, slope, RMS and crossfade hint), `--spec-out FILE.png` (spectrogram + waveform PNG) and `--seam-wave-out FILE` (zoomed 1024×256 loop-seam waveform PNG over ±20 ms; requires `--audio` and `--loop-audio`). `--chroma`, `--loop-audio` and `--spec-out` require `--audio`.
 - Play the movie at delivery speed. Check synchronization, speech, silence, tails, motion and any join. Record what you **watched**, what you **heard**, what the tools measured and what remains unwatched or unlistened.

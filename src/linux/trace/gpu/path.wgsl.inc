@@ -188,7 +188,8 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             }
             var flux=emitted(hit.id,r.o+r.d*hit.t,-r.d);
             let ss=lampSpecScale(m);
-            if(ss<1.) {flux*=mix(vec3f(1),vec3f(ss),lastGloss);}
+            let ds=lampDiffScale(m);
+            if(ss<1. || ds<1.) {flux*=mix(vec3f(ds),vec3f(ss),lastGloss);}
             let value=weight*flux*k;
             if(hasStar && depth==0u && m.finish.w==4. && sample.id!=paneImage) {
                 sample.meter=dot(value,vec3f(.6,.32,.08));
@@ -213,7 +214,10 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             var em=s.emission;
             if(m.finish.w==-3.) {
                 if(studioBackface(m,-r.d)) {em=vec3f(0);}
-                else if(m.lamp.w<1.) {em*=mix(vec3f(1),vec3f(m.lamp.w),lastGloss);}
+                else {
+                    let ds=lampDiffScale(m);
+                    if(m.lamp.w<1. || ds<1.) {em*=mix(vec3f(ds),vec3f(m.lamp.w),lastGloss);}
+                }
             }
             sample.light+=weight*em;
         }
