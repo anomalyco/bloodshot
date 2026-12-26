@@ -12,8 +12,18 @@ typedef unsigned char uchar;
 #undef min
 #undef max
 #endif
-#define min(a, b) __builtin_elementwise_min((a), (b))
-#define max(a, b) __builtin_elementwise_max((a), (b))
+static inline float2 bs_min_f2(float2 a, float2 b) { return (float2){fminf(a.x, b.x), fminf(a.y, b.y)}; }
+static inline float3 bs_min_f3(float3 a, float3 b) { return (float3){fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z)}; }
+static inline float4 bs_min_f4(float4 a, float4 b) { return (float4){fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), fminf(a.w, b.w)}; }
+static inline float2 bs_max_f2(float2 a, float2 b) { return (float2){fmaxf(a.x, b.x), fmaxf(a.y, b.y)}; }
+static inline float3 bs_max_f3(float3 a, float3 b) { return (float3){fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z)}; }
+static inline float4 bs_max_f4(float4 a, float4 b) { return (float4){fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), fmaxf(a.w, b.w)}; }
+static inline int bs_min_i(int a, int b) { return a < b ? a : b; }
+static inline int bs_max_i(int a, int b) { return a > b ? a : b; }
+static inline unsigned bs_min_u(unsigned a, unsigned b) { return a < b ? a : b; }
+static inline unsigned bs_max_u(unsigned a, unsigned b) { return a > b ? a : b; }
+#define min(a, b) _Generic((a), float: fminf, double: fmin, float2: bs_min_f2, float3: bs_min_f3, float4: bs_min_f4, int: bs_min_i, unsigned: bs_min_u)((a), (b))
+#define max(a, b) _Generic((a), float: fmaxf, double: fmax, float2: bs_max_f2, float3: bs_max_f3, float4: bs_max_f4, int: bs_max_i, unsigned: bs_max_u)((a), (b))
 #define abs(a) __builtin_elementwise_abs(a)
 #define floor(a) __builtin_elementwise_floor(a)
 #define exp(a) __builtin_elementwise_exp(a)

@@ -186,9 +186,9 @@ Copy-File (Join-Path $ZlibRoot 'include\zlib.h')  (Join-Path $Inc 'zlib.h')
 Copy-File (Join-Path $ZlibRoot 'include\zconf.h') (Join-Path $Inc 'zconf.h')
 $zlibLib = Find-First @((Join-Path $ZlibRoot 'lib\libz_st.lib'), (Join-Path $ZlibRoot 'lib\zlib.lib'), (Join-Path $ZlibRoot 'lib\zlibstatic.lib'))
 Copy-File $zlibLib (Join-Path $Lib 'zlib.lib')
-foreach ($dll in @('zlib.dll', 'zlib1.dll')) {
-    $src = Join-Path $ZlibRoot "bin\$dll"
-    if (Test-Path $src) { Copy-File $src (Join-Path $Bin $dll) }
+foreach ($zlibDllName in @('zlib.dll', 'zlib1.dll')) {
+    $zlibDllPath = Join-Path $ZlibRoot "bin\$zlibDllName"
+    if (Test-Path $zlibDllPath) { Copy-File $zlibDllPath (Join-Path $Bin $zlibDllName) }
 }
 # --------------------------------------------------------------------- blood
 Step 'Installing the Blood compiler'
