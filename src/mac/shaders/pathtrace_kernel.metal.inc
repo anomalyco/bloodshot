@@ -61,6 +61,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         texture2d<half,access::read> backdrop [[texture(3)]],
                         texture2d<half,access::write> glossy [[texture(4)]],
                         texture2d<half,access::write> front [[texture(5)]],
+                        device const uint4 *causticHash [[buffer(10)]],
                         device const Probe *probes [[buffer(11)]],
                         device const float *cdf [[buffer(9)]],Dome env [[texture(6)]],
                         texture2d<float,access::read> samples [[texture(7)]],
@@ -342,7 +343,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             FlatAcc flatAcc={a,b,normal,base,worst,second,third,brightest,runner,first,paneImages,mixed};
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
-                         eye,g,eyeRay,mirror,probes,time,p,env,cdf,samples,guides,localLight,traceExtra,
+                         eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,localLight,traceExtra,
                          sobol,low,size,dot(dir,lens.fwd),count,flatAcc);
             if (flat_loop) {
                 a=flatAcc.a;
@@ -361,7 +362,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
 #else
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
-                         eye,g,eyeRay,mirror,probes,time,p,env,cdf,samples,guides,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,
+                         eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,
                              useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra);
 #endif
             if (!lane) {

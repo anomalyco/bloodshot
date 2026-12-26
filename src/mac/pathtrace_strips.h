@@ -349,6 +349,14 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             [ce setTexture:guide atIndex:1];
             [ce setTexture:albedo atIndex:2];
             if (frame->primary) [ce setTexture:frame->primary atIndex:16];
+            if (c[BS_CAM_PHOTONS] > 0 || (frame->control & BsControlGeneric)) {
+                id<MTLBuffer> ch = c[BS_CAM_PHOTONS] > 0 ? bs_photon_hash_buffer() : nil;
+                if (ch) [ce setBuffer:ch offset:0 atIndex:10];
+                else {
+                    const simd_uint4 empty = {0};
+                    [ce setBytes:&empty length:sizeof(empty) atIndex:10];
+                }
+            }
             if (c[BS_CAM_PROBE_ITERS] > 0) [ce setBuffer:probes[(unsigned)c[BS_CAM_PROBE_ITERS]%2] offset:0 atIndex:11];
             else if (frame->control & BsControlGeneric) {
                 // Only the all-features control retains the unused Probe*.

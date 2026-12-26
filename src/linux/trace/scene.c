@@ -339,7 +339,7 @@ static bool material_validate(const Material *m, char *reason, size_t cap) {
     return mat_fail(reason,cap,kind==BS_DRAW_SPOT ? "spot visibility mode=%g must be in [0, 1] or 2" :
         "transmission=%g out of [0, 1]",m->lamp.w);
   }
-  if (m->lamp.z && kind!=BS_DRAW_SPOT && kind!=BS_DRAW_POINT_LIGHT) {
+  if (m->lamp.z && kind!=BS_DRAW_SPOT && kind!=BS_DRAW_DIRECTIONAL && kind!=BS_DRAW_POINT_LIGHT) {
     if (kind!=BS_DRAW_INSTANCE)
       return mat_fail(reason,cap,"diffuse_transmission=%g requires ordinary instance (kind=%g)",m->lamp.z,kind);
     if (m->lamp.z<0) {
