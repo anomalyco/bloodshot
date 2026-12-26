@@ -2,13 +2,30 @@
 # Repository gates: layout, file-size budgets, Obj-C/C, hygiene, lint, Python, and batch DAG.
 # Sourced by scripts/bloodshot.
 
-# Films live one level down, in a folder the leaf batch names, under a short name no other film has.
+# Films live under src/examples/<group>/<film>.blood (single-file) or
+# src/examples/<group>/<film>/main.blood plus sibling *.blood helpers (multi-file),
+# under a short name no other film has.
 check_examples_layout() {
-  local bad=0 f g k rel known dupes
+  local bad=0 f g k rel rest film known dupes has_rec=0
   while IFS= read -r f; do
     rel="${f#"$ROOT"/src/examples/}"
-    [[ "$rel" == */* && "${rel#*/}" != */* ]] && continue
-    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/ (folders: ${EXAMPLE_GROUPS[*]})" >&2
+    if [[ "$rel" == */* ]]; then
+      rest="${rel#*/}"
+      if [[ "$rest" != */* ]]; then
+        continue
+      fi
+      if [[ "${rest#*/}" != */* ]]; then
+        g="${rel%%/*}"
+        film="${rest%%/*}"
+        if [[ -f "$ROOT/src/examples/$g/$film/main.blood" ]]; then
+          continue
+        fi
+        echo "layout: src/examples/$g/$film/ is missing main.blood (required for multi-file films)" >&2
+        bad=1
+        continue
+      fi
+    fi
+    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/<film>.blood or src/examples/<folder>/<film>/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
     bad=1
   done < <(if [[ -d "$ROOT/src/examples" ]]; then find "$ROOT/src/examples" -type f -name '*.blood' | LC_ALL=C sort; fi)
   for f in "$ROOT"/src/examples/*/; do
@@ -21,13 +38,22 @@ check_examples_layout() {
       bad=1
     fi
   done
-  for g in "${EXAMPLE_GROUPS[@]}"; do
-    # Blood rejects batch globs that match no files, so only non-empty groups belong in src/package.blood.
-    if [[ -n "$(group_names "$g")" ]] && ! grep -q -F "\"src/examples/$g/*.blood\"" "$ROOT/src/package.blood"; then
-      echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*.blood\"" >&2
-      bad=1
-    fi
-  done
+  if grep -q -F '"src/examples/**/*.blood"' "$ROOT/src/package.blood"; then
+    has_rec=1
+  fi
+  if [[ $has_rec -eq 0 ]]; then
+    for g in "${EXAMPLE_GROUPS[@]}"; do
+      # Blood rejects batch globs that match no files, so without "**" only non-empty groups belong in src/package.blood.
+      if compgen -G "$ROOT/src/examples/$g/*.blood" >/dev/null && ! grep -q -F "\"src/examples/$g/*.blood\"" "$ROOT/src/package.blood"; then
+        echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*.blood\"" >&2
+        bad=1
+      fi
+      if compgen -G "$ROOT/src/examples/$g/*/*.blood" >/dev/null && ! grep -q -F "\"src/examples/$g/*/*.blood\"" "$ROOT/src/package.blood"; then
+        echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*/*.blood\"" >&2
+        bad=1
+      fi
+    done
+  fi
   dupes="$(for g in "${EXAMPLE_GROUPS[@]}"; do group_names "$g"; done | LC_ALL=C sort | uniq -d)"
   if [[ -n "$dupes" ]]; then
     echo "layout: short name in more than one folder: $(echo $dupes)" >&2
@@ -584,16 +610,27 @@ run_dag() {
       line = $0; sub(/exclude:.*/, "", line)
       while (match(line, /"src[^"]*"/)) {
         p = substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH)
+        if (p ~ /\/\*\*\/\*\.blood$/) {
+          sub(/\*\*\/\*\.blood$/, "", p)
+          if (!(p in rec)) rec[p] = r
+          continue
+        }
         sub(/\/\*\.blood$/, "", p); if (p ~ /\.blood$/) { sub(/\/[^\/]*$/, "", p) }
         if (!(p in rank)) rank[p] = r
       }
       next
     }
+    function batch_of(d,   k) {
+      if (d in rank) return rank[d]
+      for (k in rec) if (index(d, k) == 1) return rec[k]
+      return -1
+    }
     FNR == NR { next }
     /^src[^ ]* -> src[^ ]* \(/ {
       a = $1; b = $3; edges++
-      if (!(a in rank) || !(b in rank)) { printf "dag: %s is in no batch (%s)\n", (a in rank) ? b : a, $0; bad++; next }
-      if (rank[a] < rank[b]) { printf "dag: backward edge %s [%s -> %s]\n", $0, bname[rank[a]], bname[rank[b]]; bad++ }
+      ra = batch_of(a); rb = batch_of(b)
+      if (ra < 0 || rb < 0) { printf "dag: %s is in no batch (%s)\n", (ra >= 0) ? b : a, $0; bad++; next }
+      if (ra < rb) { printf "dag: backward edge %s [%s -> %s]\n", $0, bname[ra], bname[rb]; bad++ }
     }
     END {
       order = bname[0]
