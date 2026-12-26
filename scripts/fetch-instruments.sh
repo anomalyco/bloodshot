@@ -104,16 +104,16 @@ lookup_pack() {
 }
 
 check_archive_member() {
-  local name="$1"
+  local name="${1%$'\r'}"
   case "$name" in
-    /*|\\*)
+    /*|\\*|[A-Za-z]:*)
       echo "fetch-instruments: unsafe archive entry: '$name'" >&2
       return 1
       ;;
   esac
   local part
   local -a parts=()
-  IFS='/' read -r -a parts <<< "$name"
+  IFS='/\' read -r -a parts <<< "$name"
   for part in ${parts[@]+"${parts[@]}"}; do
     if [[ "$part" == ".." ]]; then
       echo "fetch-instruments: archive path escapes destination: '$name'" >&2
@@ -125,12 +125,21 @@ check_archive_member() {
 
 unpack_safe() {
   local archive="$1" out_dir="$2" url="$3"
-  local lower_url line mode name
+  local lower_url line mode name win_tar="" tar_bin="" tar_archive="$archive" tar_out="$out_dir"
   lower_url="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"
   mkdir -p "$out_dir"
 
+  case "${OSTYPE:-$(uname -s 2>/dev/null || echo unknown)}" in
+    msys*|cygwin*|win32|MINGW*|MSYS*|CYGWIN*)
+      local win_dir="${WINDIR:-${windir:-C:\\Windows}}" cand
+      cand="$(cygpath -u "$win_dir" 2>/dev/null || printf '%s' "$win_dir")/System32/tar.exe"
+      [[ -x "$cand" ]] && win_tar="$cand"
+      ;;
+  esac
+
   if command -v unzip >/dev/null 2>&1 && unzip -tqq "$archive" >/dev/null 2>&1; then
     while IFS= read -r line; do
+      line="${line%$'\r'}"
       mode="${line:0:1}"
       if [[ "$mode" == "l" ]]; then
         echo "fetch-instruments: refusing symlink in zip: '$line'" >&2
@@ -143,26 +152,38 @@ unpack_safe() {
       fi
     done < <(unzip -Z -s "$archive" | sed '1,2d;$d')
     while IFS= read -r name; do
+      name="${name%$'\r'}"
       [[ -n "$name" ]] || continue
       check_archive_member "$name" || return 1
     done < <(unzip -Z1 "$archive")
     unzip -qq -o "$archive" -d "$out_dir"
-  elif tar -tf "$archive" >/dev/null 2>&1; then
+  else
+    if tar -tf "$archive" >/dev/null 2>&1; then
+      tar_bin="tar"
+    elif [[ -n "$win_tar" ]] && "$win_tar" -tf "$(cygpath -w "$archive")" >/dev/null 2>&1; then
+      # Git for Windows omits unzip and ships GNU tar (no .zip support); System32/tar.exe is bsdtar.
+      tar_bin="$win_tar"
+      tar_archive="$(cygpath -w "$archive")"
+      tar_out="$(cygpath -w "$out_dir")"
+    fi
+    if [[ -z "$tar_bin" ]]; then
+      echo "fetch-instruments: unsupported archive format for $lower_url" >&2
+      return 1
+    fi
     while IFS= read -r line; do
+      line="${line%$'\r'}"
       mode="${line:0:1}"
       if [[ "$mode" != "-" && "$mode" != "d" ]]; then
         echo "fetch-instruments: refusing non-regular entry in tar: '$line'" >&2
         return 1
       fi
-    done < <(tar -tvf "$archive")
+    done < <("$tar_bin" -tvf "$tar_archive")
     while IFS= read -r name; do
+      name="${name%$'\r'}"
       [[ -n "$name" ]] || continue
       check_archive_member "$name" || return 1
-    done < <(tar -tf "$archive")
-    tar -xf "$archive" -C "$out_dir"
-  else
-    echo "fetch-instruments: unsupported archive format for $lower_url" >&2
-    return 1
+    done < <("$tar_bin" -tf "$tar_archive")
+    "$tar_bin" -xf "$tar_archive" -C "$tar_out"
   fi
 
   # Defense in depth: reject any symlink or special file that survived extraction.

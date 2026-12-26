@@ -7,8 +7,11 @@
 bs_resolve_blood_canon() {
   local p="$1"
   local out=""
-  if [[ "$p" != */* ]]; then
+  if [[ "$p" != */* && "$p" != *\\* && "$p" != [A-Za-z]:* ]]; then
     out="$(command -v "$p" 2>/dev/null || true)"
+    [[ -n "$out" ]] && p="$out"
+  elif [[ "$p" == *\\* || "$p" == [A-Za-z]:* ]] && command -v cygpath >/dev/null 2>&1; then
+    out="$(cygpath -u "$p" 2>/dev/null || true)"
     [[ -n "$out" ]] && p="$out"
   fi
   if [[ -L "$p" || -e "$p" ]]; then
@@ -16,6 +19,15 @@ bs_resolve_blood_canon() {
     [[ -n "$out" ]] && p="$out"
   fi
   printf '%s' "$p"
+}
+
+bs_resolve_blood_store_path() {
+  local is_win="$1" p="$2"
+  if [[ $is_win -eq 1 ]] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$p" 2>/dev/null || printf '%s' "$p"
+  else
+    printf '%s' "$p"
+  fi
 }
 
 bs_resolve_blood() {
@@ -33,19 +45,32 @@ bs_resolve_blood() {
   local from_toolchain=0
   local pin=""
   local tc=""
+  local win_local_blood=""
+  if [[ $is_win -eq 1 && -n "${LOCALAPPDATA:-}" ]]; then
+    local lad="$LOCALAPPDATA"
+    if command -v cygpath >/dev/null 2>&1; then
+      lad="$(cygpath -u "$lad" 2>/dev/null || printf '%s' "$lad")"
+    fi
+    win_local_blood="$lad/Programs/Blood/bin/blood$bin_suffix"
+  fi
+
   if [[ -n "${BLOOD_BIN:-}" ]]; then
     BLOOD="$BLOOD_BIN"
   else
     BLOOD=""
-    local host
+    local host tc_ok=0
     host="$(uname -sm 2>/dev/null || true)"
-    if [[ $is_win -eq 0 && -n "$root" && -f "$root/scripts/BLOOD_SHA" &&
-          ( "$host" == "Darwin arm64" || "$host" == "Linux x86_64" ) ]]; then
+    case "$host" in
+      "Darwin arm64"|"Linux x86_64"|"Linux aarch64"|MINGW*\ x86_64|MSYS*\ x86_64|CYGWIN*\ x86_64)
+        tc_ok=1
+        ;;
+    esac
+    if [[ $tc_ok -eq 1 && -n "$root" && -f "$root/scripts/BLOOD_SHA" ]]; then
       pin="$(tr -d '[:space:]' < "$root/scripts/BLOOD_SHA")"
       if [[ "$pin" =~ ^[0-9a-f]{9,40}$ ]]; then
         tc="$root/.toolchain/blood-0.0.23-${pin:0:9}"
-        if [[ -x "$tc/bin/blood" ]]; then
-          BLOOD="$tc/bin/blood"
+        if [[ -x "$tc/bin/blood$bin_suffix" ]]; then
+          BLOOD="$tc/bin/blood$bin_suffix"
           from_toolchain=1
         fi
       fi
@@ -58,6 +83,8 @@ bs_resolve_blood() {
       BLOOD="$root/target/win/bin/blood-0.0.23$bin_suffix"
     elif [[ $is_win -eq 1 && -n "$root" && -x "$root/target/win/bin/blood$bin_suffix" ]]; then
       BLOOD="$root/target/win/bin/blood$bin_suffix"
+    elif [[ -n "$win_local_blood" && -x "$win_local_blood" ]]; then
+      BLOOD="$win_local_blood"
     elif [[ -n "${HOME:-}" && -x "$HOME/.local/opt/blood-0.0.23/blood$bin_suffix" ]]; then
       BLOOD="$HOME/.local/opt/blood-0.0.23/blood$bin_suffix"
     elif [[ -n "${HOME:-}" && -x "$HOME/.local/blood-0.0.23/blood$bin_suffix" ]]; then
@@ -78,39 +105,52 @@ bs_resolve_blood() {
   local dir=""
   [[ "$resolved" == */* ]] && dir="${resolved%/*}"
   local sibling=""
-  if [[ -n "$dir" && -d "$dir/std-store" ]]; then
-    sibling="$dir/std-store"
+  if [[ -n "$dir" ]]; then
+    if [[ -d "$dir/std-store" ]]; then
+      sibling="$dir/std-store"
+    elif [[ -d "$dir/../share/blood/std-store" ]]; then
+      sibling="$(cd "$dir/../share/blood/std-store" 2>/dev/null && pwd || printf '%s' "$dir/../share/blood/std-store")"
+    elif [[ -d "$dir/../share/blood/std-store.current" ]]; then
+      sibling="$(cd "$dir/../share/blood/std-store.current" 2>/dev/null && pwd || printf '%s' "$dir/../share/blood/std-store.current")"
+    fi
   fi
 
+  local chosen=""
   if [[ -n "${BLOOD_STD_STORE:-}" ]]; then
     export BLOOD_STD_STORE
   elif [[ $from_toolchain -eq 1 && -n "$sibling" && -f "$sibling/sysroot.k2" ]]; then
-    export BLOOD_STD_STORE="$sibling"
+    chosen="$sibling"
   elif [[ $is_win -eq 1 && -n "$root" && -d "$root/target/win/std-store" ]]; then
     if [[ -n "$sibling" && -f "$sibling/sysroot.k2" ]] && ! cmp -s "$root/target/win/std-store/sysroot.k2" "$sibling/sysroot.k2" 2>/dev/null; then
-      export BLOOD_STD_STORE="$sibling"
+      chosen="$sibling"
     else
-      export BLOOD_STD_STORE="$native_root/target/win/std-store"
+      chosen="$root/target/win/std-store"
     fi
   elif [[ -n "$root" && -d "$root/.blood/std-store" ]]; then
     if [[ -n "$sibling" && -f "$sibling/sysroot.k2" ]] && ! cmp -s "$root/.blood/std-store/sysroot.k2" "$sibling/sysroot.k2" 2>/dev/null; then
-      export BLOOD_STD_STORE="$sibling"
+      chosen="$sibling"
+    elif [[ $is_win -eq 1 ]]; then
+      chosen="$root/.blood/std-store"
     else
-      export BLOOD_STD_STORE="$native_root/.blood/std-store"
+      chosen="$native_root/.blood/std-store"
     fi
   elif [[ -n "$sibling" ]]; then
-    export BLOOD_STD_STORE="$sibling"
+    chosen="$sibling"
   else
     local base="${resolved##*/}"
     if [[ -n "${HOME:-}" && ( "$base" == "blood-0.0.23" || "$base" == "blood-0.0.23.exe" || "$resolved" == "$HOME/.local/opt/blood-0.0.23/blood$bin_suffix" || "$resolved" == "$HOME/.local/blood-0.0.23/blood$bin_suffix" ) ]]; then
       if [[ -d "$HOME/.local/opt/blood-0.0.23/std-store" ]]; then
-        export BLOOD_STD_STORE="$HOME/.local/opt/blood-0.0.23/std-store"
+        chosen="$HOME/.local/opt/blood-0.0.23/std-store"
       elif [[ -d "$HOME/.local/blood-0.0.23/std-store" ]]; then
-        export BLOOD_STD_STORE="$HOME/.local/blood-0.0.23/std-store"
+        chosen="$HOME/.local/blood-0.0.23/std-store"
       elif [[ -d "$HOME/.local/share/blood/0.0.23/std-store" ]]; then
-        export BLOOD_STD_STORE="$HOME/.local/share/blood/0.0.23/std-store"
+        chosen="$HOME/.local/share/blood/0.0.23/std-store"
       fi
     fi
+  fi
+  if [[ -n "$chosen" ]]; then
+    BLOOD_STD_STORE="$(bs_resolve_blood_store_path "$is_win" "$chosen")"
+    export BLOOD_STD_STORE
   fi
 }
 

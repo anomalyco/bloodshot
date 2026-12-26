@@ -21,7 +21,7 @@ run_performance() {
       ;;
     *)
       build_if_needed src/cli/performance.blood
-      BLOODSHOT_ROOT="$ROOT" exec "$EXAMPLE_BIN" "$@"
+      BLOODSHOT_ROOT="${BLOODSHOT_NATIVE_ROOT:-$ROOT}" exec "$EXAMPLE_BIN" "$@"
       ;;
   esac
 }
@@ -264,7 +264,7 @@ run_golden() {
   trap cleanup_golden EXIT
   if needs_rebuild "$runner" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"; then
     : > "$scratch/started"
-    cp -cR workspace.blood src tools pkg "$scratch/" || cp -R workspace.blood src tools pkg "$scratch/"
+    cp -cR workspace.blood src tools pkg "$scratch/" 2>/dev/null || cp -R workspace.blood src tools pkg "$scratch/"
     driver="$scratch/src/examples/flagship/golden_driver.blood"
     mkdir -p "$(dirname "$driver")"
     cat > "$driver" <<'BLOOD'
@@ -297,7 +297,9 @@ BLOOD
     }
 }
 BLOOD
-    (cd "$scratch" && BLOOD_CACHE_DIR="$scratch_cache" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
+    scratch_cache_env="$scratch_cache"
+    if [[ $WINDOWS == 1 ]]; then scratch_cache_env="$(cygpath -w "$scratch_cache")"; fi
+    (cd "$scratch" && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
     [[ -f "$scratch/runner" ]] || mv "$scratch/runner$BIN_SUFFIX" "$scratch/runner"
     publish_build "$scratch/runner" "$runner" "$scratch/started" "${bloodshot_inputs[@]}" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"
   fi
@@ -389,12 +391,17 @@ USAGE
       sleep "$render_timeout"
       if kill -0 "$render_pid" 2>/dev/null; then
         : > "$wd_flag"
+        win_pid=""
+        if [[ -r "/proc/$render_pid/winpid" ]]; then
+          read -r win_pid < "/proc/$render_pid/winpid" 2>/dev/null || win_pid=""
+          win_pid="${win_pid%$'\r'}"
+        fi
         kill -TERM "$render_pid" 2>/dev/null || true
         sleep 2
         kill -KILL "$render_pid" 2>/dev/null || true
-        # MSYS kill can miss a native Windows child; taskkill is the last word.
-        if kill -0 "$render_pid" 2>/dev/null && command -v taskkill >/dev/null 2>&1; then
-          taskkill //F //T //PID "$render_pid" >/dev/null 2>&1 || true
+        # MSYS kill can miss a native Windows child; taskkill requires the Windows PID.
+        if [[ "$win_pid" =~ ^[0-9]+$ ]] && kill -0 "$render_pid" 2>/dev/null && command -v taskkill >/dev/null 2>&1; then
+          MSYS_NO_PATHCONV=1 taskkill /F /T /PID "$win_pid" >/dev/null 2>&1 || true
         fi
       fi
     ) &
