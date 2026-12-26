@@ -85,7 +85,9 @@ uint64_t bloodshot_lens_last_error(uint8_t *out, uint64_t n) {
 uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
                                         uint32_t w, uint32_t h, const float *p,
                                         uint64_t np, uint32_t seed) {
-  if (!w || !h || w > 8192 || h > 8192 || !dst || bytes < 4ull * w * h ||
+  if (w > 16384u || h > 16384u)
+    return reject("cinema_post_slice dimension exceeds 16384");
+  if (!w || !h || !dst || bytes < 4ull * w * h ||
       np != (uint64_t)BS_CINEMA_SLOTS || !p)
     return reject("invalid cinema parameters");
   float gp[BS_CINEMA_SLOTS];

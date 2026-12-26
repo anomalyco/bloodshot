@@ -38,7 +38,6 @@ uint64_t bloodshot_canvas_filtered(
     uint64_t, uint64_t, uint32_t, const void *, uint64_t, const void *, uint64_t) {
   return 0;
 }
-uint64_t bloodshot_optics_linear(float *, uint64_t, uint32_t, uint32_t, const float *, uint64_t) { return 0; }
 uint64_t bloodshot_cinema_last_gpu_ns(void) { return 0; } // CPU reference pass, no GPU timestamp
 
 #if defined(_WIN32)
