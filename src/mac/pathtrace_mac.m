@@ -402,13 +402,18 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         (p[BS_CAM_BLADES]>0 && p[BS_CAM_BLADES]<3))
         return error(err,cap,"Scene3D pupil needs zero or 3 to 64 blades");
     bool moving = frame->deforming;
-    for (NSUInteger k=0;k<count;++k)
-        moving |= p[BsCameraFloats+k*BsInstanceFloats+BsCloseOffset+15] > 0;
+    NSUInteger totalKeys = 0;
+    for (NSUInteger k=0;k<count;++k) {
+        float mm = p[BsCameraFloats+k*BsInstanceFloats+BsCloseOffset+15];
+        moving |= mm > 0;
+        totalKeys += (mm == BS_MOTION_SRT) ? BS_MOTION_SRT_KEYS : 2u;
+    }
     NSUInteger stride = moving ? sizeof(MTLAccelerationStructureMotionInstanceDescriptor)
                                : sizeof(MTLAccelerationStructureInstanceDescriptor);
     frame->objects = shared(NULL,count*sizeof(Object));
     frame->descriptors = shared(NULL,count*stride);
-    frame->transforms = moving ? shared(NULL,2*count*sizeof(MTLPackedFloat4x3)) : nil;
+    frame->transforms = moving ? shared(NULL,totalKeys*sizeof(MTLPackedFloat4x3)) : nil;
+    NSUInteger nextKey = 0;
     if (!frame->objects || !frame->descriptors || (moving && !frame->transforms))
         return error(err,cap,"Scene3D instance allocation failed");
     Object *objects = frame->objects.contents;
@@ -488,20 +493,41 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             d->accelerationStructureIndex = map[mesh];
         } else {
             simd_float3x3 end = { .columns = {o->closeX.xyz,o->closeY.xyz,o->closeZ.xyz} };
-            if (!motion_basis_invertible(basis, end)) {
+            bool isSrt = o->closeOrigin.w == BS_MOTION_SRT;
+            simd_float3 s0 = 0, s1 = 0; simd_float4 q0 = 0, q1 = 0; float g0 = 1, g1 = 1;
+            if (isSrt) {
+                if (!bs_srt_decompose(basis, &s0, &q0, &g0) || !bs_srt_decompose(end, &s1, &q1, &g1) || g0 != g1) {
+                    bs_maps_discard();
+                    return error(err,cap,"Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness");
+                }
+            } else if (!motion_basis_invertible(basis, end)) {
                 bs_maps_discard();
                 return error(err,cap,"singular Scene3D motion transform");
             }
+            uint32_t nkeys = isSrt ? BS_MOTION_SRT_KEYS : 2u;
+            uint32_t keyStart = (uint32_t)nextKey;
+            nextKey += nkeys;
             MTLAccelerationStructureMotionInstanceDescriptor *descs = frame->descriptors.contents;
             descs[slot] = (MTLAccelerationStructureMotionInstanceDescriptor){
                 .options = MTLAccelerationStructureInstanceOptionOpaque, .mask = mask,
-                .accelerationStructureIndex = map[mesh], .motionTransformsStartIndex = (uint32_t)(2*slot),
-                .motionTransformsCount = 2, .motionStartTime = 0, .motionEndTime = 1,
+                .accelerationStructureIndex = map[mesh], .motionTransformsStartIndex = keyStart,
+                .motionTransformsCount = nkeys, .motionStartTime = 0, .motionEndTime = 1,
             };
             MTLPackedFloat4x3 *keys = frame->transforms.contents;
-            for (int key=0;key<2;++key)
-                for (int col=0;col<4;++col)
-                memcpy(&keys[slot*2+key].columns[col],data+key*BsCloseOffset+col*4,3*sizeof(float));
+            if (isSrt) {
+                for (uint32_t key=0;key<nkeys;++key) {
+                    float t = (float)key / (float)(nkeys - 1u);
+                    simd_float3x3 km = bs_srt_eval(q0, q1, s0, s1, t);
+                    simd_float3 ko = simd_mix(o->origin.xyz, o->closeOrigin.xyz, t);
+                    for (int col=0;col<3;++col)
+                        memcpy(&keys[keyStart+key].columns[col],&km.columns[col],3*sizeof(float));
+                    memcpy(&keys[keyStart+key].columns[3],&ko,3*sizeof(float));
+                }
+            } else {
+                for (int key=0;key<2;++key)
+                    for (int col=0;col<4;++col)
+                    memcpy(&keys[keyStart+(uint32_t)key].columns[col],data+key*BsCloseOffset+col*4,3*sizeof(float));
+            }
         }
     }
     if (!bs_maps_flush(err, cap)) return false;

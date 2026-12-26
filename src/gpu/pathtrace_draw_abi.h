@@ -26,6 +26,15 @@ enum {
     BS_DRAW_DIFFUSE_TRANSMISSION_SLOT = 78, // row 19 / lamp.z
 };
 
+// Motion mode stored in BS_DRAW_MOTION_SLOT (row 17 / closeOrigin.w).
+enum BsMotionMode {
+    BS_MOTION_STATIC = 0,
+    BS_MOTION_AFFINE = 1,
+    BS_MOTION_ROLLING = 2,
+    BS_MOTION_SRT = 3,
+    BS_MOTION_SRT_KEYS = 9, // 8 equal piecewise-linear SLERP segments (t=0.5 is exact key 4)
+};
+
 // High tag bits on `Geometry3D.spans[mesh * 4 + 1]` (local vertex count).
 // Paint follows the pose(s); a guide tape (groom) is mutually exclusive with both.
 // Mirrored in src/gpu/mesh3d.blood (SPAN_*) and

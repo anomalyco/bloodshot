@@ -5,14 +5,68 @@ const nearestShadow=2u|256u;
 fn reflectionMask(link:f32)->u32 {return 4u|(4u<<u32(link));}
 struct Hit { t:f32, uv:vec2f, id:u32, index:u32, }
 struct Pose { axis:mat3x3f, dual:mat3x3f, origin:vec3f, }
+fn srtQuat(x:vec3f,y:vec3f,z:vec3f,sc:ptr<function,vec3f>)->vec4f {
+    var sx=length(x); let sy=length(y); let sz=length(z);
+    var c0=x/max(sx,1.e-8); let c1=y/max(sy,1.e-8); let c2=z/max(sz,1.e-8);
+    if(dot(c0,cross(c1,c2))<0.) {c0=-c0; sx=-sx;}
+    *sc=vec3f(sx,sy,sz);
+    let tr=c0.x+c1.y+c2.z;
+    var q:vec4f;
+    if(tr>0.) {
+        let s=sqrt(tr+1.)*2.;
+        q=vec4f((c1.z-c2.y)/s,(c2.x-c0.z)/s,(c0.y-c1.x)/s,.25*s);
+    } else if(c0.x>c1.y && c0.x>c2.z) {
+        let s=sqrt(max(0.,1.+c0.x-c1.y-c2.z))*2.;
+        q=vec4f(.25*s,(c1.x+c0.y)/s,(c2.x+c0.z)/s,(c1.z-c2.y)/s);
+    } else if(c1.y>c2.z) {
+        let s=sqrt(max(0.,1.+c1.y-c0.x-c2.z))*2.;
+        q=vec4f((c1.x+c0.y)/s,.25*s,(c2.y+c1.z)/s,(c2.x-c0.z)/s);
+    } else {
+        let s=sqrt(max(0.,1.+c2.z-c0.x-c1.y))*2.;
+        q=vec4f((c2.x+c0.z)/s,(c2.y+c1.z)/s,.25*s,(c0.y-c1.x)/s);
+    }
+    return normalize(q);
+}
+fn srtEval(q0:vec4f,q1:vec4f,s0:vec3f,s1:vec3f,t:f32)->mat3x3f {
+    let d=dot(q0,q1);
+    var q:vec4f;
+    if(d>.9995) {q=normalize(mix(q0,q1,t));}
+    else {
+        let th=acos(clamp(d,-1.,1.));
+        let inv=1./sin(th);
+        q=q0*(sin((1.-t)*th)*inv)+q1*(sin(t*th)*inv);
+    }
+    let sc=mix(s0,s1,t);
+    let xx=q.x*q.x; let yy=q.y*q.y; let zz=q.z*q.z;
+    let xy=q.x*q.y; let xz=q.x*q.z; let yz=q.y*q.z;
+    let wx=q.w*q.x; let wy=q.w*q.y; let wz=q.w*q.z;
+    return mat3x3f(
+        vec3f(1.-2.*(yy+zz),2.*(xy+wz),2.*(xz-wy))*sc.x,
+        vec3f(2.*(xy-wz),1.-2.*(xx+zz),2.*(yz+wx))*sc.y,
+        vec3f(2.*(xz+wy),2.*(yz-wx),1.-2.*(xx+yy))*sc.z);
+}
 fn pose(id:u32,t:f32)->Pose {
     let m=objects[id];
     if(m.closeOffset.w==0.) {
         return Pose(mat3x3f(m.x.xyz,m.y.xyz,m.z.xyz),mat3x3f(m.nx.xyz,m.ny.xyz,m.nz.xyz),m.offset.xyz);
     }
-    let a=m.x.xyz+t*(m.closeX.xyz-m.x.xyz);
-    let b=m.y.xyz+t*(m.closeY.xyz-m.y.xyz);
-    let c=m.z.xyz+t*(m.closeZ.xyz-m.z.xyz);
+    var a:vec3f; var b:vec3f; var c:vec3f;
+    if(m.closeOffset.w==3.) {
+        var s0:vec3f; var s1:vec3f;
+        let q0=srtQuat(m.x.xyz,m.y.xyz,m.z.xyz,&s0);
+        var q1=srtQuat(m.closeX.xyz,m.closeY.xyz,m.closeZ.xyz,&s1);
+        if(dot(q0,q1)<0.) {q1=-q1;}
+        let u=clamp(t,0.,1.)*8.;
+        let seg=min(u32(u),7u);
+        let f=u-f32(seg);
+        let m0=srtEval(q0,q1,s0,s1,f32(seg)*.125);
+        let m1=srtEval(q0,q1,s0,s1,f32(seg+1u)*.125);
+        a=mix(m0[0],m1[0],f); b=mix(m0[1],m1[1],f); c=mix(m0[2],m1[2],f);
+    } else {
+        a=m.x.xyz+t*(m.closeX.xyz-m.x.xyz);
+        b=m.y.xyz+t*(m.closeY.xyz-m.y.xyz);
+        c=m.z.xyz+t*(m.closeZ.xyz-m.z.xyz);
+    }
     let k=cross(b,c);
     let dual=mat3x3f(k,cross(c,a),cross(a,b))*(1./dot(a,k));
     return Pose(mat3x3f(a,b,c),dual,m.offset.xyz+t*(m.closeOffset.xyz-m.offset.xyz));

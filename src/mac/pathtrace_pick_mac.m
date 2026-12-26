@@ -60,7 +60,7 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
         desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
         desc.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
         desc.motionTransformBuffer = frame->transforms;
-        desc.motionTransformCount = 2u * frame->count;
+        desc.motionTransformCount = frame->transforms.length / sizeof(MTLPackedFloat4x3);
     }
     desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
     BsAccel tree = bs_trace_build(cb, desc);

@@ -133,9 +133,82 @@ static inline bool bs_trace_is_field(float kind, float lamp_w) {
            kind == BS_DRAW_BURST_JET || (kind == BS_DRAW_SPOT && lamp_w == 2.0f);
 }
 
+// Decompose an orthogonal (shear-free) 3x3 basis into signed scale and unit quaternion (x,y,z,w).
+static inline bool bs_srt_decompose(simd_float3x3 m, simd_float3 *outScale, simd_float4 *outQuat, float *outSign) {
+    simd_float3 c0 = m.columns[0], c1 = m.columns[1], c2 = m.columns[2];
+    float sx = simd_length(c0), sy = simd_length(c1), sz = simd_length(c2);
+    if (!(sx > 1e-8f && sy > 1e-8f && sz > 1e-8f && isfinite(sx + sy + sz))) return false;
+    c0 /= sx; c1 /= sy; c2 /= sz;
+    if (fabsf(simd_dot(c0, c1)) > 1e-2f || fabsf(simd_dot(c1, c2)) > 1e-2f || fabsf(simd_dot(c0, c2)) > 1e-2f)
+        return false;
+    float det = simd_dot(c0, simd_cross(c1, c2));
+    float sgn = det < 0.f ? -1.f : 1.f;
+    if (sgn < 0.f) { c0 = -c0; sx = -sx; }
+    float tr = c0.x + c1.y + c2.z;
+    simd_float4 q;
+    if (tr > 0.f) {
+        float s = sqrtf(tr + 1.f) * 2.f;
+        q = simd_make_float4((c1.z - c2.y) / s, (c2.x - c0.z) / s, (c0.y - c1.x) / s, 0.25f * s);
+    } else if (c0.x > c1.y && c0.x > c2.z) {
+        float s = sqrtf(fmaxf(0.f, 1.f + c0.x - c1.y - c2.z)) * 2.f;
+        q = simd_make_float4(0.25f * s, (c1.x + c0.y) / s, (c2.x + c0.z) / s, (c1.z - c2.y) / s);
+    } else if (c1.y > c2.z) {
+        float s = sqrtf(fmaxf(0.f, 1.f + c1.y - c0.x - c2.z)) * 2.f;
+        q = simd_make_float4((c1.x + c0.y) / s, 0.25f * s, (c2.y + c1.z) / s, (c2.x - c0.z) / s);
+    } else {
+        float s = sqrtf(fmaxf(0.f, 1.f + c2.z - c0.x - c1.y)) * 2.f;
+        q = simd_make_float4((c2.x + c0.z) / s, (c2.y + c1.z) / s, 0.25f * s, (c0.y - c1.x) / s);
+    }
+    *outScale = simd_make_float3(sx, sy, sz);
+    *outQuat = simd_normalize(q);
+    *outSign = sgn;
+    return true;
+}
+static inline bool bs_srt_valid(simd_float3x3 a, simd_float3x3 b) {
+    simd_float3 s0, s1; simd_float4 q0, q1; float g0, g1;
+    return bs_srt_decompose(a, &s0, &q0, &g0) && bs_srt_decompose(b, &s1, &q1, &g1) && g0 == g1;
+}
+static inline simd_float3x3 bs_srt_eval(simd_float4 q0, simd_float4 q1, simd_float3 s0, simd_float3 s1, float t) {
+    float d = simd_dot(q0, q1);
+    if (d < 0.f) { q1 = -q1; d = -d; }
+    simd_float4 q;
+    if (d > 0.9995f) {
+        q = simd_normalize(q0 + (q1 - q0) * t);
+    } else {
+        float th = acosf(fminf(1.f, fmaxf(-1.f, d)));
+        float invS = 1.f / sinf(th);
+        q = q0 * (sinf((1.f - t) * th) * invS) + q1 * (sinf(t * th) * invS);
+    }
+    simd_float3 sc = s0 + (s1 - s0) * t;
+    float xx = q.x*q.x, yy = q.y*q.y, zz = q.z*q.z;
+    float xy = q.x*q.y, xz = q.x*q.z, yz = q.y*q.z;
+    float wx = q.w*q.x, wy = q.w*q.y, wz = q.w*q.z;
+    return (simd_float3x3){ .columns = {
+        simd_make_float3(1.f - 2.f*(yy + zz), 2.f*(xy + wz),       2.f*(xz - wy)) * sc.x,
+        simd_make_float3(2.f*(xy - wz),       1.f - 2.f*(xx + zz), 2.f*(yz + wx)) * sc.y,
+        simd_make_float3(2.f*(xz + wy),       2.f*(yz - wx),       1.f - 2.f*(xx + yy)) * sc.z,
+    }};
+}
+static inline simd_float3x3 bs_srt_basis(simd_float3x3 a, simd_float3x3 b, float t) {
+    simd_float3 s0, s1; simd_float4 q0, q1; float g0, g1;
+    if (!bs_srt_decompose(a, &s0, &q0, &g0) || !bs_srt_decompose(b, &s1, &q1, &g1)) return a;
+    return bs_srt_eval(q0, q1, s0, s1, t);
+}
+
 // Same four columns as Metal's Pose, packed in authored-instance order.
 typedef struct { simd_float4 columns[4]; } BsPose;
 static inline BsPose bs_midpose(const BsObject *o) {
+    if (o->closeOrigin.w == BS_MOTION_SRT) {
+        simd_float3x3 a = { .columns = { o->x.xyz, o->y.xyz, o->z.xyz } };
+        simd_float3x3 b = { .columns = { o->closeX.xyz, o->closeY.xyz, o->closeZ.xyz } };
+        simd_float3x3 m = bs_srt_basis(a, b, 0.5f);
+        return (BsPose){ .columns = {
+            simd_make_float4(m.columns[0], (o->x.w + o->closeX.w) * 0.5f),
+            simd_make_float4(m.columns[1], (o->y.w + o->closeY.w) * 0.5f),
+            simd_make_float4(m.columns[2], (o->z.w + o->closeZ.w) * 0.5f),
+            (o->origin + o->closeOrigin) * 0.5f,
+        }};
+    }
     return (BsPose){.columns={(o->x+o->closeX)*.5f,(o->y+o->closeY)*.5f,
                              (o->z+o->closeZ)*.5f,(o->origin+o->closeOrigin)*.5f}};
 }

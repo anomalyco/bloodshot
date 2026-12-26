@@ -441,7 +441,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
             desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
             desc.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
             desc.motionTransformBuffer = frame->transforms;
-            desc.motionTransformCount = 2*frame->count;
+            desc.motionTransformCount = frame->transforms.length / sizeof(MTLPackedFloat4x3);
         }
         desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000

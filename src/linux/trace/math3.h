@@ -67,6 +67,71 @@ static inline Axes basis(V n) {
 static inline Pose interpolate(Pose a, Pose b, float t) {
   return (Pose){{mix(a.b.x,b.b.x,t),mix(a.b.y,b.b.y,t),mix(a.b.z,b.b.z,t)},mix(a.o,b.o,t)};
 }
+static inline float qdot(V4 a, V4 b) { return a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w; }
+static inline V4 qunit(V4 q) { return q / sqrtf(hi(1.e-32f, qdot(q,q))); }
+static inline bool srt_decompose(Axes m, V *sc, V4 *qo, float *sgn) {
+  float sx=norm(m.x), sy=norm(m.y), sz=norm(m.z);
+  if (!(sx>1.e-8f && sy>1.e-8f && sz>1.e-8f && isfinite(sx+sy+sz))) return false;
+  V c0=m.x/sx, c1=m.y/sy, c2=m.z/sz;
+  if (fabsf(dot(c0,c1))>1.e-2f || fabsf(dot(c1,c2))>1.e-2f || fabsf(dot(c0,c2))>1.e-2f) return false;
+  float g=dot(c0,cross(c1,c2))<0.f ? -1.f : 1.f;
+  if (g<0.f) { c0=-c0; sx=-sx; }
+  float tr=c0.x+c1.y+c2.z;
+  V4 q;
+  if (tr>0.f) {
+    float s=sqrtf(tr+1.f)*2.f;
+    q=(V4){(c1.z-c2.y)/s,(c2.x-c0.z)/s,(c0.y-c1.x)/s,.25f*s};
+  } else if (c0.x>c1.y && c0.x>c2.z) {
+    float s=sqrtf(hi(0.f,1.f+c0.x-c1.y-c2.z))*2.f;
+    q=(V4){.25f*s,(c1.x+c0.y)/s,(c2.x+c0.z)/s,(c1.z-c2.y)/s};
+  } else if (c1.y>c2.z) {
+    float s=sqrtf(hi(0.f,1.f+c1.y-c0.x-c2.z))*2.f;
+    q=(V4){(c1.x+c0.y)/s,.25f*s,(c2.y+c1.z)/s,(c2.x-c0.z)/s};
+  } else {
+    float s=sqrtf(hi(0.f,1.f+c2.z-c0.x-c1.y))*2.f;
+    q=(V4){(c2.x+c0.z)/s,(c2.y+c1.z)/s,.25f*s,(c0.y-c1.x)/s};
+  }
+  *sc=v3(sx,sy,sz); *qo=qunit(q); *sgn=g;
+  return true;
+}
+static inline bool srt_valid(Axes a, Axes b) {
+  V s0,s1; V4 q0,q1; float g0,g1;
+  return srt_decompose(a,&s0,&q0,&g0) && srt_decompose(b,&s1,&q1,&g1) && g0==g1;
+}
+static inline Axes srt_eval(V4 q0, V4 q1, V s0, V s1, float t) {
+  float d=qdot(q0,q1);
+  if (d<0.f) { q1=-q1; d=-d; }
+  V4 q;
+  if (d>.9995f) q=qunit(q0+(q1-q0)*t);
+  else {
+    float th=acosf(bound(d,-1.f,1.f)), inv=1.f/sinf(th);
+    q=q0*(sinf((1.f-t)*th)*inv)+q1*(sinf(t*th)*inv);
+  }
+  V sc=mix(s0,s1,t);
+  float xx=q.x*q.x, yy=q.y*q.y, zz=q.z*q.z, xy=q.x*q.y, xz=q.x*q.z, yz=q.y*q.z;
+  float wx=q.w*q.x, wy=q.w*q.y, wz=q.w*q.z;
+  return (Axes){
+    v3(1.f-2.f*(yy+zz),2.f*(xy+wz),2.f*(xz-wy))*sc.x,
+    v3(2.f*(xy-wz),1.f-2.f*(xx+zz),2.f*(yz+wx))*sc.y,
+    v3(2.f*(xz+wy),2.f*(yz-wx),1.f-2.f*(xx+yy))*sc.z,
+  };
+}
+static inline Pose srt_pose_key(Pose a, Pose b, float t) {
+  V s0,s1; V4 q0,q1; float g0,g1;
+  if (!srt_decompose(a.b,&s0,&q0,&g0) || !srt_decompose(b.b,&s1,&q1,&g1)) return a;
+  return (Pose){srt_eval(q0,q1,s0,s1,t),mix(a.o,b.o,t)};
+}
+static inline Pose interpolate_srt(Pose a, Pose b, float t) {
+  V s0,s1; V4 q0,q1; float g0,g1;
+  if (!srt_decompose(a.b,&s0,&q0,&g0) || !srt_decompose(b.b,&s1,&q1,&g1)) return interpolate(a,b,t);
+  if (qdot(q0,q1)<0.f) q1=-q1;
+  float u=sat(t)*8.f;
+  unsigned k=(unsigned)u; if (k>7u) k=7u;
+  float f=u-(float)k;
+  Axes m0=srt_eval(q0,q1,s0,s1,(float)k*.125f);
+  Axes m1=srt_eval(q0,q1,s0,s1,(float)(k+1u)*.125f);
+  return (Pose){{mix(m0.x,m1.x,f),mix(m0.y,m1.y,f),mix(m0.z,m1.z,f)},mix(a.o,b.o,t)};
+}
 // Move by ulps on the geometric normal, with an absolute floor near 0.
 static inline V offset(V p, V n) {
   for (int k=0; k<3; k++) {

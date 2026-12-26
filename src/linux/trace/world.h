@@ -73,7 +73,8 @@ typedef struct {
 static inline Hit miss(float t) { return (Hit){.t=t,.id=UINT32_MAX,.tri=UINT32_MAX}; }
 static inline bool found(Hit h) { return h.id!=UINT32_MAX; }
 static inline Pose at_time(const Object *o,float t) {
-  return o->moves ? interpolate(o->open,o->close,t) : o->open;
+  if (!o->moves) return o->open;
+  return o->m.close_origin.w==BS_MOTION_SRT ? interpolate_srt(o->open,o->close,t) : interpolate(o->open,o->close,t);
 }
 // [open][optional close][optional linear paint + source coordinates].
 // Each plane has the same stride and local indices. Check lengths in 64 bits.
