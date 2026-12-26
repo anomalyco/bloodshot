@@ -1,0 +1,423 @@
+/// Physically-based dynamic 2D surface wetmap (contact absorption, `sqrt(D * t)`
+/// capillary bleed, gravity-driven slope dripping, and rim-inward drying).
+///
+/// Pure-Blood, deterministic, SI-unit (`m`, `s`, `m^2/s`, `m/s`) two-layer
+/// solver tracking **absorbed porous moisture** (`absorbed`) and **standing
+/// surface film** (`film`) in top-left row-major order (`y * nx + x`, matching
+/// `Field2D`). Splashes darken immediately on contact, bleed outward through
+/// porous stone/concrete/wood via mass-conserving zero-flux 2D diffusion,
+/// optionally streak down a sloped or vertical wall via monotone upwind
+/// advection, and evaporate smoothly from the thin outer rim inward.
+///
+/// Export via `Wetmap.to_field()` and upload as a linear `Map3D` into
+/// `Material3D.wetness_map` (with `wetness: 1.0` and `wetness_mesh_uv: true`).
+namespace bloodshot
+
+priv const WETMAP_MAX_DIM: u32 = 2048u32
+priv const WETMAP_MAX_SUBSTEPS: u64 = 4096
+priv const WETMAP_DIFF_CFL: f64 = 0.4
+priv const WETMAP_ADV_CFL: f64 = 0.45
+
+/// SI-unit configuration for `Wetmap.new` (52 bytes, `Copy`).
+///
+/// Non-finite or out-of-range fields are clamped to safe values on construction.
+@derive(Copy)
+pub struct WetmapConfig {
+    /// Physical surface width along `u` in metres.
+    pub width_m: f32 = 1.0
+    /// Physical surface height along `v` in metres.
+    pub height_m: f32 = 1.0
+    /// Grid resolution along `u` (`1..=2048`).
+    pub nx: u32 = 128u32
+    /// Grid resolution along `v` (`1..=2048`).
+    pub ny: u32 = 128u32
+    /// Transfer rate from standing surface film into porous substrate (`s^-1`).
+    pub absorption_rate: f32 = 2.0
+    /// Capillary diffusivity `D` for `sqrt(D * t)` porous bleed (`m^2/s`).
+    pub capillary_diffusivity: f32 = 0.0002
+    /// Evaporation rate (`s^-1`); `0.0` disables drying.
+    pub drying_rate: f32 = 0.02
+    /// Gravity-driven surface-film drip speed along `drip_dir` (`m/s`).
+    pub drip_speed: f32 = 0.0
+    /// Down-slope direction in `(u, v)` space (normalized internally; `+y` down).
+    pub drip_dir: Point2 = Point2 { x: 0.0, y: 1.0 }
+    /// Porous absorption fraction in `[0, 1]` (`0` = sealed glass/metal, `1` = fully porous).
+    pub porosity: f32 = 0.6
+    /// Maximum combined wetness in `[0, 1]` returned by `sample` and `to_field`.
+    pub max_wetness: f32 = 1.0
+    /// Maximum standing-water surface film retained per cell.
+    pub saturation_film: f32 = 0.5
+}
+
+/// Oriented world-space quad and contact thresholds for `Wetmap.stamp_particles`
+/// (44 bytes, `Copy`).
+///
+/// `axis_u` and `axis_v` span the quad from `origin` in metres (their lengths
+/// set the mapped extent; non-orthogonal axes use the exact 2x2 Gram inverse).
+@derive(Copy)
+pub struct WetmapQuad {
+    pub origin: V3
+    pub axis_u: V3
+    pub axis_v: V3
+    /// Maximum perpendicular distance in metres for a particle to wet the quad.
+    pub contact_dist: f32 = 0.02
+    /// Peak wetness deposited at zero perpendicular distance.
+    pub amount: f32 = 0.5
+}
+
+/// Deterministic two-layer (absorbed moisture + surface film) dynamic wetmap.
+pub struct Wetmap {
+    priv cfg: WetmapConfig
+    priv dx: f64
+    priv dy: f64
+    priv dir_x: f64
+    priv dir_y: f64
+    /// Porous absorbed moisture per cell (row-major `y * nx + x`).
+    pub absorbed: Vec<f32>
+    /// Standing surface-water film per cell (row-major `y * nx + x`).
+    pub film: Vec<f32>
+    priv scratch_a: Vec<f32>
+    priv scratch_f: Vec<f32>
+}
+
+@inline
+priv fn wetmap_finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) { fallback } else { std.num.clamp(v, lo, hi) }
+}
+
+@inline
+priv fn wetmap_v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn wetmap_sanitize(c: WetmapConfig) -> WetmapConfig {
+    let nx = std.num.clamp(c.nx, 1u32, WETMAP_MAX_DIM)
+    let ny = std.num.clamp(c.ny, 1u32, WETMAP_MAX_DIM)
+    let dx = if std.f32.is_finite(c.drip_dir.x) { c.drip_dir.x } else { 0.0f32 }
+    let dy = if std.f32.is_finite(c.drip_dir.y) { c.drip_dir.y } else { 1.0f32 }
+    WetmapConfig {
+        width_m: wetmap_finite_clamp(c.width_m, 1.0e-4, 1.0e4, 1.0),
+        height_m: wetmap_finite_clamp(c.height_m, 1.0e-4, 1.0e4, 1.0),
+        nx,
+        ny,
+        absorption_rate: wetmap_finite_clamp(c.absorption_rate, 0.0, 1.0e4, 2.0),
+        capillary_diffusivity: wetmap_finite_clamp(c.capillary_diffusivity, 0.0, 10.0, 0.0002),
+        drying_rate: wetmap_finite_clamp(c.drying_rate, 0.0, 1.0e3, 0.02),
+        drip_speed: wetmap_finite_clamp(c.drip_speed, 0.0, 100.0, 0.0),
+        drip_dir: Point2 { x: dx, y: dy },
+        porosity: wetmap_finite_clamp(c.porosity, 0.0, 1.0, 0.6),
+        max_wetness: wetmap_finite_clamp(c.max_wetness, 0.0, 1.0, 1.0),
+        saturation_film: wetmap_finite_clamp(c.saturation_film, 0.0, 10.0, 0.5),
+    }
+}
+
+@inline
+priv fn wetmap_cell_wetness(w: Wetmap, idx: u64) -> f32 {
+    let sum = w.absorbed[idx] + w.film[idx]
+    if !(sum > 0.0f32) {
+        0.0f32
+    } else if sum >= w.cfg.max_wetness {
+        w.cfg.max_wetness
+    } else {
+        sum
+    }
+}
+
+/// Create a dry `Wetmap` with sanitized SI configuration.
+pub fn Wetmap.new(config: WetmapConfig) -> Wetmap {
+    let cfg = wetmap_sanitize(config)
+    let count = cfg.nx.to_u64() * cfg.ny.to_u64()
+    let dx = cfg.width_m.to_f64() / cfg.nx.to_f64()
+    let dy = cfg.height_m.to_f64() / cfg.ny.to_f64()
+    let ddx = cfg.drip_dir.x.to_f64()
+    let ddy = cfg.drip_dir.y.to_f64()
+    let dlen = std.f64.sqrt(ddx * ddx + ddy * ddy)
+    let (dir_x, dir_y): (f64, f64) = if dlen > 1.0e-12 { (ddx / dlen, ddy / dlen) } else { (0.0, 0.0) }
+    Wetmap {
+        cfg,
+        dx,
+        dy,
+        dir_x,
+        dir_y,
+        absorbed: Vec.filled<f32>(count, 0.0f32),
+        film: Vec.filled<f32>(count, 0.0f32),
+        scratch_a: Vec.filled<f32>(count, 0.0f32),
+        scratch_f: Vec.filled<f32>(count, 0.0f32),
+    }
+}
+
+/// Reset all absorbed moisture and standing surface film to strictly dry (`0.0`).
+pub fn Wetmap.clear(mut w: Wetmap) {
+    for i in 0..w.absorbed.len() {
+        w.absorbed[i] = 0.0f32
+        w.film[i] = 0.0f32
+    }
+}
+
+/// Deposit a smooth circular wet spot centered at normalized `(u, v)` in `[0, 1]^2`
+/// with physical radius `radius_m` (metres) and peak `amount`.
+///
+/// Splits each deposit immediately between `absorbed` (weighted by `porosity`)
+/// and standing `film` (up to `saturation_film`) so splashes darken at once.
+pub fn Wetmap.stamp_point(mut w: Wetmap, u: f32, v: f32, radius_m: f32, amount: f32) {
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return }
+    if !std.f32.is_finite(radius_m) || radius_m < 0.0f32 { return }
+    if !std.f32.is_finite(amount) || amount <= 0.0f32 { return }
+    let nx = w.cfg.nx.to_u64()
+    let ny = w.cfg.ny.to_u64()
+    let wm = w.cfg.width_m.to_f64()
+    let hm = w.cfg.height_m.to_f64()
+    let cx = u.to_f64() * wm
+    let cy = v.to_f64() * hm
+    let min_r = 0.75 * std.f64.max(w.dx, w.dy)
+    let r = std.f64.max(radius_m.to_f64(), min_r)
+    if cx + r <= 0.0 || cy + r <= 0.0 || cx - r >= wm || cy - r >= hm { return }
+
+    let x0 = std.num.clamp<f64>(std.f64.floor((cx - r) / w.dx), 0.0, (nx - 1).to_f64()).to_u64()
+    let x1 = std.num.clamp<f64>(std.f64.floor((cx + r) / w.dx), 0.0, (nx - 1).to_f64()).to_u64()
+    let y0 = std.num.clamp<f64>(std.f64.floor((cy - r) / w.dy), 0.0, (ny - 1).to_f64()).to_u64()
+    let y1 = std.num.clamp<f64>(std.f64.floor((cy + r) / w.dy), 0.0, (ny - 1).to_f64()).to_u64()
+    let r2 = r * r
+    let inv_r = 1.0 / r
+    let cap_a = w.cfg.max_wetness * w.cfg.porosity
+    let cap_f = w.cfg.saturation_film
+
+    for iy in y0..=y1 {
+        let py = (iy.to_f64() + 0.5) * w.dy - cy
+        let row = iy * nx
+        for ix in x0..=x1 {
+            let px = (ix.to_f64() + 0.5) * w.dx - cx
+            let d2 = px * px + py * py
+            if d2 < r2 {
+                let q = std.f64.sqrt(d2) * inv_r
+                let om = 1.0 - q
+                let dep = amount * (om * om * (1.0 + 2.0 * q)).to_f32()
+                let idx = row + ix
+                let a = w.absorbed[idx]
+                let f = w.film[idx]
+                let room_a = std.f32.max(0.0f32, cap_a - a)
+                let to_a = std.f32.min(room_a, dep * w.cfg.porosity)
+                let room_f = std.f32.max(0.0f32, cap_f - f)
+                let to_f = std.f32.min(room_f, dep - to_a)
+                w.absorbed[idx] = a + to_a
+                w.film[idx] = f + to_f
+            }
+        }
+    }
+}
+
+/// Stamp every `LiquidParticle` within `quad.contact_dist` (perpendicular
+/// distance in metres) onto an arbitrary oriented quad (floor, wall, or slope).
+pub fn Wetmap.stamp_particles(mut w: Wetmap, particles: [LiquidParticle], quad: WetmapQuad) {
+    if !wetmap_v3_finite(quad.origin) || !wetmap_v3_finite(quad.axis_u) || !wetmap_v3_finite(quad.axis_v) {
+        return
+    }
+    if !std.f32.is_finite(quad.contact_dist) || quad.contact_dist <= 0.0f32 { return }
+    if !std.f32.is_finite(quad.amount) || quad.amount <= 0.0f32 { return }
+
+    let ux = quad.axis_u.x.to_f64()
+    let uy = quad.axis_u.y.to_f64()
+    let uz = quad.axis_u.z.to_f64()
+    let vx = quad.axis_v.x.to_f64()
+    let vy = quad.axis_v.y.to_f64()
+    let vz = quad.axis_v.z.to_f64()
+    let uu = ux * ux + uy * uy + uz * uz
+    let vv = vx * vx + vy * vy + vz * vz
+    let uv = ux * vx + uy * vy + uz * vz
+    let det = uu * vv - uv * uv
+    if !(det > 1.0e-18) { return }
+    let inv_det = 1.0 / det
+    let inv_area = 1.0 / std.f64.sqrt(det)
+    let nx = (uy * vz - uz * vy) * inv_area
+    let ny = (uz * vx - ux * vz) * inv_area
+    let nz = (ux * vy - uy * vx) * inv_area
+    let cdist = quad.contact_dist.to_f64()
+    let inv_cdist = 1.0 / cdist
+
+    for p in particles {
+        if !wetmap_v3_finite(p.pos) || !std.f32.is_finite(p.radius) || p.radius <= 0.0f32 { continue }
+        let rx = (p.pos.x - quad.origin.x).to_f64()
+        let ry = (p.pos.y - quad.origin.y).to_f64()
+        let rz = (p.pos.z - quad.origin.z).to_f64()
+        let dist = std.f64.abs(rx * nx + ry * ny + rz * nz)
+        if dist >= cdist { continue }
+        let ru = rx * ux + ry * uy + rz * uz
+        let rv = rx * vx + ry * vy + rz * vz
+        let u = (vv * ru - uv * rv) * inv_det
+        let v = (uu * rv - uv * ru) * inv_det
+        let fall = (1.0 - dist * inv_cdist).to_f32()
+        w.stamp_point(u.to_f32(), v.to_f32(), p.radius * 1.5f32, quad.amount * fall)
+    }
+}
+
+priv fn wetmap_substep(
+    mut w: Wetmap, h: f64, diff_eff: f64, vx: f64, vy: f64,
+) {
+    let nx = w.cfg.nx.to_u64()
+    let ny = w.cfg.ny.to_u64()
+    let total = nx * ny
+    let cap_a = (w.cfg.max_wetness * w.cfg.porosity).to_f64()
+    let abs_rate = w.cfg.absorption_rate.to_f64()
+
+    // 1. Mass-conserving film -> absorbed porous transfer.
+    if abs_rate > 0.0 && cap_a > 0.0 {
+        let frac = 1.0 - std.f64.exp(-abs_rate * h)
+        for i in 0..total {
+            let f = w.film[i].to_f64()
+            if f > 0.0 {
+                let a = w.absorbed[i].to_f64()
+                let room = std.f64.max(0.0, cap_a - a)
+                let xfer = std.f64.min(room, f * frac)
+                w.absorbed[i] = (a + xfer).to_f32()
+                w.film[i] = std.f64.max(0.0, f - xfer).to_f32()
+            }
+        }
+    }
+
+    // 2. Zero-flux Neumann 2D capillary diffusion on absorbed moisture.
+    if diff_eff > 0.0 && (nx > 1 || ny > 1) {
+        let rx = diff_eff * h / (w.dx * w.dx)
+        let ry = diff_eff * h / (w.dy * w.dy)
+        for iy in 0..ny {
+            let row = iy * nx
+            for ix in 0..nx {
+                let i = row + ix
+                let c = w.absorbed[i].to_f64()
+                let lx = if ix > 0 { w.absorbed[i - 1].to_f64() - c } else { 0.0 }
+                let gx = if ix + 1 < nx { w.absorbed[i + 1].to_f64() - c } else { 0.0 }
+                let uy = if iy > 0 { w.absorbed[i - nx].to_f64() - c } else { 0.0 }
+                let dy = if iy + 1 < ny { w.absorbed[i + nx].to_f64() - c } else { 0.0 }
+                let next_a = c + rx * (lx + gx) + ry * (uy + dy)
+                w.scratch_a[i] = if next_a > 0.0 { next_a.to_f32() } else { 0.0f32 }
+            }
+        }
+        for i in 0..total { w.absorbed[i] = w.scratch_a[i] }
+    }
+
+    // 3. Conservative first-order upwind gravity drip on standing film (open outflow).
+    if vx != 0.0 || vy != 0.0 {
+        let cx_pos = if vx > 0.0 { vx * h / w.dx } else { 0.0 }
+        let cx_neg = if vx < 0.0 { (-vx) * h / w.dx } else { 0.0 }
+        let cy_pos = if vy > 0.0 { vy * h / w.dy } else { 0.0 }
+        let cy_neg = if vy < 0.0 { (-vy) * h / w.dy } else { 0.0 }
+        let out_frac = cx_pos + cx_neg + cy_pos + cy_neg
+        for iy in 0..ny {
+            let row = iy * nx
+            for ix in 0..nx {
+                let i = row + ix
+                let c = w.film[i].to_f64()
+                let in_x = (if ix > 0 { cx_pos * w.film[i - 1].to_f64() } else { 0.0 })
+                    + (if ix + 1 < nx { cx_neg * w.film[i + 1].to_f64() } else { 0.0 })
+                let in_y = (if iy > 0 { cy_pos * w.film[i - nx].to_f64() } else { 0.0 })
+                    + (if iy + 1 < ny { cy_neg * w.film[i + nx].to_f64() } else { 0.0 })
+                let next_f = c * (1.0 - out_frac) + in_x + in_y
+                w.scratch_f[i] = if next_f > 0.0 { next_f.to_f32() } else { 0.0f32 }
+            }
+        }
+        for i in 0..total { w.film[i] = w.scratch_f[i] }
+    }
+
+    // 4. Evaporation: standing film dries first, then absorbed moisture dries
+    //    faster at thin outer rims so wet patches shrink cleanly to exact 0.
+    let dry = w.cfg.drying_rate.to_f64()
+    if dry > 0.0 {
+        let budget = dry * h
+        let inv_cap = if cap_a > 1.0e-12 { 1.0 / cap_a } else { 1.0 }
+        for i in 0..total {
+            let f = w.film[i].to_f64()
+            let f_loss = std.f64.min(f, budget)
+            w.film[i] = if f > f_loss { (f - f_loss).to_f32() } else { 0.0f32 }
+            let rem = budget - f_loss
+            if rem > 0.0 {
+                let a = w.absorbed[i].to_f64()
+                if a > 0.0 {
+                    let a_norm = std.num.clamp<f64>(a * inv_cap, 0.0, 1.0)
+                    let rim_scale = 0.5 + 0.5 * (1.0 - a_norm)
+                    let next_a = a - rem * rim_scale
+                    w.absorbed[i] = if next_a > 0.0 { next_a.to_f32() } else { 0.0f32 }
+                }
+            }
+        }
+    }
+}
+
+/// Advance absorption, capillary diffusion, slope dripping, and evaporation by
+/// `dt` seconds using deterministic CFL-bounded substeps.
+pub fn Wetmap.step(mut w: Wetmap, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let total_dt = dt.to_f64()
+    let diff = w.cfg.capillary_diffusivity.to_f64()
+    let speed = w.cfg.drip_speed.to_f64()
+    let vx = speed * w.dir_x
+    let vy = speed * w.dir_y
+
+    let inv_h2 = 1.0 / (w.dx * w.dx) + 1.0 / (w.dy * w.dy)
+    let adv_rate = std.f64.abs(vx) / w.dx + std.f64.abs(vy) / w.dy
+    let dt_max = total_dt
+    if diff > 0.0 {
+        dt_max = std.f64.min(dt_max, WETMAP_DIFF_CFL / (diff * inv_h2))
+    }
+    if adv_rate > 0.0 {
+        dt_max = std.f64.min(dt_max, WETMAP_ADV_CFL / adv_rate)
+    }
+    let raw_steps = std.f64.ceil(total_dt / std.f64.max(dt_max, 1.0e-15))
+    let steps = if raw_steps >= WETMAP_MAX_SUBSTEPS.to_f64() {
+        WETMAP_MAX_SUBSTEPS
+    } else if raw_steps < 1.0 {
+        1
+    } else {
+        raw_steps.to_u64()
+    }
+    let h = total_dt / steps.to_f64()
+    // Guard extreme dt when capped at WETMAP_MAX_SUBSTEPS so updates stay monotone and NaN-free.
+    let diff_eff = if diff > 0.0 { std.f64.min(diff, WETMAP_DIFF_CFL / (h * inv_h2)) } else { 0.0 }
+    let adv_scale = if adv_rate * h > WETMAP_ADV_CFL { WETMAP_ADV_CFL / (adv_rate * h) } else { 1.0 }
+    let vx_eff = vx * adv_scale
+    let vy_eff = vy * adv_scale
+
+    for _ in 0..steps {
+        wetmap_substep(mut w, h, diff_eff, vx_eff, vy_eff)
+    }
+}
+
+/// Bilinearly sample combined wetness in `[0, max_wetness]` at clamped `(u, v)`.
+pub fn Wetmap.sample(w: Wetmap, u: f32, v: f32) -> f32 {
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return 0.0f32 }
+    let nx = w.cfg.nx.to_u64()
+    let ny = w.cfg.ny.to_u64()
+    let fx = std.num.clamp<f64>(u.to_f64() * nx.to_f64() - 0.5, 0.0, (nx - 1).to_f64())
+    let fy = std.num.clamp<f64>(v.to_f64() * ny.to_f64() - 0.5, 0.0, (ny - 1).to_f64())
+    let x0 = std.f64.floor(fx).to_u64()
+    let y0 = std.f64.floor(fy).to_u64()
+    let x1 = if x0 + 1 < nx { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < ny { y0 + 1 } else { y0 }
+    let tx = (fx - x0.to_f64()).to_f32()
+    let ty = (fy - y0.to_f64()).to_f32()
+    let s00 = wetmap_cell_wetness(w, y0 * nx + x0)
+    let s10 = wetmap_cell_wetness(w, y0 * nx + x1)
+    let s01 = wetmap_cell_wetness(w, y1 * nx + x0)
+    let s11 = wetmap_cell_wetness(w, y1 * nx + x1)
+    let top = s00 + (s10 - s00) * tx
+    let bot = s01 + (s11 - s01) * tx
+    top + (bot - top) * ty
+}
+
+/// Export combined wetness (`absorbed + film`, clamped to `[0, max_wetness]`) as
+/// a `Field2D` ready for `Material3D.wetness_map`.
+pub fn Wetmap.to_field(w: Wetmap) -> Field2D {
+    let total = w.absorbed.len()
+    let data = Vec.with_capacity<f32>(total)
+    for i in 0..total {
+        data.push(wetmap_cell_wetness(w, i))
+    }
+    Field2D { w: w.cfg.nx, h: w.cfg.ny, data }
+}
+
+/// Integrated total moisture `sum((absorbed + film) * dx * dy)` in `m^2`.
+pub fn Wetmap.total_moisture(w: Wetmap) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..w.absorbed.len() {
+        sum += w.absorbed[i].to_f64() + w.film[i].to_f64()
+    }
+    (sum * w.dx * w.dy).to_f32()
+}
