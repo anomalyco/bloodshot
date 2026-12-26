@@ -196,16 +196,17 @@ static bool parse_patch(const BsVertexPatch *pose, const uint32_t *s, NSUInteger
         const uint32_t mid = patch_u32(pose->data, at), vcount = patch_u32(pose->data, at + 1);
         const uint32_t poses = patch_u32(pose->data, at + 2), rr = patch_u32(pose->data, at + 3);
         at += 4;
-        if (rr != 0 || mid >= meshCount || (poses != 1u && poses != 2u))
+        if ((rr & ~1u) != 0 || mid >= meshCount || (poses != 1u && poses != 2u))
             return error(err, cap, "invalid Scene3D dynamic mesh record");
         for (uint32_t q = 0; q < r; ++q)
             if (out[q].mesh == mid) return error(err, cap, "duplicate Scene3D dynamic mesh writer");
         const uint32_t tag = s[4u * mid + 1u], icount = s[4u * mid + 3u];
         const bool pair = (tag & BsTwoPoses) != 0;
-        if ((tag & (BsGroom | BsPaint)) || pair != (poses == 2u) || (tag & BsCountMask) != vcount ||
+        const bool painted = (tag & BsPaint) != 0;
+        if ((tag & BsGroom) || painted != ((rr & 1u) != 0) || pair != (poses == 2u) || (tag & BsCountMask) != vcount ||
             vcount == 0 || vcount > BsDynMaxVerts || icount == 0 || icount > BsDynMaxIndices || icount % 3u)
             return error(err, cap, "Scene3D dynamic mesh does not match bank layout");
-        const uint64_t words = (uint64_t)poses * (uint64_t)vcount * 8u;
+        const uint64_t words = ((uint64_t)poses + (painted ? 1u : 0u)) * (uint64_t)vcount * 8u;
         const NSUInteger firstW = (NSUInteger)s[4u * mid] * 8u;
         if (words > pose->length - at || firstW > nv || words > nv - firstW)
             return error(err, cap, "Scene3D dynamic mesh payload out of range");

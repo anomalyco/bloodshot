@@ -449,8 +449,13 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
           return "invalid Scene3D plume: need bounded air, positive height, radius and rise, 24-176 cells";
         plume=true;
       }
-      if (!invertible((Axes){m.x.xyz,m.y.xyz,m.z.xyz},(Axes){m.close_x.xyz,m.close_y.xyz,m.close_z.xyz}))
+      Axes oa={m.x.xyz,m.y.xyz,m.z.xyz}, ob={m.close_x.xyz,m.close_y.xyz,m.close_z.xyz};
+      if (m.close_origin.w==BS_MOTION_SRT) {
+        if (!srt_valid(oa,ob))
+          return "Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness";
+      } else if (!invertible(oa,ob)) {
         return "singular Scene3D transform";
+      }
     }
     if (jets && !burst) return "Scene3D streams require a burst plume";
     if (plume) for (unsigned k=CameraWords;k<stride;k+=DrawWords) {
@@ -524,8 +529,15 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
     boxes[j]=box_transform(local,o->open);
     if (o->moves) {
-      Box end=box_transform(local,o->close);
-      boxes[j]=include(include(boxes[j],end.min),end.max);
+      if (m->close_origin.w==BS_MOTION_SRT) {
+        for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
+          Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
+          boxes[j]=include(include(boxes[j],kb.min),kb.max);
+        }
+      } else {
+        Box end=box_transform(local,o->close);
+        boxes[j]=include(include(boxes[j],end.min),end.max);
+      }
     }
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
     if (kind==BS_DRAW_PLUME) w->pilot=m;
