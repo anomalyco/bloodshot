@@ -55,7 +55,7 @@ src/
   gpu/                                 shared C/MSL/WGSL ABI headers (kept in place for native hosts)
   mac/                                 Objective-C: Metal passes, AVFoundation, CoreText
   linux/  win/                         C hosts: Linux (Vulkan/wgpu) and Windows (D3D12/DirectWrite/wgpu)
-  examples/                            films: flagship/ (copper_relay); optional bgrep/, hex/, studies/
+  examples/                            films: flagship/ (celadon, copper_relay); optional bgrep/, hex/, studies/
   bloodshot_tests.blood                cross-cutting tests
   package.blood                        package, FFI and the five batches
 assets/                                fonts, recorded foley, images the films load
