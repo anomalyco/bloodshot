@@ -87,8 +87,10 @@ typedef struct {
     struct {
         simd_float4 fog0;    // density, height_falloff, base_y, start_m
         simd_float4 fog1;    // color.rgb, max_opacity
-        simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, pad
+        simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
     } extra;
+    simd_float4 causticCaster; // xyz = dielectric caster sphere center, w = radius (0 if none)
+    simd_float3 sceneMin, sceneMax; // shadow-casting scene AABB (for directional-sun photons)
     float camera[BsCameraFloats];
     struct {
         uint32_t mode;      // 0 = off (bit-identical pass-through)
@@ -339,6 +341,15 @@ NSString *bs_trace_environment(void);
 NSString *bs_trace_probes(void);
 NSString *bs_trace_restir(void);
 NSString *bs_trace_photon(void);
+void bs_photon_bounds(const BsMeshMeta *metas, NSUInteger metaCount,
+                      const BsObject *objects, NSUInteger count, bool moving,
+                      simd_float4 *outCaster, simd_float3 *outSceneMin, simd_float3 *outSceneMax);
+id<MTLBuffer> bs_photon_hash_buffer(void);
+id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTrace *frame,
+                                     uint32_t w, uint32_t h, bool gpuInfo, double *outMs,
+                                     char *err, size_t cap);
+bool bs_photon_gather(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst,
+                      char *err, size_t cap);
 NSString *bs_trace_air(void);
 bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap);
 const uint32_t *bs_map_record(float index);

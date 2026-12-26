@@ -1,0 +1,115 @@
+/// Deterministic, SHA-256-sealed binary frame cache for simulation solvers.
+///
+/// Pure solvers and surfacers never perform disk I/O; call `SimCache` only at
+/// the bake or host edge where `std.sys.Fs` is provided. Each frame is stored
+/// at `<dir>/<recipe_sha256_hex>/frame_<frame>.bsim` with a versioned 64-byte
+/// little-endian header and a trailing 32-byte SHA-256 seal covering both the
+/// header and payload.
+namespace bloodshot
+
+priv const SIM_CACHE_VERSION: u32 = 1u32
+priv const SIM_CACHE_HEADER_BYTES: u64 = 64
+priv const SIM_CACHE_SEAL_BYTES: u64 = 32
+priv const SIM_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024
+
+/// Recipe-keyed frame cache rooted under a caller-supplied directory.
+pub struct SimCache {
+    priv dir: str
+    priv key: [u8; 32]
+    priv key_hex: str
+}
+
+/// Create a cache handle whose directory bucket is the SHA-256 digest of `recipe`.
+pub fn SimCache.new(dir: str, recipe: [u8]) -> SimCache {
+    let key = std.crypto.sha256(recipe)
+    let key_hex = std.enc.hex_32(key)
+    SimCache { dir: dir.clone(), key, key_hex }
+}
+
+/// Lowercase 64-character hex digest of this cache's recipe key.
+pub fn SimCache.key_hex(c: SimCache) -> str {
+    c.key_hex.clone()
+}
+
+/// Path of the sealed binary file for `frame`.
+pub fn SimCache.frame_path(c: SimCache, frame: u64) -> str {
+    let flavor = std.path.host_flavor()
+    let bucket = std.path.join_in(flavor, c.dir, c.key_hex)
+    std.path.join_in(flavor, bucket, "frame_${frame}.bsim")
+}
+
+priv fn SimCache.encode(c: SimCache, frame: u64, payload: [u8]) -> std.bytes.Bytes fails { Error } {
+    let overhead = SIM_CACHE_HEADER_BYTES + SIM_CACHE_SEAL_BYTES
+    if payload.len() > SIM_CACHE_MAX_BYTES - overhead {
+        fail err(ErrorKind.Io, "sim cache: frame payload exceeds 1 GiB limit")
+    }
+    let out = std.bytes.Bytes.with_capacity(overhead + payload.len())
+    out.push_bytes(b"BSSIM001")
+    out.push_u32_le(SIM_CACHE_VERSION)
+    out.push_u32_le(0u32)
+    out.push_u64_le(frame)
+    out.push_bytes(c.key)
+    out.push_u64_le(payload.len())
+    out.push_bytes(payload)
+    let seal = std.crypto.sha256(out.view_of())
+    out.push_bytes(seal)
+    out
+}
+
+priv fn SimCache.decode(c: SimCache, frame: u64, data: [u8]) -> Option<Vec<u8>> {
+    let overhead = SIM_CACHE_HEADER_BYTES + SIM_CACHE_SEAL_BYTES
+    if data.len() < overhead || data.len() > SIM_CACHE_MAX_BYTES { return .None }
+    if !std.bytes.eq(data[0..8], b"BSSIM001") { return .None }
+    if std.bytes.load_u32_le(data, 8) != SIM_CACHE_VERSION { return .None }
+    if std.bytes.load_u32_le(data, 12) != 0u32 { return .None }
+    if std.bytes.load_u64_le(data, 16) != frame { return .None }
+    if !std.bytes.eq(data[24..56], c.key) { return .None }
+    let payload_len = std.bytes.load_u64_le(data, 56)
+    let end = data.len() - SIM_CACHE_SEAL_BYTES
+    if payload_len != end - SIM_CACHE_HEADER_BYTES { return .None }
+    let expected = std.crypto.sha256(data[0..end])
+    if !std.bytes.eq(data[end..data.len()], expected) { return .None }
+    let out = std.bytes.Bytes.with_capacity(payload_len)
+    out.push_bytes(data[SIM_CACHE_HEADER_BYTES..end])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Atomically write and seal `payload` for `frame`, creating missing parent
+/// directories lazily via write-then-rename (`std.sys.Fs.write_atomic`).
+pub fn SimCache.write_frame(c: SimCache, frame: u64, payload: [u8]) needs { std.sys.Fs } fails { Error } {
+    let encoded = c.encode(frame, payload)?
+    let path = c.frame_path(frame)
+    let bytes = encoded.view_of()
+    let missing = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { true }
+            else { fail err(ErrorKind.Io, "sim cache: cannot write '$path'") }
+        }
+    }
+    if !missing { return }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "sim cache: cannot create directory '$parent'")
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "sim cache: cannot write '$path'")
+    }
+}
+
+/// Read and verify `frame`. Returns `.None` when the file is missing, belongs
+/// to a different recipe/frame/version, or fails its SHA-256 checksum.
+pub fn SimCache.read_frame(c: SimCache, frame: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let path = c.frame_path(frame)
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .None }
+            fail err(ErrorKind.Io, "sim cache: cannot read '$path'")
+        }
+    }
+    c.decode(frame, raw.view_of())
+}

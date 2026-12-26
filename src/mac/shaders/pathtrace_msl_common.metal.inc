@@ -222,3 +222,72 @@ static inline float medium_eta(device const Object *objects, thread const Medium
     float n_to=obj_ior(objects[outer],disp,lambda);
     return ior==n_to ? 1.f : ior/n_to;
 }
+
+// World-space spatial-hash caustic cache shared by photons() and path().
+// Each slot stores uint4(tag, r, g, b) with Q16.16 irradiance / pi.
+constant uint kCausticHashSlots = 1u << 20;
+constant uint kCausticHashMask = kCausticHashSlots - 1u;
+constant uint kCausticHashProbes = 8u;
+
+inline uint caustic_normal_bucket(float3 ng) {
+    float3 a = abs(ng);
+    if (a.x >= a.y && a.x >= a.z) return ng.x < 0.f ? 1u : 0u;
+    if (a.y >= a.z) return ng.y < 0.f ? 3u : 2u;
+    return ng.z < 0.f ? 5u : 4u;
+}
+// Chain non-linear hash32 mixes per axis: plain XOR of (coord * odd_prime)
+// cancels two's-complement negation on pairs of odd coordinates ((-x, -z) == (x, z)).
+inline uint caustic_cell_hash(int3 c, uint nb) {
+    uint h = hash32(uint(c.x) ^ 0x8da6b343u);
+    h = hash32(h ^ uint(c.y));
+    h = hash32(h ^ uint(c.z));
+    return hash32(h ^ nb);
+}
+inline uint caustic_cell_tag(int3 c, uint nb) {
+    uint h = hash32(uint(c.z) ^ 0x27d4eb2du);
+    h = hash32(h + uint(c.x) * 0x165667b1u);
+    h = hash32(h + uint(c.y) * 0x85ebca6bu);
+    h = hash32(h + (nb + 1u) * 0xc2b2ae35u);
+    return h == 0u ? 1u : h;
+}
+inline float3 caustic_hash_read(device const uint4 *table, int3 c, uint nb) {
+    uint slot = caustic_cell_hash(c, nb) & kCausticHashMask;
+    uint tag = caustic_cell_tag(c, nb);
+    for (uint k = 0; k < kCausticHashProbes; ++k) {
+        uint4 e = table[(slot + k) & kCausticHashMask];
+        if (e.x == 0u) return float3(0.f);
+        if (e.x == tag) return float3(e.yzw) * (1.f / 65536.f);
+    }
+    return float3(0.f);
+}
+// Bilinear in the two tangent axes of the dominant geometric-normal face,
+// summing the two nearest slices along the normal axis so flat receivers on
+// an exact cell boundary (such as y == 0) never split or lose photon energy.
+inline int3 caustic_cell_coord(uint ax, int cu, int cv, int ck) {
+    if (ax == 0u) return int3(ck, cu, cv);
+    if (ax == 1u) return int3(cv, ck, cu);
+    return int3(cu, cv, ck);
+}
+inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
+    uint nb = caustic_normal_bucket(ng);
+    uint ax = nb >> 1u;
+    float3 q = pos / cell;
+    float qn = ax == 0u ? q.x : (ax == 1u ? q.y : q.z);
+    float2 quv = (ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy)) - 0.5f;
+    int k0 = int(floor(qn));
+    int k1 = (qn - float(k0)) < 0.5f ? k0 - 1 : k0 + 1;
+    int2 i0 = int2(floor(quv));
+    float2 f = quv - float2(i0);
+    float3 sum = float3(0.f);
+    for (int dv = 0; dv < 2; ++dv) {
+        float wv = dv == 0 ? (1.f - f.y) : f.y;
+        for (int du = 0; du < 2; ++du) {
+            float w = wv * (du == 0 ? (1.f - f.x) : f.x);
+            int cu = i0.x + du, cv = i0.y + dv;
+            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k0), nb)
+                     + caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k1), nb);
+            sum += w * v;
+        }
+    }
+    return sum;
+}

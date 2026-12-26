@@ -1,0 +1,553 @@
+/// Public data types, configuration, particles, colliders, impulses, telemetry,
+/// and `LiquidWorld` storage, constructor, emitters, and queries for the deterministic 3D narrow-band APIC liquid
+/// solver. All quantities use SI units in right-handed Y-up space
+/// (metres, kg, seconds, Pa, N/m, radians).
+namespace bloodshot
+
+/// Open/closed flags for the six axis-aligned faces of the simulation domain.
+/// Defaults to an open-top tank (`pos_y = false`, all other faces closed).
+@derive(Copy, Eq)
+pub struct LiquidWalls {
+    pub neg_x: bool = true
+    pub pos_x: bool = true
+    pub neg_y: bool = true
+    pub pos_y: bool = false
+    pub neg_z: bool = true
+    pub pos_z: bool = true
+}
+
+/// Long-lived configuration for `LiquidWorld`.
+pub struct LiquidConfig {
+    /// World-space minimum corner of the MAC grid (m).
+    pub origin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Cell counts along X, Y, Z (each clamped to `>= 2`).
+    pub nx: u32 = 32
+    pub ny: u32 = 32
+    pub nz: u32 = 32
+    /// Uniform cell width (m, clamped to `>= 1e-5`).
+    pub dx: f32 = 0.01
+    /// Body acceleration (m/s^2).
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Liquid mass density (kg/m^3; water is ~1000).
+    pub density: f32 = 1000.0
+    /// Surface tension coefficient (N/m; water is 0.0728, 0 disables).
+    pub surface_tension: f32 = 0.0728
+    /// Optional FLIP delta blend in `[0, 1]` (`0` = pure APIC).
+    pub flip_blend: f32 = 0.0
+    /// Enable affine velocity-derivative transfer `C_p` (`false` = plain PIC).
+    pub use_apic: bool = true
+    /// Ferstl (2016) narrow-band thickness in cells (`0` = full-particle mode).
+    pub narrow_band_cells: f32 = 3.0
+    /// Seeded particles per cell axis (`1..=3`; `2` gives 8 particles/cell).
+    pub particles_per_axis: u32 = 2
+    /// Hard cap on live particles (including thin-sheet splits and reseeding).
+    pub max_particles: u64 = 500_000
+    /// Target CFL number for adaptive substepping.
+    pub cfl: f32 = 1.0
+    /// Maximum substeps taken inside a single `LiquidWorld.step` call.
+    pub max_substeps: u32 = 16
+    /// Target maximum post-projection divergence tolerance (1/s).
+    pub pressure_tol: f32 = 1.0e-5
+    /// Maximum MIC(0)-PCG iterations per substep.
+    pub max_pressure_iters: u32 = 200
+    /// Velocity extrapolation layers into air and solid cells.
+    pub extrapolate_layers: u32 = 4
+    /// Enable Ando & Tsuruno (2011) thin-sheet split and merge.
+    pub preserve_sheets: bool = true
+    /// Minimum neighbor gap (in `dx`) to insert a thin-sheet bridge particle.
+    pub sheet_split_dist: f32 = 0.75
+    /// Maximum pair distance (in `dx`) to merge overcrowded particles.
+    pub sheet_merge_dist: f32 = 0.20
+    /// Enable gentle interior hole reseeding in full-particle mode.
+    pub reseed_density: bool = true
+    /// Domain boundary wall flags.
+    pub walls: LiquidWalls = LiquidWalls {}
+    /// Deterministic PRNG seed (zero wall-clock entropy).
+    pub seed: u64 = 0x517c_c1b7_2722_0a95
+}
+
+/// One APIC Lagrangian particle (64 bytes, `Copy`).
+/// `c_x`, `c_y`, `c_z` are the rows of the 3x3 affine velocity-gradient matrix
+/// `C_p` (1/s) for the `u`, `v`, and `w` velocity components.
+@derive(Copy)
+pub struct ApicParticle {
+    pub pos: V3
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub c_x: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub c_y: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub c_z: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Relative particle mass (`1.0` nominal; conserved across sheet splits/merges).
+    pub mass: f32 = 1.0
+}
+
+/// Analytic or user-sampled solid shape in a `LiquidCollider`'s local frame.
+/// Signed distance is negative inside the solid and positive in the fluid.
+@derive(Copy)
+pub enum LiquidShape {
+    /// Oriented box centered at local origin with positive half-extents (m).
+    Box { half: V3 }
+    /// Sphere centered at local origin (m).
+    Sphere { radius: f32 }
+    /// Closed cylinder along local `+Y`, centered at origin (m).
+    Cylinder { radius: f32, half_height: f32 }
+    /// Open-top cup/glass along local `+Y`: outer bottom at `y = 0`, inner floor
+    /// at `y = floor_thickness`, rim at `y = height`, outer radius `inner_radius + wall`.
+    HollowCylinder { inner_radius: f32, wall: f32, height: f32, floor_thickness: f32 }
+    /// Half-space whose fluid side satisfies `dot(normal, p_local) >= offset`.
+    Plane { normal: V3, offset: f32 }
+    /// Custom pure signed-distance function in local space (`< 0` inside solid).
+    Sdf { sample: fn(V3) -> f32 }
+}
+
+/// Static or moving rigid obstacle coupled via Batty (2007) variational cut-cells.
+pub struct LiquidCollider {
+    /// Caller-chosen identifier reported back in `LiquidImpulse.collider_id`.
+    pub id: u32 = 0
+    pub shape: LiquidShape = .Sphere { radius: 0.05 }
+    pub pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rot: RigidQuat = RigidQuat {}
+    pub linear_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Tangential velocity damping in `[0, 1]` on particle contact (`0` = free-slip).
+    pub friction: f32 = 0.0
+}
+
+/// Two-way pressure impulse exerted by the liquid on one `LiquidCollider`
+/// over the most recent `LiquidWorld.step` call.
+@derive(Copy)
+pub struct LiquidImpulse {
+    pub collider_id: u32
+    /// Integrated pressure force `sum p * (1 - w_f) * A * dt * n` (N*s).
+    pub linear_impulse: V3
+    /// Integrated torque about `collider.pos` (N*m*s).
+    pub angular_impulse: V3
+}
+
+/// Circular pouring-stream emitter descriptor for `LiquidWorld.emit_jet`.
+@derive(Copy)
+pub struct LiquidJet {
+    pub origin: V3
+    pub direction: V3 = V3 { x: 0.0, y: -1.0, z: 0.0 }
+    pub radius: f32 = 0.01
+    pub speed: f32 = 1.0
+    /// Deterministic jitter as a fraction of sub-cell spacing (`0..=0.45`).
+    pub jitter: f32 = 0.15
+}
+
+/// Per-step solver diagnostics returned by `LiquidWorld.step` (64 bytes, `Copy`).
+@derive(Copy)
+pub struct LiquidStats {
+    pub particle_count: u64 = 0
+    pub liquid_cells: u64 = 0
+    pub substeps: u32 = 0
+    /// Peak PCG iterations taken in any substep of this step.
+    pub pressure_iters: u32 = 0
+    pub sheet_splits: u32 = 0
+    pub sheet_merges: u32 = 0
+    pub band_seeded: u32 = 0
+    pub band_pruned: u32 = 0
+    /// Estimated sub-cell liquid volume (m^3) from `phi_liquid` and `phi_solid`.
+    pub liquid_volume: f32 = 0.0
+    /// Peak post-projection `|div u|` across active liquid cells (1/s).
+    pub max_div: f32 = 0.0
+    /// Peak particle speed at the end of the step (m/s).
+    pub max_speed: f32 = 0.0
+    /// Accumulated simulation time (s).
+    pub time: f32 = 0.0
+    /// True if any substep fell back from MIC(0) to Jacobi preconditioning.
+    pub used_jacobi_fallback: bool = false
+}
+
+/// Deterministic 3D narrow-band APIC liquid solver on a staggered MAC grid.
+pub struct LiquidWorld {
+    priv cfg: LiquidConfig
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    priv dx: f32
+    priv inv_dx: f32
+    priv time: f32
+    priv rng: u64
+    priv has_grid_state: bool
+    priv parts: Vec<ApicParticle>
+    priv colliders: Vec<LiquidCollider>
+    priv impulse_log: Vec<LiquidImpulse>
+    // Staggered MAC face velocities and weights.
+    priv u: Vec<f32>
+    priv u_prev: Vec<f32>
+    priv u_weight: Vec<f32>
+    priv u_area: Vec<f32>
+    priv u_solid: Vec<f32>
+    priv u_valid: Vec<u8>
+    priv u_owner: Vec<u32>
+    priv v: Vec<f32>
+    priv v_prev: Vec<f32>
+    priv v_weight: Vec<f32>
+    priv v_area: Vec<f32>
+    priv v_solid: Vec<f32>
+    priv v_valid: Vec<u8>
+    priv v_owner: Vec<u32>
+    priv w: Vec<f32>
+    priv w_prev: Vec<f32>
+    priv w_weight: Vec<f32>
+    priv w_area: Vec<f32>
+    priv w_solid: Vec<f32>
+    priv w_valid: Vec<u8>
+    priv w_owner: Vec<u32>
+    // Cell-centered pressure (Pa), liquid SDF (m), and solid SDF (m).
+    priv p: Vec<f32>
+    priv phi_liquid: Vec<f32>
+    priv phi_solid: Vec<f32>
+    priv phi_solid_cell: Vec<f32>
+    // Reusable f64 scratch buffers for the 7-point SPD MIC(0)-PCG solve.
+    priv a_diag: Vec<f64>
+    priv a_px: Vec<f64>
+    priv a_py: Vec<f64>
+    priv a_pz: Vec<f64>
+    priv rhs: Vec<f64>
+    priv pcg_x: Vec<f64>
+    priv pcg_r: Vec<f64>
+    priv pcg_z: Vec<f64>
+    priv pcg_s: Vec<f64>
+    priv pcg_q: Vec<f64>
+    priv precon: Vec<f64>
+}
+
+@inline
+priv fn liquid_cell_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * world.ny + j) * world.nx + i
+}
+
+@inline
+priv fn liquid_node_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * (world.ny + 1) + j) * (world.nx + 1) + i
+}
+
+@inline
+priv fn liquid_u_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * world.ny + j) * (world.nx + 1) + i
+}
+
+@inline
+priv fn liquid_v_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * (world.ny + 1) + j) * world.nx + i
+}
+
+@inline
+priv fn liquid_w_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * world.ny + j) * world.nx + i
+}
+
+@inline
+priv fn liquid_cell_center(world: LiquidWorld, i: u64, j: u64, k: u64) -> V3 {
+    let dx = world.dx
+    v3(
+        world.cfg.origin.x + (i.to_f32() + 0.5) * dx,
+        world.cfg.origin.y + (j.to_f32() + 0.5) * dx,
+        world.cfg.origin.z + (k.to_f32() + 0.5) * dx,
+    )
+}
+
+@inline
+priv fn liquid_domain_max(world: LiquidWorld) -> V3 {
+    let dx = world.dx
+    v3(
+        world.cfg.origin.x + world.nx.to_f32() * dx,
+        world.cfg.origin.y + world.ny.to_f32() * dx,
+        world.cfg.origin.z + world.nz.to_f32() * dx,
+    )
+}
+
+@inline
+priv fn liquid_particle_radius(world: LiquidWorld) -> f32 {
+    let ppa = world.cfg.particles_per_axis
+    if ppa <= 1 {
+        0.58 * world.dx
+    } else if ppa == 2 {
+        // Matches theta ~ 0.50 on a flat 2x2x2-per-cell resting surface.
+        0.63 * world.dx
+    } else {
+        0.52 * world.dx
+    }
+}
+
+/// Deterministic SplitMix64 step.
+@overflow(wrap)
+@inline
+priv fn liquid_next_u64(mut world: LiquidWorld) -> u64 {
+    world.rng = world.rng + 0x9e37_79b9_7f4a_7c15u64
+    let z = world.rng
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic uniform float in `[0, 1)`.
+@inline
+priv fn liquid_next_f32(mut world: LiquidWorld) -> f32 {
+    let bits = (liquid_next_u64(mut world) >> 40u64).to_u32()
+    bits.to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn liquid_max_phi(world: LiquidWorld) -> f32 {
+    let band = if world.cfg.narrow_band_cells > 0.0 { world.cfg.narrow_band_cells } else { 0.0 }
+    std.num.max<f32>(4.0, band + 3.0) * world.dx
+}
+
+/// Create a new empty `LiquidWorld` from `config` (sanitizing invalid bounds).
+pub fn LiquidWorld.new(config: LiquidConfig) -> LiquidWorld {
+    let cfg = config.clone()
+    cfg.nx = std.num.max<u32>(cfg.nx, 2)
+    cfg.ny = std.num.max<u32>(cfg.ny, 2)
+    cfg.nz = std.num.max<u32>(cfg.nz, 2)
+    if !(cfg.dx >= 1.0e-5) || !std.f32.is_finite(cfg.dx) { cfg.dx = 0.01 }
+    if !(cfg.density > 1.0e-3) || !std.f32.is_finite(cfg.density) { cfg.density = 1000.0 }
+    if !(cfg.surface_tension >= 0.0) || !std.f32.is_finite(cfg.surface_tension) { cfg.surface_tension = 0.0 }
+    cfg.flip_blend = clamp_f32(cfg.flip_blend, 0.0, 1.0)
+    if !(cfg.narrow_band_cells >= 0.0) || !std.f32.is_finite(cfg.narrow_band_cells) { cfg.narrow_band_cells = 0.0 }
+    cfg.particles_per_axis = std.num.clamp<u32>(cfg.particles_per_axis, 1, 3)
+    if !(cfg.cfl > 0.05) || !std.f32.is_finite(cfg.cfl) { cfg.cfl = 1.0 }
+    cfg.max_substeps = std.num.max<u32>(cfg.max_substeps, 1)
+    if !(cfg.pressure_tol > 0.0) || !std.f32.is_finite(cfg.pressure_tol) { cfg.pressure_tol = 1.0e-5 }
+    cfg.max_pressure_iters = std.num.max<u32>(cfg.max_pressure_iters, 1)
+    cfg.extrapolate_layers = std.num.clamp<u32>(cfg.extrapolate_layers, 1, 16)
+
+    let nx = cfg.nx.to_u64()
+    let ny = cfg.ny.to_u64()
+    let nz = cfg.nz.to_u64()
+    let nc = nx * ny * nz
+    let nn = (nx + 1) * (ny + 1) * (nz + 1)
+    let nu = (nx + 1) * ny * nz
+    let nv = nx * (ny + 1) * nz
+    let nw = nx * ny * (nz + 1)
+    let dx = cfg.dx
+    let far = std.num.max<f32>(4.0, cfg.narrow_band_cells + 3.0) * dx
+    let seed = if cfg.seed == 0 { 0x517c_c1b7_2722_0a95u64 } else { cfg.seed }
+
+    LiquidWorld {
+        cfg, nx, ny, nz, dx, inv_dx: 1.0 / dx,
+        time: 0.0, rng: seed, has_grid_state: false,
+        parts: [], colliders: [], impulse_log: [],
+        u: Vec.filled<f32>(nu, 0.0), u_prev: Vec.filled<f32>(nu, 0.0),
+        u_weight: Vec.filled<f32>(nu, 0.0), u_area: Vec.filled<f32>(nu, 1.0),
+        u_solid: Vec.filled<f32>(nu, 0.0), u_valid: Vec.filled<u8>(nu, 0),
+        u_owner: Vec.filled<u32>(nu, 0),
+        v: Vec.filled<f32>(nv, 0.0), v_prev: Vec.filled<f32>(nv, 0.0),
+        v_weight: Vec.filled<f32>(nv, 0.0), v_area: Vec.filled<f32>(nv, 1.0),
+        v_solid: Vec.filled<f32>(nv, 0.0), v_valid: Vec.filled<u8>(nv, 0),
+        v_owner: Vec.filled<u32>(nv, 0),
+        w: Vec.filled<f32>(nw, 0.0), w_prev: Vec.filled<f32>(nw, 0.0),
+        w_weight: Vec.filled<f32>(nw, 0.0), w_area: Vec.filled<f32>(nw, 1.0),
+        w_solid: Vec.filled<f32>(nw, 0.0), w_valid: Vec.filled<u8>(nw, 0),
+        w_owner: Vec.filled<u32>(nw, 0),
+        p: Vec.filled<f32>(nc, 0.0),
+        phi_liquid: Vec.filled<f32>(nc, far),
+        phi_solid: Vec.filled<f32>(nn, far),
+        phi_solid_cell: Vec.filled<f32>(nc, far),
+        a_diag: Vec.filled<f64>(nc, 0.0), a_px: Vec.filled<f64>(nc, 0.0),
+        a_py: Vec.filled<f64>(nc, 0.0), a_pz: Vec.filled<f64>(nc, 0.0),
+        rhs: Vec.filled<f64>(nc, 0.0), pcg_x: Vec.filled<f64>(nc, 0.0),
+        pcg_r: Vec.filled<f64>(nc, 0.0), pcg_z: Vec.filled<f64>(nc, 0.0),
+        pcg_s: Vec.filled<f64>(nc, 0.0), pcg_q: Vec.filled<f64>(nc, 0.0),
+        precon: Vec.filled<f64>(nc, 0.0),
+    }
+}
+
+/// Append a static or moving collider and return its slot index for `set_collider`.
+pub fn LiquidWorld.push_collider(mut world: LiquidWorld, collider: LiquidCollider) -> u32 {
+    let slot = world.colliders.len().to_u32()
+    world.colliders.push(collider.clone())
+    slot
+}
+
+/// Replace the collider at `slot` (e.g. updated pose/velocity from `RigidTrack`).
+pub fn LiquidWorld.set_collider(mut world: LiquidWorld, slot: u32, collider: LiquidCollider) {
+    let idx = slot.to_u64()
+    if idx < world.colliders.len() {
+        world.colliders[idx] = collider.clone()
+    }
+}
+
+/// Append a single `ApicParticle` if finite, outside solids, and below `max_particles`.
+pub fn LiquidWorld.push_particle(mut world: LiquidWorld, p: ApicParticle) {
+    if world.parts.len() >= world.cfg.max_particles { return }
+    if !vector_finite(p.pos) || !vector_finite(p.vel) { return }
+    if liquid_point_in_solid(world, p.pos) { return }
+    let m = if p.mass > 1.0e-4 && std.f32.is_finite(p.mass) { p.mass } else { 1.0 }
+    world.parts.push(ApicParticle { mass: m, ..p })
+}
+
+/// Seed a uniform sub-cell lattice of particles inside axis-aligned `[min, max]`.
+pub fn LiquidWorld.push_box(mut world: LiquidWorld, min: V3, max: V3, vel: V3) {
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let lo = min.max(o)
+    let up = max.min(hi)
+    if lo.x >= up.x || lo.y >= up.y || lo.z >= up.z { return }
+    let ppa = world.cfg.particles_per_axis.to_u64()
+    let step = world.dx / ppa.to_f32()
+    let ix0 = std.f32.floor((lo.x - o.x) / step).to_u64()
+    let iy0 = std.f32.floor((lo.y - o.y) / step).to_u64()
+    let iz0 = std.f32.floor((lo.z - o.z) / step).to_u64()
+    let ix1 = std.num.min<u64>(std.f32.ceil((up.x - o.x) / step).to_u64(), world.nx * ppa)
+    let iy1 = std.num.min<u64>(std.f32.ceil((up.y - o.y) / step).to_u64(), world.ny * ppa)
+    let iz1 = std.num.min<u64>(std.f32.ceil((up.z - o.z) / step).to_u64(), world.nz * ppa)
+    for k in iz0..iz1 {
+        let pz = o.z + (k.to_f32() + 0.5) * step
+        if pz < lo.z || pz > up.z { continue }
+        for j in iy0..iy1 {
+            let py = o.y + (j.to_f32() + 0.5) * step
+            if py < lo.y || py > up.y { continue }
+            for i in ix0..ix1 {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let px = o.x + (i.to_f32() + 0.5) * step
+                if px < lo.x || px > up.x { continue }
+                let pos = v3(px, py, pz)
+                if !liquid_point_in_solid(world, pos) {
+                    world.parts.push(ApicParticle { pos, vel })
+                }
+            }
+        }
+    }
+}
+
+/// Seed a uniform sub-cell lattice of particles inside a sphere.
+pub fn LiquidWorld.push_sphere(mut world: LiquidWorld, center: V3, radius: f32, vel: V3) {
+    if !(radius > 0.0) { return }
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let r_v = v3(radius, radius, radius)
+    let lo = center.sub(r_v).max(o)
+    let up = center.add(r_v).min(hi)
+    if lo.x >= up.x || lo.y >= up.y || lo.z >= up.z { return }
+    let ppa = world.cfg.particles_per_axis.to_u64()
+    let step = world.dx / ppa.to_f32()
+    let r2 = radius * radius
+    let ix0 = std.f32.floor((lo.x - o.x) / step).to_u64()
+    let iy0 = std.f32.floor((lo.y - o.y) / step).to_u64()
+    let iz0 = std.f32.floor((lo.z - o.z) / step).to_u64()
+    let ix1 = std.num.min<u64>(std.f32.ceil((up.x - o.x) / step).to_u64(), world.nx * ppa)
+    let iy1 = std.num.min<u64>(std.f32.ceil((up.y - o.y) / step).to_u64(), world.ny * ppa)
+    let iz1 = std.num.min<u64>(std.f32.ceil((up.z - o.z) / step).to_u64(), world.nz * ppa)
+    for k in iz0..iz1 {
+        let pz = o.z + (k.to_f32() + 0.5) * step
+        for j in iy0..iy1 {
+            let py = o.y + (j.to_f32() + 0.5) * step
+            for i in ix0..ix1 {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let pos = v3(o.x + (i.to_f32() + 0.5) * step, py, pz)
+                if pos.distance_sq(center) <= r2 && !liquid_point_in_solid(world, pos) {
+                    world.parts.push(ApicParticle { pos, vel })
+                }
+            }
+        }
+    }
+}
+
+/// Seed a uniform sub-cell lattice of particles inside a `+Y` cylinder from `base`.
+pub fn LiquidWorld.push_cylinder(mut world: LiquidWorld, base: V3, radius: f32, height: f32, vel: V3) {
+    if !(radius > 0.0) || !(height > 0.0) { return }
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let lo = v3(base.x - radius, base.y, base.z - radius).max(o)
+    let up = v3(base.x + radius, base.y + height, base.z + radius).min(hi)
+    if lo.x >= up.x || lo.y >= up.y || lo.z >= up.z { return }
+    let ppa = world.cfg.particles_per_axis.to_u64()
+    let step = world.dx / ppa.to_f32()
+    let r2 = radius * radius
+    let ix0 = std.f32.floor((lo.x - o.x) / step).to_u64()
+    let iy0 = std.f32.floor((lo.y - o.y) / step).to_u64()
+    let iz0 = std.f32.floor((lo.z - o.z) / step).to_u64()
+    let ix1 = std.num.min<u64>(std.f32.ceil((up.x - o.x) / step).to_u64(), world.nx * ppa)
+    let iy1 = std.num.min<u64>(std.f32.ceil((up.y - o.y) / step).to_u64(), world.ny * ppa)
+    let iz1 = std.num.min<u64>(std.f32.ceil((up.z - o.z) / step).to_u64(), world.nz * ppa)
+    for k in iz0..iz1 {
+        let pz = o.z + (k.to_f32() + 0.5) * step
+        let dz = pz - base.z
+        for j in iy0..iy1 {
+            let py = o.y + (j.to_f32() + 0.5) * step
+            if py < base.y || py > base.y + height { continue }
+            for i in ix0..ix1 {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let px = o.x + (i.to_f32() + 0.5) * step
+                let dx_c = px - base.x
+                let pos = v3(px, py, pz)
+                if dx_c * dx_c + dz * dz <= r2 && !liquid_point_in_solid(world, pos) {
+                    world.parts.push(ApicParticle { pos, vel })
+                }
+            }
+        }
+    }
+}
+
+/// Emit a cylindrical pouring-stream slug for duration `dt` (s).
+pub fn LiquidWorld.emit_jet(mut world: LiquidWorld, jet: LiquidJet, dt: f32) {
+    if !(jet.radius > 0.0) || !(jet.speed > 0.0) || !(dt > 0.0) { return }
+    let dir = vector_unit_or(jet.direction, v3(0.0, -1.0, 0.0))
+    let (t1, t2) = tangent_basis(dir)
+    let step = world.dx / world.cfg.particles_per_axis.to_f32()
+    let slug_len = jet.speed * dt
+    let slices = std.num.max<u64>(std.f32.ceil(slug_len / step).to_u64(), 1)
+    let rad_n = std.num.max<i64>(std.f32.ceil(jet.radius / step).to_i64(), 1)
+    let jit = clamp_f32(jet.jitter, 0.0, 0.45) * step
+    let vel = dir.mul(jet.speed)
+    let r2 = jet.radius * jet.radius
+    for s in 0..slices {
+        let along = (s.to_f32() + 0.5) / slices.to_f32() * slug_len
+        let iz = -rad_n
+        while iz <= rad_n {
+            let ix = -rad_n
+            while ix <= rad_n {
+                if world.parts.len() >= world.cfg.max_particles { return }
+                let jx = (liquid_next_f32(mut world) - 0.5) * 2.0 * jit
+                let jz = (liquid_next_f32(mut world) - 0.5) * 2.0 * jit
+                let ja = (liquid_next_f32(mut world) - 0.5) * 2.0 * jit
+                let ox = ix.to_f32() * step + jx
+                let oz = iz.to_f32() * step + jz
+                if ox * ox + oz * oz <= r2 {
+                    let pos = jet.origin.add(dir.mul(along + ja)).add(t1.mul(ox)).add(t2.mul(oz))
+                    if !liquid_point_in_solid(world, pos) {
+                        world.parts.push(ApicParticle { pos, vel })
+                    }
+                }
+                ix += 1
+            }
+            iz += 1
+        }
+    }
+}
+
+/// Borrowed slice of all live `ApicParticle`s.
+pub fn LiquidWorld.particles(world: LiquidWorld) -> [ApicParticle] {
+    world.parts.view_of()
+}
+
+/// Export flat `(positions, velocities)` vectors (ready for anisotropic surfacing).
+pub fn LiquidWorld.export_positions_velocities(world: LiquidWorld) -> (Vec<V3>, Vec<V3>) {
+    let n = world.parts.len()
+    let pos = Vec.with_capacity<V3>(n)
+    let vel = Vec.with_capacity<V3>(n)
+    for i in 0..n {
+        pos.push(world.parts[i].pos)
+        vel.push(world.parts[i].vel)
+    }
+    (pos, vel)
+}
+
+/// Two-way pressure impulses accumulated on each collider during the last `step`.
+pub fn LiquidWorld.impulses(world: LiquidWorld) -> [LiquidImpulse] {
+    world.impulse_log.view_of()
+}
+
+/// Trilinearly sampled pressure (Pa) at world position `pos`.
+pub fn LiquidWorld.pressure_at(world: LiquidWorld, pos: V3) -> f32 {
+    let g = pos.sub(world.cfg.origin).mul(world.inv_dx).sub(v3(0.5, 0.5, 0.5))
+    sample_trilinear(world.p.view_of(), world.nx, world.ny, world.nz, g)
+}
+
+/// Trilinearly sampled liquid signed distance (m, `< 0` inside) at `pos`.
+pub fn LiquidWorld.phi_liquid_at(world: LiquidWorld, pos: V3) -> f32 {
+    let g = pos.sub(world.cfg.origin).mul(world.inv_dx).sub(v3(0.5, 0.5, 0.5))
+    sample_trilinear(world.phi_liquid.view_of(), world.nx, world.ny, world.nz, g)
+}

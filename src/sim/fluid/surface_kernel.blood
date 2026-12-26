@@ -1,0 +1,430 @@
+/// Spatial hashing, deterministic 3x3 symmetric Jacobi eigendecomposition, and
+/// Yu & Turk (2013) anisotropic kernel construction for `surface_aniso.blood`.
+namespace bloodshot
+
+@derive(Copy, Eq)
+priv struct GridCell {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+/// Unbounded, deterministic chained spatial hash with exact cell-tag checks so
+/// bucket collisions never double-count a particle.
+priv struct ParticleHash {
+    priv inv_cell: f64
+    priv buckets: Vec<u32>
+    priv next: Vec<u32>
+    priv cells: Vec<GridCell>
+}
+
+@inline
+priv fn i64_bits(v: i64) -> u64 {
+    if v >= 0 { v.to_u64() } else { (-(v + 1)).to_u64() ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+@inline @overflow(wrap)
+priv fn particle_cell_hash(x: i64, y: i64, z: i64) -> u64 {
+    let hx = i64_bits(x) * 0x9E37_79B9_7F4A_7C15u64
+    let hy = i64_bits(y) * 0xBF58_476D_1CE4_E5B9u64
+    let hz = i64_bits(z) * 0x94D0_49BB_1331_11EBu64
+    let h = hx ^ hy ^ hz
+    h ^ (h >> 29)
+}
+
+@inline
+priv fn cell_coord(val: f64, inv_cell: f64) -> i64 {
+    let scaled = std.num.clamp<f64>(std.f64.floor(val * inv_cell), -4.0e18, 4.0e18)
+    scaled.to_i64()
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let cap: u64 = 64
+    while cap < n && cap < (1u64 << 30) {
+        cap = cap << 1
+    }
+    cap
+}
+
+@inline
+priv fn particle_hash_cell(h: ParticleHash, p: V3) -> GridCell {
+    GridCell {
+        x: cell_coord(p.x.to_f64(), h.inv_cell),
+        y: cell_coord(p.y.to_f64(), h.inv_cell),
+        z: cell_coord(p.z.to_f64(), h.inv_cell),
+    }
+}
+
+priv fn build_particle_hash(points: [V3], cell_size: f32) -> ParticleHash {
+    let n = points.len()
+    let inv_cell = 1.0 / cell_size.to_f64()
+    let cap = next_pow2(n * 2)
+    let mask = cap - 1
+    let sentinel = n.to_u32()
+    let buckets = Vec.filled<u32>(cap, sentinel)
+    let next = Vec.filled<u32>(n, sentinel)
+    let cells = Vec.with_capacity<GridCell>(n)
+    for i in 0..n {
+        let p = points[i]
+        let c = GridCell {
+            x: cell_coord(p.x.to_f64(), inv_cell),
+            y: cell_coord(p.y.to_f64(), inv_cell),
+            z: cell_coord(p.z.to_f64(), inv_cell),
+        }
+        let slot = particle_cell_hash(c.x, c.y, c.z) & mask
+        next[i] = buckets[slot]
+        buckets[slot] = i.to_u32()
+        cells.push(c)
+    }
+    ParticleHash { inv_cell, buckets, next, cells }
+}
+
+/// Symmetric 3x3 matrix in `f64` for branch-safe Jacobi eigendecomposition.
+@derive(Copy)
+priv struct SymMat3 {
+    priv a00: f64
+    priv a01: f64
+    priv a02: f64
+    priv a11: f64
+    priv a12: f64
+    priv a22: f64
+}
+
+priv struct Eigen3 {
+    priv vals: [f64; 3]
+    /// Column-major eigenvectors: `vecs[col * 3 + row]`.
+    priv vecs: [f64; 9]
+}
+
+priv fn swap_eigen_pair(mut vals: [f64; 3], mut vecs: [f64; 9], a: u64, b: u64) {
+    let tv = vals[a]
+    vals[a] = vals[b]
+    vals[b] = tv
+    for r in 0..3 {
+        let t = vecs[a * 3 + r]
+        vecs[a * 3 + r] = vecs[b * 3 + r]
+        vecs[b * 3 + r] = t
+    }
+}
+
+/// Deterministic max-off-diagonal Jacobi eigendecomposition for a real
+/// symmetric 3x3 matrix. Returns eigenvalues sorted descending and clamped
+/// to `>= 0`, with orthonormal eigenvector columns and zero NaNs on isotropic,
+/// planar, collinear, or zero matrices.
+priv fn jacobi_eigen_sym3(m: SymMat3) -> Eigen3 {
+    let a: [f64; 9] = [
+        m.a00, m.a01, m.a02,
+        m.a01, m.a11, m.a12,
+        m.a02, m.a12, m.a22,
+    ]
+    let v: [f64; 9] = [
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+    ]
+    for _ in 0..24 {
+        let d01 = std.f64.abs(a[1])
+        let d02 = std.f64.abs(a[2])
+        let d12 = std.f64.abs(a[5])
+        let p: u64 = 0
+        let q: u64 = 1
+        let off = d01
+        if d02 > off {
+            p = 0
+            q = 2
+            off = d02
+        }
+        if d12 > off {
+            p = 1
+            q = 2
+            off = d12
+        }
+        let diag = std.f64.abs(a[0]) + std.f64.abs(a[4]) + std.f64.abs(a[8])
+        if off <= 1.0e-30 || off <= 1.0e-15 * diag { break }
+        let app = a[p * 3 + p]
+        let aqq = a[q * 3 + q]
+        let apq = a[p * 3 + q]
+        let tau = (aqq - app) / (2.0 * apq)
+        let t = if std.f64.abs(tau) > 1.0e150 {
+            0.5 / tau
+        } else if tau >= 0.0 {
+            1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+        } else {
+            -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+        }
+        let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+        let s = t * c
+        let r = 3 - p - q
+        let arp = a[r * 3 + p]
+        let arq = a[r * 3 + q]
+        a[p * 3 + p] = app - t * apq
+        a[q * 3 + q] = aqq + t * apq
+        a[p * 3 + q] = 0.0
+        a[q * 3 + p] = 0.0
+        let nrp = c * arp - s * arq
+        let nrq = s * arp + c * arq
+        a[r * 3 + p] = nrp
+        a[p * 3 + r] = nrp
+        a[r * 3 + q] = nrq
+        a[q * 3 + r] = nrq
+        for row in 0..3 {
+            let vp = v[p * 3 + row]
+            let vq = v[q * 3 + row]
+            v[p * 3 + row] = c * vp - s * vq
+            v[q * 3 + row] = s * vp + c * vq
+        }
+    }
+    let vals: [f64; 3] = [
+        std.f64.max(0.0, a[0]),
+        std.f64.max(0.0, a[4]),
+        std.f64.max(0.0, a[8]),
+    ]
+    if vals[0] < vals[1] { swap_eigen_pair(mut vals, mut v, 0, 1) }
+    if vals[1] < vals[2] { swap_eigen_pair(mut vals, mut v, 1, 2) }
+    if vals[0] < vals[1] { swap_eigen_pair(mut vals, mut v, 0, 1) }
+    Eigen3 { vals, vecs: v }
+}
+
+/// Precomputed symmetric anisotropic transform `G_i` and scalar weight (56 B).
+@derive(Copy)
+priv struct AnisoKernel {
+    priv center: V3
+    priv extent: V3
+    priv g00: f32
+    priv g01: f32
+    priv g02: f32
+    priv g11: f32
+    priv g12: f32
+    priv g22: f32
+    priv weight: f32
+    priv radius: f32
+}
+
+priv fn count_other_neighbors(points: [V3], hash: ParticleHash, idx: u64, h2: f64) -> u32 {
+    let p = points[idx]
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let pz = p.z.to_f64()
+    let base = hash.cells[idx]
+    let mask = hash.buckets.len() - 1
+    let sentinel = points.len().to_u32()
+    let count: u32 = 0u32
+    for dz in -1i64..=1i64 {
+        let cz = base.z + dz
+        for dy in -1i64..=1i64 {
+            let cy = base.y + dy
+            for dx in -1i64..=1i64 {
+                let cx = base.x + dx
+                let slot = particle_cell_hash(cx, cy, cz) & mask
+                let cur = hash.buckets[slot]
+                while cur != sentinel {
+                    let j = cur.to_u64()
+                    if j != idx {
+                        let jc = hash.cells[j]
+                        if jc.x == cx && jc.y == cy && jc.z == cz {
+                            let q = points[j]
+                            let rx = q.x.to_f64() - px
+                            let ry = q.y.to_f64() - py
+                            let rz = q.z.to_f64() - pz
+                            if rx * rx + ry * ry + rz * rz < h2 {
+                                count += 1u32
+                            }
+                        }
+                    }
+                    cur = hash.next[j]
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn build_aniso_kernel(
+    idx: u64,
+    points: [V3],
+    radii: [f32],
+    hash: ParticleHash,
+    o: LiquidSurfaceOptions,
+) -> (AnisoKernel, f32) {
+    let p = points[idx]
+    let h = o.smooth_radius.to_f64()
+    let inv_h = 1.0 / h
+    let h2 = h * h
+    let inv_h2 = 1.0 / h2
+    let base = hash.cells[idx]
+    let mask = hash.buckets.len() - 1
+    let sentinel = points.len().to_u32()
+
+    // Pass 1: weighted mean offset and dimensionless SPH density ratio (rho_i / m_i * h^3 / C_poly6).
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    let w_sum: f64 = 0.0
+    let rho_ratio: f64 = 0.0
+    let others: u32 = 0u32
+    let inv_ri = 1.0 / radii[idx].to_f64()
+    for dz in -1i64..=1i64 {
+        let cz = base.z + dz
+        for dy in -1i64..=1i64 {
+            let cy = base.y + dy
+            for dx in -1i64..=1i64 {
+                let cx = base.x + dx
+                let slot = particle_cell_hash(cx, cy, cz) & mask
+                let cur = hash.buckets[slot]
+                while cur != sentinel {
+                    let j = cur.to_u64()
+                    let jc = hash.cells[j]
+                    if jc.x == cx && jc.y == cy && jc.z == cz {
+                        let q = points[j]
+                        let rx = (q.x - p.x).to_f64()
+                        let ry = (q.y - p.y).to_f64()
+                        let rz = (q.z - p.z).to_f64()
+                        let d2 = rx * rx + ry * ry + rz * rz
+                        if d2 < h2 {
+                            if j != idx { others += 1u32 }
+                            let q_norm = std.f64.sqrt(d2) * inv_h
+                            let w = 1.0 - q_norm * q_norm * q_norm
+                            mx += w * rx
+                            my += w * ry
+                            mz += w * rz
+                            w_sum += w
+                            let u = 1.0 - d2 * inv_h2
+                            let rr = radii[j].to_f64() * inv_ri
+                            rho_ratio += (rr * rr * rr) * u * u * u
+                        }
+                    }
+                    cur = hash.next[j]
+                }
+            }
+        }
+    }
+    let inv_w = if w_sum > 1.0e-30 { 1.0 / w_sum } else { 0.0 }
+    let bx = mx * inv_w
+    let by = my * inv_w
+    let bz = mz * inv_w
+    let lam = o.center_smooth.to_f64()
+    let center = v3(
+        (p.x.to_f64() + lam * bx).to_f32(),
+        (p.y.to_f64() + lam * by).to_f32(),
+        (p.z.to_f64() + lam * bz).to_f32(),
+    )
+    // Self always contributes 1.0 to rho_ratio; the Poly6 constant cancels in V_i * W.
+    let vol_norm = if rho_ratio > 0.0 { 1.0 / rho_ratio } else { 1.0 }
+
+    // Pass 2: dimensionless weighted covariance C_i around x_bar_i.
+    if others >= o.aniso_min_neighbors && w_sum > 1.0e-30 {
+        let c00: f64 = 0.0
+        let c01: f64 = 0.0
+        let c02: f64 = 0.0
+        let c11: f64 = 0.0
+        let c12: f64 = 0.0
+        let c22: f64 = 0.0
+        for dz in -1i64..=1i64 {
+            let cz = base.z + dz
+            for dy in -1i64..=1i64 {
+                let cy = base.y + dy
+                for dx in -1i64..=1i64 {
+                    let cx = base.x + dx
+                    let slot = particle_cell_hash(cx, cy, cz) & mask
+                    let cur = hash.buckets[slot]
+                    while cur != sentinel {
+                        let j = cur.to_u64()
+                        let jc = hash.cells[j]
+                        if jc.x == cx && jc.y == cy && jc.z == cz {
+                            let q = points[j]
+                            let rx = (q.x - p.x).to_f64()
+                            let ry = (q.y - p.y).to_f64()
+                            let rz = (q.z - p.z).to_f64()
+                            let d2 = rx * rx + ry * ry + rz * rz
+                            if d2 < h2 {
+                                let q_norm = std.f64.sqrt(d2) * inv_h
+                                let w = 1.0 - q_norm * q_norm * q_norm
+                                let ux = (rx - bx) * inv_h
+                                let uy = (ry - by) * inv_h
+                                let uz = (rz - bz) * inv_h
+                                c00 += w * ux * ux
+                                c01 += w * ux * uy
+                                c02 += w * ux * uz
+                                c11 += w * uy * uy
+                                c12 += w * uy * uz
+                                c22 += w * uz * uz
+                            }
+                        }
+                        cur = hash.next[j]
+                    }
+                }
+            }
+        }
+        let cov = SymMat3 {
+            a00: c00 * inv_w, a01: c01 * inv_w, a02: c02 * inv_w,
+            a11: c11 * inv_w, a12: c12 * inv_w, a22: c22 * inv_w,
+        }
+        let eig = jacobi_eigen_sym3(cov)
+        let s0 = std.f64.sqrt(eig.vals[0])
+        if s0 > 1.0e-12 {
+            let floor_s = s0 / o.kr.to_f64()
+            let s1 = std.f64.max(std.f64.sqrt(eig.vals[1]), floor_s)
+            let s2 = std.f64.max(std.f64.sqrt(eig.vals[2]), floor_s)
+            let geom = std.f64.pow(s0 * s1 * s2, 1.0 / 3.0)
+            let ks = o.ks.to_f64()
+            let ax: [f64; 3] = [
+                h * ks * (s0 / geom),
+                h * ks * (s1 / geom),
+                h * ks * (s2 / geom),
+            ]
+            let d: [f64; 3] = [1.0 / ax[0], 1.0 / ax[1], 1.0 / ax[2]]
+            let g00: f64 = 0.0
+            let g01: f64 = 0.0
+            let g02: f64 = 0.0
+            let g11: f64 = 0.0
+            let g12: f64 = 0.0
+            let g22: f64 = 0.0
+            let ex2: f64 = 0.0
+            let ey2: f64 = 0.0
+            let ez2: f64 = 0.0
+            for k in 0..3 {
+                let vx = eig.vecs[k * 3]
+                let vy = eig.vecs[k * 3 + 1]
+                let vz = eig.vecs[k * 3 + 2]
+                let dk = d[k]
+                let ak2 = ax[k] * ax[k]
+                g00 += dk * vx * vx
+                g01 += dk * vx * vy
+                g02 += dk * vx * vz
+                g11 += dk * vy * vy
+                g12 += dk * vy * vz
+                g22 += dk * vz * vz
+                ex2 += ak2 * vx * vx
+                ey2 += ak2 * vy * vy
+                ez2 += ak2 * vz * vz
+            }
+            let weight = (vol_norm / (ks * ks * ks)).to_f32()
+            let extent = v3(
+                std.f64.sqrt(ex2).to_f32(),
+                std.f64.sqrt(ey2).to_f32(),
+                std.f64.sqrt(ez2).to_f32(),
+            )
+            let kernel = AnisoKernel {
+                center, extent,
+                g00: g00.to_f32(), g01: g01.to_f32(), g02: g02.to_f32(),
+                g11: g11.to_f32(), g12: g12.to_f32(), g22: g22.to_f32(),
+                weight, radius: radii[idx],
+            }
+            return (kernel, ax[0].to_f32())
+        }
+    }
+
+    // Isotropic k_n fallback for sparse clusters or degenerate zero-spread sets.
+    let kn = o.kn.to_f64()
+    let r_iso = h * kn
+    let inv_r = (1.0 / r_iso).to_f32()
+    let rf = r_iso.to_f32()
+    let weight = (vol_norm / (kn * kn * kn)).to_f32()
+    let kernel = AnisoKernel {
+        center, extent: v3(rf, rf, rf),
+        g00: inv_r, g01: 0.0, g02: 0.0,
+        g11: inv_r, g12: 0.0, g22: inv_r,
+        weight, radius: radii[idx],
+    }
+    (kernel, rf)
+}

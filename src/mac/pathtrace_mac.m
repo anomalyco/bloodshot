@@ -344,7 +344,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             p[BS_CAM_AIR_VARIATION] > 1 || p[BS_CAM_AIR_FREQUENCY] <= 0 ||
         p[BS_CAM_HDRI_STRENGTH] < 0 || p[BS_CAM_HDRI_PROB] <= 0 || p[BS_CAM_HDRI_PROB] >= 1 ||
         p[BS_CAM_DI_CANDIDATES] < 0 || p[BS_CAM_DI_CANDIDATES] > 64 || p[BS_CAM_DI_NEIGHBOURS] < 0 || p[BS_CAM_DI_NEIGHBOURS] > 8 ||
-        p[BS_CAM_PHOTONS] < 0 || p[BS_CAM_PHOTONS] > (1<<23) || p[BS_CAM_CLOSE_TAN_HALF_FOV] < 0 ||
+        p[BS_CAM_PHOTONS] < 0 || p[BS_CAM_PHOTONS] > (1<<25) || p[BS_CAM_CLOSE_TAN_HALF_FOV] < 0 ||
             p[BS_CAM_CLOSE_FOCUS] <= 0 || p[BS_CAM_CLOSE_LENS_RADIUS] < 0 ||
         (p[BS_CAM_CLOSE_TAN_HALF_FOV] > 0 && p[BS_CAM_CLOSE_EYE_X] == p[BS_CAM_CLOSE_TARGET_X] &&
             p[BS_CAM_CLOSE_EYE_Y] == p[BS_CAM_CLOSE_TARGET_Y] && p[BS_CAM_CLOSE_EYE_Z] == p[BS_CAM_CLOSE_TARGET_Z]) ||
@@ -564,6 +564,13 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     const BsMeshMeta *metas = meshMeta.bytes;
     const NSUInteger metaCount = meshMeta.length / sizeof(BsMeshMeta);
     frame->hasTies = bs_trace_has_ties(metas, metaCount, objects, count);
+    if (p[BS_CAM_PHOTONS] > 0) {
+        bs_photon_bounds(metas, metaCount, objects, count, moving,
+                         &frame->causticCaster, &frame->sceneMin, &frame->sceneMax);
+    } else {
+        frame->causticCaster = (simd_float4){0};
+        frame->sceneMin = frame->sceneMax = (simd_float3){0};
+    }
     // Conservative check for the glass mirror-NEE analytic panel pre-test:
     // every visible non-star emitter must be one of <= 8 static unit-square
     // XY panels, with no screen cards or unregistered emissive meshes.
