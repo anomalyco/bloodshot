@@ -6,9 +6,74 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <webgpu/webgpu.h>
+
+// Per-axis and per-buffer ceilings for the wgpu shutter backends (Linux and
+// Windows). Each RGBA32Float shutter storage buffer holds 16 bytes/pixel and
+// must fit in WebGPU's default 128 MiB maxStorageBufferBindingSize (neither
+// pkg/ui/linux nor src/win/gpu.h requests a higher storage-buffer limit).
+enum {
+  BS_CANVAS_WGPU_MAX_DIM = 4096u,
+  BS_CANVAS_SHUTTER_BPP = 16u,
+};
+#define BS_CANVAS_SHUTTER_MAX_BYTES (128ull << 20)
+#define BS_CANVAS_SHUTTER_MAX_PIXELS \
+  (BS_CANVAS_SHUTTER_MAX_BYTES / BS_CANVAS_SHUTTER_BPP)
+
+static inline bool bs_canvas_validate_size(const char *backend,
+                                           const char *buffers, uint32_t w,
+                                           uint32_t h, char *err,
+                                           size_t err_cap) {
+  if (!w || !h) {
+    snprintf(err, err_cap,
+             "%s shutter canvas size %ux%u is invalid (expected 1..%u per axis)",
+             backend, (unsigned)w, (unsigned)h,
+             (unsigned)BS_CANVAS_WGPU_MAX_DIM);
+    return false;
+  }
+  const uint64_t pixels = (uint64_t)w * (uint64_t)h;
+  const bool over_dim =
+      w > BS_CANVAS_WGPU_MAX_DIM || h > BS_CANVAS_WGPU_MAX_DIM;
+  const bool over_bytes = pixels > BS_CANVAS_SHUTTER_MAX_PIXELS;
+  if (!over_dim && !over_bytes)
+    return true;
+  const unsigned long long max_bytes =
+      (unsigned long long)BS_CANVAS_SHUTTER_MAX_BYTES;
+  const unsigned long long max_mib = max_bytes >> 20;
+  const unsigned long long max_px =
+      (unsigned long long)BS_CANVAS_SHUTTER_MAX_PIXELS;
+  const double need_mib =
+      ((double)pixels * (double)BS_CANVAS_SHUTTER_BPP) / (1024.0 * 1024.0);
+  if (pixels > UINT64_MAX / BS_CANVAS_SHUTTER_BPP) {
+    snprintf(err, err_cap,
+             "%s shutter canvas %ux%u (%llu px) exceeds storage and dimension "
+             "limits: each RGBA32Float shutter buffer (%s, %u B/px) overflows "
+             "64-bit byte size (%.1f MiB); max is %llu bytes (%llu MiB, "
+             "%llu px, %u px per axis; e.g. 3840x2160) from WebGPU's default "
+             "maxStorageBufferBindingSize",
+             backend, (unsigned)w, (unsigned)h, (unsigned long long)pixels,
+             buffers, (unsigned)BS_CANVAS_SHUTTER_BPP, need_mib, max_bytes,
+             max_mib, max_px, (unsigned)BS_CANVAS_WGPU_MAX_DIM);
+    return false;
+  }
+  const unsigned long long need_bytes =
+      (unsigned long long)(pixels * BS_CANVAS_SHUTTER_BPP);
+  const char *which = over_bytes && over_dim ? "storage and dimension limits"
+                      : over_bytes           ? "storage limit"
+                                             : "per-axis dimension limit";
+  snprintf(err, err_cap,
+           "%s shutter canvas %ux%u (%llu px) exceeds %s: each RGBA32Float "
+           "shutter buffer (%s, %u B/px) needs %llu bytes (%.1f MiB); max is "
+           "%llu bytes (%llu MiB, %llu px, %u px per axis; e.g. 3840x2160) "
+           "from WebGPU's default maxStorageBufferBindingSize",
+           backend, (unsigned)w, (unsigned)h, (unsigned long long)pixels, which,
+           buffers, (unsigned)BS_CANVAS_SHUTTER_BPP, need_bytes, need_mib,
+           max_bytes, max_mib, max_px, (unsigned)BS_CANVAS_WGPU_MAX_DIM);
+  return false;
+}
 
 // Shutter/canvas pass flags packed into Params.flags (matches shutter.wgsl.inc
 // and src/host/capture_post.blood).
