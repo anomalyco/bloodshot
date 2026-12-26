@@ -89,7 +89,8 @@ priv fn proj_rf_chroma(project: PJson, media: [ProjMediaMetadata]) -> str fails 
         let w = rc[2]
         let h = rc[3]
         let odd = ((x | y | w | h) & 1) != 0
-        let aspect = item.width * h != item.height * w
+        let (aw, ah) = media_display_aspect(item)
+        let aspect = aw * h != ah * w
         let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
         if odd || aspect || aligned is .Some(_) { return "444" }
     }
@@ -225,10 +226,47 @@ priv fn proj_rf_quantized_ffv1(item: ProjMediaMetadata, rate: Rational) -> bool
     true
 }
 
+/// Half-tick bias for Matroska/WebM streams whose coarse timebase (typically 1/1000 s)
+/// rounds frame timestamps past exact frame boundaries, causing `fps=...:round=up` to
+/// drop every third picture at 24, 30, or 60 fps.
+priv fn quantized_timebase_bias(item: ProjMediaMetadata, rate: Rational) -> Rational {
+    let lower = proj_ascii_lower(item.path)
+    let is_mkv = item.format_name == "matroska,webm"
+        || (item.format_name.len() == 0 && (lower.ends_with(".mkv") || lower.ends_with(".webm")))
+    if !is_mkv { return rat_zero() }
+    let tb_s = if item.video_time_base.len() > 0 { item.video_time_base.clone() } else { "1/1000" }
+    let .Some(tb) = proj_rf_rat_parse(tb_s) else { return rat_zero() }
+    if rat_le(tb, rat_zero()) { return rat_zero() }
+    let .Some(max_tb) = proj_rf_rat_new_o(1, 1000) else { return rat_zero() }
+    if rat_gt(tb, max_tb) { return rat_zero() }
+    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return rat_zero() }
+    let .Some(frame_frac) = proj_rf_rat_mul_o(tb, rate) else { return rat_zero() }
+    if !rat_lt(frame_frac, half) { return rat_zero() }
+    let out_inexact = match proj_rf_rat_div_o(rat_one(), frame_frac) {
+        .Some(step) => step.den != 1,
+        .None => false,
+    }
+    let src_inexact = false
+    let src_rate: Option<Rational> = match proj_rf_rat_parse(item.rate) {
+        .Some(r) if rat_gt(r, rat_zero()) => .Some(r),
+        _ => proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? ""),
+    }
+    if src_rate is .Some(sr) && rat_gt(sr, rat_zero()) {
+        if proj_rf_rat_mul_o(tb, sr) is .Some(sf) {
+            if proj_rf_rat_div_o(rat_one(), sf) is .Some(step) {
+                src_inexact = step.den != 1
+            }
+        }
+    }
+    if !out_inexact && !src_inexact { return rat_zero() }
+    proj_rf_rat_mul_o(tb, half) ?? rat_zero()
+}
+
 priv struct ProjRfVideoSpec {
     rate: Rational
     speed: Rational
     source: Rational
+    bias: Rational
     offset: i64
     length: i64
     size_w: i64
@@ -250,7 +288,13 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
     let .Some(source_ticks) = proj_rf_rat_mul_o(spec.source, rat_from_i64(ticks)) else {
         fail proj_failed("rational overflow")
     }
-    let rounded = rat_round(source_ticks)
+    let bias_i: i64 = if rat_gt(spec.bias, rat_zero()) {
+        let .Some(bias_ticks) = proj_rf_rat_mul_o(spec.bias, rat_from_i64(ticks)) else {
+            fail proj_failed("rational overflow")
+        }
+        rat_ceil(bias_ticks) + 1
+    } else { 0 }
+    let rounded = rat_round(source_ticks) + bias_i
     let filters: Vec<str> = []
     filters.push("settb=1/${ticks}")
     filters.push("setpts=round((PTS-${rounded})*${spec.speed.den}/${spec.speed.num})")
@@ -350,12 +394,24 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
         } catch {
             RationalError { .. } => fail proj_failed("rational overflow")
         }
-        let seek = proj_rf_seek(source)?
+        let video_start = if picture {
+            match proj_rf_rat_parse(item.video_start) {
+                .Some(vs) if rat_gt(vs, rat_zero()) => vs,
+                _ => rat_zero(),
+            }
+        } else { rat_zero() }
+        let has_video_start = rat_gt(video_start, rat_zero())
+        let pic_source = if has_video_start {
+            try { rat_add(source, video_start)? } catch {
+                RationalError { .. } => fail proj_failed("rational overflow")
+            }
+        } else { source }
+        let seek = proj_rf_seek(pic_source)?
         let audio_seek = if sound {
             proj_rf_audio_seek(clip, item, rate, speed, begin, fade_mix)?
         } else { seek }
         let args = proj_rf_input(item, if picture { seek } else { audio_seek })
-        let sync_picture = picture && !proj_slice_has(args.view_of(), "-nofind_stream_info")
+        let sync_picture = picture && (!proj_slice_has(args.view_of(), "-nofind_stream_info") || has_video_start)
         if sync_picture {
             if zero is .None {
                 zero = .Some("${index}")
@@ -383,8 +439,9 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
                 && pjson_eq_py(pjson_get(clip, "opacity") ?? PJson.Int(1), PJson.Int(1))
                 && proj_rf_rect_is_full(clip, width, height)
             let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
+            let bias = if rounding == "near" { rat_zero() } else { quantized_timebase_bias(item, rate) }
             let vspec = ProjRfVideoSpec {
-                rate: rate, speed: speed, source: source, offset: begin - start,
+                rate: rate, speed: speed, source: pic_source, bias: bias, offset: begin - start,
                 length: finish - begin, size_w: width, size_h: height, direct: direct,
             }
             let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, aligned, rounding)?

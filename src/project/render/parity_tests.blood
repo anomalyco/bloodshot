@@ -1,0 +1,349 @@
+/// Hermetic regression tests for project engine parity, nested pins, SAR, and preview probe caching.
+namespace bloodshot
+
+priv fn parity_dummy_video(path: str, w: i64, h: i64, rate: str, fmt: str, tb: str) -> ProjMediaMetadata {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "path", PJson.Str(path.clone()))
+    pjson_obj_push(mut e, "video", PJson.Bool(true))
+    pjson_obj_push(mut e, "audio", PJson.Bool(false))
+    pjson_obj_push(mut e, "width", PJson.Int(w))
+    pjson_obj_push(mut e, "height", PJson.Int(h))
+    pjson_obj_push(mut e, "rate", PJson.Str(rate.clone()))
+    pjson_obj_push(mut e, "nominal_rate", PJson.Str(rate.clone()))
+    pjson_obj_push(mut e, "video_codec", PJson.Str("h264"))
+    pjson_obj_push(mut e, "audio_codec", PJson.Null)
+    pjson_obj_push(mut e, "rotation", PJson.Int(0))
+    ProjMediaMetadata {
+        id: "v", video: true, audio: false, still: false,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: w, height: h, rotation: 0, frames: .Some(6),
+        rate: rate.clone(), seconds: "1", path: path.clone(),
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj(move e),
+        video_time_base: tb.clone(), format_name: fmt.clone(),
+    }
+}
+
+priv fn parity_has_arg(args: [str], want: str) -> bool {
+    for a in args {
+        if a == want { return true }
+    }
+    false
+}
+
+priv fn parity_filter_complex(args: [str]) -> str {
+    for i in 0..args.len() {
+        if args[i] == "-filter_complex" && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    ""
+}
+
+priv fn parity_run_ffmpeg(args: Vec<str>) -> str needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("failed to run ffmpeg")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail proj_failed("ffmpeg failed: ${ran.stderr.trim()}")
+    }
+    ran.stdout
+}
+
+priv fn parity_frame_lumas(path: str) -> Vec<i64> needs { std.sys.Process } fails { ProjError } {
+    let out = parity_run_ffmpeg([
+        "-hide_banner", "-loglevel", "error", "-i", path.clone(),
+        "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+        "-f", "null", "-",
+    ])?
+    let vals: Vec<i64> = []
+    let prefix = "lavfi.signalstats.YAVG="
+    for line in out.lines() {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let num_s = t[prefix.len()..t.len()]
+            let f = std.num.parse_f64(num_s) ?? -1.0
+            vals.push((f + 0.5).to_i64())
+        }
+    }
+    vals
+}
+
+test "project.parity: Matroska and WebM 1ms timebase adds half-tick bias only for inexact rates" {
+    let half_ms = rat_new(1, 2000)?
+    let mkv24 = parity_dummy_video("a.mkv", 16, 16, "24/1", "matroska,webm", "1/1000")
+    let mkv30 = parity_dummy_video("a.mkv", 16, 16, "30/1", "matroska,webm", "1/1000")
+    let mkv60 = parity_dummy_video("a.mkv", 16, 16, "60/1", "matroska,webm", "1/1000")
+    let webm30 = parity_dummy_video("a.webm", 16, 16, "30/1", "matroska,webm", "1/1000")
+    let mkv25 = parity_dummy_video("a.mkv", 16, 16, "25/1", "matroska,webm", "1/1000")
+    let mkv50 = parity_dummy_video("a.mkv", 16, 16, "50/1", "matroska,webm", "1/1000")
+    let mp4_30 = parity_dummy_video("a.mp4", 16, 16, "30/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/15360")
+    assert rat_eq(quantized_timebase_bias(mkv24, rat_from_i64(24)), half_ms)
+    assert rat_eq(quantized_timebase_bias(mkv30, rat_from_i64(30)), half_ms)
+    assert rat_eq(quantized_timebase_bias(mkv60, rat_from_i64(60)), half_ms)
+    assert rat_eq(quantized_timebase_bias(webm30, rat_from_i64(30)), half_ms)
+    assert rat_eq(quantized_timebase_bias(mkv30, rat_new(30000, 1001)?), half_ms)
+    assert rat_eq(quantized_timebase_bias(mkv25, rat_from_i64(25)), rat_zero())
+    assert rat_eq(quantized_timebase_bias(mkv50, rat_from_i64(50)), rat_zero())
+    assert rat_eq(quantized_timebase_bias(mp4_30, rat_from_i64(30)), rat_zero())
+}
+
+test "project.parity: FFmpeg engine keeps all 6 pictures of 24, 30, and 60 fps MKV clips" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_parity_mkv"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let rates: [i64; 3] = [24, 30, 60]
+        for r in rates {
+            let src = "$dir/in_${r}.mkv"
+            let dst = "$dir/out_${r}.mp4"
+            let _ = parity_run_ffmpeg([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                "-i", "color=c=black:s=16x16:r=${r}:d=1,geq=lum='(N+1)*30':cb=128:cr=128",
+                "-frames:v", "6", "-c:v", "libx264", "-preset", "ultrafast",
+                "-qp", "0", "-pix_fmt", "yuv420p", src.clone(),
+            ])?
+            let meta = proj_probe_file_media("v", src)?
+            let doc = proj_parse_json(
+                "{\"version\":1,\"rate\":\"${r}\",\"size\":[16,16],\"media\":{\"v\":\"in_${r}.mkv\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":6,\"track\":0}]}"
+            )?
+            let media: Vec<ProjMediaMetadata> = [meta]
+            proj_rf_render(doc, media.view_of(), dst, 0, 6, "h264", false, 0, false, 0)?
+            let lumas = parity_frame_lumas(dst)?
+            assert lumas.len() == 6
+            for i in 0..6u64 {
+                let want = (i.to_i64() + 1) * 30
+                let diff = (lumas[i] - want).abs()
+                assert diff <= 2
+            }
+        }
+    }
+}
+
+test "project.parity: nested scene preserves clip pins in child manifest, clone, and dependencies" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let dir = "target/bloodshot_parity_nested_pin"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let track_path = "$dir/track.json"
+        let child_path = "$dir/child.json"
+        let track_json =
+            "{\"version\":1,\"from\":0,\"to\":2,\"width\":64,\"height\":64,\"model\":\"translation\",\"roi\":{\"x\":16,\"y\":16,\"w\":16,\"h\":16},\"reference\":0,\"frames\":[{\"frame\":0,\"matches\":20,\"inliers\":20,\"confidence\":1.0,\"motion\":[[1,0,0],[0,1,0],[0,0,1]],\"center\":{\"x\":24,\"y\":24},\"rms_px\":0.0,\"status\":\"tracked\"},{\"frame\":1,\"matches\":20,\"inliers\":20,\"confidence\":1.0,\"motion\":[[1,0,16],[0,1,0],[0,0,1]],\"center\":{\"x\":40,\"y\":24},\"rms_px\":0.0,\"status\":\"tracked\"}]}"
+        let child_json =
+            "{\"version\":1,\"rate\":\"10\",\"size\":[64,64],\"media\":{\"s\":{\"type\":\"solid\",\"color\":\"#ff0000\"}},\"clips\":[{\"id\":\"box\",\"src\":\"s\",\"at\":0,\"in\":0,\"duration\":2,\"track\":0,\"rect\":[8,8,16,16],\"pin\":{\"path\":\"track.json\",\"rate\":\"10\"}}]}"
+        std.sys.Fs.write_atomic(track_path, track_json)?
+        std.sys.Fs.write_atomic(child_path, child_json)?
+
+        let parent_doc = proj_parse_json(
+            "{\"version\":1,\"rate\":\"10\",\"size\":[64,64],\"media\":{\"c\":{\"type\":\"comp\",\"path\":\"child.json\"}},\"clips\":[{\"id\":\"p0\",\"src\":\"c\",\"at\":0,\"in\":0,\"duration\":2,\"track\":0}]}"
+        )?
+        let val = proj_validate_doc(pjson_clone(parent_doc), dir, false)?
+        assert val.children.len() == 1
+        assert val.children[0].pins.contains("box")
+
+        let cloned = proj_pv_cli_children_clone(val.children.view_of())
+        assert cloned.len() == 1 && cloned[0].pins.contains("box")
+
+        let resolved_track = std.sys.Fs.resolve(track_path) ?? track_path.clone()
+        let deps = proj_dependencies(val.media.view_of(), val.children.view_of())
+        assert parity_has_arg(deps.view_of(), resolved_track)
+
+        let font_slots = Map.new<str, i64>()
+        let scene = proj_metal_scene_pins(
+            parent_doc, val.media.view_of(), val.children.view_of(), val.pins,
+            0, 2, "png", 17, false, mut font_slots
+        )?
+        let comps = pjson_arr_items(pjson_get(scene, "comps") ?? PJson.Null)
+        assert comps.len() == 1
+        let child_text = pjson_as_str(comps[0]) ?? ""
+        let child_scene = proj_parse_json(child_text)?
+        let child_clips = pjson_arr_items(pjson_get(child_scene, "clips") ?? PJson.Null)
+        assert child_clips.len() == 1
+        let pin_v = pjson_get(child_clips[0], "pin") ?? PJson.Null
+        assert pjson_is_obj(pin_v)
+        assert (pjson_get_str(pin_v, "path") ?? "") == resolved_track
+    }
+}
+
+test "project.parity: clip_is_translucent flags only enabled video clips with partial opacity" {
+    let vid = parity_dummy_video("a.mp4", 32, 32, "10/1", "mov,mp4", "1/10240")
+    let aud = ProjMediaMetadata {
+        id: "a", video: false, audio: true, still: false,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: 0, height: 0, rotation: 0, frames: .None,
+        rate: "0/1", seconds: "1", path: "a.wav",
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj([]),
+    }
+    let media: Vec<ProjMediaMetadata> = [vid, aud]
+    let c_half = proj_parse_json("{\"src\":\"v\",\"opacity\":0.5}")?
+    let c_low = proj_parse_json("{\"src\":\"v\",\"opacity\":0.01}")?
+    let c_one = proj_parse_json("{\"src\":\"v\",\"opacity\":1}")?
+    let c_zero = proj_parse_json("{\"src\":\"v\",\"opacity\":0}")?
+    let c_def = proj_parse_json("{\"src\":\"v\"}")?
+    let c_off = proj_parse_json("{\"src\":\"v\",\"video\":false,\"opacity\":0.5}")?
+    let c_aud = proj_parse_json("{\"src\":\"a\",\"opacity\":0.5}")?
+    assert clip_is_translucent(c_half, media.view_of())
+    assert clip_is_translucent(c_low, media.view_of())
+    assert !clip_is_translucent(c_one, media.view_of())
+    assert !clip_is_translucent(c_zero, media.view_of())
+    assert !clip_is_translucent(c_def, media.view_of())
+    assert !clip_is_translucent(c_off, media.view_of())
+    assert !clip_is_translucent(c_aud, media.view_of())
+}
+
+test "project.parity: FFmpeg engine anchors clips with positive video start_pts at zero" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_parity_start"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let base = "$dir/base.mp4"
+        let off = "$dir/off.mp4"
+        let dst = "$dir/out.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=black:s=32x32:r=10:d=1,geq=lum='(N+1)*40':cb=128:cr=128",
+            "-frames:v", "4", "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", "10", "-pix_fmt", "yuv420p", base.clone(),
+        ])?
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-itsoffset", "0.2",
+            "-i", base, "-c", "copy", off.clone(),
+        ])?
+        let meta = proj_probe_file_media("v", off)?
+        assert meta.video_start == "1/5"
+
+        let doc = proj_parse_json(
+            "{\"version\":1,\"rate\":\"10\",\"size\":[32,32],\"media\":{\"v\":\"off.mp4\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":4,\"track\":0}]}"
+        )?
+        let media: Vec<ProjMediaMetadata> = [meta]
+        let graph_args = proj_rf_graph(pjson_clone(doc), media.view_of(), 0, 4, false, false)?
+        assert parity_has_arg(graph_args.view_of(), "-seek_timestamp")
+        assert parity_has_arg(graph_args.view_of(), "-isync")
+        assert parity_filter_complex(graph_args.view_of()).contains("PTS-200000000")
+
+        proj_rf_render(doc, media.view_of(), dst, 0, 4, "h264", false, 10, false, 0)?
+        let lumas = parity_frame_lumas(dst)?
+        assert lumas.len() == 4
+        for i in 0..4u64 {
+            let want = (i.to_i64() + 1) * 40
+            assert (lumas[i] - want).abs() <= 3
+        }
+    }
+}
+
+test "project.parity: SAR/PAR propagates into probe display_size, placement, visible_rect, and chroma" {
+    assert parse_aspect_ratio("2:1") == (2, 1)
+    assert parse_aspect_ratio("4:2") == (2, 1)
+    assert parse_aspect_ratio("32:27") == (32, 27)
+    assert parse_aspect_ratio("0:1") == (1, 1)
+    assert parse_aspect_ratio("N/A") == (1, 1)
+    assert parse_aspect_ratio("9999999:1") == (1, 1)
+
+    let wide = parity_dummy_video("w.mp4", 32, 32, "10/1", "mov,mp4", "1/10240")
+    wide.sar_num = 2
+    wide.sar_den = 1
+    assert media_display_aspect(wide) == (2, 1)
+    assert media_display_size(wide) == (64, 32)
+
+    let tall = parity_dummy_video("t.mp4", 32, 32, "10/1", "mov,mp4", "1/10240")
+    tall.sar_num = 1
+    tall.sar_den = 2
+    assert media_display_aspect(tall) == (1, 2)
+    assert media_display_size(tall) == (32, 64)
+
+    let rot = parity_dummy_video("r.mp4", 32, 32, "10/1", "mov,mp4", "1/10240")
+    rot.sar_num = 2
+    rot.sar_den = 1
+    rot.rotation = 90
+    assert media_display_aspect(rot) == (1, 2)
+    assert media_display_size(rot) == (32, 64)
+
+    let clip = proj_parse_json("{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":2,\"track\":0}")?
+    let (_, _, _, vf) = proj_placement(pjson_clone(clip), proj_media_clone(wide), 64, 64, .None)?
+    assert vf[0] == 0.0 && vf[1] == 16.0 && vf[2] == 64.0 && vf[3] == 32.0
+
+    let vspec = ProjVisibleRectSpec {
+        is_gen: false, src_w: 32, src_h: 32, src_rot: 0, size_w: 64, size_h: 64,
+        sar_num: 2, sar_den: 1,
+    }
+    let vr = proj_visible_rect(clip, vspec)
+    assert vr[0] == 0.0 && vr[1] == 16.0 && vr[2] == 64.0 && vr[3] == 32.0
+
+    let doc = proj_parse_json(
+        "{\"version\":1,\"rate\":\"10\",\"size\":[64,64],\"media\":{\"v\":\"w.mp4\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":2,\"track\":0}]}"
+    )?
+    let media: Vec<ProjMediaMetadata> = [wide]
+    assert proj_rf_chroma(doc, media.view_of())? == "444"
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let dir = "target/bloodshot_parity_sar"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let sar_mp4 = "$dir/sar2.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=white:s=32x32:r=10:d=0.2", "-vf", "setsar=2/1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", sar_mp4.clone(),
+        ])?
+        let probed = proj_cmd_probe([sar_mp4], false)?
+        let sources = pjson_arr_items(pjson_get(probed, "sources") ?? PJson.Null)
+        assert sources.len() == 1
+        assert (pjson_get_str(sources[0], "sample_aspect_ratio") ?? "") == "2:1"
+        let ds = pjson_arr_items(pjson_get(sources[0], "display_size") ?? PJson.Null)
+        assert ds.len() == 2 && pjson_as_i64(ds[0]) == .Some(64) && pjson_as_i64(ds[1]) == .Some(32)
+    }
+}
+
+test "project.parity: ProbeCache reuses unchanged media across edits and invalidates on replace" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let dir = "target/bloodshot_parity_cache"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let lut_path = "$dir/grade.cube"
+        let lut2 = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+        std.sys.Fs.write_atomic(lut_path, lut2)?
+
+        let doc1 = proj_parse_json(
+            "{\"version\":1,\"rate\":\"10\",\"size\":[32,32],\"media\":{\"s\":{\"type\":\"solid\",\"color\":\"#222222\"},\"l1\":\"grade.cube\",\"l2\":\"grade.cube\"},\"clips\":[{\"id\":\"c0\",\"src\":\"s\",\"at\":0,\"in\":0,\"duration\":2,\"track\":0}]}"
+        )?
+        let cache = probe_cache_new()
+        let v1 = validate_doc_cached(pjson_clone(doc1), dir, false, mut cache)?
+        assert cache.misses == 1 && cache.hits == 1
+        let i1 = proj_media_index(v1.media.view_of(), "l1") ?? 99
+        let i2 = proj_media_index(v1.media.view_of(), "l2") ?? 99
+        assert i1 < v1.media.len() && i2 < v1.media.len()
+        assert pjson_get_i64(v1.media[i1].json, "lut_edge") == .Some(2)
+        assert v1.media[i2].id == "l2"
+
+        // Re-validate after an edit that only adds a marker and changes opacity.
+        let doc2 = proj_parse_json(
+            "{\"version\":1,\"rate\":\"10\",\"size\":[32,32],\"markers\":{\"m\":1},\"media\":{\"s\":{\"type\":\"solid\",\"color\":\"#222222\"},\"l1\":\"grade.cube\",\"l2\":\"grade.cube\"},\"clips\":[{\"id\":\"c0\",\"src\":\"s\",\"at\":0,\"in\":0,\"duration\":2,\"track\":0,\"opacity\":0.5}]}"
+        )?
+        let _ = validate_doc_cached(pjson_clone(doc2), dir, false, mut cache)?
+        assert cache.misses == 1 && cache.hits == 3
+
+        // Replace the file with a 3x3x3 LUT (different size, inode, and mtime).
+        let lut3 = std.bytes.Bytes.new()
+        lut3.push_str("LUT_3D_SIZE 3\n")
+        for _ in 0..27 { lut3.push_str("0 0 0\n") }
+        let lut3_s = lut3.to_str()?
+        std.sys.Fs.write_atomic(lut_path, lut3_s)?
+
+        let v3 = validate_doc_cached(doc2, dir, false, mut cache)?
+        assert cache.misses == 2 && cache.hits == 4
+        let i3 = proj_media_index(v3.media.view_of(), "l1") ?? 99
+        assert pjson_get_i64(v3.media[i3].json, "lut_edge") == .Some(3)
+    }
+}
