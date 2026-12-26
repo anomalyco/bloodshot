@@ -49,8 +49,8 @@ V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
     if (z<=m->cone.y) return rgb(0);
     float beam=smooth(m->cone.y,m->cone.x,z);
     float x=dot(unit(m->x.xyz),outgoing)/z,y=dot(unit(m->y.xyz),outgoing)/z;
-    if (m->cone.z>0) beam*=1-smooth(m->cone.z-.012f,m->cone.z,fabsf(x));
-    if (m->cone.w>0) beam*=1-smooth(m->cone.w-.012f,m->cone.w,fabsf(y));
+    if (m->cone.z>0) { float e=lo(.012f,m->cone.z*.1f); beam*=1-smooth(m->cone.z-e,m->cone.z,fabsf(x)); }
+    if (m->cone.w>0) { float e=lo(.012f,m->cone.w*.1f); beam*=1-smooth(m->cone.w-e,m->cone.w,fabsf(y)); }
     if (m->lamp.y) {
       float radius=sqrtf(1-sq(m->cone.y))/m->cone.y;
       V2 uv=.5f+(V2){x,-y}*(.5f/radius),none={0};

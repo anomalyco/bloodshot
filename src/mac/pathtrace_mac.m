@@ -483,8 +483,17 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             simd_float3 target = simd_make_float3(p[BS_CAM_TARGET_X], p[BS_CAM_TARGET_Y], p[BS_CAM_TARGET_Z]);
             power /= fmaxf(sqrtf(area), simd_distance(o->origin.xyz, target));
         }
-        if (lamp && kind == BS_DRAW_SPOT)
-            power *= sqrtf(fmaxf(.0001f,2*(1-o->cone.y)));
+        if (lamp && kind == BS_DRAW_SPOT) {
+            float omega = 2.f * (1.f - o->cone.y); // cone solid angle / pi
+            if ((o->cone.z > 0.f || o->cone.w > 0.f) && o->cone.y > 0.f) {
+                float r = sqrtf(fmaxf(0.f, 1.f - o->cone.y * o->cone.y)) / o->cone.y;
+                float dx = o->cone.z > 0.f ? fminf(o->cone.z, r) : r;
+                float dy = o->cone.w > 0.f ? fminf(o->cone.w, r) : r;
+                float rect = (4.f / (float)M_PI) * atanf((dx * dy) / sqrtf(1.f + dx * dx + dy * dy));
+                omega = fminf(omega, rect);
+            }
+            power *= sqrtf(fmaxf(.0001f, omega));
+        }
         if (lamp && (kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK))
             power *= 0.5f; // mean of cos^2(pi*u)*cos^2(pi*v) over [-0.5,0.5]^2 is 1/4
         total += power;

@@ -348,9 +348,14 @@ float3 emitted(device const Object &lamp, float3 p, float3 outgoing, device cons
         float3 lx = normalize(lamp.x.xyz), ly = normalize(lamp.y.xyz);
         float invZ = 1.f/z;
         float2 uv = float2(dot(lx,outgoing),dot(ly,outgoing))*invZ;
-        float edge = .012f;
-        if (lamp.cone.z > 0) beam *= 1-smoothstep(lamp.cone.z-edge,lamp.cone.z,abs(uv.x));
-        if (lamp.cone.w > 0) beam *= 1-smoothstep(lamp.cone.w-edge,lamp.cone.w,abs(uv.y));
+        if (lamp.cone.z > 0) {
+            float ex = min(.012f, lamp.cone.z*.1f);
+            beam *= 1-smoothstep(lamp.cone.z-ex,lamp.cone.z,abs(uv.x));
+        }
+        if (lamp.cone.w > 0) {
+            float ey = min(.012f, lamp.cone.w*.1f);
+            beam *= 1-smoothstep(lamp.cone.w-ey,lamp.cone.w,abs(uv.y));
+        }
         if (beam <= 0) return 0;
         if (lamp.lamp.y > 0) {
             float radius = sqrt(1-sq(lamp.cone.y))/lamp.cone.y;

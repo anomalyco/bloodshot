@@ -96,8 +96,9 @@ constant uint kWeatherAo          = 1u << 0;
 constant uint kWeatherMottle      = 1u << 1;
 constant uint kWeatherTop         = 1u << 2;
 constant uint kWeatherGrime       = 1u << 3;
-constant uint kWeatherTriplanar   = 1u << 4;
-constant uint kWeatherLayerMask   = kWeatherMottle | kWeatherTop | kWeatherGrime;
+constant uint kWeatherTriplanar     = 1u << 4;
+constant uint kWeatherWetnessMeshUv = 1u << 5;
+constant uint kWeatherLayerMask     = kWeatherMottle | kWeatherTop | kWeatherGrime;
 
 // Heterogeneous 3D solid medium record (mirrors BsMedium3D in src/gpu/pathtrace_mat_ext_abi.h).
 struct HeteroMedium {
@@ -181,7 +182,15 @@ inline float4 mask_sample4(device const MapBank &bank, uint ref, MaskCoord mc) {
         if (w.z > 1e-4f) acc += w.z * img.sample(smp, image_uv(mc.p.xy, mc.scale), level(lod));
         return acc;
     }
-    return img.sample(smp, mc.tex.uv, gradient2d(mc.tex.dx, mc.tex.dy));
+    MapUV q = mc.tex;
+    if ((ref & (1u << 22u)) && mc.scale != 1.f && abs(mc.scale) > 1e-12f) {
+        // Undo image_uv's uv_scale around (0, 1) to sample raw 1.0 mesh UVs.
+        float inv = 1.f / mc.scale;
+        q.uv = (q.uv - float2(0.f, 1.f)) * inv + float2(0.f, 1.f);
+        q.dx *= inv;
+        q.dy *= inv;
+    }
+    return img.sample(smp, q.uv, gradient2d(q.dx, q.dy));
 }
 
 inline float mask_sample1(device const MapBank &bank, uint ref, MaskCoord mc) {

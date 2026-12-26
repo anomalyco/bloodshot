@@ -383,7 +383,8 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             ((e->mottle[0] > 0.f || e->mottle[1] > 0.f || e->mottle[2] > 0.f) ? BS_WEATHER_MOTTLE : 0u) |
             ((e->top[3] > 0.f) ? BS_WEATHER_TOP : 0u) |
             (((e->grime[3] > 0.f && e->weather_params[2] > 0.f) || e->weather_params[3] > 0.f) ? BS_WEATHER_GRIME : 0u) |
-            ((e->triplanar_scale > 0.f) ? BS_WEATHER_TRIPLANAR : 0u);
+            ((e->triplanar_scale > 0.f) ? BS_WEATHER_TRIPLANAR : 0u) |
+            (e->weather_flags & BS_WEATHER_WETNESS_MESH_UV);
         if (e->weather_flags != wantWeather)
             return bs_trace_err(err, cap, "Scene3D MatExt weather_flags mismatch");
         if ((wantWeather & (BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME)) && !(e->mottle[3] > 0.f))
