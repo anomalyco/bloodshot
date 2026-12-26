@@ -77,6 +77,8 @@ typedef struct {
   uint32_t mesh,mask;
   bool moves;
   float area,pmf,cdf;
+  float *tri_cdf;
+  uint32_t tri_count;
 } Object;
 typedef struct {
   float t,u,v;

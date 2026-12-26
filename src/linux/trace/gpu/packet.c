@@ -88,6 +88,10 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   p->nodes+=w->tree.used;
   p->words=aligned(p->words+w->count+(w->tree.used+1ull)/2);
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    if (!o->m.finish.w && o->pmf>0 && o->tri_cdf) p->words+=4ull*o->tri_count;
+  }
   const Maps *m=w->maps;
   p->sky=2*m->used;
   for (unsigned j=0;j<2*m->used;j++) {
@@ -199,6 +203,19 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   }
   batch->top=s.base+s.nn;
   append(&s,&w->tree,bank,NULL);
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    draws[j].tri_info[0]=0;
+    if (o->m.finish.w || o->pmf<=0 || !o->tri_cdf) continue;
+    draws[j].tri_info[0]=(uint32_t)(s.offset+s.nw);
+    Span span=bank->meshes[o->mesh].span;
+    for (uint32_t tri=0;tri<o->tri_count;tri++) {
+      const uint32_t *ix=bank->indices+span.index+3*tri;
+      for (unsigned k=0;k<3;k++) s.words[s.nw++]=span.start+ix[k];
+      memcpy(s.words+s.nw,o->tri_cdf+tri,4);
+      s.nw++;
+    }
+  }
   pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
   pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
@@ -298,6 +315,9 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
     uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
     p->span=count;
     p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;
+    p->tri_info[1]=o->tri_count;
+    memcpy(p->tri_info+2,&o->area,4);
+    p->tri_info[3]=0;
   }
   bool ok=bs_upload(gpu,&b->objects,packet,bytes);
   free(packet);

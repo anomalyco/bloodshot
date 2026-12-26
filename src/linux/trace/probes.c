@@ -69,7 +69,7 @@ static V received(const Lattice *lattice,Ray r,Hit hit,float time,unsigned seed)
     l.pc=0;
     l.coat=0;
     V u=v3(uniform(seed+1),uniform(seed+2),w->env_p+(1-w->env_p)*uniform(seed+3));
-    value+=pt_connect(w,pt_proposal(w,&s,&l,u,true),1-w->env_p,time,seed+331,&s,&l);
+    value+=pt_connect(w,pt_proposal(w,&s,&l,u,true,time),1-w->env_p,time,seed+331,&s,&l);
   }
   if (lattice->prev) value+=kd*pt_indirect(lattice->prev,w->c,s.p,s.frame.z,l.through);
   return value;

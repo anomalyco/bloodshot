@@ -23,6 +23,7 @@ struct Object {
     fuzz:vec4f, surface:vec4f, aux_maps:vec4f, spec_tint:vec4f,
     nx:vec4f, ny:vec4f, nz:vec4f,
     mesh:u32, mask:u32, span:u32, light:u32,
+    triInfo:vec4u,
 }
 struct Node { low:vec3f, list:u32, high:vec3f, escape:u32, }
 struct Vertex { a:vec4f, b:vec4f, }

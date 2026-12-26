@@ -79,6 +79,7 @@ typedef struct {
   struct Reservoir *di;
   unsigned fields;
   struct Probe *grid;
+  bool oidn_guide;
 } Exposure;
 static inline float mis(float a,float b) { return 1/(1+sq(b/hi(1.e-30f,a))); }
 static inline float fresnel(float ci,float eta,float *ct) {
@@ -107,7 +108,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
 V pt_scatter(const Lobes *l,float a,float b,float z);
 float pt_clean(const World *w,const Object *o,V p,float ci,float width);
-float pt_light_pdf(const World *w,const Object *o,Ray r,float dist);
+float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,uint32_t tri,float time);
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
               float width,float pitch,V *value);
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
@@ -115,7 +116,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
 V pt_escaped_direct(const World *w,V d,float pdf);
 V pt_escaped(const World *w,V d,float pdf,const float *bg);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);
-Source pt_propose(const World *w,V p,float a,float b,float select,bool last);
+Source pt_propose(const World *w,V p,float a,float b,float select,bool last,float time);
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore);
 V pt_visibility(const World *w,V p,V d,float length,float time);
 V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last);

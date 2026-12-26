@@ -22,7 +22,7 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
   for (unsigned j=0;j<w->light_count;j++) {
     const Object *o=&w->objects[w->lights[j]];
     const Material *m=&o->m;
-    if (!m->lamp.x || m->finish.w==4) continue;
+    if (!m->finish.w || !m->lamp.x || m->finish.w==4) continue;
     bool sun=m->finish.w==6,point=m->finish.w==8;
     V to=m->origin.xyz-ray.o;
     float mid=dot(ray.d,to);
@@ -123,8 +123,10 @@ const char *pt_shafts(Exposure *e) {
   const World *w=e->world;
   if (!w->c[BS_CAM_AIR_SIGMA_S]) return NULL;
   bool active=false;
-  for (unsigned j=0;j<w->light_count;j++)
-    active|=w->objects[w->lights[j]].m.lamp.x>0;
+  for (unsigned j=0;j<w->light_count;j++) {
+    const Material *m=&w->objects[w->lights[j]].m;
+    active|=m->finish.w!=0 && m->lamp.x>0;
+  }
   if (!active) return NULL;
   Fog fog={.e=e,.lens=pt_lens(w->c,.5f),.w=(e->width+1)/2,.h=(e->height+1)/2};
   fog.fog=malloc(sizeof(V4)*fog.w*fog.h);

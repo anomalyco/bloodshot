@@ -145,7 +145,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             sample.light+=weight*backing;
             break;
         }
-        if(m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
+        if(m.finish.w>0. || ((!terminal || m.ny.w>0.) && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
             // The forward pass owns E→opaque→glass→tagged spot.
             if(receiver && caustic && inside==none &&
                ((m.finish.w==5. && m.lamp.z>0. && cam.reuse.z>0.) ||
@@ -154,6 +154,8 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             var k=1.;
             if(pdf>0. && m.finish.w>0. && m.finish.w!=4.) {
                 k=balance(pdf,panelPdf(hit.id,r.d,hit.t)*portalDensity(m,r,hit.t));
+            } else if(pdf>0. && m.finish.w==0. && m.ny.w>0.) {
+                k=balance(pdf,meshPdf(hit.id,indexAt(hit.index+3u),r.d,hit.t,time));
             }
             if(hasStar && m.finish.w==4.) {
                 let omega=tau*cap(m,m.offset.xyz-r.o);

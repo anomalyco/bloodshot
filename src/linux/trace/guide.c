@@ -45,7 +45,7 @@ static void lighting(const World *w,const Surface *s,const Material *m,V view,Ec
   Lobes l=pt_finish(m,s,view);
   V p=offset(s->p,s->geometric);
   float choose=(1+w->env_p)*.5f;
-  Source center=pt_propose(w,p,.5f,.5f,choose,false);
+  Source center=pt_propose(w,p,.5f,.5f,choose,false,.5f);
   if (center.pdf>0 && dot(s->frame.z,center.direction)>0)
     b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
   if (center.delta && w->light_count==1) return;
@@ -57,7 +57,7 @@ static void lighting(const World *w,const Surface *s,const Material *m,V view,Ec
   for (int j=0;j<4;j++)
     for (int i=0;i<4;i++) {
     float selector=w->env_p+(1-w->env_p)*((((4*j+i)*7)%16+.5f)/16);
-    Source t=pt_propose(w,p,x[i],x[j],selector,false);
+    Source t=pt_propose(w,p,x[i],x[j],selector,false,.5f);
     if (t.pdf<=0) continue;
     Response f=pt_eval(&l,t.direction);
     float v=lum((f.diffuse+f.spec*t.specular_scale)*t.radiance)/t.pdf;

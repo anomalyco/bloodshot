@@ -179,7 +179,7 @@ const char *fire_lights(Fire *f,Instant at,const World *w) {
   float ranked[8]={0};
   for (unsigned i=0;i<w->light_count;i++) {
     const Object *o=w->objects+w->lights[i];
-    if (o->m.finish.w==6 || o->m.lamp.x<=0) continue;
+    if (!o->m.finish.w || o->m.finish.w==6 || o->m.lamp.x<=0) continue;
     float power=o->area*peak(o->m.emit.xyz)*o->m.lamp.x;
     for (int j=0;j<8 && power>0;j++) if (power>ranked[j]) {
       const Object *other=s.key[j];

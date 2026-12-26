@@ -67,7 +67,30 @@ V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
 static float uniform_pdf(const World *w,const Object *o,V d,float dist) {
   return (1-w->env_p)*o->pmf*sq(dist)/hi(1.e-15f,fabsf(dot(d,o->m.z.xyz))*o->area);
 }
-float pt_light_pdf(const World *w,const Object *o,Ray r,float dist) {
+static float mesh_face(const World *w,const Object *o,uint32_t tri,float time,V *a,V *b,V *c,V *n) {
+  const Mesh *ms=&w->bank->meshes[o->mesh];
+  Span span=ms->span;
+  const float *v=ms->posed ? ms->posed : w->bank->vertices+8*span.start;
+  const uint32_t *ix=w->bank->indices+span.index+3*tri;
+  Pose pose=at_time(o,time);
+  *a=point(pose,vertex(v+8*ix[0],span.count,time));
+  *b=point(pose,vertex(v+8*ix[1],span.count,time));
+  *c=point(pose,vertex(v+8*ix[2],span.count,time));
+  V cr=cross(*b-*a,*c-*a);
+  float area=.5f*norm(cr);
+  *n=area>1.e-20f ? cr/(2.f*area) : rgb(0);
+  return area;
+}
+float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,uint32_t tri,float time) {
+  if (o->m.finish.w==BS_DRAW_INSTANCE) {
+    if (o->pmf<=0 || !o->tri_cdf || tri>=o->tri_count) return 0;
+    float weight=o->tri_cdf[tri]-(tri ? o->tri_cdf[tri-1] : 0.f);
+    V a,b,c,n;
+    float area=mesh_face(w,o,tri,time,&a,&b,&c,&n);
+    float cosine=fabsf(dot(r.d,n));
+    if (weight<=0 || area<=1.e-20f || cosine<=1.e-6f) return 0;
+    return (1-w->env_p)*o->pmf*(weight/area)*sq(dist)/cosine;
+  }
   return uniform_pdf(w,o,r.d,dist)*portal_density(o,r.o,r.d*dist);
 }
 static const Object *emitter(const World *w,float select) {
@@ -90,7 +113,32 @@ static Source panel(const World *w,const Object *o,V p,float a,float b,V *at) {
   light.radiance=o->m.emit.xyz;
   return light;
 }
-static Source propose(const World *w,V p,float a,float b,float select,bool last,bool seed) {
+static Source mesh(const World *w,const Object *o,V p,float a,float b,float time) {
+  Source light={.length=FLT_MAX,.specular_scale=1};
+  uint32_t lo_tri=0,hi_tri=o->tri_count-1;
+  while (lo_tri<hi_tri) {
+    uint32_t mid=(lo_tri+hi_tri)>>1;
+    if (o->tri_cdf[mid]<=a) lo_tri=mid+1; else hi_tri=mid;
+  }
+  uint32_t tri=lo_tri;
+  float c0=tri ? o->tri_cdf[tri-1] : 0.f,c1=o->tri_cdf[tri],weight=c1-c0;
+  if (weight<=0) return light;
+  float r=bound((a-c0)/weight,0.f,0.99999994f),sr=sqrtf(r);
+  V wa,wb,wc,n;
+  float area=mesh_face(w,o,tri,time,&wa,&wb,&wc,&n);
+  if (area<=1.e-20f) return light;
+  V at=(1-sr)*wa+sr*(1-b)*wb+sr*b*wc;
+  V to=at-p;
+  light.length=norm(to);
+  if (light.length<1.e-7f) return light;
+  light.direction=to/light.length;
+  float cosine=fabsf(dot(n,light.direction));
+  if (cosine<=1.e-6f) return (Source){.length=FLT_MAX,.specular_scale=1};
+  light.radiance=pt_emitted(w,o,at,-light.direction);
+  light.pdf=(1-w->env_p)*o->pmf*(weight/area)*sq(light.length)/cosine;
+  return light;
+}
+static Source propose(const World *w,V p,float a,float b,float select,bool last,bool seed,float time) {
   Source light={.length=FLT_MAX,.specular_scale=1};
   if (select<w->env_p || w->env_p==1) {
     light.radiance=pt_env_sample(w,a,b,&light.direction,&light.pdf);
@@ -100,7 +148,9 @@ static Source propose(const World *w,V p,float a,float b,float select,bool last,
   const Object *o=emitter(w,(select-w->env_p)/(1-w->env_p));
   const Material *m=&o->m;
   float pick=o->pmf*(1-w->env_p);
-  if (m->finish.w==8) {
+  if (m->finish.w==BS_DRAW_INSTANCE) {
+    light=mesh(w,o,p,a,b,time);
+  } else if (m->finish.w==8) {
     V d=m->origin.xyz-p;
     float d2=dot(d,d);
     if (d2<=0) return light;
@@ -143,8 +193,8 @@ static Source propose(const World *w,V p,float a,float b,float select,bool last,
   }
   return light;
 }
-Source pt_propose(const World *w,V p,float a,float b,float select,bool last) {
-  return propose(w,p,a,b,select,last,false);
+Source pt_propose(const World *w,V p,float a,float b,float select,bool last,float time) {
+  return propose(w,p,a,b,select,last,false,time);
 }
 static float endpoint(float t) { return t*(1-0x1p-18f); }
 // Closed-slab power, including internal returns. Camera and reflected
@@ -206,20 +256,20 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
   }
   return rgb(0);
 }
-static inline Source source(bool panels,const World *w,V p,V u,bool last,bool seed) {
+static inline Source source(bool panels,const World *w,V p,V u,bool last,bool seed,float time) {
   if (panels) {
     V at;
     return panel(w,emitter(w,u.z),p,u.x,u.y,&at);
   }
-  return propose(w,p,u.x,u.y,u.z,last,seed);
+  return propose(w,p,u.x,u.y,u.z,last,seed,time);
 }
 static inline __attribute__((always_inline)) Candidate select_light(
-    bool panels,const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
+    bool panels,const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed,float time) {
   V p=l->fiber ? s->p : offset(s->p,s->geometric);
-  Source light=source(panels,w,p,u,last,seed);
+  Source light=source(panels,w,p,u,last,seed,time);
   if (l->through && dot(l->frame.z,light.direction)<0) {
     p=offset(s->p,-s->geometric);
-    light=source(panels,w,p,u,last,seed);
+    light=source(panels,w,p,u,last,seed,time);
   }
   if (!(light.pdf>0) || peak(light.radiance)<=0) return (Candidate){0};
   if (l->fiber) p=pt_fiber_origin(s,light.direction);
@@ -235,14 +285,14 @@ static inline __attribute__((always_inline)) Candidate select_light(
   V flux=light.radiance*fcos;
   return (Candidate){p,light.direction,flux,light.length,light.star,light.ignore};
 }
-static Candidate candidate(const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
-  return select_light(false,w,s,l,u,last,seed);
+static Candidate candidate(const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed,float time) {
+  return select_light(false,w,s,l,u,last,seed,time);
 }
-Candidate pt_proposal(const World *w,const Surface *s,const Lobes *l,V u,bool last) {
-  return candidate(w,s,l,u,last,false);
+Candidate pt_proposal(const World *w,const Surface *s,const Lobes *l,V u,bool last,float time) {
+  return candidate(w,s,l,u,last,false,time);
 }
-float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool last) {
-  return importance(candidate(w,s,l,u,last,true).flux);
+float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool last,float time) {
+  return importance(candidate(w,s,l,u,last,true,time).flux);
 }
 V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
              const Surface *s,const Lobes *l) {
@@ -265,11 +315,16 @@ V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsi
   V u=v3(draw(n,dim),draw(n,dim+1),draw(n,dim+2));
   // Uniform-emission softboxes in clear air. All panel warps, PDFs,
   // MIS and shadow boundaries stay the same; no transmittance queries.
-  if (w->softboxes && !l->fiber) {
-    Candidate pick=select_light(true,w,s,l,u,last,false);
+  bool panels=w->softboxes;
+  for (unsigned j=0;panels && j<w->light_count;j++) {
+    const Object *o=w->objects+w->lights[j];
+    if (!o->m.finish.w && o->pmf>0) panels=false;
+  }
+  if (panels && !l->fiber) {
+    Candidate pick=select_light(true,w,s,l,u,last,false,time);
     if (peak(pick.flux)<=0) return rgb(0);
     Hit h=pt_hit(w,(Ray){pick.origin,pick.dir},time,Shadow,0,endpoint(pick.distance));
     return rgb(found(h) ? 0 : 1)*pick.flux;
   }
-  return pt_connect(w,pt_proposal(w,s,l,u,last),1,time,hash32(n.seed+n.sample*53+dim),s,l);
+  return pt_connect(w,pt_proposal(w,s,l,u,last,time),1,time,hash32(n.seed+n.sample*53+dim),s,l);
 }

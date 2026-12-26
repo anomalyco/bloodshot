@@ -76,7 +76,7 @@ void pt_specialize(World *w) {
   pt_packs(w);
   w->softboxes=w->light_count && !w->panes && !w->dome && !w->fire && !haze(w->c);
   for (unsigned i=0;i<w->light_count;i++)
-    if (w->objects[w->lights[i]].m.finish.w>2) w->softboxes=false;
+    if (w->objects[w->lights[i]].m.finish.w<1 || w->objects[w->lights[i]].m.finish.w>2) w->softboxes=false;
   const Bank *bank=w->bank;
   size_t budget=(32<<20)/sizeof(Facet),n=0;
   for (unsigned i=0;i<w->count && n<budget;i++) {
