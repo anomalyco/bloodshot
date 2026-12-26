@@ -28,9 +28,9 @@ typedef struct {
 typedef struct {
   const Material *m;
   Axes frame,coat_frame;
-  V view,coat_view,kd,f0,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
+  V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
   V2 alpha;
-  float tail,diffuse_rough,fuzz_weight,pf,coat,gloss,ps,pc,through;
+  float tail,tail_diel,diffuse_rough,fuzz_weight,pf,coat,gloss,ps,pc,through;
   bool fiber;
   Fiber strand;
 } Lobes;

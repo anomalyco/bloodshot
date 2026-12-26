@@ -10,7 +10,7 @@
 
 static inline float fifth(float x) { return sq(sq(x))*x; }
 static inline V2 slopes(float alpha,float aspect) {
-  return (V2){hi(.005f,alpha/aspect),hi(.005f,alpha*aspect)};
+  return (V2){hi(.0004f,alpha/aspect),hi(.0004f,alpha*aspect)};
 }
 static inline float smith(V v,V2 a) {
   return 2*v.z/hi(1.e-7f,v.z+sqrtf(sq(v.x*a.x)+sq(v.y*a.y)+sq(v.z)));
@@ -155,8 +155,12 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   V st=inst ? clip(m->spec_tint.xyz) : rgb(1.f);
   float f0_raw=lerp(normal_r(m->film.w),normal_r(m->film.w/m->coat.w),l.coat);
   float dielectric=lo(1.f,f0_raw*sw);
-  l.tail=lerp(lo(1.f,sw*sat(25*f0_raw)),1.f,s->metal);
-  l.f0=mix(vmin(rgb(1.f),dielectric*st),s->base,s->metal)*(1-.94f*s->water);
+  float wet_scale=1-.94f*s->water;
+  V diel_f0=vmin(rgb(1.f),dielectric*st);
+  l.tail_diel=lo(1.f,sw*sat(25*f0_raw));
+  l.f0_diel=diel_f0*wet_scale;
+  l.tail=lerp(l.tail_diel,1.f,s->metal);
+  l.f0=mix(diel_f0,s->base,s->metal)*wet_scale;
   l.kd*=(1-s->metal)*s->ao;
   float under=peak(l.kd);
   if (peak(l.f0) || l.coat || l.tail) {
@@ -165,10 +169,15 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     V2 e=energy(l.view,sqrtf(alpha),aniso);
     l.boost=1+l.f0*((1-e.x)/hi(.0001f,e.x));
     V albedo=l.boost*(l.f0*e.x+(1-l.f0)*(l.tail*e.y));
-    l.substrate=clip(1-albedo);
+    // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
+    V diel_boost=1+l.f0_diel*((1-e.x)/hi(.0001f,e.x));
+    V diel_albedo=diel_boost*(l.f0_diel*e.x+(1-l.f0_diel)*(l.tail_diel*e.y));
+    l.substrate=clip(1-diel_albedo);
+    if (s->metal>0.f && s->metal<1.f)
+      l.substrate=vmin(l.substrate,clip((1-albedo)/(1-s->metal)));
     V coat_r=rgb(0),trans=rgb(1);
     if (l.coat>0) {
-      l.gloss=hi(.005f,sq(coat_rough));
+      l.gloss=hi(.0004f,sq(coat_rough));
       V2 ec=energy(l.coat_view,coat_rough,0);
       V fc=pt_film(m,1);
       l.coat_boost=1+fc*((1-ec.x)/hi(.0001f,ec.x));
@@ -276,12 +285,15 @@ Response pt_eval(const Lobes *l,V dir) {
     } else {
       V h=unit(v+d);
       float vh=sat(dot(v,h));
-      V f=mix(l->f0,rgb(1),l->tail*fifth(1-vh));
+      float p5=fifth(1-vh);
+      V f=mix(l->f0,rgb(1),l->tail*p5);
+      V fd=mix(l->f0_diel,rgb(1),l->tail_diel*p5);
+      V diff_scale=vmin(1-fd,l->substrate);
       float pdf=density(v,h,l->alpha);
       r.pdf+=l->ps*pdf;
       r.diffuse=l->diffuse_rough>0.f
-          ? eon_diffuse(l->kd,l->diffuse_rough,d,v,nl,v.z)*vmin(1-f,l->substrate)*coat*(1-l->through)
-          : l->kd*vmin(1-f,l->substrate)*diffuse*coat;
+          ? eon_diffuse(l->kd,l->diffuse_rough,d,v,nl,v.z)*diff_scale*coat*(1-l->through)
+          : l->kd*diff_scale*diffuse*coat;
       r.spec=pdf*f*smith(d,l->alpha)*l->boost*coat;
       if (!l->m->finish.w && l->m->cone.w==8 && !(l->fuzz_weight>0.f)) {
         // A convex blend under the coat. Charlie NDF, Neubelt visibility.

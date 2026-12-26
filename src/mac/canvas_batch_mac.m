@@ -107,7 +107,8 @@ static bool cv_batchable(const QuadInst *quads, uint64_t nq, const TriInst *tris
     const size_t budget = 1024 * sizeof(*tris);
     if (nq > BS_SH_INLINE_BYTES / sizeof(*quads) || nt > (budget - nq * sizeof(*quads)) / sizeof(*tris)) return false;
     for (uint64_t i = 0; i < nq; ++i) {
-        if (quads[i].flags & BS_UI_OVERLAY) return false;
+        // Bit 5 (UI_FLAG_CLIP_INDEX = 32) indexes the UI clip table, which bs_batch_raster omits.
+        if (quads[i].flags & (BS_UI_OVERLAY | 32u)) return false;
     }
     for (uint64_t i = 0; i < nt; ++i) {
         if (tris[i].meta[0] != UINT32_MAX || (tris[i].meta[1] & BS_UI_OVERLAY)) return false;

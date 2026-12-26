@@ -1,3 +1,11 @@
+    // Standing water pools over base micro-bump and procedural grain; damp
+    // surfaces (<= 0.45) keep full relief, while explicit coat/ripple normals
+    // (o.scatter.w > 0) and the water free-surface level stay intact.
+    if (has_water && water > .45f) {
+        float pool = smoothstep(.45f, .95f, water);
+        delta *= 1.f - pool;
+        if (!(has_maps && o.scatter.w > 0)) coatRough = mix(coatRough, baseCoatRough, pool);
+    }
     // At grazing incidence a bump may not flip a closed interface.
     float slope = dot(delta,view);
     if (slope < 0) delta *= min(1.f,.8f*dot(n,view)/(-slope));
@@ -10,10 +18,10 @@
 float3 axes_local(Frame f, float3 x) { return float3(dot(x,f.t),dot(x,f.b),dot(x,f.n)); }
 // Elliptical GGX in the material frame. The same axes enter D, Smith G,
 // the visible-normal sampler and its solid-angle Jacobian.
-struct Lobes { float3 kd, f0, boost, substrate; float3 coatBoost, returnPath;
+struct Lobes { float3 kd, f0, f0Diel, boost, substrate; float3 coatBoost, returnPath;
     float3 fuzzColor, fuzzLtc;
     device const Object *material;
-    float footprint, tail, diffuseRough, fuzzWeight, pf;
+    float footprint, tail, tailDiel, diffuseRough, fuzzWeight, pf;
     float2 alpha;
     float coat, gloss, ps, pc;
     Frame frame, coatFrame;
@@ -81,10 +89,13 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     float dielectric_raw=mix(baseF,relative,m.coat);
     float dielectric=min(1.f,dielectric_raw*sw);
     // A matched interface vanishes, including its grazing Fresnel tail.
-    m.tail=mix(min(1.f,sw*saturate(25*dielectric_raw)),1.f,s.metallic);
-    m.f0 = mix(min(float3(1.f),dielectric*st),s.base,s.metallic);
+    float wetScale=1-.94f*s.water;
+    float3 dielF0=min(float3(1.f),dielectric*st);
+    m.tailDiel=min(1.f,sw*saturate(25*dielectric_raw));
+    m.f0Diel=dielF0*wetScale;
+    m.tail=mix(m.tailDiel,1.f,s.metallic);
+    m.f0 = mix(dielF0,s.base,s.metallic)*wetScale;
     m.kd = s.base*(1-s.metallic)*s.ao;
-    m.f0*=1-.94f*s.water;
     float aspect = sqrt(1-.92f*abs(aniso));
     float2 axes = float2(1/aspect,aspect);
     float coatRough=s.coatRough;
@@ -95,8 +106,8 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     }
     float alpha=sq(s.rough);
     if (m.coat>0) alpha=sqrt(min(1.f,sq(alpha)+2*m.coat*sq(sq(coatRough))));
-    m.alpha = max(float2(.005f),alpha*(aniso<0 ? axes.yx : axes));
-    m.gloss = max(.005f,sq(coatRough));
+    m.alpha = max(float2(.0004f),alpha*(aniso<0 ? axes.yx : axes));
+    m.gloss = max(.0004f,sq(coatRough));
     bool lambert=has_standard && inst && o.cone.w==0 && m.coat==0 && s.metallic==0 && s.rough==0 && s.water==0 && baseIor==1 &&
         m.through==0 && m.tail==0 && all(m.f0==float3(0));
     m.pc = .15f*m.coat;
@@ -119,7 +130,13 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
         // The second channel integrates the Schlick tail. Reserve that
         // energy too before allowing light to return through the pigment.
         float3 albedo=m.boost*(m.f0*E.x+(1-m.f0)*(m.tail*E.y));
-        m.substrate=saturate(1-albedo);
+        // Only the dielectric share sits above the (1 - metallic) diffuse
+        // substrate; using blended metal F0 darkens and hue-shifts partial metals.
+        float3 dielBoost=1+m.f0Diel*((1-E.x)/max(.0001f,E.x));
+        float3 dielAlbedo=dielBoost*(m.f0Diel*E.x+(1-m.f0Diel)*(m.tailDiel*E.y));
+        m.substrate=saturate(1-dielAlbedo);
+        if (s.metallic>0.f && s.metallic<1.f)
+            m.substrate=min(m.substrate,saturate((1-albedo)/(1-s.metallic)));
         if (m.coat>0) {
             float3 vc=axes_local(m.coatFrame,view);
             vc.z=max(1e-5f,vc.z);
@@ -265,11 +282,14 @@ Response evaluate(Lobes m, float3 view, float3 light) {
         return Response{pigment*(1-m.through),float3(0),(1-m.through)*nl/pi};
     }
     if (m.ps > 0) {
-        float3 f = mix(m.f0,float3(1),m.tail*pow5(1-vh));
+        float p5 = pow5(1-vh);
+        float3 f = mix(m.f0,float3(1),m.tail*p5);
+        float3 fd = mix(m.f0Diel,float3(1),m.tailDiel*p5);
+        float3 diffScale = min(1-fd,m.substrate);
         float d = ndf(h,m.alpha)*smith(v,m.alpha)/(4*nv);
         float3 baseDiff=m.diffuseRough>0.f
-            ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*min(1-f,m.substrate)
-            : m.kd*min(1-f,m.substrate)*(nl/pi);
+            ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*diffScale
+            : m.kd*diffScale*(nl/pi);
         r = Response{baseDiff,d*f*smith(l,m.alpha)*m.boost,pd*(1-m.through)*nl/pi+m.ps*d};
         if (has_procedural && m.material->finish.w==0 && m.material->cone.w==8 && !(has_fuzz && m.fuzzWeight>0.f)) {
             // Short pile: Charlie NDF and Neubelt visibility. A convex

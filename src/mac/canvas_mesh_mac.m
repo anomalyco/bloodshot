@@ -74,7 +74,7 @@ static id<MTLRenderPipelineState> raster_pipeline(id<MTLDevice> device, bool qua
 // of triangles. No offset updates against a previous set*Bytes binding.
 static void draw_triangles(id<MTLRenderCommandEncoder> enc, id<MTLRenderPipelineState> tri,
                            id<MTLBuffer> upload, const TriInst *data, uint64_t count) {
-    const float unused_clip[4] = {0}; // tri_fs binding 2; all instances use NO_CLIP
+    const ClipRect unused_clip = {0}; // tri_fs binding 2; all instances use NO_CLIP
     [enc setRenderPipelineState:tri];
     if (upload) {
         [enc setVertexBuffer:upload offset:0 atIndex:0];
@@ -83,7 +83,7 @@ static void draw_triangles(id<MTLRenderCommandEncoder> enc, id<MTLRenderPipeline
         [enc setVertexBytes:data length:count * sizeof(*data) atIndex:0];
         [enc setFragmentBytes:data length:count * sizeof(*data) atIndex:0];
     }
-    [enc setFragmentBytes:unused_clip length:sizeof(unused_clip) atIndex:2];
+    [enc setFragmentBytes:&unused_clip length:sizeof(unused_clip) atIndex:2];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count];
 }
 
@@ -123,9 +123,11 @@ bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
         [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
         [enc setFragmentBytes:&u.viewport_pt length:sizeof(u.viewport_pt) atIndex:4];
         if (nq) {
+            const ClipRect unused_clip = {0}; // quad_fs binding 2; cv_batchable rejects UI_FLAG_CLIP_INDEX
             [enc setRenderPipelineState:quad];
             [enc setVertexBytes:quads length:nq * sizeof(*quads) atIndex:0];
             [enc setFragmentBytes:quads length:nq * sizeof(*quads) atIndex:0];
+            [enc setFragmentBytes:&unused_clip length:sizeof(unused_clip) atIndex:2];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:nq];
         }
         if (nt) draw_triangles(enc, tri, upload, tris, nt);

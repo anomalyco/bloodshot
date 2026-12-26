@@ -261,6 +261,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
                        float2(clamp(h,-1.f,1.f),entry ? radius : -radius),{},0.f};
     }
     float3 delta = 0;
+    float baseCoatRough = coatRough;
     if (has_maps && o.maps.y > 0) {
         float3 normal = image_map(bank,o.maps.y,tex,false)*2-1;
         // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
