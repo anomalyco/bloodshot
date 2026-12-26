@@ -58,7 +58,7 @@ typedef struct {
   bool software, logged;
   char adapter[256];
 } WinBridge;
-static _Thread_local WinBridge win;
+static _Thread_local WinBridge win = {.owner = UINT_MAX};
 
 static size_t win_view_len(WGPUStringView s, size_t limit) {
   if (!s.data) return 0;
@@ -464,7 +464,7 @@ static void win_release_frame(void) {
   win.ui = win.pad = NULL;
   win.read_size = win.ui_len = win.pad_len = 0;
   win.w = win.h = 0;
-  win.owner = 0;
+  win.owner = UINT_MAX;
 }
 static bool win_target(uint32_t w, uint32_t h) {
   if (win.texture && win.w == w && win.h == h)
