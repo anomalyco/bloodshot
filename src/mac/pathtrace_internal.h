@@ -21,14 +21,15 @@ typedef struct {
     simd_float4 sunDir;  // to-sun unit xyz, sun_enabled (1/0)
     simd_float4 sunRad;  // directional sun irradiance rgb, pad
     simd_float4 skyRad;  // upper sky ambient rgb, pad
-    simd_float4 gndRad;  // lower ground bounce rgb, pad
+    simd_float4 gndRad;  // lower ground bounce rgb, w = active exclusion box count (0..4)
     simd_float4 pt0Pos;  // primary point/fire light pos xyz, softening2 (0 = off)
     simd_float4 pt0Flux; // primary point/fire light flux rgb, pad
     simd_float4 pt1Pos;  // secondary point/fire light pos xyz, softening2 (0 = off)
     simd_float4 pt1Flux; // secondary point/fire light flux rgb, pad
     simd_float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
+    simd_float4 excl[BS_EXCLUDE_BOX_MAX * 4]; // 4 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
 } BsAetherUni;
-static_assert(sizeof(BsAetherUni) == 192, "BsAetherUni must match both Metal libraries");
+static_assert(sizeof(BsAetherUni) == 448, "BsAetherUni must match both Metal libraries");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.
 enum { BsCryoMax = 32 };

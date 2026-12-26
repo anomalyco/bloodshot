@@ -414,7 +414,11 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         float3 before=volume;
         if (has_local_light && fields.y>0 && (!depth || (depth==1 && pdf==0))) {
             float u=nested(net.c,seed+0x391b31u+i*7177u,s).x;
+#if !BS_SURFACE_ONLY
+            mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w));
+#else
             mist_segment(objects,fields,r,end,time,u,weight,volume);
+#endif
         }
         bool atPane = hit.instance_id!=~0u && objects[hit.instance_id].finish.w==-4.f;
 #if !BS_SURFACE_ONLY

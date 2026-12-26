@@ -319,13 +319,21 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
             if (!add_field(&fields,objects+i,i,err,cap)) return false;
             continue;
         }
+        if (objects[i].detail.x==BS_PLUME_EXCLUDE_BOX) {
+            if (!add_exclude_box(&fields,objects+i,err,cap)) return false;
+            continue;
+        }
         if (source) { bs_err_set(err,cap,"Scene3D expects one plume per bounded domain"); return false; }
         source=objects+i;
     }
     bool attached=fields.micro.x>0 || fields.micro.y>0;
     if (!source) {
-        if (attached) bs_err_set(err,cap,"Scene3D exhaust and steam boxes require a plume");
-        return !attached;
+        if (attached) { bs_err_set(err,cap,"Scene3D exhaust and steam boxes require a plume"); return false; }
+        if (fields.gndRad.w>0.f) {
+            frame->aether.gndRad.w=fields.gndRad.w;
+            memcpy(frame->aether.excl,fields.excl,sizeof(fields.excl));
+        }
+        return true;
     }
     float age=source->cone.y, shutter=source->optic.y, resolution=source->detail.x;
     float pitch=source->finish.y;
@@ -375,6 +383,11 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         simd_reduce_min(source->media.xyz) < 0.f || simd_reduce_max(source->media.xyz) > 0.999f ||
         source->media.w < -0.95f || source->media.w > 0.95f) {
         bs_err_set(err, cap, "Scene3D plume albedo must be in [0, 0.999] and anisotropy in [-0.95, 0.95]");
+        return false;
+    }
+    if (!isfinite(source->fuzz.x) || !isfinite(source->fuzz.y) || !isfinite(source->fuzz.z) ||
+        simd_reduce_min(source->fuzz.xyz) < 0.f || simd_reduce_max(source->fuzz.xyz) > 1.f) {
+        bs_err_set(err, cap, "Scene3D plume ground_albedo must be in [0, 1]");
         return false;
     }
     float maxRes = (sflags || rmode != BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
@@ -469,6 +482,9 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         // Bit 32 suppresses empty fire tables in legacy Hybrid/NullScatter.
         // Their coupled tables are populated. Keep bit 64 for the eye march.
         if (coupled) frame->aether.mode.y=(float)(sflags & ~BsPlumeSteamOnly);
+    } else if (g_aetherUni.gndRad.w > 0.f) {
+        frame->aether.gndRad.w = g_aetherUni.gndRad.w;
+        memcpy(frame->aether.excl, g_aetherUni.excl, sizeof(g_aetherUni.excl));
     }
     return true;
 }

@@ -132,7 +132,8 @@ static bool clip_history(BsTrace *frame, char *err, size_t cap) {
     // detect a plume directly from the current exposure's draw records.
     bool fire=false;
     for (NSUInteger j=0; requested>0 && j<frame->count; ++j) {
-        if (now[BsCameraFloats+j*BsInstanceFloats+BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME) { fire=true; break; }
+        const float *rec=now+BsCameraFloats+j*BsInstanceFloats;
+        if (rec[BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME && rec[BS_PLUME_RESOLUTION]>0) { fire=true; break; }
     }
     for (NSUInteger age=1; age<=requested; ++age) {
         const float *past=now+age*stride;

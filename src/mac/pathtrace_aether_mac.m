@@ -21,13 +21,14 @@ typedef struct {
     simd_uint4 dim, coarse;
     simd_float4 meta;
 } MgLevel;
-static_assert(sizeof(BsAetherUni) == 192 && alignof(BsAetherUni) == 16 &&
+static_assert(sizeof(BsAetherUni) == 448 && alignof(BsAetherUni) == 16 &&
               offsetof(BsAetherUni, mode) == 0 && offsetof(BsAetherUni, albedo) == 16 &&
               offsetof(BsAetherUni, optics) == 32 && offsetof(BsAetherUni, sunDir) == 48 &&
               offsetof(BsAetherUni, sunRad) == 64 && offsetof(BsAetherUni, skyRad) == 80 &&
               offsetof(BsAetherUni, gndRad) == 96 && offsetof(BsAetherUni, pt0Pos) == 112 &&
               offsetof(BsAetherUni, pt0Flux) == 128 && offsetof(BsAetherUni, pt1Pos) == 144 &&
-              offsetof(BsAetherUni, pt1Flux) == 160 && offsetof(BsAetherUni, micro) == 176,
+              offsetof(BsAetherUni, pt1Flux) == 160 && offsetof(BsAetherUni, micro) == 176 &&
+              offsetof(BsAetherUni, excl) == 192,
               "BsAetherUni must match MSL AetherUni");
 static_assert(sizeof(MgLevel) == 48 && alignof(MgLevel) == 16 &&
               offsetof(MgLevel, dim) == 0 && offsetof(MgLevel, coarse) == 16 &&

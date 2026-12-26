@@ -114,6 +114,41 @@ static bool add_field(BsAetherUni *u,const BsObject *o,NSUInteger slot,char *err
     return true;
 }
 
+static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t cap) {
+    unsigned idx=(unsigned)u->gndRad.w;
+    if (idx>=BS_EXCLUDE_BOX_MAX || !isfinite(o->cone.x) || o->cone.x<0.f ||
+        !isfinite(o->base.x) || !isfinite(o->base.y) || !isfinite(o->base.z) ||
+        simd_reduce_min(o->base.xyz)<=0.f) {
+        bs_err_set(err,cap,"Scene3D expects up to four volume exclusion boxes with positive half sizes and nonnegative feather");
+        return false;
+    }
+    simd_float3 cx=o->x.xyz, cy=o->y.xyz, cz=o->z.xyz;
+    float sx=simd_length(cx), sy=simd_length(cy), sz=simd_length(cz);
+    if (!(sx>1e-8f && sy>1e-8f && sz>1e-8f)) {
+        bs_err_set(err,cap,"Scene3D volume exclusion box pose must be invertible");
+        return false;
+    }
+    simd_float3x3 R={ .columns={ cx/sx, cy/sy, cz/sz } };
+    if (fabsf(simd_determinant(R))<1e-6f) {
+        bs_err_set(err,cap,"Scene3D volume exclusion box pose must be invertible");
+        return false;
+    }
+    simd_float3x3 invR=simd_inverse(R);
+    // Rows of invR map (p - center) into world-scaled local box coordinates so
+    // feather stays in world units even for rotated or scaled poses.
+    simd_float3 r0=simd_make_float3(invR.columns[0].x,invR.columns[1].x,invR.columns[2].x);
+    simd_float3 r1=simd_make_float3(invR.columns[0].y,invR.columns[1].y,invR.columns[2].y);
+    simd_float3 r2=simd_make_float3(invR.columns[0].z,invR.columns[1].z,invR.columns[2].z);
+    simd_float3 ctr=o->origin.xyz;
+    unsigned b=idx*4u;
+    u->excl[b+0]=simd_make_float4(r0,-simd_dot(r0,ctr));
+    u->excl[b+1]=simd_make_float4(r1,-simd_dot(r1,ctr));
+    u->excl[b+2]=simd_make_float4(r2,-simd_dot(r2,ctr));
+    u->excl[b+3]=simd_make_float4(o->base.x*sx,o->base.y*sy,o->base.z*sz,o->cone.x);
+    u->gndRad.w=(float)(idx+1u);
+    return true;
+}
+
 // Fine shutter texture alone costs 128 B per simulation cell. Budget both
 // states, scratch, maps, multigrid levels and possible seek checkpoints
 // before allocating any one of them. The longest edge rounds up to four.
@@ -186,8 +221,9 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
     simd_float3 horiz = simd_make_float3(fmaxf(c[BS_CAM_SKY_R], 0.0f), fmaxf(c[BS_CAM_SKY_G], 0.0f), fmaxf(c[BS_CAM_SKY_B], 0.0f));
     simd_float3 zen = simd_make_float3(fmaxf(c[BS_CAM_ZENITH_R], 0.0f), fmaxf(c[BS_CAM_ZENITH_G], 0.0f), fmaxf(c[BS_CAM_ZENITH_B], 0.0f));
     float dp = fmaxf(c[BS_CAM_DOME_POWER], 0.0f);
-    // pathtrace_light:440 sky_radiance is additive (H + Z * max(y,0)^p) -> exact hemisphere average:
-    simd_float3 sky = horiz + zen * (1.0f / (dp + 1.0f));
+    // sky_radiance (H + Z * max(y,0)^p) and env_miss (HDRI/procedural dome) are additive;
+    // domeUpper is already the upper-hemisphere solid-angle mean scaled by HDRI strength (0 when off).
+    simd_float3 sky = horiz + zen * (1.0f / (dp + 1.0f)) + frame->domeUpper;
     simd_float3 sunR = simd_make_float3(0.0f, 0.0f, 0.0f);
     float sunY = 0.0f;
     float ptRank[2] = { 0.0f, 0.0f };
@@ -223,8 +259,9 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
         }
     }
     u->skyRad = simd_make_float4(sky, 0.0f);
-    simd_float3 gndIrr = horiz + zen * (2.0f / (dp + 2.0f)) + sunR * (sunY / 3.14159265f);
-    u->gndRad = simd_make_float4(gndIrr * 0.14f, 0.0f);
+    simd_float3 gndIrr = horiz + zen * (2.0f / (dp + 2.0f)) + frame->domeUpper + sunR * (sunY / 3.14159265f);
+    u->gndRad = simd_make_float4(gndIrr * source->fuzz.xyz, fields->gndRad.w);
+    if (fields->gndRad.w > 0.0f) memcpy(u->excl, fields->excl, sizeof(u->excl));
     if (coupled) {
         u->mode.z=BsReferenceBounces;
         u->optics.x=dropletUm;
@@ -249,7 +286,7 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
         bool other=u->micro.w>0 || simd_reduce_max(zen)>0;
         u->pt1Flux.z=(fields->micro.x>0 && other) ? 2 : 1;
         u->skyRad=simd_make_float4(horiz+(impact ? frame->domeUpper : frame->domeMean),dp);
-        u->gndRad=simd_make_float4(zen,0.f);
+        u->gndRad=simd_make_float4(zen,fields->gndRad.w);
     } else if (shutter == 0.0f) {
         // Both shutter halves of `volume` are identical; raymarch skips the second slice fetch.
         u->sunRad.w = 1.0f;

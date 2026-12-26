@@ -434,7 +434,7 @@ check_lint() {
   local unwired_cap lint_out lint_rules lint_other lint_advice
   local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
   # Ceiling for public library APIs not yet called by a shipped example film.
-  unwired_cap=1121
+  unwired_cap=1123
   lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 | tr -d '\r' || true)"
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \

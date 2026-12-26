@@ -108,15 +108,19 @@ enum BsDrawPlumeSlot {
     BS_PLUME_RENDER_MODE = 85,
     BS_PLUME_CURL_DETAIL = 86,
     BS_PLUME_DROPLET_UM = 87,
+    BS_PLUME_GROUND_ALBEDO_R = 88,
+    BS_PLUME_GROUND_ALBEDO_G = 89,
+    BS_PLUME_GROUND_ALBEDO_B = 90,
 };
 
 // Hidden BS_DRAW_PLUME subrecords. Resolution is otherwise positive.
 // Exhaust: origins 12/68, unit axes 16/80, radiances 20/24, r0/r1/L/sigma 72/84,
 // core 19/23, Mach count 37/77, clock 39/83, seed 35/76 (open/close).
 // Steam box: center 12, half sizes 16, medium/absorber coefficients 72/73.
+// Exclude box: affine pose 0..15, local half sizes 16..18, outer feather 72.
 enum {
-    BS_PLUME_EXHAUST = -1, BS_PLUME_STEAM_BOX = -2,
-    BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8,
+    BS_PLUME_EXHAUST = -1, BS_PLUME_STEAM_BOX = -2, BS_PLUME_EXCLUDE_BOX = -3,
+    BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8, BS_EXCLUDE_BOX_MAX = 4,
 };
 
 enum BsPlumeSolverFlag {

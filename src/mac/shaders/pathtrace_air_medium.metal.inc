@@ -173,7 +173,24 @@ float mist_density(float3 q,float roll,float seed) {
 // Clip each ray to the actual ellipsoid and to the *next* interface.
 // Local distance u maps to world distance via inv. Roots are formed at
 // closest approach to avoid subtracting tiny chords from a long eye ray.
-float mist_column(device const Object &o,ray r,float end,float time,float phase) {
+inline float volume_exclude_mask(constant float4 *excl,uint count,float3 p) {
+    float m=1.f;
+    for (uint k=0u;k<count;++k) {
+        uint b=k*4u;
+        float3 q=float3(dot(excl[b].xyz,p)+excl[b].w,
+                        dot(excl[b+1u].xyz,p)+excl[b+1u].w,
+                        dot(excl[b+2u].xyz,p)+excl[b+2u].w);
+        float4 e=excl[b+3u];
+        float3 out=max(abs(q)-e.xyz,float3(0.f));
+        float d2=dot(out,out);
+        if (d2<=0.f) return 0.f;
+        if (e.w>0.f && d2<e.w*e.w)
+            m=min(m,smoothstep(0.f,e.w,sqrt(d2)));
+    }
+    return m;
+}
+float mist_column(device const Object &o,ray r,float end,float time,float phase,
+                  constant float4 *excl=nullptr,uint exclCount=0u) {
     float3 center=mix(o.origin.xyz,o.closeOrigin.xyz,time);
     float3x3 T=float3x3(o.nx.xyz,o.ny.xyz,o.nz.xyz);
     float3 p=(r.origin-center)*T, d=r.direction*T;
@@ -192,6 +209,22 @@ float mist_column(device const Object &o,ray r,float end,float time,float phase)
     float m=sq(.5f*(a+b)), v=sq(.5f*(b-a));
     float smoothMass=sq(k-m)+(2*m-2*k/3.f)*v+.2f*v*v;
     float span=(b-a)*inv;
+    if (exclCount>0u) {
+        float seed=6.2831853f*fract(o.cone.z*.618034f);
+        uint n=o.cone.y ? clamp(uint(ceil(24.f*min(abs(o.cone.y),1.f))),16u,24u) : 16u;
+        float invN=1.f/float(n);
+        float mass=0;
+        [[unroll(1)]] for (uint j=0;j<n;j++) {
+            float u=mix(a,b,(float(j)+phase)*invN);
+            float3 wp=r.origin+r.direction*((u-t)*inv);
+            float keep=volume_exclude_mask(excl,exclCount,wp);
+            if (keep<=0.f) continue;
+            float sm=sq(k-u*u);
+            float val=o.cone.y ? mix(sm,mist_density(h+d*u,o.cone.x,seed),o.cone.y) : sm;
+            mass+=val*keep;
+        }
+        return span*(mass*invN);
+    }
     if (!o.cone.y) return span*smoothMass;
     float seed=6.2831853f*fract(o.cone.z*.618034f);
     // Scale stratified tap count with the wisp blend weight; std stays <= the full-weight budget.
@@ -207,11 +240,12 @@ float mist_column(device const Object &o,ray r,float end,float time,float phase)
 // Optical depths add exactly. For a common incident fill the source
 // integral is exact as well; otherwise use its thin-mixture mean.
 void mist_segment(device const Object *objects,float2 fields,ray r,float end,float time,float phase,
-                  thread float3 &weight,thread float3 &volume) {
+                  thread float3 &weight,thread float3 &volume,
+                  constant float4 *excl=nullptr,uint exclCount=0u) {
     float3 tau=0, source=0;
     for (uint j=0;j<uint(fields.y);++j) {
         device const Object &o=objects[uint(fields.x)+j];
-        float3 optical=o.medium.xyz*mist_column(o,r,end,time,fract(phase+.618034f*j));
+        float3 optical=o.medium.xyz*mist_column(o,r,end,time,fract(phase+.618034f*j),excl,exclCount);
         tau+=optical;
         source+=optical*o.base.xyz;
     }

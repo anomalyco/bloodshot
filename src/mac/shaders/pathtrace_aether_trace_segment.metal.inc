@@ -1,7 +1,7 @@
 void thermal_segment(World scene, device const Object *objects, device const MapBank &bank, CryoRay q,
                      ThermalGrid map, ThermalGrid soot, ThermalGrid sootDir, ThermalGrid maj,
                      ThermalGrid r5Ord, texture1d<float,access::sample> r5Lut,
-                     AetherUni au, constant Camera &cam, ray r, float end, float time, float u,
+                     constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                      uint seed, thread float3 &power, thread float3 &radiance,
                      AeMaps mx, float pitch, thread float4 *volHit = nullptr) {
     if ((uint(au.mode.y)&64u)!=0u) {
@@ -27,11 +27,19 @@ void thermal_segment(World scene, device const Object *objects, device const Map
         float ds = length / float(n);
         float3 light = 0;
         float T = 1;
+        uint exclCount = uint(au.gndRad.w);
         [[unroll(1)]] for (uint k = 0; k < n; ++k) {
+            float keep = 1.f;
+            if (exclCount > 0u) {
+                float3 wp = r.origin + (range.x + (float(k) + u) * ds) * r.direction;
+                keep = volume_exclude_mask(au.excl, exclCount, wp);
+                if (keep <= 0.f) continue;
+            }
             float3 pos = a + (float(k) + u) * delta;
             float4 cell = thermal_at(map, pos, time);
             constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
             if (cell.w > .0001f) cell.xyz += float3(soot.sample(haze, pos, level(0.f)).xyz);
+            cell *= keep;
             float tau = ds * cell.a;
             float tr = exp(-tau);
             float span = tau < .001f ? ds * (1 - .5f * tau) : (1 - tr) / max(1e-8f, cell.a);
@@ -199,9 +207,21 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                     if (skin > 0.005f) {
                         float3 mp = wp / max(cell2 * 2.2f, 0.01f) + float3(0.0f, -au.optics.w * 0.28f, 0.0f);
                         float g1 = ae_fine_g3(mp), g2 = ae_fine_g3(mp * 2.07f + 5.7f);
-                        float micro = ((0.68f - g1 * g1) * 0.68f + (0.68f - g2 * g2) * 0.32f) * skin * min(au.optics.y, 1.8f);
-                        cv.a = max(0.0f, cv.a * clamp(1.0f + micro * 0.42f, 0.35f, 1.38f) - max(0.0f, -micro) * 0.12f);
+                        float grit = saturate((au.optics.y - 1.6f) / 1.4f);
+                        float d0 = (0.68f - g1 * g1) * 0.68f + (0.68f - g2 * g2) * 0.32f;
+                        if (grit > 0.001f) {
+                            float g3 = ae_fine_g3(mp * 4.23f + 11.3f);
+                            d0 = mix(d0, d0 * 0.72f + (0.55f - g3 * g3) * 0.48f, grit);
+                        }
+                        float micro = d0 * skin * min(au.optics.y, mix(1.8f, 2.6f, grit));
+                        cv.a = max(0.0f, cv.a * clamp(1.0f + micro * mix(0.42f, 0.78f, grit), mix(0.35f, 0.0f, grit), mix(1.38f, 1.65f, grit))
+                                         - max(0.0f, -micro) * mix(0.12f, 0.32f, grit));
                     }
+                }
+                if (au.gndRad.w > 0.0f && (cv.a > 0.0f || (!steamOnly && peak(cv.rgb) > 0.0f))) {
+                    float keep = volume_exclude_mask(au.excl, uint(au.gndRad.w), wp);
+                    cv.a *= keep;
+                    if (!steamOnly) cv.rgb *= keep;
                 }
                 float3 nc = -r.direction;
                 float4 cc = float4(0);
@@ -340,7 +360,8 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                             }
                         }
                     }
-                    if (steamOnly && mode!=3 && mode!=4) l0 *= clamp(cv.r, 0.76f, 1.02f);
+                    if (steamOnly && mode!=3 && mode!=4)
+                        l0 *= clamp(cv.r, mix(0.76f, 0.58f, saturate((au.optics.y - 1.6f) / 1.4f)), 1.02f);
                     if (cc.a>0) {
                         // cc.rgb is sigma_c * S_c. Keep thermal emission per
                         // unit length separate; it sees the same combined T.

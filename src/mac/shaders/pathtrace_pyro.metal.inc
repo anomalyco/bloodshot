@@ -29,13 +29,15 @@ struct AetherUni {
     float4 sunDir;  // to-sun unit xyz, enabled
     float4 sunRad;  // directional sun irradiance rgb, pad
     float4 skyRad;  // upper sky ambient rgb, pad
-    float4 gndRad;  // lower ground bounce rgb, pad
+    float4 gndRad;  // lower ground bounce rgb, w = active exclusion box count (0..4)
     float4 pt0Pos;  // primary point light xyz, softening2
     float4 pt0Flux; // primary point light flux rgb, pad
     float4 pt1Pos;  // secondary point light xyz, softening2
     float4 pt1Flux; // secondary point light flux rgb, pad
     float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
+    float4 excl[16]; // up to 4 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
 };
+static_assert(sizeof(AetherUni) == 448 && __builtin_offsetof(AetherUni, excl) == 192, "AetherUni ABI");
 
 using AeLut = texture3d<float,access::sample>;
 using AeDome = texture2d<half,access::sample>;
