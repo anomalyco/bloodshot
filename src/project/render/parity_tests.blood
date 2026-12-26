@@ -239,6 +239,100 @@ test "project.parity: FFmpeg engine anchors clips with positive video start_pts 
     }
 }
 
+priv fn parity_audio_rms_db(path: str, start_s: str, end_s: str) -> f64
+    needs { std.sys.Process } fails { ProjError } {
+    let out = parity_run_ffmpeg([
+        "-hide_banner", "-loglevel", "error", "-i", path.clone(),
+        "-af", "atrim=start=${start_s}:end=${end_s},astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=RMS_level,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+        "-f", "null", "-",
+    ])?
+    let prefix = "lavfi.astats.Overall.RMS_level="
+    let last = -120.0
+    for line in out.lines() {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let num_s = t[prefix.len()..t.len()]
+            last = if num_s == "-inf" { -120.0 } else { std.num.parse_f64(num_s) ?? -120.0 }
+        }
+    }
+    last
+}
+
+test "project.parity: FFmpeg and mux keep A/V sync and final tone when video starts after audio" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_parity_av_start"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let full = "$dir/full.mp4"
+        let v_late = "$dir/v_late.mp4"
+        let late_av = "$dir/late_av.mp4"
+        let both_late = "$dir/both_late.mp4"
+        // 2.0 s @ 24 fps with paired flashes and 1 kHz tones at 0.50..0.583 s and 1.75..1.833 s.
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=32x32:r=24:d=2.0,geq=lum='if(between(N,12,13)+between(N,42,43),235,16)':cb=128:cr=128",
+            "-f", "lavfi", "-i", "aevalsrc='if(between(t,0.5,0.5833)+between(t,1.75,1.8333),0.5*sin(2*PI*1000*t),0)':s=48000:d=2.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p", "-g", "6", "-bf", "0",
+            "-c:a", "aac", "-b:a", "128k", full.clone(),
+        ])?
+        // Omit the first 6 video frames (250 ms) and place video at +0.25 s while audio stays at 0.
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=32x32:r=24:d=1.75,geq=lum='if(between(N,6,7)+between(N,36,37),235,16)':cb=128:cr=128",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p", "-g", "6", "-bf", "0",
+            v_late.clone(),
+        ])?
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-itsoffset", "0.25", "-i", v_late.clone(), "-i", full.clone(),
+            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", late_av.clone(),
+        ])?
+        let meta = proj_probe_file_media("v", late_av)?
+        assert meta.video_start == "1/4"
+
+        let doc = proj_parse_json(
+            "{\"version\":1,\"rate\":\"24\",\"size\":[32,32],\"media\":{\"v\":\"late_av.mp4\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":42,\"track\":0}]}"
+        )?
+        let media: Vec<ProjMediaMetadata> = [meta]
+        let out_ff = "$dir/out_ff.mp4"
+        let out_mux = "$dir/out_mux.mp4"
+        proj_rf_render(pjson_clone(doc), media.view_of(), out_ff, 0, 42, "h264", true, 10, false, 0)?
+        // Exercise the native engine's shared audio mux path against the anchored 42-frame picture.
+        proj_mux_run(doc, media.view_of(), v_late, out_mux, 0, 42, "h264", true)?
+
+        let lumas = parity_frame_lumas(out_ff)?
+        assert lumas.len() == 42
+        assert lumas[6] > 200 && lumas[7] > 200 && lumas[12] < 40
+        assert lumas[36] > 200 && lumas[37] > 200
+
+        for out_p in [out_ff, out_mux] {
+            // Anchored to video_start = 0.25 s: tones land at 0.25..0.333 s and 1.50..1.583 s.
+            assert parity_audio_rms_db(out_p, "0.26", "0.32")? > -20.0
+            assert parity_audio_rms_db(out_p, "0.51", "0.57")? < -50.0
+            assert parity_audio_rms_db(out_p, "1.51", "1.57")? > -20.0
+        }
+
+        // When both video and audio share a +0.25 s container offset, audio must not double-shift.
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-itsoffset", "0.25", "-i", full, "-c", "copy", both_late.clone(),
+        ])?
+        let both_meta = proj_probe_file_media("v", both_late)?
+        assert both_meta.video_start == "1/4"
+        let both_doc = proj_parse_json(
+            "{\"version\":1,\"rate\":\"24\",\"size\":[32,32],\"media\":{\"v\":\"both_late.mp4\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":48,\"track\":0}]}"
+        )?
+        let both_media: Vec<ProjMediaMetadata> = [both_meta]
+        let out_both = "$dir/out_both.mp4"
+        proj_rf_render(both_doc, both_media.view_of(), out_both, 0, 48, "h264", true, 10, false, 0)?
+        assert parity_audio_rms_db(out_both, "0.26", "0.32")? < -50.0
+        assert parity_audio_rms_db(out_both, "0.51", "0.57")? > -20.0
+        assert parity_audio_rms_db(out_both, "1.76", "1.82")? > -20.0
+    }
+}
+
 test "project.parity: SAR/PAR propagates into probe display_size, placement, visible_rect, and chroma" {
     assert parse_aspect_ratio("2:1") == (2, 1)
     assert parse_aspect_ratio("4:2") == (2, 1)
