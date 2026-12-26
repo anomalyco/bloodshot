@@ -32,6 +32,22 @@ pub struct LiquidConfig {
     pub density: f32 = 1000.0
     /// Surface tension coefficient (N/m; water is 0.0728, 0 disables).
     pub surface_tension: f32 = 0.0728
+    /// Dynamic viscosity (Pa*s; 0 disables when `viscosity_model` is `.Newtonian`).
+    pub viscosity: f32 = 0.0
+    /// Rheology model for the Batty & Bridson (2008) implicit viscosity solve.
+    pub viscosity_model: ViscosityModel = .Newtonian
+    /// Tangential wall stickiness in `[0, 1]` for viscous solves (`1` = no-slip, `0` = free-slip).
+    pub wall_no_slip: f32 = 1.0
+    /// Relative residual tolerance for the implicit viscosity Jacobi-PCG solve.
+    pub viscosity_tol: f32 = 1.0e-5
+    /// Maximum Jacobi-PCG iterations per substep for the implicit viscosity solve.
+    pub max_viscosity_iters: u32 = 200
+    /// Enable Schroeder et al. (2012) semi-implicit surface tension (stable past capillary CFL).
+    pub implicit_tension: bool = false
+    /// Equilibrium liquid-solid contact angle (rad; `pi/2` = 90 deg neutral, `< pi/2` hydrophilic).
+    pub contact_angle_rad: f32 = 1.5707963
+    /// Wall adhesion acceleration strength (m/s^2; `0` disables).
+    pub adhesion: f32 = 0.0
     /// Optional FLIP delta blend in `[0, 1]` (`0` = pure APIC).
     pub flip_blend: f32 = 0.0
     /// Enable affine velocity-derivative transfer `C_p` (`false` = plain PIC).
@@ -142,6 +158,8 @@ pub struct LiquidStats {
     pub substeps: u32 = 0
     /// Peak PCG iterations taken in any substep of this step.
     pub pressure_iters: u32 = 0
+    /// Peak implicit-viscosity Jacobi-PCG iterations in any substep of this step.
+    pub viscosity_iters: u32 = 0
     pub sheet_splits: u32 = 0
     pub sheet_merges: u32 = 0
     pub band_seeded: u32 = 0
@@ -295,6 +313,30 @@ priv fn liquid_max_phi(world: LiquidWorld) -> f32 {
     std.num.max<f32>(4.0, band + 3.0) * world.dx
 }
 
+/// Copy physical constants (`density`, `viscosity`, `surface_tension`,
+/// `contact_angle_rad`) from a `LiquidPreset`. Presets with
+/// `viscosity > viscosity_inf` (such as `LiquidPreset.blood()`) automatically
+/// select a Carreau-Yasuda shear-thinning `ViscosityModel`.
+pub fn LiquidConfig.with_preset(config: LiquidConfig, preset: LiquidPreset) -> LiquidConfig {
+    let out = config.clone()
+    out.density = preset.density
+    out.viscosity = preset.viscosity
+    out.surface_tension = preset.surface_tension
+    out.contact_angle_rad = preset.contact_angle_rad
+    if preset.viscosity > preset.viscosity_inf * 1.01 && preset.viscosity_inf >= 0.0 {
+        out.viscosity_model = .CarreauYasuda {
+            mu_zero: preset.viscosity,
+            mu_inf: preset.viscosity_inf,
+            lambda_s: 3.313,
+            n: 0.3568,
+            a: 2.0,
+        }
+    } else {
+        out.viscosity_model = .Newtonian
+    }
+    out
+}
+
 /// Create a new empty `LiquidWorld` from `config` (sanitizing invalid bounds).
 pub fn LiquidWorld.new(config: LiquidConfig) -> LiquidWorld {
     let cfg = config.clone()
@@ -304,6 +346,12 @@ pub fn LiquidWorld.new(config: LiquidConfig) -> LiquidWorld {
     if !(cfg.dx >= 1.0e-5) || !std.f32.is_finite(cfg.dx) { cfg.dx = 0.01 }
     if !(cfg.density > 1.0e-3) || !std.f32.is_finite(cfg.density) { cfg.density = 1000.0 }
     if !(cfg.surface_tension >= 0.0) || !std.f32.is_finite(cfg.surface_tension) { cfg.surface_tension = 0.0 }
+    if !(cfg.viscosity >= 0.0) || !std.f32.is_finite(cfg.viscosity) { cfg.viscosity = 0.0 }
+    cfg.wall_no_slip = if std.f32.is_finite(cfg.wall_no_slip) { clamp_f32(cfg.wall_no_slip, 0.0, 1.0) } else { 1.0 }
+    if !(cfg.viscosity_tol > 0.0) || !std.f32.is_finite(cfg.viscosity_tol) { cfg.viscosity_tol = 1.0e-5 }
+    cfg.max_viscosity_iters = std.num.max<u32>(cfg.max_viscosity_iters, 1)
+    cfg.contact_angle_rad = if std.f32.is_finite(cfg.contact_angle_rad) { clamp_f32(cfg.contact_angle_rad, 0.05, 3.0915927) } else { 1.5707963 }
+    if !(cfg.adhesion >= 0.0) || !std.f32.is_finite(cfg.adhesion) { cfg.adhesion = 0.0 }
     cfg.flip_blend = clamp_f32(cfg.flip_blend, 0.0, 1.0)
     if !(cfg.narrow_band_cells >= 0.0) || !std.f32.is_finite(cfg.narrow_band_cells) { cfg.narrow_band_cells = 0.0 }
     cfg.particles_per_axis = std.num.clamp<u32>(cfg.particles_per_axis, 1, 3)
@@ -533,6 +581,22 @@ pub fn LiquidWorld.export_positions_velocities(world: LiquidWorld) -> (Vec<V3>, 
         vel.push(world.parts[i].vel)
     }
     (pos, vel)
+}
+
+/// Export live particles as `LiquidParticle`s ready for `surface_liquid`.
+/// Falls back to the solver's nominal particle radius when `radius <= 0.0` or
+/// non-finite, and scales split/merged particles (`mass != 1.0`) by `mass^(1/3)`
+/// to preserve volume.
+pub fn LiquidWorld.to_surface_particles(world: LiquidWorld, radius: f32) -> Vec<LiquidParticle> {
+    let r = if radius > 0.0 && std.f32.is_finite(radius) { radius } else { liquid_particle_radius(world) }
+    let n = world.parts.len()
+    let out = Vec.with_capacity<LiquidParticle>(n)
+    for i in 0..n {
+        let p = world.parts[i]
+        let rp = if p.mass == 1.0 { r } else { r * std.f64.pow(p.mass.to_f64(), 1.0 / 3.0).to_f32() }
+        out.push(LiquidParticle { pos: p.pos, vel: p.vel, radius: rp })
+    }
+    out
 }
 
 /// Two-way pressure impulses accumulated on each collider during the last `step`.
