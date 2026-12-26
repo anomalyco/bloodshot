@@ -22,7 +22,7 @@ At 60 fps and 48 kHz, f90 starts at sample **72,000 per channel**. A recording w
 The pinned `pkg/audio/score/` package has sequencers, racks and offline bounces. This four-beat phrase leaves the last beat open for the relay hit. Build it once in the constructor.
 
 ```blood
-priv fn phrase() -> audio.AudioBuffer {
+priv fn phrase() -> audio.Buffer {
     let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), bloodshot.ms(2000))
     score.drums(audio.Rack.braun_kit(), .Kick, 1u32, 1u32, "x.......x.......", "8.......6.......")
     score.pluck(audio.Rack.glass_fm_pluck(), 1u32, 1u32, "1...3...5.......", "7...6...5.......", 4)
@@ -39,7 +39,7 @@ Bars start at **1** and include both endpoints. This grid has 16 steps per bar. 
 For voice, use the [three-bus mixer](../../../src/audio/mix.blood). Feed **unmastered** music from `phrase()`. `at_ns` is the destination; the next two times select the source interval `[in,out)`. `add_voice` aims for −18 dBFS active RMS on that region, limits the correction to ±18 dB, then applies the requested gain. `add_music` preserves dynamics and fades the edges. The voice can duck music and foley independently.
 
 ```blood
-priv fn soundtrack(voice: audio.AudioBuffer) -> bloodshot.MixBounce {
+priv fn soundtrack(voice: audio.Buffer) -> bloodshot.MixBounce {
     let mix = bloodshot.MixGraph.new(bloodshot.ms(2500), 48000u32)
     mix.add_voice(voice, bloodshot.ms(80), 0, bloodshot.ms(1200), 0.0)
     mix.add_music(phrase(), 0, 0, bloodshot.ms(2000), -9.0)
@@ -48,7 +48,7 @@ priv fn soundtrack(voice: audio.AudioBuffer) -> bloodshot.MixBounce {
 }
 ```
 
-Read `report` and write `buffer` with `bloodshot.write_wav_i16(path, buf)` (16-bit stereo) or `bloodshot.write_wav_i24(path, buf)` (24-bit stereo) in [audio_files](../../../src/host/io/audio_files.blood) (`path: str, buf: audio.AudioBuffer`). Attach the WAV with `AudioClip.single`. The default program target is −16.5 LUFS with a −1.6 dBTP ceiling. If a consonant disappears, check lookahead and transient timing before raising the voice.
+Read `report` and write `buffer` with `bloodshot.write_wav_i16(path, buf)` (16-bit stereo) or `bloodshot.write_wav_i24(path, buf)` (24-bit stereo) in [audio_files](../../../src/host/io/audio_files.blood) (`path: str, buf: audio.Buffer`). Attach the WAV with `AudioClip.single`. The default program target is −16.5 LUFS with a −1.6 dBTP ceiling. If a consonant disappears, check lookahead and transient timing before raising the voice.
 
 - **Only music:** use `Score.bounce` for a finished master. For a loop use `LoopSpec.bars` and `bounce_loop`, which folds tails into the head. Check the jump and slope across the seam.
 - **Only effects:** follow Copper Relay's `master_clean(-21.5, -2.5)` for a similar mix. Never normalize sparse foley alone to −16 LUFS or use a single-pass dynamic loudness filter. It can raise faint tails into audible noise. Preserve intentional dynamics with fixed gain and a ceiling if needed.

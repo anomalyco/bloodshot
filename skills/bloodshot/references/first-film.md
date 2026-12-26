@@ -29,7 +29,7 @@ The clip covers `[60,120)`. Contact is **clip frame 30**. Check the tick there a
 
 ## Lesson 2: turn a rim into a volume · Scene3D
 
-Use a MetalRT-capable Mac. [Celadon](../../../src/examples/flagship/celadon.blood) already ships in `src/examples/flagship/` (a reference copy also lives at [examples/celadon.blood](../examples/celadon.blood)).
+Use a MetalRT-capable Mac or Linux. [Celadon](../../../src/examples/flagship/celadon.blood) already ships in `src/examples/flagship/` (a reference copy also lives at [examples/celadon.blood](../examples/celadon.blood)).
 
 ```sh
 ./scripts/bloodshot params celadon

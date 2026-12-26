@@ -315,3 +315,105 @@ list_examples() {
     printf '\n%d films under src/examples/. Name one by its short name: %s render <name>\n' "$total" "$0"
   fi
 }
+
+# Verify required Linux build compiler, headers, and wgpu-native library matching
+# src/package.blood's linux Link block and src/linux/ includes. Prints every
+# missing dependency in one pass and returns 1 when any are absent.
+# Called by `./scripts/bloodshot setup` on Linux (not scripts/install-toolchain.sh,
+# so CI can install the Blood toolchain before downloading FFmpeg and wgpu-native).
+check_linux_build_deps() {
+  local missing=() inc_dirs=() inc_flags=() lib_dirs=() parts=()
+  local cc_bin="" has_pkg_config=0 wgpu_home="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
+  local d spec name header found
+
+  if [[ -n "${BLOOD_CC:-}" ]]; then
+    if command -v "$BLOOD_CC" >/dev/null 2>&1; then
+      cc_bin="$BLOOD_CC"
+    else
+      missing+=("compiler (BLOOD_CC=$BLOOD_CC not found)")
+    fi
+  elif command -v clang >/dev/null 2>&1; then
+    cc_bin="clang"
+  else
+    missing+=("clang (install Clang with C23 #embed or set BLOOD_CC)")
+    if command -v cc >/dev/null 2>&1; then
+      cc_bin="cc"
+    fi
+  fi
+
+  command -v pkg-config >/dev/null 2>&1 && has_pkg_config=1
+
+  # Mirror src/package.blood linux c_flags plus WGPU_HOME and CPATH.
+  inc_dirs=(/usr/include /usr/include/fribidi /usr/include/freetype2 /usr/include/harfbuzz /usr/local/include)
+  [[ -d "$wgpu_home/include" ]] && inc_dirs+=("$wgpu_home/include")
+  if [[ -n "${CPATH:-}" ]]; then
+    IFS=':' read -r -a parts <<< "$CPATH"
+    for d in ${parts[@]+"${parts[@]}"}; do [[ -n "$d" ]] && inc_dirs+=("$d"); done
+  fi
+  for d in "${inc_dirs[@]}"; do [[ -d "$d" ]] && inc_flags+=("-I$d"); done
+
+  _bs_has_header() {
+    local hdr="$1" dir
+    if [[ -n "$cc_bin" ]]; then
+      printf '#include <%s>\n' "$hdr" | "$cc_bin" -E -x c ${inc_flags[@]+"${inc_flags[@]}"} - >/dev/null 2>&1
+      return $?
+    fi
+    for dir in "${inc_dirs[@]}"; do [[ -f "$dir/$hdr" ]] && return 0; done
+    return 1
+  }
+
+  local specs=(
+    "libavcodec:libavcodec/avcodec.h"
+    "libavformat:libavformat/avformat.h"
+    "libavutil:libavutil/mem.h"
+    "libswscale:libswscale/swscale.h"
+    "libpng:png.h"
+    "zlib:zlib.h"
+    "cairo:cairo/cairo.h"
+    "freetype2:ft2build.h"
+    "fontconfig:fontconfig/fontconfig.h"
+    "harfbuzz:hb-ft.h"
+    "fribidi:fribidi/fribidi.h"
+    "libexif:libexif/exif-data.h"
+    "glu:GL/glu.h"
+    "icu-uc:unicode/utf8.h"
+  )
+  for spec in "${specs[@]}"; do
+    name="${spec%%:*}"
+    header="${spec#*:}"
+    if (( has_pkg_config )) && pkg-config --exists "$name" 2>/dev/null; then
+      continue
+    fi
+    _bs_has_header "$header" || missing+=("$name ($header)")
+  done
+
+  for header in webgpu/webgpu.h webgpu/wgpu.h; do
+    _bs_has_header "$header" || missing+=("wgpu-native header ($header)")
+  done
+
+  lib_dirs=("$wgpu_home/lib" /usr/local/lib /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
+  if [[ -n "${LIBRARY_PATH:-}" ]]; then
+    IFS=':' read -r -a parts <<< "$LIBRARY_PATH"
+    for d in ${parts[@]+"${parts[@]}"}; do [[ -n "$d" ]] && lib_dirs+=("$d"); done
+  fi
+  found=0
+  for d in "${lib_dirs[@]}"; do
+    if [[ -f "$d/libwgpu_native.a" || -f "$d/libwgpu_native.so" ]]; then
+      found=1
+      break
+    fi
+  done
+  (( found )) || missing+=("wgpu-native library (libwgpu_native.a or libwgpu_native.so in WGPU_HOME/lib or /usr/local/lib)")
+
+  unset -f _bs_has_header
+
+  if (( ${#missing[@]} > 0 )); then
+    printf 'bloodshot setup: NOT ready — missing %d required Linux build %s:\n' \
+      "${#missing[@]}" "$( (( ${#missing[@]} == 1 )) && echo dependency || echo dependencies )" >&2
+    for d in "${missing[@]}"; do printf '  - %s\n' "$d" >&2; done
+    printf 'See docs/setup.md#linux-headless for install instructions.\n' >&2
+    return 1
+  fi
+  printf 'Linux build dependencies ready.\n' >&2
+  return 0
+}
