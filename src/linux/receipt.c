@@ -1,10 +1,6 @@
 // Canonical, tightly packed frame receipts for linear and display output.
 #include "linear_seq.h"
 #include <string.h>
-#if !defined(_WIN32)
-#include <libavutil/mem.h>
-#include <libavutil/sha.h>
-#endif
 
 // --- Pure C23 SHA-256 (FIPS 180-4) ---
 static const uint32_t K256[64] = {
@@ -164,28 +160,9 @@ uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_t *bgra,
                                      uint64_t capacity) {
   if (handle || !bgra || !length || capacity < 64 || !hex)
     return 0;
-#if defined(__x86_64__) && !defined(_WIN32)
-  if (has_sha_ni()) {
-    char digest[65];
-    bs_linux_sha256_hex(bgra, length, digest);
-    memcpy(hex, digest, 64);
-    return 1;
-  }
-#endif
-  // Retain the original libavutil path on other hosts.
-  struct AVSHA *ctx = av_sha_alloc();
-  if (!ctx)
-    return 0;
-  uint8_t digest[32];
-  av_sha_init(ctx, 256);
-  av_sha_update(ctx, bgra, length);
-  av_sha_final(ctx, digest);
-  av_free(ctx);
-  const char *digits = "0123456789abcdef";
-  for (unsigned i = 0; i < sizeof digest; ++i) {
-    hex[2 * i] = digits[digest[i] >> 4];
-    hex[2 * i + 1] = digits[digest[i] & 15];
-  }
+  char digest[65];
+  bs_linux_sha256_hex(bgra, length, digest);
+  memcpy(hex, digest, 64);
   return 1;
 }
 #endif

@@ -36,18 +36,23 @@ use `./scripts/bloodshot review cut.mp4 --around f180 --out strip.png --json`.
 
 The first call builds `target/bloodshot-frames` with the pinned Blood toolchain
 ([scripts/install-toolchain.sh](../scripts/install-toolchain.sh), [scripts/BLOOD_SHA](../scripts/BLOOD_SHA)) and its standard library.
-This tool can build without `bloodshot sync` or a GPU. It links FFmpeg 8+ (including
-libavfilter) and ImageMagick for decoding, RGB conversion, PNG encoding and captions
-in one process. For pixel comparisons, use the same FFmpeg version on both sides:
-the `scale` filter changed how it places chroma samples in 9.1.
+This tool can build without `bloodshot sync` or a GPU. On macOS it uses Apple's
+built-in frameworks (AVFoundation, CoreMedia, CoreVideo, CoreGraphics, CoreText
+and ImageIO) for decoding, RGB conversion, PNG encoding and captions in one
+process, with no FFmpeg, ImageMagick or Homebrew packages required. On Linux it
+links FFmpeg 8+ (including libavfilter) and ImageMagick; for byte-exact Linux
+pixel comparisons, use the same FFmpeg version on both sides, because the `scale`
+filter changed how it places chroma samples in 9.1.
 
-On Apple Silicon run `brew install ffmpeg imagemagick`. The Linux x86-64 build expects FFmpeg 8+
-development libraries in the system paths or under `/usr/local`, and Debian's
-`libmagickwand-6.q16-dev`. Windows users can use `review`. The standalone binary
-uses `assets/fonts/ibm-plex-mono-400.ttf` from the working directory for sheets;
-set `BLOODSHOT_FRAMES_FONT` to the font's full path when running it elsewhere.
-Run `blood run tools.frames_parity.main` with FFmpeg (including libx264) and ffprobe
-to compare test movies with `review`.
+The Linux x86-64 build expects FFmpeg 8+ development libraries in the system
+paths or under `/usr/local`, and Debian's `libmagickwand-6.q16-dev`. Windows
+users can use `review`. The standalone binary uses
+`assets/fonts/ibm-plex-mono-400.ttf` from the working directory for sheets; set
+`BLOODSHOT_FRAMES_FONT` to the font's full path when running it elsewhere. Run
+`blood run tools.frames_parity.main` with FFmpeg (including libx264) and ffprobe
+to compare test movies with `review` (byte-exact on Linux; bounded MAE and AAC
+peak tolerances on macOS for VideoToolbox chroma upsampling, AudioToolbox AAC
+rounding and CoreText caption rasterization).
 
 ## Edit a take without rebuilding
 
