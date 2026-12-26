@@ -11,6 +11,9 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#ifndef BS_TAKE_TIMEOUT_MS
+#define BS_TAKE_TIMEOUT_MS (100 * 1000)
+#endif
 #else
 #include <pthread.h>
 #include "posix_ipc.h"
@@ -50,31 +53,138 @@ static inline bool bs_take_info(const char *s, uint32_t *slot, uint64_t *meta) {
 
 #ifdef _WIN32
 typedef HANDLE BsTakeInput;
+
+typedef struct {
+    volatile LONG poisoned;
+    HANDLE req;
+    HANDLE pix;
+} BsTakeWinState;
+
+static inline BsTakeWinState *bs_take_win_state(void) {
+    static BsTakeWinState state={0,NULL,NULL};
+    return &state;
+}
+
+static inline uint64_t bs_take_deadline(void) {
+    uint64_t now=(uint64_t)GetTickCount64();
+    uint64_t span=(uint64_t)(BS_TAKE_TIMEOUT_MS);
+    return now>UINT64_MAX-span ? UINT64_MAX : now+span;
+}
+
 static inline HANDLE bs_take_handle(const char *name) {
     const char *text=getenv(name);
     if (!text || !*text) return NULL;
-    char *tail;
-    uintptr_t value=(uintptr_t)strtoull(text,&tail,10);
-    if (*tail || !value || value==UINTPTR_MAX) return NULL;
+    uintptr_t value=0;
+    for (const char *at=text; *at; ++at) {
+        if (*at<'0' || *at>'9') return NULL;
+        uintptr_t digit=(uintptr_t)(*at-'0');
+        if (value>(UINTPTR_MAX-digit)/10u) return NULL;
+        value=value*10u+digit;
+    }
+    if (!value || value==UINTPTR_MAX) return NULL;
     HANDLE pipe=(HANDLE)value;
+    if (pipe==GetStdHandle(STD_INPUT_HANDLE) ||
+        pipe==GetStdHandle(STD_OUTPUT_HANDLE) ||
+        pipe==GetStdHandle(STD_ERROR_HANDLE)) return NULL;
     return GetFileType(pipe)==FILE_TYPE_PIPE ? pipe : NULL;
 }
 
-static inline bool bs_take_send(BsTakeInput *input, const uint32_t *request) {
+// Poison the take channel on any failed or late I/O call and close both pipe
+// ends once so the peer observes EOF and no later request reads stale bytes.
+static inline bool bs_take_fail(HANDLE req, HANDLE pix) {
+    BsTakeWinState *st=bs_take_win_state();
+    if (InterlockedExchange(&st->poisoned,1)==0) {
+        HANDLE a=req ? req : st->req;
+        HANDLE b=pix ? pix : st->pix;
+        if (!a) a=bs_take_handle("BLOODSHOT_TAKE_REQUEST");
+        if (!b) b=bs_take_handle("BLOODSHOT_TAKE_PIXELS");
+        st->req=NULL;
+        st->pix=NULL;
+        if (a && a!=INVALID_HANDLE_VALUE) {
+            (void)CancelIoEx(a,NULL);
+            (void)CloseHandle(a);
+        }
+        if (b && b!=INVALID_HANDLE_VALUE && b!=a) {
+            (void)CancelIoEx(b,NULL);
+            (void)CloseHandle(b);
+        }
+    }
+    return false;
+}
+
+static inline bool bs_take_io_until(HANDLE pipe, void *buf, size_t size,
+                                    bool is_write, uint64_t deadline) {
+    if (!size) return true;
+    if (!pipe || pipe==INVALID_HANDLE_VALUE || !buf) return false;
+    HANDLE ev=CreateEventW(NULL,TRUE,FALSE,NULL);
+    if (!ev) return false;
+    uint8_t *p=(uint8_t *)buf;
+    bool ok=true;
+    while (size) {
+        uint64_t now=(uint64_t)GetTickCount64();
+        if (now>=deadline) { ok=false; break; }
+        uint64_t left=deadline-now;
+        DWORD wait_ms=left>0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)left;
+        DWORD want=size>(1u<<20) ? (1u<<20) : (DWORD)size;
+        OVERLAPPED ov={0};
+        ov.hEvent=ev;
+        (void)ResetEvent(ev);
+        DWORD got=0;
+        BOOL done=is_write ? WriteFile(pipe,p,want,&got,&ov)
+                           : ReadFile(pipe,p,want,&got,&ov);
+        if (!done) {
+            if (GetLastError()!=ERROR_IO_PENDING) { ok=false; break; }
+            DWORD wr=WaitForSingleObject(ev,wait_ms);
+            if (wr==WAIT_OBJECT_0) {
+                if (!GetOverlappedResult(pipe,&ov,&got,FALSE)) { ok=false; break; }
+            } else {
+                (void)CancelIoEx(pipe,&ov);
+                // Always wait for cancellation before ov and buf leave scope.
+                if (!GetOverlappedResult(pipe,&ov,&got,TRUE)) { ok=false; break; }
+            }
+        }
+        if (!got) { ok=false; break; }
+        p+=got;
+        size-=(size_t)got;
+    }
+    CloseHandle(ev);
+    return ok;
+}
+
+static inline bool bs_take_send_until(BsTakeInput *input, const uint32_t *request, uint64_t deadline) {
+    if (!input) return false;
+    *input=NULL;
+    BsTakeWinState *st=bs_take_win_state();
+    if (!request || InterlockedCompareExchange(&st->poisoned,0,0)!=0) return false;
     HANDLE output=bs_take_handle("BLOODSHOT_TAKE_REQUEST");
-    *input=bs_take_handle("BLOODSHOT_TAKE_PIXELS");
-    DWORD sent;
-    return *input && output && WriteFile(output,request,8,&sent,NULL) && sent==8;
+    HANDLE pixels=bs_take_handle("BLOODSHOT_TAKE_PIXELS");
+    if (!output || !pixels) return false;
+    st->req=output;
+    st->pix=pixels;
+    *input=pixels;
+    uint32_t copy[2]={request[0],request[1]};
+    if (!bs_take_io_until(output,copy,sizeof copy,true,deadline)) {
+        *input=NULL;
+        return bs_take_fail(output,pixels);
+    }
+    return true;
+}
+
+static inline bool bs_take_read_until(BsTakeInput input, uint8_t *dst, size_t size, uint64_t deadline) {
+    if (!size) return true;
+    BsTakeWinState *st=bs_take_win_state();
+    if (InterlockedCompareExchange(&st->poisoned,0,0)!=0) return false;
+    if (!input || input==INVALID_HANDLE_VALUE || !dst) return bs_take_fail(st->req,input);
+    if (!bs_take_io_until(input,dst,size,false,deadline)) return bs_take_fail(st->req,input);
+    return true;
+}
+
+static inline bool bs_take_send(BsTakeInput *input, const uint32_t *request) {
+    return bs_take_send_until(input,request,bs_take_deadline());
 }
 
 static inline bool bs_take_read(BsTakeInput input, uint8_t *dst, size_t size) {
-    while (size) {
-        DWORD n;
-        if (!ReadFile(input,dst,(DWORD)size,&n,NULL) || !n) return false;
-        dst+=n;
-        size-=(size_t)n;
-    }
-    return true;
+    return bs_take_read_until(input,dst,size,bs_take_deadline());
 }
 #else
 typedef int BsTakeInput;
@@ -146,11 +256,12 @@ static inline bool bs_take_picture(uint32_t slot, uint32_t index, uint8_t *dst,
 #ifdef _WIN32
     static SRWLOCK lock=SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
-    BsTakeInput input;
-    bool ok=bs_take_send(&input,request);
-    if (ok && stride==row) ok=bs_take_read(input,dst,row*height);
+    BsTakeInput input=NULL;
+    uint64_t deadline=bs_take_deadline();
+    bool ok=bs_take_send_until(&input,request,deadline);
+    if (ok && stride==row) ok=bs_take_read_until(input,dst,row*height,deadline);
     else for (uint32_t y=0; ok && y<height; ++y)
-        ok=bs_take_read(input,dst+y*stride,row);
+        ok=bs_take_read_until(input,dst+y*stride,row,deadline);
     ReleaseSRWLockExclusive(&lock);
 #else
     static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
