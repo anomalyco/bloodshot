@@ -46,7 +46,11 @@ uint64_t bloodshot_canvas_arm_adjustment(
   p[15] = route;
   if (!coverage(route, &p[7])) return 0;
   frame.params.flags = (frame.params.flags & TapFlags) | Adjustment | 8u | (is_final ? 16u : 0u);
+#ifdef _WIN32
+  return arm() ? 1 : (frame.error[0] ? 0 : fail("cannot arm Windows adjustment"));
+#else
   return arm() ? 1 : fail("cannot arm Linux adjustment");
+#endif
 }
 static bool read_backdrop(WGPUQueue q, void *result, size_t n) {
   if (frame.params.flags & StartGroup) {
@@ -57,17 +61,30 @@ static bool read_backdrop(WGPUQueue q, void *result, size_t n) {
     gpu.staging = buffer(gpu.device, n, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
   if (!gpu.staging) return fail("cannot stage Linux adjustment");
   WGPUBuffer from = (frame.params.flags & InGroup) ? gpu.routes.isolated : gpu.canvas;
+#ifdef _WIN32
+  Compute loan = {.instance=win.instance, .device=gpu.device, .queue=q};
+#else
   Compute loan = {.device=gpu.device, .queue=q};
+#endif
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu.device, NULL);
   if (!enc) return fail("cannot submit adjustment readback");
   bool ok = bs_read(&loan, enc, (Storage){from,n}, (Storage){gpu.staging,n}, result, n);
   wgpuCommandEncoderRelease(enc);
   return ok || fail(loan.error[0] ? loan.error : "adjustment readback failed");
 }
+#ifndef _WIN32
+static uint64_t pixels(uint8_t *out, uint64_t n) {
+  return frame.high ? ui_gpu_read_pixels(high, out, n)
+                    : blood_linux_read_pixels(frame.host, out, n);
+}
+#endif
 static bool read_ink(uint8_t *data, size_t size) {
-  size_t got = frame.high ? ui_gpu_read_pixels(high, data, size)
-                          : blood_linux_read_pixels(frame.host, data, size);
+  size_t got = pixels(data, size);
+#ifdef _WIN32
+  if (got != size) return frame.error[0] ? false : fail("cannot read back layer for Windows prefilter");
+#else
   if (got != size) return fail("cannot read back layer for Linux prefilter");
+#endif
   const float *plate = frame.film.active ? (const float *)frame.film.sample.px : NULL;
   if (!frame.stamps || bs_stamps(data, size, frame.w, frame.h, frame.scale,
                                  frame.rects, 16*frame.stamps, frame.stamps, plate))
@@ -135,6 +152,7 @@ static bool prefilter(WGPUTexture texture, WGPUQueue q) {
   if (sigma) frame.params.layer[8] = 0;
   return true;
 }
+#ifndef _WIN32
 void bloodshot_canvas_ui_done(void) {
   while (frame.pending) {
     WGPUTexture texture = frame.pending;
@@ -147,3 +165,4 @@ void bloodshot_canvas_ui_done(void) {
     if (!ok) break;
   }
 }
+#endif

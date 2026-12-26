@@ -36,10 +36,9 @@
 #include "../mac/err_shared.h"
 #include "png_write.h"
 
-static bool prepare(WGPUDevice device, uint32_t w, uint32_t h);
 static void draw(void *ctx, void *device, void *encoder, void *target,
                  uint32_t w, uint32_t h);
-static uint64_t pixels(uint8_t *out, uint64_t n);
+static uint64_t win_ui_pixels(uint8_t *out, uint64_t n);
 uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
                                        uint32_t h);
 
@@ -52,10 +51,11 @@ typedef struct {
   uint64_t read_size;
   uint8_t *ui; // the flush that armed a pass, kept for canvas_ui_done
   uint64_t ui_len;
-  uint8_t *pad, *linear;
-  uint64_t pad_len, linear_len;
+  uint8_t *pad;
+  uint64_t pad_len;
   uint32_t w, h;
-  bool armed, software, logged;
+  unsigned owner;
+  bool software, logged;
   char adapter[256];
 } WinBridge;
 static _Thread_local WinBridge win;
@@ -178,9 +178,11 @@ static bool win_try_dxc_dir(const wchar_t *dir, size_t len, char *out, size_t ca
   bool drive = len >= 3 &&
                ((dir[0] >= L'A' && dir[0] <= L'Z') || (dir[0] >= L'a' && dir[0] <= L'z')) &&
                dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/');
-  bool unc = len >= 3 && dir[0] == L'\\' && dir[1] == L'\\' && dir[2] != L'\\';
+  bool unc = len >= 3 && dir[0] == L'\\' && dir[1] == L'\\' &&
+             dir[2] != L'\\' && dir[2] != L'/';
   if (!drive && !unc) return false;
   while (len > 0 && (dir[len - 1] == L'\\' || dir[len - 1] == L'/')) len--;
+  if (len < 2) return false;
   static const wchar_t name[] = L"\\dxcompiler.dll";
   size_t name_len = sizeof name / sizeof name[0] - 1;
   if (len > BS_MEDIA_WIDE_MAX - 1 - name_len) return false;
@@ -457,13 +459,12 @@ static void win_release_frame(void) {
     wgpuBufferRelease(win.read);
   free(win.ui);
   free(win.pad);
-  free(win.linear);
   win.texture = NULL;
   win.read = NULL;
-  win.ui = win.pad = win.linear = NULL;
-  win.read_size = win.ui_len = win.pad_len = win.linear_len = 0;
+  win.ui = win.pad = NULL;
+  win.read_size = win.ui_len = win.pad_len = 0;
   win.w = win.h = 0;
-  win.armed = false;
+  win.owner = 0;
 }
 static bool win_target(uint32_t w, uint32_t h) {
   if (win.texture && win.w == w && win.h == h)
@@ -534,6 +535,7 @@ static bool win_submit(void) {
     wgpuQueueSubmit(win.queue, 1, &commands);
     wgpuCommandBufferRelease(commands);
     wgpuDevicePoll(win.device, false, NULL);
+    if (win.instance) wgpuInstanceProcessEvents(win.instance);
   } else if (!frame.error[0]) {
     bs_err_set(frame.error, sizeof frame.error,
                "cannot finish the Windows canvas commands");
@@ -541,14 +543,16 @@ static bool win_submit(void) {
   return frame.error[0] == 0;
 }
 static bool win_pump(void) {
-  if (!win.armed)
+  if (!frame.armed)
     return true;
-  win.armed = false;
-  if (!win_ensure() || !prepare(win.device, frame.w, frame.h))
+  frame.armed = false;
+  if (frame.aborted)
     return false;
-  // Surface a shader or pipeline error the arm's first prepare recorded before
-  // it is cleared.
+  if (!win_ensure())
+    return false;
+  // Surface any earlier asynchronous wgpu error before starting this pass.
   wgpuDevicePoll(win.device, false, NULL);
+  if (win.instance) wgpuInstanceProcessEvents(win.instance);
   if (frame.error[0])
     return false;
   if (!frame.w || !frame.h ||
@@ -565,20 +569,23 @@ static bool win_pump(void) {
     win.ui = next;
     win.ui_len = n;
   }
-  if (pixels(win.ui, n) != n) {
+  if (win_ui_pixels(win.ui, n) != n) {
     bs_err_set(frame.error, sizeof frame.error, "cannot read back the Windows UI frame");
     return false;
   }
   if (!win_upload(win.ui, frame.w, frame.h))
     return false;
+  win.owner = selected;
   return win_submit();
 }
 // A headless pass is owed to the next UI flush; run it from canvas_ui_done.
+// Shutter pipelines and buffers are prepared lazily inside draw() after the
+// single-sample fast-path.
 static bool win_arm(void) {
-  win.armed = win_ensure() && prepare(win.device, frame.w, frame.h);
-  return win.armed;
+  frame.armed = win_ensure();
+  return frame.armed;
 }
-static void win_disarm(void) { win.armed = false; }
+static void win_disarm(void) { frame.armed = false; }
 static void win_mapped(WGPUMapAsyncStatus status, WGPUStringView message,
                        void *userdata, void *unused) {
   (void)message;
@@ -591,7 +598,8 @@ static void win_mapped(WGPUMapAsyncStatus status, WGPUStringView message,
 }
 static bool win_read(uint8_t *out, uint64_t n, uint32_t w, uint32_t h) {
   if (!out || !w || !h || w > (UINT32_MAX - 255u) / 4u || !win.texture ||
-      win.w != w || win.h != h || (uint64_t)w * h > n / 4u || !win_ensure())
+      win.owner != selected || win.w != w || win.h != h ||
+      (uint64_t)w * h > n / 4u || !win_ensure())
     return false;
   uint32_t stride = win_stride(w);
   uint64_t size = (uint64_t)stride * h;

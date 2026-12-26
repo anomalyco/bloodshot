@@ -41,21 +41,6 @@ uint64_t bloodshot_canvas_filtered(
 uint64_t bloodshot_cinema_last_gpu_ns(void) { return 0; } // CPU reference pass, no GPU timestamp
 
 #if defined(_WIN32)
-uint64_t bloodshot_canvas_try_batch(
-    const void *, uint64_t, const void *, uint64_t, const void *, uint64_t,
-    uint64_t, const uint64_t *, uint64_t) {
-  return 0;
-}
-
-uint64_t bloodshot_canvas_select(uint32_t slot) { return slot == 0; }
-void bloodshot_canvas_release_children(void) {}
-uint64_t bloodshot_canvas_bind_child(uint32_t, uint64_t, uint64_t) { return 0; }
-uint64_t bloodshot_canvas_luts(const float *, uint64_t len) { return len == 0; }
-uint64_t bloodshot_canvas_surfaces(const float *, uint64_t len) { return len == 0; }
-uint64_t bloodshot_canvas_arm_adjustment(
-    float, int32_t, const float *, uint64_t, const float *, uint64_t, uint32_t) {
-  return 0;
-}
 uint64_t bloodshot_exr_plate_open_seq(uint32_t, int64_t, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t) { return 0; }
 uint64_t bloodshot_exr_plate_open_stream(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
   const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, int64_t, uint64_t, const uint32_t *,
