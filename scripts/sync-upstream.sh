@@ -25,9 +25,13 @@ while [[ $# -gt 0 ]]; do
 done
 BLOOD_RAW="${BLOOD_REPO:-../blood}"
 BLOOD_DIR=""
-if [[ "$BLOOD_RAW" = /* ]]; then
-  if [[ -d "$BLOOD_RAW" ]]; then
-    BLOOD_DIR="$BLOOD_RAW"
+if [[ "$BLOOD_RAW" = /* || "$BLOOD_RAW" = [A-Za-z]:* ]]; then
+  BLOOD_CAND="$BLOOD_RAW"
+  if [[ "$BLOOD_CAND" = [A-Za-z]:* ]] && command -v cygpath >/dev/null 2>&1; then
+    BLOOD_CAND="$(cygpath -u "$BLOOD_CAND")"
+  fi
+  if [[ -d "$BLOOD_CAND" ]]; then
+    BLOOD_DIR="$BLOOD_CAND"
   fi
 elif ! BLOOD_DIR="$(cd "$ROOT" && [[ -d "$BLOOD_RAW" ]] && cd -- "$BLOOD_RAW" && pwd)"; then
   BLOOD_DIR=""
@@ -37,7 +41,7 @@ if [[ -z "$BLOOD_DIR" ]]; then
   if [[ "$UPDATE_PIN" -eq 1 ]]; then
     msg="$msg (--update requires a git checkout)"
   else
-    msg="$msg; for pinned packages see docs/setup.md (./scripts/bloodshot setup on Apple Silicon or Linux x86-64)"
+    msg="$msg; for pinned packages see docs/setup.md (./scripts/bloodshot setup)"
   fi
   printf '%s\n' "$msg" >&2
   exit 1
@@ -85,7 +89,10 @@ for d in "${TOP_DIRS[@]}"; do
   mkdir -p "$ROOT/pkg/$d"
   # Only the library batches are copied: each package's own unit suite stays upstream, so
   # `bloodshot check` does not run the package suites a second time.
-  rsync -a --exclude 'tests/' --exclude '*_tests.blood' "$BLOOD_DIR/pkg/$d/" "$ROOT/pkg/$d/"
+  cp -R "$BLOOD_DIR/pkg/$d/." "$ROOT/pkg/$d/"
+  chmod -R u+w "$ROOT/pkg/$d" 2>/dev/null || true
+  find "$ROOT/pkg/$d" -type d -name tests -prune -exec rm -rf {} +
+  find "$ROOT/pkg/$d" -type f -name '*_tests.blood' -exec rm -f {} +
 done
 # Drop unused nested packages so only the 15 workspace members remain.
 rm -rf "$ROOT/pkg/abi/export_tests" "$ROOT/pkg/math/tex" \
@@ -113,11 +120,18 @@ for p in "${PACKAGES[@]}"; do
 done
 # Keep package files read-only, but leave directories user-writable so rm -rf and worktree removal succeed.
 find "$ROOT/pkg" -type d -exec chmod u+w {} +
-find "$ROOT/pkg" -type f -exec chmod a-w {} +
+case "${OSTYPE:-$(uname -s 2>/dev/null || echo unknown)}" in
+  msys*|cygwin*|win32|MINGW*|MSYS*|CYGWIN*) ;;
+  *) find "$ROOT/pkg" -type f -exec chmod a-w {} + ;;
+esac
 rm -rf "$ROOT/.blood/store" "$ROOT/.blood/store-main"
 chmod -R u+w "$ROOT/.blood/std-store" 2>/dev/null || true
 rm -rf "$ROOT/.blood/std-store"
-STD_BUNDLE="$(dirname "$(bs_resolve_blood_canon "$BLOOD")")/std-store"
+BLOOD_BIN_DIR="$(dirname "$(bs_resolve_blood_canon "$BLOOD")")"
+STD_BUNDLE="$BLOOD_BIN_DIR/std-store"
+if [[ ! -d "$STD_BUNDLE" && -d "$BLOOD_BIN_DIR/../share/blood/std-store" ]]; then
+  STD_BUNDLE="$BLOOD_BIN_DIR/../share/blood/std-store"
+fi
 if [[ -d "$STD_BUNDLE" ]]; then
   cp -R "$STD_BUNDLE" "$ROOT/.blood/std-store"
 else

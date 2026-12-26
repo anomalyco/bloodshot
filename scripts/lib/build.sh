@@ -114,6 +114,59 @@ frames_workspace() {
   unset BLOOD_DB
 }
 
+# Delay-load wgpu-native and FFmpeg (plus dynamic zlib if staged) so pure test
+# workers and CLI flags like --version/--help run with only System32 on PATH.
+# Requires short-format FFmpeg import libs (from windows-setup.ps1 via llvm-dlltool)
+# and /DEFAULTLIB:delayimp.lib for std-only packages such as tools/.
+win_delayload_env() {
+  [[ $WINDOWS == 1 ]] || return 0
+  local bin_dir="$ROOT/target/win/bin"
+  local -a dlls=()
+  local pat f base found_ff=0
+  if [[ -f "$bin_dir/wgpu_native.dll" ]]; then
+    dlls+=("wgpu_native.dll")
+  fi
+  for pat in 'avformat-*.dll' 'avcodec-*.dll' 'avutil-*.dll' 'swscale-*.dll' 'swresample-*.dll'; do
+    for f in "$bin_dir"/$pat; do
+      [[ -f "$f" ]] || continue
+      dlls+=("${f##*/}")
+      found_ff=1
+    done
+  done
+  if [[ $found_ff -eq 0 && ! -d "$bin_dir" ]]; then
+    dlls+=("wgpu_native.dll" "avformat-62.dll" "avcodec-62.dll" "avutil-60.dll" "swscale-9.dll")
+  fi
+  for base in zlib1.dll zlib.dll; do
+    [[ -f "$bin_dir/$base" ]] && dlls+=("$base")
+  done
+  [[ ${#dlls[@]} -gt 0 ]] || return 0
+  local flags="" d
+  for d in "${dlls[@]}"; do
+    case " ${LINK:-} " in
+      *" /DELAYLOAD:$d "*) ;;
+      *) flags="${flags:+$flags }/DELAYLOAD:$d" ;;
+    esac
+  done
+  case " ${LINK:-} " in
+    *" /DEFAULTLIB:delayimp.lib "*) ;;
+    *) flags="${flags:+$flags }/DEFAULTLIB:delayimp.lib" ;;
+  esac
+  if [[ -n "$flags" ]]; then
+    export LINK="${LINK:+$LINK }$flags"
+  fi
+  # Keep MSYS2 from rewriting /DELAYLOAD: or /DEFAULTLIB: flags as Windows paths.
+  local excl="${MSYS2_ENV_CONV_EXCL:-}"
+  if [[ "$excl" != "*" ]]; then
+    local var
+    for var in LINK _LINK_; do
+      case ";$excl;" in
+        *";$var;"*) ;;
+        *) excl="${excl:+$excl;}$var" ;;
+      esac
+    done
+    export MSYS2_ENV_CONV_EXCL="$excl"
+  fi
+}
 compile_example() (
   cd "$ROOT"
   lock_compiler
@@ -128,6 +181,7 @@ compile_example() (
   trap 'rm -rf "$stage"; release_compiler_lock' EXIT
   : > "$stage/started"
   if [[ $cmd == frames ]]; then frames_workspace; fi
+  win_delayload_env
   compile_step build "$EXAMPLE_ENTRY" -o "$stage/$EXAMPLE_NAME"
   # clang and lld-link append .exe on Windows whatever -o says.
   built="$stage/$EXAMPLE_NAME"
@@ -196,11 +250,13 @@ build_varispeed() (
   fi
   stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"
   trap 'rm -rf "$stage"; release_compiler_lock' EXIT
-  local runtime=-lm
+  local -a runtime=(-lm)
   # The MSVC CRT has libm but not the compiler helpers for signed 128-bit clocks.
-  if [[ $WINDOWS == 1 ]]; then runtime=--rtlib=compiler-rt; fi
+  if [[ $WINDOWS == 1 ]]; then
+    runtime=(--target=x86_64-pc-windows-msvc -fuse-ld=lld -fms-runtime-lib=dll --rtlib=compiler-rt)
+  fi
   : > "$stage/started"
-  "$cc" -std=c23 -Wall -Wextra -Werror -O3 "$src" "$runtime" -o "$stage/project_varispeed$BIN_SUFFIX"
+  "$cc" -std=c23 -Wall -Wextra -Werror -O3 "$src" "${runtime[@]}" -o "$stage/project_varispeed$BIN_SUFFIX"
   publish_build "$stage/project_varispeed$BIN_SUFFIX" "$bin" "$stage/started" "$src"
   if [[ "$cmd" == warmup ]]; then echo built >&3; fi
 )
@@ -262,12 +318,11 @@ run_test() {
     ln -sfn "$font" "$ROOT/target/linux-face-test.ttf"
   elif [[ $WINDOWS == 1 ]]; then
     mkdir -p "$ROOT/target"
-    cp "$(cygpath -u "$WINDIR")/Fonts/arial.ttf" "$ROOT/target/windows-face-test.ttf"
+    local win_dir="${WINDIR:-${windir:-C:\\Windows}}"
+    cp "$(cygpath -u "$win_dir")/Fonts/arial.ttf" "$ROOT/target/windows-face-test.ttf"
     # Cacheable Blood workers inherit only System32 on PATH. They share
     # a PE with effectful tests but never enter the GPU or FFmpeg code.
-    local delay="/DELAYLOAD:wgpu_native.dll /DELAYLOAD:avformat-62.dll"
-    delay+=" /DELAYLOAD:avcodec-62.dll /DELAYLOAD:avutil-60.dll /DELAYLOAD:swscale-9.dll"
-    export LINK="${LINK:-} $delay"
+    win_delayload_env
   fi
   # Flags pass straight through to `blood test`. With no file/name operands, every
   # `.blood` file under src/ and tools/ (excluding nested standalone workspaces)
@@ -280,7 +335,7 @@ run_test() {
     case "$1" in
       --only) test_only+=("${2:?--only needs a path substring}"); shift 2 ;;
       --only=*) test_only+=("${1#--only=}"); shift ;;
-      -k|--filter|--timeout) test_flags+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
+      -k|--filter|--timeout|--db|--engine) test_flags+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
       -*) test_flags+=("$1"); shift ;;
       *) test_operands+=("$1"); shift ;;
     esac

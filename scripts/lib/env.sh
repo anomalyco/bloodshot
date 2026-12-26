@@ -11,20 +11,24 @@ esac
 BIN_SUFFIX=""
 [[ $WINDOWS == 1 ]] && BIN_SUFFIX=".exe"
 
-# Native Windows tools read Windows paths. MSYS converts an argument that looks like a
-# POSIX path, but never an environment variable, so spell the shared store for them.
+# Native Windows tools read Windows paths. MSYS2 converts single POSIX-path environment
+# variables by default, but MSYS2_ENV_CONV_EXCL can disable that, so pass explicit Windows paths.
+_BS_CALLER_BLOOD_BIN="${BLOOD_BIN:-}"
+_BS_CALLER_BLOOD_STD_STORE="${BLOOD_STD_STORE:-}"
 if [[ $WINDOWS == 1 ]]; then
   BLOODSHOT_NATIVE_ROOT="${BLOODSHOT_NATIVE_ROOT:-$(cygpath -w "$ROOT" 2>/dev/null || printf '%s' "$ROOT")}"
   export BLOODSHOT_NATIVE_ROOT
 fi
 
 # The Windows toolchain lives under target/win: windows-setup.ps1 writes include/, lib/,
-# bin/ (ffmpeg, ffprobe, wgpu, the compiler) and env.sh there. env.sh wins for BLOOD_BIN,
-# CC and WGPU_HOME; the bin directory is on PATH even before env.sh exists.
+# bin/ (ffmpeg, ffprobe, wgpu, the compiler) and env.sh there. Caller-set BLOOD_BIN and
+# BLOOD_STD_STORE always win; the bin directory is on PATH even before env.sh exists.
 if [[ $WINDOWS == 1 ]]; then
   if [[ -f "$ROOT/target/win/env.sh" ]]; then
     # shellcheck disable=SC1091
     source "$ROOT/target/win/env.sh"
+    [[ -n "$_BS_CALLER_BLOOD_BIN" ]] && export BLOOD_BIN="$_BS_CALLER_BLOOD_BIN"
+    [[ -n "$_BS_CALLER_BLOOD_STD_STORE" ]] && export BLOOD_STD_STORE="$_BS_CALLER_BLOOD_STD_STORE"
   fi
   if [[ -d "$ROOT/target/win/bin" ]]; then
     case ":$PATH:" in
@@ -78,16 +82,65 @@ export BLOOD_STD_STORE="${BLOOD_STD_STORE:-${BLOODSHOT_NATIVE_ROOT:-$ROOT}/.bloo
 # Git for Windows has neither flock nor lockf; a lock directory is atomic there.
 COMPILER_LOCK="$ROOT/target/.compiler.lock.d"
 LOCK_HELD=""
+LOCK_TOKEN=""
+win_pid_alive() {
+  local pid="$1" out=""
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  if command -v tasklist >/dev/null 2>&1; then
+    out="$(tasklist //FO CSV //NH //FI "PID eq $pid" 2>/dev/null || true)"
+    [[ "$out" == *"\",\"$pid\",\""* ]]
+    return $?
+  fi
+  return 0
+}
 release_compiler_lock() {
   [[ -n "$LOCK_HELD" ]] || return 0
+  local cur=""
+  if [[ -n "$LOCK_TOKEN" && -f "$COMPILER_LOCK/pid" ]]; then
+    read -r cur < "$COMPILER_LOCK/pid" 2>/dev/null || cur=""
+    cur="${cur%$'\r'}"
+    if [[ "$cur" == "$LOCK_TOKEN" ]]; then
+      rm -f "$COMPILER_LOCK/pid" 2>/dev/null || true
+    fi
+  else
+    rm -f "$COMPILER_LOCK/pid" 2>/dev/null || true
+  fi
   rmdir "$COMPILER_LOCK" 2>/dev/null || true
   LOCK_HELD=""
+  LOCK_TOKEN=""
 }
 lock_compiler() {
   mkdir -p "$ROOT/target"
   if [[ $WINDOWS == 1 ]]; then
-    local waited=0
+    local waited=0 missing_pid=0 owner="" owner_winpid="" stale_dir="" self_msys="" self_win=""
     while ! mkdir "$COMPILER_LOCK" 2>/dev/null; do
+      if (( waited > 0 && waited % 5 == 0 )); then
+        if [[ -f "$COMPILER_LOCK/pid" ]]; then
+          missing_pid=0
+          owner=""
+          read -r owner < "$COMPILER_LOCK/pid" 2>/dev/null || owner=""
+          owner="${owner%$'\r'}"
+          owner_winpid="${owner%% *}"
+          if [[ "$owner_winpid" =~ ^[0-9]+$ ]] && ! win_pid_alive "$owner_winpid"; then
+            stale_dir="$COMPILER_LOCK.stale.${BASHPID:-$$}.$RANDOM"
+            if mv "$COMPILER_LOCK" "$stale_dir" 2>/dev/null; then
+              rm -rf "$stale_dir" 2>/dev/null || true
+              continue
+            fi
+          fi
+        else
+          # Give a concurrent winner a moment to write pid before reclaiming an empty lock dir.
+          missing_pid=$((missing_pid + 1))
+          if (( missing_pid >= 3 )); then
+            stale_dir="$COMPILER_LOCK.stale.${BASHPID:-$$}.$RANDOM"
+            if mv "$COMPILER_LOCK" "$stale_dir" 2>/dev/null; then
+              rm -rf "$stale_dir" 2>/dev/null || true
+              missing_pid=0
+              continue
+            fi
+          fi
+        fi
+      fi
       sleep 0.2
       waited=$((waited + 1))
       if (( waited > 3000 )); then
@@ -95,8 +148,18 @@ lock_compiler() {
         exit 1
       fi
     done
+    self_msys="${BASHPID:-$$}"
+    self_win=""
+    if [[ -r "/proc/$self_msys/winpid" ]]; then
+      read -r self_win < "/proc/$self_msys/winpid" 2>/dev/null || self_win=""
+      self_win="${self_win%$'\r'}"
+    fi
+    LOCK_TOKEN="${self_win:-$self_msys} $self_msys $RANDOM"
+    printf '%s\n' "$LOCK_TOKEN" > "$COMPILER_LOCK/pid"
     LOCK_HELD=1
     trap release_compiler_lock EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
   else
     exec 9>>"$ROOT/target/.compiler.lock"
     if [[ $OSTYPE == linux* ]]; then

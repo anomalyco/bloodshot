@@ -44,22 +44,63 @@ check_examples_layout() {
 
 # src/mac stays in small files: each at most 750 lines, each .m compiled, warnings fatal.
 check_objc() {
-  local bad=0 f n
-  while IFS= read -r f; do
-    n="$(wc -l < "$f" | tr -d ' ')"
-    if (( n > 750 )); then
-      echo "objc: ${f#"$ROOT"/} has $n lines (budget 750); split it along a seam, as avwriter_*_mac.m share avwriter_internal.h" >&2
-      bad=1
-    fi
-    if [[ "$f" == *.h ]] && grep -q -E '^BLOODSHOT_EXPORT\b' "$f"; then
-      echo "objc: ${f#"$ROOT"/} defines BLOODSHOT_EXPORT inside header; promote implementation to a *_mac.m file in c_sources" >&2
-      bad=1
-    fi
-    if [[ "$f" == *.m ]] && ! grep -q -F "\"mac/${f##*/}\"" "$ROOT/src/package.blood"; then
-      echo "objc: ${f#"$ROOT"/} is not in c_sources in src/package.blood, so it is never compiled" >&2
-      bad=1
-    fi
-  done < <(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) | LC_ALL=C sort)
+  local bad=0 stats="" count=0 largest=0 c l
+  stats="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
+      function relpath(p) {
+        return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
+      }
+      function flush() {
+        if (cur == "") return
+        if (lines > largest) largest = lines
+        if (lines > 750) {
+          printf "objc: %s has %d lines (budget 750); split it along a seam, as avwriter_*_mac.m share avwriter_internal.h\n", relpath(cur), lines > "/dev/stderr"
+          bad = 1
+        }
+      }
+      BEGIN {
+        if (ARGC <= 1) exit 0
+        prefix = ENVIRON["ROOT_PREFIX"]
+        pkg_file = ENVIRON["PKG_FILE"]
+        pkg = ""
+        while ((getline pline < pkg_file) > 0) pkg = pkg pline "\n"
+        close(pkg_file)
+        bad = 0; count = 0; largest = 0; cur = ""
+        for (i = 1; i < ARGC; i++) {
+          f = ARGV[i]
+          count++
+          if (f ~ /\.m$/) {
+            b = f
+            sub(/.*\//, "", b)
+            if (index(pkg, "\"mac/" b "\"") == 0) {
+              printf "objc: %s is not in c_sources in src/package.blood, so it is never compiled\n", relpath(f) > "/dev/stderr"
+              bad = 1
+            }
+          }
+        }
+      }
+      FNR == 1 { flush(); cur = FILENAME; lines = 0; is_h = (cur ~ /\.h$/); hdr_exp = 0 }
+      {
+        lines++
+        if (is_h && !hdr_exp && $0 ~ /^BLOODSHOT_EXPORT([^A-Za-z0-9_]|$)/) {
+          printf "objc: %s defines BLOODSHOT_EXPORT inside header; promote implementation to a *_mac.m file in c_sources\n", relpath(cur) > "/dev/stderr"
+          hdr_exp = 1
+          bad = 1
+        }
+      }
+      END {
+        if (ARGC <= 1) exit 0
+        flush()
+        printf "%d %d\n", count, largest
+        exit bad
+      }
+    ')" || bad=1
+  while read -r c l; do
+    [[ -n "$c" ]] || continue
+    count=$((count + c))
+    if (( l > largest )); then largest=$l; fi
+  done <<< "$stats"
   if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/src/package.blood"; then
     echo "objc: c_flags in src/package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
     bad=1
@@ -115,45 +156,76 @@ check_objc() {
     bad=1
   fi
   [[ $bad -eq 0 ]] || return 1
-  local count largest
-  count="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) | wc -l | tr -d ' ')"
-  largest="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -exec wc -l {} + \
-    | grep -v ' total$' | sort -n | tail -1 | awk '{ print $1 }')"
   echo "objc: $count files, largest $largest lines;" \
     "every .m is compiled with -Wall -Wextra -Werror; BLOODSHOT_EXPORT matches macOS externs 1:1"
 }
 
 # Shared Linux and Windows C stays in small files too: each at most 750 lines.
 check_portable_c() {
-  local bad=0 f n count=0 largest=0
-  while IFS= read -r f; do
-    n="$(wc -l < "$f" | tr -d ' ')"
-    count=$((count + 1))
-    if (( n > largest )); then largest=$n; fi
-    if (( n > 750 )); then
-      echo "c: ${f#"$ROOT"/} has $n lines (budget 750); split it along a seam" >&2
-      bad=1
-    fi
-  done < <(find "$ROOT/src/linux" "$ROOT/src/win" -type f \( -name '*.c' -o -name '*.h' \) | LC_ALL=C sort)
+  local bad=0 stats="" count=0 largest=0 c l
+  stats="$(find "$ROOT/src/linux" "$ROOT/src/win" -type f \( -name '*.c' -o -name '*.h' \) -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
+      function relpath(p) {
+        return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
+      }
+      function flush() {
+        if (cur == "") return
+        if (lines > largest) largest = lines
+        if (lines > 750) {
+          printf "c: %s has %d lines (budget 750); split it along a seam\n", relpath(cur), lines > "/dev/stderr"
+          bad = 1
+        }
+      }
+      BEGIN {
+        if (ARGC <= 1) exit 0
+        prefix = ENVIRON["ROOT_PREFIX"]
+        pkg_file = ENVIRON["PKG_FILE"]
+        pkg = ""
+        while ((getline pline < pkg_file) > 0) pkg = pkg pline "\n"
+        close(pkg_file)
+        bad = 0; count = 0; largest = 0; cur = ""
+        for (i = 1; i < ARGC; i++) {
+          f = ARGV[i]
+          count++
+          rel = relpath(f)
+          if (index(rel, "src/win/") == 1 && rel ~ /\.c$/) {
+            wrel = substr(rel, 5)
+            if (index(pkg, "\"" wrel "\"") == 0) {
+              printf "c: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel > "/dev/stderr"
+              bad = 1
+            }
+          }
+        }
+      }
+      FNR == 1 { flush(); cur = FILENAME; lines = 0 }
+      { lines++ }
+      END {
+        if (ARGC <= 1) exit 0
+        flush()
+        printf "%d %d\n", count, largest
+        exit bad
+      }
+    ')" || bad=1
+  while read -r c l; do
+    [[ -n "$c" ]] || continue
+    count=$((count + c))
+    if (( l > largest )); then largest=$l; fi
+  done <<< "$stats"
   [[ $bad -eq 0 ]] || return 1
   echo "c: $count files under src/linux and src/win, largest $largest lines"
 }
 
 # Every batch entry in src/package.blood points at a folder the architecture doc names.
 check_batch_docs() {
-  local bad=0 d count=0
-  while IFS= read -r d; do
-    [[ -n "$d" ]] || continue
-    count=$((count + 1))
-    case "$d" in
-      src/examples/*)
-        if grep -q -F 'src/examples/*/' "$ROOT/ARCHITECTURE.md"; then continue; fi ;;
-    esac
-    if ! grep -q -F "$d" "$ROOT/ARCHITECTURE.md"; then
-      echo "docs: batch entry $d in src/package.blood is not named in ARCHITECTURE.md" >&2
-      bad=1
-    fi
-  done < <(awk '
+  local out
+  [[ -s "$ROOT/ARCHITECTURE.md" ]] || { echo "docs: ARCHITECTURE.md is missing or empty" >&2; return 1; }
+  out="$(LC_ALL=C awk '
+    FNR == NR {
+      arch[++na] = $0
+      if (index($0, "src/examples/*/") > 0) has_ex_glob = 1
+      next
+    }
     /batches:[[:space:]]*\[/ { inside = 1 }
     inside {
       line = $0
@@ -161,12 +233,32 @@ check_batch_docs() {
         p = substr(line, RSTART + 1, RLENGTH - 2)
         line = substr(line, RSTART + RLENGTH)
         sub(/\/\*\.blood$/, "", p)
-        print p
+        if (!(p in seen)) {
+          seen[p] = 1
+          order[++n] = p
+        }
       }
       if (/^[[:space:]]*\][[:space:]]*$/) exit
-    }' "$ROOT/src/package.blood" | LC_ALL=C sort -u)
-  [[ $bad -eq 0 ]] || return 1
-  echo "docs: $count batch entries in src/package.blood are named in ARCHITECTURE.md"
+    }
+    END {
+      bad = 0
+      for (i = 1; i <= n; i++) {
+        d = order[i]
+        if (index(d, "src/examples/") == 1 && has_ex_glob) continue
+        found = 0
+        for (j = 1; j <= na; j++) {
+          if (index(arch[j], d) > 0) { found = 1; break }
+        }
+        if (!found) {
+          printf "docs: batch entry %s in src/package.blood is not named in ARCHITECTURE.md\n", d > "/dev/stderr"
+          bad = 1
+        }
+      }
+      if (bad) exit 1
+      printf "docs: %d batch entries in src/package.blood are named in ARCHITECTURE.md\n", n
+    }
+  ' "$ROOT/ARCHITECTURE.md" "$ROOT/src/package.blood")" || return 1
+  printf '%s\n' "$out"
 }
 
 # Zero-token hygiene guards for bug patterns that must never return.
@@ -207,15 +299,36 @@ check_hygiene() {
 
 # Engine Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
 check_engine_sizes() {
-  local size_bad=0 f total prod
-  while IFS= read -r f; do
-    total="$(wc -l < "$f" | tr -d ' ')"
-    prod="$(awk '/^test "/ { t = 1 } !t { n++ } t && /^}/ { t = 0 } END { print n + 0 }' "$f")"
-    if (( total >= 800 || prod >= 750 )); then
-      echo "size: ${f#"$ROOT"/} has $prod lines outside its tests, $total in all" >&2
-      size_bad=1
-    fi
-  done < <(find "$ROOT/src" -type f -name '*.blood' -not -path "$ROOT/src/examples/*" | LC_ALL=C sort)
+  local size_bad=0
+  find "$ROOT/src" -type f -name '*.blood' -not -path "$ROOT/src/examples/*" -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" awk '
+      function flush(   rel) {
+        if (cur == "") return
+        if (total >= 800 || prod >= 750) {
+          rel = (index(cur, prefix) == 1) ? substr(cur, length(prefix) + 1) : cur
+          printf "size: %s has %d lines outside its tests, %d in all\n", rel, prod, total > "/dev/stderr"
+          bad = 1
+        }
+      }
+      BEGIN {
+        if (ARGC <= 1) exit 0
+        prefix = ENVIRON["ROOT_PREFIX"]
+        cur = ""; bad = 0
+      }
+      FNR == 1 { flush(); cur = FILENAME; total = 0; prod = 0; t = 0 }
+      {
+        total++
+        if ($0 ~ /^test "/) t = 1
+        if (!t) prod++
+        if (t && $0 ~ /^}/) t = 0
+      }
+      END {
+        if (ARGC <= 1) exit 0
+        flush()
+        exit bad
+      }
+    ' || size_bad=1
   [[ $size_bad -eq 0 ]] || return 1
   echo "size: every engine file is inside its budget"
 }
@@ -306,7 +419,7 @@ check_lint() {
   local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
   # Ceiling for public library APIs not yet called by a shipped example film.
   unwired_cap=1022
-  lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 || true)"
+  lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 | tr -d '\r' || true)"
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
     -e 's/^[^ ]+: (warning|advice|error) lint\[([a-z0-9_]+)\].*/\2/p')"
@@ -370,6 +483,10 @@ dag_prefixes() {
   # Blood 0.0.23+ requires BLOOD_CACHE_DIR outside the checkout and mode go-w (mktemp -d is 0700);
   # keeping it in a sibling temp dir ensures rm -rf frees it (no cache auto-eviction yet).
   stage_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-dag-cache.XXXXXX")"
+  local stage_cache_env="$stage_cache"
+  if [[ $WINDOWS == 1 ]]; then
+    stage_cache_env="$(cygpath -w "$stage_cache")"
+  fi
   # pkg/ is synced read-only; make the copy removable.
   trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage" "$stage_cache"; trap - RETURN' RETURN
   mkdir -p "$stage/src"
@@ -407,8 +524,14 @@ dag_prefixes() {
     awk -v keep=$((k + 1)) \
       '/Batch[[:space:]]*\{[[:space:]]*name:/ { if (++seen > keep) next } { print }' \
       "$manifest" > "$stage/src/package.blood"
-    if (cd "$stage" && BLOOD_CACHE_DIR="$stage_cache" "$BLOOD" check src/) > "$log" 2>&1; then
-      echo "dag: [$order] compiles alone, tests included ($(grep -Eo '[0-9]+ definitions checked' "$log" | tail -1))"
+    if (cd "$stage" && BLOOD_CACHE_DIR="$stage_cache_env" "$BLOOD" check src/) > "$log" 2>&1; then
+      local checked
+      checked="$(grep -Eo '[0-9]+ definitions checked' "$log" | tail -1 || true)"
+      if [[ -n "$checked" ]]; then
+        echo "dag: [$order] compiles alone, tests included ($checked)"
+      else
+        echo "dag: [$order] compiles alone, tests included"
+      fi
     else
       echo "dag: backward edge: [$order] does not compile without a later batch:" >&2
       if ! grep -E '^\[(load|check)\] rejected' "$log" | sort -u | sed 's/^/  /' | grep -q .; then
@@ -435,7 +558,7 @@ run_dag() {
   #     names a later batch cannot compile without it, so a clean run is 0 backward edges
   #     across all of src/.
   ensure_loaded
-  (cd "$ROOT" && "$BLOOD" map src --deps --limit 100000 2>&1) | awk '
+  (cd "$ROOT" && "$BLOOD" map src --deps --limit 100000 2>&1) | tr -d '\r' | awk '
     FNR == NR && /Batch[[:space:]]*\{[[:space:]]*name:/ {
       match($0, /name:[[:space:]]*"[^"]+"/)
       nm = substr($0, RSTART, RLENGTH)

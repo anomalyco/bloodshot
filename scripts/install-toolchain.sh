@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VER="0.0.23"
 BLOOD_SHA="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
-# Keep in sync with bloodPkg.source.sha256 in thorn.js.
+# Keep in sync with bloodPkg.source.sha256 in thorn.js and $BloodSrcSha256 in scripts/windows-setup.ps1.
 EXPECTED_SRC_SHA256="c60354962c04f70e8a442c07977edf244d5383e2d626469df023f9e4fc55b4f9"
 REV="${VER}-${BLOOD_SHA:0:9}"
 TAG="v${VER}"
@@ -25,6 +25,10 @@ case "$*" in
   *) echo "usage: $0 [--no-pkg]" >&2; exit 2 ;;
 esac
 
+IS_WIN=0
+ARCHIVE_EXT="tar.gz"
+BIN_NAME="blood"
+STD_REL="bin/std-store"
 case "$(uname -sm)" in
   "Darwin arm64")
     HOST=macos-arm64
@@ -38,11 +42,32 @@ case "$(uname -sm)" in
     HOST=linux-arm64
     EXPECTED_SHA256="d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
     ;;
+  MINGW*\ x86_64|MSYS*\ x86_64|CYGWIN*\ x86_64)
+    HOST=windows-x86_64
+    IS_WIN=1
+    ARCHIVE_EXT="zip"
+    BIN_NAME="blood.exe"
+    STD_REL="share/blood/std-store"
+    EXPECTED_SHA256="5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+    ;;
   *)
     printf 'install-toolchain.sh: no bundle for %s; see docs/setup.md for supported platforms\n' "$(uname -sm)" >&2
     exit 1
     ;;
 esac
+
+is_link_or_junction() {
+  [[ -L "$1" ]] && return 0
+  if [[ $IS_WIN == 1 && -e "$1" ]] && command -v cygpath >/dev/null 2>&1; then
+    local win_dir="${WINDIR:-${windir:-C:\\Windows}}" fsutil wp
+    fsutil="$(cygpath -u "$win_dir")/System32/fsutil.exe"
+    wp="$(cygpath -w "$1")"
+    if [[ -x "$fsutil" ]] && "$fsutil" reparsepoint query "$wp" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
 
 TOP_DIRS=(abi ui audio color timeline noise math materials motion)
 MEMBERS="$(grep -Eo '"pkg/[a-z0-9_/]+"' "$ROOT/workspace.blood" | tr -d '"')"
@@ -62,7 +87,10 @@ stage_packages_from_src() {
   mkdir -p "$dst_pkg"
   for d in "${TOP_DIRS[@]}"; do
     mkdir -p "$dst_pkg/$d"
-    rsync -a --exclude 'tests/' --exclude '*_tests.blood' "$src_root/pkg/$d/" "$dst_pkg/$d/"
+    cp -R "$src_root/pkg/$d/." "$dst_pkg/$d/"
+    chmod -R u+w "$dst_pkg/$d" 2>/dev/null || true
+    find "$dst_pkg/$d" -type d -name tests -prune -exec rm -rf {} +
+    find "$dst_pkg/$d" -type f -name '*_tests.blood' -exec rm -f {} +
   done
   rm -rf "$dst_pkg/abi/export_tests" "$dst_pkg/math/tex" \
     "$dst_pkg/ui/android" "$dst_pkg/ui/app" "$dst_pkg/ui/desktop" "$dst_pkg/ui/examples" \
@@ -86,10 +114,14 @@ stage_packages_from_src() {
 }
 
 download() {
-  local name="blood-${VER}-${HOST}.tar.gz"
+  local name="blood-${VER}-${HOST}.${ARCHIVE_EXT}"
   local url="https://github.com/${REPO}/releases/download/${TAG}/${name}"
   local src_url="https://github.com/${REPO}/archive/${BLOOD_SHA}.tar.gz"
   local tmp_base="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+  if [[ $IS_WIN == 1 ]]; then
+    tmp_base="${RUNNER_TEMP:-${TMPDIR:-${TEMP:-/tmp}}}"
+    tmp_base="$(cygpath -u "$tmp_base")"
+  fi
   mkdir -p "$tmp_base"
   TMP_DL="$(mktemp -d "${tmp_base%/}/bloodshot-tc.XXXXXX")"
   local archive="$TMP_DL/$name"
@@ -110,9 +142,22 @@ download() {
     exit 1
   fi
 
-  mkdir -p "$STAGE/toolchain/bin"
-  tar -xzf "$archive" -C "$STAGE/toolchain/bin"
-  chmod +x "$STAGE/toolchain/bin/blood"
+  local win_tar=""
+  if [[ "$ARCHIVE_EXT" == "zip" ]]; then
+    local win_dir="${WINDIR:-${windir:-C:\\Windows}}"
+    win_tar="$(cygpath -u "$win_dir")/System32/tar.exe"
+    if [[ ! -x "$win_tar" ]]; then
+      echo "install-toolchain.sh: missing $win_tar to extract $name" >&2
+      exit 1
+    fi
+    # The official Windows .zip lays out bin/blood.exe and share/blood/std-store/.
+    mkdir -p "$STAGE/toolchain"
+    "$win_tar" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$STAGE/toolchain")"
+  else
+    mkdir -p "$STAGE/toolchain/bin"
+    tar -xzf "$archive" -C "$STAGE/toolchain/bin"
+    chmod +x "$STAGE/toolchain/bin/blood"
+  fi
 
   printf 'Downloading pinned pkg/ snapshot (%s) from %s...\n' "${BLOOD_SHA:0:9}" "$REPO" >&2
   curl -fsSL --proto '=https' --tlsv1.2 -o "$src_archive" "$src_url"
@@ -124,11 +169,15 @@ download() {
   local prefix="blood-${BLOOD_SHA}"
   local extract_paths=()
   for d in "${TOP_DIRS[@]}"; do extract_paths+=("$prefix/pkg/$d"); done
-  tar -xzf "$src_archive" -C "$TMP_DL/src" "${extract_paths[@]}"
+  if [[ -n "$win_tar" ]]; then
+    "$win_tar" -xzf "$(cygpath -w "$src_archive")" -C "$(cygpath -w "$TMP_DL/src")" "${extract_paths[@]}"
+  else
+    tar -xzf "$src_archive" -C "$TMP_DL/src" "${extract_paths[@]}"
+  fi
   stage_packages_from_src "$TMP_DL/src/$prefix" "$STAGE/toolchain/pkg"
   find "$STAGE/toolchain/pkg" -type d -exec chmod u+w {} +
 
-  if [[ ! -s "$STAGE/toolchain/bin/std-store/sysroot.k2" ]] || ! has_packages "$STAGE/toolchain"; then
+  if [[ ! -x "$STAGE/toolchain/bin/$BIN_NAME" || ! -s "$STAGE/toolchain/$STD_REL/sysroot.k2" ]] || ! has_packages "$STAGE/toolchain"; then
     echo "install-toolchain.sh: incomplete toolchain archive" >&2
     exit 1
   fi
@@ -148,15 +197,15 @@ TMP_DL=""
 trap 'rm -rf "$STAGE" ${TMP_DL:+"$TMP_DL"}' EXIT
 
 if [[ $COPY_PKG == 1 && ( -e "$ROOT/pkg" || -L "$ROOT/pkg" ) ]]; then
-  if [[ -L "$ROOT/pkg" ]] || ! has_packages "$ROOT"; then
+  if is_link_or_junction "$ROOT/pkg" || ! has_packages "$ROOT"; then
     echo "install-toolchain.sh: existing pkg/ is incomplete or a symlink. Move it aside and rerun setup, or use --no-pkg." >&2
     exit 1
   fi
   COPY_PKG=0
 fi
 
-if [[ ! -x "$DEST/bin/blood" || ! -s "$DEST/bin/std-store/sysroot.k2" ||
-      ! -f "$DEST/.sha256" || "$(cat "$DEST/.sha256")" != "$EXPECTED_SHA256" ]] || ! has_packages "$DEST"; then
+if [[ ! -x "$DEST/bin/$BIN_NAME" || ! -s "$DEST/$STD_REL/sysroot.k2" ||
+      ! -f "$DEST/.sha256" || "$(tr -d '\r' < "$DEST/.sha256")" != "$EXPECTED_SHA256" ]] || ! has_packages "$DEST"; then
   download
 fi
 
