@@ -110,12 +110,23 @@ typedef struct BsD2DFactoryVtbl {
                                                  ID2D1PathGeometry **);
 } BsD2DFactoryVtbl;
 
+static const GUID bs_iid_unknown = {
+    0x00000000u, 0x0000u, 0x0000u,
+    {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID bs_iid_tess_sink = {
+    0x2CD906C1u, 0x12E2u, 0x11DCu,
+    {0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9}};
+
 static HRESULT STDMETHODCALLTYPE bs_tess_qi(BsTessSink *This, REFIID riid,
                                             void **ppv) {
-  (void)riid;
   if (!ppv) return E_POINTER;
-  *ppv = This;
-  return S_OK;
+  if (riid && (IsEqualIID(riid, &bs_iid_unknown) ||
+               IsEqualIID(riid, &bs_iid_tess_sink))) {
+    *ppv = This;
+    return S_OK;
+  }
+  *ppv = NULL;
+  return E_NOINTERFACE;
 }
 static ULONG STDMETHODCALLTYPE bs_tess_addref(BsTessSink *This) {
   (void)This;
@@ -172,16 +183,22 @@ static _Thread_local void *bs_d2d_factory;
 
 static void *bs_d2d(void) {
   if (bs_d2d_factory) return bs_d2d_factory;
-  HMODULE dll = LoadLibraryW(L"d2d1.dll");
+  HMODULE dll =
+      LoadLibraryExW(L"d2d1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!dll) return NULL;
   BsD2DCreateFactoryFn create =
       (BsD2DCreateFactoryFn)(void *)GetProcAddress(dll, "D2D1CreateFactory");
-  if (!create) return NULL;
+  if (!create) {
+    FreeLibrary(dll);
+    return NULL;
+  }
   void *factory = NULL;
   if (FAILED(create(0 /* D2D1_FACTORY_TYPE_SINGLE_THREADED */,
                     &bs_iid_d2d_factory, NULL, &factory)) ||
-      !factory)
+      !factory) {
+    FreeLibrary(dll);
     return NULL;
+  }
   bs_d2d_factory = factory;
   return factory;
 }

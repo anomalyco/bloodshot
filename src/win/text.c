@@ -1,8 +1,9 @@
 // Windows text metrics and shaping for bloodshot (src/win/text.c).
 //
 // Owns the TextMetricsHost surface on Windows with native DirectWrite:
-//   - font_register_slice maps a .ttf/.otf/.ttc file path into user slot 16..255
-//     (IDWriteFontFile -> IDWriteFontFace); a directory or unreadable file is rejected.
+//   - font_register_slice maps a .ttf/.otf/.ttc/.otc file path (with optional #PostScriptName)
+//     into user slot 16..255 (IDWriteFontFile -> IDWriteFontFace); directories, unreadable files,
+//     and missing or ambiguous PostScript names are rejected without changing the slot.
 //   - text_metrics_buf is DWRITE_FONT_METRICS at the same 1/16 pt size bucket the Linux
 //     (FreeType) and macOS (CoreText) hosts use: ascent, descent, leading, cap height,
 //     x height, in points.
@@ -162,7 +163,7 @@ static void bs_init_defaults(void) {
 }
 
 // The Linux host's size bucket: whole 1/16 pt under 16 pt, then 1/8, 1/4, 1/2.
-float bs_win_size(float pt) {
+static float bs_win_size(float pt) {
   unsigned units = (unsigned)lroundf(pt * 16.0f);
   unsigned step = units < 256 ? 1u : units < 512 ? 2u : units < 1024 ? 4u : 8u;
   return (float)(((units + step / 2) / step) * step) / 16.0f;
@@ -181,42 +182,166 @@ static BsFace *bs_face_slot(uint32_t slot, float size) {
   return f->set ? f : NULL;
 }
 
+#include "text_ink.h"
+
 // ── Registered font files ───────────────────────────────────────────────────────────────────
-// IDWriteFactory3::CreateFontFace is slot 9; dwrite_c.h keeps it opaque, so name the shape.
+#define BS_TTC_MAX_FACES 4096u
+
+// IDWriteFactory3::CreateFontFace is slot 9; IDWriteFontFile::Analyze is slot 5
+// (both verified against Windows SDK 10.0.26100.0).
 typedef HRESULT(STDMETHODCALLTYPE *BsCreateFontFaceFn)(
     IDWriteFactory3 *, int face_type, UINT32 file_count,
     IDWriteFontFile *const *files, UINT32 face_index, int simulations,
     IDWriteFontFace **out);
 
+typedef struct BsFontFileVtblPrefix {
+  DW_IUNKNOWN_VTBL(IDWriteFontFile);
+  void *s3, *s4;
+  HRESULT(STDMETHODCALLTYPE *Analyze)(IDWriteFontFile *, BOOL *supported,
+                                      int *file_type, int *face_type,
+                                      UINT32 *face_count);
+} BsFontFileVtblPrefix;
+
 static bool bs_project_bound[BS_FACE_SLOTS];
 
-// Caller holds the text lock. Only swap the slot once DirectWrite succeeds.
-static bool bs_open_file_face(const WCHAR *wpath, int face_type, uint32_t slot) {
-  uint32_t ok = 0;
-  if (bs_init()) {
-    IDWriteFontFile *file = NULL;
-    IDWriteFontFace *face = NULL;
-    BsCreateFontFaceFn create =
-        (BsCreateFontFaceFn)bs_factory->lpVtbl->slot09_CreateFontFace;
-    if (SUCCEEDED(bs_factory->lpVtbl->CreateFontFileReference(
-            bs_factory, wpath, NULL, &file)) &&
-        file && create &&
-        SUCCEEDED(create(bs_factory, face_type, 1, &file, 0,
-                         0 /* DWRITE_FONT_SIMULATIONS_NONE */, &face)) &&
-        face) {
-      bs_drop_face(&bs_faces[slot]);
-      memset(&bs_faces[slot], 0, sizeof(bs_faces[slot]));
-      bs_faces[slot].face = face;
-      bs_faces[slot].weight = DWRITE_FONT_WEIGHT_REGULAR;
-      bs_faces[slot].style = DWRITE_FONT_STYLE_NORMAL;
-      bs_faces[slot].set = true;
-      face = NULL;
-      ok = 1;
-    }
-    bs_dw_release(face);
-    bs_dw_release(file);
+static uint16_t bs_be16(const uint8_t *p) {
+  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static bool bs_valid_psname(const char *s, size_t len) {
+  if (len == 0 || len > 63) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char b = (unsigned char)s[i];
+    if (b < 33 || b > 126) return false;
+    if (b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}' ||
+        b == '<' || b == '>' || b == '/' || b == '%')
+      return false;
   }
-  return ok != 0;
+  return true;
+}
+
+// Reads the preferred OpenType PostScript name (nameID 6) via TryGetFontTable,
+// using the same platform/encoding ranking as font_collection.blood.
+static bool bs_face_psname(IDWriteFontFace *face, char out[64]) {
+  const BsFaceVtblPrefix *vt = (const BsFaceVtblPrefix *)face->lpVtbl;
+  if (!vt || !vt->TryGetFontTable || !vt->ReleaseFontTable) return false;
+  const void *raw = NULL;
+  UINT32 size = 0;
+  void *ctx = NULL;
+  BOOL exists = FALSE;
+  HRESULT hr = vt->TryGetFontTable(face, 0x656D616Eu /* name */, &raw, &size,
+                                   &ctx, &exists);
+  int best_rank = -1;
+  if (SUCCEEDED(hr) && exists && raw && size >= 6u) {
+    const uint8_t *t = (const uint8_t *)raw;
+    size_t count = bs_be16(t + 2);
+    size_t strings = bs_be16(t + 4);
+    if (6u + 12u * count <= strings && strings <= (size_t)size) {
+      for (size_t i = 0; i < count; i++) {
+        const uint8_t *rec = t + 6u + 12u * i;
+        if (bs_be16(rec + 6) != 6u) continue;
+        uint16_t plat = bs_be16(rec);
+        uint16_t enc = bs_be16(rec + 2);
+        uint16_t lang = bs_be16(rec + 4);
+        size_t rlen = bs_be16(rec + 8);
+        size_t roff = bs_be16(rec + 10);
+        if (roff > (size_t)size - strings ||
+            rlen > (size_t)size - (strings + roff)) {
+          best_rank = -1;
+          break;
+        }
+        if (plat != 0u && plat != 1u && plat != 3u) continue;
+        int rank = (plat == 3u && enc == 1u && lang == 0x0409u) ? 3
+                   : (plat == 3u || plat == 0u)                 ? 2
+                   : (plat == 1u && enc == 0u && lang == 0u)    ? 1
+                                                                : 0;
+        if (rank <= best_rank) continue;
+        bool utf16 = plat == 0u || plat == 3u;
+        if (utf16 && (rlen & 1u)) continue;
+        size_t n = utf16 ? rlen / 2u : rlen;
+        if (n == 0 || n > 63u) continue;
+        const uint8_t *src = t + strings + roff;
+        char tmp[64];
+        bool ascii = true;
+        for (size_t j = 0; j < n; j++) {
+          uint16_t u = utf16 ? bs_be16(src + 2u * j) : src[j];
+          if (u >= 0x80u) { ascii = false; break; }
+          tmp[j] = (char)u;
+        }
+        if (ascii && bs_valid_psname(tmp, n)) {
+          memcpy(out, tmp, n);
+          out[n] = '\0';
+          best_rank = rank;
+        }
+      }
+    }
+  }
+  if (ctx) vt->ReleaseFontTable(face, ctx);
+  return best_rank >= 0;
+}
+
+// Caller holds the text lock. Only swap the slot once DirectWrite succeeds.
+// Pass face_type < 0 to detect via IDWriteFontFile::Analyze, and want_ps != NULL
+// to select the unique face matching an exact OpenType PostScript name.
+static bool bs_open_file_face(const WCHAR *wpath, int face_type,
+                              const char *want_ps, uint32_t slot) {
+  if (!bs_init()) return false;
+  IDWriteFontFile *file = NULL;
+  if (FAILED(bs_factory->lpVtbl->CreateFontFileReference(
+          bs_factory, wpath, NULL, &file)) ||
+      !file)
+    return false;
+  BsCreateFontFaceFn create =
+      (BsCreateFontFaceFn)bs_factory->lpVtbl->slot09_CreateFontFace;
+  const BsFontFileVtblPrefix *fvt = (const BsFontFileVtblPrefix *)file->lpVtbl;
+  UINT32 count = 1;
+  bool ok = create != NULL;
+  if (ok && (face_type < 0 || want_ps)) {
+    BOOL supported = FALSE;
+    int file_type = 0, analyzed_type = 0;
+    if (!fvt || !fvt->Analyze ||
+        FAILED(fvt->Analyze(file, &supported, &file_type, &analyzed_type,
+                            &count)) ||
+        !supported || count == 0 || count > BS_TTC_MAX_FACES) {
+      ok = false;
+    } else if (face_type < 0) {
+      face_type = analyzed_type;
+    }
+  }
+  IDWriteFontFace *chosen = NULL;
+  if (ok && !want_ps) {
+    if (FAILED(create(bs_factory, face_type, 1, &file, 0,
+                      0 /* DWRITE_FONT_SIMULATIONS_NONE */, &chosen)))
+      chosen = NULL;
+  } else if (ok) {
+    for (UINT32 idx = 0; idx < count; idx++) {
+      IDWriteFontFace *cand = NULL;
+      if (FAILED(create(bs_factory, face_type, 1, &file, idx, 0, &cand)) ||
+          !cand)
+        continue;
+      char ps[64];
+      if (bs_face_psname(cand, ps) && strcmp(ps, want_ps) == 0) {
+        if (chosen) {
+          bs_dw_release(cand);
+          bs_dw_release(chosen);
+          chosen = NULL;
+          break;
+        }
+        chosen = cand;
+      } else {
+        bs_dw_release(cand);
+      }
+    }
+  }
+  if (chosen) {
+    bs_drop_face(&bs_faces[slot]);
+    bs_faces[slot].face = chosen;
+    bs_faces[slot].weight = DWRITE_FONT_WEIGHT_REGULAR;
+    bs_faces[slot].style = DWRITE_FONT_STYLE_NORMAL;
+    bs_faces[slot].set = true;
+  }
+  bs_dw_release(file);
+  return chosen != NULL;
 }
 
 uint32_t bloodshot_font_register_slice(const uint8_t *path, uint64_t len,
@@ -224,35 +349,39 @@ uint32_t bloodshot_font_register_slice(const uint8_t *path, uint64_t len,
   if (!path || len == 0 || len >= BS_PATH_CAP || memchr(path, 0, (size_t)len) ||
       slot < BS_FACE_USER || slot >= BS_FACE_SLOTS)
     return 0;
+  char spec[BS_PATH_CAP];
+  memcpy(spec, path, (size_t)len);
+  spec[len] = '\0';
   WCHAR wpath[BS_PATH_CAP];
-  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path,
-                              (int)len, wpath, BS_PATH_CAP - 1);
+  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, spec, -1, wpath,
+                              BS_PATH_CAP);
   if (n <= 0) return 0;
-  wpath[n] = 0;
+  const char *want_ps = NULL;
   DWORD attrs = GetFileAttributesW(wpath);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    // A literal path on disk wins; otherwise split a trailing #PostScriptName.
+    char *hash = strrchr(spec, '#');
+    if (hash && !strchr(hash + 1, '/') && !strchr(hash + 1, '\\')) {
+      size_t ps_len = strlen(hash + 1);
+      if (hash == spec || !bs_valid_psname(hash + 1, ps_len)) return 0;
+      *hash = '\0';
+      want_ps = hash + 1;
+      n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, spec, -1, wpath,
+                              BS_PATH_CAP);
+      if (n <= 0) return 0;
+      attrs = GetFileAttributesW(wpath);
+    }
+  }
   if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
     return 0;
-  // DWRITE_FONT_FACE_TYPE: CFF 0, TRUETYPE 1, OPENTYPE_COLLECTION 2, TYPE1 3.
-  int face_type = 1;
-  HANDLE sniff = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (sniff != INVALID_HANDLE_VALUE) {
-    uint8_t tag[4] = {0, 0, 0, 0};
-    DWORD got = 0;
-    if (ReadFile(sniff, tag, 4, &got, NULL) && got == 4) {
-      if (!memcmp(tag, "OTTO", 4))
-        face_type = 0;
-      else if (!memcmp(tag, "ttcf", 4))
-        face_type = 2;
-      else if (!memcmp(tag, "typ1", 4))
-        face_type = 3;
-    }
-    CloseHandle(sniff);
-  }
+  WCHAR full[BS_PATH_CAP];
+  DWORD flen = GetFullPathNameW(wpath, BS_PATH_CAP, full, NULL);
+  if (!flen || flen >= BS_PATH_CAP) return 0;
   AcquireSRWLockExclusive(&bs_lock);
-  bool ok = !bs_project_bound[slot] && bs_open_file_face(wpath, face_type, slot);
+  bool ok = !bs_project_bound[slot] &&
+            bs_open_file_face(full, -1, want_ps, slot);
   ReleaseSRWLockExclusive(&bs_lock);
-  return ok;
+  return ok ? 1u : 0u;
 }
 
 uint32_t bloodshot_font_face_known(uint32_t slot) {
@@ -264,8 +393,6 @@ uint32_t bloodshot_font_face_known(uint32_t slot) {
 }
 
 #include "text_analysis.h"
-
-#include "text_ink.h"
 
 // A colour or bitmap face (COLR/CBDT/sbix) is drawn by the UI as colour ink, not a path, so
 // animated text reports MissingOutline for it, as the macOS and Linux hosts do for emoji.

@@ -184,8 +184,8 @@ static bool bs_shape_span(BsBuild *b, IDWriteFontFace *face, const WCHAR *w,
     if (ok) {
       hr = bs_analyzer->lpVtbl->GetGlyphPlacements(
           bs_analyzer, w + rs, cmap, tprops, rl, gids, gprops, actual, face,
-          em, FALSE, rtl, &sink.run[si].sa, L"en-us", NULL, NULL, 0, advs,
-          offs);
+          em, FALSE, rtl, &sink.run[si].sa, L"en-us", tnum ? features : NULL,
+          tnum ? ranges : NULL, tnum ? 1u : 0u, advs, offs);
       ok = SUCCEEDED(hr);
     }
     if (ok) {
@@ -195,16 +195,23 @@ static bool bs_shape_span(BsBuild *b, IDWriteFontFace *face, const WCHAR *w,
       UINT16 inv_stack[256];
       UINT16 *inv = NULL;
       if (ok) {
-        if (actual <= 256u) {
-          inv = inv_stack;
-          memset(inv, 0, (size_t)actual * sizeof(UINT16));
+        inv = actual <= 256u ? inv_stack
+                             : malloc((size_t)actual * sizeof(UINT16));
+        if (!inv) {
+          ok = false;
         } else {
-          inv = calloc((size_t)actual, sizeof(UINT16));
-          if (!inv) ok = false;
-        }
-        if (ok) {
+          // rl <= 65535 so every valid ci is < UINT16_MAX; propagate the
+          // preceding cluster onto secondary glyphs of 1-to-many decompositions.
+          memset(inv, 0xFF, (size_t)actual * sizeof(UINT16));
           for (UINT32 ci = rl; ci-- > 0;)
             if ((UINT32)cmap[ci] < actual) inv[cmap[ci]] = (UINT16)ci;
+          UINT16 last = 0;
+          for (UINT32 gi = 0; gi < actual; gi++) {
+            if (inv[gi] == UINT16_MAX)
+              inv[gi] = last;
+            else
+              last = inv[gi];
+          }
         }
       }
       // DirectWrite returns an RTL run in logical order; reverse it so the glyph array is
@@ -365,14 +372,16 @@ static bool bs_plan_spans(const BsFace *f, IDWriteTextAnalysisSource *src,
       const WCHAR *fam = f->family[0] ? f->family : NULL;
       if (bs_fallback &&
           FAILED(bs_fallback->lpVtbl->MapCharacters(
-              bs_fallback, src, pos, wlen - pos, col, fam, f->weight, f->style,
+              bs_fallback, src, pos, end - pos, col, fam, f->weight, f->style,
               DWRITE_FONT_STRETCH_NORMAL, &mapped, &mf, &scale)))
         mapped = 0;
-      if (mapped == 0 || mapped > end - pos) {
+      if (mapped == 0) {
         bs_dw_release(mf);
         mf = NULL;
-        mapped = step;
+        mapped = step <= end - pos ? step : end - pos;
         scale = 1.0f;
+      } else if (mapped > end - pos) {
+        mapped = end - pos;
       }
       IDWriteFontFace *rf = NULL;
       if (mf) {

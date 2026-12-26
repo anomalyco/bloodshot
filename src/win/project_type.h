@@ -68,7 +68,7 @@ static const char *bs_project_bind(HANDLE file, const WCHAR *path, BsProjectFace
   free(bytes);
   if (hash && memcmp(type->digest, hash, 64)) return "font SHA-256 mismatch";
   if (kind < 0) return "expected a standalone OpenType font";
-  if (!bs_open_file_face(path, kind, slot)) return "cannot open font in DirectWrite";
+  if (!bs_open_file_face(path, kind, NULL, slot)) return "cannot open font in DirectWrite";
   if (!bs_static_face(bs_faces[slot].face)) {
     bs_drop_face(&bs_faces[slot]);
     return "expected a static outline font";

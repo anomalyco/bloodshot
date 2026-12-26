@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wchar.h>
 
 static volatile LONG64 pipe_serial;
@@ -58,22 +59,40 @@ uint64_t bloodshot_track_close(uint64_t complete) {
     return code == 0;
 }
 
+// Double any trailing backslashes before the closing quote so Windows CRT argv
+// parsing preserves them literally instead of escaping the quote delimiter.
+static BOOL escape_trailing_backslashes(wchar_t *name, size_t len, size_t cap) {
+    size_t trailing = 0;
+    while (trailing < len && name[len - 1 - trailing] == L'\\') trailing++;
+    if (len + trailing >= cap) return FALSE;
+    for (size_t i = 0; i < trailing; i++) name[len + i] = L'\\';
+    name[len + trailing] = 0;
+    return TRUE;
+}
+
 uint64_t bloodshot_track_open(const uint8_t *path, uint64_t len, uint64_t first, uint64_t end) {
-    if (!path || !len || len > 32767 || reader || first >= end) return 0;
-    wchar_t name[32768], cmd[32768], exe[32768];
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, name, 32767);
-    if (!n || wmemchr(name, 0, n) || wmemchr(name, L'"', n)) return 0;
-    name[n] = 0;
-    DWORD size = SearchPathW(NULL, L"ffmpeg.exe", NULL, 32768, exe, NULL);
-    if (!size || size >= 32768) return 0;
-    if (swprintf(cmd, 32768,
+    enum { BUF_CAP = 32768 };
+    if (!path || !len || len >= BUF_CAP || reader || first >= end) return 0;
+    wchar_t *buf = malloc(3u * (size_t)BUF_CAP * sizeof(wchar_t));
+    if (!buf) return 0;
+    wchar_t *name = buf;
+    wchar_t *cmd = buf + BUF_CAP;
+    wchar_t *exe = buf + 2u * BUF_CAP;
+    uint64_t ret = 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len,
+                                name, BUF_CAP - 1);
+    if (n <= 0 || wmemchr(name, 0, (size_t)n) || wmemchr(name, L'"', (size_t)n)) goto done;
+    if (!escape_trailing_backslashes(name, (size_t)n, BUF_CAP)) goto done;
+    DWORD size = SearchPathW(NULL, L"ffmpeg.exe", NULL, BUF_CAP, exe, NULL);
+    if (!size || size >= BUF_CAP) goto done;
+    if (swprintf(cmd, BUF_CAP,
                  L"ffmpeg.exe -nostdin -v error -xerror -protocol_whitelist file -noautorotate -i \"%ls\" "
                  L"-map 0:v:0 -an -sn -dn -vf trim=start_frame=%llu:end_frame=%llu,format=gray "
                  L"-frames:v %llu -fps_mode passthrough -c:v pgm -f image2pipe pipe:1",
-                 name, first, end, end - first) < 0) return 0;
+                 name, first, end, end - first) < 0) goto done;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     HANDLE writer;
-    if (!create_overlapped_pipe(&reader, &writer, &sa, 65536)) return 0;
+    if (!create_overlapped_pipe(&reader, &writer, &sa, 65536)) goto done;
     HANDLE sink = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               &sa, OPEN_EXISTING, 0, NULL);
     STARTUPINFOW startup = {.cb = sizeof startup, .dwFlags = STARTF_USESTDHANDLES,
@@ -85,11 +104,14 @@ uint64_t bloodshot_track_open(const uint8_t *path, uint64_t len, uint64_t first,
     if (sink != INVALID_HANDLE_VALUE) CloseHandle(sink);
     if (!ok) {
         bloodshot_track_close(0);
-        return 0;
+        goto done;
     }
     CloseHandle(info.hThread);
     process = info.hProcess;
-    return 1;
+    ret = 1;
+done:
+    free(buf);
+    return ret;
 }
 
 // Unit fixtures use the same pipe, including EOF and short reads.
