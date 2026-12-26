@@ -123,12 +123,14 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     uint extBits = (has_mat_ext && ext) ? ext->present_bits : 0u;
     bool painted=has_maps && (o.span.y&kBsPaint)!=0;
     float3 source=0;
+    float2 paintDelta=0;
     float grainPitch=pitch;
     if (painted) {
         uint offset=(o.span.y&kBsCountMask)*((o.span.y&kBsTwoPoses)!=0u ? 2u : 1u);
         device const Vertex *paint=mesh+offset;
         Vertex u=paint[ix[0]], v=paint[ix[1]], w=paint[ix[2]];
         base*=float3(u.p)+(float3(v.p)-float3(u.p))*bc.x+(float3(w.p)-float3(u.p))*bc.y;
+        paintDelta=u.uv+(v.uv-u.uv)*bc.x+(w.uv-u.uv)*bc.y;
         if (has_procedural && (o.finish.y>0 || o.detail.w>0 || (has_mat_ext && (extBits & kExtWear)))) {
             float3 du=float3(v.n)-float3(u.n), dv=float3(w.n)-float3(u.n);
             source=float3(u.n)+du*bc.x+dv*bc.y;
@@ -159,7 +161,18 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     bool inset=survey && o.lamp.y>0;
     bool hasAux=inst && (o.aux_maps.x>0 || o.aux_maps.y>0);
     bool hasExt=has_mat_ext && extBits!=0u;
+    bool useTri=has_mat_ext && ext && (ext->weather_flags & kWeatherTriplanar)!=0u;
+    float triScale=useTri ? ext->triplanar_scale : 0.f;
+    float3 triP=0.f;
     if (has_maps && (any(o.maps.xyz>0) || o.y.w>0 || any(o.pbr.xyz>0) || o.scatter.w>0 || inset || hasAux || hasExt)) {
+        if (useTri) {
+            float3 lp=float3(a.p)+(float3(b.p)-float3(a.p))*bc.x+(float3(c.p)-float3(a.p))*bc.y;
+            float3 org=o.origin.xyz;
+#if MOVING
+            if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
+#endif
+            triP=org+basis*lp;
+        }
         tex=map_uv(a,b,c,basis,uv,o.maps.w,-view,foot);
         coatTex=tex;
         if (hasExt) {
@@ -173,7 +186,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         }
         float effHeight=o.aux_maps.w;
         if (hasExt && (extBits & kExtHeightScale)) effHeight=max(0.f,mask_apply1(bank,ext->height_scale,effHeight,mc));
-        if (has_pom && allowPom && inst && o.aux_maps.z>0 && effHeight>0 && !(has_fiber && o.cone.w==6)) {
+        if (has_pom && allowPom && !useTri && inst && o.aux_maps.z>0 && effHeight>0 && !(has_fiber && o.cone.w==6)) {
             Frame pf=tangent_frame(basis,n,a,b,c);
             tex=pom_uv(bank,o.aux_maps.z,effHeight,tex,basis*(float3(b.p)-float3(a.p)),
                        basis*(float3(c.p)-float3(a.p)),b.uv-a.uv,c.uv-a.uv,o.maps.w,pf.t,pf.b,pf.n,view);
@@ -181,9 +194,11 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             if (effCoat<=.3f) coatTex=tex;
             if (hasExt) mc.tex=tex;
         }
-        if (o.maps.x>0) base*=image_map(bank,o.maps.x,tex,true);
+        if (o.maps.x>0) base*=useTri ? triplanar_map(bank,o.maps.x,triP,n,triScale,pitch,true)
+                                     : image_map(bank,o.maps.x,tex,true);
         if (o.maps.z>0) {
-            float3 finishMap=image_map(bank,o.maps.z,tex,false);
+            float3 finishMap=useTri ? triplanar_map(bank,o.maps.z,triP,n,triScale,pitch,false)
+                                    : image_map(bank,o.maps.z,tex,false);
             rough*=finishMap.r;
             tissue=finishMap.gb;
         }
@@ -192,17 +207,23 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             tissue=float2(saturate(mask_sample1(bank,ext->subsurface,mc)),0.f);
         }
         if (o.pbr.x>0) {
-            float2 orm=image_map(bank,o.pbr.x,tex,false).gb;
+            float2 orm=(useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
+                               : image_map(bank,o.pbr.x,tex,false)).gb;
             rough*=orm.x;
             metallic*=orm.y;
         }
-        if (o.pbr.y>0) emission*=image_map(bank,o.pbr.y,tex,true);
-        if (o.pbr.z>0) metallic*=image_map(bank,o.pbr.z,tex,false).r;
-        if (inst && o.aux_maps.x>0) coatRough*=image_map(bank,o.aux_maps.x,coatTex,false).r;
+        if (o.pbr.y>0) emission*=useTri ? triplanar_map(bank,o.pbr.y,triP,n,triScale,pitch,true)
+                                        : image_map(bank,o.pbr.y,tex,true);
+        if (o.pbr.z>0) metallic*=(useTri ? triplanar_map(bank,o.pbr.z,triP,n,triScale,pitch,false)
+                                         : image_map(bank,o.pbr.z,tex,false)).r;
+        if (inst && o.aux_maps.x>0) coatRough*=(useTri ? triplanar_map(bank,o.aux_maps.x,triP,n,triScale,pitch,false)
+                                                       : image_map(bank,o.aux_maps.x,coatTex,false)).r;
         if (inst && o.aux_maps.y>0) {
             float aoStr=saturate(o.spec_tint.w);
             if (hasExt && (extBits & kExtAoStrength)) aoStr=saturate(mask_apply1(bank,ext->ao_strength,aoStr,mc));
-            ao=mix(1.f,saturate(image_map(bank,o.aux_maps.y,tex,false).r),aoStr);
+            float aoTex=(useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
+                                : image_map(bank,o.aux_maps.y,tex,false)).r;
+            ao=mix(1.f,saturate(aoTex),aoStr);
         }
         if (hasExt) {
             if (extBits & kExtNormStr) effNormStr=max(0.f,mask_apply1(bank,ext->normal_strength,effNormStr,mc));
@@ -213,6 +234,10 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             if (extBits & kExtWear) effWear=saturate(mask_apply1(bank,ext->wear,effWear,mc));
             if (extBits & kExtWeathering) effWeather=saturate(mask_apply1(bank,ext->weathering,effWeather,mc));
         }
+    }
+    if (painted && (paintDelta.x!=0.f || paintDelta.y!=0.f)) {
+        rough=saturate(rough+paintDelta.x);
+        metallic=saturate(metallic+paintDelta.y);
     }
     if (has_thermal && o.closeX.w==4 && (o.span.y&kBsTwoPoses)) {
         float dry=smoothstep(.014f,.326f,consumed);
@@ -263,10 +288,18 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     float3 delta = 0;
     float baseCoatRough = coatRough;
     if (has_maps && o.maps.y > 0) {
-        float3 normal = image_map(bank,o.maps.y,tex,false)*2-1;
+        float flipY = copysign(1.f,o.pbr.w);
+        float nlen = 1.f;
+        if (useTri) {
+            delta = triplanar_normal_delta(bank,o.maps.y,triP,n,triScale,pitch,flipY,smoothNormal*effNormStr,nlen);
+        } else {
+            float3 normal = image_map(bank,o.maps.y,tex,false)*2-1;
+            nlen = length(normal);
+            normal.y*=flipY;
+            delta = (f.t*normal.x+f.b*normal.y)*(smoothNormal*effNormStr)/max(.1f,normal.z);
+        }
         // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
         // RG16 slope maps swizzle Z=1 (length >= 1), so they stay untouched.
-        float nlen = length(normal);
         if (nlen > .05f && nlen < .999f) {
             float s2 = (1.f - nlen) / nlen;
             float k = min(effNormStr, 1.5f);
@@ -274,21 +307,26 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             rough = sqrt(saturate(rough*rough + var));
             if (!(o.scatter.w > 0)) coatRough = sqrt(saturate(coatRough*coatRough + var));
         }
-        normal.y*=copysign(1.f,o.pbr.w);
-        delta = (f.t*normal.x+f.b*normal.y)*(smoothNormal*effNormStr)/max(.1f,normal.z);
     }
     Frame coatFrame = f;
     if (has_maps && o.scatter.w > 0) {
         float coatStr = effCoatNormStr;
-        float3 cn = image_map(bank,o.scatter.w,coatTex,false)*2-1;
-        float cnlen = length(cn);
+        float flipY = copysign(1.f,o.pbr.w);
+        float cnlen = 1.f;
+        float3 cd;
+        if (useTri) {
+            cd = triplanar_normal_delta(bank,o.scatter.w,triP,n,triScale,pitch,flipY,smoothNormal*coatStr,cnlen);
+        } else {
+            float3 cn = image_map(bank,o.scatter.w,coatTex,false)*2-1;
+            cnlen = length(cn);
+            cn.y*=flipY;
+            cd = (f.t*cn.x+f.b*cn.y)*(smoothNormal*coatStr)/max(.1f,cn.z);
+        }
         if (cnlen > .05f && cnlen < .999f) {
             float cs2 = (1.f - cnlen) / cnlen;
             float ck = min(coatStr, 1.5f);
             coatRough = sqrt(saturate(coatRough*coatRough + cs2*ck*ck));
         }
-        cn.y*=copysign(1.f,o.pbr.w);
-        float3 cd = (f.t*cn.x+f.b*cn.y)*(smoothNormal*coatStr)/max(.1f,cn.z);
         float cs = dot(cd,view);
         if (cs < 0) cd *= min(1.f,.8f*dot(n,view)/(-cs));
         coatFrame = reframe(f, normalize(n+cd));

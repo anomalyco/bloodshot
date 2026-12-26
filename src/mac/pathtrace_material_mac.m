@@ -257,6 +257,7 @@ void bs_trace_mat_ext_clear(BsTrace *frame) {
     frame->matExt.extCount = 0;
     frame->matExt.drawCount = 0;
     frame->matExt.presentUnion = 0;
+    frame->matExt.weatherUnion = 0;
     frame->matExt.maxMediumId = 0;
 }
 
@@ -352,7 +353,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     if (extCount == 0) return true;
 
     const BsMatExt *recs = (const BsMatExt *)exts;
-    uint32_t presentUnion = 0, maxMediumId = 0;
+    uint32_t presentUnion = 0, weatherUnion = 0, maxMediumId = 0;
     for (uint32_t i = 0; i < extCount; ++i) {
         const BsMatExt *e = &recs[i];
         if ((e->present_bits & ~(uint32_t)BS_MAT_EXT_PRESENT_MASK) != 0u)
@@ -361,8 +362,33 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "Scene3D MatExt medium_id out of range");
         if (e->matte_group > BS_MATTE_GROUP_MAX)
             return bs_trace_err(err, cap, "Scene3D MatExt matte_group out of range (expected 0..3)");
-        if (e->reserved[0] || e->reserved[1])
+        if (e->reserved != 0u)
             return bs_trace_err(err, cap, "Scene3D MatExt reserved word nonzero");
+        if ((e->weather_flags & ~(uint32_t)BS_WEATHER_VALID_MASK) != 0u)
+            return bs_trace_err(err, cap, "Scene3D MatExt reserved weather_flags set");
+        if (!bs_ge0(e->triplanar_scale))
+            return bs_trace_err(err, cap, "Scene3D MatExt triplanar_scale must be finite and >= 0");
+        if (!bs_in(e->ao[0], 0, 1) || !bs_in(e->ao[1], 0, 1) || !bs_in(e->ao[2], 0, 1) || !bs_in(e->ao[3], 0, 1) ||
+            !bs_in(e->mottle[0], 0, 1) || !bs_in(e->mottle[1], 0, 1) || !bs_ge0(e->mottle[2]) || !bs_ge0(e->mottle[3]) ||
+            !bs_in(e->top[0], 0, 1) || !bs_in(e->top[1], 0, 1) || !bs_in(e->top[2], 0, 1) || !bs_in(e->top[3], 0, 1) ||
+            !bs_in(e->grime[0], 0, 1) || !bs_in(e->grime[1], 0, 1) || !bs_in(e->grime[2], 0, 1) || !bs_in(e->grime[3], 0, 1) ||
+            !bs_ge0(e->weather_params[0]) || !bs_in(e->weather_params[1], 0, 1) ||
+            !bs_ge0(e->weather_params[2]) || !bs_in(e->weather_params[3], 0, 1) ||
+            !isfinite(e->grime_base_y) || !bs_in(e->top_threshold, -1, 1) || !bs_ge0(e->streak_scale))
+            return bs_trace_err(err, cap, "Scene3D MatExt weathering parameter out of range");
+        const uint32_t wantWeather =
+            ((e->ao[3] > 0.f && e->weather_params[0] > 0.f) ? BS_WEATHER_AO : 0u) |
+            ((e->mottle[0] > 0.f || e->mottle[1] > 0.f || e->mottle[2] > 0.f) ? BS_WEATHER_MOTTLE : 0u) |
+            ((e->top[3] > 0.f) ? BS_WEATHER_TOP : 0u) |
+            (((e->grime[3] > 0.f && e->weather_params[2] > 0.f) || e->weather_params[3] > 0.f) ? BS_WEATHER_GRIME : 0u) |
+            ((e->triplanar_scale > 0.f) ? BS_WEATHER_TRIPLANAR : 0u);
+        if (e->weather_flags != wantWeather)
+            return bs_trace_err(err, cap, "Scene3D MatExt weather_flags mismatch");
+        if ((wantWeather & (BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME)) && !(e->mottle[3] > 0.f))
+            return bs_trace_err(err, cap, "Scene3D MatExt weathering scale must be > 0");
+        if (e->weather_params[3] > 0.f && !(e->streak_scale > 0.f))
+            return bs_trace_err(err, cap, "Scene3D MatExt weathering streak_scale must be > 0");
+        weatherUnion |= wantWeather;
         if (e->medium_id > maxMediumId) maxMediumId = e->medium_id;
         uint32_t actual = 0;
         for (unsigned k = 0; k < BS_MAT_EXT_SLOTS; ++k) {
@@ -419,6 +445,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     frame->matExt.extCount = extCount;
     frame->matExt.drawCount = drawCount;
     frame->matExt.presentUnion = presentUnion;
+    frame->matExt.weatherUnion = weatherUnion;
     frame->matExt.maxMediumId = maxMediumId;
     return true;
 }

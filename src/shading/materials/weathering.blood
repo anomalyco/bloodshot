@@ -1,0 +1,305 @@
+/// Shader-time procedural weathering (`Weathering`) and pure-Blood vertex
+/// curvature wear baking (`WearOptions`, `bake_mesh_wear`).
+///
+/// `Weathering` packs into the deduplicated `MatExt` side-table so the
+/// 104-float draw record stays unchanged and default scenes emit zero words.
+namespace bloodshot
+
+priv const WEATHER_FLAG_AO: u32 = 1u32 << 0u32
+priv const WEATHER_FLAG_MOTTLE: u32 = 1u32 << 1u32
+priv const WEATHER_FLAG_TOP: u32 = 1u32 << 2u32
+priv const WEATHER_FLAG_GRIME: u32 = 1u32 << 3u32
+priv const WEATHER_FLAG_TRIPLANAR: u32 = 1u32 << 4u32
+
+/// Shader-time, UV-free procedural weathering and short-range ray-traced
+/// crevice AO attached to `Material3D.weather` (MetalRT `MatExt` side-table).
+/// All-default `Weathering {}` emits zero side-table words and is a strict
+/// bit-identical no-op.
+pub struct Weathering {
+    /// Short-range ray-traced crevice AO strength in `[0, 1]` (`0.0` fires no AO rays).
+    /// Separate from `Material3D.ao_strength`, which scales the baked 2D `ao_map`.
+    pub ao_strength: f32 = 0.0
+    /// Crevice AO ray reach in world-space scene units (e.g. `0.15` for 15 cm corners).
+    pub ao_radius: f32 = 0.15
+    /// Linear RGB multiplier blended into occluded crevices (default warm-dark grime).
+    pub ao_color: V3 = V3 { x: 0.06, y: 0.045, z: 0.035 }
+    /// World-space 3-octave 3D noise albedo mottling in `[0, 1]` with subtle warm/cool shift.
+    pub mottle: f32 = 0.0
+    /// World-space 3-octave 3D noise roughness breakup in `[0, 1]`.
+    pub roughness_breakup: f32 = 0.0
+    /// Nonnegative analytic-gradient 3D noise micro-bump (ray-cone band-limited).
+    pub micro_bump: f32 = 0.0
+    /// Spatial frequency of the 3D weathering noise in cycles per scene unit (`> 0`).
+    pub scale: f32 = 1.0
+    /// Up-normal deposit coverage (dust, moss, snow, lichen) in `[0, 1]`.
+    pub top_amount: f32 = 0.0
+    /// Linear RGB albedo of the up-normal deposit (default dry warm dust).
+    pub top_color: V3 = V3 { x: 0.32, y: 0.29, z: 0.24 }
+    /// Roughness of the up-normal deposit in `[0, 1]`.
+    pub top_roughness: f32 = 0.88
+    /// Upward normal `n.y` threshold in `[-1, 1]` where the deposit begins.
+    pub top_threshold: f32 = 0.45
+    /// World-height rising base grime, splashback, or rust coverage in `[0, 1]`.
+    pub grime_amount: f32 = 0.0
+    /// Linear RGB albedo of base grime and vertical rain streaks.
+    pub grime_color: V3 = V3 { x: 0.05, y: 0.045, z: 0.035 }
+    /// World-space Y height span above `grime_base_y` over which base grime fades out.
+    pub grime_height: f32 = 0.6
+    /// World-space Y floor elevation where base grime starts.
+    pub grime_base_y: f32 = 0.0
+    /// Vertical rain/drip-streak coverage on steep faces in `[0, 1]`.
+    pub streak_amount: f32 = 0.0
+    /// Spatial frequency multiplier for vertical rain streaks (`> 0`).
+    pub streak_scale: f32 = 1.0
+}
+
+priv fn weathering_needs_ext(w: Weathering, triplanar_scale: f32) -> bool {
+    // IEEE 754 `NaN != 0.0` is true, so invalid values still reach host validation.
+    triplanar_scale != 0.0 || w.ao_strength != 0.0 || w.mottle != 0.0 ||
+        w.roughness_breakup != 0.0 || w.micro_bump != 0.0 || w.top_amount != 0.0 ||
+        w.grime_amount != 0.0 || w.streak_amount != 0.0
+}
+
+priv fn weathering_flags(w: Weathering, triplanar_scale: f32) -> u32 {
+    let flags = 0u32
+    if w.ao_strength > 0.0 && w.ao_radius > 0.0 { flags = flags | WEATHER_FLAG_AO }
+    if w.mottle > 0.0 || w.roughness_breakup > 0.0 || w.micro_bump > 0.0 {
+        flags = flags | WEATHER_FLAG_MOTTLE
+    }
+    if w.top_amount > 0.0 { flags = flags | WEATHER_FLAG_TOP }
+    if (w.grime_amount > 0.0 && w.grime_height > 0.0) || w.streak_amount > 0.0 {
+        flags = flags | WEATHER_FLAG_GRIME
+    }
+    if triplanar_scale > 0.0 { flags = flags | WEATHER_FLAG_TRIPLANAR }
+    flags
+}
+
+/// Controls for `bake_mesh_wear`, mapping welded-vertex signed curvature into
+/// per-vertex `Paint3D` tint, `roughness_delta`, and `metallic_delta`.
+@derive(Copy)
+pub struct WearOptions {
+    /// Blend weight in `[0, 1]` applied on convex edges and corners.
+    pub edge_strength: f32 = 0.7
+    /// Linear RGB tint in `[0, 1]` blended onto convex edges (multiplies `Material3D.albedo`).
+    pub edge_tint: V3 = V3 { x: 0.92, y: 0.90, z: 0.86 }
+    /// Additive roughness offset in `[-1, 1]` on convex edges (negative polishes).
+    pub edge_roughness: f32 = -0.3
+    /// Additive metallic offset in `[-1, 1]` on convex edges (positive exposes bare metal).
+    pub edge_metallic: f32 = 0.0
+    /// Blend weight in `[0, 1]` applied in concave creases and cavities.
+    pub cavity_strength: f32 = 0.7
+    /// Linear RGB tint in `[0, 1]` blended into concave cavities.
+    pub cavity_tint: V3 = V3 { x: 0.18, y: 0.15, z: 0.12 }
+    /// Additive roughness offset in `[-1, 1]` in concave cavities (positive dulls).
+    pub cavity_roughness: f32 = 0.3
+    /// Additive metallic offset in `[-1, 1]` in concave cavities (negative dulls bare metal).
+    pub cavity_metallic: f32 = -0.5
+    /// Minimum scale-invariant turning curvature before wear or cavity shading begins.
+    pub threshold: f32 = 0.12
+    /// Contrast slope mapping curvature above `threshold` onto `[0, 1]`.
+    pub gain: f32 = 2.5
+}
+
+@derive(Copy, Eq, Hash)
+priv struct WeldKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+priv fn quantize_coord(v: f32, inv_step: f32) -> i64 {
+    if !std.f32.is_finite(v) { return 0i64 }
+    let scaled = std.num.clamp<f32>(v * inv_step, -1.0e12, 1.0e12)
+    std.f32.floor(scaled + 0.5).to_i64()
+}
+
+priv fn clamp_unit(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.num.clamp<f32>(v, 0.0, 1.0)
+}
+
+priv fn clamp_signed(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.num.clamp<f32>(v, -1.0, 1.0)
+}
+
+priv fn accumulate_edge(
+    wa: u64, wb: u64,
+    positions: [V3], normals: [V3],
+    mut sum: Vec<f32>, mut count: Vec<u32>,
+) {
+    if wa == wb { return }
+    let e = positions[wb].sub(positions[wa])
+    let len = e.length()
+    if !(len > 1.0e-8) || !std.f32.is_finite(len) { return }
+    let dn = normals[wb].sub(normals[wa])
+    // Scale-invariant signed turning along the edge: > 0 convex, < 0 concave.
+    let turn = dn.dot(e) / len
+    if !std.f32.is_finite(turn) { return }
+    sum[wa] = sum[wa] + turn
+    count[wa] = count[wa] + 1u32
+    sum[wb] = sum[wb] + turn
+    count[wb] = count[wb] + 1u32
+}
+
+/// Compute deterministic per-vertex `Paint3D` edge wear and concave cavity
+/// darkening from `mesh` topology. Coincident vertices are welded by position
+/// so split-normal hard-edged meshes (such as boxes and extrusions) receive
+/// accurate convex and concave curvature. Each entry keeps `mesh.positions[i]`
+/// as its `Paint3D.source` coordinate.
+pub fn bake_mesh_wear(mesh: Mesh3D, options: WearOptions) -> Vec<Paint3D> {
+    let n = mesh.positions.len()
+    if n == 0 { return [] }
+    let lo = mesh.positions[0]
+    let hi = mesh.positions[0]
+    for i in 1..n {
+        let p = mesh.positions[i]
+        if std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z) {
+            lo = v3(std.num.min<f32>(lo.x, p.x), std.num.min<f32>(lo.y, p.y), std.num.min<f32>(lo.z, p.z))
+            hi = v3(std.num.max<f32>(hi.x, p.x), std.num.max<f32>(hi.y, p.y), std.num.max<f32>(hi.z, p.z))
+        }
+    }
+    let diag = hi.sub(lo).length()
+    let inv_step = if diag > 1.0e-6 && std.f32.is_finite(diag) { 1.0e5 / diag } else { 1.0e5 }
+
+    let table: Map<WeldKey, u32> = Map.new()
+    let weld_of = Vec.with_capacity<u32>(n)
+    let weld_pos: Vec<V3> = []
+    for i in 0..n {
+        let p = mesh.positions[i]
+        let key = WeldKey {
+            x: quantize_coord(p.x - lo.x, inv_step),
+            y: quantize_coord(p.y - lo.y, inv_step),
+            z: quantize_coord(p.z - lo.z, inv_step),
+        }
+        match table.lookup(key) {
+            .Some(id) => weld_of.push(id)
+            .None => {
+                let id = weld_pos.len().to_u32()
+                table.insert(key, id)
+                weld_pos.push(p)
+                weld_of.push(id)
+            }
+        }
+    }
+
+    let nw = weld_pos.len()
+    let smooth_n = Vec.filled<V3>(nw, v3(0.0, 0.0, 0.0))
+    let ntris = mesh.indices.len() / 3
+    for t in 0..ntris {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let w0 = weld_of[i0].to_u64()
+        let w1 = weld_of[i1].to_u64()
+        let w2 = weld_of[i2].to_u64()
+        if w0 == w1 || w1 == w2 || w2 == w0 { continue }
+        let area_n = weld_pos[w1].sub(weld_pos[w0]).cross(weld_pos[w2].sub(weld_pos[w0]))
+        if !std.f32.is_finite(area_n.x) || !std.f32.is_finite(area_n.y) || !std.f32.is_finite(area_n.z) {
+            continue
+        }
+        smooth_n[w0] = smooth_n[w0].add(area_n)
+        smooth_n[w1] = smooth_n[w1].add(area_n)
+        smooth_n[w2] = smooth_n[w2].add(area_n)
+    }
+    for w in 0..nw {
+        let len = smooth_n[w].length()
+        if len > 1.0e-12 && std.f32.is_finite(len) {
+            smooth_n[w] = smooth_n[w].mul(1.0 / len)
+        }
+    }
+
+    let curv_sum = Vec.filled<f32>(nw, 0.0)
+    let curv_cnt = Vec.filled<u32>(nw, 0u32)
+    for t in 0..ntris {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let w0 = weld_of[i0].to_u64()
+        let w1 = weld_of[i1].to_u64()
+        let w2 = weld_of[i2].to_u64()
+        accumulate_edge(w0, w1, weld_pos, smooth_n, mut curv_sum, mut curv_cnt)
+        accumulate_edge(w1, w2, weld_pos, smooth_n, mut curv_sum, mut curv_cnt)
+        accumulate_edge(w2, w0, weld_pos, smooth_n, mut curv_sum, mut curv_cnt)
+    }
+
+    let edge_str = clamp_unit(options.edge_strength)
+    let cav_str = clamp_unit(options.cavity_strength)
+    let thresh = if std.f32.is_finite(options.threshold) && options.threshold > 0.0 { options.threshold } else { 0.0 }
+    let gain = if std.f32.is_finite(options.gain) && options.gain > 0.0 { options.gain } else { 0.0 }
+    let edge_c = v3(clamp_unit(options.edge_tint.x), clamp_unit(options.edge_tint.y), clamp_unit(options.edge_tint.z))
+    let cav_c = v3(clamp_unit(options.cavity_tint.x), clamp_unit(options.cavity_tint.y), clamp_unit(options.cavity_tint.z))
+    let white = v3(1.0, 1.0, 1.0)
+
+    let out = Vec.with_capacity<Paint3D>(n)
+    for i in 0..n {
+        let w = weld_of[i].to_u64()
+        let c = if curv_cnt[w] > 0u32 { curv_sum[w] / curv_cnt[w].to_f32() } else { 0.0 }
+        let edge = clamp_unit((c - thresh) * gain) * edge_str
+        let cav = clamp_unit((-c - thresh) * gain) * cav_str
+        let tint = white.lerp(cav_c, cav).lerp(edge_c, edge)
+        let dr = clamp_signed(cav * options.cavity_roughness + edge * options.edge_roughness)
+        let dm = clamp_signed(edge * options.edge_metallic + cav * options.cavity_metallic)
+        let src = mesh.positions[i]
+        let safe_src = if std.f32.is_finite(src.x) && std.f32.is_finite(src.y) && std.f32.is_finite(src.z) {
+            src
+        } else { v3(0.0, 0.0, 0.0) }
+        out.push(Paint3D { tint, source: safe_src, roughness_delta: dr, metallic_delta: dm })
+    }
+    out
+}
+
+test "bloodshot.weathering: bake_mesh_wear separates flat, convex box, and concave crease" {
+    let opts = WearOptions {
+        edge_strength: 1.0, edge_tint: v3(0.8, 0.9, 1.0), edge_roughness: -0.4, edge_metallic: 0.8,
+        cavity_strength: 1.0, cavity_tint: v3(0.1, 0.1, 0.1), cavity_roughness: 0.4, cavity_metallic: -0.5,
+        threshold: 0.05, gain: 2.0,
+    }
+    // Flat panel has zero curvature everywhere.
+    let flat = bake_mesh_wear(Mesh3D.panel(), opts)
+    assert flat.len() == 4
+    for p in flat {
+        assert p.tint.x == 1.0 && p.tint.y == 1.0 && p.tint.z == 1.0
+        assert p.roughness_delta == 0.0 && p.metallic_delta == 0.0
+    }
+
+    // Split-normal cube corners are strongly convex and deterministic.
+    let cube = Mesh3D.slab(v3(1.0, 1.0, 1.0), 0.0)
+    let cw1 = bake_mesh_wear(cube, opts)
+    let cw2 = bake_mesh_wear(cube, opts)
+    assert cw1.len() == cube.positions.len()
+    for i in 0..cw1.len() {
+        assert cw1[i].roughness_delta < -0.2 && cw1[i].metallic_delta > 0.4
+        assert cw1[i].tint.x < 0.9 && cw1[i].tint.z == 1.0
+        assert cw1[i].roughness_delta == cw2[i].roughness_delta
+        assert cw1[i].metallic_delta == cw2[i].metallic_delta
+    }
+
+    // 90-degree concave L-crease (floor y=0 facing +Y meeting wall x=0 facing +X).
+    let l_mesh = Mesh3D {
+        positions: [
+            v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0), v3(1.0, 0.0, 1.0),
+            v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 1.0),
+        ],
+        normals: [
+            v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0),
+            v3(1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0),
+        ],
+        uvs: Vec.filled<UV3D>(8, UV3D { u: 0.0, v: 0.0 }),
+        indices: [0u32, 1u32, 2u32, 2u32, 1u32, 3u32, 4u32, 5u32, 6u32, 6u32, 5u32, 7u32],
+    }
+    let lw = bake_mesh_wear(l_mesh, opts)
+    assert lw.len() == 8
+    // Seam vertices (0 and 4 are welded) must be darkened, roughened, and identical across the split.
+    assert lw[0].tint.x < 0.7 && lw[0].roughness_delta > 0.1 && lw[0].metallic_delta < -0.1
+    assert lw[0].tint.x == lw[4].tint.x && lw[0].roughness_delta == lw[4].roughness_delta
+
+    // Default Weathering is a strict no-op; active fields set exact flags.
+    assert !weathering_needs_ext(Weathering {}, 0.0)
+    assert weathering_flags(Weathering {}, 0.0) == 0u32
+    let w = Weathering { ao_strength: 0.8, mottle: 0.3, top_amount: 0.5, streak_amount: 0.4 }
+    assert weathering_needs_ext(w, 0.5)
+    assert weathering_flags(w, 0.5) == (WEATHER_FLAG_AO | WEATHER_FLAG_MOTTLE | WEATHER_FLAG_TOP | WEATHER_FLAG_GRIME | WEATHER_FLAG_TRIPLANAR)
+}

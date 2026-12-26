@@ -331,6 +331,83 @@
         delta+=(f.t*(dust-.5f)+f.b*(plasma_noise(27*p)-.5f))*.117f*effWeather;
         rough+=effWeather*(.14f*stain-.19f*pallor);
     }
+    // Layered, UV-free shader-time weathering (MatExt side-table, world space).
+    // Runs before wetness so standing water darkens and pools over weathered stone.
+    if (has_mat_ext && has_weather && ext && (ext->weather_flags & kWeatherLayerMask) != 0u) {
+        uint wf = ext->weather_flags;
+        float3 local = float3(a.p)+(float3(b.p)-float3(a.p))*bc.x+(float3(c.p)-float3(a.p))*bc.y;
+        float3 origin = o.origin.xyz;
+#if MOVING
+        if (o.closeOrigin.w>0) origin = mix(origin,o.closeOrigin.xyz,time);
+#endif
+        float3 wp = origin + basis*local;
+        float sc = max(ext->mottle.w, 1e-4f);
+        if (wf & kWeatherMottle) {
+            float3 q = wp * sc;
+            float fp = pitch * sc;
+            float f0 = 1.f - smoothstep(.25f, .9f, fp);
+            float f1 = 1.f - smoothstep(.25f, .9f, fp * 3.17f);
+            float f2 = 1.f - smoothstep(.25f, .9f, fp * 11.3f);
+            float4 n0 = f0 > 0.f ? rock_noise(q) : float4(0.f);
+            float4 n1 = f1 > 0.f ? rock_noise(q.yzx * 3.17f + .65f * n0.w).zxyw : float4(0.f);
+            float4 n2 = f2 > 0.f ? rock_noise(q.zxy * 11.3f + .45f * n1.w).yzxw : float4(0.f);
+            float val = f0 * .55f * n0.w + f1 * .30f * n1.w + f2 * .15f * n2.w;
+            if (ext->mottle.x > 0.f) {
+                float3 shift = float3(1.f) + ext->mottle.x * (1.15f * val + float3(.08f, .01f, -.09f) * (f0 * n0.w));
+                base = saturate(base * max(float3(.12f), shift));
+            }
+            if (ext->mottle.y > 0.f) {
+                rough = saturate(rough + ext->mottle.y * (.65f * val + .25f * f1 * n1.w));
+            }
+            if (ext->mottle.z > 0.f) {
+                float3 grad = f0 * .35f * n0.xyz + f1 * .45f * n1.xyz + f2 * .55f * n2.xyz;
+                delta -= ext->mottle.z * (grad - n * dot(n, grad));
+                float mb = min(ext->mottle.z, 1.5f);
+                float unres = (1.f - f2 * f2) * .04f * mb * mb;
+                rough = sqrt(saturate(rough * rough + unres));
+            }
+        }
+        if (wf & kWeatherGrime) {
+            float baseMask = 0.f;
+            if (ext->grime.w > 0.f && ext->weather_params.z > 0.f) {
+                float h = (wp.y - ext->grime_base_y) / max(ext->weather_params.z, 1e-4f);
+                float gn = .65f * rock_noise(wp * float3(1.8f, .9f, 1.8f) * sc).w
+                         + .35f * rock_noise(wp * float3(6.1f, 2.7f, 6.1f) * sc).w;
+                baseMask = ext->grime.w * (1.f - smoothstep(0.f, 1.f, h + .55f * gn));
+            }
+            float streakMask = 0.f;
+            if (ext->weather_params.w > 0.f) {
+                float wall = smoothstep(.15f, .65f, 1.f - abs(n.y));
+                if (wall > 0.f) {
+                    float3 sq = wp * float3(6.5f, .38f, 6.5f) * max(ext->streak_scale, 1e-4f);
+                    float s0 = plasma_noise(sq);
+                    float s1 = plasma_noise(sq * float3(2.7f, 1.6f, 2.7f) + float3(0.f, 1.3f * s0, 0.f));
+                    float drip = smoothstep(.46f, .78f, .62f * s0 + .38f * s1);
+                    streakMask = ext->weather_params.w * wall * drip;
+                }
+            }
+            float gm = saturate(baseMask + streakMask * (1.f - baseMask));
+            if (gm > 0.f) {
+                base = mix(base, ext->grime.xyz, gm);
+                rough = mix(rough, max(rough, .86f), gm * .75f);
+                metallic *= 1.f - .85f * gm;
+            }
+        }
+        if (wf & kWeatherTop) {
+            float3 upRaw = n + delta;
+            float upLen2 = dot(upRaw, upRaw);
+            float3 upN = upLen2 > 1e-12f ? upRaw * rsqrt(upLen2) : n;
+            float tn = .6f * rock_noise(wp * 2.3f * sc + float3(13.7f, 0.f, 7.1f)).w
+                     + .4f * rock_noise(wp * 8.9f * sc).w;
+            float tm = ext->top.w * smoothstep(ext->top_threshold - .18f, ext->top_threshold + .18f, upN.y + .42f * tn);
+            if (tm > 0.f) {
+                base = mix(base, ext->top.xyz, tm);
+                rough = mix(rough, ext->weather_params.y, tm);
+                metallic *= 1.f - tm;
+                delta *= 1.f - .35f * tm;
+            }
+        }
+    }
     // A waterline, not a second layer of dark paint. A continuous world
     // height field fills the lower patches across tile boundaries. A linear
     // image mask can supply a surveyed shoreline instead. Preserve the dry
@@ -349,7 +426,8 @@
         bool needExtent=o.y.w<=0 && n.y>.85f;
         float grit=(needExtent || seam>.42f) ? plasma_noise(q*57) : 0.f;
         float mask=0.f;
-        if (o.y.w>0) mask=o.x.w*image_map(bank,o.y.w,tex,false).r;
+        if (o.y.w>0) mask=o.x.w*(useTri ? triplanar_map(bank,o.y.w,world,n,triScale,pitch,false).r
+                                         : image_map(bank,o.y.w,tex,false).r);
         else if (needExtent) {
             float extent=.65f*plasma_noise(q+.12f*seam)+.21f*seam+.10f*plasma_noise(q*19)+.04f*grit;
             mask=smoothstep(extent-.021f,extent+.021f,o.x.w)*smoothstep(.85f,.98f,n.y);

@@ -201,6 +201,7 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
   Surface s={f,f,r.o+r.d*h.t,t.a+h.u*t.ab+h.v*t.ac,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,m->emit.w,0,1.f,width,front,n,
       {1,0},{0,0}};
   Domain d={};
+  float paint_dr=0.f,paint_dm=0.f;
   if (span.count&PaintBit) {
     size_t offset=8*pose_vertices(span.count);
     V tint=load3(a+offset);
@@ -208,6 +209,8 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
     d.p=load3(a+offset+3);
     d.ab=load3(b+offset+3)-d.p; d.ac=load3(c+offset+3)-d.p;
     d.p+=h.u*d.ab+h.v*d.ac;
+    paint_dr=a[offset+6]+h.u*(b[offset+6]-a[offset+6])+h.v*(c[offset+6]-a[offset+6]);
+    paint_dm=a[offset+7]+h.u*(b[offset+7]-a[offset+7])+h.v*(c[offset+7]-a[offset+7]);
   }
   if (m->finish.w==-1 && !m->maps.x) s.base*=st.x;
   // The projected stratum belongs only to the measured image: leave
@@ -238,6 +241,10 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
   if (m->pbr.z) s.metal*=read_map(w,m->pbr.z,false,uv).x;
   if (inst && m->aux_maps.x) s.coat_rough=sat(s.coat_rough*read_map(w,m->aux_maps.x,false,coat_uv).x);
   if (inst && m->aux_maps.y) s.ao=lerp(1.f,sat(read_map(w,m->aux_maps.y,false,uv).x),sat(m->spec_tint.w));
+  if (paint_dr!=0.f || paint_dm!=0.f) {
+    s.rough=sat(s.rough+paint_dr);
+    s.metal=sat(s.metal+paint_dm);
+  }
   if (m->finish.w==0 && m->cone.w==6) {
     strand(&s,hit,-r.d,time);
     return s;
