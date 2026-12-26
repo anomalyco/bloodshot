@@ -204,7 +204,7 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
         return bs_mat_fail(reason, cap,
             kind == 5 ? "spot visibility mode=%g must be in [0, 1] or 2" : "transmission=%g out of [0, 1]", o->lamp.w);
     }
-    if (o->lamp.z && kind != 5 && kind != BS_DRAW_POINT_LIGHT) {
+    if (o->lamp.z && kind != 5 && kind != BS_DRAW_DIRECTIONAL && kind != BS_DRAW_POINT_LIGHT) {
         if (kind != 0)
             return bs_mat_fail(reason, cap, "diffuse_transmission=%g requires ordinary instance (kind=%g)", o->lamp.z, kind);
         if (o->lamp.z < 0) {

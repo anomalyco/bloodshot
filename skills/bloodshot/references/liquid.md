@@ -44,3 +44,26 @@ Expect an empty mesh at 0.2 and a connected patch later. Skip empty meshes. Bake
 5. Use `WavePatch3D` for short traveling ripples, sharing one boundary and one optical thickness. Check a wave crossing the patch edge. For long takes, freeze [ImpactState3D](../../../src/sim/fluid/impact_checkpoint.blood) only after a complete tick. Restore ordered markers, transfer and wave history together.
 
 **Proof:** dry plate, one drop, two intersecting drops, full spill. Check first touch, maximum cavity, rim breakup and quiet aftermath. Use a narrow reflected source with dark gaps. If the crown looks solid, inspect the silhouette, surface closure and overlapping dielectrics before tuning the reflection.
+
+## Surface arbitrary SI particles
+
+For general Y-up SI-unit particle sets at any world offset or scale, use [surface_liquid](../../../src/sim/fluid/surface_aniso.blood) (or `surface_liquid_par` under `std.tasks.Tasks`, bit-identical to serial) instead of the legacy fixed-box `liquid_motion`. It builds sparse `8^3` bricks over `SdfGrid` with Yu-Turk anisotropic kernels (`SurfaceMode.Anisotropic`) or fast `SurfaceMode.ZhuBridson` drafts, applies volume-preserving Taubin smoothing and 8-corner trilinear gradient normals ([surface_filter.blood](../../../src/sim/fluid/surface_filter.blood)), interpolates 1:1 `velocities` for deformation motion blur, and routes particles with fewer than `isolated_neighbors` neighbors into `droplets` (pack them with `surf.to_sphere_cloud()` instead of meshing icospheres).
+
+```blood
+let surf = bloodshot.surface_liquid(particles.view_of(), bloodshot.LiquidSurfaceOptions {
+    voxel_size: 0.002,
+    smooth_radius: 0.006,
+    mode: .Anisotropic,
+    smooth_iters: 2u32,
+})?
+let water = bloodshot.LiquidPreset.water()
+let meniscus = bloodshot.MeniscusOptions.from_contact_angle(
+    water.capillary_length(9.81), water.contact_angle_rad,
+)
+let spray = surf.to_sphere_cloud()
+let mesh = move surf.mesh
+bloodshot.apply_meniscus(mut mesh, glass_wall_sdf, meniscus)
+let mat = water.material()
+```
+
+[LiquidPreset](../../../src/sim/fluid/liquid_presets.blood) provides SI physical and optical constants for `water`, `seawater`, `blood`, `honey`, `whiskey`, `milk`, `olive_oil`, and `mercury`. At the bake or host edge (`needs { std.sys.Fs }`), seal and reload deterministic per-frame solver snapshots with [SimCache](../../../src/sim/fluid/sim_cache.blood) (`SimCache.new(dir, recipe)`, `write_frame`, `read_frame`); keep `surface_liquid` itself pure inside `build` and `draw`.

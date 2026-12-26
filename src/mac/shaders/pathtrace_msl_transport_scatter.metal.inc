@@ -49,9 +49,10 @@
                         start=probe.origin;
                         toward=probe.direction;
                     }
+                    bool skipPhotonLamp=!studio_mis && has_photons && cam.reuse.z>0 && receiver;
                     if (lampId==~0u) {
                         float3 flux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0)
-                                   +distant_disk(objects,uint(cam.limits.y),toward,0,0);
+                                   +distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp);
 #if !BS_SURFACE_ONLY
                         if (has_thermal && !is_null_texture(hot))
                             flux*=thermal_shadow(hot,cam,start,toward,INFINITY,time,vars.y);
@@ -65,9 +66,11 @@
                         bool card=screen_hit(lamp);
                         if (lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
                             (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) {
-                            float3 flux=(card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
-                                              emitted(lamp,start+toward*reach,-toward,bank,spread+width/max(reach,1e-6f)))
-                                        *lamp_specular_scale(lamp);
+                            bool photonSpot=skipPhotonLamp && !card && lamp.finish.w==5 && lamp.lamp.z>0;
+                            float3 flux=photonSpot ? float3(0) :
+                                (card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
+                                        emitted(lamp,start+toward*reach,-toward,bank,spread+width/max(reach,1e-6f)))
+                                *lamp_specular_scale(lamp);
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
@@ -110,6 +113,7 @@
                     mask=reflection_mask;
                     reflectedPane|=eyeChain;
                     if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
+                    if (has_photons) caustic=caustic || receiver;
                     eyeChain=false;
                     guideChain=false;
                     last_gloss=float3(1.f);
@@ -229,9 +233,10 @@
                         start=probe.origin;
                         toward=probe.direction;
                     }
+                    bool skipPhotonLamp=!studio_mis && has_photons && cam.reuse.z>0 && receiver && o.finish.w!=-4 && o.finish.w!=-6;
                     if (lampId==~0u && split_glass(cam)) {
                         float3 flux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0)
-                                   +distant_disk(objects,uint(cam.limits.y),toward,0,0);
+                                   +distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp);
 #if !BS_SURFACE_ONLY
                         if (has_thermal && !is_null_texture(hot))
                             flux*=thermal_shadow(hot,cam,start,toward,INFINITY,time,vars.y);
@@ -246,9 +251,11 @@
                         bool card=screen_hit(lamp);
                         if (lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
                             (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) {
-                            float3 flux=(card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
-                                              emitted(lamp,start+toward*reach,-toward,bank,spread+width/reach))
-                                        *lamp_specular_scale(lamp);
+                            bool photonSpot=skipPhotonLamp && !card && lamp.finish.w==5 && lamp.lamp.z>0;
+                            float3 flux=photonSpot ? float3(0) :
+                                (card ? screen_flux(lamp,spec,vertices,indices,bank,toward,width+reach*spread,time) :
+                                        emitted(lamp,start+toward*reach,-toward,bank,spread+width/reach))
+                                *lamp_specular_scale(lamp);
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
@@ -322,6 +329,7 @@
                 mask=reflection_mask;
                 reflectedPane|=eyeChain;
                 if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
+                if (has_photons && o.finish.w!=-4 && o.finish.w!=-6) caustic=caustic || receiver;
                 eyeChain=false;
                 guideChain=false;
                 last_gloss=float3(1.f);
@@ -340,7 +348,7 @@
         }
         mask=reflection_mask;
         eyeChain=false;
-        receiver=depth==0;
+        receiver=depth==0 || (has_photons && cam.reuse.z>0 && extra.fog2.w>0.f);
         caustic=false;
         if (depth && o.medium.w<=1) {
             if (filterGlossy>0.f && minAlpha>0.f) {
@@ -426,6 +434,8 @@
             water=surf.water*dielectric_boundary(dot(surf.level,v),1/1.333f).reflectance;
         }
         float3 kd=cached ? probe_albedo(m)*probeLight(probes,cam,pos,n) : float3(0);
+        if (has_photons && extra.fog2.w>0.f && (!primary || depth>0 || reflectedPane || inside>=0) && !is_fiber(m) && any(m.kd>0.f))
+            kd+=probe_albedo(m)*caustic_hash_lookup(causticHash,pos,surf.geometric,extra.fog2.w);
         if (key_light(cam)) {
             Response key=solar(scene,objects,bank,cam,origin,v,m,vars.xy,time,airKey+2);
             float smoke=1.f;

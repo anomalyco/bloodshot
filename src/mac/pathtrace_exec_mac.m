@@ -25,10 +25,10 @@ static NSData *cachedTlasDescs;
 static NSUInteger cachedTlasCount;
 static BsFeatures features;
 static id<MTLTexture> radiance[2], glossy[2], guide, albedo, fog;
-static id<MTLTexture> reservoirs, diGuide, fogTmp, focusTmp, focused, glints;
-static id<MTLBuffer> caustics, probes[2];
+static id<MTLTexture> reservoirs, diGuide, fogTmp, focused, glints;
+static id<MTLBuffer> probes[2];
 static id<MTLComputePipelineState> probePSO[BsTraversalCount];
-static id<MTLComputePipelineState> march[BsTraversalCount], seedDI[BsTraversalCount], shoot[BsTraversalCount], gather,
+static id<MTLComputePipelineState> march[BsTraversalCount], seedDI[BsTraversalCount],
     filter, soften, composite;
 static id<MTLBuffer> viewerSums, viewerIdBuf;
 static id<MTLDevice> viewerIdsDev;
@@ -245,51 +245,6 @@ static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame,
     return true;
 }
 
-static bool light_paths(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame,
-                        id<MTLTexture> src, id<MTLTexture> dst, char *err, size_t cap) {
-    NSUInteger w=src.width, h=src.height, bytes=w*h*3*sizeof(uint32_t);
-    if (!caustics || caustics.length<bytes)
-        caustics = [cb.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-    if (!caustics || !ensure_tex(&focusTmp,(uint32_t)w,(uint32_t)h))
-        return error(err,cap,"Scene3D caustic allocation failed");
-    id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb,"Scene3D clear photons",err,cap);
-    if (!blit) return false;
-    [blit fillBuffer:caustics range:NSMakeRange(0,bytes) value:0];
-    [blit endEncoding];
-    const Object *objects = frame->objects.contents;
-    const uint32_t nLights = (uint32_t)frame->camera[BS_CAM_GPU_LIGHT_COUNT];
-    id<MTLComputeCommandEncoder> pce = nil;
-    for (uint32_t j=0;j<nLights;++j) {
-        if (!objects[j].lamp.z || simd_reduce_max(objects[j].emit.xyz)==0) continue;
-        if (!pce) {
-            pce = bs_metal_compute(cb,"Scene3D transmit photons",err,cap);
-            if (!pce) return false;
-            [pce setComputePipelineState:shoot[bs_traversal(frame)]];
-            bind_scene(pce,tree,frame);
-            [pce setTexture:guide atIndex:1];
-            [pce setBuffer:caustics offset:0 atIndex:10];
-        } else {
-            [pce memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        }
-        [pce setBytes:&j length:sizeof(j) atIndex:8];
-        [pce dispatchThreads:MTLSizeMake((NSUInteger)frame->camera[BS_CAM_PHOTONS],1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-    }
-    if (pce) [pce endEncoding];
-    for (uint32_t axis=0;axis<2;++axis) {
-        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,"Scene3D gather photons",err,cap);
-        if (!ce) return false;
-        [ce setComputePipelineState:gather];
-        [ce setBytes:&axis length:sizeof(axis) atIndex:8];
-        [ce setBuffer:caustics offset:0 atIndex:10];
-        [ce setTexture:src atIndex:0];
-        [ce setTexture:guide atIndex:1];
-        [ce setTexture:axis ? focusTmp : src atIndex:2];
-        [ce setTexture:axis ? dst : focusTmp atIndex:3];
-        if (!bs_metal_dispatch(ce,w,h)) return false;
-    }
-    return true;
-}
-
 static bool encode_viewer_ids(id<MTLCommandBuffer> cb, Accel tree, const BsTrace *frame,
                               unsigned moving, uint32_t w, uint32_t h, char *err, size_t cap) {
     const uint64_t bytes = (uint64_t)w * (uint64_t)h * sizeof(uint32_t);
@@ -358,14 +313,9 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     BsAovCapture aov = {0};
     if (!warm && !bs_trace_aov_begin(&aov, passes, w, h, err, cap)) return false;
     bool reveal = !warm && frame->reveal.mode != BsRevealOff;
-    NSString *msl = ((di && !seedDI[moving]) || (photons && (!shoot[moving] || !gather)) ||
-                     (air && !march[moving])) ? bs_trace_ray_msl(moving) : nil;
+    NSString *msl = ((di && !seedDI[moving]) || (air && !march[moving])) ? bs_trace_ray_msl(moving) : nil;
     if (di && !seedDI[moving]) seedDI[moving] = bs_metal_compile_pipeline(msl,@"seed_di",err,cap);
     if (di && !seedDI[moving]) return false;
-    if (photons && !shoot[moving]) shoot[moving] = bs_metal_compile_pipeline(msl,@"photons",err,cap);
-    if (photons && !shoot[moving]) return false;
-    if (photons && !gather) gather = bs_metal_compile_pipeline(msl,@"gather_photons",err,cap);
-    if (photons && !gather) return false;
     if (air && !march[moving]) march[moving] = bs_metal_compile_pipeline(msl,@"scatter_air",err,cap);
     if (air && !march[moving]) return false;
     bool oidn = !frame->viewerBatch && !frame->viewerDraft && !warm && bs_trace_oidn_enabled();
@@ -425,7 +375,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         (passes && frame->studioMIS && !ensure_tex(&features.specularAlbedo,w,h)) ||
         (passes && !ensure_tex(&glossy[0],w,h)) || (passes > 1 && !ensure_tex(&glossy[1],w,h)) ||
         (air && !ensure_tex(&fog,aw,ah)) || (bilateral && !ensure_tex(&fogTmp,aw,ah)) ||
-        (air && photons && !ensure_tex(&focused,w,h)) ||
+        ((air || oidn) && photons && !ensure_tex(&focused,w,h)) ||
         !bs_shared_tex_ensure(plate, MTLPixelFormatRGBA16Float, w, h, MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead))
         return error(err, cap, "Scene3D plate or guide allocation failed");
     if (frame->matExt.maxMediumId > frame->mediums.count)
@@ -472,6 +422,10 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     }
     if (c[BS_CAM_PROBE_ITERS] > 0 && !bake_grid(cb,tree,frame,err,cap)) return false;
     if (di && !initial_di(cb,tree,frame,w,h,err,cap)) return false;
+    if (photons) {
+        cb = bs_photon_shoot(cb, tree, frame, w, h, gpuInfo, &photonMs, err, cap);
+        if (!cb) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
+    }
     bool cropped = false;
     const BsTraceRegion roi = resolve_trace_roi(frame, w, h, temporal, oidn, passes, bilateral, &cropped);
     if (cropped && plate->buf) {
@@ -495,9 +449,21 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     id<MTLComputeCommandEncoder> ce;
     if (oidn) {
         id<MTLTexture> s0 = (temporal && passes) ? features.diffuse : (passes || post ? radiance[0] : plate->tex);
+        id<MTLTexture> s1 = passes ? (temporal ? features.specular : glossy[0]) : nil;
+        if (photons) {
+            // Composite screen-space caustics before OIDN so 1-of-3-band spectral
+            // dispersion speckle is denoised. When passes > 0, s0 is demodulated
+            // by albedo while s1 is undemodulated linear radiance, so add to s1.
+            double gatherMs = 0.0;
+            if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
+            if (!bs_photon_gather(cb, s1 ?: s0, focused, err, cap)) return false;
+            if (gpuInfo && !(cb = timed_flush(cb, "Scene3D photon gather", stageT0, &gatherMs, err, cap))) return false;
+            photonMs += gatherMs;
+            if (s1) s1 = focused; else s0 = focused;
+        }
         id<MTLTexture> sg = (passes && (c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0)) ? glints : nil;
-        if (!(cb = bs_trace_oidn(cb, s0, passes ? (temporal ? features.specular : glossy[0]) : nil, sg, albedo, guide,
-        post ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h, err, cap)))
+        if (!(cb = bs_trace_oidn(cb, s0, s1, sg, albedo, guide,
+        air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h, err, cap)))
             return false;
     } else
     for (unsigned j = 0; j < passes; ++j) {
@@ -536,10 +502,12 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     id<MTLTexture> surface = radiance[passes%2];
     if (gpuInfo && post && passes && !oidn &&
         !(cb = timed_flush(cb, "Scene3D atrous", stageT0, NULL, err, cap))) return false;
-    if (photons) {
+    if (photons && !oidn) {
+        double gatherMs = 0.0;
         if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
-        if (!light_paths(cb,tree,frame,surface,air ? focused : plate->tex,err,cap)) return false;
-        if (gpuInfo && !(cb = timed_flush(cb, "Scene3D photons", stageT0, &photonMs, err, cap))) return false;
+        if (!bs_photon_gather(cb, surface, air ? focused : plate->tex, err, cap)) return false;
+        if (gpuInfo && !(cb = timed_flush(cb, "Scene3D photon gather", stageT0, &gatherMs, err, cap))) return false;
+        photonMs += gatherMs;
         surface = focused;
     }
     if (air) {

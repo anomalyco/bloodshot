@@ -778,12 +778,13 @@ float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, ui
 float3 sky_radiance(constant Camera &cam, float3 dir) {
     return cam.sky.rgb+cam.dome.rgb*pow(saturate(dir.y),cam.dome.w);
 }
-float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun) {
+float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun, bool skipCaustic = false) {
     float3 sky=0;
     for (uint j=0;j<count;++j) {
         if (pdf>0 && j+1==explicitSun) continue;
         device const Object &sun=objects[j];
         if (sun.finish.w!=6) continue;
+        if (skipCaustic && sun.lamp.z>0.f) continue;
         float c=sun.cone.x;
         if (c>=1 || dot(dir,-sun.z.xyz)<c) continue;
         float oneMinusC=1-c;

@@ -105,7 +105,7 @@ inline Light path(World scene,TieTable order,device const Vertex *vertices,
            device const MapBank &bank, ray r, Net net, device const uint4 *bounces, uint tick, uint seed, uint s, uint lane, uint4 key,
                float3 sky, float pitch,
            bool backdrop, thread EyeSample &eye, thread Guide &guide,thread PrimaryRay &eyeRay,thread float3 &glint,
-               device const Probe *probes,float time,uint2 pixel,Dome env,device const float *cdf,
+               device const Probe *probes,device const uint4 *causticHash,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,
            float4 localLight,constant TraceExtra &extra,
            device const uint4 *sobol0,uint4 lowKey,float2 imgSize,float eyeCos,uint sEnd,thread FlatAcc &flatAcc) {
@@ -119,7 +119,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
            device const MapBank &bank, ray r, Net net, device const uint4 *bounces, uint tick, uint seed, uint s, uint lane, uint4 key,
                float3 sky, float pitch,
            bool backdrop, thread EyeSample &eye, thread Guide &guide,thread PrimaryRay &eyeRay,thread float3 &glint,
-               device const Probe *probes,float time,uint2 pixel,Dome env,device const float *cdf,
+               device const Probe *probes,device const uint4 *causticHash,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,ThermalGrid hot,ThermalGrid soot,ThermalGrid sootDir,
                ThermalGrid majorant,ThermalGrid r5Ord,texture1d<float,access::sample> r5Lut,constant AetherUni &aether,
            AeMaps mx,thread AeMemo *memo,device const CoalLight *embers,float4 localLight,constant CryoSet &cold,constant TraceExtra &extra) {
@@ -247,7 +247,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         if (hit.instance_id==~0u) {
             float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!depth && primary && backdrop) ? sky
                 : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
-            if (has_lights) flux+=distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w));
+            if (has_lights) flux+=distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w),
+                !studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic);
             if (depth && inside<0) flux*=transmittance(cam,r.origin,r.direction,cam.air.w,airKey);
             if (write_sky && primary && !depth && mask==1u) eye.sky=weight*flux;
             add_light(result,weight*flux,diffuse_part);
@@ -453,7 +454,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // reflection or an unregistered emissive surface past the budget.
         if (terminal && screen && !(studio_mis && last_pdf>0 && o.ny.w>0)) break;
         if (o.finish.w>0 || screen || (!terminal && o.medium.w<=1 && !o.pbr.y && any(o.emit.rgb>0))) {
-            if (!studio_mis && !screen && receiver && caustic && ((has_photons && o.lamp.z>0 && cam.reuse.z>0) ||
+            if (!studio_mis && !screen && receiver && caustic && ((has_photons && o.finish.w==5 && o.lamp.z>0 && cam.reuse.z>0) ||
                 (has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons &&
                     uint(cam.quality.y)>=4u))) break;
             float balance=1;

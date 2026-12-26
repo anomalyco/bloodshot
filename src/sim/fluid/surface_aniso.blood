@@ -1,0 +1,555 @@
+/// Generalized, SI-unit, sparse `8^3`-brick liquid surfacer.
+///
+/// Implements Yu & Turk (2013) anisotropic kernel surface reconstruction with
+/// deterministic Jacobi 3x3 eigendecomposition, plus a fast Zhu & Bridson (2005)
+/// draft mode. Evaluates only active `8^3` bricks touching coherent particles'
+/// support ellipsoids (+ 1-voxel halo) on top of `SdfGrid` / `sdf_mesh_brick_range`
+/// / `sdf_merge_bricks`, with zero hardcoded world bounds and zero dense grid
+/// allocation. Isolated particles with fewer than `isolated_neighbors` neighbors
+/// are excluded from the triangle mesh and routed to `LiquidSurface.droplets`
+/// (convertible to `SphereCloud3D`).
+namespace bloodshot
+
+priv const LIQUID_SURFACE_MAX_DIM: u64 = 1024
+priv const LIQUID_BRICK_SIDE: u64 = 8
+
+/// Scalar-field reconstruction policy for `surface_liquid`.
+@derive(Copy, Eq)
+pub enum SurfaceMode {
+    /// Yu & Turk (2013) volume-preserving anisotropic ellipsoid kernels.
+    Anisotropic
+    /// Zhu & Bridson (2005) weighted-average-sphere fast draft mode.
+    ZhuBridson
+}
+
+/// One SI-unit liquid particle (Y-up metres, m/s, radius in metres).
+@derive(Copy)
+pub struct LiquidParticle {
+    pub pos: V3
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub radius: f32
+}
+
+/// An isolated particle routed out of the triangle mesh for analytic rendering.
+@derive(Copy)
+pub struct LiquidDroplet {
+    pub pos: V3
+    pub vel: V3
+    pub radius: f32
+}
+
+/// Options for `surface_liquid` and `surface_liquid_par` (64 bytes, `Copy`).
+///
+/// `iso_level` sets the normalized density threshold in `SurfaceMode.Anisotropic`
+/// (default `0.5`); `SurfaceMode.ZhuBridson` always extracts the `0` level set
+/// of `|x - x_bar| - r_bar`. `isolated_neighbors` counts *other* particles within
+/// `smooth_radius` (set `0` to mesh every particle, including lone drops).
+@derive(Copy)
+pub struct LiquidSurfaceOptions {
+    pub voxel_size: f32 = 0.01
+    pub smooth_radius: f32 = 0.03
+    pub iso_level: f32 = 0.5
+    pub mode: SurfaceMode = .Anisotropic
+    pub center_smooth: f32 = 0.9
+    pub kr: f32 = 4.0
+    pub ks: f32 = 1.0
+    pub kn: f32 = 0.5
+    pub aniso_min_neighbors: u32 = 12u32
+    pub isolated_neighbors: u32 = 6u32
+    pub droplet_radius_scale: f32 = 1.0
+    pub smooth_iters: u32 = 2u32
+    pub taubin_lambda: f32 = 0.5
+    pub taubin_mu: f32 = -0.53
+    pub max_active_bricks: u32 = 262_144u32
+    pub max_tris: u32 = 16_777_216u32
+}
+
+/// Reconstructed liquid mesh, 1:1 vertex velocities, routed isolated droplets,
+/// and sparse-brick statistics.
+pub struct LiquidSurface {
+    pub mesh: Mesh3D
+    pub velocities: Vec<V3>
+    pub droplets: Vec<LiquidDroplet>
+    pub stats: SdfMeshStats
+}
+
+/// Pack routed isolated droplets into an analytic `SphereCloud3D`.
+pub fn LiquidSurface.to_sphere_cloud(s: LiquidSurface) -> SphereCloud3D {
+    let cloud = SphereCloud3D {}
+    cloud.data.reserve(s.droplets.len() * 4)
+    for d in s.droplets {
+        cloud.push(d.pos, d.radius)
+    }
+    cloud
+}
+
+/// Sparse scalar field evaluated in origin-shifted local coordinates.
+priv struct LiquidField {
+    priv mode: SurfaceMode
+    priv iso: f32
+    priv smooth_radius: f32
+    priv kernels: Vec<AnisoKernel>
+    priv hash: ParticleHash
+}
+
+impl SdfField for LiquidField {
+    fn dist(f: LiquidField, p: V3) -> f32 {
+        match f.mode {
+            .Anisotropic => f.eval_aniso(p)
+            .ZhuBridson => f.eval_zhu_bridson(p)
+        }
+    }
+}
+
+priv fn LiquidField.eval_aniso(f: LiquidField, p: V3) -> f32 {
+    let np = f.kernels.len()
+    let sentinel = np.to_u32()
+    let mask = f.hash.buckets.len() - 1
+    let base = particle_hash_cell(f.hash, p)
+    let sum: f64 = 0.0
+    for dz in -1i64..=1i64 {
+        let cz = base.z + dz
+        for dy in -1i64..=1i64 {
+            let cy = base.y + dy
+            for dx in -1i64..=1i64 {
+                let cx = base.x + dx
+                let slot = particle_cell_hash(cx, cy, cz) & mask
+                let cur = f.hash.buckets[slot]
+                while cur != sentinel {
+                    let j = cur.to_u64()
+                    let jc = f.hash.cells[j]
+                    if jc.x == cx && jc.y == cy && jc.z == cz {
+                        let k = f.kernels[j]
+                        let rx = p.x - k.center.x
+                        let ry = p.y - k.center.y
+                        let rz = p.z - k.center.z
+                        let qx = k.g00 * rx + k.g01 * ry + k.g02 * rz
+                        let qy = k.g01 * rx + k.g11 * ry + k.g12 * rz
+                        let qz = k.g02 * rx + k.g12 * ry + k.g22 * rz
+                        let q2 = qx * qx + qy * qy + qz * qz
+                        if q2 < 1.0 {
+                            let u = (1.0 - q2).to_f64()
+                            sum += k.weight.to_f64() * u * u * u
+                        }
+                    }
+                    cur = f.hash.next[j]
+                }
+            }
+        }
+    }
+    (f.iso.to_f64() - sum).to_f32()
+}
+
+priv fn LiquidField.eval_zhu_bridson(f: LiquidField, p: V3) -> f32 {
+    let np = f.kernels.len()
+    let sentinel = np.to_u32()
+    let mask = f.hash.buckets.len() - 1
+    let base = particle_hash_cell(f.hash, p)
+    let h = f.smooth_radius.to_f64()
+    let h2 = h * h
+    let inv_h2 = 1.0 / h2
+    let wx: f64 = 0.0
+    let wy: f64 = 0.0
+    let wz: f64 = 0.0
+    let wr: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for dz in -1i64..=1i64 {
+        let cz = base.z + dz
+        for dy in -1i64..=1i64 {
+            let cy = base.y + dy
+            for dx in -1i64..=1i64 {
+                let cx = base.x + dx
+                let slot = particle_cell_hash(cx, cy, cz) & mask
+                let cur = f.hash.buckets[slot]
+                while cur != sentinel {
+                    let j = cur.to_u64()
+                    let jc = f.hash.cells[j]
+                    if jc.x == cx && jc.y == cy && jc.z == cz {
+                        let k = f.kernels[j]
+                        let rx = (k.center.x - p.x).to_f64()
+                        let ry = (k.center.y - p.y).to_f64()
+                        let rz = (k.center.z - p.z).to_f64()
+                        let d2 = rx * rx + ry * ry + rz * rz
+                        if d2 < h2 {
+                            let u = 1.0 - d2 * inv_h2
+                            let w = u * u * u
+                            wx += w * rx
+                            wy += w * ry
+                            wz += w * rz
+                            wr += w * k.radius.to_f64()
+                            w_sum += w
+                        }
+                    }
+                    cur = f.hash.next[j]
+                }
+            }
+        }
+    }
+    if w_sum <= 1.0e-12 { return f.smooth_radius }
+    let inv_w = 1.0 / w_sum
+    let dx = wx * inv_w
+    let dy = wy * inv_w
+    let dz = wz * inv_w
+    let r_bar = wr * inv_w
+    (std.f64.sqrt(dx * dx + dy * dy + dz * dz) - r_bar).to_f32()
+}
+
+priv fn validate_surface_inputs(particles: [LiquidParticle], o: LiquidSurfaceOptions) fails { Error } {
+    if !std.f32.is_finite(o.voxel_size) || o.voxel_size <= 0.0 {
+        fail err(ErrorKind.Verify, "surface_liquid: voxel_size must be finite and > 0")
+    }
+    if !std.f32.is_finite(o.smooth_radius) || o.smooth_radius <= 0.0 {
+        fail err(ErrorKind.Verify, "surface_liquid: smooth_radius must be finite and > 0")
+    }
+    if o.mode == .Anisotropic && (!std.f32.is_finite(o.iso_level) || o.iso_level <= 0.0) {
+        fail err(ErrorKind.Verify, "surface_liquid: iso_level must be finite and > 0")
+    }
+    if !std.f32.is_finite(o.center_smooth) || o.center_smooth < 0.0 || o.center_smooth > 1.0 {
+        fail err(ErrorKind.Verify, "surface_liquid: center_smooth must be in [0, 1]")
+    }
+    if !std.f32.is_finite(o.kr) || o.kr < 1.0 {
+        fail err(ErrorKind.Verify, "surface_liquid: kr must be finite and >= 1")
+    }
+    if !std.f32.is_finite(o.ks) || o.ks <= 0.0 || !std.f32.is_finite(o.kn) || o.kn <= 0.0 {
+        fail err(ErrorKind.Verify, "surface_liquid: ks and kn must be finite and > 0")
+    }
+    if !std.f32.is_finite(o.droplet_radius_scale) || o.droplet_radius_scale <= 0.0 {
+        fail err(ErrorKind.Verify, "surface_liquid: droplet_radius_scale must be finite and > 0")
+    }
+    if !std.f32.is_finite(o.taubin_lambda) || !std.f32.is_finite(o.taubin_mu) {
+        fail err(ErrorKind.Verify, "surface_liquid: taubin_lambda and taubin_mu must be finite")
+    }
+    if particles.len() >= 0xFFFF_FFFFu64 {
+        fail err(ErrorKind.Verify, "surface_liquid: particle count exceeds u32 capacity")
+    }
+    for p in particles {
+        if !std.f32.is_finite(p.pos.x) || !std.f32.is_finite(p.pos.y) || !std.f32.is_finite(p.pos.z)
+            || !std.f32.is_finite(p.vel.x) || !std.f32.is_finite(p.vel.y) || !std.f32.is_finite(p.vel.z)
+            || !std.f32.is_finite(p.radius) || p.radius <= 0.0 {
+            fail err(ErrorKind.Verify, "surface_liquid: particle pos/vel must be finite and radius > 0")
+        }
+    }
+}
+
+priv struct PreparedSurface {
+    priv origin: V3
+    priv field: LiquidField
+    priv plan: SdfBrickPlan
+    priv centers: Vec<V3>
+    priv velocities: Vec<V3>
+    priv eval_radius: f32
+    priv droplets: Vec<LiquidDroplet>
+}
+
+priv fn plan_active_bricks(kernels: [AnisoKernel], o: LiquidSurfaceOptions) -> SdfBrickPlan fails { Error } {
+    let vs = o.voxel_size
+    let pad = 2.0 * vs
+    let first = kernels[0]
+    let lo = first.center.sub(first.extent)
+    let hi = first.center.add(first.extent)
+    for i in 1..kernels.len() {
+        let k = kernels[i]
+        lo = lo.min(k.center.sub(k.extent))
+        hi = hi.max(k.center.add(k.extent))
+    }
+    let bmin = v3(lo.x - pad, lo.y - pad, lo.z - pad)
+    let bmax_raw = v3(hi.x + pad, hi.y + pad, hi.z + pad)
+    let vs64 = vs.to_f64()
+    let nx_f = std.f64.ceil((bmax_raw.x - bmin.x).to_f64() / vs64)
+    let ny_f = std.f64.ceil((bmax_raw.y - bmin.y).to_f64() / vs64)
+    let nz_f = std.f64.ceil((bmax_raw.z - bmin.z).to_f64() / vs64)
+    if !std.f64.is_finite(nx_f) || !std.f64.is_finite(ny_f) || !std.f64.is_finite(nz_f)
+        || nx_f > LIQUID_SURFACE_MAX_DIM.to_f64()
+        || ny_f > LIQUID_SURFACE_MAX_DIM.to_f64()
+        || nz_f > LIQUID_SURFACE_MAX_DIM.to_f64() {
+        fail err(ErrorKind.Verify, "surface_liquid: coherent domain exceeds 1024 voxels on an axis; increase voxel_size")
+    }
+    let nx = std.num.max<u64>(1, nx_f.to_u64())
+    let ny = std.num.max<u64>(1, ny_f.to_u64())
+    let nz = std.num.max<u64>(1, nz_f.to_u64())
+    let span = v3(nx.to_f32() * vs, ny.to_f32() * vs, nz.to_f32() * vs)
+    let bmax = bmin.add(span)
+    let nbx = (nx + LIQUID_BRICK_SIDE - 1) / LIQUID_BRICK_SIDE
+    let nby = (ny + LIQUID_BRICK_SIDE - 1) / LIQUID_BRICK_SIDE
+    let nbz = (nz + LIQUID_BRICK_SIDE - 1) / LIQUID_BRICK_SIDE
+    let inv_brick = 1.0 / (vs64 * LIQUID_BRICK_SIDE.to_f64())
+    let max_active = o.max_active_bricks.to_u64()
+    let seen: Set<u64> = Set.new()
+    for k in kernels {
+        let kx0 = std.f64.floor(((k.center.x - k.extent.x - vs) - bmin.x).to_f64() * inv_brick)
+        let ky0 = std.f64.floor(((k.center.y - k.extent.y - vs) - bmin.y).to_f64() * inv_brick)
+        let kz0 = std.f64.floor(((k.center.z - k.extent.z - vs) - bmin.z).to_f64() * inv_brick)
+        let kx1 = std.f64.floor(((k.center.x + k.extent.x + vs) - bmin.x).to_f64() * inv_brick)
+        let ky1 = std.f64.floor(((k.center.y + k.extent.y + vs) - bmin.y).to_f64() * inv_brick)
+        let kz1 = std.f64.floor(((k.center.z + k.extent.z + vs) - bmin.z).to_f64() * inv_brick)
+        let bx0 = std.num.clamp<i64>(kx0.to_i64(), 0, (nbx - 1).to_i64()).to_u64()
+        let by0 = std.num.clamp<i64>(ky0.to_i64(), 0, (nby - 1).to_i64()).to_u64()
+        let bz0 = std.num.clamp<i64>(kz0.to_i64(), 0, (nbz - 1).to_i64()).to_u64()
+        let bx1 = std.num.clamp<i64>(kx1.to_i64(), 0, (nbx - 1).to_i64()).to_u64()
+        let by1 = std.num.clamp<i64>(ky1.to_i64(), 0, (nby - 1).to_i64()).to_u64()
+        let bz1 = std.num.clamp<i64>(kz1.to_i64(), 0, (nbz - 1).to_i64()).to_u64()
+        for bz in bz0..=bz1 {
+            for by in by0..=by1 {
+                for bx in bx0..=bx1 {
+                    let key = (bz << 20) | (by << 10) | bx
+                    if seen.insert(key) && seen.len() > max_active {
+                        fail err(ErrorKind.Verify, "surface_liquid: active bricks exceed max_active_bricks")
+                    }
+                }
+            }
+        }
+    }
+    let items = seen.items_view()
+    let keys = Vec.with_capacity<u64>(items.len())
+    for key in items { keys.push(key) }
+    keys.sort()
+    let bricks = Vec.with_capacity<SdfBrick>(keys.len())
+    for key in keys {
+        bricks.push(SdfBrick {
+            bx: (key & 0x3FFu64).to_u32(),
+            by: ((key >> 10) & 0x3FFu64).to_u32(),
+            bz: ((key >> 20) & 0x3FFu64).to_u32(),
+        })
+    }
+    let grid = SdfGrid {
+        min: bmin,
+        max: bmax,
+        nx: nx.to_u32(),
+        ny: ny.to_u32(),
+        nz: nz.to_u32(),
+        iso: 0.0,
+        lipschitz: 0.0,
+        max_active_bricks: o.max_active_bricks,
+        max_tris: o.max_tris,
+        mesher: .MarchingCubes,
+    }
+    SdfBrickPlan {
+        grid,
+        step: v3(vs, vs, vs),
+        inv_span: v3(1.0 / span.x, 1.0 / span.y, 1.0 / span.z),
+        total_bricks: nbx * nby * nbz,
+        bricks,
+    }
+}
+
+priv fn prepare_surface(
+    particles: [LiquidParticle],
+    o: LiquidSurfaceOptions,
+) -> Option<PreparedSurface> fails { Error } {
+    validate_surface_inputs(particles, o)?
+    let n = particles.len()
+    if n == 0 { return .None }
+
+    // Classify directly in f64-indexed world space so a distant droplet never
+    // strips precision from a fine-scale bulk.
+    let world_pos = Vec.with_capacity<V3>(n)
+    for p in particles { world_pos.push(p.pos) }
+    let h2 = o.smooth_radius.to_f64() * o.smooth_radius.to_f64()
+    let classify_hash = build_particle_hash(world_pos.view_of(), o.smooth_radius)
+
+    let coh_idx: Vec<u64> = []
+    let droplets: Vec<LiquidDroplet> = []
+    for i in 0..n {
+        let keep = if o.isolated_neighbors == 0u32 {
+            true
+        } else {
+            count_other_neighbors(world_pos.view_of(), classify_hash, i, h2) >= o.isolated_neighbors
+        }
+        if keep {
+            coh_idx.push(i)
+        } else {
+            let p = particles[i]
+            droplets.push(LiquidDroplet {
+                pos: p.pos,
+                vel: p.vel,
+                radius: p.radius * o.droplet_radius_scale,
+            })
+        }
+    }
+    if coh_idx.is_empty() {
+        let empty_hash = build_particle_hash([], o.smooth_radius)
+        let empty_grid = SdfGrid {
+            min: v3(0.0, 0.0, 0.0), max: v3(o.voxel_size, o.voxel_size, o.voxel_size),
+            nx: 1u32, ny: 1u32, nz: 1u32,
+        }
+        let empty_plan = SdfBrickPlan {
+            grid: empty_grid,
+            step: v3(o.voxel_size, o.voxel_size, o.voxel_size),
+            inv_span: v3(1.0, 1.0, 1.0),
+            total_bricks: 0,
+            bricks: [],
+        }
+        return .Some(PreparedSurface {
+            origin: v3(0.0, 0.0, 0.0),
+            field: LiquidField {
+                mode: o.mode, iso: o.iso_level, smooth_radius: o.smooth_radius,
+                kernels: [], hash: empty_hash,
+            },
+            plan: empty_plan,
+            centers: [],
+            velocities: [],
+            eval_radius: o.smooth_radius,
+            droplets,
+        })
+    }
+
+    // Re-anchor to the coherent bounding-box minimum so distant droplets never
+    // degrade local precision or enlarge the sparse brick grid.
+    let origin = particles[coh_idx[0]].pos
+    for k in 1..coh_idx.len() {
+        origin = origin.min(particles[coh_idx[k]].pos)
+    }
+    let nc = coh_idx.len()
+    let coh_pos = Vec.with_capacity<V3>(nc)
+    let coh_vel = Vec.with_capacity<V3>(nc)
+    let coh_rad = Vec.with_capacity<f32>(nc)
+    for idx in coh_idx {
+        let p = particles[idx]
+        coh_pos.push(v3((p.pos.x.to_f64() - origin.x.to_f64()).to_f32(), (p.pos.y.to_f64() - origin.y.to_f64()).to_f32(), (p.pos.z.to_f64() - origin.z.to_f64()).to_f32()))
+        coh_vel.push(p.vel)
+        coh_rad.push(p.radius)
+    }
+
+    let kernels = Vec.with_capacity<AnisoKernel>(nc)
+    let centers = Vec.with_capacity<V3>(nc)
+    let eval_radius = o.smooth_radius
+    if o.mode == .Anisotropic {
+        let coh_hash = build_particle_hash(coh_pos.view_of(), o.smooth_radius)
+        eval_radius = 0.0
+        for i in 0..nc {
+            let (ker, r_max) = build_aniso_kernel(i, coh_pos.view_of(), coh_rad.view_of(), coh_hash, o)
+            centers.push(ker.center)
+            kernels.push(ker)
+            if r_max > eval_radius { eval_radius = r_max }
+        }
+        if eval_radius <= 0.0 { eval_radius = o.smooth_radius }
+    } else {
+        let r = o.smooth_radius
+        for i in 0..nc {
+            let c = coh_pos[i]
+            centers.push(c)
+            kernels.push(AnisoKernel {
+                center: c, extent: v3(r, r, r),
+                g00: 0.0, g01: 0.0, g02: 0.0, g11: 0.0, g12: 0.0, g22: 0.0,
+                weight: 0.0, radius: coh_rad[i],
+            })
+        }
+    }
+
+    let plan = plan_active_bricks(kernels.view_of(), o)?
+    let eval_hash = build_particle_hash(centers.view_of(), eval_radius)
+    let field = LiquidField {
+        mode: o.mode,
+        iso: o.iso_level,
+        smooth_radius: o.smooth_radius,
+        kernels,
+        hash: eval_hash,
+    }
+    .Some(PreparedSurface {
+        origin, field, plan, centers, velocities: coh_vel, eval_radius, droplets,
+    })
+}
+
+priv fn finalize_surface(
+    move prep: PreparedSurface,
+    move res: SdfMeshResult,
+    o: LiquidSurfaceOptions,
+) -> LiquidSurface {
+    let mesh = move res.mesh
+    if o.smooth_iters > 0u32 {
+        taubin_smooth(mut mesh, o.smooth_iters, o.taubin_lambda, o.taubin_mu)
+    }
+    recompute_gradient_normals(mut mesh, prep.field, o.voxel_size)
+    let velocities = interpolate_vertex_velocities(
+        mesh.positions.view_of(),
+        prep.centers.view_of(),
+        prep.velocities.view_of(),
+        prep.field.hash,
+        prep.eval_radius,
+    )
+    for p in mut mesh.positions {
+        p = p.add(prep.origin)
+    }
+    LiquidSurface { mesh, velocities, droplets: move prep.droplets, stats: res.stats }
+}
+
+priv fn empty_liquid_surface(move droplets: Vec<LiquidDroplet>) -> LiquidSurface {
+    LiquidSurface {
+        mesh: Mesh3D {},
+        velocities: [],
+        droplets,
+        stats: SdfMeshStats { total_bricks: 0, active_bricks: 0, verts: 0, tris: 0 },
+    }
+}
+
+/// Pure, single-threaded sparse liquid surface reconstruction (zero I/O or effects).
+pub fn surface_liquid(
+    particles: [LiquidParticle],
+    options: LiquidSurfaceOptions,
+) -> LiquidSurface fails { Error } {
+    let .Some(prep) = prepare_surface(particles, options)? else {
+        return empty_liquid_surface([])
+    }
+    let nb = prep.plan.bricks.len()
+    if nb == 0 {
+        return empty_liquid_surface(move prep.droplets)
+    }
+    let chunk = sdf_mesh_brick_range(prep.field, prep.plan, 0, nb)?
+    let chunks: [SdfBrickChunk; 1] = [move chunk]
+    let res = sdf_merge_bricks(prep.plan, chunks)?
+    finalize_surface(move prep, move res, options)
+}
+
+@derive(Copy)
+priv struct LiquidBrickRange { priv start: u64, priv end: u64 }
+
+priv enum LiquidChunkOut {
+    Ok { chunk: SdfBrickChunk }
+    Err { kind: ErrorKind, detail: str }
+}
+
+/// Parallel, bit-identical counterpart of `surface_liquid` using `std.tasks.par_map`
+/// over contiguous ranges of active `8^3` bricks. Pass `workers = 0` to use
+/// `std.tasks.Tasks.width()`.
+pub fn surface_liquid_par(
+    particles: [LiquidParticle],
+    options: LiquidSurfaceOptions,
+    workers: u32,
+) -> LiquidSurface needs { std.tasks.Tasks } fails { Error } {
+    let .Some(prep) = prepare_surface(particles, options)? else {
+        return empty_liquid_surface([])
+    }
+    let nb = prep.plan.bricks.len()
+    if nb == 0 {
+        return empty_liquid_surface(move prep.droplets)
+    }
+    let want = if workers == 0u32 { std.tasks.Tasks.width() } else { workers.to_u64() }
+    let k = if want < 1 { 1u64 } else if want > nb { nb } else { want }
+    if k <= 1 {
+        let chunk = sdf_mesh_brick_range(prep.field, prep.plan, 0, nb)?
+        let chunks: [SdfBrickChunk; 1] = [move chunk]
+        let res = sdf_merge_bricks(prep.plan, chunks)?
+        return finalize_surface(move prep, move res, options)
+    }
+    let ranges = Vec.with_capacity<LiquidBrickRange>(k)
+    for i in 0..k {
+        ranges.push(LiquidBrickRange { start: (nb * i) / k, end: (nb * (i + 1)) / k })
+    }
+    let outs = std.tasks.par_map(ranges.view_of()) { r =>
+        try {
+            let c = sdf_mesh_brick_range(prep.field, prep.plan, r.start, r.end)?
+            LiquidChunkOut.Ok { chunk: move c }
+        } catch {
+            Error { kind, detail } => LiquidChunkOut.Err { kind, detail }
+        }
+    }
+    let chunks = Vec.with_capacity<SdfBrickChunk>(outs.len())
+    for out in move outs {
+        match out {
+            .Ok { chunk } => chunks.push(move chunk)
+            .Err { kind, detail } => fail err(kind, detail)
+        }
+    }
+    let res = sdf_merge_bricks(prep.plan, chunks.view_of())?
+    finalize_surface(move prep, move res, options)
+}
