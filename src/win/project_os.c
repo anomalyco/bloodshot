@@ -168,16 +168,44 @@ static BOOL CALLBACK bs_proj_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) 
   return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? TRUE : FALSE;
 }
 
-static int32_t bs_proj_sock_wait(SOCKET s, SHORT events, int32_t timeout_ms, uint64_t deadline) {
+// Waits on o->sock alongside o->close_ev because local shutdown(SD_BOTH) does
+// not post FD_CLOSE or reliably wake WSAPoll against a silent AF_UNIX peer.
+static int32_t bs_proj_sock_wait(BsProjObj *o, SHORT events, int32_t timeout_ms,
+                                 uint64_t deadline) {
+  long mask = FD_CLOSE | ((events & POLLWRNORM) ? FD_WRITE : FD_READ);
   for (;;) {
-    int wms = timeout_ms < 0 ? -1 : (int)bs_proj_wait_left(timeout_ms, deadline);
-    WSAPOLLFD pfd = {.fd = s, .events = events, .revents = 0};
-    int rc = WSAPoll(&pfd, 1u, wms);
+    if (bs_proj_is_closed(o)) return BS_PERR_INVAL;
+    WSAPOLLFD pfd = {.fd = o->sock, .events = events, .revents = 0};
+    int rc = WSAPoll(&pfd, 1u, 0);
     if (rc > 0) return (pfd.revents & POLLNVAL) ? BS_PERR_INVAL : 0;
-    if (rc == 0) return -1;
-    int e = WSAGetLastError();
-    if (e != WSAEINTR) return bs_proj_wsaerr(e);
-    if (timeout_ms >= 0 && bs_proj_now_ms() >= deadline) return -1;
+    if (rc < 0) {
+      int e = WSAGetLastError();
+      if (e == WSAEINTR) continue;
+      return bs_proj_wsaerr(e);
+    }
+    DWORD wms = bs_proj_wait_left(timeout_ms, deadline);
+    if (timeout_ms >= 0 && wms == 0u) return -1;
+    WSAEVENT ev = WSACreateEvent();
+    if (ev == WSA_INVALID_EVENT) return bs_proj_wsaerr(WSAGetLastError());
+    if (WSAEventSelect(o->sock, ev, mask) == SOCKET_ERROR) {
+      int e = WSAGetLastError();
+      WSACloseEvent(ev);
+      return bs_proj_is_closed(o) ? BS_PERR_INVAL : bs_proj_wsaerr(e);
+    }
+    DWORD wr = WAIT_OBJECT_0, we = ERROR_SUCCESS;
+    pfd.revents = 0;
+    if (bs_proj_is_closed(o)) {
+      wr = WAIT_OBJECT_0 + 1u;
+    } else if (WSAPoll(&pfd, 1u, 0) == 0) {
+      HANDLE wh[2] = {ev, o->close_ev};
+      wr = WaitForMultipleObjects(o->close_ev ? 2u : 1u, wh, FALSE, wms);
+      we = GetLastError();
+    }
+    (void)WSAEventSelect(o->sock, NULL, 0);
+    WSACloseEvent(ev);
+    if (bs_proj_is_closed(o) || wr == WAIT_OBJECT_0 + 1u) return BS_PERR_INVAL;
+    if (wr == WAIT_TIMEOUT) return -1;
+    if (wr == WAIT_FAILED) return bs_proj_winerr(we);
   }
 }
 
@@ -247,6 +275,8 @@ static int64_t bs_proj_unix_connect(const uint8_t *path, uint64_t n, int32_t tim
   BsProjObj *o = bs_proj_obj_new(BS_OBJ_SOCK);
   if (!o) { closesocket(s); return bs_proj_winerr(ERROR_NOT_ENOUGH_MEMORY); }
   o->sock = s;
+  o->close_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!o->close_ev) { DWORD ce = GetLastError(); bs_proj_release(o); return bs_proj_winerr(ce); }
   int32_t id = bs_proj_insert(o);
   if (id < 0) bs_proj_release(o);
   return id;
@@ -257,85 +287,6 @@ fail:
 }
 
 // Timed overlapped pipe, socket, and file I/O (zero Sleep polling).
-static bool bs_proj_pipe_eof(DWORD e) {
-  return e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED || e == ERROR_HANDLE_EOF ||
-         e == ERROR_NO_DATA;
-}
-
-static int64_t bs_proj_pipe_read_once(HANDLE h, uint8_t *out, DWORD want, int32_t timeout_ms,
-                                      uint64_t deadline) {
-  if (timeout_ms == 0) {
-    DWORD avail = 0;
-    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
-      DWORD e = GetLastError();
-      return bs_proj_pipe_eof(e) ? 0 : bs_proj_winerr(e);
-    }
-    if (avail == 0) return -1;
-  } else if (timeout_ms > 0 && bs_proj_now_ms() >= deadline) {
-    return -1;
-  }
-  HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-  if (!ev) return bs_proj_winerr(GetLastError());
-  OVERLAPPED ov = {.hEvent = ev};
-  DWORD got = 0;
-  int64_t res = 0;
-  if (ReadFile(h, out, want, &got, &ov)) {
-    res = (int64_t)got;
-  } else {
-    DWORD e = GetLastError();
-    if (e != ERROR_IO_PENDING) {
-      res = bs_proj_pipe_eof(e) ? 0 : bs_proj_winerr(e);
-    } else {
-      DWORD wr = WaitForSingleObject(ev, bs_proj_wait_left(timeout_ms, deadline));
-      DWORD we = GetLastError();
-      if (wr != WAIT_OBJECT_0) (void)CancelIoEx(h, &ov);
-      if (GetOverlappedResult(h, &ov, &got, wr != WAIT_OBJECT_0)) {
-        res = (int64_t)got;
-      } else {
-        DWORD ce = GetLastError();
-        if (bs_proj_pipe_eof(ce)) res = 0;
-        else if (wr == WAIT_TIMEOUT && ce == ERROR_OPERATION_ABORTED) res = -1;
-        else res = bs_proj_winerr(wr == WAIT_FAILED ? we : ce);
-      }
-    }
-  }
-  CloseHandle(ev);
-  return res;
-}
-
-static int64_t bs_proj_pipe_write_all(HANDLE h, const uint8_t *data, uint64_t len,
-                                      int32_t timeout_ms, uint64_t deadline) {
-  HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-  if (!ev) return bs_proj_winerr(GetLastError());
-  uint64_t off = 0;
-  int64_t res = 0;
-  while (off < len) {
-    DWORD wms = bs_proj_wait_left(timeout_ms, deadline);
-    if (timeout_ms > 0 && wms == 0u) { res = -1; break; }
-    DWORD want = (len - off) > (1u << 20) ? (1u << 20) : (DWORD)(len - off);
-    OVERLAPPED ov = {.hEvent = ev};
-    (void)ResetEvent(ev);
-    DWORD sent = 0;
-    if (!WriteFile(h, data + off, want, &sent, &ov)) {
-      DWORD e = GetLastError();
-      if (e != ERROR_IO_PENDING) { res = bs_proj_winerr(e); break; }
-      DWORD wr = WaitForSingleObject(ev, wms);
-      DWORD we = GetLastError();
-      if (wr != WAIT_OBJECT_0) (void)CancelIoEx(h, &ov);
-      if (!GetOverlappedResult(h, &ov, &sent, wr != WAIT_OBJECT_0)) {
-        DWORD ce = GetLastError();
-        res = (wr == WAIT_TIMEOUT && ce == ERROR_OPERATION_ABORTED)
-                  ? -1 : bs_proj_winerr(wr == WAIT_FAILED ? we : ce);
-        break;
-      }
-    }
-    if (sent == 0) { res = BS_PERR_PIPE; break; }
-    off += (uint64_t)sent;
-  }
-  CloseHandle(ev);
-  return res < 0 ? res : (int64_t)off;
-}
-
 static int64_t bs_proj_fd_read(int32_t fd, int32_t timeout_ms, uint8_t *out, uint64_t cap) {
   if (fd < 0) return BS_PERR_INVAL;
   if (cap == 0) return 0;
@@ -353,10 +304,10 @@ static int64_t bs_proj_fd_read(int32_t fd, int32_t timeout_ms, uint8_t *out, uin
     else if (ReadFile(o->rh, out, want, &got, NULL)) res = (int64_t)got;
     else { DWORD e = GetLastError(); res = e == ERROR_HANDLE_EOF ? 0 : bs_proj_winerr(e); }
   } else if (o->kind == BS_OBJ_PIPE) {
-    res = o->rh ? bs_proj_pipe_read_once(o->rh, out, want, timeout_ms, deadline) : BS_PERR_ACCES;
+    res = o->rh ? bs_proj_pipe_read_once(o, out, want, timeout_ms, deadline) : BS_PERR_ACCES;
   } else if (o->kind == BS_OBJ_SOCK) {
     for (;;) {
-      int32_t w = bs_proj_sock_wait(o->sock, POLLRDNORM, timeout_ms, deadline);
+      int32_t w = bs_proj_sock_wait(o, POLLRDNORM, timeout_ms, deadline);
       if (w != 0) { res = w; break; }
       int r = recv(o->sock, (char *)out, (int)want, 0);
       if (r >= 0) { res = (int64_t)r; break; }
@@ -396,12 +347,12 @@ static int64_t bs_proj_fd_write(int32_t fd, int32_t timeout_ms, const uint8_t *d
       if (res == 0) res = (int64_t)off;
     }
   } else if (o->kind == BS_OBJ_PIPE) {
-    res = o->wh ? bs_proj_pipe_write_all(o->wh, data, len, timeout_ms, deadline) : BS_PERR_ACCES;
+    res = o->wh ? bs_proj_pipe_write_all(o, data, len, timeout_ms, deadline) : BS_PERR_ACCES;
   } else if (o->kind == BS_OBJ_SOCK) {
     uint64_t off = 0;
     res = 0;
     while (off < len) {
-      int32_t w = bs_proj_sock_wait(o->sock, POLLWRNORM, timeout_ms, deadline);
+      int32_t w = bs_proj_sock_wait(o, POLLWRNORM, timeout_ms, deadline);
       if (w != 0) { res = w; break; }
       int want = (len - off) > (1u << 20) ? (int)(1u << 20) : (int)(len - off);
       int s = send(o->sock, (const char *)(data + off), want, 0);
@@ -421,12 +372,13 @@ static int64_t bs_proj_fd_write(int32_t fd, int32_t timeout_ms, const uint8_t *d
 }
 
 // Shared peek-and-consume readline for overlapped pipes and non-blocking sockets.
-static int64_t bs_proj_stream_readline(const BsProjObj *o, int32_t timeout_ms, uint64_t deadline,
+static int64_t bs_proj_stream_readline(BsProjObj *o, int32_t timeout_ms, uint64_t deadline,
                                        uint8_t *out, uint64_t cap) {
   bool is_pipe = o->kind == BS_OBJ_PIPE;
   uint8_t peek[4096];
   uint64_t pos = 0;
   for (;;) {
+    if (bs_proj_is_closed(o)) return BS_PERR_INVAL;
     DWORD peeked = 0;
     if (is_pipe) {
       DWORD avail = 0;
@@ -437,12 +389,12 @@ static int64_t bs_proj_stream_readline(const BsProjObj *o, int32_t timeout_ms, u
       if (peeked == 0) {
         // Zero-byte overlapped read blocks in NPFS until data arrives or peer closes.
         uint8_t dummy = 0;
-        int64_t w = bs_proj_pipe_read_once(o->rh, &dummy, 0u, timeout_ms, deadline);
+        int64_t w = bs_proj_pipe_read_once(o, &dummy, 0u, timeout_ms, deadline);
         if (w < 0) return w;
         continue;
       }
     } else {
-      int32_t w = bs_proj_sock_wait(o->sock, POLLRDNORM, timeout_ms, deadline);
+      int32_t w = bs_proj_sock_wait(o, POLLRDNORM, timeout_ms, deadline);
       if (w != 0) return w;
       int pk = recv(o->sock, (char *)peek, (int)sizeof peek, MSG_PEEK);
       if (pk == 0) return (int64_t)pos;
@@ -459,7 +411,7 @@ static int64_t bs_proj_stream_readline(const BsProjObj *o, int32_t timeout_ms, u
     uint64_t room = cap - pos;
     if (room == 0) {
       uint8_t drop = 0;
-      if (is_pipe) (void)bs_proj_pipe_read_once(o->rh, &drop, 1u, timeout_ms, deadline);
+      if (is_pipe) (void)bs_proj_pipe_read_once(o, &drop, 1u, timeout_ms, deadline);
       else (void)recv(o->sock, (char *)&drop, 1, 0);
       return -2;
     }
@@ -467,7 +419,7 @@ static int64_t bs_proj_stream_readline(const BsProjObj *o, int32_t timeout_ms, u
     DWORD read_n = overflow ? (DWORD)room : take;
     int64_t r;
     if (is_pipe) {
-      r = bs_proj_pipe_read_once(o->rh, out + pos, read_n, timeout_ms, deadline);
+      r = bs_proj_pipe_read_once(o, out + pos, read_n, timeout_ms, deadline);
       if (r < 0) return r;
     } else {
       int sr = recv(o->sock, (char *)(out + pos), (int)read_n, 0);
@@ -483,7 +435,7 @@ static int64_t bs_proj_stream_readline(const BsProjObj *o, int32_t timeout_ms, u
     if (out[pos - 1u] == '\n') return (int64_t)pos;
     if (overflow && (uint64_t)r == room) {
       uint8_t drop = 0;
-      if (is_pipe) (void)bs_proj_pipe_read_once(o->rh, &drop, 1u, timeout_ms, deadline);
+      if (is_pipe) (void)bs_proj_pipe_read_once(o, &drop, 1u, timeout_ms, deadline);
       else (void)recv(o->sock, (char *)&drop, 1, 0);
       return -2;
     }
@@ -527,7 +479,7 @@ static int64_t bs_proj_fd_readline(int32_t fd, int32_t timeout_ms, uint8_t *out,
 
 static int32_t bs_proj_probe_one(BsProjObj *o) {
   if (!o || o->kind == BS_OBJ_PROC || o->kind == BS_OBJ_DIR) return 4;
-  if (InterlockedCompareExchange(&o->closed, 0, 0) != 0) return 4;
+  if (bs_proj_is_closed(o)) return 4;
   if (o->kind == BS_OBJ_FILE) return o->rh ? 1 : 0;
   if (o->kind == BS_OBJ_PIPE) {
     if (!o->rh) return 0;
@@ -569,12 +521,14 @@ static int32_t bs_proj_fd_poll(const int32_t *fds, uint64_t n, int32_t timeout_m
     DWORD wms = bs_proj_wait_left(timeout_ms, deadline);
     if (timeout_ms >= 0 && wms == 0u) break;
 
-    HANDLE evs[16] = {0};
+    // evs[0..nown) are per-call owned events; evs[nown..nown+nclose) are borrowed
+    // socket close_ev handles (never closed by poll cleanup; 32 <= MAXIMUM_WAIT_OBJECTS).
+    HANDLE evs[32] = {0}, close_evs[16] = {0};
     OVERLAPPED ovs[16] = {0};
     uint64_t slot_of[16] = {0};
     bool pending[16] = {0}, sock_armed[16] = {0}, immediate = false;
     uint8_t dummy[16] = {0};
-    DWORD nev = 0;
+    DWORD nown = 0, nclose = 0;
     int32_t arm_err = 0;
     for (uint64_t i = 0; i < n && !immediate && !arm_err; i++) {
       BsProjObj *o = objs[i];
@@ -582,34 +536,42 @@ static int32_t bs_proj_fd_poll(const int32_t *fds, uint64_t n, int32_t timeout_m
       if (o->kind == BS_OBJ_PIPE && o->rh) {
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!ev) { arm_err = bs_proj_winerr(GetLastError()); break; }
-        ovs[nev].hEvent = evs[nev] = ev;
-        slot_of[nev] = i;
+        ovs[nown].hEvent = evs[nown] = ev;
+        slot_of[nown] = i;
         DWORD got = 0;
-        if (!ReadFile(o->rh, &dummy[nev], 0u, &got, &ovs[nev]) &&
-            GetLastError() == ERROR_IO_PENDING) pending[nev] = true;
+        if (!ReadFile(o->rh, &dummy[nown], 0u, &got, &ovs[nown]) &&
+            GetLastError() == ERROR_IO_PENDING) pending[nown] = true;
         else immediate = true;
-        nev++;
+        nown++;
+        if (bs_proj_is_closed(o)) immediate = true;
       } else if (o->kind == BS_OBJ_SOCK) {
         HANDLE ev = WSACreateEvent();
         if (ev == WSA_INVALID_EVENT) { arm_err = bs_proj_wsaerr(WSAGetLastError()); break; }
-        evs[nev] = ev;
-        slot_of[nev] = i;
-        if (WSAEventSelect(o->sock, ev, FD_READ | FD_CLOSE) == SOCKET_ERROR)
-          arm_err = bs_proj_wsaerr(WSAGetLastError());
-        else sock_armed[nev] = true;
-        nev++;
+        evs[nown] = ev;
+        slot_of[nown] = i;
+        if (WSAEventSelect(o->sock, ev, FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+          if (bs_proj_is_closed(o)) immediate = true;
+          else arm_err = bs_proj_wsaerr(WSAGetLastError());
+        } else {
+          sock_armed[nown] = true;
+          if (o->close_ev) close_evs[nclose++] = o->close_ev;
+          if (bs_proj_is_closed(o)) immediate = true;
+        }
+        nown++;
       }
     }
     DWORD wr = WAIT_OBJECT_0, we = ERROR_SUCCESS;
     if (!arm_err && !immediate) {
-      if (nev == 0) {
+      for (DWORD c = 0; c < nclose; c++) evs[nown + c] = close_evs[c];
+      DWORD nwait = nown + nclose;
+      if (nwait == 0) {
         if (timeout_ms > 0) Sleep(wms);
         wr = WAIT_TIMEOUT;
-      } else if ((wr = WaitForMultipleObjects(nev, evs, FALSE, wms)) == WAIT_FAILED) {
+      } else if ((wr = WaitForMultipleObjects(nwait, evs, FALSE, wms)) == WAIT_FAILED) {
         we = GetLastError();
       }
     }
-    for (DWORD k = 0; k < nev; k++) {
+    for (DWORD k = 0; k < nown; k++) {
       BsProjObj *o = objs[slot_of[k]];
       if (pending[k]) {
         DWORD got = 0;

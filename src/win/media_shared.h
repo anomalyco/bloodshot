@@ -467,7 +467,7 @@ static inline bool bs_media_build_private_dacl(PACL *dacl_out, bool inherit_chil
       (GetLastError() != ERROR_NO_TOKEN ||
        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)))
     return false;
-  BYTE stack_buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  alignas(TOKEN_USER) BYTE stack_buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
   TOKEN_USER *tu = (TOKEN_USER *)stack_buf;
   void *heap_buf = NULL;
   DWORD need = 0;
@@ -482,7 +482,7 @@ static inline bool bs_media_build_private_dacl(PACL *dacl_out, bool inherit_chil
     if (err != ERROR_SUCCESS) { free(heap_buf); CloseHandle(tok); SetLastError(err); return false; }
   }
   CloseHandle(tok);
-  BYTE sys_sid[SECURITY_MAX_SID_SIZE], adm_sid[SECURITY_MAX_SID_SIZE];
+  alignas(DWORD) BYTE sys_sid[SECURITY_MAX_SID_SIZE], adm_sid[SECURITY_MAX_SID_SIZE];
   DWORD sys_len = sizeof sys_sid, adm_len = sizeof adm_sid;
   if (!tu->User.Sid || !IsValidSid(tu->User.Sid) ||
       !CreateWellKnownSid(WinLocalSystemSid, NULL, sys_sid, &sys_len) ||
@@ -575,8 +575,13 @@ static inline bool bs_media_dir_create_private(const char *path) {
   // CreateDirectoryW caps unprefixed paths at 248 UTF-16 code units (including resolved cwd).
   if (wcsncmp(wide, L"\\\\?\\", 4) && wcsncmp(wide, L"\\\\.\\", 4)) {
     DWORD n = GetFullPathNameW(wide, BS_MEDIA_WIDE_MAX, full, NULL);
-    if (!n || n + 8 >= BS_MEDIA_WIDE_MAX) return false;
-    if (n >= 240 && full[0] == L'\\' && full[1] == L'\\') {
+    if (!n || n >= BS_MEDIA_WIDE_MAX - 8) {
+      if (n) SetLastError(ERROR_FILENAME_EXCED_RANGE);
+      return false;
+    }
+    if (n >= 240 && (!wcsncmp(full, L"\\\\?\\", 4) || !wcsncmp(full, L"\\\\.\\", 4))) {
+      memcpy(wide, full, ((size_t)n + 1) * sizeof(wchar_t));
+    } else if (n >= 240 && full[0] == L'\\' && full[1] == L'\\') {
       memcpy(wide, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
       memcpy(wide + 8, full + 2, ((size_t)n - 1) * sizeof(wchar_t));
     } else if (n >= 240 && full[1] == L':') {

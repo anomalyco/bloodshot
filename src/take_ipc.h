@@ -94,10 +94,10 @@ static inline HANDLE bs_take_handle(const char *name) {
 static inline bool bs_take_fail(HANDLE req, HANDLE pix) {
     BsTakeWinState *st=bs_take_win_state();
     if (InterlockedExchange(&st->poisoned,1)==0) {
-        HANDLE a=req ? req : st->req;
-        HANDLE b=pix ? pix : st->pix;
-        if (!a) a=bs_take_handle("BLOODSHOT_TAKE_REQUEST");
-        if (!b) b=bs_take_handle("BLOODSHOT_TAKE_PIXELS");
+        HANDLE a=(req && req!=INVALID_HANDLE_VALUE) ? req : st->req;
+        HANDLE b=(pix && pix!=INVALID_HANDLE_VALUE) ? pix : st->pix;
+        if (!a || a==INVALID_HANDLE_VALUE) a=bs_take_handle("BLOODSHOT_TAKE_REQUEST");
+        if (!b || b==INVALID_HANDLE_VALUE) b=bs_take_handle("BLOODSHOT_TAKE_PIXELS");
         st->req=NULL;
         st->pix=NULL;
         if (a && a!=INVALID_HANDLE_VALUE) {
@@ -136,7 +136,7 @@ static inline bool bs_take_io_until(HANDLE pipe, void *buf, size_t size,
             if (GetLastError()!=ERROR_IO_PENDING) { ok=false; break; }
             DWORD wr=WaitForSingleObject(ev,wait_ms);
             if (wr==WAIT_OBJECT_0) {
-                if (!GetOverlappedResult(pipe,&ov,&got,FALSE)) { ok=false; break; }
+                if (!GetOverlappedResult(pipe,&ov,&got,TRUE)) { ok=false; break; }
             } else {
                 (void)CancelIoEx(pipe,&ov);
                 // Always wait for cancellation before ov and buf leave scope.
@@ -174,7 +174,7 @@ static inline bool bs_take_read_until(BsTakeInput input, uint8_t *dst, size_t si
     if (!size) return true;
     BsTakeWinState *st=bs_take_win_state();
     if (InterlockedCompareExchange(&st->poisoned,0,0)!=0) return false;
-    if (!input || input==INVALID_HANDLE_VALUE || !dst) return bs_take_fail(st->req,input);
+    if (!input || input==INVALID_HANDLE_VALUE || !dst) return bs_take_fail(st->req,input==INVALID_HANDLE_VALUE ? NULL : input);
     if (!bs_take_io_until(input,dst,size,false,deadline)) return bs_take_fail(st->req,input);
     return true;
 }

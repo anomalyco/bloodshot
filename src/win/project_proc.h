@@ -62,6 +62,99 @@ static inline int32_t bs_proj_make_pipe(DWORD server_access, DWORD client_access
   return bs_proj_winerr(last_err);
 }
 
+static inline bool bs_proj_pipe_eof(DWORD e) {
+  return e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED || e == ERROR_HANDLE_EOF ||
+         e == ERROR_NO_DATA;
+}
+
+// Single timed overlapped read on o->rh. Re-checks o->closed after ERROR_IO_PENDING
+// because CancelIoEx is not sticky when fd_close races with ReadFile.
+static inline int64_t bs_proj_pipe_read_once(BsProjObj *o, uint8_t *out, DWORD want,
+                                             int32_t timeout_ms, uint64_t deadline) {
+  if (bs_proj_is_closed(o)) return BS_PERR_INVAL;
+  HANDLE h = o->rh;
+  if (timeout_ms == 0) {
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+      DWORD e = GetLastError();
+      return bs_proj_pipe_eof(e) ? 0 : bs_proj_winerr(e);
+    }
+    if (avail == 0) return -1;
+  } else if (timeout_ms > 0 && bs_proj_now_ms() >= deadline) {
+    return -1;
+  }
+  HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!ev) return bs_proj_winerr(GetLastError());
+  OVERLAPPED ov = {.hEvent = ev};
+  DWORD got = 0;
+  int64_t res = 0;
+  if (ReadFile(h, out, want, &got, &ov)) {
+    res = (int64_t)got;
+  } else {
+    DWORD e = GetLastError();
+    if (e != ERROR_IO_PENDING) {
+      res = bs_proj_pipe_eof(e) ? 0 : bs_proj_winerr(e);
+    } else {
+      DWORD wr = WAIT_OBJECT_0, we = ERROR_SUCCESS;
+      bool closed = bs_proj_is_closed(o);
+      if (!closed) {
+        wr = WaitForSingleObject(ev, bs_proj_wait_left(timeout_ms, deadline));
+        we = GetLastError();
+      }
+      if (closed || wr != WAIT_OBJECT_0) (void)CancelIoEx(h, &ov);
+      if (GetOverlappedResult(h, &ov, &got, TRUE)) {
+        res = (int64_t)got;
+      } else {
+        DWORD ce = GetLastError();
+        if (bs_proj_is_closed(o) && ce == ERROR_OPERATION_ABORTED) res = BS_PERR_INVAL;
+        else if (bs_proj_pipe_eof(ce)) res = 0;
+        else if (wr == WAIT_TIMEOUT && ce == ERROR_OPERATION_ABORTED) res = -1;
+        else res = bs_proj_winerr(wr == WAIT_FAILED ? we : ce);
+      }
+    }
+  }
+  CloseHandle(ev);
+  return res;
+}
+
+static inline int64_t bs_proj_pipe_write_all(BsProjObj *o, const uint8_t *data, uint64_t len,
+                                             int32_t timeout_ms, uint64_t deadline) {
+  if (bs_proj_is_closed(o)) return BS_PERR_INVAL;
+  HANDLE h = o->wh;
+  HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!ev) return bs_proj_winerr(GetLastError());
+  uint64_t off = 0;
+  int64_t res = 0;
+  while (off < len) {
+    if (bs_proj_is_closed(o)) { res = BS_PERR_INVAL; break; }
+    DWORD wms = bs_proj_wait_left(timeout_ms, deadline);
+    if (timeout_ms > 0 && wms == 0u) { res = -1; break; }
+    DWORD want = (len - off) > (1u << 20) ? (1u << 20) : (DWORD)(len - off);
+    OVERLAPPED ov = {.hEvent = ev};
+    (void)ResetEvent(ev);
+    DWORD sent = 0;
+    if (!WriteFile(h, data + off, want, &sent, &ov)) {
+      DWORD e = GetLastError();
+      if (e != ERROR_IO_PENDING) { res = bs_proj_winerr(e); break; }
+      DWORD wr = WAIT_OBJECT_0, we = ERROR_SUCCESS;
+      bool closed = bs_proj_is_closed(o);
+      if (!closed) { wr = WaitForSingleObject(ev, wms); we = GetLastError(); }
+      if (closed || wr != WAIT_OBJECT_0) (void)CancelIoEx(h, &ov);
+      if (!GetOverlappedResult(h, &ov, &sent, TRUE)) {
+        DWORD ce = GetLastError();
+        if (bs_proj_is_closed(o) && ce == ERROR_OPERATION_ABORTED) res = BS_PERR_INVAL;
+        else if (wr == WAIT_TIMEOUT && ce == ERROR_OPERATION_ABORTED) res = -1;
+        else res = bs_proj_winerr(wr == WAIT_FAILED ? we : ce);
+        break;
+      }
+    }
+    if (sent == 0) { res = BS_PERR_PIPE; break; }
+    off += (uint64_t)sent;
+  }
+  CloseHandle(ev);
+  return res < 0 ? res : (int64_t)off;
+}
+
 static inline char **bs_proj_split_nul(const uint8_t *buf, uint64_t n, char **backing,
                                        size_t *count_out) {
   *backing = NULL;
@@ -287,7 +380,10 @@ static inline wchar_t *bs_proj_cwd_wide(const uint8_t *p, uint64_t n, int32_t *e
   wchar_t *w = bs_proj_utf8_to_wide_n(p, n, err_out);
   if (!w) return NULL;
   for (wchar_t *q = w; *q; q++) if (*q == L'/') *q = L'\\';
-  if (!wcsncmp(w, L"\\\\?\\", 4) && wcsncmp(w, L"\\\\?\\UNC\\", 8)) {
+  if (!wcsncmp(w, L"\\\\?\\UNC\\", 8)) {
+    size_t rem = wcslen(w + 8);
+    if (rem + 2u < MAX_PATH) memmove(w + 2, w + 8, (rem + 1u) * sizeof(wchar_t));
+  } else if (!wcsncmp(w, L"\\\\?\\", 4)) {
     size_t rem = wcslen(w + 4);
     if (rem < MAX_PATH) memmove(w, w + 4, (rem + 1u) * sizeof(wchar_t));
   }
@@ -420,8 +516,7 @@ static inline int32_t bs_proj_kill_raw(HANDLE proc, HANDLE job) {
     DWORD code = 0;
     return GetExitCodeProcess(proc, &code) ? bs_proj_decode_exit(code) : -2;
   }
-  if (job) (void)TerminateJobObject(job, 137u);
-  else (void)TerminateProcess(proc, 137u);
+  if (!job || !TerminateJobObject(job, 137u)) (void)TerminateProcess(proc, 137u);
   return WaitForSingleObject(proc, INFINITE) == WAIT_OBJECT_0 ? -(100 + 9) : -2;
 }
 

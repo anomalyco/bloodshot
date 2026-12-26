@@ -120,8 +120,9 @@ typedef struct {
   BsProjKind kind;
   HANDLE rh;    // dir, readable file, or pipe read end
   HANDLE wh;    // writable file, or pipe write end (may equal rh for duplex)
-  SOCKET sock;  // AF_UNIX socket (INVALID_SOCKET otherwise)
-  HANDLE proc;  // child process handle (BS_OBJ_PROC)
+  SOCKET sock;      // AF_UNIX socket (INVALID_SOCKET otherwise)
+  HANDLE close_ev;  // manual-reset wakeup signaled by fd_close (BS_OBJ_SOCK)
+  HANDLE proc;      // child process handle (BS_OBJ_PROC)
   HANDLE job;   // optional kill-on-close job object (BS_OBJ_PROC)
   SRWLOCK dir_lock;
 } BsProjObj;
@@ -153,6 +154,7 @@ static inline void bs_proj_release(BsProjObj *o) {
   bs_proj_close_handle(o->rh);
   if (o->wh != o->rh) bs_proj_close_handle(o->wh);
   if (o->sock != INVALID_SOCKET) (void)closesocket(o->sock);
+  bs_proj_close_handle(o->close_ev);
   bs_proj_close_handle(o->proc);
   bs_proj_close_handle(o->job);
   free(o);
@@ -208,6 +210,10 @@ static inline BsProjObj *bs_proj_take(int32_t id, bool want_proc) {
   return o;
 }
 
+static inline bool bs_proj_is_closed(BsProjObj *o) {
+  return InterlockedCompareExchange(&o->closed, 0, 0) != 0;
+}
+
 static inline int32_t bs_proj_fd_close(int32_t fd) {
   if (fd < 0) return 0;
   BsProjObj *o = bs_proj_take(fd, false);
@@ -216,8 +222,9 @@ static inline int32_t bs_proj_fd_close(int32_t fd) {
     if (o->kind == BS_OBJ_PIPE) {
       if (o->rh && o->rh != INVALID_HANDLE_VALUE) (void)CancelIoEx(o->rh, NULL);
       if (o->wh && o->wh != INVALID_HANDLE_VALUE && o->wh != o->rh) (void)CancelIoEx(o->wh, NULL);
-    } else if (o->kind == BS_OBJ_SOCK && o->sock != INVALID_SOCKET) {
-      (void)shutdown(o->sock, SD_BOTH);
+    } else if (o->kind == BS_OBJ_SOCK) {
+      if (o->close_ev) (void)SetEvent(o->close_ev);
+      if (o->sock != INVALID_SOCKET) (void)shutdown(o->sock, SD_BOTH);
     }
   }
   bs_proj_release(o);
@@ -256,7 +263,7 @@ static inline wchar_t *bs_proj_abs_wide(const uint8_t *p, uint64_t n, int32_t *e
   if (!raw || !wcsncmp(raw, L"\\\\?\\", 4) || !wcsncmp(raw, L"\\\\.\\", 4)) return raw;
   DWORD need = GetFullPathNameW(raw, 0, NULL, NULL);
   if (!need || need >= BS_PROJ_PATH_CAP) {
-    DWORD e = GetLastError();
+    DWORD e = need ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
     free(raw);
     *err_out = bs_proj_winerr(e ? e : ERROR_FILENAME_EXCED_RANGE);
     return NULL;
@@ -266,17 +273,19 @@ static inline wchar_t *bs_proj_abs_wide(const uint8_t *p, uint64_t n, int32_t *e
   DWORD got = GetFullPathNameW(raw, need, full, NULL);
   free(raw);
   if (!got || got >= need) {
-    DWORD e = GetLastError();
+    DWORD e = got ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
     free(full);
     *err_out = bs_proj_winerr(e ? e : ERROR_INVALID_NAME);
     return NULL;
   }
-  if (got >= 240u && full[0] == L'\\' && full[1] == L'\\') {
-    memmove(full + 8, full + 2, ((size_t)got - 1u) * sizeof(wchar_t));
-    memcpy(full, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
-  } else if (got >= 240u && full[1] == L':') {
-    memmove(full + 4, full, ((size_t)got + 1u) * sizeof(wchar_t));
-    memcpy(full, L"\\\\?\\", 4 * sizeof(wchar_t));
+  if (got >= 240u && wcsncmp(full, L"\\\\?\\", 4) && wcsncmp(full, L"\\\\.\\", 4)) {
+    if (full[0] == L'\\' && full[1] == L'\\') {
+      memmove(full + 8, full + 2, ((size_t)got - 1u) * sizeof(wchar_t));
+      memcpy(full, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
+    } else if (full[1] == L':') {
+      memmove(full + 4, full, ((size_t)got + 1u) * sizeof(wchar_t));
+      memcpy(full, L"\\\\?\\", 4 * sizeof(wchar_t));
+    }
   }
   return full;
 }
@@ -284,7 +293,7 @@ static inline wchar_t *bs_proj_abs_wide(const uint8_t *p, uint64_t n, int32_t *e
 static inline wchar_t *bs_proj_handle_path(HANDLE h, int32_t *err_out) {
   DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
   if (!need || need >= BS_PROJ_PATH_CAP) {
-    DWORD e = GetLastError();
+    DWORD e = need ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
     *err_out = bs_proj_winerr(e ? e : ERROR_FILENAME_EXCED_RANGE);
     return NULL;
   }
@@ -292,7 +301,7 @@ static inline wchar_t *bs_proj_handle_path(HANDLE h, int32_t *err_out) {
   if (!buf) { *err_out = bs_proj_winerr(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
   DWORD got = GetFinalPathNameByHandleW(h, buf, need + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
   if (!got || got > need) {
-    DWORD e = GetLastError();
+    DWORD e = got ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
     free(buf);
     *err_out = bs_proj_winerr(e ? e : ERROR_INVALID_NAME);
     return NULL;
@@ -626,7 +635,9 @@ static inline int64_t bs_proj_dir_list(int32_t dir_fd, uint8_t *out, uint64_t ca
   for (;;) {
     if (!GetFileInformationByHandleEx(o->rh, cls, buf, buf_sz)) {
       DWORD e = GetLastError();
-      result = e == ERROR_NO_MORE_FILES ? (int64_t)total : (int64_t)bs_proj_winerr(e);
+      bool end = e == ERROR_NO_MORE_FILES ||
+                 (cls == FileFullDirectoryRestartInfo && e == ERROR_FILE_NOT_FOUND);
+      result = end ? (int64_t)total : (int64_t)bs_proj_winerr(e);
       break;
     }
     cls = FileFullDirectoryInfo;
