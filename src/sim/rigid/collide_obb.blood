@@ -1,0 +1,497 @@
+/// 15-axis SAT OBB-OBB collision with Sutherland-Hodgman manifold clipping,
+/// widest-spread manifold reduction, OBB-plane, and OBB ray/sphere casts.
+/// Convention: `RawContact.normal` points from B toward A (pushing A along `+normal` separates).
+namespace bloodshot
+
+/// World-space oriented bounding box.
+@derive(Copy)
+priv struct WorldObb {
+    priv center: V3
+    priv axes: [V3; 3]
+    priv half: V3
+}
+
+/// Unsolved narrowphase contact point (32 bytes).
+@derive(Copy)
+priv struct RawContact {
+    priv point: V3
+    priv normal: V3
+    priv penetration: f32
+    priv feature: u32
+    priv surface_b: SurfaceKind
+}
+
+@derive(Copy)
+priv struct ClipVertex {
+    priv p: V3
+    priv id: u32
+}
+
+priv fn world_obb_from_pose(pos: V3, rot: RigidQuat, col: Collider, half: V3) -> WorldObb {
+    let q = rot.mul(col.rotation).normalized()
+    let m = matrix_from_quat(q)
+    WorldObb {
+        center: pos.add(rot.rotate(col.offset))
+        axes: [m.c0, m.c1, m.c2]
+        half: v3(
+            std.num.max<f32>(half.x, 1.0e-4f32),
+            std.num.max<f32>(half.y, 1.0e-4f32),
+            std.num.max<f32>(half.z, 1.0e-4f32),
+        )
+    }
+}
+
+priv fn world_obb_aabb(b: WorldObb) -> RigidAabb {
+    let ex = std.f32.abs(b.axes[0].x) * b.half.x + std.f32.abs(b.axes[1].x) * b.half.y + std.f32.abs(b.axes[2].x) * b.half.z
+    let ey = std.f32.abs(b.axes[0].y) * b.half.x + std.f32.abs(b.axes[1].y) * b.half.y + std.f32.abs(b.axes[2].y) * b.half.z
+    let ez = std.f32.abs(b.axes[0].z) * b.half.x + std.f32.abs(b.axes[1].z) * b.half.y + std.f32.abs(b.axes[2].z) * b.half.z
+    let e = v3(ex, ey, ez)
+    RigidAabb { min: b.center.sub(e), max: b.center.add(e) }
+}
+
+@inline
+priv fn world_obb_project_radius(b: WorldObb, axis: V3) -> f32 {
+    b.half.x * std.f32.abs(b.axes[0].dot(axis)) +
+        b.half.y * std.f32.abs(b.axes[1].dot(axis)) +
+        b.half.z * std.f32.abs(b.axes[2].dot(axis))
+}
+
+@inline
+priv fn world_obb_to_local(b: WorldObb, p: V3) -> V3 {
+    let d = p.sub(b.center)
+    v3(d.dot(b.axes[0]), d.dot(b.axes[1]), d.dot(b.axes[2]))
+}
+
+@inline
+priv fn world_obb_to_world(b: WorldObb, lp: V3) -> V3 {
+    b.center.add(b.axes[0].mul(lp.x)).add(b.axes[1].mul(lp.y)).add(b.axes[2].mul(lp.z))
+}
+
+@inline
+priv fn world_obb_corner(b: WorldObb, mask: u64) -> V3 {
+    let sx = if (mask & 1) != 0 { b.half.x } else { -b.half.x }
+    let sy = if (mask & 2) != 0 { b.half.y } else { -b.half.y }
+    let sz = if (mask & 4) != 0 { b.half.z } else { -b.half.z }
+    world_obb_to_world(b, v3(sx, sy, sz))
+}
+
+/// Closest point on or inside `b` to world point `p`.
+priv fn world_obb_closest_point(b: WorldObb, p: V3) -> V3 {
+    let lp = world_obb_to_local(b, p)
+    let cp = v3(
+        clamp_f32(lp.x, -b.half.x, b.half.x),
+        clamp_f32(lp.y, -b.half.y, b.half.y),
+        clamp_f32(lp.z, -b.half.z, b.half.z),
+    )
+    world_obb_to_world(b, cp)
+}
+
+/// Sutherland-Hodgman clip of polygon `poly` to half-space `dot(n, p) <= limit`.
+priv fn clip_polygon_plane(poly: Vec<ClipVertex>, n: V3, limit: f32, plane_tag: u32) -> Vec<ClipVertex> {
+    let count = poly.len()
+    if count == 0 { return [] }
+    let out = Vec.with_capacity<ClipVertex>(count + 1)
+    let prev = poly[count - 1]
+    let d_prev = n.dot(prev.p) - limit
+    for i in 0..count {
+        let cur = poly[i]
+        let d_cur = n.dot(cur.p) - limit
+        if d_cur <= 0.0f32 {
+            if d_prev > 0.0f32 {
+                let denom = d_prev - d_cur
+                let t = if std.f32.abs(denom) > 1.0e-12f32 { d_prev / denom } else { 0.0f32 }
+                let ip = vector_lerp(prev.p, cur.p, clamp_f32(t, 0.0f32, 1.0f32))
+                out.push(ClipVertex { p: ip, id: (prev.id ^ (cur.id << 3u32)) ^ (plane_tag << 12u32) })
+            }
+            out.push(cur)
+        } else if d_prev <= 0.0f32 {
+            let denom = d_prev - d_cur
+            let t = if std.f32.abs(denom) > 1.0e-12f32 { d_prev / denom } else { 0.0f32 }
+            let ip = vector_lerp(prev.p, cur.p, clamp_f32(t, 0.0f32, 1.0f32))
+            out.push(ClipVertex { p: ip, id: (prev.id ^ (cur.id << 3u32)) ^ (plane_tag << 12u32) })
+        }
+        prev = cur
+        d_prev = d_cur
+    }
+    out
+}
+
+/// Reduce a contact list to at most `max_pts` (4..8), keeping the deepest
+/// point and maximizing projected manifold spread.
+priv fn reduce_manifold(pts: Vec<RawContact>, max_pts: u64) -> Vec<RawContact> {
+    let n = pts.len()
+    if n <= max_pts { return pts.clone() }
+    let chosen = Vec.filled<bool>(n, false)
+    let out = Vec.with_capacity<RawContact>(max_pts)
+
+    // 1. Deepest point.
+    let i0: u64 = 0
+    for i in 1..n {
+        if pts[i].penetration > pts[i0].penetration { i0 = i }
+    }
+    chosen[i0] = true
+    out.push(pts[i0])
+    if max_pts == 1 { return out }
+
+    // 2. Farthest from deepest.
+    let i1 = i0
+    let best_d2 = -1.0f32
+    for i in 0..n {
+        if chosen[i] { continue }
+        let d = pts[i].point.sub(pts[i0].point)
+        let d2 = d.dot(d)
+        if d2 > best_d2 { best_d2 = d2; i1 = i }
+    }
+    if i1 != i0 {
+        chosen[i1] = true
+        out.push(pts[i1])
+    }
+    if out.len() >= max_pts { return out }
+
+    // 3. Largest triangle area with (i0, i1).
+    let e01 = pts[i1].point.sub(pts[i0].point)
+    let i2 = i0
+    let best_area = -1.0f32
+    for i in 0..n {
+        if chosen[i] { continue }
+        let area = e01.cross(pts[i].point.sub(pts[i0].point)).length()
+        if area > best_area { best_area = area; i2 = i }
+    }
+    if !chosen[i2] {
+        chosen[i2] = true
+        out.push(pts[i2])
+    }
+
+    // 4+. Greedily maximize minimum distance to already-chosen points (weighted slightly by depth).
+    while out.len() < max_pts {
+        let pick = n
+        let best_score = -1.0f32
+        for i in 0..n {
+            if chosen[i] { continue }
+            let min_d2 = 1.0e30f32
+            for k in 0..out.len() {
+                let d = pts[i].point.sub(out[k].point)
+                let d2 = d.dot(d)
+                if d2 < min_d2 { min_d2 = d2 }
+            }
+            let score = min_d2 + pts[i].penetration * 0.01f32
+            if score > best_score { best_score = score; pick = i }
+        }
+        if pick >= n { break }
+        chosen[pick] = true
+        out.push(pts[pick])
+    }
+    out
+}
+
+/// Closest points `(pa, pb)` on segments `[a0, a1]` and `[b0, b1]`.
+priv fn closest_points_segments(a0: V3, a1: V3, b0: V3, b1: V3) -> (V3, V3) {
+    let d1 = a1.sub(a0)
+    let d2 = b1.sub(b0)
+    let r = a0.sub(b0)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s = 0.0f32
+    let t = 0.0f32
+    if a <= 1.0e-12f32 && e <= 1.0e-12f32 {
+        return (a0, b0)
+    }
+    if a <= 1.0e-12f32 {
+        t = clamp_f32(f / e, 0.0f32, 1.0f32)
+    } else {
+        let c = d1.dot(r)
+        if e <= 1.0e-12f32 {
+            s = clamp_f32(-c / a, 0.0f32, 1.0f32)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom > 1.0e-12f32 {
+                s = clamp_f32((b * f - c * e) / denom, 0.0f32, 1.0f32)
+            }
+            t = (b * s + f) / e
+            if t < 0.0f32 {
+                t = 0.0f32
+                s = clamp_f32(-c / a, 0.0f32, 1.0f32)
+            } else if t > 1.0f32 {
+                t = 1.0f32
+                s = clamp_f32((b - c) / a, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    (a0.add(d1.mul(s)), b0.add(d2.mul(t)))
+}
+
+priv fn obb_support_edge(b: WorldObb, edge_axis: u64, dir: V3) -> (V3, V3) {
+    let p = b.center
+    for k in 0u64..3u64 {
+        if k == edge_axis { continue }
+        let s = if b.axes[k].dot(dir) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        p = p.add(b.axes[k].mul(s * vector_axis(b.half, k)))
+    }
+    let ext = b.axes[edge_axis].mul(vector_axis(b.half, edge_axis))
+    (p.sub(ext), p.add(ext))
+}
+
+priv fn obb_face_manifold(
+    ref_box: WorldObb,
+    inc_box: WorldObb,
+    ref_axis: u64,
+    ref_sign: f32,
+    flip_normal: bool,
+    surface_b: SurfaceKind,
+    mut out: Vec<RawContact>,
+) {
+    let ref_n = ref_box.axes[ref_axis].mul(ref_sign)
+    let u_idx = (ref_axis + 1) % 3
+    let v_idx = (ref_axis + 2) % 3
+    let ref_u = ref_box.axes[u_idx]
+    let ref_v = ref_box.axes[v_idx]
+    let ref_hu = vector_axis(ref_box.half, u_idx)
+    let ref_hv = vector_axis(ref_box.half, v_idx)
+    let ref_hn = vector_axis(ref_box.half, ref_axis)
+
+    // Pick incident face most anti-parallel to ref_n.
+    let inc_axis: u64 = 0
+    let inc_sign = 1.0f32
+    let min_dot = 1.0e30f32
+    for k in 0u64..3u64 {
+        let d = inc_box.axes[k].dot(ref_n)
+        if d < min_dot { min_dot = d; inc_axis = k; inc_sign = 1.0f32 }
+        if -d < min_dot { min_dot = -d; inc_axis = k; inc_sign = -1.0f32 }
+    }
+    let iu = (inc_axis + 1) % 3
+    let iv = (inc_axis + 2) % 3
+    let ic = inc_box.center.add(inc_box.axes[inc_axis].mul(inc_sign * vector_axis(inc_box.half, inc_axis)))
+    let eu = inc_box.axes[iu].mul(vector_axis(inc_box.half, iu))
+    let ev = inc_box.axes[iv].mul(vector_axis(inc_box.half, iv))
+    let base_id = ((ref_axis.to_u32() * 2u32 + (if ref_sign > 0.0f32 { 1u32 } else { 0u32 })) << 8u32) |
+        ((inc_axis.to_u32() * 2u32 + (if inc_sign > 0.0f32 { 1u32 } else { 0u32 })) << 4u32) |
+        (if flip_normal { 1u32 << 20u32 } else { 0u32 })
+
+    let poly: Vec<ClipVertex> = [
+        ClipVertex { p: ic.sub(eu).sub(ev), id: base_id | 1u32 },
+        ClipVertex { p: ic.add(eu).sub(ev), id: base_id | 2u32 },
+        ClipVertex { p: ic.add(eu).add(ev), id: base_id | 3u32 },
+        ClipVertex { p: ic.sub(eu).add(ev), id: base_id | 4u32 },
+    ]
+    let cu = ref_u.dot(ref_box.center)
+    let cv = ref_v.dot(ref_box.center)
+    poly = clip_polygon_plane(poly, ref_u, cu + ref_hu, 1u32)
+    poly = clip_polygon_plane(poly, ref_u.mul(-1.0f32), -cu + ref_hu, 2u32)
+    poly = clip_polygon_plane(poly, ref_v, cv + ref_hv, 3u32)
+    poly = clip_polygon_plane(poly, ref_v.mul(-1.0f32), -cv + ref_hv, 4u32)
+
+    let ref_plane = ref_n.dot(ref_box.center) + ref_hn
+    // ref_n points from ref_box toward inc_box.
+    // When ref_box is A (flip_normal = true), normal B->A is -ref_n.
+    // When ref_box is B (flip_normal = false), normal B->A is +ref_n.
+    let contact_n = if flip_normal { ref_n.mul(-1.0f32) } else { ref_n }
+    let raw = Vec.with_capacity<RawContact>(poly.len())
+    for i in 0..poly.len() {
+        let sep = ref_n.dot(poly[i].p) - ref_plane
+        if sep <= 0.0005f32 {
+            let pen = std.num.max<f32>(-sep, 0.0f32)
+            let pt = poly[i].p.sub(ref_n.mul(0.5f32 * sep))
+            raw.push(RawContact { point: pt, normal: contact_n, penetration: pen, feature: poly[i].id, surface_b })
+        }
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}
+
+/// Full 15-axis SAT OBB-vs-OBB narrowphase with clipped contact manifold.
+priv fn collide_obb_obb(a: WorldObb, b: WorldObb, surface_b: SurfaceKind, mut out: Vec<RawContact>) {
+    let d = b.center.sub(a.center) // A -> B
+    let best_face_pen = 1.0e30f32
+    let best_face_idx: u64 = 0
+    let best_face_sign = 1.0f32
+
+    // 3 face axes of A (0..3) and 3 face axes of B (3..6).
+    for i in 0u64..3u64 {
+        let axis = a.axes[i]
+        let dist = d.dot(axis)
+        let ra = vector_axis(a.half, i)
+        let rb = world_obb_project_radius(b, axis)
+        let pen = ra + rb - std.f32.abs(dist)
+        if pen < 0.0f32 { return }
+        if pen < best_face_pen {
+            best_face_pen = pen
+            best_face_idx = i
+            best_face_sign = if dist >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        }
+    }
+    for i in 0u64..3u64 {
+        let axis = b.axes[i]
+        let dist = d.dot(axis)
+        let ra = world_obb_project_radius(a, axis)
+        let rb = vector_axis(b.half, i)
+        let pen = ra + rb - std.f32.abs(dist)
+        if pen < 0.0f32 { return }
+        if pen < best_face_pen {
+            best_face_pen = pen
+            best_face_idx = 3 + i
+            // Sign pointing from B toward A (opposite of d).
+            best_face_sign = if dist >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+        }
+    }
+
+    // 9 edge-edge axes.
+    let best_edge_pen = 1.0e30f32
+    let best_ea: u64 = 0
+    let best_eb: u64 = 0
+    let best_edge_axis = v3(0.0, 1.0, 0.0)
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let cr = a.axes[i].cross(b.axes[j])
+            let len = cr.length()
+            if len < 1.0e-4f32 { continue }
+            let axis = cr.mul(1.0f32 / len)
+            let dist = d.dot(axis)
+            let pen = world_obb_project_radius(a, axis) + world_obb_project_radius(b, axis) - std.f32.abs(dist)
+            if pen < 0.0f32 { return }
+            if pen < best_edge_pen {
+                best_edge_pen = pen
+                best_ea = i
+                best_eb = j
+                // Orient axis from B toward A.
+                best_edge_axis = if dist >= 0.0f32 { axis.mul(-1.0f32) } else { axis }
+            }
+        }
+    }
+
+    // Prefer face manifolds slightly over edge-edge to avoid resting jitter.
+    if best_edge_pen + 0.001f32 < best_face_pen * 0.95f32 {
+        // best_edge_axis points B -> A; A's supporting edge faces -best_edge_axis (toward B).
+        let (a0, a1) = obb_support_edge(a, best_ea, best_edge_axis.mul(-1.0f32))
+        let (b0, b1) = obb_support_edge(b, best_eb, best_edge_axis)
+        let (pa, pb) = closest_points_segments(a0, a1, b0, b1)
+        let feat = (1u32 << 24u32) | (best_ea.to_u32() << 4u32) | best_eb.to_u32()
+        out.push(RawContact {
+            point: pa.add(pb).mul(0.5f32)
+            normal: best_edge_axis
+            penetration: best_edge_pen
+            feature: feat
+            surface_b
+        })
+        return
+    }
+
+    if best_face_idx < 3 {
+        obb_face_manifold(a, b, best_face_idx, best_face_sign, true, surface_b, mut out)
+    } else {
+        obb_face_manifold(b, a, best_face_idx - 3, best_face_sign, false, surface_b, mut out)
+    }
+}
+
+/// OBB vs. static plane `dot(n, p) >= offset`. Normal points from plane toward OBB (`+n`).
+priv fn collide_obb_plane(a: WorldObb, plane: StaticPlane, mut out: Vec<RawContact>) {
+    let n = vector_unit_or(plane.normal, v3(0.0, 1.0, 0.0))
+    let center_d = n.dot(a.center) - plane.offset
+    if center_d > world_obb_project_radius(a, n) { return }
+    let raw = Vec.with_capacity<RawContact>(8)
+    for k in 0u64..8u64 {
+        let c = world_obb_corner(a, k)
+        let dist = n.dot(c) - plane.offset
+        if dist <= 0.0f32 {
+            raw.push(RawContact {
+                point: c.sub(n.mul(0.5f32 * dist))
+                normal: n
+                penetration: -dist
+                feature: k.to_u32()
+                surface_b: plane.surface
+            })
+        }
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}
+
+/// Ray vs. OBB slab test in `[0, max_dist]`. Returns `(t, world_normal)`.
+priv fn raycast_obb(origin: V3, dir: V3, max_dist: f32, b: WorldObb) -> Option<(f32, V3)> {
+    let lo = world_obb_to_local(b, origin)
+    let ld = v3(dir.dot(b.axes[0]), dir.dot(b.axes[1]), dir.dot(b.axes[2]))
+    let tmin = 0.0f32
+    let tmax = max_dist
+    let hit_axis: u64 = 0
+    let hit_sign = 1.0f32
+    for i in 0u64..3u64 {
+        let o = vector_axis(lo, i)
+        let d = vector_axis(ld, i)
+        let h = vector_axis(b.half, i)
+        if std.f32.abs(d) < 1.0e-8f32 {
+            if o < -h || o > h { return .None }
+        } else {
+            let inv = 1.0f32 / d
+            let t1 = (-h - o) * inv
+            let t2 = (h - o) * inv
+            let s = -1.0f32
+            if t1 > t2 {
+                let tmp = t1
+                t1 = t2
+                t2 = tmp
+                s = 1.0f32
+            }
+            if t1 > tmin {
+                tmin = t1
+                hit_axis = i
+                hit_sign = s
+            }
+            if t2 < tmax { tmax = t2 }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin <= 0.0f32 {
+        // Started inside; return outward normal along shallowest face.
+        let best_i: u64 = 0
+        let best_pen = 1.0e30f32
+        let best_s = 1.0f32
+        for i in 0u64..3u64 {
+            let o = vector_axis(lo, i)
+            let h = vector_axis(b.half, i)
+            let pen = h - std.f32.abs(o)
+            if pen < best_pen {
+                best_pen = pen
+                best_i = i
+                best_s = if o >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            }
+        }
+        return .Some((0.0f32, b.axes[best_i].mul(best_s)))
+    }
+    .Some((tmin, b.axes[hit_axis].mul(hit_sign)))
+}
+
+/// Swept sphere of `radius` along unit `dir` over `[0, max_dist]` against `b`.
+/// Returns `(t, contact_point, contact_normal)`.
+priv fn sphere_cast_obb(origin: V3, dir: V3, max_dist: f32, radius: f32, b: WorldObb) -> Option<(f32, V3, V3)> {
+    let expanded = WorldObb {
+        center: b.center
+        axes: b.axes
+        half: b.half.add(v3(radius, radius, radius))
+    }
+    let .Some((t_hit, n_hit)) = raycast_obb(origin, dir, max_dist, expanded) else { return .None }
+    let c = origin.add(dir.mul(t_hit))
+    let cp = world_obb_closest_point(b, c)
+    let diff = c.sub(cp)
+    let dist = diff.length()
+    if dist <= radius + 0.02f32 {
+        let n = if dist > 1.0e-5f32 { diff.mul(1.0f32 / dist) } else { n_hit }
+        return .Some((t_hit, cp, n))
+    }
+    // Near a rounded corner of the Minkowski sum: refine with a few deterministic steps.
+    let t = t_hit
+    let step = std.num.max<f32>(radius * 0.25f32, 0.01f32)
+    for _ in 0u64..8u64 {
+        t += step
+        if t > max_dist { break }
+        let sc = origin.add(dir.mul(t))
+        let scp = world_obb_closest_point(b, sc)
+        let sd = sc.sub(scp)
+        let sl = sd.length()
+        if sl <= radius {
+            let n = if sl > 1.0e-5f32 { sd.mul(1.0f32 / sl) } else { n_hit }
+            return .Some((t, scp, n))
+        }
+    }
+    .None
+}

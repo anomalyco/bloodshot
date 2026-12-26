@@ -1,0 +1,581 @@
+/// Deterministic ground surface marks (`SurfaceMarks`) and volume-preserving
+/// deformable sand/dirt ruts (`RutField`).
+///
+/// Consumes `RigidTrack` wheel-slip samples and `ContactEvent`s (plus explicit
+/// `MarkStroke`s such as oil/coolant streaks) into a time-indexed stroke log.
+/// `bake_maps(t)`, `bake_ruts(t)`, and `clods_up_to(t)` are pure functions of
+/// `t`, so `draw(t)` never carries state across frames.
+namespace bloodshot
+
+/// World-space XZ rectangle covered by `SurfaceMarks` and `RutField` (16 bytes).
+@derive(Copy)
+pub struct MarkBounds {
+    pub min_x: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_z: f32
+}
+
+/// Visual/physical category of a ground mark stroke.
+@derive(Copy, Eq)
+pub enum MarkKind {
+    /// Dark rubber tire skid with longitudinal tread-rib modulation.
+    TireSkid
+    /// Asphalt/concrete metal-scrape gouge (bright abraded core + dark scorch rim).
+    MetalGouge
+    /// Kicked-up loose sand/dirt scatter over hard or soft ground.
+    SandScatter
+    /// Dark, low-roughness fluid/oil streak.
+    FluidStreak
+}
+
+/// One time-stamped ground mark segment in world XZ (48 bytes).
+@derive(Copy)
+pub struct MarkStroke {
+    pub t: f32
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    /// Full stroke width in metres.
+    pub width: f32
+    /// Opacity/strength in `[0, 1]`.
+    pub intensity: f32
+    /// Target trench/gouge depth in metres (used by `RutField` on soft surfaces and `bump`).
+    pub depth: f32 = 0.0
+    pub kind: MarkKind = .TireSkid
+    pub surface: SurfaceKind = .Asphalt
+    /// Number of longitudinal tread ribs for `TireSkid`.
+    pub ribs: u32 = 4
+    pub seed: u32 = 0
+}
+
+/// Ballistic dirt/sand clod emitted on soft-ground impact or hard plowing (40 bytes).
+@derive(Copy)
+pub struct ClodSpawn {
+    pub t: f32
+    pub position: V3
+    pub velocity: V3
+    pub radius: f32
+    pub mass: f32
+    pub surface: SurfaceKind
+}
+
+/// Configuration for `SurfaceMarks` (44 bytes).
+@derive(Copy)
+pub struct SurfaceMarksConfig {
+    pub bounds: MarkBounds
+    /// Square resolution for `bake_maps` (e.g. 512..2048).
+    pub map_res: u32 = 512
+    /// Square resolution for `bake_ruts` (e.g. 128..512).
+    pub rut_res: u32 = 128
+    /// Unmarked ground linear roughness.
+    pub base_roughness: f32 = 0.82
+    /// Minimum wheel slip speed (m/s) to lay down a `TireSkid` on hard ground.
+    pub min_skid_slip: f32 = 0.6
+    /// Maximum allowed rut depression depth (m).
+    pub max_rut_depth: f32 = 0.28
+    /// Minimum soft-ground normal impulse (N*s) to emit `ClodSpawn` events.
+    pub clod_impulse_threshold: f32 = 120.0
+    pub seed: u32 = 42
+}
+
+/// Baked PBR decal maps for a `SurfaceMarks` patch at time `t`.
+/// `albedo` holds linear RGB tint and straight-alpha coverage mask.
+/// `normal` holds signed tangent-space unit normals in `[-1, 1]` (ready for `Color2D.upload_normal16`).
+pub struct SurfaceMarkMaps {
+    pub albedo: Color2D
+    pub roughness: Field2D
+    pub bump: Field2D
+    pub normal: Color2D
+}
+
+/// Volume-preserving deformable XZ height-displacement grid (metres).
+/// Negative values are carved trenches; positive values are raised flank berms
+/// and forward-plowed bow waves.
+pub struct RutField {
+    pub bounds: MarkBounds
+    pub nx: u32
+    pub nz: u32
+    /// Row-major `iz * nx + ix` vertical displacement (m).
+    pub delta_y: Vec<f32>
+}
+
+/// Bilinearly sample vertical rut displacement (m) at world `(x, z)`.
+/// Returns `0.0` outside `bounds`.
+pub fn RutField.sample(rf: RutField, x: f32, z: f32) -> f32 {
+    let nx = rf.nx.to_u64()
+    let nz = rf.nz.to_u64()
+    if nx < 2 || nz < 2 || rf.delta_y.len() < nx * nz { return 0.0f32 }
+    if x < rf.bounds.min_x || x > rf.bounds.max_x || z < rf.bounds.min_z || z > rf.bounds.max_z {
+        return 0.0f32
+    }
+    let sx = rf.bounds.max_x - rf.bounds.min_x
+    let sz = rf.bounds.max_z - rf.bounds.min_z
+    if !(sx > 1.0e-6f32) || !(sz > 1.0e-6f32) { return 0.0f32 }
+    let u = clamp_f32((x - rf.bounds.min_x) / sx, 0.0f32, 1.0f32) * (nx - 1).to_f32()
+    let v = clamp_f32((z - rf.bounds.min_z) / sz, 0.0f32, 1.0f32) * (nz - 1).to_f32()
+    let ix = std.num.min<u64>(std.f32.floor(u).to_u64(), nx - 2)
+    let iz = std.num.min<u64>(std.f32.floor(v).to_u64(), nz - 2)
+    let fx = u - ix.to_f32()
+    let fz = v - iz.to_f32()
+    let d00 = rf.delta_y[iz * nx + ix]
+    let d10 = rf.delta_y[iz * nx + ix + 1]
+    let d01 = rf.delta_y[(iz + 1) * nx + ix]
+    let d11 = rf.delta_y[(iz + 1) * nx + ix + 1]
+    lerp_f32(lerp_f32(d00, d10, fx), lerp_f32(d01, d11, fx), fz)
+}
+
+/// Net displaced volume (m^3) across the grid in `f64` (near `0.0` when berms stay in bounds).
+pub fn RutField.total_volume(rf: RutField) -> f64 {
+    let nx = rf.nx.to_u64()
+    let nz = rf.nz.to_u64()
+    if nx == 0 || nz == 0 { return 0.0 }
+    let cell_x = (rf.bounds.max_x - rf.bounds.min_x).to_f64() / nx.to_f64()
+    let cell_z = (rf.bounds.max_z - rf.bounds.min_z).to_f64() / nz.to_f64()
+    let sum = 0.0
+    for d in rf.delta_y { sum += d.to_f64() }
+    sum * cell_x * cell_z
+}
+
+/// Displace a terrain `Mesh3D` in place by `RutField.sample(p.x, p.z)` and
+/// recompute smooth vertex normals (suitable for `DynamicMesh3D` or baked patches).
+pub fn RutField.apply_to_mesh(rf: RutField, mut mesh: Mesh3D) {
+    let nv = mesh.positions.len()
+    if nv == 0 { return }
+    let moved = false
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let dy = rf.sample(p.x, p.z)
+        if dy != 0.0f32 {
+            mesh.positions[i] = v3(p.x, p.y + dy, p.z)
+            moved = true
+        }
+    }
+    if moved {
+        mesh_recompute_normals(mut mesh)
+    }
+}
+
+/// Time-indexed recorder and pure-`t` baker for ground skid marks, gouges,
+/// sand scatter, fluid streaks, volume-preserving ruts, and dirt clods.
+pub struct SurfaceMarks {
+    pub config: SurfaceMarksConfig
+    pub strokes: Vec<MarkStroke> = []
+    pub clods: Vec<ClodSpawn> = []
+}
+
+/// Create an empty `SurfaceMarks` recorder.
+pub fn SurfaceMarks.new(config: SurfaceMarksConfig) -> SurfaceMarks {
+    SurfaceMarks { config }
+}
+
+/// Append an explicit mark stroke (e.g. a `FluidStreak` oil leak or custom skid).
+pub fn SurfaceMarks.push_stroke(mut sm: SurfaceMarks, stroke: MarkStroke) {
+    if !std.f32.is_finite(stroke.t) || !(stroke.width > 1.0e-4f32) { return }
+    sm.strokes.push(stroke)
+}
+
+@overflow(wrap)
+priv fn emit_clods(
+    mut clods: Vec<ClodSpawn>,
+    ev: ContactEvent,
+    base_seed: u32,
+    threshold: f32,
+    seq: u32,
+) {
+    if !surface_is_soft(ev.surface) || ev.normal_impulse < threshold { return }
+    let ratio = clamp_f32(ev.normal_impulse / std.num.max<f32>(threshold, 1.0f32), 1.0f32, 16.0f32)
+    let count = std.num.clamp<u32>((2.0f32 + ratio * 0.75f32).to_u32(), 2u32, 12u32)
+    let n = vector_unit_or(ev.normal, v3(0.0, 1.0, 0.0))
+    let (t1, t2) = tangent_basis(n)
+    let vt = ev.rel_vel.sub(n.mul(ev.rel_vel.dot(n)))
+    let density = if ev.surface == .Sand { 1600.0f32 } else { 1450.0f32 }
+    for k in 0u32..count {
+        let s = base_seed ^ (seq * 0x9e37_79b9u32) ^ (k * 0x85eb_ca6bu32)
+        let ang = hash_unit_f32(s) * std.f32.TAU
+        let spd_up = (1.8f32 + 4.5f32 * hash_unit_f32(s + 1u32)) * std.f32.sqrt(ratio * 0.4f32)
+        let spd_rad = (1.2f32 + 3.8f32 * hash_unit_f32(s + 2u32)) * std.f32.sqrt(ratio * 0.4f32)
+        let rad = 0.018f32 + 0.048f32 * hash_unit_f32(s + 3u32)
+        let dir_r = t1.mul(std.f32.cos(ang)).add(t2.mul(std.f32.sin(ang)))
+        let pos = ev.point.add(dir_r.mul(rad * 1.5f32)).add(n.mul(rad + 0.01f32))
+        let vel = n.mul(spd_up).add(dir_r.mul(spd_rad)).add(vt.mul(0.32f32))
+        let mass = density * 4.18879f32 * rad * rad * rad
+        clods.push(ClodSpawn { t: ev.t, position: pos, velocity: vel, radius: rad, mass, surface: ev.surface })
+    }
+}
+
+/// Ingest all wheel telemetry and static-ground `ContactEvent`s from a baked `RigidTrack`.
+@overflow(wrap)
+pub fn SurfaceMarks.ingest_track(mut sm: SurfaceMarks, track: RigidTrack) {
+    let cfg = sm.config
+    let wc = track.wheel_count.to_u64()
+    let fc = track.frame_count.to_u64()
+
+    // 1. Consecutive per-wheel samples -> tire skids, sand ruts, and kicked-up sand scatter.
+    if wc > 0 && fc >= 2 && track.wheels.len() >= wc * fc {
+        for wi in 0..wc {
+            for f in 1..fc {
+                let w0 = track.wheels[(f - 1) * wc + wi].clone()
+                let w1 = track.wheels[f * wc + wi].clone()
+                if !w0.grounded || !w1.grounded || w0.detached || w1.detached { continue }
+                if w0.hit_body.is_some() || w1.hit_body.is_some() { continue }
+                let dx = w1.contact_point.x - w0.contact_point.x
+                let dz = w1.contact_point.z - w0.contact_point.z
+                if dx * dx + dz * dz > 9.0f32 { continue } // ignore teleports
+                let load = 0.5f32 * (w0.normal_load + w1.normal_load)
+                if load <= 10.0f32 { continue }
+                let slip = 0.5f32 * (w0.slip_speed + w1.slip_speed)
+                let load_n = clamp_f32(load / 5500.0f32, 0.0f32, 1.5f32)
+                let seed = cfg.seed ^ (wi.to_u32() * 7919u32) ^ (f.to_u32() * 104729u32)
+
+                if surface_is_soft(w1.surface) {
+                    let sp = w1.surface.params()
+                    let slip_boost = 1.0f32 + clamp_f32(slip / 6.0f32, 0.0f32, 1.5f32)
+                    let depth = clamp_f32(sp.sinkage * 0.42f32 * load_n * slip_boost, 0.003f32, cfg.max_rut_depth)
+                    let inten = clamp_f32(0.35f32 * load_n * slip_boost, 0.08f32, 0.95f32)
+                    sm.strokes.push(MarkStroke {
+                        t: w1.t
+                        x0: w0.contact_point.x, z0: w0.contact_point.z
+                        x1: w1.contact_point.x, z1: w1.contact_point.z
+                        width: w1.width * (1.0f32 + 0.15f32 * clamp_f32(slip / 8.0f32, 0.0f32, 1.0f32))
+                        intensity: inten
+                        depth
+                        kind: .SandScatter
+                        surface: w1.surface
+                        ribs: 4u32
+                        seed
+                    })
+                } else if slip >= cfg.min_skid_slip {
+                    let slip_n = clamp_f32((slip - cfg.min_skid_slip) / 8.0f32, 0.05f32, 1.0f32)
+                    let inten = clamp_f32(slip_n * load_n * 0.92f32, 0.02f32, 0.95f32)
+                    sm.strokes.push(MarkStroke {
+                        t: w1.t
+                        x0: w0.contact_point.x, z0: w0.contact_point.z
+                        x1: w1.contact_point.x, z1: w1.contact_point.z
+                        width: w1.width
+                        intensity: inten
+                        depth: 0.0015f32 * inten
+                        kind: .TireSkid
+                        surface: w1.surface
+                        ribs: 4u32
+                        seed
+                    })
+                }
+            }
+        }
+    }
+
+    // 2. Static-ground body contacts -> metal-scrape gouges, impact/slide ruts, and dirt clods.
+    for i in 0..track.contacts.len() {
+        let ev = track.contacts[i].clone()
+        if ev.body_b.is_some() { continue }
+        let vx = ev.rel_vel.x
+        let vz = ev.rel_vel.z
+        let seg_dt = 0.025f32
+        let x0 = ev.point.x - vx * seg_dt * 0.5f32
+        let z0 = ev.point.z - vz * seg_dt * 0.5f32
+        let x1 = ev.point.x + vx * seg_dt * 0.5f32
+        let z1 = ev.point.z + vz * seg_dt * 0.5f32
+        let seed = cfg.seed ^ 0x51f1_5eedu32 ^ (i.to_u32() * 2654435761u32)
+
+        if surface_is_soft(ev.surface) {
+            let sp = ev.surface.params()
+            let imp_n = clamp_f32(ev.normal_impulse / 1800.0f32, 0.05f32, 2.5f32)
+            let depth = clamp_f32(sp.sinkage * 0.95f32 * imp_n, 0.005f32, cfg.max_rut_depth)
+            let width = clamp_f32(0.28f32 + 0.22f32 * imp_n, 0.22f32, 0.95f32)
+            sm.strokes.push(MarkStroke {
+                t: ev.t
+                x0, z0, x1, z1
+                width
+                intensity: clamp_f32(0.35f32 + 0.45f32 * imp_n, 0.1f32, 1.0f32)
+                depth
+                kind: .SandScatter
+                surface: ev.surface
+                ribs: 0u32
+                seed
+            })
+            emit_clods(mut sm.clods, ev, cfg.seed, cfg.clod_impulse_threshold, i.to_u32())
+        } else if (ev.surface == .Asphalt || ev.surface == .Concrete) && (ev.slip_speed > 0.8f32 || ev.normal_impulse > 250.0f32) {
+            let imp_n = clamp_f32(ev.normal_impulse / 1200.0f32, 0.08f32, 1.5f32)
+            let slip_n = clamp_f32(ev.slip_speed / 10.0f32, 0.15f32, 1.0f32)
+            let inten = clamp_f32(imp_n * slip_n, 0.08f32, 0.95f32)
+            sm.strokes.push(MarkStroke {
+                t: ev.t
+                x0, z0, x1, z1
+                width: clamp_f32(0.06f32 + 0.09f32 * imp_n, 0.05f32, 0.24f32)
+                intensity: inten
+                depth: clamp_f32(0.008f32 * imp_n, 0.001f32, 0.025f32)
+                kind: .MetalGouge
+                surface: ev.surface
+                ribs: 0u32
+                seed
+            })
+        }
+    }
+}
+
+/// Return all `ClodSpawn` events with `clod.t <= t` (pure function of `t`).
+pub fn SurfaceMarks.clods_up_to(sm: SurfaceMarks, t: f32) -> Vec<ClodSpawn> {
+    let out: Vec<ClodSpawn> = []
+    for c in sm.clods {
+        if c.t <= t { out.push(c) }
+    }
+    out
+}
+
+/// Project point `(px, pz)` onto segment `(x0, z0) -> (x1, z1)`.
+/// Returns `(along_param, signed_lateral, dist_to_segment, seg_len)`.
+@inline
+priv fn segment_coords_2d(px: f32, pz: f32, x0: f32, z0: f32, x1: f32, z1: f32) -> (f32, f32, f32, f32) {
+    let dx = x1 - x0
+    let dz = z1 - z0
+    let l2 = dx * dx + dz * dz
+    if l2 < 1.0e-8f32 {
+        let rx = px - x0
+        let rz = pz - z0
+        let d = std.f32.sqrt(rx * rx + rz * rz)
+        return (0.0f32, rx, d, 0.0f32)
+    }
+    let len = std.f32.sqrt(l2)
+    let tx = dx / len
+    let tz = dz / len
+    let rx = px - x0
+    let rz = pz - z0
+    let along = rx * tx + rz * tz
+    let lat = -rx * tz + rz * tx
+    let clamped = clamp_f32(along, 0.0f32, len)
+    let cx = rx - tx * clamped
+    let cz = rz - tz * clamped
+    (along, lat, std.f32.sqrt(cx * cx + cz * cz), len)
+}
+
+@inline
+priv fn grid_bounds_2d(b: MarkBounds, res: u64, x0: f32, z0: f32, x1: f32, z1: f32, pad: f32) -> Option<(u64, u64, u64, u64)> {
+    let sx = b.max_x - b.min_x
+    let sz = b.max_z - b.min_z
+    if !(sx > 1.0e-6f32) || !(sz > 1.0e-6f32) || res == 0 { return .None }
+    let lx = std.num.min<f32>(x0, x1) - pad
+    let hx = std.num.max<f32>(x0, x1) + pad
+    let lz = std.num.min<f32>(z0, z1) - pad
+    let hz = std.num.max<f32>(z0, z1) + pad
+    if hx < b.min_x || lx > b.max_x || hz < b.min_z || lz > b.max_z { return .None }
+    let rf = res.to_f32()
+    let ix0 = std.num.clamp<i64>(std.f32.floor(((lx - b.min_x) / sx) * rf).to_i64(), 0i64, res.to_i64() - 1i64).to_u64()
+    let ix1 = std.num.clamp<i64>(std.f32.ceil(((hx - b.min_x) / sx) * rf).to_i64(), 0i64, res.to_i64() - 1i64).to_u64()
+    let iz0 = std.num.clamp<i64>(std.f32.floor(((lz - b.min_z) / sz) * rf).to_i64(), 0i64, res.to_i64() - 1i64).to_u64()
+    let iz1 = std.num.clamp<i64>(std.f32.ceil(((hz - b.min_z) / sz) * rf).to_i64(), 0i64, res.to_i64() - 1i64).to_u64()
+    .Some((ix0, ix1, iz0, iz1))
+}
+
+/// Bake deterministic PBR decal maps (`albedo`, `roughness`, `bump`, `normal`)
+/// including every stroke with `stroke.t <= t`.
+@overflow(wrap)
+pub fn SurfaceMarks.bake_maps(sm: SurfaceMarks, t: f32) -> SurfaceMarkMaps {
+    let res = std.num.clamp<u32>(sm.config.map_res, 8u32, 4096u32)
+    let n = res.to_u64()
+    let b = sm.config.bounds
+    let sx = std.num.max<f32>(b.max_x - b.min_x, 1.0e-4f32)
+    let sz = std.num.max<f32>(b.max_z - b.min_z, 1.0e-4f32)
+    let albedo = Color2D.zeros(res, res)
+    let roughness = Field2D.fill(res, res, clamp_f32(sm.config.base_roughness, 0.04f32, 1.0f32))
+    let bump = Field2D.zeros(res, res)
+    let inv_n = 1.0f32 / n.to_f32()
+
+    for st in sm.strokes {
+        if st.t > t { continue }
+        let hw = std.num.max<f32>(st.width * 0.5f32, 0.005f32)
+        let pad = if st.kind == .SandScatter { hw * 2.1f32 } else { hw * 1.3f32 }
+        let .Some((ix0, ix1, iz0, iz1)) = grid_bounds_2d(b, n, st.x0, st.z0, st.x1, st.z1, pad) else { continue }
+        for iz in iz0..=iz1 {
+            let pz = b.min_z + (iz.to_f32() + 0.5f32) * inv_n * sz
+            for ix in ix0..=ix1 {
+                let px = b.min_x + (ix.to_f32() + 0.5f32) * inv_n * sx
+                let (_, lat, dist, _) = segment_coords_2d(px, pz, st.x0, st.z0, st.x1, st.z1)
+                if dist > pad { continue }
+                let idx = iz * n + ix
+                let grain = hash_unit_f32((ix.to_u32() * 374761393u32) ^ (iz.to_u32() * 668265263u32) ^ st.seed)
+                let (cr, cg, cb, alpha, rgh, db) = match st.kind {
+                    .TireSkid => {
+                        if dist > hw { continue }
+                        let q = dist / hw
+                        // Feathered outer edge with slightly heavier shoulder pressure.
+                        let edge = clamp_f32((1.0f32 - q) / 0.28f32, 0.0f32, 1.0f32)
+                        let edge_s = edge * edge * (3.0f32 - 2.0f32 * edge)
+                        let ribs = std.num.max<u32>(st.ribs, 1u32).to_f32()
+                        let u_lat = (lat / hw) * 0.5f32 + 0.5f32
+                        let rib_wave = 0.5f32 + 0.5f32 * std.f32.cos(u_lat * ribs * std.f32.TAU)
+                        let rib_mod = 0.42f32 + 0.58f32 * rib_wave
+                        let a = clamp_f32(st.intensity * edge_s * rib_mod * (0.85f32 + 0.30f32 * grain), 0.0f32, 0.96f32)
+                        (0.018f32, 0.017f32, 0.016f32, a, 0.58f32, -st.depth * rib_mod * edge_s)
+                    }
+                    .MetalGouge => {
+                        if dist > hw * 1.25f32 { continue }
+                        let q = dist / hw
+                        if q < 0.55f32 {
+                            // Bright abraded asphalt aggregate core.
+                            let core = 1.0f32 - q / 0.55f32
+                            let a = clamp_f32(st.intensity * (0.55f32 + 0.45f32 * core), 0.0f32, 0.98f32)
+                            (0.36f32, 0.34f32, 0.31f32, a, 0.90f32, -st.depth * core)
+                        } else {
+                            // Dark scorched/spalled rim.
+                            let rim = clamp_f32(1.0f32 - (q - 0.55f32) / 0.70f32, 0.0f32, 1.0f32)
+                            let a = clamp_f32(st.intensity * rim * 0.55f32, 0.0f32, 0.85f32)
+                            (0.045f32, 0.040f32, 0.036f32, a, 0.86f32, st.depth * 0.18f32 * rim)
+                        }
+                    }
+                    .SandScatter => {
+                        let q = dist / pad
+                        let fall = (1.0f32 - q) * (1.0f32 - q)
+                        let stipple = if q > 0.5f32 { clamp_f32(grain * 1.4f32 - 0.25f32, 0.0f32, 1.0f32) } else { 0.75f32 + 0.25f32 * grain }
+                        let a = clamp_f32(st.intensity * fall * stipple, 0.0f32, 0.92f32)
+                        let (sr, sg, sb) = if st.surface == .Dirt {
+                            (0.21f32, 0.14f32, 0.085f32)
+                        } else {
+                            (0.46f32, 0.34f32, 0.19f32)
+                        }
+                        let dh = if dist < hw { -st.depth * (1.0f32 - dist / hw) * 0.35f32 } else { st.depth * fall * 0.25f32 }
+                        (sr, sg, sb, a, 0.95f32, dh)
+                    }
+                    .FluidStreak => {
+                        if dist > hw { continue }
+                        let q = dist / hw
+                        let edge = clamp_f32((1.0f32 - q) / 0.35f32, 0.0f32, 1.0f32)
+                        let a = clamp_f32(st.intensity * edge * edge, 0.0f32, 0.95f32)
+                        (0.012f32, 0.010f32, 0.008f32, a, 0.09f32, 0.0004f32 * edge)
+                    }
+                }
+                if alpha <= 1.0e-4f32 { continue }
+                // Porter-Duff "over" on straight-alpha linear albedo.
+                let da = albedo.a[idx]
+                let oa = alpha + da * (1.0f32 - alpha)
+                if oa > 1.0e-6f32 {
+                    let inv_oa = 1.0f32 / oa
+                    albedo.r[idx] = (cr * alpha + albedo.r[idx] * da * (1.0f32 - alpha)) * inv_oa
+                    albedo.g[idx] = (cg * alpha + albedo.g[idx] * da * (1.0f32 - alpha)) * inv_oa
+                    albedo.b[idx] = (cb * alpha + albedo.b[idx] * da * (1.0f32 - alpha)) * inv_oa
+                    albedo.a[idx] = oa
+                }
+                roughness.data[idx] = lerp_f32(roughness.data[idx], rgh, alpha)
+                bump.data[idx] = clamp_f32(bump.data[idx] + db, -sm.config.max_rut_depth, sm.config.max_rut_depth)
+            }
+        }
+    }
+
+    // Central-difference signed tangent-space normal map matching tex2d `(-dx, dy, 1)`.
+    let normal = Color2D.zeros(res, res)
+    let cell_x = sx * inv_n
+    let cell_z = sz * inv_n
+    for iz in 0..n {
+        let zm = if iz > 0 { iz - 1 } else { 0 }
+        let zp = if iz + 1 < n { iz + 1 } else { n - 1 }
+        let dz_span = if zp > zm { (zp - zm).to_f32() * cell_z } else { cell_z }
+        for ix in 0..n {
+            let xm = if ix > 0 { ix - 1 } else { 0 }
+            let xp = if ix + 1 < n { ix + 1 } else { n - 1 }
+            let dx_span = if xp > xm { (xp - xm).to_f32() * cell_x } else { cell_x }
+            let dhdx = (bump.data[iz * n + xp] - bump.data[iz * n + xm]) / dx_span
+            let dhdy = (bump.data[zp * n + ix] - bump.data[zm * n + ix]) / dz_span
+            let nv = vector_unit_or(v3(-dhdx, dhdy, 1.0f32), v3(0.0, 0.0, 1.0))
+            let idx = iz * n + ix
+            normal.r[idx] = nv.x
+            normal.g[idx] = nv.y
+            normal.b[idx] = nv.z
+            normal.a[idx] = 1.0f32
+        }
+    }
+
+    SurfaceMarkMaps { albedo, roughness, bump, normal }
+}
+
+/// Bake a **volume-preserving** deformable `RutField` from all soft-ground
+/// strokes with `stroke.t <= t` and `depth > 0`.
+/// Every cubic metre carved from a trench is redistributed exactly into raised
+/// flank berms on both sides plus a subtle forward-plowed bow wave.
+pub fn SurfaceMarks.bake_ruts(sm: SurfaceMarks, t: f32) -> RutField {
+    let res = std.num.clamp<u32>(sm.config.rut_res, 8u32, 1024u32)
+    let n = res.to_u64()
+    let b = sm.config.bounds
+    let sx = std.num.max<f32>(b.max_x - b.min_x, 1.0e-4f32)
+    let sz = std.num.max<f32>(b.max_z - b.min_z, 1.0e-4f32)
+    let delta_y = Vec.filled<f32>(n * n, 0.0f32)
+    let inv_n = 1.0f32 / n.to_f32()
+    let max_d = std.num.max<f32>(sm.config.max_rut_depth, 0.005f32)
+
+    for st in sm.strokes {
+        if st.t > t || !surface_is_soft(st.surface) || !(st.depth > 1.0e-5f32) { continue }
+        let hw = std.num.max<f32>(st.width * 0.5f32, 0.02f32)
+        let berm_outer = hw * 2.4f32
+        let bow_len = hw * 1.8f32
+        let pad = std.num.max<f32>(berm_outer, bow_len) + sx * inv_n
+        let .Some((ix0, ix1, iz0, iz1)) = grid_bounds_2d(b, n, st.x0, st.z0, st.x1, st.z1, pad) else { continue }
+
+        // Pass 1: carve trench (capped at -max_d) and sum exact dug height + berm weights.
+        let dug_sum = 0.0
+        let berm_w_sum = 0.0
+        let bw = ix1 - ix0 + 1
+        let bh = iz1 - iz0 + 1
+        let berm_w = Vec.filled<f32>(bw * bh, 0.0f32)
+
+        for iz in iz0..=iz1 {
+            let pz = b.min_z + (iz.to_f32() + 0.5f32) * inv_n * sz
+            for ix in ix0..=ix1 {
+                let px = b.min_x + (ix.to_f32() + 0.5f32) * inv_n * sx
+                let (along, lat, dist, seg_len) = segment_coords_2d(px, pz, st.x0, st.z0, st.x1, st.z1)
+                let idx = iz * n + ix
+                let lidx = (iz - iz0) * bw + (ix - ix0)
+                if dist < hw {
+                    let q = dist / hw
+                    // Smooth U-shaped trench profile (steeper walls than a cone).
+                    let prof = 1.0f32 - q * q
+                    let target_dig = st.depth * prof
+                    let cur = delta_y[idx]
+                    let next = std.num.max<f32>(cur - target_dig, -max_d)
+                    let actual = cur - next
+                    if actual > 0.0f32 {
+                        delta_y[idx] = next
+                        dug_sum += actual.to_f64()
+                    }
+                } else {
+                    let w = 0.0f32
+                    // Raised flank berms on both sides of the trench.
+                    if dist <= berm_outer {
+                        let u = (dist - hw) / (berm_outer - hw)
+                        // Sharp ridge peaking at u = 0.35.
+                        let flank = if u < 0.35f32 { u / 0.35f32 } else { (1.0f32 - u) / 0.65f32 }
+                        w += std.num.max<f32>(flank, 0.0f32)
+                    }
+                    // Forward-plowed bow wave slightly ahead of (x1, z1).
+                    if seg_len > 1.0e-3f32 && along > seg_len && along <= seg_len + bow_len {
+                        let a_u = (along - seg_len) / bow_len
+                        let l_u = std.f32.abs(lat) / (hw * 1.4f32)
+                        if l_u < 1.0f32 {
+                            let bow = (1.0f32 - a_u) * (1.0f32 - l_u * l_u) * 0.85f32
+                            w += std.num.max<f32>(bow, 0.0f32)
+                        }
+                    }
+                    if w > 0.0f32 {
+                        berm_w[lidx] = w
+                        berm_w_sum += w.to_f64()
+                    }
+                }
+            }
+        }
+
+        // Pass 2: deposit the exact carved volume into the flank berms and bow wave.
+        if dug_sum > 0.0 && berm_w_sum > 1.0e-12 {
+            let scale = dug_sum / berm_w_sum
+            for iz in iz0..=iz1 {
+                for ix in ix0..=ix1 {
+                    let w = berm_w[(iz - iz0) * bw + (ix - ix0)]
+                    if w > 0.0f32 {
+                        let idx = iz * n + ix
+                        delta_y[idx] += (w.to_f64() * scale).to_f32()
+                    }
+                }
+            }
+        }
+    }
+
+    RutField { bounds: b, nx: res, nz: res, delta_y }
+}

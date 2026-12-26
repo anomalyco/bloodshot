@@ -1,0 +1,427 @@
+/// Public data types, colliders, static world geometry, joints, events, and
+/// configuration for the deterministic 3D rigid-body solver.
+/// All quantities use SI units in right-handed Y-up space (m, kg, s, rad).
+namespace bloodshot
+
+/// Physical surface material tag shared by rigid contacts, vehicles, crumple
+/// abrasion/dirt transfer, and ground surface marks.
+@derive(Copy, Eq)
+pub enum SurfaceKind {
+    Asphalt
+    Sand
+    Gravel
+    Steel
+    Dirt
+    Concrete
+    Rubber
+    Glass
+}
+
+/// Friction, restitution, and soft-ground response for a `SurfaceKind`.
+@derive(Copy)
+pub struct SurfaceParams {
+    pub static_friction: f32
+    pub dynamic_friction: f32
+    pub restitution: f32
+    /// Soft-ground sinkage coefficient (0 for rigid surfaces, > 0 for sand/dirt).
+    pub sinkage: f32
+    /// Soft-ground tangential drag coefficient (1/s scale).
+    pub drag: f32
+}
+
+/// Default physical parameters for a `SurfaceKind`.
+pub fn SurfaceKind.params(kind: SurfaceKind) -> SurfaceParams {
+    match kind {
+        .Asphalt => SurfaceParams { static_friction: 0.90, dynamic_friction: 0.75, restitution: 0.10, sinkage: 0.0, drag: 0.0 }
+        .Sand => SurfaceParams { static_friction: 0.60, dynamic_friction: 0.48, restitution: 0.04, sinkage: 0.10, drag: 3.5 }
+        .Gravel => SurfaceParams { static_friction: 0.65, dynamic_friction: 0.52, restitution: 0.08, sinkage: 0.035, drag: 1.4 }
+        .Steel => SurfaceParams { static_friction: 0.55, dynamic_friction: 0.40, restitution: 0.22, sinkage: 0.0, drag: 0.0 }
+        .Dirt => SurfaceParams { static_friction: 0.68, dynamic_friction: 0.55, restitution: 0.06, sinkage: 0.06, drag: 2.2 }
+        .Concrete => SurfaceParams { static_friction: 0.85, dynamic_friction: 0.70, restitution: 0.12, sinkage: 0.0, drag: 0.0 }
+        .Rubber => SurfaceParams { static_friction: 1.05, dynamic_friction: 0.85, restitution: 0.35, sinkage: 0.0, drag: 0.0 }
+        .Glass => SurfaceParams { static_friction: 0.45, dynamic_friction: 0.30, restitution: 0.15, sinkage: 0.0, drag: 0.0 }
+    }
+}
+
+/// True for deformable loose-ground surfaces that form ruts and transfer dirt.
+@inline
+priv fn surface_is_soft(kind: SurfaceKind) -> bool {
+    kind == .Sand || kind == .Dirt || kind == .Gravel
+}
+
+/// True for hard abrasive surfaces that scrape bare metal and take gouges.
+@inline
+priv fn surface_is_abrasive(kind: SurfaceKind) -> bool {
+    kind == .Asphalt || kind == .Concrete || kind == .Steel || kind == .Gravel || kind == .Glass
+}
+
+/// Primitive collider shape in a collider's local frame.
+@derive(Copy)
+pub enum ColliderShape {
+    /// Oriented box with positive half-extents `(hx, hy, hz)`.
+    Obb { half: V3 }
+    /// Sphere centered at the collider origin.
+    Sphere { radius: f32 }
+    /// Capsule aligned along local `+Y`; total height is `2 * (half_height + radius)`.
+    Capsule { radius: f32, half_height: f32 }
+}
+
+/// One shape attached to a rigid body with a local offset and rotation.
+@derive(Copy)
+pub struct Collider {
+    pub shape: ColliderShape
+    pub offset: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
+    pub surface: SurfaceKind = .Steel
+    pub friction_scale: f32 = 1.0
+    pub restitution_scale: f32 = 1.0
+}
+
+/// Rigid-body creation descriptor. Leave `inertia` as `.None` to compute a
+/// diagonal tensor automatically from `colliders` via the parallel-axis theorem.
+pub struct BodySpec {
+    pub position: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub mass: f32 = 1.0
+    pub is_static: bool = false
+    pub inertia: Option<V3> = .None
+    pub linear_damping: f32 = 0.02
+    pub angular_damping: f32 = 0.05
+    pub gravity_scale: f32 = 1.0
+    pub can_sleep: bool = true
+    pub colliders: Vec<Collider> = []
+}
+
+/// Infinite static half-space `dot(normal, p) >= offset`.
+@derive(Copy)
+pub struct StaticPlane {
+    pub normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub offset: f32 = 0.0
+    pub surface: SurfaceKind = .Asphalt
+}
+
+/// One node in `StaticTriMesh`'s flat deterministic BVH.
+/// When `count > 0`, this is a leaf over `tri_order[left_or_first .. left_or_first + count]`.
+/// When `count == 0`, `left_or_first` and `right` are child node indices.
+@derive(Copy)
+priv struct TriBvhNode {
+    priv bounds: RigidAabb
+    priv left_or_first: u32
+    priv right: u32
+    priv count: u32
+}
+
+/// Static indexed triangle mesh with a deterministic median-split BVH for
+/// stunt ramps, curbs, barriers, and immovable props.
+pub struct StaticTriMesh {
+    pub positions: Vec<V3>
+    pub indices: Vec<u32>
+    pub surface: SurfaceKind
+    priv nodes: Vec<TriBvhNode>
+    priv tri_order: Vec<u32>
+    priv tri_bounds: Vec<RigidAabb>
+    priv tri_normals: Vec<V3>
+}
+
+/// Build a BVH-accelerated static triangle mesh collider from a `Mesh3D`.
+pub fn StaticTriMesh.from_mesh(mesh: Mesh3D, surface: SurfaceKind) -> StaticTriMesh {
+    let nv = mesh.positions.len()
+    let raw_tris = mesh.indices.len() / 3
+    let indices = Vec.with_capacity<u32>(raw_tris * 3)
+    let tri_bounds = Vec.with_capacity<RigidAabb>(raw_tris)
+    let tri_normals = Vec.with_capacity<V3>(raw_tris)
+    let tri_order = Vec.with_capacity<u32>(raw_tris)
+    let centroids = Vec.with_capacity<V3>(raw_tris)
+    for t in 0..raw_tris {
+        let i0 = mesh.indices[3 * t]
+        let i1 = mesh.indices[3 * t + 1]
+        let i2 = mesh.indices[3 * t + 2]
+        if i0.to_u64() >= nv || i1.to_u64() >= nv || i2.to_u64() >= nv { continue }
+        let a = mesh.positions[i0.to_u64()]
+        let b = mesh.positions[i1.to_u64()]
+        let c = mesh.positions[i2.to_u64()]
+        if !vector_finite(a) || !vector_finite(b) || !vector_finite(c) { continue }
+        let cr = b.sub(a).cross(c.sub(a))
+        let len = cr.length()
+        if !(len > 1.0e-10f32) || !std.f32.is_finite(len) { continue }
+        let idx = tri_order.len().to_u32()
+        indices.push(i0)
+        indices.push(i1)
+        indices.push(i2)
+        let lo = v3(
+            std.num.min<f32>(a.x, std.num.min<f32>(b.x, c.x)),
+            std.num.min<f32>(a.y, std.num.min<f32>(b.y, c.y)),
+            std.num.min<f32>(a.z, std.num.min<f32>(b.z, c.z)),
+        )
+        let hi = v3(
+            std.num.max<f32>(a.x, std.num.max<f32>(b.x, c.x)),
+            std.num.max<f32>(a.y, std.num.max<f32>(b.y, c.y)),
+            std.num.max<f32>(a.z, std.num.max<f32>(b.z, c.z)),
+        )
+        tri_bounds.push(RigidAabb { min: lo, max: hi })
+        tri_normals.push(cr.mul(1.0f32 / len))
+        centroids.push(a.add(b).add(c).mul(1.0f32 / 3.0f32))
+        tri_order.push(idx)
+    }
+    let nodes: Vec<TriBvhNode> = []
+    let n = tri_order.len()
+    if n > 0 {
+        build_tri_bvh(mut nodes, mut tri_order, tri_bounds, centroids, 0, n)
+    }
+    StaticTriMesh {
+        positions: mesh.positions.clone()
+        indices
+        surface
+        nodes
+        tri_order
+        tri_bounds
+        tri_normals
+    }
+}
+
+priv fn build_tri_bvh(
+    mut nodes: Vec<TriBvhNode>,
+    mut order: Vec<u32>,
+    bounds: Vec<RigidAabb>,
+    centroids: Vec<V3>,
+    first: u64,
+    count: u64,
+) {
+    let box_all = bounds[order[first].to_u64()]
+    let c_min = centroids[order[first].to_u64()]
+    let c_max = c_min
+    for i in (first + 1)..(first + count) {
+        let ti = order[i].to_u64()
+        box_all = bounds_merge(box_all, bounds[ti])
+        let c = centroids[ti]
+        c_min = v3(std.num.min<f32>(c_min.x, c.x), std.num.min<f32>(c_min.y, c.y), std.num.min<f32>(c_min.z, c.z))
+        c_max = v3(std.num.max<f32>(c_max.x, c.x), std.num.max<f32>(c_max.y, c.y), std.num.max<f32>(c_max.z, c.z))
+    }
+    let node_idx = nodes.len()
+    nodes.push(TriBvhNode { bounds: box_all, left_or_first: first.to_u32(), right: 0u32, count: count.to_u32() })
+    if count <= 4 { return }
+    let ext = c_max.sub(c_min)
+    let axis: u64 = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 }
+    let mid_val = 0.5f32 * (vector_axis(c_min, axis) + vector_axis(c_max, axis))
+    let i = first
+    let j = first + count - 1
+    while i <= j {
+        let val = vector_axis(centroids[order[i].to_u64()], axis)
+        if val < mid_val {
+            i += 1
+        } else {
+            order.swap(i, j)
+            if j == 0 { break }
+            j -= 1
+        }
+    }
+    let left_count = i - first
+    if left_count == 0 || left_count == count {
+        left_count = count / 2
+    }
+    let left_idx = nodes.len().to_u32()
+    build_tri_bvh(mut nodes, mut order, bounds, centroids, first, left_count)
+    let right_idx = nodes.len().to_u32()
+    build_tri_bvh(mut nodes, mut order, bounds, centroids, first + left_count, count - left_count)
+    nodes[node_idx] = TriBvhNode { bounds: box_all, left_or_first: left_idx, right: right_idx, count: 0u32 }
+}
+
+/// Collect indices of all triangles whose AABB overlaps `query` in deterministic order.
+priv fn trimesh_query_aabb(tm: StaticTriMesh, query: RigidAabb, mut out: Vec<u32>) {
+    if tm.nodes.is_empty() { return }
+    let stack: Vec<u32> = [0u32]
+    while !stack.is_empty() {
+        let ni = stack.pop() catch { NotFound => break }
+        let node = tm.nodes[ni.to_u64()]
+        if !bounds_overlaps(node.bounds, query) { continue }
+        if node.count > 0u32 {
+            let start = node.left_or_first.to_u64()
+            let end = start + node.count.to_u64()
+            for k in start..end {
+                let ti = tm.tri_order[k]
+                if bounds_overlaps(tm.tri_bounds[ti.to_u64()], query) {
+                    out.push(ti)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left_or_first)
+        }
+    }
+}
+
+/// Static world-space XZ heightfield with optional per-cell `SurfaceKind`.
+/// `heights` is row-major `iz * nx + ix` of length `nx * nz` (`nx, nz >= 2`).
+/// `surfaces` may be empty (uses `default_surface`), `(nx-1)*(nz-1)` per cell,
+/// or `nx*nz` per vertex.
+pub struct Heightfield {
+    pub min_x: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_z: f32
+    pub nx: u32
+    pub nz: u32
+    pub heights: Vec<f32>
+    pub surfaces: Vec<SurfaceKind> = []
+    pub default_surface: SurfaceKind = .Sand
+}
+
+/// Sample bilinear height, upward unit normal, and surface tag at `(x, z)`.
+pub fn Heightfield.sample(hf: Heightfield, x: f32, z: f32) -> (f32, V3, SurfaceKind) {
+    let nx = hf.nx.to_u64()
+    let nz = hf.nz.to_u64()
+    if nx < 2 || nz < 2 || hf.heights.len() < nx * nz {
+        return (0.0f32, v3(0.0, 1.0, 0.0), hf.default_surface)
+    }
+    let sx = hf.max_x - hf.min_x
+    let sz = hf.max_z - hf.min_z
+    if !(sx > 1.0e-6f32) || !(sz > 1.0e-6f32) {
+        return (hf.heights[0], v3(0.0, 1.0, 0.0), hf.default_surface)
+    }
+    let u = clamp_f32((x - hf.min_x) / sx, 0.0f32, 1.0f32) * (nx - 1).to_f32()
+    let v = clamp_f32((z - hf.min_z) / sz, 0.0f32, 1.0f32) * (nz - 1).to_f32()
+    let ix = std.num.min<u64>(std.f32.floor(u).to_u64(), nx - 2)
+    let iz = std.num.min<u64>(std.f32.floor(v).to_u64(), nz - 2)
+    let fx = u - ix.to_f32()
+    let fz = v - iz.to_f32()
+    let h00 = hf.heights[iz * nx + ix]
+    let h10 = hf.heights[iz * nx + ix + 1]
+    let h01 = hf.heights[(iz + 1) * nx + ix]
+    let h11 = hf.heights[(iz + 1) * nx + ix + 1]
+    let h0 = h00 + (h10 - h00) * fx
+    let h1 = h01 + (h11 - h01) * fx
+    let h = h0 + (h1 - h0) * fz
+    let dx = sx / (nx - 1).to_f32()
+    let dz = sz / (nz - 1).to_f32()
+    let dhdx = ((h10 - h00) * (1.0f32 - fz) + (h11 - h01) * fz) / dx
+    let dhdz = ((h01 - h00) * (1.0f32 - fx) + (h11 - h10) * fx) / dz
+    let n = vector_unit_or(v3(-dhdx, 1.0f32, -dhdz), v3(0.0, 1.0, 0.0))
+    (h, n, heightfield_cell_surface(hf, ix, iz))
+}
+
+@inline
+priv fn heightfield_cell_surface(hf: Heightfield, ix: u64, iz: u64) -> SurfaceKind {
+    let nx = hf.nx.to_u64()
+    let nz = hf.nz.to_u64()
+    let cells = (nx - 1) * (nz - 1)
+    if hf.surfaces.len() == cells {
+        hf.surfaces[iz * (nx - 1) + ix]
+    } else if hf.surfaces.len() >= nx * nz {
+        hf.surfaces[iz * nx + ix]
+    } else {
+        hf.default_surface
+    }
+}
+
+/// Recorded rigid-body contact impulse. `normal` points from `body_b` (or the
+/// static world when `body_b` is `.None`) toward `body_a`.
+pub struct ContactEvent {
+    pub t: f32
+    pub body_a: u32
+    pub body_b: Option<u32>
+    pub point: V3
+    pub normal: V3
+    pub normal_impulse: f32
+    pub tangent_impulse: f32
+    pub rel_vel: V3
+    pub slip_speed: f32
+    pub surface: SurfaceKind
+    pub penetration: f32
+}
+
+/// Mechanical constraint kind for `RigidJoint`.
+@derive(Copy)
+pub enum JointKind {
+    /// Rigid 6-DOF weld (with optional plastic bend and snap).
+    Fixed
+    /// 3-DOF spherical point-to-point joint.
+    BallSocket
+    /// 1-DOF revolute hinge around local `axis_a` / `axis_b`.
+    Hinge {
+        axis_a: V3
+        axis_b: V3
+        min_angle: Option<f32>
+        max_angle: Option<f32>
+        angular_friction: f32
+    }
+}
+
+/// Breakable, optionally plastically-yielding joint between two bodies (or one
+/// body and the static world when `body_b` is `.None`).
+pub struct RigidJoint {
+    pub body_a: u32
+    pub body_b: Option<u32> = .None
+    pub anchor_a: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub anchor_b: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub kind: JointKind = .Fixed
+    /// Linear impulse threshold (N*s) that snaps the joint.
+    pub break_impulse: Option<f32> = .None
+    /// Torque threshold (N*m) that snaps the joint.
+    pub break_torque: Option<f32> = .None
+    /// Torque threshold (N*m) above which the joint permanently bends before snapping.
+    pub yield_torque: Option<f32> = .None
+    /// Fraction of excess angular load absorbed into permanent plastic bend per step.
+    pub yield_rate: f32 = 0.35
+    pub collide_connected: bool = false
+}
+
+/// Emitted once when a `RigidJoint` exceeds `break_impulse` or `break_torque`.
+@derive(Copy)
+pub struct JointBreakEvent {
+    pub t: f32
+    pub joint: u32
+    pub body_a: u32
+    pub body_b: Option<u32>
+    pub point: V3
+    pub impulse: f32
+    pub torque: f32
+}
+
+/// Solver parameters for `RigidWorld`.
+@derive(Copy)
+pub struct RigidConfig {
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    pub substep_hz: u32 = 480
+    pub velocity_iters: u32 = 12
+    pub position_iters: u32 = 4
+    /// Split-impulse positional stabilization factor (0..1).
+    pub baumgarte: f32 = 0.25
+    /// Allowed penetration slop before positional correction engages (m).
+    pub slop: f32 = 0.002
+    /// Minimum closing speed (m/s) for restitution bounce.
+    pub restitution_threshold: f32 = 1.0
+    /// Fraction of cached contact impulse reused on the next substep.
+    pub warm_start: f32 = 0.85
+    pub max_linear_speed: f32 = 120.0
+    pub max_angular_speed: f32 = 45.0
+    /// Minimum normal impulse (N*s) to log a `ContactEvent`.
+    pub min_event_impulse: f32 = 15.0
+    /// Minimum tangential slip speed (m/s) to log a sliding `ContactEvent`.
+    pub min_event_slip: f32 = 0.5
+    /// Merge window (s) for repeated contacts between the same pair.
+    pub event_compact_dt: f32 = 0.016
+    pub sleep_enabled: bool = true
+}
+
+/// Instantaneous kinematic state of one rigid body.
+@derive(Copy)
+pub struct BodyPose {
+    pub position: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Convert a `BodyPose` into a scene-ready `Transform3D`.
+@inline
+pub fn BodyPose.transform(pose: BodyPose) -> Transform3D {
+    pose.rotation.to_transform(pose.position)
+}
+
+/// Shutter-open and shutter-close poses sampled from a `RigidTrack`.
+pub struct ShutterPose {
+    pub open: BodyPose
+    pub close: BodyPose
+}

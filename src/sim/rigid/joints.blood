@@ -1,0 +1,379 @@
+/// Breakable, plastically-yielding 3D joint constraints (`Fixed`, `BallSocket`,
+/// `Hinge`) solved inside the sequential-impulse PGS loop.
+namespace bloodshot
+
+priv struct JointState {
+    priv spec: RigidJoint
+    /// Rest relative orientation `q_a^-1 * q_b` (updated on plastic bend).
+    priv rest_rel: RigidQuat
+    priv plastic_angle: f32 = 0.0
+    priv broken: bool = false
+    // Per-substep cached solver terms.
+    priv r_a: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv r_b: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv eff_lin: RigidMat3 = RigidMat3 {}
+    priv eff_ang: RigidMat3 = RigidMat3 {}
+    priv pos_err: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv ang_err: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv hinge_axis: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv hinge_u: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    priv hinge_v: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    priv hinge_angle: f32 = 0.0
+    priv limit_state: i32 = 0 // -1 at min, +1 at max, 0 free
+    priv limit_err: f32 = 0.0
+    priv accum_lin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv accum_ang: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv accum_limit: f32 = 0.0
+    priv accum_fric: f32 = 0.0
+}
+
+priv fn joint_state_new(move spec: RigidJoint, bodies: Vec<RigidBodyState>) -> JointState {
+    let qa = bodies[spec.body_a.to_u64()].rot
+    let qb = match spec.body_b {
+        .Some(bi) => bodies[bi.to_u64()].rot
+        .None => RigidQuat {}
+    }
+    let rest_rel = qa.conjugate().mul(qb).normalized()
+    JointState { spec, rest_rel }
+}
+
+priv fn angular_eff_mass(inv_ia: RigidMat3, inv_ib: RigidMat3, axis: V3) -> f32 {
+    let k = axis.dot(matrix_mul_vec(inv_ia, axis)) + axis.dot(matrix_mul_vec(inv_ib, axis))
+    if k > 1.0e-10f32 { 1.0f32 / k } else { 0.0f32 }
+}
+
+priv fn prepare_joints(mut joints: Vec<JointState>, bodies: Vec<RigidBodyState>) {
+    let n = joints.len()
+    for i in 0..n {
+        if joints[i].broken { continue }
+        let ai = joints[i].spec.body_a.to_u64()
+        let pa = bodies[ai].pos
+        let qa = bodies[ai].rot
+        let im_a = bodies[ai].inv_mass
+        let ii_a = bodies[ai].inv_inertia_world
+
+        let (pb, qb, im_b, ii_b) = match joints[i].spec.body_b {
+            .Some(bi) => {
+                let k = bi.to_u64()
+                (bodies[k].pos, bodies[k].rot, bodies[k].inv_mass, bodies[k].inv_inertia_world)
+            }
+            .None => (v3(0.0, 0.0, 0.0), RigidQuat {}, 0.0f32, matrix_zero())
+        }
+
+        let ra = qa.rotate(joints[i].spec.anchor_a)
+        let rb = qb.rotate(joints[i].spec.anchor_b)
+        let wa = pa.add(ra)
+        let wb = pb.add(rb)
+        let im = im_a + im_b
+        let k_lin = RigidMat3 {
+            c0: v3(im, 0.0, 0.0)
+            c1: v3(0.0, im, 0.0)
+            c2: v3(0.0, 0.0, im)
+        }
+        k_lin = matrix_add(matrix_add(k_lin, matrix_skew_inertia(ra, ii_a)), matrix_skew_inertia(rb, ii_b))
+
+        joints[i].r_a = ra
+        joints[i].r_b = rb
+        joints[i].pos_err = wa.sub(wb)
+        joints[i].eff_lin = matrix_inverse(k_lin)
+        joints[i].accum_lin = v3(0.0, 0.0, 0.0)
+        joints[i].accum_ang = v3(0.0, 0.0, 0.0)
+        joints[i].accum_limit = 0.0f32
+        joints[i].accum_fric = 0.0f32
+        joints[i].limit_state = 0i32
+        joints[i].limit_err = 0.0f32
+
+        match joints[i].spec.kind {
+            .BallSocket => {
+                joints[i].ang_err = v3(0.0, 0.0, 0.0)
+                joints[i].eff_ang = matrix_zero()
+            }
+            .Fixed => {
+                let q_target = qa.mul(joints[i].rest_rel).normalized()
+                // Error rotating q_b toward q_target (in world space): q_err = q_target * q_b^-1
+                let q_err = q_target.mul(qb.conjugate()).normalized()
+                let s = if q_err.w < 0.0f32 { -2.0f32 } else { 2.0f32 }
+                joints[i].ang_err = v3(q_err.x * s, q_err.y * s, q_err.z * s)
+                joints[i].eff_ang = matrix_inverse(matrix_add(ii_a, ii_b))
+            }
+            .Hinge { axis_a, axis_b, min_angle, max_angle, angular_friction } => {
+                let _ = angular_friction
+                let ax_a = vector_unit_or(qa.rotate(axis_a), v3(0.0, 1.0, 0.0))
+                let ax_b = vector_unit_or(qb.rotate(axis_b), v3(0.0, 1.0, 0.0))
+                let (u, v) = tangent_basis(ax_a)
+                joints[i].hinge_axis = ax_a
+                joints[i].hinge_u = u
+                joints[i].hinge_v = v
+                // Perpendicular alignment error (rotates A toward B).
+                joints[i].ang_err = ax_a.cross(ax_b).mul(-1.0f32)
+                // Signed twist angle of B relative to A's rest frame around ax_a.
+                let q_target = qa.mul(joints[i].rest_rel).normalized()
+                let q_rel = qb.mul(q_target.conjugate()).normalized()
+                let qv = v3(q_rel.x, q_rel.y, q_rel.z)
+                let sin_h = qv.dot(ax_a)
+                let cos_h = q_rel.w
+                let angle = 2.0f32 * std.f32.atan2(sin_h, cos_h)
+                if angle > std.f32.PI { angle -= std.f32.TAU }
+                if angle < -std.f32.PI { angle += std.f32.TAU }
+                joints[i].hinge_angle = angle
+                if min_angle is .Some(lo) {
+                    if angle < lo {
+                        joints[i].limit_state = -1i32
+                        joints[i].limit_err = angle - lo
+                    }
+                }
+                if max_angle is .Some(hi) {
+                    if angle > hi {
+                        joints[i].limit_state = 1i32
+                        joints[i].limit_err = angle - hi
+                    }
+                }
+                joints[i].eff_ang = matrix_zero()
+            }
+        }
+    }
+}
+
+priv fn apply_pair_impulse(
+    mut bodies: Vec<RigidBodyState>,
+    ai: u64,
+    b_opt: Option<u32>,
+    ra: V3,
+    rb: V3,
+    j_lin: V3,
+    j_ang: V3,
+) {
+    if bodies[ai].inv_mass > 0.0f32 {
+        bodies[ai].vel = bodies[ai].vel.add(j_lin.mul(bodies[ai].inv_mass))
+        bodies[ai].omega = bodies[ai].omega.add(matrix_mul_vec(bodies[ai].inv_inertia_world, ra.cross(j_lin).add(j_ang)))
+    }
+    if b_opt is .Some(bi) {
+        let k = bi.to_u64()
+        if bodies[k].inv_mass > 0.0f32 {
+            bodies[k].vel = bodies[k].vel.sub(j_lin.mul(bodies[k].inv_mass))
+            bodies[k].omega = bodies[k].omega.sub(matrix_mul_vec(bodies[k].inv_inertia_world, rb.cross(j_lin).add(j_ang)))
+        }
+    }
+}
+
+priv fn apply_pair_pseudo(
+    mut bodies: Vec<RigidBodyState>,
+    ai: u64,
+    b_opt: Option<u32>,
+    ra: V3,
+    rb: V3,
+    j_lin: V3,
+    j_ang: V3,
+) {
+    if bodies[ai].inv_mass > 0.0f32 {
+        bodies[ai].pseudo_vel = bodies[ai].pseudo_vel.add(j_lin.mul(bodies[ai].inv_mass))
+        bodies[ai].pseudo_omega = bodies[ai].pseudo_omega.add(matrix_mul_vec(bodies[ai].inv_inertia_world, ra.cross(j_lin).add(j_ang)))
+    }
+    if b_opt is .Some(bi) {
+        let k = bi.to_u64()
+        if bodies[k].inv_mass > 0.0f32 {
+            bodies[k].pseudo_vel = bodies[k].pseudo_vel.sub(j_lin.mul(bodies[k].inv_mass))
+            bodies[k].pseudo_omega = bodies[k].pseudo_omega.sub(matrix_mul_vec(bodies[k].inv_inertia_world, rb.cross(j_lin).add(j_ang)))
+        }
+    }
+}
+
+priv fn solve_joints_velocity(mut joints: Vec<JointState>, mut bodies: Vec<RigidBodyState>, dt: f32) {
+    let n = joints.len()
+    for i in 0..n {
+        if joints[i].broken { continue }
+        let ai = joints[i].spec.body_a.to_u64()
+        let b_opt = joints[i].spec.body_b
+        let ra = joints[i].r_a
+        let rb = joints[i].r_b
+
+        let va = bodies[ai].vel.add(bodies[ai].omega.cross(ra))
+        let oa = bodies[ai].omega
+        let ii_a = bodies[ai].inv_inertia_world
+        let (vb, ob, ii_b) = match b_opt {
+            .Some(bi) => {
+                let k = bi.to_u64()
+                (bodies[k].vel.add(bodies[k].omega.cross(rb)), bodies[k].omega, bodies[k].inv_inertia_world)
+            }
+            .None => (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), matrix_zero())
+        }
+
+        // 3-DOF point-to-point velocity constraint.
+        let cdot = va.sub(vb)
+        let j_lin = matrix_mul_vec(joints[i].eff_lin, cdot.mul(-1.0f32))
+        joints[i].accum_lin = joints[i].accum_lin.add(j_lin)
+        apply_pair_impulse(mut bodies, ai, b_opt, ra, rb, j_lin, v3(0.0, 0.0, 0.0))
+
+        // Angular constraints.
+        let oa2 = bodies[ai].omega
+        let ob2 = match b_opt { .Some(bi) => bodies[bi.to_u64()].omega, .None => v3(0.0, 0.0, 0.0) }
+        let _ = oa
+        let _ = ob
+        let rel_w = oa2.sub(ob2)
+        match joints[i].spec.kind {
+            .BallSocket => {}
+            .Fixed => {
+                let j_ang = matrix_mul_vec(joints[i].eff_ang, rel_w.mul(-1.0f32))
+                joints[i].accum_ang = joints[i].accum_ang.add(j_ang)
+                apply_pair_impulse(mut bodies, ai, b_opt, ra, rb, v3(0.0, 0.0, 0.0), j_ang)
+            }
+            .Hinge { axis_a, axis_b, min_angle, max_angle, angular_friction } => {
+                let _ = axis_a
+                let _ = axis_b
+                let _ = min_angle
+                let _ = max_angle
+                let u = joints[i].hinge_u
+                let v = joints[i].hinge_v
+                let ax = joints[i].hinge_axis
+                let mu = angular_eff_mass(ii_a, ii_b, u)
+                let mv = angular_eff_mass(ii_a, ii_b, v)
+                let ju = -rel_w.dot(u) * mu
+                let jv = -rel_w.dot(v) * mv
+                let j_perp = u.mul(ju).add(v.mul(jv))
+                joints[i].accum_ang = joints[i].accum_ang.add(j_perp)
+                apply_pair_impulse(mut bodies, ai, b_opt, ra, rb, v3(0.0, 0.0, 0.0), j_perp)
+
+                let ma = angular_eff_mass(ii_a, ii_b, ax)
+                // Re-read relative twist rate (d(angle)/dt = (ob - oa) . ax = -rel_w . ax).
+                let oa3 = bodies[ai].omega
+                let ob3 = match b_opt { .Some(bi) => bodies[bi.to_u64()].omega, .None => v3(0.0, 0.0, 0.0) }
+                let w_twist = ob3.sub(oa3).dot(ax)
+
+                if angular_friction > 0.0f32 && ma > 0.0f32 {
+                    let max_jf = angular_friction * dt
+                    let dj = w_twist * ma // pushes A in +ax, B in -ax to cancel w_twist
+                    let old = joints[i].accum_fric
+                    let next = clamp_f32(old + dj, -max_jf, max_jf)
+                    let applied = next - old
+                    joints[i].accum_fric = next
+                    let jf = ax.mul(applied)
+                    apply_pair_impulse(mut bodies, ai, b_opt, ra, rb, v3(0.0, 0.0, 0.0), jf)
+                }
+
+                let ls = joints[i].limit_state
+                if ls != 0i32 && ma > 0.0f32 {
+                    let oa4 = bodies[ai].omega
+                    let ob4 = match b_opt { .Some(bi) => bodies[bi.to_u64()].omega, .None => v3(0.0, 0.0, 0.0) }
+                    let wt = ob4.sub(oa4).dot(ax)
+                    let bias = 0.2f32 * joints[i].limit_err / dt
+                    // Positive impulse on A = negative on B (decreases angle).
+                    let dj = (wt + bias) * ma
+                    let old = joints[i].accum_limit
+                    let next = if ls > 0i32 {
+                        std.num.max<f32>(old + dj, 0.0f32)
+                    } else {
+                        std.num.min<f32>(old + dj, 0.0f32)
+                    }
+                    let applied = next - old
+                    joints[i].accum_limit = next
+                    let jl = ax.mul(applied)
+                    joints[i].accum_ang = joints[i].accum_ang.add(jl)
+                    apply_pair_impulse(mut bodies, ai, b_opt, ra, rb, v3(0.0, 0.0, 0.0), jl)
+                }
+            }
+        }
+    }
+}
+
+priv fn solve_joints_position(mut joints: Vec<JointState>, mut bodies: Vec<RigidBodyState>, dt: f32, beta: f32) {
+    let inv_dt = beta / dt
+    let n = joints.len()
+    for i in 0..n {
+        if joints[i].broken { continue }
+        let ai = joints[i].spec.body_a.to_u64()
+        let b_opt = joints[i].spec.body_b
+        let ra = joints[i].r_a
+        let rb = joints[i].r_b
+
+        let pva = bodies[ai].pseudo_vel.add(bodies[ai].pseudo_omega.cross(ra))
+        let ii_a = bodies[ai].inv_inertia_world
+        let (pvb, ii_b) = match b_opt {
+            .Some(bi) => {
+                let k = bi.to_u64()
+                (bodies[k].pseudo_vel.add(bodies[k].pseudo_omega.cross(rb)), bodies[k].inv_inertia_world)
+            }
+            .None => (v3(0.0, 0.0, 0.0), matrix_zero())
+        }
+        let target_v = vector_clamp_len(joints[i].pos_err.mul(-inv_dt), 8.0f32)
+        let j_lin = matrix_mul_vec(joints[i].eff_lin, target_v.sub(pva.sub(pvb)))
+        apply_pair_pseudo(mut bodies, ai, b_opt, ra, rb, j_lin, v3(0.0, 0.0, 0.0))
+
+        let poa = bodies[ai].pseudo_omega
+        let pob = match b_opt { .Some(bi) => bodies[bi.to_u64()].pseudo_omega, .None => v3(0.0, 0.0, 0.0) }
+        let rel_pw = poa.sub(pob)
+        match joints[i].spec.kind {
+            .BallSocket => {}
+            .Fixed => {
+                let target_w = vector_clamp_len(joints[i].ang_err.mul(-inv_dt), 12.0f32)
+                let j_ang = matrix_mul_vec(joints[i].eff_ang, target_w.sub(rel_pw))
+                apply_pair_pseudo(mut bodies, ai, b_opt, ra, rb, v3(0.0, 0.0, 0.0), j_ang)
+            }
+            .Hinge { axis_a, axis_b, min_angle, max_angle, angular_friction } => {
+                let _ = axis_a
+                let _ = axis_b
+                let _ = min_angle
+                let _ = max_angle
+                let _ = angular_friction
+                let u = joints[i].hinge_u
+                let v = joints[i].hinge_v
+                let target_w = vector_clamp_len(joints[i].ang_err.mul(-inv_dt), 12.0f32)
+                let dw = target_w.sub(rel_pw)
+                let ju = dw.dot(u) * angular_eff_mass(ii_a, ii_b, u)
+                let jv = dw.dot(v) * angular_eff_mass(ii_a, ii_b, v)
+                apply_pair_pseudo(mut bodies, ai, b_opt, ra, rb, v3(0.0, 0.0, 0.0), u.mul(ju).add(v.mul(jv)))
+            }
+        }
+    }
+}
+
+/// Apply plastic yielding and snap joints whose accumulated load exceeds thresholds.
+priv fn finalize_joints(
+    mut joints: Vec<JointState>,
+    bodies: Vec<RigidBodyState>,
+    t: f32,
+    dt: f32,
+    mut breaks: Vec<JointBreakEvent>,
+) {
+    let inv_dt = if dt > 1.0e-6f32 { 1.0f32 / dt } else { 0.0f32 }
+    for i in 0..joints.len() {
+        if joints[i].broken { continue }
+        let lin_imp = joints[i].accum_lin.length()
+        let ang_imp = joints[i].accum_ang.length()
+        let torque = ang_imp * inv_dt
+
+        let snap_lin = match joints[i].spec.break_impulse { .Some(bi) => lin_imp > bi, .None => false }
+        let snap_ang = match joints[i].spec.break_torque { .Some(bt) => torque > bt, .None => false }
+        if snap_lin || snap_ang {
+            joints[i].broken = true
+            let ai = joints[i].spec.body_a.to_u64()
+            let pt = bodies[ai].pos.add(joints[i].r_a)
+            breaks.push(JointBreakEvent {
+                t
+                joint: i.to_u32()
+                body_a: joints[i].spec.body_a
+                body_b: joints[i].spec.body_b
+                point: pt
+                impulse: lin_imp
+                torque
+            })
+            continue
+        }
+
+        // Plastic bend when torque exceeds yield_torque without breaking.
+        if joints[i].spec.yield_torque is .Some(yt) {
+            if torque > yt && ang_imp > 1.0e-8f32 {
+                let excess_ratio = (torque - yt) / std.num.max<f32>(yt, 1.0f32)
+                let bend_rad = clamp_f32(excess_ratio * joints[i].spec.yield_rate * dt * 12.0f32, 0.0f32, 0.15f32)
+                if bend_rad > 1.0e-5f32 {
+                    let ai = joints[i].spec.body_a.to_u64()
+                    let qa = bodies[ai].rot
+                    // accum_ang resisted B moving opposite to accum_ang; bend rest_rel toward the load.
+                    let local_axis = qa.inv_rotate(joints[i].accum_ang.mul(1.0f32 / ang_imp))
+                    let dq = RigidQuat.from_axis_angle(local_axis, bend_rad)
+                    joints[i].rest_rel = dq.mul(joints[i].rest_rel).normalized()
+                    joints[i].plastic_angle += bend_rad
+                }
+            }
+        }
+    }
+}

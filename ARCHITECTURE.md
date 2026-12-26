@@ -37,7 +37,7 @@ core  <  scene  <  verify  <  host  <  leaf
 | | `src/scene/`, `src/scene/assembly/`, `src/scene/camera/` | `Scene3D` and ABI packets, lighting/daylight/IES, budgets, `bloodshot.shot` 3D assembly DSL, and 3D cameras |
 | | `src/character/rig/`, `src/character/solve/`, `src/character/motion/`, `src/character/mesh/`, `src/character/eval/` | 2D/3D rigs, visemes, skeletal solvers, locomotion/dynamics, skinning/BVH, and evaluation benchmarks |
 | | `src/sim/fracture/`, `src/sim/pyro/`, `src/sim/organic/`, `src/stage/layer/` | Fracture/glass-chip, plume/cryo/ember/discharge, and groom/growth geometry/descriptors (referenced by `src/scene/`), plus plain-data `LayerTransform`/`LAYER_MAX`/`LensCard` specs |
-| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/river/`, `src/sim/particles/` | Cloth/terrain, fluid/splash/wet-film, river/watershed, and stateless particle solvers |
+| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/river/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/` | Cloth/terrain/surface marks, fluid/splash/wet-film, river/watershed, stateless particles, rigid-body/vehicle, and plastic-yield crumple solvers |
 | | `src/stage/`, `src/stage/camera/`, `src/stage/text/`, `src/stage/shape/` | `Stage`, `Scene`, frame evaluation, 2.5D `CameraRig`/`LensPose`, typography and metrics, and vector shapes |
 | | `src/stage/effects/`, `src/stage/transitions/`, `src/stage/kit/`, `src/stage/comp/`, `src/stage/tracking/` | Layer effects, transitions/impulses, screen-life kit (including `audio_draw`), compositions, and CPU tracking |
 | | `src/audio/`, `src/edit/` | WAV/BS.1770-4 facade (`pkg/audio`), `SampleKit`, `MixGraph`, `Ensemble`, analysis, and NLE edit sequences |
