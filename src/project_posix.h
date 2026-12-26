@@ -416,11 +416,22 @@ static inline char **bs_proj_split_nul(const uint8_t *buf, uint64_t n, char **ba
     return arr;
 }
 
-static inline void bs_proj_close_above(int keep0, int keep1) {
+static inline void bs_proj_close_above(int keep0, int keep1, int keep2) {
     long maxfd = sysconf(_SC_OPEN_MAX);
     if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
     for (int fd = 3; fd < (int)maxfd; fd++)
-        if (fd != keep0 && fd != keep1) (void)close(fd);
+        if (fd != keep0 && fd != keep1 && fd != keep2) (void)close(fd);
+}
+
+static inline void bs_proj_write_errno(int fd, int err) {
+    const uint8_t *p = (const uint8_t *)&err;
+    size_t left = sizeof err;
+    while (left > 0) {
+        ssize_t wr = write(fd, p, left);
+        if (wr > 0) { p += (size_t)wr; left -= (size_t)wr; continue; }
+        if (wr < 0 && errno == EINTR) continue;
+        break;
+    }
 }
 
 static inline void bs_proj_export_fd(int fd, const char *name) {
@@ -480,9 +491,14 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
     char *errp = err_n > 0 ? bs_proj_cstr(err_b, err_n) : NULL;
     void *owned[6] = {argv, ab, envv, eb, cwd, errp};
     int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, bk[2] = {-1, -1}, tk[2] = {-1, -1};
+    int exec_p[2] = {-1, -1};
     int err_fd = -1, rc_err = EINVAL;
     if (!argv || ac == 0 || !envv || (cwd_n > 0 && !cwd) || (err_n > 0 && !errp)) goto fail;
-    if (pipe(in_p) != 0 || pipe(out_p) != 0) { rc_err = errno; goto fail; }
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(exec_p) != 0) { rc_err = errno; goto fail; }
+    if (fcntl(exec_p[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(exec_p[1], F_SETFD, FD_CLOEXEC) != 0) {
+        rc_err = errno;
+        goto fail;
+    }
     if ((sock_flags & 1u) && socketpair(AF_UNIX, SOCK_STREAM, 0, bk) != 0) { rc_err = errno; goto fail; }
     if ((sock_flags & 2u) && socketpair(AF_UNIX, SOCK_STREAM, 0, tk) != 0) { rc_err = errno; goto fail; }
     err_fd = open(errp ? errp : "/dev/null", O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -492,19 +508,44 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
     if (pid == 0) {
         (void)signal(SIGPIPE, SIG_DFL);
         if (dup2(in_p[0], STDIN_FILENO) < 0 || dup2(out_p[1], STDOUT_FILENO) < 0 ||
-            dup2(err_fd, STDERR_FILENO) < 0) _exit(126);
-        if (cwd && chdir(cwd) != 0) _exit(126);
+            dup2(err_fd, STDERR_FILENO) < 0) {
+            bs_proj_write_errno(exec_p[1], errno);
+            _exit(126);
+        }
+        if (cwd && chdir(cwd) != 0) {
+            bs_proj_write_errno(exec_p[1], errno);
+            _exit(126);
+        }
         for (size_t i = 0; i < ec; i++) {
             char *eq = strchr(envv[i], '=');
             if (eq) { *eq = '\0'; (void)setenv(envv[i], eq + 1, 1); }
         }
         bs_proj_export_fd(bk[1], "BLOODSHOT_PLATE_FD");
         bs_proj_export_fd(tk[1], "BLOODSHOT_TAKE_FD");
-        bs_proj_close_above(bk[1], tk[1]);
+        bs_proj_close_above(bk[1], tk[1], exec_p[1]);
         execvp(argv[0], argv);
+        bs_proj_write_errno(exec_p[1], errno);
         _exit(127);
     }
-    bs_proj_close_all((int[]){in_p[0], out_p[1], err_fd, bk[1], tk[1]}, 5);
+    bs_proj_close_all((int[]){in_p[0], out_p[1], err_fd, bk[1], tk[1], exec_p[1]}, 6);
+    in_p[0] = out_p[1] = err_fd = bk[1] = tk[1] = exec_p[1] = -1;
+    // Wait on the close-on-exec pipe so execvp/chdir failures return the real errno.
+    int child_err = 0;
+    size_t got = 0;
+    while (got < sizeof child_err) {
+        ssize_t rd = read(exec_p[0], (uint8_t *)&child_err + got, sizeof child_err - got);
+        if (rd > 0) { got += (size_t)rd; continue; }
+        if (rd < 0 && errno == EINTR) continue;
+        break;
+    }
+    (void)close(exec_p[0]);
+    exec_p[0] = -1;
+    if (got > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        rc_err = (got == sizeof child_err && child_err > 0) ? child_err : EIO;
+        goto fail;
+    }
     (void)fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
     (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
     bs_proj_nosigpipe(in_p[1]);
@@ -517,7 +558,8 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
     bs_proj_free_all(owned, 6);
     return (int64_t)pid;
 fail:
-    bs_proj_close_all((int[]){in_p[0], in_p[1], out_p[0], out_p[1], bk[0], bk[1], tk[0], tk[1], err_fd}, 9);
+    bs_proj_close_all((int[]){in_p[0], in_p[1], out_p[0], out_p[1], bk[0], bk[1], tk[0], tk[1],
+                              exec_p[0], exec_p[1], err_fd}, 11);
     bs_proj_free_all(owned, 6);
     return bs_proj_errno(rc_err ? rc_err : EINVAL);
 }
@@ -527,7 +569,7 @@ static inline void bs_proj_exec_child(int in_fd, int out_fd, int err_fd, const c
     if (dup2(in_fd, STDIN_FILENO) < 0 || dup2(out_fd, STDOUT_FILENO) < 0 ||
         dup2(err_fd, STDERR_FILENO) < 0) _exit(126);
     if (cwd && chdir(cwd) != 0) _exit(126);
-    bs_proj_close_above(-1, -1);
+    bs_proj_close_above(-1, -1, -1);
     execvp(argv[0], argv);
     _exit(127);
 }
