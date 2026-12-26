@@ -243,6 +243,7 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
     return s;
   }
   V bump=rgb(0);
+  float base_coat_rough=s.coat_rough;
   if (m->maps.y) {
     V q=2*read_map(w,m->maps.y,false,uv)-1;
     // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
@@ -308,6 +309,11 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
     bump+=stain*(q.x*f.x+q.y*f.y)*.24f;
     s.water=m->x.w*(m->y.w ? read_map(w,m->y.w,false,uv).x : 1-smooth(-.15f,.28f,q.w));
     s.base*=1-.35f*s.water;
+    if (s.water>.45f) {
+      float pool=smooth(.45f,.95f,s.water);
+      bump*=1.f-pool;
+      if (!(m->scatter.w>0)) s.coat_rough=lerp(s.coat_rough,base_coat_rough,pool);
+    }
   }
   if (dot(bump,bump)>0) {
     V tilted=unit(n+bump);

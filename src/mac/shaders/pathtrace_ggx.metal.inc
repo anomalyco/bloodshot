@@ -34,7 +34,7 @@ kernel void integrate_ggx(texture2d_array<half,access::write> lut [[texture(0)]]
     float nv=max(.0001f,sq(float(p.x)/(elevations-1)));
     float aspect=mix(1.f,sqrt(.08f),float(p.z/headings)/(stretches-1));
     float angle=float(p.z%headings)/(headings-1);
-    float2 a=max(float2(.005f),sq(float(p.y)/(elevations-1))*float2(1/aspect,aspect));
+    float2 a=max(float2(.0004f),sq(float(p.y)/(elevations-1))*float2(1/aspect,aspect));
     float3 v=float3(sqrt((1-sq(nv))*float2(angle,1-angle)),nv);
     float2 sum=0;
     const uint count=1024;
