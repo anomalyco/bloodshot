@@ -1,0 +1,346 @@
+/// Post-extraction liquid surface filtering: volume-preserving Taubin smoothing,
+/// exact 8-corner trilinear gradient normals (`grad phi`) with area-weighted
+/// fallback, analytic contact-angle meniscus lift, and kernel-interpolated
+/// per-vertex velocities for deformation motion blur.
+namespace bloodshot
+
+/// Parameters for `apply_meniscus` (24 bytes, `Copy`, SI metres).
+/// Positive `height` creates a concave wetting lift (water on glass);
+/// negative `height` creates a convex depression (mercury or hydrophobic wall).
+@derive(Copy)
+pub struct MeniscusOptions {
+    pub height: f32 = 0.0027
+    pub width: f32 = 0.0027
+    pub up: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub min_up_dot: f32 = 0.25
+}
+
+/// Derive a vertical-wall Young-Laplace meniscus from `capillary_length` (m)
+/// and `contact_angle_rad` (rad): `h = sgn(cos(theta)) * l_c * sqrt(2 * (1 - sin(theta)))`.
+pub fn MeniscusOptions.from_contact_angle(capillary_length: f32, contact_angle_rad: f32) -> MeniscusOptions {
+    if !std.f32.is_finite(capillary_length) || capillary_length <= 0.0
+        || !std.f32.is_finite(contact_angle_rad) {
+        return MeniscusOptions { height: 0.0, width: 0.0 }
+    }
+    let s = std.num.clamp<f32>(std.f32.sin(contact_angle_rad), -1.0, 1.0)
+    let c = std.f32.cos(contact_angle_rad)
+    let mag = capillary_length * std.f32.sqrt(std.f32.max(0.0, 2.0 * (1.0 - s)))
+    let height = if c >= 0.0 { mag } else { -mag }
+    MeniscusOptions { height, width: capillary_length }
+}
+
+/// Compact CSR 1-ring vertex adjacency with sorted, deduplicated neighbors.
+priv struct MeshAdjacency {
+    priv offsets: Vec<u32>
+    priv neighbors: Vec<u32>
+}
+
+priv fn MeshAdjacency.build(nv: u64, indices: [u32]) -> MeshAdjacency {
+    let tris = indices.len() / 3
+    let pairs = Vec.with_capacity<u64>(tris * 6)
+    for t in 0..tris {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        if i0 != i1 {
+            pairs.push((i0 << 32) | i1)
+            pairs.push((i1 << 32) | i0)
+        }
+        if i1 != i2 {
+            pairs.push((i1 << 32) | i2)
+            pairs.push((i2 << 32) | i1)
+        }
+        if i2 != i0 {
+            pairs.push((i2 << 32) | i0)
+            pairs.push((i0 << 32) | i2)
+        }
+    }
+    pairs.sort()
+    let offsets = Vec.filled<u32>(nv + 1, 0u32)
+    let neighbors = Vec.with_capacity<u32>(pairs.len() / 2 + 1)
+    let prev: u64 = 0
+    let has_prev = false
+    for k in 0..pairs.len() {
+        let edge = pairs[k]
+        if has_prev && edge == prev { continue }
+        prev = edge
+        has_prev = true
+        let u = edge >> 32
+        let v = (edge & 0xFFFF_FFFFu64).to_u32()
+        offsets[u + 1] += 1u32
+        neighbors.push(v)
+    }
+    for i in 0..nv {
+        offsets[i + 1] += offsets[i]
+    }
+    MeshAdjacency { offsets, neighbors }
+}
+
+priv fn MeshAdjacency.laplacian_step(adj: MeshAdjacency, src: [V3], mut dst: Vec<V3>, factor: f64) {
+    let nv = src.len()
+    for i in 0..nv {
+        let start = adj.offsets[i].to_u64()
+        let end = adj.offsets[i + 1].to_u64()
+        let p = src[i]
+        if end <= start {
+            dst[i] = p
+            continue
+        }
+        let px = p.x.to_f64()
+        let py = p.y.to_f64()
+        let pz = p.z.to_f64()
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        let dz: f64 = 0.0
+        for k in start..end {
+            let q = src[adj.neighbors[k].to_u64()]
+            dx += q.x.to_f64() - px
+            dy += q.y.to_f64() - py
+            dz += q.z.to_f64() - pz
+        }
+        let scale = factor / (end - start).to_f64()
+        dst[i] = v3(
+            (px + dx * scale).to_f32(),
+            (py + dy * scale).to_f32(),
+            (pz + dz * scale).to_f32(),
+        )
+    }
+}
+
+/// Apply `iters` passes of volume-preserving Taubin `(lambda, mu)` smoothing to
+/// `mesh.positions` in place (typical values: `lambda = 0.5`, `mu = -0.53`).
+/// Accumulates relative edge offsets in `f64` in sorted neighbor order for
+/// translation invariance and bit-identical determinism.
+pub fn taubin_smooth(mut mesh: Mesh3D, iters: u32, lambda: f32, mu: f32) {
+    let nv = mesh.positions.len()
+    if iters == 0u32 || nv == 0 || mesh.indices.len() < 3 { return }
+    if !std.f32.is_finite(lambda) || !std.f32.is_finite(mu) { return }
+    let adj = MeshAdjacency.build(nv, mesh.indices.view_of())
+    let scratch = Vec.filled<V3>(nv, v3(0.0, 0.0, 0.0))
+    let lf = lambda.to_f64()
+    let mf = mu.to_f64()
+    for _ in 0..iters.to_u64() {
+        adj.laplacian_step(mesh.positions.view_of(), mut scratch, lf)
+        adj.laplacian_step(scratch.view_of(), mut mesh.positions, mf)
+    }
+}
+
+priv fn area_weighted_normals(positions: [V3], indices: [u32]) -> Vec<V3> {
+    let nv = positions.len()
+    let ax = Vec.filled<f64>(nv, 0.0)
+    let ay = Vec.filled<f64>(nv, 0.0)
+    let az = Vec.filled<f64>(nv, 0.0)
+    let tris = indices.len() / 3
+    for t in 0..tris {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = positions[i0]
+        let p1 = positions[i1]
+        let p2 = positions[i2]
+        let e1x = (p1.x - p0.x).to_f64()
+        let e1y = (p1.y - p0.y).to_f64()
+        let e1z = (p1.z - p0.z).to_f64()
+        let e2x = (p2.x - p0.x).to_f64()
+        let e2y = (p2.y - p0.y).to_f64()
+        let e2z = (p2.z - p0.z).to_f64()
+        let cx = e1y * e2z - e1z * e2y
+        let cy = e1z * e2x - e1x * e2z
+        let cz = e1x * e2y - e1y * e2x
+        ax[i0] += cx
+        ay[i0] += cy
+        az[i0] += cz
+        ax[i1] += cx
+        ay[i1] += cy
+        az[i1] += cz
+        ax[i2] += cx
+        ay[i2] += cy
+        az[i2] += cz
+    }
+    let out = Vec.with_capacity<V3>(nv)
+    for i in 0..nv {
+        let x = ax[i]
+        let y = ay[i]
+        let z = az[i]
+        let len = std.f64.sqrt(x * x + y * y + z * z)
+        if std.f64.is_finite(len) && len > 1.0e-18 {
+            out.push(v3((x / len).to_f32(), (y / len).to_f32(), (z / len).to_f32()))
+        } else {
+            out.push(v3(0.0, 1.0, 0.0))
+        }
+    }
+    out
+}
+
+/// Recompute outward vertex normals in place from the exact 8-corner trilinear
+/// gradient `grad phi` of `field` across a centered cube of side `step`
+/// (negative inside, positive outside). Falls back to the face-area-weighted
+/// vertex normal whenever `|grad phi| < 1e-8` or is non-finite.
+pub fn recompute_gradient_normals<F: SdfField>(mut mesh: Mesh3D, field: F, step: f32) {
+    let nv = mesh.positions.len()
+    if nv == 0 { return }
+    let h = if std.f32.is_finite(step) && step > 1.0e-7 { 0.5 * step } else { 5.0e-5 }
+    let inv = 1.0 / (8.0 * h.to_f64())
+    let fallback = area_weighted_normals(mesh.positions.view_of(), mesh.indices.view_of())
+    if mesh.normals.len() != nv {
+        mesh.normals = Vec.filled<V3>(nv, v3(0.0, 1.0, 0.0))
+    }
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let xm = p.x - h
+        let xp = p.x + h
+        let ym = p.y - h
+        let yp = p.y + h
+        let zm = p.z - h
+        let zp = p.z + h
+        let f000 = field.dist(v3(xm, ym, zm)).to_f64()
+        let f100 = field.dist(v3(xp, ym, zm)).to_f64()
+        let f010 = field.dist(v3(xm, yp, zm)).to_f64()
+        let f110 = field.dist(v3(xp, yp, zm)).to_f64()
+        let f001 = field.dist(v3(xm, ym, zp)).to_f64()
+        let f101 = field.dist(v3(xp, ym, zp)).to_f64()
+        let f011 = field.dist(v3(xm, yp, zp)).to_f64()
+        let f111 = field.dist(v3(xp, yp, zp)).to_f64()
+        let gx = ((f100 + f110 + f101 + f111) - (f000 + f010 + f001 + f011)) * inv
+        let gy = ((f010 + f110 + f011 + f111) - (f000 + f100 + f001 + f101)) * inv
+        let gz = ((f001 + f101 + f011 + f111) - (f000 + f100 + f010 + f110)) * inv
+        let len = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+        if std.f64.is_finite(len) && len >= 1.0e-8 {
+            mesh.normals[i] = v3((gx / len).to_f32(), (gy / len).to_f32(), (gz / len).to_f32())
+        } else {
+            mesh.normals[i] = fallback[i]
+        }
+    }
+}
+
+/// Displace upward-facing free-surface vertices near a solid boundary `wall`
+/// (an `SdfField`, negative inside the solid, positive in the fluid) by
+/// `height * exp(-max(0, d) / width)` along `options.up`. Vertices farther than
+/// `10 * width` from the wall are left untouched; normals of displaced vertices
+/// are refreshed from the updated faces while interior normals stay exact.
+pub fn apply_meniscus<F: SdfField>(mut mesh: Mesh3D, wall: F, options: MeniscusOptions) {
+    let nv = mesh.positions.len()
+    if nv == 0 || mesh.normals.len() != nv { return }
+    if !std.f32.is_finite(options.height) || !std.f32.is_finite(options.width)
+        || !std.f32.is_finite(options.min_up_dot) { return }
+    if options.height == 0.0 || options.width <= 0.0 { return }
+    let up_len = options.up.length()
+    if !std.f32.is_finite(up_len) || up_len <= 1.0e-8 { return }
+    let up = options.up.mul(1.0 / up_len)
+    let cutoff = 10.0 * options.width
+    let denom = std.f32.max(1.0e-4, 1.0 - options.min_up_dot)
+    let moved = Vec.filled<bool>(nv, false)
+    let any_moved = false
+    for i in 0..nv {
+        let nd = mesh.normals[i].dot(up)
+        if nd < options.min_up_dot { continue }
+        let p = mesh.positions[i]
+        let raw_d = wall.dist(p)
+        if !std.f32.is_finite(raw_d) { continue }
+        let d = std.f32.max(0.0, raw_d)
+        if d >= cutoff { continue }
+        let w = std.num.clamp<f32>((nd - options.min_up_dot) / denom, 0.0, 1.0)
+        let delta = options.height * std.f32.exp(-d / options.width) * w
+        if delta == 0.0 { continue }
+        mesh.positions[i] = p.add(up.mul(delta))
+        moved[i] = true
+        any_moved = true
+    }
+    if !any_moved { return }
+    let refreshed = area_weighted_normals(mesh.positions.view_of(), mesh.indices.view_of())
+    for i in 0..nv {
+        if moved[i] { mesh.normals[i] = refreshed[i] }
+    }
+}
+
+/// Interpolate per-vertex velocities from coherent local-space particles using
+/// a compact Poly6 smoothing kernel over `hash`, falling back to the nearest
+/// particle in the 3x3x3 cell neighborhood (or globally if a vertex drifted).
+priv fn interpolate_vertex_velocities(
+    positions: [V3],
+    centers: [V3],
+    velocities: [V3],
+    hash: ParticleHash,
+    radius: f32,
+) -> Vec<V3> {
+    let nv = positions.len()
+    let np = centers.len()
+    let out = Vec.with_capacity<V3>(nv)
+    if np == 0 {
+        for _ in 0..nv { out.push(v3(0.0, 0.0, 0.0)) }
+        return out
+    }
+    let inv_r2 = 1.0 / (radius.to_f64() * radius.to_f64())
+    let r2 = radius.to_f64() * radius.to_f64()
+    let mask = hash.buckets.len() - 1
+    let sentinel = np.to_u32()
+    for i in 0..nv {
+        let p = positions[i]
+        let base = particle_hash_cell(hash, p)
+        let vx: f64 = 0.0
+        let vy: f64 = 0.0
+        let vz: f64 = 0.0
+        let w_sum: f64 = 0.0
+        let best_d2: f64 = std.f64.MAX
+        let best_idx: u64 = np
+        for dz in -1i64..=1i64 {
+            let cz = base.z + dz
+            for dy in -1i64..=1i64 {
+                let cy = base.y + dy
+                for dx in -1i64..=1i64 {
+                    let cx = base.x + dx
+                    let slot = particle_cell_hash(cx, cy, cz) & mask
+                    let cur = hash.buckets[slot]
+                    while cur != sentinel {
+                        let j = cur.to_u64()
+                        let jc = hash.cells[j]
+                        if jc.x == cx && jc.y == cy && jc.z == cz {
+                            let c = centers[j]
+                            let rx = (p.x - c.x).to_f64()
+                            let ry = (p.y - c.y).to_f64()
+                            let rz = (p.z - c.z).to_f64()
+                            let d2 = rx * rx + ry * ry + rz * rz
+                            if d2 < best_d2 {
+                                best_d2 = d2
+                                best_idx = j
+                            }
+                            if d2 < r2 {
+                                let u = 1.0 - d2 * inv_r2
+                                let w = u * u * u
+                                let v = velocities[j]
+                                vx += w * v.x.to_f64()
+                                vy += w * v.y.to_f64()
+                                vz += w * v.z.to_f64()
+                                w_sum += w
+                            }
+                        }
+                        cur = hash.next[j]
+                    }
+                }
+            }
+        }
+        if w_sum > 1.0e-15 {
+            out.push(v3((vx / w_sum).to_f32(), (vy / w_sum).to_f32(), (vz / w_sum).to_f32()))
+        } else if best_idx < np {
+            out.push(velocities[best_idx])
+        } else {
+            let near_d2: f64 = std.f64.MAX
+            let near_i: u64 = 0
+            for j in 0..np {
+                let c = centers[j]
+                let rx = (p.x - c.x).to_f64()
+                let ry = (p.y - c.y).to_f64()
+                let rz = (p.z - c.z).to_f64()
+                let d2 = rx * rx + ry * ry + rz * rz
+                if d2 < near_d2 {
+                    near_d2 = d2
+                    near_i = j
+                }
+            }
+            out.push(velocities[near_i])
+        }
+    }
+    out
+}
