@@ -385,10 +385,21 @@ USAGE
   if (( render_timeout > 0 )); then
     wd_flag="$ROOT/target/.bloodshot_wd_$$.timeout"
     rm -f "$wd_flag"
-    run_film --render "$out" ${render_flags[@]+"${render_flags[@]}"} &
+    # Exec inside the backgrounded shell directly (not the subshell function
+    # run_film) so render_pid is the film binary itself, not a wrapper shell.
+    { cd "$ROOT" && exec "$EXAMPLE_BIN" --render "$out" ${render_flags[@]+"${render_flags[@]}"}; } &
     render_pid=$!
     (
-      sleep "$render_timeout"
+      # Background sleep and close inherited stdio so SIGTERM cancels the
+      # timer immediately without leaving a child holding caller pipes open.
+      sleep_pid=""
+      # Include jobs -p so a SIGTERM landing between "sleep &" and "sleep_pid=$!"
+      # still cancels the newly spawned sleep child.
+      trap 'for p in $sleep_pid $(jobs -p); do if [[ "$p" != "$render_pid" ]]; then kill "$p" 2>/dev/null || true; fi; done; exit 0' TERM INT
+      sleep "$render_timeout" &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || exit 0
+      sleep_pid=""
       if kill -0 "$render_pid" 2>/dev/null; then
         : > "$wd_flag"
         win_pid=""
@@ -397,14 +408,17 @@ USAGE
           win_pid="${win_pid%$'\r'}"
         fi
         kill -TERM "$render_pid" 2>/dev/null || true
-        sleep 2
+        sleep 2 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || exit 0
+        sleep_pid=""
         kill -KILL "$render_pid" 2>/dev/null || true
         # MSYS kill can miss a native Windows child; taskkill requires the Windows PID.
         if [[ "$win_pid" =~ ^[0-9]+$ ]] && kill -0 "$render_pid" 2>/dev/null && command -v taskkill >/dev/null 2>&1; then
           MSYS_NO_PATHCONV=1 taskkill /F /T /PID "$win_pid" >/dev/null 2>&1 || true
         fi
       fi
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
     wd_pid=$!
     rc=0
     wait "$render_pid" 2>/dev/null || rc=$?
