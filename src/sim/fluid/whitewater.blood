@@ -1,0 +1,716 @@
+/// Unified spray, foam, and bubble whitewater solver (Ihmsen et al. 2012,
+/// *The Visual Computer* 28(6-8)).
+///
+/// Pure-Blood, deterministic, SI-unit (`m`, `s`, `m/s`, `m/s^2`) secondary
+/// Lagrangian pass driven by `[LiquidParticle]` and an optional `SdfField`
+/// free-surface band. Computes trapped-air (`I_ta`), convex wave-crest (`I_wc`,
+/// gated by `v . n > 0`), and kinetic-energy (`I_k`) potentials; classifies and
+/// advects `Spray`, `Foam` (with Worley cellular ridge webbing and short-range
+/// cohesion), and buoyant `Bubble` particles (surfacing into `Foam`); and
+/// exports `SphereCloud3D` (`Droplet`), `Field2D` foam masks, and `Material3D`
+/// presets.
+namespace bloodshot
+
+priv const WHITEWATER_MAX_MAP: u32 = 2048u32
+priv const WHITEWATER_MAX_CAP: u32 = 1_000_000u32
+priv const WHITEWATER_MAX_SPAWN: u64 = 64
+priv const WHITEWATER_MAX_DT: f32 = 10.0
+
+/// Dynamic phase of a secondary whitewater particle.
+@derive(Copy, Eq)
+pub enum FoamKind { Spray, Foam, Bubble }
+
+/// One active whitewater particle in SI units (40 bytes, `Copy`).
+@derive(Copy)
+pub struct FoamParticle {
+    pub pos: V3, pub vel: V3, pub radius: f32
+    pub lifetime: f32, pub max_lifetime: f32, pub kind: FoamKind
+}
+
+/// SI-unit configuration for `WhitewaterSim.new` (sanitized on construction).
+pub struct WhitewaterConfig {
+    pub smooth_radius: f32 = 0.04
+    pub trapped_air_min: f32 = 5.0, pub trapped_air_max: f32 = 20.0
+    pub wave_crest_min: f32 = 2.0, pub wave_crest_max: f32 = 8.0
+    /// Specific kinetic energy `0.5 * |v|^2` thresholds (`J/kg`).
+    pub kinetic_min: f32 = 0.5, pub kinetic_max: f32 = 12.5
+    /// Emission rates in particles/s per emitting fluid particle.
+    pub emit_trapped_air: f32 = 40.0
+    pub emit_wave_crest: f32 = 60.0
+    pub emit_subsurface_bubbles: f32 = 20.0
+    /// Neighbor counts within `smooth_radius` separating `Spray` / `Foam` / `Bubble`.
+    pub spray_neighbors: u32 = 6u32, pub bubble_neighbors: u32 = 20u32
+    pub gravity: f32 = 9.80665
+    pub drag_air: f32 = 0.5
+    /// Bubble fluid-velocity relaxation rate (`s^-1`).
+    pub drag_bubble: f32 = 10.0
+    /// Dimensionless upward buoyancy multiplier on `gravity`.
+    pub buoyancy: f32 = 0.8
+    pub foam_lifetime_s: f32 = 3.0, pub spray_lifetime_s: f32 = 2.0, pub bubble_lifetime_s: f32 = 2.5
+    /// Cellular Worley and cohesion webbing drift (`m/s`) and map-lace strength.
+    pub web_strength: f32 = 0.35
+    /// Cellular Worley cell size and foam cohesion radius in metres.
+    pub web_radius: f32 = 0.06
+    pub min_radius: f32 = 0.001, pub max_radius: f32 = 0.004
+    pub max_particles: u32 = 65_536u32
+    pub seed: u64 = 1
+}
+
+/// Deterministic Lagrangian whitewater simulator.
+pub struct WhitewaterSim {
+    priv cfg: WhitewaterConfig
+    priv tick: u64
+    /// Active spray, foam, and bubble particles in deterministic order.
+    pub particles: Vec<FoamParticle>
+}
+
+@derive(Copy) priv struct FluidSample { priv neighbors: u32, priv vel: V3, priv normal: V3 }
+
+@derive(Copy) priv struct WorleySample { priv f1: f64, priv f2: f64, priv away_x: f64, priv away_z: f64 }
+
+@derive(Copy) priv struct UnusedSdf {}
+impl SdfField for UnusedSdf { fn dist(_f: UnusedSdf, _p: V3) -> f32 { 0.0 } }
+
+priv struct FluidIndex {
+    priv points: Vec<V3>, priv vels: Vec<V3>, priv radii: Vec<f32>
+    priv hash: ParticleHash, priv any_energetic: bool
+}
+
+@inline priv fn whitewater_clamp(v: f32, lo: f32, hi: f32, fb: f32) -> f32 {
+    if !std.f32.is_finite(v) { fb } else { std.num.clamp(v, lo, hi) }
+}
+
+@inline priv fn whitewater_potential(val: f64, lo: f32, hi: f32) -> f64 {
+    let a = lo.to_f64()
+    let b = hi.to_f64()
+    if !(val > a) { return 0.0 }
+    if b <= a + 1.0e-12 { return 1.0 }
+    std.num.clamp<f64>((val - a) / (b - a), 0.0, 1.0)
+}
+
+@inline priv fn whitewater_u64_unit(word: u64) -> f64 {
+    (word >> 11u64).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+@inline priv fn whitewater_rand(key: u64, lane: u64) -> f32 {
+    whitewater_u64_unit(std.rand.splitmix_word(key, lane)).to_f32()
+}
+
+@inline priv fn whitewater_age_taper(p: FoamParticle) -> (f32, f32) {
+    let denom = if p.max_lifetime > 1.0e-6f32 { p.max_lifetime } else { 1.0e-6f32 }
+    let frac = std.num.clamp(p.lifetime / denom, 0.0f32, 1.0f32)
+    if frac >= 0.3f32 { return (frac, 1.0f32) }
+    let t = frac / 0.3f32
+    (frac, t * t * (3.0f32 - 2.0f32 * t))
+}
+
+priv fn whitewater_sanitize(c: WhitewaterConfig) -> WhitewaterConfig {
+    let ta_min = whitewater_clamp(c.trapped_air_min, 0.0, 1.0e5, 5.0)
+    let wc_min = whitewater_clamp(c.wave_crest_min, 0.0, 1.0e4, 2.0)
+    let k_min = whitewater_clamp(c.kinetic_min, 0.0, 1.0e6, 0.5)
+    let r_min = whitewater_clamp(c.min_radius, 1.0e-5, 1.0, 0.001)
+    WhitewaterConfig {
+        smooth_radius: whitewater_clamp(c.smooth_radius, 1.0e-4, 10.0, 0.04),
+        trapped_air_min: ta_min,
+        trapped_air_max: std.f32.max(ta_min, whitewater_clamp(c.trapped_air_max, 0.0, 1.0e5, 20.0)),
+        wave_crest_min: wc_min,
+        wave_crest_max: std.f32.max(wc_min, whitewater_clamp(c.wave_crest_max, 0.0, 1.0e4, 8.0)),
+        kinetic_min: k_min,
+        kinetic_max: std.f32.max(k_min, whitewater_clamp(c.kinetic_max, 0.0, 1.0e6, 12.5)),
+        emit_trapped_air: whitewater_clamp(c.emit_trapped_air, 0.0, 1.0e4, 40.0),
+        emit_wave_crest: whitewater_clamp(c.emit_wave_crest, 0.0, 1.0e4, 60.0),
+        emit_subsurface_bubbles: whitewater_clamp(c.emit_subsurface_bubbles, 0.0, 1.0e4, 20.0),
+        spray_neighbors: c.spray_neighbors,
+        bubble_neighbors: if c.bubble_neighbors < c.spray_neighbors { c.spray_neighbors } else { c.bubble_neighbors },
+        gravity: whitewater_clamp(c.gravity, 0.0, 100.0, 9.80665),
+        drag_air: whitewater_clamp(c.drag_air, 0.0, 100.0, 0.5),
+        drag_bubble: whitewater_clamp(c.drag_bubble, 0.0, 200.0, 10.0),
+        buoyancy: whitewater_clamp(c.buoyancy, 0.0, 20.0, 0.8),
+        foam_lifetime_s: whitewater_clamp(c.foam_lifetime_s, 0.01, 600.0, 3.0),
+        spray_lifetime_s: whitewater_clamp(c.spray_lifetime_s, 0.01, 600.0, 2.0),
+        bubble_lifetime_s: whitewater_clamp(c.bubble_lifetime_s, 0.01, 600.0, 2.5),
+        web_strength: whitewater_clamp(c.web_strength, 0.0, 10.0, 0.35),
+        web_radius: whitewater_clamp(c.web_radius, 1.0e-3, 10.0, 0.06),
+        min_radius: r_min,
+        max_radius: std.f32.max(r_min, whitewater_clamp(c.max_radius, 1.0e-5, 1.0, 0.004)),
+        max_particles: if c.max_particles > WHITEWATER_MAX_CAP { WHITEWATER_MAX_CAP } else { c.max_particles },
+        seed: c.seed,
+    }
+}
+
+priv fn whitewater_worley_xz(x: f64, z: f64, cell_size: f64, seed: u64) -> WorleySample {
+    let inv = 1.0 / cell_size
+    let (px, pz, ix, iz) = (x * inv, z * inv, cell_coord(x, inv), cell_coord(z, inv))
+    let (d1_sq, d2_sq, bx, bz): (f64, f64, f64, f64) = (1.0e30, 1.0e30, 0.0, 0.0)
+    for dz in -1i64..=1i64 {
+        let cz = iz + dz
+        for dx in -1i64..=1i64 {
+            let cx = ix + dx
+            let h = particle_cell_hash(cx, 0i64, cz) ^ seed
+            let rx = px - (cx.to_f64() + 0.1 + 0.8 * whitewater_u64_unit(std.rand.splitmix_word(h, 1u64)))
+            let rz = pz - (cz.to_f64() + 0.1 + 0.8 * whitewater_u64_unit(std.rand.splitmix_word(h, 2u64)))
+            let d2 = rx * rx + rz * rz
+            if d2 < d1_sq {
+                d2_sq = d1_sq
+                d1_sq = d2
+                bx = rx
+                bz = rz
+            } else if d2 < d2_sq { d2_sq = d2 }
+        }
+    }
+    let f1 = std.f64.sqrt(d1_sq)
+    let (ax, az): (f64, f64) = if f1 > 1.0e-9 { (bx / f1, bz / f1) } else { (0.0, 0.0) }
+    WorleySample { f1, f2: std.f64.sqrt(d2_sq), away_x: ax, away_z: az }
+}
+
+priv fn whitewater_worley_lace(x: f64, z: f64, cell_size: f64, seed: u64) -> f32 {
+    let w0 = whitewater_worley_xz(x, z, cell_size, seed)
+    let w1 = whitewater_worley_xz(x + 1.37 * cell_size, z - 0.91 * cell_size, cell_size * 0.43, seed ^ 0xA5A5_5A5Au64)
+    let e0 = 1.0 - std.num.clamp<f64>((w0.f2 - w0.f1) / 0.28, 0.0, 1.0)
+    let e1 = 1.0 - std.num.clamp<f64>((w1.f2 - w1.f1) / 0.34, 0.0, 1.0)
+    let r0 = e0 * e0 * (3.0 - 2.0 * e0)
+    let r1 = e1 * e1 * (3.0 - 2.0 * e1)
+    std.num.clamp<f64>(0.68 * r0 + 0.32 * r1, 0.0, 1.0).to_f32()
+}
+
+priv fn whitewater_build_index(fluid: [LiquidParticle], h: f32, kinetic_min: f32) -> FluidIndex {
+    let points = Vec.with_capacity<V3>(fluid.len())
+    let vels = Vec.with_capacity<V3>(fluid.len())
+    let radii = Vec.with_capacity<f32>(fluid.len())
+    let k_min = kinetic_min.to_f64()
+    let any_energetic = false
+    for p in fluid {
+        if !sphere_v3_finite(p.pos) || !sphere_v3_finite(p.vel) { continue }
+        if !std.f32.is_finite(p.radius) || p.radius <= 0.0f32 { continue }
+        let (vx, vy, vz) = (p.vel.x.to_f64(), p.vel.y.to_f64(), p.vel.z.to_f64())
+        if 0.5 * (vx * vx + vy * vy + vz * vz) > k_min { any_energetic = true }
+        points.push(p.pos)
+        vels.push(p.vel)
+        radii.push(p.radius)
+    }
+    let hash = build_particle_hash(points, h)
+    FluidIndex { points, vels, radii, hash, any_energetic }
+}
+
+priv fn whitewater_sample_fluid(idx: FluidIndex, pos: V3, h: f32) -> FluidSample {
+    let n = idx.points.len()
+    if n == 0 { return FluidSample { neighbors: 0u32, vel: v3(0.0, 0.0, 0.0), normal: v3(0.0, 0.0, 0.0) } }
+    let hf = h.to_f64()
+    let (inv_h, h2) = (1.0 / hf, hf * hf)
+    let base = particle_hash_cell(idx.hash, pos)
+    let mask = idx.hash.buckets.len() - 1
+    let sentinel = n.to_u32()
+    let count: u32 = 0u32
+    let w_sum: f64 = 0.0
+    let (vx, vy, vz): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let (nx, ny, nz): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for dz in -1i64..=1i64 {
+        let cz = base.z + dz
+        for dy in -1i64..=1i64 {
+            let cy = base.y + dy
+            for dx in -1i64..=1i64 {
+                let cx = base.x + dx
+                let cur = idx.hash.buckets[particle_cell_hash(cx, cy, cz) & mask]
+                while cur != sentinel {
+                    let j = cur.to_u64()
+                    let jc = idx.hash.cells[j]
+                    if jc.x == cx && jc.y == cy && jc.z == cz {
+                        let q = idx.points[j]
+                        let (rx, ry, rz) = ((pos.x - q.x).to_f64(), (pos.y - q.y).to_f64(), (pos.z - q.z).to_f64())
+                        let d2 = rx * rx + ry * ry + rz * rz
+                        if d2 < h2 {
+                            count += 1u32
+                            let d = std.f64.sqrt(d2)
+                            let u = 1.0 - d * inv_h
+                            let w = u * u
+                            let qv = idx.vels[j]
+                            vx += w * qv.x.to_f64()
+                            vy += w * qv.y.to_f64()
+                            vz += w * qv.z.to_f64()
+                            w_sum += w
+                            if d > 1.0e-9 {
+                                let gw = w / d
+                                nx += rx * gw
+                                ny += ry * gw
+                                nz += rz * gw
+                            }
+                        }
+                    }
+                    cur = idx.hash.next[j]
+                }
+            }
+        }
+    }
+    let vel = if w_sum > 1.0e-18 {
+        let inv = 1.0 / w_sum
+        v3((vx * inv).to_f32(), (vy * inv).to_f32(), (vz * inv).to_f32())
+    } else { v3(0.0, 0.0, 0.0) }
+    let nl2 = nx * nx + ny * ny + nz * nz
+    let normal = if nl2 > 1.0e-12 {
+        let inv = 1.0 / std.f64.sqrt(nl2)
+        v3((nx * inv).to_f32(), (ny * inv).to_f32(), (nz * inv).to_f32())
+    } else { v3(0.0, 0.0, 0.0) }
+    FluidSample { neighbors: count, vel, normal }
+}
+
+@inline priv fn whitewater_classify_count(cfg: WhitewaterConfig, neighbors: u32) -> FoamKind {
+    if neighbors < cfg.spray_neighbors { .Spray }
+    else if neighbors > cfg.bubble_neighbors { .Bubble }
+    else { .Foam }
+}
+
+@inline priv fn whitewater_classify_sdf(phi: f32, band: f32) -> FoamKind {
+    if phi > band { .Spray } else if phi < -band { .Bubble } else { .Foam }
+}
+
+@inline priv fn whitewater_kind_life(cfg: WhitewaterConfig, kind: FoamKind) -> f32 {
+    match kind { .Spray => cfg.spray_lifetime_s, .Foam => cfg.foam_lifetime_s, .Bubble => cfg.bubble_lifetime_s }
+}
+
+/// Evaluate Ihmsen (2012) trapped-air `v_diff` and convex wave-crest `kappa`.
+priv fn whitewater_raw_potentials(idx: FluidIndex, normals: [V3], i: u64, h: f32) -> (f64, f64) {
+    let (pi, vi, ni) = (idx.points[i], idx.vels[i], normals[i])
+    let has_ni = ni.dot(ni) > 0.25f32
+    let hf = h.to_f64()
+    let (inv_h, h2) = (1.0 / hf, hf * hf)
+    let base = idx.hash.cells[i]
+    let mask = idx.hash.buckets.len() - 1
+    let sentinel = idx.points.len().to_u32()
+    let (v_diff, kappa): (f64, f64) = (0.0, 0.0)
+    for dz in -1i64..=1i64 {
+        let cz = base.z + dz
+        for dy in -1i64..=1i64 {
+            let cy = base.y + dy
+            for dx in -1i64..=1i64 {
+                let cx = base.x + dx
+                let cur = idx.hash.buckets[particle_cell_hash(cx, cy, cz) & mask]
+                while cur != sentinel {
+                    let j = cur.to_u64()
+                    let jc = idx.hash.cells[j]
+                    if j != i && jc.x == cx && jc.y == cy && jc.z == cz {
+                        let pj = idx.points[j]
+                        let (xx, xy, xz) = ((pi.x - pj.x).to_f64(), (pi.y - pj.y).to_f64(), (pi.z - pj.z).to_f64())
+                        let d2 = xx * xx + xy * xy + xz * xz
+                        if d2 > 1.0e-18 && d2 < h2 {
+                            let d = std.f64.sqrt(d2)
+                            let w = 1.0 - d * inv_h
+                            let vj = idx.vels[j]
+                            let (ux, uy, uz) = ((vi.x - vj.x).to_f64(), (vi.y - vj.y).to_f64(), (vi.z - vj.z).to_f64())
+                            let vl = std.f64.sqrt(ux * ux + uy * uy + uz * uz)
+                            if vl > 1.0e-9 {
+                                let c = std.num.clamp<f64>((ux * xx + uy * xy + uz * xz) / (d * vl), -1.0, 1.0)
+                                v_diff += vl * (1.0 - c) * w
+                            }
+                            if has_ni && xx * ni.x.to_f64() + xy * ni.y.to_f64() + xz * ni.z.to_f64() > 0.0 {
+                                let nj = normals[j]
+                                if nj.dot(nj) > 0.25f32 {
+                                    kappa += (1.0 - std.num.clamp<f64>(ni.dot(nj).to_f64(), -1.0, 1.0)) * w
+                                }
+                            }
+                        }
+                    }
+                    cur = idx.hash.next[j]
+                }
+            }
+        }
+    }
+    (v_diff, kappa)
+}
+
+priv fn whitewater_spawn_count(expected: f64, key: u64, lane: u64) -> u64 {
+    if !(expected > 0.0) { return 0 }
+    let capped = std.f64.min(expected, WHITEWATER_MAX_SPAWN.to_f64())
+    let whole = std.f64.floor(capped)
+    let base = whole.to_u64()
+    if base < WHITEWATER_MAX_SPAWN && whitewater_u64_unit(std.rand.splitmix_word(key, lane)) < capped - whole {
+        base + 1
+    } else { base }
+}
+
+priv fn whitewater_web_drift(
+    cfg: WhitewaterConfig, pos: V3, normal: V3, foam_pts: [V3], foam_hash: ParticleHash,
+) -> V3 {
+    if cfg.web_strength <= 0.0f32 { return v3(0.0, 0.0, 0.0) }
+    let rw = cfg.web_radius.to_f64()
+    let ws = whitewater_worley_xz(pos.x.to_f64(), pos.z.to_f64(), rw, cfg.seed)
+    let gap = std.num.clamp<f64>((ws.f2 - ws.f1) / 0.35, 0.0, 1.0)
+    let (ax, ay, az): (f64, f64, f64) = (ws.away_x * gap * 0.75, 0.0, ws.away_z * gap * 0.75)
+    let nf = foam_pts.len()
+    if nf > 1 {
+        let (rw2, inv_rw) = (rw * rw, 1.0 / rw)
+        let base = particle_hash_cell(foam_hash, pos)
+        let mask = foam_hash.buckets.len() - 1
+        let sentinel = nf.to_u32()
+        let (sx, sy, sz): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        let hits: u32 = 0u32
+        for dz in -1i64..=1i64 {
+            let cz = base.z + dz
+            for dy in -1i64..=1i64 {
+                let cy = base.y + dy
+                for dx in -1i64..=1i64 {
+                    let cx = base.x + dx
+                    let cur = foam_hash.buckets[particle_cell_hash(cx, cy, cz) & mask]
+                    while cur != sentinel && hits < 24u32 {
+                        let j = cur.to_u64()
+                        let jc = foam_hash.cells[j]
+                        if jc.x == cx && jc.y == cy && jc.z == cz {
+                            let q = foam_pts[j]
+                            let (rx, ry, rz) = ((q.x - pos.x).to_f64(), (q.y - pos.y).to_f64(), (q.z - pos.z).to_f64())
+                            let d2 = rx * rx + ry * ry + rz * rz
+                            if d2 > 1.0e-14 && d2 < rw2 {
+                                let d = std.f64.sqrt(d2)
+                                let qn = d * inv_rw
+                                let f = if qn < 0.2 { -(0.2 - qn) * 2.5 } else if qn > 0.35 { (1.0 - qn) * 0.6 } else { 0.0 }
+                                let s = f / d
+                                sx += rx * s
+                                sy += ry * s
+                                sz += rz * s
+                                hits += 1u32
+                            }
+                        }
+                        cur = foam_hash.next[j]
+                    }
+                }
+            }
+        }
+        if hits > 0u32 {
+            let inv_n = 0.45 / hits.to_f64()
+            ax += sx * inv_n
+            ay += sy * inv_n
+            az += sz * inv_n
+        }
+    }
+    let drift = v3(ax.to_f32(), ay.to_f32(), az.to_f32())
+    let tan = if normal.dot(normal) > 0.25f32 { drift.sub(normal.mul(drift.dot(normal))) } else { drift }
+    let len = tan.length()
+    if len > 1.0f32 { tan.mul(cfg.web_strength / len) } else { tan.mul(cfg.web_strength) }
+}
+
+priv fn whitewater_advect_one(
+    cfg: WhitewaterConfig, p: FoamParticle, kind: FoamKind, sample: FluidSample, web: V3, dt: f32,
+) -> Option<FoamParticle> {
+    let surfaced = p.kind == .Bubble && kind == .Foam
+    let base_life = if surfaced { std.f32.min(p.lifetime, cfg.foam_lifetime_s) } else { p.lifetime }
+    let life = base_life - dt
+    if !(life > 0.0f32) { return .None }
+    let max_life = if surfaced { std.f32.max(base_life, std.f32.min(p.max_lifetime, cfg.foam_lifetime_s)) } else { p.max_lifetime }
+    let vel = match kind {
+        .Spray => {
+            let vg = v3(p.vel.x, p.vel.y - cfg.gravity * dt, p.vel.z)
+            vg.mul(1.0f32 / (1.0f32 + cfg.drag_air * (1.0f32 + 0.25f32 * vg.length()) * dt))
+        }
+        .Foam => {
+            let bv = if sample.neighbors > 0u32 { sample.vel } else { p.vel.mul(std.f32.exp(-4.0f32 * dt)) }
+            bv.add(web)
+        }
+        .Bubble => {
+            let k = cfg.drag_bubble
+            let ay = cfg.buoyancy * cfg.gravity
+            if k > 1.0e-4f32 {
+                let vt = v3(sample.vel.x, sample.vel.y + ay / k, sample.vel.z)
+                vt.add(p.vel.sub(vt).mul(std.f32.exp(-k * dt)))
+            } else { v3(p.vel.x, p.vel.y + ay * dt, p.vel.z) }
+        }
+    }
+    let pos = p.pos.add(vel.mul(dt))
+    if !sphere_v3_finite(pos) || !sphere_v3_finite(vel) { return .None }
+    .Some(FoamParticle { pos, vel, radius: p.radius, lifetime: life, max_lifetime: max_life, kind })
+}
+
+priv fn whitewater_emit(cfg: WhitewaterConfig, tick: u64, idx: FluidIndex, dt: f32) -> Vec<FoamParticle> {
+    let max_p = cfg.max_particles.to_u64()
+    if max_p == 0 || !idx.any_energetic { return [] }
+    let h = cfg.smooth_radius
+    let n = idx.points.len()
+    let normals = Vec.with_capacity<V3>(n)
+    for i in 0..n { normals.push(whitewater_sample_fluid(idx, idx.points[i], h).normal) }
+    let emitted: Vec<FoamParticle> = []
+    let r_span = cfg.max_radius - cfg.min_radius
+    let tick_key = std.rand.splitmix_word(cfg.seed, tick)
+    let dtf = dt.to_f64()
+    for i in 0..n {
+        if emitted.len() >= max_p { break }
+        let vi = idx.vels[i]
+        let speed = vi.length()
+        let i_k = whitewater_potential(0.5 * speed.to_f64() * speed.to_f64(), cfg.kinetic_min, cfg.kinetic_max)
+        if i_k <= 0.0 { continue }
+        let (v_diff, kappa) = whitewater_raw_potentials(idx, normals, i, h)
+        let i_ta = whitewater_potential(v_diff, cfg.trapped_air_min, cfg.trapped_air_max)
+        let ni = normals[i]
+        let v_hat = if speed > 1.0e-6f32 { vi.mul(1.0f32 / speed) } else { v3(0.0, 1.0, 0.0) }
+        let vn = v_hat.dot(ni).to_f64()
+        let kg = if vn > 0.0 { kappa * std.num.clamp<f64>(vn / 0.6, 0.0, 1.0) } else { 0.0 }
+        let i_wc = whitewater_potential(kg, cfg.wave_crest_min, cfg.wave_crest_max)
+        if i_ta <= 0.0 && i_wc <= 0.0 { continue }
+        let p_key = std.rand.splitmix_word(tick_key, i)
+        let count = whitewater_spawn_count(i_k * (cfg.emit_trapped_air.to_f64() * i_ta + cfg.emit_wave_crest.to_f64() * i_wc) * dtf, p_key, 0u64)
+        let count_b = if i_ta > 0.0 { whitewater_spawn_count(i_k * cfg.emit_subsurface_bubbles.to_f64() * i_ta * dtf, p_key, 1u64) } else { 0 }
+        if count == 0 && count_b == 0 { continue }
+
+        let (pi, ri) = (idx.points[i], idx.radii[i])
+        let ref_ax = if std.f32.abs(v_hat.y) < 0.9f32 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+        let e1 = v_hat.cross(ref_ax).unit()
+        let e2 = v_hat.cross(e1).unit()
+        let cyl_len = std.f32.min(speed * dt, 2.0f32 * h)
+        let life_scale = 0.5f32 + 0.5f32 * std.f64.max(i_ta, i_wc).to_f32()
+        for k in 0..count {
+            if emitted.len() >= max_p { break }
+            let sk = std.rand.splitmix_word(p_key, 16u64 + k)
+            let r_off = ri * std.f32.sqrt(whitewater_rand(sk, 0u64))
+            let th = std.f32.TAU * whitewater_rand(sk, 1u64)
+            let rad = e1.mul(std.f32.cos(th) * r_off).add(e2.mul(std.f32.sin(th) * r_off))
+            let pos = pi.add(rad).add(v_hat.mul(cyl_len * whitewater_rand(sk, 2u64)))
+            let kind = whitewater_classify_count(cfg, whitewater_sample_fluid(idx, pos, h).neighbors)
+            let ur = whitewater_rand(sk, 3u64)
+            let ml = std.f32.max(0.01f32, whitewater_kind_life(cfg, kind) * life_scale * (0.5f32 + 0.5f32 * whitewater_rand(sk, 4u64)))
+            emitted.push(FoamParticle { pos, vel: vi.add(rad.mul(2.0f32)), radius: cfg.min_radius + r_span * ur * ur, lifetime: ml, max_lifetime: ml, kind })
+        }
+        let inward = if ni.dot(ni) > 0.25f32 { ni.mul(-1.0f32) } else { v3(0.0, -1.0, 0.0) }
+        for k in 0..count_b {
+            if emitted.len() >= max_p { break }
+            let sk = std.rand.splitmix_word(p_key, 1024u64 + k)
+            let th = std.f32.TAU * whitewater_rand(sk, 1u64)
+            let r_off = ri * 0.6f32 * std.f32.sqrt(whitewater_rand(sk, 2u64))
+            let rad = e1.mul(std.f32.cos(th) * r_off).add(e2.mul(std.f32.sin(th) * r_off))
+            let pos = pi.add(inward.mul(ri * (0.5f32 + whitewater_rand(sk, 0u64)))).add(rad)
+            let ml = std.f32.max(0.01f32, cfg.bubble_lifetime_s * life_scale * (0.5f32 + 0.5f32 * whitewater_rand(sk, 4u64)))
+            emitted.push(FoamParticle { pos, vel: vi.mul(0.5f32), radius: cfg.min_radius + r_span * whitewater_rand(sk, 3u64), lifetime: ml, max_lifetime: ml, kind: .Bubble })
+        }
+    }
+    emitted
+}
+
+priv fn whitewater_sdf_grad<F: SdfField>(surface: F, p: V3, eps: f32) -> V3 {
+    let g = v3(
+        surface.dist(v3(p.x + eps, p.y, p.z)) - surface.dist(v3(p.x - eps, p.y, p.z)),
+        surface.dist(v3(p.x, p.y + eps, p.z)) - surface.dist(v3(p.x, p.y - eps, p.z)),
+        surface.dist(v3(p.x, p.y, p.z + eps)) - surface.dist(v3(p.x, p.y, p.z - eps)),
+    )
+    let l = g.length()
+    if std.f32.is_finite(l) && l > 1.0e-8f32 { g.mul(1.0f32 / l) } else { v3(0.0, 1.0, 0.0) }
+}
+
+priv fn whitewater_step_impl<F: SdfField>(
+    mut s: WhitewaterSim, fluid: [LiquidParticle], use_sdf: bool, surface: F, band_m: f32, dt: f32,
+) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let max_p = s.cfg.max_particles.to_u64()
+    if max_p == 0 {
+        s.particles.clear()
+        s.tick += 1
+        return
+    }
+    let dt_s = std.f32.min(dt, WHITEWATER_MAX_DT)
+    let band = whitewater_clamp(band_m, 1.0e-4, 1.0, 0.5f32 * s.cfg.smooth_radius)
+    let eps = std.f32.max(1.0e-4f32, 0.25f32 * band)
+    let idx = whitewater_build_index(fluid, s.cfg.smooth_radius, s.cfg.kinetic_min)
+    let foam_pts: Vec<V3> = []
+    if s.cfg.web_strength > 0.0f32 {
+        for p in s.particles { if p.kind == .Foam { foam_pts.push(p.pos) } }
+    }
+    let foam_hash = build_particle_hash(foam_pts, s.cfg.web_radius)
+    let survivors = Vec.with_capacity<FoamParticle>(s.particles.len())
+    for p in s.particles {
+        let sample = whitewater_sample_fluid(idx, p.pos, s.cfg.smooth_radius)
+        let phi = if use_sdf { surface.dist(p.pos) } else { 0.0f32 }
+        let sdf_ok = use_sdf && std.f32.is_finite(phi)
+        let kind = if sdf_ok { whitewater_classify_sdf(phi, band) } else { whitewater_classify_count(s.cfg, sample.neighbors) }
+        let n_surf = if sdf_ok && kind == .Foam { whitewater_sdf_grad(surface, p.pos, eps) } else { sample.normal }
+        let web = if kind == .Foam { whitewater_web_drift(s.cfg, p.pos, n_surf, foam_pts, foam_hash) } else { v3(0.0, 0.0, 0.0) }
+        if whitewater_advect_one(s.cfg, p, kind, sample, web, dt_s) is .Some(np) {
+            let out_p = if sdf_ok && kind == .Foam {
+                let pa = surface.dist(np.pos)
+                if std.f32.is_finite(pa) { FoamParticle { pos: np.pos.sub(n_surf.mul(std.num.clamp(pa, -band, band) * 0.5f32)), ..np } } else { np }
+            } else { np }
+            survivors.push(out_p)
+        }
+    }
+    let emitted = whitewater_emit(s.cfg, s.tick, idx, dt_s)
+    if use_sdf {
+        for i in 0..emitted.len() {
+            let ep = emitted[i]
+            if ep.kind != .Bubble {
+                let phi = surface.dist(ep.pos)
+                if std.f32.is_finite(phi) { emitted[i] = FoamParticle { kind: whitewater_classify_sdf(phi, band), ..ep } }
+            }
+        }
+    }
+    // Deterministically evict oldest survivors first when exceeding max_particles.
+    let keep_emit = if emitted.len() > max_p { max_p } else { emitted.len() }
+    let keep_surv = if survivors.len() + keep_emit > max_p { max_p - keep_emit } else { survivors.len() }
+    let drop_surv = survivors.len() - keep_surv
+    let merged = Vec.with_capacity<FoamParticle>(keep_surv + keep_emit)
+    for i in drop_surv..survivors.len() { merged.push(survivors[i]) }
+    for i in 0..keep_emit { merged.push(emitted[i]) }
+    s.particles = move merged
+    s.tick += 1
+}
+
+priv fn whitewater_export_cloud(s: WhitewaterSim, kind: FoamKind, shutter_s: f32) -> SphereCloud3D {
+    let sh = if std.f32.is_finite(shutter_s) && shutter_s > 0.0f32 { shutter_s } else { 0.0f32 }
+    let cloud = SphereCloud3D {}
+    for p in s.particles {
+        if p.kind != kind { continue }
+        let (frac, taper) = whitewater_age_taper(p)
+        let r = p.radius * taper
+        if r <= 0.0f32 { continue }
+        let speed = p.vel.length()
+        let (stretch, axis, tint): (f32, Option<V3>, V3) = match kind {
+            .Spray => (
+                1.0f32 + std.num.clamp(speed * 0.12f32, 0.0f32, 1.8f32),
+                if speed > 1.0e-4f32 { .Some(p.vel.mul(1.0f32 / speed)) } else { .None },
+                v3(1.0, 1.0, 1.0),
+            )
+            .Foam => {
+                let warm = 0.94f32 + 0.06f32 * frac
+                (0.55f32, .Some(v3(0.0, 1.0, 0.0)), v3(warm, warm * 0.99f32, warm * 0.96f32))
+            }
+            .Bubble => (
+                1.0f32 - std.num.clamp(speed * 0.08f32, 0.0f32, 0.25f32),
+                .Some(if speed > 1.0e-4f32 { p.vel.mul(1.0f32 / speed) } else { v3(0.0, 1.0, 0.0) }),
+                v3(1.0, 1.0, 1.0),
+            )
+        }
+        cloud.push_droplet(Droplet { pos: p.pos, radius: r, vel: p.vel.mul(sh), stretch, axis, tint })
+    }
+    cloud
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Create an empty `WhitewaterSim` with sanitized SI configuration.
+pub fn WhitewaterSim.new(move config: WhitewaterConfig) -> WhitewaterSim {
+    WhitewaterSim { cfg: whitewater_sanitize(config), tick: 0, particles: [] }
+}
+
+/// Remove all active particles and reset the deterministic tick counter.
+pub fn WhitewaterSim.clear(mut s: WhitewaterSim) {
+    s.particles.clear()
+    s.tick = 0
+}
+
+/// Insert one finite, positive-lived particle, respecting `max_particles`.
+pub fn WhitewaterSim.push(mut s: WhitewaterSim, p: FoamParticle) {
+    if !sphere_v3_finite(p.pos) || !sphere_v3_finite(p.vel) || !std.f32.is_finite(p.radius) || p.radius <= 0.0f32 || !std.f32.is_finite(p.lifetime) || p.lifetime <= 0.0f32 { return }
+    let max_p = s.cfg.max_particles.to_u64()
+    if max_p == 0 || s.particles.len() >= max_p { return }
+    let ml = if std.f32.is_finite(p.max_lifetime) && p.max_lifetime >= p.lifetime { p.max_lifetime } else { p.lifetime }
+    s.particles.push(FoamParticle { max_lifetime: ml, ..p })
+}
+
+/// Count active particles matching `kind`.
+pub fn WhitewaterSim.count_kind(s: WhitewaterSim, kind: FoamKind) -> u64 {
+    let n: u64 = 0
+    for p in s.particles { if p.kind == kind { n += 1 } }
+    n
+}
+
+/// Advance existing particles and emit new whitewater using neighbor-count classification.
+pub fn WhitewaterSim.step(mut s: WhitewaterSim, fluid: [LiquidParticle], dt: f32) {
+    whitewater_step_impl(mut s, fluid, false, UnusedSdf {}, 0.0f32, dt)
+}
+
+/// Advance and emit whitewater, classifying and projecting `Foam` against a
+/// signed-distance free surface (negative inside liquid) with half-band `band_m`.
+pub fn WhitewaterSim.step_sdf<F: SdfField>(
+    mut s: WhitewaterSim, fluid: [LiquidParticle], surface: F, band_m: f32, dt: f32,
+) {
+    whitewater_step_impl(mut s, fluid, true, surface, band_m, dt)
+}
+
+/// Export `Spray` particles as a motion-blurred, subtly prolate `SphereCloud3D`.
+pub fn WhitewaterSim.to_spray_cloud(s: WhitewaterSim, shutter_s: f32) -> SphereCloud3D {
+    whitewater_export_cloud(s, .Spray, shutter_s)
+}
+
+/// Export `Foam` particles as oblate, creamy-white micro-bubbles in a `SphereCloud3D`.
+pub fn WhitewaterSim.to_foam_cloud(s: WhitewaterSim, shutter_s: f32) -> SphereCloud3D {
+    whitewater_export_cloud(s, .Foam, shutter_s)
+}
+
+/// Export submerged `Bubble` particles as a motion-blurred `SphereCloud3D`.
+pub fn WhitewaterSim.to_bubble_cloud(s: WhitewaterSim, shutter_s: f32) -> SphereCloud3D {
+    whitewater_export_cloud(s, .Bubble, shutter_s)
+}
+
+/// Bake active `Foam` particles into a `[0, 1]` XZ `Field2D` mask modulated by
+/// two-octave Worley cellular webbing (dense cores stay solid; rims turn lacy).
+pub fn WhitewaterSim.bake_foam_map(
+    s: WhitewaterSim, origin_xz: Point2, size_xz: Point2, width: u32, height: u32,
+) -> Field2D {
+    if width == 0u32 || height == 0u32 { return Field2D {} }
+    if !std.f32.is_finite(origin_xz.x) || !std.f32.is_finite(origin_xz.y) || !std.f32.is_finite(size_xz.x) || !std.f32.is_finite(size_xz.y) { return Field2D {} }
+    if size_xz.x <= 0.0f32 || size_xz.y <= 0.0f32 { return Field2D {} }
+    let w = if width > WHITEWATER_MAX_MAP { WHITEWATER_MAX_MAP } else { width }
+    let h = if height > WHITEWATER_MAX_MAP { WHITEWATER_MAX_MAP } else { height }
+    let out = Field2D.zeros(w, h)
+    let (wu, hu) = (w.to_u64(), h.to_u64())
+    let (ox, oz) = (origin_xz.x.to_f64(), origin_xz.y.to_f64())
+    let (dx, dz) = (size_xz.x.to_f64() / wu.to_f64(), size_xz.y.to_f64() / hu.to_f64())
+    let min_splat = 1.25 * std.f64.max(dx, dz)
+    for p in s.particles {
+        if p.kind != .Foam { continue }
+        let (_, taper) = whitewater_age_taper(p)
+        if taper <= 0.0f32 { continue }
+        let rs = std.f64.max((p.radius * taper).to_f64() * 3.0, min_splat)
+        let (px, pz) = (p.pos.x.to_f64() - ox, p.pos.z.to_f64() - oz)
+        if px + rs <= 0.0 || pz + rs <= 0.0 || px - rs >= size_xz.x.to_f64() || pz - rs >= size_xz.y.to_f64() { continue }
+        let x0 = std.num.clamp<f64>(std.f64.floor((px - rs) / dx), 0.0, (wu - 1).to_f64()).to_u64()
+        let x1 = std.num.clamp<f64>(std.f64.floor((px + rs) / dx), 0.0, (wu - 1).to_f64()).to_u64()
+        let y0 = std.num.clamp<f64>(std.f64.floor((pz - rs) / dz), 0.0, (hu - 1).to_f64()).to_u64()
+        let y1 = std.num.clamp<f64>(std.f64.floor((pz + rs) / dz), 0.0, (hu - 1).to_f64()).to_u64()
+        let (inv_rs, rs2) = (1.0 / rs, rs * rs)
+        for iy in y0..=y1 {
+            let cz = (iy.to_f64() + 0.5) * dz - pz
+            let row = iy * wu
+            for ix in x0..=x1 {
+                let cx = (ix.to_f64() + 0.5) * dx - px
+                let d2 = cx * cx + cz * cz
+                if d2 < rs2 {
+                    let q = std.f64.sqrt(d2) * inv_rs
+                    let om = 1.0 - q
+                    out.data[row + ix] += (om * om * (1.0 + 2.0 * q)).to_f32() * taper
+                }
+            }
+        }
+    }
+    let web_mix = std.num.clamp(s.cfg.web_strength, 0.0f32, 1.0f32)
+    let cell = s.cfg.web_radius.to_f64()
+    for iy in 0..hu {
+        let wz = oz + (iy.to_f64() + 0.5) * dz
+        let row = iy * wu
+        for ix in 0..wu {
+            let raw = out.data[row + ix]
+            if !(raw > 0.0f32) {
+                out.data[row + ix] = 0.0f32
+                continue
+            }
+            let cov = 1.0f32 - std.f32.exp(-raw)
+            let val = if web_mix > 0.0f32 {
+                let web = whitewater_worley_lace(ox + (ix.to_f64() + 0.5) * dx, wz, cell, s.cfg.seed)
+                cov * (1.0f32 - web_mix * (1.0f32 - web) * (1.0f32 - 0.65f32 * cov))
+            } else { cov }
+            out.data[row + ix] = tex2d_clamp01_safe(val)
+        }
+    }
+    out
+}
+
+/// Physically tuned high-albedo, forward-scattering SSS `Material3D` for surface foam.
+pub fn WhitewaterSim.foam_material() -> Material3D {
+    Material3D {
+        albedo: v3(0.94, 0.95, 0.93), roughness: 0.35, metallic: 0.0, base_ior: 1.333,
+        subsurface: 1.0, subsurface_radius: v3(0.008, 0.009, 0.009),
+        subsurface_random_walk: true, subsurface_anisotropy: 0.65,
+        clearcoat: 0.35, coat_roughness: 0.08, coat_ior: 1.333,
+        film_thickness_nm: 320.0, film_ior: 1.333, film_sigma_nm: 120.0,
+    }
+}
+
+/// Clear air-pocket `Material3D` (`ior = 1.0`) for submerged bubble clouds.
+pub fn WhitewaterSim.bubble_material() -> Material3D {
+    Material3D {
+        albedo: v3(1.0, 1.0, 1.0), roughness: 0.0, metallic: 0.0,
+        ior: 1.0, transmission: 1.0, transparent_shadows: true,
+    }
+}
