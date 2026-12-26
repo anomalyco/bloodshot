@@ -1,14 +1,14 @@
 // Included by pathtrace_exec_mac.m. Oversized path grids span command buffers;
 // a completed buffer and a frame hash cannot establish that its last rows
-// were written. Bracket a tiled dispatch with two negative RGBA16F marks
-// in the actual destination. Read just those two texels before a filter
-// can cover up a missed dispatch. An all-black or unchanged shot is valid.
+// were written. Bracket each dispatch (tiled or single-dispatch) with four
+// negative RGBA16F corner marks in the actual destination. Read them back
+// before a filter can cover up a missed dispatch. An all-black or unchanged shot is valid.
 #pragma once
 
 #include <time.h>
 #include "../gpu/pathtrace_overrides.h"
 
-enum { StampStride = 256, StripRing = 3 };
+enum { StampStride = 256, StampCorners = 4, StripRing = 3, SingleSlots = 2 };
 enum { AdaptRing = 2, AdaptMaxWaves = 16, AdaptStateBytes = 176, AdaptMaxPixels = 524288 };
 typedef struct {
     uint32_t tileW, tileH, waveStart, waveEnd;
@@ -20,6 +20,8 @@ static_assert(sizeof(BsAdaptParams) == 64);
 
 typedef struct {
     id<MTLBuffer> stamp;
+    bool pending[SingleSlots];
+    MTLRegion pendingTile[SingleSlots];
     id<MTLDevice> edgesDev;
     id<MTLBuffer> edges[StripRing];
     id<MTLDevice> adaptDev;
@@ -121,10 +123,15 @@ static void adapt_tally_slot(NSUInteger slot, NSUInteger tileN, uint32_t nw,
 
 static const uint64_t unwritten = 0xc400c200c000bc00ull; // -1, -2, -3, -4
 
+static void strip_clear_pending(void) {
+    for (NSUInteger i = 0; i < SingleSlots; ++i) g_strips.pending[i] = false;
+}
+
 static bool strip_mark(id<MTLCommandBuffer> cb, id<MTLTexture> dst, MTLRegion tile,
                        NSUInteger slot, bool check, char *err, size_t cap) {
     if (!g_strips.stamp) {
-        g_strips.stamp = [cb.device newBufferWithLength:(1+2*StripRing)*StampStride
+        const NSUInteger slots = StripRing + SingleSlots;
+        g_strips.stamp = [cb.device newBufferWithLength:(1+StampCorners*slots)*StampStride
                                             options:MTLResourceStorageModeShared];
         if (!g_strips.stamp) return error(err,cap,"Scene3D strip receipt unavailable");
         // Offset 0 holds the immutable unwritten pattern read by all in-flight tiles.
@@ -133,10 +140,11 @@ static bool strip_mark(id<MTLCommandBuffer> cb, id<MTLTexture> dst, MTLRegion ti
     id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb,"Scene3D strip receipt",err,cap);
     if (!blit) return false;
     const MTLSize one = MTLSizeMake(1,1,1);
-    for (NSUInteger i=0;i<2;++i) {
+    for (NSUInteger i=0;i<StampCorners;++i) {
         MTLOrigin p=tile.origin;
-        if (i) { p.x+=tile.size.width-1; p.y+=tile.size.height-1; }
-        NSUInteger offset=StampStride*(1+2*slot+i);
+        if (i & 1u) p.x+=tile.size.width-1;
+        if (i & 2u) p.y+=tile.size.height-1;
+        NSUInteger offset=StampStride*(1+StampCorners*slot+i);
         if (check) {
             [blit copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:p sourceSize:one
                          toBuffer:g_strips.stamp destinationOffset:offset
@@ -153,16 +161,10 @@ static bool strip_mark(id<MTLCommandBuffer> cb, id<MTLTexture> dst, MTLRegion ti
     return true;
 }
 
-static bool strip_verify(id<MTLCommandBuffer> cb, MTLRegion tile, NSUInteger slot,
-                         char *err, size_t cap) {
-    [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) {
-        bs_err_set_ns(err,cap,"Scene3D tiled dispatch",cb.error);
-        return false;
-    }
-    for (NSUInteger i=0;i<2;++i) {
+static bool strip_check_receipt(MTLRegion tile, NSUInteger slot, char *err, size_t cap) {
+    for (NSUInteger i=0;i<StampCorners;++i) {
         uint64_t texel;
-        memcpy(&texel,(const uint8_t *)g_strips.stamp.contents+StampStride*(1+2*slot+i),sizeof(texel));
+        memcpy(&texel,(const uint8_t *)g_strips.stamp.contents+StampStride*(1+StampCorners*slot+i),sizeof(texel));
         if (texel==unwritten) {
             snprintf(err,cap,"Scene3D incomplete strip at (%lu,%lu), %lu x %lu",
                      (unsigned long)tile.origin.x,(unsigned long)tile.origin.y,
@@ -171,6 +173,28 @@ static bool strip_verify(id<MTLCommandBuffer> cb, MTLRegion tile, NSUInteger slo
         }
     }
     return true;
+}
+
+static bool strip_verify_pending(char *err, size_t cap) {
+    bool ok = true;
+    for (NSUInteger i = 0; i < SingleSlots; ++i) {
+        if (g_strips.pending[i]) {
+            g_strips.pending[i] = false;
+            if (ok && !strip_check_receipt(g_strips.pendingTile[i], StripRing + i, err, cap))
+                ok = false;
+        }
+    }
+    return ok;
+}
+
+static bool strip_verify(id<MTLCommandBuffer> cb, MTLRegion tile, NSUInteger slot,
+                         char *err, size_t cap) {
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        bs_err_set_ns(err,cap,"Scene3D tiled dispatch",cb.error);
+        return false;
+    }
+    return strip_check_receipt(tile, slot, err, cap);
 }
 
 static void strip_drain_wait(id<MTLCommandBuffer> __strong *ringCb, NSUInteger head,
@@ -263,7 +287,9 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
         clock_gettime(CLOCK_MONOTONIC, &infoT0);
     }
     uint64_t adaptWavePx[AdaptMaxWaves] = {}, adaptTotSamples = 0;
-    NSUInteger depth = (syncEnv && syncEnv[0]!='\0' && strcmp(syncEnv,"0")!=0) ? 1 : StripRing;
+    const bool syncStrips = syncEnv && syncEnv[0]!='\0' && strcmp(syncEnv,"0")!=0;
+    const NSUInteger singleIdx = volume ? 1u : 0u;
+    NSUInteger depth = syncStrips ? 1 : StripRing;
     if (interruptible) depth = MIN(depth, 2u);
     if (adaptWave && depth > AdaptRing) depth = AdaptRing;
     id<MTLCommandBuffer> ringCb[StripRing] = {};
@@ -296,8 +322,9 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             if (!cb) { bs_err_set(err,cap,"Scene3D strip command buffer unavailable"); goto fail; }
         }
         const NSUInteger slot = (head+pending)%depth;
+        const NSUInteger markSlot = tiled ? slot : (StripRing + singleIdx);
         MTLRegion tile = MTLRegionMake2D(x,y,MIN(cols,rx+rw-x),MIN(rows,ry+rh-y));
-        if (tiled && !strip_mark(cb,dst,tile,slot,false,err,cap)) goto fail;
+        if (!strip_mark(cb,dst,tile,markSlot,false,err,cap)) goto fail;
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,what,err,cap);
         if (!ce) goto fail;
         [ce setComputePipelineState:pipeline];
@@ -447,8 +474,8 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             }
         }
         [ce endEncoding];
+        if (!strip_mark(cb,dst,tile,markSlot,true,err,cap)) goto fail;
         if (tiled) {
-            if (!strip_mark(cb,dst,tile,slot,true,err,cap)) goto fail;
             [cb commit];
             ringCb[slot] = cb;
             ringTile[slot] = tile;
@@ -456,6 +483,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             cb = nil;
         }
     }
+    const MTLRegion fullTile = MTLRegionMake2D(rx, ry, rw, rh);
     if (tiled) {
         while (pending > 0) {
             id<MTLCommandBuffer> doneCb = ringCb[head];
@@ -471,16 +499,15 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
         }
         cb = [bs_metal_queue() commandBuffer];
         if (!cb) { bs_err_set(err,cap,"Scene3D strip command buffer unavailable"); return nil; }
-    } else if (gpuInfo) {
+    } else if (syncStrips || gpuInfo) {
         [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            bs_err_set_ns(err,cap,"Scene3D trace dispatch",cb.error);
-            return nil;
-        }
-        if (adaptWave) adapt_tally_slot(0, (NSUInteger)rw * (NSUInteger)rh, numWaves, waveStart, waveEnd, adaptWavePx, &adaptTotSamples);
+        if (!strip_verify(cb, fullTile, StripRing + singleIdx, err, cap)) return nil;
+        if (adaptWave && gpuInfo) adapt_tally_slot(0, (NSUInteger)rw * (NSUInteger)rh, numWaves, waveStart, waveEnd, adaptWavePx, &adaptTotSamples);
         cb = [bs_metal_queue() commandBuffer];
         if (!cb) { bs_err_set(err,cap,"Scene3D command buffer unavailable"); return nil; }
+    } else {
+        g_strips.pending[singleIdx] = true;
+        g_strips.pendingTile[singleIdx] = fullTile;
     }
     if (gpuInfo) {
         clock_gettime(CLOCK_MONOTONIC, &infoT1);

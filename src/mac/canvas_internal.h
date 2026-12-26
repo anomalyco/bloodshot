@@ -270,7 +270,7 @@ typedef struct {
     BsExposure exposure;           // optional scene-linear background and title integral
     BsExposure backdrop;           // camera misses behind Scene3D, independent of indirect light
     id<MTLTexture> primary;        // RG32F, only for post-Scene3D stamps
-    bool linear, negative_ready, film_ready;
+    bool linear, linear_receipt, negative_ready, film_ready;
     BsDualTex frame;               // the picture so far
     BsDualTex alt;                 // the next pass's output, swapped with `frame`
     BsDualTex layer;               // a layer with its own ShaderStamps
