@@ -146,7 +146,7 @@ NSString *bs_trace_constants(void) {
 // control stays on the full library so parity tests compare both tiers.
 static bool trace_surface_only(const BsTrace *f) {
     if (f->control & BsControlGeneric) return false;
-    return f->plume == nil && f->cryo.lo.w <= 0.f && f->mediums.count == 0u;
+    return f->plume == nil && f->cryo.lo.w <= 0.f && f->mediums.count == 0u && f->aether.gndRad.w <= 0.f;
 }
 
 static bool has_star_or_dispersion(const BsTrace *f) {

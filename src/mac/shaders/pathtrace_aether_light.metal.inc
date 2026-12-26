@@ -71,6 +71,11 @@ kernel void ae_coupled_refine(constant FireBox &s [[buffer(0)]],constant AetherU
         }
         medium=rho*s.chemistry.y;
     }
+    if (au.gndRad.w>0.f) {
+        float keep=ae_exclude_mask(au.excl,uint(au.gndRad.w),p);
+        medium*=keep;
+        absorber*=keep;
+    }
     float total=min(medium+absorber,65000.f);
     image.write(half4(min(medium,total),0,0,total),i+uint3(0,0,uint(s.clock.z)*n.z));
 }
@@ -190,10 +195,16 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
 
     if (au.sunDir.w > 0.5f) {
         float3 sd = normalize(au.sunDir.xyz);
-        float tr = exp(-ae_cone_tau(dMip, s, p, sd, maxD));
+        float tauS = ae_cone_tau(dMip, s, p, sd, maxD);
+        float tr = exp(-tauS);
         float3 e = au.sunRad.rgb * w0;
         float ey = dot(e, luma);
         hotL += e * tr; L1 += sd * (ey * tr);
+        if (mode == 2) {
+            // Reduced-extinction similarity-theory forward-scatter lobe matching local lights.
+            float trFwd = max(exp(-tauS * 0.30f) - tr, 0.0f) * 0.16f;
+            fwdL += au.sunRad.rgb * (w4 * trFwd);
+        }
         sumE += ey; sumT += ey * tr;
     }
     for (uint j = 0; j < 8u; j++) {

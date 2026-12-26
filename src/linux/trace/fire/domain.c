@@ -63,6 +63,7 @@ static const char *identify(Scene *s,const World *w,const Material *m) {
   memcpy(key,m,sizeof *m);
   key[BS_PLUME_SHUTTER_S]=key[BS_PLUME_AGE_S]=key[BS_PLUME_SOOT]=0;
   key[BS_PLUME_ALBEDO_R]=key[BS_PLUME_ALBEDO_G]=key[BS_PLUME_ALBEDO_B]=key[BS_PLUME_ANISOTROPY]=0;
+  key[BS_PLUME_GROUND_ALBEDO_R]=key[BS_PLUME_GROUND_ALBEDO_G]=key[BS_PLUME_GROUND_ALBEDO_B]=0;
   key[BS_PLUME_TRAIL_START_S]=key[BS_PLUME_TRAIL_DURATION_S]=key[BS_PLUME_TRAIL_RADIUS]=
     key[BS_PLUME_TRAIL_DOWN_SLOPE]=key[BS_PLUME_TRAIL_EXTINCTION]=0; // optical trail
   memcpy(key+DrawWords,c+BS_CAM_AIR_BOX_X,8*sizeof(float));

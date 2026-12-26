@@ -11,15 +11,34 @@
 struct AetherUni {
     float4 mode, albedo, optics, sunDir, sunRad, skyRad, gndRad, pt0Pos, pt0Flux, pt1Pos, pt1Flux;
     float4 micro;
+    float4 excl[16];
 };
-static_assert(sizeof(AetherUni) == 192 && alignof(AetherUni) == 16 &&
+static_assert(sizeof(AetherUni) == 448 && alignof(AetherUni) == 16 &&
               __builtin_offsetof(AetherUni, mode) == 0 && __builtin_offsetof(AetherUni, albedo) == 16 &&
               __builtin_offsetof(AetherUni, optics) == 32 && __builtin_offsetof(AetherUni, sunDir) == 48 &&
               __builtin_offsetof(AetherUni, sunRad) == 64 && __builtin_offsetof(AetherUni, skyRad) == 80 &&
               __builtin_offsetof(AetherUni, gndRad) == 96 && __builtin_offsetof(AetherUni, pt0Pos) == 112 &&
               __builtin_offsetof(AetherUni, pt0Flux) == 128 && __builtin_offsetof(AetherUni, pt1Pos) == 144 &&
-              __builtin_offsetof(AetherUni, pt1Flux) == 160 && __builtin_offsetof(AetherUni, micro) == 176,
+              __builtin_offsetof(AetherUni, pt1Flux) == 160 && __builtin_offsetof(AetherUni, micro) == 176 &&
+              __builtin_offsetof(AetherUni, excl) == 192,
               "AetherUni ABI");
+
+inline float ae_exclude_mask(constant float4 *excl, uint count, float3 p) {
+    float m = 1.0f;
+    for (uint k = 0u; k < count; ++k) {
+        uint b = k * 4u;
+        float3 q = float3(dot(excl[b].xyz, p) + excl[b].w,
+                          dot(excl[b + 1u].xyz, p) + excl[b + 1u].w,
+                          dot(excl[b + 2u].xyz, p) + excl[b + 2u].w);
+        float4 e = excl[b + 3u];
+        float3 out = max(abs(q) - e.xyz, float3(0.0f));
+        float d2 = dot(out, out);
+        if (d2 <= 0.0f) return 0.0f;
+        if (e.w > 0.0f && d2 < e.w * e.w)
+            m = min(m, smoothstep(0.0f, e.w, sqrt(d2)));
+    }
+    return m;
+}
 
 struct MgLevel { // meta.x = open_bounds, meta.y = omega
     uint4 dim;
@@ -557,7 +576,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float3 uv = (float3(i) + 0.5f) / float3(fd);
     uint3 dst = i + uint3(0u, 0u, uint(fd.z * uint(s.clock.z)));
     float4 gas = mix(field(q0, uv), field(q1, uv), s.clock.y);
-    float detailK = clamp(au.optics.y, 0.0f, 2.5f);
+    float detailK = clamp(au.optics.y, 0.0f, 3.0f);
     bool doCauli = (detailK > 0.01f && (uint(au.mode.y) & 8u) != 0u);
     float3 h = 1.0f / s.grid.xyz;
     float R = max(s.tip.w, s.span.y / s.grid.y * 4.0f);
@@ -650,25 +669,45 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
             float er = smoothstep(0.012f, mix(0.18f, 0.048f, sharp), rho);
             rho = mix(rho, er * max(rho, 0.34f * er), sharp * 0.88f);
         }
+        // Above curl_detail 1.6, add a 4th high-frequency advected Worley octave,
+        // wispy outer-shell erosion, and deeper F2-F1 cellular creases for gritty dust.
+        float grit = saturate((detailK - 1.6f) / 1.4f);
+        if (grit > 0.001f && rho > 0.0f) {
+            float lam3 = max(0.095f * R, 2.2f * h2) * 8.0f;
+            float vp3 = ae_vp_gain(dr2, lam3 * 0.125f, w);
+            float3 rA3 = rot * (rot * rA1), rB3 = rot * (rot * rB1);
+            float2 cA3 = worley.sample(ae_wrap, rA3 / lam3 + seedO + 0.71f).rg;
+            float2 cB3 = worley.sample(ae_wrap, rB3 / lam3 + seedO + 0.71f).rg;
+            float b3v = mix((ae_ss_mean - smoothstep(0.04f, 0.88f, cB3.x)) * sfB,
+                            (ae_ss_mean - smoothstep(0.04f, 0.88f, cA3.x)) * sfA, w) * vp3 + ae_bias;
+            float edge = 1.0f - smoothstep(0.06f, 0.78f, rho);
+            float seam = mix(1.0f - smoothstep(0.01f, 0.14f, min(f21B, cB3.y + 0.05f)),
+                             1.0f - smoothstep(0.01f, 0.14f, min(f21A, cA3.y + 0.05f)), w);
+            float carve = grit * (0.28f * max(0.0f, -b3v) + 0.22f * seam) * (0.35f + 0.65f * edge);
+            rho = max(0.0f, rho * clamp(1.0f + grit * b3v * (0.55f + 0.75f * edge), 0.15f, 1.85f) - carve);
+            f21A = min(f21A, cA3.y + 0.06f);
+            f21B = min(f21B, cB3.y + 0.06f);
+        }
         fuel = max(0.0f, fuel * clamp(1.0f + (b0v + 0.4f * b1v) * dk, 0.0f, 2.0f));
-        float crW = 0.20f * max(sh, skin * 0.55f);
+        float crW = mix(0.20f, 0.38f, grit) * max(sh, skin * 0.55f);
         crease = mix(1.0f - crW * (1.0f - smoothstep(0.01f, 0.16f, f21B)),
                      1.0f - crW * (1.0f - smoothstep(0.01f, 0.16f, f21A)), w);
     }
 
-    float sigma_t = rho * s.chemistry.y;
+    float keep = (au.gndRad.w > 0.0f) ? ae_exclude_mask(au.excl, uint(au.gndRad.w), s.lo.xyz + uv * s.span.xyz) : 1.0f;
+    float sigma_t = rho * s.chemistry.y * keep;
     if (steamOnly) {
         image.write(half4(half(crease), 0.0h, 0.0h, half(min(sigma_t, 65000.0f))), dst);
         return;
     }
     float3 em = float3(0.0f);
-    if (fuel > 0.008f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
+    if (keep > 0.0f && fuel > 0.008f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         float temp = clamp(0.18f + 0.48f * heat + 0.42f * fuel, 0.0f, 1.0f);
         float invT = 1.0f / mix(1250.0f, 2850.0f, temp);
         float3 bb = exp(23587.0f * (1.0f / 2850.0f - invT)) * float3(1.0f, 2.024f * exp(-3757.0f * invT), 4.12f * exp(-9320.0f * invT));
         float reaction = smoothstep(0.06f, 0.48f, fuel) * smoothstep(0.22f, 0.68f, heat) * fuel;
-        em = s.power.xyz * bb * reaction * 3.8f;
-        sigma_t += reaction * 0.45f * s.chemistry.y;
+        em = s.power.xyz * bb * reaction * 3.8f * keep;
+        sigma_t += reaction * 0.45f * s.chemistry.y * keep;
     }
     image.write(half4(min(float4(em, sigma_t), 65000.0f)), dst);
 }

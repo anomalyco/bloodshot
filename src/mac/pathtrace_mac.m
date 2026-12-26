@@ -389,7 +389,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                 return error(err,cap,"Scene3D needs one positive contact range and strength in 0..1");
             frame->localLight.xy=simd_make_float2(q[BS_DRAW_CTL_OFFSET],q[BS_DRAW_CTL_OFFSET+1]);
         }
-        pyro |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME;
+        pyro |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME && q[BS_PLUME_RESOLUTION]>0;
         leaf |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_INSTANCE && q[BsCloseOffset+3]==4;
     }
     if (pockets && count>16777216) return error(err,cap,"Scene3D mist record index overflow");
