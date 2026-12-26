@@ -8,7 +8,11 @@
 #include "reservoir.h"
 #include "probes.h"
 #include "fuzz.h"
+#ifdef _WIN32
+#include "../../win/compat.h"
+#else
 #include <pthread.h>
+#endif
 
 // Reflected directions sampled on the way to the first surface are not
 // additional silhouettes of the underlying image. Their radiance belongs

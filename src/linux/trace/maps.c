@@ -4,9 +4,20 @@
 // precision through the whole pyramid.
 #include "maps.h"
 #include "../../gpu/pathtrace_map_abi.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#else
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <png.h>
+#endif
 static void drop(Mips *p) {
   for (unsigned j=0;j<p->levels;j++)
     free(p->pixels[j]);
@@ -90,6 +101,73 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
   *slot=m;
   return NULL;
 }
+#ifdef _WIN32
+static bool png_complete(const uint8_t *d,size_t n) {
+  if (n<20) return false;
+  for (size_t pos=8;pos+12<=n;) {
+    uint32_t clen=((uint32_t)d[pos]<<24)|((uint32_t)d[pos+1]<<16)|
+                  ((uint32_t)d[pos+2]<<8)|d[pos+3];
+    if (clen>n-pos-12u) return false;
+    if (!memcmp(d+pos+4,"IEND",4)) return clen==0;
+    pos+=12u+clen;
+  }
+  return false;
+}
+static void com_release(void *p) {
+  if (p) ((IUnknown *)p)->lpVtbl->Release((IUnknown *)p);
+}
+// Decode embedded PNG (8-bit or 16-bit) and JPEG views via WIC into straight-alpha
+// RGBA8, matching libpng's PNG_FORMAT_RGBA without pulling in libpng or FFmpeg DLLs.
+static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
+  static const uint8_t png_sig[8]={137,80,78,71,13,10,26,10};
+  bool is_png=len>=8 && !memcmp(data,png_sig,8);
+  bool is_jpeg=!is_png && len>=3 && data[0]==255 && data[1]==216 && data[2]==255;
+  if (!is_png && !is_jpeg) return NULL;
+  if (is_png && !png_complete(data,(size_t)len)) return NULL;
+  HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);
+  bool uninit=SUCCEEDED(co);
+  if (FAILED(co) && co!=RPC_E_CHANGED_MODE) return NULL;
+  IWICImagingFactory *factory=NULL;
+  IWICStream *stream=NULL;
+  IWICBitmapDecoder *decoder=NULL;
+  IWICBitmapFrameDecode *frame=NULL;
+  IWICFormatConverter *conv=NULL;
+  uint32_t *pixels=NULL;
+  const GUID *fmt=is_png ? &GUID_ContainerFormatPng : &GUID_ContainerFormatJpeg;
+  if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory,NULL,CLSCTX_INPROC_SERVER,
+                              &IID_IWICImagingFactory,(void **)&factory)) || !factory)
+    goto done;
+  if (FAILED(factory->lpVtbl->CreateStream(factory,&stream)) || !stream) goto done;
+  if (FAILED(stream->lpVtbl->InitializeFromMemory(stream,(BYTE *)(uintptr_t)data,(DWORD)len)))
+    goto done;
+  if (FAILED(factory->lpVtbl->CreateDecoder(factory,fmt,NULL,&decoder)) || !decoder) goto done;
+  if (FAILED(decoder->lpVtbl->Initialize(decoder,(IStream *)stream,WICDecodeMetadataCacheOnDemand)))
+    goto done;
+  if (FAILED(decoder->lpVtbl->GetFrame(decoder,0,&frame)) || !frame) goto done;
+  UINT iw=0,ih=0;
+  if (FAILED(frame->lpVtbl->GetSize(frame,&iw,&ih)) || !iw || !ih ||
+      iw>BS_MAP_MAX_DIM || ih>BS_MAP_MAX_DIM || (uint64_t)iw*ih>BS_MAP_MAX_TEXELS)
+    goto done;
+  if (FAILED(factory->lpVtbl->CreateFormatConverter(factory,&conv)) || !conv) goto done;
+  if (FAILED(conv->lpVtbl->Initialize(conv,(IWICBitmapSource *)frame,&GUID_WICPixelFormat32bppRGBA,
+                                      WICBitmapDitherTypeNone,NULL,0.0,WICBitmapPaletteTypeCustom)))
+    goto done;
+  pixels=malloc(4ull*iw*ih);
+  if (!pixels) goto done;
+  if (FAILED(conv->lpVtbl->CopyPixels(conv,NULL,4u*iw,4u*iw*ih,(BYTE *)pixels))) {
+    free(pixels); pixels=NULL; goto done;
+  }
+  *w=iw; *h=ih;
+done:
+  com_release(conv);
+  com_release(frame);
+  com_release(decoder);
+  com_release(stream);
+  com_release(factory);
+  if (uninit) CoUninitialize();
+  return pixels;
+}
+#else
 static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
   if (len>=8 && !png_sig_cmp(data,0,8)) {
     png_image img={.version=PNG_IMAGE_VERSION};
@@ -133,6 +211,7 @@ done:
   avcodec_free_context(&ctx);
   return (uint32_t *)dst[0];
 }
+#endif
 // Match the *normalised* extent at every level, including the last cell.
 // For n=2m-1 and i in [0,m), the footprint starts at 2i-i/m, so the
 // three overlaps centred on 2i are i, m, m-i-1 in units of 1/m. There

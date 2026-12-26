@@ -2,7 +2,11 @@
 // the same visible normal distribution and separable Smith shadowing.
 #include "probes.h"
 #include "fuzz.h"
+#ifdef _WIN32
+#include "../../win/compat.h"
+#else
 #include <pthread.h>
+#endif
 
 static inline float fifth(float x) { return sq(sq(x))*x; }
 static inline V2 slopes(float alpha,float aspect) {

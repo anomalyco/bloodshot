@@ -1,7 +1,11 @@
 // No adapter or shader entry depends on film identity. The packet selects
 // work; explicit requests always return failures rather than CPU stand-ins.
 #include "packet.h"
+#ifdef _WIN32
+#include "../../../win/compat.h"
+#else
 #include <pthread.h>
+#endif
 #include <stdio.h>
 
 static const char tables[]={
@@ -157,22 +161,27 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
     static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
         "Skin","Fiber","Fuzz","Pom"};
-    char source[sizeof kernels+sizeof tables+sizeof pages+sizeof hearth+512];
+    const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
+    const char *header=key&Paged ? pages : tables;
+    size_t tlen=strlen(thermal),hlen=strlen(header);
+    char *source=malloc(512+tlen+hlen+sizeof kernels);
+    if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
       int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
-      if (written<0 || n+written>=512) return NULL;
+      if (written<0 || n+written>=512) { free(source); return NULL; }
       n+=written;
     }
-    const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
-    memcpy(source+n,thermal,strlen(thermal));
-    n+=strlen(thermal);
-    const char *header=key&Paged ? pages : tables;
-    memcpy(source+n,header,strlen(header));
-    memcpy(source+n+strlen(header),kernels,sizeof kernels);
-    if (!p->path && !(p->path=bs_wgsl(g,source,"trace"))) return NULL;
-    if (seed && !p->seed && !(p->seed=bs_wgsl(g,source,"seed"))) return NULL;
-    if (bake && !p->bake && !(p->bake=bs_wgsl(g,source,"bake"))) return NULL;
+    size_t pos=(size_t)n;
+    memcpy(source+pos,thermal,tlen);
+    pos+=tlen;
+    memcpy(source+pos,header,hlen);
+    memcpy(source+pos+hlen,kernels,sizeof kernels);
+    bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
+            (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
+            (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);
+    free(source);
+    if (!ok) return NULL;
   }
   if (!sc->tables.size) {
     size_t bytes;
@@ -187,6 +196,21 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   }
   return p;
 }
+#ifdef _WIN32
+// Submit and drain between sample batches so a high-spp tile never holds a
+// single WDDM command buffer past Windows' 2-second TDR watchdog.
+static bool flush_batch(Compute *g,WGPUCommandEncoder *enc) {
+  WGPUCommandBuffer cb=wgpuCommandEncoderFinish(*enc,NULL);
+  wgpuCommandEncoderRelease(*enc);
+  *enc=NULL;
+  if (!cb) return false;
+  wgpuQueueSubmit(g->queue,1,&cb);
+  wgpuCommandBufferRelease(cb);
+  wgpuDevicePoll(g->device,true,NULL);
+  *enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
+  return *enc!=NULL;
+}
+#endif
 static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,const Layout *layout) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
@@ -293,10 +317,16 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
       args[0].storage.size=sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->seed,args,input_mask,&extra,(e->width+7)/8,(packet.di_rows+7)/8,1);
     }
+#ifdef _WIN32
+    if (ok && steps && ((!y && passes) || packet.di_fields)) ok=flush_batch(g,&enc);
+#endif
     for (unsigned j=0;ok && j<steps;j++) {
       args[0].offset=j*sizeof(Batch);
       args[0].storage.size=args[0].offset+sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->path,args,mask,&extra,(e->width+7)/8,(packet.rows+7)/8,1);
+#ifdef _WIN32
+      if (ok && j+1<steps) ok=flush_batch(g,&enc);
+#endif
     }
     size_t size=(size_t)e->width*packet.rows;
     if (ok) ok=bs_read(g,enc,b->result,b->read,out,size*sizeof(Pixel));

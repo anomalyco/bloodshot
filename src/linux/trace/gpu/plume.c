@@ -4,6 +4,7 @@
 // binary16; radiometry, importance CDFs and optical depths remain float.
 #include "packet.h"
 #include "../fire/domain.h"
+#include "../../../mac/linear_exr.h"
 
 size_t pt_clusters(const World *w,Batch *batch) {
   batch->clusters=w->fire ? w->fire->lamps : 0;
@@ -36,7 +37,8 @@ static bool open_volume(Compute *g,Volume *v,Size3 n) {
   v->depth=d;
   return true;
 }
-typedef _Float16 Half4 __attribute__((ext_vector_type(4)));
+typedef struct { BsHalf v[4]; } Half4;
+static_assert(sizeof(Half4)==8,"Half4 must match RGBA16Float");
 static void field(Compute *g,Volume *v,const V4 *src,Size3 n,unsigned z,Half4 *stage) {
   WGPUTexelCopyTextureInfo target=WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
   target.texture=v->texture;
@@ -48,7 +50,8 @@ static void field(Compute *g,Volume *v,const V4 *src,Size3 n,unsigned z,Half4 *s
     unsigned d=n.z-i<8 ? n.z-i : 8;
     size_t count=d*n.x*n.y;
     for (size_t j=0;j<count;j++)
-      stage[j]=__builtin_convertvector(src[j],Half4);
+      stage[j]=(Half4){{bs_half_from_float(src[j].x),bs_half_from_float(src[j].y),
+                        bs_half_from_float(src[j].z),bs_half_from_float(src[j].w)}};
     WGPUExtent3D size={n.x,n.y,d};
     target.origin.z=z+i;
     wgpuQueueWriteTexture(g->queue,&target,stage,count*sizeof(Half4),&layout,&size);
