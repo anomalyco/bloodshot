@@ -39,13 +39,16 @@ kernel void photons(Tree tree [[buffer(0)]],device const Vertex *vertices [[buff
     uint band=id%3u;
     float lambda=hero_wavelength(band,key+19);
     float time=uniform01(key+3);
+    MediumStack media={{-1,-1,-1,-1},0};
     int inside=-1;
     bool spectral=false,through=false;
     Query test;
     test.assume_geometry_type(geometry_type::triangle);
     [[unroll(1)]] for (uint depth=0;depth<12;++depth) {
         World scene={tree,objects,{vertices,indices,&bank,key+depth*0x1323u}};
-        auto hit=visible_hit(test,ray(pos,d,0.f,INFINITY),scene,7u,time);
+        // Use shadow visibility (bit 1) so cast_shadow=false panel lights and
+        // bounce cards/scrims (including reflection_set 0) do not block photons.
+        auto hit=visible_hit(test,ray(pos,d,0.f,INFINITY),scene,2u,time);
         if (hit.type==intersection_type::none) return;
         device const Object &o=objects[hit.instance_id];
         if (o.finish.w>0) return;
@@ -77,8 +80,14 @@ kernel void photons(Tree tree [[buffer(0)]],device const Vertex *vertices [[buff
                 flux*=select(float3(0),float3(3),uint3(0,1,2)==band);
                 spectral=true;
             }
-            float ior=cauchy(o.medium.w,o.optic.z,lambda);
-            float eta=s.entering ? 1/ior : ior;
+            int hitId=int(hit.instance_id);
+            if (!s.entering && o.finish.w==-4) {
+                // Pane3D emits each face as a separate instance; pop the entered pane face.
+                for (int k=media.n-1;k>=0;--k)
+                    if (objects[media.id[k]].finish.w==-4) { hitId=media.id[k]; break; }
+            }
+            float ior=obj_ior(o,true,lambda);
+            float eta=medium_eta(objects,media,inside,hitId,ior,s.entering,true,lambda);
             float ci=saturate(dot(n,-d));
             DielectricBoundary boundary=dielectric_boundary(ci,eta);
             if (boundary.cos_t==0) {
@@ -89,7 +98,9 @@ kernel void photons(Tree tree [[buffer(0)]],device const Vertex *vertices [[buff
                 if (s.entering) flux*=o.lamp.w;
                 d=normalize(eta*d+(eta*ci-boundary.cos_t)*n);
                 pos=ray_origin(pos,-s.geometric);
-                inside=s.entering ? int(hit.instance_id) : -1;
+                if (s.entering) medium_push(media,hitId);
+                else medium_remove(media,hitId);
+                inside=medium_top(media);
                 // visibility() already transmits panes (-4) and optical shells (-6).
                 if (o.finish.w!=-4 && o.finish.w!=-6) through=true;
             }

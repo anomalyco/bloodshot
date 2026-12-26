@@ -316,6 +316,19 @@ static bool encode_viewer_ids(id<MTLCommandBuffer> cb, Accel tree, const BsTrace
     return bs_metal_dispatch(ce, w, h);
 }
 
+static id<MTLCommandBuffer> timed_flush(id<MTLCommandBuffer> cb, const char *what,
+                                        struct timespec t0, double *ms, char *err, size_t cap) {
+    if (!bs_metal_finish(cb, what, err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return nil; }
+    if (ms) {
+        struct timespec t1 = {0};
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        *ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+    }
+    id<MTLCommandBuffer> next = [bs_metal_queue() commandBuffer];
+    if (!next) bs_err_set(err, cap, "Scene3D command buffer unavailable");
+    return next;
+}
+
 static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
                          id<MTLBuffer> descs, NSUInteger count, char *err, size_t cap) {
     if (!bs_metal_finish(cb, what, err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
@@ -427,12 +440,16 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     const char *noTlas = getenv("BLOODSHOT_NO_TLAS_CACHE");
     bool useTlasCache = staticTree && !(noTlas && noTlas[0]!='\0' && strcmp(noTlas,"0")!=0);
     NSUInteger descBytes = frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor);
+    const bool gpuInfo = !warm && getenv("BLOODSHOT_GPU_INFO") != NULL;
+    double accelMs = 0.0, photonMs = 0.0, airMs = 0.0;
+    struct timespec stageT0 = {0};
     Accel tree = nil, saveTlas = nil;
     if (useTlasCache && cachedTlas && cachedTlasGen == geomGen && cachedTlasCount == frame->count &&
         cachedTlasDescs.length == descBytes &&
         (descBytes == 0 || !memcmp(cachedTlasDescs.bytes, frame->descriptors.contents, descBytes))) {
         tree = cachedTlas;
     } else {
+        if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
         MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
         desc.instancedAccelerationStructures = frame->burnMeshes ?: meshes;
         desc.instanceCount = frame->count;
@@ -451,6 +468,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         tree = bs_trace_build(cb, desc);
         if (!tree) return error(err, cap, "Scene3D TLAS build failed");
         if (useTlasCache) saveTlas = tree;
+        if (gpuInfo && !(cb = timed_flush(cb, "Scene3D TLAS", stageT0, &accelMs, err, cap))) return false;
     }
     if (c[BS_CAM_PROBE_ITERS] > 0 && !bake_grid(cb,tree,frame,err,cap)) return false;
     if (di && !initial_di(cb,tree,frame,w,h,err,cap)) return false;
@@ -516,11 +534,16 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         if (!bs_metal_dispatch(ce,roi.w,roi.h)) return false;
     }
     id<MTLTexture> surface = radiance[passes%2];
+    if (gpuInfo && post && passes && !oidn &&
+        !(cb = timed_flush(cb, "Scene3D atrous", stageT0, NULL, err, cap))) return false;
     if (photons) {
+        if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
         if (!light_paths(cb,tree,frame,surface,air ? focused : plate->tex,err,cap)) return false;
+        if (gpuInfo && !(cb = timed_flush(cb, "Scene3D photons", stageT0, &photonMs, err, cap))) return false;
         surface = focused;
     }
     if (air) {
+        if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
         const uint32_t vx0 = roi.x / 2u, vy0 = roi.y / 2u;
         const uint32_t vx1 = MIN(aw, (roi.x + roi.w + 1u) / 2u), vy1 = MIN(ah, (roi.y + roi.h + 1u) / 2u);
         const BsTraceRegion volRoi = cropped ? (BsTraceRegion){ vx0, vy0, MAX(1u, vx1 - vx0), MAX(1u, vy1 - vy0) }
@@ -546,10 +569,13 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         // read_write transmission [[texture(6)]] can alias scatter_air's HDRI dome.
         bs_trace_aov_bind(ce, aov.mask & ~BsAovMatte, 4);
         if (!bs_metal_dispatch(ce,w,h)) return false;
+        if (gpuInfo && !(cb = timed_flush(cb, "Scene3D air", stageT0, &airMs, err, cap))) return false;
     }
     if (reveal && !bs_trace_reveal_apply(cb,tree,frame,vertices,indices,meshes,plate->tex,guide,albedo,w,h,err,cap)) return false;
     if (traceIds && !encode_viewer_ids(cb,tree,frame,moving,w,h,err,cap)) return false;
     if (!finish_plate(cb,"Scene3D plate",saveTlas,frame->descriptors,frame->count,err,cap)) return false;
+    if (gpuInfo && (accelMs > 0.0 || photons || air))
+        fprintf(stderr, "trace: stages accel_ms=%.2f photon_ms=%.2f air_ms=%.2f\n", accelMs, photonMs, airMs);
     if (wantIds) { viewerIdW = w; viewerIdH = h; }
     return !aov.mask || bs_trace_aov_write(&aov,(uint32_t)c[BS_CAM_SAMPLE_TICK],err,cap);
 }
