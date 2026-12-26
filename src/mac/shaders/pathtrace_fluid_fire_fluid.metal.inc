@@ -79,8 +79,9 @@ kernel void predict_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0
     float3 b=tick==12 ? float3(0) : trace+field(fromB,donor).xyz;
     toA.write(half4(float4(a,0)),i);
     toB.write(half4(float4(b,0)),i);
-    u.write(half4(field(wind,donor)),i);
-    q.write(half4(field(gas,donor)),i);
+    uint pf=uint(s.solver.x+.5f); bool openOut=((pf&1u)!=0u) && ((pf&2560u)!=0u) && (any(donor<0.f) || any(donor>1.f));
+    u.write(half4(openOut ? float4(0) : field(wind,donor)),i);
+    q.write(half4(openOut ? float4(0) : field(gas,donor)),i);
     Near n=nearby(i,s.grid.xyz);
     float3 x=voxel(wind,n.r).xyz-voxel(wind,n.l).xyz;
     float3 y=voxel(wind,n.t).xyz-voxel(wind,n.b).xyz;
@@ -190,7 +191,9 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
     float3 donor=pos-k*field(wind,pos-.5f*k*old.xyz).xyz;
     float3 home=pos+k*field(u,pos+.5f*k*adv.xyz).xyz;
     uint aeFlags=uint(s.solver.x+.5f);
-    float4 fluid=(aeFlags&4u) ? adv : limited(wind,adv+.5f*(old-field(u,home)),donor,s.grid.xyz);
+    bool comb=(aeFlags&2048u)!=0u;
+    bool advRef=(aeFlags&512u)!=0u;
+    float4 fluid=(aeFlags&(4u|512u)) ? adv : limited(wind,adv+.5f*(old-field(u,home)),donor,s.grid.xyz);
     float4 mixgas=(aeFlags&4u) ? gas1 : limited(gas,gas1+.5f*(voxel(gas,i)-field(q,home)),donor,s.grid.xyz);
     float3 v=fluid.xyz;
     float temp=fluid.w, oxygen=1-saturate(mixgas.w);
@@ -291,7 +294,7 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
     ashOut.write(half4(ash),i);
     pilot*=1.f-.731f*s.span.w;
     float feed=max(pilot,supply)+front*min(s.streams.x>0 ? 1.319f : 1.73f,burst*.288f);
-    v=mix(v,s.jet.xyz*(.39f+.61f*dry),saturate(3.7f*pilot*dt));
+    v=mix(v,s.jet.xyz*(.39f+.61f*dry),saturate((comb ? 6.2f : 3.7f)*pilot*dt));
     float hot=0;
     if (cold) {
         smoke+=dt*8.4f*pilot;
@@ -306,13 +309,29 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
         vapor=(vapor-mass)*exp(-.38f*dt);
         float rich=saturate(.91f*vapor+.74f*(1-oxygen));
         float life=clamp(s.chemistry.x/s.jet.y,.072f,5.f);
-        temp=min(1.46f,temp+1.22f*mass)*exp(-dt*(1.21f+.68f*temp)/life);
-        float remaining=mixgas.z*exp(-dt*(2.41f+2.45f*oxygen)/life);
-        hot=max(remaining,saturate(mass/(dt*4.16f)));
-        oxygen=saturate(oxygen-.941f*mass+dt*(1-oxygen)*.482f);
-        smoke+=mass*(.184f+.613f*rich);
-        smoke*=exp(-dt*.781f*temp*oxygen);
-        v.y+=dt*(8.82f*min(1.139f,temp)-.14f*smoke);
+        if (comb) {
+            // Exothermic release + semi-implicit Stefan-Boltzmann T^4 radiative cooling:
+            // flame stays roaring hot through its authored height, then cools cleanly into
+            // thick, dense, velvety dark billowing soot.
+            float cLife=clamp(s.chemistry.x/max(s.jet.y*0.58f,0.25f),0.22f,6.f);
+            temp=min(2.20f,temp+1.75f*mass)*exp(-dt*(0.62f+0.28f*temp)/cLife);
+            float t2=temp*temp;
+            temp/=1.f+dt*(0.14f*t2*t2)/cLife;
+            float remaining=mixgas.z*exp(-dt*(1.35f+1.45f*oxygen)/cLife);
+            hot=max(remaining,saturate(mass/(dt*3.10f)));
+            oxygen=saturate(oxygen-.85f*mass+dt*(1-oxygen)*.68f);
+            smoke+=mass*(.88f+2.25f*rich);
+            smoke*=exp(-dt*0.28f*min(temp,1.2f)*oxygen);
+            v.y+=dt*(14.8f*min(1.75f,temp)-.06f*smoke);
+        } else {
+            temp=min(1.46f,temp+1.22f*mass)*exp(-dt*(1.21f+.68f*temp)/life);
+            float remaining=mixgas.z*exp(-dt*(2.41f+2.45f*oxygen)/life);
+            hot=max(remaining,saturate(mass/(dt*4.16f)));
+            oxygen=saturate(oxygen-.941f*mass+dt*(1-oxygen)*.482f);
+            smoke+=mass*(.184f+.613f*rich);
+            smoke*=exp(-dt*.781f*temp*oxygen);
+            v.y+=dt*(8.82f*min(1.139f,temp)-.14f*smoke);
+        }
     }
     float4 next=float4(vapor,min(6.f,smoke*exp(-.044f*dt)),hot,1-oxygen);
     fuel.write(half4(next),i);
@@ -355,9 +374,12 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
         }
         v+=dt*s.jet.w*(3.15f*eddy+2.27f*fine)*saturate(1.41f*hot+.21f*smoke);
     }
-    v*=exp(-dt*(.296f+5.73f*wood+1.06f*leaf));
-    v*=min(1.f,max(4.9f,1.12f*burst)*rsqrt(max(1e-8f,dot(v,v))));
-    float3 vOut=(aeFlags&1u) ? float3(v.x,i.y==0u ? max(v.y,0.f) : v.y,v.z) : walls(v,i,s);
+    float baseDrag=advRef ? .08f : .296f;
+    float capSpd=comb ? max(9.5f,1.35f*burst) : (advRef ? max(7.2f,1.25f*burst) : max(4.9f,1.12f*burst));
+    v*=exp(-dt*(baseDrag+5.73f*wood+1.06f*leaf));
+    v*=min(1.f,capSpd*rsqrt(max(1e-8f,dot(v,v))));
+    bool yCap=(i.y==0u || ((aeFlags&2560u)!=0u && i.y+1u==uint(s.grid.y)));
+    float3 vOut=(aeFlags&1u) ? float3(v.x,yCap ? max(v.y,0.f) : v.y,v.z) : walls(v,i,s);
     provisional.write(half4(float4(vOut,temp)),i);
 }
 
@@ -375,7 +397,8 @@ kernel void diverge_fire(constant FireBox &s [[buffer(0)]],Grid u [[texture(0)]]
     float div=wall_sample(u,shape,n.r,0,v.x)-wall_sample(u,shape,n.l,0,v.x)
              +wall_sample(u,shape,n.t,1,v.y)-wall_sample(u,shape,n.b,1,v.y)
              +wall_sample(u,shape,n.k,2,v.z)-wall_sample(u,shape,n.f,2,v.z);
-    float expansion=.023f*voxel(gas,i).z;
+    bool combDiv=(uint(s.solver.x+.5f)&2048u)!=0u;
+    float expansion=((combDiv ? .038f : .023f)+.028f*max(s.lo.w,0.f))*voxel(gas,i).z;
     if (s.streams.x>0) {
         expansion+=1.238f*s.power.w*voxel(pulse,i).x*(s.span.y/s.grid.y)/max(.051f,s.tip.w);
     } else if (s.power.w>0 && s.clock.x<.121f) {

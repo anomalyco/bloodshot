@@ -23,9 +23,11 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
     ThermalGrid map = bank.plumeTex[base];
     ThermalGrid soot = bank.plumeTex[base + 1u];
+    float emScale = ((sflags & 96u) == 0u && pd.pt0Flux.w > 1.0f) ? pd.pt0Flux.w : 1.0f;
     if (!grid) {
         float4 cv = thermal_at(map, uvp, time);
         if (cv.a > 1e-4f) cv.rgb += float3(soot.sample(haze, uvp, level(0.f)).rgb);
+        cv.rgb *= emScale;
         cv *= keep;
         if (cv.a > 0.f || peak(cv.rgb) > 0.f) {
             sigmaSum += cv.a;
@@ -54,7 +56,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
         }
     }
     cv.a *= keep;
-    if (!steamOnly) cv.rgb *= keep;
+    if (!steamOnly) cv.rgb *= keep * emScale;
     if (cv.a <= 1e-4f && (steamOnly || peak(cv.rgb) <= 0.f)) return;
     float3 w0 = clamp(pd.albedo.rgb, float3(0.0f), float3(0.999f));
     if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
@@ -66,7 +68,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
         AeLightUni lu = ae_light_from_desc(pd);
         l0 = w0 * ae_nee_box(map, maj, boxC, boxE, lu, phase, wp, rd, time, 0.f, rng, staticVol);
         if (mode == 4 && (tflags & kPlumeFlagSootDir) != 0u) {
-            l0 += ae_hybrid_residual(soot, bank.plumeTex[base + 2u], uvp, rd);
+            l0 += ae_hybrid_residual(soot, bank.plumeTex[base + 2u], uvp, rd) * emScale;
         } else if (mode == 3) {
             float3 thru = w0, sd = ae_phase_sample_p(rd, phase, 0.f, rng);
             ae_walk_box(map, maj, boxC, boxE, lu, phase, w0, ray(wp, sd, 0.f, INFINITY),
@@ -75,8 +77,9 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     } else if (cv.a > 1e-4f && (tflags & kPlumeFlagSootDir) != 0u) {
         ThermalGrid sootDir = bank.plumeTex[base + 2u];
         bool cubic = (mode == 2 || mode == 5);
-        float3 sRGB = cubic ? ae_bspline4(soot, uvp).rgb : float3(soot.sample(haze, uvp, level(0.f)).rgb);
+        float3 sRGB = (cubic ? ae_bspline4(soot, uvp).rgb : float3(soot.sample(haze, uvp, level(0.f)).rgb)) * emScale;
         float4 d4 = cubic ? ae_bspline4(sootDir, uvp) : float4(sootDir.sample(haze, uvp, level(0.f)));
+        d4.rgb *= emScale;
         float invW = smoothstep(0.0f, 0.06f, d4.a) / max(d4.a, 1e-4f);
         float sunY = (pd.sunDir.w > 0.5f) ? dot(pd.sunRad.rgb, luma) : 0.0f;
         float sunPh = (pd.sunDir.w > 0.5f)
@@ -138,6 +141,11 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                 float pp = clamp(ae_phase_eval_p(dot(rd, ld), phase, 0.14f) * 4.0f * pi, 0.30f, 8.5f);
                 phSum += ep * pp; eSum += ep; hotDir += ld * ep;
             }
+            float fireY = (!steamOnly && (sflags & 2048u) != 0u) ? dot(lDir, luma) * 4.0f : 0.0f;
+            if (fireY > 1e-5f) {
+                float3 fd = float3(boxC.x, boxC.y - 0.65f * boxE.y, boxC.z) - wp;
+                hotDir += fd * (rsqrt(max(dot(fd, fd), 1e-4f)) * fireY); eSum += fireY; phSum += fireY;
+            }
             float phHot = (eSum > 1e-6f) ? (phSum / eSum) : 1.0f;
             float hdl = metal::length(hotDir);
             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0.0f, 1.0f, 0.0f);
@@ -152,9 +160,11 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                 }
                 if (eSum > 1e-6f && dot(lDir, luma) > 1e-5f) {
                     float dTau = ae_fine_dtau_box(map, boxC, boxE, wp, hUnit, cv.a, cell2, time, staticVol);
-                    fineMod = exp(-dTau * 1.15f) * mix(0.70f, 1.28f, 0.5f + 0.5f * dot(N, hUnit));
+                    fineMod = (fireY > 1e-5f)
+                        ? exp(-dTau * 1.55f) * mix(0.42f, 1.48f, 0.5f + 0.5f * dot(N, hUnit))
+                        : exp(-dTau * 1.15f) * mix(0.70f, 1.28f, 0.5f + 0.5f * dot(N, hUnit));
                 }
-                lMulti *= mix(0.82f, 1.14f, 0.5f + 0.5f * N.y);
+                lMulti *= (fireY > 1e-5f) ? mix(1.22f, 0.68f, 0.5f + 0.5f * N.y) : mix(0.82f, 1.14f, 0.5f + 0.5f * N.y);
             }
             l0 = lMulti + lDir * (phHot * fineMod);
         } else {
@@ -335,6 +345,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
             float4 cell = thermal_at(map, pos, time);
             constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
             if (cell.w > .0001f) cell.xyz += float3(soot.sample(haze, pos, level(0.f)).xyz);
+            if (au.pt0Flux.w > 1.f) cell.xyz *= au.pt0Flux.w;
             cell *= keep;
             float tau = ds * cell.a;
             float tr = exp(-tau);
@@ -380,6 +391,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
 
     // Amanatides-Woo traversal of occupied thermal bricks and clipped cold fields.
     bool steamOnly = grid && (uint(au.mode.y) & 32u) != 0u;
+    float emScale = ((uint(au.mode.y) & 96u) == 0u && au.pt0Flux.w > 1.0f) ? au.pt0Flux.w : 1.0f;
     float3 span = gas ? 2.0f * cam.extent.xyz : float3(1);
     float3 cells = gas ? float3(map.get_width(), map.get_height(), map.get_depth() / 2) : float3(1);
     int3 md = grid ? int3(maj.get_width(),maj.get_height(),maj.get_depth()) : int3(ceil(cells/8.f));
@@ -519,6 +531,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                     cv.a *= keep;
                     if (!steamOnly) cv.rgb *= keep;
                 }
+                if (!steamOnly && emScale > 1.0f) cv.rgb *= emScale;
                 float3 nc = -r.direction;
                 float4 cc = float4(0);
                 if (droplets && tm>=q.span.x && tm<=q.span.y)
@@ -527,18 +540,19 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                     float3 l0 = float3(0.0f);
                     float3 N = -r.direction;
                     if (cv.a>1e-4f && !grid) {
-                        cv.rgb += float3(soot.sample(haze,uvp,level(0.f)).rgb);
+                        cv.rgb += float3(soot.sample(haze,uvp,level(0.f)).rgb) * emScale;
                     } else if (cv.a>1e-4f && (mode==3 || mode==4)) {
                         l0 = w0*ae_nee(map,maj,cam,au,phase,wp,r.direction,time,0.f,rng,staticVol);
-                        if (mode==4) l0 += ae_hybrid_residual(soot,sootDir,uvp,r.direction);
+                        if (mode==4) l0 += ae_hybrid_residual(soot,sootDir,uvp,r.direction) * emScale;
                         else {
                             float3 thru = w0, rd = ae_phase_sample_p(r.direction,phase,0.f,rng);
                             ae_walk(map,maj,cam,au,phase,w0,ray(wp,rd,0.f,INFINITY),INFINITY,time,rng,1,staticVol,thru,l0);
                         }
                     } else if (cv.a>1e-4f && !is_null_texture(sootDir)) {
                         bool cubic = (mode==2 || mode==5) && (!v36 || (hi && !baked36));
-                        float3 sRGB = cubic ? ae_bspline4(soot,uvp).rgb : float3(soot.sample(haze,uvp,level(0.f)).rgb);
+                        float3 sRGB = (cubic ? ae_bspline4(soot,uvp).rgb : float3(soot.sample(haze,uvp,level(0.f)).rgb)) * emScale;
                         float4 d4 = cubic ? ae_bspline4(sootDir,uvp) : float4(sootDir.sample(haze,uvp,level(0.f)));
+                        d4.rgb *= emScale;
                         float conf = smoothstep(0.0f, 0.06f, d4.a);
                         float invW = conf / max(d4.a, 1e-4f);
                         if (mode == 5 && !is_null_texture(r5Ord) && !is_null_texture(r5Lut)) {
@@ -624,6 +638,11 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                                 eSum += ep;
                                 hotDir += ld * ep;
                             }
+                            float fireY = (!steamOnly && (uint(au.mode.y) & 2048u) != 0u) ? dot(lDir, luma) * 4.0f : 0.0f;
+                            if (fireY > 1e-5f) {
+                                float3 fd = float3(cam.aerosol.x, cam.aerosol.y - 0.65f * cam.extent.y, cam.aerosol.z) - wp;
+                                hotDir += fd * (rsqrt(max(dot(fd, fd), 1e-4f)) * fireY); eSum += fireY; phSum += fireY;
+                            }
                             float phHot = (eSum > 1e-6f) ? (phSum / eSum) : 1.0f;
                             float hdl = metal::length(hotDir);
                             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0.0f, 1.0f, 0.0f);
@@ -640,10 +659,12 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                                 }
                                 if (eSum > 1e-6f && dot(lDir, luma) > 1e-5f) {
                                     float dTau = ae_fine_dtau(map, cam, wp, hUnit, cv.a, cell2, time, staticVol);
-                                    fineMod = exp(-dTau * 1.15f) * mix(0.70f, 1.28f, 0.5f + 0.5f * dot(N, hUnit));
+                                    fineMod = (fireY > 1e-5f)
+                                        ? exp(-dTau * 1.55f) * mix(0.42f, 1.48f, 0.5f + 0.5f * dot(N, hUnit))
+                                        : exp(-dTau * 1.15f) * mix(0.70f, 1.28f, 0.5f + 0.5f * dot(N, hUnit));
                                 }
-                                // Sculptural sky-hemisphere tilt on convex multi-scattered cauliflower heads
-                                lMulti *= mix(0.82f, 1.14f, 0.5f + 0.5f * N.y);
+                                // Sculptural tilt: underside-lit for combusting fire, sky-lit otherwise.
+                                lMulti *= (fireY > 1e-5f) ? mix(1.22f, 0.68f, 0.5f + 0.5f * N.y) : mix(0.82f, 1.14f, 0.5f + 0.5f * N.y);
                             }
                             l0 = lMulti + lDir * (phHot * fineMod);
                         } else {

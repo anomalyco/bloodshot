@@ -13,7 +13,8 @@ enum {
     AeFmPredict, AeFmAccum, AeTexRest, AeCurlTurb, AeRefine, AeBuildMip, AeBuildMaj,
     AeDirectL01, AeMultiCascade, AeClusterSteam, AeZero3, Ae36Capture, Ae36Prefilter, Ae36Blend,
     AeBakeWorley, AeCoupledRefine, AeCoupledInit, AeCoupledGather, AeCoupledSetup,
-    AeDiffDown, AeDiffSmooth, AeDiffRestrict, AeDiffProlong, AeCoupledPhi, AeImpactMip, AeCoupledPack, AeExhaustWalk, AePipeCount
+    AeDiffDown, AeDiffSmooth, AeDiffRestrict, AeDiffProlong, AeCoupledPhi, AeImpactMip, AeCoupledPack, AeExhaustWalk,
+    AeArAdvect, AeArMacCormack, AeArReflect, AeStokesSettle, AeMovingSolids, AeBakeWavelet, AePipeCount
 };
 enum { MgLevels = 4 };
 
@@ -39,10 +40,10 @@ static_assert(sizeof(MgLevel) == 48 && alignof(MgLevel) == 16 &&
 typedef struct {
     id<MTLComputePipelineState> pipes[AePipeCount];
     id<MTLTexture> mgP[MgLevels][2], mgRhs[MgLevels], mgSol[MgLevels];
-    id<MTLTexture> curlTmp;
-    id<MTLTexture> dMip, shL0, shDir, worley;
+    id<MTLTexture> curlTmp, arU1, arU2, gasTmp, dynShape;
+    id<MTLTexture> dMip, shL0, shDir, worley, wavelet;
     int solidSlot;
-    bool worleyBuilt;
+    bool worleyBuilt, waveletBuilt;
 } BsAetherState;
 static BsAetherState g_ae = { .solidSlot = -1 };
 
@@ -79,6 +80,9 @@ typedef struct {
 } BsAeDispatchSpec;
 
 NSString *bs_aether_vol_msl(void) {
+    static const char pyro[] = {
+#embed "shaders/pathtrace_aether_pyro.metal.inc"
+    };
     static const char sim[] = {
 #embed "shaders/pathtrace_aether_sim.metal.inc"
     };
@@ -92,7 +96,7 @@ NSString *bs_aether_vol_msl(void) {
 #embed "shaders/pathtrace_aether_packets.metal.inc"
     };
     static NSString *s;
-    if (!s) s = [@[bs_embed_msl(sim, sizeof(sim)), @"#define AE_PREPASS 1", bs_trace_aether(), bs_trace_maps(), @"#undef AE_PREPASS",
+    if (!s) s = [@[bs_embed_msl(pyro, sizeof(pyro)), bs_embed_msl(sim, sizeof(sim)), @"#define AE_PREPASS 1", bs_trace_aether(), bs_trace_maps(), @"#undef AE_PREPASS",
                     bs_embed_msl(light, sizeof(light)), bs_embed_msl(exhaust, sizeof(exhaust)),
                     bs_embed_msl(packets, sizeof(packets)), bs_aether_r5_msl()] componentsJoinedByString:@"\n"];
     return s;
@@ -120,13 +124,13 @@ void bs_aether_forget(void) {
     }
     for (unsigned s = 0; s < BS_PLUME_MAX; ++s)
         g_aeSlots[s] = (BsAetherSlot){ .majMax = 1.0f, .fmDirty = true, .init = true, .texStep = -1 };
-    g_ae.curlTmp = nil;
+    g_ae.curlTmp = nil; g_ae.arU1 = nil; g_ae.arU2 = nil; g_ae.gasTmp = nil; g_ae.dynShape = nil;
     g_ae.dMip = nil;
     g_ae.shL0 = nil;
     g_ae.shDir = nil;
-    g_ae.worley = nil;
+    g_ae.worley = nil; g_ae.wavelet = nil;
     g_ae.solidSlot = -1;
-    g_ae.worleyBuilt = false;
+    g_ae.worleyBuilt = false; g_ae.waveletBuilt = false;
     ae_coupled_forget();
     bs_aether_r5_forget();
 }
@@ -225,7 +229,8 @@ static bool ae_copy3(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture>
     return true;
 }
 
-bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode, char *err, size_t cap) {
+bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
+                    bool hasMoving, bool hasSettle, char *err, size_t cap) {
     static NSString *const names[AePipeCount] = {
         @"ae_diverge_open", @"ae_solid_init", @"ae_solid_down", @"ae_mg_smooth", @"ae_mg_restrict",
         @"ae_mg_prolong", @"ae_project_open", @"ae_fm_predict", @"ae_fm_accum", @"ae_tex_rest", @"ae_curl_turb",
@@ -233,9 +238,11 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
         @"ae_multi_cascade", @"ae_cluster_steam", @"ae_zero3", @"ae36_capture", @"ae36_prefilter",
         @"ae36_blend", @"ae_bake_worley", @"ae_coupled_refine", @"ae_coupled_init", @"ae_coupled_gather",
         @"ae_coupled_setup", @"ae_coupled_down", @"ae_r5_smooth", @"ae_r5_restrict", @"ae_r5_prolong",
-        @"ae_coupled_phi", @"ae_impact_mip", @"ae_coupled_pack", @"ae_exhaust_walk"
+        @"ae_coupled_phi", @"ae_impact_mip", @"ae_coupled_pack", @"ae_exhaust_walk",
+        @"ae_ar_advect", @"ae_ar_maccormack", @"ae_ar_reflect", @"ae_stokes_settle",
+        @"ae_apply_moving_solids", @"ae_bake_wavelet"
     };
-    if (!g_ae.pipes[AeExhaustWalk]) {
+    if (!g_ae.pipes[AeBakeWavelet]) {
         for (int i = 0; i < AePipeCount; ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (!fn) { bs_err_set(err, cap, "AetherVol: missing Metal kernel"); return false; }
@@ -245,9 +252,8 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
         }
     }
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
-    bool solChanged = false, fmChanged = false, majChanged = false, worleyChanged = false;
-    if (!(flags & BsPlumeImpact) &&
-        (flags & (BsPlumeMultigrid | BsPlumeOpenBounds | BsPlumeFlowMap | BsPlumeScaleInvariant | BsPlumeSteamOnly))) {
+    bool solChanged = false, fmChanged = false, majChanged = false, worleyChanged = false, waveChanged = false;
+    if (!(flags & BsPlumeImpact) && ((flags & BsPlumeAetherSimMask) || hasMoving || hasSettle)) {
         NSUInteger lw = w, lh = h, ld = d;
         int levels = (flags & BsPlumeMultigrid) ? MgLevels : 1;
         for (int l = 0; l < levels; ++l) {
@@ -285,8 +291,18 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             sl->texStep = -1;
         }
     }
-    if (!(flags & BsPlumeImpact) && (flags & BsPlumeScaleInvariant)) {
+    if (!(flags & BsPlumeImpact) && ((flags & BsPlumeScaleInvariant) || hasMoving || hasSettle)) {
         if (!ae_tex(&g_ae.curlTmp, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
+    }
+    if (!(flags & BsPlumeImpact) && (flags & BsPlumeAdvectReflect)) {
+        if (!ae_tex(&g_ae.arU1, w, h, d, MTLPixelFormatRGBA16Float, 1) ||
+            !ae_tex(&g_ae.arU2, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
+    }
+    if (!(flags & BsPlumeImpact) && (hasMoving || hasSettle)) {
+        if (!ae_tex(&g_ae.gasTmp, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
+    }
+    if (!(flags & BsPlumeImpact) && hasMoving) {
+        if (!ae_tex(&g_ae.dynShape, w, h, d, MTLPixelFormatRGBA32Float, 1)) goto oom;
     }
     if (mode > 0) {
         NSUInteger mips = ae_mips_for(w, h, d);
@@ -301,6 +317,10 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             goto oom;
         if (majChanged) sl->majMax = 1.0f;
         if (worleyChanged) g_ae.worleyBuilt = false;
+        if (!(flags & BsPlumeCoupled) && (flags & BsPlumeWaveletTurb)) {
+            if (!ae_tex_r(&g_ae.wavelet, 64, 64, 64, MTLPixelFormatRGBA16Float, 1, &waveChanged)) goto oom;
+            if (waveChanged) g_ae.waveletBuilt = false;
+        }
     }
     if (!(flags & BsPlumeCoupled) && mode == BS_PLUME_RENDER_NEUMANN_P1 && !bs_aether_r5_init(lib, box, err, cap)) {
         bs_aether_forget();
@@ -398,6 +418,8 @@ bool bs_aether_clear_fuel(id<MTLCommandBuffer> cb, id<MTLTexture> field, char *e
     }, err, cap);
 }
 
+#import "pathtrace_aether_pyro.h"
+
 bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp, char *err, size_t cap) {
     const BsFireBox *box = sp->box;
     const int step = sp->step;
@@ -450,6 +472,7 @@ bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp, char *e
             }, err, cap)) return false;
         sl->texStep = step;
     }
+    if ((flags & BsPlumeAdvectReflect) && !ae_advect_reflect_vel(cb, sp, &ml, open, err, cap)) return false;
     // Run legacy react_fire kernel for buoyancy, jet injection, combustion, and fuel/smoke emission
     {
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol react", err, cap);
@@ -472,30 +495,19 @@ bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp, char *e
             }, err, cap)) return false;
         uProv = g_ae.curlTmp;
     }
-    if (!ae_ensure_solids(cb, sp->shape, err, cap)) return false;
-    if (!ae_dispatch(cb, &(BsAeDispatchSpec){
-            .pass = AeDivOpen, .w = w, .h = h, .d = d,
-            .b0 = box, .l0 = sizeof(*box), .b1 = &ml, .l1 = sizeof(ml),
-            .texList = @[uProv, sp->gasB, sp->shape, g_ae.mgRhs[0], g_ae.mgP[0][0], sp->p1],
-        }, err, cap)) return false;
-    if (flags & BsPlumeMultigrid) {
-        if (!ae_vcycle(cb, open, err, cap) || !ae_vcycle(cb, open, err, cap)) return false;
-    } else {
-        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol MG", err, cap);
-        if (!ce) return false;
-        for (int s = 0; s < 12; ++s) {
-            ae_enc_dispatch(ce, &(BsAeDispatchSpec){
-                .pass = AeMgSmooth, .w = w, .h = h, .d = d, .b0 = &ml, .l0 = sizeof(ml),
-                AE_TEX(g_ae.mgP[0][s & 1], g_ae.mgRhs[0], g_ae.mgSol[0], g_ae.mgP[0][1 - (s & 1)]),
-            });
-        }
-        [ce endEncoding];
+    if (!(flags & BsPlumeCoupled) && box->solver.z > 0.0f) {
+        if (!ae_run_stokes_settle(cb, sp, &uProv, open, err, cap)) return false;
     }
-    if (!ae_dispatch(cb, &(BsAeDispatchSpec){
-            .pass = AeProjOpen, .w = w, .h = h, .d = d,
-            .b0 = box, .l0 = sizeof(*box), .b1 = &ml, .l1 = sizeof(ml),
-            .texList = @[uProv, g_ae.mgP[0][0], sp->shape, sp->flowB],
-        }, err, cap)) return false;
+    id<MTLTexture> activeShape = sp->shape;
+    bool hasMoving = (sp->meshVel != nil) || (sp->moving && sp->moving->meta.x > 0u);
+    if (hasMoving) {
+        if (!ae_run_moving_solids(cb, sp, &uProv, &activeShape, err, cap)) return false;
+    } else if (!ae_ensure_solids(cb, activeShape, err, cap)) {
+        return false;
+    }
+    if (!ae_solve_pressure(cb, box, &ml, flags, open, false,
+                           uProv, sp->gasB, activeShape, sp->p1, sp->flowB,
+                           2, 12, err, cap)) return false;
     if (flags & BsPlumeFlowMap) {
         uint32_t r = sl->fmFlip & 1u, wn = 1u - r;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
@@ -528,6 +540,12 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
             }, err, cap)) return false;
         g_ae.worleyBuilt = true;
     }
+    if (!coupled && !g_ae.waveletBuilt && g_ae.wavelet && ((unsigned)au->mode.y & BsPlumeWaveletTurb)) {
+        if (!ae_dispatch(cb, &(BsAeDispatchSpec){
+                .pass = AeBakeWavelet, .w = 64, .h = 64, .d = 64, .texList = @[g_ae.wavelet],
+            }, err, cap)) return false;
+        g_ae.waveletBuilt = true;
+    }
     if (sp->flowA && sp->gasA) {
         unsigned rf = (unsigned)(au->mode.y + 0.5f);
         int end = (box->grid.w > 0.f) ? (int)lroundf(box->clock.x / box->grid.w - box->clock.y + 1.0f) : 0;
@@ -543,18 +561,21 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
                 .texList = @[sp->gasA, sp->gasB, sp->volume, ta0, tb0, ta1, tb1],
             }, err, cap);
         }
-        NSArray<id<MTLTexture>> *refin = @[sp->flowA, sp->flowB, sp->gasA, sp->gasB, sp->volume, ta0, tb0, ta1, tb1, g_ae.worley];
+        id<MTLTexture> qMixTex = nil;
         if (au->micro.z > 0.f) {
             // Capture will reuse the blend grid after the spline has read it.
             if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                     .pass = Ae36Blend, .w = w, .h = h, .d = d, .b0 = box, .l0 = sizeof(*box),
                     .texList = @[sp->gasA, sp->gasB, frame->steam[2]],
                 }, err, cap)) return false;
-            refin = [refin arrayByAddingObject:frame->steam[2]];
+            qMixTex = frame->steam[2];
         }
+        id<MTLTexture> waveTex = (rf & BsPlumeWaveletTurb) ? g_ae.wavelet : nil;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeRefine, .w = w * 2, .h = h * 2, .d = d * 2,
-                .b0 = box, .l0 = sizeof(*box), .b1 = au, .l1 = sizeof(*au), .texList = refin,
+                .b0 = box, .l0 = sizeof(*box), .b1 = au, .l1 = sizeof(*au),
+                AE_TEX(sp->flowA, sp->flowB, sp->gasA, sp->gasB, sp->volume,
+                       ta0, tb0, ta1, tb1, g_ae.worley, qMixTex, waveTex),
             }, err, cap)) return false;
         if (au->micro.z > 0.f) {
             // Advancing to shutter close can overwrite both opening registers. Park them

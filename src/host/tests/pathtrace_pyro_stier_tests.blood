@@ -1,0 +1,357 @@
+/// Hermetic MetalRT regression tests for PR-11 pyro upgrades:
+/// advection-reflection vortex preservation, energy-matched wavelet turbulence,
+/// combustion + HDR Planckian blackbody (unclipped above RGBA16F 65504),
+/// fire-to-smoke internal illumination & fire-to-scene lighting,
+/// solver-side solid VolumeExcludeBox, moving obstacles (OBB + mesh),
+/// Stokes dust settling, and deterministic bit-identical replay.
+namespace bloodshot
+
+priv fn ps_box_mean(img: [f32], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> V3 {
+    let r = 0.0f64
+    let g = 0.0f64
+    let b = 0.0f64
+    let n = ((x1 - x0) * (y1 - y0)).to_f64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = 4 * (y * w + x)
+            r += img[i].to_f64()
+            g += img[i + 1].to_f64()
+            b += img[i + 2].to_f64()
+        }
+    }
+    v3((r / n).to_f32(), (g / n).to_f32(), (b / n).to_f32())
+}
+
+priv fn ps_luma_sum(v: V3) -> f32 { 0.2126f32 * v.x + 0.7152f32 * v.y + 0.0722f32 * v.z }
+
+priv fn ps_assert_finite_nonneg(img: [f32]) {
+    for x in img { assert std.f32.is_finite(x) && x >= 0.0f32 }
+}
+
+priv fn ps_assert_bits_eq(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+}
+
+priv fn ps_l2_diff(a: [f32], b: [f32]) -> f64 {
+    let s = 0.0f64
+    for i in 0..a.len() {
+        if i % 4 != 3 {
+            let d = (a[i] - b[i]).to_f64()
+            s += d * d
+        }
+    }
+    s
+}
+
+priv fn ps_grad_energy(img: [f32], w: u64, h: u64) -> f64 {
+    let s = 0.0f64
+    for y in 0..(h - 1) {
+        for x in 0..(w - 1) {
+            let i = 4 * (y * w + x)
+            let rx = 4 * (y * w + x + 1)
+            let ry = 4 * ((y + 1) * w + x)
+            let dx = (img[rx] - img[i]).to_f64()
+            let dy = (img[ry] - img[i]).to_f64()
+            s += dx * dx + dy * dy
+        }
+    }
+    s
+}
+
+priv fn ps_render_smoke(gas: Plume3D, excl: Option<VolumeExcludeBox>, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.5, 5.2), target: v3(0.0, 1.5, 0.0), fov_y_deg: 36.0, focus_distance: 5.2 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(7u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 1.5, 0.0), half_size: v3(1.6, 1.6, 1.6), feather: 0.05 }), sigma_s: 0.0, steps: 4u32 }
+    })
+    s.directional(panel, v3(0.0, -0.25, -0.97).unit(), 1.0, v3(12.0, 12.0, 12.0))
+    if excl is .Some(bx) { s.exclude_box(panel, bx) }
+    s.plume(panel, gas)
+    trace_size(g, s, w, h)?
+}
+
+priv fn ps_pulse_plume(ar: bool, age: f32) -> Plume3D {
+    // Closed-box cold pulsed jet (no mass loss out of the box, no thermal forcing
+    // after duration_s) so normalized frame-to-frame change measures surviving eddy motion.
+    Plume3D {
+        base: v3(0.0, 0.70, 0.0), radius: 0.38, height: 2.2, age_s: age, duration_s: 0.24
+        burst: 6.0, breakup: 0.50, velocity: v3(0.0, 4.2, 0.0), radiance: v3(0.0, 0.0, 0.0)
+        soot: 10.0, turbulence: 0.0, resolution: 48u32, seed: 11u64
+        albedo: v3(0.92, 0.92, 0.92), render: .MipSH
+        solver: PlumeSolver3D { open_bounds: false, multigrid: true, advect_reflect: ar }
+    }
+}
+
+priv fn ps_com_y(img: [f32], w: u64, h: u64) -> f64 {
+    let wy = 0.0f64
+    let wt = 0.0f64
+    for y in 0..h {
+        for x in 0..w {
+            let i = 4 * (y * w + x)
+            let l = (img[i] + img[i + 1] + img[i + 2]).to_f64()
+            wy += l * y.to_f64()
+            wt += l
+        }
+    }
+    wy / std.num.max(wt, 1.0e-9f64)
+}
+
+priv fn ps_render_fire(rad: f32, temp_k: f32, exp: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.2, 4.5), target: v3(0.0, 1.2, 0.0), fov_y_deg: 36.0, focus_distance: 4.5 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(29u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, exposure: exp
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 1.4, 0.0), half_size: v3(1.5, 1.5, 1.5), feather: 0.05 }), sigma_s: 0.0, steps: 4u32 }
+    })
+    s.plume(panel, Plume3D {
+        resolution: 40u32, seed: 31u64, radiance: v3(rad, rad, rad), flame_temp_k: temp_k
+        ..Plume3D.fire(v3(0.0, 0.35, 0.0), 0.45, 2.0, 0.65)
+    })
+    trace_size(g, s, 32u32, 32u32)?
+}
+
+priv fn ps_render_lit(alb: f32, mode: PlumeRender3D, with_embers: bool) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let floor = g.add(Mesh3D.slab(v3(20.0, 0.1, 20.0), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.2, 5.4), target: v3(0.0, 1.2, 0.0), fov_y_deg: 42.0, focus_distance: 5.4 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(41u64), spp: 6u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 1.6, 0.0), half_size: v3(1.6, 1.6, 1.6), feather: 0.05 }), sigma_s: 0.0, steps: 4u32 }
+    })
+    s.instance(floor, Transform3D.at(v3(0.0, -0.05, 0.0)), Material3D {
+        albedo: v3(0.18, 0.18, 0.19), roughness: 0.22, clearcoat: 0.85, coat_roughness: 0.06
+    })
+    let fire = Plume3D {
+        resolution: 40u32, seed: 13u64, soot: 3.5, albedo: v3(alb, alb * 0.85, alb * 0.72)
+        radiance: v3(60.0, 60.0, 60.0), render: mode
+        ..Plume3D.fire(v3(0.0, 0.30, 0.0), 0.42, 0.9, 1.35)
+    }
+    if with_embers {
+        let ec = fire.embers(24u32, 1.4, 0.015)
+        s.sphere_cloud(ec, Transform3D {}, Material3D { emission: v3(45.0, 16.0, 2.0) })
+    }
+    s.plume(panel, fire)
+    trace_size(g, s, 40u32, 40u32)?
+}
+
+test "bloodshot.pyro: advection-reflection preserves pulsed eddy motion energy and replays bit-identically" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let mc0 = ps_render_smoke(ps_pulse_plume(false, 1.35), .None, 48u32, 48u32)?
+        let mc1 = ps_render_smoke(ps_pulse_plume(false, 1.55), .None, 48u32, 48u32)?
+        let ar0 = ps_render_smoke(ps_pulse_plume(true, 1.35), .None, 48u32, 48u32)?
+        let ar1 = ps_render_smoke(ps_pulse_plume(true, 1.55), .None, 48u32, 48u32)?
+        // Backward seek to verify bit-identical determinism.
+        let ar0_replay = ps_render_smoke(ps_pulse_plume(true, 1.35), .None, 48u32, 48u32)?
+        ps_assert_finite_nonneg(mc0.view_of())
+        ps_assert_finite_nonneg(ar0.view_of())
+        ps_assert_finite_nonneg(ar1.view_of())
+        ps_assert_bits_eq(ar0.view_of(), ar0_replay.view_of())
+        let mc_m = std.num.max(ps_luma_sum(ps_box_mean(mc0.view_of(), 48, 0, 48, 0, 48)).to_f64(), 1.0e-6f64)
+        let ar_m = std.num.max(ps_luma_sum(ps_box_mean(ar0.view_of(), 48, 0, 48, 0, 48)).to_f64(), 1.0e-6f64)
+        let mc_ke = ps_l2_diff(mc0.view_of(), mc1.view_of()) / (mc_m * mc_m)
+        let ar_ke = ps_l2_diff(ar0.view_of(), ar1.view_of()) / (ar_m * ar_m)
+        let diff = ps_l2_diff(mc1.view_of(), ar1.view_of())
+        assert diff > 0.5
+        assert ar_ke > mc_ke * 1.25
+    }
+}
+
+test "bloodshot.pyro: wavelet turbulence adds deterministic multi-scale detail" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let base_s = PlumeSolver3D { open_bounds: true, multigrid: true, flow_map: true, steam_only: true }
+        let wave_s = PlumeSolver3D { open_bounds: true, multigrid: true, flow_map: true, steam_only: true, wavelet_turb: true }
+        let p0 = Plume3D {
+            base: v3(0.0, 0.35, 0.0), radius: 0.42, height: 2.0, age_s: 0.75
+            velocity: v3(0.0, 2.4, 0.0), radiance: v3(0.0, 0.0, 0.0), soot: 3.5
+            turbulence: 0.9, resolution: 48u32, seed: 23u64, albedo: v3(0.9, 0.9, 0.9)
+            solver: base_s, render: .MipSH
+        }
+        let p1 = Plume3D { solver: wave_s, curl_detail: 1.6, ..p0.clone() }
+        let a = ps_render_smoke(p0, .None, 64u32, 64u32)?
+        let b = ps_render_smoke(p1.clone(), .None, 64u32, 64u32)?
+        let b2 = ps_render_smoke(p1, .None, 64u32, 64u32)?
+        ps_assert_finite_nonneg(b.view_of())
+        ps_assert_bits_eq(b.view_of(), b2.view_of())
+        assert ps_l2_diff(a.view_of(), b.view_of()) > 1.0
+        let ma = std.num.max(ps_luma_sum(ps_box_mean(a.view_of(), 64, 0, 64, 0, 64)).to_f64(), 1.0e-6f64)
+        let mb = std.num.max(ps_luma_sum(ps_box_mean(b.view_of(), 64, 0, 64, 0, 64)).to_f64(), 1.0e-6f64)
+        assert ps_grad_energy(b.view_of(), 64, 64) / (mb * mb) > ps_grad_energy(a.view_of(), 64, 64) / (ma * ma) * 0.90
+    }
+}
+
+test "bloodshot.pyro: solver-side solid VolumeExcludeBox blocks flow instead of only masking it" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let gas = Plume3D {
+            base: v3(0.0, 0.35, 0.0), radius: 0.32, height: 2.4, age_s: 0.95
+            velocity: v3(0.0, 2.8, 0.0), radiance: v3(0.0, 0.0, 0.0), soot: 5.0
+            turbulence: 0.25, resolution: 48u32, seed: 5u64, albedo: v3(0.92, 0.92, 0.92)
+            solver: PlumeSolver3D { open_bounds: true, multigrid: true, steam_only: true }, render: .MipSH
+        }
+        // Horizontal baffle slab spanning the rising column at y = 1.25.
+        let opt_box = VolumeExcludeBox { pose: Transform3D.at(v3(0.0, 1.25, 0.0)), half_size: v3(0.85, 0.16, 0.85), solid: false }
+        let sol_box = VolumeExcludeBox { pose: Transform3D.at(v3(0.0, 1.25, 0.0)), half_size: v3(0.85, 0.16, 0.85), solid: true }
+        let opt = ps_render_smoke(gas.clone(), .Some(opt_box), 48u32, 48u32)?
+        let sol = ps_render_smoke(gas, .Some(sol_box), 48u32, 48u32)?
+        ps_assert_finite_nonneg(sol.view_of())
+        // Rows 10..24 sit directly above the baffle slab (world y ~ 1.5..2.5).
+        let above_opt = ps_luma_sum(ps_box_mean(opt.view_of(), 48, 14, 34, 10, 24))
+        let above_sol = ps_luma_sum(ps_box_mean(sol.view_of(), 48, 14, 34, 10, 24))
+        // Side columns below/around the slab (x in 6..16 and 32..42, y in 22..38).
+        let side_opt = ps_luma_sum(ps_box_mean(opt.view_of(), 48, 6, 16, 22, 38))
+                     + ps_luma_sum(ps_box_mean(opt.view_of(), 48, 32, 42, 22, 38))
+        let side_sol = ps_luma_sum(ps_box_mean(sol.view_of(), 48, 6, 16, 22, 38))
+                     + ps_luma_sum(ps_box_mean(sol.view_of(), 48, 32, 42, 22, 38))
+        assert above_opt > 0.10
+        assert above_sol < above_opt * 0.10
+        assert side_sol > side_opt * 1.15
+    }
+}
+
+test "bloodshot.pyro: moving solid OBB and moving FireSurface3D.Obstacle deflect smoke deterministically" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let gas = Plume3D {
+            base: v3(0.0, 0.35, 0.0), radius: 0.38, height: 2.2, age_s: 0.80
+            velocity: v3(0.0, 2.2, 0.0), radiance: v3(0.0, 0.0, 0.0), soot: 4.5
+            turbulence: 0.3, resolution: 40u32, seed: 9u64, albedo: v3(0.92, 0.92, 0.92)
+            solver: PlumeSolver3D { open_bounds: true, multigrid: true, steam_only: true }, render: .MipSH
+        }
+        let still = ps_render_smoke(gas.clone(), .None, 40u32, 40u32)?
+        let plow = VolumeExcludeBox {
+            pose: Transform3D.at(v3(0.15, 1.15, 0.0)), half_size: v3(0.32, 0.38, 0.45)
+            solid: true, velocity: v3(3.2, 0.0, 0.0), angular_velocity: v3(0.0, 1.5, 0.0)
+        }
+        let moved_a = ps_render_smoke(gas.clone(), .Some(plow.clone()), 40u32, 40u32)?
+        let moved_b = ps_render_smoke(gas, .Some(plow), 40u32, 40u32)?
+        ps_assert_finite_nonneg(moved_a.view_of())
+        ps_assert_bits_eq(moved_a.view_of(), moved_b.view_of())
+        assert ps_l2_diff(still.view_of(), moved_a.view_of()) > 1.0
+        // Right side (+X, x in 26..38) receives plowed smoke relative to the unplowed plume.
+        let right_still = ps_luma_sum(ps_box_mean(still.view_of(), 40, 26, 38, 8, 32))
+        let right_moved = ps_luma_sum(ps_box_mean(moved_a.view_of(), 40, 26, 38, 8, 32))
+        assert right_moved > right_still * 1.10
+
+        // Moving FireSurface3D.Obstacle mesh is accepted and injects velocity; moving Timber is rejected.
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let cube = g.add(Mesh3D.slab(v3(0.45, 0.45, 0.45), 0.0))
+        let cam = Camera3D { eye: v3(0.0, 1.5, 5.2), target: v3(0.0, 1.5, 0.0), fov_y_deg: 36.0, focus_distance: 5.2 }
+        let tr = Trace3D {
+            sample_key: .Some(3u64), spp: 2u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+            air: Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 1.5, 0.0), half_size: v3(1.6, 1.6, 1.6), feather: 0.05 }), sigma_s: 0.0, steps: 4u32 }
+        }
+        let s_obs = Scene3D {}
+        s_obs.begin(cam, tr)
+        s_obs.moving_instance(cube, Transform3D.at(v3(-0.1, 1.1, 0.0)), Transform3D.at(v3(0.1, 1.1, 0.0)),
+            Material3D { albedo: v3(0.2, 0.2, 0.2), fire: .Obstacle })
+        s_obs.plume(panel, Plume3D {
+            base: v3(0.0, 0.35, 0.0), radius: 0.35, height: 1.8, age_s: 0.35, shutter_s: 0.04
+            resolution: 32u32, seed: 4u64, radiance: v3(12.0, 12.0, 12.0)
+        })
+        let obs_img = trace_size(g, s_obs, 24u32, 24u32)?
+        ps_assert_finite_nonneg(obs_img.view_of())
+
+        let s_fuel = Scene3D {}
+        s_fuel.begin(cam, tr)
+        s_fuel.moving_instance(cube, Transform3D.at(v3(-0.1, 1.1, 0.0)), Transform3D.at(v3(0.1, 1.1, 0.0)),
+            Material3D { albedo: v3(0.2, 0.2, 0.2), fire: .Timber })
+        s_fuel.plume(panel, Plume3D {
+            base: v3(0.0, 0.35, 0.0), radius: 0.35, height: 1.8, age_s: 0.2, shutter_s: 0.04, resolution: 32u32
+        })
+        let fuel_rejected = try { let _ = trace_size(g, s_fuel, 16u32, 16u32)?; false } catch { Error { .. } => true }
+        assert fuel_rejected
+    }
+}
+
+test "bloodshot.pyro: Stokes settling lowers heavy dust center of mass" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let light = Plume3D {
+            base: v3(0.0, 1.1, 0.0), radius: 0.42, height: 1.6, age_s: 0.65, duration_s: 0.25
+            velocity: v3(0.0, 0.8, 0.0), radiance: v3(0.0, 0.0, 0.0), soot: 4.0
+            turbulence: 0.2, resolution: 40u32, seed: 19u64, albedo: v3(0.88, 0.78, 0.62)
+            solver: PlumeSolver3D { open_bounds: true, multigrid: true }, render: .MipSH
+            settling_speed: 0.0
+        }
+        let heavy = Plume3D { settling_speed: 2.8, ..light.clone() }
+        let a = ps_render_smoke(light, .None, 32u32, 32u32)?
+        let b = ps_render_smoke(heavy, .None, 32u32, 32u32)?
+        ps_assert_finite_nonneg(b.view_of())
+        // Image row y increases downward, so settled dust has a strictly larger mean row.
+        assert ps_com_y(b.view_of(), 32, 32) > ps_com_y(a.view_of(), 32, 32) + 1.5
+    }
+}
+
+test "bloodshot.pyro: HDR Planckian blackbody stays unclipped above 65504 and shifts with temperature" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        // Exposure 0.001 keeps the camera's RGBA16F framebuffer below 65000 while
+        // the plume's internal RGBA16F emission grid holds > 1,000,000 linear units.
+        let lo = ps_render_fire(20000.0, 3400.0, 0.001)?
+        let hi = ps_render_fire(200000.0, 3400.0, 0.001)?
+        ps_assert_finite_nonneg(lo.view_of())
+        ps_assert_finite_nonneg(hi.view_of())
+        let max_hi = 0.0f32
+        let sum_lo = 0.0f64
+        let sum_hi = 0.0f64
+        for i in 0..hi.len() {
+            if i % 4 != 3 {
+                if hi[i] > max_hi { max_hi = hi[i] }
+                sum_lo += lo[i].to_f64()
+                sum_hi += hi[i].to_f64()
+            }
+        }
+        // Reconstructed pre-exposure scene radiance (max_hi / 0.001) exceeds 65504.
+        assert max_hi > 100.0f32
+        let ratio = sum_hi / std.num.max(sum_lo, 1.0e-6f64)
+        assert ratio > 8.5 && ratio < 11.5
+
+        let warm = ps_render_fire(40.0, 2000.0, 1.0)?
+        let hot = ps_render_fire(40.0, 4800.0, 1.0)?
+        let mw = ps_box_mean(warm.view_of(), 32, 8, 24, 10, 28)
+        let mh = ps_box_mean(hot.view_of(), 32, 8, 24, 10, 28)
+        assert mw.x > mw.y && mw.y > mw.z
+        assert mh.x > mh.y && mh.y > mh.z && mh.z > 0.01f32
+        assert (mh.z / mh.x) > (mw.z / mw.x) + 0.05f32
+        assert (mh.y / mh.x) > (mw.y / mw.x) + 0.05f32
+    }
+}
+
+test "bloodshot.pyro: fire illuminates overhead smoke, wet floor, and embers bit-identically" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let dark_soot = ps_render_lit(0.002, .MipSH, false)?
+        let lit_soot = ps_render_lit(0.55, .MipSH, false)?
+        let lit_p1 = ps_render_lit(0.55, .NeumannP1, false)?
+        let emb_a = ps_render_lit(0.38, .MipSH, true)?
+        let emb_b = ps_render_lit(0.38, .MipSH, true)?
+        ps_assert_finite_nonneg(lit_soot.view_of())
+        ps_assert_finite_nonneg(lit_p1.view_of())
+        ps_assert_finite_nonneg(emb_a.view_of())
+        ps_assert_bits_eq(emb_a.view_of(), emb_b.view_of())
+        // Upper smoke band (rows 4..18) must be strongly brighter with scattering albedo (zero external lights!).
+        let top_dark = ps_luma_sum(ps_box_mean(dark_soot.view_of(), 40, 8, 32, 4, 18))
+        let top_lit = ps_luma_sum(ps_box_mean(lit_soot.view_of(), 40, 8, 32, 4, 18))
+        let top_p1 = ps_luma_sum(ps_box_mean(lit_p1.view_of(), 40, 8, 32, 4, 18))
+        assert top_lit > top_dark * 1.25 && top_lit > 0.05
+        let mid_p1 = ps_luma_sum(ps_box_mean(lit_p1.view_of(), 40, 8, 32, 8, 22))
+        assert top_p1 > 0.01 && mid_p1 > 0.05
+        // Wet floor below/in front of the fire (rows 32..39) receives warm firelight & reflection.
+        let fl = ps_box_mean(lit_soot.view_of(), 40, 8, 32, 32, 39)
+        assert fl.x > 0.05 && fl.x > fl.y && fl.y > fl.z
+    }
+}
