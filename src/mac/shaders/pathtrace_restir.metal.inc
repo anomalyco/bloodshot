@@ -481,7 +481,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
         auto hit=visible_hit(test,ray(pos,pick.dir,first,INFINITY),scene,2u,time);
         if (hit.type==intersection_type::none || hit.instance_id!=uint(pick.star)) return none;
 #if SPECIALIZE
-        if (has_spheres && sphere_occluded(scene.spheres,ray(pos,pick.dir,first,hit.distance),2u)) return none;
+        if (has_spheres && sphere_occluded(scene.spheres,ray(pos,pick.dir,first,hit.distance),2u,time)) return none;
 #endif
         corona=photosphere_T(objects[pick.star],cam,pos,pick.dir,hit.distance,airKey+4);
     }

@@ -1,0 +1,418 @@
+/// Ando & Tsuruno (2011) thin-sheet preservation (anisotropic covariance
+/// split + overcrowded-pair merge) and deterministic CSR cell-list for
+/// `LiquidWorld`, plus Ferstl (2016) narrow-band reseeding/pruning.
+namespace bloodshot
+
+/// Deterministic uniform-grid CSR index of `LiquidWorld.parts`.
+priv struct LiquidCellList {
+    priv offsets: Vec<u32>
+    priv order: Vec<u32>
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+}
+
+@inline
+priv fn liquid_clamp_cell(world: LiquidWorld, pos: V3) -> (u64, u64, u64) {
+    let gx = std.f32.floor((pos.x - world.cfg.origin.x) * world.inv_dx)
+    let gy = std.f32.floor((pos.y - world.cfg.origin.y) * world.inv_dx)
+    let gz = std.f32.floor((pos.z - world.cfg.origin.z) * world.inv_dx)
+    let ix = clamp_f32(gx, 0.0, (world.nx - 1).to_f32()).to_u64()
+    let iy = clamp_f32(gy, 0.0, (world.ny - 1).to_f32()).to_u64()
+    let iz = clamp_f32(gz, 0.0, (world.nz - 1).to_f32()).to_u64()
+    (ix, iy, iz)
+}
+
+priv fn liquid_build_cell_list(world: LiquidWorld) -> LiquidCellList {
+    let n_cells = world.nx * world.ny * world.nz
+    let n_parts = world.parts.len()
+    let counts = Vec.filled<u32>(n_cells, 0)
+    for pi in 0..n_parts {
+        let (ix, iy, iz) = liquid_clamp_cell(world, world.parts[pi].pos)
+        let c = liquid_cell_idx(world, ix, iy, iz)
+        counts[c] += 1
+    }
+    let offsets = Vec.filled<u32>(n_cells + 1, 0)
+    let acc: u32 = 0
+    for c in 0..n_cells {
+        offsets[c] = acc
+        acc += counts[c]
+    }
+    offsets[n_cells] = acc
+    let cursor = offsets.clone()
+    let order = Vec.filled<u32>(n_parts, 0)
+    for pi in 0..n_parts {
+        let (ix, iy, iz) = liquid_clamp_cell(world, world.parts[pi].pos)
+        let c = liquid_cell_idx(world, ix, iy, iz)
+        let slot = cursor[c].to_u64()
+        order[slot] = pi.to_u32()
+        cursor[c] += 1
+    }
+    LiquidCellList { offsets, order, nx: world.nx, ny: world.ny, nz: world.nz }
+}
+
+@inline
+priv fn LiquidCellList.count(cl: LiquidCellList, c: u64) -> u32 {
+    cl.offsets[c + 1] - cl.offsets[c]
+}
+
+/// Exact analytic eigenvalues of a real symmetric 3x3 matrix (Smith 1961),
+/// returned sorted ascending `(l0 <= l1 <= l2)`.
+priv fn symmetric_eigenvalues_3x3(
+    a00: f64, a01: f64, a02: f64,
+    a11: f64, a12: f64, a22: f64,
+) -> (f64, f64, f64) {
+    let p1 = a01 * a01 + a02 * a02 + a12 * a12
+    if p1 <= 1.0e-30 {
+        let x = a00
+        let y = a11
+        let z = a22
+        if x > y { let t = x; x = y; y = t }
+        if y > z { let t = y; y = z; z = t }
+        if x > y { let t = x; x = y; y = t }
+        return (x, y, z)
+    }
+    let q = (a00 + a11 + a22) / 3.0
+    let d0 = a00 - q
+    let d1 = a11 - q
+    let d2 = a22 - q
+    let p2 = d0 * d0 + d1 * d1 + d2 * d2 + 2.0 * p1
+    let p = std.f64.sqrt(p2 / 6.0)
+    if p <= 1.0e-30 { return (q, q, q) }
+    let inv_p = 1.0 / p
+    let b00 = d0 * inv_p
+    let b11 = d1 * inv_p
+    let b22 = d2 * inv_p
+    let b01 = a01 * inv_p
+    let b02 = a02 * inv_p
+    let b12 = a12 * inv_p
+    let det_b = b00 * (b11 * b22 - b12 * b12)
+              - b01 * (b01 * b22 - b12 * b02)
+              + b02 * (b01 * b12 - b11 * b02)
+    let r = 0.5 * det_b
+    let phi = if r <= -1.0 {
+        3.141592653589793 / 3.0
+    } else if r >= 1.0 {
+        0.0
+    } else {
+        std.f64.acos(r) / 3.0
+    }
+    let eig2 = q + 2.0 * p * std.f64.cos(phi)
+    let eig0 = q + 2.0 * p * std.f64.cos(phi + 2.0943951023931953)
+    let eig1 = 3.0 * q - eig0 - eig2
+    let x = eig0
+    let y = eig1
+    let z = eig2
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    (x, y, z)
+}
+
+priv fn liquid_has_particle_within(
+    world: LiquidWorld,
+    cl: LiquidCellList,
+    spawned: [ApicParticle],
+    pos: V3,
+    r2: f32,
+) -> bool {
+    let (cx, cy, cz) = liquid_clamp_cell(world, pos)
+    let x0 = if cx > 0 { cx - 1 } else { 0 }
+    let x1 = if cx + 1 < world.nx { cx + 1 } else { world.nx - 1 }
+    let y0 = if cy > 0 { cy - 1 } else { 0 }
+    let y1 = if cy + 1 < world.ny { cy + 1 } else { world.ny - 1 }
+    let z0 = if cz > 0 { cz - 1 } else { 0 }
+    let z1 = if cz + 1 < world.nz { cz + 1 } else { world.nz - 1 }
+    for k in z0..=z1 {
+        for j in y0..=y1 {
+            for i in x0..=x1 {
+                let c = liquid_cell_idx(world, i, j, k)
+                let s = cl.offsets[c].to_u64()
+                let e = cl.offsets[c + 1].to_u64()
+                for t in s..e {
+                    let pi = cl.order[t].to_u64()
+                    if world.parts[pi].pos.distance_sq(pos) < r2 { return true }
+                }
+            }
+        }
+    }
+    for si in 0..spawned.len() {
+        if spawned[si].pos.distance_sq(pos) < r2 { return true }
+    }
+    false
+}
+
+/// Detect stretching planar liquid sheets and insert bridged particles, then
+/// merge overcrowded pairs. Returns `(splits, merges)`.
+priv fn liquid_preserve_thin_sheets(mut world: LiquidWorld) -> (u32, u32) {
+    let n_parts = world.parts.len()
+    if n_parts < 2 { return (0, 0) }
+    let dx = world.dx
+    let split_d = std.num.max<f32>(world.cfg.sheet_split_dist, 0.3) * dx
+    let r_search = std.num.max<f32>(1.6 * dx, split_d * 1.8)
+    let r_search2 = r_search * r_search
+    let split_d2 = split_d * split_d
+    let clear_r = 0.42 * split_d
+    let clear_r2 = clear_r * clear_r
+    let surf_band = -2.0 * dx
+    let max_p = world.cfg.max_particles
+    let reach = std.num.min<u64>(std.f32.ceil(r_search * world.inv_dx).to_u64(), 2)
+    let cl = liquid_build_cell_list(world)
+    let spawned: Vec<ApicParticle> = []
+    let nbrs: Vec<u32> = []
+    let splits: u32 = 0
+
+    // 1. Split pass (only near the free surface, where sheets can tear).
+    if n_parts < max_p {
+        for pi in 0..n_parts {
+            if n_parts + spawned.len() >= max_p { break }
+            let p = world.parts[pi]
+            if p.mass < 0.25 { continue }
+            let (cx, cy, cz) = liquid_clamp_cell(world, p.pos)
+            if world.phi_liquid[liquid_cell_idx(world, cx, cy, cz)] < surf_band { continue }
+
+            let x0 = if cx > reach { cx - reach } else { 0 }
+            let x1 = std.num.min<u64>(cx + reach, world.nx - 1)
+            let y0 = if cy > reach { cy - reach } else { 0 }
+            let y1 = std.num.min<u64>(cy + reach, world.ny - 1)
+            let z0 = if cz > reach { cz - reach } else { 0 }
+            let z1 = std.num.min<u64>(cz + reach, world.nz - 1)
+
+            nbrs.clear()
+            let w_sum: f64 = 1.0
+            let mx = p.pos.x.to_f64()
+            let my = p.pos.y.to_f64()
+            let mz = p.pos.z.to_f64()
+            for k in z0..=z1 {
+                for j in y0..=y1 {
+                    for i in x0..=x1 {
+                        let c = liquid_cell_idx(world, i, j, k)
+                        let s = cl.offsets[c].to_u64()
+                        let e = cl.offsets[c + 1].to_u64()
+                        for t in s..e {
+                            let pj = cl.order[t].to_u64()
+                            if pj == pi { continue }
+                            let q = world.parts[pj].pos
+                            let d2 = p.pos.distance_sq(q)
+                            if d2 < r_search2 {
+                                nbrs.push(pj.to_u32())
+                                let wt = (1.0 - d2 / r_search2).to_f64()
+                                w_sum += wt
+                                mx += wt * q.x.to_f64()
+                                my += wt * q.y.to_f64()
+                                mz += wt * q.z.to_f64()
+                            }
+                        }
+                    }
+                }
+            }
+            if nbrs.len() < 3 || nbrs.len() > 24 { continue }
+            mx /= w_sum; my /= w_sum; mz /= w_sum
+
+            let dx0 = p.pos.x.to_f64() - mx
+            let dy0 = p.pos.y.to_f64() - my
+            let dz0 = p.pos.z.to_f64() - mz
+            let c00 = dx0 * dx0
+            let c01 = dx0 * dy0
+            let c02 = dx0 * dz0
+            let c11 = dy0 * dy0
+            let c12 = dy0 * dz0
+            let c22 = dz0 * dz0
+            for ni in 0..nbrs.len() {
+                let q = world.parts[nbrs[ni].to_u64()].pos
+                let d2 = p.pos.distance_sq(q)
+                let wt = (1.0 - d2 / r_search2).to_f64()
+                let rx = q.x.to_f64() - mx
+                let ry = q.y.to_f64() - my
+                let rz = q.z.to_f64() - mz
+                c00 += wt * rx * rx; c01 += wt * rx * ry; c02 += wt * rx * rz
+                c11 += wt * ry * ry; c12 += wt * ry * rz; c22 += wt * rz * rz
+            }
+            let (l0, l1, _l2) = symmetric_eigenvalues_3x3(c00, c01, c02, c11, c12, c22)
+            let min_spread = 1.0e-6 * (dx * dx).to_f64()
+            if !(l1 > min_spread) || l0 >= 0.12 * l1 { continue }
+
+            let local_splits: u32 = 0
+            for ni in 0..nbrs.len() {
+                if local_splits >= 2 || n_parts + spawned.len() >= max_p { break }
+                let pj = nbrs[ni].to_u64()
+                if pj <= pi { continue }
+                let q = world.parts[pj]
+                if q.mass < 0.25 { continue }
+                let d2 = p.pos.distance_sq(q.pos)
+                if d2 <= split_d2 { continue }
+                let mid = p.pos.add(q.pos).mul(0.5)
+                if liquid_point_in_solid(world, mid) { continue }
+                if liquid_segment_blocker(world, p.pos, q.pos) > 0 { continue }
+                if liquid_has_particle_within(world, cl, spawned.view_of(), mid, clear_r2) { continue }
+                let pi_cur = world.parts[pi]
+                let child_m = 0.25 * (pi_cur.mass + q.mass)
+                world.parts[pi] = ApicParticle { mass: 0.75 * pi_cur.mass, ..pi_cur }
+                world.parts[pj] = ApicParticle { mass: 0.75 * q.mass, ..q }
+                spawned.push(ApicParticle {
+                    pos: mid
+                    vel: pi_cur.vel.add(q.vel).mul(0.5)
+                    c_x: pi_cur.c_x.add(q.c_x).mul(0.5)
+                    c_y: pi_cur.c_y.add(q.c_y).mul(0.5)
+                    c_z: pi_cur.c_z.add(q.c_z).mul(0.5)
+                    mass: child_m
+                })
+                splits += 1
+                local_splits += 1
+            }
+        }
+    }
+
+    // 2. Merge pass for overcrowded pairs (< sheet_merge_dist * dx).
+    let merges: u32 = 0
+    let merge_d = world.cfg.sheet_merge_dist * dx
+    if merge_d > 0.0 {
+        let merge_d2 = merge_d * merge_d
+        let alive = Vec.filled<u8>(n_parts, 1)
+        for pi in 0..n_parts {
+            if alive[pi] == 0 { continue }
+            let p = world.parts[pi]
+            let (cx, cy, cz) = liquid_clamp_cell(world, p.pos)
+            if cl.count(liquid_cell_idx(world, cx, cy, cz)) <= 2 { continue }
+            let x0 = if cx > 0 { cx - 1 } else { 0 }
+            let x1 = std.num.min<u64>(cx + 1, world.nx - 1)
+            let y0 = if cy > 0 { cy - 1 } else { 0 }
+            let y1 = std.num.min<u64>(cy + 1, world.ny - 1)
+            let z0 = if cz > 0 { cz - 1 } else { 0 }
+            let z1 = std.num.min<u64>(cz + 1, world.nz - 1)
+            let merged_one = false
+            for k in z0..=z1 {
+                for j in y0..=y1 {
+                    for i in x0..=x1 {
+                        let c = liquid_cell_idx(world, i, j, k)
+                        let s = cl.offsets[c].to_u64()
+                        let e = cl.offsets[c + 1].to_u64()
+                        for t in s..e {
+                            let pj = cl.order[t].to_u64()
+                            if pj <= pi || alive[pj] == 0 { continue }
+                            let q = world.parts[pj]
+                            let mt = p.mass + q.mass
+                            if mt > 2.5 { continue }
+                            if p.pos.distance_sq(q.pos) < merge_d2 {
+                                let wa = p.mass / mt
+                                let wb = q.mass / mt
+                                world.parts[pi] = ApicParticle {
+                                    pos: p.pos.mul(wa).add(q.pos.mul(wb))
+                                    vel: p.vel.mul(wa).add(q.vel.mul(wb))
+                                    c_x: p.c_x.mul(wa).add(q.c_x.mul(wb))
+                                    c_y: p.c_y.mul(wa).add(q.c_y.mul(wb))
+                                    c_z: p.c_z.mul(wa).add(q.c_z.mul(wb))
+                                    mass: mt
+                                }
+                                alive[pj] = 0
+                                merges += 1
+                                merged_one = true
+                                break
+                            }
+                        }
+                        if merged_one { break }
+                    }
+                    if merged_one { break }
+                }
+                if merged_one { break }
+            }
+        }
+        if merges > 0 {
+            let kept = Vec.with_capacity<ApicParticle>(n_parts - merges.to_u64() + spawned.len())
+            for pi in 0..n_parts {
+                if alive[pi] != 0 { kept.push(world.parts[pi]) }
+            }
+            world.parts = kept
+        }
+    }
+
+    for si in 0..spawned.len() {
+        world.parts.push(spawned[si])
+    }
+    (splits, merges)
+}
+
+/// Ferstl (2016) narrow-band particle pruning (deep interior) and reseeding
+/// (band cells entering from the deep interior), plus gentle interior hole
+/// reseeding when `narrow_band_cells == 0 && reseed_density`.
+/// Returns `(seeded, pruned)`.
+priv fn liquid_maintain_particle_band(mut world: LiquidWorld) -> (u32, u32) {
+    let dx = world.dx
+    let band_cells = world.cfg.narrow_band_cells
+    let use_nb = band_cells > 0.0
+    if !use_nb && !world.cfg.reseed_density { return (0, 0) }
+
+    let band_d = band_cells * dx
+    let solid_keep = 1.5 * dx
+    let pruned: u32 = 0
+
+    if use_nb {
+        let kept = Vec.with_capacity<ApicParticle>(world.parts.len())
+        for pi in 0..world.parts.len() {
+            let p = world.parts[pi]
+            let (ix, iy, iz) = liquid_clamp_cell(world, p.pos)
+            let c = liquid_cell_idx(world, ix, iy, iz)
+            if world.phi_liquid[c] < -band_d && world.phi_solid_cell[c] > solid_keep {
+                pruned += 1
+            } else {
+                kept.push(p)
+            }
+        }
+        if pruned > 0 { world.parts = kept }
+    }
+
+    // Count particles per cell for reseeding.
+    let nx = world.nx
+    let ny = world.ny
+    let nz = world.nz
+    let counts = Vec.filled<u32>(nx * ny * nz, 0)
+    for pi in 0..world.parts.len() {
+        let (ix, iy, iz) = liquid_clamp_cell(world, world.parts[pi].pos)
+        counts[liquid_cell_idx(world, ix, iy, iz)] += 1
+    }
+
+    let ppa = world.cfg.particles_per_axis
+    let target_ppc = ppa * ppa * ppa
+    let min_ppc = if use_nb { std.num.max<u32>(target_ppc / 2, 1) } else { 1u32 }
+    let max_p = world.cfg.max_particles
+    let o = world.cfg.origin
+    let seeded: u32 = 0
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if world.parts.len() >= max_p { return (seeded, pruned) }
+                let c = liquid_cell_idx(world, i, j, k)
+                let phi = world.phi_liquid[c]
+                if phi >= -0.75 * dx { continue }
+                if world.phi_solid_cell[c] <= 0.0 { continue }
+                let in_band = if use_nb {
+                    phi >= -band_d || world.phi_solid_cell[c] <= solid_keep
+                } else {
+                    phi < -1.25 * dx
+                }
+                if !in_band { continue }
+                let cur = counts[c]
+                if cur >= min_ppc { continue }
+                let want = if use_nb { target_ppc - cur } else { std.num.max<u32>(target_ppc / 2, 1) - cur }
+                for _s in 0..want.to_u64() {
+                    if world.parts.len() >= max_p { break }
+                    let rx = 0.1 + 0.8 * liquid_next_f32(mut world)
+                    let ry = 0.1 + 0.8 * liquid_next_f32(mut world)
+                    let rz = 0.1 + 0.8 * liquid_next_f32(mut world)
+                    let pos = v3(
+                        o.x + (i.to_f32() + rx) * dx,
+                        o.y + (j.to_f32() + ry) * dx,
+                        o.z + (k.to_f32() + rz) * dx,
+                    )
+                    if liquid_point_in_solid(world, pos) { continue }
+                    if liquid_segment_blocker(world, liquid_cell_center(world, i, j, k), pos) > 0 { continue }
+                    let (vel, cx_v, cy_v, cz_v) = liquid_sample_apic_state(world, pos)
+                    world.parts.push(ApicParticle { pos, vel, c_x: cx_v, c_y: cy_v, c_z: cz_v, mass: 1.0 })
+                    seeded += 1
+                }
+            }
+        }
+    }
+    (seeded, pruned)
+}

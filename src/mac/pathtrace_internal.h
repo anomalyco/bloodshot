@@ -57,7 +57,7 @@ typedef struct {
     NSData *objectsData, *cloudsData, *xformsData;
     BsSphereHeader header;
     uint32_t totalCount, cloudCount, unionMask;
-    bool mixedMask, anyTransform;
+    bool mixedMask, anyTransform, hasExt;
 } BsSpheres;
 
 typedef struct {
@@ -441,6 +441,7 @@ NSString *bs_trace_spheres_surface_msl(void);
 void bs_trace_spheres_clear(BsTrace *frame);
 void bs_trace_spheres_invalidate(void);
 bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
+                            const uint32_t *ext, uint64_t ne,
                             const uint32_t *spans, uint64_t nsp,
                             const float *materials, uint64_t nm,
                             BsTrace *frame, char *err, size_t cap);

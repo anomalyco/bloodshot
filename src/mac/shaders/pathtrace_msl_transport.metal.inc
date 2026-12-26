@@ -372,11 +372,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #if SPECIALIZE
         bool sphereHit=has_spheres && sphere_is_hit(scene.spheres,hit.instance_id);
         float3 sphereOutN=float3(0.f,1.f,0.f);
-        if (sphereHit) {
-            float4 sp=scene.spheres.spheres[hit.primitive_id];
-            sphereOutN=sphere_outward_normal(sp,pos,-r.direction);
-            pos=sp.xyz+sphereOutN*sp.w;
-        }
+        if (sphereHit) sphereOutN=sphere_hit_frame(scene.spheres,hit.primitive_id,time,-r.direction,pos);
 #else
         const bool sphereHit=false;
 #endif
@@ -497,7 +493,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             cone_footprint(r.direction,width);
         bool allowPom=depth<2 || guideChain;
 #if SPECIALIZE
-        Surface surf=sphereHit ? sphere_surface(o,sphereOutN,v,width) :
+        Surface surf=sphereHit ? sphere_surface(o,sphereOutN,v,width,sphere_tint(scene.spheres,hit.primitive_id)) :
                      filtered_surface(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
                                       bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom);
 #else

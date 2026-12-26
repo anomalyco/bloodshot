@@ -15,13 +15,11 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
                 float side,thread SkinPoint &out) {
 #if SPECIALIZE
     if (has_spheres && sphere_is_hit(scene.spheres, id)) {
-        SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(start, -axis, 0.f, distance), 2u, distance);
+        SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(start, -axis, 0.f, distance), 2u, distance, time);
         if (!sh.hit || sh.instance_id != id) return false;
-        float4 sp = scene.spheres.spheres[sh.primitive_id];
         float3 hp = start - sh.distance * axis;
-        float3 n = sphere_outward_normal(sp, hp, axis);
+        float3 n = sphere_hit_frame(scene.spheres, sh.primitive_id, time, axis, hp);
         if (dot(n, axis) * side < .66f) return false;
-        hp = sp.xyz + n * sp.w;
         out = SkinPoint{hp, n, n};
         return true;
     }
@@ -162,7 +160,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
 #if SPECIALIZE
         bool spMode = has_spheres && sphere_is_hit(scene.spheres, id);
         if (spMode) {
-            SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(pos, dir, 1e-7f, t), 2u, t);
+            SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(pos, dir, 1e-7f, t), 2u, t, time);
             if (sh.hit && sh.instance_id == id) {
                 t_hit = sh.distance;
                 prim = sh.primitive_id;
@@ -184,10 +182,9 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
             float3 p_exit = pos + dir * t_hit;
 #if SPECIALIZE
             if (spMode) {
-                float4 sp = scene.spheres.spheres[prim];
-                float3 sn = sphere_outward_normal(sp, p_exit, dir);
+                float3 sn = sphere_hit_frame(scene.spheres, prim, time, dir, p_exit);
                 float3 facet = dot(sn, dir) >= 0.f ? sn : -sn;
-                return SkinPoint{sp.xyz + sn * sp.w, facet, facet};
+                return SkinPoint{p_exit, facet, facet};
             }
 #endif
             Facet f = surface_facet(o, mesh, ix + 3 * prim, bary, time);
