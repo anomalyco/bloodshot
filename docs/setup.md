@@ -69,14 +69,19 @@ parent directory. The wrapper prefers the archive for relocatable binaries.
 ./scripts/bloodshot verify copper_relay
 ./scripts/bloodshot frame copper_relay f90 target/frame.png
 ./scripts/bloodshot render copper_relay target/relay.mp4 --backend vaapi
+./scripts/bloodshot render copper_relay target/relay.mp4 --backend nvenc
 ./scripts/bloodshot project init target/relay.mp4 -o target/edit.json --rate 60 --size 1920x1080
 ./scripts/bloodshot project render target/edit.json --engine vulkan --codec h264_vaapi -o target/cut.mp4
+./scripts/bloodshot project render target/edit.json --engine vulkan --codec h264_nvenc -o target/cut-nvenc.mp4
 blood run tools/linux_proof.blood
 ./scripts/bloodshot check
 ```
 
-* VAAPI uses `/dev/dri/renderD128` through FFmpeg. Omit the hardware flags
-  for software encoding. The final frame crosses CPU memory on both paths.
+* VAAPI uses `/dev/dri/renderD128` through FFmpeg (AMD/Intel); `--backend nvenc`
+  (and project codecs `h264_nvenc` / `hevc_nvenc`) uses NVIDIA NVENC through
+  FFmpeg when a compatible NVIDIA driver and NVENC-enabled FFmpeg are present.
+  Omit the hardware flags for software encoding. The final frame crosses CPU
+  memory on both paths.
 * The Vulkan canvas draws text, images, video, triangles, particles and puppet
   meshes, transforms and blends layers, and applies a lens and a linear-light
   shutter. Some effects and grades still use CPU passes. The custom stamp path
