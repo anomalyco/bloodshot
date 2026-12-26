@@ -627,8 +627,19 @@ static int64_t bs_proj_fd_send_file(int32_t dst_fd, const uint8_t *path, uint64_
   return total;
 }
 
-// Exported C ABI entry points (18 OS / FS / IPC / process symbols).
+// Exported C ABI entry points (18 shared OS / FS / IPC / process symbols + Windows disk_free).
 int64_t bloodshot_project_nlink(const uint8_t *p, uint64_t n) { return bs_proj_nlink(p, n); }
+int64_t bloodshot_project_disk_free(const uint8_t *p, uint64_t n) {
+  int32_t err = BS_PERR_INVAL;
+  wchar_t *w = bs_proj_abs_wide(p, n, &err);
+  if (!w) return err;
+  ULARGE_INTEGER avail = {0};
+  BOOL ok = GetDiskFreeSpaceExW(w, &avail, NULL, NULL);
+  DWORD e = ok ? 0u : GetLastError();
+  free(w);
+  if (!ok) return bs_proj_winerr(e);
+  return avail.QuadPart > (ULONGLONG)INT64_MAX ? INT64_MAX : (int64_t)avail.QuadPart;
+}
 int64_t bloodshot_project_dir_open(int32_t pfd, const uint8_t *p, uint64_t n) {
   return bs_proj_dir_open(pfd, p, n);
 }
