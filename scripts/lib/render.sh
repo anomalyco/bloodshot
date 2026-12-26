@@ -349,13 +349,14 @@ USAGE
         render_timeout="${1#--timeout=}"
         shift
         ;;
-      --*)
+      --*|-o)
         render_flags+=("$1")
         if [[ $# -gt 1 && "${2:-}" != --* ]]; then
           case "$1" in
-            --still|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|--beat|--around|--pad|\
-            --from|--to|--preset|--chunk|--shutter-samples|--shutter-deg|--shutter-kernel|--dump-layout|--crop|\
-            --out|-o|--render|--set)
+            --still|--stills|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
+            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--preset|--chunk|--shutter-samples|\
+            --shutter-deg|--shutter-kernel|--dump-layout|--crop|--out|-o|--render|--set|--params-json|\
+            --pick|--pick-dist|--export-glb)
               render_flags+=("$2")
               shift
               ;;
