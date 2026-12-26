@@ -6,7 +6,7 @@ rem   scripts\bloodshot.cmd project init clip.mp4 -o cut.json --rate 60 --size 1
 rem   scripts\bloodshot.cmd project render cut.json -o cut.mp4
 rem
 rem Set BLOOD_BASH when Git Bash lives outside the usual install directories. The wrapper
-rem sources target\win\env.sh and resolves clang and blood-0.0.23 itself.
+rem sources target\win\env.sh and resolves clang and blood-0.0.24 itself.
 setlocal EnableExtensions DisableDelayedExpansion
 set "BLOODSHOT=%~dp0bloodshot"
 set "BASH=%BLOOD_BASH%"

@@ -201,7 +201,7 @@ lock_compiler() {
 }
 
 ensure_loaded() {
-  # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f36/
+  # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f37/
   # and syncs it incrementally inside lint, test, map, check, and build.
   # (Do not run `load --stage-only` here: it refuses to replace an existing head
   # with unchecked edits.)

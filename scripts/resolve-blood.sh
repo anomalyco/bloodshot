@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared Blood 0.0.23 compiler and std-store discovery.
+# Shared Blood 0.0.24 compiler and std-store discovery.
 # Source from scripts/ after ROOT (and optional WINDOWS, BIN_SUFFIX, BLOODSHOT_NATIVE_ROOT,
 # or target/win/env.sh) is set. Explicit caller-set BLOOD_BIN and BLOOD_STD_STORE always win.
 # Sets BLOOD (and exports BLOOD_STD_STORE when set or a matching store directory exists).
@@ -68,7 +68,7 @@ bs_resolve_blood() {
     if [[ $tc_ok -eq 1 && -n "$root" && -f "$root/scripts/BLOOD_SHA" ]]; then
       pin="$(tr -d '[:space:]' < "$root/scripts/BLOOD_SHA")"
       if [[ "$pin" =~ ^[0-9a-f]{9,40}$ ]]; then
-        tc="$root/.toolchain/blood-0.0.23-${pin:0:9}"
+        tc="$root/.toolchain/blood-0.0.24-${pin:0:9}"
         if [[ -x "$tc/bin/blood$bin_suffix" ]]; then
           BLOOD="$tc/bin/blood$bin_suffix"
           from_toolchain=1
@@ -77,26 +77,26 @@ bs_resolve_blood() {
     fi
     if [[ -n "$BLOOD" ]]; then
       :
-    elif found="$(command -v blood-0.0.23 2>/dev/null || true)" && [[ -n "$found" ]]; then
+    elif found="$(command -v blood-0.0.24 2>/dev/null || true)" && [[ -n "$found" ]]; then
       BLOOD="$found"
-    elif [[ $is_win -eq 1 && -n "$root" && -x "$root/target/win/bin/blood-0.0.23$bin_suffix" ]]; then
-      BLOOD="$root/target/win/bin/blood-0.0.23$bin_suffix"
+    elif [[ $is_win -eq 1 && -n "$root" && -x "$root/target/win/bin/blood-0.0.24$bin_suffix" ]]; then
+      BLOOD="$root/target/win/bin/blood-0.0.24$bin_suffix"
     elif [[ $is_win -eq 1 && -n "$root" && -x "$root/target/win/bin/blood$bin_suffix" ]]; then
       BLOOD="$root/target/win/bin/blood$bin_suffix"
     elif [[ -n "$win_local_blood" && -x "$win_local_blood" ]]; then
       BLOOD="$win_local_blood"
-    elif [[ -n "${HOME:-}" && -x "$HOME/.local/opt/blood-0.0.23/blood$bin_suffix" ]]; then
-      BLOOD="$HOME/.local/opt/blood-0.0.23/blood$bin_suffix"
-    elif [[ -n "${HOME:-}" && -x "$HOME/.local/blood-0.0.23/blood$bin_suffix" ]]; then
-      BLOOD="$HOME/.local/blood-0.0.23/blood$bin_suffix"
-    elif [[ -n "${HOME:-}" && -x "$HOME/.local/bin/blood-0.0.23$bin_suffix" ]]; then
-      BLOOD="$HOME/.local/bin/blood-0.0.23$bin_suffix"
+    elif [[ -n "${HOME:-}" && -x "$HOME/.local/opt/blood-0.0.24/blood$bin_suffix" ]]; then
+      BLOOD="$HOME/.local/opt/blood-0.0.24/blood$bin_suffix"
+    elif [[ -n "${HOME:-}" && -x "$HOME/.local/blood-0.0.24/blood$bin_suffix" ]]; then
+      BLOOD="$HOME/.local/blood-0.0.24/blood$bin_suffix"
+    elif [[ -n "${HOME:-}" && -x "$HOME/.local/bin/blood-0.0.24$bin_suffix" ]]; then
+      BLOOD="$HOME/.local/bin/blood-0.0.24$bin_suffix"
     elif found="$(command -v blood 2>/dev/null || true)" && [[ -n "$found" ]]; then
       BLOOD="$found"
     elif [[ -n "${HOME:-}" ]]; then
-      BLOOD="$HOME/.local/opt/blood-0.0.23/blood$bin_suffix"
+      BLOOD="$HOME/.local/opt/blood-0.0.24/blood$bin_suffix"
     else
-      BLOOD="blood-0.0.23$bin_suffix"
+      BLOOD="blood-0.0.24$bin_suffix"
     fi
   fi
 
@@ -138,13 +138,13 @@ bs_resolve_blood() {
     chosen="$sibling"
   else
     local base="${resolved##*/}"
-    if [[ -n "${HOME:-}" && ( "$base" == "blood-0.0.23" || "$base" == "blood-0.0.23.exe" || "$resolved" == "$HOME/.local/opt/blood-0.0.23/blood$bin_suffix" || "$resolved" == "$HOME/.local/blood-0.0.23/blood$bin_suffix" ) ]]; then
-      if [[ -d "$HOME/.local/opt/blood-0.0.23/std-store" ]]; then
-        chosen="$HOME/.local/opt/blood-0.0.23/std-store"
-      elif [[ -d "$HOME/.local/blood-0.0.23/std-store" ]]; then
-        chosen="$HOME/.local/blood-0.0.23/std-store"
-      elif [[ -d "$HOME/.local/share/blood/0.0.23/std-store" ]]; then
-        chosen="$HOME/.local/share/blood/0.0.23/std-store"
+    if [[ -n "${HOME:-}" && ( "$base" == "blood-0.0.24" || "$base" == "blood-0.0.24.exe" || "$resolved" == "$HOME/.local/opt/blood-0.0.24/blood$bin_suffix" || "$resolved" == "$HOME/.local/blood-0.0.24/blood$bin_suffix" ) ]]; then
+      if [[ -d "$HOME/.local/opt/blood-0.0.24/std-store" ]]; then
+        chosen="$HOME/.local/opt/blood-0.0.24/std-store"
+      elif [[ -d "$HOME/.local/blood-0.0.24/std-store" ]]; then
+        chosen="$HOME/.local/blood-0.0.24/std-store"
+      elif [[ -d "$HOME/.local/share/blood/0.0.24/std-store" ]]; then
+        chosen="$HOME/.local/share/blood/0.0.24/std-store"
       fi
     fi
   fi
