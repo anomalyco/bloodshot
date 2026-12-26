@@ -6,7 +6,9 @@
                 float eta=1.f/effIor;
                 float ci=saturate(abs(dot(r.direction,n)));
                 DielectricBoundary b=dielectric_boundary(ci,eta);
-                float3 R=shell_reflectance(o,ci,b.reflectance);
+                float sw=o.surface.z;
+                if (has_mat_ext && (hitEb & kExtSpecWeight)) sw=mask_apply1(bank,hitExt->specular_weight,sw,surf.mask);
+                float3 R=shell_reflectance(o,ci,b.reflectance)*saturate(sw);
                 float ct=max(b.cos_t,.1f);
                 float3 T=exp(-o.medium.rgb*(o.media.w/ct));
                 float3 denom=max(float3(1.f)-(R*R)*(T*T),float3(1e-6f));

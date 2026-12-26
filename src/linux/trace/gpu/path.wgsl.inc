@@ -248,14 +248,14 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                 let eta=1./m.medium.w;
                 let ci=saturate(abs(dot(r.d,s.axes[2])));
                 let ctRaw=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
-                let R=dielectric(ci,eta,ctRaw);
+                let R=dielectric(ci,eta,ctRaw)*saturate(m.surface.z);
                 let ct=max(ctRaw,.1);
                 let T=exp(-m.medium.xyz*(m.media.w/ct));
                 let denom=max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6));
                 let oneM=1.-R;
                 let rSlab=vec3f(R)+(oneM*oneM*R)*(T*T)/denom;
                 let tSlab=(oneM*oneM)*T/denom;
-                let prob=clamp(peak(rSlab)/max(peak(rSlab)+peak(tSlab),1.e-6),.05,.95);
+                let prob=select(0.,clamp(peak(rSlab)/max(peak(rSlab)+peak(tSlab),1.e-6),.05,.95),peak(rSlab)>0.);
                 let transmit=draw(n,key+7u)>=prob;
                 var d=r.d;
                 if(transmit) {

@@ -262,7 +262,7 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
             if (++transHits>8u) return 0;
             if (o.media.w>0.f) {
                 DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
-                float3 R=has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance);
+                float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
                 float3 T=exp(-o.medium.rgb*o.media.w);
                 float3 omR=1.f-R;
                 tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
@@ -304,7 +304,7 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
                 // Fabry-Perot slab at normal incidence (matching solid clear_shadow's f0
                 // convention and staying valid on curved/non-planar thin-wall meshes).
                 DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
-                float3 R=has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance);
+                float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
                 float3 T=exp(-o.medium.rgb*o.media.w);
                 float3 omR=1.f-R;
                 tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;

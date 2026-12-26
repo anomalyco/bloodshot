@@ -240,12 +240,12 @@ static inline __attribute__((always_inline)) V path(
     if (glass) {
       if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
         float eta=1/m->medium.w,ci=sat(fabsf(dot(r.d,s.frame.z))),ct_raw;
-        float R=fresnel(ci,eta,&ct_raw),ct=hi(ct_raw,.1f);
+        float R=fresnel(ci,eta,&ct_raw)*sat(m->surface.z),ct=hi(ct_raw,.1f);
         V T=exp3(-m->medium.xyz*(m->media.w/ct));
         V denom=vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f));
         V r_slab=rgb(R)+rgb(sq(1-R)*R)*(T*T)/denom;
         V t_slab=rgb(sq(1-R))*T/denom;
-        float p=bound(peak(r_slab)/hi(peak(r_slab)+peak(t_slab),1.e-6f),.05f,.95f);
+        float p=peak(r_slab)<=0.f ? 0.f : bound(peak(r_slab)/hi(peak(r_slab)+peak(t_slab),1.e-6f),.05f,.95f);
         bool transmit=draw(n,key+7)>=p;
         V d=r.d;
         if (transmit) {

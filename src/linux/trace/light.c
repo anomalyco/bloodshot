@@ -214,9 +214,10 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
       if (++trans_hits>8) return rgb(0);
       float f0=sq((m->medium.w-1)/(m->medium.w+1));
       if (m->media.w>0) {
+        float R=f0*sat(m->surface.z);
         V T=exp3(-m->medium.xyz*m->media.w);
-        float omR=1-f0;
-        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(f0*f0)*(T*T),rgb(1.e-6f)))*m->lamp.w;
+        float omR=1-R;
+        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
       } else {
         Surface sf=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false);
         float omc=1-sat(fabsf(dot(d,sf.geometric)));
@@ -239,9 +240,10 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
         if (m->lamp.w<=0) return rgb(0);
         // Normal-incidence two-interface Fabry-Perot slab, matching Metal visibility()
         // and Linux integrate.c's bare-dielectric thin-wall model (Linux CPU lacks thin-film AR).
+        float R=f0*sat(m->surface.z);
         V T=exp3(-m->medium.xyz*m->media.w);
-        float omR=1-f0;
-        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(f0*f0)*(T*T),rgb(1.e-6f)))*m->lamp.w;
+        float omR=1-R;
+        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
       } else {
         tau*=1-f0;
         bool front=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false).front;
