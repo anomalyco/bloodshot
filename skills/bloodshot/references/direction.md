@@ -25,7 +25,7 @@ priv fn slide(mut seq: bloodshot.Seq) -> bloodshot.Prop {
 }
 ```
 
-Use `sample.t_ns` for continuous motion, including shutter taps. Declare actual edits in `Scene.cuts` (nanoseconds); switch on `sample.t_ns >= cut_ns`. This keeps taps in their shot. Adding cuts to suppress a bad join loses the check you need.
+Use `sample.t_ns` for continuous motion, including shutter taps. Declare actual edits in `Scene.cuts` (nanoseconds); switch on `sample.t_ns >= cut_ns`. This keeps taps in their shot. Adding cuts to suppress a bad join loses the check you need. Declare intentional fast whip-pans in `Scene.whips` (so shutter taps are not clamped) and intentional still frames in `Scene.holds` (so QA does not flag `frozen_spans`).
 
 ## Look at the spacing
 
@@ -54,6 +54,12 @@ For a held drawing under a moving camera, make `let cel = bloodshot.ExprTime.at(
 skills/bloodshot/scripts/shot spring 420 --duration 0.56 --tolerance 0.5 --fps 60
 ```
 
+## Blur, proof and safety
+
+- **Motion blur:** fast curves (`Ease.snap()`, `Ease.whip()`, `spring_snappy()`, `spring_camera()`) peak at high `px/frame`. Keep the default `ShutterMode.Auto` (180°, `Hann`) and bridge any layer moving `> ~1.5–2 px/tap` (`> ~24–32 px` across 16 taps) with `DirectionalBlur.bridge_taps` (see [camera.md](camera.md#one-exposure)) so fast moves smear cleanly instead of leaving ghost copies.
+- **Visual proof before render:** approve `--stills`, `beats` or `strip` (including a mid-move shuttered frame and a 1:1 `--crop` on fine type or contacts) beside your reference before starting a full 60 fps render.
+- **Flash safety:** keep both general-luminance and saturated-red flashes to **≤ 2 per sliding second** (WCAG 2.3.1 hard limit is 3), including the worst-ninth / local window and across cuts and loop seams. Verify with [qa](qa.md#flash-safety).
+
 ## Close a loop
 
-For N output frames, evaluate virtual frame N against frame 0: position, velocity, gaze, emitter phase, light and sound. Deliver `[0,N)`. Frame N−1 should still have one step to travel. Include births from the previous cycle, warm the simulation to a repeatable state and [test the decoded seam](qa.md#inspect-the-decode).
+For N output frames, ensure virtual **frame N matches frame 0**: position, velocity, gaze, emitter phase, light and sound. Deliver `[0,N)`. Compare the `N−1 → 0` transition against `0 → 1` so the wrap takes one natural step with neither a duplicate-frame hitch nor a jump. Include births from the previous cycle, warm the simulation to a repeatable state, fold audio tails with `Score.bounce_loop` and [test the decoded seam](qa.md#inspect-the-decode).

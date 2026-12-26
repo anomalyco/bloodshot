@@ -1,0 +1,445 @@
+/// Precision cylindrical mechanical odometer for shaped-outline tabular digits (`1..=16` wheels).
+///
+/// 1. **Strict pre-halation aperture mask.** Every digit wheel renders inside a layer masked by
+///    `LayerEffect.mask` (`RoundedBox`) to `[baseline - cap * (1 + pad_cap), baseline + cap * pad_cap]`
+///    with a feathered rim before any halation pass. Stationary commas, decimal point, and optional
+///    prefix/suffix render on a companion unclipped layer so descenders stay sharp and never jump.
+/// 2. **True cylindrical drum.** Consecutive digits are spaced by `step = step_cap * cap` on a
+///    cylinder of radius `R = step / theta_step_rad`, foreshortened by `cos(theta)` and faded at
+///    the rim by `cos(theta)^rim_power`.
+/// 3. **True `9 -> 0` carry + bounded whole-turn reels.** The top `carry_wheels` columns follow
+///    exact cascading mechanical `9 -> 0` carry (up or down). Lower-order columns roll an exact
+///    integer number of whole turns capped so peak speed stays `<= max_digits_per_frame`, avoiding
+///    double-exposed ghost digits under multi-tap shutter blur, and lock left-to-right with a
+///    damped mechanical detent.
+/// 4. **Per-wheel continuous `DirectionalBlur`.** Each moving wheel receives a vertical
+///    `LayerEffect.directional_blur` sized to sub-tap shutter travel *before* the aperture mask.
+namespace bloodshot
+
+/// Maximum digit wheels supported by `Odometer`.
+pub const ODOMETER_MAX_DIGITS: u64 = 16
+
+/// Conservative upper bound on `d/du reel_ease(u)` (actual peak is ~1.62).
+priv const REEL_PEAK_SLOPE: f32 = 1.66
+
+/// Equal-width tabular numerals (`"0123456789,."`) shaped once outside `Painter.draw`, plus
+/// optional stationary `prefix` and `suffix` display lines (e.g. `"$"`, `"%"`, `" ms"`).
+pub struct TabularDigits {
+    pub line: DisplayLine
+    pub cell_pt: f32
+    pub comma_pt: f32
+    pub dot_pt: f32
+    pub prefix: Option<DisplayLine> = .None
+    pub suffix: Option<DisplayLine> = .None
+    pub affix_gap_pt: f32 = 0.0
+}
+
+/// Shapes `"0123456789,."` in `face` with one equal tabular cell width across all ten digits.
+pub fn TabularDigits.shape(face: DisplayFace) -> TabularDigits needs { TextHost } fails { Error } {
+    let clean = DisplayFace { tracking_em: 0.0, hang_leading: false, ..face }
+    let line = DisplayLine.shape("0123456789,.", clean)?
+    if line.len() < 12 {
+        fail err(ErrorKind.Host, "TabularDigits.shape expected 12 clusters for 0123456789,.")
+    }
+    let ux = line.up * line.face.squeeze
+    let max_adv: f32 = 0.0
+    for i in 0u64..10u64 {
+        let a = line.layout.clusters[i].advance * ux
+        if a > max_adv { max_adv = a }
+    }
+    let cell_pt = max_adv * 1.01
+    let comma_pt = std.num.max<f32>(cell_pt * 0.34, line.layout.clusters[10].advance * ux * 0.90)
+    let dot_pt = std.num.max<f32>(cell_pt * 0.32, line.layout.clusters[11].advance * ux * 0.90)
+    TabularDigits { line: move line, cell_pt, comma_pt, dot_pt }
+}
+
+/// Configuration for a cylindrical mechanical odometer (`<= 64` bytes, `Copy`).
+@derive(Copy)
+pub struct Odometer {
+    /// Start and end scaled integer values (e.g. `1250` with `decimals: 2` displays `12.50`).
+    pub start_val: u64
+    pub end_val: u64
+    /// Film time (s) when the roll starts and when the rightmost wheel locks.
+    pub start_s: f32
+    pub end_s: f32
+    /// Arc-length spacing between consecutive digits, in multiples of `cap_pt`.
+    pub step_cap: f32 = 1.28
+    /// Angular pitch (radians) per digit on the cylinder.
+    pub theta_step_rad: f32 = 0.92
+    /// Soft rim-fade exponent applied to `cos(theta)`.
+    pub rim_power: f32 = 2.2
+    /// Aperture padding above cap-top and below baseline, in multiples of `cap_pt`.
+    pub pad_cap: f32 = 0.105
+    /// Soft aperture rim feather half-width, in multiples of `cap_pt`.
+    pub feather_cap: f32 = 0.11
+    /// Damped mechanical detent amplitude on wheel lock, in digits (`0.0` disables).
+    pub detent_amp: f32 = 0.042
+    /// Peak reel-speed ceiling for lower-order wheels, in digits per frame at `fps`.
+    pub max_digits_per_frame: f32 = 0.36
+    /// Frame rate used to cap whole-turn reel counts and compute shutter exposure time.
+    pub fps: u16 = 60u16
+    /// Shutter angle in degrees for sizing per-wheel vertical `DirectionalBlur`.
+    pub shutter_deg: u16 = 160u16
+    /// Total decimal digit wheels (`1..=16`).
+    pub digits: u8 = 8u8
+    /// Fractional digits after the decimal point (`0` = integer; clamped to `< digits`).
+    pub decimals: u8 = 0u8
+    /// Most-significant wheels driven by exact `9 -> 0` mechanical carry.
+    pub carry_wheels: u8 = 2u8
+    /// Active multi-tap shutter sample count (`1` = full-exposure directional blur).
+    pub shutter_taps: u8 = 8u8
+    /// Insert thousands-separator commas in the integer part.
+    pub commas: bool = true
+}
+
+/// Per-frame draw options for `Odometer.draw`.
+pub struct OdometerOptions {
+    pub at: DisplaySpot
+    pub t_s: f32
+    /// Optional normalized `0..=1` progress override for the top `carry_wheels` (when set, carry
+    /// wheels rely on multi-tap shutter blur rather than finite-difference `DirectionalBlur`).
+    pub carry_progress: Option<f32> = .None
+    /// Optional highlight colour blended into the ink on lock.
+    pub flash_ink: Option<ui.Color> = .None
+    /// Lock-flash blend weight (`0..=1`).
+    pub flash: f32 = 0.0
+    /// Recessed-drum shadow colour blended toward the top and bottom cylinder rims.
+    pub rim_ink: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+}
+
+@inline priv fn wheel_count(o: Odometer) -> u64 {
+    std.num.clamp<u64>(o.digits.to_u64(), 1u64, ODOMETER_MAX_DIGITS)
+}
+
+@inline priv fn decimal_count(o: Odometer, n: u64) -> u64 {
+    let d = o.decimals.to_u64()
+    if d >= n { n - 1 } else { d }
+}
+
+@inline priv fn pow10_u64(exp: u64) -> u64 {
+    let v: u64 = 1
+    for _ in 0..exp { v = v * 10u64 }
+    v
+}
+
+@inline priv fn clamp_value(v: u64, n: u64) -> u64 {
+    let limit = pow10_u64(n) - 1u64
+    if v > limit { limit } else { v }
+}
+
+priv fn extract_digits(v: u64, n: u64) -> [u64; 16] {
+    let out: [u64; 16] = [0u64; 16]
+    let cur = clamp_value(v, n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        out[i] = cur % 10u64
+        cur = cur / 10u64
+    }
+    out
+}
+
+/// Damped single-tooth mechanical detent ring (0 at `dt <= 0` and `dt >= 1.4 * over`).
+@inline priv fn detent_ring(dt: f32, over: f32) -> f32 {
+    if !std.f32.is_finite(dt) || dt <= 0.0 || dt >= over * 1.4 { return 0.0 }
+    std.f32.exp(-5.4 * dt / over) * std.f32.sin(18.849556 * dt / over) / 0.6826
+}
+
+/// Smooth launch-and-brake reel curve on `0..=1` (zero slope at both ends, peak slope ~1.62).
+@inline priv fn reel_ease(u: f32) -> f32 {
+    let x = ui.clamp01(finite_or(u, 0.0))
+    let launch = std.f32.pow(x, 1.25)
+    1.0 - std.f32.pow(1.0 - launch, 2.35)
+}
+
+/// Exact lock time (s) for digit column `col` (`0` = most significant), staggered left-to-right.
+/// Use this to sync mechanical lock ticks in the soundtrack.
+pub fn Odometer.lock_time(o: Odometer, col: u64) -> f32 {
+    let n = wheel_count(o)
+    let dur = std.num.max<f32>(finite_or(o.end_s - o.start_s, 0.1), 0.05)
+    if n <= 1 { return o.start_s + dur }
+    let idx = if col < n { col } else { n - 1 }
+    let cw = std.num.min<u64>(o.carry_wheels.to_u64(), n)
+    let frac = if cw == 0 || cw >= n {
+        0.62 + 0.38 * idx.to_f32() / (n - 1).to_f32()
+    } else if idx < cw {
+        if cw == 1 { 0.72 } else { 0.62 + 0.17 * idx.to_f32() / (cw - 1).to_f32() }
+    } else {
+        let low_n = n - cw
+        let k = (idx - cw + 1).to_f32()
+        0.79 + 0.21 * k / low_n.to_f32()
+    }
+    o.start_s + dur * frac
+}
+
+/// Film time (s) after which every wheel (including its post-lock detent ring) is strictly at rest.
+pub fn Odometer.settled_s(o: Odometer) -> f32 {
+    let end = o.lock_time(wheel_count(o) - 1)
+    if o.detent_amp.abs() > 0.0 { end + 0.42 } else { end }
+}
+
+/// Continuous wheel phases (in digits, modulo 10) for columns `0..o.digits` at time `t_s`.
+pub fn Odometer.phases(o: Odometer, t_s: f32, carry_progress: Option<f32> = .None) -> [f32; 16] {
+    let n = wheel_count(o)
+    let start_c = clamp_value(o.start_val, n)
+    let end_c = clamp_value(o.end_val, n)
+    let sd = extract_digits(start_c, n)
+    let ed = extract_digits(end_c, n)
+    let out: [f32; 16] = [0.0; 16]
+    let t = finite_or(t_s, o.start_s)
+    if t <= o.start_s || start_c == end_c {
+        for i in 0..n { out[i] = sd[i].to_f32() }
+        return out
+    }
+
+    let cw = std.num.min<u64>(o.carry_wheels.to_u64(), n)
+    let detent = finite_or(o.detent_amp, 0.0)
+    if cw > 0 {
+        let divisor = pow10_u64(n - cw)
+        let hi_start = (start_c / divisor).to_f64()
+        let hi_end = (end_c / divisor).to_f64()
+        let lock_c = o.lock_time(cw - 1)
+        let prog: f32 = if t >= lock_c {
+            1.0
+        } else if carry_progress is .Some(cp) {
+            let raw = ui.clamp01(finite_or(cp, 0.0))
+            if raw <= 0.92 { raw } else {
+                let w = (raw - 0.92) / 0.08
+                0.92 + 0.08 * (1.0 - (1.0 - w) * (1.0 - w))
+            }
+        } else {
+            reel_ease((t - o.start_s) / std.num.max<f32>(lock_c - o.start_s, 0.05))
+        }
+        let ring = if hi_start != hi_end { (detent * detent_ring(t - lock_c, 0.30)).to_f64() } else { 0.0 }
+        let val = hi_start + (hi_end - hi_start) * prog.to_f64() + ring
+        // Anchor each wheel's phase near its start digit (exact modulo 10) for full f32 precision.
+        let base_lo = std.f64.floor(hi_start / 10.0) * 10.0
+        out[cw - 1] = (val - base_lo).to_f32()
+        let j = cw - 1
+        while j > 0 {
+            j -= 1
+            let p = pow10_u64(cw - 1 - j).to_f64()
+            let whole = std.f64.floor(val / p)
+            let sub = val - whole * p
+            // True cascading 9 -> 0 carry: stays still until all lower carry wheels sit on 9.xxx.
+            let carry = if sub <= p - 1.0 { 0.0 } else { sub - (p - 1.0) }
+            let start_whole = std.f64.floor(hi_start / p)
+            let anchor = std.f64.floor(start_whole / 10.0) * 10.0
+            out[j] = (whole + carry - anchor).to_f32()
+        }
+    }
+
+    let up_dir = end_c >= start_c
+    let fps = std.num.max<f32>(o.fps.to_f32(), 1.0)
+    let max_dpf = std.num.max<f32>(finite_or(o.max_digits_per_frame, 0.36), 0.01)
+    for i in cw..n {
+        let lock_i = o.lock_time(i)
+        let dur_i = std.num.max<f32>(lock_i - o.start_s, 0.05)
+        let frames_i = dur_i * fps
+        let max_total = max_dpf * frames_i / REEL_PEAK_SLOPE
+        let delta = if up_dir { (ed[i] + 10u64 - sd[i]) % 10u64 } else { (sd[i] + 10u64 - ed[i]) % 10u64 }
+        let want_turns = std.num.min<u64>(3u64 + (i - cw) / 2u64, 6u64)
+        let room = max_total - delta.to_f32()
+        let cap_turns = if room >= 10.0 { std.f32.floor(room / 10.0).to_u64() } else { 0u64 }
+        let turns = std.num.min<u64>(want_turns, cap_turns)
+        let total = (turns * 10u64 + delta).to_f32()
+        let u = ui.clamp01((t - o.start_s) / dur_i)
+        let sign: f32 = if up_dir { 1.0 } else { -1.0 }
+        let settle = if total > 0.0 { sign * detent * detent_ring(t - lock_i, 0.30) } else { 0.0 }
+        out[i] = sd[i].to_f32() + sign * total * reel_ease(u) + settle
+    }
+    out
+}
+
+/// Returns `1` if a comma precedes digit `idx`, `2` if a decimal point precedes it, else `0`.
+@inline priv fn separator_before(o: Odometer, idx: u64, n: u64, dec: u64) -> u8 {
+    if idx == 0 { return 0u8 }
+    let int_n = n - dec
+    if dec > 0 && idx == int_n { return 2u8 }
+    if o.commas && idx < int_n && (int_n - idx) % 3u64 == 0u64 { return 1u8 }
+    0u8
+}
+
+priv fn digits_span_pt(o: Odometer, d: TabularDigits) -> f32 {
+    let n = wheel_count(o)
+    let dec = decimal_count(o, n)
+    let w = n.to_f32() * d.cell_pt
+    for i in 0..n {
+        let sep = separator_before(o, i, n, dec)
+        if sep == 1u8 { w += d.comma_pt }
+        else if sep == 2u8 { w += d.dot_pt }
+    }
+    w
+}
+
+/// Total formatted width (including commas, decimal point, and optional prefix/suffix) in pt.
+pub fn Odometer.width_pt(o: Odometer, d: TabularDigits, scale: f32 = 1.0) -> f32 {
+    let w = digits_span_pt(o, d)
+    if d.prefix is .Some(p) { w += p.width_pt + d.affix_gap_pt }
+    if d.suffix is .Some(s) { w += s.width_pt + d.affix_gap_pt }
+    w * std.num.max<f32>(finite_or(scale, 0.0), 0.0)
+}
+
+priv fn draw_drum_wheel(
+    o: Odometer,
+    d: TabularDigits,
+    mut st: Stage,
+    spot: DisplaySpot,
+    rim_ink: ui.Color,
+    phase: f32,
+) {
+    let cap = d.line.cap_pt * spot.scale
+    let theta_step = std.num.clamp<f32>(finite_or(o.theta_step_rad, 0.92), 0.2, 1.4)
+    let step_cap = std.num.max<f32>(finite_or(o.step_cap, 1.28), 0.8)
+    let rim_pow = std.num.clamp<f32>(finite_or(o.rim_power, 2.2), 0.25, 8.0)
+    let radius = (step_cap * cap) / theta_step
+    let lo = std.f32.floor(phase)
+    let frac = phase - lo
+    let lo_i = lo.to_i64()
+    let cull_half = cap * (0.5 + std.num.max<f32>(o.pad_cap, 0.0) + std.num.max<f32>(o.feather_cap, 0.0) + 0.08)
+
+    for ki in 0i64..3i64 {
+        let k = ki - 1i64
+        let u = k.to_f32() - frac
+        let theta = u * theta_step
+        if theta.abs() >= 1.38 { continue }
+        let c = std.num.max<f32>(std.f32.cos(theta), 0.0)
+        let rim_a = std.f32.pow(c, rim_pow)
+        if rim_a <= 0.012 { continue }
+        let rel_y = std.f32.sin(theta) * radius
+        if rel_y.abs() - 0.5 * cap * c > cull_half { continue }
+        let digit = (((lo_i + k) % 10i64 + 10i64) % 10i64).to_u64()
+        let shade = 0.50 + 0.50 * c
+        let foot = mix_color(rim_ink, spot.ink, shade)
+        let top: Option<ui.Color> = if spot.top_ink is .Some(ti) { .Some(mix_color(rim_ink, ti, shade)) } else { .None }
+        let w_spot = DisplaySpot { ink: foot, top_ink: top, ..spot }
+        d.line.draw_glyph(mut st, digit, w_spot, GlyphPose { dy: rel_y, sy: c, alpha: rim_a })
+    }
+}
+
+/// Renders the cylindrical odometer with strict pre-halation aperture masking, per-wheel vertical
+/// `DirectionalBlur` matched to sub-tap shutter travel, and unclipped stationary punctuation/affixes.
+pub fn Odometer.draw(
+    o: Odometer,
+    mut st: Stage,
+    v: ui.View<PreviewMsg>,
+    d: TabularDigits,
+    options: OdometerOptions,
+) {
+    let at = options.at
+    let opacity = ui.clamp01(finite_or(at.alpha, 0.0))
+    let s = finite_or(at.scale, 0.0)
+    if opacity <= 0.004 || s <= 0.0 { return }
+
+    let n = wheel_count(o)
+    let dec = decimal_count(o, n)
+    let cw = d.cell_pt * s
+    let kw = d.comma_pt * s
+    let dw = d.dot_pt * s
+    let digits_w = digits_span_pt(o, d) * s
+    let total_w = o.width_pt(d, s)
+    let left = at.x - total_w * at.align
+    let pre_w = if d.prefix is .Some(p) { (p.width_pt + d.affix_gap_pt) * s } else { 0.0 }
+    let digits_left = left + pre_w
+    let cap = d.line.cap_pt * s
+
+    let fl = ui.clamp01(finite_or(options.flash, 0.0))
+    let foot_ink = if options.flash_ink is .Some(fi) { mix_color(at.ink, fi, fl * 0.36) } else { at.ink }
+    let top_ink: Option<ui.Color> = match (at.top_ink, options.flash_ink) {
+        (.Some(ti), .Some(fi)) => .Some(mix_color(ti, fi, fl * 0.50))
+        (.None, .Some(fi)) => if fl > 0.0 { .Some(mix_color(at.ink, fi, fl * 0.50)) } else { .None }
+        (other, .None) => other
+    }
+    let spot = DisplaySpot { ink: foot_ink, top_ink, alpha: 1.0, ..at }
+
+    let phases = o.phases(options.t_s, options.carry_progress)
+    let dt: f32 = 1.0 / 240.0
+    let p_lo = o.phases(options.t_s - dt, options.carry_progress)
+    let p_hi = o.phases(options.t_s + dt, options.carry_progress)
+    let fps = std.num.max<f32>(o.fps.to_f32(), 1.0)
+    let shutter_s = (o.shutter_deg.to_f32() / 360.0) / fps
+    let step_px = std.num.max<f32>(finite_or(o.step_cap, 1.28), 0.8) * cap
+    let taps_f = std.num.max<f32>(o.shutter_taps.to_f32(), 1.0)
+    let sub_scale: f32 = if o.shutter_taps <= 1u8 { 1.0 } else { 1.55 / taps_f }
+
+    let pad = std.num.max<f32>(finite_or(o.pad_cap, 0.105), 0.0)
+    let win_top = at.y - cap * (1.0 + pad)
+    let win_bot = at.y + cap * pad
+    let aperture = bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+        shape: .RoundedBox
+        center_x_px: digits_left + digits_w * 0.5
+        center_y_px: (win_top + win_bot) * 0.5
+        half_width_px: digits_w * 0.5 + std.num.max<f32>(cap * 0.18, 16.0)
+        half_height_px: std.num.max<f32>((win_bot - win_top) * 0.5, 1.0)
+        feather_px: std.num.max<f32>(cap * std.num.max<f32>(o.feather_cap, 0.0), 1.5)
+    })
+
+    let blurs: [f32; 16] = [0.0; 16]
+    let has_still = false
+    for idx in 0..n {
+        let vel_dps = (p_hi[idx] - p_lo[idx]).abs() / (2.0 * dt)
+        let travel_px = vel_dps * shutter_s * step_px
+        let bl = std.num.min<f32>(travel_px * sub_scale, 160.0)
+        if bl > 0.6 { blurs[idx] = bl } else { has_still = true }
+    }
+
+    // 1. Still/locked wheels share one sharp masked layer.
+    if has_still {
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+        st.layer_effect(aperture)
+        let x = digits_left
+        for idx in 0..n {
+            let sep = separator_before(o, idx, n, dec)
+            if sep == 1u8 { x += kw } else if sep == 2u8 { x += dw }
+            if blurs[idx] <= 0.6 {
+                draw_drum_wheel(o, d, mut st, DisplaySpot { x: x + cw * 0.5, ..spot }, options.rim_ink, phases[idx])
+            }
+            x += cw
+        }
+        st.layer_end(v)
+    }
+
+    // 2. Spinning wheels each get vertical DirectionalBlur before the aperture mask.
+    let x = digits_left
+    for idx in 0..n {
+        let sep = separator_before(o, idx, n, dec)
+        if sep == 1u8 { x += kw } else if sep == 2u8 { x += dw }
+        if blurs[idx] > 0.6 {
+            st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+            st.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(bloodshot.gpu.DirectionalBlur {
+                length_px: blurs[idx]
+                angle_deg: 90.0
+                edge: .Transparent
+            }))
+            st.layer_effect(aperture)
+            draw_drum_wheel(o, d, mut st, DisplaySpot { x: x + cw * 0.5, ..spot }, options.rim_ink, phases[idx])
+            st.layer_end(v)
+        }
+        x += cw
+    }
+
+    // 3. Stationary commas, decimal point, and optional prefix/suffix (unclipped).
+    let has_sep = (dec > 0) || (o.commas && n - dec > 3)
+    if has_sep || d.prefix is .Some(_) || d.suffix is .Some(_) {
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+        if d.prefix is .Some(p) {
+            p.draw(mut st, DisplaySpot { x: left, align: 0.0, ..spot })
+        }
+        let sx = digits_left
+        for idx in 0..n {
+            let sep = separator_before(o, idx, n, dec)
+            if sep == 1u8 {
+                d.line.draw_glyph(mut st, 10u64, DisplaySpot { x: sx + kw * 0.5, ..spot }, GlyphPose.identity())
+                sx += kw
+            } else if sep == 2u8 {
+                d.line.draw_glyph(mut st, 11u64, DisplaySpot { x: sx + dw * 0.5, ..spot }, GlyphPose.identity())
+                sx += dw
+            }
+            sx += cw
+        }
+        if d.suffix is .Some(suf) {
+            suf.draw(mut st, DisplaySpot { x: digits_left + digits_w + d.affix_gap_pt * s, align: 0.0, ..spot })
+        }
+        st.layer_end(v)
+    }
+}

@@ -1,0 +1,449 @@
+/// Shaped-once display typography and composable per-glyph transforms.
+///
+/// Shape a line once outside `Painter.draw` with `DisplayLine.shape`, then sample any number of
+/// stacked `GlyphPose` transforms per frame with `DisplayLine.draw_with`. Letters render directly
+/// from their tessellated outline triangles (`TextInkTri`), so they stay crisp under arbitrary
+/// scale, horizontal `squeeze`, rotation, shear, and pitch without re-shaping.
+namespace bloodshot
+
+/// Deterministic per-glyph transform composed with `GlyphPose.then`.
+///
+/// Scale, rotation and pitch pivot about the glyph's horizontal midpoint and vertical cap center;
+/// `skew_x` pivots about the baseline so the foot stays planted while the top leans.
+@derive(Copy)
+pub struct GlyphPose {
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub sx: f32 = 1.0
+    pub sy: f32 = 1.0
+    /// Clockwise in-plane rotation in radians.
+    pub rot_rad: f32 = 0.0
+    /// Horizontal shear tangent; positive leans the top of the glyph right.
+    pub skew_x: f32 = 0.0
+    /// Pitch around the horizontal cap-center axis in radians (foreshortens height by `cos`).
+    pub pitch_x: f32 = 0.0
+    /// Opacity multiplier clamped to `0..=1` when drawn.
+    pub alpha: f32 = 1.0
+    /// Optional straight-linear tint blended over the glyph's ink by `tint.a`.
+    pub tint: Option<ui.Color> = .None
+}
+
+/// The unchanged rest pose.
+@inline pub fn GlyphPose.identity() -> GlyphPose { GlyphPose {} }
+
+/// Composes `b` on top of `a`: translations, angles and shear add, scales and opacity multiply,
+/// and tints blend in order (`b` over `a`).
+pub fn GlyphPose.then(a: GlyphPose, b: GlyphPose) -> GlyphPose {
+    let tint: Option<ui.Color> = match (a.tint, b.tint) {
+        (.None, .None) => .None
+        (.Some(ca), .None) => .Some(ca)
+        (.None, .Some(cb)) => .Some(cb)
+        (.Some(ca), .Some(cb)) => {
+            let wa = ui.clamp01(ca.a)
+            let wb = ui.clamp01(cb.a)
+            let out_a = 1.0 - (1.0 - wa) * (1.0 - wb)
+            let rgb = mix_color(ca, cb, wb)
+            .Some(ui.Color { r: rgb.r, g: rgb.g, b: rgb.b, a: out_a })
+        }
+    }
+    GlyphPose {
+        dx: a.dx + b.dx
+        dy: a.dy + b.dy
+        sx: a.sx * b.sx
+        sy: a.sy * b.sy
+        rot_rad: a.rot_rad + b.rot_rad
+        skew_x: a.skew_x + b.skew_x
+        pitch_x: a.pitch_x + b.pitch_x
+        alpha: a.alpha * b.alpha
+        tint
+    }
+}
+
+/// Deterministic ordering for staggered per-glyph animations.
+@derive(Copy, Eq)
+pub enum StaggerOrder {
+    LeftToRight
+    RightToLeft
+    CenterOut
+    EdgesIn
+    Random { seed: u32 }
+}
+
+@inline priv fn splitmix_hash(seed: u64) -> u64 {
+    let x = (seed.wrapping_add(1u64)).wrapping_mul(0x9E3779B97F4A7C15u64)
+    let y = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let z = (y ^ (y >> 27)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31)
+}
+
+/// Deterministic uniform value in `[0, 1)`.
+@inline priv fn hash_unit(seed: u64) -> f32 {
+    (splitmix_hash(seed) >> 40).to_f32() / 16777216.0
+}
+
+@inline priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// Returns the deterministic rank of glyph `index` in `0..=(count - 1)` (`0.0` when `count <= 1`).
+pub fn StaggerOrder.rank(s: StaggerOrder, index: u64, count: u64) -> f32 {
+    if count <= 1 { return 0.0 }
+    let i = if index < count { index } else { count - 1 }
+    let last = (count - 1).to_f32()
+    match s {
+        .LeftToRight => i.to_f32()
+        .RightToLeft => (count - 1 - i).to_f32()
+        .CenterOut => (i.to_f32() - last * 0.5).abs() * 2.0
+        .EdgesIn => last - (i.to_f32() - last * 0.5).abs() * 2.0
+        .Random { seed } => {
+            let base = (seed.to_u64() << 32) ^ 0x517CC1B727220A95u64
+            let key = splitmix_hash(base ^ i)
+            let before: u64 = 0
+            for j in 0..count {
+                let other = splitmix_hash(base ^ j)
+                if other < key || (other == key && j < i) { before += 1 }
+            }
+            before.to_f32()
+        }
+    }
+}
+
+/// Delay in seconds for glyph `index` of `count` spaced by `gap_s`.
+@inline pub fn StaggerOrder.delay(s: StaggerOrder, index: u64, count: u64, gap_s: f32) -> f32 {
+    s.rank(index, count) * std.num.max<f32>(finite_or(gap_s, 0.0), 0.0)
+}
+
+/// Font setting for `DisplayLine.shape` and `TabularDigits.shape`.
+@derive(Copy)
+pub struct DisplayFace {
+    pub slot: u8 = ui.FACE_REGULAR
+    pub size_pt: f32 = 120.0
+    /// Horizontal condensation or expansion (`0.62..0.78` for tall squeezed display serif).
+    pub squeeze: f32 = 1.0
+    /// Extra letter-spacing in ems, applied before `squeeze`.
+    pub tracking_em: f32 = 0.0
+    /// Explicit capital height in ems; `.None` measures `exact_font_metrics(size_pt, slot)`.
+    pub cap_em: Option<f32> = .None
+    /// Optically hang a leading `1` and leading/trailing punctuation outside the alignment edge.
+    pub hang_leading: bool = false
+    /// Outline shaping downsample factor (`>= 1.0`); `.None` scales large sizes to save triangles.
+    pub shape_scale: Option<f32> = .None
+}
+
+/// Placement and ink for drawing a `DisplayLine` (or a single glyph via `DisplayLine.draw_glyph`).
+@derive(Copy)
+pub struct DisplaySpot {
+    /// Horizontal anchor (for `draw_glyph`, the glyph's horizontal center), in pt.
+    pub x: f32 = 960.0
+    /// Baseline y (or flat ink sole when `seat_sole` is true), in pt.
+    pub y: f32 = 540.0
+    /// Horizontal alignment across `DisplayLine.width_pt`: `0.0` left, `0.5` center, `1.0` right.
+    pub align: f32 = 0.5
+    pub scale: f32 = 1.0
+    /// Primary (and baseline-foot) straight-linear ink colour.
+    pub ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    /// Optional cap-top ink colour for subtle vertical shading.
+    pub top_ink: Option<ui.Color> = .None
+    /// Opacity multiplier in `0..=1`.
+    pub alpha: f32 = 1.0
+    /// Shift vertically so the line's measured flat ink sole rests strictly on `y`.
+    pub seat_sole: bool = false
+}
+
+/// One line of display type shaped once into baseline-local outline triangles.
+pub struct DisplayLine {
+    pub layout: TextAnimatorLayout
+    pub face: DisplayFace
+    /// Ratio `face.size_pt / shaped_size_pt` (`>= 1.0`).
+    pub up: f32
+    /// Optical advance width at scale 1 (after `squeeze` and optional hanging), in pt.
+    pub width_pt: f32
+    /// Capital height at scale 1, in pt.
+    pub cap_pt: f32
+    /// Baseline y in `layout` coordinates, in pt.
+    pub baseline_pt: f32
+    /// Exact ink bounds at scale 1 relative to the aligned left edge (`x = 0`) and baseline (`y = 0`).
+    pub ink: GlyphInkBounds
+    /// Left optical overhang subtracted from `width_pt` when `hang_leading` is enabled, in pt.
+    pub hang_left_pt: f32
+    /// Right optical overhang subtracted from `width_pt` when `hang_leading` is enabled, in pt.
+    pub hang_right_pt: f32
+    priv first: Vec<u64>
+    priv bounds: Vec<GlyphInkBounds>
+    priv origin_x: f32
+    priv sole_offset_pt: f32
+}
+
+priv fn compute_hang_left(cp: u32, b: GlyphInkBounds, adv_pt: f32, ux: f32) -> f32 {
+    if cp == 49u32 {
+        // Leading '1': hang its left sidebearing plus a modest share of the beak/serif flag.
+        let lsb = std.num.max<f32>(b.il, 0.0) * ux
+        let span = std.num.max<f32>(b.ir - b.il, 0.0) * ux
+        return std.num.min<f32>(lsb + 0.18 * span, adv_pt * 0.65)
+    }
+    if cp == 34u32 || cp == 39u32 || cp == 0x201Cu32 || cp == 0x2018u32 || cp == 45u32 || cp == 0x2013u32 || cp == 0x2014u32 {
+        return adv_pt * 0.75
+    }
+    if cp == 40u32 || cp == 91u32 || cp == 0x00ABu32 {
+        return adv_pt * 0.50
+    }
+    0.0
+}
+
+priv fn compute_hang_right(cp: u32, adv_pt: f32) -> f32 {
+    if cp == 46u32 || cp == 44u32 || cp == 34u32 || cp == 39u32 || cp == 0x201Du32 || cp == 0x2019u32 || cp == 45u32 {
+        return adv_pt * 0.70
+    }
+    if cp == 41u32 || cp == 93u32 || cp == 58u32 || cp == 59u32 || cp == 0x00BBu32 {
+        return adv_pt * 0.45
+    }
+    0.0
+}
+
+/// Shapes `text` once with `face` into reusable outline triangles.
+pub fn DisplayLine.shape(text: str, face: DisplayFace) -> DisplayLine needs { TextHost } fails { Error } {
+    if !(face.size_pt > 0.0 && std.f32.is_finite(face.size_pt) && face.squeeze > 0.0 && std.f32.is_finite(face.squeeze)) {
+        fail err(ErrorKind.Host, "DisplayLine.shape requires positive finite size_pt and squeeze")
+    }
+    let up = match face.shape_scale {
+        .Some(s) => if std.f32.is_finite(s) { std.num.clamp<f32>(s, 1.0, 16.0) } else { 1.0 }
+        .None => if face.size_pt <= 48.0 { 1.0 } else { std.num.clamp<f32>(face.size_pt / 42.0, 1.0, 5.0) }
+    }
+    let m = SfText {}
+    let style = TypeStyle {
+        size_pt: face.size_pt / up
+        face: face.slot
+        ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        tracking_em: face.tracking_em
+    }
+    let layout = try { m.animator_layout_bounded(text, style, 16384)? } catch {
+        reason => fail err(ErrorKind.Host, "DisplayLine.shape failed ($reason)")
+    }
+    if layout.draw_error is .Some(reason) {
+        fail err(ErrorKind.Host, "DisplayLine.shape outline failed ($reason)")
+    }
+    let cap_pt = match face.cap_em {
+        .Some(em) => if std.f32.is_finite(em) && em > 0.0 { em * face.size_pt } else { 0.72 * face.size_pt }
+        .None => {
+            let fm = exact_font_metrics(face.size_pt, face.slot)
+            if std.f32.is_finite(fm.cap_height) && fm.cap_height > 0.0 { fm.cap_height } else { 0.72 * face.size_pt }
+        }
+    }
+    let n = layout.clusters.len()
+    let total = layout.triangles.len()
+    let first: Vec<u64> = Vec.with_capacity(n + 1)
+    let bounds: Vec<GlyphInkBounds> = Vec.with_capacity(n)
+    let k: u64 = 0
+    for i in 0..n {
+        let lo = k
+        while k < total && layout.triangles[k].cluster.to_u64() == i { k += 1 }
+        first.push(lo)
+        if lo < k {
+            bounds.push(triangles_ink_bounds(layout.triangles[lo..k]))
+        } else {
+            bounds.push(GlyphInkBounds { il: 0.0, ir: 0.0, it: 0.0, ib: 0.0 })
+        }
+    }
+    first.push(k)
+
+    let ux = up * face.squeeze
+    let origin_x: f32 = if n > 0 { layout.clusters[0].x } else { 0.0 }
+    let baseline_pt: f32 = if n > 0 { layout.clusters[0].y } else { 0.0 }
+    let raw_w: f32 = if n == 0 {
+        0.0
+    } else {
+        let cl = layout.clusters[n - 1]
+        std.num.max<f32>((cl.x + cl.advance - origin_x) * ux, 0.0)
+    }
+
+    let hang_left_pt: f32 = 0.0
+    let hang_right_pt: f32 = 0.0
+    if face.hang_leading && n > 0 {
+        for i in 0..n {
+            let c = layout.clusters[i]
+            if !c.space && first[i] < first[i + 1] {
+                let cp = text.scalar_at(c.at)
+                hang_left_pt = compute_hang_left(cp, bounds[i], c.advance * ux, ux)
+                break
+            }
+        }
+        let ri = n
+        while ri > 0 {
+            ri -= 1
+            let c = layout.clusters[ri]
+            if !c.space && first[ri] < first[ri + 1] {
+                let cp = text.scalar_at(c.at)
+                hang_right_pt = compute_hang_right(cp, c.advance * ux)
+                break
+            }
+        }
+    }
+    let width_pt = std.num.max<f32>(raw_w - hang_left_pt - hang_right_pt, 0.0)
+
+    let has_ink = false
+    let il: f32 = 0.0
+    let ir: f32 = 0.0
+    let it: f32 = 0.0
+    let ib: f32 = 0.0
+    for i in 0..n {
+        if first[i] == first[i + 1] { continue }
+        let c = layout.clusters[i]
+        let b = bounds[i]
+        let cx = (c.x - origin_x) * ux - hang_left_pt
+        let bl = cx + b.il * ux
+        let br = cx + b.ir * ux
+        let bt = b.it * up
+        let bb = b.ib * up
+        if !has_ink {
+            il = bl
+            ir = br
+            it = bt
+            ib = bb
+            has_ink = true
+        } else {
+            il = std.f32.min(il, bl)
+            ir = std.f32.max(ir, br)
+            it = std.f32.min(it, bt)
+            ib = std.f32.max(ib, bb)
+        }
+    }
+    // Only snap small baseline overshoot/drift, never pull a true descender (g, y, comma) up.
+    let sole_offset_pt = if has_ink && ib.abs() <= cap_pt * 0.10 { ib } else { 0.0 }
+    DisplayLine {
+        layout: move layout
+        face
+        up
+        width_pt
+        cap_pt
+        baseline_pt
+        ink: GlyphInkBounds { il, ir, it, ib }
+        hang_left_pt
+        hang_right_pt
+        first: move first
+        bounds: move bounds
+        origin_x
+        sole_offset_pt
+    }
+}
+
+/// Number of shaped grapheme clusters in the line.
+@inline pub fn DisplayLine.len(l: DisplayLine) -> u64 { l.layout.clusters.len() }
+
+/// Baseline `y` that vertically centers this line's capitals on `center_y` (at scale 1).
+@inline pub fn DisplayLine.baseline_for_center(l: DisplayLine, center_y: f32) -> f32 {
+    center_y + l.cap_pt * 0.5
+}
+
+/// Cluster `i`'s horizontal midpoint relative to the aligned left edge, in pt at scale 1.
+pub fn DisplayLine.cluster_mid_x(l: DisplayLine, i: u64) -> f32 {
+    if i >= l.layout.clusters.len() { return 0.0 }
+    let c = l.layout.clusters[i]
+    (c.x - l.origin_x + c.advance * 0.5) * l.up * l.face.squeeze - l.hang_left_pt
+}
+
+/// Scaled, squeezed cluster-local ink bounds (relative to cluster left edge and baseline).
+pub fn DisplayLine.cluster_ink(l: DisplayLine, i: u64) -> Option<GlyphInkBounds> {
+    if i >= l.bounds.len() || l.first[i] == l.first[i + 1] { return .None }
+    let b = l.bounds[i]
+    let ux = l.up * l.face.squeeze
+    .Some(GlyphInkBounds { il: b.il * ux, ir: b.ir * ux, it: b.it * l.up, ib: b.ib * l.up })
+}
+
+/// Aligned left edge of the line (before `hang_left_pt` overhang) in stage points.
+@inline pub fn DisplayLine.left_x(l: DisplayLine, at: DisplaySpot) -> f32 {
+    at.x - l.width_pt * at.scale * at.align
+}
+
+/// Snap to 1/32 pt with rows half a step out of phase (matches `Stage.animated_text`) so shared
+/// outline diagonals never drop a pixel center in Metal.
+@inline priv fn snap_ink_point(x: f32, y: f32) -> (f32, f32) {
+    (std.f32.floor(x * 32.0 + 0.5) / 32.0, (std.f32.floor(y * 32.0) + 0.5) / 32.0)
+}
+
+@inline priv fn apply_tint(base: ui.Color, tint: Option<ui.Color>) -> ui.Color {
+    if tint is .Some(t) {
+        let w = ui.clamp01(t.a)
+        let rgb = mix_color(base, ui.Color { r: ui.clamp01(t.r), g: ui.clamp01(t.g), b: ui.clamp01(t.b), a: 1.0 }, w)
+        return ui.Color { r: rgb.r, g: rgb.g, b: rgb.b, a: 1.0 }
+    }
+    ui.Color { r: ui.clamp01(base.r), g: ui.clamp01(base.g), b: ui.clamp01(base.b), a: 1.0 }
+}
+
+/// Draws a single cluster `i` horizontally centered at `at.x` with baseline `at.y` and `pose`.
+pub fn DisplayLine.draw_glyph(l: DisplayLine, mut st: Stage, i: u64, at: DisplaySpot, pose: GlyphPose) {
+    if i >= l.layout.clusters.len() { return }
+    let lo = l.first[i]
+    let hi = l.first[i + 1]
+    if lo == hi { return }
+    let scale = finite_or(at.scale, 0.0)
+    let alpha = ui.clamp01(finite_or(at.alpha, 0.0) * finite_or(at.ink.a, 1.0) * finite_or(pose.alpha, 0.0))
+    if alpha <= 0.003 || scale <= 0.0 { return }
+
+    let sx = finite_or(pose.sx, 1.0)
+    let sy = finite_or(pose.sy, 1.0)
+    let pitch = finite_or(pose.pitch_x, 0.0)
+    let cos_p = if pitch == 0.0 { 1.0 } else { std.f32.cos(pitch) }
+    let eff_sy = sy * cos_p
+    if sx.abs() <= 0.0005 || eff_sy.abs() <= 0.0005 { return }
+
+    let rot = finite_or(pose.rot_rad, 0.0)
+    let cr = if rot == 0.0 { 1.0 } else { std.f32.cos(rot) }
+    let sr = if rot == 0.0 { 0.0 } else { std.f32.sin(rot) }
+    let skew = std.num.clamp<f32>(finite_or(pose.skew_x, 0.0), -8.0, 8.0)
+
+    let across = l.up * l.face.squeeze * scale
+    let tall = l.up * scale
+    let cap = std.num.max<f32>(l.cap_pt * scale, 0.001)
+    let half_adv = l.layout.clusters[i].advance * 0.5
+    let pivot_y = -0.5 * cap
+    let sole = if at.seat_sole { l.sole_offset_pt * scale } else { 0.0 }
+    let origin_x = finite_or(at.x, 0.0) + finite_or(pose.dx, 0.0)
+    let origin_y = finite_or(at.y, 0.0) - sole + finite_or(pose.dy, 0.0) + pivot_y
+
+    let c_foot = apply_tint(at.ink, pose.tint)
+    let has_grad = at.top_ink is .Some(_)
+    let c_top = if at.top_ink is .Some(top) { apply_tint(top, pose.tint) } else { c_foot }
+    let inv_cap = l.up / std.num.max<f32>(l.cap_pt, 0.001)
+
+    for k in lo..hi {
+        let q = l.layout.triangles[k]
+        // Baseline-local scaled coords; skew pivots on the baseline (y = 0, negative above).
+        let ya0 = q.ay * tall
+        let yb0 = q.by * tall
+        let yc0 = q.cy * tall
+        let xa1 = ((q.ax - half_adv) * across - skew * ya0) * sx
+        let xb1 = ((q.bx - half_adv) * across - skew * yb0) * sx
+        let xc1 = ((q.cx - half_adv) * across - skew * yc0) * sx
+        let ya1 = (ya0 - pivot_y) * eff_sy
+        let yb1 = (yb0 - pivot_y) * eff_sy
+        let yc1 = (yc0 - pivot_y) * eff_sy
+        let pa = snap_ink_point(origin_x + cr * xa1 - sr * ya1, origin_y + sr * xa1 + cr * ya1)
+        let pb = snap_ink_point(origin_x + cr * xb1 - sr * yb1, origin_y + sr * xb1 + cr * yb1)
+        let pc = snap_ink_point(origin_x + cr * xc1 - sr * yc1, origin_y + sr * xc1 + cr * yc1)
+        if !has_grad {
+            st.tri(ui.engine.tri_solid(pa.0, pa.1, pb.0, pb.1, pc.0, pc.1, c_foot, alpha, ui.engine.NO_CLIP, q.flags))
+        } else {
+            let ca = mix_color(c_foot, c_top, ui.clamp01(-q.ay * inv_cap))
+            let cb = mix_color(c_foot, c_top, ui.clamp01(-q.by * inv_cap))
+            let cc = mix_color(c_foot, c_top, ui.clamp01(-q.cy * inv_cap))
+            st.tri(ui.engine.tri_inst(pa.0, pa.1, pb.0, pb.1, pc.0, pc.1, ca, cb, cc, alpha, ui.engine.NO_CLIP, q.flags))
+        }
+    }
+}
+
+/// Draws every cluster of `l` at `at`, sampling `pose_fn(index, count)` for each cluster.
+pub fn DisplayLine.draw_with(l: DisplayLine, mut st: Stage, at: DisplaySpot, pose_fn: (u64, u64) -> GlyphPose) {
+    let n = l.layout.clusters.len()
+    if n == 0 || at.alpha <= 0.003 || at.scale <= 0.0 { return }
+    let left = l.left_x(at)
+    for i in 0..n {
+        let cx = left + l.cluster_mid_x(i) * at.scale
+        let pose = pose_fn(i, n)
+        l.draw_glyph(mut st, i, DisplaySpot { x: cx, ..at }, pose)
+    }
+}
+
+/// Draws `l` at rest at `at`.
+pub fn DisplayLine.draw(l: DisplayLine, mut st: Stage, at: DisplaySpot) {
+    l.draw_with(mut st, at) { _, _ => GlyphPose.identity() }
+}
