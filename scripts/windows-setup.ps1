@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $WorkspaceFile)) {
 
 # Pinned upstream artifacts. Keep Blood source SHA-256 in sync with
 # EXPECTED_SRC_SHA256 in scripts/install-toolchain.sh and bloodPkg.source.sha256 in thorn.js.
-$BloodVersion   = '0.0.23'
+$BloodVersion   = '0.0.24'
 $BloodShaFile   = Join-Path $Root 'scripts\BLOOD_SHA'
 if (-not (Test-Path -LiteralPath $BloodShaFile)) {
     throw "windows-setup: missing $BloodShaFile"
@@ -42,8 +42,8 @@ if ($BloodSha -notmatch '^[0-9a-f]{40}$') {
 $BloodSha9      = $BloodSha.Substring(0, 9)
 $BloodRepo      = if ([string]::IsNullOrWhiteSpace($env:BLOODSHOT_TOOLCHAIN_REPO)) { 'anomalyco/blood' } else { $env:BLOODSHOT_TOOLCHAIN_REPO.Trim() }
 $BloodZipName   = "blood-$BloodVersion-windows-x86_64.zip"
-$BloodZipSha256 = '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc'
-$BloodSrcSha256 = 'c60354962c04f70e8a442c07977edf244d5383e2d626469df023f9e4fc55b4f9'
+$BloodZipSha256 = '4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2'
+$BloodSrcSha256 = '8e19020cbab9370e42d8beb592cdd8453f30293e68ab4d5a31d6443ec38274bd'
 
 $PinnedWgpuVersion = 'v29.0.1.1'
 $PinnedWgpuSha256  = '7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132'

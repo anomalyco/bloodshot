@@ -16,7 +16,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
 - **Commands:** `./scripts/bloodshot help`. **Films:** `./scripts/bloodshot list`.
   **Catalog:** `./scripts/bloodshot catalog "<query>" --json` searches recipes, signatures, CLI
   commands, and film examples. [Film, editing and tracking guides](docs/).
-- **Language:** Blood `0.0.23` (pinned in [scripts/install-toolchain.sh](scripts/install-toolchain.sh) and [scripts/BLOOD_SHA](scripts/BLOOD_SHA); `priv`, `let`, `@derive(Copy)`). A primitive's
+- **Language:** Blood `0.0.24` (pinned in [scripts/install-toolchain.sh](scripts/install-toolchain.sh) and [scripts/BLOOD_SHA](scripts/BLOOD_SHA); `priv`, `let`, `@derive(Copy)`). A primitive's
   contract is the `///` header of its file.
 - **Security:** [.github/SECURITY.md](.github/SECURITY.md).
 
@@ -51,7 +51,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   `src/package.blood` includes `src/examples/**/*.blood` (covering empty groups and multi-file
   subfolders without manifest edits); a new top-level group joins `EXAMPLE_GROUPS` in `scripts/bloodshot`.
 - **Pure frames.** No wall clock, unseeded randomness, or cross-frame state in `draw`.
-- **`pkg/` is read-only.** Its 15 packages match `scripts/BLOOD_SHA`. Make library changes
+- **`pkg/` is read-only.** Its 16 packages match `scripts/BLOOD_SHA`. Make library changes
   upstream. Reserve `./scripts/bloodshot sync` for a matching Blood checkout: it replaces
   the packages and resets the stores.
 
@@ -109,14 +109,14 @@ Summary of the core rules (full guides live in `skills/bloodshot/references/`).
 ## Worktrees, builds and renders
 
 - **Toolchain.** On macOS arm64 and Linux x86-64, run `./scripts/bloodshot setup` in a fresh
-  checkout or worktree. It installs the pinned Blood `0.0.23` compiler, its standard library and the
+  checkout or worktree. It installs the pinned Blood `0.0.24` compiler, its standard library and the
   workspace packages at `scripts/BLOOD_SHA`. See [setup](docs/setup.md) for prerequisites, overrides, Windows and recovery.
 - **Linked worktrees.** To reuse a matching installation, copy `pkg/` as real files
   (`cp -cR <main>/pkg pkg` on macOS or `cp -a <main>/pkg pkg` on Linux), and export
-  `BLOOD_BIN=<main>/.toolchain/blood-0.0.23-$(cut -c1-9 scripts/BLOOD_SHA)/bin/blood` and
-  `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.23-$(cut -c1-9 scripts/BLOOD_SHA)/bin/std-store` (or
-  `<main>/.blood/std-store` for `sync`-populated checkouts). Blood 0.0.23 stores workspace
-  caches under `<cache>/v1/ws/<key>/f36/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
+  `BLOOD_BIN=<main>/.toolchain/blood-0.0.24-$(cut -c1-9 scripts/BLOOD_SHA)/bin/blood` and
+  `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.24-$(cut -c1-9 scripts/BLOOD_SHA)/bin/std-store` (or
+  `<main>/.blood/std-store` for `sync`-populated checkouts). Blood 0.0.24 stores workspace
+  caches under `<cache>/v1/ws/<key>/f37/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
 - **Builds & remote renders.** `verify`, `strip`, `beats`, and `render` rebuild incrementally and
   notice timestamp-preserving edits. `target/<film>` is a standalone macOS executable; copy it
   with its referenced assets (preserving repo-relative paths) to run on another compatible Mac.

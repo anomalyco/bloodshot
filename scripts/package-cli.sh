@@ -80,7 +80,7 @@ if [[ "$TARGET" == "windows-x64" ]]; then
 else
   bash "$ROOT/scripts/install-toolchain.sh"
   BLOOD_SHA="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
-  TC="$ROOT/.toolchain/blood-0.0.23-${BLOOD_SHA:0:9}"
+  TC="$ROOT/.toolchain/blood-0.0.24-${BLOOD_SHA:0:9}"
   BLOOD="$TC/bin/blood"
   export BLOOD_STD_STORE="$TC/bin/std-store"
 
