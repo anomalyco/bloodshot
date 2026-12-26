@@ -318,7 +318,8 @@ static bool encode_viewer_ids(id<MTLCommandBuffer> cb, Accel tree, const BsTrace
 
 static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
                          id<MTLBuffer> descs, NSUInteger count, char *err, size_t cap) {
-    if (!bs_metal_finish(cb, what, err, cap)) { bs_trace_spheres_invalidate(); return false; }
+    if (!bs_metal_finish(cb, what, err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
+    if (!strip_verify_pending(err, cap)) { bs_trace_spheres_invalidate(); return false; }
     if (built && descs) {
         NSUInteger bytes = count * sizeof(MTLAccelerationStructureInstanceDescriptor);
         NSData *copy = [NSData dataWithBytes:descs.contents length:bytes];
@@ -332,6 +333,7 @@ static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
 
 static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop, bool warm,
                      uint32_t w, uint32_t h, char *err, size_t cap) {
+    strip_clear_pending();
     const float *c = frame->camera;
     unsigned moving = bs_traversal(frame);
     bool temporal = c[BS_CAM_HISTORY_COUNT]>0;

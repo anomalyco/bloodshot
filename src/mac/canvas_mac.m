@@ -18,6 +18,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
@@ -91,6 +92,34 @@ static void cv_wrote(id<MTLTexture> dst, id<MTLTexture> av_dst, id<MTLTexture> _
     *cur = nil;
 }
 
+static void cv_mark_linear_receipt(const BsDualTex *t, uint32_t w, uint32_t h) {
+    uint8_t *base = (uint8_t *)t->buf.contents;
+    const uint32_t xs[2] = { 0u, w - 1u };
+    const uint32_t ys[2] = { 0u, h - 1u };
+    for (unsigned yi = 0u; yi < 2u; ++yi)
+        for (unsigned xi = 0u; xi < 2u; ++xi)
+            base[(size_t)ys[yi] * t->bpr + (size_t)xs[xi] * 4u + 3u] = 0u;
+}
+
+static bool cv_verify_linear_receipt(const BsDualTex *t, uint32_t w, uint32_t h) {
+    const uint8_t *base = (const uint8_t *)t->buf.contents;
+    const uint32_t xs[2] = { 0u, w - 1u };
+    const uint32_t ys[2] = { 0u, h - 1u };
+    for (unsigned yi = 0u; yi < 2u; ++yi) {
+        for (unsigned xi = 0u; xi < 2u; ++xi) {
+            if (base[(size_t)ys[yi] * t->bpr + (size_t)xs[xi] * 4u + 3u] != 255u) {
+                if (!bs_cv_err[0]) {
+                    snprintf(bs_cv_err, sizeof(bs_cv_err),
+                             "GPU canvas linear resolve left (%u,%u) unwritten (%ux%u)",
+                             xs[xi], ys[yi], w, h);
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool cv_select_isolation(id<MTLCommandBuffer> cb, uint32_t group) {
     return bs_isolation_select(&g_cv, group, cb, bs_cv_err, sizeof(bs_cv_err));
 }
@@ -134,10 +163,16 @@ static bool cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTL
         }
         if (emits) {
             id<MTLTexture> dst = av_dst ? av_dst : g_cv.alt.unorm;
+            // cinema_resolve with CN_LINEAR=1 writes alpha 255 to every pixel of a 1-mip BGRA8 target.
+            // Seed the four corners to alpha 0 while alt is idle so finish catches a partial dispatch.
+            const bool mark = w > 0u && h > 0u && dst == g_cv.alt.unorm && !run_lens &&
+                              !g_replay.batch && !g_replay.inflight;
+            if (mark) cv_mark_linear_receipt(&g_cv.alt, w, h);
             bool separated = g_cv.trace.count && !g_cv.trace.camera[65] && g_cv.trace.camera[66] > 0;
             if (!bs_cinema_encode_tex(cb, plate, ink, dst, w, h, g_cv.cinema_params, g_cv.cinema_seed,
                                       separated, NULL, bs_cv_err, sizeof(bs_cv_err))) return false;
             cv_wrote(dst, av_dst, &cur, &in_av);
+            if (mark) g_cv.linear_receipt = true;
         }
     } else if (g_cv.blur_on) {
         id<MTLTexture> dst = !blur_last ? nil : ((av_dst && !run_cinema) ? av_dst : g_cv.alt.unorm);
@@ -337,8 +372,12 @@ bool bs_cv_completed_locked(void) {
         [cb waitUntilCompleted];
         state = cb.status;
     }
-    if (state != MTLCommandBufferStatusCompleted) {
-        if (!bs_cv_err[0]) bs_err_set_ns(bs_cv_err, sizeof(bs_cv_err), "GPU canvas flush failed", cb.error);
+    if (state != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        if (!bs_cv_err[0]) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "GPU canvas flush failed (status=%lu)", (unsigned long)state);
+            bs_err_set_ns(bs_cv_err, sizeof(bs_cv_err), msg, cb.error);
+        }
         g_cv.step_ok = false;
     }
     return g_cv.step_ok;
@@ -375,6 +414,7 @@ void bs_cv_end_frame_locked(bool ok) {
     g_cv.av = (BsAvTarget){0};
     g_cv.isolation.active = g_cv.isolation.armed = 0;
     g_cv.mattes.count = 0;  // also called by begin, including after an aborted sample
+    g_cv.linear_receipt = false;
     g_cv.mode = BS_CV_IDLE;
 }
 
@@ -637,6 +677,9 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_finish(void) {
             // A skipped final layer still owes the shutter its tails.
             if (!g_replay.batch) g_replay.batch = [bs_metal_queue() commandBuffer];
             ok = g_replay.batch && cv_encode_tails(g_replay.batch, nil, nil) && bs_cv_submit_locked();
+        }
+        if (ok && g_cv.linear_receipt && !cv_verify_linear_receipt(&g_cv.frame, g_cv.width, g_cv.height)) {
+            ok = false;
         }
         if (!ok) {
             g_cv.step_ok = false;

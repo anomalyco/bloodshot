@@ -18,8 +18,8 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_read_preview(uint8_t *out, uint64_t l
                                                         uint32_t crop_w, uint32_t crop_h) {
     const MTLRegion crop = MTLRegionMake2D(x, y, crop_w, crop_h);
     pthread_mutex_lock(&bs_cv_mu);
-    bool ok = !g_replay.draw && g_cv.step_ok && g_cv.frame.buf && g_cv.width == w && g_cv.height == h &&
-              bs_cv_submit_locked();
+    bool ok = !g_replay.draw && !g_cv.linear_receipt && g_cv.step_ok && g_cv.frame.buf &&
+              g_cv.width == w && g_cv.height == h && bs_cv_submit_locked();
     if (!ok) bs_cv_fail("GPU canvas has no completed frame to read");
     else ok = bs_dual_tex_download(&g_cv.frame, out, len, dst_w, dst_h, crop, bs_cv_err, sizeof(bs_cv_err));
     pthread_mutex_unlock(&bs_cv_mu);
