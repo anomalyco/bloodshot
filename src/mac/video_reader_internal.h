@@ -1,6 +1,7 @@
 #pragma once
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 
 #define BS_VIDEO_SLOTS 32u
@@ -42,6 +43,8 @@ __attribute__((visibility("hidden")))
     uint32_t orientation, display_width, display_height;
     VTPixelRotationSessionRef rotation;
     CVPixelBufferPoolRef pool;
+    CVPixelBufferPoolRef gbr_pool;
+    os_unfair_lock gbr_lock;
     NSDictionary *pool_limits;
     CVPixelBufferRef rotated;
     uint32_t rotated_index, rotated_flags;
@@ -56,7 +59,7 @@ __attribute__((visibility("hidden")))
     uint32_t used;
     atomic_int decode_error;
     bool failed;
-    bool has_alpha, premultiplied, has_inter;
+    bool has_alpha, premultiplied, has_inter, gbr_444;
 }
 @end
 
