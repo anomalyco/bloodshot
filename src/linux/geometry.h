@@ -18,12 +18,8 @@ typedef struct {
   WGPUTexture plate;
 } Geometry;
 enum { Filtered = 2048 }; // WGSL filtered layer source
-#ifdef _WIN32
-static _Thread_local Geometry geometry;
-#else
 static _Thread_local Geometry drawings[ChildMax+1];
 #define geometry (drawings[selected])
-#endif
 static void clear_jobs(void) {
   for (unsigned i = 0; i < geometry.count; i++)
     free(geometry.jobs[i].vertices);
