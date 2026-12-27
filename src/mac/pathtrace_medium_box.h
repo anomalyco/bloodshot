@@ -1,6 +1,6 @@
 // Host-side check for index-matched (ior == 1) Medium3D box hulls eligible for
 // analytic ray-vs-OBB traversal instead of TLAS triangle hits.
-// Included once from pathtrace_material_mac.m (matching pathtrace_ties.h).
+// Included once from pathtrace_medium_mac.m (matching pathtrace_ties.h).
 #pragma once
 
 static inline bool bs_basis_is_orthogonal(simd_float3 x, simd_float3 y, simd_float3 z) {

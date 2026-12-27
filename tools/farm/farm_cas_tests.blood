@@ -1,0 +1,261 @@
+/// Hermetic CAS, integrity, manifest deny-list, and SSH ControlMaster tests for `tools/farm`.
+namespace farm
+
+test "farm: strict PNG and EXR validation and sidecar sha256" {
+    provide { std.sys.Host } {
+        let td = make_test_dir("integrity")?
+        defer remove_tree_quiet(td)
+
+        let png = sample_png_bytes()
+        assert is_valid_png_bytes(png.view_of())
+        // Valid 8-byte magic + IHDR, truncated before IEND (old validator used to accept this!).
+        let trunc_png = png.slice(0, 33)
+        assert !is_valid_png_bytes(trunc_png.view_of())
+        // Truncated 1 byte inside IEND CRC.
+        let trunc_iend = png.slice(0, png.len() - 1)
+        assert !is_valid_png_bytes(trunc_iend.view_of())
+        // Trailing garbage after IEND.
+        let trail_png = png.clone()
+        trail_png.push(0u8)
+        assert !is_valid_png_bytes(trail_png.view_of())
+        // Header-only 8-byte magic.
+        assert !is_valid_png_bytes(PNG_MAGIC)
+
+        let p_ok = "$td/ok.png"
+        let p_trunc = "$td/trunc.png"
+        std.sys.Fs.write(p_ok, png)?
+        std.sys.Fs.write(p_trunc, trunc_png)?
+        assert is_valid_png_file(p_ok)
+        assert !is_valid_png_file(p_trunc)
+
+        // Optional .sha256 sidecar: matching passes, mismatching or malformed fails.
+        let good_hash = sha256_file(p_ok)?
+        std.sys.write_text("$p_ok.sha256", "$good_hash  ok.png\n")?
+        assert is_valid_png_file(p_ok)
+        std.sys.write_text("$p_ok.sha256", "0000000000000000000000000000000000000000000000000000000000000000\n")?
+        assert !is_valid_png_file(p_ok)
+        std.sys.write_text("$p_ok.sha256", "not-a-hash\n")?
+        assert !is_valid_png_file(p_ok)
+
+        // EXR validation: valid, truncated header, truncated body, empty header, bad magic.
+        let exr = sample_exr_bytes()
+        assert is_valid_exr_bytes(exr.view_of())
+        let exr_short = exr.slice(0, 40)
+        assert !is_valid_exr_bytes(exr_short.view_of())
+        // Valid header + terminator (75 bytes) but truncated before scanline block.
+        let exr_hdr_only = exr.slice(0, 75)
+        assert !is_valid_exr_bytes(exr_hdr_only.view_of())
+        // Valid header + offset table + truncated chunk header (missing 1 byte of 8-byte header).
+        let exr_bad_body = exr.slice(0, 88)
+        assert !is_valid_exr_bytes(exr_bad_body.view_of())
+        // Empty header (immediate NUL terminator) padded to >= 64 bytes.
+        let empty_hdr = std.bytes.Bytes.new()
+        empty_hdr.push_bytes(EXR_MAGIC)
+        empty_hdr.push_u32_le(2u32)
+        for _ in 0..72u64 { empty_hdr.push_byte(0u8) }
+        let empty_vec = std.bytes.Bytes.into_vec(move empty_hdr)
+        assert !is_valid_exr_bytes(empty_vec.view_of())
+
+        let e_ok = "$td/frame_000000.exr"
+        let e_trunc = "$td/frame_000001.exr"
+        std.sys.Fs.write(e_ok, exr)?
+        std.sys.Fs.write(e_trunc, exr_hdr_only)?
+        assert is_valid_exr_file(e_ok)
+        assert !is_valid_exr_file(e_trunc)
+
+        // Resume in EXR and PngAndExr modes.
+        let exr_fp = compute_job_fingerprint("aa", .Stills, .Exr, [])
+        write_job_sidecar(e_ok, exr_fp)?
+        let (ep, es) = filter_resumed_frames([0, 1, 2], td, .Some(exr_fp), .Stills, .Exr)
+        assert u64_vec_eq(es.view_of(), [0])
+        assert u64_vec_eq(ep.view_of(), [1, 2])
+
+        let both_fp = compute_job_fingerprint("aa", .Stills, .PngAndExr, [])
+        std.sys.Fs.write("$td/frame_000000.png", png)?
+        write_job_sidecar(e_ok, both_fp)?
+        write_job_sidecar("$td/frame_000000.png", both_fp)?
+        let (bp, bs) = filter_resumed_frames([0, 1], td, .Some(both_fp), .Stills, .PngAndExr)
+        assert u64_vec_eq(bs.view_of(), [0])
+        assert u64_vec_eq(bp.view_of(), [1])
+
+        // Verified EXR tar extraction accepts valid EXR and rejects truncated EXR.
+        let exr_out = "$td/exr-out"
+        let bad_exr_tar = "$td/bad_exr.tar"
+        write_single_entry_tar(bad_exr_tar, "f0.exr", exr_bad_body.view_of(), '0')?
+        let ef = try {
+            extract_verified_batch_tar(bad_exr_tar, expected_batch_outputs([0], exr_out, .Stills, .Exr).view_of(), "r1")?; false
+        } catch {
+            Error { .. } => true
+        }
+        assert ef
+        let good_exr_tar = "$td/good_exr.tar"
+        write_single_entry_tar(good_exr_tar, "f0.exr", exr.view_of(), '0')?
+        extract_verified_batch_tar(good_exr_tar, expected_batch_outputs([0], exr_out, .Stills, .Exr).view_of(), "r1")?
+        assert is_valid_exr_file("$exr_out/frame_000000.exr")
+    }
+}
+
+test "farm: CAS manifest diff, incompressible skip, cache path, and ControlMaster" {
+    // Incompressible extensions.
+    let incomp: [str; 13] = [
+        "a.png", "a.JPG", "a.jpeg", "a.exr", "a.hdr", "a.mp4", "a.mov",
+        "a.gz", "a.zst", "a.zip", "a.webp", "a.flac", "a.ogg",
+    ]
+    for i in 0..incomp.len { assert is_incompressible_path(incomp[i]) }
+    assert !is_incompressible_path("bin/film")
+    assert !is_incompressible_path("work/assets/mesh.obj")
+    assert !is_incompressible_path("work/assets/scene.json")
+
+    let h1 = sha256_str("one")
+    let h2 = sha256_str("two")
+    let h3 = sha256_str("three")
+    let e_png = CasEntry { sha256: h1.clone(), size: 100_000, relpath: "work/assets/a.png", mode: 0o644, local_path: "/x/a.png" }
+    let e_exr = CasEntry { sha256: h2.clone(), size: 500_000, relpath: "work/assets/b.exr", mode: 0o644, local_path: "/x/b.exr" }
+    let e_bin = CasEntry { sha256: h3.clone(), size: 50_000, relpath: "bin/film", mode: 0o755, local_path: "/x/film" }
+    let e_dup = CasEntry { sha256: h1.clone(), size: 100_000, relpath: "work/assets/a_copy.png", mode: 0o644, local_path: "/x/a.png" }
+
+    assert !choose_cas_compression([cas_entry_clone(e_png), cas_entry_clone(e_exr)])
+    assert !choose_cas_compression([cas_entry_clone(e_exr), cas_entry_clone(e_bin)])
+    assert choose_cas_compression([cas_entry_clone(e_bin)])
+
+    let entries: Vec<CasEntry> = [e_bin, e_png, e_exr, e_dup]
+    assert count_unique_cas_blobs(entries.view_of()) == 3
+    let txt = format_cas_manifest(entries.view_of())?
+    assert txt.contains("$h3\t50000\tbin/film\t0755\n")
+    assert txt.contains("$h1\t100000\twork/assets/a.png\t0644\n")
+
+    // Duplicate missing hash is deduplicated; unknown hash is rejected.
+    let missing = parse_missing_hashes("$h1\n$h1\n", entries.view_of())?
+    assert missing.len() == 1 && missing[0] == h1
+    let picked = select_missing_blobs(entries.view_of(), missing.view_of())
+    assert picked.len() == 1 && picked[0].sha256 == h1
+    let unknown = sha256_str("unknown")
+    let bad_u = try { let _ = parse_missing_hashes("$unknown\n", entries.view_of())?; false } catch { Error { .. } => true }
+    assert bad_u
+
+    // Remote cache validation and safe ~ expansion.
+    assert validate_remote_cache("~/.cache/bloodshot/cas")? == "~/.cache/bloodshot/cas"
+    assert validate_remote_cache("/tmp/bs-cas")? == "/tmp/bs-cas"
+    assert validate_remote_cache("/Volumes/Scratch/bloodshot-cas")? == "/Volumes/Scratch/bloodshot-cas"
+    assert remote_cache_shell_expr("~/.cache/bloodshot/cas") == r#""$HOME"/.cache/bloodshot/cas"#
+    let bad_c: [str; 6] = ["", "~", "~/../etc", "/etc/cas/x", "/tmp", "/tmp/a;id"]
+    for i in 0..bad_c.len {
+        let f = try { let _ = validate_remote_cache(bad_c[i])?; false } catch { Error { .. } => true }
+        assert f
+    }
+
+    // SSH ControlMaster options and short socket path (< 104 bytes for macOS sun_path).
+    let w = WorkerSpec { name: "n1", host: "mac-01.example", user: .Some("render"), port: 22 }
+    let ctl_path = ssh_control_path("/tmp/bsf-0123456789", w)
+    assert ctl_path.len() < 60
+    let sargs = build_ssh_base_args(w, .None, 10, "accept-new", .None, .Some("/tmp/bsf-0123456789"))
+    assert str_in("ControlMaster=auto", sargs.view_of())
+    assert str_in("ControlPersist=60s", sargs.view_of())
+    assert str_in("ControlPath=$ctl_path", sargs.view_of())
+}
+
+test "farm: manifest, asset-dir, and auto-assets enforce secret deny-list" {
+    provide { std.sys.Host } {
+        let root = make_test_dir("auto-assets")?
+        defer remove_tree_quiet(root)
+        mkdir_all("$root/assets/tex")?
+        mkdir_all("$root/target")?
+        std.sys.Fs.write("$root/assets/tex/wood.png", sample_png_bytes())?
+        std.sys.write_text("$root/target/voice.wav", "RIFF")?
+        std.sys.write_text("$root/assets/.env", "SECRET=1")?
+        std.sys.write_text("$root/assets/key.pem", "PEM")?
+
+        // Line manifest and JSON manifest.
+        let m_txt = "$root/list.txt"
+        std.sys.write_text(m_txt, "# comment\n\nassets/tex/wood.png\n")?
+        assert str_vec_eq(load_asset_manifest(m_txt)?.view_of(), ["assets/tex/wood.png"])
+        let m_json = "$root/list.json"
+        std.sys.write_text(m_json, r#"["assets/tex/wood.png", "assets/.env"]"#)?
+        let bad_items = load_asset_manifest(m_json)?
+        let blocked_m = try { let _ = resolve_assets(root, bad_items.view_of(), true)?; false } catch { Error { .. } => true }
+        assert blocked_m
+
+        // --asset-dir rejects files.
+        let bad_dir = try { let _ = validate_asset_dirs(root, ["assets/tex/wood.png"])?; false } catch { Error { .. } => true }
+        assert bad_dir
+        assert validate_asset_dirs(root, ["assets/tex"])?.len() == 1
+
+        // Source scan ignores comments, interpolations, and missing files; skips audio unless allow_audio.
+        let film = "$root/film.blood"
+        let src = r#"// "assets/commented.png"
+let a = "assets/tex/wood.png"
+let b = "assets/tex/missing.png"
+let c = "assets/tex/$dyn.png"
+let v = "target/voice.wav"
+"#
+        std.sys.write_text(film, src)?
+        let no_aud = discover_auto_assets(root, film, false)?
+        assert str_vec_eq(no_aud.view_of(), ["assets/tex/wood.png"])
+        let with_aud = discover_auto_assets(root, film, true)?
+        assert str_vec_eq(with_aud.view_of(), ["assets/tex/wood.png", "target/voice.wav"])
+        let res_aud = resolve_assets(root, with_aud.view_of(), true)?
+        assert res_aud.len() == 2
+
+        // Secret literals in source are strictly blocked.
+        let bad_film1 = "$root/bad1.blood"
+        std.sys.write_text(bad_film1, r#"let s = "assets/.env""#)?
+        let b1 = try { let _ = discover_auto_assets(root, bad_film1, true)?; false } catch { Error { .. } => true }
+        assert b1
+        let bad_film2 = "$root/bad2.blood"
+        std.sys.write_text(bad_film2, r#"let s = "assets/key.pem""#)?
+        let b2 = try { let _ = discover_auto_assets(root, bad_film2, true)?; false } catch { Error { .. } => true }
+        assert b2
+    }
+}
+
+test "farm: ensure_ssh_control_dir reuses only owned mode-0700 non-symlink dirs" {
+    assert control_dir_stat_ok(std.sys.FileKind.Dir, 0o040700u16, 1000u32, .Some(1000u32))
+    assert !control_dir_stat_ok(std.sys.FileKind.Dir, 0o040700u16, 1001u32, .Some(1000u32))
+    assert !control_dir_stat_ok(std.sys.FileKind.Dir, 0o040700u16, 0u32, .None)
+    assert !control_dir_stat_ok(std.sys.FileKind.Dir, 0o040755u16, 1000u32, .Some(1000u32))
+    assert !control_dir_stat_ok(std.sys.FileKind.Dir, 0o040750u16, 1000u32, .Some(1000u32))
+    assert !control_dir_stat_ok(std.sys.FileKind.Dir, 0o040707u16, 1000u32, .Some(1000u32))
+    assert !control_dir_stat_ok(std.sys.FileKind.Symlink, 0o120700u16, 1000u32, .Some(1000u32))
+    assert !control_dir_stat_ok(std.sys.FileKind.File, 0o100700u16, 1000u32, .Some(1000u32))
+
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host } {
+        let root = make_test_dir("ssh-ctl")?
+        defer remove_tree_quiet(root)
+
+        // Fresh 0700 directory is created and reused on the next call.
+        let first = ensure_ssh_control_dir_in(root, .Some("/home/alice"), "r1")?
+        let second = ensure_ssh_control_dir_in(root, .Some("/home/alice"), "r2")?
+        assert first == second && is_safe_control_dir(first)
+
+        // Loose permissions (0755) are rejected in favor of a fresh 0700 directory.
+        let loose_tag = slice_str(sha256_str("/home/loose"), 0, 10)
+        let loose = std.path.join(root, "bsf-$loose_tag")
+        std.sys.Fs.create_dir_mode(loose, 0o700u32)?
+        chmod_file(loose, 0o755u32)?
+        assert !is_safe_control_dir(loose)
+        let loose_got = ensure_ssh_control_dir_in(root, .Some("/home/loose"), "r3")?
+        assert loose_got != loose && is_safe_control_dir(loose_got)
+
+        // Symlink pointing at a valid 0700 directory is rejected.
+        let real_target = std.path.join(root, "real-target")
+        std.sys.Fs.create_dir_mode(real_target, 0o700u32)?
+        let link_tag = slice_str(sha256_str("/home/link"), 0, 10)
+        let link = std.path.join(root, "bsf-$link_tag")
+        std.sys.Fs.symlink(real_target, link)?
+        assert !is_safe_control_dir(link)
+        let link_got = ensure_ssh_control_dir_in(root, .Some("/home/link"), "r4")?
+        assert link_got != link && is_safe_control_dir(link_got)
+
+        // Regular file at the candidate path is rejected.
+        let file_tag = slice_str(sha256_str("/home/file"), 0, 10)
+        let file_path = std.path.join(root, "bsf-$file_tag")
+        std.sys.write_text(file_path, "x")?
+        assert !is_safe_control_dir(file_path)
+        let file_got = ensure_ssh_control_dir_in(root, .Some("/home/file"), "r5")?
+        assert file_got != file_path && is_safe_control_dir(file_got)
+
+        // Foreign-owned / world-accessible root directory is never considered safe.
+        assert !is_safe_control_dir("/")
+    }
+}

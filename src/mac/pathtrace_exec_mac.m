@@ -272,14 +272,16 @@ static bool encode_viewer_ids(id<MTLCommandBuffer> cb, Accel tree, const BsTrace
     return bs_metal_dispatch(ce, w, h);
 }
 
+static double elapsed_ms(struct timespec t0) {
+    struct timespec t1 = {0};
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+}
+
 static id<MTLCommandBuffer> timed_flush(id<MTLCommandBuffer> cb, const char *what,
                                         struct timespec t0, double *ms, char *err, size_t cap) {
     if (!bs_metal_finish(cb, what, err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return nil; }
-    if (ms) {
-        struct timespec t1 = {0};
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        *ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
-    }
+    if (ms) *ms = elapsed_ms(t0);
     id<MTLCommandBuffer> next = [bs_metal_queue() commandBuffer];
     if (!next) bs_err_set(err, cap, "Scene3D command buffer unavailable");
     return next;
@@ -303,6 +305,10 @@ static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
 
 bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop, bool warm,
                               BsMergePlan *merge, uint32_t w, uint32_t h, char *err, size_t cap) {
+    const bool gpuInfo = !warm && getenv("BLOODSHOT_GPU_INFO") != NULL;
+    double setupMs = 0.0, blasMs = 0.0, accelMs = 0.0, photonMs = 0.0, airMs = 0.0;
+    struct timespec stageT0 = {0};
+    if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
     sync_bank();
     strip_clear_pending();
     BsSharedTex *output = plate;
@@ -401,17 +407,17 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     bs_maps_set_mat_ext(frame->matExt.buf);
     bs_maps_set_mediums(frame->mediums.buf);
     bs_maps_set_light_tree(frame->lightTree);
-    if (!bs_trace_distill(frame,vertices,indices,err,cap) ||
-        !bs_fire_canopy(cb,frame,indices,meshes,vertices.length/32,err,cap) ||
+    if (!bs_trace_distill(frame,vertices,indices,err,cap)) return false;
+    if (gpuInfo) { setupMs = elapsed_ms(stageT0); clock_gettime(CLOCK_MONOTONIC, &stageT0); }
+    if (!bs_fire_canopy(cb,frame,indices,meshes,vertices.length/32,err,cap) ||
         !bs_groom_expand(cb,frame,vertices,indices,meshes,err,cap) ||
         !bs_trace_spheres_prepare(cb,frame,err,cap)) return false;
+    if (gpuInfo && (frame->burnMeshes || frame->groomIndices || frame->spheres.totalCount > 0u) &&
+        !(cb = timed_flush(cb, "Scene3D BLAS", stageT0, &blasMs, err, cap))) return false;
     bool staticTree = !moving && ((!frame->burnMeshes && !frame->groomIndices) || frame->groomStaticToken != 0u);
     const char *noTlas = getenv("BLOODSHOT_NO_TLAS_CACHE");
     bool useTlasCache = staticTree && !(noTlas && noTlas[0]!='\0' && strcmp(noTlas,"0")!=0);
     NSUInteger descBytes = frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor);
-    const bool gpuInfo = !warm && getenv("BLOODSHOT_GPU_INFO") != NULL;
-    double accelMs = 0.0, photonMs = 0.0, airMs = 0.0;
-    struct timespec stageT0 = {0};
     Accel tree = nil, saveTlas = nil;
     if (useTlasCache && cachedTlas && cachedTlasGen == geomGen &&
         cachedTlasGroomToken == frame->groomStaticToken && cachedTlasCount == frame->count &&
@@ -580,8 +586,9 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     if (traceIds && !encode_viewer_ids(cb,tree,frame,moving,w,h,err,cap)) return false;
     if (frame->detail2x && !detail_resolve(cb,output,frame->primary,guideOutput,err,cap)) return false;
     if (!finish_plate(cb,"Scene3D plate",saveTlas,frame->descriptors,frame->count,frame->groomStaticToken,err,cap)) return false;
-    if (gpuInfo && (accelMs > 0.0 || photons || air))
-        fprintf(stderr, "trace: stages accel_ms=%.2f photon_ms=%.2f air_ms=%.2f\n", accelMs, photonMs, airMs);
+    if (gpuInfo)
+        fprintf(stderr, "trace: stages setup_ms=%.2f blas_ms=%.2f accel_ms=%.2f photon_ms=%.2f air_ms=%.2f\n",
+                setupMs, blasMs, accelMs, photonMs, airMs);
     if (wantIds) { viewerIdW = w; viewerIdH = h; }
     return !aov.mask || bs_trace_aov_write(&aov,(uint32_t)c[BS_CAM_SAMPLE_TICK],err,cap);
 }
