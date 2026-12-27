@@ -93,32 +93,16 @@ counts as a miss at 3 px. Median and p90 are conditional on predictions;
 errors over 10 px are counted against all targets. Compare within a recording:
 a 3 px radius is different at 640×512 and 1224×1024.
 
-### Reproduce
+### Reproduce (historical)
 
-Use Python 3.14, NumPy 2.5.5, OpenCV 5.1.0, PyTorch 2.15, torchvision 0.29
-and einops. See [model checkout and weights](cloth-correspondence.md).
-The paired run uses identical network observations (standard, 512², MPS,
-step 6), motion measurements and initial solve for each comparison. Below,
-rerun both from source without a cache, keeping each prediction directory
-separate. The script refuses to overwrite predictions.
+> **Historical note:** The pre-migration `bench-cloth` and `bench-cloth-davis` harnesses (and the legacy `scripts/project` solver) were removed when the repository moved to pure Blood. The runnable commands below are retired; check out the historical commit to replay them.
 
-```sh
-mkdir -p target/before
-git archive 6c761ff scripts/project | tar xf - -C target/before
-cp scripts/bench-cloth.py target/before/scripts/
-for split in dev test; do
-  for version in before after; do
-    script=scripts/bench-cloth.py
-    if [ "$version" = before ]; then script=target/before/$script; fi
-    python3 -B "$script" target/dot "target/$version/predictions" --split "$split" \
-      --alltracker ../alltracker --weights standard.pth --device mps
-  done
-  for version in before after; do
-    python3 -B scripts/bench-cloth.py target/dot "target/$version/predictions" \
-      --split "$split" --score
-  done
-done
-```
+Recorded with NumPy 2.5.5, OpenCV 5.1.0, PyTorch 2.15, torchvision 0.29
+and einops (see [model checkout and weights](cloth-correspondence.md)).
+The paired run compared baseline `6c761ff` against the revised solver across
+the `dev` and `test` splits using identical network observations (standard,
+512², MPS, step 6), motion measurements and initial solve, writing separate
+prediction directories before scoring with `--score`.
 
 ## Development results
 
@@ -202,22 +186,11 @@ predictions on visible targets, not all returned positions. The script
 also prints conditional median and p90. The 17 annotated IDs are a
 stress test, not a representative estimate of performance on clothing.
 
-Download the [December 2022 release](https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip).
-The script checks the release digest, reads one movie at a time and skips
-annotation payloads when predicting. Using the baseline copy above:
-
-```sh
-cp scripts/bench-cloth-davis.py target/before/scripts/
-for version in before after; do
-  script=scripts/bench-cloth-davis.py
-  if [ "$version" = before ]; then script=target/before/$script; fi
-  python3 -B "$script" target/tapvid_davis.zip "target/$version/davis" \
-    --alltracker ../alltracker --weights standard.pth --device mps
-done
-python3 -B scripts/bench-cloth-davis.py target/tapvid_davis.zip target/before/davis --score
-python3 -B scripts/bench-cloth-davis.py target/tapvid_davis.zip target/after/davis \
-  --score --compare target/before/davis
-```
+Using the [December 2022 release](https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip),
+the historical `bench-cloth-davis` harness (since removed) checked the
+release digest, read one movie at a time, skipped annotation payloads when
+predicting on MPS against baseline `6c761ff`, and then scored both runs
+with `--score` and `--compare`.
 
 ## What happens on the production shots
 
@@ -248,7 +221,7 @@ marker truth. In particular, the striped color key admits a moving blue cuff.
   median discrepancy. None now has a prediction. No accuracy claim.
 - **Red 7415944:** all 210 remain usable with the supplied sleeve correction.
 
-A controlled test in `test_correspond.py` moves an unmasked foreground
+A historical pre-migration controlled test (`test_correspond`, since removed) moved an unmasked foreground
 texture against a translating textured plate. With the same exact model
 hints in both versions, peak center drift was 8.04 → 0.57 px. Other tests
 cover a biased prior, tiled texture, a cut, thin remaining support and
@@ -306,25 +279,10 @@ or 84. The new one recovered all four in each recording. The gain here is
 mostly one picture of latency, **not** lower error on existing returns.
 The comparison reused the same AllTracker observations and fitted poses
 for both evidence passes. Predictions were saved before scoring. No
-post-score adjustment to the solver. To rerun from scratch with the same
-archives, standard weights and MPS, use the same benchmark file on both
-versions. The interruption-specific digest includes the modified crops.
-
-```sh
-mkdir -p target/return-base
-git archive 5dbfb33 scripts/project | tar xf - -C target/return-base
-cp scripts/bench-cloth.py target/return-base/scripts/
-for version in before after; do
-  script=scripts/bench-cloth.py
-  if [ "$version" = before ]; then script=target/return-base/$script; fi
-  python3 -B "$script" target/dot "target/reveal-$version" --split test --interrupt \
-    --alltracker ../alltracker --weights standard.pth --device mps
-done
-for version in before after; do
-  python3 -B scripts/bench-cloth.py target/dot "target/reveal-$version" \
-    --split test --interrupt --score
-done
-```
+post-score adjustment to the solver. The historical `bench-cloth` harness (since removed) ran with the same
+archives, standard weights and MPS against baseline `5dbfb33` on the `test`
+split with `--interrupt`, then scored both versions with `--interrupt --score`.
+The interruption-specific digest includes the modified crops.
 
 ### Natural visibility stress test, revisited
 

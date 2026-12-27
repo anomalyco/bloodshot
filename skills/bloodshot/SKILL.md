@@ -28,13 +28,13 @@ Run `./scripts/bloodshot setup` at the repository root after checking [platform 
 | Frame or focus a move | [CameraRig, MacroLens, Camera3D, roll and shutter](references/camera.md) · [CPU scout](references/iteration.md#give-a-film-controls) · [shot calculator](scripts/shot) |
 | Model a hero prop | [Mesh3D builders, hard-surface ops, QuadMesh, splines, ribbons, KdTree3D, SdfGrid, DynamicMesh3D, Paint3D and glTF](references/geometry.md) · [grooms, growth and sphere clouds](references/geometry.md#hair-foliage-and-particles) |
 | Paint a surface | [20 OpenPBR recipes, shader-time Weathering/AO/triplanar, Tex2D & text-to-texture, swatches, noise and Medium/Phase/Vol3D/Medium3D](references/materials.md) · [direct, HDR and R16 textures](references/materials.md#images-and-hdr-textures) · [23 MaterialMasks3D slots](references/materials.md#pack-the-maps) · [silk, dust, sand and stone](references/materials.md#recipes-that-hold-up-beside-a-photograph) |
-| Shape a reflection | [Soft-edged lights, `specular_scale`, soft `PointLight3D.radius`, `bake_physical_sky`, `Trace3D.fog`, scrims and IES](references/lighting.md) |
+| Shape a reflection | [Soft-edged lights, `specular_scale`, `ignore` shadow groups, soft `PointLight3D.radius`, `bake_physical_sky`, `Trace3D.fog`, scrims and IES](references/lighting.md) |
 | Simulate cloth, breakage, fire or water | [Take<F>, Solver<F>, TimeMap, Events, Field, Collider, Emitter, Volume and DustSim](references/simulation.md#composable-simulation-and-takes) · [study shelf, rigid bodies, glass, debris and plumes](references/simulation.md#the-study-shelf) · [woven cloth, rough breaks and sand](references/simulation.md#hit-and-break) · [jets, wet films, splash crowns and open sea](references/liquid.md) |
 | Edit, track or composite | [Blood project CLI, KLT tracking, masks, pins and clone search](references/footage.md) |
 | Score and mix | [Score, SfxTrack, MixGraph and mastering](references/sound.md) · [loudness, sections, chroma and partials](references/sound.md#read-loudness-without-changing-it) |
 | Grade or match a reference | [CinemaGrade, AgX, `isolum` and linear outputs](references/grade.md#which-output-is-linear) · [read EXR floats](references/grade.md#keep-a-negative) · [measure (SSIM, ΔE), relight-diff and audit](references/rendering.md#measure-two-pictures) |
 | Fix grain, fireflies or slow frames | [BLOODSHOT_SPP, adaptive error, OIDN, GPU diagnostics, eleven AOVs and remote farm](references/rendering.md) · [Metal and asset caches](references/iteration.md#spend-time-on-the-right-pass) |
-| Deliver or debug | [Verifier JSON, `--lint --loop`, `--audio-copy`, encoding, WCAG 2.3.1, picture and audio QA](references/qa.md) · [locate a stall](references/engine.md#locate-a-stall) |
+| Deliver or debug | [Verifier JSON, `--lint --loop`, `--strict-peak`, `--audio-copy`, encoding, WCAG 2.3.1, picture and audio QA](references/qa.md) · [locate a stall](references/engine.md#locate-a-stall) |
 
 ## Trace frame 90 without rendering
 
@@ -51,7 +51,7 @@ In [Copper Relay](examples/copper_relay.blood) the 120 BPM clock puts beat 3 at 
 
 - **Layout:** HD is 960×540 points → 1920×1080 pixels at 2×. `--size 960x540 --scale 1` keeps that layout. 1920×1080 at 1× doubles the room in points. Measure type at rest. Zoom vectors with `CameraRig`; `MacroLens` resamples pixels.
 - **Motion & blur:** choose spacing for the force; keep `Smoothstep` and `smoother` off position, scale and camera glides. 2D renders default to `ShutterMode.Auto` (180°, `ShutterKernel.Hann`, 1–16 taps); bridge fast moves (`> ~1.5–2 px/tap`) with `DirectionalBlur.bridge_taps` (or `from_velocity` on 1-tap passes) for copy-free streaks. 3D `Scene3D` stays at 1 outer tap and blurs in-path via `Scene3D.begin_shutter` and `moving_instance_trs`. Declare `Scene.cuts`, `Scene.whips` and `Scene.holds`.
-- **Color & delivery:** for dark or saturated gradients, set `CanvasSpec { deep: true, .. }` (16-bit float compositing) with `CinemaGrade`, and encode with `--preset print` to prevent H.264 banding.
+- **Color & delivery:** for dark or saturated gradients, set `CanvasSpec { deep: true, .. }` (16-bit float compositing, plus 16-bit RGBA PNG stills on macOS) with `CinemaGrade`, and encode with `--preset print` to prevent H.264 banding.
 - **Budget:** 4,096 each of UI triangles, quads and strokes per frame; 256 shader rects per pass. [Check the counters](references/qa.md#find-the-first-broken-frame).
 - **Sound:** silence stays silent. No hiss or room bed unless requested. Master once. Bounce loops with `Score.bounce_loop` and verify a doubled (`loop + loop`) WAV with `./scripts/bloodshot qa --audio <file.wav> --loop`. Listen to the compressed result.
 - **Safety:** aim for ≤2 flashes in any sliding second, never more than 3. [Check red, local patches and the loop seam](references/qa.md#flash-safety).

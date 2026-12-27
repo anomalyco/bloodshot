@@ -19,6 +19,7 @@ BLOODSHOT_GPU_INFO=1 BLOODSHOT_SPP=32 BLOODSHOT_ADAPTIVE_ERROR=0.03 \
 | `BLOODSHOT_BOUNCES=1..32` | Path depth. | Compare the inside of the cup. Too little depth loses indirect fill and can blacken glass. |
 | `BLOODSHOT_ADAPTIVE_ERROR=0..0.5` | Relative error target. Zero disables early termination. | Leave room above `Trace3D.min_spp` (default 8). A smaller tolerance requires a tighter estimate. |
 | `BLOODSHOT_FILTER_GLOSSY=0..10` | Path roughness regularization, off at **0.0**. | Try 1 against 0. Smoother glossy returns can suppress rare bright paths at the cost of biased, softer reflections. |
+| `BLOODSHOT_LIGHT_TREE=auto\|0\|1` | SAOH many-light BVH on MetalRT and the Linux/Windows CPU path tracer (default **auto**). | `auto` enables at `>= 16` finite lights (matching `0` below 16); `0` uses a flat CDF; `1` forces it on for `>= 1` finite light. Invalid values fail cleanly. |
 
 [Trace3D](../../../src/scene/scene3d.blood) defaults to 32 spp, 8 bounces and zero adaptive error; a film can override them. A fixed `sample_key` helps line up comparisons. Check another seed before accepting a subtle difference. Use `[pixels × spp × outer taps]` as a first cost estimate, then time it.
 

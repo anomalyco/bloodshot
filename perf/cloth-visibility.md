@@ -2,7 +2,7 @@
 
 ## Controlled occlusion
 
-The Metal regression in `scripts/project/test_drape.py` folds a red,
+The historical pre-migration Metal drape regression (removed when the legacy script suite was retired) folds a red,
 green and blue strip into three overlapping panels. With projected XY
 fixed, exchanging depth brings the opposite face to the front. At track
 positions 1.25 and 1.75, the measured boundary must be within one pixel

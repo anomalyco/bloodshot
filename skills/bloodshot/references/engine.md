@@ -12,7 +12,7 @@ Read [the architecture](../../../ARCHITECTURE.md), [the gate](../../../AGENTS.md
 | Picture, text or audio primitive | [Stage](../../../src/stage/frame.blood), [text](../../../src/stage/text/), [audio](../../../src/audio/) |
 | Rule or report | [verify](../../../src/verify/check.blood), [rules](../../../src/verify/rules.blood), [sound integration](../../../src/host/capture/verify_scene.blood) |
 | Parameter, CLI or reader | [bindings](../../../src/host/commands/params.blood), [film flags](../../../src/host/commands/command.blood), [dispatch](../../../src/host/commands/cli.blood), [SceneReader](../../../src/host/capture/scene_reader.blood) |
-| New tool | Write it in Blood. Keep the entry small like [qa](../../../src/cli/qa.blood), driver in [host](../../../src/host/measure/qa_cli.blood), computation below. Run via `./scripts/bloodshot qa` (or build with `./scripts/bloodshot build src/cli/qa.blood`). |
+| New tool | Write it in Blood. Keep the entry small like [qa](../../../src/cli/qa.blood), driver in [host](../../../src/host/qa/qa_cli.blood), computation below. Run via `./scripts/bloodshot qa` (or build with `./scripts/bloodshot build src/cli/qa.blood`). |
 | Shot-specific solvers and films | [studies](simulation.md#the-study-shelf), [flagship](../../../src/examples/flagship/) |
 
 The [manifest](../../../src/package.blood) orders `core → scene → verify → host → leaf`. Code and tests can use earlier batches. Put shared logic low enough for every consumer. Add new folders to the owning batch. `pkg/` is the pinned upstream snapshot. Change a package upstream.

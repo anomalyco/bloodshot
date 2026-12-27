@@ -39,7 +39,7 @@ Every pillar is pure to build (zero disk I/O), validated once before playback, a
 7. **One math & unit system.** Target `pkg/math` (`math.{Vec2, Vec3, Vec4, Quat, Mat4, Transform}`) for `f32` and `DVec3` for `f64` solvers *(replacing live `V3` and `Transform3D` is planned for `0.2`; use `V3`/`Transform3D` in `0.1.0`)*. 3D uses SI metres and radians (`mm()`, `deg()` helpers). 2D and engine scalars carry explicit suffixes (`_pt`, `_px`, `_em`, `_db`, `_hz`, `_rad`). Time uses `std.time.Duration` (`std.time.millis`, `seconds`, `nanos`) and `Timebase`.
 8. **Modern Blood `v0.0.23+` syntax.** Explicit `pub`/`priv`; `let` (never `let mut`); no trailing `;`; leading-dot variants; `..base` updates; `@derive(Copy)` strictly `≤ 64` B; `@budget(...)` only on `priv` test helpers (never on `pub fn`).
 9. **Folder breadth, nesting, and visibility.**
-   - Aim for **~15** non-test `.blood` files per folder; warn `> 20`, **fail `> 25`** (live `src/` max is **24**, in `src/host/measure`).
+   - Aim for **~15** non-test `.blood` files per folder; warn `> 20`, **fail `> 25`** (live `src/` max is **22**, in `src/sim/fluid` and `src/project/media`).
    - Max folder depth **3** under `src/` (target 2, e.g. `src/sim/fluid/`).
    - Never create `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`.
    - Never use 2–4 letter `priv fn` file-scope prefixes (`proj_`, `perf_`, `wc_`, `vu_`); use owner methods or the owning child namespace.
@@ -52,6 +52,6 @@ Every pillar is pure to build (zero disk I/O), validated once before playback, a
 ## 3. Enforcement
 
 - **`blood-lint.json` (live and enforced):** `{"lexicon": true, "allow": []}` — 0 warnings and 0 `advice` except the shrinking `unwired_export` ratchet (see [GLOSSARY.md §7](GLOSSARY.md#7-ci-lint-gate-specification)).
-- **`tools/lexicon.blood --check` (live and enforced):** enforces banned `pub` suffixes, retired `pub` codenames (`banned_codename`), `.None` enum variants, zero `pub` test exports, trailing semicolons, `≤ 25` non-test `.blood` files per folder (currently max 24 in `src/`, in `src/host/measure`), zero `foo/foo.blood`, and plural `*_tests.blood` naming. `--strict` additionally checks deep nesting, 2–4 letter `priv fn` prefixes / `*3D` suffixes, and standalone `V3` (tracked for `0.2`).
+- **`tools/lexicon.blood --check` (live and enforced):** enforces banned `pub` suffixes, retired `pub` codenames (`banned_codename`), `.None` enum variants, zero `pub` test exports, trailing semicolons, `≤ 25` non-test `.blood` files per folder (currently max 22 in `src/`, in `src/sim/fluid` and `src/project/media`), zero `foo/foo.blood`, and plural `*_tests.blood` naming. `--strict` additionally checks deep nesting, 2–4 letter `priv fn` prefixes / `*3D` suffixes, and standalone `V3` (tracked for `0.2`).
 - **5-batch DAG (live and enforced):** `core < scene < verify < host < leaf` (tests included), enforced by `./scripts/bloodshot dag`.
 - **Pure Blood (live and enforced):** CI rejects foreign scripting files, shebangs, and inline scripts across `src/`, `tools/`, `scripts/`, and `.github/workflows/`; the engine, films, tests, and tooling stay in Blood alongside the native platform hosts.

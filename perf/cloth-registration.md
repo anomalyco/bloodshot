@@ -27,7 +27,7 @@ keyframes after frame zero, external mattes or label inputs.
 ## Protocol and results
 
 Use the [TAP-Vid DAVIS release](https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip).
-The rectangles in `scripts/bench-drape.py` were chosen on unmarked
+The rectangles in the historical pre-migration `bench-drape` harness (since removed) were chosen on unmarked
 first-frame RGB thumbnails before scoring each set. Take up to 48 frames
 per clip. Score only annotations visible at frame zero inside the actual
 inset 17×17 lattice. Omit the reference itself. At each subsequent frame,
@@ -69,36 +69,17 @@ had no eligible labels and contribute no point counts.
 not just a looser acceptance rule. Dropping the checks also lets
 independent background motion pull part of the decal away from the rest.
 
-## Reproduce
+## Reproduce (historical)
 
-Use the local model checkouts and checkpoints from
-[correspondence](cloth-correspondence.md) and [depth](cloth-depth.md).
-Run from the repo root, setting `DAVIS`, `ALLTRACKER`, `STANDARD`, `DAV2`
-and `VITS` to the release zip, tracker checkout, tracker checkpoint,
-depth checkout and depth checkpoint respectively. Use a fresh destination.
-The harness reads the pinned archive with `pickletools`, without executing
-pickle code. It discards annotation payloads in `observe`. Both solvers
-receive the same cached observations. Only `score` decodes annotations.
+> **Historical note:** The pre-migration `bench-drape` and `bench_observations` harnesses (and the legacy `scripts/project` solver) were removed when the repository moved to pure Blood. Check out the historical commit to replay the run.
 
-```sh
-root=target/registration
-mkdir -p "$root/baseline"
-git archive 5b35bea scripts/project | tar -x -C "$root/baseline"
-cp scripts/bench-drape.py scripts/bench_observations.py "$root/baseline/scripts/"
-bench() {
-  uv run --with numpy,scipy,soundfile,pillow,opencv-python-headless,torch,torchvision,einops python -B "$@"
-}
-for set in dev test challenge; do
-  bench scripts/bench-drape.py observe "$set" "$root/cache" --archive "$DAVIS" \
-    --alltracker "$ALLTRACKER" --weights "$STANDARD" --dav2 "$DAV2" --vits "$VITS" --device mps
-  bench "$root/baseline/scripts/bench-drape.py" fit "$set" "$root/cache" --tracks "$root/before"
-  bench scripts/bench-drape.py fit "$set" "$root/cache" --tracks "$root/revised"
-  for version in before revised; do
-    bench scripts/bench-drape.py score "$set" "$root/cache" --tracks "$root/$version" \
-      --archive "$DAVIS" --diagnose
-  done
-done
-```
+The study used the local model checkouts and checkpoints from
+[correspondence](cloth-correspondence.md) and [depth](cloth-depth.md) against
+baseline `5b35bea` on MPS across the `dev`, `test` and `challenge` sets.
+The harness ran `observe` (reading the pinned archive without executing
+serialized code and discarding annotation payloads), `fit` (feeding both
+baseline and revised solvers the same cached observations), and
+`score --diagnose` (the only step decoding annotations).
 
 ## Visual checks without labels
 

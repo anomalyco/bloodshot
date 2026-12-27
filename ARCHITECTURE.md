@@ -43,7 +43,7 @@ core  <  scene  <  verify  <  host  <  leaf
 | | `src/audio/`, `src/edit/` | WAV/BS.1770-4 facade (`pkg/audio`), `SampleKit`, `MixGraph`, `Ensemble`, analysis, and NLE edit sequences |
 | `verify` | `src/verify/`, `src/verify/measure/`, `src/verify/picture/`, `src/verify/audio/`, `src/verify/scene/` | Picture/temporal rules, reference comparison and AOV metrics, flash/flicker/seam QA, audio QA, and 3D clearance/fluid gates |
 | `host` | `src/host/ffi/`, `src/host/capture/`, `src/host/encode/`, `src/host/io/`, `src/host/viewer/` | `Host` FFI, capture/shutter loop, streaming encoders, asset/audio/EXR/PBR-cache I/O, and interactive preview/viewer |
-| | `src/host/commands/`, `src/host/measure/`, `src/host/character/`, `src/host/tracking/`, `src/host/tests/` | Film CLI/params, measure/QA/probe CLIs, performance and tracking hosts, and host/GPU/path-tracer tests |
+| | `src/host/commands/`, `src/host/measure/`, `src/host/qa/`, `src/host/character/`, `src/host/tracking/`, `src/host/tests/` | Film CLI/params, measure/probe and QA CLIs, performance and tracking hosts, and host/GPU/path-tracer tests |
 | | `src/project/doc/`, `src/project/schema/`, `src/project/ops/`, `src/project/render/`, `src/project/media/` | Project documents/JSON/manifests, schema contract, edit ops, render/pack/scopes, and media/stream-plate/EXR/loudness |
 | | `src/project/text/`, `src/project/tracking/`, `src/project/cleanup/`, `src/project/host/`, `src/project/cli/` | Captions/typography/SVG, pin/stabilize/surface tracking, clone/occlude/qualify, Metal project host, and `project` CLI |
 | `leaf` | `src/examples/*/`, `src/cli/`, `src/bloodshot_tests.blood` | Films, standalone CLI entry points, and cross-cutting tests |
@@ -498,7 +498,7 @@ Defects are caught at the cheapest layer that can see them:
    0 `advice`; only `unwired_export` within the ratchet cap is allowed), and
    `tools/lexicon.blood --check` enforces banned suffixes, `.None` variants, zero `pub` items in
    `*_tests.blood`, plural test-file naming, no `foo/foo.blood`, and the studio folder-breadth cap
-   (`≤ 25` non-test `.blood` files per folder; `src/` max is 24, in `src/host/measure`).
+   (`≤ 25` non-test `.blood` files per folder; `src/` max is 22, in `src/sim/fluid` and `src/project/media`).
 6. **File sizes and hygiene:** engine `.blood` files under 750 non-test lines and 800 total;
    every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` at most 750
    lines; every non-vendor `src/**/*.inc` at most 800 lines; every `src/mac/*.m` and non-vendor
