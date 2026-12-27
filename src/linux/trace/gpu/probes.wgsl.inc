@@ -60,7 +60,7 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
     if(hit.id==none) {
         var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(r.d.y),cam.dome.w);
         if(cam.envP>0.) {
-            let u=fract(.5+(atan2(r.d.x,r.d.z)-cam.env.z)/tau);
+            let u=fract(.5+(cam.env.z-atan2(r.d.x,r.d.z))/tau);
             let v=acos(clamp(r.d.y,-1.,1.))/pi;
             let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
             sky+=cell(q.y*cam.skySize.x+q.x).xyz*cam.env.y;

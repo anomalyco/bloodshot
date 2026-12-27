@@ -120,7 +120,7 @@ static void bake_rows(const uint32_t *map, int mode, NSUInteger w, NSUInteger h,
             if (map) {
                 L = rgbe(map[2+y*w+x]);
             } else if (mode == -2 || mode == -1) {
-                float az = (float)(((x+.5)/w-.5)*2*M_PI);
+                float az = (float)((.5-(x+.5)/w)*2*M_PI);
                 L = mode == -2 ? day_sky(az,el) : studio(az,el);
             } else {
                 L = simd_make_float3(0,0,0);

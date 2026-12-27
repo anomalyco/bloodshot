@@ -11,7 +11,7 @@ fn skyCell(i:u32,dir:vec3f)->Light {
 fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
     var sky=vec3f(0);
     if(cam.envP>0.) {
-        let u=fract(.5+(atan2(d.x,d.z)-cam.env.z)/tau);
+        let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
         let v=acos(clamp(d.y,-1.,1.))/pi;
         let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
         let light=skyCell(q.y*cam.skySize.x+q.x,d);
@@ -31,7 +31,7 @@ fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
     var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(d.y),cam.dome.w);
     if(back!=none) {sky=aux[back].xyz;}
     else if(cam.envP>0.) {
-        let u=fract(.5+(atan2(d.x,d.z)-cam.env.z)/tau);
+        let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
         let v=acos(clamp(d.y,-1.,1.))/pi;
         let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
         let light=skyCell(q.y*cam.skySize.x+q.x,d);
@@ -119,7 +119,7 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
             if(cell(mid).w<=a) {low=mid;} else {end=mid;}
         }
         let t=(a-cell(low).w)/max(1.e-20,cell(low+1u).w-cell(low).w);
-        let phi=tau*((f32(low%cam.skySize.x)+t)/f32(cam.skySize.x)-.5)+cam.env.z;
+        let phi=tau*(.5-(f32(low%cam.skySize.x)+t)/f32(cam.skySize.x))+cam.env.z;
         let k=pi/f32(cam.skySize.y);let y=f32(low/cam.skySize.x);
         let mu=mix(cos(k*y),cos(k*(y+1.)),b);
         let r=sqrt(saturate(1.-mu*mu));

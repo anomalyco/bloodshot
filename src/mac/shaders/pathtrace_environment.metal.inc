@@ -20,7 +20,7 @@ float2 env_uv(float3 d, constant Camera &cam) {
     float phi=(d.x==0 && d.z==0) ? 0.f : atan2(d.x,d.z);
     // fract() yields 1.0 for tiny negative inputs; wrap to 0 to match s_address::repeat
     // and avoid pairing texel 0's radiance with texel w-1's PDF in env_miss.
-    float u=fract(.5f+(phi-cam.env.z)/(2*pi));
+    float u=fract(.5f+(cam.env.z-phi)/(2*pi));
     if (u>=1.f) u=0.f;
     return float2(u,acos(clamp(d.y,-1.f,1.f))/pi);
 }
@@ -49,7 +49,7 @@ float3 env_sample(Dome image, device const float *cdf, constant Camera &cam, flo
     float a=u.x,b=u.y;
     uint y=cdf_cell(cdf,h,b);
     uint x=cdf_cell(cdf+cdf_stride(h)+y*cdf_stride(w),w,a);
-    float phi=2*pi*((x+a)/w-.5f)+cam.env.z;
+    float phi=2*pi*(.5f-(x+a)/w)+cam.env.z;
     // Measure from the nearer pole in half-angle complement form so high-res
     // polar caps retain direction precision instead of cancelling near cos = ±1.
     bool north=2*y<h;

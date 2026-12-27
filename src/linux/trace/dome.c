@@ -108,7 +108,7 @@ const char *pt_dome(World *w) {
       row_cos[y]=cosf(PI*y/ny);
       for (unsigned x=0;x<nx;x++) {
         unsigned i=y*nx+x;
-        float az=((x+.5f)/nx-.5f)*TAU;
+        float az=(.5f-(x+.5f)/nx)*TAU;
         V v=r ? rgbe(r[2+i]) : mode==-1 ? studio(az,el) : day_sky(az,el);
         pixels[i]=v;
         total+=(double)lum(v)*area;
@@ -138,7 +138,7 @@ static V cell_at(const World *w,unsigned i,unsigned y,float *pdf) {
 V pt_env(const World *w,V dir,float *pdf) {
   const Dome *d=w->dome;
   if (!finite3(dir)) { *pdf=0; return rgb(0); }
-  float u=.5f+(atan2f(dir.x,dir.z)-w->c[BS_CAM_HDRI_ROTATION])/TAU;
+  float u=.5f+(w->c[BS_CAM_HDRI_ROTATION]-atan2f(dir.x,dir.z))/TAU;
   float v=acosf(bound(dir.y,-1,1))/PI;
   unsigned x=lo(d->width-1,(u-floorf(u))*d->width),y=lo(d->height-1,v*d->height);
   return cell_at(w,y*d->width+x,y,pdf);
@@ -159,7 +159,7 @@ V pt_env_sample(const World *w,float a,float b,V *dir,float *pdf) {
   double span=d->cdf[i+1]-d->cdf[i];
   a=span>0 ? sat((a-d->cdf[i])/span) : 0;
   unsigned x=i-base;
-  float phi=TAU*((x+a)/d->width-.5f)+w->c[BS_CAM_HDRI_ROTATION];
+  float phi=TAU*(.5f-(x+a)/d->width)+w->c[BS_CAM_HDRI_ROTATION];
   const float *rcos=dome_row_cos(d);
   float mu=lerp(rcos[y],rcos[y+1],b);
   float r=sqrtf(sat(1-mu*mu));
