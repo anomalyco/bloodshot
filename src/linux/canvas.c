@@ -51,7 +51,7 @@ typedef struct {
   float outer[16];
   uint32_t group;
   WGPUTexture surface;
-  bool drawn, ready, finished, high, grade;
+  bool drawn, ready, finished, high, grade, deep;
   float cinema[BS_CINEMA_SLOTS];
   Negative film;
   uint64_t exr_handle, exr_picture;
@@ -122,7 +122,7 @@ static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
   gpu.routes.empty = buffer(d, 16, WGPUBufferUsage_Storage);
   gpu.routes.isolated = buffer(d, 16, WGPUBufferUsage_Storage);
   gpu.canvas = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
-  gpu.sum = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage);
+  gpu.sum = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
   gpu.output = buffer(d, 4ull * frame.params.stride * h,
                       WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
   gpu.params = buffer(d, sizeof frame.params,
@@ -159,7 +159,7 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
   for (unsigned i = 0; i < UI_MAX_EXTERNAL; ++i) {
     if (frame.links[i]) { has_links = true; break; }
   }
-  if (!frame.stamps && !frame.count && !geometry.count && !frame.film.active &&
+  if (!frame.deep && !frame.stamps && !frame.count && !geometry.count && !frame.film.active &&
       !frame.params.layer[BS_LAYER_BLUR] && !frame.params.layer[BS_LAYER_ROUTE] &&
       !frame.group && !selected && !frame.surface && !has_links && !has_grade &&
       !has_paper && frame.params.flags == BS_CANVAS_SINGLE_FINAL &&
@@ -191,6 +191,7 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
   WGPUQueue q = wgpuDeviceGetQueue(device);
   if (print)
     wgpuQueueWriteBuffer(q, gpu.plate, 0, frame.film.sample.px, 16ull * w * h);
+  if (frame.deep) frame.params.flags |= BS_CANVAS_DEEP_OUT;
   wgpuQueueWriteBuffer(q, gpu.params, 0, &frame.params, sizeof frame.params);
   wgpuQueueRelease(q);
   const WGPUBuffer bufs[] = {
@@ -298,6 +299,10 @@ uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
   frame.drawn = frame.ready = false;
   frame.finished = frame.film.traced = false;
   frame.exr_handle = 0;
+  const bool deep = (flags & BS_CANVAS_BEGIN_DEEP) != 0u;
+  if (blur && !(flags & BS_CANVAS_FIRST) && deep != frame.deep)
+    return fail("a shutter cannot change canvas between its samples");
+  frame.deep = deep;
   frame.params.flags = blur ? (flags & BS_CANVAS_BLUR_MASK) : BS_CANVAS_SINGLE_TAP;
   frame.params.weight = blur ? weight : 1;
   return 1;
@@ -522,11 +527,13 @@ uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
 
 uint64_t bloodshot_canvas_read_rgba16(uint8_t *out, uint64_t n, uint32_t w,
                                       uint32_t h) {
-  (void)out;
-  (void)n;
-  (void)w;
-  (void)h;
-  return 0;
+  return bs_canvas_read_rgba16(&(BsCanvasReadRgba16Spec){
+      .ready = frame.finished, .deep = frame.deep, .film = frame.film.active,
+      .grade = bs_canvas_has_grade(frame.grade, frame.params.grade),
+      .fw = frame.w, .fh = frame.h, .w = w, .h = h, .seed = frame.params.seed,
+      .instance = NULL, .device = gpu.device, .sum = gpu.sum,
+      .staging = &gpu.staging, .cinema = frame.cinema, .out = out, .n = n,
+      .err = frame.error, .err_cap = sizeof frame.error});
 }
 
 uint64_t bloodshot_canvas_read_preview(uint8_t *out, uint64_t n, uint32_t w,

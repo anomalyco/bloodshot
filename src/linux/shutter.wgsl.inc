@@ -131,7 +131,7 @@ fn grain_rgb_g(q:vec2u,w:f32,sz:f32,ch:f32)->vec3f {
     let wt=mix(vec3f(1.),vec3f(1.06,.92,1.12),ch);
     return mix(vec3f(luma),rgb,ch)*(nrm*wt);
 }
-fn finish_plate(q:vec2u,ink:vec4f,negative:vec3f)->u32 {
+fn finish_plate(q:vec2u,ink:vec4f,negative:vec3f,i:u32)->u32 {
     var c=srgb(saturate(ink.rgb+negative*(1.-ink.a)));
     if(p.d.z>.001){
         let uv=(vec2f(q)+.5)*459./f32(textureDimensions(src).y);
@@ -152,6 +152,7 @@ fn finish_plate(q:vec2u,ink:vec4f,negative:vec3f)->u32 {
             c+=p.b.z*grain(q)*mix(w,dye,p.stock.x)*(1.-ink.a*p.stock.x);
         }
     }
+    if((p.flags&16384u)!=0u){sum[i]=vec4f(c,1.);}
     let delta=rnd(q,0x51ed270bu)-rnd(q,0xb5297a4du);
     c+=delta*saturate(min(c,1.-c)*255.)/255.;
     return pack4x8unorm(vec4f(c.bgr,1));
@@ -194,9 +195,10 @@ fn resolve(id:vec3u, warp:bool){
     if((p.flags&1u)==0u){color+=sum[i];}
     if((p.flags&2u)==0u){sum[i]=color;return;}
     if((p.flags&128u)!=0u){
-        dst[id.y*p.stride+id.x]=finish_plate(id.xy,color,plate[i].rgb);
+        dst[id.y*p.stride+id.x]=finish_plate(id.xy,color,plate[i].rgb,i);
         return;
     }
+    if((p.flags&16384u)!=0u){sum[i]=color;}
     dst[id.y*p.stride+id.x]=finish_display(id.xy,size,color);
 }
 

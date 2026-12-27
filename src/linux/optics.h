@@ -82,14 +82,11 @@ uint64_t bloodshot_cinema_last_error(uint8_t *out, uint64_t n) {
 uint64_t bloodshot_lens_last_error(uint8_t *out, uint64_t n) {
   return bs_err_copy(diagnostic, sizeof diagnostic, out, n);
 }
-uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
-                                        uint32_t w, uint32_t h, const float *p,
-                                        uint64_t np, uint32_t seed) {
-  if (w > 16384u || h > 16384u)
-    return reject("cinema_post_slice dimension exceeds 16384");
-  if (!w || !h || !dst || bytes < 4ull * w * h ||
-      np != (uint64_t)BS_CINEMA_SLOTS || !p)
-    return reject("invalid cinema parameters");
+static inline float clamp_unit_fin(float x) {
+  return !(x > 0.f) ? 0.f : (x >= 1.f ? 1.f : x);
+}
+static uint64_t cinema_post_run(uint8_t *dst_bgra, float *dst_rgba, uint32_t w,
+                                uint32_t h, const float *p, uint32_t seed) {
   float gp[BS_CINEMA_SLOTS];
   memcpy(gp, p, sizeof gp);
   bool sep_hal = isfinite(gp[BS_CINEMA_HAL_THRESHOLD]) && gp[BS_CINEMA_HAL_THRESHOLD] > 0.f;
@@ -103,8 +100,16 @@ uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
   Plane src = {layer_buf_get(1, (size_t)w * (size_t)h, &src_owned), (int)w, (int)h};
   if (!src.v)
     return 0;
-  for (size_t i = 0; i < (size_t)w * h; i++)
-    src.v[i] = load(dst + 4 * i);
+  if (dst_bgra) {
+    for (size_t i = 0; i < (size_t)w * h; i++)
+      src.v[i] = load(dst_bgra + 4 * i);
+  } else {
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      const float *s = dst_rgba + 4 * i;
+      src.v[i] = (Pixel){clamp_unit_fin(s[0]), clamp_unit_fin(s[1]),
+                         clamp_unit_fin(s[2]), clamp_unit_fin(s[3])};
+    }
+  }
   unsigned qw = (w + 3) / 4, qh = (h + 3) / 4;
   Plane core = {NULL, (int)qw, (int)qh}, tail = core;
   bool pyramid = glow && gp[BS_CINEMA_PYRAMID] >= 1;
@@ -184,6 +189,13 @@ uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
         c += (RGB){1, .26, .08} * (hstain * gp[BS_CINEMA_HALATION]);
       }
       float gain = 1 / (1 + falloff * r2);
+      if (!dst_bgra && !gp[BS_CINEMA_TOOTH] && !(gp[BS_CINEMA_GRAIN] > 0.f)) {
+        // Stay in linear light for the deep canvas; the caller encodes once.
+        for (int k = 0; k < 3; k++)
+          dst_rgba[4 * (size_t)i + (size_t)k] = clamp_unit_fin(c[k] * gain * gain);
+        dst_rgba[4 * (size_t)i + 3] = src.v[i].a;
+        continue;
+      }
       for (int k = 0; k < 3; k++)
         c[k] = encode(c[k] * gain * gain);
       if (gp[BS_CINEMA_TOOTH]) {
@@ -206,14 +218,42 @@ uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
                (.4f + .6f * smooth(l, .2f));
         }
       }
-      float d = noise(x, y, 0x51ed270bu) - noise(x, y, 0xb5297a4du);
-      for (int k = 0; k < 3; k++)
-        dst[4 * i + 2 - k] =
-            byte(c[k] + d / 255 * unit(255 * fminf(c[k], 1 - c[k])));
+      if (dst_bgra) {
+        float d = noise(x, y, 0x51ed270bu) - noise(x, y, 0xb5297a4du);
+        for (int k = 0; k < 3; k++)
+          dst_bgra[4 * i + 2 - k] =
+              byte(c[k] + d / 255 * unit(255 * fminf(c[k], 1 - c[k])));
+      } else {
+        for (int k = 0; k < 3; k++)
+          dst_rgba[4 * (size_t)i + (size_t)k] = bs_srgb_to_lin(clamp_unit_fin(c[k]));
+        dst_rgba[4 * (size_t)i + 3] = src.v[i].a;
+      }
     }
   free(core.v);
   layer_buf_put(src.v, src_owned);
   return 1;
+}
+uint64_t bloodshot_cinema_post_slice(uint8_t *dst, uint64_t bytes,
+                                     uint32_t w, uint32_t h, const float *p,
+                                     uint64_t np, uint32_t seed) {
+  if (w > 16384u || h > 16384u)
+    return reject("cinema_post_slice dimension exceeds 16384");
+  if (!w || !h || !dst || bytes < 4ull * w * h ||
+      np != (uint64_t)BS_CINEMA_SLOTS || !p)
+    return reject("invalid cinema parameters");
+  return cinema_post_run(dst, NULL, w, h, p, seed);
+}
+// Float-in / float-out linear premultiplied sibling of bloodshot_cinema_post_slice
+// for 16-bit deep-canvas readback (no 1/255 8-bit dither).
+uint64_t bs_cinema_post_linear(float *rgba, uint64_t floats, uint32_t w,
+                               uint32_t h, const float *p, uint64_t np,
+                               uint32_t seed) {
+  if (w > 16384u || h > 16384u)
+    return reject("cinema_post_slice dimension exceeds 16384");
+  if (!w || !h || !rgba || floats < 4ull * w * h ||
+      np != (uint64_t)BS_CINEMA_SLOTS || !p)
+    return reject("invalid cinema parameters");
+  return cinema_post_run(NULL, rgba, w, h, p, seed);
 }
 uint64_t bloodshot_lens_apply_bgra_slice(uint8_t *dst, uint64_t bytes,
                                             const uint8_t *hud, uint64_t nh,
