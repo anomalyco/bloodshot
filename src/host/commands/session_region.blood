@@ -1,0 +1,478 @@
+/// Pure-Blood screen-space bounds, camera/scene hashing, and indirect-staleness analysis
+/// for the resident `--session` lookdev loop. Reuses `viewer_pick.blood` camera projection
+/// and AABB indexing plus `frame_hash.blood` canonical float hashing; all items stay `priv`
+/// in `namespace bloodshot` so `unwired_export` does not grow.
+namespace bloodshot
+
+priv const SESSION_DEFAULT_OBJECT_PAD: u32 = 8u32
+priv const SESSION_MAX_PAD: u64 = 4096u64
+priv const SESSION_NEAR_Z: f32 = 1.0e-4f32
+
+/// Half-open physical-pixel rectangle `[x, x + w) x [y, y + h)`.
+@derive(Copy, Eq)
+priv struct SessionRect {
+    priv x: u32
+    priv y: u32
+    priv w: u32
+    priv h: u32
+}
+
+priv fn SessionRect.full(fw: u32, fh: u32) -> SessionRect {
+    SessionRect { x: 0u32, y: 0u32, w: fw, h: fh }
+}
+
+priv fn session_rect_is_full(r: SessionRect, fw: u32, fh: u32) -> bool {
+    r.x == 0u32 && r.y == 0u32 && r.w == fw && r.h == fh
+}
+
+priv fn session_rect_area(r: SessionRect) -> u64 {
+    r.w.to_u64() * r.h.to_u64()
+}
+
+priv fn SessionRect.union(a: SessionRect, b: SessionRect) -> SessionRect {
+    let x0 = std.num.min<u32>(a.x, b.x)
+    let y0 = std.num.min<u32>(a.y, b.y)
+    let x1 = std.num.max<u64>(a.x.to_u64() + a.w.to_u64(), b.x.to_u64() + b.w.to_u64())
+    let y1 = std.num.max<u64>(a.y.to_u64() + a.h.to_u64(), b.y.to_u64() + b.h.to_u64())
+    SessionRect { x: x0, y: y0, w: (x1 - x0.to_u64()).to_u32(), h: (y1 - y0.to_u64()).to_u32() }
+}
+
+priv fn session_rect_padded(r: SessionRect, pad: u32, fw: u32, fh: u32) -> SessionRect {
+    let x0 = if r.x > pad { r.x - pad } else { 0u32 }
+    let y0 = if r.y > pad { r.y - pad } else { 0u32 }
+    let x1 = std.num.min<u64>(fw.to_u64(), r.x.to_u64() + r.w.to_u64() + pad.to_u64())
+    let y1 = std.num.min<u64>(fh.to_u64(), r.y.to_u64() + r.h.to_u64() + pad.to_u64())
+    SessionRect { x: x0, y: y0, w: (x1 - x0.to_u64()).to_u32(), h: (y1 - y0.to_u64()).to_u32() }
+}
+
+/// Screen-space projection outcome for a single `Scene3D` draw record.
+@derive(Copy, Eq)
+priv enum ObjectBounds {
+    Visible { rect: SessionRect }
+    Offscreen
+    CrossesNear
+    Unavailable
+}
+
+/// Resolved execution plan for one `render` command.
+priv struct RenderPlan {
+    priv mode: str
+    priv rect: SessionRect
+    priv fallback_reason: Option<str>
+    priv stale_reasons: Vec<str>
+}
+
+/// Compact per-frame scene signature retained beside the cached BGRA8 buffer.
+priv struct SessionSnapshot {
+    priv has_3d: bool = false
+    priv has_lens_shift: bool = false
+    priv bounces: u32 = 1u32
+    priv probe_iters: u32 = 0u32
+    priv has_transmissive: bool = false
+    priv has_spatial_post: bool = false
+    priv has_overlay_2d: bool = false
+    priv exposure_bits: u32 = 0u32
+    priv camera_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
+    priv geom_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
+    priv light_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
+    priv cinema: bloodshot.gpu.CinemaGrade = bloodshot.gpu.CinemaGrade {}
+    priv bounds: Vec<ObjectBounds> = []
+}
+
+@inline
+priv fn hash_f32_pair(h: FrameHash, a: f32, b: f32) -> FrameHash {
+    wy_step(h, f32_canon_bits(a).to_u64(), f32_canon_bits(b).to_u64())
+}
+
+priv fn hash_f32_span(h_in: FrameHash, p: [f32], start: u64, count: u64) -> FrameHash {
+    let h = h_in
+    let i: u64 = 0
+    while i + 1 < count {
+        h = hash_f32_pair(h, p[start + i], p[start + i + 1])
+        i += 2
+    }
+    if i < count {
+        h = wy_step(h, f32_canon_bits(p[start + i]).to_u64(), count)
+    }
+    h
+}
+
+priv fn draw_stream_count(p: [f32]) -> u64 {
+    if p.len() < CAM_WORDS { return 0u64 }
+    let extra_f = p[CAM_HISTORY_EXTRA]
+    let extra = if extra_f >= 1.0 && extra_f <= 12.0 { std.f32.floor(extra_f).to_u64() } else { 0u64 }
+    let rec_len = if extra > 0 { p.len() / (extra + 1) } else { p.len() }
+    if rec_len < CAM_WORDS { 0u64 } else { (rec_len - CAM_WORDS) / INST_WORDS }
+}
+
+priv fn draw_kind_is_light(kind: f32) -> bool {
+    if !std.f32.is_finite(kind) { return false }
+    let k = std.f32.floor(kind + 0.5)
+    k == DRAW_KIND_SOFTBOX || k == DRAW_KIND_STUDIO_LIGHT || k == DRAW_KIND_DIFFUSER
+        || k == DRAW_KIND_STAR || k == DRAW_KIND_SPOT || k == DRAW_KIND_DIRECTIONAL
+        || k == DRAW_KIND_SILK || k == DRAW_KIND_POINT_LIGHT || k == DRAW_KIND_BOUNCE_CARD
+}
+
+priv fn draw_transform_at(p: [f32], base: u64) -> Transform3D {
+    Transform3D {
+        x: v3(p[base], p[base + 1], p[base + 2])
+        y: v3(p[base + 4], p[base + 5], p[base + 6])
+        z: v3(p[base + 8], p[base + 9], p[base + 10])
+        origin: v3(p[base + 12], p[base + 13], p[base + 14])
+    }
+}
+
+priv fn transforms_equal(a: Transform3D, b: Transform3D) -> bool {
+    f32_canon_bits(a.x.x) == f32_canon_bits(b.x.x)
+        && f32_canon_bits(a.x.y) == f32_canon_bits(b.x.y)
+        && f32_canon_bits(a.x.z) == f32_canon_bits(b.x.z)
+        && f32_canon_bits(a.y.x) == f32_canon_bits(b.y.x)
+        && f32_canon_bits(a.y.y) == f32_canon_bits(b.y.y)
+        && f32_canon_bits(a.y.z) == f32_canon_bits(b.y.z)
+        && f32_canon_bits(a.z.x) == f32_canon_bits(b.z.x)
+        && f32_canon_bits(a.z.y) == f32_canon_bits(b.z.y)
+        && f32_canon_bits(a.z.z) == f32_canon_bits(b.z.z)
+        && f32_canon_bits(a.origin.x) == f32_canon_bits(b.origin.x)
+        && f32_canon_bits(a.origin.y) == f32_canon_bits(b.origin.y)
+        && f32_canon_bits(a.origin.z) == f32_canon_bits(b.origin.z)
+}
+
+priv fn close_cam_from_params(p: [f32]) -> Option<PickCamera> {
+    if p.len() < CAM_WORDS { return .None }
+    let eye = v3(p[CAM_CLOSE_EYE_X], p[CAM_CLOSE_EYE_Y], p[CAM_CLOSE_EYE_Z])
+    let slope = p[CAM_CLOSE_TAN_HALF_FOV]
+    let target = v3(p[CAM_CLOSE_TARGET_X], p[CAM_CLOSE_TARGET_Y], p[CAM_CLOSE_TARGET_Z])
+    let same = f32_canon_bits(eye.x) == f32_canon_bits(p[0])
+        && f32_canon_bits(eye.y) == f32_canon_bits(p[1])
+        && f32_canon_bits(eye.z) == f32_canon_bits(p[2])
+        && f32_canon_bits(slope) == f32_canon_bits(p[3])
+        && f32_canon_bits(target.x) == f32_canon_bits(p[4])
+        && f32_canon_bits(target.y) == f32_canon_bits(p[5])
+        && f32_canon_bits(target.z) == f32_canon_bits(p[6])
+        && f32_canon_bits(p[CAM_CLOSE_ROLL_DEG]) == f32_canon_bits(p[68])
+    if same { return .None }
+    let delta = target.sub(eye)
+    let dlen = delta.length()
+    if !(dlen > 1.0e-7) || !std.f32.is_finite(dlen) || !(slope > 0.0) || !std.f32.is_finite(slope) {
+        return .None
+    }
+    let fwd = delta.unit()
+    let right = vp_lens_right(fwd.mul(-1.0))
+    let roll_rad = p[CAM_CLOSE_ROLL_DEG] * (std.f32.PI / 180.0)
+    if std.f32.is_finite(roll_rad) && std.f32.abs(roll_rad) > 1.0e-7 {
+        let ca = std.f32.cos(roll_rad)
+        let sa = std.f32.sin(roll_rad)
+        right = right.mul(ca).sub(right.cross(fwd).mul(sa)).unit()
+    }
+    .Some(PickCamera { eye, fwd, right, up: right.cross(fwd), slope })
+}
+
+/// Thin-lens parameters paired with the output raster size for AABB projection.
+priv struct ProjectionLens {
+    priv cam: PickCamera
+    priv focus: f32
+    priv lens_radius: f32
+    priv fw: u32
+    priv fh: u32
+}
+
+priv fn ProjectionLens.project_box(lens: ProjectionLens, local: Aabb3D, m: Transform3D) -> ObjectBounds {
+    if !local.valid || lens.fw == 0u32 || lens.fh == 0u32 { return .Unavailable }
+    let wf = lens.fw.to_f32()
+    let hf = lens.fh.to_f32()
+    let min_x = VP_INF
+    let min_y = VP_INF
+    let max_x = -VP_INF
+    let max_y = -VP_INF
+    let in_front: u32 = 0u32
+    let behind: u32 = 0u32
+    let has_dof = lens.lens_radius > 0.0 && lens.focus > SESSION_NEAR_Z
+        && std.f32.is_finite(lens.lens_radius) && std.f32.is_finite(lens.focus)
+    let max_dim = std.f32.max(wf, hf)
+
+    for mask in 0u32..8u32 {
+        let lx = if (mask & 1u32) == 0u32 { local.min.x } else { local.max.x }
+        let ly = if (mask & 2u32) == 0u32 { local.min.y } else { local.max.y }
+        let lz = if (mask & 4u32) == 0u32 { local.min.z } else { local.max.z }
+        let pt = m.origin.add(m.x.mul(lx)).add(m.y.mul(ly)).add(m.z.mul(lz))
+        let z = pt.sub(lens.cam.eye).dot(lens.cam.fwd)
+        if !std.f32.is_finite(z) { return .Unavailable }
+        if z <= SESSION_NEAR_Z {
+            behind += 1u32
+            continue
+        }
+        let .Some(sp) = pick_cam_project(lens.cam, pt, wf, hf) else {
+            behind += 1u32
+            continue
+        }
+        if !std.f32.is_finite(sp.x) || !std.f32.is_finite(sp.y) { return .Unavailable }
+        in_front += 1u32
+        let coc: f32 = if has_dof {
+            let r = lens.lens_radius * std.f32.abs(z - lens.focus) / (z * lens.focus * lens.cam.slope) * (hf * 0.5)
+            if std.f32.is_finite(r) { std.f32.min(std.f32.ceil(r), max_dim) } else { max_dim }
+        } else { 0.0 }
+        min_x = std.f32.min(min_x, sp.x - coc)
+        min_y = std.f32.min(min_y, sp.y - coc)
+        max_x = std.f32.max(max_x, sp.x + coc)
+        max_y = std.f32.max(max_y, sp.y + coc)
+    }
+
+    if in_front == 0u32 { return .Offscreen }
+    if behind > 0u32 { return .CrossesNear }
+    if max_x <= 0.0 || max_y <= 0.0 || min_x >= wf || min_y >= hf { return .Offscreen }
+    let x0 = std.f32.max(0.0, std.f32.floor(min_x)).to_u32()
+    let y0 = std.f32.max(0.0, std.f32.floor(min_y)).to_u32()
+    let x1 = std.num.min<u32>(lens.fw, std.f32.min(wf, std.f32.ceil(max_x)).to_u32())
+    let y1 = std.num.min<u32>(lens.fh, std.f32.min(hf, std.f32.ceil(max_y)).to_u32())
+    if x1 <= x0 || y1 <= y0 { return .Offscreen }
+    .Visible { rect: SessionRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } }
+}
+
+priv fn ObjectBounds.merge(a: ObjectBounds, b: ObjectBounds) -> ObjectBounds {
+    match (a, b) {
+        (.CrossesNear, _) => .CrossesNear
+        (_, .CrossesNear) => .CrossesNear
+        (.Unavailable, _) => .Unavailable
+        (_, .Unavailable) => .Unavailable
+        (.Visible { rect: ra }, .Visible { rect: rb }) => .Visible { rect: ra.union(rb) }
+        (.Visible { rect }, .Offscreen) => .Visible { rect }
+        (.Offscreen, .Visible { rect }) => .Visible { rect }
+        (.Offscreen, .Offscreen) => .Offscreen
+    }
+}
+
+priv fn cinema_has_spatial_post(c: bloodshot.gpu.CinemaGrade) -> bool {
+    let optical = c.veiling_fraction > 0.0 || c.exposure_ev != 0.0 || c.sensor_curve > 0.0
+    let glow = if optical {
+        c.veiling_fraction > 0.0
+    } else {
+        c.bloom_intensity > 0.0 || c.halation_intensity > 0.0 || c.veiling_glare > 0.0
+            || c.coating > 0.0 || c.star_intensity > 0.0 || c.diffusion > 0.0 || c.diffraction > 0.0
+    }
+    let spatial = c.ca_px > 0.0 || c.mtf_softness_px > 0.0 || c.corner_softness_px > 0.0
+        || c.distortion_k1 != 0.0 || c.gate_weave_px > 0.0
+    glow || spatial
+}
+
+priv fn stage_has_overlay_2d(stage: Stage, fb: ui.engine.FrameBuffers) -> bool {
+    stage.layers.len() > 0 || stage.shaders.len() > 0 || stage.cards.params.len() > 4
+        || fb.quads.len() > 0 || fb.tris.len() > 0 || fb.runs.len() > 0
+        || fb.glyphs.len() > 0 || fb.icons.len() > 0 || fb.strokes.len() > 0 || fb.images.len() > 0
+}
+
+priv fn capture_session_snapshot(
+    mut idx: PickIndex,
+    g: Geometry3D,
+    stage: Stage,
+    fb: ui.engine.FrameBuffers,
+    fw: u32,
+    fh: u32,
+) -> SessionSnapshot {
+    let s = stage.scene3d
+    let p = s.params.view_of()
+    let has_spatial_post = cinema_has_spatial_post(stage.cinema) || stage.lens.is_active()
+    let has_overlay_2d = stage_has_overlay_2d(stage, fb)
+    if p.len() < CAM_WORDS {
+        return SessionSnapshot {
+            has_spatial_post, has_overlay_2d, cinema: stage.cinema.clone()
+        }
+    }
+
+    let cam_h = FrameHash { lo: WY_S0, hi: WY_S1 }
+    // Open pose (0..8), lens_radius (11), close pose (44..53), roll/blades (68..72).
+    cam_h = hash_f32_span(cam_h, p, 0, 8)
+    cam_h = hash_f32_pair(cam_h, p[11], p[CAM_CLOSE_LENS_RADIUS])
+    cam_h = hash_f32_span(cam_h, p, CAM_CLOSE_EYE_X, 8)
+    cam_h = hash_f32_span(cam_h, p, 68, 4)
+
+    let geom_h = FrameHash { lo: WY_S1, hi: WY_S2 }
+    geom_h = wy_step(geom_h, g.vertices.len(), g.indices.len())
+    geom_h = wy_step(geom_h, g.spans.len(), s.patch.data.len())
+    if s.patch.state is .Ready {
+        geom_h = wy_step(geom_h, s.patch.mesh.to_u64(), 1u64)
+        geom_h = hash_f32_span(geom_h, s.patch.data.view_of(), 0, s.patch.data.len())
+    }
+
+    let light_h = FrameHash { lo: WY_S2, hi: WY_S3 }
+    // Sky (8..11), zenith/dome (24..28), air (28..36), HDRI (36..40), air box (72..80).
+    light_h = hash_f32_span(light_h, p, 8, 3)
+    light_h = hash_f32_span(light_h, p, 24, 16)
+    light_h = hash_f32_span(light_h, p, 72, 8)
+
+    let bounces = if p[13] >= 1.0 && std.f32.is_finite(p[13]) { std.f32.floor(p[13] + 0.5).to_u32() } else { 1u32 }
+    let probe_iters = if p[CAM_PROBE_ITERS] > 0.0 && std.f32.is_finite(p[CAM_PROBE_ITERS]) {
+        std.f32.floor(p[CAM_PROBE_ITERS] + 0.5).to_u32()
+    } else { 0u32 }
+    let has_transmissive = p[42] > 0.0 || p[CAM_SPLIT_GLASS] > 0.0
+    let has_lens_shift = false
+
+    let n_draws = draw_stream_count(p)
+    geom_h = wy_step(geom_h, n_draws, s.spheres.spans.len())
+    pick_index_ensure(mut idx, g)
+    let n_meshes = idx.boxes.len()
+    let open_cam = pick_cam_from_params(p)
+    let close_cam = close_cam_from_params(p)
+    let patch_ready = s.patch.state is .Ready
+    let patch_verts = s.patch.data.view_of()
+    let bounds = Vec.with_capacity<ObjectBounds>(n_draws)
+
+    for di in 0..n_draws {
+        let base = CAM_WORDS + di * INST_WORDS
+        let kind = p[base + INST_KIND]
+        let vis = p[base + VP_INST_VIS]
+        let mesh_f = p[base + INST_MESH]
+        let k = if std.f32.is_finite(kind) { std.f32.floor(kind + 0.5) } else { kind }
+
+        if k == DRAW_KIND_LENS {
+            cam_h = hash_f32_span(cam_h, p, base + INST_CTL, 6)
+            let squeeze = p[base + INST_CTL + 1]
+            let tilt_x = p[base + INST_CTL + 2]
+            let tilt_y = p[base + INST_CTL + 3]
+            let shift_x = p[base + INST_CTL + 4]
+            let shift_y = p[base + INST_CTL + 5]
+            if squeeze != 1.0 || tilt_x != 0.0 || tilt_y != 0.0 || shift_x != 0.0 || shift_y != 0.0 {
+                has_lens_shift = true
+            }
+        }
+
+        // Hash only spatial transform columns, visibility/shadow tag, mesh, kind, and cutout mask.
+        geom_h = hash_f32_pair(geom_h, kind, mesh_f)
+        geom_h = hash_f32_span(geom_h, p, base, 3)
+        geom_h = hash_f32_span(geom_h, p, base + 4, 3)
+        geom_h = hash_f32_span(geom_h, p, base + 8, 3)
+        geom_h = hash_f32_span(geom_h, p, base + 12, 4)
+        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE, 3)
+        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE + 4, 3)
+        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE + 8, 3)
+        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE + 12, 3)
+        let nys = p[base + INST_NORMAL_Y_SIGN]
+        if std.f32.abs(nys) > 1.0 {
+            geom_h = hash_f32_pair(geom_h, nys, p[base + INST_ALPHA_CUTOFF])
+        }
+
+        if draw_kind_is_light(kind) || k == DRAW_KIND_FOG {
+            light_h = wy_step(light_h, di, 1u64)
+            light_h = hash_f32_span(light_h, p, base, INST_WORDS)
+        } else {
+            light_h = hash_f32_span(light_h, p, base + INST_EMISSION, 3)
+            light_h = wy_step(light_h, f32_canon_bits(p[base + INST_EMISSIVE_MAP]).to_u64(), di)
+        }
+
+        if k == DRAW_KIND_PANE || k == DRAW_KIND_OPTICAL_SHELL
+            || (k == DRAW_KIND_INSTANCE && ((p[base + INST_IOR] > 1.0 && p[base + INST_TRANSMISSION] > 0.0) || p[base + INST_DIFFUSE_TRANSMISSION] > 0.0)) {
+            has_transmissive = true
+        }
+
+        let ob = if !vp_pickable(kind, vis) {
+            ObjectBounds.Offscreen
+        } else if !(mesh_f >= 0.0) || !std.f32.is_finite(mesh_f) {
+            ObjectBounds.Unavailable
+        } else {
+            let mid = std.f32.floor(mesh_f + 0.5).to_u64()
+            if mid >= n_meshes || !idx.boxes[mid].valid {
+                ObjectBounds.Unavailable
+            } else if open_cam is .Some(oc) {
+                let vcount = (g.spans[mid * 4 + 1] & SPAN_COUNT_MASK).to_u64()
+                let use_patch = patch_ready && s.patch.mesh.to_u64() == mid && patch_verts.len() == vcount * 8
+                let local = if use_patch { vp_mesh_aabb(patch_verts, 0, vcount) } else { idx.boxes[mid] }
+                let m_open = draw_transform_at(p, base)
+                let m_close = draw_transform_at(p, base + INST_CLOSE)
+                let lens_open = ProjectionLens { cam: oc, focus: p[7], lens_radius: p[11], fw, fh }
+                let b0 = lens_open.project_box(local, m_open)
+                let moved = !transforms_equal(m_open, m_close)
+                if close_cam is .Some(cc) {
+                    let lens_close = ProjectionLens {
+                        cam: cc, focus: p[CAM_CLOSE_FOCUS], lens_radius: p[CAM_CLOSE_LENS_RADIUS], fw, fh
+                    }
+                    b0.merge(lens_close.project_box(local, m_close))
+                } else if moved {
+                    b0.merge(lens_open.project_box(local, m_close))
+                } else {
+                    b0
+                }
+            } else {
+                ObjectBounds.Unavailable
+            }
+        }
+        bounds.push(ob)
+    }
+
+    SessionSnapshot {
+        has_3d: true
+        has_lens_shift
+        bounces
+        probe_iters
+        has_transmissive
+        has_spatial_post
+        has_overlay_2d
+        exposure_bits: f32_canon_bits(p[15])
+        camera_hash: cam_h
+        geom_hash: geom_h
+        light_hash: light_h
+        cinema: stage.cinema.clone()
+        bounds: move bounds
+    }
+}
+
+/// Lists every reason pixels outside a partial `rect`/`object` trace may differ from a full render.
+priv fn session_stale_reasons(cur: SessionSnapshot, prev: SessionSnapshot) -> Vec<str> {
+    let reasons: Vec<str> = []
+    // MetalRT validates bounces in 1..=32; bounces == 1 is direct-only (has_bounces == false).
+    if cur.bounces > 1u32 || cur.probe_iters > 0u32 {
+        reasons.push("indirect_bounces")
+    }
+    if cur.geom_hash != prev.geom_hash {
+        reasons.push("shadow_or_transform")
+    }
+    if cur.light_hash != prev.light_hash {
+        reasons.push("emissive_or_light")
+    }
+    if cur.has_transmissive || prev.has_transmissive {
+        reasons.push("transmissive_or_caustics")
+    }
+    if cur.has_spatial_post || prev.has_spatial_post
+        || cur.cinema != prev.cinema || cur.exposure_bits != prev.exposure_bits {
+        reasons.push("post_bloom_or_grade")
+    }
+    if cur.has_overlay_2d || prev.has_overlay_2d {
+        reasons.push("overlay_2d")
+    }
+    reasons
+}
+
+priv fn render_plan_full(fw: u32, fh: u32, move reason: Option<str>) -> RenderPlan {
+    RenderPlan {
+        mode: "full"
+        rect: SessionRect.full(fw, fh)
+        fallback_reason: move reason
+        stale_reasons: []
+    }
+}
+
+/// Combines previous and current projected bounds for `draw_index`, returning either the
+/// padded clamped `SessionRect` or a `fallback_reason` for full-frame promotion.
+priv fn resolve_object_rect(
+    prev: SessionSnapshot,
+    cur: SessionSnapshot,
+    draw_index: u64,
+    pad: u32,
+    fw: u32,
+    fh: u32,
+) -> Result<SessionRect, str> {
+    if cur.has_lens_shift || prev.has_lens_shift {
+        return .Err("lens_shift_or_tilt")
+    }
+    let in_cur = draw_index < cur.bounds.len()
+    let in_prev = draw_index < prev.bounds.len()
+    if !in_cur && !in_prev {
+        return .Err("object_not_found")
+    }
+    let cur_b = if in_cur { cur.bounds[draw_index] } else { ObjectBounds.Offscreen }
+    let prev_b = if in_prev { prev.bounds[draw_index] } else { ObjectBounds.Offscreen }
+    match prev_b.merge(cur_b) {
+        .Visible { rect } => .Ok(session_rect_padded(rect, pad, fw, fh))
+        .Offscreen => .Err("object_offscreen")
+        .CrossesNear => .Err("object_crosses_near_plane")
+        .Unavailable => .Err("object_bounds_unavailable")
+    }
+}

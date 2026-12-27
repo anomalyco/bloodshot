@@ -147,3 +147,22 @@ Use a fresh directory per exposure: another capture at the same tick overwrites 
 - **CAS & staging:** `--remote-cache DIR` (env `BLOODSHOT_FARM_CAS`, default `~/.cache/bloodshot/cas`), `--cas-max-gb N` (default 40, `0` = unlimited), `--no-cas`, `--auto-assets` (add `--source` or `--allow-audio` as needed), `--asset-dir DIR` and `--manifest PATH`.
 - **Forwarding & wrapping:** `--set NAME=VALUE` (repeatable), `--exec-prefix CMD` (env `BLOODSHOT_FARM_EXEC_PREFIX`, wraps only the render phase), `--audio PATH` (muxes a mastered WAV when paired with `--mux` and `--fps`; generate it without rendering video via `./target/<film> --audio-out out.wav`, also useful with `--chunk k/N --no-audio`). `--params-json <PATH|JSON>` is wired in `FilmCli` (`run_cli` and `FilmParams.apply_cli_overrides` apply `BLOODSHOT_PARAMS < --params-json < --set`). `--aov` is forwarded verbatim and not defined by `FilmCli`, so pass `BLOODSHOT_AOV` via `--env KEY=VAL` for standard films.
 - **Strict `--resume`:** skips an output only when every expected file passes PNG `IEND` / EXR v2 header checks and any `.sha256` sidecar matches.
+
+## Persistent lookdev session (`--session`)
+
+Keep the compiled film, GPU device, pipelines, cached BLASes/textures, and last frame resident across edits by piping one JSON object per line to `./target/<film> --session [--size WxH] [--scale S]` (one JSON reply per line on stdout; diagnostics on stderr; exits `0` on `EOF` or `quit`):
+
+```json
+{"cmd":"params"}
+{"cmd":"set","name":"glaze","value":0.45}
+{"cmd":"set","values":{"glaze":0.45,"key_x":-2.0}}
+{"cmd":"undo"}
+{"cmd":"render","at":"f0","out":"target/a.png","spp":8}
+{"cmd":"render","at":"f0","out":"target/b.png","object":0,"pad":8,"spp":8}
+{"cmd":"render","at":"f0","out":"target/c.png","rect":[40,40,120,90]}
+{"cmd":"quit"}
+```
+
+- **Controls:** Films wired through `run_parametric_cli(args, bind, build)` (like Celadon) validate `set` strictly by declared type and range; unknown names, wrong types, or out-of-range values mutate nothing and return `{"ok":false,"error":"...","valid":[...]}`. `undo` pops a 64-entry stack. Fixed `run_cli`/`run_scene_cli` films report `params: []`.
+- **Partial re-render & diff:** `rect` (default `pad` 0) and `object` (draw index; union of previous and new projected AABB plus DOF CoC, default `pad` 8) trace only that region on MetalRT and splice it into the cached frame. Each `render` replies with `mode` (`full`/`rect`/`object`), optional `fallback_reason`, `traced_rect`, `traced_pct`, `changed`, `changed_pixels`, `changed_pct`, `bbox`, `mae`, `rmse`, `max_diff` (all zero/`null` on the first frame), `elapsed_ms`, `may_be_stale_outside`, `stale_reasons`, and `out` (`.png` or `.exr`).
+- **Auto-promotion & staleness:** Missing cache, frame/size/camera change, temporal mode, `.exr` output, off-screen/missing/near-plane-crossing objects, and non-Metal platforms promote to `full` with `fallback_reason`. Partial renders flag `indirect_bounces` (`bounces > 1` or probes), `shadow_or_transform`, `emissive_or_light`, `transmissive_or_caustics`, `post_bloom_or_grade`, and `overlay_2d`.
