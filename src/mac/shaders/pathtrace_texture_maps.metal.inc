@@ -98,8 +98,13 @@ struct MatExt {
     uint weave_warp;       // MaskRef of the warp-on-top coverage (0 = not woven)
     uint weft_finish;      // unorm8x4: rgb = weft tint, a = weft roughness
     float weft_anisotropy, specular_aa;
+    uint sheer;            // unorm8x4: cover_warp, cover_weft, forward_g, forward_weight
+    uint fiber_tt;         // unorm8x4: tt_weight, tt_roughness, r_weight, reserved=0
+    uint fiber_tint;       // unorm8x4: rgb = linear TT dye tint, a = reserved=0
+    uint cloth_pad;        // reserved (0)
 };
-static_assert(sizeof(MatExt) == 224, "MatExt ABI");
+constant uint kMatExtWords = 60u;
+static_assert(sizeof(MatExt) == 240, "MatExt ABI");
 
 constant uint kWeatherAo          = 1u << 0;
 constant uint kWeatherMottle      = 1u << 1;
@@ -158,7 +163,7 @@ inline device const MatExt *mat_ext_lookup(device const MapBank &bank, uint draw
     if (drawId >= tbl[0]) return nullptr;
     uint extId = tbl[4u + drawId];
     if (extId == 0u || extId > tbl[1]) return nullptr;
-    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 56u);
+    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * kMatExtWords);
 }
 
 inline uchar obj_dielectric_priority(device const MapBank &bank, device const Object &o) {

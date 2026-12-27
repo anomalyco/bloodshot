@@ -164,6 +164,16 @@ float pane_clean(device const Object &o,device const MapBank &bank,float3 p,floa
     return exp(-tau/max(1e-5f,ci));
 }
 
+__attribute__((noinline)) float cloth_sheer_hit_tau(device const Object &o,device const Vertex *vertices,
+                                                    device const uint *indices,uint prim,float2 bc,
+                                                    uint sheer,float3 dir,float time,thread float3 &geomOut) {
+    Facet sf=surface_facet(o,vertices+o.span.x,indices+o.span.z+3*prim,bc,time);
+    geomOut=sf.geometric;
+    float3 sn=dot(sf.n,dir)<0.f ? sf.n : -sf.n;
+    Frame sfr=tangent_frame(object_basis(o,time),sn,sf.a,sf.b,sf.c);
+    return cloth_sheer_tau(sheer,sfr,dir);
+}
+
 float3 visibility_skipped(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                           float time,float start,uint ignore,bool clear_shadow,thread bool &skipped) {
     if (!has_panes && !has_null_medium_tlas && !ignore && !clear_shadow &&
@@ -328,6 +338,16 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                     if (has_hetero_medium && medium_top(media)==int(inst)) { medium_remove(media,int(inst)); segStart=hdist; }
                 }
             }
+        } else if (has_mat_ext && !isSphere && o.finish.w==0 && o.medium.w<=1.f &&
+                   scene.coverage.vertices && scene.coverage.indices) {
+            device const MatExt *se=mat_ext_lookup(bank,o.label.x);
+            if (!se || (se->sheer & 0xffffu)==0u) return 0;
+            float3 unusedG=0.f;
+            float td=cloth_sheer_hit_tau(o,scene.coverage.vertices,scene.coverage.indices,
+                                         h.primitive_id,h.triangle_barycentric_coord,se->sheer,d,time,unusedG);
+            if (td<=0.f) return 0;
+            tau*=td;
+            if (peak(tau)<1e-6f) return 0;
         } else return 0;
         start=past_pane(hdist);
         if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);

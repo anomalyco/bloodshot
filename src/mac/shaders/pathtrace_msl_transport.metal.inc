@@ -105,8 +105,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         uint heteroScatters=0, airCrossings=0;
         float aired=0;
 #else
-        const uint airCrossings=0;
-        const float aired=0;
+        uint airCrossings=0;
+        float aired=0;
 #endif
         uint bseed=seed+br*0x9e3779b9u;
 #if BS_SURFACE_ONLY
@@ -420,6 +420,30 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             veil(extra,objects,uint(cam.limits.y),r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false);
             fogDist+=hit.distance;
         }
+        // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).
+        if (has_mat_ext && has_panes && !sphereHit && o.finish.w==0 && o.medium.w<=1.f && thinCrossings<16u) {
+            device const MatExt *sExt=mat_ext_lookup(bank,o.label.x);
+            if (sExt && (sExt->sheer & 0xffffu)!=0u) {
+                float3 sgRaw=0.f;
+                float td=cloth_sheer_hit_tau(o,vertices,indices,hit.primitive_id,
+                                             hit.triangle_barycentric_coord,sExt->sheer,r.direction,time,sgRaw);
+                if (td>0.f && uniform01(hash32(randomKey^0x6d2b79f5u))<td) {
+                    if (!surfDepth) {
+                        guide.instance=~0u;
+                        if (write_matte && primary && mask==1u) eye.matte=float3(0.f);
+                    }
+                    width+=spread*hit.distance;
+                    if (last_pdf>0.f) last_dist+=hit.distance;
+                    float3 sg=dot(sgRaw,r.direction)<0.f ? sgRaw : -sgRaw;
+                    float3 hp=triangle_hit_pos(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
+                                               hit.triangle_barycentric_coord,time);
+                    r=ray(ray_origin(hp,-sg),r.direction,0.f,INFINITY);
+                    ++thinCrossings; ++limit;
+                    ++airCrossings; aired+=hit.distance;
+                    BS_PATH_CONTINUE;
+                }
+            }
+        }
         bool screen=screen_hit(o);
         // A terminal query only completes the last direct estimate. It
         // can see a sampled screen via MIS, but cannot buy another glass
@@ -641,7 +665,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                         if (has_mat_ext && (hitEb & kExtFuzzRough)) fr=saturate(mask_apply1(bank,hitExt->fuzz_roughness,fr,surf.mask));
                         if (has_mat_ext && (hitEb & kExtFuzzColor)) fc=saturate(mask_apply3(bank,hitExt->fuzz_color,fc,surf.mask));
                         float ef=fuzz_ltc(max(1.e-5f,saturate(dot(v,n))),clamp(fr,.01f,1.f)).z;
-                        ga=mix(ga,fc,saturate(saturate(fw)*ef));
+                        ga=mix(ga,fc*surf.ao,saturate(saturate(fw)*ef));
                     }
                 }
             }

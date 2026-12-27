@@ -80,11 +80,14 @@ enum {
 
 enum {
     BS_MAT_EXT_PRESENT_MASK = ((1u << BS_MAT_EXT_SLOTS) - 1u),
-    BS_MAT_EXT_WORDS        = 56u, // 224 bytes (14 x 16B): masks + medium/matte + triplanar/weathering + weave
+    BS_MAT_EXT_WORDS        = 60u, // 240 bytes (15 x 16B): masks + medium/matte + triplanar/weathering + weave + cloth
     BS_MAT_EXT_HEADER_WORDS = 4u,  // drawCount, extCount, extOffsetWords, reserved
     BS_MAT_EXT_MAX_COUNT    = 65536u,
     BS_MATTE_GROUP_MAX      = 3u,  // 0 = none, 1 = R, 2 = G, 3 = B
     BS_DIELECTRIC_PRIORITY_MAX = 255u, // 0 = default (LIFO ties), 1..255 = higher wins
+    BS_MAT_EXT_SHEER_COVER_MASK         = 0x0000ffffu, // cover_warp | (cover_weft << 8); 0 = opaque
+    BS_MAT_EXT_FIBER_TT_RESERVED_MASK   = 0xff000000u, // byte 3 of fiber_tt must be 0
+    BS_MAT_EXT_FIBER_TINT_RESERVED_MASK = 0xff000000u, // byte 3 of fiber_tint must be 0
     BS_MEDIUM_WORDS         = 24u, // 6 x 16-byte rows (96 bytes)
     BS_MEDIUM_HEADER_WORDS  = 4u,  // count, 0, 0, 0
     BS_MEDIUM_MAX_COUNT     = 1024u,
@@ -131,6 +134,10 @@ typedef struct {
     uint32_t weft_finish;     // unorm8x4, low byte first: rgb = weft tint, a = weft roughness
     float weft_anisotropy;    // [0, 1] highlight stretch across weft yarns (along V)
     float specular_aa;        // [0, 1] share of filtered normal variance added to alpha^2 (0 = legacy)
+    uint32_t sheer;           // unorm8x4: cover_warp, cover_weft, forward_g, forward_weight (0 = off)
+    uint32_t fiber_tt;        // unorm8x4: tt_weight, tt_roughness, r_weight, reserved=0 (0 = off)
+    uint32_t fiber_tint;      // unorm8x4: rgb = linear TT dye tint, a = reserved=0
+    uint32_t cloth_pad;       // reserved (must be 0)
 } BsMatExt;
 
 // Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
@@ -164,10 +171,16 @@ static inline bool bs_mask_ref_valid(uint32_t ref) {
     return idx >= 1u && idx <= BS_MAP_MAX_COUNT && wrap < BS_MAP_BIND_MODES;
 }
 
+static inline bool bs_mat_ext_cloth_valid(const BsMatExt *e) {
+    return (e->fiber_tt & BS_MAT_EXT_FIBER_TT_RESERVED_MASK) == 0u &&
+           (e->fiber_tint & BS_MAT_EXT_FIBER_TINT_RESERVED_MASK) == 0u &&
+           e->cloth_pad == 0u;
+}
+
 _Static_assert(BS_MASK_VALID_MASK == 0x007fffffu, "BS_MASK_VALID_MASK must cover bits 0..22");
 _Static_assert(BS_MAT_EXT_SLOTS == 23, "BS_MAT_EXT_SLOTS must be 23");
-_Static_assert(BS_MAT_EXT_WORDS == 56u, "BS_MAT_EXT_WORDS must be 56");
-_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 224 bytes");
+_Static_assert(BS_MAT_EXT_WORDS == 60u, "BS_MAT_EXT_WORDS must be 60");
+_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 240 bytes");
 _Static_assert(sizeof(BsMatExt) % 16u == 0u, "BsMatExt must be 16-byte aligned");
 _Static_assert(offsetof(BsMatExt, slots) == 4u, "BsMatExt.slots offset");
 _Static_assert(offsetof(BsMatExt, medium_id) == 96u, "BsMatExt.medium_id offset");
@@ -178,6 +191,10 @@ _Static_assert(offsetof(BsMatExt, ao) == 112u, "BsMatExt.ao offset");
 _Static_assert(offsetof(BsMatExt, dielectric_priority) == 204u, "BsMatExt.dielectric_priority offset");
 _Static_assert(offsetof(BsMatExt, weave_warp) == 208u, "BsMatExt.weave_warp offset");
 _Static_assert(offsetof(BsMatExt, specular_aa) == 220u, "BsMatExt.specular_aa offset");
+_Static_assert(offsetof(BsMatExt, sheer) == 224u, "BsMatExt.sheer offset");
+_Static_assert(offsetof(BsMatExt, fiber_tt) == 228u, "BsMatExt.fiber_tt offset");
+_Static_assert(offsetof(BsMatExt, fiber_tint) == 232u, "BsMatExt.fiber_tint offset");
+_Static_assert(offsetof(BsMatExt, cloth_pad) == 236u, "BsMatExt.cloth_pad offset");
 _Static_assert(sizeof(BsMedium3D) == BS_MEDIUM_WORDS * sizeof(uint32_t), "BsMedium3D must be 96 bytes");
 _Static_assert(sizeof(BsMedium3D) % 16u == 0u, "BsMedium3D must be 16-byte aligned");
 _Static_assert(offsetof(BsMedium3D, vol_slot) == 80u, "BsMedium3D.vol_slot offset");

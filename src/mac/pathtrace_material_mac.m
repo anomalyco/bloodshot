@@ -264,6 +264,7 @@ void bs_trace_mat_ext_clear(BsTrace *frame) {
     frame->matExt.maxMediumId = 0;
     frame->matExt.hasPriority = false;
     frame->matExt.woven = false;
+    frame->matExt.hasSheer = false;
 }
 
 void bs_trace_mediums_clear(BsTrace *frame) {
@@ -567,7 +568,7 @@ static void apply_mat_ext_labels(BsTrace *frame, const uint32_t *extOfDraw,
 void bs_trace_side_tables_share(BsTrace *dst, const BsTrace *src) {
     dst->matExt = src->matExt;
     dst->mediums = src->mediums;
-    if (src->mediums.active || src->matExt.hasPriority) dst->studioMIS = false;
+    if (src->mediums.active || src->matExt.hasPriority || src->matExt.hasSheer) dst->studioMIS = false;
     if (src->matExt.buf && src->matExt.extCount > 0u && src->matExt.drawCount > 0u) {
         const uint32_t *tbl = (const uint32_t *)src->matExt.buf.contents;
         const uint32_t *extOfDraw = tbl + BS_MAT_EXT_HEADER_WORDS;
@@ -599,7 +600,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
 
     const BsMatExt *recs = (const BsMatExt *)exts;
     uint32_t presentUnion = 0, weatherUnion = 0, maxMediumId = 0;
-    bool hasPriority = false, woven = false;
+    bool hasPriority = false, woven = false, hasSheer = false;
     for (uint32_t i = 0; i < extCount; ++i) {
         const BsMatExt *e = &recs[i];
         if ((e->present_bits & ~(uint32_t)BS_MAT_EXT_PRESENT_MASK) != 0u)
@@ -640,7 +641,10 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "invalid Scene3D Weave warp mask");
         if (!bs_in(e->weft_anisotropy, 0, 1) || !bs_in(e->specular_aa, 0, 1))
             return bs_trace_err(err, cap, "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]");
+        if (!bs_mat_ext_cloth_valid(e))
+            return bs_trace_err(err, cap, "Scene3D MatExt reserved cloth bits set");
         woven |= e->weave_warp != 0u;
+        hasSheer |= (e->sheer & BS_MAT_EXT_SHEER_COVER_MASK) != 0u;
         weatherUnion |= wantWeather;
         if (e->medium_id > maxMediumId) maxMediumId = e->medium_id;
         uint32_t actual = 0;
@@ -690,7 +694,8 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     frame->matExt.maxMediumId = maxMediumId;
     frame->matExt.hasPriority = hasPriority;
     frame->matExt.woven = woven;
-    if (hasPriority) frame->studioMIS = false;
+    frame->matExt.hasSheer = hasSheer;
+    if (hasPriority || hasSheer) frame->studioMIS = false;
     return true;
 }
 

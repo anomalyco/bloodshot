@@ -112,7 +112,7 @@ inline bool is_null_medium_raw(device const MapBank *bank, device const Object &
     if (!tbl || o.label.x >= tbl[0]) return false;
     uint extId = tbl[4u + o.label.x];
     if (extId == 0u || extId > tbl[1]) return false;
-    device const MatExt *ext = (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 56u);
+    device const MatExt *ext = (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * kMatExtWords);
     return ext->medium_id > 0u;
 }
 #endif
