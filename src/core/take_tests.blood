@@ -1,0 +1,631 @@
+/// Hermetic unit tests for `Codec`, `TakeHash`, `Hasher`, `Events`, `TimeMap`,
+/// `Solver<F>`, `Resumable<F>`, `Coupled`, `Hook`, and atomic BLAKE3-keyed `Take<F>`.
+namespace bloodshot
+
+priv fn dur_ms(n: i64) -> std.time.Duration { std.time.millis(n) }
+
+priv fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn roundtrip<T: Codec>(v: T) -> T fails { Error } {
+    let out = std.bytes.Bytes.new()
+    Codec.encode<T>(v, mut out)
+    let off: u64 = 0
+    let got = Codec.decode<T>(out.view_of(), mut off)?
+    assert off == out.len()
+    got
+}
+
+priv fn sample_event(t_ms: i64, source_id: u32, seed: u64, energy_j: f32, kind: EventKind) -> Event {
+    Event {
+        t: dur_ms(t_ms)
+        pos: v3(1.0, 2.0, 3.0)
+        energy_j
+        kind
+        source_id
+        seed
+    }
+}
+
+/// Minimal deterministic solver for cache, `.Sim`/`.Look`, and divergence tests.
+@derive(Copy)
+priv struct BallSolver {
+    priv ver: u32 = 1
+    priv gravity: f32 = -10.0
+    priv albedo: f32 = 0.5
+    priv pos: f32 = 0.0
+    priv vel: f32 = 4.0
+    priv fail_at_step: Option<u64> = .None
+    priv forbid_step: bool = false
+}
+
+impl Solver<f32> for BallSolver {
+    fn name(_s: BallSolver) -> str { "test.ball" }
+    fn version(s: BallSolver) -> u32 { s.ver }
+    fn hash_spec(s: BallSolver, mut h: Hasher) {
+        h.param(.Sim, "gravity", s.gravity)
+        h.param(.Sim, "init_pos", s.pos)
+        h.param(.Sim, "init_vel", s.vel)
+        h.param(.Look, "albedo", s.albedo)
+    }
+    fn step(mut s: BallSolver, step: Step, mut events: Events) fails { Error } {
+        if s.forbid_step {
+            fail err(ErrorKind.SolverDiverged, "unexpected solver step on cache hit")
+        }
+        if s.fail_at_step is .Some(bad) && step.index == bad {
+            fail err(ErrorKind.SolverDiverged, "diverged at step $bad")
+        }
+        let dt = (step.dt.ns.to_f64() / 1_000_000_000.0).to_f32()
+        s.vel = s.vel + s.gravity * dt
+        s.pos = s.pos + s.vel * dt
+        if step.index == 1 {
+            events.push(Event {
+                t: step.t
+                pos: v3(0.0, s.pos, 0.0)
+                energy_j: 2.5
+                kind: .Impact { other_id: 7, impulse_ns: 1.25 }
+                source_id: 1
+                seed: 42
+            })
+        }
+    }
+    fn snapshot(s: BallSolver) -> f32 {
+        assert !s.forbid_step
+        s.pos
+    }
+}
+
+impl Resumable<f32> for BallSolver {
+    fn seed_from(mut s: BallSolver, frame: f32) fails { Error } {
+        if !std.f32.is_finite(frame) {
+            fail err(ErrorKind.InvalidInput, "non-finite seed frame")
+        }
+        s.pos = frame
+    }
+}
+
+priv struct CounterSolver {
+    priv label: str
+    priv value: i64 = 0
+    priv delta: i64 = 1
+}
+
+impl Solver<i64> for CounterSolver {
+    fn name(s: CounterSolver) -> str { s.label.clone() }
+    fn version(_s: CounterSolver) -> u32 { 1 }
+    fn hash_spec(s: CounterSolver, mut h: Hasher) {
+        h.i64(s.value)
+        h.i64(s.delta)
+    }
+    fn step(mut s: CounterSolver, _step: Step, mut _events: Events) fails { Error } {
+        s.value += s.delta
+    }
+    fn snapshot(s: CounterSolver) -> i64 { s.value }
+}
+
+@derive(Copy)
+priv struct TransferLink {
+    priv gain: i64
+}
+
+impl Coupling<CounterSolver, CounterSolver> for TransferLink {
+    fn hash_link(c: TransferLink, mut h: Hasher) {
+        h.i64(c.gain)
+    }
+    fn exchange(
+        c: TransferLink,
+        step: Step,
+        mut a: CounterSolver,
+        mut b: CounterSolver,
+        mut events: Events,
+    ) fails { Error } {
+        b.value += a.value * c.gain
+        if step.index == 0 {
+            events.push(sample_event(step.t.ns / 1_000_000, 9, 100, 1.0, .Contact { other_id: 2, force_n: 3.0 }))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AccumHook {
+    priv threshold: i64
+    priv fired_count: u32 = 0
+    priv total_seen: i64 = 0
+}
+
+impl Hook<CounterSolver> for AccumHook {
+    fn hash_hook(h_self: AccumHook, mut h: Hasher) {
+        h.i64(h_self.threshold)
+    }
+    fn on_step(
+        mut h_self: AccumHook,
+        step: Step,
+        mut s: CounterSolver,
+        mut events: Events,
+    ) fails { Error } {
+        h_self.total_seen += s.value
+        if s.value >= h_self.threshold && h_self.fired_count == 0 {
+            h_self.fired_count += 1
+            s.value += 100
+            events.push(Event {
+                t: step.t
+                pos: v3(0.0, 0.0, 0.0)
+                energy_j: h_self.total_seen.to_f32()
+                kind: .Custom { tag: 77, value: h_self.fired_count.to_f32() }
+                source_id: 5
+                seed: 99
+            })
+        }
+    }
+}
+
+test "bloodshot.codec: round-trip primitives, vectors, tuples, options, and reject corruption" {
+    assert roundtrip(true)? == true
+    assert roundtrip(false)? == false
+    assert roundtrip(200u8)? == 200u8
+    assert roundtrip(50_000u16)? == 50_000u16
+    assert roundtrip(0xdead_beefu32)? == 0xdead_beefu32
+    assert roundtrip(0x0123_4567_89ab_cdefu64)? == 0x0123_4567_89ab_cdefu64
+    assert roundtrip(-123_456i32)? == -123_456i32
+    assert roundtrip(-9_000_000_000_000i64)? == -9_000_000_000_000i64
+    assert roundtrip(3.25f32)?.to_bits() == 3.25f32.to_bits()
+    assert roundtrip(-1.5e-12f64)?.to_bits() == (-1.5e-12f64).to_bits()
+    assert roundtrip("bloodshot-0.2")? == "bloodshot-0.2"
+    assert roundtrip(dur_ms(-250))? == dur_ms(-250)
+
+    let p = roundtrip(v3(1.5, -2.25, 3.75))?
+    assert p.x == 1.5 && p.y == -2.25 && p.z == 3.75
+    let dp = roundtrip(bloodshot.space3d.Vec3 { x: 10.0, y: -20.5, z: 30.25 })?
+    assert dp.x == 10.0 && dp.y == -20.5 && dp.z == 30.25
+
+    let xs: Vec<u32> = [10, 20, 30]
+    let xs_rt = roundtrip(xs)?
+    assert xs_rt.len() == 3 && xs_rt[0] == 10 && xs_rt[2] == 30
+
+    let pair = roundtrip((7u32, -9i64))?
+    assert pair.0 == 7 && pair.1 == -9
+
+    let some_v: Option<u32> = .Some(42)
+    let none_v: Option<u32> = .None
+    assert roundtrip(some_v)? == .Some(42u32)
+    assert roundtrip(none_v)? == .None
+
+    // Reject non-canonical bool, invalid Option tag, truncated u32, OOM-bomb Vec, invalid UTF-8.
+    let off: u64 = 0
+    assert try { let _ = Codec.decode<bool>([2u8], mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+
+    off = 0
+    assert try { let _ = Codec.decode<Option<u8>>([2u8], mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+
+    off = 0
+    assert try { let _ = Codec.decode<u32>([1u8, 2u8], mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_u64_le(1_000_000)
+    bomb.push_byte(1)
+    off = 0
+    assert try { let _ = Codec.decode<Vec<u8>>(bomb.view_of(), mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u64_le(2)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    off = 0
+    assert try { let _ = Codec.decode<str>(bad_utf8.view_of(), mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+
+    // Reject unknown EventKind tag and non-zero padding in single-field variants.
+    let bad_kind = std.bytes.Bytes.new()
+    bad_kind.push_byte(99)
+    bad_kind.push_u32_le(0)
+    bad_kind.push_u32_le(0)
+    off = 0
+    assert try { let _ = Codec.decode<EventKind>(bad_kind.view_of(), mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+
+    let bad_pad = std.bytes.Bytes.new()
+    bad_pad.push_byte(3) // Tear
+    bad_pad.push_u32_le(1.0f32.to_bits())
+    bad_pad.push_u32_le(1)
+    off = 0
+    assert try { let _ = Codec.decode<EventKind>(bad_pad.view_of(), mut off)?; false } catch { Error { kind, .. } => kind == ErrorKind.Cache }
+}
+
+test "bloodshot.take_hash: hex round-trip, invalid hex rejection, and hasher domain separation" {
+    let h = Hasher.new()
+    h.str("silk")
+    h.u64(42)
+    h.bool(true)
+    h.f32(1.5)
+    h.f64(2.5)
+    let digest = h.finish()
+    let hex = digest.to_hex()
+    assert hex.len() == 64
+    assert TakeHash.parse(hex)? == digest
+    assert roundtrip(digest)? == digest
+
+    // Uppercase hex parses to the same digest.
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let pu = TakeHash.parse(upper)?
+    assert pu == TakeHash.parse(lower)?
+    assert pu.to_hex() == lower
+
+    // Reject wrong lengths and invalid hex characters.
+    for bad in [
+        "",
+        "0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde ",
+    ] {
+        let rejected = try { let _ = TakeHash.parse(bad)?; false } catch {
+            Error { kind, .. } => kind == ErrorKind.InvalidInput
+        }
+        assert rejected
+    }
+
+    // Domain separation and float canonicalization.
+    let h1 = Hasher.new(); h1.str("ab"); h1.str("c")
+    let h2 = Hasher.new(); h2.str("a"); h2.str("bc")
+    assert h1.finish() != h2.finish()
+
+    let hs = Hasher.new(); hs.str("ab")
+    let hb = Hasher.new(); hb.bytes(b"ab")
+    assert hs.finish() != hb.finish()
+
+    let hz1 = Hasher.new(); hz1.f32(0.0); hz1.f64(0.0)
+    let hz2 = Hasher.new(); hz2.f32(-0.0); hz2.f64(-0.0)
+    assert hz1.finish() == hz2.finish()
+
+    let hn1 = Hasher.new(); hn1.f32(std.f32.from_bits(0x7fc0_0001)); hn1.f64(std.f64.from_bits(0x7ff8_0000_0000_0001))
+    let hn2 = Hasher.new(); hn2.f32(std.f32.from_bits(0x7fc0_0099)); hn2.f64(std.f64.from_bits(0x7ff8_0000_0000_0099))
+    assert hn1.finish() == hn2.finish()
+
+    // ParamKind.Look is excluded; ParamKind.Sim is included.
+    let p1 = Hasher.new(); p1.param(.Sim, "g", 9.8f32); p1.param(.Look, "tint", 0.1f32)
+    let p2 = Hasher.new(); p2.param(.Sim, "g", 9.8f32); p2.param(.Look, "tint", 0.9f32)
+    let p3 = Hasher.new(); p3.param(.Sim, "g", 9.9f32); p3.param(.Look, "tint", 0.1f32)
+    assert p1.finish() == p2.finish()
+    assert p1.finish() != p3.finish()
+}
+
+test "bloodshot.events: monoid laws, deterministic sort, filter, in_range, capped, and codec" {
+    let empty = Events.empty()
+    assert empty.is_empty() && empty.len() == 0
+    assert empty.first() is .None
+
+    let a = Events.from_vec([
+        sample_event(200, 2, 1, 5.0, .Fracture { area_m2: 0.2, stress_pa: 1000.0 }),
+        sample_event(100, 2, 1, 2.0, .Impact { other_id: 3, impulse_ns: 4.0 }),
+        sample_event(100, 1, 9, 1.0, .Tear { length_m: 0.5 }),
+    ])
+    let b = Events.from_vec([
+        sample_event(100, 1, 2, 3.0, .Crest { jacobian: -0.1, height_m: 1.2 }),
+        sample_event(-50, 0, 1, 0.5, .Splash { volume_m3: 0.01 }),
+        sample_event(300, 4, 1, 8.0, .Contact { other_id: 5, force_n: 12.0 }),
+    ])
+    let c = Events.from_vec([
+        sample_event(150, 3, 1, 4.0, .Flow { speed_mps: 2.0, depth_m: 0.3 }),
+        sample_event(250, 3, 2, 6.0, .Ignite { temp_k: 900.0 }),
+        sample_event(250, 3, 3, 7.0, .Strike { current_a: 15_000.0 }),
+        sample_event(400, 5, 1, 0.2, .Shed { mass_kg: 0.05 }),
+        sample_event(500, 6, 1, 9.0, .Custom { tag: 11, value: 3.5 }),
+    ])
+
+    // Identity, associativity, commutativity.
+    assert Events.merge(empty, a) == a
+    assert Events.merge(a, empty) == a
+    let left = Events.merge(Events.merge(a, b), c)
+    let right = Events.merge(a, Events.merge(b, c))
+    assert left == right
+    assert Events.merge(a, b) == Events.merge(b, a)
+    assert left.len() == 11
+
+    // Out-of-order push matches from_vec.
+    let pushed = Events.empty()
+    pushed.push(sample_event(200, 2, 1, 5.0, .Fracture { area_m2: 0.2, stress_pa: 1000.0 }))
+    pushed.push(sample_event(100, 2, 1, 2.0, .Impact { other_id: 3, impulse_ns: 4.0 }))
+    pushed.push(sample_event(100, 1, 9, 1.0, .Tear { length_m: 0.5 }))
+    assert pushed == a
+
+    // Deterministic sorted order and first/view.
+    let slice = left.view()
+    for i in 1..slice.len() {
+        assert slice[i - 1].t.ns <= slice[i].t.ns
+    }
+    let .Some(first) = left.first() else { fail err(ErrorKind.Verify, "expected first event") }
+    assert first.t == dur_ms(-50)
+
+    // filter and in_range.
+    let hot = left.filter { ev => ev.energy_j >= 5.0 }
+    assert hot.len() == 5
+    let mid = left.in_range(dur_ms(100), dur_ms(200))
+    assert mid.len() == 5
+    assert left.in_range(dur_ms(200), dur_ms(100)).is_empty()
+
+    // capped: deterministic, sorted, edge cases.
+    assert left.capped(0, 7).is_empty()
+    assert left.capped(50, 7) == left
+    let cap1 = left.capped(4, 123)
+    let cap2 = left.capped(4, 123)
+    let cap3 = left.capped(4, 456)
+    assert cap1.len() == 4 && cap1 == cap2
+    let cs = cap1.view()
+    for i in 1..cs.len() { assert cs[i - 1].t.ns <= cs[i].t.ns }
+    assert cap1 != cap3
+
+    // Codec round-trip across all 11 EventKind variants.
+    assert roundtrip(left)? == left
+}
+
+test "bloodshot.time_map: unwrapped shutter continuity across looped, reversed, scaled, clamped, compose" {
+    let id = TimeMap.identity()
+    let s_id = id.sample(dur_ms(100), dur_ms(20))
+    assert s_id.open == dur_ms(100) && s_id.mid == dur_ms(110) && s_id.close == dur_ms(120)
+    assert s_id.shutter == dur_ms(20) && s_id.rate == 1.0
+
+    // Loop seam: 990 ms + 20 ms shutter stays continuous at 990..1010 ms (never jumps to 10 ms!).
+    let lp = TimeMap.looped(dur_ms(1000))
+    assert lp.at(dur_ms(1010)) == dur_ms(10)
+    assert lp.at(dur_ms(-10)) == dur_ms(990)
+    let s_lp = lp.sample(dur_ms(990), dur_ms(20))
+    assert s_lp.open == dur_ms(990)
+    assert s_lp.mid == dur_ms(1000)
+    assert s_lp.close == dur_ms(1010)
+    assert s_lp.shutter == dur_ms(20)
+    assert s_lp.rate == 1.0
+    assert TimeMap.looped(dur_ms(0)).at(dur_ms(2500)) == dur_ms(2500)
+
+    // Reversed: 2000 ms clip at t = 500 ms moves smoothly backward with non-negative shutter.
+    let rev = TimeMap.reversed(dur_ms(2000))
+    let s_rev = rev.sample(dur_ms(500), dur_ms(20))
+    assert s_rev.open == dur_ms(1500)
+    assert s_rev.mid == dur_ms(1490)
+    assert s_rev.close == dur_ms(1480)
+    assert s_rev.shutter == dur_ms(20)
+    assert s_rev.rate == -1.0
+
+    // Scaled (including non-finite -> hold).
+    let fast = TimeMap.scaled(2.5)
+    let s_fast = fast.sample(dur_ms(100), dur_ms(20))
+    assert s_fast.open == dur_ms(250) && s_fast.mid == dur_ms(275) && s_fast.close == dur_ms(300)
+    assert s_fast.shutter == dur_ms(50) && s_fast.rate == 2.5
+    let nan_map = TimeMap.scaled(std.f64.NAN)
+    assert nan_map.rate(dur_ms(10)) == 0.0 && nan_map.at(dur_ms(10)) == dur_ms(0)
+
+    // Shifted and clamped.
+    let cl = TimeMap.clamped(dur_ms(100), dur_ms(500))
+    assert cl.at(dur_ms(50)) == dur_ms(100) && cl.rate(dur_ms(50)) == 0.0
+    assert cl.at(dur_ms(200)) == dur_ms(200) && cl.rate(dur_ms(200)) == 1.0
+    assert cl.at(dur_ms(900)) == dur_ms(500) && cl.rate(dur_ms(900)) == 0.0
+    assert TimeMap.clamped(dur_ms(500), dur_ms(100)).at(dur_ms(300)) == dur_ms(500)
+
+    // Compose: scaled(-2.0) -> shifted(1000) -> looped(1000), crossing the 0 seam in reverse.
+    let comp = TimeMap.compose(
+        TimeMap.compose(TimeMap.scaled(-2.0), TimeMap.shifted(dur_ms(1000))),
+        TimeMap.looped(dur_ms(1000)),
+    )
+    // At t = 495 ms: -990 + 1000 = 10 ms; shutter 20 ms at rate -2.0 => 10 -> -10 -> -30 (no jump to 970!).
+    let s_comp = comp.sample(dur_ms(495), dur_ms(20))
+    assert s_comp.open == dur_ms(10)
+    assert s_comp.mid == dur_ms(-10)
+    assert s_comp.close == dur_ms(-30)
+    assert s_comp.shutter == dur_ms(40)
+    assert s_comp.rate == -2.0
+}
+
+test "bloodshot.take: cache hit on Look edit, miss on Sim/seed/dt/version, no poison, corrupt recovery" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/test-take-cache-pr2"
+        remove_dir_quiet(dir)
+        defer { remove_dir_quiet(dir) }
+
+        let spec = TakeSpec { duration: dur_ms(400), sample_hz: 10, seed: 7 }
+        // Memory mode writes nothing to disk.
+        let mem_take = Take.record_cached(dir, BallSolver {}, TakeSpec { cache: .Memory, ..spec })?
+        assert !(std.sys.Fs.exists(dir)?)
+
+        // First cached run records and writes <dir>/<hex>.btake.
+        let t1 = Take.record_cached(dir, BallSolver { albedo: 0.2 }, spec)?
+        assert t1.hash() == mem_take.hash()
+        assert t1.len() == 6 // [0, 400 + 100 tail] at 100 ms dt => 5 steps => 6 frames
+        assert t1.events().len() == 1
+        let path = take_cache_path(dir, t1.hash())
+        assert std.sys.Fs.exists(path)?
+
+        // Look-only edit is a guaranteed cache hit: forbid_step proves step count == 0.
+        let t_look = Take.record_cached(dir, BallSolver { albedo: 0.95, forbid_step: true }, spec)?
+        assert t_look.hash() == t1.hash()
+        assert t_look.len() == t1.len()
+        for i in 0..t1.len() {
+            let .Some(a) = t1.frame(i) else { fail err(ErrorKind.Verify, "missing frame") }
+            let .Some(b) = t_look.frame(i) else { fail err(ErrorKind.Verify, "missing frame") }
+            assert a.to_bits() == b.to_bits()
+        }
+        assert t_look.events() == t1.events()
+
+        // Direct Take.load matches bit-for-bit.
+        let .Some(loaded) = Take.load<f32>(dir, t1.hash())? else {
+            fail err(ErrorKind.Verify, "expected Take.load hit")
+        }
+        assert loaded.events() == t1.events()
+
+        // Cache misses on .Sim, seed, sample_hz (dt), version, preroll, tail.
+        let t_sim = Take.record_cached(dir, BallSolver { gravity: -9.81 }, spec)?
+        let t_seed = Take.record_cached(dir, BallSolver {}, TakeSpec { seed: 8, ..spec })?
+        let t_dt = Take.record_cached(dir, BallSolver {}, TakeSpec { sample_hz: 20, ..spec })?
+        let t_ver = Take.record_cached(dir, BallSolver { ver: 2 }, spec)?
+        let t_pre = Take.record_cached(dir, BallSolver {}, TakeSpec { preroll: dur_ms(100), ..spec })?
+        let t_tail = Take.record_cached(dir, BallSolver {}, TakeSpec { tail: .Some(dur_ms(200)), ..spec })?
+        assert t_sim.hash() != t1.hash()
+        assert t_seed.hash() != t1.hash()
+        assert t_dt.hash() != t1.hash()
+        assert t_ver.hash() != t1.hash()
+        assert t_pre.hash() != t1.hash()
+        assert t_tail.hash() != t1.hash()
+
+        // No cache poison when a fresh solve diverges mid-run.
+        let bad_spec = TakeSpec { seed: 999, ..spec }
+        let bad_resolved = resolve_take_spec(bad_spec)?
+        let bad_hash = compute_take_hash(BallSolver {}, bad_spec, bad_resolved)
+        let bad_path = take_cache_path(dir, bad_hash)
+        let diverged = try {
+            let _ = Take.record_cached(dir, BallSolver { fail_at_step: .Some(2) }, bad_spec)?
+            false
+        } catch {
+            Error { kind, .. } => kind == ErrorKind.SolverDiverged
+        }
+        assert diverged
+        assert !(std.sys.Fs.exists(bad_path)?)
+        assert !(std.sys.Fs.exists("${bad_path}.tmp")?)
+
+        // Failed Rebuild leaves the previous valid cache entry intact.
+        let rebuild_failed = try {
+            let _ = Take.record_cached(dir, BallSolver { fail_at_step: .Some(1) }, TakeSpec { cache: .Rebuild, ..spec })?
+            false
+        } catch {
+            Error { kind, .. } => kind == ErrorKind.SolverDiverged
+        }
+        assert rebuild_failed
+        let still_ok = Take.record_cached(dir, BallSolver { forbid_step: true }, spec)?
+        assert still_ok.hash() == t1.hash()
+
+        // Recovery from corrupted payload byte + stale .tmp file.
+        let raw = std.sys.Fs.read(path)?
+        raw[70] = raw[70] ^ 0x01u8
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+        std.sys.Fs.write_atomic("${path}.tmp", b"stale-partial-write")?
+        assert Take.load<f32>(dir, t1.hash())? is .None
+        let recovered = Take.record_cached(dir, BallSolver {}, spec)?
+        assert recovered.hash() == t1.hash()
+        assert !(std.sys.Fs.exists("${path}.tmp")?)
+        let _ = Take.record_cached(dir, BallSolver { forbid_step: true }, spec)?
+
+        // Recovery from truncated cache file.
+        std.sys.Fs.write_atomic(path, b"BSTAKE01")?
+        assert Take.load<f32>(dir, t1.hash())? is .None
+        let recovered2 = Take.record_cached(dir, BallSolver {}, spec)?
+        assert recovered2.len() == t1.len()
+
+        // Recovery from stale format version (byte 8) and wrong magic.
+        let raw2 = std.sys.Fs.read(path)?
+        raw2[8] = 99u8
+        std.sys.Fs.write_atomic(path, raw2.view_of())?
+        assert Take.load<f32>(dir, t1.hash())? is .None
+        let _ = Take.record_cached(dir, BallSolver {}, spec)?
+
+        // TakeSpec validation.
+        for bad in [
+            TakeSpec { duration: dur_ms(100), sample_hz: 0 },
+            TakeSpec { duration: dur_ms(-1), sample_hz: 10 },
+            TakeSpec { duration: dur_ms(100), sample_hz: 10, preroll: dur_ms(-1) },
+            TakeSpec { duration: dur_ms(100), sample_hz: 10, tail: .Some(dur_ms(-1)) },
+        ] {
+            let rejected = try { let _ = Take.record(BallSolver {}, bad)?; false } catch {
+                Error { kind, .. } => kind == ErrorKind.InvalidInput
+            }
+            assert rejected
+        }
+    }
+}
+
+test "bloodshot.take: coupled, split, map, hook, resumable, preroll/tail, remap, looped, and replay" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/test-take-coupled-pr2"
+        remove_dir_quiet(dir)
+        defer { remove_dir_quiet(dir) }
+
+        let spec = TakeSpec {
+            duration: dur_ms(300)
+            sample_hz: 10
+            preroll: dur_ms(100)
+            tail: .Some(dur_ms(100))
+        }
+        // Zero-turbofish coupled recording: [-100, 400] at 100 ms => 5 steps => 6 frames.
+        let pair_take = Take.record_cached(
+            dir,
+            coupled(
+                CounterSolver { label: "a", value: 1, delta: 1 },
+                CounterSolver { label: "b", value: 0, delta: 0 },
+                TransferLink { gain: 2 },
+            ),
+            spec,
+        )?
+        assert pair_take.len() == 6
+        let (sp_start, sp_end) = pair_take.span()
+        assert sp_start == dur_ms(-100) && sp_end == dur_ms(400)
+        assert pair_take.events().len() == 1
+
+        let (ta, tb) = pair_take.split()
+        // a: 1, 2, 3, 4, 5, 6
+        // b: 0, 0+2=2, 2+4=6, 6+6=12, 12+8=20, 20+10=30
+        assert ta.at(dur_ms(-500)) == 1 // clamped before -preroll
+        assert ta.at(dur_ms(-100)) == 1
+        assert ta.at(dur_ms(0)) == 2
+        assert ta.at(dur_ms(400)) == 6
+        assert ta.at(dur_ms(9999)) == 6 // clamped after duration + tail
+        assert tb.frame(0) == .Some(0i64)
+        assert tb.frame(1) == .Some(2i64)
+        assert tb.frame(2) == .Some(6i64)
+        assert tb.frame(5) == .Some(30i64)
+        assert tb.frame(6) == .None
+        assert ta.events() == tb.events()
+
+        // Take.map and Take.remap.
+        let doubled = ta.map { x => x * 10 }
+        assert doubled.at(dur_ms(0)) == 20
+        let shifted = doubled.remap(TimeMap.shifted(dur_ms(100)))
+        assert shifted.at(dur_ms(0)) == 30
+
+        // Hook with mutable accumulator fires exactly once and mutates solver state.
+        let hooked_spec = TakeSpec { duration: dur_ms(400), sample_hz: 10, tail: .Some(dur_ms(0)) }
+        let ht = Take.record(
+            hooked(
+                CounterSolver { label: "h", value: 0, delta: 1 },
+                AccumHook { threshold: 2 },
+            ),
+            hooked_spec,
+        )?
+        // step 0: 1 (seen 1); step 1: 2 >= 2 => +100 = 102 (seen 3, fires once); step 2: 103; step 3: 104
+        assert ht.frame(0) == .Some(0i64)
+        assert ht.frame(1) == .Some(1i64)
+        assert ht.frame(2) == .Some(102i64)
+        assert ht.frame(3) == .Some(103i64)
+        assert ht.frame(4) == .Some(104i64)
+        assert ht.events().len() == 1
+        let .Some(hev) = ht.events().first() else { fail err(ErrorKind.Verify, "expected hook event") }
+        assert hev.energy_j == 3.0
+
+        // Resumable continuation from shot 1's final frame.
+        let shot1 = Take.record(BallSolver {}, TakeSpec { duration: dur_ms(200), sample_hz: 10, tail: .Some(dur_ms(0)) })?
+        let .Some(last_f) = shot1.frame(shot1.len() - 1) else { fail err(ErrorKind.Verify, "missing last") }
+        let next_ball = BallSolver {}
+        next_ball.seed_from(last_f)?
+        let shot2 = Take.record(move next_ball, TakeSpec { duration: dur_ms(200), sample_hz: 20, tail: .Some(dur_ms(0)) })?
+        assert shot2.at(dur_ms(0)).to_bits() == last_f.to_bits()
+
+        // Take.looped with and without cross-fade blend.
+        let ramp = Take.record(
+            CounterSolver { label: "r", value: 0, delta: 1 },
+            TakeSpec { duration: dur_ms(400), sample_hz: 10, tail: .Some(dur_ms(0)) },
+        )?.map { x => x.to_f32() }
+        let hard_loop = ramp.looped(dur_ms(400), dur_ms(0))
+        assert hard_loop.at(dur_ms(500)) == 1.0
+        let soft_loop = ramp.looped(dur_ms(400), dur_ms(200))
+        // At u = 300 ms (halfway through [200, 400]): blend(ramp(300)=3.0, ramp(-100)=0.0, 0.5) = 1.5
+        assert soft_loop.at(dur_ms(300)) == 1.5
+        // At u = 400 ms: wraps to 0 ms => 0.0
+        assert soft_loop.at(dur_ms(400)) == 0.0
+        // Bit-identical replay of coupled take from disk.
+        let .Some(replayed) = Take.load<(i64, i64)>(dir, pair_take.hash())? else {
+            fail err(ErrorKind.Verify, "expected coupled reload")
+        }
+        assert replayed.len() == pair_take.len()
+        for i in 0..pair_take.len() {
+            assert replayed.frame(i) == pair_take.frame(i)
+        }
+    }
+}

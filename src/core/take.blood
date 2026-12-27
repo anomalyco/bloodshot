@@ -1,0 +1,488 @@
+/// Immutable, deterministic, atomic BLAKE3-keyed simulation recording (`Take<F>`).
+///
+/// Records `[-preroll, duration + tail]` (default `tail = 1 / sample_hz` so the final frame's
+/// shutter-close is covered) and clamps lookups cleanly outside the recorded domain.
+///
+/// `.btake` v1 layout (little-endian, 64-byte header + payload + 32-byte BLAKE3 seal):
+///   0..8    magic `b"BSTAKE01"`
+///   8..12   format version `u32` (`1`)
+///   12..16  flags `u32` (`0`)
+///   16..48  `TakeHash` (`[u8; 32]`)
+///   48..56  `frame_count` (`u64`)
+///   56..64  `payload_len` (`u64`)
+///   64..    `start_ns: i64`, `end_ns: i64`, `dt_ns: i64`, `sample_hz: u32`,
+///           `frame_count` `Codec`-encoded `F` values, `Codec`-encoded `Events`
+///   end..   32-byte BLAKE3 digest over `header ++ payload`
+///
+/// Disk writes happen only after the entire solve succeeds, via `std.sys.Fs.write_atomic`
+/// (exclusive sibling temp file + rename), so a failed or diverged solver never poisons
+/// the cache. Corrupt, truncated, or mismatched files are rejected and cleanly re-recorded.
+namespace bloodshot
+
+priv const TAKE_FORMAT_VERSION: u32 = 1
+priv const TAKE_HEADER_BYTES: u64 = 64
+priv const TAKE_SEAL_BYTES: u64 = 32
+priv const TAKE_MAX_BYTES: u64 = 1_073_741_824
+priv const TAKE_MAX_FRAMES: u64 = 1_000_000
+priv const TAKE_MAX_SAMPLE_HZ: u32 = 1_000_000
+
+/// Storage policy for `Take.record_cached`. Excluded from `TakeHash`.
+@derive(Copy, Eq, Show)
+pub enum CacheMode {
+    Auto
+    Memory
+    Disk
+    Rebuild
+}
+
+/// Recording schedule and cache policy for `Take.record` and `Take.record_cached`.
+@derive(Copy, Eq, Show)
+pub struct TakeSpec {
+    pub duration: std.time.Duration
+    pub sample_hz: u32 = 60
+    pub preroll: std.time.Duration = std.time.Duration { ns: 0 }
+    /// Extra time recorded past `duration`; `.None` defaults to `1 / sample_hz`.
+    pub tail: Option<std.time.Duration> = .None
+    pub seed: u64 = 0
+    pub cache: CacheMode = .Auto
+}
+
+@derive(Copy)
+priv struct ResolvedTakeSpec {
+    priv start_ns: i64
+    priv end_ns: i64
+    priv dt_ns: i64
+    priv tail_ns: i64
+    priv sample_hz: u32
+    priv steps: u64
+    priv frame_count: u64
+}
+
+priv fn resolve_take_spec(spec: TakeSpec) -> ResolvedTakeSpec fails { Error } {
+    if spec.sample_hz == 0 || spec.sample_hz > TAKE_MAX_SAMPLE_HZ {
+        fail err(ErrorKind.InvalidInput, "take: sample_hz ${spec.sample_hz} outside 1..=$TAKE_MAX_SAMPLE_HZ")
+    }
+    if spec.duration.ns < 0 {
+        fail err(ErrorKind.InvalidInput, "take: duration must be non-negative")
+    }
+    if spec.preroll.ns < 0 {
+        fail err(ErrorKind.InvalidInput, "take: preroll must be non-negative")
+    }
+    let dt_ns = NS_PER_S.to_i64() / spec.sample_hz.to_i64()
+    let tail_ns = match spec.tail {
+        .None => dt_ns
+        .Some(t) => {
+            if t.ns < 0 {
+                fail err(ErrorKind.InvalidInput, "take: tail must be non-negative")
+            }
+            t.ns
+        }
+    }
+    let end_ns = try { std.i64.checked_add(spec.duration.ns, tail_ns)? } catch {
+        std.Overflow { .. } => fail err(ErrorKind.InvalidInput, "take: duration + tail overflows i64 ns")
+    }
+    let start_ns = -spec.preroll.ns
+    let pre_u = spec.preroll.ns.to_u64()
+    let end_u = end_ns.to_u64()
+    if end_u > std.u64.MAX - pre_u {
+        fail err(ErrorKind.InvalidInput, "take: recorded span overflows u64 ns")
+    }
+    let total_u = pre_u + end_u
+    let dt_u = dt_ns.to_u64()
+    let steps = if total_u == 0 {
+        0
+    } else {
+        let q = total_u / dt_u
+        if total_u % dt_u == 0 { q } else { q + 1 }
+    }
+    if steps >= TAKE_MAX_FRAMES {
+        fail err(ErrorKind.InvalidInput, "take: ${steps + 1} frames exceeds limit $TAKE_MAX_FRAMES")
+    }
+    ResolvedTakeSpec {
+        start_ns
+        end_ns
+        dt_ns
+        tail_ns
+        sample_hz: spec.sample_hz
+        steps
+        frame_count: steps + 1
+    }
+}
+
+priv fn compute_take_hash<F, S: Solver<F>>(solver: S, spec: TakeSpec, resolved: ResolvedTakeSpec) -> TakeHash {
+    let h = Hasher.new()
+    h.bytes(b"BSTK-KEY-V1")
+    h.u64(TAKE_FORMAT_VERSION.to_u64())
+    h.str(solver.name())
+    h.u64(solver.version().to_u64())
+    let sub = Hasher.new()
+    solver.hash_spec(mut sub)
+    h.bytes(take_hash_bytes(sub.finish()))
+    h.i64(spec.duration.ns)
+    h.u64(resolved.sample_hz.to_u64())
+    h.i64(spec.preroll.ns)
+    h.i64(resolved.tail_ns)
+    h.u64(spec.seed)
+    h.finish()
+}
+
+/// Immutable, deterministic recording of a `Solver<F>` over `[-preroll, duration + tail]`.
+pub struct Take<F> {
+    priv digest: TakeHash
+    priv start_ns: i64
+    priv end_ns: i64
+    priv dt_ns: i64
+    priv sample_hz: u32
+    priv frames: Vec<F>
+    priv events: Events
+    priv time_map: TimeMap
+}
+
+
+priv fn run_solver<F, S: Solver<F>>(
+    move solver: S,
+    digest: TakeHash,
+    resolved: ResolvedTakeSpec,
+) -> Take<F> fails { Error } {
+    let frames = Vec.with_capacity<F>(resolved.frame_count)
+    let events = Events.empty()
+    frames.push(solver.snapshot())
+    let cur_ns = resolved.start_ns
+    for i in 0..resolved.steps {
+        let step = Step {
+            t: std.time.Duration { ns: cur_ns }
+            dt: std.time.Duration { ns: resolved.dt_ns }
+            index: i
+        }
+        solver.step(step, mut events)?
+        frames.push(solver.snapshot())
+        cur_ns = std.i64.saturating_add(cur_ns, resolved.dt_ns)
+    }
+    Take {
+        digest
+        start_ns: resolved.start_ns
+        end_ns: resolved.end_ns
+        dt_ns: resolved.dt_ns
+        sample_hz: resolved.sample_hz
+        frames
+        events
+        time_map: TimeMap.identity()
+    }
+}
+
+priv fn take_cache_path(dir: str, digest: TakeHash) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, "${digest.to_hex()}.btake")
+}
+
+priv fn encode_take_file<F: Codec>(take: Take<F>) -> std.bytes.Bytes fails { Error } {
+    let payload = std.bytes.Bytes.new()
+    Codec.encode<i64>(take.start_ns, mut payload)
+    Codec.encode<i64>(take.end_ns, mut payload)
+    Codec.encode<i64>(take.dt_ns, mut payload)
+    Codec.encode<u32>(take.sample_hz, mut payload)
+    for i in 0..take.frames.len() {
+        Codec.encode<F>(take.frames[i], mut payload)
+    }
+    Codec.encode<Events>(take.events, mut payload)
+    let overhead = TAKE_HEADER_BYTES + TAKE_SEAL_BYTES
+    if payload.len() > TAKE_MAX_BYTES - overhead {
+        fail err(ErrorKind.Cache, "take: encoded payload exceeds 1 GiB limit")
+    }
+    let out = std.bytes.Bytes.with_capacity(overhead + payload.len())
+    out.push_bytes(b"BSTAKE01")
+    out.push_u32_le(TAKE_FORMAT_VERSION)
+    out.push_u32_le(0)
+    out.push_bytes(take_hash_bytes(take.digest))
+    out.push_u64_le(take.frames.len())
+    out.push_u64_le(payload.len())
+    out.push_bytes(payload.view_of())
+    let seal = std.hash.blake3(out.view_of())
+    out.push_bytes(seal)
+    out
+}
+
+priv fn decode_take_file<F: Codec>(data: [u8], expected: TakeHash) -> Option<Take<F>> {
+    let overhead = TAKE_HEADER_BYTES + TAKE_SEAL_BYTES
+    if data.len() < overhead || data.len() > TAKE_MAX_BYTES { return .None }
+    if !std.bytes.eq(data[0..8], b"BSTAKE01") { return .None }
+    if std.bytes.load_u32_le(data, 8) != TAKE_FORMAT_VERSION { return .None }
+    if std.bytes.load_u32_le(data, 12) != 0 { return .None }
+    if !std.bytes.eq(data[16..48], take_hash_bytes(expected)) { return .None }
+    let frame_count = std.bytes.load_u64_le(data, 48)
+    if frame_count == 0 || frame_count > TAKE_MAX_FRAMES { return .None }
+    let payload_len = std.bytes.load_u64_le(data, 56)
+    let end = data.len() - TAKE_SEAL_BYTES
+    if payload_len != end - TAKE_HEADER_BYTES { return .None }
+    let seal = std.hash.blake3(data[0..end])
+    if !std.bytes.eq(data[end..data.len()], seal) { return .None }
+
+    let payload = data[TAKE_HEADER_BYTES..end]
+    let off: u64 = 0
+    let parsed: Option<Take<F>> = try {
+        let start_ns = Codec.decode<i64>(payload, mut off)?
+        let end_ns = Codec.decode<i64>(payload, mut off)?
+        let dt_ns = Codec.decode<i64>(payload, mut off)?
+        let sample_hz = Codec.decode<u32>(payload, mut off)?
+        if dt_ns <= 0 || end_ns < start_ns || sample_hz == 0 || sample_hz > TAKE_MAX_SAMPLE_HZ {
+            return .None
+        }
+        if frame_count > payload.len() - off {
+            return .None
+        }
+        let frames = Vec.with_capacity<F>(frame_count)
+        for _ in 0..frame_count {
+            frames.push(Codec.decode<F>(payload, mut off)?)
+        }
+        let events = Codec.decode<Events>(payload, mut off)?
+        if off != payload.len() {
+            return .None
+        }
+        .Some(Take {
+            digest: expected
+            start_ns
+            end_ns
+            dt_ns
+            sample_hz
+            frames
+            events
+            time_map: TimeMap.identity()
+        })
+    } catch {
+        Error { .. } => .None
+    }
+    parsed
+}
+
+priv fn remove_stale_tmp(path: str) needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_take_file<F: Codec>(path: str, take: Take<F>) needs { std.sys.Fs } fails { Error } {
+    let encoded = encode_take_file(take)?
+    let bytes = encoded.view_of()
+    remove_stale_tmp(path)
+    let missing = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { true }
+            else { fail err(ErrorKind.Io, "take: cannot write '$path'") }
+        }
+    }
+    if !missing { return }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "take: cannot create directory '$parent'")
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "take: cannot write '$path'")
+    }
+}
+
+/// Record `solver` purely in memory over `[-preroll, duration + tail]`.
+pub fn Take.record<F, S: Solver<F>>(
+    move solver: S,
+    spec: TakeSpec,
+) -> Take<F> fails { Error } {
+    let resolved = resolve_take_spec(spec)?
+    let digest = compute_take_hash(solver, spec, resolved)
+    run_solver(move solver, digest, resolved)?
+}
+
+/// Load and verify a previously cached `Take<F>` from `<dir>/<digest>.btake`.
+/// Returns `.None` when missing, truncated, corrupt, or from another format version.
+pub fn Take.load<F: Codec>(
+    dir: str,
+    digest: TakeHash,
+) -> Option<Take<F>> needs { std.sys.Fs } fails { Error } {
+    let path = take_cache_path(dir, digest)
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .None }
+            fail err(ErrorKind.Io, "take: cannot read '$path'")
+        }
+    }
+    decode_take_file<F>(raw.view_of(), digest)
+}
+
+/// Record `solver` backed by an atomic BLAKE3-keyed `.btake` file in `dir`.
+/// On a verified cache hit, `solver.step` is never called. If `solver` fails or
+/// diverges, nothing is written to `dir`. Corrupt or stale files are re-recorded.
+pub fn Take.record_cached<F: Codec, S: Solver<F>>(
+    dir: str,
+    move solver: S,
+    spec: TakeSpec,
+) -> Take<F> needs { std.sys.Fs } fails { Error } {
+    let resolved = resolve_take_spec(spec)?
+    let digest = compute_take_hash(solver, spec, resolved)
+    if spec.cache is .Memory {
+        return run_solver(move solver, digest, resolved)?
+    }
+    let path = take_cache_path(dir, digest)
+    if !(spec.cache is .Rebuild) {
+        if Take.load<F>(dir, digest)? is .Some(hit) {
+            if hit.start_ns == resolved.start_ns
+                && hit.end_ns == resolved.end_ns
+                && hit.dt_ns == resolved.dt_ns
+                && hit.sample_hz == resolved.sample_hz
+                && hit.frames.len() == resolved.frame_count {
+                remove_stale_tmp(path)
+                return hit
+            }
+        }
+    }
+    let fresh = run_solver(move solver, digest, resolved)?
+    write_take_file(path, fresh)?
+    fresh
+}
+
+priv fn Take.index_at<F>(take: Take<F>, source_ns: i64) -> u64 {
+    if source_ns <= take.start_ns { return 0 }
+    let offset_u = std.i64.cast_unsigned(source_ns).wrapping_sub(std.i64.cast_unsigned(take.start_ns))
+    let idx = offset_u / take.dt_ns.to_u64()
+    let last = take.frames.len() - 1
+    if idx > last { last } else { idx }
+}
+
+/// Sample the recorded frame at playback time `t` (after applying any `remap`),
+/// clamping cleanly outside the recorded domain.
+pub fn Take.at<F: std.Clone>(take: Take<F>, t: std.time.Duration) -> F {
+    let mapped = take.time_map.at(t)
+    take.frames[take.index_at(mapped.ns)].clone()
+}
+
+/// Return the raw recorded frame at `index`, or `.None` if out of bounds.
+pub fn Take.frame<F: std.Clone>(take: Take<F>, index: u64) -> Option<F> {
+    if index >= take.frames.len() { .None } else { .Some(take.frames[index].clone()) }
+}
+
+/// All deterministic, time-sorted `Events` emitted during recording.
+pub fn Take.events<F>(take: Take<F>) -> Events {
+    take.events.clone()
+}
+
+/// The 32-byte BLAKE3 `TakeHash` of this recording's simulation inputs.
+pub fn Take.hash<F>(take: Take<F>) -> TakeHash {
+    take.digest
+}
+
+/// Number of stored frames (always at least 1).
+pub fn Take.len<F>(take: Take<F>) -> u64 {
+    take.frames.len()
+}
+
+/// Recorded source-time domain `(start, end)` equal to `(-preroll, duration + tail)`.
+pub fn Take.span<F>(take: Take<F>) -> (std.time.Duration, std.time.Duration) {
+    (std.time.Duration { ns: take.start_ns }, std.time.Duration { ns: take.end_ns })
+}
+
+/// Return a retimed view applying `map` before any existing `TimeMap` on `take`.
+pub fn Take.remap<F: std.Clone>(take: Take<F>, map: TimeMap) -> Take<F> {
+    Take {
+        digest: take.digest
+        start_ns: take.start_ns
+        end_ns: take.end_ns
+        dt_ns: take.dt_ns
+        sample_hz: take.sample_hz
+        frames: take.frames.clone()
+        events: take.events.clone()
+        time_map: TimeMap.compose(map, take.time_map)
+    }
+}
+
+/// Wrap `take` cyclically over `[0, period)`, optionally cross-fading the trailing
+/// `blend` window toward the start of the cycle (`u - period`, using preroll when
+/// present or clamping to frame 0). Non-positive `period` returns a clone of `take`.
+pub fn Take.looped<F: std.Clone + Blend>(
+    take: Take<F>,
+    period: std.time.Duration,
+    blend: std.time.Duration,
+) -> Take<F> {
+    if period.ns <= 0 { return take.clone() }
+    if blend.ns <= 0 { return take.remap(TimeMap.looped(period)) }
+    let b_ns = if blend.ns > period.ns { period.ns } else { blend.ns }
+    let fade_start = period.ns - b_ns
+    let dt_u = take.dt_ns.to_u64()
+    let p_u = period.ns.to_u64()
+    let steps = p_u / dt_u + (if p_u % dt_u == 0 { 0 } else { 1 })
+    let count = if steps + 1 > TAKE_MAX_FRAMES { TAKE_MAX_FRAMES } else { steps + 1 }
+    let frames = Vec.with_capacity<F>(count)
+    for i in 0..count {
+        let u_ns = std.i64.saturating_mul(i.to_i64(), take.dt_ns)
+        let cur = take.at(std.time.Duration { ns: u_ns })
+        if u_ns >= fade_start {
+            let raw_w = (u_ns - fade_start).to_f64() / b_ns.to_f64()
+            let w = std.f64.clamp(raw_w, 0.0, 1.0).to_f32()
+            let head = take.at(std.time.Duration { ns: u_ns - period.ns })
+            frames.push(Blend.blend<F>(cur, head, w))
+        } else {
+            frames.push(move cur)
+        }
+    }
+    Take {
+        digest: take.digest
+        start_ns: 0
+        end_ns: period.ns
+        dt_ns: take.dt_ns
+        sample_hz: take.sample_hz
+        frames
+        events: take.events.clone()
+        time_map: TimeMap.looped(period)
+    }
+}
+
+/// Transform every recorded frame with `f`, preserving timing, `TimeMap`, `Events`, and `TakeHash`.
+pub fn Take.map<F, G>(take: Take<F>, f: F -> G) -> Take<G> {
+    let frames = Vec.with_capacity<G>(take.frames.len())
+    for i in 0..take.frames.len() {
+        frames.push(f(take.frames[i]))
+    }
+    Take {
+        digest: take.digest
+        start_ns: take.start_ns
+        end_ns: take.end_ns
+        dt_ns: take.dt_ns
+        sample_hz: take.sample_hz
+        frames
+        events: take.events.clone()
+        time_map: take.time_map.clone()
+    }
+}
+
+/// Split a coupled `Take<(A, B)>` into two typed sub-takes sharing the same timing and `Events`.
+pub fn Take.split<A: std.Clone, B: std.Clone>(take: Take<(A, B)>) -> (Take<A>, Take<B>) {
+    let n = take.frames.len()
+    let fa = Vec.with_capacity<A>(n)
+    let fb = Vec.with_capacity<B>(n)
+    for i in 0..n {
+        fa.push(take.frames[i].0.clone())
+        fb.push(take.frames[i].1.clone())
+    }
+    let ta = Take {
+        digest: take.digest
+        start_ns: take.start_ns
+        end_ns: take.end_ns
+        dt_ns: take.dt_ns
+        sample_hz: take.sample_hz
+        frames: fa
+        events: take.events.clone()
+        time_map: take.time_map.clone()
+    }
+    let tb = Take {
+        digest: take.digest
+        start_ns: take.start_ns
+        end_ns: take.end_ns
+        dt_ns: take.dt_ns
+        sample_hz: take.sample_hz
+        frames: fb
+        events: take.events.clone()
+        time_map: take.time_map.clone()
+    }
+    (ta, tb)
+}
