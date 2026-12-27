@@ -1,0 +1,678 @@
+/// Deterministic 3D Dielectric Breakdown Model (DBM) lightning and electrical arcs.
+///
+/// Implements fast incremental electrostatic DBM growth (Niemeyer, Pietronero &
+/// Wiesmann 1984; Kim & Lin 2004/2007) on a jittered 26-connected sparse 3D
+/// lattice aligned with `source -> target`. Candidate breakdown probability
+/// follows `p_i ∝ E_i^eta` with `eta` clamped to `[1.0, 6.0]`: low `eta` grows
+/// bushy Lichtenberg/Tesla crowns, `~2.5–3.0` grows natural forked lightning,
+/// and high `eta` pulls a taut single-channel bolt.
+///
+/// Supports grounded point/plane attractors, insulating sphere/box obstacles
+/// (both dielectric field repulsion and exact segment-clearance rejection),
+/// main return-stroke extraction, Horton-Strahler / current-weighted branch
+/// hierarchy, a pure multi-phase temporal envelope (`t_s` -> stepped leader,
+/// return stroke, exponential cooling, deterministic restrikes), twist-free
+/// Bishop-frame tapered `Mesh3D` output, and energy-conserving `ArcLightSample`
+/// placement.
+///
+/// Units: SI metres, seconds, watts, kelvin; right-handed Y-up; pure (no I/O).
+namespace bloodshot
+
+/// Insulating obstacle that repels the electrostatic field and blocks arc segments.
+@derive(Copy)
+pub enum ArcObstacle {
+    /// Insulating sphere in world space (m).
+    Sphere { center: V3, radius_m: f32 }
+    /// Axis-aligned insulating box in world space (m).
+    Box { min: V3, max: V3 }
+}
+
+/// Optional grounded conductor that attracts the growing leader.
+@derive(Copy)
+pub enum ArcAttractor {
+    /// Grounded point attractor with dimensionless relative weight (`> 0`).
+    Point { pos: V3, weight: f32 }
+    /// Grounded infinite plane `(x - point) · normal = 0` with relative weight (`> 0`).
+    Plane { point: V3, normal: V3, weight: f32 }
+}
+
+/// One directed, ionized segment of a solved `DbmArc` tree.
+@derive(Copy)
+pub struct ArcSegment {
+    pub start: V3
+    pub end: V3
+    pub radius_start_m: f32
+    pub radius_end_m: f32
+    /// Normalized peak current in `[0, 1]` (`1.0` on the main return-stroke channel).
+    pub current: f32
+    /// Normalized peak ohmic emission intensity in `[0, 1]` (`I^2` weighted).
+    pub intensity: f32
+    /// Normalized stepped-leader arrival in `[0, 1]` (`1.0` at target attachment).
+    pub reveal: f32
+    /// Branch hierarchy order (`0` = main return-stroke channel, `1` = primary fork, ...).
+    pub order: u32
+    /// Horton-Strahler order of the downstream subtree (`>= 1`).
+    pub strahler: u32
+}
+
+/// One energy-conserving point-light sample placed along a `DbmArc`.
+@derive(Copy)
+pub struct ArcLightSample {
+    pub pos: V3
+    pub power_w: f32
+    pub radius_m: f32
+    /// Normalized linear RGB plasma chromaticity.
+    pub color: V3
+}
+
+/// Multi-phase temporal envelope parameters for a `DbmArc` strike (seconds).
+@derive(Copy)
+pub struct ArcEnvelope {
+    /// Stepped-leader onset time (s). Output is strictly zero for `t_s <= start_s`.
+    pub start_s: f32 = 0.0
+    /// Stepped-leader descent duration before attachment (s).
+    pub leader_s: f32 = 0.025
+    /// Discrete stepped-leader jumps (`0` or `1` gives continuous descent).
+    pub leader_steps: u32 = 10
+    /// Relative brightness during the stepped leader in `[0, 1]`.
+    pub leader_level: f32 = 0.06
+    /// Return-stroke rise time from attachment to peak (s).
+    pub rise_s: f32 = 0.002
+    /// Exponential cooling decay time constant `tau` (s).
+    pub decay_s: f32 = 0.06
+    /// Number of deterministic dart-leader restrike pulses.
+    pub restrikes: u32 = 2
+    /// Mean spacing between consecutive restrikes (s).
+    pub restrike_interval_s: f32 = 0.075
+    /// Amplitude multiplier applied per subsequent restrike in `[0, 1]`.
+    pub restrike_gain: f32 = 0.55
+    /// Subtle deterministic plasma flicker depth in `[0, 0.5]` (zero at exact peak).
+    pub flicker: f32 = 0.04
+}
+
+/// Instantaneous temporal state of a `DbmArc` evaluated at `t_s`.
+@derive(Copy)
+pub struct ArcPulse {
+    /// Overall stroke intensity multiplier in `[0, 1]`.
+    pub intensity: f32
+    /// Relative side-branch emission gain in `[0, 1]` (lower during restrikes).
+    pub branch_gain: f32
+    /// Visible stepped-leader fraction in `[0, 1]`.
+    pub reach: f32
+    /// Thermal channel-radius multiplier relative to `core_radius_m`.
+    pub radius_scale: f32
+    /// Approximate plasma core temperature (K).
+    pub temperature_k: f32
+    /// Normalized linear RGB plasma chromaticity (includes `color_tint`).
+    pub color: V3
+}
+
+/// Options for building a twist-free Bishop-frame `Mesh3D` from a `DbmArc`.
+@derive(Copy)
+pub struct ArcMeshOptions {
+    /// Radial sides per tube ring (clamped to `3..=16`).
+    pub sides: u32 = 6
+    /// Core radius multiplier (use `> 1` to bake a standalone corona mesh).
+    pub radius_scale: f32 = 1.0
+    /// Optional concentric outer corona sheath multiplier (`<= 1.0` disables).
+    pub corona_scale: f32 = 0.0
+    /// Optional evaluation time (s); `.None` bakes the full peak return stroke.
+    pub time_s: Option<f32> = .None
+    /// Highest branch order included (`0` = main channel only).
+    pub max_order: u32 = 8
+}
+
+/// Configuration for solving a 3D DBM discharge.
+pub struct DbmArcOptions {
+    pub source: V3
+    pub target: V3
+    /// DBM field exponent `eta` in `[1.0, 6.0]` (default `2.7` for forked lightning).
+    pub eta: f32 = 2.7
+    /// Nominal lattice steps between `source` and `target` (clamped to `4..=96`).
+    pub grid_steps: u32 = 28
+    /// Maximum stochastic DBM nodes before guided attachment (clamped to `8..=2048`).
+    pub max_nodes: u32 = 360
+    /// Peak main-channel core radius (m).
+    pub core_radius_m: f32 = 0.015
+    /// Peak return-stroke radiant power (W) distributed across `sample_lights`.
+    pub peak_power_w: f32 = 50000.0
+    /// Sub-cell spatial jitter as a fraction of step length (clamped to `[0, 0.35]`).
+    pub jitter: f32 = 0.26
+    /// Current decay factor per branch hierarchy order (clamped to `[0.1, 0.9]`).
+    pub branch_decay: f32 = 0.48
+    /// Deterministic seed.
+    pub seed: u64 = 1
+    /// Multiplicative linear RGB tint applied to plasma chromaticity.
+    pub color_tint: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Optional grounded point or plane attractors.
+    pub attractors: Vec<ArcAttractor> = []
+    /// Optional insulating obstacles that the arc bends around.
+    pub obstacles: Vec<ArcObstacle> = []
+    /// Multi-phase temporal envelope.
+    pub envelope: ArcEnvelope = ArcEnvelope {}
+}
+
+@derive(Copy)
+priv struct DbmChainPoint {
+    priv pos: V3
+    priv radius_m: f32
+    priv intensity: f32
+    priv reveal: f32
+}
+
+priv struct DbmChain {
+    priv order: u32
+    priv points: Vec<DbmChainPoint>
+}
+
+/// Solved deterministic 3D DBM discharge tree.
+pub struct DbmArc {
+    /// All directed segments (main channel and forks) in growth order.
+    pub segments: Vec<ArcSegment>
+    /// Continuous polyline of the winning return-stroke channel from `source` to `target`.
+    pub main_channel: Vec<V3>
+    pub peak_power_w: f32
+    pub core_radius_m: f32
+    pub envelope: ArcEnvelope
+    pub color_tint: V3
+    pub seed: u64
+    /// `true` when the main channel attached directly to `target` without crossing an obstacle.
+    pub reached_target: bool
+    priv chains: Vec<DbmChain>
+}
+
+// ── Presets ──────────────────────────────────────────────────────────────────
+
+/// Natural forked cloud-to-ground lightning bolt (`eta = 2.7`, 1.5 cm core, 2 restrikes).
+pub fn DbmArcOptions.lightning_bolt(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 2.7, grid_steps: 28, max_nodes: 360,
+        core_radius_m: 0.015, peak_power_w: 50000.0,
+        jitter: 0.28, branch_decay: 0.48,
+        color_tint: v3(0.96, 0.96, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.025, leader_steps: 10, leader_level: 0.06,
+            rise_s: 0.002, decay_s: 0.06, restrikes: 2,
+            restrike_interval_s: 0.075, restrike_gain: 0.55, flicker: 0.04,
+        },
+    }
+}
+
+/// Bushy violet-blue Tesla coil streamer arc (`eta = 1.6`, 3 mm core, rapid flicker).
+pub fn DbmArcOptions.tesla_arc(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 1.6, grid_steps: 22, max_nodes: 280,
+        core_radius_m: 0.003, peak_power_w: 1800.0,
+        jitter: 0.30, branch_decay: 0.56,
+        color_tint: v3(0.88, 0.80, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.008, leader_steps: 6, leader_level: 0.14,
+            rise_s: 0.001, decay_s: 0.035, restrikes: 3,
+            restrike_interval_s: 0.025, restrike_gain: 0.72, flicker: 0.10,
+        },
+    }
+}
+
+/// Taut, crisp high-current welding/contact arc (`eta = 5.2`, 2 mm core, minimal forks).
+pub fn DbmArcOptions.welding_spark_arc(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 5.2, grid_steps: 16, max_nodes: 120,
+        core_radius_m: 0.002, peak_power_w: 3200.0,
+        jitter: 0.18, branch_decay: 0.32,
+        color_tint: v3(0.92, 0.97, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.002, leader_steps: 2, leader_level: 0.20,
+            rise_s: 0.0005, decay_s: 0.04, restrikes: 1,
+            restrike_interval_s: 0.03, restrike_gain: 0.65, flicker: 0.08,
+        },
+    }
+}
+
+/// Dense, heavily branched Lichtenberg dielectric tree (`eta = 1.15`, 1.5 mm core).
+pub fn DbmArcOptions.lichtenberg(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 1.15, grid_steps: 20, max_nodes: 380,
+        core_radius_m: 0.0015, peak_power_w: 600.0,
+        jitter: 0.28, branch_decay: 0.62,
+        color_tint: v3(0.84, 0.90, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.015, leader_steps: 12, leader_level: 0.18,
+            rise_s: 0.001, decay_s: 0.08, restrikes: 0,
+            restrike_interval_s: 0.06, restrike_gain: 0.5, flicker: 0.03,
+        },
+    }
+}
+
+// ── Deterministic RNG & geometry helpers ─────────────────────────────────────
+
+@derive(Copy)
+priv struct DbmRng { priv state: u64 }
+
+@overflow(wrap)
+priv fn DbmRng.mix(k: u64) -> u64 {
+    let x = (k ^ (k >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let y = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11ebu64
+    y ^ (y >> 31)
+}
+
+@overflow(wrap)
+priv fn DbmRng.next_f64(mut r: DbmRng) -> f64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15u64
+    let z = DbmRng.mix(r.state)
+    (z >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+@overflow(wrap)
+priv fn hash_dbm_unit(seed: u64, key: u64) -> f32 {
+    let z = DbmRng.mix(seed ^ (key * 0x9e37_79b9_7f4a_7c15u64 + 0x517c_c1b7_2722_0a95u64))
+    ((z >> 40).to_u32()).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn ArcObstacle.signed_dist(obs: ArcObstacle, p: V3) -> f32 {
+    match obs {
+        .Sphere { center, radius_m } => p.distance(center) - std.f32.max(0.0, radius_m)
+        .Box { min, max } => {
+            let lo = min.min(max)
+            let hi = min.max(max)
+            let c = lo.add(hi).mul(0.5)
+            let h = hi.sub(lo).mul(0.5)
+            let q = p.sub(c).abs().sub(h)
+            let out = q.max(v3(0.0, 0.0, 0.0)).length()
+            let ins = std.f32.min(std.f32.max(q.x, std.f32.max(q.y, q.z)), 0.0)
+            out + ins
+        }
+    }
+}
+
+priv fn ArcObstacle.blocks_segment(obs: ArcObstacle, a: V3, b: V3, pad: f32) -> bool {
+    match obs {
+        .Sphere { center, radius_m } => {
+            if radius_m <= 0.0 { return false }
+            let r = radius_m + pad
+            let ab = b.sub(a)
+            let len_sq = ab.dot(ab)
+            let t = if len_sq > 1.0e-18f32 {
+                std.num.clamp(center.sub(a).dot(ab) / len_sq, 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            let closest = a.add(ab.mul(t))
+            closest.distance_sq(center) <= r * r
+        }
+        .Box { min, max } => {
+            let lo = min.min(max).sub(v3(pad, pad, pad))
+            let hi = min.max(max).add(v3(pad, pad, pad))
+            let d = b.sub(a)
+            let tmin = 0.0f32
+            let tmax = 1.0f32
+            let axes_a = [a.x, a.y, a.z]
+            let axes_d = [d.x, d.y, d.z]
+            let axes_lo = [lo.x, lo.y, lo.z]
+            let axes_hi = [hi.x, hi.y, hi.z]
+            for k in 0..3 {
+                let ak = axes_a[k]
+                let dk = axes_d[k]
+                if std.f32.abs(dk) < 1.0e-12f32 {
+                    if ak < axes_lo[k] || ak > axes_hi[k] { return false }
+                } else {
+                    let inv = 1.0f32 / dk
+                    let t1 = (axes_lo[k] - ak) * inv
+                    let t2 = (axes_hi[k] - ak) * inv
+                    let t_near = std.f32.min(t1, t2)
+                    let t_far = std.f32.max(t1, t2)
+                    tmin = std.f32.max(tmin, t_near)
+                    tmax = std.f32.min(tmax, t_far)
+                    if tmin > tmax { return false }
+                }
+            }
+            true
+        }
+    }
+}
+
+// ── Incremental electrostatic DBM solver ─────────────────────────────────────
+
+@derive(Copy)
+priv struct DbmNode {
+    priv pos: V3
+    priv ix: i32
+    priv iy: i32
+    priv iz: i32
+    priv parent: u32
+    priv birth: u32
+}
+
+@derive(Copy)
+priv struct DbmCandidate {
+    priv pos: V3
+    priv ix: i32
+    priv iy: i32
+    priv iz: i32
+    priv parent: u32
+    priv pos_pot: f64
+    priv neg_inv: f64
+    priv obs_inv: f64
+}
+
+priv struct DbmSolver {
+    priv source: V3
+    priv target: V3
+    priv axis_u: V3
+    priv axis_v: V3
+    priv axis_w: V3
+    priv span: f32
+    priv step_m: f32
+    priv pad_m: f32
+    priv jitter: f32
+    priv eta: f64
+    priv grid_steps: i32
+    priv seed: u64
+    priv rng: DbmRng
+    priv nodes: Vec<DbmNode>
+    priv cands: Vec<DbmCandidate>
+    priv seen: Set<u64>
+    priv weights: Vec<f64>
+}
+
+priv fn DbmSolver.pack_key(ix: i32, iy: i32, iz: i32) -> u64 {
+    let bias = 524288i32
+    let ux = (ix + bias).to_u64() & 0x000f_ffffu64
+    let uy = (iy + bias).to_u64() & 0x000f_ffffu64
+    let uz = (iz + bias).to_u64() & 0x000f_ffffu64
+    ux | (uy << 20) | (uz << 40)
+}
+
+priv fn DbmSolver.segment_blocked(s: DbmSolver, obstacles: [ArcObstacle], a: V3, b: V3) -> bool {
+    for i in 0..obstacles.len {
+        if obstacles[i].blocks_segment(a, b, s.pad_m) { return true }
+    }
+    false
+}
+
+priv fn DbmSolver.cell_pos(s: DbmSolver, ix: i32, iy: i32, iz: i32, use_jitter: bool) -> V3 {
+    if ix == 0i32 && iy == 0i32 && iz == 0i32 { return s.source }
+    if ix == 0i32 && iy == 0i32 && iz == s.grid_steps { return s.target }
+    let jx = 0.0f32
+    let jy = 0.0f32
+    let jz = 0.0f32
+    if use_jitter && s.jitter > 0.0f32 {
+        let key = DbmSolver.pack_key(ix, iy, iz)
+        jx = (hash_dbm_unit(s.seed, key ^ 0x11u64) * 2.0f32 - 1.0f32) * s.jitter
+        jy = (hash_dbm_unit(s.seed, key ^ 0x23u64) * 2.0f32 - 1.0f32) * s.jitter
+        jz = (hash_dbm_unit(s.seed, key ^ 0x37u64) * 2.0f32 - 1.0f32) * s.jitter
+    }
+    let fx = (ix.to_f32() + jx) * s.step_m
+    let fy = (iy.to_f32() + jy) * s.step_m
+    let fz = (iz.to_f32() + jz) * s.step_m
+    s.source.add(s.axis_u.mul(fx)).add(s.axis_v.mul(fy)).add(s.axis_w.mul(fz))
+}
+
+priv fn DbmSolver.static_potential(s: DbmSolver, p: V3, attractors: [ArcAttractor], obstacles: [ArcObstacle]) -> (f64, f64) {
+    let span = std.f64.max(s.span.to_f64(), 1.0e-9)
+    let h = std.f64.max(s.step_m.to_f64(), 1.0e-9)
+    let dt = p.distance(s.target).to_f64() / span
+    // Softened positive-terminal Coulomb potential plus uniform background field.
+    let progress = std.num.clamp(p.sub(s.source).dot(s.axis_w).to_f64() / span, -0.5, 1.5)
+    let pos_pot = 2.2 / (dt + 0.12) + 2.5 * (progress + 0.5)
+    for i in 0..attractors.len {
+        match attractors[i] {
+            .Point { pos, weight } => {
+                if weight > 0.0f32 {
+                    let da = p.distance(pos).to_f64() / span
+                    pos_pot += weight.to_f64() / (da + 0.18)
+                }
+            }
+            .Plane { point, normal, weight } => {
+                if weight > 0.0f32 {
+                    let n = normal.unit()
+                    let dp = std.f32.abs(p.sub(point).dot(n)).to_f64() / span
+                    pos_pot += weight.to_f64() / (dp + 0.20)
+                }
+            }
+        }
+    }
+    let obs_inv = 0.0
+    for i in 0..obstacles.len {
+        let d = obstacles[i].signed_dist(p).to_f64()
+        if d < 3.0 * h {
+            obs_inv += 1.4 * h / std.f64.max(d, 0.15 * h)
+        }
+    }
+    (pos_pot, obs_inv)
+}
+
+priv fn DbmSolver.expand_node(mut s: DbmSolver, node_idx: u32, attractors: [ArcAttractor], obstacles: [ArcObstacle]) {
+    let nd = s.nodes[node_idx.to_u64()]
+    let h = std.f64.max(s.step_m.to_f64(), 1.0e-9)
+    let bound_xy = s.grid_steps + 6i32
+    let bound_z_lo = -4i32
+    let bound_z_hi = s.grid_steps + 4i32
+    for dz in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                if dx == 0i32 && dy == 0i32 && dz == 0i32 { continue }
+                let nx = nd.ix + dx
+                let ny = nd.iy + dy
+                let nz = nd.iz + dz
+                if nx < -bound_xy || nx > bound_xy || ny < -bound_xy || ny > bound_xy { continue }
+                if nz < bound_z_lo || nz > bound_z_hi { continue }
+                let key = DbmSolver.pack_key(nx, ny, nz)
+                if s.seen.contains(key) { continue }
+                let p = s.cell_pos(nx, ny, nz, true)
+                let blocked = s.segment_blocked(obstacles, nd.pos, p)
+                if blocked {
+                    let p_plain = s.cell_pos(nx, ny, nz, false)
+                    if s.segment_blocked(obstacles, nd.pos, p_plain) { continue }
+                    p = p_plain
+                }
+                let _ = s.seen.insert(key)
+                let neg_inv = 0.0
+                for q in 0..s.nodes.len() {
+                    let r = p.distance(s.nodes[q].pos).to_f64()
+                    neg_inv += h / (r + 1.5 * h)
+                }
+                let (pos_pot, obs_inv) = s.static_potential(p, attractors, obstacles)
+                s.cands.push(DbmCandidate {
+                    pos: p, ix: nx, iy: ny, iz: nz, parent: node_idx,
+                    pos_pot, neg_inv, obs_inv,
+                })
+            }
+        }
+    }
+}
+
+priv fn DbmSolver.pick_candidate(mut s: DbmSolver) -> u64 {
+    let n = s.cands.len()
+    s.weights.clear()
+    let phi_min = 1.0e300
+    let phi_max = -1.0e300
+    let h = std.f64.max(s.step_m.to_f64(), 1.0e-9)
+    for i in 0..n {
+        let c = s.cands[i]
+        let d_step = std.f64.max(c.pos.distance(s.nodes[c.parent.to_u64()].pos).to_f64() / h, 0.5)
+        // Mild 1/d_step field normalization removes 26-neighbor diagonal bias.
+        let phi = c.pos_pot / ((1.0 + 0.18 * c.neg_inv + c.obs_inv) * (0.85 + 0.15 * d_step))
+        if phi < phi_min { phi_min = phi }
+        if phi > phi_max { phi_max = phi }
+        s.weights.push(phi)
+    }
+    let denom = phi_max - phi_min
+    let total = 0.0
+    for i in 0..n {
+        let u = if denom > 1.0e-12 { (s.weights[i] - phi_min) / denom } else { 1.0 }
+        let e = std.f64.max(u, 1.0e-4)
+        let w = std.f64.pow(e, s.eta)
+        s.weights[i] = w
+        total += w
+    }
+    if total <= 0.0 || !std.f64.is_finite(total) { return 0 }
+    let target_w = s.rng.next_f64() * total
+    let acc = 0.0
+    for i in 0..n {
+        acc += s.weights[i]
+        if acc >= target_w { return i }
+    }
+    n - 1
+}
+
+priv fn DbmSolver.push_node(mut s: DbmSolver, c: DbmCandidate) -> u32 {
+    let idx = s.nodes.len().to_u32()
+    s.nodes.push(DbmNode {
+        pos: c.pos, ix: c.ix, iy: c.iy, iz: c.iz, parent: c.parent, birth: idx,
+    })
+    let h = std.f64.max(s.step_m.to_f64(), 1.0e-9)
+    for cand in mut s.cands {
+        let r = cand.pos.distance(c.pos).to_f64()
+        cand.neg_inv += h / (r + 1.5 * h)
+    }
+    idx
+}
+
+/// Deterministic obstacle-avoiding guided walk if stochastic DBM stopped short of `target`.
+priv fn DbmSolver.finish_to_target(mut s: DbmSolver, obstacles: [ArcObstacle]) -> Option<u32> {
+    let best_idx = 0u32
+    let best_d = s.nodes[0].pos.distance(s.target)
+    for i in 1..s.nodes.len() {
+        let d = s.nodes[i].pos.distance(s.target)
+        if d < best_d { best_d = d; best_idx = i.to_u32() }
+    }
+    let attach_r = s.step_m * 1.85f32
+    let cur = best_idx
+    let visited = Set.new<u64>()
+    let start_nd = s.nodes[cur.to_u64()]
+    let _ = visited.insert(DbmSolver.pack_key(start_nd.ix, start_nd.iy, start_nd.iz))
+    let budget = (s.grid_steps.to_u64()) * 6 + 24
+    for _ in 0..budget {
+        let nd = s.nodes[cur.to_u64()]
+        if nd.pos.distance(s.target) <= attach_r && !s.segment_blocked(obstacles, nd.pos, s.target) {
+            let tid = s.nodes.len().to_u32()
+            s.nodes.push(DbmNode {
+                pos: s.target, ix: 0i32, iy: 0i32, iz: s.grid_steps, parent: cur, birth: tid,
+            })
+            return .Some(tid)
+        }
+        let found = false
+        let next_pos = nd.pos
+        let next_ix = nd.ix
+        let next_iy = nd.iy
+        let next_iz = nd.iz
+        let next_score = 1.0e30f32
+        for dz in -1i32..=1i32 {
+            for dy in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    if dx == 0i32 && dy == 0i32 && dz == 0i32 { continue }
+                    let nx = nd.ix + dx
+                    let ny = nd.iy + dy
+                    let nz = nd.iz + dz
+                    let key = DbmSolver.pack_key(nx, ny, nz)
+                    if visited.contains(key) { continue }
+                    let p = s.cell_pos(nx, ny, nz, false)
+                    if s.segment_blocked(obstacles, nd.pos, p) { continue }
+                    let sc = p.distance(s.target)
+                    if sc < next_score {
+                        next_score = sc
+                        next_pos = p
+                        next_ix = nx; next_iy = ny; next_iz = nz
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found { return .None }
+        let _ = visited.insert(DbmSolver.pack_key(next_ix, next_iy, next_iz))
+        let nid = s.nodes.len().to_u32()
+        s.nodes.push(DbmNode {
+            pos: next_pos, ix: next_ix, iy: next_iy, iz: next_iz, parent: cur, birth: nid,
+        })
+        cur = nid
+        if next_ix == 0i32 && next_iy == 0i32 && next_iz == s.grid_steps {
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+/// Solve a deterministic 3D DBM discharge tree from `options`.
+pub fn DbmArc.solve(options: DbmArcOptions) -> DbmArc {
+    let delta = options.target.sub(options.source)
+    let span = delta.length()
+    let core_r = std.f32.max(options.core_radius_m, 1.0e-5f32)
+    let peak_w = std.f32.max(options.peak_power_w, 0.0f32)
+    if !std.f32.is_finite(span) || span < 1.0e-6f32 {
+        return DbmArc {
+            segments: [], main_channel: [options.source],
+            peak_power_w: peak_w, core_radius_m: core_r,
+            envelope: options.envelope, color_tint: options.color_tint,
+            seed: options.seed, reached_target: false, chains: [],
+        }
+    }
+    let steps_u = std.num.clamp(options.grid_steps, 4u32, 96u32)
+    let max_nodes = std.num.clamp(options.max_nodes, 8u32, 2048u32).to_u64()
+    let eta = std.num.clamp(options.eta, 1.0f32, 6.0f32).to_f64()
+    let jitter = std.num.clamp(options.jitter, 0.0f32, 0.35f32)
+    let branch_decay = std.num.clamp(options.branch_decay, 0.1f32, 0.9f32)
+    let step_m = span / steps_u.to_f32()
+    let axis_w = delta.mul(1.0f32 / span)
+    let up = if std.f32.abs(axis_w.y) > 0.92f32 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let axis_u = axis_w.cross(up).unit()
+    let axis_v = axis_w.cross(axis_u).unit()
+    let pad_m = std.f32.max(step_m * 1.0e-3f32, 1.0e-6f32)
+
+    let solver = DbmSolver {
+        source: options.source, target: options.target,
+        axis_u, axis_v, axis_w, span, step_m, pad_m, jitter, eta,
+        grid_steps: steps_u.to_i32(), seed: options.seed,
+        rng: DbmRng { state: options.seed ^ 0x243f_6a88_85a3_08d3u64 },
+        nodes: [], cands: [], seen: Set.new<u64>(), weights: [],
+    }
+    solver.nodes.push(DbmNode { pos: options.source, ix: 0i32, iy: 0i32, iz: 0i32, parent: 0u32, birth: 0u32 })
+    let _ = solver.seen.insert(DbmSolver.pack_key(0i32, 0i32, 0i32))
+    solver.expand_node(0u32, options.attractors, options.obstacles)
+
+    let attach_r = step_m * 1.75f32
+    let target_idx: Option<u32> = .None
+    while solver.nodes.len() < max_nodes && !solver.cands.is_empty() {
+        let pick = solver.pick_candidate()
+        let chosen = solver.cands[pick]
+        let last = solver.cands.len() - 1
+        if pick != last { solver.cands[pick] = solver.cands[last] }
+        let _ = solver.cands.pop() ?? chosen
+        let nid = solver.push_node(chosen)
+        if chosen.ix == 0i32 && chosen.iy == 0i32 && chosen.iz == solver.grid_steps {
+            target_idx = .Some(nid)
+            break
+        }
+        if chosen.pos.distance(options.target) <= attach_r
+            && !solver.segment_blocked(options.obstacles, chosen.pos, options.target) {
+            let tid = solver.nodes.len().to_u32()
+            solver.nodes.push(DbmNode {
+                pos: options.target, ix: 0i32, iy: 0i32, iz: solver.grid_steps, parent: nid, birth: tid,
+            })
+            target_idx = .Some(tid)
+            break
+        }
+        solver.expand_node(nid, options.attractors, options.obstacles)
+    }
+
+    if target_idx.is_none() {
+        target_idx = solver.finish_to_target(options.obstacles)
+    }
+    let reached = target_idx.is_some()
+    let end_idx = match target_idx {
+        .Some(id) => id
+        .None => {
+            let bi = 0u32
+            let bd = solver.nodes[0].pos.distance(options.target)
+            for i in 1..solver.nodes.len() {
+                let d = solver.nodes[i].pos.distance(options.target)
+                if d < bd { bd = d; bi = i.to_u32() }
+            }
+            bi
+        }
+    }
+    build_dbm_hierarchy(solver.nodes, end_idx, reached, core_r, peak_w, branch_decay, options)
+}
