@@ -69,8 +69,15 @@ The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
 
 Extract [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
-under `~/.local/opt/wgpu-29` or point `WGPU_HOME` at its `include/` and `lib/`
-parent directory. The wrapper prefers the archive for relocatable binaries.
+(`wgpu-linux-x86_64-release.zip`) so `include/webgpu/webgpu.h` and `lib/` sit
+directly under `~/.local/opt/wgpu-29` (for example
+`unzip wgpu-linux-x86_64-release.zip -d ~/.local/opt/wgpu-29`), or point
+`WGPU_HOME` (or `WGPU_NATIVE_DIR`) at that directory. Because Blood 0.0.23
+clears `CPATH` and `C_INCLUDE_PATH` when invoking the C compiler,
+`./scripts/bloodshot`, `./scripts/view`, `./scripts/measure` and
+`scripts/package-cli.sh` wrap `BLOOD_CC` via `target/wgpu-cc` to pass `-I` and
+`-L` directly, preferring `libwgpu_native.a` for relocatable binaries (and
+adding `-Wl,-rpath` only when only `libwgpu_native.so` is present).
 
 ```sh
 ./scripts/bloodshot setup

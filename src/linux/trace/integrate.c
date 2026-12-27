@@ -1,6 +1,7 @@
 // Deterministic reference path. One worker owns a pixel through all of its
 // samples, including the adaptive decision and the variance reduction.
 #include "history.h"
+#include "aov.h"
 #include "print.h"
 #include "air.h"
 #include "stellar.h"
@@ -423,7 +424,7 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
         // Average primary surface guides over all transmitted samples of the
         // pixel, lens and shutter footprint (matching MetalRT) so DOF and
         // motion blur do not freeze depth/normal/roughness at sample zero.
-        if (e->guide && !e->budget) {
+        if (e->guide && !e->budget && c[BS_CAM_DENOISE_PASSES]) {
           float inv=1.f/(float)++guide_n;
           guide.tint+=(g.tint-guide.tint)*inv;
           guide.normal+=(g.normal-guide.normal)*inv;
@@ -554,8 +555,12 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   V4 *tmp=NULL;
   PlateScratch *ps=NULL;
   bool owned=true;
+  PtAov aov={0};
+  if (!error) error=pt_aov_begin(&aov,(unsigned)c[BS_CAM_DENOISE_PASSES],w,h);
   if (error) goto done;
-  bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0,need_guide=need_denoise && !c[BS_CAM_HISTORY_COUNT];
+  bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
+  bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
+  bool need_guide=filter_here || aov.mask!=0;
   if ((ps=plate_acquire(n))) {
     owned=false;
     void *po=plate_grow(ps->output,&ps->out_cap,sizeof(V4)*n);
@@ -588,7 +593,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   e.lens=pt_lens(c,0);
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
-  if (need_guide) pt_filter(&e,tmp);
+  if (aov.mask && (error=pt_aov_write(&aov,e.guide,(uint32_t)c[BS_CAM_SAMPLE_TICK]))) goto done;
+  if (filter_here) pt_filter(&e,tmp);
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
   for (size_t j=0;j<n;j++) {

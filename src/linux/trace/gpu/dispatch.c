@@ -6,6 +6,7 @@
 #else
 #include <pthread.h>
 #endif
+#include <stdatomic.h>
 #include <stdio.h>
 
 static const char tables[]={
@@ -361,24 +362,47 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   free(out); free(batch);
   return err;
 }
+static atomic_flag fallback_noted=ATOMIC_FLAG_INIT;
+static void note_cpu_fallback(const char *reason,const char *detail) {
+  if (getenv("BLOODSHOT_GPU_INFO")) {
+    if (detail && detail[0]) fprintf(stderr,"trace: CPU (%s: %s)\n",reason,detail);
+    else fprintf(stderr,"trace: CPU (%s)\n",reason);
+    return;
+  }
+  if (atomic_flag_test_and_set_explicit(&fallback_noted,memory_order_relaxed)) return;
+  if (detail && detail[0])
+    fprintf(stderr,"trace: falling back to CPU (%s: %s); set BLOODSHOT_TRACE=cpu to silence or BLOODSHOT_GPU_INFO=1 for details\n",
+            reason,detail);
+  else
+    fprintf(stderr,"trace: falling back to CPU (%s); set BLOODSHOT_TRACE=cpu to silence or BLOODSHOT_GPU_INFO=1 for details\n",
+            reason);
+}
 const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   const char *mode=getenv("BLOODSHOT_TRACE");
   *active=false;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
   if (mode && !force && strcmp(mode,"auto")) return "BLOODSHOT_TRACE must be auto, cpu or wgpu";
-  unsigned key=capability(e);
   Layout layout;
   const char *err=pt_layout(e,&layout);
   if (err) {
-    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"trace: %s (%s)\n",force ? "failed" : "CPU",err);
-    return force ? err : NULL;
+    if (force) {
+      if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"trace: failed (%s)\n",err);
+      return err;
+    }
+    note_cpu_fallback(err,NULL);
+    return NULL;
   }
   Compute *g=bs_compute();
   if (!g->device || g->software) {
-    if (!force) return NULL;
+    if (!force) {
+      if (!g->device) note_cpu_fallback("no hardware GPU adapter",g->error);
+      else note_cpu_fallback("software adapter",g->adapter);
+      return NULL;
+    }
     if (!g->device) return g->error;
   }
+  unsigned key=capability(e);
   if (!s->device) s->device=calloc(1,sizeof(TraceBuffers));
   if (!s->device) return "cannot allocate wgpu path state";
   if (layout.paged) key|=Paged;

@@ -51,8 +51,9 @@ static BsAetherState g_ae = { .solidSlot = -1 };
 typedef struct {
     id<MTLTexture> snapF[2], snapG[2], dGas[2][2], dFlow[2][2], texA[2], texB[2];
     id<MTLTexture> maj, outDir;
+    id<MTLBuffer> majBounds;
     float majMax;
-    bool fmDirty, init;
+    bool fmDirty, init, majBoundsValid;
     uint32_t fmFlip;
     int texStep;
 } BsAetherSlot;
@@ -315,7 +316,8 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             !ae_tex(&sl->outDir, w, h, d, MTLPixelFormatRGBA16Float, 1) ||
             (!(flags & BsPlumeCoupled) && !ae_tex_r(&g_ae.worley, 64, 64, 64, MTLPixelFormatRG8Unorm, 1, &worleyChanged)))
             goto oom;
-        if (majChanged) sl->majMax = 1.0f;
+        if (!bs_shared_buf_ensure(&sl->majBounds, 6 * sizeof(uint32_t))) goto oom;
+        if (majChanged) { sl->majMax = 1.0f; sl->majBoundsValid = false; }
         if (worleyChanged) g_ae.worleyBuilt = false;
         if (!(flags & BsPlumeCoupled) && (flags & BsPlumeWaveletTurb)) {
             if (!ae_tex_r(&g_ae.wavelet, 64, 64, 64, MTLPixelFormatRGBA16Float, 1, &waveChanged)) goto oom;
@@ -601,10 +603,14 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
             .texList = @[sp->volume, g_ae.dMip],
         }, err, cap)) return false;
     if (!ae_gen_mips(cb, g_ae.dMip, err, cap)) return false;
+    uint32_t *mb = (uint32_t *)sl->majBounds.contents;
+    mb[0] = mb[1] = mb[2] = UINT32_MAX;
+    mb[3] = mb[4] = mb[5] = 0u;
     if (!ae_dispatch(cb, &(BsAeDispatchSpec){
             .pass = AeBuildMaj, .w = sl->maj.width, .h = sl->maj.height, .d = sl->maj.depth,
-            .b0 = &hz, .l0 = sizeof(hz), .texList = @[g_ae.dMip, sl->maj],
+            .b0 = &hz, .l0 = sizeof(hz), .b2 = sl->majBounds, .texList = @[g_ae.dMip, sl->maj],
         }, err, cap)) return false;
+    sl->majBoundsValid = true;
     unsigned mode = (unsigned)(au->mode.x + 0.5f);
     if (coupled) {
         if (!ae_coupled_solve(cb, sp, err, cap)) return false;
@@ -654,6 +660,13 @@ void bs_aether_get_textures(id<MTLTexture> __strong *outDir, id<MTLTexture> __st
     if (outDir) *outDir = sl->outDir;
     if (outMaj) *outMaj = sl->maj;
     if (outMajMax) *outMajMax = sl->majMax;
+}
+
+bool bs_aether_get_maj_bounds(uint32_t outBounds[6]) {
+    BsAetherSlot *sl = ae_slot();
+    if (!sl->maj || !sl->majBounds || !sl->majBoundsValid) return false;
+    memcpy(outBounds, sl->majBounds.contents, 6 * sizeof(uint32_t));
+    return true;
 }
 
 #pragma GCC visibility pop

@@ -30,7 +30,8 @@ static id<MTLBuffer> probes[2];
 static id<MTLComputePipelineState> probePSO[BsTraversalCount];
 static id<MTLComputePipelineState> march[BsTraversalCount], seedDI[BsTraversalCount],
     filter, soften, composite;
-static id<MTLBuffer> viewerSums, viewerIdBuf;
+enum { EmptyPrefixBytes = 256 };
+static id<MTLBuffer> viewerSums, viewerIdBuf, emptyPrefix;
 static id<MTLDevice> viewerIdsDev;
 static id<MTLComputePipelineState> viewerIdsPSO[BsTraversalCount];
 static uint32_t viewerWidth, viewerHeight, viewerCount, viewerIdW, viewerIdH;
@@ -137,7 +138,9 @@ static void bind_scene(id<MTLComputeCommandEncoder> ce, Accel tree, BsTrace *fra
     [ce setBytes:frame->camera length:sizeof(frame->camera) atIndex:4];
     const uint32_t batch[2] = {frame->viewerStart, frame->viewerBatch};
     [ce setBytes:batch length:sizeof(batch) atIndex:7];
-    [ce setBuffer:viewerSums offset:0 atIndex:30];
+    if (!viewerSums && (!emptyPrefix || emptyPrefix.device != ce.device))
+        emptyPrefix = [ce.device newBufferWithLength:EmptyPrefixBytes options:MTLResourceStorageModeShared];
+    [ce setBuffer:viewerSums ?: emptyPrefix offset:0 atIndex:30];
     [ce setBuffer:sobol offset:0 atIndex:5];
     bs_maps_bind(ce);
     [ce setTexture:bnKeys atIndex:13];
@@ -159,6 +162,7 @@ BLOODSHOT_EXPORT uint32_t bloodshot_viewer_slice(uint32_t enabled) {
 }
 
 #include "pathtrace_strips.h"
+static_assert(EmptyPrefixBytes >= AdaptStateBytes, "empty prefix placeholder must fit AdaptState");
 
 // Each group is exactly one Apple SIMD group. Reuse allocation, never
 // history: iteration zero does not read the preceding exposure.

@@ -98,3 +98,13 @@ uint64_t bloodshot_liquid_step(const float *, uint64_t, const float *, uint64_t,
                                float *, uint64_t, double *, uint64_t, uint8_t *err, uint64_t cap) {
     return bs_err_copy("Sparse GPU liquid requires Metal on macOS", 64, err, cap);
 }
+
+uint64_t bloodshot_liquid_surface(const float *, uint64_t, const uint32_t *, uint64_t,
+                                  const uint64_t *, uint64_t, const float *, uint64_t,
+                                  uint32_t *, uint64_t, uint64_t *, uint64_t, uint8_t *err, uint64_t cap) {
+    return bs_err_copy("GPU liquid surfacing requires Metal on macOS", 64, err, cap);
+}
+
+uint64_t bloodshot_liquid_surface_read(uint64_t, float *, uint64_t, uint32_t *, uint64_t) {
+    return 0;
+}

@@ -1,0 +1,515 @@
+/// Da Vinci / Murray pipe-model branch radii, smooth buttress root flare,
+/// topological branch-chain extraction, and Catmull-Rom / Bishop-frame
+/// (parallel-transport) bark-tube extrusion with real-metre UVs and LOD rings.
+///
+/// Units: SI metres and radians, right-handed Y-up. Pure and deterministic.
+namespace bloodshot
+
+/// Hydraulic pipe-model and root-flare controls (`r_parent^γ = Σ r_child^γ`).
+/// Typical exponents lie in `[2.0, 2.5]` (2.0 da Vinci area-preserving,
+/// 2.3 broadleaf default, 3.0 Murray laminar).
+@derive(Copy)
+pub struct PipeModelOptions {
+    /// Pipe-model exponent `γ` (clamped to `[1.5, 3.5]`).
+    pub exponent: f32 = 2.3
+    /// Terminal twig radius in metres (clamped `>= 0.0005`).
+    pub min_twig_radius: f32 = 0.004
+    /// Upper clamp on hydraulic trunk radius before root flare (m).
+    pub max_trunk_radius: f32 = 0.45
+    /// Height above the root over which root flare blends to zero (m).
+    pub flare_height: f32 = 0.65
+    /// Fractional radial boost at `y = root.y` (`0.35` => `1.35×` base radius).
+    pub flare_gain: f32 = 0.35
+    /// Number of fluted buttress shoulders around the flared trunk base.
+    pub buttress_lobes: u32 = 5
+    /// Fractional lobe modulation of the root flare (`0..=1`).
+    pub buttress_depth: f32 = 0.25
+    /// Fractional branch-collar swell where a lateral limb joins its parent.
+    pub collar_gain: f32 = 0.18
+}
+
+/// Tube-extrusion, LOD, and real-metre UV controls for `BotanicalTree.bark`.
+@derive(Copy)
+pub struct BarkMeshOptions {
+    /// Ring vertex count for thick trunks (clamped `3..=32`).
+    pub max_sides: u32 = 12
+    /// Ring vertex count for fine twigs when LOD is active (clamped `3..=max_sides`).
+    pub min_sides: u32 = 4
+    /// Branch radius (m) reaching `max_sides`; `<= 0` disables radius LOD.
+    pub lod_radius: f32 = 0.16
+    /// Catmull-Rom subdivisions per internode segment (clamped `1..=8`).
+    pub subdivisions: u32 = 2
+    /// Bark UV tiling frequency in tiles per metre (both circumference and arc).
+    pub uv_tiles_per_m: f32 = 1.0
+    /// Subtle bark-ridge radial relief as a fraction of radius on mature wood.
+    pub ridge_depth: f32 = 0.035
+    /// Deterministic seed for buttress and bark-ridge phase.
+    pub seed: u64 = 1
+}
+
+/// One skeleton node of a `BotanicalTree` in topological parent-before-child order.
+@derive(Copy)
+pub struct TreeNode {
+    /// Rest-pose position in SI metres (Y-up).
+    pub pos: V3
+    /// Parent node index, or `.None` for a root node.
+    pub parent: Option<u32>
+    /// Final radius in metres (includes smooth root flare on `order == 0` trunk).
+    pub radius: f32
+    /// Pure hydraulic pipe-model radius in metres before root flare.
+    pub pipe_radius: f32
+    /// Branching order (`0` = trunk/leader, `1` = primary limb, `2+` = sub-branches).
+    pub order: u32
+    /// Continuous branch-chain identifier shared along dominant continuations.
+    pub branch_id: u32
+    /// Cumulative arc length from the root in metres.
+    pub arc_m: f32
+    /// Direct child count.
+    pub children: u32
+    /// Descendant terminal-twig count (`1` for a terminal twig).
+    pub tips: u32
+}
+
+@derive(Copy)
+priv struct BotanicalBarkBind {
+    priv node_a: u32
+    priv node_b: u32
+    priv weight: f32
+}
+
+priv struct BotanicalChain {
+    priv nodes: Vec<u32>
+    priv order: u32
+    priv branch_id: u32
+    priv is_lateral: bool
+}
+
+priv struct BotanicalBarkBuild {
+    priv mesh: Mesh3D
+    priv binds: Vec<BotanicalBarkBind>
+}
+
+@derive(Copy)
+priv struct BishopFrame {
+    priv tangent: V3
+    priv normal: V3
+    priv binormal: V3
+}
+
+priv fn botanical_hash_u64(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e3779b97f4a7c15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+priv fn botanical_unit_f32(key: u64) -> f32 {
+    let bits = botanical_hash_u64(key) >> 40
+    bits.to_f32() * (1.0 / 16777216.0)
+}
+
+priv fn botanical_signed_f32(key: u64) -> f32 {
+    2.0 * botanical_unit_f32(key) - 1.0
+}
+
+priv fn botanical_perpendicular(t: V3) -> V3 {
+    let ax = std.f32.abs(t.x)
+    let ay = std.f32.abs(t.y)
+    let az = std.f32.abs(t.z)
+    let ref_axis = if ax <= ay && ax <= az {
+        v3(1.0, 0.0, 0.0)
+    } else if ay <= az {
+        v3(0.0, 1.0, 0.0)
+    } else {
+        v3(0.0, 0.0, 1.0)
+    }
+    let u = t.cross(ref_axis).unit()
+    if u.length() > 0.5 { u } else { v3(1.0, 0.0, 0.0) }
+}
+
+priv fn bishop_frame_from_tangent(raw: V3) -> BishopFrame {
+    let t = if raw.length() > 1.0e-7 { raw.unit() } else { v3(0.0, 1.0, 0.0) }
+    let n = botanical_perpendicular(t)
+    let b = t.cross(n).unit()
+    BishopFrame { tangent: t, normal: n, binormal: b }
+}
+
+// Exact minimal-rotation (Rodrigues) parallel transport from `prev.tangent`
+// to `next_raw`, eliminating the twist flips of Frenet and naive projection.
+priv fn bishop_frame_transport(prev: BishopFrame, next_raw: V3) -> BishopFrame {
+    if next_raw.length() <= 1.0e-7 { return prev }
+    let t1 = next_raw.unit()
+    let t0 = prev.tangent
+    let axis = t0.cross(t1)
+    let sin_a = axis.length()
+    let cos_a = std.f32.max(-1.0, std.f32.min(1.0, t0.dot(t1)))
+    let u = prev.normal
+    let moved = if sin_a > 1.0e-6 {
+        let k = axis.mul(1.0 / sin_a)
+        let k_dot_u = k.dot(u)
+        u.mul(cos_a).add(k.cross(u).mul(sin_a)).add(k.mul(k_dot_u * (1.0 - cos_a)))
+    } else if cos_a < 0.0 {
+        u.mul(-1.0)
+    } else {
+        u
+    }
+    let ortho = moved.sub(t1.mul(moved.dot(t1)))
+    let n1 = if ortho.length() > 1.0e-5 { ortho.unit() } else { botanical_perpendicular(t1) }
+    let b1 = t1.cross(n1).unit()
+    BishopFrame { tangent: t1, normal: n1, binormal: b1 }
+}
+
+priv fn botanical_flare_weight(height_m: f32, flare_height: f32) -> f32 {
+    if flare_height <= 1.0e-5 || height_m >= flare_height { return 0.0 }
+    let h = std.f32.max(0.0, height_m)
+    let w = 1.0 - h / flare_height
+    w * w * (0.65 + 0.35 * w)
+}
+
+// Build `TreeNode`s from topologically sorted `Bud3D`s (every parent < child,
+// or parent == self for roots) using bottom-up f64 pipe-model accumulation.
+priv fn botanical_build_nodes(buds: [Bud3D], pipe: PipeModelOptions) -> Vec<TreeNode> {
+    let n = buds.len
+    if n == 0 { return [] }
+    let gamma = std.f32.max(1.5, std.f32.min(3.5, if std.f32.is_finite(pipe.exponent) { pipe.exponent } else { 2.3 }))
+    let r_min = std.f32.max(0.0005, if std.f32.is_finite(pipe.min_twig_radius) { pipe.min_twig_radius } else { 0.004 })
+    let r_max = std.f32.max(r_min, if std.f32.is_finite(pipe.max_trunk_radius) { pipe.max_trunk_radius } else { 0.45 })
+    let flare_h = std.f32.max(0.0, if std.f32.is_finite(pipe.flare_height) { pipe.flare_height } else { 0.0 })
+    let flare_g = std.f32.max(0.0, if std.f32.is_finite(pipe.flare_gain) { pipe.flare_gain } else { 0.0 })
+
+    let child_count = Vec.filled<u32>(n, 0u32)
+    for i in 0..n {
+        let p = buds[i].parent
+        if p < i { child_count[p] = child_count[p] + 1u32 }
+    }
+
+    let gamma64 = gamma.to_f64()
+    let inv_gamma64 = 1.0f64 / gamma64
+    let tip_area = std.f64.pow(r_min.to_f64(), gamma64)
+    let area = Vec.filled<f64>(n, 0.0f64)
+    let tips = Vec.filled<u32>(n, 0u32)
+    for j in 0..n {
+        let i = n - 1 - j
+        if child_count[i] == 0u32 {
+            area[i] = tip_area
+            tips[i] = 1u32
+        }
+        let p = buds[i].parent
+        if p < i {
+            area[p] = area[p] + area[i]
+            tips[p] = tips[p] + tips[i]
+        }
+    }
+
+    // Pick each node's dominant child (most tips, smallest index breaks ties)
+    // so trunk and main limbs form uninterrupted Catmull-Rom chains.
+    let dom_child = Vec.filled<Option<u32>>(n, .None)
+    for i in 0..n {
+        let p = buds[i].parent
+        if p < i {
+            let replace = match dom_child[p] {
+                .None => true
+                .Some(cur) => tips[i] > tips[cur.to_u64()]
+            }
+            if replace { dom_child[p] = .Some(i.to_u32()) }
+        }
+    }
+
+    let order = Vec.filled<u32>(n, 0u32)
+    let branch_id = Vec.filled<u32>(n, 0u32)
+    let arc_m = Vec.filled<f32>(n, 0.0f32)
+    let root_y = Vec.filled<f32>(n, 0.0f32)
+    let next_branch = 0u32
+    let nodes = Vec.with_capacity<TreeNode>(n)
+    for i in 0..n {
+        let p = buds[i].parent
+        let pos = buds[i].center
+        let parent_opt: Option<u32> = if p < i { .Some(p.to_u32()) } else { .None }
+        if p < i {
+            arc_m[i] = arc_m[p] + pos.distance(buds[p].center)
+            root_y[i] = root_y[p]
+            let is_dom = match dom_child[p] {
+                .Some(c) => c.to_u64() == i
+                .None => false
+            }
+            if is_dom {
+                order[i] = order[p]
+                branch_id[i] = branch_id[p]
+            } else {
+                order[i] = order[p] + 1u32
+                branch_id[i] = next_branch
+                next_branch += 1u32
+            }
+        } else {
+            order[i] = 0u32
+            branch_id[i] = next_branch
+            next_branch += 1u32
+            arc_m[i] = 0.0
+            root_y[i] = pos.y
+        }
+        let raw_r = std.f64.pow(area[i], inv_gamma64).to_f32()
+        let pr = std.f32.max(r_min, std.f32.min(r_max, raw_r))
+        let fw = if order[i] == 0u32 {
+            botanical_flare_weight(pos.y - root_y[i], flare_h)
+        } else {
+            0.0f32
+        }
+        let r = pr * (1.0 + flare_g * fw)
+        nodes.push(TreeNode {
+            pos,
+            parent: parent_opt,
+            radius: r,
+            pipe_radius: pr,
+            order: order[i],
+            branch_id: branch_id[i],
+            arc_m: arc_m[i],
+            children: child_count[i],
+            tips: tips[i],
+        })
+    }
+    nodes
+}
+
+priv fn botanical_extract_chains(nodes: [TreeNode]) -> Vec<BotanicalChain> {
+    let n = nodes.len
+    if n == 0 { return [] }
+    let max_id = 0u32
+    for i in 0..n {
+        if nodes[i].branch_id > max_id { max_id = nodes[i].branch_id }
+    }
+    let count = max_id.to_u64() + 1
+    let chains = Vec.with_capacity<BotanicalChain>(count)
+    for id in 0..count {
+        chains.push(BotanicalChain {
+            nodes: [],
+            order: 0u32,
+            branch_id: id.to_u32(),
+            is_lateral: false,
+        })
+    }
+    for i in 0..n {
+        let nd = nodes[i]
+        let cid = nd.branch_id.to_u64()
+        if chains[cid].nodes.is_empty() {
+            chains[cid].order = nd.order
+            if nd.parent is .Some(p) {
+                chains[cid].nodes.push(p)
+                chains[cid].is_lateral = true
+            }
+        }
+        chains[cid].nodes.push(i.to_u32())
+    }
+    chains
+}
+
+@derive(Copy)
+priv struct BotanicalSplineSample {
+    priv pos: V3
+    priv tangent: V3
+    priv radius: f32
+    priv node_a: u32
+    priv node_b: u32
+    priv weight: f32
+    priv seg_param: f32
+}
+
+priv fn botanical_sample_chain(nodes: [TreeNode], chain: [u32], seg: u64, u: f32, is_lateral: bool, collar_gain: f32) -> BotanicalSplineSample {
+    let len = chain.len
+    let ia = chain[if seg == 0 { 0u64 } else { seg - 1 }].to_u64()
+    let ib = chain[seg].to_u64()
+    let ic = chain[seg + 1].to_u64()
+    let id = chain[if seg + 2 >= len { seg + 1 } else { seg + 2 }].to_u64()
+    let a = nodes[ia].pos
+    let b = nodes[ib].pos
+    let c = nodes[ic].pos
+    let d = nodes[id].pos
+    let s = 1.0 - u
+    // Use one-sided chord tangent at chain ends so roots and tips never kink.
+    let v0 = if seg == 0 { c.sub(b) } else { c.sub(a).mul(0.5) }
+    let v1 = if seg + 2 >= len { c.sub(b) } else { d.sub(b).mul(0.5) }
+    let p = b.add(c.sub(b).mul(u * u * (3.0 - 2.0 * u))).add(v0.mul(u * s * s)).sub(v1.mul(u * u * s))
+    let t_raw = c.sub(b).mul(6.0 * u * s).add(v0.mul(s * (1.0 - 3.0 * u))).add(v1.mul(u * (3.0 * u - 2.0)))
+    let t = if t_raw.length() > 1.0e-7 { t_raw.unit() } else { c.sub(b).unit() }
+    let rb = if is_lateral && seg == 0 {
+        // Lateral branch starts buried inside its parent with a smooth collar
+        // bounded by the parent radius so it never bulges past the trunk.
+        let child_r = nodes[ic].radius
+        let parent_r = nodes[ib].radius
+        let gain = std.f32.max(0.0, collar_gain)
+        std.f32.min(parent_r * 0.96, child_r * (1.0 + gain))
+    } else {
+        nodes[ib].radius
+    }
+    let rc = nodes[ic].radius
+    let r = s * rb + u * rc
+    let h = seg.to_f32() + u
+    BotanicalSplineSample {
+        pos: p,
+        tangent: t,
+        radius: r,
+        node_a: ib.to_u32(),
+        node_b: ic.to_u32(),
+        weight: u,
+        seg_param: h,
+    }
+}
+
+priv fn botanical_chain_sides(base_r: f32, opts: BarkMeshOptions) -> u64 {
+    let hi = std.num.clamp<u32>(opts.max_sides, 3u32, 32u32)
+    let lo = std.num.clamp<u32>(opts.min_sides, 3u32, hi)
+    if opts.lod_radius <= 1.0e-5 || !std.f32.is_finite(opts.lod_radius) || lo == hi {
+        return hi.to_u64()
+    }
+    let frac = ui.clamp01(std.f32.sqrt(std.f32.max(0.0, base_r) / opts.lod_radius))
+    let span = (hi - lo).to_f32()
+    let picked = lo.to_f32() + std.f32.floor(frac * span + 0.5)
+    std.num.clamp<u64>(picked.to_u64(), lo.to_u64(), hi.to_u64())
+}
+
+priv fn botanical_extrude_bark(nodes: [TreeNode], chains: [BotanicalChain], pipe: PipeModelOptions, opts: BarkMeshOptions) -> BotanicalBarkBuild {
+    let mesh = Mesh3D {}
+    let binds: Vec<BotanicalBarkBind> = []
+    let uv_scale = if std.f32.is_finite(opts.uv_tiles_per_m) && opts.uv_tiles_per_m > 0.0 {
+        opts.uv_tiles_per_m
+    } else {
+        1.0f32
+    }
+    let base_sub = std.num.clamp<u32>(opts.subdivisions, 1u32, 8u32).to_u64()
+    let ridge_amp = std.f32.max(0.0, std.f32.min(0.18, if std.f32.is_finite(opts.ridge_depth) { opts.ridge_depth } else { 0.0 }))
+    let lobes = std.num.clamp<u32>(pipe.buttress_lobes, 0u32, 12u32).to_f32()
+    let buttress_d = ui.clamp01(if std.f32.is_finite(pipe.buttress_depth) { pipe.buttress_depth } else { 0.0 })
+    let flare_h = std.f32.max(0.0, if std.f32.is_finite(pipe.flare_height) { pipe.flare_height } else { 0.0 })
+    let flare_g = std.f32.max(0.0, if std.f32.is_finite(pipe.flare_gain) { pipe.flare_gain } else { 0.0 })
+
+    for ci in 0..chains.len {
+        let ch = chains[ci]
+        if ch.nodes.len() < 2 { continue }
+        let first_idx = ch.nodes[if ch.is_lateral { 1u64 } else { 0u64 }].to_u64()
+        let base_r = nodes[first_idx].radius
+        let sides = botanical_chain_sides(base_r, opts)
+        let stride = sides + 1
+        let steps = if opts.lod_radius > 0.0 && base_r < 0.012 { 1u64 } else { base_sub }
+        let segs = ch.nodes.len() - 1
+        let total_rings = segs * steps
+        let phase = std.f32.TAU * botanical_unit_f32(opts.seed ^ (ch.branch_id.to_u64().wrapping_mul(0x517cc1b727220a95)))
+        let root_y = nodes[ch.nodes[0].to_u64()].pos.y
+
+        let s0 = botanical_sample_chain(nodes, ch.nodes, 0, 0.0, ch.is_lateral, pipe.collar_gain)
+        let frame = bishop_frame_from_tangent(s0.tangent)
+        let prev_pos = s0.pos
+        let arc = nodes[ch.nodes[0].to_u64()].arc_m
+        let start_vert = mesh.positions.len()
+        let last_pos = s0.pos
+        let last_tangent = frame.tangent
+        let last_node = ch.nodes[ch.nodes.len() - 1]
+
+        for ri in 0..=total_rings {
+            let seg = if ri == total_rings { segs - 1 } else { ri / steps }
+            let u = (ri - seg * steps).to_f32() / steps.to_f32()
+            let smp = botanical_sample_chain(nodes, ch.nodes, seg, u, ch.is_lateral, pipe.collar_gain)
+            if ri > 0 {
+                let chord = smp.pos.sub(prev_pos)
+                arc += chord.length()
+                let t_use = if smp.tangent.length() > 0.5 { smp.tangent } else { chord }
+                frame = bishop_frame_transport(frame, t_use)
+            }
+            prev_pos = smp.pos
+            last_pos = smp.pos
+            last_tangent = frame.tangent
+
+            // Fade bark-ridge relief on narrow twigs and low-side rings below Nyquist.
+            let mature = ui.clamp01((smp.radius - 0.01) / 0.08)
+            let side_gate = ui.clamp01((sides.to_f32() - 5.0) / 7.0)
+            let fw = if !ch.is_lateral && ch.order == 0u32 && lobes >= 2.0 {
+                botanical_flare_weight(smp.pos.y - root_y, flare_h)
+            } else {
+                0.0f32
+            }
+            let collar_extra = if ch.is_lateral && smp.seg_param < 1.0 {
+                let d = 1.0 - smp.seg_param
+                0.08 * std.f32.max(0.0, pipe.collar_gain) * d * d
+            } else {
+                0.0f32
+            }
+            let circum = std.f32.TAU * std.f32.max(0.0005, smp.radius)
+            let ring_base = mesh.positions.len()
+            let bind = BotanicalBarkBind { node_a: smp.node_a, node_b: smp.node_b, weight: smp.weight }
+            for k in 0..=sides {
+                let frac = k.to_f32() / sides.to_f32()
+                let angle = if k == sides { 0.0f32 } else { std.f32.TAU * frac }
+                let radial = frame.normal.mul(std.f32.cos(angle)).add(frame.binormal.mul(std.f32.sin(angle)))
+                let flute = if fw > 0.0 {
+                    let lobe = 0.5 + 0.5 * std.f32.cos(lobes * angle + phase)
+                    flare_g * buttress_d * fw * (lobe - 0.35)
+                } else {
+                    0.0f32
+                }
+                let ridge = if ridge_amp > 0.0 && mature > 0.0 && side_gate > 0.0 {
+                    let wave = std.f32.sin(5.0 * angle + phase + 1.3 * arc) * 0.6 +
+                        std.f32.cos(3.0 * angle - 0.7 * arc + phase) * 0.4
+                    ridge_amp * mature * side_gate * wave
+                } else {
+                    0.0f32
+                }
+                let r_local = std.f32.max(0.0003, smp.radius * (1.0 + collar_extra + flute + ridge))
+                let vp_raw = smp.pos.add(radial.mul(r_local))
+                // Seat upright trunk bases flush on the ground plane so slight
+                // basal lean never lifts one side of the root flare off y = 0.
+                let vp = if ri == 0 && !ch.is_lateral && ch.order == 0u32 && frame.tangent.y > 0.7 {
+                    v3(vp_raw.x, root_y, vp_raw.z)
+                } else {
+                    vp_raw
+                }
+                mesh.vertex(vp, radial, frac * circum * uv_scale, arc * uv_scale)
+                binds.push(bind)
+            }
+            if ri > 0 {
+                let prev_ring = ring_base - stride
+                for k in 0..sides {
+                    let a = prev_ring + k
+                    let b = prev_ring + k + 1
+                    let c = ring_base + k
+                    let d = ring_base + k + 1
+                    // Outward-CCW for (normal, binormal = tangent × normal, tangent).
+                    mesh.triangle(a, b, c)
+                    mesh.triangle(c, b, d)
+                }
+            }
+        }
+
+        // Smooth taper-aware normals while keeping seam vertex `k == sides`
+        // identical to `k == 0` and strictly outward-facing.
+        for ri in 0..=total_rings {
+            let row = start_vert + ri * stride
+            for k in 0..sides {
+                let idx = row + k
+                let prev_k = if k == 0 { sides - 1 } else { k - 1 }
+                let next_k = k + 1
+                let before = mesh.positions[row + prev_k]
+                let after = mesh.positions[row + next_k]
+                let lower = mesh.positions[if ri == 0 { idx } else { idx - stride }]
+                let upper = mesh.positions[if ri == total_rings { idx } else { idx + stride }]
+                let geom_n = after.sub(before).cross(upper.sub(lower))
+                let radial = mesh.normals[idx]
+                if geom_n.length() > 1.0e-9 {
+                    let gn = geom_n.unit()
+                    if gn.dot(radial) > 0.25 {
+                        mesh.normals[idx] = gn.add(radial.mul(0.35)).unit()
+                    }
+                }
+            }
+            mesh.normals[row + sides] = mesh.normals[row]
+        }
+
+        // Close the terminal tip with a tiny outward-CCW fan.
+        let tip_ring = start_vert + total_rings * stride
+        let tip_idx = mesh.positions.len()
+        let tip_n = if last_tangent.length() > 0.5 { last_tangent.unit() } else { v3(0.0, 1.0, 0.0) }
+        mesh.vertex(last_pos, tip_n, 0.0, arc * uv_scale)
+        binds.push(BotanicalBarkBind { node_a: last_node, node_b: last_node, weight: 0.0 })
+        for k in 0..sides {
+            mesh.triangle(tip_ring + k, tip_ring + k + 1, tip_idx)
+        }
+    }
+    BotanicalBarkBuild { mesh, binds }
+}

@@ -106,6 +106,7 @@ typedef struct {
     NSUInteger combBase;
     uint32_t combClouds;
     NSData *combObjData;
+    id<MTLBuffer> combMatExt;
     id<MTLBuffer> cloudsBuf;
     NSUInteger cloudsBase;
     uint32_t cloudsCount;
@@ -494,7 +495,8 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
     const NSUInteger baseBytes = baseObjs * sizeof(BsObject);
     const NSUInteger combBytes = (baseObjs + cloudCount) * sizeof(BsObject);
     const bool combMetaSame = g_spheres.prep.comb && g_spheres.prep.combBase == baseObjs &&
-        g_spheres.prep.combClouds == cloudCount && g_spheres.prep.combObjData &&
+        g_spheres.prep.combClouds == cloudCount && g_spheres.prep.combMatExt == frame->matExt.buf &&
+        g_spheres.prep.combObjData &&
         (g_spheres.prep.combObjData == frame->spheres.objectsData ||
          [g_spheres.prep.combObjData isEqualToData:frame->spheres.objectsData]);
     const bool combHit = combMetaSame &&
@@ -509,12 +511,24 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
         if (baseObjs > 0u) memcpy(comb.contents, frame->objects.contents, baseBytes);
         BsObject *dstObjs = (BsObject *)comb.contents + baseObjs;
         memcpy(dstObjs, frame->spheres.objectsData.bytes, (size_t)cloudCount * sizeof(BsObject));
-        for (uint32_t c = 0; c < cloudCount; ++c)
-            dstObjs[c].label.x = (uint32_t)(baseObjs + c);
+        const uint32_t *meTbl = (frame->matExt.buf && frame->matExt.extCount > 0u)
+            ? (const uint32_t *)frame->matExt.buf.contents : NULL;
+        const uint32_t meDraws = meTbl ? meTbl[0] : 0u, meCount = meTbl ? meTbl[1] : 0u;
+        const BsMatExt *meRecs = meTbl ? (const BsMatExt *)(meTbl + meTbl[2]) : NULL;
+        for (uint32_t c = 0; c < cloudCount; ++c) {
+            const uint32_t ord = (uint32_t)(baseObjs + c);
+            dstObjs[c].label.x = ord;
+            if (meTbl && ord < meDraws) {
+                const uint32_t extId = meTbl[BS_MAT_EXT_HEADER_WORDS + ord];
+                if (extId > 0u && extId <= meCount)
+                    dstObjs[c].label.y = bs_material_id_ext((const float *)&dstObjs[c], extId, &meRecs[extId - 1u]);
+            }
+        }
         g_spheres.prep.comb = comb;
         g_spheres.prep.combBase = baseObjs;
         g_spheres.prep.combClouds = cloudCount;
         g_spheres.prep.combObjData = frame->spheres.objectsData;
+        g_spheres.prep.combMatExt = frame->matExt.buf;
         frame->spheres.combinedObjects = comb;
     }
 

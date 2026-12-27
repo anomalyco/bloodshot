@@ -140,6 +140,7 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   else if ((err=record(s,h,*e,tmp,source))) goto done;
   reads++;
   memcpy(e->output,source->raw,n*sizeof(V4));
+  if (e->guide) memcpy(e->guide,source->guide,n*sizeof(Guide));
   if (!count) goto done;
   if (!h->mass || h->scratch_cap<n) {
     float *nm=malloc(n*sizeof(float));

@@ -1,0 +1,395 @@
+/// Hermetic Linux integration tests for BLOODSHOT_AOV_DIR / BLOODSHOT_AOV
+/// diagnostic EXR export (both CPU and wgpu backends) and the once-per-process
+/// CPU fallback notice when BLOODSHOT_TRACE is unset or `auto`.
+/// Spawns isolated child invocations via `/usr/bin/env` (zero extra FFI symbols).
+namespace bloodshot
+
+priv const LINUX_AOV_W: u32 = 32u32
+priv const LINUX_AOV_H: u32 = 32u32
+priv const LINUX_AOV_TICK: u64 = 7u64
+
+priv struct LinuxTraceChild {
+    priv role: str
+    priv trace_mode: str = ""
+    priv dir: str = ""
+    priv filter: str = ""
+    priv gpu_info: bool = false
+    priv disable_vulkan: bool = false
+}
+
+priv fn linux_aov_remove_dir(path: str) -> bool needs { std.os.Libc } {
+    try {
+        std.os.remove_all(path)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn linux_aov_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn linux_aov_write_floats(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for i in 0..vals.len() {
+        let bits = std.f32.to_bits(vals[i])
+        for s in 0..4u32 { out.push(((bits >> (s * 8u32)) & 0xffu32).to_u8()) }
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn linux_aov_probe_zip_half(path: str, w: u32, h: u32) -> bool needs { Host, std.sys.Fs } {
+    let abs = std.sys.Fs.resolve(path) ?? path
+    let words = std.buf.filled<u64>(6, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 6)
+    Host.linear_probe_layer(abs, "", mut meta) == 1 &&
+        meta[0] == w.to_u64() && meta[1] == h.to_u64() &&
+        meta[2] == 3 && meta[3] == 1 && meta[4] == 1 && meta[5] == 1
+}
+
+priv fn linux_aov_pixel(img: DecodedExr, x: u32, y: u32) -> [f32; 4] {
+    let o = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4
+    [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3]]
+}
+
+priv fn linux_aov_rgb_diff(a: [f32; 4], b: [f32; 4]) -> f32 {
+    (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+}
+
+priv fn linux_aov_finite(v: f32) -> bool {
+    (std.f32.to_bits(v) & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+priv fn linux_aov_count_substr(hay: str, needle: str) -> u64 {
+    let count = 0u64
+    let pos = 0u64
+    loop {
+        match (try hay.find_from(needle, pos)) {
+            .Ok(idx) => {
+                count += 1
+                pos = idx + needle.len()
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+priv fn linux_aov_scene(passes: u32, tick: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let sphere = g.add(Mesh3D.sphere(0.55, 3))
+    let small = g.add(Mesh3D.sphere(0.45, 3))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(tick), spp: 4u32, bounces: 2u32, denoise_passes: passes, firefly_limit: 0.0 },
+    )
+    s.instance(sphere, Transform3D.at(v3(-0.75, 0.0, 0.0)), Material3D { albedo: v3(0.8, 0.1, 0.1), roughness: 0.75 })
+    s.instance(sphere, Transform3D.at(v3(0.75, 0.0, 0.0)), Material3D { albedo: v3(0.1, 0.2, 0.8), roughness: 0.35 })
+    s.instance(small, Transform3D.at(v3(0.0, -0.95, 0.0)), Material3D { albedo: v3(0.1, 0.8, 0.2), roughness: 0.55 })
+    s.softbox(panel, v3(0.0, 3.0, 2.0), v3(1.5, 0.0, 0.0), v3(0.0, 0.0, 1.5), v3(20.0, 20.0, 20.0))
+    (move g, move s)
+}
+
+priv fn linux_aov_tiny_render() needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0 },
+    )
+    s.instance(panel, Transform3D {}, Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.8 })
+    let _ = trace_size(g, s, 4u32, 4u32)?
+}
+
+priv fn linux_aov_spawn(exe: str, spec: LinuxTraceChild) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_AOV_DIR",
+        "-u", "BLOODSHOT_AOV",
+        "-u", "BLOODSHOT_TRACE",
+        "-u", "BLOODSHOT_GPU_INFO",
+        "BLOODSHOT_LINUX_AOV_ROLE=${spec.role}",
+    ]
+    if spec.trace_mode.len() > 0 { cmd.args.push("BLOODSHOT_TRACE=${spec.trace_mode}") }
+    if spec.dir.len() > 0 { cmd.args.push("BLOODSHOT_AOV_DIR=${spec.dir}") }
+    if spec.filter.len() > 0 { cmd.args.push("BLOODSHOT_AOV=${spec.filter}") }
+    if spec.gpu_info { cmd.args.push("BLOODSHOT_GPU_INFO=1") }
+    if spec.disable_vulkan {
+        cmd.args.push("VK_DRIVER_FILES=/nonexistent-bloodshot-icd.json")
+        cmd.args.push("VK_ICD_FILENAMES=/nonexistent-bloodshot-icd.json")
+    }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                cmd.args.push(a)
+                i += 1
+            }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let m = "role ${spec.role} (${spec.trace_mode}) failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln("LINUX_AOV_FAIL: $m")
+        fail err(ErrorKind.Host, m)
+    }
+    out.stderr
+}
+
+priv fn linux_aov_dump(path: str, passes: u32, tick: u64) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (g, s) = linux_aov_scene(passes, tick)
+    let px = trace_size(g, s, LINUX_AOV_W, LINUX_AOV_H)?
+    linux_aov_write_floats(path, px.view_of())?
+}
+
+priv fn linux_aov_run_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if role.starts_with("ref:") {
+        let tag = role[4..role.len()].clone()
+        linux_aov_dump("target/linux_aov_test_${tag}/ref_0.bin", 0u32, LINUX_AOV_TICK)?
+        linux_aov_dump("target/linux_aov_test_${tag}/ref_2.bin", 2u32, LINUX_AOV_TICK + 1u64)?
+        return true
+    }
+    if role.starts_with("aov:") {
+        let tag = role[4..role.len()].clone()
+        linux_aov_dump("target/linux_aov_test_${tag}/p0a.bin", 0u32, LINUX_AOV_TICK)?
+        // Second render at the same tick must overwrite cleanly without EEXIST.
+        linux_aov_dump("target/linux_aov_test_${tag}/p0b.bin", 0u32, LINUX_AOV_TICK)?
+        linux_aov_dump("target/linux_aov_test_${tag}/p2.bin", 2u32, LINUX_AOV_TICK + 1u64)?
+        return true
+    }
+    if role == "once0" {
+        let (g, s) = linux_aov_scene(0u32, LINUX_AOV_TICK)
+        let _ = trace_size(g, s, LINUX_AOV_W, LINUX_AOV_H)?
+        return true
+    }
+    if role == "once2" {
+        let (g, s) = linux_aov_scene(2u32, LINUX_AOV_TICK)
+        let _ = trace_size(g, s, LINUX_AOV_W, LINUX_AOV_H)?
+        return true
+    }
+    if role == "expect_err" {
+        let (g, s) = linux_aov_scene(0u32, LINUX_AOV_TICK)
+        return try {
+            let _ = trace_size(g, s, LINUX_AOV_W, LINUX_AOV_H)?
+            false
+        } catch { Error { .. } => true }
+    }
+    if role == "tiny_twice" {
+        linux_aov_tiny_render()?
+        linux_aov_tiny_render()?
+        return true
+    }
+    if role == "tiny_err" {
+        return try {
+            linux_aov_tiny_render()?
+            false
+        } catch { Error { .. } => true }
+    }
+    false
+}
+
+priv fn linux_aov_check_guides(dir: str, tick: u64, label: str)
+    needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    let flavor = std.path.host_flavor()
+    let pfx = "f${tick}_"
+    for name in ["albedo", "normal", "roughness", "depth", "id"] {
+        let file = "${pfx}${name}.exr"
+        let p = std.path.join_in(flavor, dir, file)
+        if !linux_aov_probe_zip_half(p, LINUX_AOV_W, LINUX_AOV_H) {
+            fail err(ErrorKind.Host, "$label: probe failed for $file")
+        }
+    }
+    for name in ["diffuse", "specular", "volume", "sky", "transmittance", "matte"] {
+        let file = "${pfx}${name}.exr"
+        if linux_aov_exists(std.path.join_in(flavor, dir, file)) {
+            fail err(ErrorKind.Host, "$label: unexpected untracked plate $file")
+        }
+    }
+
+    // Left sphere (8, 16), right sphere (23, 16), bottom sphere (16, 25), sky miss (16, 16).
+    let alb = decode_exr_rgba(std.path.join_in(flavor, dir, "${pfx}albedo.exr"))?
+    let alb_l = linux_aov_pixel(alb, 8u32, 16u32)
+    let alb_r = linux_aov_pixel(alb, 23u32, 16u32)
+    let alb_b = linux_aov_pixel(alb, 16u32, 25u32)
+    if !(alb_l[0] > 0.6 && alb_l[1] < 0.2 && alb_l[2] < 0.2 && alb_l[3] == 1.0) {
+        fail err(ErrorKind.Host, "$label: alb_l=${alb_l[0]},${alb_l[1]},${alb_l[2]},${alb_l[3]}")
+    }
+    if !(alb_r[2] > 0.6 && alb_r[0] < 0.2) {
+        fail err(ErrorKind.Host, "$label: alb_r=${alb_r[0]},${alb_r[1]},${alb_r[2]}")
+    }
+    if !(alb_b[1] > 0.6 && alb_b[0] < 0.2) {
+        fail err(ErrorKind.Host, "$label: alb_b=${alb_b[0]},${alb_b[1]},${alb_b[2]}")
+    }
+
+    let nrm = decode_exr_rgba(std.path.join_in(flavor, dir, "${pfx}normal.exr"))?
+    let nrm_l = linux_aov_pixel(nrm, 8u32, 16u32)
+    let nlen = (nrm_l[0] * nrm_l[0] + nrm_l[1] * nrm_l[1] + nrm_l[2] * nrm_l[2]).sqrt()
+    if !(linux_aov_finite(nrm_l[0]) && linux_aov_finite(nrm_l[1]) && linux_aov_finite(nrm_l[2])) {
+        fail err(ErrorKind.Host, "$label: normal non-finite")
+    }
+    if !(nrm_l[2] > 0.7 && (nlen - 1.0).abs() < 0.1) {
+        fail err(ErrorKind.Host, "$label: nrm_l=${nrm_l[0]},${nrm_l[1]},${nrm_l[2]}")
+    }
+
+    let rgh = decode_exr_rgba(std.path.join_in(flavor, dir, "${pfx}roughness.exr"))?
+    let rgh_l = linux_aov_pixel(rgh, 8u32, 16u32)
+    let rgh_r = linux_aov_pixel(rgh, 23u32, 16u32)
+    let rgh_bg = linux_aov_pixel(rgh, 16u32, 16u32)
+    if !((rgh_l[0] - 0.75).abs() < 0.05 && (rgh_r[0] - 0.35).abs() < 0.05 && rgh_bg[0] < -0.5) {
+        fail err(ErrorKind.Host, "$label: rgh=${rgh_l[0]},${rgh_r[0]},${rgh_bg[0]}")
+    }
+
+    let dep = decode_exr_rgba(std.path.join_in(flavor, dir, "${pfx}depth.exr"))?
+    let dep_l = linux_aov_pixel(dep, 8u32, 16u32)
+    let dep_bg = linux_aov_pixel(dep, 16u32, 16u32)
+    if !(linux_aov_finite(dep_l[0]) && dep_l[0] > 2.5 && dep_l[0] < 4.0 && dep_bg[0] > 50000.0) {
+        fail err(ErrorKind.Host, "$label: dep=${dep_l[0]},${dep_bg[0]}")
+    }
+
+    let id = decode_exr_rgba(std.path.join_in(flavor, dir, "${pfx}id.exr"))?
+    let id_l = linux_aov_pixel(id, 8u32, 16u32)
+    let id_r = linux_aov_pixel(id, 23u32, 16u32)
+    let id_b = linux_aov_pixel(id, 16u32, 25u32)
+    let id_bg = linux_aov_pixel(id, 16u32, 16u32)
+    if !(linux_aov_rgb_diff(id_l, id_r) > 0.15 && linux_aov_rgb_diff(id_l, id_b) > 0.15 &&
+         linux_aov_rgb_diff(id_r, id_b) > 0.15) {
+        fail err(ErrorKind.Host, "$label: id_rgb collision")
+    }
+    if !(id_bg[0] == 0.0 && id_bg[1] == 0.0 && id_bg[2] == 0.0 && id_bg[3] == 0.0) {
+        fail err(ErrorKind.Host, "$label: id_bg=${id_bg[0]},${id_bg[1]},${id_bg[2]},${id_bg[3]}")
+    }
+    if !((id_l[3] - 1.0).abs() < 0.001 && (id_r[3] - 1.0).abs() < 0.001 && (id_b[3] - 1.0).abs() < 0.001) {
+        fail err(ErrorKind.Host, "$label: id_a=${id_l[3]},${id_r[3]},${id_b[3]}")
+    }
+}
+
+priv fn linux_aov_check_backend(mode: str)
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { Error, std.sys.IoError } {
+    let base = "target/linux_aov_test_${mode}"
+    std.sys.Fs.make_dir_all("target") ?? ()
+    defer { let _ = linux_aov_remove_dir(base) }
+    let _ = linux_aov_remove_dir(base)
+    std.sys.Fs.make_dir_all(base)?
+
+    let exe = std.sys.Process.self_path()?
+    let out_dir = "${base}/plates/nested"
+    let _ = linux_aov_spawn(exe, LinuxTraceChild { role: "ref:${mode}", trace_mode: mode.clone() })?
+    let _ = linux_aov_spawn(exe, LinuxTraceChild { role: "aov:${mode}", trace_mode: mode.clone(), dir: out_dir.clone() })?
+
+    let ref0 = std.sys.Fs.read("${base}/ref_0.bin")?
+    let ref2 = std.sys.Fs.read("${base}/ref_2.bin")?
+    let p0a = std.sys.Fs.read("${base}/p0a.bin")?
+    let p0b = std.sys.Fs.read("${base}/p0b.bin")?
+    let p2 = std.sys.Fs.read("${base}/p2.bin")?
+    if !std.bytes.eq(ref0.view_of(), p0a.view_of()) { fail err(ErrorKind.Host, "$mode: p0a beauty mismatch") }
+    if !std.bytes.eq(ref0.view_of(), p0b.view_of()) { fail err(ErrorKind.Host, "$mode: p0b beauty mismatch") }
+    if !std.bytes.eq(ref2.view_of(), p2.view_of()) { fail err(ErrorKind.Host, "$mode: p2 beauty mismatch") }
+
+    linux_aov_check_guides(out_dir, LINUX_AOV_TICK, "${mode}/p0")?
+    linux_aov_check_guides(out_dir, LINUX_AOV_TICK + 1u64, "${mode}/p2")?
+}
+
+test "bloodshot.gpu: Linux path tracer reports CPU fallback once per process" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let role = std.sys.Env.var("BLOODSHOT_LINUX_AOV_ROLE") ?? ""
+        if role.len() > 0 {
+            if !linux_aov_run_child(role)? { fail err(ErrorKind.Host, "child $role returned false") }
+            return
+        }
+        let exe = std.sys.Process.self_path()?
+
+        let unset_err = linux_aov_spawn(exe, LinuxTraceChild { role: "tiny_twice", disable_vulkan: true })?
+        assert linux_aov_count_substr(unset_err, "trace: falling back to CPU (") == 1u64
+        assert unset_err.contains("no hardware GPU adapter")
+        assert unset_err.contains("BLOODSHOT_TRACE=cpu")
+        assert unset_err.contains("BLOODSHOT_GPU_INFO=1")
+
+        let auto_err = linux_aov_spawn(exe, LinuxTraceChild { role: "tiny_twice", trace_mode: "auto", disable_vulkan: true })?
+        assert linux_aov_count_substr(auto_err, "trace: falling back to CPU (") == 1u64
+
+        let info_err = linux_aov_spawn(exe, LinuxTraceChild {
+            role: "tiny_twice", trace_mode: "auto", gpu_info: true, disable_vulkan: true
+        })?
+        assert info_err.contains("trace: CPU (no hardware GPU adapter")
+        assert !info_err.contains("set BLOODSHOT_TRACE=cpu to silence")
+
+        let cpu_err = linux_aov_spawn(exe, LinuxTraceChild { role: "tiny_twice", trace_mode: "cpu", disable_vulkan: true })?
+        assert !cpu_err.contains("trace:")
+
+        let _ = linux_aov_spawn(exe, LinuxTraceChild { role: "tiny_err", trace_mode: "wgpu", disable_vulkan: true })?
+
+        // Default Vulkan ICD: on a software adapter (e.g. llvmpipe), notice appears once across two renders.
+        let live_err = linux_aov_spawn(exe, LinuxTraceChild { role: "tiny_twice", trace_mode: "auto" })?
+        assert linux_aov_count_substr(live_err, "trace: falling back to CPU (") <= 1u64
+    }
+}
+
+test "bloodshot.gpu: Linux BLOODSHOT_AOV_DIR exports guide EXRs and filters cleanly on cpu" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_LINUX_AOV_ROLE") ?? ""
+        if role.len() > 0 {
+            if !linux_aov_run_child(role)? { fail err(ErrorKind.Host, "child $role returned false") }
+            return
+        }
+        linux_aov_check_backend("cpu")?
+
+        let base = "target/linux_aov_test_filter"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer { let _ = linux_aov_remove_dir(base) }
+        let _ = linux_aov_remove_dir(base)
+        std.sys.Fs.make_dir_all(base)?
+
+        let exe = std.sys.Process.self_path()?
+        let dir_sub = "${base}/sub"
+        let _ = linux_aov_spawn(exe, LinuxTraceChild {
+            role: "once0", trace_mode: "cpu", dir: dir_sub.clone(), filter: " albedo , depth "
+        })?
+        assert linux_aov_probe_zip_half("${dir_sub}/f7_albedo.exr", LINUX_AOV_W, LINUX_AOV_H)
+        assert linux_aov_probe_zip_half("${dir_sub}/f7_depth.exr", LINUX_AOV_W, LINUX_AOV_H)
+        assert !linux_aov_exists("${dir_sub}/f7_normal.exr")
+        assert !linux_aov_exists("${dir_sub}/f7_roughness.exr")
+        assert !linux_aov_exists("${dir_sub}/f7_id.exr")
+
+        let dir_mix = "${base}/mix"
+        let mix_err = linux_aov_spawn(exe, LinuxTraceChild {
+            role: "once2", trace_mode: "cpu", dir: dir_mix.clone(), filter: "albedo,diffuse,matte"
+        })?
+        assert linux_aov_probe_zip_half("${dir_mix}/f7_albedo.exr", LINUX_AOV_W, LINUX_AOV_H)
+        assert !linux_aov_exists("${dir_mix}/f7_diffuse.exr")
+        assert !linux_aov_exists("${dir_mix}/f7_matte.exr")
+        assert mix_err.contains("aov: skipping diffuse,matte")
+
+        let _ = linux_aov_spawn(exe, LinuxTraceChild {
+            role: "expect_err", trace_mode: "cpu", dir: dir_sub.clone(), filter: "albedo,not_a_channel"
+        })?
+
+        let blocker = "${base}/not_a_dir"
+        std.sys.write_text(blocker, "file")?
+        let _ = linux_aov_spawn(exe, LinuxTraceChild {
+            role: "expect_err", trace_mode: "cpu", dir: blocker.clone(), filter: "albedo"
+        })?
+    }
+}
+
+test "bloodshot.gpu: Linux BLOODSHOT_AOV_DIR exports guide EXRs on wgpu" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_LINUX_AOV_ROLE") ?? ""
+        if role.len() > 0 {
+            if !linux_aov_run_child(role)? { fail err(ErrorKind.Host, "child $role returned false") }
+            return
+        }
+        linux_aov_check_backend("wgpu")?
+    }
+}

@@ -1,0 +1,256 @@
+/// Deterministic 3-band hierarchical wind sway for `BotanicalTree`:
+///   1. Slow trunk cantilever sway (1st + cross-wind 2nd bending mode + gust).
+///   2. Per-branch phase-offset gust bend scaled by inverse radius/stiffness
+///      and accumulated top-down along the skeleton (length-preserving).
+///   3. High-frequency per-leaf pitch/roll flutter.
+///
+/// Pure function of `t_s` (zero mutable state across frames). When
+/// `loop_period_s` is `.Some(p)` (`p > 0`), every harmonic snaps to an exact
+/// integer multiple of `2π / p` and wraps in `f64`, so `pose_at(wind, 0.0)`
+/// matches `pose_at(wind, p)` to floating-point precision.
+///
+/// Units: SI metres, seconds, Hz, m/s, radians; right-handed Y-up.
+namespace bloodshot
+
+/// Wind-field parameters for `BotanicalTree.pose_at` and `to_shutter_positions`.
+@derive(Copy)
+pub struct TreeWind {
+    /// Wind travel direction (normalized internally; zero vector disables sway).
+    pub direction: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    /// Mean wind speed in m/s (`<= 0` returns the exact rest pose).
+    pub speed_mps: f32 = 4.0
+    /// Dimensionless gust modulation amplitude (`0` = steady, `0.45` = breezy).
+    pub gust_strength: f32 = 0.45
+    /// Band 1: trunk 1st bending-mode frequency in Hz (typical `0.15..0.35`).
+    pub trunk_hz: f32 = 0.25
+    /// Band 2: primary/secondary branch bend frequency in Hz (typical `0.8..2.5`).
+    pub branch_hz: f32 = 1.4
+    /// Band 3: per-leaf flutter frequency in Hz (typical `6.0..14.0`).
+    pub flutter_hz: f32 = 8.5
+    /// Overall wood stiffness multiplier (higher = smaller deflection).
+    pub stiffness: f32 = 1.0
+    /// Optional exact seamless-loop period in seconds.
+    pub loop_period_s: Option<f32> = .None
+    /// Deterministic seed for gust and per-branch phase offsets.
+    pub seed: u64 = 1
+}
+
+/// Posed skeleton, deformed bark/foliage vertex streams, and posed leaves at
+/// one instant `t_s`. Vertex counts and indices match `BotanicalTree.bark` and
+/// `BotanicalTree.foliage` identically.
+pub struct TreePose {
+    pub nodes: Vec<V3>
+    pub bark_positions: Vec<V3>
+    pub bark_normals: Vec<V3>
+    pub foliage_positions: Vec<V3>
+    pub foliage_normals: Vec<V3>
+    pub leaves: Vec<LeafInstance>
+}
+
+/// Paired shutter-open and shutter-close poses ready for 2-pose motion blur
+/// (e.g. `Geometry3D.shutter_mesh`).
+pub struct TreeShutterPose {
+    pub open: TreePose
+    pub close: TreePose
+}
+
+priv const BOTANICAL_TAU_F64: f64 = 6.28318530717958647692
+
+priv fn botanical_harmonic_sin(freq_hz: f32, t_s: f32, loop_period_s: Option<f32>, phase_rad: f32) -> f32 {
+    let f = std.f32.max(0.01, freq_hz).to_f64()
+    let ph = phase_rad.to_f64()
+    let angle = match loop_period_s {
+        .Some(period) if std.f32.is_finite(period) && period > 1.0e-4 => {
+            let p = period.to_f64()
+            let cycles = std.f64.max(1.0f64, std.f64.floor(f * p + 0.5f64))
+            let u = t_s.to_f64() / p
+            let frac = u - std.f64.floor(u)
+            BOTANICAL_TAU_F64 * cycles * frac + ph
+        }
+        _ => BOTANICAL_TAU_F64 * f * t_s.to_f64() + ph
+    }
+    std.f64.sin(angle).to_f32()
+}
+
+// Rotate `v` by rotation vector `rot` (axis * angle in radians) via Rodrigues.
+priv fn botanical_rotate_vec(v: V3, rot: V3) -> V3 {
+    let angle = rot.length()
+    if angle <= 1.0e-7 { return v }
+    let k = rot.mul(1.0 / angle)
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    let k_dot_v = k.dot(v)
+    v.mul(c).add(k.cross(v).mul(s)).add(k.mul(k_dot_v * (1.0 - c)))
+}
+
+priv fn botanical_rest_pose(tree: BotanicalTree) -> TreePose {
+    let nodes = Vec.with_capacity<V3>(tree.nodes.len())
+    for i in 0..tree.nodes.len() { nodes.push(tree.nodes[i].pos) }
+    TreePose {
+        nodes,
+        bark_positions: tree.bark.positions.clone(),
+        bark_normals: tree.bark.normals.clone(),
+        foliage_positions: tree.foliage.positions.clone(),
+        foliage_normals: tree.foliage.normals.clone(),
+        leaves: tree.leaves.clone(),
+    }
+}
+
+/// Evaluate the deterministic 3-band wind-swayed `TreePose` at time `t_s`.
+pub fn BotanicalTree.pose_at(tree: BotanicalTree, wind: TreeWind, t_s: f32) -> TreePose {
+    let dir_len = wind.direction.length()
+    if !std.f32.is_finite(wind.speed_mps) || wind.speed_mps <= 0.0 ||
+        !std.f32.is_finite(dir_len) || dir_len <= 1.0e-7 ||
+        !std.f32.is_finite(t_s) || tree.nodes.is_empty() {
+        return botanical_rest_pose(tree)
+    }
+    let w_horiz = v3(wind.direction.x, 0.0, wind.direction.z)
+    let w_dir = if w_horiz.length() > 1.0e-5 { w_horiz.unit() } else { wind.direction.mul(1.0 / dir_len) }
+    let up = v3(0.0, 1.0, 0.0)
+    let cross_raw = up.cross(w_dir)
+    // Rotating `+Y` by `+theta` around `bend_axis = up × w_dir` leans it toward `+w_dir`.
+    let bend_axis = if cross_raw.length() > 1.0e-5 { cross_raw.unit() } else { v3(0.0, 0.0, 1.0) }
+    let side_axis = w_dir
+
+    let stiff = std.f32.max(0.05, if std.f32.is_finite(wind.stiffness) { wind.stiffness } else { 1.0 })
+    let q = (wind.speed_mps * wind.speed_mps) / (64.0 * stiff)
+    let gust_amp = std.f32.max(0.0, if std.f32.is_finite(wind.gust_strength) { wind.gust_strength } else { 0.0 })
+    let h_tree = std.f32.max(0.5, tree.height_m)
+    let base_y = tree.bounds_min.y
+    let lp = wind.loop_period_s
+    let seed_ph = std.f32.TAU * botanical_unit_f32(wind.seed ^ 0x428a2f98)
+
+    let gust_hz = std.f32.max(0.08, wind.trunk_hz * 1.4)
+    let gust_wave = 0.65 * botanical_harmonic_sin(gust_hz, t_s, lp, seed_ph) +
+        0.35 * botanical_harmonic_sin(gust_hz * 2.1, t_s, lp, seed_ph + 1.73)
+    let gust = std.f32.max(0.15, 1.0 + gust_amp * gust_wave)
+
+    let trunk_s1 = botanical_harmonic_sin(wind.trunk_hz, t_s, lp, seed_ph + 0.37)
+    let trunk_s2 = botanical_harmonic_sin(wind.trunk_hz * 2.7, t_s, lp, seed_ph + 2.11)
+    let trunk_along_base = std.f32.min(0.42, 0.16 * q * (0.60 * gust + 0.40 * (0.5 + 0.5 * trunk_s1) + 0.25 * trunk_s1))
+    let trunk_cross_base = std.f32.max(-0.22, std.f32.min(0.22, 0.055 * q * trunk_s2 * gust))
+
+    // Reference radius for inverse-stiffness branch compliance.
+    let r_ref = std.f32.max(0.02, tree.nodes[0].pipe_radius * 0.35)
+    let n = tree.nodes.len()
+    let posed_nodes = Vec.with_capacity<V3>(n)
+    let node_rots = Vec.with_capacity<V3>(n)
+    let zero = v3(0.0, 0.0, 0.0)
+
+    for i in 0..n {
+        let nd = tree.nodes[i]
+        let .Some(pi_u32) = nd.parent else {
+            // Root stays strictly anchored at rest with zero rotation.
+            posed_nodes.push(nd.pos)
+            node_rots.push(zero)
+            continue
+        }
+        let pi = pi_u32.to_u64()
+        let h = std.f32.max(0.0, nd.pos.y - base_y)
+        let s = ui.clamp01(h / h_tree)
+        // Band 1: cantilever trunk slope grows linearly with height (so
+        // integrated displacement grows quadratically as `s^2`).
+        let theta_along = trunk_along_base * s
+        let theta_cross = trunk_cross_base * s
+
+        // Band 2: per-branch phase-offset gust bend scaled by inverse radius.
+        if nd.order >= 1u32 {
+            let b_key = wind.seed ^ (nd.branch_id.to_u64().wrapping_mul(0x9e3779b97f4a7c15))
+            let b_phase = std.f32.TAU * botanical_unit_f32(b_key)
+            let spatial_lag = nd.pos.dot(w_dir) * 0.14
+            let order_lag = nd.order.to_f32() * 0.55
+            let ph = b_phase - spatial_lag - order_lag
+            let ratio = r_ref / std.f32.max(0.003, nd.pipe_radius)
+            let flex = std.f32.max(0.25, std.f32.min(3.5, std.f32.pow(ratio, 0.6)))
+            let order_gain = std.f32.min(1.25, nd.order.to_f32() * 0.48)
+            let freq_scale = 1.0 + 0.28 * std.f32.min(3.0, (nd.order - 1u32).to_f32())
+            let b1 = botanical_harmonic_sin(wind.branch_hz * freq_scale, t_s, lp, ph)
+            let b2 = botanical_harmonic_sin(wind.branch_hz * freq_scale * 1.83, t_s, lp, ph + 1.41)
+            let bc = botanical_harmonic_sin(wind.branch_hz * freq_scale * 1.19, t_s, lp, ph + 2.67)
+            let amp = std.f32.min(0.55, 0.10 * q * flex * order_gain * gust)
+            theta_along += amp * (0.35 + 0.45 * b1 + 0.20 * b2)
+            theta_cross += amp * 0.45 * bc
+        }
+
+        let rot = bend_axis.mul(theta_along).add(side_axis.mul(theta_cross))
+        let edge = nd.pos.sub(tree.nodes[pi].pos)
+        let p_new = posed_nodes[pi].add(botanical_rotate_vec(edge, rot))
+        posed_nodes.push(p_new)
+        node_rots.push(rot)
+    }
+
+    // Skin bark vertices smoothly against their bound internode `(node_a, node_b, weight)`.
+    let bv_count = tree.bark.positions.len()
+    let bark_pos = Vec.with_capacity<V3>(bv_count)
+    let bark_nrm = Vec.with_capacity<V3>(bv_count)
+    for vi in 0..bv_count {
+        let bind = tree.bark_binds[vi]
+        let ia = bind.node_a.to_u64()
+        let ib = bind.node_b.to_u64()
+        let w = bind.weight
+        let rest_c = tree.nodes[ia].pos.lerp(tree.nodes[ib].pos, w)
+        let pose_c = posed_nodes[ia].lerp(posed_nodes[ib], w)
+        let rot = node_rots[ia].lerp(node_rots[ib], w)
+        let offset = tree.bark.positions[vi].sub(rest_c)
+        bark_pos.push(pose_c.add(botanical_rotate_vec(offset, rot)))
+        bark_nrm.push(botanical_rotate_vec(tree.bark.normals[vi], rot).unit())
+    }
+
+    // Band 3: per-leaf high-frequency pitch + roll flutter atop the owning twig.
+    let l_count = tree.leaves.len()
+    let posed_leaves = Vec.with_capacity<LeafInstance>(l_count)
+    let leaf_rots = Vec.with_capacity<V3>(l_count)
+    let leaf_anchors = Vec.with_capacity<V3>(l_count)
+    let flutter_amp = std.f32.min(0.55, 0.22 * std.f32.sqrt(q) * gust)
+    for li in 0..l_count {
+        let leaf = tree.leaves[li]
+        let ni = leaf.node.to_u64()
+        let n_rot = node_rots[ni]
+        let anchor = posed_nodes[ni].add(botanical_rotate_vec(leaf.pos.sub(tree.nodes[ni].pos), n_rot))
+        let l_ph = std.f32.TAU * botanical_unit_f32(wind.seed ^ leaf.seed.to_u64())
+        let fp = botanical_harmonic_sin(wind.flutter_hz, t_s, lp, l_ph)
+        let fr = botanical_harmonic_sin(wind.flutter_hz * 1.37, t_s, lp, l_ph + 1.93)
+        let side_raw = leaf.forward.cross(leaf.up)
+        let side = if side_raw.length() > 1.0e-6 { side_raw.unit() } else { bend_axis }
+        let f_rot = side.mul(flutter_amp * fp).add(leaf.forward.mul(flutter_amp * 0.85 * fr))
+        let fwd_p = botanical_rotate_vec(botanical_rotate_vec(leaf.forward, f_rot), n_rot).unit()
+        let up_p = botanical_rotate_vec(botanical_rotate_vec(leaf.up, f_rot), n_rot).unit()
+        posed_leaves.push(LeafInstance { pos: anchor, forward: fwd_p, up: up_p, ..leaf })
+        leaf_rots.push(f_rot)
+        leaf_anchors.push(anchor)
+    }
+
+    let fv_count = tree.foliage.positions.len()
+    let fol_pos = Vec.with_capacity<V3>(fv_count)
+    let fol_nrm = Vec.with_capacity<V3>(fv_count)
+    for vi in 0..fv_count {
+        let li = tree.foliage_leaf_of_vert[vi].to_u64()
+        let leaf = tree.leaves[li]
+        let n_rot = node_rots[leaf.node.to_u64()]
+        let f_rot = leaf_rots[li]
+        let local = tree.foliage.positions[vi].sub(leaf.pos)
+        let moved = botanical_rotate_vec(botanical_rotate_vec(local, f_rot), n_rot)
+        let nrm = botanical_rotate_vec(botanical_rotate_vec(tree.foliage.normals[vi], f_rot), n_rot).unit()
+        fol_pos.push(leaf_anchors[li].add(moved))
+        fol_nrm.push(nrm)
+    }
+
+    TreePose {
+        nodes: posed_nodes,
+        bark_positions: bark_pos,
+        bark_normals: bark_nrm,
+        foliage_positions: fol_pos,
+        foliage_normals: fol_nrm,
+        leaves: posed_leaves,
+    }
+}
+
+/// Evaluate paired shutter-open (`t_s`) and shutter-close (`t_s + shutter_s`)
+/// poses for 2-pose motion blur.
+pub fn BotanicalTree.to_shutter_positions(tree: BotanicalTree, wind: TreeWind, t_s: f32, shutter_s: f32) -> TreeShutterPose {
+    let dt = if std.f32.is_finite(shutter_s) { shutter_s } else { 0.0 }
+    TreeShutterPose {
+        open: tree.pose_at(wind, t_s),
+        close: tree.pose_at(wind, t_s + dt),
+    }
+}

@@ -49,7 +49,7 @@ enum {
 };
 typedef struct {
     simd_float4 center;   // world box center xyz, 1
-    simd_float4 extent;   // world box half-size xyz, 0
+    simd_float4 extent;   // world box half-size xyz, feather (0..1)
     simd_float4 mode;     // render_mode, solver_flags, max_bounces, majorant_max
     simd_float4 albedo;   // spectral omega0 rgb, hg anisotropy g
     simd_float4 optics;   // droplet_um, curl_detail, extinction_scale, time_s
@@ -62,14 +62,16 @@ typedef struct {
     simd_float4 pt1Pos;   // secondary point light xyz, softening2
     simd_float4 pt1Flux;  // secondary point light flux rgb, pad
     simd_uint4 meta;      // x = texFlags, y = emberOffset (CoalLight), z = emberCount, w = pad
+    simd_float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
+    simd_float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
 } BsPlumeGpuDesc;
-static_assert(sizeof(BsPlumeGpuDesc) == 224 && alignof(BsPlumeGpuDesc) == 16,
+static_assert(sizeof(BsPlumeGpuDesc) == 256 && alignof(BsPlumeGpuDesc) == 16,
               "BsPlumeGpuDesc must match MSL PlumeGpuDesc");
 typedef struct {
     simd_uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     BsPlumeGpuDesc slot[BS_PLUME_MAX];
 } BsPlumeTable;
-static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 224,
+static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 256,
               "BsPlumeTable must match MSL PlumeTable");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.

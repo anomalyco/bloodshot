@@ -84,9 +84,11 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         texture2d<half,access::write> transmissionOut [[texture(30)]],
                         texture2d<half,access::write> matteOut [[texture(31)]],
 #if SPECIALIZE
-                        SphereTree sphereTree [[buffer(20)]], SphereTable sphereIft [[buffer(21)]],
-                        device const float4 *sphereData [[buffer(22)]], device const SphereCloud *sphereClouds [[buffer(23)]],
-                        constant SphereHeader &sphereHdr [[buffer(24)]],
+                        SphereTree sphereTree [[buffer(20), function_constant(has_spheres)]],
+                        SphereTable sphereIft [[buffer(21), function_constant(has_spheres)]],
+                        device const float4 *sphereData [[buffer(22), function_constant(has_spheres)]],
+                        device const SphereCloud *sphereClouds [[buffer(23), function_constant(has_spheres)]],
+                        constant SphereHeader &sphereHdr [[buffer(24), function_constant(has_spheres)]],
 #endif
                         texture2d<float,access::write> hitDistance [[texture(15)]],
                         texture2d<float,access::write> primary [[texture(16)]],
@@ -128,7 +130,9 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     uint phase=uint(cam.temporal.x)*0x9e3779b9u;
     uint seed=hash32(p.y*dst.get_width()+p.x+phase);
 #if SPECIALIZE
-    World scene={tree,objects,{vertices,indices,&bank,seed},{sphereTree,sphereIft,sphereData,sphereClouds,sphereHdr}};
+    SphereScene spheres={};
+    if (has_spheres) spheres={sphereTree,sphereIft,sphereData,sphereClouds,sphereHdr};
+    World scene={tree,objects,{vertices,indices,&bank,seed},spheres};
 #else
     World scene={tree,objects,{vertices,indices,&bank,seed}};
 #endif

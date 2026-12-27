@@ -89,23 +89,9 @@ else
   export BLOOD_CACHE_DIR="$CACHE_DIR"
 fi
 
-if [[ "$TARGET" == linux-* && -z "${BLOOD_CC:-}" ]]; then
-  WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
-  if [[ -f "$WGPU_HOME/lib/libwgpu_native.a" ]]; then
-    mkdir -p "$ROOT/target/wgpu-link"
-    ln -sfn "$WGPU_HOME/lib/libwgpu_native.a" "$ROOT/target/wgpu-link/libwgpu_native.a"
-    CC_DRIVER="${BLOODSHOT_CC:-clang}"
-    WRAP="$ROOT/target/package-cli-cc"
-    cat > "$WRAP" <<EOF
-#!/bin/sh
-case " \$* " in
-  *" -c "*) exec "$CC_DRIVER" -I"$WGPU_HOME/include" "\$@" ;;
-  *) exec "$CC_DRIVER" -I"$WGPU_HOME/include" "\$@" -L"$ROOT/target/wgpu-link" -L"$WGPU_HOME/lib" -Wl,-rpath,"$WGPU_HOME/lib" ;;
-esac
-EOF
-    chmod +x "$WRAP"
-    export BLOOD_CC="$WRAP"
-  fi
+if [[ "$TARGET" == linux-* ]]; then
+  # shellcheck source=scripts/lib/wgpu.sh
+  source "$ROOT/scripts/lib/wgpu.sh"
 fi
 
 CLI_SRC="$ROOT/src/cli/bloodshot.blood"

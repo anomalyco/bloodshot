@@ -373,10 +373,11 @@ static unsigned acquire_slot(NSData *key,unsigned sflags,bool *hit) {
 typedef struct {
     id<MTLTexture> hot, soot, sootDir, maj, r5Ord, r5Lut;
     id<MTLBuffer> embers;
-    simd_float3 center, extent;
+    simd_float3 center, extent, activeCenter, activeExtent;
+    float feather;
     BsAetherUni uni;
     uint32_t emberCount;
-    bool hasEmbers;
+    bool hasEmbers, nonempty;
 } BsPlumeResult;
 
 static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,NSUInteger nextSrcIdx,
@@ -484,12 +485,29 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     *out=(BsPlumeResult){
         .hot=sl->volume, .soot=(sourceCount==1u && frame->soot) ? frame->soot : sl->scatter,
         .embers=sl->lights, .center=center, .extent=half,
+        .activeCenter=center, .activeExtent=half, .nonempty=true,
+        .feather=(hasAirBox && c[BS_CAM_AIR_BOX_ENABLED]>0.f) ? c[BS_CAM_AIR_BOX_FEATHER] : 0.f,
     };
     if (rmode>0) {
         id<MTLTexture> sDir=nil, maj=nil; float mm=1.0f;
         bs_aether_get_textures(&sDir,&maj,&mm);
         out->sootDir=(sourceCount==1u && frame->sootDir) ? frame->sootDir : sDir;
         out->maj=maj;
+        uint32_t mb[6];
+        if (maj && bs_aether_get_maj_bounds(mb)) {
+            if (mb[0]>mb[3] || mb[1]>mb[4] || mb[2]>mb[5]) {
+                out->nonempty=false;
+                out->activeExtent=simd_make_float3(0.f,0.f,0.f);
+            } else {
+                // maj already spans both shutter endpoints plus a 2-fine-voxel halo; pad UV for FP rounding.
+                simd_float3 md=simd_make_float3((float)maj.width,(float)maj.height,(float)maj.depth);
+                simd_float3 uv0=simd_clamp(simd_make_float3((float)mb[0],(float)mb[1],(float)mb[2])/md-1e-4f,0.f,1.f);
+                simd_float3 uv1=simd_clamp(simd_make_float3((float)(mb[3]+1u),(float)(mb[4]+1u),(float)(mb[5]+1u))/md+1e-4f,0.f,1.f);
+                simd_float3 lo=center-half+2.f*half*uv0, hi=center-half+2.f*half*uv1;
+                out->activeCenter=0.5f*(lo+hi);
+                out->activeExtent=0.5f*(hi-lo);
+            }
+        }
         if (rmode==BS_PLUME_RENDER_NEUMANN_P1 && !coupled) {
             id<MTLTexture> rOrd=nil, rLut=nil;
             bs_aether_r5_get_textures(&rOrd,&rLut);
@@ -562,11 +580,13 @@ static bool publish_multi_plumes(const BsPlumeResult *res,uint32_t count,char *e
             flags|=BsPlumeFlagEmbers; eOff=off; eCnt=r->emberCount; off+=eCnt;
         }
         tbl->slot[i]=(BsPlumeGpuDesc){
-            .center=simd_make_float4(r->center,1.f), .extent=simd_make_float4(r->extent,0.f),
+            .center=simd_make_float4(r->center,1.f), .extent=simd_make_float4(r->extent,r->feather),
             .mode=r->uni.mode, .albedo=r->uni.albedo, .optics=r->uni.optics,
             .sunDir=r->uni.sunDir, .sunRad=r->uni.sunRad, .skyRad=r->uni.skyRad, .gndRad=r->uni.gndRad,
             .pt0Pos=r->uni.pt0Pos, .pt0Flux=r->uni.pt0Flux, .pt1Pos=r->uni.pt1Pos, .pt1Flux=r->uni.pt1Flux,
             .meta=simd_make_uint4(flags,eOff,eCnt,0),
+            .activeCenter=simd_make_float4(r->activeCenter,r->nonempty ? 1.f : 0.f),
+            .activeExtent=simd_make_float4(r->activeExtent,0.f),
         };
     }
     bs_maps_set_plumes(g_plumeTableBuf,packedEmbers,count,tex3d,lut1d);
