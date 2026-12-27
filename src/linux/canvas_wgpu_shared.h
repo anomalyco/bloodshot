@@ -462,3 +462,15 @@ static inline uint64_t bs_canvas_read_rgba16(const BsCanvasReadRgba16Spec *s) {
   free(rgba);
   return 1;
 }
+
+// Shared error-text sink for side-table staging helpers in src/linux/unsupported.c
+// (included by both src/linux/canvas.c and src/win/canvas.c after `frame`).
+#pragma GCC visibility push(hidden)
+void bs_canvas_set_error(const char *msg);
+void bs_canvas_set_error(const char *msg) {
+  if (msg)
+    bs_err_set(frame.error, sizeof frame.error, msg);
+  else
+    frame.error[0] = '\0';
+}
+#pragma GCC visibility pop
