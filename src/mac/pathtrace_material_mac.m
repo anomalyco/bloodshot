@@ -266,6 +266,7 @@ void bs_trace_mat_ext_clear(BsTrace *frame) {
 void bs_trace_mediums_clear(BsTrace *frame) {
     if (!frame) return;
     frame->mediums.buf = nil;
+    frame->mediums.raw = nil;
     frame->mediums.count = 0;
     frame->mediums.lit = false;
 }
@@ -334,10 +335,39 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
     }
     frame->mediums.lit = lit;
     frame->mediums.buf = buf;
+    frame->mediums.raw = [NSData dataWithBytes:mediums length:(NSUInteger)nwords * sizeof(uint32_t)];
     frame->mediums.count = mcount;
     // Studio MIS assumes empty air between panels and optical shells (no open-air Vol3D).
     frame->studioMIS = false;
     return true;
+}
+
+// Fold each draw's MatExt identity into its material fingerprint so
+// SVGF, temporal merge and ReSTIR never bleed across differently masked instances.
+static void apply_mat_ext_labels(BsTrace *frame, const uint32_t *extOfDraw,
+                                 uint32_t drawCount, const BsMatExt *recs) {
+    if (!frame->objects || frame->count == 0 || drawCount == 0) return;
+    BsObject *objects = (BsObject *)frame->objects.contents;
+    for (NSUInteger i = 0; i < frame->count; ++i) {
+        BsObject *o = &objects[i];
+        const uint32_t ord = o->label.x;
+        if (ord < drawCount && extOfDraw[ord] > 0u) {
+            const uint32_t extId = extOfDraw[ord];
+            o->label.y = bs_material_id_ext((const float *)o, extId, &recs[extId - 1u]);
+        }
+    }
+}
+
+void bs_trace_side_tables_share(BsTrace *dst, const BsTrace *src) {
+    dst->matExt = src->matExt;
+    dst->mediums = src->mediums;
+    if (src->mediums.count > 0u || src->matExt.hasPriority) dst->studioMIS = false;
+    if (src->matExt.buf && src->matExt.extCount > 0u && src->matExt.drawCount > 0u) {
+        const uint32_t *tbl = (const uint32_t *)src->matExt.buf.contents;
+        const uint32_t *extOfDraw = tbl + BS_MAT_EXT_HEADER_WORDS;
+        const BsMatExt *recs = (const BsMatExt *)(tbl + tbl[2]);
+        apply_mat_ext_labels(dst, extOfDraw, src->matExt.drawCount, recs);
+    }
 }
 
 bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
@@ -444,19 +474,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     if (drawCount > 0) memcpy(dst + BS_MAT_EXT_HEADER_WORDS, extOfDraw, (size_t)drawCount * sizeof(uint32_t));
     memcpy(dst + extOffWords, exts, (size_t)nexts * sizeof(uint32_t));
 
-    // Fold each draw's MatExt identity into its material fingerprint so
-    // SVGF and ReSTIR never bleed across differently masked instances.
-    if (frame->objects && frame->count > 0 && drawCount > 0) {
-        BsObject *objects = (BsObject *)frame->objects.contents;
-        for (NSUInteger i = 0; i < frame->count; ++i) {
-            BsObject *o = &objects[i];
-            const uint32_t ord = o->label.x;
-            if (ord < drawCount && extOfDraw[ord] > 0u) {
-                const uint32_t extId = extOfDraw[ord];
-                o->label.y = bs_material_id_ext((const float *)o, extId, &recs[extId - 1u]);
-            }
-        }
-    }
+    apply_mat_ext_labels(frame, extOfDraw, drawCount, recs);
 
     frame->matExt.buf = buf;
     frame->matExt.extCount = extCount;

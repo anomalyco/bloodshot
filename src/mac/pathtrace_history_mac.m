@@ -23,6 +23,7 @@ static id<MTLComputePipelineState> project, accumulate;
 
 typedef struct {
     NSData *keys[BsMergeSlots];
+    NSData *sideKey;
     id<MTLBuffer> cameras, poses;
     id<MTLTexture> color, albedo, surfaces, labels, points, endpoints, signatures;
     unsigned control;
@@ -32,6 +33,7 @@ static id<MTLComputePipelineState> packMerge, resolveMerge;
 
 void bs_history_forget(void) {
     for (NSUInteger i=0;i<BsMergeSlots;++i) merge.keys[i]=nil;
+    merge.sideKey=nil;
     for (NSUInteger i=0;i<MaxRings;++i) {
         for (NSUInteger j=0;j<Slots;++j)
             rings[i].keys[j]=nil;
@@ -288,10 +290,50 @@ static bool allocate_merge(uint32_t w, uint32_t h, NSUInteger count, unsigned co
     return true;
 }
 
+// Exact key for the active MatExt and Medium3D side tables. Uses authored
+// Medium3D words (mapIndex) rather than transient GPU volume slot indices.
+static NSData *merge_side_key(const BsTrace *frame) {
+    const uint64_t meLen=(frame->matExt.extCount && frame->matExt.buf) ? (uint64_t)frame->matExt.buf.length : 0u;
+    const uint64_t medLen=(frame->mediums.count && frame->mediums.raw) ? (uint64_t)frame->mediums.raw.length : 0u;
+    if (!meLen && !medLen) return nil;
+    NSMutableData *key=[NSMutableData dataWithCapacity:(NSUInteger)(2u*sizeof(uint64_t)+meLen+medLen)];
+    [key appendBytes:&meLen length:sizeof(meLen)];
+    [key appendBytes:&medLen length:sizeof(medLen)];
+    if (meLen) [key appendBytes:frame->matExt.buf.contents length:(NSUInteger)meLen];
+    if (medLen) [key appendBytes:frame->mediums.raw.bytes length:(NSUInteger)medLen];
+    return key;
+}
+
+// Heterogeneous Medium3D instances are shaded in object-local space and cast
+// volumetric shadows and in-scattering; treat a moving container as a cut,
+// matching plume, mist and cryo records in bs_history_compatible.
+static bool merge_compatible(const BsTrace *frame, const float *now, const float *other) {
+    if (!bs_history_compatible(now,other,frame->count,true)) return false;
+    if (!frame->mediums.count || !frame->matExt.extCount || !frame->matExt.buf) return true;
+    const uint32_t *tbl=(const uint32_t *)frame->matExt.buf.contents;
+    const uint32_t *extOfDraw=tbl+BS_MAT_EXT_HEADER_WORDS;
+    const BsMatExt *recs=(const BsMatExt *)(tbl+tbl[2]);
+    const NSUInteger limit=MIN(frame->count,(NSUInteger)frame->matExt.drawCount);
+    for (NSUInteger j=0;j<limit;++j) {
+        const uint32_t extId=extOfDraw[j];
+        if (!extId || !recs[extId-1u].medium_id) continue;
+        const float *a=now+BsCameraFloats+j*BsInstanceFloats;
+        const float *b=other+BsCameraFloats+j*BsInstanceFloats;
+        if (memcmp(a,b,BsInstanceFloats*sizeof(float))!=0) return false;
+    }
+    return true;
+}
+
 bool bs_merge_plan(BsMergePlan *plan, const BsTrace *frame, BsFeatures *f,
                    uint32_t w, uint32_t h, char *err, size_t cap) {
     if (!allocate_merge(w,h,frame->count,frame->control))
         return bs_trace_err(err,cap,"Scene3D merge cache allocation failed");
+    NSData *side=merge_side_key(frame);
+    bool sameSide=(!side && !merge.sideKey) || (side && merge.sideKey && [side isEqualToData:merge.sideKey]);
+    if (!sameSide) {
+        for (NSUInteger i=0;i<BsMergeSlots;++i) merge.keys[i]=nil;
+        merge.sideKey=side;
+    }
     if (!prepare_guides(f,w,h,err,cap)) return false;
     if (!packMerge) packMerge=bs_metal_compile_pipeline(bs_trace_svgf_msl(),@"pack_merge",err,cap);
     if (!packMerge) return false;
@@ -302,8 +344,8 @@ bool bs_merge_plan(BsMergePlan *plan, const BsTrace *frame, BsFeatures *f,
     uint32_t center=frame->mergeCenter, first=center, last=center;
     const float *now=p+center*n;
     // Treat relights and incompatible draw records as additional cuts.
-    while (first && bs_history_compatible(now,p+(first-1)*n,frame->count,true)) --first;
-    while (last+1<frame->mergeCount && bs_history_compatible(now,p+(last+1)*n,frame->count,true)) ++last;
+    while (first && merge_compatible(frame,now,p+(first-1)*n)) --first;
+    while (last+1<frame->mergeCount && merge_compatible(frame,now,p+(last+1)*n)) ++last;
     BsMergeWindow *win=&plan->window;
     win->count=last-first+1;
     win->center=center-first;
