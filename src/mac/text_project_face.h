@@ -7,10 +7,11 @@
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 
-static bool collection_matches(NSURL *url, NSString *sha) {
+static bool font_file_matches(NSURL *url, NSString *sha, bool collection) {
     if (sha.length != 2 * CC_SHA256_DIGEST_LENGTH) return false;
     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
-    if (data.length < 12 || data.length > (128u << 20) || memcmp(data.bytes, "ttcf", 4)) return false;
+    if (data.length < 12 || data.length > (128u << 20)) return false;
+    if (collection && memcmp(data.bytes, "ttcf", 4)) return false;
     uint8_t bytes[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, bytes);
     static const char hex[] = "0123456789abcdef";
@@ -50,7 +51,9 @@ static NSString *project_face_descriptor(NSURL *url, NSString *member, NSString 
             !metal_matches_member(member, url, kCTFontFamilyNameAttribute)) {
             return @"installed Metal lookup does not select this exact collection member";
         }
-        if (!collection_matches(url, sha)) return @"font collection changed or SHA-256 mismatch";
+        if (!font_file_matches(url, sha, true)) return @"font collection changed or SHA-256 mismatch";
+    } else if (sha && !font_file_matches(url, sha, false)) {
+        return @"font SHA-256 mismatch";
     }
     NSArray *faces = CFBridgingRelease(CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url));
     id desc = nil;

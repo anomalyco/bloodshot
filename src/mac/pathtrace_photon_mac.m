@@ -110,9 +110,11 @@ static bool ensure_photon_tex(id<MTLTexture> __strong *tex, uint32_t w, uint32_t
     return *tex != nil;
 }
 
-static void bind_photon_scene(id<MTLComputeCommandEncoder> ce, BsAccel tree,
+static void bind_photon_scene(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce, BsAccel tree,
                               const BsTrace *frame, const BsTraceBank *bank) {
+    bs_trace_accel_wait(cb, ce);
     [ce setAccelerationStructure:tree atBufferIndex:0];
+    if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     NSArray<BsAccel> *list = frame->burnMeshes ?: bank->meshes;
     const NSUInteger n = list.count;
     id<MTLResource> __unsafe_unretained buf[256];
@@ -226,7 +228,7 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
     id<MTLComputeCommandEncoder> gce = bs_metal_compute(cb, "Scene3D photon guide", err, cap);
     if (!gce) return nil;
     [gce setComputePipelineState:g_guidePSO[moving]];
-    bind_photon_scene(gce, tree, frame, &bank);
+    bind_photon_scene(cb, gce, tree, frame, &bank);
     [gce setTexture:g_photonGeo atIndex:1];
     [gce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [gce endEncoding];
@@ -247,7 +249,7 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
                 pce = bs_metal_compute(cb, "Scene3D transmit photons", err, cap);
                 if (!pce) return nil;
                 [pce setComputePipelineState:g_shootPSO[moving]];
-                bind_photon_scene(pce, tree, frame, &bank);
+                bind_photon_scene(cb, pce, tree, frame, &bank);
                 [pce setTexture:g_photonGeo atIndex:1];
                 [pce setBuffer:g_caustics offset:0 atIndex:10];
                 [pce setBuffer:g_causticHash offset:0 atIndex:11];

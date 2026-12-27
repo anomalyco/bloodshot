@@ -225,11 +225,104 @@ static void blas_cache_store(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
         evicted[i] = nil;
 }
 
-static BsAccel bs_trace_build_opt(id<MTLCommandBuffer> cb, MTLAccelerationStructureDescriptor *desc,
-                                  bool directIfCacheable, NSUInteger *outBytes) {
-    if (!cb || !desc) return nil;
+// Reusable per-command-buffer MTLFence pool ordering BLAS/TLAS builds and refits
+// ahead of subsequent TLAS builds, refits, and compute encoders in the same CB.
+enum { BsAsFenceCap = 4 };
+static pthread_mutex_t g_fence_mu = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice> g_fence_dev[BsAsFenceCap];
+static id<MTLFence> g_fence_obj[BsAsFenceCap];
+static __weak id<MTLCommandBuffer> g_fence_cb[BsAsFenceCap];
+static uint64_t g_fence_tick[BsAsFenceCap];
+static uint64_t g_fence_clock = 0;
+
+static id<MTLFence> as_fence_acquire(id<MTLCommandBuffer> cb, bool *hadPrior, char *err, size_t cap) {
+    *hadPrior = false;
     id<MTLDevice> dev = cb.device;
-    if (!dev) return nil;
+    pthread_mutex_lock(&g_fence_mu);
+    int freeSlot = -1, emptySlot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < BsAsFenceCap; ++i) {
+        id<MTLCommandBuffer> owner = g_fence_cb[i];
+        if (owner == cb && g_fence_obj[i] && g_fence_dev[i] == dev) {
+            *hadPrior = true;
+            g_fence_tick[i] = ++g_fence_clock;
+            id<MTLFence> hit = g_fence_obj[i];
+            pthread_mutex_unlock(&g_fence_mu);
+            return hit;
+        }
+        if (!g_fence_obj[i]) {
+            if (emptySlot < 0) emptySlot = i;
+        } else if (owner_free(owner, cb) && g_fence_dev[i] == dev && g_fence_tick[i] < oldest) {
+            oldest = g_fence_tick[i];
+            freeSlot = i;
+        }
+    }
+    if (freeSlot >= 0) {
+        g_fence_cb[freeSlot] = cb;
+        g_fence_tick[freeSlot] = ++g_fence_clock;
+        id<MTLFence> hit = g_fence_obj[freeSlot];
+        pthread_mutex_unlock(&g_fence_mu);
+        return hit;
+    }
+    pthread_mutex_unlock(&g_fence_mu);
+
+    id<MTLFence> fresh = [dev newFence];
+    if (!fresh) {
+        if (err && cap) bs_err_set(err, cap, "Scene3D acceleration structure fence allocation failed");
+        return nil;
+    }
+    fresh.label = @"bloodshot.as";
+    pthread_mutex_lock(&g_fence_mu);
+    int slot = -1;
+    oldest = UINT64_MAX;
+    for (int i = 0; i < BsAsFenceCap; ++i) {
+        if (!g_fence_obj[i]) { slot = i; break; }
+        if (owner_free(g_fence_cb[i], cb) && g_fence_tick[i] < oldest) {
+            oldest = g_fence_tick[i];
+            slot = i;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < BsAsFenceCap; ++i)
+            if (g_fence_tick[i] < g_fence_tick[slot]) slot = i;
+    }
+    g_fence_dev[slot] = dev;
+    g_fence_obj[slot] = fresh;
+    g_fence_cb[slot] = cb;
+    g_fence_tick[slot] = ++g_fence_clock;
+    pthread_mutex_unlock(&g_fence_mu);
+    return fresh;
+}
+
+void bs_trace_accel_wait(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce) {
+    if (!cb || !ce) return;
+    id<MTLFence> fence = nil;
+    pthread_mutex_lock(&g_fence_mu);
+    for (int i = 0; i < BsAsFenceCap; ++i) {
+        if (g_fence_cb[i] == cb && g_fence_obj[i] && g_fence_dev[i] == cb.device) {
+            fence = g_fence_obj[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_fence_mu);
+    if (fence) [ce waitForFence:fence];
+}
+
+static BsAccel bs_trace_build_opt(id<MTLCommandBuffer> cb, MTLAccelerationStructureDescriptor *desc,
+                                  bool directIfCacheable, NSUInteger *outBytes, char *err, size_t cap) {
+    if (err && cap) err[0] = '\0';
+    if (!cb || !desc) {
+        if (err && cap) bs_err_set(err, cap, "Scene3D acceleration structure descriptor unavailable");
+        return nil;
+    }
+    const bool isTlas = [desc isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]];
+    const char *what = isTlas ? "Scene3D TLAS" : "Scene3D BLAS";
+    id<MTLDevice> dev = cb.device;
+    if (!dev) {
+        if (err && cap) snprintf(err, cap, "%s device unavailable", what);
+        return nil;
+    }
     MTLAccelerationStructureSizes size = [dev accelerationStructureSizesWithDescriptor:desc];
     const NSUInteger sz = size.accelerationStructureSize;
     if (outBytes) *outBytes = sz;
@@ -238,16 +331,25 @@ static BsAccel bs_trace_build_opt(id<MTLCommandBuffer> cb, MTLAccelerationStruct
         ? [dev newAccelerationStructureWithSize:sz]
         : pool_acquire_accel(dev, cb, sz);
     id<MTLBuffer> scratch = pool_acquire_scratch(dev, cb, size.buildScratchBufferSize);
-    if (!as || !scratch) return nil;
-    id<MTLAccelerationStructureCommandEncoder> enc = bs_metal_accel(cb, "Scene3D acceleration structure", NULL, 0);
+    if (!as || !scratch) {
+        if (err && cap) snprintf(err, cap, "%s allocation failed", what);
+        return nil;
+    }
+    bool hadPrior = false;
+    id<MTLFence> fence = as_fence_acquire(cb, &hadPrior, err, cap);
+    if (!fence) return nil;
+    id<MTLAccelerationStructureCommandEncoder> enc = bs_metal_accel(cb, what, err, cap);
     if (!enc) return nil;
+    if (hadPrior && isTlas) [enc waitForFence:fence];
     [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+    [enc updateFence:fence];
     [enc endEncoding];
     return as;
 }
 
-BsAccel bs_trace_build(id<MTLCommandBuffer> cb, MTLAccelerationStructureDescriptor *desc) {
-    return bs_trace_build_opt(cb, desc, false, NULL);
+BsAccel bs_trace_build(id<MTLCommandBuffer> cb, MTLAccelerationStructureDescriptor *desc,
+                       char *err, size_t cap) {
+    return bs_trace_build_opt(cb, desc, false, NULL, err, cap);
 }
 
 MTLAccelerationStructureUsage bs_trace_blas_default_usage(bool pair) {
@@ -298,26 +400,45 @@ static MTLPrimitiveAccelerationStructureDescriptor *bs_blas_desc(
 BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
                            id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
                            MTLAccelerationStructureUsage usage, BsAccel srcRefit,
-                           BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted) {
+                           BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = '\0';
     if (outRefitted) *outRefitted = false;
     id<MTLDevice> dev = cb ? cb.device : nil;
-    if (!dev) return nil;
+    if (!dev) {
+        if (err && cap) bs_err_set(err, cap, "Scene3D BLAS device unavailable");
+        return nil;
+    }
     MTLPrimitiveAccelerationStructureDescriptor *desc = bs_blas_desc(vb, offset, n, ib, off, count, pair, usage);
     MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
     const NSUInteger sz = sizes.accelerationStructureSize;
     if (outBytes) *outBytes = sz;
-    if (sz == 0) return nil;
+    if (sz == 0) {
+        if (err && cap) bs_err_set(err, cap, "Scene3D BLAS size is zero");
+        return nil;
+    }
     BsAccel dst = dstSlot ? *dstSlot : nil;
     bool oversize = dst && dst.size > (16u << 20) && dst.size > sz * 4u;
     if (!dst || dst.device != dev || dst.size < sz || oversize) {
         dst = [dev newAccelerationStructureWithSize:sz];
-        if (!dst) return nil;
+        if (!dst) {
+            if (err && cap) bs_err_set(err, cap, "Scene3D BLAS allocation failed");
+            return nil;
+        }
     }
     const bool doRefit = srcRefit && srcRefit.device == dev && dst.size >= srcRefit.size;
     const NSUInteger scratchNeed = doRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize;
     id<MTLBuffer> scratch = pool_acquire_scratch(dev, cb, scratchNeed);
-    id<MTLAccelerationStructureCommandEncoder> enc = scratch ? bs_metal_accel(cb, "Scene3D acceleration structure", NULL, 0) : nil;
+    if (!scratch) {
+        if (err && cap) bs_err_set(err, cap, "Scene3D BLAS scratch allocation failed");
+        return nil;
+    }
+    bool hadPrior = false;
+    id<MTLFence> fence = as_fence_acquire(cb, &hadPrior, err, cap);
+    if (!fence) return nil;
+    id<MTLAccelerationStructureCommandEncoder> enc = bs_metal_accel(cb, "Scene3D BLAS", err, cap);
     if (!enc) return nil;
+    if (hadPrior && doRefit) [enc waitForFence:fence];
     if (doRefit) {
         [enc refitAccelerationStructure:srcRefit descriptor:desc destination:dst
                           scratchBuffer:scratch scratchBufferOffset:0];
@@ -325,13 +446,16 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
     } else {
         [enc buildAccelerationStructure:dst descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
     }
+    [enc updateFence:fence];
     [enc endEncoding];
     if (dstSlot) *dstSlot = dst;
     return dst;
 }
 
 BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset,NSUInteger n,
-                      id<MTLBuffer> ib,NSUInteger off,NSUInteger count,bool pair) {
+                      id<MTLBuffer> ib,NSUInteger off,NSUInteger count,bool pair,
+                      char *err,size_t cap) {
+    if (err && cap) err[0] = '\0';
     const MTLAccelerationStructureUsage u = bs_trace_blas_default_usage(pair);
     MTLPrimitiveAccelerationStructureDescriptor *desc = bs_blas_desc(vb, offset, n, ib, off, count, pair, u);
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
@@ -344,7 +468,7 @@ BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset
         if (hit) return hit;
     }
     NSUInteger accelBytes = 0;
-    BsAccel built = bs_trace_build_opt(cb, desc, cacheable, &accelBytes);
+    BsAccel built = bs_trace_build_opt(cb, desc, cacheable, &accelBytes, err, cap);
     if (built && cacheable) blas_cache_store(dev, cb, digest, n, count, pair, usage, built, accelBytes);
     return built;
 }
@@ -365,6 +489,10 @@ BLOODSHOT_EXPORT uint64_t bloodshot_trace_blas_stats(uint64_t *out, uint64_t len
     bs_trace_dyn_stats(&out[7], &out[8], &out[9], &out[10]);
     id<MTLDevice> dev = bs_metal_device();
     out[11] = dev ? (uint64_t)dev.currentAllocatedSize : 0u;
+    if (len >= 17u) {
+        bs_groom_stats(&out[12], &out[13], &out[14]);
+        bs_trace_tlas_stats(&out[15], &out[16]);
+    }
     return 1u;
 }
 

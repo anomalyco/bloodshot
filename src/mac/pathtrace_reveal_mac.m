@@ -131,8 +131,10 @@ bool bs_trace_reveal_apply(id<MTLCommandBuffer> cb, BsAccel tree, const BsTrace 
 
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D pass reveal", err, cap);
     if (!ce) return false;
+    bs_trace_accel_wait(cb, ce);
     [ce setComputePipelineState:g_revealPSO[moving]];
     [ce setAccelerationStructure:tree atBufferIndex:0];
+    if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     for (BsAccel child in (frame->burnMeshes ?: meshes)) [ce useResource:child usage:MTLResourceUsageRead];
     [ce setBuffer:frame->burnVertices ?: vertices offset:0 atIndex:1];
     [ce setBuffer:frame->groomIndices ?: indices offset:0 atIndex:2];

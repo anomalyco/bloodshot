@@ -12,9 +12,10 @@
 // Intersection queries enumerate ties only on static acceleration structures.
 // Pinhole visibility uses the same mid-shutter affine poses as reprojection;
 // stochastic transport still traverses the motion tree at each sample time.
-BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArray<BsAccel> *meshes) {
+BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArray<BsAccel> *meshes,
+                            char *err, size_t cap) {
     id<MTLBuffer> buf = bs_trace_shared(NULL, frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor));
-    if (!buf) return nil;
+    if (!buf) { if (err && cap) bs_err_set(err, cap, "Scene3D mid-shutter TLAS allocation failed"); return nil; }
     MTLAccelerationStructureInstanceDescriptor *out = buf.contents;
     const MTLAccelerationStructureMotionInstanceDescriptor *src = frame->descriptors.contents;
     const BsObject *objects = frame->objects.contents;
@@ -33,7 +34,7 @@ BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArr
     desc.instanceCount = frame->count;
     desc.instanceDescriptorBuffer = buf;
     desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
-    return bs_trace_build(cb, desc);
+    return bs_trace_build(cb, desc, err, cap);
 }
 
 bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,

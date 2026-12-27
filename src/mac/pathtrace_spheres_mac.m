@@ -637,8 +637,8 @@ bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err
     pd.geometryDescriptors = @[gd];
     pd.usage = MTLAccelerationStructureUsagePreferFastBuild;
 
-    BsAccel blas = bs_trace_build(cb, pd);
-    if (!blas) return sp_err(err, cap, "SphereCloud3D BLAS build failed");
+    BsAccel blas = bs_trace_build(cb, pd, err, cap);
+    if (!blas) return (err && cap && err[0]) ? false : sp_err(err, cap, "SphereCloud3D BLAS build failed");
 
     g_spheres.blas.raw = frame->spheres.rawBuf;
     g_spheres.blas.world = worldBuf;
@@ -668,6 +668,7 @@ void bs_trace_spheres_bind(id<MTLComputeCommandEncoder> ce, const BsTrace *frame
         program.sphereIftHeader = frame->spheres.headerBuf;
     }
     [ce setAccelerationStructure:frame->spheres.blas atBufferIndex:20];
+    if (frame->spheres.blas) [ce useResource:frame->spheres.blas usage:MTLResourceUsageRead];
     [ce setIntersectionFunctionTable:ift atBufferIndex:21];
     [ce setBuffer:frame->spheres.worldBuf offset:0 atIndex:22];
     [ce setBuffer:frame->spheres.cloudsBuf offset:0 atIndex:23];

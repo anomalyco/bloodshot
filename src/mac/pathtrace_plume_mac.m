@@ -299,8 +299,9 @@ static bool expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuffer
             a=b;
             if (!bs_aether_clear_fuel(cb,b->skin,err,cap)) return false;
             if (sl->aetherUni.micro.x>0 && sl->renderMode!=2) {
-                frame->plumeWalls=bs_plume_walls(cb,frame,&box,vertices.contents,indices.contents);
-                if (!frame->plumeWalls) { bs_err_set(err,cap,"D3 optical geometry allocation failed"); return false; }
+                if (err && cap) err[0]='\0';
+                frame->plumeWalls=bs_plume_walls(cb,frame,&box,vertices.contents,indices.contents,err,cap);
+                if (!frame->plumeWalls) { if (err && cap && !err[0]) bs_err_set(err,cap,"D3 optical geometry allocation failed"); return false; }
             }
             if (!bs_impact_light_field(cb,&box,age,sl->aetherUni.optics.x,sl->volume,err,cap)) return false;
         } else if (sl->renderMode > 0) {

@@ -63,8 +63,8 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
         desc.motionTransformCount = frame->transforms.length / sizeof(MTLPackedFloat4x3);
     }
     desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
-    BsAccel tree = bs_trace_build(cb, desc);
-    if (!tree) return bs_trace_err(err, cap, "Scene3D pick TLAS build failed");
+    BsAccel tree = bs_trace_build(cb, desc, err, cap);
+    if (!tree) return (err && cap && err[0]) ? false : bs_trace_err(err, cap, "Scene3D pick TLAS build failed");
 
     const NSUInteger outBytes = (NSUInteger)(need * sizeof(float));
     id<MTLBuffer> outBuf = [dev newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
@@ -73,8 +73,10 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
 
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D pick pixel", err, cap);
     if (!ce) return false;
+    bs_trace_accel_wait(cb, ce);
     [ce setComputePipelineState:g_pickPSO[moving]];
     [ce setAccelerationStructure:tree atBufferIndex:0];
+    if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     pick_use_accels(ce, frame->burnMeshes ?: bank.meshes);
     [ce setBuffer:frame->burnVertices ?: bank.vertices offset:0 atIndex:1];
     [ce setBuffer:frame->groomIndices ?: bank.indices offset:0 atIndex:2];

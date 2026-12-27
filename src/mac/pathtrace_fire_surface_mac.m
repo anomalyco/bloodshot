@@ -248,7 +248,7 @@ bool bs_fire_surface(id<MTLTexture> shape, id<MTLTexture> __strong *outMeshVel,
 // Masked proxies are not optical walls. The primary tracer resolves
 // cutouts and refraction with the full scene and sampled shutter time.
 BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
-                        const float *vertices,const uint32_t *indices) {
+                        const float *vertices,const uint32_t *indices,char *err,size_t cap) {
     const BsObject *objects=frame->objects.contents;
     simd_float3 lo=box->lo.xyz, hi=lo+box->span.xyz;
     NSMutableData *mesh=[NSMutableData data];
@@ -284,7 +284,7 @@ BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFire
     geo.opaque=YES;
     MTLPrimitiveAccelerationStructureDescriptor *desc=[MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors=@[geo];
-    return bs_trace_build(cb,desc);
+    return bs_trace_build(cb,desc,err,cap);
 }
 
 #pragma GCC visibility pop

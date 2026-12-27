@@ -80,8 +80,8 @@ bool bs_fire_canopy(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> ib,NSAr
     for (NSUInteger i=0;i<frame->count;++i) {
         BsObject *o=objects+i;
         if (!foliage(o)) continue;
-        BsAccel child=bs_trace_blas(cb,frame->burnVertices,first*32,o->span.y,ib,o->span.z,o->span.w,true);
-        if (!child) { bs_err_set(err,cap,"Scene3D foliage BLAS build failed"); return false; }
+        BsAccel child=bs_trace_blas(cb,frame->burnVertices,first*32,o->span.y,ib,o->span.z,o->span.w,true,err,cap);
+        if (!child) { if (err && cap && !err[0]) bs_err_set(err,cap,"Scene3D foliage BLAS build failed"); return false; }
         links[i].accelerationStructureIndex=(uint32_t)live.count;
         [live addObject:child];
         o->span.x=(uint32_t)first;

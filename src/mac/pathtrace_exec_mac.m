@@ -19,7 +19,7 @@ typedef BsObject Object;
 
 static id<MTLBuffer> vertices, indices, sobol;
 static NSArray<Accel> *meshes;
-static uint64_t geomGen, cachedTlasGen;
+static uint64_t geomGen, cachedTlasGen, cachedTlasGroomToken, g_tlas_builds, g_tlas_hits;
 static id<MTLTexture> bnKeys, fastMask;
 static Accel cachedTlas;
 static NSData *cachedTlasDescs;
@@ -85,10 +85,17 @@ static inline bool error(char *err, size_t cap, const char *msg) { return bs_tra
 void bs_trace_tlas_invalidate(void) {
     cachedTlas = nil;
     cachedTlasDescs = nil;
+    cachedTlasGroomToken = 0;
+    bs_groom_forget();
     vertices = nil;
     indices = nil;
     meshes = nil;
     viewerIdW = viewerIdH = 0;
+}
+
+void bs_trace_tlas_stats(uint64_t *builds, uint64_t *hits) {
+    if (builds) *builds = g_tlas_builds;
+    if (hits) *hits = g_tlas_hits;
 }
 
 static void sync_bank(void) {
@@ -131,8 +138,10 @@ static void use_accels(id<MTLComputeCommandEncoder> ce, NSArray<Accel> *list) {
     }
 }
 
-static void bind_scene(id<MTLComputeCommandEncoder> ce, Accel tree, BsTrace *frame) {
+static void bind_scene(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce, Accel tree, BsTrace *frame) {
+    bs_trace_accel_wait(cb, ce);
     [ce setAccelerationStructure:tree atBufferIndex:0];
+    if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     use_accels(ce, frame->burnMeshes ?: meshes);
     [ce setBuffer:frame->burnVertices ?: vertices offset:0 atIndex:1];
     [ce setBuffer:frame->groomIndices ?: indices offset:0 atIndex:2];
@@ -186,7 +195,7 @@ static bool bake_grid(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, char 
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,"Scene3D diffuse transfer",err,cap);
         if (!ce) return false;
         [ce setComputePipelineState:probePSO[moving]];
-        bind_scene(ce,tree,frame);
+        bind_scene(cb,ce,tree,frame);
         [ce setBytes:&j length:sizeof(j) atIndex:8];
         [ce setBuffer:probes[j%2] offset:0 atIndex:11];
         [ce setBuffer:probes[1-j%2] offset:0 atIndex:12];
@@ -199,8 +208,8 @@ static bool bake_grid(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, char 
 static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, bool merge,
                        uint32_t w, uint32_t h, char *err, size_t cap) {
     if (frame->transforms) {
-        tree=bs_trace_guide_tree(cb,frame,meshes);
-        if (!tree) return error(err,cap,"Scene3D mid-shutter TLAS build failed");
+        tree=bs_trace_guide_tree(cb,frame,meshes,err,cap);
+        if (!tree) return (err && cap && err[0]) ? false : error(err,cap,"Scene3D mid-shutter TLAS build failed");
     }
     if (frame->camera[BS_CAM_DI_CANDIDATES]>0 && (!reservoirs || reservoirs.width != w || reservoirs.height != h))
         reservoirs = bs_metal_texture(MTLPixelFormatRGBA32Float,w,h,MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,1);
@@ -209,7 +218,7 @@ static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, bool
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,"Scene3D direct candidates",err,cap);
     if (!ce) return false;
     [ce setComputePipelineState:seedDI[bs_traversal(frame)]];
-    bind_scene(ce,tree,frame);
+    bind_scene(cb,ce,tree,frame);
     bool hasDi = frame->camera[BS_CAM_DI_CANDIDATES]>0;
     [ce setTexture:hasDi ? reservoirs : nil atIndex:7];
     [ce setTexture:hasDi ? diGuide : nil atIndex:8];
@@ -246,8 +255,10 @@ static bool encode_viewer_ids(id<MTLCommandBuffer> cb, Accel tree, const BsTrace
     }
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D viewer IDs", err, cap);
     if (!ce) return false;
+    bs_trace_accel_wait(cb, ce);
     [ce setComputePipelineState:viewerIdsPSO[moving]];
     [ce setAccelerationStructure:tree atBufferIndex:0];
+    if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     use_accels(ce, frame->burnMeshes ?: meshes);
     [ce setBuffer:frame->burnVertices ?: vertices offset:0 atIndex:1];
     [ce setBuffer:frame->groomIndices ?: indices offset:0 atIndex:2];
@@ -274,7 +285,7 @@ static id<MTLCommandBuffer> timed_flush(id<MTLCommandBuffer> cb, const char *wha
 }
 
 static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
-                         id<MTLBuffer> descs, NSUInteger count, char *err, size_t cap) {
+                         id<MTLBuffer> descs, NSUInteger count, uint64_t groomToken, char *err, size_t cap) {
     bool ok = bs_metal_finish(cb, what, err, cap);
     ok = bs_trace_oidn_finish(ok ? err : NULL, ok ? cap : 0u) && ok;
     if (!ok || !strip_verify_pending(err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
@@ -283,7 +294,7 @@ static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
         NSData *copy = [NSData dataWithBytes:descs.contents length:bytes];
         if (copy) {
             cachedTlas = built; cachedTlasDescs = copy;
-            cachedTlasGen = geomGen; cachedTlasCount = count;
+            cachedTlasGen = geomGen; cachedTlasGroomToken = groomToken; cachedTlasCount = count;
         }
     }
     return true;
@@ -391,7 +402,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         !bs_fire_canopy(cb,frame,indices,meshes,vertices.length/32,err,cap) ||
         !bs_groom_expand(cb,frame,vertices,indices,meshes,err,cap) ||
         !bs_trace_spheres_prepare(cb,frame,err,cap)) return false;
-    bool staticTree = !moving && !frame->burnMeshes && !frame->groomIndices;
+    bool staticTree = !moving && ((!frame->burnMeshes && !frame->groomIndices) || frame->groomStaticToken != 0u);
     const char *noTlas = getenv("BLOODSHOT_NO_TLAS_CACHE");
     bool useTlasCache = staticTree && !(noTlas && noTlas[0]!='\0' && strcmp(noTlas,"0")!=0);
     NSUInteger descBytes = frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor);
@@ -399,10 +410,12 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     double accelMs = 0.0, photonMs = 0.0, airMs = 0.0;
     struct timespec stageT0 = {0};
     Accel tree = nil, saveTlas = nil;
-    if (useTlasCache && cachedTlas && cachedTlasGen == geomGen && cachedTlasCount == frame->count &&
+    if (useTlasCache && cachedTlas && cachedTlasGen == geomGen &&
+        cachedTlasGroomToken == frame->groomStaticToken && cachedTlasCount == frame->count &&
         cachedTlasDescs.length == descBytes &&
         (descBytes == 0 || !memcmp(cachedTlasDescs.bytes, frame->descriptors.contents, descBytes))) {
         tree = cachedTlas;
+        ++g_tlas_hits;
     } else {
         if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
         MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
@@ -420,8 +433,9 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         if (staticTree) if (@available(macOS 26.0, *))
             desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
 #endif
-        tree = bs_trace_build(cb, desc);
-        if (!tree) return error(err, cap, "Scene3D TLAS build failed");
+        tree = bs_trace_build(cb, desc, err, cap);
+        if (!tree) return (err && cap && err[0]) ? false : error(err, cap, "Scene3D TLAS build failed");
+        ++g_tlas_builds;
         if (useTlasCache) saveTlas = tree;
         if (gpuInfo && !(cb = timed_flush(cb, "Scene3D TLAS", stageT0, &accelMs, err, cap))) return false;
     }
@@ -452,14 +466,14 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
             return false;
         if (merge) {
             if (!bs_merge_store(cb,merge,frame,&features,raw,passes ? glossy[0] : nil,front,albedo,guide,err,cap)) return false;
-            if (warm) return finish_plate(cb,"Scene3D merge",saveTlas,frame->descriptors,frame->count,err,cap);
+            if (warm) return finish_plate(cb,"Scene3D merge",saveTlas,frame->descriptors,frame->count,frame->groomStaticToken,err,cap);
             merge->hit[merge->index]=false;
         }
     }
     if (merge && !bs_merge_resolve(cb,merge,raw,albedo,guide,err,cap)) return false;
     if (temporal) {
         if (!bs_history_resolve(cb,frame,&features,radiance[0],glossy[0],guide,warm,err,cap)) return false;
-        if (warm) return finish_plate(cb,"Scene3D history",saveTlas,frame->descriptors,frame->count,err,cap);
+        if (warm) return finish_plate(cb,"Scene3D history",saveTlas,frame->descriptors,frame->count,frame->groomStaticToken,err,cap);
     }
     id<MTLComputeCommandEncoder> ce;
     if (oidn) {
@@ -557,7 +571,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     if (reveal && !bs_trace_reveal_apply(cb,tree,frame,vertices,indices,meshes,plate->tex,guide,albedo,w,h,err,cap)) return false;
     if (traceIds && !encode_viewer_ids(cb,tree,frame,moving,w,h,err,cap)) return false;
     if (frame->detail2x && !detail_resolve(cb,output,frame->primary,guideOutput,err,cap)) return false;
-    if (!finish_plate(cb,"Scene3D plate",saveTlas,frame->descriptors,frame->count,err,cap)) return false;
+    if (!finish_plate(cb,"Scene3D plate",saveTlas,frame->descriptors,frame->count,frame->groomStaticToken,err,cap)) return false;
     if (gpuInfo && (accelMs > 0.0 || photons || air))
         fprintf(stderr, "trace: stages accel_ms=%.2f photon_ms=%.2f air_ms=%.2f\n", accelMs, photonMs, airMs);
     if (wantIds) { viewerIdW = w; viewerIdH = h; }

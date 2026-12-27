@@ -81,6 +81,7 @@ static void drop_bank_and_stamp(uint64_t stamp) {
     slots = nil;
     meshMeta = nil;
     posedMask = nil;
+    bs_groom_forget();
     for (int j = 0; j < BsDynSlotCap; ++j)
         if (g_dyn[j].used && g_dyn[j].stamp == stamp) dyn_clear(&g_dyn[j]);
 }
@@ -180,11 +181,13 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 const float *src = pr ? pr->data : v + firstW;
                 BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
                 id<MTLBuffer> svb = dyn_stage_copy(sl, dev, src, words * 4);
+                if (err && cap) err[0] = '\0';
                 Accel blas = !svb ? nil : pr
-                    ? dyn_build_blas(cb, sl, svb, 0, n, indices, off, count, pair, v + firstW, src, i + off, isMulti)
-                    : bs_trace_blas(cb, svb, 0, n, indices, off, count, pair);
+                    ? dyn_build_blas(cb, sl, svb, 0, n, indices, off, count, pair, v + firstW, src, i + off, isMulti, err, cap)
+                    : bs_trace_blas(cb, svb, 0, n, indices, off, count, pair, err, cap);
                 if (!blas) {
                     drop_bank_and_stamp(stamp);
+                    if (svb && err && cap && err[0]) return false;
                     return error(err, cap, svb ? "Scene3D BLAS build failed" : "Scene3D geometry allocation failed");
                 }
                 metaOut[m] = bs_trace_mesh_meta(src, n, i + off, count, pair);
@@ -268,10 +271,11 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
         const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
         curMode[m] = pr ? (isMulti ? 2u : 1u) : 0u;
         BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
+        if (err && cap) err[0] = '\0';
         Accel blas = pr ? dyn_build_blas(cb, sl, vb, first * 32, n, ib, off, count, pair,
-                                         v + first * 8, pr->data, i + off, isMulti)
-                        : bs_trace_blas(cb, vb, first * 32, n, ib, off, count, pair);
-        if (!blas) { drop_bank_and_stamp(stamp); return error(err, cap, "Scene3D BLAS build failed"); }
+                                         v + first * 8, pr->data, i + off, isMulti, err, cap)
+                        : bs_trace_blas(cb, vb, first * 32, n, ib, off, count, pair, err, cap);
+        if (!blas) { drop_bank_and_stamp(stamp); return (err && cap && err[0]) ? false : error(err, cap, "Scene3D BLAS build failed"); }
         metaOut[m] = bs_trace_mesh_meta(vbPtr + first * 8, n, i + off, count, pair);
         map[m] = (uint32_t)list.count;
         [list addObject:blas];
@@ -417,6 +421,8 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     // All instances in a moving TLAS must use motion descriptors, including
     // fixed neighbours. Static exposures keep compact descriptors and fast traversal.
     frame->deforming = false;
+    frame->hasGroom = false;
+    frame->groomStaticToken = 0;
     for (NSUInteger k=0;k<meshCount;++k)
         frame->deforming |= (s[4*k+1]&BsTwoPoses)!=0;
     bool pyro=false,leaf=false;
@@ -443,7 +449,11 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsGroom)) {
             if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BsCloseOffset+3]!=0)
                 return error(err,cap,"Scene3D groom requires a non-burning surface");
-            frame->deforming=true;
+            const NSUInteger gm = (NSUInteger)q[BS_DRAW_MESH_SLOT];
+            frame->hasGroom = true;
+            if (!bs_groom_is_static((const float *)vertices.contents + (NSUInteger)s[4*gm]*8u,
+                                    s[4*gm+1] & BsCountMask, s[4*gm+3]))
+                frame->deforming = true;
         }
         if (q[BS_DRAW_KIND_SLOT]==BS_DRAW_MIST) ++pockets;
         if (q[BS_DRAW_KIND_SLOT]==BS_DRAW_CONTACT_SHADOWS) {

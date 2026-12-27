@@ -124,7 +124,8 @@ typedef struct {
     // One exposure only. These fields never enter the camera packet.
     uint32_t viewerStart;
     bool viewerBatch, viewerDraft, viewerIds;
-    bool deforming;
+    bool deforming, hasGroom;
+    uint64_t groomStaticToken;
     bool hasTies, studioMIS, planarLightsOnly;
     unsigned aovMask;
     uint32_t postHalo; // extra border px for downstream bloom/halation/CA/optics when cropping
@@ -357,7 +358,8 @@ bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate
 bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
                               id<MTLTexture> backdrop, bool warm, BsMergePlan *merge,
                               uint32_t w, uint32_t h, char *err, size_t cap);
-BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArray<BsAccel> *meshes);
+BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArray<BsAccel> *meshes,
+                            char *err, size_t cap);
 bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
                            BsFeatures *features, uint32_t w, uint32_t h, char *err, size_t cap);
 bool bs_trace_render_history(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
@@ -386,7 +388,9 @@ NSString *bs_trace_aether(void);
 NSString *bs_trace_cryo(void);
 bool bs_cryo_validate(const BsObject *o, char *why, size_t cap);
 bool bs_cryo_add(BsCryoSet *set, const BsObject *o, NSUInteger index, char *err, size_t cap);
-BsAccel bs_trace_build(id<MTLCommandBuffer> cb,MTLAccelerationStructureDescriptor *desc);
+BsAccel bs_trace_build(id<MTLCommandBuffer> cb,MTLAccelerationStructureDescriptor *desc,
+                       char *err,size_t cap);
+void bs_trace_accel_wait(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce);
 typedef struct {
     simd_float3 bmin, bmax, normal;
     float offset;
@@ -395,12 +399,14 @@ typedef struct {
 BsMeshMeta bs_trace_mesh_meta(const float *v, NSUInteger n, const uint32_t *idx, NSUInteger count, bool pair);
 bool bs_trace_has_ties(const BsMeshMeta *meta, NSUInteger meshCount, const BsObject *objects, NSUInteger count);
 BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset,NSUInteger n,
-                      id<MTLBuffer> ib,NSUInteger off,NSUInteger count,bool pair);
+                      id<MTLBuffer> ib,NSUInteger off,NSUInteger count,bool pair,
+                      char *err,size_t cap);
 MTLAccelerationStructureUsage bs_trace_blas_default_usage(bool pair);
 BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
                            id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
                            MTLAccelerationStructureUsage usage, BsAccel srcRefit,
-                           BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted);
+                           BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted,
+                           char *err, size_t cap);
 void bs_trace_dyn_stats(uint64_t *slots, uint64_t *bytes, uint64_t *refits, uint64_t *rebuilds);
 // The bank contains at most UINT32_MAX floats, eight per vertex. Paint
 // follows the pose(s). A guide tape is mutually exclusive with both.
@@ -409,6 +415,10 @@ static inline NSUInteger bs_span_vertices(uint32_t tag) {
     return (NSUInteger)(tag & BsCountMask) * (1u + !!(tag & BsTwoPoses) + !!(tag & BsPaint));
 }
 bool bs_groom_check(const float *tape,NSUInteger words,NSUInteger guides);
+bool bs_groom_is_static(const float *tape,NSUInteger words,NSUInteger guides);
+void bs_groom_forget(void);
+void bs_groom_stats(uint64_t *staticBuilds, uint64_t *cacheHits, uint64_t *motionBuilds);
+void bs_trace_tlas_stats(uint64_t *builds, uint64_t *hits);
 bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<MTLBuffer> ib,
                      NSArray<BsAccel> *meshes,char *err,size_t cap);
 bool bs_fire_canopy(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> ib,NSArray<BsAccel> *meshes,

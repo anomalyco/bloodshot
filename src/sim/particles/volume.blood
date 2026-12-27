@@ -36,6 +36,9 @@ pub struct VoxelBudget {
     pub max_axis: u32 = 512u32
     /// Policy when `min_cell_m` exceeds `max_axis` or `max_voxels`.
     pub overflow: Overflow = .Coarsen
+    /// Snap baked `lo`/`hi` (and tile boundaries) outward to exact integer multiples
+    /// of `min_cell_m` so animated clouds expand without sub-voxel grid swimming.
+    pub world_locked: bool = false
 }
 
 /// Summary of voxel sizing and uploads produced by `Volume.bake`.
@@ -324,4 +327,116 @@ pub fn Scene3D.volume(mut s: Scene3D, vol: BakedVolume, xform: Transform3D = Tra
             medium: vol.parts[i].medium.clone(),
         })
     }
+}
+
+/// Continuously sources a `DustSim` from a baked `RigidTrack` across `window = (t0, t1)`.
+///
+/// Defined in the `scene` batch (alongside `Scene3D.volume`) to bridge `core`-batch
+/// `DustSim` with `RigidTrack` without inverting the batch DAG. Broken glue bonds
+/// release dust through a smooth `C^1` finite-duration envelope (`spec.release_s`)
+/// rather than a 1-frame impulse, and fast-moving `bodies` shed continuous swept
+/// capsule trails between their `t0` and `t1` poses.
+pub fn DustSim.source_track(
+    mut s: DustSim,
+    track: RigidTrack,
+    bodies: [u32],
+    window: (f32, f32),
+    spec: DustSourceSpec = DustSourceSpec {},
+) {
+    let (t0, t1) = window
+    if !std.f32.is_finite(t0) || !std.f32.is_finite(t1) || t1 <= t0 { return }
+    let dt = t1 - t0
+    let mass_per_m2 = dustsim_nonneg(spec.bond_mass_per_m2, 0.0f32)
+    let bond_spd = dustsim_nonneg(spec.bond_speed_mps, 0.0f32)
+    let bond_r = dustsim_nonneg(spec.bond_radius_m, s.cell_m)
+    if mass_per_m2 > 0.0f32 {
+        let breaks = track.glue_breaks.view_of()
+        for i in 0u64..breaks.len() {
+            let e = breaks[i]
+            let frac = dustsim_release_fraction(e.t, spec.release_s, t0, t1)
+            if frac <= 0.0f32 { continue }
+            let area = dustsim_nonneg(e.area, 0.0f32)
+            let mass = area * mass_per_m2 * frac
+            if mass <= 0.0f32 { continue }
+            let key = noise_pcg1(e.a, e.b ^ 0x9e37_79b9u32)
+            let dir = dustsim_burst_dir(e.pos, e.normal, spec, key)
+            let vel = dir.mul(bond_spd)
+            let r = std.f32.max(bond_r, 0.5f32 * std.f32.sqrt(area))
+            s.inject_swept(DustSweep {
+                p0: e.pos, p1: e.pos, v0: vel, v1: vel, r0: r, r1: r,
+                mass_rate: mass / dt, dt, vel_blend: 0.75f32,
+            })
+        }
+    }
+
+    let shed_rate = dustsim_nonneg(spec.shed_mass_rate, 0.0f32)
+    let min_spd = dustsim_nonneg(spec.shed_min_speed, 0.0f32)
+    let shed_r = dustsim_nonneg(spec.shed_radius_m, s.cell_m)
+    let v_scale = if std.f32.is_finite(spec.shed_vel_scale) {
+        std.f32.clamp(spec.shed_vel_scale, 0.0f32, 1.0f32)
+    } else { 0.45f32 }
+    if shed_rate <= 0.0f32 || bodies.len() == 0u64 { return }
+    let inv_dt = 1.0f32 / dt
+    for i in 0u64..bodies.len() {
+        let bid = bodies[i]
+        let pose0 = track.sample(bid, t0)
+        let pose1 = track.sample(bid, t1)
+        if !dustsim_finite_v3(pose0.position) || !dustsim_finite_v3(pose1.position) { continue }
+        let chord = pose1.position.sub(pose0.position).mul(inv_dt)
+        let has_vel = dustsim_finite_v3(pose0.velocity) && dustsim_finite_v3(pose1.velocity) &&
+            (pose0.velocity.length() > 1.0e-5f32 || pose1.velocity.length() > 1.0e-5f32)
+        let v0 = if has_vel { pose0.velocity } else { chord }
+        let v1 = if has_vel { pose1.velocity } else { chord }
+        let spd = 0.5f32 * (v0.length() + v1.length())
+        if !std.f32.is_finite(spd) || spd <= min_spd { continue }
+        let rate = (spd - min_spd) * shed_rate
+        s.inject_swept(DustSweep {
+            p0: pose0.position, p1: pose1.position,
+            v0: v0.mul(v_scale), v1: v1.mul(v_scale),
+            r0: shed_r, r1: shed_r,
+            mass_rate: rate, dt, vel_blend: 0.65f32,
+        })
+    }
+}
+
+/// Exports and uploads the active world-locked `DustSim` sub-box directly into `g`
+/// as a `BakedVolume` ready for `Scene3D.volume` (zero hull or `ior: 1.0` boilerplate).
+///
+/// Returns `BakedVolume.empty()` (zero uploads, zero draws) when empty or when all
+/// voxels quantize to zero. Rewinds `g` on failure so no partial uploads remain.
+pub fn DustSim.bake(
+    s: DustSim,
+    mut g: Geometry3D,
+    medium: Medium,
+    options: DustExportOptions = DustExportOptions {},
+) -> BakedVolume fails { Error } {
+    let .Some(grid) = s.export(options)? else { return BakedVolume.empty() }
+    let any_live = for i in 0u64..grid.density.len() {
+        if vol3d_u8(grid.density[i]) > 0u8 { break true }
+    } else { false }
+    if !any_live { return BakedVolume.empty() }
+    let tile = Bounds.new(grid.lo, grid.hi)
+    if tile.is_empty() { return BakedVolume.empty() }
+    let cell_m = grid.cell_m
+    let cloud = BillowVolume {
+        nx: grid.nx, ny: grid.ny, nz: grid.nz,
+        lo: grid.lo, hi: grid.hi, density: move grid.density,
+    }
+    let mark = g.mark()
+    let st = BakeState {
+        parts: [],
+        bounds: Bounds.empty(),
+        report: BakeReport {},
+        unit_vol: .None,
+        active_maps: 0u64,
+    }
+    try {
+        volume_commit_cloud(mut st, mut g, medium, tile, cloud, cell_m)?
+    } catch {
+        Error { kind, detail } => {
+            let _ = g.rewind(mark)
+            fail Error { kind, detail }
+        }
+    }
+    BakedVolume { parts: move st.parts, bounds: st.bounds, report: st.report }
 }
