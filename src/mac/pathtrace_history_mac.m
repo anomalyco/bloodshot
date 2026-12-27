@@ -21,7 +21,17 @@ static HistoryRing rings[MaxRings], *active=rings;
 static uint64_t serial;
 static id<MTLComputePipelineState> project, accumulate;
 
+typedef struct {
+    NSData *keys[BsMergeSlots];
+    id<MTLBuffer> cameras, poses;
+    id<MTLTexture> color, albedo, surfaces, labels, points, endpoints, signatures;
+    unsigned control;
+} MergeRing;
+static MergeRing merge;
+static id<MTLComputePipelineState> packMerge, resolveMerge;
+
 void bs_history_forget(void) {
+    for (NSUInteger i=0;i<BsMergeSlots;++i) merge.keys[i]=nil;
     for (NSUInteger i=0;i<MaxRings;++i) {
         for (NSUInteger j=0;j<Slots;++j)
             rings[i].keys[j]=nil;
@@ -148,6 +158,23 @@ static bool clip_history(BsTrace *frame, char *err, size_t cap) {
     return true;
 }
 
+static bool prepare_guides(BsFeatures *f, uint32_t w, uint32_t h, char *err, size_t cap) {
+    if (f->localPoint.width!=w || f->localPoint.height!=h ||
+        !f->reference || !f->replay || !f->endpoint || !f->signature) {
+        f->localPoint=texture(MTLPixelFormatRGBA32Float,w,h,1);
+        f->reference=texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
+        f->replay=texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
+        f->endpoint=texture(MTLPixelFormatRGBA32Float,w,h,1);
+        f->signature=texture(MTLPixelFormatRG32Uint,w,h,1);
+    }
+    if (!f->localPoint || !f->reference ||
+        !f->replay || !f->endpoint || !f->signature) {
+        bs_err_set(err,cap,"Scene3D temporal allocation failed");
+        return false;
+    }
+    return true;
+}
+
 bool bs_history_setup(BsFeatures *f, uint32_t w, uint32_t h, BsTrace *frame,
                       char *err, size_t cap) {
     if (f->idPair.width!=w || f->idPair.height!=h)
@@ -157,20 +184,14 @@ bool bs_history_setup(BsFeatures *f, uint32_t w, uint32_t h, BsTrace *frame,
     if (!f->hitDistance || !f->idPair) { bs_err_set(err,cap,"Scene3D identity allocation failed"); return false; }
     if (frame->camera[BS_CAM_HISTORY_COUNT]<=0) return true;
     if (!clip_history(frame,err,cap)) return false;
-    if (f->diffuse.width!=w || f->diffuse.height!=h || !f->localPoint || !f->velocity ||
-        !f->specular || !f->reference || !f->replay || !f->endpoint || !f->signature || !f->glossyVelocity) {
-        f->localPoint=texture(MTLPixelFormatRGBA32Float,w,h,1);
+    if (!prepare_guides(f,w,h,err,cap)) return false;
+    if (f->diffuse.width!=w || f->diffuse.height!=h || !f->velocity || !f->specular || !f->glossyVelocity) {
         f->velocity=texture(MTLPixelFormatRGBA32Float,w,h,1);
         f->diffuse=texture(MTLPixelFormatRGBA16Float,w,h,1);
         f->specular=texture(MTLPixelFormatRGBA16Float,w,h,1);
         f->glossyVelocity=texture(MTLPixelFormatRGBA32Float,w,h,1);
-        f->reference=texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
-        f->replay=texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
-        f->endpoint=texture(MTLPixelFormatRGBA32Float,w,h,1);
-        f->signature=texture(MTLPixelFormatRG32Uint,w,h,1);
     }
-    if (!f->localPoint || !f->velocity || !f->diffuse || !f->specular || !f->reference ||
-        !f->replay || !f->endpoint || !f->signature || !f->glossyVelocity || !choose_ring(frame,w,h)) {
+    if (!f->velocity || !f->diffuse || !f->specular || !f->glossyVelocity || !choose_ring(frame,w,h)) {
         bs_err_set(err,cap,"Scene3D temporal allocation failed");
         return false;
     }
@@ -180,16 +201,16 @@ bool bs_history_setup(BsFeatures *f, uint32_t w, uint32_t h, BsTrace *frame,
     return accumulate!=nil;
 }
 
-static void store_poses(const BsTrace *frame, NSUInteger slot) {
+static void store_poses(const BsTrace *frame, NSUInteger slot, id<MTLBuffer> poses, id<MTLBuffer> cameras) {
     const BsObject *objects=frame->objects.contents;
-    BsPose *out=(BsPose *)active->poses.contents+slot*frame->count;
+    BsPose *out=(BsPose *)poses.contents+slot*frame->count;
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
         // Each mid-exposure affine transform acts on the same object-local
         // point. Interleaving camera-flagged lamps never renumbers draw IDs.
         out[o->label.x]=bs_midpose(o);
     }
-    memcpy((float *)active->cameras.contents+slot*BsCameraFloats,frame->camera,sizeof(frame->camera));
+    memcpy((float *)cameras.contents+slot*BsCameraFloats,frame->camera,sizeof(frame->camera));
 }
 
 static void archive(id<MTLBlitCommandEncoder> enc, id<MTLTexture> src, id<MTLTexture> dst, NSUInteger slot) {
@@ -203,7 +224,7 @@ bool bs_history_resolve(id<MTLCommandBuffer> cb, const BsTrace *frame, BsFeature
                         bool warm, char *err, size_t cap) {
     uint32_t slot=(uint32_t)frame->camera[BS_CAM_SAMPLE_TICK]%Slots;
     active->keys[slot]=nil;
-    store_poses(frame,slot);
+    store_poses(frame,slot,active->poses,active->cameras);
     id<MTLBlitCommandEncoder> blit=bs_metal_blit(cb,"Scene3D raw history",err,cap);
     if (!blit) return false;
     archive(blit,diffuse,active->rawDiffuse,slot);
@@ -244,4 +265,123 @@ bool bs_history_resolve(id<MTLCommandBuffer> cb, const BsTrace *frame, BsFeature
     return true;
 }
 
+// Unlike the causal ring, ticks on opposite sides of a loop may collide
+// modulo any cache size. Pin every hit before assigning the missing slots.
+// A key describes one *raw* exposure, never the window that requested it.
+static bool allocate_merge(uint32_t w, uint32_t h, NSUInteger count, unsigned control) {
+    if (merge.color.width==w && merge.color.height==h &&
+        merge.poses.length==count*BsMergeSlots*sizeof(BsPose) && merge.control==control) return true;
+    merge=(MergeRing){0};
+    MergeRing r={.control=control};
+    r.cameras=bs_trace_shared(NULL,BsMergeSlots*BsCameraFloats*sizeof(float));
+    r.poses=bs_trace_shared(NULL,count*BsMergeSlots*sizeof(BsPose));
+    r.color=texture(MTLPixelFormatRGBA16Float,w,h,BsMergeSlots);
+    r.albedo=texture(MTLPixelFormatRGBA16Float,w,h,BsMergeSlots);
+    r.surfaces=texture(MTLPixelFormatRGBA16Float,w,h,BsMergeSlots);
+    r.labels=texture(MTLPixelFormatRG32Uint,w,h,BsMergeSlots);
+    r.points=texture(MTLPixelFormatRGBA32Float,w,h,BsMergeSlots);
+    r.endpoints=texture(MTLPixelFormatRGBA32Float,w,h,BsMergeSlots);
+    r.signatures=texture(MTLPixelFormatRG32Uint,w,h,BsMergeSlots);
+    if (!r.cameras || !r.poses || !r.color || !r.albedo || !r.surfaces || !r.labels ||
+        !r.points || !r.endpoints || !r.signatures) return false;
+    merge=r;
+    return true;
+}
+
+bool bs_merge_plan(BsMergePlan *plan, const BsTrace *frame, BsFeatures *f,
+                   uint32_t w, uint32_t h, char *err, size_t cap) {
+    if (!allocate_merge(w,h,frame->count,frame->control))
+        return bs_trace_err(err,cap,"Scene3D merge cache allocation failed");
+    if (!prepare_guides(f,w,h,err,cap)) return false;
+    if (!packMerge) packMerge=bs_metal_compile_pipeline(bs_trace_svgf_msl(),@"pack_merge",err,cap);
+    if (!packMerge) return false;
+    if (!resolveMerge) resolveMerge=bs_metal_compile_pipeline(bs_trace_svgf_msl(),@"resolve_merge",err,cap);
+    if (!resolveMerge) return false;
+    const float *p=frame->window.bytes;
+    NSUInteger n=BsCameraFloats+frame->count*BsInstanceFloats;
+    uint32_t center=frame->mergeCenter, first=center, last=center;
+    const float *now=p+center*n;
+    // Treat relights and incompatible draw records as additional cuts.
+    while (first && bs_history_compatible(now,p+(first-1)*n,frame->count,true)) --first;
+    while (last+1<frame->mergeCount && bs_history_compatible(now,p+(last+1)*n,frame->count,true)) ++last;
+    BsMergeWindow *win=&plan->window;
+    win->count=last-first+1;
+    win->center=center-first;
+    win->objects=(uint32_t)frame->count;
+    bool pinned[BsMergeSlots]={0};
+    for (uint32_t i=0;i<win->count;++i) {
+        plan->packet[i]=p+(first+i)*n;
+        for (uint32_t j=0;j<BsMergeSlots;++j) {
+            NSData *key=merge.keys[j];
+            if (!pinned[j] && key.length==n*sizeof(float) && !memcmp(key.bytes,plan->packet[i],key.length)) {
+                pinned[j]=plan->hit[i]=true;
+                win->slot[i]=j;
+                break;
+            }
+        }
+    }
+    uint32_t freeSlot=0;
+    for (uint32_t i=0;i<win->count;++i) if (!plan->hit[i]) {
+        while (pinned[freeSlot]) ++freeSlot;
+        win->slot[i]=freeSlot++;
+    }
+    return true;
+}
+
+void bs_merge_accept(const BsMergePlan *plan) {
+    NSUInteger n=BsCameraFloats+(NSUInteger)plan->window.objects*BsInstanceFloats;
+    merge.keys[plan->window.slot[plan->index]]=[NSData dataWithBytes:plan->packet[plan->index] length:n*sizeof(float)];
+}
+
+bool bs_merge_store(id<MTLCommandBuffer> cb, const BsMergePlan *plan, const BsTrace *frame,
+                    BsFeatures *f, id<MTLTexture> diff, id<MTLTexture> spec, id<MTLTexture> front,
+                    id<MTLTexture> albedo, id<MTLTexture> guide, char *err, size_t cap) {
+    uint32_t slot=plan->window.slot[plan->index];
+    merge.keys[slot]=nil;
+    store_poses(frame,slot,merge.poses,merge.cameras);
+    id<MTLBlitCommandEncoder> enc=bs_metal_blit(cb,"Scene3D merge guides",err,cap);
+    if (!enc) return false;
+    archive(enc,albedo,merge.albedo,slot);
+    archive(enc,guide,merge.surfaces,slot);
+    archive(enc,f->idPair,merge.labels,slot);
+    archive(enc,f->endpoint,merge.endpoints,slot);
+    archive(enc,f->signature,merge.signatures,slot);
+    [enc endEncoding];
+    id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D raw merge exposure",err,cap);
+    if (!ce) return false;
+    [ce setComputePipelineState:packMerge];
+    [ce setBuffer:frame->objects offset:0 atIndex:0];
+    simd_uint4 info={slot,plan->window.objects,spec!=nil,front!=nil};
+    [ce setBytes:&info length:sizeof(info) atIndex:1];
+    [ce setTexture:diff atIndex:0];
+    [ce setTexture:spec ?: diff atIndex:1];
+    [ce setTexture:front ?: diff atIndex:2];
+    [ce setTexture:albedo atIndex:3];
+    [ce setTexture:f->localPoint atIndex:4];
+    [ce setTexture:f->idPair atIndex:5];
+    [ce setTexture:merge.color atIndex:6];
+    [ce setTexture:merge.points atIndex:7];
+    return bs_metal_dispatch(ce,diff.width,diff.height);
+}
+
+bool bs_merge_resolve(id<MTLCommandBuffer> cb, const BsMergePlan *plan, id<MTLTexture> dst,
+                      id<MTLTexture> albedo, id<MTLTexture> guide, char *err, size_t cap) {
+    id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D symmetric merge",err,cap);
+    if (!ce) return false;
+    [ce setComputePipelineState:resolveMerge];
+    [ce setBuffer:merge.cameras offset:0 atIndex:0];
+    [ce setBuffer:merge.poses offset:0 atIndex:1];
+    [ce setBytes:&plan->window length:sizeof(plan->window) atIndex:2];
+    [ce setTexture:merge.color atIndex:0];
+    [ce setTexture:merge.albedo atIndex:1];
+    [ce setTexture:merge.surfaces atIndex:2];
+    [ce setTexture:merge.labels atIndex:3];
+    [ce setTexture:merge.points atIndex:4];
+    [ce setTexture:merge.endpoints atIndex:5];
+    [ce setTexture:merge.signatures atIndex:6];
+    [ce setTexture:dst atIndex:7];
+    [ce setTexture:albedo atIndex:8];
+    [ce setTexture:guide atIndex:9];
+    return bs_metal_dispatch(ce,dst.width,dst.height);
+}
 #pragma GCC visibility pop

@@ -117,6 +117,7 @@ typedef struct {
     NSArray<BsAccel> *burnMeshes;
     NSUInteger count;
     NSData *window;
+    uint32_t mergeCount, mergeCenter;
     // Only standalone linear measurements can select a control pipeline.
     unsigned control;
     // One exposure only. These fields never enter the camera packet.
@@ -276,6 +277,26 @@ typedef struct {
     id<MTLTexture> reference, replay;
     id<MTLTexture> specularAlbedo;
 } BsFeatures;
+// Only the index list crosses into Metal. Order is chronological even when
+// the cache slots, requested frames and wrapped sample ticks are not.
+enum { BsMergeSlots = 5 };
+typedef struct {
+    uint32_t count, center, objects, slot[BsMergeSlots];
+} BsMergeWindow;
+typedef struct {
+    BsMergeWindow window;
+    uint32_t index;
+    bool hit[BsMergeSlots];
+    const float *packet[BsMergeSlots];
+} BsMergePlan;
+bool bs_merge_plan(BsMergePlan *plan, const BsTrace *frame, BsFeatures *f,
+                   uint32_t w, uint32_t h, char *err, size_t cap);
+bool bs_merge_store(id<MTLCommandBuffer> cb, const BsMergePlan *plan, const BsTrace *frame,
+                    BsFeatures *f, id<MTLTexture> diff, id<MTLTexture> spec, id<MTLTexture> front,
+                    id<MTLTexture> albedo, id<MTLTexture> guide, char *err, size_t cap);
+void bs_merge_accept(const BsMergePlan *plan);
+bool bs_merge_resolve(id<MTLCommandBuffer> cb, const BsMergePlan *plan, id<MTLTexture> dst,
+                      id<MTLTexture> albedo, id<MTLTexture> guide, char *err, size_t cap);
 void bs_history_forget(void);
 bool bs_history_setup(BsFeatures *out, uint32_t w, uint32_t h, BsTrace *frame,
                       char *err, size_t cap);

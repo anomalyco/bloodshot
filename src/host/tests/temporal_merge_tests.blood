@@ -1,0 +1,264 @@
+/// Quantitative tests run at the same linear plate boundary as the OIDN
+/// tests. Reference and noisy plates use disjoint sample keys.
+namespace bloodshot
+
+test "bloodshot: ordered merge stops in both directions, wraps short films and honors seam cuts" {
+    let fps = Fps(24u32)
+    let spec = CanvasSpec { fps, temporal_merge: 2u8, temporal_loop: true, ..CanvasSpec.hd1080p60() }
+    let w = merge_window(spec, NS_PER_S, [], 0)
+    assert w.first == 0 && w.last == 4 && w.frames[0] == 22 && w.frames[1] == 23
+    assert w.frames[2] == 0 && w.frames[3] == 1 && w.frames[4] == 2
+    let cuts = [frame_to_ns(2,fps), frame_to_ns(23,fps), frame_to_ns(2,fps)]
+    let short = merge_window(spec, NS_PER_S, cuts, 0)
+    assert short.first == 1 && short.last == 3
+    let seam = merge_window(spec, NS_PER_S, [0], 0)
+    assert seam.first == 2 && seam.last == 4
+    let at_end = merge_window(CanvasSpec { temporal_loop: false, ..spec }, NS_PER_S, [], 23)
+    assert at_end.first == 0 && at_end.last == 2
+    let two = merge_window(spec, frame_to_ns(2,fps), [], 0)
+    assert two.first == 1 && two.last == 2 && two.frames[1] == 1
+    let long = 16777217u64
+    assert merge_sample_key(long-1,long) != merge_sample_key(0,long)
+    let .Ok(flags) = parse_request(["--stills","out","--temporal-merge","2","--loop"]) else { assert false; return }
+    assert flags.temporal_loop && flags.temporal_merge is .Some(2)
+}
+
+priv fn merge_packet(s: Scene3D, frame: u64, radius: u64) -> Scene3D {
+    let shot = Scene3D {}
+    shot.params.reserve(s.params.len()*(2*radius+1))
+    for i in 0..=(2*radius) { append_raw(mut shot.params,s,frame+i-radius) }
+    seal_merge(mut shot.params,radius,2*radius+1)
+    move shot
+}
+
+priv fn merge_metrics(reference: [f32], radius: u64, spp: u32)
+    -> (f64,f64) needs { Host, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let (g,s) = oidn_scene(spp,0u32,4)
+    let images: Vec<Vec<u8>> = []
+    let error = 0.0f64
+    let timings: Vec<u64> = []
+    // Warm all pipelines and the first window outside the measured range.
+    let _ = trace_size(g,merge_packet(s,3,radius),OIDN_W,OIDN_H)?
+    for tick in 4..16 {
+        let shot = merge_packet(s,tick,radius)
+        let start = std.sys.Clock.now()
+        let image = trace_size(g,shot,OIDN_W,OIDN_H)?
+        timings.push(std.sys.Clock.now()-start)
+        let stats = oidn_stats(image,reference,OIDN_W,OIDN_H)
+        assert stats.all_finite && stats.non_neg
+        error += stats.rmse*stats.rmse
+        let rgba = Vec.with_capacity<u8>(image.len())
+        for i in 0..image.len() {
+            rgba.push(if i%4 == 3 { 255u8 } else { df_lin_to_srgb_u8(image[i].to_f64()) })
+        }
+        images.push(move rgba)
+    }
+    let qa = scan_flicker_rgba(images,OIDN_W,OIDN_H,FlickerScanOptions {})
+    let rmse = std.f64.sqrt(error/images.len().to_f64())
+    // Median wall time includes synchronous plate readback, excluding
+    // metrics and cold pipeline setup. It isn't a hardware speed gate.
+    timings.sort()
+    let mid = timings.len()/2
+    let ms = (timings[mid-1]+timings[mid]).to_f64()/2.0e6
+    std.sys.Stdio.eprintln("merge $spp spp R=$radius: rmse=$rmse shimmer=${qa.shimmer_mean} median_ms/frame=$ms")
+    (rmse,qa.shimmer_mean)
+}
+
+priv fn merge_check(reference: [f32]) needs { Host, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let (g,s) = oidn_scene(16u32,0u32,4)
+    let baseline = trace_size(g,s,OIDN_W,OIDN_H)?
+    let off = trace_size(g,merge_packet(s,4,0),OIDN_W,OIDN_H)?
+    assert count_diff_bits(baseline,off) == 0
+    let before = merge_metrics(reference,0,16u32)?
+    let more = merge_metrics(reference,0,20u32)?
+    for radius in 1..=2 {
+        let after = merge_metrics(reference,radius,16u32)?
+        assert after.0 < before.0 && after.1 < before.1*0.8
+        assert after.1 < more.1
+    }
+}
+
+test "bloodshot.gpu: both merge radii reduce raw and prefiltered OIDN error and QA shimmer" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let file = "target/merge_reference.bin"
+        let role = std.sys.Env.var("BLOODSHOT_OIDN_TEST_ROLE") ?? ""
+        if role == "merge" {
+            let reference = oidn_read_f32s(file)?
+            merge_check(reference)?
+            let (g,s) = oidn_scene(4u32,2u32,6)
+            let split = trace_size(g,merge_packet(s,6,1),64u32,64u32)?
+            assert oidn_stats(split,split,64u32,64u32).mean_l > 0.01
+            return
+        }
+        if role.len() > 0 { return }
+        let (g,s) = oidn_scene(512u32,0u32,137)
+        let reference = trace_size(g,s,OIDN_W,OIDN_H)?
+        merge_check(reference)?
+        if !oidn_lib_available() { return }
+        std.sys.Fs.make_dir_all("target")?
+        oidn_write_f32s(file,reference)?
+        defer { std.sys.Fs.remove_tree(file) ?? () }
+        oidn_spawn_role(std.sys.Process.self_path()?, OidnRole {
+            role: "merge", mode: "oidn", lib: std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
+            aux: "prefilter", f32_mode: "", quality: ""
+        })?
+    }
+}
+
+// The two neighbours put the foreground in the same old position so
+// neither side of the symmetric window can hide a stale contribution.
+priv fn guard_triplet(g: Geometry3D, move now: Scene3D, move old: Scene3D, width: u32)
+    -> (Vec<f32>,Vec<f32>,Vec<f32>) needs { Host } fails { Error } {
+    now.params[CAM_DENOISE_PASSES] = 0.0
+    old.params[CAM_DENOISE_PASSES] = 0.0
+    let single = trace_size(g,merge_packet(now,8,0),width,40u32)?
+    let stale = trace_size(g,merge_packet(old,7,0),width,40u32)?
+    let shot = Scene3D {}
+    shot.params.reserve(3*now.params.len())
+    append_raw(mut shot.params,old,7)
+    append_raw(mut shot.params,now,8)
+    append_raw(mut shot.params,old,9)
+    seal_merge(mut shot.params,1,3)
+    let clean = trace_size(g,shot,width,40u32)?
+    (move single,move stale,move clean)
+}
+
+priv fn assert_guard(images: (Vec<f32>,Vec<f32>,Vec<f32>), width: u64, left: u64, right: u64) {
+    let contrast = 0.0f32
+    for y in 6..34 {
+        for x in left..right {
+            let at = 4*(width*y+x)
+            for c in 0..3 {
+                let i = at+c
+                contrast += (images.0[i]-images.1[i]).abs()
+                assert images.0[i].to_bits() == images.2[i].to_bits()
+            }
+        }
+    }
+    assert contrast > 1.0
+}
+
+test "bloodshot.gpu: disocclusion and the moving image in a stationary mirror leave no trail" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let motion = guard_triplet(g,slide(panel,8,12u32),slide(panel,7,12u32),64u32)?
+        assert_guard(motion,64,13,23)
+        // A non-vacuous guard: eligible parts of the wall still accumulate.
+        assert count_diff_bits(motion.0,motion.2) > 100
+        let mirror = guard_triplet(g,moving_image(panel,4,16u32),moving_image(panel,3,16u32),96u32)?
+        assert_guard(mirror,96,37,43)
+        assert_guard(mirror,96,45,51)
+    }
+}
+
+priv fn merge_lamp(panel: MeshId, at: f32, power: f32) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(chart_camera(),Trace3D { spp: 16u32, bounces: 2u32, firefly_limit: 0.0 })
+    s.instance(panel,Transform3D.at(v3(0.0,0.0,-0.1)),Material3D { roughness: 0.8 })
+    let pitch = 3.6*std.f32.tan(std.f32.PI/30.0)/40.0
+    s.instance(panel,Transform3D.at(v3(at*pitch,0.0,0.2)).scaled(6.0*pitch,0.32,1.0),
+        Material3D { emission: v3(52.0,24.0,8.0) })
+    s.studio_light(panel,v3(0.0,0.0,1.0),v3(1.6,0.0,0.0),v3(0.0,1.6,0.0),v3(power,power,power))
+    move s
+}
+
+test "bloodshot.gpu: visible lamp protects both footprints and the one pixel rim" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let lamp = guard_triplet(g,merge_lamp(panel,0.0,2.0),merge_lamp(panel,-16.0,2.0),64u32)?
+        assert lamp.0[4*(20*64+32)] > 40.0 && lamp.1[4*(20*64+16)] > 40.0
+        assert_guard(lamp,64,28,36)
+        assert_guard(lamp,64,12,20)
+        assert count_diff_bits(lamp.0,lamp.2) > 100
+    }
+}
+
+priv fn merge_pane(panel: MeshId, pane: MeshId, x: f32) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(chart_camera(),Trace3D { spp: 8u32, bounces: 5u32 })
+    s.instance(pane,Transform3D.at(v3(0.0,0.0,0.2)),Material3D {
+        albedo: v3(1.0,1.0,1.0), ior: 1.5, transmission: 0.9, roughness: 0.12
+    })
+    s.instance(panel,Transform3D.at(v3(x,0.0,-0.4)).scaled(0.18,0.65,1.0),
+        Material3D { emission: v3(0.9,0.6,0.2) })
+    move s
+}
+
+test "bloodshot.gpu: a moving target behind glass and an abrupt relight keep the center" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let pane = g.add(Mesh3D.slab(v3(1.8,1.8,0.1),0.0))
+        let glass = guard_triplet(g,merge_pane(panel,pane,0.12),merge_pane(panel,pane,-0.12),64u32)?
+        assert_guard(glass,64,12,52)
+        let light = guard_triplet(g,merge_lamp(panel,0.0,2.0),merge_lamp(panel,0.0,3.0),64u32)?
+        assert_guard(light,64,0,64)
+    }
+}
+
+@derive(Copy)
+priv struct MergeRig { panel: MeshId }
+
+impl Painter for MergeRig {
+    fn draw(r: MergeRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("merge",ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let x = sample.frame.to_f32()*0.001
+        stage.scene3d.begin(chart_camera(),Trace3D { sample_key: .Some(19), spp: 8u32, bounces: 1u32 })
+        stage.scene3d.instance(r.panel,Transform3D.at(v3(x,0.0,0.0)),
+            Material3D { roughness: 0.48, metallic: 0.41 })
+        stage.scene3d.studio_light(r.panel,v3(0.44,0.27,1.4),v3(1.89,0.0,0.0),v3(0.0,1.62,0.0),v3(1.6,1.5,1.4))
+        v.end(move root)
+    }
+}
+
+priv fn merge_probe(scene: Scene<MergeRig>, tick: u64, mut scratch: HistoryScratch)
+    -> Vec<f32> needs { Host } fails { Error } {
+    let spec = scene.spec
+    let now = frame_to_ns(tick,spec.fps)
+    let stage = Stage.for_spec(scene.tl.clone(),spec)
+    let slab = ui.engine.Frame.new<PreviewMsg>(FRAME_SLAB_CAP,spec.logical_w(),spec.logical_h())
+    history_sample(scene,spec,tick,now,mut stage,mut slab)
+    if !merge_window_into(scene,spec,now,stage.scene3d,mut scratch) {
+        fail err(ErrorKind.Host,"missing merge packet")
+    }
+    trace_size(scene.geometry,scratch.shot,64u32,40u32)?
+}
+
+test "bloodshot.gpu: exact cyclic f0 equals fN across seeks, cache rotation and cut resets" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let spec = CanvasSpec { temporal_merge: 1u8, temporal_loop: true, fps: Fps(6u32), ..CanvasSpec.hd1080p60() }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let scene = Scene<MergeRig> {
+            title: "Seam", spec, duration_ns: NS_PER_S, rig: MergeRig { panel }, geometry: move g
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S }, audio: []
+        }
+        let scratch = HistoryScratch.new()
+        let first = merge_probe(scene,0,mut scratch)?
+        let stride = scratch.shot.params.len()/3
+        assert scratch.shot.params[CAM_SAMPLE_TICK] == 5.0
+        assert scratch.shot.params[stride+CAM_SAMPLE_TICK] == 0.0
+        assert scratch.shot.params[2*stride+CAM_SAMPLE_TICK] == 1.0
+        let again = merge_probe(scene,0,mut scratch)?
+        assert count_diff_bits(first,again) == 0
+        for tick in 1..6 { let _ = merge_probe(scene,tick,mut scratch)? }
+        let wrapped = merge_probe(scene,6,mut scratch)?
+        assert count_diff_bits(first,wrapped) == 0
+        let _ = merge_probe(scene,3,mut scratch)?
+        let seek = merge_probe(scene,0,mut scratch)?
+        assert count_diff_bits(first,seek) == 0
+        scene.cuts = [0,frame_to_ns(1,spec.fps)]
+        let isolated = merge_probe(scene,0,mut scratch)?
+        assert scratch.shot.params.len() == stride
+        assert count_diff_bits(first,isolated) > 100
+        let single = trace_size(scene.geometry,scratch.shot,64u32,40u32)?
+        assert count_diff_bits(single,isolated) == 0
+    }
+}

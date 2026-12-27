@@ -4,6 +4,7 @@
 #include "../mac/err_shared.h"
 #include "effects.h"
 #include "layer_map.h"
+#include "rows.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -429,6 +430,67 @@ static bool stack(Plane a, const float *fx, uint64_t len, float sigma, const FxI
   if (!ok && !diagnostic[0]) return reject("layer effect failed");
   return ok;
 }
+typedef struct {
+  Pixel *dst;
+  const uint8_t *src;
+  unsigned w;
+} LoadJob;
+static void load_row(void *ctx, unsigned y) {
+  const LoadJob *j = ctx;
+  size_t off = (size_t)y * j->w;
+  Pixel *restrict dst = j->dst + off;
+  const uint8_t *restrict src = j->src + 4 * off;
+  for (unsigned x = 0; x < j->w; x++)
+    dst[x] = load(src + 4 * x);
+}
+static void load_plane(Plane a, const uint8_t *src) {
+  LoadJob job = {a.v, src, (unsigned)a.w};
+  if ((uint64_t)a.w * (uint64_t)a.h >= 32768u)
+    bs_rows((unsigned)a.h, load_row, &job);
+  else
+    for (unsigned y = 0; y < (unsigned)a.h; y++)
+      load_row(&job, y);
+}
+typedef struct {
+  Plane a;
+  uint8_t *dst;
+  const float *pose;
+  unsigned w, mode;
+  bool has_mode, blurred;
+} CompJob;
+static void comp_row(void *ctx, unsigned yi) {
+  const CompJob *j = ctx;
+  const Plane a = j->a;
+  const float *pose = j->pose;
+  // Copy pose scalars into locals so uint8_t writes to row_dst cannot alias them.
+  const float p0 = pose[0], p5 = pose[5], p6 = pose[6], p7 = pose[7];
+  const float p10 = pose[10], p12 = pose[12], p14 = pose[14];
+  const unsigned w = j->w, mode = j->mode;
+  const bool has_mode = j->has_mode, blurred = j->blurred;
+  float y = (float)yi + .5f - p6 - pose[1];
+  float uy = pose[11] * y, vy = pose[13] * y;
+  uint8_t *restrict row_dst = j->dst + 4 * ((size_t)yi * w);
+  for (unsigned xi = 0; xi < w; xi++) {
+    float x = (float)xi + .5f - p5 - p0;
+    float u = p10 * x + uy + p5 - .5f;
+    float v = p12 * x + vy + p6 - .5f;
+    Pixel f = layer_sample(a, u, v, p14, blurred);
+    // store(load(b)) is the identity for every 8-bit BGRA value, and pose[7]
+    // is finite in [0, 1], so a +0.0f sample leaves row_dst unchanged.
+    if (pixel_is_zero(f)) continue;
+    for (int ch = 0; ch < 3; ch++)
+      f[ch] = !has_mode ? unit(f[ch]) : fmaxf(0, f[ch]);
+    f.a = unit(f.a);
+    if (has_mode && !f.a) continue;
+    f *= p7;
+    Pixel b = load(row_dst + 4 * xi);
+    if (has_mode && b.a * f.a > 0) {
+      for (int k = 0; k < 3; k++)
+        f[k] += b.a * (f.a * blend(mode, b[k] / b.a, f[k] / f.a) - f[k]);
+    }
+    store(row_dst + 4 * xi, f + b * (1 - f.a));
+  }
+}
 uint64_t bloodshot_layer_composite_slice(uint8_t *dst, uint64_t nd,
                                             const uint8_t *src, uint64_t ns,
                                             uint32_t w, uint32_t h,
@@ -446,9 +508,7 @@ uint64_t bloodshot_layer_composite_slice(uint8_t *dst, uint64_t nd,
   Plane a = {layer_buf_get(1, (size_t)w * (size_t)h, &a_owned), (int)w, (int)h};
   if (!a.v)
     return reject("cannot allocate Linux layer");
-  size_t total = (size_t)w * (size_t)h;
-  for (size_t i = 0; i < total; i++)
-    a.v[i] = load(src + 4 * i);
+  load_plane(a, src);
   if (!stack(a, fx, len, pose[8], NULL)) {
     layer_buf_put(a.v, a_owned);
     return 0;
@@ -457,30 +517,12 @@ uint64_t bloodshot_layer_composite_slice(uint8_t *dst, uint64_t nd,
     layer_buf_put(a.v, a_owned);
     return reject("LayerComp compute encoder unavailable");
   }
-  const unsigned mode = (unsigned)pose[9];
-  const bool has_mode = pose[9] != 0.f, blurred = pose[8] > 0.f;
-  for (unsigned yi = 0; yi < h; yi++) {
-    float y = (float)yi + .5f - pose[6] - pose[1];
-    float uy = pose[11] * y, vy = pose[13] * y;
-    uint8_t *row_dst = dst + 4 * ((size_t)yi * w);
-    for (unsigned xi = 0; xi < w; xi++) {
-      float x = (float)xi + .5f - pose[5] - pose[0];
-      float u = pose[10] * x + uy + pose[5] - .5f;
-      float v = pose[12] * x + vy + pose[6] - .5f;
-      Pixel f = layer_sample(a, u, v, pose[14], blurred);
-      Pixel b = load(row_dst + 4 * xi);
-      for (int ch = 0; ch < 3; ch++)
-        f[ch] = !has_mode ? unit(f[ch]) : fmaxf(0, f[ch]);
-      f.a = unit(f.a);
-      if (has_mode && !f.a) continue;
-      f *= pose[7];
-      if (has_mode && b.a * f.a > 0) {
-        for (int k = 0; k < 3; k++)
-          f[k] += b.a * (f.a * blend(mode, b[k] / b.a, f[k] / f.a) - f[k]);
-      }
-      store(row_dst + 4 * xi, f + b * (1 - f.a));
-    }
-  }
+  CompJob job = {a, dst, pose, w, (unsigned)pose[9], pose[9] != 0.f, pose[8] > 0.f};
+  if ((uint64_t)w * h >= 16384u)
+    bs_rows(h, comp_row, &job);
+  else
+    for (unsigned yi = 0; yi < h; yi++)
+      comp_row(&job, yi);
   layer_buf_put(a.v, a_owned);
   return 1;
 }
@@ -488,8 +530,7 @@ bool bs_filter_linear(void *rgba, const uint8_t *source, unsigned w, unsigned h,
                       const float *fx, uint64_t len, float sigma, const FxInputs *inputs) {
   Plane a = {rgba, w, h};
   if (source)
-    for (unsigned i = 0; i < w*h; ++i)
-      a.v[i] = load(source + 4*i);
+    load_plane(a, source);
   return stack(a, fx, len, sigma, inputs);
 }
 #include "optics.h"
