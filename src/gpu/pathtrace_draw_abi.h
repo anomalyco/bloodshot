@@ -59,6 +59,7 @@ static inline bool bs_sss_random_walk_valid(float lamp_z) {
 // Negative tags are special non-emitting geometry or field handles; zero is an
 // ordinary surface instance; positive tags are sampled emitters.
 enum BsDrawKind {
+    BS_DRAW_LENS = -12,           // MetalRT only: cat's-eye, squeeze, tilt.xy, shift.xy at CTL
     BS_DRAW_FOG = -11,            // Trace3D.fog (analytic exponential/height distance fog)
     BS_DRAW_CRYO = -10,           // Scene3D.cryo_jet / cryo_shell (lit droplet field)
     BS_DRAW_CONTACT_SHADOWS = -9, // Scene3D.contact_shadows (screen-local AO handle)
@@ -79,7 +80,11 @@ enum BsDrawKind {
     BS_DRAW_DIRECTIONAL = 6,      // Scene3D.directional (distant disk)
     BS_DRAW_SILK = 7,             // Scene3D.silk / Scene3D.haze_light
     BS_DRAW_POINT_LIGHT = 8,      // Scene3D.point_light
+#if defined(__APPLE__)
+    BS_DRAW_KIND_MIN = BS_DRAW_LENS,
+#else
     BS_DRAW_KIND_MIN = BS_DRAW_FOG,
+#endif
     BS_DRAW_KIND_MAX = BS_DRAW_POINT_LIGHT,
 };
 

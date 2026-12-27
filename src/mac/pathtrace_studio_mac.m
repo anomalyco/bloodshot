@@ -32,6 +32,7 @@ bool bs_trace_studio(BsTrace *frame,const float *v,const uint32_t *ix,float powe
     for (NSUInteger k=0;k<frame->count;++k) {
         const BsObject *o=objects+k;
         float kind=o->finish.w;
+        if (kind==BS_DRAW_LENS) continue;
         if (!(o->closeY.w>=0 && o->closeY.w<=5 && floorf(o->closeY.w)==o->closeY.w)) return false;
         if (kind>0 && ((kind>BS_DRAW_DIFFUSER && kind!=BS_DRAW_SILK) || !unit_panel(o,v,ix))) return false;
         if ((kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK) && o->lamp.w==0.f) return false;

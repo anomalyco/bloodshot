@@ -331,9 +331,8 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             time=nested(uint4(index*0xa511e9b3u),seed+817u,tick).x;
         }
         Lens lens=lens_at(cam,time);
-        float2 disk=pupil(random.zw,cam.bank.z,cam.bank.w)*lens.radius;
-        float3 offset=lens.right*disk.x+lens.up*disk.y;
-        float3 dir=normalize(film_axis(lens,float2(p)+random.xy,size)*lens.focus-offset);
+        PupilRay shot=through_pupil(lens,cam,traceExtra.pupil,float2(p)+random.xy,size,random.zw);
+        float3 offset=shot.offset, dir=shot.dir;
         // If the path meets dispersion, finish the whole wavelength packet,
         // even through an opaque mirror. Form moments of the packet mean:
         // differences between colour bands are not Monte Carlo noise.
@@ -353,7 +352,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,localLight,traceExtra,
-                         sobol,low,size,dot(dir,lens.fwd),count,flatAcc);
+                         sobol,low,size,dot(dir,lens.fwd),shot.flux,count,flatAcc);
             if (flat_loop) {
                 a=flatAcc.a;
                 b=flatAcc.b;
@@ -374,6 +373,13 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,
                              useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra);
 #endif
+            if (traceExtra.pupil.x>0) {
+                l.diffuse*=shot.flux;
+                l.glossy*=shot.flux;
+                mirror*=shot.flux;
+                eye.volume*=shot.flux;
+                eye.sky*=shot.flux;
+            }
             if (!lane) {
                 if (write_volume) eyeSum.volume+=finite3(eye.volume);
                 if (write_sky) eyeSum.sky+=finite3(eye.sky);
@@ -515,11 +521,13 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                 ray eye(lens.eye+offset,dir,0.f,INFINITY);
                 float limit=g.instance==~0u ? eye.max_distance : g.depth;
                 float3 corona=finite3(coronal_radiance(star,cam,eye,limit,s%strata,strata,hash32(seed+s),slice,slices));
+                if (traceExtra.pupil.x>0) corona*=shot.flux;
                 if (write_volume) eyeSum.volume+=corona;
                 pathLight.glossy+=corona;
             }
             if (!slice && star.cone.w>0 && g.instance==~0u) {
                 float3 stars=finite3(star.cone.w*stellar_sky(dir,2*lens.slope/size.y,star.finish.y));
+                if (traceExtra.pupil.x>0) stars*=shot.flux;
                 if (write_sky) eyeSum.sky+=stars;
                 pathLight.glossy+=stars;
             }

@@ -495,7 +495,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         float samples=c[BS_CAM_OPAQUE_SPP]>0 ? fminf(c[BS_CAM_SPP],c[BS_CAM_OPAQUE_SPP]) : c[BS_CAM_SPP];
         if (c[BS_CAM_ADAPTIVE_ERROR]>0) samples=fminf(samples,c[BS_CAM_MIN_SPP]);
         if (frame->viewerBatch) samples += frame->viewerStart;
-        const float tuning[17] = {(float)j,(float)passes,c[BS_CAM_PHI_N],c[BS_CAM_PHI_Z],c[BS_CAM_HISTORY_COUNT],2*slope/h,
+        const float tuning[17] = {(float)j,(float)passes,frame->denoisePhi.x,frame->denoisePhi.y,c[BS_CAM_HISTORY_COUNT],2*slope/h,
                                  frame->coverageFilter,pupil,.5f*(1/c[BS_CAM_FOCUS]+1/c[BS_CAM_CLOSE_FOCUS]),samples,
                                      frame->studioMIS,hasFront ? 1.f : 0.f,
                                  frame->viewerDraft ? 1.f : 0.f,

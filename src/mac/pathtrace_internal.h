@@ -128,10 +128,12 @@ typedef struct {
     uint32_t postHalo; // extra border px for downstream bloom/halation/CA/optics when cropping
     float coverageFilter;
     simd_float4 localLight;  // contact range, strength, first mist slot, mist count
+    simd_float2 denoisePhi;
     struct {
         simd_float4 fog0;    // density, height_falloff, base_y, start_m
         simd_float4 fog1;    // color.rgb, max_opacity
         simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
+        simd_float4 pupil;   // barrel clip, inverse squeeze, focal plane slopes (right, up)
     } extra;
     simd_float4 causticCaster; // xyz = dielectric caster sphere center, w = radius (0 if none)
     simd_float3 sceneMin, sceneMax; // shadow-casting scene AABB (for directional-sun photons)
@@ -180,7 +182,7 @@ static inline float bs_scatter_rate(const BsObject *o) {
 
 // Draw records emitted with TLAS instance mask 0 (invisible to every ray mask).
 static inline bool bs_trace_is_field(float kind, float lamp_w) {
-    return kind == BS_DRAW_FOG || kind == BS_DRAW_CRYO || kind == BS_DRAW_MIST || kind == BS_DRAW_CONTACT_SHADOWS ||
+    return kind == BS_DRAW_LENS || kind == BS_DRAW_FOG || kind == BS_DRAW_CRYO || kind == BS_DRAW_MIST || kind == BS_DRAW_CONTACT_SHADOWS ||
            kind == BS_DRAW_POINT_LIGHT || kind == BS_DRAW_DIRECTIONAL || kind == BS_DRAW_PLUME ||
            kind == BS_DRAW_BURST_JET || (kind == BS_DRAW_SPOT && lamp_w == 2.0f) ||
            ((kind == BS_DRAW_STUDIO_LIGHT || kind == BS_DRAW_SILK) && lamp_w == 0.0f);

@@ -230,7 +230,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     const NSUInteger totalObjs=frame->count+frame->spheres.cloudCount;
     for (NSUInteger i=0;i<totalObjs;++i) {
         const BsObject *m=i<frame->count ? list+i : spList+(i-frame->count);
-        if (m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
+        if (m->finish.w==BS_DRAW_LENS || m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
         stars|=m->finish.w==BS_DRAW_STAR;
         corona|=m->finish.w==BS_DRAW_STAR && (simd_reduce_max(m->cone)>0 || m->optic.w>0);
         standard|=m->finish.w==BS_DRAW_INSTANCE;

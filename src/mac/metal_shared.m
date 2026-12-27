@@ -212,6 +212,7 @@ bool bs_shared_buf_ensure(id<MTLBuffer> __strong *buf, uint64_t len) {
 }
 
 static inline size_t bs_shared_tex_bpp(MTLPixelFormat fmt) {
+    if (fmt == MTLPixelFormatRGBA32Float) return 16u;
     return fmt == MTLPixelFormatRGBA16Float ? 8u : 4u;
 }
 

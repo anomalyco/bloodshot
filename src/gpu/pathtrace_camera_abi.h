@@ -46,6 +46,10 @@ enum BsCamSlot {
     // Row 5: tuning (phi_n, phi_z, adaptive_error, in_filter_glossy / gpu_sun_index)
     BS_CAM_PHI_N = 20,
     BS_CAM_PHI_Z = 21,
+    // Metal keeps the two denoiser inputs on the host. The GPU projection
+    // uses their slots for the sensor shift, including picks and history.
+    BS_CAM_GPU_SHIFT_X = BS_CAM_PHI_N,
+    BS_CAM_GPU_SHIFT_Y = BS_CAM_PHI_Z,
     BS_CAM_ADAPTIVE_ERROR = 22,
     BS_CAM_IN_FILTER_GLOSSY = 23,
     BS_CAM_GPU_SUN_INDEX = 23,

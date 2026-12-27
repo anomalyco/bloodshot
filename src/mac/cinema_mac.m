@@ -455,7 +455,17 @@ bool bs_cinema_encode_tex(
     }
     BsCinemaGpu g;
     bool glow = false;
-    if (!cn_prepare_gpu(params, width, height, grain_seed, &g, &glow, ink != nil)) {
+    // The linear negative gets exactly one dispersion, one halation and
+    // one set of spikes. Display-referred canvases keep the portable grade.
+    float prefix[BS_CINEMA_SLOTS];
+    const bool print = ink && (params[BS_PRINT_CA]>0 || params[BS_PRINT_HALATION]>0 || params[BS_PRINT_DIFFRACTION]>0);
+    if (print) {
+        memcpy(prefix,params,sizeof(prefix));
+        if (params[BS_PRINT_CA]>0) prefix[BS_CINEMA_CA]=0;
+        if (params[BS_PRINT_HALATION]>0) prefix[BS_CINEMA_HALATION]=0;
+        if (params[BS_PRINT_DIFFRACTION]>0) prefix[BS_CINEMA_STAR]=0;
+    }
+    if (!cn_prepare_gpu(print ? prefix : params, width, height, grain_seed, &g, &glow, ink != nil)) {
         if (out_noop) *out_noop = true;
         return true;
     }
@@ -464,7 +474,9 @@ bool bs_cinema_encode_tex(
     pthread_mutex_lock(&g_cn_mu);
     g.q[2] = separated_star ? 1u : 0u;
     if (ink && glow) g.pos[3] = fmaxf(1.0f, g.pos[3]);
-    const bool ok = cn_encode_locked(cb, src_srgb, ink, dst_unorm, &g, glow, params[BS_CINEMA_SIGMA], opt_wing, opt_core, err_buf, err_cap);
+    if (print) src_srgb = bs_print_encode(cb,src_srgb,params,err_buf,err_cap);
+    const bool ok = src_srgb && cn_encode_locked(cb, src_srgb, ink, dst_unorm, &g, glow,
+        params[BS_CINEMA_SIGMA], opt_wing, opt_core, err_buf, err_cap);
     pthread_mutex_unlock(&g_cn_mu);
     return ok;
 }

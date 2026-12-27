@@ -574,6 +574,10 @@
       } else {
           if (guideSkip)
               guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
+          if (extra.pupil.x>0) {
+              result.diffuse*=pupilFlux;
+              result.glossy*=pupilFlux;
+          }
           flat_deposit(cam,result,guide,eyeCos,s,flatAcc);
           ++s;
           laneActive=false;
@@ -603,12 +607,11 @@
                   time=nested(uint4(index*0xa511e9b3u),seed+817u,tick).x;
               }
               Lens lens=has_motion ? lens_at(cam,time) : staticLens;
-              float2 disk=lens.radius>0.f ? pupil(random.zw,cam.bank.z,cam.bank.w)*lens.radius : float2(0.f);
-              float3 offset=lens.right*disk.x+lens.up*disk.y;
-              float3 dir=normalize(film_axis(lens,float2(pixel)+random.xy,imgSize)*lens.focus-offset);
-              r=ray(lens.eye+offset,dir,0.f,INFINITY);
+              PupilRay shot=through_pupil(lens,cam,extra.pupil,float2(pixel)+random.xy,imgSize,random.zw);
+              pupilFlux=shot.flux;
+              r=ray(lens.eye+shot.offset,shot.dir,0.f,INFINITY);
               pitch=2*lens.slope/imgSize.y;
-              eyeCos=dot(dir,lens.fwd);
+              eyeCos=dot(shot.dir,lens.fwd);
               result={float3(0),float3(0)};
               glint=0;
               guide=Guide{float3(0),float3(1),60000.f,-1.f,false,~0u,0,0,float4(0),0,float3(0),float3(0)};

@@ -10,7 +10,7 @@ float3 project_point(Lens lens,float3 world,float2 size) {
     float3 delta=world-lens.eye;
     float z=dot(delta,lens.fwd);
     float2 xy=float2(dot(delta,lens.right),-dot(delta,lens.up));
-    return float3(.5f*(size-1)+xy*(.5f*size.y/(lens.slope*max(1e-8f,z))),z);
+    return float3(.5f*(size-1)-lens.shift*size+xy*(.5f*size.y/(lens.slope*max(1e-8f,z))),z);
 }
 
 // A glossy pixel may straddle a finite reflector image and infinity. Its

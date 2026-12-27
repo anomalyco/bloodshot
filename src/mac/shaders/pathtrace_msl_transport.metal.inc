@@ -108,7 +108,7 @@ inline Light path(World scene,TieTable order,device const Vertex *vertices,
                device const Probe *probes,device const uint4 *causticHash,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,
            float4 localLight,constant TraceExtra &extra,
-           device const uint4 *sobol0,uint4 lowKey,float2 imgSize,float eyeCos,uint sEnd,thread FlatAcc &flatAcc) {
+           device const uint4 *sobol0,uint4 lowKey,float2 imgSize,float eyeCos,float pupilFlux,uint sEnd,thread FlatAcc &flatAcc) {
 #else
 #define BS_PATH_CONTINUE continue
 // Keep the camera moments outside the integrator's live state. Inlining

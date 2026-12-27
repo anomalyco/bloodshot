@@ -382,9 +382,21 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     frame->extra.fog0=(simd_float4){0};
     frame->extra.fog1=(simd_float4){0};
     frame->extra.fog2=simd_make_float4(0.f,0.f,p[BS_CAM_IN_FILTER_GLOSSY],0.f);
-    bool hasFog=false;
+    frame->extra.pupil=simd_make_float4(0,1,0,0);
+    simd_float2 shift={0};
+    bool hasFog=false, hasLens=false;
     for (NSUInteger k=0;k<count;++k) {
         const float *q=p+BsCameraFloats+k*BsInstanceFloats;
+        if (q[BS_DRAW_KIND_SLOT]==BS_DRAW_LENS) {
+            const float *ctl=q+BS_DRAW_CTL_OFFSET;
+            if (hasLens || ctl[0]<0 || ctl[0]>1.5f || ctl[1]<1 || ctl[1]>4 ||
+                fabsf(ctl[2])>1.4f || fabsf(ctl[3])>1.4f || fabsf(ctl[4])>1 || fabsf(ctl[5])>1)
+                return error(err,cap,"invalid Scene3D lens settings");
+            hasLens=true;
+            frame->extra.pupil=simd_make_float4(ctl[0],1.f/ctl[1],tanf(ctl[3]),tanf(ctl[2]));
+            shift=simd_make_float2(ctl[4],ctl[5]);
+            continue;
+        }
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsGroom)) {
             if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BsCloseOffset+3]!=0)
                 return error(err,cap,"Scene3D groom requires a non-burning surface");
@@ -451,6 +463,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         NSUInteger slot = lamp ? lights++ : kind==BS_DRAW_MIST ? nextMist++ : firstMist-1-solids++;
         Object *o = &objects[slot];
         memcpy(o, data, BsInstanceFloats*sizeof(float));
+        // The lens payload has been consumed. These same slots can name
+        // textures or material properties on geometry and light records.
+        if (kind == BS_DRAW_LENS) o->cone=o->lamp=(simd_float4){0};
         o->label=(simd_uint4){(uint32_t)k,bs_material_id(data),0,0};
         if (!bs_maps_material(o,err,cap)) { bs_maps_discard(); return false; }
         char why[256];
@@ -613,6 +628,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         objects[k].nz.w = k+1 == lights ? 1 : cdf;
     }
     memcpy(frame->camera, p, sizeof(frame->camera));
+    frame->denoisePhi=simd_make_float2(p[BS_CAM_PHI_N],p[BS_CAM_PHI_Z]);
+    frame->camera[BS_CAM_GPU_SHIFT_X]=shift.x;
+    frame->camera[BS_CAM_GPU_SHIFT_Y]=shift.y;
     frame->camera[BS_CAM_GPU_LIGHT_COUNT] = total > 0 ? (float)lights : 0;
     frame->camera[BS_CAM_GPU_SUN_INDEX] = 0;
     frame->coverageFilter = p[BS_CAM_HISTORY_COUNT] ? 0 : fminf(1.f,fmaxf(0.f,p[BS_CAM_IN_COVERAGE_FILTER]));

@@ -280,7 +280,7 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
         uint2 size = uint2(geo.get_width(), geo.get_height());
         float pitch = 2.f * lens.slope * z / size.y;
         if (!(pitch > 0.f)) return;
-        float2 q = .5f * float2(size) + float2(dot(delta, lens.right), -dot(delta, lens.up)) / pitch;
+        float2 q = (.5f - lens.shift) * float2(size) + float2(dot(delta, lens.right), -dot(delta, lens.up)) / pitch;
         if (!all(q >= 0.f && q < float2(size))) return;
         uint2 p = uint2(q);
         float4 guide = float4(geo.read(p));

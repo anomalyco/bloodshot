@@ -30,8 +30,8 @@ static_assert(__builtin_offsetof(Camera, target) == 16 && __builtin_offsetof(Cam
               __builtin_offsetof(Camera, grid) == 240 && __builtin_offsetof(Camera, temporal) == 256 &&
               __builtin_offsetof(Camera, bank) == 272 && __builtin_offsetof(Camera, aerosol) == 288 &&
               __builtin_offsetof(Camera, extent) == 304, "Camera ABI offsets");
-struct TraceExtra { float4 fog0, fog1, fog2; };
-static_assert(sizeof(TraceExtra) == 48, "TraceExtra ABI");
+struct TraceExtra { float4 fog0, fog1, fog2, pupil; };
+static_assert(sizeof(TraceExtra) == 64, "TraceExtra ABI");
 struct Net { uint4 a,b,c; };
 // Active as well as inactive branches are constant in the trace PSO.
 // The control pipeline and non-trace entry points inspect the packet.
@@ -130,6 +130,7 @@ float2 pupil(float2 u, float blades, float turn) {
 struct Lens {
     float3 eye, fwd, right, up;
     float slope, focus, radius;
+    float2 shift; // principal ray offset in raster units divided by image size
 };
 Lens lens_at(constant Camera &c, float time) {
     float t=has_motion && c.closeEye.w>0 ? time : 0;
@@ -157,11 +158,56 @@ Lens lens_at(constant Camera &c, float time) {
             }
         }
     }
-    return Lens{e.xyz,f,right,cross(right,f),e.w,target.w,mix(c.sky.w,c.shutter.x,t)};
+    return Lens{e.xyz,f,right,cross(right,f),e.w,target.w,mix(c.sky.w,c.shutter.x,t),c.tuning.xy*float2(1,-1)};
 }
 float3 film_axis(Lens l,float2 p,float2 size) {
-    float2 uv=(p-.5f*size)*float2(2,-2)*l.slope/size.y;
+    float2 uv=(p-.5f*size+l.shift*size)*float2(2,-2)*l.slope/size.y;
     return l.fwd+l.right*uv.x+l.up*uv.y;
+}
+
+// Both the initial ray and a refilled path lane must sample the same lens.
+struct PupilRay { float3 offset, dir; float flux; };
+inline PupilRay through_pupil(Lens l, constant Camera &c, float4 optics,
+                              float2 p, float2 size, float2 u) {
+    float3 axis=film_axis(l,p,size);
+    float2 disk=0;
+    float flux=1;
+    if (l.radius>0) {
+        if (optics.x>0) {
+            // A second circular stop walks across the exit pupil with the
+            // chief ray's field tangent. Keep the origin inside both stops.
+            float2 field=(p-.5f*size+l.shift*size)*float2(2,-2)/length(size);
+            float2 d=field*min(.60f*optics.x,.95f/max(length(field),1e-6f));
+            float2 rim=pupil(float2(u.x,1),c.bank.z,c.bank.w);
+            float t;
+            if (c.bank.z<3) {
+                // Equal circles: sample about their midpoint for low variance.
+                // The nearer of the two rims bounds each radial sector.
+                float b=abs(dot(rim,d))*.5f;
+                t=sqrt(1.f-.25f*dot(d,d)+b*b)-b;
+                disk=rim*(sqrt(u.y)*t)-.5f*d;
+            } else {
+                // Fan triangle: intersect its radial segment with |t*rim+d|=1.
+                float a=dot(rim,rim), b=dot(rim,d);
+                t=min(1.f,(sqrt(b*b+a*(1.f-dot(d,d)))-b)/a);
+                disk=rim*(sqrt(u.y)*t);
+            }
+            // Area Jacobian of the clipped sector. No rejection, singular
+            // inverse-area gain or extra random dimensions at the corners.
+            flux=t*t;
+        } else disk=pupil(u,c.bank.z,c.bank.w);
+        disk.x*=optics.y;
+        disk*=l.radius;
+    }
+    float3 offset=l.right*disk.x+l.up*disk.y;
+    // Intersect the pinhole ray with z = focus + dot(slope,xy).
+    // Multiply through by the denominator: even a grazing ray through
+    // the tilted focal plane has a well-defined direction at infinity.
+    if (any(optics.zw!=0)) {
+        float2 xy=float2(dot(axis,l.right),dot(axis,l.up));
+        return PupilRay{offset,normalize(axis*l.focus-offset*(1.f-dot(xy,optics.zw))),flux};
+    }
+    return PupilRay{offset,normalize(axis*l.focus-offset),flux};
 }
 float uniform01(uint key) { return (float(hash32(key)>>9)+.5f)*0x1p-23f; }
 

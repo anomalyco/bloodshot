@@ -516,8 +516,9 @@ static bool cv_arm_base(const BsCanvasBaseSpec *s) {
             bs_cv_fail("invalid canvas scale in canvas_arm_base (expected 1, 2, or 4)");
         else if ((s->tails & BS_TAIL_LENS) != 0u && (!s->lens_ptr || s->lens_len < (uint64_t)BS_LP_COUNT))
             bs_cv_fail("MacroLens params shorter than 16 floats in canvas_arm_base");
-        else if ((s->tails & BS_TAIL_CINEMA) != 0u && (!s->cinema_ptr || s->cinema_len != (uint64_t)BS_CINEMA_SLOTS))
-            bs_cv_fail("CinemaGrade params must be 42 floats in canvas_arm_base");
+        else if ((s->tails & BS_TAIL_CINEMA) != 0u && (!s->cinema_ptr ||
+                 (s->cinema_len != BS_CINEMA_SLOTS && s->cinema_len != BS_PRINT_SLOTS)))
+            bs_cv_fail("CinemaGrade expects 42 floats or 48 with Metal print optics");
         else if (cv_valid_rects(s->rects_ptr, s->rects_len, s->rect_count) && cv_ensure_textures(s->width, s->height)) {
             bs_cv_replay_owner(s->ui_host, s->width, s->height, s->tails);
             g_cv.width = s->width; g_cv.height = s->height;
@@ -526,7 +527,7 @@ static bool cv_arm_base(const BsCanvasBaseSpec *s) {
             memset(g_cv.cinema_params, 0, sizeof(g_cv.cinema_params));
             g_cv.cinema_params[BS_CINEMA_STAR] = BS_CINEMA_STAR_INHERIT;
             if ((s->tails & BS_TAIL_CINEMA) != 0u)
-                memcpy(g_cv.cinema_params, s->cinema_ptr, sizeof(g_cv.cinema_params));
+                memcpy(g_cv.cinema_params, s->cinema_ptr, s->cinema_len * sizeof(float));
             g_cv.cinema_seed = s->cinema_seed;
             ok = !g_cv.deep || bs_film_prepare(&g_cv, bs_cv_err, sizeof(bs_cv_err));
             if (ok) cv_arm_locked(BS_CV_BASE, s->is_final, s->rects_ptr, s->rect_count);

@@ -15,7 +15,7 @@
 #import "fx_internal.h"
 #import "particle_internal.h"
 #import "puppet_internal.h"
-#include "../gpu/cinema_abi.h"
+#import "cinema_internal.h"
 #import <CoreVideo/CVPixelBuffer.h>
 #include <math.h>
 #include <pthread.h>
@@ -244,7 +244,7 @@ typedef struct {
     float scale;
     uint32_t tails;                // BS_TAIL_*
     float lens_params[BS_LP_COUNT];
-    float cinema_params[BS_CINEMA_SLOTS];
+    float cinema_params[BS_PRINT_SLOTS];
     uint32_t cinema_seed;
     // The armed flush.
     uint32_t mode;                 // BS_CV_*
@@ -441,6 +441,10 @@ extern uint32_t bs_cv_selected;
 // Border margin (px) needed around a cropped Scene3D plate for downstream spatial grade passes.
 static inline uint32_t bs_cv_trace_post_halo(const BsCanvas *cv) {
     const float *cp = cv->cinema_params;
+    // A full plate is needed for long diffraction rays and the emulsion tail.
+    if (cp[BS_PRINT_DIFFRACTION] > 0 || cp[BS_PRINT_HALATION] > 0)
+        return MAX(cv->width, cv->height);
+    if (cp[BS_PRINT_CA] > 0) return 16u + (uint32_t)ceilf(fminf(cp[BS_PRINT_CA], BS_CINEMA_CA_DEVICE_MAX));
     const bool opt = cp[BS_CINEMA_OPTICAL_ENABLED] > 0.5f;
     const bool glow = opt
         ? (cp[BS_CINEMA_OPTICAL_VEILING] > 0.0f)
