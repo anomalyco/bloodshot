@@ -1,0 +1,419 @@
+/// Deterministic counting-sort spatial-hash self-collision for `XpbdWorld`:
+/// particle-particle thickness separation (cloth, softbodies, rods) plus
+/// vertex-triangle cloth-cloth separation with previous-step side tracking
+/// and tangential Coulomb friction. Skips 1-ring and 2-ring topological
+/// neighbors so rest-pose cloth never pushes itself apart.
+namespace bloodshot
+
+priv const MAX_TRI_QUERY_CELLS: i64 = 128
+priv const MAX_FALLBACK_SCAN: u64 = 512
+
+/// Fixed-order counting-sort spatial hash over particle indices (zero hash-map
+/// iteration-order nondeterminism).
+priv struct SpatialGrid {
+    priv cx: Vec<i32>
+    priv cy: Vec<i32>
+    priv cz: Vec<i32>
+    priv counts: Vec<u32>
+    priv entries: Vec<u32>
+    priv mask: u64
+    priv inv_cell: f32
+}
+
+@inline
+@overflow(wrap)
+priv fn spatial_hash_cell(ix: i32, iy: i32, iz: i32, mask: u64) -> u64 {
+    let hx = (ix.to_i64() + 2000000i64).to_u64() * 92837111u64
+    let hy = (iy.to_i64() + 2000000i64).to_u64() * 689287499u64
+    let hz = (iz.to_i64() + 2000000i64).to_u64() * 283923481u64
+    (hx ^ hy ^ hz) & mask
+}
+
+@inline
+priv fn spatial_cell_coord(v: f32, inv_cell: f32) -> i32 {
+    let s = clamp_f32(std.f32.floor(v * inv_cell), -1000000.0, 1000000.0)
+    s.to_i64().to_i32()
+}
+
+priv fn SpatialGrid.build(w: XpbdWorld, cell: f32, cloth_only: bool) -> SpatialGrid {
+    let n = w.particles.len()
+    let inv_cell = 1.0 / cell
+    let table_size: u64 = 64
+    while table_size < n * 2 && table_size < 65536 { table_size *= 2 }
+    let mask = table_size - 1
+
+    let cx = Vec.filled<i32>(n, 0)
+    let cy = Vec.filled<i32>(n, 0)
+    let cz = Vec.filled<i32>(n, 0)
+    let counts = Vec.filled<u32>(table_size + 1, 0)
+    for i in 0..n {
+        let p = w.particles[i]
+        if !(p.radius > 0.0) { continue }
+        if cloth_only && w.bodies[p.body.to_u64()].kind != .Cloth { continue }
+        let ix = spatial_cell_coord(p.pos.x, inv_cell)
+        let iy = spatial_cell_coord(p.pos.y, inv_cell)
+        let iz = spatial_cell_coord(p.pos.z, inv_cell)
+        cx[i] = ix
+        cy[i] = iy
+        cz[i] = iz
+        let h = spatial_hash_cell(ix, iy, iz, mask)
+        counts[h] += 1
+    }
+    let start: u32 = 0
+    for b in 0..table_size {
+        let c = counts[b]
+        counts[b] = start
+        start += c
+    }
+    counts[table_size] = start
+    let entries = Vec.filled<u32>(start.to_u64(), 0)
+    let cursor = counts.clone()
+    for i in 0..n {
+        let p = w.particles[i]
+        if !(p.radius > 0.0) { continue }
+        if cloth_only && w.bodies[p.body.to_u64()].kind != .Cloth { continue }
+        let h = spatial_hash_cell(cx[i], cy[i], cz[i], mask)
+        entries[cursor[h].to_u64()] = i.to_u32()
+        cursor[h] += 1
+    }
+    SpatialGrid { cx, cy, cz, counts, entries, mask, inv_cell }
+}
+
+/// Rebuild sorted CSR 1-ring adjacency from active distance constraints.
+priv fn XpbdWorld.rebuild_adjacency(mut w: XpbdWorld) {
+    let n = w.particles.len()
+    let deg = Vec.filled<u32>(n, 0)
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !d.active { continue }
+        deg[d.a.to_u64()] += 1
+        deg[d.b.to_u64()] += 1
+    }
+    w.adj_offsets.clear()
+    let total: u32 = 0
+    for i in 0..n {
+        w.adj_offsets.push(total)
+        total += deg[i]
+    }
+    w.adj_offsets.push(total)
+    w.adj_neighbors = Vec.filled<u32>(total.to_u64(), 0)
+    let cursor = w.adj_offsets.clone()
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !d.active { continue }
+        let ia = d.a.to_u64()
+        let ib = d.b.to_u64()
+        w.adj_neighbors[cursor[ia].to_u64()] = d.b
+        cursor[ia] += 1
+        w.adj_neighbors[cursor[ib].to_u64()] = d.a
+        cursor[ib] += 1
+    }
+    // Insertion-sort each small neighbor list for fast 2-pointer 2-ring checks.
+    for i in 0..n {
+        let lo = w.adj_offsets[i].to_u64()
+        let hi = w.adj_offsets[i + 1].to_u64()
+        let k = lo + 1
+        while k < hi {
+            let val = w.adj_neighbors[k]
+            let j = k
+            while j > lo && w.adj_neighbors[j - 1] > val {
+                w.adj_neighbors[j] = w.adj_neighbors[j - 1]
+                j -= 1
+            }
+            w.adj_neighbors[j] = val
+            k += 1
+        }
+    }
+    w.topo_dirty = false
+}
+
+/// True if `i` and `j` share an edge (1-ring) or a common neighbor (2-ring).
+priv fn XpbdWorld.are_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
+    if w.particles[i].body != w.particles[j].body { return false }
+    let i_lo = w.adj_offsets[i].to_u64()
+    let i_hi = w.adj_offsets[i + 1].to_u64()
+    let j_lo = w.adj_offsets[j].to_u64()
+    let j_hi = w.adj_offsets[j + 1].to_u64()
+    let ju = j.to_u32()
+    let a = i_lo
+    let b = j_lo
+    while a < i_hi {
+        let na = w.adj_neighbors[a]
+        if na == ju { return true }
+        while b < j_hi && w.adj_neighbors[b] < na { b += 1 }
+        if b < j_hi && w.adj_neighbors[b] == na { return true }
+        a += 1
+    }
+    false
+}
+
+/// Deterministic spatial-hash self-collision: particle-particle pass followed
+/// by cloth vertex-triangle pass so offset sheets and deep folds cannot slip
+/// through the gaps between vertex spheres.
+priv fn solve_xpbd_self(mut w: XpbdWorld) -> u32 {
+    let n = w.particles.len()
+    if n < 2 { return 0 }
+    let max_r: f32 = 0.0
+    let max_cloth_r: f32 = 0.0
+    for i in 0..n {
+        let p = w.particles[i]
+        if p.radius > max_r { max_r = p.radius }
+        if p.radius > max_cloth_r && w.bodies[p.body.to_u64()].kind == .Cloth {
+            max_cloth_r = p.radius
+        }
+    }
+    if !(max_r > 1.0e-6) { return 0 }
+    if w.topo_dirty { w.rebuild_adjacency() }
+
+    let mu = std.num.max<f32>(w.cfg.self_friction, 0.0)
+    let hits = w.solve_particle_self(max_r, mu)
+    if max_cloth_r > 1.0e-6 && !w.tris.is_empty() {
+        hits += w.solve_cloth_triangle_self(max_cloth_r, mu)
+    }
+    hits
+}
+
+priv fn XpbdWorld.visit_particle_cell(mut w: XpbdWorld, grid: SpatialGrid, i: u64,
+    nx: i32, ny: i32, nz: i32, mu: f32) -> u32 {
+    let h = spatial_hash_cell(nx, ny, nz, grid.mask)
+    let lo = grid.counts[h].to_u64()
+    let hi = grid.counts[h + 1].to_u64()
+    let hits: u32 = 0
+    for e in lo..hi {
+        let j = grid.entries[e].to_u64()
+        if j <= i { continue }
+        if grid.cx[j] != nx || grid.cy[j] != ny || grid.cz[j] != nz { continue }
+        if w.resolve_self_pair(i, j, mu) { hits += 1 }
+    }
+    hits
+}
+
+priv fn XpbdWorld.solve_particle_self(mut w: XpbdWorld, max_r: f32, mu: f32) -> u32 {
+    let cell = std.num.max<f32>(2.0 * max_r, 1.0e-4)
+    let grid = SpatialGrid.build(w, cell, false)
+    let hits: u32 = 0
+    for i in 0..w.particles.len() {
+        if !(w.particles[i].radius > 0.0) { continue }
+        let ix = grid.cx[i]
+        let iy = grid.cy[i]
+        let iz = grid.cz[i]
+        for dx in [-1i32, 0i32, 1i32] {
+            for dy in [-1i32, 0i32, 1i32] {
+                for dz in [-1i32, 0i32, 1i32] {
+                    hits += w.visit_particle_cell(grid, i, ix + dx, iy + dy, iz + dz, mu)
+                }
+            }
+        }
+    }
+    hits
+}
+
+priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, mu: f32) -> bool {
+    let pi = w.particles[i]
+    let pj = w.particles[j]
+    let w_sum = pi.inv_mass + pj.inv_mass
+    if !(w_sum > 0.0) { return false }
+    let min_d = pi.radius + pj.radius
+    let diff = pj.pos.sub(pi.pos)
+    let d2 = diff.dot(diff)
+    if !(d2 < min_d * min_d) || !std.f32.is_finite(d2) { return false }
+    if w.are_near_neighbors(i, j) { return false }
+
+    let d = std.f32.sqrt(d2)
+    let n = if d > 1.0e-7 { diff.mul(1.0 / d) } else { v3(0.0, 1.0, 0.0) }
+    let pen = min_d - d
+    let inv_w = 1.0 / w_sum
+    let fi = pi.inv_mass * inv_w
+    let fj = pj.inv_mass * inv_w
+    let pos_i = pi.pos.sub(n.mul(pen * fi))
+    let pos_j = pj.pos.add(n.mul(pen * fj))
+
+    if mu > 0.0 {
+        let dx_rel = pos_j.sub(pj.prev).sub(pos_i.sub(pi.prev))
+        let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
+        let tl = dx_t.length()
+        if tl > 1.0e-9 {
+            let s = std.num.min<f32>(mu * pen / tl, 1.0)
+            pos_i = pos_i.add(dx_t.mul(s * fi))
+            pos_j = pos_j.sub(dx_t.mul(s * fj))
+        }
+    }
+    w.particles[i].pos = pos_i
+    w.particles[j].pos = pos_j
+    true
+}
+
+priv fn XpbdWorld.visit_triangle_cell(mut w: XpbdWorld, grid: SpatialGrid,
+    ia: u64, ib: u64, ic: u64,
+    nx: i32, ny: i32, nz: i32, mu: f32) -> u32 {
+    let h = spatial_hash_cell(nx, ny, nz, grid.mask)
+    let lo = grid.counts[h].to_u64()
+    let hi = grid.counts[h + 1].to_u64()
+    let hits: u32 = 0
+    for e in lo..hi {
+        let ip = grid.entries[e].to_u64()
+        if grid.cx[ip] != nx || grid.cy[ip] != ny || grid.cz[ip] != nz { continue }
+        if w.resolve_vertex_triangle(ip, ia, ib, ic, mu) { hits += 1 }
+    }
+    hits
+}
+
+priv fn XpbdWorld.solve_cloth_triangle_self(mut w: XpbdWorld, max_cloth_r: f32, mu: f32) -> u32 {
+    let edge_sum: f64 = 0.0
+    let edge_cnt: u64 = 0
+    for ti in 0..w.tris.len() {
+        let tr = w.tris[ti]
+        if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
+        let pa = w.particles[tr.a.to_u64()].pos
+        let pb = w.particles[tr.b.to_u64()].pos
+        let pc = w.particles[tr.c.to_u64()].pos
+        let l0 = pa.distance(pb)
+        let l1 = pb.distance(pc)
+        let l2 = pc.distance(pa)
+        if std.f32.is_finite(l0 + l1 + l2) {
+            edge_sum += (l0 + l1 + l2).to_f64()
+            edge_cnt += 3
+        }
+    }
+    if edge_cnt == 0 { return 0 }
+    let avg_edge = (edge_sum / edge_cnt.to_f64()).to_f32()
+    let cell = std.num.max<f32>(std.num.max<f32>(avg_edge * 1.25, 2.0 * max_cloth_r), 1.0e-4)
+    let pad = std.num.max<f32>(2.0 * max_cloth_r, std.num.min<f32>(4.0 * max_cloth_r, cell * 0.5))
+    let grid = SpatialGrid.build(w, cell, true)
+    if grid.entries.is_empty() { return 0 }
+
+    let hits: u32 = 0
+    for ti in 0..w.tris.len() {
+        let tr = w.tris[ti]
+        if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
+        let ia = tr.a.to_u64()
+        let ib = tr.b.to_u64()
+        let ic = tr.c.to_u64()
+        let pa = w.particles[ia].pos
+        let pb = w.particles[ib].pos
+        let pc = w.particles[ic].pos
+        let ix0 = spatial_cell_coord(std.num.min<f32>(pa.x, std.num.min<f32>(pb.x, pc.x)) - pad, grid.inv_cell)
+        let ix1 = spatial_cell_coord(std.num.max<f32>(pa.x, std.num.max<f32>(pb.x, pc.x)) + pad, grid.inv_cell)
+        let iy0 = spatial_cell_coord(std.num.min<f32>(pa.y, std.num.min<f32>(pb.y, pc.y)) - pad, grid.inv_cell)
+        let iy1 = spatial_cell_coord(std.num.max<f32>(pa.y, std.num.max<f32>(pb.y, pc.y)) + pad, grid.inv_cell)
+        let iz0 = spatial_cell_coord(std.num.min<f32>(pa.z, std.num.min<f32>(pb.z, pc.z)) - pad, grid.inv_cell)
+        let iz1 = spatial_cell_coord(std.num.max<f32>(pa.z, std.num.max<f32>(pb.z, pc.z)) + pad, grid.inv_cell)
+        let sx = (ix1 - ix0 + 1).to_i64()
+        let sy = (iy1 - iy0 + 1).to_i64()
+        let sz = (iz1 - iz0 + 1).to_i64()
+        if sx * sy * sz > MAX_TRI_QUERY_CELLS {
+            if grid.entries.len() <= MAX_FALLBACK_SCAN {
+                for e in 0..grid.entries.len() {
+                    if w.resolve_vertex_triangle(grid.entries[e].to_u64(), ia, ib, ic, mu) { hits += 1 }
+                }
+            }
+            continue
+        }
+        let ix = ix0
+        while ix <= ix1 {
+            let iy = iy0
+            while iy <= iy1 {
+                let iz = iz0
+                while iz <= iz1 {
+                    hits += w.visit_triangle_cell(grid, ia, ib, ic, ix, iy, iz, mu)
+                    iz += 1
+                }
+                iy += 1
+            }
+            ix += 1
+        }
+    }
+    hits
+}
+
+priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib: u64, ic: u64,
+    mu: f32) -> bool {
+    if ip == ia || ip == ib || ip == ic { return false }
+    let pp = w.particles[ip]
+    let pa = w.particles[ia]
+    let pb = w.particles[ib]
+    let pc = w.particles[ic]
+    if !(pp.inv_mass + pa.inv_mass + pb.inv_mass + pc.inv_mass > 0.0) { return false }
+
+    let (ba, bb, bc) = closest_bary_on_triangle(pa.pos, pb.pos, pc.pos, pp.pos)
+    let q = pa.pos.mul(ba).add(pb.pos.mul(bb)).add(pc.pos.mul(bc))
+    let min_d = pp.radius + ba * pa.radius + bb * pb.radius + bc * pc.radius
+    let diff = pp.pos.sub(q)
+    let d2 = diff.dot(diff)
+    let max_d = 2.0 * min_d
+    if !(d2 < max_d * max_d) || !std.f32.is_finite(d2) { return false }
+
+    if pp.body == pa.body {
+        if w.are_near_neighbors(ip, ia) || w.are_near_neighbors(ip, ib) || w.are_near_neighbors(ip, ic) {
+            return false
+        }
+    }
+
+    let cr = pb.pos.sub(pa.pos).cross(pc.pos.sub(pa.pos))
+    let cr_len = cr.length()
+    let n_tri = if cr_len > 1.0e-10 && std.f32.is_finite(cr_len) {
+        cr.mul(1.0 / cr_len)
+    } else {
+        v3(0.0, 1.0, 0.0)
+    }
+    let q_prev = pa.prev.mul(ba).add(pb.prev.mul(bb)).add(pc.prev.mul(bc))
+    let s_prev = pp.prev.sub(q_prev).dot(n_tri)
+    let s_cur = diff.dot(n_tri)
+    let interior = ba > 1.0e-4 && bb > 1.0e-4 && bc > 1.0e-4
+    let crossed = interior && cr_len > 1.0e-10 &&
+        ((s_prev > 1.0e-6 && s_cur < 0.0) || (s_prev < -1.0e-6 && s_cur > 0.0))
+    if !crossed && !(d2 < min_d * min_d) { return false }
+
+    let (n, pen) = if crossed {
+        let dir = if s_prev >= 0.0 { n_tri } else { n_tri.mul(-1.0) }
+        (dir, min_d - diff.dot(dir))
+    } else {
+        let d = std.f32.sqrt(d2)
+        let dir = if d > 1.0e-7 {
+            diff.mul(1.0 / d)
+        } else if s_prev >= 0.0 {
+            n_tri
+        } else {
+            n_tri.mul(-1.0)
+        }
+        (dir, min_d - d)
+    }
+    if !(pen > 0.0) || !std.f32.is_finite(pen) { return false }
+
+    let denom = pp.inv_mass + pa.inv_mass * ba * ba + pb.inv_mass * bb * bb + pc.inv_mass * bc * bc
+    if !(denom > 1.0e-18) || !std.f32.is_finite(denom) { return false }
+    let inv_d = 1.0 / denom
+    let kp = pp.inv_mass * inv_d
+    let ka = pa.inv_mass * ba * inv_d
+    let kb = pb.inv_mass * bb * inv_d
+    let kc = pc.inv_mass * bc * inv_d
+    let max_k = std.num.max<f32>(std.num.max<f32>(kp, ka), std.num.max<f32>(kb, kc))
+    if max_k > MAX_BARY_GAIN {
+        let s = MAX_BARY_GAIN / max_k
+        kp *= s
+        ka *= s
+        kb *= s
+        kc *= s
+    }
+
+    let corr = n.mul(pen)
+    if mu > 0.0 {
+        let p_new = pp.pos.add(n.mul(pen * kp))
+        let q_shift = ba * ka + bb * kb + bc * kc
+        let q_new = q.sub(n.mul(pen * q_shift))
+        let dx_rel = p_new.sub(pp.prev).sub(q_new.sub(q_prev))
+        let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
+        let tl = dx_t.length()
+        if tl > 1.0e-9 {
+            let s = std.num.min<f32>(mu * pen / tl, 1.0)
+            corr = corr.sub(dx_t.mul(s))
+        }
+    }
+    if !vector_finite(corr) { return false }
+
+    if kp > 0.0 { w.particles[ip].pos = pp.pos.add(corr.mul(kp)) }
+    if ka > 0.0 { w.particles[ia].pos = pa.pos.sub(corr.mul(ka)) }
+    if kb > 0.0 { w.particles[ib].pos = pb.pos.sub(corr.mul(kb)) }
+    if kc > 0.0 { w.particles[ic].pos = pc.pos.sub(corr.mul(kc)) }
+    true
+}
