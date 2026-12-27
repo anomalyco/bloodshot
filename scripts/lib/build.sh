@@ -83,10 +83,23 @@ example_inputs() {
   fi
 }
 
+# POSIX `-x` is true for searchable directories; only regular files are binaries.
+is_exec_file() {
+  [[ -f "$1" && -x "$1" ]]
+}
+
+reject_dir_bin() {
+  local bin="$1"
+  if [[ -d "$bin" ]]; then
+    echo "bloodshot: cannot write binary $bin: path is a directory (move or remove it and retry)" >&2
+    return 1
+  fi
+}
+
 needs_rebuild() {
   local bin="$1"
   shift
-  [[ ! -x "$bin" ]] || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
+  ! is_exec_file "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
 }
 
 # A successful compile may still have read an earlier edit. Keep the last
@@ -98,6 +111,8 @@ publish_build() {
     echo "bloodshot: inputs changed while building ${bin##*/}; run the command again" >&2
     return 1
   fi
+  reject_dir_bin "$bin" || return 1
+  mkdir -p "${bin%/*}"
   mv -f "$built" "$bin"
 }
 
@@ -182,8 +197,9 @@ compile_example() (
   cd "$ROOT"
   lock_compiler
   example_inputs
+  reject_dir_bin "$EXAMPLE_BIN" || return 1
   # A concurrent cold invocation may have published this binary while we waited.
-  if [[ "${1:-}" == cache && -x "$EXAMPLE_BIN" ]] && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
+  if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
   # Blood 0.0.23+ `build` syncs authored edits without rewriting sources and keeps
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
   # every cache; a preceding `load .` uses a separate store).
@@ -204,8 +220,12 @@ compile_example() (
 
 build_if_needed() {
   resolve_example "$1"
+  if [[ -n "${2:-}" ]]; then
+    EXAMPLE_BIN="$2/${EXAMPLE_NAME}${BIN_SUFFIX}"
+  fi
+  reject_dir_bin "$EXAMPLE_BIN" || return 1
   example_inputs
-  if [[ ! -x "$EXAMPLE_BIN" ]] || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
+  if ! is_exec_file "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
     if [[ "${BLOODSHOT_PREBUILT_ONLY:-}" == 1 && ( "$cmd" == _project-render || "$cmd" == track ) ]]; then
       echo "bloodshot: $EXAMPLE_NAME is missing or stale; run ./scripts/bloodshot warmup" >&2
       return 1
@@ -224,13 +244,15 @@ build_tool() {
     [[ -f "$f" && "$f" != *_tests.blood ]] && inputs+=("$f")
   done
   TOOL_BIN="$bin"
-  if [[ -x "$bin" && ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
+  reject_dir_bin "$bin" || return 1
+  if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
     return 0
   fi
   (
     cd "$ROOT"
     lock_compiler
-    if [[ -x "$bin" && ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
+    reject_dir_bin "$bin" || exit 1
+    if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
       exit 0
     fi
     stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"
@@ -246,16 +268,18 @@ build_tool() {
 # The project audio worker is a standalone C filter, not a Blood entry point.
 build_varispeed() (
   local src="$ROOT/scripts/project/varispeed.c" bin="$ROOT/target/project_varispeed$BIN_SUFFIX"
-  if [[ -x "$bin" ]] && ! inputs_changed "$bin" "$src"; then return 0; fi
+  reject_dir_bin "$bin" || return 1
+  if is_exec_file "$bin" && ! inputs_changed "$bin" "$src"; then return 0; fi
   if [[ "${BLOODSHOT_PREBUILT_ONLY:-}" == 1 && "$cmd" != warmup ]]; then
     echo "bloodshot: project_varispeed is missing or stale; run ./scripts/bloodshot warmup" >&2
     return 1
   fi
   lock_compiler
-  if [[ -x "$bin" ]] && ! inputs_changed "$bin" "$src"; then return 0; fi
+  reject_dir_bin "$bin" || return 1
+  if is_exec_file "$bin" && ! inputs_changed "$bin" "$src"; then return 0; fi
   local cc
   cc="$(resolve_tool "${CC:-}" clang)"
-  if [[ ! -x "$cc" ]] && ! command -v "$cc" >/dev/null 2>&1; then
+  if ! is_exec_file "$cc" && ! command -v "$cc" >/dev/null 2>&1; then
     echo "bloodshot: no C compiler for scripts/project/varispeed.c (set CC)" >&2
     exit 1
   fi
