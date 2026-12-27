@@ -478,6 +478,8 @@ typedef struct {
 } BsCanvasBaseSpec;
 
 bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> src);
+bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLTexture> hud);
+bool bs_cv_verify_linear_receipt(const BsDualTex *t, uint32_t w, uint32_t h);
 bool bs_cv_completed_locked(void);
 void bs_cv_end_frame_locked(bool ok);
 void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *mtl_target_tex,

@@ -1,57 +1,15 @@
-// Included once from pathtrace_plume_mac.m (matching pathtrace_strips.h).
-// Stateless plume emitter, stream-sweep, domain/budget, and light-packing helpers.
+// Included once from pathtrace_plume_distill_mac.m (matching pathtrace_strips.h).
+// Stateless plume emitter, domain/budget, and light-packing helpers.
 #pragma once
-#import "plume_internal.h"
+#import "pathtrace_plume_slots.h"
 #include <math.h>
 #include <string.h>
-
-// Evaluate each trajectory once per solver step. A head is swept between
-// two times, not stamped at the end: even a thin, fast tail stays joined.
-// The recipe is never mutated in the checkpoint key or between seeks.
-static simd_float3 stream_point(BsFireJet q,float t) {
-    float x=t*(1.79f-.79f*t);
-    return x*q.reach.xyz+(4*x*(1-x))*q.bow.xyz;
-}
-
-static void sweep_streams(BsFireBox *step,const BsFireJet *jets) {
-    float end=step->clock.x,dt=step->grid.w;
-    int active=0;
-    float limit=0;
-    for (int i=0;i<(int)step->streams.x;++i) {
-        BsFireJet q=jets[i];
-        float lo=fmaxf(q.shape.y,end-dt),hi=fminf(q.shape.z,end);
-        if (hi<=lo) continue;
-        float span=q.shape.z-q.shape.y;
-        float a=(lo-q.shape.y)/span,b=(hi-q.shape.y)/span;
-        simd_float3 first=stream_point(q,a),last=stream_point(q,b);
-        float t=(a+b)*.5f;
-        float radius=q.shape.x*(.419f+t*(1.089f-.508f*t));
-        // A short wick vents at the base and narrows towards the tip.
-        // Shape only the injected segment; all previous gas is advected.
-        if (q.reach.w>0) {
-            float wick=q.shape.x*(1.f-.938f*t*(1.45f-.45f*t));
-            radius+=q.reach.w*(wick-radius);
-        }
-        float tail=fmaxf(0.f,fminf(1.f,(1-t)*3.1f));
-        float gain=q.shape.w*tail*((hi-lo)/dt);
-        simd_float3 velocity=(last-first)/fmaxf(.00001f,hi-lo);
-        float speed=simd_length(velocity);
-        step->jets[active++]=(BsFireJet){
-            simd_make_float4(first,radius),simd_make_float4(last,gain),
-            simd_make_float4(velocity/fmaxf(.001f,speed),speed)
-        };
-        limit=fmaxf(limit,fmaxf(simd_length(first),simd_length(last))+radius*1.98f);
-    }
-    step->streams.y=active;
-    step->streams.z=limit*limit;
-}
 
 // A pitched trail can supply its own grid when the shot has unbounded
 // air. Mark the crop as thermal-only; shafts and transmittance still see
 // the original infinite medium. An authored air box takes precedence.
-static const float ventDrag=.216f;
 static void vent_domain_box(const BsObject *source,simd_float3 *outCenter,simd_float3 *outHalf) {
-    simd_float3 d=source->base.xyz*ventDrag;
+    simd_float3 d=source->base.xyz*bs_plume_vent_drag;
     float h=source->cone.x,r=source->medium.z;
     float side=.336f*h+9*r;
     float bottom=.58f*simd_length(d.xz)*source->finish.y+9*r;

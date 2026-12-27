@@ -1,0 +1,330 @@
+// The bounding cone samples the solid angle of a unit-sphere mesh, not
+// its enclosing square. The actual triangle hit decides visibility.
+float cap_area(float radius2, float dist2) {
+    float s = saturate(radius2/dist2);
+    return 2*pi*s/(1+sqrt(1-s));
+}
+// Limb darkening of a grey photosphere, with a shorter optical scale at
+// blue wavelengths and small temperature differences across convective cells.
+float3 stellar_flux(device const Object &lamp, float3 normal, float3 dir) {
+    if (lamp.base.y == 0) return lamp.emit.rgb;
+    float mu = saturate(-dot(normal,dir));
+    float3 centre = 1-float3(.43f,.61f,.78f)*(1-mu);
+    float3 opacity = mix(float3(.46f,.087f,.014f),float3(1),
+                        smoothstep(float3(.04f,.153f,.198f),float3(.39f,.53f,.625f),float3(mu)));
+    float3 p = solar_frame(normal,lamp.base.z);
+    float cells = plasma_noise(415*p+.061f*lamp.base.z)-.5f;
+    float3 flux = centre*opacity*(1+(.39f-.27f*mu)*cells);
+    if (lamp.finish.y>0) {
+        // Hot rising cells edged by dark, narrow intergranular lanes.
+        // The short wavelengths traverse the longest optical path at the limb.
+        float t=lamp.base.z;
+        float eddy=plasma_noise(31*p+.047f*t);
+        float pores=plasma_noise(128*p+.73f*eddy-.11f*t);
+        float convection=.5f*pores+.28f*eddy+.22f*cells;
+        float lane=exp(-sq((pores-.48f-.13f*cells)*13.f));
+        float heat=clamp(mu+(.34f*(convection-.39f)-.034f*lane)*(1-mu),0.f,1.f);
+        float3 rim=mix(float3(.176f,.043f,.0032f),float3(1),
+                       smoothstep(float3(.01f,.086f,.24f),float3(.49f,.71f,.89f),float3(heat)));
+        float3 active=centre*rim*(1+(.45f-.36f*mu)*cells-.13f*lane);
+        flux=mix(flux,active,lamp.finish.y);
+    }
+    return lamp.emit.rgb*mix(float3(1),flux,lamp.base.y);
+}
+// The cosine window on a silk falls to zero at both edges. A separable
+// tent has an analytic inverse and retains support over the entire panel.
+bool soft_panel(device const Object &o) { return o.finish.w==3 || o.finish.w==7; }
+float2 sample_panel(device const Object &o, float2 u) {
+    if (!soft_panel(o)) return u-.5f;
+    float2 v = u*2-1;
+    return copysign(.5f*(1-sqrt(max(0.f,1-abs(v)))), v);
+}
+float panel_density(device const Object &o, float2 uv) {
+    if (!soft_panel(o)) return 1.f;
+    float2 q = max(0.f,2-4*abs(uv));
+    return q.x*q.y;
+}
+// One-sided studio_light (finish.w == 2) or scrim (finish.w == -3) with cone.x > 0 emits
+// only into its +z (+u x v) hemisphere. `outgoing` points from the lamp toward the receiver.
+bool studio_backface(device const Object &lamp, float3 outgoing) {
+    return (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
+}
+float lamp_specular_scale(device const Object &lamp) {
+    float k = lamp.finish.w;
+    return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8 || k == -3) ? lamp.lamp.w : 1.f;
+}
+// ScrimOptions.glossy_only (cone.y > 0 on finish.w == -3) suppresses diffuse emission.
+float lamp_diffuse_scale(device const Object &lamp) {
+    return (lamp.finish.w == -3 && lamp.cone.y > 0) ? 0.f : 1.f;
+}
+// Emitters omitted from the TLAS (mask 0) have no competing BSDF hit in MIS.
+bool lamp_is_hidden_field(device const Object &lamp) {
+    float k = lamp.finish.w;
+    return (k == 5 && lamp.lamp.w == 2) || ((k == 2 || k == 7) && lamp.lamp.w == 0);
+}
+float light_pdf(device const Object &lamp, float3 point, float3 dir, float dist2) {
+    if (studio_backface(lamp, -dir)) return 0.f;
+    float projected = abs(dot(dir,lamp.z.xyz))*lamp.nx.w;
+    float density = 1.f;
+    if (soft_panel(lamp)) {
+        float3 d = point-lamp.origin.xyz;
+        density = panel_density(lamp, float2(dot(d,lamp.nx.xyz),dot(d,lamp.ny.xyz)));
+    }
+    return density*lamp.ny.w*dist2/max(1e-8f,projected);
+}
+bool occluded(World scene, float3 origin, float3 d, float distance, float time, float start=0) {
+    Query test;
+    test.assume_geometry_type(geometry_type::triangle);
+    test.accept_any_intersection(!has_alpha);
+    ray shadow(origin,d,start,before_light(distance));
+#if !BS_SURFACE_ONLY
+    if (has_hetero_medium && scene.coverage.bank) {
+        if (null_medium_occluded(scene,shadow,2u,time)) return true;
+    } else
+#endif
+    if (visible_hit(test,shadow,scene,2u,time).type != intersection_type::none) return true;
+#if SPECIALIZE
+    if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
+#endif
+    return false;
+}
+// Incoherent glass plate. One Beer traversal is D, interface power R.
+// The first exit has power D*(1-R)^2. Every subsequent round trip
+// multiplies it by (RD)^2. The reflected branch has an extra RD.
+struct PanePower { float3 tau, rho; };
+PanePower plate_response(device const Object &o,float ci) {
+    DielectricBoundary f=dielectric_boundary(ci,1.f/o.medium.w);
+    float3 R=has_film && o.film.x>0 ? coat_fresnel(ci,o) : float3(f.reflectance);
+    float3 D=exp(-o.medium.rgb*(o.cone.x/max(.00001f,f.cos_t)));
+    float3 T=D*((1-R)*(1-R))/max(float3(1e-8f),1-R*R*D*D);
+    return PanePower{T,R*(1+D*T)};
+}
+// Keep the segment on the same ray. Advancing its lower bound also avoids
+// hitting the other triangle on a shared diagonal a second time.
+float past_pane(float t) { return t+max(0x1p-19f,t*0x1p-18f); }
+
+// The BSDF accounts for the complete cylinder. If a ray turns inward,
+// skip ONLY the nearest, oppositely wound wall of this instance within
+// a local chord. Another hair in this mesh presents an entry, not an exit.
+// Sweep's outward faces are CCW. At an entry, skip only a back face.
+float fiber_exit(World scene,device const Object *objects,Lobes m,float3 p,float3 l,
+                 float end,float time,uint mask) {
+    if (!is_fiber(m) || dot(l,m.facet)>=0) return 0;
+    float reach=3*abs(m.fiberRadius)/max(.01f,length(cross(l,m.frame.b)));
+    Query q;
+    q.assume_geometry_type(geometry_type::triangle);
+    auto h=visible_hit(q,ray(p,l,0.f,min(reach,end)),scene,mask,time);
+    if (h.type==intersection_type::none || objects+h.instance_id!=m.material ||
+        h.triangle_front_facing==(m.fiberRadius>0)) return 0;
+    return min(end,past_pane(h.distance));
+}
+
+// Directional deep transmittance for the two-stream closure. Count actual
+// walls in the same bundle (two per shaft), integrating half the mean
+// projected chord pi/2 per wall. Never jump a different object. At the
+// work bound, ordinary visibility or the next path vertex takes over.
+float fiber_bundle_exit(World scene,device const Object *objects,Lobes m,float3 p,float3 l,
+                        float end,float time,uint mask,thread float3 &throughput) {
+    float start=fiber_exit(scene,objects,m,p,l,end,time,mask);
+    if (!is_fiber(m) || m.strand.globalShare<=0 || m.strand.diffuse<.001f || start>=end) return start;
+    Query q;
+    q.assume_geometry_type(geometry_type::triangle);
+    uint walls=0;
+    [[unroll(1)]] for (;walls<16;++walls) {
+        auto h=visible_hit(q,ray(p,l,start,end),scene,mask,time);
+        if (h.type==intersection_type::none || objects+h.instance_id!=m.material) break;
+#if SPECIALIZE
+        if (has_spheres && sphere_occluded(scene.spheres,ray(p,l,start,h.distance),mask,time)) break;
+#endif
+        start=min(end,past_pane(h.distance));
+        if (start>=end) { ++walls; break; }
+    }
+    if (walls) {
+        float co=sqrt(1-sq(m.strand.sine/1.55f));
+        float ci=sqrt(1-sq(dot(l,m.frame.b)/1.55f));
+        throughput*=exp(m.strand.optical*(co/ci*(pi/8)*float(walls)));
+    }
+    return start;
+}
+
+// A measured coverage map stays on the plate as the view reverses.
+// The negative face was wound with -u. Undo its sign here. Width is
+// a world-space cone; point connections use the base level.
+float pane_clean(device const Object &o,device const MapBank &bank,float3 p,float ci,float width) {
+    float tau=o.lamp.x;
+    if (tau<=0) return 1.f;
+    if (o.maps.z>0) {
+        float3 r=p-o.origin.xyz;
+        float2 uv=.5f+float2(o.cone.w*dot(r,o.nx.xyz),-dot(r,o.ny.xyz));
+        float footprint=width/max(.054f,ci);
+        MapUV st={uv,float2(footprint*length(o.nx.xyz),0),float2(0,footprint*length(o.ny.xyz))};
+        tau*=image_map(bank,o.maps.z,st,false).r;
+        if (tau<=0) return 1.f;
+    }
+    return exp(-tau/max(1e-5f,ci));
+}
+
+float3 visibility_skipped(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
+                          float time,float start,uint ignore,bool clear_shadow,thread bool &skipped) {
+    if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
+        return occluded(scene,p,d,dist,time,start) ? float3(0) : float3(1);
+    Query test;
+    test.assume_geometry_type(geometry_type::triangle);
+    float3 tau=1;
+    float end=before_light(dist);
+    MediumStack media=medium_empty();
+    if (has_hetero_medium && scene.coverage.within>0u) {
+        uint box=scene.coverage.within-1u;
+        medium_push(media,int(box),obj_dielectric_priority(bank,objects[box]));
+    }
+    float segStart=start;
+    uint transHits=0u;
+    [[unroll(1)]] for (uint i=0;i<32;++i) {
+        auto h=visible_hit(test,ray(p,d,start,end),scene,2u,time);
+        uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
+        float hdist=h.type==intersection_type::none ? end : h.distance;
+        bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;
+        bool isSphere=false;
+        float3 sphereN=float3(0.f);
+#if SPECIALIZE
+        if (has_spheres) {
+            SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,start,hdist),2u,hdist,time);
+            if (sh.hit) {
+                inst=sh.instance_id;
+                hdist=sh.distance;
+                float3 hp=p+hdist*d;
+                sphereN=sphere_hit_frame(scene.spheres,sh.primitive_id,time,-d,hp);
+                front=dot(sphereN,d)<0.f;
+                isSphere=true;
+            }
+        }
+#endif
+        if (inst==~0u) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+#if !BS_SURFACE_ONLY
+        if (has_hetero_medium && !isSphere && is_null_medium(bank,objects[inst])) {
+            float eps=max(0x1p-19f,hdist*0x1p-18f);
+            PathHit sh; bool sf=true;
+            if (null_medium_solid_hit(scene,objects,bank,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf) &&
+                !(ignore && objects[sh.instance_id].finish.w==0 && ((uint(objects[sh.instance_id].origin.w)>>1u)&255u)==ignore)) {
+                inst=sh.instance_id; hdist=sh.distance; front=sf;
+                h.primitive_id=sh.primitive_id; h.triangle_barycentric_coord=sh.triangle_barycentric_coord;
+            }
+        }
+#endif
+        device const Object &o=objects[inst];
+        uchar hitPrio=obj_dielectric_priority(bank,o);
+        if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
+            skipped=true;
+            start=past_pane(hdist);
+            if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+            continue;
+        }
+        if (o.finish.w==-6) {
+            // The two optical faces of a moving chip share one instance.
+            // Pay half of the closed-slab loss at each crossing. The torn
+            // edge is real geometry and still cuts a direct connection.
+            float3 a=mix(o.x.xyz,o.closeX.xyz,time);
+            float3 b=mix(o.y.xyz,o.closeY.xyz,time);
+            float ci=saturate(abs(dot(d,normalize(cross(a,b)))));
+            tau*=sqrt(plate_response(o,ci).tau);
+        } else if (o.finish.w==-4) {
+            // Keep the next-event endpoint. A static pane has separately
+            // oriented faces; pay its full response once on entry.
+            float ci=-dot(d,o.z.xyz);
+            if (ci>0) {
+                tau*=plate_response(o,ci).tau;
+                if (o.lamp.x>0) tau*=pane_clean(o,bank,p+hdist*d,ci,hdist*.0015f);
+            }
+#if !BS_SURFACE_ONLY
+        } else if (has_hetero_medium && o.finish.w==0 && o.medium.w==1.f && medium_lookup(bank,o.label.x)!=nullptr) {
+            // Index-matched open-air Vol3D: zero Fresnel loss, attenuate strictly by voxel transmittance.
+            int cur=medium_top(media);
+            if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
+            else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
+            if (front) medium_push(media,int(inst),hitPrio);
+            else medium_remove(media,int(inst));
+            segStart=hdist;
+#endif
+        } else if (has_transparent_shadows(o) && obj_is_dielectric(o,hitPrio) && o.lamp.w>0.f) {
+            if (o.media.w>0.f) {
+                if (++transHits>8u) return 0;
+                DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
+                float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
+                float3 T=exp(-o.medium.rgb*o.media.w);
+                float3 omR=1.f-R;
+                tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
+            } else {
+                int cur=medium_top(media), hitId=int(inst);
+                bool falseB=medium_false_boundary(media,hitId,hitPrio,front);
+                float eta=falseB ? 1.f : medium_eta(objects,media,cur,hitId,hitPrio,o.medium.w,front,false,0.f);
+                if (abs(eta-1.f)>=1e-4f) {
+                    if (++transHits>8u) return 0;
+                    float f0=sq((eta-1.f)/(eta+1.f));
+                    float ci=1.f;
+                    if (isSphere) ci=abs(dot(d,sphereN));
+                    else if (scene.coverage.vertices && scene.coverage.indices) {
+                        Facet sf=surface_facet(o,scene.coverage.vertices+o.span.x,
+                                               scene.coverage.indices+o.span.z+3*h.primitive_id,
+                                               h.triangle_barycentric_coord,time);
+                        ci=abs(dot(d,sf.geometric));
+                    }
+                    float F=min(f0+(1.f-f0)*pow5(1.f-saturate(ci)),0.92f);
+                    tau*=1.f-F;
+                }
+                if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
+                else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
+                if (front) {
+                    medium_push(media,hitId,hitPrio);
+                } else {
+                    medium_remove(media,hitId);
+                    if (!falseB) {
+                        tau*=o.lamp.w;
+#if !BS_SURFACE_ONLY
+                        bool hasHm=has_hetero_medium && medium_lookup(bank,o.label.x)!=nullptr;
+#else
+                        bool hasHm=false;
+#endif
+                        if (!hasHm && !any(o.medium.rgb>0.f)) tau*=o.base.rgb;
+                    }
+                }
+                segStart=hdist;
+            }
+        } else if (clear_shadow && obj_is_dielectric(o,hitPrio) && o.optic.z==0) {
+            if (o.finish.w==0 && o.media.w>0) {
+                if (o.lamp.w<=0) return 0;
+                // For clear shadows evaluate the two-interface
+                // Fabry-Perot slab at normal incidence (matching solid clear_shadow's f0
+                // convention and staying valid on curved/non-planar thin-wall meshes).
+                DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
+                float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
+                float3 T=exp(-o.medium.rgb*o.media.w);
+                float3 omR=1.f-R;
+                tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
+            } else {
+                float f0=sq((o.medium.w-1)/(o.medium.w+1));
+                tau*=1-f0;
+                if (!front) {
+#if !BS_SURFACE_ONLY
+                    device const HeteroMedium *hm=(has_hetero_medium && o.finish.w==0) ? medium_lookup(bank,o.label.x) : nullptr;
+                    if (hm) {
+                        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
+                            (i*0x27d4eb2fu)^scene.coverage.key);
+                        tau*=hetero_transmittance(bank,*hm,o,time,p+start*d,d,max(0.f,hdist-start),skey);
+                    } else
+#endif
+                    if (any(o.medium.rgb>0)) tau*=exp(-o.medium.rgb*max(0.f,hdist-start));
+                    else tau*=o.base.rgb;
+                    if (has_hetero_medium && medium_top(media)==int(inst)) { medium_remove(media,int(inst)); segStart=hdist; }
+                }
+            }
+        } else return 0;
+        start=past_pane(hdist);
+        if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+    }
+    return 0;
+}
+float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
+                  float time,float start=0,uint ignore=0,bool clear_shadow=false) {
+    bool skipped=false;
+    return visibility_skipped(scene,objects,bank,p,d,dist,time,start,ignore,clear_shadow,skipped);
+}
