@@ -38,7 +38,7 @@ static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
 
 // Opaque mid-shutter obstacles for secondary packet flights.
 BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
-                        const float *vertices,const uint32_t *indices);
+                        const float *vertices,const uint32_t *indices,char *err,size_t cap);
 typedef struct {
     simd_float4 r0, r1, r2, center, halfExt, vel, omega;
 } BsMovingObb;

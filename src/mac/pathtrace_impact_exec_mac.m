@@ -261,11 +261,25 @@ static void substep(Encoder ce, BsImpactSim *s, const Impact *a) {
     BsSparseParams p=params(s,g,a);
     bs_sparse_project(ce,v,a->u,&p);
 }
+static bool impact_wait_prior(BsImpactSim *s, id<MTLCommandBuffer> cb, char *err, size_t cap) {
+    for (int k=0;k<2;++k) {
+        id<MTLCommandBuffer> prev=s->grid[k].vol.last;
+        if (!prev || prev==cb) continue;
+        if (prev.status < MTLCommandBufferStatusCommitted) {
+            bs_err_set(err,cap,"Impact: submit the prior command buffer before encoding another");
+            return false;
+        }
+        if (!bs_metal_wait(prev,"Impact command buffer",err,cap)) return false;
+        s->grid[k].vol.last=nil;
+    }
+    return true;
+}
 bool bs_impact_encode(BsImpactSim *s, id<MTLCommandBuffer> cb, const BsImpactState *in,
                       uint32_t groups, bool resume, char *err, size_t cap) {
     if (!s || !s->clock || !cb || !valid_state(in) || !groups || groups>64 || (resume && !s->started)) {
         bs_err_set(err,cap,"Impact: invalid state, subcycle budget or command buffer"); return false;
     }
+    if (!impact_wait_prior(s,cb,err,cap)) return false;
     Impact a[2]={0};
     uniforms(s,in,a);
     if (!sources(s,in,a)) { bs_err_set(err,cap,"Impact: inlet outside grids or blocked by solids"); return false; }
@@ -319,6 +333,7 @@ bool bs_impact_readback(BsImpactSim *s, BsImpactStats *stats, char *err, size_t 
 
 bool bs_impact_capture(BsImpactSim *s, id<MTLCommandBuffer> cb, uint32_t endpoint, char *err, size_t cap) {
     if (!s || !s->started || endpoint>1 || !cb) { bs_err_set(err,cap,"Impact: invalid endpoint"); return false; }
+    if (!impact_wait_prior(s,cb,err,cap)) return false;
     uint32_t mask=s->endpoints ? (1u<<endpoint) : 3u;
     id<MTLBlitCommandEncoder> be=bs_metal_blit(cb,"Impact shutter pages",err,cap);
     if (!be) return false;
@@ -368,6 +383,7 @@ bool bs_impact_downsample_to_dense3d(BsImpactSim *s, id<MTLCommandBuffer> cb, id
         out.length < 16ull*dim.x*dim.y*dim.z) {
         bs_err_set(err,cap,"Impact: diagnostic needs both endpoints and a float4 grid of edge 1..320"); return false;
     }
+    if (!impact_wait_prior(s,cb,err,cap)) return false;
     Encoder ce=bs_metal_compute(cb,"Impact diagnostic",err,cap);
     if (!ce) return false;
     V4 probe[2]={simd_make_float4(lo,shutter_u),simd_make_float4(hi,0)};

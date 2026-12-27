@@ -8,7 +8,7 @@
 #include <time.h>
 #include "../gpu/pathtrace_overrides.h"
 
-enum { StampStride = 256, StampCorners = 4, StripRing = 3, SingleSlots = 2 };
+enum { StampStride = 256, StampCols = 16, StampRows = 3, StampMax = StampCols * StampRows, StripRing = 3, SingleSlots = 2 };
 enum { AdaptRing = 2, AdaptMaxWaves = 16, AdaptStateBytes = 176, AdaptMaxPixels = 524288 };
 typedef struct {
     uint32_t tileW, tileH, waveStart, waveEnd;
@@ -127,24 +127,42 @@ static void strip_clear_pending(void) {
     for (NSUInteger i = 0; i < SingleSlots; ++i) g_strips.pending[i] = false;
 }
 
+// Distinct probe coordinates spanning all four corners plus interior columns
+// (<= 128 px apart up to 1920 px, <= 256 px at 3840 px) and top/mid/bottom rows,
+// so a partially unwritten interior column band cannot slip past the receipt.
+static NSUInteger strip_probe_points(MTLRegion tile, MTLOrigin out[StampMax]) {
+    const NSUInteger w = tile.size.width, h = tile.size.height;
+    const NSUInteger nx = w <= 2u ? w : MIN((NSUInteger)StampCols, MAX((NSUInteger)3u, (w + 127u) / 128u + 1u));
+    const NSUInteger ny = h <= 2u ? h : (NSUInteger)StampRows;
+    NSUInteger n = 0;
+    for (NSUInteger iy = 0; iy < ny; ++iy) {
+        const NSUInteger dy = ny == 1u ? 0u : (iy * (h - 1u)) / (ny - 1u);
+        for (NSUInteger ix = 0; ix < nx; ++ix) {
+            const NSUInteger dx = nx == 1u ? 0u : (ix * (w - 1u)) / (nx - 1u);
+            out[n++] = MTLOriginMake(tile.origin.x + dx, tile.origin.y + dy, tile.origin.z);
+        }
+    }
+    return n;
+}
+
 static bool strip_mark(id<MTLCommandBuffer> cb, id<MTLTexture> dst, MTLRegion tile,
                        NSUInteger slot, bool check, char *err, size_t cap) {
-    if (!g_strips.stamp) {
+    if (!g_strips.stamp || g_strips.stamp.device != cb.device) {
         const NSUInteger slots = StripRing + SingleSlots;
-        g_strips.stamp = [cb.device newBufferWithLength:(1+StampCorners*slots)*StampStride
+        g_strips.stamp = [cb.device newBufferWithLength:(1+StampMax*slots)*StampStride
                                             options:MTLResourceStorageModeShared];
         if (!g_strips.stamp) return error(err,cap,"Scene3D strip receipt unavailable");
         // Offset 0 holds the immutable unwritten pattern read by all in-flight tiles.
         memcpy(g_strips.stamp.contents,&unwritten,sizeof(unwritten));
     }
+    MTLOrigin pts[StampMax];
+    const NSUInteger npts = strip_probe_points(tile, pts);
     id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb,"Scene3D strip receipt",err,cap);
     if (!blit) return false;
     const MTLSize one = MTLSizeMake(1,1,1);
-    for (NSUInteger i=0;i<StampCorners;++i) {
-        MTLOrigin p=tile.origin;
-        if (i & 1u) p.x+=tile.size.width-1;
-        if (i & 2u) p.y+=tile.size.height-1;
-        NSUInteger offset=StampStride*(1+StampCorners*slot+i);
+    for (NSUInteger i=0;i<npts;++i) {
+        const MTLOrigin p = pts[i];
+        NSUInteger offset=StampStride*(1+StampMax*slot+i);
         if (check) {
             [blit copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:p sourceSize:one
                          toBuffer:g_strips.stamp destinationOffset:offset
@@ -162,13 +180,16 @@ static bool strip_mark(id<MTLCommandBuffer> cb, id<MTLTexture> dst, MTLRegion ti
 }
 
 static bool strip_check_receipt(MTLRegion tile, NSUInteger slot, char *err, size_t cap) {
-    for (NSUInteger i=0;i<StampCorners;++i) {
+    MTLOrigin pts[StampMax];
+    const NSUInteger npts = strip_probe_points(tile, pts);
+    for (NSUInteger i=0;i<npts;++i) {
         uint64_t texel;
-        memcpy(&texel,(const uint8_t *)g_strips.stamp.contents+StampStride*(1+StampCorners*slot+i),sizeof(texel));
+        memcpy(&texel,(const uint8_t *)g_strips.stamp.contents+StampStride*(1+StampMax*slot+i),sizeof(texel));
         if (texel==unwritten) {
-            snprintf(err,cap,"Scene3D incomplete strip at (%lu,%lu), %lu x %lu",
+            snprintf(err,cap,"Scene3D incomplete strip at (%lu,%lu), %lu x %lu (probe %lu,%lu)",
                      (unsigned long)tile.origin.x,(unsigned long)tile.origin.y,
-                     (unsigned long)tile.size.width,(unsigned long)tile.size.height);
+                     (unsigned long)tile.size.width,(unsigned long)tile.size.height,
+                     (unsigned long)pts[i].x,(unsigned long)pts[i].y);
             return false;
         }
     }
@@ -194,11 +215,14 @@ static bool strip_verify(id<MTLCommandBuffer> cb, MTLRegion tile, NSUInteger slo
 }
 
 static void strip_drain_wait(id<MTLCommandBuffer> __strong *ringCb, NSUInteger head,
-                             NSUInteger pending, NSUInteger depth) {
+                             NSUInteger pending, NSUInteger depth, char *err, size_t cap) {
     for (NSUInteger k=0;k<pending;++k) {
         NSUInteger s=(head+k)%depth;
-        [ringCb[s] waitUntilCompleted];
+        id<MTLCommandBuffer> cb = ringCb[s];
         ringCb[s]=nil;
+        if (!cb) continue;
+        const bool needErr = err && cap > 0u && err[0] == '\0';
+        (void)bs_metal_wait(cb, "Scene3D tiled dispatch", needErr ? err : NULL, needErr ? cap : 0u);
     }
 }
 
@@ -331,7 +355,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             if (program.order) [ce setIntersectionFunctionTable:program.order atBufferIndex:14];
             if (frame->spheres.totalCount > 0u) bs_trace_spheres_bind(ce, frame, program);
         }
-        bind_scene(ce,tree,frame);
+        bind_scene(cb,ce,tree,frame);
         simd_uint2 start=simd_make_uint2(x,y);
         [ce setBytes:&start length:sizeof(start) atIndex:8];
         if (volume) {
@@ -538,6 +562,6 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
     // A one-dispatch frame still shares a buffer with its post passes.
     return cb;
 fail:
-    strip_drain_wait(ringCb,head,pending,depth);
+    strip_drain_wait(ringCb,head,pending,depth,err,cap);
     return nil;
 }

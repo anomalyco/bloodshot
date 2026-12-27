@@ -114,11 +114,12 @@ static bool dyn_bounds_ok(const float *v, NSUInteger verts, simd_float3 *loOut, 
 
 static Accel dyn_build_blas(id<MTLCommandBuffer> cb, BsDynSlot *sl, id<MTLBuffer> vb, NSUInteger offset,
                             NSUInteger n, id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
-                            const float *restPtr, const float *posePtr, const uint32_t *idxPtr, bool allowRefit) {
+                            const float *restPtr, const float *posePtr, const uint32_t *idxPtr, bool allowRefit,
+                            char *err, size_t cap) {
     bool refitted = false;
     if (!allowRefit) {
         Accel a = bs_trace_blas_into(cb, vb, offset, n, ib, off, count, pair, bs_trace_blas_default_usage(pair), nil,
-            sl ? &sl->liveAccel : NULL, NULL, &refitted);
+            sl ? &sl->liveAccel : NULL, NULL, &refitted, err, cap);
         if (a) ++g_dyn_rebuilds;
         return a;
     }
@@ -138,18 +139,18 @@ static Accel dyn_build_blas(id<MTLCommandBuffer> cb, BsDynSlot *sl, id<MTLBuffer
             CC_SHA256_Update(&ctx, idxPtr, (CC_LONG)ibytes) && CC_SHA256_Final(dig, &ctx)) {
             if (!sl->hasBase || !sl->baseAccel || memcmp(sl->restDigest, dig, sizeof(dig)) != 0) {
                 id<MTLBuffer> restVb = shared(restPtr, vbytes); bool dummy = false;
-                if (!restVb || !bs_trace_blas_into(cb, restVb, 0, n, ib, off, count, pair, u, nil, &sl->baseAccel, NULL, &dummy)) {
+                if (!restVb || !bs_trace_blas_into(cb, restVb, 0, n, ib, off, count, pair, u, nil, &sl->baseAccel, NULL, &dummy, err, cap)) {
                     sl->hasBase = false; return nil;
                 }
                 memcpy(sl->restDigest, dig, sizeof(dig)); sl->hasBase = true;
             }
-            Accel live = bs_trace_blas_into(cb, vb, offset, n, ib, off, count, pair, u, sl->baseAccel, &sl->liveAccel, NULL, &refitted);
+            Accel live = bs_trace_blas_into(cb, vb, offset, n, ib, off, count, pair, u, sl->baseAccel, &sl->liveAccel, NULL, &refitted, err, cap);
             if (live) { if (refitted) ++g_dyn_refits; else ++g_dyn_rebuilds; }
             return live;
         }
     }
     Accel live = bs_trace_blas_into(cb, vb, offset, n, ib, off, count, pair, MTLAccelerationStructureUsagePreferFastBuild,
-        nil, sl ? &sl->liveAccel : NULL, NULL, &refitted);
+        nil, sl ? &sl->liveAccel : NULL, NULL, &refitted, err, cap);
     if (live) ++g_dyn_rebuilds;
     return live;
 }

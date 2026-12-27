@@ -196,7 +196,11 @@ static void ae_enc_dispatch(id<MTLComputeCommandEncoder> ce, const BsAeDispatchS
 static bool ae_dispatch(id<MTLCommandBuffer> cb, const BsAeDispatchSpec *sp, char *err, size_t cap) {
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol", err, cap);
     if (!ce) return false;
-    if (sp->walls) [ce setAccelerationStructure:sp->walls atBufferIndex:4];
+    if (sp->walls) {
+        bs_trace_accel_wait(cb, ce);
+        [ce setAccelerationStructure:sp->walls atBufferIndex:4];
+        [ce useResource:sp->walls usage:MTLResourceUsageRead];
+    }
     BsAeDispatchSpec enc = *sp;
     id<MTLTexture> __unsafe_unretained buf[24];
     if (sp->texList) {

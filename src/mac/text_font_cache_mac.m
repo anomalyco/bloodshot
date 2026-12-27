@@ -271,7 +271,10 @@ static NSString *bind_project_font_locked(NSURL *url, uint8_t slot, NSString *me
     if (g_user_faces[slot]) {
         NSURL *bound = CFBridgingRelease(CTFontDescriptorCopyAttribute(g_user_faces[slot], kCTFontURLAttribute));
         NSString *name = CFBridgingRelease(CTFontDescriptorCopyAttribute(g_user_faces[slot], kCTFontNameAttribute));
-        if ([bound isEqual:url] && (!member || ([name isEqual:member] && [g_digests[slot] isEqual:sha]))) return nil;
+        const bool sameMember = !member || [name isEqual:member];
+        const bool sameDigest = !sha || (g_digests[slot] ? [g_digests[slot] isEqual:sha]
+                                                         : font_file_matches(url, sha, false));
+        if ([bound isEqual:url] && sameMember && sameDigest) return nil;
         return project_fonts_sealed ? @"slot already bound to a different face; restart preview after changing fonts"
                                     : @"slot already bound to a different face";
     }
@@ -323,18 +326,22 @@ BLOODSHOT_EXPORT uint64_t bloodshot_project_font(
 ) {
     @autoreleasepool {
         if (!path || !path_len || path_len > BS_MAX_PATH_BYTES || path[0] != '/' || memchr(path, 0, path_len)
-            || slot < BS_FACE_USER || slot >= BS_FACE_SLOTS || !text || !len || len > 2048 || !(pt >= 6 && pt <= 1024)) {
+            || slot < BS_FACE_USER || slot >= BS_FACE_SLOTS || !text || !len || len > 2048 || !(pt >= 6 && pt <= 1024)
+            || (hash_len && (!hash || hash_len != 64))) {
             return bs_err_copy("invalid file, slot, text or size", cap, out, cap);
         }
         NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(NULL, path, path_len, false));
         NSString *ext = url.pathExtension.lowercaseString;
         NSString *member = nil, *sha = nil;
+        if (hash_len) {
+            sha = [[NSString alloc] initWithBytes:hash length:hash_len encoding:NSASCIIStringEncoding];
+            if (!sha) return bs_err_copy("invalid file, slot, text or size", cap, out, cap);
+        }
         if ([ext isEqual:@"ttc"] || [ext isEqual:@"otc"]) {
             if (ps_bytes && ps_len && ps_len <= 63 && !memchr(ps_bytes, '/', ps_len) && !memchr(ps_bytes, 0, ps_len))
                 member = [[NSString alloc] initWithBytes:ps_bytes length:ps_len encoding:NSASCIIStringEncoding];
-            if (hash && hash_len == 64) sha = [[NSString alloc] initWithBytes:hash length:hash_len encoding:NSASCIIStringEncoding];
             if (!member || !sha) return bs_err_copy("collection requires an exact installed name and SHA-256", cap, out, cap);
-        } else if (ps_len || hash_len || (![ext isEqual:@"ttf"] && ![ext isEqual:@"otf"])) {
+        } else if (ps_len || (![ext isEqual:@"ttf"] && ![ext isEqual:@"otf"])) {
             return bs_err_copy("expected a standalone .otf or .ttf", cap, out, cap);
         }
         pthread_mutex_lock(&g_tm_mu);
