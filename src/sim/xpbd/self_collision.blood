@@ -1,6 +1,7 @@
 /// Deterministic counting-sort spatial-hash self-collision for `XpbdWorld`:
 /// particle-particle thickness separation (cloth, softbodies, rods) plus
-/// vertex-triangle cloth-cloth separation with previous-step side tracking
+/// vertex-triangle and edge-edge (`self_collision_edge.blood`) cloth-cloth
+/// separation with previous-step side tracking, curved-solid shock propagation,
 /// and tangential Coulomb friction. Skips 1-ring and 2-ring topological
 /// neighbors so rest-pose cloth never pushes itself apart.
 namespace bloodshot
@@ -26,10 +27,40 @@ priv fn combine_self_friction(fa: f32, fb: f32, cfg_mu: f32) -> f32 {
 }
 
 /// Shock-propagation effective inverse mass: treat a particle resting on a solid
-/// as immovable when a self-contact tries to push it straight back into that solid.
+/// as immovable when a self-contact tries to push it back into that solid.
 @inline
 priv fn supported_inv_mass(inv_mass: f32, support_n: V3, push_dir: V3) -> f32 {
-    if inv_mass > 0.0 && support_n.dot(push_dir) < -0.5 { 0.0 } else { inv_mass }
+    if inv_mass > 0.0 && support_n.dot(push_dir) < -0.25 { 0.0 } else { inv_mass }
+}
+
+/// True when pushing a point of `radius` along `push_dir` would drive it into
+/// an analytic collider within `margin`. Covers curved-solid triangle/edge
+/// contacts whose vertices hover outside the SDF (so `supported[]` is zero),
+/// preventing the post-self solid pass from popping a lower layer back through
+/// a thin upper layer.
+priv fn solid_blocks_self_point(w: XpbdWorld, p: V3, radius: f32, margin: f32, push_dir: V3) -> bool {
+    let limit = radius + margin
+    for ci in 0..w.colliders.len() {
+        let c = clone_xpbd_collider(w.colliders[ci])
+        let rot = c.rot.normalized()
+        let (d, n_local) = shape_signed_distance(c.shape, rot.inv_rotate(p.sub(c.pos)))
+        if d <= limit && std.f32.is_finite(d) {
+            let n_world = rot.rotate(n_local)
+            if n_world.dot(push_dir) < -0.25 { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn effective_self_inv_mass(w: XpbdWorld, idx: u64, support_n: V3, margin: f32, push_dir: V3) -> f32 {
+    let p = w.particles[idx]
+    let wi = supported_inv_mass(p.inv_mass, support_n, push_dir)
+    if wi > 0.0 && !w.colliders.is_empty() && solid_blocks_self_point(w, p.pos, p.radius, margin, push_dir) {
+        0.0
+    } else {
+        wi
+    }
 }
 
 /// Fixed-order counting-sort spatial hash over particle indices (zero hash-map
@@ -158,6 +189,12 @@ priv fn XpbdWorld.rebuild_adjacency(mut w: XpbdWorld) {
     w.topo_dirty = false
 }
 
+/// Namespace-private 1-ring/2-ring check shared with `self_collision_edge.blood`.
+@inline
+priv fn particles_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
+    w.are_near_neighbors(i, j)
+}
+
 /// True if `i` and `j` share an edge (1-ring) or a common neighbor (2-ring).
 priv fn XpbdWorld.are_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
     if w.particles[i].body != w.particles[j].body { return false }
@@ -194,7 +231,11 @@ priv fn solve_xpbd_self(mut w: XpbdWorld, h: f32, supported: [V3], mut sc: XpbdS
         }
     }
     if !(max_r > 1.0e-6) { return 0 }
-    if w.topo_dirty { w.rebuild_adjacency() }
+    let topo_rebuilt = w.topo_dirty
+    if topo_rebuilt {
+        w.rebuild_adjacency()
+        sc.self_edges.topo_valid = false
+    }
 
     let push_used = std.mem.replace(mut sc.self_push_used, [])
     fill_scratch_vec(mut push_used, n, 0.0f32)
@@ -209,6 +250,9 @@ priv fn solve_xpbd_self(mut w: XpbdWorld, h: f32, supported: [V3], mut sc: XpbdS
         let fast_verts = std.mem.replace(mut sc.self_fast_verts, [])
         hits += w.solve_cloth_triangle_self(max_cloth_r, supported, mut grid, mut fast_verts, mut state)
         sc.self_fast_verts = move fast_verts
+        let edge_grid = std.mem.replace(mut sc.self_edges, EdgeGrid {})
+        hits += solve_xpbd_cloth_edges(mut w, max_cloth_r, topo_rebuilt, supported, mut edge_grid, state)
+        sc.self_edges = move edge_grid
     }
     sc.self_grid = move grid
     sc.self_push_used = std.mem.replace(mut state.push_used, [])
@@ -260,14 +304,23 @@ priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, supported:
     if !(d2 < min_d * min_d) || !std.f32.is_finite(d2) { return false }
     if w.are_near_neighbors(i, j) { return false }
 
-    let d = std.f32.sqrt(d2)
-    let n = if d > 1.0e-7 { diff.mul(1.0 / d) } else { v3(0.0, 1.0, 0.0) }
-    let wi = supported_inv_mass(pi.inv_mass, supported[i], n.mul(-1.0))
-    let wj = supported_inv_mass(pj.inv_mass, supported[j], n)
+    let diff_prev = pj.prev.sub(pi.prev)
+    let dp2 = diff_prev.dot(diff_prev)
+    let (n, pen) = if diff.dot(diff_prev) < 0.0 && dp2 > 1.0e-14 && std.f32.is_finite(dp2) {
+        // Particles swapped sides in one substep: push back to the original side.
+        let dir = diff_prev.mul(1.0 / std.f32.sqrt(dp2))
+        (dir, min_d - diff.dot(dir))
+    } else {
+        let d = std.f32.sqrt(d2)
+        let dir = if d > 1.0e-7 { diff.mul(1.0 / d) } else { v3(0.0, 1.0, 0.0) }
+        (dir, min_d - d)
+    }
+    let margin = pen + 1.0e-4
+    let wi = effective_self_inv_mass(w, i, supported[i], margin, n.mul(-1.0))
+    let wj = effective_self_inv_mass(w, j, supported[j], margin, n)
     if !(wi + wj > 0.0) { wi = pi.inv_mass; wj = pj.inv_mass }
     let inv_w = 1.0 / (wi + wj)
     let (fi, fj) = (wi * inv_w, wj * inv_w)
-    let pen = min_d - d
     let pos_i = pi.pos.sub(n.mul(pen * fi))
     let pos_j = pj.pos.add(n.mul(pen * fj))
 
@@ -500,12 +553,12 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
         ((s_prev > 1.0e-6 && s_cur < 0.0) || (s_prev < -1.0e-6 && s_cur > 0.0))
     let crossed = if !opposite {
         false
-    } else if is_near {
-        ba > 1.0e-4 && bb > 1.0e-4 && bc > 1.0e-4
     } else {
-        // Verify the swept vertex actually pierced the interpolated triangle
-        // interior at the plane-crossing fraction so oblique edge passes skip.
-        let tc = s_prev / (s_prev - s_cur)
+        // Verify the swept vertex hit the thickened interpolated triangle
+        // (including shared-edge seams and convex-ridge wedges) at the
+        // plane-crossing fraction so oblique outside passes still skip while
+        // thin-layer edge-seam crossings are never pushed to the wrong side.
+        let tc = clamp_f32(s_prev / (s_prev - s_cur), 0.0, 1.0)
         let p_c = pp.prev.add(pp.pos.sub(pp.prev).mul(tc))
         let a_c = pa.prev.add(pa.pos.sub(pa.prev).mul(tc))
         let b_c = pb.prev.add(pb.pos.sub(pb.prev).mul(tc))
@@ -513,13 +566,14 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
         let (cba, cbb, cbc) = closest_bary_on_triangle(a_c, b_c, c_c, p_c)
         let q_c = a_c.mul(cba).add(b_c.mul(cbb)).add(c_c.mul(cbc))
         let cd = p_c.sub(q_c)
-        if cba > 1.0e-4 && cbb > 1.0e-4 && cbc > 1.0e-4 && cd.dot(cd) <= min_d * min_d {
+        let md_c = pp.radius + cba * pa.radius + cbb * pb.radius + cbc * pc.radius
+        if cd.dot(cd) <= md_c * md_c {
             ba = cba
             bb = cbb
             bc = cbc
             q = pa.pos.mul(ba).add(pb.pos.mul(bb)).add(pc.pos.mul(bc))
             q_prev = pa.prev.mul(ba).add(pb.prev.mul(bb)).add(pc.prev.mul(bc))
-            min_d = pp.radius + ba * pa.radius + bb * pb.radius + bc * pc.radius
+            min_d = md_c
             diff = pp.pos.sub(q)
             true
         } else {
@@ -547,10 +601,21 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
     if !(pen > 0.0) || !std.f32.is_finite(pen) { return false }
 
     let neg_n = n.mul(-1.0)
-    let wp = supported_inv_mass(pp.inv_mass, supported[ip], n)
-    let wa = supported_inv_mass(pa.inv_mass, supported[ia], neg_n)
-    let wb = supported_inv_mass(pb.inv_mass, supported[ib], neg_n)
-    let wc = supported_inv_mass(pc.inv_mass, supported[ic], neg_n)
+    let margin = pen + 1.0e-4
+    let wp = effective_self_inv_mass(w, ip, supported[ip], margin, n)
+    let rq = ba * pa.radius + bb * pb.radius + bc * pc.radius
+    let tri_mid = pa.pos.add(pb.pos).add(pc.pos).mul(1.0 / 3.0)
+    let r_mid = (pa.radius + pb.radius + pc.radius) * (1.0 / 3.0)
+    let (wa, wb, wc) = if solid_blocks_self_point(w, q, rq, margin, neg_n) ||
+        solid_blocks_self_point(w, tri_mid, r_mid, margin, neg_n) {
+        (0.0f32, 0.0f32, 0.0f32)
+    } else {
+        (
+            effective_self_inv_mass(w, ia, supported[ia], margin, neg_n),
+            effective_self_inv_mass(w, ib, supported[ib], margin, neg_n),
+            effective_self_inv_mass(w, ic, supported[ic], margin, neg_n),
+        )
+    }
     let denom = wp + wa * ba * ba + wb * bb * bb + wc * bc * bc
     if !(denom > 1.0e-18) {
         wp = pp.inv_mass; wa = pa.inv_mass; wb = pb.inv_mass; wc = pc.inv_mass

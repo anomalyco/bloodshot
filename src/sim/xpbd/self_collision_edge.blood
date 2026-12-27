@@ -1,0 +1,649 @@
+/// Deterministic, zero-warm-allocation edge-edge cloth self-collision for
+/// `XpbdWorld` (Bridson, Fedkiw & Anderson 2002): canonical sorted unique
+/// triangle-edge cache, single-cell-per-edge counting-sort spatial hash over
+/// swept edge AABBs, exact f64 closest-point-between-segments, bracketed
+/// coplanarity crossing detection against previous-substep poses, IPC-style
+/// near-parallel proximity mollifier, curved-solid shock propagation, and
+/// split-impulse inelastic response with per-material Coulomb friction.
+namespace bloodshot
+
+priv const EDGE_INTERIOR_EPS: f32 = 1.0e-4
+priv const EDGE_CROSS_EPS: f32 = 1.0e-5
+priv const EDGE_PARALLEL_SIN2: f64 = 1.0e-6
+priv const EDGE_MOLLIFIER_SIN2: f64 = 1.0e-3
+priv const EDGE_SIDE_EPS: f64 = 1.0e-7
+priv const MAX_EDGE_QUERY_CELLS: i64 = 256
+
+/// Swept, radius-padded axis-aligned bounding box for one cloth edge (24 bytes).
+@derive(Copy)
+priv struct EdgeBounds {
+    priv min_x: f32 = 0.0
+    priv min_y: f32 = 0.0
+    priv min_z: f32 = 0.0
+    priv max_x: f32 = 0.0
+    priv max_y: f32 = 0.0
+    priv max_z: f32 = 0.0
+}
+
+@inline
+priv fn EdgeBounds.overlaps(a: EdgeBounds, b: EdgeBounds) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x &&
+        a.min_y <= b.max_y && a.max_y >= b.min_y &&
+        a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+/// Reusable edge topology cache and single-cell-per-edge counting-sort spatial
+/// hash. Every buffer is sized strictly from the unique cloth edge count when
+/// topology changes, so warm `XpbdWorld.step` calls perform zero allocations
+/// and visit every candidate pair `(e_a < e_b)` at most once in fixed order.
+priv struct EdgeGrid {
+    priv edge_a: Vec<u32> = []
+    priv edge_b: Vec<u32> = []
+    priv edge_keys: Vec<u64> = []
+    priv boxes: Vec<EdgeBounds> = []
+    priv cx: Vec<i32> = []
+    priv cy: Vec<i32> = []
+    priv cz: Vec<i32> = []
+    priv is_long: Vec<bool> = []
+    priv long_edges: Vec<u32> = []
+    priv counts: Vec<u32> = []
+    priv cursor: Vec<u32> = []
+    priv entries: Vec<u32> = []
+    priv mask: u64 = 0
+    priv inv_cell: f32 = 1.0
+    priv max_hx: f32 = 0.0
+    priv max_hy: f32 = 0.0
+    priv max_hz: f32 = 0.0
+    priv topo_valid: bool = false
+    priv cached_tris: u64 = 0
+    priv cached_particles: u64 = 0
+    priv cached_tears: u32 = 0
+}
+
+/// Rebuild the canonically sorted unique cloth triangle-edge list and reserve
+/// all per-edge scratch buffers once so warm substeps never allocate.
+priv fn EdgeGrid.sync_topology(mut g: EdgeGrid, w: XpbdWorld, force: bool) {
+    let nt = w.tris.len()
+    let np = w.particles.len()
+    if !force && g.topo_valid && g.cached_tris == nt &&
+        g.cached_particles == np && g.cached_tears == w.tear_count {
+        return
+    }
+    g.edge_keys.clear()
+    for ti in 0..nt {
+        let tr = w.tris[ti]
+        if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
+        if tr.a != tr.b { g.edge_keys.push(xpbd_edge_key(tr.a, tr.b)) }
+        if tr.b != tr.c { g.edge_keys.push(xpbd_edge_key(tr.b, tr.c)) }
+        if tr.c != tr.a { g.edge_keys.push(xpbd_edge_key(tr.c, tr.a)) }
+    }
+    g.edge_keys.sort()
+    g.edge_a.clear()
+    g.edge_b.clear()
+    let has_prev = false
+    let prev_key: u64 = 0
+    for i in 0..g.edge_keys.len() {
+        let k = g.edge_keys[i]
+        if has_prev && k == prev_key { continue }
+        prev_key = k
+        has_prev = true
+        g.edge_a.push((k >> 32).to_u32())
+        g.edge_b.push((k & 0xffff_ffffu64).to_u32())
+    }
+    let ne = g.edge_a.len()
+    let table_size: u64 = 64
+    while table_size < ne * 2 && table_size < 65536 { table_size *= 2 }
+    fill_scratch_vec(mut g.boxes, ne, EdgeBounds {})
+    fill_scratch_vec(mut g.cx, ne, 0i32)
+    fill_scratch_vec(mut g.cy, ne, 0i32)
+    fill_scratch_vec(mut g.cz, ne, 0i32)
+    fill_scratch_vec(mut g.is_long, ne, false)
+    fill_scratch_vec(mut g.entries, ne, 0u32)
+    // Pre-size `long_edges` capacity to `ne` so outlier stretches on a warm
+    // step can never trigger a heap reallocation.
+    fill_scratch_vec(mut g.long_edges, ne, 0u32)
+    g.long_edges.clear()
+    fill_scratch_vec(mut g.counts, table_size + 1, 0u32)
+    fill_scratch_vec(mut g.cursor, table_size + 1, 0u32)
+    g.mask = table_size - 1
+    g.topo_valid = true
+    g.cached_tris = nt
+    g.cached_particles = np
+    g.cached_tears = w.tear_count
+}
+
+/// Populate swept radius-padded edge AABBs and rebuild the counting-sort grid.
+priv fn EdgeGrid.rebuild_boxes(mut g: EdgeGrid, w: XpbdWorld, max_cloth_r: f32) -> bool {
+    let ne = g.edge_a.len()
+    if ne < 2 { return false }
+    let len_sum: f64 = 0.0
+    let len_cnt: u64 = 0
+    for e in 0..ne {
+        let pa = w.particles[g.edge_a[e].to_u64()]
+        let pb = w.particles[g.edge_b[e].to_u64()]
+        let pad = std.num.max<f32>(pa.radius, pb.radius)
+        let min_x = std.num.min<f32>(std.num.min<f32>(pa.pos.x, pb.pos.x), std.num.min<f32>(pa.prev.x, pb.prev.x)) - pad
+        let min_y = std.num.min<f32>(std.num.min<f32>(pa.pos.y, pb.pos.y), std.num.min<f32>(pa.prev.y, pb.prev.y)) - pad
+        let min_z = std.num.min<f32>(std.num.min<f32>(pa.pos.z, pb.pos.z), std.num.min<f32>(pa.prev.z, pb.prev.z)) - pad
+        let max_x = std.num.max<f32>(std.num.max<f32>(pa.pos.x, pb.pos.x), std.num.max<f32>(pa.prev.x, pb.prev.x)) + pad
+        let max_y = std.num.max<f32>(std.num.max<f32>(pa.pos.y, pb.pos.y), std.num.max<f32>(pa.prev.y, pb.prev.y)) + pad
+        let max_z = std.num.max<f32>(std.num.max<f32>(pa.pos.z, pb.pos.z), std.num.max<f32>(pa.prev.z, pb.prev.z)) + pad
+        g.boxes[e] = EdgeBounds { min_x, min_y, min_z, max_x, max_y, max_z }
+        let span = std.num.max<f32>(max_x - min_x, std.num.max<f32>(max_y - min_y, max_z - min_z))
+        if std.f32.is_finite(span) {
+            len_sum += span.to_f64()
+            len_cnt += 1
+        }
+    }
+    if len_cnt == 0 { return false }
+    let avg_span = (len_sum / len_cnt.to_f64()).to_f32()
+    let cell = std.num.max<f32>(std.num.max<f32>(avg_span * 1.25, 2.0 * max_cloth_r), 1.0e-4)
+    let inv_cell = 1.0 / cell
+    let half_cap = cell * 0.75
+    let table_size = g.mask + 1
+    for b in 0..=table_size { g.counts[b] = 0 }
+    g.long_edges.clear()
+    let (mhx, mhy, mhz) = (0.0f32, 0.0f32, 0.0f32)
+    for e in 0..ne {
+        let bx = g.boxes[e]
+        let hx = 0.5 * (bx.max_x - bx.min_x)
+        let hy = 0.5 * (bx.max_y - bx.min_y)
+        let hz = 0.5 * (bx.max_z - bx.min_z)
+        if !std.f32.is_finite(hx + hy + hz) || hx > half_cap || hy > half_cap || hz > half_cap {
+            g.is_long[e] = true
+            g.long_edges.push(e.to_u32())
+            continue
+        }
+        g.is_long[e] = false
+        if hx > mhx { mhx = hx }
+        if hy > mhy { mhy = hy }
+        if hz > mhz { mhz = hz }
+        let ix = spatial_cell_coord(0.5 * (bx.min_x + bx.max_x), inv_cell)
+        let iy = spatial_cell_coord(0.5 * (bx.min_y + bx.max_y), inv_cell)
+        let iz = spatial_cell_coord(0.5 * (bx.min_z + bx.max_z), inv_cell)
+        g.cx[e] = ix
+        g.cy[e] = iy
+        g.cz[e] = iz
+        let bucket = spatial_hash_cell(ix, iy, iz, g.mask)
+        g.counts[bucket] += 1
+    }
+    let start: u32 = 0
+    for b in 0..table_size {
+        let c = g.counts[b]
+        g.counts[b] = start
+        g.cursor[b] = start
+        start += c
+    }
+    g.counts[table_size] = start
+    g.cursor[table_size] = start
+    for e in 0..ne {
+        if g.is_long[e] { continue }
+        let bucket = spatial_hash_cell(g.cx[e], g.cy[e], g.cz[e], g.mask)
+        g.entries[g.cursor[bucket].to_u64()] = e.to_u32()
+        g.cursor[bucket] += 1
+    }
+    g.inv_cell = inv_cell
+    g.max_hx = mhx
+    g.max_hy = mhy
+    g.max_hz = mhz
+    true
+}
+
+/// Exact f64 closest-point parameters `(s, t)` in `[0, 1]^2` and squared
+/// distance between segments `p0..p1` and `q0..q1`.
+priv fn closest_segment_params(p0: V3, p1: V3, q0: V3, q1: V3) -> (f32, f32, f64) {
+    let eps: f64 = 1.0e-20
+    let d1x = p1.x.to_f64() - p0.x.to_f64()
+    let d1y = p1.y.to_f64() - p0.y.to_f64()
+    let d1z = p1.z.to_f64() - p0.z.to_f64()
+    let d2x = q1.x.to_f64() - q0.x.to_f64()
+    let d2y = q1.y.to_f64() - q0.y.to_f64()
+    let d2z = q1.z.to_f64() - q0.z.to_f64()
+    let rx = p0.x.to_f64() - q0.x.to_f64()
+    let ry = p0.y.to_f64() - q0.y.to_f64()
+    let rz = p0.z.to_f64() - q0.z.to_f64()
+    let a = d1x * d1x + d1y * d1y + d1z * d1z
+    let e = d2x * d2x + d2y * d2y + d2z * d2z
+    let f = d2x * rx + d2y * ry + d2z * rz
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= eps && e <= eps {
+        s = 0.0
+        t = 0.0
+    } else if a <= eps {
+        s = 0.0
+        t = std.num.clamp<f64>(f / e, 0.0, 1.0)
+    } else {
+        let c = d1x * rx + d1y * ry + d1z * rz
+        if e <= eps {
+            t = 0.0
+            s = std.num.clamp<f64>(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1x * d2x + d1y * d2y + d1z * d2z
+            let denom = a * e - b * b
+            if denom > 1.0e-12 * a * e {
+                s = std.num.clamp<f64>((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                s = 0.0
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = std.num.clamp<f64>(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = std.num.clamp<f64>((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    let dx = (rx + d1x * s) - d2x * t
+    let dy = (ry + d1y * s) - d2y * t
+    let dz = (rz + d1z * s) - d2z * t
+    (s.to_f32(), t.to_f32(), dx * dx + dy * dy + dz * dz)
+}
+
+/// Evaluate `((p1 - p0) x (q1 - q0)) . (q0 - p0)` in f64 at linear interpolation
+/// fraction `tau` in `[0, 1]` between previous and current substep poses.
+@inline
+priv fn interpolated_triple_product(
+    p0_prev: V3, p1_prev: V3, q0_prev: V3, q1_prev: V3,
+    p0_cur: V3, p1_cur: V3, q0_cur: V3, q1_cur: V3,
+    tau: f64,
+) -> f64 {
+    let omt = 1.0 - tau
+    let ax = p0_prev.x.to_f64() * omt + p0_cur.x.to_f64() * tau
+    let ay = p0_prev.y.to_f64() * omt + p0_cur.y.to_f64() * tau
+    let az = p0_prev.z.to_f64() * omt + p0_cur.z.to_f64() * tau
+    let e1x = (p1_prev.x.to_f64() * omt + p1_cur.x.to_f64() * tau) - ax
+    let e1y = (p1_prev.y.to_f64() * omt + p1_cur.y.to_f64() * tau) - ay
+    let e1z = (p1_prev.z.to_f64() * omt + p1_cur.z.to_f64() * tau) - az
+    let bx = q0_prev.x.to_f64() * omt + q0_cur.x.to_f64() * tau
+    let by = q0_prev.y.to_f64() * omt + q0_cur.y.to_f64() * tau
+    let bz = q0_prev.z.to_f64() * omt + q0_cur.z.to_f64() * tau
+    let e2x = (q1_prev.x.to_f64() * omt + q1_cur.x.to_f64() * tau) - bx
+    let e2y = (q1_prev.y.to_f64() * omt + q1_cur.y.to_f64() * tau) - by
+    let e2z = (q1_prev.z.to_f64() * omt + q1_cur.z.to_f64() * tau) - bz
+    let cx = e1y * e2z - e1z * e2y
+    let cy = e1z * e2x - e1x * e2z
+    let cz = e1x * e2y - e1y * e2x
+    cx * (bx - ax) + cy * (by - ay) + cz * (bz - az)
+}
+
+/// Cross product `(p1 - p0) x (q1 - q0)`, its squared norm, and `|e1|^2 * |e2|^2` in f64.
+@inline
+priv fn segment_cross_metrics(p0: V3, p1: V3, q0: V3, q1: V3) -> (f64, f64, f64, f64, f64) {
+    let e1x = p1.x.to_f64() - p0.x.to_f64()
+    let e1y = p1.y.to_f64() - p0.y.to_f64()
+    let e1z = p1.z.to_f64() - p0.z.to_f64()
+    let e2x = q1.x.to_f64() - q0.x.to_f64()
+    let e2y = q1.y.to_f64() - q0.y.to_f64()
+    let e2z = q1.z.to_f64() - q0.z.to_f64()
+    let cx = e1y * e2z - e1z * e2y
+    let cy = e1z * e2x - e1x * e2z
+    let cz = e1x * e2y - e1y * e2x
+    let cr2 = cx * cx + cy * cy + cz * cz
+    let l12 = (e1x * e1x + e1y * e1y + e1z * e1z) * (e2x * e2x + e2y * e2y + e2z * e2z)
+    (cx, cy, cz, cr2, l12)
+}
+
+/// Smooth IPC-style mollifier in `[0, 1]` damping nearly-parallel proximity
+/// contacts (`sin^2(theta) < 1e-3`) so edge normals cannot snap across parallel.
+@inline
+priv fn parallel_mollifier(cr2: f64, l12: f64) -> f32 {
+    let eps_x = EDGE_MOLLIFIER_SIN2 * l12
+    if !(eps_x > 1.0e-30) { return 0.0 }
+    if cr2 >= eps_x { return 1.0 }
+    let u = cr2 / eps_x
+    (-u * u + 2.0 * u).to_f32()
+}
+
+/// Safeguarded secant + bisection root of the cubic coplanarity function on
+/// `[0, 1]` given opposite-sign endpoints `f0` and `f1`.
+priv fn find_coplanar_fraction(
+    p0_prev: V3, p1_prev: V3, q0_prev: V3, q1_prev: V3,
+    p0_cur: V3, p1_cur: V3, q0_cur: V3, q1_cur: V3,
+    f0: f64, f1: f64,
+) -> f32 {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let flo = f0
+    let fhi = f1
+    let tau = std.num.clamp<f64>(flo / (flo - fhi), 0.0, 1.0)
+    let scale = std.f64.abs(f0) + std.f64.abs(f1)
+    for step in 0..8u32 {
+        let fm = interpolated_triple_product(
+            p0_prev, p1_prev, q0_prev, q1_prev,
+            p0_cur, p1_cur, q0_cur, q1_cur, tau,
+        )
+        if std.f64.abs(fm) <= 1.0e-9 * scale { break }
+        if (flo > 0.0 && fm > 0.0) || (flo < 0.0 && fm < 0.0) {
+            lo = tau
+            flo = fm
+        } else {
+            hi = tau
+            fhi = fm
+        }
+        if hi - lo < 1.0e-6 { break }
+        // Alternate secant and midpoint to guarantee rapid, bounded convergence.
+        if (step & 1) == 0 && std.f64.abs(flo - fhi) > 1.0e-30 {
+            let sec = lo + (hi - lo) * (flo / (flo - fhi))
+            tau = if sec > lo + 0.05 * (hi - lo) && sec < hi - 0.05 * (hi - lo) {
+                sec
+            } else {
+                0.5 * (lo + hi)
+            }
+        } else {
+            tau = 0.5 * (lo + hi)
+        }
+    }
+    tau.to_f32()
+}
+
+@inline
+priv fn XpbdWorld.visit_edge_cell(mut w: XpbdWorld, grid: EdgeGrid, ea: u64,
+    ba: EdgeBounds, nx: i32, ny: i32, nz: i32, same_cell: bool,
+    supported: [V3], state: SelfContactState) -> u32 {
+    let bucket = spatial_hash_cell(nx, ny, nz, grid.mask)
+    let lo = grid.counts[bucket].to_u64()
+    let hi = grid.counts[bucket + 1].to_u64()
+    if lo == hi { return 0 }
+    let hits: u32 = 0
+    for idx in lo..hi {
+        let eb = grid.entries[idx].to_u64()
+        if same_cell && eb <= ea { continue }
+        if !ba.overlaps(grid.boxes[eb]) { continue }
+        if grid.cx[eb] != nx || grid.cy[eb] != ny || grid.cz[eb] != nz { continue }
+        let (p0, p1) = if ea < eb { (ea, eb) } else { (eb, ea) }
+        if w.resolve_edge_pair(grid, p0, p1, supported, state) { hits += 1 }
+    }
+    hits
+}
+
+priv fn solve_xpbd_cloth_edges(mut w: XpbdWorld, max_cloth_r: f32,
+    topo_rebuilt: bool, supported: [V3], mut grid: EdgeGrid,
+    state: SelfContactState) -> u32 {
+    grid.sync_topology(w, topo_rebuilt)
+    if !grid.rebuild_boxes(w, max_cloth_r) { return 0 }
+    let ne = grid.edge_a.len()
+    let hits: u32 = 0
+    let (mhx, mhy, mhz) = (grid.max_hx, grid.max_hy, grid.max_hz)
+    let inv_cell = grid.inv_cell
+    // Visit only cells lexicographically >= `ea`'s own cell (and `eb > ea`
+    // inside the same cell): every overlapping regular pair is visited exactly
+    // once in canonical `(min, max)` order with half the cell lookups.
+    for ea in 0..ne {
+        if grid.is_long[ea] { continue }
+        let ba = grid.boxes[ea]
+        let (cax, cay, caz) = (grid.cx[ea], grid.cy[ea], grid.cz[ea])
+        let ix1 = spatial_cell_coord(ba.max_x + mhx, inv_cell)
+        let iy0 = spatial_cell_coord(ba.min_y - mhy, inv_cell)
+        let iy1 = spatial_cell_coord(ba.max_y + mhy, inv_cell)
+        let iz0 = spatial_cell_coord(ba.min_z - mhz, inv_cell)
+        let iz1 = spatial_cell_coord(ba.max_z + mhz, inv_cell)
+        let ix = cax
+        while ix <= ix1 {
+            let iy = if ix == cax { cay } else { iy0 }
+            while iy <= iy1 {
+                let iz = if ix == cax && iy == cay { caz } else { iz0 }
+                while iz <= iz1 {
+                    let same = ix == cax && iy == cay && iz == caz
+                    hits += w.visit_edge_cell(grid, ea, ba, ix, iy, iz, same, supported, state)
+                    iz += 1
+                }
+                iy += 1
+            }
+            ix += 1
+        }
+    }
+    // Check outlier-span edges against regular edges (via grid when small, else
+    // linear scan) and against later outlier edges in canonical `(min, max)` order.
+    let n_long = grid.long_edges.len()
+    for li in 0..n_long {
+        let el = grid.long_edges[li].to_u64()
+        let bl = grid.boxes[el]
+        if !std.f32.is_finite(bl.min_x + bl.max_x + bl.min_y + bl.max_y + bl.min_z + bl.max_z) { continue }
+        let ix0 = spatial_cell_coord(bl.min_x - mhx, inv_cell)
+        let ix1 = spatial_cell_coord(bl.max_x + mhx, inv_cell)
+        let iy0 = spatial_cell_coord(bl.min_y - mhy, inv_cell)
+        let iy1 = spatial_cell_coord(bl.max_y + mhy, inv_cell)
+        let iz0 = spatial_cell_coord(bl.min_z - mhz, inv_cell)
+        let iz1 = spatial_cell_coord(bl.max_z + mhz, inv_cell)
+        let cells = (ix1 - ix0 + 1).to_i64() * (iy1 - iy0 + 1).to_i64() * (iz1 - iz0 + 1).to_i64()
+        if cells <= MAX_EDGE_QUERY_CELLS && cells < ne.to_i64() {
+            let ix = ix0
+            while ix <= ix1 {
+                let iy = iy0
+                while iy <= iy1 {
+                    let iz = iz0
+                    while iz <= iz1 {
+                        hits += w.visit_edge_cell(grid, el, bl, ix, iy, iz, false, supported, state)
+                        iz += 1
+                    }
+                    iy += 1
+                }
+                ix += 1
+            }
+        } else {
+            for eo in 0..ne {
+                if grid.is_long[eo] || !bl.overlaps(grid.boxes[eo]) { continue }
+                let (p0, p1) = if el < eo { (el, eo) } else { (eo, el) }
+                if w.resolve_edge_pair(grid, p0, p1, supported, state) { hits += 1 }
+            }
+        }
+        for lj in (li + 1)..n_long {
+            let eo = grid.long_edges[lj].to_u64()
+            if !bl.overlaps(grid.boxes[eo]) { continue }
+            if w.resolve_edge_pair(grid, el, eo, supported, state) { hits += 1 }
+        }
+    }
+    hits
+}
+
+priv fn XpbdWorld.resolve_edge_pair(mut w: XpbdWorld, grid: EdgeGrid,
+    ea: u64, eb: u64, supported: [V3], state: SelfContactState) -> bool {
+    let a0 = grid.edge_a[ea].to_u64()
+    let a1 = grid.edge_b[ea].to_u64()
+    let b0 = grid.edge_a[eb].to_u64()
+    let b1 = grid.edge_b[eb].to_u64()
+    if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 { return false }
+
+    let pa0 = w.particles[a0]
+    let pa1 = w.particles[a1]
+    let pb0 = w.particles[b0]
+    let pb1 = w.particles[b1]
+    if !(pa0.inv_mass + pa1.inv_mass + pb0.inv_mass + pb1.inv_mass > 0.0) { return false }
+    if !(pa0.radius + pa1.radius > 0.0) || !(pb0.radius + pb1.radius > 0.0) { return false }
+    if pa0.body == pb0.body {
+        if particles_near_neighbors(w, a0, b0) || particles_near_neighbors(w, a0, b1) ||
+            particles_near_neighbors(w, a1, b0) || particles_near_neighbors(w, a1, b1) {
+            return false
+        }
+    }
+
+    let (cx1, cy1, cz1, cr1_2, l1_2) = segment_cross_metrics(pa0.pos, pa1.pos, pb0.pos, pb1.pos)
+    let (cx0, cy0, cz0, cr0_2, l0_2) = segment_cross_metrics(pa0.prev, pa1.prev, pb0.prev, pb1.prev)
+    let crossed = false
+    let s: f32 = 0.0
+    let t: f32 = 0.0
+    let n = v3(0.0, 1.0, 0.0)
+    let pen: f32 = 0.0
+    let ra: f32 = 0.0
+    let rb: f32 = 0.0
+
+    // Swept coplanarity crossing check: if consistently oriented edge-cross
+    // normals show opposite signed separation between prev and current poses,
+    // verify the segments actually meet within `min_d` at the coplanar instant.
+    if l0_2 > 1.0e-30 && l1_2 > 1.0e-30 &&
+        cr0_2 > EDGE_PARALLEL_SIN2 * l0_2 && cr1_2 > EDGE_PARALLEL_SIN2 * l1_2 &&
+        cx0 * cx1 + cy0 * cy1 + cz0 * cz1 > 0.0 {
+        let f0 = cx0 * (pb0.prev.x.to_f64() - pa0.prev.x.to_f64()) +
+                 cy0 * (pb0.prev.y.to_f64() - pa0.prev.y.to_f64()) +
+                 cz0 * (pb0.prev.z.to_f64() - pa0.prev.z.to_f64())
+        let f1 = cx1 * (pb0.pos.x.to_f64() - pa0.pos.x.to_f64()) +
+                 cy1 * (pb0.pos.y.to_f64() - pa0.pos.y.to_f64()) +
+                 cz1 * (pb0.pos.z.to_f64() - pa0.pos.z.to_f64())
+        if ((f0 > 0.0 && f1 < 0.0) || (f0 < 0.0 && f1 > 0.0)) &&
+            f0 * f0 > EDGE_SIDE_EPS * EDGE_SIDE_EPS * cr0_2 {
+            let inv_cr1 = 1.0 / std.f64.sqrt(cr1_2)
+            let s0 = f0
+            let s1 = f1 * inv_cr1
+            let tau = find_coplanar_fraction(
+                pa0.prev, pa1.prev, pb0.prev, pb1.prev,
+                pa0.pos, pa1.pos, pb0.pos, pb1.pos, f0, f1,
+            )
+            let p0c = pa0.prev.add(pa0.pos.sub(pa0.prev).mul(tau))
+            let p1c = pa1.prev.add(pa1.pos.sub(pa1.prev).mul(tau))
+            let q0c = pb0.prev.add(pb0.pos.sub(pb0.prev).mul(tau))
+            let q1c = pb1.prev.add(pb1.pos.sub(pb1.prev).mul(tau))
+            let (sc, tc, dc2) = closest_segment_params(p0c, p1c, q0c, q1c)
+            let rac = (1.0 - sc) * pa0.radius + sc * pa1.radius
+            let rbc = (1.0 - tc) * pb0.radius + tc * pb1.radius
+            let mdc = rac + rbc
+            let mdc64 = mdc.to_f64()
+            if sc > EDGE_CROSS_EPS && sc < 1.0 - EDGE_CROSS_EPS &&
+                tc > EDGE_CROSS_EPS && tc < 1.0 - EDGE_CROSS_EPS &&
+                dc2 <= mdc64 * mdc64 {
+                let sign: f64 = if s0 >= 0.0 { 1.0 } else { -1.0 }
+                let ux = (cx1 * inv_cr1 * sign).to_f32()
+                let uy = (cy1 * inv_cr1 * sign).to_f32()
+                let uz = (cz1 * inv_cr1 * sign).to_f32()
+                n = v3(ux, uy, uz)
+                s = sc
+                t = tc
+                ra = rac
+                rb = rbc
+                pen = mdc - (s1 * sign).to_f32()
+                crossed = true
+            }
+        }
+    }
+
+    if !crossed {
+        let (sp, tp, d2) = closest_segment_params(pa0.pos, pa1.pos, pb0.pos, pb1.pos)
+        // Skip endpoint-only contacts already handled by VV and VT.
+        if sp <= EDGE_INTERIOR_EPS || sp >= 1.0 - EDGE_INTERIOR_EPS ||
+            tp <= EDGE_INTERIOR_EPS || tp >= 1.0 - EDGE_INTERIOR_EPS {
+            return false
+        }
+        ra = (1.0 - sp) * pa0.radius + sp * pa1.radius
+        rb = (1.0 - tp) * pb0.radius + tp * pb1.radius
+        let min_d = ra + rb
+        let md64 = min_d.to_f64()
+        if !(d2 < md64 * md64) || !std.f64.is_finite(d2) { return false }
+        let moll = parallel_mollifier(cr1_2, l1_2)
+        if !(moll > 1.0e-4) { return false }
+        let ca = pa0.pos.mul(1.0 - sp).add(pa1.pos.mul(sp))
+        let cb = pb0.pos.mul(1.0 - tp).add(pb1.pos.mul(tp))
+        let diff = cb.sub(ca)
+        let d = std.f64.sqrt(d2).to_f32()
+        let dl = diff.length()
+        if dl > 1.0e-7 && std.f32.is_finite(dl) {
+            n = diff.mul(1.0 / dl)
+        } else if cr1_2 > 1.0e-30 {
+            let inv_cr1 = 1.0 / std.f64.sqrt(cr1_2)
+            let ca_prev = pa0.prev.mul(1.0 - sp).add(pa1.prev.mul(sp))
+            let cb_prev = pb0.prev.mul(1.0 - tp).add(pb1.prev.mul(tp))
+            let u = v3((cx1 * inv_cr1).to_f32(), (cy1 * inv_cr1).to_f32(), (cz1 * inv_cr1).to_f32())
+            n = if cb_prev.sub(ca_prev).dot(u) >= 0.0 { u } else { u.mul(-1.0) }
+        } else {
+            return false
+        }
+        s = sp
+        t = tp
+        pen = (min_d - d) * moll
+    }
+
+    if !(pen > 0.0) || !std.f32.is_finite(pen) || !vector_finite(n) { return false }
+    let u0 = 1.0 - s
+    let u1 = s
+    let v0 = 1.0 - t
+    let v1 = t
+    let neg_n = n.mul(-1.0)
+    let ca = pa0.pos.mul(u0).add(pa1.pos.mul(u1))
+    let cb = pb0.pos.mul(v0).add(pb1.pos.mul(v1))
+    let margin = pen + 1.0e-4
+    let (wa0, wa1) = if solid_blocks_self_point(w, ca, ra, margin, neg_n) ||
+        solid_blocks_self_point(w, pa0.pos.add(pa1.pos).mul(0.5), 0.5 * (pa0.radius + pa1.radius), margin, neg_n) {
+        (0.0f32, 0.0f32)
+    } else {
+        (
+            effective_self_inv_mass(w, a0, supported[a0], margin, neg_n),
+            effective_self_inv_mass(w, a1, supported[a1], margin, neg_n),
+        )
+    }
+    let (wb0, wb1) = if solid_blocks_self_point(w, cb, rb, margin, n) ||
+        solid_blocks_self_point(w, pb0.pos.add(pb1.pos).mul(0.5), 0.5 * (pb0.radius + pb1.radius), margin, n) {
+        (0.0f32, 0.0f32)
+    } else {
+        (
+            effective_self_inv_mass(w, b0, supported[b0], margin, n),
+            effective_self_inv_mass(w, b1, supported[b1], margin, n),
+        )
+    }
+    let denom = wa0 * u0 * u0 + wa1 * u1 * u1 + wb0 * v0 * v0 + wb1 * v1 * v1
+    if !(denom > 1.0e-18) {
+        wa0 = pa0.inv_mass
+        wa1 = pa1.inv_mass
+        wb0 = pb0.inv_mass
+        wb1 = pb1.inv_mass
+        denom = wa0 * u0 * u0 + wa1 * u1 * u1 + wb0 * v0 * v0 + wb1 * v1 * v1
+    }
+    if !(denom > 1.0e-18) || !std.f32.is_finite(denom) { return false }
+    let inv_d = 1.0 / denom
+    let ka0 = wa0 * u0 * inv_d
+    let ka1 = wa1 * u1 * inv_d
+    let kb0 = wb0 * v0 * inv_d
+    let kb1 = wb1 * v1 * inv_d
+    let max_k = std.num.max<f32>(std.num.max<f32>(ka0, ka1), std.num.max<f32>(kb0, kb1))
+    if max_k > MAX_BARY_GAIN {
+        let scale = MAX_BARY_GAIN / max_k
+        ka0 *= scale
+        ka1 *= scale
+        kb0 *= scale
+        kb1 *= scale
+    }
+
+    // Split-impulse: position-only separation plus inelastic normal velocity
+    // cancellation and per-material Coulomb friction (zero pen/h bounce).
+    let corr = n.mul(pen)
+    let dv = v3(0.0, 0.0, 0.0)
+    let va = pa0.vel.mul(u0).add(pa1.vel.mul(u1))
+    let vb = pb0.vel.mul(v0).add(pb1.vel.mul(v1))
+    let v_rel = vb.sub(va)
+    let vn = v_rel.dot(n)
+    if vn < 0.0 {
+        let jn = -vn
+        dv = n.mul(jn)
+        let fa = u0 * std.num.max<f32>(pa0.friction, 0.0) + u1 * std.num.max<f32>(pa1.friction, 0.0)
+        let fb = v0 * std.num.max<f32>(pb0.friction, 0.0) + v1 * std.num.max<f32>(pb1.friction, 0.0)
+        let mu = combine_self_friction(fa, fb, state.cfg_mu)
+        if mu > 0.0 {
+            let vt = v_rel.sub(n.mul(vn))
+            let vt_len = vt.length()
+            if vt_len > 1.0e-9 {
+                let dvt = if vt_len <= mu * jn { vt } else { vt.mul(mu * jn / vt_len) }
+                dv = dv.sub(dvt)
+                corr = corr.sub(dvt.mul(state.h))
+            }
+        }
+    }
+    if !vector_finite(corr) || !vector_finite(dv) { return false }
+
+    if ka0 > 0.0 {
+        w.particles[a0].pos = pa0.pos.sub(corr.mul(ka0))
+        w.particles[a0].vel = pa0.vel.sub(dv.mul(ka0))
+    }
+    if ka1 > 0.0 {
+        w.particles[a1].pos = pa1.pos.sub(corr.mul(ka1))
+        w.particles[a1].vel = pa1.vel.sub(dv.mul(ka1))
+    }
+    if kb0 > 0.0 {
+        w.particles[b0].pos = pb0.pos.add(corr.mul(kb0))
+        w.particles[b0].vel = pb0.vel.add(dv.mul(kb0))
+    }
+    if kb1 > 0.0 {
+        w.particles[b1].pos = pb1.pos.add(corr.mul(kb1))
+        w.particles[b1].vel = pb1.vel.add(dv.mul(kb1))
+    }
+    true
+}
