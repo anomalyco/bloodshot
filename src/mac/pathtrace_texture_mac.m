@@ -501,6 +501,13 @@ void bs_maps_set_mediums(id<MTLBuffer> buf) {
     if (layout && table) [layout setBuffer:buf offset:0 atIndex:MediumSlot];
 }
 
+bool bs_maps_has_null_mediums(void) {
+    if (!mediumBuf || mediumBuf.length < 2u * sizeof(uint32_t)) return false;
+    if (mediumBuf.storageMode == MTLStorageModePrivate) return true;
+    const uint32_t *hdr = (const uint32_t *)mediumBuf.contents;
+    return hdr && hdr[1] > 0u;
+}
+
 void bs_maps_set_light_tree(id<MTLBuffer> buf) {
     lightTreeBuf=buf;
     if (layout && table) [layout setBuffer:buf offset:0 atIndex:LightTreeSlot];

@@ -5,6 +5,9 @@
 
 #pragma GCC visibility push(hidden)
 
+// Defined in pathtrace_texture_mac.m; true when the bound mediums buffer holds any ior == 1 instance.
+bool bs_maps_has_null_mediums(void);
+
 NSString *bs_trace_resolve(void) {
     static const char k_msl[] = {
 #embed "shaders/pathtrace_resolve.metal.inc"
@@ -129,11 +132,13 @@ static const char k_oidn_msl[] =
     "    }\n"
     "    // Bypass OIDN only for full-coverage, noise-free, finite-depth primary-hit emitters:\n"
     "    // - a.w < -0.999 and g.xyz == 0 reject partial-coverage AA/DOF surface edges and volume hits;\n"
-    "    // - 0 < g.w < 10000 rejects sky misses and rays that crossed an open-air Medium3D (even unlit,\n"
-    "    //   since guide.depth stays at the 60000 m sentinel whenever depth > 0);\n"
-    "    // - !mist rejects lit Medium3D scenes; !any(f > 0) rejects stochastic front glints;\n"
+    "    // - 0 < g.w < 10000 rejects sky misses and pixels with a scattered volume sample;\n"
+    "    // - allowBypass is cleared on the host for lit media (mist) and any open-air ior == 1 Medium3D\n"
+    "    //   (even unlit), because rays transmitting straight through a null medium record a finite\n"
+    "    //   guide.depth (aired + hit.distance) and zero sample variance when all samples transmit;\n"
+    "    // - !any(f > 0) rejects stochastic front glints;\n"
     "    // - sample variance (alpha) <= 1e-4 * mean2 (<= 1% relative std error) rejects noisy\n"
-    "    //   emitter-vs-emitter DOF/motion-blur edges, thermal/cryo scatter, and faint alpha cards.\n"
+    "    //   multi-sample emitter edges, thermal/cryo scatter, and faint alpha cards (0 at 1 spp).\n"
     "    const float mean2 = dot(lit, lit) * (1.0f / 3.0f);\n"
     "    const bool bypass = allowBypass && centerEmitter && a.w < -0.999f &&\n"
     "        all(isfinite(g)) && dot(g.xyz, g.xyz) < 1e-8f && g.w > 0.0f && g.w < 10000.0f &&\n"
@@ -309,7 +314,8 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
         bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: invalid texture or dimensions");
         return nil;
     }
-    return oidn_run(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, true, err, cap);
+    const bool bypass = !mist && !bs_maps_has_null_mediums();
+    return oidn_run(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, bypass, err, cap);
 }
 
 id<MTLCommandBuffer> bs_oidn_filter_rgba16f(id<MTLCommandBuffer> cb, id<MTLTexture> src,
