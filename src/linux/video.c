@@ -189,7 +189,15 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
       m->w * m->h > 8192 * 4320 || s->duration <= 0 || s->nb_frames <= 0 ||
       s->nb_frames > MAX_PICTURES)
     return false;
-  m->index = calloc(s->nb_frames, sizeof(Stamp));
+  // After mov_fix_index applies an edit list (elst), the stream index holds the
+  // exact packets av_read_frame emits (including AV_PKT_FLAG_DISCARD pre-roll
+  // and post-roll, excluding whole trimmed GOPs), while s->nb_frames keeps the
+  // raw stsz count. Fall back to s->nb_frames only when no index was built.
+  int nidx = avformat_index_get_entries_count(s);
+  uint64_t expected = nidx > 0 ? (uint64_t)nidx : (uint64_t)s->nb_frames;
+  if (expected > MAX_PICTURES)
+    return false;
+  m->index = calloc(expected, sizeof(Stamp));
   m->packet = av_packet_alloc();
   m->frame = av_frame_alloc();
   m->decoder = avcodec_alloc_context3(codec);
@@ -202,20 +210,30 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   for (unsigned i = 0; i < m->input->nb_streams; i++)
     if ((int)i != m->stream)
       m->input->streams[i]->discard = AVDISCARD_ALL;
+  uint64_t read = 0;
+  bool has_key = false;
   while ((result = av_read_frame(m->input, m->packet)) >= 0) {
     AVPacket *pkt = m->packet;
     if (pkt->stream_index == m->stream) {
-      if (m->count >= (uint64_t)s->nb_frames || pkt->pts == AV_NOPTS_VALUE ||
+      if (read >= expected || pkt->pts == AV_NOPTS_VALUE ||
           pkt->flags & AV_PKT_FLAG_CORRUPT || pkt->pos < 0 ||
           (uint64_t)pkt->size > file_size ||
           (uint64_t)pkt->pos > file_size - (uint64_t)pkt->size)
         return false;
-      if (!(pkt->flags&AV_PKT_FLAG_KEY)) m->inter=true;
-      m->index[m->count++].pts = pkt->pts;
+      read++;
+      if (pkt->flags & AV_PKT_FLAG_KEY) has_key = true;
+      else m->inter = true;
+      // Drop edit-list pre-roll and post-roll packets from the visible index;
+      // libavformat retains them in its seek index so decode() still seeks to
+      // and feeds any preceding sync sample.
+      if (!(pkt->flags & AV_PKT_FLAG_DISCARD)) {
+        if (!has_key) return false;
+        m->index[m->count++].pts = pkt->pts;
+      }
     }
     av_packet_unref(pkt);
   }
-  if (result != AVERROR_EOF || m->count != (uint64_t)s->nb_frames)
+  if (result != AVERROR_EOF || read != expected || !m->count)
     return false;
   qsort(m->index, m->count, sizeof(Stamp), order);
   AVRational ns = {1, 1000000000};
@@ -338,6 +356,8 @@ static bool decode(Movie *m, unsigned i) {
   for (;;) {
     int status = avcodec_receive_frame(m->decoder, f);
     if (!status) {
+      if (f->flags & AV_FRAME_FLAG_DISCARD)
+        continue;
       if (f->best_effort_timestamp < pts) {
         prefetch(m,i);
         continue;
