@@ -1,0 +1,209 @@
+/// Fast CPU transform checks for `Scene3D` draw records during `--lint`.
+///
+/// Mirrors MetalRT (`src/mac/pathtrace_mac.m` and `src/mac/pathtrace_internal.h`)
+/// and the portable tracer (`src/linux/trace/scene.c`) so singular or
+/// non-invertible open, close, and mid-shutter transforms fail during CPU
+/// verification instead of reporting `CLEAN` and failing during GPU preparation.
+namespace bloodshot
+
+priv const TRANSFORM_DET_MIN_F32: f32 = 1.0e-12
+priv const TRANSFORM_DET_MIN_F64: f64 = 1.0e-12
+priv const TRANSFORM_ROOT_EPS: f64 = 1.0e-18
+priv const TRANSFORM_SRT_SCALE_MIN: f32 = 1.0e-8
+priv const TRANSFORM_SRT_SHEAR_MAX: f32 = 1.0e-2
+priv const TRANSFORM_MOTION_SLOT: u64 = INST_CLOSE + 15
+priv const TRANSFORM_FIRE_SLOT: u64 = INST_CLOSE + 3
+priv const TRANSFORM_MOTION_SRT: f32 = 3.0
+
+priv fn basis_det_f32(p: [f32], at: u64) -> f32 {
+    let x0 = p[at]
+    let x1 = p[at + 1]
+    let x2 = p[at + 2]
+    let y0 = p[at + 4]
+    let y1 = p[at + 5]
+    let y2 = p[at + 6]
+    let z0 = p[at + 8]
+    let z1 = p[at + 9]
+    let z2 = p[at + 10]
+    let cx = y1 * z2 - y2 * z1
+    let cy = y2 * z0 - y0 * z2
+    let cz = y0 * z1 - y1 * z0
+    x0 * cx + x1 * cy + x2 * cz
+}
+
+priv fn basis_col_f64(p: [f32], at: u64) -> (f64, f64, f64) {
+    (p[at].to_f64(), p[at + 1].to_f64(), p[at + 2].to_f64())
+}
+
+priv fn triple_product_f64(x: (f64, f64, f64), y: (f64, f64, f64), z: (f64, f64, f64)) -> f64 {
+    let cx = y.1 * z.2 - y.2 * z.1
+    let cy = y.2 * z.0 - y.0 * z.2
+    let cz = y.0 * z.1 - y.1 * z.0
+    x.0 * cx + x.1 * cy + x.2 * cz
+}
+
+/// Rejects any moving basis whose linear shutter interpolation `det(A + t*(B - A))`
+/// flips sign or drops to or below `1e-12` anywhere in `t` in `[0, 1]`, matching
+/// `motion_basis_invertible` in `src/mac/pathtrace_mac.m`.
+priv fn motion_basis_invertible(p: [f32], open_at: u64, close_at: u64) -> bool {
+    let ax = basis_col_f64(p, open_at)
+    let ay = basis_col_f64(p, open_at + 4)
+    let az = basis_col_f64(p, open_at + 8)
+    let bx = basis_col_f64(p, close_at)
+    let by = basis_col_f64(p, close_at + 4)
+    let bz = basis_col_f64(p, close_at + 8)
+    let dx = (bx.0 - ax.0, bx.1 - ax.1, bx.2 - ax.2)
+    let dy = (by.0 - ay.0, by.1 - ay.1, by.2 - ay.2)
+    let dz = (bz.0 - az.0, bz.1 - az.1, bz.2 - az.2)
+    let f = triple_product_f64(ax, ay, az)
+    let end = triple_product_f64(bx, by, bz)
+    if !(std.f64.abs(f) > TRANSFORM_DET_MIN_F64 && std.f64.abs(end) > TRANSFORM_DET_MIN_F64
+        && f * end > 0.0 && std.f64.is_finite(f + end)) {
+        return false
+    }
+    let r = triple_product_f64(dx, dy, dz)
+    let c1 = triple_product_f64(dx, ay, az) + triple_product_f64(ax, dy, az) + triple_product_f64(ax, ay, dz)
+    let q = end - f - r - c1
+    let roots: [f64; 2] = [0.0, 0.0]
+    let nroots: u64 = 0
+    if std.f64.abs(r) > TRANSFORM_ROOT_EPS {
+        let disc = q * q - 3.0 * r * c1
+        if disc >= 0.0 {
+            let s = std.f64.sqrt(disc)
+            let signed_s = if q < 0.0 { -s } else { s }
+            let t1 = (-q - signed_s) / (3.0 * r)
+            roots[0] = t1
+            nroots = 1
+            if std.f64.abs(t1) > TRANSFORM_ROOT_EPS {
+                roots[1] = c1 / (3.0 * r * t1)
+                nroots = 2
+            } else if std.f64.abs(q) > TRANSFORM_ROOT_EPS {
+                roots[1] = -2.0 * q / (3.0 * r)
+                nroots = 2
+            }
+        }
+    } else if std.f64.abs(q) > TRANSFORM_ROOT_EPS {
+        roots[0] = -c1 / (2.0 * q)
+        nroots = 1
+    }
+    for i in 0..nroots {
+        let t = roots[i]
+        if t > 0.0 && t < 1.0 {
+            let det = f + t * (c1 + t * (q + t * r))
+            if !(det * f > 0.0 && std.f64.abs(det) > TRANSFORM_DET_MIN_F64) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns the handedness sign (`-1.0` or `1.0`) when a 3x3 basis is non-degenerate
+/// and orthogonal within `bs_srt_decompose`'s tolerance, or `.None` otherwise.
+priv fn orthogonal_basis_sign(p: [f32], at: u64) -> Option<f32> {
+    let x0 = p[at]
+    let x1 = p[at + 1]
+    let x2 = p[at + 2]
+    let y0 = p[at + 4]
+    let y1 = p[at + 5]
+    let y2 = p[at + 6]
+    let z0 = p[at + 8]
+    let z1 = p[at + 9]
+    let z2 = p[at + 10]
+    let sx = std.f32.sqrt(x0 * x0 + x1 * x1 + x2 * x2)
+    let sy = std.f32.sqrt(y0 * y0 + y1 * y1 + y2 * y2)
+    let sz = std.f32.sqrt(z0 * z0 + z1 * z1 + z2 * z2)
+    if !(sx > TRANSFORM_SRT_SCALE_MIN && sy > TRANSFORM_SRT_SCALE_MIN
+        && sz > TRANSFORM_SRT_SCALE_MIN && std.f32.is_finite(sx + sy + sz)) {
+        return .None
+    }
+    let c0x = x0 / sx
+    let c0y = x1 / sx
+    let c0z = x2 / sx
+    let c1x = y0 / sy
+    let c1y = y1 / sy
+    let c1z = y2 / sy
+    let c2x = z0 / sz
+    let c2y = z1 / sz
+    let c2z = z2 / sz
+    let d01 = c0x * c1x + c0y * c1y + c0z * c1z
+    let d12 = c1x * c2x + c1y * c2y + c1z * c2z
+    let d02 = c0x * c2x + c0y * c2y + c0z * c2z
+    if std.f32.abs(d01) > TRANSFORM_SRT_SHEAR_MAX
+        || std.f32.abs(d12) > TRANSFORM_SRT_SHEAR_MAX
+        || std.f32.abs(d02) > TRANSFORM_SRT_SHEAR_MAX {
+        return .None
+    }
+    let det = c0x * (c1y * c2z - c1z * c2y)
+        + c0y * (c1z * c2x - c1x * c2z)
+        + c0z * (c1x * c2y - c1y * c2x)
+    .Some(if det < 0.0 { -1.0 } else { 1.0 })
+}
+
+/// Mirrors MetalRT's `moving` TLAS predicate: when any mesh deforms or any draw
+/// carries endpoint motion, every draw record is validated as a motion instance.
+priv fn scene3d_has_motion(p: [f32], count: u64, spans: [u32]) -> bool {
+    let mesh_count = spans.len() / 4
+    for m in 0..mesh_count {
+        if (spans[m * 4 + 1] & SPAN_MOVING) != 0u32 { return true }
+    }
+    let pyro = false
+    let leaf = false
+    let limit = mesh_count.to_f64()
+    for k in 0..count {
+        let base = CAM_WORDS + k * INST_WORDS
+        if p[base + TRANSFORM_MOTION_SLOT] > 0.0 { return true }
+        let kind = p[base + INST_KIND]
+        if kind == DRAW_KIND_LENS { continue }
+        if kind != DRAW_KIND_FOG {
+            let idf = p[base + INST_MESH]
+            if std.f32.is_finite(idf) && idf >= 0.0 && std.f32.floor(idf) == idf && idf.to_f64() < limit {
+                let mesh = idf.to_u64()
+                if (spans[mesh * 4 + 1] & SPAN_GROOM) != 0u32 { return true }
+            }
+        }
+        if kind == DRAW_KIND_PLUME && p[base + PLUME_RESOLUTION] > 0.0 { pyro = true }
+        if kind == DRAW_KIND_INSTANCE && p[base + TRANSFORM_FIRE_SLOT] == 4.0 { leaf = true }
+    }
+    pyro && leaf
+}
+
+/// Rejects singular `Scene3D` open transforms and non-invertible or invalid
+/// moving-instance transforms using MetalRT's exact determinant and SRT rules.
+priv fn check_scene3d_transforms(scene: Scene3D, spans: [u32], frame: u64) fails { Error } {
+    let n = scene.params.len()
+    if n < CAM_WORDS || (n - CAM_WORDS) % INST_WORDS != 0 { return }
+    let count = (n - CAM_WORDS) / INST_WORDS
+    let p = scene.params.view_of()
+    let moving = scene3d_has_motion(p, count, spans)
+    for k in 0..count {
+        let base = CAM_WORDS + k * INST_WORDS
+        let det = basis_det_f32(p, base)
+        if !(std.f32.abs(det) >= TRANSFORM_DET_MIN_F32) {
+            fail err(
+                ErrorKind.Verify,
+                "frame $frame: singular Scene3D transform (object $k: det=$det)",
+            )
+        }
+        if moving {
+            let close_at = base + INST_CLOSE
+            if p[base + TRANSFORM_MOTION_SLOT] == TRANSFORM_MOTION_SRT {
+                let ok = match (orthogonal_basis_sign(p, base), orthogonal_basis_sign(p, close_at)) {
+                    (.Some(g0), .Some(g1)) => g0 == g1
+                    _ => false
+                }
+                if !ok {
+                    fail err(
+                        ErrorKind.Verify,
+                        "frame $frame: Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness (object $k)",
+                    )
+                }
+            } else if !motion_basis_invertible(p, base, close_at) {
+                fail err(
+                    ErrorKind.Verify,
+                    "frame $frame: singular Scene3D motion transform (object $k)",
+                )
+            }
+        }
+    }
+}
