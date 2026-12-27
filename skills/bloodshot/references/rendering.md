@@ -57,7 +57,7 @@ BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_QUALITY=balanced \
   ./target/celadon --stills target/oidn --at f56,f57,f58
 ```
 
-Quality is `fast`, `balanced` or `high` (default). Auxiliary albedo and normal guides use `clean` by default. Try `prefilter` for noisy guides, or `noisy` to mark them as such. The shared Metal queue can run filters asynchronously when supported. Look for `async=1`; separate `oidn_init_ms` from `oidn_exec_ms`. Logging can synchronize work, so remeasure without diagnostics.
+Quality is `fast`, `balanced` or `high` (default). Auxiliary albedo and normal guides use `clean` by default. Try `prefilter` for noisy guides — including smooth solid glass (`denoise_passes: 0` OIDN `guideChain`) looking into a scattering liquid, where it cuts guide speckle sharply while keeping glass rims crisp — or `noisy` to mark them as such. The shared Metal queue can run filters asynchronously when supported. Look for `async=1`; separate `oidn_init_ms` from `oidn_exec_ms`. Logging can synchronize work, so remeasure without diagnostics.
 
 ## Measure two pictures
 

@@ -126,6 +126,7 @@ typedef struct {
 bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *spec, char *err, size_t cap);
 bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *spec, char *err, size_t cap);
 void bs_aether_get_textures(id<MTLTexture> __strong *outDir, id<MTLTexture> __strong *outMaj, float *outMajMax);
+bool bs_aether_get_maj_bounds(uint32_t outBounds[6]);
 NSString *bs_aether_r5_msl(void);
 bool bs_aether_r5_init(id<MTLLibrary> lib, const BsFireBox *box, char *err, size_t cap);
 bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *spec, char *err, size_t cap);

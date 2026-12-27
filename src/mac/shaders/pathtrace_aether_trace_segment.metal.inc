@@ -8,6 +8,8 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     float3 boxC = pd.center.xyz, boxE = pd.extent.xyz;
     float3 uvp = ae_box_uv(boxC, boxE, wp);
     if (any(uvp < 0.f) || any(uvp > 1.f)) return;
+    keep *= ae_box_feather(uvp, pd.extent.w);
+    if (keep <= 0.f) return;
     uint base = idx * kPlumeTexPerSlot;
     uint tflags = pd.meta.x;
     int mode = int(pd.mode.x + 0.5f);
@@ -200,7 +202,9 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
     float tAll0 = INFINITY, tAll1 = 0.0f;
     for (uint i = 0u; i < count; ++i) {
         device const PlumeGpuDesc &pd = tbl->slot[i];
-        float2 ch = ae_box_chord(pd.center.xyz, pd.extent.xyz, r.origin, r.direction, end);
+        float2 ch = pd.activeCenter.w > 0.5f
+            ? ae_box_chord(pd.activeCenter.xyz, pd.activeExtent.xyz, r.origin, r.direction, end)
+            : float2(0.f);
         chords[i] = ch;
         if (ch.y > ch.x) {
             hitMask |= 1u << i;
@@ -247,7 +251,12 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
         uint maxSteps = inCold ? 384u : 256u;
         float dsBase = max(active ? segCell * 0.75f : segLen, segLen / float(maxSteps));
         float tc = t;
-        [[unroll(1)]] for (uint sub = 0u; sub < maxSteps && tc < tNext && T > 0.0005f; ++sub) {
+        uint sub = 0u;
+        [[unroll(1)]] for (uint it = 0u; it < maxSteps + 256u && sub < maxSteps && tc < tNext && T > 0.0005f; ++it) {
+            if (!inCold) {
+                float tSkip = ae_multi_empty_exit(bank, tbl, active, r.origin, r.direction, tc, tNext);
+                if (tSkip > tc) { tc = tSkip; continue; }
+            }
             float ds = min(tNext - tc, dsBase);
             if (inCold) {
                 float cw = cryo_step(q, r.origin + r.direction * tc, q.width + tc * pitch, ds);
@@ -289,6 +298,7 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
                 T *= tr;
             }
             tc += ds;
+            ++sub;
         }
         t = tNext;
     }

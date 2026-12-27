@@ -111,7 +111,8 @@ kernel void ae_build_density_mip(Grid volume [[texture(0)]], Output dMip [[textu
 }
 
 kernel void ae_build_majorant(Grid dMip [[texture(0)]], texture3d<half, access::write> maj [[texture(1)]],
-                              constant uint &flags [[buffer(0)]],uint3 i [[thread_position_in_grid]]) {
+                              constant uint &flags [[buffer(0)]], device atomic_uint *bounds [[buffer(2)]],
+                              uint3 i [[thread_position_in_grid]]) {
     uint3 md = uint3(maj.get_width(), maj.get_height(), maj.get_depth());
     if (any(i >= md)) return;
     int3 fd = int3(dMip.get_width(), dMip.get_height(), dMip.get_depth());
@@ -126,7 +127,16 @@ kernel void ae_build_majorant(Grid dMip [[texture(0)]], texture3d<half, access::
         mx = max(mx, v.y);
         mn = min(mn, v.z);
     }
-    maj.write(half4(half(min(float(mx) * 1.002f, 65504.0f)), mn, 0.0h, 0.0h), i);
+    half outMx = half(min(float(mx) * 1.002f, 65504.0f));
+    maj.write(half4(outMx, mn, 0.0h, 0.0h), i);
+    if (float(outMx) > 1e-5f) {
+        atomic_fetch_min_explicit(&bounds[0], i.x, memory_order_relaxed);
+        atomic_fetch_min_explicit(&bounds[1], i.y, memory_order_relaxed);
+        atomic_fetch_min_explicit(&bounds[2], i.z, memory_order_relaxed);
+        atomic_fetch_max_explicit(&bounds[3], i.x, memory_order_relaxed);
+        atomic_fetch_max_explicit(&bounds[4], i.y, memory_order_relaxed);
+        atomic_fetch_max_explicit(&bounds[5], i.z, memory_order_relaxed);
+    }
 }
 
 // 6. Source-Separated Hot/Cold Spectral Mip-SH-Diffusion (R2) & R1/R4 Prepass

@@ -49,7 +49,7 @@ constant uint kPlumeFlagEmbers = 1u << 4;
 
 struct PlumeGpuDesc {
     float4 center;   // world box center xyz, 1
-    float4 extent;   // world box half-size xyz, 0
+    float4 extent;   // world box half-size xyz, feather (0..1)
     float4 mode;     // render_mode, solver_flags, max_bounces, majorant_max
     float4 albedo;   // spectral omega0 rgb, hg anisotropy g
     float4 optics;   // droplet_um, curl_detail, extinction_scale, time_s
@@ -62,14 +62,16 @@ struct PlumeGpuDesc {
     float4 pt1Pos;   // secondary point light xyz, softening2
     float4 pt1Flux;  // secondary point light flux rgb, pad
     uint4 meta;      // x = texFlags, y = emberOffset, z = emberCount, w = pad
+    float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
+    float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
 };
-static_assert(sizeof(PlumeGpuDesc) == 224 && alignof(PlumeGpuDesc) == 16, "PlumeGpuDesc ABI");
+static_assert(sizeof(PlumeGpuDesc) == 256 && alignof(PlumeGpuDesc) == 16, "PlumeGpuDesc ABI");
 
 struct PlumeTable {
     uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     PlumeGpuDesc slot[16];
 };
-static_assert(sizeof(PlumeTable) == 16 + 16 * 224, "PlumeTable ABI");
+static_assert(sizeof(PlumeTable) == 16 + 16 * 256, "PlumeTable ABI");
 
 // Compact lighting/optics slice shared by single-plume and multi-plume trackers
 // so callers never copy the 1 KB scene-wide exclusion-box array by value.
@@ -105,6 +107,40 @@ inline float2 ae_box_chord(float3 center, float3 extent, float3 p, float3 d, flo
 }
 inline float3 ae_box_uv(float3 center, float3 extent, float3 p) {
     return .5f + .5f * (p - center) / extent;
+}
+// Matches AirBox3D.feather in pathtrace_air_medium.metal.inc: smoothstep over
+// the outer feather fraction of each half-width across all 6 domain faces.
+inline float ae_box_feather(float3 uvp, float feather) {
+    if (!(feather > 0.f)) return 1.f;
+    float3 rim = 1.f - abs(2.f * uvp - 1.f);
+    float3 f = smoothstep(float3(0.f), float3(feather), rim);
+    return f.x * f.y * f.z;
+}
+// Return the earliest exit t of the current empty majorant brick when every
+// plume in active is grid-backed and empty at tc; otherwise return tc.
+inline float ae_multi_empty_exit(device const MapBank &bank, device const PlumeTable *tbl,
+                                 uint active, float3 ro, float3 rd, float tc, float tNext) {
+    float eps = max(1e-6f, abs(tc) * 1e-6f);
+    float3 wp = ro + rd * (tc + min(eps, 0.25f * (tNext - tc)));
+    float tExit = tNext;
+    for (uint bits = active; bits; bits &= bits - 1u) {
+        uint i = ctz(bits);
+        device const PlumeGpuDesc &pd = tbl->slot[i];
+        if (int(pd.mode.x + 0.5f) == 0 || (pd.meta.x & kPlumeFlagMaj) == 0u) return tc;
+        float3 boxC = pd.center.xyz, boxE = pd.extent.xyz;
+        float3 uvp = ae_box_uv(boxC, boxE, wp);
+        if (any(uvp < 0.f) || any(uvp > 1.f)) return tc;
+        ThermalGrid maj = bank.plumeTex[i * kPlumeTexPerSlot + 3u];
+        int3 md = int3(maj.get_width(), maj.get_height(), maj.get_depth());
+        int3 mc = clamp(int3(uvp * float3(md)), int3(0), md - 1);
+        if (float(maj.read(uint3(mc)).x) > 1e-5f) return tc;
+        float3 csz = (2.f * boxE) / float3(md);
+        float3 nextB = (float3(mc) + select(float3(0.f), float3(1.f), rd >= 0.f)) * csz + (boxC - boxE);
+        float3 safeD = select(rd, float3(1.f), abs(rd) <= 1e-8f);
+        float3 tx = select(float3(INFINITY), (nextB - ro) / safeD, abs(rd) > 1e-8f);
+        tExit = min(tExit, min(tx.x, min(tx.y, tx.z)));
+    }
+    return tExit > tc + eps ? min(tNext, tExit) : tc;
 }
 
 using AeLut = texture3d<float,access::sample>;
@@ -163,16 +199,20 @@ float thermal_shadow(ThermalGrid map, constant Camera &cam, float3 p, float3 d, 
     return exp(-mass * step);
 }
 
-inline float thermal_shadow_box(ThermalGrid map, float3 center, float3 extent,
+inline float thermal_shadow_box(ThermalGrid map, device const PlumeGpuDesc &pd,
                                 float3 p, float3 d, float end, float time, float u) {
-    float2 range = ae_box_chord(center, extent, p, d, end);
+    if (pd.activeCenter.w <= 0.5f) return 1.f;
+    float2 range = ae_box_chord(pd.activeCenter.xyz, pd.activeExtent.xyz, p, d, end);
     if (range.y <= range.x) return 1.f;
+    float3 center = pd.center.xyz, extent = pd.extent.xyz;
+    float feather = pd.extent.w;
     float step = (range.y - range.x) / 36.f;
     float3 a = ae_box_uv(center, extent, p + d * (range.x + step * u));
     float3 delta = .5f * step * d / extent;
     float mass = 0.f;
     [[unroll(1)]] for (int i = 0; i < 36; ++i) {
-        mass += thermal_at(map, a + float(i) * delta, time).a;
+        float3 uv = a + float(i) * delta;
+        mass += thermal_at(map, uv, time).a * ae_box_feather(uv, feather);
         if (mass * step > 9.2f) return 0.f;
     }
     return exp(-mass * step);
@@ -186,8 +226,7 @@ inline float thermal_shadow_all(device const MapBank &bank, ThermalGrid hot, con
     float tr = 1.f;
     [[unroll(1)]] for (uint i = 0u; i < n; ++i) {
         device const PlumeGpuDesc &pd = tbl->slot[i];
-        tr *= thermal_shadow_box(bank.plumeTex[i * kPlumeTexPerSlot], pd.center.xyz, pd.extent.xyz,
-                                 p, d, end, time, u);
+        tr *= thermal_shadow_box(bank.plumeTex[i * kPlumeTexPerSlot], pd, p, d, end, time, u);
         if (tr < 1e-4f) return 0.f;
     }
     return tr;
