@@ -1,0 +1,484 @@
+/// Public data types, configuration, material presets, colliders, telemetry,
+/// and `XpbdWorld` storage for the unified small-steps XPBD solver
+/// (Macklin, Müller & Chentanez 2016; Macklin et al. 2019).
+///
+/// Covers arbitrary triangle-mesh cloth (stretch, signed dihedral bending with
+/// plastic yield, deterministic tearing, spatial-hash self-collision, Coulomb
+/// friction, aerodynamic lift/drag), tetrahedral softbodies (signed-volume
+/// hydrostatic + optional Stable Neo-Hookean deviatoric + edge constraints),
+/// and discrete elastic rods (stretch, bend, twist).
+///
+/// All quantities use SI units in right-handed Y-up space (m, kg, s, Pa, N, rad).
+namespace bloodshot
+
+/// Long-lived configuration for `XpbdWorld` (56 bytes, `Copy`).
+@derive(Copy)
+pub struct XpbdConfig {
+    /// Body acceleration (m/s^2).
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Substeps per `XpbdWorld.step` call (clamped to `>= 1`).
+    /// Small-steps XPBD prefers many substeps with 1–2 solver iterations.
+    pub substeps: u32 = 12
+    /// Gauss-Seidel constraint iterations per substep (clamped to `>= 1`).
+    pub solver_iters: u32 = 1
+    /// Linear velocity damping rate (1/s).
+    pub damping: f32 = 0.02
+    /// Ambient air density for aerodynamic lift and drag (kg/m^3; `0` disables).
+    pub air_density: f32 = 1.225
+    /// Enable deterministic spatial-hash particle-thickness self-collision.
+    pub self_collision: bool = true
+    /// Coulomb friction coefficient for self-collision contacts.
+    pub self_friction: f32 = 0.25
+    /// Per-particle speed clamp for numerical safety (m/s).
+    pub max_speed: f32 = 60.0
+    /// Maximum cloth seam tears allowed in a single `step` call.
+    pub max_tears_per_step: u32 = 32
+    /// Deterministic seed for turbulent wind-gust phases (zero wall-clock entropy).
+    pub seed: u64 = 0x9e37_79b9_7f4a_7c15
+}
+
+/// Physical parameters for a triangle-mesh cloth body (44 bytes, `Copy`).
+@derive(Copy)
+pub struct ClothMaterial {
+    /// Areal mass density (kg/m^2).
+    pub density: f32 = 0.15
+    /// Full collision thickness / diameter (m).
+    pub thickness: f32 = 0.004
+    /// Edge stretch compliance `alpha` (m/N; smaller is stiffer).
+    pub stretch_compliance: f32 = 1.0e-5
+    /// Diagonal shear-edge compliance on grids (m/N).
+    pub shear_compliance: f32 = 1.0e-4
+    /// Inverse flexural rigidity `1 / D` (1 / (N*m)); scaled per hinge by
+    /// discrete-shells `A_diamond / (3 * |e|^2)` for mesh independence.
+    pub bend_compliance: f32 = 200.0
+    /// Elastic dihedral bend threshold (rad); values `> pi` disable plastic yield.
+    pub plastic_yield_rad: f32 = 3.2
+    /// Fraction in `[0, 1]` of excess bend angle absorbed into rest angle per substep.
+    pub plastic_creep: f32 = 0.0
+    /// Fractional elongation `(len - rest) / rest` that triggers tearing (`<= 0` disables).
+    pub tear_strain: f32 = 0.0
+    /// Aerodynamic drag coefficient `C_d`.
+    pub drag: f32 = 1.1
+    /// Aerodynamic lift coefficient `C_l`.
+    pub lift: f32 = 0.35
+    /// Surface Coulomb friction coefficient.
+    pub friction: f32 = 0.35
+}
+
+/// Lightweight, supple silk with low bending stiffness and brisk aero lift.
+pub fn ClothMaterial.silk() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.07, thickness: 0.003,
+        stretch_compliance: 1.5e-5, shear_compliance: 2.5e-4, bend_compliance: 80000.0,
+        plastic_yield_rad: 3.2, plastic_creep: 0.0, tear_strain: 0.0,
+        drag: 1.25, lift: 0.55, friction: 0.25,
+    }
+}
+
+/// Crisp woven linen with moderate stiffness and mild creasing.
+pub fn ClothMaterial.linen() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.18, thickness: 0.004,
+        stretch_compliance: 8.0e-6, shear_compliance: 1.0e-4, bend_compliance: 220.0,
+        plastic_yield_rad: 1.1, plastic_creep: 0.08, tear_strain: 0.0,
+        drag: 1.15, lift: 0.40, friction: 0.42,
+    }
+}
+
+/// Heavy twill denim with firm drape and structured folds.
+pub fn ClothMaterial.denim() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.40, thickness: 0.006,
+        stretch_compliance: 3.0e-6, shear_compliance: 4.0e-5, bend_compliance: 20.0,
+        plastic_yield_rad: 1.35, plastic_creep: 0.05, tear_strain: 0.0,
+        drag: 1.05, lift: 0.25, friction: 0.55,
+    }
+}
+
+/// Stiff full-grain leather that resists bending and retains sharp creases.
+pub fn ClothMaterial.leather() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.85, thickness: 0.008,
+        stretch_compliance: 1.0e-6, shear_compliance: 1.5e-5, bend_compliance: 0.4,
+        plastic_yield_rad: 0.65, plastic_creep: 0.25, tear_strain: 0.0,
+        drag: 0.95, lift: 0.15, friction: 0.62,
+    }
+}
+
+/// Elastic, grippy rubber sheet with compliant stretch and full recovery.
+pub fn ClothMaterial.rubber_sheet() -> ClothMaterial {
+    ClothMaterial {
+        density: 1.10, thickness: 0.006,
+        stretch_compliance: 4.0e-3, shear_compliance: 6.0e-3, bend_compliance: 40.0,
+        plastic_yield_rad: 3.2, plastic_creep: 0.0, tear_strain: 0.0,
+        drag: 1.0, lift: 0.20, friction: 0.78,
+    }
+}
+
+/// Physical parameters for a tetrahedral softbody (28 bytes, `Copy`).
+@derive(Copy)
+pub struct SoftbodyMaterial {
+    /// Volumetric mass density (kg/m^3).
+    pub density: f32 = 1000.0
+    /// Edge stretch compliance `alpha` (m/N; smaller is stiffer).
+    pub edge_compliance: f32 = 2.0e-3
+    /// Inverse bulk modulus `1 / K` (1/Pa; `0` enforces near-incompressibility).
+    pub volume_compliance: f32 = 1.0e-6
+    /// Optional Stable Neo-Hookean shear modulus `mu` (Pa; `0` uses edge + volume only).
+    pub shear_modulus: f32 = 0.0
+    /// Surface collision thickness (m).
+    pub thickness: f32 = 0.004
+    /// Surface Coulomb friction coefficient.
+    pub friction: f32 = 0.5
+    /// Normal bounce restitution in `[0, 1]` against solid colliders.
+    pub restitution: f32 = 0.25
+}
+
+/// Soft, wobbly, nearly incompressible gelatin.
+pub fn SoftbodyMaterial.jelly() -> SoftbodyMaterial {
+    SoftbodyMaterial {
+        density: 1020.0, edge_compliance: 5.0e-3, volume_compliance: 1.0e-6,
+        shear_modulus: 4000.0, thickness: 0.003, friction: 0.35, restitution: 0.45,
+    }
+}
+
+/// Lightweight, compressible open-cell foam.
+pub fn SoftbodyMaterial.foam() -> SoftbodyMaterial {
+    SoftbodyMaterial {
+        density: 120.0, edge_compliance: 4.0e-3, volume_compliance: 1.5e-4,
+        shear_modulus: 1500.0, thickness: 0.004, friction: 0.65, restitution: 0.15,
+    }
+}
+
+/// Damped, nearly incompressible soft tissue.
+pub fn SoftbodyMaterial.flesh() -> SoftbodyMaterial {
+    SoftbodyMaterial {
+        density: 1050.0, edge_compliance: 1.5e-3, volume_compliance: 5.0e-7,
+        shear_modulus: 12000.0, thickness: 0.003, friction: 0.50, restitution: 0.10,
+    }
+}
+
+/// Firm, bouncy vulcanized rubber.
+pub fn SoftbodyMaterial.rubber() -> SoftbodyMaterial {
+    SoftbodyMaterial {
+        density: 1150.0, edge_compliance: 2.5e-4, volume_compliance: 2.0e-7,
+        shear_modulus: 80000.0, thickness: 0.003, friction: 0.75, restitution: 0.65,
+    }
+}
+
+/// Physical parameters for a discrete elastic rod or hair strand (28 bytes, `Copy`).
+@derive(Copy)
+pub struct RodMaterial {
+    /// Mass per unit length (kg/m).
+    pub linear_density: f32 = 0.01
+    /// Cross-section collision radius (m).
+    pub radius: f32 = 0.004
+    /// Axial stretch compliance `alpha` (m/N).
+    pub stretch_compliance: f32 = 1.0e-6
+    /// Inverse flexural rigidity `1 / (E * I)` (1 / (N*m^2); smaller is stiffer).
+    pub bend_compliance: f32 = 50.0
+    /// Inverse torsional rigidity `1 / (G * J)` (1 / (N*m^2); smaller is stiffer).
+    pub twist_compliance: f32 = 50.0
+    /// Aerodynamic drag coefficient along rod segments.
+    pub drag: f32 = 0.8
+    /// Surface Coulomb friction coefficient.
+    pub friction: f32 = 0.35
+}
+
+/// Analytic solid collider shape in an `XpbdCollider`'s local frame.
+/// Signed distance is negative inside the solid and positive outside.
+@derive(Copy)
+pub enum XpbdShape {
+    /// Oriented box centered at local origin with positive half-extents (m).
+    Box { half: V3 }
+    /// Sphere centered at local origin (m).
+    Sphere { radius: f32 }
+    /// Closed cylinder along local `+Y`, centered at origin (m).
+    Cylinder { radius: f32, half_height: f32 }
+    /// Capsule along local `+Y`, centered at origin; total height `2 * (half_height + radius)` (m).
+    Capsule { radius: f32, half_height: f32 }
+    /// Half-space whose free side satisfies `dot(normal, p_local) >= offset`.
+    Plane { normal: V3, offset: f32 }
+}
+
+/// Static or moving rigid obstacle with Coulomb friction and restitution.
+pub struct XpbdCollider {
+    /// Caller-chosen identifier.
+    pub id: u32 = 0
+    pub shape: XpbdShape = .Sphere { radius: 0.1 }
+    pub pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rot: RigidQuat = RigidQuat {}
+    pub linear_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Dynamic Coulomb friction coefficient.
+    pub friction: f32 = 0.4
+    /// Static Coulomb friction coefficient (clamped to `>= friction`).
+    pub static_friction: f32 = 0.5
+    /// Normal bounce restitution in `[0, 1]`.
+    pub restitution: f32 = 0.0
+}
+
+/// Ambient wind and deterministic turbulent gust field (24 bytes, `Copy`).
+@derive(Copy)
+pub struct XpbdWind {
+    /// Mean wind velocity (m/s).
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Peak amplitude of deterministic smooth turbulent gusts (m/s).
+    pub gust_strength: f32 = 0.0
+    /// Temporal gust oscillation frequency (Hz).
+    pub gust_frequency_hz: f32 = 1.5
+    /// Spatial gust frequency (1/m).
+    pub gust_scale: f32 = 1.5
+}
+
+/// Placement and resolution descriptor for `XpbdWorld.add_cloth_grid` (56 bytes, `Copy`).
+@derive(Copy)
+pub struct ClothGridSpec {
+    pub center: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Span along local `+X` (m).
+    pub width: f32 = 1.0
+    /// Span along local `+Z` (m).
+    pub depth: f32 = 1.0
+    /// Quad count along local `+X` (clamped to `>= 1`; yields `cols + 1` vertices).
+    pub cols: u32 = 16
+    /// Quad count along local `+Z` (clamped to `>= 1`; yields `rows + 1` vertices).
+    pub rows: u32 = 16
+    pub rot: RigidQuat = RigidQuat {}
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Placement and resolution descriptor for `XpbdWorld.add_softbody_box` (64 bytes, `Copy`).
+@derive(Copy)
+pub struct SoftbodyBoxSpec {
+    pub center: V3 = V3 { x: 0.0, y: 0.5, z: 0.0 }
+    /// Full box extents along local X, Y, Z (m).
+    pub size: V3 = V3 { x: 0.2, y: 0.2, z: 0.2 }
+    /// Cell counts along local X, Y, Z (each clamped to `>= 1`; 6 Kuhn tets per cell).
+    pub nx: u32 = 3
+    pub ny: u32 = 3
+    pub nz: u32 = 3
+    pub rot: RigidQuat = RigidQuat {}
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Handle identifying a body added to `XpbdWorld` (12 bytes, `Copy`).
+/// Initial vertices occupy `first_vertex .. first_vertex + vertex_count`;
+/// vertices spawned later by cloth tearing stay owned by `id`.
+@derive(Copy, Eq)
+pub struct XpbdBody {
+    pub id: u32
+    pub first_vertex: u32
+    pub vertex_count: u32
+}
+
+/// Per-step solver diagnostics returned by `XpbdWorld.step` (56 bytes, `Copy`).
+@derive(Copy)
+pub struct XpbdStats {
+    pub particle_count: u64 = 0
+    pub triangle_count: u64 = 0
+    pub substeps: u32 = 0
+    pub solid_contacts: u32 = 0
+    pub self_contacts: u32 = 0
+    /// Cumulative tears performed across the world's lifetime.
+    pub tear_count: u32 = 0
+    /// Tears performed during the most recent `step`.
+    pub step_tears: u32 = 0
+    /// Tetrahedra with non-positive signed volume at the end of `step`.
+    pub inverted_tets: u32 = 0
+    pub max_speed: f32 = 0.0
+    pub max_strain: f32 = 0.0
+    pub time_s: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+priv enum XpbdBodyKind {
+    Cloth
+    Softbody
+    Rod
+}
+
+@derive(Copy)
+priv struct XpbdBodyRecord {
+    priv kind: XpbdBodyKind
+    priv first_vertex: u32
+    priv vertex_count: u32
+    priv drag: f32
+    priv lift: f32
+    priv restitution: f32
+    priv rod_radius: f32
+}
+
+/// One simulated particle (64 bytes, `Copy`).
+@derive(Copy)
+priv struct XpbdParticle {
+    priv pos: V3
+    priv prev: V3
+    priv vel: V3
+    priv uv: UV3D
+    priv inv_mass: f32
+    priv rest_inv_mass: f32
+    priv radius: f32
+    priv friction: f32
+    priv body: u32
+}
+
+@derive(Copy)
+priv struct XpbdTri {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+    priv body: u32
+    priv aero: bool
+}
+
+@derive(Copy)
+priv struct XpbdDist {
+    priv a: u32
+    priv b: u32
+    priv rest_len: f32
+    priv compliance: f32
+    priv tear_strain: f32
+    priv active: bool
+}
+
+/// Signed dihedral hinge across shared edge `(a, b)` between `(a, b, c)` and `(b, a, d)`.
+@derive(Copy)
+priv struct XpbdBend {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+    priv d: u32
+    priv rest_angle: f32
+    priv compliance: f32
+    priv yield_rad: f32
+    priv creep: f32
+    priv active: bool
+}
+
+/// One tetrahedral element with precomputed `D_m^-1` columns `q0, q1, q2` (64 bytes, `Copy`).
+@derive(Copy)
+priv struct XpbdTet {
+    priv i0: u32
+    priv i1: u32
+    priv i2: u32
+    priv i3: u32
+    priv rest_vol: f32
+    priv vol_compliance: f32
+    priv shear_modulus: f32
+    priv q0: V3
+    priv q1: V3
+    priv q2: V3
+}
+
+@derive(Copy)
+priv struct XpbdRodBend {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+    priv rest_angle: f32
+    priv compliance: f32
+}
+
+@derive(Copy)
+priv struct XpbdRodSeg {
+    priv a: u32
+    priv b: u32
+    priv body: u32
+    priv twist: f32
+    priv prev_twist: f32
+    priv twist_vel: f32
+    priv inv_inertia: f32
+    priv rest_len: f32
+}
+
+@derive(Copy)
+priv struct XpbdRodTwist {
+    priv s0: u32
+    priv s1: u32
+    priv rest_delta: f32
+    priv compliance: f32
+}
+
+@derive(Copy)
+priv struct XpbdPin {
+    priv vertex: u32
+    priv target: V3
+}
+
+@derive(Copy)
+priv struct XpbdContact {
+    priv vertex: u32
+    priv normal: V3
+    priv v_solid_n: f32
+    priv vn_pre: f32
+    priv restitution: f32
+}
+
+/// Deterministic unified small-steps XPBD simulation world (pure, zero I/O).
+pub struct XpbdWorld {
+    priv cfg: XpbdConfig
+    priv wind: XpbdWind
+    priv time_s: f32
+    priv tear_count: u32
+    priv bodies: Vec<XpbdBodyRecord>
+    priv particles: Vec<XpbdParticle>
+    priv tris: Vec<XpbdTri>
+    priv dists: Vec<XpbdDist>
+    priv bends: Vec<XpbdBend>
+    priv tets: Vec<XpbdTet>
+    priv rod_segs: Vec<XpbdRodSeg>
+    priv rod_bends: Vec<XpbdRodBend>
+    priv rod_twists: Vec<XpbdRodTwist>
+    priv pins: Vec<XpbdPin>
+    priv colliders: Vec<XpbdCollider>
+    // Scratch & derived caches (never affect serialized determinism).
+    priv topo_dirty: bool
+    priv adj_offsets: Vec<u32>
+    priv adj_neighbors: Vec<u32>
+    priv lambda_dist: Vec<f32>
+    priv lambda_bend: Vec<f32>
+    priv lambda_tet_v: Vec<f32>
+    priv lambda_tet_d: Vec<f32>
+    priv lambda_rod: Vec<f32>
+    priv contacts: Vec<XpbdContact>
+}
+
+@inline
+priv fn clone_xpbd_collider(c: XpbdCollider) -> XpbdCollider {
+    XpbdCollider {
+        id: c.id, shape: c.shape, pos: c.pos, rot: c.rot,
+        linear_vel: c.linear_vel, angular_vel: c.angular_vel,
+        friction: c.friction, static_friction: c.static_friction,
+        restitution: c.restitution,
+    }
+}
+
+@inline
+priv fn xpbd_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32) | hi.to_u64()
+}
+
+@inline
+priv fn signed_dihedral_angle(pa: V3, pb: V3, pc: V3, pd: V3) -> f32 {
+    let e = pb.sub(pa)
+    let e_len = e.length()
+    if !(e_len > 1.0e-7) || !std.f32.is_finite(e_len) { return 0.0 }
+    let n0 = e.cross(pc.sub(pa))
+    let n1 = pd.sub(pa).cross(e)
+    let l0 = n0.length()
+    let l1 = n1.length()
+    if !(l0 > 1.0e-10) || !(l1 > 1.0e-10) { return 0.0 }
+    let u0 = n0.mul(1.0 / l0)
+    let u1 = n1.mul(1.0 / l1)
+    let e_hat = e.mul(1.0 / e_len)
+    let sin_phi = u1.cross(u0).dot(e_hat)
+    let cos_phi = u0.dot(u1)
+    std.f32.atan2(sin_phi, cos_phi)
+}
+
+@inline
+priv fn signed_tet_volume(p0: V3, p1: V3, p2: V3, p3: V3) -> f32 {
+    p1.sub(p0).cross(p2.sub(p0)).dot(p3.sub(p0)) * (1.0 / 6.0)
+}
