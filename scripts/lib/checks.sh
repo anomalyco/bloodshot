@@ -191,12 +191,21 @@ check_objc() {
     "every .m is compiled with -Wall -Wextra -Werror; BLOODSHOT_EXPORT matches macOS externs 1:1"
 }
 
-# Shared Linux/Windows C and src/gpu ABI headers stay small (at most 750 lines each),
-# and every non-vendor .c under src/linux and src/win must be listed in c_sources.
+# Shared Linux/Windows C, src/gpu and top-level src/*.h headers, and non-vendor
+# tools/ native files stay small (at most 750 lines each); every non-vendor .c
+# under src/linux and src/win must be listed in c_sources.
 check_portable_c() {
   local bad=0 stats="" count=0 largest=0 c l tag rest
-  stats="$(find "$ROOT/src/linux" "$ROOT/src/win" "$ROOT/src/gpu" -type f \
-      -not -path '*/vendor/*' \( -name '*.c' -o -name '*.h' \) -print0 \
+  stats="$({
+      find "$ROOT/src/linux" "$ROOT/src/win" "$ROOT/src/gpu" -type f \
+        -not -path '*/vendor/*' \( -name '*.c' -o -name '*.h' \) -print0
+      find "$ROOT/src" -maxdepth 1 -type f -name '*.h' -print0
+      if [[ -d "$ROOT/tools" ]]; then
+        find "$ROOT/tools" -type f -not -path '*/vendor/*' \
+          -not -path '*/target/*' -not -path '*/.blood/*' \
+          \( -name '*.m' -o -name '*.c' -o -name '*.h' \) -print0
+      fi
+    } \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
       function relpath(p) {
@@ -253,8 +262,8 @@ check_portable_c() {
   check_portable_c_exports linux || bad=1
   check_portable_c_exports windows || bad=1
   [[ $bad -eq 0 ]] || return 1
-  echo "c: $count files under src/linux, src/win, and src/gpu, largest $largest lines;" \
-    "every .c is in c_sources; bloodshot_* exports match Linux and Windows externs 1:1"
+  echo "c: $count files under src/{linux,win,gpu}, src/*.h, and tools/, largest $largest lines;" \
+    "every src/{linux,win} .c is in c_sources; bloodshot_* exports match Linux and Windows externs 1:1"
 }
 
 # Verify that a portable platform's compiled c_sources (plus transitive local #includes under
@@ -697,7 +706,7 @@ check_sizes_and_hygiene() {
   check_engine_sizes
   "$banner" "Obj-C file sizes (src/mac, at most 750 lines each)"
   check_objc
-  "$banner" "C and GPU header sizes and exports (src/linux, src/win, src/gpu, at most 750 lines each)"
+  "$banner" "C, Obj-C tool, and shared header sizes and exports (src/{linux,win,gpu}, src/*.h, tools/, at most 750 lines each)"
   check_portable_c
   "$banner" "shader include sizes (non-vendor src/**/*.inc, at most 750 lines each)"
   check_shader_incs

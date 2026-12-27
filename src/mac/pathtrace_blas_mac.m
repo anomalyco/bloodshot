@@ -1,6 +1,7 @@
 // One descriptor path for static and two-pose assets, including surfaces
 // deformed by a solver during this exposure.
 #import "pathtrace_internal.h"
+#import "pathtrace_blas_compact.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -517,6 +518,38 @@ static BsAccel bs_trace_build_compacted(id<MTLCommandQueue> queue, id<MTLDevice>
     }
     if (outBytes) *outBytes = finalBytes;
     return result;
+}
+
+bool bs_trace_blas_wants_compact(id<MTLDevice> dev, id<MTLBuffer> vb, NSUInteger offset,
+                                 NSUInteger n, id<MTLBuffer> ib, NSUInteger off,
+                                 NSUInteger count) {
+    const MTLAccelerationStructureUsage u = bs_trace_blas_default_usage(false);
+    if (!dev || (u & MTLAccelerationStructureUsageRefit) != 0 || blas_cache_disabled()) return false;
+    MTLPrimitiveAccelerationStructureDescriptor *desc = bs_blas_desc(vb, offset, n, ib, off, count, false, u);
+    const NSUInteger sz = [dev accelerationStructureSizesWithDescriptor:desc].accelerationStructureSize;
+    return sz >= kBlasCompactMinBytes && sz <= kBlasCacheMaxEntry * 2u;
+}
+
+BsAccel bs_trace_blas_static_compact(id<MTLCommandBuffer> cb, id<MTLBuffer> vb,
+                                     NSUInteger offset, NSUInteger n, id<MTLBuffer> ib,
+                                     NSUInteger off, NSUInteger count, bool *outReady,
+                                     char *err, size_t cap) {
+    if (err && cap) err[0] = '\0';
+    if (outReady) *outReady = false;
+    id<MTLDevice> dev = cb ? cb.device : nil;
+    const MTLAccelerationStructureUsage u = bs_trace_blas_default_usage(false);
+    MTLPrimitiveAccelerationStructureDescriptor *desc = bs_blas_desc(vb, offset, n, ib, off, count, false, u);
+    if (dev && (u & MTLAccelerationStructureUsageRefit) == 0 && !blas_cache_disabled() &&
+        cb.status == MTLCommandBufferStatusNotEnqueued && cb.commandQueue != nil) {
+        MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+        if (sizes.accelerationStructureSize >= kBlasCompactMinBytes &&
+            sizes.accelerationStructureSize <= kBlasCacheMaxEntry * 2u) {
+            BsAccel built = bs_trace_build_compacted(cb.commandQueue, dev, desc, sizes, NULL, err, cap);
+            if (built && outReady) *outReady = true;
+            return built;
+        }
+    }
+    return bs_trace_build_opt(cb, desc, true, NULL, err, cap);
 }
 
 BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset,NSUInteger n,

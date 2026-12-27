@@ -3,6 +3,7 @@
 // Static grooms (bit-identical open and close knots) expand to a single pose
 // and reuse one completion-tracked VB/IB/BLAS cache across frames.
 #import "pathtrace_internal.h"
+#import "pathtrace_blas_compact.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -201,9 +202,9 @@ static bool groom_cache_lookup(id<MTLCommandBuffer> cb, uint64_t bankGen, id<MTL
     return hit;
 }
 
-static uint64_t groom_cache_store(id<MTLCommandBuffer> cb, uint64_t bankGen, id<MTLBuffer> vb,
-                                  id<MTLBuffer> ib, NSArray<BsAccel> *meshes, NSUInteger keepV,
-                                  NSUInteger keepI, NSData *key, NSData *outs,
+static uint64_t groom_cache_store(id<MTLDevice> dev, id<MTLCommandBuffer> cb, uint64_t bankGen,
+                                  id<MTLBuffer> vb, id<MTLBuffer> ib, NSArray<BsAccel> *meshes,
+                                  NSUInteger keepV, NSUInteger keepI, NSData *key, NSData *outs,
                                   id<MTLBuffer> vertices, id<MTLBuffer> indices,
                                   NSArray<BsAccel> *liveMeshes) {
     id<MTLBuffer> dropV = nil, dropI = nil;
@@ -212,25 +213,27 @@ static uint64_t groom_cache_store(id<MTLCommandBuffer> cb, uint64_t bankGen, id<
     groom_cache_clear_locked(&dropV, &dropI, &dropM);
     const uint64_t token = ++g_groom_token_seq;
     g_groom_cache = (GroomCache){
-        .token = token, .bankGen = bankGen, .ready = false, .dev = cb.device,
+        .token = token, .bankGen = bankGen, .ready = (cb == nil), .dev = dev,
         .srcVb = vb, .srcIb = ib, .baseMeshes = meshes, .buildCb = cb,
         .keepV = keepV, .keepI = keepI, .key = [key copy], .outs = [outs copy],
         .vertices = vertices, .indices = indices, .liveMeshes = liveMeshes,
     };
     pthread_mutex_unlock(&g_groom_mu);
     dropV = nil; dropI = nil; dropM = nil;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        const bool ok = done.status == MTLCommandBufferStatusCompleted && done.error == nil;
-        id<MTLBuffer> dv = nil, di = nil;
-        NSArray<BsAccel> *dm = nil;
-        pthread_mutex_lock(&g_groom_mu);
-        if (g_groom_cache.token == token) {
-            if (ok) { g_groom_cache.ready = true; g_groom_cache.buildCb = nil; }
-            else { groom_cache_clear_locked(&dv, &di, &dm); }
-        }
-        pthread_mutex_unlock(&g_groom_mu);
-        dv = nil; di = nil; dm = nil;
-    }];
+    if (cb) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            const bool ok = done.status == MTLCommandBufferStatusCompleted && done.error == nil;
+            id<MTLBuffer> dv = nil, di = nil;
+            NSArray<BsAccel> *dm = nil;
+            pthread_mutex_lock(&g_groom_mu);
+            if (g_groom_cache.token == token) {
+                if (ok) { g_groom_cache.ready = true; g_groom_cache.buildCb = nil; }
+                else { groom_cache_clear_locked(&dv, &di, &dm); }
+            }
+            pthread_mutex_unlock(&g_groom_mu);
+            dv = nil; di = nil; dm = nil;
+        }];
+    }
     return token;
 }
 
@@ -310,35 +313,51 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
     id<MTLBuffer> vertices=[cb.device newBufferWithLength:nv*32 options:MTLResourceStorageModePrivate];
     id<MTLBuffer> indices=[cb.device newBufferWithLength:ni*4 options:MTLResourceStorageModePrivate];
     if (!vertices || !indices) { bs_err_set(err,cap,"Scene3D groom allocation failed"); return false; }
-    id<MTLBlitCommandEncoder> blit=bs_metal_blit(cb,"Scene3D groom prefix",err,cap);
+    // When caching static grooms and at least one BLAS fits the compaction window,
+    // generate the private VB/IB on a standalone command buffer ahead of the
+    // not-yet-enqueued caller cb so compaction never waits on cb.
+    bool compactStatic = false;
+    if (allStatic && cb.status == MTLCommandBufferStatusNotEnqueued && cb.commandQueue != nil) {
+        NSUInteger qv = keepV, qi = keepI;
+        for (NSUInteger i=0;i<frame->count;++i) {
+            simd_uint4 span=objects[i].span;
+            if (!(span.y & BsGroom)) continue;
+            GroomSize s=measure(tape,span);
+            if (bs_trace_blas_wants_compact(cb.device, vertices, qv*32, s.vertices, indices, qi, s.indices)) {
+                compactStatic = true;
+                break;
+            }
+            qv += s.vertices;
+            qi += s.indices;
+        }
+    }
+    id<MTLCommandBuffer> genCb = cb;
+    if (compactStatic) {
+        genCb = [cb.commandQueue commandBuffer];
+        if (!genCb) { bs_err_set(err,cap,"Scene3D groom command buffer unavailable"); return false; }
+    }
+    id<MTLBlitCommandEncoder> blit=bs_metal_blit(genCb,"Scene3D groom prefix",err,cap);
     if (!blit) return false;
     if (keepV) [blit copyFromBuffer:prefix sourceOffset:0 toBuffer:vertices destinationOffset:0 size:32*keepV];
     if (keepI) [blit copyFromBuffer:ib sourceOffset:0 toBuffer:indices destinationOffset:0 size:4*keepI];
     [blit endEncoding];
 
-    NSMutableArray<BsAccel> *live=[(frame->burnMeshes ?: meshes) mutableCopy];
-    NSMutableData *outData = allStatic ? [NSMutableData data] : nil;
     NSUInteger first=keepV,base=keepI;
-    uint64_t staticBuilt = 0, motionBuilt = 0;
     for (NSUInteger i=0;i<frame->count;++i) {
         simd_uint4 span=objects[i].span;
         if (!(span.y & BsGroom)) continue;
         const bool isStatic = bs_groom_is_static(tape+8ul*span.x, span.y & BsCountMask, span.w);
-        const bool pair = !isStatic;
-        const NSUInteger poses = pair ? 2u : 1u;
+        const NSUInteger poses = isStatic ? 1u : 2u;
         GroomSize s=measure(tape,span);
-        id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D comb fibres",err,cap);
+        id<MTLComputeCommandEncoder> ce=bs_metal_compute(genCb,"Scene3D comb fibres",err,cap);
         if (!ce) return false;
         [ce setComputePipelineState:comb];
         [ce setBuffer:vb offset:32ul*span.x atIndex:0];
         [ce setBuffer:vertices offset:32*first atIndex:3];
         [ce setBuffer:indices offset:4*base atIndex:4];
         // A pigmented groom can encode one stable swatch per child in U.
-        // Mark expanded guides in the private object copy (3/4 vs 1/2)
-        // so a sweep or a ribbon cannot be mistaken for a comb.
-        BsObject *o=&objects[i];
         uint32_t swatch = 0;
-        if (groom_pigment(o, &swatch)) o->cone.z+=2;
+        (void)groom_pigment(&objects[i], &swatch);
         [ce setBytes:&swatch length:sizeof(swatch) atIndex:6];
         NSUInteger at=8ul*span.x+16;
         simd_uint4 run={0,0,0,(uint32_t)s.vertices};
@@ -354,11 +373,39 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
             at+=stride(n);
         }
         [ce endEncoding];
-        BsAccel child=bs_trace_blas(cb,vertices,first*32,s.vertices,indices,base,s.indices,pair,err,cap);
+        first+=poses*s.vertices;
+        base+=s.indices;
+    }
+    if (compactStatic && !bs_metal_finish(genCb, "Scene3D groom comb", err, cap)) return false;
+
+    NSMutableArray<BsAccel> *live=[(frame->burnMeshes ?: meshes) mutableCopy];
+    NSMutableData *outData = allStatic ? [NSMutableData data] : nil;
+    first=keepV; base=keepI;
+    uint64_t staticBuilt = 0, motionBuilt = 0;
+    bool allReady = compactStatic;
+    for (NSUInteger i=0;i<frame->count;++i) {
+        simd_uint4 span=objects[i].span;
+        if (!(span.y & BsGroom)) continue;
+        const bool isStatic = bs_groom_is_static(tape+8ul*span.x, span.y & BsCountMask, span.w);
+        const bool pair = !isStatic;
+        const NSUInteger poses = pair ? 2u : 1u;
+        GroomSize s=measure(tape,span);
+        BsAccel child = nil;
+        if (compactStatic) {
+            bool ready = false;
+            child = bs_trace_blas_static_compact(cb,vertices,first*32,s.vertices,indices,base,s.indices,&ready,err,cap);
+            if (!ready) allReady = false;
+        } else {
+            child = bs_trace_blas(cb,vertices,first*32,s.vertices,indices,base,s.indices,pair,err,cap);
+            allReady = false;
+        }
         if (!child) {
             if (err && cap && !err[0]) bs_err_set(err,cap,"Scene3D groom BLAS build failed");
             return false;
         }
+        // Mark expanded guides in the private object copy (3/4 vs 1/2)
+        // so a sweep or a ribbon cannot be mistaken for a comb.
+        if (groom_pigment(&objects[i], NULL)) objects[i].cone.z+=2;
         if (pair) ++motionBuilt; else ++staticBuilt;
         if (getenv("BLOODSHOT_GROOM_STATS"))
             fprintf(stderr,"groom: %lu guides, %lu hairs, %lu segments, %lu triangles, %lu VB+IB bytes "
@@ -387,8 +434,8 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
     frame->burnVertices=vertices;
     frame->groomIndices=indices;
     if (allStatic) {
-        frame->groomStaticToken = groom_cache_store(cb, bankGen, vb, ib, meshes, keepV, keepI,
-                                                    keyData, outData, vertices, indices, liveCopy);
+        frame->groomStaticToken = groom_cache_store(cb.device, allReady ? nil : cb, bankGen, vb, ib, meshes,
+                                                    keepV, keepI, keyData, outData, vertices, indices, liveCopy);
     }
     return true;
 }
