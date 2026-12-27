@@ -1,0 +1,543 @@
+/// Pure-Blood, cut-aware, spatially feathered WCAG 2.3.1 photosensitivity limiter core.
+///
+/// Reuses `PictureQaScanner`'s exact analysis grid, relative-luminance and saturated-red
+/// hysteresis (`step_luma_hyst`, `step_red_hyst`), and 1-second sliding window. Offending cells
+/// are damped in linear light toward the previous emitted frame using a dilate-then-blur (3-pass
+/// separable box blur) mask so every offending cell keeps at least its required attenuation while
+/// edges feather smoothly to zero. All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const FLASH_LIMIT_LUMA_MARGIN: f32 = 0.02f32
+priv const FLASH_LIMIT_RED_RATIO_MARGIN: f32 = 0.02f32
+priv const FLASH_LIMIT_RED_DELTA_MARGIN: f32 = 4.0f32
+priv const FLASH_LIMIT_MASK_EPS: f32 = 1.0e-6f32
+priv const FLASH_LIMIT_BISECT_STEPS: u64 = 12u64
+priv const FLASH_LIMIT_REFINE_PASSES: u64 = 4u64
+
+/// Peak per-cell general-luminance and saturated-red flash rates (flashes/s).
+@derive(Copy, Eq)
+priv struct FlashLimitPeaks {
+    priv general: u32 = 0u32
+    priv red: u32 = 0u32
+}
+
+priv fn FlashLimitPeaks.absorb(mut p: FlashLimitPeaks, sc: PictureQaScanner) {
+    if sc.peak_gen_rate > p.general { p.general = sc.peak_gen_rate }
+    if sc.peak_red_rate > p.red { p.red = sc.peak_red_rate }
+}
+
+/// Transition thresholds and per-second flash cap used by the cell solver.
+@derive(Copy)
+priv struct FlashLimitThresholds {
+    priv delta_l: f32
+    priv dark_max: f32
+    priv red_ratio_min: f32
+    priv red_delta_min: f32
+    priv max_per_sec: u32
+}
+
+/// Linear-RGB mean of one `PictureQaScanner` analysis cell.
+@derive(Copy)
+priv struct FlashCellRgb {
+    priv r: f32
+    priv g: f32
+    priv b: f32
+}
+
+/// Decoded straight-alpha PNG frame pixels preserving 8-bit or 16-bit sample depth.
+priv enum FlashLimitPixels {
+    Rgba8 { data: Vec<u8> }
+    Rgba16 { data: Vec<u16> }
+}
+
+/// Result of passing one frame through `step_flash_limiter`.
+priv struct FlashLimitStep {
+    priv pixels: FlashLimitPixels
+    priv modified_pixels: u64
+}
+
+/// Streaming, cut-aware photosensitivity limiter backed by `PictureQaScanner`.
+priv struct FlashLimiter {
+    priv width: u32
+    priv height: u32
+    priv fps: f64
+    priv max_per_sec: u32
+    priv feather_px: u32
+    priv cfg: PictureQaConfig
+    priv before_sc: PictureQaScanner
+    priv after_sc: PictureQaScanner
+    priv before_peaks: FlashLimitPeaks
+    priv after_peaks: FlashLimitPeaks
+    priv prev_out: Option<FlashLimitPixels>
+    priv has_shot_frame: bool
+}
+
+@inline
+priv fn sample_u16_to_u8(s: u16) -> u8 {
+    ((s.to_u32() * 255u32 + 32767u32) / 65535u32).to_u8()
+}
+
+@inline
+priv fn linear_to_srgb_u16(v: f64) -> u16 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u16 }
+    if v >= 1.0 { return 65535u16 }
+    let s = bloodshot.color.Transfer.Srgb.encode(v)
+    std.f64.floor(std.num.clamp<f64>(s * 65535.0 + 0.5, 0.0, 65535.0)).to_u16()
+}
+
+@inline
+priv fn srgb_u16_to_linear(s: u16) -> f64 {
+    bloodshot.color.Transfer.Srgb.decode(s.to_f64() / 65535.0)
+}
+
+priv fn FlashLimitPixels.clone_pixels(px: FlashLimitPixels) -> FlashLimitPixels {
+    match px {
+        .Rgba8 { data } => .Rgba8 { data: data.clone() }
+        .Rgba16 { data } => .Rgba16 { data: data.clone() }
+    }
+}
+
+priv fn FlashLimitPixels.to_rgb8(px: FlashLimitPixels, pixel_count: u64) -> Vec<u8> {
+    match px {
+        .Rgba8 { data } => rgba8_to_rgb8(data.view_of(), pixel_count)
+        .Rgba16 { data } => {
+            let rgb: Vec<u8> = Vec.filled(pixel_count * 3u64, 0u8)
+            for i in 0..pixel_count {
+                let so = i * 4u64
+                let doff = i * 3u64
+                rgb[doff] = sample_u16_to_u8(data[so])
+                rgb[doff + 1u64] = sample_u16_to_u8(data[so + 1u64])
+                rgb[doff + 2u64] = sample_u16_to_u8(data[so + 2u64])
+            }
+            rgb
+        }
+    }
+}
+
+priv fn FlashLimitPixels.blend_rgba8(
+    curr: [u8], prev: [u8], mask: [f32], lut: [f32],
+) -> (Vec<u8>, u64) {
+    let n = mask.len()
+    let out: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    let modified: u64 = 0u64
+    for p in 0..n {
+        let o = p * 4u64
+        let cr = curr[o]
+        let cg = curr[o + 1u64]
+        let cb = curr[o + 2u64]
+        out[o + 3u64] = curr[o + 3u64]
+        let m = mask[p]
+        let pr = prev[o]
+        let pg = prev[o + 1u64]
+        let pb = prev[o + 2u64]
+        if m <= 0.0f32 || (cr == pr && cg == pg && cb == pb) {
+            out[o] = cr; out[o + 1u64] = cg; out[o + 2u64] = cb
+            continue
+        }
+        if m >= 1.0f32 {
+            out[o] = pr; out[o + 1u64] = pg; out[o + 2u64] = pb
+            modified += 1u64
+            continue
+        }
+        let w = m.to_f64()
+        let keep = 1.0 - w
+        let nr = df_lin_to_srgb_u8(keep * lut[cr.to_u64()].to_f64() + w * lut[pr.to_u64()].to_f64())
+        let ng = df_lin_to_srgb_u8(keep * lut[cg.to_u64()].to_f64() + w * lut[pg.to_u64()].to_f64())
+        let nb = df_lin_to_srgb_u8(keep * lut[cb.to_u64()].to_f64() + w * lut[pb.to_u64()].to_f64())
+        out[o] = nr; out[o + 1u64] = ng; out[o + 2u64] = nb
+        if nr != cr || ng != cg || nb != cb { modified += 1u64 }
+    }
+    (out, modified)
+}
+
+priv fn FlashLimitPixels.blend_rgba16(
+    curr: [u16], prev: [u16], mask: [f32],
+) -> (Vec<u16>, u64) {
+    let n = mask.len()
+    let out: Vec<u16> = Vec.filled(n * 4u64, 0u16)
+    let modified: u64 = 0u64
+    for p in 0..n {
+        let o = p * 4u64
+        let cr = curr[o]
+        let cg = curr[o + 1u64]
+        let cb = curr[o + 2u64]
+        out[o + 3u64] = curr[o + 3u64]
+        let m = mask[p]
+        let pr = prev[o]
+        let pg = prev[o + 1u64]
+        let pb = prev[o + 2u64]
+        if m <= 0.0f32 || (cr == pr && cg == pg && cb == pb) {
+            out[o] = cr; out[o + 1u64] = cg; out[o + 2u64] = cb
+            continue
+        }
+        if m >= 1.0f32 {
+            out[o] = pr; out[o + 1u64] = pg; out[o + 2u64] = pb
+            modified += 1u64
+            continue
+        }
+        let w = m.to_f64()
+        let keep = 1.0 - w
+        let nr = linear_to_srgb_u16(keep * srgb_u16_to_linear(cr) + w * srgb_u16_to_linear(pr))
+        let ng = linear_to_srgb_u16(keep * srgb_u16_to_linear(cg) + w * srgb_u16_to_linear(pg))
+        let nb = linear_to_srgb_u16(keep * srgb_u16_to_linear(cb) + w * srgb_u16_to_linear(pb))
+        out[o] = nr; out[o + 1u64] = ng; out[o + 2u64] = nb
+        if nr != cr || ng != cg || nb != cb { modified += 1u64 }
+    }
+    (out, modified)
+}
+
+priv fn FlashLimitPixels.blend_toward(
+    curr: FlashLimitPixels, prev: FlashLimitPixels, mask: [f32], lut: [f32],
+) -> FlashLimitStep {
+    match curr {
+        .Rgba8 { data: c8 } => {
+            let (out, modified) = match prev {
+                .Rgba8 { data: p8 } => FlashLimitPixels.blend_rgba8(c8.view_of(), p8.view_of(), mask, lut)
+                .Rgba16 { data: p16 } => {
+                    let conv: Vec<u8> = Vec.with_capacity(p16.len())
+                    for i in 0..p16.len() { conv.push(sample_u16_to_u8(p16[i])) }
+                    FlashLimitPixels.blend_rgba8(c8.view_of(), conv.view_of(), mask, lut)
+                }
+            }
+            FlashLimitStep { pixels: .Rgba8 { data: move out }, modified_pixels: modified }
+        }
+        .Rgba16 { data: c16 } => {
+            let (out, modified) = match prev {
+                .Rgba16 { data: p16 } => FlashLimitPixels.blend_rgba16(c16.view_of(), p16.view_of(), mask)
+                .Rgba8 { data: p8 } => {
+                    let conv: Vec<u16> = Vec.with_capacity(p8.len())
+                    for i in 0..p8.len() { conv.push(p8[i].to_u16() * 257u16) }
+                    FlashLimitPixels.blend_rgba16(c16.view_of(), conv.view_of(), mask)
+                }
+            }
+            FlashLimitStep { pixels: .Rgba16 { data: move out }, modified_pixels: modified }
+        }
+    }
+}
+
+/// O(n) 1D sliding-window maximum via a monotonic decreasing index deque.
+priv fn dilate_max_line(line: [f32], radius: u64, mut dq: Vec<u64>, mut out: Vec<f32>) {
+    let n = line.len()
+    let head: u64 = 0u64
+    let tail: u64 = 0u64
+    let next_in: u64 = 0u64
+    for i in 0..n {
+        let hi = if n - 1u64 - i > radius { i + radius } else { n - 1u64 }
+        while next_in <= hi {
+            let v = line[next_in]
+            while tail > head && line[dq[tail - 1u64]] <= v {
+                tail -= 1u64
+            }
+            dq[tail] = next_in
+            tail += 1u64
+            next_in += 1u64
+        }
+        let lo = if i > radius { i - radius } else { 0u64 }
+        while head < tail && dq[head] < lo {
+            head += 1u64
+        }
+        out[i] = line[dq[head]]
+    }
+}
+
+/// O(w * h) separable L-infinity max-filter (dilation) over an `f32` plane.
+priv fn dilate_max_plane(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
+    let n = w * h
+    if n == 0u64 || radius == 0u64 {
+        let copy: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n { copy.push(src[i]) }
+        return copy
+    }
+    let tmp: Vec<f32> = Vec.filled(n, 0.0f32)
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    let dq: Vec<u64> = Vec.filled(std.num.max(w, h), 0u64)
+    let row_out: Vec<f32> = Vec.filled(w, 0.0f32)
+    for y in 0..h {
+        let base = y * w
+        dilate_max_line(src[base..(base + w)], radius, mut dq, mut row_out)
+        for x in 0..w { tmp[base + x] = row_out[x] }
+    }
+    let col_in: Vec<f32> = Vec.filled(h, 0.0f32)
+    let col_out: Vec<f32> = Vec.filled(h, 0.0f32)
+    for x in 0..w {
+        for y in 0..h { col_in[y] = tmp[y * w + x] }
+        dilate_max_line(col_in.view_of(), radius, mut dq, mut col_out)
+        for y in 0..h { out[y * w + x] = col_out[y] }
+    }
+    out
+}
+
+/// Feathers `raw` outward by at most `feather_px` pixels while guaranteeing `out[p] >= raw[p]`
+/// everywhere (so small offending cells never lose required attenuation) and exact `0.0` outside
+/// the feather halo.
+priv fn feather_attenuation_mask(raw: [f32], w: u64, h: u64, feather_px: u32) -> Vec<f32> {
+    let n = w * h
+    if n == 0u64 || raw.len() != n { return [] }
+    if feather_px == 0u32 {
+        let copy: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n { copy.push(raw[i]) }
+        return copy
+    }
+    let out = if feather_px == 1u32 {
+        qa_box_blur_f32(raw, w, h, 1u64)
+    } else {
+        let half = feather_px.to_u64() / 2u64
+        let r1 = (half + 2u64) / 3u64
+        let r2 = (half - r1 + 1u64) / 2u64
+        let r3 = half - r1 - r2
+        let dilated = dilate_max_plane(raw, w, h, half)
+        let b1 = if r1 > 0u64 { qa_box_blur_f32(dilated.view_of(), w, h, r1) } else { dilated }
+        let b2 = if r2 > 0u64 { qa_box_blur_f32(b1.view_of(), w, h, r2) } else { b1 }
+        if r3 > 0u64 { qa_box_blur_f32(b2.view_of(), w, h, r3) } else { b2 }
+    }
+    for i in 0..n {
+        let v = out[i]
+        let floor_v = raw[i]
+        if v < floor_v { out[i] = floor_v }
+        else if v < FLASH_LIMIT_MASK_EPS { out[i] = 0.0f32 }
+        else if v > 1.0f32 { out[i] = 1.0f32 }
+    }
+    out
+}
+
+priv fn new_flash_limiter(
+    width: u32, height: u32, fps: f64, max_per_sec: u32, feather_px: u32,
+) -> FlashLimiter {
+    let cfg = PictureQaConfig { max_flashes_per_s: max_per_sec, ..PictureQaConfig.default() }
+    let before_sc = PictureQaScanner.new(width, height, fps, cfg)
+    let after_sc = PictureQaScanner.new(width, height, fps, cfg)
+    FlashLimiter {
+        width, height, fps, max_per_sec, feather_px, cfg,
+        before_sc, after_sc,
+        before_peaks: FlashLimitPeaks {},
+        after_peaks: FlashLimitPeaks {},
+        prev_out: .None,
+        has_shot_frame: false,
+    }
+}
+
+priv fn FlashLimiter.reset_shot(mut lim: FlashLimiter) {
+    lim.before_peaks.absorb(lim.before_sc)
+    lim.after_peaks.absorb(lim.after_sc)
+    lim.before_sc = PictureQaScanner.new(lim.width, lim.height, lim.fps, lim.cfg)
+    lim.after_sc = PictureQaScanner.new(lim.width, lim.height, lim.fps, lim.cfg)
+    lim.prev_out = .None
+    lim.has_shot_frame = false
+}
+
+priv fn FlashLimiter.exact_thresholds(lim: FlashLimiter) -> FlashLimitThresholds {
+    FlashLimitThresholds {
+        delta_l: lim.cfg.general_delta_l,
+        dark_max: lim.cfg.general_dark_max,
+        red_ratio_min: lim.cfg.red_ratio_min,
+        red_delta_min: lim.cfg.red_delta_min,
+        max_per_sec: lim.max_per_sec,
+    }
+}
+
+priv fn FlashLimiter.safe_thresholds(lim: FlashLimiter) -> FlashLimitThresholds {
+    FlashLimitThresholds {
+        delta_l: std.f32.max(0.0f32, lim.cfg.general_delta_l - FLASH_LIMIT_LUMA_MARGIN),
+        dark_max: lim.cfg.general_dark_max + FLASH_LIMIT_LUMA_MARGIN,
+        red_ratio_min: std.f32.max(0.0f32, lim.cfg.red_ratio_min - FLASH_LIMIT_RED_RATIO_MARGIN),
+        red_delta_min: std.f32.max(0.0f32, lim.cfg.red_delta_min - FLASH_LIMIT_RED_DELTA_MARGIN),
+        max_per_sec: lim.max_per_sec,
+    }
+}
+
+@inline
+priv fn FlashLimiter.cell_rect(sc: PictureQaScanner, gx: u64, gy: u64) -> (u64, u64, u64, u64) {
+    let wu = sc.width.to_u64()
+    let hu = sc.height.to_u64()
+    let x0 = (gx * wu) / sc.gw
+    let x1_raw = ((gx + 1u64) * wu) / sc.gw
+    let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1u64 }
+    let y0 = (gy * hu) / sc.gh
+    let y1_raw = ((gy + 1u64) * hu) / sc.gh
+    let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1u64 }
+    (x0, y0, x1, y1)
+}
+
+priv fn FlashLimiter.cell_mean_rgb(sc: PictureQaScanner, rgb: [u8], gx: u64, gy: u64) -> FlashCellRgb {
+    let wu = sc.width.to_u64()
+    let (x0, y0, x1, y1) = FlashLimiter.cell_rect(sc, gx, gy)
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    for py in y0..y1 {
+        let row = py * wu
+        for px in x0..x1 {
+            let off = (row + px) * 3u64
+            sr += sc.lut[rgb[off].to_u64()].to_f64()
+            sg += sc.lut[rgb[off + 1u64].to_u64()].to_f64()
+            sb += sc.lut[rgb[off + 2u64].to_u64()].to_f64()
+        }
+    }
+    let inv = 1.0 / ((x1 - x0) * (y1 - y0)).to_f64()
+    FlashCellRgb { r: (sr * inv).to_f32(), g: (sg * inv).to_f32(), b: (sb * inv).to_f32() }
+}
+
+priv fn FlashLimiter.evicted_state(sc: PictureQaScanner, cell: u64) -> QaCellState {
+    let st = sc.cells[cell]
+    let slot_base = (sc.frames % sc.win_frames) * (sc.gw * sc.gh)
+    let old_bits = sc.ring[slot_base + cell]
+    if old_bits != 0u8 {
+        if (old_bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up -= 1u16 }
+        if (old_bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn -= 1u16 }
+        if (old_bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up -= 1u16 }
+        if (old_bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn -= 1u16 }
+    }
+    st
+}
+
+priv fn FlashLimiter.would_violate(
+    base: QaCellState, rgb: FlashCellRgb, th: FlashLimitThresholds,
+) -> bool {
+    let st = base
+    let lum = 0.2126f32 * rgb.r + 0.7152f32 * rgb.g + 0.0722f32 * rgb.b
+    let sum = rgb.r + rgb.g + rgb.b
+    let sat = sum > 0.0f32 && (rgb.r / sum) >= th.red_ratio_min
+    let rv_raw = (rgb.r - rgb.g - rgb.b) * 320.0f32
+    let rv = if rv_raw > 0.0f32 { rv_raw } else { 0.0f32 }
+    let l_bit = step_luma_hyst(mut st, lum, th.delta_l, th.dark_max)
+    let r_bit = step_red_hyst(mut st, rv, sat, th.red_delta_min)
+    let gu = st.gen_up.to_u32() + (if (l_bit & FLASH_BIT_GEN_UP) != 0u8 { 1u32 } else { 0u32 })
+    let gd = st.gen_dn.to_u32() + (if (l_bit & FLASH_BIT_GEN_DN) != 0u8 { 1u32 } else { 0u32 })
+    let ru = st.red_up.to_u32() + (if (r_bit & FLASH_BIT_RED_UP) != 0u8 { 1u32 } else { 0u32 })
+    let rd = st.red_dn.to_u32() + (if (r_bit & FLASH_BIT_RED_DN) != 0u8 { 1u32 } else { 0u32 })
+    std.num.min(gu, gd) > th.max_per_sec || std.num.min(ru, rd) > th.max_per_sec
+}
+
+priv fn FlashLimiter.solve_cell_weight(
+    base: QaCellState, curr: FlashCellRgb, safe_th: FlashLimitThresholds,
+) -> f32 {
+    let prev = FlashCellRgb { r: base.prev_r, g: base.prev_g, b: base.prev_b }
+    if FlashLimiter.would_violate(base, prev, safe_th) { return 1.0f32 }
+    let lo: f32 = 0.0f32
+    let hi: f32 = 1.0f32
+    for _ in 0..FLASH_LIMIT_BISECT_STEPS {
+        let mid = 0.5f32 * (lo + hi)
+        let mix = FlashCellRgb {
+            r: prev.r + (curr.r - prev.r) * mid,
+            g: prev.g + (curr.g - prev.g) * mid,
+            b: prev.b + (curr.b - prev.b) * mid,
+        }
+        if FlashLimiter.would_violate(base, mix, safe_th) { hi = mid } else { lo = mid }
+    }
+    1.0f32 - lo
+}
+
+priv fn FlashLimiter.rasterize_cells(sc: PictureQaScanner, cell_m: [f32]) -> Vec<f32> {
+    let wu = sc.width.to_u64()
+    let raw: Vec<f32> = Vec.filled(wu * sc.height.to_u64(), 0.0f32)
+    for gy in 0..sc.gh {
+        let row = gy * sc.gw
+        for gx in 0..sc.gw {
+            let v = cell_m[row + gx]
+            if v <= 0.0f32 { continue }
+            let (x0, y0, x1, y1) = FlashLimiter.cell_rect(sc, gx, gy)
+            for py in y0..y1 {
+                let p_row = py * wu
+                for px in x0..x1 { raw[p_row + px] = v }
+            }
+        }
+    }
+    raw
+}
+
+priv fn FlashLimiter.force_cells(sc: PictureQaScanner, forced: [bool], mut mask: Vec<f32>) {
+    let wu = sc.width.to_u64()
+    for gy in 0..sc.gh {
+        let row = gy * sc.gw
+        for gx in 0..sc.gw {
+            if !forced[row + gx] { continue }
+            let (x0, y0, x1, y1) = FlashLimiter.cell_rect(sc, gx, gy)
+            for py in y0..y1 {
+                let p_row = py * wu
+                for px in x0..x1 { mask[p_row + px] = 1.0f32 }
+            }
+        }
+    }
+}
+
+priv fn step_flash_limiter(
+    mut lim: FlashLimiter, move curr: FlashLimitPixels, is_cut: bool,
+) -> FlashLimitStep {
+    if is_cut && lim.has_shot_frame { lim.reset_shot() }
+    let wu = lim.width.to_u64()
+    let hu = lim.height.to_u64()
+    let pixel_count = wu * hu
+    let curr_rgb8 = curr.to_rgb8(pixel_count)
+    lim.before_sc.push_rgb(curr_rgb8.view_of())
+    lim.before_peaks.absorb(lim.before_sc)
+
+    let .Some(prev) = lim.prev_out else {
+        lim.after_sc.push_rgb(curr_rgb8.view_of())
+        lim.after_peaks.absorb(lim.after_sc)
+        lim.prev_out = .Some(curr.clone_pixels())
+        lim.has_shot_frame = true
+        return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
+    }
+
+    let gw = lim.after_sc.gw
+    let gh = lim.after_sc.gh
+    let cells = gw * gh
+    let exact_th = lim.exact_thresholds()
+    let safe_th = lim.safe_thresholds()
+    let cell_m: Vec<f32> = Vec.filled(cells, 0.0f32)
+    let any_viol = false
+    for gy in 0..gh {
+        let row = gy * gw
+        for gx in 0..gw {
+            let c = row + gx
+            let base = FlashLimiter.evicted_state(lim.after_sc, c)
+            let mean = FlashLimiter.cell_mean_rgb(lim.after_sc, curr_rgb8.view_of(), gx, gy)
+            if FlashLimiter.would_violate(base, mean, exact_th) {
+                cell_m[c] = FlashLimiter.solve_cell_weight(base, mean, safe_th)
+                any_viol = true
+            }
+        }
+    }
+    if !any_viol {
+        lim.after_sc.push_rgb(curr_rgb8.view_of())
+        lim.after_peaks.absorb(lim.after_sc)
+        lim.prev_out = .Some(curr.clone_pixels())
+        return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
+    }
+
+    let forced: Vec<bool> = Vec.filled(cells, false)
+    let mask: Vec<f32> = []
+    let best = FlashLimitStep { pixels: curr.clone_pixels(), modified_pixels: 0u64 }
+    let best_rgb8: Vec<u8> = []
+    for pass in 0..=FLASH_LIMIT_REFINE_PASSES {
+        if pass < FLASH_LIMIT_REFINE_PASSES {
+            let raw = FlashLimiter.rasterize_cells(lim.after_sc, cell_m.view_of())
+            mask = feather_attenuation_mask(raw.view_of(), wu, hu, lim.feather_px)
+        } else {
+            FlashLimiter.force_cells(lim.after_sc, forced.view_of(), mut mask)
+        }
+        best = FlashLimitPixels.blend_toward(curr, prev, mask.view_of(), lim.after_sc.lut.view_of())
+        best_rgb8 = best.pixels.to_rgb8(pixel_count)
+        let still_viol = false
+        for gy in 0..gh {
+            let row = gy * gw
+            for gx in 0..gw {
+                let c = row + gx
+                let base = FlashLimiter.evicted_state(lim.after_sc, c)
+                let mean = FlashLimiter.cell_mean_rgb(lim.after_sc, best_rgb8.view_of(), gx, gy)
+                if FlashLimiter.would_violate(base, mean, exact_th) {
+                    still_viol = true
+                    forced[c] = true
+                    let bumped = std.f32.min(1.0f32, std.f32.max(cell_m[c] + 0.35f32, 0.85f32))
+                    cell_m[c] = if pass + 1u64 >= FLASH_LIMIT_REFINE_PASSES { 1.0f32 } else { bumped }
+                }
+            }
+        }
+        if !still_viol { break }
+    }
+
+    lim.after_sc.push_rgb(best_rgb8.view_of())
+    lim.after_peaks.absorb(lim.after_sc)
+    lim.prev_out = .Some(best.pixels.clone_pixels())
+    best
+}
