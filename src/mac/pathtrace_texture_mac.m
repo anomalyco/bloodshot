@@ -21,6 +21,9 @@ enum {
     LightTreeSlot=FirstPlumeLut+BS_PLUME_MAX,
 };
 static_assert(LightTreeSlot == 4270, "MapBank.lightTree id");
+// Append the per-volume buffers after the existing map layout.
+enum { FirstVolumeBounds=LightTreeSlot+1 };
+static_assert(FirstVolumeBounds == 4271, "MapBank.volumeBounds id");
 static const size_t kMaxPendingBytes = 128u << 20;
 static NSData *source;
 static uint64_t mapsGen;
@@ -33,14 +36,15 @@ static id<MTLResource> __unsafe_unretained plumeResident[PlumeTexSlots + BS_PLUM
 static NSUInteger plumeResidentCount;
 static id<MTLSamplerState> samplers[BS_MAP_BIND_MODES];
 static id<MTLTexture> energy, textures[MapSlots], volTextures[BS_VOL3D_MAX_COUNT];
+static id<MTLBuffer> volBounds[BS_VOL3D_MAX_COUNT];
 static uint32_t volMapIndex[BS_VOL3D_MAX_COUNT], volCount;
 // An animated volume is one bank record per frame. Slots stamped before the
 // current frame may be reused; residentRaw position of each slot in volResident.
 static uint64_t volStamp[BS_VOL3D_MAX_COUNT], volFrame;
 static NSUInteger volResident[BS_VOL3D_MAX_COUNT];
-// Flat residency list (energy at 0, then unique published 2D/3D textures) backed by
-// strong references in energy, textures[], and volTextures[] for one useResources: call.
-static id<MTLResource> __unsafe_unretained residentRaw[MapSlots + BS_VOL3D_MAX_COUNT + 1];
+// Flat residency list (energy at 0, then unique images, volumes and bounds) backed by
+// strong references in energy, textures[], volTextures[] and volBounds[].
+static id<MTLResource> __unsafe_unretained residentRaw[MapSlots + 2*BS_VOL3D_MAX_COUNT + 1];
 static NSUInteger residentCount;
 // Staged Private textures stay out of textures[]/layout/residentRaw until
 // bs_maps_flush completes their single batched upload + mipgen command buffer.
@@ -139,7 +143,11 @@ static bool setup(char *err,size_t cap) {
     MTLArgumentDescriptor *lt=[MTLArgumentDescriptor argumentDescriptor];
     lt.index=LightTreeSlot;
     lt.dataType=MTLDataTypePointer;
-    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl,lt]];
+    MTLArgumentDescriptor *vb=[MTLArgumentDescriptor argumentDescriptor];
+    vb.index=FirstVolumeBounds;
+    vb.dataType=MTLDataTypePointer;
+    vb.arrayLength=BS_VOL3D_MAX_COUNT;
+    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl,lt,vb]];
     MTLSamplerDescriptor *desc=[MTLSamplerDescriptor new];
     desc.supportArgumentBuffers=YES;
     desc.minFilter=desc.magFilter=MTLSamplerMinMagFilterLinear;
@@ -229,7 +237,9 @@ bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
     }
     for (uint32_t j=0;j<volCount;++j) {
         [layout setTexture:nil atIndex:j+FirstVolume];
+        [layout setBuffer:nil offset:0 atIndex:j+FirstVolumeBounds];
         volTextures[j]=nil;
+        volBounds[j]=nil;
         volMapIndex[j]=0;
     }
     volCount=0;
@@ -391,6 +401,31 @@ static uint32_t reusable_volume_slot(void) {
     return oldest;
 }
 
+// Build in the upload command buffer, before publishing either resource.
+// Cache and evict the two resources as a pair, including in the residency list.
+static id<MTLBuffer> volume_bounds(id<MTLCommandBuffer> cb, id<MTLTexture> tex, char *err, size_t cap) {
+    static id<MTLComputePipelineState> pipeline;
+    if (!pipeline) {
+        static const char code[] = {
+#embed "shaders/pathtrace_volume_bounds.metal.inc"
+        };
+        pipeline=bs_metal_compile_pipeline(bs_embed_msl(code,sizeof(code)),@"volume_bounds",err,cap);
+        if (!pipeline) return nil;
+    }
+    const NSUInteger nx=(tex.width+7)/8, ny=(tex.height+7)/8, nz=(tex.depth+7)/8;
+    id<MTLBuffer> bounds=[bs_metal_device() newBufferWithLength:nx*ny*nz*sizeof(simd_half4)
+                                                   options:MTLResourceStorageModePrivate];
+    if (!bounds) { bs_err_set(err,cap,"Scene3D volume bounds allocation failed"); return nil; }
+    id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D volume bounds",err,cap);
+    if (!ce) return nil;
+    [ce setComputePipelineState:pipeline];
+    [ce setTexture:tex atIndex:0];
+    [ce setBuffer:bounds offset:0 atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(nx,ny,nz) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+    [ce endEncoding];
+    return bounds;
+}
+
 bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap) {
     if (!outSlot || !mapIndex) return fail(err,cap,"invalid Scene3D 3D volume index");
     for (uint32_t j=0;j<volCount;++j) {
@@ -441,13 +476,17 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_
                toTexture:tex destinationSlice:0 destinationLevel:0
        destinationOrigin:MTLOriginMake(0,0,0)];
     [blit endEncoding];
-    if (!bs_metal_finish(cb,"Scene3D 3D volume upload",err,cap)) return false;
-    if (slot==volCount) { ++volCount; volResident[slot]=residentCount++; }
+    id<MTLBuffer> bounds=volume_bounds(cb,tex,err,cap);
+    if (!bounds || !bs_metal_finish(cb,"Scene3D 3D volume upload",err,cap)) return false;
+    if (slot==volCount) { ++volCount; volResident[slot]=residentCount; residentCount+=2; }
     volTextures[slot]=tex;
+    volBounds[slot]=bounds;
     volMapIndex[slot]=mapIndex;
     volStamp[slot]=volFrame;
     [layout setTexture:tex atIndex:FirstVolume+slot];
+    [layout setBuffer:bounds offset:0 atIndex:FirstVolumeBounds+slot];
     residentRaw[volResident[slot]]=tex;
+    residentRaw[volResident[slot]+1]=bounds;
     *outSlot=slot;
     return true;
 }

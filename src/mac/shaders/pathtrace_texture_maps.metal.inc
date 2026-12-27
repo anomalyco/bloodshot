@@ -12,6 +12,7 @@ struct MapBank {
     array<texture3d<half>,80> plumeTex [[id(4174)]];
     array<texture1d<float>,16> plumeLut [[id(4254)]];
     device const uint *lightTree [[id(4270)]];
+    array<device const half4 *,64> volumeBounds [[id(4271)]];
 };
 
 // Shared by the ray and volume lighting passes. Match IesProfile.to_map:

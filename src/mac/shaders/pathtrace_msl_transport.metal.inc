@@ -347,9 +347,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     receiver=false; caustic=false;
                     if (heteroScatters<hm->meta.z) { ++heteroScatters; ++limit; }
                     if (lit) {
-                        // Bright media keep long paths; absorption alone ends dim ones slowly.
-                        float keep=min(1.f,4.f*peak(weight));
-                        if (bs.w>=keep) break;
+                        // Deep bounces recycle Sobol dimensions. Draw a fresh roulette
+                        // variate so the survival tests stay independent along the walk.
+                        bool deep=heteroScatters>=8u;
+                        float keep=min(1.f,(deep ? 1.f : 4.f)*peak(weight));
+                        if ((deep ? uniform01(randomKey^0xbe5466cfu) : bs.w)>=keep) break;
                         weight/=keep;
                     }
                     BS_PATH_CONTINUE;

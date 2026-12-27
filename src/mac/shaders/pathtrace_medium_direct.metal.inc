@@ -27,14 +27,14 @@ Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,floa
                     bool gather,bool terminal,bool apart,float3 share,thread float3 &weight,
                     thread float3 &diffuse,thread float3 &glossy) {
     Stretch w={-1.f,weight,float3(0),0.f,0.f,float3(0),float3(0),0.f,0.f};
-    float maj=max(m.center_majorant.w,1e-6f), t=0.f, faint=1e-3f*peak(weight);
     uint steps=m.meta.y;
-    // Thin haze collides too rarely to gather from. More null collisions cost samples, never bias.
-    if (gather) maj=max(maj,min(kGatherCollisions,.25f*float(steps))/max(reach,1e-4f));
+    MediumDDA d=medium_dda(bank,m,lo,ld,reach,steps);
+    float faint=1e-3f*peak(weight);
+    // Thin haze collides too rarely to gather from. Oversample only occupied bricks.
+    float floorRate=gather ? min(kGatherCollisions/max(reach,1e-4f),d.budget) : 0.f;
     for (uint i=0u;i<steps;++i) {
-        key=hash32(key+0x9e3779b9u);
-        t-=log(1.f-(float(key>>9)+0.5f)*0x1p-23f)/maj;
-        if (t>=reach) break;
+        if (!medium_collision(d,bank,m,reach,floorRate,m.emit_color_scale.w>0.f,key)) break;
+        float t=d.t, maj=d.rate;
         HeteroSample h=hetero_sample(bank,m,lo+t*ld);
         if (gather) {
             float3 part=w.tr*(h.s/maj);
@@ -66,13 +66,15 @@ Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,floa
                 break;
             }
         }
-        float3 keep=max(1.f-(terminal ? (h.s+h.a)/maj : h.a/max(maj-h.s,1e-6f)),0.f);
+        // A null event implies h.s < maj. An absolute epsilon in this
+        // denominator would under-absorb in a very thin brick.
+        float3 keep=max(1.f-(terminal ? (h.s+h.a)/maj : h.a/(maj-h.s)),0.f);
         if (apart) {
             float3 gone=weight*(1.f-keep);
             w.lost+=gone; w.mid+=t*peak(gone); w.heft+=peak(gone);
         }
         weight*=keep;
-        if (peak(weight)<=1e-6f) break;
+        if (peak(weight)<=0.f) break;
     }
     return w;
 }

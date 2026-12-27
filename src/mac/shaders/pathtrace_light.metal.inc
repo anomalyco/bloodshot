@@ -159,96 +159,6 @@ float pane_clean(device const Object &o,device const MapBank &bank,float3 p,floa
     return exp(-tau/max(1e-5f,ci));
 }
 
-#if !BS_SURFACE_ONLY
-// Native 3D heterogeneous solid medium sampling & ratio-tracking shadow transmittance.
-// Channel contract: R = scatter, G = absorption, B = emission, A = density/mask in [0, 1].
-constexpr sampler kVol3dSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-struct HeteroSample {
-    float s;
-    float3 a, e;
-};
-
-inline void hetero_to_local_ray(device const Object &o, float time, float3 origin, float3 dir,
-                                thread float3 &lo, thread float3 &ld) {
-    float3x3 B = object_basis(o, time);
-    float3 org = o.origin.xyz;
-#if MOVING
-    if (o.closeOrigin.w > 0) org = mix(org, o.closeOrigin.xyz, time);
-#endif
-    float3 inv = 1.f / max(float3(dot(B[0], B[0]), dot(B[1], B[1]), dot(B[2], B[2])), float3(1e-20f));
-    lo = ((origin - org) * B) * inv;
-    ld = (dir * B) * inv;
-}
-
-inline HeteroSample hetero_sample(device const MapBank &bank, device const HeteroMedium &m, float3 localPos) {
-    float3 halfExt = max(m.half_sigma_s.xyz, float3(1e-6f));
-    float3 uvw = (localPos - m.center_majorant.xyz) / (2.f * halfExt) + 0.5f;
-    float4 v = float4(bank.volumes[m.meta.x].sample(kVol3dSampler, uvw));
-    float mask = saturate(v.w);
-    HeteroSample h;
-    h.s = max(v.x, 0.f) * mask * m.half_sigma_s.w;
-    h.a = m.sigma_a_base_g.xyz + max(v.y, 0.f) * mask * m.sigma_a_scale_frost.xyz;
-    h.e = max(v.z, 0.f) * mask * m.emit_color_scale.w * m.emit_color_scale.xyz;
-    return h;
-}
-
-inline float3 hetero_transmittance(device const MapBank &bank, device const HeteroMedium &m,
-                                   device const Object &o, float time, float3 origin, float3 dir,
-                                   float dist, uint key) {
-    if (dist <= 0.f) return float3(1.f);
-    float maj = max(m.center_majorant.w, 1e-6f);
-    float3 lo, ld;
-    hetero_to_local_ray(o, time, origin, dir, lo, ld);
-    float3 tr = float3(1.f);
-    float t = 0.f;
-    uint steps = (m.meta.w & kMediumLit) != 0u ? m.meta.y : min(m.meta.y, 256u);
-    for (uint i = 0u; i < steps; ++i) {
-        key = hash32(key + 0x9e3779b9u);
-        float u = (float(key >> 9) + 0.5f) * 0x1p-23f;
-        t -= log(1.f - u) / maj;
-        if (t >= dist) break;
-        HeteroSample h = hetero_sample(bank, m, lo + t * ld);
-        tr *= max(1.f - (h.s + h.a) / maj, 0.f);
-        if (max(tr.x, max(tr.y, tr.z)) <= 1e-4f) return float3(0.f);
-    }
-    return tr;
-}
-#endif
-
-// BS_DRAW_TRANSPARENT_SHADOWS_BIT (origin.w bit 9) on ordinary instances.
-constant uint transparent_shadows_bit=1u<<9;
-inline bool has_transparent_shadows(device const Object &o) {
-    return o.finish.w==0 && (uint(o.origin.w)&transparent_shadows_bit)!=0u;
-}
-
-inline float3 shadow_segment_tau(device const Object &o,device const MapBank &bank,World scene,
-                                 float3 p,float3 d,float t0,float t1,float time,uint step) {
-    float seg=max(0.f,t1-t0);
-    if (seg<=0.f) return float3(1.f);
-#if !BS_SURFACE_ONLY
-    device const HeteroMedium *hm=(has_hetero_medium && o.finish.w==0) ? medium_lookup(bank,o.label.x) : nullptr;
-    if (hm) {
-        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
-            (step*0x27d4eb2fu)^scene.coverage.key);
-        return hetero_transmittance(bank,*hm,o,time,p+t0*d,d,seg,skey);
-    }
-#else
-    (void)bank; (void)scene; (void)p; (void)d; (void)time; (void)step;
-#endif
-    return any(o.medium.rgb>0.f) ? exp(-o.medium.rgb*seg) : float3(1.f);
-}
-
-// A lamp inside a volume ends the shadow ray before the far wall, with the last stretch still to pay.
-float3 last_stretch(World scene,device const Object *objects,device const MapBank &bank,MediumStack media,
-                    float3 p,float3 d,float t0,float t1,float time,uint step) {
-#if !BS_SURFACE_ONLY
-    int cur=has_hetero_medium && t1<.9e5f ? medium_top(media) : -1;
-    if (cur>=0 && objects[cur].finish.w==0 && medium_lookup(bank,objects[cur].label.x)!=nullptr)
-        return shadow_segment_tau(objects[cur],bank,scene,p,d,t0,t1,time,step);
-#endif
-    return 1.f;
-}
-
 float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                   float time,float start=0,uint ignore=0,bool clear_shadow=false) {
     if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
@@ -736,16 +646,6 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
     }
     weight=0;
     hit.instance_id=~0u;
-}
-float phase_hg(float mu, float g) {
-    float d = max(.000001f,1+g*g-2*g*clamp(mu,-1.f,1.f));
-    return ((1-g*g)*(.25f/pi))*(rsqrt(d)/d);
-}
-float3 phase_direction(float3 d, float g, float2 u) {
-    float mu = abs(g)<.001f ? 2*u.x-1 : (1+g*g-sq((1-g*g)/(1-g+2*g*u.x)))/(2*g);
-    float2 xy = polar(u.y)*sqrt(saturate(1-mu*mu));
-    float3 t=basis_x(d);
-    return normalize(mu*d+xy.x*t+xy.y*cross(d,t));
 }
 float3 cone_direction(float3 axis, float height, float2 u) {
     float h = u.x*height;

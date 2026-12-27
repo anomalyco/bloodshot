@@ -5,6 +5,9 @@
 #pragma GCC visibility push(hidden)
 
 NSString *bs_trace_light(void) {
+    static const char k_tracking[] = {
+#embed "shaders/pathtrace_medium_tracking.metal.inc"
+    };
     static const char k_msl[] = {
 #embed "shaders/pathtrace_light.metal.inc"
     };
@@ -14,6 +17,7 @@ NSString *bs_trace_light(void) {
     static NSString *s;
     if (!s) {
         s = [@[
+            bs_embed_msl(k_tracking, sizeof(k_tracking)),
             bs_embed_msl(k_msl, sizeof(k_msl)),
             bs_embed_msl(k_tree, sizeof(k_tree)),
         ] componentsJoinedByString:@"\n"];
