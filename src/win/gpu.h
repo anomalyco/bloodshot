@@ -55,7 +55,7 @@ typedef struct {
   uint64_t pad_len;
   uint32_t w, h;
   unsigned owner;
-  bool software, logged;
+  bool software, fxc, logged;
   char adapter[256];
 } WinBridge;
 static _Thread_local WinBridge win = {.owner = UINT_MAX};
@@ -150,6 +150,7 @@ typedef enum { WinBackend_Auto, WinBackend_Vulkan, WinBackend_D3D12 } WinBackend
 typedef struct {
   WGPUInstance instance;
   WGPUAdapter adapter;
+  WGPUBackendType backend;
   bool software, dxc;
   int rank; // 3 discrete, 2 integrated, 1 unknown, 0 CPU/software
   char label[256];
@@ -311,6 +312,7 @@ static bool win_probe_backend(WinCandidate *out, WGPUInstanceBackend mask,
   if (!adapter) { wgpuInstanceRelease(instance); return false; }
   out->instance = instance;
   out->adapter = adapter;
+  out->backend = backend;
   out->dxc = compiler == WGPUDx12Compiler_Dxc && dxc_path && dxc_path[0];
   win_describe_adapter(out, backend);
   return true;
@@ -374,19 +376,22 @@ static bool win_open_device(WinCandidate *c, char *err, size_t err_cap) {
   win.device = device;
   win.queue = queue;
   win.software = c->software;
+  win.fxc = c->backend == WGPUBackendType_D3D12 && !c->dxc;
   memcpy(win.adapter, c->label, sizeof win.adapter);
   win.logged = false;
   win_log_adapter();
   return true;
 }
-static bool win_open_d3d12(WinCandidate *d3d, char *err, size_t err_cap) {
-  bool was_dxc = d3d->dxc;
-  if (win_open_device(d3d, err, err_cap)) return true;
-  if (!was_dxc) return false;
+static bool win_open_d3d12_fxc(char *err, size_t err_cap) {
   WinCandidate fxc = {0};
   return win_probe_backend(&fxc, WGPUInstanceBackend_DX12, WGPUBackendType_D3D12,
                            WGPUDx12Compiler_Fxc, NULL, err, err_cap) &&
          win_open_device(&fxc, err, err_cap);
+}
+static bool win_open_d3d12(WinCandidate *d3d, char *err, size_t err_cap) {
+  bool was_dxc = d3d->dxc;
+  if (win_open_device(d3d, err, err_cap)) return true;
+  return was_dxc && win_open_d3d12_fxc(err, err_cap);
 }
 static bool win_ensure(void) {
   if (win.device && win.queue) { win_log_adapter(); return true; }
@@ -406,9 +411,9 @@ static bool win_ensure(void) {
     if (win_probe_d3d12(&d3d, err, sizeof err))
       ok = win_open_d3d12(&d3d, err, sizeof err);
   } else {
-    // Prefer Vulkan so large WGSL and SPIR-V compute shaders avoid FXC, while
-    // still picking D3D12 when it offers a higher-tier GPU (for example
-    // hardware over a software Vulkan adapter, or discrete over integrated).
+    // Prefer Vulkan so large WGSL and SPIR-V compute shaders avoid FXC. Only
+    // pick D3D12 ahead of Vulkan when DXC is available and D3D12 offers a
+    // higher-tier GPU (hardware over software, or discrete over integrated).
     bool have_vk = win_probe_backend(&vk, WGPUInstanceBackend_Vulkan, WGPUBackendType_Vulkan,
                                      WGPUDx12Compiler_Undefined, NULL, err, sizeof err);
     bool have_d3d = false, probed_d3d = false;
@@ -418,8 +423,13 @@ static bool win_ensure(void) {
       probed_d3d = true;
       if (!have_vk && !have_d3d && d3d_err[0]) bs_err_set(err, sizeof err, d3d_err);
     }
-    if (have_d3d && (!have_vk || d3d.rank > vk.rank)) {
-      ok = win_open_d3d12(&d3d, err, sizeof err) || (have_vk && win_open_device(&vk, err, sizeof err));
+    if (have_d3d && !have_vk) {
+      ok = win_open_d3d12(&d3d, err, sizeof err);
+    } else if (have_d3d && d3d.dxc && d3d.rank > vk.rank) {
+      // Try Vulkan before falling back from D3D12+DXC to D3D12+FXC.
+      ok = win_open_device(&d3d, err, sizeof err) ||
+           win_open_device(&vk, err, sizeof err) ||
+           win_open_d3d12_fxc(err, sizeof err);
     } else if (have_vk) {
       ok = win_open_device(&vk, err, sizeof err);
       if (!ok && !probed_d3d) have_d3d = win_probe_d3d12(&d3d, err, sizeof err);
@@ -444,7 +454,10 @@ bool bs_win_wgpu_borrow(WGPUInstance *instance, WGPUDevice *device, WGPUQueue *q
   if (instance) *instance = win.instance;
   if (device) *device = win.device;
   if (queue) *queue = win.queue;
-  if (software) *software = win.software;
+  // FXC cannot compile Scene3D's large WGSL path-tracer shader. Report FXC as
+  // software to Compute so BLOODSHOT_TRACE=auto falls back cleanly to CPU while
+  // keeping win.device available for 2D canvas passes and stamps.
+  if (software) *software = win.software || win.fxc;
   if (adapter && adapter_cap) bs_err_set(adapter, adapter_cap, win.adapter);
   return true;
 }

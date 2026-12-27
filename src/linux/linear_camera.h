@@ -12,7 +12,15 @@ static AVFrame *picture(Camera *c, uint64_t index) {
                       s->start_time == AV_NOPTS_VALUE ? 0 : s->start_time,
                       AVSEEK_FLAG_BACKWARD) < 0)
       return NULL;
+    // Finish an in-progress EOF drain before flushing (and drop any lingering
+    // output after): FFmpeg 8.1's single-threaded HEVC decoder can otherwise
+    // emit a stale buffered frame from the prior drain on the next receive.
+    if (c->draining)
+      while (avcodec_receive_frame(c->decoder, c->frame) == 0)
+        av_frame_unref(c->frame);
     avcodec_flush_buffers(c->decoder);
+    while (avcodec_receive_frame(c->decoder, c->frame) == 0)
+      av_frame_unref(c->frame);
     c->next = 0;
     c->draining = false;
   }

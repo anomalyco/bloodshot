@@ -177,9 +177,12 @@ source target/win/env.sh
 
 - **GPU backend selection.** Set `BLOODSHOT_WGPU_BACKEND` to `auto` (default),
   `vulkan` or `d3d12`. `auto` prefers Vulkan so large WGSL and SPIR-V compute
-  shaders avoid FXC, while choosing D3D12 when it offers a higher-tier adapter
-  (using `dxcompiler.dll` when found on an absolute `PATH` entry and falling
-  back to FXC). Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
+  shaders avoid FXC, while choosing D3D12 when `dxcompiler.dll` is found (on
+  an absolute `PATH` entry, beside the executable, or in the system directory)
+  and D3D12 offers a higher-tier adapter. When D3D12 falls back to FXC as the
+  only available backend, `Scene3D` falls back to CPU tracing under
+  `BLOODSHOT_TRACE=auto` (and fails with a DXC diagnostic under
+  `BLOODSHOT_TRACE=wgpu`). Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
   adapter and GPU diagnostics to stderr.
 - **Video encoding.** `--backend ffmpeg` uses software encoding (`libx264` /
   `libx265`, requires the `gpl` FFmpeg build); `--backend nvenc` and

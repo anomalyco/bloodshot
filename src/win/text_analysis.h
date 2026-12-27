@@ -219,8 +219,11 @@ static bool bs_shape_span(BsBuild *b, IDWriteFontFace *face, const WCHAR *w,
       for (UINT32 k = 0; ok && k < actual; k++) {
         UINT32 gi = rtl ? actual - 1u - k : k;
         uint32_t cl = (uint32_t)inv[gi];
+        // DirectWrite's advanceOffset points along the run's advance direction
+        // (left for RTL); negate it so BsShapeGlyph.dx is always visual +right.
+        float dx = rtl ? -offs[gi].advanceOffset : offs[gi].advanceOffset;
         ok = bs_run_glyph(b, ri, rs + cl, gids[gi], advs[gi],
-                          offs[gi].advanceOffset, offs[gi].ascenderOffset, pen);
+                          dx, offs[gi].ascenderOffset, pen);
         pen += advs[gi];
       }
       if (inv && inv != inv_stack) free(inv);

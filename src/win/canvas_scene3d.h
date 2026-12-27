@@ -4,8 +4,27 @@
 #pragma once
 #include "../gpu/pathtrace_mat_ext_abi.h"
 
+static bool win_scene3d_backend_ok(void) {
+  const char *mode = getenv("BLOODSHOT_TRACE");
+  if (!mode || strcmp(mode, "wgpu") != 0) return true;
+  if (!win_ensure()) {
+    if (!frame.error[0])
+      bs_err_set(frame.error, sizeof frame.error, "cannot initialize the Windows wgpu device");
+    return false;
+  }
+  if (win.fxc) {
+    fail("Scene3D wgpu tracing on D3D12 requires dxcompiler.dll (DXC); FXC cannot compile the path-tracer shader (place dxcompiler.dll on PATH, use Vulkan, or set BLOODSHOT_TRACE=cpu)");
+    return false;
+  }
+  return true;
+}
+
 static uint64_t stage_plate(Input in, const Patch *patch) {
   if (selected) return fail("a project precomp cannot stage Scene3D geometry");
+  if (!win_scene3d_backend_ok()) {
+    frame.film.traced = false;
+    return 0;
+  }
   const float *ep = in.p;
   float *owned = NULL;
   char oerr[160] = {0};
@@ -40,6 +59,7 @@ uint64_t bloodshot_pathtrace_control(
   frame.error[0] = 0;
   if (!out || !w || !h || (uint64_t)w * h > len / 4)
     return fail("invalid Scene3D linear readback size");
+  if (!win_scene3d_backend_ok()) return 0;
   const float *ep = p;
   float *owned = NULL;
   char oerr[160] = {0};

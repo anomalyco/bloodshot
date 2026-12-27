@@ -323,7 +323,14 @@ static bool decode(Movie *m, unsigned i) {
   if (m->last < 0 || m->last > i || i > m->last + 16) {
     if (av_seek_frame(m->input, m->stream, pts, AVSEEK_FLAG_BACKWARD) < 0)
       return false;
+    // Finish an in-progress EOF drain before flushing (and drop any lingering
+    // output after) so a stale buffered HEVC frame cannot outlive a seek.
+    if (m->drain)
+      while (avcodec_receive_frame(m->decoder, m->frame) == 0)
+        av_frame_unref(m->frame);
     avcodec_flush_buffers(m->decoder);
+    while (avcodec_receive_frame(m->decoder, m->frame) == 0)
+      av_frame_unref(m->frame);
     m->drain = false;
   }
   m->last = -1;

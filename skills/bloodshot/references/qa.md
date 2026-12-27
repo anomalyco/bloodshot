@@ -30,6 +30,7 @@ After approving the stills and a short moving section, render the whole relay an
 
 ```sh
 ./scripts/bloodshot render copper_relay target/relay.mp4 --backend ffmpeg
+./target/copper_relay --audio-out target/copper_relay.wav
 ./scripts/bloodshot qa --audio target/copper_relay.wav --json
 ```
 

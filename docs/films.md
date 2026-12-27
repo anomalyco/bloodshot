@@ -37,4 +37,4 @@ On macOS, the compiled film also accepts these commands:
 ./target/copper_relay -o out.mp4 --preset master   # export presets: master, social-x, prores, ...
 ```
 
-`copper_relay` synthesises its own audio to `target/copper_relay.wav` and needs no external assets.
+`copper_relay` synthesises its own audio to a temporary WAV file per run (pass `--audio-out target/copper_relay.wav` to save a copy) and needs no external assets.

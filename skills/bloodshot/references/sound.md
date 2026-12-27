@@ -61,6 +61,7 @@ Read `report` and write `buffer` with `bloodshot.write_wav_i16(path, buf)` (16-b
 - **Edited project:** [project loudness](../../../src/project/media/loudness.blood) measures the pre-encode mix and proposes a gain. After [verifying the relay](first-film.md#lesson-1-hear-the-contact) and [building the project CLI](footage.md#use-the-blood-project-cli), try it with the relay WAV:
 
 ```sh
+./target/copper_relay --audio-out target/copper_relay.wav
 ./target/project init target/copper_relay.wav --rate 60 --size 1920x1080 -o target/listen.json
 ./target/project loudness target/listen.json --target -16.5 --ceiling -1.6 --json
 ```
