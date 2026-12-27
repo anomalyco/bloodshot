@@ -1,0 +1,289 @@
+/// Deterministic, stateless, exact-loop-safe discrete breaking-crest spray droplets.
+///
+/// Evaluates `Ocean` across recent emission slices in `[t_s - life_s.hi, t_s]`,
+/// spawns individual ballistic droplets where steep crests above mean sea level
+/// compress (`jacobian < bias`), and integrates each droplet in closed form under
+/// gravity and size-dependent linear aerodynamic drag toward the ocean wind.
+/// When `OceanConfig.loop_period_s` is set, emission slices divide the period
+/// evenly and wrap both birth timestamps and seeds so `t_s` and `t_s + period`
+/// match with zero seam. Returns `Particle` values in SI units (metres, seconds,
+/// right-handed Y-up) ready for `SphereCloud3D` / `Droplet` motion blur.
+namespace bloodshot
+
+priv const OCEAN_SPRAY_MAX_GRID: u32 = 512u32
+priv const OCEAN_SPRAY_MAX_RATE_HZ: f32 = 60.0f32
+priv const OCEAN_SPRAY_MAX_SLICES: u64 = 128u64
+priv const OCEAN_SPRAY_MAX_DROPS: u32 = 262_144u32
+priv const OCEAN_SPRAY_REF_RADIUS_M: f32 = 0.002f32
+priv const OCEAN_SPRAY_INV_U24: f32 = 1.0f32 / 16777216.0f32
+priv const OCEAN_SPRAY_S_TO_NS: f64 = 1.0e9
+
+/// Parameters for `Ocean.crest_spray` (SI units, right-handed Y-up).
+pub struct OceanSpraySpec {
+    /// World-space XZ patch width in metres (`> 0`).
+    pub width_m: f32 = 80.0
+    /// World-space XZ patch depth in metres (`> 0`).
+    pub depth_m: f32 = 80.0
+    /// World-space XZ patch minimum corner X in metres (finite).
+    pub origin_x: f32 = -40.0
+    /// World-space XZ patch minimum corner Z in metres (finite).
+    pub origin_z: f32 = -40.0
+    /// Candidate crest-sampling grid along X (`1..=512`).
+    pub grid_x: u32 = 64u32
+    /// Candidate crest-sampling grid along Z (`1..=512`).
+    pub grid_z: u32 = 64u32
+    /// Emission slices per second (`(0, 60]`). Snapped to divide `loop_period_s` when looping.
+    pub rate_hz: f32 = 12.0
+    /// Horizontal Jacobian threshold below which a crest sheds spray (`bias - jacobian > 0`).
+    pub bias: f32 = 0.45
+    /// Slope converting `bias - jacobian` into `[0, 1]` breaking strength (`>= 0`).
+    pub gain: f32 = 2.5
+    /// Maximum candidate droplets per breaking cell per emission slice.
+    pub drops_per_cell: u32 = 4u32
+    /// Droplet radius range in metres (`0 < lo <= hi`); defaults to `0.5-8 mm` sea spray.
+    pub radius_m: Range = Range { lo: 0.0005, hi: 0.008 }
+    /// Droplet lifetime range in seconds (`0 < lo <= hi`).
+    pub life_s: Range = Range { lo: 0.35, hi: 1.4 }
+    /// Extra launch speed range in m/s (`0 <= lo <= hi`) added along the crest normal.
+    pub launch_speed: Range = Range { lo: 1.2, hi: 4.5 }
+    /// Linear aerodynamic drag rate (`1/s`, `>= 0`) toward the ocean wind at a 2 mm reference drop.
+    /// Smaller drops scale as `sqrt(2 mm / r)` and drift farther downwind; heavy drops fly crisp arcs.
+    pub wind_drag: f32 = 1.4
+    /// Downward gravitational acceleration in m/s^2 (`>= 0`).
+    pub gravity: f32 = 9.80665
+    /// Hard cap on returned live droplets (`0..=262_144`).
+    pub max_drops: u32 = 8192u32
+    /// Deterministic 64-bit seed.
+    pub seed: u64 = 1u64
+}
+
+@derive(Copy)
+priv struct SprayClock {
+    priv t_query: f64
+    priv dt_slice: f64
+    priv dt_vel: f64
+    priv period: f64
+    priv loop_slices: i64
+}
+
+@derive(Copy)
+priv struct SprayCell {
+    priv dx_m: f32
+    priv dz_m: f32
+    priv pos: V3
+    priv normal: V3
+    priv vel: V3
+    priv prob: f32
+    priv key: u64
+}
+
+@inline
+priv fn OceanSpraySpec.range_ok(r: Range, allow_zero: bool) -> bool {
+    if !std.f32.is_finite(r.lo) || !std.f32.is_finite(r.hi) || r.hi < r.lo { return false }
+    if allow_zero { r.lo >= 0.0 } else { r.lo > 0.0 }
+}
+
+priv fn OceanSpraySpec.validate(s: OceanSpraySpec) fails { Error } {
+    if !std.f32.is_finite(s.width_m) || s.width_m <= 0.0
+        || !std.f32.is_finite(s.depth_m) || s.depth_m <= 0.0
+        || !std.f32.is_finite(s.origin_x) || !std.f32.is_finite(s.origin_z)
+        || s.grid_x < 1u32 || s.grid_z < 1u32
+        || s.grid_x > OCEAN_SPRAY_MAX_GRID || s.grid_z > OCEAN_SPRAY_MAX_GRID {
+        fail err(ErrorKind.Verify, "Ocean.crest_spray: invalid patch dimensions, origin, or grid size")
+    }
+    if !std.f32.is_finite(s.rate_hz) || s.rate_hz <= 0.0 || s.rate_hz > OCEAN_SPRAY_MAX_RATE_HZ
+        || !std.f32.is_finite(s.bias) || !std.f32.is_finite(s.gain) || s.gain < 0.0
+        || !OceanSpraySpec.range_ok(s.radius_m, false)
+        || !OceanSpraySpec.range_ok(s.life_s, false)
+        || !OceanSpraySpec.range_ok(s.launch_speed, true)
+        || !std.f32.is_finite(s.wind_drag) || s.wind_drag < 0.0
+        || !std.f32.is_finite(s.gravity) || s.gravity < 0.0
+        || s.max_drops > OCEAN_SPRAY_MAX_DROPS {
+        fail err(ErrorKind.Verify, "Ocean.crest_spray: invalid emission, range, drag, gravity, or max_drops")
+    }
+}
+
+@inline
+priv fn OceanSpraySpec.rand01(seed: u64, lane: u64) -> f32 {
+    let h = std.hash.mix64(seed ^ std.hash.mix64(lane ^ 0x9e37_79b9_7f4a_7c15u64))
+    ((h >> 40u64) & 0xFF_FFFFu64).to_f32() * OCEAN_SPRAY_INV_U24
+}
+
+@inline
+priv fn OceanSpraySpec.drop_seed(base: u64, slot_key: u64, cell_key: u64, d: u64) -> u64 {
+    let a = std.hash.mix64(base ^ std.hash.mix64(slot_key ^ 0xbf58_476d_1ce4_e5b9u64))
+    let b = std.hash.mix64(cell_key ^ std.hash.mix64(d ^ 0x94d0_49bb_1331_11ebu64))
+    std.hash.mix64(a ^ b)
+}
+
+/// Exact closed-form integration of `dv/dt = g + gamma * (wind - v)` over `age` seconds.
+@inline
+priv fn OceanSpraySpec.ballistic(p0: V3, v0: V3, wind: V3, gravity: f32, gamma: f32, age: f32) -> (V3, V3) {
+    let g_vec = v3(0.0, -gravity, 0.0)
+    let x = gamma * age
+    if x < 1.0e-4 {
+        let a0 = g_vec.add(wind.sub(v0).mul(gamma))
+        let vel = v0.add(a0.mul(age))
+        let pos = p0.add(v0.mul(age)).add(a0.mul(0.5 * age * age))
+        return (pos, vel)
+    }
+    let inv_g = 1.0 / gamma
+    let v_term = wind.add(g_vec.mul(inv_g))
+    let dv = v0.sub(v_term)
+    let e = std.f32.exp(-std.f32.min(x, 60.0))
+    let vel = v_term.add(dv.mul(e))
+    let pos = p0.add(v_term.mul(age)).add(dv.mul((1.0 - e) * inv_g))
+    (pos, vel)
+}
+
+priv fn SprayClock.new(t_s: f32, rate_hz: f32, max_life_s: f32, loop_period_s: Option<f32>) -> SprayClock {
+    let t_raw = if std.f32.is_finite(t_s) { t_s.to_f64() } else { 0.0 }
+    let min_dt = max_life_s.to_f64() / OCEAN_SPRAY_MAX_SLICES.to_f64()
+    let dt_want = std.f64.max(1.0 / rate_hz.to_f64(), std.f64.max(min_dt, 1.0e-4))
+    if loop_period_s is .Some(pf) && std.f32.is_finite(pf) && pf > 0.0 {
+        let p = pf.to_f64()
+        let count = std.f64.max(1.0, std.f64.round_ties_even(p / dt_want)).to_i64()
+        let dt_slice = p / count.to_f64()
+        let t_mod = t_raw - std.f64.floor(t_raw / p) * p
+        let t_query = if t_mod >= p || t_mod < 0.0 { 0.0 } else { t_mod }
+        let dt_vel = if count > 1i64 { dt_slice } else { std.f64.min(0.05, 0.25 * p) }
+        return SprayClock { t_query, dt_slice, dt_vel, period: p, loop_slices: count }
+    }
+    SprayClock { t_query: t_raw, dt_slice: dt_want, dt_vel: dt_want, period: 0.0, loop_slices: 0i64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn SprayClock.slot(c: SprayClock, k: i64) -> (f64, u64) {
+    if c.loop_slices > 0i64 {
+        let s = k.rem_floor(c.loop_slices)
+        return (s.to_f64() * c.dt_slice, s.to_u64())
+    }
+    let key = if k >= 0i64 { k.to_u64() } else { (0i64 - k).to_u64() ^ 0x8000_0000_0000_0000u64 }
+    (k.to_f64() * c.dt_slice, key)
+}
+
+@inline
+priv fn SprayClock.prev_time(c: SprayClock, k: i64) -> f64 {
+    if c.loop_slices == 1i64 {
+        let t = c.period - c.dt_vel
+        return if t >= 0.0 { t } else { 0.0 }
+    }
+    let (tb, _) = c.slot(k - 1i64)
+    tb
+}
+
+priv fn OceanSpraySpec.emit_cell(
+    spec: OceanSpraySpec, cell: SprayCell, slot_key: u64, base_age: f64, dt_slice: f64,
+    wind: V3, now_frame: OceanFrame, mut out: Vec<Particle>,
+) {
+    let cap = spec.max_drops.to_u64()
+    let r_span = spec.radius_m.hi - spec.radius_m.lo
+    let l_span = spec.life_s.hi - spec.life_s.lo
+    let v_span = spec.launch_speed.hi - spec.launch_speed.lo
+    let id_rot = RigidQuat.from_axis_angle(v3(0.0, 1.0, 0.0), 0.0)
+    let tint = bloodshot.color.Rgb { r: 0.94, g: 0.98, b: 1.0 }
+    for d in 0u64..spec.drops_per_cell.to_u64() {
+        if out.len() >= cap { return }
+        let dseed = OceanSpraySpec.drop_seed(spec.seed, slot_key, cell.key, d)
+        if OceanSpraySpec.rand01(dseed, 0u64) >= cell.prob { continue }
+        let jitter = OceanSpraySpec.rand01(dseed, 1u64).to_f64() * dt_slice
+        let age_d = base_age - jitter
+        if age_d < 0.0 { continue }
+        let life_f = spec.life_s.lo + l_span * OceanSpraySpec.rand01(dseed, 2u64)
+        let age_f = age_d.to_f32()
+        if age_f >= life_f { continue }
+        // Quadratic skew produces many fine spray droplets with occasional chunky 5-8 mm drops.
+        let ur = OceanSpraySpec.rand01(dseed, 3u64)
+        let radius = spec.radius_m.lo + r_span * ur * ur
+        let jx = (OceanSpraySpec.rand01(dseed, 4u64) - 0.5) * cell.dx_m
+        let jz = (OceanSpraySpec.rand01(dseed, 5u64) - 0.5) * cell.dz_m
+        let p0 = v3(cell.pos.x + jx, cell.pos.y + radius, cell.pos.z + jz)
+        let az = std.f32.TAU * OceanSpraySpec.rand01(dseed, 6u64)
+        let spread = 0.55 * OceanSpraySpec.rand01(dseed, 7u64)
+        let dir = v3(
+            cell.normal.x + std.f32.cos(az) * spread,
+            std.f32.max(cell.normal.y, 0.35) + 0.35,
+            cell.normal.z + std.f32.sin(az) * spread,
+        ).unit()
+        let spd = (spec.launch_speed.lo + v_span * OceanSpraySpec.rand01(dseed, 8u64)) * (0.6 + 0.4 * cell.prob)
+        let v0 = cell.vel.add(dir.mul(spd))
+        let gamma = spec.wind_drag * std.f32.sqrt(OCEAN_SPRAY_REF_RADIUS_M / std.f32.max(radius, 0.0002))
+        let (pos, vel) = OceanSpraySpec.ballistic(p0, v0, wind, spec.gravity, gamma, age_f)
+        // Drop droplets that have already fallen back beneath the live sea surface.
+        let sea_y = now_frame.sample(pos.x, pos.z).disp.y
+        if pos.y < sea_y - 0.05 { continue }
+        let age_ns = std.f64.round_ties_even(age_d * OCEAN_SPRAY_S_TO_NS).to_i64()
+        let life_ns = std.f64.round_ties_even(life_f.to_f64() * OCEAN_SPRAY_S_TO_NS).to_i64()
+        out.push(Particle {
+            pos, vel, rot: id_rot, ang_vel: v3(0.0, 0.0, 0.0), radius,
+            age: std.time.Duration { ns: age_ns },
+            life: std.time.Duration { ns: life_ns },
+            density: 1025.0, temp_k: 0.0, color: tint, seed: dseed,
+        })
+    }
+}
+
+/// Sample discrete, ballistic, wind-drifted spray droplets shed from breaking crests at `t_s`.
+///
+/// Pure, deterministic function of `(o, t_s, spec)` with zero frame-to-frame state.
+/// When `o` was built with `OceanConfig.loop_period_s: .Some(T)`, `crest_spray(t_s, spec)`
+/// and `crest_spray(t_s + T, spec)` wrap seamlessly across the loop boundary.
+pub fn Ocean.crest_spray(o: Ocean, t_s: f32, spec: OceanSpraySpec) -> Vec<Particle> fails { Error } {
+    spec.validate()?
+    let out: Vec<Particle> = []
+    if spec.max_drops == 0u32 || spec.drops_per_cell == 0u32 || spec.gain <= 0.0 || o.cascades.is_empty() {
+        return out
+    }
+    let (gx, gz) = (spec.grid_x.to_u64(), spec.grid_z.to_u64())
+    let (dx_m, dz_m) = (spec.width_m / gx.to_f32(), spec.depth_m / gz.to_f32())
+    let k_nyq = std.f64.PI / std.f64.max(std.f64.max(dx_m.to_f64(), dz_m.to_f64()), 1.0e-6)
+    let clock = SprayClock.new(t_s, spec.rate_hz, spec.life_s.hi, o.loop_period_s)
+    let k_max = std.f64.floor(clock.t_query / clock.dt_slice).to_i64()
+    let k_min = std.f64.floor((clock.t_query - spec.life_s.hi.to_f64()) / clock.dt_slice).to_i64()
+    let wind = v3(
+        o.wind_speed * std.f32.cos(o.wind_dir_rad),
+        0.0,
+        o.wind_speed * std.f32.sin(o.wind_dir_rad),
+    )
+    let inv_dt = (1.0 / clock.dt_vel).to_f32()
+    let now_frame = evaluate_ocean(o, clock.t_query.to_f32(), k_nyq)
+    let prev_frame = evaluate_ocean(o, clock.prev_time(k_min).to_f32(), k_nyq)
+    let cap = spec.max_drops.to_u64()
+    let k = k_min
+    while k <= k_max && out.len() < cap {
+        let (t_birth, slot_key) = clock.slot(k)
+        let cur_frame = evaluate_ocean(o, t_birth.to_f32(), k_nyq)
+        let base_age = clock.t_query - k.to_f64() * clock.dt_slice
+        for iz in 0u64..gz {
+            if out.len() >= cap { break }
+            let wz = spec.origin_z + (iz.to_f32() + 0.5) * dz_m
+            for ix in 0u64..gx {
+                if out.len() >= cap { break }
+                let wx = spec.origin_x + (ix.to_f32() + 0.5) * dx_m
+                let s = cur_frame.sample(wx, wz)
+                if s.disp.y <= 0.0 || !std.f32.is_finite(s.jacobian) { continue }
+                let strength = ui.clamp01((spec.bias - s.jacobian) * spec.gain)
+                if strength <= 0.0 { continue }
+                let sp = prev_frame.sample(wx, wz)
+                let cvel = s.disp.sub(sp.disp).mul(inv_dt)
+                // Rising and peaking crests shed the most spray; descending faces taper off.
+                let up_gate = ui.clamp01(0.35 + 0.65 * ui.clamp01(cvel.y / 1.5))
+                let prob = strength * up_gate
+                if prob <= 0.0 { continue }
+                let cell = SprayCell {
+                    dx_m, dz_m,
+                    pos: v3(wx + s.disp.x, s.disp.y, wz + s.disp.z),
+                    normal: s.normal, vel: cvel, prob,
+                    key: iz * gx + ix,
+                }
+                spec.emit_cell(cell, slot_key, base_age, clock.dt_slice, wind, now_frame, mut out)
+            }
+        }
+        if clock.loop_slices != 1i64 {
+            prev_frame = move cur_frame
+        }
+        k += 1i64
+    }
+    out
+}

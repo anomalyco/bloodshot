@@ -1,17 +1,33 @@
 /// Light that has been inside the water, for `Ocean.bake_view`.
 ///
-/// Single scattering of the sun and the sky along the refracted view ray, up to
-/// the back face of a thin crest. Everything is in metres and linear radiance.
+/// Single scattering, Wrenninge-style multi-octave forward multiple scattering,
+/// and similarity-theory (Kubelka-Munk) diffuse scattering with entrained
+/// micro-bubbles along the refracted view ray, up to the back face of a thin
+/// crest. Everything is in metres and linear radiance.
 namespace bloodshot
 
-// ── Single-scattered underwater optics ──────────────────────────────────────
+// ── Underwater optics (single + multiple scattering & bubble diffusion) ─────
+
+/// Hemispherical-diffuse Fresnel reflectance of air -> water at IOR 1.333.
+priv const OCEAN_OPTICS_F_DIFF: f32 = 0.06641f32
+/// Internal diffuse reflectance of water -> air: `1 - (1 - F_d) * eta^2`.
+priv const OCEAN_OPTICS_R_INT: f32 = 0.47459f32
+/// Effective Henyey-Greenstein asymmetry of entrained micro-bubbles.
+priv const OCEAN_OPTICS_BUBBLE_G: f32 = 0.55f32
 
 priv struct OceanDispTile { priv inv_len: f64, priv n: u64, priv disp: Vec<V3> }
 
 priv struct OceanOpticsSolver {
-    priv cfg: OceanOptics, priv sunward: V3, priv sigma_t: V3, priv sun_dir: V3, priv sun_w: V3
-    priv t_sun: f32, priv sky_in: Vec<f32>, priv has_sun: bool, priv active: bool
+    priv cfg: OceanOptics, priv sunward: V3, priv sun_dir: V3, priv sun_w: V3
+    priv t_sun: f32, priv f_sun: f32, priv sky_in: Vec<f32>, priv sky_in_bubble: Vec<f32>
+    priv has_sun: bool, priv active: bool
     priv is_flat: bool, priv large_len_max: f64, priv tiles: Vec<OceanDispTile>
+}
+
+@derive(Copy)
+priv struct OceanMedium {
+    priv ss: V3, priv st: V3, priv omega: V3, priv r_air: V3
+    priv g: f32, priv rem: f32, priv has_sc: bool
 }
 
 @inline priv fn OceanOpticsSolver.fresnel(cos_i: f32) -> (f32, f32) {
@@ -38,6 +54,46 @@ priv struct OceanOpticsSolver {
 @inline priv fn OceanOpticsSolver.mul_v3(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
 
 @inline priv fn OceanOpticsSolver.div_safe(a: f32, b: f32) -> f32 { if b > 1.0e-6 { a / b } else { 0.0 } }
+
+/// Kubelka-Munk / similarity-theory semi-infinite diffuse reflectance in `[0, 1]`,
+/// amplified by internal water-air reflections (`R / (1 - r_int * R)`).
+/// Multiplying by `(1 - r_int)` stays strictly `<= 1.0` even when `sa == 0`.
+@inline priv fn OceanOpticsSolver.km_body(sa: f32, ssp: f32) -> f32 {
+    let stp = sa + ssp
+    if stp <= 1.0e-6 || ssp <= 0.0 { return 0.0 }
+    let s = std.f32.sqrt(ui.clamp01(sa / stp))
+    let r = (1.0 - s) / (1.0 + s)
+    r / std.f32.max(1.0 - OCEAN_OPTICS_R_INT * r, 1.0e-6)
+}
+
+@inline priv fn OceanOpticsSolver.medium(sol: OceanOpticsSolver, aeration: f32) -> (OceanMedium, f32) {
+    let sa = sol.cfg.sigma_a
+    let s0 = sol.cfg.sigma_s
+    let sb = sol.cfg.bubble_scatter * ui.clamp01(aeration)
+    let ss = v3(s0.x + sb, s0.y + sb, s0.z + sb)
+    let st = sa.add(ss)
+    let has_sc = ss.x > 0.0 || ss.y > 0.0 || ss.z > 0.0
+    let s0_mean = (s0.x + s0.y + s0.z) * (1.0f32 / 3.0f32)
+    let w_b = if sb > 0.0 && s0_mean + sb > 1.0e-6 { sb / (s0_mean + sb) } else { 0.0 }
+    let g = sol.cfg.phase_g + (OCEAN_OPTICS_BUBBLE_G - sol.cfg.phase_g) * w_b
+    let omega = v3(
+        OceanOpticsSolver.div_safe(ss.x, st.x),
+        OceanOpticsSolver.div_safe(ss.y, st.y),
+        OceanOpticsSolver.div_safe(ss.z, st.z),
+    )
+    let one_mg = 1.0 - sol.cfg.phase_g
+    let sb_p = sb * (1.0 - OCEAN_OPTICS_BUBBLE_G)
+    let r_air = v3(
+        OceanOpticsSolver.km_body(sa.x, s0.x * one_mg + sb_p),
+        OceanOpticsSolver.km_body(sa.y, s0.y * one_mg + sb_p),
+        OceanOpticsSolver.km_body(sa.z, s0.z * one_mg + sb_p),
+    )
+    // Reserve headroom for the single-scattered backscatter already leaving the escape cone
+    // so `single + diffuse <= 1` across all `g in (-0.999, 0.999)` when `sigma_a == 0`.
+    let b_share = 0.5 * (1.0 - std.f32.clamp(g, -0.99, 0.99))
+    let rem = std.f32.max(0.0, 1.0 - 0.65 * b_share)
+    (OceanMedium { ss, st, omega, r_air, g, rem, has_sc }, w_b)
+}
 
 /// Share of the light under the surface that leaves it at `cos_i` to the normal, in air.
 @inline priv fn ocean_optics_exit(cos_i: f32) -> f32 {
@@ -76,15 +132,16 @@ priv fn ocean_optics_sky(phase_g: f32) -> Vec<f32> {
 }
 
 priv fn ocean_optics_new(cfg: OceanOptics, slices: [CascadeSlice], hs_m: f64) -> OceanOpticsSolver {
-    let sigma_t = cfg.sigma_a.add(cfg.sigma_s)
     let sunward = cfg.sunward ?? cfg.sky
     let active = cfg.sigma_s.x > 0.0 || cfg.sigma_s.y > 0.0 || cfg.sigma_s.z > 0.0
+        || cfg.bubble_scatter > 0.0
         || cfg.sky.x > 0.0 || cfg.sky.y > 0.0 || cfg.sky.z > 0.0
         || sunward.x > 0.0 || sunward.y > 0.0 || sunward.z > 0.0
     let sl = cfg.sun_dir.length()
     let sun_dir = if sl > 1.0e-6 { cfg.sun_dir.mul(1.0 / sl) } else { v3(0.0, -1.0, 0.0) }
     let has_sun = sun_dir.y > 1.0e-4 && (cfg.sun.x > 0.0 || cfg.sun.y > 0.0 || cfg.sun.z > 0.0)
-    let (t_sun, cos_st): (f32, f32) = if has_sun { ocean_optics_beam(sun_dir.y) } else { (0.0, 1.0) }
+    let (f_sun, cos_st): (f32, f32) = if has_sun { OceanOpticsSolver.fresnel(sun_dir.y) } else { (1.0, 1.0) }
+    let t_sun = if has_sun { (1.0 - f_sun) * OCEAN_VIEW_ETA * OCEAN_VIEW_ETA * sun_dir.y / cos_st } else { 0.0 }
     let sun_w = if has_sun { v3(OCEAN_VIEW_ETA * sun_dir.x, cos_st, OCEAN_VIEW_ETA * sun_dir.z).unit() } else { v3(0.0, 1.0, 0.0) }
     let (max_len, max_idx) = (0.0f64, 0u64)
     for i in 0u64..slices.len {
@@ -101,8 +158,10 @@ priv fn ocean_optics_new(cfg: OceanOptics, slices: [CascadeSlice], hs_m: f64) ->
             }
         }
     }
+    let sky_in = if active { ocean_optics_sky(cfg.phase_g) } else { [] }
+    let sky_in_bubble = if active && cfg.bubble_scatter > 0.0 { ocean_optics_sky(OCEAN_OPTICS_BUBBLE_G) } else { [] }
     OceanOpticsSolver {
-        cfg: OceanOptics { ..cfg }, sunward, sigma_t, sun_dir, sun_w, t_sun, sky_in: if active { ocean_optics_sky(cfg.phase_g) } else { [] },
+        cfg: OceanOptics { ..cfg }, sunward, sun_dir, sun_w, t_sun, f_sun, sky_in, sky_in_bubble,
         has_sun, active, is_flat: tiles.is_empty(), large_len_max: max_len, tiles,
     }
 }
@@ -137,10 +196,10 @@ priv fn ocean_optics_new(cfg: OceanOptics, slices: [CascadeSlice], hs_m: f64) ->
     dy
 }
 
-@inline priv fn OceanOpticsSolver.flat_tail(sol: OceanOpticsSolver, dir_y: f32, sun_t: V3, sky_t: V3, tr: V3) -> V3 {
+@inline priv fn OceanOpticsSolver.flat_tail(sol: OceanOpticsSolver, med: OceanMedium, dir_y: f32, sun_t: V3, sky_t: V3, tr: V3) -> V3 {
     let down = std.f32.max(-dir_y, 0.0)
     let (ks, kk) = (1.0 + down / std.f32.max(sol.sun_w.y, 0.15), 1.0 + 1.2 * down)
-    let (st, ss) = (sol.sigma_t, sol.cfg.sigma_s)
+    let (st, ss) = (med.st, med.ss)
     v3(
         ss.x * (OceanOpticsSolver.div_safe(sun_t.x, st.x * ks) + OceanOpticsSolver.div_safe(sky_t.x, st.x * kk)) * tr.x,
         ss.y * (OceanOpticsSolver.div_safe(sun_t.y, st.y * ks) + OceanOpticsSolver.div_safe(sky_t.y, st.y * kk)) * tr.y,
@@ -148,7 +207,60 @@ priv fn ocean_optics_new(cfg: OceanOptics, slices: [CascadeSlice], hs_m: f64) ->
     )
 }
 
-priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_min: f32) -> V3 {
+/// Three-octave Wrenninge-style forward multiple scattering of the refracted sun beam.
+/// Absorption `sigma_a` stays unreduced so red is filtered out into jade/emerald;
+/// each octave scales `sigma_s` by `a_k = 0.5^k` and weight by `b_k = 0.5^k` so
+/// its integrated scattering contribution remains strictly bounded by `omega^k * b_k`.
+@inline priv fn OceanOpticsSolver.sun_octaves(
+    sol: OceanOpticsSolver, med: OceanMedium, ts: f32, cos_th: f32, path_m: f32,
+) -> V3 {
+    let ms = sol.cfg.multi_scatter
+    let sa = sol.cfg.sigma_a
+    let (ak, bk, ck) = (0.5f32, 0.5f32, 0.5f32)
+    let omk = med.omega
+    let sum = v3(0.0, 0.0, 0.0)
+    for _k in 0u64..3u64 {
+        let ssk = med.ss.mul(ak)
+        let trk = OceanOpticsSolver.exp_neg(sa.add(ssk), path_m)
+        let ph = OceanOpticsSolver.hg_phase(cos_th, med.g * ck)
+        let w = OceanOpticsSolver.mul_v3(OceanOpticsSolver.mul_v3(omk, ssk), trk)
+        sum = sum.add(OceanOpticsSolver.mul_v3(w, sol.cfg.sun.mul(ts * ph * bk * ms)))
+        ak *= 0.5
+        bk *= 0.5
+        ck *= 0.5
+        omk = OceanOpticsSolver.mul_v3(omk, med.omega)
+    }
+    sum
+}
+
+/// Diffuse Kubelka-Munk upwelling radiance (in air-equivalent units, before `t_exit`).
+/// `sun_scale` and `sky_scale` cap the share so single + diffuse stays strictly `<= 1`
+/// on both flat conservative seas and uniform-sky white-furnace crests.
+@inline priv fn OceanOpticsSolver.diffuse_ms(sol: OceanOpticsSolver, med: OceanMedium, sun_scale: f32) -> V3 {
+    let eta2 = OCEAN_VIEW_ETA * OCEAN_VIEW_ETA
+    let ms = sol.cfg.multi_scatter
+    let sun_d = if sol.has_sun {
+        let e_in = sol.sun_dir.y * (1.0 - sol.f_sun) * eta2 / std.f32.PI
+        sol.cfg.sun.mul(e_in * med.rem * sun_scale * ms)
+    } else { v3(0.0, 0.0, 0.0) }
+    // Single-scattered uniform sky is at most `(1 - F_d) * eta^2 ~= 0.525`; `0.45` keeps total < 1.
+    let sky_d = sol.cfg.sky.mul((1.0 - OCEAN_OPTICS_F_DIFF) * eta2 * 0.45 * med.rem * ms)
+    OceanOpticsSolver.mul_v3(med.r_air, sun_d.add(sky_d))
+}
+
+@inline priv fn OceanOpticsSolver.sample_sky(sol: OceanOpticsSolver, dir_y: f32, w_b: f32) -> V3 {
+    let slope = 16.0 * (std.f32.max(-1.0, std.f32.min(1.0, dir_y)) + 1.0)
+    let cell = std.num.min<u64>(slope.to_u64(), 31u64)
+    let frac = slope - cell.to_f32()
+    let s0 = sol.sky_in[cell] + (sol.sky_in[cell + 1u64] - sol.sky_in[cell]) * frac
+    let s = if w_b > 0.0 && sol.sky_in_bubble.len() == 33u64 {
+        let sb = sol.sky_in_bubble[cell] + (sol.sky_in_bubble[cell + 1u64] - sol.sky_in_bubble[cell]) * frac
+        s0 + (sb - s0) * w_b
+    } else { s0 }
+    sol.cfg.sky.mul(s)
+}
+
+priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_min: f32, aeration: f32) -> V3 {
     if !sol.active { return v3(0.0, 0.0, 0.0) }
     let to_eye = eye.sub(pos)
     let el = to_eye.length()
@@ -159,22 +271,23 @@ priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_m
     let (fres, cos_t) = OceanOpticsSolver.fresnel(cos_i)
     let t_exit = 1.0 - fres
     let dir = view_dir.mul(-OCEAN_VIEW_ETA).add(n.mul(OCEAN_VIEW_ETA * cos_i - cos_t)).unit()
+    let (med, w_b) = sol.medium(aeration)
     let sun_base = if sol.has_sun {
-        sol.cfg.sun.mul(sol.t_sun * OceanOpticsSolver.hg_phase(sol.sun_w.dot(dir), sol.cfg.phase_g))
+        sol.cfg.sun.mul(sol.t_sun * OceanOpticsSolver.hg_phase(sol.sun_w.dot(dir), med.g))
     } else { v3(0.0, 0.0, 0.0) }
-    let slope = 16.0 * (std.f32.max(-1.0, std.f32.min(1.0, dir.y)) + 1.0)
-    let cell = std.num.min<u64>(slope.to_u64(), 31u64)
-    let sky_base = sol.cfg.sky.mul(sol.sky_in[cell] + (sol.sky_in[cell + 1u64] - sol.sky_in[cell]) * (slope - cell.to_f32()))
+    let sky_base = sol.sample_sky(dir.y, w_b)
+    let ms = sol.cfg.multi_scatter
     if sol.is_flat || fp_min.to_f64() >= sol.large_len_max {
-        return sol.flat_tail(dir.y, sun_base, sky_base, v3(1.0, 1.0, 1.0)).mul(t_exit)
+        let base = sol.flat_tail(med, dir.y, sun_base, sky_base, v3(1.0, 1.0, 1.0))
+        let tot = if ms > 0.0 && med.has_sc { base.add(sol.diffuse_ms(med, 1.0)) } else { base }
+        return tot.mul(t_exit)
     }
     let steps: [f32; 8] = [0.14, 0.24, 0.40, 0.68, 1.15, 1.9, 3.1, 5.0]
     let (px, pz) = (pos.x.to_f64(), pos.z.to_f64())
     let py = sol.surface_y(px, pz) - 0.01
     let inv_swy = 1.0 / std.f32.max(sol.sun_w.y, 0.15)
-    let has_sc = sol.cfg.sigma_s.x > 0.0 || sol.cfg.sigma_s.y > 0.0 || sol.cfg.sigma_s.z > 0.0
     let acc = v3(0.0, 0.0, 0.0)
-    let (s_cur, prev_s, prev_depth, last_dsun) = (0.0f32, 0.0f32, 0.01f32, 0.01f32)
+    let (s_cur, prev_s, prev_depth, last_dsun, exit_s) = (0.0f32, 0.0f32, 0.01f32, 0.01f32, 0.0f32)
     let exited = for i in 0u64..8u64 {
         let ds = steps[i]
         let s_mid = s_cur + 0.5 * ds
@@ -182,7 +295,8 @@ priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_m
         let hq = sol.surface_y(qx, qz)
         if qy > hq {
             let frac = ui.clamp01(prev_depth / std.f32.max(prev_depth + (qy - hq), 1.0e-5))
-            let tr = OceanOpticsSolver.exp_neg(sol.sigma_t, prev_s + frac * (s_mid - prev_s))
+            exit_s = prev_s + frac * (s_mid - prev_s)
+            let tr = OceanOpticsSolver.exp_neg(med.st, exit_s)
             let d_out = v3(dir.x, std.f32.max(dir.y, 0.05), dir.z).unit()
             // The far side of the crest shows the sky behind it, brightest around the sun.
             let align = std.f32.max(0.0, d_out.dot(sol.sun_dir))
@@ -191,8 +305,8 @@ priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_m
             break true
         }
         let depth = hq - qy
-        if has_sc {
-            let (d_sun, sun_loc) = if sol.has_sun {
+        if med.has_sc {
+            let (d_sun, sun_loc, sun_ms) = if sol.has_sun {
                 let d0 = depth * inv_swy
                 let (sx_o, sz_o) = (sol.sun_w.x * d0, sol.sun_w.z * d0)
                 let hs = sol.surface_y(qx + sx_o.to_f64(), qz + sz_o.to_f64())
@@ -203,27 +317,36 @@ priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_m
                 let sl = if sh > 0.01 { std.f32.max(-1.2, std.f32.min(1.2, (hs - hq) / sh)) } else { 0.0 }
                 let nb = if sh > 0.01 { v3(-sl * sx_o / sh, 1.0, -sl * sz_o / sh).unit() } else { v3(0.0, 1.0, 0.0) }
                 let csi = nb.dot(sol.sun_dir)
-                let sb = if csi > 0.01 {
+                if csi > 0.01 {
                     let (ts, cst) = ocean_optics_beam(csi)
                     let sw = sol.sun_dir.mul(OCEAN_VIEW_ETA).add(nb.mul(cst - OCEAN_VIEW_ETA * csi)).unit()
-                    sol.cfg.sun.mul(ts * OceanOpticsSolver.hg_phase(sw.dot(dir), sol.cfg.phase_g))
-                } else { v3(0.0, 0.0, 0.0) }
-                (ds_e, sb)
-            } else { (depth, v3(0.0, 0.0, 0.0)) }
+                    let cos_th = sw.dot(dir)
+                    let sb = sol.cfg.sun.mul(ts * OceanOpticsSolver.hg_phase(cos_th, med.g))
+                    let sm = if ms > 0.0 { sol.sun_octaves(med, ts, cos_th, ds_e + s_mid) } else { v3(0.0, 0.0, 0.0) }
+                    (ds_e, sb, sm)
+                } else { (ds_e, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)) }
+            } else { (depth, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)) }
             last_dsun = d_sun
-            let sun_in = OceanOpticsSolver.mul_v3(sun_loc, OceanOpticsSolver.exp_neg(sol.sigma_t, d_sun))
-            let sky_in = OceanOpticsSolver.mul_v3(sky_base, OceanOpticsSolver.exp_neg(sol.sigma_t, depth * 1.2))
-            let in_s = OceanOpticsSolver.mul_v3(sol.cfg.sigma_s, sun_in.add(sky_in))
-            acc = acc.add(OceanOpticsSolver.mul_v3(in_s, OceanOpticsSolver.exp_neg(sol.sigma_t, s_mid)).mul(ds))
+            let sun_in = OceanOpticsSolver.mul_v3(sun_loc, OceanOpticsSolver.exp_neg(med.st, d_sun))
+            let sky_in = OceanOpticsSolver.mul_v3(sky_base, OceanOpticsSolver.exp_neg(med.st, depth * 1.2))
+            let in_s = OceanOpticsSolver.mul_v3(med.ss, sun_in.add(sky_in))
+            acc = acc.add(OceanOpticsSolver.mul_v3(in_s, OceanOpticsSolver.exp_neg(med.st, s_mid)).add(sun_ms).mul(ds))
         }
         prev_s = s_mid
         prev_depth = depth
         s_cur += ds
     } else { false }
-    if !exited && has_sc {
-        let sun_end = OceanOpticsSolver.mul_v3(sun_base, OceanOpticsSolver.exp_neg(sol.sigma_t, last_dsun))
-        let sky_end = OceanOpticsSolver.mul_v3(sky_base, OceanOpticsSolver.exp_neg(sol.sigma_t, prev_depth * 1.2))
-        acc = acc.add(sol.flat_tail(dir.y, sun_end, sky_end, OceanOpticsSolver.exp_neg(sol.sigma_t, s_cur)))
+    if !exited && med.has_sc {
+        let sun_end = OceanOpticsSolver.mul_v3(sun_base, OceanOpticsSolver.exp_neg(med.st, last_dsun))
+        let sky_end = OceanOpticsSolver.mul_v3(sky_base, OceanOpticsSolver.exp_neg(med.st, prev_depth * 1.2))
+        acc = acc.add(sol.flat_tail(med, dir.y, sun_end, sky_end, OceanOpticsSolver.exp_neg(med.st, s_cur)))
+    }
+    if ms > 0.0 && med.has_sc {
+        let w_body = if exited {
+            let tr = OceanOpticsSolver.exp_neg(med.st, exit_s)
+            v3(1.0 - tr.x, 1.0 - tr.y, 1.0 - tr.z)
+        } else { v3(1.0, 1.0, 1.0) }
+        acc = acc.add(OceanOpticsSolver.mul_v3(w_body, sol.diffuse_ms(med, 0.5)))
     }
     acc.mul(t_exit)
 }
