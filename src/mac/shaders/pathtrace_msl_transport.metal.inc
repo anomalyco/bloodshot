@@ -129,6 +129,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     float3 weight=1, diffuse_part=0, last_gloss=0, fireMirror=0;
     float width=0, spread=pitch, minAlpha=0;
     float last_pdf=0, last_dist=0;
+    float3 last_lt_pos=0, last_lt_n=0;
     PanelRay launch={float3(0),float3(0),0};
     // Visibility follows the optical path, not the number of intersections.
     // Refraction alone must not reveal a camera-flagged softbox.
@@ -249,8 +250,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         if (hit.instance_id==~0u) {
             float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!depth && primary && backdrop) ? sky
                 : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
-            if (has_lights) flux+=distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w),
-                !studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic);
+            if (has_lights) {
+                bool skipC=!studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic;
+                flux+=use_light_tree(bank) ? distant_disk_tree(bank,objects,r.direction,last_pdf,uint(cam.tuning.w),skipC)
+                                           : distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w),skipC);
+            }
             if (depth && inside<0) flux*=transmittance(cam,r.origin,r.direction,cam.air.w,airKey);
             if (write_sky && primary && !depth && mask==1u) eye.sky=weight*flux;
             add_light(result,weight*flux,diffuse_part);
@@ -471,7 +475,13 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             } else {
                 if (last_pdf>0 && studio_mis && (screen || o.finish.w>0))
                     balance=mis(last_pdf,projected_pdf(o,launch));
-                else if (last_pdf>0 && o.finish.w>0) balance=mis(last_pdf,light_pdf(o,pos,r.direction,sq(hit.distance+last_dist)));
+                else if (last_pdf>0 && o.finish.w>0) {
+                    float d2=sq(hit.distance+last_dist);
+                    float lp=use_light_tree(bank)
+                        ? light_pdf_with_pmf(o,pos,r.direction,d2,light_tree_pmf(bank,last_lt_pos,last_lt_n,hit.instance_id))
+                        : light_pdf(o,pos,r.direction,d2);
+                    balance=mis(last_pdf,lp);
+                }
                 flux=screen ? screen_flux(o,hit,vertices,indices,bank,r.direction,width+spread*hit.distance,time) :
                               emitted(o,pos,-r.direction,bank,spread);
             }

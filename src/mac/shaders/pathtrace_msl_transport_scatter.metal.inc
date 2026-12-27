@@ -52,7 +52,8 @@
                     bool skipPhotonLamp=!studio_mis && has_photons && cam.reuse.z>0 && receiver;
                     if (lampId==~0u) {
                         float3 flux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0)
-                                   +distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp);
+                                   +(use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp)
+                                                          : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp));
 #if !BS_SURFACE_ONLY
                         if (has_thermal && !is_null_texture(hot))
                             flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
@@ -238,7 +239,8 @@
                     bool skipPhotonLamp=!studio_mis && has_photons && cam.reuse.z>0 && receiver && o.finish.w!=-4 && o.finish.w!=-6;
                     if (lampId==~0u && split_glass(cam)) {
                         float3 flux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0)
-                                   +distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp);
+                                   +(use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp)
+                                                          : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp));
 #if !BS_SURFACE_ONLY
                         if (has_thermal && !is_null_texture(hot))
                             flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
@@ -539,6 +541,7 @@
         if (!is_fiber(m) && (dot(refN,l)<=0 || (m.through==0 && dot(m.facet,l)<=0)) && (m.through==0 || bs.z<m.ps+m.pc)) break;
         Response f=evaluate(m,v,l);
         last_pdf=f.pdf; last_dist=0;
+        if (has_light_tree) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
         if (last_pdf<1e-9f) break;
         if (cached) f.diffuse=0;
         float3 total=f.diffuse+f.gloss;

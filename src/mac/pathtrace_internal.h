@@ -104,7 +104,7 @@ typedef struct {
 } BsSpheres;
 
 typedef struct {
-    id<MTLBuffer> objects, descriptors, transforms, distribution;
+    id<MTLBuffer> objects, descriptors, transforms, distribution, lightTree;
     id<MTLTexture> environment, plume, soot, sootDir, majorant, r5Ord, r5Lut;
     simd_float3 domeMean, domeUpper; // full sphere and upper hemisphere radiance
     id<MTLTexture> steam[6];  // rest A/B at open and close, Worley LUT, local light direction
@@ -421,6 +421,8 @@ bool bs_maps_mat_ext(const BsMatExt *ext,char *err,size_t cap);
 bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap);
 void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);
+void bs_maps_set_light_tree(id<MTLBuffer> buf);
+bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower, char *err, size_t cap);
 void bs_maps_set_plumes(id<MTLBuffer> tableBuf, id<MTLBuffer> embersBuf, uint32_t count,
                         id<MTLTexture> __unsafe_unretained const *tex3d,
                         id<MTLTexture> __unsafe_unretained const *lut1d);

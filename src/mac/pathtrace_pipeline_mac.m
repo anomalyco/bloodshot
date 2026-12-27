@@ -18,7 +18,7 @@ static const char *const names[] = {
     "has_filter", "has_adaptive", "has_knee", "has_procedural",
     "has_lights", "has_split", "has_bounces", "has_standard", "has_panes", "has_thermal",
     "has_subsurface", "has_fiber", "has_local_light", "has_alpha", "has_holdout", "has_cryo", "has_fuzz", "has_pom",
-        "has_mat_ext", "has_hetero_medium"
+        "has_mat_ext", "has_hetero_medium", "has_light_tree"
 };
 enum {
     Fields = sizeof(names) / sizeof(names[0]),
@@ -276,7 +276,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         stars,c[BS_CAM_GPU_SUN_INDEX]>0,c[BS_CAM_HDRI_PROB]>0,c[BS_CAM_DI_CANDIDATES]>0,c[BS_CAM_HISTORY_COUNT]>0,
         c[BS_CAM_DENOISE_PASSES]>0,c[BS_CAM_ADAPTIVE_ERROR]>0 && c[BS_CAM_MIN_SPP]<c[BS_CAM_SPP],c[BS_CAM_FIREFLY_LIMIT]>0,procedural,
         c[BS_CAM_GPU_LIGHT_COUNT]>0,c[BS_CAM_SPLIT_GLASS]>0,c[BS_CAM_BOUNCES]>1,standard,panes,frame->plume!=nil,subsurface,fiber,
-        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.count>0u
+        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.count>0u,frame->lightTree!=nil
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;

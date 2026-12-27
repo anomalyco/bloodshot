@@ -23,13 +23,20 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         float rest=1-cam.env.w;
         if (cam.limits.y==0 || rest<=0) return dark;
         float pick=(u.z-cam.env.w)/rest;
-        uint lo=0, hi=uint(cam.limits.y)-1;
-        while (lo<hi) {
-            uint mid=(lo+hi)>>1;
-            if (pick>=objects[mid].nz.w) lo=mid+1;
-            else hi=mid;
+        uint j=0;
+        float p_sel=0;
+        if (use_light_tree(bank)) {
+            if (!light_tree_sample(bank,objects,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
+        } else {
+            uint lo=0, hi=uint(cam.limits.y)-1;
+            while (lo<hi) {
+                uint mid=(lo+hi)>>1;
+                if (pick>=objects[mid].nz.w) lo=mid+1;
+                else hi=mid;
+            }
+            j=lo;
+            p_sel=objects[j].ny.w;
         }
-        uint j=lo;
         if (j+1==uint(cam.tuning.w)) return dark;
         device const Object &lamp=objects[j];
         if (has_stars && lamp.finish.w==4) {
@@ -42,7 +49,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             if (last) solid=min(solid,2*pi*lamp.lamp.w);
             l=cone_direction(to*rsqrt(d2),solid/(2*pi),u.xy);
             if (!receives(m,l)) return dark;
-            pl=lamp.ny.w/solid;
+            pl=p_sel/solid;
             float z=dot(l,to);
             dist=z-sqrt(max(0.f,z*z-d2+sq(lamp.x.x)));
             flux=stellar_flux(lamp,normalize(l*dist-to),l);
@@ -61,7 +68,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             }
             flux=point_flux(lamp,-l,d2,bank)*gain;
             specularScale=lamp.lamp.w;
-            pl=lamp.ny.w;
+            pl=p_sel;
             ignore=uint(lamp.cone.w);
             last=true; // A point has no competing BSDF sample.
         } else if (lamp.finish.w==6) {
@@ -69,12 +76,12 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             l=cone_direction(-lamp.z.xyz,height,u.xy);
             dist=1e5f;
             if (height<=0) {
-                pl=lamp.ny.w;
+                pl=p_sel;
                 flux=lamp.emit.rgb;
                 last=true;
             }
             else {
-                pl=lamp.ny.w/(2*pi*height);
+                pl=p_sel/(2*pi*height);
                 flux=lamp.emit.rgb/(pi*height*(1+lamp.cone.x));
             }
         } else {
@@ -87,7 +94,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             l=delta/dist;
             if (!receives(m,l)) return dark;
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
-            pl=light_pdf(lamp,point,l,d2);
+            pl=use_light_tree(bank) ? light_pdf_with_pmf(lamp,point,l,d2,p_sel) : light_pdf(lamp,point,l,d2);
             specularScale=lamp_specular_scale(lamp);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
         }

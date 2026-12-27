@@ -18,14 +18,16 @@ enum {
     FirstPlumeTex=PlumeEmbersSlot+1,
     PlumeTexSlots=BS_PLUME_MAX*BsPlumeTexPerSlot,
     FirstPlumeLut=FirstPlumeTex+PlumeTexSlots,
+    LightTreeSlot=FirstPlumeLut+BS_PLUME_MAX,
 };
+static_assert(LightTreeSlot == 4270, "MapBank.lightTree id");
 static const size_t kMaxPendingBytes = 128u << 20;
 static NSData *source;
 static uint64_t mapsGen;
 static uint32_t offsets[BS_MAP_MAX_COUNT], count;
 static id<MTLArgumentEncoder> layout;
 static id<MTLBuffer> table;
-static id<MTLBuffer> matExtBuf, mediumBuf, plumeTableBuf, plumeEmbersBuf;
+static id<MTLBuffer> matExtBuf, mediumBuf, plumeTableBuf, plumeEmbersBuf, lightTreeBuf;
 static id<MTLTexture> plumeStrong[PlumeTexSlots + BS_PLUME_MAX];
 static id<MTLResource> __unsafe_unretained plumeResident[PlumeTexSlots + BS_PLUME_MAX];
 static NSUInteger plumeResidentCount;
@@ -130,7 +132,10 @@ static bool setup(char *err,size_t cap) {
     pl.dataType=MTLDataTypeTexture;
     pl.textureType=MTLTextureType1D;
     pl.arrayLength=BS_PLUME_MAX;
-    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl]];
+    MTLArgumentDescriptor *lt=[MTLArgumentDescriptor argumentDescriptor];
+    lt.index=LightTreeSlot;
+    lt.dataType=MTLDataTypePointer;
+    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl,lt]];
     MTLSamplerDescriptor *desc=[MTLSamplerDescriptor new];
     desc.supportArgumentBuffers=YES;
     desc.minFilter=desc.magFilter=MTLSamplerMinMagFilterLinear;
@@ -155,6 +160,7 @@ static bool setup(char *err,size_t cap) {
     [layout setTexture:energy atIndex:BS_MAP_BIND_MODES];
     [layout setBuffer:nil offset:0 atIndex:MatExtSlot];
     [layout setBuffer:nil offset:0 atIndex:MediumSlot];
+    [layout setBuffer:nil offset:0 atIndex:LightTreeSlot];
     residentRaw[0]=energy;
     residentCount=1;
     return true;
@@ -435,6 +441,11 @@ void bs_maps_set_mediums(id<MTLBuffer> buf) {
     if (layout && table) [layout setBuffer:buf offset:0 atIndex:MediumSlot];
 }
 
+void bs_maps_set_light_tree(id<MTLBuffer> buf) {
+    lightTreeBuf=buf;
+    if (layout && table) [layout setBuffer:buf offset:0 atIndex:LightTreeSlot];
+}
+
 void bs_maps_clear_plumes(void) {
     plumeTableBuf=nil;
     plumeEmbersBuf=nil;
@@ -487,6 +498,7 @@ void bs_maps_bind(id<MTLComputeCommandEncoder> ce) {
     if (mediumBuf) [ce useResource:mediumBuf usage:MTLResourceUsageRead];
     if (plumeTableBuf) [ce useResource:plumeTableBuf usage:MTLResourceUsageRead];
     if (plumeEmbersBuf) [ce useResource:plumeEmbersBuf usage:MTLResourceUsageRead];
+    if (lightTreeBuf) [ce useResource:lightTreeBuf usage:MTLResourceUsageRead];
     if (plumeResidentCount > 0) [ce useResources:plumeResident count:plumeResidentCount usage:MTLResourceUsageRead];
 }
 

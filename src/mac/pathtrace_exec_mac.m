@@ -386,6 +386,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         return error(err, cap, "Scene3D MatExt medium_id out of range");
     bs_maps_set_mat_ext(frame->matExt.buf);
     bs_maps_set_mediums(frame->mediums.buf);
+    bs_maps_set_light_tree(frame->lightTree);
     if (!bs_trace_distill(frame,vertices,indices,err,cap) ||
         !bs_fire_canopy(cb,frame,indices,meshes,vertices.length/32,err,cap) ||
         !bs_groom_expand(cb,frame,vertices,indices,meshes,err,cap) ||
