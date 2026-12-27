@@ -10,7 +10,7 @@ A layout check, a shuttered picture and the decoded movie answer different quest
 ./target/copper_relay --dump-layout f90 --json
 ```
 
-The wrapper builds as needed. `--lint` runs the CPU verifier. `--fail-fast` can stop before audio. For a final result run without it and look for `CLEAN` or `"clean":true`. Keep the actual delivery dimensions, cadence, shutter and control values.
+The wrapper builds as needed. `--lint` runs the CPU verifier; add `--loop` (`./target/<film> --lint --loop --json`) for seamless loops so `audio_qa` checks the cyclic wrap seam (`seam_ok`) instead of flagging hot start/end edges (`sof_chop`/`eof_chop`), while still failing discontinuous wrap seams. `--fail-fast` can stop before audio. For a final result run without it and look for `CLEAN` or `"clean":true`. Keep the actual delivery dimensions, cadence, shutter and control values.
 
 | [Report field](../../../src/verify/rules.blood) | How to use it |
 |---|---|
@@ -36,6 +36,7 @@ After approving the stills and a short moving section, render the whole relay an
 
 - **Format:** [filename selection](../../../src/host/encode/encoder.blood) includes `.mp4` (H.264), `.hevc.mp4`, `.10bit.mp4` (HEVC), `.av1.mp4`, `.mov` (ProRes 4444), `.rgb.mov` and `.rgb16.mov` (lossless RGB), `.webm` (VP9) and `.gif`. `--transparent` supports ProRes 4444 and VP9. Inspect alpha over black and white.
 - **Presets:** [master, master-10bit and prores](../../../src/host/commands/cli.blood) set 1920×1080, 60 fps, 2×, eight taps and 180°. `--preset print` selects FFmpeg H.264 CRF 14 while keeping the authored canvas and shutter. Check the resolved settings, especially for portrait and 3D.
+- **Stream-copy audio:** pass `--audio-copy <PATH>` with `--render` (also forwarded by `./scripts/bloodshot render`) to mux an existing audio track without re-encoding, skipping the film's own audio bounce (`./scripts/bloodshot render <film> target/cut.mp4 --audio-copy target/master.m4a`). It requires `--render` and an existing file, cannot combine with `--no-audio` or `--audio-out`, and is rejected for GIF output.
 - **Throughput:** on macOS the [FFmpeg pipe](../../../src/host/encode/encode_ffmpeg.blood) can take GPU-converted limited-range BT.709 `yuv420p` directly for `libx264` and 8-bit `libx265`. It needs even dimensions, an opaque non-deep canvas and no `--frame-hashes`. That flag hashes raw BGRA frames and changes the timing path. A hash of raw pixels cannot verify compressed output.
 - **Long takes:** use disjoint absolute `[from,to)` intervals, GOP-aligned `--chunk k/N` (k starts at 1), or the [remote farm](rendering.md#render-across-remote-macs). Keep solver and shutter history across boundaries. Keep the binary and input versions with the section list. Confirm the intervals cover the cut exactly once and check timestamps on both sides of each join. Assemble audio from the continuous master once to avoid repeated AAC priming. Budget setup and storage with `skills/bloodshot/scripts/shot roll 120 --window 12 --per-frame 1.6 --setup 3.5 --bytes-px 8`. Pass `--resume` on `--render` or `--stills` to resume an interrupted run, skipping completed valid frames (staged atomically with a settings stamp that rejects mismatched runs).
 

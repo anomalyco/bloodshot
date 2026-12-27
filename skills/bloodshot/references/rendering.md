@@ -89,7 +89,7 @@ The renderer replays the painter at the output cadence. It uses the wrapped fram
 
 Each tap must agree on the visible surface, depth, normal, material and lighting. A moving mirror image can invalidate a tap even on a stationary floor. High-transmission glass, visible lights and their immediate neighbors keep the center sample. The merge preserves center guides and runs before OIDN, optics, UI and grading. With zero spatial passes you can also inspect the raw merge without OIDN. With spatial passes enabled, use OIDN.
 
-Sampled vertices, deforming geometry, separate backdrops, sphere clouds and material side tables use single-frame rendering. Incompatible draw records and relights shorten the window. `BLOODSHOT_AOV_DIR` still exports the center trace's original AOVs; that diagnostic mode and post passes needing transient trace data can require another center trace. Use `--stills --negative` to export the reconstructed linear plate.
+Patched vertices, deforming geometry, separate EXR backdrops and sphere clouds use single-frame rendering. Material extension (`mat_exts`) and static `Medium3D` side tables **do** merge when every packed neighbor matches the center frame's `data`, `ext_of_draw` and `mediums` tables word for word; a neighbor whose side tables change, along with incompatible draw records or relights, shortens the window. `BLOODSHOT_AOV_DIR` still exports the center trace's original AOVs; that diagnostic mode and post passes needing transient trace data can require another center trace. Use `--stills --negative` to export the reconstructed linear plate.
 
 ## Measure two pictures
 

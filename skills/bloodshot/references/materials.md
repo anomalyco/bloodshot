@@ -48,6 +48,17 @@ The second result is a `PbrSwatch3D`. Keep it for `project_m` on a planar mesh b
 
 **Sunlit dust, spray and cloud (MetalRT).** Set `Medium3D.light_sampling: true` and every scattering event connects to the key light, the lamps and the sky. Without it a path has to run into the light by chance, so a sun never lights the volume at all. The first stretch seen from the lens gathers light on every path, which keeps thin haze free of grain. `phase_g` is the forward lobe. `phase_back_weight` and `phase_back_g` add a lobe back toward the light, as mineral dust and droplets have. Distance `Fog` carries on in front of and behind the volume. OIDN prefilters its guides by itself while a lit medium is in the scene. Light bends on its way into glass, so a volume with `ior > 1` is lit by the paths that find the light, except for point lights and suns without a disc, which reach it straight when `transparent_shadows` is set. Volumes must not overlap, the lens must stay outside them, and a box face that cuts through a visible surface leaves a hairline there. For the density itself, [billow puffs](simulation.md#particles-air-and-fire) are quicker to art-direct than noise.
 
+**Physical `Medium` and `Phase` ([medium](../../../src/shading/materials/medium.blood)).** Prefer `Medium` over filling `Medium3D` by hand: it derives the Woodcock delta-tracking `majorant` automatically and defaults `light_sampling: true`. `Phase` chooses `.Isotropic`, `.HenyeyGreenstein(f32)`, or `.DualLobe { forward_g, back_g, back_weight }`. `Medium { extinction = 1.0, albedo = (0.95, 0.95, 0.95), emission = (0, 0, 0), phase = .HenyeyGreenstein(0.5), light_sampling = true, max_steps = 1024u32, max_scatters = 64u32 }` lowers via `Medium.to_medium3d(volume: VolId, bounds: Bounds) -> Medium3D`, and plugs straight into `Volume.bake` / `DustSim.bake` and `Scene3D.volume` ([simulation](simulation.md#composable-simulation-and-takes)).
+
+```blood
+let med = bloodshot.Medium {
+    extinction: 40.0
+    albedo: bloodshot.v3(0.988, 0.982, 0.972)
+    phase: .DualLobe { forward_g: 0.66, back_g: 0.30, back_weight: 0.20 }
+}
+let gpu_med = med.to_medium3d(vol_id, bounds)
+```
+
 **Ripple a window.** [Scene3D.pane](../../../src/scene/scene3d.blood) takes a panel mesh and `Pane3D` with `center`, full edge vectors `u`, `v` and `thickness`. `Pane3D.slope_rms_deg` is RMS tilt per axis in **degrees**, 0–5, default 0. It spreads the reflection while the view through the pane stays sharp. Compare 0° and 1°. For smooth glass, try `Trace3D.split_glass: true`: the [front split](../../../src/mac/shaders/pathtrace_light.metal.inc) requires slope ≤0.002 radians (about 0.115°).
 
 ### Cover glass and watch crystals

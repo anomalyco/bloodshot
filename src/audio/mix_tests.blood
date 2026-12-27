@@ -1,0 +1,182 @@
+/// Direct hermetic unit tests for sidechain ducking (`mix_duck.blood`), aux reverb
+/// (`mix_reverb.blood`), and default `MixGraph` bit-silence / room-tone sentinel handling.
+namespace bloodshot
+
+priv fn assert_bit_silent(buf: audio.Buffer) {
+    for x in buf.samples {
+        assert x.to_bits() == 0u32
+    }
+}
+
+priv fn bounce_music_send(
+    sr: u32,
+    cfg: AuxReverbConfig,
+    clip: audio.Buffer,
+    v_send: f32,
+    m_send: f32,
+    f_send: f32,
+) -> MixBounce {
+    let mg = MixGraph.new(ms(400), sr)
+    mg.early_reflections_mix = 0.0
+    mg.reverb = cfg
+    mg.set_reverb_sends(v_send, m_send, f_send)
+    mg.add_music(clip, ms(50), 0, ms(150), 0.0)
+    mg.bounce_report()
+}
+
+priv fn max_channel_step(samples: [f32]) -> f32 {
+    let frames = samples.len() / 2
+    if frames <= 1 { return 0.0 }
+    let worst: f32 = 0.0
+    for fi in 1..frames {
+        let dl = (samples[fi * 2] - samples[(fi - 1) * 2]).abs()
+        let dr = (samples[fi * 2 + 1] - samples[(fi - 1) * 2 + 1]).abs()
+        if dl > worst { worst = dl }
+        if dr > worst { worst = dr }
+    }
+    worst
+}
+
+test "audio.mix_duck: sidechain attenuates bed, recovers smoothly without clicks or NaN, and ignores invalid depth" {
+    let sr = 48000u32
+    let frames = 57600u64 // 1.2 s
+    let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+    let sc = audio.Buffer.silent(sr, frames)
+    let burst = synthesize_sine_stereo(sr, 0.3, 440.0, db_to_linear(-6.0))
+    mix_region(mut sc, burst, ms(200), 0, ms(300), 0.0, 4.0, 4.0)
+
+    let pos_bed = audio.Buffer { sample_rate: sr, samples: bed.samples.clone() }
+    duck_by_lookahead(mut bed, sc, -10.0, 8.0, 6.0, 80.0, -30.0)
+    duck_by_lookahead(mut pos_bed, sc, 10.0, 8.0, 6.0, 80.0, -30.0)
+
+    assert bed.all_finite()
+    // Positive and negative depth_db normalize to the same attenuation magnitude.
+    for i in 0..bed.samples.len() {
+        assert bed.samples[i].to_bits() == pos_bed.samples[i].to_bits()
+    }
+
+    let before = measure_rms_f64(bed.samples.view_of(), 2400, 7200)
+    let during = measure_rms_f64(bed.samples.view_of(), 14400, 21600)
+    let after = measure_rms_f64(bed.samples.view_of(), 48000, 55200)
+    let drop_db = linear_to_db(during) - linear_to_db(before)
+    let rec_db = (linear_to_db(after) - linear_to_db(before)).abs()
+    assert (before - 0.5).abs() < 1.0e-4
+    assert drop_db < -9.0 && drop_db > -10.5
+    assert rec_db < 0.35
+    // On a constant 0.5 bed, every step is purely the smoothed gain envelope (no clicks).
+    assert max_channel_step(bed.samples.view_of()) < 0.005
+
+    // Zero and non-finite depths are exact no-ops.
+    for bad_depth in [0.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let untouched = audio.Buffer { sample_rate: sr, samples: Vec.filled(4800 * 2, 0.5f32) }
+        duck_by_lookahead(mut untouched, sc, bad_depth, 8.0, 6.0, 80.0, -30.0)
+        for x in untouched.samples {
+            assert x.to_bits() == 0.5f32.to_bits()
+        }
+    }
+
+    // Mismatched sidechain sample rate (24 kHz -> 48 kHz bed) still ducks cleanly via DuckConfig.
+    let sc_24 = audio.Buffer.silent(24000u32, 28800u64)
+    let burst_24 = synthesize_sine_stereo(24000u32, 0.3, 440.0, db_to_linear(-6.0))
+    mix_region(mut sc_24, burst_24, ms(200), 0, ms(300), 0.0, 4.0, 4.0)
+    let bed_24 = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+    duck_by_config(mut bed_24, sc_24, DuckConfig { depth_db: -10.0, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 80.0, thresh_db: -30.0 })
+    assert bed_24.all_finite()
+    let during_24 = measure_rms_f64(bed_24.samples.view_of(), 14400, 21600)
+    assert linear_to_db(during_24) - linear_to_db(0.5) < -8.5
+    assert max_channel_step(bed_24.samples.view_of()) < 0.005
+}
+
+test "audio.mix_reverb: FDN and convolver produce decaying finite tails and vanish when send is off" {
+    let sr = 48000u32
+    let burst = synthesize_sine_stereo(sr, 0.05, 440.0, 0.5)
+    let cfg = AuxReverbConfig { decay_s: 0.6, predelay_ms: 10.0, early_level: 0.25, flush_tail: true }
+
+    let wet = run_fdn_interleaved(burst.samples.view_of(), sr, cfg, true)
+    assert wet.all_finite()
+    assert wet.frames() > burst.frames() + 24000u64
+    let early_rms = measure_rms_f64(wet.samples.view_of(), 3000, 9000)
+    let late_rms = measure_rms_f64(wet.samples.view_of(), 20000, 28000)
+    assert early_rms > 1.0e-3
+    assert late_rms < early_rms * 0.5
+    let last = (wet.frames() - 1) * 2
+    assert wet.samples[last].abs() < 1.0e-5
+    assert wet.samples[last + 1].abs() < 1.0e-5
+
+    let trimmed = run_fdn_interleaved(burst.samples.view_of(), sr, cfg, false)
+    assert trimmed.frames() == burst.frames()
+    assert trimmed.all_finite()
+
+    let empty_in: Vec<f32> = []
+    assert run_fdn_interleaved(empty_in.view_of(), sr, cfg, true).frames() == 0u64
+
+    // Direct StereoConvolver wrapper: decaying two-tap IR, tail toggle, and empty IR guard.
+    let ir = audio.Buffer.silent(sr, 4800u64)
+    ir.samples[480 * 2] = 0.6
+    ir.samples[480 * 2 + 1] = 0.6
+    ir.samples[3600 * 2] = 0.1
+    ir.samples[3600 * 2 + 1] = 0.1
+    let conv_tail = convolve_stereo_interleaved(burst.samples.view_of(), ir, sr, true)
+    assert conv_tail.all_finite()
+    assert conv_tail.frames() == burst.frames() + ir.frames() - 1u64
+    let conv_early = measure_rms_f64(conv_tail.samples.view_of(), 600, 2400)
+    let conv_late = measure_rms_f64(conv_tail.samples.view_of(), 3800, 5600)
+    assert conv_early > conv_late * 3.0
+    let conv_cut = convolve_stereo_interleaved(burst.samples.view_of(), ir, sr, false)
+    assert conv_cut.frames() == burst.frames()
+    let conv_empty = convolve_stereo_interleaved(burst.samples.view_of(), audio.Buffer.silent(sr, 0), sr, true)
+    assert conv_empty.frames() == burst.frames()
+    assert_bit_silent(conv_empty)
+
+    // MixGraph: active send adds a decaying tail; zero or non-finite sends vanish bit-identically.
+    let clip = synthesize_sine_stereo(sr, 0.15, 440.0, 0.35)
+    let b_on = bounce_music_send(sr, cfg, clip, 0.0, 0.7, 0.0)
+    assert b_on.buffer.all_finite()
+    assert b_on.buffer.frames() > 19200u64 + 20000u64
+    let m_early = measure_rms_f64(b_on.buffer.samples.view_of(), 10500, 16500)
+    let m_late = measure_rms_f64(b_on.buffer.samples.view_of(), 30000, 40000)
+    assert m_early > 1.0e-3
+    assert m_late < m_early * 0.5
+
+    let b_off = bounce_music_send(sr, cfg, clip, 0.0, 0.0, 0.0)
+    let b_nan = bounce_music_send(sr, cfg, clip, std.f32.NAN, std.f32.NAN, -1.0)
+    assert b_off.buffer.frames() == 19200u64
+    assert b_nan.buffer.frames() == 19200u64
+    // After the 50..200 ms burst ends (frame 9600), zero-send output is strictly silent.
+    for fi in 9600..19200 {
+        assert b_off.buffer.samples[fi * 2].to_bits() == 0u32
+        assert b_off.buffer.samples[fi * 2 + 1].to_bits() == 0u32
+    }
+    for i in 0..b_off.buffer.samples.len() {
+        assert b_off.buffer.samples[i].to_bits() == b_nan.buffer.samples[i].to_bits()
+    }
+}
+
+test "audio.mix: default MixGraph.new and disabled or non-finite room tone stay strictly bit-silent" {
+    let sr = 48000u32
+    let mg = MixGraph.new(ms(200), sr)
+    assert mg.room_tone_dbfs == -120.0
+    let b = mg.bounce_report()
+    assert b.buffer.frames() == 9600u64
+    assert_bit_silent(b.buffer)
+    assert b.report.voice_rms_dbfs == -120.0
+    assert b.report.foley_rms_dbfs == -120.0
+    assert b.report.music_rms_dbfs == -120.0
+    assert b.report.clipped_samples == 0u64
+
+    // Enabling reverb sends with no stems still stays strictly bit-silent with no tail extension.
+    let mg_rev = MixGraph.new(ms(200), sr)
+    mg_rev.set_reverb_sends(0.8, 0.8, 0.8)
+    let b_rev = mg_rev.bounce_report()
+    assert b_rev.buffer.frames() == 9600u64
+    assert_bit_silent(b_rev.buffer)
+
+    // Floor boundary (-90 dBFS) and non-finite room_tone_dbfs values never inject noise or NaN.
+    for rt in [-120.0f32, -90.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let m = MixGraph.new(ms(100), sr)
+        m.room_tone_dbfs = rt
+        let out = m.bounce_report()
+        assert out.buffer.frames() == 4800u64
+        assert_bit_silent(out.buffer)
+    }
+}

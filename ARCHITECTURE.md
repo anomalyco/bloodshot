@@ -498,11 +498,12 @@ Defects are caught at the cheapest layer that can see them:
    0 `advice`; only `unwired_export` within the ratchet cap is allowed), and
    `tools/lexicon.blood --check` enforces banned suffixes, `.None` variants, zero `pub` items in
    `*_tests.blood`, plural test-file naming, no `foo/foo.blood`, and the studio folder-breadth cap
-   (`≤ 25` non-test `.blood` files per folder; `src/` max is 21).
+   (`≤ 25` non-test `.blood` files per folder; `src/` max is 24, in `src/host/measure`).
 6. **File sizes and hygiene:** engine `.blood` files under 750 non-test lines and 800 total;
-   every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, and `src/win/` at most 750 lines;
-   every `src/mac/*.m` compiled with warnings fatal and `BLOODSHOT_EXPORT` matching macOS
-   externs 1:1; plus shader/traversal hygiene guards.
+   every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` at most 750
+   lines; every non-vendor `src/**/*.inc` at most 800 lines; every `src/mac/*.m` and non-vendor
+   `src/{linux,win}/**/*.c` listed in `c_sources` (macOS Obj-C compiled with warnings fatal and
+   `BLOODSHOT_EXPORT` matching macOS externs 1:1); plus shader/traversal hygiene guards.
 7. **Zero Python:** `tools/python_files.blood` rejects any Python file, Python shebang, or inline
    Python in `src/`, `tools/`, `scripts/`, and `.github/workflows/` (0 Python files in the repo).
 8. **Tests:** every Blood `test` block under `src/` and `tools/`, plus standalone tool checks on

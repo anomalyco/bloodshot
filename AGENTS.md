@@ -29,10 +29,12 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   Code needed by a lower batch moves down; never import up.
 - **Engine files stay small.** Under 750 lines outside tests, under 800 total. Split by capability
   into a new file in the same folder. Films are exempt.
-- **Native C/Obj-C files stay small.** Each `.c`, `.m`, and `.h` file in `src/mac/`, `src/linux/`,
-  and `src/win/` is at most 750 lines. Every `src/mac/*.m` is listed in `c_sources` in
-  `src/package.blood`, compiles
-  under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`, and exports only `bloodshot_*` symbols.
+- **Native C/Obj-C and shader files stay small.** Each `.c`, `.m`, and `.h` file in `src/mac/`,
+  `src/linux/`, `src/win/`, and `src/gpu/` is at most 750 lines, and each non-vendor `src/**/*.inc`
+  shader include is at most 800 lines (tightening to 750 once `pathtrace_msl_transport.metal.inc`
+  is split). Every `src/mac/*.m` and non-vendor `src/{linux,win}/**/*.c` is listed in `c_sources`
+  in `src/package.blood`; macOS Obj-C compiles under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`
+  and exports only `bloodshot_*` symbols.
 - **Lint is clean.** `blood-lint.json` is `{"lexicon": true, "allow": []}` — 0 warnings and 0
   `advice`; only `unwired_export` (within the ratchet cap) is allowed. Every `catch`
   names and reports or re-fails the expected error; duplicate owners with `.clone()` or hand them
@@ -69,7 +71,7 @@ Bloodshot follows [Blood's normative style guide](https://github.com/anomalyco/b
 - **No sentinels, no positional soup.** Use `Option<T>` and `std.NonMaxU32` (never `0xFFFF_FFFF`, `0`, `-1.0`, or `-120.0` for "absent/off"). Any `pub fn` with 3+ options takes a defaulted `Options`/`Spec` struct; keep `pub fn` arity `< 6` parameters. Prefer `pkg/math` (`math.Vec3`, `math.Transform`) for new math (migrating existing `V3`/`Transform3D` is planned for `0.2`).
 - **Modern Blood syntax.** Explicit `pub`/`priv` on every item and field; `let` (never `let mut`); no trailing `;`; leading-dot variants; `..base` updates; scoped trailing-brace closures (`s.layer(t) { mut l => ... }`) instead of manual `begin`/`end`; `@derive(Copy)` strictly `≤ 64` B; `@budget(...)` only on `priv` test helpers, never on `pub fn`.
 - **No file-scope prefixes.** Never write 2–4 letter `priv fn` prefixes (`proj_`, `perf_`, `wc_`, `vu_`). Put helpers as methods on their owning type or in the owning child namespace (`bloodshot.{character,edit,verify,project,cli}`).
-- **Folder breadth & nesting.** The studio folder hierarchy is live under `src/` (currently max **21** non-test `.blood` files per folder). Aim for **~15** non-test `.blood` files per folder; **hard cap 25** enforced (warn > 20). Max nesting depth **3** under `src/` (e.g. `src/sim/fluid/`). Never add `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`. Every test file ends in plural `*_tests.blood` (never `*_tests_*.blood`) and exports **zero** `pub` items.
+- **Folder breadth & nesting.** The studio folder hierarchy is live under `src/` (currently max **24** non-test `.blood` files per folder, in `src/host/measure`). Aim for **~15** non-test `.blood` files per folder; **hard cap 25** enforced (warn > 20). Max nesting depth **3** under `src/` (e.g. `src/sim/fluid/`). Never add `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`. Every test file ends in plural `*_tests.blood` (never `*_tests_*.blood`) and exports **zero** `pub` items.
 - **CI enforcement (live and enforced).** `blood-lint.json` is `{"lexicon": true, "allow": []}` (0 warnings and 0 `advice` beyond the shrinking `unwired_export` ratchet), `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`), `.None` variants, zero `pub` test exports, trailing semicolons, plural `*_tests.blood` naming, no `foo/foo.blood`, and the `≤ 25` folder-breadth cap (with `--strict` adding the `0.2` prefix/`*3D`, `V3`, and deep-nesting checks), `./scripts/bloodshot dag` enforces the 5-batch DAG, and `tools/python_files.blood` enforces 0 Python. See [docs/GLOSSARY.md](docs/GLOSSARY.md#7-ci-lint-gate-specification).
 
 ## Making or changing a film

@@ -191,10 +191,12 @@ check_objc() {
     "every .m is compiled with -Wall -Wextra -Werror; BLOODSHOT_EXPORT matches macOS externs 1:1"
 }
 
-# Shared Linux and Windows C stays in small files too: each at most 750 lines.
+# Shared Linux/Windows C and src/gpu ABI headers stay small (at most 750 lines each),
+# and every non-vendor .c under src/linux and src/win must be listed in c_sources.
 check_portable_c() {
   local bad=0 stats="" count=0 largest=0 c l tag rest
-  stats="$(find "$ROOT/src/linux" "$ROOT/src/win" -type f \( -name '*.c' -o -name '*.h' \) -print0 \
+  stats="$(find "$ROOT/src/linux" "$ROOT/src/win" "$ROOT/src/gpu" -type f \
+      -not -path '*/vendor/*' \( -name '*.c' -o -name '*.h' \) -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
       function relpath(p) {
@@ -220,9 +222,9 @@ check_portable_c() {
           f = ARGV[i]
           count++
           rel = relpath(f)
-          if (index(rel, "src/win/") == 1 && rel ~ /\.c$/) {
-            wrel = substr(rel, 5)
-            if (index(pkg, "\"" wrel "\"") == 0) {
+          if ((index(rel, "src/win/") == 1 || index(rel, "src/linux/") == 1) && rel ~ /\.c$/) {
+            crel = substr(rel, 5)
+            if (index(pkg, "\"" crel "\"") == 0) {
               printf "ERR\tc: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel
               bad = 1
             }
@@ -249,7 +251,54 @@ check_portable_c() {
     esac
   done <<< "$stats"
   [[ $bad -eq 0 ]] || return 1
-  echo "c: $count files under src/linux and src/win, largest $largest lines"
+  echo "c: $count files under src/linux, src/win, and src/gpu, largest $largest lines; every .c is in c_sources"
+}
+
+# Non-vendor shader/include fragments (.metal.inc, .wgsl.inc, .hlsl.inc) stay bounded.
+# Budget is 800 temporarily; tighten to 750 once pathtrace_msl_transport.metal.inc is split.
+check_shader_incs() {
+  local bad=0 stats="" count=0 largest=0 c l tag rest budget=800
+  stats="$(find "$ROOT/src" -type f -name '*.inc' -not -path '*/vendor/*' -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" INC_BUDGET="$budget" awk '
+      function relpath(p) {
+        return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
+      }
+      function flush() {
+        if (cur == "") return
+        if (lines > largest) largest = lines
+        if (lines > budget) {
+          printf "ERR\tinc: %s has %d lines (budget %d); split it along a seam\n", relpath(cur), lines, budget
+          bad = 1
+        }
+      }
+      BEGIN {
+        if (ARGC <= 1) exit 0
+        prefix = ENVIRON["ROOT_PREFIX"]
+        budget = ENVIRON["INC_BUDGET"] + 0
+        bad = 0; count = ARGC - 1; largest = 0; cur = ""
+      }
+      FNR == 1 { flush(); cur = FILENAME; lines = 0 }
+      { lines++ }
+      END {
+        if (ARGC <= 1) exit 0
+        flush()
+        printf "STAT\t%d\t%d\n", count, largest
+        exit bad
+      }
+    ')" || bad=1
+  while IFS=$'\t' read -r tag rest; do
+    case "$tag" in
+      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
+      STAT)
+        IFS=$'\t' read -r c l <<< "$rest"
+        count=$((count + c))
+        if (( l > largest )); then largest=$l; fi
+        ;;
+    esac
+  done <<< "$stats"
+  [[ $bad -eq 0 ]] || return 1
+  echo "inc: $count non-vendor .inc files under src/, largest $largest lines (budget $budget)"
 }
 
 # Every batch entry in src/package.blood points at a folder the architecture doc names.
@@ -444,8 +493,10 @@ check_sizes_and_hygiene() {
   check_engine_sizes
   "$banner" "Obj-C file sizes (src/mac, at most 750 lines each)"
   check_objc
-  "$banner" "C file sizes (src/linux and src/win, at most 750 lines each)"
+  "$banner" "C and GPU header sizes (src/linux, src/win, src/gpu, at most 750 lines each)"
   check_portable_c
+  "$banner" "shader include sizes (non-vendor src/**/*.inc, at most 800 lines each)"
+  check_shader_incs
   "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
   check_vendor_ui
   "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup)"

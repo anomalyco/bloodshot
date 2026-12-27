@@ -34,7 +34,7 @@ Bars start at **1** and include both endpoints. This grid has 16 steps per bar. 
 
 ## Master once
 
-**Silence is the default.** Keep the room off unless the director explicitly wants it. `MixGraph.new` sets `room_tone_dbfs` to −120. Never fill gaps with hiss or a continuous bed. Check for baked-in noise in recordings and long tails. If exact zeros matter, check samples after quantization.
+**Silence is the default.** Keep the room off unless the director explicitly wants it. `MixGraph.new` sets `room_tone_dbfs` to −120 (any value `<= -90.0` or non-finite stays strictly off, keeping an empty bounce bit-silent). Never fill gaps with hiss or a continuous bed. Check for baked-in noise in recordings and long tails. If exact zeros matter, check samples after quantization.
 
 For voice, use the [three-bus mixer](../../../src/audio/mix.blood). Feed **unmastered** music from `phrase()`. `at_ns` is the destination; the next two times select the source interval `[in,out)`. `add_voice` aims for −18 dBFS active RMS on that region, limits the correction to ±18 dB, then applies the requested gain. `add_music` preserves dynamics and fades the edges. The voice can duck music and foley independently.
 
@@ -52,6 +52,7 @@ Read `report` and write `buffer` with `bloodshot.write_wav_i16(path, buf)` (16-b
 
 - **Only music:** use `Score.bounce` for a finished master. For a **seamless looping score**, pass `audio.LoopSpec.bars` to `Score.bounce_loop` so reverb and release tails fold cleanly into the head. Master once to a single BS.1770-4 target with zero room-tone or hiss bed, and never run single-pass dynamic `loudnorm`. Concatenate the bounced loop with itself (`loop + loop`) and verify the **doubled** WAV with `./scripts/bloodshot qa --audio target/loop2x.wav --loop` (add `--loop-audio` for cyclic step, slope, RMS and crossfade hints, and `--seam-wave-out` for a zoomed ±20 ms seam PNG).
 - **Only effects:** follow Copper Relay's `master_clean(-21.5, -2.5)` for a similar mix. Never normalize sparse foley alone to −16 LUFS or use a single-pass dynamic `loudnorm` filter. It can raise faint tails into audible noise. Preserve intentional dynamics with fixed gain and a ceiling if needed.
+- **Pre-encoded master:** pass `--audio-copy <PATH>` on `--render` (or `./scripts/bloodshot render`) to stream-copy an existing audio file without re-encoding or bouncing the film's audio (see [qa](qa.md#choose-the-output)). For seamless loops during CPU verification, run `./target/<film> --lint --loop --json` to check the cyclic audio seam instead of start/end edge chops.
 - **Check the export:** `audio.analyze_qa` and `analyze_qa_loop` return `QaReport` with integrated and momentary loudness, true peak, range, crest, band levels, stereo correlation, DC and clicks. Leave headroom for AAC overshoot. [Measure the decoded WAV](qa.md#sound-checks) and listen at matched levels, in mono and on a small speaker.
 
 ## Read loudness without changing it
