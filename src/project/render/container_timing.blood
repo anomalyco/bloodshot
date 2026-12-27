@@ -1,0 +1,137 @@
+/// Coarse-timebase and whole-millisecond PTS bias helpers shared by FFmpeg and native playback.
+namespace bloodshot
+
+/// Full-tick bias for streams whose coarse timebase (Matroska/WebM, or any container
+/// using a 1/1000 s timebase) rounds frame timestamps past exact frame boundaries.
+/// Subtracting a rounded-down start PTS from a rounded-up later PTS can overshoot by
+/// up to < 1 tick (e.g. 0.667 ms at 24/30/60 fps); `tb * rate < 1/2` keeps `2 * tb`
+/// strictly below one frame period so `fps=...:round=up` never drops or shifts a frame.
+priv fn quantized_timebase_bias(item: ProjMediaMetadata, rate: Rational) -> Rational {
+    let lower = proj_ascii_lower(item.path)
+    let is_mkv = item.format_name == "matroska,webm"
+        || (item.format_name.len() == 0 && (lower.ends_with(".mkv") || lower.ends_with(".webm")))
+    let tb_s = if item.video_time_base.len() > 0 {
+        item.video_time_base.clone()
+    } else if is_mkv {
+        "1/1000"
+    } else {
+        return rat_zero()
+    }
+    let .Some(tb) = proj_rf_rat_parse(tb_s) else { return rat_zero() }
+    if rat_le(tb, rat_zero()) { return rat_zero() }
+    let .Some(max_tb) = proj_rf_rat_new_o(1, 1000) else { return rat_zero() }
+    if rat_gt(tb, max_tb) { return rat_zero() }
+    if !is_mkv && !rat_eq(tb, max_tb) { return rat_zero() }
+    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return rat_zero() }
+    let .Some(frame_frac) = proj_rf_rat_mul_o(tb, rate) else { return rat_zero() }
+    if !rat_lt(frame_frac, half) { return rat_zero() }
+    let out_inexact = match proj_rf_rat_div_o(rat_one(), frame_frac) {
+        .Some(step) => step.den != 1,
+        .None => false,
+    }
+    let src_inexact = false
+    let src_rate: Option<Rational> = match proj_rf_rat_parse(item.rate) {
+        .Some(r) if rat_gt(r, rat_zero()) => .Some(r),
+        _ => proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? ""),
+    }
+    if src_rate is .Some(sr) && rat_gt(sr, rat_zero()) {
+        if proj_rf_rat_mul_o(tb, sr) is .Some(sf) {
+            if proj_rf_rat_div_o(rat_one(), sf) is .Some(step) {
+                src_inexact = step.den != 1
+            }
+        }
+    }
+    if !out_inexact && !src_inexact { return rat_zero() }
+    tb
+}
+
+/// True when `d_ms` (in whole milliseconds) lands strictly past an exact `rate`
+/// frame boundary by less than 1 ms, as happens when 24/30/60 fps PTS (or deltas
+/// from a rounded-down start PTS) are rounded to a 1 ms clock (e.g. 42 or 84 ms at
+/// 24 fps, 34 or 67 ms at 30 fps, 17 or 34 ms at 60 fps).
+priv fn ms_overshoots_boundary(d_ms: i64, rate: Rational) -> bool {
+    if d_ms <= 0 || rate.num <= 0 || rate.den <= 0 { return false }
+    let .Some(t) = proj_rf_rat_new_o(d_ms, 1000) else { return false }
+    let .Some(pos) = proj_rf_rat_mul_o(t, rate) else { return false }
+    let whole = rat_floor(pos)
+    let .Some(frac) = (try { .Some(rat_sub(pos, rat_from_i64(whole))?) } catch { RationalError { .. } => .None }) else {
+        return false
+    }
+    if !rat_gt(frac, rat_zero()) { return false }
+    let .Some(overshoot) = proj_rf_rat_div_o(frac, rate) else { return false }
+    let .Some(one_ms) = proj_rf_rat_new_o(1, 1000) else { return false }
+    rat_lt(overshoot, one_ms)
+}
+
+/// Detect MP4/MOV (or other non-Matroska) clips whose packet PTS were quantized to
+/// whole milliseconds before remuxing into a finer timescale such as 1/16000 or 1/90000.
+priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Process } {
+    if item.video_time_base.len() == 0 || item.path.len() == 0 { return false }
+    let .Some(tb) = proj_rf_rat_parse(item.video_time_base) else { return false }
+    if rat_le(tb, rat_zero()) { return false }
+    let .Some(ms) = proj_rf_rat_new_o(1, 1000) else { return false }
+    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return false }
+    let .Some(frame_frac) = proj_rf_rat_mul_o(ms, rate) else { return false }
+    if !rat_lt(frame_frac, half) { return false }
+    let .Some(step) = proj_rf_rat_div_o(rat_one(), frame_frac) else { return false }
+    if step.den == 1 { return false }
+    let .Some(ticks_r) = proj_rf_rat_div_o(ms, tb) else { return false }
+    if ticks_r.den != 1 || ticks_r.num < 1 { return false }
+    let ms_ticks = ticks_r.num
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-select_streams", "v:0", "-read_intervals", "%+#16",
+        "-show_entries", "packet=pts", "-of", "json", item.path.clone(),
+    ]
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 { return false }
+    let data = try { proj_parse_json(ran.stdout)? } catch {
+        ProjError { .. } => return false
+    }
+    let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else { return false }
+    if packets.len() < 2u64 { return false }
+    let stamps: Vec<i64> = Vec.with_capacity(packets.len())
+    let min_pts: i64 = 0
+    for i in 0..packets.len() {
+        let .Some(pts) = proj_pm_json_int(pjson_get(packets[i], "pts") ?? PJson.Null) else {
+            return false
+        }
+        if i == 0 || pts < min_pts { min_pts = pts }
+        stamps.push(pts)
+    }
+    let any_overshoot = false
+    for pts in stamps {
+        let delta = try { pts.checked_sub(min_pts)? } catch { std.Overflow {} => return false }
+        if delta % ms_ticks != 0 { return false }
+        if !any_overshoot && ms_overshoots_boundary(delta / ms_ticks, rate) {
+            any_overshoot = true
+        }
+    }
+    any_overshoot
+}
+
+/// Shared source-time PTS bias for both FFmpeg and native playback of coarse or
+/// whole-millisecond-quantized video tracks.
+priv fn media_pts_bias(item: ProjMediaMetadata, rate: Rational, mut cache: Map<str, bool>)
+    -> Rational needs { std.sys.Process } {
+    let bias = quantized_timebase_bias(item, rate)
+    if !rat_eq(bias, rat_zero()) { return bias }
+    let vpath = item.path.clone()
+    if !cache.contains(vpath.clone()) {
+        cache.insert(vpath.clone(), has_whole_ms_pts(item, rate))
+    }
+    if cache.lookup(vpath) ?? false { proj_rf_rat_new_o(1, 1000) ?? rat_zero() } else { rat_zero() }
+}
+
+priv fn pts_bias_to_ns(bias: Rational) -> i64 fails { ProjError } {
+    if !rat_gt(bias, rat_zero()) { return 0 }
+    let .Some(ns) = proj_rf_rat_mul_o(bias, rat_from_i64(1_000_000_000)) else {
+        fail proj_failed("rational overflow")
+    }
+    rat_ceil(ns) + 1
+}

@@ -15,6 +15,7 @@ priv const BILLOW_BRICK: u32 = 8u32
 priv const BILLOW_MAX_ENTRIES: u64 = 268_435_456u64
 priv const BILLOW_MAX_OCTAVES: u32 = 8u32
 priv const BILLOW_MAX_STRETCH: f64 = 64.0
+priv const BILLOW_MAX_SQUASH: f64 = 0.75
 priv const BILLOW_ADD_SHARE: f32 = 0.14f32
 priv const BILLOW_LACUNARITY: f32 = 2.07f32
 priv const BILLOW_GAIN: f32 = 0.52f32
@@ -52,13 +53,16 @@ pub struct Puff {
     pub age: f32 = 0.0
     /// Per-puff deterministic noise seed.
     pub seed: u32 = 1u32
+    /// World-Y vertical flattening fraction in `[0, 0.75]` with volume-conserving horizontal
+    /// spread `1 / sqrt(1 - squash)`. `0.0` (default) leaves the puff unflattened.
+    pub squash: f32 = 0.0
 }
 
 /// Shape controls shared by every puff in a `bake_billows` call.
 ///
 /// Out-of-range or non-finite fields are clamped safely: `lobes` to `[0.1, 32]`,
-/// `octaves` to `0..=8`, `relief` to `[0, 1.5]`, `edge` to `[0.002, 2.0]`, and
-/// `wisp` to `[0, 2.0]`.
+/// `octaves` to `0..=8`, `relief` to `[0, 1.5]`, `edge` to `[0.002, 2.0]`,
+/// `wisp` to `[0, 2.0]`, and `floor_squash` to `[0, 1]` (non-finite `floor_y` becomes `.None`).
 @derive(Copy)
 pub struct BillowSpec {
     /// Largest cauliflower lobes per puff radius (cell frequency in unit-radius space).
@@ -73,6 +77,13 @@ pub struct BillowSpec {
     pub wisp: f32 = 0.35
     /// Global deterministic noise seed mixed with each puff's `seed`.
     pub seed: u32 = 1u32
+    /// Optional horizontal floor plane (m). Puffs intersecting it flatten smoothly, spread
+    /// laterally, taper to zero with `C^1` continuity at `floor_y`, and emit no density at or
+    /// below `floor_y`. `.None` (default) leaves output bit-identical.
+    pub floor_y: Option<f32> = .None
+    /// Floor-contact flattening strength in `[0, 1]` when `floor_y` is `.Some` (ignored when
+    /// `.None`; `0.0` keeps only the smooth taper to zero at `floor_y`).
+    pub floor_squash: f32 = 0.5
 }
 
 /// Dense single-channel voxel density box in `(z * ny + y) * nx + x` order.
@@ -98,12 +109,13 @@ pub struct BillowVolume {
 priv struct BillowSpecClean {
     priv lobes: f32, priv octaves: u32, priv relief: f32,
     priv edge: f32, priv wisp: f32, priv seed: u32,
+    priv floor_y: Option<f32>, priv floor_squash: f32,
 }
 
 /// Precomputed per-puff transform and exact radial bounds (not `Copy`; > 64 B).
 priv struct BillowPrepared {
     priv center: V3
-    // Rows of M = (1 / radius) * R(roll)^T * S^{-1}, mapping world (x - center) -> q.
+    // Rows of M = (1 / radius) * R(roll)^T * S^{-1} * F^{-1}, mapping world (x - center) -> q.
     priv m0: V3, priv m1: V3, priv m2: V3
     // Tight world-space AABB half-extents of |q| <= q_max.
     priv half: V3
@@ -111,7 +123,7 @@ priv struct BillowPrepared {
     priv q_max: f32, priv q_max_sq: f32, priv q_inner_sq: f32
     priv density: f32, priv core_amp: f32
     priv edge_age: f32, priv erode_band: f32, priv erode_amp: f32
-    priv seed: u32
+    priv floor_taper_h: f32, priv seed: u32
     priv oct_scale: [f32; 8], priv oct_mean: [f32; 8]
     priv rem_hi: [f32; 8], priv rem_lo: [f32; 8]
 }
@@ -151,6 +163,8 @@ priv fn billow_clean_spec(s: BillowSpec) -> BillowSpecClean {
         edge: billow_clamp_finite(s.edge, 0.002f32, 2.0f32, 0.07f32),
         wisp: billow_clamp_finite(s.wisp, 0.0f32, 2.0f32, 0.35f32),
         seed: s.seed,
+        floor_y: match s.floor_y { .Some(fy) if std.f32.is_finite(fy) => .Some(fy), _ => .None },
+        floor_squash: billow_clamp_finite(s.floor_squash, 0.0f32, 1.0f32, 0.5f32),
     }
 }
 
@@ -276,24 +290,6 @@ priv fn billow_prepare_puff(p: Puff, spec: BillowSpecClean) -> Option<BillowPrep
     let alpha = sk / (1.0 + sk)
     let s00 = 1.0 - alpha * sux * sux; let s01 = 0.0 - alpha * sux * suy; let s02 = 0.0 - alpha * sux * suz
     let s11 = 1.0 - alpha * suy * suy; let s12 = 0.0 - alpha * suy * suz; let s22 = 1.0 - alpha * suz * suz
-    let rt = billow_inv_rot(p.roll)
-    let m0 = v3(
-        ((rt[0] * s00 + rt[1] * s01 + rt[2] * s02) * inv_r).to_f32(),
-        ((rt[0] * s01 + rt[1] * s11 + rt[2] * s12) * inv_r).to_f32(),
-        ((rt[0] * s02 + rt[1] * s12 + rt[2] * s22) * inv_r).to_f32(),
-    )
-    let m1 = v3(
-        ((rt[3] * s00 + rt[4] * s01 + rt[5] * s02) * inv_r).to_f32(),
-        ((rt[3] * s01 + rt[4] * s11 + rt[5] * s12) * inv_r).to_f32(),
-        ((rt[3] * s02 + rt[4] * s12 + rt[5] * s22) * inv_r).to_f32(),
-    )
-    let m2 = v3(
-        ((rt[6] * s00 + rt[7] * s01 + rt[8] * s02) * inv_r).to_f32(),
-        ((rt[6] * s01 + rt[7] * s11 + rt[8] * s12) * inv_r).to_f32(),
-        ((rt[6] * s02 + rt[7] * s12 + rt[8] * s22) * inv_r).to_f32(),
-    )
-    if !billow_finite_v3(m0) || !billow_finite_v3(m1) || !billow_finite_v3(m2) { return .None }
-
     // Large lobes soften first with age; fine octaves keep contrast longest so dispersing
     // dust breaks into ragged tufts instead of collapsing into a smooth sphere.
     let oct_scale: [f32; 8] = [0.0; 8]; let oct_mean: [f32; 8] = [0.0; 8]
@@ -333,14 +329,57 @@ priv fn billow_prepare_puff(p: Puff, spec: BillowSpecClean) -> Option<BillowPrep
     let q_max = 1.0f32 + disp_hi
     let q_inner = std.f32.max(0.0f32, 1.0f32 + disp_lo - std.f32.max(edge_age, erode_band))
 
-    // Exact AABB of { x : |S^{-1} (x - c)| <= radius * q_max }.
+    // Optional world-Y floor squash F = diag(sxz, sy, sxz) with exact volume conservation
+    // (sxz^2 * sy = 1). When `sq == 0`, `inv_rxz == inv_ry == inv_r` stays bit-identical.
     let kk = sk * (sk + 2.0); let rq = rad * q_max.to_f64()
+    let ay_stretch = std.f64.sqrt(1.0 + kk * suy * suy)
+    let puff_sq = billow_clamp_finite(p.squash, 0.0f32, BILLOW_MAX_SQUASH.to_f32(), 0.0f32).to_f64()
+    let spec_sq: f64 = 0.0
+    if spec.floor_y is .Some(fy_f32) {
+        let fy = fy_f32.to_f64(); let cy = p.center.y.to_f64(); let reach_y = rq * ay_stretch
+        if cy + reach_y <= fy { return .None }
+        if cy - reach_y < fy && reach_y > 0.0 && spec.floor_squash > 0.0f32 {
+            let t = std.f64.clamp((fy - (cy - reach_y)) / reach_y, 0.0, 1.0)
+            let u = t * t * (3.0 - 2.0 * t)
+            spec_sq = spec.floor_squash.to_f64() * u * BILLOW_MAX_SQUASH
+        }
+    }
+    let sq = std.f64.min(1.0 - (1.0 - puff_sq) * (1.0 - spec_sq), BILLOW_MAX_SQUASH)
+    let (sy, sxz, inv_rxz, inv_ry) = if sq > 0.0 {
+        let y = 1.0 - sq; let xz = 1.0 / std.f64.sqrt(y)
+        (y, xz, inv_r / xz, inv_r / y)
+    } else { (1.0f64, 1.0f64, inv_r, inv_r) }
+
+    let rt = billow_inv_rot(p.roll)
+    let m0 = v3(
+        ((rt[0] * s00 + rt[1] * s01 + rt[2] * s02) * inv_rxz).to_f32(),
+        ((rt[0] * s01 + rt[1] * s11 + rt[2] * s12) * inv_ry).to_f32(),
+        ((rt[0] * s02 + rt[1] * s12 + rt[2] * s22) * inv_rxz).to_f32(),
+    )
+    let m1 = v3(
+        ((rt[3] * s00 + rt[4] * s01 + rt[5] * s02) * inv_rxz).to_f32(),
+        ((rt[3] * s01 + rt[4] * s11 + rt[5] * s12) * inv_ry).to_f32(),
+        ((rt[3] * s02 + rt[4] * s12 + rt[5] * s22) * inv_rxz).to_f32(),
+    )
+    let m2 = v3(
+        ((rt[6] * s00 + rt[7] * s01 + rt[8] * s02) * inv_rxz).to_f32(),
+        ((rt[6] * s01 + rt[7] * s11 + rt[8] * s12) * inv_ry).to_f32(),
+        ((rt[6] * s02 + rt[7] * s12 + rt[8] * s22) * inv_rxz).to_f32(),
+    )
+    if !billow_finite_v3(m0) || !billow_finite_v3(m1) || !billow_finite_v3(m2) { return .None }
+
+    // Exact AABB of { x : |S^{-1} F^{-1} (x - c)| <= radius * q_max }.
     let half = v3(
-        (rq * std.f64.sqrt(1.0 + kk * sux * sux)).to_f32(),
-        (rq * std.f64.sqrt(1.0 + kk * suy * suy)).to_f32(),
-        (rq * std.f64.sqrt(1.0 + kk * suz * suz)).to_f32(),
+        (rq * sxz * std.f64.sqrt(1.0 + kk * sux * sux)).to_f32(),
+        (rq * sy * ay_stretch).to_f32(),
+        (rq * sxz * std.f64.sqrt(1.0 + kk * suz * suz)).to_f32(),
     )
     if !billow_finite_v3(half) { return .None }
+    let floor_taper_h: f32 = if spec.floor_y is .Some(fy_f32) {
+        if p.center.y.to_f64() + half.y.to_f64() <= fy_f32.to_f64() { return .None }
+        let th = (rad * sy * std.f32.max(edge_age, 0.22f32).to_f64()).to_f32()
+        if std.f32.is_finite(th) && th > 1.0e-5f32 { th } else { 1.0e-5f32 }
+    } else { 0.0f32 }
 
     let pseed = billow_mix_seed(spec.seed, p.seed)
     let os: f32 = 1.0f32 / 65536.0f32
@@ -353,7 +392,7 @@ priv fn billow_prepare_puff(p: Puff, spec: BillowSpecClean) -> Option<BillowPrep
         center: p.center, m0, m1, m2, half, off,
         q_max, q_max_sq: q_max * q_max, q_inner_sq: q_inner * q_inner,
         density: base_dens, core_amp: 0.14f32 + 0.28f32 * age,
-        edge_age, erode_band, erode_amp, seed: pseed,
+        edge_age, erode_band, erode_amp, floor_taper_h, seed: pseed,
         oct_scale, oct_mean, rem_hi, rem_lo,
     })
 }
@@ -368,6 +407,11 @@ priv fn billow_core_mod(p: BillowPrepared, spec: BillowSpecClean, qx: f32, qy: f
 
 @inline @overflow(wrap)
 priv fn billow_sample_prepared(p: BillowPrepared, spec: BillowSpecClean, wx: f32, wy: f32, wz: f32) -> f32 {
+    let floor_fade: f32 = if spec.floor_y is .Some(fy) {
+        let h_above = wy - fy
+        if !(h_above > 0.0f32) { return 0.0f32 }
+        if h_above < p.floor_taper_h { billow_smooth01(h_above / p.floor_taper_h) } else { 1.0f32 }
+    } else { 1.0f32 }
     let dx = wx - p.center.x; let dy = wy - p.center.y; let dz = wz - p.center.z
     let qx = p.m0.x * dx + p.m0.y * dy + p.m0.z * dz
     let qy = p.m1.x * dx + p.m1.y * dy + p.m1.z * dz
@@ -375,7 +419,7 @@ priv fn billow_sample_prepared(p: BillowPrepared, spec: BillowSpecClean, wx: f32
     let q2 = qx * qx + qy * qy + qz * qz
     if !(q2 < p.q_max_sq) { return 0.0f32 }
     if q2 <= p.q_inner_sq && p.q_inner_sq > 0.0f32 {
-        return p.density * billow_core_mod(p, spec, qx, qy, qz)
+        return p.density * billow_core_mod(p, spec, qx, qy, qz) * floor_fade
     }
 
     let depth = 1.0f32 - std.f32.sqrt(q2)
@@ -399,7 +443,7 @@ priv fn billow_sample_prepared(p: BillowPrepared, spec: BillowSpecClean, wx: f32
                 depth += sc * (val - p.oct_mean[k])
                 if depth + p.rem_hi[k] <= 0.0f32 { return 0.0f32 }
                 if depth + p.rem_lo[k] >= solid_cut {
-                    return p.density * billow_core_mod(p, spec, qx, qy, qz)
+                    return p.density * billow_core_mod(p, spec, qx, qy, qz) * floor_fade
                 }
             }
             // Fixed exact orthogonal rotation (det = +1) breaks lattice-axis alignment across octaves.
@@ -426,7 +470,7 @@ priv fn billow_sample_prepared(p: BillowPrepared, spec: BillowSpecClean, wx: f32
         if eff_depth <= 0.0f32 { return 0.0f32 }
     }
     let d = billow_smooth01(eff_depth / p.edge_age)
-    let out = p.density * d * billow_core_mod(p, spec, qx, qy, qz)
+    let out = p.density * d * billow_core_mod(p, spec, qx, qy, qz) * floor_fade
     if out <= 0.0f32 { 0.0f32 } else if out >= 1.0f32 { 1.0f32 } else { out }
 }
 
@@ -532,6 +576,7 @@ priv fn billow_bake_z_range(plan: BillowPlan, z0: u32, z1: u32, mut out: [f32]) 
                 let x_end = if x_start + BILLOW_BRICK < nx { x_start + BILLOW_BRICK } else { nx }
                 for y in y_start..y_end {
                     let wy = plan.lo.y + (y.to_f32() + 0.5f32) * plan.step.y
+                    if plan.spec.floor_y is .Some(fy) && !(wy > fy) { continue }
                     let row = z_base + y.to_u64() * nxu
                     for x in x_start..x_end {
                         let wx = plan.lo.x + (x.to_f32() + 0.5f32) * plan.step.x
