@@ -1,0 +1,173 @@
+/// Physical participating-medium descriptor (`Phase`, `Medium`) with derived
+/// Woodcock delta-tracking `majorant` and `light_sampling: true` by default.
+///
+/// Lowers cleanly to the existing `Medium3D` GPU ABI (`tex3d.blood`) without
+/// exposing `majorant`, `sigma_s_scale`, or `sigma_a_scale` to callers.
+namespace bloodshot
+
+priv const MEDIUM_MAX_EXTINCTION: f32 = 1.0e6f32
+priv const MEDIUM_MIN_ALBEDO: f32 = 1.0e-4f32
+priv const MEDIUM_MAX_EMISSION: f32 = 1.0e6f32
+priv const MEDIUM_MAX_COORD: f32 = 1.0e12f32
+priv const MEDIUM_MIN_HALF: f32 = 1.0e-6f32
+priv const MEDIUM_MAX_STEPS: u32 = 4096u32
+priv const MEDIUM_MAX_SCATTERS: u32 = 256u32
+
+/// Scattering phase function for a participating `Medium`.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Uniform scattering in all directions (`g = 0`).
+    Isotropic
+    /// Single-lobe Henyey-Greenstein anisotropy `g`, clamped to `[-0.99, 0.99]`.
+    HenyeyGreenstein(f32)
+    /// Two-lobe Henyey-Greenstein mixing a forward lobe (`forward_g` in `[-0.99, 0.99]`)
+    /// with a backward lobe (`back_g` in `[0, 0.99]`, share `back_weight` in `[0, 1]`).
+    DualLobe { forward_g: f32, back_g: f32, back_weight: f32 }
+}
+
+/// Physical optics of a participating medium in SI units (56 bytes, `Copy`).
+///
+/// `light_sampling` defaults to `true` so sunlit dust, spray, and clouds connect
+/// scattering events directly to lights and sky. The Woodcock `majorant` is
+/// always derived from `extinction` and `albedo` when lowering to `Medium3D`.
+@derive(Copy)
+pub struct Medium {
+    /// Extinction coefficient `sigma_t` (`1/m`) at unit density, clamped to `[0, 1e6]`.
+    pub extinction: f32 = 1.0
+    /// Linear RGB single-scattering albedo in `[0, 1]`.
+    pub albedo: V3 = V3 { x: 0.95, y: 0.95, z: 0.95 }
+    /// Linear RGB volumetric emission radiance per metre at unit density (`>= 0`).
+    pub emission: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Angular scattering distribution.
+    pub phase: Phase = .HenyeyGreenstein(0.5)
+    /// Connect scattering events to lights and sky via multiple importance sampling.
+    pub light_sampling: bool = true
+    /// Maximum null-scattering steps per ray segment, clamped to `1..=4096`.
+    pub max_steps: u32 = 1024u32
+    /// Extra interior scattering bounces beyond `Trace3D.bounces`, clamped to `0..=256`.
+    pub max_scatters: u32 = 64u32
+}
+
+@inline
+priv fn Medium.clamp_finite(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(x) { fallback } else { std.f32.clamp(x, lo, hi) }
+}
+
+@inline
+priv fn Medium.v3_bits_eq(a: V3, b: V3) -> bool {
+    a.x.to_bits() == b.x.to_bits() &&
+        a.y.to_bits() == b.y.to_bits() &&
+        a.z.to_bits() == b.z.to_bits()
+}
+
+priv fn medium_has_emission(m: Medium) -> bool {
+    let er = Medium.clamp_finite(m.emission.x, 0.0f32, MEDIUM_MAX_EMISSION, 0.0f32)
+    let eg = Medium.clamp_finite(m.emission.y, 0.0f32, MEDIUM_MAX_EMISSION, 0.0f32)
+    let eb = Medium.clamp_finite(m.emission.z, 0.0f32, MEDIUM_MAX_EMISSION, 0.0f32)
+    std.f32.max(er, std.f32.max(eg, eb)) > 0.0f32
+}
+
+priv fn Medium.phase_params(p: Phase) -> (f32, f32, f32) {
+    match p {
+        .Isotropic => (0.0f32, 0.0f32, 0.0f32)
+        .HenyeyGreenstein(g) => (Medium.clamp_finite(g, -0.99f32, 0.99f32, 0.0f32), 0.0f32, 0.0f32)
+        .DualLobe { forward_g, back_g, back_weight } => (
+            Medium.clamp_finite(forward_g, -0.99f32, 0.99f32, 0.0f32),
+            Medium.clamp_finite(back_g, 0.0f32, 0.99f32, 0.0f32),
+            Medium.clamp_finite(back_weight, 0.0f32, 1.0f32, 0.0f32),
+        )
+    }
+}
+
+priv fn medium_to_abi_box(m: Medium, volume: VolId, lo: V3, hi: V3) -> Medium3D {
+    let lox = Medium.clamp_finite(lo.x, -MEDIUM_MAX_COORD, MEDIUM_MAX_COORD, 0.0f32)
+    let loy = Medium.clamp_finite(lo.y, -MEDIUM_MAX_COORD, MEDIUM_MAX_COORD, 0.0f32)
+    let loz = Medium.clamp_finite(lo.z, -MEDIUM_MAX_COORD, MEDIUM_MAX_COORD, 0.0f32)
+    let hix = Medium.clamp_finite(hi.x, -MEDIUM_MAX_COORD, MEDIUM_MAX_COORD, 0.0f32)
+    let hiy = Medium.clamp_finite(hi.y, -MEDIUM_MAX_COORD, MEDIUM_MAX_COORD, 0.0f32)
+    let hiz = Medium.clamp_finite(hi.z, -MEDIUM_MAX_COORD, MEDIUM_MAX_COORD, 0.0f32)
+    let center = v3(0.5f32 * (lox + hix), 0.5f32 * (loy + hiy), 0.5f32 * (loz + hiz))
+    let half_extent = v3(
+        std.f32.max(0.5f32 * std.f32.abs(hix - lox), MEDIUM_MIN_HALF),
+        std.f32.max(0.5f32 * std.f32.abs(hiy - loy), MEDIUM_MIN_HALF),
+        std.f32.max(0.5f32 * std.f32.abs(hiz - loz), MEDIUM_MIN_HALF),
+    )
+
+    let ext = Medium.clamp_finite(m.extinction, 0.0f32, MEDIUM_MAX_EXTINCTION, 0.0f32)
+    let ar0 = Medium.clamp_finite(m.albedo.x, 0.0f32, 1.0f32, 0.0f32)
+    let ag0 = Medium.clamp_finite(m.albedo.y, 0.0f32, 1.0f32, 0.0f32)
+    let ab0 = Medium.clamp_finite(m.albedo.z, 0.0f32, 1.0f32, 0.0f32)
+    let sigma_s: f32 = 0.0f32
+    let sigma_a = v3(0.0f32, 0.0f32, 0.0f32)
+    if ext > 0.0f32 {
+        if std.f32.max(ar0, std.f32.max(ag0, ab0)) <= 0.0f32 {
+            sigma_a = v3(ext, ext, ext)
+        } else {
+            let ar = std.f32.max(ar0, MEDIUM_MIN_ALBEDO).to_f64()
+            let ag = std.f32.max(ag0, MEDIUM_MIN_ALBEDO).to_f64()
+            let ab = std.f32.max(ab0, MEDIUM_MIN_ALBEDO).to_f64()
+            sigma_s = (ext.to_f64() * (0.2126 * ar + 0.7152 * ag + 0.0722 * ab)).to_f32()
+            let ss = sigma_s.to_f64()
+            sigma_a = v3(
+                (ss * (1.0 / ar - 1.0)).to_f32(),
+                (ss * (1.0 / ag - 1.0)).to_f32(),
+                (ss * (1.0 / ab - 1.0)).to_f32(),
+            )
+        }
+    }
+    let max_a = std.f32.max(sigma_a.x, std.f32.max(sigma_a.y, sigma_a.z))
+    let majorant = std.f32.max(((sigma_s.to_f64() + max_a.to_f64()) * 1.0001).to_f32(), MEDIUM_MIN_HALF)
+
+    let er = Medium.clamp_finite(m.emission.x, 0.0f32, MEDIUM_MAX_EMISSION, 0.0f32)
+    let eg = Medium.clamp_finite(m.emission.y, 0.0f32, MEDIUM_MAX_EMISSION, 0.0f32)
+    let eb = Medium.clamp_finite(m.emission.z, 0.0f32, MEDIUM_MAX_EMISSION, 0.0f32)
+    let emit_peak = std.f32.max(er, std.f32.max(eg, eb))
+    let emit_color = if emit_peak > 0.0f32 {
+        v3(er / emit_peak, eg / emit_peak, eb / emit_peak)
+    } else {
+        v3(1.0f32, 1.0f32, 1.0f32)
+    }
+
+    let (phase_g, phase_back_g, phase_back_weight) = Medium.phase_params(m.phase)
+    let max_steps = std.num.clamp<u32>(m.max_steps, 1u32, MEDIUM_MAX_STEPS)
+    let max_scatters = std.num.min<u32>(m.max_scatters, MEDIUM_MAX_SCATTERS)
+
+    Medium3D {
+        volume,
+        half_extent,
+        center,
+        majorant,
+        sigma_s_scale: sigma_s,
+        sigma_a_scale: sigma_a,
+        emit_color,
+        emit_scale: emit_peak,
+        phase_g,
+        phase_back_weight,
+        phase_back_g,
+        light_sampling: m.light_sampling,
+        max_steps,
+        max_scatters,
+    }
+}
+
+/// Converts `m` into the `Medium3D` GPU ABI descriptor bound to `volume` over `bounds`.
+///
+/// Derives `sigma_s_scale`, `sigma_a_scale`, and an unbiased Woodcock `majorant`
+/// (`>= sigma_s + max_c(sigma_a)`), and clamps all non-finite or out-of-range fields.
+/// Returns an inactive `Medium3D` when `bounds` is empty.
+pub fn Medium.to_medium3d(m: Medium, volume: VolId, bounds: Bounds) -> Medium3D {
+    if bounds.is_empty() { return Medium3D {} }
+    medium_to_abi_box(m, volume, bounds.lo(), bounds.hi())
+}
+
+impl std.Eq for Medium {
+    fn eq(a: Medium, b: Medium) -> bool {
+        a.extinction.to_bits() == b.extinction.to_bits() &&
+            Medium.v3_bits_eq(a.albedo, b.albedo) &&
+            Medium.v3_bits_eq(a.emission, b.emission) &&
+            a.phase == b.phase &&
+            a.light_sampling == b.light_sampling &&
+            a.max_steps == b.max_steps &&
+            a.max_scatters == b.max_scatters
+    }
+}
