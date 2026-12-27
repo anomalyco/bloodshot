@@ -41,20 +41,8 @@ fi
 # wgpu-native v29 can live outside /usr/local on Linux.
 if [[ $OSTYPE == linux* ]]; then
   export FONTCONFIG_FILE="${FONTCONFIG_FILE:-$ROOT/scripts/fonts-linux.conf}"
-  WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
-  if [[ -f "$WGPU_HOME/lib/libwgpu_native.so" ]]; then
-    export CPATH="$WGPU_HOME/include${CPATH:+:$CPATH}"
-    # Blood's test runner clears LD_LIBRARY_PATH. Prefer the archive so test
-    # binaries and exported films run without the wrapper or a global install.
-    lib="$WGPU_HOME/lib"
-    if [[ -f "$lib/libwgpu_native.a" ]]; then
-      mkdir -p "$ROOT/target/wgpu-link"
-      ln -sfn "$lib/libwgpu_native.a" "$ROOT/target/wgpu-link/libwgpu_native.a"
-      lib="$ROOT/target/wgpu-link"
-    fi
-    export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-    export LD_LIBRARY_PATH="$WGPU_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  fi
+  # shellcheck source=scripts/lib/wgpu.sh
+  source "$ROOT/scripts/lib/wgpu.sh"
 fi
 
 # A tool's path: its environment override, else the one on PATH, else ~/.local/bin/<name>.
@@ -323,7 +311,7 @@ list_examples() {
 # so CI can install the Blood toolchain before downloading FFmpeg and wgpu-native).
 check_linux_build_deps() {
   local missing=() inc_dirs=() inc_flags=() lib_dirs=() parts=()
-  local cc_bin="" has_pkg_config=0 wgpu_home="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
+  local cc_bin="" has_pkg_config=0 wgpu_home="${WGPU_HOME:-${WGPU_NATIVE_DIR:-$HOME/.local/opt/wgpu-29}}"
   local d spec name header found
 
   if [[ -n "${BLOOD_CC:-}" ]]; then
