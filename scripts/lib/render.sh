@@ -322,6 +322,7 @@ usage: bloodshot render <film> [out.mp4] [options]
   --from 500ms --to 2.5s        Or use timestamps; bare numbers are milliseconds
   --fps 60 --size 1920x1080     Output rate and dimensions
   --shutter-samples auto        Or 1..16; --shutter-deg 0..360
+  --shutter-range 0..60:8       Per-range [START, END) shutter taps (1..16); repeatable or comma-separated
   --set SPOT_IN=+500ms          Adjust a named cue. See bloodshot params <film>.
   --around SPOT_IN              Render the revised action. --from or --to overrides that edge.
   --pad 250ms                   Add pre/post-roll to the cue (or f12 for twelve frames on each side)
@@ -355,7 +356,7 @@ USAGE
         if [[ $# -gt 1 && "${2:-}" != --* ]]; then
           case "$1" in
             --still|--stills|--trace-detail|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
-            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--audio-copy|--preset|--chunk|--shutter-samples|\
+            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--audio-copy|--preset|--chunk|--shutter-samples|--shutter-range|\
             --shutter-deg|--shutter-kernel|--dump-layout|--crop|--out|-o|--render|--set|--params-json|\
             --pick|--pick-dist|--export-glb)
               render_flags+=("$2")
