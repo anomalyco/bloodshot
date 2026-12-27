@@ -1,0 +1,270 @@
+/// Terrain sampling, collision, fixed-step integration, and bounded-memory
+/// coarse checkpointing for `DebrisCloud3D` (split from `debris3d.blood`).
+///
+/// Checkpoints snapshot each particle's `DebrisBody` at fixed multiples of the
+/// clamped `step_s` grid during `DebrisCloud3D.new`, storing the exact
+/// sequentially accumulated `f32` `age` per slot so replay from any checkpoint
+/// is 0-bit identical to integrating from `t = 0`.
+namespace bloodshot
+
+priv const DEBRIS_CKPT_BASE_STRIDE: u64 = 8
+priv const DEBRIS_CKPT_MAX_SLOTS: u64 = 64
+priv const DEBRIS_CKPT_MAX_STEPS: u64 = 4096
+/// Hard cap on stored `DebrisBody` snapshots (~28 MiB at 56 B/body).
+priv const DEBRIS_CKPT_MAX_BODIES: u64 = 524_288
+
+priv struct DebrisCheckpoints {
+    priv stride: u64
+    priv slots: u64
+    priv ages: Vec<f32>
+    priv bodies: Vec<DebrisBody>
+}
+
+@inline
+priv fn debris_initial_body(p: DebrisSeed) -> DebrisBody {
+    DebrisBody { pos: p.pos0, vel: p.vel0, omega: p.omega0, rot: p.rot0, settled: false }
+}
+
+/// Split `span` into exact `(full_steps, remainder)` using the same repeated
+/// `f32` subtraction as `debris_advance_limited` so fractional tails stay
+/// bit-identical to integrating from `age = 0`.
+@inline
+priv fn debris_split_steps(span: f32, step: f32) -> (u64, f32) {
+    let rem = span
+    let full: u64 = 0
+    while rem >= step {
+        let next = rem - step
+        if next == rem { break }
+        rem = next
+        full += 1
+    }
+    (full, rem)
+}
+
+priv fn debris_build_checkpoints(particles: [DebrisSeed], world: DebrisWorld) -> DebrisCheckpoints {
+    let count = particles.len
+    if count == 0 {
+        return DebrisCheckpoints { stride: 0, slots: 0, ages: [], bodies: [] }
+    }
+    let max_slots = std.num.min<u64>(DEBRIS_CKPT_MAX_SLOTS, DEBRIS_CKPT_MAX_BODIES / count)
+    if max_slots == 0 {
+        return DebrisCheckpoints { stride: 0, slots: 0, ages: [], bodies: [] }
+    }
+    let step = std.num.clamp<f32>(world.step_s, 0.002, 0.05)
+    let rem_h = if world.max_duration_s > 0.0 { world.max_duration_s } else { 0.0 }
+    let total_steps: u64 = 0
+    while rem_h >= step && total_steps < DEBRIS_CKPT_MAX_STEPS {
+        rem_h -= step
+        total_steps += 1
+    }
+    if total_steps < DEBRIS_CKPT_BASE_STRIDE {
+        return DebrisCheckpoints { stride: 0, slots: 0, ages: [], bodies: [] }
+    }
+    let min_stride = (total_steps + max_slots - 1) / max_slots
+    let stride = std.num.max<u64>(DEBRIS_CKPT_BASE_STRIDE, min_stride)
+    let slots = std.num.min<u64>(total_steps / stride, max_slots)
+    if slots == 0 {
+        return DebrisCheckpoints { stride: 0, slots: 0, ages: [], bodies: [] }
+    }
+    let ages = Vec.with_capacity<f32>(slots)
+    let acc_age: f32 = 0.0
+    for _ in 0..slots {
+        for _ in 0..stride { acc_age += step }
+        ages.push(acc_age)
+    }
+    let bodies = Vec.with_capacity<DebrisBody>(count * slots)
+    for i in 0..count {
+        let p = particles[i]
+        let b = debris_initial_body(p)
+        let age: f32 = 0.0
+        for _ in 0..slots {
+            if !b.settled {
+                age = debris_advance_limited(world, p, mut b, age, 1.0e20, stride)
+            }
+            bodies.push(b)
+        }
+    }
+    DebrisCheckpoints { stride, slots, ages, bodies }
+}
+
+priv fn DebrisHeightfield.sample(hf: DebrisHeightfield, x: f32, z: f32) -> (f32, V3) {
+    let nx = hf.nx.to_u64()
+    let nz = hf.nz.to_u64()
+    if nx < 2 || nz < 2 || hf.heights.len() < nx * nz || !(hf.size_x > 1.0e-5) || !(hf.size_z > 1.0e-5) {
+        return (hf.fallback_y, v3(0.0, 1.0, 0.0))
+    }
+    let u = std.num.clamp<f32>((x - hf.origin_x) / hf.size_x, 0.0, 1.0) * (nx - 1).to_f32()
+    let v = std.num.clamp<f32>((z - hf.origin_z) / hf.size_z, 0.0, 1.0) * (nz - 1).to_f32()
+    let ix = std.num.min<u64>(std.f32.floor(u).to_u64(), nx - 2)
+    let iz = std.num.min<u64>(std.f32.floor(v).to_u64(), nz - 2)
+    let fx = u - ix.to_f32()
+    let fz = v - iz.to_f32()
+    let h00 = hf.heights[iz * nx + ix]
+    let h10 = hf.heights[iz * nx + ix + 1]
+    let h01 = hf.heights[(iz + 1) * nx + ix]
+    let h11 = hf.heights[(iz + 1) * nx + ix + 1]
+    let hx0 = h00 + (h10 - h00) * fx
+    let hx1 = h01 + (h11 - h01) * fx
+    let h = hx0 + (hx1 - hx0) * fz
+    let cell_x = hf.size_x / (nx - 1).to_f32()
+    let cell_z = hf.size_z / (nz - 1).to_f32()
+    let dhdx = ((h10 - h00) * (1.0 - fz) + (h11 - h01) * fz) / cell_x
+    let dhdz = (hx1 - hx0) / cell_z
+    let n = voronoi_safe_unit(v3(-dhdx, 1.0, -dhdz), v3(0.0, 1.0, 0.0))
+    (if std.f32.is_finite(h) { h } else { hf.fallback_y }, n)
+}
+
+@inline
+priv fn DebrisWorld.curl_accel(w: DebrisWorld, p: V3, age: f32) -> V3 {
+    if !(w.curl_strength > 0.0) { return v3(0.0, 0.0, 0.0) }
+    let f = w.curl_freq
+    let x = p.x * f + age * 0.7
+    let y = p.y * f - age * 0.5
+    let z = p.z * f + age * 0.6
+    // Divergence-free trigonometric curl field (each component excludes its own axis).
+    v3(
+        std.f32.sin(y) * std.f32.cos(z),
+        std.f32.sin(z) * std.f32.cos(x),
+        std.f32.sin(x) * std.f32.cos(y),
+    ).mul(w.curl_strength)
+}
+
+priv fn DebrisWorld.collide_boxes(w: DebrisWorld, mut b: DebrisBody, radius: f32, slide: f32, sdamp: f32) {
+    for box in w.deflectors.view_of() {
+        let ax = voronoi_safe_unit(box.pose.x, v3(1.0, 0.0, 0.0))
+        let ay = voronoi_safe_unit(box.pose.y, v3(0.0, 1.0, 0.0))
+        let az = voronoi_safe_unit(box.pose.z, v3(0.0, 0.0, 1.0))
+        let rel = b.pos.sub(box.pose.origin)
+        let lx = rel.dot(ax); let ly = rel.dot(ay); let lz = rel.dot(az)
+        let hx = std.num.max<f32>(box.half.x, 0.0) + radius
+        let hy = std.num.max<f32>(box.half.y, 0.0) + radius
+        let hz = std.num.max<f32>(box.half.z, 0.0) + radius
+        let px = hx - std.f32.abs(lx)
+        let py = hy - std.f32.abs(ly)
+        let pz = hz - std.f32.abs(lz)
+        if px <= 0.0 || py <= 0.0 || pz <= 0.0 { continue }
+        let (pen, n) = if px <= py && px <= pz {
+            (px, if lx >= 0.0 { ax } else { ax.mul(-1.0) })
+        } else if py <= pz {
+            (py, if ly >= 0.0 { ay } else { ay.mul(-1.0) })
+        } else {
+            (pz, if lz >= 0.0 { az } else { az.mul(-1.0) })
+        }
+        b.pos = b.pos.add(n.mul(pen))
+        let vn = b.vel.dot(n)
+        if vn < 0.0 {
+            let rest = std.num.clamp<f32>(box.restitution, 0.0, 0.95)
+            let vt = b.vel.sub(n.mul(vn)).mul(slide)
+            b.vel = vt.add(n.mul(-vn * rest))
+            b.omega = b.omega.mul(sdamp)
+        }
+    }
+}
+
+priv fn debris_world_excludes(w: DebrisWorld, pos: V3, pad: f32) -> bool {
+    if w.exclude_boxes.is_empty() { return false }
+    let margin = if std.f32.is_finite(pad) && pad > 0.0 { pad } else { 0.0 }
+    for box in w.exclude_boxes.view_of() {
+        let ax = voronoi_safe_unit(box.pose.x, v3(1.0, 0.0, 0.0))
+        let ay = voronoi_safe_unit(box.pose.y, v3(0.0, 1.0, 0.0))
+        let az = voronoi_safe_unit(box.pose.z, v3(0.0, 0.0, 1.0))
+        let rel = pos.sub(box.pose.origin)
+        let hx = std.num.max<f32>(box.half.x, 0.0) + margin
+        let hy = std.num.max<f32>(box.half.y, 0.0) + margin
+        let hz = std.num.max<f32>(box.half.z, 0.0) + margin
+        if std.f32.abs(rel.dot(ax)) <= hx && std.f32.abs(rel.dot(ay)) <= hy && std.f32.abs(rel.dot(az)) <= hz {
+            return true
+        }
+    }
+    false
+}
+
+priv fn debris_excludes_particle(w: DebrisWorld, p: DebrisSeed, b: DebrisBody) -> bool {
+    if w.exclude_boxes.is_empty() { return false }
+    if debris_world_excludes(w, b.pos, p.size) { return true }
+    if p.shape == .SparkStreak {
+        let speed = b.vel.length()
+        if std.f32.is_finite(speed) && speed > 1.0e-4 {
+            let fwd = b.vel.mul(1.0 / speed)
+            let st = if std.f32.is_finite(p.streak_time) && p.streak_time > 0.0 { p.streak_time } else { 0.01 }
+            let len = std.num.max<f32>(p.size * 2.5, speed * st)
+            let pad = p.size * 0.45
+            if debris_world_excludes(w, b.pos.add(fwd.mul(len * 0.30)), pad) ||
+               debris_world_excludes(w, b.pos.sub(fwd.mul(len * 0.70)), pad) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn debris_advance_limited(
+    w: DebrisWorld, p: DebrisSeed, mut b: DebrisBody, age0: f32, span: f32, max_steps: u64,
+) -> f32 {
+    if b.settled || !(span > 1.0e-6) || max_steps == 0 { return age0 }
+    let step = std.num.clamp<f32>(w.step_s, 0.002, 0.05)
+    let rest = std.num.clamp<f32>(w.restitution, 0.0, 0.95)
+    let slide = 1.0 - std.num.clamp<f32>(w.friction, 0.0, 1.0)
+    let sdamp = std.num.clamp<f32>(w.spin_damping, 0.0, 1.0)
+    let settle2 = w.settle_speed * w.settle_speed
+    let radius = std.num.max<f32>(p.size * 0.25, 0.0004)
+    let phase = (p.seed & 1023u64).to_f32() * 0.0061359
+    let has_boxes = !w.deflectors.is_empty()
+    let rem = span
+    let age = age0
+    let done: u64 = 0
+    while rem > 1.0e-6 && done < max_steps {
+        let dt = if rem < step { rem } else { step }
+        let acc = w.gravity.add(w.curl_accel(b.pos, age))
+        b.vel = b.vel.add(acc.mul(dt))
+        if p.drag_quad > 0.0 || p.flutter > 0.0 {
+            let rel = b.vel.sub(w.wind)
+            let spd = rel.length()
+            if p.drag_quad > 0.0 && spd > 1.0e-5 {
+                // Implicit damping prevents overshoot at high speeds or larger dt.
+                let k = 1.0 / (1.0 + p.drag_quad * spd * dt)
+                b.vel = w.wind.add(rel.mul(k))
+            }
+            if p.flutter > 0.0 && spd > 0.05 {
+                let fl = p.flutter * std.num.min<f32>(spd, 10.0) * dt
+                let ang = age * 9.5 + phase
+                b.vel.x += std.f32.sin(ang) * fl
+                b.vel.z += std.f32.cos(ang * 1.31) * fl
+            }
+        }
+        b.pos = b.pos.add(b.vel.mul(dt))
+        b.rot = debris_quat_integrate(b.rot, b.omega, dt)
+        if has_boxes { w.collide_boxes(mut b, radius, slide, sdamp) }
+        let (has_g, gy, gn) = match w.heightfield {
+            .Some(hf) => { let (h, n) = hf.sample(b.pos.x, b.pos.z); (true, h, n) }
+            .None => match w.ground_y {
+                .Some(y) => (true, y, v3(0.0, 1.0, 0.0))
+                .None => (false, 0.0f32, v3(0.0, 1.0, 0.0))
+            }
+        }
+        if has_g {
+            let floor_y = gy + radius
+            if b.pos.y < floor_y {
+                b.pos.y = floor_y
+                let vn = b.vel.dot(gn)
+                if vn < 0.0 {
+                    let vt = b.vel.sub(gn.mul(vn)).mul(slide)
+                    let bounce = -vn * rest
+                    let out_vn = if bounce < w.settle_speed { 0.0 } else { bounce }
+                    b.vel = vt.add(gn.mul(out_vn))
+                    b.omega = b.omega.mul(sdamp)
+                }
+                if b.vel.dot(b.vel) <= settle2 && gn.y > 0.72 {
+                    b.vel = v3(0.0, 0.0, 0.0)
+                    b.omega = v3(0.0, 0.0, 0.0)
+                    b.settled = true
+                    break
+                }
+            }
+        }
+        age += dt
+        rem -= dt
+        done += 1
+    }
+    age
+}

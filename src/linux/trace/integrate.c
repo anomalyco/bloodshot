@@ -207,7 +207,7 @@ static inline __attribute__((always_inline)) V path(
           float fw=pt_fuzz_weight(m,&s);
           if (fw>0.f) {
             float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(pt_fuzz_rough(m,&s),.01f,1.f)).z;
-            ga=mix(ga,pt_fuzz_color(m,&s),sat(sat(fw)*ef));
+            ga=mix(ga,pt_fuzz_color(m,&s)*s.ao,sat(sat(fw)*ef));
           }
         }
         if (o->ext && o->ext->weave_warp && peak(s.swatch)>0.f) ga*=s.swatch;
