@@ -105,7 +105,7 @@ static inline __attribute__((always_inline)) V path(
                                  &last_lt_pos,&last_lt_n,&mask))
       continue;
     // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).
-    if (!simple && w->panes && m->finish.w==0 && m->medium.w<=1.f &&
+    if (!simple && w->panes && m->finish.w==0 && m->medium.w<=1.f && !pt_is_sphere_hit(w,h.id) &&
         o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u && thin_cross<16u) {
       V sg_raw,hp;
       float td=pt_sheer_hit_tau(w,h,o->ext->sheer,r.d,time,&sg_raw,&hp);
@@ -407,7 +407,7 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
         if (finite3(eye.sky)) msum.sky+=eye.sky;
         if (finite3(eye.transmittance)) msum.transmittance+=eye.transmittance;
       }
-      if (want_matte && g.id<e->world->count) {
+      if (want_matte && g.id<e->world->count+e->world->sphere_clouds) {
         const BsMatExt *me=e->world->objects[g.id].ext;
         if (me && me->matte_group) {
           uint32_t mg=me->matte_group;
@@ -612,7 +612,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_denoise && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
-  for (unsigned j=0;j<world.count;j++) {
+  for (unsigned j=0;j<world.count+world.sphere_clouds;j++) {
     const Material *m=&world.objects[j].m;
     const BsMatExt *me=world.objects[j].ext;
     if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z!=0 ||

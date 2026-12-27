@@ -113,9 +113,14 @@ typedef struct {
   const Material *pilot;
   struct Fire *fire;
   const Dome *dome;
+  const struct PtSpheres *spheres;
+  uint32_t sphere_clouds;
   void *light_tree;
   float env_p,map_pitch;
 } World;
+static inline bool pt_is_sphere_hit(const World *w,uint32_t id) {
+  return w->spheres && id!=UINT32_MAX && id>=w->count;
+}
 typedef struct {
   const float *data;
   uint64_t n;
@@ -133,6 +138,7 @@ typedef struct {
   struct History *history;
   struct Fire *fire;
   struct PtMatExt *mat_ext;
+  struct PtSpheres *spheres;
 } Scene;
 
 typedef struct {
@@ -176,5 +182,20 @@ void pt_mat_ext_commit(Scene *s);
 const char *pt_mat_ext_stage(const uint32_t *exts,uint64_t nexts,const uint32_t *ext_of_draw,uint64_t ndraws);
 const BsMatExt *pt_mat_ext_lookup(const struct PtMatExt *t,uint32_t draw_id);
 uint64_t pt_mat_ext_version(const struct PtMatExt *t);
+bool pt_material_validate(const Material *m,char *reason,size_t cap);
+const char *pt_spheres_pending(const float *spheres,uint64_t ns,const uint32_t *ext,uint64_t ne,
+                               const uint32_t *spans,uint64_t nsp,const float *materials,uint64_t nm);
+void pt_spheres_clear_pending(void);
+const char *pt_spheres_bind_pending(Maps *maps);
+void pt_spheres_reset(Scene *s);
+void pt_spheres_commit(Scene *s);
+const char *pt_spheres_stage(const float *spheres,uint64_t ns,const uint32_t *ext,uint64_t ne,
+                             const uint32_t *spans,uint64_t nsp,const float *materials,uint64_t nm);
+uint32_t pt_spheres_cloud_count(const struct PtSpheres *sp);
+uint64_t pt_spheres_version(const struct PtSpheres *sp);
+void pt_spheres_attach(World *w,const Scene *s,bool *sweep);
+void pt_spheres_hit(const struct PtSpheres *sp,uint32_t obj_base,Ray r,float time,
+                    uint32_t mask,float start,Hit *h,bool any);
+V pt_sphere_hit_frame(const struct PtSpheres *sp,uint32_t prim,float time,V fallback,V *pos);
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out);
 #pragma GCC visibility pop

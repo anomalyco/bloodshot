@@ -429,7 +429,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
           else tau*=m->base.xyz;
         }
       }
-    } else if (m->finish.w==0 && m->medium.w<=1.f &&
+    } else if (m->finish.w==0 && m->medium.w<=1.f && !pt_is_sphere_hit(w,h.id) &&
                o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u) {
       float td=pt_sheer_hit_tau(w,h,o->ext->sheer,d,time,NULL,NULL);
       if (td<=0.f) return rgb(0);

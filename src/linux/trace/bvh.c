@@ -198,35 +198,38 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
 }
 Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) {
   Hit h=miss(end);
-  Slabs s=slabs(r,start);
-  const Tree *tree=&w->tree;
-  if (!tree->used || !tree->nodes) return h;
-  float root=entry(s,tree->nodes,end);
-  if (!(root<=end)) return h;
   bool any=mask==Shadow && !w->panes;
-  const Packed *p=tree->packed;
-  if (p) {
-    Job jobs[QuadDepth];
-    unsigned n=1;
-    jobs[0]=(Job){p->root,start};
-    while (n) {
-      Job job=jobs[--n];
-      if (job.entry>h.t) continue;
-      Child l=job.link;
-      if (!l.count) n=push4(tree,p->nodes+l.first,jobs,n,s,h.t);
-      else if (instances(w,r,time,start,mask,&h,any,l.first,l.count)) break;
+  const Tree *tree=&w->tree;
+  if (tree->used && tree->nodes) {
+    Slabs s=slabs(r,start);
+    float root=entry(s,tree->nodes,end);
+    if (root<=end) {
+      const Packed *p=tree->packed;
+      if (p) {
+        Job jobs[QuadDepth];
+        unsigned n=1;
+        jobs[0]=(Job){p->root,start};
+        while (n) {
+          Job job=jobs[--n];
+          if (job.entry>h.t) continue;
+          Child l=job.link;
+          if (!l.count) n=push4(tree,p->nodes+l.first,jobs,n,s,h.t);
+          else if (instances(w,r,time,start,mask,&h,any,l.first,l.count)) return h;
+        }
+      } else {
+        Visit stack[TreeDepth+1];
+        unsigned top=1;
+        stack[0]=(Visit){0,root};
+        while (top) {
+          Visit job=stack[--top];
+          if (job.t>h.t) continue;
+          const Node *n=tree->nodes+job.node;
+          if (!n->count) { descend(tree,s,n->start,h.t,stack,&top); continue; }
+          if (instances(w,r,time,start,mask,&h,any,n->start,n->count)) return h;
+        }
+      }
     }
-    return h;
   }
-  Visit stack[TreeDepth+1];
-  unsigned top=1;
-  stack[0]=(Visit){0,root};
-  while (top) {
-    Visit job=stack[--top];
-    if (job.t>h.t) continue;
-    const Node *n=tree->nodes+job.node;
-    if (!n->count) { descend(tree,s,n->start,h.t,stack,&top); continue; }
-    if (instances(w,r,time,start,mask,&h,any,n->start,n->count)) return h;
-  }
+  if (w->spheres) pt_spheres_hit(w->spheres,w->count,r,time,mask,start,&h,any);
   return h;
 }

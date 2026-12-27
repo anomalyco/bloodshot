@@ -145,6 +145,7 @@ void pt_specialize(World *w);
 float pt_noise(V p);
 Surface pt_surface_yarn(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom,float yarn);
 Surface pt_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom);
+Surface pt_sphere_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster);
 float pt_sheer_hit_tau(const World *w,Hit h,uint32_t sheer,V dir,float time,V *geom_out,V *pos_out);
 void pt_weather_ao(const World *w,const BsMatExt *ext,Surface *s,float time,Net n,unsigned key,unsigned depth);
 float pt_fiber_exit(const World *w,const Surface *s,const Material *m,Ray r,float time,
