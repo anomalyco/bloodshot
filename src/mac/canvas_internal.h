@@ -75,6 +75,7 @@ enum {
     BS_BLUR_LAST = 2u,    // ends it: resolve to sRGB
     BS_BLUR_DITHER = 4u,  // motion-masked TPDF dither on resolve
     BS_CANVAS_DEEP = 8u,  // any frame, blurred or not: composite in floats (canvas_film_mac.m)
+    BS_CANVAS_TRACE_2X = 16u, // only the Scene3D plate runs at twice the output dimensions
 };
 
 // ShaderStamp's kernel source (shader_stamps_mac.m), one constant string.

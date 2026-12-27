@@ -118,6 +118,7 @@ typedef struct {
     NSUInteger count;
     NSData *window;
     uint32_t mergeCount, mergeCenter;
+    bool detail2x; // offline trace grid only; never part of the camera ABI
     // Only standalone linear measurements can select a control pipeline.
     unsigned control;
     // One exposure only. These fields never enter the camera packet.

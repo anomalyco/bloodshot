@@ -59,6 +59,21 @@ BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_QUALITY=balanced \
 
 Quality is `fast`, `balanced` or `high` (default). Auxiliary albedo and normal guides use `clean` by default. Try `prefilter` for noisy guides — including smooth solid glass (`denoise_passes: 0` OIDN `guideChain`) looking into a scattering liquid, where it cuts guide speckle sharply while keeping glass rims crisp — or `noisy` to mark them as such. The shared Metal queue can run filters asynchronously when supported. Look for `async=1`; separate `oidn_init_ms` from `oidn_exec_ms`. Logging can synchronize work, so remeasure without diagnostics.
 
+### Keep subpixel strands, twigs and wires
+
+For offline MetalRT, try `--trace-detail 2` on a small crop first. The flag overrides `BLOODSHOT_TRACE_DETAIL`, which overrides `CanvasSpec.trace_detail` (`u32`, default `1`). Only `1` and `2` are valid. Linear probes also read the environment variable. The interactive viewer, Linux and Windows keep the native trace grid.
+
+```sh
+BLOODSHOT_DENOISE=oidn BLOODSHOT_SPP=32 \
+  ./target/celadon --trace-detail 2 --temporal-merge 1 --stills target/detail --at f56,f57,f58
+```
+
+At `2`, each axis doubles for the trace, raw history and denoiser. Each of the four sites gets `ceil(spp / 4)` samples, so 32 becomes 8 per site and 33 becomes 9. Positive minimum, opaque and edge budgets round up the same way. Zero still disables optional caps. The adaptive error threshold stays per site. Fixed budgets divisible by four keep the same primary sample count; adaptive termination and total render time can change.
+
+Metal averages each 2×2 block in linear HDR before optics, grading and overlays. Crop coordinates, type, negatives and final images keep the output size. `BLOODSHOT_AOV_DIR` writes **trace-size** diagnostics, including IDs and depth. The trace grid must fit within 16,384 pixels per axis. Allow four times the pixels for guides, filtering and temporal history. Groom radii stay in local scene units. The usual merge eligibility rules below still apply, including the single-frame fallback for deforming grooms.
+
+To compare sample budgets, copy [the fur study](../examples/fur_detail.blood) into `src/examples/studies/` (create the directory if needed) and run `./scripts/bloodshot verify fur_detail`. Render `--stills target/coat --at f0,f1,f2,f3 --json` with OIDN enabled at each setting, changing the output directory each time. Only the sample key varies. For an independent reference, leave OIDN off and use `BLOODSHOT_SPP=1024 ./target/fur_detail --still target/reference.png --at f19`. Compare with `image diff` and `qa --frames target/coat --fps 60 --flicker --json`.
+
 ### Merge raw frames before OIDN
 
 For a noisy MetalRT sequence, start with three exposures:

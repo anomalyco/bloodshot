@@ -2,6 +2,7 @@
 // Shares the resident geometry bank owned by pathtrace_mac.m via bs_trace_bank().
 #import "pathtrace_internal.h"
 #import "pathtrace_oidn.h"
+#import "pathtrace_detail.h"
 #import <simd/simd.h>
 #include <math.h>
 #include <pthread.h>
@@ -50,11 +51,13 @@ static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_
                                        bool bilateral, bool *outCropped) {
     const BsTraceRegion full = { 0u, 0u, w, h };
     *outCropped = false;
+    const uint32_t scale = frame->detail2x ? 2u : 1u;
     if (temporal || frame->viewerBatch || g_traceRegion.w == 0u || g_traceRegion.h == 0u ||
-        g_traceRegion.x >= w || g_traceRegion.y >= h)
+        g_traceRegion.x >= w/scale || g_traceRegion.y >= h/scale)
         return full;
-    const uint32_t cx = g_traceRegion.x, cy = g_traceRegion.y;
-    const uint32_t cw = MIN(g_traceRegion.w, w - cx), ch = MIN(g_traceRegion.h, h - cy);
+    const uint32_t cx = g_traceRegion.x * scale, cy = g_traceRegion.y * scale;
+    const uint32_t cw = MIN(g_traceRegion.w, (w - cx)/scale) * scale;
+    const uint32_t ch = MIN(g_traceRegion.h, (h - cy)/scale) * scale;
     if (cx == 0u && cy == 0u && cw == w && ch == h) return full;
     const float *c = frame->camera;
     const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
@@ -65,7 +68,7 @@ static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_
         const uint32_t ah = MIN(128u, rad * ((1u << MIN(passes, 6u)) - 1u));
         halo = MAX(halo, frame->coverageFilter > 0.0f ? MAX(ah, 4u) : ah);
     }
-    if (frame->postHalo > 0u) halo = MAX(halo, frame->postHalo);
+    if (frame->postHalo > 0u) halo = MAX(halo, frame->postHalo * scale);
     if (bilateral) halo = MAX(halo, 8u);
     if (adaptive) halo += 2u; // 3x3 dilation in adapt_step (also protects denoiser halo edge)
     const uint32_t x0 = cx > halo ? cx - halo : 0u;
@@ -314,6 +317,17 @@ static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
 static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop, bool warm,
                      BsMergePlan *merge, uint32_t w, uint32_t h, char *err, size_t cap) {
     strip_clear_pending();
+    BsSharedTex *output = plate;
+    id<MTLTexture> guideOutput = frame->primary;
+    if (frame->detail2x) {
+        plate = &detailPlate;
+        if (backdrop && !(backdrop = detail_backdrop(cb, backdrop, w, h, err, cap))) return false;
+        if (guideOutput) {
+            frame->primary = bs_metal_texture(MTLPixelFormatRG32Float, w, h,
+                                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 1);
+            if (!frame->primary) return error(err, cap, "Scene3D 2x primary allocation failed");
+        }
+    }
     const float *c = frame->camera;
     unsigned moving = bs_traversal(frame);
     bool temporal = c[BS_CAM_HISTORY_COUNT]>0;
@@ -327,7 +341,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     bool reveal = !warm && frame->reveal.mode != BsRevealOff;
     // Auxiliary output and post passes also consume transient per-trace
     // resources. Rebuild the centre for them, even when its color is cached.
-    bool cached=merge && merge->hit[merge->index] && !aov.mask && !post && !reveal;
+    bool cached=merge && merge->hit[merge->index] && !aov.mask && !post && !reveal && !(frame->detail2x && guideOutput);
     NSString *msl = ((di && !seedDI[moving]) || (air && !march[moving])) ? bs_trace_ray_msl(moving) : nil;
     if (di && !seedDI[moving]) seedDI[moving] = bs_metal_compile_pipeline(msl,@"seed_di",err,cap);
     if (di && !seedDI[moving]) return false;
@@ -566,6 +580,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     }
     if (reveal && !bs_trace_reveal_apply(cb,tree,frame,vertices,indices,meshes,plate->tex,guide,albedo,w,h,err,cap)) return false;
     if (traceIds && !encode_viewer_ids(cb,tree,frame,moving,w,h,err,cap)) return false;
+    if (frame->detail2x && !detail_resolve(cb,output,frame->primary,guideOutput,err,cap)) return false;
     if (!finish_plate(cb,"Scene3D plate",saveTlas,frame->descriptors,frame->count,err,cap)) return false;
     if (gpuInfo && (accelMs > 0.0 || photons || air))
         fprintf(stderr, "trace: stages accel_ms=%.2f photon_ms=%.2f air_ms=%.2f\n", accelMs, photonMs, airMs);
@@ -597,7 +612,7 @@ static bool render_window(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *
     // Post effects and AOV exports require the actual centre's resources.
     uint32_t output=plan.window.center;
     const float *c=frame->camera;
-    bool simple=!getenv("BLOODSHOT_AOV_DIR") && frame->reveal.mode==BsRevealOff &&
+    bool simple=!(frame->detail2x && frame->primary) && !getenv("BLOODSHOT_AOV_DIR") && frame->reveal.mode==BsRevealOff &&
                 !c[BS_CAM_PHOTONS] && !c[BS_CAM_AIR_SIGMA_S] && !c[BS_CAM_AIR_SIGMA_A];
     if (simple && plan.hit[output]) {
         // bs_history_compatible already matched the post and denoise settings.
@@ -614,6 +629,7 @@ static bool render_window(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *
             if (i!=plan.window.center) {
                 if (!bs_trace_exposure(&raw,plan.packet[i],n,err,cap)) return false;
                 raw.control=frame->control;
+                raw.detail2x=frame->detail2x;
                 exposure=&raw;
             }
             plan.index=i;
@@ -638,6 +654,14 @@ static bool render_window(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *
 bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop,
                      uint32_t w, uint32_t h, char *err, size_t cap) {
     sync_bank();
+    if (frame->detail2x) {
+        if (w > 8192 || h > 8192)
+            return finish_trace(frame,error(err,cap,"Scene3D trace detail 2 exceeds Metal's 16384 pixel limit (maximum output 8192 per axis)"));
+        w *= 2;
+        h *= 2;
+    } else if (detailPlate.buf) {
+        detailPlate = (BsSharedTex){0};
+    }
     if (frame->mergeCount && !frame->deforming && !backdrop &&
         !frame->viewerBatch && !frame->viewerDraft && !frame->viewerIds &&
         !frame->spheres.totalCount && !frame->matExt.extCount && !frame->mediums.count)
@@ -661,6 +685,7 @@ bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate
             BsTrace prev={0};
             if (!bs_trace_exposure(&prev,prior,n,err,cap)) return finish_trace(frame, false);
             prev.control=frame->control;
+            prev.detail2x=frame->detail2x;
             id<MTLCommandBuffer> warm=[bs_metal_queue() commandBuffer];
             if (!warm) return finish_trace(frame, error(err,cap,"Scene3D history command buffer unavailable"));
             if (!render_exposure(warm,&prev,plate,nil,true,NULL,w,h,err,cap)) return finish_trace(frame, false);

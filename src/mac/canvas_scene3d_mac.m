@@ -61,6 +61,8 @@ static uint64_t cv_scene3d(const float *v, uint64_t nv, const uint32_t *i, uint6
             bs_trace_spheres_clear(&g_cv.trace);
             bs_trace_mat_ext_clear(&g_cv.trace);
             bs_trace_mediums_clear(&g_cv.trace);
+            // A viewer owns its sample interval and native-resolution ID buffer.
+            g_cv.trace.detail2x = !viewerRequest && (g_cv.blur_flags & BS_CANVAS_TRACE_2X);
             if (viewerRequest) bs_trace_accum(&g_cv.trace, viewerMode, viewerStart);
             // Offline environment overrides must not change a viewer's
             // negotiated sample interval or turn adaptive tracing back on.
@@ -189,7 +191,14 @@ static uint64_t cv_pathtrace_readback(const BsCanvasReadbackSpec *spec) {
         } else if (bs_trace_reveal_parse(spec->reveal, spec->nr, &frame, bs_cv_err, sizeof(bs_cv_err))) {
             const float *ep = spec->p;
             float *owned = NULL;
-            bool prep = bs_trace_apply_env_overrides(spec->p, spec->np, &ep, &owned, bs_cv_err, sizeof(bs_cv_err)) &&
+            // Linear probes bypass FilmCli and the canvas flags.
+            const char *detail = getenv("BLOODSHOT_TRACE_DETAIL");
+            uint32_t scale = 1;
+            bool prep = (!detail || !*detail ||
+                         bs_trace_parse_u32_env("BLOODSHOT_TRACE_DETAIL", detail, 1, 2, &scale,
+                                                bs_cv_err, sizeof(bs_cv_err)));
+            frame.detail2x = scale == 2;
+            prep = prep && bs_trace_apply_env_overrides(spec->p, spec->np, &ep, &owned, bs_cv_err, sizeof(bs_cv_err)) &&
                         bs_trace_prepare(&frame, spec->v, spec->nv, spec->i, spec->ni, spec->s, spec->ns,
                                          spec->maps, spec->nm, ep, spec->np, NULL, bs_cv_err, sizeof(bs_cv_err)) &&
                         bs_trace_spheres_parse(spec->spheres, spec->nsp_f, spec->sp_ext, spec->nsp_e,

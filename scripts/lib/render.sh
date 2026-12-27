@@ -353,7 +353,7 @@ USAGE
         render_flags+=("$1")
         if [[ $# -gt 1 && "${2:-}" != --* ]]; then
           case "$1" in
-            --still|--stills|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
+            --still|--stills|--trace-detail|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
             --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--preset|--chunk|--shutter-samples|\
             --shutter-deg|--shutter-kernel|--dump-layout|--crop|--out|-o|--render|--set|--params-json|\
             --pick|--pick-dist|--export-glb)

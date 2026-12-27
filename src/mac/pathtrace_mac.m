@@ -292,6 +292,17 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
 }
 
 
+// Canonicalize *before* the cache key and pipeline specialization. Zero
+// disables the optional opaque/edge caps. Leave invalid inputs for validation.
+static void detail_budget(float *c) {
+    const unsigned fields[] = { BS_CAM_SPP, BS_CAM_OPAQUE_SPP, BS_CAM_MIN_SPP,
+                                BS_CAM_IN_EDGE_SPP, BS_CAM_EDGE_BUDGET };
+    for (unsigned i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
+        float n = c[fields[i]];
+        if (n > 0 && n <= 1024 && floorf(n) == n) c[fields[i]] = ceilf(n * .25f);
+    }
+}
+
 bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
                       const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
                       const float *p, uint64_t np, const BsVertexPatch *pose, char *err, size_t cap) {
@@ -316,6 +327,19 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
                 if (p[k+BsCloseOffset+15]) return error(err,cap,"Scene3D sampled mesh cannot mix shutter endpoints");
     }
     if (!geometry(v,nv,i,ni,s,ns,pose,err,cap) || !bs_maps_prepare(maps,nm,err,cap)) return false;
+    // UI flush can outlive the caller's slice. Share the owned copy between
+    // sample overrides and history so every replay uses the same ray budget.
+    NSUInteger stride = np/records;
+    NSMutableData *window __attribute__((objc_precise_lifetime)) = nil;
+    if (p[BS_CAM_HISTORY_COUNT] || frame->detail2x) {
+        window = [NSMutableData dataWithBytes:p length:np*sizeof(float)];
+        if (!window) return error(err,cap,"Scene3D window allocation failed");
+        if (frame->detail2x) {
+            float *raw = window.mutableBytes;
+            for (NSUInteger j = 0; j < records; ++j) detail_budget(raw + j*stride);
+            p = raw;
+        }
+    }
     // Ordered merge packets reuse the existing length word. Restore the
     // independent spatial cameras (including the first) before validation,
     // cache lookup, specialization or tracing. Never upload a window tag.
@@ -324,9 +348,7 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
         if (records<2 || records>BsMergeSlots || tag<1 || tag>3 || tag>records ||
             records-tag>2 || floorf(tag)!=tag)
             return error(err,cap,"invalid Scene3D merge window");
-        NSUInteger stride=np/records, center=(NSUInteger)tag-1;
-        NSMutableData *window=[NSMutableData dataWithBytes:p length:np*sizeof(float)];
-        if (!window) return error(err,cap,"Scene3D merge window allocation failed");
+        NSUInteger center=(NSUInteger)tag-1;
         float *raw=window.mutableBytes;
         raw[BS_CAM_HISTORY_COUNT]=raw[BS_CAM_HISTORY_EXTRA]=0;
         for (NSUInteger j=1;j<records;++j)
@@ -338,15 +360,12 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
         frame->mergeCenter=(uint32_t)center;
         return true;
     }
+    if (!bs_trace_exposure(frame,p,stride,err,cap)) return false;
     if (p[BS_CAM_HISTORY_COUNT]>0) {
-        // UI flush happens after Blood releases its slice. Store a canonical
-        // packet per exposure, independent of the history used to resolve it.
-        NSMutableData *window = [NSMutableData dataWithBytes:p length:np*sizeof(float)];
-        if (!window) return error(err,cap,"Scene3D window allocation failed");
         ((float *)window.mutableBytes)[BS_CAM_HISTORY_EXTRA]=0;
         frame->window=window;
     }
-    return bs_trace_exposure(frame,p,np/records,err,cap);
+    return true;
 }
 
 bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,size_t cap) {
