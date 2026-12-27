@@ -1,0 +1,411 @@
+/// Breakable area-scaled `GlueGraph` bridging `VoronoiFracture` (`core` batch)
+/// into `RigidWorld` (`scene` batch).
+///
+/// Connects adjacent fractured shards with 6-DOF rigid glue bonds whose tensile,
+/// compressive, shear, and torque break thresholds scale with the shared
+/// Voronoi face area. Tracks accumulated and peak constraint impulses each
+/// substep, snaps overloaded bonds deterministically in ascending bond order,
+/// emits `GlueBreakEvent`s (for dust/rubble/spall/sparks and foley), wakes
+/// connected unbroken clusters on impact, and re-enables shard-vs-shard
+/// collision as soon as their shared bond breaks.
+namespace bloodshot
+
+/// Area-scaled strength and spawning parameters for `GlueGraph`.
+@derive(Copy)
+pub struct GlueConfig {
+    /// Tensile break impulse per unit shared-face area (N*s/m^2).
+    pub tensile_strength: f32 = 1200.0
+    /// Shear break impulse per unit shared-face area (N*s/m^2; ~0.6 * tensile for concrete).
+    pub shear_strength: f32 = 720.0
+    /// Angular/bending break impulse per unit shared-face area (N*m*s/m^2).
+    pub torque_strength: f32 = 400.0
+    /// Multiplier applied to `tensile_strength` for compressive loads.
+    pub compressive_scale: f32 = 4.0
+    pub surface: SurfaceKind = .Concrete
+    pub friction_scale: f32 = 1.0
+    pub restitution_scale: f32 = 1.0
+    /// Spawn dynamic shards asleep so unbroken clusters stay rock-still until hit.
+    pub start_sleeping: bool = true
+    /// Optional cap on how many bonds may snap in a single substep.
+    pub max_breaks_per_substep: Option<u32> = .None
+}
+
+/// Emitted once when a `GlueGraph` bond exceeds its area-scaled impulse limit.
+@derive(Copy)
+pub struct GlueBreakEvent {
+    /// `RigidWorld` body ID of shard A.
+    pub a: u32
+    /// `RigidWorld` body ID of shard B.
+    pub b: u32
+    /// World-space centroid of the broken shared face (m).
+    pub pos: V3
+    /// World-space unit normal pointing from `a` toward `b`.
+    pub normal: V3
+    /// Breaking constraint impulse magnitude (N*s).
+    pub impulse: f32
+    /// Shared fracture-face area (m^2).
+    pub area: f32
+    /// Simulation time (s) when the bond broke.
+    pub t: f32 = 0.0
+}
+
+/// Handle to a fractured, glued cluster of rigid bodies registered in a `RigidWorld`.
+pub struct GlueGraph {
+    /// `RigidWorld` body IDs indexed by shard index.
+    pub bodies: Vec<u32>
+    /// `RigidWorld` convex-hull IDs indexed by shard index (empty for `from_adjacency`).
+    pub hulls: Vec<u32>
+    /// Per-shard anchor flag (anchored shards are static support bodies).
+    pub anchored: Vec<bool>
+    priv bond_start: u32
+    priv bond_count: u32
+}
+
+priv struct GlueBondState {
+    priv a: u32
+    priv b: u32
+    priv area: f32
+    priv anchor_a: V3
+    priv anchor_b: V3
+    /// Shared-face unit normal in body A's local frame (pointing A -> B).
+    priv normal_a: V3
+    priv rest_rel: RigidQuat
+    priv tensile_limit: f32
+    priv compressive_limit: f32
+    priv shear_limit: f32
+    priv torque_limit: f32
+    priv max_breaks_cap: Option<u32>
+    priv broken: bool = false
+    priv peak_impulse: f32 = 0.0
+    // Per-substep cached solver state.
+    priv active: bool = false
+    priv r_a: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv r_b: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv eff_lin: RigidMat3 = RigidMat3 {}
+    priv eff_ang: RigidMat3 = RigidMat3 {}
+    priv cfm_lin: f32 = 0.0
+    priv cfm_ang: f32 = 0.0
+    priv pos_err: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv ang_err: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv accum_lin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv accum_ang: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn glue_push_bonds(
+    mut w: RigidWorld,
+    bodies: [u32],
+    adjacency: [VoronoiAdjacency],
+    origin: V3,
+    config: GlueConfig,
+) -> (u32, u32) {
+    let start = w.glue_bonds.len().to_u32()
+    let count: u32 = 0
+    let nb = bodies.len()
+    let comp_s = std.num.max<f32>(config.compressive_scale, 1.0f32)
+    for i in 0..adjacency.len() {
+        let ad = adjacency[i]
+        let sa = ad.shard_a.to_u64()
+        let sb = ad.shard_b.to_u64()
+        if sa >= nb || sb >= nb || sa == sb { continue }
+        if !(ad.area > 1.0e-8f32) || !std.f32.is_finite(ad.area) { continue }
+        let ba = bodies[sa]
+        let bb = bodies[sb]
+        let ai = ba.to_u64()
+        let bi = bb.to_u64()
+        if ai >= w.bodies.len() || bi >= w.bodies.len() { continue }
+        if w.bodies[ai].is_static && w.bodies[bi].is_static { continue }
+
+        let wp = origin.add(ad.centroid)
+        let qa = w.bodies[ai].rot
+        let qb = w.bodies[bi].rot
+        let anchor_a = qa.inv_rotate(wp.sub(w.bodies[ai].pos))
+        let anchor_b = qb.inv_rotate(wp.sub(w.bodies[bi].pos))
+        let normal_a = vector_unit_or(qa.inv_rotate(ad.normal), v3(0.0, 1.0, 0.0))
+        let rest_rel = qa.conjugate().mul(qb).normalized()
+        let area = ad.area
+        let t_lim = std.num.max<f32>(config.tensile_strength * area, 1.0e-4f32)
+        let s_lim = std.num.max<f32>(config.shear_strength * area, 1.0e-4f32)
+        let q_lim = std.num.max<f32>(config.torque_strength * area, 1.0e-4f32)
+
+        w.glue_bonds.push(GlueBondState {
+            a: ba, b: bb, area
+            anchor_a, anchor_b, normal_a, rest_rel
+            tensile_limit: t_lim
+            compressive_limit: t_lim * comp_s
+            shear_limit: s_lim
+            torque_limit: q_lim
+            max_breaks_cap: config.max_breaks_per_substep
+        })
+        pair_count_inc(mut w.joint_pair_counts, ba, bb)
+        count += 1u32
+    }
+    (start, count)
+}
+
+/// Spawn every shard of `fracture` into `w` as a `ConvexHull` rigid body
+/// translated by `origin`, anchoring shards where `anchored[i]` is true, and
+/// connect adjacent shards with area-scaled breakable glue bonds.
+pub fn GlueGraph.spawn(
+    mut w: RigidWorld,
+    fracture: VoronoiFracture,
+    origin: V3,
+    anchored: [bool],
+    config: GlueConfig,
+) -> GlueGraph {
+    let ns = fracture.shards.len()
+    let bodies = Vec.with_capacity<u32>(ns)
+    let hulls = Vec.with_capacity<u32>(ns)
+    let anc = Vec.with_capacity<bool>(ns)
+    for i in 0..ns {
+        let is_anc = i < anchored.len() && anchored[i]
+        let hull = ConvexHull.from_shard(fracture.shards[i])
+        let mass = std.num.max<f32>(fracture.shards[i].mass, 1.0e-3f32)
+        let it = hull.inertia(mass)
+        let hid = w.push_hull(move hull)
+        let bid = w.push_body(BodySpec {
+            position: origin.add(fracture.shards[i].centroid)
+            mass
+            is_static: is_anc
+            inertia_tensor: .Some(it)
+            start_sleeping: config.start_sleeping && !is_anc
+            colliders: [Collider {
+                shape: .Convex { hull: hid }
+                surface: config.surface
+                friction_scale: config.friction_scale
+                restitution_scale: config.restitution_scale
+            }]
+        })
+        hulls.push(hid)
+        bodies.push(bid)
+        anc.push(is_anc)
+    }
+    let (bond_start, bond_count) = glue_push_bonds(mut w, bodies, fracture.adjacency, origin, config)
+    GlueGraph { bodies, hulls, anchored: anc, bond_start, bond_count }
+}
+
+/// Attach area-scaled breakable glue bonds directly to existing `RigidWorld` bodies
+/// using world-space `VoronoiAdjacency` records.
+pub fn GlueGraph.from_adjacency(
+    mut w: RigidWorld,
+    bodies: [u32],
+    adjacency: [VoronoiAdjacency],
+    config: GlueConfig,
+) -> GlueGraph {
+    let bs = Vec.with_capacity<u32>(bodies.len())
+    let anc = Vec.with_capacity<bool>(bodies.len())
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        bs.push(b)
+        let is_st = b.to_u64() < w.bodies.len() && w.bodies[b.to_u64()].is_static
+        anc.push(is_st)
+    }
+    let (bond_start, bond_count) = glue_push_bonds(mut w, bs, adjacency, v3(0.0, 0.0, 0.0), config)
+    GlueGraph { bodies: bs, hulls: [], anchored: anc, bond_start, bond_count }
+}
+
+/// Number of unbroken glue bonds remaining in `g`.
+pub fn GlueGraph.intact_count(g: GlueGraph, w: RigidWorld) -> u32 {
+    let start = g.bond_start.to_u64()
+    let end = std.num.min<u64>(start + g.bond_count.to_u64(), w.glue_bonds.len())
+    let n: u32 = 0
+    for i in start..end {
+        if !w.glue_bonds[i].broken { n += 1u32 }
+    }
+    n
+}
+
+/// Number of snapped glue bonds in `g`.
+pub fn GlueGraph.broken_count(g: GlueGraph, w: RigidWorld) -> u32 {
+    g.bond_count - g.intact_count(w)
+}
+
+/// Return shard indices (`0..g.bodies.len()`) no longer reachable from any
+/// anchored shard across unbroken glue bonds.
+pub fn GlueGraph.detached_shards(g: GlueGraph, w: RigidWorld) -> Vec<u32> {
+    let ns = g.bodies.len()
+    let body_to_shard = Map.new<u32, u64>()
+    let visited = Vec.filled<bool>(ns, false)
+    for i in 0..ns {
+        body_to_shard.insert(g.bodies[i], i)
+        if i < g.anchored.len() && g.anchored[i] { visited[i] = true }
+    }
+    let start = g.bond_start.to_u64()
+    let end = std.num.min<u64>(start + g.bond_count.to_u64(), w.glue_bonds.len())
+    let changed = true
+    while changed {
+        changed = false
+        for i in start..end {
+            if w.glue_bonds[i].broken { continue }
+            if body_to_shard.lookup(w.glue_bonds[i].a) is .Some(sa) &&
+                body_to_shard.lookup(w.glue_bonds[i].b) is .Some(sb) {
+                if visited[sa] && !visited[sb] { visited[sb] = true; changed = true }
+                else if visited[sb] && !visited[sa] { visited[sa] = true; changed = true }
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for i in 0..ns {
+        if !visited[i] { out.push(i.to_u32()) }
+    }
+    out
+}
+
+// ── Internal solver hooks called from RigidWorld.substep ─────────────────────
+
+/// Propagate wakefulness across unbroken glue bonds between dynamic bodies.
+/// Static anchored bodies never wake a sleeping shard.
+priv fn wake_glue_clusters(bonds: Vec<GlueBondState>, mut bodies: Vec<RigidBodyState>) {
+    if bonds.is_empty() { return }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..bonds.len() {
+            if bonds[i].broken { continue }
+            let ai = bonds[i].a.to_u64()
+            let bi = bonds[i].b.to_u64()
+            if bodies[ai].is_static || bodies[bi].is_static { continue }
+            if bodies[ai].sleeping != bodies[bi].sleeping {
+                bodies[ai].sleeping = false; bodies[ai].sleep_timer = 0.0f32
+                bodies[bi].sleeping = false; bodies[bi].sleep_timer = 0.0f32
+                changed = true
+            }
+        }
+    }
+}
+
+priv fn prepare_glue_bonds(mut bonds: Vec<GlueBondState>, bodies: Vec<RigidBodyState>) {
+    for i in 0..bonds.len() {
+        bonds[i].active = false
+        bonds[i].accum_lin = v3(0.0, 0.0, 0.0)
+        bonds[i].accum_ang = v3(0.0, 0.0, 0.0)
+        if bonds[i].broken { continue }
+        let ai = bonds[i].a.to_u64()
+        let bi = bonds[i].b.to_u64()
+        let a_idle = bodies[ai].is_static || bodies[ai].sleeping
+        let b_idle = bodies[bi].is_static || bodies[bi].sleeping
+        if a_idle && b_idle { continue }
+
+        let qa = bodies[ai].rot
+        let qb = bodies[bi].rot
+        let ra = qa.rotate(bonds[i].anchor_a)
+        let rb = qb.rotate(bonds[i].anchor_b)
+        let im_a = bodies[ai].inv_mass
+        let im_b = bodies[bi].inv_mass
+        let ii_a = bodies[ai].inv_inertia_world
+        let ii_b = bodies[bi].inv_inertia_world
+        // Area-scaled CFM compliance (alpha ~ 1 / area) distributes load across
+        // parallel bonds in proportion to shared-face area so tiny slivers do not
+        // absorb an entire shard's static weight during Gauss-Seidel sweeps.
+        let safe_area = std.num.max<f32>(bonds[i].area, 1.0e-6f32)
+        let cfm_lin = 1.0e-4f32 / safe_area
+        let cfm_ang = 2.0e-4f32 / safe_area
+        let im = im_a + im_b + cfm_lin
+        let k_lin = matrix_add(
+            matrix_add(matrix_diag(v3(im, im, im)), matrix_skew_inertia(ra, ii_a)),
+            matrix_skew_inertia(rb, ii_b),
+        )
+        let k_ang = matrix_add(matrix_add(ii_a, ii_b), matrix_diag(v3(cfm_ang, cfm_ang, cfm_ang)))
+        let q_target = qa.mul(bonds[i].rest_rel).normalized()
+        let q_err = q_target.mul(qb.conjugate()).normalized()
+        let s = if q_err.w < 0.0f32 { -2.0f32 } else { 2.0f32 }
+
+        bonds[i].active = true
+        bonds[i].r_a = ra
+        bonds[i].r_b = rb
+        bonds[i].pos_err = bodies[ai].pos.add(ra).sub(bodies[bi].pos.add(rb))
+        bonds[i].ang_err = v3(q_err.x * s, q_err.y * s, q_err.z * s)
+        bonds[i].eff_lin = matrix_inverse(k_lin)
+        bonds[i].eff_ang = matrix_inverse(k_ang)
+        bonds[i].cfm_lin = cfm_lin
+        bonds[i].cfm_ang = cfm_ang
+    }
+}
+
+priv fn solve_glue_velocity(mut bonds: Vec<GlueBondState>, mut bodies: Vec<RigidBodyState>) {
+    for i in 0..bonds.len() {
+        if !bonds[i].active { continue }
+        let ai = bonds[i].a.to_u64()
+        let bi = bonds[i].b.to_u64()
+        let ra = bonds[i].r_a
+        let rb = bonds[i].r_b
+        let va = bodies[ai].vel.add(bodies[ai].omega.cross(ra))
+        let vb = bodies[bi].vel.add(bodies[bi].omega.cross(rb))
+        let rhs_lin = va.sub(vb).add(bonds[i].accum_lin.mul(bonds[i].cfm_lin)).mul(-1.0f32)
+        let j_lin = matrix_mul_vec(bonds[i].eff_lin, rhs_lin)
+        bonds[i].accum_lin = bonds[i].accum_lin.add(j_lin)
+        apply_pair_impulse(mut bodies, ai, .Some(bonds[i].b), ra, rb, j_lin, v3(0.0, 0.0, 0.0))
+
+        let rel_w = bodies[ai].omega.sub(bodies[bi].omega)
+        let rhs_ang = rel_w.add(bonds[i].accum_ang.mul(bonds[i].cfm_ang)).mul(-1.0f32)
+        let j_ang = matrix_mul_vec(bonds[i].eff_ang, rhs_ang)
+        bonds[i].accum_ang = bonds[i].accum_ang.add(j_ang)
+        apply_pair_impulse(mut bodies, ai, .Some(bonds[i].b), ra, rb, v3(0.0, 0.0, 0.0), j_ang)
+    }
+}
+
+priv fn solve_glue_position(bonds: Vec<GlueBondState>, mut bodies: Vec<RigidBodyState>, dt: f32, beta: f32) {
+    let inv_dt = beta / dt
+    for i in 0..bonds.len() {
+        if !bonds[i].active { continue }
+        let ai = bonds[i].a.to_u64()
+        let bi = bonds[i].b.to_u64()
+        let ra = bonds[i].r_a
+        let rb = bonds[i].r_b
+        let pva = bodies[ai].pseudo_vel.add(bodies[ai].pseudo_omega.cross(ra))
+        let pvb = bodies[bi].pseudo_vel.add(bodies[bi].pseudo_omega.cross(rb))
+        let target_v = vector_clamp_len(bonds[i].pos_err.mul(-inv_dt), 8.0f32)
+        let j_lin = matrix_mul_vec(bonds[i].eff_lin, target_v.sub(pva.sub(pvb)))
+        apply_pair_pseudo(mut bodies, ai, .Some(bonds[i].b), ra, rb, j_lin, v3(0.0, 0.0, 0.0))
+
+        let rel_pw = bodies[ai].pseudo_omega.sub(bodies[bi].pseudo_omega)
+        let target_w = vector_clamp_len(bonds[i].ang_err.mul(-inv_dt), 12.0f32)
+        let j_ang = matrix_mul_vec(bonds[i].eff_ang, target_w.sub(rel_pw))
+        apply_pair_pseudo(mut bodies, ai, .Some(bonds[i].b), ra, rb, v3(0.0, 0.0, 0.0), j_ang)
+    }
+}
+
+priv fn finalize_glue_bonds(
+    mut bonds: Vec<GlueBondState>,
+    bodies: Vec<RigidBodyState>,
+    mut pair_counts: Map<u64, u32>,
+    t: f32,
+    mut breaks: Vec<GlueBreakEvent>,
+) {
+    let snapped: u32 = 0
+    for i in 0..bonds.len() {
+        if !bonds[i].active || bonds[i].broken { continue }
+        if bonds[i].max_breaks_cap is .Some(cap) {
+            if snapped >= cap { continue }
+        }
+        let ai = bonds[i].a.to_u64()
+        let wn = vector_unit_or(bodies[ai].rot.rotate(bonds[i].normal_a), v3(0.0, 1.0, 0.0))
+        let jl = bonds[i].accum_lin
+        let j_mag = jl.length()
+        if j_mag > bonds[i].peak_impulse { bonds[i].peak_impulse = j_mag }
+        // accum_lin is applied to A; positive along wn (A -> B) pulls A toward B (tension).
+        let jn = jl.dot(wn)
+        let j_shear = jl.sub(wn.mul(jn)).length()
+        let j_ang = bonds[i].accum_ang.length()
+        let over_tension = jn > bonds[i].tensile_limit
+        let over_comp = (-jn) > bonds[i].compressive_limit
+        let over_shear = j_shear > bonds[i].shear_limit
+        let over_torque = j_ang > bonds[i].torque_limit
+        if over_tension || over_comp || over_shear || over_torque {
+            bonds[i].broken = true
+            bonds[i].active = false
+            pair_count_dec(mut pair_counts, bonds[i].a, bonds[i].b)
+            let pos = bodies[ai].pos.add(bonds[i].r_a)
+            let reported = std.num.max<f32>(j_mag, j_ang)
+            breaks.push(GlueBreakEvent {
+                a: bonds[i].a
+                b: bonds[i].b
+                pos
+                normal: wn
+                impulse: reported
+                area: bonds[i].area
+                t
+            })
+            snapped += 1u32
+        }
+    }
+}

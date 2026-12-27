@@ -1,0 +1,604 @@
+/// Deterministic 3D solid Voronoi fracture in `f64` for convex solids (`Cleave3D`,
+/// boxes, cylinders, and closed convex `Mesh3D`s).
+///
+/// Clips each cell against exact perpendicular-bisector half-spaces under an
+/// optional anisotropic diagonal metric (for wood splinters and slabs/bricks),
+/// with scaled bounding-sphere pruning for fast 100+ shard splits. Supports
+/// impact-clustered site seeding, separate exterior vs. interior triangle tags
+/// and UVs, optional watertight FBM-displaced subdivided interior fracture caps,
+/// exact `f64` signed-tetrahedron volume and COM, and canonical symmetric
+/// shared-face adjacency pairs for `GlueGraph`.
+///
+/// Units: SI metres, kilograms; right-handed Y-up.
+namespace bloodshot
+
+/// Surface provenance tag for one triangle of a `VoronoiShard.mesh`.
+@derive(Copy, Eq)
+pub enum FractureFaceKind {
+    /// Original boundary face of the input solid.
+    Exterior
+    /// Newly exposed Voronoi bisector fracture face.
+    Interior
+}
+
+/// Canonical shared-face adjacency record between two surviving shards
+/// (`shard_a < shard_b`). `normal` is unit length pointing from `shard_a` to `shard_b`.
+@derive(Copy)
+pub struct VoronoiAdjacency {
+    pub shard_a: u32
+    pub shard_b: u32
+    pub area: f32
+    pub centroid: V3
+    pub normal: V3
+}
+
+/// One closed, outward-CCW, positive-volume shard produced by `VoronoiFracture`.
+/// `mesh` and `hull_positions` are centered at `centroid` (source-space COM).
+pub struct VoronoiShard {
+    pub mesh: Mesh3D
+    /// Per-triangle provenance matching `mesh.indices` (length `indices.len() / 3`).
+    pub tri_kinds: Vec<FractureFaceKind>
+    pub exterior_tri_count: u32
+    pub interior_tri_count: u32
+    /// Exact undisplaced convex-cell vertices in COM-local space (for collision hulls).
+    pub hull_positions: Vec<V3>
+    /// Outward-CCW triangle indices into `hull_positions`.
+    pub hull_indices: Vec<u32>
+    /// Source-space center of mass (m).
+    pub centroid: V3
+    /// Exact undisplaced convex-cell volume (m^3).
+    pub volume: f32
+    /// Shard mass `volume * density` (kg).
+    pub mass: f32
+    /// Local COM-centered AABB minimum (m).
+    pub bounds_min: V3
+    /// Local COM-centered AABB maximum (m).
+    pub bounds_max: V3
+    /// Original site index that generated this shard.
+    pub cell_id: u32
+    /// Source-space Voronoi site position (m).
+    pub site: V3
+    /// Euclidean distance from `centroid` to `impact_point` (0 when unset).
+    pub dist_from_impact: f32
+}
+
+/// Result of fracturing a convex 3D solid into Voronoi shards.
+pub struct VoronoiFracture {
+    pub shards: Vec<VoronoiShard>
+    /// Canonical, deduplicated, sorted `(shard_a, shard_b)` shared-face pairs.
+    pub adjacency: Vec<VoronoiAdjacency>
+    pub source_volume: f32
+    pub total_volume: f32
+}
+
+/// Configuration for 3D solid Voronoi fracture.
+pub struct VoronoiSolidOptions {
+    /// Target number of Voronoi sites when generating seeds automatically.
+    pub count: u32 = 24
+    pub seed: u64 = 1
+    /// Material density in kg/m^3 (2400 concrete, 2500 glass, 700 oak).
+    pub density: f32 = 2400.0
+    /// Per-axis Voronoi distance scale; a smaller value stretches cells along that
+    /// axis (for example `v3(1.0, 0.125, 1.0)` yields elongated Y wood splinters).
+    pub anisotropy: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Optional impact focus point in source space for dense local clustering.
+    pub impact_point: Option<V3> = .None
+    /// Characteristic decay radius (m) around `impact_point`.
+    pub impact_radius: f32 = 0.25
+    /// Relative site-density boost near `impact_point` (`0` = uniform).
+    pub impact_bias: f32 = 12.0
+    /// Triplanar UV scale (tiles/m) for exterior faces.
+    pub uv_scale: f32 = 1.0
+    /// Tangent-plane UV scale (tiles/m) for interior fracture faces.
+    pub interior_uv_scale: f32 = 2.0
+    /// Concentric radial subdivision rings on interior caps (`0` = flat, clamped `0..=3`).
+    pub cap_subdivisions: u32 = 0
+    /// Peak FBM displacement amplitude (m) on interior caps (`0` = flat).
+    /// Boundary rims stay pinned at zero so every shard remains watertight.
+    pub cap_amplitude: f32 = 0.0
+    /// Spatial frequency (cycles/m) of interior-cap FBM displacement.
+    pub cap_frequency: f32 = 6.0
+    /// Octave count for interior-cap FBM displacement (clamped `1..=8`).
+    pub cap_octaves: u32 = 4
+}
+
+// ── Site generation ──────────────────────────────────────────────────────────
+
+priv fn voronoi_sample_sites(poly: SolidPoly, options: VoronoiSolidOptions) -> Vec<V3> {
+    let target = options.count.to_u64()
+    if target == 0 { return [] }
+    let (lo, hi, ok) = solid_poly_bounds(poly)
+    if !ok { return [] }
+    let ext = dvec3_sub(hi, lo)
+    let diag = std.f64.max(dvec3_len(ext), 1.0e-6)
+    let min_sep2 = (diag * 1.0e-4) * (diag * 1.0e-4)
+    let margin = diag * 1.0e-6
+    let rng = SolidRng { state: options.seed ^ 0x6a09_e667_f3bc_c909u64 }
+
+    let has_imp = options.impact_point.is_some() && options.impact_bias > 0.0f32 && options.impact_radius > 1.0e-5f32
+    let imp = match options.impact_point { .Some(p) => dvec3_from_v3(p), .None => SolidVec3 {} }
+    let imp_r = std.f64.max(options.impact_radius.to_f64(), 1.0e-5)
+    let bias = std.f64.max(options.impact_bias.to_f64(), 0.0)
+    let p_imp = if has_imp { std.num.clamp<f64>(bias / (bias + 2.0), 0.0, 0.80) } else { 0.0 }
+
+    let out = Vec.with_capacity<V3>(target)
+    let out_d = Vec.with_capacity<SolidVec3>(target)
+    let max_tries = target * 128 + 512
+    let tries: u64 = 0
+    while out.len() < target && tries < max_tries {
+        tries += 1
+        let use_imp = has_imp && tries < target * 64 && solid_rng_unit(mut rng) < p_imp
+        let cand = if use_imp {
+            let z = solid_rng_unit(mut rng) * 2.0 - 1.0
+            let phi = solid_rng_unit(mut rng) * std.f64.TAU
+            let s = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+            let u = std.f64.max(solid_rng_unit(mut rng), 1.0e-6)
+            let rad = -imp_r * std.f64.ln(u) * 0.65
+            dvec3_add(imp, SolidVec3 { x: s * std.f64.cos(phi) * rad, y: z * rad, z: s * std.f64.sin(phi) * rad })
+        } else {
+            SolidVec3 {
+                x: lo.x + solid_rng_unit(mut rng) * ext.x
+                y: lo.y + solid_rng_unit(mut rng) * ext.y
+                z: lo.z + solid_rng_unit(mut rng) * ext.z
+            }
+        }
+        if !solid_poly_contains(poly, cand, margin) { continue }
+        let dup = for i in 0..out_d.len() {
+            if dvec3_len2(dvec3_sub(out_d[i], cand)) < min_sep2 { break true }
+        } else { false }
+        if dup { continue }
+        out_d.push(cand)
+        out.push(dvec3_to_v3(cand))
+    }
+    if out.is_empty() {
+        let (_, com) = solid_poly_volume_com(poly)
+        out.push(dvec3_to_v3(com))
+    }
+    out
+}
+
+// ── Mesh emission & optional FBM-displaced interior caps ─────────────────────
+
+priv fn voronoi_exterior_uv(p: SolidVec3, n: SolidVec3, scale: f64) -> (f32, f32) {
+    let ax = std.f64.abs(n.x)
+    let ay = std.f64.abs(n.y)
+    let az = std.f64.abs(n.z)
+    if ay >= ax && ay >= az {
+        ((p.x * scale).to_f32(), (p.z * scale).to_f32())
+    } else if ax >= az {
+        ((p.z * scale).to_f32(), (p.y * scale).to_f32())
+    } else {
+        ((p.x * scale).to_f32(), (p.y * scale).to_f32())
+    }
+}
+
+priv fn voronoi_emit_flat(
+    f: SolidFace,
+    com: SolidVec3,
+    kind: FractureFaceKind,
+    uv_scale: f64,
+    mut mesh: Mesh3D,
+    mut kinds: Vec<FractureFaceKind>,
+) -> u32 {
+    let m = f.verts.len()
+    if m < 3 { return 0u32 }
+    let base = mesh.positions.len()
+    let nv = dvec3_to_v3(f.normal)
+    let (bu, bv) = dvec3_basis(f.normal)
+    for i in 0..m {
+        let wp = f.verts[i]
+        let (u, v) = if kind == .Exterior {
+            voronoi_exterior_uv(wp, f.normal, uv_scale)
+        } else {
+            ((dvec3_dot(wp, bu) * uv_scale).to_f32(), (dvec3_dot(wp, bv) * uv_scale).to_f32())
+        }
+        mesh.vertex(dvec3_to_v3(dvec3_sub(wp, com)), nv, u, v)
+    }
+    let added: u32 = 0
+    for i in 1..(m - 1) {
+        mesh.triangle(base, base + i, base + i + 1)
+        kinds.push(kind)
+        added += 1u32
+    }
+    added
+}
+
+priv fn voronoi_push_tri(
+    mut mesh: Mesh3D,
+    mut kinds: Vec<FractureFaceKind>,
+    com: SolidVec3,
+    a: SolidVec3, b: SolidVec3, c: SolidVec3,
+    ra: SolidVec3, rb: SolidVec3, rc: SolidVec3,
+    bu: SolidVec3, bv: SolidVec3,
+    fallback_n: SolidVec3,
+    uv_scale: f64,
+) {
+    let tn = dvec3_to_v3(dvec3_unit_or(dvec3_cross(dvec3_sub(b, a), dvec3_sub(c, a)), fallback_n))
+    let base = mesh.positions.len()
+    mesh.vertex(dvec3_to_v3(dvec3_sub(a, com)), tn, (dvec3_dot(ra, bu) * uv_scale).to_f32(), (dvec3_dot(ra, bv) * uv_scale).to_f32())
+    mesh.vertex(dvec3_to_v3(dvec3_sub(b, com)), tn, (dvec3_dot(rb, bu) * uv_scale).to_f32(), (dvec3_dot(rb, bv) * uv_scale).to_f32())
+    mesh.vertex(dvec3_to_v3(dvec3_sub(c, com)), tn, (dvec3_dot(rc, bu) * uv_scale).to_f32(), (dvec3_dot(rc, bv) * uv_scale).to_f32())
+    mesh.triangle(base, base + 1, base + 2)
+    kinds.push(.Interior)
+}
+
+/// Emit a watertight concentric-ring subdivided interior cap displaced by seeded
+/// 3D FBM along the canonical shared-face normal (no T-junctions on the rim).
+priv fn voronoi_emit_displaced(
+    f: SolidFace,
+    com: SolidVec3,
+    site_a: u32,
+    site_b: u32,
+    rings: u64,
+    amp: f64,
+    freq: f32,
+    octaves: u32,
+    noise: Noise,
+    uv_scale: f64,
+    mut mesh: Mesh3D,
+    mut kinds: Vec<FractureFaceKind>,
+) -> u32 {
+    let m = f.verts.len()
+    if m < 3 { return 0u32 }
+    let (_, ctr) = solid_face_area_centroid(f)
+    // Canonical normal & basis so both adjacent shards displace identically and interlock.
+    let canon_n = if site_a < site_b { f.normal } else { dvec3_neg(f.normal) }
+    let (bu, bv) = dvec3_basis(canon_n)
+    let r_f = rings.to_f64()
+
+    let c_val = noise.fbm3(ctr.x.to_f32() * freq, ctr.y.to_f32() * freq, ctr.z.to_f32() * freq, octaves).to_f64()
+    let c_pos = dvec3_add(ctr, dvec3_mul(canon_n, amp * c_val))
+
+    let ring_pts = Vec.with_capacity<SolidVec3>(rings * m)
+    let ring_raw = Vec.with_capacity<SolidVec3>(rings * m)
+    for r in 1..=rings {
+        let t = r.to_f64() / r_f
+        let taper = if r == rings { 0.0 } else { 1.0 - t * t }
+        for i in 0..m {
+            let wp = if r == rings { f.verts[i] } else { dvec3_add(ctr, dvec3_mul(dvec3_sub(f.verts[i], ctr), t)) }
+            ring_raw.push(wp)
+            if taper > 0.0 {
+                let nv = noise.fbm3(wp.x.to_f32() * freq, wp.y.to_f32() * freq, wp.z.to_f32() * freq, octaves).to_f64()
+                ring_pts.push(dvec3_add(wp, dvec3_mul(canon_n, amp * taper * nv)))
+            } else {
+                ring_pts.push(wp)
+            }
+        }
+    }
+
+    let added: u32 = 0
+    for i in 0..m {
+        let j = (i + 1) % m
+        voronoi_push_tri(mut mesh, mut kinds, com, c_pos, ring_pts[i], ring_pts[j], ctr, ring_raw[i], ring_raw[j], bu, bv, f.normal, uv_scale)
+        added += 1u32
+    }
+    for r in 1..rings {
+        let o0 = (r - 1) * m
+        let o1 = r * m
+        for i in 0..m {
+            let j = (i + 1) % m
+            voronoi_push_tri(mut mesh, mut kinds, com, ring_pts[o0 + i], ring_pts[o1 + i], ring_pts[o1 + j], ring_raw[o0 + i], ring_raw[o1 + i], ring_raw[o1 + j], bu, bv, f.normal, uv_scale)
+            voronoi_push_tri(mut mesh, mut kinds, com, ring_pts[o0 + i], ring_pts[o1 + j], ring_pts[o0 + j], ring_raw[o0 + i], ring_raw[o1 + j], ring_raw[o0 + j], bu, bv, f.normal, uv_scale)
+            added += 2u32
+        }
+    }
+    added
+}
+
+priv struct VoronoiAdjAccum {
+    priv a: u32
+    priv b: u32
+    priv area: f64
+    priv cx: f64
+    priv cy: f64
+    priv cz: f64
+    priv nx: f64
+    priv ny: f64
+    priv nz: f64
+    priv count: u32
+}
+
+priv fn voronoi_fracture_sites(source: SolidPoly, sites: [V3], options: VoronoiSolidOptions) -> VoronoiFracture {
+    let (src_vol, _) = solid_poly_volume_com(source)
+    let (lo, hi, ok) = solid_poly_bounds(source)
+    if !ok || !(src_vol > 1.0e-15) || sites.is_empty() {
+        return VoronoiFracture { shards: [], adjacency: [], source_volume: 0.0, total_volume: 0.0 }
+    }
+    let diag = std.f64.max(dvec3_len(dvec3_sub(hi, lo)), 1.0e-6)
+    let eps = 1.0e-9 * std.f64.max(1.0, diag)
+    let scale = SolidVec3 {
+        x: std.f64.max(std.f64.abs(options.anisotropy.x.to_f64()), 1.0e-3)
+        y: std.f64.max(std.f64.abs(options.anisotropy.y.to_f64()), 1.0e-3)
+        z: std.f64.max(std.f64.abs(options.anisotropy.z.to_f64()), 1.0e-3)
+    }
+    let scale2 = SolidVec3 { x: scale.x * scale.x, y: scale.y * scale.y, z: scale.z * scale.z }
+
+    let ns = sites.len()
+    let sites_d = Vec.with_capacity<SolidVec3>(ns)
+    let sites_s = Vec.with_capacity<SolidVec3>(ns)
+    for i in 0..ns {
+        let sd = dvec3_from_v3(sites[i])
+        sites_d.push(sd)
+        sites_s.push(dvec3_scale(sd, scale))
+    }
+
+    let density = std.f64.max(options.density.to_f64(), 1.0e-3)
+    let ext_uv = if options.uv_scale > 0.0f32 { options.uv_scale.to_f64() } else { 1.0 }
+    let int_uv = if options.interior_uv_scale > 0.0f32 { options.interior_uv_scale.to_f64() } else { ext_uv }
+    let subdiv = std.num.min<u32>(options.cap_subdivisions, 3u32).to_u64()
+    let raw_amp = if options.cap_amplitude > 0.0f32 && std.f32.is_finite(options.cap_amplitude) { options.cap_amplitude.to_f64() } else { 0.0 }
+    let use_disp = subdiv > 0 && raw_amp > 0.0
+    let freq = if options.cap_frequency > 0.0f32 { options.cap_frequency } else { 6.0f32 }
+    let octaves = std.num.clamp<u32>(options.cap_octaves, 1u32, 8u32)
+    let noise = Noise { seed: (options.seed & 0xffff_ffffu64).to_u32() }
+
+    let cells: Vec<SolidPoly> = []
+    let cell_sites: Vec<u32> = []
+    let cell_vols: Vec<f64> = []
+    let cell_coms: Vec<SolidVec3> = []
+    let site_to_shard = Vec.filled<Option<u32>>(ns, .None)
+    let min_vol = std.f64.max(src_vol * 1.0e-9, 1.0e-15)
+
+    for i in 0..ns {
+        if !dvec3_finite(sites_d[i]) { continue }
+        let si = sites_d[i]
+        let ssi = sites_s[i]
+        let order = Vec.with_capacity<u64>(ns - 1)
+        let dists = Vec.filled<f64>(ns, 0.0)
+        for j in 0..ns {
+            if j == i || !dvec3_finite(sites_d[j]) { continue }
+            dists[j] = dvec3_len(dvec3_sub(sites_s[j], ssi))
+            order.push(j)
+        }
+        order.sort_by { a, b =>
+            if dists[a] < dists[b] { .Less }
+            else if dists[a] > dists[b] { .Greater }
+            else if a < b { .Less }
+            else if a > b { .Greater }
+            else { .Equal }
+        }
+
+        let cell = source.clone()
+        let max_r = solid_poly_max_scaled_radius(cell, ssi, scale)
+        for k in 0..order.len() {
+            let j = order[k]
+            if 0.5 * dists[j] > max_r + eps * 4.0 { break }
+            let diff = dvec3_sub(sites_d[j], si)
+            let g = dvec3_scale(diff, scale2)
+            let gl = dvec3_len(g)
+            if !(gl > 1.0e-14) { continue }
+            let n = dvec3_mul(g, 1.0 / gl)
+            let mid = dvec3_mul(dvec3_add(si, sites_d[j]), 0.5)
+            solid_poly_clip(mut cell, n, dvec3_dot(n, mid), j.to_u32(), eps)
+            if cell.faces.len() < 4 { break }
+            max_r = solid_poly_max_scaled_radius(cell, ssi, scale)
+        }
+        if cell.faces.len() < 4 { continue }
+        let (vol, com) = solid_poly_volume_com(cell)
+        if !(vol > min_vol) { continue }
+        let sid = cells.len().to_u32()
+        site_to_shard[i] = .Some(sid)
+        cells.push(move cell)
+        cell_sites.push(i.to_u32())
+        cell_vols.push(vol)
+        cell_coms.push(com)
+    }
+
+    let n_shards = cells.len()
+    let cell_inrad = Vec.with_capacity<f64>(n_shards)
+    for si in 0..n_shards {
+        let com = cell_coms[si]
+        let rmin = 1.0e30
+        for fi in 0..cells[si].faces.len() {
+            if cells[si].faces[fi].verts.is_empty() { continue }
+            let d = dvec3_dot(cells[si].faces[fi].normal, dvec3_sub(cells[si].faces[fi].verts[0], com))
+            if d < rmin { rmin = d }
+        }
+        cell_inrad.push(std.f64.max(rmin, 0.0))
+    }
+
+    let shards = Vec.with_capacity<VoronoiShard>(n_shards)
+    let adj_index = Map.new<u64, u64>()
+    let adj_list: Vec<VoronoiAdjAccum> = []
+    let total_vol = 0.0
+
+    for si in 0..n_shards {
+        let orig_site = cell_sites[si]
+        let vol = cell_vols[si]
+        let com = cell_coms[si]
+        total_vol += vol
+
+        let mesh = Mesh3D {}
+        let kinds: Vec<FractureFaceKind> = []
+        let ext_cnt: u32 = 0
+        let int_cnt: u32 = 0
+        let hull_pos: Vec<V3> = []
+        let hull_idx: Vec<u32> = []
+        let bmin = v3(1.0e30, 1.0e30, 1.0e30)
+        let bmax = v3(-1.0e30, -1.0e30, -1.0e30)
+
+        for fi in 0..cells[si].faces.len() {
+            let m = cells[si].faces[fi].verts.len()
+            if m < 3 { continue }
+            let hbase = hull_pos.len().to_u32()
+            for vi in 0..m {
+                let lp = dvec3_to_v3(dvec3_sub(cells[si].faces[fi].verts[vi], com))
+                bmin = v3(std.num.min<f32>(bmin.x, lp.x), std.num.min<f32>(bmin.y, lp.y), std.num.min<f32>(bmin.z, lp.z))
+                bmax = v3(std.num.max<f32>(bmax.x, lp.x), std.num.max<f32>(bmax.y, lp.y), std.num.max<f32>(bmax.z, lp.z))
+                hull_pos.push(lp)
+            }
+            for vi in 1..(m - 1) {
+                hull_idx.push(hbase)
+                hull_idx.push(hbase + vi.to_u32())
+                hull_idx.push(hbase + vi.to_u32() + 1u32)
+            }
+
+            match cells[si].faces[fi].neighbor {
+                .None => {
+                    ext_cnt += voronoi_emit_flat(cells[si].faces[fi], com, .Exterior, ext_uv, mut mesh, mut kinds)
+                }
+                .Some(nb_site) => {
+                    let nb_shard_opt = site_to_shard[nb_site.to_u64()]
+                    if use_disp {
+                        let r_pair = match nb_shard_opt {
+                            .Some(nsi) => std.f64.min(cell_inrad[si], cell_inrad[nsi.to_u64()])
+                            .None => cell_inrad[si]
+                        }
+                        let amp = std.f64.min(raw_amp, 0.35 * r_pair)
+                        int_cnt += voronoi_emit_displaced(
+                            cells[si].faces[fi], com, orig_site, nb_site, subdiv + 1, amp, freq, octaves, noise, int_uv, mut mesh, mut kinds,
+                        )
+                    } else {
+                        int_cnt += voronoi_emit_flat(cells[si].faces[fi], com, .Interior, int_uv, mut mesh, mut kinds)
+                    }
+                    if nb_shard_opt is .Some(nsi) {
+                        let (fa, fc) = solid_face_area_centroid(cells[si].faces[fi])
+                        if fa > 1.0e-10 {
+                            let a_id = si.to_u32()
+                            let b_id = nsi
+                            let (lo_id, hi_id, fn_dir) = if a_id < b_id {
+                                (a_id, b_id, cells[si].faces[fi].normal)
+                            } else {
+                                (b_id, a_id, dvec3_neg(cells[si].faces[fi].normal))
+                            }
+                            let key = (lo_id.to_u64() << 32u64) | hi_id.to_u64()
+                            match adj_index.lookup(key) {
+                                .Some(idx) => {
+                                    adj_list[idx].area += fa
+                                    adj_list[idx].cx += fc.x
+                                    adj_list[idx].cy += fc.y
+                                    adj_list[idx].cz += fc.z
+                                    adj_list[idx].nx += fn_dir.x
+                                    adj_list[idx].ny += fn_dir.y
+                                    adj_list[idx].nz += fn_dir.z
+                                    adj_list[idx].count += 1u32
+                                }
+                                .None => {
+                                    let idx = adj_list.len()
+                                    adj_index.insert(key, idx)
+                                    adj_list.push(VoronoiAdjAccum {
+                                        a: lo_id, b: hi_id
+                                        area: fa
+                                        cx: fc.x, cy: fc.y, cz: fc.z
+                                        nx: fn_dir.x, ny: fn_dir.y, nz: fn_dir.z
+                                        count: 1u32
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let com_v3 = dvec3_to_v3(com)
+        let dist_imp = match options.impact_point {
+            .Some(ip) => com_v3.sub(ip).length()
+            .None => 0.0f32
+        }
+        shards.push(VoronoiShard {
+            mesh
+            tri_kinds: kinds
+            exterior_tri_count: ext_cnt
+            interior_tri_count: int_cnt
+            hull_positions: hull_pos
+            hull_indices: hull_idx
+            centroid: com_v3
+            volume: vol.to_f32()
+            mass: (vol * density).to_f32()
+            bounds_min: bmin
+            bounds_max: bmax
+            cell_id: orig_site
+            site: sites[orig_site.to_u64()]
+            dist_from_impact: dist_imp
+        })
+    }
+
+    let keys: Vec<u64> = []
+    for k in adj_index.keys_view() { keys.push(k) }
+    keys.sort()
+    let adjacency = Vec.with_capacity<VoronoiAdjacency>(keys.len())
+    for k in keys {
+        if adj_index.lookup(k) is .Some(idx) {
+            let inv = 1.0 / adj_list[idx].count.to_f64()
+            let n = dvec3_unit_or(
+                SolidVec3 { x: adj_list[idx].nx, y: adj_list[idx].ny, z: adj_list[idx].nz },
+                SolidVec3 { x: 0.0, y: 1.0, z: 0.0 },
+            )
+            adjacency.push(VoronoiAdjacency {
+                shard_a: adj_list[idx].a
+                shard_b: adj_list[idx].b
+                area: (adj_list[idx].area * inv).to_f32()
+                centroid: v3((adj_list[idx].cx * inv).to_f32(), (adj_list[idx].cy * inv).to_f32(), (adj_list[idx].cz * inv).to_f32())
+                normal: dvec3_to_v3(n)
+            })
+        }
+    }
+
+    VoronoiFracture {
+        shards
+        adjacency
+        source_volume: src_vol.to_f32()
+        total_volume: total_vol.to_f32()
+    }
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+
+/// Fracture a convex `Cleave3D` solid using deterministically sampled sites.
+pub fn VoronoiFracture.from_cleave(solid: Cleave3D, options: VoronoiSolidOptions) -> VoronoiFracture {
+    let poly = solid_poly_from_cleave(solid)
+    let sites = voronoi_sample_sites(poly, options)
+    voronoi_fracture_sites(poly, sites, options)
+}
+
+/// Fracture a convex `Cleave3D` solid using explicit caller-supplied 3D sites.
+pub fn VoronoiFracture.from_sites(solid: Cleave3D, sites: [V3], options: VoronoiSolidOptions) -> VoronoiFracture {
+    voronoi_fracture_sites(solid_poly_from_cleave(solid), sites, options)
+}
+
+/// Fracture a centered axis-aligned box spanning `[-size/2, +size/2]`.
+pub fn VoronoiFracture.from_box(size: V3, options: VoronoiSolidOptions) -> VoronoiFracture {
+    VoronoiFracture.from_cleave(Cleave3D.box(size), options)
+}
+
+/// Fracture a centered Y-aligned `sides`-gon cylinder/prism (`sides >= 3`).
+pub fn VoronoiFracture.from_cylinder(radius: f32, height: f32, sides: u64, options: VoronoiSolidOptions) -> VoronoiFracture {
+    VoronoiFracture.from_cleave(Cleave3D.prism(radius, height, sides), options)
+}
+
+/// Fracture a closed convex `Mesh3D` by merging coplanar triangles into faces.
+pub fn VoronoiFracture.from_mesh(mesh: Mesh3D, options: VoronoiSolidOptions) -> VoronoiFracture {
+    let poly = solid_poly_from_mesh(mesh)
+    let sites = voronoi_sample_sites(poly, options)
+    voronoi_fracture_sites(poly, sites, options)
+}
+
+/// Split a shard's `mesh` into `(exterior, interior)` sub-meshes for dual-material shading.
+pub fn VoronoiShard.split_meshes(s: VoronoiShard) -> (Mesh3D, Mesh3D) {
+    let ext = Mesh3D {}
+    let inn = Mesh3D {}
+    let nt = std.num.min<u64>(s.mesh.indices.len() / 3, s.tri_kinds.len())
+    for t in 0..nt {
+        let i0 = s.mesh.indices[3 * t].to_u64()
+        let i1 = s.mesh.indices[3 * t + 1].to_u64()
+        let i2 = s.mesh.indices[3 * t + 2].to_u64()
+        let p0 = s.mesh.positions[i0]; let p1 = s.mesh.positions[i1]; let p2 = s.mesh.positions[i2]
+        let n0 = s.mesh.normals[i0];   let n1 = s.mesh.normals[i1];   let n2 = s.mesh.normals[i2]
+        let u0 = s.mesh.uvs[i0];       let u1 = s.mesh.uvs[i1];       let u2 = s.mesh.uvs[i2]
+        if s.tri_kinds[t] == .Exterior {
+            let b = ext.positions.len()
+            ext.vertex(p0, n0, u0.u, u0.v)
+            ext.vertex(p1, n1, u1.u, u1.v)
+            ext.vertex(p2, n2, u2.u, u2.v)
+            ext.triangle(b, b + 1, b + 2)
+        } else {
+            let b = inn.positions.len()
+            inn.vertex(p0, n0, u0.u, u0.v)
+            inn.vertex(p1, n1, u1.u, u1.v)
+            inn.vertex(p2, n2, u2.u, u2.v)
+            inn.triangle(b, b + 1, b + 2)
+        }
+    }
+    (ext, inn)
+}

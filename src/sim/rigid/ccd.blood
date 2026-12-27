@@ -1,0 +1,284 @@
+/// Deterministic swept time-of-impact (TOI) continuous collision detection for
+/// fast-moving dynamic bodies in `RigidWorld`. Prevents bullets and high-speed
+/// debris from tunneling through thin walls, static planes, triangle meshes,
+/// or convex hulls at any speed or substep rate.
+namespace bloodshot
+
+priv struct CcdHit {
+    /// Fraction of the remaining step in `[0, 1]`.
+    priv toi: f32
+    priv point: V3
+    /// Unit normal pointing from obstacle B toward moving body A.
+    priv normal: V3
+    priv body_b: Option<u32>
+    priv col_a: Collider
+    priv surface_b: SurfaceKind
+    priv fric_b: f32
+    priv rest_b: f32
+}
+
+/// Conservative inscribed/swept radius for a collider used by CCD.
+priv fn collider_ccd_radius(c: Collider, hulls: Vec<ConvexHull>) -> f32 {
+    match c.shape {
+        .Sphere { radius } => std.num.max<f32>(radius, 0.002f32)
+        .Capsule { radius, half_height } => { let _ = half_height; std.num.max<f32>(radius, 0.002f32) }
+        .Obb { half } => std.num.max<f32>(std.num.min<f32>(half.x, std.num.min<f32>(half.y, half.z)), 0.002f32)
+        .Convex { hull } => {
+            let hi = hull.to_u64()
+            if hi < hulls.len() { convex_min_extent(hulls[hi]) } else { 0.01f32 }
+        }
+    }
+}
+
+priv fn body_min_ccd_radius(b: RigidBodyState, hulls: Vec<ConvexHull>) -> f32 {
+    if b.colliders.is_empty() { return 1.0e6f32 }
+    let r = 1.0e6f32
+    for c in b.colliders {
+        let cr = collider_ccd_radius(c, hulls)
+        if cr < r { r = cr }
+    }
+    r
+}
+
+/// Exact swept sphere-vs-sphere TOI distance in `[0, max_dist]` along unit `dir`.
+priv fn sphere_cast_sphere(origin: V3, dir: V3, max_dist: f32, ra: f32, cb: V3, rb: f32) -> Option<(f32, V3, V3)> {
+    let m = origin.sub(cb)
+    let r = ra + rb
+    let b = m.dot(dir)
+    if b >= 0.0f32 { return .None }
+    let c = m.dot(m) - r * r
+    if c <= 0.0f32 {
+        let n = vector_unit_or(m, dir.mul(-1.0f32))
+        return .Some((0.0f32, cb.add(n.mul(rb)), n))
+    }
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let t = -b - std.f32.sqrt(disc)
+    if t < 0.0f32 || t > max_dist { return .None }
+    let hit_c = origin.add(dir.mul(t))
+    let n = vector_unit_or(hit_c.sub(cb), dir.mul(-1.0f32))
+    .Some((t, cb.add(n.mul(rb)), n))
+}
+
+/// Find the earliest swept TOI hit for dynamic body `ai` moving over `rem_dt`.
+priv fn ccd_find_earliest(w: RigidWorld, ai: u64, pos: V3, rot: RigidQuat, vel: V3, rem_dt: f32) -> Option<CcdHit> {
+    let disp = vel.mul(rem_dt)
+    let dist = disp.length()
+    if !(dist > 1.0e-5f32) || !std.f32.is_finite(dist) { return .None }
+    let dir = disp.mul(1.0f32 / dist)
+    let best: Option<CcdHit> = .None
+    let best_toi = 1.0f32 + 1.0e-6f32
+
+    let nc = w.bodies[ai].colliders.len()
+    for sa in 0..nc {
+        let ca = w.bodies[ai].colliders[sa]
+        let ra = collider_ccd_radius(ca, w.hulls)
+        let oa = pos.add(rot.rotate(ca.offset))
+
+        // 1. Static planes.
+        for pi in 0..w.planes.len() {
+            let pl = w.planes[pi]
+            let n = vector_unit_or(pl.normal, v3(0.0, 1.0, 0.0))
+            let vn = vel.dot(n)
+            if vn >= -1.0e-4f32 { continue }
+            let d0 = n.dot(oa) - pl.offset - ra
+            let d1 = d0 + vn * rem_dt
+            if d0 >= -ra && d1 < 0.0f32 {
+                let toi = clamp_f32(d0 / (-vn * rem_dt), 0.0f32, 1.0f32)
+                if toi < best_toi {
+                    best_toi = toi
+                    best = .Some(CcdHit {
+                        toi, point: oa.add(disp.mul(toi)).sub(n.mul(ra)), normal: n
+                        body_b: .None, col_a: ca, surface_b: pl.surface, fric_b: 1.0f32, rest_b: 1.0f32
+                    })
+                }
+            }
+        }
+
+        // 2. Static triangle meshes.
+        for mi in 0..w.trimeshes.len() {
+            if sphere_cast_trimesh(oa, dir, dist, ra, w.trimeshes[mi]) is .Some((t_hit, cp, n)) {
+                if vel.dot(n) < -1.0e-4f32 {
+                    let toi = clamp_f32(t_hit / dist, 0.0f32, 1.0f32)
+                    if toi < best_toi {
+                        best_toi = toi
+                        best = .Some(CcdHit {
+                            toi, point: cp, normal: n, body_b: .None
+                            col_a: ca, surface_b: w.trimeshes[mi].surface, fric_b: 1.0f32, rest_b: 1.0f32
+                        })
+                    }
+                }
+            }
+        }
+
+        // 3. Other bodies (using relative velocity for dynamic targets).
+        for bi in 0..w.bodies.len() {
+            if bi == ai { continue }
+            if world_pair_ignored(w, ai.to_u32(), bi.to_u32()) { continue }
+            let vb = if w.bodies[bi].is_static || w.bodies[bi].sleeping { v3(0.0, 0.0, 0.0) } else { w.bodies[bi].vel }
+            let rvel = vel.sub(vb)
+            let rdisp = rvel.mul(rem_dt)
+            let rdist = rdisp.length()
+            if !(rdist > 1.0e-5f32) { continue }
+            let end_a = oa.add(rdisp)
+            let swept = bounds_expanded(RigidAabb {
+                min: v3(std.num.min<f32>(oa.x, end_a.x), std.num.min<f32>(oa.y, end_a.y), std.num.min<f32>(oa.z, end_a.z))
+                max: v3(std.num.max<f32>(oa.x, end_a.x), std.num.max<f32>(oa.y, end_a.y), std.num.max<f32>(oa.z, end_a.z))
+            }, ra + 0.005f32)
+            if !bounds_overlaps(swept, w.bodies[bi].aabb) { continue }
+            let rdir = rdisp.mul(1.0f32 / rdist)
+            let pb = w.bodies[bi].pos
+            let qb = w.bodies[bi].rot
+
+            for sb in 0..w.bodies[bi].colliders.len() {
+                let cb = w.bodies[bi].colliders[sb]
+                let hit_opt: Option<(f32, V3, V3)> = match cb.shape {
+                    .Obb { half } => sphere_cast_obb(oa, rdir, rdist, ra, world_obb_from_pose(pb, qb, cb, half))
+                    .Sphere { radius } => sphere_cast_sphere(oa, rdir, rdist, ra, pb.add(qb.rotate(cb.offset)), radius)
+                    .Capsule { radius, half_height } => {
+                        let cap = world_capsule_from_pose(pb, qb, cb, radius, half_height)
+                        let mid = cap.a.add(cap.b).mul(0.5f32)
+                        sphere_cast_sphere(oa, rdir, rdist, ra, mid, radius + half_height * 0.5f32)
+                    }
+                    .Convex { hull } => {
+                        let hi = hull.to_u64()
+                        if hi < w.hulls.len() {
+                            let hq = qb.mul(cb.rotation).normalized()
+                            let hp = pb.add(qb.rotate(cb.offset))
+                            sphere_cast_convex(oa, rdir, rdist, ra, w.hulls[hi], hp, hq)
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                if hit_opt is .Some((t_hit, cp, n)) {
+                    if rvel.dot(n) < -1.0e-4f32 {
+                        let toi = clamp_f32(t_hit / rdist, 0.0f32, 1.0f32)
+                        if toi < best_toi {
+                            best_toi = toi
+                            best = .Some(CcdHit {
+                                toi, point: cp, normal: n, body_b: .Some(bi.to_u32())
+                                col_a: ca, surface_b: cb.surface
+                                fric_b: cb.friction_scale, rest_b: cb.restitution_scale
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Integrate fast-moving body `ai` across `dt` using swept TOI with up to 3
+/// reflection/slide sub-iterations so it never tunnels through thin obstacles.
+priv fn ccd_integrate_body(mut w: RigidWorld, ai: u64, dt: f32, next_t: f32) {
+    let cfg = w.config
+    let rem_dt = dt
+    let pos = w.bodies[ai].pos
+    let rot = w.bodies[ai].rot
+    let vel = vector_clamp_len(w.bodies[ai].vel, cfg.max_linear_speed)
+    let om = vector_clamp_len(w.bodies[ai].omega, cfg.max_angular_speed)
+    let min_r = body_min_ccd_radius(w.bodies[ai], w.hulls)
+
+    for _ in 0u64..3u64 {
+        if !(rem_dt > 1.0e-7f32) { break }
+        let speed = vel.length()
+        if speed * rem_dt <= 0.4f32 * min_r {
+            pos = pos.add(vel.mul(rem_dt))
+            rot = quaternion_integrate(rot, om, rem_dt)
+            rem_dt = 0.0f32
+            break
+        }
+        let .Some(hit) = ccd_find_earliest(w, ai, pos, rot, vel, rem_dt) else {
+            pos = pos.add(vel.mul(rem_dt))
+            rot = quaternion_integrate(rot, om, rem_dt)
+            rem_dt = 0.0f32
+            break
+        }
+        // Step strictly to the entry side with a tiny safety skin.
+        let skin = std.num.min<f32>(1.0e-4f32, min_r * 0.02f32)
+        let travel = speed * rem_dt
+        let safe_toi = if travel > 1.0e-6f32 {
+            std.num.max<f32>(hit.toi - skin / travel, 0.0f32)
+        } else {
+            0.0f32
+        }
+        let adv_dt = rem_dt * safe_toi
+        pos = pos.add(vel.mul(adv_dt))
+        rot = quaternion_integrate(rot, om, adv_dt)
+        rem_dt = std.num.max<f32>(rem_dt * (1.0f32 - hit.toi), 0.0f32)
+
+        // Apply exact normal + restitution + Coulomb friction impulse at TOI.
+        let n = vector_unit_or(hit.normal, v3(0.0, 1.0, 0.0))
+        let ra = hit.point.sub(pos)
+        let im_a = w.bodies[ai].inv_mass
+        let ii_a = w.bodies[ai].inv_inertia_world
+        let (im_b, ii_b, rb, vb) = match hit.body_b {
+            .Some(bi) => {
+                let k = bi.to_u64()
+                if !w.bodies[k].is_static && w.bodies[k].sleeping {
+                    w.bodies[k].sleeping = false
+                    w.bodies[k].sleep_timer = 0.0f32
+                }
+                let r = hit.point.sub(w.bodies[k].pos)
+                (w.bodies[k].inv_mass, w.bodies[k].inv_inertia_world, r, w.bodies[k].vel.add(w.bodies[k].omega.cross(r)))
+            }
+            .None => (0.0f32, matrix_zero(), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+        }
+        let rv = vel.add(om.cross(ra)).sub(vb)
+        let vn = rv.dot(n)
+        if vn < 0.0f32 {
+            let pa = hit.col_a.surface.params()
+            let pb = hit.surface_b.params()
+            let e = if vn < -cfg.restitution_threshold {
+                clamp_f32(std.num.max<f32>(pa.restitution, pb.restitution) * hit.col_a.restitution_scale * hit.rest_b, 0.0f32, 0.95f32)
+            } else {
+                0.0f32
+            }
+            let eff_n = contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, n)
+            let jn = -(1.0f32 + e) * vn * eff_n
+            let vt = rv.sub(n.mul(vn))
+            let slip = vt.length()
+            let jt_vec = v3(0.0, 0.0, 0.0)
+            let jt_mag = 0.0f32
+            if slip > 1.0e-5f32 {
+                let td = vt.mul(1.0f32 / slip)
+                let mu = std.f32.sqrt(pa.dynamic_friction * pb.dynamic_friction) * std.num.max<f32>(hit.col_a.friction_scale * hit.fric_b, 0.0f32)
+                let eff_t = contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, td)
+                jt_mag = std.num.min<f32>(slip * eff_t, mu * jn)
+                jt_vec = td.mul(-jt_mag)
+            }
+            let j_tot = n.mul(jn).add(jt_vec)
+            vel = vector_clamp_len(vel.add(j_tot.mul(im_a)), cfg.max_linear_speed)
+            om = vector_clamp_len(om.add(matrix_mul_vec(ii_a, ra.cross(j_tot))), cfg.max_angular_speed)
+            if hit.body_b is .Some(bi) {
+                let k = bi.to_u64()
+                if w.bodies[k].inv_mass > 0.0f32 {
+                    w.bodies[k].vel = vector_clamp_len(w.bodies[k].vel.sub(j_tot.mul(im_b)), cfg.max_linear_speed)
+                    w.bodies[k].omega = vector_clamp_len(w.bodies[k].omega.sub(matrix_mul_vec(ii_b, rb.cross(j_tot))), cfg.max_angular_speed)
+                }
+            }
+            if jn >= cfg.min_event_impulse || (jn > 1.0e-2f32 && slip >= cfg.min_event_slip) {
+                record_compacted_contact(
+                    mut w.contacts,
+                    ContactEvent {
+                        t: next_t, body_a: ai.to_u32(), body_b: hit.body_b
+                        point: hit.point, normal: n, normal_impulse: jn, tangent_impulse: jt_mag
+                        rel_vel: rv, slip_speed: slip, surface: hit.surface_b, penetration: 0.0f32
+                    },
+                    cfg.event_compact_dt,
+                )
+            }
+        }
+        // Keep slightly clear of the hit face so a zero-restitution slide doesn't re-hit at t=0.
+        if hit.toi <= 1.0e-5f32 && vel.dot(n) <= 0.0f32 {
+            vel = vel.sub(n.mul(vel.dot(n)))
+        }
+    }
+
+    w.bodies[ai].pos = pos
+    w.bodies[ai].rot = rot
+    w.bodies[ai].vel = vel
+    w.bodies[ai].omega = om
+}

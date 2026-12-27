@@ -1,0 +1,372 @@
+/// `ConvexHull` collision shape with deduplicated vertices, merged outward-CCW
+/// polygon faces, and exact `f64` signed-tetrahedral volume, COM, and full 3x3
+/// inertia tensor (Mirtich / Tonge covariance integration).
+///
+/// Units: SI metres, kilograms; right-handed Y-up.
+namespace bloodshot
+
+/// One outward-CCW planar polygon face of a `ConvexHull`.
+/// `face_indices[first .. first + count]` indexes `ConvexHull.vertices`.
+@derive(Copy)
+priv struct ConvexFace {
+    priv normal: V3
+    priv offset: f32
+    priv first: u32
+    priv count: u32
+}
+
+/// Immutable convex polyhedron collider stored in `RigidWorld` via `push_hull`
+/// and referenced by `ColliderShape.Convex { hull }`.
+pub struct ConvexHull {
+    /// Deduplicated hull vertices in the hull's local frame (m).
+    pub vertices: Vec<V3>
+    /// Exact enclosed volume (m^3).
+    pub volume: f32
+    /// Exact center of mass in the hull's local frame (m).
+    pub centroid: V3
+    /// Exact full 3x3 inertia tensor about `centroid` for unit mass (`1 kg`).
+    pub inertia_unit: InertiaTensor
+    /// Maximum distance from the local origin to any vertex (m).
+    pub bounding_radius: f32
+    priv faces: Vec<ConvexFace>
+    priv face_indices: Vec<u32>
+    priv local_min: V3
+    priv local_max: V3
+}
+
+/// Scale `h.inertia_unit` to a body of `mass` kg.
+@inline
+pub fn ConvexHull.inertia(h: ConvexHull, mass: f32) -> InertiaTensor {
+    let m = if mass > 0.0f32 && std.f32.is_finite(mass) { mass } else { 0.0f32 }
+    let u = h.inertia_unit
+    InertiaTensor {
+        xx: u.xx * m, yy: u.yy * m, zz: u.zz * m
+        xy: u.xy * m, xz: u.xz * m, yz: u.yz * m
+    }
+}
+
+/// Exact `f64` volume, COM, and unit-mass 3x3 inertia tensor from a closed
+/// indexed triangle mesh using signed-tetrahedron covariance integration.
+priv fn convex_mass_properties(positions: [V3], indices: [u32]) -> (f32, V3, InertiaTensor, bool) {
+    let nv = positions.len()
+    let nt = indices.len() / 3
+    if nv < 4 || nt < 4 {
+        return (0.0f32, v3(0.0, 0.0, 0.0), InertiaTensor { xx: 0.01, yy: 0.01, zz: 0.01 }, false)
+    }
+    let anchor = SolidVec3 {}
+    let cnt: u64 = 0
+    for i in 0..nv {
+        let p = dvec3_from_v3(positions[i])
+        if dvec3_finite(p) { anchor = dvec3_add(anchor, p); cnt += 1 }
+    }
+    if cnt < 4 {
+        return (0.0f32, v3(0.0, 0.0, 0.0), InertiaTensor { xx: 0.01, yy: 0.01, zz: 0.01 }, false)
+    }
+    anchor = dvec3_mul(anchor, 1.0 / cnt.to_f64())
+
+    let vol = 0.0
+    let m1 = SolidVec3 {}
+    let cxx = 0.0; let cyy = 0.0; let czz = 0.0
+    let cxy = 0.0; let cxz = 0.0; let cyz = 0.0
+
+    for t in 0..nt {
+        let i0 = indices[3 * t].to_u64()
+        let i1 = indices[3 * t + 1].to_u64()
+        let i2 = indices[3 * t + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let a = dvec3_sub(dvec3_from_v3(positions[i0]), anchor)
+        let b = dvec3_sub(dvec3_from_v3(positions[i1]), anchor)
+        let c = dvec3_sub(dvec3_from_v3(positions[i2]), anchor)
+        if !dvec3_finite(a) || !dvec3_finite(b) || !dvec3_finite(c) { continue }
+        let det = dvec3_dot(a, dvec3_cross(b, c))
+        let s = dvec3_add(dvec3_add(a, b), c)
+        vol += det / 6.0
+        m1 = dvec3_add(m1, dvec3_mul(s, det / 24.0))
+        // C_ij = (det / 120) * (a_i a_j + b_i b_j + c_i c_j + s_i s_j)
+        let w = det / 120.0
+        cxx += w * (a.x * a.x + b.x * b.x + c.x * c.x + s.x * s.x)
+        cyy += w * (a.y * a.y + b.y * b.y + c.y * c.y + s.y * s.y)
+        czz += w * (a.z * a.z + b.z * b.z + c.z * c.z + s.z * s.z)
+        cxy += w * (a.x * a.y + b.x * b.y + c.x * c.y + s.x * s.y)
+        cxz += w * (a.x * a.z + b.x * b.z + c.x * c.z + s.x * s.z)
+        cyz += w * (a.y * a.z + b.y * b.z + c.y * c.z + s.y * s.z)
+    }
+
+    let flipped = vol < 0.0
+    if flipped {
+        vol = -vol
+        m1 = dvec3_neg(m1)
+        cxx = -cxx; cyy = -cyy; czz = -czz
+        cxy = -cxy; cxz = -cxz; cyz = -cyz
+    }
+    if !(vol > 1.0e-15) || !std.f64.is_finite(vol) {
+        return (0.0f32, dvec3_to_v3(anchor), InertiaTensor { xx: 1.0e-4, yy: 1.0e-4, zz: 1.0e-4 }, false)
+    }
+    let inv_v = 1.0 / vol
+    let com_rel = dvec3_mul(m1, inv_v)
+    // Shift covariance to COM and normalize to unit mass (rho = 1 / vol).
+    let kxx = cxx * inv_v - com_rel.x * com_rel.x
+    let kyy = cyy * inv_v - com_rel.y * com_rel.y
+    let kzz = czz * inv_v - com_rel.z * com_rel.z
+    let kxy = cxy * inv_v - com_rel.x * com_rel.y
+    let kxz = cxz * inv_v - com_rel.x * com_rel.z
+    let kyz = cyz * inv_v - com_rel.y * com_rel.z
+    let i_unit = InertiaTensor {
+        xx: std.f64.max(kyy + kzz, 1.0e-7).to_f32()
+        yy: std.f64.max(kxx + kzz, 1.0e-7).to_f32()
+        zz: std.f64.max(kxx + kyy, 1.0e-7).to_f32()
+        xy: (-kxy).to_f32()
+        xz: (-kxz).to_f32()
+        yz: (-kyz).to_f32()
+    }
+    (vol.to_f32(), dvec3_to_v3(dvec3_add(anchor, com_rel)), i_unit, flipped)
+}
+
+priv fn convex_intern_vertex(mut verts: Vec<V3>, p: V3, eps2: f32) -> u32 {
+    for i in 0..verts.len() {
+        let d = verts[i].sub(p)
+        if d.dot(d) <= eps2 { return i.to_u32() }
+    }
+    let idx = verts.len().to_u32()
+    verts.push(p)
+    idx
+}
+
+priv fn convex_hull_from_raw(positions: [V3], indices: [u32]) -> ConvexHull {
+    let (vol, com, i_unit, _) = convex_mass_properties(positions, indices)
+    let tmp = Mesh3D {
+        positions: Vec.with_capacity<V3>(positions.len())
+        indices: Vec.with_capacity<u32>(indices.len())
+    }
+    for i in 0..positions.len() { tmp.positions.push(positions[i]) }
+    for i in 0..indices.len() { tmp.indices.push(indices[i]) }
+    let poly = solid_poly_from_mesh(tmp)
+
+    let vertices: Vec<V3> = []
+    let faces = Vec.with_capacity<ConvexFace>(poly.faces.len())
+    let face_indices: Vec<u32> = []
+    for fi in 0..poly.faces.len() {
+        let m = poly.faces[fi].verts.len()
+        if m < 3 { continue }
+        let first = face_indices.len().to_u32()
+        let count: u32 = 0
+        for vi in 0..m {
+            let vp = dvec3_to_v3(poly.faces[fi].verts[vi])
+            let id = convex_intern_vertex(mut vertices, vp, 1.0e-10f32)
+            if count == 0u32 || face_indices[face_indices.len() - 1] != id {
+                face_indices.push(id)
+                count += 1u32
+            }
+        }
+        if count >= 2u32 && face_indices[first.to_u64()] == face_indices[face_indices.len() - 1] {
+            let _ = face_indices.pop() catch { NotFound => 0u32 }
+            count -= 1u32
+        }
+        if count >= 3u32 {
+            let n = vector_unit_or(dvec3_to_v3(poly.faces[fi].normal), v3(0.0, 1.0, 0.0))
+            let p0 = vertices[face_indices[first.to_u64()].to_u64()]
+            faces.push(ConvexFace { normal: n, offset: n.dot(p0), first, count })
+        }
+    }
+
+    if vertices.is_empty() {
+        for i in 0..positions.len() {
+            if vector_finite(positions[i]) {
+                let _ = convex_intern_vertex(mut vertices, positions[i], 1.0e-10f32)
+            }
+        }
+    }
+    if vertices.is_empty() {
+        vertices.push(v3(0.0, 0.0, 0.0))
+    }
+
+    let lo = vertices[0]
+    let hi = vertices[0]
+    let r2 = 0.0f32
+    for i in 0..vertices.len() {
+        let p = vertices[i]
+        lo = v3(std.num.min<f32>(lo.x, p.x), std.num.min<f32>(lo.y, p.y), std.num.min<f32>(lo.z, p.z))
+        hi = v3(std.num.max<f32>(hi.x, p.x), std.num.max<f32>(hi.y, p.y), std.num.max<f32>(hi.z, p.z))
+        let d2 = p.dot(p)
+        if d2 > r2 { r2 = d2 }
+    }
+    ConvexHull {
+        vertices
+        volume: vol
+        centroid: com
+        inertia_unit: i_unit
+        bounding_radius: std.f32.sqrt(r2)
+        faces
+        face_indices
+        local_min: lo
+        local_max: hi
+    }
+}
+
+/// Build a `ConvexHull` (with merged outward-CCW faces and exact 3x3 inertia)
+/// from a closed convex `Mesh3D`.
+pub fn ConvexHull.from_mesh(mesh: Mesh3D) -> ConvexHull {
+    convex_hull_from_raw(mesh.positions, mesh.indices)
+}
+
+/// Build an exact 8-vertex, 6-face centered box `ConvexHull` with half-extents `half`.
+pub fn ConvexHull.from_box(half: V3) -> ConvexHull {
+    let hx = std.num.max<f32>(std.f32.abs(half.x), 1.0e-4f32)
+    let hy = std.num.max<f32>(std.f32.abs(half.y), 1.0e-4f32)
+    let hz = std.num.max<f32>(std.f32.abs(half.z), 1.0e-4f32)
+    let m = Mesh3D {}
+    m.push_box(v3(-hx, -hy, -hz), v3(hx, hy, hz), 1.0)
+    convex_hull_from_raw(m.positions, m.indices)
+}
+
+/// Build a `ConvexHull` from a `VoronoiShard`'s exact undisplaced convex cell.
+pub fn ConvexHull.from_shard(shard: VoronoiShard) -> ConvexHull {
+    convex_hull_from_raw(shard.hull_positions, shard.hull_indices)
+}
+
+/// World-space AABB of a `ConvexHull` placed at `(pos, rot)` with collider offset/rotation.
+priv fn world_convex_aabb(h: ConvexHull, pos: V3, rot: RigidQuat, col: Collider) -> RigidAabb {
+    let q = rot.mul(col.rotation).normalized()
+    let wc = pos.add(rot.rotate(col.offset))
+    let m = matrix_from_quat(q)
+    let lc = h.local_min.add(h.local_max).mul(0.5f32)
+    let lh = h.local_max.sub(h.local_min).mul(0.5f32)
+    let center = wc.add(matrix_mul_vec(m, lc))
+    let ex = std.f32.abs(m.c0.x) * lh.x + std.f32.abs(m.c1.x) * lh.y + std.f32.abs(m.c2.x) * lh.z
+    let ey = std.f32.abs(m.c0.y) * lh.x + std.f32.abs(m.c1.y) * lh.y + std.f32.abs(m.c2.y) * lh.z
+    let ez = std.f32.abs(m.c0.z) * lh.x + std.f32.abs(m.c1.z) * lh.y + std.f32.abs(m.c2.z) * lh.z
+    let e = v3(ex, ey, ez)
+    RigidAabb { min: center.sub(e), max: center.add(e) }
+}
+
+/// Smallest half-extent of a `ConvexHull` (used for CCD trigger threshold).
+@inline
+priv fn convex_min_extent(h: ConvexHull) -> f32 {
+    let e = h.local_max.sub(h.local_min).mul(0.5f32)
+    std.num.max<f32>(std.num.min<f32>(e.x, std.num.min<f32>(e.y, e.z)), 0.005f32)
+}
+
+/// Swept sphere of `radius` along unit `dir` over `[0, max_dist]` against a
+/// `ConvexHull` at world pose `(h_pos, h_rot)` using expanded half-space slabs.
+/// Returns `(t, contact_point, world_normal)` where `world_normal` points outward from the hull.
+priv fn sphere_cast_convex(
+    origin: V3, dir: V3, max_dist: f32, radius: f32,
+    h: ConvexHull, h_pos: V3, h_rot: RigidQuat,
+) -> Option<(f32, V3, V3)> {
+    if h.faces.is_empty() { return .None }
+    let lo = h_rot.inv_rotate(origin.sub(h_pos))
+    let ld = h_rot.inv_rotate(dir)
+    let tmin = 0.0f32
+    let tmax = max_dist
+    let hit_n = v3(0.0, 1.0, 0.0)
+    let hit_any = false
+    for fi in 0..h.faces.len() {
+        let f = h.faces[fi]
+        let dist = f.normal.dot(lo) - (f.offset + radius)
+        let denom = f.normal.dot(ld)
+        if std.f32.abs(denom) < 1.0e-8f32 {
+            if dist > 0.0f32 { return .None }
+        } else {
+            let t = -dist / denom
+            if denom < 0.0f32 {
+                if t > tmin {
+                    tmin = t
+                    hit_n = f.normal
+                    hit_any = true
+                }
+            } else {
+                if t < tmax { tmax = t }
+            }
+            if tmin > tmax { return .None }
+        }
+    }
+    if !hit_any { return .None }
+    let wn = vector_unit_or(h_rot.rotate(hit_n), dir.mul(-1.0f32))
+    let center_at = origin.add(dir.mul(tmin))
+    let cp = center_at.sub(wn.mul(radius))
+    .Some((tmin, cp, wn))
+}
+
+// ── Convex hull vs. static world ─────────────────────────────────────────────
+
+priv fn collide_convex_plane(
+    h: ConvexHull, pos: V3, rot: RigidQuat,
+    plane: StaticPlane,
+    mut out: Vec<RawContact>,
+) {
+    let n = vector_unit_or(plane.normal, v3(0.0, 1.0, 0.0))
+    if n.dot(pos) - plane.offset > h.bounding_radius { return }
+    let raw: Vec<RawContact> = []
+    for i in 0..h.vertices.len() {
+        let wp = pos.add(rot.rotate(h.vertices[i]))
+        let dist = n.dot(wp) - plane.offset
+        if dist <= 0.0f32 {
+            raw.push(RawContact {
+                point: wp.sub(n.mul(0.5f32 * dist))
+                normal: n
+                penetration: -dist
+                feature: i.to_u32()
+                surface_b: plane.surface
+            })
+        }
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}
+
+priv fn collide_convex_trimesh(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pos: V3, rot: RigidQuat,
+    bounds: RigidAabb,
+    tm: StaticTriMesh,
+    mut out: Vec<RawContact>,
+) {
+    if ha_idx.to_u64() >= hulls.len() { return }
+    let hits: Vec<u32> = []
+    trimesh_query_aabb(tm, bounds, mut hits)
+    if hits.is_empty() { return }
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos, rot }
+    let raw: Vec<RawContact> = []
+    for ti in hits {
+        let o = ti.to_u64() * 3
+        let a = tm.positions[tm.indices[o].to_u64()]
+        let b = tm.positions[tm.indices[o + 1].to_u64()]
+        let c = tm.positions[tm.indices[o + 2].to_u64()]
+        let st = SupportShape.Triangle { a, b, c }
+        let (ov, hit_opt) = gjk_epa_query(sa, st, hulls)
+        if ov {
+            if hit_opt is .Some(hit) {
+                let tn = tm.tri_normals[ti.to_u64()]
+                let n = if hit.normal.dot(tn) >= 0.0f32 { hit.normal } else { tn }
+                raw.push(RawContact { point: hit.point, normal: n, penetration: hit.depth, feature: ti, surface_b: tm.surface })
+            }
+        }
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}
+
+priv fn collide_convex_heightfield(
+    h: ConvexHull, pos: V3, rot: RigidQuat,
+    hf: Heightfield,
+    mut out: Vec<RawContact>,
+) {
+    let raw: Vec<RawContact> = []
+    for i in 0..h.vertices.len() {
+        let wp = pos.add(rot.rotate(h.vertices[i]))
+        if wp.x < hf.min_x || wp.x > hf.max_x || wp.z < hf.min_z || wp.z > hf.max_z { continue }
+        let (hy, hn, surf) = hf.sample(wp.x, wp.z)
+        let dist = (wp.y - hy) * hn.y
+        if dist <= 0.0f32 {
+            raw.push(RawContact {
+                point: wp.sub(hn.mul(0.5f32 * dist))
+                normal: hn
+                penetration: -dist
+                feature: i.to_u32()
+                surface_b: surf
+            })
+        }
+    }
+    let reduced = reduce_manifold(raw, 4)
+    for c in reduced { out.push(c) }
+}

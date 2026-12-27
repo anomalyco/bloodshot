@@ -10,12 +10,14 @@ priv struct RigidBodyState {
     priv omega: V3
     priv pseudo_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     priv pseudo_omega: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv delta_pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv delta_rot: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     priv force: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     priv torque: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     priv mass: f32
     priv inv_mass: f32
-    priv inertia_local: V3
-    priv inv_inertia_local: V3
+    priv inertia_local: RigidMat3
+    priv inv_inertia_local: RigidMat3
     priv inv_inertia_world: RigidMat3 = RigidMat3 {}
     priv linear_damping: f32
     priv angular_damping: f32
@@ -29,13 +31,12 @@ priv struct RigidBodyState {
     priv aabb: RigidAabb = RigidAabb { min: V3 { x: 0.0, y: 0.0, z: 0.0 }, max: V3 { x: 0.0, y: 0.0, z: 0.0 } }
 }
 
-priv fn compute_compound_inertia(mass: f32, colliders: Vec<Collider>) -> V3 {
+priv fn compute_compound_inertia(mass: f32, colliders: Vec<Collider>, hulls: Vec<ConvexHull>) -> RigidMat3 {
     let n = colliders.len()
     if n == 0 || !(mass > 0.0f32) {
         let i = std.num.max<f32>(mass * 0.1f32, 1.0e-3f32)
-        return v3(i, i, i)
+        return matrix_diag(v3(i, i, i))
     }
-    // Weight each collider by its approximate volume.
     let vols = Vec.with_capacity<f32>(n)
     let total_vol = 0.0f32
     for c in colliders {
@@ -50,62 +51,63 @@ priv fn compute_compound_inertia(mass: f32, colliders: Vec<Collider>) -> V3 {
                 let h = std.num.max<f32>(half_height, 0.0f32) * 2.0f32
                 3.14159f32 * r * r * (h + 1.33333f32 * r)
             }
+            .Convex { hull } => {
+                let hi = hull.to_u64()
+                if hi < hulls.len() { std.num.max<f32>(hulls[hi].volume, 1.0e-6f32) } else { 1.0e-3f32 }
+            }
         }
         vols.push(v)
         total_vol += v
     }
-    let acc = v3(0.0, 0.0, 0.0)
+    let acc = matrix_zero()
     for idx in 0..n {
         let c = colliders[idx]
         let m = if total_vol > 1.0e-9f32 { mass * (vols[idx] / total_vol) } else { mass / n.to_f32() }
-        let local_i = match c.shape {
-            .Obb { half } => box_inertia_diag(m, half)
-            .Sphere { radius } => sphere_inertia_diag(m, radius)
-            .Capsule { radius, half_height } => capsule_inertia_diag(m, radius, half_height)
+        let q = c.rotation.normalized()
+        let r = matrix_from_quat(q)
+        let (rot_i, com_off) = match c.shape {
+            .Obb { half } => (matrix_rotate_diag(r, box_inertia_diag(m, half)), c.offset)
+            .Sphere { radius } => (matrix_rotate_diag(r, sphere_inertia_diag(m, radius)), c.offset)
+            .Capsule { radius, half_height } => (matrix_rotate_diag(r, capsule_inertia_diag(m, radius, half_height)), c.offset)
+            .Convex { hull } => {
+                let hi = hull.to_u64()
+                if hi < hulls.len() {
+                    let li = inertia_to_matrix(hulls[hi].inertia(m))
+                    (matrix_rotate_mat(r, li), c.offset.add(q.rotate(hulls[hi].centroid)))
+                } else {
+                    (matrix_diag(v3(m * 0.01f32, m * 0.01f32, m * 0.01f32)), c.offset)
+                }
+            }
         }
-        let r = matrix_from_quat(c.rotation.normalized())
-        let rot_i = matrix_rotate_diag(r, local_i)
-        let d = c.offset
-        let d2 = d.dot(d)
-        acc = acc.add(v3(
-            rot_i.c0.x + m * (d2 - d.x * d.x),
-            rot_i.c1.y + m * (d2 - d.y * d.y),
-            rot_i.c2.z + m * (d2 - d.z * d.z),
-        ))
+        acc = matrix_add(acc, matrix_add(rot_i, matrix_parallel_axis(m, com_off)))
     }
-    v3(
-        std.num.max<f32>(acc.x, 1.0e-4f32),
-        std.num.max<f32>(acc.y, 1.0e-4f32),
-        std.num.max<f32>(acc.z, 1.0e-4f32),
-    )
+    acc
 }
 
-priv fn rigid_body_from_spec(move spec: BodySpec) -> RigidBodyState {
+priv fn rigid_body_from_spec(move spec: BodySpec, hulls: Vec<ConvexHull>) -> RigidBodyState {
     let is_static = spec.is_static || !(spec.mass > 0.0f32) || !std.f32.is_finite(spec.mass)
     let mass = if is_static { 0.0f32 } else { spec.mass }
     let inv_mass = if is_static { 0.0f32 } else { 1.0f32 / mass }
-    let inertia = if is_static {
-        v3(0.0, 0.0, 0.0)
+    let (inertia, inv_i) = if is_static {
+        (matrix_zero(), matrix_zero())
+    } else if spec.inertia_tensor is .Some(it) {
+        matrix_inverse_inertia(inertia_to_matrix(it))
+    } else if spec.inertia is .Some(iv) {
+        let d = v3(
+            std.num.max<f32>(iv.x, 1.0e-4f32),
+            std.num.max<f32>(iv.y, 1.0e-4f32),
+            std.num.max<f32>(iv.z, 1.0e-4f32),
+        )
+        (matrix_diag(d), matrix_diag(v3(1.0f32 / d.x, 1.0f32 / d.y, 1.0f32 / d.z)))
     } else {
-        match spec.inertia {
-            .Some(iv) => v3(
-                std.num.max<f32>(iv.x, 1.0e-4f32),
-                std.num.max<f32>(iv.y, 1.0e-4f32),
-                std.num.max<f32>(iv.z, 1.0e-4f32),
-            )
-            .None => compute_compound_inertia(mass, spec.colliders)
-        }
+        matrix_inverse_inertia(compute_compound_inertia(mass, spec.colliders, hulls))
     }
-    let inv_i = if is_static {
-        v3(0.0, 0.0, 0.0)
-    } else {
-        v3(1.0f32 / inertia.x, 1.0f32 / inertia.y, 1.0f32 / inertia.z)
-    }
+    let start_sleep = spec.start_sleeping && !is_static
     let st = RigidBodyState {
         pos: if vector_finite(spec.position) { spec.position } else { v3(0.0, 0.0, 0.0) }
         rot: spec.rotation.normalized()
-        vel: if !is_static && vector_finite(spec.velocity) { spec.velocity } else { v3(0.0, 0.0, 0.0) }
-        omega: if !is_static && vector_finite(spec.angular_velocity) { spec.angular_velocity } else { v3(0.0, 0.0, 0.0) }
+        vel: if !is_static && !start_sleep && vector_finite(spec.velocity) { spec.velocity } else { v3(0.0, 0.0, 0.0) }
+        omega: if !is_static && !start_sleep && vector_finite(spec.angular_velocity) { spec.angular_velocity } else { v3(0.0, 0.0, 0.0) }
         mass
         inv_mass
         inertia_local: inertia
@@ -116,18 +118,19 @@ priv fn rigid_body_from_spec(move spec: BodySpec) -> RigidBodyState {
         is_static
         can_sleep: spec.can_sleep && !is_static
         no_collide_group: spec.no_collide_group
+        sleeping: start_sleep
         colliders: move spec.colliders
     }
-    rigid_body_refresh(mut st)
+    rigid_body_refresh(mut st, hulls)
     st
 }
 
-priv fn rigid_body_refresh(mut b: RigidBodyState) {
+priv fn rigid_body_refresh(mut b: RigidBodyState, hulls: Vec<ConvexHull>) {
     if b.is_static {
         b.inv_inertia_world = matrix_zero()
     } else {
         let r = matrix_from_quat(b.rot)
-        b.inv_inertia_world = matrix_rotate_diag(r, b.inv_inertia_local)
+        b.inv_inertia_world = matrix_rotate_mat(r, b.inv_inertia_local)
     }
     if b.colliders.is_empty() {
         b.aabb = RigidAabb { min: b.pos, max: b.pos }
@@ -144,6 +147,14 @@ priv fn rigid_body_refresh(mut b: RigidBodyState) {
                 RigidAabb { min: wc.sub(r), max: wc.add(r) }
             }
             .Capsule { radius, half_height } => world_capsule_aabb(world_capsule_from_pose(b.pos, b.rot, c, radius, half_height))
+            .Convex { hull } => {
+                let hi = hull.to_u64()
+                if hi < hulls.len() {
+                    world_convex_aabb(hulls[hi], b.pos, b.rot, c)
+                } else {
+                    RigidAabb { min: b.pos, max: b.pos }
+                }
+            }
         }
         if first { acc = ca; first = false } else { acc = bounds_merge(acc, ca) }
     }
@@ -177,6 +188,7 @@ priv struct ContactConstraint {
     priv r_a: V3
     priv r_b: V3
     priv penetration: f32
+    priv eff_slop: f32
     priv eff_n: f32
     priv eff_t1: f32
     priv eff_t2: f32
@@ -217,16 +229,21 @@ priv fn push_contact_constraint(
     raw: RawContact,
 ) {
     let ai = body_a.to_u64()
-    let im_a = bodies[ai].inv_mass
-    let ii_a = bodies[ai].inv_inertia_world
+    let a_sleep = bodies[ai].sleeping
+    let im_a = if a_sleep { 0.0f32 } else { bodies[ai].inv_mass }
+    let ii_a = if a_sleep { matrix_zero() } else { bodies[ai].inv_inertia_world }
     let ra = raw.point.sub(bodies[ai].pos)
-    let va = bodies[ai].vel.add(bodies[ai].omega.cross(ra))
+    let va = if a_sleep { v3(0.0, 0.0, 0.0) } else { bodies[ai].vel.add(bodies[ai].omega.cross(ra)) }
 
     let (im_b, ii_b, rb, vb) = match body_b {
         .Some(bi) => {
             let k = bi.to_u64()
             let r = raw.point.sub(bodies[k].pos)
-            (bodies[k].inv_mass, bodies[k].inv_inertia_world, r, bodies[k].vel.add(bodies[k].omega.cross(r)))
+            if bodies[k].sleeping {
+                (0.0f32, matrix_zero(), r, v3(0.0, 0.0, 0.0))
+            } else {
+                (bodies[k].inv_mass, bodies[k].inv_inertia_world, r, bodies[k].vel.add(bodies[k].omega.cross(r)))
+            }
         }
         .None => (0.0f32, matrix_zero(), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
     }
@@ -264,6 +281,7 @@ priv fn push_contact_constraint(
         r_a: ra
         r_b: rb
         penetration: raw.penetration
+        eff_slop
         eff_n: contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, n)
         eff_t1: contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, t1)
         eff_t2: contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, t2)
@@ -301,9 +319,10 @@ priv fn warm_start_contacts(contacts: Vec<ContactConstraint>, mut bodies: Vec<Ri
     }
 }
 
-priv fn solve_contacts_velocity(mut contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>) {
+priv fn solve_contacts_velocity(mut contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>, reverse: bool) {
     let n = contacts.len()
-    for i in 0..n {
+    for step_i in 0..n {
+        let i = if reverse { n - 1 - step_i } else { step_i }
         let ai = contacts[i].body_a.to_u64()
         let b_opt = contacts[i].body_b
         let ra = contacts[i].r_a
@@ -394,6 +413,46 @@ priv fn solve_contacts_position(mut contacts: Vec<ContactConstraint>, mut bodies
     }
 }
 
+/// Temporal Gauss-Seidel (TGS) incremental-pose contact projection.
+/// Re-evaluates each contact's linearized separation against accumulated
+/// `delta_pos` / `delta_rot` so tall stacks converge without injecting bounce energy.
+priv fn solve_contacts_position_tgs(contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>, beta: f32, reverse: bool) {
+    let gain = clamp_f32(beta * 1.2f32, 0.05f32, 0.80f32)
+    let n = contacts.len()
+    for step_i in 0..n {
+        let i = if reverse { n - 1 - step_i } else { step_i }
+        let base_err = contacts[i].penetration - contacts[i].eff_slop
+        if base_err <= 0.0f32 { continue }
+        let ai = contacts[i].body_a.to_u64()
+        let b_opt = contacts[i].body_b
+        let ra = contacts[i].r_a
+        let rb = contacts[i].r_b
+        let cn = contacts[i].normal
+
+        let dpa = bodies[ai].delta_pos.add(bodies[ai].delta_rot.cross(ra))
+        let dpb = match b_opt {
+            .Some(bi) => bodies[bi.to_u64()].delta_pos.add(bodies[bi.to_u64()].delta_rot.cross(rb))
+            .None => v3(0.0, 0.0, 0.0)
+        }
+        let rem = base_err - dpa.sub(dpb).dot(cn)
+        if rem <= 1.0e-6f32 { continue }
+        let corr = std.num.min<f32>(rem * gain, 0.05f32)
+        let lambda = corr * contacts[i].eff_n
+        if !(lambda > 1.0e-12f32) { continue }
+        let imp = cn.mul(lambda)
+        if bodies[ai].inv_mass > 0.0f32 && !bodies[ai].sleeping {
+            bodies[ai].delta_pos = bodies[ai].delta_pos.add(imp.mul(bodies[ai].inv_mass))
+            bodies[ai].delta_rot = bodies[ai].delta_rot.add(matrix_mul_vec(bodies[ai].inv_inertia_world, ra.cross(imp)))
+        }
+        if b_opt is .Some(bi) {
+            let k = bi.to_u64()
+            if bodies[k].inv_mass > 0.0f32 && !bodies[k].sleeping {
+                bodies[k].delta_pos = bodies[k].delta_pos.sub(imp.mul(bodies[k].inv_mass))
+                bodies[k].delta_rot = bodies[k].delta_rot.sub(matrix_mul_vec(bodies[k].inv_inertia_world, rb.cross(imp)))
+            }
+        }
+    }
+}
 /// Apply gentle soft-ground tangential drag (sand/dirt plowing) and refresh the
 /// warm-start cache and compacted `ContactEvent` log.
 priv fn finalize_contacts(
