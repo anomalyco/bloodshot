@@ -199,9 +199,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   }
   return p;
 }
-#ifdef _WIN32
 // Submit and drain between sample batches so a high-spp tile never holds a
-// single WDDM command buffer past Windows' 2-second TDR watchdog.
+// single command buffer past the OS GPU watchdog (Windows TDR / Linux DRM).
 static bool flush_batch(Compute *g,WGPUCommandEncoder *enc) {
   WGPUCommandBuffer cb=wgpuCommandEncoderFinish(*enc,NULL);
   wgpuCommandEncoderRelease(*enc);
@@ -210,10 +209,10 @@ static bool flush_batch(Compute *g,WGPUCommandEncoder *enc) {
   wgpuQueueSubmit(g->queue,1,&cb);
   wgpuCommandBufferRelease(cb);
   wgpuDevicePoll(g->device,true,NULL);
+  if (g->instance) wgpuInstanceProcessEvents(g->instance);
   *enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
   return *enc!=NULL;
 }
-#endif
 static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,const Layout *layout) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
@@ -324,16 +323,12 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
       args[0].storage.size=sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->seed,args,input_mask,&extra,(e->width+7)/8,(packet.di_rows+7)/8,1);
     }
-#ifdef _WIN32
     if (ok && steps && ((!y && passes) || packet.di_fields)) ok=flush_batch(g,&enc);
-#endif
     for (unsigned j=0;ok && j<steps;j++) {
       args[0].offset=j*sizeof(Batch);
       args[0].storage.size=args[0].offset+sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->path,args,mask,&extra,(e->width+7)/8,(packet.rows+7)/8,1);
-#ifdef _WIN32
       if (ok && j+1<steps) ok=flush_batch(g,&enc);
-#endif
     }
     size_t size=(size_t)e->width*packet.rows;
     if (ok) ok=bs_read(g,enc,b->result,b->read,out,size*planes*sizeof(Pixel));
