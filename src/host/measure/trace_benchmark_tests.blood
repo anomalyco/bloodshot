@@ -1,0 +1,226 @@
+/// Hermetic unit and CPU smoke tests for `trace_benchmark` and its 10 procedural stress scenes.
+namespace bloodshot
+
+priv fn floats_all_finite(xs: [f32]) -> bool {
+    for i in 0..xs.len() {
+        if !std.f32.is_finite(xs[i]) { return false }
+    }
+    true
+}
+
+priv fn floats_bits_equal(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+priv fn capture_trace_bench(args: Vec<str>) -> (u8, str, str)
+    needs { std.sys.Stdio.CaptureControl, Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = run_trace_benchmark_args(args)
+    (rc, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+}
+
+priv fn synthetic_scene_row(
+    name: str, ms: f64, rmse: f64, shimmer: f64, bias: f64,
+) -> TraceBenchSceneReport {
+    TraceBenchSceneReport {
+        scene: name.clone(),
+        backend: "cpu",
+        spp: 8u32,
+        frames: 4u32,
+        ms_per_frame: ms,
+        rmse_raw: .Some(rmse + 0.01),
+        rmse_corrected: .Some(rmse),
+        luma_rmse_corrected: .Some(rmse * 0.9),
+        ref_noise_rmse: .Some(0.01),
+        bias_pct: .Some(bias),
+        shimmer_mean: .Some(shimmer),
+        nonfinite_pixels: 0,
+    }
+}
+
+test "trace_benchmark: all 10 scenes build finite geometry, non-empty draws, and repeat deterministically" {
+    let all = all_trace_bench_scenes()
+    assert all.len() == 10
+    for i in 0..all.len() {
+        let sc = all[i]
+        assert parse_trace_bench_scene(trace_bench_scene_name(sc)) is .Some(parsed) && parsed == sc
+        let g0 = build_trace_bench_geometry(sc)
+        let g1 = build_trace_bench_geometry(sc)
+        assert !g0.bank.vertices.is_empty()
+        assert !g0.bank.indices.is_empty()
+        assert !g0.bank.spans.is_empty()
+        assert floats_all_finite(g0.bank.vertices.view_of())
+        assert floats_bits_equal(g0.bank.vertices.view_of(), g1.bank.vertices.view_of())
+        assert g0.bank.indices.len() == g1.bank.indices.len()
+        for k in 0..g0.bank.indices.len() {
+            assert g0.bank.indices[k] == g1.bank.indices[k]
+        }
+
+        let spec0 = TraceBenchFrameSpec { frame: 0u32, total_frames: 4u32, spp: 2u32, sample_key: 42u64 }
+        let s0 = populate_trace_bench_scene(sc, g0, spec0)
+        let s1 = populate_trace_bench_scene(sc, g1, spec0)
+        // Scene3D header is 80 floats; at least one 104-float draw record must follow.
+        assert s0.params.len() >= 80 + INST_WORDS
+        assert (s0.params.len() - 80) % INST_WORDS == 0
+        assert floats_all_finite(s0.params.view_of())
+        assert floats_bits_equal(s0.params.view_of(), s1.params.view_of())
+
+        if sc == .MirrorMotion || sc == .FastMotion || sc == .FogMist {
+            let spec_next = TraceBenchFrameSpec { frame: 2u32, total_frames: 4u32, spp: 2u32, sample_key: 42u64 }
+            let s_next = populate_trace_bench_scene(sc, g0, spec_next)
+            assert !floats_bits_equal(s0.params.view_of(), s_next.params.view_of())
+        }
+    }
+}
+
+test "trace_benchmark: smoke run, A/B EXR ref-dir cache reload, budget-ms, and compare" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let (pid, nonce) = std.sys.Fs.temp_seed("trace-bench-test")
+        let root = "target/trace_bench_test_${pid}_${nonce}"
+        let ref_dir = "$root/refs"
+        let before_path = "$root/before.json"
+        let after_path = "$root/after.json"
+        let cmp_path = "$root/compare.json"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1. Render 3 tiny scenes (16x12, 2 spp, 3 frames) and save A/B EXR references (4 spp -> 2+2).
+        let (rc1, out1, err1) = capture_trace_bench([
+            "--scenes", "matte_room,mirror_motion,fog_mist",
+            "--width", "16", "--height", "12",
+            "--spp", "2", "--frames", "3", "--seed", "7",
+            "--ref-spp", "4", "--ref-dir", ref_dir.clone(),
+            "--out", before_path.clone(), "--json",
+        ])
+        assert rc1 == 0u8 && err1.is_empty()
+        let rep1 = decode_trace_bench_report(out1, "before")?
+        assert rep1.scenes.len() == 3
+        assert rep1.width == 16u32 && rep1.height == 12u32 && rep1.frames == 3u32
+        assert !rep1.backend.is_empty()
+        for i in 0..rep1.scenes.len() {
+            let r = rep1.scenes[i]
+            assert r.spp == 2u32 && r.nonfinite_pixels == 0
+            assert r.ms_per_frame > 0.0 && std.f64.is_finite(r.ms_per_frame)
+            assert r.rmse_raw is .Some(rr) && std.f64.is_finite(rr) && rr >= 0.0
+            assert r.rmse_corrected is .Some(rc) && std.f64.is_finite(rc) && rc >= 0.0
+            assert r.luma_rmse_corrected is .Some(lr) && std.f64.is_finite(lr) && lr >= 0.0
+            assert r.bias_pct is .Some(bp) && std.f64.is_finite(bp)
+            assert r.shimmer_mean is .Some(sm) && std.f64.is_finite(sm) && sm >= 0.0
+        }
+
+        // 2. Reload the exact same cached A/B EXRs without passing --ref-spp.
+        let (rc2, out2, err2) = capture_trace_bench([
+            "--scenes", "matte_room,mirror_motion,fog_mist",
+            "--width", "16", "--height", "12",
+            "--spp", "4", "--frames", "3", "--seed", "7",
+            "--ref-dir", ref_dir.clone(),
+            "--out", after_path.clone(), "--json",
+        ])
+        assert rc2 == 0u8 && err2.is_empty()
+        let rep2 = decode_trace_bench_report(out2, "after")?
+        assert rep2.scenes.len() == 3
+        for i in 0..3u64 {
+            assert rep2.scenes[i].nonfinite_pixels == 0
+            let n1 = rep1.scenes[i].ref_noise_rmse ?? -1.0
+            let n2 = rep2.scenes[i].ref_noise_rmse ?? -2.0
+            assert (n1 - n2).abs() < 1.0e-12
+        }
+
+        // 3. Compare the two real reports in both Markdown and JSON modes.
+        let (rc_md, md, err_md) = capture_trace_bench([
+            "--compare", before_path.clone(), after_path.clone(),
+            "--out", cmp_path.clone(),
+        ])
+        assert rc_md == 0u8 && err_md.is_empty()
+        assert md.contains("| matte_room |") && md.contains("| **median %** |")
+        assert std.sys.Fs.exists(cmp_path) ?? false
+
+        // 4. Equal-time --budget-ms still-only (frames=1 -> shimmer_mean is null).
+        let (rc_b, out_b, err_b) = capture_trace_bench([
+            "--scenes", "matte_room",
+            "--width", "16", "--height", "12",
+            "--budget-ms", "5.0", "--frames", "1", "--json",
+        ])
+        assert rc_b == 0u8 && err_b.is_empty()
+        let rep_b = decode_trace_bench_report(out_b, "budget")?
+        assert rep_b.scenes.len() == 1
+        assert rep_b.scenes[0].spp >= 1u32 && rep_b.scenes[0].spp <= TRACE_BENCH_MAX_SPP
+        assert rep_b.scenes[0].shimmer_mean.is_none()
+        assert rep_b.scenes[0].rmse_corrected.is_none()
+        assert rep_b.scenes[0].nonfinite_pixels == 0
+
+        // 5. Missing cached reference without --ref-spp fails cleanly with exit 1.
+        let (rc_miss, _, err_miss) = capture_trace_bench([
+            "--scenes", "sky_sun", "--width", "16", "--height", "12",
+            "--spp", "1", "--frames", "1", "--ref-dir", ref_dir.clone(),
+        ])
+        assert rc_miss == 1u8 && err_miss.contains("missing cached reference")
+    }
+}
+
+test "trace_benchmark: compare covers all five Pareto verdicts, median pct, and CLI validation" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let (pid, nonce) = std.sys.Fs.temp_seed("trace-bench-cmp")
+        let root = "target/trace_bench_cmp_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let before = TraceBenchReport {
+            schema: TRACE_BENCH_SCHEMA, backend: "cpu",
+            width: 16u32, height: 12u32, frames: 4u32, seed: 1,
+            budget_ms: .None, ref_spp: .Some(16u32),
+            scenes: [
+                synthetic_scene_row("matte_room", 10.0, 0.20, 4.0, 1.0),
+                synthetic_scene_row("many_lights", 10.0, 0.20, 4.0, 1.0),
+                synthetic_scene_row("dark_candle", 10.0, 0.20, 4.0, 1.0),
+                synthetic_scene_row("glass_table", 10.0, 0.20, 4.0, 1.0),
+                synthetic_scene_row("sky_sun", 10.0, 0.20, 4.0, 1.0),
+            ],
+        }
+        let after = TraceBenchReport {
+            schema: TRACE_BENCH_SCHEMA, backend: "cpu",
+            width: 16u32, height: 12u32, frames: 4u32, seed: 1,
+            budget_ms: .None, ref_spp: .Some(16u32),
+            scenes: [
+                synthetic_scene_row("matte_room", 8.0, 0.16, 3.0, 0.5),   // pareto_better (-20% ms, -20% rmse)
+                synthetic_scene_row("many_lights", 8.0, 0.24, 4.0, 1.0),  // faster_noisier (-20% ms, +20% rmse)
+                synthetic_scene_row("dark_candle", 12.0, 0.16, 4.0, 1.0), // slower_cleaner (+20% ms, -20% rmse)
+                synthetic_scene_row("glass_table", 12.0, 0.24, 5.0, 2.0), // pareto_worse (+20% ms, +20% rmse)
+                synthetic_scene_row("sky_sun", 10.0, 0.20, 4.0, 1.0),     // unchanged (0% ms, 0% rmse)
+            ],
+        }
+        let bp = "$root/b.json"
+        let ap = "$root/a.json"
+        write_text_file(bp, std.json.encode(before))?
+        write_text_file(ap, std.json.encode(after))?
+
+        let (rc_j, out_j, err_j) = capture_trace_bench(["--compare", bp.clone(), ap.clone(), "--json"])
+        assert rc_j == 0u8 && err_j.is_empty()
+        let val = std.json.decode<std.json.Value>(out_j)?
+        let med = val.get("median_pct_change")?
+        assert mj_as_num(med.get("ms_per_frame")?)?.abs() < 1.0e-6
+        assert mj_as_num(med.get("rmse_corrected")?)?.abs() < 1.0e-6
+        assert out_j.contains("\"pareto_better\"")
+        assert out_j.contains("\"faster_noisier\"")
+        assert out_j.contains("\"slower_cleaner\"")
+        assert out_j.contains("\"pareto_worse\"")
+        assert out_j.contains("\"unchanged\"")
+
+        // CLI validation.
+        let (rc_h, out_h, _) = capture_trace_bench(["--help"])
+        assert rc_h == 0u8 && out_h.contains("trace_benchmark") && out_h.contains("fog_mist")
+        assert capture_trace_bench(["--scenes", "nope"]).0 == 2u8
+        assert capture_trace_bench(["--spp", "4", "--budget-ms", "10"]).0 == 2u8
+        assert capture_trace_bench(["--ref-spp", "3"]).0 == 2u8
+        assert capture_trace_bench(["--width", "0"]).0 == 2u8
+        assert capture_trace_bench(["--frames", "0"]).0 == 2u8
+        assert capture_trace_bench(["--compare", bp, ap, "--spp", "2"]).0 == 2u8
+        assert capture_trace_bench(["--unknown"]).0 == 2u8
+    }
+}

@@ -1,0 +1,692 @@
+/// Equal-time path-tracer noise, bias, and temporal-flicker benchmark runner and CLI.
+/// Reuses `diff_linear_ab`, `rgba_f32_all_finite`, and `compare_pareto_json` (`image_diff_cli`),
+/// `scan_flicker_rgba` (`qa_flicker`) on AgX-developed RGBA8 frames, and `decode_exr_rgba`
+/// (`measure_exr`). Cached A/B references are uncompressed FLOAT32 scanline OpenEXR files.
+/// Only `run_trace_benchmark_cli` is `pub` (wired by `src/cli/trace_benchmark.blood`).
+namespace bloodshot
+
+priv const TRACE_BENCH_SCHEMA: u32 = 1u32
+priv const TRACE_BENCH_MAX_SPP: u32 = 1024u32
+priv const TRACE_BENCH_DEFAULT_W: u32 = 160u32
+priv const TRACE_BENCH_DEFAULT_H: u32 = 90u32
+priv const TRACE_BENCH_DEFAULT_SPP: u32 = 8u32
+priv const TRACE_BENCH_DEFAULT_FRAMES: u32 = 4u32
+priv const TRACE_BENCH_REF_A_TAG: u64 = 0x5245_4641_0001u64
+priv const TRACE_BENCH_REF_B_TAG: u64 = 0x5245_4642_0002u64
+priv const TRACE_BENCH_WARM_TAG: u64 = 0x5741_524d_0003u64
+
+/// Sampling mode: either a fixed sample count or an equal-time frame budget in milliseconds.
+@derive(Copy)
+priv enum TraceBenchBudget {
+    FixedSpp { spp: u32 }
+    TargetMs { budget_ms: f64 }
+}
+
+/// Parsed configuration for a benchmark run.
+priv struct TraceBenchConfig {
+    priv scenes: Vec<TraceBenchScene>
+    priv width: u32
+    priv height: u32
+    priv budget: TraceBenchBudget
+    priv frames: u32
+    priv seed: u64
+    priv ref_spp: Option<u32>
+    priv ref_dir: Option<str>
+    priv out_path: Option<str>
+    priv fmt: CliOutFmt
+}
+
+/// Parsed top-level CLI action for `trace_benchmark`.
+priv enum TraceBenchAction {
+    Help
+    Run { config: TraceBenchConfig }
+    Compare { before_path: str, after_path: str, out_path: Option<str>, fmt: CliOutFmt }
+}
+
+/// Per-scene benchmark metrics. Field names match `compare_pareto_json` in `image_diff_cli.blood`.
+@derive(std.Json)
+priv struct TraceBenchSceneReport {
+    priv scene: str
+    priv backend: str
+    priv spp: u32
+    priv frames: u32
+    priv ms_per_frame: f64
+    priv rmse_raw: Option<f64>
+    priv rmse_corrected: Option<f64>
+    priv luma_rmse_corrected: Option<f64>
+    priv ref_noise_rmse: Option<f64>
+    priv bias_pct: Option<f64>
+    priv shimmer_mean: Option<f64>
+    priv nonfinite_pixels: u64
+}
+
+/// Full JSON report written by a `trace_benchmark` run.
+@derive(std.Json)
+priv struct TraceBenchReport {
+    priv schema: u32
+    priv backend: str
+    priv width: u32
+    priv height: u32
+    priv frames: u32
+    priv seed: u64
+    priv budget_ms: Option<f64>
+    priv ref_spp: Option<u32>
+    priv scenes: Vec<TraceBenchSceneReport>
+}
+
+/// One matched scene row in `--compare` mode.
+priv struct TraceBenchCompareRow {
+    priv scene: str
+    priv before_spp: u32
+    priv after_spp: u32
+    priv pareto: ParetoReport
+}
+
+/// Aggregate `--compare` report across all matched scenes.
+priv struct TraceBenchCompare {
+    priv before_backend: str
+    priv after_backend: str
+    priv rows: Vec<TraceBenchCompareRow>
+    priv median_ms_pct: Option<f64>
+    priv median_rmse_pct: Option<f64>
+    priv median_shimmer_pct: Option<f64>
+    priv median_bias_pct: Option<f64>
+}
+
+/// Independent A/B linear RGBA32F reference halves for frame 0 of one scene.
+priv struct TraceBenchRefPair {
+    priv a: Vec<f32>
+    priv b: Vec<f32>
+}
+
+@overflow(wrap)
+priv fn TraceBenchConfig.mix_seed(seed: u64, scene_idx: u64, stream: u64) -> u64 {
+    let x = seed ^ (scene_idx * 0x9e37_79b9_7f4a_7c15u64) ^ (stream * 0xbf58_476d_1ce4_e5b9u64)
+    let z = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let w = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    w ^ (w >> 31)
+}
+
+priv fn TraceBenchConfig.detect_backend() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODSHOT_TRACE") is .Some(val) {
+        let trimmed = val.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if std.os.target_os() == 1u8 { "metalrt" } else { "auto" }
+}
+
+priv fn TraceBenchConfig.median_f64(values: [f64]) -> Option<f64> {
+    let sorted: Vec<f64> = []
+    for i in 0..values.len() {
+        let v = values[i]
+        if std.f64.is_finite(v) { sorted.push(v) }
+    }
+    let n = sorted.len()
+    if n == 0 { return .None }
+    for i in 1..n {
+        let key = sorted[i]
+        let j = i
+        while j > 0 && key < sorted[j - 1] {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    let mid = n / 2
+    if n % 2 == 1 { .Some(sorted[mid]) } else { .Some(0.5 * (sorted[mid - 1] + sorted[mid])) }
+}
+
+priv fn TraceBenchConfig.count_nonfinite(rgba: [f32]) -> u64 {
+    let n = rgba.len() / 4
+    let bad: u64 = 0
+    for i in 0..n {
+        if !rgba_f32_all_finite(rgba, i * 4) { bad += 1 }
+    }
+    bad
+}
+
+/// Develops a linear RGBA32F frame through AgX into tightly packed RGBA8 for `scan_flicker_rgba`.
+priv fn TraceBenchConfig.linear_to_agx_rgba8(rgba: [f32], width: u32, height: u32) -> Vec<u8> {
+    let exr = bloodshot.measure.ExrImage { width, height, rgba: rgba.to_vec() }
+    let rgb = bloodshot.measure.exr_to_rgb(exr, .Agx)
+    let n = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let o = i * 3
+        out.push(rgb.rgb[o]); out.push(rgb.rgb[o + 1]); out.push(rgb.rgb[o + 2]); out.push(255u8)
+    }
+    out
+}
+
+priv fn TraceBenchRefPair.push_cstr(mut out: std.bytes.Bytes, text: str) {
+    out.push_str(text)
+    out.push_byte(0u8)
+}
+
+priv fn TraceBenchRefPair.push_attr(mut out: std.bytes.Bytes, name: str, kind: str, size: u32) {
+    TraceBenchRefPair.push_cstr(mut out, name)
+    TraceBenchRefPair.push_cstr(mut out, kind)
+    out.push_u32_le(size)
+}
+
+/// Writes an uncompressed single-part FLOAT32 scanline OpenEXR (`A, B, G, R`, linear Rec. 709)
+/// readable directly by `decode_exr_rgba` and `bloodshot image`.
+priv fn TraceBenchRefPair.write_exr(path: str, width: u32, height: u32, rgba: [f32])
+    needs { std.sys.Fs } fails { Error } {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let need = wu * hu * 4
+    if width == 0u32 || height == 0u32 || rgba.len() != need {
+        fail err(ErrorKind.Io, "trace_benchmark: invalid RGBA32F buffer for '$path'")
+    }
+    let chlist = std.bytes.Bytes.new()
+    let names = ["A", "B", "G", "R"]
+    for i in 0..4u64 {
+        TraceBenchRefPair.push_cstr(mut chlist, names[i])
+        chlist.push_u32_le(2u32); chlist.push_u32_le(0u32) // FLOAT, pLinear + reserved
+        chlist.push_u32_le(1u32); chlist.push_u32_le(1u32) // xSampling, ySampling
+    }
+    chlist.push_byte(0u8)
+
+    let row_bytes = wu * 4 * 4
+    let out = std.bytes.Bytes.with_capacity(512 + hu * (16 + row_bytes))
+    out.push_u32_le(20000630u32)
+    out.push_u32_le(2u32)
+    TraceBenchRefPair.push_attr(mut out, "channels", "chlist", chlist.len().to_u32())
+    out.push_bytes(chlist.view_of())
+    let interop = "lin_rec709_scene"
+    TraceBenchRefPair.push_attr(mut out, "colorInteropID", "string", interop.len().to_u32())
+    out.push_str(interop)
+    TraceBenchRefPair.push_attr(mut out, "compression", "compression", 1u32)
+    out.push_byte(0u8)
+    for win in ["dataWindow", "displayWindow"] {
+        TraceBenchRefPair.push_attr(mut out, win, "box2i", 16u32)
+        out.push_u32_le(0u32); out.push_u32_le(0u32)
+        out.push_u32_le(width - 1u32); out.push_u32_le(height - 1u32)
+    }
+    TraceBenchRefPair.push_attr(mut out, "lineOrder", "lineOrder", 1u32)
+    out.push_byte(0u8)
+    TraceBenchRefPair.push_attr(mut out, "pixelAspectRatio", "float", 4u32)
+    out.push_u32_le(std.f32.to_bits(1.0f32))
+    TraceBenchRefPair.push_attr(mut out, "screenWindowCenter", "v2f", 8u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    TraceBenchRefPair.push_attr(mut out, "screenWindowWidth", "float", 4u32)
+    out.push_u32_le(std.f32.to_bits(1.0f32))
+    out.push_byte(0u8)
+
+    let first = out.len() + hu * 8
+    for y in 0..hu { out.push_u64_le(first + y * (8 + row_bytes)) }
+    let ch_map: [u64; 4] = [3, 2, 1, 0] // A, B, G, R -> RGBA index
+    for y in 0..hu {
+        out.push_u32_le(y.to_u32())
+        out.push_u32_le(row_bytes.to_u32())
+        let row = y * wu
+        for c in 0..4u64 {
+            let src_c = ch_map[c]
+            for x in 0..wu {
+                out.push_u32_le(std.f32.to_bits(rgba[(row + x) * 4 + src_c]))
+            }
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "trace_benchmark: cannot write reference '$path'")
+    }
+}
+
+priv fn TraceBenchRefPair.load_half(path: str, width: u32, height: u32) -> Vec<f32>
+    needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    let dec = decode_exr_rgba(path)?
+    if dec.width != width || dec.height != height {
+        fail err(ErrorKind.Cli,
+            "trace_benchmark: cached reference '$path' is ${dec.width}x${dec.height}, expected ${width}x${height}")
+    }
+    dec.rgba
+}
+
+priv fn TraceBenchRefPair.resolve(
+    cfg: TraceBenchConfig, scene: TraceBenchScene, geom: TraceBenchGeometry,
+) -> Option<TraceBenchRefPair> needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    if cfg.ref_spp.is_none() && cfg.ref_dir.is_none() { return .None }
+    let stem = "${trace_bench_scene_name(scene)}_${cfg.width}x${cfg.height}"
+    if cfg.ref_dir is .Some(dir) {
+        let path_a = join_path(dir, "${stem}_a.exr")
+        let path_b = join_path(dir, "${stem}_b.exr")
+        let has_a = std.sys.Fs.exists(path_a) ?? false
+        let has_b = std.sys.Fs.exists(path_b) ?? false
+        if has_a && has_b {
+            let a = TraceBenchRefPair.load_half(path_a, cfg.width, cfg.height)?
+            let b = TraceBenchRefPair.load_half(path_b, cfg.width, cfg.height)?
+            return .Some(TraceBenchRefPair { a, b })
+        }
+        if cfg.ref_spp.is_none() {
+            fail err(ErrorKind.Io,
+                "trace_benchmark: missing cached reference '$path_a' / '$path_b' (pass --ref-spp R to render)")
+        }
+    }
+    let .Some(total_spp) = cfg.ref_spp else { return .None }
+    let half_spp = total_spp / 2u32
+    let idx = trace_bench_scene_index(scene)
+    let spec_a = TraceBenchFrameSpec {
+        frame: 0u32, total_frames: cfg.frames, spp: half_spp,
+        sample_key: TraceBenchConfig.mix_seed(cfg.seed, idx, TRACE_BENCH_REF_A_TAG),
+    }
+    let spec_b = TraceBenchFrameSpec {
+        frame: 0u32, total_frames: cfg.frames, spp: half_spp,
+        sample_key: TraceBenchConfig.mix_seed(cfg.seed, idx, TRACE_BENCH_REF_B_TAG),
+    }
+    let a = trace_size(geom.bank, populate_trace_bench_scene(scene, geom, spec_a), cfg.width, cfg.height)?
+    let b = trace_size(geom.bank, populate_trace_bench_scene(scene, geom, spec_b), cfg.width, cfg.height)?
+    if cfg.ref_dir is .Some(dir) {
+        create_dir(dir)?
+        TraceBenchRefPair.write_exr(join_path(dir, "${stem}_a.exr"), cfg.width, cfg.height, a.view_of())?
+        TraceBenchRefPair.write_exr(join_path(dir, "${stem}_b.exr"), cfg.width, cfg.height, b.view_of())?
+    }
+    .Some(TraceBenchRefPair { a, b })
+}
+
+/// Picks the nearest `spp` in `[1, TRACE_BENCH_MAX_SPP]` matching `budget_ms` after a 1-spp warmup.
+priv fn TraceBenchConfig.calibrate_spp(
+    cfg: TraceBenchConfig, scene: TraceBenchScene, geom: TraceBenchGeometry, budget_ms: f64,
+) -> u32 needs { Host, std.sys.Clock } fails { Error } {
+    let idx = trace_bench_scene_index(scene)
+    let warm_spec = TraceBenchFrameSpec {
+        frame: 0u32, total_frames: cfg.frames, spp: 1u32,
+        sample_key: TraceBenchConfig.mix_seed(cfg.seed, idx, TRACE_BENCH_WARM_TAG),
+    }
+    let _ = trace_size(geom.bank, populate_trace_bench_scene(scene, geom, warm_spec), cfg.width, cfg.height)?
+
+    let probe_spp: u32 = 2u32
+    let probe_ms: f64 = 0.0
+    for attempt in 0..3u64 {
+        let spec = TraceBenchFrameSpec {
+            frame: 0u32, total_frames: cfg.frames, spp: probe_spp,
+            sample_key: TraceBenchConfig.mix_seed(cfg.seed, idx, TRACE_BENCH_WARM_TAG + 1 + attempt),
+        }
+        let sc = populate_trace_bench_scene(scene, geom, spec)
+        let t0 = std.sys.Clock.now()
+        let _ = trace_size(geom.bank, sc, cfg.width, cfg.height)?
+        let t1 = std.sys.Clock.now()
+        probe_ms = (t1 - t0).to_f64() / 1.0e6
+        if probe_ms >= 1.0 || probe_ms >= budget_ms * 0.5 || probe_spp >= 8u32 { break }
+        probe_spp *= 2u32
+    }
+    if probe_ms <= 1.0e-6 { return TRACE_BENCH_MAX_SPP }
+    let est = std.f64.floor(budget_ms * probe_spp.to_f64() / probe_ms + 0.5)
+    let clamped = std.f64.clamp(est, 1.0, TRACE_BENCH_MAX_SPP.to_f64())
+    clamped.to_u32()
+}
+
+priv fn TraceBenchConfig.run_scene(
+    cfg: TraceBenchConfig, scene: TraceBenchScene, backend: str,
+) -> TraceBenchSceneReport needs { Host, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+    let geom = build_trace_bench_geometry(scene)
+    let idx = trace_bench_scene_index(scene)
+    let refs = TraceBenchRefPair.resolve(cfg, scene, geom)?
+    let spp = match cfg.budget {
+        .FixedSpp { spp } => {
+            // One untimed warmup frame so pipeline/BVH setup does not skew `ms_per_frame`.
+            let warm = TraceBenchFrameSpec {
+                frame: 0u32, total_frames: cfg.frames, spp: 1u32,
+                sample_key: TraceBenchConfig.mix_seed(cfg.seed, idx, TRACE_BENCH_WARM_TAG),
+            }
+            let _ = trace_size(geom.bank, populate_trace_bench_scene(scene, geom, warm), cfg.width, cfg.height)?
+            spp
+        }
+        .TargetMs { budget_ms } => cfg.calibrate_spp(scene, geom, budget_ms)?
+    }
+
+    let times_ms: Vec<f64> = Vec.with_capacity(cfg.frames.to_u64())
+    let want_flicker = cfg.frames >= 3u32
+    let display_frames: Vec<Vec<u8>> = if want_flicker { Vec.with_capacity(cfg.frames.to_u64()) } else { [] }
+    let nonfinite: u64 = 0
+    let rmse_raw: Option<f64> = .None
+    let rmse_corrected: Option<f64> = .None
+    let luma_rmse_corrected: Option<f64> = .None
+    let ref_noise_rmse: Option<f64> = .None
+    let bias_pct: Option<f64> = .None
+
+    for f in 0..cfg.frames {
+        let spec = TraceBenchFrameSpec {
+            frame: f, total_frames: cfg.frames, spp,
+            sample_key: TraceBenchConfig.mix_seed(cfg.seed, idx, f.to_u64()),
+        }
+        let sc = populate_trace_bench_scene(scene, geom, spec)
+        let t0 = std.sys.Clock.now()
+        let rgba = trace_size(geom.bank, sc, cfg.width, cfg.height)?
+        let t1 = std.sys.Clock.now()
+        times_ms.push((t1 - t0).to_f64() / 1.0e6)
+        nonfinite += TraceBenchConfig.count_nonfinite(rgba.view_of())
+
+        if f == 0u32 && refs is .Some(pair) {
+            let ab_spec = AbDiffSpec { width: cfg.width, height: cfg.height, eps: DIFF_DEFAULT_EXR_EPS, domain: .LinearExr }
+            let diff = diff_linear_ab(rgba.view_of(), pair.a.view_of(), pair.b.view_of(), ab_spec)?
+            rmse_raw = .Some(diff.rmse)
+            bias_pct = .Some(diff.bias_pct)
+            if diff.ab is .Some(ab) {
+                rmse_corrected = .Some(ab.rmse_corrected)
+                luma_rmse_corrected = .Some(ab.luma_rmse_corrected)
+                ref_noise_rmse = .Some(ab.ref_noise_rmse)
+            }
+        }
+        if want_flicker {
+            display_frames.push(TraceBenchConfig.linear_to_agx_rgba8(rgba.view_of(), cfg.width, cfg.height))
+        }
+    }
+
+    let shimmer_mean: Option<f64> = if want_flicker {
+        .Some(scan_flicker_rgba(display_frames.view_of(), cfg.width, cfg.height, FlickerScanOptions {}).shimmer_mean)
+    } else { .None }
+    let ms_per_frame = TraceBenchConfig.median_f64(times_ms.view_of()) ?? 0.0
+    TraceBenchSceneReport {
+        scene: trace_bench_scene_name(scene), backend: backend.clone(), spp, frames: cfg.frames,
+        ms_per_frame, rmse_raw, rmse_corrected, luma_rmse_corrected, ref_noise_rmse,
+        bias_pct, shimmer_mean, nonfinite_pixels: nonfinite,
+    }
+}
+
+priv fn TraceBenchConfig.run(cfg: TraceBenchConfig) -> TraceBenchReport
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+    let backend = TraceBenchConfig.detect_backend()
+    let rows: Vec<TraceBenchSceneReport> = Vec.with_capacity(cfg.scenes.len())
+    for i in 0..cfg.scenes.len() {
+        rows.push(cfg.run_scene(cfg.scenes[i], backend)?)
+    }
+    let budget_ms: Option<f64> = match cfg.budget { .FixedSpp { .. } => .None, .TargetMs { budget_ms } => .Some(budget_ms) }
+    TraceBenchReport {
+        schema: TRACE_BENCH_SCHEMA, backend, width: cfg.width, height: cfg.height,
+        frames: cfg.frames, seed: cfg.seed, budget_ms, ref_spp: cfg.ref_spp, scenes: move rows,
+    }
+}
+
+priv fn TraceBenchReport.fmt_opt(v: Option<f64>, decimals: u32) -> str {
+    match v { .Some(x) => format_diff_num(x, decimals), .None => "-" }
+}
+
+priv fn TraceBenchReport.format_markdown(rep: TraceBenchReport) -> str {
+    let o: str = "trace_benchmark: backend=${rep.backend} size=${rep.width}x${rep.height} frames=${rep.frames} seed=${rep.seed}"
+    if rep.budget_ms is .Some(b) { o.push(" budget_ms=${format_diff_num(b, 2u32)}") }
+    if rep.ref_spp is .Some(r) { o.push(" ref_spp=$r") }
+    o.push("\n\n")
+    o.push("| scene | spp | ms/frame | rmse_raw | rmse_corrected | luma_rmse_corr | bias_pct | shimmer_mean | nonfinite |\n")
+    o.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+    for i in 0..rep.scenes.len() {
+        let r = rep.scenes[i]
+        o.push("| ${r.scene} | ${r.spp} | ${format_diff_num(r.ms_per_frame, 2u32)}")
+        o.push(" | ${TraceBenchReport.fmt_opt(r.rmse_raw, 4u32)}")
+        o.push(" | ${TraceBenchReport.fmt_opt(r.rmse_corrected, 4u32)}")
+        o.push(" | ${TraceBenchReport.fmt_opt(r.luma_rmse_corrected, 4u32)}")
+        o.push(" | ${TraceBenchReport.fmt_opt(r.bias_pct, 2u32)}")
+        o.push(" | ${TraceBenchReport.fmt_opt(r.shimmer_mean, 3u32)}")
+        o.push(" | ${r.nonfinite_pixels} |\n")
+    }
+    o
+}
+
+priv fn decode_trace_bench_report(text: str, label: str) -> TraceBenchReport fails { Error } {
+    try { std.json.decode<TraceBenchReport>(text)? } catch {
+        std.json.Bad { .. } => fail err(ErrorKind.Cli, "trace_benchmark: invalid report JSON in '$label'")
+    }
+}
+
+priv fn TraceBenchCompare.push_pct(mut dst: Vec<f64>, m: Option<ParetoMetric>) {
+    if m is .Some(pm) && pm.pct_change is .Some(p) { dst.push(p) }
+}
+
+priv fn TraceBenchCompare.build(before: TraceBenchReport, after: TraceBenchReport) -> TraceBenchCompare
+    fails { Error } {
+    let rows: Vec<TraceBenchCompareRow> = []
+    let ms_pcts: Vec<f64> = []
+    let rmse_pcts: Vec<f64> = []
+    let shim_pcts: Vec<f64> = []
+    let bias_pcts: Vec<f64> = []
+    for i in 0..before.scenes.len() {
+        let b = before.scenes[i]
+        let found: Option<u64> = .None
+        for j in 0..after.scenes.len() {
+            if after.scenes[j].scene == b.scene { found = .Some(j); break }
+        }
+        let .Some(j) = found else { continue }
+        let a = after.scenes[j]
+        let pareto = compare_pareto_json(std.json.encode(b), std.json.encode(a))?
+        TraceBenchCompare.push_pct(mut ms_pcts, pareto.ms_per_frame)
+        TraceBenchCompare.push_pct(mut rmse_pcts, pareto.rmse)
+        TraceBenchCompare.push_pct(mut shim_pcts, pareto.shimmer_mean)
+        TraceBenchCompare.push_pct(mut bias_pcts, pareto.bias_pct)
+        rows.push(TraceBenchCompareRow { scene: b.scene.clone(), before_spp: b.spp, after_spp: a.spp, pareto })
+    }
+    if rows.is_empty() { fail err(ErrorKind.Cli, "trace_benchmark --compare: no matching scenes between reports") }
+    TraceBenchCompare {
+        before_backend: before.backend.clone(), after_backend: after.backend.clone(), rows: move rows,
+        median_ms_pct: TraceBenchConfig.median_f64(ms_pcts.view_of()),
+        median_rmse_pct: TraceBenchConfig.median_f64(rmse_pcts.view_of()),
+        median_shimmer_pct: TraceBenchConfig.median_f64(shim_pcts.view_of()),
+        median_bias_pct: TraceBenchConfig.median_f64(bias_pcts.view_of()),
+    }
+}
+
+priv fn TraceBenchCompare.fmt_pct(v: Option<f64>) -> str {
+    let .Some(p) = v else { return "-" }
+    let sign = if p > 0.0 { "+" } else { "" }
+    "${sign}${format_diff_num(p, 1u32)}%"
+}
+
+priv fn TraceBenchCompare.fmt_cell(m: Option<ParetoMetric>, decimals: u32) -> str {
+    let .Some(v) = m else { return "-" }
+    let b = format_diff_num(v.before, decimals)
+    let a = format_diff_num(v.after, decimals)
+    let pct = match v.pct_change { .Some(p) => " (${TraceBenchCompare.fmt_pct(.Some(p))})", .None => "" }
+    "$b -> $a$pct"
+}
+
+priv fn TraceBenchCompare.format_markdown(cmp: TraceBenchCompare) -> str {
+    let o: str = "trace_benchmark compare: ${cmp.before_backend} -> ${cmp.after_backend} (${cmp.rows.len()} scenes)\n\n"
+    o.push("| scene | spp | ms/frame | rmse_corrected | shimmer_mean | bias_pct | verdict |\n")
+    o.push("|---|---:|---:|---:|---:|---:|---|\n")
+    for i in 0..cmp.rows.len() {
+        let r = cmp.rows[i]
+        let p = r.pareto
+        o.push("| ${r.scene} | ${r.before_spp}->${r.after_spp}")
+        o.push(" | ${TraceBenchCompare.fmt_cell(p.ms_per_frame, 2u32)}")
+        o.push(" | ${TraceBenchCompare.fmt_cell(p.rmse, 4u32)}")
+        o.push(" | ${TraceBenchCompare.fmt_cell(p.shimmer_mean, 3u32)}")
+        o.push(" | ${TraceBenchCompare.fmt_cell(p.bias_pct, 2u32)}")
+        o.push(" | ${p.verdict} |\n")
+    }
+    o.push("| **median %** | -")
+    o.push(" | ${TraceBenchCompare.fmt_pct(cmp.median_ms_pct)}")
+    o.push(" | ${TraceBenchCompare.fmt_pct(cmp.median_rmse_pct)}")
+    o.push(" | ${TraceBenchCompare.fmt_pct(cmp.median_shimmer_pct)}")
+    o.push(" | ${TraceBenchCompare.fmt_pct(cmp.median_bias_pct)}")
+    o.push(" | - |\n")
+    o
+}
+
+priv fn TraceBenchCompare.opt_json(v: Option<f64>) -> str {
+    match v { .Some(x) => format_diff_num(x, 4u32), .None => "null" }
+}
+
+priv fn TraceBenchCompare.format_json(cmp: TraceBenchCompare) -> str {
+    let o: str = "{"
+    o.push("\"before_backend\":${std.json.encode(cmp.before_backend)},")
+    o.push("\"after_backend\":${std.json.encode(cmp.after_backend)},")
+    o.push("\"median_pct_change\":{")
+    o.push("\"ms_per_frame\":${TraceBenchCompare.opt_json(cmp.median_ms_pct)},")
+    o.push("\"rmse_corrected\":${TraceBenchCompare.opt_json(cmp.median_rmse_pct)},")
+    o.push("\"shimmer_mean\":${TraceBenchCompare.opt_json(cmp.median_shimmer_pct)},")
+    o.push("\"bias_pct\":${TraceBenchCompare.opt_json(cmp.median_bias_pct)}")
+    o.push("},\"scenes\":[")
+    for i in 0..cmp.rows.len() {
+        if i > 0 { o.push(",") }
+        let r = cmp.rows[i]
+        let p = r.pareto
+        o.push("{\"scene\":${std.json.encode(r.scene)},")
+        o.push("\"before_spp\":${r.before_spp},\"after_spp\":${r.after_spp},")
+        o.push("\"verdict\":${std.json.encode(p.verdict)},")
+        o.push("\"ms_per_frame\":${pareto_metric_json(p.ms_per_frame)},")
+        o.push("\"rmse_corrected\":${pareto_metric_json(p.rmse)},")
+        o.push("\"shimmer_mean\":${pareto_metric_json(p.shimmer_mean)},")
+        o.push("\"bias_pct\":${pareto_metric_json(p.bias_pct)}}")
+    }
+    o.push("]}\n")
+    o
+}
+
+priv fn TraceBenchConfig.usage_text() -> str {
+    let s: str = "Usage:\n"
+    s.push("  trace_benchmark [options]\n")
+    s.push("  trace_benchmark --compare <before.json> <after.json> [--out FILE] [--json]\n\n")
+    s.push("Options:\n")
+    s.push("  --scenes all|a,b,...   Scenes to run (default all)\n")
+    s.push("  --width W              Frame width in px (default 160)\n")
+    s.push("  --height H             Frame height in px (default 90)\n")
+    s.push("  --spp N                Fixed samples per pixel, 1..1024 (default 8)\n")
+    s.push("  --budget-ms MS         Equal-time target ms/frame (mutually exclusive with --spp)\n")
+    s.push("  --frames K             Frames per scene; >=3 measures shimmer_mean (default 4)\n")
+    s.push("  --seed S               Deterministic base seed (default 1)\n")
+    s.push("  --ref-spp R            Render independent A/B reference halves at R/2 spp (even, 2..2048)\n")
+    s.push("  --ref-dir DIR          Read/write cached A/B FLOAT32 EXR references in DIR\n")
+    s.push("  --out FILE             Write JSON report (or compare JSON) to FILE\n")
+    s.push("  --json                 Print JSON instead of a Markdown table\n")
+    s.push("  --compare A B          Compare two report JSON files with Pareto verdicts\n")
+    s.push("  -h, --help             Show this help text\n\n")
+    s.push("Scenes: ${trace_bench_scene_names_csv()}\n")
+    s.push("Backend: set BLOODSHOT_TRACE (auto|cpu|wgpu on Linux/Windows; metalrt on macOS).\n")
+    s
+}
+
+priv fn TraceBenchConfig.parse_scenes(raw: str) -> Vec<TraceBenchScene> fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed == "all" { return all_trace_bench_scenes() }
+    let parts = split_byte(trimmed, ',')
+    let out: Vec<TraceBenchScene> = []
+    for i in 0..parts.len() {
+        let name = parts[i].trim()
+        if name.is_empty() { fail err(ErrorKind.Cli, "trace_benchmark: empty scene name in --scenes '$raw'") }
+        let .Some(sc) = parse_trace_bench_scene(name) else {
+            fail err(ErrorKind.Cli,
+                "trace_benchmark: unknown scene '$name' (expected all or: ${trace_bench_scene_names_csv()})")
+        }
+        out.push(sc)
+    }
+    if out.is_empty() { fail err(ErrorKind.Cli, "trace_benchmark: --scenes must name at least one scene") }
+    out
+}
+
+priv fn TraceBenchConfig.parse_u64_flag(raw: str, flag: str) -> u64 fails { Error } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "trace_benchmark: invalid $flag '$raw'")
+        std.Overflow { .. } => fail err(ErrorKind.Cli, "trace_benchmark: $flag '$raw' overflows u64")
+    }
+}
+
+priv fn TraceBenchConfig.parse_args(args: Vec<str>) -> TraceBenchAction fails { Error } {
+    let scenes = all_trace_bench_scenes()
+    let width = TRACE_BENCH_DEFAULT_W
+    let height = TRACE_BENCH_DEFAULT_H
+    let spp_in: Option<u32> = .None
+    let budget_in: Option<f64> = .None
+    let frames = TRACE_BENCH_DEFAULT_FRAMES
+    let seed: u64 = 1
+    let ref_spp: Option<u32> = .None
+    let ref_dir: Option<str> = .None
+    let out_path: Option<str> = .None
+    let fmt = CliOutFmt.Text
+    let cmp_before: str = ""
+    let cmp_after: str = ""
+    let has_cmp = false
+    let has_run_flag = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { return .Help }
+        else if a == "--scenes" { scenes = TraceBenchConfig.parse_scenes(need_arg(args, mut i, a)?)?; has_run_flag = true }
+        else if a == "--width" { width = parse_u32(need_arg(args, mut i, a)?, a)?; has_run_flag = true }
+        else if a == "--height" { height = parse_u32(need_arg(args, mut i, a)?, a)?; has_run_flag = true }
+        else if a == "--spp" { spp_in = .Some(parse_u32(need_arg(args, mut i, a)?, a)?); has_run_flag = true }
+        else if a == "--budget-ms" { budget_in = .Some(parse_f(need_arg(args, mut i, a)?, a)?); has_run_flag = true }
+        else if a == "--frames" { frames = parse_u32(need_arg(args, mut i, a)?, a)?; has_run_flag = true }
+        else if a == "--seed" { seed = TraceBenchConfig.parse_u64_flag(need_arg(args, mut i, a)?, a)?; has_run_flag = true }
+        else if a == "--ref-spp" { ref_spp = .Some(parse_u32(need_arg(args, mut i, a)?, a)?); has_run_flag = true }
+        else if a == "--ref-dir" { ref_dir = .Some(need_arg(args, mut i, a)?); has_run_flag = true }
+        else if a == "--out" { out_path = .Some(need_arg(args, mut i, a)?) }
+        else if a == "--json" { fmt = .Json }
+        else if a == "--compare" {
+            cmp_before = need_arg(args, mut i, a)?
+            cmp_after = need_arg(args, mut i, a)?
+            has_cmp = true
+        }
+        else { fail err(ErrorKind.Cli, "trace_benchmark: unknown argument '$a' (run with --help)") }
+        i += 1
+    }
+
+    if has_cmp {
+        if has_run_flag { fail err(ErrorKind.Cli, "trace_benchmark: --compare cannot be combined with render options") }
+        return .Compare { before_path: cmp_before, after_path: cmp_after, out_path, fmt }
+    }
+    if width == 0u32 || height == 0u32 { fail err(ErrorKind.Cli, "trace_benchmark: --width and --height must be > 0") }
+    if frames == 0u32 { fail err(ErrorKind.Cli, "trace_benchmark: --frames must be >= 1") }
+    if spp_in.is_some() && budget_in.is_some() { fail err(ErrorKind.Cli, "trace_benchmark: --spp and --budget-ms are mutually exclusive") }
+    let budget = if budget_in is .Some(ms) {
+        if !std.f64.is_finite(ms) || ms <= 0.0 {
+            fail err(ErrorKind.Cli, "trace_benchmark: --budget-ms must be a finite number > 0")
+        }
+        TraceBenchBudget.TargetMs { budget_ms: ms }
+    } else {
+        let spp = spp_in ?? TRACE_BENCH_DEFAULT_SPP
+        if spp == 0u32 || spp > TRACE_BENCH_MAX_SPP {
+            fail err(ErrorKind.Cli, "trace_benchmark: --spp must be in 1..=$TRACE_BENCH_MAX_SPP")
+        }
+        TraceBenchBudget.FixedSpp { spp }
+    }
+    if ref_spp is .Some(r) && (r < 2u32 || r % 2u32 != 0u32 || r > TRACE_BENCH_MAX_SPP * 2u32) {
+        fail err(ErrorKind.Cli, "trace_benchmark: --ref-spp must be an even integer in 2..=${TRACE_BENCH_MAX_SPP * 2u32}")
+    }
+    if ref_dir is .Some(d) && d.trim().is_empty() {
+        fail err(ErrorKind.Cli, "trace_benchmark: --ref-dir must not be empty")
+    }
+    .Run { config: TraceBenchConfig { scenes, width, height, budget, frames, seed, ref_spp, ref_dir, out_path, fmt } }
+}
+
+priv fn run_trace_benchmark_args(args: Vec<str>) -> u8
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        match TraceBenchConfig.parse_args(args)? {
+            .Help => { measure_stdout(TraceBenchConfig.usage_text())?; 0u8 }
+            .Run { config } => {
+                let rep = config.run()?
+                let json_text = "${std.json.encode(rep)}\n"
+                if config.out_path is .Some(path) {
+                    img_ensure_parent(path)?
+                    write_text_file(path, json_text)?
+                }
+                measure_stdout(match config.fmt { .Json => json_text, .Text => rep.format_markdown() })?
+                0u8
+            }
+            .Compare { before_path, after_path, out_path, fmt } => {
+                let before = decode_trace_bench_report(read_text_file(before_path)?, before_path)?
+                let after = decode_trace_bench_report(read_text_file(after_path)?, after_path)?
+                let cmp = TraceBenchCompare.build(before, after)?
+                let json_text = cmp.format_json()
+                if out_path is .Some(path) {
+                    img_ensure_parent(path)?
+                    write_text_file(path, json_text)?
+                }
+                measure_stdout(match fmt { .Json => json_text, .Text => cmp.format_markdown() })?
+                0u8
+            }
+        }
+    } catch {
+        Error { kind, detail } => {
+            std.sys.Stdio.eprintln(detail)
+            if kind == ErrorKind.Cli { 2u8 } else { 1u8 }
+        }
+    }
+}
+
+/// Entry point invoked by `src/cli/trace_benchmark.blood`.
+pub fn run_trace_benchmark_cli() -> u8
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_trace_benchmark_args(std.os.args())
+}
