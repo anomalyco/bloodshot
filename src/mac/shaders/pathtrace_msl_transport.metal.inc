@@ -236,8 +236,41 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         if (has_hetero_medium) scene.coverage.within=
             inside>=0 && objects[inside].finish.w==0 && medium_lookup(bank,objects[inside].label.x) ? uint(inside)+1u : 0u;
 #endif
-        PathHit hit=first_hit(scene,objects,order,r,mask,time);
         uint randomKey=hash32(bseed+s*0x85ebca6bu+depth*0x217cu);
+#if !BS_SURFACE_ONLY
+        // Inside a non-emissive volume on a continuation bounce, sample the free-flight
+        // distance first so first_hit only traverses up to the scatter point.
+        Stretch preW={-1.f,float3(0),float3(0),0.f,0.f,float3(0),float3(0),0.f,0.f};
+        float3 preWeight=weight;
+        float preReach=0.f;
+        bool preTried=false, preWalked=false;
+        if (has_hetero_medium && has_glass && inside>=0 && !terminal && !hazy && depth>airCrossings &&
+            !(has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) &&
+            objects[inside].finish.w==0) {
+            device const HeteroMedium *preHm=medium_lookup(bank,objects[inside].label.x);
+            if (preHm && preHm->emit_color_scale.w<=0.f) {
+                float3 preLo, preLd;
+                hetero_to_local_ray(objects[inside],time,r.origin,r.direction,preLo,preLd);
+                preReach=medium_box_exit(*preHm,preLo,preLd);
+                if (preReach>0.f) {
+                    float preSim=objects[inside].medium.w==1.f
+                        ? medium_sim_scale(phase_lobe(*preHm,objects[inside],r.direction),heteroScatters) : 1.f;
+                    float3 dd=0, dg=0;
+                    preW=walk_medium(bank,*preHm,preLo,preLd,preReach,randomKey^0x51a7c3e5u,false,false,false,
+                                     diffuse_part,preWeight,dd,dg,preSim);
+                    preTried=true;
+                    preWalked=preW.stop>0.f;
+                }
+            }
+        }
+        ray qr=r;
+        if (preWalked) qr.max_distance=preW.stop;
+        PathHit hit=first_hit(scene,objects,order,qr,mask,time);
+        bool preScatter=preWalked && hit.instance_id==~0u;
+#else
+        PathHit hit=first_hit(scene,objects,order,r,mask,time);
+        const bool preScatter=false;
+#endif
         // Share only the series ORDER inside a small space/sample
         // stratum. Rotations stay independent per ray. A shadow and a
         // continuation get different streams even when they share a vertex.
@@ -272,7 +305,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             }
         }
         if (write_transmittance && primary && !depth && mask==1u) eye.transmittance=weight;
-        if (hit.instance_id==~0u) {
+        if (hit.instance_id==~0u && !preScatter) {
             float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!depth && primary && backdrop) ? sky
                 : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
             if (has_lights) {
@@ -286,11 +319,13 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             break;
         }
         uint salt=bseed+depth*0x9e3779b9u;
-        if (eyeChain || guideChain) apparent+=hit.distance/(inside<0 ? 1.f : objects[inside].medium.w);
-        if (followGloss) {
-            guide.second+=hit.distance;
-            followGloss=objects[hit.instance_id].finish.w==-6;
-        } else if (!studio_mis && depth==1) guide.second=hit.distance;
+        if (!preScatter) {
+            if (eyeChain || guideChain) apparent+=hit.distance/(inside<0 ? 1.f : objects[inside].medium.w);
+            if (followGloss) {
+                guide.second+=hit.distance;
+                followGloss=objects[hit.instance_id].finish.w==-6;
+            } else if (!studio_mis && depth==1) guide.second=hit.distance;
+        }
         uint4 sb=net.b, sc=net.c;
         if (depth && !terminal) {
             uint slot=depth<6u ? depth-1u : (depth-1u)%5u;
@@ -307,13 +342,22 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #if !BS_SURFACE_ONLY
             device const HeteroMedium *hm=(has_hetero_medium && medium.finish.w==0) ? medium_lookup(bank,medium.label.x) : nullptr;
             if (hm) {
-                float3 lo, ld;
-                hetero_to_local_ray(medium,time,r.origin,r.direction,lo,ld);
-                PhaseLobe lobe=phase_lobe(*hm,medium,r.direction);
+                PhaseLobe baseLobe=phase_lobe(*hm,medium,r.direction);
+                PhaseLobe lobe=baseLobe;
                 bool lit=(hm->meta.w&kMediumLit)!=0u && !studio_mis && !probe_grid(cam);
                 bool gather=lit && !terminal && primary && depth==airCrossings;
-                Stretch w=walk_medium(bank,*hm,lo,ld,hit.distance,randomKey^0x51a7c3e5u,gather,terminal,hazy,
-                                      diffuse_part,weight,result.diffuse,result.glossy);
+                bool canSim=!gather && medium.medium.w==1.f && hm->emit_color_scale.w<=0.f;
+                float simScale=canSim ? medium_sim_scale(baseLobe,heteroScatters) : 1.f;
+                if (simScale<1.f) { lobe.g=0.f; lobe.back=0.f; lobe.share=0.f; }
+                Stretch w;
+                if (preScatter || (preTried && preW.stop<0.f && hit.distance<=preReach && all(preWeight==weight))) {
+                    w=preW; weight=preWeight;
+                } else {
+                    float3 lo, ld;
+                    hetero_to_local_ray(medium,time,r.origin,r.direction,lo,ld);
+                    w=walk_medium(bank,*hm,lo,ld,hit.distance,randomKey^0x51a7c3e5u,gather,terminal,hazy,
+                                  diffuse_part,weight,result.diffuse,result.glossy,simScale);
+                }
                 float front=0;
                 if (hazy && w.heft>0.f) {
                     // Dark smoke hides the haze behind it, never the haze in front.
@@ -327,7 +371,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     front=0;
                     if (hazy) analytic_fog(extra,objects,uint(cam.limits.y),r.origin-aired*r.direction,r.direction,aired+w.at,front);
                     add_light(result,(1.f-front)*w.sum*w.part*medium_direct(scene,objects,bank,cam,env,cdf,r.origin+w.at*r.direction,
-                        lobe,vars.xyz,time,airKey,hot,cold),diffuse_part);
+                        lobe,vars.xyz,time,airKey,hot,cold,1.f,8.f),diffuse_part);
                 }
                 if (w.stop>=0.f) {
                     if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,w.stop,mask==1u,weight,result,eye,eyeRay);
@@ -336,7 +380,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,.35f,filterGlossy);
                     mask=7u;
                     float3 p=r.origin+w.stop*r.direction, d=phase_sample(lobe,bs.xyz);
-                    if (lit && !gather) add_light(result,weight*medium_direct(scene,objects,bank,cam,env,cdf,p,lobe,vars.xyz,time,airKey,hot,cold),diffuse_part);
+                    // Match NEE transmittance to the outgoing bounce's scatter scale so MIS stays
+                    // energy-conserving across the transition into the similarity regime.
+                    uint nextScatters=heteroScatters<hm->meta.z ? heteroScatters+1u : heteroScatters;
+                    float outSim=canSim ? medium_sim_scale(baseLobe,nextScatters) : 1.f;
+                    if (lit && !gather) add_light(result,weight*medium_direct(scene,objects,bank,cam,env,cdf,p,lobe,vars.xyz,time,airKey,hot,cold,outSim),diffuse_part);
                     r=ray(p,d,0.f,INFINITY);
                     last_gloss=0;
                     last_pdf=lit && !lobe.sealed ? phase_value(lobe,d) : 0.f; last_dist=0;

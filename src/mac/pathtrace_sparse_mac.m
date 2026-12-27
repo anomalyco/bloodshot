@@ -201,7 +201,20 @@ void bs_sparse_vol_release(BsSparseVol *v) {
     *v = (BsSparseVol){0};
 }
 
+// Wait for and check a distinct prior command buffer before replacing v->last so an
+// earlier async failure is never silently masked by a later succeeding submission.
+static bool sp_drain_prior(BsSparseVol *v, id<MTLCommandBuffer> next, char *err, size_t err_cap) {
+    id<MTLCommandBuffer> prev = v->last;
+    if (!prev || prev == next) return true;
+    if (prev.status < MTLCommandBufferStatusCommitted) {
+        bs_err_set(err, err_cap, "D3: submit the prior command buffer before starting another");
+        return false;
+    }
+    return bs_metal_wait(prev, "D3 command buffer", err, err_cap);
+}
+
 bool bs_sparse_vol_reset(BsSparseVol *v, char *err, size_t err_cap) {
+    if (!sp_drain_prior(v, nil, err, err_cap)) return false;
     id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
     id<MTLBlitCommandEncoder> be = bs_metal_blit(cb, "AetherVol D3 reset", err, err_cap);
     if (!be) return false;
@@ -247,6 +260,7 @@ void bs_sparse_assign_pages(id<MTLComputeCommandEncoder> ce, const BsSparseVol *
 
 bool bs_sparse_encode_activate(BsSparseVol *v, id<MTLCommandBuffer> cb, const uint8_t *mask,
                                float thresh, bool prepared, char *err, size_t err_cap) {
+    if (!sp_drain_prior(v, cb, err, err_cap)) return false;
     BsSpUni u = bs_sparse_uniform(v, NULL);
     u.thresh = thresh;
     id<MTLBuffer> upload = nil;
@@ -393,6 +407,7 @@ void bs_sparse_liquid_solve(id<MTLComputeCommandEncoder> ce, const BsSparseVol *
 bool bs_sparse_encode_step(BsSparseVol *v, id<MTLCommandBuffer> cb, const BsSparseParams *p,
                            char *err, size_t err_cap) {
     if (!v->last && !v->nbricks) { bs_err_set(err, err_cap, "D3: no active bricks"); return false; }
+    if (!sp_drain_prior(v, cb, err, err_cap)) return false;
     BsSpUni u = bs_sparse_uniform(v, p);
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol D3 step", err, err_cap);
     if (!ce) return false;
