@@ -186,5 +186,5 @@ hits the persistent EXR cache with zero renders. On `project render`, Bloodshot
 preflights the exact needed frames and batches them through `RenderSequence`.
 Replies include `cache_stats`, `stream_renders`, `stream_cached` and `frame_hash`.
 
-The `BKU1` wire codec and IPC helpers live in `src/project/media/plate_wire*.blood` and
-`src/project/media/plate_ipc.blood`.
+The `BKU1` wire codec and IPC helpers live in `src/project/plate/plate_wire*.blood` and
+`src/project/plate/plate_ipc.blood`.

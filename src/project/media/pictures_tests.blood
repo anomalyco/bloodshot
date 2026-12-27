@@ -1,0 +1,171 @@
+/// Hermetic regression tests for picture speed-ramp selection and EXR/PNG error classification.
+namespace bloodshot
+
+priv fn sample_media_metadata(move json: PJson, frames: Option<i64>, time_base: str) -> ProjMediaMetadata {
+    ProjMediaMetadata {
+        id: "m0",
+        video: true,
+        audio: false,
+        still: false,
+        is_generator: false,
+        is_comp: false,
+        is_lut: false,
+        width: 64,
+        height: 64,
+        rotation: 0,
+        frames,
+        rate: "24",
+        seconds: "1",
+        path: "m0.mov",
+        sha256: "",
+        font_sha256: "",
+        needs_layout: false,
+        json: move json,
+        video_time_base: time_base.clone(),
+    }
+}
+
+priv fn encode_probe_png_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    let body = std.bytes.Bytes.new()
+    body.push_str(tag)
+    body.push_bytes(payload)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(std.hash.crc32(body.view_of()))
+}
+
+priv fn build_oversized_png() -> std.bytes.Bytes {
+    // 8192x8192 16-bit RGBA fits the 64M-pixel cap, but its scanline stream is ~512 MiB (> 256 MiB).
+    let out = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [0x89u8, 'P', 'N', 'G', '\r', '\n', 0x1au8, '\n']
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(8192u32)
+    ihdr.push_u32_be(8192u32)
+    ihdr.push_byte(16u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    encode_probe_png_chunk(mut out, "IHDR", ihdr.view_of())
+    let empty: [u8; 0] = []
+    encode_probe_png_chunk(mut out, "IDAT", empty)
+    encode_probe_png_chunk(mut out, "IEND", empty)
+    out
+}
+
+test "project.pictures: EXR speed ramps floor integrated source frames and check bounds" {
+    let rate = rat_from_i64(24)
+    let src_j = proj_parse_json("{\"exr_sequence\":true,\"frames\":10}")?
+    let src = sample_media_metadata(move src_j, .Some(10), "")
+
+    // s(x) = 2 + x + x^2 / 4 -> 2, 3.25, 5, 7.25 -> 2, 3, 5, 7.
+    let clip = proj_parse_json(
+        "{\"in\":2,\"at\":10,\"duration\":4,\"audio\":false,\"ramp\":{\"keys\":[{\"at\":0,\"speed\":\"1\"},{\"at\":4,\"speed\":\"3\"}]}}"
+    )?
+    let got = select_exr_pictures(clip, src, rate, [10, 11, 12, 13], "plate")?
+    assert got == [2, 3, 5, 7]
+
+    // Sliced ramp with offset 1 starts at t = 1 -> 3, 5, 7.
+    let sliced = proj_parse_json(
+        "{\"in\":2,\"at\":0,\"duration\":3,\"audio\":false,\"ramp\":{\"offset\":1,\"keys\":[{\"at\":0,\"speed\":\"1\"},{\"at\":4,\"speed\":\"3\"}]}}"
+    )?
+    let got_sliced = select_exr_pictures(sliced, src, rate, [0, 1, 2], "plate")?
+    assert got_sliced == [3, 5, 7]
+
+    // Held 1/2x segment: s(x) = 0, 0.5, 1, 1.5 -> 0, 0, 1, 1.
+    let held = proj_parse_json(
+        "{\"in\":0,\"at\":0,\"duration\":4,\"audio\":false,\"ramp\":{\"keys\":[{\"at\":0,\"speed\":\"1/2\",\"hold\":true},{\"at\":4,\"speed\":\"2\"}]}}"
+    )?
+    let got_held = select_exr_pictures(held, src, rate, [0, 1, 2, 3], "plate")?
+    assert got_held == [0, 0, 1, 1]
+
+    // Out-of-range mapped ordinal fails with invalid, not not_implemented.
+    let short_j = proj_parse_json("{\"exr_sequence\":true,\"frames\":6}")?
+    let short_src = sample_media_metadata(move short_j, .Some(6), "")
+    let err_code = ""
+    try {
+        let _ = select_exr_pictures(clip, short_src, rate, [13], "plate")?
+        assert false
+    } catch {
+        ProjError { code, .. } => { err_code = code }
+    }
+    assert err_code == "invalid"
+}
+
+test "project.pictures: movie speed ramps floor held picture before ns conversion and apply PTS bias" {
+    let ntsc = rat_new(30000, 1001)?
+    let step = PROJ_PIC_NS * 1001u64
+    let starts: Vec<u64> = []
+    for i in 0..10u64 {
+        starts.push(proj_pic_grid_at(i, step, 30000u64)?)
+    }
+    let src_j = proj_parse_json("{\"video\":true,\"path\":\"m0.mov\"}")?
+    let src = sample_media_metadata(move src_j, .Some(10), "")
+    let clip = proj_parse_json(
+        "{\"in\":2,\"at\":5,\"duration\":4,\"audio\":false,\"ramp\":{\"keys\":[{\"at\":0,\"speed\":\"1\"},{\"at\":4,\"speed\":\"3\"}]}}"
+    )?
+    let got = select_movie_pictures(clip, src, starts.view_of(), ntsc, [5, 6, 7, 8], "plate")?
+    assert got == [2, 3, 5, 7]
+
+    // At 1 fps, s(1) = 3/4 must floor to picture 0 (0 ns) before bisecting, matching project_plate_ns,
+    // rather than converting 3/4 s (750 ms) directly and landing on the 500 ms entry.
+    let mid_starts: [u64; 3] = [0u64, 500_000_000u64, 1_000_000_000u64]
+    let slow = proj_parse_json(
+        "{\"in\":0,\"at\":0,\"duration\":2,\"audio\":false,\"ramp\":{\"keys\":[{\"at\":0,\"speed\":\"3/4\",\"hold\":true},{\"at\":2,\"speed\":\"3/4\"}]}}"
+    )?
+    let got_slow = select_movie_pictures(slow, src, mid_starts, rat_from_i64(1), [0, 1], "plate")?
+    assert got_slow == [0, 0]
+
+    // Millisecond-quantized 30 fps PTS (frame 2 at 67 ms vs 66_666_666 ns) receives the +1 ms bias.
+    let ms_j = proj_parse_json("{\"video\":true,\"path\":\"m0.mkv\"}")?
+    let ms_src = sample_media_metadata(move ms_j, .Some(4), "1/1000")
+    let ms_starts: [u64; 4] = [0u64, 33_000_000u64, 67_000_000u64, 100_000_000u64]
+    let unit = proj_parse_json(
+        "{\"in\":0,\"at\":0,\"duration\":3,\"audio\":false,\"ramp\":{\"keys\":[{\"at\":0,\"speed\":\"1\",\"hold\":true},{\"at\":3,\"speed\":\"1\"}]}}"
+    )?
+    let got_ms = select_movie_pictures(unit, ms_src, ms_starts, rat_from_i64(30), [0, 1, 2], "plate")?
+    assert got_ms == [0, 1, 2]
+}
+
+test "project.probe: oversized PNG scanline stream fails with probe_failed" {
+    let png = build_oversized_png()
+    let err_code = ""
+    let err_field = ""
+    try {
+        let _ = proj_probe_png_bytes(png.view_of(), "huge.png")?
+        assert false
+    } catch {
+        ProjError { code, field, .. } => {
+            err_code = code
+            err_field = field
+        }
+    }
+    assert err_code == "probe_failed"
+    assert err_field == "huge.png"
+}
+
+test "project.exr_input: null rate on manifest EXR sequence fails with invalid" {
+    provide { std.sys.SystemFs } {
+        let dir = "target/bloodshot_exr_manifest_null_rate"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let manifest = "{\"version\":1,\"pattern\":\"f_%04d.exr\",\"range\":[0,2],\"frames\":2,\"size\":[4,4],\"rate\":\"24\"}"
+        std.sys.Fs.write_atomic("$dir/seq.json", manifest)?
+        let spec = proj_parse_json("{\"type\":\"exr_sequence\",\"manifest\":\"seq.json\",\"rate\":null}")?
+        let err_code = ""
+        let err_field = ""
+        try {
+            let _ = proj_exr_manifest(spec, dir, "media.seq", .None, true)?
+            assert false
+        } catch {
+            ProjError { code, field, .. } => {
+                err_code = code
+                err_field = field
+            }
+        }
+        assert err_code == "invalid"
+        assert err_field == "media.seq.rate"
+    }
+}

@@ -1,5 +1,7 @@
 # Material tracking: image support and drift
 
+> **Historical note:** This note records pre-migration evaluation results; the `bloodshot correspond` command was removed when the repository moved to pure Blood.
+
 A model prior can agree with a mesh because it pulled the mesh into place.
 `bloodshot correspond` now verifies the fitted path on the source pictures.
 It still produces a v1 surface; existing tracks and the renderer need no changes.

@@ -298,19 +298,19 @@ static BsEdgeRec *bs_edge_slot(BsEdgeRec *tab, uint32_t mask, const int32_t k[4]
 
 // Mark every edge that two triangles share as a sharp interior edge, leaving the glyph's own
 // outline edges smooth for ui.tri_solid's analytic antialiasing.
-static void bs_mark_edges(BsTri *tri, uint32_t n) {
-  if (!tri || !n) return;
+static bool bs_mark_edges(BsTri *tri, uint32_t n) {
+  if (!tri || !n) return true;
   // n disjoint triangles carry 3*n unique edges; size >= 4*n keeps load <= 0.75
   // and guarantees at least one empty slot without overflowing the probe table.
   uint64_t want = (uint64_t)n * 4u;
   uint32_t size = 1u;
   while ((uint64_t)size < want) {
-    if (size > UINT32_MAX / 2u) return;
+    if (size > UINT32_MAX / 2u) return false;
     size <<= 1;
   }
-  if ((size_t)size > SIZE_MAX / sizeof(BsEdgeRec)) return;
+  if ((size_t)size > SIZE_MAX / sizeof(BsEdgeRec)) return false;
   BsEdgeRec *tab = calloc(size, sizeof(BsEdgeRec));
-  if (!tab) return;
+  if (!tab) return false;
   uint32_t mask = size - 1u;
   for (uint32_t i = 0; i < n; i++) {
     BsPt a = {tri[i].ax, tri[i].ay};
@@ -345,6 +345,7 @@ static void bs_mark_edges(BsTri *tri, uint32_t n) {
     tri[i].flags = flags;
   }
   free(tab);
+  return true;
 }
 
 // ── UTF-8 codepoints, grapheme clusters and the public seam ───────────────────────────────
@@ -481,10 +482,10 @@ uint64_t bloodshot_text_anim_line(const uint8_t *s, uint64_t len, float pt,
       missing = true;
     } else if (!missing && !failed) {
       BsTessSink sink;
-      if (!bs_glyph_mesh(sh.runs[g->run].face, g->gid, sh.runs[g->run].em, &sink)) {
+      if (!bs_glyph_mesh(sh.runs[g->run].face, g->gid, sh.runs[g->run].em, &sink) ||
+          !bs_mark_edges(sink.tri, sink.count)) {
         failed = true;
       } else {
-        bs_mark_edges(sink.tri, sink.count);
         float origin = rtl ? edges[2u * k + 1u] : edges[2u * k];
         float ox = g->x - origin + g->dx;
         float oy = -g->dy;

@@ -1,5 +1,7 @@
 # Cloth matte: how much does one sleeve key buy?
 
+> **Historical note:** This note records pre-migration evaluation results; the `bloodshot segment` and `bloodshot cloth` commands were removed when the repository moved to pure Blood.
+
 `bloodshot segment` estimates the visible upper garment on each picture. A
 garment classifier treats a sleeve and the chest as the same object. On
 the pink shirt the sleeve covers the **B** when the arms cross. A single

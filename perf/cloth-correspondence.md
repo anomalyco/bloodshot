@@ -1,5 +1,7 @@
 # Keeping a logo on the same shirt fibres
 
+> **Historical note:** This note records pre-migration evaluation results; the `bloodshot correspond` and `bloodshot cloth` commands were removed when the repository moved to pure Blood.
+
 ## Implementation results: source-driven correspondence
 
 `bloodshot correspond` replaces the pose-interpolated demo grid. It requires the

@@ -2,7 +2,7 @@
 ///
 /// Resolves probed movie starts via in-process
 /// `Host.video_probe`, synthetic EXR/take grids, frame selection, plate windows and
-/// picture-bound tracking pins. Speed ramps return `not_implemented` until wired.
+/// picture-bound tracking pins, including speed-ramped clips.
 namespace bloodshot
 
 priv const PROJ_PIC_NS: u64 = 1_000_000_000u64
@@ -296,41 +296,43 @@ priv fn starts_pts_bias_ns(src: ProjMediaMetadata, starts: [u64], rate: Rational
     if any_overshoot { pts_bias_to_ns(ms)? } else { 0 }
 }
 
-/// Same rounding sequence as project_plate_ns (plus quantized PTS bias), then zero-based video_ordinal.
-priv fn proj_pic_select(clip: PJson, src: ProjMediaMetadata, rate: Rational, frames: [i64], field: str)
-    -> Vec<i64> needs { std.sys.Fs, Host } fails { ProjError } {
-    let exr = pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null)
-    if exr {
-        // A take has no PTS: its source frame is the picture. Floor exactly as the
-        // linear host does, for a scalar speed, a freeze, a reverse and a ramp.
-        let count_opt = pjson_get_i64(src.json, "frames")
-        let count = match count_opt { .Some(n) => n, .None => src.frames ?? 0 }
-        let cin = pjson_get_i64(clip, "in") ?? 0
-        let at = pjson_get_i64(clip, "at") ?? 0
-        let clock_pictures = (pjson_get_str(clip, "clock") ?? "time") == "pictures"
-        let ordinals = Vec.with_capacity<i64>(frames.len())
-        if clock_pictures {
-            for k in 0..frames.len() {
-                ordinals.push(cin + frames[k] - at)
-            }
-        } else if pjson_has(clip, "ramp") {
-            // Speed-ramp frame mapping (floor of mapped source clock) is not wired yet.
-            fail proj_delegate("picture ramp")
-        } else {
-            let speed = proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
-            for k in 0..frames.len() {
-                ordinals.push(proj_pic_rat_ordinal(cin, frames[k] - at, speed)?)
-            }
+/// Floor an EXR take's source frame exactly as the linear host does (scalar, freeze, reverse, ramp).
+priv fn select_exr_pictures(clip: PJson, src: ProjMediaMetadata, rate: Rational, frames: [i64], field: str)
+    -> Vec<i64> fails { ProjError } {
+    let count_opt = pjson_get_i64(src.json, "frames")
+    let count = match count_opt { .Some(n) => n, .None => src.frames ?? 0 }
+    let cin = pjson_get_i64(clip, "in") ?? 0
+    let at = pjson_get_i64(clip, "at") ?? 0
+    let clock_pictures = (pjson_get_str(clip, "clock") ?? "time") == "pictures"
+    let ordinals = Vec.with_capacity<i64>(frames.len())
+    if clock_pictures {
+        for k in 0..frames.len() {
+            ordinals.push(cin + frames[k] - at)
         }
-        let ok = true
-        for k in 0..ordinals.len() {
-            let o = ordinals[k]
-            if !(o >= 0 && o < count) { ok = false }
+    } else if pjson_has(clip, "ramp") {
+        let dur = pjson_get_i64(clip, "duration") ?? 0
+        let rmap = proj_ramp_map(clip, dur, rate, field)?
+        for k in 0..frames.len() {
+            ordinals.push(rat_floor(proj_ramp_at(rmap, frames[k] - at)?))
         }
-        proj_require(ok, field, "picture outside the EXR take")?
-        return ordinals
+    } else {
+        let speed = proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
+        for k in 0..frames.len() {
+            ordinals.push(proj_pic_rat_ordinal(cin, frames[k] - at, speed)?)
+        }
     }
-    let tl = proj_pic_timeline(src, field, .None)?
+    let ok = true
+    for k in 0..ordinals.len() {
+        let o = ordinals[k]
+        if !(o >= 0 && o < count) { ok = false }
+    }
+    proj_require(ok, field, "picture outside the EXR take")?
+    ordinals
+}
+
+/// Map output frames onto an already-probed movie PTS grid using project_plate_ns rounding.
+priv fn select_movie_pictures(clip: PJson, src: ProjMediaMetadata, starts: [u64], rate: Rational,
+    frames: [i64], field: str) -> Vec<i64> fails { ProjError } {
     let cin = pjson_get_i64(clip, "in") ?? 0
     let at = pjson_get_i64(clip, "at") ?? 0
     if (pjson_get_str(clip, "clock") ?? "time") == "pictures" {
@@ -338,7 +340,7 @@ priv fn proj_pic_select(clip: PJson, src: ProjMediaMetadata, rate: Rational, fra
         for k in 0..frames.len() {
             ordinals.push(cin + frames[k] - at)
         }
-        let limit = tl.starts.len().to_i64()
+        let limit = starts.len().to_i64()
         let ok = true
         for k in 0..ordinals.len() {
             let o = ordinals[k]
@@ -348,22 +350,41 @@ priv fn proj_pic_select(clip: PJson, src: ProjMediaMetadata, rate: Rational, fra
         return ordinals
     }
     let numerator = PROJ_PIC_NS * rate.den.to_u64()
+    let bias_ns = starts_pts_bias_ns(src, starts, rate)?
+    let ordinals = Vec.with_capacity<i64>(frames.len())
     if pjson_has(clip, "ramp") {
-        // Speed-ramp timestamp mapping to nanoseconds is not wired yet.
-        fail proj_delegate("picture ramp")
+        let dur = pjson_get_i64(clip, "duration") ?? 0
+        let rmap = proj_ramp_map(clip, dur, rate, field)?
+        let denominator = rate.num.to_u64()
+        for k in 0..frames.len() {
+            // Choose the held picture first, matching project_plate_ns across PTS boundaries.
+            let pic = rat_floor(proj_ramp_at(rmap, frames[k] - at)?)
+            let raw_ns = proj_pic_movie_ns(pic, numerator, denominator)?
+            let ns = if raw_ns >= 0 { std.i64.saturating_add(raw_ns, bias_ns) } else { raw_ns }
+            ordinals.push(proj_pic_bisect_right(starts, ns) - 1)
+        }
+        return ordinals
     }
     let speed = proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
     let origin = cin * speed.den
     let denominator = rate.num.to_u64() * speed.den.to_u64()
-    let bias_ns = starts_pts_bias_ns(src, tl.starts.view_of(), rate)?
-    let ordinals = Vec.with_capacity<i64>(frames.len())
     for k in 0..frames.len() {
         let base = origin + (frames[k] - at) * speed.num
         let raw_ns = proj_pic_movie_ns(base, numerator, denominator)?
         let ns = if raw_ns >= 0 { std.i64.saturating_add(raw_ns, bias_ns) } else { raw_ns }
-        ordinals.push(proj_pic_bisect_right(tl.starts.view_of(), ns) - 1)
+        ordinals.push(proj_pic_bisect_right(starts, ns) - 1)
     }
     ordinals
+}
+
+/// Same rounding sequence as project_plate_ns (plus quantized PTS bias), then zero-based video_ordinal.
+priv fn proj_pic_select(clip: PJson, src: ProjMediaMetadata, rate: Rational, frames: [i64], field: str)
+    -> Vec<i64> needs { std.sys.Fs, Host } fails { ProjError } {
+    if pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null) {
+        return select_exr_pictures(clip, src, rate, frames, field)?
+    }
+    let tl = proj_pic_timeline(src, field, .None)?
+    select_movie_pictures(clip, src, tl.starts.view_of(), rate, frames, field)?
 }
 
 /// Validate even in an offline package, without probing or opening any assets.
