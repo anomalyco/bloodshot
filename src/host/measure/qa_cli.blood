@@ -16,14 +16,17 @@ priv fn qa_usage_text() -> str {
     s.push("  --seam                 Compare last frame vs first frame for loop-seam continuity\n")
     s.push("  --join A.png:B.png     Compare two explicit frames across a cut or join\n")
     s.push("  --seam-out FILE.png    Write amplified diff PNG for --seam (or --join)\n")
-    s.push("  --flicker              Measure pairwise temporal flicker and single-frame patch pops\n")
+    s.push("  --flicker              Measure pairwise flicker, 2nd-order shimmer, and patch pops\n")
+    s.push("  --max-flicker F        Fail if flicker shimmer_mean exceeds F (0..255; requires --flicker)\n")
+    s.push("  --cuts F1,F2,...       0-based cut frame indices excluded from --flicker\n")
+    s.push("  --baseline FILE.json   Compare --flicker shimmer_mean against a prior qa --json report\n")
     s.push("  --audio FILE.wav       Run extended signal-level audio QA on a WAV file\n")
     s.push("  --spec-out FILE.png    Render spectrogram + waveform PNG for --audio\n")
     s.push("  --cues SPEC            Check A/V sync within +-150 ms: 't1,t2,...' or 'name:sec,...'\n")
     s.push("  --sections SPEC        Analyze named spans: 'name:start_s:end_s,...'\n")
     s.push("  --stem NAME=FILE.wav   Add a stem WAV for per-stem section/masking QA (repeatable)\n")
     s.push("  --chroma               Emit 12-bin normalized chroma (C..B) per section (or full audio)\n")
-    s.push("  --loop                 Treat audio as a seamless loop (check seam_delta, skip edge chops)\n")
+    s.push("  --loop                 Treat sequence as a seamless loop (audio seam and --flicker wrap)\n")
     s.push("  --loop-audio           Run detailed cyclic loop-seam QA (step, slope, RMS, xfade hint)\n")
     s.push("  --seam-wave-out FILE   Render zoomed loop-seam waveform PNG (requires --loop-audio)\n")
     s.push("  --allow-sof-cut        Allow intentional hard audio cut at start of file\n")
@@ -154,6 +157,10 @@ priv struct QaCliOptions {
     want_loop_audio: bool = false
     want_seam: bool = false
     want_flicker: bool = false
+    max_flicker: Option<f64> = .None
+    flicker_cuts: Vec<u64> = []
+    has_flicker_cuts: bool = false
+    baseline_path: str = ""
     join_pair: Option<(str, str)> = .None
     seam_out: str = ""
     spec_out: str = ""
@@ -205,6 +212,17 @@ priv fn parse_qa_args(args: Vec<str>) -> Option<QaCliOptions> fails { Error } {
             opts.seam_out = need_arg(args, mut i, a)?
         } else if a == "--flicker" {
             opts.want_flicker = true
+        } else if a == "--max-flicker" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < 0.0 {
+                fail err(ErrorKind.Cli, "--max-flicker must be a finite number >= 0")
+            }
+            opts.max_flicker = .Some(v)
+        } else if a == "--cuts" {
+            opts.flicker_cuts = img_deflicker_parse_cuts(need_arg(args, mut i, a)?)?
+            opts.has_flicker_cuts = true
+        } else if a == "--baseline" {
+            opts.baseline_path = need_arg(args, mut i, a)?
         } else if a == "--spec-out" {
             opts.spec_out = need_arg(args, mut i, a)?
         } else if a == "--seam-wave-out" {
@@ -273,6 +291,9 @@ priv fn validate_qa_options(mut opts: QaCliOptions) needs { std.sys.Fs } fails {
     }
     if (opts.want_seam || opts.want_flicker) && opts.frame_paths.len() < 2 {
         fail err(ErrorKind.Cli, "--seam and --flicker require at least 2 frames")
+    }
+    if (opts.max_flicker.is_some() || opts.has_flicker_cuts || opts.baseline_path.len() > 0) && !opts.want_flicker {
+        fail err(ErrorKind.Cli, "--max-flicker, --cuts, and --baseline require --flicker")
     }
     if opts.seam_out.len() > 0 && !opts.want_seam && opts.join_pair is .None {
         fail err(ErrorKind.Cli, "--seam-out requires --seam or --join A.png:B.png")
@@ -367,7 +388,18 @@ priv fn execute_qa_checks(opts: QaCliOptions) -> QaRunResults needs { std.sys.Fs
         out.join_text = qa_seam_summary("join", jr_rep, j_out)
     }
     if opts.want_flicker {
-        out.flicker_rep = .Some(qa_scan_flicker(opts.frame_paths.view_of())?)
+        let base_shimmer: Option<f64> = if opts.baseline_path.len() > 0 {
+            .Some(load_flicker_baseline(opts.baseline_path)?)
+        } else {
+            .None
+        }
+        let fopts = FlickerScanOptions {
+            is_loop: opts.acfg.is_loop,
+            cuts: opts.flicker_cuts.clone(),
+            max_flicker: opts.max_flicker,
+            baseline_shimmer: base_shimmer,
+        }
+        out.flicker_rep = .Some(qa_scan_flicker(opts.frame_paths.view_of(), fopts)?)
     }
     if opts.audio_path.len() > 0 {
         qa_run_audio(opts, frame_lumas.view_of(), mut out)?
@@ -455,7 +487,8 @@ priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Hos
             .None => (true, if opts.as_json { "null" } else { "" })
         }
         let loop_ok = match run.loop_rep { .Some(lr) => lr.ok, .None => true }
-        let passed = pic_ok && aud_ok && loop_ok
+        let flicker_ok = match run.flicker_rep { .Some(fr) => flicker_passed(fr), .None => true }
+        let passed = pic_ok && aud_ok && loop_ok && flicker_ok
         if opts.as_json {
             measure_stdout(format_qa_json(opts, run, passed, pic_out, aud_out))?
         } else {
@@ -581,5 +614,20 @@ test "qa.cli: validates args and emits JSON for audio and PNG frame sequences" {
         assert out_new.contains("\"seam\":{") && out_new.contains("\"join\":{")
         assert out_new.contains("\"flicker\":{\"pairs\":1") && out_new.contains("\"cues\":[")
         assert std.sys.Fs.exists(diff_png)? && std.sys.Fs.exists(wave_png)? && std.sys.Fs.exists(spec_png)?
+
+        assert run_qa_args(["--frames", root.clone(), "--max-flicker", "1.0"]) == 2u8
+        assert run_qa_args(["--frames", root.clone(), "--flicker", "--max-flicker", "-0.1"]) == 2u8
+        assert run_qa_args(["--frames", root.clone(), "--cuts", "1"]) == 2u8
+        let base_json = std.path.join_in(std.path.host_flavor(), out_dir, "base.json")
+        std.sys.write_text(base_json, out_new)?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_fl = run_qa_args([
+            "--frames", root.clone(), "--flicker", "--loop", "--max-flicker", "0.5",
+            "--baseline", base_json, "--json",
+        ])
+        let out_fl = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_fl == 0u8
+        assert out_fl.contains("\"flicker\":{\"pairs\":2")
+        assert out_fl.contains("\"looped\":true") && out_fl.contains("\"pct_change\":null")
     }
 }

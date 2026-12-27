@@ -1,0 +1,641 @@
+/// Streaming temporal-flicker and shimmer metrics for `qa --flicker`.
+///
+/// Combines the existing `check_flicker_pair` (raw/motion-compensated luma std) and
+/// `check_pops_rgba8` (single-frame patch pops) with deterministic RGB code-value (`0..255`)
+/// temporal metrics:
+/// - First-order adjacent-frame diff: mean, exact p99, and max RGB MAE (`/255`), plus overall
+///   and worst-pair PSNR (dB, peak `255`, capped at `120 dB` via `sq_psnr`).
+/// - Second-order temporal high-pass (shimmer/boiling): `|I[t] - 0.5 * (I[t-1] + I[t+1])|`
+///   averaged over RGB, separating smooth motion (low residual) from alternating noise/denoiser
+///   boiling (high residual), both full-frame and over an `8x8` tile grid (top 3 worst regions).
+/// - Optional `--loop` wrap (`last -> first`), `--cuts` exclusion, `--max-flicker` ceiling, and
+///   `--baseline` comparison against a prior `qa --flicker --json` report.
+///
+/// All items stay `priv` inside `namespace bloodshot`.
+namespace bloodshot
+
+priv const FLICKER_GRID_MAX: u64 = 8
+priv const FLICKER_TOP_REGIONS: u64 = 3
+priv const FLICKER_MAE_BINS: u64 = 766      // |dr| + |dg| + |db| in 0..=765
+priv const FLICKER_SHIMMER_BINS: u64 = 1531 // sum_c |2*curr_c - prev_c - next_c| in 0..=1530
+
+/// One worst-shimmering spatial tile tagged with its peak-shimmer frame.
+@derive(Copy)
+priv struct FlickerRegion {
+    priv x: u32
+    priv y: u32
+    priv w: u32
+    priv h: u32
+    priv frame: u64
+    priv score: f64
+    priv mean_mae: f64
+}
+
+/// Delta against a prior `qa --flicker --json` report's `shimmer_mean`.
+@derive(Copy)
+priv struct FlickerBaseline {
+    priv shimmer_mean: f64
+    priv delta: f64
+    priv pct_change: Option<f64>
+}
+
+priv fn compare_flicker_baseline(previous: f64, current: f64) -> FlickerBaseline {
+    let delta = current - previous
+    let pct_change: Option<f64> = if previous > 1.0e-12 {
+        .Some(100.0 * delta / previous)
+    } else {
+        .None
+    }
+    FlickerBaseline { shimmer_mean: previous, delta, pct_change }
+}
+
+priv fn parse_flicker_baseline(text: str, label: str) -> f64 fails { Error } {
+    let root = mj_decode(text)?
+    let target: std.json.Value = try {
+        root.get("flicker")?
+    } catch {
+        NotFound => root
+    }
+    let field = try {
+        target.get("shimmer_mean")?
+    } catch {
+        NotFound => fail err(ErrorKind.Cli, "baseline '$label' is missing flicker.shimmer_mean")
+    }
+    let v = mj_as_num(field)?
+    if v < 0.0 {
+        fail err(ErrorKind.Cli, "baseline '$label' has negative flicker.shimmer_mean")
+    }
+    v
+}
+
+priv fn load_flicker_baseline(path: str) -> f64 needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read baseline '$path'")
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "baseline '$path' is not valid UTF-8")
+    }
+    parse_flicker_baseline(text, path)?
+}
+
+/// Options controlling a `qa --flicker` scan.
+priv struct FlickerScanOptions {
+    priv is_loop: bool = false
+    priv cuts: Vec<u64> = []
+    priv max_flicker: Option<f64> = .None
+    priv baseline_shimmer: Option<f64> = .None
+}
+
+priv fn FlickerScanOptions.is_cut(opts: FlickerScanOptions, frame_idx: u64) -> bool {
+    for i in 0..opts.cuts.len() {
+        if opts.cuts[i] == frame_idx { return true }
+    }
+    false
+}
+
+/// Aggregated temporal flicker, shimmer, and single-frame pop metrics over a frame sequence.
+priv struct QaFlickerSummary {
+    priv pairs: u64
+    priv mean_raw_std: f64
+    priv max_raw_std: f64
+    priv mean_comp_std: f64
+    priv max_comp_std: f64
+    priv max_blur3_std: f64
+    priv max_blur8_std: f64
+    priv worst_pair_index: u64
+    priv triples: u64
+    priv total_pops: u64
+    priv max_pop_ratio: f64
+    priv max_pop_luma_delta: f64
+    priv max_pop_rgb_delta: f64
+    priv worst_pop_frame: u64
+    priv worst_pop_gx: u32
+    priv worst_pop_gy: u32
+    priv looped: bool = false
+    priv skipped_cuts: u64 = 0
+    priv mean_mae: f64 = 0.0
+    priv p99_mae: f64 = 0.0
+    priv max_mae: f64 = 0.0
+    priv psnr_db: f64 = 120.0
+    priv min_psnr_db: f64 = 120.0
+    priv shimmer_mean: f64 = 0.0
+    priv shimmer_p99: f64 = 0.0
+    priv shimmer_max: f64 = 0.0
+    priv worst_shimmer_frame: u64 = 0
+    priv worst_tile_shimmer: f64 = 0.0
+    priv grid_cols: u32 = 0u32
+    priv grid_rows: u32 = 0u32
+    priv worst_regions: Vec<FlickerRegion> = []
+    priv max_flicker: Option<f64> = .None
+    priv baseline: Option<FlickerBaseline> = .None
+}
+
+priv fn flicker_passed(f: QaFlickerSummary) -> bool {
+    match f.max_flicker {
+        .Some(cap) => f.shimmer_mean <= cap
+        .None => true
+    }
+}
+
+/// Bounded-memory accumulator for pairwise and triple temporal-flicker metrics.
+priv struct FlickerAccumulator {
+    priv width: u32
+    priv height: u32
+    priv grid_cols: u64
+    priv grid_rows: u64
+    priv pairs: u64
+    priv skipped_cuts: u64
+    priv sum_raw: f64
+    priv max_raw: f64
+    priv sum_comp: f64
+    priv max_comp: f64
+    priv max_blur3: f64
+    priv max_blur8: f64
+    priv worst_pair: u64
+    priv sum_mae: f64
+    priv max_mae: f64
+    priv sum_mse: f64
+    priv min_psnr_db: f64
+    priv mae_pixels: u64
+    priv mae_hist: Vec<u64>
+    priv triples: u64
+    priv total_pops: u64
+    priv max_pop_ratio: f64
+    priv max_pop_ld: f64
+    priv max_pop_rd: f64
+    priv worst_pop_frame: u64
+    priv worst_gx: u32
+    priv worst_gy: u32
+    priv sum_shimmer: f64
+    priv max_shimmer: f64
+    priv worst_shimmer_frame: u64
+    priv shimmer_pixels: u64
+    priv shimmer_hist: Vec<u64>
+    priv tile_best: Vec<FlickerRegion>
+}
+
+priv fn FlickerAccumulator.new(width: u32, height: u32) -> FlickerAccumulator {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let gx = std.num.min(FLICKER_GRID_MAX, wu)
+    let gy = std.num.min(FLICKER_GRID_MAX, hu)
+    let tile_best: Vec<FlickerRegion> = Vec.with_capacity(gx * gy)
+    for ty in 0..gy {
+        let y0 = (ty * hu) / gy
+        let y1 = ((ty + 1) * hu) / gy
+        for tx in 0..gx {
+            let x0 = (tx * wu) / gx
+            let x1 = ((tx + 1) * wu) / gx
+            tile_best.push(FlickerRegion {
+                x: x0.to_u32(),
+                y: y0.to_u32(),
+                w: (x1 - x0).to_u32(),
+                h: (y1 - y0).to_u32(),
+                frame: 0,
+                score: 0.0,
+                mean_mae: 0.0,
+            })
+        }
+    }
+    FlickerAccumulator {
+        width,
+        height,
+        grid_cols: gx,
+        grid_rows: gy,
+        pairs: 0,
+        skipped_cuts: 0,
+        sum_raw: 0.0,
+        max_raw: 0.0,
+        sum_comp: 0.0,
+        max_comp: 0.0,
+        max_blur3: 0.0,
+        max_blur8: 0.0,
+        worst_pair: 0,
+        sum_mae: 0.0,
+        max_mae: 0.0,
+        sum_mse: 0.0,
+        min_psnr_db: SQ_PSNR_CAP_DB.to_f64(),
+        mae_pixels: 0,
+        mae_hist: Vec.filled(FLICKER_MAE_BINS, 0u64),
+        triples: 0,
+        total_pops: 0,
+        max_pop_ratio: 0.0,
+        max_pop_ld: 0.0,
+        max_pop_rd: 0.0,
+        worst_pop_frame: 0,
+        worst_gx: 0u32,
+        worst_gy: 0u32,
+        sum_shimmer: 0.0,
+        max_shimmer: 0.0,
+        worst_shimmer_frame: 0,
+        shimmer_pixels: 0,
+        shimmer_hist: Vec.filled(FLICKER_SHIMMER_BINS, 0u64),
+        tile_best: move tile_best,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn FlickerAccumulator.abs_diff(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn FlickerAccumulator.highpass2(prev: u8, curr: u8, next: u8) -> u64 {
+    let two_c = curr.to_u64() * 2
+    let pn = prev.to_u64() + next.to_u64()
+    if two_c >= pn { two_c - pn } else { pn - two_c }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn FlickerAccumulator.hist_p99(hist: [u64], total: u64, scale: f64) -> f64 {
+    if total == 0 { return 0.0 }
+    // Exact ceil(0.99 * total) without intermediate multiplication overflow.
+    let target = total - total / 100
+    let cum: u64 = 0
+    for b in 0..hist.len() {
+        cum += hist[b]
+        if cum >= target { return b.to_f64() / scale }
+    }
+    (hist.len() - 1).to_f64() / scale
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn FlickerAccumulator.region_before(a: FlickerRegion, b: FlickerRegion) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.frame != b.frame { return a.frame < b.frame }
+    if a.y != b.y { return a.y < b.y }
+    a.x < b.x
+}
+
+priv fn FlickerAccumulator.push_pair(mut acc: FlickerAccumulator, a: [u8], b: [u8], pair_index: u64) {
+    let none_mv: Option<[f32]> = .None
+    let fr = check_flicker_pair(a, b, acc.width, acc.height, none_mv)
+    let rs = fr.raw_std.to_f64()
+    let cs = fr.comp_std.to_f64()
+    let b3 = fr.blur3_std.to_f64()
+    let b8 = fr.blur8_std.to_f64()
+    acc.sum_raw += rs
+    acc.sum_comp += cs
+    if rs > acc.max_raw { acc.max_raw = rs }
+    if cs > acc.max_comp {
+        acc.max_comp = cs
+        acc.worst_pair = pair_index
+    }
+    if b3 > acc.max_blur3 { acc.max_blur3 = b3 }
+    if b8 > acc.max_blur8 { acc.max_blur8 = b8 }
+
+    let n = acc.width.to_u64() * acc.height.to_u64()
+    if n > 0 && a.len() >= n * 4 && b.len() >= n * 4 {
+        let sum_abs: u64 = 0
+        let sum_sq: u64 = 0
+        for p in 0..n {
+            let o = p * 4
+            let dr = FlickerAccumulator.abs_diff(a[o], b[o])
+            let dg = FlickerAccumulator.abs_diff(a[o + 1], b[o + 1])
+            let db = FlickerAccumulator.abs_diff(a[o + 2], b[o + 2])
+            let s = dr + dg + db
+            acc.mae_hist[s] += 1
+            sum_abs += s
+            sum_sq += dr * dr + dg * dg + db * db
+        }
+        let ch = (n * 3).to_f64()
+        let pair_mae = sum_abs.to_f64() / ch
+        let pair_mse = sum_sq.to_f64() / ch
+        let pair_psnr = sq_psnr(pair_mse, 255.0).to_f64()
+        acc.sum_mae += pair_mae
+        acc.sum_mse += pair_mse
+        if pair_mae > acc.max_mae { acc.max_mae = pair_mae }
+        if pair_psnr < acc.min_psnr_db { acc.min_psnr_db = pair_psnr }
+        acc.mae_pixels += n
+    }
+    acc.pairs += 1
+}
+
+priv fn FlickerAccumulator.push_triple(mut acc: FlickerAccumulator, prev: [u8], curr: [u8], next: [u8], center_frame: u64) {
+    let pr = check_pops_rgba8(prev, curr, next, acc.width, acc.height, 0u32, 0u32)
+    acc.triples += 1
+    acc.total_pops += pr.pop_count
+    let ratio = pr.max_ratio.to_f64()
+    let ld = pr.max_luma_delta.to_f64()
+    let rd = pr.max_rgb_delta.to_f64()
+    if ratio > acc.max_pop_ratio || (ratio == acc.max_pop_ratio && ratio > 0.0 && center_frame < acc.worst_pop_frame) {
+        acc.max_pop_ratio = ratio
+        acc.worst_pop_frame = center_frame
+        acc.worst_gx = pr.worst_gx
+        acc.worst_gy = pr.worst_gy
+    }
+    if ld > acc.max_pop_ld { acc.max_pop_ld = ld }
+    if rd > acc.max_pop_rd { acc.max_pop_rd = rd }
+
+    let wu = acc.width.to_u64()
+    let hu = acc.height.to_u64()
+    let n = wu * hu
+    if n == 0 || prev.len() < n * 4 || curr.len() < n * 4 || next.len() < n * 4 {
+        return
+    }
+    let frame_hp2: u64 = 0
+    for ti in 0..acc.tile_best.len() {
+        let tile = acc.tile_best[ti]
+        let x0 = tile.x.to_u64()
+        let y0 = tile.y.to_u64()
+        let x1 = x0 + tile.w.to_u64()
+        let y1 = y0 + tile.h.to_u64()
+        let tile_hp2: u64 = 0
+        let tile_d1: u64 = 0
+        for y in y0..y1 {
+            let row = y * wu
+            for x in x0..x1 {
+                let o = (row + x) * 4
+                let r0 = prev[o]
+                let g0 = prev[o + 1]
+                let b0 = prev[o + 2]
+                let r1 = curr[o]
+                let g1 = curr[o + 1]
+                let b1 = curr[o + 2]
+                let r2 = next[o]
+                let g2 = next[o + 1]
+                let b2 = next[o + 2]
+                let hp2 = FlickerAccumulator.highpass2(r0, r1, r2)
+                    + FlickerAccumulator.highpass2(g0, g1, g2)
+                    + FlickerAccumulator.highpass2(b0, b1, b2)
+                acc.shimmer_hist[hp2] += 1
+                tile_hp2 += hp2
+                tile_d1 += FlickerAccumulator.abs_diff(r1, r0)
+                    + FlickerAccumulator.abs_diff(g1, g0)
+                    + FlickerAccumulator.abs_diff(b1, b0)
+                    + FlickerAccumulator.abs_diff(r2, r1)
+                    + FlickerAccumulator.abs_diff(g2, g1)
+                    + FlickerAccumulator.abs_diff(b2, b1)
+            }
+        }
+        frame_hp2 += tile_hp2
+        let denom = 6.0 * ((x1 - x0) * (y1 - y0)).to_f64()
+        let score = tile_hp2.to_f64() / denom
+        if score > 0.0 && (score > tile.score || (score == tile.score && center_frame < tile.frame)) {
+            acc.tile_best[ti] = FlickerRegion {
+                frame: center_frame,
+                score,
+                mean_mae: tile_d1.to_f64() / denom,
+                ..tile
+            }
+        }
+    }
+    let frame_shimmer = frame_hp2.to_f64() / (6.0 * n.to_f64())
+    acc.sum_shimmer += frame_shimmer
+    if frame_shimmer > acc.max_shimmer
+        || (frame_shimmer == acc.max_shimmer && frame_shimmer > 0.0 && center_frame < acc.worst_shimmer_frame) {
+        acc.max_shimmer = frame_shimmer
+        acc.worst_shimmer_frame = center_frame
+    }
+    acc.shimmer_pixels += n
+}
+
+priv fn FlickerAccumulator.finish(acc: FlickerAccumulator, opts: FlickerScanOptions) -> QaFlickerSummary {
+    let inv_p = if acc.pairs > 0 { 1.0 / acc.pairs.to_f64() } else { 0.0 }
+    let inv_t = if acc.triples > 0 { 1.0 / acc.triples.to_f64() } else { 0.0 }
+    let cap_db = SQ_PSNR_CAP_DB.to_f64()
+    let psnr_db = if acc.pairs > 0 {
+        sq_psnr(acc.sum_mse * inv_p, 255.0).to_f64()
+    } else {
+        cap_db
+    }
+    let min_psnr_db = if acc.pairs > 0 { acc.min_psnr_db } else { cap_db }
+
+    let ranked: Vec<FlickerRegion> = []
+    for i in 0..acc.tile_best.len() {
+        let r = acc.tile_best[i]
+        if r.score > 0.0 { ranked.push(r) }
+    }
+    for i in 1..ranked.len() {
+        let key = ranked[i]
+        let j = i
+        while j > 0 && FlickerAccumulator.region_before(key, ranked[j - 1]) {
+            ranked[j] = ranked[j - 1]
+            j -= 1
+        }
+        ranked[j] = key
+    }
+    let keep = std.num.min(FLICKER_TOP_REGIONS, ranked.len())
+    let worst_regions: Vec<FlickerRegion> = Vec.with_capacity(keep)
+    for i in 0..keep { worst_regions.push(ranked[i]) }
+    let worst_tile = if worst_regions.len() > 0 { worst_regions[0].score } else { 0.0 }
+    let shimmer_mean = acc.sum_shimmer * inv_t
+    let baseline: Option<FlickerBaseline> = match opts.baseline_shimmer {
+        .Some(prev) => .Some(compare_flicker_baseline(prev, shimmer_mean))
+        .None => .None
+    }
+
+    QaFlickerSummary {
+        pairs: acc.pairs,
+        mean_raw_std: acc.sum_raw * inv_p,
+        max_raw_std: acc.max_raw,
+        mean_comp_std: acc.sum_comp * inv_p,
+        max_comp_std: acc.max_comp,
+        max_blur3_std: acc.max_blur3,
+        max_blur8_std: acc.max_blur8,
+        worst_pair_index: acc.worst_pair,
+        triples: acc.triples,
+        total_pops: acc.total_pops,
+        max_pop_ratio: acc.max_pop_ratio,
+        max_pop_luma_delta: acc.max_pop_ld,
+        max_pop_rgb_delta: acc.max_pop_rd,
+        worst_pop_frame: acc.worst_pop_frame,
+        worst_pop_gx: acc.worst_gx,
+        worst_pop_gy: acc.worst_gy,
+        looped: opts.is_loop,
+        skipped_cuts: acc.skipped_cuts,
+        mean_mae: acc.sum_mae * inv_p,
+        p99_mae: FlickerAccumulator.hist_p99(acc.mae_hist.view_of(), acc.mae_pixels, 3.0),
+        max_mae: acc.max_mae,
+        psnr_db,
+        min_psnr_db,
+        shimmer_mean,
+        shimmer_p99: FlickerAccumulator.hist_p99(acc.shimmer_hist.view_of(), acc.shimmer_pixels, 6.0),
+        shimmer_max: acc.max_shimmer,
+        worst_shimmer_frame: acc.worst_shimmer_frame,
+        worst_tile_shimmer: worst_tile,
+        grid_cols: acc.grid_cols.to_u32(),
+        grid_rows: acc.grid_rows.to_u32(),
+        worst_regions: move worst_regions,
+        max_flicker: opts.max_flicker,
+        baseline,
+    }
+}
+
+/// Evaluates an in-memory sequence of tightly packed RGBA8 frames with the same cut and loop
+/// rules as `qa_scan_flicker`.
+priv fn scan_flicker_rgba(
+    frames: [Vec<u8>], width: u32, height: u32, opts: FlickerScanOptions,
+) -> QaFlickerSummary {
+    let acc = FlickerAccumulator.new(width, height)
+    let n = frames.len()
+    if n < 2 { return acc.finish(opts) }
+    for i in 1..n {
+        if opts.is_cut(i) {
+            acc.skipped_cuts += 1
+        } else {
+            acc.push_pair(frames[i - 1].view_of(), frames[i].view_of(), i - 1)
+        }
+        if i >= 2 && !opts.is_cut(i - 1) && !opts.is_cut(i) {
+            acc.push_triple(frames[i - 2].view_of(), frames[i - 1].view_of(), frames[i].view_of(), i - 1)
+        }
+    }
+    if opts.is_loop {
+        if opts.is_cut(0) {
+            acc.skipped_cuts += 1
+        } else {
+            acc.push_pair(frames[n - 1].view_of(), frames[0].view_of(), n - 1)
+        }
+        if n >= 3 {
+            if !opts.is_cut(n - 1) && !opts.is_cut(0) {
+                acc.push_triple(frames[n - 2].view_of(), frames[n - 1].view_of(), frames[0].view_of(), n - 1)
+            }
+            if !opts.is_cut(0) && !opts.is_cut(1) {
+                acc.push_triple(frames[n - 1].view_of(), frames[0].view_of(), frames[1].view_of(), 0)
+            }
+        }
+    }
+    acc.finish(opts)
+}
+
+/// Streams `paths` with a bounded 3-frame sliding window (plus the first 1-2 frames when
+/// `opts.is_loop` is set) to compute pairwise flicker, second-order shimmer, and triple pops.
+priv fn qa_scan_flicker(paths: [str], opts: FlickerScanOptions) -> QaFlickerSummary
+    needs { Host } fails { Error } {
+    let n = paths.len()
+    let first = decode_image_rgba(paths[0])?
+    let w = first.width
+    let h = first.height
+    let acc = FlickerAccumulator.new(w, h)
+    let first_rgba: Vec<u8> = if opts.is_loop { first.rgba.clone() } else { [] }
+    let second_rgba: Vec<u8> = []
+    let prev: Vec<u8> = []
+    let curr = move first.rgba
+
+    for i in 1..n {
+        let dec = decode_image_rgba(paths[i])?
+        if dec.width != w || dec.height != h {
+            fail err(
+                ErrorKind.Verify,
+                "frame '${paths[i]}' is ${dec.width}x${dec.height}, expected ${w}x${h}"
+            )
+        }
+        let next = move dec.rgba
+        if opts.is_loop && i == 1 && n >= 3 {
+            second_rgba = next.clone()
+        }
+        if opts.is_cut(i) {
+            acc.skipped_cuts += 1
+        } else {
+            acc.push_pair(curr.view_of(), next.view_of(), i - 1)
+        }
+        if i >= 2 && !opts.is_cut(i - 1) && !opts.is_cut(i) {
+            acc.push_triple(prev.view_of(), curr.view_of(), next.view_of(), i - 1)
+        }
+        prev = move curr
+        curr = move next
+    }
+    if opts.is_loop && n >= 2 {
+        if opts.is_cut(0) {
+            acc.skipped_cuts += 1
+        } else {
+            acc.push_pair(curr.view_of(), first_rgba.view_of(), n - 1)
+        }
+        if n >= 3 {
+            if !opts.is_cut(n - 1) && !opts.is_cut(0) {
+                acc.push_triple(prev.view_of(), curr.view_of(), first_rgba.view_of(), n - 1)
+            }
+            if !opts.is_cut(0) && !opts.is_cut(1) {
+                acc.push_triple(curr.view_of(), first_rgba.view_of(), second_rgba.view_of(), 0)
+            }
+        }
+    }
+    acc.finish(opts)
+}
+
+priv fn qa_flicker_json(f: QaFlickerSummary) -> str {
+    let s: str = "{\"pairs\":${f.pairs}"
+    s.push(",\"mean_raw_std\":${ff(f.mean_raw_std, 5u32)}")
+    s.push(",\"max_raw_std\":${ff(f.max_raw_std, 5u32)}")
+    s.push(",\"mean_comp_std\":${ff(f.mean_comp_std, 5u32)}")
+    s.push(",\"max_comp_std\":${ff(f.max_comp_std, 5u32)}")
+    s.push(",\"max_blur3_std\":${ff(f.max_blur3_std, 5u32)}")
+    s.push(",\"max_blur8_std\":${ff(f.max_blur8_std, 5u32)}")
+    s.push(",\"worst_pair_index\":${f.worst_pair_index}")
+    s.push(",\"triples\":${f.triples},\"total_pops\":${f.total_pops}")
+    s.push(",\"max_pop_ratio\":${ff(f.max_pop_ratio, 3u32)}")
+    s.push(",\"max_pop_luma_delta\":${ff(f.max_pop_luma_delta, 4u32)}")
+    s.push(",\"max_pop_rgb_delta\":${ff(f.max_pop_rgb_delta, 4u32)}")
+    s.push(",\"worst_pop_frame\":${f.worst_pop_frame}")
+    s.push(",\"worst_pop_gx\":${f.worst_pop_gx},\"worst_pop_gy\":${f.worst_pop_gy}")
+    s.push(",\"looped\":${f.looped},\"skipped_cuts\":${f.skipped_cuts}")
+    s.push(",\"mean_mae\":${ff(f.mean_mae, 4u32)}")
+    s.push(",\"p99_mae\":${ff(f.p99_mae, 4u32)}")
+    s.push(",\"max_mae\":${ff(f.max_mae, 4u32)}")
+    s.push(",\"psnr_db\":${ff(f.psnr_db, 2u32)}")
+    s.push(",\"min_psnr_db\":${ff(f.min_psnr_db, 2u32)}")
+    s.push(",\"shimmer_mean\":${ff(f.shimmer_mean, 4u32)}")
+    s.push(",\"shimmer_p99\":${ff(f.shimmer_p99, 4u32)}")
+    s.push(",\"shimmer_max\":${ff(f.shimmer_max, 4u32)}")
+    s.push(",\"worst_shimmer_frame\":${f.worst_shimmer_frame}")
+    s.push(",\"worst_tile_shimmer\":${ff(f.worst_tile_shimmer, 4u32)}")
+    s.push(",\"grid\":{\"cols\":${f.grid_cols},\"rows\":${f.grid_rows}}")
+    s.push(",\"worst_regions\":[")
+    for i in 0..f.worst_regions.len() {
+        if i > 0 { s.push(",") }
+        let r = f.worst_regions[i]
+        s.push("{\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h},\"frame\":${r.frame}")
+        s.push(",\"score\":${ff(r.score, 4u32)},\"mean_mae\":${ff(r.mean_mae, 4u32)}}")
+    }
+    s.push("]")
+    if f.max_flicker is .Some(cap) {
+        s.push(",\"max_flicker\":${ff(cap, 4u32)},\"passed\":${flicker_passed(f)}")
+    }
+    if f.baseline is .Some(b) {
+        s.push(",\"baseline\":{\"shimmer_mean\":${ff(b.shimmer_mean, 4u32)},\"delta\":${ff(b.delta, 4u32)},\"pct_change\":")
+        match b.pct_change {
+            .Some(pct) => s.push(ff(pct, 2u32))
+            .None => s.push("null")
+        }
+        s.push("}")
+    }
+    s.push("}")
+    s
+}
+
+priv fn qa_flicker_summary(f: QaFlickerSummary) -> str {
+    let mae = ff(f.mean_mae, 3u32)
+    let p99 = ff(f.p99_mae, 3u32)
+    let psnr = ff(f.psnr_db, 2u32)
+    let sh = ff(f.shimmer_mean, 3u32)
+    let shp = ff(f.shimmer_p99, 3u32)
+    let shm = ff(f.shimmer_max, 3u32)
+    let wt = ff(f.worst_tile_shimmer, 3u32)
+    let mr = ff(f.max_raw_std, 4u32)
+    let mc = ff(f.max_comp_std, 4u32)
+    let pr = ff(f.max_pop_ratio, 2u32)
+    let s: str = "flicker: pairs=${f.pairs} mae=${mae}/255 p99=${p99}/255 psnr=${psnr}dB"
+    s.push(" shimmer=${sh}/255 (p99=${shp} max=${shm} f${f.worst_shimmer_frame}) worst_tile=${wt}/255")
+    s.push(" max_raw=$mr max_comp=$mc (pair ${f.worst_pair_index}) pops=${f.total_pops} max_ratio=$pr")
+    if f.looped { s.push(" loop=true") }
+    if f.skipped_cuts > 0 { s.push(" skipped_cuts=${f.skipped_cuts}") }
+    if f.max_flicker is .Some(cap) {
+        let cs = ff(cap, 3u32)
+        if flicker_passed(f) { s.push(" [OK <= $cs]") } else { s.push(" [FAIL > $cs]") }
+    }
+    for i in 0..f.worst_regions.len() {
+        let r = f.worst_regions[i]
+        s.push("\n  worst_region[$i]: x=${r.x} y=${r.y} w=${r.w} h=${r.h} frame=${r.frame}")
+        s.push(" score=${ff(r.score, 3u32)}/255 mae=${ff(r.mean_mae, 3u32)}/255")
+    }
+    if f.baseline is .Some(b) {
+        let sign = if b.delta > 0.0 { "+" } else { "" }
+        let pct_str = match b.pct_change {
+            .Some(pct) => {
+                let ps = if pct > 0.0 { "+" } else { "" }
+                "${ps}${ff(pct, 2u32)}%"
+            }
+            .None => "n/a"
+        }
+        s.push("\n  baseline: shimmer=${ff(b.shimmer_mean, 3u32)} -> $sh (delta=${sign}${ff(b.delta, 3u32)}, $pct_str)")
+    }
+    s
+}
