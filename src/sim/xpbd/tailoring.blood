@@ -1,0 +1,502 @@
+/// Shutter-coherent cloth tailoring for `Mesh3D` and `XpbdWorld`:
+/// mid-surface render-shell thickening with optional rounded rolled hems
+/// (`Mesh3D.tailored_cloth`), weighted/stiffened border-band hems
+/// (`XpbdWorld.weight_hem`), and an isotropic staggered-hex rectangular cloth
+/// sheet builder (`XpbdWorld.add_cloth_isotropic`).
+///
+/// Boundary detection and rim emission depend strictly on vertex-index topology
+/// (never on spatial welding or triangle area), so open and close shutter poses
+/// sharing an index buffer always produce identical vertex counts and indices for
+/// `Geometry3D.shutter_mesh`. All spatial quantities use SI metres (Y-up).
+namespace bloodshot
+
+priv const TAILOR_MAX_RIM_SEGMENTS: u32 = 6u32
+
+/// Render-shell thickness and optional rolled-hem profile for `Mesh3D.tailored_cloth` (16 bytes, `Copy`).
+@derive(Copy)
+pub struct ClothTailorSpec {
+    /// Full mid-surface shell thickness (m; e.g. `0.0002` silk, `0.001` canvas, `0.0018` velvet).
+    pub thickness: f32 = 0.001
+    /// Inward geodesic width of the rolled/double-folded hem band from open edges (m; `0` disables).
+    pub hem_width: f32 = 0.0
+    /// Full shell thickness at open boundary edges (m; clamped to `>= thickness` when `hem_width > 0`).
+    pub hem_thickness: f32 = 0.0
+    /// Semicircular profile segments wrapping each open boundary edge (`1` flat, `2..=6` rounded).
+    pub rim_segments: u32 = 3u32
+}
+
+/// Border-band mass and bending-compliance scaling for `XpbdWorld.weight_hem` (12 bytes, `Copy`).
+@derive(Copy)
+pub struct ClothHemSpec {
+    /// Inward geodesic width of the hem band from open boundary edges (m; `<= 0` is a no-op).
+    pub width: f32 = 0.02
+    /// Multiplier applied to particle mass inside the hem band (e.g. `2.0`–`3.0` for a folded hem).
+    pub mass_scale: f32 = 2.0
+    /// Multiplier applied to dihedral bend compliance inside the hem band (`< 1.0` stiffens).
+    pub bend_scale: f32 = 0.25
+}
+
+/// Index-topology open boundary of a triangle mesh (shared by shell tailoring and hem weighting).
+priv struct HemTopology {
+    priv edges: Vec<(u32, u32)>
+    priv is_boundary: Vec<bool>
+}
+
+priv fn HemTopology.build(nv: u64, indices: [u32]) -> HemTopology {
+    let n_tri = indices.len() / 3
+    let directed = Set.new<u64>()
+    for t in 0..n_tri {
+        let i0 = indices[3 * t]
+        let i1 = indices[3 * t + 1]
+        let i2 = indices[3 * t + 2]
+        if i0 == i1 || i1 == i2 || i2 == i0 { continue }
+        let _ = directed.insert(directed_edge_key(i0, i1))
+        let _ = directed.insert(directed_edge_key(i1, i2))
+        let _ = directed.insert(directed_edge_key(i2, i0))
+    }
+    let edges: Vec<(u32, u32)> = []
+    let seen = Set.new<u64>()
+    let is_boundary = Vec.filled<bool>(nv, false)
+    for t in 0..n_tri {
+        let tri = [indices[3 * t], indices[3 * t + 1], indices[3 * t + 2]]
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] { continue }
+        for k in 0..3 {
+            let a = tri[k]
+            let b = tri[(k + 1) % 3]
+            if directed.contains(directed_edge_key(b, a)) { continue }
+            if seen.insert(directed_edge_key(a, b)) {
+                edges.push((a, b))
+                is_boundary[a.to_u64()] = true
+                is_boundary[b.to_u64()] = true
+            }
+        }
+    }
+    HemTopology { edges, is_boundary }
+}
+
+/// Deterministic shortest edge-path distance from open boundary vertices, pruned at `max_dist`.
+/// Vertices farther than `max_dist` (or disconnected from any boundary) receive `max_dist + 1.0`.
+priv fn HemTopology.distances(topo: HemTopology, positions: [V3], indices: [u32], max_dist: f32) -> Vec<f32> {
+    let nv = positions.len()
+    let far = max_dist + 1.0
+    let dist = Vec.filled<f32>(nv, far)
+    if nv == 0 || topo.edges.is_empty() || !(max_dist > 0.0) { return dist }
+
+    let n_tri = indices.len() / 3
+    let deg = Vec.filled<u64>(nv, 0)
+    for t in 0..n_tri {
+        let i0 = indices[3 * t].to_u64()
+        let i1 = indices[3 * t + 1].to_u64()
+        let i2 = indices[3 * t + 2].to_u64()
+        if i0 == i1 || i1 == i2 || i2 == i0 { continue }
+        deg[i0] += 2
+        deg[i1] += 2
+        deg[i2] += 2
+    }
+    let offsets = Vec.filled<u64>(nv + 1, 0)
+    for i in 0..nv { offsets[i + 1] = offsets[i] + deg[i] }
+    let cursor = offsets.clone()
+    let neighbors = Vec.filled<u32>(offsets[nv], 0u32)
+    for t in 0..n_tri {
+        let a = indices[3 * t]
+        let b = indices[3 * t + 1]
+        let c = indices[3 * t + 2]
+        if a == b || b == c || c == a { continue }
+        for (u, v) in [(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)] {
+            let ui = u.to_u64()
+            neighbors[cursor[ui]] = v
+            cursor[ui] += 1
+        }
+    }
+
+    let queue: Vec<u32> = []
+    let in_queue = Vec.filled<bool>(nv, false)
+    for i in 0..nv {
+        if topo.is_boundary[i] {
+            dist[i] = 0.0
+            in_queue[i] = true
+            queue.push(i.to_u32())
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head].to_u64()
+        head += 1
+        in_queue[u] = false
+        let du = dist[u]
+        if du >= max_dist { continue }
+        let pu = positions[u]
+        for k in offsets[u]..offsets[u + 1] {
+            let v = neighbors[k].to_u64()
+            let elen = pu.distance(positions[v])
+            if !(elen >= 0.0) || !std.f32.is_finite(elen) { continue }
+            let nd = du + elen
+            if nd <= max_dist && nd < dist[v] {
+                dist[v] = nd
+                if !in_queue[v] {
+                    in_queue[v] = true
+                    queue.push(v.to_u32())
+                }
+            }
+        }
+    }
+    dist
+}
+
+/// Area-weighted smooth vertex normals accumulated in `f64` with per-vertex unit fallback.
+priv fn HemTopology.smooth_normals(positions: [V3], indices: [u32], fallback: [V3], flip: bool) -> Vec<V3> {
+    let nv = positions.len()
+    let ax = Vec.filled<f64>(nv, 0.0)
+    let ay = Vec.filled<f64>(nv, 0.0)
+    let az = Vec.filled<f64>(nv, 0.0)
+    let sign = if flip { -1.0 } else { 1.0 }
+    for t in 0..(indices.len() / 3) {
+        let i0 = indices[3 * t].to_u64()
+        let i1 = indices[3 * t + 1].to_u64()
+        let i2 = indices[3 * t + 2].to_u64()
+        if i0 == i1 || i1 == i2 || i2 == i0 { continue }
+        let (cx, cy, cz) = triangle_cross_f64(positions[i0], positions[i1], positions[i2])
+        if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) { continue }
+        let (sx, sy, sz) = (cx * sign, cy * sign, cz * sign)
+        ax[i0] += sx
+        ay[i0] += sy
+        az[i0] += sz
+        ax[i1] += sx
+        ay[i1] += sy
+        az[i1] += sz
+        ax[i2] += sx
+        ay[i2] += sy
+        az[i2] += sz
+    }
+    let out = Vec.with_capacity<V3>(nv)
+    let default_up = if flip { v3(0.0, -1.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    for i in 0..nv {
+        let len = std.f64.sqrt(ax[i] * ax[i] + ay[i] * ay[i] + az[i] * az[i])
+        if len > 1.0e-20 && std.f64.is_finite(len) {
+            out.push(v3((ax[i] / len).to_f32(), (ay[i] / len).to_f32(), (az[i] / len).to_f32()))
+        } else {
+            let fb = if i < fallback.len() {
+                if flip { fallback[i].mul(-1.0) } else { fallback[i] }
+            } else {
+                default_up
+            }
+            out.push(mops_unit_or(fb, default_up))
+        }
+    }
+    out
+}
+
+/// Averaged outward in-plane unit tangent per boundary vertex, orthogonal to `normals[v]`.
+priv fn HemTopology.outward_tangents(topo: HemTopology, positions: [V3], normals: [V3]) -> Vec<V3> {
+    let nv = positions.len()
+    let acc = Vec.filled<V3>(nv, v3(0.0, 0.0, 0.0))
+    for i in 0..topo.edges.len() {
+        let (a, b) = topo.edges[i]
+        let ia = a.to_u64()
+        let ib = b.to_u64()
+        let e = positions[ib].sub(positions[ia])
+        let n_avg = normals[ia].add(normals[ib])
+        let raw = e.cross(n_avg)
+        let len = raw.length()
+        if len > 1.0e-12 && std.f32.is_finite(len) {
+            let d = raw.mul(1.0 / len)
+            acc[ia] = acc[ia].add(d)
+            acc[ib] = acc[ib].add(d)
+        }
+    }
+    let out = Vec.filled<V3>(nv, v3(0.0, 0.0, 0.0))
+    for i in 0..nv {
+        if !topo.is_boundary[i] { continue }
+        let n = normals[i]
+        let proj = acc[i].sub(n.mul(acc[i].dot(n)))
+        let len = proj.length()
+        if len > 1.0e-8 && std.f32.is_finite(len) {
+            out[i] = proj.mul(1.0 / len)
+        } else {
+            let axis = if std.f32.abs(n.x) < 0.8 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+            out[i] = mops_unit_or(n.cross(axis), v3(1.0, 0.0, 0.0))
+        }
+    }
+    out
+}
+
+/// Turn a single-sided cloth `Mesh3D` into a watertight-rimmed thin shell centered
+/// on the mid-surface (`+/- thickness / 2`), with an optional smooth rolled-hem
+/// bulge along open boundary edges. Preserves source UVs and keeps identical
+/// vertex and triangle counts across poses that share the same index buffer.
+pub fn Mesh3D.tailored_cloth(m: Mesh3D, spec: ClothTailorSpec) -> Mesh3D {
+    if !mesh_has_valid_layout(m) || !std.f32.is_finite(spec.thickness) || !(spec.thickness > 0.0) {
+        return mops_clone(m)
+    }
+    let nv = m.positions.len()
+    let n_tri = m.indices.len() / 3
+    let thick = spec.thickness
+    let hem_w = if std.f32.is_finite(spec.hem_width) && spec.hem_width > 0.0 { spec.hem_width } else { 0.0 }
+    let hem_t = if std.f32.is_finite(spec.hem_thickness) && spec.hem_thickness > thick {
+        spec.hem_thickness
+    } else {
+        thick
+    }
+    let has_hem = hem_w > 0.0 && hem_t > thick
+    let segs = std.num.clamp<u32>(spec.rim_segments, 1u32, TAILOR_MAX_RIM_SEGMENTS).to_u64()
+
+    let topo = HemTopology.build(nv, m.indices.view_of())
+    let gn = HemTopology.smooth_normals(m.positions.view_of(), m.indices.view_of(), m.normals.view_of(), false)
+
+    let half_base = 0.5 * thick
+    let half_t = Vec.filled<f32>(nv, half_base)
+    if has_hem && !topo.edges.is_empty() {
+        let dist = topo.distances(m.positions.view_of(), m.indices.view_of(), hem_w)
+        let extra = 0.5 * (hem_t - thick)
+        for i in 0..nv {
+            if dist[i] < hem_w {
+                let s = std.num.clamp<f32>(1.0 - dist[i] / hem_w, 0.0, 1.0)
+                let u = s * s * (3.0 - 2.0 * s)
+                half_t[i] = half_base + extra * u
+            }
+        }
+    }
+
+    let p_out = Vec.with_capacity<V3>(nv)
+    let p_in = Vec.with_capacity<V3>(nv)
+    for i in 0..nv {
+        let p = if vector_finite(m.positions[i]) { m.positions[i] } else { v3(0.0, 0.0, 0.0) }
+        let off = gn[i].mul(half_t[i])
+        p_out.push(p.add(off))
+        p_in.push(p.sub(off))
+    }
+
+    let n_out = if has_hem {
+        HemTopology.smooth_normals(p_out.view_of(), m.indices.view_of(), gn.view_of(), false)
+    } else {
+        gn.clone()
+    }
+    let n_in = if has_hem {
+        HemTopology.smooth_normals(p_in.view_of(), m.indices.view_of(), gn.view_of(), true)
+    } else {
+        let flipped = Vec.with_capacity<V3>(nv)
+        for i in 0..nv { flipped.push(gn[i].mul(-1.0)) }
+        flipped
+    }
+
+    let n_bnd_verts: u64 = 0
+    for i in 0..nv { if topo.is_boundary[i] { n_bnd_verts += 1 } }
+    let ring_inner = segs - 1
+    let total_v = nv * 2 + n_bnd_verts * ring_inner
+    let total_i = n_tri * 6 + topo.edges.len() * segs * 6
+
+    let out = Mesh3D {}
+    out.positions.reserve(total_v)
+    out.normals.reserve(total_v)
+    out.uvs.reserve(total_v)
+    out.indices.reserve(total_i)
+
+    // Outer shell (0..nv) and inner shell (nv..2*nv).
+    for i in 0..nv {
+        let uv = m.uvs[i]
+        out.vertex(p_out[i], n_out[i], uv.u, uv.v)
+    }
+    for i in 0..nv {
+        let uv = m.uvs[i]
+        out.vertex(p_in[i], n_in[i], uv.u, uv.v)
+    }
+
+    // Shared intermediate semicircular rim vertices per boundary vertex (2-manifold, zero corner cracks).
+    let rim_base = Vec.filled<Option<u64>>(nv, .None)
+    if ring_inner > 0 && n_bnd_verts > 0 {
+        let out_dir = topo.outward_tangents(m.positions.view_of(), gn.view_of())
+        for i in 0..nv {
+            if !topo.is_boundary[i] { continue }
+            rim_base[i] = .Some(out.positions.len())
+            let p = if vector_finite(m.positions[i]) { m.positions[i] } else { v3(0.0, 0.0, 0.0) }
+            let n = gn[i]
+            let od = out_dir[i]
+            let ht = half_t[i]
+            let uv = m.uvs[i]
+            for k in 1..segs {
+                let theta = std.f32.PI * k.to_f32() / segs.to_f32()
+                let ct = std.f32.cos(theta)
+                let st = std.f32.sin(theta)
+                let pos = p.add(n.mul(ht * ct)).add(od.mul(ht * st))
+                let nm = mops_unit_or(n.mul(ct).add(od.mul(st)), od)
+                out.vertex(pos, nm, uv.u, uv.v)
+            }
+        }
+    }
+
+    for t in 0..n_tri {
+        let i0 = m.indices[3 * t].to_u64()
+        let i1 = m.indices[3 * t + 1].to_u64()
+        let i2 = m.indices[3 * t + 2].to_u64()
+        if i0 == i1 || i1 == i2 || i2 == i0 { continue }
+        out.triangle(i0, i1, i2)
+        out.triangle(nv + i0, nv + i2, nv + i1)
+    }
+
+    // Stitch every open boundary half-edge (a, b) with outward-CCW quads from outer to inner shell.
+    for ei in 0..topo.edges.len() {
+        let (au, bu) = topo.edges[ei]
+        let a = au.to_u64()
+        let b = bu.to_u64()
+        let ba = rim_base[a] ?? 0
+        let bb = rim_base[b] ?? 0
+        for k in 0..segs {
+            let a0 = if k == 0 { a } else { ba + k - 1 }
+            let b0 = if k == 0 { b } else { bb + k - 1 }
+            let a1 = if k + 1 == segs { nv + a } else { ba + k }
+            let b1 = if k + 1 == segs { nv + b } else { bb + k }
+            out.triangle(b0, a0, a1)
+            out.triangle(b0, a1, b1)
+        }
+    }
+    out
+}
+
+/// Scale particle mass and dihedral bend compliance within `spec.width` metres
+/// (shortest edge-path distance) of a cloth body's open boundary edges.
+/// Pinned particles remain pinned (`inv_mass == 0`) while their `rest_inv_mass`
+/// updates so unpinning preserves the weighted hem.
+pub fn XpbdWorld.weight_hem(mut w: XpbdWorld, body: XpbdBody, spec: ClothHemSpec) {
+    let bid = body.id.to_u64()
+    if bid >= w.bodies.len() || w.bodies[bid].kind != .Cloth { return }
+    if !std.f32.is_finite(spec.width) || !(spec.width > 0.0) { return }
+    let valid_mass = std.f32.is_finite(spec.mass_scale) && spec.mass_scale > 0.0
+    let valid_bend = std.f32.is_finite(spec.bend_scale) && spec.bend_scale >= 0.0
+    if !valid_mass && !valid_bend { return }
+
+    let global_to_local = Map.new<u32, u32>()
+    let local_to_global: Vec<u32> = []
+    let positions: Vec<V3> = []
+    for i in 0..w.particles.len() {
+        let p = w.particles[i]
+        if p.body != body.id { continue }
+        let gi = i.to_u32()
+        let li = local_to_global.len().to_u32()
+        global_to_local.insert(gi, li)
+        local_to_global.push(gi)
+        positions.push(p.pos)
+    }
+    let nv = positions.len()
+    if nv == 0 { return }
+
+    let indices: Vec<u32> = []
+    for ti in 0..w.tris.len() {
+        let tr = w.tris[ti]
+        if tr.body != body.id { continue }
+        let .Some(la) = global_to_local.lookup(tr.a) else { continue }
+        let .Some(lb) = global_to_local.lookup(tr.b) else { continue }
+        let .Some(lc) = global_to_local.lookup(tr.c) else { continue }
+        indices.push(la)
+        indices.push(lb)
+        indices.push(lc)
+    }
+    if indices.is_empty() { return }
+
+    let topo = HemTopology.build(nv, indices.view_of())
+    if topo.edges.is_empty() { return }
+    let dist = topo.distances(positions.view_of(), indices.view_of(), spec.width)
+
+    if valid_mass {
+        let inv_scale = 1.0 / spec.mass_scale
+        for li in 0..nv {
+            if dist[li] > spec.width { continue }
+            let gi = local_to_global[li].to_u64()
+            if w.particles[gi].rest_inv_mass > 0.0 {
+                w.particles[gi].rest_inv_mass *= inv_scale
+            }
+            if w.particles[gi].inv_mass > 0.0 {
+                w.particles[gi].inv_mass *= inv_scale
+            }
+        }
+    }
+
+    if valid_bend {
+        for bi in 0..w.bends.len() {
+            let b = w.bends[bi]
+            if !b.active { continue }
+            let .Some(la) = global_to_local.lookup(b.a) else { continue }
+            let .Some(lb) = global_to_local.lookup(b.b) else { continue }
+            if dist[la.to_u64()] <= spec.width && dist[lb.to_u64()] <= spec.width {
+                w.bends[bi].compliance = b.compliance * spec.bend_scale
+            }
+        }
+    }
+}
+
+/// Add a rectangular cloth sheet triangulated on a staggered hexagonal lattice
+/// (valence-6 interior vertices, near-equilateral triangles, zero quad-diagonal
+/// fold bias) with an exact rectangular boundary and exact `[0, 1]^2` UVs.
+///
+/// Even rows have `cols + 1` vertices; odd rows have `cols + 2` vertices with
+/// interior points staggered by half a column and exact `u = 0, 1` endpoints.
+/// Choose `rows ≈ round(depth / (width / cols * 0.866))` for exact 60-degree
+/// equilateral interior triangles; `rows == cols` on a square yields ~0.99 quality.
+pub fn XpbdWorld.add_cloth_isotropic(mut w: XpbdWorld, spec: ClothGridSpec, mat: ClothMaterial) -> XpbdBody {
+    let cols = std.num.max<u32>(spec.cols, 1u32).to_u64()
+    let rows = std.num.max<u32>(spec.rows, 1u32).to_u64()
+    let width = std.num.max<f32>(spec.width, 1.0e-4)
+    let depth = std.num.max<f32>(spec.depth, 1.0e-4)
+    let rot = spec.rot.normalized()
+    let up = rot.rotate(v3(0.0, 1.0, 0.0))
+    let mesh = Mesh3D {}
+    let row_start = Vec.with_capacity<u64>(rows + 1)
+
+    for iz in 0..=rows {
+        row_start.push(mesh.positions.len())
+        let vf = iz.to_f32() / rows.to_f32()
+        let lz = (vf - 0.5) * depth
+        let uv_v = 1.0 - vf
+        if iz % 2 == 0 {
+            for ix in 0..=cols {
+                let uf = ix.to_f32() / cols.to_f32()
+                let pos = spec.center.add(rot.rotate(v3((uf - 0.5) * width, 0.0, lz)))
+                mesh.vertex(pos, up, uf, uv_v)
+            }
+        } else {
+            let left = spec.center.add(rot.rotate(v3(-0.5 * width, 0.0, lz)))
+            mesh.vertex(left, up, 0.0, uv_v)
+            for ix in 0..cols {
+                let uf = (ix.to_f32() + 0.5) / cols.to_f32()
+                let pos = spec.center.add(rot.rotate(v3((uf - 0.5) * width, 0.0, lz)))
+                mesh.vertex(pos, up, uf, uv_v)
+            }
+            let right = spec.center.add(rot.rotate(v3(0.5 * width, 0.0, lz)))
+            mesh.vertex(right, up, 1.0, uv_v)
+        }
+    }
+
+    for iz in 0..rows {
+        let r0 = row_start[iz]
+        let r1 = row_start[iz + 1]
+        if iz % 2 == 0 {
+            // Even row r0 (cols + 1) -> odd row r1 (cols + 2), outward +Y CCW.
+            mesh.triangle(r0, r1, r1 + 1)
+            for ix in 0..cols {
+                mesh.triangle(r0 + ix, r1 + ix + 1, r0 + ix + 1)
+                if ix + 1 < cols {
+                    mesh.triangle(r0 + ix + 1, r1 + ix + 1, r1 + ix + 2)
+                }
+            }
+            mesh.triangle(r0 + cols, r1 + cols, r1 + cols + 1)
+        } else {
+            // Odd row r0 (cols + 2) -> even row r1 (cols + 1), outward +Y CCW.
+            mesh.triangle(r0, r1, r0 + 1)
+            for ix in 0..cols {
+                mesh.triangle(r0 + ix + 1, r1 + ix, r1 + ix + 1)
+                if ix + 1 < cols {
+                    mesh.triangle(r0 + ix + 1, r1 + ix + 1, r0 + ix + 2)
+                }
+            }
+            mesh.triangle(r0 + cols, r1 + cols, r0 + cols + 1)
+        }
+    }
+
+    let body = w.add_cloth_mesh(mesh, mat)
+    if vector_finite(spec.vel) && spec.vel.dot(spec.vel) > 0.0 {
+        let start = body.first_vertex.to_u64()
+        for i in start..(start + body.vertex_count.to_u64()) {
+            w.particles[i].vel = spec.vel
+        }
+    }
+    body
+}

@@ -7,44 +7,86 @@ namespace bloodshot
 
 /// Add a woven cloth mesh (world-space positions), weft along U and warp along V.
 /// Equivalent to `XpbdWorld.add_cloth_mesh`, which now derives warp/weft/bias compliance
-/// from UVs whenever they exist.
+/// and damping from UVs whenever they exist.
 pub fn XpbdWorld.add_woven_mesh(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial) -> XpbdBody {
     w.add_cloth_mesh(mesh, mat)
 }
 
-/// Blend distance-constraint compliance in `w.dists[first..]` between `stretch_compliance`
-/// (along U/V threads) and `shear_compliance` (on the 45-degree bias) by `sin^2(2 a)`.
-/// Leaves edges at `stretch_compliance` when UVs are absent or have zero area. Mirrored UVs agree.
+/// Blend distance-constraint stiffness (`1 / alpha`) and parallel Kelvin-Voigt Rayleigh
+/// damping in `w.dists[first..]` between stretch (along U/V threads) and shear (on the
+/// 45-degree bias) by `sin^2(2 a)` using the full first fundamental form of the UV map
+/// (`du^2 A.A + dv^2 B.B + 2 du dv A.B`). Leaves edges at stretch values when UVs are
+/// absent or have zero area. Mirrored UVs agree.
 priv fn apply_uv_weave(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial, first: u64, first_vertex: u32) {
     let nv = mesh.positions.len()
     if mesh.uvs.len() != nv { return }
-    let (stretch, shear) = (std.num.max<f32>(mat.stretch_compliance, 0.0), std.num.max<f32>(mat.shear_compliance, 0.0))
-    if stretch == shear { return }
-    // Sum and count of `sin^2(2 a)` over the triangles an edge borders. A thread has no front or back, so each
-    // triangle judges by its own UVs, and one whose UVs are mirrored agrees with its neighbour.
-    let bias = Map.new<u64, (f32, f32)>()
+    let stretch = std.num.max<f32>(mat.stretch_compliance, 0.0)
+    let shear = std.num.max<f32>(mat.shear_compliance, 0.0)
+    let stretch_d = std.num.max<f32>(mat.stretch_damping, 0.0)
+    let shear_d = std.num.max<f32>(mat.shear_damping, 0.0)
+    if stretch == shear && stretch_d == shear_d { return }
+
+    // Sum and count of `sin^2(2 a)` over the triangles an edge borders. A thread has no front or back,
+    // so each triangle judges by its own UVs, and one whose UVs are mirrored agrees with its neighbour.
+    let bias = Map.new<u64, (f64, f64)>()
     for t in 0..(mesh.indices.len() / 3) {
         let (a, b, c) = (mesh.indices[3 * t], mesh.indices[3 * t + 1], mesh.indices[3 * t + 2])
         if a.to_u64() >= nv || b.to_u64() >= nv || c.to_u64() >= nv { continue }
         let (pa, ta) = (mesh.positions[a.to_u64()], mesh.uvs[a.to_u64()])
-        let (e1, e2) = (mesh.positions[b.to_u64()].sub(pa), mesh.positions[c.to_u64()].sub(pa))
-        let (u1, v1) = (mesh.uvs[b.to_u64()].u - ta.u, mesh.uvs[b.to_u64()].v - ta.v)
-        let (u2, v2) = (mesh.uvs[c.to_u64()].u - ta.u, mesh.uvs[c.to_u64()].v - ta.v)
-        let area = std.f32.abs(u1 * v2 - u2 * v1)
-        if !(area > 1.0e-6f32 * (u1 * u1 + v1 * v1 + u2 * u2 + v2 * v2)) { continue }
-        // Metres of cloth to one unit of U and of V.
-        let (mu, mv) = (e1.mul(v2).sub(e2.mul(v1)).length() / area, e2.mul(u1).sub(e1.mul(u2)).length() / area)
+        let (pb, tb) = (mesh.positions[b.to_u64()], mesh.uvs[b.to_u64()])
+        let (pc, tc) = (mesh.positions[c.to_u64()], mesh.uvs[c.to_u64()])
+        let (u1, v1) = ((tb.u - ta.u).to_f64(), (tb.v - ta.v).to_f64())
+        let (u2, v2) = ((tc.u - ta.u).to_f64(), (tc.v - ta.v).to_f64())
+        let det = u1 * v2 - u2 * v1
+        if !(std.f64.abs(det) > 1.0e-6 * (u1 * u1 + v1 * v1 + u2 * u2 + v2 * v2)) { continue }
+
+        // Exact surface-to-UV Jacobian columns A = dp/du, B = dp/dv and metric tensor entries.
+        let inv_det = 1.0 / det
+        let (e1x, e1y, e1z) = ((pb.x - pa.x).to_f64(), (pb.y - pa.y).to_f64(), (pb.z - pa.z).to_f64())
+        let (e2x, e2y, e2z) = ((pc.x - pa.x).to_f64(), (pc.y - pa.y).to_f64(), (pc.z - pa.z).to_f64())
+        let (ax, ay, az) = ((e1x * v2 - e2x * v1) * inv_det, (e1y * v2 - e2y * v1) * inv_det, (e1z * v2 - e2z * v1) * inv_det)
+        let (bx, by, bz) = ((e2x * u1 - e1x * u2) * inv_det, (e2y * u1 - e1y * u2) * inv_det, (e2z * u1 - e1z * u2) * inv_det)
+        let guu = ax * ax + ay * ay + az * az
+        let gvv = bx * bx + by * by + bz * bz
+        let guv = ax * bx + ay * by + az * bz
+
         for (i, j, du, dv) in [(a, b, u1, v1), (a, c, u2, v2), (b, c, u2 - u1, v2 - v1)] {
-            let (x, y) = (du * mu, dv * mv)
-            let whole = x * x + y * y
-            if !(whole > 0.0) || !std.f32.is_finite(whole) { continue }
+            let x2 = du * du * guu
+            let y2 = dv * dv * gvv
+            let whole = x2 + y2 + 2.0 * du * dv * guv
+            if !(whole > 1.0e-24) || !std.f64.is_finite(whole) { continue }
+            let s2 = std.num.clamp<f64>(4.0 * (x2 / whole) * (y2 / whole), 0.0, 1.0)
             let key = xpbd_edge_key(i, j)
-            let (sum, count) = if bias.lookup(key) is .Some(seen) { seen } else { (0.0f32, 0.0f32) }
-            let _ = bias.insert(key, (sum + 4.0f32 * (x * x / whole) * (y * y / whole), count + 1.0))
+            let (sum, count) = if bias.lookup(key) is .Some(seen) { seen } else { (0.0f64, 0.0f64) }
+            let _ = bias.insert(key, (sum + s2, count + 1.0))
         }
     }
+
     for i in first..w.dists.len() {
         let key = xpbd_edge_key(w.dists[i].a - first_vertex, w.dists[i].b - first_vertex)
-        if bias.lookup(key) is .Some((sum, count)) { w.dists[i].compliance = stretch + (shear - stretch) * (sum / count) }
+        if bias.lookup(key) is .Some((sum, count)) {
+            let tf = std.num.clamp<f64>(sum / count, 0.0, 1.0)
+            let (comp, damp) = blend_weave_edge(stretch, shear, stretch_d, shear_d, tf)
+            w.dists[i].compliance = comp
+            w.dists[i].damping = damp
+        }
     }
+}
+
+@inline
+priv fn blend_weave_edge(stretch: f32, shear: f32, stretch_d: f32, shear_d: f32, tf: f64) -> (f32, f32) {
+    if tf <= 1.0e-12 { return (stretch, stretch_d) }
+    if tf >= 1.0 - 1.0e-12 { return (shear, shear_d) }
+    if stretch > 0.0 && shear > 0.0 {
+        let ks = 1.0 / stretch.to_f64()
+        let kh = 1.0 / shear.to_f64()
+        let ws = (1.0 - tf) * ks
+        let wh = tf * kh
+        let k = ws + wh
+        let comp = (1.0 / k).to_f32()
+        let damp = ((ws * stretch_d.to_f64() + wh * shear_d.to_f64()) / k).to_f32()
+        return (comp, damp)
+    }
+    let t32 = tf.to_f32()
+    (0.0, stretch_d + (shear_d - stretch_d) * t32)
 }

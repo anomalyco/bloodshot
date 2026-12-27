@@ -1,5 +1,13 @@
-/// Private aerodynamic lift and drag pass for `XpbdWorld` with a deterministic
-/// smooth turbulent gust field (per-triangle flat-plate lift/drag and rod drag).
+/// Private semi-implicit aerodynamic lift and drag pass for `XpbdWorld` with a
+/// deterministic smooth turbulent gust field (per-triangle flat-plate lift/drag
+/// and rod drag).
+///
+/// Drag conductances and lift impulses are accumulated per vertex from
+/// start-of-substep velocities (order-independent, no per-triangle clipping) and
+/// integrated once per vertex per substep as `v_rel / (1 + k_drag * h)`, so drag
+/// is unconditionally stable and can never reverse `v_rel` past the wind. Lift
+/// is projected orthogonal to `v_rel` and applied as an energy-preserving
+/// rotation in the local air frame so it cannot pump kinetic energy.
 namespace bloodshot
 
 /// Deterministic smooth turbulent wind velocity at `(pos, t)`.
@@ -20,14 +28,21 @@ priv fn XpbdWorld.wind_at(w: XpbdWorld, pos: V3, t: f32) -> V3 {
     base.add(v3(gx * amp, gy * amp, gz * amp))
 }
 
-/// Apply per-triangle aerodynamic drag & flat-plate lift, plus rod-segment drag.
+/// Apply semi-implicit per-triangle aerodynamic drag & flat-plate lift, plus rod-segment drag.
 priv fn apply_xpbd_aero(mut w: XpbdWorld, h: f32) {
     let rho = w.cfg.air_density
-    if !(rho > 0.0) { return }
+    if !(rho > 0.0) || !(h > 0.0) || !std.f32.is_finite(h) { return }
+    let np = w.particles.len()
+    if np == 0 || (w.tris.is_empty() && w.rod_segs.is_empty()) { return }
+
     let has_wind = w.wind.velocity.dot(w.wind.velocity) > 1.0e-10 || w.wind.gust_strength > 1.0e-6
     let t = w.time_s
-    let third = 1.0 / 3.0
-    let max_dv = std.num.max<f32>(w.cfg.max_speed * 0.25, 1.0)
+    let third = 1.0f32 / 3.0f32
+    let zero = v3(0.0, 0.0, 0.0)
+    let drag_c = Vec.filled<f32>(np, 0.0)
+    let drag_air = Vec.filled<V3>(np, zero)
+    let lift_imp = Vec.filled<V3>(np, zero)
+    let any_active = false
 
     for i in 0..w.tris.len() {
         let tr = w.tris[i]
@@ -46,7 +61,7 @@ priv fn apply_xpbd_aero(mut w: XpbdWorld, h: f32) {
         let v_air = if has_wind {
             w.wind_at(pa.pos.add(pb.pos).add(pc.pos).mul(third), t)
         } else {
-            v3(0.0, 0.0, 0.0)
+            zero
         }
         let v_rel = v_tri.sub(v_air)
         let speed = v_rel.length()
@@ -63,21 +78,30 @@ priv fn apply_xpbd_aero(mut w: XpbdWorld, h: f32) {
             n = n.mul(-1.0)
             cos_a = -cos_a
         }
-        let q = 0.5 * rho * speed * speed
-        let f_drag = v_dir.mul(-q * br.drag * area * (cos_a + 0.05))
-        let lift_vec = n.sub(v_dir.mul(cos_a))
-        let f_lift = lift_vec.mul(-q * br.lift * area * cos_a)
-        let imp = f_drag.add(f_lift).mul(h * third)
-        let cap = std.num.min<f32>(0.5 * speed, max_dv)
 
-        if pa.inv_mass > 0.0 {
-            w.particles[ia].vel = pa.vel.add(vector_clamp_len(imp.mul(pa.inv_mass), cap))
+        let cv = if br.drag > 0.0 { 0.5 * rho * br.drag * area * (cos_a + 0.05) * speed * third } else { 0.0 }
+        let li = if br.lift > 0.0 {
+            let q = 0.5 * rho * speed * speed
+            let lift_vec = n.sub(v_dir.mul(cos_a))
+            lift_vec.mul(-q * br.lift * area * cos_a * h * third)
+        } else {
+            zero
         }
-        if pb.inv_mass > 0.0 {
-            w.particles[ib].vel = pb.vel.add(vector_clamp_len(imp.mul(pb.inv_mass), cap))
-        }
-        if pc.inv_mass > 0.0 {
-            w.particles[ic].vel = pc.vel.add(vector_clamp_len(imp.mul(pc.inv_mass), cap))
+        let valid_c = cv > 0.0 && std.f32.is_finite(cv)
+        let valid_l = br.lift > 0.0 && vector_finite(li)
+        if !valid_c && !valid_l { continue }
+        let wa = if valid_c { v_air.mul(cv) } else { zero }
+        any_active = true
+
+        for (idx, inv_m) in [(ia, pa.inv_mass), (ib, pb.inv_mass), (ic, pc.inv_mass)] {
+            if !(inv_m > 0.0) { continue }
+            if valid_c {
+                drag_c[idx] += cv
+                drag_air[idx] = drag_air[idx].add(wa)
+            }
+            if valid_l {
+                lift_imp[idx] = lift_imp[idx].add(li)
+            }
         }
     }
 
@@ -91,18 +115,66 @@ priv fn apply_xpbd_aero(mut w: XpbdWorld, h: f32) {
         let pb = w.particles[ib]
         if !(pa.inv_mass + pb.inv_mass > 0.0) { continue }
         let v_seg = pa.vel.add(pb.vel).mul(0.5)
-        let v_air = if has_wind { w.wind_at(pa.pos.add(pb.pos).mul(0.5), t) } else { v3(0.0, 0.0, 0.0) }
-        let v_rel = v_seg.sub(v_air)
-        let speed = v_rel.length()
+        let v_air = if has_wind { w.wind_at(pa.pos.add(pb.pos).mul(0.5), t) } else { zero }
+        let speed = v_seg.sub(v_air).length()
         if !(speed > 1.0e-5) || !std.f32.is_finite(speed) { continue }
         let area = 2.0 * br.rod_radius * seg.rest_len
-        let imp = v_rel.mul(-0.25 * rho * br.drag * area * speed * h)
-        let cap = std.num.min<f32>(0.5 * speed, max_dv)
+        let cv = 0.25 * rho * br.drag * area * speed
+        if !(cv > 0.0) || !std.f32.is_finite(cv) { continue }
+        let wa = v_air.mul(cv)
+        any_active = true
         if pa.inv_mass > 0.0 {
-            w.particles[ia].vel = pa.vel.add(vector_clamp_len(imp.mul(pa.inv_mass), cap))
+            drag_c[ia] += cv
+            drag_air[ia] = drag_air[ia].add(wa)
         }
         if pb.inv_mass > 0.0 {
-            w.particles[ib].vel = pb.vel.add(vector_clamp_len(imp.mul(pb.inv_mass), cap))
+            drag_c[ib] += cv
+            drag_air[ib] = drag_air[ib].add(wa)
+        }
+    }
+
+    if !any_active { return }
+
+    for i in 0..np {
+        let p = w.particles[i]
+        if !(p.inv_mass > 0.0) { continue }
+        let c = drag_c[i]
+        let li = lift_imp[i]
+        let has_drag = c > 1.0e-30
+        let has_lift = li.dot(li) > 0.0
+        if !has_drag && !has_lift { continue }
+
+        let v_air = if has_drag && std.f32.is_finite(c) {
+            drag_air[i].mul(1.0 / c)
+        } else if has_wind {
+            w.wind_at(p.pos, t)
+        } else {
+            zero
+        }
+        if !vector_finite(v_air) { continue }
+
+        let v_rel = p.vel.sub(v_air)
+        let k_h = if has_drag { c * p.inv_mass * h } else { 0.0 }
+        let inv_denom = if std.f32.is_finite(k_h) && k_h >= 0.0 { 1.0 / (1.0 + k_h) } else { 0.0 }
+        let v_rel_new = v_rel.mul(inv_denom)
+
+        if has_lift && inv_denom > 0.0 {
+            let r_len = v_rel_new.length()
+            if r_len > 1.0e-6 && std.f32.is_finite(r_len) {
+                let r_dir = v_rel_new.mul(1.0 / r_len)
+                let dv_l = li.mul(p.inv_mass * inv_denom)
+                let dv_perp = dv_l.sub(r_dir.mul(dv_l.dot(r_dir)))
+                let cand = v_rel_new.add(dv_perp)
+                let c_len = cand.length()
+                if c_len > r_len && std.f32.is_finite(c_len) {
+                    v_rel_new = cand.mul(r_len / c_len)
+                }
+            }
+        }
+
+        let v_new = v_air.add(v_rel_new)
+        if vector_finite(v_new) {
+            w.particles[i].vel = v_new
         }
     }
 }
