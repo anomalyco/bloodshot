@@ -46,6 +46,7 @@ static inline __attribute__((always_inline)) V path(
   float start=0;
   const float fg=c[BS_CAM_IN_FILTER_GLOSSY];
   float pdf=0,lambda=0,spread=2*lens.slope/e->height,width=0,min_alpha=0;
+  V last_lt_pos=rgb(0),last_lt_n=rgb(0);
   float fog_dist=0.f,fog_op=0.f;
   const Material *inside=NULL;
   bool receiver=false,caustic=false,fog_path=true;
@@ -145,7 +146,7 @@ static inline __attribute__((always_inline)) V path(
         last_gloss=rgb(0);
         receiver=false;
         fog_path=false;
-        pdf=0; mask=Indirect;
+        pdf=0; last_lt_pos=r.o; last_lt_n=rgb(0); mask=Indirect;
         continue;
       }
     }
@@ -155,7 +156,7 @@ static inline __attribute__((always_inline)) V path(
           (w->glass && !w->dispersion && c[BS_CAM_DENOISE_PASSES]>0 && c[BS_CAM_HISTORY_COUNT]==0 &&
           c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_PHOTONS]==0 && c[BS_CAM_BOUNCES]>=4))) break;
       float ratio=1;
-      if (pdf>0 && m->finish.w>0 && m->finish.w!=4) ratio=mis(pdf,pt_light_pdf(w,o,r,h.t));
+      if (pdf>0 && m->finish.w>0 && m->finish.w!=4) ratio=mis(pdf,pt_light_pdf(w,o,r,h.t,last_lt_pos,last_lt_n));
       if (m->finish.w==4) {
         float omega=TAU*cap_height(m,m->origin.xyz-r.o);
         if (pdf>0) ratio=mis(pdf,(1-w->env_p)*o->pmf/hi(1.e-20f,omega));
@@ -377,6 +378,10 @@ static inline __attribute__((always_inline)) V path(
     Response f=pt_eval(&l,d);
     pdf=f.pdf;
     if (!(pdf>1.e-9f)) break;
+    if (w->light_tree) {
+      last_lt_pos=l.fiber ? s.p : offset(s.p,s.geometric);
+      last_lt_n=pt_light_tree_normal(&l);
+    }
     if (probe_w>0.f) f.diffuse*=1.f-probe_w;
     if (w->fire) fire_share=pt_cone(&l,-r.d,d)*f.spec/vmax(rgb(1.e-12f),f.diffuse+f.spec);
     V total=f.diffuse+f.spec;

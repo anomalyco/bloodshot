@@ -654,7 +654,8 @@ const char *pt_world(World *w,Scene *s,const float *c) {
   } else {
     w->light_count=0;
   }
-  return pt_dome(w);
+  const char *err=pt_dome(w);
+  return err ? err : pt_light_tree(w);
 oom:
   free(boxes); return "cannot build Scene3D instance hierarchy";
 }
@@ -668,6 +669,7 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  free(w->light_tree);
   free(w->cache);
   free(w->lights);
   free(w->objects);

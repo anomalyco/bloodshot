@@ -111,6 +111,7 @@ typedef struct {
   const Material *pilot;
   struct Fire *fire;
   const Dome *dome;
+  void *light_tree;
   float env_p,map_pitch;
 } World;
 typedef struct {
@@ -157,6 +158,7 @@ V pt_tex(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 V2 pt_tex_size(const Maps *maps,float binding,bool color);
 float pt_tex_level(const Maps *maps,float binding,V2 uv,float lod);
 const char *pt_dome(World *w);
+const char *pt_light_tree(World *w);
 V pt_env(const World *w,V d,float *pdf);
 V pt_env_sample(const World *w,float a,float b,V *dir,float *pdf);
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out);

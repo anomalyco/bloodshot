@@ -106,6 +106,13 @@ static inline float pt_filter_glossy_alpha(float prev,float lobe_alpha,float fg)
   float k=fg/(fg+1.f);
   return hi(prev,bound(lobe_alpha*k,0.f,1.f));
 }
+// Receiver normal for light-tree importance; (0,0,0) when a closure can accept
+// light from behind frame.z so no contributing emitter is ever culled.
+static inline V pt_light_tree_normal(const Lobes *l) {
+  if (l->fiber || l->through>0.f) return rgb(0);
+  if (l->coat>0.f && dot(l->coat_frame.z,l->frame.z)<0.9999f) return rgb(0);
+  return l->frame.z;
+}
 static inline float mis(float a,float b) { return 1/(1+sq(b/hi(1.e-30f,a))); }
 static inline float fresnel(float ci,float eta,float *ct) {
   ci=sat(ci);
@@ -132,7 +139,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
 V pt_scatter(const Lobes *l,float a,float b,float z);
 float pt_clean(const World *w,const Object *o,V p,float ci,float width);
-float pt_light_pdf(const World *w,const Object *o,Ray r,float dist);
+float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,V lt_p,V lt_n);
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
               float width,float pitch,V *value);
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,

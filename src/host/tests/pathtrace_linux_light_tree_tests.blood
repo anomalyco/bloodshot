@@ -1,0 +1,450 @@
+/// Hermetic Linux CPU regression tests for the SAOH many-light BVH
+/// (`src/gpu/light_tree.h` wired into `src/linux/trace/`):
+/// `< 16` bit-identity, `>= 16` auto activation, invalid env rejection,
+/// unbiased MIS across mixed emitters (including fog, haze, mist, and a
+/// scattering volume), unstarved directional sun, 64-lamp RMSE reduction,
+/// and 2-run deterministic bit-identity.
+namespace bloodshot
+
+@overflow(wrap)
+priv fn linux_light_tree_rand(mut state: u64) -> f32 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    let top = (state >> 40) & 0xff_ffffu64
+    (top.to_f32() + 0.5f32) / 16777216.0f32
+}
+
+priv fn linux_light_tree_rm_dir(path: str) -> bool needs { std.os.Libc } {
+    try {
+        std.os.remove_all(path)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn linux_light_tree_write_f32s(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for i in 0..vals.len() {
+        out.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn linux_light_tree_read_f32s(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let n = raw.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let o = i * 4
+        let bits = raw[o].to_u32()
+            | (raw[o + 1].to_u32() << 8u32)
+            | (raw[o + 2].to_u32() << 16u32)
+            | (raw[o + 3].to_u32() << 24u32)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+priv fn linux_light_tree_bits_eq(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+    }
+    true
+}
+
+priv fn linux_light_tree_mean_luma(px: [f32]) -> f64 {
+    let n = px.len() / 4
+    if n == 0 { return 0.0 }
+    let sum = 0.0
+    for i in 0..n {
+        let o = i * 4
+        sum += rec709_luma(px[o].to_f64(), px[o + 1].to_f64(), px[o + 2].to_f64())
+    }
+    sum / n.to_f64()
+}
+
+priv fn linux_light_tree_avg_pair(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        out.push(0.5f32 * (a[i] + b[i]))
+    }
+    out
+}
+
+priv fn linux_light_tree_small_scene(panel: MeshId, count: u64, spp: u32, key: u64) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.8, 3.2), target: v3(0.0, 0.0, 0.0), focus_distance: 3.6, fov_y_deg: 38.0 },
+        Trace3D { spp, bounces: 2u32, firefly_limit: 0.0, sample_key: .Some(key) },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.7, 0.65, 0.6), roughness: 0.55 })
+    let half = (count.to_f32() - 1.0) * 0.5
+    for i in 0..count {
+        let x = (i.to_f32() - half) * 0.5
+        let y = if i % 2 == 0 { 2.2f32 } else { -1.8f32 }
+        s.studio_light(panel, v3(x, y, 0.0), v3(0.35, 0.0, 0.0), v3(0.0, 0.0, 0.35), v3(8.0, 7.0, 6.0))
+    }
+    s
+}
+
+/// 32 mixed emitters (one-sided studio, softbox, diffuser, spot, omni/soft/cone point)
+/// spanning above and below the floor so shading points sit inside the cluster AABB.
+priv fn linux_light_tree_mixed_scene(panel: MeshId, ball: MeshId, spp: u32, key: u64, with_media: bool) -> Scene3D {
+    let s = Scene3D {}
+    let fog = if with_media { Fog { density: 0.08, color: v3(0.12, 0.14, 0.18) } } else { Fog {} }
+    let air = if with_media { Air3D { sigma_s: 0.0, sigma_a: 0.05, distance: 12.0 } } else { Air3D {} }
+    let bounces = if with_media { 3u32 } else { 2u32 }
+    s.begin(
+        Camera3D { eye: v3(0.0, 2.2, 3.4), target: v3(0.0, 0.2, -0.2), focus_distance: 4.0, fov_y_deg: 42.0 },
+        Trace3D { spp, bounces, firefly_limit: 0.0, sample_key: .Some(key), fog, air },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(5.0, 5.0, 1.0),
+        Material3D { albedo: v3(0.72, 0.68, 0.64), roughness: 0.5 })
+    s.instance(panel, Transform3D.at(v3(0.0, 1.0, -2.5)).scaled(5.0, 2.0, 1.0),
+        Material3D { albedo: v3(0.65, 0.68, 0.72), roughness: 0.65 })
+    if with_media {
+        // Scattering dielectric volume + mist ellipsoid under 32 lamps.
+        s.instance(ball, Transform3D.at(v3(-0.6, 0.7, 0.2)),
+            Material3D { ior: 1.001, roughness: 0.0, sigma_s: v3(0.6, 0.5, 0.4), phase_g: 0.3 })
+        s.mist(panel, Transform3D.at(v3(0.7, 0.7, 0.0)).scaled(0.9, 0.7, 0.9),
+            Mist3D { extinction: v3(0.35, 0.35, 0.35), source: v3(0.15, 0.16, 0.18) })
+    }
+    let count = 32u64
+    let rng = 0x51a7_c0de_1234u64 + count * 97u64
+    let scale = 24.0f32 / count.to_f32()
+    for i in 0..count {
+        let rx = linux_light_tree_rand(mut rng)
+        let ry = linux_light_tree_rand(mut rng)
+        let rz = linux_light_tree_rand(mut rng)
+        let x = (rx - 0.5) * 18.0
+        let y = if i % 4 == 3 { -2.2 + ry * 1.4 } else { 1.4 + ry * 3.0 }
+        let z = (rz - 0.5) * 18.0
+        let far = x * x + z * z > 36.0
+        let boost = if far { 5.0f32 } else { 1.0f32 }
+        let col = v3(1.0, 0.88, 0.76).mul(scale * boost)
+        let kind = i % 6u64
+        if kind == 0u64 {
+            if (i / 6u64) % 2u64 == 0u64 {
+                s.studio_light_onesided(panel, v3(x, y, z), v3(0.45, 0.0, 0.0), v3(0.0, 0.0, 0.45), col.mul(14.0))
+            } else {
+                s.studio_light_onesided(panel, v3(x, y, z), v3(0.45, 0.0, 0.0), v3(0.0, 0.0, -0.45), col.mul(14.0))
+            }
+        } else if kind == 1u64 {
+            s.softbox(panel, v3(x, y, z), v3(0.4, 0.0, 0.0), v3(0.0, 0.0, 0.4), col.mul(10.0))
+        } else if kind == 2u64 {
+            s.diffuser(panel, v3(x, y, z), v3(0.55, 0.0, 0.0), v3(0.0, 0.0, 0.55), col.mul(16.0))
+        } else if kind == 3u64 {
+            let aim = if (i / 6u64) % 2u64 == 0u64 { v3(x * 0.25, 0.0, z * 0.25) } else { v3(x + 3.0, y + 2.0, z) }
+            s.spot(panel, Spot3D {
+                center: v3(x, y, z), aim, inner_deg: 20.0, outer_deg: 36.0,
+                width: 0.25, height: 0.25, radiance: col.mul(32.0),
+            })
+        } else if kind == 4u64 {
+            let rad = if (i / 6u64) % 2u64 == 0u64 { 0.08f32 } else { 0.0f32 }
+            s.point_light(panel, PointLight3D {
+                position: v3(x, y, z), intensity: col.mul(2.8), softening2: 0.08, radius: rad,
+            })
+        } else {
+            let dir = if (i / 6u64) % 2u64 == 0u64 { v3(0.0, -1.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+            s.point_light(panel, PointLight3D {
+                position: v3(x, y, z), intensity: col.mul(4.0), softening2: 0.08,
+                direction: dir, inner_cos: 0.85, outer_cos: 0.45,
+            })
+        }
+    }
+    s
+}
+
+/// 64-lamp enclosed hall (8x8 grid of downlights, aimed spots, and point lamps
+/// over a 48 m x 48 m room) with strong spatial and directional locality.
+priv fn linux_light_tree_room64(panel: MeshId, ball: MeshId, spp: u32, key: u64) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.5, 4.5), target: v3(0.0, 0.8, -2.5), focus_distance: 7.0, fov_y_deg: 46.0 },
+        Trace3D { spp, bounces: 2u32, firefly_limit: 0.0, sample_key: .Some(key) },
+    )
+    let floor_mat = Material3D { albedo: v3(0.55, 0.52, 0.48), roughness: 0.5 }
+    let wall_mat = Material3D { albedo: v3(0.72, 0.70, 0.66), roughness: 0.82 }
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(48.0, 48.0, 1.0), floor_mat)
+    s.instance(panel, Transform3D.at(v3(0.0, 4.0, 0.0)).pitch(std.f32.PI * 0.5).scaled(48.0, 48.0, 1.0), wall_mat)
+    s.instance(panel, Transform3D.at(v3(0.0, 2.0, -24.0)).scaled(48.0, 4.0, 1.0), wall_mat)
+    s.instance(panel, Transform3D.at(v3(0.0, 2.0, 24.0)).yaw(std.f32.PI).scaled(48.0, 4.0, 1.0), wall_mat)
+    s.instance(panel, Transform3D.at(v3(-24.0, 2.0, 0.0)).yaw(std.f32.PI * 0.5).scaled(48.0, 4.0, 1.0), wall_mat)
+    s.instance(panel, Transform3D.at(v3(24.0, 2.0, 0.0)).yaw(-std.f32.PI * 0.5).scaled(48.0, 4.0, 1.0), wall_mat)
+    s.instance(ball, Transform3D.at(v3(0.0, 0.55, -1.5)),
+        Material3D { albedo: v3(0.8, 0.75, 0.68), roughness: 0.4 })
+    for gy in 0..8u64 {
+        for gx in 0..8u64 {
+            let idx = gy * 8u64 + gx
+            let x = (gx.to_f32() - 3.5) * 5.6
+            let z = (gy.to_f32() - 3.5) * 5.6
+            let warm = if (gx + gy) % 2u64 == 0u64 { v3(1.0, 0.86, 0.70) } else { v3(0.76, 0.88, 1.0) }
+            let kind = idx % 4u64
+            if kind == 0u64 {
+                s.studio_light_onesided(panel, v3(x, 3.6, z), v3(0.45, 0.0, 0.0), v3(0.0, 0.0, 0.45), warm.mul(22.0))
+            } else if kind == 1u64 {
+                s.spot(panel, Spot3D {
+                    center: v3(x, 3.5, z), aim: v3(x, 0.0, z), inner_deg: 22.0, outer_deg: 38.0,
+                    width: 0.3, height: 0.3, radiance: warm.mul(45.0),
+                })
+            } else if kind == 2u64 {
+                s.point_light(panel, PointLight3D {
+                    position: v3(x, 3.2, z), intensity: warm.mul(6.0), softening2: 0.1,
+                    direction: v3(0.0, -1.0, 0.0), inner_cos: 0.82, outer_cos: 0.4,
+                })
+            } else {
+                s.point_light(panel, PointLight3D {
+                    position: v3(x, 3.0, z), intensity: warm.mul(4.5), softening2: 0.1, radius: 0.06,
+                })
+            }
+        }
+    }
+    s
+}
+
+/// 1 directional sun alongside 24 intense rear point lights (distant-light CDF + miss path).
+priv fn linux_light_tree_sun25(panel: MeshId, spp: u32, key: u64) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 20.0 },
+        Trace3D { spp, bounces: 1u32, firefly_limit: 0.0, sample_key: .Some(key) },
+    )
+    s.instance(panel, Transform3D {}.scaled(4.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.9, base_ior: 1.0 })
+    s.directional(panel, v3(0.0, -0.2, -1.0), 0.25, v3(3.0, 3.0, 3.0))
+    for i in 0..24u64 {
+        let x = (i % 6).to_f32() - 2.5
+        let y = (i / 6).to_f32() - 1.5
+        s.point_light(panel, PointLight3D {
+            position: v3(x, y, -3.0), intensity: v3(2000.0, 2000.0, 2000.0), softening2: 0.1,
+        })
+    }
+    s
+}
+
+priv fn linux_light_tree_timed_trace(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> (Vec<f32>, f64)
+    needs { Host, std.sys.Clock } fails { Error } {
+    let _ = trace_size(g, s, w, h)?
+    let best_ns = std.u64.MAX
+    let out: Vec<f32> = []
+    for _ in 0..3u64 {
+        let t0 = std.sys.Clock.now()
+        let px = trace_size(g, s, w, h)?
+        let dt = std.sys.Clock.now() - t0
+        if dt < best_ns { best_ns = dt }
+        out = move px
+    }
+    (move out, best_ns.to_f64() / 1_000_000.0)
+}
+
+priv fn linux_light_tree_save_timed(dir: str, name: str, g: Geometry3D, s: Scene3D, w: u32, h: u32)
+    needs { Host, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let (px, ms) = linux_light_tree_timed_trace(g, s, w, h)?
+    linux_light_tree_write_f32s("$dir/$name.bin", px.view_of())?
+    let ms_v: [f32; 1] = [ms.to_f32()]
+    linux_light_tree_write_f32s("$dir/$name.ms", ms_v)?
+}
+
+priv fn linux_light_tree_run_child(role: str, dir: str)
+    needs { Host, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.55, 2))
+    if role == "bad" {
+        let s = linux_light_tree_small_scene(panel, 7u64, 2u32, 1u64)
+        let ok = try { let _ = trace_size(g, s, 8u32, 8u32)?; true } catch {
+            Error { detail, .. } => {
+                if !detail.contains("BLOODSHOT_LIGHT_TREE") {
+                    fail err(ErrorKind.Host, "expected BLOODSHOT_LIGHT_TREE in error, got: $detail")
+                }
+                false
+            }
+        }
+        if ok { fail err(ErrorKind.Host, "expected invalid BLOODSHOT_LIGHT_TREE to fail") }
+        return
+    }
+    if role == "auto" {
+        linux_light_tree_write_f32s("$dir/small7_auto.bin",
+            trace_size(g, linux_light_tree_small_scene(panel, 7u64, 8u32, 11u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/small15_auto.bin",
+            trace_size(g, linux_light_tree_small_scene(panel, 15u64, 8u32, 12u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/room64_16_auto.bin",
+            trace_size(g, linux_light_tree_room64(panel, ball, 16u32, 71u64), 32u32, 32u32)?.view_of())?
+        return
+    }
+    if role == "off" {
+        linux_light_tree_write_f32s("$dir/small7_off.bin",
+            trace_size(g, linux_light_tree_small_scene(panel, 7u64, 8u32, 11u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/small15_off.bin",
+            trace_size(g, linux_light_tree_small_scene(panel, 15u64, 8u32, 12u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/small7_off_hi.bin",
+            trace_size(g, linux_light_tree_small_scene(panel, 7u64, 192u32, 13u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/mix32_ra.bin",
+            trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 101u64, false), 24u32, 24u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/mix32_rb.bin",
+            trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 102u64, false), 24u32, 24u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/fog32_ra.bin",
+            trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 201u64, true), 24u32, 24u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/fog32_rb.bin",
+            trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 202u64, true), 24u32, 24u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/sun25_off.bin",
+            trace_size(g, linux_light_tree_sun25(panel, 192u32, 601u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/room64_ra.bin",
+            trace_size(g, linux_light_tree_room64(panel, ball, 256u32, 401u64), 32u32, 32u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/room64_rb.bin",
+            trace_size(g, linux_light_tree_room64(panel, ball, 256u32, 402u64), 32u32, 32u32)?.view_of())?
+        linux_light_tree_save_timed(dir, "room64_16_off", g, linux_light_tree_room64(panel, ball, 16u32, 71u64), 32u32, 32u32)?
+        return
+    }
+    if role == "on" {
+        linux_light_tree_write_f32s("$dir/small7_on_hi.bin",
+            trace_size(g, linux_light_tree_small_scene(panel, 7u64, 192u32, 14u64), 16u32, 16u32)?.view_of())?
+        let m32a = trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 103u64, false), 24u32, 24u32)?
+        let m32b = trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 103u64, false), 24u32, 24u32)?
+        assert linux_light_tree_bits_eq(m32a.view_of(), m32b.view_of())
+        linux_light_tree_write_f32s("$dir/mix32_on.bin", m32a.view_of())?
+        linux_light_tree_write_f32s("$dir/fog32_on.bin",
+            trace_size(g, linux_light_tree_mixed_scene(panel, ball, 256u32, 203u64, true), 24u32, 24u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/sun25_on.bin",
+            trace_size(g, linux_light_tree_sun25(panel, 192u32, 601u64), 16u32, 16u32)?.view_of())?
+        linux_light_tree_write_f32s("$dir/room64_on_hi.bin",
+            trace_size(g, linux_light_tree_room64(panel, ball, 256u32, 403u64), 32u32, 32u32)?.view_of())?
+        linux_light_tree_save_timed(dir, "room64_16_on", g, linux_light_tree_room64(panel, ball, 16u32, 71u64), 32u32, 32u32)?
+        let r64b = trace_size(g, linux_light_tree_room64(panel, ball, 16u32, 71u64), 32u32, 32u32)?
+        let r64a = linux_light_tree_read_f32s("$dir/room64_16_on.bin")?
+        assert linux_light_tree_bits_eq(r64a.view_of(), r64b.view_of())
+        return
+    }
+    fail err(ErrorKind.Host, "unknown linux light tree test role '$role'")
+}
+
+priv fn linux_light_tree_spawn(exe: str, role: str, mode: str, dir: str)
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_LIGHT_TREE",
+        "-u", "BLOODSHOT_SPP",
+        "-u", "BLOODSHOT_BOUNCES",
+        "-u", "BLOODSHOT_ADAPTIVE_ERROR",
+        "BLOODSHOT_TRACE=cpu",
+        "BLOODSHOT_LINUX_LT_ROLE=$role",
+        "BLOODSHOT_LINUX_LT_DIR=$dir",
+    ]
+    if mode.len() > 0 { cmd.args.push("BLOODSHOT_LIGHT_TREE=$mode") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                cmd.args.push(a)
+                i += 1
+            }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Host, "linux light tree child '$role' (mode='$mode') failed: ${out.stdout} ${out.stderr}")
+    }
+}
+
+priv fn linux_light_tree_luma_drift_pct(ref_px: [f32], test_px: [f32]) -> f64 {
+    let lr = linux_light_tree_mean_luma(ref_px)
+    let lt = linux_light_tree_mean_luma(test_px)
+    100.0 * (lt - lr) / (if lr > 1.0e-12 { lr } else { 1.0e-12 })
+}
+
+test "bloodshot.gpu: Linux CPU SAOH light tree parity, unbiased MIS (with fog/volume), 64-lamp RMSE, and determinism" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_LINUX_LT_ROLE") ?? ""
+        if role.len() > 0 {
+            let dir = std.sys.Env.var("BLOODSHOT_LINUX_LT_DIR") ?? "target/linux_lt_test"
+            linux_light_tree_run_child(role, dir)?
+            return
+        }
+        let dir = "target/linux_lt_test"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer { let _ = linux_light_tree_rm_dir(dir) }
+        let _ = linux_light_tree_rm_dir(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let exe = std.sys.Process.self_path()?
+
+        for bad in ["2", "yes", "-1", " 1"] {
+            linux_light_tree_spawn(exe, "bad", bad, dir)?
+        }
+        linux_light_tree_spawn(exe, "off", "0", dir)?
+        linux_light_tree_spawn(exe, "on", "1", dir)?
+        linux_light_tree_spawn(exe, "auto", "", dir)?
+
+        // 1. < 16 finite lights: auto is bit-identical to BLOODSHOT_LIGHT_TREE=0.
+        for tag in ["small7", "small15"] {
+            let off = linux_light_tree_read_f32s("$dir/${tag}_off.bin")?
+            let auto_px = linux_light_tree_read_f32s("$dir/${tag}_auto.bin")?
+            assert linux_light_tree_bits_eq(off.view_of(), auto_px.view_of())
+        }
+        // Forced-on 7-light scene stays unbiased.
+        let s7_off_hi = linux_light_tree_read_f32s("$dir/small7_off_hi.bin")?
+        let s7_on_hi = linux_light_tree_read_f32s("$dir/small7_on_hi.bin")?
+        let s7_rep = diff_linear_f32(s7_off_hi.view_of(), s7_on_hi.view_of(), 16u32, 16u32, 1.0e-6)?
+        let s7_drift = linux_light_tree_luma_drift_pct(s7_off_hi.view_of(), s7_on_hi.view_of())
+        std.sys.Stdio.eprintln("LINUX_LT small7_forced luma_drift_pct=$s7_drift bias_pct=${s7_rep.bias_pct}")
+        assert s7_rep.nonfinite_pixels == 0 && s7_drift.abs() < 2.0
+
+        // 2. >= 16 finite lights: auto matches BLOODSHOT_LIGHT_TREE=1 bit-for-bit.
+        let r64_on = linux_light_tree_read_f32s("$dir/room64_16_on.bin")?
+        let r64_auto = linux_light_tree_read_f32s("$dir/room64_16_auto.bin")?
+        assert linux_light_tree_bits_eq(r64_on.view_of(), r64_auto.view_of())
+
+        // 3. Unstarved directional sun alongside 24 intense rear point lights.
+        let sun_off = linux_light_tree_read_f32s("$dir/sun25_off.bin")?
+        let sun_on = linux_light_tree_read_f32s("$dir/sun25_on.bin")?
+        let sun_rep = diff_linear_f32(sun_off.view_of(), sun_on.view_of(), 16u32, 16u32, 1.0e-6)?
+        let sun_drift = linux_light_tree_luma_drift_pct(sun_off.view_of(), sun_on.view_of())
+        std.sys.Stdio.eprintln("LINUX_LT sun25 luma_drift_pct=$sun_drift bias_pct=${sun_rep.bias_pct}")
+        assert sun_rep.nonfinite_pixels == 0 && linux_light_tree_mean_luma(sun_on.view_of()) > 0.1
+        assert sun_drift.abs() < 2.0
+
+        // 4. Unbiased MIS on 32 mixed emitters, both clear and with fog/haze/mist/scattering volume.
+        for tag in ["mix32", "fog32"] {
+            let ra = linux_light_tree_read_f32s("$dir/${tag}_ra.bin")?
+            let rb = linux_light_tree_read_f32s("$dir/${tag}_rb.bin")?
+            let on = linux_light_tree_read_f32s("$dir/${tag}_on.bin")?
+            let ravg = linux_light_tree_avg_pair(ra.view_of(), rb.view_of())
+            let rep = diff_linear_f32(ravg.view_of(), on.view_of(), 24u32, 24u32, 1.0e-6)?
+            let drift = linux_light_tree_luma_drift_pct(ravg.view_of(), on.view_of())
+            let lr = linux_light_tree_mean_luma(ravg.view_of())
+            let lo = linux_light_tree_mean_luma(on.view_of())
+            std.sys.Stdio.eprintln("LINUX_LT $tag luma_ref=$lr luma_on=$lo luma_drift_pct=$drift bias_pct=${rep.bias_pct}")
+            assert rep.nonfinite_pixels == 0 && lr > 0.05
+            assert drift.abs() < 2.0
+        }
+
+        // 5. 64-lamp room: unbiasedness + equal-spp A/B-corrected RMSE reduction & timing.
+        let r_ra = linux_light_tree_read_f32s("$dir/room64_ra.bin")?
+        let r_rb = linux_light_tree_read_f32s("$dir/room64_rb.bin")?
+        let r_avg = linux_light_tree_avg_pair(r_ra.view_of(), r_rb.view_of())
+        let r_on_hi = linux_light_tree_read_f32s("$dir/room64_on_hi.bin")?
+        let r_hi_rep = diff_linear_f32(r_avg.view_of(), r_on_hi.view_of(), 32u32, 32u32, 1.0e-6)?
+        let r_drift = linux_light_tree_luma_drift_pct(r_avg.view_of(), r_on_hi.view_of())
+        std.sys.Stdio.eprintln("LINUX_LT room64_256 luma_drift_pct=$r_drift bias_pct=${r_hi_rep.bias_pct}")
+        assert r_hi_rep.nonfinite_pixels == 0 && r_drift.abs() < 2.0
+
+        let r64_off = linux_light_tree_read_f32s("$dir/room64_16_off.bin")?
+        let ms_off = linux_light_tree_read_f32s("$dir/room64_16_off.ms")?[0].to_f64()
+        let ms_on = linux_light_tree_read_f32s("$dir/room64_16_on.ms")?[0].to_f64()
+        let spec = AbDiffSpec { width: 32u32, height: 32u32, eps: 1.0e-6, domain: .LinearExr }
+        let rep_off = diff_linear_ab(r64_off.view_of(), r_ra.view_of(), r_rb.view_of(), spec)?
+        let rep_on = diff_linear_ab(r64_on.view_of(), r_ra.view_of(), r_rb.view_of(), spec)?
+        assert rep_off.nonfinite_pixels == 0 && rep_on.nonfinite_pixels == 0
+        let .Some(ab_off) = rep_off.ab else { fail err(ErrorKind.Host, "missing A/B metrics for room64_16_off") }
+        let .Some(ab_on) = rep_on.ab else { fail err(ErrorKind.Host, "missing A/B metrics for room64_16_on") }
+        std.sys.Stdio.eprintln(
+            "LINUX_LT room64_16_off rmse_rgb=${ab_off.rmse_corrected} rmse_luma=${ab_off.luma_rmse_corrected} raw_rmse=${rep_off.rmse} ms=$ms_off"
+        )
+        std.sys.Stdio.eprintln(
+            "LINUX_LT room64_16_on  rmse_rgb=${ab_on.rmse_corrected} rmse_luma=${ab_on.luma_rmse_corrected} raw_rmse=${rep_on.rmse} ms=$ms_on"
+        )
+        assert ab_on.rmse_corrected < ab_off.rmse_corrected * 0.75
+    }
+}
