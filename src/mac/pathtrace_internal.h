@@ -156,6 +156,7 @@ typedef struct {
     } matExt;
     struct {
         id<MTLBuffer> buf;
+        NSData *raw; // authored BsMedium3D words (mapIndex, before GPU vol_slot rewrite)
         uint32_t count;
         bool lit;
     } mediums;
@@ -353,6 +354,14 @@ void bs_trace_accum(BsTrace *frame, uint32_t mode, uint32_t sample_start);
 // Consumes the independent plate command buffer and waits for all strips and filters.
 bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop,
                      uint32_t w, uint32_t h, char *err, size_t cap);
+bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
+                              id<MTLTexture> backdrop, bool warm, BsMergePlan *merge,
+                              uint32_t w, uint32_t h, char *err, size_t cap);
+BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArray<BsAccel> *meshes);
+bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
+                           BsFeatures *features, uint32_t w, uint32_t h, char *err, size_t cap);
+bool bs_trace_render_history(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
+                             uint32_t w, uint32_t h, char *err, size_t cap);
 bool bs_trace_dome(BsTrace *frame, const uint32_t *map, char *err, size_t cap);
 enum { BsStatic, BsRigid, BsDeform, BsTraversalCount };
 static inline unsigned bs_traversal(const BsTrace *f) {
@@ -435,6 +444,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
 void bs_trace_mediums_clear(BsTrace *frame);
 bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
                             BsTrace *frame, char *err, size_t cap);
+void bs_trace_side_tables_share(BsTrace *dst, const BsTrace *src);
 // Deferred texture upload batch: bs_maps_material queues Private uploads and mipgen
 // (auto-flushing past 128 MiB and calling bs_maps_discard on failure). Callers must
 // call bs_maps_flush before bs_maps_bind, or bs_maps_discard (idempotent) on any

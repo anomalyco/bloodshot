@@ -1,0 +1,306 @@
+/// MetalRT regression tests for symmetric temporal merge on scenes carrying
+/// `MaterialExtensions3D` (`Weave`, `specular_aa`, `Medium3D`) and for
+/// `trace_size` forwarding those side tables.
+namespace bloodshot
+
+priv const MERGE_EXT_W: u32 = 64u32
+priv const MERGE_EXT_H: u32 = 48u32
+
+priv fn clone_side_tables(src: MaterialExtensions3D) -> MaterialExtensions3D {
+    MaterialExtensions3D {
+        data: src.data.clone()
+        ext_of_draw: src.ext_of_draw.clone()
+        mediums: src.mediums.clone()
+    }
+}
+
+priv fn packet_with_sides(s: Scene3D, frame: u64, radius: u64) -> Scene3D {
+    let shot = Scene3D { mat_exts: clone_side_tables(s.mat_exts) }
+    shot.params.reserve(s.params.len() * (2 * radius + 1))
+    for i in 0..=(2 * radius) { append_raw(mut shot.params, s, frame + i - radius) }
+    seal_merge(mut shot.params, radius, 2 * radius + 1)
+    move shot
+}
+
+priv fn bare_linear_trace(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let pixels = std.buf.filled<f32>(n, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
+    if Host.pathtrace_linear(g.vertices, g.indices, g.spans, g.maps, s.params, w, h, mut rgba) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "bare linear probe failed"))
+    }
+    rgba.to_vec()
+}
+
+priv fn woven_scene(panel: MeshId, warp: Map3D, tint: V3, spp: u32, key: u64) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        chart_camera(),
+        Trace3D { sample_key: .Some(key), spp, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    let mat = Material3D {
+        albedo: v3(0.85, 0.8, 0.75)
+        metallic: 0.35
+        roughness: 0.45
+        anisotropy: 0.65
+        specular_aa: 1.0
+        weave: Weave { warp: warp.r(), weft_tint: tint, weft_roughness: 0.55, weft_anisotropy: 0.6 }
+    }
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -0.05)).scaled(2.0, 2.0, 1.0), mat)
+    s.studio_light(panel, v3(0.45, 0.3, 1.4), v3(1.6, 0.0, 0.0), v3(0.0, 1.4, 0.0), v3(1.8, 1.7, 1.6))
+    move s
+}
+
+priv fn volume_scene(
+    panel: MeshId, cube: MeshId, vol: VolId, emit_scale: f32, cube_x: f32, spp: u32, key: u64,
+) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 42.0 },
+        Trace3D { sample_key: .Some(key), spp, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    // Diffuse backdrop filling the frame around and behind the volume box.
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.2)).scaled(8.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.75, 0.72, 0.68), roughness: 0.85 })
+    let medium = Medium3D {
+        volume: vol
+        majorant: 1.6
+        sigma_s_scale: 0.8
+        sigma_a_scale: v3(0.4, 0.4, 0.4)
+        emit_color: v3(1.0, 0.55, 0.2)
+        emit_scale
+        max_steps: 128u32
+        max_scatters: 4u32
+    }
+    s.instance(cube, Transform3D.at(v3(cube_x, 0.0, 0.0)).scaled(0.45, 0.45, 0.45),
+        Material3D { ior: 1.0, transmission: 1.0, medium })
+    s.studio_light(panel, v3(0.8, 0.9, 2.2), v3(2.4, 0.0, 0.0), v3(0.0, 2.0, 0.0), v3(2.0, 1.9, 1.8))
+    move s
+}
+
+priv fn measure_series(
+    label: str, g: Geometry3D, s: Scene3D, reference: [f32], radius: u64,
+) -> (f64, f64) needs { Host, std.sys.Stdio } fails { Error } {
+    let images: Vec<Vec<u8>> = []
+    let sq = 0.0f64
+    let _ = v3d_trace(g, packet_with_sides(s, 3, radius), MERGE_EXT_W, MERGE_EXT_H)?
+    for tick in 4..12 {
+        let image = v3d_trace(g, packet_with_sides(s, tick, radius), MERGE_EXT_W, MERGE_EXT_H)?
+        let stats = oidn_stats(image, reference, MERGE_EXT_W, MERGE_EXT_H)
+        assert stats.all_finite && stats.non_neg
+        sq += stats.rmse * stats.rmse
+        let rgba = Vec.with_capacity<u8>(image.len())
+        for i in 0..image.len() {
+            rgba.push(if i % 4 == 3 { 255u8 } else { df_lin_to_srgb_u8(image[i].to_f64()) })
+        }
+        images.push(move rgba)
+    }
+    let qa = scan_flicker_rgba(images, MERGE_EXT_W, MERGE_EXT_H, FlickerScanOptions {})
+    let rmse = std.f64.sqrt(sq / images.len().to_f64())
+    std.sys.Stdio.eprintln("merge-$label R=$radius: rmse=$rmse shimmer=${qa.shimmer_mean}")
+    (rmse, qa.shimmer_mean)
+}
+
+@derive(Copy)
+priv struct SideTableRig {
+    panel: MeshId
+    cube: MeshId
+    warp: Map3D
+    vol: VolId
+    use_volume: bool
+    change_at: u64
+}
+
+impl Painter for SideTableRig {
+    fn draw(r: SideTableRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("merge_side", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let altered = sample.frame == r.change_at
+        if r.use_volume {
+            let emit = if altered { 3.5f32 } else { 0.4f32 }
+            stage.scene3d = volume_scene(r.panel, r.cube, r.vol, emit, 0.0, 8u32, sample.frame)
+        } else {
+            let tint = if altered { v3(0.2, 0.9, 0.3) } else { v3(0.95, 0.25, 0.2) }
+            stage.scene3d = woven_scene(r.panel, r.warp, tint, 8u32, sample.frame)
+        }
+        v.end(move root)
+    }
+}
+
+priv fn sample_side_window(
+    scene: Scene<SideTableRig>, tick: u64, mut scratch: HistoryScratch,
+) -> (bool, u64, Scene3D) {
+    let spec = scene.spec
+    let now = frame_to_ns(tick, spec.fps)
+    let stage = Stage.for_spec(scene.tl.clone(), spec)
+    let slab = ui.engine.Frame.new<PreviewMsg>(FRAME_SLAB_CAP, spec.logical_w(), spec.logical_h())
+    history_sample(scene, spec, tick, now, mut stage, mut slab)
+    let stride = stage.scene3d.params.len()
+    let ok = merge_window_into(scene, spec, now, stage.scene3d, mut scratch)
+    (ok, stride, move stage.scene3d)
+}
+
+test "bloodshot.gpu: trace_size forwards Medium3D and MatExt side tables" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let cube = g.add(v3d_cube())
+        let vol = Vol3D.new(4u32, 4u32, 4u32)?
+        vol.fill(1.0, 1.0, 1.0, 1.0)
+        let vid = g.volume(vol, VolFormat3D.Rgba16Float)?
+        let warp = Field2D.fill(4u32, 4u32, 0.0).upload_linear(mut g)?
+
+        let vs = volume_scene(panel, cube, vid, 2.5, 0.0, 16u32, 11u64)
+        assert vs.mat_exts.mediums.len() > 0 && vs.mat_exts.data.len() > 0
+        let expected_v = v3d_trace(g, vs, 32u32, 32u32)?
+        let bare_v = bare_linear_trace(g, vs, 32u32, 32u32)?
+        assert count_diff_bits(expected_v, bare_v) > 100
+        let got_v = trace_size(g, vs, 32u32, 32u32)?
+        assert count_diff_bits(got_v, expected_v) == 0
+
+        let ws = woven_scene(panel, warp, v3(0.15, 0.9, 0.25), 16u32, 13u64)
+        assert ws.mat_exts.data.len() > 0 && ws.mat_exts.mediums.len() == 0
+        let expected_w = v3d_trace(g, ws, 32u32, 32u32)?
+        let bare_w = bare_linear_trace(g, ws, 32u32, 32u32)?
+        assert count_diff_bits(expected_w, bare_w) > 100
+        let got_w = trace_size(g, ws, 32u32, 32u32)?
+        assert count_diff_bits(got_w, expected_w) == 0
+    }
+}
+
+test "bloodshot.gpu: temporal merge activates on Weave and specular_aa and replays bit-identically" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let cube = g.add(v3d_cube())
+        let warp = Field2D.fill(4u32, 4u32, 0.25).upload_linear(mut g)?
+        let vol = Vol3D.new(2u32, 2u32, 2u32)?
+        vol.fill(1.0, 0.0, 1.0, 1.0)
+        let vid = g.volume(vol, VolFormat3D.Rgba16Float)?
+
+        let tint_a = v3(0.95, 0.25, 0.2)
+        let tint_b = v3(0.2, 0.9, 0.3)
+        let ref_scene = woven_scene(panel, warp, tint_a, 256u32, 137u64)
+        assert ref_scene.mat_exts.data.len() > 0
+        let reference = v3d_trace(g, ref_scene, MERGE_EXT_W, MERGE_EXT_H)?
+
+        let s_a = woven_scene(panel, warp, tint_a, 8u32, 4u64)
+        let r0 = measure_series("weave", g, s_a, reference, 0)?
+        let r1 = measure_series("weave", g, s_a, reference, 1)?
+        let r2 = measure_series("weave", g, s_a, reference, 2)?
+        assert r1.0 < r0.0 * 0.9 && r1.1 < r0.1 * 0.85
+        assert r2.0 < r0.0 * 0.85 && r2.1 < r0.1 * 0.8
+
+        // Bit-identical replay across cache rotation and seek.
+        let first = v3d_trace(g, packet_with_sides(s_a, 5, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        for tick in 6..12 {
+            let _ = v3d_trace(g, packet_with_sides(s_a, tick, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        }
+        let replay = v3d_trace(g, packet_with_sides(s_a, 5, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(first, replay) == 0
+
+        // Changing MatExt with identical params/sample_key must invalidate cached merge slots.
+        let s_b = woven_scene(panel, warp, tint_b, 8u32, 4u64)
+        let merged_b = v3d_trace(g, packet_with_sides(s_b, 5, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(first, merged_b) > 500
+        let replay_a = v3d_trace(g, packet_with_sides(s_a, 5, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(first, replay_a) == 0
+
+        // merge_window_into packs matching MatExt neighbours and stops at a MatExt change.
+        let spec = CanvasSpec { temporal_merge: 1u8, fps: Fps(6u32), ..CanvasSpec.hd1080p60() }
+        let scene = Scene<SideTableRig> {
+            title: "WeaveMerge", spec, duration_ns: NS_PER_S
+            rig: SideTableRig { panel, cube, warp, vol: vid, use_volume: false, change_at: 2 }
+            geometry: move g
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S }, audio: []
+        }
+        let scratch = HistoryScratch.new()
+        // Frame 4 has matching neighbours 3 and 5 -> full 3-frame window.
+        let (ok4, stride4, _) = sample_side_window(scene, 4, mut scratch)
+        assert ok4 && scratch.shot.params.len() == 3 * stride4
+        // Frame 2 differs from both 1 and 3 -> isolated 1-frame window, bit-identical to raw.
+        let (ok2, stride2, cur2) = sample_side_window(scene, 2, mut scratch)
+        assert ok2 && scratch.shot.params.len() == stride2
+        let iso2 = trace_size(scene.geometry, scratch.shot, MERGE_EXT_W, MERGE_EXT_H)?
+        let raw2 = trace_size(scene.geometry, packet_with_sides(cur2, 2, 0), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(iso2, raw2) == 0
+    }
+}
+
+test "bloodshot.gpu: temporal merge supports static Medium3D and rejects changed or moving media" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let cube = g.add(v3d_cube())
+        let warp = Field2D.fill(2u32, 2u32, 0.5).upload_linear(mut g)?
+        let vol_a = Vol3D.new(4u32, 4u32, 4u32)?
+        vol_a.fill(1.0, 1.0, 1.0, 1.0)
+        let vid_a = g.volume(vol_a, VolFormat3D.Rgba16Float)?
+        let vol_b = Vol3D.new(4u32, 4u32, 4u32)?
+        vol_b.fill(0.2, 0.2, 0.0, 1.0)
+        let vid_b = g.volume(vol_b, VolFormat3D.Rgba16Float)?
+
+        let ref_scene = volume_scene(panel, cube, vid_a, 0.6, 0.0, 192u32, 211u64)
+        assert ref_scene.mat_exts.mediums.len() > 0
+        let reference = v3d_trace(g, ref_scene, MERGE_EXT_W, MERGE_EXT_H)?
+
+        let s_a = volume_scene(panel, cube, vid_a, 0.6, 0.0, 8u32, 4u64)
+        let r0 = measure_series("medium", g, s_a, reference, 0)?
+        let r1 = measure_series("medium", g, s_a, reference, 1)?
+        let r2 = measure_series("medium", g, s_a, reference, 2)?
+        assert r1.0 < r0.0 && r1.1 < r0.1 * 0.9
+        assert r2.0 < r0.0 && r2.1 < r0.1 * 0.85
+
+        // Center volume pixels keep the current exposure (no volumetric smear/ghosting),
+        // while surrounding wall pixels merge.
+        let single = v3d_trace(g, packet_with_sides(s_a, 8, 0), MERGE_EXT_W, MERGE_EXT_H)?
+        let merged = v3d_trace(g, packet_with_sides(s_a, 8, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(single, merged) > 200
+        let center_idx = 4u64 * ((MERGE_EXT_H / 2u32).to_u64() * MERGE_EXT_W.to_u64() + (MERGE_EXT_W / 2u32).to_u64())
+        for c in 0..3 {
+            assert single[center_idx + c].to_bits() == merged[center_idx + c].to_bits()
+        }
+
+        // Moving the Medium3D container between frames acts as a cut (zero ghosting).
+        let moved = volume_scene(panel, cube, vid_a, 0.6, 0.5, 8u32, 7u64)
+        let triplet = Scene3D { mat_exts: clone_side_tables(s_a.mat_exts) }
+        triplet.params.reserve(3 * s_a.params.len())
+        append_raw(mut triplet.params, moved, 7)
+        append_raw(mut triplet.params, s_a, 8)
+        append_raw(mut triplet.params, moved, 9)
+        seal_merge(mut triplet.params, 1, 3)
+        let after_move = v3d_trace(g, triplet, MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(single, after_move) == 0
+
+        // Changing Medium3D (different Vol3D map index and emission) with identical params
+        // and sample_key must not reuse cached radiance from vid_a, and replay stays exact.
+        let s_b = volume_scene(panel, cube, vid_b, 0.0, 0.0, 8u32, 8u64)
+        let single_b = v3d_trace(g, packet_with_sides(s_b, 8, 0), MERGE_EXT_W, MERGE_EXT_H)?
+        let merged_b = v3d_trace(g, packet_with_sides(s_b, 8, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        assert (merged[center_idx] - merged_b[center_idx]).abs() > 0.05
+        for c in 0..3 {
+            assert single_b[center_idx + c].to_bits() == merged_b[center_idx + c].to_bits()
+        }
+        let replay_a = v3d_trace(g, packet_with_sides(s_a, 8, 1), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(merged, replay_a) == 0
+
+        // merge_window_into isolates a frame whose Medium3D record changes.
+        let spec = CanvasSpec { temporal_merge: 1u8, fps: Fps(6u32), ..CanvasSpec.hd1080p60() }
+        let scene = Scene<SideTableRig> {
+            title: "MediumMerge", spec, duration_ns: NS_PER_S
+            rig: SideTableRig { panel, cube, warp, vol: vid_a, use_volume: true, change_at: 2 }
+            geometry: move g
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S }, audio: []
+        }
+        let scratch = HistoryScratch.new()
+        let (ok4, stride4, _) = sample_side_window(scene, 4, mut scratch)
+        assert ok4 && scratch.shot.params.len() == 3 * stride4
+        let (ok2, stride2, cur2) = sample_side_window(scene, 2, mut scratch)
+        assert ok2 && scratch.shot.params.len() == stride2
+        let iso2 = trace_size(scene.geometry, scratch.shot, MERGE_EXT_W, MERGE_EXT_H)?
+        let raw2 = trace_size(scene.geometry, packet_with_sides(cur2, 2, 0), MERGE_EXT_W, MERGE_EXT_H)?
+        assert count_diff_bits(iso2, raw2) == 0
+    }
+}
