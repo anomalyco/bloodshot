@@ -15,7 +15,7 @@ The wrapper builds as needed. `--lint` runs the CPU verifier. `--fail-fast` can 
 | [Report field](../../../src/verify/rules.blood) | How to use it |
 |---|---|
 | `frames`, `elapsed_ms`, `findings` | Check coverage and the failing rule. Inspect f−1, f and f+1. A deliberate editorial cut belongs in `Scene.cuts`; an intentional fast slide or whip pan belongs in `Scene.whips` (per-frame contrast, overflow and clip checks stay active). |
-| `warnings` | Non-fatal advisories, including MetalRT-only `Scene3D` features (`SphereCloud3D`, `Medium3D`, `Material3D.masks`, `Material3D.weather`/triplanar/`matte_group`) skipped on Linux and Windows. |
+| `warnings` | Non-fatal advisories, including MetalRT-only `Scene3D` features (`SphereCloud3D`, `Medium3D`, `Material3D.masks`, `Material3D.weather`/triplanar/`matte_group`/`weave`/`specular_aa`) skipped on Linux and Windows. |
 | `first_defect`, `defects` | Read `frame`, `rule`, `detail` and `bbox` (`{x,y,w,h}` in logical points or `null`; multiply by backing scale for pixels). `defects` lists up to `VerifyConfig.max_defects` hits (64 by default) across the checked `--from`/`--to` range. |
 | `audit.word_collision_details` | Check the two strings, `bbox_a`, `bbox_b`, `first_frame`, `span_frames` and `gap_pt`. `VerifyConfig.max_word_collision_details` caps JSON detail at 64 by default; 0 uncaps it. Use the count for the total. |
 | `audit.peak_quads`, `peak_tris`, `peak_strokes`, `peak_shader_rects` | Check [drawing budgets](graphics.md#panels-glass-and-light). A dropped instance or `gpu_cap_exceeded` means the picture is incomplete. |

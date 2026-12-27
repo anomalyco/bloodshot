@@ -177,9 +177,10 @@ static double oidn_ms_since(uint64_t t0) {
     return (double)(mach_absolute_time() - t0) * (double)tb.numer / ((double)tb.denom * 1e6);
 }
 
-static BsOidnAuxMode oidn_aux_mode_env(void) {
+// A path that scatters in a lit medium leaves no guide, so guides seen through one are noisy.
+static BsOidnAuxMode oidn_aux_mode_env(bool mist) {
     const char *v = getenv("BLOODSHOT_DENOISE_AUX");
-    if (!v || !v[0] || strcmp(v, "clean") == 0) return BS_OIDN_AUX_CLEAN;
+    if (!v || !v[0] || strcmp(v, "auto") == 0) return mist ? BS_OIDN_AUX_PREFILTER : BS_OIDN_AUX_CLEAN;
     if (strcmp(v, "prefilter") == 0) return BS_OIDN_AUX_PREFILTER;
     if (strcmp(v, "noisy") == 0) return BS_OIDN_AUX_NOISY;
     return BS_OIDN_AUX_CLEAN;
@@ -419,11 +420,11 @@ bool bs_trace_oidn_enabled(void) {
     return v && strcmp(v, "oidn") == 0;
 }
 
-bool bs_trace_oidn_ready(char *err, size_t cap) {
+bool bs_trace_oidn_ready(bool mist, char *err, size_t cap) {
     const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
     const uint64_t tInit0 = logInfo ? mach_absolute_time() : 0u;
     const bool f32 = oidn_use_f32_env();
-    const BsOidnAuxMode auxMode = oidn_aux_mode_env();
+    const BsOidnAuxMode auxMode = oidn_aux_mode_env(mist);
     const int quality = oidn_quality_env();
     const int auxQuality = oidn_aux_quality(quality);
     if (g_oidn.ready) {
@@ -590,17 +591,17 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
                                    id<MTLTexture> spec, id<MTLTexture> front,
                                    id<MTLTexture> albedo, id<MTLTexture> guide,
                                    id<MTLTexture> dst, uint32_t ox, uint32_t oy,
-                                   uint32_t w, uint32_t h, char *err, size_t cap) {
+                                   uint32_t w, uint32_t h, bool mist, char *err, size_t cap) {
     if (!cb || !diff || !albedo || !guide || !dst || !w || !h || w > 16384u || h > 16384u ||
         ox >= diff.width || oy >= diff.height || w > diff.width - ox || h > diff.height - oy) {
         bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: invalid texture or dimensions");
         return nil;
     }
     const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
-    if (!bs_trace_oidn_ready(err, cap)) return nil;
+    if (!bs_trace_oidn_ready(mist, err, cap)) return nil;
     const uint64_t tBind0 = logInfo ? mach_absolute_time() : 0u;
     const bool f32 = oidn_use_f32_env();
-    const BsOidnAuxMode auxMode = oidn_aux_mode_env();
+    const BsOidnAuxMode auxMode = oidn_aux_mode_env(mist);
     const int quality = oidn_quality_env();
     bool rebound = false;
     if (!oidn_ensure_bufs(w, h, f32, &rebound, err, cap)) return nil;

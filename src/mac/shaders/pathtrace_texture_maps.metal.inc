@@ -94,8 +94,11 @@ struct MatExt {
     float4 weather_params; // x = ao_radius, y = top_roughness, z = grime_height, w = streak_amount
     float grime_base_y, top_threshold, streak_scale;
     uint dielectric_priority;
+    uint weave_warp;       // MaskRef of the warp-on-top coverage (0 = not woven)
+    uint weft_finish;      // unorm8x4: rgb = weft tint, a = weft roughness
+    float weft_anisotropy, specular_aa;
 };
-static_assert(sizeof(MatExt) == 208, "MatExt ABI");
+static_assert(sizeof(MatExt) == 224, "MatExt ABI");
 
 constant uint kWeatherAo          = 1u << 0;
 constant uint kWeatherMottle      = 1u << 1;
@@ -115,6 +118,7 @@ struct HeteroMedium {
     uint4 meta;                 // x = vol_slot (0..63), y = max_steps, z = max_scatters, w = flags
 };
 static_assert(sizeof(HeteroMedium) == 96, "HeteroMedium ABI");
+constant uint kMediumLit = 1u << 0; // bits 8..15 = back-lobe weight, 16..23 = its |g| (unorm8)
 
 constant uint kExtClearcoat      = 1u << 0;
 constant uint kExtCoatIor        = 1u << 1;
@@ -153,7 +157,7 @@ inline device const MatExt *mat_ext_lookup(device const MapBank &bank, uint draw
     if (drawId >= tbl[0]) return nullptr;
     uint extId = tbl[4u + drawId];
     if (extId == 0u || extId > tbl[1]) return nullptr;
-    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 52u);
+    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 56u);
 }
 
 inline uchar obj_dielectric_priority(device const MapBank &bank, device const Object &o) {
@@ -234,6 +238,12 @@ inline float3 triplanar_weights(float3 n) {
     w = w * w;
     float ws = w.x + w.y + w.z;
     return ws > 1e-12f ? (w / ws) : float3(0.f, 0.f, 1.f);
+}
+
+// The lookups below skip an axis that hardly counts. This is the weight they kept.
+inline float triplanar_kept(float3 n) {
+    float3 w = triplanar_weights(n);
+    return dot(w, select(float3(0.f), float3(1.f), w > 1e-4f));
 }
 
 inline float3 triplanar_map(device const MapBank &bank, float id, float3 wp, float3 n,

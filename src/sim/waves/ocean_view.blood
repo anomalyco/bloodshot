@@ -1,0 +1,661 @@
+/// View-dependent projected-grid ocean bake with LEAN slope filtering
+/// (Olano & Baker 2010), Cox-Munk capillary roughness, aged lacy foam,
+/// and single-scattered underwater crest glow.
+///
+/// Pure, deterministic function of `(Ocean, t_s, view, foam, optics)` in SI
+/// units (metres, seconds, right-handed Y-up, sea level `y = 0`). Parallelized
+/// via `std.tasks.Tasks` with bit-identical output for any worker count.
+namespace bloodshot
+
+priv const OCEAN_VIEW_MAX_VERTS: u64 = 2_097_152u64
+priv const OCEAN_VIEW_MAX_MAP: u32 = 4096u32
+priv const OCEAN_VIEW_MAX_ANISO: u64 = 8u64
+priv const OCEAN_VIEW_IOR: f32 = 1.333f32
+priv const OCEAN_VIEW_ETA: f32 = 0.75018755f32
+priv const OCEAN_VIEW_ROUGH_MIN: f32 = 0.02f32
+priv const OCEAN_VIEW_ROUGH_MAX: f32 = 0.6f32
+priv const OCEAN_VIEW_VAR_FLOOR: f32 = 1.0e-7f32
+priv const OCEAN_VIEW_LARGE_MIN_M: f64 = 4.0
+/// Share of the light below a thick layer of bubbles that comes out through it.
+priv const OCEAN_VIEW_FOAM_TRANS: f32 = 0.40
+/// Share of the sky behind a crest that gets in through its far side.
+priv const OCEAN_VIEW_BACK_TRANS: f32 = 0.85
+
+/// Camera-dependent projected-grid sampling of the sea.
+/// Metres, right-handed Y-up, mean sea level `y = 0`, zero camera roll.
+///
+/// `eye` and `target` must be finite and distinct (`|target - eye| > 1e-6`);
+/// straight-down views and `eye.y` below wave crests are handled without NaN.
+/// `fov_y_deg` in `(0.1, 170)`, `aspect` in `(0.01, 100)`, `grid_x`/`grid_z >= 2`
+/// with product `<= 2_097_152`, `map_x`/`map_z` in `1..=4096`, `far_m > 1`,
+/// `margin` in `[0, 2]`. `lift_m >= 0` raises the grid's horizon so that steep faces near the lens keep
+/// enough rows; `.None` takes the significant wave height `H_s`. Invalid inputs fail with `Error`.
+@derive(Copy)
+pub struct OceanView {
+    pub eye: V3
+    pub target: V3
+    pub fov_y_deg: f32 = 35.0
+    pub aspect: f32 = 1.7777778
+    pub grid_x: u32 = 1024u32
+    pub grid_z: u32 = 640u32
+    pub map_x: u32 = 2048u32
+    pub map_z: u32 = 1280u32
+    pub far_m: f32 = 8000.0
+    pub margin: f32 = 0.15
+    pub lift_m: Option<f32> = .None
+}
+
+/// Optical coefficients (per metre) and lighting for single-scattered water
+/// glow. Defaults represent a clear green coastal sea.
+///
+/// `sigma_a`, `sigma_s`, `sun` (irradiance on a plane facing it), `sky` (mean radiance) and
+/// `sunward` must be finite and `>= 0`; `phase_g` in `(-0.999, 0.999)`; `sun_dir` points toward
+/// the sun (normalized internally; zero or `y <= 0` disables direct sun).
+/// `sunward` is the mean radiance of the sky within some 30 degrees of the sun. It is what a thin
+/// crest shows against the light, and much brighter than the rest when the sun is low. `.None` takes `sky`.
+/// Invalid inputs fail `Ocean.bake_view` with `Error`.
+pub struct OceanOptics {
+    pub sigma_a: V3 = V3 { x: 0.55, y: 0.065, z: 0.14 }
+    pub sigma_s: V3 = V3 { x: 0.04, y: 0.07, z: 0.075 }
+    pub phase_g: f32 = 0.85
+    pub sun_dir: V3 = V3 { x: 0.0, y: 0.34202015, z: -0.9396926 }
+    pub sun: V3 = V3 { x: 3.0, y: 2.8, z: 2.4 }
+    pub sky: V3 = V3 { x: 0.25, y: 0.40, z: 0.65 }
+    pub sunward: Option<V3> = .None
+}
+
+/// Output of `Ocean.bake_view` over one shared `[0, 1]^2` UV square.
+///
+/// `mesh` is Y-up with `u` left-to-right, bottom-up `v` (`v = 1` at far row 0,
+/// `v = 0` at near row `grid_z - 1`), and smooth normals band-limited to the
+/// mesh cell. `normal` holds signed unit tangent-space normals in `[-1, 1]`, foam relief included
+/// (`A = 1`, upload with `upload_normal16`). `roughness` is engine roughness
+/// (`alpha = roughness^2`) in `[0.02, 0.6]`. `foam` is the opacity of the foam in `[0, 1]`: lace,
+/// thin at the lip of every hole and solid where its threads meet.
+/// `aeration` is the same foam before it is laced: how much air is still being
+/// beaten into the water under and around it, `[0, 1]`. Lighten the body colour
+/// with it, or thin the lace where it is low.
+/// `glow` is linear RGB radiance toward `eye`, already multiplied by exit
+/// Fresnel transmission off the full-detail normal. Under foam it is what a layer of bubbles
+/// lets through (`A = 1`, `upload_hdr16`).
+pub struct OceanViewBake {
+    pub mesh: Mesh3D
+    pub normal: Color2D
+    pub roughness: Field2D
+    pub foam: Field2D
+    pub aeration: Field2D
+    pub glow: Color2D
+}
+
+// ── Projected grid ──────────────────────────────────────────────────────────
+
+priv struct OceanProjector {
+    priv eye_x: f64, priv eye_z: f64, priv fh_x: f64, priv fh_z: f64
+    priv rx: f64, priv rz: f64, priv proj_y: f64, priv sin_p: f64, priv cos_p: f64
+    priv sy_top: f64, priv sy_span: f64, priv sx_half: f64, priv far_m: f64
+    // Depth along the lens axis is `r * level + sunk` for the lowest, widest water of a row.
+    priv level: f64, priv sunk: f64
+}
+
+/// How high the sea stands, and how far it leans, around the lens at one instant.
+@derive(Copy)
+priv struct OceanNearSea { priv top_m: f64 = 0.0, priv lean_m: f64 = 0.0 }
+
+@derive(Copy)
+priv struct OceanProjRow { priv t: f64, priv r: f64, priv dt_dv: f64, priv dr_dv: f64 }
+
+@derive(Copy)
+priv struct OceanProjPoint {
+    priv x: f64, priv z: f64, priv maj_x: f32, priv maj_z: f32, priv fp_min: f32, priv fp_max: f32
+}
+
+@inline priv fn OceanView.v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@inline priv fn OceanView.v3_nonneg(v: V3) -> bool {
+    OceanView.v3_finite(v) && v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0
+}
+
+priv fn OceanView.validate(v: OceanView) fails { Error } {
+    if !OceanView.v3_finite(v.eye) || !OceanView.v3_finite(v.target) {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: eye and target must be finite")
+    }
+    let d = v.target.sub(v.eye)
+    let dl2 = d.x.to_f64() * d.x.to_f64() + d.y.to_f64() * d.y.to_f64() + d.z.to_f64() * d.z.to_f64()
+    if !std.f64.is_finite(dl2) || dl2 < 1.0e-12 {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: eye and target must be distinct")
+    }
+    if !std.f32.is_finite(v.fov_y_deg) || v.fov_y_deg <= 0.1 || v.fov_y_deg >= 170.0
+        || !std.f32.is_finite(v.aspect) || v.aspect <= 0.01 || v.aspect >= 100.0
+        || !std.f32.is_finite(v.far_m) || v.far_m <= 1.0
+        || !std.f32.is_finite(v.margin) || v.margin < 0.0 || v.margin > 2.0
+        || !((v.lift_m ?? 0.0) >= 0.0) || !std.f32.is_finite(v.lift_m ?? 0.0) {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: invalid fov_y_deg, aspect, far_m, margin, or lift_m")
+    }
+    if v.grid_x < 2u32 || v.grid_z < 2u32 || v.grid_x.to_u64() * v.grid_z.to_u64() > OCEAN_VIEW_MAX_VERTS {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: grid_x/grid_z must be >= 2 with at most 2097152 vertices")
+    }
+    if v.map_x < 1u32 || v.map_z < 1u32 || v.map_x > OCEAN_VIEW_MAX_MAP || v.map_z > OCEAN_VIEW_MAX_MAP {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: map_x and map_z must be in 1..=4096")
+    }
+}
+
+priv fn OceanOptics.validate(op: OceanOptics) fails { Error } {
+    if !OceanView.v3_nonneg(op.sigma_a) || !OceanView.v3_nonneg(op.sigma_s)
+        || !OceanView.v3_nonneg(op.sun) || !OceanView.v3_nonneg(op.sky) || !OceanView.v3_nonneg(op.sunward ?? op.sky)
+        || !OceanView.v3_finite(op.sun_dir)
+        || !std.f32.is_finite(op.phase_g) || op.phase_g <= -0.999 || op.phase_g >= 0.999 {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: invalid OceanOptics coefficients or lighting")
+    }
+}
+
+/// Time-independent significant wave height `H_s = 4 * sqrt(m0)` from `h0`.
+priv fn ocean_sig_wave_height(o: Ocean) -> f64 {
+    let m0 = 0.0
+    for cs in o.cascades.view_of() {
+        for c in cs.h0.view_of() { m0 += c.re * c.re + c.im * c.im }
+    }
+    4.0 * std.f64.sqrt(std.f64.max(0.0, 2.0 * m0))
+}
+
+priv fn ocean_near_sea(tiles: [OceanLeanTile], v: OceanView, hs_m: f64) -> OceanNearSea {
+    let reach = std.f64.min(3.0 * (std.f64.abs(v.eye.y.to_f64()) + hs_m) + 2.0, 40.0)
+    let step = reach / 16.0
+    let sea = OceanNearSea { top_m: -1.0e9 }
+    for j in 0u64..33u64 {
+        let z = v.eye.z.to_f64() + (j.to_f64() - 16.0) * step
+        for i in 0u64..33u64 {
+            let x = v.eye.x.to_f64() + (i.to_f64() - 16.0) * step
+            let (dx, dy, dz) = (0.0f64, 0.0f64, 0.0f64)
+            for tile in tiles {
+                let lod = std.f64.max(std.f64.log2(step / tile.cell0.to_f64()) - 1.0, 0.0).to_f32()
+                let s = tile.sample_trilinear(lod, x, z)
+                dx += s.dx.to_f64()
+                dy += s.dy.to_f64()
+                dz += s.dz.to_f64()
+            }
+            sea.top_m = std.f64.max(sea.top_m, dy)
+            sea.lean_m = std.f64.max(sea.lean_m, std.f64.sqrt(dx * dx + dz * dz))
+        }
+    }
+    sea
+}
+
+/// How far ahead a ray `a` radians below the horizon has come down by `drop` metres; negative = behind.
+@inline priv fn ocean_ray_reach(drop: f64, a: f64) -> f64 { drop * std.f64.cos(a) / std.f64.sin(a) }
+
+priv fn ocean_proj_new(v: OceanView, hs_m: f64, sea: OceanNearSea) -> OceanProjector {
+    let (dx, dy, dz) = ((v.target.x - v.eye.x).to_f64(), (v.target.y - v.eye.y).to_f64(), (v.target.z - v.eye.z).to_f64())
+    let inv_l = 1.0 / std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let (fx, fy, fz) = (dx * inv_l, dy * inv_l, dz * inv_l)
+    let fh = std.f64.sqrt(fx * fx + fz * fz)
+    let (fh_x, fh_z, rx, rz): (f64, f64, f64, f64) = if fh > 1.0e-6 {
+        (fx / fh, fz / fh, -fz / fh, fx / fh)
+    } else { (0.0, -1.0, 1.0, 0.0) }
+    let half_fov = 0.5 * v.fov_y_deg.to_f64() * (std.f64.PI / 180.0)
+    let tan_y = std.f64.tan(half_fov)
+    let (m, far_m, eye_y) = (v.margin.to_f64(), v.far_m.to_f64(), v.eye.y.to_f64())
+    let lift = if v.lift_m is .Some(m) { m.to_f64() } else { std.f64.max(hs_m, 0.25) }
+    let proj_y = std.f64.max(eye_y + lift, std.f64.max(0.5 * hs_m + 0.25, 0.25))
+    // Positive pitch looks below the horizon; clamp upward-only cameras to a finite strip.
+    let p_cam = std.f64.max(std.f64.atan2(-fy, fh), -std.f64.min(half_fov * 0.9, 1.2))
+    let sy_frame = (1.0 + m) * tan_y
+    let half_m = std.f64.atan(sy_frame)
+    let a_far = std.f64.atan2(proj_y, far_m)
+    // The top of the frame meets the lowest trough last, and farther out by however far that leans.
+    let a_cam_top = p_cam - half_m
+    let a_top = if a_cam_top > 1.0e-3 {
+        let r_far = ocean_ray_reach(std.f64.max(eye_y + hs_m, 0.0), a_cam_top) + sea.lean_m
+        std.f64.max(std.f64.min(a_cam_top, std.f64.atan2(proj_y, r_far)), a_far)
+    } else { a_far }
+    let a_cam_bot = p_cam + half_m
+    // The bottom meets the highest wave around the lens first, or the lowest once it looks back past the
+    // lens, again less the lean. The near row starts there, even if that is behind the lens.
+    let over = eye_y - sea.top_m - 0.03 * hs_m
+    let a_bot0 = if a_cam_bot > 1.0e-3 || over <= 0.0 {
+        let r_near = if a_cam_bot >= 0.5 * std.f64.PI { ocean_ray_reach(std.f64.max(eye_y + hs_m, 0.0), a_cam_bot) }
+            else if over > 0.0 { ocean_ray_reach(over, a_cam_bot) } else { 0.0 }
+        std.f64.min(std.f64.max(a_cam_bot, std.f64.atan2(proj_y, r_near - sea.lean_m)), std.f64.PI - 0.08)
+    } else { a_cam_bot }
+    let a_bot = if a_bot0 <= a_top + 1.0e-3 { a_top + 0.02 } else { a_bot0 }
+    // Aim the lifted projection camera at the midpoint of [a_top, a_bot] so near/far rows stay balanced.
+    let p = 0.5 * (a_top + a_bot)
+    let (sin_p, cos_p) = (std.f64.sin(p), std.f64.cos(p))
+    let sy_top = std.f64.tan(p - a_top)
+    let sy_bot = std.f64.tan(p - a_bot)
+    let sx_half = sy_frame * v.aspect.to_f64()
+    OceanProjector {
+        eye_x: v.eye.x.to_f64(), eye_z: v.eye.z.to_f64(), fh_x, fh_z, rx, rz,
+        proj_y, sin_p, cos_p, sy_top, sy_span: sy_bot - sy_top, sx_half, far_m,
+        // A wave may lean outwards, and away from the lens where the frame is wider.
+        level: fh, sunk: (std.f64.abs(eye_y) + hs_m) * std.f64.abs(fy) + sea.lean_m * std.f64.sqrt(fh * fh + 1.0 / (sx_half * sx_half)),
+    }
+}
+
+@inline priv fn ocean_proj_row(p: OceanProjector, sv: f64, dv: f64) -> OceanProjRow {
+    let sy = p.sy_top + p.sy_span * sv
+    let denom = std.f64.max(p.sin_p - sy * p.cos_p, p.proj_y / (p.far_m + p.proj_y))
+    let (s, inv_d, dsy) = (p.proj_y / denom, 1.0 / denom, p.sy_span * dv)
+    let (r, dr_dv) = (s * (p.cos_p + sy * p.sin_p), s * inv_d * dsy)
+    // Rows are as wide as the lens sees them, so no texel is spent outside the frame.
+    let wide = r * p.level + p.sunk
+    OceanProjRow { t: std.f64.max(wide, 0.25), r, dt_dv: if wide > 0.25 { p.level * dr_dv } else { 0.0 }, dr_dv }
+}
+
+@inline priv fn ocean_proj_point(p: OceanProjector, row: OceanProjRow, su: f64, du: f64) -> OceanProjPoint {
+    let sx = (2.0 * su - 1.0) * p.sx_half
+    let x = p.eye_x + p.fh_x * row.r + p.rx * (row.t * sx)
+    let z = p.eye_z + p.fh_z * row.r + p.rz * (row.t * sx)
+    let lu_d = std.f64.min(std.f64.abs(row.t * 2.0 * p.sx_half * du), p.far_m)
+    let dvx0 = p.fh_x * row.dr_dv + p.rx * (row.dt_dv * sx)
+    let dvz0 = p.fh_z * row.dr_dv + p.rz * (row.dt_dv * sx)
+    let lv0 = std.f64.sqrt(dvx0 * dvx0 + dvz0 * dvz0)
+    let sc = if lv0 > p.far_m { p.far_m / lv0 } else { 1.0 }
+    let lu = std.f32.max(lu_d.to_f32(), 1.0e-5f32)
+    let lv = std.f32.max((lv0 * sc).to_f32(), 1.0e-5f32)
+    if lv >= lu {
+        OceanProjPoint { x, z, maj_x: (dvx0 * sc).to_f32(), maj_z: (dvz0 * sc).to_f32(), fp_min: lu, fp_max: lv }
+    } else {
+        OceanProjPoint { x, z, maj_x: (p.rx * lu_d).to_f32(), maj_z: (p.rz * lu_d).to_f32(), fp_min: lv, fp_max: lu }
+    }
+}
+
+// ── LEAN mip pyramids ───────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct OceanLeanTexel {
+    priv dx: f32 = 0.0, priv dy: f32 = 0.0, priv dz: f32 = 0.0
+    priv sx: f32 = 0.0, priv sz: f32 = 0.0
+    priv dxx: f32 = 0.0, priv dzz: f32 = 0.0, priv dxz: f32 = 0.0
+    priv sx2: f32 = 0.0, priv sz2: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct OceanLeanSample {
+    priv dx: f32 = 0.0, priv dy: f32 = 0.0, priv dz: f32 = 0.0
+    priv sx: f32 = 0.0, priv sz: f32 = 0.0
+    priv dxx: f32 = 0.0, priv dzz: f32 = 0.0, priv dxz: f32 = 0.0
+    priv var_x: f32 = 0.0, priv var_z: f32 = 0.0
+}
+
+priv struct OceanLeanTile {
+    priv length_m: f64, priv inv_len: f64, priv half_cell0: f64, priv cell0: f32
+    priv max_lod: u64, priv offsets: Vec<u64>, priv sizes: Vec<u64>
+    priv data: Vec<OceanLeanTexel>, priv top: OceanLeanTexel
+}
+
+@inline priv fn OceanLeanTexel.mad(a: OceanLeanTexel, b: OceanLeanTexel, w: f32) -> OceanLeanTexel {
+    OceanLeanTexel {
+        dx: a.dx + b.dx * w, dy: a.dy + b.dy * w, dz: a.dz + b.dz * w,
+        sx: a.sx + b.sx * w, sz: a.sz + b.sz * w,
+        dxx: a.dxx + b.dxx * w, dzz: a.dzz + b.dzz * w, dxz: a.dxz + b.dxz * w,
+        sx2: a.sx2 + b.sx2 * w, sz2: a.sz2 + b.sz2 * w,
+    }
+}
+
+@inline priv fn OceanLeanTexel.lerp(a: OceanLeanTexel, b: OceanLeanTexel, t: f32) -> OceanLeanTexel {
+    let it = 1.0 - t
+    OceanLeanTexel {
+        dx: a.dx * it + b.dx * t, dy: a.dy * it + b.dy * t, dz: a.dz * it + b.dz * t,
+        sx: a.sx * it + b.sx * t, sz: a.sz * it + b.sz * t,
+        dxx: a.dxx * it + b.dxx * t, dzz: a.dzz * it + b.dzz * t, dxz: a.dxz * it + b.dxz * t,
+        sx2: a.sx2 * it + b.sx2 * t, sz2: a.sz2 * it + b.sz2 * t,
+    }
+}
+
+priv fn ocean_lean_build(s: CascadeSlice) -> OceanLeanTile {
+    let n0 = s.n
+    let data = Vec.with_capacity<OceanLeanTexel>((n0 * n0 * 4u64) / 3u64 + 4u64)
+    let offsets: Vec<u64> = [0u64]
+    let sizes: Vec<u64> = [n0]
+    for i in 0u64..(n0 * n0) {
+        let (sx, sz) = (s.sx[i], s.sz[i])
+        data.push(OceanLeanTexel {
+            dx: s.dx[i], dy: s.dy[i], dz: s.dz[i], sx, sz,
+            dxx: s.dxx[i], dzz: s.dzz[i], dxz: s.dxz[i], sx2: sx * sx, sz2: sz * sz,
+        })
+    }
+    let (cur_n, cur_off) = (n0, 0u64)
+    while cur_n > 1u64 {
+        let (next_n, next_off) = (cur_n >> 1u64, data.len())
+        for z in 0u64..next_n {
+            let r0 = cur_off + (2u64 * z) * cur_n
+            let r1 = r0 + cur_n
+            for x in 0u64..next_n {
+                let x2 = 2u64 * x
+                let a = OceanLeanTexel.lerp(data[r0 + x2], data[r0 + x2 + 1u64], 0.5)
+                let b = OceanLeanTexel.lerp(data[r1 + x2], data[r1 + x2 + 1u64], 0.5)
+                data.push(OceanLeanTexel.lerp(a, b, 0.5))
+            }
+        }
+        offsets.push(next_off)
+        sizes.push(next_n)
+        cur_n = next_n
+        cur_off = next_off
+    }
+    let top = data[data.len() - 1u64]
+    let cell0_d = s.length_m / n0.to_f64()
+    OceanLeanTile {
+        length_m: s.length_m, inv_len: 1.0 / s.length_m, half_cell0: 0.5 * cell0_d,
+        cell0: cell0_d.to_f32(), max_lod: sizes.len() - 1u64, offsets, sizes, data, top,
+    }
+}
+
+@inline priv fn OceanLeanTile.sample_mip(tile: OceanLeanTile, level: u64, ux: f64, uz: f64) -> OceanLeanTexel {
+    let n = tile.sizes[level]
+    if n <= 1u64 { return tile.top }
+    let (mask, nf) = (n - 1u64, n.to_f64())
+    let (gx, gz) = ((ux - std.f64.floor(ux)) * nf - 0.5, (uz - std.f64.floor(uz)) * nf - 0.5)
+    let (fx_f, fz_f) = (std.f64.floor(gx), std.f64.floor(gz))
+    let (ix0, iz0) = ((fx_f + nf).to_u64() & mask, (fz_f + nf).to_u64() & mask)
+    let (ix1, iz1) = ((ix0 + 1u64) & mask, (iz0 + 1u64) & mask)
+    let (fx, fz) = ((gx - fx_f).to_f32(), (gz - fz_f).to_f32())
+    let base = tile.offsets[level]
+    let (r0, r1) = (base + iz0 * n, base + iz1 * n)
+    let top = OceanLeanTexel.lerp(tile.data[r0 + ix0], tile.data[r0 + ix1], fx)
+    let bot = OceanLeanTexel.lerp(tile.data[r1 + ix0], tile.data[r1 + ix1], fx)
+    OceanLeanTexel.lerp(top, bot, fz)
+}
+
+@inline priv fn OceanLeanTile.sample_trilinear(tile: OceanLeanTile, lod: f32, x: f64, z: f64) -> OceanLeanTexel {
+    // Shift by +0.5 * cell0 so mip 0 index 0 sits at x = 0 and box mips stay phase-aligned.
+    let (ux, uz) = ((x + tile.half_cell0) * tile.inv_len, (z + tile.half_cell0) * tile.inv_len)
+    if lod <= 0.0 { return tile.sample_mip(0u64, ux, uz) }
+    let l0 = lod.to_u64()
+    if l0 >= tile.max_lod { return tile.top }
+    let f = lod - l0.to_f32()
+    let a = tile.sample_mip(l0, ux, uz)
+    if f <= 1.0e-4f32 { a } else { OceanLeanTexel.lerp(a, tile.sample_mip(l0 + 1u64, ux, uz), f) }
+}
+
+@inline priv fn ocean_lean_sample_aniso(tile: OceanLeanTile, pt: OceanProjPoint) -> OceanLeanTexel {
+    let eff_minor = std.f32.max(pt.fp_min, pt.fp_max * (1.0 / OCEAN_VIEW_MAX_ANISO.to_f32()))
+    if eff_minor.to_f64() >= tile.length_m { return tile.top }
+    let lod = if eff_minor <= tile.cell0 { 0.0f32 } else { std.f64.log2((eff_minor / tile.cell0).to_f64()).to_f32() }
+    if lod >= tile.max_lod.to_f32() { return tile.top }
+    let base_step = std.f32.max(eff_minor, tile.cell0)
+    if pt.fp_max <= base_step * 1.15 { return tile.sample_trilinear(lod, pt.x, pt.z) }
+    let taps = std.num.clamp<u64>(std.f32.ceil(pt.fp_max / base_step).to_u64(), 1u64, OCEAN_VIEW_MAX_ANISO)
+    if taps <= 1u64 { return tile.sample_trilinear(lod, pt.x, pt.z) }
+    let (inv_t, mx, mz) = (1.0 / taps.to_f32(), pt.maj_x.to_f64(), pt.maj_z.to_f64())
+    let acc = OceanLeanTexel {}
+    for k in 0u64..taps {
+        let off = ((k.to_f32() + 0.5) * inv_t - 0.5).to_f64()
+        acc = OceanLeanTexel.mad(acc, tile.sample_trilinear(lod, pt.x + mx * off, pt.z + mz * off), inv_t)
+    }
+    acc
+}
+
+@inline priv fn ocean_lean_gather(tiles: [OceanLeanTile], pt: OceanProjPoint) -> OceanLeanSample {
+    let out = OceanLeanSample {}
+    for tile in tiles {
+        let t = ocean_lean_sample_aniso(tile, pt)
+        // Between two cells the slope runs in a straight line, and a texel smaller than the cell sees that much
+        // less of the step between them.
+        let part = std.f32.min(pt.fp_max / tile.cell0, 1.0)
+        out = OceanLeanSample {
+            dx: out.dx + t.dx, dy: out.dy + t.dy, dz: out.dz + t.dz,
+            sx: out.sx + t.sx, sz: out.sz + t.sz,
+            dxx: out.dxx + t.dxx, dzz: out.dzz + t.dzz, dxz: out.dxz + t.dxz,
+            var_x: out.var_x + part * part * std.f32.max(0.0, t.sx2 - t.sx * t.sx),
+            var_z: out.var_z + part * part * std.f32.max(0.0, t.sz2 - t.sz * t.sz),
+        }
+    }
+    out
+}
+
+@inline priv fn ocean_lean_normal(s: OceanLeanSample) -> V3 {
+    finish_ocean_sample(OceanAccum {
+        dx: s.dx.to_f64(), dy: s.dy.to_f64(), dz: s.dz.to_f64(),
+        sx: s.sx.to_f64(), sz: s.sz.to_f64(),
+        dxx: s.dxx.to_f64(), dzz: s.dzz.to_f64(), dxz: s.dxz.to_f64(),
+    }, 0.0, 0.0).normal
+}
+
+@inline priv fn OceanLeanSample.roughness(s: OceanLeanSample, mss_cap: f32) -> f32 {
+    let sigma2 = 0.5 * (s.var_x + s.var_z + mss_cap) + OCEAN_VIEW_VAR_FLOOR
+    let r = std.f32.sqrt(std.f32.sqrt(std.f32.max(0.0, 2.0 * sigma2)))
+    std.f32.max(OCEAN_VIEW_ROUGH_MIN, std.f32.min(OCEAN_VIEW_ROUGH_MAX, r))
+}
+
+// ── CPU mirror of Metal `tangent_frame` ─────────────────────────────────────
+
+@derive(Copy)
+priv struct OceanTangentFrame { priv n: V3, priv t: V3, priv b: V3 }
+
+@inline priv fn ocean_tangent_frame(
+    n: V3, pa: V3, uva: UV3D, pb: V3, uvb: UV3D, pc: V3, uvc: UV3D,
+) -> OceanTangentFrame {
+    let (ux, uy, vx, vy) = (uvb.u - uva.u, uvb.v - uva.v, uvc.u - uva.u, uvc.v - uva.v)
+    let d = ux * vy - uy * vx
+    let sgn = if d > 0.0 { 1.0f32 } else if d < 0.0 { -1.0f32 } else { 0.0f32 }
+    let (ab, ac) = (pb.sub(pa), pc.sub(pa))
+    let t0 = ab.mul(vy).sub(ac.mul(uy)).mul(sgn)
+    let t1 = t0.sub(n.mul(t0.dot(n)))
+    let t = if t1.dot(t1) > 1.0e-24 { t1.unit() } else {
+        let ref_v = if std.f32.abs(n.y) < 0.999 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+        ref_v.cross(n).unit()
+    }
+    let y0 = n.cross(t)
+    let b = if y0.dot(ac.mul(ux).sub(ab.mul(vx))) * sgn < 0.0 { y0.mul(-1.0) } else { y0 }
+    OceanTangentFrame { n, t, b }
+}
+
+@inline priv fn OceanTangentFrame.encode(f: OceanTangentFrame, n_full: V3) -> V3 {
+    let (tx, ty, tz) = (n_full.dot(f.t), n_full.dot(f.b), std.f32.max(n_full.dot(f.n), 0.1))
+    let l2 = tx * tx + ty * ty + tz * tz
+    if !std.f32.is_finite(l2) || l2 <= 1.0e-20 { return v3(0.0, 0.0, 1.0) }
+    let inv = 1.0 / std.f32.sqrt(l2)
+    v3(tx * inv, ty * inv, tz * inv)
+}
+
+// ── Parallel bake orchestration ─────────────────────────────────────────────
+
+@derive(Copy)
+priv struct OceanVertOut { priv pos: V3, priv normal: V3, priv uv: UV3D, priv glow: V3 }
+
+@derive(Copy)
+priv struct OceanMapOut {
+    priv nx: f32 = 0.0, priv ny: f32 = 0.0, priv nz: f32 = 1.0
+    priv rough: f32 = 0.02, priv foam: f32 = 0.0, priv air: f32 = 0.0
+    priv gr: f32 = 0.0, priv gg: f32 = 0.0, priv gb: f32 = 0.0
+    // Height of the foam above the water, metres.
+    priv stand: f32 = 0.0
+}
+
+@inline priv fn OceanViewBake.eval_vert(
+    proj: OceanProjector, row: OceanProjRow, tiles: [OceanLeanTile],
+    sol: OceanOpticsSolver, eye: V3, su: f64, sv: f64, du: f64,
+) -> OceanVertOut {
+    let pt = ocean_proj_point(proj, row, su, du)
+    let ls = ocean_lean_gather(tiles, pt)
+    let pos = v3((pt.x + ls.dx.to_f64()).to_f32(), ls.dy, (pt.z + ls.dz.to_f64()).to_f32())
+    let normal = ocean_lean_normal(ls)
+    OceanVertOut { pos, normal, uv: UV3D { u: su.to_f32(), v: (1.0 - sv).to_f32() }, glow: ocean_optics_trace(sol, pos, normal, eye, pt.fp_min) }
+}
+
+@inline priv fn OceanViewBake.eval_texel(
+    proj: OceanProjector, row: OceanProjRow, tiles: [OceanLeanTile],
+    verts: [OceanVertOut], gx: u64, gz: u64,
+    hist: OceanFoamHistory, lace: OceanFoamLace, mss_cap: f32, eye: V3,
+    su: f64, sv: f64, du: f64,
+) -> OceanMapOut {
+    let pt = ocean_proj_point(proj, row, su, du)
+    let ls = ocean_lean_gather(tiles, pt)
+    let (suf, svf) = (su.to_f32(), sv.to_f32())
+    let (fx, fz) = (suf * (gx - 1u64).to_f32(), svf * (gz - 1u64).to_f32())
+    let (cx, cz) = (std.num.min<u64>(fx.to_u64(), gx - 2u64), std.num.min<u64>(fz.to_u64(), gz - 2u64))
+    let (lx, lz, ia) = (fx - cx.to_f32(), fz - cz.to_f32(), cz * gx + cx)
+    let (i0, i1, i2, w0, w1, w2) = if lx + lz <= 1.0 {
+        (ia, ia + gx, ia + 1u64, 1.0 - lx - lz, lz, lx)
+    } else {
+        (ia + 1u64, ia + gx, ia + gx + 1u64, 1.0 - lz, 1.0 - lx, lx + lz - 1.0)
+    }
+    let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2])
+    let n_mesh = v0.normal.mul(w0).add(v1.normal.mul(w1)).add(v2.normal.mul(w2)).unit()
+    let n_full = ocean_lean_normal(ls)
+    let tn = ocean_tangent_frame(n_mesh, v0.pos, v0.uv, v1.pos, v1.uv, v2.pos, v2.uv).encode(n_full)
+    let fp = std.f32.max(pt.fp_min, pt.fp_max * 0.75)
+    let fresh = ocean_foam_breaking(hist.now.view_of(), lace.cfg, pt.x, pt.z, fp)
+    let (air, lay) = ocean_foam_lace_eval(lace, fresh, ocean_foam_sample_history(hist, suf, svf), pt.x, pt.z, fp)
+    let foam_cov = lay.cover * (0.45 + 0.55 * lay.thick)
+    let stand = lace.cfg.relief_m * lay.cover * lay.thick * (1.0 - ocean_foam_smooth01(0.02, 0.12, fp))
+    // The glow was traced through the mesh normal; every wavelet finer than the mesh lets out more or less of it.
+    let to_eye = eye.sub(v0.pos.mul(w0).add(v1.pos.mul(w1)).add(v2.pos.mul(w2))).unit()
+    let out = std.f32.min(ocean_optics_exit(n_full.dot(to_eye)) / std.f32.max(ocean_optics_exit(n_mesh.dot(to_eye)), 0.05), 2.0)
+    let clear = 1.0 - (1.0 - OCEAN_VIEW_FOAM_TRANS) * ocean_foam_smooth01(0.0, 0.9, foam_cov)
+    let g = v0.glow.mul(w0).add(v1.glow.mul(w1)).add(v2.glow.mul(w2)).mul(clear * out)
+    OceanMapOut {
+        nx: tn.x, ny: tn.y, nz: tn.z, rough: ls.roughness(mss_cap), foam: foam_cov, air, stand,
+        gr: std.f32.max(0.0, g.x), gg: std.f32.max(0.0, g.y), gb: std.f32.max(0.0, g.z),
+    }
+}
+
+/// Tilt every normal by the slope of the foam lying on the water there.
+priv fn ocean_view_emboss(mut packed: Vec<OceanMapOut>, proj: OceanProjector, mx: u64, mz: u64) needs { std.tasks.Tasks } {
+    let stand = Vec.with_capacity<f32>(packed.len())
+    let any = false
+    for m in packed { stand.push(m.stand); if m.stand > 0.0 { any = true } }
+    if !any { return }
+    let (h, dv) = (stand.view_of(), 1.0 / mz.to_f64())
+    std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0u64, mx * mz), mx) { iy, mut line =>
+        let row = ocean_proj_row(proj, (iy.to_f64() + 0.5) * dv, dv)
+        let wide = std.f64.max(2.0 * proj.sx_half * row.t / mx.to_f64(), 1.0e-5).to_f32()
+        let deep = std.f64.max(std.f64.abs(row.dr_dv), 1.0e-5).to_f32()
+        // A column of texels fans out with distance, so stepping along it also steps sideways.
+        let fan = (proj.sx_half * row.dt_dv).to_f32() / deep
+        let (far, near) = (if iy > 0u64 { iy - 1u64 } else { iy }, if iy + 1u64 < mz { iy + 1u64 } else { iy })
+        for ix in 0u64..line.len {
+            let (l, r) = (if ix > 0u64 { ix - 1u64 } else { ix }, if ix + 1u64 < mx { ix + 1u64 } else { ix })
+            let across = (h[iy * mx + r] - h[iy * mx + l]) / (wide * std.num.max<u64>(r - l, 1u64).to_f32())
+            let along = (h[far * mx + ix] - h[near * mx + ix]) / (deep * std.num.max<u64>(near - far, 1u64).to_f32())
+            let away = along + across * fan * (2.0 * (ix.to_f32() + 0.5) / mx.to_f32() - 1.0)
+            let steep = std.f32.sqrt(across * across + away * away)
+            if steep <= 0.0 { continue }
+            let k = std.f32.min(steep, 1.2) / steep
+            let n = v3(line[ix].nx - k * across, line[ix].ny - k * away, line[ix].nz).unit()
+            line[ix].nx = n.x
+            line[ix].ny = n.y
+            line[ix].nz = n.z
+        }
+    }
+}
+
+priv fn OceanViewBake.unpack(verts: [OceanVertOut], packed: [OceanMapOut], view: OceanView) -> OceanViewBake {
+    let (gx, gz, nv, nm) = (view.grid_x.to_u64(), view.grid_z.to_u64(), verts.len, packed.len)
+    let (positions, normals, uvs) = (Vec.with_capacity<V3>(nv), Vec.with_capacity<V3>(nv), Vec.with_capacity<UV3D>(nv))
+    for vt in verts { positions.push(vt.pos); normals.push(vt.normal); uvs.push(vt.uv) }
+    let indices = Vec.with_capacity<u32>((gx - 1u64) * (gz - 1u64) * 6u64)
+    for iz in 0u64..(gz - 1u64) {
+        let r0 = iz * gx
+        for ix in 0u64..(gx - 1u64) {
+            let (a, c) = ((r0 + ix).to_u32(), (r0 + gx + ix).to_u32())
+            let (b, d) = (a + 1u32, c + 1u32)
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(b); indices.push(c); indices.push(d)
+        }
+    }
+    let (nr, ng, nb) = (Vec.with_capacity<f32>(nm), Vec.with_capacity<f32>(nm), Vec.with_capacity<f32>(nm))
+    let (rough, foam_d, air) = (Vec.with_capacity<f32>(nm), Vec.with_capacity<f32>(nm), Vec.with_capacity<f32>(nm))
+    let (gr, gg, gb) = (Vec.with_capacity<f32>(nm), Vec.with_capacity<f32>(nm), Vec.with_capacity<f32>(nm))
+    for m in packed {
+        nr.push(m.nx); ng.push(m.ny); nb.push(m.nz)
+        rough.push(m.rough); foam_d.push(m.foam); air.push(m.air)
+        gr.push(m.gr); gg.push(m.gg); gb.push(m.gb)
+    }
+    OceanViewBake {
+        mesh: Mesh3D { positions, normals, uvs, indices },
+        normal: Color2D { w: view.map_x, h: view.map_z, r: nr, g: ng, b: nb, a: Vec.filled<f32>(nm, 1.0) },
+        roughness: Field2D { w: view.map_x, h: view.map_z, data: rough },
+        foam: Field2D { w: view.map_x, h: view.map_z, data: foam_d },
+        aeration: Field2D { w: view.map_x, h: view.map_z, data: air },
+        glow: Color2D { w: view.map_x, h: view.map_z, r: gr, g: gg, b: gb, a: Vec.filled<f32>(nm, 1.0) },
+    }
+}
+
+/// Bake a view-dependent projected-grid ocean mesh and matched shading maps at `t_s` (seconds).
+///
+/// Non-finite `t_s` is treated as `0.0` (matching `Ocean.evaluate`). Invalid `view`,
+/// `foam`, or `optics` parameters fail with `ErrorKind.Verify`. Output is
+/// deterministic and bit-identical for any `std.tasks.Tasks` worker count.
+pub fn Ocean.bake_view(
+    o: Ocean, t_s: f32, view: OceanView, foam: OceanFoam, optics: OceanOptics,
+) -> OceanViewBake needs { std.tasks.Tasks } fails { Error } {
+    view.validate()?
+    ocean_foam_validate(foam)?
+    optics.validate()?
+    let t = if std.f32.is_finite(t_s) { t_s.to_f64() } else { 0.0 }
+    let (nc, workers) = (o.cascades.len(), std.tasks.Tasks.width())
+    let c_idx = Vec.with_capacity<u64>(nc)
+    for i in 0u64..nc { c_idx.push(i) }
+    let slices: Vec<CascadeSlice> = if workers <= 1u64 || nc <= 1u64 {
+        let out = Vec.with_capacity<CascadeSlice>(nc)
+        for i in 0u64..nc { out.push(evaluate_cascade(o.cascades[i], o.n, t, 0.0)) }
+        out
+    } else { std.tasks.par_map(c_idx.view_of(), { i => evaluate_cascade(o.cascades[i], o.n, t, 0.0) }) }
+    let tiles: Vec<OceanLeanTile> = if workers <= 1u64 || nc <= 1u64 {
+        let out = Vec.with_capacity<OceanLeanTile>(nc)
+        for i in 0u64..nc { out.push(ocean_lean_build(slices[i])) }
+        out
+    } else { std.tasks.par_map(c_idx.view_of(), { i => ocean_lean_build(slices[i]) }) }
+    let mss_res = 0.0f32
+    for tile in tiles.view_of() { mss_res += tile.top.sx2 + tile.top.sz2 }
+    // Slopes the wind of this sea raises in all (Cox and Munk 1954), less those the cascades hold.
+    let mss_cap = std.f32.max(0.0, (0.003f32 + 0.00512f32 * std.f32.max(0.0, o.wind_speed)) * o.amplitude * o.amplitude - mss_res)
+    let hs_m = ocean_sig_wave_height(o)
+    let proj = ocean_proj_new(view, hs_m, ocean_near_sea(tiles.view_of(), view, hs_m))
+    let sol = ocean_optics_new(optics, slices.view_of(), hs_m)
+    let hist = ocean_foam_bake_history(o, t, proj, view.map_x, view.map_z, foam)
+    let lace = ocean_foam_lace_new(foam, o.wind_dir_rad)
+
+    let (gx, gz) = (view.grid_x.to_u64(), view.grid_z.to_u64())
+    let (nv, du_g, dv_g) = (gx * gz, 1.0 / (gx - 1u64).to_f64(), 1.0 / (gz - 1u64).to_f64())
+    let verts = Vec.filled<OceanVertOut>(nv, OceanVertOut {
+        pos: v3(0.0, 0.0, 0.0), normal: v3(0.0, 1.0, 0.0), uv: UV3D { u: 0.0, v: 0.0 }, glow: v3(0.0, 0.0, 0.0),
+    })
+    let (tiles_v, eye) = (tiles.view_of(), view.eye)
+    if workers <= 1u64 || nv < 2048u64 {
+        for iz in 0u64..gz {
+            let sv = iz.to_f64() * dv_g
+            let row = ocean_proj_row(proj, sv, dv_g)
+            for ix in 0u64..gx { verts[iz * gx + ix] = OceanViewBake.eval_vert(proj, row, tiles_v, sol, eye, ix.to_f64() * du_g, sv, du_g) }
+        }
+    } else {
+        let cr = tex2d_par_chunk_rows(gx, gz, workers)
+        std.tasks.par_for_chunks_mut(mut verts.items.slice_mut(0u64, nv), gx * cr) { ci, mut chunk =>
+            for r in 0u64..(chunk.len / gx) {
+                let sv = (ci * cr + r).to_f64() * dv_g
+                let row = ocean_proj_row(proj, sv, dv_g)
+                for ix in 0u64..gx { chunk[r * gx + ix] = OceanViewBake.eval_vert(proj, row, tiles_v, sol, eye, ix.to_f64() * du_g, sv, du_g) }
+            }
+        }
+    }
+
+    let (mx, mz) = (view.map_x.to_u64(), view.map_z.to_u64())
+    let (nm, du_m, dv_m) = (mx * mz, 1.0 / mx.to_f64(), 1.0 / mz.to_f64())
+    let packed = Vec.filled<OceanMapOut>(nm, OceanMapOut {})
+    let verts_v = verts.view_of()
+    if workers <= 1u64 || nm < 2048u64 || mz <= 1u64 {
+        for iy in 0u64..mz {
+            let sv = (iy.to_f64() + 0.5) * dv_m
+            let row = ocean_proj_row(proj, sv, dv_m)
+            for ix in 0u64..mx {
+                packed[iy * mx + ix] = OceanViewBake.eval_texel(proj, row, tiles_v, verts_v, gx, gz, hist, lace, mss_cap, eye, (ix.to_f64() + 0.5) * du_m, sv, du_m)
+            }
+        }
+    } else {
+        let cr = tex2d_par_chunk_rows(mx, mz, workers)
+        std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0u64, nm), mx * cr) { ci, mut chunk =>
+            for r in 0u64..(chunk.len / mx) {
+                let sv = ((ci * cr + r).to_f64() + 0.5) * dv_m
+                let row = ocean_proj_row(proj, sv, dv_m)
+                for ix in 0u64..mx {
+                    chunk[r * mx + ix] = OceanViewBake.eval_texel(proj, row, tiles_v, verts_v, gx, gz, hist, lace, mss_cap, eye, (ix.to_f64() + 0.5) * du_m, sv, du_m)
+                }
+            }
+        }
+    }
+    if foam.relief_m > 0.0 { ocean_view_emboss(mut packed, proj, mx, mz) }
+    OceanViewBake.unpack(verts_v, packed.view_of(), view)
+}

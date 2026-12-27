@@ -1,0 +1,229 @@
+/// Light that has been inside the water, for `Ocean.bake_view`.
+///
+/// Single scattering of the sun and the sky along the refracted view ray, up to
+/// the back face of a thin crest. Everything is in metres and linear radiance.
+namespace bloodshot
+
+// ── Single-scattered underwater optics ──────────────────────────────────────
+
+priv struct OceanDispTile { priv inv_len: f64, priv n: u64, priv disp: Vec<V3> }
+
+priv struct OceanOpticsSolver {
+    priv cfg: OceanOptics, priv sunward: V3, priv sigma_t: V3, priv sun_dir: V3, priv sun_w: V3
+    priv t_sun: f32, priv sky_in: Vec<f32>, priv has_sun: bool, priv active: bool
+    priv is_flat: bool, priv large_len_max: f64, priv tiles: Vec<OceanDispTile>
+}
+
+@inline priv fn OceanOpticsSolver.fresnel(cos_i: f32) -> (f32, f32) {
+    let ci = ui.clamp01(cos_i)
+    let ct = std.f32.sqrt(std.f32.max(0.0, 1.0 - OCEAN_VIEW_ETA * OCEAN_VIEW_ETA * (1.0 - ci * ci)))
+    let rs = (ci - OCEAN_VIEW_IOR * ct) / std.f32.max(ci + OCEAN_VIEW_IOR * ct, 1.0e-6)
+    let rp = (OCEAN_VIEW_IOR * ci - ct) / std.f32.max(OCEAN_VIEW_IOR * ci + ct, 1.0e-6)
+    (ui.clamp01(0.5 * (rs * rs + rp * rp)), ct)
+}
+
+@inline priv fn OceanOpticsSolver.hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let d = std.f32.max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4)
+    (1.0 - g2) / (4.0 * std.f32.PI * d * std.f32.sqrt(d))
+}
+
+@inline priv fn OceanOpticsSolver.exp_neg(st: V3, dist: f32) -> V3 {
+    let d = std.f32.max(0.0, dist)
+    v3(std.f32.exp(-std.f32.min(st.x * d, 60.0)),
+       std.f32.exp(-std.f32.min(st.y * d, 60.0)),
+       std.f32.exp(-std.f32.min(st.z * d, 60.0)))
+}
+
+@inline priv fn OceanOpticsSolver.mul_v3(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+@inline priv fn OceanOpticsSolver.div_safe(a: f32, b: f32) -> f32 { if b > 1.0e-6 { a / b } else { 0.0 } }
+
+/// Share of the light under the surface that leaves it at `cos_i` to the normal, in air.
+@inline priv fn ocean_optics_exit(cos_i: f32) -> f32 {
+    let (f, _) = OceanOpticsSolver.fresnel(cos_i)
+    1.0 - f
+}
+
+/// Light of a uniform sky that scatters towards a view ray, for 33 slopes of that ray from straight down to
+/// straight up, per unit of sky radiance. The surface squeezes the whole sky into the cone of
+/// `asin(1 / 1.333)` about the vertical; the `n^2` it gains going in it loses coming out.
+priv fn ocean_optics_sky(phase_g: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(33)
+    for k in 0u64..33u64 {
+        let y = k.to_f32() / 16.0 - 1.0
+        let flat = std.f32.sqrt(std.f32.max(1.0 - y * y, 0.0))
+        let sum = 0.0f32
+        for i in 0u64..24u64 {
+            // Even steps in the cosine to the vertical in air.
+            let air = (i.to_f32() + 0.5) / 24.0
+            let (f, w) = OceanOpticsSolver.fresnel(air)
+            let side = std.f32.sqrt(std.f32.max(1.0 - w * w, 0.0))
+            let ring = 0.0f32
+            for j in 0u64..16u64 { ring += OceanOpticsSolver.hg_phase(y * w + flat * side * std.f32.cos((j.to_f32() + 0.5) * std.f32.PI / 16.0), phase_g) / 16.0 }
+            sum += ring * (1.0 - f) * OCEAN_VIEW_ETA * OCEAN_VIEW_ETA * air / w * std.f32.TAU / 24.0
+        }
+        out.push(sum)
+    }
+    out
+}
+
+/// Sunlight inside the water, and out of it again as radiance, for a beam at `cos_i` to the normal: what the
+/// surface lets in, spread over the wider beam under it, and thinned by `n^2` on the way out.
+@inline priv fn ocean_optics_beam(cos_i: f32) -> (f32, f32) {
+    let (f, cos_t) = OceanOpticsSolver.fresnel(cos_i)
+    ((1.0 - f) * OCEAN_VIEW_ETA * OCEAN_VIEW_ETA * cos_i / cos_t, cos_t)
+}
+
+priv fn ocean_optics_new(cfg: OceanOptics, slices: [CascadeSlice], hs_m: f64) -> OceanOpticsSolver {
+    let sigma_t = cfg.sigma_a.add(cfg.sigma_s)
+    let sunward = cfg.sunward ?? cfg.sky
+    let active = cfg.sigma_s.x > 0.0 || cfg.sigma_s.y > 0.0 || cfg.sigma_s.z > 0.0
+        || cfg.sky.x > 0.0 || cfg.sky.y > 0.0 || cfg.sky.z > 0.0
+        || sunward.x > 0.0 || sunward.y > 0.0 || sunward.z > 0.0
+    let sl = cfg.sun_dir.length()
+    let sun_dir = if sl > 1.0e-6 { cfg.sun_dir.mul(1.0 / sl) } else { v3(0.0, -1.0, 0.0) }
+    let has_sun = sun_dir.y > 1.0e-4 && (cfg.sun.x > 0.0 || cfg.sun.y > 0.0 || cfg.sun.z > 0.0)
+    let (t_sun, cos_st): (f32, f32) = if has_sun { ocean_optics_beam(sun_dir.y) } else { (0.0, 1.0) }
+    let sun_w = if has_sun { v3(OCEAN_VIEW_ETA * sun_dir.x, cos_st, OCEAN_VIEW_ETA * sun_dir.z).unit() } else { v3(0.0, 1.0, 0.0) }
+    let (max_len, max_idx) = (0.0f64, 0u64)
+    for i in 0u64..slices.len {
+        if slices[i].length_m > max_len { max_len = slices[i].length_m; max_idx = i }
+    }
+    let tiles: Vec<OceanDispTile> = []
+    if active && hs_m > 1.0e-5 && slices.len > 0u64 {
+        for i in 0u64..slices.len {
+            if slices[i].length_m >= OCEAN_VIEW_LARGE_MIN_M || i == max_idx {
+                let s = slices[i]
+                let disp = Vec.with_capacity<V3>(s.n * s.n)
+                for k in 0u64..(s.n * s.n) { disp.push(v3(s.dx[k], s.dy[k], s.dz[k])) }
+                tiles.push(OceanDispTile { inv_len: 1.0 / s.length_m, n: s.n, disp })
+            }
+        }
+    }
+    OceanOpticsSolver {
+        cfg: OceanOptics { ..cfg }, sunward, sigma_t, sun_dir, sun_w, t_sun, sky_in: if active { ocean_optics_sky(cfg.phase_g) } else { [] },
+        has_sun, active, is_flat: tiles.is_empty(), large_len_max: max_len, tiles,
+    }
+}
+
+@inline priv fn OceanDispTile.sample(tile: OceanDispTile, x: f64, z: f64) -> V3 {
+    let (n, mask, nf) = (tile.n, tile.n - 1u64, tile.n.to_f64())
+    let (ux, uz) = (x * tile.inv_len, z * tile.inv_len)
+    let (gx, gz) = ((ux - std.f64.floor(ux)) * nf, (uz - std.f64.floor(uz)) * nf)
+    let (fx_f, fz_f) = (std.f64.floor(gx), std.f64.floor(gz))
+    let (ix0, iz0) = (fx_f.to_u64() & mask, fz_f.to_u64() & mask)
+    let (ix1, iz1) = ((ix0 + 1u64) & mask, (iz0 + 1u64) & mask)
+    let (fx, fz) = ((gx - fx_f).to_f32(), (gz - fz_f).to_f32())
+    let (r0, r1) = (iz0 * n, iz1 * n)
+    tile.disp[r0 + ix0].lerp(tile.disp[r0 + ix1], fx).lerp(tile.disp[r1 + ix0].lerp(tile.disp[r1 + ix1], fx), fz)
+}
+
+@inline priv fn OceanOpticsSolver.surface_y(sol: OceanOpticsSolver, wx: f64, wz: f64) -> f32 {
+    let (rx, rz) = (wx, wz)
+    let tv = sol.tiles.view_of()
+    for _it in 0u64..2u64 {
+        let (dx, dz) = (0.0f32, 0.0f32)
+        for tile in tv {
+            let d = tile.sample(rx, rz)
+            dx += d.x
+            dz += d.z
+        }
+        rx = wx - dx.to_f64()
+        rz = wz - dz.to_f64()
+    }
+    let dy = 0.0f32
+    for tile in tv { dy += tile.sample(rx, rz).y }
+    dy
+}
+
+@inline priv fn OceanOpticsSolver.flat_tail(sol: OceanOpticsSolver, dir_y: f32, sun_t: V3, sky_t: V3, tr: V3) -> V3 {
+    let down = std.f32.max(-dir_y, 0.0)
+    let (ks, kk) = (1.0 + down / std.f32.max(sol.sun_w.y, 0.15), 1.0 + 1.2 * down)
+    let (st, ss) = (sol.sigma_t, sol.cfg.sigma_s)
+    v3(
+        ss.x * (OceanOpticsSolver.div_safe(sun_t.x, st.x * ks) + OceanOpticsSolver.div_safe(sky_t.x, st.x * kk)) * tr.x,
+        ss.y * (OceanOpticsSolver.div_safe(sun_t.y, st.y * ks) + OceanOpticsSolver.div_safe(sky_t.y, st.y * kk)) * tr.y,
+        ss.z * (OceanOpticsSolver.div_safe(sun_t.z, st.z * ks) + OceanOpticsSolver.div_safe(sky_t.z, st.z * kk)) * tr.z,
+    )
+}
+
+priv fn ocean_optics_trace(sol: OceanOpticsSolver, pos: V3, n: V3, eye: V3, fp_min: f32) -> V3 {
+    if !sol.active { return v3(0.0, 0.0, 0.0) }
+    let to_eye = eye.sub(pos)
+    let el = to_eye.length()
+    if el <= 1.0e-6 { return v3(0.0, 0.0, 0.0) }
+    let view_dir = to_eye.mul(1.0 / el)
+    let cos_i = n.dot(view_dir)
+    if cos_i <= 1.0e-4 { return v3(0.0, 0.0, 0.0) }
+    let (fres, cos_t) = OceanOpticsSolver.fresnel(cos_i)
+    let t_exit = 1.0 - fres
+    let dir = view_dir.mul(-OCEAN_VIEW_ETA).add(n.mul(OCEAN_VIEW_ETA * cos_i - cos_t)).unit()
+    let sun_base = if sol.has_sun {
+        sol.cfg.sun.mul(sol.t_sun * OceanOpticsSolver.hg_phase(sol.sun_w.dot(dir), sol.cfg.phase_g))
+    } else { v3(0.0, 0.0, 0.0) }
+    let slope = 16.0 * (std.f32.max(-1.0, std.f32.min(1.0, dir.y)) + 1.0)
+    let cell = std.num.min<u64>(slope.to_u64(), 31u64)
+    let sky_base = sol.cfg.sky.mul(sol.sky_in[cell] + (sol.sky_in[cell + 1u64] - sol.sky_in[cell]) * (slope - cell.to_f32()))
+    if sol.is_flat || fp_min.to_f64() >= sol.large_len_max {
+        return sol.flat_tail(dir.y, sun_base, sky_base, v3(1.0, 1.0, 1.0)).mul(t_exit)
+    }
+    let steps: [f32; 8] = [0.14, 0.24, 0.40, 0.68, 1.15, 1.9, 3.1, 5.0]
+    let (px, pz) = (pos.x.to_f64(), pos.z.to_f64())
+    let py = sol.surface_y(px, pz) - 0.01
+    let inv_swy = 1.0 / std.f32.max(sol.sun_w.y, 0.15)
+    let has_sc = sol.cfg.sigma_s.x > 0.0 || sol.cfg.sigma_s.y > 0.0 || sol.cfg.sigma_s.z > 0.0
+    let acc = v3(0.0, 0.0, 0.0)
+    let (s_cur, prev_s, prev_depth, last_dsun) = (0.0f32, 0.0f32, 0.01f32, 0.01f32)
+    let exited = for i in 0u64..8u64 {
+        let ds = steps[i]
+        let s_mid = s_cur + 0.5 * ds
+        let (qx, qy, qz) = (px + (dir.x * s_mid).to_f64(), py + dir.y * s_mid, pz + (dir.z * s_mid).to_f64())
+        let hq = sol.surface_y(qx, qz)
+        if qy > hq {
+            let frac = ui.clamp01(prev_depth / std.f32.max(prev_depth + (qy - hq), 1.0e-5))
+            let tr = OceanOpticsSolver.exp_neg(sol.sigma_t, prev_s + frac * (s_mid - prev_s))
+            let d_out = v3(dir.x, std.f32.max(dir.y, 0.05), dir.z).unit()
+            // The far side of the crest shows the sky behind it, brightest around the sun.
+            let align = std.f32.max(0.0, d_out.dot(sol.sun_dir))
+            let a2 = align * align
+            acc = acc.add(OceanOpticsSolver.mul_v3(sol.cfg.sky.lerp(sol.sunward, a2 * a2).mul(OCEAN_VIEW_BACK_TRANS), tr))
+            break true
+        }
+        let depth = hq - qy
+        if has_sc {
+            let (d_sun, sun_loc) = if sol.has_sun {
+                let d0 = depth * inv_swy
+                let (sx_o, sz_o) = (sol.sun_w.x * d0, sol.sun_w.z * d0)
+                let hs = sol.surface_y(qx + sx_o.to_f64(), qz + sz_o.to_f64())
+                let g1 = hs - (qy + sol.sun_w.y * d0)
+                let ds_e = if g1 < 0.0 { d0 * depth / std.f32.max(depth - g1, 1.0e-5) } else { d0 + g1 * inv_swy }
+                let sh = std.f32.sqrt(sx_o * sx_o + sz_o * sz_o)
+                // Refract sun through the local back-face slope so thin backlit crests forward-scatter.
+                let sl = if sh > 0.01 { std.f32.max(-1.2, std.f32.min(1.2, (hs - hq) / sh)) } else { 0.0 }
+                let nb = if sh > 0.01 { v3(-sl * sx_o / sh, 1.0, -sl * sz_o / sh).unit() } else { v3(0.0, 1.0, 0.0) }
+                let csi = nb.dot(sol.sun_dir)
+                let sb = if csi > 0.01 {
+                    let (ts, cst) = ocean_optics_beam(csi)
+                    let sw = sol.sun_dir.mul(OCEAN_VIEW_ETA).add(nb.mul(cst - OCEAN_VIEW_ETA * csi)).unit()
+                    sol.cfg.sun.mul(ts * OceanOpticsSolver.hg_phase(sw.dot(dir), sol.cfg.phase_g))
+                } else { v3(0.0, 0.0, 0.0) }
+                (ds_e, sb)
+            } else { (depth, v3(0.0, 0.0, 0.0)) }
+            last_dsun = d_sun
+            let sun_in = OceanOpticsSolver.mul_v3(sun_loc, OceanOpticsSolver.exp_neg(sol.sigma_t, d_sun))
+            let sky_in = OceanOpticsSolver.mul_v3(sky_base, OceanOpticsSolver.exp_neg(sol.sigma_t, depth * 1.2))
+            let in_s = OceanOpticsSolver.mul_v3(sol.cfg.sigma_s, sun_in.add(sky_in))
+            acc = acc.add(OceanOpticsSolver.mul_v3(in_s, OceanOpticsSolver.exp_neg(sol.sigma_t, s_mid)).mul(ds))
+        }
+        prev_s = s_mid
+        prev_depth = depth
+        s_cur += ds
+    } else { false }
+    if !exited && has_sc {
+        let sun_end = OceanOpticsSolver.mul_v3(sun_base, OceanOpticsSolver.exp_neg(sol.sigma_t, last_dsun))
+        let sky_end = OceanOpticsSolver.mul_v3(sky_base, OceanOpticsSolver.exp_neg(sol.sigma_t, prev_depth * 1.2))
+        acc = acc.add(sol.flat_tail(dir.y, sun_end, sky_end, OceanOpticsSolver.exp_neg(sol.sigma_t, s_cur)))
+    }
+    acc.mul(t_exit)
+}

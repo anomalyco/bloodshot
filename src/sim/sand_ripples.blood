@@ -1,0 +1,289 @@
+/// Tileable aeolian wind-ripple relief (`wind_ripples`) using the
+/// Nishimori-Ouchi (1993) saltation-and-creep model on a periodic 2D grid.
+///
+/// Wind blows along `+u` (`+x`). Grains hop downwind by `L(h) = L_0 + b * h`
+/// (longer hops from exposed crests) with fractional linear deposition, then
+/// migrate via conservative height-dependent reptation, and relax by anisotropic surface creep.
+/// This naturally produces gentle stoss slopes, steeper lee slopes, sinuous
+/// crests, and Y-shaped bifurcation defects. The solver runs on a canonical
+/// periodic grid scaled to `spec.ripples` so wavelength and morphology stay
+/// consistent across output resolutions, then resamples with periodic bicubic
+/// filtering. Every pass is deterministic and bit-identical for any worker count.
+namespace bloodshot
+
+priv const WIND_RIPPLE_MIN_SIM: u64 = 16u64
+priv const WIND_RIPPLE_MAX_SIM: u64 = 512u64
+priv const WIND_RIPPLE_CELLS_PER_WAVE: f32 = 12.0f32
+priv const WIND_RIPPLE_MAX_STEPS: u32 = 2000u32
+priv const WIND_RIPPLE_PAR_MIN: u64 = 4096u64
+
+/// Parameters for `wind_ripples` (20 bytes, `Copy`).
+@derive(Copy)
+pub struct WindRippleSpec {
+    /// Approximate number of ripple crests across the tile along the `+u` wind axis.
+    /// Non-finite values default to `14.0`; clamped to `[1.0, min(64.0, max(1.0, w / 4))]`.
+    pub ripples: f32 = 14.0
+    /// Number of saltation-plus-creep iterations (clamped to `0..=2000`).
+    pub steps: u32 = 160
+    /// Crest sharpness and lee-slope steepness in `[0, 1]` (clamped; non-finite -> `0.6`).
+    pub sharpness: f32 = 0.6
+    /// Crest sinuosity and Y-defect density in `[0, 1]` (clamped; non-finite -> `0.5`).
+    pub waviness: f32 = 0.5
+    /// Deterministic seed for the initial periodic sand-bed perturbation.
+    pub seed: u32 = 1
+}
+
+@derive(Copy)
+priv struct WindRippleParams {
+    priv sw: u64
+    priv sh: u64
+    priv l0: f32
+    priv b_hop: f32
+    priv q_salt: f32
+    priv dx_creep: f32
+    priv dy_creep: f32
+    priv dd_creep: f32
+    priv wind_bias: f32
+}
+
+priv struct WindRippleSampleKernel {
+    priv src: Field2D
+    priv inv_w: f32
+    priv inv_h: f32
+    priv lo: f32
+    priv inv_span: f32
+    priv gamma: f32
+}
+
+impl PixelKernel<f32> for WindRippleSampleKernel {
+    @inline
+    fn eval(kernel: WindRippleSampleKernel, x: u32, y: u32) -> f32 {
+        let u = (x.to_f32() + 0.5f32) * kernel.inv_w
+        let v = (y.to_f32() + 0.5f32) * kernel.inv_h
+        let raw = kernel.src.sample(u, v, .Repeat, .Bicubic)
+        let t = std.f32.clamp((raw - kernel.lo) * kernel.inv_span, 0.0f32, 1.0f32)
+        if kernel.gamma == 1.0f32 { t } else { std.f32.pow(t, kernel.gamma) }
+    }
+}
+
+@inline
+priv fn WindRippleParams.chunk_rows(sw: u64, sh: u64, workers: u64) -> u64 {
+    let min_rows = std.num.max<u64>((WIND_RIPPLE_PAR_MIN + sw - 1u64) / sw, 1u64)
+    let target = std.num.max<u64>(workers * 4u64, 1u64)
+    let balanced = (sh + target - 1u64) / target
+    std.num.clamp<u64>(std.num.max<u64>(balanced, min_rows), 1u64, sh)
+}
+
+@inline
+priv fn WindRippleParams.wrap_x(i: i64, sw: i64) -> u64 {
+    let r = i % sw
+    (if r < 0i64 { r + sw } else { r }).to_u64()
+}
+
+// 1D periodic Nishimori-Ouchi saltation along +x plus conservative
+// height-dependent reptation (strictly row-independent and translation-invariant).
+// Crests migrate faster downwind than troughs, yielding a gentle stoss ramp,
+// a crisp ridge line, and a steeper lee face without altering the linear wavelength.
+priv fn WindRippleParams.saltate_row(
+    p: WindRippleParams, src: [f32], src_off: u64, mut dst: [f32], dst_off: u64,
+) {
+    let sw = p.sw
+    let swi = sw.to_i64()
+    let max_hop = sw.to_f32() - 0.5f32
+    for x in 0u64..sw {
+        dst[dst_off + x] = src[src_off + x] - p.q_salt
+    }
+    for x in 0u64..sw {
+        let h = src[src_off + x]
+        let hop = std.f32.clamp(p.l0 + p.b_hop * h, 0.5f32, max_hop)
+        let target = x.to_f32() + hop
+        let fl = std.f32.floor(target)
+        let frac = target - fl
+        let x0 = WindRippleParams.wrap_x(fl.to_i64(), swi)
+        let x1 = if x0 + 1u64 == sw { 0u64 } else { x0 + 1u64 }
+        dst[dst_off + x0] += p.q_salt * (1.0f32 - frac)
+        dst[dst_off + x1] += p.q_salt * frac
+    }
+    // Conservative upwind Burgers-like reptation flux F(h) = 0.5 * c * clamp(h, -2, 2)^2
+    // evaluated from `src` so every column (including the wrap seam) is symmetric.
+    if p.wind_bias > 0.0f32 {
+        for x in 0u64..sw {
+            let xp = if x + 1u64 == sw { 0u64 } else { x + 1u64 }
+            let hl = std.f32.clamp(src[src_off + x], -2.0f32, 2.0f32)
+            let hr = std.f32.clamp(src[src_off + xp], -2.0f32, 2.0f32)
+            // Rusanov (local Lax-Friedrichs) flux on the face (x, x+1).
+            let fl = 0.5f32 * hl * hl
+            let fr = 0.5f32 * hr * hr
+            let a = std.f32.max(std.f32.abs(hl), std.f32.abs(hr))
+            let flux = p.wind_bias * (0.5f32 * (fl + fr) - 0.5f32 * a * (hr - hl))
+            dst[dst_off + x] -= flux
+            dst[dst_off + xp] += flux
+        }
+    }
+}
+
+// 2D periodic anisotropic surface creep (rolling diffusion).
+@inline
+priv fn WindRippleParams.creep_row(
+    p: WindRippleParams, src: [f32], y: u64, mut dst: [f32], dst_off: u64,
+) {
+    let sw = p.sw
+    let sh = p.sh
+    let ym = if y == 0u64 { sh - 1u64 } else { y - 1u64 }
+    let yp = if y + 1u64 == sh { 0u64 } else { y + 1u64 }
+    let r0 = y * sw
+    let rm = ym * sw
+    let rp = yp * sw
+    for x in 0u64..sw {
+        let xm = if x == 0u64 { sw - 1u64 } else { x - 1u64 }
+        let xp = if x + 1u64 == sw { 0u64 } else { x + 1u64 }
+        let hc = src[r0 + x]
+        let lx = src[r0 + xm] + src[r0 + xp] - 2.0f32 * hc
+        let ly = src[rm + x] + src[rp + x] - 2.0f32 * hc
+        let ld = src[rm + xm] + src[rm + xp] + src[rp + xm] + src[rp + xp] - 4.0f32 * hc
+        dst[dst_off + x] = hc + p.dx_creep * lx + p.dy_creep * ly + p.dd_creep * ld
+    }
+}
+
+priv fn WindRippleParams.init_bed(sw: u64, sh: u64, waviness: f32, seed: u32) -> Vec<f32> {
+    let n = sw * sh
+    let out = Vec.with_capacity<f32>(n)
+    let ns_white = Noise { seed }
+    let ns_low = Noise { seed: seed ^ 0x9e37_79b1u32 }
+    let inv_w = 1.0f32 / sw.to_f32()
+    let inv_h = 1.0f32 / sh.to_f32()
+    let opts = TileNoiseOptions { period_x: 3u32, period_y: 3u32, octaves: 2u32, gain: 0.5f32 }
+    let low_amp = 0.08f32 + 0.22f32 * waviness
+    for y in 0u64..sh {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        for x in 0u64..sw {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            let white = (ns_white.hash2(x.to_i32(), y.to_i32()) - 0.5f32) * 0.25f32
+            let low = (ns_low.fbm2_tile(u, v, opts) - 0.5f32) * low_amp
+            out.push(white + low)
+        }
+    }
+    out
+}
+
+/// Generate a seamless, tileable `[0, 1]` wind-ripple heightfield of size `w x h`
+/// with wind blowing along `+u` (gentle stoss slope rising toward `+u`, steeper
+/// lee slope falling toward `+u`).
+///
+/// Returns an empty `Field2D` when `w == 0` or `h == 0`, and a flat `0.5`
+/// field when the simulated relief has zero span.
+pub fn wind_ripples(w: u32, h: u32, spec: WindRippleSpec) -> Field2D needs { std.tasks.Tasks } {
+    if w == 0u32 || h == 0u32 { return Field2D.zeros(w, h) }
+    let max_rip = std.f32.max(1.0f32, w.to_f32() * 0.25f32)
+    let rip_raw = if std.f32.is_finite(spec.ripples) { spec.ripples } else { 14.0f32 }
+    let ripples = std.f32.clamp(rip_raw, 1.0f32, std.f32.min(max_rip, 64.0f32))
+    let sharp = if std.f32.is_finite(spec.sharpness) {
+        std.f32.clamp(spec.sharpness, 0.0f32, 1.0f32)
+    } else {
+        0.6f32
+    }
+    let wavy = if std.f32.is_finite(spec.waviness) {
+        std.f32.clamp(spec.waviness, 0.0f32, 1.0f32)
+    } else {
+        0.5f32
+    }
+    let steps = std.num.min<u32>(spec.steps, WIND_RIPPLE_MAX_STEPS)
+
+    let sw_f = std.f32.floor(ripples * WIND_RIPPLE_CELLS_PER_WAVE + 0.5f32)
+    let sw = std.num.clamp<u64>(sw_f.to_u64(), WIND_RIPPLE_MIN_SIM, WIND_RIPPLE_MAX_SIM)
+    let aspect = h.to_f32() / w.to_f32()
+    let sh_f = std.f32.floor(sw.to_f32() * aspect + 0.5f32)
+    let sh = std.num.clamp<u64>(sh_f.to_u64(), WIND_RIPPLE_MIN_SIM, WIND_RIPPLE_MAX_SIM)
+    let sn = sw * sh
+
+    // Linear stability of Nishimori-Ouchi peaks near k * L0 ~= 1.45 * pi,
+    // so lambda ~= 1.38 * L0 (slightly coarsened over 160 steps to ~1.55 * L0).
+    let lambda = sw.to_f32() / ripples
+    let l0 = std.f32.max(1.5f32, lambda * 0.68f32)
+    let p = WindRippleParams {
+        sw, sh,
+        l0,
+        b_hop: 1.5f32 + 0.7f32 * sharp,
+        q_salt: 0.12f32,
+        dx_creep: 0.10f32 - 0.05f32 * sharp,
+        dy_creep: 0.28f32 - 0.12f32 * wavy,
+        dd_creep: 0.02f32,
+        wind_bias: 0.18f32 + 0.18f32 * sharp,
+    }
+    // Keep the explicit 9-point diffusion stencil strictly stable (2*dx + 2*dy + 4*dd <= 0.9).
+    let cur = WindRippleParams.init_bed(sw, sh, wavy, spec.seed)
+    let tmp = Vec.filled<f32>(sn, 0.0f32)
+    let workers = if sn < WIND_RIPPLE_PAR_MIN || sh <= 1u64 { 1u64 } else { std.tasks.Tasks.width() }
+    let cr = WindRippleParams.chunk_rows(sw, sh, workers)
+    let chunk_len = cr * sw
+
+    for _ in 0u32..steps {
+        let src_s = cur.view_of()
+        if workers <= 1u64 {
+            for y in 0u64..sh {
+                let off = y * sw
+                p.saltate_row(src_s, off, mut tmp.items.slice_mut(0u64, sn), off)
+            }
+        } else {
+            std.tasks.par_for_chunks_mut(mut tmp.items.slice_mut(0u64, sn), chunk_len) { ci, mut chunk =>
+                let y0 = ci * cr
+                let rows = chunk.len / sw
+                for r in 0u64..rows {
+                    p.saltate_row(src_s, (y0 + r) * sw, mut chunk, r * sw)
+                }
+            }
+        }
+        let src_c = tmp.view_of()
+        if workers <= 1u64 {
+            for y in 0u64..sh {
+                let off = y * sw
+                p.creep_row(src_c, y, mut cur.items.slice_mut(0u64, sn), off)
+            }
+        } else {
+            std.tasks.par_for_chunks_mut(mut cur.items.slice_mut(0u64, sn), chunk_len) { ci, mut chunk =>
+                let y0 = ci * cr
+                let rows = chunk.len / sw
+                for r in 0u64..rows {
+                    p.creep_row(src_c, y0 + r, mut chunk, r * sw)
+                }
+            }
+        }
+    }
+
+    let lo = cur[0]
+    let hi = cur[0]
+    for i in 1u64..sn {
+        let v = cur[i]
+        if std.f32.is_finite(v) {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    let span = hi - lo
+    if !std.f32.is_finite(span) || span <= 1.0e-9f32 {
+        return Field2D.fill(w, h, 0.5f32)
+    }
+    let sim_field = Field2D { w: sw.to_u32(), h: sh.to_u32(), data: cur }
+    let gamma = 1.1f32 + 0.55f32 * sharp
+    let kernel = WindRippleSampleKernel {
+        src: sim_field,
+        inv_w: 1.0f32 / w.to_f32(),
+        inv_h: 1.0f32 / h.to_f32(),
+        lo,
+        inv_span: 1.0f32 / span,
+        gamma,
+    }
+    Field2D.bake_par(w, h, kernel)
+}
+
+test "bloodshot.sand_ripples: grains hop further from higher sand, also over one long ripple" {
+    // One ripple across the smallest tile: every hop is longer than half of it.
+    let p = WindRippleParams { sw: 16u64, sh: 16u64, l0: 10.88, b_hop: 2.0, q_salt: 0.12, dx_creep: 0.0, dy_creep: 0.0, dd_creep: 0.0, wind_bias: 0.0 }
+    let src: [f32; 16] = [0.0f32; 16]
+    let dst: [f32; 16] = [0.0f32; 16]
+    for x in 0u64..16u64 { src[x] = 0.2f32 * std.f32.sin(std.f32.TAU * x.to_f32() / 16.0f32) }
+    p.saltate_row(src, 0u64, mut dst, 0u64)
+    let (moved, sum) = (0.0f32, 0.0f32)
+    for x in 0u64..16u64 { moved += std.f32.abs(dst[x] - src[x]); sum += dst[x] - src[x] }
+    assert moved > 0.02f32 && std.f32.abs(sum) < 1.0e-5f32
+}

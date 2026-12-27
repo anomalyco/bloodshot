@@ -21,6 +21,20 @@ void add_light(thread Light &sum, float3 power, float3 diffuse_part) {
     sum.diffuse += power*diffuse_part;
     sum.glossy += power*(1-diffuse_part);
 }
+// Distance haze over the eye's straight line, `gone` metres of it already behind the ray and `ahead`
+// to go: taken out of the light still to come, added to what the eye already has.
+void veil(constant TraceExtra &extra,device const Object *objects,uint lights,ray r,float gone,float ahead,bool seen,
+          thread float3 &weight,thread Light &result,thread EyeSample &eye,thread PrimaryRay &eyeRay) {
+    float opacity=0.f;
+    float3 haze=analytic_fog(extra,objects,lights,r.origin-gone*r.direction,r.direction,gone+ahead,opacity);
+    if (opacity<=0.f) return;
+    float3 add=weight*(opacity*haze);
+    result.glossy+=add;
+    if (write_volume && seen) eye.volume+=add;
+    weight*=1.f-opacity;
+    if (write_primary) eyeRay.transmission*=1.f-opacity;
+    if (write_transmittance && seen) eye.transmittance*=1.f-opacity;
+}
 // Bit-level checks stay intact under MTLMathModeFast (unlike isfinite()).
 bool finite1(float v) { return (as_type<uint>(v)&0x7fffffffu)<0x7f800000u; }
 float3 finite3(float3 v) { return all((as_type<uint3>(v)&0x7fffffffu)<0x7f800000u) ? v : float3(0.f); }
@@ -196,7 +210,13 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         uint limit=primary ? baseLimit : min(baseLimit,3u);
         uint thinCrossings=0;
 #if !BS_SURFACE_ONLY
-        uint heteroScatters=0;
+        // While a path has only crossed the faces of open-air volumes the eye still looks straight on:
+        // `depth==airCrossings`, with `aired` metres of that line behind the ray.
+        uint heteroScatters=0, airCrossings=0;
+        float aired=0;
+#else
+        const uint airCrossings=0;
+        const float aired=0;
 #endif
         uint bseed=seed+br*0x9e3779b9u;
 #if BS_SURFACE_ONLY
@@ -211,6 +231,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     [[unroll(1)]] for (uint depth=0;depth<=limit;++depth) {
 #endif
         bool terminal=depth==limit;
+        bool hazy=has_local_light && extra.fog0.x>0.f && primary && depth==airCrossings;
+#if !BS_SURFACE_ONLY
+        if (has_hetero_medium) scene.coverage.within=
+            inside>=0 && objects[inside].finish.w==0 && medium_lookup(bank,objects[inside].label.x) ? uint(inside)+1u : 0u;
+#endif
         PathHit hit=first_hit(scene,objects,order,r,mask,time);
         uint randomKey=hash32(bseed+s*0x85ebca6bu+depth*0x217cu);
         // Share only the series ORDER inside a small space/sample
@@ -282,43 +307,51 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #if !BS_SURFACE_ONLY
             device const HeteroMedium *hm=(has_hetero_medium && medium.finish.w==0) ? medium_lookup(bank,medium.label.x) : nullptr;
             if (hm) {
-                // Unbiased, bounded Woodcock delta tracking with spectral absorption and emission.
-                float maj=max(hm->center_majorant.w,1e-6f);
                 float3 lo, ld;
                 hetero_to_local_ray(medium,time,r.origin,r.direction,lo,ld);
-                uint hkey=randomKey^0x51a7c3e5u;
-                float t=0.f;
-                bool struck=false;
-                uint steps=hm->meta.y;
-                for (uint i=0u;i<steps;++i) {
-                    hkey=hash32(hkey+0x9e3779b9u);
-                    t-=log(1.f-(float(hkey>>9)+0.5f)*0x1p-23f)/maj;
-                    if (t>=hit.distance) break;
-                    HeteroSample hs=hetero_sample(bank,*hm,lo+t*ld);
-                    add_light(result,weight*(hs.e/maj),diffuse_part);
-                    if (terminal) {
-                        weight*=max(1.f-(hs.s+hs.a)/maj,0.f);
-                    } else {
-                        float ps=saturate(hs.s/maj);
-                        hkey=hash32(hkey+0x85ebca6bu);
-                        if ((float(hkey>>9)+0.5f)*0x1p-23f<ps) { struck=true; break; }
-                        float rem=max(maj-hs.s,1e-6f);
-                        weight*=max(1.f-hs.a/rem,0.f);
-                    }
-                    if (max(weight.x,max(weight.y,weight.z))<=1e-6f) break;
+                PhaseLobe lobe=phase_lobe(*hm,medium,r.direction);
+                bool lit=(hm->meta.w&kMediumLit)!=0u && !studio_mis && !probe_grid(cam);
+                bool gather=lit && !terminal && primary && depth==airCrossings;
+                Stretch w=walk_medium(bank,*hm,lo,ld,hit.distance,randomKey^0x51a7c3e5u,gather,terminal,hazy,
+                                      diffuse_part,weight,result.diffuse,result.glossy);
+                float front=0;
+                if (hazy && w.heft>0.f) {
+                    // Dark smoke hides the haze behind it, never the haze in front.
+                    float3 haze=analytic_fog(extra,objects,uint(cam.limits.y),r.origin-aired*r.direction,r.direction,aired+w.mid/w.heft,front);
+                    float3 add=w.lost*(front*haze);
+                    result.glossy+=add;
+                    if (write_volume && mask==1u) eye.volume+=add;
+                    add_light(result,w.glow*(1.f-front),diffuse_part);
                 }
-                if (struck) {
-                    width+=t*spread;
+                if (w.sum>0.f) {
+                    front=0;
+                    if (hazy) analytic_fog(extra,objects,uint(cam.limits.y),r.origin-aired*r.direction,r.direction,aired+w.at,front);
+                    add_light(result,(1.f-front)*w.sum*w.part*medium_direct(scene,objects,bank,cam,env,cdf,r.origin+w.at*r.direction,
+                        lobe,vars.xyz,time,airKey,hot,cold),diffuse_part);
+                }
+                if (w.stop>=0.f) {
+                    if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,w.stop,mask==1u,weight,result,eye,eyeRay);
+                    width+=w.stop*spread;
                     spread=max(spread,.35f);
                     if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,.35f,filterGlossy);
                     mask=7u;
-                    float3 d=phase_direction(r.direction,clamp(hm->sigma_a_base_g.w,-0.99f,0.99f),bs.xy);
-                    r=ray(r.origin+t*r.direction,d,0.f,INFINITY);
+                    float3 p=r.origin+w.stop*r.direction, d=phase_sample(lobe,bs.xyz);
+                    if (lit && !gather) add_light(result,weight*medium_direct(scene,objects,bank,cam,env,cdf,p,lobe,vars.xyz,time,airKey,hot,cold),diffuse_part);
+                    r=ray(p,d,0.f,INFINITY);
                     last_gloss=0;
-                    last_pdf=0; last_dist=0;
+                    last_pdf=lit && !lobe.sealed ? phase_value(lobe,d) : 0.f; last_dist=0;
+                    // Fire and cold jets are not sampled above, so the bounce still has to bring their light.
+                    if (last_pdf>0.f) fireMirror=1;
+                    if (has_light_tree) { last_lt_pos=p; last_lt_n=0; }
                     guideChain=false;
                     receiver=false; caustic=false;
                     if (heteroScatters<hm->meta.z) { ++heteroScatters; ++limit; }
+                    if (lit) {
+                        // Bright media keep long paths; absorption alone ends dim ones slowly.
+                        float keep=min(1.f,4.f*peak(weight));
+                        if (bs.w>=keep) break;
+                        weight/=keep;
+                    }
                     BS_PATH_CONTINUE;
                 }
             } else
@@ -435,23 +468,14 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 else medium_remove(media,int(hit.instance_id));
                 inside=medium_top(media);
                 if (thinCrossings<16u) { ++thinCrossings; ++limit; }
+                ++airCrossings; aired+=hit.distance;
                 r=ray(ray_origin(vPos,-vGeo),r.direction,0.f,INFINITY);
                 BS_PATH_CONTINUE;
             }
         }
 #endif
-        if (has_local_light && extra.fog0.x>0.f && primary && !depth && inside<0) {
-            float fogOp=0.f;
-            float3 fogIn=analytic_fog(extra,objects,uint(cam.limits.y),r.origin,r.direction,hit.distance,fogOp);
-            if (fogOp>0.f) {
-                float3 addFog=weight*(fogOp*fogIn);
-                result.glossy+=addFog;
-                if (write_volume && mask==1u) eye.volume+=addFog;
-                weight*=1.f-fogOp;
-                if (write_primary) eyeRay.transmission*=1.f-fogOp;
-                if (write_transmittance && mask==1u) eye.transmittance*=1.f-fogOp;
-            }
-        }
+        // The haze runs from the lens to whatever ends that line, whichever volumes it crossed on the way.
+        if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay);
         bool screen=screen_hit(o);
         // A terminal query only completes the last direct estimate. It
         // can see a sampled screen via MIS, but cannot buy another glass
@@ -507,13 +531,15 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             camera_footprint(footLens,r.direction,depth ? width : hit.distance*pitch) :
             cone_footprint(r.direction,width);
         bool allowPom=depth<2 || guideChain;
+        // The first two bounces never play roulette, so its number is free to pick a thread there.
+        float yarn=depth<2u ? bs.w : uniform01(randomKey^0x2f6e2b1du);
 #if SPECIALIZE
         Surface surf=sphereHit ? sphere_surface(o,sphereOutN,v,width,sphere_tint(scene.spheres,hit.primitive_id)) :
                      filtered_surface(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
-                                      bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom);
+                                      bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom,yarn);
 #else
         Surface surf=filtered_surface(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
-                                      bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom);
+                                      bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom,yarn);
 #endif
         if (!sphereHit) {
             pos=triangle_hit_pos(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
@@ -594,12 +620,14 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             float3 aoOrg=ray_origin(pos,surf.geometric);
             float3 aoT=basis_x(surf.geometric), aoB=cross(surf.geometric,aoT);
             float aoHits=0.f;
+            World nook=scene;
+            nook.coverage.within=0u; // smoke in the way is not a crevice
             for (uint k=0u;k<aoRays;++k) {
                 uint rk=hash32(randomKey^(0x3c6ef372u+k*0x9e3779b9u));
                 float u1=uniform01(rk), u2=uniform01(hash32(rk+0x85ebca6bu));
                 float rad=sqrt(u1), phi=2.f*pi*u2;
                 float3 ad=aoT*(rad*cos(phi))+aoB*(rad*sin(phi))+surf.geometric*sqrt(max(0.f,1.f-u1));
-                float3 aoVis=visibility(scene,objects,bank,aoOrg,ad,aoRad,time,0.f,0u,has_glass);
+                float3 aoVis=visibility(nook,objects,bank,aoOrg,ad,aoRad,time,0.f,0u,has_glass);
                 if (any(aoVis<1.f)) aoHits+=1.f-saturate(dot(aoVis,float3(0.2126f,0.7152f,0.0722f)));
             }
             float occ=(aoHits/float(aoRays))*aoStr;
@@ -673,6 +701,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     }
                 }
             }
+            if (has_mat_ext && !clear && hitExt && hitExt->weave_warp!=0u && any(surf.swatch>0.f)) ga*=surf.swatch;
             if (!clear && depth>0u && guideChain && !spatial_filter(cam) && !temporal_filter(cam)) ga*=guideTint;
             guide.albedo=ga;
             guide.depth=(eyeChain || guideChain) ? apparent : hit.distance;

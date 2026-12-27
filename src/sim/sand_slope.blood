@@ -1,0 +1,693 @@
+/// Two-phase granular sand heightfield (`SandSlope`) on a regular XZ grid.
+///
+/// Implements the BCRE model (Bouchaud, Cates, Ravi Prakash, Edwards 1994)
+/// with static thickness `sand`, moving thickness `rolling`, and immovable
+/// `bed` (SI metres, right-handed Y-up). Slopes and upwind fluxes use an
+/// 8-facet triangular (D-infinity) stencil so `|grad h|` is isotropic across
+/// all azimuths, point pours form round cones, creases stay crisp, and taller
+/// rock blocks and diverts flow. Synchronous two-pass Jacobi over `std.tasks`
+/// guarantees bit-identical output for any worker count.
+namespace bloodshot
+
+priv const SAND_MAX_DIM: u32 = 2048u32
+priv const SAND_MAX_SUBSTEPS: u32 = 512u32
+priv const SAND_CFL: f32 = 0.5f32
+priv const SAND_SPEED_CAP: f32 = 1.5f32
+priv const SAND_INV_SQRT2: f32 = 0.7071067811865476f32
+priv const SAND_DEG_TO_RAD: f32 = 0.017453292519943295f32
+priv const SAND_RAD_TO_DEG: f32 = 57.29577951308232f32
+priv const SAND_ACTIVE_EPS: f32 = 1.0e-6f32
+priv const SAND_PAR_MIN_CELLS: u64 = 4096u64
+
+// Neighbour order: 0=E, 1=NE, 2=N, 3=NW, 4=W, 5=SW, 6=S, 7=SE (opposite is (k + 4) & 7).
+priv const SAND_DX: [i64; 8] = [1i64, 1i64, 0i64, -1i64, -1i64, -1i64, 0i64, 1i64]
+priv const SAND_DZ: [i64; 8] = [0i64, -1i64, -1i64, -1i64, 0i64, 1i64, 1i64, 1i64]
+priv const SAND_FACET_E1: [u64; 8] = [0u64, 2u64, 2u64, 4u64, 4u64, 6u64, 6u64, 0u64]
+priv const SAND_FACET_E2: [u64; 8] = [1u64, 1u64, 3u64, 3u64, 5u64, 5u64, 7u64, 7u64]
+priv const SAND_FACET_EO: [u64; 8] = [2u64, 0u64, 4u64, 2u64, 6u64, 4u64, 0u64, 6u64]
+
+/// SI-unit configuration for `SandSlope.new` (56 bytes, `Copy`).
+@derive(Copy)
+pub struct SandSlopeConfig {
+    /// Grid node count along X (`2..=2048`).
+    pub nx: u32
+    /// Grid node count along Z (`2..=2048`).
+    pub nz: u32
+    /// Uniform node spacing in metres (`1e-4..=100`).
+    pub cell: f32
+    /// World X coordinate of node `(0, 0)` in metres (finite).
+    pub origin_x: f32 = 0.0
+    /// World Z coordinate of node `(0, 0)` in metres (finite).
+    pub origin_z: f32 = 0.0
+    /// Dynamic angle of repose in degrees at which rolling flow stops (`(0, 80]`).
+    pub repose_deg: f32 = 32.0
+    /// Nominal static failure angle in degrees (`[repose_deg, 85]`), varied per cell
+    /// by seeded patchy noise of `+/- min(1.5, 0.4 * (start_deg - repose_deg))` deg.
+    pub start_deg: f32 = 35.0
+    /// Rolling-layer speed in m/s at the repose slope (`0..=100`).
+    pub flow_speed: f32 = 0.45
+    /// Static/rolling exchange rate in `1/s` per unit slope excess (`0..=1e4`). At 40 a poured cone comes
+    /// to rest 2 to 4 degrees under `repose_deg`, the flatter the faster it was poured. Near 7 the sand
+    /// rolls on for metres in long tongues, and the same cone rests 6 to 9 degrees under it.
+    pub exchange: f32 = 40.0
+    /// Deepest rolling layer in metres carried at full `flow_speed` (`0..=100`).
+    /// `0` keeps the substep at the CFL limit, which holds a flow to about `cell / 3`;
+    /// a real slip-face tongue is `0.01` to `0.02`. Cost grows as `flow_depth / cell^2`.
+    pub flow_depth: f32 = 0.0
+    /// When `true`, downslope sand exits across the grid border instead of piling up.
+    pub open_edges: bool = true
+    /// Deterministic seed for per-cell static failure-angle variation.
+    pub seed: u64 = 1
+}
+
+/// Per-step diagnostics returned by `SandSlope.step` (32 bytes, `Copy`).
+@derive(Copy)
+pub struct SandStats {
+    /// Number of CFL-limited internal substeps executed (`0` when `dt <= 0` or non-finite).
+    pub substeps: u32 = 0u32
+    /// Count of cells with `rolling > 1e-6` m after the step.
+    pub active_cells: u32 = 0u32
+    /// Maximum rolling-layer thickness in metres after the step.
+    pub max_rolling: f32 = 0.0
+    /// Maximum isotropic downslope angle in degrees across sand-bearing cells after the step.
+    pub max_slope_deg: f32 = 0.0
+    /// Total rolling-layer volume in `m^3` after the step.
+    pub rolling_volume: f64 = 0.0
+    /// Volume in `m^3` that left through open borders during the step (`0` when closed).
+    pub exited_volume: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct SandCell { priv sand: f32, priv rolling: f32, priv height: f32 }
+
+@derive(Copy)
+priv struct SandOutflow {
+    priv f: [f32; 8] = [0.0f32; 8], priv sand_after: f32 = 0.0, priv roll_stay: f32 = 0.0, priv exited: f32 = 0.0
+    priv moved: bool = false
+}
+
+// Columns `lo..hi` of one row that can still change. Empty when `lo >= hi`.
+@derive(Copy)
+priv struct SandSpan { priv lo: u32, priv hi: u32 }
+
+@derive(Copy)
+priv struct SandFacet { priv slope: f32, priv w1: f32, priv w2: f32, priv inv_dist: f32 }
+
+@derive(Copy)
+priv struct SandStepParams {
+    priv nx: u64, priv nz: u64, priv cell: f32, priv inv_cell: f32, priv tan_repose: f32
+    priv flow_speed: f32, priv exchange: f32, priv dt: f32, priv depth: f32, priv open_edges: bool
+}
+
+/// Deterministic two-phase granular heightfield in SI metres.
+///
+/// `bed`, `sand`, and `rolling` are row-major `iz * config.nx + ix`. Callers may
+/// edit `sand` or `rolling` directly between calls; negative or non-finite
+/// entries are clamped to `0` on the next `step`.
+pub struct SandSlope {
+    /// Validated grid and material configuration.
+    pub config: SandSlopeConfig
+    /// Immovable ground/rock elevation in metres.
+    pub bed: Vec<f32>
+    /// Static sand thickness in metres (`>= 0`).
+    pub sand: Vec<f32>
+    /// Rolling (moving) sand thickness in metres (`>= 0`).
+    pub rolling: Vec<f32>
+    priv tan_start: Vec<f32>, priv tan_repose: f32
+    priv state: Vec<SandCell>, priv outflow: Vec<SandOutflow>, priv accept: Vec<f32>, priv spans: Vec<SandSpan>, priv live: Vec<SandSpan>
+}
+
+@inline priv fn sand_nonneg(v: f32) -> f32 { if std.f32.is_finite(v) && v > 0.0f32 { v } else { 0.0f32 } }
+
+@inline priv fn sand_finite(v: f32) -> f32 { if std.f32.is_finite(v) { v } else { 0.0f32 } }
+
+// The neighbour `k` of a cell, or the cell itself where the grid ends.
+@inline priv fn SandStepParams.beside(p: SandStepParams, ix: u64, iz: u64, k: u64) -> u64 {
+    let (qx, qz) = (ix.to_i64() + SAND_DX[k], iz.to_i64() + SAND_DZ[k])
+    if qx < 0i64 || qx >= p.nx.to_i64() || qz < 0i64 || qz >= p.nz.to_i64() { return iz * p.nx + ix }
+    qz.to_u64() * p.nx + qx.to_u64()
+}
+
+@inline priv fn SandStepParams.chunk_rows(nx: u64, nz: u64, workers: u64) -> u64 {
+    let min_rows = std.num.max<u64>((SAND_PAR_MIN_CELLS + nx - 1u64) / nx, 1u64)
+    let target = std.num.max<u64>(workers * 4u64, 1u64)
+    std.num.clamp<u64>(std.num.max<u64>((nz + target - 1u64) / target, min_rows), 1u64, nz)
+}
+
+@overflow(wrap)
+priv fn SandSlope.hash_u64(x: u64, z: u64, seed: u64) -> f32 {
+    let h = seed ^ (x * 0x9e37_79b9_7f4a_7c15u64) ^ (z * 0xbf58_476d_1ce4_e5b9u64)
+    h = (h ^ (h >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    h = (h ^ (h >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    ((h ^ (h >> 31u64)) >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn SandSlope.patch_noise(ix: u64, iz: u64, scale: f32, seed: u64) -> f32 {
+    let fx = ix.to_f32() / scale
+    let fz = iz.to_f32() / scale
+    let x0 = std.f32.floor(fx).to_u64()
+    let z0 = std.f32.floor(fz).to_u64()
+    let ux = smoother(fx - x0.to_f32())
+    let uz = smoother(fz - z0.to_f32())
+    let ab = std.f32.lerp(SandSlope.hash_u64(x0, z0, seed), SandSlope.hash_u64(x0 + 1u64, z0, seed), ux)
+    let cd = std.f32.lerp(SandSlope.hash_u64(x0, z0 + 1u64, seed), SandSlope.hash_u64(x0 + 1u64, z0 + 1u64, seed), ux)
+    std.f32.lerp(ab, cd, uz) * 2.0f32 - 1.0f32
+}
+
+priv fn SandSlope.build_tan_start(config: SandSlopeConfig) -> Vec<f32> {
+    let nx = config.nx.to_u64()
+    let nz = config.nz.to_u64()
+    let n = nx * nz
+    let jitter = std.f32.min(1.5f32, 0.4f32 * std.f32.max(0.0f32, config.start_deg - config.repose_deg))
+    if jitter <= 1.0e-6f32 { return Vec.filled<f32>(n, std.f32.tan(config.start_deg * SAND_DEG_TO_RAD)) }
+    let out = Vec.with_capacity<f32>(n)
+    let s_mid = config.seed ^ 0x94d0_49bb_1331_11ebu64
+    let s_fine = config.seed ^ 0x517c_c1b7_2722_0a95u64
+    for iz in 0u64..nz {
+        for ix in 0u64..nx {
+            // Coherent patches nucleate discrete avalanche tongues and scarps.
+            let v = 0.60f32 * SandSlope.patch_noise(ix, iz, 9.0f32, config.seed)
+                + 0.25f32 * SandSlope.patch_noise(ix, iz, 4.0f32, s_mid)
+                + 0.15f32 * (SandSlope.hash_u64(ix, iz, s_fine) * 2.0f32 - 1.0f32)
+            let deg = std.f32.clamp(config.start_deg + jitter * std.f32.clamp(v, -1.0f32, 1.0f32), config.repose_deg, 86.0f32)
+            out.push(std.f32.tan(deg * SAND_DEG_TO_RAD))
+        }
+    }
+    out
+}
+
+/// Create a `SandSlope` with zero initial sand and rolling layers.
+///
+/// An empty `bed` creates a flat zero bed; otherwise `bed.len()` must equal
+/// `config.nx * config.nz` and every entry must be finite. Fails with
+/// `ErrorKind.Verify` on invalid dimensions, angles, rates, or bed data.
+pub fn SandSlope.new(config: SandSlopeConfig, move bed: Vec<f32>) -> SandSlope fails { Error } {
+    if config.nx < 2u32 || config.nz < 2u32 || config.nx > SAND_MAX_DIM || config.nz > SAND_MAX_DIM { fail err(ErrorKind.Verify, "SandSlope.new: nx and nz must be in 2..=2048") }
+    if !(config.cell >= 1.0e-4f32 && config.cell <= 100.0f32) { fail err(ErrorKind.Verify, "SandSlope.new: cell must be in 1e-4..=100 m") }
+    if !std.f32.is_finite(config.origin_x) || !std.f32.is_finite(config.origin_z) { fail err(ErrorKind.Verify, "SandSlope.new: origin_x and origin_z must be finite") }
+    if !std.f32.is_finite(config.repose_deg) || config.repose_deg <= 0.0f32 || config.repose_deg > 80.0f32 { fail err(ErrorKind.Verify, "SandSlope.new: repose_deg must be in (0, 80]") }
+    if !std.f32.is_finite(config.start_deg) || config.start_deg < config.repose_deg || config.start_deg > 85.0f32 { fail err(ErrorKind.Verify, "SandSlope.new: start_deg must be in [repose_deg, 85]") }
+    if !(config.flow_speed >= 0.0f32 && config.flow_speed <= 100.0f32) || !(config.exchange >= 0.0f32 && config.exchange <= 1.0e4f32) { fail err(ErrorKind.Verify, "SandSlope.new: flow_speed must be in 0..=100 and exchange in 0..=1e4") }
+    if !(config.flow_depth >= 0.0f32 && config.flow_depth <= 100.0f32) { fail err(ErrorKind.Verify, "SandSlope.new: flow_depth must be in 0..=100 m") }
+    let n = config.nx.to_u64() * config.nz.to_u64()
+    let bed_buf = if bed.is_empty() {
+        Vec.filled<f32>(n, 0.0f32)
+    } else {
+        if bed.len() != n { fail err(ErrorKind.Verify, "SandSlope.new: bed length must be 0 or nx * nz") }
+        for b in bed { if !std.f32.is_finite(b) { fail err(ErrorKind.Verify, "SandSlope.new: bed contains non-finite elevation") } }
+        move bed
+    }
+    SandSlope {
+        config, bed: bed_buf,
+        sand: Vec.filled<f32>(n, 0.0f32), rolling: Vec.filled<f32>(n, 0.0f32),
+        tan_start: SandSlope.build_tan_start(config),
+        tan_repose: std.f32.tan(config.repose_deg * SAND_DEG_TO_RAD),
+        state: Vec.filled<SandCell>(n, SandCell { sand: 0.0f32, rolling: 0.0f32, height: 0.0f32 }),
+        outflow: Vec.filled<SandOutflow>(n, SandOutflow {}), accept: Vec.filled<f32>(n, 1.0f32),
+        spans: Vec.filled<SandSpan>(config.nz.to_u64(), SandSpan { lo: 0u32, hi: config.nx })
+        live: Vec.filled<SandSpan>(config.nz.to_u64(), SandSpan { lo: 0u32, hi: config.nx })
+    }
+}
+
+/// Deposit `volume_m3` (`m^3`) of rolling grains centred at world `(x, z)` (m)
+/// with a smooth `(1 - (r / radius)^2)^2` footprint normalized to conserve
+/// `volume_m3` across in-bounds nodes. Falls back to a bilinear splat when
+/// `radius < 0.5 * cell` (or covers no node) and `(x, z)` lies inside the grid.
+/// Non-finite inputs, `volume_m3 <= 0`, or out-of-grid footprints are no-ops.
+pub fn SandSlope.pour(mut s: SandSlope, x: f32, z: f32, radius: f32, volume_m3: f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) || !std.f32.is_finite(radius)
+        || !std.f32.is_finite(volume_m3) || volume_m3 <= 0.0f32 { return }
+    let nx = s.config.nx.to_u64()
+    let nz = s.config.nz.to_u64()
+    let cell = s.config.cell
+    let area = cell.to_f64() * cell.to_f64()
+    if s.rolling.len() < nx * nz || !(area > 0.0) { return }
+    let gx = (x.to_f64() - s.config.origin_x.to_f64()) / cell.to_f64()
+    let gz = (z.to_f64() - s.config.origin_z.to_f64()) / cell.to_f64()
+    let rc = if radius > 0.0f32 { radius.to_f64() / cell.to_f64() } else { 0.0 }
+    let (max_x, max_z) = ((nx - 1u64).to_f64(), (nz - 1u64).to_f64())
+    if gx + rc < 0.0 || gx - rc > max_x || gz + rc < 0.0 || gz - rc > max_z { return }
+    if rc >= 0.5 {
+        let ix0 = std.f64.clamp(std.f64.floor(gx - rc), 0.0, max_x).to_u64()
+        let ix1 = std.f64.clamp(std.f64.ceil(gx + rc), 0.0, max_x).to_u64()
+        let iz0 = std.f64.clamp(std.f64.floor(gz - rc), 0.0, max_z).to_u64()
+        let iz1 = std.f64.clamp(std.f64.ceil(gz + rc), 0.0, max_z).to_u64()
+        let inv_r2 = 1.0 / (rc * rc)
+        let w_sum = 0.0
+        for iz in iz0..=iz1 {
+            let dz = iz.to_f64() - gz
+            for ix in ix0..=ix1 {
+                let dx = ix.to_f64() - gx
+                let t = 1.0 - (dx * dx + dz * dz) * inv_r2
+                if t > 0.0 { w_sum += t * t }
+            }
+        }
+        if w_sum > 0.0 {
+            let scale = (volume_m3.to_f64() / area) / w_sum
+            for iz in iz0..=iz1 {
+                let dz = iz.to_f64() - gz
+                let row = iz * nx
+                for ix in ix0..=ix1 {
+                    let dx = ix.to_f64() - gx
+                    let t = 1.0 - (dx * dx + dz * dz) * inv_r2
+                    if t > 0.0 { s.rolling[row + ix] = sand_nonneg(s.rolling[row + ix]) + (t * t * scale).to_f32() }
+                }
+            }
+            return
+        }
+    }
+    if gx < 0.0 || gx > max_x || gz < 0.0 || gz > max_z { return }
+    let ix0 = std.num.min<u64>(std.f64.floor(gx).to_u64(), nx - 2u64)
+    let iz0 = std.num.min<u64>(std.f64.floor(gz).to_u64(), nz - 2u64)
+    let (fx, fz) = (gx - ix0.to_f64(), gz - iz0.to_f64())
+    let h_add = volume_m3.to_f64() / area
+    let i00 = iz0 * nx + ix0
+    s.rolling[i00] = sand_nonneg(s.rolling[i00]) + ((1.0 - fx) * (1.0 - fz) * h_add).to_f32()
+    s.rolling[i00 + 1u64] = sand_nonneg(s.rolling[i00 + 1u64]) + (fx * (1.0 - fz) * h_add).to_f32()
+    s.rolling[i00 + nx] = sand_nonneg(s.rolling[i00 + nx]) + ((1.0 - fx) * fz * h_add).to_f32()
+    s.rolling[i00 + nx + 1u64] = sand_nonneg(s.rolling[i00 + nx + 1u64]) + (fx * fz * h_add).to_f32()
+}
+
+// Right-triangular facet (center, cardinal e1, diagonal e2). Blocking both
+// cardinals adjacent to e2 prevents diagonal tunneling through a 1-cell wall.
+@inline priv fn SandFacet.eval(hc: f32, h1: f32, h2: f32, h_other: f32, inv_cell: f32) -> SandFacet {
+    let s1 = (hc - h1) * inv_cell
+    let s2 = (h1 - h2) * inv_cell
+    let diag_ok = h1 <= hc || h_other <= hc
+    if s1 > 0.0f32 && s2 <= 0.0f32 { return SandFacet { slope: s1, w1: 1.0f32, w2: 0.0f32, inv_dist: 1.0f32 } }
+    if diag_ok && s2 >= s1 {
+        let sd = (hc - h2) * inv_cell * SAND_INV_SQRT2
+        if sd > 0.0f32 { return SandFacet { slope: sd, w1: 0.0f32, w2: 1.0f32, inv_dist: SAND_INV_SQRT2 } }
+        return SandFacet { slope: 0.0f32, w1: 0.0f32, w2: 0.0f32, inv_dist: 1.0f32 }
+    }
+    if s1 > 0.0f32 && s2 > 0.0f32 && diag_ok {
+        let sm = std.f32.sqrt(s1 * s1 + s2 * s2)
+        let w2 = s2 / s1
+        return SandFacet { slope: sm, w1: 1.0f32 - w2, w2, inv_dist: s1 / sm }
+    }
+    if s1 > 0.0f32 { return SandFacet { slope: s1, w1: 1.0f32, w2: 0.0f32, inv_dist: 1.0f32 } }
+    SandFacet { slope: 0.0f32, w1: 0.0f32, w2: 0.0f32, inv_dist: 1.0f32 }
+}
+
+@inline priv fn SandSlope.load_ring(
+    state: [SandCell], nx: u64, nz: u64, ix: u64, iz: u64, hc: f32, open: bool,
+) -> [f32; 8] {
+    let idx = iz * nx + ix
+    if ix > 0u64 && ix + 1u64 < nx && iz > 0u64 && iz + 1u64 < nz {
+        return [
+            state[idx + 1u64].height, state[idx - nx + 1u64].height,
+            state[idx - nx].height, state[idx - nx - 1u64].height,
+            state[idx - 1u64].height, state[idx + nx - 1u64].height,
+            state[idx + nx].height, state[idx + nx + 1u64].height,
+        ]
+    }
+    let ring = [hc; 8]
+    let nxi = nx.to_i64()
+    let nzi = nz.to_i64()
+    let ixi = ix.to_i64()
+    let izi = iz.to_i64()
+    for k in 0u64..8u64 {
+        let qx = ixi + SAND_DX[k]
+        let qz = izi + SAND_DZ[k]
+        if qx >= 0i64 && qx < nxi && qz >= 0i64 && qz < nzi {
+            ring[k] = state[qz.to_u64() * nx + qx.to_u64()].height
+        } else if open {
+            let ox = ixi - SAND_DX[k]
+            let oz = izi - SAND_DZ[k]
+            if ox >= 0i64 && ox < nxi && oz >= 0i64 && oz < nzi {
+                let ho = state[oz.to_u64() * nx + ox.to_u64()].height
+                if ho > hc { ring[k] = hc - (ho - hc) }
+            }
+        }
+    }
+    ring
+}
+
+@inline priv fn SandSlope.eval_facets(hc: f32, h: [f32; 8], inv_cell: f32) -> ([SandFacet; 8], f32) {
+    let fs = [SandFacet { slope: 0.0f32, w1: 0.0f32, w2: 0.0f32, inv_dist: 1.0f32 }; 8]
+    let sm = 0.0f32
+    for k in 0u64..8u64 {
+        let fc = SandFacet.eval(hc, h[SAND_FACET_E1[k]], h[SAND_FACET_E2[k]], h[SAND_FACET_EO[k]], inv_cell)
+        fs[k] = fc
+        if fc.slope > sm { sm = fc.slope }
+    }
+    (fs, sm)
+}
+
+@inline priv fn SandOutflow.pack(
+    mut f: [f32; 8], avail: f32, sand_after: f32, p: SandStepParams, ix: u64, iz: u64,
+) -> SandOutflow {
+    let ex = 0.0f32
+    if ix == 0u64 || ix + 1u64 == p.nx || iz == 0u64 || iz + 1u64 == p.nz {
+        let nxi = p.nx.to_i64()
+        let nzi = p.nz.to_i64()
+        for k in 0u64..8u64 {
+            let qx = ix.to_i64() + SAND_DX[k]
+            let qz = iz.to_i64() + SAND_DZ[k]
+            if qx < 0i64 || qx >= nxi || qz < 0i64 || qz >= nzi {
+                if p.open_edges { ex += f[k] }
+                f[k] = 0.0f32
+            }
+        }
+    }
+    let total = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7] + ex
+    let stay = if total <= 0.0f32 { avail } else if total >= avail {
+        let scale = avail / total
+        for k in 0u64..8u64 { f[k] *= scale }
+        ex *= scale
+        0.0f32
+    } else { avail - total }
+    SandOutflow { f, sand_after, roll_stay: stay, exited: ex, moved: true }
+}
+
+@inline priv fn SandSlope.bcre_cell(
+    state: [SandCell], tan_start: [f32], p: SandStepParams, ix: u64, iz: u64,
+) -> SandOutflow {
+    let idx = iz * p.nx + ix
+    let c = state[idx]
+    if c.sand <= 0.0f32 && c.rolling <= 0.0f32 { return SandOutflow {} }
+    let ring = SandSlope.load_ring(state, p.nx, p.nz, ix, iz, c.height, p.open_edges)
+    let (fs, g) = SandSlope.eval_facets(c.height, ring, p.inv_cell)
+    let sc = c.sand
+    let rc = c.rolling
+    let moved = rc > 0.0f32
+    let tr = p.tan_repose
+    if g > tr {
+        let excess = g - tr
+        // Saturate the eroding boundary layer (Boutreux-Raphael-de Gennes 1998)
+        // so thick rolling surges cannot exponentially liquefy the static bed.
+        let r_eff = std.f32.min(rc, std.f32.max(0.5f32 * p.cell, 0.35f32 * p.depth))
+        let erode = if r_eff > 0.0f32 { p.exchange * r_eff * excess * p.dt } else { 0.0f32 }
+        let ts = tan_start[idx]
+        if sc > 0.0f32 && g > ts {
+            let rate = std.f32.min(p.exchange * p.dt, 1.0e6f32)
+            erode += (g - ts) * p.cell * (rate / (1.0f32 + rate)) * 0.5f32
+        }
+        let r_room = std.f32.max(0.0f32, std.f32.max(1.5f32 * p.cell, p.depth) - rc)
+        erode = std.f32.min(erode, std.f32.min(sc, std.f32.min(r_room, 0.25f32 * excess * p.cell)))
+        if erode > 0.0f32 {
+            sc -= erode
+            rc += erode
+            moved = true
+        }
+    } else if rc > 0.0f32 {
+        let x = std.f32.min(p.exchange * (tr - g) * p.dt, 1.0e6f32)
+        let dep = rc * (x / (1.0f32 + x))
+        if rc - dep < 1.0e-7f32 * p.cell {
+            sc += rc
+            rc = 0.0f32
+        } else {
+            sc += dep
+            rc -= dep
+        }
+    }
+    if rc <= 0.0f32 || g <= 1.0e-12f32 || p.flow_speed <= 0.0f32 { return SandOutflow { sand_after: sc, roll_stay: rc, moved } }
+    let speed_mul = std.f32.min(SAND_SPEED_CAP, g / std.f32.max(tr, 1.0e-4f32))
+    let cfl = std.f32.min(SAND_CFL, p.flow_speed * speed_mul * p.dt * p.inv_cell)
+    // Sharp tie-sharing locks planar flow to -grad(h) while splitting apices and ridges evenly.
+    let inv_g = 1.0f32 / g
+    let wts = [0.0f32; 8]
+    let w_sum = 0.0f32
+    for k in 0u64..8u64 {
+        let a = fs[k].slope * inv_g - 0.995f32
+        if a > 0.0f32 {
+            wts[k] = a * a
+            w_sum += wts[k]
+        }
+    }
+    if w_sum <= 0.0f32 { return SandOutflow { sand_after: sc, roll_stay: rc, moved } }
+    // Cap outflow by local drop so a thick rolling layer cannot invert the slope.
+    let out_amt = std.f32.min(rc * cfl, 0.25f32 * g * p.cell)
+    let base = out_amt / w_sum
+    let f = [0.0f32; 8]
+    for k in 0u64..8u64 {
+        if wts[k] > 0.0f32 {
+            let amt = base * wts[k] * fs[k].inv_dist
+            f[SAND_FACET_E1[k]] += amt * fs[k].w1
+            f[SAND_FACET_E2[k]] += amt * fs[k].w2
+        }
+    }
+    SandOutflow.pack(mut f, rc, sc, p, ix, iz)
+}
+
+// The share of what its neighbours send it that a cell can take and still end up no higher than they do.
+// Sand from every side at once would otherwise turn a hollow into a mound.
+@inline priv fn SandSlope.accept_cell(out: [SandOutflow], st: [SandCell], p: SandStepParams, ix: u64, iz: u64) -> f32 {
+    let i = iz * p.nx + ix
+    let (into, away) = (0.0f32, 0.0f32)
+    for k in 0u64..8u64 {
+        let q = p.beside(ix, iz, k)
+        if q == i { continue }
+        let drop = st[q].height - st[i].height
+        if drop > 0.0f32 { into += out[q].f[(k + 4u64) & 7u64] / drop } else if drop < 0.0f32 { away -= out[i].f[k] / drop }
+    }
+    if into + away > 1.0f32 { std.f32.max(1.0f32 - away, 0.0f32) / into } else { 1.0f32 }
+}
+@inline priv fn SandSlope.gather_cell(
+    out: [SandOutflow], accept: [f32], bed: [f32], p: SandStepParams, ix: u64, iz: u64,
+) -> SandCell {
+    let nx = p.nx
+    let idx = iz * nx + ix
+    let inf = if ix > 0u64 && ix + 1u64 < nx && iz > 0u64 && iz + 1u64 < p.nz {
+        out[idx + 1u64].f[4] + out[idx - nx + 1u64].f[5]
+            + out[idx - nx].f[6] + out[idx - nx - 1u64].f[7]
+            + out[idx - 1u64].f[0] + out[idx + nx - 1u64].f[1]
+            + out[idx + nx].f[2] + out[idx + nx + 1u64].f[3]
+    } else {
+        let acc = 0.0f32
+        for k in 0u64..8u64 {
+            let q = p.beside(ix, iz, k)
+            if q != idx { acc += out[q].f[(k + 4u64) & 7u64] }
+        }
+        acc
+    }
+    let o = out[idx]
+    let b = sand_finite(bed[idx])
+    // What comes in, and what the cells below would not take.
+    inf *= accept[idx]
+    for k in 0u64..8u64 {
+        let q = if o.f[k] > 0.0f32 { p.beside(ix, iz, k) } else { idx }
+        if q != idx { inf += o.f[k] * (1.0f32 - accept[q]) }
+    }
+    SandCell { sand: o.sand_after, rolling: o.roll_stay + inf, height: b + o.sand_after + o.roll_stay + inf }
+}
+
+@inline priv fn SandSlope.fill_outflow_rows(
+    st: [SandCell], ts: [f32], p: SandStepParams, spans: [SandSpan], z0: u64, rows: u64, mut dst: [SandOutflow],
+) {
+    for r in 0u64..rows {
+        let iz = z0 + r
+        let off = r * p.nx
+        let (lo, hi) = (spans[iz].lo.to_u64(), spans[iz].hi.to_u64())
+        for ix in lo..hi { dst[off + ix] = SandSlope.bcre_cell(st, ts, p, ix, iz) }
+    }
+}
+
+@inline priv fn SandSlope.fill_accept_rows(out: [SandOutflow], st: [SandCell], p: SandStepParams, spans: [SandSpan], z0: u64, rows: u64, mut dst: [f32]) {
+    for r in 0u64..rows {
+        for ix in spans[z0 + r].lo.to_u64()..spans[z0 + r].hi.to_u64() { dst[r * p.nx + ix] = SandSlope.accept_cell(out, st, p, ix, z0 + r) }
+    }
+}
+
+@inline priv fn SandSlope.fill_gather_rows(
+    out: [SandOutflow], accept: [f32], bed: [f32], p: SandStepParams, spans: [SandSpan], z0: u64, rows: u64, mut dst: [SandCell],
+) {
+    for r in 0u64..rows {
+        let iz = z0 + r
+        let off = r * p.nx
+        for ix in spans[iz].lo.to_u64()..spans[iz].hi.to_u64() {
+            dst[off + ix] = SandSlope.gather_cell(out, accept, bed, p, ix, iz)
+        }
+    }
+}
+
+// The part of `span` in one row that moved in the last sweep.
+priv fn SandSpan.moving(span: SandSpan, out: [SandOutflow], st: [SandCell], row: u64) -> SandSpan {
+    let (first, last) = (span.lo.to_u64(), span.hi.to_u64())
+    while first < last && !out[row + first].moved && st[row + first].rolling <= 0.0f32 { first += 1u64 }
+    while last > first && !out[row + last - 1u64].moved && st[row + last - 1u64].rolling <= 0.0f32 { last -= 1u64 }
+    SandSpan { lo: first.to_u32(), hi: last.to_u32() }
+}
+
+// Sand moves one cell a sweep and a cell fails only when a neighbour has changed, so everything
+// further than two cells from the last movement would compute exactly what it already holds.
+priv fn SandSlope.narrow(mut s: SandSlope, p: SandStepParams, workers: u64) needs { std.tasks.Tasks } {
+    let nz = p.nz
+    let (out, st, was) = (s.outflow.view_of(), s.state.view_of(), s.spans.view_of())
+    if workers <= 1u64 {
+        for iz in 0u64..nz { s.live[iz] = was[iz].moving(out, st, iz * p.nx) }
+    } else {
+        let rows = SandStepParams.chunk_rows(p.nx, nz, workers)
+        std.tasks.par_for_chunks_mut(mut s.live.items.slice_mut(0u64, nz), rows) { ci, mut chunk =>
+            for r in 0u64..chunk.len { chunk[r] = was[ci * rows + r].moving(out, st, (ci * rows + r) * p.nx) }
+        }
+    }
+    for iz in 0u64..nz {
+        let (lo, hi) = (p.nx.to_u32(), 0u32)
+        for k in (if iz >= 2u64 { iz - 2u64 } else { 0u64 })..std.num.min<u64>(iz + 3u64, nz) {
+            let a = s.live[k]
+            if a.lo >= a.hi { continue }
+            lo = std.num.min<u32>(lo, if a.lo >= 2u32 { a.lo - 2u32 } else { 0u32 })
+            hi = std.num.max<u32>(hi, std.num.min<u32>(a.hi + 2u32, p.nx.to_u32()))
+        }
+        s.spans[iz] = SandSpan { lo, hi: std.num.max<u32>(lo, hi) }
+    }
+}
+
+priv fn SandSlope.run_sweep(mut s: SandSlope, p: SandStepParams, workers: u64) -> f64 needs { std.tasks.Tasks } {
+    let n = p.nx * p.nz
+    let cr = SandStepParams.chunk_rows(p.nx, p.nz, workers)
+    let st = s.state.view_of()
+    let ts = s.tan_start.view_of()
+    let spans = s.spans.view_of()
+    if workers <= 1u64 {
+        SandSlope.fill_outflow_rows(st, ts, p, spans, 0u64, p.nz, mut s.outflow.items.slice_mut(0u64, n))
+    } else {
+        std.tasks.par_for_chunks_mut(mut s.outflow.items.slice_mut(0u64, n), cr * p.nx) { ci, mut chunk =>
+            SandSlope.fill_outflow_rows(st, ts, p, spans, ci * cr, chunk.len / p.nx, mut chunk)
+        }
+    }
+    let exited = if p.open_edges {
+        let out_b = s.outflow.view_of()
+        let last = (p.nz - 1u64) * p.nx
+        let sum = 0.0
+        for ix in 0u64..p.nx { sum += out_b[ix].exited.to_f64() + out_b[last + ix].exited.to_f64() }
+        for iz in 1u64..(p.nz - 1u64) {
+            let row = iz * p.nx
+            sum += out_b[row].exited.to_f64() + out_b[row + p.nx - 1u64].exited.to_f64()
+        }
+        sum
+    } else { 0.0 }
+    let out = s.outflow.view_of()
+    let bed = s.bed.view_of()
+    if workers <= 1u64 {
+        SandSlope.fill_accept_rows(out, st, p, spans, 0u64, p.nz, mut s.accept.items.slice_mut(0u64, n))
+        SandSlope.fill_gather_rows(out, s.accept.view_of(), bed, p, spans, 0u64, p.nz, mut s.state.items.slice_mut(0u64, n))
+    } else {
+        std.tasks.par_for_chunks_mut(mut s.accept.items.slice_mut(0u64, n), cr * p.nx) { ci, mut chunk =>
+            SandSlope.fill_accept_rows(out, st, p, spans, ci * cr, chunk.len / p.nx, mut chunk)
+        }
+        let accept = s.accept.view_of()
+        std.tasks.par_for_chunks_mut(mut s.state.items.slice_mut(0u64, n), cr * p.nx) { ci, mut chunk =>
+            SandSlope.fill_gather_rows(out, accept, bed, p, spans, ci * cr, chunk.len / p.nx, mut chunk)
+        }
+    }
+    exited
+}
+
+priv fn SandSlope.sync_in(mut s: SandSlope) {
+    let n = s.config.nx.to_u64() * s.config.nz.to_u64()
+    let whole = SandSpan { lo: 0u32, hi: s.config.nx }
+    for span in mut s.spans { span = whole }
+    for i in 0u64..n {
+        let b = sand_finite(s.bed[i])
+        let sc = sand_nonneg(s.sand[i])
+        let rc = sand_nonneg(s.rolling[i])
+        s.state[i] = SandCell { sand: sc, rolling: rc, height: b + (sc + rc) }
+    }
+}
+
+priv fn SandSlope.collect_stats(s: SandSlope, substeps: u32, exited_volume: f64) -> SandStats {
+    let nx = s.config.nx.to_u64()
+    let nz = s.config.nz.to_u64()
+    let inv_cell = 1.0f32 / s.config.cell
+    let st = s.state.view_of()
+    let active = 0u32
+    let max_r = 0.0f32
+    let max_g = 0.0f32
+    let r_sum = 0.0
+    for iz in 0u64..nz {
+        let row = iz * nx
+        for ix in 0u64..nx {
+            let c = st[row + ix]
+            if c.rolling > SAND_ACTIVE_EPS { active += 1u32 }
+            if c.rolling > max_r { max_r = c.rolling }
+            r_sum += c.rolling.to_f64()
+            if c.sand > SAND_ACTIVE_EPS || c.rolling > SAND_ACTIVE_EPS {
+                let ring = SandSlope.load_ring(st, nx, nz, ix, iz, c.height, false)
+                let (_, g) = SandSlope.eval_facets(c.height, ring, inv_cell)
+                if g > max_g { max_g = g }
+            }
+        }
+    }
+    let area = s.config.cell.to_f64() * s.config.cell.to_f64()
+    SandStats {
+        substeps, active_cells: active, max_rolling: max_r,
+        max_slope_deg: std.f32.atan(max_g) * SAND_RAD_TO_DEG,
+        rolling_volume: r_sum * area, exited_volume,
+    }
+}
+
+/// Advance the BCRE granular simulation by `dt` seconds using CFL-limited
+/// internal substeps (capped at `512` per call; if `dt` exceeds `512 * dt_cfl`,
+/// each substep stays clamped to `dt_cfl` for stability).
+/// Non-finite or `dt <= 0` runs no substeps and returns current stats.
+pub fn SandSlope.step(mut s: SandSlope, dt: f32) -> SandStats needs { std.tasks.Tasks } {
+    let nx = s.config.nx.to_u64()
+    let nz = s.config.nz.to_u64()
+    let n = nx * nz
+    s.sync_in()
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return s.collect_stats(0u32, 0.0) }
+    let v_max = s.config.flow_speed * SAND_SPEED_CAP
+    let dt_cfl = if v_max > 1.0e-9f32 { (SAND_CFL * s.config.cell) / v_max } else { dt }
+    if s.config.flow_depth > 0.0f32 && v_max > 1.0e-9f32 {
+        // A layer this deep drains one cell's head no faster than the cap in `bcre_cell`.
+        dt_cfl = std.f32.min(dt_cfl, 0.25f32 * s.tan_repose * s.config.cell * s.config.cell / (s.config.flow_speed * s.config.flow_depth))
+    }
+    let needed = std.f64.ceil(dt.to_f64() / dt_cfl.to_f64())
+    let substeps = if needed <= 1.0 { 1u32 } else if needed >= SAND_MAX_SUBSTEPS.to_f64() { SAND_MAX_SUBSTEPS } else { needed.to_u32() }
+    let workers = if n < SAND_PAR_MIN_CELLS || nz <= 1u64 { 1u64 } else { std.tasks.Tasks.width() }
+    let p = SandStepParams {
+        nx, nz, cell: s.config.cell, inv_cell: 1.0f32 / s.config.cell,
+        tan_repose: s.tan_repose, flow_speed: s.config.flow_speed,
+        exchange: s.config.exchange, dt: std.f32.min(dt / substeps.to_f32(), dt_cfl),
+        depth: s.config.flow_depth, open_edges: s.config.open_edges,
+    }
+    let exited_h = 0.0
+    for k in 0u32..substeps {
+        if k > 0u32 { s.narrow(p, workers) }
+        exited_h += s.run_sweep(p, workers)
+    }
+    for i in 0u64..n {
+        s.sand[i] = s.state[i].sand
+        s.rolling[i] = s.state[i].rolling
+    }
+    let area = s.config.cell.to_f64() * s.config.cell.to_f64()
+    s.collect_stats(substeps, exited_h * area)
+}
+
+test "bloodshot.sand_slope: skipping still sand changes no bit" {
+    let config = SandSlopeConfig { nx: 72u32, nz: 56u32, cell: 0.02, flow_speed: 0.5, seed: 11u64 }
+    let bed = Vec.with_capacity<f32>(72u64 * 56u64)
+    for iz in 0u64..56u64 {
+        for ix in 0u64..72u64 {
+            let rock = if ix > 30u64 && ix < 36u64 && iz > 22u64 && iz < 31u64 { 0.2f32 } else { 0.0f32 }
+            bed.push(0.64f32 * 0.02f32 * (71u64 - ix).to_f32() + rock)
+        }
+    }
+    let quick = SandSlope.new(config, bed.clone())?
+    let whole = SandSlope.new(config, move bed)?
+    for i in 0u64..quick.sand.len() { quick.sand[i] = 0.03; whole.sand[i] = 0.03 }
+    let p = SandStepParams {
+        nx: 72u64, nz: 56u64, cell: 0.02, inv_cell: 1.0f32 / 0.02f32, tan_repose: quick.tan_repose
+        flow_speed: 0.5, exchange: config.exchange, dt: 0.0625f32 / 5.0f32, depth: 0.0, open_edges: true
+    }
+    let least = 72u64 * 56u64
+    provide { std.tasks.PoolTasks } {
+        for k in 0u32..14u32 {
+            if k < 5u32 { quick.pour(0.30, 0.50, 0.07, 0.0006); whole.pour(0.30, 0.50, 0.07, 0.0006) }
+            assert quick.step(0.0625).substeps == 5u32
+            whole.sync_in()
+            for _ in 0u32..5u32 { let _ = whole.run_sweep(p, 4u64) }
+            let swept = 0u64
+            for span in quick.spans { swept += (span.hi - span.lo).to_u64() }
+            least = std.num.min<u64>(least, swept)
+            for i in 0u64..whole.sand.len() {
+                whole.sand[i] = whole.state[i].sand
+                whole.rolling[i] = whole.state[i].rolling
+                assert quick.sand[i].to_bits() == whole.sand[i].to_bits() && quick.rolling[i].to_bits() == whole.rolling[i].to_bits()
+            }
+        }
+    }
+    assert least > 0u64 && least < 72u64 * 56u64 / 2u64
+}

@@ -1,0 +1,638 @@
+/// Hermetic unit tests for `Ocean.bake_view`, LEAN slope filtering,
+/// aged lacy foam, and single-scattered underwater crest glow.
+namespace bloodshot
+
+priv fn ocean_test_decode_normal(frame: OceanTangentFrame, tn: V3) -> V3 {
+    // Mirrors pathtrace_surface_facet.metal.inc with flipY = +1, strength = 1.
+    let inv_z = 1.0 / std.f32.max(0.1, tn.z)
+    let delta = frame.t.mul(tn.x * inv_z).add(frame.b.mul(tn.y * inv_z))
+    frame.n.add(delta).unit()
+}
+
+priv fn ocean_test_assert_finite(b: OceanViewBake, gx: u32, gz: u32, mx: u32, mz: u32) {
+    let nv = gx.to_u64() * gz.to_u64()
+    let nm = mx.to_u64() * mz.to_u64()
+    assert b.mesh.positions.len() == nv
+    assert b.mesh.normals.len() == nv
+    assert b.mesh.uvs.len() == nv
+    assert b.mesh.indices.len() == (gx.to_u64() - 1u64) * (gz.to_u64() - 1u64) * 6u64
+    for i in 0u64..nv {
+        assert finite_v3(b.mesh.positions[i])
+        assert finite_v3(b.mesh.normals[i])
+        assert b.mesh.normals[i].y > 0.0
+        let uv = b.mesh.uvs[i]
+        assert std.f32.is_finite(uv.u) && std.f32.is_finite(uv.v)
+        assert uv.u >= 0.0 && uv.u <= 1.0 && uv.v >= 0.0 && uv.v <= 1.0
+    }
+    assert b.normal.r.len() == nm && b.roughness.data.len() == nm
+    assert b.foam.data.len() == nm && b.glow.r.len() == nm
+    for i in 0u64..nm {
+        let (nx, ny, nz) = (b.normal.r[i], b.normal.g[i], b.normal.b[i])
+        assert std.f32.is_finite(nx) && std.f32.is_finite(ny) && std.f32.is_finite(nz)
+        let r = b.roughness.data[i]
+        assert std.f32.is_finite(r) && r >= 0.02 && r <= 0.6
+        let f = b.foam.data[i]
+        assert std.f32.is_finite(f) && f >= 0.0 && f <= 1.0
+        let (gr, gg, gb) = (b.glow.r[i], b.glow.g[i], b.glow.b[i])
+        assert std.f32.is_finite(gr) && std.f32.is_finite(gg) && std.f32.is_finite(gb)
+        assert gr >= 0.0 && gg >= 0.0 && gb >= 0.0
+    }
+}
+
+priv fn ocean_test_ridge_solver(optics: OceanOptics, half_w: f32, height: f32) -> OceanOpticsSolver {
+    let n: u64 = 128u64
+    let len = 64.0
+    let disp = Vec.with_capacity<V3>(n * n)
+    for iz in 0u64..n {
+        // Place symmetric Gaussian ridge centered at z = 32 m (tile center).
+        let z = iz.to_f64() * (len / n.to_f64()) - 32.0
+        let u = z / half_w.to_f64()
+        let y = (height.to_f64() * std.f64.exp(-u * u)).to_f32()
+        for _ix in 0u64..n {
+            disp.push(v3(0.0, y, 0.0))
+        }
+    }
+    let empty: [CascadeSlice; 0] = []
+    let sol = ocean_optics_new(optics, empty, 1.0)
+    sol.tiles = [OceanDispTile { inv_len: 1.0 / len, n, disp }]
+    sol.is_flat = false
+    sol.large_len_max = len
+    sol
+}
+
+test "bloodshot.ocean_view: mesh normal plus normal map reproduces directly filtered normal within 1 deg" {
+    let ocean = Ocean.new(OceanConfig {
+        resolution: 64u32,
+        wind_speed: 11.0,
+        fetch_m: 200000.0,
+        choppiness: 1.15,
+        seed: 7,
+        cascades: [
+            OceanCascade { length_m: 250.0 },
+            OceanCascade { length_m: 61.0 },
+            OceanCascade { length_m: 17.0 },
+            OceanCascade { length_m: 4.7 },
+        ],
+    })?
+    let view = OceanView {
+        eye: v3(0.0, 2.5, 0.0),
+        target: v3(0.0, 1.8, -10.0),
+        grid_x: 48u32, grid_z: 32u32,
+        map_x: 96u32, map_z: 64u32,
+        far_m: 2000.0,
+    }
+    let foam = OceanFoam { steps: 0u32 }
+    let t_s: f32 = 1.75
+    let bake = provide { std.tasks.PoolTasks } {
+        ocean.bake_view(t_s, view, foam, OceanOptics {})?
+    }
+    ocean_test_assert_finite(bake, view.grid_x, view.grid_z, view.map_x, view.map_z)
+    // Verify bottom-up UV convention (row 0 = far = v 1, last row = near = v 0).
+    assert approx_f32(bake.mesh.uvs[0].u, 0.0, 1.0e-6)
+    assert approx_f32(bake.mesh.uvs[0].v, 1.0, 1.0e-6)
+    let last_v = bake.mesh.uvs[bake.mesh.uvs.len() - 1u64]
+    assert approx_f32(last_v.u, 1.0, 1.0e-6)
+    assert approx_f32(last_v.v, 0.0, 1.0e-6)
+
+    // Also round-trip through 16-bit normal encoding to match upload_normal16.
+    let bytes = bake.normal.to_normal16_bytes()
+    let frame_o = ocean.evaluate(t_s)
+    let tiles = Vec.with_capacity<OceanLeanTile>(frame_o.slices.len())
+    for s in frame_o.slices.view_of() { tiles.push(ocean_lean_build(s)) }
+    let hs = ocean_sig_wave_height(ocean)
+    let proj = ocean_proj_new(view, hs, ocean_near_sea(tiles.view_of(), view, hs))
+    let (gx, gz) = (view.grid_x.to_u64(), view.grid_z.to_u64())
+    let (mx, mz) = (view.map_x.to_u64(), view.map_z.to_u64())
+    let (du_m, dv_m) = (1.0 / mx.to_f64(), 1.0 / mz.to_f64())
+    let max_deg: f32 = 0.0
+    for iy in 0u64..mz {
+        let sv = (iy.to_f64() + 0.5) * dv_m
+        let row = ocean_proj_row(proj, sv, dv_m)
+        for ix in 0u64..mx {
+            let su = (ix.to_f64() + 0.5) * du_m
+            let pt = ocean_proj_point(proj, row, su, du_m)
+            let want = ocean_lean_normal(ocean_lean_gather(tiles.view_of(), pt))
+            let (fx, fz) = (su.to_f32() * (gx - 1u64).to_f32(), sv.to_f32() * (gz - 1u64).to_f32())
+            let cx = std.num.min<u64>(fx.to_u64(), gx - 2u64)
+            let cz = std.num.min<u64>(fz.to_u64(), gz - 2u64)
+            let (lx, lz) = (fx - cx.to_f32(), fz - cz.to_f32())
+            let ia = cz * gx + cx
+            let (i0, i1, i2, w0, w1, w2) = if lx + lz <= 1.0 {
+                (ia, ia + gx, ia + 1u64, 1.0 - lx - lz, lz, lx)
+            } else {
+                (ia + 1u64, ia + gx, ia + gx + 1u64, 1.0 - lz, 1.0 - lx, lx + lz - 1.0)
+            }
+            let nm = bake.mesh.normals[i0].mul(w0)
+                .add(bake.mesh.normals[i1].mul(w1))
+                .add(bake.mesh.normals[i2].mul(w2)).unit()
+            let tf = ocean_tangent_frame(
+                nm,
+                bake.mesh.positions[i0], bake.mesh.uvs[i0],
+                bake.mesh.positions[i1], bake.mesh.uvs[i1],
+                bake.mesh.positions[i2], bake.mesh.uvs[i2],
+            )
+            let bo = (iy * mx + ix) * 8u64
+            let qx = (bytes[bo].to_u32() | (bytes[bo + 1u64].to_u32() << 8u32)).to_f32() / 65535.0 * 2.0 - 1.0
+            let qy = (bytes[bo + 2u64].to_u32() | (bytes[bo + 3u64].to_u32() << 8u32)).to_f32() / 65535.0 * 2.0 - 1.0
+            let qz = (bytes[bo + 4u64].to_u32() | (bytes[bo + 5u64].to_u32() << 8u32)).to_f32() / 65535.0 * 2.0 - 1.0
+            let got = ocean_test_decode_normal(tf, v3(qx, qy, qz))
+            let c = std.f32.max(-1.0, std.f32.min(1.0, got.dot(want)))
+            let deg = std.f64.acos(c.to_f64()).to_f32() * (180.0 / std.f32.PI)
+            if deg > max_deg { max_deg = deg }
+        }
+    }
+    assert max_deg < 1.0
+}
+
+test "bloodshot.ocean_view: LEAN slope variance is conserved within 3 percent and roughness rises with distance" {
+    let ocean = Ocean.new(OceanConfig {
+        resolution: 64u32,
+        wind_speed: 11.0,
+        fetch_m: 200000.0,
+        choppiness: 1.0,
+        seed: 13,
+        cascades: [OceanCascade { length_m: 64.0 }],
+    })?
+    let frame_o = ocean.evaluate(0.8)
+    let tile = ocean_lean_build(frame_o.slices[0])
+    let total_var = (tile.top.sx2 + tile.top.sz2).to_f64()
+    assert total_var > 1.0e-4
+
+    // A wider footprint moves slopes out of the normal and into the roughness, and loses none on the way.
+    let fps: [(f32, f32); 3] = [(1.0, 1.0), (2.7, 9.5), (14.0, 56.0)]
+    let grid: u64 = 64u64
+    let step = 64.0 / grid.to_f64()
+    let one: Vec<OceanLeanTile> = [move tile]
+    let (kept, lost) = (1.0e9f64, -1.0f64)
+    for fi in 0u64..3u64 {
+        let (fmin, fmax) = fps[fi]
+        let res_sum = 0.0
+        let rem_sum = 0.0
+        for iz in 0u64..grid {
+            let z = (iz.to_f64() + 0.25) * step
+            for ix in 0u64..grid {
+                let x = (ix.to_f64() + 0.25) * step
+                let s = ocean_lean_gather(one.view_of(), OceanProjPoint { x, z, maj_x: 0.0, maj_z: fmax, fp_min: fmin, fp_max: fmax })
+                res_sum += (s.sx * s.sx + s.sz * s.sz).to_f64()
+                rem_sum += (s.var_x + s.var_z).to_f64()
+            }
+        }
+        let inv = 1.0 / (grid * grid).to_f64()
+        let got = (res_sum + rem_sum) * inv
+        let rel_err = std.f64.abs(got - total_var) / total_var
+        assert rel_err < 0.03
+        assert res_sum < kept && rem_sum > lost
+        kept = res_sum
+        lost = rem_sum
+    }
+    // Up close a texel has the slope of the water there and no roughness from its neighbours.
+    let row = 5u64
+    for ix in 0u64..64u64 {
+        let at = OceanProjPoint { x: ix.to_f64() + 0.5, z: row.to_f64(), maj_x: 0.0, maj_z: 0.01, fp_min: 0.01, fp_max: 0.01 }
+        let s = ocean_lean_gather(one.view_of(), at)
+        let want = 0.5 * (frame_o.slices[0].sx[row * 64u64 + ix] + frame_o.slices[0].sx[row * 64u64 + (ix + 1u64) % 64u64])
+        assert std.f32.abs(s.sx - want) < 1.0e-5
+        assert (s.var_x + s.var_z).to_f64() < 1.0e-3 * total_var
+    }
+
+    // Multi-cascade roughness rises monotonically from near to mid to far bands.
+    let ocean_m = Ocean.new(OceanConfig {
+        resolution: 64u32, wind_speed: 11.0, fetch_m: 200000.0, choppiness: 1.0, seed: 19,
+        cascades: [
+            OceanCascade { length_m: 250.0 },
+            OceanCascade { length_m: 61.0 },
+            OceanCascade { length_m: 17.0 },
+            OceanCascade { length_m: 4.7 },
+            OceanCascade { length_m: 1.3 },
+        ],
+    })?
+    let view = OceanView {
+        eye: v3(0.0, 2.2, 0.0), target: v3(0.0, 1.5, -10.0),
+        grid_x: 32u32, grid_z: 32u32, map_x: 128u32, map_z: 128u32, far_m: 4000.0,
+    }
+    let bake = provide { std.tasks.PoolTasks } {
+        ocean_m.bake_view(0.5, view, OceanFoam { steps: 0u32 }, OceanOptics { sigma_s: v3(0.0, 0.0, 0.0), sky: v3(0.0, 0.0, 0.0) })?
+    }
+    // Row 0 is far, row 127 is near.
+    let bands: [(u64, u64); 4] = [(96u64, 128u64), (64u64, 96u64), (24u64, 56u64), (0u64, 12u64)]
+    let prev = 0.0
+    for bi in 0u64..4u64 {
+        let (y0, y1) = bands[bi]
+        let sum = 0.0
+        for y in y0..y1 {
+            for x in 0u64..128u64 { sum += bake.roughness.data[y * 128u64 + x].to_f64() }
+        }
+        let mean = sum / ((y1 - y0) * 128u64).to_f64()
+        if bi > 0u64 { assert mean > prev }
+        prev = mean
+    }
+}
+
+test "bloodshot.ocean_foam: exact loop, analytic decay after crest, and mean-preserving lace" {
+    let period: f32 = 4.0
+    let ocean = Ocean.new(OceanConfig {
+        resolution: 32u32, wind_speed: 12.0, choppiness: 1.3,
+        loop_period_s: .Some(period), seed: 23,
+        cascades: [OceanCascade { length_m: 120.0 }, OceanCascade { length_m: 29.0 }],
+    })?
+    let view = OceanView {
+        eye: v3(0.0, 3.0, 0.0), target: v3(0.0, 2.0, -10.0),
+        grid_x: 24u32, grid_z: 16u32, map_x: 48u32, map_z: 32u32, far_m: 1000.0,
+    }
+    let foam = OceanFoam { decay_s: 3.0, history_s: 5.0, steps: 10u32, bias: 0.75, gain: 2.5, seed: 5u32 }
+    let (b0, b1) = provide { std.tasks.PoolTasks } {
+        let a = ocean.bake_view(1.25, view, foam, OceanOptics {})?
+        let b = ocean.bake_view(1.25 + period, view, foam, OceanOptics {})?
+        (a, b)
+    }
+    let max_foam_diff: f32 = 0.0
+    let max_pos_diff: f32 = 0.0
+    let max_foam_val: f32 = 0.0
+    for i in 0u64..b0.foam.data.len() {
+        let f0 = b0.foam.data[i]
+        let f1 = b1.foam.data[i]
+        assert f0 >= 0.0 && f0 <= 1.0 && f1 >= 0.0 && f1 <= 1.0
+        if f0 > max_foam_val { max_foam_val = f0 }
+        let d = std.f32.abs(f0 - f1)
+        if d > max_foam_diff { max_foam_diff = d }
+    }
+    for i in 0u64..b0.mesh.positions.len() {
+        let d = b0.mesh.positions[i].distance(b1.mesh.positions[i])
+        if d > max_pos_diff { max_pos_diff = d }
+    }
+    assert max_foam_val > 0.05
+    assert max_foam_diff < 1.0e-4
+    assert max_pos_diff < 1.0e-4
+
+    // Analytic single-mode crest passing x = 0 at t = 0: dxx(0, t) = -k * A * lam * cos(w * t).
+    // With L = 100 m, k = 0.06283, w ≈ 0.785 rad/s (period ≈ 8 s), A = 8 m, lam = 1.2 -> k*A*lam = 0.603.
+    // At t = 0, J = 1 - 0.603 = 0.397 < bias (0.55) -> breaks. By t = 1.0..2.5 s, J > 0.55 -> decays!
+    let cfg_s = OceanConfig { resolution: 16u32, choppiness: 1.2 }
+    let single = ocean_single_mode(16u32, 100.0, 1u64, 0u64, 8.0, cfg_s)
+    let fcfg = OceanFoam { decay_s: 2.0, history_s: 4.0, steps: 16u32, bias: 0.55, gain: 3.0, streaks: 0.0 }
+    let (r1, r2) = provide { std.tasks.PoolTasks } {
+        let s1 = ocean_foam_build_steps(single, 1.25, fcfg)
+        let s2 = ocean_foam_build_steps(single, 2.25, fcfg)
+        (
+            ocean_foam_eval_point(s1.view_of(), fcfg, 0.0, 0.0, 0.1),
+            ocean_foam_eval_point(s2.view_of(), fcfg, 0.0, 0.0, 0.1),
+        )
+    }
+    let ratio = r2 / r1
+    let want_ratio = std.f32.exp(-1.0 / 2.0)
+    assert r1 > 0.1 && r2 > 0.05 && r2 < r1
+    assert std.f32.abs(ratio - want_ratio) < 0.02
+
+    // Lace mean preservation: near (0.004 m) vs far (2.0 m) across three foam amounts.
+    let lace = ocean_foam_lace_new(OceanFoam { lace_m: 0.55, seed: 42u32 }, 0.3)
+    // It runs on through the origin without a seam.
+    for i in 0u64..400u64 {
+        let along = 0.0137 * i.to_f64() - 2.7
+        let (left, right) = (ocean_foam_lace_coverage(lace, 0.5, -1.0e-6, along, 0.002), ocean_foam_lace_coverage(lace, 0.5, 1.0e-6, along, 0.002))
+        let (far, near) = (ocean_foam_lace_coverage(lace, 0.5, along, -1.0e-6, 0.002), ocean_foam_lace_coverage(lace, 0.5, along, 1.0e-6, 0.002))
+        assert std.f32.abs(left - right) < 0.02 && std.f32.abs(far - near) < 0.02
+    }
+    let amounts: [f32; 3] = [0.2, 0.5, 0.8]
+    for ai in 0u64..3u64 {
+        let amt = amounts[ai]
+        let near_sum = 0.0
+        let far_sum = 0.0
+        let cnt: u64 = 40u64
+        for iz in 0u64..cnt {
+            for ix in 0u64..cnt {
+                let x = 10.0 + ix.to_f64() * 0.37
+                let z = -7.0 + iz.to_f64() * 0.41
+                let cn = ocean_foam_lace_coverage(lace, amt, x, z, 0.004)
+                let cf = ocean_foam_lace_coverage(lace, amt, x, z, 2.0)
+                assert cn >= 0.0 && cn <= 1.0 && cf >= 0.0 && cf <= 1.0
+                near_sum += cn.to_f64()
+                far_sum += cf.to_f64()
+            }
+        }
+        let inv = 1.0 / (cnt * cnt).to_f64()
+        let diff = std.f64.abs(near_sum * inv - far_sum * inv)
+        assert diff < 0.035
+    }
+}
+
+test "bloodshot.ocean_optics: zero scatter and sky is zero, flat sea is uniform, thin backlit crest beats thick" {
+    let ocean = Ocean.new(OceanConfig { resolution: 32u32, wind_speed: 10.0, choppiness: 1.1, seed: 9 })?
+    let view = OceanView {
+        eye: v3(0.0, 2.2, 0.0), target: v3(0.0, 1.5, -10.0),
+        grid_x: 16u32, grid_z: 16u32, map_x: 32u32, map_z: 32u32, far_m: 1000.0,
+    }
+    let dark = OceanOptics { sigma_s: v3(0.0, 0.0, 0.0), sky: v3(0.0, 0.0, 0.0), sun: v3(10.0, 10.0, 10.0) }
+    let b_dark = provide { std.tasks.PoolTasks } {
+        ocean.bake_view(0.4, view, OceanFoam { steps: 0u32 }, dark)?
+    }
+    for i in 0u64..b_dark.glow.r.len() {
+        assert b_dark.glow.r[i] == 0.0 && b_dark.glow.g[i] == 0.0 && b_dark.glow.b[i] == 0.0
+    }
+
+    // Flat sea (zero wind) viewed straight down with narrow FOV and zenith sun is uniform.
+    let calm = Ocean.new(OceanConfig { resolution: 16u32, wind_speed: 0.0, seed: 1 })?
+    let down = OceanView {
+        eye: v3(0.0, 100.0, 0.0), target: v3(0.0, 0.0, 0.0),
+        fov_y_deg: 2.0, aspect: 1.0,
+        grid_x: 12u32, grid_z: 12u32, map_x: 24u32, map_z: 24u32, far_m: 500.0,
+    }
+    let zenith = OceanOptics { sun_dir: v3(0.0, 1.0, 0.0) }
+    let b_flat = provide { std.tasks.PoolTasks } {
+        calm.bake_view(0.0, down, OceanFoam { steps: 0u32 }, zenith)?
+    }
+    let g0 = b_flat.glow.g[0]
+    assert g0 > 1.0e-4
+    for i in 0u64..b_flat.glow.g.len() {
+        assert std.f32.abs(b_flat.glow.g[i] - g0) / g0 < 0.005
+        assert b_flat.foam.data[i] == 0.0
+    }
+
+    // Thin vs thick synthetic Gaussian crest lit from behind (-Z), viewed from +Z.
+    let op = OceanOptics {
+        sigma_a: v3(0.45, 0.065, 0.11),
+        sigma_s: v3(0.04, 0.07, 0.075),
+        phase_g: 0.85,
+        sun_dir: v3(0.0, 0.16, -0.987),
+        sun: v3(6.0, 5.0, 3.5),
+        sky: v3(0.3, 0.45, 0.7),
+    }
+    let thin = ocean_test_ridge_solver(op, 0.7, 2.0)
+    let thick = ocean_test_ridge_solver(op, 8.0, 2.0)
+    let eye = v3(0.0, 1.8, 40.0)
+    // Same steep front-face normal pointing toward the camera (+Z) near the crest top.
+    let n_face = v3(0.0, 0.72, 0.694).unit()
+    let g_thin = ocean_optics_trace(thin, v3(0.0, 1.5, 32.35), n_face, eye, 0.05)
+    let g_thick = ocean_optics_trace(thick, v3(0.0, 1.5, 36.0), n_face, eye, 0.05)
+    assert g_thin.y > g_thick.y * 2.0
+    // Red is absorbed more strongly than green inside the crest (emerald/jade tint).
+    assert g_thin.y > g_thin.x
+}
+
+test "bloodshot.ocean_optics: water gives back no more light than it was given" {
+    let none = v3(0.0, 0.0, 0.0)
+    let white = v3(1.0, 1.0, 1.0)
+    let empty: [CascadeSlice; 0] = []
+    let up = v3(0.0, 1.0, 0.0)
+    // Milk that absorbs nothing, under a beam. What leaves into the air is what arrives under the surface times
+    // what gets through, and only a part of the beam.
+    for high in [0.087f32, 0.34, 0.7, 1.0] {
+        for g in [-0.5f32, 0.0, 0.8] {
+            let sun_dir = v3(std.f32.sqrt(1.0 - high * high), high, 0.0)
+            let sol = ocean_optics_new(OceanOptics { sigma_a: none, sigma_s: white, phase_g: g, sun_dir, sun: white, sky: none }, empty, 0.0)
+            let (enters, sink) = (ocean_optics_exit(high), std.f32.sqrt(1.0 - (1.0 - high * high) / (1.333 * 1.333)))
+            let beam = enters * high / sink
+            let (air, water) = (0.0f32, 0.0f32)
+            for i in 0u64..64u64 {
+                let mu = (i.to_f32() + 0.5) / 64.0
+                for j in 0u64..64u64 {
+                    let a = std.f32.TAU * (j.to_f32() + 0.5) / 64.0
+                    let out = v3(std.f32.sqrt(1.0 - mu * mu) * std.f32.cos(a), mu, std.f32.sqrt(1.0 - mu * mu) * std.f32.sin(a))
+                    air += ocean_optics_trace(sol, none, up, out.mul(100.0), 0.05).x * mu * std.f32.TAU / 4096.0
+                    // The same light counted under the surface, over the directions that can leave it.
+                    let m = 0.6612 + 0.3388 * mu
+                    let s = std.f32.sqrt(1.0 - m * m)
+                    let leaves = ocean_optics_exit(std.f32.sqrt(std.f32.max(1.0 - 1.333 * 1.333 * s * s, 0.0)))
+                    let turn = v3(-sun_dir.x / 1.333, -sink, 0.0).dot(v3(s * std.f32.cos(a), m, s * std.f32.sin(a)))
+                    let phase = (1.0 - g * g) / (4.0 * std.f32.PI * std.f32.pow(1.0 + g * g - 2.0 * g * turn, 1.5))
+                    water += beam * phase / (1.0 + m / sink) * leaves * m * 0.3388 * std.f32.TAU / 4096.0
+                }
+            }
+            assert std.f32.abs(air - water) < 0.02 * water
+            assert air < 0.7 * high * enters
+        }
+    }
+    // Under an even sky nothing can look brighter than that sky, through a thin crest or off open water.
+    for optics in [OceanOptics { sigma_a: none, sigma_s: none, sun: none, sky: white }, OceanOptics { sigma_a: none, sigma_s: white, phase_g: 0.8, sun: none, sky: white }] {
+        let ridge = ocean_test_ridge_solver(optics, 0.7, 2.0)
+        let face = v3(0.0, 0.72, 0.694).unit()
+        for high in [1.2f32, 3.0, 8.0, 40.0] {
+            let eye = v3(0.0, high, 40.0)
+            let pos = v3(0.0, 1.5, 32.35)
+            let mirrored = 1.0 - ocean_optics_exit(face.dot(eye.sub(pos).unit()))
+            let got = ocean_optics_trace(ridge, pos, face, eye, 0.05).x
+            assert got + mirrored < 1.0 && (got > 0.0 || high > 3.0)
+            // A sun too faint to see changes nothing.
+            let dawn = ocean_optics_trace(ocean_test_ridge_solver(OceanOptics { sun: v3(1.0e-6, 0.0, 0.0), ..optics }, 0.7, 2.0), pos, face, eye, 0.05).x
+            assert std.f32.abs(dawn - got) < 1.0e-5
+        }
+    }
+    // The bright sky around a low sun shows through a crest seen against it, and only there.
+    let glow = OceanOptics { sigma_s: none, sun: none, sky: v3(0.2, 0.2, 0.2), sunward: .Some(v3(2.0, 2.0, 2.0)), sun_dir: v3(0.0, 0.1, -1.0) }
+    let (pos, face) = (v3(0.0, 1.5, 32.35), v3(0.0, 0.72, 0.694).unit())
+    let against = ocean_optics_trace(ocean_test_ridge_solver(glow, 0.7, 2.0), pos, face, v3(0.0, 1.8, 40.0), 0.05)
+    let away = ocean_optics_trace(ocean_test_ridge_solver(OceanOptics { sun_dir: v3(0.0, 0.1, 1.0), ..glow }, 0.7, 2.0), pos, face, v3(0.0, 1.8, 40.0), 0.05)
+    assert against.y > 5.0 * away.y && away.y > 0.0
+}
+test "bloodshot.ocean_view: degenerate cameras and zero wind produce no NaN, invalid input fails" {
+    let calm = Ocean.new(OceanConfig { resolution: 16u32, wind_speed: 0.0, seed: 2 })?
+    let rough = Ocean.new(OceanConfig { resolution: 32u32, wind_speed: 14.0, choppiness: 1.3, seed: 3 })?
+    let cases: [OceanView; 3] = [
+        // Straight down
+        OceanView { eye: v3(5.0, 12.0, -3.0), target: v3(5.0, 0.0, -3.0), grid_x: 16u32, grid_z: 16u32, map_x: 24u32, map_z: 24u32 },
+        // Eye below crest height (and even slightly below y = 0)
+        OceanView { eye: v3(0.0, -0.4, 0.0), target: v3(0.0, -0.8, -10.0), grid_x: 16u32, grid_z: 16u32, map_x: 24u32, map_z: 24u32 },
+        // Eye slightly above y = 0, pitched slightly up
+        OceanView { eye: v3(0.0, 0.5, 0.0), target: v3(0.0, 2.0, -10.0), grid_x: 16u32, grid_z: 16u32, map_x: 24u32, map_z: 24u32 },
+    ]
+    provide { std.tasks.PoolTasks } {
+        let bc = calm.bake_view(0.0, cases[0], OceanFoam { steps: 4u32 }, OceanOptics {})?
+        ocean_test_assert_finite(bc, 16u32, 16u32, 24u32, 24u32)
+        // Wind over a sea scaled down to nothing leaves it a mirror.
+        let still = Ocean.new(OceanConfig { resolution: 16u32, wind_speed: 10.0, amplitude_scale: 0.0, seed: 2 })?
+        for r in still.bake_view(0.0, cases[0], OceanFoam { steps: 0u32 }, OceanOptics {})?.roughness.data { assert r < 0.03 }
+        for i in 0u64..3u64 {
+            let br = rough.bake_view(2.1, cases[i], OceanFoam { steps: 4u32 }, OceanOptics {})?
+            ocean_test_assert_finite(br, 16u32, 16u32, 24u32, 24u32)
+        }
+        // Invalid: eye == target fails cleanly.
+        let bad = OceanView { eye: v3(1.0, 2.0, 3.0), target: v3(1.0, 2.0, 3.0), grid_x: 8u32, grid_z: 8u32, map_x: 8u32, map_z: 8u32 }
+        let res = try calm.bake_view(0.0, bad, OceanFoam { steps: 0u32 }, OceanOptics {})
+        assert res.is_err()
+    }
+}
+
+test "bloodshot.ocean_view: the grid fills the frame from a low lens whatever wave passes under it" {
+    let ocean = Ocean.new(OceanConfig {
+        resolution: 64u32, wind_speed: 12.0, fetch_m: 90000.0, amplitude_scale: 1.4, choppiness: 1.3, seed: 29
+        cascades: [OceanCascade { length_m: 180.0 }, OceanCascade { length_m: 47.0 }, OceanCascade { length_m: 13.0 }]
+    })?
+    let deepest = 0.0f32
+    for k in 0u64..14u64 {
+        let t = 0.6 * k.to_f32()
+        let level = ocean.evaluate(t).sample(3.0, -5.0).disp.y
+        let eye = v3(3.0, level + 0.9, -5.0)
+        let view = OceanView {
+            eye, target: eye.add(v3(1.0, -1.6, -12.0)), fov_y_deg: 38.0
+            grid_x: 64u32, grid_z: 48u32, map_x: 8u32, map_z: 8u32, far_m: 3000.0
+        }
+        let mesh = provide { std.tasks.PoolTasks } {
+            ocean.bake_view(t, view, OceanFoam { steps: 0u32 }, OceanOptics {})?.mesh
+        }
+        let ahead = view.target.sub(eye).unit()
+        let right = ahead.cross(v3(0.0, 1.0, 0.0)).unit()
+        let up = right.cross(ahead)
+        let tall = std.f32.tan(19.0 * std.f32.PI / 180.0)
+        for i in 0u64..64u64 {
+            let p = mesh.positions[47u64 * 64u64 + i].sub(eye)
+            let depth = p.dot(ahead)
+            if depth > 0.0 { assert p.dot(up) < -tall * depth }
+        }
+        for j in 0u64..48u64 {
+            for side in [0u64, 63u64] {
+                let p = mesh.positions[j * 64u64 + side].sub(eye)
+                let depth = p.dot(ahead)
+                if depth > 0.0 { assert std.f32.abs(p.dot(right)) > tall * view.aspect * depth }
+            }
+        }
+        deepest = std.f32.min(deepest, level)
+    }
+    // The lens really was carried through troughs and over crests.
+    assert deepest < -0.3
+}
+
+/// Whether the rim of the grid stays out of the frame while its water rises, sinks and leans as far as `sea` allows.
+priv fn ocean_test_covers(v: OceanView, hs_m: f64, sea: OceanNearSea) -> bool {
+    let p = ocean_proj_new(v, hs_m, sea)
+    let ahead = v.target.sub(v.eye).unit()
+    let right = if ahead.y < -0.99999 { v3(1.0, 0.0, 0.0) } else { ahead.cross(v3(0.0, 1.0, 0.0)).unit() }
+    let up = right.cross(ahead)
+    let tall = std.f32.tan(0.5 * v.fov_y_deg * std.f32.PI / 180.0)
+    for k in 0u64..=40u64 {
+        let f = k.to_f64() / 40.0
+        for (su, sv) in [(f, 0.0f64), (f, 1.0f64), (0.0f64, f), (1.0f64, f)] {
+            let row = ocean_proj_row(p, sv, 0.01)
+            // Where the sea ends at `far_m`, the sky begins.
+            if sv <= 0.0 && row.r > 0.9 * p.far_m { continue }
+            let at = ocean_proj_point(p, row, su, 0.01)
+            for h in [-hs_m, 0.0, sea.top_m] {
+                for turn in 0u64..12u64 {
+                    let a = std.f64.TAU * turn.to_f64() / 12.0
+                    let q = v3((at.x + sea.lean_m * std.f64.cos(a)).to_f32(), h.to_f32(), (at.z + sea.lean_m * std.f64.sin(a)).to_f32()).sub(v.eye)
+                    let depth = q.dot(ahead)
+                    if depth < 1.0e-3 { continue }
+                    let (x, y) = (q.dot(right) / (depth * tall * v.aspect), q.dot(up) / (depth * tall))
+                    if std.f32.abs(x) < 1.0 && std.f32.abs(y) < 1.0 { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+test "bloodshot.ocean_view: no wave uncovers the rim of the grid, however steeply the lens looks down" {
+    let (calm, chop, heavy) = (OceanNearSea {}, OceanNearSea { top_m: 1.5, lean_m: 1.2 }, OceanNearSea { top_m: 2.2, lean_m: 2.5 })
+    for deg in 0u64..=90u64 {
+        let a = deg.to_f32() * std.f32.PI / 180.0
+        let look = v3(0.0, -std.f32.sin(a), -std.f32.cos(a))
+        for (up_m, hs_m, sea, lift_m) in [(10.0f32, 2.0f64, chop, Option<f32>.None), (5.0, 2.0, chop, .None), (2.0, 0.0, calm, .Some(2.0)), (1.0, 3.0, heavy, .None)] {
+            let eye = v3(4.0, up_m, -7.0)
+            assert ocean_test_covers(OceanView { eye, target: eye.add(look), lift_m }, hs_m, sea)
+        }
+    }
+}
+
+test "bloodshot.ocean_view: a slope of foam straight across the view leans the water only sideways" {
+    let view = OceanView { eye: v3(0.0, 2.0, 0.0), target: v3(0.0, 2.0, -10.0), fov_y_deg: 60.0 }
+    let proj = ocean_proj_new(view, 0.2, OceanNearSea { top_m: 0.1, lean_m: 0.1 })
+    let (mx, mz) = (96u64, 256u64)
+    let packed = Vec.filled<OceanMapOut>(mx * mz, OceanMapOut {})
+    for y in 0u64..mz {
+        let row = ocean_proj_row(proj, (y.to_f64() + 0.5) / mz.to_f64(), 1.0 / mz.to_f64())
+        for x in 0u64..mx { packed[y * mx + x].stand = 0.3 * (ocean_proj_point(proj, row, (x.to_f64() + 0.5) / mx.to_f64(), 0.01).x + 9000.0).to_f32() }
+    }
+    provide { std.tasks.PoolTasks } { ocean_view_emboss(mut packed, proj, mx, mz) }
+    let checked = 0u64
+    for y in 1u64..(mz - 1u64) {
+        if ocean_proj_row(proj, (y.to_f64() + 0.5) / mz.to_f64(), 0.01).r > 25.0 { continue }
+        for x in 1u64..(mx - 1u64) {
+            let m = packed[y * mx + x]
+            assert std.f32.abs(m.nx + 0.287) < 0.02 && std.f32.abs(m.ny) < 0.03
+            checked += 1
+        }
+    }
+    assert checked > 5000
+}
+priv fn ocean_test_most_breaking(o: Ocean, cfg: OceanFoam) -> f32 needs { std.tasks.Tasks } {
+    let past = ocean_foam_build_steps(o, 0.0, OceanFoam { steps: 1u32, history_s: 1.0e-4, decay_s: 1000.0, ..cfg })
+    let best = 0.0f32
+    for i in 0u64..256u64 {
+        best = std.f32.max(best, ocean_foam_breaking(past[0].tiles.view_of(), cfg, i.to_f64() / 256.0 * o.cascades[0].length_m, 0.0, 0.001))
+    }
+    best
+}
+
+test "bloodshot.ocean_foam: ripples shorter than breaker_m fold without making foam" {
+    // Every wave here folds equally hard: k * A * choppiness = 0.6, so J falls to 0.4 at the crest.
+    let cfg_s = OceanConfig { resolution: 64u32, choppiness: 1.2 }
+    let all = OceanFoam { bias: 0.55, gain: 3.0, breaker_m: 0.0 }
+    let some = OceanFoam { bias: 0.55, gain: 3.0, breaker_m: 0.35 }
+    for (wave_m, share) in [(0.2f32, 0.0f32), (1.4f32, 0.97f32), (12.0f32, 0.999f32)] {
+        let sea = ocean_single_mode(64u32, 16.0f32 * wave_m, 16u64, 0u64, 0.5 * wave_m.to_f64() / std.f64.TAU, cfg_s)
+        let (every, kept) = provide { std.tasks.PoolTasks } { (ocean_test_most_breaking(sea, all), ocean_test_most_breaking(sea, some)) }
+        assert std.f32.abs(every - 0.45) < 0.02
+        if share <= 0.0 { assert kept == 0.0 } else { assert kept > share * every && kept <= every + 1.0e-4 }
+    }
+    // Waves that break are kept on the grid of the sea itself. Ripples that cannot need a quarter of it.
+    for (length_m, size) in [(60.0f32, 64u64), (1.2, 16)] {
+        let sea = ocean_single_mode(64u32, length_m, 15u64, 0u64, 0.01, cfg_s)
+        assert ocean_foam_fft_size(sea.cascades[0], 64u64, ocean_foam_cut(0.35)) == size
+    }
+}
+
+test "bloodshot.ocean_foam: old foam opens up to lasting and fresh foam does not" {
+    let cfg = OceanFoam { lasting: 0.6, streaks: 0.0, lace_m: 0.5, seed: 11u32 }
+    let lace = ocean_foam_lace_new(cfg, 0.0)
+    let (old, fresh) = (0.0f64, 0.0f64)
+    for i in 0u64..4000u64 {
+        let (x, z) = (0.137 * i.to_f64(), 0.071 * (i % 613u64).to_f64())
+        let (amount, lay) = ocean_foam_lace_eval(lace, 0.0, 1.0, x, z, 0.004)
+        assert std.f32.abs(amount - 0.6) < 1.0e-6
+        old += lay.cover.to_f64()
+        let (_, solid) = ocean_foam_lace_eval(lace, 1.0, 1.0, x, z, 0.004)
+        fresh += solid.cover.to_f64()
+    }
+    assert std.f64.abs(old / 4000.0 - 0.6) < 0.04
+    assert fresh / 4000.0 > 0.999
+}
+
+test "bloodshot.ocean_view: foam stands proud of the water and lets part of the glow through" {
+    let ocean = Ocean.new(OceanConfig {
+        resolution: 64u32, wind_speed: 13.0, fetch_m: 90000.0, amplitude_scale: 1.3, choppiness: 1.3, seed: 23
+        cascades: [OceanCascade { length_m: 90.0 }, OceanCascade { length_m: 23.0 }, OceanCascade { length_m: 6.1 }]
+    })?
+    let view = OceanView {
+        eye: v3(0.0, 3.0, 0.0), target: v3(0.0, 1.0, -7.0), fov_y_deg: 24.0
+        grid_x: 96u32, grid_z: 64u32, map_x: 512u32, map_z: 384u32, far_m: 400.0
+    }
+    let flat = OceanFoam { steps: 12u32, bias: 0.9, gain: 4.0, relief_m: 0.0, seed: 5u32 }
+    let (bare, level, proud) = provide { std.tasks.PoolTasks } {
+        (
+            ocean.bake_view(1.4, view, OceanFoam { gain: 0.0, relief_m: 0.0 }, OceanOptics {})?,
+            ocean.bake_view(1.4, view, flat, OceanOptics {})?,
+            ocean.bake_view(1.4, view, OceanFoam { relief_m: 0.012, ..flat }, OceanOptics {})?,
+        )
+    }
+    // Relief leans every normal away from thicker foam and leaves open water alone.
+    let (lean, moved, open, thick) = (0.0f64, 0u64, 0u64, 0u64)
+    for y in 1u64..383u64 {
+        for x in 1u64..511u64 {
+            let i = y * 512u64 + x
+            let (l, r) = (level.foam.data[i - 1u64], level.foam.data[i + 1u64])
+            let change = proud.normal.r[i] - level.normal.r[i]
+            lean += (change * (r - l)).to_f64()
+            if change != 0.0 { moved += 1 }
+            if level.foam.data[i] == 0.0 && l == 0.0 && r == 0.0 && level.foam.data[i - 512u64] == 0.0 && level.foam.data[i + 512u64] == 0.0 {
+                open += 1
+                assert change == 0.0
+            }
+            assert proud.normal.b[i] > 0.0 && proud.foam.data[i] == level.foam.data[i]
+            // A thick layer of bubbles passes OCEAN_VIEW_FOAM_TRANS of the light under it.
+            if level.foam.data[i] > 0.9 && bare.glow.g[i] > 1.0e-4 {
+                thick += 1
+                assert std.f32.abs(level.glow.g[i] / bare.glow.g[i] - 0.40) < 0.01
+            }
+        }
+    }
+    assert moved > 5000 && open > 5000 && thick > 200
+    assert lean < 0.0
+}

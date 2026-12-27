@@ -1,0 +1,632 @@
+/// Aged Lagrangian ocean foam, Langmuir windrows, and anti-aliased multi-scale
+/// cellular lace for `Ocean.bake_view`.
+///
+/// Pure, deterministic function of `(Ocean, t_s)` with zero frame-to-frame
+/// state. History is evaluated at `t_s - k * dt` in rest (Lagrangian)
+/// coordinates so foam loops seamlessly whenever `Ocean` has `loop_period_s`.
+namespace bloodshot
+
+priv const OCEAN_FOAM_MAX_STEPS: u32 = 256u32
+priv const OCEAN_FOAM_QUANTILES: u64 = 33u64
+priv const OCEAN_FOAM_CAL_SAMPLES: u64 = 1024u64
+priv const OCEAN_FOAM_GRID_CAP: u64 = 768u64
+
+/// Residual foam memory, Langmuir windrows, and cellular lace parameters
+/// for `Ocean.bake_view` (48 bytes, `Copy`).
+///
+/// - `decay_s`: exponential e-folding lifetime in seconds (`>= 0`; `0` disables memory).
+/// - `history_s`: lookback window in seconds (`>= 0`; `0` disables memory).
+/// - `steps`: history samples across `history_s` (`0..=256`; `0` evaluates `t_s` only).
+///   A crest that moves further than its own width between two samples leaves bands in the trail.
+/// - `bias`, `gain`: Jacobian source `clamp01((bias - J) * gain)` (`gain >= 0`).
+/// - `breaker_m`: length of the shortest wave that breaks, in metres (`>= 0`; `0` lets every ripple
+///   break). Shorter ones fold just as sharply but trap no air.
+/// - `lace_m`: largest cellular lace cell in metres (`> 0`); three finer octaves
+///   step down by ~3x each to roughly `0.036 * lace_m` (~2 cm at the default).
+/// - `lasting`: the most of the surface that foam can still cover once the crest that beat it has
+///   passed (`0..=1`). Holes open in old foam long before it dies: `1` keeps it solid.
+/// - `relief_m`: how proud of the water thick foam stands, in metres (`>= 0`; `0` leaves the normals alone).
+/// - `streaks`: Langmuir windrow strength (`>= 0`; `0` disables streaks).
+/// - `streak_spacing_m`: mean cross-wind spacing between windrows in metres (`> 0`).
+/// - `seed`: deterministic noise seed for lace and windrows.
+///
+/// Non-finite values or out-of-range parameters fail `Ocean.bake_view` with `Error`.
+@derive(Copy)
+pub struct OceanFoam {
+    pub decay_s: f32 = 3.5
+    pub history_s: f32 = 7.0
+    pub steps: u32 = 64u32
+    pub bias: f32 = 0.55
+    pub gain: f32 = 2.2
+    pub breaker_m: f32 = 0.35
+    pub lace_m: f32 = 0.55
+    pub lasting: f32 = 0.62
+    pub relief_m: f32 = 0.006
+    pub streaks: f32 = 0.35
+    pub streak_spacing_m: f32 = 5.0
+    pub seed: u32 = 1u32
+}
+
+@derive(Copy)
+priv struct OceanJacTexel {
+    priv dxx: f32 = 0.0
+    priv dzz: f32 = 0.0
+    priv dxz: f32 = 0.0
+}
+
+priv struct OceanJacTile {
+    priv inv_len: f64
+    priv n: u64
+    priv cell_m: f32
+    priv data: Vec<OceanJacTexel>
+}
+
+priv struct OceanJacStep {
+    priv weight: f32
+    priv tiles: Vec<OceanJacTile>
+}
+
+priv struct OceanFoamHistory {
+    priv w: u64
+    priv h: u64
+    priv residual: Vec<f32>
+    // Folding of the breaking waves at this instant.
+    priv now: Vec<OceanJacTile>
+}
+
+priv struct OceanFoamLace {
+    priv cfg: OceanFoam
+    priv wind_x: f32
+    priv wind_z: f32
+    priv noise_warp: Noise
+    priv noise_mod: Noise
+    priv noise_streak: Noise
+    priv noise_oct: [Noise; 4]
+    priv oct_mean: [f32; 4]
+    priv total_mean: f32
+    priv quantiles: Vec<f32>
+}
+
+@derive(Copy)
+priv struct OceanFoamJob {
+    priv cascade_idx: u64
+    priv t_s: f64
+    priv n_fft: u64
+}
+
+priv fn ocean_foam_validate(f: OceanFoam) fails { Error } {
+    if !std.f32.is_finite(f.decay_s) || f.decay_s < 0.0
+        || !std.f32.is_finite(f.history_s) || f.history_s < 0.0
+        || f.steps > OCEAN_FOAM_MAX_STEPS {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: invalid foam decay_s, history_s, or steps")
+    }
+    if !std.f32.is_finite(f.bias) || !std.f32.is_finite(f.gain) || f.gain < 0.0
+        || !std.f32.is_finite(f.breaker_m) || f.breaker_m < 0.0
+        || !std.f32.is_finite(f.lace_m) || f.lace_m <= 0.0
+        || !std.f32.is_finite(f.lasting) || f.lasting < 0.0 || f.lasting > 1.0
+        || !std.f32.is_finite(f.relief_m) || f.relief_m < 0.0
+        || !std.f32.is_finite(f.streaks) || f.streaks < 0.0
+        || !std.f32.is_finite(f.streak_spacing_m) || f.streak_spacing_m <= 0.0 {
+        fail err(ErrorKind.Verify, "Ocean.bake_view: invalid foam bias, gain, breaker_m, lace_m, lasting, relief_m, or streak parameters")
+    }
+}
+
+@inline
+priv fn ocean_foam_smooth01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 { return if x >= edge1 { 1.0 } else { 0.0 } }
+    let t = ui.clamp01((x - edge0) / (edge1 - edge0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn ocean_foam_source(f: OceanFoam, dxx: f32, dzz: f32, dxz: f32) -> f32 {
+    let jac = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz
+    if !std.f32.is_finite(jac) { return 0.0 }
+    ui.clamp01((f.bias - jac) * f.gain)
+}
+
+/// Wavenumber of the shortest breaking wave, or a very large one when every ripple breaks.
+@inline
+priv fn ocean_foam_cut(breaker_m: f32) -> f64 {
+    if breaker_m > 0.0 { std.f64.TAU / breaker_m.to_f64() } else { 1.0e12 }
+}
+
+/// Smallest power-of-two FFT size `<= n` with four samples to every wave of `cs` that still counts at
+/// `cut`. `sample` reads between them in straight lines, and with two a crest halfway between fades to
+/// nothing. A cascade of ripples too short to break needs very few.
+priv fn ocean_foam_fft_size(cs: CascadeSpectrum, n: u64, cut: f64) -> u64 {
+    if n <= 16u64 { return n }
+    let reach = std.f64.min(2.0 * cut * cs.length_m / std.f64.TAU, n.to_f64()).to_u64()
+    let half = n / 2u64
+    let max_m: u64 = 0u64
+    for iz in 0u64..n {
+        let mz = if iz < half { iz } else { n - iz }
+        let base = iz * n
+        for ix in 0u64..n {
+            let a = cs.h0[base + ix]
+            let b = cs.h0_conj[base + ix]
+            if a.re != 0.0 || a.im != 0.0 || b.re != 0.0 || b.im != 0.0 {
+                let mx = if ix < half { ix } else { n - ix }
+                if mx > max_m { max_m = mx }
+                if mz > max_m { max_m = mz }
+            }
+        }
+    }
+    let need = std.num.min<u64>(2u64 * max_m, reach)
+    let nf: u64 = 16u64
+    while nf < n && need >= nf / 2u64 {
+        nf = nf << 1u64
+    }
+    nf
+}
+
+/// Half of a wave `TAU / cut` long is kept, nearly all of one twice that length, none of one half that length.
+priv fn OceanJacTile.evaluate(cs: CascadeSpectrum, n_src: u64, n_fft: u64, t_s: f64, cut: f64) -> OceanJacTile {
+    let total = n_fft * n_fft
+    let half_f = n_fft / 2u64
+    let dk = std.f64.TAU / cs.length_m
+    let lam = cs.choppiness
+    let b_diag = Vec.filled<Complex>(total, Complex {})
+    let b_off = Vec.filled<Complex>(total, Complex {})
+    if lam > 0.0 {
+        for iz in 0u64..n_fft {
+            if iz == half_f { continue }
+            let sz = if iz < half_f { iz } else { n_src - (n_fft - iz) }
+            let kz = (if iz < half_f { iz.to_f64() } else { iz.to_f64() - n_fft.to_f64() }) * dk
+            let src_row = sz * n_src
+            let dst_row = iz * n_fft
+            for ix in 0u64..n_fft {
+                if (ix == 0u64 && iz == 0u64) || ix == half_f { continue }
+                let sx = if ix < half_f { ix } else { n_src - (n_fft - ix) }
+                let sidx = src_row + sx
+                let a = cs.h0[sidx]
+                let b = cs.h0_conj[sidx]
+                if a.re == 0.0 && a.im == 0.0 && b.re == 0.0 && b.im == 0.0 { continue }
+                let kx = (if ix < half_f { ix.to_f64() } else { ix.to_f64() - n_fft.to_f64() }) * dk
+                let q = (kx * kx + kz * kz) / (cut * cut)
+                if q > 4.0 { continue }
+                let keep = std.f64.exp(-0.6931 * q * q)
+                let phase = cs.omega[sidx] * t_s
+                let cp = std.f64.cos(phase) * keep
+                let sp = std.f64.sin(phase) * keep
+                let hr = (a.re * cp - a.im * sp) + (b.re * cp + b.im * sp)
+                let hi = (a.re * sp + a.im * cp) + (b.im * cp - b.re * sp)
+                let inv_k = 1.0 / std.f64.sqrt(kx * kx + kz * kz)
+                let nkx = kx * inv_k
+                let nkz = kz * inv_k
+                let fxx = -kx * nkx * lam
+                let fzz = -kz * nkz * lam
+                let fxz = -kx * nkz * lam
+                let didx = dst_row + ix
+                b_diag[didx] = Complex { re: hr * fxx - hi * fzz, im: hi * fxx + hr * fzz }
+                b_off[didx] = Complex { re: hr * fxz, im: hi * fxz }
+            }
+        }
+        radix2_2d_unscaled(mut b_diag, n_fft, true)
+        radix2_2d_unscaled(mut b_off, n_fft, true)
+    }
+    let data = Vec.with_capacity<OceanJacTexel>(total)
+    for i in 0u64..total {
+        data.push(OceanJacTexel {
+            dxx: b_diag[i].re.to_f32(),
+            dzz: b_diag[i].im.to_f32(),
+            dxz: b_off[i].re.to_f32(),
+        })
+    }
+    OceanJacTile {
+        inv_len: 1.0 / cs.length_m,
+        n: n_fft,
+        cell_m: (cs.length_m / n_fft.to_f64()).to_f32(),
+        data,
+    }
+}
+
+@inline
+priv fn OceanJacTile.sample(tile: OceanJacTile, x: f64, z: f64) -> OceanJacTexel {
+    let n = tile.n
+    let mask = n - 1u64
+    let nf = n.to_f64()
+    let ux = x * tile.inv_len
+    let uz = z * tile.inv_len
+    let gx = (ux - std.f64.floor(ux)) * nf
+    let gz = (uz - std.f64.floor(uz)) * nf
+    let fx_f = std.f64.floor(gx)
+    let fz_f = std.f64.floor(gz)
+    let ix0 = fx_f.to_u64() & mask
+    let iz0 = fz_f.to_u64() & mask
+    let ix1 = (ix0 + 1u64) & mask
+    let iz1 = (iz0 + 1u64) & mask
+    let fx = (gx - fx_f).to_f32()
+    let fz = (gz - fz_f).to_f32()
+    let r0 = iz0 * n
+    let r1 = iz1 * n
+    let t00 = tile.data[r0 + ix0]
+    let t10 = tile.data[r0 + ix1]
+    let t01 = tile.data[r1 + ix0]
+    let t11 = tile.data[r1 + ix1]
+    let w00 = (1.0 - fx) * (1.0 - fz)
+    let w10 = fx * (1.0 - fz)
+    let w01 = (1.0 - fx) * fz
+    let w11 = fx * fz
+    OceanJacTexel {
+        dxx: t00.dxx * w00 + t10.dxx * w10 + t01.dxx * w01 + t11.dxx * w11,
+        dzz: t00.dzz * w00 + t10.dzz * w10 + t01.dzz * w01 + t11.dzz * w11,
+        dxz: t00.dxz * w00 + t10.dxz * w10 + t01.dxz * w01 + t11.dxz * w11,
+    }
+}
+
+priv fn ocean_foam_build_steps(
+    o: Ocean, t_s: f64, cfg: OceanFoam,
+) -> Vec<OceanJacStep> needs { std.tasks.Tasks } {
+    let nc = o.cascades.len()
+    if nc == 0u64 || cfg.steps == 0u32 || cfg.history_s <= 0.0 || cfg.decay_s <= 0.0 || cfg.gain <= 0.0 {
+        return []
+    }
+    let steps = cfg.steps.to_u64()
+    let dt = cfg.history_s.to_f64() / steps.to_f64()
+    let inv_decay = 1.0 / cfg.decay_s.to_f64()
+    let cut = ocean_foam_cut(cfg.breaker_m)
+    let fft_sizes = Vec.with_capacity<u64>(nc)
+    for c in 0u64..nc {
+        fft_sizes.push(ocean_foam_fft_size(o.cascades[c], o.n, cut))
+    }
+    let weights = Vec.with_capacity<f32>(steps)
+    let jobs = Vec.with_capacity<OceanFoamJob>(steps * nc)
+    for k in 1u64..=steps {
+        let age = k.to_f64() * dt
+        let w = std.f64.exp(-age * inv_decay).to_f32()
+        if w < 1.0e-4f32 { break }
+        weights.push(w)
+        let tk = t_s - age
+        for c in 0u64..nc {
+            jobs.push(OceanFoamJob { cascade_idx: c, t_s: tk, n_fft: fft_sizes[c] })
+        }
+    }
+    let ns = weights.len()
+    if ns == 0u64 { return [] }
+    let workers = std.tasks.Tasks.width()
+    let flat: Vec<OceanJacTile> = if workers <= 1u64 || jobs.len() <= 1u64 {
+        let out = Vec.with_capacity<OceanJacTile>(jobs.len())
+        for j in jobs.view_of() {
+            out.push(OceanJacTile.evaluate(o.cascades[j.cascade_idx], o.n, j.n_fft, j.t_s, cut))
+        }
+        out
+    } else {
+        std.tasks.par_map(jobs.view_of(), { j =>
+            OceanJacTile.evaluate(o.cascades[j.cascade_idx], o.n, j.n_fft, j.t_s, cut)
+        })
+    }
+    let out = Vec.with_capacity<OceanJacStep>(ns)
+    let cur = Vec.with_capacity<OceanJacTile>(nc)
+    let si: u64 = 0u64
+    for tile in move flat {
+        cur.push(move tile)
+        if cur.len() == nc {
+            out.push(OceanJacStep { weight: weights[si], tiles: move cur })
+            cur = Vec.with_capacity<OceanJacTile>(nc)
+            si += 1u64
+        }
+    }
+    out
+}
+
+/// How hard the waves in `tiles` break at rest-space point `(x, z)` with isotropic filter scale
+/// `fp_m`. Cascades finer than the footprint fade out smoothly to avoid temporal shimmer in the distance.
+@inline
+priv fn ocean_foam_breaking(tiles: [OceanJacTile], cfg: OceanFoam, x: f64, z: f64, fp_m: f32) -> f32 {
+    let (dxx, dzz, dxz) = (0.0f32, 0.0f32, 0.0f32)
+    for tile in tiles {
+        // Keep gravity-scale breaking crests; taper cascades whose cells sit well below fp_m.
+        let fade = 1.0 - ocean_foam_smooth01(tile.cell_m * 1.5, tile.cell_m * 6.0, fp_m)
+        if fade <= 0.0 { continue }
+        let jt = tile.sample(x, z)
+        dxx += jt.dxx * fade
+        dzz += jt.dzz * fade
+        dxz += jt.dxz * fade
+    }
+    ocean_foam_source(cfg, dxx, dzz, dxz)
+}
+
+/// Residual (aged) foam at one rest-space point.
+@inline
+priv fn ocean_foam_eval_point(
+    steps: [OceanJacStep], cfg: OceanFoam, x: f64, z: f64, fp_m: f32,
+) -> f32 {
+    let best: f32 = 0.0
+    for s in steps {
+        if s.weight <= best { break }
+        best = std.f32.max(best, ocean_foam_breaking(s.tiles.view_of(), cfg, x, z, fp_m) * s.weight)
+    }
+    best
+}
+
+priv fn ocean_foam_bake_history(
+    o: Ocean, t_s: f64, proj: OceanProjector, map_x: u32, map_z: u32, cfg: OceanFoam,
+) -> OceanFoamHistory needs { std.tasks.Tasks } {
+    let steps = ocean_foam_build_steps(o, t_s, cfg)
+    let cut = ocean_foam_cut(cfg.breaker_m)
+    let now = Vec.with_capacity<OceanJacTile>(o.cascades.len())
+    for cs in o.cascades.view_of() { now.push(OceanJacTile.evaluate(cs, o.n, ocean_foam_fft_size(cs, o.n, cut), t_s, cut)) }
+    if steps.is_empty() {
+        return OceanFoamHistory { w: 0u64, h: 0u64, residual: [], now: move now }
+    }
+    let fw = std.num.clamp<u64>(map_x.to_u64(), 1u64, OCEAN_FOAM_GRID_CAP)
+    let fh = std.num.clamp<u64>(map_z.to_u64(), 1u64, (OCEAN_FOAM_GRID_CAP * 5u64) / 8u64)
+    let total = fw * fh
+    let residual = Vec.filled<f32>(total, 0.0)
+    let inv_w = 1.0 / fw.to_f64()
+    let inv_h = 1.0 / fh.to_f64()
+    let workers = if total < 2048u64 || fh <= 1u64 { 1u64 } else { std.tasks.Tasks.width() }
+    let steps_v = steps.view_of()
+    if workers <= 1u64 {
+        for ry in 0u64..fh {
+            let sv = (ry.to_f64() + 0.5) * inv_h
+            let row = ocean_proj_row(proj, sv, inv_h)
+            let off = ry * fw
+            for rx in 0u64..fw {
+                let su = (rx.to_f64() + 0.5) * inv_w
+                let pt = ocean_proj_point(proj, row, su, inv_w)
+                let fp = std.f32.max(pt.fp_min, pt.fp_max * 0.5)
+                residual[off + rx] = ocean_foam_eval_point(steps_v, cfg, pt.x, pt.z, fp)
+            }
+        }
+    } else {
+        let chunk_rows = tex2d_par_chunk_rows(fw, fh, workers)
+        let chunk_len = fw * chunk_rows
+        std.tasks.par_for_chunks_mut(mut residual.items.slice_mut(0u64, total), chunk_len) { ci, mut chunk =>
+            let y0 = ci * chunk_rows
+            let rows = chunk.len / fw
+            for r in 0u64..rows {
+                let sv = ((y0 + r).to_f64() + 0.5) * inv_h
+                let row = ocean_proj_row(proj, sv, inv_h)
+                let off = r * fw
+                for rx in 0u64..fw {
+                    let su = (rx.to_f64() + 0.5) * inv_w
+                    let pt = ocean_proj_point(proj, row, su, inv_w)
+                    let fp = std.f32.max(pt.fp_min, pt.fp_max * 0.5)
+                    chunk[off + rx] = ocean_foam_eval_point(steps_v, cfg, pt.x, pt.z, fp)
+                }
+            }
+        }
+    }
+    OceanFoamHistory { w: fw, h: fh, residual, now: move now }
+}
+
+@inline
+priv fn ocean_foam_sample_history(h: OceanFoamHistory, su: f32, sv: f32) -> f32 {
+    if h.w == 0u64 || h.h == 0u64 { return 0.0 }
+    let gx = std.f32.max(0.0, std.f32.min(su * h.w.to_f32() - 0.5, (h.w - 1u64).to_f32()))
+    let gz = std.f32.max(0.0, std.f32.min(sv * h.h.to_f32() - 0.5, (h.h - 1u64).to_f32()))
+    let ix0 = gx.to_u64()
+    let iz0 = gz.to_u64()
+    let ix1 = if ix0 + 1u64 < h.w { ix0 + 1u64 } else { ix0 }
+    let iz1 = if iz0 + 1u64 < h.h { iz0 + 1u64 } else { iz0 }
+    let fx = gx - ix0.to_f32()
+    let fz = gz - iz0.to_f32()
+    let r0 = iz0 * h.w
+    let r1 = iz1 * h.w
+    let top = h.residual[r0 + ix0] + (h.residual[r0 + ix1] - h.residual[r0 + ix0]) * fx
+    let bot = h.residual[r1 + ix0] + (h.residual[r1 + ix1] - h.residual[r1 + ix0]) * fx
+    top + (bot - top) * fz
+}
+
+@overflow(wrap)
+@inline
+priv fn OceanFoamLace.mix_seed(base: u32, salt: u32) -> u32 {
+    (base ^ salt) * 0x9e3779b1u32 + salt
+}
+
+@inline
+priv fn OceanFoamLace.octave_scale(idx: u64) -> f32 {
+    if idx == 0u64 { 1.0 }
+    else if idx == 1u64 { 0.33 }
+    else if idx == 2u64 { 0.11 }
+    else { 0.036 }
+}
+
+@inline
+priv fn OceanFoamLace.octave_weight(idx: u64) -> f32 {
+    if idx == 0u64 { 0.44 }
+    else if idx == 1u64 { 0.27 }
+    else if idx == 2u64 { 0.17 }
+    else { 0.12 }
+}
+
+/// Evaluate one octave of bubble holes in `[0, 1]`: `0` at the middle of a hole, highest where
+/// three holes meet. Distance to the hole's centre rounds the holes and gathers foam into thick
+/// joints; the wall term keeps the threads between two holes from breaking everywhere at once.
+@inline
+priv fn OceanFoamLace.eval_octave(n: Noise, px: f32, pz: f32, hole_scale: f32) -> f32 {
+    let c = n.worley2(px, pz)
+    let away = std.f32.max(0.0, c.f1.value) * hole_scale
+    let wall = std.f32.max(0.0, c.f2_minus_f1.value) * hole_scale
+    0.66 * ocean_foam_smooth01(0.10, 1.05, away) + 0.34 * std.f32.exp(-wall * 3.6)
+}
+
+/// Lace coordinates bent at two scales, so no thread runs straight for long. The two bends together
+/// change the coordinates by less than half their own rate: more would stretch cells into hair.
+@inline
+priv fn OceanFoamLace.bend(n: Noise, x: f32, z: f32) -> (f32, f32) {
+    let wx = x + n.perlin2(x * 0.55, z * 0.55).value * 0.24 + n.perlin2(x * 2.3 + 3.1, z * 2.3).value * 0.045
+    let wz = z + n.perlin2(x * 0.55 + 17.3, z * 0.55 - 9.1).value * 0.24 + n.perlin2(x * 2.3, z * 2.3 + 8.7).value * 0.045
+    (wx, wz)
+}
+
+/// Build the lace evaluator and calibrate its 33-entry empirical quantile table
+/// on a deterministic R2 low-discrepancy sample so near and far footprints share
+/// the same mean coverage at every foam amount.
+priv fn ocean_foam_lace_new(cfg: OceanFoam, wind_dir_rad: f32) -> OceanFoamLace {
+    let s = cfg.seed
+    let nw = Noise { seed: OceanFoamLace.mix_seed(s, 0x13579bdfu32) }
+    let nm = Noise { seed: OceanFoamLace.mix_seed(s, 0x2468ace1u32) }
+    let ns = Noise { seed: OceanFoamLace.mix_seed(s, 0x31415927u32) }
+    let no: [Noise; 4] = [
+        Noise { seed: OceanFoamLace.mix_seed(s, 0x11111111u32) },
+        Noise { seed: OceanFoamLace.mix_seed(s, 0x22222223u32) },
+        Noise { seed: OceanFoamLace.mix_seed(s, 0x33333335u32) },
+        Noise { seed: OceanFoamLace.mix_seed(s, 0x44444447u32) },
+    ]
+    let sums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let vals = Vec.with_capacity<f32>(OCEAN_FOAM_CAL_SAMPLES)
+    let a1 = 0.7548776662466927
+    let a2 = 0.5698402909980532
+    let span = 24.0
+    for i in 0u64..OCEAN_FOAM_CAL_SAMPLES {
+        let fi = (i + 1u64).to_f64()
+        let u = fi * a1 - std.f64.floor(fi * a1)
+        let v = fi * a2 - std.f64.floor(fi * a2)
+        let x = (u * span).to_f32()
+        let z = (v * span).to_f32()
+        let (wx, wz) = OceanFoamLace.bend(nw, x, z)
+        let hole = 1.0 + 0.35 * nm.perlin2(x * 0.85 - 4.7, z * 0.85 + 11.2).value
+        let h: f32 = 0.0
+        for o in 0u64..4u64 {
+            let inv_s = 1.0 / OceanFoamLace.octave_scale(o)
+            let uo = OceanFoamLace.eval_octave(no[o], wx * inv_s, wz * inv_s, hole)
+            sums[o] = sums[o] + uo.to_f64()
+            h += OceanFoamLace.octave_weight(o) * uo
+        }
+        vals.push(h)
+    }
+    let inv_n = 1.0 / OCEAN_FOAM_CAL_SAMPLES.to_f64()
+    let oct_mean: [f32; 4] = [
+        (sums[0] * inv_n).to_f32(),
+        (sums[1] * inv_n).to_f32(),
+        (sums[2] * inv_n).to_f32(),
+        (sums[3] * inv_n).to_f32(),
+    ]
+    let total_mean =
+        OceanFoamLace.octave_weight(0u64) * oct_mean[0]
+        + OceanFoamLace.octave_weight(1u64) * oct_mean[1]
+        + OceanFoamLace.octave_weight(2u64) * oct_mean[2]
+        + OceanFoamLace.octave_weight(3u64) * oct_mean[3]
+    vals.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let quantiles = Vec.with_capacity<f32>(OCEAN_FOAM_QUANTILES)
+    let last = OCEAN_FOAM_CAL_SAMPLES - 1u64
+    let q_last = OCEAN_FOAM_QUANTILES - 1u64
+    for i in 0u64..OCEAN_FOAM_QUANTILES {
+        let idx = (i * last) / q_last
+        quantiles.push(vals[idx])
+    }
+    let wd = if std.f32.is_finite(wind_dir_rad) { wind_dir_rad.to_f64() } else { 0.0 }
+    OceanFoamLace {
+        cfg,
+        wind_x: std.f64.cos(wd).to_f32(),
+        wind_z: std.f64.sin(wd).to_f32(),
+        noise_warp: nw,
+        noise_mod: nm,
+        noise_streak: ns,
+        noise_oct: no,
+        oct_mean,
+        total_mean,
+        quantiles,
+    }
+}
+
+@inline
+priv fn OceanFoamLace.quantile(l: OceanFoamLace, p: f32) -> f32 {
+    let qn = (OCEAN_FOAM_QUANTILES - 1u64).to_f32()
+    let g = ui.clamp01(p) * qn
+    let i0 = g.to_u64()
+    let i1 = if i0 + 1u64 < OCEAN_FOAM_QUANTILES { i0 + 1u64 } else { i0 }
+    let f = g - i0.to_f32()
+    l.quantiles[i0] + (l.quantiles[i1] - l.quantiles[i0]) * f
+}
+
+/// Evaluate meandering Langmuir windrow intensity in `[0, 1]` along the wind,
+/// fading smoothly to its mean when the footprint exceeds the streak width.
+@inline
+priv fn OceanFoamLace.windrow(l: OceanFoamLace, x: f64, z: f64, fp_m: f32) -> f32 {
+    let sp = std.f32.max(l.cfg.streak_spacing_m, 0.25)
+    let vis = 1.0 - ocean_foam_smooth01(sp * 0.18, sp * 0.75, fp_m)
+    let mean_s: f32 = 0.20
+    if vis <= 0.0 { return mean_s }
+    let along = (x * l.wind_x.to_f64() + z * l.wind_z.to_f64()).to_f32()
+    let across = (-x * l.wind_z.to_f64() + z * l.wind_x.to_f64()).to_f32()
+    let inv_sp = 1.0 / sp
+    let meander = l.noise_streak.perlin2(along * inv_sp * 0.16, across * inv_sp * 0.32).value * 0.65
+    let sc1 = across * inv_sp + meander
+    let d1 = std.f32.abs((sc1 + 0.5) - std.f32.floor(sc1 + 0.5) - 0.5)
+    let r1 = std.f32.exp(-d1 * d1 * 110.0)
+    let sc2 = across * inv_sp * 0.58 - meander * 0.7 + 0.37
+    let d2 = std.f32.abs((sc2 + 0.5) - std.f32.floor(sc2 + 0.5) - 0.5)
+    let r2 = std.f32.exp(-d2 * d2 * 95.0)
+    let mod_a = ui.clamp01(0.55 + 0.65 * l.noise_streak.perlin2(along * inv_sp * 0.08 + 5.3, sc1 * 0.65).value)
+    let raw = ui.clamp01((0.72 * r1 + 0.45 * r2) * mod_a)
+    mean_s + vis * (raw - mean_s)
+}
+
+/// Foam at one point: how much of the texel it covers, and how thick it lies there, both `[0, 1]`.
+/// Foam is thinnest at the lip of a hole and thickest where threads meet.
+@derive(Copy)
+priv struct OceanFoamLay { priv cover: f32 = 0.0, priv thick: f32 = 0.0 }
+
+/// Convert scalar foam `amount` in `[0, 1]` at rest point `(x, z)` and texel
+/// footprint `fp_m` (metres) into anti-aliased lace.
+/// Preserves `E[cover] ≈ amount` from near (crisp 1-texel edges) to far.
+priv fn ocean_foam_lay(l: OceanFoamLace, amount: f32, x: f64, z: f64, fp_m: f32) -> OceanFoamLay {
+    let a = ui.clamp01(amount)
+    if a <= 1.0e-4f32 { return OceanFoamLay {} }
+    let even = OceanFoamLay { cover: a, thick: 0.5 }
+    let lace_m = std.f32.max(l.cfg.lace_m, 1.0e-3f32)
+    let fp = if std.f32.is_finite(fp_m) && fp_m > 0.0 { fp_m } else { 0.0 }
+    let vis0 = 1.0 - ocean_foam_smooth01(lace_m * 0.20, lace_m * 0.60, fp)
+    if vis0 <= 0.0 { return even }
+    let (nx, nz) = ((x / lace_m.to_f64()).to_f32(), (z / lace_m.to_f64()).to_f32())
+    let (wx, wz) = OceanFoamLace.bend(l.noise_warp, nx, nz)
+    let hole = 1.0 + 0.35 * l.noise_mod.perlin2(nx * 0.85 - 4.7, nz * 0.85 + 11.2).value
+    let h_dev: f32 = 0.0
+    let w2_vis: f32 = 0.0
+    let w2_full: f32 = 0.0
+    let grad_fp: f32 = 0.0
+    for o in 0u64..4u64 {
+        let sc = OceanFoamLace.octave_scale(o)
+        let w = OceanFoamLace.octave_weight(o)
+        w2_full += w * w
+        let cell = lace_m * sc
+        // A cell with fewer than two samples across it smears into threads along the view.
+        let vis = if o == 0u64 { vis0 } else { 1.0 - ocean_foam_smooth01(cell * 0.20, cell * 0.50, fp) }
+        if vis <= 0.0 { continue }
+        let inv_s = 1.0 / sc
+        let uo = OceanFoamLace.eval_octave(l.noise_oct[o], wx * inv_s, wz * inv_s, hole)
+        let wv = w * vis
+        h_dev += wv * (uo - l.oct_mean[o])
+        w2_vis += wv * wv
+        // Typical |grad uo| is ~3.6 * 0.5 * 1.4 / cell ≈ 2.5 / cell.
+        grad_fp += wv * (fp / cell) * 1.6
+    }
+    if w2_vis <= 1.0e-8f32 { return even }
+    let rescale = std.f32.sqrt(w2_full / w2_vis)
+    let h = l.total_mean + h_dev * rescale
+    let thr = l.quantile(1.0 - a)
+    let aa = std.f32.max(0.004, std.f32.min(grad_fp * rescale * 0.5, 0.14))
+    let sharp = if a >= 0.9999f32 { 1.0f32 } else { ocean_foam_smooth01(thr - aa, thr + aa, h) }
+    let thick = ocean_foam_smooth01(-0.02, 0.24, h - thr)
+    OceanFoamLay { cover: ui.clamp01(a + vis0 * (sharp - a)), thick: 0.5 + vis0 * (thick - 0.5) }
+}
+
+priv fn ocean_foam_lace_coverage(l: OceanFoamLace, amount: f32, x: f64, z: f64, fp_m: f32) -> f32 {
+    ocean_foam_lay(l, amount, x, z, fp_m).cover
+}
+
+/// Combine fresh instantaneous foam, aged residual foam, and Langmuir windrows at `(x, z)`.
+/// Returns that amount and how the foam lies.
+@inline
+priv fn ocean_foam_lace_eval(
+    l: OceanFoamLace, fresh: f32, aged: f32, x: f64, z: f64, fp_m: f32,
+) -> (f32, OceanFoamLay) {
+    let residual = aged * l.cfg.lasting
+    let base = std.f32.max(fresh, residual)
+    if base <= 1.0e-4f32 { return (0.0, OceanFoamLay {}) }
+    let amount = if l.cfg.streaks > 0.0 && residual > 1.0e-4f32 {
+        let st = l.windrow(x, z, fp_m)
+        let boost = l.cfg.streaks * (st - 0.20) * residual * 1.6
+        let trail = l.cfg.streaks * st * 0.36 * ui.clamp01(residual * 4.0)
+        ui.clamp01(std.f32.max(fresh, residual + boost + trail))
+    } else {
+        ui.clamp01(base)
+    }
+    (amount, ocean_foam_lay(l, amount, x, z, fp_m))
+}

@@ -34,6 +34,10 @@ static NSUInteger plumeResidentCount;
 static id<MTLSamplerState> samplers[BS_MAP_BIND_MODES];
 static id<MTLTexture> energy, textures[MapSlots], volTextures[BS_VOL3D_MAX_COUNT];
 static uint32_t volMapIndex[BS_VOL3D_MAX_COUNT], volCount;
+// An animated volume is one bank record per frame. Slots stamped before the
+// current frame may be reused; residentRaw position of each slot in volResident.
+static uint64_t volStamp[BS_VOL3D_MAX_COUNT], volFrame;
+static NSUInteger volResident[BS_VOL3D_MAX_COUNT];
 // Flat residency list (energy at 0, then unique published 2D/3D textures) backed by
 // strong references in energy, textures[], and volTextures[] for one useResources: call.
 static id<MTLResource> __unsafe_unretained residentRaw[MapSlots + BS_VOL3D_MAX_COUNT + 1];
@@ -369,19 +373,35 @@ bool bs_maps_mat_ext(const BsMatExt *ext,char *err,size_t cap) {
         const bool srgb=(ref&BS_MASK_SRGB_BIT)!=0u;
         if (!upload(binding,srgb,err,cap)) { bs_maps_discard(); return false; }
     }
+    if (ext->weave_warp && !upload((float)(ext->weave_warp&BS_MASK_BIND_MASK),(ext->weave_warp&BS_MASK_SRGB_BIT)!=0u,err,cap)) {
+        bs_maps_discard();
+        return false;
+    }
     return true;
+}
+
+void bs_maps_begin_volumes(void) { ++volFrame; }
+
+static uint32_t reusable_volume_slot(void) {
+    if (volCount<BS_VOL3D_MAX_COUNT) return volCount;
+    uint32_t oldest=BS_VOL3D_MAX_COUNT;
+    for (uint32_t j=0;j<volCount;++j) {
+        if (volStamp[j]<volFrame && (oldest==BS_VOL3D_MAX_COUNT || volStamp[j]<volStamp[oldest])) oldest=j;
+    }
+    return oldest;
 }
 
 bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap) {
     if (!outSlot || !mapIndex) return fail(err,cap,"invalid Scene3D 3D volume index");
     for (uint32_t j=0;j<volCount;++j) {
-        if (volMapIndex[j]==mapIndex) { *outSlot=j; return true; }
+        if (volMapIndex[j]==mapIndex) { volStamp[j]=volFrame; *outSlot=j; return true; }
     }
     const uint32_t *record=bs_map_record((float)mapIndex);
     if (!record) return fail(err,cap,"invalid Scene3D 3D volume map index");
     const uint32_t raw=record[0], h1=record[1];
     if ((raw&BS_MAP_VOL3D_BIT)==0u) return fail(err,cap,"Scene3D Medium3D volume is not a 3D volume record");
-    if (volCount>=BS_VOL3D_MAX_COUNT) return fail(err,cap,"Scene3D exceeds 64 active 3D volumes");
+    const uint32_t slot=reusable_volume_slot();
+    if (slot>=BS_VOL3D_MAX_COUNT) return fail(err,cap,"Scene3D exceeds 64 active 3D volumes in one frame");
     const size_t nx=raw&~(uint32_t)BS_MAP_FLAGS_MASK;
     const size_t ny=h1&BS_VOL3D_HEIGHT_MASK;
     const size_t nz=(h1>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK;
@@ -422,11 +442,12 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_
        destinationOrigin:MTLOriginMake(0,0,0)];
     [blit endEncoding];
     if (!bs_metal_finish(cb,"Scene3D 3D volume upload",err,cap)) return false;
-    const uint32_t slot=volCount++;
+    if (slot==volCount) { ++volCount; volResident[slot]=residentCount++; }
     volTextures[slot]=tex;
     volMapIndex[slot]=mapIndex;
+    volStamp[slot]=volFrame;
     [layout setTexture:tex atIndex:FirstVolume+slot];
-    residentRaw[residentCount++]=tex;
+    residentRaw[volResident[slot]]=tex;
     *outSlot=slot;
     return true;
 }

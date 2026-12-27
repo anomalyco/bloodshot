@@ -19,6 +19,7 @@ struct Coverage {
     device const uint *indices;
     device const MapBank *bank;
     uint key;
+    uint within; // 1 + the volume these rays start inside, or 0 in open air
 };
 template <typename T> struct RayScene {
     T tree;

@@ -260,12 +260,14 @@ void bs_trace_mat_ext_clear(BsTrace *frame) {
     frame->matExt.weatherUnion = 0;
     frame->matExt.maxMediumId = 0;
     frame->matExt.hasPriority = false;
+    frame->matExt.woven = false;
 }
 
 void bs_trace_mediums_clear(BsTrace *frame) {
     if (!frame) return;
     frame->mediums.buf = nil;
     frame->mediums.count = 0;
+    frame->mediums.lit = false;
 }
 
 static bool medium_finite_nonneg3(const float v[3]) {
@@ -309,7 +311,7 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
         if (m->max_steps == 0u || m->max_steps > BS_MEDIUM_MAX_STEPS ||
             m->max_scatters > BS_MEDIUM_MAX_SCATTERS)
             return bs_trace_err(err, cap, "Scene3D Medium3D step or scatter cap out of range");
-        if (m->flags != 0u)
+        if (m->flags & ~(uint32_t)BS_MEDIUM_FLAGS_VALID)
             return bs_trace_err(err, cap, "Scene3D Medium3D reserved flags nonzero");
     }
     const NSUInteger totalBytes = (NSUInteger)((BS_MEDIUM_HEADER_WORDS + nwords) * sizeof(uint32_t));
@@ -322,11 +324,15 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
     hdr[3] = 0u;
     BsMedium3D *dst = (BsMedium3D *)(hdr + BS_MEDIUM_HEADER_WORDS);
     memcpy(dst, src, (size_t)nwords * sizeof(uint32_t));
+    bs_maps_begin_volumes();
+    bool lit = false;
     for (uint32_t i = 0; i < mcount; ++i) {
         uint32_t slot = 0u;
         if (!bs_maps_upload_vol3d(src[i].vol_slot, &slot, err, cap)) return false;
         dst[i].vol_slot = slot;
+        lit = lit || (src[i].flags & BS_MEDIUM_LIT) != 0u;
     }
+    frame->mediums.lit = lit;
     frame->mediums.buf = buf;
     frame->mediums.count = mcount;
     // Studio MIS assumes empty air between panels and optical shells (no open-air Vol3D).
@@ -357,7 +363,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
 
     const BsMatExt *recs = (const BsMatExt *)exts;
     uint32_t presentUnion = 0, weatherUnion = 0, maxMediumId = 0;
-    bool hasPriority = false;
+    bool hasPriority = false, woven = false;
     for (uint32_t i = 0; i < extCount; ++i) {
         const BsMatExt *e = &recs[i];
         if ((e->present_bits & ~(uint32_t)BS_MAT_EXT_PRESENT_MASK) != 0u)
@@ -394,6 +400,11 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "Scene3D MatExt weathering scale must be > 0");
         if (e->weather_params[3] > 0.f && !(e->streak_scale > 0.f))
             return bs_trace_err(err, cap, "Scene3D MatExt weathering streak_scale must be > 0");
+        if (!bs_mask_ref_valid(e->weave_warp))
+            return bs_trace_err(err, cap, "invalid Scene3D Weave warp mask");
+        if (!bs_in(e->weft_anisotropy, 0, 1) || !bs_in(e->specular_aa, 0, 1))
+            return bs_trace_err(err, cap, "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]");
+        woven |= e->weave_warp != 0u;
         weatherUnion |= wantWeather;
         if (e->medium_id > maxMediumId) maxMediumId = e->medium_id;
         uint32_t actual = 0;
@@ -454,6 +465,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     frame->matExt.weatherUnion = weatherUnion;
     frame->matExt.maxMediumId = maxMediumId;
     frame->matExt.hasPriority = hasPriority;
+    frame->matExt.woven = woven;
     if (hasPriority) frame->studioMIS = false;
     return true;
 }

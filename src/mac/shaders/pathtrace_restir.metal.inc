@@ -7,9 +7,25 @@ struct Direct {
     float distance;
     int star;
     uint ignore;
+    bool alone; // a point or a parallel beam, which no bounce can find
 };
+// A scattering event in a Medium3D takes the place of a surface: no cosine,
+// no horizon, a forward lobe and an optional backward one.
+struct PhaseLobe { float3 d; float g, back, share, footprint; bool sealed; };
+float phase_value(PhaseLobe m,float3 l) {
+    float mu=dot(m.d,l), f=phase_hg(mu,m.g);
+    return m.share>0 ? mix(f,phase_hg(mu,-m.back),m.share) : f;
+}
+bool receives(PhaseLobe,float3) { return true; }
+float3 light_origin(PhaseLobe,float3 p,float3) { return p; }
+float3 light_tree_normal(PhaseLobe) { return float3(0); }
+Response evaluate(PhaseLobe m,float3,float3 l) {
+    float f=phase_value(m,l);
+    return Response{float3(f),float3(0),f};
+}
+template <typename Receiver>
 Direct proposal(device const Object *objects,device const MapBank &bank,constant Camera &cam,
-                Dome env,device const float *cdf,float3 pos,float3 v,Lobes m,float3 u,bool last) {
+                Dome env,device const float *cdf,float3 pos,float3 v,Receiver m,float3 u,bool last) {
     Direct dark={Response{float3(0),float3(0),0},float3(0),0,-1,0};
     float3 l,flux;
     float pl,dist;
@@ -107,7 +123,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
     // finite emitters still need a local shadow. Only GGX continues here.
     float3 diffuse=f.diffuse*scale;
     if (probe_grid(cam)) diffuse=u.z<cam.env.w ? float3(0) : f.diffuse*flux/pl;
-    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore};
+    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last};
 }
 
 float target(Direct d) {
@@ -434,6 +450,12 @@ Response fire_incident(World scene,device const Object *objects,device const Map
 }
 
 #endif
+// Behind a spatial filter a path keeps its light-sampling weight across clear glass, so the shadow
+// ray it is weighed against has to cross that glass too.
+bool clear_shadows(constant Camera &cam) {
+    return has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons &&
+           uint(cam.quality.y)>=4u;
+}
 Response direct_light(World scene,device const Object *objects,device const MapBank &bank,
                       constant Camera &cam,Dome env,device const float *cdf,float3 pos,float3 v,
                       Lobes m,float3 random,bool last,float time,uint2 p,uint seed,uint2 airKey,float depth,
@@ -493,8 +515,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
 #endif
         corona=photosphere_T(objects[pick.star],cam,pos,pick.dir,hit.distance,airKey+4);
     }
-    float3 filter=pick.star>=0 ? float3(1) : visibility(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,
-        has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u);
+    float3 filter=pick.star>=0 ? float3(1) : visibility(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,clear_shadows(cam));
     if (peak(filter)==0) return none;
 #if !BS_SURFACE_ONLY
     if (has_thermal && !is_null_texture(hot))

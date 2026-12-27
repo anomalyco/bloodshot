@@ -260,7 +260,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     const bool matExt=frame->matExt.extCount>0u;
     if (matExt) {
         const uint32_t pb=frame->matExt.presentUnion;
-        maps|=pb!=0u;
+        maps|=pb!=0u || frame->matExt.woven;
         coat|=(pb&BS_MAT_EXT_BIT_CLEARCOAT)!=0u;
         film|=(pb&BS_MAT_EXT_BIT_FILM_THICKNESS_NM)!=0u;
         fuzz|=(pb&BS_MAT_EXT_BIT_FUZZ_WEIGHT)!=0u;

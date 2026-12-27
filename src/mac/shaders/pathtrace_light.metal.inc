@@ -201,7 +201,7 @@ inline float3 hetero_transmittance(device const MapBank &bank, device const Hete
     hetero_to_local_ray(o, time, origin, dir, lo, ld);
     float3 tr = float3(1.f);
     float t = 0.f;
-    uint steps = min(m.meta.y, 256u);
+    uint steps = (m.meta.w & kMediumLit) != 0u ? m.meta.y : min(m.meta.y, 256u);
     for (uint i = 0u; i < steps; ++i) {
         key = hash32(key + 0x9e3779b9u);
         float u = (float(key >> 9) + 0.5f) * 0x1p-23f;
@@ -238,6 +238,17 @@ inline float3 shadow_segment_tau(device const Object &o,device const MapBank &ba
     return any(o.medium.rgb>0.f) ? exp(-o.medium.rgb*seg) : float3(1.f);
 }
 
+// A lamp inside a volume ends the shadow ray before the far wall, with the last stretch still to pay.
+float3 last_stretch(World scene,device const Object *objects,device const MapBank &bank,MediumStack media,
+                    float3 p,float3 d,float t0,float t1,float time,uint step) {
+#if !BS_SURFACE_ONLY
+    int cur=has_hetero_medium && t1<.9e5f ? medium_top(media) : -1;
+    if (cur>=0 && objects[cur].finish.w==0 && medium_lookup(bank,objects[cur].label.x)!=nullptr)
+        return shadow_segment_tau(objects[cur],bank,scene,p,d,t0,t1,time,step);
+#endif
+    return 1.f;
+}
+
 float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                   float time,float start=0,uint ignore=0,bool clear_shadow=false) {
     if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
@@ -247,6 +258,10 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
     float3 tau=1;
     float end=before_light(dist);
     MediumStack media=medium_empty();
+    if (has_hetero_medium && scene.coverage.within>0u) {
+        uint box=scene.coverage.within-1u;
+        medium_push(media,int(box),obj_dielectric_priority(bank,objects[box]));
+    }
     float segStart=start;
     uint transHits=0u;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
@@ -269,12 +284,12 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
             }
         }
 #endif
-        if (inst==~0u) return tau;
+        if (inst==~0u) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
         device const Object &o=objects[inst];
         uchar hitPrio=obj_dielectric_priority(bank,o);
         if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
             start=past_pane(hdist);
-            if (start>=end) return tau;
+            if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
             continue;
         }
         if (o.finish.w==-6) {
@@ -372,11 +387,12 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
 #endif
                     if (any(o.medium.rgb>0)) tau*=exp(-o.medium.rgb*max(0.f,hdist-start));
                     else tau*=o.base.rgb;
+                    if (has_hetero_medium && medium_top(media)==int(inst)) { medium_remove(media,int(inst)); segStart=hdist; }
                 }
             }
         } else return 0;
         start=past_pane(hdist);
-        if (start>=end) return tau;
+        if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
     }
     return 0;
 }

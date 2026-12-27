@@ -80,7 +80,7 @@ enum {
 
 enum {
     BS_MAT_EXT_PRESENT_MASK = ((1u << BS_MAT_EXT_SLOTS) - 1u),
-    BS_MAT_EXT_WORDS        = 52u, // 208 bytes (13 x 16B): masks + medium/matte + triplanar/weathering
+    BS_MAT_EXT_WORDS        = 56u, // 224 bytes (14 x 16B): masks + medium/matte + triplanar/weathering + weave
     BS_MAT_EXT_HEADER_WORDS = 4u,  // drawCount, extCount, extOffsetWords, reserved
     BS_MAT_EXT_MAX_COUNT    = 65536u,
     BS_MATTE_GROUP_MAX      = 3u,  // 0 = none, 1 = R, 2 = G, 3 = B
@@ -90,6 +90,14 @@ enum {
     BS_MEDIUM_MAX_COUNT     = 1024u,
     BS_MEDIUM_MAX_STEPS     = 4096u,
     BS_MEDIUM_MAX_SCATTERS  = 256u,
+};
+
+// `BsMedium3D.flags` layout.
+enum {
+    BS_MEDIUM_LIT               = (1u << 0), // connect every scattering event to the lights
+    BS_MEDIUM_BACK_WEIGHT_SHIFT = 8u,        // unorm8 share of the backward phase lobe
+    BS_MEDIUM_BACK_G_SHIFT      = 16u,       // unorm8 magnitude of its anisotropy
+    BS_MEDIUM_FLAGS_VALID       = 0x00ffff01u,
 };
 
 // Bit flags matching `BsMatExt.present_bits`.
@@ -119,6 +127,10 @@ typedef struct {
     float top_threshold;      // upward normal n.y threshold in [-1, 1]
     float streak_scale;       // vertical rain-streak spatial frequency multiplier
     uint32_t dielectric_priority; // 0..255 nested-dielectric priority (higher wins); bits 8..31 must be 0
+    uint32_t weave_warp;      // MaskRef of the warp-on-top coverage (0 = not woven)
+    uint32_t weft_finish;     // unorm8x4, low byte first: rgb = weft tint, a = weft roughness
+    float weft_anisotropy;    // [0, 1] highlight stretch across weft yarns (along V)
+    float specular_aa;        // [0, 1] share of filtered normal variance added to alpha^2 (0 = legacy)
 } BsMatExt;
 
 // Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
@@ -140,7 +152,7 @@ typedef struct {
     uint32_t vol_slot;
     uint32_t max_steps;
     uint32_t max_scatters;
-    uint32_t flags; // reserved (must be 0)
+    uint32_t flags; // BS_MEDIUM_LIT | back-lobe weight and g (unorm8 each)
 } BsMedium3D;
 
 static inline bool bs_mask_ref_valid(uint32_t ref) {
@@ -154,8 +166,8 @@ static inline bool bs_mask_ref_valid(uint32_t ref) {
 
 _Static_assert(BS_MASK_VALID_MASK == 0x007fffffu, "BS_MASK_VALID_MASK must cover bits 0..22");
 _Static_assert(BS_MAT_EXT_SLOTS == 23, "BS_MAT_EXT_SLOTS must be 23");
-_Static_assert(BS_MAT_EXT_WORDS == 52u, "BS_MAT_EXT_WORDS must be 52");
-_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 208 bytes");
+_Static_assert(BS_MAT_EXT_WORDS == 56u, "BS_MAT_EXT_WORDS must be 56");
+_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 224 bytes");
 _Static_assert(sizeof(BsMatExt) % 16u == 0u, "BsMatExt must be 16-byte aligned");
 _Static_assert(offsetof(BsMatExt, slots) == 4u, "BsMatExt.slots offset");
 _Static_assert(offsetof(BsMatExt, medium_id) == 96u, "BsMatExt.medium_id offset");
@@ -164,6 +176,8 @@ _Static_assert(offsetof(BsMatExt, triplanar_scale) == 104u, "BsMatExt.triplanar_
 _Static_assert(offsetof(BsMatExt, weather_flags) == 108u, "BsMatExt.weather_flags offset");
 _Static_assert(offsetof(BsMatExt, ao) == 112u, "BsMatExt.ao offset");
 _Static_assert(offsetof(BsMatExt, dielectric_priority) == 204u, "BsMatExt.dielectric_priority offset");
+_Static_assert(offsetof(BsMatExt, weave_warp) == 208u, "BsMatExt.weave_warp offset");
+_Static_assert(offsetof(BsMatExt, specular_aa) == 220u, "BsMatExt.specular_aa offset");
 _Static_assert(sizeof(BsMedium3D) == BS_MEDIUM_WORDS * sizeof(uint32_t), "BsMedium3D must be 96 bytes");
 _Static_assert(sizeof(BsMedium3D) % 16u == 0u, "BsMedium3D must be 16-byte aligned");
 _Static_assert(offsetof(BsMedium3D, vol_slot) == 80u, "BsMedium3D.vol_slot offset");

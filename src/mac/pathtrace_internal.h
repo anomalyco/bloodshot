@@ -152,11 +152,12 @@ typedef struct {
     struct {
         id<MTLBuffer> buf;
         uint32_t extCount, drawCount, presentUnion, weatherUnion, maxMediumId;
-        bool hasPriority;
+        bool hasPriority, woven;
     } matExt;
     struct {
         id<MTLBuffer> buf;
         uint32_t count;
+        bool lit;
     } mediums;
 } BsTrace;
 enum { BsPassRevealWords = 20, BsRevealOff = 0, BsRevealMax = 7 };
@@ -440,6 +441,8 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
 // later error exit in the batch; unflushed slots are not visible to bs_maps_bind.
 bool bs_maps_material(const BsObject *o,char *err,size_t cap);
 bool bs_maps_mat_ext(const BsMatExt *ext,char *err,size_t cap);
+// Call once per frame before its uploads; volumes of earlier frames become evictable.
+void bs_maps_begin_volumes(void);
 bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap);
 void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);

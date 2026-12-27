@@ -15,7 +15,8 @@ bool bs_trace_oidn_enabled(void);
 
 // Loads libOpenImageDenoise.dylib and initializes the cached Metal OIDN device, RT filter,
 // and pack/unpack Metal pipelines. Writes an explicit diagnostic into `err` on failure.
-bool bs_trace_oidn_ready(char *err, size_t cap);
+// `mist`: a lit medium is in the scene, so unless BLOODSHOT_DENOISE_AUX says otherwise the guides are prefiltered.
+bool bs_trace_oidn_ready(bool mist, char *err, size_t cap);
 
 // Packs linear HDR beauty (combining demodulated `diff` with `albedo`, `spec`, and optional
 // `front` when `spec != nil`, or taking `diff` directly at denoise_passes == 0) plus clamped
@@ -27,6 +28,6 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
                                    id<MTLTexture> spec, id<MTLTexture> front,
                                    id<MTLTexture> albedo, id<MTLTexture> guide,
                                    id<MTLTexture> dst, uint32_t ox, uint32_t oy,
-                                   uint32_t w, uint32_t h, char *err, size_t cap);
+                                   uint32_t w, uint32_t h, bool mist, char *err, size_t cap);
 
 #pragma GCC visibility pop

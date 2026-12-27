@@ -5,6 +5,7 @@
         float pool = smoothstep(.45f, .95f, water);
         delta *= 1.f - pool;
         if (!(has_maps && o.scatter.w > 0)) coatRough = mix(coatRough, baseCoatRough, pool);
+        coatWiden = min(coatWiden, max(0.f, sq(sq(coatRough))-sq(sq(baseCoatRough))));
     }
     // At grazing incidence a bump may not flip a closed interface.
     float slope = dot(delta,view);
@@ -12,7 +13,7 @@
     f = reframe(f, normalize(n+delta));
     if (!(has_maps && o.scatter.w > 0)) coatFrame = f;
     return Surface{f,coatFrame,saturate(base),saturate(rough),saturate(coatRough),front,water,ao,level,metallic,emission,pitch,geometric,
-        tissue,float2(0),mc,effCoat};
+        tissue,float2(0),mc,effCoat,weft,coatWiden,swatch};
 }
 
 float3 axes_local(Frame f, float3 x) { return float3(dot(x,f.t),dot(x,f.b),dot(x,f.n)); }
@@ -82,6 +83,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
         if (eb & kExtAnisotropy) aniso=clamp(mask_apply1(bank,ext->anisotropy,aniso,s.mask),-1.f,1.f);
         if ((eb & kExtDiffTrans) && o.lamp.z>=0.f) m.through=saturate(mask_apply1(bank,ext->diffuse_transmission,m.through,s.mask));
     }
+    if (has_mat_ext && s.weft!=0.f) aniso=s.weft;
     m.coatParam=coatParam;
     m.filmNm=filmNm;
     float baseF=normal_R(baseIor);
@@ -105,7 +107,8 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
         coatRough=sqrt(saturate(coatRough*coatRough+fp*fp*.14f));
     }
     float alpha=sq(s.rough);
-    if (m.coat>0) alpha=sqrt(min(1.f,sq(alpha)+2*m.coat*sq(sq(coatRough))));
+    // Relief the coat shares with the base has widened the base already.
+    if (m.coat>0) alpha=sqrt(min(1.f,sq(alpha)+2*m.coat*max(0.f,sq(sq(coatRough))-s.coatWiden)));
     m.alpha = max(float2(.0004f),alpha*(aniso<0 ? axes.yx : axes));
     m.gloss = max(.0004f,sq(coatRough));
     bool lambert=has_standard && inst && o.cone.w==0 && m.coat==0 && s.metallic==0 && s.rough==0 && s.water==0 && baseIor==1 &&

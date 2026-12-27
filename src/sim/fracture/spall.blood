@@ -1,0 +1,653 @@
+/// SDF-based concrete spalling, shared fracture relief, and coarse aggregate
+/// surfacing for `VoronoiShard` and `VoronoiFracture`.
+///
+/// Recovers flat convex-hull planes and exterior/interior provenance, displaces
+/// interior break planes with a canonically oriented multi-octave (broad
+/// undulation plus ridged) field in source space so matching halves interlock,
+/// chips edges with patchy rough spalls (deepest and widest where formed skin
+/// meets a fresh break), and embeds jittered-grid angular aggregate stones that
+/// stand proud on the owning half and leave a matching socket in the other.
+/// Meshes via the sparse `8^3`-brick mesher with a 1-Lipschitz hull-envelope
+/// planner so no surface brick is culled. Positions stay in COM-local space;
+/// noise, stone sites, and box UVs (1 tile/m) live in source space.
+///
+/// Units: SI metres; right-handed Y-up.
+namespace bloodshot
+
+priv const SPALL_MAX_OCTAVES: u32 = 8u32
+priv const SPALL_MAX_STONE_CELLS: u64 = 262_144u64
+priv const SPALL_STONE_CELL_FACTOR: f32 = 3.0
+priv const SPALL_STONE_MAX_R: f32 = 1.6
+priv const SPALL_CHIP_EI: f32 = 1.25
+priv const SPALL_CHIP_II: f32 = 0.75
+priv const SPALL_CHIP_EE: f32 = 0.25
+priv const SPALL_INV_SQRT2: f32 = 0.70710678
+priv const SPALL_FAR_NEG: f32 = -1.0e20
+priv const SPALL_FAR_POS: f32 = 1.0e20
+
+/// Parameters controlling SDF fracture relief, edge spalling, and coarse
+/// aggregate surfacing for a `VoronoiShard`.
+///
+/// All floats must be finite; `voxel`, `relief_scale`, and `chip_scale` must be
+/// `> 0` (with padded grid `<= 1024` cells/axis); `relief`, `skin_wear`, `chip`,
+/// and `aggregate` must be `>= 0` (`0` disables; `aggregate < 1e-6` m is also
+/// disabled). `relief_octaves` clamps to `0..=8` (`0` disables relief); `flake` and
+/// `aggregate_fill` clamp to `[0, 1]`. Invalid input fails `ErrorKind.Verify`.
+@derive(Copy)
+pub struct SpallSpec {
+    /// Isosurface meshing cell size (m, `> 0`).
+    pub voxel: f32 = 0.008
+    /// Peak amplitude (m, `>= 0`) of relief shared by both halves of a break.
+    pub relief: f32 = 0.014
+    /// Longest interior relief wavelength (m, `> 0`).
+    pub relief_scale: f32 = 0.11
+    /// Interior relief octave count (clamped to `0..=8`).
+    pub relief_octaves: u32 = 5
+    /// Inward wear amplitude (m, `>= 0`) on original exterior faces.
+    pub skin_wear: f32 = 0.0015
+    /// Share in `[0, 1]` of relief and wear made of sharp-edged flake scars, as in basalt or flint.
+    pub flake: f32 = 0.0
+    /// Typical depth (m, `>= 0`) of patchy edge spalls (`0` = none).
+    pub chip: f32 = 0.022
+    /// Characteristic size (m, `> 0`) of one spall patch along an edge.
+    pub chip_scale: f32 = 0.07
+    /// Mean coarse stone radius (m, `>= 0`; `0` = none).
+    pub aggregate: f32 = 0.011
+    /// Probability in `[0, 1]` that a jittered-grid stone site is occupied.
+    pub aggregate_fill: f32 = 0.45
+    /// Deterministic seed shared across all shards of a fracture.
+    pub seed: u64 = 1
+}
+
+/// Per-vertex provenance aligned with `SpallMesh.mesh.positions` for shading
+/// formed skin, fresh cement matrix, and coarse aggregate differently.
+@derive(Copy)
+pub struct SpallVertex {
+    /// `1` on intact original formed face, `0` on fresh fracture/spall, smooth between.
+    pub skin: f32
+    /// `0` = cement matrix, `1` = proud stone, `0.5` = stone socket, smooth edge.
+    pub stone: f32
+    /// Stable per-stone value in `[0, 1)` for mineral tint (`0` on matrix).
+    pub tone: f32
+    /// Local concavity in `[0, 1]` for dust and dirt (`0` on flat or convex).
+    pub cavity: f32
+}
+
+/// Spalled COM-local `Mesh3D` paired with per-vertex provenance
+/// (`verts.len() == mesh.positions.len()`).
+pub struct SpallMesh {
+    /// Watertight, outward-CCW COM-local mesh with field-gradient normals and source-space box UVs (1 tile/m).
+    pub mesh: Mesh3D
+    /// Per-vertex provenance matching `mesh.positions`.
+    pub verts: Vec<SpallVertex>
+}
+
+/// 60-byte aggregate stone (`<= 64 B`); third axis is `ax.cross(ay)`.
+@derive(Copy)
+priv struct SpallStone {
+    priv center: V3, priv ax: V3, priv ay: V3, priv r: V3
+    priv r_cut: f32, priv tone: f32, priv owned: bool
+}
+
+@derive(Copy)
+priv struct SpallTop2 { priv d1: f32 = -1.0e20, priv d2: f32 = -1.0e20, priv sign1: f32 = 1.0, priv count: u32 = 0u32 }
+
+@inline
+priv fn SpallTop2.push(mut t: SpallTop2, d: f32, sign: f32) {
+    if t.count == 0u32 || d > t.d1 {
+        t.d2 = t.d1; t.d1 = d; t.sign1 = sign
+        t.count = if t.count == 0u32 { 1u32 } else { 2u32 }
+    } else if t.count == 1u32 || d > t.d2 {
+        t.d2 = d; t.count = 2u32
+    }
+}
+
+@derive(Copy)
+priv struct SpallBaseDist { priv d_ext1: f32, priv d_int1: f32, priv d_spalled: f32, priv int_sign: f32, priv has_ext: bool }
+
+@derive(Copy)
+priv struct SpallSample {
+    priv dist: f32, priv d_ext1: f32, priv d_spalled: f32, priv has_ext: bool
+    priv best_u_d: f32, priv best_u_tone: f32, priv best_s_d: f32, priv best_s_tone: f32
+}
+
+@derive(Copy)
+priv struct SpallSeeds { priv relief: u32, priv skin: u32, priv chip0: u32, priv chip1: u32, priv chip2: u32, priv stone: u32 }
+
+priv struct SpallField {
+    priv planes: Vec<SpallPlane>, priv centroid: V3, priv spec: SpallSpec
+    priv octaves: u32, priv fill: f32, priv flake: f32, priv seeds: SpallSeeds
+    priv inv_relief: f32, priv inv_skin: f32, priv inv_chip: f32
+    priv stone_cell: f32, priv inv_stone_cell: f32, priv stone_r_max: f32, priv skin_cover: f32
+    priv stone_cached: bool, priv stone_origin: [i32; 3], priv stone_dims: [u64; 3]
+    priv stone_grid: Vec<Option<u32>>, priv stones: Vec<SpallStone>
+    priv max_out: f32, priv max_in: f32, priv guard_min: V3, priv guard_max: V3
+}
+
+/// Strictly 1-Lipschitz envelope around the flat convex hull for brick culling.
+priv struct SpallBoundField { priv planes: Vec<SpallPlane>, priv centroid: V3, priv max_out: f32, priv max_in: f32 }
+
+priv enum SpallShardOut { Ok { mesh: SpallMesh }, Err { kind: ErrorKind, detail: str } }
+
+@inline
+priv fn spall_mix64(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let z1 = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn SpallSeeds.from_u64(seed: u64) -> SpallSeeds {
+    let s0 = spall_mix64(seed ^ 0x243f_6a88_85a3_08d3u64)
+    let s1 = spall_mix64(s0)
+    let s2 = spall_mix64(s1)
+    SpallSeeds {
+        relief: (s0 & 0xffff_ffffu64).to_u32(), skin: (s0 >> 32u64).to_u32()
+        chip0: (s1 & 0xffff_ffffu64).to_u32(), chip1: (s1 >> 32u64).to_u32()
+        chip2: (s2 & 0xffff_ffffu64).to_u32(), stone: (s2 >> 32u64).to_u32()
+    }
+}
+
+@inline
+priv fn spall_hash_unit(n: Noise, ix: i32, iy: i32, iz: i32, w: i32) -> f32 {
+    (n.hash(ix, iy, iz, w) >> 8u32).to_f32() * 5.9604645e-8f32
+}
+
+@inline
+priv fn spall_cell_of(p: V3, inv_cell: f32) -> [i32; 3] {
+    [
+        std.f32.floor(noise_coord(p.x * inv_cell)).to_i32(),
+        std.f32.floor(noise_coord(p.y * inv_cell)).to_i32(),
+        std.f32.floor(noise_coord(p.z * inv_cell)).to_i32(),
+    ]
+}
+
+@inline
+priv fn spall_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let span = e1 - e0
+    if !(span > 1.0e-12f32) { return if x >= e1 { 1.0 } else { 0.0 } }
+    let t = std.num.clamp<f32>((x - e0) / span, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn spall_box_uv(wp: V3, n: V3) -> UV3D {
+    let a = n.abs()
+    if a.y >= a.x && a.y >= a.z { UV3D { u: wp.x, v: wp.z } }
+    else if a.x >= a.z { UV3D { u: wp.z, v: wp.y } }
+    else { UV3D { u: wp.x, v: wp.y } }
+}
+
+@inline
+priv fn spall_flat_dist(planes: [SpallPlane], wp: V3) -> f32 {
+    let best = SPALL_FAR_NEG
+    for i in 0..planes.len() {
+        let d = planes[i].n.dot(wp) - planes[i].off
+        if d > best { best = d }
+    }
+    best
+}
+
+priv fn SpallSpec.validate(spec: SpallSpec) fails { Error } {
+    if !std.f32.is_finite(spec.voxel) || !(spec.voxel > 0.0) { fail err(ErrorKind.Verify, "spall: voxel must be finite and > 0") }
+    if !std.f32.is_finite(spec.relief) || spec.relief < 0.0 { fail err(ErrorKind.Verify, "spall: relief must be finite and >= 0") }
+    if !std.f32.is_finite(spec.relief_scale) || !(spec.relief_scale > 0.0) { fail err(ErrorKind.Verify, "spall: relief_scale must be finite and > 0") }
+    if !std.f32.is_finite(spec.skin_wear) || spec.skin_wear < 0.0 { fail err(ErrorKind.Verify, "spall: skin_wear must be finite and >= 0") }
+    if !std.f32.is_finite(spec.chip) || spec.chip < 0.0 { fail err(ErrorKind.Verify, "spall: chip must be finite and >= 0") }
+    if !std.f32.is_finite(spec.chip_scale) || !(spec.chip_scale > 0.0) { fail err(ErrorKind.Verify, "spall: chip_scale must be finite and > 0") }
+    if !std.f32.is_finite(spec.aggregate) || spec.aggregate < 0.0 { fail err(ErrorKind.Verify, "spall: aggregate must be finite and >= 0") }
+    if !std.f32.is_finite(spec.aggregate_fill) || !std.f32.is_finite(spec.flake) { fail err(ErrorKind.Verify, "spall: aggregate_fill and flake must be finite") }
+}
+
+priv fn SpallStone.at_cell(noise: Noise, ix: i32, iy: i32, iz: i32, cell: f32, mean_r: f32, fill: f32) -> Option<SpallStone> {
+    if spall_hash_unit(noise, ix, iy, iz, 0i32) >= fill { return .None }
+    let jx = spall_hash_unit(noise, ix, iy, iz, 1i32)
+    let jy = spall_hash_unit(noise, ix, iy, iz, 2i32)
+    let jz = spall_hash_unit(noise, ix, iy, iz, 3i32)
+    let center = v3((ix.to_f32() + jx) * cell, (iy.to_f32() + jy) * cell, (iz.to_f32() + jz) * cell)
+    let rx = mean_r * (0.5 + 1.1 * spall_hash_unit(noise, ix, iy, iz, 4i32))
+    let ry = rx * (0.65 + 0.35 * spall_hash_unit(noise, ix, iy, iz, 5i32))
+    let rz = rx * (0.55 + 0.45 * spall_hash_unit(noise, ix, iy, iz, 6i32))
+    let cz = spall_hash_unit(noise, ix, iy, iz, 7i32) * 2.0 - 1.0
+    let phi = spall_hash_unit(noise, ix, iy, iz, 8i32) * std.f32.TAU
+    let s = std.f32.sqrt(std.f32.max(0.0, 1.0 - cz * cz))
+    let ax = v3(s * std.f32.cos(phi), cz, s * std.f32.sin(phi))
+    let ref_v = if std.f32.abs(ax.y) < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let t1 = ax.cross(ref_v).unit()
+    let psi = spall_hash_unit(noise, ix, iy, iz, 9i32) * std.f32.TAU
+    let ay = t1.mul(std.f32.cos(psi)).add(ax.cross(t1).mul(std.f32.sin(psi)))
+    let r_cut = rx * (0.60 + 0.25 * spall_hash_unit(noise, ix, iy, iz, 10i32))
+    let tone = spall_hash_unit(noise, ix, iy, iz, 11i32)
+    .Some(SpallStone { center, ax, ay, r: v3(rx, ry, rz), r_cut, tone, owned: false })
+}
+
+/// Irregular, slightly angular ellipsoid SDF; strictly contained in the sphere of radius `r.x`.
+@inline
+priv fn SpallStone.dist(st: SpallStone, wp: V3) -> f32 {
+    let d = wp.sub(st.center)
+    let q = v3(d.dot(st.ax), d.dot(st.ay), d.dot(st.ax.cross(st.ay)))
+    let rx = std.f32.max(st.r.x, 1.0e-7)
+    let ry = std.f32.max(st.r.y, 1.0e-7)
+    let rz = std.f32.max(st.r.z, 1.0e-7)
+    let r_min = std.f32.min(rx, std.f32.min(ry, rz))
+    let s = v3(q.x / rx, q.y / ry, q.z / rz)
+    let k0 = s.length()
+    let k1 = v3(s.x / rx, s.y / ry, s.z / rz).length()
+    let d_ell = if k1 > 1.0e-12 { k0 * (k0 - 1.0) / k1 } else { -r_min }
+    let oct = (std.f32.abs(s.x) + std.f32.abs(s.y) + std.f32.abs(s.z) - 1.38) * r_min * 0.57735027
+    let cut = (q.x * 0.6180 + q.y * 0.5790 - q.z * 0.5318) - st.r_cut
+    let k = 0.08 * r_min
+    sdf_smax_quad(d_ell, sdf_smax_quad(oct, cut, k), k)
+}
+
+@inline
+priv fn SpallField.relief_at(f: SpallField, wp: V3) -> f32 {
+    if f.spec.relief <= 0.0 || f.octaves == 0u32 { return 0.0 }
+    let p = wp.mul(f.inv_relief)
+    let freq: f32 = 1.0; let amp: f32 = 1.0; let sum: f32 = 0.0; let weight: f32 = 0.0
+    for o in 0u32..f.octaves {
+        let n = Noise { seed: f.seeds.relief ^ o.wrapping_mul(0x9e37_79b1u32) }
+        let of = o.to_f32()
+        // Offset each octave so Perlin lattice zeros do not pin the origin.
+        let v = n.perlin3(p.x * freq + 17.3 + of * 11.7, p.y * freq - 31.7 + of * 19.3, p.z * freq + 47.1 - of * 7.9).value
+        let term = if o == 0u32 { v } else {
+            let ridge = 1.0 - std.f32.abs(v)
+            0.45 * v + 0.55 * (2.0 * ridge * ridge - 1.15)
+        }
+        sum += amp * term; weight += amp; freq *= 2.07; amp *= 0.52
+    }
+    if !(weight > 0.0) { return 0.0 }
+    let ridged = std.num.clamp<f32>((sum / weight) * 1.35, -1.0, 1.0)
+    if !(f.flake > 0.0) { return ridged * f.spec.relief }
+    (ridged + f.flake * (spall_flakes(p, f.seeds.relief) - ridged)) * f.spec.relief
+}
+
+@inline
+priv fn SpallField.skin_wear_at(f: SpallField, wp: V3) -> f32 {
+    if f.spec.skin_wear <= 0.0 { return 0.0 }
+    let p = wp.mul(f.inv_skin)
+    let v0 = Noise { seed: f.seeds.skin }.perlin3(p.x + 5.3, p.y + 13.7, p.z - 9.1).value
+    let v1 = Noise { seed: f.seeds.skin ^ 0x85eb_ca77u32 }.perlin3(p.x * 2.3 - 11.1, p.y * 2.3 + 7.4, p.z * 2.3 + 19.8).value
+    let worn = std.num.clamp<f32>(0.5 + 0.35 * v0 + 0.20 * v1, 0.0, 1.0)
+    if !(f.flake > 0.0) { return worn * f.spec.skin_wear }
+    (worn + f.flake * (0.5 + 0.5 * spall_flakes(p.mul(0.5), f.seeds.skin) - worn)) * f.spec.skin_wear
+}
+
+@inline
+priv fn spall_field_chip(f: SpallField, wp: V3) -> f32 {
+    let q = wp.mul(f.inv_chip)
+    let patch = Noise { seed: f.seeds.chip0 }.perlin3(q.x + 11.3, q.y - 7.1, q.z + 23.9).value
+    if patch <= 0.02 { return 0.0 }
+    let t = std.num.clamp<f32>((patch - 0.02) / 0.50, 0.0, 1.0)
+    let env = t * (1.35 - 0.35 * t)
+    let r1 = Noise { seed: f.seeds.chip1 }.perlin3(q.x * 2.7 - 5.2, q.y * 2.7 + 13.4, q.z * 2.7 - 19.1).value
+    let ridge = 1.0 - std.f32.abs(r1)
+    let r2 = Noise { seed: f.seeds.chip2 }.perlin3(q.x * 6.1 + 3.1, q.y * 6.1 - 9.7, q.z * 6.1 + 4.3).value
+    f.spec.chip * env * std.num.clamp<f32>(0.52 + 0.48 * ridge * ridge + 0.22 * r2, 0.0, 1.0)
+}
+
+/// Separate top-two exterior/interior tracking keeps edge-spall weights continuous across corners.
+@inline
+priv fn SpallField.base_at(f: SpallField, wp: V3, apply_chip: bool) -> SpallBaseDist {
+    let ext_f = SpallTop2 {}; let inn_f = SpallTop2 {}
+    for i in 0..f.planes.len() {
+        let pl = f.planes[i]
+        let df = pl.n.dot(wp) - pl.off
+        if pl.exterior { ext_f.push(df, 1.0) } else { inn_f.push(df, pl.canon_sign) }
+    }
+    let rel = if f.octaves > 0u32 { f.spec.relief } else { 0.0 }
+    let sw = f.spec.skin_wear
+    let cm0 = if apply_chip { f.spec.chip } else { 0.0 }
+    let ext = ext_f
+    if ext.count > 0u32 && sw > 0.0 {
+        let w = f.skin_wear_at(wp)
+        ext.d1 += w
+        if ext.count >= 2u32 { ext.d2 += w }
+    }
+    let inn = SpallTop2 {}
+    if inn_f.count > 0u32 {
+        let i_hi = inn_f.d1 + rel
+        let need_r = rel > 0.0 && (
+            !apply_chip || ext.count == 0u32 || i_hi >= ext.d1
+            || (cm0 > 0.0 && (0.80 * ext.d1 + 0.60 * i_hi + SPALL_CHIP_EI * cm0 > ext.d1
+                || (inn_f.count >= 2u32 && (i_hi + inn_f.d2 + rel) * SPALL_INV_SQRT2 + SPALL_CHIP_II * cm0 > ext.d1)))
+        )
+        if need_r {
+            let r_val = f.relief_at(wp)
+            for i in 0..f.planes.len() {
+                let pl = f.planes[i]
+                if !pl.exterior { inn.push(pl.n.dot(wp) - pl.off - pl.canon_sign * r_val, pl.canon_sign) }
+            }
+        } else {
+            inn = inn_f
+        }
+    }
+    let has_ext = ext.count > 0u32; let has_int = inn.count > 0u32
+    let d1 = if has_ext && has_int { std.f32.max(ext.d1, inn.d1) } else if has_ext { ext.d1 } else { inn.d1 }
+    let d_spalled = d1
+    if apply_chip && f.spec.chip > 0.0 {
+        let cm = f.spec.chip
+        // Asymmetric (0.8, 0.6) unit weights flake wider along the formed skin.
+        let ei = if has_ext && has_int { 0.80 * ext.d1 + 0.60 * inn.d1 } else { SPALL_FAR_NEG }
+        let ii = if inn.count >= 2u32 { (inn.d1 + inn.d2) * SPALL_INV_SQRT2 } else { SPALL_FAR_NEG }
+        let ee = if ext.count >= 2u32 { (ext.d1 + ext.d2) * SPALL_INV_SQRT2 } else { SPALL_FAR_NEG }
+        let may_ei = has_ext && has_int && ei + SPALL_CHIP_EI * cm > d1
+        let may_ii = inn.count >= 2u32 && ii + SPALL_CHIP_II * cm > d1
+        let may_ee = ext.count >= 2u32 && ee + SPALL_CHIP_EE * cm > d1
+        if may_ei || may_ii || may_ee {
+            let c = spall_field_chip(f, wp)
+            if may_ei { d_spalled = std.f32.max(d_spalled, ei + SPALL_CHIP_EI * c) }
+            if may_ii { d_spalled = std.f32.max(d_spalled, ii + SPALL_CHIP_II * c) }
+            if may_ee { d_spalled = std.f32.max(d_spalled, ee + SPALL_CHIP_EE * c) }
+        }
+    }
+    SpallBaseDist { d_ext1: ext.d1, d_int1: inn.d1, d_spalled, int_sign: inn.sign1, has_ext }
+}
+
+priv fn SpallField.classify_stone(f: SpallField, st: SpallStone) -> Option<SpallStone> {
+    let base = f.base_at(st.center, false)
+    if base.has_ext && base.d_ext1 > 0.0 { return .None }
+    let out = st
+    out.owned = base.d_int1 < 0.0 || (base.d_int1 == 0.0 && base.int_sign > 0.0)
+    .Some(out)
+}
+
+@inline
+priv fn SpallField.lookup_stone(f: SpallField, ix: i32, iy: i32, iz: i32) -> Option<SpallStone> {
+    if !f.stone_cached {
+        let .Some(raw) = SpallStone.at_cell(Noise { seed: f.seeds.stone }, ix, iy, iz, f.stone_cell, f.spec.aggregate, f.fill) else { return .None }
+        return f.classify_stone(raw)
+    }
+    let lx = ix - f.stone_origin[0]; let ly = iy - f.stone_origin[1]; let lz = iz - f.stone_origin[2]
+    if lx < 0i32 || ly < 0i32 || lz < 0i32 { return .None }
+    let ux = lx.to_u64(); let uy = ly.to_u64(); let uz = lz.to_u64()
+    if ux >= f.stone_dims[0] || uy >= f.stone_dims[1] || uz >= f.stone_dims[2] { return .None }
+    let .Some(idx) = f.stone_grid[(uz * f.stone_dims[1] + uy) * f.stone_dims[0] + ux] else { return .None }
+    .Some(f.stones[idx.to_u64()])
+}
+
+@inline
+priv fn spall_field_sample(f: SpallField, wp: V3) -> SpallSample {
+    let base = f.base_at(wp, true)
+    let best_u_d = SPALL_FAR_POS; let best_u_tone: f32 = 0.0
+    let best_s_d = SPALL_FAR_POS; let best_s_tone: f32 = 0.0
+    if f.stone_r_max > 0.0 && f.fill > 0.0 {
+        let skin_floor = if base.has_ext { base.d_ext1 + f.skin_cover } else { SPALL_FAR_NEG }
+        let c = spall_cell_of(wp, f.inv_stone_cell)
+        let reach = std.f32.min(std.f32.abs(base.d_spalled), 10.0 * f.stone_cell) + f.stone_r_max
+        let reach2 = reach * reach
+        for dz in -1i32..=1i32 {
+            for dy in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    let .Some(st) = f.lookup_stone(c[0] + dx, c[1] + dy, c[2] + dz) else { continue }
+                    if wp.distance_sq(st.center) > reach2 { continue }
+                    let ds = std.f32.max(st.dist(wp), skin_floor)
+                    if st.owned {
+                        if ds < best_u_d { best_u_d = ds; best_u_tone = st.tone }
+                    } else if ds < best_s_d {
+                        best_s_d = ds; best_s_tone = st.tone
+                    }
+                }
+            }
+        }
+    }
+    let dist = std.f32.max(std.f32.min(base.d_spalled, best_u_d), -best_s_d)
+    SpallSample { dist, d_ext1: base.d_ext1, d_spalled: base.d_spalled, has_ext: base.has_ext, best_u_d, best_u_tone, best_s_d, best_s_tone }
+}
+
+impl SdfField for SpallField {
+    fn dist(f: SpallField, p: V3) -> f32 {
+        let wp = p.add(f.centroid)
+        let df = spall_flat_dist(f.planes.view_of(), wp)
+        let band = 3.0 * f.spec.voxel
+        let d = if df > f.max_out + band { df - f.max_out }
+            else if df < -(f.max_in + band) { df + f.max_in }
+            else { spall_field_sample(f, wp).dist }
+        // Keep the outer 1.5-voxel shell strictly positive so acute sliver tips never clip open.
+        let gx = std.f32.max(f.guard_min.x - p.x, p.x - f.guard_max.x)
+        let gy = std.f32.max(f.guard_min.y - p.y, p.y - f.guard_max.y)
+        let gz = std.f32.max(f.guard_min.z - p.z, p.z - f.guard_max.z)
+        std.f32.max(d, std.f32.max(gx, std.f32.max(gy, gz)))
+    }
+}
+
+impl SdfField for SpallBoundField {
+    fn dist(f: SpallBoundField, p: V3) -> f32 {
+        let df = spall_flat_dist(f.planes.view_of(), p.add(f.centroid))
+        if df > f.max_out { df - f.max_out } else if df < -f.max_in { df + f.max_in } else { 0.0 }
+    }
+}
+
+priv fn SpallField.populate_stones(mut f: SpallField, disp_in: f32, c_max_eff: f32) {
+    if !(f.stone_r_max > 0.0) || !(f.fill > 0.0) { return () }
+    let m = f.stone_r_max + f.stone_cell
+    let lo = spall_cell_of(f.guard_min.add(f.centroid).sub(v3(m, m, m)), f.inv_stone_cell)
+    let hi = spall_cell_of(f.guard_max.add(f.centroid).add(v3(m, m, m)), f.inv_stone_cell)
+    if hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2] { return () }
+    let nx = (hi[0].to_i64() - lo[0].to_i64() + 1i64).to_u64()
+    let ny = (hi[1].to_i64() - lo[1].to_i64() + 1i64).to_u64()
+    let nz = (hi[2].to_i64() - lo[2].to_i64() + 1i64).to_u64()
+    if nx > SPALL_MAX_STONE_CELLS || ny > SPALL_MAX_STONE_CELLS / nx { return () }
+    let nxy = nx * ny
+    if nz > SPALL_MAX_STONE_CELLS / nxy { return () }
+    let grid = Vec.filled<Option<u32>>(nxy * nz, .None)
+    let stones: Vec<SpallStone> = []
+    let s_noise = Noise { seed: f.seeds.stone }
+    let relief = if f.octaves > 0u32 { f.spec.relief } else { 0.0 }
+    let pad_band = 2.0 * f.spec.voxel
+    for uz in 0..nz {
+        for uy in 0..ny {
+            for ux in 0..nx {
+                let .Some(raw) = SpallStone.at_cell(s_noise, lo[0] + ux.to_i32(), lo[1] + uy.to_i32(), lo[2] + uz.to_i32(), f.stone_cell, f.spec.aggregate, f.fill) else { continue }
+                let df = spall_flat_dist(f.planes.view_of(), raw.center)
+                let rb = raw.r.x + pad_band
+                if df > rb + relief || df < -(rb + disp_in + c_max_eff) { continue }
+                if f.classify_stone(raw) is .Some(st) {
+                    grid[(uz * ny + uy) * nx + ux] = .Some(stones.len().to_u32())
+                    stones.push(st)
+                }
+            }
+        }
+    }
+    f.stone_cached = true; f.stone_origin = lo; f.stone_dims = [nx, ny, nz]
+    f.stone_grid = move grid; f.stones = move stones
+}
+
+priv fn spall_field_from_shard(s: VoronoiShard, spec: SpallSpec) -> Option<(SpallField, SdfGrid)> fails { Error } {
+    spall_field_within(s, spec, [])?
+}
+
+/// `faces` are those of the whole solid: relief and stones must not reach through one that the shard only comes near.
+priv fn spall_field_within(s: VoronoiShard, spec: SpallSpec, faces: [SpallPlane]) -> Option<(SpallField, SdfGrid)> fails { Error } {
+    spec.validate()?
+    let (planes, bmin, bmax) = spall_recover_planes(s)?
+    if planes.len() < 4 { return .None }
+    let octaves = std.num.min<u32>(spec.relief_octaves, SPALL_MAX_OCTAVES)
+    let relief = if octaves > 0u32 { spec.relief } else { 0.0 }
+    let fill = std.num.clamp<f32>(spec.aggregate_fill, 0.0, 1.0)
+    let has_stones = spec.aggregate >= 1.0e-6 && fill > 0.0
+    let stone_r_max = if has_stones { spec.aggregate * SPALL_STONE_MAX_R } else { 0.0 }
+    let stone_cell = if has_stones { spec.aggregate * SPALL_STONE_CELL_FACTOR } else { 1.0 }
+    let skin_cover = if has_stones { std.f32.max(0.001, 0.15 * spec.aggregate) } else { 0.0 }
+    let disp_in = std.f32.max(relief, spec.skin_wear)
+    let c_max_eff = SPALL_CHIP_EI * spec.chip
+    let max_out = relief + stone_r_max + 1.0e-4
+    let max_in = disp_in + std.f32.max(c_max_eff, stone_r_max) + 1.0e-4
+
+    // Fractional voxel offset avoids exact lattice-plane ties on flat faces.
+    let pad = 2.0 * relief + stone_r_max + 3.37 * spec.voxel
+    let tol = std.f32.max(2.0e-4 * bmax.sub(bmin).length(), 1.0e-5)
+    for pl in faces {
+        if spall_face_known(pl, planes.view_of(), s.centroid, tol) { continue }
+        let gap = (dvec3_dot(dvec3_from_v3(pl.n), dvec3_from_v3(s.centroid)) - pl.off.to_f64()).to_f32()
+        let near = for p in s.hull_positions { if pl.n.dot(p) + gap > -(pad + stone_r_max) { break true } } else { false }
+        if near { planes.push(pl) }
+    }
+    let gmin = bmin.sub(v3(pad, pad, pad))
+    let span = bmax.add(v3(pad, pad, pad)).sub(gmin)
+    let vox = spec.voxel.to_f64()
+    let nxf = std.f64.ceil(span.x.to_f64() / vox)
+    let nyf = std.f64.ceil(span.y.to_f64() / vox)
+    let nzf = std.f64.ceil(span.z.to_f64() / vox)
+    let lim = SDF_V2_MAX_DIM.to_f64()
+    if !std.f64.is_finite(nxf) || !std.f64.is_finite(nyf) || !std.f64.is_finite(nzf) || nxf > lim || nyf > lim || nzf > lim {
+        fail err(ErrorKind.Verify, "spall: padded grid dimension exceeds 1024; increase voxel")
+    }
+    let nx = std.num.max<u32>(nxf.to_u32(), 4u32)
+    let ny = std.num.max<u32>(nyf.to_u32(), 4u32)
+    let nz = std.num.max<u32>(nzf.to_u32(), 4u32)
+    let gmax = v3(gmin.x + nx.to_f32() * spec.voxel, gmin.y + ny.to_f32() * spec.voxel, gmin.z + nz.to_f32() * spec.voxel)
+    let gp = 1.5 * spec.voxel
+    let field = SpallField {
+        planes, centroid: s.centroid, spec, octaves, fill, flake: std.num.clamp<f32>(spec.flake, 0.0, 1.0), seeds: SpallSeeds.from_u64(spec.seed)
+        inv_relief: 1.0 / std.f32.max(spec.relief_scale, 1.0e-6)
+        inv_skin: 1.0 / std.f32.max(spec.relief_scale * 0.5, 1.0e-4)
+        inv_chip: 1.0 / std.f32.max(spec.chip_scale, 1.0e-6)
+        stone_cell, inv_stone_cell: 1.0 / stone_cell, stone_r_max, skin_cover
+        stone_cached: false, stone_origin: [0i32, 0i32, 0i32], stone_dims: [0u64, 0u64, 0u64]
+        stone_grid: [], stones: [], max_out, max_in
+        guard_min: gmin.add(v3(gp, gp, gp)), guard_max: gmax.sub(v3(gp, gp, gp))
+    }
+    field.populate_stones(disp_in, c_max_eff)
+    .Some((move field, SdfGrid { min: gmin, max: gmax, nx, ny, nz, iso: 0.0, lipschitz: 1.05 }))
+}
+
+@inline
+priv fn SpallField.tetra(f: SpallField, p: V3, h: f32) -> (f32, f32, f32, f32) {
+    (
+        f.dist(v3(p.x + h, p.y - h, p.z - h)), f.dist(v3(p.x - h, p.y - h, p.z + h)),
+        f.dist(v3(p.x - h, p.y + h, p.z - h)), f.dist(v3(p.x + h, p.y + h, p.z + h)),
+    )
+}
+
+priv fn SpallField.finish_vertices(f: SpallField, mut mesh: Mesh3D) -> Vec<SpallVertex> {
+    let nv = mesh.positions.len()
+    let verts = Vec.with_capacity<SpallVertex>(nv)
+    let h = std.f32.max(0.35 * f.spec.voxel, 1.0e-6)
+    let rc = std.f32.max(1.25 * f.spec.voxel, 2.0e-6)
+    let skin_blend = std.f32.max(0.75 * f.spec.voxel, 0.002)
+    let stone_blend = std.f32.max(0.35 * f.spec.voxel, 0.001)
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let wp = p.add(f.centroid)
+        let sm = spall_field_sample(f, wp)
+        let (d0, d1, d2, d3) = f.tetra(p, h)
+        let g = v3(d0 - d1 - d2 + d3, -d0 - d1 + d2 + d3, -d0 + d1 - d2 + d3)
+        let n = if g.length() > 1.0e-9 && sdf_finite_v3(g) { sdf_unit(g) } else {
+            let fb = mesh.normals[i]
+            if fb.length() > 1.0e-9 && sdf_finite_v3(fb) { sdf_unit(fb) } else { v3(0.0, 1.0, 0.0) }
+        }
+        mesh.normals[i] = n
+        mesh.uvs[i] = spall_box_uv(wp, n)
+        // Negative 4-tap tetrahedron Laplacian indicates local concavity.
+        let (c0, c1, c2, c3) = f.tetra(p, rc)
+        let cavity = std.num.clamp<f32>(-(0.25 * (c0 + c1 + c2 + c3) - sm.dist) / (0.8 * rc), 0.0, 1.0)
+        let u_w = spall_smoothstep(0.0, stone_blend, sm.d_spalled - sm.best_u_d)
+        let s_w = spall_smoothstep(0.0, stone_blend, -sm.best_s_d - std.f32.min(sm.d_spalled, sm.best_u_d))
+        let (stone, tone, mask) = if s_w > u_w { (0.5 * s_w, sm.best_s_tone, s_w) }
+            else if u_w > 0.0 { (u_w, sm.best_u_tone, u_w) }
+            else { (0.0f32, 0.0f32, 0.0f32) }
+        let skin = if sm.has_ext { (1.0 - spall_smoothstep(0.0, skin_blend, sm.d_spalled - sm.d_ext1)) * (1.0 - mask) } else { 0.0 }
+        verts.push(SpallVertex { skin, stone, tone, cavity })
+    }
+    verts
+}
+
+priv fn spall_root(mut root: Vec<u32>, i: u32) -> u32 {
+    let r = i
+    while root[r.to_u64()] != r {
+        root[r.to_u64()] = root[root[r.to_u64()].to_u64()]
+        r = root[r.to_u64()]
+    }
+    r
+}
+
+/// Deep relief can cut a sliver clean off a thin corner, and it would then hang in the air
+/// beside the shard. Keep the piece with the largest volume.
+priv fn spall_largest_piece(move mesh: Mesh3D) -> Mesh3D {
+    let nv = mesh.positions.len()
+    let nt = mesh.indices.len() / 3
+    let root = Vec.with_capacity<u32>(nv)
+    for i in 0..nv { root.push(i.to_u32()) }
+    for t in 0..nt {
+        let a = spall_root(mut root, mesh.indices[3 * t])
+        for k in 1..3u64 {
+            let b = spall_root(mut root, mesh.indices[3 * t + k])
+            if b != a { root[b.to_u64()] = a }
+        }
+    }
+    let volume = Vec.filled<f64>(nv, 0.0)
+    for t in 0..nt {
+        let (a, b, c) = (mesh.positions[mesh.indices[3 * t].to_u64()], mesh.positions[mesh.indices[3 * t + 1].to_u64()], mesh.positions[mesh.indices[3 * t + 2].to_u64()])
+        volume[spall_root(mut root, mesh.indices[3 * t]).to_u64()] += a.dot(b.cross(c)).to_f64()
+    }
+    let (best, pieces) = (0u64, 0u64)
+    for i in 0..nv {
+        if volume[i] != 0.0 { pieces += 1 }
+        if volume[i] > volume[best] { best = i }
+    }
+    if pieces <= 1 { return mesh }
+    let out = Mesh3D {}
+    let slot = Vec.filled<u32>(nv, 0xffff_ffffu32)
+    for t in 0..nt {
+        if spall_root(mut root, mesh.indices[3 * t]).to_u64() != best { continue }
+        for k in 0..3u64 {
+            let i = mesh.indices[3 * t + k].to_u64()
+            if slot[i] == 0xffff_ffffu32 {
+                slot[i] = out.positions.len().to_u32()
+                out.vertex(mesh.positions[i], mesh.normals[i], mesh.uvs[i].u, mesh.uvs[i].v)
+            }
+            out.indices.push(slot[i])
+        }
+    }
+    out
+}
+
+// One shard, held inside `faces` as well as its own.
+priv fn spall_shard(s: VoronoiShard, spec: SpallSpec, faces: [SpallPlane]) -> SpallMesh fails { Error } {
+    let .Some((field, grid)) = spall_field_within(s, spec, faces)? else {
+        return SpallMesh { mesh: Mesh3D {}, verts: [] }
+    }
+    let bound = SpallBoundField { planes: field.planes.clone(), centroid: field.centroid, max_out: field.max_out, max_in: field.max_in }
+    let plan = sdf_plan_bricks(bound, grid)?
+    if plan.bricks.is_empty() { return SpallMesh { mesh: Mesh3D {}, verts: [] } }
+    let chunk = sdf_mesh_brick_range(field, plan, 0, plan.bricks.len())?
+    let chunks: [SdfBrickChunk; 1] = [move chunk]
+    let res = sdf_merge_bricks(plan, chunks)?
+    let mesh = spall_largest_piece(move res.mesh)
+    let verts = field.finish_vertices(mut mesh)
+    SpallMesh { mesh, verts }
+}
+
+/// Surface every shard of a `VoronoiFracture` as a spalled, aggregate-bearing SDF mesh in COM-local space
+/// (SI metres, right-handed Y-up), in `f.shards` order and in parallel over `std.tasks.Tasks`.
+///
+/// Every shard is held inside the outer faces of the whole solid, also where it does not touch them.
+/// Bit-identical for any worker count. A shard with fewer than 4 distinct hull planes, or one that is
+/// completely eroded away, becomes an empty `SpallMesh`. Fails with `ErrorKind.Verify` on an invalid
+/// `spec` (also when `f` is empty), non-finite shard geometry, out-of-bounds hull indices, or a padded
+/// grid exceeding `1024` cells per axis; the first shard in order names the error.
+pub fn VoronoiFracture.spall_all(f: VoronoiFracture, spec: SpallSpec) -> Vec<SpallMesh> needs { std.tasks.Tasks } fails { Error } {
+    spec.validate()?
+    let n = f.shards.len()
+    if n == 0 { return [] }
+    let faces = spall_solid_faces(f.shards.view_of())?
+    let whole = faces.view_of()
+    if n == 1 || std.tasks.Tasks.width() <= 1 {
+        let out = Vec.with_capacity<SpallMesh>(n)
+        for i in 0..n { out.push(spall_shard(f.shards[i], spec, whole)?) }
+        return out
+    }
+    let outs = std.tasks.par_map(f.shards.view_of()) { shard =>
+        try { SpallShardOut.Ok { mesh: spall_shard(shard, spec, whole)? } }
+        catch { Error { kind, detail } => SpallShardOut.Err { kind, detail } }
+    }
+    let out = Vec.with_capacity<SpallMesh>(outs.len())
+    for o in move outs {
+        match o {
+            .Ok { mesh } => out.push(move mesh)
+            .Err { kind, detail } => fail err(kind, detail)
+        }
+    }
+    out
+}

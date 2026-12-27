@@ -348,7 +348,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     if (air && !march[moving]) march[moving] = bs_metal_compile_pipeline(msl,@"scatter_air",err,cap);
     if (air && !march[moving]) return false;
     bool oidn = !frame->viewerBatch && !frame->viewerDraft && !warm && bs_trace_oidn_enabled();
-    if ((oidn && !bs_trace_oidn_ready(err, cap)) ||
+    if ((oidn && !bs_trace_oidn_ready(frame->mediums.lit, err, cap)) ||
     (!passes && ((aov.mask & BsAovDefault) || oidn || reveal) && !bs_history_setup(&features, w, h, frame, err, cap)))
         return false;
     if (passes && !merge && !oidn && !filter) filter = bs_metal_compile_pipeline(bs_trace_resolve(),@"atrous",err,cap);
@@ -503,7 +503,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         }
         id<MTLTexture> sg = merge ? nil : front;
         if (!(cb = bs_trace_oidn(cb, s0, s1, sg, albedo, guide,
-        air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h, err, cap)))
+        air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h, frame->mediums.lit, err, cap)))
             return false;
     } else
     for (unsigned j = 0; j < passes; ++j) {
