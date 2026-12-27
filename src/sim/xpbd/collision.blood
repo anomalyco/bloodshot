@@ -1,9 +1,41 @@
-/// Private collision, friction, and aerodynamic passes for `XpbdWorld`:
-/// analytic moving-solid SDF projection with static/dynamic Coulomb friction,
-/// deterministic counting-sort spatial-hash self-collision (skipping 1-ring and
-/// 2-ring topological neighbors), and per-triangle/per-rod aerodynamic lift & drag
-/// with a deterministic turbulent gust field.
+/// Private solid-collision and friction passes for `XpbdWorld`:
+/// analytic moving-solid SDF projection for vertices plus exact barycentric
+/// edge and triangle contacts for cloth (with static/dynamic Coulomb friction),
+/// Self-collision lives in `self_collision.blood`; aerodynamics in `aero.blood`.
 namespace bloodshot
+
+/// Caps `w_i * b_i / sum(w_j * b_j^2)` so a contact right beside a pinned
+/// vertex cannot fling the lone free vertex. Equal-mass free vertices peak at
+/// `1 / (sqrt(3) - 1) ~= 1.366`, so unconstrained cloth is never clamped.
+priv const MAX_BARY_GAIN: f32 = 2.5
+
+/// Packed moving-collider frame for barycentric contact projection (64 bytes, `Copy`).
+@derive(Copy)
+priv struct SolidFrame {
+    priv pos: V3
+    priv rot: RigidQuat
+    priv lin_vel: V3
+    priv ang_vel: V3
+    priv fd: f32
+    priv fs: f32
+    priv h: f32
+}
+
+/// Three distinct triangle vertex indices and barycentric weights (36 bytes, `Copy`).
+@derive(Copy)
+priv struct BaryPoint {
+    priv ia: u64
+    priv ib: u64
+    priv ic: u64
+    priv ba: f32
+    priv bb: f32
+    priv bc: f32
+}
+
+/// Namespace-private wrapper for exact local-frame signed distance and normal.
+priv fn shape_signed_distance(shape: XpbdShape, p: V3) -> (f32, V3) {
+    shape.sdf_and_normal(p)
+}
 
 /// Exact signed distance and outward unit normal in `shape`'s local frame.
 priv fn XpbdShape.sdf_and_normal(shape: XpbdShape, p: V3) -> (f32, V3) {
@@ -73,8 +105,518 @@ priv fn XpbdShape.sdf_and_normal(shape: XpbdShape, p: V3) -> (f32, V3) {
     }
 }
 
-/// Project all free particles outside moving analytic colliders and apply
-/// position-level static/dynamic Coulomb friction (Macklin et al. 2014/2019).
+/// Local-frame AABB half-extents for bounded convex shapes; `.None` for `.Plane`
+/// (a triangle is outside a half-space iff all three vertices are outside).
+priv fn XpbdShape.local_half_extents(shape: XpbdShape) -> Option<V3> {
+    match shape {
+        .Sphere { radius } => {
+            let r = std.num.max<f32>(radius, 1.0e-6)
+            .Some(v3(r, r, r))
+        }
+        .Capsule { radius, half_height } => {
+            let r = std.num.max<f32>(radius, 1.0e-6)
+            let hh = std.num.max<f32>(half_height, 0.0)
+            .Some(v3(r, hh + r, r))
+        }
+        .Box { half } => .Some(v3(
+            std.num.max<f32>(half.x, 1.0e-6),
+            std.num.max<f32>(half.y, 1.0e-6),
+            std.num.max<f32>(half.z, 1.0e-6),
+        ))
+        .Cylinder { radius, half_height } => {
+            let r = std.num.max<f32>(radius, 1.0e-6)
+            let hh = std.num.max<f32>(half_height, 1.0e-6)
+            .Some(v3(r, hh, r))
+        }
+        .Plane { .. } => .None
+    }
+}
+
+/// Exact barycentric coordinates `(u, v, w)` of the closest point on triangle
+/// `(a, b, c)` to `p` (Ericson, Voronoi-region test).
+priv fn closest_bary_on_triangle(a: V3, b: V3, c: V3, p: V3) -> (f32, f32, f32) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (1.0, 0.0, 0.0) }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return (0.0, 1.0, 0.0) }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom > 1.0e-12 { clamp_f32(d1 / denom, 0.0, 1.0) } else { 0.0 }
+        return (1.0 - v, v, 0.0)
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return (0.0, 0.0, 1.0) }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom > 1.0e-12 { clamp_f32(d2 / denom, 0.0, 1.0) } else { 0.0 }
+        return (1.0 - w, 0.0, w)
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 1.0e-12 { clamp_f32((d4 - d3) / denom, 0.0, 1.0) } else { 0.0 }
+        return (0.0, 1.0 - w, w)
+    }
+
+    let sum = va + vb + vc
+    if !(sum > 1.0e-20) || !std.f32.is_finite(sum) {
+        let third: f32 = 1.0 / 3.0
+        return (third, third, third)
+    }
+    let inv = 1.0 / sum
+    let v = clamp_f32(vb * inv, 0.0, 1.0)
+    let w = clamp_f32(vc * inv, 0.0, 1.0 - v)
+    (1.0 - v - w, v, w)
+}
+
+@inline
+priv fn closest_param_on_segment(a: V3, b: V3, p: V3) -> f32 {
+    let ab = b.sub(a)
+    let len2 = ab.dot(ab)
+    if !(len2 > 1.0e-12) || !std.f32.is_finite(len2) { return 0.0 }
+    clamp_f32(ab.dot(p.sub(a)) / len2, 0.0, 1.0)
+}
+
+/// Exact parameter `s` in `[0, 1]` on segment `(a, b)` closest to the local
+/// Y-axis segment `(0, -hh, 0) .. (0, +hh, 0)`.
+priv fn closest_segment_to_y_axis(a: V3, b: V3, hh: f32) -> f32 {
+    let d1 = b.sub(a)
+    let aa = d1.dot(d1)
+    if !(aa > 1.0e-12) || !std.f32.is_finite(aa) { return 0.0 }
+    if !(hh > 1.0e-8) { return closest_param_on_segment(a, b, v3(0.0, 0.0, 0.0)) }
+    let xz2 = d1.x * d1.x + d1.z * d1.z
+    let t = if xz2 > 1.0e-12 {
+        let s0 = clamp_f32(-(a.x * d1.x + a.z * d1.z) / xz2, 0.0, 1.0)
+        clamp_f32(a.y + s0 * d1.y, -hh, hh)
+    } else {
+        clamp_f32(a.y, -hh, hh)
+    }
+    clamp_f32((t * d1.y - a.dot(d1)) / aa, 0.0, 1.0)
+}
+
+@inline
+priv fn clip_slab(origin: f32, dir: f32, limit: f32, t0: f32, t1: f32) -> Option<(f32, f32)> {
+    if std.f32.abs(dir) <= 1.0e-10 {
+        if origin < -limit || origin > limit { return .None }
+        return .Some((t0, t1))
+    }
+    let inv = 1.0 / dir
+    let a = (-limit - origin) * inv
+    let b = (limit - origin) * inv
+    let lo = std.num.max<f32>(t0, std.num.min<f32>(a, b))
+    let hi = std.num.min<f32>(t1, std.num.max<f32>(a, b))
+    if lo > hi { .None } else { .Some((lo, hi)) }
+}
+
+priv fn clip_segment_to_aabb(a: V3, b: V3, ext: V3) -> Option<(f32, f32)> {
+    let d = b.sub(a)
+    let .Some((x0, x1)) = clip_slab(a.x, d.x, ext.x, 0.0, 1.0) else { return .None }
+    let .Some((y0, y1)) = clip_slab(a.y, d.y, ext.y, x0, x1) else { return .None }
+    clip_slab(a.z, d.z, ext.z, y0, y1)
+}
+
+/// Golden-section search for the minimum of a convex shape's SDF on `a..b` over `[t0, t1]`.
+priv fn deepest_param_on_segment(shape: XpbdShape, a: V3, b: V3, t0: f32, t1: f32) -> f32 {
+    if t1 - t0 <= 1.0e-5 { return 0.5 * (t0 + t1) }
+    let inv_phi: f32 = 0.61803399
+    let lo = t0
+    let hi = t1
+    let c = hi - inv_phi * (hi - lo)
+    let d = lo + inv_phi * (hi - lo)
+    let (fc, _) = shape.sdf_and_normal(a.mul(1.0 - c).add(b.mul(c)))
+    let (fd, _) = shape.sdf_and_normal(a.mul(1.0 - d).add(b.mul(d)))
+    for _ in 0..10 {
+        if fc < fd {
+            hi = d
+            d = c
+            fd = fc
+            c = hi - inv_phi * (hi - lo)
+            let (fn_, _) = shape.sdf_and_normal(a.mul(1.0 - c).add(b.mul(c)))
+            fc = fn_
+        } else {
+            lo = c
+            c = d
+            fc = fd
+            d = lo + inv_phi * (hi - lo)
+            let (fn_, _) = shape.sdf_and_normal(a.mul(1.0 - d).add(b.mul(d)))
+            fd = fn_
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Check if segment `(a, b)` straddles a sharp box edge along `axis` (0=X, 1=Y, 2=Z).
+/// Returns `(t, pen, n_local)` pushing the segment straight out past the corner in one step.
+priv fn check_box_edge_axis(a: V3, b: V3, half: V3, r: f32, axis: u32) -> Option<(f32, f32, V3)> {
+    let (au, av, aw, bu, bv, bw, hu, hv, hw) = match axis {
+        0 => (a.y, a.z, a.x, b.y, b.z, b.x, half.y, half.z, half.x)
+        1 => (a.x, a.z, a.y, b.x, b.z, b.y, half.x, half.z, half.y)
+        _ => (a.x, a.y, a.z, b.x, b.y, b.z, half.x, half.y, half.z)
+    }
+    let du = bu - au
+    let dv = bv - av
+    let len2 = du * du + dv * dv
+    if !(len2 > 1.0e-12) { return .None }
+    let best: Option<(f32, f32, V3)> = .None
+    let best_pen: f32 = 0.0
+    let max_depth = std.num.max<f32>(hu, hv)
+    for su in [-1.0f32, 1.0f32] {
+        let crosses_u = (su * au > hu || su * bu > hu) && (su * au < hu || su * bu < hu)
+        if !crosses_u { continue }
+        for sv in [-1.0f32, 1.0f32] {
+            let crosses_v = (sv * av > hv || sv * bv > hv) && (sv * av < hv || sv * bv < hv)
+            if !crosses_v { continue }
+            let cu = su * hu
+            let cv = sv * hv
+            let t = clamp_f32(((cu - au) * du + (cv - av) * dv) / len2, 0.0, 1.0)
+            let pu = au + t * du
+            let pv = av + t * dv
+            let pw = aw + t * (bw - aw)
+            if std.f32.abs(pw) > hw { continue }
+            if su * pu >= hu || sv * pv >= hv { continue }
+            let eu = cu - pu
+            let ev = cv - pv
+            let dist = std.f32.sqrt(eu * eu + ev * ev)
+            if !(dist > 1.0e-8) || dist > max_depth { continue }
+            let pen = dist + r
+            if pen > best_pen {
+                let nu = eu / dist
+                let nv = ev / dist
+                let n = match axis {
+                    0 => v3(0.0, nu, nv)
+                    1 => v3(nu, 0.0, nv)
+                    _ => v3(nu, nv, 0.0)
+                }
+                best_pen = pen
+                best = .Some((t, pen, n))
+            }
+        }
+    }
+    best
+}
+
+priv fn find_box_edge_straddle(a: V3, b: V3, half: V3, r: f32) -> Option<(f32, f32, V3)> {
+    let best: Option<(f32, f32, V3)> = .None
+    let best_pen: f32 = 0.0
+    for axis in 0..3u32 {
+        if check_box_edge_axis(a, b, half, r, axis) is .Some((t, pen, n)) {
+            if pen > best_pen {
+                best_pen = pen
+                best = .Some((t, pen, n))
+            }
+        }
+    }
+    best
+}
+
+@inline
+priv fn edge_bary(ia: u64, ib: u64, ic: u64, ei: u64, t: f32) -> BaryPoint {
+    let s = 1.0 - t
+    match ei {
+        0 => BaryPoint { ia, ib, ic, ba: s, bb: t, bc: 0.0 }
+        1 => BaryPoint { ia, ib, ic, ba: 0.0, bb: s, bc: t }
+        _ => BaryPoint { ia, ib, ic, ba: t, bb: 0.0, bc: s }
+    }
+}
+
+@inline
+priv fn triangle_overlaps_aabb(a: V3, b: V3, c: V3, ext: V3, pad: f32) -> bool {
+    let ex = ext.x + pad
+    let ey = ext.y + pad
+    let ez = ext.z + pad
+    if std.num.max<f32>(a.x, std.num.max<f32>(b.x, c.x)) < -ex { return false }
+    if std.num.min<f32>(a.x, std.num.min<f32>(b.x, c.x)) > ex { return false }
+    if std.num.max<f32>(a.y, std.num.max<f32>(b.y, c.y)) < -ey { return false }
+    if std.num.min<f32>(a.y, std.num.min<f32>(b.y, c.y)) > ey { return false }
+    if std.num.max<f32>(a.z, std.num.max<f32>(b.z, c.z)) < -ez { return false }
+    if std.num.min<f32>(a.z, std.num.min<f32>(b.z, c.z)) > ez { return false }
+    true
+}
+
+/// Apply an inverse-mass-weighted XPBD barycentric normal + Coulomb-friction correction.
+priv fn XpbdWorld.apply_bary_contact(mut w: XpbdWorld, frame: SolidFrame, bp: BaryPoint,
+    pen: f32, n_local: V3) -> bool {
+    if !(pen > 0.0) || !std.f32.is_finite(pen) { return false }
+    let pa = w.particles[bp.ia]
+    let pb = w.particles[bp.ib]
+    let pc = w.particles[bp.ic]
+    let denom = pa.inv_mass * bp.ba * bp.ba + pb.inv_mass * bp.bb * bp.bb + pc.inv_mass * bp.bc * bp.bc
+    if !(denom > 1.0e-18) || !std.f32.is_finite(denom) { return false }
+
+    let inv_d = 1.0 / denom
+    let ka = pa.inv_mass * bp.ba * inv_d
+    let kb = pb.inv_mass * bp.bb * inv_d
+    let kc = pc.inv_mass * bp.bc * inv_d
+    let max_k = std.num.max<f32>(ka, std.num.max<f32>(kb, kc))
+    if max_k > MAX_BARY_GAIN {
+        let s = MAX_BARY_GAIN / max_k
+        ka *= s
+        kb *= s
+        kc *= s
+    }
+
+    let n = vector_unit_or(frame.rot.rotate(n_local), v3(0.0, 1.0, 0.0))
+    let p_cur = pa.pos.mul(bp.ba).add(pb.pos.mul(bp.bb)).add(pc.pos.mul(bp.bc))
+    let p_prev = pa.prev.mul(bp.ba).add(pb.prev.mul(bp.bb)).add(pc.prev.mul(bp.bc))
+    let p_new = p_cur.add(n.mul(pen))
+    let v_solid = frame.lin_vel.add(frame.ang_vel.cross(p_new.sub(frame.pos)))
+    let dx_rel = p_new.sub(p_prev).sub(v_solid.mul(frame.h))
+    let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
+    let t_len = dx_t.length()
+
+    let pf = bp.ba * std.num.max<f32>(pa.friction, 0.0) +
+             bp.bb * std.num.max<f32>(pb.friction, 0.0) +
+             bp.bc * std.num.max<f32>(pc.friction, 0.0)
+    let mu_d = std.f32.sqrt(frame.fd * pf)
+    let mu_s = std.num.max<f32>(std.f32.sqrt(frame.fs * pf), mu_d)
+    let corr = n.mul(pen)
+    if t_len > 1.0e-9 && mu_s > 0.0 {
+        let scale = if t_len < mu_s * pen { 1.0 } else { std.num.min<f32>(mu_d * pen / t_len, 1.0) }
+        corr = corr.sub(dx_t.mul(scale))
+    }
+    if !vector_finite(corr) { return false }
+
+    if ka > 0.0 { w.particles[bp.ia].pos = pa.pos.add(corr.mul(ka)) }
+    if kb > 0.0 { w.particles[bp.ib].pos = pb.pos.add(corr.mul(kb)) }
+    if kc > 0.0 { w.particles[bp.ic].pos = pc.pos.add(corr.mul(kc)) }
+    true
+}
+
+priv fn XpbdWorld.project_bary_sdf(mut w: XpbdWorld, frame: SolidFrame, shape: XpbdShape,
+    bp: BaryPoint) -> bool {
+    let pa = w.particles[bp.ia]
+    let pb = w.particles[bp.ib]
+    let pc = w.particles[bp.ic]
+    let p_world = pa.pos.mul(bp.ba).add(pb.pos.mul(bp.bb)).add(pc.pos.mul(bp.bc))
+    let r = bp.ba * pa.radius + bp.bb * pb.radius + bp.bc * pc.radius
+    let p_local = frame.rot.inv_rotate(p_world.sub(frame.pos))
+    let (d, n_local) = shape.sdf_and_normal(p_local)
+    let pen = r - d
+    if !(pen > 0.0) || !std.f32.is_finite(pen) { return false }
+    w.apply_bary_contact(frame, bp, pen, n_local)
+}
+
+@inline
+priv fn XpbdWorld.local_tri(w: XpbdWorld, frame: SolidFrame, ia: u64, ib: u64, ic: u64) -> (V3, V3, V3) {
+    (
+        frame.rot.inv_rotate(w.particles[ia].pos.sub(frame.pos)),
+        frame.rot.inv_rotate(w.particles[ib].pos.sub(frame.pos)),
+        frame.rot.inv_rotate(w.particles[ic].pos.sub(frame.pos)),
+    )
+}
+
+priv fn XpbdWorld.project_tri_toward_point(mut w: XpbdWorld, frame: SolidFrame, shape: XpbdShape,
+    ia: u64, ib: u64, ic: u64, target: V3) -> u32 {
+    let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+    let (ba, bb, bc) = closest_bary_on_triangle(la, lb, lc, target)
+    if w.project_bary_sdf(frame, shape, BaryPoint { ia, ib, ic, ba, bb, bc }) { 1 } else { 0 }
+}
+
+priv fn XpbdWorld.project_tri_y_axis(mut w: XpbdWorld, frame: SolidFrame, shape: XpbdShape,
+    ia: u64, ib: u64, ic: u64, hh: f32) -> u32 {
+    let hits: u32 = 0
+    hits += w.project_tri_toward_point(frame, shape, ia, ib, ic, v3(0.0, -hh, 0.0))
+    hits += w.project_tri_toward_point(frame, shape, ia, ib, ic, v3(0.0, hh, 0.0))
+    let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+    let n = lb.sub(la).cross(lc.sub(la))
+    if std.f32.abs(n.y) > 1.0e-8 {
+        let y_hit = n.dot(la) / n.y
+        if y_hit > -hh && y_hit < hh {
+            hits += w.project_tri_toward_point(frame, shape, ia, ib, ic, v3(0.0, y_hit, 0.0))
+        }
+    }
+    hits
+}
+
+priv fn XpbdWorld.solve_cloth_tri_box(mut w: XpbdWorld, frame: SolidFrame, shape: XpbdShape,
+    half: V3, ia: u64, ib: u64, ic: u64, pad: f32) -> u32 {
+    let hits: u32 = 0
+    let exp_ext = v3(half.x + pad, half.y + pad, half.z + pad)
+    for ei in 0..3u64 {
+        let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+        let (u, v, ru, rv) = match ei {
+            0 => (la, lb, w.particles[ia].radius, w.particles[ib].radius)
+            1 => (lb, lc, w.particles[ib].radius, w.particles[ic].radius)
+            _ => (lc, la, w.particles[ic].radius, w.particles[ia].radius)
+        }
+        let r_avg = 0.5 * (ru + rv)
+        if find_box_edge_straddle(u, v, half, r_avg) is .Some((t, pen, n_local)) {
+            if w.apply_bary_contact(frame, edge_bary(ia, ib, ic, ei, t), pen, n_local) { hits += 1 }
+            continue
+        }
+        if clip_segment_to_aabb(u, v, exp_ext) is .Some((t0, t1)) {
+            let t = deepest_param_on_segment(shape, u, v, t0, t1)
+            if w.project_bary_sdf(frame, shape, edge_bary(ia, ib, ic, ei, t)) { hits += 1 }
+        }
+    }
+    let third: f32 = 1.0 / 3.0
+    if w.project_bary_sdf(frame, shape, BaryPoint { ia, ib, ic, ba: third, bb: third, bc: third }) {
+        hits += 1
+    }
+    // Push triangle interior past any box corner sitting inside the triangle's expanded AABB.
+    let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+    let min_x = std.num.min<f32>(la.x, std.num.min<f32>(lb.x, lc.x)) - pad
+    let max_x = std.num.max<f32>(la.x, std.num.max<f32>(lb.x, lc.x)) + pad
+    let min_y = std.num.min<f32>(la.y, std.num.min<f32>(lb.y, lc.y)) - pad
+    let max_y = std.num.max<f32>(la.y, std.num.max<f32>(lb.y, lc.y)) + pad
+    let min_z = std.num.min<f32>(la.z, std.num.min<f32>(lb.z, lc.z)) - pad
+    let max_z = std.num.max<f32>(la.z, std.num.max<f32>(lb.z, lc.z)) + pad
+    for sx in [-1.0f32, 1.0f32] {
+        let kx = sx * half.x
+        if kx < min_x || kx > max_x { continue }
+        for sy in [-1.0f32, 1.0f32] {
+            let ky = sy * half.y
+            if ky < min_y || ky > max_y { continue }
+            for sz in [-1.0f32, 1.0f32] {
+                let kz = sz * half.z
+                if kz < min_z || kz > max_z { continue }
+                hits += w.project_tri_box_corner(frame, shape, half, ia, ib, ic, v3(kx, ky, kz))
+            }
+        }
+    }
+    hits
+}
+
+priv fn XpbdWorld.project_tri_box_corner(mut w: XpbdWorld, frame: SolidFrame, shape: XpbdShape,
+    half: V3, ia: u64, ib: u64, ic: u64, corner: V3) -> u32 {
+    let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+    let (ba, bb, bc) = closest_bary_on_triangle(la, lb, lc, corner)
+    let bp = BaryPoint { ia, ib, ic, ba, bb, bc }
+    let pt = la.mul(ba).add(lb.mul(bb)).add(lc.mul(bc))
+    let inside = std.f32.abs(pt.x) < half.x && std.f32.abs(pt.y) < half.y && std.f32.abs(pt.z) < half.z
+    if inside {
+        let diff = corner.sub(pt)
+        let dist = diff.length()
+        let r = ba * w.particles[ia].radius + bb * w.particles[ib].radius + bc * w.particles[ic].radius
+        if dist > 1.0e-8 && w.apply_bary_contact(frame, bp, dist + r, diff.mul(1.0 / dist)) {
+            return 1
+        }
+    }
+    if w.project_bary_sdf(frame, shape, bp) { 1 } else { 0 }
+}
+
+priv fn XpbdWorld.solve_cloth_tri_cylinder(mut w: XpbdWorld, frame: SolidFrame, shape: XpbdShape,
+    rad: f32, hh: f32, ia: u64, ib: u64, ic: u64, pad: f32) -> u32 {
+    let hits: u32 = 0
+    let exp_ext = v3(rad + pad, hh + pad, rad + pad)
+    for ei in 0..3u64 {
+        let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+        let (u, v, ru, rv) = match ei {
+            0 => (la, lb, w.particles[ia].radius, w.particles[ib].radius)
+            1 => (lb, lc, w.particles[ib].radius, w.particles[ic].radius)
+            _ => (lc, la, w.particles[ic].radius, w.particles[ia].radius)
+        }
+        let .Some((t0, t1)) = clip_segment_to_aabb(u, v, exp_ext) else { continue }
+        let t = deepest_param_on_segment(shape, u, v, t0, t1)
+        let p = u.mul(1.0 - t).add(v.mul(t))
+        let pr = std.f32.sqrt(p.x * p.x + p.z * p.z)
+        let sy = if p.y < 0.0 { -1.0 } else { 1.0 }
+        let ur = std.f32.sqrt(u.x * u.x + u.z * u.z)
+        let vr = std.f32.sqrt(v.x * v.x + v.z * v.z)
+        let straddles_rim = pr < rad && std.f32.abs(p.y) < hh && pr > 1.0e-6 &&
+            (sy * u.y > hh || sy * v.y > hh) && (ur > rad || vr > rad)
+        let bp = edge_bary(ia, ib, ic, ei, t)
+        if straddles_rim {
+            let dr = rad - pr
+            let dy = sy * hh - p.y
+            let dist = std.f32.sqrt(dr * dr + dy * dy)
+            let r_c = (1.0 - t) * ru + t * rv
+            if dist > 1.0e-8 {
+                let n = v3((p.x / pr) * dr / dist, dy / dist, (p.z / pr) * dr / dist)
+                if w.apply_bary_contact(frame, bp, dist + r_c, n) { hits += 1 }
+                continue
+            }
+        }
+        if w.project_bary_sdf(frame, shape, bp) { hits += 1 }
+    }
+    let third: f32 = 1.0 / 3.0
+    if w.project_bary_sdf(frame, shape, BaryPoint { ia, ib, ic, ba: third, bb: third, bc: third }) {
+        hits += 1
+    }
+    hits += w.project_tri_y_axis(frame, shape, ia, ib, ic, hh)
+    let (la, lb, lc) = w.local_tri(frame, ia, ib, ic)
+    let cent = la.add(lb).add(lc).mul(third)
+    let cr = std.f32.sqrt(cent.x * cent.x + cent.z * cent.z)
+    if cr > 1.0e-6 {
+        let sy = if cent.y < 0.0 { -1.0 } else { 1.0 }
+        let rim = v3(cent.x * (rad / cr), sy * hh, cent.z * (rad / cr))
+        hits += w.project_tri_toward_point(frame, shape, ia, ib, ic, rim)
+    }
+    hits
+}
+
+priv fn XpbdWorld.solve_cloth_tris_against(mut w: XpbdWorld, frame: SolidFrame,
+    shape: XpbdShape, ext: V3, reverse: bool) -> u32 {
+    let hits: u32 = 0
+    let origin = v3(0.0, 0.0, 0.0)
+    let nt = w.tris.len()
+    for step_i in 0..nt {
+        let ti = if reverse { nt - 1 - step_i } else { step_i }
+        let tr = w.tris[ti]
+        if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
+        let ia = tr.a.to_u64()
+        let ib = tr.b.to_u64()
+        let ic = tr.c.to_u64()
+        let pa = w.particles[ia]
+        let pb = w.particles[ib]
+        let pc = w.particles[ic]
+        if !(pa.inv_mass + pb.inv_mass + pc.inv_mass > 0.0) { continue }
+        let pad = std.num.max<f32>(pa.radius, std.num.max<f32>(pb.radius, pc.radius))
+        let la = frame.rot.inv_rotate(pa.pos.sub(frame.pos))
+        let lb = frame.rot.inv_rotate(pb.pos.sub(frame.pos))
+        let lc = frame.rot.inv_rotate(pc.pos.sub(frame.pos))
+        if !triangle_overlaps_aabb(la, lb, lc, ext, pad) { continue }
+
+        match shape {
+            .Sphere { .. } => {
+                let (ba, bb, bc) = closest_bary_on_triangle(la, lb, lc, origin)
+                if w.project_bary_sdf(frame, shape, BaryPoint { ia, ib, ic, ba, bb, bc }) { hits += 1 }
+                for ei in 0..3u64 {
+                    let (qa, qb, qc) = w.local_tri(frame, ia, ib, ic)
+                    let (u, v) = match ei { 0 => (qa, qb), 1 => (qb, qc), _ => (qc, qa) }
+                    let t = closest_param_on_segment(u, v, origin)
+                    if w.project_bary_sdf(frame, shape, edge_bary(ia, ib, ic, ei, t)) { hits += 1 }
+                }
+            }
+            .Capsule { half_height, .. } => {
+                let hh = std.num.max<f32>(half_height, 0.0)
+                for ei in 0..3u64 {
+                    let (qa, qb, qc) = w.local_tri(frame, ia, ib, ic)
+                    let (u, v) = match ei { 0 => (qa, qb), 1 => (qb, qc), _ => (qc, qa) }
+                    let t = closest_segment_to_y_axis(u, v, hh)
+                    if w.project_bary_sdf(frame, shape, edge_bary(ia, ib, ic, ei, t)) { hits += 1 }
+                }
+                hits += w.project_tri_y_axis(frame, shape, ia, ib, ic, hh)
+            }
+            .Box { .. } => {
+                hits += w.solve_cloth_tri_box(frame, shape, ext, ia, ib, ic, pad)
+            }
+            .Cylinder { .. } => {
+                hits += w.solve_cloth_tri_cylinder(frame, shape, ext.x, ext.y, ia, ib, ic, pad)
+            }
+            .Plane { .. } => {}
+        }
+    }
+    hits
+}
+
+/// Project all free particles and cloth triangle edges/interiors outside moving
+/// analytic colliders with position-level static/dynamic Coulomb friction.
 priv fn solve_xpbd_solids(mut w: XpbdWorld, h: f32) -> u32 {
     w.contacts.clear()
     if w.colliders.is_empty() { return 0 }
@@ -99,7 +641,6 @@ priv fn solve_xpbd_solids(mut w: XpbdWorld, h: f32) -> u32 {
             let pos = p.pos.add(n.mul(pen))
             let v_solid = c.linear_vel.add(c.angular_vel.cross(pos.sub(c.pos)))
 
-            // Tangential displacement relative to the moving/spinning solid surface.
             let dx_rel = pos.sub(p.prev).sub(v_solid.mul(h))
             let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
             let t_len = dx_t.length()
@@ -130,311 +671,18 @@ priv fn solve_xpbd_solids(mut w: XpbdWorld, h: f32) -> u32 {
                 }
             }
         }
-    }
-    hits
-}
 
-/// Rebuild sorted CSR 1-ring adjacency from active distance constraints and triangles.
-priv fn XpbdWorld.rebuild_adjacency(mut w: XpbdWorld) {
-    let n = w.particles.len()
-    let deg = Vec.filled<u32>(n, 0)
-    for i in 0..w.dists.len() {
-        let d = w.dists[i]
-        if !d.active { continue }
-        deg[d.a.to_u64()] += 1
-        deg[d.b.to_u64()] += 1
-    }
-    w.adj_offsets.clear()
-    let total: u32 = 0
-    for i in 0..n {
-        w.adj_offsets.push(total)
-        total += deg[i]
-    }
-    w.adj_offsets.push(total)
-    w.adj_neighbors = Vec.filled<u32>(total.to_u64(), 0)
-    let cursor = w.adj_offsets.clone()
-    for i in 0..w.dists.len() {
-        let d = w.dists[i]
-        if !d.active { continue }
-        let ia = d.a.to_u64()
-        let ib = d.b.to_u64()
-        w.adj_neighbors[cursor[ia].to_u64()] = d.b
-        cursor[ia] += 1
-        w.adj_neighbors[cursor[ib].to_u64()] = d.a
-        cursor[ib] += 1
-    }
-    // Insertion-sort each small neighbor list for fast 2-pointer 2-ring checks.
-    for i in 0..n {
-        let lo = w.adj_offsets[i].to_u64()
-        let hi = w.adj_offsets[i + 1].to_u64()
-        let k = lo + 1
-        while k < hi {
-            let val = w.adj_neighbors[k]
-            let j = k
-            while j > lo && w.adj_neighbors[j - 1] > val {
-                w.adj_neighbors[j] = w.adj_neighbors[j - 1]
-                j -= 1
+        if c.shape.local_half_extents() is .Some(ext) {
+            let frame = SolidFrame {
+                pos: c.pos, rot, lin_vel: c.linear_vel, ang_vel: c.angular_vel,
+                fd: c_fd, fs: c_fs, h,
             }
-            w.adj_neighbors[j] = val
-            k += 1
-        }
-    }
-    w.topo_dirty = false
-}
-
-/// True if `i` and `j` share an edge (1-ring) or a common neighbor (2-ring).
-priv fn XpbdWorld.are_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
-    if w.particles[i].body != w.particles[j].body { return false }
-    let i_lo = w.adj_offsets[i].to_u64()
-    let i_hi = w.adj_offsets[i + 1].to_u64()
-    let j_lo = w.adj_offsets[j].to_u64()
-    let j_hi = w.adj_offsets[j + 1].to_u64()
-    let ju = j.to_u32()
-    let a = i_lo
-    let b = j_lo
-    while a < i_hi {
-        let na = w.adj_neighbors[a]
-        if na == ju { return true }
-        while b < j_hi && w.adj_neighbors[b] < na { b += 1 }
-        if b < j_hi && w.adj_neighbors[b] == na { return true }
-        a += 1
-    }
-    false
-}
-
-@inline
-@overflow(wrap)
-priv fn spatial_hash_cell(ix: i32, iy: i32, iz: i32, mask: u64) -> u64 {
-    let hx = (ix.to_i64() + 2000000i64).to_u64() * 92837111u64
-    let hy = (iy.to_i64() + 2000000i64).to_u64() * 689287499u64
-    let hz = (iz.to_i64() + 2000000i64).to_u64() * 283923481u64
-    (hx ^ hy ^ hz) & mask
-}
-
-@inline
-priv fn spatial_cell_coord(v: f32, inv_cell: f32) -> i32 {
-    let s = clamp_f32(std.f32.floor(v * inv_cell), -1000000.0, 1000000.0)
-    s.to_i64().to_i32()
-}
-
-/// Deterministic counting-sort spatial-hash particle-thickness self-collision.
-priv fn solve_xpbd_self(mut w: XpbdWorld) -> u32 {
-    let n = w.particles.len()
-    if n < 2 { return 0 }
-    let max_r: f32 = 0.0
-    for i in 0..n {
-        let r = w.particles[i].radius
-        if r > max_r { max_r = r }
-    }
-    if !(max_r > 1.0e-6) { return 0 }
-    if w.topo_dirty { w.rebuild_adjacency() }
-
-    let cell = std.num.max<f32>(2.0 * max_r, 1.0e-4)
-    let inv_cell = 1.0 / cell
-    let table_size: u64 = 64
-    while table_size < n * 2 && table_size < 65536 { table_size *= 2 }
-    let mask = table_size - 1
-
-    let cx = Vec.filled<i32>(n, 0)
-    let cy = Vec.filled<i32>(n, 0)
-    let cz = Vec.filled<i32>(n, 0)
-    let counts = Vec.filled<u32>(table_size + 1, 0)
-    for i in 0..n {
-        let p = w.particles[i]
-        if !(p.radius > 0.0) { continue }
-        let ix = spatial_cell_coord(p.pos.x, inv_cell)
-        let iy = spatial_cell_coord(p.pos.y, inv_cell)
-        let iz = spatial_cell_coord(p.pos.z, inv_cell)
-        cx[i] = ix; cy[i] = iy; cz[i] = iz
-        let h = spatial_hash_cell(ix, iy, iz, mask)
-        counts[h] += 1
-    }
-    let start: u32 = 0
-    for b in 0..table_size {
-        let c = counts[b]
-        counts[b] = start
-        start += c
-    }
-    counts[table_size] = start
-    let entries = Vec.filled<u32>(start.to_u64(), 0)
-    let cursor = counts.clone()
-    for i in 0..n {
-        if !(w.particles[i].radius > 0.0) { continue }
-        let h = spatial_hash_cell(cx[i], cy[i], cz[i], mask)
-        entries[cursor[h].to_u64()] = i.to_u32()
-        cursor[h] += 1
-    }
-
-    let mu = std.num.max<f32>(w.cfg.self_friction, 0.0)
-    let hits: u32 = 0
-    for i in 0..n {
-        let ri = w.particles[i].radius
-        if !(ri > 0.0) { continue }
-        let ix = cx[i]; let iy = cy[i]; let iz = cz[i]
-        let dx: i32 = -1
-        while dx <= 1 {
-            let nx = ix + dx
-            let dy: i32 = -1
-            while dy <= 1 {
-                let ny = iy + dy
-                let dz: i32 = -1
-                while dz <= 1 {
-                    let nz = iz + dz
-                    let h = spatial_hash_cell(nx, ny, nz, mask)
-                    let lo = counts[h].to_u64()
-                    let hi = counts[h + 1].to_u64()
-                    for e in lo..hi {
-                        let j = entries[e].to_u64()
-                        if j <= i { continue }
-                        if cx[j] != nx || cy[j] != ny || cz[j] != nz { continue }
-                        if w.resolve_self_pair(i, j, mu) { hits += 1 }
-                    }
-                    dz += 1
-                }
-                dy += 1
+            let tri_hits = w.solve_cloth_tris_against(frame, c.shape, ext, false)
+            hits += tri_hits
+            if tri_hits > 0 {
+                hits += w.solve_cloth_tris_against(frame, c.shape, ext, true)
             }
-            dx += 1
         }
     }
     hits
-}
-
-priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, mu: f32) -> bool {
-    let pi = w.particles[i]
-    let pj = w.particles[j]
-    let w_sum = pi.inv_mass + pj.inv_mass
-    if !(w_sum > 0.0) { return false }
-    let min_d = pi.radius + pj.radius
-    let diff = pj.pos.sub(pi.pos)
-    let d2 = diff.dot(diff)
-    if !(d2 < min_d * min_d) || !std.f32.is_finite(d2) { return false }
-    if w.are_near_neighbors(i, j) { return false }
-
-    let d = std.f32.sqrt(d2)
-    let n = if d > 1.0e-7 { diff.mul(1.0 / d) } else { v3(0.0, 1.0, 0.0) }
-    let pen = min_d - d
-    let inv_w = 1.0 / w_sum
-    let fi = pi.inv_mass * inv_w
-    let fj = pj.inv_mass * inv_w
-    let pos_i = pi.pos.sub(n.mul(pen * fi))
-    let pos_j = pj.pos.add(n.mul(pen * fj))
-
-    if mu > 0.0 {
-        let dx_rel = pos_j.sub(pj.prev).sub(pos_i.sub(pi.prev))
-        let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
-        let tl = dx_t.length()
-        if tl > 1.0e-9 {
-            let s = std.num.min<f32>(mu * pen / tl, 1.0)
-            pos_i = pos_i.add(dx_t.mul(s * fi))
-            pos_j = pos_j.sub(dx_t.mul(s * fj))
-        }
-    }
-    w.particles[i].pos = pos_i
-    w.particles[j].pos = pos_j
-    true
-}
-
-/// Deterministic smooth turbulent wind velocity at `(pos, t)`.
-@inline
-priv fn XpbdWorld.wind_at(w: XpbdWorld, pos: V3, t: f32) -> V3 {
-    let base = w.wind.velocity
-    let amp = w.wind.gust_strength
-    if !(amp > 1.0e-6) { return base }
-    let k = std.num.max<f32>(w.wind.gust_scale, 0.01)
-    let omega = 6.2831853 * std.num.max<f32>(w.wind.gust_frequency_hz, 0.01)
-    let phase = ((w.cfg.seed & 0xffffu64).to_f32()) * 0.0000958738
-    let gx = std.f32.sin(pos.x * k * 1.13 + pos.z * k * 0.71 - t * omega + phase) * 0.65 +
-             std.f32.cos(pos.y * k * 1.79 + t * omega * 1.61 + phase * 1.7) * 0.35
-    let gy = std.f32.sin(pos.x * k * 0.93 - pos.y * k * 1.37 + t * omega * 1.29 + phase * 2.3) * 0.55 +
-             std.f32.cos(pos.z * k * 1.91 - t * omega * 0.83 + phase) * 0.45
-    let gz = std.f32.cos(pos.x * k * 1.41 + pos.y * k * 0.89 - t * omega * 1.17 + phase * 3.1) * 0.60 +
-             std.f32.sin(pos.z * k * 1.63 + t * omega * 1.93 + phase * 0.7) * 0.40
-    base.add(v3(gx * amp, gy * amp, gz * amp))
-}
-
-/// Apply per-triangle aerodynamic drag & flat-plate lift, plus rod-segment drag.
-priv fn apply_xpbd_aero(mut w: XpbdWorld, h: f32) {
-    let rho = w.cfg.air_density
-    if !(rho > 0.0) { return }
-    let has_wind = w.wind.velocity.dot(w.wind.velocity) > 1.0e-10 || w.wind.gust_strength > 1.0e-6
-    let t = w.time_s
-    let third = 1.0 / 3.0
-    let max_dv = std.num.max<f32>(w.cfg.max_speed * 0.25, 1.0)
-
-    for i in 0..w.tris.len() {
-        let tr = w.tris[i]
-        if !tr.aero { continue }
-        let br = w.bodies[tr.body.to_u64()]
-        if !(br.drag > 0.0) && !(br.lift > 0.0) { continue }
-        let ia = tr.a.to_u64()
-        let ib = tr.b.to_u64()
-        let ic = tr.c.to_u64()
-        let pa = w.particles[ia]
-        let pb = w.particles[ib]
-        let pc = w.particles[ic]
-        if !(pa.inv_mass + pb.inv_mass + pc.inv_mass > 0.0) { continue }
-
-        let v_tri = pa.vel.add(pb.vel).add(pc.vel).mul(third)
-        let v_air = if has_wind {
-            w.wind_at(pa.pos.add(pb.pos).add(pc.pos).mul(third), t)
-        } else {
-            v3(0.0, 0.0, 0.0)
-        }
-        let v_rel = v_tri.sub(v_air)
-        let speed = v_rel.length()
-        if !(speed > 1.0e-5) || !std.f32.is_finite(speed) { continue }
-
-        let cr = pb.pos.sub(pa.pos).cross(pc.pos.sub(pa.pos))
-        let area2 = cr.length()
-        if !(area2 > 1.0e-10) || !std.f32.is_finite(area2) { continue }
-        let area = 0.5 * area2
-        let n = cr.mul(1.0 / area2)
-        let v_dir = v_rel.mul(1.0 / speed)
-        let cos_a = n.dot(v_dir)
-        if cos_a < 0.0 {
-            n = n.mul(-1.0)
-            cos_a = -cos_a
-        }
-        let q = 0.5 * rho * speed * speed
-        let f_drag = v_dir.mul(-q * br.drag * area * (cos_a + 0.05))
-        let lift_vec = n.sub(v_dir.mul(cos_a))
-        let f_lift = lift_vec.mul(-q * br.lift * area * cos_a)
-        let imp = f_drag.add(f_lift).mul(h * third)
-        let cap = std.num.min<f32>(0.5 * speed, max_dv)
-
-        if pa.inv_mass > 0.0 {
-            w.particles[ia].vel = pa.vel.add(vector_clamp_len(imp.mul(pa.inv_mass), cap))
-        }
-        if pb.inv_mass > 0.0 {
-            w.particles[ib].vel = pb.vel.add(vector_clamp_len(imp.mul(pb.inv_mass), cap))
-        }
-        if pc.inv_mass > 0.0 {
-            w.particles[ic].vel = pc.vel.add(vector_clamp_len(imp.mul(pc.inv_mass), cap))
-        }
-    }
-
-    for i in 0..w.rod_segs.len() {
-        let seg = w.rod_segs[i]
-        let br = w.bodies[seg.body.to_u64()]
-        if !(br.drag > 0.0) { continue }
-        let ia = seg.a.to_u64()
-        let ib = seg.b.to_u64()
-        let pa = w.particles[ia]
-        let pb = w.particles[ib]
-        if !(pa.inv_mass + pb.inv_mass > 0.0) { continue }
-        let v_seg = pa.vel.add(pb.vel).mul(0.5)
-        let v_air = if has_wind { w.wind_at(pa.pos.add(pb.pos).mul(0.5), t) } else { v3(0.0, 0.0, 0.0) }
-        let v_rel = v_seg.sub(v_air)
-        let speed = v_rel.length()
-        if !(speed > 1.0e-5) || !std.f32.is_finite(speed) { continue }
-        let area = 2.0 * br.rod_radius * seg.rest_len
-        let imp = v_rel.mul(-0.25 * rho * br.drag * area * speed * h)
-        let cap = std.num.min<f32>(0.5 * speed, max_dv)
-        if pa.inv_mass > 0.0 {
-            w.particles[ia].vel = pa.vel.add(vector_clamp_len(imp.mul(pa.inv_mass), cap))
-        }
-        if pb.inv_mass > 0.0 {
-            w.particles[ib].vel = pb.vel.add(vector_clamp_len(imp.mul(pb.inv_mass), cap))
-        }
-    }
 }

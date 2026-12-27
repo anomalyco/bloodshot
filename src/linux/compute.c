@@ -24,15 +24,32 @@ static void finish(Wait *w,bool ok,WGPUStringView msg,const char *reason) {
   if (!ok) explain(w->gpu,msg,reason);
   atomic_store_explicit(&w->done,true,memory_order_release);
 }
+static bool is_lost(Compute *gpu);
 static bool wait(Wait *w) {
   while (!atomic_load_explicit(&w->done,memory_order_acquire)) {
     if (w->poll) wgpuDevicePoll(w->gpu->device,true,NULL);
     if (w->gpu->instance) wgpuInstanceProcessEvents(w->gpu->instance);
   }
-  return w->ok;
+  return w->ok && !is_lost(w->gpu);
 }
 #ifndef _WIN32
 #include "compute_instance.h"
+typedef struct {
+  Compute gpu;
+  atomic_int lost; // 0 = live, 1 = recording message, 2 = latched
+  char lost_msg[sizeof ((Compute *)0)->error];
+} ComputeSlot;
+static _Thread_local ComputeSlot tls_compute;
+static bool is_lost(Compute *gpu) {
+  if (gpu!=&tls_compute.gpu) return false;
+  int st=atomic_load_explicit(&tls_compute.lost,memory_order_acquire);
+  if (!st) return false;
+  if (st==2 && tls_compute.lost_msg[0])
+    memcpy(gpu->error,tls_compute.lost_msg,sizeof gpu->error);
+  else if (!gpu->error[0])
+    strcpy(gpu->error,"wgpu compute device lost");
+  return true;
+}
 static void adapter(WGPURequestAdapterStatus st,WGPUAdapter a,WGPUStringView msg,void *ctx,void *) {
   Wait *w=ctx;
   w->adapter=a;
@@ -45,38 +62,69 @@ static void device(WGPURequestDeviceStatus st,WGPUDevice d,WGPUStringView msg,vo
   else if (d) wgpuDeviceRelease(d);
   finish(w,ok,msg,"cannot create Vulkan compute device: ");
 }
+static void device_lost(WGPUDevice const *,WGPUDeviceLostReason reason,WGPUStringView m,void *ctx,void *) {
+  if (reason==WGPUDeviceLostReason_Destroyed ||
+      reason==WGPUDeviceLostReason_CallbackCancelled ||
+      reason==WGPUDeviceLostReason_FailedCreation)
+    return;
+  ComputeSlot *slot=ctx;
+  if (!slot) return;
+  int expected=0;
+  if (!atomic_compare_exchange_strong_explicit(&slot->lost,&expected,1,memory_order_acq_rel,memory_order_acquire))
+    return;
+  const char *prefix="wgpu compute device lost";
+  size_t len=m.data ? (m.length==WGPU_STRLEN ? strlen(m.data) : m.length) : 0;
+  if (len) {
+    size_t max_msg=sizeof slot->lost_msg-strlen(prefix)-3;
+    if (len>max_msg) len=max_msg;
+    snprintf(slot->lost_msg,sizeof slot->lost_msg,"%s: %.*s",prefix,(int)len,m.data);
+  } else {
+    snprintf(slot->lost_msg,sizeof slot->lost_msg,"%s (reason=%u)",prefix,(unsigned)reason);
+  }
+  fprintf(stderr,"%s\n",slot->lost_msg);
+  atomic_store_explicit(&slot->lost,2,memory_order_release);
+}
 static void uncaptured(WGPUDevice const *,WGPUErrorType,WGPUStringView m,void *,void *) {
   fprintf(stderr,"wgpu compute: %.*s\n",(int)m.length,m.data ? m.data : "");
 }
 Compute *bs_compute(void) {
-  static _Thread_local Compute g;
-  if (g.device) { g.error[0]=0; return &g; }
-  if (g.error[0]) return &g;
+  Compute *g=&tls_compute.gpu;
+  if (is_lost(g)) {
+    if (g->queue) { wgpuQueueRelease(g->queue); g->queue=NULL; }
+    if (g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
+    if (g->instance) { wgpuInstanceRelease(g->instance); g->instance=NULL; }
+    return g;
+  }
+  if (g->device) { g->error[0]=0; return g; }
+  if (g->error[0]) return g;
   WGPUInstanceDescriptor desc;
   WGPUInstanceExtras extras;
   bs_configure_compute_instance(&desc,&extras,getenv("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER"));
-  g.instance=wgpuCreateInstance(&desc);
-  if (!g.instance) { strcpy(g.error,"cannot initialize wgpu"); return &g; }
+  g->instance=wgpuCreateInstance(&desc);
+  if (!g->instance) { strcpy(g->error,"cannot initialize wgpu"); return g; }
   WGPURequestAdapterOptions options=WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
   options.backendType=WGPUBackendType_Vulkan;
-  Wait w={.gpu=&g};
+  Wait w={.gpu=g};
   WGPURequestAdapterCallbackInfo acb=WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
   acb.mode=WGPUCallbackMode_AllowSpontaneous;
   acb.callback=adapter; acb.userdata1=&w;
-  wgpuInstanceRequestAdapter(g.instance,&options,acb);
+  wgpuInstanceRequestAdapter(g->instance,&options,acb);
   if (!wait(&w)) goto done;
   WGPUAdapterInfo info=WGPU_ADAPTER_INFO_INIT;
   if (wgpuAdapterGetInfo(w.adapter,&info)==WGPUStatus_Success) {
-    g.software=info.adapterType==WGPUAdapterType_CPU;
-    snprintf(g.adapter,sizeof g.adapter,"%s %.*s (%.*s), type=%u%s",
+    g->software=info.adapterType==WGPUAdapterType_CPU;
+    snprintf(g->adapter,sizeof g->adapter,"%s %.*s (%.*s), type=%u%s",
              info.backendType==WGPUBackendType_Vulkan ? "Vulkan" : "wgpu",
              (int)info.device.length,info.device.data ? info.device.data : "",
              (int)info.description.length,info.description.data ? info.description.data : "",
-             info.adapterType,g.software ? " CPU" : "");
+             info.adapterType,g->software ? " CPU" : "");
     wgpuAdapterInfoFreeMembers(info);
-    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: %s\n",g.adapter);
-  } else g.software=true;
+    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: %s\n",g->adapter);
+  } else g->software=true;
   WGPUDeviceDescriptor dd=WGPU_DEVICE_DESCRIPTOR_INIT;
+  dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
+  dd.deviceLostCallbackInfo.callback=device_lost;
+  dd.deviceLostCallbackInfo.userdata1=&tls_compute;
   dd.uncapturedErrorCallbackInfo.callback=uncaptured;
   WGPURequestDeviceCallbackInfo dcb=WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
   dcb.mode=WGPUCallbackMode_AllowSpontaneous;
@@ -84,28 +132,32 @@ Compute *bs_compute(void) {
   w.done=false;
   wgpuAdapterRequestDevice(w.adapter,&dd,dcb);
   if (wait(&w)) {
-    g.queue=wgpuDeviceGetQueue(g.device);
-    if (!g.queue) {
-      wgpuDeviceRelease(g.device);
-      g.device=NULL;
-      strcpy(g.error,"cannot create Vulkan compute queue");
+    g->queue=wgpuDeviceGetQueue(g->device);
+    if (!g->queue) {
+      wgpuDeviceRelease(g->device);
+      g->device=NULL;
+      strcpy(g->error,"cannot create Vulkan compute queue");
     }
   }
 done:
+  if (is_lost(g) && g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
   if (w.adapter) wgpuAdapterRelease(w.adapter);
-  if (!g.device && g.instance) { wgpuInstanceRelease(g.instance); g.instance=NULL; }
-  return &g;
+  if (!g->device && g->instance) { wgpuInstanceRelease(g->instance); g->instance=NULL; }
+  return g;
 }
-
+#else
+static bool is_lost(Compute *) { return false; }
 #endif
 static void checked(WGPUPopErrorScopeStatus status,WGPUErrorType type,WGPUStringView m,void *ctx,void *) {
   finish(ctx,status==WGPUPopErrorScopeStatus_Success && type==WGPUErrorType_NoError,m,"wgpu: ");
 }
 void bs_push(Compute *gpu) {
+  if (!gpu || !gpu->device || is_lost(gpu)) return;
   wgpuDevicePushErrorScope(gpu->device,WGPUErrorFilter_OutOfMemory);
   wgpuDevicePushErrorScope(gpu->device,WGPUErrorFilter_Validation);
 }
 bool bs_pop(Compute *gpu) {
+  if (!gpu || !gpu->device || is_lost(gpu)) return false;
   bool ok=true;
   for (int j=0;j<2;j++) {
     Wait w={.gpu=gpu,.poll=!gpu->instance};
@@ -115,9 +167,10 @@ bool bs_pop(Compute *gpu) {
     wgpuDevicePopErrorScope(gpu->device,cb);
     if (!wait(&w)) ok=false;
   }
-  return ok;
+  return ok && !is_lost(gpu);
 }
 WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry) {
+  if (!gpu || !gpu->device || is_lost(gpu)) return NULL;
   bs_push(gpu);
   WGPUShaderModule m=wgpuDeviceCreateShaderModule(gpu->device,md);
   if (!bs_pop(gpu) || !m) { if (m) wgpuShaderModuleRelease(m); return NULL; }
@@ -142,6 +195,7 @@ void bs_release(Storage *b) {
   *b=(Storage){0};
 }
 bool bs_reserve(Compute *gpu,Storage *buf,size_t n,WGPUBufferUsage usage) {
+  if (!gpu || !gpu->device || is_lost(gpu)) return false;
   if (!n || n>BS_STORAGE_LIMIT || (n&3)) {
     strcpy(gpu->error,"wgpu storage buffer outside aligned 128 MiB limit");
     return false;
@@ -157,7 +211,7 @@ bool bs_reserve(Compute *gpu,Storage *buf,size_t n,WGPUBufferUsage usage) {
   return true;
 }
 bool bs_upload(Compute *gpu,Storage *b,const void *data,size_t n) {
-  if (!bs_reserve(gpu,b,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst)) return false;
+  if (!bs_reserve(gpu,b,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst) || !gpu->queue) return false;
   wgpuQueueWriteBuffer(gpu->queue,b->handle,0,data,n);
   return true;
 }
@@ -173,7 +227,7 @@ bool bs_dispatch_mask(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline pi
 }
 bool bs_dispatch_inputs(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline pipe,
                         const Binding *args,unsigned mask,const Extras *extra,unsigned nx,unsigned ny,unsigned nz) {
-  if (!gpu || !pipe || !enc || (mask&~511u) || (mask && !args) || !nx || !ny || !nz || nx>65535 || ny>65535 || nz>65535)
+  if (!gpu || !gpu->device || is_lost(gpu) || !pipe || !enc || (mask&~511u) || (mask && !args) || !nx || !ny || !nz || nx>65535 || ny>65535 || nz>65535)
     return false;
   WGPUBindGroupEntry entries[15];
   unsigned count=0;
@@ -215,7 +269,7 @@ static void mapped(WGPUMapAsyncStatus status,WGPUStringView msg,void *ctx,void *
 }
 bool bs_read_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging,void *result,
                   size_t row_bytes,size_t x_off,size_t y_off,size_t copy_bytes,unsigned rows) {
-  if (!g || !enc || !result || !rows || (copy_bytes&3) || (x_off&3) || (row_bytes&3) ||
+  if (!g || !g->device || !g->queue || is_lost(g) || !enc || !result || !rows || (copy_bytes&3) || (x_off&3) || (row_bytes&3) ||
       copy_bytes>row_bytes || x_off>row_bytes-copy_bytes) return false;
   if (copy_bytes && (size_t)rows>SIZE_MAX/copy_bytes) return false;
   size_t total=(size_t)rows*copy_bytes;
