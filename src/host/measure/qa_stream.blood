@@ -1,0 +1,473 @@
+/// Streaming picture-QA helpers for `qa`: `--video` decoding via `VideoSource`, `--flash-map`
+/// heatmap PNGs, and `--flash-trace` per-cell luminance logs.
+/// All items stay `priv` inside `namespace bloodshot`.
+namespace bloodshot
+
+priv const FLASH_MAP_MAX_DIM: u64 = 640
+
+/// Summary of a written `--flash-map` heatmap PNG and its hottest analysis cell.
+priv struct FlashMapReport {
+    path: str
+    width: u32
+    height: u32
+    grid_w: u32
+    grid_h: u32
+    max_x: u32
+    max_y: u32
+    max_peak: u32
+    max_gen: u32
+    max_red: u32
+    max_bbox: QaBounds
+}
+
+/// Summary of a `--flash-trace x,y` per-frame cell trace.
+priv struct FlashTraceReport {
+    cell_x: u32
+    cell_y: u32
+    grid_w: u32
+    grid_h: u32
+    bbox: QaBounds
+    peak_gen: u32
+    peak_red: u32
+    samples: Vec<FlashTraceSample>
+}
+
+/// Shared picture-stream output collected from either `--frames` or `--video`.
+priv struct PictureStreamOutput {
+    report: PictureQaReport
+    fps: f64
+    lumas: Vec<f64>
+    mads: Vec<f64>
+    flash_map: Option<FlashMapReport>
+    flash_trace: Option<FlashTraceReport>
+    seam_json: str
+    seam_text: str
+    flicker: Option<QaFlickerSummary>
+}
+
+priv fn finite_json_num(v: f64, decimals: u32) -> str {
+    if std.f64.is_finite(v) { ff(v, decimals) } else { "null" }
+}
+
+/// Parses `--flash-trace x,y` as 0-based unsigned analysis-cell coordinates.
+priv fn parse_flash_trace_arg(raw: str) -> (u32, u32) fails { Error } {
+    let parts = raw.split(",")
+    if parts.len() != 2 {
+        fail err(ErrorKind.Cli, "invalid --flash-trace '$raw': expected x,y cell coordinates")
+    }
+    let x = parse_u32(parts[0].trim(), "--flash-trace")?
+    let y = parse_u32(parts[1].trim(), "--flash-trace")?
+    (x, y)
+}
+
+/// Maps a cell's peak flash-pairs/s to an RGB8 heatmap color:
+/// 0 = black, 1-2 = cool blue/cyan, 3 = amber, 4+ = bright red to white.
+priv fn flash_heat_rgb(rate: u32) -> (u8, u8, u8) {
+    if rate == 0u32 { (0u8, 0u8, 0u8) }
+    else if rate == 1u32 { (30u8, 100u8, 210u8) }
+    else if rate == 2u32 { (40u8, 200u8, 220u8) }
+    else if rate == 3u32 { (235u8, 165u8, 20u8) }
+    else if rate == 4u32 { (245u8, 35u8, 30u8) }
+    else if rate == 5u32 { (255u8, 120u8, 100u8) }
+    else { (255u8, 255u8, 255u8) }
+}
+
+/// Computes aspect-preserving heatmap PNG dimensions, never smaller than the analysis grid.
+priv fn flash_map_dims(width: u32, height: u32, grid_w: u32, grid_h: u32) -> (u32, u32) {
+    let wu = std.num.max<u64>(1, width.to_u64())
+    let hu = std.num.max<u64>(1, height.to_u64())
+    let gw = std.num.max<u64>(1, grid_w.to_u64())
+    let gh = std.num.max<u64>(1, grid_h.to_u64())
+    let (sw, sh) = if wu <= FLASH_MAP_MAX_DIM && hu <= FLASH_MAP_MAX_DIM {
+        (wu, hu)
+    } else if wu >= hu {
+        (FLASH_MAP_MAX_DIM, std.num.max<u64>(1, (hu * FLASH_MAP_MAX_DIM + wu / 2) / wu))
+    } else {
+        (std.num.max<u64>(1, (wu * FLASH_MAP_MAX_DIM + hu / 2) / hu), FLASH_MAP_MAX_DIM)
+    }
+    (std.num.max<u64>(sw, gw).to_u32(), std.num.max<u64>(sh, gh).to_u32())
+}
+
+/// Renders and writes the `--flash-map` PNG using the pure-Blood PNG encoder.
+priv fn write_flash_map_png(path: str, peaks: FlashCellPeaks) -> FlashMapReport
+    needs { std.sys.Fs } fails { Error } {
+    let gw = peaks.grid_w.to_u64()
+    let gh = peaks.grid_h.to_u64()
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let max_peak: u32 = 0u32
+    let max_gen: u32 = 0u32
+    let max_red: u32 = 0u32
+    for gy in 0..gh {
+        let row = gy * gw
+        for gx in 0..gw {
+            let c = row + gx
+            let g = peaks.gen_peaks[c]
+            let r = peaks.red_peaks[c]
+            let p = if g >= r { g } else { r }
+            if p > max_peak {
+                max_peak = p
+                max_gen = g
+                max_red = r
+                max_x = gx
+                max_y = gy
+            }
+        }
+    }
+    let (out_w, out_h) = flash_map_dims(peaks.width, peaks.height, peaks.grid_w, peaks.grid_h)
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    let rgb: Vec<u8> = Vec.filled(ow * oh * 3, 0u8)
+    for py in 0..oh {
+        let gy = std.num.min<u64>((py * gh) / oh, gh - 1)
+        let grow = gy * gw
+        let prow = py * ow
+        for px in 0..ow {
+            let gx = std.num.min<u64>((px * gw) / ow, gw - 1)
+            let c = grow + gx
+            let g = peaks.gen_peaks[c]
+            let r = peaks.red_peaks[c]
+            let p = if g >= r { g } else { r }
+            let (cr, cg, cb) = flash_heat_rgb(p)
+            let off = (prow + px) * 3
+            rgb[off] = cr
+            rgb[off + 1] = cg
+            rgb[off + 2] = cb
+        }
+    }
+    save_rgb_png(path, bloodshot.measure.RgbImage { width: out_w, height: out_h, rgb: move rgb })?
+    let max_bbox = cell_box_to_px(
+        CellBox { x0: max_x, y0: max_y, x1: max_x, y1: max_y },
+        CellGrid { gw, gh, width: peaks.width, height: peaks.height },
+    )
+    FlashMapReport {
+        path: path.clone(),
+        width: out_w,
+        height: out_h,
+        grid_w: peaks.grid_w,
+        grid_h: peaks.grid_h,
+        max_x: max_x.to_u32(),
+        max_y: max_y.to_u32(),
+        max_peak,
+        max_gen,
+        max_red,
+        max_bbox,
+    }
+}
+
+priv fn flash_map_json(r: FlashMapReport) -> str {
+    let b = r.max_bbox
+    let s: str = "{\"path\":${std.json.encode(r.path)},\"width\":${r.width},\"height\":${r.height}"
+    s.push(",\"grid_w\":${r.grid_w},\"grid_h\":${r.grid_h}")
+    s.push(",\"max_cell\":{\"x\":${r.max_x},\"y\":${r.max_y}")
+    s.push(",\"peak_flashes_per_s\":${r.max_peak},\"general_flashes_per_s\":${r.max_gen}")
+    s.push(",\"red_flashes_per_s\":${r.max_red}")
+    s.push(",\"bbox\":{\"x\":${b.x},\"y\":${b.y},\"w\":${b.w},\"h\":${b.h}}}}")
+    s
+}
+
+priv fn flash_map_summary(r: FlashMapReport) -> str {
+    let b = r.max_bbox
+    let s: str = "flash_map: ${r.path} (${r.width}x${r.height}, grid ${r.grid_w}x${r.grid_h})"
+    s.push(" max_cell=(${r.max_x},${r.max_y}) peak=${r.max_peak}/s")
+    s.push(" (gen ${r.max_gen}/s, red ${r.max_red}/s) bbox=(${b.x},${b.y},${b.w},${b.h})")
+    s
+}
+
+priv fn push_one_transition(mut s: str, mut first: bool, label: str, quoted: bool) {
+    if !first { s.push(",") }
+    if quoted { s.push("\"$label\"") } else { s.push(label) }
+    first = false
+}
+
+priv fn push_transition_labels(mut s: str, bits: u8, quoted: bool) {
+    let first = true
+    if (bits & FLASH_BIT_GEN_UP) != 0u8 { push_one_transition(mut s, mut first, "gen_up", quoted) }
+    if (bits & FLASH_BIT_GEN_DN) != 0u8 { push_one_transition(mut s, mut first, "gen_down", quoted) }
+    if (bits & FLASH_BIT_RED_UP) != 0u8 { push_one_transition(mut s, mut first, "red_up", quoted) }
+    if (bits & FLASH_BIT_RED_DN) != 0u8 { push_one_transition(mut s, mut first, "red_down", quoted) }
+}
+
+priv fn build_flash_trace(sc: PictureQaScanner, cx: u32, cy: u32) -> FlashTraceReport {
+    let (gw, gh) = scanner_grid_size(sc)
+    let samples = scanner_flash_trace_samples(sc)
+    let peak_gen: u32 = 0u32
+    let peak_red: u32 = 0u32
+    for i in 0..samples.len() {
+        if samples[i].gen_rate > peak_gen { peak_gen = samples[i].gen_rate }
+        if samples[i].red_rate > peak_red { peak_red = samples[i].red_rate }
+    }
+    FlashTraceReport {
+        cell_x: cx,
+        cell_y: cy,
+        grid_w: gw,
+        grid_h: gh,
+        bbox: scanner_cell_bounds(sc, cx, cy),
+        peak_gen,
+        peak_red,
+        samples: move samples,
+    }
+}
+
+priv fn flash_trace_json(r: FlashTraceReport) -> str {
+    let b = r.bbox
+    let s: str = "{\"cell\":{\"x\":${r.cell_x},\"y\":${r.cell_y}}"
+    s.push(",\"grid_w\":${r.grid_w},\"grid_h\":${r.grid_h}")
+    s.push(",\"bbox\":{\"x\":${b.x},\"y\":${b.y},\"w\":${b.w},\"h\":${b.h}}")
+    s.push(",\"peak_general_flashes_per_s\":${r.peak_gen},\"peak_red_flashes_per_s\":${r.peak_red}")
+    s.push(",\"frames\":[")
+    for i in 0..r.samples.len() {
+        if i > 0 { s.push(",") }
+        let sp = r.samples[i]
+        s.push("{\"frame\":${sp.frame},\"luma\":${finite_json_num(sp.luma.to_f64(), 5u32)}")
+        s.push(",\"red_value\":${finite_json_num(sp.red_value.to_f64(), 2u32)},\"red_sat\":${sp.red_sat}")
+        s.push(",\"gen_rate\":${sp.gen_rate},\"red_rate\":${sp.red_rate},\"transitions\":[")
+        push_transition_labels(mut s, sp.bits, true)
+        s.push("]}")
+    }
+    s.push("]}")
+    s
+}
+
+priv fn flash_trace_summary(r: FlashTraceReport) -> str {
+    let b = r.bbox
+    let s: str = "flash_trace: cell=(${r.cell_x},${r.cell_y}) grid=${r.grid_w}x${r.grid_h}"
+    s.push(" bbox=(${b.x},${b.y},${b.w},${b.h}) peak=(gen ${r.peak_gen}/s, red ${r.peak_red}/s)")
+    for i in 0..r.samples.len() {
+        let sp = r.samples[i]
+        s.push("\n  f${sp.frame} luma=${finite_json_num(sp.luma.to_f64(), 5u32)}")
+        s.push(" gen=${sp.gen_rate}/s red=${sp.red_rate}/s")
+        if sp.bits != 0u8 {
+            s.push(" [")
+            push_transition_labels(mut s, sp.bits, false)
+            s.push("]")
+        }
+    }
+    s
+}
+
+priv fn init_picture_scanner(
+    width: u32, height: u32, fps: f64, opts: QaCliOptions,
+) -> PictureQaScanner fails { Error } {
+    let sc = PictureQaScanner.new(width, height, fps, opts.pcfg)
+    if opts.flash_map_out.len() > 0 {
+        scanner_enable_flash_map(mut sc)
+    }
+    if opts.flash_trace_cell is .Some((cx, cy)) {
+        if !scanner_enable_flash_trace(mut sc, cx, cy) {
+            let (gw, gh) = scanner_grid_size(sc)
+            fail err(
+                ErrorKind.Cli,
+                "--flash-trace cell ($cx,$cy) out of bounds for ${gw}x${gh} analysis grid (frame ${width}x${height})",
+            )
+        }
+    }
+    sc
+}
+
+priv fn finish_flash_diagnostics(
+    sc: PictureQaScanner, opts: QaCliOptions,
+) -> (Option<FlashMapReport>, Option<FlashTraceReport>) needs { std.sys.Fs } fails { Error } {
+    let fmap: Option<FlashMapReport> = if opts.flash_map_out.len() > 0 {
+        .Some(write_flash_map_png(opts.flash_map_out, scanner_flash_cell_peaks(sc))?)
+    } else {
+        .None
+    }
+    let ftrace: Option<FlashTraceReport> = match opts.flash_trace_cell {
+        .Some((cx, cy)) => .Some(build_flash_trace(sc, cx, cy))
+        .None => .None
+    }
+    (fmap, ftrace)
+}
+
+priv fn bgra_to_rgb_into(bgra: [u8], mut rgb: Vec<u8>, pixels: u64) {
+    for i in 0..pixels {
+        let so = i * 4
+        let doff = i * 3
+        rgb[doff] = bgra[so + 2]
+        rgb[doff + 1] = bgra[so + 1]
+        rgb[doff + 2] = bgra[so]
+    }
+}
+
+priv fn bgra_to_rgba_vec(bgra: [u8], pixels: u64) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.filled(pixels * 4, 255u8)
+    for i in 0..pixels {
+        let o = i * 4
+        rgba[o] = bgra[o + 2]
+        rgba[o + 1] = bgra[o + 1]
+        rgba[o + 2] = bgra[o]
+        rgba[o + 3] = bgra[o + 3]
+    }
+    rgba
+}
+
+priv fn build_flicker_options(opts: QaCliOptions) -> FlickerScanOptions
+    needs { std.sys.Fs } fails { Error } {
+    let base_shimmer: Option<f64> = if opts.baseline_path.len() > 0 {
+        .Some(load_flicker_baseline(opts.baseline_path)?)
+    } else {
+        .None
+    }
+    FlickerScanOptions {
+        is_loop: opts.acfg.is_loop,
+        cuts: opts.flicker_cuts.clone(),
+        max_flicker: opts.max_flicker,
+        baseline_shimmer: base_shimmer,
+    }
+}
+
+/// Streams a sorted list of image paths through `PictureQaScanner` (plus optional diagnostics).
+priv fn scan_qa_frame_paths(opts: QaCliOptions) -> PictureStreamOutput
+    needs { std.sys.Fs, Host } fails { Error } {
+    let paths = opts.frame_paths.view_of()
+    let first = load_rgb_image(paths[0])?
+    let w = first.width
+    let h = first.height
+    let sc = init_picture_scanner(w, h, opts.fps, opts)?
+    let want_lumas = opts.cue_specs.len() > 0
+    let want_mads = opts.sync_path.len() > 0
+    let lumas: Vec<f64> = if want_lumas { Vec.with_capacity(paths.len) } else { [] }
+    let mads: Vec<f64> = if want_mads { Vec.with_capacity(paths.len) } else { [] }
+    if want_lumas { lumas.push(qa_mean_luma_rgb(first.rgb.view_of())) }
+    sc.push_rgb(first.rgb.view_of())
+    if want_mads { mads.push(0.0) }
+    for i in 1..paths.len {
+        let img = load_rgb_image(paths[i])?
+        if img.width != w || img.height != h {
+            fail err(ErrorKind.Verify, "frame '${paths[i]}' is ${img.width}x${img.height}, expected ${w}x${h}")
+        }
+        if want_lumas { lumas.push(qa_mean_luma_rgb(img.rgb.view_of())) }
+        sc.push_rgb(img.rgb.view_of())
+        if want_mads { mads.push(scanner_last_frame_mad(sc).to_f64()) }
+    }
+    let report = sc.finish()
+    let (flash_map, flash_trace) = finish_flash_diagnostics(sc, opts)?
+    let seam_json: str = ""
+    let seam_text: str = ""
+    if opts.want_seam {
+        let last_p = opts.frame_paths[opts.frame_paths.len() - 1].clone()
+        let first_p = opts.frame_paths[0].clone()
+        let sr_rep = qa_run_seam_pair(last_p, first_p, opts.seam_out)?
+        seam_json = qa_seam_json(sr_rep, last_p, first_p, opts.seam_out)
+        seam_text = qa_seam_summary("seam", sr_rep, opts.seam_out)
+    }
+    let flicker: Option<QaFlickerSummary> = if opts.want_flicker {
+        .Some(qa_scan_flicker(paths, build_flicker_options(opts)?)?)
+    } else {
+        .None
+    }
+    PictureStreamOutput {
+        report,
+        fps: opts.fps,
+        lumas: move lumas,
+        mads: move mads,
+        flash_map,
+        flash_trace,
+        seam_json,
+        seam_text,
+        flicker,
+    }
+}
+
+/// Streams a video file one frame at a time via `VideoSource` with zero temporary PNG files.
+priv fn scan_qa_video(opts: QaCliOptions) -> PictureStreamOutput
+    needs { std.sys.Fs, Host } fails { Error } {
+    let video = VideoSource.open(opts.video_path)?
+    defer video.close()
+    let info = video.info
+    if info.width == 0u32 || info.height == 0u32 || info.frame_count == 0 {
+        fail err(ErrorKind.Verify, "video '${opts.video_path}' has no decodable frames")
+    }
+    let n = info.frame_count
+    if (opts.want_seam || opts.want_flicker) && n < 2 {
+        fail err(ErrorKind.Cli, "--seam and --flicker require at least 2 frames")
+    }
+    let fps = if opts.has_fps {
+        opts.fps
+    } else if info.fps_num > 0 && info.fps_den > 0 {
+        let v = info.fps_num.to_f64() / info.fps_den.to_f64()
+        if std.f64.is_finite(v) && v > 0.0 { v } else { 60.0 }
+    } else {
+        60.0
+    }
+    let starts_buf: buf<u64> = std.buf.filled<u64>(n, 0)
+    let starts_slice = std.buf.slice_mut<u64>(mut starts_buf, 0, n)
+    let got_starts = Host.video_starts(video.handle, mut starts_slice)
+    if got_starts != n {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot read frame timestamps for '${opts.video_path}'"))
+    }
+    let w = info.width
+    let h = info.height
+    let sc = init_picture_scanner(w, h, fps, opts)?
+    let pixels = w.to_u64() * h.to_u64()
+    let bgra_len = info.frame_bytes()
+    let bgra_buf: buf<u8> = std.buf.filled<u8>(bgra_len, 0u8)
+    let rgb_buf: Vec<u8> = Vec.filled(pixels * 3, 0u8)
+    let want_lumas = opts.cue_specs.len() > 0
+    let want_mads = opts.sync_path.len() > 0
+    let lumas: Vec<f64> = if want_lumas { Vec.with_capacity(n) } else { [] }
+    let mads: Vec<f64> = if want_mads { Vec.with_capacity(n) } else { [] }
+    let fstream: Option<FlickerStream> = if opts.want_flicker {
+        .Some(flicker_stream_new(w, h, n, build_flicker_options(opts)?))
+    } else {
+        .None
+    }
+    let seam_first: Vec<u8> = []
+    let seam_last: Vec<u8> = []
+
+    for i in 0..n {
+        let bgra_slice = std.buf.slice_mut<u8>(mut bgra_buf, 0, bgra_len)
+        let _ = video.frame_bgra(starts_buf.get(i), mut bgra_slice)?
+        bgra_to_rgb_into(bgra_slice, mut rgb_buf, pixels)
+        if want_lumas { lumas.push(qa_mean_luma_rgb(rgb_buf.view_of())) }
+        sc.push_rgb(rgb_buf.view_of())
+        if want_mads { mads.push(if i == 0 { 0.0 } else { scanner_last_frame_mad(sc).to_f64() }) }
+        let need_seam_frame = opts.want_seam && (i == 0 || i + 1 == n)
+        if opts.want_flicker || need_seam_frame {
+            let rgba = bgra_to_rgba_vec(bgra_slice, pixels)
+            if opts.want_seam && i == 0 { seam_first = rgba.clone() }
+            if opts.want_seam && i + 1 == n { seam_last = rgba.clone() }
+            if opts.want_flicker {
+                let taken = std.mem.replace(mut fstream, .None)
+                if taken is .Some(fs) {
+                    let fs_cur = move fs
+                    flicker_stream_push(mut fs_cur, move rgba)
+                    fstream = .Some(move fs_cur)
+                }
+            }
+        }
+    }
+    let report = sc.finish()
+    let (flash_map, flash_trace) = finish_flash_diagnostics(sc, opts)?
+    let seam_json: str = ""
+    let seam_text: str = ""
+    if opts.want_seam {
+        let sr_rep = check_seam_rgba8(seam_last.view_of(), seam_first.view_of(), w, h, 0.0)
+        if opts.seam_out.len() > 0 {
+            qa_save_rgba_png(opts.seam_out, w, h, sr_rep.diff_rgba8.view_of())?
+        }
+        let label_a = "${opts.video_path}#f${n - 1}"
+        let label_b = "${opts.video_path}#f0"
+        seam_json = qa_seam_json(sr_rep, label_a, label_b, opts.seam_out)
+        seam_text = qa_seam_summary("seam", sr_rep, opts.seam_out)
+    }
+    let flicker: Option<QaFlickerSummary> = match move fstream {
+        .Some(fs) => {
+            let fs_mut = move fs
+            .Some(flicker_stream_finish(mut fs_mut))
+        }
+        .None => .None
+    }
+    PictureStreamOutput {
+        report,
+        fps,
+        lumas: move lumas,
+        mads: move mads,
+        flash_map,
+        flash_trace,
+        seam_json,
+        seam_text,
+        flicker,
+    }
+}

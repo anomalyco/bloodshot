@@ -1,0 +1,247 @@
+/// Picture-cut to audio-onset sync check (`qa --sync`, `--sync-window-ms`).
+/// All items stay `priv` inside `namespace bloodshot`.
+namespace bloodshot
+
+priv const SYNC_DEFAULT_WINDOW_MS: f64 = 150.0
+priv const SYNC_CUT_MAD_FLOOR: f64 = 0.08
+priv const SYNC_CUT_MAD_RATIO: f64 = 2.5
+priv const SYNC_CUT_MAD_MARGIN: f64 = 0.05
+priv const SYNC_ONSET_FLOOR: f64 = 1.0e-3
+priv const SYNC_WORST_CAP: u64 = 5
+
+/// One detected picture cut paired with its nearest audio onset.
+@derive(Copy)
+priv struct SyncCutMatch {
+    frame: u64
+    cut_s: f64
+    onset_s: f64
+    offset_ms: f64
+    matched: bool
+}
+
+/// Summary of `--sync` picture-cut to audio-onset alignment.
+priv struct SyncReport {
+    window_ms: f64
+    cuts: u64
+    matched: u64
+    median_offset_ms: Option<f64>
+    p90_abs_offset_ms: Option<f64>
+    worst: Vec<SyncCutMatch>
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    for i in 1..xs.len() {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn median_sorted(xs: [f64]) -> f64 {
+    let n = xs.len
+    if n == 0 { return 0.0 }
+    if (n % 2) == 1 { xs[n / 2] } else { 0.5 * (xs[n / 2 - 1] + xs[n / 2]) }
+}
+
+/// Detects hard visual cuts from per-frame linear-RGB MAD (`mads[0] == 0.0`, `mads[f]` is `f-1 -> f`).
+priv fn detect_visual_cuts(mads: [f64]) -> Vec<u64> {
+    let n = mads.len
+    let cuts: Vec<u64> = []
+    if n < 2 { return cuts }
+    let nbrs: Vec<f64> = Vec.with_capacity(8)
+    for f in 1..n {
+        let v = mads[f]
+        if !std.f64.is_finite(v) || v < SYNC_CUT_MAD_FLOOR { continue }
+        let prev = if f > 1 { mads[f - 1] } else { 0.0 }
+        let next = if f + 1 < n { mads[f + 1] } else { 0.0 }
+        if v < prev || v < next || (f > 1 && v == prev) { continue }
+        nbrs.clear()
+        let lo = if f > 4 { f - 4 } else { 1u64 }
+        let hi = std.num.min<u64>(n - 1, f + 4)
+        for k in lo..=hi {
+            if k != f && std.f64.is_finite(mads[k]) { nbrs.push(mads[k]) }
+        }
+        sort_f64_asc(mut nbrs)
+        let bg = median_sorted(nbrs.view_of())
+        if v >= SYNC_CUT_MAD_RATIO * bg + SYNC_CUT_MAD_MARGIN {
+            cuts.push(f)
+        }
+    }
+    cuts
+}
+
+/// Detects audio onset timestamps (seconds) from interleaved stereo samples using a phase-safe
+/// RMS mono fold, `sec_onset_env` at ~1 ms hop, adaptive local-mean thresholding, and peak picking.
+priv fn detect_audio_onsets(samples_stereo: [f32], sample_rate: u32) -> Vec<f64> {
+    let frames = samples_stereo.len / 2
+    if frames == 0 { return [] }
+    let sr = if sample_rate == 0u32 { audio.SR } else { sample_rate }
+    let mono: Vec<f32> = Vec.with_capacity(frames)
+    for fi in 0..frames {
+        let l = samples_stereo[fi * 2]
+        let r = samples_stereo[fi * 2 + 1]
+        let lf = if std.f32.is_finite(l) { l.to_f64() } else { 0.0 }
+        let rf = if std.f32.is_finite(r) { r.to_f64() } else { 0.0 }
+        mono.push(std.f64.sqrt(0.5 * (lf * lf + rf * rf)).to_f32())
+    }
+    let hop = std.num.max<u64>(1, sr.to_u64() / 1000)
+    let env = sec_onset_env(mono.view_of(), hop, sr)
+    let n = env.len()
+    if n == 0 { return [] }
+    let max_env: f64 = 0.0
+    let prefix: Vec<f64> = Vec.filled(n + 1, 0.0)
+    for i in 0..n {
+        let v = if std.f64.is_finite(env[i]) && env[i] > 0.0 { env[i] } else { 0.0 }
+        if v > max_env { max_env = v }
+        prefix[i + 1] = prefix[i] + v
+    }
+    if !(max_env >= SYNC_ONSET_FLOOR) { return [] }
+
+    let hop_s = hop.to_f64() / sr.to_f64()
+    let mean_r = std.num.max<u64>(1, std.f64.floor(0.050 / hop_s + 0.5).to_u64())
+    let peak_r = std.num.max<u64>(1, std.f64.floor(0.030 / hop_s + 0.5).to_u64())
+    let base_thr = std.num.max<f64>(SYNC_ONSET_FLOOR, 0.05 * max_env)
+    let onsets: Vec<f64> = []
+    for i in 0..n {
+        let v = env[i]
+        if !(v >= base_thr) { continue }
+        let mlo = if i > mean_r { i - mean_r } else { 0u64 }
+        let mhi = std.num.min<u64>(n, i + mean_r + 1)
+        let local_mean = (prefix[mhi] - prefix[mlo]) / (mhi - mlo).to_f64()
+        let thr = std.num.max<f64>(base_thr, local_mean * 2.0 + 0.01 * max_env)
+        if v < thr { continue }
+        let plo = if i > peak_r { i - peak_r } else { 0u64 }
+        let phi = std.num.min<u64>(n - 1, i + peak_r)
+        let left_ok = for k in plo..i {
+            if env[k] >= v { break false }
+        } else { true }
+        if !left_ok { continue }
+        let is_peak = for k in (i + 1)..=phi {
+            if env[k] > v { break false }
+        } else { true }
+        if is_peak {
+            onsets.push(i.to_f64() * hop_s)
+        }
+    }
+    onsets
+}
+
+priv fn nearest_onset_s(onsets: [f64], target_s: f64) -> f64 {
+    let lo: u64 = 0
+    let hi: u64 = onsets.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if onsets[mid] < target_s { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return onsets[0] }
+    if lo >= onsets.len { return onsets[onsets.len - 1] }
+    let a = onsets[lo - 1]
+    let b = onsets[lo]
+    if (target_s - a).abs() <= (b - target_s).abs() { a } else { b }
+}
+
+/// Computes signed picture-cut to nearest audio-onset offsets (`(cut_s - onset_s) * 1000`).
+/// Negative means the cut leads the hit; positive means the cut trails the hit.
+priv fn analyze_cut_sync(
+    mads: [f64], fps: f64, samples_stereo: [f32], sample_rate: u32, window_ms: f64,
+) -> SyncReport {
+    let cuts = detect_visual_cuts(mads)
+    let onsets = detect_audio_onsets(samples_stereo, sample_rate)
+    let safe_fps = if std.f64.is_finite(fps) && fps > 0.0 { fps } else { 60.0 }
+    let matched_items: Vec<SyncCutMatch> = []
+    let offsets: Vec<f64> = []
+    let abs_offsets: Vec<f64> = []
+    if onsets.len() > 0 {
+        let ov = onsets.view_of()
+        for i in 0..cuts.len() {
+            let f = cuts[i]
+            let cut_s = f.to_f64() / safe_fps
+            let onset_s = nearest_onset_s(ov, cut_s)
+            let offset_ms = (cut_s - onset_s) * 1000.0
+            let is_match = std.f64.is_finite(offset_ms) && offset_ms.abs() <= window_ms
+            if is_match {
+                matched_items.push(SyncCutMatch { frame: f, cut_s, onset_s, offset_ms, matched: true })
+                offsets.push(offset_ms)
+                abs_offsets.push(offset_ms.abs())
+            }
+        }
+    }
+    let m = matched_items.len()
+    let (med, p90): (Option<f64>, Option<f64>) = if m == 0 {
+        (.None, .None)
+    } else {
+        sort_f64_asc(mut offsets)
+        sort_f64_asc(mut abs_offsets)
+        let rank = std.f64.ceil(0.9 * m.to_f64()).to_u64()
+        let idx = if rank == 0 { 0u64 } else { std.num.min<u64>(rank - 1, m - 1) }
+        (.Some(median_sorted(offsets.view_of())), .Some(abs_offsets[idx]))
+    }
+    for i in 1..m {
+        let key = matched_items[i]
+        let ka = key.offset_ms.abs()
+        let j = i
+        while j > 0 {
+            let prev = matched_items[j - 1]
+            let pa = prev.offset_ms.abs()
+            if ka > pa || (ka == pa && key.frame < prev.frame) {
+                matched_items[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        matched_items[j] = key
+    }
+    let keep = std.num.min<u64>(SYNC_WORST_CAP, m)
+    let worst: Vec<SyncCutMatch> = Vec.with_capacity(keep)
+    for i in 0..keep { worst.push(matched_items[i]) }
+    SyncReport {
+        window_ms,
+        cuts: cuts.len(),
+        matched: m,
+        median_offset_ms: med,
+        p90_abs_offset_ms: p90,
+        worst: move worst,
+    }
+}
+
+priv fn run_cut_sync_file(
+    wav_path: str, mads: [f64], fps: f64, window_ms: f64,
+) -> SyncReport needs { std.sys.Fs } fails { Error } {
+    let buf = read_wav(wav_path)?
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    analyze_cut_sync(mads, fps, buf.samples.view_of(), sr, window_ms)
+}
+
+priv fn sync_report_json(r: SyncReport) -> str {
+    let med = match r.median_offset_ms { .Some(v) => finite_json_num(v, 2u32), .None => "null" }
+    let p90 = match r.p90_abs_offset_ms { .Some(v) => finite_json_num(v, 2u32), .None => "null" }
+    let s: str = "{\"window_ms\":${finite_json_num(r.window_ms, 1u32)}"
+    s.push(",\"cuts\":${r.cuts},\"matched\":${r.matched}")
+    s.push(",\"median_offset_ms\":$med,\"p90_abs_offset_ms\":$p90,\"worst\":[")
+    for i in 0..r.worst.len() {
+        if i > 0 { s.push(",") }
+        let w = r.worst[i]
+        s.push("{\"frame\":${w.frame},\"cut_s\":${finite_json_num(w.cut_s, 4u32)}")
+        s.push(",\"onset_s\":${finite_json_num(w.onset_s, 4u32)}")
+        s.push(",\"offset_ms\":${finite_json_num(w.offset_ms, 2u32)}}")
+    }
+    s.push("]}")
+    s
+}
+
+priv fn sync_report_summary(r: SyncReport) -> str {
+    let med = match r.median_offset_ms { .Some(v) => "${finite_json_num(v, 2u32)}ms", .None => "n/a" }
+    let p90 = match r.p90_abs_offset_ms { .Some(v) => "${finite_json_num(v, 2u32)}ms", .None => "n/a" }
+    let s: str = "sync: cuts=${r.cuts} matched=${r.matched} (window=+-${finite_json_num(r.window_ms, 1u32)}ms)"
+    s.push(" median=$med p90_abs=$p90")
+    if r.worst.len() > 0 {
+        let w = r.worst[0]
+        s.push(" worst=f${w.frame}@${finite_json_num(w.offset_ms, 2u32)}ms")
+    }
+    s
+}
