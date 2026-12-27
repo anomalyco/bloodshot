@@ -29,18 +29,23 @@ fn visibility(r:Ray,dist:f32,time:f32)->vec3f {
     return visibilityFrom(r,dist,time,0.,0u);
 }
 fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
+    return visibilitySkipped(r,dist,time,first,skip).xyz;
+}
+// W is 1 when the ray stepped through an ignored shadow_group caster, else 0.
+fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec4f {
     let end=dist*(1.-1./262144.);
-    var start=first;var trans=vec3f(1);
+    var start=first;var trans=vec3f(1);var skipped=0.;
     var solidInst=none;var solidEntry=0.;var transHits=0u;
     // A casing or transparent pane may hide a nearer opaque caster.
     let clearShadow=hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     let mask=select(2u,nearestShadow,skip!=0u || clearShadow || (hasPane && cam.panes!=0u));
     for(var k=0u;k<32u;k++) {
         let h=traverse(r,time,mask,start,end);
-        if(h.id==none) {return trans;}
+        if(h.id==none) {return vec4f(trans,skipped);}
         let m=objects[h.id];
         if(skip!=0u && m.finish.w==0. && ((u32(m.offset.w)>>1u)&255u)==skip) {
             // Step through this source's own casing only.
+            skipped=1.;
         } else if(hasPane && m.finish.w==-6.) {
             let b=pose(h.id,time).axis;
             let ci=saturate(abs(dot(r.d,unit(cross(b[0],b[1])))));
@@ -53,7 +58,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
             }
         } else if(hasGlass && m.finish.w==0. && (u32(m.offset.w)&512u)!=0u && m.medium.w>1. && m.lamp.w>0.) {
             transHits+=1u;
-            if(transHits>8u) {return vec3f(0);}
+            if(transHits>8u) {return vec4f(0);}
             let f0=sq((m.medium.w-1.)/(m.medium.w+1.));
             if(m.media.w>0.) {
                 var R=vec3f(f0);
@@ -81,7 +86,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
         } else if(clearShadow && m.medium.w>1. && m.optic.z==0.) {
             let f0=sq((m.medium.w-1.)/(m.medium.w+1.));
             if(m.finish.w==0. && m.media.w>0.) {
-                if(m.lamp.w<=0.) {return vec3f(0);}
+                if(m.lamp.w<=0.) {return vec4f(0);}
                 var R=vec3f(f0);
                 if(m.film.x>0.) {R=reflectance(h.id,1.);}
                 R*=saturate(m.surface.z);
@@ -97,9 +102,9 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
             }
         } else {break;}
         start=h.t+max(1./524288.,h.t/262144.);
-        if(start>=end) {return trans;}
+        if(start>=end) {return vec4f(trans,skipped);}
     }
-    return vec3f(0);
+    return vec4f(0);
 }
 fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
     var sum=vec3f(0);
@@ -115,7 +120,7 @@ fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
         let d=delta/dist;
         let omega=min(tau,abs(dot(m.z.xyz,d))*m.nx.w/sq(dist));
         let light=emitted(id,at,-d);
-        if(peak(light)>0.) {sum+=visibility(Ray(start,d),dist,time)*light*(omega*m.lamp.x);}
+        if(peak(light)>0.) {sum+=visibilityFrom(Ray(start,d),dist,time,0.,lampIgnore(m))*light*(omega*m.lamp.x);}
     }
     return sum*(.25/pi);
 }

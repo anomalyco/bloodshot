@@ -31,7 +31,7 @@ static V dust(const World *w,V p,V n,float thick,float time,float a,float b) {
     V d=delta/length;
     float omega=lo(TAU,fabsf(dot(m->z.xyz,d))*o->area/sq(length));
     V light=pt_emitted(w,o,at,-d);
-    if (peak(light)>0) sum+=pt_visibility(w,start,d,length,time)*light*(omega*m->lamp.x);
+    if (peak(light)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m))*light*(omega*m->lamp.x);
   }
   return sum*(.25f/PI);
 }

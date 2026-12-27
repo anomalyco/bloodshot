@@ -61,6 +61,11 @@ fn lampHiddenField(m:Object)->bool {
     let k=m.finish.w;
     return (k==5. && m.lamp.w==2.) || ((k==2. || k==7.) && m.lamp.w==0.);
 }
+fn lampIgnore(m:Object)->u32 {
+    let k=m.finish.w;
+    if(k==1. || k==2. || k==3. || k==7. || k==8.) {return u32(m.cone.w);}
+    return 0u;
+}
 fn panelPdf(id:u32,d:vec3f,dist:f32)->f32 {
     let m=objects[id];
     if(studioBackface(m,-d)) {return 0.;}
@@ -192,10 +197,10 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     // Keep a partly closed projector selectable for neighbours.
     var power=emitted(id,q,-d);
     if(pilot && m.finish.w==5.) {power=mix(power,m.emit.xyz,.5);}
-    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,0u,lampSpecScale(m));
+    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m),lampSpecScale(m));
 }
 struct Split { total:vec3f, diff:vec3f, }
-struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, }
+struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
     var p=offset(s.point,s.geometric);
@@ -213,14 +218,15 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
     if(hasGrid && cam.cells!=0u) {probeW=probeWeight(s.point,s.axes[2]);}
     if(probeW>0. && u.z<cam.envP) {e.matte*=1.-probeW;}
     let w=select(balance(light.pdf,e.pdf),1.,last || light.delta);
+    var dw=w;
     var flux=light.power*((w/light.pdf)*(e.matte+e.spec));
     var diff=light.power*((w/light.pdf)*e.matte);
     if(probeW>0. && u.z>=cam.envP && !last && !light.delta) {
-        let wd=mix(w,1.,probeW);
-        diff=light.power*((wd/light.pdf)*e.matte);
-        flux=light.power*((wd*e.matte+w*e.spec)/light.pdf);
+        dw=mix(w,1.,probeW);
+        diff=light.power*((dw/light.pdf)*e.matte);
+        flux=light.power*((dw*e.matte+w*e.spec)/light.pdf);
     }
-    return Candidate(p,light.d,flux,diff,light.length,light.star,light.skip);
+    return Candidate(p,light.d,flux,diff,light.length,light.star,light.skip,w,dw);
 }
 fn candidate(s:Surface,l:Closure,u:vec3f,last:bool)->Candidate {
     return evaluateCandidate(s,l,u,last,false);
@@ -231,13 +237,34 @@ fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
     var vis=vec3f(1);
+    var skipped=false;
     if(hasStar && pick.star!=none) {
         let h=traverse(ray,time,nearestShadow,start,far);
         if(h.id!=pick.star) {return Split();}
         vis*=coronaT(objects[pick.star],ray,h.t,key+4u);
-    } else {vis=visibilityFrom(ray,pick.distance,time,start,pick.skip);}
+    } else {
+        let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip);
+        vis=hit.xyz;
+        skipped=hit.w>0.;
+    }
     if(peak(vis)<=0.) {return Split();}
+    var flux=pick.flux;
+    var diff=pick.diff;
+    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+    if(skipped) {
+        if(pick.diffW==pick.misW) {
+            if(pick.misW>1.e-12 && pick.misW<1.) {
+                flux/=pick.misW;
+                diff/=pick.misW;
+            }
+        } else {
+            var spec=flux-diff;
+            if(pick.diffW>1.e-12 && pick.diffW<1.) {diff/=pick.diffW;}
+            if(pick.misW>1.e-12 && pick.misW<1.) {spec/=pick.misW;}
+            flux=diff+spec;
+        }
+    }
     vis*=attenuation(pick.p,pick.d,pick.distance,key);
     if(hasFire) {vis*=soot(ray,pick.distance,time,random01(key+47u));}
-    return Split(vis*pick.flux*scale,vis*pick.diff*scale);
+    return Split(vis*flux*scale,vis*diff*scale);
 }

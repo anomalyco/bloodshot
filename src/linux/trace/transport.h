@@ -101,6 +101,10 @@ static inline bool pt_lamp_hidden_field(const Material *m) {
   float k=m->finish.w;
   return (k==5 && m->lamp.w==2) || ((k==2 || k==7) && m->lamp.w==0);
 }
+static inline unsigned pt_lamp_ignore(const Material *m) {
+  float k=m->finish.w;
+  return (k==1 || k==2 || k==3 || k==7 || k==8) ? (unsigned)m->cone.w : 0u;
+}
 static inline float pt_filter_glossy_alpha(float prev,float lobe_alpha,float fg) {
   if (fg<=0.f) return prev;
   float k=fg/(fg+1.f);

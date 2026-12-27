@@ -286,6 +286,9 @@ static bool material_validate(const Material *m, char *reason, size_t cap) {
     if (m->cone.y>=0 && !(m->cone.y<m->cone.x && m->cone.x<=1))
       return mat_fail(reason,cap,"point_light cone inner_cos=%g, outer_cos=%g must satisfy outer_cos < inner_cos <= 1",m->cone.x,m->cone.y);
   }
+  if ((kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
+       kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK) && !integer(m->cone.w,0,255))
+    return mat_fail(reason,cap,"panel_light ignore=%g out of integer [0, 255]",m->cone.w);
   if (kind==BS_DRAW_DIRECTIONAL && !(m->cone.x>0 && m->cone.x<=1))
     return mat_fail(reason,cap,"directional cos(radius)=%g out of (0, 1]",m->cone.x);
   if (!(fabsf(m->optic.x)<=1))

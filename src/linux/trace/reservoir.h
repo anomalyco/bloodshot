@@ -7,6 +7,7 @@ typedef struct {
   float distance;
   const Object *star;
   unsigned ignore;
+  float mis_w,diff_w;
 } Candidate;
 
 // Use the same number of independent fields, even on a tiled device.

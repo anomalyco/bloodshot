@@ -248,7 +248,8 @@ static const Object *emitter(const World *w,float select) {
   return w->objects+w->lights[left];
 }
 static Source panel(const Object *o,float pick,V p,float a,float b,V *at) {
-  Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m)};
+  Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m),
+                .ignore=pt_lamp_ignore(&o->m)};
   float density=1;
   *at=portal_draw(o,p,a,b,&density);
   V d=*at-p;
@@ -356,7 +357,8 @@ static V plate(const Material *m,float ci) {
 V pt_visibility(const World *w,V p,V d,float length,float time) {
   return pt_visibility_from(w,p,d,length,time,0,0);
 }
-V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore) {
+static V visibility_skipped(const World *w,V p,V d,float length,float time,float start,
+                            unsigned ignore,bool *skipped) {
   float end=endpoint(length);
   bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
       w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
@@ -371,6 +373,7 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
     const Material *m=&o->m;
     if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
       // A source inside its own housing still sees every other caster.
+      if (skipped) *skipped=true;
     } else if (m->finish.w==-6) {
       // Both broad faces share one instance. Pay half the optical
       // depth at each crossing, using the normal at this shutter time.
@@ -432,6 +435,9 @@ V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,
   }
   return rgb(0);
 }
+V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore) {
+  return visibility_skipped(w,p,d,length,time,start,ignore,NULL);
+}
 static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,bool last,bool seed) {
   if (panels) {
     V at;
@@ -469,14 +475,16 @@ static inline __attribute__((always_inline)) Candidate select_light(
   float probe_w=w->c[BS_CAM_PROBE_ITERS] ? pt_probe_weight(w->c,s->p,s->frame.z) : 0.f;
   if (probe_w>0.f && u.z<w->env_p) f.diffuse*=1.f-probe_w;
   float balance=last || light.delta ? 1 : mis(light.pdf,f.pdf);
+  float diff_w=balance;
   V fcos=(balance/light.pdf)*(f.diffuse+f.spec);
   V dcos=(balance/light.pdf)*f.diffuse;
   if (probe_w>0.f && u.z>=w->env_p && !last && !light.delta) {
-    dcos=lerp(balance,1.f,probe_w)*f.diffuse/light.pdf;
-    fcos=(lerp(balance,1.f,probe_w)*f.diffuse+balance*f.spec)/light.pdf;
+    diff_w=lerp(balance,1.f,probe_w);
+    dcos=diff_w*f.diffuse/light.pdf;
+    fcos=(diff_w*f.diffuse+balance*f.spec)/light.pdf;
   }
   V flux=light.radiance*fcos;
-  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore};
+  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore,balance,diff_w};
 }
 static Candidate candidate(const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
   return select_light(false,w,s,l,u,last,seed);
@@ -494,11 +502,26 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
   V v;
   Ray r={pick.origin,pick.dir};
   float start=l->fiber ? pt_fiber_exit(w,s,l->m,r,time,pick.distance,Shadow) : 0;
+  bool skipped=false;
   if (pick.star) {
     Hit hit=pt_hit(w,r,time,NearestShadow,start,FLT_MAX);
     if (!found(hit) || w->objects+hit.id!=pick.star) return rgb(0);
     v=rgb(pt_coronal_T(&pick.star->m,r,hit.t,seed+4));
-  } else v=pt_visibility_from(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore);
+  } else v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,&skipped);
+  // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+  if (skipped && peak(v)>0) {
+    if (pick.diff_w==pick.mis_w) {
+      if (pick.mis_w>1.e-12f && pick.mis_w<1.f) {
+        pick.flux/=pick.mis_w;
+        pick.diff/=pick.mis_w;
+      }
+    } else {
+      V spec=pick.flux-pick.diff;
+      if (pick.diff_w>1.e-12f && pick.diff_w<1.f) pick.diff/=pick.diff_w;
+      if (pick.mis_w>1.e-12f && pick.mis_w<1.f) spec/=pick.mis_w;
+      pick.flux=pick.diff+spec;
+    }
+  }
   if (haze(w->c) && peak(v)>0) v*=pt_air(w->c,pick.origin,pick.dir,pick.distance,seed);
   if (w->fire && peak(v)>0) v*=pt_soot(w,pick.origin,pick.dir,pick.distance,time,uniform(seed+47));
   if (diff_out) *diff_out=v*pick.diff*scale;

@@ -75,8 +75,10 @@ static bool eligible(const World *w,const Object *o) {
 void pt_specialize(World *w) {
   pt_packs(w);
   w->softboxes=w->light_count && !w->panes && !w->dome && !w->fire && !haze(w->c);
-  for (unsigned i=0;i<w->light_count;i++)
-    if (w->objects[w->lights[i]].m.finish.w>2) w->softboxes=false;
+  for (unsigned i=0;i<w->light_count;i++) {
+    const Material *m=&w->objects[w->lights[i]].m;
+    if (m->finish.w>2 || pt_lamp_ignore(m)) w->softboxes=false;
+  }
   const Bank *bank=w->bank;
   size_t budget=(32<<20)/sizeof(Facet),n=0;
   for (unsigned i=0;i<w->count && n<budget;i++) {
